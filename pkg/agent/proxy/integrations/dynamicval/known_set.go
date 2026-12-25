@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -126,6 +127,7 @@ type KnownSet struct {
 	inboundPairs      map[[32]byte]struct{}
 	inboundFieldPairs map[[32]byte]struct{}
 	inboundFields     map[[32]byte]struct{}
+	inboundAnyValues  []uint64
 	inboundByRec      map[[32]byte][][32]byte
 	inboundByLive     map[[32]byte][][32]byte
 	recordedAt        time.Time
@@ -144,6 +146,7 @@ type KnownSet struct {
 	frozenInboundPairs      [][32]byte
 	frozenInboundFieldPairs [][32]byte
 	frozenInboundFields     [][32]byte
+	frozenInboundAnyValues  []uint64
 	frozenInboundByRec      []inboundPairEdge
 	frozenInboundByLive     []inboundPairEdge
 }
@@ -216,6 +219,7 @@ func (s *KnownSet) Reset() {
 	clear(s.inboundPairs)
 	clear(s.inboundFieldPairs)
 	clear(s.inboundFields)
+	s.inboundAnyValues = s.inboundAnyValues[:0]
 	clear(s.inboundByRec)
 	clear(s.inboundByLive)
 	s.recordedAt = time.Time{}
@@ -573,6 +577,13 @@ func (s *KnownSet) Freeze() {
 		})
 	}
 
+	var frozenAnyValues []uint64
+	if len(s.inboundAnyValues) > 0 {
+		frozenAnyValues = s.inboundAnyValues
+		slices.Sort(frozenAnyValues)
+		frozenAnyValues = slices.Compact(frozenAnyValues)
+	}
+
 	var frozenByRec []inboundPairEdge
 	if len(s.inboundByRec) > 0 {
 		for k, vals := range s.inboundByRec {
@@ -607,6 +618,7 @@ func (s *KnownSet) Freeze() {
 	s.inboundPairs = nil
 	s.inboundFieldPairs = nil
 	s.inboundFields = nil
+	s.inboundAnyValues = nil
 	s.inboundByRec = nil
 	s.inboundByLive = nil
 	s.recordedAt = time.Time{}
@@ -622,6 +634,7 @@ func (s *KnownSet) Freeze() {
 	s.frozenInboundPairs = frozenPairs
 	s.frozenInboundFieldPairs = frozenFieldPairs
 	s.frozenInboundFields = frozenFields
+	s.frozenInboundAnyValues = frozenAnyValues
 	s.frozenInboundByRec = frozenByRec
 	s.frozenInboundByLive = frozenByLive
 	s.frozen.Store(true)
@@ -652,7 +665,21 @@ func (s *KnownSet) HashCount() (outside, recorded int) {
 	return outside, recorded
 }
 
-func (s *KnownSet) addBit(v string, bit uint8) {
+// Add marks v as a known outside/inbound value (always refused as dynamic).
+func (s *KnownSet) Add(v string) {
+	s.AddInbound(v)
+}
+
+// AddInbound marks v as originating from the open test's inbound request.
+func (s *KnownSet) AddInbound(v string) {
+	s.addInbound(v, true)
+}
+
+func (s *KnownSet) addInboundOutsideOnly(v string) {
+	s.addInbound(v, false)
+}
+
+func (s *KnownSet) addInbound(v string, recordAnyValue bool) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
@@ -665,22 +692,28 @@ func (s *KnownSet) addBit(v string, bit uint8) {
 		if s.flags == nil {
 			s.flags = make(map[uint64]uint8)
 		}
-		s.flags[h] |= bit
+		s.flags[h] |= originBitOutside | originBitInbound
 		if hasCanon {
-			s.flags[canonical] |= bit
+			s.flags[canonical] |= originBitOutside | originBitInbound
+		}
+		if recordAnyValue && len(v) <= MaxJWTLen {
+			s.appendInboundAnyValueLocked(h, canonical, hasCanon)
 		}
 	}
 	s.mu.Unlock()
 }
 
-// Add marks v as a known outside/inbound value (always refused as dynamic).
-func (s *KnownSet) Add(v string) {
-	s.AddInbound(v)
-}
-
-// AddInbound marks v as originating from the open test's inbound request.
-func (s *KnownSet) AddInbound(v string) {
-	s.addBit(v, originBitOutside|originBitInbound)
+func (s *KnownSet) appendInboundAnyValueLocked(h, canonical uint64, hasCanon bool) {
+	if len(s.inboundAnyValues) >= maxInboundAnyValuesCap {
+		return
+	}
+	if s.inboundAnyValues == nil {
+		s.inboundAnyValues = make([]uint64, 0, 8)
+	}
+	s.inboundAnyValues = append(s.inboundAnyValues, h)
+	if hasCanon && len(s.inboundAnyValues) < maxInboundAnyValuesCap {
+		s.inboundAnyValues = append(s.inboundAnyValues, canonical)
+	}
 }
 
 func compareInboundPairEdge(a, b inboundPairEdge) int {
@@ -949,6 +982,7 @@ func (s *KnownSet) AddInboundFieldValue(fieldName, val string) {
 	if !ok {
 		return
 	}
+	anyH, anyCanon, anyHasCanon, anyOK := hashKnownValue(trimmed)
 	s.mu.Lock()
 	if !s.frozen.Load() {
 		if s.inboundFields == nil {
@@ -958,8 +992,79 @@ func (s *KnownSet) AddInboundFieldValue(fieldName, val string) {
 		if hasCanon {
 			s.inboundFields[canon] = struct{}{}
 		}
+		if anyOK {
+			s.appendInboundAnyValueLocked(anyH, anyCanon, anyHasCanon)
+		}
 	}
 	s.mu.Unlock()
+}
+
+func (s *KnownSet) addInboundAnyValue(val string) {
+	if s == nil || s.frozen.Load() || len(val) > MaxJWTLen {
+		return
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(val)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		s.appendInboundAnyValueLocked(h, canonical, hasCanon)
+	}
+	s.mu.Unlock()
+}
+
+// HasAnyInboundFieldValue reports whether val arrived as a whole value
+// anywhere in the open test's own inbound request (under any field name, query
+// parameter, header, form field, URL path segment, JSON value, or gRPC
+// protoscope field), using hashes only (no plaintext retained).
+//
+// Intended exclusively for learning (--mock-noise-detection) vetoes so short
+// (< 6 char) request values moved to a different column or protobuf field
+// number are never learned as noise. Ordinary strict matching must NOT call
+// this method; it uses FromOutside and HasInboundFieldValue instead.
+func (s *KnownSet) HasAnyInboundFieldValue(val string) bool {
+	if s == nil || len(val) > MaxJWTLen {
+		return false
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(val)
+	if !ok {
+		return false
+	}
+	if s.frozen.Load() {
+		if len(s.frozenInboundAnyValues) == 0 {
+			return false
+		}
+		if _, found := slices.BinarySearch(s.frozenInboundAnyValues, h); found {
+			return true
+		}
+		if hasCanon {
+			_, found := slices.BinarySearch(s.frozenInboundAnyValues, canonical)
+			return found
+		}
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if len(s.frozenInboundAnyValues) == 0 {
+			return false
+		}
+		if _, found := slices.BinarySearch(s.frozenInboundAnyValues, h); found {
+			return true
+		}
+		if hasCanon {
+			_, found := slices.BinarySearch(s.frozenInboundAnyValues, canonical)
+			return found
+		}
+		return false
+	}
+	for _, existing := range s.inboundAnyValues {
+		if existing == h || (hasCanon && existing == canonical) {
+			return true
+		}
+	}
+	return false
 }
 
 // HasInboundFieldValues reports whether s holds at least one inbound
@@ -1570,6 +1675,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 	var srcPairs [][32]byte
 	var srcFieldPairs [][32]byte
 	var srcFields [][32]byte
+	var srcAnyValues []uint64
 	var srcByRec []inboundPairEdge
 	var srcByLive []inboundPairEdge
 	if other.frozen.Load() {
@@ -1577,6 +1683,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 		srcPairs = other.frozenInboundPairs
 		srcFieldPairs = other.frozenInboundFieldPairs
 		srcFields = other.frozenInboundFields
+		srcAnyValues = other.frozenInboundAnyValues
 		srcByRec = other.frozenInboundByRec
 		srcByLive = other.frozenInboundByLive
 	} else {
@@ -1586,6 +1693,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			srcPairs = other.frozenInboundPairs
 			srcFieldPairs = other.frozenInboundFieldPairs
 			srcFields = other.frozenInboundFields
+			srcAnyValues = other.frozenInboundAnyValues
 			srcByRec = other.frozenInboundByRec
 			srcByLive = other.frozenInboundByLive
 		} else {
@@ -1612,6 +1720,9 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 				for d := range other.inboundFields {
 					srcFields = append(srcFields, d)
 				}
+			}
+			if len(other.inboundAnyValues) > 0 {
+				srcAnyValues = append([]uint64(nil), other.inboundAnyValues...)
 			}
 			if len(other.inboundByRec) > 0 {
 				for k, vals := range other.inboundByRec {
@@ -1661,6 +1772,13 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			for _, d := range srcFields {
 				s.inboundFields[d] = struct{}{}
 			}
+		}
+		if len(srcAnyValues) > 0 && len(s.inboundAnyValues) < maxInboundAnyValuesCap {
+			rem := maxInboundAnyValuesCap - len(s.inboundAnyValues)
+			if len(srcAnyValues) > rem {
+				srcAnyValues = srcAnyValues[:rem]
+			}
+			s.inboundAnyValues = append(s.inboundAnyValues, srcAnyValues...)
 		}
 		if len(srcByRec) > 0 {
 			if s.inboundByRec == nil {
@@ -1825,16 +1943,19 @@ func (s *KnownSet) AddTokensFromText(text string) {
 }
 
 // AddInboundTokensFromText extracts tokens and (fieldName, value) bindings
-// from inbound request text (URL, headers, body) and marks them as FromOutside.
+// from inbound request text (URL, headers, body, gRPC protoscope) and marks
+// them as FromOutside.
 func (s *KnownSet) AddInboundTokensFromText(text string) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
 	}
 	extractKnownTokens(text, false, func(tok string) {
-		s.AddInbound(tok)
+		s.addInboundOutsideOnly(tok)
 	})
 	extractInboundFieldValuesFromText(text, func(fieldName, val string) {
 		s.AddInboundFieldValue(fieldName, val)
+	}, func(val string) {
+		s.addInboundAnyValue(val)
 	})
 }
 
@@ -1843,10 +1964,11 @@ const (
 	maxInboundFieldTextBytes    = 512 * 1024
 	maxInboundFieldJSONDepth    = 8
 	maxInboundFieldValuesBudget = 4096
+	maxInboundAnyValuesCap      = maxInboundFieldValuesBudget * 2
 )
 
-func extractInboundFieldValuesFromText(text string, emit func(fieldName, val string)) {
-	if text == "" || emit == nil {
+func extractInboundFieldValuesFromText(text string, emit func(fieldName, val string), emitAny func(val string)) {
+	if text == "" || (emit == nil && emitAny == nil) {
 		return
 	}
 	emitted := 0
@@ -1856,12 +1978,20 @@ func extractInboundFieldValuesFromText(text string, emit func(fieldName, val str
 		}
 		k = trimASCIIWhitespace(k)
 		v = trimASCIIWhitespace(v)
-		if k == "" || v == "" || len(k) > 128 || len(v) > MaxJWTLen {
+		if v == "" || len(v) > MaxJWTLen {
 			return true
 		}
-		emitted++
-		emit(k, v)
-		return emitted < maxInboundFieldValuesBudget
+		if k != "" && len(k) <= 128 && emit != nil {
+			emitted++
+			emit(k, v)
+			return emitted < maxInboundFieldValuesBudget
+		}
+		if k == "" && emitAny != nil {
+			emitted++
+			emitAny(v)
+			return emitted < maxInboundFieldValuesBudget
+		}
+		return true
 	}
 
 	// 1. JSON objects / arrays in deterministic document order (up to depth 8,
@@ -1877,14 +2007,31 @@ func extractInboundFieldValuesFromText(text string, emit func(fieldName, val str
 		}
 	}
 
-	// 2. URL query strings / form-encoded / key=value text.
 	if len(text) > maxInboundFieldTextBytes {
 		text = text[:maxInboundFieldTextBytes]
 	}
-	if strings.IndexByte(text, '=') < 0 {
-		return
+
+	// 2. URL path segments (whole path segments only, e.g. /cities/Leh or
+	// https://host/users/42/orders?from=Goa).
+	if emitAny != nil && len(trimmed) > 0 &&
+		(trimmed[0] == '/' || strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://")) {
+		extractInboundURLPathValues(trimmed, func(seg string) bool {
+			return emitBounded("", seg)
+		})
 	}
-	extractInboundKVFieldValues(text, emitBounded)
+
+	// 3. URL query strings / form-encoded / key=value text.
+	if strings.IndexByte(text, '=') >= 0 {
+		extractInboundKVFieldValues(text, emitBounded)
+	}
+
+	// 4. gRPC protoscope decoded messages (e.g. `1: {"Leh"}`, `2: 42`,
+	// `3: 8307i32`, `4: { 1: 42 2: {"Goa"} }`).
+	if emitAny != nil && strings.IndexByte(text, ':') >= 0 {
+		extractInboundProtoscopeValues(text, func(val string) bool {
+			return emitBounded("", val)
+		})
+	}
 }
 
 func skipInboundJSONValue(dec *json.Decoder) bool {
@@ -1952,32 +2099,28 @@ func walkInboundFieldJSONDecoder(dec *json.Decoder, fieldName string, depth int,
 			}
 		}
 	case string:
-		if fieldName != "" && t != "" {
+		if t != "" {
 			if !emit(fieldName, t) {
 				return false
 			}
-			if strings.IndexByte(t, '?') >= 0 && strings.IndexByte(t, '=') >= 0 {
+			if fieldName != "" && strings.IndexByte(t, '?') >= 0 && strings.IndexByte(t, '=') >= 0 {
 				extractInboundKVFieldValues(t, emit)
 			}
 		}
 	case json.Number:
-		if fieldName != "" {
-			if s := t.String(); s != "" {
-				if !emit(fieldName, s) {
-					return false
-				}
+		if s := t.String(); s != "" {
+			if !emit(fieldName, s) {
+				return false
 			}
 		}
 	case bool:
-		if fieldName != "" {
-			if t {
-				if !emit(fieldName, "true") {
-					return false
-				}
-			} else {
-				if !emit(fieldName, "false") {
-					return false
-				}
+		if t {
+			if !emit(fieldName, "true") {
+				return false
+			}
+		} else {
+			if !emit(fieldName, "false") {
+				return false
 			}
 		}
 	}
@@ -2071,6 +2214,18 @@ func extractInboundKVFieldValues(text string, emit func(k, v string) bool) {
 			}
 		}
 		if !isValidInboundKVKey(key) {
+			if isAllASCIIDigits(key) {
+				if !emit("", rawVal) {
+					return
+				}
+				if !quoted && (strings.IndexByte(rawVal, '%') >= 0 || strings.IndexByte(rawVal, '+') >= 0) {
+					if unesc, err := url.QueryUnescape(rawVal); err == nil && unesc != "" && unesc != rawVal {
+						if !emit("", unesc) {
+							return
+						}
+					}
+				}
+			}
 			continue
 		}
 		if !emit(key, rawVal) {
@@ -2084,6 +2239,223 @@ func extractInboundKVFieldValues(text string, emit func(k, v string) bool) {
 			}
 		}
 	}
+}
+
+func isAllASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// extractInboundURLPathValues extracts whole '/'-delimited path segments from
+// a URL or path (e.g. "/cities/Leh" or "https://api.example.com/users/42?a=1")
+// without ever splitting words into substrings.
+func extractInboundURLPathValues(trimmed string, emit func(seg string) bool) {
+	pathPart := trimmed
+	if idx := strings.Index(pathPart, "://"); idx >= 0 {
+		rest := pathPart[idx+3:]
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 {
+			return
+		}
+		pathPart = rest[slash:]
+	}
+	if len(pathPart) == 0 || pathPart[0] != '/' {
+		return
+	}
+	if end := strings.IndexAny(pathPart, "?# \t\r\n"); end >= 0 {
+		pathPart = pathPart[:end]
+	}
+	for i := 0; i < len(pathPart); {
+		for i < len(pathPart) && pathPart[i] == '/' {
+			i++
+		}
+		start := i
+		for i < len(pathPart) && pathPart[i] != '/' {
+			i++
+		}
+		if i <= start {
+			continue
+		}
+		seg := pathPart[start:i]
+		if !emit(seg) {
+			return
+		}
+		if strings.IndexByte(seg, '%') >= 0 {
+			if unesc, err := url.PathUnescape(seg); err == nil && unesc != "" && unesc != seg {
+				if !emit(unesc) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// extractInboundProtoscopeValues extracts whole scalar values from gRPC
+// protoscope text (e.g. `1: {"Leh"}`, `2: 42`, `3: 8307i32`, nested
+// `4: { 1: 42 2: {"Goa"} }`) without splitting words into substrings.
+func extractInboundProtoscopeValues(text string, emit func(val string) bool) {
+	n := len(text)
+	i := 0
+	for i < n {
+		// Skip whitespace, delimiters, and closing braces between fields.
+		for i < n && (isASCIIWhitespace(text[i]) || text[i] == '}' || text[i] == ';' || text[i] == ',') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		// Skip protoscope hex literals (`0102...`) or comments (# ...).
+		if text[i] == '`' {
+			i++
+			for i < n && text[i] != '`' {
+				i++
+			}
+			if i < n {
+				i++
+			}
+			continue
+		}
+		if text[i] == '#' {
+			for i < n && text[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Match protoscope field number: one or more ASCII digits followed by ':'.
+		if text[i] < '0' || text[i] > '9' {
+			// Advance to next whitespace or line boundary.
+			for i < n && !isASCIIWhitespace(text[i]) && text[i] != '{' && text[i] != '}' {
+				i++
+			}
+			if i < n && (text[i] == '{' || text[i] == '}') {
+				i++
+			}
+			continue
+		}
+		numStart := i
+		for i < n && text[i] >= '0' && text[i] <= '9' {
+			i++
+		}
+		if i == numStart || i >= n || text[i] != ':' {
+			continue
+		}
+		i++ // consume ':'
+		// Protoscope always separates `<fieldNum>:` from its value with
+		// whitespace; requiring whitespace avoids misparsing clock times
+		// (`10:30:00`) or `host:port` tokens.
+		if i >= n || !isASCIIWhitespace(text[i]) {
+			continue
+		}
+		for i < n && (text[i] == ' ' || text[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		switch {
+		case text[i] == '{':
+			// Either a length-delimited string `{"Leh"}` or a nested message `{ 1: 42 }`.
+			j := i + 1
+			for j < n && isASCIIWhitespace(text[j]) {
+				j++
+			}
+			if j < n && text[j] == '"' {
+				s, next, ok := readProtoscopeQuotedString(text, j)
+				if ok {
+					k := next
+					for k < n && isASCIIWhitespace(text[k]) {
+						k++
+					}
+					if k < n && text[k] == '}' {
+						if s != "" && !emit(s) {
+							return
+						}
+						i = k + 1
+						continue
+					}
+				}
+			}
+			// Nested message: step inside '{' and continue parsing child fields.
+			i++
+		case text[i] == '"':
+			s, next, ok := readProtoscopeQuotedString(text, i)
+			if ok {
+				if s != "" && !emit(s) {
+					return
+				}
+				i = next
+			} else {
+				i++
+			}
+		case text[i] == '`':
+			i++
+			for i < n && text[i] != '`' {
+				i++
+			}
+			if i < n {
+				i++
+			}
+		case (text[i] >= '0' && text[i] <= '9') || (text[i] == '-' && i+1 < n && text[i+1] >= '0' && text[i+1] <= '9'):
+			valStart := i
+			if text[i] == '-' {
+				i++
+			}
+			for i < n && ((text[i] >= '0' && text[i] <= '9') || text[i] == '.') {
+				i++
+			}
+			numVal := text[valStart:i]
+			// Consume optional protoscope numeric type suffix (i32, i64, f32, f64, z, s).
+			for i < n && ((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= 'A' && text[i] <= 'Z') || (text[i] >= '0' && text[i] <= '9')) {
+				i++
+			}
+			if numVal != "" && numVal != "-" && !emit(numVal) {
+				return
+			}
+		default:
+			for i < n && !isASCIIWhitespace(text[i]) && text[i] != '}' {
+				i++
+			}
+		}
+	}
+}
+
+func readProtoscopeQuotedString(text string, quotePos int) (string, int, bool) {
+	n := len(text)
+	if quotePos >= n || text[quotePos] != '"' {
+		return "", quotePos, false
+	}
+	i := quotePos + 1
+	hasEscape := false
+	for i < n {
+		c := text[i]
+		if c == '\\' {
+			hasEscape = true
+			i += 2
+			continue
+		}
+		if c == '"' {
+			raw := text[quotePos+1 : i]
+			if !hasEscape {
+				return raw, i + 1, true
+			}
+			if unq, err := strconv.Unquote(text[quotePos : i+1]); err == nil {
+				return unq, i + 1, true
+			}
+			return raw, i + 1, true
+		}
+		if c == '\n' || c == '\r' {
+			return "", quotePos, false
+		}
+		i++
+	}
+	return "", quotePos, false
 }
 
 // AddAnswerTokensFromText extracts tokens from recorded answer text (response
