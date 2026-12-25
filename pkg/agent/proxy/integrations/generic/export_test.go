@@ -100,10 +100,3 @@ func JudgeGenericPairForTest(ctx context.Context, recRaw, liveRaw []byte, opts d
 	v := judgeGenericPair(ctx, recRaw, liveRaw, opts)
 	return v.kind.String(), string(v.reason), v.place
 }
-
-// HasOwnDynamicValMatchForTest exposes hasOwnDynamicValMatch so tests can
-// verify OwnRepeatRead hides startup mocks when a repeated dynamic-ID call
-// matches an already-consumed recording owned by the open test.
-func HasOwnDynamicValMatchForTest(ctx context.Context, db integrations.MockMemDb, reqBuffs [][]byte) bool {
-	return hasOwnDynamicValMatch(ctx, db, reqBuffs)
-}

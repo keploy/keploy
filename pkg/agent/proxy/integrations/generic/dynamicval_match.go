@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"hash/maphash"
 	"io"
 	"math"
 	"net/url"
@@ -132,15 +133,56 @@ type compiledJSONObj struct {
 }
 
 type preparedGenericPayload struct {
-	raw         []byte
-	isUTF8      bool
-	isJSON      bool
-	jsonKind    uint8 // 0=none, 1=object, 2=array, 3=other
-	jsonLen     int
-	jsonVal     any
-	linesOnce   sync.Once
-	lines       []textLinePart
-	approxBytes int
+	raw           []byte
+	isUTF8        bool
+	isJSON        bool
+	jsonKind      uint8 // 0=none, 1=object, 2=array, 3=other
+	jsonLen       int
+	jsonVal       any
+	linesOnce     sync.Once
+	lines         []textLinePart
+	amqpOnce      sync.Once
+	amqpFrames    []amqp091Frame
+	amqpOK        bool
+	amqpBodyMu    sync.Mutex
+	amqpBodyPreps map[int]*preparedGenericPayload
+	approxBytes   int
+}
+
+func (p *preparedGenericPayload) getAMQPFrames() ([]amqp091Frame, bool) {
+	if p == nil {
+		return nil, false
+	}
+	p.amqpOnce.Do(func() {
+		p.amqpFrames, p.amqpOK = parseAMQP091Frames(p.raw)
+	})
+	return p.amqpFrames, p.amqpOK
+}
+
+func (p *preparedGenericPayload) getAMQPBodyPrep(frameIdx int, body []byte, countLive bool) *preparedGenericPayload {
+	if p == nil {
+		return prepareGenericPayload(body, countLive)
+	}
+	p.amqpBodyMu.Lock()
+	if p.amqpBodyPreps != nil {
+		if cached, ok := p.amqpBodyPreps[frameIdx]; ok {
+			p.amqpBodyMu.Unlock()
+			return cached
+		}
+	}
+	p.amqpBodyMu.Unlock()
+	prep := prepareGenericPayload(body, countLive)
+	p.amqpBodyMu.Lock()
+	if p.amqpBodyPreps == nil {
+		p.amqpBodyPreps = make(map[int]*preparedGenericPayload, 2)
+	}
+	if existing, ok := p.amqpBodyPreps[frameIdx]; ok {
+		p.amqpBodyMu.Unlock()
+		return existing
+	}
+	p.amqpBodyPreps[frameIdx] = prep
+	p.amqpBodyMu.Unlock()
+	return prep
 }
 
 func (p *preparedGenericPayload) getLines() []textLinePart {
@@ -219,6 +261,38 @@ func isUTF8TextPayload(raw []byte) bool {
 	return true
 }
 
+type genericLivePrepCacheKey struct{}
+
+type genericLivePrepCache struct {
+	raw  []byte
+	prep *preparedGenericPayload
+}
+
+func withGenericLivePrepCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if _, ok := ctx.Value(genericLivePrepCacheKey{}).(*genericLivePrepCache); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, genericLivePrepCacheKey{}, &genericLivePrepCache{})
+}
+
+func getOrPrepareLivePayload(ctx context.Context, raw []byte) *preparedGenericPayload {
+	if ctx != nil {
+		if c, ok := ctx.Value(genericLivePrepCacheKey{}).(*genericLivePrepCache); ok && c != nil {
+			if c.prep != nil && bytes.Equal(c.raw, raw) {
+				return c.prep
+			}
+			prep := prepareGenericPayload(raw, true)
+			c.raw = raw
+			c.prep = prep
+			return prep
+		}
+	}
+	return prepareGenericPayload(raw, true)
+}
+
 func prepareGenericPayload(raw []byte, countLive bool) *preparedGenericPayload {
 	p := &preparedGenericPayload{
 		raw:         raw,
@@ -283,27 +357,532 @@ type genericAnsweredOwnLive struct {
 	mock       *models.Mock
 }
 
+type genericAnsweredOwnEntry struct {
+	mock          *models.Mock
+	liveMock      *models.Mock
+	cqlNormDigest [32]byte
+	cqlNormLen    int
+	cqlNormTS     []byte
+	cqlAnsweredAt time.Time
+	hasCQLNorm    bool
+}
+
 type genericDynamicScopeBindings struct {
 	bound             map[string]string
 	revBound          map[string]string
 	answeredOwnLive   map[uint64][]genericAnsweredOwnLive
+	answeredOwnMocks  []genericAnsweredOwnEntry
 	answeredOwnCount  int
 	noticed           bool
 	unclearNoticed    bool
 	incompleteNoticed bool
 }
 
+type genericMaskedPieceEntry struct {
+	mock       *models.Mock
+	nc         *util.NoiseChecker
+	recOrd     int
+	headAnchor [8]byte
+	headLen    uint8
+	tailAnchor [8]byte
+	tailLen    uint8
+}
+
+type genericStagedSlot struct {
+	mock *models.Mock
+	slot int
+}
+
+type genericStagedSnapKey struct {
+	scope genericDynamicScopeKey
+	gen   uint64
+}
+
+type amqpUnitClaim struct {
+	key     string
+	total   int
+	unitIdx int
+}
+
+// genericStagedSnapshot is a (scopeKey, StagingGeneration)-keyed immutable
+// partition of one staging's Generic mocks, avoiding O(N) GetSessionMocks(),
+// InBackground(), and Pass 1/Pass 2 scans on every call in 2k-10k test sets.
+// Dropped immediately on WhenRestaged or generation advance; bypassed on any
+// retry after a refused consume.
+type genericStagedSnapshot struct {
+	gen uint64
+
+	filtered []*models.Mock
+	ownUnf   []*models.Mock
+	ownAll   []*models.Mock
+	bgUnf    []*models.Mock
+
+	mockSlot map[*models.Mock]int
+
+	filteredSingle map[uint64]genericStagedSlot
+	filteredMulti  map[uint64][]genericStagedSlot
+	ownUnfSingle   map[uint64]genericStagedSlot
+	ownUnfMulti    map[uint64][]genericStagedSlot
+	bgUnfSingle    map[uint64]genericStagedSlot
+	bgUnfMulti     map[uint64][]genericStagedSlot
+
+	// O(1) Pass 2 masked-exact index preserving recorded order (recOrd) and
+	// TCP chunk-coalescing independence via maskedPieceMask + maskedAll.
+	maskedFilteredByPiece map[uint64][]genericMaskedPieceEntry
+	maskedOwnUnfByPiece   map[uint64][]genericMaskedPieceEntry
+	maskedBgUnfByPiece    map[uint64][]genericMaskedPieceEntry
+	maskedFilteredFall    []genericMaskedPieceEntry
+	maskedOwnUnfFall      []genericMaskedPieceEntry
+	maskedBgUnfFall       []genericMaskedPieceEntry
+	maskedFilteredAll     []genericMaskedPieceEntry
+	maskedOwnUnfAll       []genericMaskedPieceEntry
+	maskedBgUnfAll        []genericMaskedPieceEntry
+	maskedFiltPieceMask   uint64
+	maskedOwnPieceMask    uint64
+	maskedBgPieceMask     uint64
+	hasNoiseFiltered      bool
+	hasNoiseOwnUnf        bool
+	hasNoiseBgUnf         bool
+	hasUnmaskedOwn        bool
+
+	// Exact candidate pre-indexes for large (>32) own sets with zero heuristic
+	// cutoffs: AMQP static (exchange, routing_key) buckets and single-text-run
+	// binary frame buckets (with 4-byte binary prefix set and structured-binary
+	// guard for Tier-1 soundness).
+	ownAMQPByRoute        map[string][]*models.Mock
+	ownHasNonStaticAMQP   bool
+	ownBinSingleRunByHash map[uint64][]*models.Mock
+	ownBinPrefixSet       map[uint32]struct{}
+	ownHasStructuredBin   bool
+	ownHasNonSingleRunBin bool
+
+	mu            sync.Mutex
+	gone          []bool
+	firstFiltered int
+	firstOwnUnf   int
+	firstOwnAll   int
+	firstBgUnf    int
+	multiCursor   map[uint64]int
+	narrowAMQPCur map[string]int
+	narrowBinCur  map[uint64]int
+}
+
+func hashMaskedPieceKey(numPieces, pieceIdx int, pieceBytes []byte) uint64 {
+	var h maphash.Hash
+	h.SetSeed(exchangeSeed)
+	var meta [8]byte
+	binary.LittleEndian.PutUint32(meta[0:4], uint32(numPieces))
+	binary.LittleEndian.PutUint32(meta[4:8], uint32(pieceIdx))
+	_, _ = h.Write(meta[:])
+	_, _ = h.Write(pieceBytes)
+	return h.Sum64()
+}
+
+func hashRawBytesKey(b []byte) uint64 {
+	var h maphash.Hash
+	h.SetSeed(exchangeSeed)
+	_, _ = h.Write(b)
+	return h.Sum64()
+}
+
+func pieceCountBit(n int) uint64 {
+	if n <= 0 || n >= 63 {
+		return 1 << 63
+	}
+	return uint64(1) << uint(n)
+}
+
+func decodeUnmaskedPieceBytes(p models.Payload, nc *util.NoiseChecker) ([]byte, bool) {
+	if len(p.Message) != 1 {
+		return nil, false
+	}
+	msg := p.Message[0]
+	if nc.IsNoisy(msg.Data) {
+		return nil, false
+	}
+	if msg.Type == models.String && nc.IsNoisyWithin(msg.Data) {
+		return nil, false
+	}
+	switch msg.Type {
+	case models.String:
+		return []byte(msg.Data), true
+	case binaryPayload:
+		if exceedsBase64DecodedLimit(msg.Data, maxGenericDynamicValBytes) {
+			return nil, false
+		}
+		dec, err := util.DecodeBase64(msg.Data)
+		if err != nil {
+			return nil, false
+		}
+		return dec, true
+	default:
+		return nil, false
+	}
+}
+
+func indexMaskedMockEntry(m *models.Mock, recOrd int, nc *util.NoiseChecker, byPiece map[uint64][]genericMaskedPieceEntry, fall *[]genericMaskedPieceEntry, all *[]genericMaskedPieceEntry, pieceMask *uint64) {
+	if nc == nil {
+		nc = util.NewNoiseChecker(m.Noise)
+	}
+	if hasWholeMaskedBinaryPiece(m.Spec.GenericRequests, nc) {
+		return
+	}
+	entry := genericMaskedPieceEntry{mock: m, nc: nc, recOrd: recOrd}
+	recs := m.Spec.GenericRequests
+	if len(recs) > 0 {
+		if b, ok := decodeUnmaskedPieceBytes(recs[0], nc); ok && len(b) > 0 {
+			n := min(len(b), 8)
+			copy(entry.headAnchor[:n], b[:n])
+			entry.headLen = uint8(n)
+		}
+		if b, ok := decodeUnmaskedPieceBytes(recs[len(recs)-1], nc); ok && len(b) > 0 {
+			n := min(len(b), 8)
+			copy(entry.tailAnchor[:n], b[len(b)-n:])
+			entry.tailLen = uint8(n)
+		}
+	}
+	*pieceMask |= pieceCountBit(len(recs))
+	*all = append(*all, entry)
+	indexed := false
+	for idx, p := range recs {
+		b, ok := decodeUnmaskedPieceBytes(p, nc)
+		if !ok {
+			continue
+		}
+		k := hashMaskedPieceKey(len(recs), idx, b)
+		byPiece[k] = append(byPiece[k], entry)
+		indexed = true
+		break
+	}
+	if !indexed {
+		*fall = append(*fall, entry)
+	}
+}
+
+func (snap *genericStagedSnapshot) isGone(m *models.Mock) bool {
+	if snap == nil || m == nil {
+		return false
+	}
+	slot, ok := snap.mockSlot[m]
+	if !ok {
+		return false
+	}
+	snap.mu.Lock()
+	g := snap.gone[slot]
+	snap.mu.Unlock()
+	return g
+}
+
+func (snap *genericStagedSnapshot) markGone(m *models.Mock) {
+	if snap == nil || m == nil {
+		return
+	}
+	slot, ok := snap.mockSlot[m]
+	if !ok {
+		return
+	}
+	snap.mu.Lock()
+	snap.gone[slot] = true
+	for snap.firstFiltered < len(snap.filtered) {
+		if !snap.gone[snap.mockSlot[snap.filtered[snap.firstFiltered]]] {
+			break
+		}
+		snap.firstFiltered++
+	}
+	for snap.firstOwnUnf < len(snap.ownUnf) {
+		if !snap.gone[snap.mockSlot[snap.ownUnf[snap.firstOwnUnf]]] {
+			break
+		}
+		snap.firstOwnUnf++
+	}
+	for snap.firstOwnAll < len(snap.ownAll) {
+		if !snap.gone[snap.mockSlot[snap.ownAll[snap.firstOwnAll]]] {
+			break
+		}
+		snap.firstOwnAll++
+	}
+	for snap.firstBgUnf < len(snap.bgUnf) {
+		if !snap.gone[snap.mockSlot[snap.bgUnf[snap.firstBgUnf]]] {
+			break
+		}
+		snap.firstBgUnf++
+	}
+	snap.mu.Unlock()
+}
+
+func (snap *genericStagedSnapshot) cursors() (ff, fo, fa, fb int) {
+	if snap == nil {
+		return 0, 0, 0, 0
+	}
+	snap.mu.Lock()
+	ff, fo, fa, fb = snap.firstFiltered, snap.firstOwnUnf, snap.firstOwnAll, snap.firstBgUnf
+	snap.mu.Unlock()
+	return ff, fo, fa, fb
+}
+
+func (snap *genericStagedSnapshot) narrowAMQPSlice(route string) []*models.Mock {
+	bucket := snap.ownAMQPByRoute[route]
+	if len(bucket) == 0 {
+		return nil
+	}
+	snap.mu.Lock()
+	cur := snap.narrowAMQPCur[route]
+	for cur < len(bucket) {
+		if slot, ok := snap.mockSlot[bucket[cur]]; ok && snap.gone[slot] {
+			cur++
+			continue
+		}
+		break
+	}
+	if cur > 0 {
+		if snap.narrowAMQPCur == nil {
+			snap.narrowAMQPCur = make(map[string]int, 8)
+		}
+		snap.narrowAMQPCur[route] = cur
+	}
+	snap.mu.Unlock()
+	if cur >= len(bucket) {
+		return nil
+	}
+	return bucket[cur:]
+}
+
+func (snap *genericStagedSnapshot) narrowBinSlice(h uint64) []*models.Mock {
+	bucket := snap.ownBinSingleRunByHash[h]
+	if len(bucket) == 0 {
+		return nil
+	}
+	snap.mu.Lock()
+	cur := snap.narrowBinCur[h]
+	for cur < len(bucket) {
+		if slot, ok := snap.mockSlot[bucket[cur]]; ok && snap.gone[slot] {
+			cur++
+			continue
+		}
+		break
+	}
+	if cur > 0 {
+		if snap.narrowBinCur == nil {
+			snap.narrowBinCur = make(map[uint64]int, 8)
+		}
+		snap.narrowBinCur[h] = cur
+	}
+	snap.mu.Unlock()
+	if cur >= len(bucket) {
+		return nil
+	}
+	return bucket[cur:]
+}
+
+func (snap *genericStagedSnapshot) pickLiteral(single map[uint64]genericStagedSlot, multi map[uint64][]genericStagedSlot, reqKey uint64, req *sentRequest, refused map[any]struct{}) *models.Mock {
+	if len(single) == 0 && len(multi) == 0 {
+		return nil
+	}
+	if s, ok := single[reqKey]; ok && s.mock != nil {
+		snap.mu.Lock()
+		g := snap.gone[s.slot]
+		snap.mu.Unlock()
+		if !g && (refused == nil || !isRefusedMock(refused, s.mock)) {
+			if req.isRecorded(s.mock.Spec.GenericRequests, nil, true) {
+				return s.mock
+			}
+		}
+	}
+	if multi == nil {
+		return nil
+	}
+	bucket := multi[reqKey]
+	if len(bucket) == 0 {
+		return nil
+	}
+	// Advance a per-bucket cursor past leading gone slots so N identical literal
+	// recordings run in O(1) amortized instead of O(N^2). Every staged mock has
+	// a unique slot index across filtered/ownUnf/bgUnf, so bucket[0].slot
+	// uniquely identifies this bucket with zero collisions.
+	cursorKey := uint64(bucket[0].slot)
+	snap.mu.Lock()
+	start := snap.multiCursor[cursorKey]
+	if start > len(bucket) {
+		start = 0
+	}
+	for start < len(bucket) && (bucket[start].mock == nil || snap.gone[bucket[start].slot]) {
+		start++
+	}
+	if start > 0 {
+		if snap.multiCursor == nil {
+			snap.multiCursor = make(map[uint64]int, 8)
+		}
+		snap.multiCursor[cursorKey] = start
+	}
+	snap.mu.Unlock()
+
+	for i := start; i < len(bucket); i++ {
+		s := bucket[i]
+		if s.mock == nil {
+			continue
+		}
+		if refused != nil && isRefusedMock(refused, s.mock) {
+			continue
+		}
+		snap.mu.Lock()
+		g := snap.gone[s.slot]
+		snap.mu.Unlock()
+		if g {
+			continue
+		}
+		if req.isRecorded(s.mock.Spec.GenericRequests, nil, true) {
+			return s.mock
+		}
+	}
+	return nil
+}
+
+func chunksHeadTail8(reqBuff [][]byte) (head [8]byte, headN int, tail [8]byte, tailN int) {
+	for _, c := range reqBuff {
+		for _, b := range c {
+			if headN >= 8 {
+				break
+			}
+			head[headN] = b
+			headN++
+		}
+		if headN >= 8 {
+			break
+		}
+	}
+	var rev [8]byte
+	for ci := len(reqBuff) - 1; ci >= 0 && tailN < 8; ci-- {
+		c := reqBuff[ci]
+		for bi := len(c) - 1; bi >= 0 && tailN < 8; bi-- {
+			rev[tailN] = c[bi]
+			tailN++
+		}
+	}
+	for i := 0; i < tailN; i++ {
+		tail[i] = rev[tailN-1-i]
+	}
+	return head, headN, tail, tailN
+}
+
+func isRefusedMock(refused map[any]struct{}, m *models.Mock) bool {
+	if len(refused) == 0 {
+		return false
+	}
+	_, skip := refused[genericRefusedKey(m)]
+	return skip
+}
+
+func (snap *genericStagedSnapshot) pickMasked(byPiece map[uint64][]genericMaskedPieceEntry, fall []genericMaskedPieceEntry, all []genericMaskedPieceEntry, pieceMask uint64, hasNoise bool, reqBuff [][]byte, req *sentRequest, refused map[any]struct{}) *models.Mock {
+	if !hasNoise {
+		return nil
+	}
+	liveHead, liveHeadN, liveTail, liveTailN := chunksHeadTail8(reqBuff)
+	bestOrd := int(^uint(0) >> 1)
+	var bestMock *models.Mock
+	tryEntry := func(e genericMaskedPieceEntry) {
+		if e.recOrd >= bestOrd {
+			return
+		}
+		// Exact prefix/suffix anchor filter (holds across arbitrary TCP
+		// rechunking because an unmasked first/last recorded piece must match
+		// the joined live stream's leading/trailing bytes verbatim).
+		if e.headLen > 0 {
+			hn := int(e.headLen)
+			if liveHeadN < hn || !bytes.Equal(liveHead[:hn], e.headAnchor[:hn]) {
+				return
+			}
+		}
+		if e.tailLen > 0 {
+			tn := int(e.tailLen)
+			if liveTailN < tn || !bytes.Equal(liveTail[liveTailN-tn:liveTailN], e.tailAnchor[:tn]) {
+				return
+			}
+		}
+		if snap.isGone(e.mock) {
+			return
+		}
+		if isRefusedMock(refused, e.mock) {
+			return
+		}
+		if req.isRecordedMasked(e.mock.Spec.GenericRequests, e.nc) {
+			bestOrd = e.recOrd
+			bestMock = e.mock
+		}
+	}
+	if len(byPiece) > 0 && len(reqBuff) > 0 {
+		for idx, piece := range reqBuff {
+			k := hashMaskedPieceKey(len(reqBuff), idx, piece)
+			for _, e := range byPiece[k] {
+				tryEntry(e)
+			}
+		}
+	}
+	for _, e := range fall {
+		tryEntry(e)
+	}
+	// If TCP coalescing/splitting could match a recorded masked mock with a
+	// different chunk boundary or chunk count that precedes bestOrd, scan `all`
+	// in ascending recOrd order up to bestOrd to preserve exact recorded order.
+	liveBit := pieceCountBit(len(reqBuff))
+	if pieceMask != 0 && (len(reqBuff) >= 2 || (pieceMask&^liveBit) != 0) {
+		for _, e := range all {
+			if e.recOrd >= bestOrd {
+				break
+			}
+			tryEntry(e)
+		}
+	}
+	return bestMock
+}
+
 type genericDynamicEchoState struct {
-	mu                   sync.Mutex
-	ownConsumeMu         sync.Mutex
-	epoch                uint64
-	parsed               map[*models.Mock]*preparedGenericPayload
-	parsedBytes          int
-	scopes               map[genericDynamicScopeKey]*genericDynamicScopeBindings
-	scopeOrder           []genericDynamicScopeKey
-	setNoticed           bool
-	setUnclearNoticed    bool
-	setIncompleteNoticed bool
+	mu                    sync.Mutex
+	epoch                 uint64
+	parsed                map[*models.Mock]*preparedGenericPayload
+	parsedBytes           int
+	noiseCheckers         map[string]*util.NoiseChecker
+	scopes                map[genericDynamicScopeKey]*genericDynamicScopeBindings
+	scopeOrder            []genericDynamicScopeKey
+	amqpUnitUsed          map[string][]bool
+	stagedSnaps           map[genericStagedSnapKey]*genericStagedSnapshot
+	stagedSnapOrder       []genericStagedSnapKey
+	preparedSelectIDs     map[string]struct{}
+	preparedSelectScanned bool
+	setNoticed            bool
+	setUnclearNoticed     bool
+	setIncompleteNoticed  bool
+	setAMQPNoReplyNoticed bool
+	setLastDoorNoticed    bool
+	setSpentBgNoticed     bool
+	setPagedBgNoticed     bool
+}
+
+func (s *genericDynamicEchoState) getNoiseChecker(patterns []string) *util.NoiseChecker {
+	if len(patterns) == 0 {
+		return nil
+	}
+	if s == nil {
+		return util.NewNoiseChecker(patterns)
+	}
+	key := strings.Join(patterns, "\x00")
+	s.mu.Lock()
+	if s.noiseCheckers != nil {
+		if nc, ok := s.noiseCheckers[key]; ok {
+			s.mu.Unlock()
+			return nc
+		}
+	}
+	s.mu.Unlock()
+	nc := util.NewNoiseChecker(patterns)
+	s.mu.Lock()
+	if s.noiseCheckers == nil {
+		s.noiseCheckers = make(map[string]*util.NoiseChecker, 8)
+	}
+	if len(s.noiseCheckers) < 256 {
+		s.noiseCheckers[key] = nc
+	}
+	s.mu.Unlock()
+	return nc
 }
 
 type genericRootUnwrapper interface {
@@ -367,19 +946,38 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 	if restageEvent {
 		s.scopes = nil
 		s.scopeOrder = nil
+		s.amqpUnitUsed = nil
+		s.stagedSnaps = nil
+		s.stagedSnapOrder = nil
+		s.preparedSelectIDs = nil
+		s.preparedSelectScanned = false
 		s.setNoticed = false
 		s.setUnclearNoticed = false
 		s.setIncompleteNoticed = false
+		s.setAMQPNoReplyNoticed = false
+		s.setLastDoorNoticed = false
+		s.setSpentBgNoticed = false
+		s.setPagedBgNoticed = false
 	}
 	if !hasEpoch || curEpoch == 0 || !integrations.KeptGeneration(curEpoch) || (s.epoch != 0 && curEpoch != s.epoch) {
 		s.epoch = 0
 		s.parsed = nil
 		s.parsedBytes = 0
+		s.noiseCheckers = nil
 		s.scopes = nil
 		s.scopeOrder = nil
+		s.amqpUnitUsed = nil
+		s.stagedSnaps = nil
+		s.stagedSnapOrder = nil
+		s.preparedSelectIDs = nil
+		s.preparedSelectScanned = false
 		s.setNoticed = false
 		s.setUnclearNoticed = false
 		s.setIncompleteNoticed = false
+		s.setAMQPNoReplyNoticed = false
+		s.setLastDoorNoticed = false
+		s.setSpentBgNoticed = false
+		s.setPagedBgNoticed = false
 		return true
 	}
 	return false
@@ -427,11 +1025,21 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.epoch = epoch
 		st.parsed = make(map[*models.Mock]*preparedGenericPayload)
 		st.parsedBytes = 0
+		st.noiseCheckers = nil
 		st.scopes = nil
 		st.scopeOrder = nil
+		st.amqpUnitUsed = nil
+		st.stagedSnaps = nil
+		st.stagedSnapOrder = nil
+		st.preparedSelectIDs = nil
+		st.preparedSelectScanned = false
 		st.setNoticed = false
 		st.setUnclearNoticed = false
 		st.setIncompleteNoticed = false
+		st.setAMQPNoReplyNoticed = false
+		st.setLastDoorNoticed = false
+		st.setSpentBgNoticed = false
+		st.setPagedBgNoticed = false
 		needArm = true
 	}
 	if hasScope {
@@ -495,9 +1103,750 @@ func (s *genericDynamicEchoState) hasBindings(scopeKey genericDynamicScopeKey, h
 	return has
 }
 
+func amqpUnitMapKey(scopeKey genericDynamicScopeKey, hasScope bool, mockName string, inBg bool) string {
+	if inBg || !hasScope {
+		return "bg:" + mockName
+	}
+	return "own:" + scopeKey.scope + "\x00" + mockName
+}
+
+func (s *genericDynamicEchoState) getAMQPUnitUsed(epoch uint64, scopeKey genericDynamicScopeKey, hasScope bool, mockName string, inBg bool, n int) []bool {
+	out := make([]bool, n)
+	if s == nil || n <= 0 {
+		return out
+	}
+	key := amqpUnitMapKey(scopeKey, hasScope, mockName, inBg)
+	s.mu.Lock()
+	if (epoch == 0 || s.epoch == epoch) && s.amqpUnitUsed != nil {
+		if cur, ok := s.amqpUnitUsed[key]; ok && len(cur) == n {
+			copy(out, cur)
+		}
+	}
+	s.mu.Unlock()
+	return out
+}
+
+func (s *genericDynamicEchoState) claimAMQPUnitsAtomic(epoch uint64, claims []amqpUnitClaim) bool {
+	if s == nil || len(claims) == 0 {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if epoch != 0 && s.epoch != epoch {
+		return false
+	}
+	if s.amqpUnitUsed == nil {
+		s.amqpUnitUsed = make(map[string][]bool)
+	}
+	// Verify every requested unit is still unused before marking any of them.
+	for _, cl := range claims {
+		if cl.unitIdx < 0 || cl.unitIdx >= cl.total {
+			return false
+		}
+		if cur, ok := s.amqpUnitUsed[cl.key]; ok && len(cur) == cl.total && cur[cl.unitIdx] {
+			return false
+		}
+	}
+	for _, cl := range claims {
+		cur := s.amqpUnitUsed[cl.key]
+		if len(cur) != cl.total {
+			cur = make([]bool, cl.total)
+			s.amqpUnitUsed[cl.key] = cur
+		}
+		cur[cl.unitIdx] = true
+	}
+	return true
+}
+
+func (s *genericDynamicEchoState) allAMQPUnitsUsed(epoch uint64, scopeKey genericDynamicScopeKey, hasScope bool, mockName string, inBg bool, n int) bool {
+	if s == nil || n <= 0 {
+		return true
+	}
+	key := amqpUnitMapKey(scopeKey, hasScope, mockName, inBg)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if epoch != 0 && s.epoch != epoch {
+		return false
+	}
+	cur, ok := s.amqpUnitUsed[key]
+	if !ok || len(cur) != n {
+		return false
+	}
+	for _, u := range cur {
+		if !u {
+			return false
+		}
+	}
+	return true
+}
+
+func isStructuredOrLengthPrefixedBinary(raw []byte) bool {
+	if len(raw) < 4 {
+		return false
+	}
+	if detectBinaryObjectMagic(raw) >= 0 {
+		return true
+	}
+	if _, ok := parseCassandraPrefixOpcode(raw); ok {
+		return true
+	}
+	if _, ok := parseLDAPBERRequestOp(raw); ok {
+		return true
+	}
+	if len(parseLeadingAMQP091Frames(raw)) > 0 {
+		return true
+	}
+	if len(raw) >= 6 && raw[0] == 0x00 && raw[1] <= 0x10 {
+		// Potential Bolt chunked framing.
+		if _, ok := unchunkBoltMessages(raw); ok {
+			return true
+		}
+	}
+	be := binary.BigEndian.Uint32(raw[:4])
+	le := binary.LittleEndian.Uint32(raw[:4])
+	rem := uint32(len(raw) - 4)
+	if be == rem || le == rem || be == uint32(len(raw)) || le == uint32(len(raw)) {
+		return true
+	}
+	return false
+}
+
+// liveReferencesBoundValue reports whether any scalar string/number/key inside
+// livePrep matches a live value already recorded in sc.revBound. Extracts the
+// live call's scalar tokens outside locks and checks membership in O(live
+// tokens) under a brief lock — zero map copy and zero O(N) revBound scan.
+// For non-UTF8 binary payloads when bindings exist, conservatively returns
+// true so early-stop never skips an echo-bound binary candidate (e.g. raw
+// 16-byte UUIDs, Bolt int64 IDs, protobuf varints, or pure-digit ASCII IDs).
+func (s *genericDynamicEchoState) liveReferencesBoundValue(scopeKey genericDynamicScopeKey, hasScope bool, livePrep *preparedGenericPayload) bool {
+	if s == nil || !hasScope || livePrep == nil {
+		return false
+	}
+	s.mu.Lock()
+	sc := s.scopes[scopeKey]
+	hasRev := sc != nil && len(sc.revBound) > 0
+	s.mu.Unlock()
+	if !hasRev {
+		return false
+	}
+
+	var tokens []string
+	truncated := false
+	addToken := func(sub string) {
+		if sub == "" {
+			return
+		}
+		if len(tokens) >= 512 {
+			truncated = true
+			return
+		}
+		tokens = append(tokens, sub)
+	}
+	isTokenDelim := func(b byte) bool {
+		switch b {
+		case '/', ':', ',', ';', '=', '?', '&', '_', '.', ' ', '\t', '\r', '\n',
+			'"', '\'', '{', '}', '[', ']', '(', ')', '<', '>':
+			return true
+		default:
+			return false
+		}
+	}
+	addTokenWithSubparts := func(tok string) {
+		if tok == "" {
+			return
+		}
+		addToken(tok)
+		// Extract segmented sub-tokens (e.g. "user:<uuid>", "/orders/<uuid>",
+		// "prefix_<id>", "orders.<id>", JSON/XML/SQL/LDAP quoted tokens) so
+		// echo-bound IDs embedded inside compound or punctuated values are
+		// always detected.
+		start := 0
+		hasDelim := false
+		for i := 0; i <= len(tok); i++ {
+			if i == len(tok) || isTokenDelim(tok[i]) {
+				if i < len(tok) {
+					hasDelim = true
+				}
+				if i > start && hasDelim {
+					sub := tok[start:i]
+					if sub != tok {
+						addToken(sub)
+						if di := strings.IndexByte(sub, '-'); di > 0 && di+1 < len(sub) {
+							addToken(sub[di+1:])
+						}
+					}
+				}
+				start = i + 1
+			}
+		}
+		// Also extract suffix after leading '-' (e.g. "ord-<uuid>") while
+		// preserving the full token (including UUIDs with internal '-').
+		if di := strings.IndexByte(tok, '-'); di > 0 && di+1 < len(tok) {
+			addToken(tok[di+1:])
+		}
+	}
+	collectTokens := func(v any) {
+		var raw []string
+		collectJSONScalarStrings(v, &raw, 0, &truncated)
+		for _, s := range raw {
+			addTokenWithSubparts(s)
+		}
+	}
+	if livePrep.isJSON {
+		collectTokens(livePrep.jsonVal)
+	} else if frames, ok := livePrep.getAMQPFrames(); ok {
+		for idx, f := range frames {
+			if f.frameType == 1 && len(f.payload) >= 6 {
+				if s1, next, ok1 := readAMQPShortStr(f.payload, 6); ok1 && s1 != "" {
+					addTokenWithSubparts(s1)
+					if s2, _, ok2 := readAMQPShortStr(f.payload, next); ok2 && s2 != "" {
+						addTokenWithSubparts(s2)
+					}
+				}
+			}
+			if f.frameType == 2 && len(f.payload) >= 14 && binary.BigEndian.Uint16(f.payload[0:2]) == 60 {
+				collectAMQP091PropTokens(f.payload[12:], addTokenWithSubparts)
+			}
+			if f.frameType == 3 && len(f.payload) > 0 {
+				bodyPrep := livePrep.getAMQPBodyPrep(idx, f.payload, false)
+				if bodyPrep.isJSON {
+					collectTokens(bodyPrep.jsonVal)
+				} else if bodyPrep.isUTF8 {
+					for _, line := range bodyPrep.getLines() {
+						toks, _ := splitLineTokens(line.body)
+						for _, tok := range toks {
+							addTokenWithSubparts(tok)
+						}
+					}
+				} else {
+					return true
+				}
+			}
+		}
+	} else if livePrep.isUTF8 {
+		for _, line := range livePrep.getLines() {
+			toks, _ := splitLineTokens(line.body)
+			for _, tok := range toks {
+				addTokenWithSubparts(tok)
+			}
+		}
+	} else {
+		return true
+	}
+	if truncated {
+		return true
+	}
+	if len(tokens) == 0 {
+		return false
+	}
+
+	s.mu.Lock()
+	sc = s.scopes[scopeKey]
+	hit := false
+	if sc != nil && len(sc.revBound) > 0 {
+		for _, tok := range tokens {
+			if _, ok := sc.revBound[tok]; ok {
+				hit = true
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+	return hit
+}
+
+func collectJSONScalarStrings(v any, out *[]string, depth int, truncated *bool) {
+	if depth > maxGenericDynamicJSONDepth || len(*out) >= 256 {
+		if truncated != nil {
+			*truncated = true
+		}
+		return
+	}
+	switch tv := v.(type) {
+	case string:
+		if tv != "" {
+			*out = append(*out, tv)
+		}
+	case json.Number:
+		*out = append(*out, tv.String())
+	case *compiledJSONObj:
+		for _, e := range tv.scalars {
+			if e.key != "" {
+				if len(*out) >= 256 {
+					if truncated != nil {
+						*truncated = true
+					}
+					return
+				}
+				*out = append(*out, e.key)
+			}
+			collectJSONScalarStrings(e.val, out, depth+1, truncated)
+		}
+		for _, e := range tv.containers {
+			if e.key != "" {
+				if len(*out) >= 256 {
+					if truncated != nil {
+						*truncated = true
+					}
+					return
+				}
+				*out = append(*out, e.key)
+			}
+			collectJSONScalarStrings(e.val, out, depth+1, truncated)
+		}
+	case []any:
+		for _, child := range tv {
+			collectJSONScalarStrings(child, out, depth+1, truncated)
+		}
+	}
+}
+
+func collectAMQP091PropTokens(props []byte, add func(string)) {
+	if len(props) < 2 {
+		return
+	}
+	flags := binary.BigEndian.Uint16(props[:2])
+	pos := 2
+	readShort := func() (string, bool) {
+		s, next, ok := readAMQPShortStr(props, pos)
+		if !ok {
+			return "", false
+		}
+		pos = next
+		return s, true
+	}
+	if flags&(1<<15) != 0 { // content-type
+		if _, ok := readShort(); !ok {
+			return
+		}
+	}
+	if flags&(1<<14) != 0 { // content-encoding
+		if _, ok := readShort(); !ok {
+			return
+		}
+	}
+	if flags&(1<<13) != 0 { // headers field-table
+		tbl, next, ok := readAMQPLongBytes(props, pos)
+		if !ok {
+			return
+		}
+		pos = next
+		if parsed, _, ok := parseAMQP091FieldTable(tbl); ok {
+			for _, fv := range parsed {
+				if s, ok := formatAMQP091ScalarText(fv); ok && s != "" {
+					add(s)
+				}
+			}
+		}
+	}
+	if flags&(1<<12) != 0 { // delivery-mode
+		if pos >= len(props) {
+			return
+		}
+		pos++
+	}
+	if flags&(1<<11) != 0 { // priority
+		if pos >= len(props) {
+			return
+		}
+		pos++
+	}
+	if flags&(1<<10) != 0 { // correlation-id
+		s, ok := readShort()
+		if !ok {
+			return
+		}
+		add(s)
+	}
+	if flags&(1<<9) != 0 { // reply-to
+		s, ok := readShort()
+		if !ok {
+			return
+		}
+		add(s)
+	}
+	if flags&(1<<8) != 0 { // expiration
+		s, ok := readShort()
+		if !ok {
+			return
+		}
+		add(s)
+	}
+	if flags&(1<<7) != 0 { // message-id
+		s, ok := readShort()
+		if !ok {
+			return
+		}
+		add(s)
+	}
+	if flags&(1<<6) != 0 { // timestamp
+		if pos+8 > len(props) {
+			return
+		}
+		ts := binary.BigEndian.Uint64(props[pos : pos+8])
+		pos += 8
+		add(strconv.FormatUint(ts, 10))
+	}
+	for _, bit := range []uint16{1 << 5, 1 << 4, 1 << 3, 1 << 2} { // type, user-id, app-id, cluster-id
+		if flags&bit != 0 {
+			s, ok := readShort()
+			if !ok {
+				return
+			}
+			add(s)
+		}
+	}
+}
+
+func extractStaticAMQPPublishRoute(raw []byte) (string, bool) {
+	frames, ok := parseAMQP091Frames(raw)
+	if !ok || len(frames) < 2 {
+		return "", false
+	}
+	var pubCount int
+	var route string
+	for _, f := range frames {
+		if f.frameType == 8 {
+			continue
+		}
+		if f.frameType == 1 {
+			if len(f.payload) < 8 || binary.BigEndian.Uint32(f.payload[0:4]) != (60<<16)|40 {
+				return "", false
+			}
+			pubCount++
+			if pubCount > 1 {
+				return "", false
+			}
+			ex, rk, ok := parseAMQP091PublishExchRK(f.payload)
+			if !ok {
+				return "", false
+			}
+			// Keep any routing key that looks dynamic (UUID, long hex/token) out
+			// of the static route bucket so dynamic routing keys always scan.
+			if looksDynamicRouteToken(ex) || looksDynamicRouteToken(rk) {
+				return "", false
+			}
+			route = ex + "\x00" + rk
+		}
+	}
+	return route, pubCount == 1
+}
+
+func looksDynamicRouteToken(s string) bool {
+	if isUUIDLikeToken(s) {
+		return true
+	}
+	// Do NOT split on '-' so embedded UUIDs (36-char) and ISO dates
+	// (YYYY-MM-DD) stay intact and are detected reliably.
+	for _, seg := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == '.' || r == ':' || r == '/' || r == '_' || r == ' '
+	}) {
+		if isUUIDLikeToken(seg) || isCalendarDateToken(seg) {
+			return true
+		}
+		if len(seg) >= 16 && isAlnumDynamicRouteSeg(seg) {
+			return true
+		}
+		if len(seg) >= 8 && allDigitsASCII(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlnumDynamicRouteSeg(s string) bool {
+	hasDigit := false
+	hasLetter := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasLetter = true
+		case c == '-':
+		default:
+			return false
+		}
+	}
+	return hasDigit && hasLetter
+}
+
+func isUUIDLikeToken(s string) bool {
+	if len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
+		return true
+	}
+	return false
+}
+
+func allDigitsASCII(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func insertLiteralSlot(single map[uint64]genericStagedSlot, multi *map[uint64][]genericStagedSlot, key uint64, s genericStagedSlot) {
+	if existing, exists := single[key]; !exists {
+		single[key] = s
+	} else {
+		if *multi == nil {
+			*multi = make(map[uint64][]genericStagedSlot, 8)
+		}
+		if len((*multi)[key]) == 0 {
+			(*multi)[key] = append((*multi)[key], existing)
+		}
+		(*multi)[key] = append((*multi)[key], s)
+	}
+}
+
+// getOrBuildStagedSnapshot returns the (scopeKey, StagingGeneration)-cached
+// generic snapshot (partitioned into filtered / ownUnf / ownAll / bgUnf + O(1)
+// literal, masked, AMQP-route, and binary-text-run indexes) for db, building
+// it ONCE per (scopeKey, StagingGeneration) outside locks.
+func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockMemDb, scopeKey genericDynamicScopeKey, gen uint64) (*genericStagedSnapshot, error) {
+	if s == nil || gen == 0 || !integrations.KeptGeneration(gen) {
+		return nil, nil
+	}
+	sKey := genericStagedSnapKey{scope: scopeKey, gen: gen}
+	s.mu.Lock()
+	if s.stagedSnaps != nil {
+		if snap, ok := s.stagedSnaps[sKey]; ok {
+			s.mu.Unlock()
+			return snap, nil
+		}
+	}
+	s.mu.Unlock()
+
+	mocks, err := db.GetSessionMocks() //nolint:staticcheck // built once per (scopeKey, StagingGeneration)
+	if err != nil {
+		return nil, err
+	}
+	postGen, okPost := integrations.StagingGenerationOf(db, models.GENERIC)
+
+	// Count buckets first to pre-size maps cleanly and eliminate map rehashes.
+	nFilt, nOwn, nBg := 0, 0, 0
+	for _, m := range mocks {
+		if m == nil || m.Kind != models.GENERIC {
+			continue
+		}
+		if m.TestModeInfo.IsFiltered {
+			nFilt++
+		} else if integrations.InBackground(db, m.Name) {
+			nBg++
+		} else {
+			nOwn++
+		}
+	}
+	totalSlots := nFilt + nOwn + nBg
+	snap := &genericStagedSnapshot{
+		gen:      gen,
+		filtered: make([]*models.Mock, 0, nFilt),
+		ownUnf:   make([]*models.Mock, 0, nOwn),
+		ownAll:   make([]*models.Mock, 0, nFilt+nOwn),
+		bgUnf:    make([]*models.Mock, 0, nBg),
+		mockSlot: make(map[*models.Mock]int, totalSlots),
+		gone:     make([]bool, totalSlots),
+	}
+	if nFilt > 0 {
+		snap.filteredSingle = make(map[uint64]genericStagedSlot, nFilt)
+		snap.maskedFilteredByPiece = make(map[uint64][]genericMaskedPieceEntry)
+	}
+	if nOwn > 0 {
+		snap.ownUnfSingle = make(map[uint64]genericStagedSlot, nOwn)
+		snap.maskedOwnUnfByPiece = make(map[uint64][]genericMaskedPieceEntry)
+	}
+	if nBg > 0 {
+		snap.bgUnfSingle = make(map[uint64]genericStagedSlot, nBg)
+		snap.maskedBgUnfByPiece = make(map[uint64][]genericMaskedPieceEntry)
+	}
+
+	nextSlot := 0
+	for _, m := range mocks {
+		if m == nil || m.Kind != models.GENERIC {
+			continue
+		}
+		if m.TestModeInfo.IsFiltered {
+			slot := nextSlot
+			nextSlot++
+			snap.mockSlot[m] = slot
+			ord := len(snap.filtered)
+			snap.filtered = append(snap.filtered, m)
+			if k, valid := recordedKey(m); valid {
+				insertLiteralSlot(snap.filteredSingle, &snap.filteredMulti, k, genericStagedSlot{mock: m, slot: slot})
+			}
+			if len(m.Noise) > 0 {
+				snap.hasNoiseFiltered = true
+				nc := s.getNoiseChecker(m.Noise)
+				if !hasRedactedRequestNoiseWithNC(m, nc) {
+					snap.hasUnmaskedOwn = true
+				}
+				indexMaskedMockEntry(m, ord, nc, snap.maskedFilteredByPiece, &snap.maskedFilteredFall, &snap.maskedFilteredAll, &snap.maskedFiltPieceMask)
+			} else {
+				snap.hasUnmaskedOwn = true
+			}
+		} else if integrations.InBackground(db, m.Name) {
+			slot := nextSlot
+			nextSlot++
+			snap.mockSlot[m] = slot
+			ord := len(snap.bgUnf)
+			snap.bgUnf = append(snap.bgUnf, m)
+			if k, valid := recordedKey(m); valid {
+				insertLiteralSlot(snap.bgUnfSingle, &snap.bgUnfMulti, k, genericStagedSlot{mock: m, slot: slot})
+			}
+			if len(m.Noise) > 0 {
+				snap.hasNoiseBgUnf = true
+				nc := s.getNoiseChecker(m.Noise)
+				indexMaskedMockEntry(m, ord, nc, snap.maskedBgUnfByPiece, &snap.maskedBgUnfFall, &snap.maskedBgUnfAll, &snap.maskedBgPieceMask)
+			}
+		} else {
+			slot := nextSlot
+			nextSlot++
+			snap.mockSlot[m] = slot
+			ord := len(snap.ownUnf)
+			snap.ownUnf = append(snap.ownUnf, m)
+			if k, valid := recordedKey(m); valid {
+				insertLiteralSlot(snap.ownUnfSingle, &snap.ownUnfMulti, k, genericStagedSlot{mock: m, slot: slot})
+			}
+			if len(m.Noise) > 0 {
+				snap.hasNoiseOwnUnf = true
+				nc := s.getNoiseChecker(m.Noise)
+				if !hasRedactedRequestNoiseWithNC(m, nc) {
+					snap.hasUnmaskedOwn = true
+				}
+				indexMaskedMockEntry(m, ord, nc, snap.maskedOwnUnfByPiece, &snap.maskedOwnUnfFall, &snap.maskedOwnUnfAll, &snap.maskedOwnPieceMask)
+			} else {
+				snap.hasUnmaskedOwn = true
+			}
+		}
+	}
+	snap.ownAll = append(snap.ownAll, snap.filtered...)
+	snap.ownAll = append(snap.ownAll, snap.ownUnf...)
+
+	// Build exact candidate pre-indexes ONLY for large (>32) own sets so large
+	// AMQP publish sets and single-text-run binary sets run in O(1) per call
+	// without any heuristic cutoff.
+	if len(snap.ownAll) > 32 {
+		// Quick check on first mock to avoid decoding 10k JSON mocks unnecessarily.
+		firstRaw, firstOK := recordedPayloadsBytes(snap.ownAll[0].Spec.GenericRequests, maxGenericDynamicValBytes)
+		if firstOK && len(firstRaw) >= 8 && !isUTF8TextPayload(firstRaw) && len(snap.ownAll[0].Noise) == 0 {
+			if _, isAMQP := extractStaticAMQPPublishRoute(firstRaw); isAMQP {
+				byRoute := make(map[string][]*models.Mock, len(snap.ownAll))
+				allStatic := true
+				for _, m := range snap.ownAll {
+					if len(m.Noise) > 0 {
+						allStatic = false
+						break
+					}
+					raw, ok := recordedPayloadsBytes(m.Spec.GenericRequests, maxGenericDynamicValBytes)
+					if !ok {
+						allStatic = false
+						break
+					}
+					route, ok := extractStaticAMQPPublishRoute(raw)
+					if !ok {
+						allStatic = false
+						break
+					}
+					byRoute[route] = append(byRoute[route], m)
+				}
+				if allStatic {
+					snap.ownAMQPByRoute = byRoute
+				} else {
+					snap.ownHasNonStaticAMQP = true
+				}
+			} else if runs := extractBinaryTextRuns(firstRaw); len(runs) == 1 && len(runs[0].data) >= 16 {
+				byRun := make(map[uint64][]*models.Mock, len(snap.ownAll))
+				prefSet := make(map[uint32]struct{}, 4)
+				hasStructuredBin := false
+				allSingle := true
+				for _, m := range snap.ownAll {
+					if len(m.Noise) > 0 {
+						allSingle = false
+						break
+					}
+					raw, ok := recordedPayloadsBytes(m.Spec.GenericRequests, maxGenericDynamicValBytes)
+					if !ok || len(raw) < 4 || isUTF8TextPayload(raw) {
+						allSingle = false
+						break
+					}
+					rs := extractBinaryTextRuns(raw)
+					if len(rs) != 1 || len(rs[0].data) < 16 || rs[0].start < 4 {
+						allSingle = false
+						break
+					}
+					if !hasStructuredBin && isStructuredOrLengthPrefixedBinary(raw) {
+						hasStructuredBin = true
+					}
+					prefSet[binary.BigEndian.Uint32(raw[:4])] = struct{}{}
+					k := hashRawBytesKey(rs[0].data)
+					byRun[k] = append(byRun[k], m)
+				}
+				if allSingle {
+					snap.ownBinSingleRunByHash = byRun
+					snap.ownBinPrefixSet = prefSet
+					snap.ownHasStructuredBin = hasStructuredBin
+				} else {
+					snap.ownHasNonSingleRunBin = true
+				}
+			} else {
+				snap.ownHasNonStaticAMQP = true
+				snap.ownHasNonSingleRunBin = true
+			}
+		} else {
+			snap.ownHasNonStaticAMQP = true
+			snap.ownHasNonSingleRunBin = true
+		}
+	}
+
+	if okPost && postGen == gen && integrations.KeptGeneration(postGen) {
+		s.mu.Lock()
+		if s.stagedSnaps == nil {
+			s.stagedSnaps = make(map[genericStagedSnapKey]*genericStagedSnapshot, 4)
+		}
+		if existing, ok := s.stagedSnaps[sKey]; ok {
+			snap = existing
+		} else {
+			for len(s.stagedSnaps) >= maxGenericDynamicScopes && len(s.stagedSnapOrder) > 0 {
+				oldest := s.stagedSnapOrder[0]
+				s.stagedSnapOrder = s.stagedSnapOrder[1:]
+				delete(s.stagedSnaps, oldest)
+			}
+			s.stagedSnaps[sKey] = snap
+			s.stagedSnapOrder = append(s.stagedSnapOrder, sKey)
+		}
+		s.mu.Unlock()
+	}
+	return snap, nil
+}
+
+func (s *genericDynamicEchoState) invalidateStagedSnapshot(scopeKey genericDynamicScopeKey, gen uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.stagedSnaps != nil {
+		if gen == 0 {
+			s.stagedSnaps = nil
+			s.stagedSnapOrder = nil
+		} else {
+			delete(s.stagedSnaps, genericStagedSnapKey{scope: scopeKey, gen: gen})
+		}
+	}
+	s.mu.Unlock()
+}
+
 const maxGenericAnsweredOwnLiveEntries = 4096
 
 func hashChunksSHA256(chunks [][]byte) ([32]byte, int) {
+	if len(chunks) == 1 {
+		return sha256.Sum256(chunks[0]), len(chunks[0])
+	}
 	h := sha256.New()
 	total := 0
 	for _, ch := range chunks {
@@ -524,15 +1873,64 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 	if st == nil || !hasScope {
 		return consumeGenericMock(serving, db, matched, updated, useOutsidePool, false)
 	}
-	st.ownConsumeMu.Lock()
-	defer st.ownConsumeMu.Unlock()
+	// Hash live request bytes and extract CQL prep ID outside locks so
+	// multi-KB payloads never contend on the state mutex. Never hold a parser
+	// mutex across consumeGenericMock (MockManager.OnConsume hooks may re-enter).
+	digest, total := hashChunksSHA256(reqBuff)
 	if !consumeGenericMock(serving, db, matched, updated, useOutsidePool, false) {
 		return false
 	}
-	digest, total := hashChunksSHA256(reqBuff)
 	if total == 0 {
 		return true
 	}
+	var liveMock *models.Mock
+	var cqlNormDigest [32]byte
+	var cqlNormLen int
+	var cqlNormTS []byte
+	var cqlAnsweredAt time.Time
+	hasCQLNorm := false
+	if total <= 4096 {
+		liveRawCopy := make([]byte, 0, total)
+		for _, c := range reqBuff {
+			liveRawCopy = append(liveRawCopy, c...)
+		}
+		var reqPayload models.Payload
+		if isUTF8TextPayload(liveRawCopy) {
+			reqPayload = models.Payload{
+				Origin:  models.FromClient,
+				Message: []models.OutputBinary{{Type: models.String, Data: string(liveRawCopy)}},
+			}
+		} else {
+			reqPayload = models.Payload{
+				Origin:  models.FromClient,
+				Message: []models.OutputBinary{{Type: binaryPayload, Data: base64.StdEncoding.EncodeToString(liveRawCopy)}},
+			}
+		}
+		answeredAt := integrations.AppClockNow(db, time.Now())
+		liveMock = &models.Mock{
+			Name: matched.Name,
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: answeredAt,
+				GenericRequests:  []models.Payload{reqPayload},
+				GenericResponses: matched.Spec.GenericResponses,
+			},
+		}
+	} else if total <= 64*1024 && looksLikeCQLQueryOrExecutePrefix(reqBuff) {
+		// Keep only a bounded 32-byte SHA-256 digest + optional 8-byte client
+		// timestamp for >4 KiB CQL reads (zero body bytes retained).
+		liveRaw := joinChunksBounded(reqBuff, total)
+		if norm, tsBytes, ok := normalizeCQLForColdCache(liveRaw); ok && len(norm) > 0 {
+			cqlNormDigest = sha256.Sum256(norm)
+			cqlNormLen = len(norm)
+			if len(tsBytes) == 8 {
+				cqlNormTS = append([]byte(nil), tsBytes...)
+			}
+			cqlAnsweredAt = integrations.AppClockNow(db, time.Now())
+			hasCQLNorm = true
+		}
+	}
+	prepID, hasPrepID := extractCQLPreparedSelectResponseID(reqBuff, matched.Spec.GenericResponses)
 	st.mu.Lock()
 	if epoch == 0 || st.epoch == epoch {
 		if st.scopes == nil {
@@ -557,7 +1955,24 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 				liveLen:    total,
 				mock:       matched,
 			})
+			sc.answeredOwnMocks = append(sc.answeredOwnMocks, genericAnsweredOwnEntry{
+				mock:          matched,
+				liveMock:      liveMock,
+				cqlNormDigest: cqlNormDigest,
+				cqlNormLen:    cqlNormLen,
+				cqlNormTS:     cqlNormTS,
+				cqlAnsweredAt: cqlAnsweredAt,
+				hasCQLNorm:    hasCQLNorm,
+			})
 			sc.answeredOwnCount++
+		}
+		if hasPrepID {
+			if st.preparedSelectIDs == nil {
+				st.preparedSelectIDs = make(map[string]struct{}, 8)
+			}
+			if len(st.preparedSelectIDs) < 1024 {
+				st.preparedSelectIDs[prepID] = struct{}{}
+			}
 		}
 	}
 	st.mu.Unlock()
@@ -575,8 +1990,8 @@ func lookupAnsweredOwnLive(db integrations.MockMemDb, reqBuff [][]byte, reqKey u
 	if st == nil || !hasScope {
 		return nil, false
 	}
-	st.ownConsumeMu.Lock()
-	defer st.ownConsumeMu.Unlock()
+	// Compute SHA-256 digest outside locks.
+	digest, total := hashChunksSHA256(reqBuff)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	sc := st.scopes[scopeKey]
@@ -587,13 +2002,244 @@ func lookupAnsweredOwnLive(db integrations.MockMemDb, reqBuff [][]byte, reqKey u
 	if len(bucket) == 0 {
 		return nil, false
 	}
-	digest, total := hashChunksSHA256(reqBuff)
 	for i := len(bucket) - 1; i >= 0; i-- {
 		if bucket[i].mock != nil && bucket[i].liveLen == total && bucket[i].liveDigest == digest {
 			return bucket[i].mock, true
 		}
 	}
 	return nil, false
+}
+
+func scanPreparedSelectIDsIntoSet(db integrations.MockMemDb, st *genericDynamicEchoState, epoch uint64) {
+	if db == nil || st == nil {
+		return
+	}
+	found := make(map[string]struct{})
+	visitMock := func(m *models.Mock) {
+		if m == nil || m.Kind != models.GENERIC || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
+			return
+		}
+		if prepID, ok := extractCQLPreparedSelectIDFromMock(m); ok {
+			if len(found) < 1024 {
+				found[prepID] = struct{}{}
+			}
+		}
+	}
+	whole, err := integrations.RangeAllRecordedSet(db, func(_ string, load func() (*models.Mock, error)) bool {
+		m, lerr := load()
+		if lerr != nil || m == nil {
+			return true
+		}
+		if m.Kind != models.GENERIC {
+			return true
+		}
+		visitMock(m)
+		return len(found) < 1024
+	})
+	if err != nil || !whole {
+		if sm, serr := db.GetSessionMocks(); serr == nil { //nolint:staticcheck // fallback scan when SetRecordedAll is absent
+			for _, m := range sm {
+				visitMock(m)
+			}
+		}
+		for _, m := range integrations.SpentBackground(db, models.GENERIC) {
+			visitMock(m)
+		}
+	}
+	st.mu.Lock()
+	if epoch == 0 || st.epoch == epoch {
+		if len(found) > 0 {
+			if st.preparedSelectIDs == nil {
+				st.preparedSelectIDs = make(map[string]struct{}, len(found))
+			}
+			for id := range found {
+				if len(st.preparedSelectIDs) < 1024 {
+					st.preparedSelectIDs[id] = struct{}{}
+				}
+			}
+		}
+		if err == nil && whole {
+			st.preparedSelectScanned = true
+		}
+	}
+	st.mu.Unlock()
+}
+
+func isKnownPreparedSelectExecute(db integrations.MockMemDb, reqBuff [][]byte) bool {
+	if db == nil || len(reqBuff) == 0 || integrations.OutsideTestView(db) {
+		return false
+	}
+	bare, v5Framed := looksLikeCQLRequestPrefix(reqBuff, 0x0a)
+	if !bare && !v5Framed {
+		return false
+	}
+	raw := joinChunksPrefix(reqBuff, 64*1024)
+	if v5Framed {
+		if inner, ok := unwrapCassandraV5Frames(raw); ok {
+			raw = inner
+		} else if !bare {
+			return false
+		}
+	}
+	prepID, ok := parseCassandraExecutePrepID(raw)
+	if !ok || len(prepID) == 0 {
+		return false
+	}
+	st, epoch, _, _ := getGenericDynamicEcho(db)
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	_, found := st.preparedSelectIDs[string(prepID)]
+	scanned := st.preparedSelectScanned
+	st.mu.Unlock()
+	if found {
+		return true
+	}
+	if !scanned {
+		scanPreparedSelectIDsIntoSet(db, st, epoch)
+		st.mu.Lock()
+		_, found = st.preparedSelectIDs[string(prepID)]
+		st.mu.Unlock()
+	}
+	return found
+}
+
+// findAnsweredOwnDynamicRead searches already-answered own mocks in this test
+// scope (latest first), comparing the incoming live call against the LIVE
+// request bytes each recording actually answered (not its recorded bytes) so a
+// later-day read for date D-1 never collides with a recording of D-1 that
+// already answered live call D. Never called for writes.
+func looksLikeCQLQueryOrExecutePrefix(reqBuff [][]byte) bool {
+	if b, v5 := looksLikeCQLRequestPrefix(reqBuff, 0x0a); b || v5 {
+		return true
+	}
+	b, v5 := looksLikeCQLRequestPrefix(reqBuff, 0x07)
+	return b || v5
+}
+
+// findNormalizedAnsweredOwnRead checks this test's already-answered own reads
+// (latest first) for a normalized-equal live request (AMQP setup, CQL without
+// stream ID & verified client timestamp, LDAP without message ID) BEFORE
+// checking background or cross-test pools.
+func findNormalizedAnsweredOwnRead(db integrations.MockMemDb, reqBuff [][]byte, baseOpts dynamicval.Options) (*models.Mock, bool) {
+	if db == nil || len(reqBuff) == 0 || integrations.OutsideTestView(db) {
+		return nil, false
+	}
+	probe, ok := prepareNormalizedLiveReadProbe(reqBuff)
+	if !ok || (!probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm) {
+		return nil, false
+	}
+	st, _, scopeKey, hasScope := getGenericDynamicEcho(db)
+	if st == nil || !hasScope {
+		return nil, false
+	}
+	st.mu.Lock()
+	sc := st.scopes[scopeKey]
+	var entries []genericAnsweredOwnEntry
+	if sc != nil && len(sc.answeredOwnMocks) > 0 {
+		entries = make([]genericAnsweredOwnEntry, len(sc.answeredOwnMocks))
+		copy(entries, sc.answeredOwnMocks)
+	}
+	st.mu.Unlock()
+	if len(entries) == 0 {
+		return nil, false
+	}
+	var liveCQLDigest [32]byte
+	if probe.hasCQLNorm && len(probe.cqlNorm) > 0 {
+		liveCQLDigest = sha256.Sum256(probe.cqlNorm)
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		m := entry.mock
+		if m == nil || models.IsMessageDelivery(m) || hasGenericMorePagesMark(m.Spec.GenericResponses) {
+			continue
+		}
+		if entry.liveMock != nil {
+			if recRaw, okRec := recordedPayloadsBytes(entry.liveMock.Spec.GenericRequests, 64*1024); okRec {
+				if probe.matchesRaw(recRaw, entry.liveMock.Spec.ReqTimestampMock, baseOpts) {
+					return m, true
+				}
+			}
+		} else if entry.hasCQLNorm && probe.hasCQLNorm && entry.cqlNormLen == len(probe.cqlNorm) && entry.cqlNormDigest == liveCQLDigest {
+			tsOK := len(entry.cqlNormTS) == len(probe.cqlTS)
+			if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, probe.cqlTS) {
+				tsOpts := baseOpts
+				tsOpts.RecordedAt = entry.cqlAnsweredAt
+				_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, probe.cqlTS, true, tsOpts)
+			}
+			if tsOK {
+				return m, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, reqBuff [][]byte, baseOpts dynamicval.Options, logger *zap.Logger, allowUnclear bool) (*models.Mock, genericDynamicMatchOutcome, bool) {
+	if db == nil || len(reqBuff) == 0 || integrations.OutsideTestView(db) {
+		return nil, genericDynamicMatchOutcome{}, false
+	}
+	st, _, scopeKey, hasScope := getGenericDynamicEcho(db)
+	if st == nil || !hasScope {
+		return nil, genericDynamicMatchOutcome{}, false
+	}
+	st.mu.Lock()
+	sc := st.scopes[scopeKey]
+	var orig []*models.Mock
+	var liveCands []*models.Mock
+	var largeCQLEntries []genericAnsweredOwnEntry
+	if sc != nil && len(sc.answeredOwnMocks) > 0 {
+		seen := make(map[*models.Mock]struct{}, len(sc.answeredOwnMocks))
+		for i := len(sc.answeredOwnMocks) - 1; i >= 0; i-- {
+			entry := sc.answeredOwnMocks[i]
+			m := entry.mock
+			if m == nil || models.IsMessageDelivery(m) || (allowUnclear && hasGenericMorePagesMark(m.Spec.GenericResponses)) {
+				continue
+			}
+			if _, dup := seen[m]; dup {
+				continue
+			}
+			seen[m] = struct{}{}
+			if entry.liveMock != nil {
+				orig = append(orig, m)
+				liveCands = append(liveCands, entry.liveMock)
+			} else if entry.hasCQLNorm {
+				largeCQLEntries = append(largeCQLEntries, entry)
+			}
+		}
+	}
+	st.mu.Unlock()
+	if len(largeCQLEntries) > 0 {
+		if total := totalBytes(reqBuff); total > 4096 && total <= 64*1024 && looksLikeCQLQueryOrExecutePrefix(reqBuff) {
+			liveRaw := joinChunksBounded(reqBuff, total)
+			if liveNorm, liveTS, ok := normalizeCQLForColdCache(liveRaw); ok && len(liveNorm) > 0 {
+				liveDigest := sha256.Sum256(liveNorm)
+				for _, entry := range largeCQLEntries {
+					if entry.cqlNormLen != len(liveNorm) || entry.cqlNormDigest != liveDigest {
+						continue
+					}
+					tsOK := len(entry.cqlNormTS) == len(liveTS)
+					if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, liveTS) {
+						tsOpts := baseOpts
+						tsOpts.RecordedAt = entry.cqlAnsweredAt
+						_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, liveTS, true, tsOpts)
+					}
+					if tsOK {
+						return entry.mock, genericDynamicMatchOutcome{index: 0}, true
+					}
+				}
+			}
+		}
+	}
+	if len(liveCands) == 0 {
+		return nil, genericDynamicMatchOutcome{}, false
+	}
+	out := findDynamicValMatchOutcomeInternal(ctx, liveCands, reqBuff, db, baseOpts, logger, true, allowUnclear)
+	if out.index == -1 {
+		return nil, genericDynamicMatchOutcome{}, false
+	}
+	return orig[out.index], out, true
 }
 
 func recordGenericDynamicBindings(db integrations.MockMemDb, out genericDynamicMatchOutcome) {
@@ -818,6 +2464,8 @@ type genericDynamicFit struct {
 	idx                 int
 	mock                *models.Mock
 	recPrep             *preparedGenericPayload
+	recPrefix           []byte
+	recTotal            int
 	recordedAt          time.Time
 	bindings            []genericDynamicBinding
 	usedDyn             bool
@@ -830,6 +2478,10 @@ type genericDynamicFit struct {
 	unclearReason       string
 	opaqueBinaryDiff    bool
 	cassExecDiff        bool
+	framedTextDiff      bool
+	oversizedBinary     bool
+	wholeBinaryMasked   bool
+	idMatchScore        int
 }
 
 func (f genericDynamicFit) isOpaqueBinaryDiff() bool {
@@ -838,6 +2490,10 @@ func (f genericDynamicFit) isOpaqueBinaryDiff() bool {
 
 func (f genericDynamicFit) isCassandraExecuteDiff() bool {
 	return !f.isOpaqueBinaryDiff() && (f.cassExecDiff || f.unclearReason == "cassandra_execute_diff")
+}
+
+func (f genericDynamicFit) isFramedTextDiff() bool {
+	return !f.isOpaqueBinaryDiff() && !f.isCassandraExecuteDiff() && (f.framedTextDiff || f.unclearReason == "binary_framed_text")
 }
 
 const minBinaryFrameDiffSim = 0.4
@@ -859,12 +2515,16 @@ func binaryFitSimilarity(f genericDynamicFit, liveBytes []byte, liveStream byteS
 			return sim
 		}
 	}
-	if f.recPrep == nil || len(f.recPrep.raw) == 0 {
+	recBytes := f.recPrefix
+	if f.recPrep != nil && len(f.recPrep.raw) > 0 {
+		recBytes = f.recPrep.raw
+	}
+	if len(recBytes) == 0 {
 		return 0
 	}
 	return exactJaccardStreams(
-		len(f.recPrep.raw),
-		chunksByteStream([][]byte{f.recPrep.raw}),
+		len(recBytes),
+		chunksByteStream([][]byte{recBytes}),
 		len(liveBytes),
 		liveStream,
 		minSim,
@@ -887,14 +2547,35 @@ func pickMostSimilarBinaryFitWithFloor(cands []genericDynamicFit, liveBytes []by
 	var old [][][]byte
 	bestIdx := -1
 	bestSim := minSim
+	bestID := -1
+	bestLenDiff := math.MaxInt
+	liveTotal := totalBytes(reqBuffs)
+	if liveTotal == 0 {
+		liveTotal = len(liveBytes)
+	}
 	for i, f := range cands {
-		if (f.recPrep == nil || len(f.recPrep.raw) == 0) && (f.mock == nil || len(f.mock.Spec.GenericRequests) == 0) {
+		if (f.recPrep == nil || len(f.recPrep.raw) == 0) && len(f.recPrefix) == 0 && (f.mock == nil || len(f.mock.Spec.GenericRequests) == 0) {
 			continue
 		}
-		sim := binaryFitSimilarity(f, liveBytes, liveStream, req, reqBuffs, bestSim, &scratch, &old)
-		if sim > bestSim {
+		sim := binaryFitSimilarity(f, liveBytes, liveStream, req, reqBuffs, bestSim-1e-9, &scratch, &old)
+		lenDiff := 0
+		if f.recTotal > 0 {
+			lenDiff = f.recTotal - liveTotal
+			if lenDiff < 0 {
+				lenDiff = -lenDiff
+			}
+		}
+		if sim > bestSim+1e-9 {
 			bestSim = sim
 			bestIdx = i
+			bestID = f.idMatchScore
+			bestLenDiff = lenDiff
+		} else if bestIdx != -1 && sim >= bestSim-1e-9 && sim >= minSim {
+			if f.idMatchScore > bestID || (f.idMatchScore == bestID && f.oversizedBinary && lenDiff < bestLenDiff) {
+				bestIdx = i
+				bestID = f.idMatchScore
+				bestLenDiff = lenDiff
+			}
 		}
 	}
 	if bestIdx == -1 {
@@ -907,24 +2588,55 @@ func pickMostSimilarBinaryFitWithFloor(cands []genericDynamicFit, liveBytes []by
 }
 
 func pickTieredGenericDynamicFit(cands []genericDynamicFit, liveBytes []byte, reqBuffs [][]byte) (genericDynamicFit, bool) {
-	var cassFits, binFits []genericDynamicFit
+	var normalFits, framedFits, binFits, oversizedFits, wholeMaskedFits []genericDynamicFit
 	for _, f := range cands {
 		switch {
+		case f.wholeBinaryMasked:
+			wholeMaskedFits = append(wholeMaskedFits, f)
+		case f.oversizedBinary:
+			oversizedFits = append(oversizedFits, f)
 		case f.isOpaqueBinaryDiff():
 			binFits = append(binFits, f)
-		case f.isCassandraExecuteDiff():
-			cassFits = append(cassFits, f)
+		case f.isCassandraExecuteDiff() || f.isFramedTextDiff():
+			framedFits = append(framedFits, f)
 		default:
-			return f, true
+			normalFits = append(normalFits, f)
 		}
 	}
-	if len(cassFits) > 0 {
-		if best, ok := pickMostSimilarBinaryFitWithFloor(cassFits, liveBytes, reqBuffs, -1.0); ok {
+	// Tier 1: normal structured fits (prefer highest protocol tie-back
+	// ID match score, preserving recorded order on ties).
+	if len(normalFits) > 0 {
+		best := normalFits[0]
+		for _, f := range normalFits[1:] {
+			if f.idMatchScore > best.idMatchScore {
+				best = f
+			}
+		}
+		return best, true
+	}
+	// Tier 2: Cassandra EXECUTE & Cassandra v5 / binary_framed_text fits ranked
+	// by similarity with no floor (so parallel v5 queries pick each its own row).
+	if len(framedFits) > 0 {
+		if best, ok := pickMostSimilarBinaryFitWithFloor(framedFits, liveBytes, reqBuffs, -1.0); ok {
 			return best, true
 		}
 	}
+	// Tier 3: opaque binary frame diffs ranked by v3.13.23 similarity with 0.4 floor.
 	if len(binFits) > 0 {
-		return pickMostSimilarBinaryFitWithFloor(binFits, liveBytes, reqBuffs, minBinaryFrameDiffSim)
+		if best, ok := pickMostSimilarBinaryFitWithFloor(binFits, liveBytes, reqBuffs, minBinaryFrameDiffSim); ok {
+			return best, true
+		}
+	}
+	// Tier 4: oversized >2 MiB binary fits always rank AFTER every normal
+	// fit, ordered by prefix similarity and closest length.
+	if len(oversizedFits) > 0 {
+		if best, ok := pickMostSimilarBinaryFitWithFloor(oversizedFits, liveBytes, reqBuffs, -1.0); ok {
+			return best, true
+		}
+	}
+	// Tier 5: whole-masked binary recordings rank dead last.
+	if len(wholeMaskedFits) > 0 {
+		return wholeMaskedFits[0], true
 	}
 	return genericDynamicFit{}, false
 }
@@ -968,10 +2680,22 @@ func pickBestGenericDynamicFit(fits []genericDynamicFit, liveBytes []byte, reqBu
 // in app-minted, unclear, or reordered places) using baseOpts built ONCE at
 // call arrival and decoding liveBytes at most ONCE.
 func findDynamicValMatchOutcomeWithOpts(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger) genericDynamicMatchOutcome {
-	return findDynamicValMatchOutcomeInternal(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true)
+	return findDynamicValMatchOutcomeInternalWithHints(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true, false, nil)
+}
+
+func findDynamicValMatchOutcomeWithOptsSkipping(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, allMasked bool, skipFn func(*models.Mock) bool) genericDynamicMatchOutcome {
+	return findDynamicValMatchOutcomeInternalWithHints(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true, allMasked, skipFn)
 }
 
 func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear bool) genericDynamicMatchOutcome {
+	return findDynamicValMatchOutcomeInternalWithHints(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, false, nil)
+}
+
+func findDynamicValMatchOutcomeInternalSkipping(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear bool, skipFn func(*models.Mock) bool) genericDynamicMatchOutcome {
+	return findDynamicValMatchOutcomeInternalWithHints(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, false, skipFn)
+}
+
+func findDynamicValMatchOutcomeInternalWithHints(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear, allMasked bool, skipFn func(*models.Mock) bool) genericDynamicMatchOutcome {
 	none := genericDynamicMatchOutcome{index: -1}
 	if ctx != nil && ctx.Err() != nil {
 		return none
@@ -997,24 +2721,58 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 	var liveBytes []byte
 	var livePrep *preparedGenericPayload
 	var livePrefix []byte
+	var liveOversizedPrep *preparedOversizedPrefix
 	liveOversized := total > maxGenericDynamicValBytes
 	if liveOversized {
 		livePrefix = joinChunksPrefix(reqBuffs, oversizedPrefixBytes)
+		// Parse the live 64 KiB prefix ONCE per call and reuse across all candidates.
+		liveOversizedPrep = prepareOversizedPrefix(livePrefix, total)
 	} else {
 		liveBytes = joinChunksBounded(reqBuffs, total)
-		livePrep = prepareGenericPayload(liveBytes, true)
+		livePrep = getOrPrepareLivePayload(ctx, liveBytes)
+	}
+	liveHasBoundRef := scopeHasBindings && matchEcho.liveReferencesBoundValue(scopeKey, matchHasScope, livePrep)
+	liveRawForID := liveBytes
+	if len(liveRawForID) == 0 {
+		liveRawForID = livePrefix
+	}
+	liveHasTieID := false
+	liveMaxTieID := 0
+	if len(liveRawForID) >= 7 {
+		if _, hasCh, _, hasTag, cid := extractAMQP091TieBreakIDs(liveRawForID); hasCh || hasTag || cid != "" {
+			liveHasTieID = true
+			if hasCh {
+				liveMaxTieID += 4
+			}
+			if cid != "" {
+				liveMaxTieID += 2
+			}
+			if hasTag {
+				liveMaxTieID += 2
+			}
+		} else if _, ok := extractCassandraStreamID(liveRawForID); ok {
+			liveHasTieID = true
+			liveMaxTieID = 4
+		} else if _, ok := extractLDAPMessageID(liveRawForID); ok {
+			liveHasTieID = true
+			liveMaxTieID = 4
+		}
 	}
 
 	var orderedAppFits []genericDynamicFit
 	var reorderedAppFits []genericDynamicFit
 	var unclearFits []genericDynamicFit
 	totalWork := 0
+	largeCandSet := len(tcsMocks) > 32
 
 	for idx, mock := range tcsMocks {
 		if ctx != nil && ctx.Err() != nil {
 			return none
 		}
 		if mock == nil || len(mock.Spec.GenericRequests) == 0 {
+			continue
+		}
+		if skipFn != nil && skipFn(mock) {
 			continue
 		}
 		if totalWork > maxGenericDynamicTotalNodes {
@@ -1039,33 +2797,54 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 		candLivePrep := livePrep
 		var candNoise *util.NoiseChecker
 		usedMasked := false
-		if !liveOversized && !hasRedactedRequestNoise(mock) {
+		wholeBinMasked := false
+		var mockNC *util.NoiseChecker
+		hasRedactedNoise := false
+		if len(mock.Noise) > 0 {
+			mockNC = echo.getNoiseChecker(mock.Noise)
+			hasRedactedNoise = hasRedactedRequestNoiseWithNC(mock, mockNC)
+		}
+		if !liveOversized && !hasRedactedNoise {
 			recPrep = echo.getOrPrepareCandidate(mock, echoEpoch)
 		}
-		if liveOversized || (recPrep == nil && recordedPayloadsExceedsLimit(mock.Spec.GenericRequests, maxGenericDynamicValBytes)) {
-			recPrefix, recTotal, decOK := recordedPayloadsPrefix(mock.Spec.GenericRequests, oversizedPrefixBytes)
+		if liveOversized || (recPrep == nil && !hasRedactedNoise && recordedPayloadsExceedsLimit(mock.Spec.GenericRequests, maxGenericDynamicValBytes)) {
+			var recPrefix []byte
+			var recTotal int
+			var decOK bool
+			if recPrep != nil && len(recPrep.raw) > 0 {
+				recPrefix = recPrep.raw
+				if len(recPrefix) > oversizedPrefixBytes {
+					recPrefix = recPrefix[:oversizedPrefixBytes]
+				}
+				recTotal = len(recPrep.raw)
+				decOK = true
+			} else {
+				recPrefix, recTotal, decOK = recordedPayloadsPrefix(mock.Spec.GenericRequests, oversizedPrefixBytes)
+			}
 			if !decOK {
 				unclearFits = append(unclearFits, genericDynamicFit{
-					idx:           idx,
-					recordedAt:    mock.Spec.ReqTimestampMock,
-					usedDyn:       true,
-					anyUnclear:    true,
-					unclearField:  "payload",
-					unclearReason: "decode_unclear",
+					idx:             idx,
+					mock:            mock,
+					recordedAt:      mock.Spec.ReqTimestampMock,
+					usedDyn:         true,
+					anyUnclear:      true,
+					unclearField:    "payload",
+					unclearReason:   "decode_unclear",
+					oversizedBinary: true,
 				})
 				continue
 			}
-			lp := livePrefix
-			if lp == nil {
-				lp = liveBytes
+			if liveOversizedPrep == nil {
+				lp := liveBytes
 				if len(lp) > oversizedPrefixBytes {
 					lp = lp[:oversizedPrefixBytes]
 				}
+				liveOversizedPrep = prepareOversizedPrefix(lp, total)
 			}
 			opts := baseOpts
 			opts.RecordedAt = mock.Spec.ReqTimestampMock
 			ovSess := newDynamicMatchSession(ctx, opts, matchEcho, scopeKey, matchHasScope)
-			v := matchOversizedPayloads(ovSess, recPrefix, lp, recTotal, total)
+			v := matchOversizedPayloadsWithLive(ovSess, recPrefix, recTotal, liveOversizedPrep)
 			if ovSess.aborted {
 				return none
 			}
@@ -1073,29 +2852,60 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 			if v.isRefused() {
 				continue
 			}
+			// Oversized binary fits always carry oversizedBinary=true so they
+			// rank AFTER every normal fit, ordered by prefix similarity and length.
+			isOversizedBin := !liveOversizedPrep.isText || !isUTF8TextPayload(recPrefix)
+			idScore := 0
+			if liveHasTieID {
+				idScore = fitIDMatchScore(recPrefix, liveRawForID)
+			}
 			unclearFits = append(unclearFits, genericDynamicFit{
-				idx:           idx,
-				recordedAt:    mock.Spec.ReqTimestampMock,
-				bindings:      ovSess.bindings,
-				usedDyn:       true,
-				echoConflict:  ovSess.echoConflict,
-				anyUnclear:    true,
-				unclearField:  "payload",
-				unclearReason: "size_limit_exceeded",
+				idx:             idx,
+				mock:            mock,
+				recPrep:         recPrep,
+				recPrefix:       recPrefix,
+				recTotal:        recTotal,
+				recordedAt:      mock.Spec.ReqTimestampMock,
+				bindings:        ovSess.bindings,
+				usedDyn:         true,
+				echoConflict:    ovSess.echoConflict,
+				anyUnclear:      true,
+				unclearField:    "payload",
+				unclearReason:   "size_limit_exceeded",
+				oversizedBinary: isOversizedBin,
+				idMatchScore:    idScore,
 			})
 			continue
 		}
 
-		if hasRedactedRequestNoise(mock) {
-			if recUnmasked, liveUnmasked, hasWholeMasked, ok := stripMaskedPiecesForDynamicVal(mock, reqBuffs, liveBytes); ok {
+		if hasRedactedNoise {
+			nc := mockNC
+			wholeBinMasked = hasWholeMaskedBinaryPiece(mock.Spec.GenericRequests, nc)
+			if recUnmasked, liveUnmasked, hasWholeMasked, ok := stripMaskedPiecesForDynamicValWithNC(mock, nc, reqBuffs, liveBytes); ok {
 				recPrep = prepareGenericPayload(recUnmasked, false)
 				candLivePrep = prepareGenericPayload(liveUnmasked, true)
-				candNoise = util.NewNoiseChecker(mock.Noise)
+				candNoise = nc
 				usedMasked = true
+			} else if wholeBinMasked {
+				// All pieces are masked and at least one is a whole-masked
+				// binary piece: treat as Unclear and rank dead last so it
+				// never steals a normal match.
+				unclearFits = append(unclearFits, genericDynamicFit{
+					idx:               idx,
+					mock:              mock,
+					recordedAt:        mock.Spec.ReqTimestampMock,
+					usedDyn:           true,
+					anyUnclear:        true,
+					unclearField:      "masked_binary",
+					unclearReason:     "whole_masked_binary",
+					wholeBinaryMasked: true,
+				})
+				continue
 			} else if hasWholeMasked {
-				if newSentRequest(reqBuffs).isRecordedMasked(mock.Spec.GenericRequests, util.NewNoiseChecker(mock.Noise)) {
+				if newSentRequest(reqBuffs).isRecordedMasked(mock.Spec.GenericRequests, nc) {
 					unclearFits = append(unclearFits, genericDynamicFit{
 						idx:           idx,
+						mock:          mock,
 						recordedAt:    mock.Spec.ReqTimestampMock,
 						usedDyn:       true,
 						anyUnclear:    true,
@@ -1109,16 +2919,27 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 				if recPrep == nil || livePrep == nil {
 					continue
 				}
-				candNoise = util.NewNoiseChecker(mock.Noise)
+				candNoise = nc
 				usedMasked = true
 			}
 		}
 		if recPrep == nil || len(recPrep.raw) == 0 {
 			continue
 		}
-		if candLivePrep.isJSON && recPrep.isJSON && (candLivePrep.jsonKind != recPrep.jsonKind || candLivePrep.jsonLen != recPrep.jsonLen) {
-			totalWork++
-			continue
+		if candLivePrep.isJSON && recPrep.isJSON {
+			if candLivePrep.jsonKind != recPrep.jsonKind {
+				totalWork++
+				continue
+			}
+			if candLivePrep.jsonLen != recPrep.jsonLen {
+				bothDateArr := candLivePrep.jsonKind == 2 &&
+					(candLivePrep.jsonLen == 5 || candLivePrep.jsonLen == 6 || candLivePrep.jsonLen == 7) &&
+					(recPrep.jsonLen == 5 || recPrep.jsonLen == 6 || recPrep.jsonLen == 7)
+				if !bothDateArr {
+					totalWork++
+					continue
+				}
+			}
 		}
 		opts := baseOpts
 		opts.RecordedAt = mock.Spec.ReqTimestampMock
@@ -1132,14 +2953,22 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 		anyUnclear := res.anyUnclear || usedMasked
 		unclearField := res.unclearField
 		unclearReason := res.unclearReason
-		if usedMasked && unclearReason == "" {
+		if wholeBinMasked {
+			unclearField = "masked_binary"
+			unclearReason = "whole_masked_binary"
+		} else if usedMasked && unclearReason == "" {
 			unclearField = "masked_piece"
 			unclearReason = "masked_and_dynamic"
+		}
+		idScore := 0
+		if liveHasTieID {
+			idScore = fitIDMatchScore(recPrep.raw, liveRawForID)
 		}
 		fit := genericDynamicFit{
 			idx:                 idx,
 			mock:                mock,
 			recPrep:             recPrep,
+			recTotal:            len(recPrep.raw),
 			recordedAt:          mock.Spec.ReqTimestampMock,
 			bindings:            res.bindings,
 			usedDyn:             res.usedDyn,
@@ -1152,16 +2981,31 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 			unclearReason:       unclearReason,
 			opaqueBinaryDiff:    res.opaqueBinaryDiff,
 			cassExecDiff:        res.cassExecDiff,
+			framedTextDiff:      res.framedTextDiff,
+			wholeBinaryMasked:   wholeBinMasked,
+			idMatchScore:        idScore,
 		}
 		if anyUnclear {
 			unclearFits = append(unclearFits, fit)
+			// In large (>32) all-masked sets, stop once the first clean masked
+			// fit is provably unbeatable in recorded order (every remaining
+			// candidate is also masked, so none can enter orderedAppFits or
+			// reorderedAppFits).
+			if largeCandSet && allowUnclear && usedMasked && allMasked &&
+				(!res.anyUnclear || baseOpts.IndexIncomplete) &&
+				!fit.echoConflict && !fit.oversizedBinary && !fit.wholeBinaryMasked &&
+				!fit.isOpaqueBinaryDiff() && !fit.isCassandraExecuteDiff() && !fit.isFramedTextDiff() &&
+				(!liveHasBoundRef || fit.usedExistingBinding) &&
+				(!liveHasTieID || fit.idMatchScore >= liveMaxTieID) {
+				break
+			}
 		} else if res.usedArrayReorder {
 			reorderedAppFits = append(reorderedAppFits, fit)
 		} else {
 			orderedAppFits = append(orderedAppFits, fit)
 		}
 		if !useEcho {
-			if !fit.isOpaqueBinaryDiff() {
+			if !fit.isOpaqueBinaryDiff() && !fit.isCassandraExecuteDiff() && !fit.isFramedTextDiff() {
 				break
 			}
 			rankLiveBytes := liveBytes
@@ -1172,11 +3016,18 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 				break
 			}
 		}
-		if !scopeHasBindings && len(orderedAppFits) >= 2 {
-			// When the scope holds no existing echo bindings, no later
-			// candidate can outrank orderedAppFits[0] via usedExistingBinding,
-			// and len >= 2 already establishes lookAlike = true.
-			break
+		// In large (>32) sets, stop once the first orderedAppFit is provably
+		// unbeatable (Tier 1 normal fit, no echo conflict, satisfies any live
+		// scope binding reference, and attains maximum live tie-back ID score).
+		// Small sets (<=32) always scan all candidates so lookAlike notices
+		// reflect every fitting recording.
+		if largeCandSet && len(orderedAppFits) >= 1 {
+			first := orderedAppFits[0]
+			if !first.echoConflict && !first.isOpaqueBinaryDiff() && !first.isCassandraExecuteDiff() && !first.isFramedTextDiff() &&
+				(!liveHasBoundRef || first.usedExistingBinding) &&
+				(!liveHasTieID || first.idMatchScore >= liveMaxTieID) {
+				break
+			}
 		}
 	}
 
@@ -1447,26 +3298,106 @@ func parseLeadingJSONScalars(prefix []byte) (map[string]any, bool) {
 	return out, true
 }
 
+type preparedOversizedPrefix struct {
+	raw        []byte
+	total      int
+	amqpFrames []amqp091Frame
+	isUTF8     bool
+	isText     bool
+	trim       []byte
+	looksJSON  bool
+	jsonScalar map[string]any
+	jsonOK     bool
+	lines      []textLinePart
+	linesDone  bool
+	cassOp     byte
+	isCass     bool
+	ldapOp     byte
+	isLDAP     bool
+	binObj     int
+}
+
+func prepareOversizedPrefix(prefix []byte, total int) *preparedOversizedPrefix {
+	p := &preparedOversizedPrefix{
+		raw:        prefix,
+		total:      total,
+		amqpFrames: stripAMQP091Heartbeats(parseLeadingAMQP091Frames(prefix)),
+		isUTF8:     utf8.Valid(prefix),
+		isText:     isUTF8TextPayload(prefix),
+		binObj:     detectBinaryObjectMagic(prefix),
+	}
+	if op, ok := parseCassandraPrefixOpcode(prefix); ok {
+		p.cassOp, p.isCass = op, true
+	}
+	if op, ok := parseLDAPBERRequestOp(prefix); ok {
+		p.ldapOp, p.isLDAP = op, true
+	}
+	if p.isText {
+		p.trim = bytes.TrimSpace(prefix)
+		p.looksJSON = len(p.trim) > 0 && (p.trim[0] == '{' || p.trim[0] == '[')
+		if len(p.trim) > 0 && p.trim[0] == '{' {
+			p.jsonScalar, p.jsonOK = parseLeadingJSONScalars(p.trim)
+		}
+	}
+	return p
+}
+
+func (p *preparedOversizedPrefix) getLines() []textLinePart {
+	if !p.linesDone {
+		p.linesDone = true
+		p.lines = splitLinesPreserveEOL(string(p.raw))
+		if p.total > len(p.raw) && len(p.lines) > 0 {
+			p.lines = p.lines[:len(p.lines)-1]
+		}
+	}
+	return p.lines
+}
+
+func parseCassandraPrefixOpcode(prefix []byte) (byte, bool) {
+	if len(prefix) < 9 {
+		return 0, false
+	}
+	if inner, ok := unwrapCassandraV5Frames(prefix); ok {
+		prefix = inner
+	}
+	ver := prefix[0]
+	if ver < 0x03 || ver > 0x05 || prefix[1]&^0x0f != 0 {
+		return 0, false
+	}
+	op := prefix[4]
+	switch op {
+	case 0x01, 0x05, 0x07, 0x09, 0x0a, 0x0b, 0x0d, 0x0f:
+		return op, true
+	default:
+		return 0, false
+	}
+}
+
 // matchOversizedPayloads compares bounded prefixes of payloads exceeding
 // maxGenericDynamicValBytes. Any proven closed-list difference found BEFORE
 // the limit refuses; otherwise returns verdictUnclear naming
 // "size_limit_exceeded".
 func matchOversizedPayloads(sess *dynamicMatchSession, recPrefix, livePrefix []byte, recTotal, liveTotal int) genericMatchVerdict {
+	return matchOversizedPayloadsWithLive(sess, recPrefix, recTotal, prepareOversizedPrefix(livePrefix, liveTotal))
+}
+
+func matchOversizedPayloadsWithLive(sess *dynamicMatchSession, recPrefix []byte, recTotal int, livePrep *preparedOversizedPrefix) genericMatchVerdict {
 	if sess.canceled() {
 		return genericMatchVerdict{}
 	}
-	// Check leading complete AMQP 0-9-1 frames inside the prefix.
-	rFrames := parseLeadingAMQP091Frames(recPrefix)
-	lFrames := parseLeadingAMQP091Frames(livePrefix)
+	// Check leading complete AMQP 0-9-1 frames inside the prefix (refuse
+	// AMQP vs non-AMQP; strip heartbeats; ignore channel number).
+	rFrames := stripAMQP091Heartbeats(parseLeadingAMQP091Frames(recPrefix))
+	lFrames := livePrep.amqpFrames
+	if (len(rFrames) > 0) != (len(lFrames) > 0) {
+		return refuseGeneric(reasonCommand, "amqp_frame_type")
+	}
 	if len(rFrames) > 0 && len(lFrames) > 0 {
 		n := min(len(rFrames), len(lFrames))
 		for i := 0; i < n; i++ {
 			rf, lf := rFrames[i], lFrames[i]
 			if rf.frameType != lf.frameType {
 				return refuseGeneric(reasonCommand, "amqp_frame_type")
-			}
-			if rf.channel != lf.channel {
-				return refuseGeneric(reasonCommand, "amqp_channel")
 			}
 			switch rf.frameType {
 			case 1:
@@ -1491,29 +3422,35 @@ func matchOversizedPayloads(sess *dynamicMatchSession, recPrefix, livePrefix []b
 		return sess.markUnclear("payload", "size_limit_exceeded")
 	}
 
-	rUTF8 := utf8.Valid(recPrefix)
-	lUTF8 := utf8.Valid(livePrefix)
-	if rUTF8 && lUTF8 {
+	rIsText := isUTF8TextPayload(recPrefix)
+	lIsText := livePrep.isText
+	// Refuse text vs binary on oversized payloads (unless both carry the
+	// same binary container magic such as an ASCII vs binary-stream PDF).
+	rObj := detectBinaryObjectMagic(recPrefix)
+	if rIsText != lIsText {
+		if rObj >= 0 && rObj == livePrep.binObj {
+			return sess.markUnclear("payload", "size_limit_exceeded")
+		}
+		return refuseGeneric(reasonCommand, "text_vs_binary")
+	}
+	if rIsText && lIsText {
 		rTrim := bytes.TrimSpace(recPrefix)
-		lTrim := bytes.TrimSpace(livePrefix)
 		rLooksJSON := len(rTrim) > 0 && (rTrim[0] == '{' || rTrim[0] == '[')
-		lLooksJSON := len(lTrim) > 0 && (lTrim[0] == '{' || lTrim[0] == '[')
-		if rLooksJSON != lLooksJSON && (recTotal <= maxGenericDynamicValBytes || liveTotal <= maxGenericDynamicValBytes) {
+		if rLooksJSON != livePrep.looksJSON {
 			return refuseGeneric(reasonKeyMismatch, "payload")
 		}
-		if len(rTrim) > 0 && rTrim[0] == '{' && len(lTrim) > 0 && lTrim[0] == '{' {
+		if len(rTrim) > 0 && rTrim[0] == '{' && len(livePrep.trim) > 0 && livePrep.trim[0] == '{' {
 			rScalars, rOK := parseLeadingJSONScalars(rTrim)
-			lScalars, lOK := parseLeadingJSONScalars(lTrim)
-			if rOK && lOK {
+			if rOK && livePrep.jsonOK {
 				keys := make([]string, 0, len(rScalars))
 				for k := range rScalars {
-					if _, exists := lScalars[k]; exists {
+					if _, exists := livePrep.jsonScalar[k]; exists {
 						keys = append(keys, k)
 					}
 				}
 				slices.Sort(keys)
 				for _, k := range keys {
-					if v := matchJSONNodes(sess, k, rScalars[k], lScalars[k], 0); v.isRefused() {
+					if v := matchJSONNodes(sess, k, rScalars[k], livePrep.jsonScalar[k], 0); v.isRefused() {
 						return v
 					}
 					if sess.aborted {
@@ -1525,14 +3462,10 @@ func matchOversizedPayloads(sess *dynamicMatchSession, recPrefix, livePrefix []b
 		}
 		// Non-JSON UTF-8 text: compare complete leading lines inside the prefix.
 		rLines := splitLinesPreserveEOL(string(recPrefix))
-		lLines := splitLinesPreserveEOL(string(livePrefix))
-		// Drop the last possibly truncated line if payload exceeded prefix.
 		if recTotal > len(recPrefix) && len(rLines) > 0 {
 			rLines = rLines[:len(rLines)-1]
 		}
-		if liveTotal > len(livePrefix) && len(lLines) > 0 {
-			lLines = lLines[:len(lLines)-1]
-		}
+		lLines := livePrep.getLines()
 		nLines := min(len(rLines), len(lLines))
 		if nLines > maxGenericDynamicLineCount {
 			nLines = maxGenericDynamicLineCount
@@ -1550,13 +3483,111 @@ func matchOversizedPayloads(sess *dynamicMatchSession, recPrefix, livePrefix []b
 		}
 		return sess.markUnclear("payload", "size_limit_exceeded")
 	}
+
+	// Binary protocol/opcode mismatches refuse before returning size_limit_exceeded.
+	if (rObj >= 0 || livePrep.binObj >= 0) && rObj != livePrep.binObj {
+		return refuseGeneric(reasonCommand, "binary_object_type")
+	}
+	if rOp, rCass := parseCassandraPrefixOpcode(recPrefix); rCass || livePrep.isCass {
+		if rCass && livePrep.isCass && rOp != livePrep.cassOp {
+			return refuseGeneric(reasonCommand, "cassandra_opcode")
+		}
+	}
+	if rLDAPOp, rLDAP := parseLDAPBERRequestOp(recPrefix); rLDAP || livePrep.isLDAP {
+		if rLDAP != livePrep.isLDAP {
+			return refuseGeneric(reasonCommand, "ldap_frame_type")
+		}
+		if rLDAPOp != livePrep.ldapOp {
+			return refuseGeneric(reasonCommand, "ldap_opcode")
+		}
+	}
+	// Memcached binary protocol opcode mismatch (magic 0x80).
+	if len(recPrefix) >= 24 && len(livePrep.raw) >= 24 && recPrefix[0] == 0x80 && livePrep.raw[0] == 0x80 && recPrefix[1] != livePrep.raw[1] {
+		return refuseGeneric(reasonCommand, "memcached_opcode")
+	}
+	// TDS / SQL Server packet type byte mismatch when both are valid TDS headers
+	// (packet types 0x01 SQLBatch, 0x03 RPC, 0x07 BulkLoad, 0x0e TransMgr, 0x12 PreLogin).
+	if len(recPrefix) >= 8 && len(livePrep.raw) >= 8 {
+		rTdsLen := int(binary.BigEndian.Uint16(recPrefix[2:4]))
+		lTdsLen := int(binary.BigEndian.Uint16(livePrep.raw[2:4]))
+		isTDSType := func(b byte) bool {
+			return b == 0x01 || b == 0x03 || b == 0x07 || b == 0x0e || b == 0x10 || b == 0x12
+		}
+		if isTDSType(recPrefix[0]) && isTDSType(livePrep.raw[0]) &&
+			rTdsLen >= 8 && rTdsLen <= 32768 && lTdsLen >= 8 && lTdsLen <= 32768 &&
+			recPrefix[0] != livePrep.raw[0] && (recPrefix[1]&^0x0f) == 0 && (livePrep.raw[1]&^0x0f) == 0 {
+			return refuseGeneric(reasonCommand, "binary_opcode")
+		}
+	}
 	return sess.markUnclear("payload", "size_limit_exceeded")
+}
+
+// judgeMockRefusedByClosedList is the last-door judge wrapper: runs
+// (mock, reqBuff) through judgeGenericPair (obeying the closed refusal list)
+// ctx and work limits) and returns true ONLY when the closed list gives a
+// refusal reason against that recording.
+func judgeMockRefusedByClosedList(ctx context.Context, mockDb integrations.MockMemDb, mock *models.Mock, reqBuff [][]byte, baseOpts dynamicval.Options) bool {
+	if mock == nil || len(mock.Spec.GenericRequests) == 0 || len(reqBuff) == 0 {
+		return true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	echo, _, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
+	opts := baseOpts
+	opts.RecordedAt = mock.Spec.ReqTimestampMock
+	total := totalBytes(reqBuff)
+	var nc *util.NoiseChecker
+	if len(mock.Noise) > 0 {
+		nc = util.NewNoiseChecker(mock.Noise)
+		if hasWholeMaskedBinaryPiece(mock.Spec.GenericRequests, nc) {
+			return false
+		}
+		allNoisy := len(mock.Spec.GenericRequests) > 0
+		for _, p := range mock.Spec.GenericRequests {
+			if len(p.Message) != 1 || !nc.IsNoisy(p.Message[0].Data) {
+				allNoisy = false
+				break
+			}
+		}
+		if allNoisy {
+			return !newSentRequest(reqBuff).isRecordedMasked(mock.Spec.GenericRequests, nc)
+		}
+		if total <= maxGenericDynamicValBytes {
+			liveBytes := joinChunksBounded(reqBuff, total)
+			if recUnmasked, liveUnmasked, _, ok := stripMaskedPiecesForDynamicVal(mock, reqBuff, liveBytes); ok {
+				return judgeGenericPairWithScope(ctx, recUnmasked, liveUnmasked, opts, echo, scopeKey, hasScope, nc).isRefused()
+			}
+			if newSentRequest(reqBuff).isRecordedMasked(mock.Spec.GenericRequests, nc) {
+				return false
+			}
+		}
+	}
+	if total > maxGenericDynamicValBytes || recordedPayloadsExceedsLimit(mock.Spec.GenericRequests, maxGenericDynamicValBytes) {
+		recPrefix, recTotal, decOK := recordedPayloadsPrefix(mock.Spec.GenericRequests, oversizedPrefixBytes)
+		if !decOK {
+			return true
+		}
+		livePrefix := joinChunksPrefix(reqBuff, oversizedPrefixBytes)
+		sess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
+		return matchOversizedPayloads(sess, recPrefix, livePrefix, recTotal, total).isRefused()
+	}
+	recRaw, ok := recordedPayloadsBytes(mock.Spec.GenericRequests, maxGenericDynamicValBytes)
+	if !ok {
+		return true
+	}
+	liveRaw := joinChunksBounded(reqBuff, total)
+	return judgeGenericPairWithScope(ctx, recRaw, liveRaw, opts, echo, scopeKey, hasScope, nc).isRefused()
 }
 
 // judgeGenericPair judges a recorded/live raw byte pair through the closed-list
 // generic verdict engine. Returns verdictSame, verdictAppMade, verdictUnclear,
 // or verdictDifferent(reason, place).
 func judgeGenericPair(ctx context.Context, recRaw, liveRaw []byte, opts dynamicval.Options) genericMatchVerdict {
+	return judgeGenericPairWithScope(ctx, recRaw, liveRaw, opts, nil, genericDynamicScopeKey{}, false, nil)
+}
+
+func judgeGenericPairWithScope(ctx context.Context, recRaw, liveRaw []byte, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, nc *util.NoiseChecker) genericMatchVerdict {
 	if ctx != nil && ctx.Err() != nil {
 		return genericMatchVerdict{}
 	}
@@ -1572,12 +3603,12 @@ func judgeGenericPair(ctx context.Context, recRaw, liveRaw []byte, opts dynamicv
 		if len(lp) > oversizedPrefixBytes {
 			lp = lp[:oversizedPrefixBytes]
 		}
-		sess := newDynamicMatchSession(ctx, opts, nil, genericDynamicScopeKey{}, false)
+		sess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
 		return matchOversizedPayloads(sess, rp, lp, len(recRaw), len(liveRaw))
 	}
 	recPrep := prepareGenericPayload(recRaw, false)
-	livePrep := prepareGenericPayload(liveRaw, false)
-	res := matchGenericDynamicPreparedWithArraysNoise(ctx, recPrep, livePrep, opts, nil, genericDynamicScopeKey{}, false, true, nil, nil)
+	livePrep := getOrPrepareLivePayload(ctx, liveRaw)
+	res := matchGenericDynamicPreparedWithArraysNoise(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, nc, nil)
 	return res.verdict
 }
 
@@ -1652,6 +3683,7 @@ type dynamicMatchResult struct {
 	unclearReason       string
 	opaqueBinaryDiff    bool
 	cassExecDiff        bool
+	framedTextDiff      bool
 }
 
 type dynamicMatchSession struct {
@@ -1676,6 +3708,7 @@ type dynamicMatchSession struct {
 	unclearReason        string
 	opaqueBinaryDiff     bool
 	cassExecDiff         bool
+	framedTextDiff       bool
 	budget               *int
 	embeddedJSONDepth    int
 	noiseChecker         *util.NoiseChecker
@@ -1717,6 +3750,7 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		unclearReason:        s.unclearReason,
 		opaqueBinaryDiff:     s.opaqueBinaryDiff,
 		cassExecDiff:         s.cassExecDiff,
+		framedTextDiff:       s.framedTextDiff,
 		budget:               s.budget,
 		embeddedJSONDepth:    s.embeddedJSONDepth,
 		noiseChecker:         s.noiseChecker,
@@ -1739,6 +3773,7 @@ func (s *dynamicMatchSession) adopt(other *dynamicMatchSession) {
 	s.unclearReason = other.unclearReason
 	s.opaqueBinaryDiff = other.opaqueBinaryDiff
 	s.cassExecDiff = other.cassExecDiff
+	s.framedTextDiff = other.framedTextDiff
 }
 
 func (s *dynamicMatchSession) canceled() bool {
@@ -1770,8 +3805,11 @@ func (s *dynamicMatchSession) markUnclear(field, reason string) genericMatchVerd
 	s.usedDyn = true
 	s.anyUnclear = true
 	s.unclearCount++
-	if reason == "binary_frame_diff" {
+	switch reason {
+	case "binary_frame_diff":
 		s.opaqueBinaryDiff = true
+	case "binary_framed_text":
+		s.framedTextDiff = true
 	}
 	if s.unclearReason == "" {
 		if field == "" {
@@ -1869,22 +3907,24 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 	if recVal == liveVal {
 		return sameVerdict()
 	}
-	if recVal == "" || liveVal == "" {
-		return refuseGeneric(reasonDynamicVal, fieldName)
-	}
-	switch s.checkExistingBinding(recVal, liveVal) {
-	case bindingMatched:
-		return appMadeVerdict()
-	case bindingConflict:
-		// A known echo pair is ONLY an ordering preference, never a hard
-		// refusal. Still refuse if dynamicval itself says Different.
-		verdict, _, _ := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, s.opts)
-		if verdict == dynamicval.VerdictDifferent {
-			return refuseGeneric(reasonDynamicVal, fieldName)
+	// Every leaf — including empty text — reaches dynamicval with fieldName.
+	// its real fieldName; never refuse before consulting the shared judge.
+	// Skip echo-binding lookup/storage for empty strings.
+	if recVal != "" && liveVal != "" {
+		switch s.checkExistingBinding(recVal, liveVal) {
+		case bindingMatched:
+			return appMadeVerdict()
+		case bindingConflict:
+			// A known echo pair is ONLY an ordering preference, never a hard
+			// refusal. Still refuse if dynamicval itself says Different.
+			verdict, _, _ := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, s.opts)
+			if verdict == dynamicval.VerdictDifferent {
+				return refuseGeneric(reasonDynamicVal, fieldName)
+			}
+			s.echoConflict = true
+			s.dynCount++
+			return s.markUnclear(fieldName, "echo_conflict")
 		}
-		s.echoConflict = true
-		s.dynCount++
-		return s.markUnclear(fieldName, "echo_conflict")
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, s.opts)
 	switch verdict {
@@ -1894,7 +3934,7 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		// Timestamps advance continuously on the live clock and must not be pinned
 		// in per-run echo bindings (two calls recorded in the same second can
 		// legitimately replay across a 1-second boundary).
-		if kind != dynamicval.KindTimestamp {
+		if kind != dynamicval.KindTimestamp && recVal != "" && liveVal != "" {
 			s.bindLocal(recVal, liveVal, true)
 		}
 		return appMadeVerdict()
@@ -1959,6 +3999,7 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		unclearReason:       sess.unclearReason,
 		opaqueBinaryDiff:    sess.opaqueBinaryDiff,
 		cassExecDiff:        sess.cassExecDiff,
+		framedTextDiff:      sess.framedTextDiff,
 	}
 }
 
@@ -2039,19 +4080,37 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 			*totalWork += *binSess.budget + 1
 		}
 	}()
-	if handled, v := matchBinaryUUIDSegments(binSess, recPrep.raw, livePrep.raw); handled {
-		return makeDynamicMatchResult(binSess, v, false)
-	}
-	if handled, v := matchAMQP091Frames(binSess, recPrep.raw, livePrep.raw); handled {
+	// Check AMQP 0-9-1 and Neo4j Bolt PackStream frames BEFORE 16-byte binary
+	// UUID windows so a changed accented word/number or PackStream Date 'D'
+	// (0x44) + empty map (0xa0) is never misread as a UUID v4 window.
+	if handled, v := matchAMQP091FramesWithPrep(binSess, recPrep, livePrep); handled {
 		return makeDynamicMatchResult(binSess, v, false)
 	}
 	if hasAMQP091FramePrefix(recPrep.raw) != hasAMQP091FramePrefix(livePrep.raw) {
 		return dynamicMatchResult{verdict: refuseGeneric(reasonCommand, "amqp_frame_type")}
 	}
-	if rOp, rCass := parseCassandraRequestOpcode(recPrep.raw); rCass {
-		if lOp, lCass := parseCassandraRequestOpcode(livePrep.raw); lCass && rOp != lOp {
+	if handled, v := matchBoltPackStreamMessage(binSess, recPrep.raw, livePrep.raw); handled {
+		return makeDynamicMatchResult(binSess, v, false)
+	}
+	if handled, v := matchBinaryUUIDSegments(binSess, recPrep.raw, livePrep.raw); handled {
+		return makeDynamicMatchResult(binSess, v, false)
+	}
+	// Cassandra v5 segment unwrap + CQL STARTUP unordered string map + CQL opcode check.
+	rCQLRaw, rIsV5 := unwrapCassandraV5Frames(recPrep.raw)
+	lCQLRaw, lIsV5 := unwrapCassandraV5Frames(livePrep.raw)
+	if !rIsV5 {
+		rCQLRaw = recPrep.raw
+	}
+	if !lIsV5 {
+		lCQLRaw = livePrep.raw
+	}
+	if rOp, rCass := parseCassandraRequestOpcode(rCQLRaw); rCass {
+		if lOp, lCass := parseCassandraRequestOpcode(lCQLRaw); lCass && rOp != lOp {
 			return dynamicMatchResult{verdict: refuseGeneric(reasonCommand, "cassandra_opcode")}
 		}
+	}
+	if handled, v := matchCQLStartupMap(binSess, rCQLRaw, lCQLRaw); handled {
+		return makeDynamicMatchResult(binSess, v, false)
 	}
 	if rLDAPOp, rLDAP := parseLDAPBERRequestOp(recPrep.raw); rLDAP || func() bool { _, ok := parseLDAPBERRequestOp(livePrep.raw); return ok }() {
 		lLDAPOp, lLDAP := parseLDAPBERRequestOp(livePrep.raw)
@@ -2065,13 +4124,34 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 	if rObj, lObj := detectBinaryObjectMagic(recPrep.raw), detectBinaryObjectMagic(livePrep.raw); (rObj >= 0 || lObj >= 0) && rObj != lObj {
 		return dynamicMatchResult{verdict: refuseGeneric(reasonCommand, "binary_object_type")}
 	}
-	if handled, v := matchBinaryTimestampSegments(binSess, recPrep.raw, livePrep.raw); handled {
+	rTSRaw, lTSRaw := rCQLRaw, lCQLRaw
+	if rOp, rCass := parseCassandraRequestOpcode(rCQLRaw); rCass {
+		if lOp, lCass := parseCassandraRequestOpcode(lCQLRaw); lCass &&
+			rOp == lOp && len(rCQLRaw) == len(lCQLRaw) &&
+			rCQLRaw[0] == lCQLRaw[0] && rCQLRaw[1] == lCQLRaw[1] &&
+			(rCQLRaw[2] != lCQLRaw[2] || rCQLRaw[3] != lCQLRaw[3]) {
+			// CQL stream ID ([2:4]) is connection-local framing; normalize it
+			// before checking whether the remaining body differs solely in a
+			// fresh 8-byte driver timestamp.
+			lCopy := make([]byte, len(lCQLRaw))
+			copy(lCopy, lCQLRaw)
+			lCopy[2], lCopy[3] = rCQLRaw[2], rCQLRaw[3]
+			if bytes.Equal(rCQLRaw, lCopy) {
+				return makeDynamicMatchResult(binSess, appMadeVerdict(), false)
+			}
+			lTSRaw = lCopy
+		}
+	}
+	if handled, v := matchBinaryTimestampSegments(binSess, rTSRaw, lTSRaw); handled {
+		if rIsV5 || lIsV5 {
+			binSess.framedTextDiff = true
+		}
 		return makeDynamicMatchResult(binSess, v, false)
 	}
-	rExecID, rExec := parseCassandraExecutePrepID(recPrep.raw)
-	lExecID, lExec := parseCassandraExecutePrepID(livePrep.raw)
+	rExecID, rExec := parseCassandraExecutePrepID(rCQLRaw)
+	lExecID, lExec := parseCassandraExecutePrepID(lCQLRaw)
 	sameCassExec := rExec && lExec && bytes.Equal(rExecID, lExecID)
-	if handled, v := matchBinaryFramedTextRuns(binSess, recPrep.raw, livePrep.raw); handled {
+	if handled, v := matchBinaryFramedTextRuns(binSess, rCQLRaw, lCQLRaw); handled {
 		if !v.isRefused() && sameCassExec && binSess.anyUnclear {
 			binSess.opaqueBinaryDiff = false
 			binSess.cassExecDiff = true
@@ -2079,6 +4159,12 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 				binSess.unclearField = "cassandra_execute"
 				binSess.unclearReason = "cassandra_execute_diff"
 			}
+		} else if !v.isRefused() && (rIsV5 || lIsV5) && binSess.anyUnclear {
+			// Cassandra v5 frames with differing stream IDs / CRCs / binary
+			// parameters rank by similarity with no floor so parallel queries
+			// return each its own row.
+			binSess.opaqueBinaryDiff = false
+			binSess.framedTextDiff = true
 		}
 		return makeDynamicMatchResult(binSess, v, false)
 	}
@@ -2514,14 +4600,39 @@ func formatAMQP091NumericVal(v amqp091FieldVal) (string, bool) {
 	}
 }
 
+func formatAMQP091ScalarText(v amqp091FieldVal) (string, bool) {
+	if num, ok := formatAMQP091NumericVal(v); ok {
+		return num, true
+	}
+	switch v.kind {
+	case 'S':
+		return string(v.raw), true
+	case 't':
+		if len(v.raw) > 0 && v.raw[0] != 0 {
+			return "true", true
+		}
+		return "false", true
+	case 'V':
+		return "null", true
+	default:
+		return "", false
+	}
+}
+
 func matchAMQP091FieldVal(sess *dynamicMatchSession, key string, rv, lv amqp091FieldVal, depth int) genericMatchVerdict {
 	if rv.kind != lv.kind {
-		rNum, rOK := formatAMQP091NumericVal(rv)
-		lNum, lOK := formatAMQP091NumericVal(lv)
-		if rOK && lOK {
-			return sess.matchDynamicValue(key, rNum, lNum)
+		// Differing numeric wire kinds (e.g. int32 'I' vs int64 'l') reach
+		// dynamicval as plain numbers with the real field name; cross-category
+		// wire type mismatches (e.g. int32 'I' vs string 'S') refuse cleanly.
+		if rNum, rOK := formatAMQP091NumericVal(rv); rOK {
+			if lNum, lOK := formatAMQP091NumericVal(lv); lOK {
+				if rNum == lNum {
+					return sameVerdict()
+				}
+				return sess.matchDynamicValue(key, rNum, lNum)
+			}
 		}
-		return refuseGeneric(reasonDynamicVal, key)
+		return refuseGeneric(reasonKeyMismatch, key)
 	}
 	if bytes.Equal(rv.raw, lv.raw) {
 		return sameVerdict()
@@ -2771,8 +4882,8 @@ func matchAMQP091BasicProperties(sess *dynamicMatchSession, rProps, lProps []byt
 			return v
 		}
 	}
-	if rFlags&(1<<4) != 0 { // user-id
-		if v := matchMeaningShort("user_id"); v.isRefused() {
+	if rFlags&(1<<4) != 0 { // user-id (login name, judged dynamically rather than as a meaning header)
+		if v := matchDynamicShort("user_id"); v.isRefused() {
 			return v
 		}
 	}
@@ -3109,7 +5220,7 @@ func collectAMQP091Body(frames []amqp091Frame, start int, channel uint16) ([]byt
 	return out, end
 }
 
-func matchAMQP091Body(sess *dynamicMatchSession, recBody, liveBody []byte) genericMatchVerdict {
+func matchAMQP091BodyWithPrep(sess *dynamicMatchSession, recOwner, liveOwner *preparedGenericPayload, recIdx, liveIdx int, recBody, liveBody []byte) genericMatchVerdict {
 	if bytes.Equal(recBody, liveBody) {
 		return sameVerdict()
 	}
@@ -3124,8 +5235,19 @@ func matchAMQP091Body(sess *dynamicMatchSession, recBody, liveBody []byte) gener
 		}
 		return matchOversizedPayloads(sess, rp, lp, len(recBody), len(liveBody))
 	}
-	recPrep := prepareGenericPayload(recBody, false)
-	livePrep := prepareGenericPayload(liveBody, false)
+	// Decode recorded AMQP body once per run and live AMQP body once per call
+	// via the owning preparedGenericPayload cache.
+	var recPrep, livePrep *preparedGenericPayload
+	if recOwner != nil && recIdx >= 0 {
+		recPrep = recOwner.getAMQPBodyPrep(recIdx, recBody, false)
+	} else {
+		recPrep = prepareGenericPayload(recBody, false)
+	}
+	if liveOwner != nil && liveIdx >= 0 {
+		livePrep = liveOwner.getAMQPBodyPrep(liveIdx, liveBody, false)
+	} else {
+		livePrep = prepareGenericPayload(liveBody, false)
+	}
 	if recPrep.isUTF8 && livePrep.isUTF8 {
 		if recPrep.isJSON && livePrep.isJSON {
 			return matchJSONNodes(sess, "", recPrep.jsonVal, livePrep.jsonVal, 0)
@@ -3173,22 +5295,29 @@ func matchAMQP091Body(sess *dynamicMatchSession, recBody, liveBody []byte) gener
 }
 
 // matchAMQP091Frames parses and compares AMQP 0-9-1 wire frame sequences
-// (method, content header, content body, heartbeat ending in 0xCE). Frame
-// types, channels, method class+id, and meaning properties (content-type,
-// content-encoding, delivery-mode, priority, user-id) refuse via refuseGeneric;
-// dynamic method names, headers, properties, and bodies are judged via
-// dynamicval without falling through to raw binary text runs.
+// (method, content header, content body, heartbeat ending in 0xCE). Type-8
+// heartbeats are skipped on both sides, and channel numbers are
+// order-only rather than a refusal reason. Frame types, method class+id,
+// and meaning properties (content-type, content-encoding, delivery-mode,
+// priority) refuse via refuseGeneric; dynamic method names, user-id, headers,
+// properties, and bodies are judged via dynamicval without falling through to
+// raw binary text runs.
 func matchAMQP091Frames(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, genericMatchVerdict) {
-	recFrames, rOK := parseAMQP091Frames(recRaw)
+	return matchAMQP091FramesWithPrep(sess, &preparedGenericPayload{raw: recRaw}, &preparedGenericPayload{raw: liveRaw})
+}
+
+func matchAMQP091FramesWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
+	recFramesRaw, rOK := recPrep.getAMQPFrames()
 	if !rOK {
 		return false, genericMatchVerdict{}
 	}
-	liveFrames, lOK := parseAMQP091Frames(liveRaw)
+	liveFramesRaw, lOK := livePrep.getAMQPFrames()
 	if !lOK {
 		// Recorded payload is valid AMQP 0-9-1; walk live frames to detect an
 		// invalid AMQP frame type byte (e.g. 0x04) carrying the 0xCE frame
 		// terminator so corrupted frame types refuse as reasonCommand rather
 		// than falling through to binary text runs.
+		liveRaw := livePrep.raw
 		pos := 0
 		for len(liveRaw)-pos >= 8 {
 			ft := liveRaw[pos]
@@ -3207,6 +5336,12 @@ func matchAMQP091Frames(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool
 		}
 		return false, genericMatchVerdict{}
 	}
+	// Ignore AMQP type-8 heartbeat frames on both sides.
+	recFrames := stripAMQP091Heartbeats(recFramesRaw)
+	liveFrames := stripAMQP091Heartbeats(liveFramesRaw)
+	if len(recFrames) == 0 && len(liveFrames) == 0 {
+		return true, sameVerdict()
+	}
 	probe := sess.clone()
 	ri, li := 0, 0
 	for ri < len(recFrames) && li < len(liveFrames) {
@@ -3223,17 +5358,14 @@ func matchAMQP091Frames(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool
 		if rf.frameType != lf.frameType {
 			return true, refuseGeneric(reasonCommand, "amqp_frame_type")
 		}
-		if rf.channel != lf.channel {
-			return true, refuseGeneric(reasonCommand, "amqp_channel")
-		}
+		// AMQP channel number is order-only (cached connection pool channels
+		// legitimately change channel numbers between runs) and is rewritten
+		// into the served answer; never refuse on rf.channel != lf.channel.
 		switch rf.frameType {
 		case 1: // Method
 			if v := matchAMQP091Method(probe, rf.payload, lf.payload); v.isRefused() {
 				return true, v
 			}
-			ri++
-			li++
-		case 8: // Heartbeat
 			ri++
 			li++
 		case 2: // Content Header (+ following Type-3 Content Body frames)
@@ -3256,6 +5388,7 @@ func matchAMQP091Frames(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool
 			}
 			rBodySize := binary.BigEndian.Uint64(rf.payload[4:12])
 			lBodySize := binary.BigEndian.Uint64(lf.payload[4:12])
+			rBodyIdx, lBodyIdx := ri, li
 			ri++
 			li++
 			var recBody, liveBody []byte
@@ -3273,14 +5406,15 @@ func matchAMQP091Frames(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool
 			} else if !bytes.Equal(rf.payload[12:], lf.payload[12:]) {
 				probe.markUnclear("amqp_properties", "amqp_non_basic_props")
 			}
-			if v := matchAMQP091Body(probe, recBody, liveBody); v.isRefused() {
+			if v := matchAMQP091BodyWithPrep(probe, recPrep, livePrep, rBodyIdx, lBodyIdx, recBody, liveBody); v.isRefused() {
 				return true, v
 			}
 		case 3: // Standalone Content Body sequence
+			rBodyIdx, lBodyIdx := ri, li
 			var recBody, liveBody []byte
 			recBody, ri = collectAMQP091Body(recFrames, ri, rf.channel)
 			liveBody, li = collectAMQP091Body(liveFrames, li, lf.channel)
-			if v := matchAMQP091Body(probe, recBody, liveBody); v.isRefused() {
+			if v := matchAMQP091BodyWithPrep(probe, recPrep, livePrep, rBodyIdx, lBodyIdx, recBody, liveBody); v.isRefused() {
 				return true, v
 			}
 		default:
@@ -3695,16 +5829,94 @@ func epochBand64Time(v uint64, unit int) time.Time {
 	}
 }
 
-func isAllPrintableASCII(b []byte) bool {
-	if len(b) == 0 {
+func isAllPrintableUTF8(b []byte) bool {
+	if len(b) == 0 || !utf8.Valid(b) {
 		return false
 	}
-	for _, c := range b {
-		if c < 0x20 || c > 0x7e {
+	for i := 0; i < len(b); {
+		r, sz := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && sz == 1 {
 			return false
 		}
+		if !unicode.IsPrint(r) {
+			return false
+		}
+		i += sz
 	}
 	return true
+}
+
+// isReadableUTF8TextWindow reports whether b[start:start+length] lies inside
+// readable printable UTF-8 text, allowing multi-byte UTF-8 runes that
+// straddle the 16-byte window boundary so accented words/JSON fields like
+// `{"quantité":5}` or `Fermé`/`Livré` are never misread as 16-byte binary UUIDs.
+func isReadableUTF8TextWindow(b []byte, start, length int) bool {
+	if start < 0 || length <= 0 || start+length > len(b) {
+		return false
+	}
+	lo := start
+	for back := 0; back < 3 && lo > 0 && (b[lo]&0xc0) == 0x80; back++ {
+		lo--
+	}
+	hi := start + length
+	for fwd := 0; fwd < 3 && hi < len(b) && (b[hi]&0xc0) == 0x80; fwd++ {
+		hi++
+	}
+	slice := b[lo:hi]
+	if !utf8.Valid(slice) {
+		return false
+	}
+	for i := 0; i < len(slice); {
+		r, sz := utf8.DecodeRune(slice[i:])
+		if r == utf8.RuneError && sz == 1 {
+			return false
+		}
+		if !unicode.IsPrint(r) && r != '\t' && r != '\r' && r != '\n' {
+			return false
+		}
+		i += sz
+	}
+	return true
+}
+
+// isInsidePrintableUTF8Run reports whether byte offset pos in b lies inside a
+// contiguous printable UTF-8 text run of at least 6 bytes, so a binary
+// header right before UTF-8 text cannot shift a 16-byte UUID window over a
+// changed text digit/letter like `{"número":7}` or `{"año":2026}`.
+func isInsidePrintableUTF8Run(b []byte, pos int) bool {
+	if pos < 0 || pos >= len(b) {
+		return false
+	}
+	// Back up to rune start if pos lands on a UTF-8 continuation byte.
+	cur := pos
+	for back := 0; back < 3 && cur > 0 && (b[cur]&0xc0) == 0x80; back++ {
+		cur--
+	}
+	r, sz := utf8.DecodeRune(b[cur:])
+	if r == utf8.RuneError && sz == 1 || (!unicode.IsPrint(r) && r != '\t' && r != '\r' && r != '\n') {
+		return false
+	}
+	lo := cur
+	for lo > 0 && cur-lo < 16 {
+		prev := lo - 1
+		for back := 0; back < 3 && prev > 0 && (b[prev]&0xc0) == 0x80; back++ {
+			prev--
+		}
+		pr, psz := utf8.DecodeRune(b[prev:lo])
+		if prev+psz != lo || (pr == utf8.RuneError && psz == 1) || (!unicode.IsPrint(pr) && pr != '\t' && pr != '\r' && pr != '\n') {
+			break
+		}
+		lo = prev
+	}
+	hi := cur + sz
+	for hi < len(b) && hi-cur < 16 {
+		nr, nsz := utf8.DecodeRune(b[hi:])
+		if (nr == utf8.RuneError && nsz == 1) || (!unicode.IsPrint(nr) && nr != '\t' && nr != '\r' && nr != '\n') {
+			break
+		}
+		hi += nsz
+	}
+	return hi-lo >= 6
 }
 
 // isBinaryEpochWindowValid validates a differing 8-byte binary Unix epoch pair
@@ -3749,7 +5961,10 @@ func isBinaryEpochWindowValid(recBytes, liveBytes []byte, bigEndian bool, opts d
 			rText, lText = recBytes[0:6], liveBytes[0:6]
 		}
 	}
-	if isAllPrintableASCII(rText) || isAllPrintableASCII(lText) {
+	// Apply the 2-hour clock-distance guard whenever either side's payload
+	// bytes are valid printable UTF-8 (including 6-byte accented words such as
+	// Payée/Reçue, Fermé/Livré, Niños/Señor, Verão, Schön), not ASCII alone.
+	if isAllPrintableUTF8(rText) || isAllPrintableUTF8(lText) {
 		if opts.RecordedAt.IsZero() {
 			return "", "", false
 		}
@@ -3847,6 +6062,10 @@ func matchBinaryFramedTextRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte
 	if len(recRaw) < 4 || len(liveRaw) < 4 || len(recRaw) > maxGenericDynamicValBytes || len(liveRaw) > maxGenericDynamicValBytes {
 		return false, genericMatchVerdict{}
 	}
+	// Go protobuf wire-encoded map<string,string> sequences (unordered keys).
+	if handled, v := matchProtobufStringMapPayload(sess, recRaw, liveRaw); handled {
+		return true, v
+	}
 	// If both carry the same binary object magic (PDF/ZIP/PNG/JPEG/GZIP), let
 	// matchBinaryObjectWithPrefix handle framing prefix + object body cleanly.
 	if handled, v := matchBinaryObjectWithPrefix(sess, recRaw, liveRaw); handled {
@@ -3877,6 +6096,11 @@ func matchBinaryFramedTextRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte
 		}
 		runsChanged = true
 		if v := matchBinaryTextRun(probe, recRuns[idx].data, liveRuns[idx].data); v.isRefused() {
+			// Check whether text runs are a reordered map/multiset (e.g. Go
+			// protobuf map<string,string> written in random iteration order).
+			if uHandled, uv := matchUnorderedBinaryTextRuns(sess, recRuns, liveRuns); uHandled {
+				return true, uv
+			}
 			return true, v
 		}
 		if probe.aborted {
@@ -4096,8 +6320,17 @@ func matchBinaryUUIDAt(sess *dynamicMatchSession, recBytes, liveBytes []byte, po
 	if winHi > n-16 {
 		winHi = n - 16
 	}
+	if isInsidePrintableUTF8Run(recBytes, firstDiff) || isInsidePrintableUTF8Run(liveBytes, firstDiff) {
+		return false, genericMatchVerdict{}
+	}
 	var sawRefusal genericMatchVerdict
 	for w := winLo; w <= winHi; w++ {
+		// Never treat a 16-byte window inside readable UTF-8 text as a
+		// binary RFC 4122 UUID (accented UTF-8 continuation bytes mimic v4/v5
+		// version and variant bits).
+		if isReadableUTF8TextWindow(recBytes, w, 16) || isReadableUTF8TextWindow(liveBytes, w, 16) {
+			continue
+		}
 		rSlice := recBytes[w : w+16]
 		lSlice := liveBytes[w : w+16]
 		if isDeterministicBinaryUUID16(rSlice) && isDeterministicBinaryUUID16(lSlice) {
@@ -4269,6 +6502,24 @@ func singularArrayFieldName(fieldName string) string {
 	return fieldName
 }
 
+func jsonScalarToString(v any) (string, bool) {
+	switch tv := v.(type) {
+	case nil:
+		return "null", true
+	case bool:
+		if tv {
+			return "true", true
+		}
+		return "false", true
+	case string:
+		return tv, true
+	case json.Number:
+		return tv.String(), true
+	default:
+		return "", false
+	}
+}
+
 func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal any, depth int) genericMatchVerdict {
 	if sess.canceled() {
 		return genericMatchVerdict{}
@@ -4285,17 +6536,30 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 		if liveVal == nil {
 			return sameVerdict()
 		}
-		return refuseGeneric(reasonDynamicVal, fieldName)
-	case bool:
-		lv, ok := liveVal.(bool)
-		if !ok || rv != lv {
-			return refuseGeneric(reasonDynamicVal, fieldName)
+		// Scalar leaves always reach dynamicval with fieldName.
+		if ls, ok := jsonScalarToString(liveVal); ok {
+			return sess.matchDynamicValue(fieldName, "null", ls)
 		}
-		return sameVerdict()
+		return refuseGeneric(reasonKeyMismatch, fieldName)
+	case bool:
+		if lv, ok := liveVal.(bool); ok && rv == lv {
+			return sameVerdict()
+		}
+		if ls, ok := jsonScalarToString(liveVal); ok {
+			rs := "false"
+			if rv {
+				rs = "true"
+			}
+			return sess.matchDynamicValue(fieldName, rs, ls)
+		}
+		return refuseGeneric(reasonKeyMismatch, fieldName)
 	case string:
 		lv, ok := liveVal.(string)
 		if !ok {
-			return refuseGeneric(reasonDynamicVal, fieldName)
+			if ls, isScalar := jsonScalarToString(liveVal); isScalar {
+				return sess.matchDynamicValue(fieldName, rv, ls)
+			}
+			return refuseGeneric(reasonKeyMismatch, fieldName)
 		}
 		if rv == lv {
 			return sameVerdict()
@@ -4313,11 +6577,15 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 		}
 		return matchTokenOrSegmented(sess, fieldName, rv, lv)
 	case json.Number:
+		rs := rv.String()
 		lv, ok := liveVal.(json.Number)
 		if !ok {
-			return refuseGeneric(reasonDynamicVal, fieldName)
+			if ls, isScalar := jsonScalarToString(liveVal); isScalar {
+				return sess.matchDynamicValue(fieldName, rs, ls)
+			}
+			return refuseGeneric(reasonKeyMismatch, fieldName)
 		}
-		rs, ls := rv.String(), lv.String()
+		ls := lv.String()
 		if rs == ls {
 			return sameVerdict()
 		}
@@ -4329,17 +6597,19 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 			}
 			return sess.matchDynamicValue(fieldName, rs, ls)
 		}
-		// Fast path identical to dynamicval.MatchFieldValueVerdict: short
-		// plain integers (<= 6 ASCII digits, non-scientific) are always
-		// VerdictDifferent (never timestamps, epochs, dates, or hex-IDs).
-		if len(rs) <= 6 && len(ls) <= 6 && isAllASCIIDigits(rs) && isAllASCIIDigits(ls) {
-			return refuseGeneric(reasonDynamicVal, fieldName)
-		}
+		// Delegate all JSON numbers (int, float, decimal, processId) to
+		// dynamicval with the real fieldName.
 		return sess.matchDynamicValue(fieldName, rs, ls)
 	case []any:
 		lv, ok := liveVal.([]any)
 		if !ok {
 			return refuseGeneric(reasonItemCount, fieldName)
+		}
+		if rISO, lISO, okDateArr := formatJSONDateNumberArrayPair(rv, lv); okDateArr {
+			if rISO == lISO {
+				return sameVerdict()
+			}
+			return sess.matchDynamicValue(fieldName, rISO, lISO)
 		}
 		if len(rv) != len(lv) {
 			return refuseGeneric(reasonItemCount, fieldName)
@@ -4354,6 +6624,8 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 		ordered := sess.clone()
 		orderedOK := true
 		var orderedVerdict genericMatchVerdict
+		var unmatchedIdx []int
+		checkAllOrdered := len(rv) > maxGenericDynamicArrayOrder
 		for i := range rv {
 			v := matchJSONNodes(ordered, elemField, rv[i], lv[i], depth+1)
 			if ordered.aborted {
@@ -4361,14 +6633,50 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 				return genericMatchVerdict{}
 			}
 			if v.isRefused() {
-				orderedOK = false
-				orderedVerdict = v
-				break
+				if orderedOK {
+					orderedOK = false
+					orderedVerdict = v
+				}
+				if !checkAllOrdered {
+					break
+				}
+				unmatchedIdx = append(unmatchedIdx, i)
+				continue
 			}
 		}
 		if orderedOK && ordered.anyUnclear == sess.anyUnclear {
 			sess.adopt(ordered)
 			return appMadeVerdict()
+		}
+		// For lists larger than the unordered bipartite cap (>64 items):
+		//   - Exactly 1 positionally refused item cannot be a reorder -> refuse.
+		//   - 2..64 positionally refused items may be a partial swap (e.g.
+		//     [0..97, 99, 98]) OR real changes -> run unordered bipartite
+		//     matching on ONLY the unmatched subset so partial swaps serve and
+		//     changed amounts refuse accurately.
+		//   - >64 unmatched items fall through to full matchUnorderedJSONArray.
+		if !orderedOK && checkAllOrdered && sess.allowUnorderedArrays {
+			if len(unmatchedIdx) == 1 {
+				return orderedVerdict
+			}
+			if len(unmatchedIdx) >= 2 && len(unmatchedIdx) <= maxGenericDynamicArrayOrder {
+				subRec := make([]any, len(unmatchedIdx))
+				subLive := make([]any, len(unmatchedIdx))
+				for k, idx := range unmatchedIdx {
+					subRec[k] = rv[idx]
+					subLive[k] = lv[idx]
+				}
+				uv := matchUnorderedJSONArray(ordered, elemField, subRec, subLive, depth+1)
+				if ordered.aborted {
+					sess.aborted = true
+					return genericMatchVerdict{}
+				}
+				if uv.isRefused() {
+					return uv
+				}
+				sess.adopt(ordered)
+				return uv
+			}
 		}
 		if sess.allowUnorderedArrays {
 			unord := sess.clone()
@@ -5318,6 +7626,9 @@ func matchStructuredLineWithMode(sess *dynamicMatchSession, rl, ll string, isFir
 			if handled, v := sess.matchInlineMaskedHeaderValue(rName, rVal, lVal); handled {
 				return v
 			}
+			if strings.EqualFold(rName, "content-length") && isPlainNumericWord(rVal) && isPlainNumericWord(lVal) {
+				return sess.markUnclear(rName, "content_length_unclear")
+			}
 			if dynamicval.IsCredentialHeader(rName) || strings.EqualFold(rName, "cookie") || dynamicval.IsCorrelationHeader(rName) {
 				if kind, ok := dynamicval.MatchHeader(rName, rVal, lVal, sess.opts); ok {
 					sess.usedDyn = true
@@ -5355,7 +7666,19 @@ func matchStructuredLineWithMode(sess *dynamicMatchSession, rl, ll string, isFir
 	if !inBinaryRun && rToks[0] != lToks[0] && isPlainCommandVerb(rToks[0]) && isPlainCommandVerb(lToks[0]) {
 		return refuseGeneric(reasonCommand, "command")
 	}
+	if inBinaryRun && !strings.EqualFold(rToks[0], lToks[0]) && isQueryCommandVerb(rToks[0]) && isQueryCommandVerb(lToks[0]) {
+		return refuseGeneric(reasonCommand, "command")
+	}
 	if len(rToks) != len(lToks) {
+		// Refuse another token count when the first word is the same plain
+		// command verb and every argument token is a plain command word/value;
+		// keep Unclear for free text / prose.
+		if !inBinaryRun && rToks[0] == lToks[0] &&
+			isKnownOrUpperCommandVerb(rToks[0]) &&
+			allPlainCommandArgTokens(rToks[1:]) &&
+			allPlainCommandArgTokens(lToks[1:]) {
+			return refuseGeneric(reasonItemCount, "line_tokens")
+		}
 		return sess.markUnclear("line", "token_count_unclear")
 	}
 	if len(rSeps) != len(lSeps) {
@@ -5389,6 +7712,14 @@ func matchStructuredLineWithMode(sess *dynamicMatchSession, rl, ll string, isFir
 			continue
 		}
 		hint := inferFieldHint(rToks, i)
+		if hint == "" && isPlainNumericWord(rTok) && isPlainNumericWord(lTok) {
+			isKnownNum := (sess.opts.IsKnownValue != nil && (sess.opts.IsKnownValue(rTok) || sess.opts.IsKnownValue(lTok))) ||
+				(sess.opts.IsKnownRecordedValue != nil && (sess.opts.IsKnownRecordedValue(rTok) || sess.opts.IsKnownRecordedValue(lTok)))
+			if !isKnownNum {
+				sess.markUnclear("number", "unnamed_number_unclear")
+				continue
+			}
+		}
 		if v := matchSingleStructuredToken(sess, hint, rTok, lTok, false); v.isRefused() {
 			return v
 		}
@@ -5489,8 +7820,19 @@ func inferFieldHint(toks []string, idx int) string {
 	if idx <= 0 {
 		return ""
 	}
+	if toks[idx-1] == "=" && idx >= 2 {
+		col := strings.Trim(toks[idx-2], "`\"'(),")
+		if dot := strings.LastIndexByte(col, '.'); dot >= 0 && dot+1 < len(col) {
+			col = col[dot+1:]
+		}
+		if isPlainIdentifierWord(col) {
+			return strings.ToLower(col)
+		}
+	}
 	prev := strings.ToLower(strings.TrimRight(toks[idx-1], ":="))
 	switch prev {
+	case "limit", "offset":
+		return prev
 	case "auth", "bearer":
 		return "token"
 	case "sess", "session", "sessions":
@@ -5501,6 +7843,50 @@ func inferFieldHint(toks []string, idx int) string {
 		return prev
 	}
 	return ""
+}
+
+func isPlainIdentifierWord(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func isPlainNumericWord(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' || s[0] == '+' {
+		i = 1
+		if i >= len(s) {
+			return false
+		}
+	}
+	digits := 0
+	dots := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' && dots == 0 {
+			dots++
+		} else {
+			return false
+		}
+	}
+	return digits > 0
 }
 
 func matchSingleStructuredToken(sess *dynamicMatchSession, hint, rTok, lTok string, posZero bool) genericMatchVerdict {
@@ -5546,6 +7932,21 @@ func matchSingleStructuredToken(sess *dynamicMatchSession, hint, rTok, lTok stri
 		}
 		return appMadeVerdict()
 	}
+	// SMTP angle-bracketed addresses — handle both prefixed ("TO:<addr>",
+	// "FROM:<addr>") and bare ("<addr>") forms as own structural units,
+	// stripping '<' and '>' before judging so dynamicval sees the plain email
+	// address and refuses alice@example.com vs bob@example.com.
+	if rColon := strings.IndexByte(rTok, ':'); rColon > 0 {
+		if lColon := strings.IndexByte(lTok, ':'); lColon == rColon && strings.EqualFold(rTok[:rColon], lTok[:lColon]) {
+			rRest, lRest := rTok[rColon+1:], lTok[lColon+1:]
+			if rAddr, lAddr, ok := stripMatchingAngleBrackets(rRest, lRest); ok {
+				return matchTokenOrSegmented(sess, hint, rAddr, lAddr)
+			}
+		}
+	}
+	if rAddr, lAddr, ok := stripMatchingAngleBrackets(rTok, lTok); ok {
+		return matchTokenOrSegmented(sess, hint, rAddr, lAddr)
+	}
 	// Structured key=value token (own unit, allowed at any position including 0).
 	if rEq := strings.IndexByte(rTok, '='); rEq > 0 {
 		if lEq := strings.IndexByte(lTok, '='); lEq == rEq && rTok[:rEq] == lTok[:lEq] {
@@ -5587,10 +7988,10 @@ func (s *dynamicMatchSession) matchInlineMaskedValue(fieldName, rv, lv string) (
 	if s.noiseChecker == nil || !s.noiseChecker.IsNoisy(rv) {
 		return false, genericMatchVerdict{}
 	}
-	if len(lv) > 0 {
-		return true, s.markUnclear(fieldName, "masked_inline_value")
+	if len(lv) == 0 {
+		return true, refuseGeneric(reasonDynamicVal, fieldName)
 	}
-	return true, refuseGeneric(reasonDynamicVal, fieldName)
+	return true, s.markUnclear(fieldName, "masked_inline_value")
 }
 
 func (s *dynamicMatchSession) matchInlineMaskedHeaderValue(fieldName, rv, lv string) (bool, genericMatchVerdict) {
@@ -5608,6 +8009,78 @@ func (s *dynamicMatchSession) matchInlineMaskedHeaderValue(fieldName, rv, lv str
 		}
 	}
 	return false, genericMatchVerdict{}
+}
+
+// isKnownOrUpperCommandVerb reports whether s is a recognized text-protocol
+// command verb (memcached, Redis, NATS, SMTP, STOMP, generic RPC) or an
+// ALL-UPPERCASE ASCII command verb (len >= 2), distinguishing structured
+// protocol commands from free-text prose for token-count refusal.
+func isKnownOrUpperCommandVerb(s string) bool {
+	if !isPlainCommandVerb(s) {
+		return false
+	}
+	if len(s) >= 2 {
+		allUpper := true
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if (c < 'A' || c > 'Z') && c != '_' && c != '-' {
+				allUpper = false
+				break
+			}
+		}
+		if allUpper {
+			return true
+		}
+	}
+	switch strings.ToLower(s) {
+	case "get", "gets", "gat", "gats", "mget", "set", "add", "replace",
+		"append", "prepend", "cas", "delete", "del", "incr", "decr", "touch",
+		"stats", "version", "pub", "sub", "unsub", "hpub", "msg", "hmsg",
+		"connect", "info", "ping", "pong", "auth", "select",
+		"hget", "hset", "hmget", "hmset", "hdel", "hgetall",
+		"lpush", "rpush", "lpop", "rpop", "lrange", "llen",
+		"sadd", "srem", "smembers", "sismember", "zadd", "zrem", "zrange",
+		"expire", "ttl", "pttl", "exists", "keys", "scan",
+		"publish", "subscribe", "unsubscribe",
+		"helo", "ehlo", "mail", "rcpt", "data", "vrfy", "expn", "quit", "noop", "rset",
+		"send", "ack", "nack", "begin", "commit", "abort",
+		"fetch", "read", "write", "put", "post", "head", "list", "count",
+		"search", "find", "query", "exec", "eval", "call":
+		return true
+	}
+	return false
+}
+
+// allPlainCommandArgTokens reports whether every argument token is a plain
+// protocol word/key/number (no quoted multi-word strings or prose punctuation)
+// so command token-count diffs refuse while keeping free text Unclear.
+func allPlainCommandArgTokens(toks []string) bool {
+	for _, t := range toks {
+		if len(t) == 0 || len(t) > 128 {
+			return false
+		}
+		if t[0] == '"' || t[0] == '\'' || t[0] == '{' || t[0] == '[' {
+			return false
+		}
+		last := t[len(t)-1]
+		if last == '.' || last == ',' || last == '!' || last == '?' || last == ';' {
+			return false
+		}
+		for i := 0; i < len(t); i++ {
+			c := t[i]
+			if c <= 0x20 || c == 0x7f || c == ',' || c == '!' || c == '?' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func stripMatchingAngleBrackets(a, b string) (string, string, bool) {
+	if len(a) >= 3 && len(b) >= 3 && a[0] == '<' && a[len(a)-1] == '>' && b[0] == '<' && b[len(b)-1] == '>' {
+		return a[1 : len(a)-1], b[1 : len(b)-1], true
+	}
+	return "", "", false
 }
 
 func stripMatchingQuotes(a, b string) (string, string, bool) {
@@ -6243,16 +8716,29 @@ func matchURLOrPathStructured(sess *dynamicMatchSession, fieldName, rv, lv strin
 		}
 		if !strings.EqualFold(u1.Scheme, u2.Scheme) ||
 			u1.Opaque != u2.Opaque ||
-			u1.Fragment != u2.Fragment ||
 			u1.ForceQuery != u2.ForceQuery {
 			return true, refuseGeneric(reasonPathShape, fieldName)
-		}
-		if (u1.User == nil) != (u2.User == nil) || (u1.User != nil && u1.User.String() != u2.User.String()) {
-			return true, refuseGeneric(reasonMeaningHeader, fieldName)
 		}
 		q1, qErr1 := url.ParseQuery(u1.RawQuery)
 		q2, qErr2 := url.ParseQuery(u2.RawQuery)
 		probe := sess.clone()
+		if (u1.User == nil) != (u2.User == nil) || (u1.User != nil && u1.User.String() != u2.User.String()) {
+			var ru, lu string
+			if u1.User != nil {
+				ru = u1.User.String()
+			}
+			if u2.User != nil {
+				lu = u2.User.String()
+			}
+			if v := matchTokenOrSegmented(probe, fieldName, ru, lu); v.isRefused() {
+				return true, v
+			}
+		}
+		if u1.Fragment != u2.Fragment {
+			if v := matchTokenOrSegmented(probe, fieldName, u1.Fragment, u2.Fragment); v.isRefused() {
+				return true, v
+			}
+		}
 		if u1.Host != u2.Host {
 			if u1.Hostname() != u2.Hostname() {
 				if v := probe.matchDynamicValue(fieldName, u1.Hostname(), u2.Hostname()); v.isRefused() {
@@ -6759,6 +9245,67 @@ func isCalendarDateToken(s string) bool {
 	return ok
 }
 
+func formatJSONDateNumberArray(arr []any) (string, bool) {
+	n := len(arr)
+	if n != 3 && n != 5 && n != 6 && n != 7 {
+		return "", false
+	}
+	var vals [7]int
+	for i := 0; i < n; i++ {
+		num, ok := arr[i].(json.Number)
+		if !ok {
+			return "", false
+		}
+		v, err := strconv.Atoi(num.String())
+		if err != nil {
+			return "", false
+		}
+		vals[i] = v
+	}
+	yr, mo, dy := vals[0], vals[1], vals[2]
+	if yr < 1970 || yr > 2100 || mo < 1 || mo > 12 || dy < 1 || dy > 31 {
+		return "", false
+	}
+	if n == 3 {
+		t := time.Date(yr, time.Month(mo), dy, 0, 0, 0, 0, time.UTC)
+		if t.Year() != yr || int(t.Month()) != mo || t.Day() != dy {
+			return "", false
+		}
+		return t.Format("2006-01-02"), true
+	}
+	hr, mn, sc := vals[3], vals[4], vals[5]
+	if hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 59 {
+		return "", false
+	}
+	ns := 0
+	if n == 7 {
+		if vals[6] < 0 || vals[6] > 999999999 {
+			return "", false
+		}
+		ns = vals[6]
+	}
+	t := time.Date(yr, time.Month(mo), dy, hr, mn, sc, ns, time.UTC)
+	if t.Year() != yr || int(t.Month()) != mo || t.Day() != dy {
+		return "", false
+	}
+	return t.Format(time.RFC3339), true
+}
+
+func formatJSONDateNumberArrayPair(rv, lv []any) (string, string, bool) {
+	if (len(rv) == 3) != (len(lv) == 3) {
+		return "", "", false
+	}
+	rISO, rOK := formatJSONDateNumberArray(rv)
+	if !rOK {
+		return "", "", false
+	}
+	lISO, lOK := formatJSONDateNumberArray(lv)
+	if !lOK {
+		return "", "", false
+	}
+	return rISO, lISO, true
+}
+
 func matchCalendarDatePair(sess *dynamicMatchSession, fieldName, rDateStr, lDateStr string) genericMatchVerdict {
 	rt, rSep, rok := parseCalendarDateToken(rDateStr)
 	lt, lSep, lok := parseCalendarDateToken(lDateStr)
@@ -6960,7 +9507,13 @@ func stripMaskedPiecesForDynamicVal(mock *models.Mock, reqBuffs [][]byte, liveBy
 	if mock == nil || len(mock.Noise) == 0 || len(mock.Spec.GenericRequests) == 0 {
 		return nil, nil, false, false
 	}
-	nc := util.NewNoiseChecker(mock.Noise)
+	return stripMaskedPiecesForDynamicValWithNC(mock, util.NewNoiseChecker(mock.Noise), reqBuffs, liveBytes)
+}
+
+func stripMaskedPiecesForDynamicValWithNC(mock *models.Mock, nc *util.NoiseChecker, reqBuffs [][]byte, liveBytes []byte) (recUnmasked, liveUnmasked []byte, hasWholeMasked, ok bool) {
+	if mock == nil || nc == nil || len(mock.Spec.GenericRequests) == 0 {
+		return nil, nil, false, false
+	}
 	recs := mock.Spec.GenericRequests
 	noisy := make([]bool, len(recs))
 	noisyCount := 0
@@ -7188,36 +9741,6 @@ func splitColonISOTimestamp(s string) (prefix, ts string, ok bool) {
 	return "", "", false
 }
 
-// hasOwnDynamicValMatch reports whether any of the open test's own Generic
-// recordings (spent or unspent) matches reqBuffs via dynamicval rules, so
-// OwnRepeatRead hides the startup pool for repeated dynamic-ID calls and
-// prevents an extra call from stealing a startup recording.
-func hasOwnDynamicValMatch(ctx context.Context, db integrations.MockMemDb, reqBuffs [][]byte) bool {
-	if db == nil || len(reqBuffs) == 0 || (ctx != nil && ctx.Err() != nil) {
-		return false
-	}
-	ol, ok := db.(integrations.OwnedLister)
-	if !ok {
-		return false
-	}
-	_, owned, ok := ol.OwnedRecordings()
-	if !ok || len(owned) == 0 {
-		return false
-	}
-	var ownGeneric []*models.Mock
-	for _, m := range owned {
-		if m != nil && m.Kind == models.GENERIC && len(m.Spec.GenericRequests) > 0 {
-			ownGeneric = append(ownGeneric, m)
-		}
-	}
-	if len(ownGeneric) == 0 {
-		return false
-	}
-	baseOpts := integrations.DynamicValOptions(db, time.Time{})
-	out := findDynamicValMatchOutcomeInternal(ctx, ownGeneric, reqBuffs, db, baseOpts, zap.NewNop(), false, true)
-	return out.index >= 0
-}
-
 func isSegmentDelim(b byte) bool {
 	switch b {
 	case ':', '/', '=', '|', ';', ',', '?', '&':
@@ -7287,12 +9810,8 @@ func extractPrefixFieldHint(prefix string) string {
 	return trimmed
 }
 
-func hasRedactedRequestNoise(mock *models.Mock) bool {
-	if mock == nil || len(mock.Noise) == 0 {
-		return false
-	}
-	nc := util.NewNoiseChecker(mock.Noise)
-	if nc == nil {
+func hasRedactedRequestNoiseWithNC(mock *models.Mock, nc *util.NoiseChecker) bool {
+	if mock == nil || nc == nil {
 		return false
 	}
 	for _, p := range mock.Spec.GenericRequests {

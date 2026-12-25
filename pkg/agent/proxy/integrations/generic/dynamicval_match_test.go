@@ -2401,14 +2401,46 @@ func TestGenericDynamicVal_UnorderedArraysAndUnclearValues(t *testing.T) {
 			t.Fatalf("cancelled ctx MUST abort without serving: ok=%v err=%v", ok, err)
 		}
 
-		// Over-limit (>64 differing unordered items): Rule 3 (Point 6) serves
-		// as Unclear with 1 Info notice naming array_order_limit_exceeded.
+		// Over-limit (>64 items):
+		// 1. A 65-item list where 64 items match positionally and 1 item
+		//    changes amount (100 -> 999) MUST refuse (never hide 1 changed
+		//    value behind the >64 reorder cap).
 		rec65 := mkItemsJSON(65, "f0000001", 100, false)
-		live65 := mkItemsJSON(65, "f1000002", 999, true)
-		m65 := mkGenericTextMock("unordered-over-limit", rec65, "over64-ok", models.LifetimePerTest, true, yesterday)
+		live65Bad := mkItemsJSON(65, "f1000002", 999, true)
+		m65Bad := mkGenericTextMock("unordered-over-limit-1diff", rec65, "bad-ok", models.LifetimePerTest, true, yesterday)
+		mm65Bad := setupExactGenericMM(t, []*models.Mock{m65Bad})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(live65Bad)}, mm65Bad); err != nil || ok {
+			t.Fatalf("over-limit (>64) with 1 changed amount (100->999) MUST refuse: ok=%v err=%v", ok, err)
+		}
+		// 2. A genuinely reordered 66-item list with distinct SKUs and new UUIDs
+		//    (>64 differing positions) serves as Unclear with 1 Info notice
+		//    naming array_order_limit_exceeded.
+		mkDistinctItemsJSON := func(n int, uuidPrefix string, reverse bool) string {
+			items := make([]map[string]any, n)
+			for i := 0; i < n; i++ {
+				items[i] = map[string]any{
+					"id":     fmt.Sprintf("%s-%04d-4111-8111-11111111%04d", uuidPrefix, i, i),
+					"sku":    fmt.Sprintf("widget-%03d", i),
+					"amount": 100,
+				}
+			}
+			if reverse {
+				for i, j := 0, n-1; i < j; i, j = i+1, j-1 {
+					items[i], items[j] = items[j], items[i]
+				}
+			}
+			b, err := json.Marshal(map[string]any{"op": "batch", "items": items})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			return string(b)
+		}
+		rec66 := mkDistinctItemsJSON(66, "f0000001", false)
+		live66 := mkDistinctItemsJSON(66, "f1000002", true)
+		m65 := mkGenericTextMock("unordered-over-limit", rec66, "over64-ok", models.LifetimePerTest, true, yesterday)
 		mm65 := setupExactGenericMM(t, []*models.Mock{m65})
 		over64Core, over64Logs := observer.New(zapcore.DebugLevel)
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(over64Core), [][]byte{[]byte(live65)}, mm65); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "over64-ok" {
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(over64Core), [][]byte{[]byte(live66)}, mm65); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "over64-ok" {
 			t.Fatalf("over-limit (>64 differing items) must serve as unclear under Rule 3: ok=%v resp=%v err=%v", ok, resp, err)
 		}
 		if info := over64Logs.FilterLevelExact(zapcore.InfoLevel).All(); len(info) != 1 || info[0].ContextMap()["reason"] != "array_order_limit_exceeded" {
@@ -2806,15 +2838,16 @@ func TestGenericDynamicVal_EightEverydayShapes(t *testing.T) {
 		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb02","key":"alpha"}`); !ok || got != "own-2" {
 			t.Fatalf("call 2 want own-2: ok=%v got=%q", ok, got)
 		}
-		// Extra 3rd call with SAME key="alpha" and a 3rd fresh UUID: even though
-		// Calls 1 & 2 persisted recU1->liveU1 and recU2->liveU2 into echo,
-		// OwnRepeatRead + hasOwnDynamicValMatch MUST recognize key="alpha" as one
-		// of T-g's own recordings and hide g-boot so startup pool is never stolen.
-		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb03","key":"alpha"}`); ok {
-			t.Fatalf("extra 3rd dynamic-ID call with key=alpha MUST refuse (never steal startup g-boot): got=%q", got)
+		// Door (d) order: unused own (own-1, own-2) -> unused background
+		// (g-boot) -> spent background repeat with one notice.
+		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb03","key":"alpha"}`); !ok || got != "boot" {
+			t.Fatalf("3rd dynamic-ID call with key=alpha MUST fall through to unused background g-boot: ok=%v got=%q", ok, got)
 		}
-		// Control: a distinct background recording ("boot-only") IS visible to T-g,
-		// proving g-boot was genuinely in T-g's view and hidden by OwnRepeatRead.
+		// 4th call with key="alpha" repeats the last spent background recording.
+		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb06","key":"alpha"}`); !ok || got != "boot" {
+			t.Fatalf("4th dynamic-ID call with key=alpha MUST repeat spent background g-boot: ok=%v got=%q", ok, got)
+		}
+		// Control: a distinct background recording ("boot-only") IS visible to T-g.
 		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb05","key":"boot-only"}`); !ok || got != "boot-other" {
 			t.Fatalf("control background call boot-only want boot-other: ok=%v got=%q", ok, got)
 		}
@@ -3761,6 +3794,9 @@ func TestGenericDynamicVal_BinaryFramedAMQPJSONAndEcho(t *testing.T) {
 	})
 
 	// Negative controls MUST refuse.
+	// AMQP channel number is order-only (not a refusal reason):
+	// livePublishBadChannel (channel 2 vs recorded channel 1) is verified as
+	// served below with channel-order preference rather than refused.
 	for _, tc := range []struct {
 		name string
 		wire []byte
@@ -3768,11 +3804,17 @@ func TestGenericDynamicVal_BinaryFramedAMQPJSONAndEcho(t *testing.T) {
 		{"changed_business_word_same_len", livePublishBadWordSameLen},
 		{"changed_business_word_diff_len", livePublishBadWordDiffLen},
 		{"changed_binary_frame_type_byte", livePublishBadHeaderByte},
-		{"changed_binary_channel_byte", livePublishBadChannel},
 	} {
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{tc.wire}, mm); err != nil || ok {
 			t.Fatalf("binary AMQP negative control %s MUST refuse: ok=%v err=%v", tc.name, ok, err)
 		}
+	}
+	// Positive control: different AMQP channel serves (channel is order-only).
+	mmChan := setupExactGenericMM(t, []*models.Mock{
+		mkGenericBinaryMock("amqp-publish-ch1", recPublish, []byte("ack-publish"), models.LifetimePerTest, true, yesterday),
+	})
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{livePublishBadChannel}, mmChan); err != nil || !ok || len(resp) == 0 {
+		t.Fatalf("AMQP publish on channel 2 MUST serve against recorded channel 1: ok=%v resp=%v err=%v", ok, resp, err)
 	}
 	// Point 6 (G1 binary frame fallback): opaque 6-byte binary RPC without
 	// readable text serves as Unclear with 1 notice.
@@ -7225,53 +7267,62 @@ func TestGenericDynamicVal_Point23_ParallelBinaryFramesSimilarityAndFloor(t *tes
 	})
 }
 
-// TestGenericDynamicVal_HasOwnDynamicValMatchSkipsSubFloorOpaque verifies that
-// hasOwnDynamicValMatch does not stop at an unrelated (< 0.4) opaque binary
-// own recording when a later own recording matches the live call, preventing a
-// startup mock from stealing the answer.
-func TestGenericDynamicVal_HasOwnDynamicValMatchSkipsSubFloorOpaque(t *testing.T) {
+// TestGenericDynamicVal_DoorDOrderOwnThenBgThenSpentRepeat verifies Door (d)
+// order: unused own recordings answer first, then unused background/start-up
+// recordings, then the last spent background recording repeats with one notice
+// per test set — never refusing when background can answer.
+func TestGenericDynamicVal_DoorDOrderOwnThenBgThenSpentRepeat(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	yesterday := now.Add(-24 * time.Hour)
 
-	unrelated := make([]byte, 4096)
-	rand.New(rand.NewSource(9201)).Read(unrelated)
-
-	matchRec := make([]byte, 64)
-	for i := range matchRec {
-		matchRec[i] = byte(0x80 + (i % 64))
-	}
-	live := append([]byte(nil), matchRec...)
-	live[62] ^= 0x01
-	live[63] ^= 0x02
-
-	ownUnrelated := mkGenericBinaryMock("own-unrelated", unrelated, []byte("unrelated-ans"), models.LifetimePerTest, true, yesterday)
-	ownMatch := mkGenericBinaryMock("own-match", matchRec, []byte("own-match-ans"), models.LifetimePerTest, true, yesterday.Add(time.Second))
-	startupMatch := mkGenericBinaryMock("startup-match", live, []byte("startup-ans"), models.LifetimeSession, false, yesterday.Add(-time.Hour))
-	startupMatch.Spec.Metadata["type"] = "config"
+	own1 := mkGenericTextMock("own-1", `{"op":"async_job","id":"11111111-1111-4111-8111-111111111111","topic":"events"}`, "own-ans-1", models.LifetimePerTest, true, yesterday)
+	bg1 := mkGenericTextMock("bg-1", `{"op":"async_job","id":"22222222-2222-4222-8222-222222222222","topic":"events"}`, "bg-ans-1", models.LifetimePerTest, false, yesterday.Add(-time.Hour))
+	bg2 := mkGenericTextMock("bg-2", `{"op":"async_job","id":"33333333-3333-4333-8333-333333333333","topic":"events"}`, "bg-ans-2", models.LifetimePerTest, false, yesterday.Add(-30*time.Minute))
 
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 	defer mm.Close()
-	mm.SetMocksWithWindow([]*models.Mock{ownUnrelated, ownMatch}, []*models.Mock{startupMatch}, models.BaseTime, now.Add(time.Hour))
-	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{startupMatch.Name}, nil)
-	mm.ServeExactPool(models.PoolKeyNone, []string{startupMatch.Name})
-	mm.ServeExactTest("T-own-skip-subfloor", []*models.Mock{ownUnrelated, ownMatch})
+	mm.SetMocksWithWindow([]*models.Mock{own1}, []*models.Mock{bg1, bg2}, models.BaseTime, now.Add(time.Hour))
+	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{bg1.Name, bg2.Name}, nil)
+	mm.ServeExactPool(models.PoolKeyNone, []string{bg1.Name, bg2.Name})
+	mm.ServeExactTest("T-door-d-order", []*models.Mock{own1})
 
-	if !generic.HasOwnDynamicValMatchForTest(ctx, mm, [][]byte{live}) {
-		t.Fatalf("hasOwnDynamicValMatch MUST skip sub-0.4 own mock 1 and find matching own mock 2")
+	core, logs := observer.New(zapcore.InfoLevel)
+	logger := zap.New(core)
+
+	send := func(id string) string {
+		t.Helper()
+		req := fmt.Sprintf(`{"op":"async_job","id":"%s","topic":"events"}`, id)
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(req)}, mm)
+		if err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("call id=%s want served: ok=%v err=%v", id, ok, err)
+		}
+		return resp[0].Message[0].Data
 	}
 
-	// Negative check: when the only own mock is unrelated (< 0.4), it must
-	// return false rather than falsely claiming an own match.
-	mmOnlyUnrelated := proxy.NewMockManager(nil, nil, zap.NewNop())
-	defer mmOnlyUnrelated.Close()
-	mmOnlyUnrelated.SetMocksWithWindow([]*models.Mock{ownUnrelated}, []*models.Mock{startupMatch}, models.BaseTime, now.Add(time.Hour))
-	mmOnlyUnrelated.ServeExactBackground(models.RecordedWithS12Routing, []string{startupMatch.Name}, nil)
-	mmOnlyUnrelated.ServeExactPool(models.PoolKeyNone, []string{startupMatch.Name})
-	mmOnlyUnrelated.ServeExactTest("T-own-only-unrelated", []*models.Mock{ownUnrelated})
-
-	if generic.HasOwnDynamicValMatchForTest(ctx, mmOnlyUnrelated, [][]byte{live}) {
-		t.Fatalf("hasOwnDynamicValMatch MUST return false when only own mock is below 0.4")
+	if got := send("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"); got != "own-ans-1" {
+		t.Fatalf("call 1 want unused own own-ans-1, got %q", got)
+	}
+	if got := send("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2"); got != "bg-ans-1" {
+		t.Fatalf("call 2 want unused bg bg-ans-1, got %q", got)
+	}
+	if got := send("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3"); got != "bg-ans-2" {
+		t.Fatalf("call 3 want unused bg bg-ans-2, got %q", got)
+	}
+	if got := send("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4"); got != "bg-ans-2" {
+		t.Fatalf("call 4 want spent bg repeat bg-ans-2, got %q", got)
+	}
+	if got := send("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5"); got != "bg-ans-2" {
+		t.Fatalf("call 5 want spent bg repeat bg-ans-2, got %q", got)
+	}
+	spentNotices := 0
+	for _, e := range logs.All() {
+		if strings.Contains(e.Message, "repeated last start-up/background recording") {
+			spentNotices++
+		}
+	}
+	if spentNotices != 1 {
+		t.Fatalf("expected exactly 1 Info notice for spent background repeats, got %d", spentNotices)
 	}
 }
 
