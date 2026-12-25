@@ -57,6 +57,7 @@ type dynamicMatchCandidate struct {
 	anyLiveBound            bool
 	anyUnclear              bool
 	unclearCount            int
+	diffCount               int
 	equalLeaves             int
 	anyEarlierAnswerUnclear bool
 	allUnclearIndexIncomp   bool
@@ -67,6 +68,7 @@ type dynamicMatchCandidate struct {
 	exactTZTimeDiffs        bool
 	hasClockMismatch        bool
 	hasNonDateOrTimeDiff    bool
+	hasMarkedNoiseExcuse    bool
 	unclearField            string
 	unclearReason           string
 }
@@ -99,6 +101,7 @@ type dynamicValTestBindings struct {
 	lastCursor     integrations.MockCursor
 	hasLastCursor  bool
 	viewStamps     map[any]uint64
+	stampOpenedAt  map[uint64]time.Time
 	curStamp       uint64
 	recToLive      map[string]string
 	liveToRec      map[string]string
@@ -713,6 +716,7 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 		st.lastCursor = nil
 		st.hasLastCursor = false
 		st.viewStamps = nil
+		st.stampOpenedAt = nil
 	}
 	var stamp uint64
 	if hasSV && sv.Cursor != nil && reflect.TypeOf(sv.Cursor).Comparable() {
@@ -734,9 +738,14 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 				}
 				if oldestKey != nil {
 					delete(st.viewStamps, oldestKey)
+					delete(st.stampOpenedAt, oldestVal)
 				}
 			}
 			st.viewStamps[sv.Cursor] = stamp
+			if st.stampOpenedAt == nil {
+				st.stampOpenedAt = make(map[uint64]time.Time, 8)
+			}
+			st.stampOpenedAt[stamp] = time.Now()
 			st.lastTest = sv.Test
 			st.lastCursor = sv.Cursor
 			st.hasLastCursor = true
@@ -751,6 +760,10 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 			st.lastCursor = sv.Cursor
 			st.hasLastCursor = hasSV && sv.Cursor != nil
 			st.curStamp++
+			if st.stampOpenedAt == nil {
+				st.stampOpenedAt = make(map[uint64]time.Time, 8)
+			}
+			st.stampOpenedAt[st.curStamp] = time.Now()
 		}
 		stamp = st.curStamp
 	}
@@ -768,6 +781,7 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 			st.lastCursor = nil
 			st.hasLastCursor = false
 			st.viewStamps = nil
+			st.stampOpenedAt = nil
 			st.recToLive = nil
 			st.liveToRec = nil
 			st.lookalikeMocks = nil
@@ -1069,6 +1083,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 	servedTracker := servedInReplayFor(mockDb)
 	bindings := bindingStore.snapshot(testStamp)
+	marks := h.buildMarkedFieldChecker(mockDb, input, pool, n)
 
 	var livePath, liveRawQuery string
 	var liveQuery url.Values
@@ -1096,9 +1111,13 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	}
 	var liveLeaves []uint64
 	liveLeavesReady := false
+	elbNoise := n
+	if !marks.isEmpty() {
+		elbNoise = strictNoiseWithoutUserMarks(n)
+	}
 	getLiveLeaves := func() []uint64 {
 		if !liveLeavesReady {
-			liveLeaves = input.equalLeafHashes(n, now, knownFromInbound)
+			liveLeaves = input.equalLeafHashes(elbNoise, now, knownFromInbound)
 			liveLeavesReady = true
 		}
 		return liveLeaves
@@ -1143,7 +1162,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			return nil
 		}
 		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool) bool {
-			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved {
+			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || !marks.isEmpty() {
 				return false
 			}
 			if (input.method == "GET" || input.method == "HEAD") && servedTracker != nil && servedTracker.wasServedInReplay(m.Name) {
@@ -1218,7 +1237,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		var elb *equalLeafBucket
 		if !hasEnvRewrites && len(cands) >= 2 {
 			var elbErr error
-			if exactELB != nil && cursorKey != "" && cursorKey == exactELBKey {
+			if exactELB != nil && cursorKey != "" && cursorKey == exactELBKey && marks.isEmpty() {
 				elb = exactELB
 			} else if dynIx != nil && strings.HasPrefix(cursorKey, "dyn:") {
 				pk := strings.TrimPrefix(cursorKey, "dyn:")
@@ -1226,19 +1245,19 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				if len(full) < 2 {
 					full = cands
 				}
-				elb, elbErr = dynIx.equalLeafBucketFor(ctx, pk, full, n)
+				elb, elbErr = dynIx.equalLeafBucketFor(ctx, pk, full, elbNoise)
 			} else if dynIx != nil && strings.HasPrefix(cursorKey, "seg:") {
-				elb, elbErr = dynIx.equalLeafBucketFor(ctx, cursorKey, cands, n)
+				elb, elbErr = dynIx.equalLeafBucketFor(ctx, cursorKey, cands, elbNoise)
 			} else if metaIx != nil && metaPK != "" {
 				full := metaIx.byMethodPath[metaPK]
 				if len(full) < 2 {
 					full = cands
 				}
-				elb, elbErr = metaIx.equalLeafBucketFor(ctx, metaPK, full, n)
+				elb, elbErr = metaIx.equalLeafBucketFor(ctx, metaPK, full, elbNoise)
 			} else if len(cands) > 16 {
 				routeCands := filterDynamicRouteCandidates(cands, input.method, livePath, liveQuery, n, hasEnvRewrites)
 				if len(routeCands) > 16 {
-					elb, elbErr = buildEqualLeafBucket(ctx, routeCands, nil, n)
+					elb, elbErr = buildEqualLeafBucket(ctx, routeCands, nil, elbNoise)
 				}
 			}
 			if elbErr != nil {
@@ -1306,7 +1325,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			opts := baseOpts
 			opts.RecordedAt = recordedTimestampOf(m)
 			strictDynamicJudged.Add(1)
-			cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
+			cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
 			if !ok {
 				return false, nil
 			}
@@ -1778,29 +1797,33 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 
 	var chosen []dynamicMatchCandidate
 	isUnclear := false
-	chosen, isUnclear = selectClockPreferredDynamicCandidates(appCands, unclearCands, chooseOwn)
+	if !marks.isEmpty() {
+		chosen, isUnclear = selectOneDoorDynamicCandidates(appCands, unclearCands, own, livePath, mockDb, bindingStore, testStamp)
+	} else {
+		chosen, isUnclear = selectClockPreferredDynamicCandidates(appCands, unclearCands, chooseOwn)
+		if isUnclear && len(chosen) > 1 {
+			minUnclear := chosen[0].unclearCount
+			maxEqual := chosen[0].equalLeaves
+			for _, c := range chosen[1:] {
+				if c.unclearCount < minUnclear ||
+					(c.unclearCount == minUnclear && c.equalLeaves > maxEqual) {
+					minUnclear = c.unclearCount
+					maxEqual = c.equalLeaves
+				}
+			}
+			var best []dynamicMatchCandidate
+			for _, c := range chosen {
+				if c.unclearCount == minUnclear && c.equalLeaves == maxEqual {
+					best = append(best, c)
+				}
+			}
+			if len(best) > 0 {
+				chosen = best
+			}
+		}
+	}
 	if len(chosen) == 0 {
 		return nil, nil, false, nil
-	}
-	if isUnclear && len(chosen) > 1 {
-		minUnclear := chosen[0].unclearCount
-		maxEqual := chosen[0].equalLeaves
-		for _, c := range chosen[1:] {
-			if c.unclearCount < minUnclear ||
-				(c.unclearCount == minUnclear && c.equalLeaves > maxEqual) {
-				minUnclear = c.unclearCount
-				maxEqual = c.equalLeaves
-			}
-		}
-		var best []dynamicMatchCandidate
-		for _, c := range chosen {
-			if c.unclearCount == minUnclear && c.equalLeaves == maxEqual {
-				best = append(best, c)
-			}
-		}
-		if len(best) > 0 {
-			chosen = best
-		}
 	}
 
 	// Known recorded value rule (reads and writes):
@@ -1816,6 +1839,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	isRead := input.method == "GET" || input.method == "HEAD"
 	allOwnMovedTime := len(chosen) > 0
 	allExactMovedNonInbound := len(chosen) > 0
+	allMarkedExcuse := len(chosen) > 0
 	for _, c := range chosen {
 		if !c.allTimeDiffs || c.hasClockMismatch || (own != nil && !own(c.mock)) {
 			allOwnMovedTime = false
@@ -1823,9 +1847,12 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		if !c.exactTZTimeDiffs || c.hasClockMismatch || hasAnyKnownDateOrTimeLiveVal(baseOpts, inboundIdx, c.liveVals) {
 			allExactMovedNonInbound = false
 		}
+		if !c.hasMarkedNoiseExcuse {
+			allMarkedExcuse = false
+		}
 	}
 	if isRead {
-		if !allOwnMovedTime && !allExactMovedNonInbound && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
+		if !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
 			return nil, nil, false, nil
 		}
 	} else if isUnclear {
@@ -1836,7 +1863,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				break
 			}
 		}
-		if !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
+		if !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
 			return nil, nil, false, nil
 		}
 	}
@@ -1955,7 +1982,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
-		c, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
+		c, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
 		return ok && c.anyUnclear == isUnclear
 	}
 
@@ -2082,6 +2109,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 	baseOpts := integrations.DynamicValOptions(mockDb, time.Time{})
 	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 	bindings := bindingStore.snapshot(testStamp)
+	marks := h.buildMarkedFieldChecker(mockDb, input, answered, n)
 
 	var livePath, liveRawQuery string
 	var liveQuery url.Values
@@ -2130,7 +2158,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
-		cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
+		cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
 		if !ok {
 			continue
 		}
@@ -2674,10 +2702,20 @@ type dynamicEvalState struct {
 	hasNonExactTZTimeDiff   bool
 	hasClockMismatch        bool
 	hasNonDateOrTimeDiff    bool
+	marks                   markedFieldChecker
+	hasMarkedNoiseExcuse    bool
 	unclearField            string
 	unclearReason           string
 	refusalReason           dynRefusalReason
 	refusalPlace            string
+}
+
+func (s *dynamicEvalState) noteMarkedNoiseExcuse(place string) bool {
+	s.hasMarkedNoiseExcuse = true
+	s.unclearMayBeAppMade = true
+	s.noteUnclear(place, "field marked as noise")
+	s.addField(place, "marked-noise")
+	return true
 }
 
 // refuse is the sole refusal constructor for HTTP's dynamic value judge.
@@ -3191,6 +3229,14 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 				return true
 			}
 		}
+		if s.marks.allowsDiff(fieldPath, recVal, liveVal) {
+			if isDateOrTimestampLikePair(recVal, liveVal) {
+				if same, _ := sameClockDistanceStrict(fieldPath, recVal, liveVal, opts); !same {
+					s.hasClockMismatch = true
+				}
+			}
+			return s.noteMarkedNoiseExcuse(fieldPath)
+		}
 		// Never override dynamicval's VerdictDifferent.
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
@@ -3207,7 +3253,23 @@ func evalCandidateDynamicDiffs(
 	opts dynamicval.Options,
 	bindings dynamicBindingSnapshot,
 ) (dynamicMatchCandidate, bool) {
-	cand, res := evalCandidateDynamicDiffsWithResult(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
+	cand, res := evalCandidateDynamicDiffsWithMarksResult(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, markedFieldChecker{})
+	return cand, res.kind == dynSame || res.kind == dynAppMade || res.kind == dynUnclear
+}
+
+func evalCandidateDynamicDiffsWithMarks(
+	ctx context.Context,
+	input *req,
+	livePath, liveRawQuery string,
+	liveQuery url.Values,
+	m *models.Mock,
+	n strictNoise,
+	diffs []strictField,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+	marks markedFieldChecker,
+) (dynamicMatchCandidate, bool) {
+	cand, res := evalCandidateDynamicDiffsWithMarksResult(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
 	return cand, res.kind == dynSame || res.kind == dynAppMade || res.kind == dynUnclear
 }
 
@@ -3222,11 +3284,26 @@ func evalCandidateDynamicDiffsWithResult(
 	opts dynamicval.Options,
 	bindings dynamicBindingSnapshot,
 ) (dynamicMatchCandidate, dynJudgeResult) {
+	return evalCandidateDynamicDiffsWithMarksResult(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, markedFieldChecker{})
+}
+
+func evalCandidateDynamicDiffsWithMarksResult(
+	ctx context.Context,
+	input *req,
+	livePath, liveRawQuery string,
+	liveQuery url.Values,
+	m *models.Mock,
+	n strictNoise,
+	diffs []strictField,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+	marks markedFieldChecker,
+) (dynamicMatchCandidate, dynJudgeResult) {
 	piiSlots := 0
 	if mockMayHaveMaskedURL(m) {
 		piiSlots = 1
 	}
-	st := dynamicEvalState{ctx: ctx, allowUnclear: true, piiMaskSlotsLeft: piiSlots}
+	st := dynamicEvalState{ctx: ctx, allowUnclear: true, piiMaskSlotsLeft: piiSlots, marks: marks}
 	refusalRes := func(fallback dynRefusalReason, place string) (dynamicMatchCandidate, dynJudgeResult) {
 		if st.refusalReason != refuseNone {
 			return dynamicMatchCandidate{}, judgeDifferent(st.refusalReason, st.refusalPlace)
@@ -3246,8 +3323,15 @@ func evalCandidateDynamicDiffsWithResult(
 			return refusalRes(refuseDynamicValDifferent, path)
 		}
 		if f.diff.Kind != models.DiffKindValueChanged {
+			if f.diff.Kind == models.DiffKindTypeChanged {
+				return refusalRes(refusePathShape, path)
+			}
 			if (f.diff.Kind == models.DiffKindMissingInLive || f.diff.Kind == models.DiffKindMissingInMock) && strings.HasPrefix(path, "body.") {
 				needRawBodyEval = true
+				continue
+			}
+			if (strings.HasPrefix(path, "header.") || strings.HasPrefix(path, "query.")) && st.marks.allowsDiff(path, f.diff.Expected, f.diff.Actual) {
+				st.noteMarkedNoiseExcuse(path)
 				continue
 			}
 			return refusalRes(refuseMissingOrExtraKey, path)
@@ -3266,6 +3350,12 @@ func evalCandidateDynamicDiffsWithResult(
 				}
 				continue
 			}
+			if st.marks.allowsDiff(path, f.diff.Expected, f.diff.Actual) {
+				if !strings.EqualFold(path, "header.authorization") || sigV4PartsHold(recordedParts(m), liveParts(ctx, input)) {
+					st.noteMarkedNoiseExcuse(path)
+					continue
+				}
+			}
 			// The remaining request-meaning headers and guarded headers stay equal-only.
 			return refusalRes(refuseMeaningHeader, path)
 		case path == "path":
@@ -3273,6 +3363,18 @@ func evalCandidateDynamicDiffsWithResult(
 			k := newStrictKnown(m, n, nil)
 			k.envCtx = ctx
 			if !st.evalPathSegmentsWithKnown(ctx, recPath, livePath, &k, opts, bindings) {
+				if len(n.url) > 0 && !pathHasEmptySegmentMismatch(recPath, livePath) {
+					maskedRec := maskURLNoise(recPath, n.url)
+					maskedLive := maskURLNoise(livePath, n.url)
+					if maskedRec == maskedLive || st.evalPathSegmentsWithKnown(ctx, maskedRec, maskedLive, &k, opts, bindings) {
+						st.noteMarkedNoiseExcuse("path")
+						continue
+					}
+				}
+				if !pathHasEmptySegmentMismatch(recPath, livePath) && st.marks.allowsDiff("path", recPath, livePath) {
+					st.noteMarkedNoiseExcuse("path")
+					continue
+				}
 				return refusalRes(refusePathShape, path)
 			}
 		case strings.HasPrefix(path, "query."):
@@ -3305,7 +3407,7 @@ func evalCandidateDynamicDiffsWithResult(
 		target := &st
 		var scratch dynamicEvalState
 		if needRawBodyEval {
-			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear}
+			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, marks: st.marks}
 			target = &scratch
 		}
 		for _, f := range bodyDiffs {
@@ -3322,7 +3424,15 @@ func evalCandidateDynamicDiffsWithResult(
 	}
 
 	if needRawBodyEval {
-		k := newStrictKnown(m, n, nil)
+		rawN := n
+		rawMock := m
+		if n.unmaskMarks && !n.noiseStrict {
+			rawN = strictNoiseWithoutUserMarks(n)
+			mc := *m
+			mc.Spec.ReqBodyNoise = nil
+			rawMock = &mc
+		}
+		k := newStrictKnown(rawMock, rawN, nil)
 		k.envCtx = ctx
 		if !st.evalRawBody(m.Spec.HTTPReq, input, &k, opts, bindings) {
 			return refusalRes(refuseDynamicValDifferent, "body")
@@ -3346,6 +3456,7 @@ func evalCandidateDynamicDiffsWithResult(
 		anyLiveBound:            st.anyLiveBound,
 		anyUnclear:              st.anyUnclear,
 		unclearCount:            st.unclearCount,
+		diffCount:               len(st.fields),
 		anyEarlierAnswerUnclear: st.anyEarlierAnswerUnclear,
 		allUnclearIndexIncomp:   st.anyUnclear && !st.unclearNonIndexIncomp,
 		unclearAllPlainOpaque:   st.anyUnclear && !st.unclearMayBeAppMade,
@@ -3355,6 +3466,7 @@ func evalCandidateDynamicDiffsWithResult(
 		exactTZTimeDiffs:        st.hasTimeDiff && !st.hasNonTimeDiff && !st.hasNonExactTZTimeDiff,
 		hasClockMismatch:        st.hasClockMismatch,
 		hasNonDateOrTimeDiff:    st.hasNonDateOrTimeDiff,
+		hasMarkedNoiseExcuse:    st.hasMarkedNoiseExcuse,
 		unclearField:            st.unclearField,
 		unclearReason:           st.unclearReason,
 	}, dynJudgeResult{kind: kind}
@@ -5077,8 +5189,18 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 						}
 					}
 				}
+				if s.marks.allowsDiff(exact+"."+key, "", "") {
+					s.noteMarkedNoiseExcuse(exact + "." + key)
+					*matchedAny = true
+					continue
+				}
 				unmatchedRec = append(unmatchedRec, key)
 			case !inRec && inLive:
+				if s.marks.allowsDiff(exact+"."+key, "", "") {
+					s.noteMarkedNoiseExcuse(exact + "." + key)
+					*matchedAny = true
+					continue
+				}
 				unmatchedLive = append(unmatchedLive, key)
 			default:
 				return s.refuse(refuseMissingOrExtraKey, exact+"."+key)
@@ -5204,6 +5326,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		snapHasNonExactTZ := s.hasNonExactTZTimeDiff
 		snapClockMismatch := s.hasClockMismatch
 		snapNonDateOrTime := s.hasNonDateOrTimeDiff
+		snapMarkedExcuse := s.hasMarkedNoiseExcuse
 		snapUnclearField := s.unclearField
 		snapUnclearReason := s.unclearReason
 		snapRefusalReason := s.refusalReason
@@ -5265,6 +5388,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		s.hasNonExactTZTimeDiff = snapHasNonExactTZ
 		s.hasClockMismatch = snapClockMismatch
 		s.hasNonDateOrTimeDiff = snapNonDateOrTime
+		s.hasMarkedNoiseExcuse = snapMarkedExcuse
 		s.unclearField = snapUnclearField
 		s.unclearReason = snapUnclearReason
 		s.refusalReason = snapRefusalReason

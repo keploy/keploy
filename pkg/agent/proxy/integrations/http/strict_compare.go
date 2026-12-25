@@ -112,6 +112,10 @@ type strictNoise struct {
 	// --mock-noise-strict (or legacy --schema-noise-strict) to require every
 	// dynamic body change to already exist in prior ReqBodyNoise.
 	noiseStrict bool
+	// unmaskMarks keeps learned ReqBodyNoise and user NoiseConfig marks out of
+	// Exact Door comparisons so marked and unmarked recordings enter one choice
+	// in strictDynamicValServe where marks only excuse differences.
+	unmaskMarks bool
 }
 
 // guardsPlace reports whether keploy.yml's entry with patterns names the
@@ -154,7 +158,9 @@ func (h *HTTP) newStrictNoise(headerNoise, bodyNoise map[string][]string, urlNoi
 }
 
 func (h *HTTP) newStrictNoiseFor(ctx context.Context, input *req, headerNoise, bodyNoise map[string][]string, urlNoise []string) strictNoise {
-	return h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withValueOnly(headerValueOnlyFor(ctx, input))
+	n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withValueOnly(headerValueOnlyFor(ctx, input))
+	n.unmaskMarks = true
+	return n
 }
 
 func (n strictNoise) withValueOnly(m map[string]bool) strictNoise {
@@ -692,9 +698,16 @@ func fieldDiffs(fields []strictField) []models.MockFieldDiff {
 // newStrictKnown constructs the strictKnown comparison state for m under n,
 // with optional exact leaf places in but excused as learned noise.
 func newStrictKnown(m *models.Mock, n strictNoise, but map[string]bool) strictKnown {
+	diffNoise := n
+	var learnedNoise map[string][]string
+	if n.unmaskMarks && !n.noiseStrict {
+		diffNoise = strictNoiseWithoutUserMarks(n)
+	} else {
+		learnedNoise = m.Spec.ReqBodyNoise
+	}
 	return strictKnown{
-		n:         n,
-		learned:   m.Spec.ReqBodyNoise,
+		n:         diffNoise,
+		learned:   learnedNoise,
 		values:    util.NewNoiseChecker(m.Noise),
 		mockNoise: m.Noise,
 		clocks:    clocksWith(m, n.declaredRules),
@@ -936,7 +949,14 @@ func strictDiffOffRoute(ctx context.Context, input *req, live destination, liveP
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
-	k := strictKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise, clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules), envCtx: ctx, mockMeta: m.Spec.Metadata}
+	diffNoise := n
+	var learnedNoise map[string][]string
+	if n.unmaskMarks && !n.noiseStrict {
+		diffNoise = strictNoiseWithoutUserMarks(n)
+	} else {
+		learnedNoise = m.Spec.ReqBodyNoise
+	}
+	k := strictKnown{n: diffNoise, learned: learnedNoise, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise, clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules), envCtx: ctx, mockMeta: m.Spec.Metadata}
 	if len(m.Noise) > 0 && hasURLRedaction() && input.url != nil {
 		k.recRawPath = rawURLPathOnly(r.URL)
 		k.liveRawPath = input.url.EscapedPath()

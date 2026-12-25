@@ -2031,6 +2031,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 		return true
 	}
+	if hasGlobalNoiseMarkings(n) || h.hasCallKindNoiseFor(db, input, n) {
+		return nil, false, nil
+	}
 	proposals, maxEqual := elb.propose(ctx, cursorStamp, liveLeaves, isFree, maxEqualLeafJudgeSteps)
 	if len(proposals) == 0 {
 		return nil, false, nil
