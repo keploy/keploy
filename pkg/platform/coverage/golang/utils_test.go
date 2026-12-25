@@ -41,3 +41,22 @@ func TestTheCoverCheckNamesTheBinaryNotTheCommand(t *testing.T) {
 		t.Errorf("no line named the binary %s: %v", binary, logs.All())
 	}
 }
+
+func TestParseFuncCoverage(t *testing.T) {
+	output := "ex/calc.go:3:\tAdd\t\t100.0%\n" +
+		"ex/calc.go:5:\tDiv\t\t66.7%\n" +
+		"ex/calc.go:12:\tUnused\t\t0.0%\n" +
+		"ex/other.go:4:\t(*Thing).Run\t\t0.0%\n" +
+		"total\t\t(statements)\t60.0%\n"
+
+	perFile, total, covered := parseFuncCoverage(output)
+	if total != 4 || covered != 2 {
+		t.Fatalf("parseFuncCoverage totals = %d/%d, want 2/4", covered, total)
+	}
+	if got := perFile["ex/calc.go"]; got != [2]int{3, 2} {
+		t.Fatalf("perFile[ex/calc.go] = %v, want [3 2]", got)
+	}
+	if got := perFile["ex/other.go"]; got != [2]int{1, 0} {
+		t.Fatalf("perFile[ex/other.go] = %v, want [1 0]", got)
+	}
+}
