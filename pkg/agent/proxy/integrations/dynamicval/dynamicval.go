@@ -6071,11 +6071,19 @@ afterCompactDateCheck:
 	isMeasuredPair := !inboundFieldRec && isMeasuredNumberValue(recVal) && isMeasuredNumberValue(liveVal) &&
 		!isRecentEpoch10Or13Pair(recVal, liveVal, opts) &&
 		isMeasuredNumberFieldName(opts.FieldName, recVal, liveVal)
+	bothJSONText := depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
+		hasJSONContainerPrefix(recVal) && hasJSONContainerPrefix(liveVal) &&
+		isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal))
+	inboundFieldLive := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
+		len(liveVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, liveVal)
 	durTextClass := durationTextNone
-	if !inboundFieldRec && !isMeasuredPair {
+	if !inboundFieldRec && !isMeasuredPair && !bothJSONText {
 		durTextClass = classifyDurationTextDiff(opts.FieldName, recVal, liveVal)
 	}
-	isMeasuredDurationText := durTextClass == durationTextMeasured
+	isKnownOutside := len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
+		(callKnownFn(opts.IsKnownValue, recVal) || callKnownFn(opts.IsKnownValue, liveVal))
+	isMeasuredDurationText := durTextClass == durationTextMeasured && !inboundFieldLive && !isKnownOutside
+	durTextCanBypassKnown := isMeasuredDurationText && !opts.IndexIncomplete
 	isProcessIDPair := !inboundFieldRec && len(recVal) >= 1 && len(recVal) <= 10 &&
 		len(liveVal) >= 1 && len(liveVal) <= 10 &&
 		(len(recVal) == 1 || recVal[0] != '0') &&
@@ -6089,12 +6097,14 @@ afterCompactDateCheck:
 	// rotation (passes through recognized matching below), both-today plain
 	// dates (recorded and live are each TODAY of their own clock ->
 	// VerdictUnclear), near-clock own timestamps, measured runtime numbers,
-	// duration-only text diffs, short (< 6 digits) OS process/thread IDs,
-	// ephemeral client ports, and multi-word (>= 5 words) free texts (never
-	// known as a whole; only their pieces are checked in Step 4).
+	// duration-only text diffs (only for recorded-set/clear-count when the
+	// origin index is complete and neither side came from IsKnownValue),
+	// short (< 6 digits) OS process/thread IDs, ephemeral client ports, and
+	// multi-word (>= 5 words) free texts (never known as a whole; only their
+	// pieces are checked in Step 4).
 	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && (inboundFieldRec || (!isMeasuredPair && !isMeasuredDurationText && !bypassProcessIDKnown && !isClientPortPair && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
+		if !rotated && (inboundFieldRec || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -6210,7 +6220,7 @@ afterCompactDateCheck:
 	// VerdictAppMinted). Measured runtime numbers, duration-only text diffs,
 	// process IDs, and ephemeral client ports skip clear-count refusal so small
 	// values matching another number in the request still serve.
-	if !isMeasuredPair && !isMeasuredDurationText && !isProcessIDPair && !isClientPortPair && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
+	if !isMeasuredPair && !durTextCanBypassKnown && !isProcessIDPair && !isClientPortPair && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
 		if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
 			(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
 			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
@@ -6222,9 +6232,6 @@ afterCompactDateCheck:
 	// checks (including bare host / unmapped IP) IN FRONT and public IPs,
 	// CIDRs, and dotted numeric versions refused. Checked before Step (4) so
 	// IPv6 loopback ("::1") is not split into "1" by embedded token scanning.
-	bothJSONText := depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
-		hasJSONContainerPrefix(recVal) && hasJSONContainerPrefix(liveVal) &&
-		isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal))
 	if v, ok := MatchCallerAddrVerdict(recVal, liveVal); ok {
 		if !rotated && isKnownCallerAddr(opts, recVal, liveVal) {
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
@@ -6282,7 +6289,7 @@ afterCompactDateCheck:
 	// whole-string embedded refusal and let Step (9) judge every JSON leaf
 	// field-by-field (including known values and near-clock timestamps).
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && !isMeasuredPair && !isMeasuredDurationText && !bypassProcessIDKnown && !isClientPortPair && !bothJSONText &&
+		if !rotated && !isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bothJSONText &&
 			(hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
@@ -6424,10 +6431,10 @@ afterCompactDateCheck:
 	}
 
 	// (8) Plain words, dotted events, plain emails, setting/limit duration
-	// diffs, differing embedded currency amounts, and static non-app-made
-	// values (currency, cloud regions, versions, quarters, tenantA/B,
-	// delimited word-vs-number, short number lists, number+unit quantities)
-	// stay VerdictDifferent; numbered identifiers stay VerdictUnclear.
+	// diffs, differing embedded currency amounts next to durations, and static
+	// non-app-made values (currency, cloud regions, versions, quarters,
+	// tenantA/B, delimited word-vs-number, short number lists) stay
+	// VerdictDifferent; numbered identifiers stay VerdictUnclear.
 	if durTextClass == durationTextSetting ||
 		(!bothJSONText && hasDifferingEmbeddedCurrencyAmount(recVal, liveVal)) ||
 		(isStrictPlainWords(recVal) && isStrictPlainWords(liveVal)) ||
@@ -10532,6 +10539,9 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 	if isCurrencyAmount(recVal) && isCurrencyAmount(liveVal) {
 		return true
 	}
+	if isStandaloneCurrencyAmount(recVal) && isStandaloneCurrencyAmount(liveVal) {
+		return true
+	}
 	if recRegion, ok1 := cloudRegionBase(recVal); ok1 {
 		if liveRegion, ok2 := cloudRegionBase(liveVal); ok2 && recRegion != liveRegion {
 			return true
@@ -10553,9 +10563,6 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 		return true
 	}
 	if isPlainWordWithUUIDSuffixPair(recVal, liveVal) {
-		return true
-	}
-	if isQuantityWithSameUnitWordPair(recVal, liveVal) {
 		return true
 	}
 	return isDelimitedWordVsNumberPair(recVal, liveVal)

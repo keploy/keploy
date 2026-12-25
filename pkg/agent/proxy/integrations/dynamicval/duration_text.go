@@ -21,17 +21,23 @@ const (
 
 // classifyDurationTextDiff reports whether two distinct texts (len <= 4096)
 // are byte-identical outside 1..8 non-negative numeric duration spans carrying
-// a time unit (ms, us, ns, µs, μs, s). If the field name or the word preceding
-// a differing duration span denotes a configuration/limit/policy setting, it
-// returns durationTextSetting so the difference is refused rather than treated
-// as a measured runtime value.
+// a time unit (ms, us, ns, µs, μs, s, sec/secs/second/seconds,
+// millisecond(s), microsecond(s), nanosecond(s), case-insensitive). If the
+// field name or an explicit setting prefix immediately before a differing
+// duration span denotes a configuration/limit/policy setting, it returns
+// durationTextSetting so the difference is refused rather than treated as a
+// measured runtime value. Bare integer+single-letter "s" spans (such as "5s"
+// or "1980s") are only classified as measured when the field name or
+// immediately preceding phrasing indicates a duration.
 func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 	if rec == live || len(rec) == 0 || len(live) == 0 ||
 		len(rec) > maxDurationTextLen || len(live) > maxDurationTextLen {
 		return durationTextNone
 	}
 	fieldIsSetting := isDurationSettingFieldName(fieldName)
+	fieldIsDuration := !fieldIsSetting && isDurationTextFieldName(fieldName)
 	sawSetting := fieldIsSetting
+	hasUnguardedBareIntS := false
 
 	r, l := 0, 0
 	spans := 0
@@ -48,6 +54,9 @@ func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 			if sawSetting {
 				return durationTextSetting
 			}
+			if hasUnguardedBareIntS {
+				return durationTextNone
+			}
 			return durationTextMeasured
 		}
 		spans++
@@ -56,10 +65,26 @@ func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 		}
 
 		// Back up within the current matched slice to the start of the numeric
-		// duration token. If the mismatch is right after a space preceded by a
-		// digit (e.g. "done in 10 ms" vs "done in 10 s"), step back across that
-		// single space first.
+		// duration token. First handle a mismatch inside a shared unit prefix
+		// (e.g. "done in 10 sec" vs "done in 10 seconds" or "10 ms" vs
+		// "10 milliseconds"), then step back across an optional single space
+		// preceded by a digit and across the numeric digits/decimal point.
 		startR, startL := r, l
+		letterBack := startR
+		for letterBack > matchStartR && isASCIIAlpha(rec[letterBack-1]) {
+			letterBack--
+		}
+		if letterBack < startR {
+			cand := letterBack
+			if cand > matchStartR && rec[cand-1] == ' ' {
+				cand--
+			}
+			if cand > matchStartR && isASCIIDigitByte(rec[cand-1]) {
+				delta := startR - letterBack
+				startR -= delta
+				startL -= delta
+			}
+		}
 		if startR > matchStartR && rec[startR-1] == ' ' &&
 			startR-2 >= matchStartR && isASCIIDigitByte(rec[startR-2]) {
 			startR--
@@ -74,13 +99,17 @@ func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 			return durationTextNone
 		}
 
-		rSpanLen, okR := parseDurationSpanPrefix(rec[startR:])
-		lSpanLen, okL := parseDurationSpanPrefix(live[startL:])
+		rSpanLen, rBareIntS, okR := parseDurationSpanPrefix(rec[startR:])
+		lSpanLen, lBareIntS, okL := parseDurationSpanPrefix(live[startL:])
 		if !okR || !okL {
 			return durationTextNone
 		}
 		if !sawSetting && (hasDurationSettingPrefix(rec, startR) || hasDurationSettingPrefix(live, startL)) {
 			sawSetting = true
+		}
+		if (rBareIntS || lBareIntS) && !fieldIsDuration &&
+			!hasDurationPhrasingPrefix(rec, startR) && !hasDurationPhrasingPrefix(live, startL) {
+			hasUnguardedBareIntS = true
 		}
 		r = startR + rSpanLen
 		l = startL + lSpanLen
@@ -104,87 +133,160 @@ func hasDisallowedDurationPrefixByte(s string, pos int) bool {
 
 // parseDurationSpanPrefix parses a non-negative integer or decimal number
 // (requiring at least one integer digit and digits after any decimal point),
-// an optional single space, and one of the allowed duration units
-// (ms, us, ns, µs, μs, s) followed by end-of-string or a non-alphanumeric
-// (and non-underscore) boundary.
-func parseDurationSpanPrefix(s string) (int, bool) {
+// an optional single space, and one of the allowed duration units followed by
+// end-of-string or a non-alphanumeric (and non-underscore) boundary. It also
+// reports bareIntS when the number has no decimal point and the unit is the
+// single letter "s" (case-insensitive).
+func parseDurationSpanPrefix(s string) (spanLen int, bareIntS bool, ok bool) {
 	i := 0
 	intDigits := 0
 	for i < len(s) && isASCIIDigitByte(s[i]) {
 		intDigits++
 		i++
 		if i > maxDurationNumLen {
-			return 0, false
+			return 0, false, false
 		}
 	}
 	if intDigits == 0 {
-		return 0, false
+		return 0, false, false
 	}
+	hasDot := false
 	if i < len(s) && s[i] == '.' {
+		hasDot = true
 		i++
 		fracDigits := 0
 		for i < len(s) && isASCIIDigitByte(s[i]) {
 			fracDigits++
 			i++
 			if i > maxDurationNumLen {
-				return 0, false
+				return 0, false, false
 			}
 		}
 		if fracDigits == 0 {
-			return 0, false
+			return 0, false, false
 		}
 	}
 	if i < len(s) && s[i] == ' ' {
 		i++
 	}
 	rest := s[i:]
-	for _, u := range [...]string{"ms", "us", "ns", "\u00b5s", "\u03bcs", "s"} {
-		if strings.HasPrefix(rest, u) {
-			after := i + len(u)
-			if after == len(s) || (!isASCIIAlnumByte(s[after]) && s[after] != '_') {
-				return after, true
-			}
+	if (strings.HasPrefix(rest, "\u00b5") || strings.HasPrefix(rest, "\u03bc")) &&
+		len(rest) >= 3 && (rest[2] == 's' || rest[2] == 'S') {
+		after := i + 3
+		if after == len(s) || (!isASCIIAlnumByte(s[after]) && s[after] != '_') {
+			return after, false, true
 		}
+		return 0, false, false
 	}
-	return 0, false
+	var buf [12]byte
+	uLen := 0
+	uEnd := i
+	for uEnd < len(s) && isASCIIAlpha(s[uEnd]) {
+		if uLen >= len(buf) {
+			return 0, false, false
+		}
+		c := s[uEnd]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[uLen] = c
+		uLen++
+		uEnd++
+	}
+	if uLen == 0 {
+		return 0, false, false
+	}
+	if uEnd < len(s) && (isASCIIAlnumByte(s[uEnd]) || s[uEnd] == '_') {
+		return 0, false, false
+	}
+	unit := string(buf[:uLen])
+	if !isDurationUnitToken(unit) {
+		return 0, false, false
+	}
+	return uEnd, !hasDot && unit == "s", true
 }
 
-func isDurationUnitToken(u string) bool {
-	switch u {
-	case "ms", "us", "ns", "\u00b5s", "\u03bcs", "s":
+func isDurationUnitToken(low string) bool {
+	switch low {
+	case "ms", "us", "ns", "s",
+		"sec", "secs", "second", "seconds",
+		"millis", "millisecond", "milliseconds",
+		"micros", "microsecond", "microseconds",
+		"nanos", "nanosecond", "nanoseconds":
 		return true
 	}
 	return false
 }
 
-func isDurationSettingWord(w string) bool {
+func isDurationTextFieldName(fieldName string) bool {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	for _, w := range words {
+		if isMeasuredDisqualifierWord(w) {
+			return false
+		}
+	}
+	n := len(words)
+	last := words[n-1]
+	if isMeasuredTimeBaseWord(last) || isMeasuredOneWordTimeName(last) ||
+		last == "timing" || last == "dur" {
+		return true
+	}
+	if last == "time" && n >= 2 {
+		return true
+	}
+	if last == "taken" && (n == 1 || isTakenTimePrefixWord(words[n-2])) {
+		return true
+	}
+	if n >= 2 && isMeasuredTimeUnitWord(last) {
+		prev := words[n-2]
+		if isMeasuredTimeBaseWord(prev) || isMeasuredOneWordTimeName(prev) || prev == "time" {
+			return true
+		}
+	}
+	return false
+}
+
+func isDurationPhrasingWord(w string) bool {
 	switch w {
-	case "limit", "timeout", "ttl", "delay", "interval", "backoff",
-		"threshold", "deadline", "sla", "window", "budget", "quota",
-		"debounce", "throttle", "retry", "retries", "wait", "sleep",
-		"expire", "expires", "expiry", "expiration", "retention",
-		"keepalive", "cooldown", "poll", "heartbeat", "lease", "grace",
-		"setting", "settings", "config", "configuration", "policy",
-		"max", "min", "target", "allowed", "default", "cap", "maxage":
+	case "took", "in", "after", "elapsed", "duration", "dur", "latency",
+		"runtime", "completed", "finished", "started", "ran", "taking",
+		"takes", "spent", "time", "rtt", "uptime", "timing":
 		return true
 	}
 	return false
 }
 
-func isDurationSettingWords(words []string) bool {
-	for i, w := range words {
-		if isDurationSettingWord(w) {
+func hasDurationPhrasingPrefix(s string, pos int) bool {
+	tok, _ := readPrevIdentToken(s, pos)
+	if tok == "" {
+		return false
+	}
+	for _, w := range splitIdentifierWords(tok) {
+		if isDurationPhrasingWord(w) {
 			return true
 		}
-		if w == "keep" && i+1 < len(words) && words[i+1] == "alive" {
-			return true
-		}
-		if w == "time" && i+1 < len(words) && words[i+1] == "out" {
-			return true
-		}
-		if w == "back" && i+1 < len(words) && words[i+1] == "off" {
-			return true
-		}
+	}
+	return false
+}
+
+func isDurationSettingFieldWord(w string) bool {
+	switch w {
+	case "setting", "settings", "config", "configuration", "policy",
+		"limit", "timeout", "ttl", "threshold", "deadline", "sla",
+		"backoff", "interval", "debounce", "throttle",
+		"window", "budget", "quota",
+		"expire", "expires", "expiry", "expiration", "retention", "keepalive":
+		return true
 	}
 	return false
 }
@@ -197,13 +299,23 @@ func isDurationSettingFieldName(fieldName string) bool {
 	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
 		leaf = leaf[idx+1:]
 	}
-	return isDurationSettingWords(splitIdentifierWords(leaf))
-}
-
-func isDurationSettingConnector(w string) bool {
-	switch w {
-	case "in", "of", "is", "to", "at", "for", "after", "by", "as", "within", "every", "per":
-		return true
+	words := splitIdentifierWords(leaf)
+	for i, w := range words {
+		if isDurationSettingFieldWord(w) {
+			return true
+		}
+		if w == "keep" && i+1 < len(words) && words[i+1] == "alive" {
+			return true
+		}
+		if w == "time" && i+1 < len(words) && words[i+1] == "out" {
+			return true
+		}
+		if w == "back" && i+1 < len(words) && words[i+1] == "off" {
+			return true
+		}
+		if w == "retry" && i+1 < len(words) && words[i+1] == "delay" {
+			return true
+		}
 	}
 	return false
 }
@@ -226,120 +338,82 @@ scanWord:
 	return s[i:end], i
 }
 
-// hasDurationSettingPrefix reports whether the word immediately preceding a
-// differing duration span (allowing one short connector preposition such as
-// "expires in 10 s" or "retry after 10 ms") is a setting/limit word.
+// hasDurationSettingPrefix reports whether the phrase immediately preceding a
+// differing duration span is an explicit setting prefix ("limit", "ttl",
+// "threshold", "expires in", or "retry after").
 func hasDurationSettingPrefix(s string, pos int) bool {
 	tok, nextPos := readPrevIdentToken(s, pos)
 	if tok == "" {
 		return false
 	}
 	words := splitIdentifierWords(tok)
-	if isDurationSettingWords(words) {
-		return true
+	if len(words) == 0 {
+		return false
 	}
-	if len(words) == 1 && isDurationSettingConnector(words[0]) {
+	for _, w := range words {
+		if w == "limit" || w == "ttl" || w == "threshold" {
+			return true
+		}
+	}
+	if len(words) == 1 && words[0] == "in" {
 		prevTok, _ := readPrevIdentToken(s, nextPos)
-		if prevTok != "" && isDurationSettingWords(splitIdentifierWords(prevTok)) {
+		prevWords := splitIdentifierWords(prevTok)
+		if len(prevWords) > 0 {
+			last := prevWords[len(prevWords)-1]
+			if last == "expires" || last == "expire" {
+				return true
+			}
+		}
+	}
+	if len(words) == 1 && words[0] == "after" {
+		prevTok, _ := readPrevIdentToken(s, nextPos)
+		prevWords := splitIdentifierWords(prevTok)
+		if len(prevWords) > 0 && prevWords[len(prevWords)-1] == "retry" {
 			return true
 		}
 	}
 	return false
 }
 
-// isQuantityWithSameUnitWordPair reports whether rec and live are both
-// non-negative numbers paired with the same non-duration unit word
-// (e.g. "5 items" -> "7 items", "10 USD" -> "12 USD", "3 retries" ->
-// "5 retries", "100 px" -> "200 px", "20 kg" -> "25 kg").
-func isQuantityWithSameUnitWordPair(rec, live string) bool {
-	rNum, rUnit, okR := splitPlainNumberAndUnit(rec)
-	if !okR {
+func isCurrencyNumber(s string) bool {
+	if len(s) == 0 || len(s) > 24 {
 		return false
 	}
-	lNum, lUnit, okL := splitPlainNumberAndUnit(live)
-	if !okL {
-		return false
-	}
-	return rNum != lNum && rUnit == lUnit
-}
-
-func splitPlainNumberAndUnit(s string) (num, unit string, ok bool) {
-	if len(s) < 3 || len(s) > 48 {
-		return "", "", false
+	if strings.IndexByte(s, ',') < 0 {
+		return isPlainNumber(s)
 	}
 	i := 0
-	intDigits := 0
+	if s[i] == '+' || s[i] == '-' {
+		i++
+	}
+	groupDigits := 0
 	for i < len(s) && isASCIIDigitByte(s[i]) {
-		intDigits++
-		i++
-		if i > maxDurationNumLen {
-			return "", "", false
-		}
-	}
-	if intDigits == 0 {
-		return "", "", false
-	}
-	if i < len(s) && s[i] == '.' {
-		i++
-		fracDigits := 0
-		for i < len(s) && isASCIIDigitByte(s[i]) {
-			fracDigits++
-			i++
-			if i > maxDurationNumLen {
-				return "", "", false
-			}
-		}
-		if fracDigits == 0 {
-			return "", "", false
-		}
-	}
-	num = s[:i]
-	hasSpace := false
-	if i < len(s) && s[i] == ' ' {
-		hasSpace = true
+		groupDigits++
 		i++
 	}
-	unit = s[i:]
-	if len(unit) < 2 || !isAllASCIIAlpha(unit) || isDurationUnitToken(unit) {
-		return "", "", false
+	if groupDigits < 1 || groupDigits > 3 || i >= len(s) || s[i] != ',' {
+		return false
 	}
-	if hasSpace {
-		if isCalendarMonthOrWeekdayWord(unit) {
-			return "", "", false
+	for i < len(s) && s[i] == ',' {
+		i++
+		if i+3 > len(s) || !isASCIIDigitByte(s[i]) || !isASCIIDigitByte(s[i+1]) || !isASCIIDigitByte(s[i+2]) {
+			return false
 		}
-		return num, unit, true
+		i += 3
 	}
-	if isKnownNonDurationSuffixUnit(strings.ToLower(unit)) {
-		return num, unit, true
-	}
-	return "", "", false
-}
-
-func isCalendarMonthOrWeekdayWord(w string) bool {
-	switch strings.ToLower(w) {
-	case "jan", "january", "feb", "february", "mar", "march",
-		"apr", "april", "may", "jun", "june", "jul", "july",
-		"aug", "august", "sep", "sept", "september", "oct", "october",
-		"nov", "november", "dec", "december",
-		"mon", "monday", "tue", "tues", "tuesday", "wed", "wednesday",
-		"thu", "thur", "thurs", "thursday", "fri", "friday",
-		"sat", "saturday", "sun", "sunday":
+	if i == len(s) {
 		return true
 	}
-	return false
-}
-
-func isKnownNonDurationSuffixUnit(low string) bool {
-	switch low {
-	case "px", "em", "rem", "pt", "vw", "vh",
-		"kg", "mg", "lb", "lbs", "oz",
-		"km", "cm", "mm", "mi", "ft",
-		"kb", "mb", "gb", "tb",
-		"hz", "khz", "mhz", "ghz",
-		"usd", "eur", "gbp", "inr", "jpy", "cad", "aud", "chf", "cny":
-		return true
+	if s[i] != '.' {
+		return false
 	}
-	return false
+	i++
+	frac := 0
+	for i < len(s) && isASCIIDigitByte(s[i]) {
+		frac++
+		i++
+	}
+	return frac > 0 && i == len(s)
 }
 
 func isISOCurrencyCode(tok string) bool {
@@ -353,12 +427,111 @@ func isISOCurrencyCode(tok string) bool {
 	return false
 }
 
+func isCurrencyAmountToken(s string) bool {
+	if len(s) < 2 || len(s) > 28 {
+		return false
+	}
+	i := 0
+	for i < len(s) && i < 3 && s[i] >= 'A' && s[i] <= 'Z' {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	rest := s[i:]
+	switch {
+	case strings.HasPrefix(rest, "$"):
+		rest = rest[1:]
+	case strings.HasPrefix(rest, "\u20ac"):
+		rest = rest[len("\u20ac"):]
+	case strings.HasPrefix(rest, "\u00a3"):
+		rest = rest[len("\u00a3"):]
+	case strings.HasPrefix(rest, "\u00a5"):
+		rest = rest[len("\u00a5"):]
+	case strings.HasPrefix(rest, "\u20b9"):
+		rest = rest[len("\u20b9"):]
+	default:
+		return false
+	}
+	return isCurrencyNumber(rest)
+}
+
+// isStandaloneCurrencyAmount reports whether s is a standalone currency amount
+// (with currency symbol, optional comma thousands separators, or 3-letter
+// uppercase ISO currency code such as "10 USD", "EUR 100", or "$1,000.00").
+func isStandaloneCurrencyAmount(s string) bool {
+	if len(s) < 2 || len(s) > 32 {
+		return false
+	}
+	if isCurrencyAmountToken(s) {
+		return true
+	}
+	if sp := strings.IndexByte(s, ' '); sp > 0 && sp+1 < len(s) && strings.IndexByte(s[sp+1:], ' ') < 0 {
+		left, right := s[:sp], s[sp+1:]
+		if (isCurrencyNumber(left) && isISOCurrencyCode(right)) ||
+			(isISOCurrencyCode(left) && isCurrencyNumber(right)) {
+			return true
+		}
+	}
+	if len(s) >= 4 && isISOCurrencyCode(s[len(s)-3:]) && isCurrencyNumber(s[:len(s)-3]) {
+		return true
+	}
+	return false
+}
+
+func hasCurrencyMarker(s string) bool {
+	upperRun := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '$' || c == 0xc2 || c == 0xe2 {
+			return true
+		}
+		if c >= 'A' && c <= 'Z' {
+			upperRun++
+			if upperRun >= 3 {
+				return true
+			}
+		} else {
+			upperRun = 0
+		}
+	}
+	return false
+}
+
+func containsDurationSpan(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isASCIIDigitByte(s[i]) {
+			continue
+		}
+		if (i == 0 || !isASCIIDigitByte(s[i-1])) && !hasDisallowedDurationPrefixByte(s, i) {
+			if spanLen, bareIntS, ok := parseDurationSpanPrefix(s[i:]); ok {
+				if !bareIntS || hasDurationPhrasingPrefix(s, i) {
+					return true
+				}
+				i += spanLen - 1
+				continue
+			}
+		}
+		for i+1 < len(s) && isASCIIDigitByte(s[i+1]) {
+			i++
+		}
+	}
+	return false
+}
+
 // hasDifferingEmbeddedCurrencyAmount reports whether two short non-JSON texts
-// both contain currency amounts (e.g. "$10.00", "€42.50", "100 USD", "USD 40")
-// and the currency amounts differ between rec and live (so e.g. an amount next
-// to a duration in the same text is refused when the amount changes).
+// both contain a duration span and currency amounts (e.g. "$10.00", "$1,000",
+// "€42.50", "100 USD", "USD 40") whose sorted multiset differs between rec and
+// live (so an amount next to a duration decides when the amount changes while
+// unrelated or reordered price lists are left alone).
 func hasDifferingEmbeddedCurrencyAmount(rec, live string) bool {
 	if len(rec) == 0 || len(live) == 0 || len(rec) > maxDurationTextLen || len(live) > maxDurationTextLen {
+		return false
+	}
+	if !hasCurrencyMarker(rec) || !hasCurrencyMarker(live) {
+		return false
+	}
+	if !containsDurationSpan(rec) || !containsDurationSpan(live) {
 		return false
 	}
 	recAmts := extractEmbeddedCurrencyAmounts(rec)
@@ -369,6 +542,8 @@ func hasDifferingEmbeddedCurrencyAmount(rec, live string) bool {
 	if len(liveAmts) == 0 {
 		return false
 	}
+	slices.Sort(recAmts)
+	slices.Sort(liveAmts)
 	return !slices.Equal(recAmts, liveAmts)
 }
 
@@ -386,22 +561,22 @@ func extractEmbeddedCurrencyAmounts(s string) []string {
 		if tok == "" {
 			continue
 		}
-		if isCurrencyAmount(tok) {
-			out = append(out, tok)
+		if isCurrencyAmountToken(tok) {
+			out = append(out, strings.ReplaceAll(tok, ",", ""))
 			continue
 		}
-		if isPlainNumber(tok) && i+1 < len(fields) {
+		if isCurrencyNumber(tok) && i+1 < len(fields) {
 			nextTok := strings.Trim(fields[i+1], ".,;:!?()[]{}\"'")
 			if isISOCurrencyCode(nextTok) {
-				out = append(out, tok+" "+nextTok)
+				out = append(out, strings.ReplaceAll(tok, ",", "")+" "+nextTok)
 				i++
 				continue
 			}
 		}
 		if isISOCurrencyCode(tok) && i+1 < len(fields) {
 			nextTok := strings.Trim(fields[i+1], ".,;:!?()[]{}\"'")
-			if isPlainNumber(nextTok) {
-				out = append(out, tok+" "+nextTok)
+			if isCurrencyNumber(nextTok) {
+				out = append(out, tok+" "+strings.ReplaceAll(nextTok, ",", ""))
 				i++
 				continue
 			}
