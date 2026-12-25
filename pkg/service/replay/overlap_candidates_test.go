@@ -450,7 +450,7 @@ func TestOverlapCandidates_BoundaryTouchingDoesNotMaskCase2OrPolluteGroup(t *tes
 			instrumentation: servesConcurrent(true),
 			exact:           newExactPlanWithExcluded(mappings, nil, nil, []*models.Mock{m}),
 		}
-		r.planOverlapCandidates("test-set-0", []*models.TestCase{tcA, tcB, tcC}, nil, []*models.Mock{m})
+		r.planOverlapCandidates("test-set-0", []*models.TestCase{tcA, tcB, tcC}, nil, false, []*models.Mock{m})
 
 		if candsB := r.exact.overlapCandidatesFor("B"); !slices.Equal(candsB, []string{"m"}) {
 			t.Fatalf("overlapCandidatesFor(B) = %v, want [m]", candsB)
@@ -486,7 +486,7 @@ func TestOverlapCandidates_BoundaryTouchingDoesNotMaskCase2OrPolluteGroup(t *tes
 			instrumentation: servesConcurrent(true),
 			exact:           newExactPlanWithExcluded(mappings, nil, nil, []*models.Mock{m}),
 		}
-		r.planOverlapCandidates("test-set-0", []*models.TestCase{tcA, tcB, tcC}, nil, []*models.Mock{m})
+		r.planOverlapCandidates("test-set-0", []*models.TestCase{tcA, tcB, tcC}, nil, false, []*models.Mock{m})
 
 		if !r.exact.inOverlapGroup("m", "B") {
 			t.Fatal("inOverlapGroup(m, B) = false, want true")
@@ -521,7 +521,7 @@ func TestOverlapCandidates_NonNumericSameTimestampDedup(t *testing.T) {
 		instrumentation: servesConcurrent(true),
 		exact:           newExactPlanWithExcluded(mappings, nil, nil, stored),
 	}
-	r.planOverlapCandidates("test-set-0", []*models.TestCase{tc1, tc2}, nil, stored)
+	r.planOverlapCandidates("test-set-0", []*models.TestCase{tc1, tc2}, nil, false, stored)
 
 	got := r.exact.overlapCandidatesFor("test-2")
 	if !slices.Equal(got, []string{"alpha", "beta"}) {
@@ -554,7 +554,7 @@ func TestOverlapCandidates_ReconcileMergesUnmadeSyncsAlreadyFailedAndTracksUnrea
 		mockMismatchFailures:   NewTestFailureStore(),
 		unexercisedMocksByTest: map[string][]string{},
 	}
-	r.planOverlapCandidates("test-set-0", []*models.TestCase{tc1, tc2}, nil, []*models.Mock{mOverlap})
+	r.planOverlapCandidates("test-set-0", []*models.TestCase{tc1, tc2}, nil, false, []*models.Mock{mOverlap})
 
 	// Seed an existing non-overlap unmade outgoing call for test-1.
 	r.mockMismatchFailures.SetUnmadeOutgoingCalls("test-set-0", "test-1", []TestFailure{{
@@ -638,7 +638,7 @@ func TestOverlapCandidates_OutsideWindowAndStartupUntouched(t *testing.T) {
 		instrumentation: servesConcurrent(true),
 		exact:           newExactPlanWithExcluded(mappings, worker, nil, stored),
 	}
-	r.planOverlapCandidates("test-set-0", []*models.TestCase{tc1, tc2}, nil, stored)
+	r.planOverlapCandidates("test-set-0", []*models.TestCase{tc1, tc2}, nil, false, stored)
 
 	if r.exact.isOverlapShared("mock-startup") || r.exact.isOverlapShared("mock-outside") {
 		t.Fatalf("startup or outside-window mock was marked overlapShared")
@@ -709,7 +709,7 @@ func TestOverlapCandidates_Scale5000PlusOneSpanningTest(t *testing.T) {
 		instrumentation: servesConcurrent(true),
 		exact:           plan,
 	}
-	r.planOverlapCandidates("test-set-scale", cases, nil, mocks)
+	r.planOverlapCandidates("test-set-scale", cases, nil, false, mocks)
 	tOverlap := time.Since(t1)
 
 	longCands := plan.overlapCandidatesFor("test-long")
@@ -828,7 +828,7 @@ func BenchmarkOverlapCandidates_Scale5000PlusOneSpanning(b *testing.B) {
 			p.noteWindowOverlaps(cases, mocks)
 			p.order, p.mainPass = passOrder(cases)
 			r.exact = p
-			r.planOverlapCandidates("test-set-scale", cases, nil, mocks)
+			r.planOverlapCandidates("test-set-scale", cases, nil, true, mocks)
 		}
 	})
 
@@ -853,7 +853,7 @@ func BenchmarkOverlapCandidates_Scale5000PlusOneSpanning(b *testing.B) {
 			p.noteWindowOverlaps(cases, mocks)
 			p.order, p.mainPass = passOrder(cases)
 			r.exact = p
-			r.planOverlapCandidates("test-set-scale", cases, nil, mocks)
+			r.planOverlapCandidates("test-set-scale", cases, nil, false, mocks)
 		}
 	})
 
@@ -897,7 +897,7 @@ func BenchmarkOverlapCandidates_Scale5000PlusOneSpanning(b *testing.B) {
 			p.noteWindowOverlaps(cases, mocks)
 			p.order, p.mainPass = passOrder(cases)
 			r.exact = p
-			r.planOverlapCandidates("test-set-scale", cases, nil, mocks)
+			r.planOverlapCandidates("test-set-scale", cases, nil, true, mocks)
 			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 			mm.SetMocksWithWindow(mocks, nil, base, base.Add(600*time.Second))
 			mm.ServeExactPool(models.PoolKeyNone, nil)
@@ -913,7 +913,14 @@ func BenchmarkOverlapCandidates_Scale5000PlusOneSpanning(b *testing.B) {
 				mm.DeleteFilteredMock(*m.ShallowCopy())
 			}
 			mm.ServeExactPool(models.PoolKeyNone, nil)
-			mm.ServeExactTestConcurrent("test-long", mocks[:2], mocks[2:])
+			longCands := p.concurrentServing("test-long")
+			longCandObjs := make([]*models.Mock, 0, len(longCands))
+			for _, name := range longCands {
+				if mk := mockByName[name]; mk != nil {
+					longCandObjs = append(longCandObjs, mk)
+				}
+			}
+			mm.ServeExactTestConcurrent("test-long", mocks[:2], longCandObjs)
 			for k := 0; k < 20; k++ {
 				_, _ = mm.GetPerTestMocksInWindow()
 			}

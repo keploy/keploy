@@ -684,13 +684,11 @@ func (a *Agent) openExactTest(es coreAgent.ExactServer, test string, owned []*mo
 	return es.ServeExactTest(test, owned)
 }
 
-// testMocks is the test mocks among a test's mapped names: the data-plane
-// mocks but the answers the client never read (models.Mock.OutsideTestScopes:
-// a mapping written before the tag, or by another writer, may list one, and
-// no replay serves it), each once, in recorded order (by request time; a mapping lists a
-// test's mocks in recorded order, which keeps ties, and an undated mock
-// before the dated ones).
-func testMocks(names []string, byName map[string]*models.Mock) []*models.Mock {
+// testMocksInOrder filters names to the data-plane test mocks in byName,
+// each once, skipping OutsideTestScopes, while preserving the caller's exact
+// slice order (used for ExactServing.Concurrent so the overlap planner's
+// candidate priority order is not destroyed by a timestamp sort).
+func testMocksInOrder(names []string, byName map[string]*models.Mock) []*models.Mock {
 	out := make([]*models.Mock, 0, len(names))
 	seen := make(map[string]bool, len(names))
 	for _, n := range names {
@@ -701,6 +699,17 @@ func testMocks(names []string, byName map[string]*models.Mock) []*models.Mock {
 		seen[n] = true
 		out = append(out, mk)
 	}
+	return out
+}
+
+// testMocks is the test mocks among a test's mapped names: the data-plane
+// mocks but the answers the client never read (models.Mock.OutsideTestScopes:
+// a mapping written before the tag, or by another writer, may list one, and
+// no replay serves it), each once, in recorded order (by request time; a mapping lists a
+// test's mocks in recorded order, which keeps ties, and an undated mock
+// before the dated ones).
+func testMocks(names []string, byName map[string]*models.Mock) []*models.Mock {
+	out := testMocksInOrder(names, byName)
 	sort.SliceStable(out, func(i, j int) bool {
 		ti, tj := out[i].Spec.ReqTimestampMock, out[j].Spec.ReqTimestampMock
 		if ti.IsZero() || tj.IsZero() {
@@ -1036,7 +1045,7 @@ func (a *Agent) serveTestConcurrently(es coreAgent.ExactServer, ex *models.Exact
 	if err != nil {
 		return fmt.Errorf("serve %s the recordings it shares: %w", ex.Test, err)
 	}
-	cands := testMocks(ex.Concurrent, mocks)
+	cands := testMocksInOrder(ex.Concurrent, mocks)
 	if open != nil {
 		return cs.OpenExactTestConcurrent(ex.Test, owned, cands, open.given)
 	}
