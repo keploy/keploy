@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.uber.org/zap"
@@ -56,10 +58,16 @@ func newProofKVMapper() mockdb.MockYAMLMapper {
 var registerProofMapperOnce sync.Once
 
 // TestMockIngest512MFiveRoundProof is the auditable 5-round replay-loading and
-// payload read-back proof harness supporting HTTP (parity/large), PostgresV3
-// (parity-pgv3/large-pgv3), and a registered external MockYAMLMapper kind
-// (parity-mapper/large-mapper). Guarded by RUN_MOCK_INGEST_512M_PROOF=1 so
-// normal go test skips it in 0 ms.
+// payload read-back proof harness supporting:
+//   - HTTP YAML (parity/large)
+//   - PostgresV3 YAML (parity-pgv3/large-pgv3)
+//   - Registered external MockYAMLMapper YAML (parity-mapper/large-mapper)
+//   - HTTP NDJSON --storage-format json (parity-json/large-json)
+//   - 50,000 tiny HTTP YAML mocks (tiny-50k)
+//   - 57 MiB streamed HTTP SSE bodies in YAML (parity-stream-http)
+//   - 57 MiB MySQL TextResultSet rows with plain dates in YAML (parity-mysql-dates)
+//
+// Guarded by RUN_MOCK_INGEST_512M_PROOF=1 so normal go test skips it in 0 ms.
 func TestMockIngest512MFiveRoundProof(t *testing.T) {
 	if os.Getenv("RUN_MOCK_INGEST_512M_PROOF") != "1" {
 		t.Skip("set RUN_MOCK_INGEST_512M_PROOF=1 to run the 512M 5-round ingest proof")
@@ -76,6 +84,7 @@ func TestMockIngest512MFiveRoundProof(t *testing.T) {
 
 	kindMode := "http"
 	numMocks := 600
+	storageFormat := yaml.FormatYAML
 	switch mode {
 	case "parity":
 		kindMode, numMocks = "http", 600
@@ -89,6 +98,16 @@ func TestMockIngest512MFiveRoundProof(t *testing.T) {
 		kindMode, numMocks = "mapper", 600
 	case "large-mapper":
 		kindMode, numMocks = "mapper", 2800
+	case "parity-json":
+		kindMode, numMocks, storageFormat = "json-http", 600, yaml.FormatJSON
+	case "large-json":
+		kindMode, numMocks, storageFormat = "json-http", 2800, yaml.FormatJSON
+	case "tiny-50k":
+		kindMode, numMocks = "tiny-http", 50000
+	case "parity-stream-http":
+		kindMode, numMocks = "stream-http", 600
+	case "parity-mysql-dates":
+		kindMode, numMocks = "mysql-dates", 600
 	default:
 		t.Fatalf("unknown MOCK_INGEST_PROOF_MODE %q", mode)
 	}
@@ -107,7 +126,11 @@ func TestMockIngest512MFiveRoundProof(t *testing.T) {
 	}
 	set := "set-" + mode
 	setDir := filepath.Join(dir, set)
-	mocksPath := filepath.Join(setDir, "mocks.yaml")
+	ext := "yaml"
+	if storageFormat == yaml.FormatJSON {
+		ext = "json"
+	}
+	mocksPath := filepath.Join(setDir, "mocks."+ext)
 
 	if _, err := os.Stat(mocksPath); os.IsNotExist(err) {
 		if err := os.MkdirAll(setDir, 0o755); err != nil {
@@ -119,17 +142,98 @@ func TestMockIngest512MFiveRoundProof(t *testing.T) {
 		}
 		bw := bufio.NewWriterSize(f, 256<<10)
 		baseBody := strings.Repeat(`{"item":"widget","status":"ok","count":42,"note":"payload-data"},`, bodySize/64)
+		jsonBaseBody := strings.Repeat("item-widget-status-ok-count-42-note-payload-data-0123456789abcd-", bodySize/64)
+		streamChunkPayload := strings.Repeat(`{"event":"tick","status":"ok","v":12345},`, 72)
+		mysqlRowPayload := strings.Repeat("row-payload-data-0123456789abcdef-", 40)
 		at := time.Date(2026, 10, 12, 10, 0, 0, 0, time.UTC)
+		jsonEnc := json.NewEncoder(bw)
+		jsonEnc.SetEscapeHTML(false)
+
 		for i := 0; i < numMocks; i++ {
-			if i > 0 {
+			if i > 0 && storageFormat == yaml.FormatYAML {
 				_, _ = bw.WriteString("---\n")
 			}
-			ts := at.Add(time.Duration(i) * time.Millisecond).Format(time.RFC3339Nano)
+			tsTime := at.Add(time.Duration(i) * time.Millisecond)
+			ts := tsTime.Format(time.RFC3339Nano)
 			switch kindMode {
 			case "http":
 				_, _ = fmt.Fprintf(bw,
 					"version: api.keploy.io/v1beta1\nkind: Http\nname: mock-%d\nspec:\n  metadata:\n    type: mocks\n  req:\n    method: POST\n    proto_major: 1\n    proto_minor: 1\n    url: http://api.local/v1/orders/%d\n    header:\n      Content-Type: application/json\n      X-Trace-Id: trace-%05d\n    body: '{\"order_id\":%d}'\n    timestamp: %s\n  resp:\n    status_code: 200\n    header:\n      Content-Type: application/json\n    body: '[{\"seq\":%d},%s{\"end\":true}]'\n    timestamp: %s\n  reqTimestampMock: %s\n  resTimestampMock: %s\n",
 					i, i, i, i, ts, i, baseBody, ts, ts, ts,
+				)
+			case "tiny-http":
+				_, _ = fmt.Fprintf(bw,
+					"version: api.keploy.io/v1beta1\nkind: Http\nname: mock-%d\nspec:\n  metadata:\n    type: mocks\n  req:\n    method: GET\n    proto_major: 1\n    proto_minor: 1\n    url: http://api.local/v1/items/%d\n    header:\n      Accept: application/json\n    body: ''\n    timestamp: %s\n  resp:\n    status_code: 200\n    header:\n      Content-Type: application/json\n    body: '{\"id\":%d}'\n    timestamp: %s\n  reqTimestampMock: %s\n  resTimestampMock: %s\n",
+					i, i, ts, i, ts, ts, ts,
+				)
+			case "json-http":
+				m := &models.Mock{
+					Version: models.GetVersion(),
+					Kind:    models.HTTP,
+					Name:    fmt.Sprintf("mock-%d", i),
+					Spec: models.MockSpec{
+						Metadata: map[string]string{"type": "mocks"},
+						HTTPReq: &models.HTTPReq{
+							Method:     models.Method("POST"),
+							ProtoMajor: 1,
+							ProtoMinor: 1,
+							URL:        fmt.Sprintf("http://api.local/v1/orders/%d", i),
+							Header: map[string]string{
+								"Content-Type": "application/json",
+								"X-Trace-Id":   fmt.Sprintf("trace-%05d", i),
+							},
+							Body:      fmt.Sprintf(`{"order_id":%d}`, i),
+							Timestamp: tsTime,
+						},
+						HTTPResp: &models.HTTPResp{
+							StatusCode: 200,
+							Header:     map[string]string{"Content-Type": "application/json"},
+							Body:       fmt.Sprintf(`[{"seq":%d},"%s",{"end":true}]`, i, jsonBaseBody),
+							Timestamp:  tsTime,
+						},
+						ReqTimestampMock: tsTime,
+						ResTimestampMock: tsTime,
+					},
+				}
+				jdoc, ok, err := mockdb.EncodeMockJSON(m, zap.NewNop())
+				if err != nil || !ok {
+					_ = f.Close()
+					t.Fatalf("EncodeMockJSON(%d): ok=%v err=%v", i, ok, err)
+				}
+				if err := jsonEnc.Encode(jdoc); err != nil {
+					_ = f.Close()
+					t.Fatalf("json encode(%d): %v", i, err)
+				}
+			case "stream-http":
+				_, _ = fmt.Fprintf(bw,
+					"version: api.keploy.io/v1beta1\nkind: Http\nname: mock-%d\nspec:\n  metadata:\n    type: mocks\n  req:\n    method: GET\n    proto_major: 1\n    proto_minor: 1\n    url: http://api.local/v1/stream/%d\n    header:\n      Accept: text/event-stream\n    body: ''\n    timestamp: %s\n  resp:\n    status_code: 200\n    header:\n      Content-Type: text/event-stream\n    body:\n",
+					i, i, ts,
+				)
+				for c := 0; c < 32; c++ {
+					cts := tsTime.Add(time.Duration(c) * time.Microsecond).Format(time.RFC3339Nano)
+					_, _ = fmt.Fprintf(bw,
+						"      - ts: %s\n        data:\n          event: update\n          id: '%d-%d'\n          data: '[{\"seq\":%d,\"chunk\":%d},%s{\"end\":true}]'\n",
+						cts, i, c, i, c, streamChunkPayload,
+					)
+				}
+				_, _ = fmt.Fprintf(bw,
+					"    timestamp: %s\n  reqTimestampMock: %s\n  resTimestampMock: %s\n",
+					ts, ts, ts,
+				)
+			case "mysql-dates":
+				_, _ = fmt.Fprintf(bw,
+					"version: api.keploy.io/v1beta1\nkind: MySQL\nname: mock-%d\nspec:\n  metadata:\n    type: mocks\n    operation: COM_QUERY\n  requests:\n    - header:\n        header:\n          payload_length: 42\n          sequence_id: 0\n        packet_type: COM_QUERY\n      message:\n        command: 3\n        query: SELECT id, payload, event_date, updated_at FROM events WHERE batch = %d\n  responses:\n    - header:\n        header:\n          payload_length: 1\n          sequence_id: 1\n        packet_type: TextResultSet\n      message:\n        columnCount: 4\n        rows:\n",
+					i, i,
+				)
+				for r := 0; r < 56; r++ {
+					_, _ = fmt.Fprintf(bw,
+						"          - header:\n              payload_length: 1600\n              sequence_id: %d\n            values:\n              - type: 3\n                name: id\n                value: %d\n              - type: 253\n                name: payload\n                value: '%d-%d-%s'\n              - type: 10\n                name: event_date\n                value: 2026-10-%02d\n              - type: 12\n                name: updated_at\n                value: 2026-10-%02d 10:%02d:30\n",
+						r+2, i*100+r, i, r, mysqlRowPayload, (r%28)+1, (r%28)+1, r%60,
+					)
+				}
+				_, _ = fmt.Fprintf(bw,
+					"  reqtimestampmock: %s\n  restimestampmock: %s\n",
+					ts, ts,
 				)
 			case "pgv3":
 				_, _ = fmt.Fprintf(bw,
@@ -182,7 +286,7 @@ func TestMockIngest512MFiveRoundProof(t *testing.T) {
 	const batchSize = 64
 
 	runRound := func(round int) (onDisk int, ih, rh string, loadDur, replayDur, totalDur time.Duration) {
-		db := mockdb.New(zap.NewNop(), dir, "mocks")
+		db := mockdb.NewWithFormat(zap.NewNop(), dir, "mocks", storageFormat)
 		db.NoIndexCache = true
 		svc := &mockService{logger: zap.NewNop(), mockDB: db}
 
@@ -223,13 +327,35 @@ func TestMockIngest512MFiveRoundProof(t *testing.T) {
 			}
 			for _, m := range resolved {
 				switch kindMode {
-				case "http":
+				case "http", "json-http", "tiny-http":
 					if m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
 						t.Fatalf("round %d mock %q missing HTTP payload after read-back", round, m.Name)
 					}
 					_, _ = fmt.Fprintf(replayHash, "%s|%s|%s|%s|%d|%s\n",
 						m.Name, m.Spec.HTTPReq.Method, m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body,
 						m.Spec.HTTPResp.StatusCode, m.Spec.HTTPResp.Body)
+				case "stream-http":
+					if m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil || len(m.Spec.HTTPResp.StreamBody) == 0 {
+						t.Fatalf("round %d mock %q missing streamed HTTP payload after read-back", round, m.Name)
+					}
+					_, _ = fmt.Fprintf(replayHash, "%s|%s|%s|%d|%d|%s\n",
+						m.Name, m.Spec.HTTPReq.Method, m.Spec.HTTPReq.URL,
+						m.Spec.HTTPResp.StatusCode, len(m.Spec.HTTPResp.StreamBody), m.Spec.HTTPResp.Body)
+				case "mysql-dates":
+					if len(m.Spec.MySQLResponses) == 0 {
+						t.Fatalf("round %d mock %q missing MySQL response after read-back", round, m.Name)
+					}
+					rs, ok := m.Spec.MySQLResponses[0].Message.(*mysql.TextResultSet)
+					if !ok || rs == nil || len(rs.Rows) == 0 {
+						t.Fatalf("round %d mock %q unexpected MySQL response type %T", round, m.Name, m.Spec.MySQLResponses[0].Message)
+					}
+					last := rs.Rows[len(rs.Rows)-1]
+					if _, isTime := last.Values[2].Value.(time.Time); !isTime {
+						t.Fatalf("round %d mock %q event_date decoded as %T, want time.Time", round, m.Name, last.Values[2].Value)
+					}
+					_, _ = fmt.Fprintf(replayHash, "%s|%d|%v|%v|%v|%v\n",
+						m.Name, len(rs.Rows), rs.Rows[0].Values[0].Value, rs.Rows[0].Values[1].Value,
+						last.Values[2].Value, last.Values[3].Value)
 				case "pgv3":
 					if m.Spec.PostgresV3 == nil || m.Spec.PostgresV3.Query == nil || m.Spec.PostgresV3.Query.Response == nil || len(m.Spec.PostgresV3.Query.Response.Rows) == 0 {
 						t.Fatalf("round %d mock %q missing PostgresV3 query payload after read-back", round, m.Name)

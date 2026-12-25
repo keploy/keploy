@@ -103,10 +103,33 @@ func writeYAML(t *testing.T, dir string, mocks []*models.Mock) []byte {
 	return b
 }
 
+// inPlaceParityCorpus extends inPlaceCorpus with a mock carrying top-level
+// Start (without disturbing golden_no_connfailure_test.go's golden corpus).
+func inPlaceParityCorpus(t *testing.T) []*models.Mock {
+	t.Helper()
+	mocks := inPlaceCorpus(t)
+	at := time.Date(2026, 9, 30, 8, 42, 54, 313873046, time.UTC)
+	mocks = append(mocks, &models.Mock{
+		Version:      models.GetVersion(),
+		Kind:         models.HTTP,
+		Name:         "mock-http-start",
+		ConnectionID: "conn-8",
+		Start:        "app-start-1",
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "config"},
+			HTTPReq:          &models.HTTPReq{Method: "GET", ProtoMajor: 1, ProtoMinor: 1, URL: "http://orders.shop/start", Header: map[string]string{"Accept": "application/json"}, Timestamp: at},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/json"}, Body: `{"started":true}`, Timestamp: at.Add(time.Millisecond)},
+			ReqTimestampMock: at,
+			ResTimestampMock: at.Add(time.Millisecond),
+		},
+	})
+	return mocks
+}
+
 // The file InsertMock writes is byte for byte the one it wrote through
 // EncodeMock's yaml.Node, for every kind the in-place path takes.
 func TestEncodeMockInPlaceWritesWhatEncodeMockWrites(t *testing.T) {
-	for _, m := range inPlaceCorpus(t) {
+	for _, m := range inPlaceParityCorpus(t) {
 		m.Name = "mock-x"
 		inPlace, ok, err := encodeMockInPlace(m)
 		if err != nil || !ok {
@@ -135,7 +158,7 @@ func TestEncodeMockInPlaceWritesWhatEncodeMockWrites(t *testing.T) {
 
 // What InsertMock writes reads back as what was recorded.
 func TestInsertMockInPlaceReadsBack(t *testing.T) {
-	mocks := inPlaceCorpus(t)
+	mocks := inPlaceParityCorpus(t)
 	dir := t.TempDir()
 	writeYAML(t, dir, mocks)
 	ys := New(zap.NewNop(), dir, "mocks")
@@ -145,6 +168,16 @@ func TestInsertMockInPlaceReadsBack(t *testing.T) {
 	}
 	if len(got) != len(mocks) {
 		t.Fatalf("read back %d mocks, want %d", len(got), len(mocks))
+	}
+	foundStart := false
+	for _, m := range got {
+		if m.Start == "app-start-1" {
+			foundStart = true
+			break
+		}
+	}
+	if !foundStart {
+		t.Fatal("read-back mocks lost top-level Start field")
 	}
 }
 

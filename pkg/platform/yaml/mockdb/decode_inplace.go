@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,11 +28,11 @@ import (
 // Mongo/PostgresV2 wire messages).
 //
 // Any document using a feature better served by gopkg.in/yaml.v3 -- custom
-// MockYAMLMapper kinds, ConnectionFailure, PostgresV3, streaming HTTP response
-// bodies (sequence body), YAML anchors/aliases/merge keys (<<:), spec before
-// kind, MySQL/Mongo message before header, duplicate keys, or syntax/type
-// errors -- returns handled=false so the caller falls back cleanly to
-// yamlLib.Unmarshal + decodeMocks with identical semantics and error text.
+// MockYAMLMapper kinds, ConnectionFailure, PostgresV3, YAML anchors/aliases
+// or merge keys (<<:), spec before kind, MySQL/Mongo message before header,
+// duplicate keys, or syntax/type errors -- returns handled=false so the
+// caller falls back cleanly to yamlLib.Unmarshal + decodeMocks with identical
+// semantics and error text.
 
 // errFallback signals decodeYAMLDocInPlace to fall back to yamlLib.Unmarshal.
 var errFallback = errors.New("fallback to yaml.v3")
@@ -1380,12 +1381,17 @@ func (d *inPlaceDecoder) decodeHTTPResp(out *models.HTTPResp) error {
 	}
 	var seen uint64
 	var extra map[string]struct{}
+	var streamChunks []models.HTTPStreamChunk
+	hasStreamBody := false
 	for {
 		key, done, err := d.nextKey()
 		if err != nil {
 			return err
 		}
 		if done {
+			if hasStreamBody {
+				out.ApplyStreamBody(streamChunks)
+			}
 			return nil
 		}
 		switch string(key) {
@@ -1410,8 +1416,16 @@ func (d *inPlaceDecoder) decodeHTTPResp(out *models.HTTPResp) error {
 				return err
 			}
 			// Streaming HTTP response bodies are YAML sequences of frames;
-			// fall back to HTTPResp.UnmarshalYAML to reconstruct StreamBody
-			// and legacy Body identically.
+			// decode standard chunk sequences in place and reconstruct
+			// StreamBody + legacy Body once headers are decoded.
+			if d.ev.Type == yamlstream.SequenceStartEvent {
+				streamChunks, err = d.decodeHTTPStreamChunksFromCurrent()
+				if err != nil {
+					return err
+				}
+				hasStreamBody = true
+				break
+			}
 			if d.ev.Type != yamlstream.ScalarEvent {
 				return errFallback
 			}
@@ -1488,6 +1502,141 @@ func (d *inPlaceDecoder) decodeHTTPResp(out *models.HTTPResp) error {
 		if err != nil {
 			return err
 		}
+	}
+}
+
+func (d *inPlaceDecoder) decodeHTTPStreamChunksFromCurrent() ([]models.HTTPStreamChunk, error) {
+	if len(d.ev.Anchor) > 0 {
+		return nil, errFallback
+	}
+	if tag := shortTagBytes(d.ev.Tag); len(tag) > 0 && !bytes.Equal(tag, tagSeq) {
+		return nil, errFallback
+	}
+	chunks := []models.HTTPStreamChunk{}
+	for {
+		if err := d.next(); err != nil {
+			return nil, err
+		}
+		if d.ev.Type == yamlstream.SequenceEndEvent {
+			return chunks, nil
+		}
+		if d.ev.Type != yamlstream.MappingStartEvent || len(d.ev.Anchor) > 0 {
+			return nil, errFallback
+		}
+		if tag := shortTagBytes(d.ev.Tag); len(tag) > 0 && !bytes.Equal(tag, tagMap) {
+			return nil, errFallback
+		}
+		var chunk models.HTTPStreamChunk
+		var seenTS, seenData bool
+		for {
+			if err := d.next(); err != nil {
+				return nil, err
+			}
+			if d.ev.Type == yamlstream.MappingEndEvent {
+				break
+			}
+			if d.ev.Type != yamlstream.ScalarEvent || len(d.ev.Anchor) > 0 {
+				return nil, errFallback
+			}
+			ktag := shortTagBytes(d.ev.Tag)
+			if len(ktag) > 0 && !bytes.Equal(ktag, tagStr) {
+				return nil, errFallback
+			}
+			switch strings.ToLower(strings.TrimSpace(string(d.ev.Value))) {
+			case "ts":
+				if seenTS {
+					return nil, errFallback
+				}
+				seenTS = true
+				if err := d.next(); err != nil {
+					return nil, err
+				}
+				if d.ev.Type != yamlstream.ScalarEvent || len(d.ev.Anchor) > 0 {
+					return nil, errFallback
+				}
+				vtag := shortTagBytes(d.ev.Tag)
+				if len(vtag) > 0 && !bytes.Equal(vtag, tagStr) && !bytes.Equal(vtag, tagTimestamp) {
+					return nil, errFallback
+				}
+				raw := strings.TrimSpace(string(d.ev.Value))
+				var ts time.Time
+				if len(raw) >= 20 && raw[10] == 'T' {
+					if parsed, err := parseRFC3339NanoBytes([]byte(raw)); err == nil {
+						ts = parsed
+					} else if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+						ts = parsed
+					} else if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+						ts = parsed
+					}
+				}
+				if !ts.IsZero() {
+					chunk.TS = ts
+				}
+			case "data":
+				if seenData {
+					return nil, errFallback
+				}
+				seenData = true
+				if err := d.next(); err != nil {
+					return nil, err
+				}
+				if len(d.ev.Anchor) > 0 {
+					return nil, errFallback
+				}
+				switch d.ev.Type {
+				case yamlstream.ScalarEvent:
+					if bytes.Equal(shortTagBytes(d.ev.Tag), tagBinary) {
+						return nil, errFallback
+					}
+					chunk.Data = []models.HTTPStreamDataField{{
+						Key:   "raw",
+						Value: string(d.ev.Value),
+					}}
+				case yamlstream.MappingStartEvent:
+					if mtag := shortTagBytes(d.ev.Tag); len(mtag) > 0 && !bytes.Equal(mtag, tagMap) {
+						return nil, errFallback
+					}
+					fields := []models.HTTPStreamDataField{}
+					for {
+						if err := d.next(); err != nil {
+							return nil, err
+						}
+						if d.ev.Type == yamlstream.MappingEndEvent {
+							break
+						}
+						if d.ev.Type != yamlstream.ScalarEvent || len(d.ev.Anchor) > 0 {
+							return nil, errFallback
+						}
+						if bytes.Equal(shortTagBytes(d.ev.Tag), tagBinary) {
+							return nil, errFallback
+						}
+						fk := strings.TrimSpace(string(d.ev.Value))
+						if fk == "<<" && d.ev.ScalarStyle == yamlstream.PlainScalarStyle {
+							return nil, errFallback
+						}
+						if err := d.next(); err != nil {
+							return nil, err
+						}
+						if d.ev.Type != yamlstream.ScalarEvent || len(d.ev.Anchor) > 0 {
+							return nil, errFallback
+						}
+						if bytes.Equal(shortTagBytes(d.ev.Tag), tagBinary) {
+							return nil, errFallback
+						}
+						fields = append(fields, models.HTTPStreamDataField{
+							Key:   fk,
+							Value: string(d.ev.Value),
+						})
+					}
+					chunk.Data = fields
+				default:
+					return nil, errFallback
+				}
+			default:
+				return nil, errFallback
+			}
+		}
+		chunks = append(chunks, chunk)
 	}
 }
 
@@ -6470,8 +6619,8 @@ func (d *inPlaceDecoder) decodeAnyFromCurrent(depth int) (any, error) {
 				}
 				return string(decoded), nil
 			case "!!timestamp":
-				t, err := parseRFC3339NanoBytes(d.ev.Value)
-				if err != nil {
+				t, ok := parseYAMLTimestampBytes(d.ev.Value)
+				if !ok {
 					return nil, errFallback
 				}
 				return t, nil
@@ -6531,8 +6680,8 @@ func (d *inPlaceDecoder) decodeAnyFromCurrent(depth int) (any, error) {
 
 // resolvePlainAny mirrors gopkg.in/yaml.v3's YAML 1.2 plain-scalar resolution
 // into Go interface{}: nil, bool, int/uint64, float64, time.Time, or string.
-// Ambiguous/exotic YAML forms (.inf/.nan, octal/hex/binary, underscores,
-// date-only timestamps) return errFallback so yaml.v3 resolves them verbatim.
+// Ambiguous/exotic YAML forms (.inf/.nan, octal/hex/binary, underscores)
+// return errFallback so yaml.v3 resolves them verbatim.
 func resolvePlainAny(v []byte) (any, error) {
 	if isNullBytes(v) {
 		return nil, nil
@@ -6553,17 +6702,20 @@ func resolvePlainAny(v []byte) (any, error) {
 		if (c0 == '+' || c0 == '-') && len(v) > 2 && v[1] == '.' && (v[2] < '0' || v[2] > '9') {
 			return nil, errFallback
 		}
-		// Potential YAML timestamp (YYYY-...).
-		if len(v) >= 8 && v[4] == '-' &&
+		// Potential YAML timestamp (YYYY-...). Match gopkg.in/yaml.v3's
+		// allowedTimestampFormats (RFC3339Nano, lowercase t, space-separated
+		// datetime, and date-only YYYY-MM-DD). A DDDD-... plain scalar that
+		// matches none of those cannot be an int or float, so yaml.v3 resolves
+		// it as a string.
+		if len(v) >= 5 && v[4] == '-' &&
 			v[0] >= '0' && v[0] <= '9' &&
 			v[1] >= '0' && v[1] <= '9' &&
 			v[2] >= '0' && v[2] <= '9' &&
 			v[3] >= '0' && v[3] <= '9' {
-			t, err := parseRFC3339NanoBytes(v)
-			if err != nil {
-				return nil, errFallback
+			if t, ok := parseYAMLTimestampBytes(v); ok {
+				return t, nil
 			}
-			return t, nil
+			return string(v), nil
 		}
 		// Reject underscores/colons/leading-zero octal/hex/bin forms to yaml.v3.
 		hasDotOrExp := false
@@ -6618,4 +6770,101 @@ func resolvePlainAny(v []byte) (any, error) {
 		}
 	}
 	return string(v), nil
+}
+
+// yamlTimestampFormats mirrors gopkg.in/yaml.v3's allowedTimestampFormats.
+var yamlTimestampFormats = [...]string{
+	"2006-1-2T15:4:5.999999999Z07:00",
+	"2006-1-2t15:4:5.999999999Z07:00",
+	"2006-1-2 15:4:5.999999999",
+	"2006-1-2",
+}
+
+// parseYAMLTimestampBytes parses a YAML 1.2 plain/tagged timestamp identically
+// to gopkg.in/yaml.v3's parseTimestamp, with zero-allocation fast paths for
+// standard YYYY-MM-DD, YYYY-MM-DD HH:MM:SS, and RFC3339Nano forms.
+func parseYAMLTimestampBytes(v []byte) (time.Time, bool) {
+	if len(v) < 5 || v[4] != '-' ||
+		v[0] < '0' || v[0] > '9' ||
+		v[1] < '0' || v[1] > '9' ||
+		v[2] < '0' || v[2] > '9' ||
+		v[3] < '0' || v[3] > '9' {
+		return time.Time{}, false
+	}
+	if len(v) == 10 && v[7] == '-' {
+		if t, ok := parsePlainDateBytes(v); ok {
+			return t, true
+		}
+		return time.Time{}, false
+	}
+	if len(v) == 19 && v[7] == '-' && v[10] == ' ' && v[13] == ':' && v[16] == ':' {
+		if t, ok := parsePlainSpaceDateTimeBytes(v); ok {
+			return t, true
+		}
+		return time.Time{}, false
+	}
+	if len(v) >= 20 && v[10] == 'T' {
+		if t, err := parseRFC3339NanoBytes(v); err == nil {
+			return t, true
+		}
+	}
+	s := string(v)
+	for _, layout := range yamlTimestampFormats {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func parsePlainDateBytes(v []byte) (time.Time, bool) {
+	y, ok1 := parseDigits(v[0:4])
+	m, ok2 := parseDigits(v[5:7])
+	d, ok3 := parseDigits(v[8:10])
+	if !ok1 || !ok2 || !ok3 || m < 1 || m > 12 || d < 1 || d > daysInMonth(y, m) {
+		return time.Time{}, false
+	}
+	return time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC), true
+}
+
+func parsePlainSpaceDateTimeBytes(v []byte) (time.Time, bool) {
+	y, ok1 := parseDigits(v[0:4])
+	m, ok2 := parseDigits(v[5:7])
+	d, ok3 := parseDigits(v[8:10])
+	hh, ok4 := parseDigits(v[11:13])
+	mm, ok5 := parseDigits(v[14:16])
+	ss, ok6 := parseDigits(v[17:19])
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 ||
+		m < 1 || m > 12 || d < 1 || d > daysInMonth(y, m) ||
+		hh > 23 || mm > 59 || ss > 59 {
+		return time.Time{}, false
+	}
+	return time.Date(y, time.Month(m), d, hh, mm, ss, 0, time.UTC), true
+}
+
+func parseDigits(b []byte) (int, bool) {
+	n := 0
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
+func daysInMonth(year, month int) int {
+	switch month {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+			return 29
+		}
+		return 28
+	default:
+		return 0
+	}
 }

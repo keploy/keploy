@@ -309,11 +309,15 @@ spec:
 		"pkg::TestOneHTTP": {"http-single", "mysql-2"},
 	}
 
+	origBudget := repeatReadHydrateBudget
+	repeatReadHydrateBudget = 1
+	t.Cleanup(func() { repeatReadHydrateBudget = origBudget })
+
 	seenOwned := map[string][]*models.Mock{}
 	namerCalls := 0
 	unregister := RegisterRepeatReadNamer(func(_ string, _ httpint.RepeatReadNoise, owned map[string][]*models.Mock) map[string][]models.RepeatRead {
 		namerCalls++
-		require.Len(t, owned, 1, "on-disk hydration should stream one test at a time")
+		require.Len(t, owned, 2, "compacted on-disk hydration should invoke namer once with the full set")
 		for k, v := range owned {
 			seenOwned[k] = v
 		}
@@ -328,7 +332,7 @@ spec:
 
 	got, err := namedRepeatReads(context.Background(), set, httpint.RepeatReadNoise{}, table, loaded)
 	require.NoError(t, err)
-	require.Equal(t, 2, namerCalls, "namer should be called once per test to keep hydrated memory bounded")
+	require.Equal(t, 1, namerCalls, "namer should be called once per set even when hydrating one mock at a time")
 	require.Equal(t, map[string][]models.RepeatRead{
 		"pkg::TestTwoHTTP": {{Name: "GET /a", Mocks: []string{"http-1", "http-2"}}},
 	}, got)

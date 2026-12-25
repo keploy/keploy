@@ -1293,13 +1293,6 @@ func (m *mockService) statefulMocksDisabled() bool {
 	return true
 }
 
-// fallbackPayloadMemoryBudget is the fixed, container-independent raw-byte
-// budget for retaining payloads in memory when a mock document uses the
-// fallback decoder (e.g. PostgresV3, registered external mappers, or JSON).
-// In-place decoded YAML kinds always leave payloads on disk; fallback
-// documents beyond this budget also spill to disk so peak memory stays bounded.
-const fallbackPayloadMemoryBudget int64 = 64 << 20
-
 type fallbackBudgetIndexReader interface {
 	IndexTestSetMocksWithFallbackBudget(ctx context.Context, testSetID string, afterTime, beforeTime time.Time, mocksThatHaveMappings, mocksWeNeed map[string]bool, fallbackBudgetBytes int64) (models.TestSetMocks, error)
 }
@@ -1312,7 +1305,7 @@ type fallbackBudgetIndexReader interface {
 func (m *mockService) loadMocks(ctx context.Context, name string, mapped map[string]bool) (filtered, unfiltered []*models.Mock, failedPool string, err error) {
 	switch reader := m.mockDB.(type) {
 	case fallbackBudgetIndexReader:
-		set, err := reader.IndexTestSetMocksWithFallbackBudget(ctx, name, models.BaseTime, time.Now(), mapped, mapped, fallbackPayloadMemoryBudget)
+		set, err := reader.IndexTestSetMocksWithFallbackBudget(ctx, name, models.BaseTime, time.Now(), mapped, mapped, fallbackPayloadMemoryBudget())
 		if err != nil {
 			// The pass that failed is the one the per-test pool was read in.
 			return nil, nil, "per-test", err
