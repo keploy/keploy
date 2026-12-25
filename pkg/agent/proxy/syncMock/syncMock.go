@@ -5485,22 +5485,41 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		m.toldDropped(mock)
 		return MockDroppedOutputClosed
 	case bound && !m.firstReqSeen:
-		var sendID uint64
+		var (
+			sendID uint64
+			noted  bool
+			name   string
+			at     time.Time
+		)
 		if mock != nil {
 			sendID = m.noteSendingAt(mock.Spec.ReqTimestampMock) // under mu: leaves no gap for PendingIn and does not pin mock on heap
+			if m.windowsOpenLate && !attributedReusable(mock) && !isOpenAtStopMock(mock) && !isAsyncPreserved(mock) && mapsTo(mock) && m.startupClaimedLocked(mock, nil, nil) {
+				mock.Name = "mock-" + generateRandomString(8)
+				noted = m.noteSentClaimedLocked(mock, nil, nil)
+				name, at = mock.Name, mock.Spec.ReqTimestampMock
+			}
 		}
 		m.mu.Unlock()
+		m.settleLetGo()
 		// Dropped at once (the output closed since outChanStatus, or the
 		// byte bound) or taken: delivered, or queued for the drainer, whose
 		// drop of it later is said there (dropOut), not here.
 		if charge.bytes > 0 {
 			c := charge
-			return m.sendWithPressureCharge(mock, "", c, func(bool) {
+			return m.sendForWithPressureCharge(mock, "", c, func(delivered bool, epoch uint64) {
 				m.releaseStartupCharge(c)
+				if noted {
+					m.sentClaimDoneFor(name, at, delivered, epoch)
+				}
 				m.sentID(sendID)
 			})
 		}
-		return m.send(mock, "", func(bool) { m.sentID(sendID) })
+		return m.sendFor(mock, "", func(delivered bool, epoch uint64) {
+			if noted {
+				m.sentClaimDoneFor(name, at, delivered, epoch)
+			}
+			m.sentID(sendID)
+		})
 	default:
 		if charge.bytes > 0 {
 			m.recordBufferedStartupCharge(mock, charge)
