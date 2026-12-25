@@ -3194,7 +3194,78 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	if dynIx != nil && !integrations.ExactServing(mockDb) {
 		genBefore, hasGenBefore = integrations.StagingGenerationOf(mockDb, models.HTTP)
 	}
-	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)
+	var claimNoise map[string][]string
+	var excAbsentForNoise []models.ExcusedAbsentHeader
+	outsideCall, _ := outsideTestPinned(ctx)
+	if n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() &&
+		(n.absentNames != nil || !n.effectiveAbsentBucket(ctx).Empty()) {
+		excAbsentForNoise = excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(picked), n.absentNameOK(), n.effectiveAbsentBucket(ctx))
+	}
+	canPersistNoise := n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() &&
+		!outsideCall && own != nil && own(picked) && !picked.TestModeInfo.Concurrent &&
+		!baseOpts.IndexIncomplete && len(baseOpts.SkippedBodies) == 0 && len(excAbsentForNoise) == 0 &&
+		!hasHeaderFallbackDiff(input, live, picked, n)
+	if pickedCand, okCand := candByMock[picked]; okCand && pickedCand.hasMarkedNoiseExcuse && len(marks.callKindNoise) > 0 && canPersistNoise {
+		excused := make(map[string]struct{}, len(pickedCand.fields)*3)
+		for _, f := range pickedCand.fields {
+			if !strings.HasPrefix(f, "body.") {
+				continue
+			}
+			bare := strings.TrimPrefix(f, "body.")
+			legacy := collapseClockArrayIndices(bare)
+			excused[bare] = struct{}{}
+			excused[legacy] = struct{}{}
+		}
+		kn := newStrictKnown(picked, n, nil)
+		for k, kVals := range marks.callKindNoise {
+			if !strings.HasPrefix(k, "body.") || len(kVals) > 0 {
+				continue
+			}
+			bare := strings.TrimPrefix(k, "body.")
+			legacy := collapseClockArrayIndices(bare)
+			if _, used := excused[bare]; !used {
+				if _, usedLegacy := excused[legacy]; !usedLegacy {
+					continue
+				}
+			}
+			if isNoiseLearnBlockedKey(bare) || isNoiseLearnBlockedKey(legacy) {
+				continue
+			}
+			if pats, ok := n.body.Patterns(bare); ok && len(pats) > 0 {
+				continue
+			}
+			if pats, ok := n.body.Patterns(legacy); ok && len(pats) > 0 {
+				continue
+			}
+			if kn.noiseBarred("body."+bare) || kn.noiseBarred("body."+legacy) {
+				continue
+			}
+			fullKey := "body." + legacy
+			if _, exists := picked.Spec.ReqBodyNoise[fullKey]; exists {
+				continue
+			}
+			if _, exists := picked.Spec.ReqBodyNoise[legacy]; exists {
+				continue
+			}
+			if _, exists := picked.Spec.ReqBodyNoise[bare]; exists {
+				continue
+			}
+			if claimNoise == nil {
+				claimNoise = make(map[string][]string, len(marks.callKindNoise))
+			}
+			claimNoise[fullKey] = nil
+		}
+	}
+	var unclearLearned map[string][]string
+	if isUnclear && canPersistNoise {
+		if pickedCand, okCand := candByMock[picked]; okCand {
+			unclearLearned = learnedNoiseForDynamicUnclearPick(ctx, picked, input, live, pool, chosen, own, mockDb, n, baseOpts, pickedCand)
+			if len(unclearLearned) > 0 {
+				claimNoise = mergeReqBodyNoise(claimNoise, unclearLearned)
+			}
+		}
+	}
+	served, claimed, err := h.claim(claimCtx, picked, mockDb, claimNoise, nil)
 	if err != nil {
 		if rollbackHeader != nil {
 			rollbackHeader()
@@ -3206,6 +3277,11 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			rollbackHeader()
 		}
 		return nil, nil, true, nil
+	}
+	if len(unclearLearned) > 0 {
+		if _, dry := mockDb.(answeredOnly); !dry {
+			h.emitNoiseDetectNoticeOnce(mockDb, input, served, unclearLearned)
+		}
 	}
 	if n.absent != nil {
 		if absentOK := n.absent.AbsentOK(picked); absentOK != nil {
@@ -3272,7 +3348,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	if h.Logger != nil && pairsTracker != nil {
 		route := noticeRouteKey(input, served)
 		if isUnclear {
-			if pairsTracker.EmitNoticeOnce("dynamicval_unclear:" + route) {
+			if len(unclearLearned) == 0 && pairsTracker.EmitNoticeOnce("dynamicval_unclear:"+route) {
 				h.Logger.Info("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)",
 					zap.String("route", route),
 					zap.String("mock", served.Name),

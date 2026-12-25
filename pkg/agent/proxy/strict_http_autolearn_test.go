@@ -1,0 +1,603 @@
+package proxy
+
+import (
+	"fmt"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+)
+
+// TestStrictHTTP_AutoLearnValueNoise_AndRefusalHint covers the strict-matching
+// --mock-noise-detection learning rule and refusal mark-hint rule:
+//   - autoamt (int amount) and autonote (word note) in JSON body: served and
+//     learned under --mock-noise-detection (1 notice, persisted to ReqBodyNoise),
+//     then served green on a subsequent replay with --mock-noise-detection OFF.
+//   - bizamt without --mock-noise-detection: stays refused, and the refusal
+//     NextSteps names the real field path (body.amount / query.amount) and how
+//     to mark it.
+//   - swapamt with --mock-noise-detection: when a live value equals another
+//     recording's recorded value at that field (even in another test via
+//     RecordedAll), it is NEVER learned and stays refused.
+//   - multi-call open test: multiple unused open-test recordings differing in
+//     the same field are learned and served in recorded order; multiple
+//     non-owned or different-field ambiguous recordings are refused.
+//   - never-learned guards: WHO/auth headers, identity body keys, structural
+//     changes, boolean flips, and URL path/query diffs are never learned.
+func TestStrictHTTP_AutoLearnValueNoise_AndRefusalHint(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 19, 10, 0, 0, time.UTC)
+
+	t.Run("autoamt_and_autonote_learn_on_opt_then_green_off", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			path      string
+			recBody   string
+			liveBody1 string
+			liveBody2 string
+			wantField string
+		}{
+			{
+				name:      "autoamt_w",
+				path:      "/autoamt_w",
+				recBody:   `{"amount":65758,"city":"Pune"}`,
+				liveBody1: `{"amount":41299,"city":"Pune"}`,
+				liveBody2: `{"amount":88321,"city":"Pune"}`,
+				wantField: "body.amount",
+			},
+			{
+				name:      "autoamt_r",
+				path:      "/autoamt_r",
+				recBody:   `{"amount":52104,"city":"Delhi"}`,
+				liveBody1: `{"amount":77412,"city":"Delhi"}`,
+				liveBody2: `{"amount":19005,"city":"Delhi"}`,
+				wantField: "body.amount",
+			},
+			{
+				name:      "autonote_w",
+				path:      "/autonote_w",
+				recBody:   `{"note":"for quiet river broad ladder","city":"Pune"}`,
+				liveBody1: `{"note":"for green garden sharp bridge","city":"Pune"}`,
+				liveBody2: `{"note":"for local market round table","city":"Pune"}`,
+				wantField: "body.note",
+			},
+			{
+				name:      "autonote_r",
+				path:      "/autonote_r",
+				recBody:   `{"note":"for local market round table","city":"Delhi"}`,
+				liveBody1: `{"note":"for plain letter fresh basket","city":"Delhi"}`,
+				liveBody2: `{"note":"for clean window empty pocket","city":"Delhi"}`,
+				wantField: "body.note",
+			},
+			{
+				name:      "autonote_word_and_code_unclear",
+				path:      "/autonote_w",
+				recBody:   `{"note":"for quiet ab12cd","city":"Pune"}`,
+				liveBody1: `{"note":"for green ef34gh","city":"Pune"}`,
+				liveBody2: `{"note":"for sharp ij56kl","city":"Pune"}`,
+				wantField: "body.note",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Step 1: replay with --mock-noise-detection ON learns the field.
+				core, logs := observer.New(zap.InfoLevel)
+				h := httpint.New(zap.New(core))
+				m := makeExactHTTPMock("rec-"+tc.name, http.MethodPost, "127.0.0.1:8097", tc.path, "application/json", tc.recBody, `{"answer":"own-1"}`, t0)
+				mm := stageNoiseDetectMM(t, "tc-"+tc.name, []*models.Mock{m}, t0)
+
+				st, body, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+					makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", tc.path, "application/json", tc.liveBody1))
+				if st != http.StatusOK || body != `{"answer":"own-1"}` {
+					t.Fatalf("replay 1 (opt ON): status=%d body=%q, want 200 own-1", st, body)
+				}
+				learned := consumedReqBodyNoiseByName(mm, "rec-"+tc.name)
+				if got := sortedKeys(learned); !reflect.DeepEqual(got, []string{tc.wantField}) {
+					t.Fatalf("replay 1 learned ReqBodyNoise = %v, want [%s]", got, tc.wantField)
+				}
+				if n := len(logs.FilterMessage("http: learned dynamic request-body noise under --mock-noise-detection").All()); n != 1 {
+					t.Fatalf("expected 1 learning notice, got %d", n)
+				}
+				if n := len(logs.FilterMessage("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)").All()); n != 0 {
+					t.Fatalf("must not emit duplicate unclear notice alongside learning notice, got %d", n)
+				}
+
+				// Step 2: replay with --mock-noise-detection OFF using persisted mark is green.
+				h2 := httpint.New(zap.NewNop())
+				m2 := makeExactHTTPMock("rec-"+tc.name, http.MethodPost, "127.0.0.1:8097", tc.path, "application/json", tc.recBody, `{"answer":"own-1"}`, t0)
+				m2.Spec.ReqBodyNoise = learned
+				mm2 := stageNoiseDetectMM(t, "tc-"+tc.name+"-after", []*models.Mock{m2}, t0)
+
+				st2, body2, _ := sendRawHTTPWithOpts(t, h2, mm2, models.OutgoingOptions{MockNoiseDetection: false},
+					makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", tc.path, "application/json", tc.liveBody2))
+				if st2 != http.StatusOK || body2 != `{"answer":"own-1"}` {
+					t.Fatalf("replay 2 (opt OFF after learning): status=%d body=%q, want 200 own-1", st2, body2)
+				}
+			})
+		}
+	})
+
+	t.Run("bizamt_refused_without_opt_and_names_mark_path", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+		m := makeExactHTTPMock("rec-bizamt", http.MethodPost, "127.0.0.1:8097", "/bizamt_w", "application/json",
+			`{"amount":4101,"city":"Pune"}`, `{"answer":"id-1"}`, t0)
+		mm := stageNoiseDetectMM(t, "tc-bizamt", []*models.Mock{m}, t0)
+
+		st, _, rep := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: false},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/bizamt_w", "application/json", `{"amount":8307,"city":"Pune"}`))
+		if st == http.StatusOK {
+			t.Fatalf("bizamt without --mock-noise-detection must be refused, got 200")
+		}
+		if rep == nil {
+			t.Fatalf("expected mismatch report on refusal")
+		}
+		if !strings.Contains(rep.NextSteps, "body.amount") || !strings.Contains(rep.NextSteps, "requestbody") {
+			t.Fatalf("body refusal NextSteps must name real field path and mark syntax, got %q", rep.NextSteps)
+		}
+
+		// Query-param value drift refusal must also name query.amount and how to mark it.
+		hQ := httpint.New(zap.NewNop())
+		mQ := makeExactHTTPMock("rec-bizamt-g", http.MethodGet, "127.0.0.1:8097", "/bizamt_g?amount=4101&city=Pune", "", "", `{"answer":"q-1"}`, t0)
+		mmQ := stageNoiseDetectMM(t, "tc-bizamt-g", []*models.Mock{mQ}, t0)
+
+		stQ, _, repQ := sendRawHTTPWithOpts(t, hQ, mmQ, models.OutgoingOptions{MockNoiseDetection: false},
+			makeRawHTTPRequest(http.MethodGet, "127.0.0.1:8097", "/bizamt_g?amount=8307&city=Pune", "", ""))
+		if stQ == http.StatusOK {
+			t.Fatalf("query bizamt without --mock-noise-detection must be refused, got 200")
+		}
+		if repQ == nil {
+			t.Fatalf("expected mismatch report on query refusal")
+		}
+		if !strings.Contains(repQ.NextSteps, "url.query.amount") || !strings.Contains(repQ.NextSteps, "noise.req") {
+			t.Fatalf("query refusal NextSteps must name real field path url.query.amount and how to mark it, got %q", repQ.NextSteps)
+		}
+	})
+
+	t.Run("swapamt_never_learned_even_with_opt", func(t *testing.T) {
+		// Test 1 recorded amount=5213, Test 2 recorded amount=5226.
+		// During Test 1 replay with --mock-noise-detection ON, live sends amount=5226
+		// (Test 2's recorded value, visible only via RecordedAll). Must NEVER learn.
+		h := httpint.New(zap.NewNop())
+		m1 := makeExactHTTPMock("swap-1", http.MethodPost, "127.0.0.1:8097", "/swapamt_w", "application/json",
+			`{"amount":5213,"city":"Pune"}`, `{"answer":"t1"}`, t0)
+		m2 := makeExactHTTPMock("swap-2", http.MethodPost, "127.0.0.1:8097", "/swapamt_w", "application/json",
+			`{"amount":5226,"city":"Pune"}`, `{"answer":"t2"}`, t0.Add(time.Second))
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		seedNoiseDetectOrigin(mm, []*models.Mock{m1, m2})
+		mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, t0.Add(-time.Second), t0.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-swap-1", Start: t0.Add(-time.Second), End: t0.Add(500 * time.Millisecond)},
+			{TestCase: "tc-swap-2", Start: t0.Add(500 * time.Millisecond), End: t0.Add(2 * time.Second)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("tc-swap-1", []*models.Mock{m1})
+
+		st, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/swapamt_w", "application/json", `{"amount":5226,"city":"Pune"}`))
+		if st == http.StatusOK {
+			t.Fatalf("swapamt (live value matches another recording) must NEVER be served/learned, got 200")
+		}
+		if len(mm.GetConsumedMocks()) != 0 {
+			t.Fatalf("swapamt must not consume or learn any mock, got %+v", mm.GetConsumedMocks())
+		}
+	})
+
+	t.Run("multiple_unused_open_test_same_field_learned_in_recorded_order", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+		m1 := makeExactHTTPMock("open-1", http.MethodPost, "127.0.0.1:8097", "/batch_w", "application/json",
+			`{"amount":101,"city":"Pune"}`, `{"answer":"call-1"}`, t0)
+		m2 := makeExactHTTPMock("open-2", http.MethodPost, "127.0.0.1:8097", "/batch_w", "application/json",
+			`{"amount":202,"city":"Pune"}`, `{"answer":"call-2"}`, t0.Add(time.Second))
+		mm := stageNoiseDetectMM(t, "tc-batch", []*models.Mock{m1, m2}, t0)
+
+		st1, b1, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/batch_w", "application/json", `{"amount":901,"city":"Pune"}`))
+		st2, b2, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/batch_w", "application/json", `{"amount":902,"city":"Pune"}`))
+		if st1 != http.StatusOK || b1 != `{"answer":"call-1"}` || st2 != http.StatusOK || b2 != `{"answer":"call-2"}` {
+			t.Fatalf("expected recorded order call-1 then call-2, got (%d,%q) then (%d,%q)", st1, b1, st2, b2)
+		}
+		consumedByName := make(map[string]map[string][]string)
+		for _, st := range mm.GetConsumedMocks() {
+			consumedByName[st.Name] = st.ReqBodyNoise
+		}
+		for _, name := range []string{"open-1", "open-2"} {
+			if got := sortedKeys(consumedByName[name]); !reflect.DeepEqual(got, []string{"body.amount"}) {
+				t.Fatalf("%s learned %v, want [body.amount]", name, got)
+			}
+		}
+	})
+
+	t.Run("ambiguous_non_owned_recordings_refused_even_with_opt", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+		mA := makeExactHTTPMock("amb-a", http.MethodPost, "127.0.0.1:8097", "/amb2_w", "application/json",
+			`{"a":1,"b":2,"c":3}`, `{"answer":"A"}`, t0)
+		mB := makeExactHTTPMock("amb-b", http.MethodPost, "127.0.0.1:8097", "/amb2_w", "application/json",
+			`{"a":4,"b":5,"c":6}`, `{"answer":"B"}`, t0.Add(time.Second))
+		mmOther := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmOther.Close)
+		mmOther.ResetForReplaySession()
+		mmOther.ArmSetFence()
+		seedNoiseDetectOrigin(mmOther, []*models.Mock{mA, mB})
+		mmOther.SetMocksWithWindow([]*models.Mock{mA, mB}, nil, t0.Add(-time.Second), t0.Add(time.Hour))
+		mmOther.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-other-1", Start: t0.Add(-time.Second), End: t0.Add(500 * time.Millisecond)},
+			{TestCase: "tc-other-2", Start: t0.Add(500 * time.Millisecond), End: t0.Add(2 * time.Second)},
+		})
+		// Open test owns NEITHER mA nor mB.
+		mmOther.ServeExactTest("tc-open-empty", nil)
+		st, _, _ := sendRawHTTPWithOpts(t, h, mmOther, models.OutgoingOptions{MockNoiseDetection: true},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/amb2_w", "application/json", `{"a":91,"b":92,"c":93}`))
+		if st == http.StatusOK {
+			t.Fatalf("two non-owned ambiguous recordings must be refused under --mock-noise-detection, got 200")
+		}
+	})
+
+	t.Run("never_learns_identity_auth_or_structure_diffs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			rec  string
+			live string
+		}{
+			{"account_id", `{"account_id":1001,"city":"Pune"}`, `{"account_id":1002,"city":"Pune"}`},
+			{"nested_user_id", `{"user":{"id":101},"city":"Pune"}`, `{"user":{"id":102},"city":"Pune"}`},
+			{"nested_tenant_name", `{"tenant":{"name":"acme"},"city":"Pune"}`, `{"tenant":{"name":"globex"},"city":"Pune"}`},
+			{"email", `{"email":"alice@example.com","city":"Pune"}`, `{"email":"bob@example.com","city":"Pune"}`},
+			{"role", `{"role":"viewer","city":"Pune"}`, `{"role":"admin","city":"Pune"}`},
+			{"secret_jwt_diff_sub",
+				`{"note":"` + makeTestJWT(`{"alg":"HS256","typ":"JWT"}`, `{"sub":"alice","role":"user"}`, "sig-aaa-01") + `","city":"Pune"}`,
+				`{"note":"` + makeTestJWT(`{"alg":"HS256","typ":"JWT"}`, `{"sub":"bob","role":"user"}`, "sig-bbb-02") + `","city":"Pune"}`},
+			{"secret_bearer_plain", `{"note":"Bearer alice_secret_val","city":"Pune"}`, `{"note":"Bearer bob_secret_val","city":"Pune"}`},
+			{"boolean_flip", `{"active":true,"city":"Pune"}`, `{"active":false,"city":"Pune"}`},
+			{"type_change", `{"amount":100,"city":"Pune"}`, `{"amount":"100","city":"Pune"}`},
+			{"added_key", `{"amount":100,"city":"Pune"}`, `{"amount":100,"city":"Pune","extra":1}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+				m := makeExactHTTPMock("guard-"+tc.name, http.MethodPost, "127.0.0.1:8097", "/guard_w", "application/json", tc.rec, `{"ok":true}`, t0)
+				mm := stageNoiseDetectMM(t, "tc-guard-"+tc.name, []*models.Mock{m}, t0)
+				st, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+					makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/guard_w", "application/json", tc.live))
+				if st == http.StatusOK {
+					t.Fatalf("guard %s must NEVER be learned under --mock-noise-detection, got 200", tc.name)
+				}
+			})
+		}
+
+		// High-entropy credential prefixes (Bearer, AKIA, sk_live_) must NEVER
+		// be persisted into ReqBodyNoise under --mock-noise-detection.
+		for _, tc := range []struct {
+			name string
+			rec  string
+			live string
+		}{
+			{"secret_bearer_tok", `{"note":"Bearer tok-aaa-11111111","city":"Pune"}`, `{"note":"Bearer tok-bbb-22222222","city":"Pune"}`},
+			{"secret_akia", `{"note":"AKIAIOSFODNN7EXAMPLE","city":"Pune"}`, `{"note":"AKIAI44QH8DHBEXAMPLE","city":"Pune"}`},
+			{"secret_sk_live", `{"note":"sk_live_51abcdef1234567890","city":"Pune"}`, `{"note":"sk_live_51fedcba0987654321","city":"Pune"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+				m := makeExactHTTPMock("sec-"+tc.name, http.MethodPost, "127.0.0.1:8097", "/guard_w", "application/json", tc.rec, `{"ok":true}`, t0)
+				mm := stageNoiseDetectMM(t, "tc-sec-"+tc.name, []*models.Mock{m}, t0)
+				_, _, _ = sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+					makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/guard_w", "application/json", tc.live))
+				if got := consumedReqBodyNoiseByName(mm, "sec-"+tc.name); len(got) != 0 {
+					t.Fatalf("secret %s must NEVER persist ReqBodyNoise, got %v", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("who_auth_headers_strict_index_incomplete_form_and_query_hint_guards", func(t *testing.T) {
+		// Changed WHO/auth/login headers must NEVER be served or learned.
+		for _, hdr := range []struct {
+			name string
+			recV string
+			livV string
+		}{
+			{"Authorization", "Bearer alice-token-111", "Bearer bob-token-222"},
+			{"Cookie", "sid=alice", "sid=bob"},
+			{"X-Api-Key", "key-alice", "key-bob"},
+			{"X-User-Id", "u-alice", "u-bob"},
+			{"X-Tenant-Id", "t-acme", "t-globex"},
+		} {
+			t.Run("header_"+hdr.name, func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+				m := makeExactHTTPMock("hdr-"+hdr.name, http.MethodPost, "127.0.0.1:8097", "/orders", "application/json",
+					`{"amount":100,"city":"Pune"}`, `{"user":"alice"}`, t0)
+				m.Spec.HTTPReq.Header[hdr.name] = hdr.recV
+				mm := stageNoiseDetectMM(t, "tc-hdr-"+hdr.name, []*models.Mock{m}, t0)
+
+				liveBody := `{"amount":200,"city":"Pune"}`
+				raw := []byte(fmt.Sprintf("POST /orders HTTP/1.1\r\n"+
+					"Host: 127.0.0.1:8097\r\n"+
+					"User-Agent: Go-http-client/1.1\r\n"+
+					"%s: %s\r\n"+
+					"Content-Type: application/json\r\n"+
+					"Content-Length: %d\r\n\r\n%s", hdr.name, hdr.livV, len(liveBody), liveBody))
+				st, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true}, raw)
+				if st == http.StatusOK {
+					t.Fatalf("changed %s header must NEVER be served/learned under --mock-noise-detection, got 200", hdr.name)
+				}
+				if len(mm.GetConsumedMocks()) != 0 {
+					t.Fatalf("changed %s header must not consume or persist noise", hdr.name)
+				}
+			})
+		}
+
+		// Incomplete origin index (no SetRecordedAll) must fail closed (refuse).
+		t.Run("index_incomplete_fails_closed", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			m := makeExactHTTPMock("inc-1", http.MethodPost, "127.0.0.1:8097", "/inc_w", "application/json",
+				`{"amount":100,"city":"Pune"}`, `{"ok":1}`, t0)
+			mm := stageExactTestMM(t, "tc-inc-1", []*models.Mock{m}, t0)
+			st, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/inc_w", "application/json", `{"amount":200,"city":"Pune"}`))
+			if st == http.StatusOK {
+				t.Fatalf("incomplete origin index must refuse value-only learning, got 200")
+			}
+		})
+
+		// --mock-noise-strict ON refuses unlearned value drift.
+		t.Run("mock_noise_strict_refuses", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			m := makeExactHTTPMock("strict-1", http.MethodPost, "127.0.0.1:8097", "/strict_w", "application/json",
+				`{"amount":100,"city":"Pune"}`, `{"ok":1}`, t0)
+			mm := stageNoiseDetectMM(t, "tc-strict-1", []*models.Mock{m}, t0)
+			st, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true, MockNoiseStrict: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/strict_w", "application/json", `{"amount":200,"city":"Pune"}`))
+			if st == http.StatusOK {
+				t.Fatalf("--mock-noise-strict ON must refuse unlearned value drift, got 200")
+			}
+		})
+
+		// Form-urlencoded learning + repeated-key swapamt refusal.
+		t.Run("form_learn_and_repeated_key_swapamt_refused", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			m1 := makeExactHTTPMock("form-swap-1", http.MethodPost, "127.0.0.1:8097", "/form_w", "application/x-www-form-urlencoded",
+				"k=100&k=200&city=Pune", `{"ok":1}`, t0)
+			m2 := makeExactHTTPMock("form-swap-2", http.MethodPost, "127.0.0.1:8097", "/form_w", "application/x-www-form-urlencoded",
+				"k=300&k=400&city=Pune", `{"ok":2}`, t0.Add(time.Second))
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			seedNoiseDetectOrigin(mm, []*models.Mock{m1, m2})
+			mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, t0.Add(-time.Second), t0.Add(time.Hour))
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "tc-form-1", Start: t0.Add(-time.Second), End: t0.Add(500 * time.Millisecond)},
+				{TestCase: "tc-form-2", Start: t0.Add(500 * time.Millisecond), End: t0.Add(2 * time.Second)},
+			})
+			mm.ServeExactPool(models.PoolKeyNone, nil)
+			mm.ServeExactTest("tc-form-1", []*models.Mock{m1})
+			// First value 300 is known from m2, second value 999 is fresh -> MUST refuse!
+			st, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/form_w", "application/x-www-form-urlencoded", "k=300&k=999&city=Pune"))
+			if st == http.StatusOK {
+				t.Fatalf("repeated form key containing known swap value must be refused, got 200")
+			}
+			// Both fresh -> learned!
+			st2, b2, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/form_w", "application/x-www-form-urlencoded", "k=701&k=702&city=Pune"))
+			if st2 != http.StatusOK || b2 != `{"ok":1}` {
+				t.Fatalf("fresh form values must learn: status=%d body=%q", st2, b2)
+			}
+		})
+
+		// strictQueryMarkHint must NOT fire on sensitive params, multi-valued params, wrong routes, auth header diffs, or signing params.
+		t.Run("query_hint_negative_guards", func(t *testing.T) {
+			// Sensitive query param (?token=...) -> no noise.req hint.
+			h1 := httpint.New(zap.NewNop())
+			m1 := makeExactHTTPMock("q-sens", http.MethodGet, "127.0.0.1:8097", "/sec?token=secret-aaa&city=Pune", "", "", `{"ok":1}`, t0)
+			mm1 := stageNoiseDetectMM(t, "tc-q-sens", []*models.Mock{m1}, t0)
+			_, _, rep1 := sendRawHTTPWithOpts(t, h1, mm1, models.OutgoingOptions{MockNoiseDetection: false},
+				makeRawHTTPRequest(http.MethodGet, "127.0.0.1:8097", "/sec?token=secret-bbb&city=Pune", "", ""))
+			if rep1 == nil || strings.Contains(rep1.NextSteps, "url.query.token") {
+				t.Fatalf("sensitive query param must not suggest url.query.token, got %+v", rep1)
+			}
+
+			// Signing query param (?sig=...) -> no noise.req hint.
+			hSig := httpint.New(zap.NewNop())
+			mSig := makeExactHTTPMock("q-sig", http.MethodGet, "127.0.0.1:8097", "/sec?sig=abc111&city=Pune", "", "", `{"ok":1}`, t0)
+			mmSig := stageNoiseDetectMM(t, "tc-q-sig", []*models.Mock{mSig}, t0)
+			_, _, repSig := sendRawHTTPWithOpts(t, hSig, mmSig, models.OutgoingOptions{MockNoiseDetection: false},
+				makeRawHTTPRequest(http.MethodGet, "127.0.0.1:8097", "/sec?sig=xyz999&city=Pune", "", ""))
+			if repSig == nil || strings.Contains(repSig.NextSteps, "url.query.sig") {
+				t.Fatalf("signing query param must not suggest url.query.sig, got %+v", repSig)
+			}
+
+			// Cross-user Authorization header diff alongside query diff -> no noise.req hint.
+			hAuth := httpint.New(zap.NewNop())
+			mAuth := makeExactHTTPMock("q-auth", http.MethodGet, "127.0.0.1:8097", "/orders?amount=100", "", "", `{"ok":1}`, t0)
+			mAuth.Spec.HTTPReq.Header["Authorization"] = "Bearer alice-token"
+			mmAuth := stageNoiseDetectMM(t, "tc-q-auth", []*models.Mock{mAuth}, t0)
+			rawAuthReq := []byte("GET /orders?amount=200 HTTP/1.1\r\nHost: 127.0.0.1:8097\r\nAuthorization: Bearer bob-token\r\n\r\n")
+			_, _, repAuth := sendRawHTTPWithOpts(t, hAuth, mmAuth, models.OutgoingOptions{MockNoiseDetection: false}, rawAuthReq)
+			if repAuth == nil || strings.Contains(repAuth.NextSteps, "url.query.amount") {
+				t.Fatalf("cross-user Authorization refusal must not suggest url.query.amount, got %+v", repAuth)
+			}
+
+			// Multi-valued query param (?tag=a&tag=b -> ?tag=a&tag=c) -> no noise.req hint.
+			h2 := httpint.New(zap.NewNop())
+			m2 := makeExactHTTPMock("q-multi", http.MethodGet, "127.0.0.1:8097", "/items?tag=a&tag=b", "", "", `{"ok":1}`, t0)
+			mm2 := stageNoiseDetectMM(t, "tc-q-multi", []*models.Mock{m2}, t0)
+			_, _, rep2 := sendRawHTTPWithOpts(t, h2, mm2, models.OutgoingOptions{MockNoiseDetection: false},
+				makeRawHTTPRequest(http.MethodGet, "127.0.0.1:8097", "/items?tag=a&tag=c", "", ""))
+			if rep2 == nil || strings.Contains(rep2.NextSteps, "url.query.tag") {
+				t.Fatalf("multi-valued query param must not suggest url.query.tag, got %+v", rep2)
+			}
+
+			// Wrong path + query diff -> no noise.req hint.
+			h3 := httpint.New(zap.NewNop())
+			m3 := makeExactHTTPMock("q-route", http.MethodGet, "127.0.0.1:8097", "/v1/foo?amount=100", "", "", `{"ok":1}`, t0)
+			mm3 := stageNoiseDetectMM(t, "tc-q-route", []*models.Mock{m3}, t0)
+			_, _, rep3 := sendRawHTTPWithOpts(t, h3, mm3, models.OutgoingOptions{MockNoiseDetection: false},
+				makeRawHTTPRequest(http.MethodGet, "127.0.0.1:8097", "/v1/bar?amount=200", "", ""))
+			if rep3 == nil || strings.Contains(rep3.NextSteps, "url.query.amount") {
+				t.Fatalf("wrong-route refusal must not suggest url.query.amount, got %+v", rep3)
+			}
+		})
+
+		// Non-owned single recording during an open test and outside-test single recording must be refused (never served or learned).
+		t.Run("non_owned_and_outside_test_single_recording_refused", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			mOther := makeExactHTTPMock("other-test-w", http.MethodPost, "127.0.0.1:8097", "/orders", "application/json", `{"amount":100,"city":"Pune"}`, `{"ok":1}`, t0)
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			seedNoiseDetectOrigin(mm, []*models.Mock{mOther})
+			mm.SetMocksWithWindow(nil, []*models.Mock{mOther}, t0.Add(-time.Second), t0.Add(time.Hour))
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "tc-open", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
+				{TestCase: "tc-other", Start: t0.Add(-time.Second), End: t0.Add(time.Second)},
+			})
+			mm.ServeExactPool(models.PoolKeyNone, nil)
+			mm.ServeExactTest("tc-open", nil)
+			st, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/orders", "application/json", `{"amount":999,"city":"Pune"}`))
+			if st == http.StatusOK {
+				t.Fatalf("non-owned single recording during open test must not be served or learned, got 200")
+			}
+			if len(consumedReqBodyNoiseByName(mm, "other-test-w")) > 0 || len(mOther.Spec.ReqBodyNoise) > 0 {
+				t.Fatalf("non-owned recording must not be mutated with ReqBodyNoise")
+			}
+
+			// Outside a test: single pool recording must NOT be mutated by value-only learning.
+			mPool := makeExactHTTPMock("outside-pool-w", http.MethodPost, "127.0.0.1:8097", "/orders", "application/json", `{"amount":100,"city":"Pune"}`, `{"ok":1}`, t0)
+			mmOut := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mmOut.Close)
+			mmOut.ResetForReplaySession()
+			mmOut.ArmSetFence()
+			seedNoiseDetectOrigin(mmOut, []*models.Mock{mPool})
+			mmOut.SetMocksWithWindow(nil, []*models.Mock{mPool}, t0.Add(-time.Second), t0.Add(time.Hour))
+			mmOut.SetPoolNames([]string{mPool.Name})
+			mmOut.ServeExactPool("before", []string{mPool.Name})
+			_, _, _ = sendRawHTTPWithOpts(t, h, mmOut, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/orders", "application/json", `{"amount":999,"city":"Pune"}`))
+			if len(consumedReqBodyNoiseByName(mmOut, "outside-pool-w")) > 0 || len(mPool.Spec.ReqBodyNoise) > 0 {
+				t.Fatalf("outside-test single recording must not persist ReqBodyNoise")
+			}
+		})
+
+		// Numbered IDs (ord-12345) and mixed prose+ID bodies must NOT persist ReqBodyNoise via unclear pick, while multi-word prose notes DO.
+		t.Run("unclear_prose_only_blocks_numbered_ids_and_mixed_bodies", func(t *testing.T) {
+			// Single-token numbered ID: ord-12345 -> ord-67890 must NOT persist ReqBodyNoise.
+			h1 := httpint.New(zap.NewNop())
+			mID := makeExactHTTPMock("unclear-ord-id", http.MethodPost, "127.0.0.1:8097", "/ship", "application/json", `{"order_id":"ord-12345","city":"Pune"}`, `{"ok":1}`, t0)
+			mm1 := stageNoiseDetectMM(t, "tc-ord-id", []*models.Mock{mID}, t0)
+			_, _, _ = sendRawHTTPWithOpts(t, h1, mm1, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/ship", "application/json", `{"order_id":"ord-67890","city":"Pune"}`))
+			if got := consumedReqBodyNoiseByName(mm1, "unclear-ord-id"); len(got) > 0 {
+				t.Fatalf("numbered ID ord-12345 must not persist ReqBodyNoise, got %v", got)
+			}
+
+			// Mixed prose + numbered ID: must NOT persist either field via unclear pick.
+			h2 := httpint.New(zap.NewNop())
+			mMix := makeExactHTTPMock("unclear-mix", http.MethodPost, "127.0.0.1:8097", "/ship", "application/json", `{"note":"for quiet 1","order_ref":"ord-12345"}`, `{"ok":1}`, t0)
+			mm2 := stageNoiseDetectMM(t, "tc-mix", []*models.Mock{mMix}, t0)
+			_, _, _ = sendRawHTTPWithOpts(t, h2, mm2, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/ship", "application/json", `{"note":"for brisk 2","order_ref":"ord-67890"}`))
+			if got := consumedReqBodyNoiseByName(mm2, "unclear-mix"); len(got) > 0 {
+				t.Fatalf("mixed prose + numbered ID must not persist ReqBodyNoise, got %v", got)
+			}
+
+			// Multi-word prose note alone: MUST persist body.note.
+			h3 := httpint.New(zap.NewNop())
+			mNote := makeExactHTTPMock("unclear-note", http.MethodPost, "127.0.0.1:8097", "/note", "application/json", `{"note":"for quiet 101","city":"Pune"}`, `{"ok":1}`, t0)
+			mm3 := stageNoiseDetectMM(t, "tc-note", []*models.Mock{mNote}, t0)
+			st3, _, _ := sendRawHTTPWithOpts(t, h3, mm3, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/note", "application/json", `{"note":"for brisk 202","city":"Pune"}`))
+			if st3 != http.StatusOK {
+				t.Fatalf("multi-word prose note must serve, got %d", st3)
+			}
+			gotNote := consumedReqBodyNoiseByName(mm3, "unclear-note")
+			if _, ok := gotNote["body.note"]; !ok {
+				t.Fatalf("multi-word prose note must persist body.note ReqBodyNoise, got %v", gotNote)
+			}
+		})
+
+		// ConsumeReuse mocks served via value-only noise detection must advance in servedTracker (m1 -> m2, never re-serving m1).
+		t.Run("consume_reuse_advances_across_learned_calls", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			m1 := makeExactHTTPMock("reuse-1", http.MethodPost, "127.0.0.1:8097", "/bizamt", "application/json", `{"amount":10,"city":"Pune"}`, `{"resp":"first"}`, t0)
+			m2 := makeExactHTTPMock("reuse-2", http.MethodPost, "127.0.0.1:8097", "/bizamt", "application/json", `{"amount":20,"city":"Pune"}`, `{"resp":"second"}`, t0.Add(100*time.Millisecond))
+			m1.TestModeInfo.Consume = models.ConsumeReuse
+			m2.TestModeInfo.Consume = models.ConsumeReuse
+			mm := stageNoiseDetectMM(t, "tc-reuse", []*models.Mock{m1, m2}, t0)
+
+			st1, b1, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/bizamt", "application/json", `{"amount":101,"city":"Pune"}`))
+			if st1 != http.StatusOK || b1 != `{"resp":"first"}` {
+				t.Fatalf("call 1 want first reuse mock, got status=%d body=%q", st1, b1)
+			}
+			st2, b2, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/bizamt", "application/json", `{"amount":202,"city":"Pune"}`))
+			if st2 != http.StatusOK || b2 != `{"resp":"second"}` {
+				t.Fatalf("call 2 must advance to second reuse mock (not re-serve m1), got status=%d body=%q", st2, b2)
+			}
+		})
+
+		// Concurrent overlapping neighbour mocks (neighx / neighc) must NEVER be
+		// served or marked via value-only or unclear prose learning, even when
+		// openTestOwner reports true for concurrent candidates.
+		t.Run("concurrent_neighbour_mock_never_served_or_marked", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			mOwn := makeExactHTTPMock("neigh-own", http.MethodPost, "127.0.0.1:8097", "/neigh", "application/json", `{"amount":6101,"city":"Pune"}`, `{"resp":"own"}`, t0)
+			mNeigh := makeExactHTTPMock("neigh-other", http.MethodPost, "127.0.0.1:8097", "/neigh", "application/json", `{"amount":6202,"city":"Delhi"}`, `{"resp":"other"}`, t0.Add(10*time.Millisecond))
+
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			mm.SetMocksWithWindow([]*models.Mock{mOwn, mNeigh}, nil, models.BaseTime, t0.Add(time.Hour))
+			mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-neigh", Start: t0, End: t0.Add(5 * time.Second)}})
+			mm.ServeExactTestConcurrent("tc-neigh", []*models.Mock{mOwn}, []*models.Mock{mNeigh})
+
+			// neighc: live sends amount=7303 + Delhi (matches neighbour city, differs in 1 field from neighbour, 2 from own).
+			// Neighbour is Concurrent -> must NOT steal neighbour or mark it.
+			stC, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/neigh", "application/json", `{"amount":7303,"city":"Delhi"}`))
+			if stC == http.StatusOK {
+				t.Fatalf("neighc must not steal concurrent neighbour mock, got 200")
+			}
+			if got := consumedReqBodyNoiseByName(mm, "neigh-other"); len(got) > 0 {
+				t.Fatalf("concurrent neighbour mock must never persist ReqBodyNoise, got %v", got)
+			}
+
+			// neighx: own mock consumed by exact call, then extra call with new amount must NOT steal concurrent neighbour.
+			h2 := httpint.New(zap.NewNop())
+			mOwn2 := makeExactHTTPMock("neighx-own", http.MethodPost, "127.0.0.1:8097", "/neighx", "application/json", `{"amount":6101,"city":"Pune"}`, `{"resp":"own"}`, t0)
+			mNeigh2 := makeExactHTTPMock("neighx-other", http.MethodPost, "127.0.0.1:8097", "/neighx", "application/json", `{"amount":6202,"city":"Pune"}`, `{"resp":"other"}`, t0.Add(10*time.Millisecond))
+			mm2 := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm2.Close)
+			mm2.ResetForReplaySession()
+			mm2.ArmSetFence()
+			mm2.SetMocksWithWindow([]*models.Mock{mOwn2, mNeigh2}, nil, models.BaseTime, t0.Add(time.Hour))
+			mm2.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-neighx", Start: t0, End: t0.Add(5 * time.Second)}})
+			mm2.ServeExactTestConcurrent("tc-neighx", []*models.Mock{mOwn2}, []*models.Mock{mNeigh2})
+
+			st1, b1, _ := sendRawHTTPWithOpts(t, h2, mm2, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/neighx", "application/json", `{"amount":6101,"city":"Pune"}`))
+			if st1 != http.StatusOK || b1 != `{"resp":"own"}` {
+				t.Fatalf("neighx call 1 expected own, got status=%d body=%q", st1, b1)
+			}
+			st2, _, _ := sendRawHTTPWithOpts(t, h2, mm2, models.OutgoingOptions{MockNoiseDetection: true},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/neighx", "application/json", `{"amount":7303,"city":"Pune"}`))
+			if st2 == http.StatusOK {
+				t.Fatalf("neighx extra call must not steal concurrent neighbour mock, got 200")
+			}
+			if got := consumedReqBodyNoiseByName(mm2, "neighx-other"); len(got) > 0 {
+				t.Fatalf("neighx concurrent neighbour mock must never persist ReqBodyNoise, got %v", got)
+			}
+		})
+	})
+}
