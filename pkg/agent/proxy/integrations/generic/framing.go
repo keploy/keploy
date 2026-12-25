@@ -326,14 +326,25 @@ const (
 	chainCompareMinBudget    = 4096
 )
 
+type chainStats struct {
+	pops            int
+	bytesCompared   int
+	budgetExhausted bool
+}
+
 // isCompleteChain reports whether bytes [start:end) of chunks equal a
 // concatenation of one or more exact recorded requests in specs. Uses
 // memoized reachability over byte offsets and a linear byte-comparison budget
 // so overlapping or repetitive mocks cannot cause super-linear work; if the
 // budget is exhausted it fails closed (returns false) so the caller keeps L.
 func isCompleteChain(chunks [][]byte, start, end int, specs []recordedSpec) bool {
+	matched, _ := isCompleteChainWithStats(chunks, start, end, specs)
+	return matched
+}
+
+func isCompleteChainWithStats(chunks [][]byte, start, end int, specs []recordedSpec) (bool, chainStats) {
 	if start >= end || len(specs) == 0 {
-		return false
+		return false, chainStats{}
 	}
 	var byFirst [256][]int
 	for i, s := range specs {
@@ -342,15 +353,18 @@ func isCompleteChain(chunks [][]byte, start, end int, specs []recordedSpec) bool
 		}
 	}
 
-	budget := max(chainCompareMinBudget, chainCompareBudgetFactor*(end-start))
+	initialBudget := max(chainCompareMinBudget, chainCompareBudgetFactor*(end-start))
+	budget := initialBudget
 	visited := make(map[int]struct{}, 16)
 	visited[start] = struct{}{}
 	stack := []int{start}
 	scratch := make([]byte, streamScratchSize)
+	var stats chainStats
 
 	for len(stack) > 0 && budget > 0 {
 		off := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
+		stats.pops++
 
 		b0, ok := chunkByteAt(chunks, off)
 		if !ok {
@@ -358,7 +372,9 @@ func isCompleteChain(chunks [][]byte, start, end int, specs []recordedSpec) bool
 		}
 		for _, idx := range byFirst[b0] {
 			if budget <= 0 {
-				return false
+				stats.bytesCompared = initialBudget - budget
+				stats.budgetExhausted = true
+				return false, stats
 			}
 			spec := specs[idx]
 			next := off + spec.totalLen
@@ -370,14 +386,18 @@ func isCompleteChain(chunks [][]byte, start, end int, specs []recordedSpec) bool
 			}
 			if matchSpecAt(chunks, off, spec, scratch, &budget) {
 				if next == end {
-					return true
+					stats.bytesCompared = initialBudget - budget
+					stats.budgetExhausted = budget <= 0
+					return true, stats
 				}
 				visited[next] = struct{}{}
 				stack = append(stack, next)
 			}
 		}
 	}
-	return false
+	stats.bytesCompared = initialBudget - budget
+	stats.budgetExhausted = budget <= 0
+	return false, stats
 }
 
 // matchSpecAt reports whether chunks[off : off+spec.totalLen] equals spec's

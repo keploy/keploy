@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
@@ -27,15 +28,20 @@ const (
 	maxAcceptableReads = 10
 )
 
-// mockConn is a mock net.Conn that returns test data on first read, then EOF on subsequent reads.
+// mockConn is a mock net.Conn that returns test data on first read, then EOF
+// (or errOnSecondRead when set) on subsequent reads.
 type mockConn struct {
-	readCount    int
-	data         []byte
-	dataReturned bool
+	readCount       int
+	data            []byte
+	dataReturned    bool
+	errOnSecondRead error
 }
 
 func (m *mockConn) Read(b []byte) (n int, err error) {
 	m.readCount++
+	if m.readCount > 1 && m.errOnSecondRead != nil {
+		return 0, m.errOnSecondRead
+	}
 	// NOTE: This mock is intentionally simplified. In production, util.ReadBytes
 	// returns EOF after 5 consecutive empty reads (with 100ms sleep between each).
 	// Here we return EOF immediately to keep tests fast and deterministic.
@@ -108,52 +114,43 @@ func TestChunkedResponseExitsOnEOF(t *testing.T) {
 // equality check `string(resp) == "0\r\n\r\n"` missed this shape, so the
 // loop blocked on a second ReadBytes until the upstream's keep-alive timed
 // out (~60s observed). The response's chunked framing now ends the loop
-// (chunkedBody), so it must exit promptly — we assert completion well under
-// the keep-alive idle window by enforcing a tight 100 ms budget (the
-// happy-path return takes microseconds; anything over 100 ms means the
-// terminator was not recognised).
+// (chunkedBody), so it must exit immediately after the single read without
+// ever invoking a second Read on destConn.
 func TestChunkedResponseExitsOnSuffixedTerminator(t *testing.T) {
-	h := newTestHTTP()
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestHTTP()
 
-	clientConn := &mockConn{}
-	// Buggy shape: body tail + last-chunk marker in one TLS record. The
-	// headers and the start of the chunk were read before chunkedResponse
-	// runs, as handleChunkedResponses leaves them in finalResp.
-	destConn := &mockConn{
-		data: []byte("def\r\n0\r\n\r\n"),
-	}
+		clientConn := &mockConn{}
+		// Buggy shape: body tail + last-chunk marker in one TLS record. The
+		// headers and the start of the chunk were read before chunkedResponse
+		// runs, as handleChunkedResponses leaves them in finalResp.
+		errSecondRead := errors.New("unexpected second read after suffixed terminator")
+		destConn := &mockConn{
+			data:            []byte("def\r\n0\r\n\r\n"),
+			errOnSecondRead: errSecondRead,
+		}
 
-	ctx, cancel := context.WithTimeout(context.Background(), contextTimeout)
-	defer cancel()
+		finalResp := []byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabc")
 
-	finalResp := []byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabc")
-
-	start := time.Now()
-	done := make(chan error, 1)
-	go func() {
-		done <- h.chunkedResponse(ctx, &finalResp, clientConn, destConn)
-	}()
-
-	select {
-	case err := <-done:
+		start := time.Now()
+		err := h.chunkedResponse(context.Background(), &finalResp, clientConn, destConn)
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("expected no error, got: %v", err)
 		}
-		if elapsed > 100*time.Millisecond {
-			t.Fatalf("chunkedResponse took %v (> 100ms) — suggests a second "+
-				"ReadBytes call on an idle conn; the terminator was not recognised",
-				elapsed)
+		if elapsed != 0 {
+			t.Fatalf("chunkedResponse waited %v, expected immediate exit", elapsed)
 		}
 		if destConn.readCount != 1 {
 			t.Errorf("expected exactly 1 read (exit on the last-chunk), got %d "+
 				"— a second read means the terminator was not recognised",
 				destConn.readCount)
 		}
-	case <-time.After(100 * time.Millisecond):
-		t.Fatalf("chunkedResponse stuck past 100ms on buffer \"<body>0\\r\\n\\r\\n\" "+
-			"after %d reads — the terminator was not recognised", destConn.readCount)
-	}
+		want := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabcdef\r\n0\r\n\r\n"
+		if string(finalResp) != want {
+			t.Errorf("finalResp = %q, want %q", string(finalResp), want)
+		}
+	})
 }
 
 // TestChunkedResponseEmptyBody tests the specific case where the server closes

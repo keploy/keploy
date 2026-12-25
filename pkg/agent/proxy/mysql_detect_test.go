@@ -2,12 +2,14 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent"
@@ -161,31 +163,54 @@ func TestProbeDetectsMysqlOnUnconfiguredPort(t *testing.T) {
 	}
 }
 
+// readCountingConn fails immediately if Read is invoked, allowing fast-path
+// tests to assert deterministically that probeMysql never touched srcConn.
+type readCountingConn struct {
+	net.Conn
+	reads atomic.Int32
+}
+
+func (c *readCountingConn) Read(_ []byte) (int, error) {
+	c.reads.Add(1)
+	return 0, errors.New("unexpected Read on fast-path conn")
+}
+
 // In a replay, a learned port takes the fast path — no probe, no latency,
 // no upstream dial. (In a record it is a hint the connection's first speaker
 // confirms: mysql_detect_hint_test.go.)
 func TestProbeFastPathAfterLearning(t *testing.T) {
-	p := testProxy(t)
-	p.mysqlPorts.Learn(7777)
+	synctest.Test(t, func(t *testing.T) {
+		p := testProxy(t)
+		p.mysqlPorts.Learn(7777)
 
-	_, srcConn := clientPair(t)
-	start := time.Now()
-	probe, err := p.probeMysql(context.Background(), srcConn, "127.0.0.1:7777", nil, 7777,
-		models.MODE_TEST, models.OutgoingOptions{}, zap.NewNop())
-	elapsed := time.Since(start)
+		c1, c2 := net.Pipe()
+		defer func() { _ = c1.Close(); _ = c2.Close() }()
+		srcConn := &readCountingConn{Conn: c2}
 
-	if err != nil {
-		t.Fatalf("probe: %v", err)
-	}
-	if !probe.IsMySQL || probe.Reason != "known-port" {
-		t.Fatalf("IsMySQL=%v reason=%q, want true/known-port", probe.IsMySQL, probe.Reason)
-	}
-	if probe.DstConn != nil {
-		t.Error("fast path must not dial upstream")
-	}
-	if elapsed > 50*time.Millisecond {
-		t.Errorf("fast path took %v, expected it to be immediate", elapsed)
-	}
+		start := time.Now()
+		probe, err := p.probeMysql(context.Background(), srcConn, "127.0.0.1:7777", nil, 7777,
+			models.MODE_TEST, models.OutgoingOptions{}, zap.NewNop())
+		elapsed := time.Since(start)
+
+		if err != nil {
+			t.Fatalf("probe: %v", err)
+		}
+		if !probe.IsMySQL || probe.Reason != "known-port" {
+			t.Fatalf("IsMySQL=%v reason=%q, want true/known-port", probe.IsMySQL, probe.Reason)
+		}
+		if probe.DstConn != nil || probe.Predialed != nil {
+			t.Error("fast path must not dial upstream")
+		}
+		if probe.SrcConn != srcConn {
+			t.Error("fast path must return srcConn unmodified")
+		}
+		if reads := srcConn.reads.Load(); reads != 0 {
+			t.Errorf("fast path read srcConn %d times, want 0", reads)
+		}
+		if elapsed != 0 {
+			t.Errorf("fast path waited %v, expected immediate return", elapsed)
+		}
+	})
 }
 
 // Ports listed in mysqlPorts keep their exact pre-existing behaviour. (The
@@ -353,27 +378,38 @@ func TestProbeClosesUpstreamOnNegativeVerdict(t *testing.T) {
 // the probe entirely — no client wait, no upstream dial. Without this
 // the probe is a per-connection tax on every non-MySQL port.
 func TestProbeSkipsKnownNegativePort(t *testing.T) {
-	p := testProxy(t)
-	p.mysqlPorts.LearnNotMysql(8443)
+	synctest.Test(t, func(t *testing.T) {
+		p := testProxy(t)
+		p.mysqlPorts.LearnNotMysql(8443)
 
-	_, srcConn := clientPair(t)
-	start := time.Now()
-	probe, err := p.probeMysql(context.Background(), srcConn, "127.0.0.1:8443", nil, 8443,
-		models.MODE_RECORD, models.OutgoingOptions{}, zap.NewNop())
-	elapsed := time.Since(start)
+		c1, c2 := net.Pipe()
+		defer func() { _ = c1.Close(); _ = c2.Close() }()
+		srcConn := &readCountingConn{Conn: c2}
 
-	if err != nil {
-		t.Fatalf("probe: %v", err)
-	}
-	if probe.IsMySQL || probe.Reason != "known-not-mysql" {
-		t.Fatalf("IsMySQL=%v reason=%q, want false/known-not-mysql", probe.IsMySQL, probe.Reason)
-	}
-	if probe.DstConn != nil {
-		t.Error("cached negative must not dial upstream")
-	}
-	if elapsed > 50*time.Millisecond {
-		t.Errorf("cached negative took %v; the probe was not skipped", elapsed)
-	}
+		start := time.Now()
+		probe, err := p.probeMysql(context.Background(), srcConn, "127.0.0.1:8443", nil, 8443,
+			models.MODE_RECORD, models.OutgoingOptions{}, zap.NewNop())
+		elapsed := time.Since(start)
+
+		if err != nil {
+			t.Fatalf("probe: %v", err)
+		}
+		if probe.IsMySQL || probe.Reason != "known-not-mysql" {
+			t.Fatalf("IsMySQL=%v reason=%q, want false/known-not-mysql", probe.IsMySQL, probe.Reason)
+		}
+		if probe.DstConn != nil || probe.Predialed != nil {
+			t.Error("cached negative must not dial upstream")
+		}
+		if probe.SrcConn != srcConn {
+			t.Error("cached negative must return srcConn unmodified")
+		}
+		if reads := srcConn.reads.Load(); reads != 0 {
+			t.Errorf("cached negative read srcConn %d times, want 0", reads)
+		}
+		if elapsed != 0 {
+			t.Errorf("cached negative waited %v; the probe was not skipped", elapsed)
+		}
+	})
 }
 
 // A HandshakeV10 split across TCP segments must still be detected.

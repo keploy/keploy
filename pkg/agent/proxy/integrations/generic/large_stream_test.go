@@ -778,12 +778,18 @@ func TestHeadOnlyDeterministicFraming(t *testing.T) {
 		// 64 'a's followed by 'b' cannot be decomposed into any chain of 'a'^n.
 		// Without memoization this triggers O(2^64) backtracking.
 		bad := append(bytes.Repeat([]byte{'a'}, 64), 'b')
-		start := time.Now()
-		if isCompleteChain([][]byte{bad}, 0, len(bad), pt.specs) {
+		gotBad, stats := isCompleteChainWithStats([][]byte{bad}, 0, len(bad), pt.specs)
+		if gotBad {
 			t.Fatal("expected false for unmatchable trailing 'b'")
 		}
-		if dur := time.Since(start); dur > 100*time.Millisecond {
-			t.Fatalf("memoized isCompleteChain took %v on adversarial overlap; want < 100ms", dur)
+		if stats.budgetExhausted {
+			t.Fatalf("memoized isCompleteChain exhausted budget on adversarial overlap: %+v", stats)
+		}
+		if stats.pops > len(bad) {
+			t.Fatalf("memoized isCompleteChain popped %d states (> len=%d); visited memoization did not bound search", stats.pops, len(bad))
+		}
+		if maxWork := len(bad) * 16; stats.bytesCompared > maxWork {
+			t.Fatalf("memoized isCompleteChain compared %d bytes (> %d) on adversarial overlap", stats.bytesCompared, maxWork)
 		}
 		good := bytes.Repeat([]byte{'a'}, 64)
 		if !isCompleteChain([][]byte{good}, 0, len(good), pt.specs) {
@@ -832,14 +838,20 @@ func TestHeadOnlyDeterministicFraming(t *testing.T) {
 				if pt.lastEnd != 1 {
 					t.Fatalf("lastEnd=%d, want 1", pt.lastEnd)
 				}
-				t0 := time.Now()
-				got := isCompleteChain([][]byte{live}, pt.lastEnd, len(live), pt.specs)
-				elapsed := time.Since(t0)
+				got, stats := isCompleteChainWithStats([][]byte{live}, pt.lastEnd, len(live), pt.specs)
 				if got {
 					t.Fatal("isCompleteChain returned true on unmatched zero-run + 'Q'")
 				}
-				if elapsed > 200*time.Millisecond {
-					t.Fatalf("isCompleteChain took %v on 512 KiB zero-run; byte budget must bound it to O(L)", elapsed)
+				remLen := len(live) - pt.lastEnd
+				maxBudget := max(chainCompareMinBudget, chainCompareBudgetFactor*remLen)
+				if !stats.budgetExhausted {
+					t.Fatalf("expected O(L) byte budget to exhaust on adversarial zero-run; got stats=%+v", stats)
+				}
+				if stats.bytesCompared > maxBudget {
+					t.Fatalf("isCompleteChain compared %d bytes on 512 KiB zero-run; byte budget must bound it to <= %d", stats.bytesCompared, maxBudget)
+				}
+				if stats.pops >= remLen/2 {
+					t.Fatalf("isCompleteChain popped %d states on 512 KiB zero-run; budget must halt search well before scanning all %d offsets", stats.pops, remLen)
 				}
 			})
 		}

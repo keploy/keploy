@@ -179,14 +179,15 @@ func TestHeadScanner_MatchesMessageHeadAndCaps(t *testing.T) {
 		const size = 1 << 20
 		wire := buildExactRequestHeader(size, "ok")
 		s := newRequestHeadScanner()
-		start := time.Now()
 		var ok bool
 		var bodyStart int
+		var calls int
 		for off := 1024; off <= len(wire); off += 1024 {
 			end := off
 			if end > len(wire) {
 				end = len(wire)
 			}
+			calls++
 			var err error
 			_, bodyStart, _, ok, err = s.advance(wire[:end], size)
 			if err != nil {
@@ -195,21 +196,25 @@ func TestHeadScanner_MatchesMessageHeadAndCaps(t *testing.T) {
 			if ok {
 				break
 			}
+			if s.scanFrom != end {
+				t.Fatalf("scanFrom = %d after advance(%d), want %d (cursor must advance monotonically)", s.scanFrom, end, end)
+			}
 		}
 		if !ok {
+			calls++
 			var err error
 			_, bodyStart, _, ok, err = s.advance(wire, size)
 			if err != nil || !ok {
 				t.Fatalf("final advance: ok=%v err=%v", ok, err)
 			}
 		}
-		elapsed := time.Since(start)
 		if bodyStart != size {
 			t.Fatalf("bodyStart = %d, want %d", bodyStart, size)
 		}
-		// O(N) scans 1 MiB once (<5ms); O(N^2) scans ~512 MiB (>100ms).
-		if elapsed > 200*time.Millisecond {
-			t.Fatalf("1 MiB incremental scan took %v, expected O(N) (<200ms)", elapsed)
+		// O(N) scans each byte at most once plus up to 2 overlap bytes per
+		// incremental advance call; O(N^2) would scan ~512 MiB.
+		if maxScanned := size + 2*calls; s.bytesScanned > maxScanned {
+			t.Fatalf("1 MiB incremental scan examined %d bytes (> %d); expected O(N)", s.bytesScanned, maxScanned)
 		}
 	})
 }

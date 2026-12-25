@@ -83,7 +83,17 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 
 			var hookRanBeforeHandler atomic.Bool
 			var hookCalled atomic.Int32
+			var handlerAtMu sync.Mutex
+			var handlerAt time.Time
+			getHandlerAt := func() time.Time {
+				handlerAtMu.Lock()
+				defer handlerAtMu.Unlock()
+				return handlerAt
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handlerAtMu.Lock()
+				handlerAt = time.Now()
+				handlerAtMu.Unlock()
 				if hookCalled.Load() > 0 {
 					hookRanBeforeHandler.Store(true)
 				}
@@ -122,13 +132,15 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 			inst2 := &sendWindowTestInst{beforeDelay: 120 * time.Millisecond}
 			h2 := newHooks(zap.NewNop(), cfg, inst2, true)
 			var seenLag time.Duration
+			var reanchorAt time.Time
 			h2.SetBeforeRequestWrite(func(_ context.Context, gotTC *models.TestCase, at *time.Time, setID string, sinceFreeze time.Duration) (time.Time, bool, error) {
 				hookCalled.Add(1)
 				seenLag = sinceFreeze
 				require.Equal(t, "get-check-time-3", gotTC.Name)
 				require.Equal(t, "test-set-3", setID)
 				require.NotNil(t, at)
-				return time.Now(), true, nil
+				reanchorAt = time.Now()
+				return reanchorAt, true, nil
 			})
 			_, err = h2.SimulateRequest(context.Background(), tc, "test-set-3")
 			require.NoError(t, err)
@@ -136,7 +148,8 @@ func TestHooksSimulateRequest_MeasuresSendLagAndSupportsBeforeRequestWrite(t *te
 			require.True(t, hookRanBeforeHandler.Load(), "BeforeRequestWrite must run before server handles request")
 			require.GreaterOrEqual(t, seenLag, 100*time.Millisecond)
 			require.Len(t, inst2.afterLags, 1)
-			require.Less(t, inst2.afterLags[0], 80*time.Millisecond, "post-reanchor SendLag must reflect refreshed anchor")
+			require.LessOrEqual(t, inst2.afterLags[0], getHandlerAt().Sub(reanchorAt), "post-reanchor SendLag must be bounded by elapsed time from reanchor to server handler")
+			require.Less(t, inst2.afterLags[0], seenLag, "post-reanchor SendLag must reflect refreshed anchor")
 
 			// 2b. With BeforeRequestWrite hook that refuses re-anchor (ok=false, even
 			//     with a non-zero timestamp): must NOT reset lag origin so full stall
@@ -350,7 +363,17 @@ func TestHooksSimulateRequest_ComposedRefusalKeepsLagOrigin(t *testing.T) {
 		}
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, proven)
+			var handlerAtMu sync.Mutex
+			var handlerAt time.Time
+			getHandlerAt := func() time.Time {
+				handlerAtMu.Lock()
+				defer handlerAtMu.Unlock()
+				return handlerAt
+			}
 			app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				handlerAtMu.Lock()
+				handlerAt = time.Now()
+				handlerAtMu.Unlock()
 				w.WriteHeader(http.StatusOK)
 			}))
 			defer app.Close()
@@ -375,16 +398,20 @@ func TestHooksSimulateRequest_ComposedRefusalKeepsLagOrigin(t *testing.T) {
 				ah := &composedSendWindowAgentHooks{hold: 300 * time.Millisecond, refuse: refuse}
 				cli := startComposedAgentServer(t, ah)
 				h := newHooks(zap.NewNop(), cfg, &composedWireInst{cli: cli}, true)
+				var seenSince time.Duration
+				var reanchorStart, reanchorDone time.Time
 				h.SetBeforeRequestWrite(func(ctx context.Context, gotTC *models.TestCase, at *time.Time, set string, since time.Duration) (time.Time, bool, error) {
+					seenSince = since
 					if since <= 50*time.Millisecond {
 						return time.Time{}, false, nil
 					}
-					start := time.Now()
+					reanchorStart = time.Now()
 					applied, err := h.BeforeSimulateReanchor(ctx, at, set, gotTC.Name)
+					reanchorDone = time.Now()
 					if err != nil || !applied {
 						return time.Time{}, false, nil
 					}
-					return start, true, nil
+					return reanchorStart, true, nil
 				})
 				_, err := h.SimulateRequest(context.Background(), tc, "test-set-3")
 				require.NoError(t, err)
@@ -397,7 +424,10 @@ func TestHooksSimulateRequest_ComposedRefusalKeepsLagOrigin(t *testing.T) {
 				if refuse {
 					require.GreaterOrEqual(t, lag, 280*time.Millisecond, "a refused re-anchor must not hide the 300ms stall")
 				} else {
-					require.Less(t, lag, 150*time.Millisecond, "an applied re-anchor resets the lag origin")
+					reanchorRPC := reanchorDone.Sub(reanchorStart)
+					require.GreaterOrEqual(t, lag, reanchorRPC, "an applied re-anchor must measure lag from the returned reanchor anchor")
+					require.LessOrEqual(t, lag, getHandlerAt().Sub(reanchorStart), "an applied re-anchor must not exceed elapsed time from reanchor start to app handler")
+					require.Less(t, lag-reanchorRPC, seenSince, "an applied re-anchor must reset the lag origin and drop the pre-reanchor stall")
 				}
 			}
 		})

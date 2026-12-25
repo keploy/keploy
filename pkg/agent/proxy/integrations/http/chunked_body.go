@@ -250,6 +250,7 @@ type headScanner struct {
 	leadingDone      bool // leading empty lines before a request have been skipped
 	scanFrom         int  // next byte index in msg not yet scanned for '\n'
 	startLineSeen    bool
+	bytesScanned     int // total bytes examined across advance calls
 }
 
 func newRequestHeadScanner() headScanner {
@@ -266,7 +267,9 @@ func newSingleSectionHeadScanner() headScanner {
 
 func (s *headScanner) advance(msg []byte, maxBytes int) (head []byte, bodyStart int, status int, ok bool, err error) {
 	if s.skipLeadingEmpty && !s.leadingDone {
-		s.pos += emptyLinesBefore(msg[s.pos:])
+		skipped := emptyLinesBefore(msg[s.pos:])
+		s.bytesScanned += skipped
+		s.pos += skipped
 		if s.pos < len(msg) {
 			// emptyLinesBefore strips all leading '\r' and '\n', so msg[s.pos]
 			// is guaranteed to be the first byte of the request line.
@@ -297,9 +300,10 @@ func (s *headScanner) advance(msg []byte, maxBytes int) (head []byte, bodyStart 
 		}
 
 		end := -1
-		i := bytes.IndexByte(msg[searchStart:], '\n')
+		scanAt := searchStart
+		i := bytes.IndexByte(msg[scanAt:], '\n')
 		for i >= 0 {
-			nl := searchStart + i
+			nl := scanAt + i
 			s.startLineSeen = true
 			rest := msg[nl+1:]
 			if len(rest) > 0 && rest[0] == '\n' {
@@ -314,11 +318,12 @@ func (s *headScanner) advance(msg []byte, maxBytes int) (head []byte, bodyStart 
 			if j < 0 {
 				break
 			}
-			searchStart = nl + 1
+			scanAt = nl + 1
 			i = j
 		}
 
 		if end < 0 {
+			s.bytesScanned += len(msg) - searchStart
 			s.scanFrom = len(msg)
 			// Bound total header bytes (including leading empty lines on requests
 			// and interim 1xx sections on responses).
@@ -328,6 +333,7 @@ func (s *headScanner) advance(msg []byte, maxBytes int) (head []byte, bodyStart 
 			return nil, 0, 0, false, nil
 		}
 
+		s.bytesScanned += end - searchStart
 		if maxBytes > 0 && end > maxBytes {
 			return nil, 0, 0, false, fmt.Errorf("%w (%d bytes; set KEPLOY_HTTP_MAX_HEADER_BYTES to raise)", pUtil.ErrHTTPHeaderTooLarge, maxBytes)
 		}
