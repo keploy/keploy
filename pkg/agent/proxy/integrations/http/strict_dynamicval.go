@@ -69,8 +69,11 @@ type dynamicMatchCandidate struct {
 	unclearInURL            bool
 	unclearInPath           bool
 	allTimeDiffs            bool
+	hasTimeDiff             bool
 	exactTZTimeDiffs        bool
+	allTimeDiffsExactTZ     bool
 	hasClockMismatch        bool
+	equalClockDateWrongDist bool
 	hasNonDateOrTimeDiff    bool
 	hasMarkedNoiseExcuse    bool
 	unclearField            string
@@ -2148,6 +2151,10 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 			}
 			cand.equalLeaves = nonDateEqualLeaves
+			if !cand.hasClockMismatch && requestHasClockDateOrTime(input) &&
+				hasEqualNearClockDateAtWrongDistance(input, m, opts.RecordedAt, now, baseOpts, inboundIdx) {
+				cand.equalClockDateWrongDist = true
+			}
 			if !cand.hasNonDateOrTimeDiff && integrations.InBackground(mockDb, m.Name) {
 				if _, hasDeclared := mockDb.(integrations.DeclaredSourcesOf); hasDeclared && integrations.DeclaresSources(mockDb) {
 					return false, nil
@@ -2196,7 +2203,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			if sourceELB != nil {
 				claimedELB = sourceELB
 			}
-			if cand.hasClockMismatch || (!cand.hasNonDateOrTimeDiff && cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
+			if cand.hasClockMismatch || cand.equalClockDateWrongDist || (cand.hasTimeDiff && !cand.allTimeDiffsExactTZ) {
 				return false, nil
 			}
 			if canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount) {
@@ -3668,6 +3675,8 @@ func isTimestampLikeString(s string) bool {
 	for _, layout := range []string{
 		time.RFC3339,
 		time.RFC3339Nano,
+		"2006-01-02T15:04:05",
+		"2006-01-02T15:04:05.999999999",
 		"2006-01-02 15:04:05",
 		"2006-01-02 15:04:05.999999999",
 		time.RFC1123,
@@ -3975,8 +3984,13 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 		clockOpts.FieldName = fieldPath
 	}
 	// For non-midnight RFC3339/ISO/SQL instants, require the offset from each
-	// clock to match within 2 minutes regardless of whether the clock shifted
-	// by hours or days, so now (0h) and an hour ago (-1h) never cross-match.
+	// clock to match within 2 minutes, or a rounded bucket step (60/30/15/10/5/1m),
+	// or a period start/end timestamp (00:00:00 / 23:59:59).
+	const maxNearClockDateDist = 31 * 24 * time.Hour
+	nearClockPair := func(rv, lv string) bool {
+		return isNearClockDateOrInstant(rv, opts.RecordedAt, now, maxNearClockDateDist) &&
+			isNearClockDateOrInstant(lv, opts.RecordedAt, now, maxNearClockDateDist)
+	}
 	if rt, ok1 := parseHTTPInstant(recVal); ok1 {
 		if lt, ok2 := parseHTTPInstant(liveVal); ok2 {
 			if !isHTTPMidnight(rt) || !isHTTPMidnight(lt) {
@@ -3987,9 +4001,18 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 				if delta <= 2*time.Minute {
 					return true, true
 				}
+				if sameB, exactUTC := sameBucketStepDistanceHTTP(recVal, liveVal, opts.RecordedAt, now); sameB {
+					return true, exactUTC
+				}
+				if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
+					return true, true
+				}
 				return false, false
 			}
-			if dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
+			if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
+				return true, true
+			}
+			if nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
 				return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
 			}
 			return false, false
@@ -4007,26 +4030,32 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 			if delta <= 2*time.Minute {
 				return true, true
 			}
+			if sameB, exactUTC := sameBucketStepDistanceHTTP(recVal, liveVal, opts.RecordedAt, now); sameB {
+				return true, exactUTC
+			}
 			return false, false
 		}
-		if dynamicval.SameClockDistance(rt.Format(time.RFC3339), lt.Format(time.RFC3339), clockOpts) {
+		if nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(rt.Format(time.RFC3339), lt.Format(time.RFC3339), clockOpts) {
 			return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
 		}
 		return false, false
 	}
 	if rPre, rISO, rSuf, ok1 := parseDelimitedEmbeddedDateKey(recVal); ok1 {
 		if lPre, lISO, lSuf, ok2 := parseDelimitedEmbeddedDateKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
-			if dynamicval.SameClockDistance(rISO, lISO, clockOpts) {
+			if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
+				return true, true
+			}
+			if nearClockPair(rISO, lISO) && dynamicval.SameClockDistance(rISO, lISO, clockOpts) {
 				return true, sameCalendarDayDistanceInExactZones(rISO, lISO, opts.RecordedAt, now)
 			}
 			return false, false
 		}
 	}
-	if dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
-		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now)
-	}
 	if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
 		return true, true
+	}
+	if nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
+		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now)
 	}
 	return false, false
 }
@@ -4083,6 +4112,8 @@ func parseHTTPInstant(s string) (time.Time, bool) {
 	for _, layout := range []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
 		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05",
 	} {
@@ -4695,7 +4726,9 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		unclearInURL:            st.unclearInURL,
 		unclearInPath:           st.unclearInPath,
 		allTimeDiffs:            st.hasTimeDiff && !st.hasNonTimeDiff,
+		hasTimeDiff:             st.hasTimeDiff,
 		exactTZTimeDiffs:        st.hasTimeDiff && !st.hasNonTimeDiff && !st.hasNonExactTZTimeDiff,
+		allTimeDiffsExactTZ:     st.hasTimeDiff && !st.hasNonExactTZTimeDiff,
 		hasClockMismatch:        st.hasClockMismatch,
 		hasNonDateOrTimeDiff:    st.hasNonDateOrTimeDiff,
 		hasMarkedNoiseExcuse:    st.hasMarkedNoiseExcuse,
