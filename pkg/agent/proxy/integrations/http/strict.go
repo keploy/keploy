@@ -611,6 +611,17 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				}
 			}
 		}
+		if n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() && !isDryMatch(ctx) && !isKnownElsewhere() {
+			if valFits, valErr := strictNoiseDetectValueFits(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks); valErr != nil {
+				return nil, nil, false, valErr
+			} else if len(valFits) > 0 {
+				served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, valFits, ownedBy(ctx), mockDb, n, statefulMocks)
+				if answered != nil {
+					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+				}
+				return served, nil, retry, err
+			}
+		}
 		// A miss: if strictFitsAndNear already found a route-matching nearest
 		// recording, reuse it instead of running strictDiff a second time over
 		// every route candidate; otherwise run strictClosest (which stops at
@@ -900,7 +911,8 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		// while keeping strict-proven MissExtraCall semantics intact.
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
-	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)
+	exactLearnedNoise := learnedNoiseForExactPick(ctx, picked, input, n)
+	served, claimed, err := h.claim(claimCtx, picked, mockDb, exactLearnedNoise, nil)
 	if err != nil {
 		if rollbackHeader != nil {
 			rollbackHeader()
@@ -2027,8 +2039,35 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 	if r != nil {
 		r.Differs = differs
 		r.FieldReasons = reasonsOf(diag.differs)
+		if hint := strictQueryMarkHint(diffs); hint != "" && !strings.Contains(r.NextSteps, "noise.req") {
+			r.NextSteps = strings.TrimSpace(r.NextSteps + " " + hint)
+		}
 	}
 	return r
+}
+
+func strictQueryMarkHint(diffs []models.MockFieldDiff) string {
+	if len(diffs) == 0 {
+		return ""
+	}
+	var qPaths []string
+	seen := make(map[string]struct{}, len(diffs))
+	for _, d := range diffs {
+		if d.Kind != models.DiffKindValueChanged {
+			return ""
+		}
+		if strings.HasPrefix(d.Path, "query.") {
+			if _, dup := seen[d.Path]; !dup {
+				seen[d.Path] = struct{}{}
+				qPaths = append(qPaths, d.Path)
+			}
+		}
+	}
+	if len(qPaths) == 0 {
+		return ""
+	}
+	sort.Strings(qPaths)
+	return "To mark dynamic query fields as noise on this recording, add them under noise.req in mocks.yaml (e.g. noise: {req: [" + strings.Join(qPaths, ", ") + "]})."
 }
 
 // patternMisses are, of fields, those keploy.yml's noise guards with

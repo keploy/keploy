@@ -3048,7 +3048,35 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	if dynIx != nil && !integrations.ExactServing(mockDb) {
 		genBefore, hasGenBefore = integrations.StagingGenerationOf(mockDb, models.HTTP)
 	}
-	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)
+	var claimNoise map[string][]string
+	if pickedCand, okCand := candByMock[picked]; okCand && pickedCand.hasMarkedNoiseExcuse && len(marks.callKindNoise) > 0 &&
+		n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() {
+		excused := make(map[string]struct{}, len(pickedCand.fields)*2)
+		for _, f := range pickedCand.fields {
+			excused[f] = struct{}{}
+			bare := strings.TrimPrefix(f, "body.")
+			excused[bare] = struct{}{}
+			excused["body."+bare] = struct{}{}
+		}
+		for k := range marks.callKindNoise {
+			bare := strings.TrimPrefix(k, "body.")
+			fullKey := "body." + bare
+			if _, used := excused[bare]; !used {
+				continue
+			}
+			if _, exists := picked.Spec.ReqBodyNoise[fullKey]; exists {
+				continue
+			}
+			if _, exists := picked.Spec.ReqBodyNoise[bare]; exists {
+				continue
+			}
+			if claimNoise == nil {
+				claimNoise = make(map[string][]string, len(marks.callKindNoise))
+			}
+			claimNoise[fullKey] = nil
+		}
+	}
+	served, claimed, err := h.claim(claimCtx, picked, mockDb, claimNoise, nil)
 	if err != nil {
 		if rollbackHeader != nil {
 			rollbackHeader()

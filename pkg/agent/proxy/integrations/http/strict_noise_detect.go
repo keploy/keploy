@@ -12,6 +12,7 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
@@ -694,4 +695,638 @@ func (h *HTTP) emitNoiseDetectNoticeOnce(mockDb integrations.MockMemDb, input *r
 	h.Logger.Info("http: learned dynamic request-body noise under --mock-noise-detection",
 		zap.String("route", route),
 		zap.Strings("fields", fields))
+}
+
+type strictValueNoiseCandidate struct {
+	cand        strictNoiseDetectCandidate
+	changedVals map[string]any // exactPath -> live scalar (string or json.Number)
+}
+
+// strictNoiseDetectValueFits runs ONLY when --mock-noise-detection is ON,
+// --mock-noise-strict is OFF, and strict matching (including dynamicval and
+// last-door) would otherwise refuse the call. It serves and persists
+// ReqBodyNoise for JSON/form body value-only differences when:
+//   - method, path, query, destination, WHO/auth and request-meaning headers,
+//     and clocks match strictly;
+//   - structure, keys, array lengths, and scalar types match strictly (never
+//     boolean flips, never JWT/identity/WHO body fields, never regex-guarded
+//     or clock-barred paths);
+//   - no differing field's live value equals a known recorded value at that
+//     field in another recording on the same route (no cross-recording mix-up);
+//   - cardinality holds: either exactly one recording it can mean, or several
+//     unused recordings that all belong to the open test and differ in the
+//     exact same field set (served in recorded order).
+func strictNoiseDetectValueFits(
+	ctx context.Context,
+	input *req,
+	live destination,
+	pool []*models.Mock,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	statefulMocks bool,
+) ([]strictNoiseDetectCandidate, error) {
+	if input == nil || input.url == nil || len(input.body) == 0 || len(input.body) > maxNoiseDetectBodyBytes {
+		return nil, nil
+	}
+	if n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled() || n.noiseEngine.StrictEnabled() {
+		return nil, nil
+	}
+
+	sieve := newStrictSieve(input, n)
+	baseOpts := integrations.DynamicValOptions(mockDb, time.Time{})
+	hasEnv := envrewrite.Active(ctx)
+	cs, hasCursor := mockDb.(integrations.MockCursor)
+	seen := make(map[*models.Mock]struct{}, len(pool))
+	var rawCands []strictValueNoiseCandidate
+
+	for _, m := range pool {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
+			continue
+		}
+		if _, dup := seen[m]; dup {
+			continue
+		}
+		seen[m] = struct{}{}
+		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
+			if cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) > 0 {
+				continue
+			}
+		}
+		cand := sieve.mayBe(m)
+		if !cand && hasEnv {
+			cand = string(m.Spec.HTTPReq.Method) == sieve.method
+		}
+		if !cand {
+			continue
+		}
+		detected, changedVals, ok := strictNoiseDetectValueMatchesMock(ctx, input, live, m, n, baseOpts)
+		if !ok || len(detected) == 0 || len(changedVals) == 0 {
+			continue
+		}
+		rawCands = append(rawCands, strictValueNoiseCandidate{
+			cand:        strictNoiseDetectCandidate{mock: m, detected: detected},
+			changedVals: changedVals,
+		})
+	}
+	if len(rawCands) == 0 {
+		return nil, nil
+	}
+
+	// Filter out any candidate where a differing field's live value is already
+	// a known recorded value at that field in another recording on the same
+	// route (swapamt / cross-recording mix-up guard).
+	routeOthers := collectSameRouteRecordedHTTPMocks(ctx, input, pool, mockDb, n)
+	filtered := make([]strictNoiseDetectCandidate, 0, len(rawCands))
+	for _, rc := range rawCands {
+		if hasKnownRecordedValueAtField(rc.cand.mock, rc.changedVals, routeOthers) {
+			continue
+		}
+		filtered = append(filtered, rc.cand)
+	}
+	if len(filtered) == 0 {
+		return nil, nil
+	}
+
+	// Narrow to open-test recordings first when any exist.
+	eligible := filtered
+	if own != nil {
+		var owned []strictNoiseDetectCandidate
+		for _, c := range eligible {
+			if own(c.mock) {
+				owned = append(owned, c)
+			}
+		}
+		if len(owned) > 0 {
+			eligible = owned
+		}
+	}
+	// Prefer same-destination candidates when any exist.
+	var sameDest []strictNoiseDetectCandidate
+	for _, c := range eligible {
+		if sameDestination(live, recordedDestination(c.mock)) {
+			sameDest = append(sameDest, c)
+		}
+	}
+	if len(sameDest) > 0 {
+		eligible = sameDest
+	}
+	// Narrow to fewest differing fields.
+	minDiffs := len(eligible[0].detected)
+	for _, c := range eligible[1:] {
+		if len(c.detected) < minDiffs {
+			minDiffs = len(c.detected)
+		}
+	}
+	var best []strictNoiseDetectCandidate
+	for _, c := range eligible {
+		if len(c.detected) == minDiffs {
+			best = append(best, c)
+		}
+	}
+	if len(best) == 1 {
+		return best, nil
+	}
+	// Multiple candidates: allowed ONLY when all belong to the open test, are
+	// unused (filtered above), and differ in the exact same set of fields.
+	if own == nil {
+		return nil, nil
+	}
+	ref := best[0].detected
+	for _, c := range best {
+		if !own(c.mock) || !sameDetectedFieldKeys(ref, c.detected) {
+			return nil, nil
+		}
+	}
+	return best, nil
+}
+
+func sameDetectedFieldKeys(a, b map[string][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func strictNoiseDetectValueMatchesMock(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, baseOpts dynamicval.Options) (map[string][]string, map[string]any, bool) {
+	r := m.Spec.HTTPReq
+	if r == nil {
+		return nil, nil, false
+	}
+	if len(strictHeadDiff(ctx, input, live, m, n)) > 0 {
+		return nil, nil, false
+	}
+	k := newStrictKnown(m, n, nil)
+	k.envCtx = ctx
+	if len(k.clockDiffs(ctx, input, m)) > 0 {
+		return nil, nil, false
+	}
+	recBody := recordedBody(r)
+	if len(recBody) == 0 || len(recBody) > maxNoiseDetectBodyBytes {
+		return nil, nil, false
+	}
+	detected, comparable := n.noiseEngine.Detect(m, input.body, n.userBodyNoiseRaw)
+	if !comparable || len(detected) == 0 {
+		return nil, nil, false
+	}
+	clockLegacy := make(map[string]struct{}, len(k.clocks))
+	for cp := range k.clocks {
+		clockLegacy[cp] = struct{}{}
+		clockLegacy[collapseClockArrayIndices(cp)] = struct{}{}
+	}
+	for kPath := range mocknoise.StripBodyPrefix(detected) {
+		if pats, ok := n.body.Patterns(kPath); ok && len(pats) > 0 {
+			return nil, nil, false
+		}
+		if k.noiseBarred("body." + kPath) {
+			return nil, nil, false
+		}
+		if _, isClock := clockLegacy["body."+kPath]; isClock {
+			delete(detected, "body."+kPath)
+			delete(detected, kPath)
+		}
+	}
+	if len(detected) == 0 {
+		return nil, nil, false
+	}
+
+	known := n.noiseEngine.KnownNoise(m, n.userBodyNoiseRaw)
+	var valIsNoise func(string) bool
+	if nc := util.NewNoiseChecker(m.Noise); nc != nil {
+		valIsNoise = nc.IsNoisy
+	}
+	changedVals := make(map[string]any, len(detected))
+	switch {
+	case pkg.IsJSON(recBody) && pkg.IsJSON(input.body):
+		if !verifyJSONValueOnly(recBody, input.body, known, detected, k, valIsNoise, baseOpts, changedVals) {
+			return nil, nil, false
+		}
+	case isFormURLEncoded(r.Header):
+		if !verifyFormValueOnly(string(recBody), string(input.body), known, detected, k, valIsNoise, baseOpts, changedVals) {
+			return nil, nil, false
+		}
+	default:
+		return nil, nil, false
+	}
+	if len(changedVals) == 0 {
+		return nil, nil, false
+	}
+
+	// Re-verify with strictKnown by attaching detected paths ONLY to a shallow
+	// copy's Spec.ReqBodyNoise so user regex patterns, clocks, and redactions
+	// remain authoritative.
+	mMerged := *m
+	mMerged.Spec.ReqBodyNoise = mergeReqBodyNoise(m.Spec.ReqBodyNoise, detected)
+	nVerify := n
+	nVerify.unmaskMarks = false
+	kMerged := newStrictKnown(&mMerged, nVerify, nil)
+	kMerged.envCtx = ctx
+	if len(kMerged.bodyDiffs(r, input)) > 0 {
+		return nil, nil, false
+	}
+	return detected, changedVals, true
+}
+
+func isNoiseLearnBlockedKey(path string) bool {
+	leaf := path
+	if idx := strings.LastIndexByte(leaf, '.'); idx >= 0 {
+		leaf = leaf[idx+1:]
+	}
+	if idx := strings.IndexByte(leaf, '['); idx >= 0 {
+		leaf = leaf[:idx]
+	}
+	leaf = strings.ToLower(strings.TrimSpace(leaf))
+	if leaf == "" {
+		return false
+	}
+	if mismatch.IsSensitiveKey(leaf) {
+		return true
+	}
+	switch leaf {
+	case "user", "userid", "user_id", "username", "user_name",
+		"account", "accountid", "account_id",
+		"tenant", "tenantid", "tenant_id",
+		"org", "orgid", "org_id", "organization", "organization_id",
+		"owner", "owner_id", "email", "e_mail",
+		"role", "roles", "scope", "scopes", "permission", "permissions",
+		"principal", "subject", "sub", "actor", "caller", "identity", "login",
+		"member_id", "assertion", "client", "clientid", "client_id":
+		return true
+	}
+	return false
+}
+
+func looksLikeJWTString(s string) bool {
+	if len(s) < 20 || !strings.HasPrefix(s, "eyJ") {
+		return false
+	}
+	return strings.Count(s, ".") == 2
+}
+
+func verifyJSONValueOnly(recBody, liveBody []byte, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, baseOpts dynamicval.Options, changedVals map[string]any) bool {
+	recVal, ok := decodeJSONDoc(recBody)
+	if !ok {
+		return false
+	}
+	liveVal, ok := decodeJSONDoc(liveBody)
+	if !ok {
+		return false
+	}
+	return walkJSONValueOnly("", "", recVal, liveVal, known, detected, k, valIsNoise, baseOpts, 0, changedVals)
+}
+
+func walkJSONValueOnly(exactPath, legacyPath string, rec, live any, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, baseOpts dynamicval.Options, depth int, changedVals map[string]any) bool {
+	if depth > maxNoiseDetectDepth {
+		return false
+	}
+	if isPathKnownNoise(exactPath, legacyPath, rec, live, known, k) {
+		return true
+	}
+	switch rv := rec.(type) {
+	case map[string]any:
+		lv, ok := live.(map[string]any)
+		if !ok || len(rv) != len(lv) {
+			return false
+		}
+		for key, rChild := range rv {
+			lChild, exists := lv[key]
+			if !exists {
+				return false
+			}
+			childExact := key
+			if exactPath != "" {
+				childExact = exactPath + "." + key
+			}
+			childLegacy := key
+			if legacyPath != "" {
+				childLegacy = legacyPath + "." + key
+			}
+			if !walkJSONValueOnly(childExact, childLegacy, rChild, lChild, known, detected, k, valIsNoise, baseOpts, depth+1, changedVals) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		lv, ok := live.([]any)
+		if !ok || len(rv) != len(lv) {
+			return false
+		}
+		for i := range rv {
+			elemExact := exactPath + "[" + strconv.Itoa(i) + "]"
+			elemLegacy := legacyPath + "[]"
+			if !walkJSONValueOnly(elemExact, elemLegacy, rv[i], lv[i], known, detected, k, valIsNoise, baseOpts, depth+1, changedVals) {
+				return false
+			}
+		}
+		return true
+	case string:
+		lv, ok := live.(string)
+		if !ok {
+			return false
+		}
+		if rv == lv {
+			return true
+		}
+		if valIsNoise != nil && valIsNoise(rv) {
+			return true
+		}
+		if !isPathDetected(legacyPath, detected) || isNoiseLearnBlockedKey(exactPath) {
+			return false
+		}
+		if looksLikeJWTString(rv) || looksLikeJWTString(lv) {
+			return false
+		}
+		if baseOpts.IsKnownValue != nil && (baseOpts.IsKnownValue(rv) || baseOpts.IsKnownValue(lv)) {
+			return false
+		}
+		changedVals[exactPath] = lv
+		return true
+	case json.Number:
+		lv, ok := live.(json.Number)
+		if !ok {
+			return false
+		}
+		if rv.String() == lv.String() || sameScalar(rv, lv) {
+			return true
+		}
+		if valIsNoise != nil && valIsNoise(rv.String()) {
+			return true
+		}
+		if !isPathDetected(legacyPath, detected) || isNoiseLearnBlockedKey(exactPath) {
+			return false
+		}
+		if baseOpts.IsKnownValue != nil && (baseOpts.IsKnownValue(rv.String()) || baseOpts.IsKnownValue(lv.String())) {
+			return false
+		}
+		changedVals[exactPath] = lv
+		return true
+	case bool:
+		lv, ok := live.(bool)
+		return ok && rv == lv
+	case nil:
+		return live == nil
+	default:
+		return false
+	}
+}
+
+func verifyFormValueOnly(recRaw, liveRaw string, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, baseOpts dynamicval.Options, changedVals map[string]any) bool {
+	recQ, err := url.ParseQuery(recRaw)
+	if err != nil {
+		return false
+	}
+	liveQ, err := url.ParseQuery(liveRaw)
+	if err != nil {
+		return false
+	}
+	if len(recQ) != len(liveQ) {
+		return false
+	}
+	for key, rVals := range recQ {
+		lVals, ok := liveQ[key]
+		if !ok || len(rVals) != len(lVals) {
+			return false
+		}
+		for i := range rVals {
+			if rVals[i] == lVals[i] {
+				continue
+			}
+			if isPathKnownNoise(key, key, rVals[i], lVals[i], known, k) {
+				continue
+			}
+			if valIsNoise != nil && valIsNoise(rVals[i]) {
+				continue
+			}
+			if !isPathDetected(key, detected) || isNoiseLearnBlockedKey(key) {
+				return false
+			}
+			if looksLikeJWTString(rVals[i]) || looksLikeJWTString(lVals[i]) {
+				return false
+			}
+			if baseOpts.IsKnownValue != nil && (baseOpts.IsKnownValue(rVals[i]) || baseOpts.IsKnownValue(lVals[i])) {
+				return false
+			}
+			changedVals[key] = lVals[i]
+		}
+	}
+	return len(changedVals) > 0
+}
+
+func collectSameRouteRecordedHTTPMocks(ctx context.Context, input *req, pool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise) []*models.Mock {
+	if input == nil || input.url == nil {
+		return nil
+	}
+	maskedLivePath := maskedExactPath(input.url.Path, n.url)
+	seen := make(map[string]struct{}, len(pool))
+	var out []*models.Mock
+	add := func(m *models.Mock) {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+			return
+		}
+		if string(m.Spec.HTTPReq.Method) != input.method {
+			return
+		}
+		mp, _ := recordedStrictURL(m)
+		if maskedExactPath(mp, n.url) != maskedLivePath {
+			return
+		}
+		key := m.Name
+		if key != "" {
+			if _, dup := seen[key]; dup {
+				return
+			}
+			seen[key] = struct{}{}
+		}
+		out = append(out, m)
+	}
+	for _, m := range pool {
+		add(m)
+	}
+	if mockDb != nil {
+		visit := func(name string, load func() (*models.Mock, error)) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			if name != "" {
+				if _, dup := seen[name]; dup {
+					return true
+				}
+			}
+			m, err := load()
+			if err == nil && m != nil {
+				add(m)
+			}
+			return true
+		}
+		if whole, err := integrations.RangeAllRecordedSet(mockDb, visit); err == nil && whole {
+			return out
+		}
+		_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
+	}
+	return out
+}
+
+func hasKnownRecordedValueAtField(self *models.Mock, changedVals map[string]any, routeOthers []*models.Mock) bool {
+	if len(changedVals) == 0 || len(routeOthers) == 0 {
+		return false
+	}
+	for _, other := range routeOthers {
+		if other == nil || other == self || (self != nil && self.Name != "" && other.Name == self.Name) || other.Spec.HTTPReq == nil {
+			continue
+		}
+		body := recordedBody(other.Spec.HTTPReq)
+		if len(body) == 0 || len(body) > maxNoiseDetectBodyBytes {
+			continue
+		}
+		if pkg.IsJSON(body) {
+			doc, ok := decodeJSONDoc(body)
+			if !ok {
+				continue
+			}
+			for path, liveVal := range changedVals {
+				if recVal, found := lookupJSONExactPath(doc, path); found && sameJSONOrStringScalar(recVal, liveVal) {
+					return true
+				}
+			}
+		} else if isFormURLEncoded(other.Spec.HTTPReq.Header) {
+			q, err := url.ParseQuery(string(body))
+			if err != nil {
+				continue
+			}
+			for path, liveVal := range changedVals {
+				lvStr, ok := liveVal.(string)
+				if !ok {
+					continue
+				}
+				for _, rv := range q[path] {
+					if rv == lvStr {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sameJSONOrStringScalar(recVal, liveVal any) bool {
+	switch lv := liveVal.(type) {
+	case string:
+		rv, ok := recVal.(string)
+		return ok && rv == lv
+	case json.Number:
+		rv, ok := recVal.(json.Number)
+		return ok && (rv.String() == lv.String() || sameScalar(rv, lv))
+	default:
+		return false
+	}
+}
+
+func lookupJSONExactPath(doc any, exactPath string) (any, bool) {
+	cur := doc
+	i := 0
+	for i < len(exactPath) {
+		switch exactPath[i] {
+		case '.':
+			i++
+		case '[':
+			end := strings.IndexByte(exactPath[i+1:], ']')
+			if end <= 0 {
+				return nil, false
+			}
+			idx, err := strconv.Atoi(exactPath[i+1 : i+1+end])
+			if err != nil || idx < 0 {
+				return nil, false
+			}
+			arr, ok := cur.([]any)
+			if !ok || idx >= len(arr) {
+				return nil, false
+			}
+			cur = arr[idx]
+			i += end + 2
+		default:
+			j := i
+			for j < len(exactPath) && exactPath[j] != '.' && exactPath[j] != '[' {
+				j++
+			}
+			key := exactPath[i:j]
+			obj, ok := cur.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			next, exists := obj[key]
+			if !exists {
+				return nil, false
+			}
+			cur = next
+			i = j
+		}
+	}
+	return cur, true
+}
+
+// learnedNoiseForExactPick returns any body field paths that were already
+// learned into n.noiseEngine's in-memory route cache by an earlier call in the
+// same replay, were actually relied upon to excuse a body difference on picked
+// in Exact Door, and are not yet persisted on picked.Spec.ReqBodyNoise.
+// Identical requests (no body diff without n.noiseEngine) return nil so calls
+// that did not drift never receive spurious marks.
+func learnedNoiseForExactPick(ctx context.Context, picked *models.Mock, input *req, n strictNoise) map[string][]string {
+	if picked == nil || picked.Spec.HTTPReq == nil || input == nil || len(input.body) == 0 {
+		return nil
+	}
+	if n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled() || n.noiseEngine.StrictEnabled() {
+		return nil
+	}
+	nNoEngine := n
+	nNoEngine.noiseEngine = nil
+	kNoEngine := newStrictKnown(picked, nNoEngine, nil)
+	kNoEngine.envCtx = ctx
+	diffs := kNoEngine.bodyDiffs(picked.Spec.HTTPReq, input)
+	if len(diffs) == 0 {
+		return nil
+	}
+	if n.absentNames != nil || !n.effectiveAbsentBucket(ctx).Empty() {
+		if exc := excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(picked), n.absentNameOK(), n.effectiveAbsentBucket(ctx)); len(exc) > 0 {
+			return nil
+		}
+	}
+	known := n.noiseEngine.KnownNoise(picked, n.userBodyNoiseRaw)
+	if len(known) == 0 {
+		return nil
+	}
+	var out map[string][]string
+	for _, d := range diffs {
+		p := d.diff.Path
+		if !strings.HasPrefix(p, "body.") {
+			continue
+		}
+		bare := strings.TrimPrefix(p, "body.")
+		legacy := collapseClockArrayIndices(bare)
+		if _, inKnown := known[legacy]; !inKnown {
+			if _, inKnownBare := known[bare]; !inKnownBare {
+				continue
+			}
+		}
+		fullKey := "body." + legacy
+		if _, exists := picked.Spec.ReqBodyNoise[fullKey]; exists {
+			continue
+		}
+		if _, exists := picked.Spec.ReqBodyNoise[legacy]; exists {
+			continue
+		}
+		if out == nil {
+			out = make(map[string][]string, len(diffs))
+		}
+		out[fullKey] = nil
+	}
+	return out
 }

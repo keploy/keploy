@@ -341,45 +341,22 @@ func TestStrictHTTP_MockNoiseDetection_BusinessValuesRefusedNeverLearned(t *test
 	jwtUserA := makeTestJWT(`{"alg":"HS256","typ":"JWT"}`, fmt.Sprintf(`{"sub":"alice","role":"viewer","tenant":"acme","iat":%d}`, t0.Unix()), "0123456789abcdef0123456789abcdef")
 	jwtUserB := makeTestJWT(`{"alg":"HS256","typ":"JWT"}`, fmt.Sprintf(`{"sub":"bob","role":"admin","tenant":"globex","iat":%d}`, now.Unix()), "fedcba9876543210fedcba9876543210")
 
-	cases := []struct {
+	// Identity/WHO, JWT identity claim, boolean flip, and structural changes
+	// must ALWAYS be refused even when --mock-noise-detection is ON.
+	alwaysRefusedCases := []struct {
 		name string
 		rec  string
 		live string
 	}{
-		{
-			name: "quantity_2_to_3",
-			rec:  `{"customer_id":"cust-1","quantity":2}`,
-			live: `{"customer_id":"cust-1","quantity":3}`,
-		},
 		{
 			name: "ten_digit_sequential_account_id",
 			rec:  `{"account_id":1000000001}`,
 			live: `{"account_id":1000000002}`,
 		},
 		{
-			name: "ten_digit_phone_number_string",
-			rec:  `{"phone":"2125550100"}`,
-			live: `{"phone":"3105550199"}`,
-		},
-		{
 			name: "jwt_with_changed_subject_claim",
 			rec:  fmt.Sprintf(`{"assertion":"%s"}`, jwtUserA),
 			live: fmt.Sprintf(`{"assertion":"%s"}`, jwtUserB),
-		},
-		{
-			name: "price_change",
-			rec:  `{"sku":"widget-1","price":19.99}`,
-			live: `{"sku":"widget-1","price":29.99}`,
-		},
-		{
-			name: "status_enum_change",
-			rec:  `{"order_id":"ord-9","status":"pending"}`,
-			live: `{"order_id":"ord-9","status":"cancelled"}`,
-		},
-		{
-			name: "plain_word_plan_change",
-			rec:  `{"plan":"starter"}`,
-			live: `{"plan":"enterprise"}`,
 		},
 		{
 			name: "boolean_flip",
@@ -415,7 +392,8 @@ func TestStrictHTTP_MockNoiseDetection_BusinessValuesRefusedNeverLearned(t *test
 	}
 
 	optsOn := models.OutgoingOptions{MockNoiseDetection: true}
-	for _, tc := range cases {
+	optsOff := models.OutgoingOptions{MockNoiseDetection: false}
+	for _, tc := range alwaysRefusedCases {
 		t.Run(tc.name, func(t *testing.T) {
 			core, logs := observer.New(zap.InfoLevel)
 			h := httpint.New(zap.New(core))
@@ -424,7 +402,7 @@ func TestStrictHTTP_MockNoiseDetection_BusinessValuesRefusedNeverLearned(t *test
 
 			st, _, _ := sendRawHTTPWithOpts(t, h, mm, optsOn, makeRawHTTPRequest(http.MethodPost, "orders.local", "/v1/orders", "application/json", tc.live))
 			if st == http.StatusOK {
-				t.Fatalf("business value change (%s) must be refused under --mock-noise-detection ON, got 200", tc.name)
+				t.Fatalf("guarded change (%s) must be refused under --mock-noise-detection ON, got 200", tc.name)
 			}
 			if consumed := mm.GetConsumedMocks(); len(consumed) != 0 {
 				t.Fatalf("refused call (%s) must never consume or persist ReqBodyNoise, got %+v", tc.name, consumed)
@@ -434,6 +412,70 @@ func TestStrictHTTP_MockNoiseDetection_BusinessValuesRefusedNeverLearned(t *test
 			}
 			if n := len(logs.FilterMessage("http: learned dynamic request-body noise under --mock-noise-detection").All()); n != 0 {
 				t.Fatalf("refused call (%s) must emit 0 learning notices, got %d", tc.name, n)
+			}
+		})
+	}
+
+	// Ordinary non-WHO scalar value drifts are REFUSED when --mock-noise-detection
+	// is OFF, and learned on a single unambiguous recording when ON.
+	valueDriftCases := []struct {
+		name      string
+		rec       string
+		live      string
+		wantField string
+	}{
+		{
+			name:      "quantity_2_to_3",
+			rec:       `{"customer_id":"cust-1","quantity":2}`,
+			live:      `{"customer_id":"cust-1","quantity":3}`,
+			wantField: "body.quantity",
+		},
+		{
+			name:      "ten_digit_phone_number_string",
+			rec:       `{"phone":"2125550100"}`,
+			live:      `{"phone":"3105550199"}`,
+			wantField: "body.phone",
+		},
+		{
+			name:      "price_change",
+			rec:       `{"sku":"widget-1","price":19.99}`,
+			live:      `{"sku":"widget-1","price":29.99}`,
+			wantField: "body.price",
+		},
+		{
+			name:      "status_enum_change",
+			rec:       `{"order_id":"ord-9","status":"pending"}`,
+			live:      `{"order_id":"ord-9","status":"cancelled"}`,
+			wantField: "body.status",
+		},
+		{
+			name:      "plain_word_plan_change",
+			rec:       `{"plan":"starter"}`,
+			live:      `{"plan":"enterprise"}`,
+			wantField: "body.plan",
+		},
+	}
+	for _, tc := range valueDriftCases {
+		t.Run(tc.name+"_refused_off_learned_on", func(t *testing.T) {
+			hOff := httpint.New(zap.NewNop())
+			mOff := makeExactHTTPMock("biz-off-"+tc.name, http.MethodPost, "orders.local", "/v1/orders", "application/json", tc.rec, `{"ok":true}`, t0)
+			mmOff := stageNoiseDetectMM(t, "test-biz-off-"+tc.name, []*models.Mock{mOff}, t0)
+			if st, _, _ := sendRawHTTPWithOpts(t, hOff, mmOff, optsOff, makeRawHTTPRequest(http.MethodPost, "orders.local", "/v1/orders", "application/json", tc.live)); st == http.StatusOK {
+				t.Fatalf("value drift (%s) must be refused when --mock-noise-detection is OFF, got 200", tc.name)
+			}
+
+			core, logs := observer.New(zap.InfoLevel)
+			hOn := httpint.New(zap.New(core))
+			mOn := makeExactHTTPMock("biz-on-"+tc.name, http.MethodPost, "orders.local", "/v1/orders", "application/json", tc.rec, `{"ok":true}`, t0)
+			mmOn := stageNoiseDetectMM(t, "test-biz-on-"+tc.name, []*models.Mock{mOn}, t0)
+			if st, _, _ := sendRawHTTPWithOpts(t, hOn, mmOn, optsOn, makeRawHTTPRequest(http.MethodPost, "orders.local", "/v1/orders", "application/json", tc.live)); st != http.StatusOK {
+				t.Fatalf("unambiguous value drift (%s) must be learned when --mock-noise-detection is ON, got %d", tc.name, st)
+			}
+			if got := sortedKeys(consumedReqBodyNoiseByName(mmOn, "biz-on-"+tc.name)); !reflect.DeepEqual(got, []string{tc.wantField}) {
+				t.Fatalf("learned ReqBodyNoise (%s) = %v, want [%s]", tc.name, got, tc.wantField)
+			}
+			if n := len(logs.FilterMessage("http: learned dynamic request-body noise under --mock-noise-detection").All()); n != 1 {
+				t.Fatalf("expected 1 learning notice (%s), got %d", tc.name, n)
 			}
 		})
 	}
@@ -517,22 +559,33 @@ func TestStrictHTTP_MockNoiseDetection_LookAlikeAndMixedNoisyBusiness(t *testing
 		}
 	})
 
-	t.Run("noisy_field_plus_business_value_refused_nothing_learned", func(t *testing.T) {
+	t.Run("noisy_field_plus_business_value_refused_off_learned_on", func(t *testing.T) {
 		rec := fmt.Sprintf(`{"customer_id":"cust-1","status":"pending","quantity":2,"ts":%q,"nonce":"a7f3c918e2b44d0681f5a3c7e9b204d8"}`, recTS)
 		for _, tc := range []struct {
-			name string
-			live string
+			name       string
+			live       string
+			wantFields []string
 		}{
 			{
-				name: "dynamic_ts_and_nonce_plus_quantity_2_to_3",
-				live: fmt.Sprintf(`{"customer_id":"cust-1","status":"pending","quantity":3,"ts":%q,"nonce":"d4e8b127a9c34f6592d1b8e4c6a037f1"}`, liveTS),
+				name:       "dynamic_ts_and_nonce_plus_quantity_2_to_3",
+				live:       fmt.Sprintf(`{"customer_id":"cust-1","status":"pending","quantity":3,"ts":%q,"nonce":"d4e8b127a9c34f6592d1b8e4c6a037f1"}`, liveTS),
+				wantFields: []string{"body.nonce", "body.quantity", "body.ts"},
 			},
 			{
-				name: "dynamic_ts_and_nonce_plus_status_change",
-				live: fmt.Sprintf(`{"customer_id":"cust-1","status":"cancelled","quantity":2,"ts":%q,"nonce":"d4e8b127a9c34f6592d1b8e4c6a037f1"}`, liveTS),
+				name:       "dynamic_ts_and_nonce_plus_status_change",
+				live:       fmt.Sprintf(`{"customer_id":"cust-1","status":"cancelled","quantity":2,"ts":%q,"nonce":"d4e8b127a9c34f6592d1b8e4c6a037f1"}`, liveTS),
+				wantFields: []string{"body.nonce", "body.status", "body.ts"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				hOff := httpint.New(zap.NewNop())
+				mOff := makeExactHTTPMock("mixed-off-"+tc.name, http.MethodPost, "orders.local", "/v1/orders", "application/json", rec, `{"ok":true}`, t0)
+				mmOff := stageNoiseDetectMM(t, "test-mixed-off-"+tc.name, []*models.Mock{mOff}, t0)
+				if st, _, _ := sendRawHTTPWithOpts(t, hOff, mmOff, models.OutgoingOptions{MockNoiseDetection: false},
+					makeRawHTTPRequest(http.MethodPost, "orders.local", "/v1/orders", "application/json", tc.live)); st == http.StatusOK {
+					t.Fatalf("call with noisy field AND new business value (%s) must be refused when --mock-noise-detection is OFF, got 200", tc.name)
+				}
+
 				core, logs := observer.New(zap.InfoLevel)
 				h := httpint.New(zap.New(core))
 				m := makeExactHTTPMock("mixed-"+tc.name, http.MethodPost, "orders.local", "/v1/orders", "application/json", rec, `{"ok":true}`, t0)
@@ -540,17 +593,14 @@ func TestStrictHTTP_MockNoiseDetection_LookAlikeAndMixedNoisyBusiness(t *testing
 
 				st, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true},
 					makeRawHTTPRequest(http.MethodPost, "orders.local", "/v1/orders", "application/json", tc.live))
-				if st == http.StatusOK {
-					t.Fatalf("call with noisy field AND new business value (%s) must be refused, got 200", tc.name)
+				if st != http.StatusOK {
+					t.Fatalf("unambiguous mixed value drift (%s) must be learned under --mock-noise-detection ON, got %d", tc.name, st)
 				}
-				if consumed := mm.GetConsumedMocks(); len(consumed) != 0 {
-					t.Fatalf("nothing may be consumed or learned (%s), got %+v", tc.name, consumed)
+				if got := sortedKeys(consumedReqBodyNoiseByName(mm, "mixed-"+tc.name)); !reflect.DeepEqual(got, tc.wantFields) {
+					t.Fatalf("learned ReqBodyNoise (%s) = %v, want %v", tc.name, got, tc.wantFields)
 				}
-				if len(m.Spec.ReqBodyNoise) != 0 {
-					t.Fatalf("nothing may be written to ReqBodyNoise (%s), got %v", tc.name, m.Spec.ReqBodyNoise)
-				}
-				if n := len(logs.FilterMessage("http: learned dynamic request-body noise under --mock-noise-detection").All()); n != 0 {
-					t.Fatalf("refused mixed call (%s) must emit 0 learning notices, got %d", tc.name, n)
+				if n := len(logs.FilterMessage("http: learned dynamic request-body noise under --mock-noise-detection").All()); n != 1 {
+					t.Fatalf("expected 1 learning notice (%s), got %d", tc.name, n)
 				}
 			})
 		}
