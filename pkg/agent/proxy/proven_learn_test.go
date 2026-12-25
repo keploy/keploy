@@ -639,8 +639,10 @@ func TestALearnStepATraceIdNextToAFreshSpanIsRefused(t *testing.T) {
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
 	T1, T2 := "4bf92f3577b34da6a3ce929d0e0e4736", "0af7651916cd43dd8448eb211c80319c"
-	a := r3Mock("mock-a", now.Add(100*time.Millisecond), "POST", "/users/7", `{"trace":"`+T1+`:00f067aa0ba902b7:a1b2c3d4e5f60718:1"}`, `{"id":7}`)
-	b := r3Mock("mock-b", now.Add(200*time.Millisecond), "POST", "/orders/7", `{"trace":"`+T1+`:11f067aa0ba902b8:a1b2c3d4e5f60718:1"}`, `{"orders":[]}`)
+	a := r3Mock("mock-a", now.Add(100*time.Millisecond), "GET", "/users/7", "", `{"id":7}`)
+	b := r3Mock("mock-b", now.Add(200*time.Millisecond), "GET", "/orders/7", "", `{"orders":[]}`)
+	a.Spec.HTTPReq.Header["Uber-Trace-Id"] = T1 + ":00f067aa0ba902b7:a1b2c3d4e5f60718:1"
+	b.Spec.HTTPReq.Header["Uber-Trace-Id"] = T1 + ":11f067aa0ba902b8:a1b2c3d4e5f60718:1"
 	for _, m := range []*models.Mock{a, b} {
 		m.DeriveLifetime()
 	}
@@ -652,14 +654,12 @@ func TestALearnStepATraceIdNextToAFreshSpanIsRefused(t *testing.T) {
 	mm.SetServedObserver(p.learnTracker.ServedMock)
 	p.ContinueTestErrorCapture()
 	opts := models.OutgoingOptions{Learn: true}
-	bodyA := `{"trace":"` + T2 + `:b7ad6b7169203331:0102030405060708:1"}`
-	if code, got := r3Send(t, p, mm, opts, "POST /users/7 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(bodyA))+"\r\n\r\n"+bodyA); code != http.StatusOK {
+	if code, got := r3Send(t, p, mm, opts, "GET /users/7 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\nUber-Trace-Id: "+T2+":b7ad6b7169203331:0102030405060708:1\r\n\r\n"); code != http.StatusOK {
 		t.Fatalf("precondition: %d %s", code, got)
 	}
-	bodyB := `{"trace":"` + T2 + `:c7ad6b7169203332:0102030405060708:1"}`
-	code, got := r3Send(t, p, mm, opts, "POST /orders/7 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(bodyB))+"\r\n\r\n"+bodyB)
+	code, got := r3Send(t, p, mm, opts, "GET /orders/7 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\nUber-Trace-Id: "+T2+":c7ad6b7169203332:0102030405060708:1\r\n\r\n")
 	st := r3States(mm) // GetConsumedMocks drains: read once
-	if _, noise := st["mock-b"].ReqBodyNoise["body.trace"]; noise || code == http.StatusOK {
+	if _, noise := st["mock-b"].ReqBodyNoise["header.uber-trace-id"]; noise || code == http.StatusOK {
 		t.Fatalf("the trace id that flowed from mock-a was learned on mock-b (answered %d %s): mock-b noise %v", code, got, st["mock-b"].ReqBodyNoise)
 	}
 }
@@ -1176,13 +1176,14 @@ func TestALearnStepRefusesAPickFromTheTestCasesRequest(t *testing.T) {
 			}
 		})
 	}
-	// With exact matching on by default, the request is handed even when the switch is 0.
+	// With default exact matching active, the test request is handed even when
+	// KEPLOY_PROVEN=0.
 	t.Setenv(provenswitch.Env, "0")
 	p := &Proxy{learnTracker: learn.NewTracker()}
 	p.learnTracker.Begin()
 	p.TakeTestRequest(slots)
-	if _, earlier, _, _ := p.learnTracker.Test(); len(earlier) != 1 {
-		t.Fatalf("switch off, the tracker holds %+v; want 1", earlier)
+	if _, earlier, _, _ := p.learnTracker.Test(); len(earlier) != 1 || earlier[0].Mock != "test case test-1" {
+		t.Fatalf("default exact matching with switch off, the tracker holds %+v; want test case test-1", earlier)
 	}
 }
 
@@ -1279,7 +1280,7 @@ func TestAMockModeAgentsLearnStepReadsTheAppsZoneAndATestsRecordedBegin(t *testi
 			p.learnTracker.BeginAt(began)
 			w := p.learnTracker.CallWindowFrom(time.Time{}, paired, began.Add(time.Millisecond))
 			if w == nil || !w.Rec.From.Equal(rec) {
-				t.Fatalf("switch %v: window %+v; want one from the test's recorded begin", on, w)
+				t.Fatalf("switch on=%v: window %+v; want one from the test's recorded begin", on, w)
 			}
 		})
 	}

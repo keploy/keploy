@@ -455,6 +455,9 @@ func (m *MockManager) servedBackground(v *exactView) (bg *backgroundState, exact
 	if bg == nil {
 		return nil, false
 	}
+	if provenswitch.On() && v == nil {
+		return nil, false
+	}
 	if provenswitch.ExactMatching() && v != nil {
 		return bg, true
 	}

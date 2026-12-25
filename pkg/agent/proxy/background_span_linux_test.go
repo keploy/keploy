@@ -100,30 +100,18 @@ func spanThrough(t *testing.T) (*Proxy, bool, bool) {
 	return p, ok, spans
 }
 
-// With the proven switch off the session's manager notes its serves to the
-// proxy's serve clock, and a parser reads a call's span for the background
-// check on it, through its connection's ctx; the session's Mock begins the
-// set on it, so a background call's spans start at the set's begin
-// (learn.ServeClock.SpansOf). Under the switch neither: the manager notes
-// nothing to it, and the parser reads the learn tracker's spans (none here:
-// the tracker was handed no clock). Mutation: begin no set on the serve
-// clock in Mock.
+// Under default exact matching in MODE_TEST, both KEPLOY_PROVEN unset and "1"
+// wire the learn tracker on the connection context and clear serveClock on the
+// replay manager.
 func TestWithTheSwitchOffAParserReadsACallsSpanOnTheServeClock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	p, ok, spans := spanThrough(t)
-	if ok || spans {
-		t.Fatalf("the switch off: the parser's ctx told a span (%v) or spans (%v) on the serve clock; want the tracker's alone", ok, spans)
-	}
-	if got := p.getMockManager().serveClock.Load(); got != nil {
-		t.Fatalf("the switch off: the session's manager notes its serves to %p; want nil", got)
-	}
-
-	t.Setenv(provenswitch.Env, "1")
-	p, ok, spans = spanThrough(t)
-	if ok || spans {
-		t.Fatalf("under the switch the parser's ctx told a span (%v) or spans (%v) on the serve clock; want the tracker's alone", ok, spans)
-	}
-	if got := p.getMockManager().serveClock.Load(); got != nil {
-		t.Fatal("under the switch the session's manager notes its serves to the serve clock")
+	for _, sw := range []string{"", "1"} {
+		t.Setenv(provenswitch.Env, sw)
+		p, ok, spans := spanThrough(t)
+		if ok || spans {
+			t.Fatalf("KEPLOY_PROVEN=%q: the parser's ctx told a span (%v) or spans (%v) on the serve clock; want the tracker's alone", sw, ok, spans)
+		}
+		if got := p.getMockManager().serveClock.Load(); got != nil {
+			t.Fatalf("KEPLOY_PROVEN=%q: the session's manager notes its serves to the serve clock %p; want nil", sw, got)
+		}
 	}
 }

@@ -223,7 +223,7 @@ func TestAKindTheDiskDoesNotListIsToldNoWholeSet(t *testing.T) {
 			return rangedNames(t, mm)
 		}()
 		if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
-			t.Fatalf("switch %v: the range told whole %v and visited %v; want the whole set %v", on, whole, got, want)
+			t.Fatalf("switch on=%v: the range told whole %v and visited %v; want the whole set %v", on, whole, got, want)
 		}
 	}
 }

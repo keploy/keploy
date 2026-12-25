@@ -178,15 +178,14 @@ func TestTheUnservedFinderReadsTheDiskOnceAndSaysWhyItCannot(t *testing.T) {
 	}
 }
 
-// Without the switch the on-disk store lists by kind only the kinds a parser
-// holds calls of (models.AnswerPlacedKind): a name per on-disk mock of every
-// other kind would be kept for no reader.
+// Under default exact matching the on-disk store lists every kind by kind even
+// when KEPLOY_PROVEN=0.
 func TestWithoutTheSwitchTheDiskListsOnlyAHeldKindByKind(t *testing.T) {
 	t.Setenv(provenswitch.Env, "0")
 	t0 := time.Date(2026, 11, 4, 9, 0, 0, 0, time.UTC)
 	disk := diskOf(t, keyedRecording("mock-1", models.HTTP, 1, "/a", t0))
 	visited := 0
 	if err := disk.RangeKind(models.HTTP, func(string, func() (*models.Mock, error)) bool { visited++; return true }); err != nil || visited != 1 {
-		t.Fatalf("disk.RangeKind(HTTP) visited %d (%v); want 1 under default exact matching", visited, err)
+		t.Fatalf("under default exact matching HTTP was not listed: %d visited (%v); want 1", visited, err)
 	}
 }
