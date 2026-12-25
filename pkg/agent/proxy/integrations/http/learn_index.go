@@ -107,24 +107,45 @@ type learnedSkipCache struct {
 	hasSess          bool
 	sessStore        integrations.MockMemDb
 	sessRev          uint64
+	sessKindRev      uint64
 	sessEpoch        uint64
 	sessSetGen       uint64
 	sessHasLearned   bool
 	sessHasNoise     bool
 	hasPT            bool
+	ptWinSig         <-chan struct{}
 	ptHasLearned     bool
 	ptHasNoise       bool
 }
 
 func (c *learnedSkipCache) release(store integrations.MockMemDb) {
 	c.mu.Lock()
-	if c.hasShared && c.sharedKey.store == store {
+	if c.hasShared && (store == nil || c.sharedKey.store == store) {
 		c.hasShared = false
 		c.sharedKey = learnedSharedSkipKey{}
 	}
-	if c.hasOwned && c.ownedKey.store == store {
+	if c.hasOwned && (store == nil || c.ownedKey.store == store) {
 		c.hasOwned = false
 		c.ownedKey = learnedOwnedSkipKey{}
+	}
+	if c.hasSess && (store == nil || c.sessStore == store) {
+		c.hasSess = false
+		c.sessStore = nil
+		c.sessRev = 0
+		c.sessKindRev = 0
+		c.hasPT = false
+		c.ptWinSig = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *learnedSkipCache) noteCleanSessionUpdate(store integrations.MockMemDb, prevKindRev, nextKindRev uint64) {
+	if store == nil || prevKindRev == nextKindRev {
+		return
+	}
+	c.mu.Lock()
+	if c.hasSess && c.sessStore == store && c.sessKindRev == prevKindRev {
+		c.sessKindRev = nextKindRev
 	}
 	c.mu.Unlock()
 }
@@ -188,34 +209,40 @@ func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb, learnMode bo
 		if !okRev || !integrations.KeptGeneration(sessRev) {
 			return true
 		}
+		srKind, isMgr := base.(sessionRevisionByKindReader)
+		if !isMgr {
+			return true
+		}
+		sessKindRev := srKind.SessionRevisionByKind(models.HTTP)
 		epoch, okEp := integrations.StagingEpochOf(base)
 		setGen, okSet := integrations.RecordedSetGenOf(base)
-		_, isMgr := base.(sessionRevisionByKindReader)
-		canCachePT := isMgr && okEp && okSet
+		winSig, okWin := liveWindowSig(base)
+		canCachePT := okEp && okSet && okWin
 		c := &h.learnIx.skip
 		c.mu.Lock()
-		sessHit := c.hasSess && c.sessStore == base && c.sessRev == sessRev
+		sessHit := c.hasSess && c.sessStore == base && c.sessRev == sessRev && c.sessKindRev == sessKindRev
 		sL, sN := c.sessHasLearned, c.sessHasNoise
-		ptHit := canCachePT && sessHit && c.hasPT && c.sessEpoch == epoch && c.sessSetGen == setGen
+		ptHit := canCachePT && sessHit && c.hasPT && c.sessEpoch == epoch && c.sessSetGen == setGen && c.ptWinSig == winSig && windowSigOpen(c.ptWinSig)
 		ptL, ptN := c.ptHasLearned, c.ptHasNoise
 		c.mu.Unlock()
 		if !sessHit {
+			//nolint:staticcheck // SA1019: scanNonExactGen scans the full session tier to skip learnedMatchOf when no recording carries ReqBodyNoise.
 			sess, errS := db.GetSessionMocks()
 			if errS != nil {
 				return true
 			}
-			if again, ok := integrations.OutsidePoolRevision(base, models.HTTP); !ok || again != sessRev {
+			if again, ok := integrations.OutsidePoolRevision(base, models.HTTP); !ok || again != sessRev || srKind.SessionRevisionByKind(models.HTTP) != sessKindRev {
 				return true
 			}
 			sL, sN = scan(sess)
 			c.mu.Lock()
-			c.hasSess, c.sessStore, c.sessRev, c.sessHasLearned, c.sessHasNoise = true, base, sessRev, sL, sN
-			c.hasPT = false
+			c.hasSess, c.sessStore, c.sessRev, c.sessKindRev, c.sessHasLearned, c.sessHasNoise = true, base, sessRev, sessKindRev, sL, sN
+			c.hasPT, c.ptWinSig = false, nil
 			c.mu.Unlock()
-			if again, ok := integrations.OutsidePoolRevision(base, models.HTTP); !ok || again != sessRev {
+			if again, ok := integrations.OutsidePoolRevision(base, models.HTTP); !ok || again != sessRev || srKind.SessionRevisionByKind(models.HTTP) != sessKindRev {
 				c.mu.Lock()
-				if c.hasSess && c.sessStore == base && c.sessRev == sessRev {
-					c.hasSess, c.sessStore, c.sessRev, c.hasPT = false, nil, 0, false
+				if c.hasSess && c.sessStore == base && c.sessRev == sessRev && c.sessKindRev == sessKindRev {
+					c.hasSess, c.sessStore, c.sessRev, c.sessKindRev, c.hasPT, c.ptWinSig = false, nil, 0, 0, false, nil
 				}
 				c.mu.Unlock()
 			}
@@ -235,23 +262,23 @@ func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb, learnMode bo
 		} else {
 			ptL, ptN = scan(pt)
 		}
-		if canCachePT {
+		if canCachePT && windowSigOpen(winSig) {
 			curRev, curRevOK := integrations.OutsidePoolRevision(base, models.HTTP)
 			curEp, curEpOK := integrations.StagingEpochOf(base)
 			curSet, curSetOK := integrations.RecordedSetGenOf(base)
-			if curRevOK && curRev == sessRev && curEpOK && curEp == epoch && curSetOK && curSet == setGen {
+			if curRevOK && curRev == sessRev && curEpOK && curEp == epoch && curSetOK && curSet == setGen && windowSigOpen(winSig) {
 				c.mu.Lock()
-				if c.hasSess && c.sessStore == base && c.sessRev == sessRev {
-					c.hasPT, c.sessEpoch, c.sessSetGen, c.ptHasLearned, c.ptHasNoise = true, epoch, setGen, ptL, ptN
+				if c.hasSess && c.sessStore == base && c.sessRev == sessRev && c.sessKindRev == sessKindRev {
+					c.hasPT, c.ptWinSig, c.sessEpoch, c.sessSetGen, c.ptHasLearned, c.ptHasNoise = true, winSig, epoch, setGen, ptL, ptN
 				}
 				c.mu.Unlock()
 				againRev, aRevOK := integrations.OutsidePoolRevision(base, models.HTTP)
 				againEp, aEpOK := integrations.StagingEpochOf(base)
 				againSet, aSetOK := integrations.RecordedSetGenOf(base)
-				if !aRevOK || againRev != sessRev || !aEpOK || againEp != epoch || !aSetOK || againSet != setGen {
+				if !aRevOK || againRev != sessRev || !aEpOK || againEp != epoch || !aSetOK || againSet != setGen || !windowSigOpen(winSig) {
 					c.mu.Lock()
 					if c.sessStore == base && c.sessRev == sessRev {
-						c.hasPT = false
+						c.hasPT, c.ptWinSig = false, nil
 					}
 					c.mu.Unlock()
 				}

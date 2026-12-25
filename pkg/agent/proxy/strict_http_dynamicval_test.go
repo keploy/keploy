@@ -3546,3 +3546,149 @@ func TestStrictHTTP_MapOrderInsideSingleCall(t *testing.T) {
 		t.Fatalf("multipart/related with swapped positional parts must be refused, got 200 body=%q", b)
 	}
 }
+
+// TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal exercises
+// shrinkingStrictCache, uniformKeyedSessionCache, learnedSkipCache, and
+// bucketHasNoOwned through a real MockManager across SetCurrentTestWindow
+// transitions, DeleteUnFilteredMock invalidations, and stateful GET bodies.
+func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.T) {
+	prevV := integrations.ExactViewVerify.Swap(false)
+	defer integrations.ExactViewVerify.Store(prevV)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	t1Start := now.Add(-10 * time.Minute)
+	t1End := t1Start.Add(2 * time.Minute)
+	t2Start := t1Start.Add(4 * time.Minute)
+	t2End := t2Start.Add(2 * time.Minute)
+
+	t.Run("shrinking_cache_and_window_switch_with_learned_noise", func(t *testing.T) {
+		h := httpint.New(zap.NewNop()).(*httpint.HTTP)
+		var filtered []*models.Mock
+		for i := 0; i < 80; i++ {
+			ts := t1Start.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"request_id":"11111111-1111-4111-8111-%012d","amount":100}`, i)
+			m := makeDynHTTPMock(fmt.Sprintf("t1-%d", i), http.MethodPost, "api.local", "/v1/orders", "application/json", body, fmt.Sprintf(`{"t":1,"i":%d}`, i), ts)
+			m.Spec.ResTimestampMock = ts.Add(time.Millisecond)
+			filtered = append(filtered, m)
+		}
+		m2 := makeDynHTTPMock("t2-learned", http.MethodPost, "api.local", "/v1/orders", "application/json", `{"request_id":"22222222-2222-4222-8222-000000000001","label":"old-word","amount":200}`, `{"t":2,"learned":true}`, t2Start.Add(time.Millisecond))
+		m2.Spec.ResTimestampMock = t2Start.Add(2 * time.Millisecond)
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.label": {}}
+		filtered = append(filtered, m2)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		mm.SetExactMatching(true)
+		mm.SetFilteredMocks(filtered)
+		mm.SetCurrentTestWindow(t1Start, t1End)
+		defer mm.Close()
+
+		// Warm shrinkingStrictCache and learnedSkipCache inside Test 1 window.
+		for i := 0; i < 5; i++ {
+			liveBody := fmt.Sprintf(`{"request_id":"99999999-9999-4999-8999-%012d","amount":100}`, i)
+			st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", liveBody, nil))
+			want := fmt.Sprintf(`{"t":1,"i":%d}`, i)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("test 1 call %d: status=%d body=%q, want 200 %q", i, st, b, want)
+			}
+		}
+
+		// Switch window to Test 2 via SetCurrentTestWindow (without restaging).
+		mm.SetCurrentTestWindow(t2Start, t2End)
+
+		// Test 1's remaining unconsumed amount=100 mocks MUST NOT leak into Test 2.
+		stLeak, bLeak, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json",
+			`{"request_id":"88888888-8888-4888-8888-000000000099","amount":100}`, nil))
+		if stLeak == http.StatusOK {
+			t.Fatalf("test 1 mock leaked across SetCurrentTestWindow into test 2: got 200 body=%q", bLeak)
+		}
+
+		// Test 2's learned-noise mock MUST be found by learnedMatchOf (never skipped by stale Test 1 cache).
+		st2, b2, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json",
+			`{"request_id":"22222222-2222-4222-8222-000000000001","label":"new-word","amount":200}`, nil))
+		if st2 != http.StatusOK || b2 != `{"t":2,"learned":true}` {
+			t.Fatalf("test 2 learned mock must be served after SetCurrentTestWindow: status=%d body=%q", st2, b2)
+		}
+	})
+
+	t.Run("uniform_keyed_session_delete_no_infinite_retry", func(t *testing.T) {
+		h := httpint.New(zap.NewNop()).(*httpint.HTTP)
+		var sess []*models.Mock
+		for i := 0; i < 24; i++ {
+			ts := t1Start.Add(-time.Hour).Add(time.Duration(i) * time.Millisecond)
+			m := makeDynHTTPMock(fmt.Sprintf("boot-%d", i), http.MethodGet, "boot.local", "/boot/cfg", "", "", fmt.Sprintf(`{"boot":%d}`, i), ts)
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+			sess = append(sess, m)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(nil, sess, models.BaseTime, t1End)
+		defer mm.Close()
+
+		req := makeRawReq(http.MethodGet, "boot.local", "/boot/cfg", "", "", nil)
+		// Warm uniformKeyedSessionCache on Call 1 and verify sequential serves.
+		for i := 0; i < 3; i++ {
+			st, b, _ := sendDynamicRawHTTP(t, h, mm, req)
+			want := fmt.Sprintf(`{"boot":%d}`, i)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("warmup call %d: status=%d body=%q, want 200 %q", i, st, b, want)
+			}
+		}
+
+		// Externally delete the next session mock; cache must invalidate and
+		// serve cleanly without looping.
+		mm.DeleteUnFilteredMock(*sess[3])
+		st, b, _ := sendDynamicRawHTTP(t, h, mm, req)
+		if st != http.StatusOK || b == "" {
+			t.Fatalf("post-delete session call must serve cleanly: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("stateful_get_with_body_does_not_steal_other_user", func(t *testing.T) {
+		h := httpint.New(zap.NewNop()).(*httpint.HTTP)
+		var filtered []*models.Mock
+		for i := 0; i < 70; i++ {
+			ts := t1Start.Add(time.Duration(i) * time.Millisecond)
+			filtered = append(filtered, makeDynHTTPMock(fmt.Sprintf("pad-%d", i), http.MethodPost, "api.local", "/v1/pad", "application/json",
+				fmt.Sprintf(`{"id":"11111111-1111-4111-8111-%012d"}`, i), `{"pad":1}`, ts))
+		}
+		mAlice := makeDynHTTPMock("search-alice", http.MethodGet, "api.local", "/_search", "application/json",
+			`{"req_id":"11111111-1111-4111-8111-000000000001","q":"books"}`, `{"user":"alice"}`, t1Start.Add(100*time.Millisecond))
+		mAlice.Spec.HTTPReq.Header["Authorization"] = "Bearer tok-alice-user"
+		mBob := makeDynHTTPMock("search-bob", http.MethodGet, "api.local", "/_search", "application/json",
+			`{"req_id":"11111111-1111-4111-8111-000000000002","q":"books"}`, `{"user":"bob"}`, t1Start.Add(101*time.Millisecond))
+		mBob.Spec.HTTPReq.Header["Authorization"] = "Bearer tok-bob-user"
+		filtered = append(filtered, mAlice, mBob)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		mm.SetExactMatching(true)
+		mm.SetFilteredMocks(filtered)
+		mm.SetCurrentTestWindow(t1Start, t1End)
+		defer mm.Close()
+
+		// Warm shrinkingStrictCache via a POST call first.
+		stPad, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/pad", "application/json",
+			`{"id":"99999999-9999-4999-8999-000000000001"}`, nil))
+		if stPad != http.StatusOK {
+			t.Fatalf("pad call failed: status=%d", stPad)
+		}
+
+		// Alice's first GET-with-body call must serve Alice's recording.
+		aliceHdr := map[string]string{"Authorization": "Bearer tok-alice-user"}
+		st1, b1, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/_search", "application/json",
+			`{"req_id":"aaaaaaaa-aaaa-4aaa-8aaa-000000000001","q":"books"}`, aliceHdr))
+		if st1 != http.StatusOK || b1 != `{"user":"alice"}` {
+			t.Fatalf("alice search call 1: status=%d body=%q, want 200 alice", st1, b1)
+		}
+		// Bob's GET-with-body call must still serve Bob's recording.
+		bobHdr := map[string]string{"Authorization": "Bearer tok-bob-user"}
+		st2, b2, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/_search", "application/json",
+			`{"req_id":"bbbbbbbb-bbbb-4bbb-8bbb-000000000002","q":"books"}`, bobHdr))
+		if st2 != http.StatusOK || b2 != `{"user":"bob"}` {
+			t.Fatalf("bob search call: status=%d body=%q, want 200 bob", st2, b2)
+		}
+	})
+}

@@ -987,9 +987,9 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 				}
 				ownerOK := isOwn
 				if !ownerOK && dynIx != nil && cursorKey != "" && len(dynIx.wildBucket(input.method)) == 0 {
-					ownerOK = dynIx.bucketHasNoOwned(strings.TrimPrefix(cursorKey, "dyn:"), own, mockDb)
+					ownerOK = dynIx.bucketHasNoOwned(strings.TrimPrefix(cursorKey, "dyn:"), own, baseStoreOf(ctx, mockDb))
 				} else if !ownerOK && metaIx != nil && metaPK != "" && len(metaIx.wildBucket(input.method)) == 0 {
-					ownerOK = metaIx.bucketHasNoOwned(metaPK, own, mockDb)
+					ownerOK = metaIx.bucketHasNoOwned(metaPK, own, baseStoreOf(ctx, mockDb))
 				}
 				if allowFastBreak &&
 					exactPathOK &&
@@ -2364,11 +2364,15 @@ func (s *dynamicEvalState) evalPresignedQuerySubset(fieldPath string, rq, lq url
 					if rParts[pi] == lParts[pi] {
 						continue
 					}
-					if pi != 1 {
-						return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+					partName := fieldPath + "." + k + ".part" + strconv.Itoa(pi)
+					if pi == 1 {
+						partName = fieldPath + "." + k + ".date"
 					}
-					v, _, reason := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k+".date", rParts[pi], lParts[pi], opts)
-					if v == dynamicval.VerdictDifferent {
+					v, _, reason := dynamicval.MatchFieldValueVerdict(partName, rParts[pi], lParts[pi], opts)
+					if pi != 1 || v == dynamicval.VerdictDifferent {
+						if pi != 1 && v == dynamicval.VerdictAppMinted {
+							continue
+						}
 						return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
 					}
 					if v == dynamicval.VerdictUnclear {
@@ -2391,8 +2395,11 @@ func (s *dynamicEvalState) evalPresignedQuerySubset(fieldPath string, rq, lq url
 				}
 			default:
 				// Fixed signing policy parameters (X-Amz-Expires, X-Amz-Algorithm,
-				// X-Amz-SignedHeaders, Azure sv/sp/sr/etc.) stay strict.
-				return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+				// X-Amz-SignedHeaders, Azure sv/sp/sr/etc.) are still judged via
+				// dynamicval and refused unless VerdictAppMinted (never unclear).
+				if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k, rv, lv, opts); v != dynamicval.VerdictAppMinted {
+					return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+				}
 			}
 		}
 	}

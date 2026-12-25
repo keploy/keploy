@@ -223,6 +223,11 @@ type ownedKey struct{}
 // (storeOf), for a debug line of a pass that is handed the pool alone.
 type storeKey struct{}
 
+// storeBaseKey carries the unwrapped base MockMemDb (before HoldToRound /
+// OwnRepeatRead wrappers) so clean session updates can advance cache revisions
+// without invalidating on in-band UpdateUnFilteredMock calls.
+type storeBaseKey struct{}
+
 // openAtStopOnlyKey marks, on a match's context, decodeHTTP's last-resort
 // fallback pass that considers only HTTP mocks recorded with Fault.OpenAtStop.
 // When unset (every primary match), OpenAtStop mocks are left out of the
@@ -1194,6 +1199,9 @@ func (h *HTTP) noteOutsideTestServe(ctx context.Context, input *req, mockDb inte
 }
 
 func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
+	if base != nil {
+		ctx = context.WithValue(ctx, storeBaseKey{}, base)
+	}
 	// Hold the in-flight window guard from before EnsureWindowCohort /
 	// pool read until the consume settles or misses.
 	defer integrations.BeginWindowCall(mockDb)()
@@ -1539,12 +1547,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			// passes below compare the whole pool; one they do not answer
 			// reads it.
 			if !openOnly && !refusedOnly && !exactGiant {
-				nextCtx, served, retry, err := h.keyedStrictReadAdmit(ctx, input, mockDb, base, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, &endTurn)
+				nextCtx, served, retry, err := h.keyedStrictReadAdmit(ctx, input, mockDb, base, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, reread, &endTurn)
 				ctx = nextCtx
 				if err != nil {
 					return false, nil, nil, err
 				}
 				if retry {
+					reread = true
 					continue
 				}
 				if served != nil {
@@ -1870,15 +1879,24 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					if sk, okSK := shrinkingStrictKeyFor(base, strict); okSK {
 						skEntry = h.shrinkingStrict.lookup(sk)
 						if skEntry == nil {
-							skEntry = h.shrinkingStrict.store(base, sk, unfilteredMocks, perTestMocks, strict)
+							hasOAS := false
+							for _, cm := range combined {
+								if isOpenAtStop(cm) {
+									hasOAS = true
+									break
+								}
+							}
+							if !hasOAS {
+								skEntry = h.shrinkingStrict.store(base, sk, unfilteredMocks, perTestMocks, strict)
+							}
 						}
 					}
 				}
 			}
 			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits, knownNoConsumed, !fallbackOnly && !isDryMatch(matchCtx))
-			if served != nil && skEntry != nil && input.url != nil {
+			if served != nil && skEntry != nil && input.url != nil && input.method != http.MethodGet && input.method != http.MethodHead {
 				pk, _ := skEntry.dynIx.exactPathBucket(input.method, input.url.Path, strict)
-				skEntry.markConsumed(pk, served)
+				skEntry.markConsumed(pk, served, own, mockSpentOf(mockDb))
 			}
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
@@ -2155,8 +2173,9 @@ func (h *HTTP) matchGiantStrict(
 		if len(ch) == 0 {
 			return true
 		}
+		var fits []*models.Mock
 		if !h.verifying() && !hasURLRedaction() && maxBootKnown && maxBootEpoch <= 0 && !hasLoginDiff && firstFit == nil {
-			for _, m := range ch {
+			for i, m := range ch {
 				if ctx.Err() != nil {
 					streamErr = ctx.Err()
 					return false
@@ -2164,16 +2183,30 @@ func (h *HTTP) matchGiantStrict(
 				if m == nil || m.Spec.HTTPReq == nil || !sieve.mayBe(m) {
 					continue
 				}
-				if strictFitsMock(ctx, input, live, m, strict) && len(loginHeaderDiffsFor(input, m, strict)) == 0 {
-					firstFit = m
-					return false
+				if strictFitsMock(ctx, input, live, m, strict) {
+					if (own == nil || own(m)) && sameDestination(live, recordedDestination(m)) && len(loginHeaderDiffsFor(input, m, strict)) == 0 {
+						firstFit = m
+						return false
+					}
+					// First fit has non-exact login, cross-host, or unowned priority:
+					// finish scanning the remaining chunk entries without double-checking ch[:i+1].
+					fits = append(fits, m)
+					rest, fErr := strictFits(ctx, input, live, ch[i+1:], strict, false)
+					if fErr != nil {
+						streamErr = fErr
+						return false
+					}
+					fits = append(fits, rest...)
+					break
 				}
 			}
-		}
-		fits, fErr := strictFits(ctx, input, live, ch, strict, h.verifying())
-		if fErr != nil {
-			streamErr = fErr
-			return false
+		} else {
+			var fErr error
+			fits, fErr = strictFits(ctx, input, live, ch, strict, h.verifying())
+			if fErr != nil {
+				streamErr = fErr
+				return false
+			}
 		}
 		if len(fits) > 0 {
 			chunkHasLoginDiff := false
@@ -6596,7 +6629,34 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 		return mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock)
 	}
 	if isSessionOrConnection {
-		return mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock)
+		hadNoise := len(matchedMock.Spec.ReqBodyNoise)
+		hasNewNoise := len(updatedMock.Spec.ReqBodyNoise) > hadNoise
+		var srKind sessionRevisionByKindReader
+		var baseStore integrations.MockMemDb
+		var prevKindRev uint64
+		if !hasNewNoise {
+			if raw := ctx.Value(storeBaseKey{}); raw != nil {
+				if bs, ok := raw.(integrations.MockMemDb); ok {
+					baseStore = bs
+					if sr, okSR := bs.(sessionRevisionByKindReader); okSR {
+						srKind = sr
+						prevKindRev = sr.SessionRevisionByKind(models.HTTP)
+					}
+				}
+			}
+		}
+		updated := mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock)
+		if updated {
+			if hasNewNoise {
+				h.learnIx.skip.release(nil)
+				h.uniformKeyed.release(nil)
+			} else if srKind != nil {
+				nextKindRev := srKind.SessionRevisionByKind(models.HTTP)
+				h.learnIx.skip.noteCleanSessionUpdate(baseStore, prevKindRev, nextKindRev)
+				h.uniformKeyed.noteCleanSessionUpdate(baseStore, prevKindRev, nextKindRev)
+			}
+		}
+		return updated
 	}
 	// A per-test recording of a stateful dependency, as a recorder that states
 	// lifetimes writes it (ConsumeCursorSaturate). Message deliveries (e.g.

@@ -112,7 +112,7 @@ func strictBinaryBodyFitsWithMeta(ctx context.Context, input *req, live destinat
 				}
 				if strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart) {
 					out = append(out, m)
-					ownerOK := isOwn || dynIx.bucketHasNoOwned(pk, own, mockDb)
+					ownerOK := isOwn || dynIx.bucketHasNoOwned(pk, own, baseStoreOf(ctx, mockDb))
 					if ownerOK && offset+i == start &&
 						(m.TestModeInfo.Lifetime == models.LifetimePerTest || integrations.StartupCutoffOf(mockDb).IsZero()) &&
 						sameDestination(live, recordedDestination(m)) &&
@@ -172,7 +172,7 @@ func strictBinaryBodyFitsWithMeta(ctx context.Context, input *req, live destinat
 		if strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart) {
 			fits = append(fits, m)
 			isOwn := own == nil || own(m)
-			ownerOK := isOwn || (metaIx != nil && metaPK != "" && len(metaIx.wildBucket(input.method)) == 0 && metaIx.bucketHasNoOwned(metaPK, own, mockDb))
+			ownerOK := isOwn || (metaIx != nil && metaPK != "" && len(metaIx.wildBucket(input.method)) == 0 && metaIx.bucketHasNoOwned(metaPK, own, baseStoreOf(ctx, mockDb)))
 			cursorOK := m.TestModeInfo.Consume != models.ConsumeCursorSaturate
 			if !cursorOK && metaIx != nil && i == 0 {
 				if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {

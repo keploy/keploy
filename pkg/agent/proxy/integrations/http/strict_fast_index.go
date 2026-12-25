@@ -321,8 +321,9 @@ type dynamicPoolBucketIndex struct {
 	// the bucket carries the live call's exact login header string.
 	exactLoginVals map[string]map[string]struct{}
 	// noOwned lazily caches whether zero recordings in byMethodPath[pk] are
-	// owned by the open test (when per-test pool is empty / session-only).
-	noOwned map[string]bool
+	// owned by the open test for the live window channel noOwnedWinSig.
+	noOwned       map[string]bool
+	noOwnedWinSig <-chan struct{}
 }
 
 type indexedPrintEntry struct {
@@ -362,6 +363,7 @@ type dynamicPoolIndexCache struct {
 func (c *dynamicPoolIndexCache) release(base integrations.MockMemDb) {
 	c.mu.Lock()
 	delete(c.byDB, base)
+	delete(c.shrinkMeta, base)
 	delete(c.flatProbe, base)
 	c.mu.Unlock()
 }
@@ -466,7 +468,7 @@ func (c *dynamicPoolIndexCache) shrinkPoolLoginInfo(mockDb integrations.MockMemD
 }
 
 func (m *shrinkPoolLoginMeta) hasExactLoginValue(liveHeader http.Header, n strictNoise) bool {
-	if m == nil || m.exactLoginOverf {
+	if m == nil || m.exactLoginOverf || len(m.exactLoginVals) > 1 {
 		return true
 	}
 	if len(m.exactLoginVals) == 0 {
@@ -772,7 +774,9 @@ func (ix *dynamicPoolBucketIndex) bucketHasNoKnownLogins(pk string, n strictNois
 }
 
 // bucketHasExactLoginValue reports whether any recording in byMethodPath[pk]
-// carries an exact byte-equal login header value matching liveHeader.
+// carries an exact byte-equal login header value matching liveHeader, OR the
+// bucket holds more than one distinct recorded login header value (in which
+// case HeaderPreferencePairs must rank candidates rather than early-stopping).
 func (ix *dynamicPoolBucketIndex) bucketHasExactLoginValue(pk string, liveHeader http.Header, n strictNoise) bool {
 	if ix == nil || pk == "" {
 		return true
@@ -801,6 +805,9 @@ func (ix *dynamicPoolBucketIndex) bucketHasExactLoginValue(pk string, liveHeader
 	if len(vals) == 0 {
 		return false
 	}
+	if len(vals) > 1 {
+		return true
+	}
 	for hk, lvs := range liveHeader {
 		lk := strings.ToLower(hk)
 		if !models.IsRequestLoginHeader(lk) || n.header[lk] {
@@ -815,18 +822,70 @@ func (ix *dynamicPoolBucketIndex) bucketHasExactLoginValue(pk string, liveHeader
 	return false
 }
 
+// windowSigOpen reports whether a WindowPacer WindowChanged channel is non-nil
+// and still open (no SetCurrentTestWindow / SetMocksWithWindow has closed it).
+func windowSigOpen(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return false
+	default:
+		return true
+	}
+}
+
+// liveWindowSig returns the active WindowPacer WindowChanged channel for db
+// when it is implemented and still open.
+func liveWindowSig(db integrations.MockMemDb) (<-chan struct{}, bool) {
+	if db == nil {
+		return nil, false
+	}
+	wp, ok := db.(integrations.WindowPacer)
+	if !ok {
+		return nil, false
+	}
+	ch := wp.WindowChanged()
+	if !windowSigOpen(ch) {
+		return nil, false
+	}
+	return ch, true
+}
+
+func baseStoreOf(ctx context.Context, db integrations.MockMemDb) integrations.MockMemDb {
+	if ctx != nil {
+		if raw := ctx.Value(storeBaseKey{}); raw != nil {
+			if bs, ok := raw.(integrations.MockMemDb); ok && bs != nil {
+				return bs
+			}
+		}
+	}
+	return db
+}
+
 // bucketHasNoOwned reports whether every recording in byMethodPath[pk] is NOT
 // owned by the open test (own(m) == false for all m). Only cached when
-// !ExactServing (no per-test view swaps within a StagingGeneration).
+// !ExactServing and the store exposes a live WindowChanged channel, clearing
+// immediately whenever SetCurrentTestWindow closes the channel.
 func (ix *dynamicPoolBucketIndex) bucketHasNoOwned(pk string, own func(*models.Mock) bool, db integrations.MockMemDb) bool {
 	if ix == nil || pk == "" || own == nil {
 		return false
 	}
-	if !integrations.ExactServing(db) {
+	winSig, canCache := liveWindowSig(db)
+	if integrations.ExactServing(db) {
+		canCache = false
+	}
+	if canCache {
 		ix.mu.Lock()
-		if v, ok := ix.noOwned[pk]; ok {
-			ix.mu.Unlock()
-			return v
+		if ix.noOwnedWinSig == winSig && windowSigOpen(ix.noOwnedWinSig) {
+			if v, ok := ix.noOwned[pk]; ok {
+				ix.mu.Unlock()
+				return v
+			}
+		} else {
+			clear(ix.noOwned)
+			ix.noOwnedWinSig = winSig
 		}
 		ix.mu.Unlock()
 	}
@@ -837,17 +896,21 @@ func (ix *dynamicPoolBucketIndex) bucketHasNoOwned(pk string, own func(*models.M
 			break
 		}
 	}
-	if !integrations.ExactServing(db) {
+	if canCache && windowSigOpen(winSig) {
 		ix.mu.Lock()
-		ix.noOwned[pk] = noneOwned
+		if ix.noOwnedWinSig == winSig {
+			ix.noOwned[pk] = noneOwned
+		}
 		ix.mu.Unlock()
 	}
 	return noneOwned
 }
 
 // singleFitNoDynamicHeaderRankWorkAllowRenewedLogin reports whether every
-// when m already passed loginSameKnown and no recording in the bucket carries
-// the live call's exact login header string).
+// non-meaning header other than single-valued login headers matches byte-for-
+// byte between live and m, allowing early-stop for a renewed same-user token
+// when m already passed loginSameKnown and no other recorded login value in
+// the bucket can beat or pair differently with live.
 func singleFitNoDynamicHeaderRankWorkAllowRenewedLogin(live map[string][]string, m *models.Mock, n strictNoise) bool {
 	if m == nil || m.Spec.HTTPReq == nil {
 		return false
@@ -2206,6 +2269,7 @@ type shrinkingStrictKey struct {
 	epoch      uint64
 	setGen     uint64
 	sessRev    uint64
+	winSig     <-chan struct{}
 	urlKey     string
 }
 
@@ -2239,7 +2303,8 @@ func shrinkingStrictKeyFor(base integrations.MockMemDb, n strictNoise) (shrinkin
 	}
 	epoch, okEp := integrations.StagingEpochOf(base)
 	setGen, okSet := integrations.RecordedSetGenOf(base)
-	if !okEp || !okSet {
+	winSig, okWin := liveWindowSig(base)
+	if !okEp || !okSet || !okWin {
 		return shrinkingStrictKey{}, false
 	}
 	return shrinkingStrictKey{
@@ -2248,14 +2313,18 @@ func shrinkingStrictKeyFor(base integrations.MockMemDb, n strictNoise) (shrinkin
 		epoch:      epoch,
 		setGen:     setGen,
 		sessRev:    sr.SessionRevisionByKind(models.HTTP),
+		winSig:     winSig,
 		urlKey:     urlNoiseKey(n.url),
 	}, true
 }
 
 func (c *shrinkingStrictCache) lookup(k shrinkingStrictKey) *shrinkingStrictEntry {
+	if !windowSigOpen(k.winSig) {
+		return nil
+	}
 	c.mu.Lock()
 	e := c.entry
-	if e != nil && e.key.store == k.store && e.key != k {
+	if e != nil && e.key.store == k.store && (e.key != k || !windowSigOpen(e.key.winSig)) {
 		c.entry = nil
 		e = nil
 	}
@@ -2303,10 +2372,39 @@ func (c *shrinkingStrictCache) store(base integrations.MockMemDb, k shrinkingStr
 	return entry
 }
 
-func (e *shrinkingStrictEntry) tailFor(pk string, bucket []*models.Mock, mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, bool) {
+// willDeletePerTestOnClaim mirrors consumeWith's DeleteFilteredMock branch for
+// non-GET/HEAD calls (where keepForRepeatsKey is never set), returning true
+// only when claiming m actually deletes it from the filtered tier.
+func willDeletePerTestOnClaim(m *models.Mock, own func(*models.Mock) bool) bool {
+	if m == nil || m.Name == "" || m.TestModeInfo.Lifetime != models.LifetimePerTest ||
+		isOpenAtStop(m) || m.TestModeInfo.Consume == models.ConsumeReuse {
+		return false
+	}
+	if m.Spec.Metadata != nil && m.Spec.Metadata["type"] == "config" {
+		return false
+	}
+	if m.TestModeInfo.Consume == models.ConsumeCursorSaturate && m.StatesLifetime() && !models.IsMessageDelivery(m) {
+		if own != nil && !own(m) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *shrinkingStrictEntry) tailFor(pk string, bucket []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool, mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, bool, bool) {
+	cs, hasCursor := mockDb.(integrations.MockCursor)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	cur := e.cursors[pk]
+	if cur > 0 && hasCursor && len(bucket) > 0 && bucket[0] != nil &&
+		bucket[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
+		if _, done := e.consumed[bucket[0].Name]; !done && !mockSpent(bucket[0].Name) && !spent(bucket[0]) {
+			if cs.MockCursorIndex(servedKeyFor(bucket[0], own != nil && own(bucket[0])), 2) == 0 {
+				cur = 0
+			}
+		}
+	}
+	skippedCursor := e.consumedCount[pk] < cur
 	for cur < len(bucket) {
 		m := bucket[cur]
 		if m == nil {
@@ -2325,25 +2423,39 @@ func (e *shrinkingStrictEntry) tailFor(pk string, bucket []*models.Mock, mockSpe
 			cur++
 			continue
 		}
+		if statefulMocks && hasCursor && m.TestModeInfo.Consume == models.ConsumeCursorSaturate &&
+			cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) > 0 {
+			skippedCursor = true
+			cur++
+			continue
+		}
 		break
 	}
 	e.cursors[pk] = cur
 	if cur >= len(bucket) {
-		return nil, false
+		return nil, false, false
 	}
-	// If every consumed mock on this route lies strictly before cur, bucket[cur:]
-	// contains zero consumed mocks and can be handed off with zero allocations.
-	if e.consumedCount[pk] != cur {
-		return nil, false
+	// If the leading unconsumed mock is not a per-test non-reuse entry (e.g.
+	// session/config/open-at-stop/ConsumeReuse), fall back to the full read.
+	lead := bucket[cur]
+	if lead.TestModeInfo.Lifetime != models.LifetimePerTest || isOpenAtStop(lead) ||
+		lead.TestModeInfo.Consume == models.ConsumeReuse ||
+		(lead.Spec.Metadata != nil && lead.Spec.Metadata["type"] == "config") {
+		return nil, false, false
 	}
-	return bucket[cur:], true
+	// If any non-cursor mock after cur was already consumed out-of-order,
+	// fall back to the full read so consumed mocks are never re-examined.
+	if e.consumedCount[pk] > cur {
+		return nil, false, false
+	}
+	return bucket[cur:], skippedCursor, true
 }
 
-func (e *shrinkingStrictEntry) markConsumed(pk string, m *models.Mock) {
+func (e *shrinkingStrictEntry) markConsumed(pk string, m *models.Mock, own func(*models.Mock) bool, mockSpent func(string) bool) {
 	if m == nil || m.Name == "" {
 		return
 	}
-	if m.TestModeInfo.Lifetime != models.LifetimePerTest || m.TestModeInfo.Consume == models.ConsumeReuse {
+	if !willDeletePerTestOnClaim(m, own) && (mockSpent == nil || !mockSpent(m.Name)) {
 		return
 	}
 	e.mu.Lock()
@@ -2356,6 +2468,9 @@ func (e *shrinkingStrictEntry) markConsumed(pk string, m *models.Mock) {
 
 func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, retry bool, err error) {
 	if input == nil || input.url == nil || len(input.body) == 0 || bytes.IndexByte(input.body, '[') >= 0 {
+		return nil, false, nil
+	}
+	if input.method == http.MethodGet || input.method == http.MethodHead {
 		return nil, false, nil
 	}
 	if n.noiseStrict || (n.noiseEngine != nil && n.noiseEngine.DetectionEnabled()) || integrations.ExactServing(mockDb) || integrations.S12Background(mockDb) {
@@ -2382,10 +2497,6 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 	if len(bucket) == 0 {
 		return nil, false, nil
 	}
-	tail, tailOK := entry.tailFor(pk, bucket, mockSpentOf(mockDb), spentReaderOf(mockDb))
-	if !tailOK || len(tail) == 0 {
-		return nil, false, nil
-	}
 	var own func(*models.Mock) bool
 	if to, okTO := mockDb.(integrations.TestOwner); okTO {
 		own = to.OwnedByOpenTest
@@ -2393,6 +2504,20 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 		own = func(m *models.Mock) bool {
 			_, ok := entry.perTestSet[m]
 			return ok
+		}
+	}
+	tail, skippedCursor, tailOK := entry.tailFor(pk, bucket, own, mockDb, statefulMocks, mockSpentOf(mockDb), spentReaderOf(mockDb))
+	if !tailOK || len(tail) == 0 {
+		return nil, false, nil
+	}
+	// If earlier ConsumeCursorSaturate recordings in this bucket were skipped
+	// only because their cursor advanced (still kept in store), never let a
+	// cross-host or other-known-login mock in tail answer ahead of an earlier
+	// same-host/same-login recording that could saturate.
+	if skippedCursor {
+		cls, _, _ := classifyLoginForMock(input, tail[0], n)
+		if cls == loginOtherKnown || !sameDestination(live, recordedDestination(tail[0])) {
+			return nil, false, nil
 		}
 	}
 	matchCtx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
@@ -2410,7 +2535,7 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 			return nil, true, nil
 		}
 		if binServed != nil {
-			entry.markConsumed(pk, binServed)
+			entry.markConsumed(pk, binServed, own, mockSpentOf(mockDb))
 			return binServed, false, nil
 		}
 	}
@@ -2426,7 +2551,7 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 		return nil, true, nil
 	}
 	if dynServed != nil {
-		entry.markConsumed(pk, dynServed)
+		entry.markConsumed(pk, dynServed, own, mockSpentOf(mockDb))
 		return dynServed, false, nil
 	}
 	return nil, false, nil
