@@ -284,6 +284,13 @@ func (op *overlapPlan) initOverlapExactMatch(
 		}
 		var remCap []int
 		workBudget := bounds.maxWorkSteps
+		loggedWorkBound := false
+		noteWorkBound := func() {
+			if !loggedWorkBound {
+				noteFallback("work_step_bound")
+				loggedWorkBound = true
+			}
+		}
 
 		if hasCounts {
 			if anyUnfit {
@@ -298,7 +305,7 @@ func (op *overlapPlan) initOverlapExactMatch(
 				}
 				forcedPairs, feasible, limitHit := solveOverlapForcedOwners(openIdxs, fitTests, remCap, &workBudget)
 				if limitHit {
-					noteFallback("work_step_bound")
+					noteWorkBound()
 					hasCounts = false
 				} else if !feasible {
 					noteFallback("no_allowed_assignment")
@@ -337,7 +344,7 @@ func (op *overlapPlan) initOverlapExactMatch(
 				progressedAny := false
 				for iter := 0; iter < kM; iter++ {
 					if workBudget <= 0 {
-						noteFallback("work_step_bound")
+						noteWorkBound()
 						return progressedAny
 					}
 					var openCalls []OverlapOpenCall
@@ -412,7 +419,7 @@ func (op *overlapPlan) initOverlapExactMatch(
 									localForced[lm] = -1
 									remCap[tIdx]++
 									if limitHit {
-										noteFallback("work_step_bound")
+										noteWorkBound()
 										return progressedAny
 									}
 									continue
@@ -531,13 +538,20 @@ func logOverlapExactMatchFallbacks(logger *zap.Logger, testSetID string, solved 
 		return
 	}
 	totalSkipped := 0
+	nonMissing := 0
 	for _, reason := range order {
 		n := counts[reason]
 		totalSkipped += n
+		if reason != "missing_mappings" {
+			nonMissing += n
+		}
 		logger.Debug("overlap exact-count matching fell back to default overlap handling",
 			zap.String("testSetID", testSetID),
 			zap.String("reason", reason),
 			zap.Int("skippedComponents", n))
+	}
+	if nonMissing == 0 {
+		return
 	}
 	logger.Info("overlap exact-count matching left some overlap groups on default ordering",
 		zap.String("testSetID", testSetID),

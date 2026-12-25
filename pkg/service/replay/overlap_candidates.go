@@ -140,6 +140,8 @@ type overlapPlan struct {
 	hasForced                bool
 	forcedOwner              []int32
 	winHasOpen               []bool
+	winSelected              []bool
+	compUngrouped            [][]int32
 	shapeStats               overlapShapePlanStats
 	mockComp                 []int32
 	mockUncertain            []bool
@@ -439,6 +441,28 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 		prefixEnd2: prefixEnd2,
 		mocks:      mocks,
 	}
+	if r.config != nil {
+		selList := r.config.Test.SelectedTests[testSetID]
+		ignList := r.config.Test.IgnoredTests[testSetID]
+		if len(selList) > 0 || len(ignList) > 0 {
+			selMap := make(map[string]bool, len(selList))
+			for _, n := range selList {
+				selMap[n] = true
+			}
+			ignMap := make(map[string]bool, len(ignList))
+			for _, n := range ignList {
+				ignMap[n] = true
+			}
+			ws := make([]bool, len(wins))
+			for i, w := range wins {
+				if ignMap[w.test] {
+					continue
+				}
+				ws[i] = len(selMap) == 0 || selMap[w.test]
+			}
+			op.winSelected = ws
+		}
+	}
 	shapeStats := op.initOverlapShapePlan(fromWindows, mockObjs)
 	op.shapeStats = shapeStats
 	ansResolver := overlapAnswerEvidenceResolver
@@ -697,6 +721,11 @@ func (p *exactPlan) isOverlapShared(mockName string) bool {
 	if op.hasGroups && int(mIdx) < len(op.mockGroup) && op.mockGroup[mIdx] >= 0 {
 		return true
 	}
+	if int(mIdx) < len(op.mockComp) {
+		if c := op.mockComp[mIdx]; c >= 0 && int(c) < len(op.compSize) && op.compSize[c] >= 2 {
+			return true
+		}
+	}
 	at := op.mocks[mIdx].at
 	if op.atHasStrictOverlap(at) {
 		return true
@@ -743,6 +772,9 @@ func (p *exactPlan) inOverlapGroup(mockName, testID string) bool {
 		return true
 	}
 	if op.hasGroups && int(mIdx) < len(op.mockGroup) && op.mockGroup[mIdx] >= 0 && op.mockComp[mIdx] >= 0 && op.compID[wIdx] == op.mockComp[mIdx] {
+		return true
+	}
+	if int(mIdx) < len(op.mockComp) && op.mockComp[mIdx] >= 0 && int(op.mockComp[mIdx]) < len(op.compSize) && op.compSize[op.mockComp[mIdx]] >= 2 && op.compID[wIdx] == op.mockComp[mIdx] {
 		return true
 	}
 	w := op.wins[wIdx]

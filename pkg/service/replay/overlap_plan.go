@@ -1738,7 +1738,27 @@ func (p *exactPlan) noteOverlapDone(name string, consumed []models.MockState) {
 // window moves to Concurrent, all of wIdx's own ungrouped recordings in the
 // same overlap component also go through Concurrent in recorded order so
 // Owned never jumps ahead of an earlier ungrouped recording in Concurrent.
+func (op *overlapPlan) winIsSelected(wIdx int32) bool {
+	return op.winSelected == nil || (int(wIdx) >= 0 && int(wIdx) < len(op.winSelected) && op.winSelected[wIdx])
+}
+
 func (op *overlapPlan) markUngroupedComponentsLocked(mockGroup []int32) {
+	if len(op.compSize) > 0 && len(op.mockComp) == len(op.mocks) {
+		var compUngrouped [][]int32
+		for mIdx, c := range op.mockComp {
+			if c < 0 || int(c) >= len(op.compSize) || op.compSize[c] < 2 {
+				continue
+			}
+			if len(mockGroup) > 0 && mockGroup[mIdx] >= 0 {
+				continue
+			}
+			if compUngrouped == nil {
+				compUngrouped = make([][]int32, len(op.compSize))
+			}
+			compUngrouped[c] = append(compUngrouped[c], int32(mIdx))
+		}
+		op.compUngrouped = compUngrouped
+	}
 	if !op.fromWindows || len(op.mockUncertain) == 0 {
 		return
 	}
@@ -1941,7 +1961,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	var groupSawEarlierOpen2a map[int32]bool
 	var deferForcedTo2a map[int]bool
 
-	var n1, n2a, n2b int
+	var n1, n2a, n2b, n2bForced int
 	for i := startIdx; i < endIdx; i++ {
 		gID := int32(-1)
 		if op.hasGroups {
@@ -1984,8 +2004,12 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 					op.shapeInWinFree[gID]++
 					n2a++
 				default:
-					// Recording is proven forced to another unfinished/unselected
-					// test: neither exposed in Pass 2b nor counted as free for wIdx.
+					// Recording is forced to another unfinished test: hide it
+					// when that owner is unselected/ignored; otherwise offer it
+					// dead last so a reordered test is not refused a lazy call.
+					if op.winIsSelected(forced) {
+						n2bForced++
+					}
 				}
 				continue
 			}
@@ -2011,17 +2035,27 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			}
 			continue
 		}
-		if op.consumedBy[i] >= 0 {
+		// Keep ungrouped recordings already taken by another test visible in
+		// the candidate list so read-only cold-cache repeat (AllowNames) can
+		// serve them to their owner (e.g. singleflight GETs); only skip ones
+		// already consumed by wIdx itself.
+		if op.consumedBy[i] == wIdx {
 			continue
 		}
 		if forced := op.forcedOwnerOf(i); forced >= 0 {
 			switch {
 			case forced == wIdx:
-				n1++
+				if op.consumedBy[i] >= 0 {
+					n2a++
+				} else {
+					n1++
+				}
 			case op.finished[forced]:
 				n2a++
 			default:
-				// Proven forced to another unfinished/unselected test: never exposed.
+				if op.winIsSelected(forced) {
+					n2bForced++
+				}
 			}
 			continue
 		}
@@ -2046,11 +2080,15 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 		}
 	}
 
-	capHint := n1 + n2a + n2b
+	capHint := n1 + n2a + n2b + n2bForced
 	if needFallback {
 		capHint += overlapComponentFallbackCap
 	}
-	if capHint == 0 {
+	hasPreWinSlot := false
+	if c := op.compID[wIdx]; c >= 0 && int(c) < len(op.compUngrouped) && len(op.compUngrouped[c]) > 0 {
+		hasPreWinSlot = true
+	}
+	if capHint == 0 && !hasPreWinSlot {
 		return nil
 	}
 	out := make([]string, 0, capHint)
@@ -2092,18 +2130,22 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	// Unplanned and finished-test leftover recordings in window (uncapped).
 	if n2a > 0 {
 		for i := startIdx; i < endIdx; i++ {
-			if op.consumedBy[i] >= 0 {
-				continue
-			}
-			if forced := op.forcedOwnerOf(i); forced >= 0 {
-				if (forced == wIdx && deferForcedTo2a[i]) || (forced != wIdx && op.finished[forced]) {
-					out = append(out, op.mocks[i].name)
-				}
-				continue
-			}
 			gID := int32(-1)
 			if op.hasGroups {
 				gID = op.mockGroup[i]
+			}
+			if gID >= 0 {
+				if op.consumedBy[i] >= 0 {
+					continue
+				}
+			} else if op.consumedBy[i] == wIdx {
+				continue
+			}
+			if forced := op.forcedOwnerOf(i); forced >= 0 {
+				if (forced == wIdx && (deferForcedTo2a[i] || (gID < 0 && op.consumedBy[i] >= 0))) || (forced != wIdx && op.finished[forced]) {
+					out = append(out, op.mocks[i].name)
+				}
+				continue
 			}
 			if gID >= 0 {
 				egID := op.mockExactGroup[i]
@@ -2153,12 +2195,33 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 		}
 	}
 
+	// In-window recordings forced to another selected unfinished test: emitted
+	// dead last so a reordered test needing a lazy once-per-process call is
+	// still answered while unselected/ignored owners' forced calls stay hidden.
+	if n2bForced > 0 {
+		for i := startIdx; i < endIdx; i++ {
+			gID := int32(-1)
+			if op.hasGroups {
+				gID = op.mockGroup[i]
+			}
+			if gID >= 0 && op.consumedBy[i] >= 0 {
+				continue
+			}
+			if gID < 0 && op.consumedBy[i] == wIdx {
+				continue
+			}
+			if forced := op.forcedOwnerOf(i); forced >= 0 && forced != wIdx && !op.finished[forced] && op.winIsSelected(forced) {
+				out = append(out, op.mocks[i].name)
+			}
+		}
+	}
+
 	// Component fallback: nearest unused recordings of low-free shape groups in
 	// the same connected overlap component outside [w.start, w.end].
 	if needFallback {
-		isOtherForcedUnfinished := func(mIdx int32) bool {
+		isOtherForcedUnselected := func(mIdx int32) bool {
 			f := op.forcedOwnerOf(int(mIdx))
-			return f >= 0 && f != wIdx && !op.finished[f]
+			return f >= 0 && f != wIdx && !op.finished[f] && !op.winIsSelected(f)
 		}
 		for _, gID := range touched {
 			inWinFree := op.shapeInWinFree[gID]
@@ -2175,10 +2238,10 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				want = 1
 			}
 			for added := 0; added < want && (left >= 0 || right < len(idxs)); {
-				for left >= 0 && (op.consumedBy[idxs[left]] >= 0 || isOtherForcedUnfinished(idxs[left])) {
+				for left >= 0 && (op.consumedBy[idxs[left]] >= 0 || isOtherForcedUnselected(idxs[left])) {
 					left--
 				}
-				for right < len(idxs) && (op.consumedBy[idxs[right]] >= 0 || isOtherForcedUnfinished(idxs[right])) {
+				for right < len(idxs) && (op.consumedBy[idxs[right]] >= 0 || isOtherForcedUnselected(idxs[right])) {
 					right++
 				}
 				if left < 0 && right >= len(idxs) {
@@ -2201,6 +2264,61 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 					out = append(out, op.mocks[idxs[right]].name)
 					right++
 				}
+				added++
+			}
+		}
+	}
+
+	// Pre-window ungrouped recordings of earlier-started overlapping selected
+	// unfinished tests (e.g. a once-per-process lazy OAuth token POST or gRPC
+	// config fetch recorded in an outer test before an inner test's window
+	// opened, when inner-first runs the inner test before the outer test).
+	if hasPreWinSlot {
+		c := op.compID[wIdx]
+		ws := int(op.compWinStart[c])
+		minEarlierStart := int64(0)
+		hasEarlierUnfinished := false
+		for u := int(wIdx) - 1; u >= ws && op.prefixEnd1[u] >= w.start; u-- {
+			if op.finished[u] || !op.winIsSelected(int32(u)) {
+				continue
+			}
+			uw := op.wins[u]
+			if uw.start < w.start && uw.end > w.start {
+				if !hasEarlierUnfinished || uw.start < minEarlierStart {
+					minEarlierStart = uw.start
+					hasEarlierUnfinished = true
+				}
+			}
+		}
+		if hasEarlierUnfinished {
+			ug := op.compUngrouped[c]
+			hi := sort.Search(len(ug), func(pos int) bool { return op.mocks[ug[pos]].at >= w.start })
+			lo := sort.Search(hi, func(pos int) bool { return op.mocks[ug[pos]].at >= minEarlierStart })
+			added := 0
+			for pos := lo; pos < hi && added < overlapComponentFallbackCap; pos++ {
+				mIdx := ug[pos]
+				if op.consumedBy[mIdx] >= 0 {
+					continue
+				}
+				if f := op.forcedOwnerOf(int(mIdx)); f >= 0 && !op.winIsSelected(f) {
+					continue
+				}
+				at := op.mocks[mIdx].at
+				covered := false
+				for u := int(wIdx) - 1; u >= ws && op.prefixEnd1[u] >= w.start; u-- {
+					if op.finished[u] || !op.winIsSelected(int32(u)) {
+						continue
+					}
+					uw := op.wins[u]
+					if uw.start <= at && at <= uw.end && uw.start < w.start && uw.end > w.start {
+						covered = true
+						break
+					}
+				}
+				if !covered {
+					continue
+				}
+				out = append(out, op.mocks[mIdx].name)
 				added++
 			}
 		}
