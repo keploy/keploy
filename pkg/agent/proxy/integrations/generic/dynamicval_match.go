@@ -2159,11 +2159,23 @@ func hashChunksSHA256(chunks [][]byte) ([32]byte, int) {
 // concurrent identical live requests.
 func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, updated *models.Mock, useOutsidePool, outside bool, reqBuff [][]byte, reqKey uint64) bool {
 	if outside || integrations.OutsideTestView(db) {
-		return consumeGenericMock(serving, db, matched, updated, useOutsidePool, false)
+		if !consumeGenericMock(serving, db, matched, updated, useOutsidePool, false) {
+			return false
+		}
+		if st, epoch, _, _ := getGenericDynamicEcho(db); st != nil && matched != nil && matched.Name != "" {
+			st.markWholeOwnConsumed(epoch, matched.Name)
+		}
+		return true
 	}
 	st, epoch, scopeKey, hasScope := getGenericDynamicEcho(db)
 	if st == nil || !hasScope {
-		return consumeGenericMock(serving, db, matched, updated, useOutsidePool, false)
+		if !consumeGenericMock(serving, db, matched, updated, useOutsidePool, false) {
+			return false
+		}
+		if st != nil && matched != nil && matched.Name != "" {
+			st.markWholeOwnConsumed(epoch, matched.Name)
+		}
+		return true
 	}
 	// Hash live request bytes and extract CQL prep ID outside locks so
 	// multi-KB payloads never contend on the state mutex. Never hold a parser
@@ -8575,23 +8587,34 @@ func matchSTOMPSendPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep
 	liveF, okL := parseSTOMPSendFrame(livePrep.raw)
 	if !okR && !okL {
 		if startsWithSTOMPSendFrame(recPrep.raw) || startsWithSTOMPSendFrame(livePrep.raw) {
-			if _, okUR := splitSTOMPSendUnits(recPrep.raw); okUR {
-				return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
+			if rUnits, okUR := splitSTOMPSendUnits(recPrep.raw); okUR {
+				if lUnits, okUL := splitSTOMPSendUnits(livePrep.raw); okUL && len(rUnits) == len(lUnits) && len(rUnits) >= 2 {
+					sess.strictWriteCommand = true
+					for i := range rUnits {
+						handled, v := matchSTOMPSendPayloadsWithPrep(sess, prepareGenericPayload(rUnits[i], false), prepareGenericPayload(lUnits[i], true))
+						if sess.aborted || !handled || v.isRefused() {
+							if v.isRefused() || sess.aborted {
+								return true, v
+							}
+							return true, refuseGeneric(reasonCommand, "stomp_joined_unit")
+						}
+					}
+					if sess.anyUnclear {
+						return true, unclearVerdict(sess.unclearField)
+					}
+					if sess.usedDyn {
+						return true, appMadeVerdict()
+					}
+					return true, sameVerdict()
+				}
 			}
-			if _, okUL := splitSTOMPSendUnits(livePrep.raw); okUL {
-				return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
-			}
+			return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
 		}
 		return false, genericMatchVerdict{}
 	}
 	if okR != okL {
 		if startsWithSTOMPSendFrame(recPrep.raw) && startsWithSTOMPSendFrame(livePrep.raw) {
-			if _, okUR := splitSTOMPSendUnits(recPrep.raw); okUR {
-				if _, okUL := splitSTOMPSendUnits(livePrep.raw); okUL {
-					return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
-				}
-			}
-			return false, genericMatchVerdict{}
+			return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
 		}
 		return true, refuseGeneric(reasonCommand, "stomp_frame_type")
 	}
@@ -8919,6 +8942,14 @@ func isStrictTopicClientIDChange(prevSeg, recSeg, liveSeg string) bool {
 		return false
 	}
 	prefix := recSeg[:rSep]
+	if isWhoOrBusinessPathSeg(prefix) {
+		return false
+	}
+	for _, tok := range strings.FieldsFunc(prefix, func(r rune) bool { return r == '-' || r == '_' }) {
+		if isWhoOrBusinessPathSeg(tok) {
+			return false
+		}
+	}
 	letters := 0
 	for i := 0; i < len(prefix); i++ {
 		c := prefix[i]
@@ -8944,7 +8975,7 @@ func isStrictTopicClientIDChange(prevSeg, recSeg, liveSeg string) bool {
 				c := s[i]
 				if c >= '0' && c <= '9' {
 					hasDigit = true
-				} else if !((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				} else if (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 					return false
 				}
 			}
@@ -8955,31 +8986,51 @@ func isStrictTopicClientIDChange(prevSeg, recSeg, liveSeg string) bool {
 	return isRandSuf(rSuf) && isRandSuf(lSuf)
 }
 
+func stripMQTTPingReqEdges(raw []byte) []byte {
+	for len(raw) >= 2 && raw[0] == 0xc0 && raw[1] == 0x00 {
+		raw = raw[2:]
+	}
+	return stripTrailingMQTTPingReq(raw)
+}
+
 func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
 	if recPrep == nil || livePrep == nil {
 		return false, genericMatchVerdict{}
 	}
-	recPkt, okR := parseMQTTPublishPacket(stripTrailingMQTTPingReq(recPrep.raw))
-	livePkt, okL := parseMQTTPublishPacket(stripTrailingMQTTPingReq(livePrep.raw))
+	rRaw := stripMQTTPingReqEdges(recPrep.raw)
+	lRaw := stripMQTTPingReqEdges(livePrep.raw)
+	recPkt, okR := parseMQTTPublishPacket(rRaw)
+	livePkt, okL := parseMQTTPublishPacket(lRaw)
 	if !okR && !okL {
-		if startsWithMQTTPublishPacket(recPrep.raw) || startsWithMQTTPublishPacket(livePrep.raw) {
-			if _, _, okUR := splitMQTTPublishUnits(recPrep.raw); okUR {
-				return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
+		if startsWithMQTTPublishPacket(rRaw) || startsWithMQTTPublishPacket(lRaw) {
+			if rUnits, _, okUR := splitMQTTPublishUnits(rRaw); okUR {
+				if lUnits, _, okUL := splitMQTTPublishUnits(lRaw); okUL && len(rUnits) == len(lUnits) && len(rUnits) >= 2 {
+					sess.strictWriteCommand = true
+					for i := range rUnits {
+						handled, v := matchMQTTPublishPayloadsWithPrep(sess, prepareGenericPayload(rUnits[i], false), prepareGenericPayload(lUnits[i], true))
+						if sess.aborted || !handled || v.isRefused() {
+							if v.isRefused() || sess.aborted {
+								return true, v
+							}
+							return true, refuseGeneric(reasonCommand, "mqtt_joined_unit")
+						}
+					}
+					if sess.anyUnclear {
+						return true, unclearVerdict(sess.unclearField)
+					}
+					if sess.usedDyn {
+						return true, appMadeVerdict()
+					}
+					return true, sameVerdict()
+				}
 			}
-			if _, _, okUL := splitMQTTPublishUnits(livePrep.raw); okUL {
-				return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
-			}
+			return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
 		}
 		return false, genericMatchVerdict{}
 	}
 	if okR != okL {
-		if startsWithMQTTPublishPacket(recPrep.raw) && startsWithMQTTPublishPacket(livePrep.raw) {
-			if _, _, okUR := splitMQTTPublishUnits(recPrep.raw); okUR {
-				if _, _, okUL := splitMQTTPublishUnits(livePrep.raw); okUL {
-					return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
-				}
-			}
-			return false, genericMatchVerdict{}
+		if startsWithMQTTPublishPacket(rRaw) && startsWithMQTTPublishPacket(lRaw) {
+			return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
 		}
 		return true, refuseGeneric(reasonCommand, "mqtt_packet_type")
 	}

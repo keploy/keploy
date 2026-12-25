@@ -2024,10 +2024,14 @@ func extractLeadingBoltRunCypher(buf []byte) (string, bool) {
 		return "", false
 	}
 	chunkLen := int(binary.BigEndian.Uint16(buf[0:2]))
-	if chunkLen < 3 || 2+chunkLen > len(buf) {
+	if chunkLen < 3 {
 		return "", false
 	}
-	msg := buf[2 : 2+chunkLen]
+	chunkEnd := 2 + chunkLen
+	if chunkEnd > len(buf) {
+		chunkEnd = len(buf)
+	}
+	msg := buf[2:chunkEnd]
 	// PackStream tiny struct (0xb0..0xbf) with RUN tag 0x10.
 	if len(msg) < 3 || (msg[0]&0xf0) != 0xb0 || msg[1] != 0x10 {
 		return "", false
@@ -2135,8 +2139,8 @@ func genericOutsideWriteShape(reqBuff [][]byte) string {
 
 // isGenericOutsideWriteRequest narrowly classifies explicit mutating write
 // requests for outside-of-test changed-write enforcement (MQTT PUBLISH, STOMP
-// SEND, AMQP basic.publish, LDAP Modify/Add/Del/ModifyDN, CQL BATCH/EXECUTE
-// and explicit DML/DDL QUERY, Bolt mutating RUN, Memcached binary writes,
+// SEND, AMQP basic.publish, LDAP Modify/Add/Del/ModifyDN, CQL BATCH and
+// explicit DML/DDL QUERY, Bolt mutating RUN, Memcached binary writes,
 // Redis RESP writes, and explicit SQL/JSON write commands). Opaque binary
 // probes, session SET commands, and unrecognized calls return false so reads
 // and polls keep their existing outside-test behavior.

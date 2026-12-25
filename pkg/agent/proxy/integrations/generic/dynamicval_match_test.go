@@ -10637,3 +10637,203 @@ func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
 		}
 	})
 }
+
+func TestGenericStrict_TopicPrefixMixedFramesAndMaxBoltChunk(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	mkBinMock := func(name string, req, resp []byte, lifetime models.Lifetime, filtered bool, ts time.Time) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: ts,
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(req)}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(resp)}}}},
+			},
+			TestModeInfo: models.TestModeInfo{
+				IsFiltered: filtered,
+				Lifetime:   lifetime,
+			},
+		}
+	}
+	mkMQTTQoS0 := func(topic, payload string) []byte {
+		var body []byte
+		body = append(body, byte(len(topic)>>8), byte(len(topic)))
+		body = append(body, topic...)
+		body = append(body, payload...)
+		out := []byte{0x30}
+		rem := len(body)
+		for {
+			b := byte(rem % 128)
+			rem /= 128
+			if rem > 0 {
+				b |= 0x80
+			}
+			out = append(out, b)
+			if rem == 0 {
+				break
+			}
+		}
+		return append(out, body...)
+	}
+	mkSTOMPSend := func(dest, body string) []byte {
+		return []byte("SEND\ndestination:" + dest + "\n\n" + body + "\x00")
+	}
+
+	// Tenant/org/account prefixes inside a topic or destination segment MUST
+	// refuse even when prevSeg is neutral ("events", "queue", "topic", or "").
+	t.Run("topic_and_dest_who_prefix_refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			rec  []byte
+			live []byte
+		}{
+			{"mqtt_events_tenant", mkMQTTQoS0("events/tenant-10/orders", `{"ok":true}`), mkMQTTQoS0("events/tenant-20/orders", `{"ok":true}`)},
+			{"mqtt_root_tenant", mkMQTTQoS0("tenant-10/orders", `{"ok":true}`), mkMQTTQoS0("tenant-20/orders", `{"ok":true}`)},
+			{"mqtt_events_account", mkMQTTQoS0("events/account-100/orders", `{"ok":true}`), mkMQTTQoS0("events/account-200/orders", `{"ok":true}`)},
+			{"stomp_queue_tenant", mkSTOMPSend("/queue/tenant-10/orders", `{"ok":true}`), mkSTOMPSend("/queue/tenant-20/orders", `{"ok":true}`)},
+			{"stomp_topic_org", mkSTOMPSend("/topic/org-10/events", `{"ok":true}`), mkSTOMPSend("/topic/org-20/events", `{"ok":true}`)},
+		} {
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			m := mkBinMock("m-"+tc.name, tc.rec, []byte("ack"), models.LifetimePerTest, true, recAt)
+			mm.SetMocksWithWindow([]*models.Mock{m}, nil, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactTest("T-"+tc.name, []*models.Mock{m})
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{tc.live}, mm); err == nil && ok {
+				t.Fatalf("%s MUST refuse WHO-prefixed topic/destination change, got resp=%v", tc.name, resp)
+			}
+		}
+	})
+
+	// Leading PINGREQ+PUBLISH, mixed PUBLISH+DISCONNECT, and mixed SEND+ACK MUST
+	// NOT fall through to matchBinaryFramedTextRuns with strictWriteCommand=false,
+	// while coalesced outside startup writes [P1(newUUID), P2(newUUID)] MUST serve.
+	t.Run("leading_pingreq_mixed_frames_refuse_and_outside_coalesced_serves", func(t *testing.T) {
+		pT1 := mkMQTTQoS0("events/orders", `{"tenant":"t1","status":"PAID"}`)
+		pT2 := mkMQTTQoS0("events/orders", `{"tenant":"t2","status":"PAID"}`)
+		for _, tc := range []struct {
+			name string
+			rec  []byte
+			live []byte
+		}{
+			{"leading_pingreq_mqtt", append([]byte{0xc0, 0x00}, pT1...), append([]byte{0xc0, 0x00}, pT2...)},
+			{"mixed_mqtt_disconnect", append(append([]byte{}, pT1...), 0xe0, 0x00), append(append([]byte{}, pT2...), 0xe0, 0x00)},
+			{"mixed_stomp_ack", append(mkSTOMPSend("/queue/orders", `{"tenant":"t1"}`), []byte("ACK\nid:1\n\n\x00")...), append(mkSTOMPSend("/queue/orders", `{"tenant":"t2"}`), []byte("ACK\nid:1\n\n\x00")...)},
+		} {
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			m := mkBinMock("m-"+tc.name, tc.rec, []byte("ack"), models.LifetimePerTest, true, recAt)
+			mm.SetMocksWithWindow([]*models.Mock{m}, nil, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactTest("T-"+tc.name, []*models.Mock{m})
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{tc.live}, mm); err == nil && ok {
+				t.Fatalf("%s MUST refuse changed tenant t1->t2, got resp=%v", tc.name, resp)
+			}
+		}
+
+		// Outside coalesced startup write [P1(newUUID), P2(newUUID)] MUST serve
+		// once on unused unowned mock, then refuse on 2nd call and on business change.
+		recCoal := append(
+			mkMQTTQoS0("events/boot", `{"id":"9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e","status":"PAID"}`),
+			mkMQTTQoS0("events/boot", `{"id":"4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d","status":"PAID"}`)...,
+		)
+		liveCoalOK := append(
+			mkMQTTQoS0("events/boot", `{"id":"3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30","status":"PAID"}`),
+			mkMQTTQoS0("events/boot", `{"id":"7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d","status":"PAID"}`)...,
+		)
+		liveCoalBiz := append(
+			mkMQTTQoS0("events/boot", `{"id":"3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30","status":"PAID"}`),
+			mkMQTTQoS0("events/boot", `{"id":"7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d","status":"REFUNDED"}`)...,
+		)
+		mCoal := mkBinMock("unowned-boot-coal", recCoal, []byte("ack-coal"), models.LifetimeSession, false, recAt)
+		mmCoal := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmCoal.Close)
+		mmCoal.SetExactMatching(true)
+		mmCoal.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmCoal.SetMocksWithWindow(nil, []*models.Mock{mCoal}, models.BaseTime, recAt.Add(time.Hour))
+		mmCoal.ServeExactPool(models.PoolKeyNone, []string{mCoal.Name})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveCoalBiz}, mmCoal); err == nil && ok {
+			t.Fatalf("outside coalesced business change MUST refuse, got resp=%v", resp)
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveCoalOK}, mmCoal); err != nil || !ok {
+			t.Fatalf("outside coalesced startup write with fresh UUIDs MUST serve unused unowned mock: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveCoalOK}, mmCoal); err == nil && ok {
+			t.Fatalf("second outside coalesced startup write MUST refuse spent mock, got resp=%v", resp)
+		}
+	})
+
+	// Bolt RUN with max chunk length 0xffff (65535 + 2 header = 65537 > maxInspect)
+	// MUST still be classified as an outside write (spent mock refused on 2nd call).
+	t.Run("bolt_max_chunk_0xffff_classified_as_outside_write", func(t *testing.T) {
+		mkBigBolt := func(uid string) []byte {
+			cypher := "CREATE (n:Job {id: '" + uid + "', pad: '" + strings.Repeat("a", 65600) + "'}) RETURN n"
+			msg := make([]byte, 0, 7+len(cypher))
+			msg = append(msg, 0xb1, 0x10, 0xd2)
+			var lb [4]byte
+			binary.BigEndian.PutUint32(lb[:], uint32(len(cypher)))
+			msg = append(msg, lb[:]...)
+			msg = append(msg, []byte(cypher)...)
+			var framed []byte
+			for off := 0; off < len(msg); {
+				n := len(msg) - off
+				if n > 0xffff {
+					n = 0xffff
+				}
+				var ch [2]byte
+				binary.BigEndian.PutUint16(ch[:], uint16(n))
+				framed = append(framed, ch[:]...)
+				framed = append(framed, msg[off:off+n]...)
+				off += n
+			}
+			return append(framed, 0x00, 0x00)
+		}
+		mBolt := mkBinMock("unowned-big-bolt", mkBigBolt("9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e"), []byte("bolt-ack"), models.LifetimeSession, false, recAt)
+		mmBolt := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmBolt.Close)
+		mmBolt.SetExactMatching(true)
+		mmBolt.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmBolt.SetMocksWithWindow(nil, []*models.Mock{mBolt}, models.BaseTime, recAt.Add(time.Hour))
+		mmBolt.ServeExactPool(models.PoolKeyNone, []string{mBolt.Name})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBigBolt("3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30")}, mmBolt); err != nil || !ok {
+			t.Fatalf("first max-chunk 0xffff Bolt RUN MUST serve unused mock: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBigBolt("7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")}, mmBolt); err == nil && ok {
+			t.Fatalf("second max-chunk 0xffff Bolt RUN MUST refuse spent mock, got resp=%v", resp)
+		}
+	})
+
+	// Door (a) whole-consumed joined mock in Test 1 MUST NOT be double-consumed
+	// via the cross-test RangeAllRecordedSet scan in Test 2.
+	t.Run("whole_consumed_joined_mock_not_double_consumed_cross_test", func(t *testing.T) {
+		pOne := mkMQTTQoS0("events/cross", `{"tenant":"acme","status":"PAID"}`)
+		joined := append(append(append([]byte{}, pOne...), pOne...), 0xc0, 0x00)
+		mJoined := mkBinMock("m-joined-door-a", joined, []byte{0xd0, 0x00}, models.LifetimePerTest, true, recAt)
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			cp := mJoined.DeepCopy()
+			visit(cp.Name, func() (*models.Mock, error) { return cp, nil })
+			return nil
+		})
+		mm.SetMocksWithWindow([]*models.Mock{mJoined}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactTest("T-whole-1", []*models.Mock{mJoined})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{joined}, mm); err != nil || !ok {
+			t.Fatalf("Test 1 whole Door (a) consume MUST serve: ok=%v err=%v", ok, err)
+		}
+		// Test 2 has no own mocks: cross-test scan MUST skip m-joined-door-a
+		// because it was already whole-consumed in Test 1.
+		mm.ServeExactTest("T-whole-2", nil)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{pOne}, mm); err == nil && ok {
+			t.Fatalf("Test 2 MUST NOT double-consume whole-consumed joined mock via cross-test scan, got resp=%v", resp)
+		}
+	})
+}
