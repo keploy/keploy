@@ -2038,6 +2038,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !claimed {
 			return nil, true, nil
 		}
+		if st := servedInReplayFor(db); st != nil {
+			st.recordWordClaim(m, input.body)
+		}
 		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
 			cs.AdvanceMockCursor(servedKeyFor(m, isOwn), 0, 2)
 		}
@@ -2255,6 +2258,11 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if pi == 0 &&
 			((baseOpts.IndexIncomplete && cand.allUnclearIndexIncomp && (!cand.hasClockMismatch || maxEqual == 0)) ||
 				(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque)) {
+			if !n.noiseStrict && len(input.body) > 0 && m.Spec.HTTPReq != nil {
+				if d, cmp := bodyWordSkeletonDiffs(input.body, recordedBody(m.Spec.HTTPReq)); cmp > 0 && d > 0 {
+					return nil, false, nil
+				}
+			}
 			return claimFastCandidate(m, isOwn, cand, elb)
 		}
 		if bestUnclear == nil ||
@@ -2264,6 +2272,11 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 	}
 	if bestUnclear != nil {
+		if !n.noiseStrict && len(input.body) > 0 && bestUnclear.m != nil && bestUnclear.m.Spec.HTTPReq != nil {
+			if d, cmp := bodyWordSkeletonDiffs(input.body, recordedBody(bestUnclear.m.Spec.HTTPReq)); cmp > 0 && d > 0 {
+				return nil, false, nil
+			}
+		}
 		return claimFastCandidate(bestUnclear.m, bestUnclear.isOwn, bestUnclear.cand, elb)
 	}
 	return nil, false, nil
@@ -2497,6 +2510,9 @@ func (h *HTTP) strictLastDoorServe(
 	}
 	if !claimed {
 		return nil, true, nil
+	}
+	if st := servedInReplayFor(mockDb); st != nil {
+		st.recordWordClaim(picked, input.body)
 	}
 	if commit != nil {
 		commit()

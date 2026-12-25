@@ -155,6 +155,8 @@ type servedInReplayTracker struct {
 	served            map[string]struct{}
 	servedByLookalike map[string]struct{}
 	servedDateSig     map[string]string
+	takenByOtherWords map[string]*models.Mock
+	reclaimedOnce     map[string]bool
 	hooked            bool
 }
 
@@ -186,6 +188,8 @@ func servedInReplayFor(mockDb integrations.MockMemDb) *servedInReplayTracker {
 		tr.served = nil
 		tr.servedByLookalike = nil
 		tr.servedDateSig = nil
+		tr.takenByOtherWords = nil
+		tr.reclaimedOnce = nil
 	}
 	needHook := !tr.hooked
 	if needHook {
@@ -199,6 +203,8 @@ func servedInReplayFor(mockDb integrations.MockMemDb) *servedInReplayTracker {
 			tr.served = nil
 			tr.servedByLookalike = nil
 			tr.servedDateSig = nil
+			tr.takenByOtherWords = nil
+			tr.reclaimedOnce = nil
 			tr.hooked = false
 			tr.mu.Unlock()
 		})
@@ -1970,6 +1976,11 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || m.TestModeInfo.Concurrent {
 				return false
 			}
+			if len(input.body) > 0 && m != nil && m.Spec.HTTPReq != nil {
+				if wDiffs, wCmp := bodyWordSkeletonDiffs(input.body, recordedBody(m.Spec.HTTPReq)); wCmp > 0 && wDiffs > 0 {
+					return false
+				}
+			}
 			// When field marks are present, a 1-diff own candidate is
 			// unbeatable because Exact Door already ruled out 0-diff fits,
 			// own beats non-own, and same-test ties use recorded order.
@@ -2891,6 +2902,10 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 	}
 
+	if len(appCands)+len(unclearCands) > 1 && len(input.body) > 0 {
+		appCands, unclearCands = narrowDynamicCandsByWordSkeleton(input, live, n, appCands, unclearCands)
+	}
+
 	var chosen []dynamicMatchCandidate
 	isUnclear := false
 	if !marks.isEmpty() {
@@ -3160,6 +3175,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 		return nil, nil, false, nil
 	}
+	if !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 {
+		fits = narrowFitsByWordSkeleton(input, live, n, fits)
+	}
 	if !isUnclear && len(fits) > 1 {
 		// Among fits that passed login/host ranking, an unserved recording
 		// takes precedence over one already served in this replay (so fixed
@@ -3291,6 +3309,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		} else {
 			servedTracker.recordServedByLookalikeWithDateSig(picked.Name, liveDateSig)
 		}
+		servedTracker.recordWordClaim(picked, input.body)
 	}
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/variables"
 )
@@ -207,6 +208,93 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 					if bgMinSlots := minPoolSlots(bgPool); bgMinSlots >= 0 && bgMinSlots < ownMinSlots {
 						return false
 					}
+				}
+			}
+		}
+	}
+	// Do not hide a background/worker recording whose real fixed words match
+	// the live request strictly better than every noise-marked own recording
+	// (e.g., scheduler "heartbeat" vs open test's noise-marked "order placed").
+	if !schemaNoiseStrict && len(input.body) > 0 && !envrewrite.Active(ctx) {
+		live := liveDestination(ctx, input)
+		unmaskedN := unmaskedStrictNoise(n)
+		minWordDiffs := func(pool []*models.Mock, requireMarkedDiff bool) int {
+			_, plain := splitVariableMocks(pool)
+			if len(plain) == 0 {
+				return -1
+			}
+			fits, err := strictFits(ctx, input, live, plain, n, h.verifying())
+			if err != nil || len(fits) == 0 {
+				return -1
+			}
+			minD := -1
+			for _, fm := range fits {
+				if fm == nil || fm.Spec.HTTPReq == nil {
+					continue
+				}
+				if requireMarkedDiff && (!hasAnyNoiseMarks(fm, n) || strictFitsMock(ctx, input, live, fm, unmaskedN)) {
+					return 0
+				}
+				d, cmp := bodyWordSkeletonDiffs(input.body, recordedBody(fm.Spec.HTTPReq))
+				if cmp == 0 {
+					if requireMarkedDiff {
+						return 0
+					}
+					continue
+				}
+				if minD < 0 || d < minD {
+					minD = d
+				}
+			}
+			return minD
+		}
+		ownedNames := make(map[string]struct{}, len(mocks))
+		unspentOwn := make([]*models.Mock, 0, len(mocks))
+		for _, m := range filterHTTPPrimary(mocks) {
+			if m == nil {
+				continue
+			}
+			if m.Name != "" {
+				ownedNames[m.Name] = struct{}{}
+			}
+			if !sr.MockSpent(m.Name) {
+				unspentOwn = append(unspentOwn, m)
+			}
+		}
+		if ownMinD := minWordDiffs(unspentOwn, true); ownMinD > 0 {
+			seenBg := make(map[string]struct{})
+			var bgPool []*models.Mock
+			addBg := func(list []*models.Mock) {
+				for _, m := range filterHTTPPrimary(list) {
+					if m == nil {
+						continue
+					}
+					if _, isOwn := ownedNames[m.Name]; isOwn {
+						continue
+					}
+					if sr.MockSpent(m.Name) {
+						continue
+					}
+					if m.Name != "" {
+						if _, dup := seenBg[m.Name]; dup {
+							continue
+						}
+						seenBg[m.Name] = struct{}{}
+					}
+					bgPool = append(bgPool, m)
+				}
+			}
+			//nolint:staticcheck // SA1019: union of startup + session is the intended reusable background pool.
+			if session, sErr := db.GetSessionMocks(); sErr == nil && len(session) > 0 {
+				addBg(integrations.WithoutSpent(db, session))
+			}
+			//nolint:staticcheck // SA1019: view-scoped unfiltered snapshot includes worker mocks with lifetime perTest.
+			if unfiltered, uErr := db.GetUnFilteredMocks(); uErr == nil && len(unfiltered) > 0 {
+				addBg(integrations.WithoutSpent(db, unfiltered))
+			}
+			if len(bgPool) > 0 {
+				if bgMinD := minWordDiffs(bgPool, false); bgMinD >= 0 && bgMinD < ownMinD {
+					return false
 				}
 			}
 		}

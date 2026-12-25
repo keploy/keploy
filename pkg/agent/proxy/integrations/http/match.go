@@ -1280,6 +1280,7 @@ func (h *HTTP) noteOutsideTestServe(ctx context.Context, input *req, mockDb inte
 	if served != nil && isNarrowOutsideHTTPWrite(input) {
 		if st := servedInReplayFor(mockDb); st != nil {
 			st.recordServedWithDateSig(served.Name, "")
+			st.recordWordClaim(served, input.body)
 		}
 	}
 	if h.Logger == nil || served == nil {
@@ -1921,6 +1922,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, &matchDiag{phase: phase}, refusedOrderPool)
 			if retryBg {
 				continue
+			}
+			if !okBg && exactMatch && !openOnly && !refusedOnly && !isDryMatch(matchCtx) && !strict.noiseStrict {
+				if reclaimed := h.strictReclaimWordStolenMock(matchCtx, input, liveDestination(matchCtx, input), own, mockDb, strict); reclaimed != nil {
+					return true, reclaimed, nil, nil
+				}
 			}
 			return okBg, servedBg, diagBg, errBg
 		}
@@ -7952,6 +7958,28 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	for _, e := range eligible {
 		if e.hostTier == bestHT && e.loginRank == bestLR && e.diffCount == bestDiffs {
 			best = append(best, e)
+		}
+	}
+	if !n.noiseStrict && len(best) > 1 && len(input.body) > 0 {
+		bestMocks := make([]*models.Mock, len(best))
+		for i, e := range best {
+			bestMocks[i] = e.mock
+		}
+		narrowed := narrowFitsByWordSkeleton(input, live, n, bestMocks)
+		if len(narrowed) > 0 && len(narrowed) < len(best) {
+			keep := make(map[*models.Mock]bool, len(narrowed))
+			for _, nm := range narrowed {
+				keep[nm] = true
+			}
+			filtered := make([]candRank, 0, len(narrowed))
+			for _, e := range best {
+				if keep[e.mock] {
+					filtered = append(filtered, e)
+				}
+			}
+			if len(filtered) > 0 {
+				best = filtered
+			}
 		}
 	}
 	picked := best[0]
