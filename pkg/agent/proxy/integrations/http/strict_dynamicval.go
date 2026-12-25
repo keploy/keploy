@@ -56,6 +56,7 @@ type dynamicMatchCandidate struct {
 	anyLiveBound       bool
 	anyUnclear         bool
 	allUnclearMeasured bool
+	unclearInURL       bool
 	allTimeDiffs       bool
 	unclearField       string
 	unclearReason      string
@@ -1057,10 +1058,11 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 						continue
 					}
 					// Outside-test / worker-scope recordings shown inside a test
-					// accept app-made-by-type differences, measured values, and
-					// clock-moved dates, never Unclear short text look-alikes
-					// (e.g. mix-2 stealing mix-1 on an outside-test DELETE/GET).
-					if !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
+					// reject Unclear URL-value look-alikes (e.g. mix-2 stealing
+					// mix-1 on DELETE/GET URL paths or queries) while allowing
+					// body/header Unclear diffs (e.g. OAuth client_secret,
+					// heartbeat host+duration_ms) and clock-moved dates.
+					if cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
 						continue
 					}
 					unclearCands = append(unclearCands, cand)
@@ -1536,7 +1538,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 			continue
 		}
 		if cand.anyUnclear {
-			if !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
+			if cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
 				continue
 			}
 			unclearCands = append(unclearCands, cand)
@@ -1991,6 +1993,7 @@ type dynamicEvalState struct {
 	anyLiveBound       bool
 	anyUnclear         bool
 	unclearNonMeasured bool
+	unclearInURL       bool
 	hasTimeDiff        bool
 	hasNonTimeDiff     bool
 	unclearField       string
@@ -2064,6 +2067,9 @@ func (s *dynamicEvalState) noteUnclearKind(field, reason string, kind dynamicval
 	s.anyUnclear = true
 	if kind != dynamicval.KindMeasured {
 		s.unclearNonMeasured = true
+	}
+	if field == "path" || strings.HasPrefix(field, "path.") || strings.HasPrefix(field, "query.") {
+		s.unclearInURL = true
 	}
 	if s.unclearField == "" {
 		s.unclearField = field
@@ -2430,6 +2436,7 @@ func evalCandidateDynamicDiffsWithResult(
 		anyLiveBound:       st.anyLiveBound,
 		anyUnclear:         st.anyUnclear,
 		allUnclearMeasured: st.anyUnclear && !st.unclearNonMeasured,
+		unclearInURL:       st.unclearInURL,
 		allTimeDiffs:       st.hasTimeDiff && !st.hasNonTimeDiff,
 		unclearField:       st.unclearField,
 		unclearReason:      st.unclearReason,

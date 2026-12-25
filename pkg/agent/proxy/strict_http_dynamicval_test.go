@@ -3974,7 +3974,7 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		liveTokUUID := "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
 		mkSessTok := func(name, tok string, ts time.Time) *models.Mock {
 			m := makeDynHTTPMock(name, http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
-				"grant_type=client_credentials&client_id=svc-a&nonce="+recTokUUID, `{"access_token":"`+tok+`"}`, ts)
+				"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"`+tok+`"}`, ts)
 			m.TestModeInfo.Lifetime = models.LifetimeSession
 			m.TestModeInfo.Consume = models.ConsumeReuse
 			m.TestModeInfo.LifetimeDerived = true
@@ -4019,10 +4019,8 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		mmEW.ServeExactTest("t-exact-startup", nil)
 		defer mmEW.Close()
 
-		liveSessTokReq := makeRawReq(http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
-			"grant_type=client_credentials&client_id=svc-a&nonce="+liveTokUUID, nil)
 		for idx, want := range []string{`{"access_token":"tok-1"}`, `{"access_token":"tok-2"}`, `{"access_token":"tok-3"}`, `{"access_token":"tok-3"}`} {
-			if st, b, _ := sendDynamicRawHTTP(t, h, mmEW, liveSessTokReq); st != http.StatusOK || b != want {
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmEW, liveTokReq); st != http.StatusOK || b != want {
 				t.Fatalf("exact worker startup token POST #%d: status=%d body=%q, want 200 %q", idx+1, st, b, want)
 			}
 		}
@@ -4845,9 +4843,10 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 			}
 		}
 
-		// H3: Startup worker recordings with measured duration_ms and moved date
-		// stay served inside an open test.
-		mHB := makeDynHTTPMock("h3-hb", http.MethodPost, "metrics.local", "/heartbeat", "application/json", `{"job":"sync","duration_ms":120}`, `{"ok":true,"hb":1}`, recDay.Add(-5*time.Second))
+		// H3: Startup worker recordings with measured duration_ms, mixed pod
+		// host + duration_ms body fields, and moved date stay served inside an
+		// open test.
+		mHB := makeDynHTTPMock("h3-hb", http.MethodPost, "metrics.local", "/heartbeat", "application/json", `{"job":"sync","host":"pod-rec-1","duration_ms":120}`, `{"ok":true,"hb":1}`, recDay.Add(-5*time.Second))
 		mHB.TestModeInfo.Lifetime = models.LifetimeSession
 		mHB.TestModeInfo.Consume = models.ConsumeReuse
 		mDateW := makeDynHTTPMock("h3-date", http.MethodGet, "metrics.local", "/status?day=2026-12-24", "", "", `{"ok":true,"day":1}`, recDay.Add(-4*time.Second))
@@ -4865,8 +4864,8 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 		mmH3.SetMocksWithWindow(nil, loadedH3, models.BaseTime, recDay.Add(time.Hour))
 		mmH3.ServeExactWorker([]string{loadedH3[0].Name, loadedH3[1].Name})
 		mmH3.ServeExactTest("tc-1", nil)
-		if st, b, _ := sendDynamicRawHTTP(t, h, mmH3, makeRawReq(http.MethodPost, "metrics.local", "/heartbeat", "application/json", `{"job":"sync","duration_ms":95}`, nil)); st != http.StatusOK || b != `{"ok":true,"hb":1}` {
-			t.Fatalf("H3 startup measured duration_ms must serve inside test: status=%d body=%q", st, b)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmH3, makeRawReq(http.MethodPost, "metrics.local", "/heartbeat", "application/json", `{"job":"sync","host":"pod-live-2","duration_ms":95}`, nil)); st != http.StatusOK || b != `{"ok":true,"hb":1}` {
+			t.Fatalf("H3 startup heartbeat with new host + duration_ms must serve inside test: status=%d body=%q", st, b)
 		}
 		if st, b, _ := sendDynamicRawHTTP(t, h, mmH3, makeRawReq(http.MethodGet, "metrics.local", "/status?day=2026-12-25", "", "", nil)); st != http.StatusOK || b != `{"ok":true,"day":1}` {
 			t.Fatalf("H3 startup moved date must serve inside test: status=%d body=%q", st, b)
@@ -4996,6 +4995,84 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 		}
 		if st, b, _ := sendDynamicRawHTTP(t, h, mmRes, makeRawReq(http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-1"}`, nil)); st != http.StatusOK || b != `{"owner":"t2-post"}` {
 			t.Fatalf("I2 resident own POST mix-1 failed: status=%d body=%q", st, b)
+		}
+	})
+
+	// Part J: Snapshot cache reuse across mid-set per-test window slides,
+	// targeted verification load count (zero decodes of unrelated mocks), and
+	// fail-closed behavior on recorded-set load errors.
+	t.Run("exact_index_reused_across_window_slides_targeted_load_and_fail_closed", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+
+		m1 := makeDynHTTPMock("j-t1-x", http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", `{"owner":"t1-x"}`, t1Start.Add(time.Second))
+		m2 := makeDynHTTPMock("j-t2-y", http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", `{"owner":"t2-y"}`, t2Start.Add(time.Second))
+		mUnrel := makeDynHTTPMock("j-unrelated", http.MethodGet, "store.local", "/v1/other?k=zzz", "", "", `{"owner":"other"}`, t1Start.Add(2*time.Second))
+		loaded := writeAndLoadYAML(t, []*models.Mock{m1, m2, mUnrel})
+
+		var rangeCalls, unrelatedLoads int
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetExactMatching(true)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			rangeCalls++
+			for _, m := range loaded {
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) {
+					if mc.Name == "j-unrelated" {
+						unrelatedLoads++
+					}
+					return mc, nil
+				}) {
+					break
+				}
+			}
+			return nil
+		})
+		// Initial set staging (RecordedSetGen = 1).
+		mm.SetMocksWithWindow([]*models.Mock{loaded[0]}, nil, models.BaseTime, t2End.Add(time.Hour))
+		mm.ServeExactTest("tc-1", []*models.Mock{loaded[0]})
+
+		// Dynamic miss in tc-1 builds both dynamicval KnownSet and exactSetSnapshot once.
+		_, _, _ = sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-9", "", "", nil))
+		afterInit := rangeCalls
+		if afterInit == 0 || afterInit > 2 {
+			t.Fatalf("expected 1..2 initial full-set scans (KnownSet + exactSetSnapshot), got rangeCalls=%d", afterInit)
+		}
+
+		// Mid-set per-test window slide (non-BaseTime window): must NOT wipe snapshot!
+		mm.SetMocksWithWindow([]*models.Mock{loaded[1]}, nil, t2Start, t2End)
+		mm.ServeExactTest("tc-2", []*models.Mock{loaded[1]})
+		// Dynamic miss in tc-2 must reuse cached snapshot (zero new full-set scans!).
+		_, _, _ = sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-8", "", "", nil))
+		if rangeCalls != afterInit {
+			t.Fatalf("mid-set window slide must reuse exactSetSnapshot without rescanning, got rangeCalls=%d (before slide=%d)", rangeCalls, afterInit)
+		}
+
+		// Known-value hit for mix-0 in tc-2: targeted verification loads ONLY j-t1-x,
+		// NOT j-unrelated (unrelatedLoads stays 1!).
+		beforeUnrel := unrelatedLoads
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("known mix-0 in tc-2 must be refused, got 200 body=%q", b)
+		}
+		if unrelatedLoads != beforeUnrel {
+			t.Fatalf("targeted verification must not load unrelated mock, unrelatedLoads %d -> %d", beforeUnrel, unrelatedLoads)
+		}
+
+		// Fail-closed on load error in RangeAllRecordedSet.
+		loadedErr := writeAndLoadYAML(t, []*models.Mock{m1, m2})
+		mmErr := NewMockManager(nil, nil, zap.NewNop())
+		defer mmErr.Close()
+		mmErr.SetExactMatching(true)
+		mmErr.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			visit("j-t1-x", func() (*models.Mock, error) {
+				return nil, fmt.Errorf("simulated disk read error")
+			})
+			return nil
+		})
+		mmErr.SetMocksWithWindow([]*models.Mock{loadedErr[1]}, nil, models.BaseTime, t2End.Add(time.Hour))
+		mmErr.ServeExactTest("tc-2", []*models.Mock{loadedErr[1]})
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmErr, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("disk read error during exact-value index build must fail closed, got 200 body=%q", b)
 		}
 	})
 }

@@ -1976,7 +1976,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !ok {
 			continue
 		}
-		if cand.anyUnclear && (cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer" || (!cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(db, m.Name))) {
+		if cand.anyUnclear && (cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer" || (cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(db, m.Name))) {
 			return nil, false, nil
 		}
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
