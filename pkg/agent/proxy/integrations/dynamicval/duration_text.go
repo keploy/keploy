@@ -238,13 +238,17 @@ func isDurationTextFieldName(fieldName string) bool {
 	if len(words) == 0 {
 		return false
 	}
+	n := len(words)
+	last := words[n-1]
+	if last == "wait" || last == "ttl" || last == "backoff" ||
+		(n >= 2 && words[n-2] == "expires" && last == "in") {
+		return true
+	}
 	for _, w := range words {
 		if isMeasuredDisqualifierWord(w) {
 			return false
 		}
 	}
-	n := len(words)
-	last := words[n-1]
 	if isMeasuredTimeBaseWord(last) || isMeasuredOneWordTimeName(last) ||
 		last == "timing" || last == "dur" {
 		return true
@@ -268,7 +272,8 @@ func isDurationPhrasingWord(w string) bool {
 	switch w {
 	case "took", "in", "after", "elapsed", "duration", "dur", "latency",
 		"runtime", "completed", "finished", "started", "ran", "taking",
-		"takes", "spent", "time", "rtt", "uptime", "timing":
+		"takes", "spent", "time", "rtt", "uptime", "timing",
+		"ttl", "backoff", "wait":
 		return true
 	}
 	return false
@@ -290,10 +295,10 @@ func hasDurationPhrasingPrefix(s string, pos int) bool {
 func isDurationSettingFieldWord(w string) bool {
 	switch w {
 	case "setting", "settings", "config", "configuration", "policy",
-		"limit", "timeout", "ttl", "threshold", "deadline", "sla",
-		"backoff", "interval", "debounce", "throttle",
+		"limit", "timeout", "threshold", "deadline", "sla",
+		"interval", "debounce", "throttle",
 		"window", "budget", "quota",
-		"expire", "expires", "expiry", "expiration", "retention", "keepalive":
+		"retention", "keepalive":
 		return true
 	}
 	return false
@@ -316,9 +321,6 @@ func isDurationSettingFieldName(fieldName string) bool {
 			return true
 		}
 		if w == "time" && i+1 < len(words) && words[i+1] == "out" {
-			return true
-		}
-		if w == "back" && i+1 < len(words) && words[i+1] == "off" {
 			return true
 		}
 		if w == "retry" && i+1 < len(words) && words[i+1] == "delay" {
@@ -347,8 +349,8 @@ scanWord:
 }
 
 // hasDurationSettingPrefix reports whether the last identifier word immediately
-// preceding a differing duration span is an explicit setting keyword ("limit",
-// "ttl", or "threshold").
+// preceding a differing duration span is an explicit setting keyword ("limit"
+// or "threshold").
 func hasDurationSettingPrefix(s string, pos int) bool {
 	tok, _ := readPrevIdentToken(s, pos)
 	if tok == "" {
@@ -359,7 +361,7 @@ func hasDurationSettingPrefix(s string, pos int) bool {
 		return false
 	}
 	last := words[len(words)-1]
-	return last == "limit" || last == "ttl" || last == "threshold"
+	return last == "limit" || last == "threshold"
 }
 
 func isCurrencyNumber(s string) bool {
