@@ -88,6 +88,21 @@ var timeSettles = map[RefusalKind]bool{
 // runs, for the time default to check it by its form.
 const epochNear = 366 * 24 * time.Hour
 
+// byOffset is o, the offset of a Clock learned in its call's window, as
+// timeForms reads an epoch number near its call: the offset itself, so that
+// a moment a year or more from its call is read near the call moved by what
+// the application added (nearSpan: an expiry at now plus a year, a cutoff at
+// now less two). nil for a plain read (its offsets lie around zero, and
+// epochNear reads it) and for one checked from its test's begin
+// (models.SinceTestBegin), whose span is as wide as the test and keeps
+// epochNear's guard.
+func byOffset(o *models.ClockOffset) *models.ClockOffset {
+	if o == nil || o.Min <= 0 && o.Max >= 0 || o.Since == models.SinceTestBegin {
+		return nil
+	}
+	return o
+}
+
 // keyPlace reports whether path, a leaf's path in its call, is a place
 // whose value names what the call fetches or writes: a URL path segment
 // (url.path.<n>), or a leaf under an _id key, at any depth (_id,
@@ -138,7 +153,7 @@ func (dc *decider) timeDefault(path string, at variables.Address, n int, c chang
 			// A key's read keeps its range (see above).
 			return d
 		}
-		if form, formF := dc.timeFormOf(path, c, nil); form != "" {
+		if form, formF := dc.timeFormOf(path, c, byOffset(d.Clock)); form != "" {
 			off := *d.Clock
 			off.Form, off.FormF = form, formF
 			d.Clock = &off
