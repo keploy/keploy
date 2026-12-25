@@ -3297,8 +3297,8 @@ func isNamedRandomOpaqueToken(s string) bool {
 	}
 	// Reject PascalCase/camelCase English words (with or without trailing digits)
 	// and delimited word phrases while never rejecting genuine random NanoIDs
-	// or Base64URL tokens.
-	if isNonRandomWordOrBusinessValue(s) {
+	// or Base64URL tokens (Point 27 / T1).
+	if isNonRandomWordOrBusinessValue(s) || isStructuredAlphaOrEdgeDigits(s) {
 		return false
 	}
 	return shannonEntropy(s) >= 2.5
@@ -3317,7 +3317,7 @@ func isShortConnectorOrTechWord(low string) bool {
 	case "id", "is", "to", "by", "no", "ok", "in", "on", "of", "at", "or", "as",
 		"up", "go", "do", "my", "me", "us", "we", "it", "he", "be", "db", "ip",
 		"os", "vm", "io", "ui", "ux", "qa", "ci", "cd", "pr", "mr", "pk", "fk",
-		"tx", "tz", "v1", "v2", "v3", "v4", "v5", "s3",
+		"tx", "tz", "pg", "ql", "v1", "v2", "v3", "v4", "v5", "s3",
 		"jwt", "http", "https", "html", "rpc", "grpc", "sql", "ssl", "tls", "mtls", "dns",
 		"xml", "json", "csv", "css", "pdf", "ssh", "sso", "mfa", "otp", "url", "uri", "cdn",
 		"sdk", "cli", "api", "aws", "gcp", "kms", "sts", "iam", "arn", "sqs",

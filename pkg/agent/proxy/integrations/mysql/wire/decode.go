@@ -172,6 +172,10 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 			if db := strings.TrimSpace(pkt.Database); db != "" {
 				decodeCtx.Database = db
 			}
+			if user := strings.TrimSpace(pkt.Username); user != "" {
+				decodeCtx.Username = user
+				decodeCtx.UsernameUnknown = false
+			}
 
 			// Its auth response is the client's credential, or derived
 			// from it: the password in clear under mysql_clear_password

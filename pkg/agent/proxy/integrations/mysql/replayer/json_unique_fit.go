@@ -1,0 +1,2977 @@
+package replayer
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"math/big"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
+)
+
+type mysqlLearnRoundCtxKey struct{}
+
+// withMySQLLearnRound marks ctx as running inside an active record learn round
+// (opts.Learn && !integrations.LearnEnded(mockDb)).
+func withMySQLLearnRound(ctx context.Context, active bool) context.Context {
+	if !active {
+		return ctx
+	}
+	return context.WithValue(ctx, mysqlLearnRoundCtxKey{}, true)
+}
+
+func isMySQLLearnRound(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(mysqlLearnRoundCtxKey{}).(bool)
+	return v
+}
+
+const (
+	// maxJSONParamBytes bounds single JSON parameter/literal parsing so giant
+	// blobs never consume unbounded memory during key-order comparison.
+	maxJSONParamBytes = 1 << 20
+	// maxJSONParamDepth bounds recursive JSON comparison depth.
+	maxJSONParamDepth = 64
+	// maxJSONOrderedNodes caps ordered JSON traversal nodes (aligned with the
+	// 1 MiB JSON parameter budget so valid <1 MiB JSON docs never hit a cap).
+	maxJSONOrderedNodes = 524288
+	// maxUniqueFitCandidates bounds the number of eligible drifted candidates
+	// evaluated per tier for JSON key-order or dynamicval matching.
+	maxUniqueFitCandidates = 512
+	// maxUnorderedListLen bounds the remaining unmatched differing elements
+	// entering bipartite matching after O(N) exact canonical-key stripping on
+	// reordered JSON arrays and SQL IN (...) lists.
+	maxUnorderedListLen = 4096
+	// maxBipartitePairChecks covers 64 * 64 = 4,096 pairwise checks while
+	// maxBipartiteDFSSteps separately caps Kuhn augmenting-path DFS work so
+	// dense or adversarial graphs stay strictly bounded.
+	maxBipartitePairChecks = 4096
+	maxBipartiteDFSSteps   = 16384
+)
+
+type mysqlValueKind uint8
+
+const (
+	valKindNone mysqlValueKind = iota
+	valKindPlain
+	valKindBin
+	valKindTS
+	valKindQueryTemplate
+	valKindRawQuery
+)
+
+// isJSONContainerString reports whether s (trimmed of ASCII whitespace) is a
+// syntactically bracketed JSON object or array. Plain scalar strings ("123",
+// "true", "hello") return false so key-order equivalence never reinterprets
+// ordinary text or numeric strings.
+func isJSONContainerString(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 {
+		return false
+	}
+	return (s[0] == '{' && s[len(s)-1] == '}') || (s[0] == '[' && s[len(s)-1] == ']')
+}
+
+// sameJSONStringValue reports whether recStr and liveStr are both valid JSON
+// objects or arrays that are structurally equal independent of object key
+// order (preserving array element order, value types, and exact numeric value).
+func sameJSONStringValue(recStr, liveStr string) bool {
+	v, _ := sameJSONStringValueVerdict(context.Background(), recStr, liveStr, false, nil)
+	return v == dynamicval.VerdictAppMinted
+}
+
+// sameJSONStringValueUnordered reports whether recStr and liveStr are both
+// valid JSON objects or arrays that are structurally equal independent of
+// object key order AND JSON array element order (preserving value types and
+// exact numeric value).
+func sameJSONStringValueUnordered(recStr, liveStr string) bool {
+	v, _ := sameJSONStringValueVerdict(context.Background(), recStr, liveStr, true, nil)
+	return v == dynamicval.VerdictAppMinted
+}
+
+// sameJSONStringValueVerdict compares two JSON object/array strings
+// structurally, optionally ignoring JSON array element order and optionally
+// invoking leafEval("json:"+key, recVal, liveVal) on differing scalar leaves.
+// Returns VerdictAppMinted on exact/app-minted equivalence, VerdictUnclear if
+// at least one leaf was unclear (and none different), or VerdictDifferent.
+func sameJSONStringValueVerdict(ctx context.Context, recStr, liveStr string, allowUnorderedArrays bool, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
+	if len(recStr) > maxJSONParamBytes || len(liveStr) > maxJSONParamBytes {
+		if leafEval != nil {
+			return dynamicval.VerdictUnclear, "json_over_limit"
+		}
+		return dynamicval.VerdictDifferent, "json_too_large"
+	}
+	if !isJSONContainerString(recStr) || !isJSONContainerString(liveStr) {
+		return dynamicval.VerdictDifferent, "not_json_container"
+	}
+	rv, ok := decodeStrictJSONContainer(recStr)
+	if !ok {
+		if leafEval != nil {
+			return dynamicval.VerdictUnclear, "invalid_recorded_json"
+		}
+		return dynamicval.VerdictDifferent, "invalid_recorded_json"
+	}
+	lv, ok := decodeStrictJSONContainer(liveStr)
+	if !ok {
+		if leafEval != nil {
+			return dynamicval.VerdictUnclear, "invalid_live_json"
+		}
+		return dynamicval.VerdictDifferent, "invalid_live_json"
+	}
+	orderedNodes := 0
+	return sameJSONValueVerdict(ctx, rv, lv, "", 0, allowUnorderedArrays, leafEval, &orderedNodes)
+}
+
+func decodeStrictJSONContainer(s string) (any, bool) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	// Reject trailing non-whitespace tokens after the first JSON value.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, false
+	}
+	switch v.(type) {
+	case map[string]any, []any:
+		return v, true
+	default:
+		return nil, false
+	}
+}
+
+func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, allowUnorderedArrays bool, leafEval mysqlLeafEvaluator, orderedNodes *int) (dynamicval.Verdict, string) {
+	if ctx != nil && ctx.Err() != nil {
+		return dynamicval.VerdictDifferent, "canceled"
+	}
+	if depth > maxJSONParamDepth {
+		if leafEval != nil {
+			return dynamicval.VerdictUnclear, "json_depth_limit"
+		}
+		return dynamicval.VerdictDifferent, "json_depth_limit"
+	}
+	*orderedNodes++
+	if *orderedNodes > maxJSONOrderedNodes {
+		if leafEval != nil {
+			return dynamicval.VerdictUnclear, "json_node_limit"
+		}
+		return dynamicval.VerdictDifferent, "json_node_limit"
+	}
+	switch av := a.(type) {
+	case map[string]any:
+		bv, ok := b.(map[string]any)
+		if !ok || len(av) != len(bv) {
+			return dynamicval.VerdictDifferent, "json_object_mismatch"
+		}
+		overall := dynamicval.VerdictAppMinted
+		unclearReason := ""
+		var unmatchedA []string
+		for k, valA := range av {
+			valB, exists := bv[k]
+			if !exists {
+				if leafEval == nil {
+					return dynamicval.VerdictDifferent, "json_missing_key"
+				}
+				unmatchedA = append(unmatchedA, k)
+				continue
+			}
+			v, r := sameJSONValueVerdict(ctx, valA, valB, k, depth+1, allowUnorderedArrays, leafEval, orderedNodes)
+			if v == dynamicval.VerdictDifferent {
+				return dynamicval.VerdictDifferent, r
+			}
+			if v == dynamicval.VerdictUnclear {
+				if r == "json_depth_limit" || r == "json_node_limit" {
+					overall = dynamicval.VerdictUnclear
+					unclearReason = r
+				} else if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearReason = r
+				}
+			}
+		}
+		if len(unmatchedA) > 0 {
+			unmatchedB := make([]string, 0, len(unmatchedA))
+			for k := range bv {
+				if _, exists := av[k]; !exists {
+					unmatchedB = append(unmatchedB, k)
+				}
+			}
+			if len(unmatchedA) != len(unmatchedB) {
+				return dynamicval.VerdictDifferent, "json_missing_key"
+			}
+			sort.Strings(unmatchedA)
+			sort.Strings(unmatchedB)
+			canceled := func() bool { return ctx != nil && ctx.Err() != nil }
+			if len(unmatchedA) == 1 {
+				// One unequal key left on each side: judge directly like a single value.
+				kv, kr := leafEval("json_key:"+key, unmatchedA[0], unmatchedB[0])
+				if kv == dynamicval.VerdictDifferent {
+					return dynamicval.VerdictDifferent, "json_missing_key"
+				}
+				vv, vr := sameJSONValueVerdict(ctx, av[unmatchedA[0]], bv[unmatchedB[0]], "", depth+1, allowUnorderedArrays, leafEval, orderedNodes)
+				if vv == dynamicval.VerdictDifferent {
+					return dynamicval.VerdictDifferent, "json_missing_key"
+				}
+				if kv == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearReason = kr
+				}
+				if vv == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearReason = vr
+				}
+				return overall, unclearReason
+			}
+			if len(unmatchedA) > maxUnorderedListLen {
+				return dynamicval.VerdictUnclear, "unordered_limit_exceeded"
+			}
+			outcomes, okMatch, limitHit := matchBipartiteOutcomesWithLimit(len(unmatchedA), len(unmatchedB), func(ri, lj int) mysqlBipartiteOutcome {
+				if dynamicval.IsPlainWordVsDynamicListPair(unmatchedA[ri], unmatchedB[lj]) {
+					return mysqlBipartiteOutcome{matched: false}
+				}
+				kv, kr := leafEval("json_key:"+key, unmatchedA[ri], unmatchedB[lj])
+				if kv == dynamicval.VerdictDifferent {
+					return mysqlBipartiteOutcome{matched: false}
+				}
+				vv, vr := sameJSONValueVerdict(ctx, av[unmatchedA[ri]], bv[unmatchedB[lj]], "", depth+1, allowUnorderedArrays, leafEval, orderedNodes)
+				if vv == dynamicval.VerdictDifferent {
+					return mysqlBipartiteOutcome{matched: false}
+				}
+				anyU := kv == dynamicval.VerdictUnclear || vv == dynamicval.VerdictUnclear
+				ur := kr
+				if ur == "" {
+					ur = vr
+				}
+				return mysqlBipartiteOutcome{matched: true, anyUnclear: anyU, dynDiffs: 1, unclearReason: ur}
+			}, canceled)
+			if limitHit {
+				return dynamicval.VerdictUnclear, "unordered_limit_exceeded"
+			}
+			if !okMatch {
+				return dynamicval.VerdictDifferent, "json_missing_key"
+			}
+			for _, o := range outcomes {
+				if o.anyUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearReason = o.unclearReason
+				}
+			}
+		}
+		return overall, unclearReason
+	case []any:
+		bv, ok := b.([]any)
+		if !ok || len(av) != len(bv) {
+			return dynamicval.VerdictDifferent, "json_array_len_mismatch"
+		}
+		// Fast path: in-order comparison first. When len(av)^2 exceeds the
+		// bipartite pair budget (65+ elements), count positional mismatches so
+		// an in-order array with a single proven different element (not a
+		// reordered list) is refused before falling through to the unordered
+		// >64 Unclear limit.
+		orderedOverall := dynamicval.VerdictAppMinted
+		orderedUnclear := ""
+		orderedOK := true
+		posDiffCount := 0
+		checkAllPos := allowUnorderedArrays && (len(av) > maxUnorderedListLen || len(av)*len(av) > maxBipartitePairChecks)
+		for i := range av {
+			v, r := sameJSONValueVerdict(ctx, av[i], bv[i], key, depth+1, allowUnorderedArrays, leafEval, orderedNodes)
+			if v == dynamicval.VerdictDifferent {
+				orderedOK = false
+				posDiffCount++
+				if !checkAllPos || posDiffCount >= 2 {
+					break
+				}
+				continue
+			}
+			if v == dynamicval.VerdictUnclear {
+				if r == "json_depth_limit" || r == "json_node_limit" {
+					orderedOverall = dynamicval.VerdictUnclear
+					orderedUnclear = r
+				} else if orderedOverall != dynamicval.VerdictUnclear {
+					orderedOverall = dynamicval.VerdictUnclear
+					orderedUnclear = r
+				}
+			}
+		}
+		if orderedOK && orderedOverall == dynamicval.VerdictAppMinted {
+			return dynamicval.VerdictAppMinted, ""
+		}
+		if checkAllPos && posDiffCount == 1 && orderedUnclear != "json_node_limit" && orderedUnclear != "json_depth_limit" {
+			return dynamicval.VerdictDifferent, "json_array_order_mismatch"
+		}
+		if !allowUnorderedArrays || len(av) <= 1 {
+			if orderedOK {
+				return orderedOverall, orderedUnclear
+			}
+			return dynamicval.VerdictDifferent, "json_array_order_mismatch"
+		}
+		uv, ur := sameJSONArrayUnordered(ctx, av, bv, key, depth+1, leafEval, orderedNodes)
+		if uv == dynamicval.VerdictAppMinted {
+			return dynamicval.VerdictAppMinted, ""
+		}
+		if orderedOK {
+			return orderedOverall, orderedUnclear
+		}
+		return uv, ur
+	case json.Number:
+		bv, ok := b.(json.Number)
+		if !ok {
+			return dynamicval.VerdictDifferent, "json_type_mismatch"
+		}
+		if sameJSONNumber(string(av), string(bv)) {
+			return dynamicval.VerdictAppMinted, ""
+		}
+		if leafEval != nil {
+			return leafEval("json:"+key, string(av), string(bv))
+		}
+		return dynamicval.VerdictDifferent, "json_number_mismatch"
+	case string:
+		bv, ok := b.(string)
+		if !ok {
+			return dynamicval.VerdictDifferent, "json_type_mismatch"
+		}
+		if av == bv {
+			return dynamicval.VerdictAppMinted, ""
+		}
+		if leafEval != nil {
+			return leafEval("json:"+key, av, bv)
+		}
+		return dynamicval.VerdictDifferent, "json_string_mismatch"
+	case bool:
+		bv, ok := b.(bool)
+		if ok && av == bv {
+			return dynamicval.VerdictAppMinted, ""
+		}
+		return dynamicval.VerdictDifferent, "json_bool_mismatch"
+	case nil:
+		if b == nil {
+			return dynamicval.VerdictAppMinted, ""
+		}
+		return dynamicval.VerdictDifferent, "json_null_mismatch"
+	default:
+		return dynamicval.VerdictDifferent, "json_unknown_type"
+	}
+}
+
+type mysqlBipartiteOutcome struct {
+	matched       bool
+	anyUnclear    bool
+	dynDiffs      int
+	unclearReason string
+}
+
+type mysqlBipartiteEdge struct {
+	lIdx int
+	out  mysqlBipartiteOutcome
+}
+
+// matchBipartiteOutcomes computes a complete 1-to-1 matching between nR
+// recorded and nL live elements (nR == nL) by evaluating each (ri, lj) pair at
+// most once, immediately refusing any partnerless element on either side, and
+// running Kuhn augmenting-path DFS under two separate deterministic budgets
+// (maxBipartitePairChecks=4,096 pair checks; maxBipartiteDFSSteps=16,384 search
+// steps) and cancellation checks. Limit exhaustion is reported via limitHit so
+// callers treat exhausted limits as VerdictUnclear rather than refusing.
+func matchBipartiteOutcomes(
+	nR, nL int,
+	pairFn func(ri, lj int) mysqlBipartiteOutcome,
+	canceled func() bool,
+) ([]mysqlBipartiteOutcome, bool) {
+	edges, ok, _ := matchBipartiteOutcomesWithLimit(nR, nL, pairFn, canceled)
+	return edges, ok
+}
+
+func matchBipartiteOutcomesWithLimit(
+	nR, nL int,
+	pairFn func(ri, lj int) mysqlBipartiteOutcome,
+	canceled func() bool,
+) ([]mysqlBipartiteOutcome, bool, bool) {
+	if nR != nL || nR <= 0 {
+		return nil, false, false
+	}
+	adj := make([][]mysqlBipartiteEdge, nR)
+	liveHasEdge := make([]bool, nL)
+	pairChecks := 0
+	for ri := 0; ri < nR; ri++ {
+		if canceled != nil && canceled() {
+			return nil, false, false
+		}
+		for lj := 0; lj < nL; lj++ {
+			pairChecks++
+			if canceled != nil && canceled() {
+				return nil, false, false
+			}
+			if pairChecks > maxBipartitePairChecks {
+				return nil, false, true
+			}
+			sub := pairFn(ri, lj)
+			if !sub.matched {
+				continue
+			}
+			adj[ri] = append(adj[ri], mysqlBipartiteEdge{lIdx: lj, out: sub})
+			liveHasEdge[lj] = true
+		}
+		if len(adj[ri]) == 0 {
+			return nil, false, false
+		}
+		// Prefer confirmed app-made edges ahead of unclear edges, then fewer diffs.
+		for a := 1; a < len(adj[ri]); a++ {
+			cur := adj[ri][a]
+			b := a - 1
+			for b >= 0 && mysqlBipartiteEdgeBetter(cur.out, adj[ri][b].out) {
+				adj[ri][b+1] = adj[ri][b]
+				b--
+			}
+			adj[ri][b+1] = cur
+		}
+	}
+	for lj := 0; lj < nL; lj++ {
+		if !liveHasEdge[lj] {
+			return nil, false, false
+		}
+	}
+
+	matchL := make([]int, nL)
+	for lj := range matchL {
+		matchL[lj] = -1
+	}
+	matchedR := make([]bool, nR)
+	matchEdge := make([]mysqlBipartiteOutcome, nR)
+
+	// Initial 1-pass greedy matching over free neighbors collapses all-alike
+	// dense cohorts (K_{n,n}) to O(n) with zero DFS augmentations while
+	// leaving any stranded items for bounded Kuhn augmenting-path DFS below.
+	for ri := 0; ri < nR; ri++ {
+		for _, e := range adj[ri] {
+			if matchL[e.lIdx] < 0 {
+				matchL[e.lIdx] = ri
+				matchedR[ri] = true
+				matchEdge[ri] = e.out
+				break
+			}
+		}
+	}
+
+	visited := make([]int, nL)
+	visitGen := 0
+	dfsSteps := 0
+	dfsLimitHit := false
+	var dfs func(ri int) bool
+	dfs = func(ri int) bool {
+		if canceled != nil && canceled() {
+			return false
+		}
+		for _, e := range adj[ri] {
+			dfsSteps++
+			if canceled != nil && canceled() {
+				return false
+			}
+			if dfsSteps > maxBipartiteDFSSteps {
+				dfsLimitHit = true
+				return false
+			}
+			if visited[e.lIdx] == visitGen {
+				continue
+			}
+			visited[e.lIdx] = visitGen
+			if matchL[e.lIdx] < 0 || dfs(matchL[e.lIdx]) {
+				matchL[e.lIdx] = ri
+				matchEdge[ri] = e.out
+				return true
+			}
+		}
+		return false
+	}
+
+	for ri := 0; ri < nR; ri++ {
+		if matchedR[ri] {
+			continue
+		}
+		visitGen++
+		if !dfs(ri) {
+			return nil, false, dfsLimitHit
+		}
+	}
+	return matchEdge, true, false
+}
+
+func mysqlBipartiteEdgeBetter(a, b mysqlBipartiteOutcome) bool {
+	if a.anyUnclear != b.anyUnclear {
+		return !a.anyUnclear
+	}
+	return a.dynDiffs < b.dynDiffs
+}
+
+// sameJSONArrayUnordered checks whether two equal-length JSON arrays match as
+// multisets. Exact elements are stripped first in O(N) via canonical keys with
+// no length limit (matching SQL IN-list stripping) so large reordered arrays of
+// plain values (e.g. 5,000 IDs) are served in O(N). Only the remaining
+// differing elements enter the shared matchBipartiteOutcomes helper (bounded by
+// maxUnorderedListLen, 4,096 pair checks / 16,384 DFS steps, immediate
+// zero-partner refusal, and ctx cancellation).
+func sameJSONArrayUnordered(ctx context.Context, av, bv []any, key string, depth int, leafEval mysqlLeafEvaluator, orderedNodes *int) (dynamicval.Verdict, string) {
+	n := len(av)
+	if n != len(bv) {
+		return dynamicval.VerdictDifferent, "json_array_mismatch"
+	}
+
+	ka := make([]string, n)
+	kb := make([]string, n)
+	canonOK := true
+	for i := 0; i < n; i++ {
+		if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
+			return dynamicval.VerdictDifferent, "canceled"
+		}
+		var okA, okB bool
+		ka[i], okA = canonicalOrderFreeJSONKey(av[i], depth)
+		kb[i], okB = canonicalOrderFreeJSONKey(bv[i], depth)
+		if !okA || !okB {
+			canonOK = false
+			break
+		}
+	}
+	// Pure JSON fast path: O(N log N) canonical-key sort when leafEval is nil.
+	if leafEval == nil {
+		if !canonOK {
+			return dynamicval.VerdictDifferent, "json_canonical_failed"
+		}
+		sort.Strings(ka)
+		sort.Strings(kb)
+		for i := 0; i < n; i++ {
+			if ka[i] != kb[i] {
+				return dynamicval.VerdictDifferent, "json_array_multiset_mismatch"
+			}
+		}
+		return dynamicval.VerdictAppMinted, ""
+	}
+
+	// Strip exact-matching elements first via O(N) canonical-key map so only
+	// genuinely differing elements enter bipartite matching.
+	remA := av
+	remB := bv
+	if canonOK {
+		bBuckets := make(map[string][]int, n)
+		for j, k := range kb {
+			bBuckets[k] = append(bBuckets[k], j)
+		}
+		matchedB := make([]bool, n)
+		var unA []any
+		for i, k := range ka {
+			if idxs := bBuckets[k]; len(idxs) > 0 {
+				matchedB[idxs[0]] = true
+				bBuckets[k] = idxs[1:]
+			} else {
+				unA = append(unA, av[i])
+			}
+		}
+		if len(unA) == 0 {
+			return dynamicval.VerdictAppMinted, ""
+		}
+		unB := make([]any, 0, len(unA))
+		for j, used := range matchedB {
+			if !used {
+				unB = append(unB, bv[j])
+			}
+		}
+		remA, remB = unA, unB
+	}
+	if len(remA) > maxUnorderedListLen {
+		return dynamicval.VerdictUnclear, "unordered_limit_exceeded"
+	}
+
+	if len(remA) == 1 {
+		// One unequal element left on each side: judge directly like a single value
+		// so dynamicval decides (never refused by an extra word-vs-id rule).
+		pairNodes := 0
+		v, r := sameJSONValueVerdict(ctx, remA[0], remB[0], key, depth, true, leafEval, &pairNodes)
+		if v == dynamicval.VerdictDifferent {
+			return dynamicval.VerdictDifferent, "json_array_multiset_mismatch"
+		}
+		return v, r
+	}
+	canceled := func() bool { return ctx != nil && ctx.Err() != nil }
+	matchedEdges, ok, limitHit := matchBipartiteOutcomesWithLimit(len(remA), len(remB), func(ri, lj int) mysqlBipartiteOutcome {
+		if sa, okA := remA[ri].(string); okA {
+			if sb, okB := remB[lj].(string); okB && dynamicval.IsPlainWordVsDynamicListPair(sa, sb) {
+				return mysqlBipartiteOutcome{}
+			}
+		}
+		pairNodes := 0
+		v, r := sameJSONValueVerdict(ctx, remA[ri], remB[lj], key, depth, true, leafEval, &pairNodes)
+		if v == dynamicval.VerdictDifferent {
+			return mysqlBipartiteOutcome{}
+		}
+		return mysqlBipartiteOutcome{
+			matched:       true,
+			anyUnclear:    v == dynamicval.VerdictUnclear,
+			dynDiffs:      1,
+			unclearReason: r,
+		}
+	}, canceled)
+	if limitHit {
+		return dynamicval.VerdictUnclear, "unordered_limit_exceeded"
+	}
+	if !ok {
+		return dynamicval.VerdictDifferent, "json_array_multiset_mismatch"
+	}
+	for _, e := range matchedEdges {
+		if e.anyUnclear {
+			if e.unclearReason != "" {
+				return dynamicval.VerdictUnclear, e.unclearReason
+			}
+			return dynamicval.VerdictUnclear, "json_array_unclear"
+		}
+	}
+	return dynamicval.VerdictAppMinted, ""
+}
+
+func canonicalOrderFreeJSONKey(v any, depth int) (string, bool) {
+	if depth > maxJSONParamDepth {
+		return "", false
+	}
+	switch x := v.(type) {
+	case nil:
+		return "null", true
+	case bool:
+		if x {
+			return "true", true
+		}
+		return "false", true
+	case string:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return "", false
+		}
+		return "S:" + string(b), true
+	case json.Number:
+		s := string(x)
+		if len(s) > 128 {
+			return "N:" + s, true
+		}
+		if r, ok := new(big.Rat).SetString(s); ok {
+			return "N:" + r.RatString(), true
+		}
+		return "N:" + s, true
+	case []any:
+		if len(x) > maxUnorderedListLen {
+			return "", false
+		}
+		parts := make([]string, len(x))
+		for i, elem := range x {
+			k, ok := canonicalOrderFreeJSONKey(elem, depth+1)
+			if !ok {
+				return "", false
+			}
+			parts[i] = k
+		}
+		sort.Strings(parts)
+		return "[" + strings.Join(parts, ",") + "]", true
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var b strings.Builder
+		b.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			kb, err := json.Marshal(k)
+			if err != nil {
+				return "", false
+			}
+			vk, ok := canonicalOrderFreeJSONKey(x[k], depth+1)
+			if !ok {
+				return "", false
+			}
+			b.Write(kb)
+			b.WriteByte(':')
+			b.WriteString(vk)
+		}
+		b.WriteByte('}')
+		return b.String(), true
+	default:
+		return "", false
+	}
+}
+
+func sameJSONNumber(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if ai, errA := strconv.ParseInt(a, 10, 64); errA == nil {
+		if bi, errB := strconv.ParseInt(b, 10, 64); errB == nil {
+			return ai == bi
+		}
+	}
+	if au, errA := strconv.ParseUint(a, 10, 64); errA == nil {
+		if bu, errB := strconv.ParseUint(b, 10, 64); errB == nil {
+			return au == bu
+		}
+	}
+	if len(a) > 128 || len(b) > 128 {
+		return false
+	}
+	ra, okA := new(big.Rat).SetString(a)
+	rb, okB := new(big.Rat).SetString(b)
+	if !okA || !okB {
+		return false
+	}
+	return ra.Cmp(rb) == 0
+}
+
+// lookupJSONBodyPath traverses a decoded request JSON body using a dotted path
+// produced by mocknoise (e.g. "body.parameters.0.value" or "body.query.literals.1").
+func lookupJSONBodyPath(root any, fullPath string) (any, bool) {
+	p := strings.TrimPrefix(fullPath, "body.")
+	if p == "" {
+		return root, true
+	}
+	cur := root
+	for p != "" {
+		var seg string
+		seg, p, _ = strings.Cut(p, ".")
+		switch node := cur.(type) {
+		case map[string]any:
+			next, ok := node[seg]
+			if !ok {
+				return nil, false
+			}
+			cur = next
+		case []any:
+			idx, err := strconv.Atoi(seg)
+			if err != nil || idx < 0 || idx >= len(node) {
+				return nil, false
+			}
+			cur = node[idx]
+		default:
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+// decodeJSONBodyMap decodes raw JSON bytes into map[string]any using
+// json.Number so numeric precision is preserved.
+func decodeJSONBodyMap(raw []byte) (map[string]any, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, false
+	}
+	return m, true
+}
+
+// envelopeTypeOf checks whether the parent JSON object at parentPath carries
+// mysql.Parameter.MarshalJSON's "$type" discriminator ("bin" or "ts").
+func envelopeTypeOf(root any, parentPath string) string {
+	parent, ok := lookupJSONBodyPath(root, parentPath)
+	if !ok {
+		return ""
+	}
+	m, ok := parent.(map[string]any)
+	if !ok {
+		return ""
+	}
+	t, _ := m["$type"].(string)
+	return t
+}
+
+// classifyExcusedValuePath checks whether fullPath refers to a user value
+// field (EXECUTE parameter value, COM_QUERY inline literal, read query
+// attribute) or SQL query template eligible for dynamic table-name excusal.
+// Handles BOTH real mysql.Parameter.MarshalJSON envelopes
+// ({"$type":"bin","data":...} -> .value.data and {"$type":"ts","value":...} ->
+// .value.value) and legacy .$bin/.$ts paths. Structural fields (type, unsigned,
+// name, $type) are NEVER excused.
+func classifyExcusedValuePath(fullPath string, recMap, liveMap map[string]any) (kind mysqlValueKind, paramIdx int, ok bool) {
+	if fullPath == "body.query" {
+		return valKindRawQuery, -1, true
+	}
+	if fullPath == "body.query.template" {
+		return valKindQueryTemplate, -1, true
+	}
+	if strings.HasPrefix(fullPath, "body.query.literals.") {
+		return valKindPlain, -1, true
+	}
+	if rest, isParam := strings.CutPrefix(fullPath, "body.parameters."); isParam {
+		dot := strings.IndexByte(rest, '.')
+		if dot <= 0 {
+			return valKindNone, -1, false
+		}
+		idx, err := strconv.Atoi(rest[:dot])
+		if err != nil || idx < 0 {
+			return valKindNone, -1, false
+		}
+		suffix := rest[dot:]
+		return classifyValueSuffix(fullPath, suffix, idx, recMap, liveMap)
+	}
+	if rest, isAttr := strings.CutPrefix(fullPath, "body.attributes."); isAttr {
+		dot := strings.IndexByte(rest, '.')
+		if dot <= 0 {
+			return valKindNone, -1, false
+		}
+		suffix := rest[dot:]
+		return classifyValueSuffix(fullPath, suffix, -1, recMap, liveMap)
+	}
+	return valKindNone, -1, false
+}
+
+func classifyValueSuffix(fullPath, suffix string, paramIdx int, recMap, liveMap map[string]any) (mysqlValueKind, int, bool) {
+	switch suffix {
+	case ".value":
+		return valKindPlain, paramIdx, true
+	case ".value.$bin":
+		return valKindBin, paramIdx, true
+	case ".value.$ts":
+		return valKindTS, paramIdx, true
+	case ".value.data":
+		parentPath := strings.TrimSuffix(fullPath, ".data")
+		if envelopeTypeOf(recMap, parentPath) == "bin" && envelopeTypeOf(liveMap, parentPath) == "bin" {
+			return valKindBin, paramIdx, true
+		}
+		return valKindNone, -1, false
+	case ".value.value":
+		parentPath := strings.TrimSuffix(fullPath, ".value")
+		if envelopeTypeOf(recMap, parentPath) == "ts" && envelopeTypeOf(liveMap, parentPath) == "ts" {
+			return valKindTS, paramIdx, true
+		}
+		return valKindNone, -1, false
+	default:
+		return valKindNone, -1, false
+	}
+}
+
+// binaryYAMLParentPath maps a mocknoise drift sub-path beneath a binary
+// parameter value (e.g. "body.parameters.1.value.$type" or ".value.data") back
+// to its parent ".value" path when one side is a {"$type":"bin","data":...}
+// envelope and the other is a YAML-round-tripped byte array (and BOTH sides
+// decode cleanly as binary bytes).
+func binaryYAMLParentPath(fullPath string, recMap, liveMap map[string]any) (string, bool) {
+	if !strings.HasPrefix(fullPath, "body.parameters.") && !strings.HasPrefix(fullPath, "body.attributes.") {
+		return "", false
+	}
+	var parentPath string
+	switch {
+	case strings.HasSuffix(fullPath, ".value.$type"):
+		parentPath = strings.TrimSuffix(fullPath, ".$type")
+	case strings.HasSuffix(fullPath, ".value.data"):
+		parentPath = strings.TrimSuffix(fullPath, ".data")
+	case strings.HasSuffix(fullPath, ".value[]"):
+		parentPath = strings.TrimSuffix(fullPath, "[]")
+	case strings.HasSuffix(fullPath, ".value"):
+		parentPath = fullPath
+	default:
+		return "", false
+	}
+	rBinEnv := envelopeTypeOf(recMap, parentPath) == "bin"
+	lBinEnv := envelopeTypeOf(liveMap, parentPath) == "bin"
+	if rBinEnv == lBinEnv {
+		// Both are "$type":"bin" envelopes (handled directly by valKindBin) or
+		// neither is (not a YAML byte-array vs bin-envelope mismatch).
+		return "", false
+	}
+	rv, rOK := lookupJSONBodyPath(recMap, parentPath)
+	lv, lOK := lookupJSONBodyPath(liveMap, parentPath)
+	if !rOK || !lOK {
+		return "", false
+	}
+	if _, ok := extractJSONValueBinaryBytes(rv); !ok {
+		return "", false
+	}
+	if _, ok := extractJSONValueBinaryBytes(lv); !ok {
+		return "", false
+	}
+	return parentPath, true
+}
+
+func decodeBase64Bounded(s string) ([]byte, bool) {
+	if len(s) > base64.StdEncoding.EncodedLen(maxJSONParamBytes) {
+		return nil, false
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+// lookupRawExecuteParam fetches the raw Go mysql.Parameter from bundle at idx
+// so non-UTF-8 string values (such as YAML-loaded BINARY(16) columns) are
+// compared losslessly without json.Marshal UTF-8 replacement mangling.
+func lookupRawExecuteParam(bundle *mysql.PacketBundle, idx int) (mysql.Parameter, bool) {
+	if bundle == nil || idx < 0 {
+		return mysql.Parameter{}, false
+	}
+	ep, ok := bundle.Message.(*mysql.StmtExecutePacket)
+	if !ok || ep == nil || idx >= len(ep.Parameters) {
+		return mysql.Parameter{}, false
+	}
+	return ep.Parameters[idx], true
+}
+
+// extractRawBinaryBytes converts a raw Go mysql.Parameter.Value into raw bytes
+// when it represents binary data ([]byte, a YAML-round-tripped []any of byte
+// integers 0..255, or a non-UTF-8 string).
+func extractRawBinaryBytes(v any) ([]byte, bool) {
+	switch x := v.(type) {
+	case []byte:
+		return x, true
+	case string:
+		if !utf8.ValidString(x) {
+			return []byte(x), true
+		}
+		return nil, false
+	case []any:
+		if len(x) == 0 {
+			return nil, false
+		}
+		out := make([]byte, len(x))
+		for i, elem := range x {
+			switch n := elem.(type) {
+			case int:
+				if n < 0 || n > 255 {
+					return nil, false
+				}
+				out[i] = byte(n)
+			case int64:
+				if n < 0 || n > 255 {
+					return nil, false
+				}
+				out[i] = byte(n)
+			case uint64:
+				if n > 255 {
+					return nil, false
+				}
+				out[i] = byte(n)
+			case float64:
+				if n < 0 || n > 255 || n != float64(int(n)) {
+					return nil, false
+				}
+				out[i] = byte(int(n))
+			default:
+				return nil, false
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+// extractJSONValueBinaryBytes extracts raw bytes from a decoded JSON body
+// value (either a {"$type":"bin","data":"<base64>"} envelope or a YAML-round-
+// tripped JSON array of byte integers 0..255).
+func extractJSONValueBinaryBytes(v any) ([]byte, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		if t, _ := x["$type"].(string); t == "bin" {
+			if b64, ok := x["data"].(string); ok {
+				return decodeBase64Bounded(b64)
+			}
+		}
+		return nil, false
+	case []any:
+		if len(x) == 0 {
+			return nil, false
+		}
+		out := make([]byte, len(x))
+		for i, elem := range x {
+			switch n := elem.(type) {
+			case json.Number:
+				iv, err := n.Int64()
+				if err != nil || iv < 0 || iv > 255 {
+					return nil, false
+				}
+				out[i] = byte(iv)
+			case float64:
+				if n < 0 || n > 255 || n != float64(int(n)) {
+					return nil, false
+				}
+				out[i] = byte(int(n))
+			default:
+				return nil, false
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+// unquoteSQLLiteral strips surrounding SQL single quotes (and unescapes doubled
+// quotes) from body.query.literals.* tokens so dynamicval classifies plain
+// words and plain numbers accurately as VerdictDifferent rather than seeing
+// SQL quotes as punctuation.
+func unquoteSQLLiteral(s string) string {
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
+	}
+	return s
+}
+
+// normalizeEpochNumberPair converts a pair of decimal/scientific-notation JSON
+// numbers (e.g. "1.7980998000005e+12" from encoding/json float64 marshaling)
+// into integer 10-digit (epoch sec) or 13-digit (epoch ms) strings ONLY when
+// both sides parse cleanly as floats in the same epoch range. Ordinary numbers
+// and floats (e.g. prices 19.99 vs 29.99) are returned verbatim.
+func normalizeEpochNumberPair(recNum, liveNum string) (string, string) {
+	if !strings.ContainsAny(recNum, ".eE") && !strings.ContainsAny(liveNum, ".eE") {
+		return recNum, liveNum
+	}
+	rf, rErr := strconv.ParseFloat(recNum, 64)
+	lf, lErr := strconv.ParseFloat(liveNum, 64)
+	if rErr != nil || lErr != nil {
+		return recNum, liveNum
+	}
+	inEpochRange := func(f float64) int {
+		if f >= 1e9 && f < 1e10 {
+			return 10
+		}
+		if f >= 1e12 && f < 1e13 {
+			return 13
+		}
+		return 0
+	}
+	rKind, lKind := inEpochRange(rf), inEpochRange(lf)
+	if rKind != 0 && rKind == lKind {
+		return strconv.FormatInt(int64(rf), 10), strconv.FormatInt(int64(lf), 10)
+	}
+	return recNum, liveNum
+}
+
+// evaluateBinaryBytesPair compares two raw binary byte slices. Non-UTF-8
+// binary BLOBs are NEVER silently ignored or passed raw to dynamicval: only a
+// pair of 16-byte RFC 4122 dynamic UUIDs (v1/v4/v6/v7, e.g. MySQL BINARY(16))
+// is formatted to canonical UUID strings for dynamicval origin + class check.
+// Valid UTF-8 byte slices (e.g. MYSQL_TYPE_JSON sent as []byte) follow normal
+// JSON / dynamicval evaluation.
+func evaluateBinaryBytesPair(ctx context.Context, path string, rb, lb []byte, allowJSON, allowUnorderedArrays bool, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
+	if bytes.Equal(rb, lb) {
+		return dynamicval.VerdictAppMinted, ""
+	}
+	if !utf8.Valid(rb) || !utf8.Valid(lb) {
+		rUUID, rOK := formatBinaryUUID16IfRFC4122(rb)
+		lUUID, lOK := formatBinaryUUID16IfRFC4122(lb)
+		if rOK && lOK && leafEval != nil {
+			return leafEval(path, rUUID, lUUID)
+		}
+		// Opaque non-UTF-8 binary BLOBs (e.g. Spring Session JDBC
+		// setBytes, bcrypt bytes) cannot be turned into text -> UNCLEAR, never
+		// automatic 'different' (refuse only when another field differs).
+		if leafEval != nil {
+			return dynamicval.VerdictUnclear, "binary_blob_unclear"
+		}
+		return dynamicval.VerdictDifferent, "binary_blob_diff"
+	}
+	return evaluateUTF8StringPair(ctx, path, string(rb), string(lb), allowJSON, allowUnorderedArrays, leafEval)
+}
+
+func evaluateUTF8StringPair(ctx context.Context, path, rs, ls string, allowJSON, allowUnorderedArrays bool, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
+	if rs == ls {
+		return dynamicval.VerdictAppMinted, ""
+	}
+	// Check base64-encoded 16-byte RFC 4122 dynamic UUIDs (as MySQL
+	// prepared-statement decoding stores non-ASCII BINARY(16) parameters).
+	if leafEval != nil {
+		if rb, rOK := decodeBase64Exact16(rs); rOK {
+			if lb, lOK := decodeBase64Exact16(ls); lOK {
+				if rUUID, rU := formatBinaryUUID16IfRFC4122(rb); rU {
+					if lUUID, lU := formatBinaryUUID16IfRFC4122(lb); lU {
+						return leafEval(path, rUUID, lUUID)
+					}
+				}
+			}
+		}
+	}
+	if allowJSON {
+		rJSON := isJSONContainerString(rs)
+		lJSON := isJSONContainerString(ls)
+		if rJSON && lJSON {
+			return sameJSONStringValueVerdict(ctx, rs, ls, allowUnorderedArrays, leafEval)
+		}
+		if rJSON != lJSON {
+			if rJSON {
+				if _, ok := decodeStrictJSONContainer(rs); ok {
+					return dynamicval.VerdictDifferent, "json_vs_plain_text"
+				}
+			} else {
+				if _, ok := decodeStrictJSONContainer(ls); ok {
+					return dynamicval.VerdictDifferent, "json_vs_plain_text"
+				}
+			}
+		}
+	}
+	if leafEval != nil {
+		return leafEval(path, rs, ls)
+	}
+	return dynamicval.VerdictDifferent, "value_diff"
+}
+
+// hasSQLInKeyword performs a cheap case-insensitive check for an IN (...)
+// clause so statements without IN never parse SQL during Tier 2.
+func hasSQLInKeyword(sqlText string) bool {
+	if len(sqlText) < 6 {
+		return false
+	}
+	for i := 1; i+2 < len(sqlText); i++ {
+		c := sqlText[i]
+		if c != 'i' && c != 'I' {
+			continue
+		}
+		c2 := sqlText[i+1]
+		if c2 != 'n' && c2 != 'N' {
+			continue
+		}
+		prev := sqlText[i-1]
+		next := sqlText[i+2]
+		if (prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' || prev == ')') &&
+			(next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '(') {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSQLValuesKeyword is a quick precheck for multi-row INSERT VALUES/VALUE
+// statements so Tier 2B skips AST parsing on queries without row tuples.
+func hasSQLValuesKeyword(sqlText string) bool {
+	if len(sqlText) < 11 {
+		return false
+	}
+	upper := strings.ToUpper(sqlText)
+	if indexWholeSQLWord(upper, "INSERT") < 0 && indexWholeSQLWord(upper, "REPLACE") < 0 {
+		return false
+	}
+	return indexWholeSQLWord(upper, "VALUES") >= 0 || indexWholeSQLWord(upper, "VALUE") >= 0
+}
+
+// canonicalInListElemKey renders a JSON-decoded MySQL parameter/literal value
+// from strictGate's body map into a type-preserving canonical key for multiset
+// comparison of SQL IN (...) tuples. Returns ("", false) for uncomparable shapes.
+func canonicalInListElemKey(v any, isLiteral bool) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		if isLiteral {
+			return "L:" + x, true
+		}
+		return "S:" + x, true
+	case json.Number:
+		if r, ok := new(big.Rat).SetString(strings.TrimSpace(string(x))); ok {
+			return "N:" + r.RatString(), true
+		}
+		return "N:" + string(x), true
+	case bool:
+		if x {
+			return "B:1", true
+		}
+		return "B:0", true
+	case nil:
+		return "NULL", true
+	case map[string]any:
+		// Encoded binary/timestamp envelope ($type:bin / $type:ts).
+		b, err := json.Marshal(x)
+		if err != nil {
+			return "", false
+		}
+		return "M:" + string(b), true
+	default:
+		return "", false
+	}
+}
+
+// evalInListElemPair evaluates two unmatched SQL IN (...) element values using
+// leafEval.
+func evalInListElemPair(ctx context.Context, path string, rv, lv any, isLiteral bool, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
+	if rRaw, rBin := extractJSONValueBinaryBytes(rv); rBin {
+		if lRaw, lBin := extractJSONValueBinaryBytes(lv); lBin {
+			return evaluateBinaryBytesPair(ctx, path, rRaw, lRaw, false, false, leafEval)
+		}
+		return dynamicval.VerdictDifferent, "in_list_type_mismatch"
+	}
+	switch rx := rv.(type) {
+	case string:
+		lx, ok := lv.(string)
+		if !ok {
+			return dynamicval.VerdictDifferent, "in_list_type_mismatch"
+		}
+		if isLiteral {
+			rx = unquoteSQLLiteral(rx)
+			lx = unquoteSQLLiteral(lx)
+		}
+		return evaluateUTF8StringPair(ctx, path, rx, lx, false, false, leafEval)
+	case json.Number:
+		lx, ok := lv.(json.Number)
+		if !ok {
+			return dynamicval.VerdictDifferent, "in_list_type_mismatch"
+		}
+		rs, ls := normalizeEpochNumberPair(string(rx), string(lx))
+		return leafEval(path, rs, ls)
+	default:
+		return dynamicval.VerdictDifferent, "in_list_type_mismatch"
+	}
+}
+
+// excusedInListDriftPaths returns the set of drift paths in vDrift that belong
+// to a SQL IN / NOT IN tuple whose recorded and live elements match as a
+// multiset (exact O(N) canonical-key stripping with no length cap, then shared
+// matchBipartiteOutcomesWithLimit on ONLY the remaining unmatched tail when
+// leafEval != nil). Any item with zero matching partners is refused
+// immediately; exhausted work/size limits return VerdictUnclear unless a
+// single positional mismatch is proven before the limit.
+func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, recMap, liveMap map[string]any, inGroups *sqlFieldNames, leafEval mysqlLeafEvaluator) (map[string]struct{}, dynamicval.Verdict, string, string) {
+	if inGroups == nil || len(vDrift) == 0 {
+		return nil, dynamicval.VerdictAppMinted, "", ""
+	}
+	var excused map[string]struct{}
+	overall := dynamicval.VerdictAppMinted
+	unclearPath, unclearReason := "", ""
+
+	markGroup := func(grp []int, makePath func(int) string) {
+		if excused == nil {
+			excused = make(map[string]struct{}, len(grp))
+		}
+		for _, idx := range grp {
+			excused[makePath(idx)] = struct{}{}
+		}
+	}
+
+	canceled := func() bool { return ctx != nil && ctx.Err() != nil }
+
+	checkGroups := func(groups [][]int, makePath func(int) string, isLiteral bool) {
+		for _, grp := range groups {
+			if canceled() {
+				return
+			}
+			if len(grp) < 2 {
+				continue
+			}
+			hasDrift := false
+			for _, idx := range grp {
+				if _, ok := vDrift[makePath(idx)]; ok {
+					hasDrift = true
+					break
+				}
+			}
+			if !hasDrift {
+				continue
+			}
+			n := len(grp)
+			recVals := make([]any, n)
+			liveVals := make([]any, n)
+			recKeys := make([]string, n)
+			liveKeys := make([]string, n)
+			valid := true
+			for j, idx := range grp {
+				if j&0xff == 0 && canceled() {
+					return
+				}
+				p := makePath(idx)
+				rv, rOK := lookupJSONBodyPath(recMap, p)
+				lv, lOK := lookupJSONBodyPath(liveMap, p)
+				if !rOK || !lOK {
+					valid = false
+					break
+				}
+				rk, ok1 := canonicalInListElemKey(rv, isLiteral)
+				lk, ok2 := canonicalInListElemKey(lv, isLiteral)
+				if !ok1 || !ok2 {
+					valid = false
+					break
+				}
+				recVals[j] = rv
+				liveVals[j] = lv
+				recKeys[j] = rk
+				liveKeys[j] = lk
+			}
+			if !valid {
+				continue
+			}
+			// O(N) exact canonical-key stripping first (no length cap; only
+			// remaining unmatched differing elements enter bipartite matching).
+			liveBuckets := make(map[string][]int, n)
+			for j, lk := range liveKeys {
+				liveBuckets[lk] = append(liveBuckets[lk], j)
+			}
+			matchedLive := make([]bool, n)
+			var remRec []int
+			for i, rk := range recKeys {
+				if idxs := liveBuckets[rk]; len(idxs) > 0 {
+					matchedLive[idxs[0]] = true
+					liveBuckets[rk] = idxs[1:]
+				} else {
+					remRec = append(remRec, i)
+				}
+			}
+			if len(remRec) == 0 {
+				markGroup(grp, makePath)
+				continue
+			}
+			if leafEval == nil {
+				continue
+			}
+			remLive := make([]int, 0, len(remRec))
+			for j, used := range matchedLive {
+				if !used {
+					remLive = append(remLive, j)
+				}
+			}
+			singleOrderedInDiff := func() bool {
+				posDiffs := 0
+				for i := range grp {
+					if canceled() {
+						return false
+					}
+					rk, ok1 := canonicalInListElemKey(recVals[i], isLiteral)
+					lk, ok2 := canonicalInListElemKey(liveVals[i], isLiteral)
+					if ok1 && ok2 && rk == lk {
+						continue
+					}
+					p := makePath(grp[i])
+					ev, er := evalInListElemPair(ctx, p, recVals[i], liveVals[i], isLiteral, leafEval)
+					if ev == dynamicval.VerdictUnclear && (er == "json_node_limit" || er == "json_depth_limit") {
+						return false
+					}
+					if ev == dynamicval.VerdictDifferent {
+						posDiffs++
+						if posDiffs >= 2 {
+							return false
+						}
+					}
+				}
+				return posDiffs == 1
+			}
+			if len(remRec) > maxUnorderedListLen {
+				if singleOrderedInDiff() {
+					continue
+				}
+				markGroup(grp, makePath)
+				if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(grp[remRec[0]])
+					unclearReason = "unordered_limit_exceeded"
+				}
+				continue
+			}
+			if len(remRec) == 1 {
+				// One unequal item left on each side: judge directly like a single value.
+				p := makePath(grp[remRec[0]])
+				ev, er := evalInListElemPair(ctx, p, recVals[remRec[0]], liveVals[remLive[0]], isLiteral, leafEval)
+				if ev == dynamicval.VerdictDifferent {
+					continue
+				}
+				markGroup(grp, makePath)
+				if ev == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = p
+					unclearReason = er
+					if unclearReason == "" {
+						unclearReason = "in_list_unclear"
+					}
+				}
+				continue
+			}
+			matchedEdges, ok, limitHit := matchBipartiteOutcomesWithLimit(len(remRec), len(remLive), func(ri, lj int) mysqlBipartiteOutcome {
+				rv, lv := recVals[remRec[ri]], liveVals[remLive[lj]]
+				if rs, okR := rv.(string); okR {
+					if ls, okL := lv.(string); okL {
+						if isLiteral {
+							rs = unquoteSQLLiteral(rs)
+							ls = unquoteSQLLiteral(ls)
+						}
+						if dynamicval.IsPlainWordVsDynamicListPair(rs, ls) {
+							return mysqlBipartiteOutcome{}
+						}
+					}
+				}
+				p := makePath(grp[remRec[ri]])
+				ev, er := evalInListElemPair(ctx, p, rv, lv, isLiteral, leafEval)
+				if ev == dynamicval.VerdictDifferent {
+					return mysqlBipartiteOutcome{}
+				}
+				return mysqlBipartiteOutcome{
+					matched:       true,
+					anyUnclear:    ev == dynamicval.VerdictUnclear,
+					dynDiffs:      1,
+					unclearReason: er,
+				}
+			}, canceled)
+			if limitHit {
+				if singleOrderedInDiff() {
+					continue
+				}
+				markGroup(grp, makePath)
+				if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(grp[remRec[0]])
+					unclearReason = "unordered_limit_exceeded"
+				}
+				continue
+			}
+			if !ok {
+				continue
+			}
+			markGroup(grp, makePath)
+			for ri, e := range matchedEdges {
+				if e.anyUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(grp[remRec[ri]])
+					unclearReason = e.unclearReason
+					if unclearReason == "" {
+						unclearReason = "in_list_unclear"
+					}
+					break
+				}
+			}
+		}
+	}
+	if len(inGroups.paramInGroups) > 0 {
+		checkGroups(inGroups.paramInGroups, func(i int) string {
+			return "body.parameters." + strconv.Itoa(i) + ".value"
+		}, false)
+	}
+	if len(inGroups.litInGroups) > 0 {
+		checkGroups(inGroups.litInGroups, func(i int) string {
+			return "body.query.literals." + strconv.Itoa(i)
+		}, true)
+	}
+	// Multi-row INSERT VALUES row-order matching: match rows as an
+	// unordered multiset via O(N) exact row stripping first, then bounded
+	// bipartite matching on remaining rows (limits return Unclear).
+	checkRowGroups := func(groups [][][]int, makePath func(int) string, isLiteral bool) {
+		for _, rows := range groups {
+			if canceled() {
+				return
+			}
+			if len(rows) < 2 {
+				continue
+			}
+			width := len(rows[0])
+			if width == 0 {
+				continue
+			}
+			hasDrift := false
+			for _, row := range rows {
+				for _, idx := range row {
+					if _, ok := vDrift[makePath(idx)]; ok {
+						hasDrift = true
+						break
+					}
+				}
+				if hasDrift {
+					break
+				}
+			}
+			if !hasDrift {
+				continue
+			}
+			n := len(rows)
+			recRows := make([][]any, n)
+			liveRows := make([][]any, n)
+			recKeys := make([]string, n)
+			liveKeys := make([]string, n)
+			valid := true
+			for r := 0; r < n; r++ {
+				if r&0xff == 0 && canceled() {
+					return
+				}
+				if len(rows[r]) != width {
+					valid = false
+					break
+				}
+				recRows[r] = make([]any, width)
+				liveRows[r] = make([]any, width)
+				var rkBuf, lkBuf strings.Builder
+				for c, idx := range rows[r] {
+					p := makePath(idx)
+					rv, rOK := lookupJSONBodyPath(recMap, p)
+					lv, lOK := lookupJSONBodyPath(liveMap, p)
+					if !rOK || !lOK {
+						valid = false
+						break
+					}
+					rk, ok1 := canonicalInListElemKey(rv, isLiteral)
+					lk, ok2 := canonicalInListElemKey(lv, isLiteral)
+					if !ok1 || !ok2 {
+						valid = false
+						break
+					}
+					recRows[r][c] = rv
+					liveRows[r][c] = lv
+					if c > 0 {
+						rkBuf.WriteByte(0)
+						lkBuf.WriteByte(0)
+					}
+					rkBuf.WriteString(rk)
+					lkBuf.WriteString(lk)
+				}
+				if !valid {
+					break
+				}
+				recKeys[r] = rkBuf.String()
+				liveKeys[r] = lkBuf.String()
+			}
+			if !valid {
+				continue
+			}
+			markAllRows := func() {
+				for _, row := range rows {
+					markGroup(row, makePath)
+				}
+			}
+			liveBuckets := make(map[string][]int, n)
+			for j, lk := range liveKeys {
+				liveBuckets[lk] = append(liveBuckets[lk], j)
+			}
+			matchedLive := make([]bool, n)
+			var remRec []int
+			for i, rk := range recKeys {
+				if idxs := liveBuckets[rk]; len(idxs) > 0 {
+					matchedLive[idxs[0]] = true
+					liveBuckets[rk] = idxs[1:]
+				} else {
+					remRec = append(remRec, i)
+				}
+			}
+			if len(remRec) == 0 {
+				markAllRows()
+				continue
+			}
+			if leafEval == nil {
+				continue
+			}
+			remLive := make([]int, 0, len(remRec))
+			for j, used := range matchedLive {
+				if !used {
+					remLive = append(remLive, j)
+				}
+			}
+			evalRowPair := func(ri, lj int) (dynamicval.Verdict, string, int) {
+				rowVerdict := dynamicval.VerdictAppMinted
+				rowReason := ""
+				diffs := 0
+				for c := 0; c < width; c++ {
+					rv, lv := recRows[ri][c], liveRows[lj][c]
+					rk, ok1 := canonicalInListElemKey(rv, isLiteral)
+					lk, ok2 := canonicalInListElemKey(lv, isLiteral)
+					if ok1 && ok2 && rk == lk {
+						continue
+					}
+					diffs++
+					p := makePath(rows[ri][c])
+					ev, er := evalInListElemPair(ctx, p, rv, lv, isLiteral, leafEval)
+					if ev == dynamicval.VerdictDifferent {
+						return dynamicval.VerdictDifferent, er, diffs
+					}
+					if ev == dynamicval.VerdictUnclear && rowVerdict != dynamicval.VerdictUnclear {
+						rowVerdict = dynamicval.VerdictUnclear
+						rowReason = er
+					}
+				}
+				return rowVerdict, rowReason, diffs
+			}
+			singleOrderedRowDiff := func() bool {
+				posDiffs := 0
+				for ri := range rows {
+					if canceled() {
+						return false
+					}
+					rv, rr, diffs := evalRowPair(ri, ri)
+					if diffs == 0 {
+						continue
+					}
+					if rv == dynamicval.VerdictUnclear && (rr == "json_node_limit" || rr == "json_depth_limit") {
+						return false
+					}
+					if rv == dynamicval.VerdictDifferent {
+						posDiffs++
+						if posDiffs >= 2 {
+							return false
+						}
+					}
+				}
+				return posDiffs == 1
+			}
+			if len(remRec) > maxUnorderedListLen {
+				if singleOrderedRowDiff() {
+					continue
+				}
+				markAllRows()
+				if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(rows[remRec[0]][0])
+					unclearReason = "unordered_limit_exceeded"
+				}
+				continue
+			}
+			if len(remRec) == 1 {
+				rv, rr, _ := evalRowPair(remRec[0], remLive[0])
+				if rv == dynamicval.VerdictDifferent {
+					continue
+				}
+				markAllRows()
+				if rv == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(rows[remRec[0]][0])
+					unclearReason = rr
+					if unclearReason == "" {
+						unclearReason = "insert_rows_unclear"
+					}
+				}
+				continue
+			}
+			matchedEdges, ok, limitHit := matchBipartiteOutcomesWithLimit(len(remRec), len(remLive), func(ri, lj int) mysqlBipartiteOutcome {
+				rv, rr, diffs := evalRowPair(remRec[ri], remLive[lj])
+				if rv == dynamicval.VerdictDifferent {
+					return mysqlBipartiteOutcome{}
+				}
+				return mysqlBipartiteOutcome{
+					matched:       true,
+					anyUnclear:    rv == dynamicval.VerdictUnclear,
+					dynDiffs:      diffs,
+					unclearReason: rr,
+				}
+			}, canceled)
+			if limitHit {
+				if singleOrderedRowDiff() {
+					continue
+				}
+				markAllRows()
+				if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(rows[remRec[0]][0])
+					unclearReason = "unordered_limit_exceeded"
+				}
+				continue
+			}
+			if !ok {
+				continue
+			}
+			markAllRows()
+			for ri, e := range matchedEdges {
+				if e.anyUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(rows[remRec[ri]][0])
+					unclearReason = e.unclearReason
+					if unclearReason == "" {
+						unclearReason = "insert_rows_unclear"
+					}
+					break
+				}
+			}
+		}
+	}
+	if len(inGroups.paramRowGroups) > 0 {
+		checkRowGroups(inGroups.paramRowGroups, func(i int) string {
+			return "body.parameters." + strconv.Itoa(i) + ".value"
+		}, false)
+	}
+	if len(inGroups.litRowGroups) > 0 {
+		checkRowGroups(inGroups.litRowGroups, func(i int) string {
+			return "body.query.literals." + strconv.Itoa(i)
+		}, true)
+	}
+	return excused, overall, unclearPath, unclearReason
+}
+
+// allowsExcusedDriftVerdict reports whether every drifted field of mock (under
+// strictGate.compare) is a value field excused by JSON equivalence (when
+// allowJSON is true), SQL IN (...) list-order equivalence (when allowUnorderedArrays
+// is true and inGroups != nil), or leafEval (three-way dynamicval.Verdict).
+// Returns (fit, overallVerdict, unclearPath, unclearReason). Missing fields,
+// extra fields, type changes, or structural template changes are NEVER excused.
+func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models.Mock, verdicts *map[*models.Mock]gateVerdict, leftOut []string, allowJSON, allowUnorderedArrays bool, inGroups *sqlFieldNames, leafEval mysqlLeafEvaluator) (bool, dynamicval.Verdict, string, string) {
+	if !g.hasLiveBody() || mock == nil {
+		return false, dynamicval.VerdictDifferent, "", ""
+	}
+	// Ensure strict comparison ran so v.drift is populated.
+	if g.compare(g.strictEngine(), verdicts, mock, leftOut...) {
+		return true, dynamicval.VerdictAppMinted, "", ""
+	}
+	v, ok := (*verdicts)[mock]
+	if !ok || len(v.drift) == 0 {
+		return false, dynamicval.VerdictDifferent, "", ""
+	}
+	recBytes, recOK := g.recordedBody(mock)
+	liveBytes, liveOK := g.bodyFor(mock)
+	if !recOK || !liveOK {
+		return false, dynamicval.VerdictDifferent, "", ""
+	}
+	recMap, ok := decodeJSONBodyMap(recBytes)
+	if !ok {
+		return false, dynamicval.VerdictDifferent, "", ""
+	}
+	liveMap, ok := decodeJSONBodyMap(liveBytes)
+	if !ok {
+		return false, dynamicval.VerdictDifferent, "", ""
+	}
+	var recBundle *mysql.PacketBundle
+	if len(mock.Spec.MySQLRequests) == 1 {
+		recBundle = &mock.Spec.MySQLRequests[0].PacketBundle
+	}
+
+	overall := dynamicval.VerdictAppMinted
+	unclearPath, unclearReason := "", ""
+
+	var excusedIn map[string]struct{}
+	if allowUnorderedArrays && inGroups != nil {
+		var inVerdict dynamicval.Verdict
+		var inUPath, inUReason string
+		excusedIn, inVerdict, inUPath, inUReason = excusedInListDriftPaths(ctx, v.drift, recMap, liveMap, inGroups, leafEval)
+		if inVerdict == dynamicval.VerdictUnclear {
+			overall = dynamicval.VerdictUnclear
+			unclearPath = inUPath
+			unclearReason = inUReason
+		}
+	}
+
+	var evaluatedBinParents map[string]struct{}
+
+	for path := range v.drift {
+		if ctx != nil && ctx.Err() != nil {
+			return false, dynamicval.VerdictDifferent, "", ""
+		}
+		if _, inExcused := excusedIn[path]; inExcused {
+			continue
+		}
+		// When a recorded []byte parameter round-trips through mockdb YAML,
+		// yaml.v3 reloads it as []any of byte integers (marshaled as a JSON
+		// array) while the live []byte marshals as {"$type":"bin","data":"..."}.
+		// mocknoise reports drift on the parent ".value" and/or its envelope
+		// sub-paths (".value.$type", ".value.data"). Collapse those sub-paths
+		// onto their parent ".value" ONLY when one side is a real "$type":"bin"
+		// envelope and BOTH sides decode as valid binary byte slices.
+		if binParent, isBinSub := binaryYAMLParentPath(path, recMap, liveMap); isBinSub {
+			if evaluatedBinParents != nil {
+				if _, done := evaluatedBinParents[binParent]; done {
+					continue
+				}
+			} else {
+				evaluatedBinParents = make(map[string]struct{}, 2)
+			}
+			evaluatedBinParents[binParent] = struct{}{}
+			path = binParent
+		}
+		valKind, paramIdx, eligible := classifyExcusedValuePath(path, recMap, liveMap)
+		if !eligible {
+			return false, dynamicval.VerdictDifferent, "", ""
+		}
+		rv, rFound := lookupJSONBodyPath(recMap, path)
+		lv, lFound := lookupJSONBodyPath(liveMap, path)
+		if !rFound || !lFound {
+			return false, dynamicval.VerdictDifferent, "", ""
+		}
+
+		var fv dynamicval.Verdict
+		var fr string
+
+		switch valKind {
+		case valKindRawQuery:
+			rSQL, rOK := rv.(string)
+			lSQL, lOK := lv.(string)
+			if !rOK || !lOK {
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+			fv, fr = evaluateRawSQLQueryDrift(ctx, rSQL, lSQL, leafEval)
+		case valKindBin:
+			rB64, rOK := rv.(string)
+			lB64, lOK := lv.(string)
+			if !rOK || !lOK {
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+			rb, rDec := decodeBase64Bounded(rB64)
+			lb, lDec := decodeBase64Bounded(lB64)
+			if !rDec || !lDec {
+				if leafEval != nil {
+					fv, fr = dynamicval.VerdictUnclear, "binary_over_limit"
+					goto checkVerdict
+				}
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+			fv, fr = evaluateBinaryBytesPair(ctx, path, rb, lb, allowJSON, allowUnorderedArrays, leafEval)
+
+		case valKindQueryTemplate:
+			if leafEval == nil {
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+			rTpl, rOK := rv.(string)
+			lTpl, lOK := lv.(string)
+			if !rOK || !lOK {
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+			tablePairs, ok := extractSQLDifferingTablePairs(rTpl, lTpl)
+			if !ok || len(tablePairs) == 0 {
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+			fv = dynamicval.VerdictAppMinted
+			for _, tp := range tablePairs {
+				tv, tr := leafEval(path, tp[0], tp[1])
+				if tv == dynamicval.VerdictDifferent {
+					return false, dynamicval.VerdictDifferent, "", ""
+				}
+				if tv == dynamicval.VerdictUnclear && fv != dynamicval.VerdictUnclear {
+					fv = dynamicval.VerdictUnclear
+					fr = tr
+				}
+			}
+
+		case valKindTS:
+			rTS, rOK := rv.(string)
+			lTS, lOK := lv.(string)
+			if !rOK || !lOK || leafEval == nil {
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+			fv, fr = leafEval(path, rTS, lTS)
+
+		case valKindPlain:
+			// Inspect raw Go Parameter.Value when available so non-UTF-8
+			// Go strings and YAML-round-tripped []any byte slices (such as
+			// BINARY(16) or 200-byte BLOBs loaded from YAML / wire) are
+			// compared losslessly without encoding/json UTF-8 mangling or
+			// array-vs-bin-envelope type mismatch.
+			if paramIdx >= 0 && recBundle != nil && g.live != nil {
+				rp, rHas := lookupRawExecuteParam(recBundle, paramIdx)
+				lp, lHas := lookupRawExecuteParam(g.live, paramIdx)
+				if rHas && lHas {
+					if rRawBytes, rIsBin := extractRawBinaryBytes(rp.Value); rIsBin {
+						if lRawBytes, lIsBin := extractRawBinaryBytes(lp.Value); lIsBin {
+							fv, fr = evaluateBinaryBytesPair(ctx, path, rRawBytes, lRawBytes, allowJSON, allowUnorderedArrays, leafEval)
+							goto checkVerdict
+						}
+					}
+					if rRawStr, rIsStr := rp.Value.(string); rIsStr {
+						if lRawStr, lIsStr := lp.Value.(string); lIsStr {
+							if !utf8.ValidString(rRawStr) || !utf8.ValidString(lRawStr) {
+								fv, fr = evaluateBinaryBytesPair(ctx, path, []byte(rRawStr), []byte(lRawStr), false, false, leafEval)
+								goto checkVerdict
+							}
+						}
+					}
+				}
+			}
+
+			if rRawBytes, rIsBin := extractJSONValueBinaryBytes(rv); rIsBin {
+				if lRawBytes, lIsBin := extractJSONValueBinaryBytes(lv); lIsBin {
+					fv, fr = evaluateBinaryBytesPair(ctx, path, rRawBytes, lRawBytes, allowJSON, allowUnorderedArrays, leafEval)
+					goto checkVerdict
+				}
+			}
+			if rs, rStr := rv.(string); rStr {
+				ls, lStr := lv.(string)
+				if !lStr {
+					return false, dynamicval.VerdictDifferent, "", ""
+				}
+				if strings.HasPrefix(path, "body.query.literals.") {
+					rs = unquoteSQLLiteral(rs)
+					ls = unquoteSQLLiteral(ls)
+				}
+				fv, fr = evaluateUTF8StringPair(ctx, path, rs, ls, allowJSON, allowUnorderedArrays, leafEval)
+			} else if rn, rNum := rv.(json.Number); rNum {
+				ln, lNum := lv.(json.Number)
+				if !lNum || leafEval == nil {
+					return false, dynamicval.VerdictDifferent, "", ""
+				}
+				// Supports integers AND decimal/float epoch ms (normalizing
+				// scientific notation from encoding/json float64 marshaling
+				// when both sides are valid 10-digit or 13-digit epoch values).
+				rs, ls := normalizeEpochNumberPair(string(rn), string(ln))
+				fv, fr = leafEval(path, rs, ls)
+			} else {
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+		default:
+			return false, dynamicval.VerdictDifferent, "", ""
+		}
+
+	checkVerdict:
+		if fv == dynamicval.VerdictDifferent {
+			return false, dynamicval.VerdictDifferent, "", ""
+		}
+		if fv == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+			overall = dynamicval.VerdictUnclear
+			unclearPath = path
+			unclearReason = fr
+		}
+	}
+	return true, overall, unclearPath, unclearReason
+}
+
+type mysqlExcusedPick struct {
+	mock          *models.Mock
+	verdict       dynamicval.Verdict
+	lookAlike     bool
+	unclearPath   string
+	unclearReason string
+}
+
+// mysqlRequestMayHaveJSON reports whether req's live parameters or SQL text
+// could contain a JSON object or array value (a quick O(params) check so
+// non-JSON COM_STMT_EXECUTE look-alikes skip Tier 2A/2B without scanning the
+// whole candidate slice).
+func mysqlRequestMayHaveJSON(req mysql.Request, sqlText string) bool {
+	if req.Header == nil {
+		return true
+	}
+	hasJSONParam := func(params []mysql.Parameter) bool {
+		for _, p := range params {
+			switch v := p.Value.(type) {
+			case string:
+				if strings.ContainsAny(v, "{[") {
+					return true
+				}
+			case []byte:
+				if bytes.IndexByte(v, '{') >= 0 || bytes.IndexByte(v, '[') >= 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	switch msg := req.Message.(type) {
+	case *mysql.StmtExecutePacket:
+		return msg != nil && hasJSONParam(msg.Parameters)
+	case *mysql.QueryPacket:
+		if strings.ContainsAny(sqlText, "{[") {
+			return true
+		}
+		return msg != nil && hasJSONParam(msg.Parameters)
+	default:
+		return strings.ContainsAny(sqlText, "{[")
+	}
+}
+
+// pickExcusedMySQLMockWithOpts selects the earliest unused fitting candidate
+// from cands (first testsOwn(m)==true, then the rest if none of the open
+// test's own fit) in recorded order across tiered precedence:
+//   - Tier 2A: pure JSON key-order equivalence (strict array order).
+//   - Tier 2B: pure JSON unordered-array, SQL IN (...) list-order, and
+//     multi-row INSERT VALUES row-order equivalence (1 per-set notice).
+//   - Tier 3A (VerdictAppMinted): dynamicval + JSON + IN-list + INSERT rows.
+//   - Tier 3B (VerdictUnclear, only when 0 Tier 3A fits): first unused fitting
+//     recording in recorded order with 1 per-set notice; distinct business
+//     fields (VerdictDifferent) are always refused.
+//
+// When appMadeOrOrderOnly is true (a repeated equal write checking for an
+// unused own recording before refusing), only testsOwn(m) candidates differing
+// solely by order (Tier 2A/2B) or VerdictAppMinted (Tier 3A) may answer, with
+// one per-set notice; VerdictUnclear and non-own recordings are never served.
+func pickExcusedMySQLMockWithOpts(
+	ctx context.Context,
+	logger *zap.Logger,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	verdicts *map[*models.Mock]gateVerdict,
+	leftOut []string,
+	cands []*models.Mock,
+	testsOwn func(*models.Mock) bool,
+	sqlText string,
+	req mysql.Request,
+	appMadeOrOrderOnly bool,
+) mysqlExcusedPick {
+	if len(cands) == 0 || gate == nil {
+		return mysqlExcusedPick{}
+	}
+	if appMadeOrOrderOnly && testsOwn != nil {
+		ownOnly := make([]*models.Mock, 0, len(cands))
+		for _, m := range cands {
+			if m != nil && testsOwn(m) {
+				ownOnly = append(ownOnly, m)
+			}
+		}
+		if len(ownOnly) == 0 {
+			return mysqlExcusedPick{}
+		}
+		cands = ownOnly
+	}
+
+	// Tier 2A & 2B: pure JSON equivalence (key-order, then unordered arrays)
+	// and SQL IN (...) list-order equivalence. Check the live request first so
+	// plain non-JSON COM_STMT_EXECUTE look-alikes skip Tier 2A/2B in O(1)
+	// instead of scanning all candidates twice before Tier 3A.
+	mayHaveJSON := mysqlRequestMayHaveJSON(req, sqlText)
+	var fnames sqlFieldNames
+	fnamesParsed := false
+	getFNames := func() sqlFieldNames {
+		if !fnamesParsed {
+			fnames = extractSQLValueFieldNames(sqlText)
+			fnamesParsed = true
+		}
+		return fnames
+	}
+	queryOrPrepareSQL := func(m *models.Mock) string {
+		if m == nil {
+			return ""
+		}
+		for i := range m.Spec.MySQLRequests {
+			switch pkt := m.Spec.MySQLRequests[i].Message.(type) {
+			case *mysql.QueryPacket:
+				if pkt != nil && pkt.Query != "" {
+					return pkt.Query
+				}
+			case *mysql.StmtPreparePacket:
+				if pkt != nil && pkt.Query != "" {
+					return pkt.Query
+				}
+			}
+		}
+		return ""
+	}
+	isComQuery := req.Header != nil && req.Header.Type == comQuery
+	isComQueryOrPrepare := req.Header != nil && (req.Header.Type == comQuery || req.Header.Type == comStmtPrepare)
+	rejectEmptyMaskedQuery := func(m *models.Mock) bool {
+		if !isComQuery || m == nil || len(m.Noise) == 0 {
+			return false
+		}
+		recSQL := queryOrPrepareSQL(m)
+		return recSQL != "" && queryHasEmptyMaskedLiteral(sqlStatementIdentity(recSQL), sqlText, m.Noise)
+	}
+	mayHaveInList := hasSQLInKeyword(sqlText)
+	mayHaveRowGroups := hasSQLValuesKeyword(sqlText)
+	if mayHaveJSON {
+		if first, _ := pickFirstOrderedExcusedMock(ctx, cands, testsOwn, false, func(m *models.Mock) bool {
+			if rejectEmptyMaskedQuery(m) {
+				return false
+			}
+			fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, false, nil, nil)
+			return fit && v == dynamicval.VerdictAppMinted
+		}); first != nil {
+			if appMadeOrOrderOnly {
+				noticeMySQLDynamicLookAlikeOnce(logger, mockDb, sqlLogShape(sqlText))
+			}
+			return mysqlExcusedPick{mock: first, verdict: dynamicval.VerdictAppMinted, lookAlike: appMadeOrOrderOnly}
+		}
+	}
+	if mayHaveJSON || mayHaveInList || mayHaveRowGroups {
+		var inPtr *sqlFieldNames
+		if mayHaveInList || mayHaveRowGroups {
+			fn := getFNames()
+			if len(fn.paramInGroups) > 0 || len(fn.litInGroups) > 0 || len(fn.paramRowGroups) > 0 || len(fn.litRowGroups) > 0 {
+				inPtr = &fn
+			}
+		}
+		if mayHaveJSON || inPtr != nil {
+			if first, lookAlike := pickFirstOrderedExcusedMock(ctx, cands, testsOwn, true, func(m *models.Mock) bool {
+				if rejectEmptyMaskedQuery(m) {
+					return false
+				}
+				fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, mayHaveJSON, true, inPtr, nil)
+				return fit && v == dynamicval.VerdictAppMinted
+			}); first != nil {
+				if lookAlike || appMadeOrOrderOnly {
+					noticeMySQLDynamicLookAlikeOnce(logger, mockDb, sqlLogShape(sqlText))
+				}
+				return mysqlExcusedPick{mock: first, verdict: dynamicval.VerdictAppMinted, lookAlike: lookAlike || appMadeOrOrderOnly}
+			}
+		}
+	}
+
+	// Skip Tier 3 dynamicval excuse ONLY during an active record learn round
+	// (opts.Learn && !integrations.LearnEnded(mockDb)), never during normal
+	// replay (where proxy.Proxy attaches learn.Tracker with opts.Learn=false)
+	// or detect-on-serve auto-replay (opts.NoiseDetection()).
+	if isMySQLLearnRound(ctx) {
+		return mysqlExcusedPick{}
+	}
+
+	// Tier 3 (dynamicval three-way Verdict): build baseOpts ONCE per call on
+	// the held store so Now and origin index are pinned across all candidates.
+	baseOpts := newMySQLDynamicValBaseOpts(logger, mockDb)
+	fn := getFNames()
+	attrNames := extractLiveAttrNames(req)
+
+	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
+		var bestLitKnownApp *models.Mock
+		bestLitKnownAppScore := 0
+		var firstLitApp *models.Mock
+		firstLitAppConflict := false
+		var bestKnownAppMinted *models.Mock
+		bestKnownAppMatches := 0
+		var firstAppMinted *models.Mock
+		firstAppConflict := false
+		appMintedCount := 0
+
+		var bestLitKnownUnclear *models.Mock
+		bestLitKnownUnclearScore := 0
+		bestLitKnownUnclearPath, bestLitKnownUnclearReason := "", ""
+		var firstLitUnclear *models.Mock
+		firstLitUnclearConflict := false
+		firstLitUnclearPath, firstLitUnclearReason := "", ""
+		var bestKnownUnclear *models.Mock
+		bestKnownUnclearMatches := 0
+		bestKnownUnclearPath, bestKnownUnclearReason := "", ""
+		var firstUnclear *models.Mock
+		firstUnclearConflict := false
+		unclearPath, unclearReason := "", ""
+
+		hitCap := false
+		evaluated := 0
+		maskedKey, hasMaskedKey := activeMaskedPairTestKey(mockDb)
+		var maskedState *mysqlMaskedPairState
+		if hasMaskedKey {
+			maskedState = getMySQLMaskedPairState(mockDb)
+		}
+		tablePairMem := getMySQLTablePairMemory(mockDb)
+		liveTplForTable := sqlText
+		if isComQuery && sqlText != "" {
+			if ls := computeQueryShape(sqlText); ls != nil && ls.template != "" {
+				liveTplForTable = ls.template
+			}
+		}
+		extractTablePairsForMock := func(m *models.Mock) ([][2]string, bool) {
+			if !isComQueryOrPrepare || m == nil || sqlText == "" {
+				return nil, false
+			}
+			recSQL := queryOrPrepareSQL(m)
+			if recSQL == "" || recSQL == sqlText {
+				return nil, false
+			}
+			recCmp, liveCmp := recSQL, sqlText
+			if isComQuery {
+				if rs := computeQueryShape(recSQL); rs != nil && rs.template != "" && liveTplForTable != "" {
+					recCmp, liveCmp = rs.template, liveTplForTable
+				}
+			}
+			if recCmp == liveCmp {
+				return nil, false
+			}
+			return extractSQLDifferingTablePairs(recCmp, liveCmp)
+		}
+		scoreTablePairs := func(m *models.Mock) (score int, conflicts int, hasDiffTable bool) {
+			tps, ok := extractTablePairsForMock(m)
+			if !ok || len(tps) == 0 {
+				return 0, 0, false
+			}
+			hasDiffTable = true
+			if tablePairMem.HasAny() {
+				for _, tp := range tps {
+					if tablePairMem.Matches(tp[0], tp[1]) {
+						score++
+					} else if tablePairMem.Conflicts(tp[0], tp[1]) {
+						conflicts++
+					}
+				}
+			}
+			return score, conflicts, hasDiffTable
+		}
+		scoreKnownPair := func(m *models.Mock) (score int, conflicts int, hasDiffTable bool) {
+			if hasMaskedKey && maskedState != nil && m != nil && len(m.Noise) > 0 {
+				matches, c := maskedState.score(maskedKey, extractMaskedCandidatePairs(req, m, sqlText, gate))
+				if matches > 0 && c == 0 {
+					score += matches
+				}
+				conflicts += c
+			}
+			ts, tc, diffTbl := scoreTablePairs(m)
+			if tc == 0 {
+				score += ts
+			}
+			conflicts += tc
+			return score, conflicts, diffTbl
+		}
+
+		seenPtr := make(map[*models.Mock]struct{}, min(len(cands), 32))
+		seenName := make(map[string]struct{}, min(len(cands), 32))
+		for _, m := range cands {
+			if ctx != nil && ctx.Err() != nil {
+				return mysqlExcusedPick{}, true
+			}
+			if m == nil {
+				continue
+			}
+			if _, dup := seenPtr[m]; dup {
+				continue
+			}
+			seenPtr[m] = struct{}{}
+			if m.Name != "" {
+				if _, dup := seenName[m.Name]; dup {
+					continue
+				}
+				seenName[m.Name] = struct{}{}
+			}
+			if testsOwn != nil && testsOwn(m) != wantOwn {
+				continue
+			}
+			if evaluated >= maxUniqueFitCandidates {
+				if firstLitApp != nil || firstAppMinted != nil || firstLitUnclear != nil || firstUnclear != nil || !wantOwn || evaluated >= maxUniqueFitCandidates*8 {
+					hitCap = true
+					break
+				}
+			}
+			// Refuse COM_QUERY candidates whose masked recorded literal is
+			// matched against an empty live literal, even when another column
+			// is dynamic or UNCLEAR.
+			if rejectEmptyMaskedQuery(m) {
+				continue
+			}
+			evaluated++
+			eval := newMySQLDynamicValVerdictEvaluator(ctx, baseOpts, m, fn, attrNames)
+			fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, true, &fn, eval)
+			if !fit {
+				continue
+			}
+			litMatch := isLiteralMaskedCandidate(req, m, sqlText, gate)
+			km, kc, diffTbl := scoreKnownPair(m)
+			switch v {
+			case dynamicval.VerdictAppMinted:
+				appMintedCount++
+				if litMatch {
+					if kc == 0 && km > bestLitKnownAppScore {
+						bestLitKnownApp = m
+						bestLitKnownAppScore = km
+					}
+					if firstLitApp == nil || (firstLitAppConflict && kc == 0) {
+						firstLitApp = m
+						firstLitAppConflict = kc > 0
+					} else if kc == 0 && len(m.Noise) == 0 && len(firstLitApp.Noise) == 0 && (!tablePairMem.HasAny() || !diffTbl) {
+						// Found >= 2 literal unmasked same-table VerdictAppMinted
+						// fits: stop scanning in O(1) and serve the earliest
+						// unused recording in order.
+						return mysqlExcusedPick{
+							mock:      firstLitApp,
+							verdict:   dynamicval.VerdictAppMinted,
+							lookAlike: true,
+						}, true
+					}
+				} else {
+					if kc == 0 && km > bestKnownAppMatches {
+						bestKnownAppMinted = m
+						bestKnownAppMatches = km
+					}
+					if firstAppMinted == nil || (firstAppConflict && kc == 0) {
+						firstAppMinted = m
+						firstAppConflict = kc > 0
+					}
+				}
+			case dynamicval.VerdictUnclear:
+				if litMatch {
+					if kc == 0 && km > bestLitKnownUnclearScore {
+						bestLitKnownUnclear = m
+						bestLitKnownUnclearScore = km
+						bestLitKnownUnclearPath = uPath
+						bestLitKnownUnclearReason = uReason
+					}
+					if firstLitUnclear == nil || (firstLitUnclearConflict && kc == 0) {
+						firstLitUnclear = m
+						firstLitUnclearConflict = kc > 0
+						firstLitUnclearPath = uPath
+						firstLitUnclearReason = uReason
+					}
+				} else {
+					if kc == 0 && km > bestKnownUnclearMatches {
+						bestKnownUnclear = m
+						bestKnownUnclearMatches = km
+						bestKnownUnclearPath = uPath
+						bestKnownUnclearReason = uReason
+					}
+					if firstUnclear == nil || (firstUnclearConflict && kc == 0) {
+						firstUnclear = m
+						firstUnclearConflict = kc > 0
+						unclearPath = uPath
+						unclearReason = uReason
+					}
+				}
+			}
+		}
+
+		// Priority: literal match first, then known pair, then recorded order.
+		appLookAlike := hitCap || appMintedCount >= 2
+		if bestLitKnownApp != nil {
+			return mysqlExcusedPick{
+				mock:      bestLitKnownApp,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if firstLitApp != nil {
+			return mysqlExcusedPick{
+				mock:      firstLitApp,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if bestKnownAppMinted != nil {
+			return mysqlExcusedPick{
+				mock:      bestKnownAppMinted,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if firstAppMinted != nil {
+			return mysqlExcusedPick{
+				mock:      firstAppMinted,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if bestLitKnownUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          bestLitKnownUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   bestLitKnownUnclearPath,
+				unclearReason: bestLitKnownUnclearReason,
+			}, true
+		}
+		if firstLitUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          firstLitUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   firstLitUnclearPath,
+				unclearReason: firstLitUnclearReason,
+			}, true
+		}
+		if bestKnownUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          bestKnownUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   bestKnownUnclearPath,
+				unclearReason: bestKnownUnclearReason,
+			}, true
+		}
+		if firstUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          firstUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   unclearPath,
+				unclearReason: unclearReason,
+			}, true
+		}
+		return mysqlExcusedPick{}, false
+	}
+
+	pick, decided := evalTier(true)
+	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
+		pick, _ = evalTier(false)
+	}
+	if appMadeOrOrderOnly && pick.verdict != dynamicval.VerdictAppMinted {
+		return mysqlExcusedPick{}
+	}
+	if pick.mock != nil {
+		if mem := getMySQLTablePairMemory(mockDb); mem != nil && sqlText != "" && isComQueryOrPrepare {
+			if recSQL := queryOrPrepareSQL(pick.mock); recSQL != "" && recSQL != sqlText {
+				recCmp, liveCmp := recSQL, sqlText
+				if isComQuery {
+					if rs := computeQueryShape(recSQL); rs != nil && rs.template != "" {
+						if ls := computeQueryShape(sqlText); ls != nil && ls.template != "" {
+							recCmp, liveCmp = rs.template, ls.template
+						}
+					}
+				}
+				if recCmp != liveCmp {
+					if tps, ok := extractSQLDifferingTablePairs(recCmp, liveCmp); ok {
+						for _, tp := range tps {
+							mem.Record(tp[0], tp[1])
+						}
+					}
+				}
+			}
+		}
+		shape := sqlLogShape(sqlText)
+		if pick.verdict == dynamicval.VerdictUnclear {
+			noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)
+		} else if pick.lookAlike || appMadeOrOrderOnly {
+			noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
+		}
+	}
+	return pick
+}
+
+// pickExcusedMySQLExecDynamicTableMock handles COM_STMT_EXECUTE candidates
+// whose prepared SQL differs from liveSQL ONLY in dynamic app-made table names
+// (e.g. daily_counter_20261223 -> daily_counter_20261224, rate_limit_20261223_1430
+// -> rate_limit_20261224_1545, tmp_work_<uuid>), while still requiring every
+// bound parameter to match exactly or via dynamicval/JSON/IN-list excusal.
+func pickExcusedMySQLExecDynamicTableMock(
+	ctx context.Context,
+	logger *zap.Logger,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	verdicts *map[*models.Mock]gateVerdict,
+	cands []*models.Mock,
+	testsOwn func(*models.Mock) bool,
+	liveSQL string,
+	req mysql.Request,
+	appMadeOrOrderOnly bool,
+) mysqlExcusedPick {
+	if len(cands) == 0 || gate == nil || liveSQL == "" || isMySQLLearnRound(ctx) {
+		return mysqlExcusedPick{}
+	}
+	baseOpts := newMySQLDynamicValBaseOpts(logger, mockDb)
+	fnames := extractSQLValueFieldNames(liveSQL)
+	attrNames := extractLiveAttrNames(req)
+
+	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
+		var bestLitKnownApp *models.Mock
+		bestLitKnownAppScore := 0
+		var firstLitApp *models.Mock
+		firstLitAppConflict := false
+		var bestKnownAppMinted *models.Mock
+		bestKnownAppMatches := 0
+		var firstAppMinted *models.Mock
+		firstAppConflict := false
+		appMintedCount := 0
+
+		var bestLitKnownUnclear *models.Mock
+		bestLitKnownUnclearScore := 0
+		bestLitKnownUnclearPath, bestLitKnownUnclearReason := "", ""
+		var firstLitUnclear *models.Mock
+		firstLitUnclearConflict := false
+		firstLitUnclearPath, firstLitUnclearReason := "", ""
+		var bestKnownUnclear *models.Mock
+		bestKnownUnclearMatches := 0
+		bestKnownUnclearPath, bestKnownUnclearReason := "", ""
+		var firstUnclear *models.Mock
+		firstUnclearConflict := false
+		unclearPath, unclearReason := "", ""
+
+		hitCap := false
+		evaluated := 0
+		maskedKey, hasMaskedKey := activeMaskedPairTestKey(mockDb)
+		var maskedState *mysqlMaskedPairState
+		if hasMaskedKey {
+			maskedState = getMySQLMaskedPairState(mockDb)
+		}
+		tablePairMem := getMySQLTablePairMemory(mockDb)
+		scoreKnownPair := func(m *models.Mock, tps [][2]string) (int, int) {
+			score := 0
+			conflicts := 0
+			if hasMaskedKey && maskedState != nil && m != nil && len(m.Noise) > 0 {
+				matches, c := maskedState.score(maskedKey, extractMaskedCandidatePairs(req, m, liveSQL, gate))
+				if matches > 0 && c == 0 {
+					score += matches
+				}
+				conflicts += c
+			}
+			if tablePairMem.HasAny() {
+				ts, tc := 0, 0
+				for _, tp := range tps {
+					if tablePairMem.Matches(tp[0], tp[1]) {
+						ts++
+					} else if tablePairMem.Conflicts(tp[0], tp[1]) {
+						tc++
+					}
+				}
+				if tc == 0 {
+					score += ts
+				}
+				conflicts += tc
+			}
+			return score, conflicts
+		}
+
+		seenPtr := make(map[*models.Mock]struct{}, min(len(cands), 32))
+		seenName := make(map[string]struct{}, min(len(cands), 32))
+		for _, m := range cands {
+			if ctx != nil && ctx.Err() != nil {
+				return mysqlExcusedPick{}, true
+			}
+			if m == nil {
+				continue
+			}
+			if _, dup := seenPtr[m]; dup {
+				continue
+			}
+			seenPtr[m] = struct{}{}
+			if m.Name != "" {
+				if _, dup := seenName[m.Name]; dup {
+					continue
+				}
+				seenName[m.Name] = struct{}{}
+			}
+			if testsOwn != nil && testsOwn(m) != wantOwn {
+				continue
+			}
+			if evaluated >= maxUniqueFitCandidates {
+				if firstLitApp != nil || firstAppMinted != nil || firstLitUnclear != nil || firstUnclear != nil || !wantOwn || evaluated >= maxUniqueFitCandidates*8 {
+					hitCap = true
+					break
+				}
+			}
+			evaluated++
+			recSQL := gate.queries[m]
+			tablePairs, ok := extractSQLDifferingTablePairs(recSQL, liveSQL)
+			if !ok || len(tablePairs) == 0 {
+				continue
+			}
+			eval := newMySQLDynamicValVerdictEvaluator(ctx, baseOpts, m, fnames, attrNames)
+			tableVerdict := dynamicval.VerdictAppMinted
+			tableUnclearReason := ""
+			tableOK := true
+			for _, tp := range tablePairs {
+				tv, tr := eval("body.query.template", tp[0], tp[1])
+				if tv == dynamicval.VerdictDifferent {
+					tableOK = false
+					break
+				}
+				if tv == dynamicval.VerdictUnclear && tableVerdict != dynamicval.VerdictUnclear {
+					tableVerdict = dynamicval.VerdictUnclear
+					tableUnclearReason = tr
+				}
+			}
+			if !tableOK {
+				continue
+			}
+			fit, pv, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, nil, true, true, &fnames, eval)
+			if !fit {
+				continue
+			}
+			overall := pv
+			if tableVerdict == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+				overall = dynamicval.VerdictUnclear
+				uPath = "body.query.template"
+				uReason = tableUnclearReason
+			}
+			litMatch := isLiteralMaskedCandidate(req, m, liveSQL, gate)
+			km, kc := scoreKnownPair(m, tablePairs)
+			switch overall {
+			case dynamicval.VerdictAppMinted:
+				appMintedCount++
+				if litMatch {
+					if kc == 0 && km > bestLitKnownAppScore {
+						bestLitKnownApp = m
+						bestLitKnownAppScore = km
+					}
+					if firstLitApp == nil || (firstLitAppConflict && kc == 0) {
+						firstLitApp = m
+						firstLitAppConflict = kc > 0
+					} else if kc == 0 && len(m.Noise) == 0 && len(firstLitApp.Noise) == 0 && !tablePairMem.HasAny() {
+						return mysqlExcusedPick{
+							mock:      firstLitApp,
+							verdict:   dynamicval.VerdictAppMinted,
+							lookAlike: true,
+						}, true
+					}
+				} else {
+					if kc == 0 && km > bestKnownAppMatches {
+						bestKnownAppMinted = m
+						bestKnownAppMatches = km
+					}
+					if firstAppMinted == nil || (firstAppConflict && kc == 0) {
+						firstAppMinted = m
+						firstAppConflict = kc > 0
+					}
+				}
+			case dynamicval.VerdictUnclear:
+				if litMatch {
+					if kc == 0 && km > bestLitKnownUnclearScore {
+						bestLitKnownUnclear = m
+						bestLitKnownUnclearScore = km
+						bestLitKnownUnclearPath = uPath
+						bestLitKnownUnclearReason = uReason
+					}
+					if firstLitUnclear == nil || (firstLitUnclearConflict && kc == 0) {
+						firstLitUnclear = m
+						firstLitUnclearConflict = kc > 0
+						firstLitUnclearPath = uPath
+						firstLitUnclearReason = uReason
+					}
+				} else {
+					if kc == 0 && km > bestKnownUnclearMatches {
+						bestKnownUnclear = m
+						bestKnownUnclearMatches = km
+						bestKnownUnclearPath = uPath
+						bestKnownUnclearReason = uReason
+					}
+					if firstUnclear == nil || (firstUnclearConflict && kc == 0) {
+						firstUnclear = m
+						firstUnclearConflict = kc > 0
+						unclearPath = uPath
+						unclearReason = uReason
+					}
+				}
+			}
+		}
+
+		appLookAlike := hitCap || appMintedCount >= 2
+		if bestLitKnownApp != nil {
+			return mysqlExcusedPick{
+				mock:      bestLitKnownApp,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if firstLitApp != nil {
+			return mysqlExcusedPick{
+				mock:      firstLitApp,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if bestKnownAppMinted != nil {
+			return mysqlExcusedPick{
+				mock:      bestKnownAppMinted,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if firstAppMinted != nil {
+			return mysqlExcusedPick{
+				mock:      firstAppMinted,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if bestLitKnownUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          bestLitKnownUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   bestLitKnownUnclearPath,
+				unclearReason: bestLitKnownUnclearReason,
+			}, true
+		}
+		if firstLitUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          firstLitUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   firstLitUnclearPath,
+				unclearReason: firstLitUnclearReason,
+			}, true
+		}
+		if bestKnownUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          bestKnownUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   bestKnownUnclearPath,
+				unclearReason: bestKnownUnclearReason,
+			}, true
+		}
+		if firstUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          firstUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   unclearPath,
+				unclearReason: unclearReason,
+			}, true
+		}
+		return mysqlExcusedPick{}, false
+	}
+
+	pick, decided := evalTier(true)
+	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
+		pick, _ = evalTier(false)
+	}
+	if appMadeOrOrderOnly && pick.verdict != dynamicval.VerdictAppMinted {
+		return mysqlExcusedPick{}
+	}
+	if pick.mock != nil {
+		if mem := getMySQLTablePairMemory(mockDb); mem != nil {
+			if recSQL := gate.queries[pick.mock]; recSQL != "" {
+				if tps, ok := extractSQLDifferingTablePairs(recSQL, liveSQL); ok {
+					for _, tp := range tps {
+						mem.Record(tp[0], tp[1])
+					}
+				}
+			}
+		}
+		shape := sqlLogShape(liveSQL)
+		if pick.verdict == dynamicval.VerdictUnclear {
+			noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)
+		} else if pick.lookAlike || appMadeOrOrderOnly {
+			noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
+		}
+	}
+	return pick
+}
+
+// pickFirstOrderedExcusedMock scans cands (filtering testsOwn(m) == wantOwn
+// BEFORE applying the maxUniqueFitCandidates evaluation cap) and returns the
+// earliest unused fitting recording in recorded order, plus lookAlike=true
+// only when checkLookAlike is true and >=2 eligible candidates fit or the
+// evaluation cap stopped scanning after finding a fit.
+func pickFirstOrderedExcusedMock(ctx context.Context, cands []*models.Mock, testsOwn func(*models.Mock) bool, checkLookAlike bool, fits func(*models.Mock) bool) (*models.Mock, bool) {
+	if len(cands) == 0 {
+		return nil, false
+	}
+	checkTier := func(wantOwn bool) (*models.Mock, bool) {
+		seenPtr := make(map[*models.Mock]struct{}, min(len(cands), 32))
+		seenName := make(map[string]struct{}, min(len(cands), 32))
+		var first *models.Mock
+		evaluated := 0
+		for _, m := range cands {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, false
+			}
+			if m == nil {
+				continue
+			}
+			if _, dup := seenPtr[m]; dup {
+				continue
+			}
+			seenPtr[m] = struct{}{}
+			if m.Name != "" {
+				if _, dup := seenName[m.Name]; dup {
+					continue
+				}
+				seenName[m.Name] = struct{}{}
+			}
+			if testsOwn != nil && testsOwn(m) != wantOwn {
+				continue
+			}
+			if evaluated >= maxUniqueFitCandidates {
+				if first != nil || !wantOwn || evaluated >= maxUniqueFitCandidates*8 {
+					return first, first != nil
+				}
+			}
+			evaluated++
+			if fits(m) {
+				if !checkLookAlike {
+					return m, false
+				}
+				if first == nil {
+					first = m
+				} else {
+					return first, true
+				}
+			}
+		}
+		return first, false
+	}
+	if m, lookAlike := checkTier(true); m != nil {
+		return m, lookAlike
+	}
+	if testsOwn == nil {
+		return nil, false
+	}
+	return checkTier(false)
+}
+
+type rawSQLLitKind uint8
+
+const (
+	rawLitString rawSQLLitKind = iota
+	rawLitHex
+	rawLitNum
+)
+
+type rawSQLLiteral struct {
+	val  string
+	kind rawSQLLitKind
+}
+
+// maskAndExtractRawSQLLiterals scans SQL that Vitess could not split into a
+// structured queryShape (such as XA START/END/PREPARE/COMMIT or LOAD DATA),
+// replacing unambiguous single-quoted string literals (?s), 0x/X'...' hex
+// literals (?x), and numeric literals (?n) with placeholders while keeping all
+// keywords, backquoted/double-quoted identifiers, comments, unterminated
+// quotes, table names, and clauses verbatim.
+func maskAndExtractRawSQLLiterals(sql string) (string, []rawSQLLiteral) {
+	var b strings.Builder
+	b.Grow(len(sql))
+	var lits []rawSQLLiteral
+	isHexByte := func(c byte) bool {
+		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+	}
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		switch {
+		case c == '`':
+			j := scanQuoted(sql, i, '`')
+			b.WriteString(sql[i:j])
+			i = j
+		case c == '"':
+			j := scanQuoted(sql, i, '"')
+			if j >= i+2 && sql[j-1] == '"' && precededBySQLKeywordFold(sql[:i], "INFILE") {
+				b.WriteString("?s")
+				lits = append(lits, rawSQLLiteral{val: unquoteDoubleQuotedSQLLiteral(sql[i:j]), kind: rawLitString})
+				i = j
+				continue
+			}
+			b.WriteString(sql[i:j])
+			i = j
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			if closeAt := strings.Index(sql[i+2:], "*/"); closeAt >= 0 {
+				end := i + 2 + closeAt + 2
+				b.WriteString(sql[i:end])
+				i = end
+				continue
+			}
+			b.WriteString(sql[i:])
+			i = len(sql)
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-' && (i+2 == len(sql) || sql[i+2] == ' ' || sql[i+2] == '\t' || sql[i+2] == '\n' || sql[i+2] == '\r'):
+			nl := strings.IndexByte(sql[i:], '\n')
+			if nl < 0 {
+				b.WriteString(sql[i:])
+				i = len(sql)
+			} else {
+				b.WriteString(sql[i : i+nl+1])
+				i += nl + 1
+			}
+		case c == '#':
+			nl := strings.IndexByte(sql[i:], '\n')
+			if nl < 0 {
+				b.WriteString(sql[i:])
+				i = len(sql)
+			} else {
+				b.WriteString(sql[i : i+nl+1])
+				i += nl + 1
+			}
+		case (c == 'x' || c == 'X') && i+1 < len(sql) && sql[i+1] == '\'' && (i == 0 || !isIdentByte(sql[i-1])):
+			j := scanQuoted(sql, i+1, '\'')
+			if j < i+3 || sql[j-1] != '\'' {
+				// Unterminated hex quote: copy verbatim so different tails never collapse.
+				b.WriteString(sql[i:j])
+				i = j
+				continue
+			}
+			b.WriteString("?x")
+			lits = append(lits, rawSQLLiteral{val: sql[i+2 : j-1], kind: rawLitHex})
+			i = j
+		case c == '0' && i+2 < len(sql) && (sql[i+1] == 'x' || sql[i+1] == 'X') && isHexByte(sql[i+2]) && (i == 0 || !isIdentByte(sql[i-1])):
+			j := i + 2
+			for j < len(sql) && isHexByte(sql[j]) {
+				j++
+			}
+			if j < len(sql) && isIdentByte(sql[j]) {
+				b.WriteByte(c)
+				i++
+				continue
+			}
+			b.WriteString("?x")
+			lits = append(lits, rawSQLLiteral{val: sql[i+2 : j], kind: rawLitHex})
+			i = j
+		case c == '\'':
+			j := scanQuoted(sql, i, '\'')
+			if j < i+2 || sql[j-1] != '\'' {
+				// Unterminated string quote: copy verbatim.
+				b.WriteString(sql[i:j])
+				i = j
+				continue
+			}
+			b.WriteString("?s")
+			lits = append(lits, rawSQLLiteral{val: unquoteSQLLiteral(sql[i:j]), kind: rawLitString})
+			i = j
+		case isNumericLiteralStart(sql, i):
+			j := scanNumericLiteral(sql, i)
+			if j < len(sql) && isIdentByte(sql[j]) {
+				b.WriteByte(c)
+				i++
+				continue
+			}
+			b.WriteString("?n")
+			lits = append(lits, rawSQLLiteral{val: sql[i:j], kind: rawLitNum})
+			i = j
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String(), lits
+}
+
+// evaluateRawSQLQueryDrift compares two unparsed raw SQL strings (e.g. XA
+// statements or LOAD DATA) by stripping non-executable trace comments via
+// sqlStatementIdentity, requiring identical SQL structure outside literals,
+// and judging every differing literal through dynamicval.
+func evaluateRawSQLQueryDrift(ctx context.Context, recSQL, liveSQL string, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
+	recNorm := sqlStatementIdentity(recSQL)
+	liveNorm := sqlStatementIdentity(liveSQL)
+	if recNorm == "" {
+		recNorm = recSQL
+	}
+	if liveNorm == "" {
+		liveNorm = liveSQL
+	}
+	if recNorm == liveNorm {
+		return dynamicval.VerdictAppMinted, ""
+	}
+	if leafEval == nil || recNorm == "" || liveNorm == "" {
+		return dynamicval.VerdictDifferent, "raw_sql_diff"
+	}
+	recMasked, recLits := maskAndExtractRawSQLLiterals(recNorm)
+	liveMasked, liveLits := maskAndExtractRawSQLLiterals(liveNorm)
+	if recMasked != liveMasked || len(recLits) != len(liveLits) || len(recLits) == 0 {
+		return dynamicval.VerdictDifferent, "raw_sql_structure_diff"
+	}
+	overall := dynamicval.VerdictAppMinted
+	reason := ""
+	for i := range recLits {
+		rl, ll := recLits[i], liveLits[i]
+		if rl.val == ll.val {
+			continue
+		}
+		if rl.kind != ll.kind {
+			return dynamicval.VerdictDifferent, "raw_sql_literal_kind_diff"
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return dynamicval.VerdictDifferent, "canceled"
+		}
+		litPath := "body.query.literals." + strconv.Itoa(i)
+		var v dynamicval.Verdict
+		var r string
+		switch rl.kind {
+		case rawLitHex:
+			// Delegate hex XA xids (0x... / X'...') to the value judge first,
+			// falling back to the shared hex/token judge so >=8-hex xids are
+			// UNCLEAR at worst while short/static hex stays refused.
+			v, r = leafEval(litPath, rl.val, ll.val)
+			if v == dynamicval.VerdictDifferent {
+				v, r = leafEval("body.query.template", "xid_"+rl.val, "xid_"+ll.val)
+			}
+		default:
+			// Paths, URLs, file names (LOAD DATA INFILE / FROM S3 including
+			// date folders and dt=...), and numeric literals all go to the
+			// shared value judge (dynamicval), never to the table-name judge.
+			v, r = leafEval(litPath, rl.val, ll.val)
+		}
+		if v == dynamicval.VerdictDifferent {
+			return dynamicval.VerdictDifferent, r
+		}
+		if v == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+			overall = dynamicval.VerdictUnclear
+			reason = r
+		}
+	}
+	return overall, reason
+}
+
+func precededBySQLKeywordFold(prefix, kw string) bool {
+	end := len(prefix)
+	for end > 0 && (prefix[end-1] == ' ' || prefix[end-1] == '\t' || prefix[end-1] == '\n' || prefix[end-1] == '\r') {
+		end--
+	}
+	if end < len(kw) {
+		return false
+	}
+	start := end - len(kw)
+	if !strings.EqualFold(prefix[start:end], kw) {
+		return false
+	}
+	return start == 0 || !isIdentByte(prefix[start-1])
+}
+
+func unquoteDoubleQuotedSQLLiteral(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		inner := s[1 : len(s)-1]
+		inner = strings.ReplaceAll(inner, `""`, `"`)
+		inner = strings.ReplaceAll(inner, `\"`, `"`)
+		return inner
+	}
+	return s
+}
