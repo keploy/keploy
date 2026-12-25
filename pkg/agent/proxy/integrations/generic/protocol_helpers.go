@@ -350,6 +350,7 @@ func tryMatchColdCacheRead(
 				if len(recCQLTS) == 8 && len(liveCQLTS) == 8 && !bytes.Equal(recCQLTS, liveCQLTS) {
 					tsOpts := baseOpts
 					tsOpts.RecordedAt = m.Spec.ReqTimestampMock
+					tsOpts = normalizeGenericClockOpts(tsOpts)
 					_, _, matched = isBinaryEpochWindowValid(recCQLTS, liveCQLTS, true, tsOpts)
 				} else {
 					matched = len(recCQLTS) == len(liveCQLTS)
@@ -2147,6 +2148,7 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 			if len(recCQLTS) == 8 && len(p.cqlTS) == 8 && !bytes.Equal(recCQLTS, p.cqlTS) {
 				tsOpts := baseOpts
 				tsOpts.RecordedAt = recAt
+				tsOpts = normalizeGenericClockOpts(tsOpts)
 				_, _, okTS := isBinaryEpochWindowValid(recCQLTS, p.cqlTS, true, tsOpts)
 				return okTS
 			}

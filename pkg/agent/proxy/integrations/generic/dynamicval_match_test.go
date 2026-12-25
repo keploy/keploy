@@ -8226,3 +8226,199 @@ func TestGenericStrict_MaskedBodyValueNewAndUnchangedServed(t *testing.T) {
 		}
 	})
 }
+
+func TestGenericStrict_STOMPSendTemplateChangeAndMQTTHeaderPrefixedProse(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	buildMQTTPub := func(topic, payload string) []byte {
+		var body []byte
+		body = append(body, byte(len(topic)>>8), byte(len(topic)))
+		body = append(body, topic...)
+		body = append(body, payload...)
+		var out []byte
+		out = append(out, 0x30)
+		rem := len(body)
+		for {
+			b := byte(rem & 0x7f)
+			rem >>= 7
+			if rem > 0 {
+				b |= 0x80
+			}
+			out = append(out, b)
+			if rem == 0 {
+				break
+			}
+		}
+		out = append(out, body...)
+		return out
+	}
+
+	buildSTOMPSend := func(dest, body string) []byte {
+		return []byte(fmt.Sprintf("SEND\ndestination:%s\ncontent-length:%d\n\n%s\x00", dest, len(body), body))
+	}
+
+	setRecordedAll := func(mm *proxy.MockManager, mocks []*models.Mock) {
+		all := make([]*models.Mock, len(mocks))
+		for i, m := range mocks {
+			all[i] = m.DeepCopy()
+		}
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+	}
+
+	t.Run("stomp_send_sentence_template_changed_code_word_number_refused", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			recBody  string
+			liveBody string
+			wantOK   bool
+		}{
+			{
+				name:     "changed_short_code",
+				recBody:  "Order confirmation for <alice-1@example.com> code A0001 verified.",
+				liveBody: "Order confirmation for <alice-1@example.com> code B0001 verified.",
+				wantOK:   false,
+			},
+			{
+				name:     "changed_plain_word",
+				recBody:  "Order confirmation for <alice-1@example.com> status active verified.",
+				liveBody: "Order confirmation for <alice-1@example.com> status paused verified.",
+				wantOK:   false,
+			},
+			{
+				name:     "changed_plain_number",
+				recBody:  "Order confirmation for <alice-1@example.com> quantity 10 verified.",
+				liveBody: "Order confirmation for <alice-1@example.com> quantity 25 verified.",
+				wantOK:   false,
+			},
+			{
+				name:     "app_made_uuid_in_same_template_served",
+				recBody:  "Order confirmation for <alice-1@example.com> trace 3f7a9c12-4b8e-4d21-9a5f-8c0e1d2b3a4f verified.",
+				liveBody: "Order confirmation for <alice-1@example.com> trace 9b4e1d78-6c2a-4f39-b81e-5d7a2c9f0e13 verified.",
+				wantOK:   true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				recFrame := buildSTOMPSend("/queue/chg", tc.recBody)
+				liveFrame := buildSTOMPSend("/queue/chg", tc.liveBody)
+				m := &models.Mock{
+					Name: "stomp-tpl-" + tc.name,
+					Kind: models.GENERIC,
+					Spec: models.MockSpec{
+						ReqTimestampMock: recAt,
+						GenericRequests: []models.Payload{{
+							Origin:  models.FromClient,
+							Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(recFrame)}},
+						}},
+						GenericResponses: []models.Payload{{
+							Origin:  models.FromServer,
+							Message: []models.OutputBinary{{Type: models.String, Data: "MESSAGE\n\nack:tpl\x00"}},
+						}},
+					},
+				}
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				setRecordedAll(mm, []*models.Mock{m})
+				mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, recAt.Add(time.Hour))
+				mm.ServeExactTest("T-stomp-tpl-"+tc.name, []*models.Mock{m})
+				ks := dynamicval.NewKnownSet()
+				ks.AddInbound("1")
+				mm.SetInboundOrigin(ks, false)
+
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFrame}, mm)
+				if tc.wantOK {
+					if err != nil || !ok || len(resp) == 0 {
+						t.Fatalf("%s: expected serve, got ok=%v err=%v resp=%v", tc.name, ok, err, resp)
+					}
+				} else if err == nil && ok {
+					t.Fatalf("%s: expected refusal for changed write template token, got resp=%v", tc.name, resp)
+				}
+			})
+		}
+	})
+
+	t.Run("mqtt_header_prefixed_prose_50_exact_order_and_header_change_refused", func(t *testing.T) {
+		const n = 50
+		recDict := []string{"branch", "source", "command", "packet", "cluster", "service", "worker", "replica", "digest", "record", "socket", "broker"}
+		liveDict := []string{"kernel", "router", "module", "buffer", "client", "server", "reader", "writer", "stream", "parser", "metric", "report"}
+		mkBody := func(dict []string, seed, nWords int) string {
+			var b strings.Builder
+			b.WriteString("Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\n")
+			for w := 0; w < nWords; w++ {
+				if w > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(dict[(seed*7+w*5)%len(dict)])
+				if w%9 == 8 {
+					b.WriteByte('.')
+				}
+			}
+			return b.String()
+		}
+
+		mocks := make([]*models.Mock, n)
+		lives := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			// Deliberately vary word counts so live[i] collides in word count
+			// with a later recording rec[(i+17)%n] instead of rec[i].
+			recText := mkBody(recDict, i+1, 40+(i%19)*3)
+			liveText := mkBody(liveDict, 500+i, 40+((i+17)%19)*3)
+			m := &models.Mock{
+				Name: fmt.Sprintf("mqtt-onesub-%03d", i),
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt.Add(time.Duration(i) * time.Millisecond),
+					GenericRequests: []models.Payload{{
+						Origin:  models.FromClient,
+						Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("req/text/onesubject", recText))}},
+					}},
+					GenericResponses: []models.Payload{{
+						Origin:  models.FromServer,
+						Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:onesub:%03d", i)}},
+					}},
+				},
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			mocks[i] = m
+			lives[i] = buildMQTTPub("req/text/onesubject", liveText)
+		}
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		setRecordedAll(mm, mocks)
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactTest("T-mqtt-onesub", mocks)
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("1")
+		mm.SetInboundOrigin(ks, false)
+
+		// Changed header (Schema: v2 -> v3) MUST still refuse before serving any prose.
+		badHdr := strings.Replace(mkBody(liveDict, 999, 43), "Schema: v2", "Schema: v3", 1)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("req/text/onesubject", badHdr)}, mm); err == nil && ok {
+			t.Fatalf("changed header in MQTT header-prefixed prose MUST be refused, got %v", resp)
+		}
+
+		for i := 0; i < n; i++ {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{lives[i]}, mm)
+			want := fmt.Sprintf("ack:onesub:%03d", i)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+				t.Fatalf("MQTT header-prefixed prose call %d out of order or refused: ok=%v err=%v resp=%v want=%s", i, ok, err, resp, want)
+			}
+		}
+	})
+}

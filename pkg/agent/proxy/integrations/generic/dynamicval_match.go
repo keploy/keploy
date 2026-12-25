@@ -2461,6 +2461,7 @@ func findNormalizedAnsweredOwnRead(db integrations.MockMemDb, reqBuff [][]byte, 
 			if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, probe.cqlTS) {
 				tsOpts := baseOpts
 				tsOpts.RecordedAt = entry.cqlAnsweredAt
+				tsOpts = normalizeGenericClockOpts(tsOpts)
 				_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, probe.cqlTS, true, tsOpts)
 			}
 			if tsOK {
@@ -2523,6 +2524,7 @@ func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, 
 						if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, liveTS) {
 							tsOpts := baseOpts
 							tsOpts.RecordedAt = entry.cqlAnsweredAt
+							tsOpts = normalizeGenericClockOpts(tsOpts)
 							_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, liveTS, true, tsOpts)
 						}
 						if tsOK {
@@ -4365,11 +4367,21 @@ type dynamicMatchSession struct {
 	writeRandomCodeLookup     func(fieldName, liveVal string, opts dynamicval.Options) bool
 }
 
+func normalizeGenericClockOpts(opts dynamicval.Options) dynamicval.Options {
+	if !opts.RecordedAt.IsZero() {
+		if opts.Now.IsZero() {
+			opts.Now = time.Now().UTC()
+		}
+		opts.RecordedAt = opts.RecordedAt.In(opts.Now.Location())
+	}
+	return opts
+}
+
 func newDynamicMatchSession(ctx context.Context, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool) *dynamicMatchSession {
 	used := 0
 	return &dynamicMatchSession{
 		ctx:                  ctx,
-		opts:                 opts,
+		opts:                 normalizeGenericClockOpts(opts),
 		echo:                 echo,
 		scopeKey:             scopeKey,
 		hasScope:             hasScope,
@@ -5149,7 +5161,7 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 			s.adopt(sub)
 			return s.markUnclear(fieldName, reason)
 		}
-		if s.strictWriteCommand && !isGenericMultiWordProse(recVal, liveVal) {
+		if s.strictWriteCommand && !isGenericDistinctMultiWordProse(recVal, liveVal) {
 			isUnknownCode := reason == "unrecognized changing value"
 			if !isUnknownCode && reason == "origin index is incomplete" {
 				probeOpts := s.opts
@@ -7751,8 +7763,55 @@ func parseMQTTPublishPacket(raw []byte) (mqttPublishPacket, bool) {
 	}, true
 }
 
-func isGenericMultiWordProse(recVal, liveVal string) bool {
-	return hasAtLeastThreeWords(recVal) && hasAtLeastThreeWords(liveVal)
+func isGenericDistinctMultiWordProse(recVal, liveVal string) bool {
+	if !hasAtLeastThreeWords(recVal) || !hasAtLeastThreeWords(liveVal) {
+		return false
+	}
+	rToks := strings.Fields(recVal)
+	lToks := strings.Fields(liveVal)
+	if len(rToks) == len(lToks) {
+		eq := 0
+		for i := range rToks {
+			if rToks[i] == lToks[i] {
+				eq++
+			}
+		}
+		if eq*2 >= len(rToks) {
+			return false
+		}
+	}
+	return true
+}
+
+func splitHeaderPrefixedFreeText(b []byte) (headers []textLinePart, sep string, body []byte, ok bool) {
+	if len(b) < 20 {
+		return nil, "", nil, false
+	}
+	lines := splitLinesPreserveEOL(string(b))
+	if len(lines) < 3 {
+		return nil, "", nil, false
+	}
+	off := 0
+	for i, ln := range lines {
+		lineBytes := len(ln.body) + len(ln.eol)
+		trim := strings.TrimSpace(ln.body)
+		if i > 0 && (trim == "" || trim == "---") {
+			bodyStart := off + lineBytes
+			if bodyStart >= len(b) {
+				return nil, "", nil, false
+			}
+			rest := b[bodyStart:]
+			if !isGenericFreeTextPayload(bytes.TrimSpace(rest)) {
+				return nil, "", nil, false
+			}
+			return lines[:i], trim, rest, true
+		}
+		if _, _, isHdr := splitHeaderLine(ln.body); !isHdr {
+			return nil, "", nil, false
+		}
+		off += lineBytes
+	}
+	return nil, "", nil, false
 }
 
 func hasAtLeastThreeWords(s string) bool {
@@ -7813,6 +7872,9 @@ type stompSendFrame struct {
 }
 
 func parseSTOMPSendFrame(raw []byte) (stompSendFrame, bool) {
+	for len(raw) > 0 && (raw[0] == '\n' || raw[0] == '\r') {
+		raw = raw[1:]
+	}
 	var rest []byte
 	switch {
 	case bytes.HasPrefix(raw, []byte("SEND\n")):
@@ -7894,21 +7956,45 @@ func splitSTOMPHeaderBody(b []byte) (hdr, body []byte, ok bool) {
 }
 
 func matchGenericFreeTextBody(sess *dynamicMatchSession, fieldName, recStr, liveStr string) genericMatchVerdict {
+	if !isGenericDistinctMultiWordProse(recStr, liveStr) {
+		rToks := strings.Fields(recStr)
+		lToks := strings.Fields(liveStr)
+		if len(rToks) == len(lToks) && len(rToks) > 0 {
+			for i := range rToks {
+				if rToks[i] == lToks[i] {
+					sess.noteEqualLeaf(fieldName, rToks[i])
+					continue
+				}
+				hint := inferFieldHint(rToks, i)
+				if hint == "" {
+					hint = fieldName
+				}
+				if v := matchTokenOrSegmented(sess, hint, rToks[i], lToks[i]); v.isRefused() || sess.aborted {
+					return v
+				}
+			}
+			if sess.anyUnclear {
+				return unclearVerdict(sess.unclearField)
+			}
+			if sess.usedDyn {
+				return appMadeVerdict()
+			}
+			return sameVerdict()
+		}
+		return sess.matchDynamicValue(fieldName, recStr, liveStr)
+	}
 	if sess.opts.IsKnownValue != nil && (sess.opts.IsKnownValue(recStr) || sess.opts.IsKnownValue(liveStr)) {
+		return sess.matchDynamicValue(fieldName, recStr, liveStr)
+	}
+	if sess.opts.IsKnownRecordedValue != nil && sess.opts.IsKnownRecordedValue(liveStr) {
 		return sess.matchDynamicValue(fieldName, recStr, liveStr)
 	}
 	v := sess.matchDynamicValue(fieldName, recStr, liveStr)
 	if !v.isRefused() {
 		return v
 	}
-	if isGenericMultiWordProse(recStr, liveStr) {
-		if sess.opts.IsKnownRecordedValue != nil && sess.opts.IsKnownRecordedValue(liveStr) {
-			return v
-		}
-		sess.dynCount++
-		return sess.markUnclearLeaf(fieldName, "free_text_body", liveStr)
-	}
-	return v
+	sess.dynCount++
+	return sess.markUnclearLeaf(fieldName, "free_text_body", liveStr)
 }
 
 func matchSTOMPSendPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
@@ -7980,6 +8066,24 @@ func matchSTOMPSendPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep
 	if rp.isUTF8 && lp.isUTF8 {
 		if isGenericFreeTextPayload(rp.raw) && isGenericFreeTextPayload(lp.raw) {
 			return true, matchGenericFreeTextBody(sess, "stomp_body", string(rp.raw), string(lp.raw))
+		}
+		if rHdrs, rSep, rBody, okR := splitHeaderPrefixedFreeText(rp.raw); okR {
+			if lHdrs, lSep, lBody, okL := splitHeaderPrefixedFreeText(lp.raw); okL && rSep == lSep {
+				if v := matchStructuredLinesPrepared(sess, rHdrs, lHdrs); v.isRefused() || sess.aborted {
+					return true, v
+				}
+				if bytes.Equal(rBody, lBody) {
+					sess.noteEqualLeaf("stomp_body", string(lBody))
+					if sess.anyUnclear {
+						return true, unclearVerdict(sess.unclearField)
+					}
+					if sess.usedDyn {
+						return true, appMadeVerdict()
+					}
+					return true, sameVerdict()
+				}
+				return true, matchGenericFreeTextBody(sess, "stomp_body", string(rBody), string(lBody))
+			}
 		}
 		if !bytes.ContainsAny(rp.raw, " \t\r\n") && !bytes.ContainsAny(lp.raw, " \t\r\n") {
 			return true, matchTokenOrSegmented(sess, "stomp_body", string(rp.raw), string(lp.raw))
@@ -8164,6 +8268,24 @@ func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePr
 	if rp.isUTF8 && lp.isUTF8 {
 		if isGenericFreeTextPayload(rp.raw) && isGenericFreeTextPayload(lp.raw) {
 			return true, matchGenericFreeTextBody(sess, "mqtt_payload", string(rp.raw), string(lp.raw))
+		}
+		if rHdrs, rSep, rBody, okR := splitHeaderPrefixedFreeText(rp.raw); okR {
+			if lHdrs, lSep, lBody, okL := splitHeaderPrefixedFreeText(lp.raw); okL && rSep == lSep {
+				if v := matchStructuredLinesPrepared(sess, rHdrs, lHdrs); v.isRefused() || sess.aborted {
+					return true, v
+				}
+				if bytes.Equal(rBody, lBody) {
+					sess.noteEqualLeaf("mqtt_payload", string(lBody))
+					if sess.anyUnclear {
+						return true, unclearVerdict(sess.unclearField)
+					}
+					if sess.usedDyn {
+						return true, appMadeVerdict()
+					}
+					return true, sameVerdict()
+				}
+				return true, matchGenericFreeTextBody(sess, "mqtt_payload", string(rBody), string(lBody))
+			}
 		}
 		if !bytes.ContainsAny(rp.raw, " \t\r\n") && !bytes.ContainsAny(lp.raw, " \t\r\n") {
 			return true, matchTokenOrSegmented(sess, "mqtt_payload", string(rp.raw), string(lp.raw))
