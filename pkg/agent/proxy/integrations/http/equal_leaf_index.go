@@ -34,6 +34,7 @@ type equalLeafProposal struct {
 	mock               *models.Mock
 	equalLeaves        int
 	nonDateEqualLeaves int
+	textWordHits       int
 }
 
 const (
@@ -182,16 +183,22 @@ func dynPoolEqualLeafCacheFor(ix *dynamicPoolBucketIndex) *equalLeafBucketCache 
 // every recording in the bucket (when len(recs) >= 2) are omitted so
 // boilerplate never inflates counts or scans.
 type equalLeafBucket struct {
-	recs      []*models.Mock
-	recIndex  map[*models.Mock]int
-	recLeaves [][]uint64       // sorted non-ubiquitous leaf hashes per recIdx
-	postings  map[uint64][]int // leaf hash -> sorted recIdx slice
+	recs             []*models.Mock
+	recIndex         map[*models.Mock]int
+	recLeaves        [][]uint64       // sorted non-ubiquitous leaf hashes per recIdx
+	postings         map[uint64][]int // leaf hash -> sorted recIdx slice
+	recTextWordCount []int            // total multi-word text word count per recIdx (nil if none)
+	textPostings     map[uint64][]int // non-ubiquitous text word hash -> sorted recIdx slice
+	ubiqTextWords    map[uint64]struct{}
+	hasTruncatedText bool
+	textLenVaries    bool
 
-	cursorMu       sync.Mutex
-	cursorStamp    uint64
-	cur            int
-	claimedBits    []uint64
-	postingCursors map[uint64]int
+	cursorMu           sync.Mutex
+	cursorStamp        uint64
+	cur                int
+	claimedBits        []uint64
+	postingCursors     map[uint64]int
+	textPostingCursors map[uint64]int
 }
 
 func equalLeafNoiseKey(n strictNoise) (string, bool) {
@@ -276,6 +283,11 @@ func buildEqualLeafBucket(ctx context.Context, entries []*models.Mock, pos []int
 	recIndex := make(map[*models.Mock]int, count)
 	rawLeaves := make([][]uint64, 0, count)
 	postings := make(map[uint64][]int, count*2)
+	var recTextWordCount []int
+	var textPostings map[uint64][]int
+	hasTruncatedText := false
+	minTextWC, maxTextWC := 0, 0
+	hasTextWC := false
 
 	for i := 0; i < count; i++ {
 		if i&31 == 0 {
@@ -303,10 +315,33 @@ func buildEqualLeafBucket(ctx context.Context, entries []*models.Mock, pos []int
 		recs = append(recs, m)
 		recIndex[m] = recIdx
 
-		leaves := extractRecordedEqualLeafHashes(m, n)
+		leaves, textWords, textWC, textTrunc := extractRecordedEqualLeafAndTextHashes(m, n)
 		rawLeaves = append(rawLeaves, leaves)
 		for _, h := range leaves {
 			postings[h] = append(postings[h], recIdx)
+		}
+		if textTrunc {
+			hasTruncatedText = true
+		}
+		if textWC > 0 {
+			if recTextWordCount == nil {
+				recTextWordCount = make([]int, count)
+				textPostings = make(map[uint64][]int, count*4)
+			}
+			recTextWordCount[recIdx] = textWC
+			for _, wh := range textWords {
+				textPostings[wh] = append(textPostings[wh], recIdx)
+			}
+		}
+		if !hasTextWC {
+			minTextWC, maxTextWC, hasTextWC = textWC, textWC, true
+		} else {
+			if textWC < minTextWC {
+				minTextWC = textWC
+			}
+			if textWC > maxTextWC {
+				maxTextWC = textWC
+			}
 		}
 	}
 
@@ -314,6 +349,10 @@ func buildEqualLeafBucket(ctx context.Context, entries []*models.Mock, pos []int
 	if totalRecs == 0 {
 		return &equalLeafBucket{}, nil
 	}
+	if recTextWordCount != nil {
+		recTextWordCount = recTextWordCount[:totalRecs]
+	}
+	textLenVaries := hasTextWC && minTextWC != maxTextWC
 
 	// Drop leaves present in every recording of the bucket (when >= 2 recs).
 	var dropped map[uint64]struct{}
@@ -325,6 +364,21 @@ func buildEqualLeafBucket(ctx context.Context, entries []*models.Mock, pos []int
 				}
 				dropped[h] = struct{}{}
 				delete(postings, h)
+			}
+		}
+	}
+	// Drop text words present in every recording of the bucket (when >= 2 recs),
+	// recording them in ubiqTextWords so fast-stop knows whether a live text
+	// shared ubiquitous words with recordings of differing lengths.
+	var ubiqTextWords map[uint64]struct{}
+	if totalRecs >= 2 && len(textPostings) > 0 {
+		for wh, pl := range textPostings {
+			if len(pl) == totalRecs {
+				if ubiqTextWords == nil {
+					ubiqTextWords = make(map[uint64]struct{}, 16)
+				}
+				ubiqTextWords[wh] = struct{}{}
+				delete(textPostings, wh)
 			}
 		}
 	}
@@ -359,10 +413,15 @@ func buildEqualLeafBucket(ctx context.Context, entries []*models.Mock, pos []int
 	}
 
 	return &equalLeafBucket{
-		recs:      recs,
-		recIndex:  recIndex,
-		recLeaves: recLeaves,
-		postings:  postings,
+		recs:             recs,
+		recIndex:         recIndex,
+		recLeaves:        recLeaves,
+		postings:         postings,
+		recTextWordCount: recTextWordCount,
+		textPostings:     textPostings,
+		ubiqTextWords:    ubiqTextWords,
+		hasTruncatedText: hasTruncatedText,
+		textLenVaries:    textLenVaries,
 	}, nil
 }
 
@@ -374,6 +433,7 @@ func (b *equalLeafBucket) ensureStampLocked(cursorStamp uint64) {
 	b.cur = 0
 	clear(b.claimedBits)
 	clear(b.postingCursors)
+	clear(b.textPostingCursors)
 }
 
 func (b *equalLeafBucket) isClaimedLocked(idx int) bool {
@@ -522,21 +582,18 @@ type recScore struct {
 	nonDateEq int
 	dateEq    int
 	slotHit   bool
+	textHits  int
 }
 
 type scoredRec struct {
 	recIdx    int
 	nonDateEq int
 	dateEq    int
+	textHits  int
 }
 
 // propose returns up to limit free recordings ordered by (equalLeaves DESC,
 // recorded order ASC), along with maxEqual across the returned proposals.
-//
-// When no live leaf hits a non-ubiquitous posting (e.g. homogeneous unclear
-// buckets of 2,000 or 10,000 calls), propose skips posting scans entirely and
-// returns the first limit free recordings from the bucket's claimed-prefix
-// cursor in O(1) time.
 func (b *equalLeafBucket) propose(
 	ctx context.Context,
 	cursorStamp uint64,
@@ -544,12 +601,34 @@ func (b *equalLeafBucket) propose(
 	isFree func(*models.Mock) bool,
 	limit int,
 ) (proposals []equalLeafProposal, maxEqual int) {
+	proposals, maxEqual, _ = b.proposeWithText(ctx, cursorStamp, liveLeaves, nil, 0, false, isFree, limit)
+	return proposals, maxEqual
+}
+
+// proposeWithText returns up to limit free recordings ordered by (nonDateEq
+// DESC, dateEq DESC, text-word Dice/F1 DESC, recorded order ASC), along with
+// maxEqual and bucket-level text-word match metadata.
+//
+// When no live leaf or non-ubiquitous text word hits any posting (e.g.
+// homogeneous unclear buckets of 2,000 or 10,000 calls), proposeWithText skips
+// posting scans entirely and returns the first limit free recordings from the
+// bucket's claimed-prefix cursor in O(1) time.
+func (b *equalLeafBucket) proposeWithText(
+	ctx context.Context,
+	cursorStamp uint64,
+	liveLeaves []uint64,
+	liveTextWords []uint64,
+	liveTextWordCount int,
+	liveTextTruncated bool,
+	isFree func(*models.Mock) bool,
+	limit int,
+) (proposals []equalLeafProposal, maxEqual int, meta equalLeafProposalMeta) {
 	if b == nil || len(b.recs) == 0 || limit <= 0 {
-		return nil, 0
+		return nil, 0, meta
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	meta.fromTextIndex = liveTextWordCount > 0 && len(b.recTextWordCount) > 0 && !liveTextTruncated && !b.hasTruncatedText
+	meta.bucketTextLenVaries = b.textLenVaries
+	ctxCanceled := func() bool { return ctx != nil && ctx.Err() != nil }
 	free := func(m *models.Mock) bool {
 		if isFree == nil {
 			return true
@@ -565,7 +644,7 @@ func (b *equalLeafBucket) propose(
 		b.cursorMu.Unlock()
 	}
 
-	// Collect matched non-ubiquitous postings.
+	// Collect matched non-ubiquitous exact-leaf postings.
 	var matchedStack [16]matchedPosting
 	matched := matchedStack[:0]
 	if len(b.postings) > 0 && len(liveLeaves) > 0 {
@@ -592,12 +671,47 @@ func (b *equalLeafBucket) propose(
 		}
 	}
 
-	// Fast O(1) path: zero matched postings -> collect up to limit free
-	// recordings directly from the claimed-prefix cursor.
-	if len(matched) == 0 {
+	// Collect matched non-ubiquitous multi-word text postings.
+	var matchedTextStack [32]matchedPosting
+	matchedText := matchedTextStack[:0]
+	if len(liveTextWords) > 0 && (len(b.textPostings) > 0 || len(b.ubiqTextWords) > 0) {
+		var prevW uint64
+		hasPrev := false
+		for _, wh := range liveTextWords {
+			if hasPrev && wh == prevW {
+				continue
+			}
+			prevW = wh
+			hasPrev = true
+			if !meta.liveHadUbiqTextWord && len(b.ubiqTextWords) > 0 {
+				if _, ubiq := b.ubiqTextWords[wh]; ubiq {
+					meta.liveHadUbiqTextWord = true
+				}
+			}
+			if len(b.textPostings) == 0 {
+				continue
+			}
+			pl := b.textPostings[wh]
+			if len(pl) == 0 {
+				continue
+			}
+			start := 0
+			if cur > 0 {
+				start = sort.SearchInts(pl, cur)
+				if start >= len(pl) {
+					continue
+				}
+			}
+			matchedText = append(matchedText, matchedPosting{hash: wh, list: pl, start: start})
+		}
+	}
+
+	// Fast O(1) path: zero matched leaf or text postings -> collect up to limit
+	// free recordings directly from the claimed-prefix cursor.
+	if len(matched) == 0 && len(matchedText) == 0 {
 		out := make([]equalLeafProposal, 0, min(limit, len(b.recs)))
 		for i := cur; i < len(b.recs) && len(out) < limit; i++ {
-			if (i-cur)&63 == 63 && ctx.Err() != nil {
+			if (i-cur)&63 == 63 && ctxCanceled() {
 				break
 			}
 			if free(b.recs[i]) {
@@ -606,7 +720,7 @@ func (b *equalLeafBucket) propose(
 		}
 		if len(out) < limit && cur > 0 {
 			for i := 0; i < cur && len(out) < limit; i++ {
-				if i&63 == 63 && ctx.Err() != nil {
+				if i&63 == 63 && ctxCanceled() {
 					break
 				}
 				if free(b.recs[i]) {
@@ -614,7 +728,7 @@ func (b *equalLeafBucket) propose(
 				}
 			}
 		}
-		return out, 0
+		return out, 0, meta
 	}
 
 	// Advance per-posting claimed-prefix cursors (strictly over indices already
@@ -639,6 +753,23 @@ func (b *equalLeafBucket) propose(
 				}
 				mp.start = pc
 			}
+			for i := range matchedText {
+				mp := &matchedText[i]
+				pc := b.textPostingCursors[mp.hash]
+				if pc < mp.start {
+					pc = mp.start
+				}
+				for pc < len(mp.list) && b.isClaimedLocked(mp.list[pc]) {
+					pc++
+				}
+				if pc > b.textPostingCursors[mp.hash] {
+					if b.textPostingCursors == nil {
+						b.textPostingCursors = make(map[uint64]int, 16)
+					}
+					b.textPostingCursors[mp.hash] = pc
+				}
+				mp.start = pc
+			}
 		}
 		b.cursorMu.Unlock()
 	}
@@ -653,6 +784,15 @@ func (b *equalLeafBucket) propose(
 	}
 	matched = matched[:nValid]
 
+	nTextValid := 0
+	for i := range matchedText {
+		if matchedText[i].start < len(matchedText[i].list) {
+			matchedText[nTextValid] = matchedText[i]
+			nTextValid++
+		}
+	}
+	matchedText = matchedText[:nTextValid]
+
 	if len(matched) > 1 {
 		sort.Slice(matched, func(i, j int) bool {
 			li := len(matched[i].list) - matched[i].start
@@ -661,6 +801,16 @@ func (b *equalLeafBucket) propose(
 				return li < lj
 			}
 			return matched[i].hash < matched[j].hash
+		})
+	}
+	if len(matchedText) > 1 {
+		sort.Slice(matchedText, func(i, j int) bool {
+			li := len(matchedText[i].list) - matchedText[i].start
+			lj := len(matchedText[j].list) - matchedText[j].start
+			if li != lj {
+				return li < lj
+			}
+			return matchedText[i].hash < matchedText[j].hash
 		})
 	}
 
@@ -676,7 +826,7 @@ func (b *equalLeafBucket) propose(
 		if rem <= equalLeafRarePostingThreshold {
 			for _, recIdx := range mp.list[mp.start:] {
 				steps++
-				if steps&63 == 0 && ctx.Err() != nil {
+				if steps&63 == 0 && ctxCanceled() {
 					break
 				}
 				if sc, already := counts[recIdx]; already {
@@ -708,7 +858,7 @@ func (b *equalLeafBucket) propose(
 		foundFree := 0
 		for _, recIdx := range mp.list[mp.start:] {
 			steps++
-			if steps&63 == 0 && ctx.Err() != nil {
+			if steps&63 == 0 && ctxCanceled() {
 				break
 			}
 			if _, already := counts[recIdx]; already {
@@ -724,14 +874,86 @@ func (b *equalLeafBucket) propose(
 		}
 	}
 
-	// When any posting exceeded the rare threshold, compute exact non-ubiquitous
-	// non-date and fitting-date leaf counts for every discovered candidate.
+	// Scan rarest-first multi-word text postings under a strict work cap so
+	// distinctive prompt words find candidates anywhere in a large bucket (even
+	// past position 64) while random-prose pools stay O(1).
+	textSteps := 0
+	for _, mp := range matchedText {
+		if textSteps >= maxTextPostingSteps {
+			break
+		}
+		rem := len(mp.list) - mp.start
+		if rem <= equalLeafRarePostingThreshold {
+			for _, recIdx := range mp.list[mp.start:] {
+				textSteps++
+				if textSteps&63 == 0 && ctxCanceled() {
+					break
+				}
+				if sc, already := counts[recIdx]; already {
+					sc.textHits++
+					counts[recIdx] = sc
+					if sc.textHits > meta.maxTextWordHits {
+						meta.maxTextWordHits = sc.textHits
+					}
+					if textSteps >= maxTextPostingSteps {
+						break
+					}
+					continue
+				}
+				if free(b.recs[recIdx]) {
+					counts[recIdx] = recScore{textHits: 1}
+					if meta.maxTextWordHits < 1 {
+						meta.maxTextWordHits = 1
+					}
+				}
+				if textSteps >= maxTextPostingSteps {
+					break
+				}
+			}
+			continue
+		}
+		foundFree := 0
+		for _, recIdx := range mp.list[mp.start:] {
+			textSteps++
+			if textSteps&63 == 0 && ctxCanceled() {
+				break
+			}
+			if sc, already := counts[recIdx]; already {
+				sc.textHits++
+				counts[recIdx] = sc
+				if sc.textHits > meta.maxTextWordHits {
+					meta.maxTextWordHits = sc.textHits
+				}
+				if textSteps >= maxTextPostingSteps {
+					break
+				}
+				continue
+			}
+			if free(b.recs[recIdx]) {
+				counts[recIdx] = recScore{textHits: 1}
+				if meta.maxTextWordHits < 1 {
+					meta.maxTextWordHits = 1
+				}
+				foundFree++
+				if foundFree >= hugeLimit {
+					break
+				}
+			}
+			if textSteps >= maxTextPostingSteps {
+				break
+			}
+		}
+	}
+
+	// When any exact-leaf posting exceeded the rare threshold, compute exact
+	// non-ubiquitous non-date and fitting-date leaf counts for every discovered
+	// candidate while preserving its accumulated text-word hits.
 	scored := make([]scoredRec, 0, len(counts))
 	if hadHuge {
-		for recIdx := range counts {
+		for recIdx, sc := range counts {
 			nd, de := countSortedLeafIntersectionDetailed(liveLeaves, b.recLeaves[recIdx])
-			if nd > 0 || de > 0 {
-				scored = append(scored, scoredRec{recIdx: recIdx, nonDateEq: nd, dateEq: de})
+			if nd > 0 || de > 0 || sc.textHits > 0 {
+				scored = append(scored, scoredRec{recIdx: recIdx, nonDateEq: nd, dateEq: de, textHits: sc.textHits})
 			}
 		}
 	} else {
@@ -740,8 +962,8 @@ func (b *equalLeafBucket) propose(
 			if de == 0 && sc.slotHit {
 				de = 1
 			}
-			if sc.nonDateEq > 0 || de > 0 {
-				scored = append(scored, scoredRec{recIdx: recIdx, nonDateEq: sc.nonDateEq, dateEq: de})
+			if sc.nonDateEq > 0 || de > 0 || sc.textHits > 0 {
+				scored = append(scored, scoredRec{recIdx: recIdx, nonDateEq: sc.nonDateEq, dateEq: de, textHits: sc.textHits})
 			}
 		}
 	}
@@ -752,6 +974,34 @@ func (b *equalLeafBucket) propose(
 		}
 		if scored[i].dateEq != scored[j].dateEq {
 			return scored[i].dateEq > scored[j].dateEq
+		}
+		hi, hj := scored[i].textHits, scored[j].textHits
+		if hi != 0 || hj != 0 {
+			if hi == 0 {
+				return false
+			}
+			if hj == 0 {
+				return true
+			}
+			denI := int64(liveTextWordCount)
+			if scored[i].recIdx < len(b.recTextWordCount) {
+				denI += int64(b.recTextWordCount[scored[i].recIdx])
+			}
+			denJ := int64(liveTextWordCount)
+			if scored[j].recIdx < len(b.recTextWordCount) {
+				denJ += int64(b.recTextWordCount[scored[j].recIdx])
+			}
+			if denI <= 0 {
+				denI = 1
+			}
+			if denJ <= 0 {
+				denJ = 1
+			}
+			lhs := int64(hi) * denJ
+			rhs := int64(hj) * denI
+			if lhs != rhs {
+				return lhs > rhs
+			}
 		}
 		return scored[i].recIdx < scored[j].recIdx
 	})
@@ -766,6 +1016,7 @@ func (b *equalLeafBucket) propose(
 			mock:               b.recs[sc.recIdx],
 			equalLeaves:        sc.nonDateEq + sc.dateEq,
 			nonDateEqualLeaves: sc.nonDateEq,
+			textWordHits:       sc.textHits,
 		})
 		picked[sc.recIdx] = struct{}{}
 	}
@@ -777,7 +1028,7 @@ func (b *equalLeafBucket) propose(
 	// (equalLeaves = 0) so callers always have up to limit ranked proposals.
 	if len(out) < limit {
 		for i := cur; i < len(b.recs) && len(out) < limit; i++ {
-			if (i-cur)&63 == 63 && ctx.Err() != nil {
+			if (i-cur)&63 == 63 && ctxCanceled() {
 				break
 			}
 			if _, seen := picked[i]; seen {
@@ -790,7 +1041,7 @@ func (b *equalLeafBucket) propose(
 		}
 		if len(out) < limit && cur > 0 {
 			for i := 0; i < cur && len(out) < limit; i++ {
-				if i&63 == 63 && ctx.Err() != nil {
+				if i&63 == 63 && ctxCanceled() {
 					break
 				}
 				if _, seen := picked[i]; seen {
@@ -803,39 +1054,131 @@ func (b *equalLeafBucket) propose(
 			}
 		}
 	}
-	return out, maxEqual
+	return out, maxEqual, meta
 }
 
 // equalLeafHashes computes (and caches per call on *req) the sorted,
 // deduplicated raw equal-leaf hashes for r under noise n, liveClock, and
 // knownFromInbound.
 func (r *req) equalLeafHashes(n strictNoise, liveClock time.Time, knownFromInbound func(string) bool) []uint64 {
+	leaves, _, _, _ := r.equalLeafAndTextHashes(n, liveClock, knownFromInbound)
+	return leaves
+}
+
+func (r *req) equalLeafAndTextHashes(n strictNoise, liveClock time.Time, knownFromInbound func(string) bool) (leaves []uint64, textWords []uint64, textWordCount int, textTruncated bool) {
 	if r == nil {
-		return nil
+		return nil, nil, 0, false
 	}
 	hasKnown := knownFromInbound != nil
 	nk, cacheable := equalLeafNoiseKey(n)
 	if cacheable && r.eqLeafSet && r.eqLeafKey == nk && r.eqLeafHasKnown == hasKnown && r.eqLeafClock.Equal(liveClock) {
-		return r.eqLeafVals
+		return r.eqLeafVals, r.eqTextWords, r.eqTextWordCount, r.eqTextTruncated
 	}
-	leaves := extractLiveEqualLeafHashes(r, n, liveClock, knownFromInbound)
+	leaves, textWords, textWordCount, textTruncated = extractLiveEqualLeafAndTextHashes(r, n, liveClock, knownFromInbound)
 	if cacheable {
 		r.eqLeafSet = true
 		r.eqLeafKey = nk
 		r.eqLeafClock = liveClock
 		r.eqLeafHasKnown = hasKnown
 		r.eqLeafVals = leaves
+		r.eqTextWords = textWords
+		r.eqTextWordCount = textWordCount
+		r.eqTextTruncated = textTruncated
 	}
-	return leaves
+	return leaves, textWords, textWordCount, textTruncated
 }
 
-// leafCollector accumulates raw equal-leaf hashes and applies date/time
-// distance tagging consistently on both live and recorded sides.
+// leafCollector accumulates raw equal-leaf hashes, optional multi-word text
+// hashes for similarity proposal ranking, and applies date/time distance
+// tagging consistently on both live and recorded sides.
 type leafCollector struct {
 	hashes           []uint64
+	collectText      bool
+	textWordHashes   []uint64
+	seenTextWords    map[uint64]struct{}
+	textWordCount    int
+	textTruncated    bool
 	clock            time.Time
 	isRecorded       bool
 	knownFromInbound func(string) bool
+}
+
+func (lc *leafCollector) collectTextLeafWords(kind byte, path string, val string) {
+	if !lc.collectText || len(val) == 0 {
+		return
+	}
+	if !strings.ContainsAny(val, " \t\r\n") || !hasAtLeastTextWords(val, 2) {
+		return
+	}
+	scanVal := val
+	if len(scanVal) > maxTextRankScanBytes {
+		scanVal = scanVal[:maxTextRankScanBytes]
+		lc.textTruncated = true
+	}
+	var prefixHash maphash.Hash
+	prefixHash.SetSeed(equalLeafHashSeed)
+	_ = prefixHash.WriteByte('W')
+	_ = prefixHash.WriteByte(kind)
+	_, _ = prefixHash.WriteString(path)
+	_ = prefixHash.WriteByte(0)
+	base := prefixHash.Sum64()
+
+	leafAdded := 0
+	pos := 0
+	for {
+		lo, hi, nextPos, ok := nextTextRankWord(scanVal, pos)
+		if !ok {
+			break
+		}
+		pos = nextPos
+		if isTextRankDateOrTimeToken(scanVal[lo:hi]) {
+			continue
+		}
+		lc.textWordCount++
+		wh := base ^ (hashTextRankWordLowerFNV64(scanVal, lo, hi) * 0x9e3779b97f4a7c15)
+		if wh == 0 {
+			wh = 1
+		}
+		if lc.seenTextWords == nil {
+			lc.seenTextWords = make(map[uint64]struct{}, 32)
+		}
+		if _, dup := lc.seenTextWords[wh]; dup {
+			continue
+		}
+		if leafAdded >= maxIndexedTextWordsPerLeaf || len(lc.textWordHashes) >= maxIndexedTextWordsPerRec {
+			lc.textTruncated = true
+			continue
+		}
+		lc.seenTextWords[wh] = struct{}{}
+		lc.textWordHashes = append(lc.textWordHashes, wh)
+		leafAdded++
+	}
+}
+
+func (lc *leafCollector) rollbackTextTo(prevLen, prevCount int, prevTrunc bool) {
+	if prevLen < len(lc.textWordHashes) {
+		for _, wh := range lc.textWordHashes[prevLen:] {
+			delete(lc.seenTextWords, wh)
+		}
+		lc.textWordHashes = lc.textWordHashes[:prevLen]
+	}
+	lc.textWordCount = prevCount
+	lc.textTruncated = prevTrunc
+}
+
+func dedupSortedUint64(xs []uint64) []uint64 {
+	if len(xs) <= 1 {
+		return xs
+	}
+	slices.Sort(xs)
+	n := 1
+	for i := 1; i < len(xs); i++ {
+		if xs[i] != xs[n-1] {
+			xs[n] = xs[i]
+			n++
+		}
+	}
+	return xs[:n]
 }
 
 func (lc *leafCollector) addHash(h uint64) {
@@ -851,18 +1194,11 @@ func (lc *leafCollector) addDateHash(h uint64, isSlot bool) {
 }
 
 func (lc *leafCollector) finish() []uint64 {
-	if len(lc.hashes) <= 1 {
-		return lc.hashes
-	}
-	slices.Sort(lc.hashes)
-	n := 1
-	for i := 1; i < len(lc.hashes); i++ {
-		if lc.hashes[i] != lc.hashes[n-1] {
-			lc.hashes[n] = lc.hashes[i]
-			n++
-		}
-	}
-	return lc.hashes[:n]
+	return dedupSortedUint64(lc.hashes)
+}
+
+func (lc *leafCollector) finishWithText() ([]uint64, []uint64, int, bool) {
+	return dedupSortedUint64(lc.hashes), dedupSortedUint64(lc.textWordHashes), lc.textWordCount, lc.textTruncated
 }
 
 // emitScalarLeaf hashes a scalar (path, value) leaf. If value parses as a
@@ -888,6 +1224,9 @@ func (lc *leafCollector) emitScalarLeaf(kind byte, path string, val string, isNu
 	}
 	_, _ = h.WriteString(val)
 	lc.addHash(h.Sum64())
+	if !isNumeric && lc.collectText {
+		lc.collectTextLeafWords(kind, path, val)
+	}
 }
 
 func (lc *leafCollector) emitScalarBytesLeaf(kind byte, path string, val []byte) {
@@ -906,6 +1245,9 @@ func (lc *leafCollector) emitScalarBytesLeaf(kind byte, path string, val []byte)
 	_ = h.WriteByte('s')
 	_, _ = h.Write(val)
 	lc.addHash(h.Sum64())
+	if lc.collectText && len(val) > 0 {
+		lc.collectTextLeafWords(kind, path, unsafe.String(unsafe.SliceData(val), len(val)))
+	}
 }
 
 func (lc *leafCollector) emitConstLeaf(kind byte, path string, tag byte) {
@@ -1180,7 +1522,13 @@ func classifyDateTimeLeaf(s string, isNumeric bool) (parsedDateTimeLeaf, bool) {
 }
 
 func extractLiveEqualLeafHashes(r *req, n strictNoise, liveClock time.Time, knownFromInbound func(string) bool) []uint64 {
+	leaves, _, _, _ := extractLiveEqualLeafAndTextHashes(r, n, liveClock, knownFromInbound)
+	return leaves
+}
+
+func extractLiveEqualLeafAndTextHashes(r *req, n strictNoise, liveClock time.Time, knownFromInbound func(string) bool) ([]uint64, []uint64, int, bool) {
 	lc := leafCollector{
+		collectText:      true,
 		clock:            liveClock,
 		isRecorded:       false,
 		knownFromInbound: knownFromInbound,
@@ -1193,17 +1541,23 @@ func extractLiveEqualLeafHashes(r *req, n strictNoise, liveClock time.Time, know
 		ct = r.header.Get("Content-Type")
 	}
 	collectBodyEqualLeaves(&lc, ct, r.body, n)
-	return lc.finish()
+	return lc.finishWithText()
 }
 
 func extractRecordedEqualLeafHashes(m *models.Mock, n strictNoise) []uint64 {
+	leaves, _, _, _ := extractRecordedEqualLeafAndTextHashes(m, n)
+	return leaves
+}
+
+func extractRecordedEqualLeafAndTextHashes(m *models.Mock, n strictNoise) ([]uint64, []uint64, int, bool) {
 	if m == nil || m.Spec.HTTPReq == nil {
-		return nil
+		return nil, nil, 0, false
 	}
 	r := m.Spec.HTTPReq
 	lc := leafCollector{
-		clock:      recordedTimestampOf(m),
-		isRecorded: true,
+		collectText: true,
+		clock:       recordedTimestampOf(m),
+		isRecorded:  true,
 	}
 	_, vals := recordedStrictURL(m)
 	if len(vals) > 0 {
@@ -1222,7 +1576,7 @@ func extractRecordedEqualLeafHashes(m *models.Mock, n strictNoise) []uint64 {
 		(*fn)(m)
 	}
 	collectBodyEqualLeaves(&lc, ct, body, n)
-	return lc.finish()
+	return lc.finishWithText()
 }
 
 func collectQueryEqualLeaves(lc *leafCollector, vals url.Values, n strictNoise) {
@@ -1297,7 +1651,17 @@ func collectBodyEqualLeaves(lc *leafCollector, contentType string, body []byte, 
 		}
 	}
 
-	// 6. Binary / other bodies: whole-body (len + full streaming hash).
+	// 6. Single-line UTF-8 plain text without explicit text/* media type
+	// (e.g. empty Content-Type or application/graphql) still indexes its text
+	// words alongside the whole-body hash so text similarity matches it.
+	if lc.collectText && isUTF8Text(body) {
+		if len(body) <= maxTextRankScanBytes {
+			lc.collectTextLeafWords('B', "", unsafe.String(unsafe.SliceData(body), len(body)))
+		} else {
+			lc.textTruncated = true
+		}
+	}
+	// 7. Binary / other bodies: whole-body (len + full streaming hash).
 	emitWholeBinaryLeaf(lc, body)
 }
 
@@ -1350,9 +1714,15 @@ func collectMultipartEqualLeaves(lc *leafCollector, contentType string, body []b
 	for {
 		p, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
+			if parts > 0 {
+				lc.textTruncated = true
+			}
 			return parts > 0
 		}
 		if err != nil {
+			if parts > 0 {
+				lc.textTruncated = true
+			}
 			return parts > 0
 		}
 		name := multipartPartName(formData, p, parts)
@@ -1361,6 +1731,9 @@ func collectMultipartEqualLeaves(lc *leafCollector, contentType string, body []b
 		partLen, copyErr := io.Copy(&ph, p)
 		_ = p.Close()
 		if copyErr != nil {
+			if parts > 0 {
+				lc.textTruncated = true
+			}
 			return parts > 0
 		}
 		contentSum := ph.Sum64()
@@ -1572,10 +1945,12 @@ func extractJSONValueLeaves(
 					innerPrefix = append(innerPrefix, pathBuf...)
 					innerPrefix = append(innerPrefix, '$')
 					beforeEmbed := len(lc.hashes)
+					beforeTextLen, beforeTextCnt, beforeTextTrunc := len(lc.textWordHashes), lc.textWordCount, lc.textTruncated
 					if collectJSONOrNDJSONEqualLeaves(lc, rawBytes, nl, embedDepth+1, innerPrefix) && len(lc.hashes) > beforeEmbed {
 						return true
 					}
 					lc.hashes = lc.hashes[:beforeEmbed]
+					lc.rollbackTextTo(beforeTextLen, beforeTextCnt, beforeTextTrunc)
 				}
 			}
 		}
@@ -1712,16 +2087,21 @@ func collectTextOrNDJSONEqualLeaves(lc *leafCollector, body []byte, nl matcher.N
 		}
 		if line[0] == '{' || line[0] == '[' {
 			beforeLine := len(lc.hashes)
+			beforeTextLen, beforeTextCnt, beforeTextTrunc := len(lc.textWordHashes), lc.textWordCount, lc.textTruncated
 			if collectJSONOrNDJSONEqualLeaves(lc, line, nl, 0, linePrefix) && len(lc.hashes) > beforeLine {
 				continue
 			}
 			lc.hashes = lc.hashes[:beforeLine]
+			lc.rollbackTextTo(beforeTextLen, beforeTextCnt, beforeTextTrunc)
 		}
 		var h maphash.Hash
 		h.SetSeed(equalLeafHashSeed)
 		_ = h.WriteByte('L')
 		_, _ = h.Write(line)
 		lc.addHash(h.Sum64())
+		if lc.collectText {
+			lc.collectTextLeafWords('L', "", unsafe.String(unsafe.SliceData(line), len(line)))
+		}
 	}
 	return len(lc.hashes) > before
 }

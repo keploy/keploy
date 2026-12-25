@@ -48,27 +48,32 @@ const (
 var errClockRuleOnlyDiff = errors.New("clock rule only diff")
 
 type dynamicMatchCandidate struct {
-	mock                    *models.Mock
-	fields                  []string
-	recVals                 []string
-	liveVals                []string
-	pairs                   []dynamicEchoPair
-	boundHits               int
-	anyLiveBound            bool
-	anyUnclear              bool
-	unclearCount            int
-	equalLeaves             int
-	anyEarlierAnswerUnclear bool
-	allUnclearIndexIncomp   bool
-	unclearAllPlainOpaque   bool
-	allUnclearMeasured      bool
-	unclearInURL            bool
-	allTimeDiffs            bool
-	exactTZTimeDiffs        bool
-	hasClockMismatch        bool
-	hasNonDateOrTimeDiff    bool
-	unclearField            string
-	unclearReason           string
+	mock                     *models.Mock
+	fields                   []string
+	recVals                  []string
+	liveVals                 []string
+	pairs                    []dynamicEchoPair
+	boundHits                int
+	anyLiveBound             bool
+	anyUnclear               bool
+	unclearCount             int
+	equalLeaves              int
+	mostlyDifferentTextCount int
+	sameTemplateDatesCount   int
+	hasMultiWordTextUnclear  bool
+	textOverlapNum           int
+	textOverlapDen           int
+	anyEarlierAnswerUnclear  bool
+	allUnclearIndexIncomp    bool
+	unclearAllPlainOpaque    bool
+	allUnclearMeasured       bool
+	unclearInURL             bool
+	allTimeDiffs             bool
+	exactTZTimeDiffs         bool
+	hasClockMismatch         bool
+	hasNonDateOrTimeDiff     bool
+	unclearField             string
+	unclearReason            string
 }
 
 type dynamicEchoPair struct {
@@ -1095,13 +1100,16 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		knownFromInbound = func(v string) bool { return isKnownDateOrTimeForHTTP(v, baseOpts, inboundIdx) }
 	}
 	var liveLeaves []uint64
+	var liveTextWords []uint64
+	var liveTextWordCount int
+	var liveTextTruncated bool
 	liveLeavesReady := false
-	getLiveLeaves := func() []uint64 {
+	getLiveLeavesAndText := func() ([]uint64, []uint64, int, bool) {
 		if !liveLeavesReady {
-			liveLeaves = input.equalLeafHashes(n, now, knownFromInbound)
+			liveLeaves, liveTextWords, liveTextWordCount, liveTextTruncated = input.equalLeafAndTextHashes(n, now, knownFromInbound)
 			liveLeavesReady = true
 		}
-		return liveLeaves
+		return liveLeaves, liveTextWords, liveTextWordCount, liveTextTruncated
 	}
 	var dynIx *dynamicPoolBucketIndex
 	var exactELB *equalLeafBucket
@@ -1248,7 +1256,13 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 
 		var seen map[*models.Mock]struct{}
 		judgedSteps := 0
-		evalOne := func(m *models.Mock, nonDateEqualLeaves, maxEqual int, cursorUnserved bool, sourceELB *equalLeafBucket) (stopNow bool, err error) {
+		lowOverlapProbes := 0
+		allLowOverlap := true
+		topHitTies := 0
+		bestPropTextHits := 0
+		bestSameTemplate := false
+		var bestUnclearCand *dynamicMatchCandidate
+		evalOne := func(m *models.Mock, nonDateEqualLeaves, maxEqual, propTextHits, nextPropTextHits int, propMeta equalLeafProposalMeta, cursorUnserved bool, sourceELB *equalLeafBucket) (stopNow bool, err error) {
 			if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 				return false, nil
 			}
@@ -1330,14 +1344,40 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				if claimedELB == nil && sourceELB != nil {
 					claimedELB = sourceELB
 				}
-				// Fast stop on proposals[0] when either:
-				// (a) every unclear leaf is solely "origin index is incomplete", or
-				// (b) maxEqual == 0 (no recording shares any non-constant leaf) and
-				//     every unclear leaf is a plain opaque token that cannot match
-				//     another recording as app-made or clock-moved.
-				if judgedSteps == 1 &&
-					((baseOpts.IndexIncomplete && cand.allUnclearIndexIncomp && (!cand.hasClockMismatch || maxEqual == 0)) ||
-						(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque)) &&
+				if isLowOverlapMostlyDifferentText(cand) {
+					lowOverlapProbes++
+				} else {
+					allLowOverlap = false
+				}
+				if bestUnclearCand == nil {
+					cCopy := cand
+					bestUnclearCand = &cCopy
+					bestPropTextHits = propTextHits
+					bestSameTemplate = cand.sameTemplateDatesCount > 0
+					if propTextHits > 0 && !cand.hasClockMismatch {
+						topHitTies = 1
+					}
+				} else {
+					cmp := compareUnclearCandidates(cand, *bestUnclearCand)
+					if cmp > 0 {
+						cCopy := cand
+						bestUnclearCand = &cCopy
+						bestPropTextHits = propTextHits
+						bestSameTemplate = cand.sameTemplateDatesCount > 0
+						if propTextHits > 0 && !cand.hasClockMismatch {
+							topHitTies = 1
+						} else {
+							topHitTies = 0
+						}
+					} else if cmp == 0 && propTextHits == bestPropTextHits && propTextHits > 0 && !cand.hasClockMismatch {
+						topHitTies++
+					}
+				}
+				// Fast stop on proposals[0] via shared predicate (holds back
+				// whenever multi-word text similarity could still decide), or
+				// via canStopIndexedTextScan in large indexed buckets.
+				if (judgedSteps == 1 && canFastStopUnclearProposal(baseOpts, cand, maxEqual, propMeta) ||
+					(len(cands) > 16 && len(appCands) == 0 && canStopIndexedTextScan(propMeta, maxEqual, lowOverlapProbes, allLowOverlap, topHitTies, bestSameTemplate, nextPropTextHits, bestPropTextHits))) &&
 					!cand.anyLiveBound && !cand.anyEarlierAnswerUnclear &&
 					canUnbeatableStop(m, isOwn, cursorUnserved) &&
 					(dynIx == nil || (len(dynIx.wildBucket(input.method)) == 0 && len(dynIx.segCountBucket(input.method, livePath)) <= len(cands))) {
@@ -1361,7 +1401,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 
 		if elb != nil {
-			leaves := getLiveLeaves()
+			leaves, textWords, textWC, textTrunc := getLiveLeavesAndText()
 			skippedServed := false
 			isCursorUnserved := func(m *models.Mock) bool {
 				if !statefulMocks || m.TestModeInfo.Consume != models.ConsumeCursorSaturate {
@@ -1407,7 +1447,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 				return true
 			}
-			runProposals := func(props []equalLeafProposal, maxEq int, requireUnserved bool) error {
+			runProposals := func(props []equalLeafProposal, maxEq int, propMeta equalLeafProposalMeta, requireUnserved bool) error {
 				for pi, prop := range props {
 					if judgedSteps >= maxDynamicJudgeSteps {
 						break
@@ -1415,7 +1455,11 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					if pi&15 == 0 && ctx.Err() != nil {
 						return ctx.Err()
 					}
-					stop, err := evalOne(prop.mock, prop.nonDateEqualLeaves, maxEq, requireUnserved || isCursorUnserved(prop.mock), elb)
+					nextHits := 0
+					if pi+1 < len(props) {
+						nextHits = props[pi+1].textWordHits
+					}
+					stop, err := evalOne(prop.mock, prop.nonDateEqualLeaves, maxEq, prop.textWordHits, nextHits, propMeta, requireUnserved || isCursorUnserved(prop.mock), elb)
 					if err != nil {
 						return err
 					}
@@ -1430,7 +1474,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			// proposals first within the 64-step budget so multi-user / multi-host
 			// pools never crowd out a later user's or host's recordings.
 			if len(cands) > maxDynamicJudgeSteps {
-				prefProps, prefMaxEq := elb.propose(ctx, cursorStamp, leaves, func(m *models.Mock) bool {
+				prefProps, prefMaxEq, prefMeta := elb.proposeWithText(ctx, cursorStamp, leaves, textWords, textWC, textTrunc, func(m *models.Mock) bool {
 					if !isEligible(m, requireUnserved) {
 						return false
 					}
@@ -1445,13 +1489,13 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					}
 					return true
 				}, maxDynamicJudgeSteps)
-				if err := runProposals(prefProps, prefMaxEq, requireUnserved); err != nil {
+				if err := runProposals(prefProps, prefMaxEq, prefMeta, requireUnserved); err != nil {
 					return err
 				}
 			}
 			if !brokeEarly && len(appCands) == 0 && judgedSteps < maxDynamicJudgeSteps {
 				rem := maxDynamicJudgeSteps - judgedSteps
-				allProps, allMaxEq := elb.propose(ctx, cursorStamp, leaves, func(m *models.Mock) bool {
+				allProps, allMaxEq, allMeta := elb.proposeWithText(ctx, cursorStamp, leaves, textWords, textWC, textTrunc, func(m *models.Mock) bool {
 					if seen != nil {
 						if _, dup := seen[m]; dup {
 							return false
@@ -1459,7 +1503,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					}
 					return isEligible(m, requireUnserved)
 				}, rem)
-				if err := runProposals(allProps, allMaxEq, requireUnserved); err != nil {
+				if err := runProposals(allProps, allMaxEq, allMeta, requireUnserved); err != nil {
 					return err
 				}
 			}
@@ -1467,7 +1511,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				// Fallback pass over previously served ConsumeCursorSaturate
 				// entries (handles saturation cleanly).
 				judgedSteps = 0
-				satProps, satMaxEq := elb.propose(ctx, 0, leaves, func(m *models.Mock) bool {
+				satProps, satMaxEq, satMeta := elb.proposeWithText(ctx, 0, leaves, textWords, textWC, textTrunc, func(m *models.Mock) bool {
 					if seen != nil {
 						if _, dup := seen[m]; dup {
 							return false
@@ -1475,7 +1519,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					}
 					return isEligible(m, false)
 				}, maxDynamicJudgeSteps)
-				if err := runProposals(satProps, satMaxEq, false); err != nil {
+				if err := runProposals(satProps, satMaxEq, satMeta, false); err != nil {
 					return err
 				}
 			}
@@ -1535,7 +1579,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 									}
 									return true
 								}
-								runRemProposals := func(props []equalLeafProposal, maxEq int, reqUnserved bool) error {
+								runRemProposals := func(props []equalLeafProposal, maxEq int, propMeta equalLeafProposalMeta, reqUnserved bool) error {
 									for pi, prop := range props {
 										if judgedSteps >= maxDynamicJudgeSteps {
 											break
@@ -1543,7 +1587,11 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 										if pi&15 == 0 && ctx.Err() != nil {
 											return ctx.Err()
 										}
-										stop, err := evalOne(prop.mock, prop.nonDateEqualLeaves, maxEq, reqUnserved || isCursorUnserved(prop.mock), remELB)
+										nextHits := 0
+										if pi+1 < len(props) {
+											nextHits = props[pi+1].textWordHits
+										}
+										stop, err := evalOne(prop.mock, prop.nonDateEqualLeaves, maxEq, prop.textWordHits, nextHits, propMeta, reqUnserved || isCursorUnserved(prop.mock), remELB)
 										if err != nil {
 											return err
 										}
@@ -1554,18 +1602,18 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 									return nil
 								}
 								remBudget := maxDynamicJudgeSteps - judgedSteps
-								remProps, remMaxEq := remELB.propose(ctx, cursorStamp, leaves, func(m *models.Mock) bool {
+								remProps, remMaxEq, remMeta := remELB.proposeWithText(ctx, cursorStamp, leaves, textWords, textWC, textTrunc, func(m *models.Mock) bool {
 									return remEligible(m, requireUnserved)
 								}, remBudget)
-								if err := runRemProposals(remProps, remMaxEq, requireUnserved); err != nil {
+								if err := runRemProposals(remProps, remMaxEq, remMeta, requireUnserved); err != nil {
 									return err
 								}
 								if len(appCands) == 0 && len(unclearCands) == 0 && remSkipped {
 									judgedSteps = 0
-									satProps, satMaxEq := remELB.propose(ctx, 0, leaves, func(m *models.Mock) bool {
+									satProps, satMaxEq, satMeta := remELB.proposeWithText(ctx, 0, leaves, textWords, textWC, textTrunc, func(m *models.Mock) bool {
 										return remEligible(m, false)
 									}, maxDynamicJudgeSteps)
-									if err := runRemProposals(satProps, satMaxEq, false); err != nil {
+									if err := runRemProposals(satProps, satMaxEq, satMeta, false); err != nil {
 										return err
 									}
 								}
@@ -1592,7 +1640,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 										remSkipped = true
 										continue
 									}
-									stop, err := evalOne(m, 0, -1, reqUnserved || isCursorUnserved(m), nil)
+									stop, err := evalOne(m, 0, -1, 0, 0, equalLeafProposalMeta{}, reqUnserved || isCursorUnserved(m), nil)
 									if err != nil {
 										return err
 									}
@@ -1657,7 +1705,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					skippedAny = true
 					continue
 				}
-				stop, err := evalOne(m, 0, -1, cursorUnserved, nil)
+				stop, err := evalOne(m, 0, -1, 0, 0, equalLeafProposalMeta{}, cursorUnserved, nil)
 				if err != nil {
 					return err
 				}
@@ -1783,24 +1831,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		return nil, nil, false, nil
 	}
 	if isUnclear && len(chosen) > 1 {
-		minUnclear := chosen[0].unclearCount
-		maxEqual := chosen[0].equalLeaves
-		for _, c := range chosen[1:] {
-			if c.unclearCount < minUnclear ||
-				(c.unclearCount == minUnclear && c.equalLeaves > maxEqual) {
-				minUnclear = c.unclearCount
-				maxEqual = c.equalLeaves
-			}
-		}
-		var best []dynamicMatchCandidate
-		for _, c := range chosen {
-			if c.unclearCount == minUnclear && c.equalLeaves == maxEqual {
-				best = append(best, c)
-			}
-		}
-		if len(best) > 0 {
-			chosen = best
-		}
+		chosen = filterBestUnclearCandidates(chosen)
 	}
 
 	// Known recorded value rule (reads and writes):
@@ -2146,7 +2177,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 
 	chosen := appCands
 	if len(chosen) == 0 {
-		chosen = unclearCands
+		chosen = filterBestUnclearCandidates(unclearCands)
 	}
 	if len(chosen) == 0 {
 		return nil
@@ -2649,35 +2680,40 @@ func judgeDifferent(reason dynRefusalReason, place string) dynJudgeResult {
 }
 
 type dynamicEvalState struct {
-	ctx                     context.Context
-	allowUnclear            bool
-	inPairProbe             bool
-	piiMaskSlotsLeft        int
-	inNestedText            bool
-	nestedJSONDepth         int
-	fields                  []string
-	recVals                 []string
-	liveVals                []string
-	pairs                   []dynamicEchoPair
-	seenPair                map[string]bool
-	boundHits               int
-	anyLiveBound            bool
-	anyUnclear              bool
-	unclearCount            int
-	anyEarlierAnswerUnclear bool
-	unclearNonIndexIncomp   bool
-	unclearMayBeAppMade     bool
-	unclearNonMeasured      bool
-	unclearInURL            bool
-	hasTimeDiff             bool
-	hasNonTimeDiff          bool
-	hasNonExactTZTimeDiff   bool
-	hasClockMismatch        bool
-	hasNonDateOrTimeDiff    bool
-	unclearField            string
-	unclearReason           string
-	refusalReason           dynRefusalReason
-	refusalPlace            string
+	ctx                      context.Context
+	allowUnclear             bool
+	inPairProbe              bool
+	piiMaskSlotsLeft         int
+	inNestedText             bool
+	nestedJSONDepth          int
+	fields                   []string
+	recVals                  []string
+	liveVals                 []string
+	pairs                    []dynamicEchoPair
+	seenPair                 map[string]bool
+	boundHits                int
+	anyLiveBound             bool
+	anyUnclear               bool
+	unclearCount             int
+	mostlyDifferentTextCount int
+	sameTemplateDatesCount   int
+	hasMultiWordTextUnclear  bool
+	textOverlapNum           int
+	textOverlapDen           int
+	anyEarlierAnswerUnclear  bool
+	unclearNonIndexIncomp    bool
+	unclearMayBeAppMade      bool
+	unclearNonMeasured       bool
+	unclearInURL             bool
+	hasTimeDiff              bool
+	hasNonTimeDiff           bool
+	hasNonExactTZTimeDiff    bool
+	hasClockMismatch         bool
+	hasNonDateOrTimeDiff     bool
+	unclearField             string
+	unclearReason            string
+	refusalReason            dynRefusalReason
+	refusalPlace             string
 }
 
 // refuse is the sole refusal constructor for HTTP's dynamic value judge.
@@ -3131,6 +3167,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		if !s.inNestedText &&
 			strings.ContainsAny(recVal, " \t\r\n<>\"'") && strings.ContainsAny(liveVal, " \t\r\n<>\"'") {
 			if len(recVal) > maxDynamicTextBytes || len(liveVal) > maxDynamicTextBytes {
+				s.noteUnclearTextComparison(recVal, liveVal, reason)
 				return s.markUnclear(fieldPath, "text value exceeds dynamic comparison size limit")
 			}
 			s.inNestedText = true
@@ -3157,6 +3194,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		if movedTime || isDateOrTimestampLikePair(recVal, liveVal) || liveValMayMatchAnotherAsAppMade(liveVal, opts) {
 			s.unclearMayBeAppMade = true
 		}
+		s.noteUnclearTextComparison(recVal, liveVal, reason)
 		s.noteUnclearKindMoved(fieldPath, reason, kind, movedTime)
 		if kind != dynamicval.KindMeasured &&
 			len(recVal) >= 12 &&
@@ -3337,26 +3375,31 @@ func evalCandidateDynamicDiffsWithResult(
 		kind = dynUnclear
 	}
 	return dynamicMatchCandidate{
-		mock:                    m,
-		fields:                  st.fields,
-		recVals:                 st.recVals,
-		liveVals:                st.liveVals,
-		pairs:                   st.pairs,
-		boundHits:               st.boundHits,
-		anyLiveBound:            st.anyLiveBound,
-		anyUnclear:              st.anyUnclear,
-		unclearCount:            st.unclearCount,
-		anyEarlierAnswerUnclear: st.anyEarlierAnswerUnclear,
-		allUnclearIndexIncomp:   st.anyUnclear && !st.unclearNonIndexIncomp,
-		unclearAllPlainOpaque:   st.anyUnclear && !st.unclearMayBeAppMade,
-		allUnclearMeasured:      st.anyUnclear && !st.unclearNonMeasured,
-		unclearInURL:            st.unclearInURL,
-		allTimeDiffs:            st.hasTimeDiff && !st.hasNonTimeDiff,
-		exactTZTimeDiffs:        st.hasTimeDiff && !st.hasNonTimeDiff && !st.hasNonExactTZTimeDiff,
-		hasClockMismatch:        st.hasClockMismatch,
-		hasNonDateOrTimeDiff:    st.hasNonDateOrTimeDiff,
-		unclearField:            st.unclearField,
-		unclearReason:           st.unclearReason,
+		mock:                     m,
+		fields:                   st.fields,
+		recVals:                  st.recVals,
+		liveVals:                 st.liveVals,
+		pairs:                    st.pairs,
+		boundHits:                st.boundHits,
+		anyLiveBound:             st.anyLiveBound,
+		anyUnclear:               st.anyUnclear,
+		unclearCount:             st.unclearCount,
+		mostlyDifferentTextCount: st.mostlyDifferentTextCount,
+		sameTemplateDatesCount:   st.sameTemplateDatesCount,
+		hasMultiWordTextUnclear:  st.hasMultiWordTextUnclear,
+		textOverlapNum:           st.textOverlapNum,
+		textOverlapDen:           st.textOverlapDen,
+		anyEarlierAnswerUnclear:  st.anyEarlierAnswerUnclear,
+		allUnclearIndexIncomp:    st.anyUnclear && !st.unclearNonIndexIncomp,
+		unclearAllPlainOpaque:    st.anyUnclear && !st.unclearMayBeAppMade,
+		allUnclearMeasured:       st.anyUnclear && !st.unclearNonMeasured,
+		unclearInURL:             st.unclearInURL,
+		allTimeDiffs:             st.hasTimeDiff && !st.hasNonTimeDiff,
+		exactTZTimeDiffs:         st.hasTimeDiff && !st.hasNonTimeDiff && !st.hasNonExactTZTimeDiff,
+		hasClockMismatch:         st.hasClockMismatch,
+		hasNonDateOrTimeDiff:     st.hasNonDateOrTimeDiff,
+		unclearField:             st.unclearField,
+		unclearReason:            st.unclearReason,
 	}, dynJudgeResult{kind: kind}
 }
 
@@ -4301,6 +4344,7 @@ func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal s
 				return ok
 			}
 		}
+		s.noteUnclearTextComparison(recVal, liveVal, reason)
 		return s.markUnclear(fieldPath, reason)
 	}
 }
@@ -5854,6 +5898,7 @@ func (s *dynamicEvalState) evalPlainTextBody(prefix string, recBytes, liveBytes 
 		if !s.allowUnclear {
 			return false
 		}
+		s.noteUnclearTextComparison(recText, liveText, "empty vs non-empty text body")
 		return s.markUnclear(prefix, "empty vs non-empty text body")
 	}
 	// Ask dynamicval on the whole text first (scans up to 256 KiB for Rule-1
@@ -5887,8 +5932,11 @@ func (s *dynamicEvalState) evalPlainTextBody(prefix string, recBytes, liveBytes 
 					}
 				}
 				if len(diffIdx) > 0 && len(diffIdx) <= 16 {
-					prevRefusal := s.refusalReason
-					prevPlace := s.refusalPlace
+					prevState := *s
+					prevFieldsLen := len(s.fields)
+					prevRecValsLen := len(s.recVals)
+					prevLiveValsLen := len(s.liveVals)
+					prevPairsLen := len(s.pairs)
 					allLinesOK := true
 					for _, idx := range diffIdx {
 						linePath := prefix + ".line[" + strconv.Itoa(idx) + "]"
@@ -5901,14 +5949,18 @@ func (s *dynamicEvalState) evalPlainTextBody(prefix string, recBytes, liveBytes 
 						return true
 					}
 					// Cut lines of a large plain text must not refuse when the
-					// whole-text judge above did not return Different: fall
-					// through to Unclear so the call is ranked and served with
-					// a notice consistently with <= 64 KB texts.
-					s.refusalReason = prevRefusal
-					s.refusalPlace = prevPlace
+					// whole-text judge above did not return Different: restore
+					// state cleanly and fall through to whole-body Unclear so
+					// line-probe counters never pollute whole-body ranking.
+					*s = prevState
+					s.fields = s.fields[:prevFieldsLen]
+					s.recVals = s.recVals[:prevRecValsLen]
+					s.liveVals = s.liveVals[:prevLiveValsLen]
+					s.pairs = s.pairs[:prevPairsLen]
 				}
 			}
 		}
+		s.noteUnclearTextComparison(recText, liveText, reason)
 		return s.markUnclear(prefix, "text request body exceeds dynamic comparison size limit")
 	}
 	if !strings.ContainsAny(recText, " \t\r\n<>\"'") && !strings.ContainsAny(liveText, " \t\r\n<>\"'") {
@@ -6006,6 +6058,7 @@ func (s *dynamicEvalState) scanUnclearTextForURLsAndEchoes(prefix, recText, live
 		!isPHCPasswordHash(recText) {
 		s.addEchoOnlyPair(recText, liveText)
 	}
+	s.noteUnclearTextComparison(recText, liveText, reason)
 	s.noteUnclear(prefix, reason)
 	s.addField(prefix, "unclear")
 	return true

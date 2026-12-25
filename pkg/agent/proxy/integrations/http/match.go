@@ -80,13 +80,17 @@ type req struct {
 	jsonDoc     interface{}
 	jsonOK      bool
 
-	// Per-call cached equal-leaf hashes, exact request fingerprints, and
-	// streaming body prints so a large live body is hashed once per call.
-	eqLeafSet      bool
-	eqLeafKey      string
-	eqLeafClock    time.Time
-	eqLeafHasKnown bool
-	eqLeafVals     []uint64
+	// Per-call cached equal-leaf hashes, text-word hashes, exact request
+	// fingerprints, and streaming body prints so a large live body is hashed
+	// once per call.
+	eqLeafSet       bool
+	eqLeafKey       string
+	eqLeafClock     time.Time
+	eqLeafHasKnown  bool
+	eqLeafVals      []uint64
+	eqTextWords     []uint64
+	eqTextWordCount int
+	eqTextTruncated bool
 
 	exactFPSet  bool
 	exactFPKey  string

@@ -2015,7 +2015,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	if inboundIdx != nil || baseOpts.IsKnownDate != nil {
 		knownFromInbound = func(v string) bool { return isKnownDateOrTimeForHTTP(v, baseOpts, inboundIdx) }
 	}
-	liveLeaves := input.equalLeafHashes(n, now, knownFromInbound)
+	liveLeaves, liveTextWords, liveTextWordCount, liveTextTruncated := input.equalLeafAndTextHashes(n, now, knownFromInbound)
 	isFree := func(m *models.Mock) bool {
 		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 			return false
@@ -2031,17 +2031,21 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 		return true
 	}
-	proposals, maxEqual := elb.propose(ctx, cursorStamp, liveLeaves, isFree, maxEqualLeafJudgeSteps)
+	proposals, maxEqual, propMeta := elb.proposeWithText(ctx, cursorStamp, liveLeaves, liveTextWords, liveTextWordCount, liveTextTruncated, isFree, maxEqualLeafJudgeSteps)
 	if len(proposals) == 0 {
 		return nil, false, nil
 	}
 	type fastUnclearPick struct {
-		m                  *models.Mock
-		isOwn              bool
-		cand               dynamicMatchCandidate
-		nonDateEqualLeaves int
+		m     *models.Mock
+		isOwn bool
+		cand  dynamicMatchCandidate
 	}
 	var bestUnclear *fastUnclearPick
+	lowOverlapProbes := 0
+	allLowOverlap := true
+	topHitTies := 0
+	bestPropTextHits := 0
+	bestSameTemplate := false
 	for pi, prop := range proposals {
 		if pi&15 == 0 && ctx.Err() != nil {
 			return nil, false, ctx.Err()
@@ -2116,20 +2120,42 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			(cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(db, m.Name)) {
 			return nil, false, nil
 		}
-		// Fast accept on proposals[0] when either:
-		// (a) every unclear leaf is solely due to an incomplete origin index, or
-		// (b) maxEqual == 0 (no free recording shares any non-constant leaf) and
-		//     every unclear leaf is a plain opaque token that cannot match any
-		//     other recording as app-made or clock-moved.
-		if pi == 0 &&
-			((baseOpts.IndexIncomplete && cand.allUnclearIndexIncomp && (!cand.hasClockMismatch || maxEqual == 0)) ||
-				(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque)) {
+		if isLowOverlapMostlyDifferentText(cand) {
+			lowOverlapProbes++
+		} else {
+			allLowOverlap = false
+		}
+		// Fast accept on proposals[0] via shared predicate (holds back whenever
+		// multi-word text similarity could still distinguish candidates).
+		if pi == 0 && canFastStopUnclearProposal(baseOpts, cand, maxEqual, propMeta) {
 			return claimFastCandidate(m, isOwn, cand, elb)
 		}
-		if bestUnclear == nil ||
-			cand.unclearCount < bestUnclear.cand.unclearCount ||
-			(cand.unclearCount == bestUnclear.cand.unclearCount && prop.nonDateEqualLeaves > bestUnclear.nonDateEqualLeaves) {
-			bestUnclear = &fastUnclearPick{m: m, isOwn: isOwn, cand: cand, nonDateEqualLeaves: prop.nonDateEqualLeaves}
+		cmp := 1
+		if bestUnclear != nil {
+			cmp = compareUnclearCandidates(cand, bestUnclear.cand)
+		}
+		if bestUnclear == nil || cmp > 0 || (cmp == 0 && recordedBefore(m, bestUnclear.m)) {
+			bestUnclear = &fastUnclearPick{m: m, isOwn: isOwn, cand: cand}
+			if cmp > 0 || bestPropTextHits == 0 {
+				bestPropTextHits = prop.textWordHits
+				bestSameTemplate = cand.sameTemplateDatesCount > 0
+				if prop.textWordHits > 0 && !cand.hasClockMismatch {
+					topHitTies = 1
+				} else {
+					topHitTies = 0
+				}
+			} else if cmp == 0 && prop.textWordHits == bestPropTextHits && prop.textWordHits > 0 && !cand.hasClockMismatch {
+				topHitTies++
+			}
+		} else if cmp == 0 && prop.textWordHits == bestPropTextHits && prop.textWordHits > 0 && !cand.hasClockMismatch {
+			topHitTies++
+		}
+		nextHits := 0
+		if pi+1 < len(proposals) {
+			nextHits = proposals[pi+1].textWordHits
+		}
+		if canStopIndexedTextScan(propMeta, maxEqual, lowOverlapProbes, allLowOverlap, topHitTies, bestSameTemplate, nextHits, bestPropTextHits) {
+			break
 		}
 	}
 	if bestUnclear != nil {
