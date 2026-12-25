@@ -20,6 +20,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
@@ -1583,6 +1584,483 @@ func TestDecodeHTTPReleasesLeaseBeforeServeOnMiss(t *testing.T) {
 	if uErr := <-upstreamDone; uErr != nil {
 		t.Fatalf("fake upstream err: %v", uErr)
 	}
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestSmallCompressedBodyTakesNoReplayBudgetLeaseAt75PercentPressure(t *testing.T) {
+	const (
+		podLimitBytes = int64(512 << 20)
+		pressureLimit = (podLimitBytes * 75) / 100 // 384 MiB
+		budgetBytes   = int64(64 << 20)
+	)
+	// Pin resident memory right at the 75% container pressure watermark so any
+	// request that attempts to acquire a lease while a large upload is active
+	// must wait.
+	b := integrations.NewReplayBudgetWithPressure(budgetBytes, 4<<20, pressureLimit, func() int64 {
+		return pressureLimit
+	})
+
+	// Simulate an active large upload holding the budget at 75% pressure.
+	largeUpload, err := b.Acquire(context.Background(), 32<<20)
+	if err != nil {
+		t.Fatalf("acquire large upload: %v", err)
+	}
+	defer largeUpload.Release()
+	heldByLarge := b.InUseBytes()
+	if heldByLarge != 32<<20 {
+		t.Fatalf("InUseBytes after large upload = %d, want %d", heldByLarge, int64(32<<20))
+	}
+
+	// Confirm another large (> 64 KiB) request would block right now.
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	_, probeErr := b.Acquire(probeCtx, 128<<10)
+	probeCancel()
+	if !errors.Is(probeErr, context.DeadlineExceeded) {
+		t.Fatalf("expected large Acquire at 75%% pressure to block, got %v", probeErr)
+	}
+
+	compressGzip := func(plain []byte) []byte {
+		var buf bytes.Buffer
+		gw, gErr := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if gErr != nil {
+			t.Fatal(gErr)
+		}
+		if _, wErr := gw.Write(plain); wErr != nil {
+			t.Fatal(wErr)
+		}
+		if cErr := gw.Close(); cErr != nil {
+			t.Fatal(cErr)
+		}
+		return buf.Bytes()
+	}
+
+	compressZstdWithFCS := func(plain []byte) []byte {
+		zw, zErr := zstd.NewWriter(nil)
+		if zErr != nil {
+			t.Fatal(zErr)
+		}
+		defer func() { _ = zw.Close() }()
+		return zw.EncodeAll(plain, nil)
+	}
+
+	// Direct decompressLiveRequestBody check: both 2 KiB and exact 64 KiB
+	// compressed bodies (wire <= 64 KiB AND declared <= 64 KiB) must take NO
+	// replay-budget lease and complete immediately while largeUpload holds the
+	// budget at 75% pressure.
+	h := newHTTP()
+	type smallCase struct {
+		name  string
+		enc   string
+		plain []byte
+		wire  []byte
+	}
+	p2k := []byte(`{"size":"2k","pad":"` + strings.Repeat("a", (2<<10)-24) + `"}`)
+	p64k := []byte(`{"size":"64k","pad":"` + strings.Repeat("b", (64<<10)-25) + `"}`)
+	p2kz := []byte(`{"size":"2k-zstd","pad":"` + strings.Repeat("z", (2<<10)-29) + `"}`)
+	smallCases := []smallCase{
+		{"gzip_2kib", "gzip", p2k, compressGzip(p2k)},
+		{"gzip_64kib_exact", "gzip", p64k, compressGzip(p64k)},
+		{"zstd_fcs_2kib", "zstd", p2kz, compressZstdWithFCS(p2kz)},
+	}
+
+	for _, tc := range smallCases {
+		t.Run("direct_"+tc.name, func(t *testing.T) {
+			if int64(len(tc.wire)) > b.SmallBypassBytes() {
+				t.Fatalf("wire=%d > smallBypass=%d", len(tc.wire), b.SmallBypassBytes())
+			}
+			if decl := pkg.DeclaredDecompressedSize(tc.enc, tc.wire, pkg.MaxDecompressedSize); decl <= 0 || decl > b.SmallBypassBytes() {
+				t.Fatalf("declared=%d want in (0, %d]", decl, b.SmallBypassBytes())
+			}
+			var lease *integrations.ReplayBudgetLease
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			out, dErr := h.decompressLiveRequestBody(ctx, nil, b, &lease, tc.enc, tc.wire)
+			if dErr != nil {
+				t.Fatalf("decompressLiveRequestBody(%s) failed at 75%% pressure: %v", tc.name, dErr)
+			}
+			if !bytes.Equal(out, tc.plain) {
+				t.Fatalf("decoded mismatch for %s", tc.name)
+			}
+			if lease != nil {
+				t.Fatalf("small %s unexpectedly created lease (Held=%d), want nil", tc.name, lease.Held())
+			}
+			if got := b.InUseBytes(); got != heldByLarge {
+				t.Fatalf("InUseBytes changed from %d to %d during small %s", heldByLarge, got, tc.name)
+			}
+			if got := b.SoloGrants(); got != 0 {
+				t.Fatalf("SoloGrants = %d, want 0", got)
+			}
+		})
+	}
+
+	// End-to-end HTTP decode check: small 2 KiB gzip calls proceed immediately
+	// beside the large upload holding the budget at 75% pressure.
+	t.Run("http_small_gzip_calls_proceed_immediately_at_75pct", func(t *testing.T) {
+		smallPlain := `{"small":"gzip","pad":"` + strings.Repeat("g", (2<<10)-26) + `"}`
+		smallWire := compressGzip([]byte(smallPlain))
+		rec := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    "small-gzip-at-75pct",
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": models.HTTPClient},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("POST"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://upstream/small-gzip",
+					Header: map[string]string{
+						"Host":             "upstream",
+						"Content-Type":     "application/json",
+						"Content-Encoding": "gzip",
+						"Content-Length":   fmt.Sprintf("%d", len(smallWire)),
+					},
+					Body: smallPlain,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Length": "11"},
+					Body:       `{"ok":true}`,
+				},
+			},
+		}
+		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}}
+
+		client, server := tcpPair(t)
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 2*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- newHTTP().MockOutgoing(ctx, server, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+		}()
+
+		start := time.Now()
+		var req bytes.Buffer
+		fmt.Fprintf(&req, "POST /small-gzip HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(smallWire))
+		req.Write(smallWire)
+		if _, wErr := client.Write(req.Bytes()); wErr != nil {
+			t.Fatalf("write small gzip request: %v", wErr)
+		}
+		resp, rErr := http.ReadResponse(bufio.NewReader(client), nil)
+		if rErr != nil {
+			t.Fatalf("read small gzip response: %v", rErr)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		elapsed := time.Since(start)
+		if resp.StatusCode != 200 || string(body) != `{"ok":true}` {
+			t.Fatalf("small gzip response: status=%d body=%q", resp.StatusCode, string(body))
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("small gzip call took %v beside 75%% pressure upload, want immediate (< 500ms)", elapsed)
+		}
+		if got := b.InUseBytes(); got != heldByLarge {
+			t.Fatalf("InUseBytes = %d, want %d (unchanged)", got, heldByLarge)
+		}
+		if got := b.SoloGrants(); got != 0 {
+			t.Fatalf("SoloGrants = %d, want 0", got)
+		}
+		_ = client.Close()
+		<-done
+	})
+
+	// Contrast: a gzip with tiny wire (<= 64 KiB) whose declared size > 64 KiB
+	// MUST still take a lease and wait at 75% pressure until largeUpload releases.
+	t.Run("small_wire_large_declared_still_takes_lease", func(t *testing.T) {
+		inflatedPlain := bytes.Repeat([]byte("inflate-above-64k-"), 8000) // ~144 KiB
+		inflatedWire := compressGzip(inflatedPlain)
+		if int64(len(inflatedWire)) > b.SmallBypassBytes() {
+			t.Fatalf("expected compressed wire <= 64 KiB, got %d", len(inflatedWire))
+		}
+		var lease *integrations.ReplayBudgetLease
+		wCtx, wCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer wCancel()
+		_, dErr := h.decompressLiveRequestBody(wCtx, nil, b, &lease, "gzip", inflatedWire)
+		if !errors.Is(dErr, context.DeadlineExceeded) {
+			lease.Release()
+			t.Fatalf("wire<=64KiB with declared>64KiB err=%v, want context.DeadlineExceeded at 75%% pressure", dErr)
+		}
+		lease.Release()
+	})
+
+	// Contrast: a two-member gzip stream whose final ISIZE trailer is tiny
+	// (<= 64 KiB) while actual decompressed bytes exceed 64 KiB MUST fall
+	// through the fast path and take a budget lease instead of bypassing it.
+	t.Run("multi_member_gzip_small_trailer_large_actual_still_takes_lease", func(t *testing.T) {
+		member1 := compressGzip(bytes.Repeat([]byte("multi-member-large-"), 8000)) // ~152 KiB
+		member2 := compressGzip([]byte("tiny-tail"))
+		combined := append(append([]byte(nil), member1...), member2...)
+		if int64(len(combined)) > b.SmallBypassBytes() {
+			t.Fatalf("expected combined wire <= 64 KiB, got %d", len(combined))
+		}
+		if decl := pkg.DeclaredDecompressedSize("gzip", combined, pkg.MaxDecompressedSize); decl <= 0 || decl > b.SmallBypassBytes() {
+			t.Fatalf("expected trailing ISIZE <= 64 KiB, got %d", decl)
+		}
+		var lease *integrations.ReplayBudgetLease
+		wCtx, wCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer wCancel()
+		_, dErr := h.decompressLiveRequestBody(wCtx, nil, b, &lease, "gzip", combined)
+		if !errors.Is(dErr, context.DeadlineExceeded) {
+			lease.Release()
+			t.Fatalf("multi-member gzip small trailer err=%v, want context.DeadlineExceeded at 75%% pressure", dErr)
+		}
+		lease.Release()
+	})
+}
+
+func TestTwentyUnfinishedChunked100KiBUploadsDoNotBlockOtherCallersIn512MiBPod(t *testing.T) {
+	const (
+		podLimitBytes = int64(512 << 20)
+		pressureLimit = (podLimitBytes * 75) / 100 // 384 MiB
+		budgetBytes   = int64(64 << 20)            // 512 MiB pod -> 64 MiB in-flight budget
+		numUploads    = 20
+		chunkBytes    = 100 << 10 // 100 KiB (> 64 KiB SmallBypassBytes)
+	)
+	// Realistic 512 MiB pod baseline resident memory (~100 MiB for runtime +
+	// mocks). Previously, 20 unfinished 100 KiB chunked uploads each reserved a
+	// 16 MiB slab (320 MiB total), pushing projected resident memory to 420 MiB
+	// >= 384 MiB and blocking every other caller. With arrived + 1 MiB growth
+	// step, 20 uploads reserve only ~22 MiB total (~122 MiB projected << 384 MiB).
+	b := integrations.NewReplayBudgetWithPressure(budgetBytes, 4<<20, pressureLimit, func() int64 {
+		return 100 << 20
+	})
+
+	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 15*time.Second)
+	defer cancel()
+
+	chunkBody := `{"chunk":"` + strings.Repeat("c", chunkBytes-12) + `"}`
+	type openUpload struct {
+		client net.Conn
+		done   chan error
+	}
+	uploads := make([]openUpload, numUploads)
+	for i := 0; i < numUploads; i++ {
+		path := fmt.Sprintf("/chunked/%d", i)
+		rec := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("chunked-%d", i),
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": models.HTTPClient},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("POST"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://upstream" + path,
+					Header: map[string]string{
+						"Host":         "upstream",
+						"Content-Type": "application/json",
+					},
+					Body: chunkBody,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Length": "11"},
+					Body:       `{"ok":true}`,
+				},
+			},
+		}
+		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}}
+		client, server := tcpPair(t)
+		done := make(chan error, 1)
+		go func(s net.Conn, mdb *mockMemDb) {
+			done <- newHTTP().MockOutgoing(ctx, s, &models.ConditionalDstCfg{Addr: "upstream:80"}, mdb, models.OutgoingOptions{})
+		}(server, db)
+
+		// Send headers + first 100 KiB chunk, intentionally omitting the final
+		// 0\r\n\r\n terminator so all 20 uploads remain unfinished in flight.
+		partial := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", path, len(chunkBody), chunkBody)
+		if _, err := client.Write([]byte(partial)); err != nil {
+			t.Fatalf("upload %d write partial chunk: %v", i, err)
+		}
+		uploads[i] = openUpload{client: client, done: done}
+	}
+
+	// Wait until all 20 unfinished chunked uploads have crossed SmallBypassBytes
+	// and charged their arrived + 1 MiB growth step reservation (~1.06-1.10 MiB each,
+	// depending on TCP segment framing when crossing 64 KiB).
+	minExpected := int64(numUploads) * (b.SmallBypassBytes() + (1 << 20))
+	deadline := time.Now().Add(5 * time.Second)
+	for b.InUseBytes() < minExpected && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	inUse := b.InUseBytes()
+	if inUse < minExpected {
+		t.Fatalf("InUseBytes for 20 unfinished 100 KiB chunked uploads = %d, want >= %d", inUse, minExpected)
+	}
+	// Must NOT have reserved a 16 MiB slab per connection (20 * 16 MiB = 320 MiB).
+	maxExpected := int64(numUploads) * (int64(len(chunkBody)) + 64 + (1 << 20))
+	if inUse > maxExpected {
+		t.Fatalf("InUseBytes for 20 unfinished 100 KiB chunked uploads = %d (%.1f MiB), want <= %d (no 16 MiB slabs)", inUse, float64(inUse)/(1<<20), maxExpected)
+	}
+
+	// While all 20 chunked uploads remain unfinished, another 1 MiB caller must
+	// complete immediately with zero waiting and zero solo grants.
+	otherBody := `{"other":"` + strings.Repeat("o", (1<<20)-12) + `"}`
+	otherRec := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "other-caller-1mib",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": models.HTTPClient},
+			HTTPReq: &models.HTTPReq{
+				Method:     models.Method("POST"),
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				URL:        "http://upstream/other",
+				Header: map[string]string{
+					"Host":           "upstream",
+					"Content-Type":   "application/json",
+					"Content-Length": fmt.Sprintf("%d", len(otherBody)),
+				},
+				Body: otherBody,
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Header:     map[string]string{"Content-Length": "14"},
+				Body:       `{"other":true}`,
+			},
+		},
+	}
+	otherDB := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{otherRec}}
+	otherClient, otherServer := tcpPair(t)
+	otherDone := make(chan error, 1)
+	go func() {
+		otherDone <- newHTTP().MockOutgoing(ctx, otherServer, &models.ConditionalDstCfg{Addr: "upstream:80"}, otherDB, models.OutgoingOptions{})
+	}()
+
+	otherStart := time.Now()
+	otherReq := fmt.Sprintf("POST /other HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(otherBody), otherBody)
+	if _, err := otherClient.Write([]byte(otherReq)); err != nil {
+		t.Fatalf("other caller write: %v", err)
+	}
+	otherResp, err := http.ReadResponse(bufio.NewReader(otherClient), nil)
+	if err != nil {
+		t.Fatalf("other caller read response: %v", err)
+	}
+	otherRespBody, _ := io.ReadAll(otherResp.Body)
+	_ = otherResp.Body.Close()
+	if otherResp.StatusCode != 200 || string(otherRespBody) != `{"other":true}` {
+		t.Fatalf("other caller response: status=%d body=%q", otherResp.StatusCode, string(otherRespBody))
+	}
+	if elapsed := time.Since(otherStart); elapsed > 1*time.Second {
+		t.Fatalf("other caller took %v while 20 unfinished 100 KiB chunked uploads were open, want immediate", elapsed)
+	}
+	if got := b.SoloGrants(); got != 0 {
+		t.Fatalf("SoloGrants = %d, want 0", got)
+	}
+	_ = otherClient.Close()
+	<-otherDone
+
+	// Finish all 20 chunked uploads and verify every response succeeds and
+	// final InUseBytes returns to 0.
+	for i, u := range uploads {
+		if _, err := u.client.Write([]byte("0\r\n\r\n")); err != nil {
+			t.Fatalf("upload %d write terminator: %v", i, err)
+		}
+		resp, rErr := http.ReadResponse(bufio.NewReader(u.client), nil)
+		if rErr != nil {
+			t.Fatalf("upload %d read response: %v", i, rErr)
+		}
+		rb, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || string(rb) != `{"ok":true}` {
+			t.Fatalf("upload %d response: status=%d body=%q", i, resp.StatusCode, string(rb))
+		}
+		_ = u.client.Close()
+		<-u.done
+	}
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestAsyncPollReleasesReplayBudgetLeaseBeforeDecideParks(t *testing.T) {
+	const (
+		bodyBytes   = 128 << 10
+		budgetBytes = 128 << 10
+	)
+	b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+
+	h := newHTTP()
+	eng := async.NewEngine(
+		zap.NewNop(),
+		[]models.AsyncLane{{
+			Name:       "poll-lane",
+			Type:       "httpPoll",
+			ThrottleMs: 600,
+			Match:      map[string]string{"pathRegex": "^/poll$"},
+		}},
+		map[string]async.AsyncParser{"http": h},
+	)
+	eng.Load([]*models.Mock{{
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Async: &models.AsyncMeta{Lane: "poll-lane", Seq: 1, AnchorPos: 0},
+			HTTPReq: &models.HTTPReq{
+				Method:     models.Method("POST"),
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				URL:        "http://upstream/poll",
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode:    200,
+				StatusMessage: "OK",
+				ProtoMajor:    1,
+				ProtoMinor:    1,
+				Header:        map[string]string{"Content-Length": "12"},
+				Body:          `{"polled":1}`,
+			},
+		},
+	}})
+	h.SetAsyncEngine(eng)
+
+	db := &mockMemDb{updateUnFilteredReturn: true}
+	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 5*time.Second)
+	defer cancel()
+
+	client, server := tcpPair(t)
+	done := make(chan error, 1)
+	go func() {
+		done <- h.MockOutgoing(ctx, server, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+	}()
+
+	body := `{"poll":"` + strings.Repeat("p", bodyBytes-11) + `"}`
+	req := fmt.Sprintf("POST /poll HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+	if _, err := client.Write([]byte(req)); err != nil {
+		t.Fatalf("write poll request: %v", err)
+	}
+
+	// Wait briefly for decodeHTTP to read the 128 KiB body and enter
+	// asyncEngine.Decide's 600ms holdThrottle park.
+	time.Sleep(100 * time.Millisecond)
+
+	// While Decide is parked in holdThrottle, the replay-budget lease MUST
+	// already be released so another full-budget caller can acquire immediately.
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("InUseBytes while async poll is parked = %d, want 0", got)
+	}
+	sibCtx, sibCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	sibLease, sibErr := b.Acquire(sibCtx, budgetBytes)
+	sibCancel()
+	if sibErr != nil {
+		t.Fatalf("sibling Acquire blocked while async poll was parked: %v", sibErr)
+	}
+	sibLease.Release()
+
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatalf("read poll response: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || string(respBody) != `{"polled":1}` {
+		t.Fatalf("poll response: status=%d body=%q, want 200 {\"polled\":1}", resp.StatusCode, string(respBody))
+	}
+	_ = client.Close()
+	<-done
 	if got := b.InUseBytes(); got != 0 {
 		t.Fatalf("final InUseBytes = %d, want 0", got)
 	}

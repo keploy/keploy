@@ -213,4 +213,82 @@ func TestDecompressQuietReservingUsesDeclaredSizeHintWithoutDoubling(t *testing.
 			}
 		}
 	})
+
+	t.Run("forged inflated gzip ISIZE caps initial buffer allocation", func(t *testing.T) {
+		var tiny bytes.Buffer
+		tw := gzip.NewWriter(&tiny)
+		if _, err := tw.Write([]byte("hello world")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name     string
+			src      []byte
+			forgedSz uint32
+		}{
+			{"tiny_4gib_isize", tiny.Bytes(), 0xffffffff},
+			{"tiny_64mib_isize", tiny.Bytes(), 64 << 20},
+			{"medium_32kib_wire_100mib_isize", func() []byte {
+				p := makeMediumEntropyJSON(64 << 10)
+				var b bytes.Buffer
+				gw, err := gzip.NewWriterLevel(&b, gzip.BestSpeed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := gw.Write(p); err != nil {
+					t.Fatal(err)
+				}
+				if err := gw.Close(); err != nil {
+					t.Fatal(err)
+				}
+				return b.Bytes()
+			}(), 100 << 20},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				wire := append([]byte(nil), tc.src...)
+				n := len(wire)
+				wire[n-4] = byte(tc.forgedSz)
+				wire[n-3] = byte(tc.forgedSz >> 8)
+				wire[n-2] = byte(tc.forgedSz >> 16)
+				wire[n-1] = byte(tc.forgedSz >> 24)
+
+				decl := DeclaredDecompressedSize("gzip", wire, MaxDecompressedSize)
+				if decl <= 1<<20 {
+					t.Fatalf("DeclaredDecompressedSize = %d, want > 1 MiB for forged ISIZE", decl)
+				}
+				est := EstimatedDecompressReserveBytes("gzip", wire, MaxDecompressedSize)
+				maxExpectedBuf := max(int64(64<<10), wholePages(int64(len(wire))*maxDecompressHintWireRatio+1))
+				if est > maxExpectedBuf+gzipDecoderStateBytes {
+					t.Fatalf("EstimatedDecompressReserveBytes = %d, want <= %d (must not pre-allocate forged ISIZE)",
+						est, maxExpectedBuf+gzipDecoderStateBytes)
+				}
+				if est >= 1<<20 {
+					t.Fatalf("EstimatedDecompressReserveBytes = %d, want < 1 MiB for %d-byte wire", est, len(wire))
+				}
+
+				var cur, peak atomic.Int64
+				_, err := DecompressQuietReserving(zap.NewNop(), "gzip", wire, MaxDecompressedSize, func(delta int64) bool {
+					v := cur.Add(delta)
+					for {
+						p := peak.Load()
+						if v <= p || peak.CompareAndSwap(p, v) {
+							break
+						}
+					}
+					return v <= est
+				})
+				if err == nil {
+					t.Fatal("expected gzip checksum/ISIZE mismatch error for forged trailer")
+				}
+				if got := peak.Load(); got > est {
+					t.Fatalf("peak reserved = %d, want <= capped estimate %d", got, est)
+				}
+				if got := cur.Load(); got != 0 {
+					t.Fatalf("residual reserved after error = %d, want 0", got)
+				}
+			})
+		}
+	})
 }

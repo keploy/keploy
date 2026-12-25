@@ -110,12 +110,11 @@ func readCgroupLimitFile(limitPath string) (int64, bool) {
 // hosts or unreadable procfs).
 //
 // Layering: callers must check higher-precedence process/container limits
-// first (explicit replay memory limit env overrides, any registered external
-// limit provider, GOMEMLIMIT, and container cgroup limits via
-// ReadContainerMemoryLimit). ReadHostMemoryBytes is solely the native-host
-// fallback so uncontainerized agents derive budgets from real physical RAM
-// rather than a synthetic 1 GiB default, while containerized agents remain
-// bound by their cgroup cap.
+// first (any registered external limit provider, GOMEMLIMIT, and container
+// cgroup limits via ReadContainerMemoryLimit). ReadHostMemoryBytes is solely
+// the native-host fallback so uncontainerized agents derive budgets from real
+// physical RAM rather than a synthetic 1 GiB default, while containerized
+// agents remain bound by their cgroup cap.
 func ReadHostMemoryBytes() (int64, bool) {
 	return readHostMemoryBytesFrom("/proc/meminfo")
 }

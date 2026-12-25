@@ -6047,14 +6047,41 @@ func DecompressQuiet(logger *zap.Logger, encoding string, data []byte, limit int
 	return decompressReserving(logger, encoding, data, limit, nil, false)
 }
 
+// maxDecompressHintWireRatio bounds initial output buffer pre-allocation from
+// an untrusted declared size (such as a gzip RFC 1952 ISIZE trailer or zstd
+// frame content size) relative to the compressed wire length, and
+// maxDecompressInitialHintBytes caps the absolute initial pre-allocation.
+// Genuine HTTP payloads within these bounds still decode in a single
+// allocation, while a small payload with a false huge ISIZE cannot force a
+// multi-megabyte upfront slice allocation before the decoder reads a byte.
+const (
+	maxDecompressHintWireRatio    int64 = 8
+	maxDecompressInitialHintBytes int64 = 32 << 20
+)
+
+func initialDecompressSizeHint(encoding string, data []byte, limit int64) int64 {
+	hint := DeclaredDecompressedSize(encoding, data, limit)
+	if hint <= 0 {
+		return 0
+	}
+	maxByWire := maxDecompressInitialHintBytes
+	if n := int64(len(data)); n < maxDecompressInitialHintBytes/maxDecompressHintWireRatio {
+		maxByWire = n * maxDecompressHintWireRatio
+	}
+	if hint > maxByWire {
+		hint = maxByWire
+	}
+	return hint
+}
+
 // DecompressQuietReserving is DecompressQuiet with DecompressReserving's memory
 // reservation hook, accounting for decoder state and output buffer growth while
 // letting callers classify and log decode errors themselves. When the framing
 // header/trailer declares the uncompressed size (gzip ISIZE or zstd frame
-// content size), it pre-sizes the output buffer to avoid repeated doubling and
-// transient 2x peak memory spikes.
+// content size), it pre-sizes the output buffer (bounded against false huge
+// headers) to avoid repeated doubling and transient 2x peak memory spikes.
 func DecompressQuietReserving(logger *zap.Logger, encoding string, data []byte, limit int64, reserve func(n int64) bool) ([]byte, error) {
-	return decompressReservingHint(logger, encoding, data, limit, DeclaredDecompressedSize(encoding, data, limit), reserve, false)
+	return decompressReservingHint(logger, encoding, data, limit, initialDecompressSizeHint(encoding, data, limit), reserve, false)
 }
 
 // EstimatedDecompressReserveBytes returns the exact byte reservation that
@@ -6062,7 +6089,7 @@ func DecompressQuietReserving(logger *zap.Logger, encoding string, data []byte, 
 // whole heap pages plus decoder state) when the format declares its
 // uncompressed size, or 0 when no uncompressed size is declared.
 func EstimatedDecompressReserveBytes(encoding string, data []byte, limit int64) int64 {
-	hint := DeclaredDecompressedSize(encoding, data, limit)
+	hint := initialDecompressSizeHint(encoding, data, limit)
 	if hint <= 0 {
 		return 0
 	}

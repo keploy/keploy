@@ -703,7 +703,7 @@ func TestHTTPReplayBudgetOneCallFeedsAnotherNoDeadlock(t *testing.T) {
 // breaks the cycle cleanly and InUseBytes returns to 0.
 func TestHTTPReplayBudgetMultiWriterTwoChunkedUploads(t *testing.T) {
 	const (
-		budgetBytes = 10 << 20 // 10 MiB -> ChunkedInitReserveBytes = 4 MiB
+		budgetBytes = 10 << 20 // 10 MiB strict in-flight budget
 		uploadBytes = 6 << 20  // 6 MiB each -> 12 MiB combined (> 10 MiB)
 	)
 

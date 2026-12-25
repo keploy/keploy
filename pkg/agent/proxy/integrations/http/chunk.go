@@ -229,9 +229,7 @@ func (h *HTTP) chunkedRequestWithLease(ctx context.Context, finalReq *[]byte, cl
 		if held == 0 {
 			initWant := bodyBytes
 			if !done {
-				if slab := b.ChunkedInitReserveBytes(); slab > initWant {
-					initWant = slab
-				}
+				initWant += chunkedGrowStep
 			}
 			waitCtx, stopWatch := watchClientForBudget(ctx, clientConn, minRemaining)
 			err := lease.AcquireInitial(waitCtx, initWant)

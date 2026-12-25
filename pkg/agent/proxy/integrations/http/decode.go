@@ -58,6 +58,25 @@ func (h *HTTP) decompressLiveRequestBody(
 	if budget == nil {
 		return pkg.DecompressQuiet(h.Logger, enc, raw, pkg.MaxDecompressedSize)
 	}
+	// Fast path: a compressed body whose wire size AND declared uncompressed
+	// size are both at or below SmallBypassBytes (64 KiB) takes no replay
+	// budget lease (zero admission wait or accounting), so small gzip/zstd
+	// calls proceed immediately even beside large uploads at 75% pressure.
+	// Cap the fast-path decode strictly at smallBypass so a multi-member gzip
+	// stream or forged small ISIZE trailer that actually inflates past 64 KiB
+	// falls through to the budgeted decompression path instead of bypassing it.
+	smallBypass := budget.SmallBypassBytes()
+	if (*lease == nil || (*lease).Held() == 0) && int64(len(raw)) <= smallBypass {
+		if declared := pkg.DeclaredDecompressedSize(enc, raw, pkg.MaxDecompressedSize); declared > 0 && declared <= smallBypass {
+			out, err := pkg.DecompressQuiet(h.Logger, enc, raw, smallBypass)
+			if err == nil || !errors.Is(err, pkg.ErrDecompressedTooLarge) {
+				if h.decompressAttempts != nil {
+					h.decompressAttempts.Add(1)
+				}
+				return out, err
+			}
+		}
+	}
 	if *lease == nil {
 		*lease = budget.NewDeferredLease()
 	}
@@ -703,6 +722,12 @@ func (h *HTTP) serveOneRequest(
 					}
 					utils.LogError(h.Logger, e, msg, zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 					return httpTurnResult{err: e}
+				}
+				// Release any replay-budget lease before Decide parks a poll
+				// in holdThrottle so parked polls never pin budget capacity.
+				if lane.IsPoll() {
+					activeLease.Release()
+					activeLease = nil
 				}
 				recorded, handled, streamPresent, derr := h.asyncEngine.Decide(ctx, lane, live)
 				if derr != nil {

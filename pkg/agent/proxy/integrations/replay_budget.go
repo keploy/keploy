@@ -24,9 +24,6 @@ const (
 	// application-mediated dependencies (such as io.MultiWriter across two
 	// concurrent uploads) cannot deadlock.
 	DefaultReplayStallTimeout = 1 * time.Second
-
-	defaultChunkedInitReserveCap int64 = 16 << 20
-	minChunkedInitReserveBytes   int64 = 4 << 20
 )
 
 // ResidentMemoryProbe returns the process's live resident memory footprint in
@@ -122,6 +119,7 @@ type ReplayBudget struct {
 	pressureLimit  int64 // 0 = strict byte budget; math.MaxInt64 = unbounded (no throttling); (0, MaxInt64) = container pressure ceiling
 	residentProbe  residentMemorySampleProbe
 	soloGrants     atomic.Int64
+	admissionWaits atomic.Int64
 
 	mu           sync.Mutex
 	inUse        int64
@@ -214,6 +212,15 @@ func (b *ReplayBudget) SoloGrants() int64 {
 		return 0
 	}
 	return b.soloGrants.Load()
+}
+
+// AdmissionWaits returns the total number of times a caller blocked waiting
+// for replay-budget admission or growth capacity.
+func (b *ReplayBudget) AdmissionWaits() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.admissionWaits.Load()
 }
 
 func (b *ReplayBudget) grantSoloLocked(l *ReplayBudgetLease) {
@@ -342,28 +349,6 @@ func (b *ReplayBudget) SpillThresholdBytes() int64 {
 	return b.spillThreshold
 }
 
-// ChunkedInitReserveBytes returns the initial reservation size used when an
-// unknown-length chunked replay body crosses SmallBypassBytes.
-func (b *ReplayBudget) ChunkedInitReserveBytes() int64 {
-	if b == nil {
-		return 0
-	}
-	want := b.limit / 4
-	if want < minChunkedInitReserveBytes {
-		want = minChunkedInitReserveBytes
-	}
-	if want > defaultChunkedInitReserveCap {
-		want = defaultChunkedInitReserveCap
-	}
-	if want > b.limit {
-		want = b.limit
-	}
-	if want <= 0 {
-		return 1
-	}
-	return want
-}
-
 // InUseBytes returns the bytes currently reserved across all active leases.
 func (b *ReplayBudget) InUseBytes() int64 {
 	if b == nil {
@@ -416,6 +401,7 @@ func (b *ReplayBudget) acquireRaw(ctx context.Context, want int64) error {
 	}
 	w := &budgetWaiter{want: want, ready: make(chan struct{})}
 	b.waiters = append(b.waiters, w)
+	b.admissionWaits.Add(1)
 	waitStart := time.Now()
 	stall := b.effectiveStallTimeoutLocked()
 	b.mu.Unlock()
@@ -866,6 +852,7 @@ func (l *ReplayBudgetLease) GrowOrAcquireSolo(ctx context.Context, delta int64) 
 	}
 	w := &soloWaiter{lease: l, wantGrow: delta, ready: make(chan struct{})}
 	b.soloWaiters = append(b.soloWaiters, w)
+	b.admissionWaits.Add(1)
 	waitStart := time.Now()
 	stall := b.effectiveStallTimeoutLocked()
 	b.mu.Unlock()
