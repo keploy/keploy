@@ -834,3 +834,58 @@ func TestClockDayMoved(t *testing.T) {
 		}
 	}
 }
+
+func TestCrossZoneLondonDSTAndWalkFixAlongs(t *testing.T) {
+	london, err := time.LoadLocation("Europe/London")
+	if err != nil {
+		t.Fatalf("LoadLocation(Europe/London): %v", err)
+	}
+	ist := time.FixedZone("IST", 5*3600+30*60)
+
+	// Summer BST (+01:00) loaded from YAML (fixed offset) -> Winter GMT (+00:00) in Europe/London.
+	mustRFC3339 := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	recBST := mustRFC3339("2026-07-15T14:20:00+01:00")
+	nowGMT := time.Date(2026, 12, 26, 14, 50, 0, 0, london)
+	recBST10 := mustRFC3339("2026-07-15T14:10:00+01:00")
+	nowGMT10 := time.Date(2026, 12, 26, 13, 10, 0, 0, london)
+
+	rows := []struct {
+		name, rec string
+		recAt     time.Time
+		live      string
+		now       time.Time
+		want      bool
+	}{
+		// London BST (+01:00) -> GMT (+00:00) blocker rows.
+		{"london_dst/hour_bucket_now_to_now", "2026-07-15T14", recBST, "2026-12-26T14", nowGMT, true},
+		{"london_dst/hour_bucket_prev_to_prev", "2026-07-15T13", recBST, "2026-12-26T13", nowGMT, true},
+		{"london_dst/hhmm_slot_now_to_now", "14:20", recBST, "14:50", nowGMT, true},
+		{"london_dst/sql_datetime_now_to_now", "2026-07-15 14:10:00", recBST10, "2026-12-26 13:10:00", nowGMT10, true},
+		{"london_dst/sql_datetime_prev_to_prev", "2026-07-15 13:10:00", recBST10, "2026-12-26 12:10:00", nowGMT10, true},
+		{"london_dst/key_hour_now_to_now", "stats:2026-07-15:14", recBST, "stats:2026-12-26:14", nowGMT, true},
+		// Walk 6: JS setHours(0,0,0,0) India -> CI same UTC date.
+		{"walk6/js_start_of_day_india_to_ci_same_date", "2026-12-24T18:30:00Z", time.Date(2026, 12, 25, 10, 0, 0, 0, ist), "2026-12-25T00:00:00Z", time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC), true},
+		{"walk6/js_start_of_day_india_to_ci_wrong_day_rejected", "2026-12-23T18:30:00Z", time.Date(2026, 12, 25, 10, 0, 0, 0, ist), "2026-12-25T00:00:00Z", time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC), false},
+		// Walk 7: Java atStartOfDay().toString() (YYYY-MM-DDT00:00) & 23:59.
+		{"walk7/java_start_of_day_hhmm_utc_to_ist", "2026-12-24T00:00", time.Date(2026, 12, 24, 20, 57, 0, 0, time.UTC), "2026-12-26T00:00", time.Date(2026, 12, 25, 20, 57, 0, 0, time.UTC).In(ist), true},
+		{"walk7/java_end_of_day_2359_utc_to_ist", "2026-12-24T23:59", time.Date(2026, 12, 24, 20, 57, 0, 0, time.UTC), "2026-12-26T23:59", time.Date(2026, 12, 25, 20, 57, 0, 0, time.UTC).In(ist), true},
+		{"walk7/java_start_of_day_wrong_day_rejected", "2026-12-23T00:00", time.Date(2026, 12, 24, 20, 57, 0, 0, time.UTC), "2026-12-26T00:00", time.Date(2026, 12, 25, 20, 57, 0, 0, time.UTC).In(ist), false},
+		// Walk 8: Java truncatedTo(HOURS) (MM=00, SS=00).
+		{"walk8/java_truncated_to_hours_utc", "2026-12-25T14:00:00", time.Date(2026, 12, 25, 14, 20, 0, 0, time.UTC), "2026-12-26T14:00:00", time.Date(2026, 12, 26, 14, 50, 0, 0, time.UTC), true},
+		{"walk8/java_truncated_to_hours_wrong_hour_rejected", "2026-12-25T14:00:00", time.Date(2026, 12, 25, 14, 20, 0, 0, time.UTC), "2026-12-26T13:00:00", time.Date(2026, 12, 26, 14, 50, 0, 0, time.UTC), false},
+		{"walk26/fixed_nightly_0200_far_from_clock_rejected", "2026-12-25 02:00:00", time.Date(2026, 12, 25, 14, 20, 0, 0, time.UTC), "2026-12-26 02:00:00", time.Date(2026, 12, 26, 14, 50, 0, 0, time.UTC), false},
+	}
+	for _, r := range rows {
+		got := SameClockDistanceAcrossZones(r.rec, r.recAt, r.live, r.now)
+		t.Logf("ROW %-52s got %-5v want %-5v same=%v", r.name, got, r.want, got == r.want)
+		if got != r.want {
+			t.Errorf("%s: got %v, want %v", r.name, got, r.want)
+		}
+	}
+}
