@@ -1262,3 +1262,247 @@ func TestOverlapPlan_MultiTenantSameURL_NoCrossTenantSwap_RealMocksYAML(t *testi
 		runPairRealMocksYAML(t, r1, r2, insertSQL)
 	})
 }
+
+// TestOverlapPlan_MultiCallerChainAndVariants_RealMocksYAML verifies through
+// real mocks.yaml that whenever an overlap component carries multiple caller
+// identities (host/:authority, authid login, Cookie, or kept headers) or any
+// masked login, every shape and exact group in that component stays unplanned
+// in recorded order (preventing cross-tenant swaps on 3-tenant chains,
+// repeated reads, time-value reads, UUID+created_at inserts, masked-auth
+// inserts/reads, and X-Merchant-Id UUID headers), while three overlapping
+// requests from ONE caller (even with distinct query/X-Client-Request-Id) stay
+// planned. Also checks binary BodyRaw alongside a query string.
+func TestOverlapPlan_MultiCallerChainAndVariants_RealMocksYAML(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_FORMAT", "")
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+	mkSQL := func(sql string, reqMS, resMS int) *models.Mock {
+		return &models.Mock{Version: models.GetVersion(), Kind: models.MySQL, Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", "lifetime": "perTest"}, ReqTimestampMock: ms(reqMS), ResTimestampMock: ms(resMS),
+			MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: sql}}}}}}
+	}
+
+	type mockSpec struct {
+		logical string
+		sql     string
+		reqMS   int
+		resMS   int
+	}
+	loadAndPlan := func(t *testing.T, tsName string, cases []*models.TestCase, specs []mockSpec) (*exactPlan, map[string]string) {
+		t.Helper()
+		dir := t.TempDir()
+		ctx := context.Background()
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		for _, s := range specs {
+			if err := ys.InsertMock(ctx, mkSQL(s.sql, s.reqMS, s.resMS), tsName); err != nil {
+				t.Fatalf("InsertMock(%s): %v", s.logical, err)
+			}
+		}
+		if err := ys.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		set, err := ys.IndexTestSetMocks(models.WithOverlapRanges(ctx, models.OverlapRangesOf(cases)), tsName, models.BaseTime, time.Now(), nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		loaded := append(append([]*models.Mock(nil), set.Filtered...), set.Unfiltered...)
+		byLogical := make(map[string]string, len(specs))
+		for _, s := range specs {
+			for _, mk := range loaded {
+				if mk.Spec.ReqTimestampMock.UnixNano() == ms(s.reqMS).UnixNano() {
+					byLogical[s.logical] = mk.Name
+				}
+			}
+		}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf(tsName, cases, "no-mappings", nil, set.Filtered, set.Unfiltered)
+		p := newExactPlanWithExcluded(wm, worker, nil, set.Filtered, set.Unfiltered)
+		r.exact = p
+		r.planOverlapCandidates(tsName, cases, nil, true, set.Filtered, set.Unfiltered)
+		return p, byLogical
+	}
+
+	const selectSQL = "SELECT id, total FROM orders ORDER BY id LIMIT 50"
+	const insertSQL = "INSERT INTO orders (total) VALUES (10) RETURNING id"
+
+	// 1 & 2. Three-tenant overlapping chain (A 0-100 @20, B 5-60 @25, C 90-130 @110):
+	// both equal SELECT and equal INSERT ... RETURNING id must keep A -> m1 first.
+	for _, row := range []struct {
+		name string
+		sql  string
+	}{
+		{"three_tenants_chain_select", selectSQL},
+		{"three_tenants_chain_insert_returning", insertSQL},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			a := tmplCase(1, "a.shop.test", http.MethodGet, "/orders", nil, "", recorded(200, nil, "ok", nil))
+			b := tmplCase(2, "b.shop.test", http.MethodGet, "/orders", nil, "", recorded(200, nil, "ok", nil))
+			c := tmplCase(3, "c.shop.test", http.MethodGet, "/orders", nil, "", recorded(200, nil, "ok", nil))
+			a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+			b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+			c.HTTPReq.Timestamp, c.HTTPResp.Timestamp = ms(90), ms(130)
+			p, byL := loadAndPlan(t, "ts-3t-"+row.name, []*models.TestCase{a, b, c}, []mockSpec{
+				{"m1", row.sql, 20, 22},
+				{"m2", row.sql, 25, 27},
+				{"m3", row.sql, 110, 112},
+			})
+			p.noteOverlapBegin(a.Name)
+			gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+			if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+				t.Fatalf("%s: Tenant A offered %v, want [%s %s ...]", row.name, gotA, byL["m1"], byL["m2"])
+			}
+		})
+	}
+
+	// 3. Two tenants running the same SELECT twice each: A [0,100] @3,50 and
+	// B [5,140] @60,130 -> A must be offered [m3, m50, m60] (never [m3, m60, m50]).
+	t.Run("two_tenants_same_select_twice_each", func(t *testing.T) {
+		a := tmplCase(1, "a.shop.test", http.MethodGet, "/orders", nil, "", recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "b.shop.test", http.MethodGet, "/orders", nil, "", recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(140)
+		p, byL := loadAndPlan(t, "ts-2t-twice", []*models.TestCase{a, b}, []mockSpec{
+			{"m3", selectSQL, 3, 4},
+			{"m50", selectSQL, 50, 52},
+			{"m60", selectSQL, 60, 62},
+			{"m130", selectSQL, 130, 132},
+		})
+		p.noteOverlapBegin(a.Name)
+		gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+		if len(gotA) < 3 || gotA[0] != byL["m3"] || gotA[1] != byL["m50"] || gotA[2] != byL["m60"] {
+			t.Fatalf("Tenant A offered %v, want [%s %s %s]", gotA, byL["m3"], byL["m50"], byL["m60"])
+		}
+	})
+
+	// 4. Two tenants inserting with own UUID and created_at (!singleExact):
+	// must stay unplanned in recorded order (A -> m1 first).
+	t.Run("two_tenants_insert_with_uuid_and_created_at", func(t *testing.T) {
+		a := tmplCase(1, "a.shop.test", http.MethodPost, "/orders", nil, `{"v":1}`, recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "b.shop.test", http.MethodPost, "/orders", nil, `{"v":1}`, recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+		p, byL := loadAndPlan(t, "ts-2t-uuid", []*models.TestCase{a, b}, []mockSpec{
+			{"m1", "INSERT INTO orders (req_id, created_at) VALUES ('0b0c1f0e-7a52-4d1e-9c55-2f1f7a1f6e01', '2026-12-25 12:00:01')", 20, 22},
+			{"m2", "INSERT INTO orders (req_id, created_at) VALUES ('0b0c1f0e-7a52-4d1e-9c55-2f1f7a1f6e02', '2026-12-25 12:00:02')", 25, 27},
+		})
+		p.noteOverlapBegin(a.Name)
+		gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+		if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+			t.Fatalf("Tenant A offered %v, want [%s %s]", gotA, byL["m1"], byL["m2"])
+		}
+	})
+
+	// 5a. Masked Authorization with 3 open requests and equal INSERT RETURNING id.
+	t.Run("masked_auth_three_open_equal_insert", func(t *testing.T) {
+		hdr := map[string]string{"Authorization": "Bearer ***REDACTED***"}
+		a := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/orders", hdr, `{"v":1}`, recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/orders", hdr, `{"v":1}`, recorded(200, nil, "ok", nil))
+		c := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/orders", hdr, `{"v":1}`, recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+		c.HTTPReq.Timestamp, c.HTTPResp.Timestamp = ms(90), ms(130)
+		p, byL := loadAndPlan(t, "ts-masked-ins", []*models.TestCase{a, b, c}, []mockSpec{
+			{"m1", insertSQL, 20, 22},
+			{"m2", insertSQL, 25, 27},
+			{"m3", insertSQL, 110, 112},
+		})
+		p.noteOverlapBegin(a.Name)
+		gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+		if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+			t.Fatalf("masked auth A offered %v, want [%s %s ...]", gotA, byL["m1"], byL["m2"])
+		}
+	})
+
+	// 5b. Masked Authorization AND two hosts with time-value SELECT (!singleExact).
+	for _, variant := range []string{"two_hosts_time_read", "masked_auth_time_read"} {
+		t.Run(variant, func(t *testing.T) {
+			var a, b *models.TestCase
+			if variant == "two_hosts_time_read" {
+				a = tmplCase(1, "a.shop.test", http.MethodGet, "/orders", nil, "", recorded(200, nil, "ok", nil))
+				b = tmplCase(2, "b.shop.test", http.MethodGet, "/orders", nil, "", recorded(200, nil, "ok", nil))
+			} else {
+				hdr := map[string]string{"Authorization": "Bearer ***REDACTED***"}
+				a = tmplCase(1, "127.0.0.1:8080", http.MethodGet, "/orders", hdr, "", recorded(200, nil, "ok", nil))
+				b = tmplCase(2, "127.0.0.1:8080", http.MethodGet, "/orders", hdr, "", recorded(200, nil, "ok", nil))
+			}
+			a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+			b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+			p, byL := loadAndPlan(t, "ts-"+variant, []*models.TestCase{a, b}, []mockSpec{
+				{"m1", "SELECT id FROM orders WHERE expires_at > '2026-12-25 12:00:01'", 20, 22},
+				{"m2", "SELECT id FROM orders WHERE expires_at > '2026-12-25 12:00:02'", 25, 27},
+			})
+			p.noteOverlapBegin(a.Name)
+			gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+			if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+				t.Fatalf("%s: A offered %v, want [%s %s]", variant, gotA, byL["m1"], byL["m2"])
+			}
+		})
+	}
+
+	// 6. X-Merchant-Id with two UUIDs keeps both tenants unplanned (no swap).
+	t.Run("x_merchant_id_uuid_two_tenants", func(t *testing.T) {
+		a := tmplCase(1, "127.0.0.1:8080", http.MethodGet, "/orders", map[string]string{"X-Merchant-Id": "550e8400-e29b-41d4-a716-446655440001"}, "", recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "127.0.0.1:8080", http.MethodGet, "/orders", map[string]string{"X-Merchant-Id": "550e8400-e29b-41d4-a716-446655440002"}, "", recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+		p, byL := loadAndPlan(t, "ts-merchant", []*models.TestCase{a, b}, []mockSpec{
+			{"m1", selectSQL, 20, 22},
+			{"m2", selectSQL, 25, 27},
+		})
+		p.noteOverlapBegin(a.Name)
+		gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+		if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+			t.Fatalf("X-Merchant-Id A offered %v, want [%s %s]", gotA, byL["m1"], byL["m2"])
+		}
+	})
+
+	// 7. Positive control (INBOX 18:16 / 18:21): same 3 overlapping windows from
+	// ONE caller (same host + same JWT, distinct X-Client-Request-Id and query)
+	// MUST stay planned (not disabled by compMultiCaller).
+	t.Run("one_user_three_requests_still_planned", func(t *testing.T) {
+		jwtSame := "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEiLCJpYXQiOjEwMH0.sig"
+		a := tmplCase(1, "a.shop.test", http.MethodPost, "/orders?step=1", map[string]string{"Authorization": jwtSame, "X-Client-Request-Id": "550e8400-e29b-41d4-a716-446655440011"}, `{"item":"a"}`, recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "a.shop.test", http.MethodPost, "/orders?step=2", map[string]string{"Authorization": jwtSame, "X-Client-Request-Id": "550e8400-e29b-41d4-a716-446655440012"}, `{"item":"b"}`, recorded(200, nil, "ok", nil))
+		c := tmplCase(3, "a.shop.test", http.MethodPost, "/orders?step=3", map[string]string{"Authorization": jwtSame, "X-Client-Request-Id": "550e8400-e29b-41d4-a716-446655440013"}, `{"item":"c"}`, recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+		c.HTTPReq.Timestamp, c.HTTPResp.Timestamp = ms(90), ms(130)
+		p, _ := loadAndPlan(t, "ts-one-user-3", []*models.TestCase{a, b, c}, []mockSpec{
+			{"m1", insertSQL, 20, 22},
+			{"m2", insertSQL, 25, 27},
+			{"m3", insertSQL, 110, 112},
+		})
+		if p.overlap == nil || len(p.overlap.groups) != 1 || p.overlap.groups[0].unplanned {
+			t.Fatalf("one-user 3-request chain unexpectedly unplanned: %+v", p.overlap)
+		}
+		// m3@110 must be planned to C (window 2), and m1/m2 planned to B/A (all >= 0).
+		for i, who := range p.overlap.exactPlanned {
+			if who < 0 {
+				t.Fatalf("one-user 3-request chain exactPlanned[%d]=%d, want >= 0 (all=%v)", i, who, p.overlap.exactPlanned)
+			}
+		}
+		// POST with Content-Type: application/json and GET without Content-Type
+		// from the same host/caller must share callerKey so mixed endpoints stay planned.
+		getSame := tmplCase(4, "a.shop.test", http.MethodGet, "/health", map[string]string{"Authorization": jwtSame}, "", recorded(200, nil, "ok", nil))
+		postCT := tmplCase(5, "a.shop.test", http.MethodPost, "/orders", map[string]string{"Authorization": jwtSame, "Content-Type": "application/json"}, `{"item":"x"}`, recorded(200, nil, "ok", nil))
+		_, _, ckGet, _ := overlapInboundRouteInfo(getSame)
+		_, _, ckPost, _ := overlapInboundRouteInfo(postCT)
+		if ckGet != ckPost {
+			t.Fatalf("same caller GET vs POST Content-Type split callerKey: %x vs %x", ckGet, ckPost)
+		}
+	})
+
+	// 8. Binary BodyRaw alongside a query string still distinguishes exactRoute.
+	t.Run("binary_body_with_query_distinguishes_exact_route", func(t *testing.T) {
+		a := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/upload?x=1", nil, "", recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/upload?x=1", nil, "", recorded(200, nil, "ok", nil))
+		a.HTTPReq.BodyRaw = models.BinaryBytes{0x89, 0x50, 0x4e, 0x47, 0x01}
+		b.HTTPReq.BodyRaw = models.BinaryBytes{0x89, 0x50, 0x4e, 0x47, 0x02}
+		_, eA := overlapInboundRouteKeys(a)
+		_, eB := overlapInboundRouteKeys(b)
+		if eA == eB {
+			t.Fatalf("binary BodyRaw with query collapsed exactRoute: %q == %q", eA, eB)
+		}
+	})
+}

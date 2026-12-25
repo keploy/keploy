@@ -64,17 +64,19 @@ const (
 //     it widens ONLY to routes sharing the same baseRoute (never falling back
 //     to nil).
 func overlapInboundRouteKeys(tc *models.TestCase) (baseRoute, exactRoute string) {
-	baseRoute, exactRoute, _ = overlapInboundRouteInfo(tc)
+	baseRoute, exactRoute, _, _ = overlapInboundRouteInfo(tc)
 	return baseRoute, exactRoute
 }
 
-// overlapInboundRouteInfo returns baseRoute, exactRoute, and maskedAuth (true
-// when a login/credential/cookie/identity header is present but masked or
-// unreadable, signaling that equal reads in the component must stay unplanned
-// in recorded order).
-func overlapInboundRouteInfo(tc *models.TestCase) (baseRoute, exactRoute string, maskedAuth bool) {
+// overlapInboundRouteInfo returns baseRoute, exactRoute, callerKey (hash of
+// host/:authority, authid login, session cookies, and kept headers without
+// query or body), and maskedAuth (true when a login/credential/cookie/identity
+// header is present but masked or unreadable). Components with multiple
+// distinct callerKeys or any maskedAuth leave all groups unplanned in recorded
+// order so distinct tenants or users never swap answers.
+func overlapInboundRouteInfo(tc *models.TestCase) (baseRoute, exactRoute string, callerKey uint64, maskedAuth bool) {
 	if tc == nil {
-		return "", "", false
+		return "", "", 0, false
 	}
 	if tc.Kind == models.GRPC_EXPORT || (tc.GrpcReq.Headers.PseudoHeaders != nil && tc.GrpcReq.Headers.PseudoHeaders[":path"] != "") {
 		baseRoute = "GRPC " + tc.GrpcReq.Headers.PseudoHeaders[":path"]
@@ -92,22 +94,28 @@ func overlapInboundRouteInfo(tc *models.TestCase) (baseRoute, exactRoute string,
 			}
 		}
 		authority := strings.ToLower(strings.TrimSpace(tc.GrpcReq.Headers.PseudoHeaders[":authority"]))
-		hdrDetail, hdrMasked := writeOverlapInboundHeaders(h, tc.GrpcReq.Headers.OrdinaryHeaders, authority, tc.GrpcReq.Timestamp, tc.Noise)
-		hasDetail = hasDetail || hdrDetail
+		callerH := fnv.New64a()
+		callerDetail, reqDetail, hdrMasked := writeOverlapInboundHeaders(callerH, h, tc.GrpcReq.Headers.OrdinaryHeaders, authority, tc.GrpcReq.Timestamp, tc.Noise)
+		if callerDetail {
+			callerKey = callerH.Sum64()
+			writeOverlapRouteU64(h, 0x20, callerKey)
+			hasDetail = true
+		}
+		hasDetail = hasDetail || reqDetail
 		maskedAuth = hdrMasked
 		if !hasDetail && !maskedAuth {
-			return baseRoute, baseRoute, false
+			return baseRoute, baseRoute, 0, false
 		}
 		exactRoute = baseRoute + "#" + strconv.FormatUint(h.Sum64(), 16)
 		if maskedAuth {
 			exactRoute += "#masked:" + tc.Name
 		}
-		return baseRoute, exactRoute, maskedAuth
+		return baseRoute, exactRoute, callerKey, maskedAuth
 	}
 	method := string(tc.HTTPReq.Method)
 	raw := tc.HTTPReq.URL
 	if method == "" && raw == "" {
-		return "", "", false
+		return "", "", 0, false
 	}
 	path := raw
 	if idx := strings.IndexByte(path, '#'); idx >= 0 {
@@ -142,7 +150,8 @@ func overlapInboundRouteInfo(tc *models.TestCase) (baseRoute, exactRoute string,
 	if rawQuery != "" || tc.HTTPReq.Body != "" {
 		writeOverlapRouteU64(h, 0x10, models.OverlapInboundKeyHash(rawQuery, tc.HTTPReq.Body))
 		hasDetail = true
-	} else if len(tc.HTTPReq.BodyRaw) > 0 {
+	}
+	if len(tc.HTTPReq.BodyRaw) > 0 && tc.HTTPReq.Body == "" {
 		_, _ = h.Write([]byte{0x11})
 		_, _ = h.Write(tc.HTTPReq.BodyRaw)
 		hasDetail = true
@@ -157,17 +166,23 @@ func overlapInboundRouteInfo(tc *models.TestCase) (baseRoute, exactRoute string,
 		writeOverlapRouteU64(h, 0x14, uint64(tc.HTTPReq.BodyRef.Size))
 		hasDetail = true
 	}
-	hdrDetail, hdrMasked := writeOverlapInboundHeaders(h, tc.HTTPReq.Header, urlHost, tc.HTTPReq.Timestamp, tc.Noise)
-	hasDetail = hasDetail || hdrDetail
+	callerH := fnv.New64a()
+	callerDetail, reqDetail, hdrMasked := writeOverlapInboundHeaders(callerH, h, tc.HTTPReq.Header, urlHost, tc.HTTPReq.Timestamp, tc.Noise)
+	if callerDetail {
+		callerKey = callerH.Sum64()
+		writeOverlapRouteU64(h, 0x20, callerKey)
+		hasDetail = true
+	}
+	hasDetail = hasDetail || reqDetail
 	maskedAuth = hdrMasked
 	if !hasDetail && !maskedAuth {
-		return baseRoute, baseRoute, false
+		return baseRoute, baseRoute, 0, false
 	}
 	exactRoute = baseRoute + "#" + strconv.FormatUint(h.Sum64(), 16)
 	if maskedAuth {
 		exactRoute += "#masked:" + tc.Name
 	}
-	return baseRoute, exactRoute, maskedAuth
+	return baseRoute, exactRoute, callerKey, maskedAuth
 }
 
 func writeOverlapRouteU64(h interface{ Write([]byte) (int, error) }, tag byte, v uint64) {
@@ -245,6 +260,13 @@ var overlapPerRequestHeaders = map[string]bool{
 	"pragma":                      true,
 	"if-none-match":               true,
 	"if-modified-since":           true,
+	"origin":                      true,
+	"referer":                     true,
+	"content-encoding":            true,
+	"dnt":                         true,
+	"sec-gpc":                     true,
+	"upgrade-insecure-requests":   true,
+	"priority":                    true,
 	"correlation-id":              true,
 	"trace-id":                    true,
 	"x-parent-id":                 true,
@@ -267,7 +289,10 @@ func isOverlapPerRequestHeader(lk string) bool {
 		strings.HasPrefix(lk, "x-b3-") ||
 		strings.HasPrefix(lk, "x-envoy-") ||
 		strings.HasPrefix(lk, "sec-fetch-") ||
-		strings.HasPrefix(lk, "sec-ch-")
+		strings.HasPrefix(lk, "sec-ch-") ||
+		strings.Contains(lk, "request-id") ||
+		strings.Contains(lk, "trace-id") ||
+		strings.Contains(lk, "correlation-id")
 }
 
 func isOverlapIdentityHeaderName(lk string) bool {
@@ -275,8 +300,10 @@ func isOverlapIdentityHeaderName(lk string) bool {
 		"user", "tenant", "org", "account", "client", "auth", "login",
 		"member", "workspace", "company", "customer", "project", "realm",
 		"namespace", "actor", "principal", "identity", "subject", "owner",
-		"role", "scope", "team", "store", "shop", "api-key", "apikey",
-		"private-token", "subscription-key",
+		"role", "scope", "team", "store", "shop", "merchant", "site",
+		"group", "session", "vendor", "partner", "brand", "branch",
+		"subscriber", "consumer", "caller", "profile",
+		"api-key", "apikey", "private-token", "subscription-key",
 	} {
 		if strings.Contains(lk, kw) {
 			return true
@@ -325,7 +352,7 @@ func overlapHeaderMaskedByNoise(lk string, noise map[string][]string) bool {
 	return false
 }
 
-func writeOverlapInboundHeaders(h interface{ Write([]byte) (int, error) }, headers map[string]string, fallbackHost string, recTime time.Time, noise map[string][]string) (hasDetail bool, maskedAuth bool) {
+func writeOverlapInboundHeaders(callerH, reqH interface{ Write([]byte) (int, error) }, headers map[string]string, fallbackHost string, recTime time.Time, noise map[string][]string) (callerDetail, reqDetail, maskedAuth bool) {
 	host := fallbackHost
 	var xfhHost, hdrHost string
 	type kv struct {
@@ -361,13 +388,13 @@ func writeOverlapInboundHeaders(h interface{ Write([]byte) (int, error) }, heade
 		host = hdrHost
 	}
 	if host != "" {
-		_, _ = h.Write([]byte{0x20})
-		_, _ = h.Write([]byte(host))
-		_, _ = h.Write([]byte{0})
-		hasDetail = true
+		_, _ = callerH.Write([]byte{0x20})
+		_, _ = callerH.Write([]byte(host))
+		_, _ = callerH.Write([]byte{0})
+		callerDetail = true
 	}
 	if len(pairs) == 0 {
-		return hasDetail, false
+		return callerDetail, false, false
 	}
 	sort.Slice(pairs, func(i, j int) bool {
 		if pairs[i].lk != pairs[j].lk {
@@ -387,12 +414,14 @@ func writeOverlapInboundHeaders(h interface{ Write([]byte) (int, error) }, heade
 			if val == "" {
 				continue
 			}
-			_, _ = h.Write([]byte{0x21})
-			_, _ = h.Write([]byte(lk))
-			_, _ = h.Write([]byte{'='})
-			_, _ = h.Write([]byte(strings.ToLower(val)))
-			_, _ = h.Write([]byte{0})
-			hasDetail = true
+			// Content-Type describes the request body format (POST vs GET),
+			// never caller identity: fold into reqH (exactRoute) only.
+			_, _ = reqH.Write([]byte{0x21})
+			_, _ = reqH.Write([]byte(lk))
+			_, _ = reqH.Write([]byte{'='})
+			_, _ = reqH.Write([]byte(strings.ToLower(val)))
+			_, _ = reqH.Write([]byte{0})
+			reqDetail = true
 			continue
 		}
 		if dynamicval.IsCredentialHeader(lk) {
@@ -405,12 +434,12 @@ func writeOverlapInboundHeaders(h interface{ Write([]byte) (int, error) }, heade
 				maskedAuth = true
 				continue
 			}
-			_, _ = h.Write([]byte{0x22})
-			_, _ = h.Write([]byte(lk))
-			_, _ = h.Write([]byte{'='})
-			_, _ = h.Write([]byte(id))
-			_, _ = h.Write([]byte{0})
-			hasDetail = true
+			_, _ = callerH.Write([]byte{0x22})
+			_, _ = callerH.Write([]byte(lk))
+			_, _ = callerH.Write([]byte{'='})
+			_, _ = callerH.Write([]byte(id))
+			_, _ = callerH.Write([]byte{0})
+			callerDetail = true
 			continue
 		}
 		if lk == "cookie" {
@@ -441,13 +470,13 @@ func writeOverlapInboundHeaders(h interface{ Write([]byte) (int, error) }, heade
 			}
 			if len(norm) > 0 {
 				sort.Strings(norm)
-				_, _ = h.Write([]byte{0x23})
+				_, _ = callerH.Write([]byte{0x23})
 				for _, c := range norm {
-					_, _ = h.Write([]byte(c))
-					_, _ = h.Write([]byte{';'})
+					_, _ = callerH.Write([]byte(c))
+					_, _ = callerH.Write([]byte{';'})
 				}
-				_, _ = h.Write([]byte{0})
-				hasDetail = true
+				_, _ = callerH.Write([]byte{0})
+				callerDetail = true
 			}
 			continue
 		}
@@ -460,25 +489,25 @@ func writeOverlapInboundHeaders(h interface{ Write([]byte) (int, error) }, heade
 			if id, kind := authid.Identity(val); kind == authid.KindJWT || kind == authid.KindSigV4 {
 				outVal = id
 			}
-			_, _ = h.Write([]byte{0x24})
-			_, _ = h.Write([]byte(lk))
-			_, _ = h.Write([]byte{'='})
-			_, _ = h.Write([]byte(outVal))
-			_, _ = h.Write([]byte{0})
-			hasDetail = true
+			_, _ = callerH.Write([]byte{0x24})
+			_, _ = callerH.Write([]byte(lk))
+			_, _ = callerH.Write([]byte{'='})
+			_, _ = callerH.Write([]byte(outVal))
+			_, _ = callerH.Write([]byte{0})
+			callerDetail = true
 			continue
 		}
 		if isOverlapAppMadeHeaderValue(val, recTime) {
 			continue
 		}
-		_, _ = h.Write([]byte{0x25})
-		_, _ = h.Write([]byte(lk))
-		_, _ = h.Write([]byte{'='})
-		_, _ = h.Write([]byte(val))
-		_, _ = h.Write([]byte{0})
-		hasDetail = true
+		_, _ = callerH.Write([]byte{0x25})
+		_, _ = callerH.Write([]byte(lk))
+		_, _ = callerH.Write([]byte{'='})
+		_, _ = callerH.Write([]byte(val))
+		_, _ = callerH.Write([]byte{0})
+		callerDetail = true
 	}
-	return hasDetail, maskedAuth
+	return callerDetail, reqDetail, maskedAuth
 }
 
 // extractInboundJSONOpTag extracts GraphQL operationName or JSON-RPC method
@@ -800,11 +829,14 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 		return st
 	}
 
-	// Mark multi-route components (both baseRoute and exactRoute) and masked-auth
-	// components so single-route components keep eligibleRoutes == nil for zero
-	// overhead and masked-auth components leave equal reads unplanned.
+	// Mark multi-route (baseRoute, exactRoute), multi-caller (callerKey), and
+	// masked-auth components. Single-route/single-caller components keep
+	// eligibleRoutes == nil for zero overhead; multi-caller or masked-auth
+	// components leave all groups unplanned in recorded order so distinct
+	// tenants or users never swap answers.
 	compMultiRoute := make([]bool, nC)
 	compMultiExactRoute := make([]bool, nC)
+	compMultiCaller := make([]bool, nC)
 	compHasMaskedAuth := make([]bool, nC)
 	for c := 0; c < nC; c++ {
 		if compSize[c] < 2 {
@@ -813,6 +845,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 		ws, we := int(compWinStart[c]), int(compWinEnd[c])
 		firstRoute := op.wins[ws].route
 		firstExact := op.wins[ws].exactRoute
+		firstCaller := op.wins[ws].callerKey
 		if op.wins[ws].maskedAuth {
 			compHasMaskedAuth[c] = true
 		}
@@ -823,10 +856,13 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			if op.wins[i].exactRoute != firstExact {
 				compMultiExactRoute[c] = true
 			}
+			if op.wins[i].callerKey != firstCaller {
+				compMultiCaller[c] = true
+			}
 			if op.wins[i].maskedAuth {
 				compHasMaskedAuth[c] = true
 			}
-			if compMultiRoute[c] && compMultiExactRoute[c] && compHasMaskedAuth[c] {
+			if compMultiRoute[c] && compMultiExactRoute[c] && compMultiCaller[c] && compHasMaskedAuth[c] {
 				break
 			}
 		}
@@ -910,7 +946,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 		//     where only one endpoint had a sole-covered call), leave the whole
 		//     group unplanned in recorded order so a later endpoint's call is
 		//     never ordered ahead of an earlier test's own call.
-		if g.isRead && g.singleExact && compHasMaskedAuth[g.comp] {
+		if compMultiCaller[g.comp] || compHasMaskedAuth[g.comp] {
 			g.unplanned = true
 			continue
 		}
