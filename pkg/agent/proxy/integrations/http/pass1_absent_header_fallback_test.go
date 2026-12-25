@@ -20,10 +20,13 @@ type stubPass1ToleratorDb struct {
 	perTest        []*models.Mock
 	session        []*models.Mock
 	tolerate       bool
+	disarmExact    bool
 	workerStartup  map[string]bool
 	deletedPerTest map[string]bool
 	used           map[string]bool
 }
+
+func (s *stubPass1ToleratorDb) ExactMatchingArmed() bool { return !s.disarmExact }
 
 func (s *stubPass1ToleratorDb) GetPerTestMocksInWindow() ([]*models.Mock, error) {
 	var out []*models.Mock
@@ -407,8 +410,8 @@ func TestPass1AbsentHeaderFallback_FlagOnStrictlyMatchedCallsByteIdentical(t *te
 		t.Run(tc.name, func(t *testing.T) {
 			pt1, s1 := mkCorpus()
 			pt2, s2 := mkCorpus()
-			off := &stubPass1ToleratorDb{perTest: pt1, session: s1, tolerate: false}
-			on := &stubPass1ToleratorDb{perTest: pt2, session: s2, tolerate: true}
+			off := &stubPass1ToleratorDb{perTest: pt1, session: s1, tolerate: false, disarmExact: true}
+			on := &stubPass1ToleratorDb{perTest: pt2, session: s2, tolerate: true, disarmExact: true}
 			okOff, nOff, hOff := pass1FallbackUnitCall(t, off, tc.method, tc.raw, tc.hdr.Clone(), tc.body, false, true)
 			okOn, nOn, hOn := pass1FallbackUnitCall(t, on, tc.method, tc.raw, tc.hdr.Clone(), tc.body, false, true)
 			if !okOff {

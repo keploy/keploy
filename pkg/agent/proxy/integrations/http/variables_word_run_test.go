@@ -404,7 +404,7 @@ func TestVariables_OneAppIdBesideTwoDifferentCidsIsRefused(t *testing.T) {
 				at(varMock("mock-2", "POST", "http://store/markers", `{"id":"`+recD+`/`+recC+`","kind":"two"}`, 201, `{}`, two("tc", recD, "ta", recC)), 2),
 			}
 			h := newHTTP()
-			db := &varDb{perTest: mocks}
+			db := &varDb{perTest: mocks, disarmExact: c.proven == ""}
 			if ok, _, diag := matchVar(t, h, db, liveReq("POST", "/markers", `{"id":"`+liveP+`/`+liveX+`","kind":"one"}`)); !ok {
 				t.Fatalf("the first marker was not answered: %+v", diag)
 			}
@@ -474,7 +474,7 @@ func TestVariables_AWordBesideAUUIDTheMockSendsWholeIsItsOwnValue(t *testing.T) 
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, c.proven)
 			h := newHTTP()
-			db := &varDb{perTest: []*models.Mock{at(marker("mock-1", "o", "one", recB, c.rec1), 1), at(marker("mock-2", "t", "two", recD, c.rec2), 2)}}
+			db := &varDb{perTest: []*models.Mock{at(marker("mock-1", "o", "one", recB, c.rec1), 1), at(marker("mock-2", "t", "two", recD, c.rec2), 2)}, disarmExact: c.proven == ""}
 			if ok, _, diag := matchVar(t, h, db, liveReq("POST", "/markers", live(liveP, c.live1, "one"))); !ok {
 				t.Fatalf("the first marker was not answered: %+v", diag)
 			}

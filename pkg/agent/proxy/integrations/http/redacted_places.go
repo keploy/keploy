@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
@@ -429,18 +430,24 @@ func redactedPlacesOf(r *models.HTTPReq, noise []string) redactedPlaces {
 // fieldsForm is how a recorded body of content type ct is read for its
 // fields: a form, a multipart form, else JSON.
 func fieldsForm(ct string) bodyForm {
-	switch mediaTypeKey(ct) {
-	case "application/x-www-form-urlencoded":
+	mt := mediaTypeKey(ct)
+	switch {
+	case mt == "application/x-www-form-urlencoded":
 		return bodyFormURLEncoded
-	case "multipart/form-data":
+	case isMultipartMediaType(mt):
 		return bodyMultipart
 	}
 	return bodyJSON
 }
 
-// addField adds the body field name, and its last key (keys).
+// addField adds the body field name, and its last key (keys). Synthetic
+// positional multipart/related names ("part[0]") are stored in fields alone so
+// they never pollute keys["0"].
 func (p redactedPlaces) addField(name string) {
 	p.fields[name] = true
+	if strings.HasPrefix(name, "part[") && strings.HasSuffix(name, "]") {
+		return
+	}
 	p.keys[lastKey(name)] = true
 }
 
@@ -698,10 +705,19 @@ func (p redactedPlaces) redactDiff(d *models.MockFieldDiff, livePath string) {
 // boundary with each field the recording redacted written valueRedacted.
 // It reports false when the body does not read as one.
 func (p redactedPlaces) redactMultipart(body, contentType string) (string, bool) {
-	_, params, err := mime.ParseMediaType(contentType)
+	return p.redactMultipartDepth(body, contentType, 0)
+}
+
+func (p redactedPlaces) redactMultipartDepth(body, contentType string, depth int) (string, bool) {
+	if depth > maxMultipartDepth {
+		return "", false
+	}
+	mt, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		return "", false
 	}
+	formData := strings.EqualFold(mt, "multipart/form-data")
+	nonForm := !formData
 	// A body cut before its close delimiter does not read as one, though
 	// the reader ends it as one that ended (io.EOF) when the cut is inside
 	// a part's header.
@@ -716,6 +732,7 @@ func (p redactedPlaces) redactMultipart(body, contentType string) (string, bool)
 	if err := w.SetBoundary(params["boundary"]); err != nil {
 		return "", false
 	}
+	idx := 0
 	for {
 		part, err := mr.NextPart()
 		if err == io.EOF {
@@ -728,8 +745,25 @@ func (p redactedPlaces) redactMultipart(body, contentType string) (string, bool)
 		if err != nil {
 			return "", false
 		}
-		if p.field(part.FormName()) || isSensitiveHeader(part.FormName()) || p.noisy(string(data)) || looksLikeSecretValue(string(data)) {
+		name := multipartPartName(formData, part, idx)
+		idx++
+		if p.field(name) || isSensitiveHeader(name) || p.noisy(string(data)) || looksLikeSecretValue(string(data)) {
 			data = []byte(valueRedacted)
+		} else if nonForm {
+			partCT := part.Header.Get("Content-Type")
+			partMT := mediaTypeKey(partCT)
+			switch {
+			case partMT == "application/json":
+				data = []byte(redactBody(string(data), "application/json", p))
+			case isMultipartMediaType(partMT):
+				if nested, ok := p.redactMultipartDepth(string(data), partCT, depth+1); ok {
+					data = []byte(nested)
+				} else if utf8.Valid(data) {
+					data = []byte(scrubSecretsInText(string(data)))
+				}
+			case utf8.Valid(data):
+				data = []byte(scrubSecretsInText(string(data)))
+			}
 		}
 		pw, err := w.CreatePart(part.Header)
 		if err != nil {
@@ -743,6 +777,112 @@ func (p redactedPlaces) redactMultipart(body, contentType string) (string, bool)
 		return "", false
 	}
 	return b.String(), true
+}
+
+// redactMultipartBounded streams a large multipart body part by part using
+// multipart.Reader over the full body (so the closing boundary is verified
+// without truncating the input), redacting sensitive part names and values,
+// keeping a bounded prefix of each part, and stopping once limit+64 bytes are
+// rendered. Returns ("", false) when body does not parse as multipart.
+func (p redactedPlaces) redactMultipartBounded(body, contentType string, limit int) (string, bool) {
+	mt, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return "", false
+	}
+	formData := strings.EqualFold(mt, "multipart/form-data")
+	boundary := params["boundary"]
+	if boundary == "" || !strings.Contains(body, "--"+boundary+"--") {
+		return "", false
+	}
+	mr := multipart.NewReader(strings.NewReader(body), boundary)
+	var b bytes.Buffer
+	b.Grow(limit + 128)
+	w := multipart.NewWriter(&b)
+	if err := w.SetBoundary(boundary); err != nil {
+		return "", false
+	}
+	const maxFullScanPartBytes = 4 << 20
+	target := limit + 64
+	reachedEOF := false
+	idx := 0
+	for b.Len() < target {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			reachedEOF = true
+			break
+		}
+		if err != nil {
+			return "", false
+		}
+		name := multipartPartName(formData, part, idx)
+		idx++
+		var outData []byte
+		if p.field(name) || isSensitiveHeader(name) {
+			_, _ = io.Copy(io.Discard, part)
+			outData = []byte(valueRedacted)
+		} else {
+			// Read up to maxFullScanPartBytes+1 so normal parts are checked
+			// whole for secrets/noise while huge binary uploads stay bounded.
+			limited := io.LimitReader(part, maxFullScanPartBytes+1)
+			data, rErr := io.ReadAll(limited)
+			if rErr != nil {
+				return "", false
+			}
+			redacted := p.noisy(string(data)) || looksLikeSecretValue(string(data))
+			if !redacted && len(data) > maxFullScanPartBytes {
+				// Scan remaining bytes of very large parts in overlapping chunks
+				// so a secret crossing a chunk boundary is still caught.
+				const chunkSize = 64 << 10
+				const overlap = 8 << 10
+				tail := data[len(data)-overlap:]
+				buf := make([]byte, overlap+chunkSize)
+				copy(buf, tail)
+				for !redacted {
+					n, cErr := part.Read(buf[overlap:])
+					if n > 0 {
+						window := string(buf[:overlap+n])
+						if p.noisy(window) || looksLikeSecretValue(window) {
+							redacted = true
+							break
+						}
+						copy(buf[:overlap], buf[n:overlap+n])
+					}
+					if cErr == io.EOF {
+						break
+					}
+					if cErr != nil {
+						return "", false
+					}
+				}
+			}
+			if redacted {
+				outData = []byte(valueRedacted)
+			} else {
+				rem := target - b.Len()
+				if rem < 0 {
+					rem = 0
+				}
+				if len(data) > rem {
+					outData = []byte(truncateValue(string(data), rem))
+				} else {
+					outData = data
+				}
+			}
+		}
+		pw, err := w.CreatePart(part.Header)
+		if err != nil {
+			return "", false
+		}
+		if _, err := pw.Write(outData); err != nil {
+			return "", false
+		}
+	}
+	if reachedEOF {
+		if err := w.Close(); err != nil {
+			return "", false
+		}
+	}
+	return b.String(), b.Len() > 0
 }
 
 // summary is a miss's summary, "METHOD path", the path named decoded
@@ -788,7 +928,7 @@ func (p redactedPlaces) redactFields(body, contentType string) (string, bool) {
 		// redactQuery redacts a body that does not parse whole itself.
 		return redactQuery(body, p.values, p.field), true
 	case bodyMultipart:
-		if mediaTypeKey(contentType) != "multipart/form-data" {
+		if !isMultipartMediaType(mediaTypeKey(contentType)) {
 			return "", false
 		}
 		return p.redactMultipart(body, contentType)

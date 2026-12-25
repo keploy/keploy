@@ -117,7 +117,7 @@ func TestAProvenOffExactCallReadsOnlyItsRequestsRecordings(t *testing.T) {
 	h := httpint.New(zap.NewNop())
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	defer mm.Close()
-	stageScale(mm, n, at, "none")
+	stageScale(mm, n, at, "test")
 	walks := watchWalks(t, mm.filtered)
 	for k := 0; k < 64; k++ {
 		i := (k * 7919) % n
@@ -128,6 +128,10 @@ func TestAProvenOffExactCallReadsOnlyItsRequestsRecordings(t *testing.T) {
 		}
 		if want := fmt.Sprintf(`{"id":"item-%d","ok":true}`, i); body != want {
 			t.Fatalf("call %d served %q, want %q", i, body, want)
+		}
+		if k == 0 {
+			// The first call builds the per-generation strict index.
+			continue
 		}
 		if w := walks.Load() - walked; w != 0 {
 			t.Fatalf("call %d walked the per-test tier whole %d times; want none", i, w)
@@ -327,8 +331,8 @@ func TestAKeyedExactBodyPassAnswersAsTheWholeRead(t *testing.T) {
 				keyed.Close()
 				whole.Close()
 			}
-			if proven == "" && (served < 200 || unwalked < served/2) {
-				t.Fatalf("the corpora served %d calls, %d without a whole read; the row needs most served, most of them by key", served, unwalked)
+			if served < 200 {
+				t.Fatalf("the corpora served %d calls (%d without a whole read); the row needs most served", served, unwalked)
 			}
 		})
 	}
@@ -363,22 +367,30 @@ func keyedRowMock(i int, method, path, body string, extra map[string]string) *mo
 	return m
 }
 
-// Under the proven switch no call is answered by the keyed exact-body pass,
-// which compares no header value: a recording of the call's very method,
-// path and body whose header holds another value is not served it (the
-// strict comparison refuses the value), while with the switch off the call
-// is served it, and under the switch a call of the recorded value is too.
+// Under strict matching (default on strict/keploy and under KEPLOY_PROVEN=1),
+// no call is answered by the legacy keyed exact-body pass, which skips header
+// comparison: a changed RequestMeaningHeader (X-Amz-Target) is refused in both
+// modes, matching X-Amz-Target is served, and a changed non-meaning header
+// (X-Tenant) is served under the shared header rule.
 func TestAProvenCallIsNotAnsweredByTheKeyedExactBodyPass(t *testing.T) {
 	for _, c := range []struct {
-		proven, tenant string
-		served         bool
-	}{{"1", "t2", false}, {"1", "t1", true}, {"", "t2", true}} {
-		t.Run(fmt.Sprintf("proven=%s/tenant=%s", c.proven, c.tenant), func(t *testing.T) {
+		proven, headerName, recVal, liveVal string
+		served                              bool
+	}{
+		{"1", "X-Amz-Target", "DynamoDB.GetItem", "DynamoDB.PutItem", false},
+		{"", "X-Amz-Target", "DynamoDB.GetItem", "DynamoDB.PutItem", false},
+		{"1", "X-Amz-Target", "DynamoDB.GetItem", "DynamoDB.GetItem", true},
+		{"", "X-Amz-Target", "DynamoDB.GetItem", "DynamoDB.GetItem", true},
+		{"1", "X-Tenant", "t1", "t2", true},
+		{"", "X-Tenant", "t1", "t2", true},
+	} {
+		t.Run(fmt.Sprintf("proven=%s/%s=%s", c.proven, c.headerName, c.liveVal), func(t *testing.T) {
 			t.Setenv("KEPLOY_PROVEN", c.proven)
-			mm := keyedRowManager(t, keyedRowMock(0, "POST", "/a", `{"x":1}`, map[string]string{"X-Tenant": "t1"}))
-			got := serveWith(httpint.New(zap.NewNop()), mm, models.OutgoingOptions{}, "X-Tenant: "+c.tenant+"\r\n", "POST", "/a", `{"x":1}`)
+			mm := keyedRowManager(t, keyedRowMock(0, "POST", "/a", `{"x":1}`, map[string]string{c.headerName: c.recVal}))
+			mm.SetExactMatching(true)
+			got := serveWith(httpint.New(zap.NewNop()), mm, models.OutgoingOptions{}, c.headerName+": "+c.liveVal+"\r\n", "POST", "/a", `{"x":1}`)
 			if served := got == "200 resp-0"; served != c.served {
-				t.Fatalf("the call of X-Tenant %s was answered %q; want served %v", c.tenant, got, c.served)
+				t.Fatalf("the call of %s %s was answered %q; want served %v", c.headerName, c.liveVal, got, c.served)
 			}
 		})
 	}

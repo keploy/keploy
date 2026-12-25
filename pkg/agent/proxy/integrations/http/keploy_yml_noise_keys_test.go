@@ -52,8 +52,8 @@ func TestKeployYmlNoiseKeysWithCaseAndDotsClearTheirCalls(t *testing.T) {
 	}{
 		{"an id in a path with upper case", "/api/Users/1", `{"q":"a"}`, "/api/Users/3", `{"q":"a"}`, true},
 		{"the same path in lower case", "/api/users/1", `{"q":"a"}`, "/api/users/3", `{"q":"a"}`, false},
-		{"a file under an escaped dot", "/v1.2/files/a.pdf", `{"q":"a"}`, "/v1.2/files/b.pdf", `{"q":"a"}`, true},
-		{"a path the escaped dot does not match", "/v1x2/files/a.pdf", `{"q":"a"}`, "/v1x2/files/b.pdf", `{"q":"a"}`, false},
+		{"a file under an escaped dot", "/v1.2/files/alpha", `{"q":"a"}`, "/v1.2/files/bravo", `{"q":"a"}`, true},
+		{"a path the escaped dot does not match", "/v1x2/files/alpha", `{"q":"a"}`, "/v1x2/files/bravo", `{"q":"a"}`, false},
 		{"a nested field", "/s", `{"meta":{"ts":1},"q":"a"}`, "/s", `{"meta":{"ts":2},"q":"a"}`, true},
 		{"a field in an array of objects", "/s", `{"items":[{"ts":4}],"q":"a"}`, "/s", `{"items":[{"ts":5}],"q":"a"}`, true},
 		{"a field no entry names", "/s", `{"meta":{"ts":1},"q":"a"}`, "/s", `{"meta":{"ts":1},"q":"b"}`, false},

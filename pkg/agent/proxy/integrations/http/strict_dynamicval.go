@@ -1,0 +1,5569 @@
+package http
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"io"
+	"maps"
+	"mime"
+	"mime/multipart"
+	"net"
+	"net/url"
+	"reflect"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/bodydigest"
+	"go.keploy.io/server/v3/pkg/envrewrite"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.keploy.io/server/v3/pkg/variables"
+	"go.uber.org/zap"
+)
+
+const (
+	maxDynamicBodyBytes    = 1 << 20 // 1 MiB cap for XML/multipart/large JSON dynamic diffing
+	maxDynamicTextBytes    = 64 << 10
+	maxDynamicBindings     = 4096
+	maxBipartitePairChecks = 4096
+	maxBipartiteDFSSteps   = 16384
+)
+
+var errClockRuleOnlyDiff = errors.New("clock rule only diff")
+
+type dynamicMatchCandidate struct {
+	mock               *models.Mock
+	fields             []string
+	recVals            []string
+	pairs              []dynamicEchoPair
+	boundHits          int
+	anyLiveBound       bool
+	anyUnclear         bool
+	allUnclearMeasured bool
+	unclearInURL       bool
+	allTimeDiffs       bool
+	unclearField       string
+	unclearReason      string
+}
+
+type dynamicEchoPair struct {
+	recorded string
+	live     string
+	noBind   bool
+}
+
+type dynamicValBindingSlot struct{}
+
+// dynamicValTestBindings remembers bijective (recorded -> live) dynamic value
+// pairs for the currently open test so a follow-up call in the same test carrying
+// the same freshly minted value finds its matching recording and rejects
+// conflicting swaps. Scoped strictly to an exact-serving test stamp and cleared
+// on test change and on WhenRestaged so state never bleeds across tests, sets,
+// or processes in scoped mock replay.
+type liveAnswerEntry struct {
+	rec      *models.Mock
+	answered *models.Mock
+	pairs    []dynamicEchoPair
+}
+
+type dynamicValTestBindings struct {
+	mu             sync.RWMutex
+	testStamp      uint64
+	lastEpoch      uint64
+	lastTest       string
+	lastCursor     integrations.MockCursor
+	hasLastCursor  bool
+	viewStamps     map[any]uint64
+	curStamp       uint64
+	recToLive      map[string]string
+	liveToRec      map[string]string
+	lookalikeMocks map[string]struct{}
+	liveAnswers    map[[32]byte]liveAnswerEntry
+	hooked         bool
+}
+
+const maxLiveAnswerEntriesPerTest = 4096
+
+// canonicalRepeatRequestURI strips per-call AWS SigV4 presigned query signing
+// fields (date, signature, signed headers, expires, session token) and
+// replaces X-Amz-Credential with its stable caller identity (or a fixed masked
+// marker when the credential itself was masked) so presigned URL repeats
+// compare caller identity rather than per-call signature text.
+func canonicalRepeatRequestURI(rawURI string, noise *util.NoiseChecker) string {
+	if rawURI == "" || !strings.Contains(strings.ToLower(rawURI), "x-amz-credential=") {
+		return rawURI
+	}
+	qIdx := strings.IndexByte(rawURI, '?')
+	if qIdx < 0 {
+		return rawURI
+	}
+	base := rawURI[:qIdx]
+	rawQuery := rawURI[qIdx+1:]
+	frag := ""
+	if fIdx := strings.IndexByte(rawQuery, '#'); fIdx >= 0 {
+		frag = rawQuery[fIdx:]
+		rawQuery = rawQuery[:fIdx]
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return rawURI
+	}
+	cred := q.Get(sigv4.AmzCredential)
+	if cred == "" {
+		for k, vs := range q {
+			if strings.EqualFold(k, sigv4.AmzCredential) && len(vs) > 0 {
+				cred = vs[0]
+				break
+			}
+		}
+	}
+	id, kind := authid.IdentityFromQuery(q)
+	maskedCred := cred != "" && (authid.IsMasked(cred) || (noise != nil && (noise.IsNoisy(cred) || noise.IsNoisyWithin(cred))))
+	if kind != authid.KindSigV4 && !maskedCred {
+		return rawURI
+	}
+	if maskedCred {
+		id = "masked"
+	}
+	clean := make(url.Values, len(q))
+	for k, vs := range q {
+		switch strings.ToLower(k) {
+		case "x-amz-credential", "x-amz-date", "x-amz-signature",
+			"x-amz-security-token", "x-amz-signedheaders", "x-amz-expires":
+			continue
+		default:
+			clean[k] = vs
+		}
+	}
+	clean.Set("x-amz-authid", id)
+	return base + "?" + clean.Encode() + frag
+}
+
+func classifyLiveRepeatIdentityHeader(raw string, noise *util.NoiseChecker) (id string, kind authid.Kind, rawTrimmed string) {
+	rawTrimmed = strings.TrimSpace(raw)
+	if rawTrimmed == "" {
+		return "", authid.KindUnknown, ""
+	}
+	id, kind = authid.IdentityRecorded(rawTrimmed, noise)
+	return id, kind, rawTrimmed
+}
+
+type repeatIdentityProfile struct {
+	known       map[string]string
+	unknown     map[string]string
+	unknownSig  string
+	unknownKeys string
+}
+
+func buildRecordedRepeatIdentityProfile(m *models.Mock) repeatIdentityProfile {
+	prof := repeatIdentityProfile{
+		known:   make(map[string]string),
+		unknown: make(map[string]string),
+	}
+	if m == nil || m.Spec.HTTPReq == nil {
+		return prof
+	}
+	var nc *util.NoiseChecker
+	if len(m.Noise) > 0 {
+		nc = util.NewNoiseChecker(m.Noise)
+	}
+	hdr := m.Spec.HTTPReq.Header
+	hasSigV4 := false
+	for hk, v := range hdr {
+		if strings.EqualFold(strings.TrimSpace(hk), "authorization") {
+			tv := strings.TrimSpace(v)
+			if _, kind, _ := classifyLiveRepeatIdentityHeader(tv, nc); kind == authid.KindSigV4 {
+				hasSigV4 = true
+				break
+			}
+			if len(tv) >= 5 && strings.EqualFold(tv[:5], "AWS4-") {
+				hasSigV4 = true
+				break
+			}
+		}
+	}
+	if !hasSigV4 && strings.Contains(strings.ToLower(m.Spec.HTTPReq.URL), "x-amz-credential=") {
+		hasSigV4 = true
+	}
+	for hk, v := range hdr {
+		lk := strings.ToLower(strings.TrimSpace(hk))
+		if !isColdCacheIdentityHeader(lk) {
+			continue
+		}
+		if hasSigV4 && lk == sigv4.SecurityTokenHeader {
+			continue
+		}
+		id, kind, rawTrimmed := classifyLiveRepeatIdentityHeader(v, nc)
+		if kind == authid.KindUnknown {
+			prof.unknown[lk] = rawTrimmed
+		} else {
+			prof.known[lk] = string(kind) + ":" + id
+		}
+	}
+	if len(prof.unknown) > 0 {
+		keys := make([]string, 0, len(prof.unknown))
+		for k := range prof.unknown {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var sigB, keyB strings.Builder
+		for _, k := range keys {
+			keyB.WriteString(k)
+			keyB.WriteByte(0)
+			sigB.WriteString(k)
+			sigB.WriteByte('=')
+			sigB.WriteString(prof.unknown[k])
+			sigB.WriteByte(0)
+		}
+		prof.unknownKeys = keyB.String()
+		prof.unknownSig = sigB.String()
+	}
+	return prof
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+// liveCallRepeatKey hashes every part of the live HTTP request that identifies
+// "the same live call" for repeat tracking: method, destination, canonical URI,
+// request-meaning headers (Range, X-Amz-Target, SOAPAction,
+// X-HTTP-Method-Override, Content-Range, X-Amz-Copy-Source, Content-Type media
+// type), stable caller identity from authid.Identity (never per-call
+// signatures, timestamps, nonces, or session tokens), and body bytes, without
+// retaining full request bodies in memory.
+func liveCallRepeatKey(input *req, live destination) ([32]byte, bool) {
+	var zero [32]byte
+	if input == nil {
+		return zero, false
+	}
+	h := sha256.New()
+	writePart := func(s string) {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{0})
+	}
+	writePart(input.method)
+	writePart(live.host)
+	writePart(live.key)
+	rawURI := ""
+	if input.url != nil {
+		rawURI = input.url.RequestURI()
+	}
+	writePart(canonicalRepeatRequestURI(rawURI, nil))
+	if len(input.header) > 0 {
+		hasSigV4 := false
+		for hk, vs := range input.header {
+			if strings.EqualFold(strings.TrimSpace(hk), "authorization") {
+				if _, kind := authid.Identity(strings.Join(vs, ",")); kind == authid.KindSigV4 {
+					hasSigV4 = true
+					break
+				}
+			}
+		}
+		if !hasSigV4 && strings.Contains(strings.ToLower(rawURI), "x-amz-credential=") {
+			if _, kind := authid.IdentityFromURL(rawURI); kind == authid.KindSigV4 {
+				hasSigV4 = true
+			}
+		}
+		keys := make([]string, 0, len(input.header))
+		normVals := make(map[string]string, len(input.header))
+		for hk, vs := range input.header {
+			lk := strings.ToLower(strings.TrimSpace(hk))
+			if models.IsRequestMeaningHeader(lk) {
+				val := strings.TrimSpace(strings.Join(vs, ","))
+				if lk == "content-type" {
+					val = mediaTypeKey(val)
+				}
+				normVals["m:"+lk] = val
+				keys = append(keys, "m:"+lk)
+			} else if isColdCacheIdentityHeader(lk) {
+				if hasSigV4 && lk == sigv4.SecurityTokenHeader {
+					continue
+				}
+				rawVal := strings.TrimSpace(strings.Join(vs, ","))
+				id, kind := authid.Identity(rawVal)
+				if kind == authid.KindUnknown {
+					// Live requests are never masked; keep distinct unreadable
+					// live tokens apart instead of collapsing them to one key.
+					normVals["l:"+lk] = "raw:" + rawVal
+				} else {
+					normVals["l:"+lk] = string(kind) + ":" + id
+				}
+				keys = append(keys, "l:"+lk)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			writePart(k)
+			writePart(normVals[k])
+		}
+	}
+	_, _ = h.Write([]byte{1})
+	_, _ = h.Write(input.body)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, true
+}
+
+func sameRecordedHTTPRequestShapeForLiveRepeat(a, b *models.Mock) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ra, rb := a.Spec.HTTPReq, b.Spec.HTTPReq
+	if ra == nil || rb == nil || ra.Method != rb.Method {
+		return false
+	}
+	var ncA, ncB *util.NoiseChecker
+	if len(a.Noise) > 0 && strings.Contains(strings.ToLower(ra.URL), "x-amz-credential=") {
+		ncA = util.NewNoiseChecker(a.Noise)
+	}
+	if len(b.Noise) > 0 && strings.Contains(strings.ToLower(rb.URL), "x-amz-credential=") {
+		ncB = util.NewNoiseChecker(b.Noise)
+	}
+	if canonicalRepeatRequestURI(ra.URL, ncA) != canonicalRepeatRequestURI(rb.URL, ncB) {
+		return false
+	}
+	if !sameDestination(recordedDestination(a), recordedDestination(b)) {
+		return false
+	}
+	if !bytes.Equal(recordedBody(ra), recordedBody(rb)) {
+		return false
+	}
+	collectMeaning := func(hdr map[string]string) map[string]string {
+		out := make(map[string]string)
+		for hk, v := range hdr {
+			lk := strings.ToLower(strings.TrimSpace(hk))
+			if models.IsRequestMeaningHeader(lk) {
+				if lk == "content-type" {
+					out[lk] = mediaTypeKey(v)
+				} else {
+					out[lk] = strings.TrimSpace(v)
+				}
+			}
+		}
+		return out
+	}
+	return stringMapsEqual(collectMeaning(ra.Header), collectMeaning(rb.Header))
+}
+
+// selectNextUnusedLiveRepeatMock chooses the next unused own recording matching
+// prevRec in recorded order. When prevRec carries a masked or unreadable login
+// header (authid.KindUnknown), it prefers an unused own recording with the
+// exact same masked text first; only if NO two recordings of this request in
+// the set share the same masked text (indicating per-call changing signatures
+// or tokens under secret masking) does it advance to the next unused recording
+// in recorded order, so a fixed masked token of one user never crosses to
+// another user's recording.
+func selectNextUnusedLiveRepeatMock(prevRec *models.Mock, pool []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb) *models.Mock {
+	if prevRec == nil {
+		return nil
+	}
+	prevProf := buildRecordedRepeatIdentityProfile(prevRec)
+	var firstMaskedShape *models.Mock
+	prevOwned := own == nil || own(prevRec)
+	cs, hasCursor := mockDb.(integrations.MockCursor)
+	for _, m := range pool {
+		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || (integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name)) {
+			continue
+		}
+		if prevOwned {
+			if own != nil && !own(m) {
+				continue
+			}
+		} else {
+			if m.Name == prevRec.Name {
+				continue
+			}
+			if hasCursor && (m.TestModeInfo.Consume == models.ConsumeCursorSaturate || m.TestModeInfo.Consume == models.ConsumeReuse) && cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) > 0 {
+				continue
+			}
+		}
+		if !sameRecordedHTTPRequestShapeForLiveRepeat(prevRec, m) {
+			continue
+		}
+		mp := buildRecordedRepeatIdentityProfile(m)
+		if !stringMapsEqual(prevProf.known, mp.known) {
+			continue
+		}
+		if stringMapsEqual(prevProf.unknown, mp.unknown) {
+			return m
+		}
+		if firstMaskedShape == nil && len(prevProf.unknown) > 0 && prevProf.unknownKeys == mp.unknownKeys {
+			firstMaskedShape = m
+		}
+	}
+	if firstMaskedShape == nil || len(prevProf.unknown) == 0 {
+		return nil
+	}
+	// Check across all recordings of this request in the set (consumed + unused)
+	// whether any two distinct recordings share the same masked text.
+	seenNames := make(map[string]struct{}, 8)
+	seenPtrs := make(map[*models.Mock]struct{}, 8)
+	seenMasked := make(map[string]struct{}, 8)
+	duplicateMasked := false
+	checkMock := func(cand *models.Mock) {
+		if duplicateMasked || cand == nil || cand.Spec.HTTPReq == nil {
+			return
+		}
+		if cand.Name != "" {
+			if _, done := seenNames[cand.Name]; done {
+				return
+			}
+			seenNames[cand.Name] = struct{}{}
+		} else {
+			if _, done := seenPtrs[cand]; done {
+				return
+			}
+			seenPtrs[cand] = struct{}{}
+		}
+		if !sameRecordedHTTPRequestShapeForLiveRepeat(prevRec, cand) {
+			return
+		}
+		cp := buildRecordedRepeatIdentityProfile(cand)
+		if !stringMapsEqual(prevProf.known, cp.known) || prevProf.unknownKeys != cp.unknownKeys {
+			return
+		}
+		if _, dup := seenMasked[cp.unknownSig]; dup {
+			duplicateMasked = true
+			return
+		}
+		seenMasked[cp.unknownSig] = struct{}{}
+	}
+	checkMock(prevRec)
+	for _, m := range pool {
+		if m == nil || hasVariables(m) || (integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name)) {
+			continue
+		}
+		if prevOwned && own != nil && !own(m) {
+			continue
+		}
+		checkMock(m)
+	}
+	if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView {
+		for _, cm := range consumed {
+			if cm == nil || hasVariables(cm) {
+				continue
+			}
+			if prevOwned && own != nil && !own(cm) {
+				continue
+			}
+			checkMock(cm)
+		}
+	}
+	if duplicateMasked {
+		return nil
+	}
+	return firstMaskedShape
+}
+
+type dynamicBindingSnapshot struct {
+	store     *dynamicValTestBindings
+	testStamp uint64
+}
+
+func (s dynamicBindingSnapshot) hasLive(liveVal string) bool {
+	if s.store == nil || s.testStamp == 0 || liveVal == "" {
+		return false
+	}
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+	if s.store.testStamp != s.testStamp || len(s.store.liveToRec) == 0 {
+		return false
+	}
+	_, ok := s.store.liveToRec[liveVal]
+	return ok
+}
+
+func (s dynamicBindingSnapshot) isEmpty() bool {
+	if s.store == nil || s.testStamp == 0 {
+		return true
+	}
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+	return s.store.testStamp != s.testStamp || len(s.store.liveToRec) == 0
+}
+
+func (s dynamicBindingSnapshot) hasAnyBoundLiveToken(input *req) bool {
+	if s.isEmpty() || input == nil {
+		return false
+	}
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+	if s.store.testStamp != s.testStamp || len(s.store.liveToRec) == 0 {
+		return false
+	}
+	if input.url != nil {
+		for _, seg := range strings.Split(input.url.Path, "/") {
+			if seg != "" {
+				if _, ok := s.store.liveToRec[seg]; ok {
+					return true
+				}
+			}
+		}
+		for _, vs := range input.url.Query() {
+			for _, v := range vs {
+				if _, ok := s.store.liveToRec[v]; ok {
+					return true
+				}
+			}
+		}
+	}
+	if len(input.body) > 0 {
+		if doc, ok := input.decodedJSON(); ok {
+			var found bool
+			var walk func(v interface{})
+			walk = func(v interface{}) {
+				if found {
+					return
+				}
+				switch x := v.(type) {
+				case string:
+					if _, ok := s.store.liveToRec[x]; ok {
+						found = true
+					}
+				case map[string]interface{}:
+					for _, val := range x {
+						walk(val)
+					}
+				case []interface{}:
+					for _, elem := range x {
+						walk(elem)
+					}
+				}
+			}
+			walk(doc)
+			if found {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s dynamicBindingSnapshot) lookup(recVal, liveVal string) (bound, conflict bool) {
+	if s.store == nil || s.testStamp == 0 {
+		return false, false
+	}
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+	if s.store.testStamp != s.testStamp || (len(s.store.recToLive) == 0 && len(s.store.liveToRec) == 0) {
+		return false, false
+	}
+	if prevLive, ok := s.store.recToLive[recVal]; ok {
+		if prevLive == liveVal {
+			return true, false
+		}
+		return false, true
+	}
+	if prevRec, ok := s.store.liveToRec[liveVal]; ok && prevRec != recVal {
+		return false, true
+	}
+	return false, false
+}
+
+func sameMockCursor(a, b integrations.MockCursor) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindings, uint64, bool) {
+	if mockDb == nil || !integrations.ExactServing(mockDb) {
+		return nil, 0, false
+	}
+	epoch, hasEpoch := integrations.StagingEpochOf(mockDb)
+	if !hasEpoch || epoch == 0 || !integrations.KeptGeneration(epoch) {
+		return nil, 0, false
+	}
+	sv, hasSV := integrations.SequenceViewOf(mockDb)
+	v, kept := integrations.Keep(mockDb, dynamicValBindingSlot{}, func() any {
+		return &dynamicValTestBindings{}
+	})
+	if !kept {
+		return nil, 0, false
+	}
+	st, ok := v.(*dynamicValTestBindings)
+	if !ok || st == nil {
+		return nil, 0, false
+	}
+	st.mu.Lock()
+	if epoch < st.lastEpoch {
+		st.mu.Unlock()
+		return nil, 0, false
+	}
+	if epoch > st.lastEpoch {
+		st.lastEpoch = epoch
+		st.lastTest = ""
+		st.lastCursor = nil
+		st.hasLastCursor = false
+		st.viewStamps = nil
+	}
+	var stamp uint64
+	if hasSV && sv.Cursor != nil && reflect.TypeOf(sv.Cursor).Comparable() {
+		if existing, ok := st.viewStamps[sv.Cursor]; ok {
+			stamp = existing
+		} else {
+			st.curStamp++
+			stamp = st.curStamp
+			if st.viewStamps == nil {
+				st.viewStamps = make(map[any]uint64, 8)
+			} else if len(st.viewStamps) >= 8 {
+				var oldestKey any
+				var oldestVal uint64
+				for k, v := range st.viewStamps {
+					if oldestKey == nil || v < oldestVal {
+						oldestKey = k
+						oldestVal = v
+					}
+				}
+				if oldestKey != nil {
+					delete(st.viewStamps, oldestKey)
+				}
+			}
+			st.viewStamps[sv.Cursor] = stamp
+			st.lastTest = sv.Test
+			st.lastCursor = sv.Cursor
+			st.hasLastCursor = true
+		}
+	} else {
+		cursorChanged := false
+		if hasSV && sv.Cursor != nil {
+			cursorChanged = !st.hasLastCursor || !sameMockCursor(st.lastCursor, sv.Cursor)
+		}
+		if st.curStamp == 0 || sv.Test != st.lastTest || cursorChanged {
+			st.lastTest = sv.Test
+			st.lastCursor = sv.Cursor
+			st.hasLastCursor = hasSV && sv.Cursor != nil
+			st.curStamp++
+		}
+		stamp = st.curStamp
+	}
+	needHook := !st.hooked
+	if needHook {
+		st.hooked = true
+	}
+	st.mu.Unlock()
+	if needHook {
+		integrations.WhenRestaged(mockDb, dynamicValBindingSlot{}, func() {
+			st.mu.Lock()
+			st.testStamp = 0
+			st.lastEpoch = 0
+			st.lastTest = ""
+			st.lastCursor = nil
+			st.hasLastCursor = false
+			st.viewStamps = nil
+			st.recToLive = nil
+			st.liveToRec = nil
+			st.lookalikeMocks = nil
+			st.liveAnswers = nil
+			st.hooked = false
+			st.mu.Unlock()
+		})
+	}
+	return st, stamp, true
+}
+
+func (b *dynamicValTestBindings) snapshot(testStamp uint64) dynamicBindingSnapshot {
+	if b == nil || testStamp == 0 {
+		return dynamicBindingSnapshot{}
+	}
+	b.mu.RLock()
+	cur := b.testStamp
+	b.mu.RUnlock()
+	if testStamp < cur {
+		return dynamicBindingSnapshot{}
+	}
+	if testStamp > cur {
+		b.mu.Lock()
+		if testStamp < b.testStamp {
+			b.mu.Unlock()
+			return dynamicBindingSnapshot{}
+		}
+		if testStamp > b.testStamp {
+			b.testStamp = testStamp
+			b.recToLive = nil
+			b.liveToRec = nil
+			b.lookalikeMocks = nil
+			b.liveAnswers = nil
+		}
+		b.mu.Unlock()
+	}
+	return dynamicBindingSnapshot{store: b, testStamp: testStamp}
+}
+
+func (b *dynamicValTestBindings) recordLookalikeAnswer(testStamp uint64, mockName string, liveKey [32]byte, hasLiveKey bool, rec, answered *models.Mock, pairs []dynamicEchoPair) {
+	if b == nil || testStamp == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if testStamp < b.testStamp {
+		return
+	}
+	if testStamp > b.testStamp {
+		b.testStamp = testStamp
+		b.recToLive = nil
+		b.liveToRec = nil
+		b.lookalikeMocks = nil
+		b.liveAnswers = nil
+	}
+	if mockName != "" {
+		if b.lookalikeMocks == nil {
+			b.lookalikeMocks = make(map[string]struct{}, 8)
+		}
+		b.lookalikeMocks[mockName] = struct{}{}
+	}
+	if hasLiveKey && answered != nil {
+		if b.liveAnswers == nil {
+			b.liveAnswers = make(map[[32]byte]liveAnswerEntry, 8)
+		}
+		if _, exists := b.liveAnswers[liveKey]; exists || len(b.liveAnswers) < maxLiveAnswerEntriesPerTest {
+			var pairsCopy []dynamicEchoPair
+			if len(pairs) > 0 {
+				pairsCopy = append([]dynamicEchoPair(nil), pairs...)
+			}
+			b.liveAnswers[liveKey] = liveAnswerEntry{
+				rec:      rec,
+				answered: answered.ShallowCopy(),
+				pairs:    pairsCopy,
+			}
+		}
+	}
+}
+
+func (b *dynamicValTestBindings) wasLookalikeClaim(testStamp uint64, mockName string) bool {
+	if b == nil || testStamp == 0 || mockName == "" {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.testStamp != testStamp || len(b.lookalikeMocks) == 0 {
+		return false
+	}
+	_, ok := b.lookalikeMocks[mockName]
+	return ok
+}
+
+func (b *dynamicValTestBindings) lookupLiveAnswer(testStamp uint64, liveKey [32]byte, hasLiveKey bool) (liveAnswerEntry, bool) {
+	if b == nil || testStamp == 0 || !hasLiveKey {
+		return liveAnswerEntry{}, false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.testStamp != testStamp || len(b.liveAnswers) == 0 {
+		return liveAnswerEntry{}, false
+	}
+	e, ok := b.liveAnswers[liveKey]
+	if !ok || e.answered == nil {
+		return liveAnswerEntry{}, false
+	}
+	e.answered = e.answered.ShallowCopy()
+	return e, true
+}
+
+func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPair) {
+	if b == nil || testStamp == 0 || len(pairs) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if testStamp < b.testStamp {
+		return
+	}
+	if testStamp > b.testStamp {
+		b.testStamp = testStamp
+		b.recToLive = nil
+		b.liveToRec = nil
+		b.lookalikeMocks = nil
+		b.liveAnswers = nil
+	}
+	if b.recToLive == nil {
+		b.recToLive = make(map[string]string, len(pairs))
+		b.liveToRec = make(map[string]string, len(pairs))
+	}
+	for _, p := range pairs {
+		if p.noBind || p.recorded == "" || p.live == "" || p.recorded == p.live {
+			continue
+		}
+		if len(b.recToLive) >= maxDynamicBindings {
+			break
+		}
+		if prev, exists := b.recToLive[p.recorded]; exists && prev != p.live {
+			continue
+		}
+		if prev, exists := b.liveToRec[p.live]; exists && prev != p.recorded {
+			continue
+		}
+		b.recToLive[p.recorded] = p.live
+		b.liveToRec[p.live] = p.recorded
+	}
+}
+
+type dynamicValOutcome struct {
+	clockRefused bool
+	judged       map[*models.Mock]struct{}
+}
+
+// strictDynamicValServe handles dynamic app-minted HTTP/1.1 value matching on
+// an in-test strict miss (never on outside-test calls, ahead recordings, or
+// failed variable bindings).
+//
+// Rules enforced:
+//   - Options are built once per call via integrations.DynamicValOptions on the
+//     held store so Now is pinned once; each candidate sets RecordedAt.
+//   - All differing parts (path segments incl. embedded dynamic tokens, query
+//     params incl. signed queries, and JSON/form/XML/multipart/text bodies) must
+//     be excused; any single VerdictDifferent field (e.g. changed amount or
+//     known value from an earlier answer) rejects the candidate.
+//   - App-minted candidates (all diffs VerdictAppMinted) are served in recorded
+//     order (ranked by open test and shared header rules) with one notice per
+//     set.
+//   - Unclear candidates (at least one VerdictUnclear, zero VerdictDifferent,
+//     including undecoded or over-size-limit bodies) are also served in
+//     recorded order with one notice per set naming field and reason.
+//   - Remembered per-test (recorded -> live) pairs let later calls in the same
+//     test win over recorded order and match the same freshly minted value;
+//     matched non-credential, non-timestamp IDs are echoed into a fresh copy of
+//     the served response.
+func (h *HTTP) strictDynamicValServe(
+	ctx context.Context,
+	input *req,
+	live destination,
+	pool []*models.Mock,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	statefulMocks bool,
+	near *nearest,
+	cachedDiffs map[*models.Mock][]strictField,
+) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	return h.strictDynamicValServeMode(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, false, nil)
+}
+
+func (h *HTTP) strictDynamicValServeMode(
+	ctx context.Context,
+	input *req,
+	live destination,
+	pool []*models.Mock,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	statefulMocks bool,
+	near *nearest,
+	cachedDiffs map[*models.Mock][]strictField,
+	appMadeOwnOnly bool,
+	outcome *dynamicValOutcome,
+) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	return h.strictDynamicValServeModeWithMeta(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, appMadeOwnOnly, outcome, nil, "")
+}
+
+func (h *HTTP) strictDynamicValServeModeWithMeta(
+	ctx context.Context,
+	input *req,
+	live destination,
+	pool []*models.Mock,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	statefulMocks bool,
+	near *nearest,
+	cachedDiffs map[*models.Mock][]strictField,
+	appMadeOwnOnly bool,
+	outcome *dynamicValOutcome,
+	metaIx *dynamicPoolBucketIndex,
+	metaPK string,
+) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	if len(pool) == 0 {
+		return nil, nil, false, nil
+	}
+	hasEnvRewrites := envrewrite.Active(ctx)
+	baseOpts := integrations.DynamicValOptions(mockDb, time.Time{})
+	pairsTracker := h.headerPreferencePairsFor(mockDb)
+	if (baseOpts.IndexIncomplete || len(baseOpts.SkippedBodies) > 0) && pairsTracker != nil &&
+		pairsTracker.EmitNoticeOnce("dynamicval_index_incomplete") && h.Logger != nil {
+		h.Logger.Info("HTTP replay notice: dynamic-value origin index incomplete or skipped undecodable bodies (reported once per set)",
+			zap.Bool("indexIncomplete", baseOpts.IndexIncomplete),
+			zap.Strings("skippedBodies", baseOpts.SkippedBodies))
+	}
+
+	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
+	bindings := bindingStore.snapshot(testStamp)
+
+	var livePath, liveRawQuery string
+	var liveQuery url.Values
+	if input.url != nil {
+		livePath = input.url.Path
+		liveRawQuery = input.url.RawQuery
+		liveQuery = input.url.Query()
+	}
+
+	var appCands []dynamicMatchCandidate
+	var unclearCands []dynamicMatchCandidate
+	liveHasBound := bindings.hasAnyBoundLiveToken(input)
+	cs, hasCursor := mockDb.(integrations.MockCursor)
+	cursorStamp := effectiveCursorStamp(mockDb, testStamp)
+	var dynIx *dynamicPoolBucketIndex
+	if metaIx == nil {
+		dynIx = h.dynPoolIx.get(mockDb, pool, n)
+	}
+
+	// evaluateCandidates walks a slice of candidate mocks in recorded order,
+	// optionally jumping past already-served ConsumeCursorSaturate entries via
+	// the forward-only bucket cursor and stopping on the first clean own fit.
+	brokeEarly := false
+	evaluateCandidates := func(cands []*models.Mock, cursorKey string, allowFastBreak bool) error {
+		start := 0
+		if dynIx != nil && cursorKey != "" && cursorStamp != 0 && !appMadeOwnOnly && !liveHasBound {
+			start = dynIx.getCursor(cursorStamp, cursorKey)
+			if start > len(cands) {
+				start = len(cands)
+			}
+			if start > 0 && hasCursor && len(cands) > 0 && cands[0] != nil &&
+				cands[0].TestModeInfo.Consume == models.ConsumeCursorSaturate &&
+				cs.MockCursorIndex(servedKeyFor(cands[0], own == nil || own(cands[0])), 2) == 0 {
+				start = 0
+			}
+		}
+		var seen map[*models.Mock]struct{}
+		skippedAny := false
+		scanRange := func(slice []*models.Mock, offset int, skipServed bool) error {
+			for i, m := range slice {
+				if i&63 == 0 && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
+					continue
+				}
+				if integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name) {
+					continue
+				}
+				isOwn := own == nil || own(m)
+				if appMadeOwnOnly && !isOwn {
+					continue
+				}
+				if cursorKey == "" && i > 0 {
+					if len(slice) > 32 {
+						if seen == nil {
+							seen = make(map[*models.Mock]struct{}, len(slice))
+							for _, prev := range slice[:i] {
+								seen[prev] = struct{}{}
+							}
+						}
+						if _, dup := seen[m]; dup {
+							continue
+						}
+						seen[m] = struct{}{}
+					} else if slices.Contains(slice[:i], m) {
+						continue
+					}
+				}
+				if string(m.Spec.HTTPReq.Method) != input.method {
+					continue
+				}
+				if cursorKey == "" && !hasEnvRewrites && !mayFitDynamicRoute(livePath, liveQuery, m, n) {
+					continue
+				}
+				cursorUnserved := !statefulMocks || m.TestModeInfo.Consume != models.ConsumeCursorSaturate
+				if !cursorUnserved {
+					if hasCursor {
+						cursorUnserved = cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) == 0
+					} else {
+						cursorUnserved = !integrations.ExactServing(mockDb) && m.TestModeInfo.Lifetime == models.LifetimePerTest
+					}
+				}
+				if skipServed && !cursorUnserved {
+					skippedAny = true
+					if offset+i == start && len(appCands) == 0 && len(unclearCands) == 0 {
+						start = offset + i + 1
+						if dynIx != nil && cursorKey != "" && cursorStamp != 0 {
+							dynIx.advanceCursor(cursorStamp, cursorKey, start)
+						}
+					}
+					continue
+				}
+				diffs, hasCached := cachedDiffs[m]
+				if !hasCached {
+					diffs = strictDiff(ctx, input, live, m, n)
+					if cachedDiffs != nil {
+						cachedDiffs[m] = diffs
+					}
+				}
+				if len(diffs) == 0 {
+					continue
+				}
+				// If a recording matched every non-clock field and was rejected solely
+				// for a declared clock-rule violation, refuse the call rather than
+				// letting a different recording bypass the clock check via unclear
+				// matching.
+				onlyClockDiffs := true
+				for _, f := range diffs {
+					if !f.clock {
+						onlyClockDiffs = false
+						break
+					}
+				}
+				if onlyClockDiffs {
+					if outcome != nil {
+						outcome.clockRefused = true
+					}
+					return errClockRuleOnlyDiff
+				}
+				if outcome != nil {
+					if outcome.judged == nil {
+						outcome.judged = make(map[*models.Mock]struct{})
+					}
+					outcome.judged[m] = struct{}{}
+				}
+				opts := baseOpts
+				opts.RecordedAt = recordedTimestampOf(m)
+				strictDynamicJudged.Add(1)
+				cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
+				if !ok {
+					continue
+				}
+				if cand.anyUnclear {
+					if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.allTimeDiffs {
+						continue
+					}
+					// Outside-test / worker-scope recordings shown inside a test
+					// reject Unclear URL-value look-alikes (e.g. mix-2 stealing
+					// mix-1 on DELETE/GET URL paths or queries) while allowing
+					// body/header Unclear diffs (e.g. OAuth client_secret,
+					// heartbeat host+duration_ms) and clock-moved dates.
+					if cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
+						continue
+					}
+					unclearCands = append(unclearCands, cand)
+					if !allowFastBreak || len(pool) <= 16 || cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer" {
+						continue
+					}
+				} else {
+					appCands = append(appCands, cand)
+				}
+				// First-fit early stop in recorded order on large pools (>16)
+				// for sequential own calls at the leading unserved slot on the
+				// exact path when no live bound token, header-ranking difference,
+				// or login-order ambiguity requires scanning further candidates.
+				exactPathOK := cursorKey != ""
+				if !exactPathOK && livePath != "" {
+					if rp, _ := recordedStrictURL(m); rp == livePath {
+						exactPathOK = true
+					}
+				}
+				ownerOK := isOwn
+				if !ownerOK && dynIx != nil && cursorKey != "" && len(dynIx.wildBucket(input.method)) == 0 {
+					ownerOK = dynIx.bucketHasNoOwned(strings.TrimPrefix(cursorKey, "dyn:"), own, baseStoreOf(ctx, mockDb))
+				} else if !ownerOK && metaIx != nil && metaPK != "" && len(metaIx.wildBucket(input.method)) == 0 {
+					ownerOK = metaIx.bucketHasNoOwned(metaPK, own, baseStoreOf(ctx, mockDb))
+				}
+				if allowFastBreak &&
+					exactPathOK &&
+					(len(pool) > 16 || metaIx != nil) &&
+					!hasEnvRewrites &&
+					!liveHasBound &&
+					ownerOK &&
+					cursorUnserved &&
+					offset+i == start &&
+					(m.TestModeInfo.Lifetime == models.LifetimePerTest || integrations.StartupCutoffOf(mockDb).IsZero()) &&
+					sameDestination(live, recordedDestination(m)) {
+					loginCls, maskedUnk, _, _ := classifyLoginDetail(input, m, n)
+					hdrOK := singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n)
+					loginOK := false
+					if hdrOK {
+						loginOK = loginCls == loginSameKnown
+						if !loginOK && loginCls == loginUnknown && maskedUnk {
+							if dynIx != nil && cursorKey != "" && len(dynIx.wildBucket(input.method)) == 0 {
+								pk := strings.TrimPrefix(cursorKey, "dyn:")
+								loginOK = dynIx.bucketHasNoKnownLogins(pk, n)
+							} else if metaIx != nil && metaPK != "" && len(metaIx.wildBucket(input.method)) == 0 {
+								loginOK = metaIx.bucketHasNoKnownLogins(metaPK, n)
+							} else if dynIx == nil && cursorKey == "" {
+								if sm := h.dynPoolIx.shrinkPoolLoginInfo(mockDb, cands, n); sm != nil {
+									loginOK = sm.noKnownLogins
+								}
+							}
+						}
+					} else if loginCls == loginSameKnown && singleFitNoDynamicHeaderRankWorkAllowRenewedLogin(input.header, m, n) {
+						if dynIx != nil && cursorKey != "" && len(dynIx.wildBucket(input.method)) == 0 {
+							pk := strings.TrimPrefix(cursorKey, "dyn:")
+							loginOK = !dynIx.bucketHasExactLoginValue(pk, input.header, n)
+						} else if metaIx != nil && metaPK != "" && len(metaIx.wildBucket(input.method)) == 0 {
+							loginOK = !metaIx.bucketHasExactLoginValue(metaPK, input.header, n)
+						} else if dynIx == nil && cursorKey == "" {
+							if sm := h.dynPoolIx.shrinkPoolLoginInfo(mockDb, cands, n); sm != nil {
+								loginOK = !sm.hasExactLoginValue(input.header, n)
+							}
+						}
+					}
+					if loginOK {
+						if dynIx != nil && cursorKey != "" && cursorStamp != 0 {
+							dynIx.advanceCursor(cursorStamp, cursorKey, start+1)
+						}
+						brokeEarly = true
+						break
+					}
+				}
+			}
+			return nil
+		}
+		if err := scanRange(cands[start:], start, start > 0 || (statefulMocks && hasCursor)); err != nil {
+			return err
+		}
+		if len(appCands) == 0 && len(unclearCands) == 0 && (start > 0 || skippedAny) {
+			// Fallback pass over previously skipped/served entries (handles
+			// saturation, other-login, or other-host candidates cleanly).
+			if err := scanRange(cands, 0, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if dynIx != nil && !hasEnvRewrites && input.url != nil {
+		pk, exactBucket := dynIx.exactPathBucket(input.method, livePath, n)
+		if len(exactBucket) > 0 {
+			if err := evaluateCandidates(exactBucket, "dyn:"+pk, true); err != nil {
+				if errors.Is(err, errClockRuleOnlyDiff) {
+					return nil, nil, false, nil
+				}
+				return nil, nil, false, err
+			}
+		}
+		if len(appCands) == 0 && !brokeEarly {
+			segBucket := dynIx.segCountBucket(input.method, livePath)
+			if len(segBucket) > 0 {
+				if len(exactBucket) > 0 {
+					liveMasked := strings.TrimPrefix(maskURLNoise(livePath, n.url), "/")
+					var diffPath []*models.Mock
+					for _, m := range segBucket {
+						if m == nil || m.Spec.HTTPReq == nil {
+							continue
+						}
+						rp, _ := recordedStrictURL(m)
+						if strings.TrimPrefix(maskURLNoise(rp, n.url), "/") == liveMasked {
+							continue
+						}
+						diffPath = append(diffPath, m)
+					}
+					segBucket = diffPath
+				}
+				if len(segBucket) > 0 {
+					if err := evaluateCandidates(segBucket, "", len(pool) > 16); err != nil {
+						if errors.Is(err, errClockRuleOnlyDiff) {
+							return nil, nil, false, nil
+						}
+						return nil, nil, false, err
+					}
+				}
+			}
+		}
+		if len(appCands) == 0 && !brokeEarly {
+			wildBucket := dynIx.wildBucket(input.method)
+			if len(wildBucket) > 0 {
+				if err := evaluateCandidates(wildBucket, "", len(pool) > 16); err != nil {
+					if errors.Is(err, errClockRuleOnlyDiff) {
+						return nil, nil, false, nil
+					}
+					return nil, nil, false, err
+				}
+			}
+		}
+	} else {
+		if err := evaluateCandidates(pool, "", !hasEnvRewrites); err != nil {
+			if errors.Is(err, errClockRuleOnlyDiff) {
+				return nil, nil, false, nil
+			}
+			return nil, nil, false, err
+		}
+	}
+
+	// Prefer app-minted matches over unclear matches; within each class,
+	// prefer open test's own recordings before shared/session recordings,
+	// and exact-path recordings ahead of differing-path candidates.
+	chooseOwn := func(cands []dynamicMatchCandidate) []dynamicMatchCandidate {
+		if len(cands) <= 1 {
+			return cands
+		}
+		if own != nil {
+			var owned []dynamicMatchCandidate
+			for _, c := range cands {
+				if own(c.mock) {
+					owned = append(owned, c)
+				}
+			}
+			if len(owned) > 0 {
+				cands = owned
+			}
+		}
+		if len(cands) > 1 && livePath != "" {
+			var samePath []dynamicMatchCandidate
+			for _, c := range cands {
+				if c.mock != nil && c.mock.Spec.HTTPReq != nil {
+					if rp, _ := recordedStrictURL(c.mock); rp == livePath {
+						samePath = append(samePath, c)
+					}
+				}
+			}
+			if len(samePath) > 0 {
+				cands = samePath
+			}
+		}
+		return cands
+	}
+
+	var chosen []dynamicMatchCandidate
+	isUnclear := false
+	if len(appCands) > 0 {
+		chosen = chooseOwn(appCands)
+	} else if len(unclearCands) > 0 {
+		// Look-alike rule: several unused recordings that differ only at
+		// app-made or unclear places are served in recorded order with one
+		// notice per set (never refused as ambiguous).
+		chosen = chooseOwn(unclearCands)
+		isUnclear = true
+	} else {
+		return nil, nil, false, nil
+	}
+
+	// Known recorded value rule (reads and writes):
+	//  - For GET/HEAD: when an exact literal recording exists elsewhere in the
+	//    set, never answer via another recording's look-alike match UNLESS the
+	//    open test has an unused own recording differing solely in date/time
+	//    values that moved with the clock (e.g. yesterday moved 1 day later to
+	//    equal another test's recorded today).
+	//  - For writes: app-made-by-type differences (UUID, timestamp, measured)
+	//    may still take the next unused own recording; Unclear look-alike
+	//    matches must never answer a known recorded write with another recording.
+	isRead := input.method == "GET" || input.method == "HEAD"
+	allOwnMovedTime := len(chosen) > 0
+	for _, c := range chosen {
+		if !c.allTimeDiffs || (own != nil && !own(c.mock)) {
+			allOwnMovedTime = false
+			break
+		}
+	}
+	if isRead {
+		if !allOwnMovedTime && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
+			return nil, nil, false, nil
+		}
+	} else if isUnclear {
+		allMeasured := len(chosen) > 0
+		for _, c := range chosen {
+			if !c.allUnclearMeasured {
+				allMeasured = false
+				break
+			}
+		}
+		if !allMeasured && !allOwnMovedTime && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
+			return nil, nil, false, nil
+		}
+	}
+
+	// A pair already remembered in this test (recorded -> live) wins over
+	// recorded order so follow-up calls reuse their bound recording.
+	maxBound := 0
+	for _, c := range chosen {
+		if c.boundHits > maxBound {
+			maxBound = c.boundHits
+		}
+	}
+	if maxBound > 0 {
+		var boundChosen []dynamicMatchCandidate
+		for _, c := range chosen {
+			if c.boundHits == maxBound {
+				boundChosen = append(boundChosen, c)
+			}
+		}
+		if len(boundChosen) > 0 {
+			chosen = boundChosen
+		}
+	}
+
+	candByMock := make(map[*models.Mock]dynamicMatchCandidate, len(chosen))
+	fits := make([]*models.Mock, 0, len(chosen))
+	for _, c := range chosen {
+		candByMock[c.mock] = c
+		fits = append(fits, c.mock)
+	}
+
+	fits, _ = preferFewerRedactedURLFits(input, fits, n.url)
+	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
+	if len(fits) == 0 {
+		return nil, nil, false, nil
+	}
+
+	fits, rollbackHeader, emitHeaderNotice := h.rankFitsWithLoginPolicy(input, live, fits, own, mockDb, n)
+	if len(fits) == 0 {
+		if rollbackHeader != nil {
+			rollbackHeader()
+		}
+		return nil, nil, false, nil
+	}
+
+	// For stateful ConsumeCursorSaturate sequences, partition by winning
+	// (destination, login-header) group just like strictServeFits so two
+	// users sharing a path/body never steal each other's cursors.
+	var (
+		picked *models.Mock
+		commit func()
+	)
+	if statefulMocks && len(fits) > 1 && fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
+		chosenRef := fits[0]
+		chosenDest := recordedDestination(chosenRef)
+		sameGroup := make([]*models.Mock, 0, len(fits))
+		for _, m := range fits {
+			if sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) {
+				sameGroup = append(sameGroup, m)
+			}
+		}
+		if len(sameGroup) > 0 {
+			fits = sameGroup
+		}
+	}
+
+	member := func(m *models.Mock) bool {
+		if _, ok := candByMock[m]; ok {
+			return true
+		}
+		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || string(m.Spec.HTTPReq.Method) != input.method {
+			return false
+		}
+		if !hasEnvRewrites && !mayFitDynamicRoute(livePath, liveQuery, m, n) {
+			return false
+		}
+		diffs := strictDiff(ctx, input, live, m, n)
+		if len(diffs) == 0 {
+			return false
+		}
+		opts := baseOpts
+		opts.RecordedAt = recordedTimestampOf(m)
+		c, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
+		return ok && c.anyUnclear == isUnclear
+	}
+
+	picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
+	if answered != nil {
+		if rollbackHeader != nil {
+			rollbackHeader()
+		}
+		return nil, answered, false, nil
+	}
+
+	claimCtx := ctx
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
+		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+	}
+	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)
+	if err != nil {
+		if rollbackHeader != nil {
+			rollbackHeader()
+		}
+		return nil, nil, false, err
+	}
+	if !claimed {
+		if rollbackHeader != nil {
+			rollbackHeader()
+		}
+		return nil, nil, true, nil
+	}
+	if n.absent != nil {
+		if absentOK := n.absent.AbsentOK(picked); absentOK != nil {
+			if keys := excusedAbsentHeadersForStrict(picked, input.header, n.header, n.headerPats, absentOK); len(keys) > 0 {
+				n.absent.RecordServedAbsentExcused(picked, keys)
+			}
+		}
+	}
+	if n.absentNames != nil {
+		if exc := excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(picked), n.absentNameOK(), n.effectiveAbsentBucket(ctx)); len(exc) > 0 {
+			n.absentNames.RecordExcusedAbsentHeaderNames(picked, exc)
+		}
+	}
+	if commit != nil {
+		commit()
+	}
+	if emitHeaderNotice != nil {
+		emitHeaderNotice(served)
+	}
+
+	cand := candByMock[picked]
+	if bindingStore != nil && len(cand.pairs) > 0 {
+		bindingStore.record(testStamp, cand.pairs)
+	}
+	echoed := 0
+	if len(cand.pairs) > 0 {
+		served, echoed = applyDynamicEchoes(h.Logger, served, cand.pairs)
+	}
+	if served != nil {
+		lk, hasLK := liveCallRepeatKey(input, live)
+		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, lk, hasLK, picked, served, cand.pairs)
+	}
+
+	if h.Logger != nil && pairsTracker != nil {
+		route := noticeRouteKey(input, served)
+		if isUnclear {
+			if pairsTracker.EmitNoticeOnce("dynamicval_unclear:" + route) {
+				h.Logger.Info("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)",
+					zap.String("route", route),
+					zap.String("mock", served.Name),
+					zap.String("field", cand.unclearField),
+					zap.String("reason", cand.unclearReason),
+					zap.Strings("fields", cand.fields))
+			}
+		} else if pairsTracker.EmitNoticeOnce("dynamicval_app_minted:" + route) {
+			h.Logger.Info("HTTP replay notice: served recording matching app-minted dynamic request values (reported once per set; values omitted)",
+				zap.String("route", route),
+				zap.String("mock", served.Name),
+				zap.Strings("fields", cand.fields),
+				zap.Int("echoedValues", echoed))
+		}
+		if emitHeaderNotice == nil {
+			if cls, recLbl, liveLbl := classifyLoginForMock(input, served, n); cls == loginOtherKnown {
+				emitCrossLoginNoticeOnce(h.Logger, pairsTracker, input, served, recLbl, liveLbl)
+			}
+		}
+	}
+	return served, nil, false, nil
+}
+
+// strictDynamicRepeatRead answers a repeated READ (GET/HEAD) in default strict
+// mode whose request carries app-made dynamic values (e.g. GET /v1/jobs/<uuid>)
+// by returning a response-echoed copy of the open test's own last matching
+// consumed recording (never writes, never message deliveries, never another
+// test's recordings, never when the call's view moved).
+func (h *HTTP) strictDynamicRepeatRead(
+	ctx context.Context,
+	input *req,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+) *models.Mock {
+	if input == nil || mockDb == nil || ctx.Err() != nil {
+		return nil
+	}
+	consumed, oneView := integrations.ConsumedInCallView(mockDb)
+	if !oneView {
+		return nil
+	}
+	answered := FilterHTTPMocks(consumed)
+	if len(answered) == 0 {
+		return nil
+	}
+	live := liveDestination(ctx, input)
+	livePairs := integrations.HeaderPreferencePairsFor(mockDb)
+	hasEnvRewrites := envrewrite.Active(ctx)
+	baseOpts := integrations.DynamicValOptions(mockDb, time.Time{})
+	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
+	bindings := bindingStore.snapshot(testStamp)
+
+	var livePath, liveRawQuery string
+	var liveQuery url.Values
+	if input.url != nil {
+		livePath = input.url.Path
+		liveRawQuery = input.url.RawQuery
+		liveQuery = input.url.Query()
+	}
+
+	var appCands, unclearCands []dynamicMatchCandidate
+	for _, m := range answered {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil ||
+			hasVariables(m) || models.IsMessageDelivery(m) ||
+			(integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name)) {
+			continue
+		}
+		if string(m.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		if livePairs != nil && isLoginHeaderTakenByOther(input, live, m, livePairs, n) {
+			continue
+		}
+		if !hasEnvRewrites && !mayFitDynamicRoute(livePath, liveQuery, m, n) {
+			continue
+		}
+		diffs := strictDiff(ctx, input, live, m, n)
+		if len(diffs) == 0 {
+			continue
+		}
+		// If a recording matched every non-clock field and was rejected solely
+		// for a declared clock-rule violation, refuse the call rather than
+		// letting a different recording bypass the clock check via unclear
+		// matching.
+		onlyClockDiffs := true
+		for _, f := range diffs {
+			if !f.clock {
+				onlyClockDiffs = false
+				break
+			}
+		}
+		if onlyClockDiffs {
+			return nil
+		}
+		opts := baseOpts
+		opts.RecordedAt = recordedTimestampOf(m)
+		cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
+		if !ok {
+			continue
+		}
+		if cand.anyUnclear {
+			if cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
+				continue
+			}
+			unclearCands = append(unclearCands, cand)
+		} else {
+			appCands = append(appCands, cand)
+		}
+	}
+
+	chosen := appCands
+	if len(chosen) == 0 {
+		chosen = unclearCands
+	}
+	if len(chosen) == 0 {
+		return nil
+	}
+	allMovedTime := len(chosen) > 0
+	for _, c := range chosen {
+		if !c.allTimeDiffs {
+			allMovedTime = false
+			break
+		}
+	}
+	if !allMovedTime && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
+		return nil
+	}
+	maxBound := 0
+	for _, c := range chosen {
+		if c.boundHits > maxBound {
+			maxBound = c.boundHits
+		}
+	}
+	if maxBound > 0 {
+		var boundChosen []dynamicMatchCandidate
+		for _, c := range chosen {
+			if c.boundHits == maxBound {
+				boundChosen = append(boundChosen, c)
+			}
+		}
+		if len(boundChosen) > 0 {
+			chosen = boundChosen
+		}
+	}
+	for _, requireSameHost := range []bool{true, false} {
+		for i := len(chosen) - 1; i >= 0; i-- {
+			c := chosen[i]
+			sameHost := sameDestination(live, recordedDestination(c.mock))
+			if requireSameHost != sameHost {
+				continue
+			}
+			if !c.mock.StatesLifetime() && !sameHost {
+				continue
+			}
+			served := c.mock
+			echoed := 0
+			if len(c.pairs) > 0 {
+				served, echoed = applyDynamicEchoes(h.Logger, c.mock, c.pairs)
+			}
+			if h.Logger != nil && livePairs != nil {
+				route := noticeRouteKey(input, served)
+				if c.anyUnclear {
+					if livePairs.EmitNoticeOnce("dynamicval_unclear:" + route) {
+						h.Logger.Info("HTTP replay notice: served recording on unclear dynamic request value (reported once per route; values omitted)",
+							zap.String("route", route),
+							zap.String("mock", served.Name),
+							zap.String("field", c.unclearField),
+							zap.String("reason", c.unclearReason),
+							zap.Strings("fields", c.fields))
+					}
+				} else if livePairs.EmitNoticeOnce("dynamicval_app_minted:" + route) {
+					h.Logger.Info("HTTP replay notice: served recording matching app-minted dynamic request values (reported once per route; values omitted)",
+						zap.String("route", route),
+						zap.String("mock", served.Name),
+						zap.Strings("fields", c.fields),
+						zap.Int("echoedValues", echoed))
+				}
+			}
+			return served
+		}
+	}
+	return nil
+}
+
+// mayFitDynamicRoute rejects off-route recordings in O(1) before invoking
+// strictDiff by checking path segment count, static word/integer route
+// segments, and query parameter key sets.
+func mayFitDynamicRoute(livePath string, liveQuery url.Values, m *models.Mock, n strictNoise) bool {
+	if learnsURL(m) || len(n.url) > 0 || (len(m.Noise) > 0 && hasURLRedaction()) {
+		return true
+	}
+	recPath, recQuery := recordedStrictURL(m)
+	if recPath != livePath {
+		if strings.Count(recPath, "/") != strings.Count(livePath, "/") {
+			return false
+		}
+		maxStaticDiffs := 0
+		if mockMayHaveMaskedURL(m) {
+			maxStaticDiffs = 1
+		}
+		staticDiffs := 0
+		recSegs := strings.Split(recPath, "/")
+		liveSegs := strings.Split(livePath, "/")
+		for i := 0; i < len(recSegs); i++ {
+			if runLen, _, _, ok := matchDatedFolderRun(recSegs, liveSegs, i); ok {
+				i += runLen - 1
+				continue
+			}
+			rs, ls := recSegs[i], liveSegs[i]
+			if rs == ls {
+				continue
+			}
+			if rs == "" || ls == "" {
+				return false
+			}
+			if isStaticRouteSegment(rs) && isStaticRouteSegment(ls) {
+				staticDiffs++
+				if staticDiffs > maxStaticDiffs {
+					return false
+				}
+			}
+		}
+	}
+	if len(recQuery) == 0 && len(liveQuery) == 0 {
+		return true
+	}
+	for k := range recQuery {
+		if isKeployQueryKey(k) {
+			continue
+		}
+		if _, ok := liveQuery[k]; !ok {
+			return false
+		}
+	}
+	for k := range liveQuery {
+		if isKeployQueryKey(k) {
+			continue
+		}
+		if _, ok := recQuery[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func recordedTimestampOf(m *models.Mock) time.Time {
+	if m == nil {
+		return time.Time{}
+	}
+	if !m.Spec.ReqTimestampMock.IsZero() {
+		return m.Spec.ReqTimestampMock
+	}
+	if m.Spec.HTTPReq != nil {
+		return m.Spec.HTTPReq.Timestamp
+	}
+	return time.Time{}
+}
+
+func isStaticRouteSegment(s string) bool {
+	if len(s) < 20 && isSingleCaseASCIIWord(s) {
+		if len(s) >= 8 && isAllHexASCII(s) {
+			return false
+		}
+		return true
+	}
+	return isShortPlainNumber(s) && !isCompactDateOrMinute(s)
+}
+
+func isAllHexASCII(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func isCompactDateOrMinute(s string) bool {
+	if !isAllDigits(s) {
+		return false
+	}
+	switch len(s) {
+	case 4:
+		v, err := strconv.Atoi(s)
+		return err == nil && v >= 2000 && v <= 2100
+	case 6:
+		t, err := time.Parse("200601", s)
+		return err == nil && t.Year() >= 2000 && t.Year() <= 2100
+	case 8:
+		if _, err := time.Parse("20060102", s); err == nil {
+			return true
+		}
+		v, err := strconv.Atoi(s)
+		return err == nil && v >= 25000000 && v <= 40000000
+	default:
+		return false
+	}
+}
+
+// isSingleCaseASCIIWord reports whether s is a non-empty pure single-case
+// ASCII word ([a-z]+ or [A-Z]+ with no digits, underscores, hyphens, or mixed
+// case), which is a strict subset of dynamicval's own plain-word refusal.
+func isSingleCaseASCIIWord(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	allLower, allUpper := true, true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			allUpper = false
+		} else if c >= 'A' && c <= 'Z' {
+			allLower = false
+		} else {
+			return false
+		}
+	}
+	return allLower || allUpper
+}
+
+// isLabelWord reports whether s is a non-empty ASCII label/key name
+// ([a-zA-Z_-]+ with at least one letter), used ONLY when stripping matching
+// affix labels (e.g. "app_events_", "_orders") or splitting "key=value" pairs.
+func isLabelWord(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			hasLetter = true
+			continue
+		}
+		if c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return hasLetter
+}
+
+func isShortPlainNumber(s string) bool {
+	if len(s) == 0 || len(s) >= 10 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// singleFitNoDynamicHeaderRankWork reports whether every non-meaning header
+// (including login headers such as Authorization, Cookie, and X-Api-Key) is
+// byte-equal between live and rec, so authenticated REST APIs with a steady
+// token take the O(1) fast path while differing login headers still run
+// rankHeaderFits.
+func singleFitNoDynamicHeaderRankWork(live map[string][]string, rec map[string]string, n strictNoise) bool {
+	for hk, rv := range rec {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		lvs := live[hk]
+		if len(lvs) == 0 {
+			for lhk, vs := range live {
+				if strings.EqualFold(lhk, hk) {
+					lvs = vs
+					break
+				}
+			}
+		}
+		if len(lvs) != 1 || lvs[0] != rv {
+			return false
+		}
+	}
+	for hk := range live {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		if _, exact := rec[hk]; exact {
+			continue
+		}
+		if !outsideHasHeaderKeyCI(rec, lk) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPHCPasswordHash(s string) bool {
+	return strings.HasPrefix(s, "$argon2") ||
+		strings.HasPrefix(s, "$2a$") ||
+		strings.HasPrefix(s, "$2b$") ||
+		strings.HasPrefix(s, "$2y$") ||
+		strings.HasPrefix(s, "$scrypt$") ||
+		strings.HasPrefix(s, "$pbkdf2") ||
+		(strings.HasPrefix(s, "pbkdf2_") && strings.Count(s, "$") >= 3)
+}
+
+func isJWTLike(s string) bool {
+	return strings.HasPrefix(s, "eyJ") && strings.Count(s, ".") == 2
+}
+
+// isTimestampLikeString recognizes Unix epochs (integer and fractional
+// seconds), ISO dates/compact timestamps, SQL space-separated timestamps, and
+// HTTP/RFC3339 dates using O(1) prefix and separator guards so non-date
+// strings reject without calling time.Parse.
+func isTimestampLikeString(s string) bool {
+	n := len(s)
+	if n < 8 || n > 40 {
+		return false
+	}
+	if isAllDigits(s) {
+		// 10/13/16/19-digit Unix epochs (seconds/ms/us/ns).
+		return (n == 10 || n == 13 || n == 16 || n == 19) && (s[0] == '1' || s[0] == '2')
+	}
+	if dot := strings.IndexByte(s, '.'); dot == 10 && (s[0] == '1' || s[0] == '2') &&
+		isAllDigits(s[:dot]) && n > dot+1 && n-dot-1 <= 9 && isAllDigits(s[dot+1:]) {
+		return true
+	}
+	if n == 10 && s[4] == '-' && s[7] == '-' {
+		_, err := time.Parse("2006-01-02", s)
+		return err == nil
+	}
+	if n == 16 && s[8] == 'T' && s[15] == 'Z' {
+		_, err := time.Parse("20060102T150405Z", s)
+		return err == nil
+	}
+	if n < 19 || !strings.ContainsRune(s, ':') || !strings.ContainsAny(s, " T") {
+		return false
+	}
+	for _, layout := range []string{
+		time.RFC3339,
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04:05.999999999",
+		time.RFC1123,
+		time.RFC1123Z,
+		time.RFC850,
+		time.ANSIC,
+	} {
+		if _, err := time.Parse(layout, s); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isKeployQueryKey(k string) bool {
+	return strings.HasPrefix(strings.ToLower(k), "keploy")
+}
+
+func shouldEchoDynamicKind(fieldPath string, kind dynamicval.Kind) bool {
+	switch kind {
+	case dynamicval.KindNone,
+		dynamicval.KindTimestamp,
+		dynamicval.KindMeasured,
+		dynamicval.KindCredentialHeader,
+		dynamicval.KindJWT:
+		return false
+	}
+	return !dynamicval.IsCredentialFieldName(fieldPath)
+}
+
+type dynOutcomeKind uint8
+
+const (
+	dynSame dynOutcomeKind = iota
+	dynAppMade
+	dynUnclear
+	dynDifferent
+)
+
+// dynRefusalReason is the closed set of reasons HTTP's dynamic judge may
+// refuse a candidate. Every other condition (parse error, size limit, budget
+// exhausted outside a pair probe, unknown encoding or framing, length drift)
+// resolves to dynUnclear (served in recorded order, one notice).
+type dynRefusalReason uint8
+
+const (
+	refuseNone dynRefusalReason = iota
+	refuseMethod
+	refusePathShape
+	refuseMissingOrExtraKey
+	refuseItemCount
+	refuseMeaningHeader
+	refuseDynamicValDifferent
+)
+
+func (r dynRefusalReason) String() string {
+	switch r {
+	case refuseMethod:
+		return "method"
+	case refusePathShape:
+		return "path_shape"
+	case refuseMissingOrExtraKey:
+		return "missing_or_extra_key"
+	case refuseItemCount:
+		return "item_count"
+	case refuseMeaningHeader:
+		return "meaning_header"
+	case refuseDynamicValDifferent:
+		return "dynamicval_different"
+	default:
+		return "none"
+	}
+}
+
+type dynJudgeResult struct {
+	kind   dynOutcomeKind
+	reason dynRefusalReason
+	place  string
+}
+
+func judgeDifferent(reason dynRefusalReason, place string) dynJudgeResult {
+	if reason == refuseNone {
+		panic("http dynamic judge: refusal without a closed reason")
+	}
+	return dynJudgeResult{kind: dynDifferent, reason: reason, place: place}
+}
+
+type dynamicEvalState struct {
+	ctx                context.Context
+	allowUnclear       bool
+	inPairProbe        bool
+	piiMaskSlotsLeft   int
+	inNestedText       bool
+	nestedJSONDepth    int
+	fields             []string
+	recVals            []string
+	pairs              []dynamicEchoPair
+	seenPair           map[string]bool
+	boundHits          int
+	anyLiveBound       bool
+	anyUnclear         bool
+	unclearNonMeasured bool
+	unclearInURL       bool
+	hasTimeDiff        bool
+	hasNonTimeDiff     bool
+	unclearField       string
+	unclearReason      string
+	refusalReason      dynRefusalReason
+	refusalPlace       string
+}
+
+// refuse is the sole refusal constructor for HTTP's dynamic value judge.
+func (s *dynamicEvalState) refuse(reason dynRefusalReason, place string) bool {
+	res := judgeDifferent(reason, place)
+	if s.refusalReason == refuseNone {
+		s.refusalReason = res.reason
+		s.refusalPlace = res.place
+	}
+	return false
+}
+
+func (s *dynamicEvalState) markUnclear(place, why string) bool {
+	s.noteUnclear(place, why)
+	s.addField(place, "unclear")
+	return true
+}
+
+func (s *dynamicEvalState) addPair(recVal, liveVal string) {
+	s.addPairWithBind(recVal, liveVal, true)
+}
+
+func (s *dynamicEvalState) addEchoOnlyPair(recVal, liveVal string) {
+	s.addPairWithBind(recVal, liveVal, false)
+}
+
+func (s *dynamicEvalState) addPairWithBind(recVal, liveVal string, bind bool) {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return
+	}
+	if s.seenPair == nil {
+		s.seenPair = make(map[string]bool, 4)
+	}
+	key := recVal + "\x00" + liveVal
+	if !s.seenPair[key] {
+		s.seenPair[key] = true
+		s.pairs = append(s.pairs, dynamicEchoPair{recorded: recVal, live: liveVal, noBind: !bind})
+	} else if bind {
+		for i := range s.pairs {
+			if s.pairs[i].recorded == recVal && s.pairs[i].live == liveVal {
+				s.pairs[i].noBind = false
+				break
+			}
+		}
+	}
+}
+
+func (s *dynamicEvalState) addField(path, recVal string) {
+	s.hasNonTimeDiff = true
+	s.fields = append(s.fields, path)
+	s.recVals = append(s.recVals, recVal)
+}
+
+func (s *dynamicEvalState) addTimeField(path, recVal string) {
+	s.hasTimeDiff = true
+	s.fields = append(s.fields, path)
+	s.recVals = append(s.recVals, recVal)
+}
+
+func (s *dynamicEvalState) noteUnclear(field, reason string) {
+	s.noteUnclearKind(field, reason, dynamicval.KindNone)
+}
+
+func (s *dynamicEvalState) noteUnclearKind(field, reason string, kind dynamicval.Kind) {
+	s.anyUnclear = true
+	if kind != dynamicval.KindMeasured {
+		s.unclearNonMeasured = true
+	}
+	if field == "path" || strings.HasPrefix(field, "path.") || strings.HasPrefix(field, "query.") {
+		s.unclearInURL = true
+	}
+	if s.unclearField == "" {
+		s.unclearField = field
+		s.unclearReason = reason
+	}
+}
+
+func isMovedClockTimePair(fieldPath, recVal, liveVal string, opts dynamicval.Options) bool {
+	if recVal == "" || liveVal == "" || recVal == liveVal || opts.RecordedAt.IsZero() {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	// Require a genuine clock shift between recording and replay so same-day
+	// distinct timestamps (e.g. 11:55 vs 11:50 replayed 5 seconds later) never
+	// bypass the known-value guard.
+	clockShift := now.Sub(opts.RecordedAt)
+	if clockShift < 0 {
+		clockShift = -clockShift
+	}
+	if clockShift < time.Minute {
+		return false
+	}
+	clockOpts := opts
+	if clockOpts.FieldName == "" {
+		clockOpts.FieldName = fieldPath
+	}
+	// For full RFC3339/ISO instants on the SAME calendar day, require the
+	// offset from each clock to match within 2 minutes (so 11:55 vs 11:50 on
+	// the same day never passes via coarse day-level SameClockDistance).
+	if rt, ok1 := parseHTTPInstant(recVal); ok1 {
+		if lt, ok2 := parseHTTPInstant(liveVal); ok2 {
+			if rt.UTC().Year() == lt.UTC().Year() && rt.UTC().YearDay() == lt.UTC().YearDay() {
+				delta := lt.Sub(now) - rt.Sub(opts.RecordedAt)
+				if delta < 0 {
+					delta = -delta
+				}
+				return delta <= 2*time.Minute
+			}
+		}
+	}
+	if dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
+		return true
+	}
+	// Unix epoch seconds (10 digits) or milliseconds (13 digits): compare by
+	// converting both sides to UTC RFC3339 instants and delegating to
+	// dynamicval.SameClockDistance so Stripe-style created[gte]=<midnight>
+	// queries moved by one day match the open test's own recording.
+	if len(recVal) == len(liveVal) && (len(recVal) == 10 || len(recVal) == 13) && isAllASCIIDigits(recVal) && isAllASCIIDigits(liveVal) {
+		rv, err1 := strconv.ParseInt(recVal, 10, 64)
+		lv, err2 := strconv.ParseInt(liveVal, 10, 64)
+		if err1 == nil && err2 == nil {
+			var rt, lt time.Time
+			if len(recVal) == 10 {
+				if rv >= 1_000_000_000 && rv <= 4_102_444_800 && lv >= 1_000_000_000 && lv <= 4_102_444_800 {
+					rt = time.Unix(rv, 0).UTC()
+					lt = time.Unix(lv, 0).UTC()
+				}
+			} else {
+				if rv >= 1_000_000_000_000 && rv <= 4_102_444_800_000 && lv >= 1_000_000_000_000 && lv <= 4_102_444_800_000 {
+					rt = time.UnixMilli(rv).UTC()
+					lt = time.UnixMilli(lv).UTC()
+				}
+			}
+			if !rt.IsZero() && !lt.IsZero() {
+				if rt.Year() == lt.Year() && rt.YearDay() == lt.YearDay() {
+					delta := lt.Sub(now) - rt.Sub(opts.RecordedAt)
+					if delta < 0 {
+						delta = -delta
+					}
+					return delta <= 2*time.Minute
+				}
+				return dynamicval.SameClockDistance(rt.Format(time.RFC3339), lt.Format(time.RFC3339), clockOpts)
+			}
+		}
+	}
+	return false
+}
+
+func parseHTTPInstant(s string) (time.Time, bool) {
+	if len(s) < 19 || len(s) > 40 {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func isAllASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// evalValuePair evaluates a single (recVal, liveVal) pair against per-test
+// bindings first, then dynamicval.MatchFieldValueVerdict and MatchURL.
+func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if recVal == liveVal {
+		return true
+	}
+	if recVal != "" && liveVal != "" {
+		bound, conflict := bindings.lookup(recVal, liveVal)
+		if conflict {
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
+		}
+		if bindings.hasLive(liveVal) {
+			s.anyLiveBound = true
+		}
+		if bound {
+			s.boundHits++
+			if !dynamicval.IsCredentialFieldName(fieldPath) {
+				s.addPair(recVal, liveVal)
+			}
+			s.addField(fieldPath, recVal)
+			return true
+		}
+	}
+	if strings.HasPrefix(recVal, "http://") || strings.HasPrefix(recVal, "https://") ||
+		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {
+		return s.evalURLValue(fieldPath, recVal, liveVal, opts, bindings)
+	}
+	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
+	switch verdict {
+	case dynamicval.VerdictAppMinted:
+		if shouldEchoDynamicKind(fieldPath, kind) {
+			s.addPair(recVal, liveVal)
+		}
+		if kind == dynamicval.KindTimestamp && isMovedClockTimePair(fieldPath, recVal, liveVal, opts) {
+			s.addTimeField(fieldPath, recVal)
+		} else {
+			s.addField(fieldPath, recVal)
+		}
+		return true
+	case dynamicval.VerdictUnclear:
+		// Structure rule 1: JSON vs plain text is a structure mismatch and is
+		// refused; stringified JSON on BOTH sides unwraps up to depth 4 so
+		// object/array structure and leaf fields are validated strictly.
+		trimmedRec, trimmedLive := strings.TrimSpace(recVal), strings.TrimSpace(liveVal)
+		recLooksJSON := strings.HasPrefix(trimmedRec, "{") || strings.HasPrefix(trimmedRec, "[")
+		liveLooksJSON := strings.HasPrefix(trimmedLive, "{") || strings.HasPrefix(trimmedLive, "[")
+		if recLooksJSON || liveLooksJSON {
+			if s.nestedJSONDepth < 4 {
+				rv, rok := decodeJSONDoc([]byte(trimmedRec))
+				lv, lok := decodeJSONDoc([]byte(trimmedLive))
+				if rok != lok {
+					return s.refuse(refusePathShape, fieldPath)
+				}
+				if rok && lok {
+					s.nestedJSONDepth++
+					matchedAny := false
+					ok := s.evalJSONValues(fieldPath, "", false, rv, lv, nil, opts, bindings, &matchedAny)
+					s.nestedJSONDepth--
+					if ok && !matchedAny {
+						s.addField(fieldPath, "reordered")
+						return true
+					}
+					return ok
+				}
+			} else {
+				if !s.allowUnclear {
+					return false
+				}
+				return s.markUnclear(fieldPath, "nested JSON depth limit reached")
+			}
+		}
+		if !s.allowUnclear {
+			return false
+		}
+		// Whole text called Unclear by dynamicval stays Unclear: walk tokens
+		// ONLY to validate embedded URLs (where a Different inside an embedded
+		// URL may refuse) and to harvest app-made echo pairs.
+		if !s.inNestedText &&
+			strings.ContainsAny(recVal, " \t\r\n<>\"'") && strings.ContainsAny(liveVal, " \t\r\n<>\"'") {
+			if len(recVal) > maxDynamicTextBytes || len(liveVal) > maxDynamicTextBytes {
+				return s.markUnclear(fieldPath, "text value exceeds dynamic comparison size limit")
+			}
+			s.inNestedText = true
+			ok := s.scanUnclearTextForURLsAndEchoes(fieldPath, recVal, liveVal, reason, opts, bindings)
+			s.inNestedText = false
+			return ok
+		}
+		// Trust dynamicval's VerdictUnclear directly: serve with one per-set
+		// notice. Never record Unclear pairs into per-test bindings so
+		// look-alike calls never conflict; only long (>=12-byte) non-secret
+		// unclear tokens may echo on whole-token boundaries.
+		s.noteUnclearKind(fieldPath, reason, kind)
+		if kind != dynamicval.KindMeasured &&
+			len(recVal) >= 12 &&
+			!dynamicval.IsCredentialFieldName(fieldPath) &&
+			!isTimestampLikeString(recVal) &&
+			!isJWTLike(recVal) &&
+			!isPHCPasswordHash(recVal) {
+			s.addEchoOnlyPair(recVal, liveVal)
+		}
+		if isMovedClockTimePair(fieldPath, recVal, liveVal, opts) {
+			s.addTimeField(fieldPath, recVal)
+		} else {
+			s.addField(fieldPath, recVal)
+		}
+		return true
+	default:
+		// Never override dynamicval's VerdictDifferent.
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
+}
+
+func evalCandidateDynamicDiffs(
+	ctx context.Context,
+	input *req,
+	livePath, liveRawQuery string,
+	liveQuery url.Values,
+	m *models.Mock,
+	n strictNoise,
+	diffs []strictField,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+) (dynamicMatchCandidate, bool) {
+	cand, res := evalCandidateDynamicDiffsWithResult(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
+	return cand, res.kind == dynSame || res.kind == dynAppMade || res.kind == dynUnclear
+}
+
+func evalCandidateDynamicDiffsWithResult(
+	ctx context.Context,
+	input *req,
+	livePath, liveRawQuery string,
+	liveQuery url.Values,
+	m *models.Mock,
+	n strictNoise,
+	diffs []strictField,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+) (dynamicMatchCandidate, dynJudgeResult) {
+	piiSlots := 0
+	if mockMayHaveMaskedURL(m) {
+		piiSlots = 1
+	}
+	st := dynamicEvalState{ctx: ctx, allowUnclear: true, piiMaskSlotsLeft: piiSlots}
+	refusalRes := func(fallback dynRefusalReason, place string) (dynamicMatchCandidate, dynJudgeResult) {
+		if st.refusalReason != refuseNone {
+			return dynamicMatchCandidate{}, judgeDifferent(st.refusalReason, st.refusalPlace)
+		}
+		return dynamicMatchCandidate{}, judgeDifferent(fallback, place)
+	}
+	var queryDiffs []strictField
+	var bodyDiffs []strictField
+	needRawBodyEval := false
+
+	for _, f := range diffs {
+		path := f.diff.Path
+		if f.pattern != nil || f.clock || f.why != "" {
+			if strings.HasPrefix(path, "header.") {
+				return refusalRes(refuseMeaningHeader, path)
+			}
+			return refusalRes(refuseDynamicValDifferent, path)
+		}
+		if f.diff.Kind != models.DiffKindValueChanged {
+			if (f.diff.Kind == models.DiffKindMissingInLive || f.diff.Kind == models.DiffKindMissingInMock) && strings.HasPrefix(path, "body.") {
+				needRawBodyEval = true
+				continue
+			}
+			return refusalRes(refuseMissingOrExtraKey, path)
+		}
+		switch {
+		case path == "method":
+			return refusalRes(refuseMethod, path)
+		case path == "destination" || path == "host" || path == "container":
+			return refusalRes(refusePathShape, path)
+		case strings.HasPrefix(path, "header."):
+			if strings.EqualFold(path, "header.x-amz-copy-source") {
+				recCS := headerValue(m.Spec.HTTPReq.Header, "X-Amz-Copy-Source")
+				liveCS := input.header.Get("X-Amz-Copy-Source")
+				if !st.evalCopySourceHeader(ctx, recCS, liveCS, opts, bindings) {
+					return refusalRes(refuseDynamicValDifferent, path)
+				}
+				continue
+			}
+			// The remaining request-meaning headers and guarded headers stay equal-only.
+			return refusalRes(refuseMeaningHeader, path)
+		case path == "path":
+			recPath, _ := recordedStrictURL(m)
+			k := newStrictKnown(m, n, nil)
+			k.envCtx = ctx
+			if !st.evalPathSegmentsWithKnown(ctx, recPath, livePath, &k, opts, bindings) {
+				return refusalRes(refusePathShape, path)
+			}
+		case strings.HasPrefix(path, "query."):
+			queryDiffs = append(queryDiffs, f)
+		case path == "body":
+			needRawBodyEval = true
+		case strings.HasPrefix(path, "body."):
+			if f.arrayCount ||
+				(f.diff.Expected == "" && f.diff.Actual == "") ||
+				strings.Contains(path, "[") ||
+				isMultipartMediaType(mediaTypeKey(headerValue(m.Spec.HTTPReq.Header, "Content-Type"))) {
+				needRawBodyEval = true
+			} else {
+				bodyDiffs = append(bodyDiffs, f)
+			}
+		default:
+			return refusalRes(refusePathShape, path)
+		}
+	}
+
+	if len(queryDiffs) > 0 {
+		if !st.evalQueryDiffs(m, liveRawQuery, liveQuery, queryDiffs, n.url, opts, bindings) {
+			return refusalRes(refuseDynamicValDifferent, queryDiffs[0].diff.Path)
+		}
+	}
+
+	// Validate already-decoded bodyDiffs BEFORE any raw-body fallback so a
+	// decoded business-value refusal on a > 1 MiB JSON body is never dropped.
+	if len(bodyDiffs) > 0 {
+		target := &st
+		var scratch dynamicEvalState
+		if needRawBodyEval {
+			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear}
+			target = &scratch
+		}
+		for _, f := range bodyDiffs {
+			if f.arrayCount {
+				return dynamicMatchCandidate{}, judgeDifferent(refuseItemCount, f.diff.Path)
+			}
+			if !target.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
+				if target.refusalReason != refuseNone {
+					return dynamicMatchCandidate{}, judgeDifferent(target.refusalReason, target.refusalPlace)
+				}
+				return dynamicMatchCandidate{}, judgeDifferent(refuseDynamicValDifferent, f.diff.Path)
+			}
+		}
+	}
+
+	if needRawBodyEval {
+		k := newStrictKnown(m, n, nil)
+		k.envCtx = ctx
+		if !st.evalRawBody(m.Spec.HTTPReq, input, &k, opts, bindings) {
+			return refusalRes(refuseDynamicValDifferent, "body")
+		}
+	}
+
+	if len(st.fields) == 0 {
+		return dynamicMatchCandidate{mock: m}, dynJudgeResult{kind: dynSame}
+	}
+	kind := dynAppMade
+	if st.anyUnclear {
+		kind = dynUnclear
+	}
+	return dynamicMatchCandidate{
+		mock:               m,
+		fields:             st.fields,
+		recVals:            st.recVals,
+		pairs:              st.pairs,
+		boundHits:          st.boundHits,
+		anyLiveBound:       st.anyLiveBound,
+		anyUnclear:         st.anyUnclear,
+		allUnclearMeasured: st.anyUnclear && !st.unclearNonMeasured,
+		unclearInURL:       st.unclearInURL,
+		allTimeDiffs:       st.hasTimeDiff && !st.hasNonTimeDiff,
+		unclearField:       st.unclearField,
+		unclearReason:      st.unclearReason,
+	}, dynJudgeResult{kind: kind}
+}
+
+// evalCopySourceHeader evaluates an S3 X-Amz-Copy-Source header like a URL
+// path plus optional query (e.g. ?versionId=...) using dynamicval so moves
+// from tmp/<uuid>.pdf to final/<uuid>.pdf are served while static key swaps
+// (/bucket/a -> /bucket/b) remain refused by dynamicval.VerdictDifferent.
+func (s *dynamicEvalState) evalCopySourceHeader(ctx context.Context, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if recVal == liveVal {
+		return true
+	}
+	if recVal == "" || liveVal == "" {
+		return s.refuse(refuseMeaningHeader, "header.x-amz-copy-source")
+	}
+	splitPathQuery := func(v string) (string, string) {
+		if q := strings.IndexByte(v, '?'); q >= 0 {
+			return v[:q], v[q+1:]
+		}
+		return v, ""
+	}
+	rPath, rRawQ := splitPathQuery(recVal)
+	lPath, lRawQ := splitPathQuery(liveVal)
+	if decR, err := url.PathUnescape(rPath); err == nil {
+		rPath = decR
+	}
+	if decL, err := url.PathUnescape(lPath); err == nil {
+		lPath = decL
+	}
+	if rPath != lPath {
+		if !s.evalPathSegmentsAt(ctx, "header.x-amz-copy-source", rPath, lPath, nil, opts, bindings) {
+			return false
+		}
+	}
+	if rRawQ != lRawQ {
+		rq, rerr := url.ParseQuery(rRawQ)
+		lq, lerr := url.ParseQuery(lRawQ)
+		if rerr != nil || lerr != nil {
+			return s.markUnclear("header.x-amz-copy-source.query", "unparseable copy-source query")
+		}
+		if !s.evalURLQueryMap("header.x-amz-copy-source.query", rq, lq, opts, bindings) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasPresignedQueryParams(q url.Values) bool {
+	isAWS, isGCS, isSAS := detectPresignedFamilies(q)
+	return isAWS || isGCS || isSAS
+}
+
+func isPresignedSigningKeyForFamily(lk string, isAWS, isGCS, isAzureSAS bool) bool {
+	if isAWS {
+		switch lk {
+		case "x-amz-signature", "x-amz-credential", "x-amz-date", "x-amz-security-token",
+			"x-amz-signedheaders", "x-amz-algorithm", "x-amz-expires":
+			return true
+		}
+	}
+	if isGCS {
+		switch lk {
+		case "x-goog-signature", "x-goog-credential", "x-goog-date",
+			"x-goog-signedheaders", "x-goog-algorithm", "x-goog-expires":
+			return true
+		}
+	}
+	if isAzureSAS {
+		switch lk {
+		case "sig", "st", "se", "sv", "ss", "srt", "sp", "sr", "spr", "sip", "si",
+			"ske", "sks", "skt", "skv", "skoid", "sktid",
+			"rscc", "rscd", "rsce", "rscl", "rsct":
+			return true
+		}
+	}
+	return false
+}
+
+func detectPresignedFamilies(q url.Values) (isAWS, isGCS, isAzureSAS bool) {
+	hasAmzSig, hasAmzMeta := false, false
+	hasGoogSig, hasGoogMeta := false, false
+	hasSasSig, hasSasMeta := false, false
+	for k := range q {
+		switch strings.ToLower(k) {
+		case "x-amz-signature":
+			hasAmzSig = true
+		case "x-amz-date", "x-amz-credential":
+			hasAmzMeta = true
+		case "x-goog-signature":
+			hasGoogSig = true
+		case "x-goog-date", "x-goog-credential":
+			hasGoogMeta = true
+		case "sig":
+			hasSasSig = true
+		case "se", "st", "sv", "sp":
+			hasSasMeta = true
+		}
+	}
+	return hasAmzSig && hasAmzMeta, hasGoogSig && hasGoogMeta, hasSasSig && hasSasMeta
+}
+
+// evalPresignedQuerySubset validates only the cloud signing parameters of a
+// presigned URL query via dynamicval.MatchQuery, leaving all non-signing query
+// parameters and URL path segments to be judged individually so fresh filenames
+// or unclear non-signing query parameters are never falsely refused.
+func (s *dynamicEvalState) evalPresignedQuerySubset(fieldPath string, rq, lq url.Values, opts dynamicval.Options) (map[string]bool, bool) {
+	rAWS, rGCS, rSAS := detectPresignedFamilies(rq)
+	lAWS, lGCS, lSAS := detectPresignedFamilies(lq)
+	isAWS := rAWS && lAWS
+	isGCS := rGCS && lGCS
+	isSAS := rSAS && lSAS
+	if !isAWS && !isGCS && !isSAS {
+		return nil, true
+	}
+	recSign := make(url.Values)
+	liveSign := make(url.Values)
+	handled := make(map[string]bool)
+	for k, v := range rq {
+		lk := strings.ToLower(k)
+		if isPresignedSigningKeyForFamily(lk, isAWS, isGCS, isSAS) {
+			recSign[k] = v
+			handled[lk] = true
+		}
+	}
+	for k, v := range lq {
+		lk := strings.ToLower(k)
+		if isPresignedSigningKeyForFamily(lk, isAWS, isGCS, isSAS) {
+			liveSign[k] = v
+			handled[lk] = true
+		}
+	}
+	if mapsEqualURLValues(recSign, liveSign) {
+		return handled, true
+	}
+	recRaw := recSign.Encode()
+	liveRaw := liveSign.Encode()
+	if kind, ok := dynamicval.MatchQuery(recRaw, liveRaw, opts); ok && kind != dynamicval.KindNone {
+		s.addField(fieldPath, "presigned")
+		return handled, true
+	}
+	if opts.IndexIncomplete {
+		shapeOpts := opts
+		shapeOpts.IndexIncomplete = false
+		if kind, ok := dynamicval.MatchQuery(recRaw, liveRaw, shapeOpts); ok && kind != dynamicval.KindNone {
+			if !s.allowUnclear {
+				return nil, false
+			}
+			s.noteUnclear(fieldPath, "origin index incomplete for presigned query")
+			s.addField(fieldPath, "presigned")
+			return handled, true
+		}
+	}
+	// When MatchQuery declines (for example an Azure SAS expiry or hour-rounded
+	// X-Amz-Date at another distance from the clock), judge each changed signing
+	// parameter individually: target cloud scope parts (region/service/terminator)
+	// and VerdictDifferent policy parameters (e.g. X-Amz-Expires) refuse, while
+	// access keys, dates, signatures, and VerdictUnclear values go through
+	// dynamicval.MatchFieldValueVerdict so Unclear values are served with one notice.
+	if len(recSign) != len(liveSign) {
+		return nil, s.refuse(refuseMissingOrExtraKey, fieldPath)
+	}
+	signKeys := make([]string, 0, len(recSign))
+	for k := range recSign {
+		signKeys = append(signKeys, k)
+	}
+	sort.Strings(signKeys)
+	sawUnclear := false
+	unclearWhy := ""
+	for _, k := range signKeys {
+		rvList := recSign[k]
+		lvList, exists := liveSign[k]
+		if !exists {
+			return nil, s.refuse(refuseMissingOrExtraKey, fieldPath+"."+k)
+		}
+		if len(rvList) != len(lvList) {
+			return nil, s.refuse(refuseItemCount, fieldPath+"."+k)
+		}
+		lk := strings.ToLower(k)
+		for i := range rvList {
+			rv, lv := rvList[i], lvList[i]
+			if rv == lv {
+				continue
+			}
+			switch lk {
+			case "x-amz-date", "x-goog-date", "st", "se", "skt", "ske":
+				v, _, reason := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k, rv, lv, opts)
+				if v == dynamicval.VerdictDifferent {
+					return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+				}
+				if v == dynamicval.VerdictUnclear {
+					sawUnclear = true
+					if unclearWhy == "" {
+						unclearWhy = reason
+					}
+				}
+			case "x-amz-credential", "x-goog-credential":
+				rParts := strings.Split(rv, "/")
+				lParts := strings.Split(lv, "/")
+				if len(rParts) != len(lParts) || len(rParts) < 2 {
+					return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+				}
+				for pi := range rParts {
+					if rParts[pi] == lParts[pi] {
+						continue
+					}
+					if pi >= 2 {
+						// Parts 2+ of SigV4/GoogV4 credentials are the target
+						// cloud scope (region, service such as s3/sqs, and
+						// terminator), not the caller access key or date.
+						return nil, s.refuse(refusePathShape, fieldPath+"."+k)
+					}
+					partName := fieldPath + "." + k + ".part" + strconv.Itoa(pi)
+					if pi == 1 {
+						partName = fieldPath + "." + k + ".date"
+					}
+					v, _, reason := dynamicval.MatchFieldValueVerdict(partName, rParts[pi], lParts[pi], opts)
+					if v == dynamicval.VerdictDifferent {
+						return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+					}
+					if v == dynamicval.VerdictUnclear {
+						sawUnclear = true
+						if unclearWhy == "" {
+							unclearWhy = reason
+						}
+					}
+				}
+			case "x-amz-signature", "x-amz-security-token", "x-goog-signature", "sig":
+				v, _, reason := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k, rv, lv, opts)
+				if v == dynamicval.VerdictDifferent {
+					return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+				}
+				if v == dynamicval.VerdictUnclear {
+					sawUnclear = true
+					if unclearWhy == "" {
+						unclearWhy = reason
+					}
+				}
+			default:
+				// Fixed signing policy parameters (X-Amz-Expires, X-Amz-Algorithm,
+				// X-Amz-SignedHeaders, Azure sv/sp/sr/etc.) are judged via
+				// dynamicval: VerdictDifferent refuses (e.g. changed X-Amz-Expires
+				// plain numbers), while VerdictUnclear records an unclear notice.
+				v, _, reason := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k, rv, lv, opts)
+				if v == dynamicval.VerdictDifferent {
+					return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+				}
+				if v == dynamicval.VerdictUnclear {
+					sawUnclear = true
+					if unclearWhy == "" {
+						unclearWhy = reason
+					}
+				}
+			}
+		}
+	}
+	if sawUnclear {
+		if !s.allowUnclear {
+			return nil, false
+		}
+		if unclearWhy == "" {
+			unclearWhy = "presigned query timestamp distance unclear"
+		}
+		s.noteUnclear(fieldPath, unclearWhy)
+	}
+	s.addField(fieldPath, "presigned")
+	return handled, true
+}
+
+func (s *dynamicEvalState) evalQueryDiffs(
+	m *models.Mock,
+	_ string,
+	liveQuery url.Values,
+	queryDiffs []strictField,
+	urlNoise []*regexp.Regexp,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+) bool {
+	// Refuse a lone cloud signing signature (AWS X-Amz-Signature or GCS
+	// X-Goog-Signature) without accompanying signing parameters. Plain "sig"
+	// without SAS companions is judged by dynamicval like any other parameter.
+	hasSigParam := false
+	hasSigningPair := hasPresignedQueryParams(liveQuery)
+	for _, f := range queryDiffs {
+		lp := strings.ToLower(f.diff.Path)
+		if lp == "query.x-amz-signature" || lp == "query.x-goog-signature" {
+			hasSigParam = true
+			break
+		}
+	}
+	if hasSigParam && !hasSigningPair {
+		return s.refuse(refuseDynamicValDifferent, "query.signature")
+	}
+	_, recQuery := recordedStrictURL(m)
+	var handledSigning map[string]bool
+	if hasSigningPair && hasPresignedQueryParams(recQuery) {
+		var ok bool
+		handledSigning, ok = s.evalPresignedQuerySubset("query", recQuery, liveQuery, opts)
+		if !ok {
+			return false
+		}
+	}
+	for _, f := range queryDiffs {
+		lp := strings.ToLower(f.diff.Path)
+		qKey := strings.TrimPrefix(f.diff.Path, "query.")
+		if len(handledSigning) > 0 && (handledSigning[strings.ToLower(qKey)] ||
+			(handledSigning["x-amz-credential"] && strings.HasPrefix(lp, "query.x-amz-credential.")) ||
+			(handledSigning["x-goog-credential"] && strings.HasPrefix(lp, "query.x-goog-credential."))) {
+			s.addField(f.diff.Path, f.diff.Expected)
+			continue
+		}
+		if lp == "query.x-amz-signature" ||
+			strings.HasPrefix(lp, "query.x-amz-credential.") ||
+			lp == "query.x-amz-credential" ||
+			lp == "query.x-amz-expires" ||
+			lp == "query.x-amz-algorithm" ||
+			lp == "query.x-amz-signedheaders" ||
+			lp == "query.x-goog-signature" ||
+			strings.HasPrefix(lp, "query.x-goog-credential.") ||
+			lp == "query.x-goog-credential" ||
+			lp == "query.x-goog-expires" ||
+			lp == "query.x-goog-algorithm" ||
+			lp == "query.x-goog-signedheaders" ||
+			lp == "query.skoid" ||
+			lp == "query.sktid" {
+			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
+		}
+		recVals := recQuery[qKey]
+		liveVals := liveQuery[qKey]
+		if len(recVals) > 0 || len(liveVals) > 0 {
+			if len(recVals) != len(liveVals) {
+				return s.refuse(refuseItemCount, f.diff.Path)
+			}
+			if len(recVals) > 1 {
+				if !s.evalMultiValueQueryParam(f.diff.Path, recVals, liveVals, urlNoise, opts, bindings) {
+					return false
+				}
+				continue
+			}
+		}
+		if len(m.Noise) > 0 && noiseHasURLLiteral(m.Noise, f.diff.Expected) && !redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: qKey}, f.diff.Expected, f.diff.Actual) {
+			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
+		}
+		if urlNoiseClassMismatch(urlNoise, f.diff.Expected, f.diff.Actual) {
+			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
+		}
+		if strings.Contains(f.diff.Expected, "/") && strings.Contains(f.diff.Actual, "/") &&
+			!looksLikeSlashDate(f.diff.Expected) && !looksLikeSlashDate(f.diff.Actual) {
+			if !s.evalPathSegmentsAt(s.ctx, f.diff.Path, f.diff.Expected, f.diff.Actual, nil, opts, bindings) {
+				return false
+			}
+			continue
+		}
+		if !s.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
+			if len(queryDiffs) == 1 && s.piiMaskSlotsLeft > 0 && !hasSigParam && f.diff.Expected != "" && f.diff.Actual != "" && len(liveQuery[qKey]) == 1 {
+				s.piiMaskSlotsLeft--
+				s.refusalReason = refuseNone
+				s.refusalPlace = ""
+				s.noteUnclear(f.diff.Path, "PII-masked query parameter differs")
+				s.addField(f.diff.Path, f.diff.Expected)
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// urlNoiseClassMismatch reports whether any user-configured URL regex noise
+// entry matches one side of a differing URL segment or query value and not the
+// other (e.g. recorded ord_<hex> vs live inv_<hex> or cus_<tok>), ensuring
+// dynamic matching never widens past explicit keploy.yml URL noise classes.
+func urlNoiseClassMismatch(urlNoise []*regexp.Regexp, recVal, liveVal string) bool {
+	if len(urlNoise) == 0 || recVal == liveVal {
+		return false
+	}
+	for _, re := range urlNoise {
+		if re == nil {
+			continue
+		}
+		if re.MatchString(recVal) != re.MatchString(liveVal) {
+			return true
+		}
+	}
+	return false
+}
+
+// evalMultiValueQueryParam validates repeated query parameter slices strictly:
+// exact multiset cancellation first (preserving duplicate counts so id=1,1,2 vs
+// id=1,2,2 reduces to 1 vs 2 and is refused), then per-element dynamic check on
+// the remaining unmatched values.
+func (s *dynamicEvalState) evalMultiValueQueryParam(
+	fieldPath string,
+	recVals, liveVals []string,
+	urlNoise []*regexp.Regexp,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+) bool {
+	if len(recVals) != len(liveVals) {
+		return s.refuse(refuseItemCount, fieldPath)
+	}
+	liveCount := make(map[string]int, len(liveVals))
+	for _, v := range liveVals {
+		liveCount[v]++
+	}
+	recRem := make([]string, 0, len(recVals))
+	for _, rv := range recVals {
+		if liveCount[rv] > 0 {
+			liveCount[rv]--
+			continue
+		}
+		recRem = append(recRem, rv)
+	}
+	recCount := make(map[string]int, len(recVals))
+	for _, v := range recVals {
+		recCount[v]++
+	}
+	liveRem := make([]string, 0, len(liveVals))
+	for _, lv := range liveVals {
+		if recCount[lv] > 0 {
+			recCount[lv]--
+			continue
+		}
+		liveRem = append(liveRem, lv)
+	}
+	if len(recRem) == 0 && len(liveRem) == 0 {
+		return true
+	}
+	if len(recRem) != len(liveRem) {
+		return s.refuse(refuseItemCount, fieldPath)
+	}
+	if len(recRem) == 1 {
+		if urlNoiseClassMismatch(urlNoise, recRem[0], liveRem[0]) {
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
+		}
+		if sameURLNoiseClass(urlNoise, recRem[0], liveRem[0]) {
+			s.addField(fieldPath, recRem[0])
+			return true
+		}
+		return s.evalValuePair(fieldPath, recRem[0], liveRem[0], opts, bindings)
+	}
+	bothHavePlainWord := stringSliceHasPlainWord(recRem) && stringSliceHasPlainWord(liveRem)
+	canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
+	matchedEdges, status := matchBipartiteOutcomes(len(recRem), len(liveRem), func(ri, lj int) dynMatchOutcome {
+		if urlNoiseClassMismatch(urlNoise, recRem[ri], liveRem[lj]) {
+			return dynMatchOutcome{}
+		}
+		if sameURLNoiseClass(urlNoise, recRem[ri], liveRem[lj]) {
+			return dynMatchOutcome{matched: true, liveIdx: lj, dynDiffs: 1}
+		}
+		rWord := isPlainWordForListPairing(recRem[ri])
+		lWord := isPlainWordForListPairing(liveRem[lj])
+		crossPair := rWord != lWord
+		if bothHavePlainWord && crossPair {
+			return dynMatchOutcome{}
+		}
+		probe := &dynamicEvalState{
+			ctx:             s.ctx,
+			allowUnclear:    s.allowUnclear,
+			inPairProbe:     true,
+			inNestedText:    s.inNestedText,
+			nestedJSONDepth: s.nestedJSONDepth,
+		}
+		if !probe.evalValuePair(fieldPath, recRem[ri], liveRem[lj], opts, bindings) {
+			return dynMatchOutcome{}
+		}
+		return dynMatchOutcome{
+			matched:            true,
+			liveIdx:            lj,
+			rememberedHits:     probe.boundHits,
+			anyUnclear:         probe.anyUnclear,
+			plainWordCrossPair: crossPair,
+			dynDiffs:           len(probe.fields),
+		}
+	}, canceled)
+	if status == bipartiteBudget {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(fieldPath, "multi-value query comparison budget reached")
+	}
+	if status != bipartiteMatched {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
+	for ri := range recRem {
+		lj := matchedEdges[ri].liveIdx
+		if sameURLNoiseClass(urlNoise, recRem[ri], liveRem[lj]) {
+			s.addField(fieldPath, recRem[ri])
+			continue
+		}
+		if !s.evalValuePair(fieldPath, recRem[ri], liveRem[lj], opts, bindings) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameURLNoiseClass(urlNoise []*regexp.Regexp, recVal, liveVal string) bool {
+	if len(urlNoise) == 0 || recVal == liveVal {
+		return false
+	}
+	for _, re := range urlNoise {
+		if re != nil && re.MatchString(recVal) && re.MatchString(liveVal) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPath, livePath string, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	return s.evalPathSegmentsAt(ctx, "path", recPath, livePath, k, opts, bindings)
+}
+
+func (s *dynamicEvalState) evalPathSegmentsAt(ctx context.Context, fieldPath, recPath, livePath string, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	recSegs := strings.Split(recPath, "/")
+	liveSegs := strings.Split(livePath, "/")
+	if len(recSegs) != len(liveSegs) {
+		return s.refuse(refusePathShape, fieldPath)
+	}
+	var recURLPath, liveURLPath urlPath
+	var read pathReadings
+	if k != nil {
+		recURLPath = k.urlPathOf(recPath)
+		liveURLPath = k.urlPathOf(livePath)
+		read = k.pathReadings(recURLPath)
+	}
+	if k != nil && urlNoiseClassMismatch(k.n.url, recPath, livePath) {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
+	totalPathDiffs := 0
+	for i := range recSegs {
+		if recSegs[i] != liveSegs[i] {
+			totalPathDiffs++
+		}
+	}
+	matchedAny := false
+	segIdx := -1
+	for i := 0; i < len(recSegs); i++ {
+		if recSegs[i] != "" {
+			segIdx++
+		}
+		if runLen, recDate, liveDate, ok := matchDatedFolderRun(recSegs, liveSegs, i); ok {
+			if k != nil {
+				for j := 0; j < runLen; j++ {
+					if recSegs[i+j] == liveSegs[i+j] {
+						continue
+					}
+					if len(k.mockNoise) > 0 && noiseHasURLLiteral(k.mockNoise, recSegs[i+j]) &&
+						!redactedURLValueMatches(k.mockNoise, URLRedactionSite{Kind: URLRedactionPathSegment}, recSegs[i+j], liveSegs[i+j]) {
+						return s.refuse(refuseDynamicValDifferent, fieldPath)
+					}
+					if urlNoiseClassMismatch(k.n.url, recSegs[i+j], liveSegs[i+j]) {
+						return s.refuse(refuseDynamicValDifferent, fieldPath)
+					}
+				}
+			}
+			if !s.evalValuePair(fieldPath+".date", recDate, liveDate, opts, bindings) {
+				return false
+			}
+			matchedAny = true
+			for j := 1; j < runLen; j++ {
+				if recSegs[i+j] != "" {
+					segIdx++
+				}
+			}
+			i += runLen - 1
+			continue
+		}
+		if recSegs[i] == liveSegs[i] {
+			continue
+		}
+		if recSegs[i] == "" || liveSegs[i] == "" {
+			return s.refuse(refusePathShape, fieldPath)
+		}
+		if _, envOK := envrewrite.MatchValue(ctx, recSegs[i], liveSegs[i]); envOK {
+			matchedAny = true
+			continue
+		}
+		if k != nil && len(k.clocks) == 0 && segIdx >= 0 && segIdx < len(recURLPath.segs) && segIdx < len(liveURLPath.segs) {
+			if k.segmentMayDiffer(segIdx, recURLPath, liveURLPath, read) {
+				matchedAny = true
+				continue
+			}
+		}
+		if k != nil && len(k.mockNoise) > 0 && noiseHasURLLiteral(k.mockNoise, recSegs[i]) && !redactedURLValueMatches(k.mockNoise, URLRedactionSite{Kind: URLRedactionPathSegment}, recSegs[i], liveSegs[i]) {
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
+		}
+		if k != nil && urlNoiseClassMismatch(k.n.url, recSegs[i], liveSegs[i]) {
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
+		}
+		if !s.evalDynamicSegment(fieldPath, recSegs[i], liveSegs[i], opts, bindings) {
+			if k != nil && totalPathDiffs == 1 && s.piiMaskSlotsLeft > 0 {
+				s.piiMaskSlotsLeft--
+				s.refusalReason = refuseNone
+				s.refusalPlace = ""
+				s.noteUnclear(fieldPath, "PII-masked path segment differs")
+				s.addField(fieldPath, recSegs[i])
+				matchedAny = true
+				continue
+			}
+			return false
+		}
+		matchedAny = true
+	}
+	return matchedAny
+}
+
+func parseDateFolderUint(s string, minLen, maxLen, lo, hi int) (int, bool) {
+	if len(s) < minLen || len(s) > maxLen {
+		return 0, false
+	}
+	v := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int(c-'0')
+	}
+	if v < lo || v > hi {
+		return 0, false
+	}
+	return v, true
+}
+
+// matchDatedFolderRun joins adjacent YYYY/MM/DD (3 segments) or YYYY/MM
+// (2 segments) numeric path segments starting at idx when at least one segment
+// differs, handing the joined piece to dynamicval rather than judging an
+// isolated day or month integer.
+func matchDatedFolderRun(recSegs, liveSegs []string, idx int) (int, string, string, bool) {
+	if idx+1 >= len(recSegs) || idx+1 >= len(liveSegs) {
+		return 0, "", "", false
+	}
+	if _, ok := parseDateFolderUint(recSegs[idx], 4, 4, 1970, 2100); !ok {
+		return 0, "", "", false
+	}
+	if _, ok := parseDateFolderUint(liveSegs[idx], 4, 4, 1970, 2100); !ok {
+		return 0, "", "", false
+	}
+	if _, ok := parseDateFolderUint(recSegs[idx+1], 1, 2, 1, 12); !ok {
+		return 0, "", "", false
+	}
+	if _, ok := parseDateFolderUint(liveSegs[idx+1], 1, 2, 1, 12); !ok {
+		return 0, "", "", false
+	}
+	if idx+2 < len(recSegs) && idx+2 < len(liveSegs) {
+		_, rDOK := parseDateFolderUint(recSegs[idx+2], 1, 2, 1, 31)
+		_, lDOK := parseDateFolderUint(liveSegs[idx+2], 1, 2, 1, 31)
+		if rDOK && lDOK {
+			if recSegs[idx] == liveSegs[idx] && recSegs[idx+1] == liveSegs[idx+1] && recSegs[idx+2] == liveSegs[idx+2] {
+				return 0, "", "", false
+			}
+			return 3, recSegs[idx] + "/" + recSegs[idx+1] + "/" + recSegs[idx+2], liveSegs[idx] + "/" + liveSegs[idx+1] + "/" + liveSegs[idx+2], true
+		}
+	}
+	if recSegs[idx] == liveSegs[idx] && recSegs[idx+1] == liveSegs[idx+1] {
+		return 0, "", "", false
+	}
+	return 2, recSegs[idx] + "/" + recSegs[idx+1], liveSegs[idx] + "/" + liveSegs[idx+1], true
+}
+
+// evalDynamicSegment matches a single path segment or filename, supporting both
+// whole-segment dynamic values (/orders/<uuid>) and app-minted parts embedded
+// with matching extension or prefix (/s3/<uuid>.txt, /sessions/sess:<token>,
+// /logs/2026-12-24.json). Value refusals come solely from dynamicval's
+// VerdictDifferent.
+func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if bound, conflict := bindings.lookup(recSeg, liveSeg); conflict {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	} else if bound {
+		s.boundHits++
+		s.anyLiveBound = true
+		if !dynamicval.IsCredentialFieldName(fieldPath) {
+			s.addPair(recSeg, liveSeg)
+		}
+		s.addField(fieldPath, recSeg)
+		return true
+	}
+	if strings.HasPrefix(recSeg, "http://") || strings.HasPrefix(recSeg, "https://") ||
+		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
+		return s.evalURLValue(fieldPath, recSeg, liveSeg, opts, bindings)
+	}
+	fullOpts := opts
+	fullOpts.FieldName = fieldPath
+	fullVerdict, _, _ := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
+	if fullVerdict == dynamicval.VerdictDifferent {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
+	if fullVerdict == dynamicval.VerdictAppMinted || fullVerdict == dynamicval.VerdictUnclear {
+		recCore, liveCore, stripped := stripMatchingSegmentAffixes(recSeg, liveSeg)
+		if stripped && recCore != "" && liveCore != "" && recCore != liveCore {
+			coreBound, coreConflict := bindings.lookup(recCore, liveCore)
+			if coreConflict {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
+			coreVerdict, _, _ := dynamicval.MatchValueVerdict(recCore, liveCore, fullOpts)
+			if coreBound || coreVerdict == dynamicval.VerdictAppMinted {
+				pairsBefore := len(s.pairs)
+				if !s.evalValuePair(fieldPath, recCore, liveCore, opts, bindings) {
+					return false
+				}
+				if len(s.pairs) > pairsBefore && !dynamicval.IsCredentialFieldName(fieldPath) {
+					s.addPair(recSeg, liveSeg)
+				}
+				return true
+			}
+		}
+	}
+	return s.evalValuePair(fieldPath, recSeg, liveSeg, opts, bindings)
+}
+
+func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	ru, rerr := url.Parse(recURL)
+	lu, lerr := url.Parse(liveURL)
+	if rerr != nil || lerr != nil || ru.Scheme == "" || ru.Host == "" || lu.Scheme == "" || lu.Host == "" {
+		// Unparseable URL string (for example a chat message starting with a
+		// URL followed by a newline) is judged as plain text via dynamicval.
+		return s.evalUnparseableURLAsText(fieldPath, recURL, liveURL, opts, bindings)
+	}
+	if ru.Scheme != lu.Scheme || ru.Opaque != lu.Opaque {
+		return s.refuse(refusePathShape, fieldPath)
+	}
+	matchedAny := false
+	if (ru.User == nil) != (lu.User == nil) {
+		return s.refuse(refuseMissingOrExtraKey, fieldPath+".user")
+	}
+	if ru.User != nil && ru.User.String() != lu.User.String() {
+		if !s.evalValuePair(fieldPath+".user", ru.User.String(), lu.User.String(), opts, bindings) {
+			return false
+		}
+		matchedAny = true
+	}
+	if ru.Host != lu.Host {
+		if !s.allowUnclear {
+			return false
+		}
+		rh, lh := ru.Hostname(), lu.Hostname()
+		if v, isAddr := dynamicval.MatchCallerAddrVerdict(rh, lh); isAddr {
+			if v == dynamicval.VerdictDifferent {
+				return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
+			}
+			if uv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recURL, liveURL, opts); uv == dynamicval.VerdictDifferent {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
+		} else {
+			if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recURL, liveURL, opts); v == dynamicval.VerdictDifferent {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
+			if !samePortPrivateIPv4(ru.Host, lu.Host) &&
+				rh != lh &&
+				(!isPrivateOrLoopbackIPv4(rh) || !isPrivateOrLoopbackIPv4(lh)) {
+				if hv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath+".host", rh, lh, opts); hv == dynamicval.VerdictDifferent {
+					return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
+				}
+				if urlHostLabelsDifferentByDynamicVal(fieldPath+".host", rh, lh, opts) {
+					return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
+				}
+			}
+		}
+		s.noteUnclear(fieldPath+".host", "body URL host differs")
+		s.addField(fieldPath+".host", ru.Host)
+		matchedAny = true
+	}
+	rq, rqErr := url.ParseQuery(ru.RawQuery)
+	lq, lqErr := url.ParseQuery(lu.RawQuery)
+	if ru.Path != lu.Path {
+		if !s.evalPathSegmentsAt(context.Background(), fieldPath+".path", ru.Path, lu.Path, nil, opts, bindings) {
+			return false
+		}
+		matchedAny = true
+	}
+	if rqErr != nil || lqErr != nil {
+		if !s.allowUnclear {
+			return false
+		}
+		s.noteUnclear(fieldPath+".query", "unparseable URL query")
+		s.addField(fieldPath+".query", ru.RawQuery)
+		matchedAny = true
+	} else {
+		if len(rq) != len(lq) {
+			return s.refuse(refuseMissingOrExtraKey, fieldPath+".query")
+		}
+		if !s.evalURLQueryMap(fieldPath+".query", rq, lq, opts, bindings) {
+			return false
+		}
+		if !mapsEqualURLValues(rq, lq) {
+			matchedAny = true
+		}
+	}
+	if ru.Fragment != lu.Fragment {
+		if !s.evalURLFragment(fieldPath+".fragment", ru.Fragment, lu.Fragment, opts, bindings) {
+			return false
+		}
+		matchedAny = true
+	}
+	if !matchedAny {
+		s.addField(fieldPath, "reordered")
+	}
+	return true
+}
+
+func mapsEqualURLValues(a, b url.Values) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || !slices.Equal(av, bv) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *dynamicEvalState) evalURLQueryMap(fieldPath string, rq, lq url.Values, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if len(rq) != len(lq) {
+		return s.refuse(refuseMissingOrExtraKey, fieldPath)
+	}
+	handledSigning, ok := s.evalPresignedQuerySubset(fieldPath, rq, lq, opts)
+	if !ok {
+		return false
+	}
+	keys := make([]string, 0, len(rq))
+	for k := range rq {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		rv := rq[k]
+		lv, exists := lq[k]
+		if !exists {
+			return s.refuse(refuseMissingOrExtraKey, fieldPath+"."+k)
+		}
+		if len(rv) != len(lv) {
+			return s.refuse(refuseItemCount, fieldPath+"."+k)
+		}
+		if slices.Equal(rv, lv) {
+			continue
+		}
+		lk := strings.ToLower(k)
+		if handledSigning[lk] {
+			continue
+		}
+		// Only cloud-specific signing parameters (x-amz-*, x-goog-*, skoid,
+		// sktid) that actually changed without companion signing params refuse;
+		// plain "sig" goes to dynamicval.
+		if isStrictCloudSigningQueryKey(lk) {
+			return s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+		}
+		for i := range rv {
+			if rv[i] == lv[i] {
+				continue
+			}
+			if !s.evalValuePair(fieldPath+"."+k, rv[i], lv[i], opts, bindings) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isStrictCloudSigningQueryKey(lk string) bool {
+	switch lk {
+	case "x-amz-signature", "x-amz-credential", "x-amz-algorithm", "x-amz-expires", "x-amz-signedheaders",
+		"x-goog-signature", "x-goog-credential", "x-goog-algorithm", "x-goog-expires", "x-goog-signedheaders",
+		"skoid", "sktid":
+		return true
+	}
+	return false
+}
+
+func (s *dynamicEvalState) evalURLFragment(fieldPath, recFrag, liveFrag string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	splitFrag := func(f string) (string, string, bool) {
+		if q := strings.IndexByte(f, '?'); q >= 0 {
+			return f[:q], f[q+1:], true
+		}
+		return f, "", false
+	}
+	rPath, rRawQ, rHasQ := splitFrag(recFrag)
+	lPath, lRawQ, lHasQ := splitFrag(liveFrag)
+	if rHasQ || lHasQ || (strings.Contains(recFrag, "/") && strings.Contains(liveFrag, "/")) {
+		if rHasQ != lHasQ {
+			return s.refuse(refuseMissingOrExtraKey, fieldPath)
+		}
+		if rPath != lPath {
+			if !s.evalPathSegmentsAt(context.Background(), fieldPath, rPath, lPath, nil, opts, bindings) {
+				return false
+			}
+		}
+		if rRawQ != lRawQ {
+			rq, rerr := url.ParseQuery(rRawQ)
+			lq, lerr := url.ParseQuery(lRawQ)
+			if rerr != nil || lerr != nil {
+				return s.markUnclear(fieldPath, "unparseable URL fragment query")
+			}
+			if !s.evalURLQueryMap(fieldPath+".query", rq, lq, opts, bindings) {
+				return false
+			}
+		}
+		return true
+	}
+	return s.evalValuePair(fieldPath, recFrag, liveFrag, opts, bindings)
+}
+
+func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
+	switch verdict {
+	case dynamicval.VerdictDifferent:
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	case dynamicval.VerdictAppMinted:
+		if shouldEchoDynamicKind(fieldPath, kind) {
+			s.addPair(recVal, liveVal)
+		}
+		if kind == dynamicval.KindTimestamp && isMovedClockTimePair(fieldPath, recVal, liveVal, opts) {
+			s.addTimeField(fieldPath, recVal)
+		} else {
+			s.addField(fieldPath, recVal)
+		}
+		return true
+	default:
+		if !s.allowUnclear {
+			return false
+		}
+		if !s.inNestedText && strings.ContainsAny(recVal, " \t\r\n<>\"'") && strings.ContainsAny(liveVal, " \t\r\n<>\"'") {
+			if len(recVal) <= maxDynamicTextBytes && len(liveVal) <= maxDynamicTextBytes {
+				s.inNestedText = true
+				ok := s.scanUnclearTextForURLsAndEchoes(fieldPath, recVal, liveVal, reason, opts, bindings)
+				s.inNestedText = false
+				return ok
+			}
+		}
+		return s.markUnclear(fieldPath, reason)
+	}
+}
+
+func samePortPrivateIPv4(hostA, hostB string) bool {
+	splitHostPort := func(h string) (ip, port string) {
+		if idx := strings.LastIndexByte(h, ':'); idx >= 0 {
+			return h[:idx], h[idx+1:]
+		}
+		return h, ""
+	}
+	ipA, portA := splitHostPort(hostA)
+	ipB, portB := splitHostPort(hostB)
+	return portA == portB && isPrivateIPv4Literal(ipA) && isPrivateIPv4Literal(ipB)
+}
+
+func isPrivateOrLoopbackIPv4(s string) bool {
+	if isPrivateIPv4Literal(s) {
+		return true
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 4 || parts[0] != "127" {
+		return false
+	}
+	for _, p := range parts[1:] {
+		if len(p) == 0 || len(p) > 3 || !isAllDigits(p) {
+			return false
+		}
+		v, err := strconv.Atoi(p)
+		if err != nil || v < 0 || v > 255 {
+			return false
+		}
+	}
+	return true
+}
+
+// urlHostLabelsDifferentByDynamicVal checks differing dot-separated hostname
+// labels with dynamicval so static domain swaps (e.g. acme.example.com vs
+// evil.example.com) are refused by dynamicval's VerdictDifferent while dynamic
+// container IDs and pod names remain unclear.
+func urlHostLabelsDifferentByDynamicVal(fieldPath, rh, lh string, opts dynamicval.Options) bool {
+	if rh == "" || lh == "" || rh == lh {
+		return false
+	}
+	if net.ParseIP(rh) != nil || net.ParseIP(lh) != nil {
+		return false
+	}
+	rl := strings.Split(strings.ToLower(rh), ".")
+	ll := strings.Split(strings.ToLower(lh), ".")
+	if len(rl) != len(ll) {
+		return false
+	}
+	for i := range rl {
+		if rl[i] == ll[i] {
+			continue
+		}
+		if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, rl[i], ll[i], opts); v == dynamicval.VerdictDifferent {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivateIPv4Literal(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) != 4 {
+		return false
+	}
+	var oct [4]int
+	for i, p := range parts {
+		if len(p) == 0 || len(p) > 3 || !isAllDigits(p) {
+			return false
+		}
+		v, err := strconv.Atoi(p)
+		if err != nil || v < 0 || v > 255 {
+			return false
+		}
+		oct[i] = v
+	}
+	return oct[0] == 10 ||
+		(oct[0] == 172 && oct[1] >= 16 && oct[1] <= 31) ||
+		(oct[0] == 192 && oct[1] == 168)
+}
+
+func isFileExtSegment(s string, dotIdx int) bool {
+	if dotIdx <= 0 || len(s)-dotIdx < 2 || len(s)-dotIdx > 6 {
+		return false
+	}
+	if isAllDigits(s[:dotIdx]) {
+		return false
+	}
+	ext := s[dotIdx+1:]
+	switch ext {
+	case "mp3", "mp4", "m4a", "3gp", "7z", "bz2", "lz4", "p12", "h264", "wma", "ogg":
+		return true
+	}
+	if len(ext) < 2 || len(ext) > 5 {
+		return false
+	}
+	for i := 0; i < len(ext); i++ {
+		if ext[i] < 'a' || ext[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+func stripMatchingFileExtensions(recSeg, liveSeg string) (recStem, liveStem string, changed bool) {
+	if strings.HasPrefix(recSeg, "http://") || strings.HasPrefix(recSeg, "https://") ||
+		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
+		return recSeg, liveSeg, false
+	}
+	r, l := recSeg, liveSeg
+	for {
+		ri := strings.LastIndexByte(r, '.')
+		li := strings.LastIndexByte(l, '.')
+		if ri <= 0 || li <= 0 {
+			break
+		}
+		if !isFileExtSegment(r, ri) || !isFileExtSegment(l, li) || r[ri:] != l[li:] {
+			break
+		}
+		r, l = r[:ri], l[:li]
+		changed = true
+	}
+	return r, l, changed
+}
+
+func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore string, changed bool) {
+	r, l, changed := stripMatchingFileExtensions(recSeg, liveSeg)
+	if strings.HasPrefix(recSeg, "http://") || strings.HasPrefix(recSeg, "https://") ||
+		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
+		return recSeg, liveSeg, false
+	}
+	// Strip matching plain-word delimiter-started suffixes (e.g. "_orders",
+	// "-daily", ":v1") so embedded dates like "rate_limit_2026-12-23_orders"
+	// expose their inner date core without splitting UUIDs.
+	for !dynamicval.IsUUID(r) || !dynamicval.IsUUID(l) {
+		strippedOne := false
+		for _, sep := range []byte{'_', ':', '-'} {
+			ri := strings.LastIndexByte(r, sep)
+			li := strings.LastIndexByte(l, sep)
+			if ri >= 6 && li >= 6 && r[ri:] == l[li:] && isLabelWord(r[ri+1:]) {
+				r, l = r[:ri], l[:li]
+				changed = true
+				strippedOne = true
+				break
+			}
+		}
+		if !strippedOne {
+			break
+		}
+	}
+	// Strip matching alphabetic label prefixes (e.g. "sess:", "lock_", "obj-",
+	// "token=", "app_events_", "rate_limit_") without splitting UUIDs that
+	// happen to share an opening hex group.
+	for !dynamicval.IsUUID(r) || !dynamicval.IsUUID(l) {
+		strippedOne := false
+		for _, sep := range []byte{':', '_', '-', '='} {
+			ri := strings.IndexByte(r, sep)
+			li := strings.IndexByte(l, sep)
+			if ri > 0 && ri == li && r[:ri+1] == l[:li+1] && isLabelWord(r[:ri]) && len(r)-ri-1 >= 6 && len(l)-li-1 >= 6 {
+				r, l = r[ri+1:], l[li+1:]
+				changed = true
+				strippedOne = true
+				break
+			}
+		}
+		if !strippedOne {
+			break
+		}
+	}
+	return r, l, changed
+}
+
+func hasAWSChunkedLiveHeader(hdr map[string][]string) bool {
+	for k, vals := range hdr {
+		if !strings.EqualFold(k, "Content-Encoding") {
+			continue
+		}
+		for _, v := range vals {
+			for _, part := range strings.Split(v, ",") {
+				if strings.EqualFold(strings.TrimSpace(part), "aws-chunked") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func unwrapAWSChunkedIfFramed(r *models.HTTPReq, input *req, recBytes, liveBytes []byte) ([]byte, []byte, bool) {
+	recFramed := (r != nil && integrations.HasAWSChunkedEncoding(r.Header)) || bytes.Contains(recBytes, []byte(";chunk-signature="))
+	liveFramed := (input != nil && hasAWSChunkedLiveHeader(input.header)) || bytes.Contains(liveBytes, []byte(";chunk-signature="))
+	if !recFramed && !liveFramed {
+		return recBytes, liveBytes, false
+	}
+	rOut, lOut := recBytes, liveBytes
+	unwrapped := false
+	if recFramed {
+		if dec, ok := integrations.DecodeAWSChunked(recBytes); ok {
+			rOut = dec
+			unwrapped = true
+		}
+	}
+	if liveFramed {
+		if dec, ok := integrations.DecodeAWSChunked(liveBytes); ok {
+			lOut = dec
+			unwrapped = true
+		}
+	}
+	return rOut, lOut, unwrapped
+}
+
+func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if r == nil {
+		return s.markUnclear("body", "missing recorded HTTP request")
+	}
+	if r.BodyUndecoded {
+		if bytes.Equal(r.BodyRaw, input.body) {
+			return true
+		}
+		return s.markUnclear("body", "undecoded request body")
+	}
+	recBytes := recordedBody(r)
+	liveBytes := input.body
+	if bytes.Equal(recBytes, liveBytes) {
+		return true
+	}
+	awsUnwrapped := false
+	if rUn, lUn, unwrapped := unwrapAWSChunkedIfFramed(r, input, recBytes, liveBytes); unwrapped {
+		if bytes.Equal(rUn, lUn) {
+			s.addField("body", "aws-chunked")
+			return true
+		}
+		recBytes, liveBytes = rUn, lUn
+		awsUnwrapped = true
+	}
+	recCT := headerValue(r.Header, "Content-Type")
+	liveCT := input.header.Get("Content-Type")
+	mt := mediaTypeKey(recCT)
+	if mt == "application/x-www-form-urlencoded" && !variables.IsJSONDoc(string(recBytes)) && !variables.IsJSONDoc(string(liveBytes)) {
+		return s.evalFormBody("body", string(recBytes), string(liveBytes), k, opts, bindings)
+	}
+	if isMultipartMediaType(mt) {
+		return s.evalMultipartBody("body", recCT, recBytes, liveCT, liveBytes, k, opts, bindings)
+	}
+	if strings.HasSuffix(mt, "ndjson") {
+		return s.evalNDJSONBody("body", recBytes, liveBytes, k, opts, bindings)
+	}
+	if mt == "application/json" || strings.HasSuffix(mt, "+json") ||
+		(variables.IsJSONDoc(string(recBytes)) && variables.IsJSONDoc(string(liveBytes))) {
+		var (
+			rv, lv   interface{}
+			rok, lok bool
+		)
+		if !awsUnwrapped {
+			rv, rok = recordedJSONDoc(r)
+			lv, lok = input.decodedJSON()
+		} else {
+			rv, rok = decodeJSONDoc(recBytes)
+			lv, lok = decodeJSONDoc(liveBytes)
+		}
+		if rok && lok {
+			matchedAny := false
+			if !s.evalJSONValues("body", "", false, rv, lv, k, opts, bindings, &matchedAny) {
+				return false
+			}
+			if !matchedAny {
+				s.addField("body", "reordered")
+			}
+			return true
+		}
+		if !rok && !lok {
+			if isNDJSONLines(recBytes, liveBytes) {
+				return s.evalNDJSONBody("body", recBytes, liveBytes, k, opts, bindings)
+			}
+			return s.markUnclear("body", "unparseable JSON request body")
+		}
+		return s.refuse(refusePathShape, "body")
+	}
+	if len(recBytes) > maxDynamicBodyBytes || len(liveBytes) > maxDynamicBodyBytes {
+		return s.markUnclear("body", "request body exceeds dynamic comparison size limit")
+	}
+	return s.evalBodyByMediaType("body", recCT, recBytes, liveCT, liveBytes, k, opts, bindings)
+}
+
+func isNDJSONMediaTypeOrLines(mt string, recBytes, liveBytes []byte) bool {
+	if strings.HasSuffix(mt, "ndjson") {
+		return true
+	}
+	if mt != "application/json" && !strings.HasSuffix(mt, "+json") {
+		return false
+	}
+	if !bytes.ContainsRune(recBytes, '\n') || !bytes.ContainsRune(liveBytes, '\n') {
+		return false
+	}
+	if _, rok := decodeJSONDoc(recBytes); rok {
+		return false
+	}
+	if _, lok := decodeJSONDoc(liveBytes); lok {
+		return false
+	}
+	return looksLikeNDJSON(recBytes) && looksLikeNDJSON(liveBytes)
+}
+
+func isNDJSONLines(recBytes, liveBytes []byte) bool {
+	if !bytes.ContainsRune(recBytes, '\n') || !bytes.ContainsRune(liveBytes, '\n') {
+		return false
+	}
+	return looksLikeNDJSON(recBytes) && looksLikeNDJSON(liveBytes)
+}
+
+func looksLikeNDJSON(b []byte) bool {
+	lines := bytes.Split(b, []byte{'\n'})
+	count := 0
+	for _, line := range lines {
+		t := bytes.TrimSpace(line)
+		if len(t) == 0 {
+			continue
+		}
+		if _, ok := decodeJSONDoc(t); !ok {
+			return false
+		}
+		count++
+	}
+	return count >= 2
+}
+
+func (s *dynamicEvalState) evalBodyByMediaType(
+	prefix string,
+	recCT string, recBytes []byte,
+	liveCT string, liveBytes []byte,
+	k *strictKnown,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+) bool {
+	if bytes.Equal(recBytes, liveBytes) {
+		return true
+	}
+	mt := mediaTypeKey(recCT)
+	switch {
+	case mt == "application/x-www-form-urlencoded" && !variables.IsJSONDoc(string(recBytes)) && !variables.IsJSONDoc(string(liveBytes)):
+		return s.evalFormBody(prefix, string(recBytes), string(liveBytes), k, opts, bindings)
+	case isMultipartMediaType(mt):
+		return s.evalMultipartBody(prefix, recCT, recBytes, liveCT, liveBytes, k, opts, bindings)
+	case mt == "application/http":
+		return s.evalEmbeddedHTTPPart(prefix, recBytes, liveBytes, opts, bindings)
+	case isNDJSONMediaTypeOrLines(mt, recBytes, liveBytes):
+		return s.evalNDJSONBody(prefix, recBytes, liveBytes, k, opts, bindings)
+	case mt == "application/json" || strings.HasSuffix(mt, "+json") || (variables.IsJSONDoc(string(recBytes)) && variables.IsJSONDoc(string(liveBytes))):
+		return s.evalJSONBody(prefix, recBytes, liveBytes, k, opts, bindings)
+	case isXMLMediaType(mt) || (looksLikeXML(recBytes) && looksLikeXML(liveBytes)):
+		return s.evalXMLBody(prefix, recBytes, liveBytes, opts, bindings)
+	case isBinaryBody(mt, recBytes) && isBinaryBody(mt, liveBytes):
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "binary request body")
+	case isBinaryBody(mt, recBytes) != isBinaryBody(mt, liveBytes):
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unknown request body framing")
+	case isTextMediaType(mt) || (mt == "" && isUTF8Text(recBytes) && isUTF8Text(liveBytes)):
+		return s.evalPlainTextBody(prefix, recBytes, liveBytes, opts, bindings)
+	default:
+		if rUn, lUn, unwrapped := unwrapAWSChunkedIfFramed(nil, nil, recBytes, liveBytes); unwrapped {
+			if bytes.Equal(rUn, lUn) {
+				s.addField(prefix, "aws-chunked")
+				return true
+			}
+			recBytes, liveBytes = rUn, lUn
+		}
+		if isUTF8Text(recBytes) && isUTF8Text(liveBytes) {
+			return s.evalPlainTextBody(prefix, recBytes, liveBytes, opts, bindings)
+		}
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unknown request body framing")
+	}
+}
+
+func isXMLMediaType(mt string) bool {
+	return mt == "application/xml" || mt == "text/xml" || strings.HasSuffix(mt, "+xml")
+}
+
+func looksLikeXML(b []byte) bool {
+	t := bytes.TrimSpace(b)
+	return len(t) >= 3 && t[0] == '<' && t[len(t)-1] == '>'
+}
+
+func isTextMediaType(mt string) bool {
+	return strings.HasPrefix(mt, "text/")
+}
+
+func (s *dynamicEvalState) evalEmbeddedHTTPPart(prefix string, recBytes, liveBytes []byte, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	rReq, rOK := parseInnerHTTPRequest(recBytes)
+	lReq, lOK := parseInnerHTTPRequest(liveBytes)
+	if !rOK || !lOK {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unparseable embedded HTTP part")
+	}
+	if rReq.method != lReq.method {
+		return s.refuse(refuseMethod, prefix+".method")
+	}
+	if rReq.url.Path != lReq.url.Path {
+		if !s.evalPathSegmentsAt(context.Background(), prefix+".path", rReq.url.Path, lReq.url.Path, nil, opts, bindings) {
+			return false
+		}
+	}
+	rq, rqErr := url.ParseQuery(rReq.url.RawQuery)
+	lq, lqErr := url.ParseQuery(lReq.url.RawQuery)
+	if rqErr != nil || lqErr != nil {
+		if !s.allowUnclear {
+			return false
+		}
+		s.noteUnclear(prefix+".query", "unparseable embedded HTTP query")
+		s.addField(prefix+".query", rReq.url.RawQuery)
+	} else if !mapsEqualURLValues(rq, lq) {
+		if !s.evalURLQueryMap(prefix+".query", rq, lq, opts, bindings) {
+			return false
+		}
+	}
+	// Enforce inner request-meaning headers just like strict_multipart.go.
+	recSem := make(map[string]string)
+	for hk, vs := range rReq.header {
+		lk := strings.ToLower(hk)
+		if innerSemanticHeader(lk) {
+			recSem[lk] = strings.Join(vs, ",")
+		}
+	}
+	liveSem := make(map[string][]string)
+	for hk, vs := range lReq.header {
+		lk := strings.ToLower(hk)
+		if innerSemanticHeader(lk) {
+			liveSem[lk] = append(liveSem[lk], vs...)
+		}
+	}
+	semNames := make(map[string]bool, len(recSem)+len(liveSem))
+	for name := range recSem {
+		semNames[name] = true
+	}
+	for name := range liveSem {
+		semNames[name] = true
+	}
+	for _, name := range sortedNames(semNames) {
+		rv, inRec := recSem[name]
+		lvs, inLive := liveSem[name]
+		switch {
+		case inRec && !inLive, !inRec && inLive:
+			return s.refuse(refuseMeaningHeader, prefix+".header."+name)
+		case !sameHeaderValue(name, rv, lvs):
+			if name == "x-amz-copy-source" {
+				if !s.evalCopySourceHeader(s.ctx, rv, strings.Join(lvs, ","), opts, bindings) {
+					return false
+				}
+			} else {
+				return s.refuse(refuseMeaningHeader, prefix+".header."+name)
+			}
+		}
+	}
+	recBody := bytes.TrimRight(rReq.body, "\r\n")
+	liveBody := bytes.TrimRight(lReq.body, "\r\n")
+	if !bytes.Equal(recBody, liveBody) {
+		if !s.evalBodyByMediaType(prefix+".body", rReq.header.Get("Content-Type"), recBody, lReq.header.Get("Content-Type"), liveBody, nil, opts, bindings) {
+			return false
+		}
+	}
+	if len(s.fields) == 0 {
+		s.addField(prefix, "http")
+	}
+	return true
+}
+
+func isUTF8Text(b []byte) bool {
+	return len(b) > 0 && bytes.IndexByte(b, 0) < 0 && utf8.Valid(b)
+}
+
+func (s *dynamicEvalState) evalFormValueSlice(path, key string, rvals, lvals []string, redacted map[string]bool, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	guarded := k != nil && k.guards(key)
+	if sameMembers(rvals, lvals) || (k != nil && !guarded && (k.learnedAt(path, "") || redacted[key])) {
+		return true
+	}
+	if k != nil && !guarded && len(rvals) == 1 && len(lvals) == 1 {
+		if _, ok := envrewrite.MatchValue(k.envCtx, rvals[0], lvals[0]); ok {
+			return true
+		}
+	}
+	if k != nil {
+		covered, refusal := k.fieldCovers(key, k.unredacted(rvals), lvals)
+		if covered {
+			return true
+		}
+		if refusal != nil {
+			return s.refuse(refuseDynamicValDifferent, path)
+		}
+	}
+	if len(rvals) != len(lvals) {
+		return s.refuse(refuseItemCount, path)
+	}
+	for i := range rvals {
+		if rvals[i] == lvals[i] {
+			continue
+		}
+		if !s.evalValuePair(path, rvals[i], lvals[i], opts, bindings) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	rf, rerr := url.ParseQuery(recBody)
+	lf, lerr := url.ParseQuery(liveBody)
+	if rerr != nil || lerr != nil {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unparseable form request body")
+	}
+	var redacted map[string]bool
+	if k != nil {
+		redacted = k.redactedFormKeys(recBody)
+	}
+	names := make(map[string]bool, len(rf)+len(lf))
+	for key := range rf {
+		names[key] = true
+	}
+	for key := range lf {
+		names[key] = true
+	}
+	var unmatchedRec, unmatchedLive []string
+	for _, key := range sortedNames(names) {
+		path := prefix + "." + key
+		rvals, inRec := rf[key]
+		lvals, inLive := lf[key]
+		if k != nil && ((inRec && k.n.body.Covers(key, "", false)) || (!inRec && k.n.body.CoversAdded(key))) {
+			continue
+		}
+		if !inLive {
+			if k != nil && len(rvals) == 1 && !k.guards(key) {
+				if _, ok := envrewrite.MatchEmptied(k.envCtx, rvals[0]); ok {
+					continue
+				}
+			}
+			unmatchedRec = append(unmatchedRec, key)
+			continue
+		}
+		if !inRec {
+			unmatchedLive = append(unmatchedLive, key)
+			continue
+		}
+		if !s.evalFormValueSlice(path, key, rvals, lvals, redacted, k, opts, bindings) {
+			return false
+		}
+	}
+	if len(unmatchedRec) != len(unmatchedLive) {
+		return s.refuse(refuseMissingOrExtraKey, prefix)
+	}
+	if len(unmatchedRec) == 1 {
+		rk, lk := unmatchedRec[0], unmatchedLive[0]
+		if !s.evalDynamicSegment(prefix+".<key>", rk, lk, opts, bindings) {
+			return false
+		}
+		if !s.evalFormValueSlice(prefix+"."+rk, rk, rf[rk], lf[lk], redacted, k, opts, bindings) {
+			return false
+		}
+	} else if len(unmatchedRec) >= 2 {
+		bothPlain := stringSliceHasPlainWord(unmatchedRec) && stringSliceHasPlainWord(unmatchedLive)
+		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
+		matchedEdges, status := matchBipartiteOutcomes(len(unmatchedRec), len(unmatchedLive), func(ri, lj int) dynMatchOutcome {
+			rk, lk := unmatchedRec[ri], unmatchedLive[lj]
+			crossPair := isPlainWordForListPairing(rk) != isPlainWordForListPairing(lk)
+			if bothPlain && crossPair {
+				return dynMatchOutcome{}
+			}
+			probe := &dynamicEvalState{
+				ctx:             s.ctx,
+				allowUnclear:    s.allowUnclear,
+				inPairProbe:     true,
+				inNestedText:    s.inNestedText,
+				nestedJSONDepth: s.nestedJSONDepth,
+			}
+			if !probe.evalDynamicSegment(prefix+".<key>", rk, lk, opts, bindings) {
+				return dynMatchOutcome{}
+			}
+			if !probe.evalFormValueSlice(prefix+"."+rk, rk, rf[rk], lf[lk], redacted, k, opts, bindings) {
+				return dynMatchOutcome{}
+			}
+			return dynMatchOutcome{
+				matched:            true,
+				liveIdx:            lj,
+				rememberedHits:     probe.boundHits,
+				anyUnclear:         probe.anyUnclear,
+				plainWordCrossPair: crossPair,
+				dynDiffs:           len(probe.fields),
+			}
+		}, canceled)
+		if status == bipartiteBudget {
+			if !s.allowUnclear {
+				return false
+			}
+			return s.markUnclear(prefix, "form key comparison budget reached")
+		}
+		if status != bipartiteMatched {
+			return s.refuse(refuseDynamicValDifferent, prefix)
+		}
+		for ri, rk := range unmatchedRec {
+			lk := unmatchedLive[matchedEdges[ri].liveIdx]
+			if !s.evalDynamicSegment(prefix+".<key>", rk, lk, opts, bindings) {
+				return false
+			}
+			if !s.evalFormValueSlice(prefix+"."+rk, rk, rf[rk], lf[lk], redacted, k, opts, bindings) {
+				return false
+			}
+		}
+	}
+	if len(s.fields) == 0 {
+		s.addField(prefix, "reordered")
+	}
+	return true
+}
+
+func (s *dynamicEvalState) evalNDJSONBody(prefix string, recBytes, liveBytes []byte, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	splitNonEmpty := func(b []byte) [][]byte {
+		raw := bytes.Split(b, []byte{'\n'})
+		out := make([][]byte, 0, len(raw))
+		for _, line := range raw {
+			t := bytes.TrimSpace(line)
+			if len(t) > 0 {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	rLines := splitNonEmpty(recBytes)
+	lLines := splitNonEmpty(liveBytes)
+	if len(rLines) == 0 && len(lLines) == 0 {
+		return s.markUnclear(prefix, "empty NDJSON body")
+	}
+	if len(rLines) != len(lLines) {
+		return s.refuse(refuseItemCount, prefix)
+	}
+	matchedAny := false
+	for i := range rLines {
+		if bytes.Equal(rLines[i], lLines[i]) {
+			continue
+		}
+		rv, rok := decodeJSONDoc(rLines[i])
+		lv, lok := decodeJSONDoc(lLines[i])
+		linePrefix := prefix + "[" + strconv.Itoa(i) + "]"
+		if !rok && !lok {
+			if !s.evalPlainTextBody(linePrefix, rLines[i], lLines[i], opts, bindings) {
+				return false
+			}
+			matchedAny = true
+			continue
+		}
+		if rok != lok {
+			return s.refuse(refusePathShape, linePrefix)
+		}
+		lineMatched := false
+		if !s.evalJSONValues(linePrefix, "", false, rv, lv, k, opts, bindings, &lineMatched) {
+			return false
+		}
+		if lineMatched {
+			matchedAny = true
+		}
+	}
+	if !matchedAny {
+		s.addField(prefix, "reordered")
+	}
+	return true
+}
+
+func (s *dynamicEvalState) evalJSONBody(prefix string, recBytes, liveBytes []byte, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	rv, rok := decodeJSONDoc(recBytes)
+	lv, lok := decodeJSONDoc(liveBytes)
+	if !rok && !lok {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unparseable JSON body")
+	}
+	if rok != lok {
+		return s.refuse(refusePathShape, prefix)
+	}
+	risk := ""
+	if prefix != "body" && strings.HasPrefix(prefix, "body.") {
+		risk = strings.TrimPrefix(prefix, "body.")
+	}
+	matchedAny := false
+	if !s.evalJSONValues(prefix, risk, false, rv, lv, k, opts, bindings, &matchedAny) {
+		return false
+	}
+	if !matchedAny {
+		s.addField(prefix, "reordered")
+	}
+	return true
+}
+
+func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l interface{}, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot, matchedAny *bool) bool {
+	name := "body"
+	guarded, liveOK := false, false
+	if k != nil && risk != "" {
+		name = "body." + risk
+		recOK := k.n.body.Covers(risk, scalarText(r), isScalar(r))
+		liveOK = k.n.body.Covers(risk, scalarText(l), isScalar(l))
+		if recOK && liveOK {
+			return true
+		}
+		recHeld := !isScalar(r) || !k.redacted(scalarText(r))
+		if refusal := k.bodyRefusal(risk, outside(!liveOK, valueShape(l, true)), outside(!recOK && recHeld, valueShape(r, true))); refusal != nil {
+			guarded = true
+		}
+	}
+	if k != nil && isScalar(r) && k.redacted(scalarText(r)) && (!guarded || liveOK) {
+		return true
+	}
+	if k != nil {
+		learned = !guarded && !k.noiseBarred(exact) && (learned || k.learnedAt(exact, name))
+	}
+	if jsonKind(r) != jsonKind(l) {
+		if k != nil && !guarded && !k.noiseBarred(exact) && l == nil {
+			if rs, okR := r.(string); okR {
+				if _, ok := envrewrite.MatchEmptied(k.envCtx, rs); ok {
+					return true
+				}
+			}
+		}
+		return s.refuse(refusePathShape, exact)
+	}
+	switch rv := r.(type) {
+	case map[string]interface{}:
+		lv, ok := l.(map[string]interface{})
+		if !ok {
+			return s.refuse(refusePathShape, exact)
+		}
+		keys := make(map[string]bool, len(rv)+len(lv))
+		for key := range rv {
+			keys[key] = true
+		}
+		for key := range lv {
+			keys[key] = true
+		}
+		var unmatchedRec, unmatchedLive []string
+		for _, key := range sortedNames(keys) {
+			childRisk := key
+			if risk != "" {
+				childRisk = risk + "." + key
+			}
+			rc, inRec := rv[key]
+			lc, inLive := lv[key]
+			switch {
+			case inRec && inLive:
+				if !s.evalJSONValues(exact+"."+key, childRisk, learned, rc, lc, k, opts, bindings, matchedAny) {
+					return false
+				}
+			case k != nil && inRec && (k.n.body.Covers(childRisk, scalarText(rc), false) || (isScalar(rc) && k.redacted(scalarText(rc)) && !k.guards(childRisk))),
+				k != nil && !inRec && k.n.body.CoversAdded(childRisk):
+				continue
+			case inRec && !inLive:
+				if k != nil && !k.guards(childRisk) {
+					if rs, okR := rc.(string); okR {
+						if _, ok := envrewrite.MatchEmptied(k.envCtx, rs); ok {
+							continue
+						}
+					}
+				}
+				unmatchedRec = append(unmatchedRec, key)
+			case !inRec && inLive:
+				unmatchedLive = append(unmatchedLive, key)
+			default:
+				return s.refuse(refuseMissingOrExtraKey, exact+"."+key)
+			}
+		}
+		if len(unmatchedRec) == 0 && len(unmatchedLive) == 0 {
+			return true
+		}
+		if len(unmatchedRec) != len(unmatchedLive) {
+			return s.refuse(refuseMissingOrExtraKey, exact)
+		}
+		if len(unmatchedRec) == 1 {
+			rk, lk := unmatchedRec[0], unmatchedLive[0]
+			childRisk := rk
+			if risk != "" {
+				childRisk = risk + "." + rk
+			}
+			if !s.evalDynamicSegment(exact+".<key>", rk, lk, opts, bindings) {
+				return false
+			}
+			*matchedAny = true
+			return s.evalJSONValues(exact+"."+rk, childRisk, learned, rv[rk], lv[lk], k, opts, bindings, matchedAny)
+		}
+		bothPlainKeys := stringSliceHasPlainWord(unmatchedRec) && stringSliceHasPlainWord(unmatchedLive)
+		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
+		matchedEdges, status := matchBipartiteOutcomes(len(unmatchedRec), len(unmatchedLive), func(ri, lj int) dynMatchOutcome {
+			rk, lk := unmatchedRec[ri], unmatchedLive[lj]
+			crossPair := isPlainWordForListPairing(rk) != isPlainWordForListPairing(lk)
+			if bothPlainKeys && crossPair {
+				return dynMatchOutcome{}
+			}
+			childRisk := rk
+			if risk != "" {
+				childRisk = risk + "." + rk
+			}
+			probe := &dynamicEvalState{
+				ctx:             s.ctx,
+				allowUnclear:    s.allowUnclear,
+				inPairProbe:     true,
+				inNestedText:    s.inNestedText,
+				nestedJSONDepth: s.nestedJSONDepth,
+			}
+			if !probe.evalDynamicSegment(exact+".<key>", rk, lk, opts, bindings) {
+				return dynMatchOutcome{}
+			}
+			probeMatched := false
+			if !probe.evalJSONValues(exact+"."+rk, childRisk, learned, rv[rk], lv[lk], k, opts, bindings, &probeMatched) {
+				return dynMatchOutcome{}
+			}
+			return dynMatchOutcome{
+				matched:            true,
+				liveIdx:            lj,
+				rememberedHits:     probe.boundHits,
+				anyUnclear:         probe.anyUnclear,
+				plainWordCrossPair: crossPair,
+				dynDiffs:           len(probe.fields),
+			}
+		}, canceled)
+		if status == bipartiteBudget {
+			if !s.allowUnclear {
+				return false
+			}
+			*matchedAny = true
+			return s.markUnclear(exact, "object key comparison budget reached")
+		}
+		if status != bipartiteMatched {
+			return s.refuse(refuseDynamicValDifferent, exact)
+		}
+		for ri, rk := range unmatchedRec {
+			lk := unmatchedLive[matchedEdges[ri].liveIdx]
+			childRisk := rk
+			if risk != "" {
+				childRisk = risk + "." + rk
+			}
+			if !s.evalDynamicSegment(exact+".<key>", rk, lk, opts, bindings) {
+				return false
+			}
+			*matchedAny = true
+			if !s.evalJSONValues(exact+"."+rk, childRisk, learned, rv[rk], lv[lk], k, opts, bindings, matchedAny) {
+				return false
+			}
+		}
+		return true
+	case []interface{}:
+		lv, ok := l.([]interface{})
+		if !ok {
+			return s.refuse(refusePathShape, exact)
+		}
+		// Jackson Java LocalDate ([YYYY,M,D]) and LocalDateTime
+		// ([YYYY,M,D,h,m], [YYYY,M,D,h,m,s], [YYYY,M,D,h,m,s,nanos]) serialize
+		// as integer arrays and may omit trailing :00 seconds or 0 nanos.
+		if rISO, rKind, okR := formatJavaDateArray(rv); okR {
+			if lISO, lKind, okL := formatJavaDateArray(lv); okL && rKind == lKind {
+				if rISO == lISO {
+					return true
+				}
+				if !s.evalValuePair(exact, rISO, lISO, opts, bindings) {
+					return false
+				}
+				*matchedAny = true
+				return true
+			}
+		}
+		if len(rv) != len(lv) {
+			return s.refuse(refuseItemCount, exact)
+		}
+		elemRisk := risk + "[]"
+		snapFields := len(s.fields)
+		snapRecVals := len(s.recVals)
+		snapPairs := len(s.pairs)
+		snapBound := s.boundHits
+		snapAnyLiveBound := s.anyLiveBound
+		snapUnclear := s.anyUnclear
+		snapUnclearNonMeasured := s.unclearNonMeasured
+		snapUnclearField := s.unclearField
+		snapUnclearReason := s.unclearReason
+		snapRefusalReason := s.refusalReason
+		snapRefusalPlace := s.refusalPlace
+		snapMatched := *matchedAny
+
+		inOrderBothPlain := len(rv) >= 2 && anySliceDiffHasPlainWord(rv, lv)
+		inOrderOK := true
+		for i := range rv {
+			elemExact := exact + "[" + strconv.Itoa(i) + "]"
+			if inOrderBothPlain {
+				if rs, okR := rv[i].(string); okR {
+					if ls, okL := lv[i].(string); okL && rs != ls && isPlainWordForListPairing(rs) != isPlainWordForListPairing(ls) {
+						excused := k != nil && (k.redacted(rs) || k.learnedAt(elemExact, "body."+elemRisk))
+						if !excused && k != nil {
+							_, excused = envrewrite.MatchValue(k.envCtx, rs, ls)
+						}
+						if !excused {
+							inOrderOK = false
+							break
+						}
+					}
+				}
+			}
+			if !s.evalJSONValues(elemExact, elemRisk, learned, rv[i], lv[i], k, opts, bindings, matchedAny) {
+				inOrderOK = false
+				break
+			}
+		}
+		if inOrderOK {
+			return true
+		}
+		inOrderRefusalReason := s.refusalReason
+		inOrderRefusalPlace := s.refusalPlace
+		// Roll back partial in-order state before trying bounded unordered match.
+		s.fields = s.fields[:snapFields]
+		s.recVals = s.recVals[:snapRecVals]
+		if len(s.pairs) > snapPairs {
+			s.pairs = s.pairs[:snapPairs]
+			if s.seenPair != nil {
+				clear(s.seenPair)
+				for _, p := range s.pairs {
+					s.seenPair[p.recorded+"\x00"+p.live] = true
+				}
+			}
+		}
+		s.boundHits = snapBound
+		s.anyLiveBound = snapAnyLiveBound
+		s.anyUnclear = snapUnclear
+		s.unclearNonMeasured = snapUnclearNonMeasured
+		s.unclearField = snapUnclearField
+		s.unclearReason = snapUnclearReason
+		s.refusalReason = snapRefusalReason
+		s.refusalPlace = snapRefusalPlace
+		*matchedAny = snapMatched
+
+		n := len(rv)
+		if n < 2 {
+			if inOrderRefusalReason != refuseNone {
+				return s.refuse(inOrderRefusalReason, inOrderRefusalPlace)
+			}
+			return s.refuse(refuseDynamicValDifferent, exact)
+		}
+		liveBuckets := make(map[string][]int, n)
+		canonOK := true
+		for j := 0; j < n; j++ {
+			kb, err := json.Marshal(lv[j])
+			if err != nil {
+				canonOK = false
+				break
+			}
+			ks := string(kb)
+			liveBuckets[ks] = append(liveBuckets[ks], j)
+		}
+		var unRec, unLive []int
+		if canonOK {
+			liveUsed := make([]bool, n)
+			unRec = make([]int, 0, n)
+			for i := 0; i < n; i++ {
+				kb, err := json.Marshal(rv[i])
+				if err != nil {
+					canonOK = false
+					break
+				}
+				ks := string(kb)
+				if q := liveBuckets[ks]; len(q) > 0 {
+					liveUsed[q[0]] = true
+					liveBuckets[ks] = q[1:]
+				} else {
+					unRec = append(unRec, i)
+				}
+			}
+			if canonOK {
+				unLive = make([]int, 0, len(unRec))
+				for j := 0; j < n; j++ {
+					if !liveUsed[j] {
+						unLive = append(unLive, j)
+					}
+				}
+			}
+		}
+		if !canonOK {
+			unRec = make([]int, n)
+			unLive = make([]int, n)
+			for i := 0; i < n; i++ {
+				unRec[i] = i
+				unLive[i] = i
+			}
+		}
+		if len(unRec) == 0 {
+			return true
+		}
+		if len(unRec) != len(unLive) {
+			return s.refuse(refuseItemCount, exact)
+		}
+		if len(unRec) == 1 {
+			return s.evalJSONValues(exact+"["+strconv.Itoa(unRec[0])+"]", elemRisk, learned, rv[unRec[0]], lv[unLive[0]], k, opts, bindings, matchedAny)
+		}
+		// When n*n exceeds the quadratic bipartite pair budget, first compare
+		// position i with i to the end so positional matches are committed and
+		// only the remaining differing indices are paired (refusing a changed
+		// business field whenever at most 64 positions differ).
+		if len(unRec)*len(unLive) > maxBipartitePairChecks && len(unRec) == len(unLive) {
+			remRec := make([]int, 0, len(unRec))
+			remLive := make([]int, 0, len(unLive))
+			for idx := range unRec {
+				if idx&63 == 0 && s.ctx != nil && s.ctx.Err() != nil {
+					return false
+				}
+				ri, li := unRec[idx], unLive[idx]
+				probe := &dynamicEvalState{
+					ctx:             s.ctx,
+					allowUnclear:    s.allowUnclear,
+					inPairProbe:     true,
+					inNestedText:    s.inNestedText,
+					nestedJSONDepth: s.nestedJSONDepth,
+				}
+				probeMatched := false
+				if probe.evalJSONValues(exact+"["+strconv.Itoa(ri)+"]", elemRisk, learned, rv[ri], lv[li], k, opts, bindings, &probeMatched) {
+					_ = s.evalJSONValues(exact+"["+strconv.Itoa(ri)+"]", elemRisk, learned, rv[ri], lv[li], k, opts, bindings, matchedAny)
+					continue
+				}
+				remRec = append(remRec, ri)
+				remLive = append(remLive, li)
+			}
+			unRec, unLive = remRec, remLive
+			if len(unRec) == 0 {
+				return true
+			}
+			if len(unRec) == 1 {
+				return s.evalJSONValues(exact+"["+strconv.Itoa(unRec[0])+"]", elemRisk, learned, rv[unRec[0]], lv[unLive[0]], k, opts, bindings, matchedAny)
+			}
+		}
+		if len(unRec)*len(unLive) > maxBipartitePairChecks {
+			if remRec, remLive, okAnchor := s.partitionJSONObjectsByAnchorKey(exact, elemRisk, learned, rv, lv, unRec, unLive, k, opts, bindings, matchedAny); !okAnchor {
+				return false
+			} else {
+				unRec, unLive = remRec, remLive
+				if len(unRec) == 0 {
+					return true
+				}
+				if len(unRec) != len(unLive) {
+					return s.refuse(refuseItemCount, exact)
+				}
+				if len(unRec) == 1 {
+					return s.evalJSONValues(exact+"["+strconv.Itoa(unRec[0])+"]", elemRisk, learned, rv[unRec[0]], lv[unLive[0]], k, opts, bindings, matchedAny)
+				}
+			}
+		}
+		bothPlainArr := indexedAnySliceHasPlainWord(rv, unRec) && indexedAnySliceHasPlainWord(lv, unLive)
+		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
+		matchedEdges, status := matchBipartiteOutcomes(len(unRec), len(unLive), func(ri, lj int) dynMatchOutcome {
+			rIdx, lIdx := unRec[ri], unLive[lj]
+			crossPair := false
+			if rs, okR := rv[rIdx].(string); okR {
+				if ls, okL := lv[lIdx].(string); okL && rs != ls {
+					crossPair = isPlainWordForListPairing(rs) != isPlainWordForListPairing(ls)
+					if bothPlainArr && crossPair {
+						return dynMatchOutcome{}
+					}
+				}
+			}
+			probe := &dynamicEvalState{
+				ctx:             s.ctx,
+				allowUnclear:    s.allowUnclear,
+				inPairProbe:     true,
+				inNestedText:    s.inNestedText,
+				nestedJSONDepth: s.nestedJSONDepth,
+			}
+			probeMatched := false
+			if !probe.evalJSONValues(exact+"["+strconv.Itoa(rIdx)+"]", elemRisk, learned, rv[rIdx], lv[lIdx], k, opts, bindings, &probeMatched) {
+				return dynMatchOutcome{}
+			}
+			return dynMatchOutcome{
+				matched:            true,
+				liveIdx:            lj,
+				rememberedHits:     probe.boundHits,
+				anyUnclear:         probe.anyUnclear,
+				plainWordCrossPair: crossPair,
+				dynDiffs:           len(probe.fields),
+			}
+		}, canceled)
+		if status == bipartiteBudget {
+			if !s.allowUnclear {
+				return false
+			}
+			*matchedAny = true
+			return s.markUnclear(exact, "array comparison budget reached")
+		}
+		if status != bipartiteMatched {
+			if inOrderRefusalReason != refuseNone {
+				return s.refuse(inOrderRefusalReason, inOrderRefusalPlace)
+			}
+			return s.refuse(refuseDynamicValDifferent, exact)
+		}
+		for ri, rIdx := range unRec {
+			lIdx := unLive[matchedEdges[ri].liveIdx]
+			if !s.evalJSONValues(exact+"["+strconv.Itoa(rIdx)+"]", elemRisk, learned, rv[rIdx], lv[lIdx], k, opts, bindings, matchedAny) {
+				return false
+			}
+		}
+		return true
+	default:
+		if !isScalar(r) || !isScalar(l) {
+			return s.refuse(refusePathShape, exact)
+		}
+		if sameScalar(r, l) || learned {
+			return true
+		}
+		if k != nil && !guarded && !k.noiseBarred(exact) {
+			if rs, okR := r.(string); okR {
+				if ls, okL := l.(string); okL {
+					if _, ok := envrewrite.MatchValue(k.envCtx, rs, ls); ok {
+						return true
+					}
+				}
+			}
+		}
+		if guarded {
+			return s.refuse(refuseDynamicValDifferent, exact)
+		}
+		rsText, lsText := scalarText(r), scalarText(l)
+		if !s.evalValuePair(exact, rsText, lsText, opts, bindings) {
+			return false
+		}
+		*matchedAny = true
+		return true
+	}
+}
+
+// partitionJSONObjectsByAnchorKey pairs JSON object array elements in O(n) by
+// an exact-matching static scalar anchor key (for example "amount" or "sku")
+// when n*n exceeds maxBipartitePairChecks. Only unique 1-to-1 exact-key buckets
+// are committed directly; any remaining unmatched elements are returned for
+// standard comparison (which immediately proves single-element business diffs).
+func (s *dynamicEvalState) partitionJSONObjectsByAnchorKey(
+	exact, elemRisk string,
+	learned bool,
+	rv, lv []interface{},
+	unRec, unLive []int,
+	k *strictKnown,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+	matchedAny *bool,
+) ([]int, []int, bool) {
+	if len(unRec) != len(unLive) || len(unRec) < 2 {
+		return unRec, unLive, true
+	}
+	firstMap, ok := rv[unRec[0]].(map[string]interface{})
+	if !ok || len(firstMap) == 0 {
+		return unRec, unLive, true
+	}
+	for _, ri := range unRec {
+		if _, ok := rv[ri].(map[string]interface{}); !ok {
+			return unRec, unLive, true
+		}
+	}
+	for _, li := range unLive {
+		if _, ok := lv[li].(map[string]interface{}); !ok {
+			return unRec, unLive, true
+		}
+	}
+
+	// Candidate anchor keys: scalar keys present on the first object, sorted
+	// deterministically, skipping keys covered by noise/learned/redaction.
+	candKeys := make([]string, 0, len(firstMap))
+	for fk, fv := range firstMap {
+		if !isScalar(fv) || isTimestampLikeString(scalarText(fv)) {
+			continue
+		}
+		if k != nil {
+			childRisk := elemRisk + "." + fk
+			if k.n.body.Covers(childRisk, scalarText(fv), true) || k.learnedAt(exact+"[0]."+fk, "body."+childRisk) {
+				continue
+			}
+		}
+		candKeys = append(candKeys, fk)
+	}
+	sort.Strings(candKeys)
+
+	bestKey := ""
+	bestUniqueMatches := 0
+	for _, fk := range candKeys {
+		recBuckets := make(map[string]int, len(unRec))
+		liveBuckets := make(map[string]int, len(unLive))
+		allPresent := true
+		for _, ri := range unRec {
+			val, exists := rv[ri].(map[string]interface{})[fk]
+			if !exists || !isScalar(val) {
+				allPresent = false
+				break
+			}
+			recBuckets[scalarText(val)]++
+		}
+		if !allPresent {
+			continue
+		}
+		for _, li := range unLive {
+			val, exists := lv[li].(map[string]interface{})[fk]
+			if !exists || !isScalar(val) {
+				allPresent = false
+				break
+			}
+			liveBuckets[scalarText(val)]++
+		}
+		if !allPresent {
+			continue
+		}
+		uniqueMatches := 0
+		for valStr, rCnt := range recBuckets {
+			if rCnt == 1 && liveBuckets[valStr] == 1 {
+				uniqueMatches++
+			}
+		}
+		if uniqueMatches > bestUniqueMatches {
+			bestUniqueMatches = uniqueMatches
+			bestKey = fk
+		}
+	}
+
+	// Require at least half of elements to pair uniquely on the anchor key so
+	// we only partition on genuinely identifying static keys (never on an
+	// incidental boolean/enum key with huge buckets).
+	if bestKey == "" || bestUniqueMatches*2 < len(unRec) {
+		return unRec, unLive, true
+	}
+
+	recByVal := make(map[string][]int, len(unRec))
+	for _, ri := range unRec {
+		keyVal := scalarText(rv[ri].(map[string]interface{})[bestKey])
+		recByVal[keyVal] = append(recByVal[keyVal], ri)
+	}
+	liveByVal := make(map[string][]int, len(unLive))
+	for _, li := range unLive {
+		keyVal := scalarText(lv[li].(map[string]interface{})[bestKey])
+		liveByVal[keyVal] = append(liveByVal[keyVal], li)
+	}
+
+	remRec := make([]int, 0, len(unRec)-bestUniqueMatches)
+	usedLive := make(map[int]bool, bestUniqueMatches)
+	for _, ri := range unRec {
+		keyVal := scalarText(rv[ri].(map[string]interface{})[bestKey])
+		if len(recByVal[keyVal]) == 1 && len(liveByVal[keyVal]) == 1 {
+			li := liveByVal[keyVal][0]
+			if !s.evalJSONValues(exact+"["+strconv.Itoa(ri)+"]", elemRisk, learned, rv[ri], lv[li], k, opts, bindings, matchedAny) {
+				return nil, nil, false
+			}
+			usedLive[li] = true
+			continue
+		}
+		remRec = append(remRec, ri)
+	}
+	remLive := make([]int, 0, len(remRec))
+	for _, li := range unLive {
+		if !usedLive[li] {
+			remLive = append(remLive, li)
+		}
+	}
+	return remRec, remLive, true
+}
+
+func (s *dynamicEvalState) evalXMLBody(prefix string, recBytes, liveBytes []byte, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	rDec := xml.NewDecoder(bytes.NewReader(recBytes))
+	lDec := xml.NewDecoder(bytes.NewReader(liveBytes))
+	passCharset := func(_ string, input io.Reader) (io.Reader, error) { return input, nil }
+	rDec.CharsetReader = passCharset
+	lDec.CharsetReader = passCharset
+	rDec.Entity = xml.HTMLEntity
+	lDec.Entity = xml.HTMLEntity
+	var stack []string
+	matchedAny := false
+
+	nextTok := func(dec *xml.Decoder) (xml.Token, error) {
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			switch t := tok.(type) {
+			case xml.Comment, xml.ProcInst, xml.Directive:
+				continue
+			case xml.CharData:
+				if len(bytes.TrimSpace(t)) == 0 {
+					continue
+				}
+				return xml.CopyToken(t), nil
+			default:
+				return xml.CopyToken(t), nil
+			}
+		}
+	}
+
+	for {
+		rt, rerr := nextTok(rDec)
+		lt, lerr := nextTok(lDec)
+		if rerr == io.EOF && lerr == io.EOF {
+			if !matchedAny {
+				s.addField(prefix, "reordered")
+			}
+			return true
+		}
+		if (rerr == io.EOF) != (lerr == io.EOF) && (rerr == nil || lerr == nil) {
+			return s.refuse(refuseItemCount, prefix)
+		}
+		if rerr != nil || lerr != nil {
+			// Unparseable XML (for example XML 1.1 or an undeclared entity)
+			// is judged as text via dynamicval: Unclear is served, one notice.
+			return s.evalPlainTextBody(prefix, recBytes, liveBytes, opts, bindings)
+		}
+		switch rTok := rt.(type) {
+		case xml.StartElement:
+			lTok, ok := lt.(xml.StartElement)
+			if !ok || rTok.Name != lTok.Name {
+				return s.refuse(refusePathShape, prefix)
+			}
+			if len(rTok.Attr) != len(lTok.Attr) {
+				return s.refuse(refuseMissingOrExtraKey, prefix+"."+rTok.Name.Local)
+			}
+			stack = append(stack, rTok.Name.Local)
+			rAttrs := make(map[xml.Name]string, len(rTok.Attr))
+			for _, a := range rTok.Attr {
+				rAttrs[a.Name] = a.Value
+			}
+			if len(rAttrs) != len(rTok.Attr) {
+				return s.refuse(refuseMissingOrExtraKey, prefix+"."+rTok.Name.Local)
+			}
+			for _, la := range lTok.Attr {
+				rv, exists := rAttrs[la.Name]
+				if !exists {
+					return s.refuse(refuseMissingOrExtraKey, prefix+"."+strings.Join(stack, ".")+"@"+la.Name.Local)
+				}
+				if rv == la.Value {
+					continue
+				}
+				attrPath := prefix + "." + strings.Join(stack, ".") + "@" + la.Name.Local
+				if !s.evalValuePair(attrPath, rv, la.Value, opts, bindings) {
+					return false
+				}
+				matchedAny = true
+			}
+		case xml.EndElement:
+			lTok, ok := lt.(xml.EndElement)
+			if !ok || rTok.Name != lTok.Name || len(stack) == 0 {
+				return s.refuse(refusePathShape, prefix)
+			}
+			stack = stack[:len(stack)-1]
+		case xml.CharData:
+			lTok, ok := lt.(xml.CharData)
+			if !ok {
+				return s.refuse(refusePathShape, prefix)
+			}
+			rText := strings.TrimSpace(string(rTok))
+			lText := strings.TrimSpace(string(lTok))
+			if rText == lText {
+				continue
+			}
+			elemPath := prefix
+			if len(stack) > 0 {
+				elemPath = prefix + "." + strings.Join(stack, ".")
+			}
+			if !s.evalValuePair(elemPath, rText, lText, opts, bindings) {
+				return false
+			}
+			matchedAny = true
+		default:
+			return s.markUnclear(prefix, "unhandled XML token")
+		}
+	}
+}
+
+type parsedMultipartPart struct {
+	name      string
+	filename  string
+	ct        string
+	headers   map[string]string
+	body      []byte
+	oversized bool
+}
+
+func parseMultipartPartsForDynamic(ct string, body []byte) ([]parsedMultipartPart, bool) {
+	_, params, err := mime.ParseMediaType(ct)
+	if err != nil || params["boundary"] == "" {
+		return nil, false
+	}
+	mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	var parts []parsedMultipartPart
+	for idx := 0; ; idx++ {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			return parts, len(parts) > 0
+		}
+		if err != nil {
+			return nil, false
+		}
+		data, rerr := io.ReadAll(io.LimitReader(p, maxDynamicBodyBytes+1))
+		oversized := false
+		if rerr == nil && len(data) > maxDynamicBodyBytes {
+			oversized = true
+			data = nil
+			_, rerr = io.Copy(io.Discard, p)
+		}
+		_ = p.Close()
+		if rerr != nil {
+			return nil, false
+		}
+		// Keep only normalized Content-Type on multipart parts (matching
+		// strict_multipart.go): part Content-Length, Content-MD5, Digest,
+		// Content-Transfer-Encoding, Content-Disposition, and Content-ID vary
+		// across runs for generated attachments and must never refuse.
+		hdrs := make(map[string]string, 1)
+		if ctVal := p.Header.Get("Content-Type"); ctVal != "" {
+			hdrs["content-type"] = mediaTypeKey(ctVal)
+		}
+		name := p.FormName()
+		if name == "" {
+			name = "part" + strconv.Itoa(idx)
+		}
+		parts = append(parts, parsedMultipartPart{
+			name:      name,
+			filename:  p.FileName(),
+			ct:        p.Header.Get("Content-Type"),
+			headers:   hdrs,
+			body:      data,
+			oversized: oversized,
+		})
+	}
+}
+
+func (s *dynamicEvalState) evalMultipartBody(
+	prefix string,
+	recCT string, recBytes []byte,
+	liveCT string, liveBytes []byte,
+	k *strictKnown,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+) bool {
+	rParts, rok := parseMultipartPartsForDynamic(recCT, recBytes)
+	lParts, lok := parseMultipartPartsForDynamic(liveCT, liveBytes)
+	if !rok || !lok {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unparseable multipart body")
+	}
+	if len(rParts) != len(lParts) {
+		return s.refuse(refuseItemCount, prefix)
+	}
+	if strings.EqualFold(mediaTypeKey(recCT), "multipart/form-data") && strings.EqualFold(mediaTypeKey(liveCT), "multipart/form-data") {
+		sort.SliceStable(rParts, func(i, j int) bool { return rParts[i].name < rParts[j].name })
+		sort.SliceStable(lParts, func(i, j int) bool { return lParts[i].name < lParts[j].name })
+	}
+	for i := range rParts {
+		rp, lp := rParts[i], lParts[i]
+		if rp.name != lp.name {
+			return s.refuse(refuseMissingOrExtraKey, prefix+"."+rp.name)
+		}
+		if !maps.Equal(rp.headers, lp.headers) {
+			return s.refuse(refusePathShape, prefix+"."+rp.name)
+		}
+		partPath := prefix + "." + rp.name
+		if rp.filename != lp.filename {
+			if !s.evalDynamicSegment(partPath+".filename", rp.filename, lp.filename, opts, bindings) {
+				return false
+			}
+		}
+		if rp.oversized || lp.oversized {
+			s.noteUnclear(partPath, "multipart part exceeds dynamic comparison size limit")
+			s.addField(partPath, "oversized_part")
+			continue
+		}
+		if bytes.Equal(rp.body, lp.body) {
+			continue
+		}
+		if k != nil && rp.filename == "" {
+			if k.n.body.Covers(rp.name, "", false) || (!k.guards(rp.name) && (k.learnedAt(partPath, "") || k.redacted(string(rp.body)))) {
+				continue
+			}
+		}
+		if !s.evalBodyByMediaType(partPath, rp.ct, rp.body, lp.ct, lp.body, k, opts, bindings) {
+			return false
+		}
+	}
+	if len(s.fields) == 0 {
+		s.addField(prefix, "multipart")
+	}
+	return true
+}
+
+func (s *dynamicEvalState) evalPlainTextBody(prefix string, recBytes, liveBytes []byte, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if !isUTF8Text(recBytes) || !isUTF8Text(liveBytes) {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "non-UTF-8 request body")
+	}
+	recText := strings.TrimSpace(string(recBytes))
+	liveText := strings.TrimSpace(string(liveBytes))
+	if recText == liveText {
+		s.addField(prefix, "whitespace")
+		return true
+	}
+	if recText == "" || liveText == "" {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "empty vs non-empty text body")
+	}
+	// Ask dynamicval on the whole text first (scans up to 256 KiB for Rule-1
+	// known server-answer tokens).
+	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(prefix, recText, liveText, opts)
+	switch verdict {
+	case dynamicval.VerdictDifferent:
+		return s.refuse(refuseDynamicValDifferent, prefix)
+	case dynamicval.VerdictAppMinted:
+		if shouldEchoDynamicKind(prefix, kind) {
+			s.addPair(recText, liveText)
+		}
+		s.addField(prefix, recText)
+		return true
+	}
+	if !s.allowUnclear {
+		return false
+	}
+	if len(recBytes) > maxDynamicTextBytes || len(liveBytes) > maxDynamicTextBytes {
+		return s.markUnclear(prefix, "text request body exceeds dynamic comparison size limit")
+	}
+	if !strings.ContainsAny(recText, " \t\r\n<>\"'") && !strings.ContainsAny(liveText, " \t\r\n<>\"'") {
+		return s.evalValuePair(prefix, recText, liveText, opts, bindings)
+	}
+	return s.scanUnclearTextForURLsAndEchoes(prefix, recText, liveText, reason, opts, bindings)
+}
+
+// extractEmbeddedURLs returns all http:// and https:// URL substrings found in
+// text, stopping at whitespace or enclosing markup/punctuation delimiters.
+func extractEmbeddedURLs(text string) []string {
+	var out []string
+	i := 0
+	for i < len(text) {
+		idxHTTP := strings.Index(text[i:], "http://")
+		idxHTTPS := strings.Index(text[i:], "https://")
+		var idx int
+		switch {
+		case idxHTTP >= 0 && idxHTTPS >= 0:
+			if idxHTTP < idxHTTPS {
+				idx = idxHTTP
+			} else {
+				idx = idxHTTPS
+			}
+		case idxHTTP >= 0:
+			idx = idxHTTP
+		case idxHTTPS >= 0:
+			idx = idxHTTPS
+		default:
+			return out
+		}
+		start := i + idx
+		end := start
+		for end < len(text) {
+			c := text[end]
+			if c <= ' ' || c == '"' || c == '\'' || c == '<' || c == '>' || c == ')' || c == ']' || c == '}' {
+				break
+			}
+			end++
+		}
+		raw := strings.TrimRight(text[start:end], ".,;:!?")
+		if raw != "" {
+			out = append(out, raw)
+		}
+		i = end
+	}
+	return out
+}
+
+// scanUnclearTextForURLsAndEchoes handles whole text values that dynamicval
+// already judged Unclear: cut words, numbers, dates, or differing word counts
+// NEVER refuse. Only a Different inside an embedded URL refuses; aligned
+// differing tokens are scanned purely to harvest app-made echo pairs.
+func (s *dynamicEvalState) scanUnclearTextForURLsAndEchoes(prefix, recText, liveText, reason string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	recURLs := extractEmbeddedURLs(recText)
+	liveURLs := extractEmbeddedURLs(liveText)
+	if len(recURLs) > 0 && len(recURLs) == len(liveURLs) {
+		for i := range recURLs {
+			if recURLs[i] == liveURLs[i] {
+				continue
+			}
+			if !s.evalURLValue(prefix+".url", recURLs[i], liveURLs[i], opts, bindings) {
+				return false
+			}
+		}
+	}
+	// Best-effort echo pair harvest on aligned differing tokens (never refuses).
+	rToks := strings.Fields(recText)
+	lToks := strings.Fields(liveText)
+	if len(rToks) == len(lToks) {
+		for i := range rToks {
+			if rToks[i] == lToks[i] {
+				continue
+			}
+			rt, lt := trimMatchingPunctuation(rToks[i], lToks[i])
+			if rt == "" || lt == "" || rt == lt || strings.HasPrefix(rt, "http://") || strings.HasPrefix(rt, "https://") {
+				continue
+			}
+			if ri, li := strings.IndexByte(rt, '='), strings.IndexByte(lt, '='); ri > 0 && ri == li &&
+				rt[:ri+1] == lt[:li+1] && isLabelWord(rt[:ri]) {
+				rt, lt = rt[ri+1:], lt[li+1:]
+			}
+			if rt == "" || lt == "" || rt == lt {
+				continue
+			}
+			if v, kind, _ := dynamicval.MatchFieldValueVerdict(prefix, rt, lt, opts); v == dynamicval.VerdictAppMinted && shouldEchoDynamicKind(prefix, kind) {
+				s.addPair(rt, lt)
+			}
+		}
+	}
+	if len(recText) >= 12 &&
+		!dynamicval.IsCredentialFieldName(prefix) &&
+		!isTimestampLikeString(recText) &&
+		!isJWTLike(recText) &&
+		!isPHCPasswordHash(recText) {
+		s.addEchoOnlyPair(recText, liveText)
+	}
+	s.noteUnclear(prefix, reason)
+	s.addField(prefix, "unclear")
+	return true
+}
+
+type dynMatchOutcome struct {
+	matched            bool
+	liveIdx            int
+	rememberedHits     int
+	anyUnclear         bool
+	plainWordCrossPair bool
+	dynDiffs           int
+}
+
+type bipartiteStatus uint8
+
+const (
+	bipartiteNoMatch bipartiteStatus = iota
+	bipartiteMatched
+	bipartiteBudget
+)
+
+type bipartiteEdge struct {
+	lIdx int
+	out  dynMatchOutcome
+}
+
+// matchBipartiteOutcomes computes a complete 1-to-1 matching between nR
+// recorded and nL live elements (nR == nL), returning bipartiteMatched,
+// bipartiteNoMatch, or bipartiteBudget when pair-check/DFS caps are hit.
+func matchBipartiteOutcomes(
+	nR, nL int,
+	pairFn func(ri, lj int) dynMatchOutcome,
+	canceled func() bool,
+) ([]dynMatchOutcome, bipartiteStatus) {
+	if nR != nL || nR <= 0 {
+		return nil, bipartiteNoMatch
+	}
+	adj := make([][]bipartiteEdge, nR)
+	liveHasEdge := make([]bool, nL)
+	pairChecks := 0
+	for ri := 0; ri < nR; ri++ {
+		if canceled != nil && canceled() {
+			return nil, bipartiteBudget
+		}
+		for lj := 0; lj < nL; lj++ {
+			pairChecks++
+			if pairChecks > maxBipartitePairChecks || (canceled != nil && canceled()) {
+				return nil, bipartiteBudget
+			}
+			sub := pairFn(ri, lj)
+			if !sub.matched {
+				continue
+			}
+			adj[ri] = append(adj[ri], bipartiteEdge{lIdx: lj, out: sub})
+			liveHasEdge[lj] = true
+		}
+		if len(adj[ri]) == 0 {
+			return nil, bipartiteNoMatch
+		}
+		for a := 1; a < len(adj[ri]); a++ {
+			cur := adj[ri][a]
+			b := a - 1
+			for b >= 0 && bipartiteEdgeBetter(cur.out, adj[ri][b].out) {
+				adj[ri][b+1] = adj[ri][b]
+				b--
+			}
+			adj[ri][b+1] = cur
+		}
+	}
+	for lj := 0; lj < nL; lj++ {
+		if !liveHasEdge[lj] {
+			return nil, bipartiteNoMatch
+		}
+	}
+
+	matchL := make([]int, nL)
+	for lj := range matchL {
+		matchL[lj] = -1
+	}
+	matchedR := make([]bool, nR)
+	matchEdge := make([]dynMatchOutcome, nR)
+
+	for ri := 0; ri < nR; ri++ {
+		for _, e := range adj[ri] {
+			if matchL[e.lIdx] < 0 {
+				matchL[e.lIdx] = ri
+				matchedR[ri] = true
+				matchEdge[ri] = e.out
+				break
+			}
+		}
+	}
+
+	visited := make([]int, nL)
+	visitGen := 0
+	dfsSteps := 0
+	hitBudget := false
+	var dfs func(ri int) bool
+	dfs = func(ri int) bool {
+		if canceled != nil && canceled() {
+			hitBudget = true
+			return false
+		}
+		for _, e := range adj[ri] {
+			dfsSteps++
+			if dfsSteps > maxBipartiteDFSSteps || (canceled != nil && canceled()) {
+				hitBudget = true
+				return false
+			}
+			if visited[e.lIdx] == visitGen {
+				continue
+			}
+			visited[e.lIdx] = visitGen
+			if matchL[e.lIdx] < 0 || dfs(matchL[e.lIdx]) {
+				matchL[e.lIdx] = ri
+				matchEdge[ri] = e.out
+				return true
+			}
+		}
+		return false
+	}
+
+	for ri := 0; ri < nR; ri++ {
+		if matchedR[ri] {
+			continue
+		}
+		visitGen++
+		if !dfs(ri) {
+			if hitBudget {
+				return nil, bipartiteBudget
+			}
+			return nil, bipartiteNoMatch
+		}
+	}
+	return matchEdge, bipartiteMatched
+}
+
+func bipartiteEdgeBetter(a, b dynMatchOutcome) bool {
+	if a.plainWordCrossPair != b.plainWordCrossPair {
+		return !a.plainWordCrossPair
+	}
+	if a.rememberedHits != b.rememberedHits {
+		return a.rememberedHits > b.rememberedHits
+	}
+	if a.anyUnclear != b.anyUnclear {
+		return !a.anyUnclear
+	}
+	return a.dynDiffs < b.dynDiffs
+}
+
+func trimMatchingPunctuation(a, b string) (string, string) {
+	for len(a) > 1 && len(b) > 1 {
+		la, lb := a[len(a)-1], b[len(b)-1]
+		if la == lb && strings.ContainsRune(".,;:!?)\"'}>", rune(la)) {
+			a, b = a[:len(a)-1], b[:len(b)-1]
+			continue
+		}
+		break
+	}
+	for len(a) > 1 && len(b) > 1 {
+		fa, fb := a[0], b[0]
+		if fa == fb && strings.ContainsRune("(\"'<{", rune(fa)) {
+			a, b = a[1:], b[1:]
+			continue
+		}
+		break
+	}
+	return a, b
+}
+
+// applyDynamicEchoes returns a fresh copy of served with any matched dynamic
+// recorded values that appear in HTTPResp.Body or HTTPResp.Header substituted
+// with their live counterparts in ONE token-bounded pass (never chaining pairs
+// like 23->24 and 24->25) and with JSON string escaping when writing into JSON
+// answers. The original pooled mock is never mutated.
+func applyDynamicEchoes(logger *zap.Logger, served *models.Mock, pairs []dynamicEchoPair) (*models.Mock, int) {
+	if served == nil || served.Spec.HTTPResp == nil || len(pairs) == 0 {
+		return served, 0
+	}
+	resp := served.Spec.HTTPResp
+	sortedPairs := make([]dynamicEchoPair, 0, len(pairs))
+	seenRec := make(map[string]bool, len(pairs))
+	for _, p := range pairs {
+		if p.recorded == "" || p.live == "" || p.recorded == p.live || seenRec[p.recorded] {
+			continue
+		}
+		seenRec[p.recorded] = true
+		sortedPairs = append(sortedPairs, p)
+	}
+	if len(sortedPairs) == 0 {
+		return served, 0
+	}
+	sort.SliceStable(sortedPairs, func(i, j int) bool {
+		return len(sortedPairs[i].recorded) > len(sortedPairs[j].recorded)
+	})
+
+	respMT := mediaTypeKey(headerValue(resp.Header, "Content-Type"))
+	jsonResp := respMT == "application/json" || strings.HasSuffix(respMT, "+json") || variables.IsJSONDoc(resp.Body)
+
+	matchedPairs := make([]bool, len(sortedPairs))
+	newBody := replaceTokensSinglePass(resp.Body, sortedPairs, jsonResp, matchedPairs)
+
+	replaceHeader := func(s string) string {
+		return replaceTokensSinglePass(s, sortedPairs, false, matchedPairs)
+	}
+	var newHeader map[string]string
+	var newLineLengths models.HeaderLineLengths
+	changedHeaders := make(map[string]bool)
+	for hk, hv := range resp.Header {
+		replaced, updatedLens := replaceHeaderPreservingLineLengthsFn(hv, resp.HeaderLineLengths[hk], replaceHeader)
+		if replaced != hv {
+			if newHeader == nil {
+				newHeader = maps.Clone(resp.Header)
+			}
+			newHeader[hk] = replaced
+			changedHeaders[strings.ToLower(hk)] = true
+			if updatedLens != nil {
+				if newLineLengths == nil {
+					newLineLengths = cloneHeaderLineLengths(resp.HeaderLineLengths)
+				}
+				newLineLengths[hk] = updatedLens
+			}
+		}
+	}
+	echoed := 0
+	for _, m := range matchedPairs {
+		if m {
+			echoed++
+		}
+	}
+	if newBody == resp.Body && len(changedHeaders) == 0 {
+		return served, 0
+	}
+
+	if newHeader == nil {
+		newHeader = maps.Clone(resp.Header)
+	}
+	note := served.Spec.Metadata[models.MetadataBodyDigestsKey]
+	if newBody != resp.Body {
+		for k, v := range resp.Header {
+			lk := strings.ToLower(k)
+			if changedHeaders[lk] || !bodydigest.IsHeader(lk) {
+				continue
+			}
+			if of, ok := bodydigest.Form(lk, v, resp.Body); ok {
+				newHeader[k] = of(newBody)
+				continue
+			}
+			if bodydigest.Noted(note, lk) {
+				continue
+			}
+			if logger != nil {
+				logger.Debug("dynamic echo changed response body; digest header left as recorded",
+					zap.String("mock", served.Name), zap.String("header", k))
+			}
+		}
+	}
+
+	out := served.ShallowCopy()
+	rc := *resp
+	rc.Body = newBody
+	rc.Header = newHeader
+	if newLineLengths != nil {
+		rc.HeaderLineLengths = newLineLengths
+	}
+	out.Spec.HTTPResp = &rc
+	if trimmed := bodydigest.Without(note, changedHeaders); trimmed != note {
+		meta := make(map[string]string, len(served.Spec.Metadata))
+		for k, v := range served.Spec.Metadata {
+			meta[k] = v
+		}
+		if trimmed == "" {
+			delete(meta, models.MetadataBodyDigestsKey)
+		} else {
+			meta[models.MetadataBodyDigestsKey] = trimmed
+		}
+		out.Spec.Metadata = meta
+	}
+	return out, echoed
+}
+
+func isEchoWordByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func jsonEscapeStringContent(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil || len(b) < 2 {
+		return s
+	}
+	return string(b[1 : len(b)-1])
+}
+
+// replaceTokensSinglePass substitutes all pairs in ONE left-to-right pass on
+// whole-token boundaries (longest recorded token first at each offset), so
+// pairs never chain (23->24 and 24->25 never turn 23 into 25). When jsonMode
+// is true, replacements inside JSON string literals are JSON-escaped so quotes,
+// backslashes, and control characters preserve valid JSON.
+func replaceTokensSinglePass(s string, pairs []dynamicEchoPair, jsonMode bool, matchedPairs []bool) string {
+	if s == "" || len(pairs) == 0 {
+		return s
+	}
+	// Quick pre-check: if none of the recorded tokens appear anywhere in s,
+	// return s with zero allocations.
+	type compiledPair struct {
+		idx     int
+		rawRec  string
+		escRec  string
+		rawLive string
+		escLive string
+	}
+	active := make([]compiledPair, 0, len(pairs))
+	for i, p := range pairs {
+		escRec := p.recorded
+		if jsonMode {
+			escRec = jsonEscapeStringContent(p.recorded)
+		}
+		if !strings.Contains(s, p.recorded) && (escRec == p.recorded || !strings.Contains(s, escRec)) {
+			continue
+		}
+		escLive := p.live
+		if jsonMode {
+			escLive = jsonEscapeStringContent(p.live)
+		}
+		active = append(active, compiledPair{
+			idx:     i,
+			rawRec:  p.recorded,
+			escRec:  escRec,
+			rawLive: p.live,
+			escLive: escLive,
+		})
+	}
+	if len(active) == 0 {
+		return s
+	}
+
+	var sb strings.Builder
+	written := 0
+	inJSONStr := false
+	escaped := false
+
+	for i := 0; i < len(s); {
+		if jsonMode {
+			if inJSONStr {
+				if escaped {
+					escaped = false
+					i++
+					continue
+				}
+				if s[i] == '\\' {
+					escaped = true
+					i++
+					continue
+				}
+				if s[i] == '"' {
+					inJSONStr = false
+					i++
+					continue
+				}
+			} else if s[i] == '"' {
+				inJSONStr = true
+				i++
+				continue
+			}
+		}
+		matched := false
+		for _, cp := range active {
+			rec := cp.rawRec
+			live := cp.rawLive
+			if jsonMode && inJSONStr {
+				rec = cp.escRec
+				live = cp.escLive
+			}
+			n := len(rec)
+			if n == 0 || i+n > len(s) || s[i:i+n] != rec {
+				continue
+			}
+			leftOK := i == 0 || !isEchoWordByte(s[i-1])
+			rightOK := i+n == len(s) || !isEchoWordByte(s[i+n])
+			if !leftOK || !rightOK {
+				continue
+			}
+			if written == 0 {
+				sb.Grow(len(s) + 16)
+			}
+			sb.WriteString(s[written:i])
+			sb.WriteString(live)
+			written = i + n
+			i += n
+			if matchedPairs != nil && cp.idx < len(matchedPairs) {
+				matchedPairs[cp.idx] = true
+			}
+			matched = true
+			break
+		}
+		if !matched {
+			i++
+		}
+	}
+	if written == 0 {
+		return s
+	}
+	sb.WriteString(s[written:])
+	return sb.String()
+}
+
+func replaceHeaderPreservingLineLengthsFn(val string, lengths []int, replaceFn func(string) string) (string, []int) {
+	if len(lengths) < 2 {
+		return replaceFn(val), nil
+	}
+	lines, ok := splitRecordedHeaderLines(val, lengths)
+	if !ok {
+		return replaceFn(val), nil
+	}
+	newLens := make([]int, len(lines))
+	changed := false
+	for i, line := range lines {
+		rep := replaceFn(line)
+		if rep != line {
+			changed = true
+		}
+		lines[i] = rep
+		newLens[i] = len(rep)
+	}
+	if !changed {
+		return val, nil
+	}
+	return strings.Join(lines, ","), newLens
+}
+
+func splitRecordedHeaderLines(value string, lengths []int) ([]string, bool) {
+	if len(lengths) < 2 {
+		return nil, false
+	}
+	lines := make([]string, 0, len(lengths))
+	pos := 0
+	for i, n := range lengths {
+		if n < 0 || n > len(value)-pos {
+			return nil, false
+		}
+		lines = append(lines, value[pos:pos+n])
+		pos += n
+		if i == len(lengths)-1 {
+			break
+		}
+		if pos >= len(value) || value[pos] != ',' {
+			return nil, false
+		}
+		pos++
+	}
+	if pos != len(value) {
+		return nil, false
+	}
+	return lines, true
+}
+
+func cloneHeaderLineLengths(src models.HeaderLineLengths) models.HeaderLineLengths {
+	if src == nil {
+		return nil
+	}
+	out := make(models.HeaderLineLengths, len(src))
+	for k, v := range src {
+		out[k] = slices.Clone(v)
+	}
+	return out
+}
+
+// isPlainWordForListPairing reports whether s is a plain word or short
+// delimiter-separated plain-word label (e.g. "pending", "shipped", "Active",
+// "IN_PROGRESS", "in-progress") with zero digits, so an unordered list search
+// never pairs a plain status/label word with an ID, token, or timestamp.
+func isPlainWordForListPairing(s string) bool {
+	if len(s) == 0 || len(s) > 48 {
+		return false
+	}
+	words := 0
+	inWord := false
+	wordStart := 0
+	checkToken := func(tok string) bool {
+		if len(tok) == 0 {
+			return false
+		}
+		allLower, allUpper, titleCase := true, true, true
+		idx := 0
+		for _, r := range tok {
+			if !unicode.IsLetter(r) {
+				return false
+			}
+			if unicode.IsUpper(r) {
+				allLower = false
+				if idx > 0 {
+					titleCase = false
+				}
+			} else if unicode.IsLower(r) {
+				allUpper = false
+				if idx == 0 {
+					titleCase = false
+				}
+			} else {
+				return false
+			}
+			idx++
+		}
+		return idx > 0 && (allLower || allUpper || titleCase)
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '_' || c == '-' {
+			if !inWord {
+				return false
+			}
+			if !checkToken(s[wordStart:i]) {
+				return false
+			}
+			words++
+			if words > 4 {
+				return false
+			}
+			inWord = false
+			continue
+		}
+		if !inWord {
+			inWord = true
+			wordStart = i
+		}
+	}
+	if !inWord || !checkToken(s[wordStart:]) {
+		return false
+	}
+	return true
+}
+
+func stringSliceHasPlainWord(ss []string) bool {
+	for _, v := range ss {
+		if isPlainWordForListPairing(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func anySliceDiffHasPlainWord(rv, lv []interface{}) bool {
+	rHas, lHas := false, false
+	for i := range rv {
+		rs, okR := rv[i].(string)
+		ls, okL := lv[i].(string)
+		if okR && okL && rs == ls {
+			continue
+		}
+		if okR && isPlainWordForListPairing(rs) {
+			rHas = true
+		}
+		if okL && isPlainWordForListPairing(ls) {
+			lHas = true
+		}
+	}
+	return rHas && lHas
+}
+
+func indexedAnySliceHasPlainWord(vals []interface{}, idxs []int) bool {
+	for _, idx := range idxs {
+		if sv, ok := vals[idx].(string); ok && isPlainWordForListPairing(sv) {
+			return true
+		}
+	}
+	return false
+}

@@ -88,10 +88,21 @@ func TestARepeatIsTheSameRequestHeadersAside(t *testing.T) {
 	if a, ok := repeatOfAnswered(ctx, live("$filter=y"), db, n); ok {
 		t.Fatalf("a request with another query was taken for a repeat of %s", a.Mock.Name)
 	}
+	// Under the shared host rule, a host-only difference without container
+	// identity does not block strict comparison, whereas a different container
+	// destination is never taken for a repeat.
 	other := getTo("/sap/A_BusinessPartner/$count", "otherhost:8099")
 	other.url.RawQuery = "$filter=x"
-	if a, ok := repeatOfAnswered(ctx, other, db, n); ok {
-		t.Fatalf("a request to another destination was taken for a repeat of %s", a.Mock.Name)
+	if a, ok := repeatOfAnswered(ctx, other, db, n); !ok || a.Mock != earlier {
+		t.Fatalf("a request with a host-only change found %v (%v), want %s under shared host rule", a.Mock, ok, earlier.Name)
+	}
+	cA := localstack("cid-a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	cB := localstack("cid-b", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	sess := newSession(containerIndex{"127.0.0.1:8099": cB})
+	ctrRec := recordedFrom("mock-ctr", "/sap/A_BusinessPartner/$count?$filter=x", host, cA, "s1")
+	ctrDb := earlierDb{mockMemDb: &mockMemDb{}, answered: []integrations.AnsweredCall{{Mock: ctrRec, AnsweredAt: rec}}}
+	if a, ok := repeatOfAnswered(sess.conn("c-1", "127.0.0.1:8099"), live("$filter=x"), ctrDb, n); ok {
+		t.Fatalf("a request to another container was taken for a repeat of %s", a.Mock.Name)
 	}
 	if _, ok := repeatOfAnswered(ctx, live("$filter=x"), &mockMemDb{mocks: []*models.Mock{earlier}}, n); ok {
 		t.Fatal("a store that keeps no answered history found a repeat")

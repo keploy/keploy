@@ -755,6 +755,10 @@ func TestExpectContinue_SigV4PayloadHash_ProvenMode(t *testing.T) {
 	})
 
 	t.Run("different_payload_hash_does_not_match_refusal", func(t *testing.T) {
+		// Under the shared header rule, X-Amz-Content-Sha256 is a non-meaning
+		// header whose changed value ranks instead of refusing when sole
+		// candidate, whereas a changed request-meaning header (X-Amz-Copy-Source)
+		// still refuses the 413 mock.
 		otherSum := sha256.Sum256([]byte("different-s3-obj"))
 		otherHash := hex.EncodeToString(otherSum[:])
 		refused := newRefused413Mock("mock-s3-ref-only", "http://127.0.0.1:9101/bucket/key", len(body), "too-big", true)
@@ -773,8 +777,29 @@ func TestExpectContinue_SigV4PayloadHash_ProvenMode(t *testing.T) {
 		}
 		_, _ = io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if resp.StatusCode == 413 {
-			t.Fatalf("different X-Amz-Content-Sha256 must not match the refused 413 mock; got status=%d", resp.StatusCode)
+		if resp.StatusCode != 413 {
+			t.Fatalf("non-meaning X-Amz-Content-Sha256 value change should serve sole 413 refusal under shared header rule; got status=%d", resp.StatusCode)
+		}
+
+		// Request-meaning header change (X-Amz-Copy-Source) must still refuse the 413 mock.
+		refMeaning := newRefused413Mock("mock-s3-ref-copy", "http://127.0.0.1:9101/bucket/key", len(body), "too-big", true)
+		refMeaning.Spec.ReqTimestampMock = now
+		refMeaning.Spec.ResTimestampMock = now.Add(time.Millisecond)
+		refMeaning.Spec.HTTPReq.Method = models.Method(http.MethodPut)
+		refMeaning.Spec.HTTPReq.Header["X-Amz-Copy-Source"] = "/src/a"
+		db2 := &mockMemDb{mocks: []*models.Mock{refMeaning}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
+		cli2, _ := runDecodeHTTPClientServer(t, db2, models.OutgoingOptions{})
+		req2, _ := http.NewRequestWithContext(context.Background(), http.MethodPut, "http://127.0.0.1:9101/bucket/key", bytes.NewReader([]byte("different-s3-obj")))
+		req2.Header.Set("Expect", "100-continue")
+		req2.Header.Set("X-Amz-Copy-Source", "/src/b")
+		resp2, err := cli2.Do(req2)
+		if err != nil {
+			t.Fatalf("cli2.Do: %v", err)
+		}
+		_, _ = io.ReadAll(resp2.Body)
+		_ = resp2.Body.Close()
+		if resp2.StatusCode == 413 {
+			t.Fatalf("different request-meaning X-Amz-Copy-Source must not match the refused 413 mock; got status=%d", resp2.StatusCode)
 		}
 	})
 }

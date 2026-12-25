@@ -35,35 +35,38 @@ func identityReq(body string) *req {
 
 func TestStrictFuzzyIdentityGoldensMiss(t *testing.T) {
 	recordedCreate := `{"operationName":"CreateATGApp","variables":{"name":"app-1767227201284"},"query":"mutation CreateATGApp($name: String!) { createATGApp(name: $name) }"}`
+	recordedCreateWord := `{"operationName":"CreateATGApp","variables":{"name":"alpha"},"query":"mutation CreateATGApp($name: String!) { createATGApp(name: $name) }"}`
+	liveCreateWord := `{"operationName":"CreateATGApp","variables":{"name":"bravo"},"query":"mutation CreateATGApp($name: String!) { createATGApp(name: $name) }"}`
 	loadTest := `{"query":"mutation($id: String!) { startLoadTest(id: $id) { loadJobId } }","variables":{"id":"y"}}`
-	anonOld := `{"query":"mutation($name: String!) { createATGApp(name: $name) }","variables":{"name":"e2e-atgconfig-OLD"}}`
+	anonOld := `{"query":"mutation($name: String!) { createATGApp(name: $name) }","variables":{"name":"alpha"}}`
 	for _, tc := range []struct {
 		name string
 		pool []*models.Mock
 		body string
 	}{
 		{"a different operation (CreateATGApp answered with GetTestReports)", []*models.Mock{identityMock("reports", reportsBody)}, createAppReq},
-		{"the same operation with a drifted argument", []*models.Mock{identityMock("reports", reportsBody), identityMock("createApp", recordedCreate)}, createAppReq},
+		{"the same operation with a drifted argument", []*models.Mock{identityMock("reports", reportsBody), identityMock("createApp", recordedCreateWord)}, liveCreateWord},
 		{"a body with no identity key", []*models.Mock{identityMock("plain", `{"user":"alice","role":"admin"}`)}, `{"user":"bob","role":"admin"}`},
 		{"a mock with no identity", []*models.Mock{identityMock("legacy", `{"name":"app-1767227201284"}`)}, createAppReq},
 		{"an anonymous mutation of another root field", []*models.Mock{identityMock("loadtest", loadTest)}, `{"query":"mutation($name: String!) { createATGApp(name: $name) }","variables":{"name":"e2e-atgconfig-1"}}`},
-		{"an anonymous mutation with a drifted argument", []*models.Mock{identityMock("loadtest", loadTest), identityMock("createApp", anonOld)}, `{"query":"mutation($name: String!) { createATGApp(name: $name) }","variables":{"name":"e2e-atgconfig-NEW"}}`},
+		{"an anonymous mutation with a drifted argument", []*models.Mock{identityMock("loadtest", loadTest), identityMock("createApp", anonOld)}, `{"query":"mutation($name: String!) { createATGApp(name: $name) }","variables":{"name":"bravo"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got, _ := strictMatch(t, identityReq(tc.body), nil, nil, nil, tc.pool...); got != nil {
-				t.Fatalf("served %q: under S1 a call no recording is answers nothing", got.Name)
+				t.Fatalf("served %q: a call no recording matches must be refused", got.Name)
 			}
 		})
 	}
 
 	// The drifted argument the mock learned (record's full round saw it
 	// change) is excused, and only it.
-	learned := identityMock("createApp", recordedCreate)
+	learned := identityMock("createApp", strings.Replace(recordedCreate, `"operationName":"CreateATGApp"`, `"operationName":"create"`, 1))
 	learned.Spec.ReqBodyNoise = map[string][]string{"body.variables.name": {}}
-	if got, _ := strictMatch(t, identityReq(createAppReq), nil, nil, nil, identityMock("reports", reportsBody), learned); got == nil || got.Name != "createApp" {
+	createWordOp := strings.Replace(createAppReq, `"operationName":"CreateATGApp"`, `"operationName":"create"`, 1)
+	if got, _ := strictMatch(t, identityReq(createWordOp), nil, nil, nil, identityMock("reports", reportsBody), learned); got == nil || got.Name != "createApp" {
 		t.Fatalf("served %v, want createApp with its learned argument", got)
 	}
-	if got, _ := strictMatch(t, identityReq(strings.Replace(createAppReq, "CreateATGApp", "DeleteATGApp", 1)), nil, nil, nil, learned); got != nil {
+	if got, _ := strictMatch(t, identityReq(strings.Replace(createWordOp, `"operationName":"create"`, `"operationName":"delete"`, 1)), nil, nil, nil, learned); got != nil {
 		t.Fatal("a learned argument excused another operation")
 	}
 }
@@ -147,7 +150,10 @@ func TestStrictOriginPresenceMustAgree(t *testing.T) {
 		req    http.Header
 		served bool
 	}{
-		{"server-side recording must NOT serve a browser request", serverSideRecording, browserRequest, false},
+		// Under the shared header rule, extra non-meaning headers present only in live (Origin,
+		// Referer, Sec-Ch-Ua*) rank candidates rather than refusing, while a
+		// recorded header absent from the live call still refuses.
+		{"server-side recording serves a browser request when alone (extra live headers rank)", serverSideRecording, browserRequest, true},
 		{"browser recording must NOT serve a server-side request", browserRecording, serverSideRequest, false},
 		{"browser recording serves a browser request", browserRecording, browserRequest, true},
 		{"server-side recording serves a server-side request", serverSideRecording, serverSideRequest, true},
@@ -158,5 +164,10 @@ func TestStrictOriginPresenceMustAgree(t *testing.T) {
 				t.Fatalf("served %v, want %v (differs %v)", got != nil, tc.served, differs(diag))
 			}
 		})
+	}
+	// When both recordings exist, header ranking prefers the exact browser
+	// recording for a browser request over the server-side recording.
+	if got, _ := strictMatch(t, reqOf(browserRequest), nil, nil, nil, mockOf("server", serverSideRecording), mockOf("browser", browserRecording)); got == nil || got.Name != "browser" {
+		t.Fatalf("browser request with both recordings: served %v, want browser", got)
 	}
 }

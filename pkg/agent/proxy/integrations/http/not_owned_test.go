@@ -20,8 +20,11 @@ import (
 // exact serving keeps another test's.
 type stagedDb struct {
 	*mockMemDb
-	staged []*models.Mock
+	staged      []*models.Mock
+	disarmExact bool
 }
+
+func (d stagedDb) ExactMatchingArmed() bool { return !d.disarmExact }
 
 func (d stagedDb) MarkCallRound() integrations.CallRound { return integrations.NewCallRound(1, nil) }
 
@@ -76,9 +79,9 @@ func TestNotOwnedRecordingIsTheCallMadeElsewhere(t *testing.T) {
 // off nothing is named so.
 func TestAMissOnACallMadeElsewhereNamesItsRecording(t *testing.T) {
 	const addr, host = "127.0.0.1:50001", "localhost:50001"
-	miss := func(t *testing.T) *models.MockMismatchReport {
+	miss := func(t *testing.T, disarm bool) *models.MockMismatchReport {
 		t.Helper()
-		db := stagedDb{mockMemDb: &mockMemDb{}, staged: []*models.Mock{onHost("other-test-delete", "/delete", host)}}
+		db := stagedDb{mockMemDb: &mockMemDb{}, staged: []*models.Mock{onHost("other-test-delete", "/delete", host)}, disarmExact: disarm}
 		var reported error
 		ctx := models.WithMockMismatchReporter(context.Background(), func(err error) { reported = err })
 		app, prox := net.Pipe()
@@ -110,12 +113,12 @@ func TestAMissOnACallMadeElsewhereNamesItsRecording(t *testing.T) {
 		return withReport.MismatchReport()
 	}
 	t.Setenv(provenswitch.Env, "1")
-	if r := miss(t); !r.NotOwned || r.ClosestMock != "other-test-delete" {
+	if r := miss(t, false); !r.NotOwned || r.ClosestMock != "other-test-delete" {
 		t.Fatalf("under the switch the miss names %q (not owned: %v), want other-test-delete", r.ClosestMock, r.NotOwned)
 	}
 	t.Setenv(provenswitch.Env, "")
-	if r := miss(t); r.NotOwned {
-		t.Fatalf("without the switch the miss is named not owned: %+v", r)
+	if r := miss(t, true); r.NotOwned {
+		t.Fatalf("with exact matching disarmed the miss is named not owned: %+v", r)
 	}
 }
 

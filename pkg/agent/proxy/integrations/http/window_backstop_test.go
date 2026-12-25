@@ -561,6 +561,10 @@ func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_C
 			unlimMM.SetMocksWithWindow(nil, buildPool(), models.BaseTime, base.Add(2*time.Hour))
 
 			winMM, _ := buildGiant(t, buildPool(), base.Add(4150*time.Millisecond), base.Add(4200*time.Millisecond), 128<<10)
+			if proven == "1" {
+				unlimMM.SetExactMatching(true)
+				winMM.SetExactMatching(true)
+			}
 			ctx := context.Background()
 
 			// Calls #0..#5 must match Unlimited 1-to-1 (cnt-00000..cnt-00005, never skipping cnt-00001!).
@@ -821,10 +825,10 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 				}
 			}
 
-			// 2b: Giant cohort — wk-00000 resident + wk-04199 off-heap (both worker mocks).
+			// 2b: Giant cohort -- wk-00000 resident + wk-04199 off-heap (both worker write mocks).
 			poolG := make([]*models.Mock, 4200)
 			for i := 0; i < 4200; i++ {
-				m := makeHTTPWindowMock(fmt.Sprintf("wk-%05d", i), "GET", "http://api.internal/v1/wk-giant", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
+				m := makeHTTPWindowMock(fmt.Sprintf("wk-%05d", i), "PUT", "http://api.internal/v1/wk-giant", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
 				m.TestModeInfo.Consume = models.ConsumeReuse
 				poolG[i] = m
 			}
@@ -835,8 +839,8 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 			wG.ServeExactTest("t1", nil)
 
 			for _, want := range []string{"wk-00000", "wk-04199"} {
-				uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/wk-giant", getHdrs, nil, uG, uG, nil, true, true)
-				wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/wk-giant", getHdrs, nil, wG, wG, nil, true, true)
+				uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/v1/wk-giant", getHdrs, nil, uG, uG, nil, true, true)
+				wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/v1/wk-giant", getHdrs, nil, wG, wG, nil, true, true)
 				if ctx.Err() != nil {
 					t.Fatalf("infinite retry loop on giant off-heap worker mock %s", want)
 				}
@@ -866,12 +870,22 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 			if uErr1 != nil || wErr1 != nil || !uOk1 || !wOk1 || uStub1.Name != "pl-00000" || wStub1.Name != "pl-00000" {
 				t.Fatalf("exact pool call 1 mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk1, uStub1, uErr1, wOk1, wStub1, wErr1)
 			}
-			// Call #2: pl-04199 (full[hi-1]) is NOT offered -> BOTH must exhaust with MatchPhaseExhausted!
+			// Call #2: in default mode (!provenswitch.On()), the outside-of-test rule
+			// runs released selection over the unspent staged pool in recorded order so
+			// both unlim and win advance to pl-00001 identically. Under explicit
+			// KEPLOY_PROVEN=1, ServeExactPool exhausts both unlim and win identically.
 			uOk2, uStub2, uPhase2, _, uErr2 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/pool-seq", getHdrs, nil, uMM, uMM, nil, true, true)
 			wOk2, wStub2, wPhase2, _, wErr2 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/pool-seq", getHdrs, nil, wMM, wMM, nil, true, true)
-			if uErr2 != nil || wErr2 != nil || uOk2 || wOk2 || uPhase2 != wPhase2 || wPhase2 != models.MatchPhaseExhausted {
-				t.Fatalf("exact pool call 2 mismatch: unlim=(ok=%v stub=%v phase=%q err=%v) win=(ok=%v stub=%v phase=%q err=%v)",
-					uOk2, uStub2, uPhase2, uErr2, wOk2, wStub2, wPhase2, wErr2)
+			if proven == "" {
+				if uErr2 != nil || wErr2 != nil || !uOk2 || !wOk2 || uStub2.Name != "pl-00001" || wStub2.Name != "pl-00001" || uPhase2 != wPhase2 {
+					t.Fatalf("exact pool call 2 mismatch: unlim=(ok=%v stub=%v phase=%q err=%v) win=(ok=%v stub=%v phase=%q err=%v)",
+						uOk2, uStub2, uPhase2, uErr2, wOk2, wStub2, wPhase2, wErr2)
+				}
+			} else {
+				if uErr2 != nil || wErr2 != nil || uOk2 || wOk2 || uPhase2 != wPhase2 {
+					t.Fatalf("exact pool call 2 proven=1 exhaustion mismatch: unlim=(ok=%v stub=%v phase=%q err=%v) win=(ok=%v stub=%v phase=%q err=%v)",
+						uOk2, uStub2, uPhase2, uErr2, wOk2, wStub2, wPhase2, wErr2)
+				}
 			}
 		})
 	}

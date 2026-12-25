@@ -168,10 +168,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 						t.Fatalf("expected pod_identity_value in %+v", fr)
 					}
 				}
-				wantDiffers := []string{"header.x-app-hint"}
-				if proven {
-					wantDiffers = []string{"header.x-app-hint", "header.x-pod-name"}
-				}
+				wantDiffers := []string{"header.x-app-hint", "header.x-pod-name"}
 				if !slices.Equal(ans[0].Differs, wantDiffers) {
 					t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 				}
@@ -211,10 +208,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 						t.Fatalf("expected env_name_key in %+v", fr)
 					}
 				}
-				wantDiffers := []string{"header.x-meta-env"}
-				if proven {
-					wantDiffers = []string{"header.x-meta-env", "header.x-routing-cell"}
-				}
+				wantDiffers := []string{"header.x-meta-env", "header.x-routing-cell"}
 				if !slices.Equal(ans[0].Differs, wantDiffers) {
 					t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 				}
@@ -253,10 +247,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 				if len(ans) != 1 {
 					t.Fatalf("want 1 AnswerHeaderExcused report, got %d (%+v)", len(ans), ans)
 				}
-				wantDiffers := []string{"header.x-app-hint"}
-				if proven {
-					wantDiffers = []string{"header.x-app-hint", "header.x-pod-name"}
-				}
+				wantDiffers := []string{"header.x-app-hint", "header.x-pod-name"}
 				if !slices.Equal(ans[0].Differs, wantDiffers) {
 					t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 				}
@@ -295,10 +286,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 				if len(ans) != 1 {
 					t.Fatalf("want 1 AnswerHeaderExcused report, got %d (%+v)", len(ans), ans)
 				}
-				wantDiffers := []string{"header.x-meta-env"}
-				if proven {
-					wantDiffers = []string{"header.x-meta-env", "header.x-routing-cell"}
-				}
+				wantDiffers := []string{"header.x-meta-env", "header.x-routing-cell"}
 				if !slices.Equal(ans[0].Differs, wantDiffers) {
 					t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 				}
@@ -338,10 +326,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 				if len(ans) != 1 {
 					t.Fatalf("want 1 AnswerHeaderExcused report, got %d (%+v)", len(ans), ans)
 				}
-				wantDiffers := []string{"header.x-app-hint", "header.x-meta-env"}
-				if proven {
-					wantDiffers = []string{"header.x-app-hint", "header.x-meta-env", "header.x-pod-name", "header.x-routing-cell"}
-				}
+				wantDiffers := []string{"header.x-app-hint", "header.x-meta-env", "header.x-pod-name", "header.x-routing-cell"}
 				if !slices.Equal(ans[0].Differs, wantDiffers) {
 					t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 				}
@@ -390,10 +375,7 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 				if len(ans) != 1 {
 					t.Fatalf("want 1 AnswerHeaderExcused report, got %d (%+v)", len(ans), ans)
 				}
-				wantDiffers := []string{"header.x-app-hint", "header.x-meta-env"}
-				if proven {
-					wantDiffers = []string{"header.x-app-hint", "header.x-meta-env", "header.x-pod-name", "header.x-routing-cell"}
-				}
+				wantDiffers := []string{"header.x-app-hint", "header.x-meta-env", "header.x-pod-name", "header.x-routing-cell"}
 				if !slices.Equal(ans[0].Differs, wantDiffers) {
 					t.Fatalf("Differs = %v, want %v", ans[0].Differs, wantDiffers)
 				}
@@ -545,6 +527,10 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 					}
 
 					if proven {
+						// Under the shared header rule, changed values on non-meaning
+						// protected headers rank instead of refusing, while the protect
+						// list MUST still block envrewrite.MatchOutgoingHeader from
+						// emitting any AnswerHeaderExcused report.
 						recChanged := fmt.Sprintf(
 							"POST /v1/orders HTTP/1.1\r\nHost: orders.local\r\nContent-Type: application/json\r\n%s: Bearer tok-rec-secret\r\nContent-Length: 13\r\n\r\n{\"order\":\"8\"}",
 							hdr,
@@ -556,8 +542,11 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 							hdr,
 						)
 						got2 := serveCombinedWithRewrites(t, h, db2, noAutoNoise, rewrites, liveChanged)
-						if got2.status != 502 {
-							t.Fatalf("protected changed %q must fail closed with 502, got %d", hdr, got2.status)
+						if got2.status != 200 {
+							t.Fatalf("non-meaning protected changed %q should serve 200 under shared header rule, got %d", hdr, got2.status)
+						}
+						if ans := headerExcusedAnswers(got2); len(ans) != 0 {
+							t.Fatalf("protected changed %q must never be excused by envrewrite: %+v", hdr, ans)
 						}
 					}
 				}
@@ -618,7 +607,9 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 				}
 
 				if proven {
-					// Extra live header not covered by any excusal rule must also fail closed in proven mode.
+					// Under the shared header rule, extra live-only non-meaning headers
+					// rank instead of refusing (with zero excusals), while an extra
+					// live-only request-meaning header (X-Amz-Target) must fail closed.
 					recClean := "POST /v1/orders HTTP/1.1\r\n" +
 						"Host: orders.local\r\n" +
 						"Content-Type: application/json\r\n" +
@@ -633,8 +624,24 @@ func TestHTTP_CombinedHeaderRulesMatrix_BothModes(t *testing.T) {
 						"Content-Length: 14\r\n\r\n" +
 						`{"order":"10"}`
 					gotExtra := serveCombinedWithRewrites(t, h, dbExtra, models.OutgoingOptions{}, rewrites, liveExtra)
-					if gotExtra.status != 502 {
-						t.Fatalf("proven mode unexplained extra live header must fail with 502, got %d", gotExtra.status)
+					if gotExtra.status != 200 {
+						t.Fatalf("proven mode extra live non-meaning header should serve 200 under shared header rule, got %d", gotExtra.status)
+					}
+					if ans := headerExcusedAnswers(gotExtra); len(ans) != 0 {
+						t.Fatalf("unmatched extra live header emitted spurious AnswerHeaderExcused: %+v", ans)
+					}
+
+					mExtraMeaning := recordedAs(t, h, "mock-extra-meaning", 1, recClean, jsonAnswer(200, `{"ok":"extra"}`), nil)
+					dbExtraMeaning := newAbsentAgentTestDb(nil, nil, nil, mExtraMeaning)
+					liveExtraMeaning := "POST /v1/orders HTTP/1.1\r\n" +
+						"Host: orders.local\r\n" +
+						"Content-Type: application/json\r\n" +
+						"X-Amz-Target: Orders.Create\r\n" +
+						"Content-Length: 14\r\n\r\n" +
+						`{"order":"10"}`
+					gotExtraMeaning := serveCombinedWithRewrites(t, h, dbExtraMeaning, models.OutgoingOptions{}, rewrites, liveExtraMeaning)
+					if gotExtraMeaning.status != 502 {
+						t.Fatalf("proven mode unexplained extra live request-meaning header must fail with 502, got %d", gotExtraMeaning.status)
 					}
 				}
 			})
