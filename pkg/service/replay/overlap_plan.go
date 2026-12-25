@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"math"
 	"sort"
 	"strings"
 
@@ -97,6 +98,7 @@ type overlapShapePlanStats struct {
 type overlapPlanHeapItem struct {
 	wIdx  int32
 	count int32
+	start int64
 	end   int64
 }
 
@@ -462,9 +464,10 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 // overlap component c) to an unfinished eligible open test in recorded order,
 // preferring open tests whose own answer came AFTER the call's answer
 // (w.end >= m.resAt, falling back to any eligible open window if none is
-// left), picking the test with the fewest planned mocks so far, tie-broken by
-// earliest window end. Runs in O((|W_c| + |mockIdxs|) log |active|) using a
-// zero-alloc typed min-heap.
+// left), picking the test with the fewest planned mocks so far. Among ties at
+// the minimum count, let S be the test with earliest start and E be the test
+// with earliest end: pick S when (at - S.start) < 1/4 * (E.end - resAt),
+// otherwise pick E.
 func (op *overlapPlan) planMockSliceLocked(c int32, elig map[string]bool, mockIdxs []int32, dst []int32) {
 	wStart := int(op.compWinStart[c])
 	wEnd := int(op.compWinEnd[c])
@@ -483,6 +486,7 @@ func (op *overlapPlan) planMockSliceLocked(c int32, elig map[string]bool, mockId
 				h.pushItem(overlapPlanHeapItem{
 					wIdx:  int32(wPtr),
 					count: 0,
+					start: op.wins[wPtr].start,
 					end:   op.wins[wPtr].end,
 				})
 			}
@@ -496,19 +500,66 @@ func (op *overlapPlan) planMockSliceLocked(c int32, elig map[string]bool, mockId
 			continue
 		}
 		resAt := op.mocks[mIdx].resAt
-		pickIdx := 0
-		if resAt > at && h[0].end < resAt {
-			best := -1
-			for j := 1; j < len(h); j++ {
-				if h[j].end < resAt {
-					continue
-				}
-				if best < 0 || h.less(j, best) {
-					best = j
+		minEnd := at
+		if resAt > at {
+			if h[0].end >= resAt {
+				minEnd = resAt
+			} else {
+				for j := 1; j < len(h); j++ {
+					if h[j].end >= resAt {
+						minEnd = resAt
+						break
+					}
 				}
 			}
-			if best >= 0 {
-				pickIdx = best
+		}
+		bestE := -1
+		bestS := -1
+		if minEnd == at || h[0].end >= minEnd {
+			minCount := h[0].count
+			bestE = 0
+			bestS = 0
+			for j := 1; j < len(h); j++ {
+				if h[j].count != minCount || h[j].end < minEnd {
+					continue
+				}
+				if h[j].start < h[bestS].start ||
+					(h[j].start == h[bestS].start && h.less(j, bestS)) {
+					bestS = j
+				}
+			}
+		} else {
+			for j := 1; j < len(h); j++ {
+				if h[j].end < minEnd {
+					continue
+				}
+				if bestE < 0 || h[j].count < h[bestE].count {
+					bestE = j
+					bestS = j
+					continue
+				}
+				if h[j].count > h[bestE].count {
+					continue
+				}
+				if h.less(j, bestE) {
+					bestE = j
+				}
+				if h[j].start < h[bestS].start ||
+					(h[j].start == h[bestS].start && h.less(j, bestS)) {
+					bestS = j
+				}
+			}
+		}
+		pickIdx := bestE
+		if bestS != bestE {
+			endRef := resAt
+			if endRef < at {
+				endRef = at
+			}
+			dStart := at - h[bestS].start
+			dEnd := h[bestE].end - endRef
+			if dStart >= 0 && dEnd > 0 && dStart <= math.MaxInt64/4 && 4*dStart < dEnd {
+				pickIdx = bestS
 			}
 		}
 		dst[mIdx] = h[pickIdx].wIdx

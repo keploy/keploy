@@ -1724,3 +1724,76 @@ func TestPoint49b_StaggeredObjectIDAndUngroupedEpoch_RealMocksYAML_3Of3(t *testi
 		})
 	}
 }
+
+func TestPoint49b_EdgeTieBreak_StartVsEndRatioQuarter(t *testing.T) {
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	makeCase := func(id int, s, e time.Duration) *models.TestCase {
+		tc := tmplCase(id, "127.0.0.1:8080", http.MethodPost, "/write", nil, "", recorded(200, nil, "ok", nil))
+		tc.HTTPReq.Timestamp = base.Add(s)
+		tc.HTTPResp.Timestamp = base.Add(e)
+		return tc
+	}
+	makeWrite := func(name, id string, reqD, resD time.Duration) *models.Mock {
+		mk := recordedHTTPMock(name, "db.local", "/items/"+id, `{"ok":true}`, base.Add(reqD))
+		mk.Spec.HTTPReq.Method = models.Method("POST")
+		mk.Spec.ResTimestampMock = base.Add(resD)
+		return mk
+	}
+
+	// Case 1: S starts at 0ms, ends at 120ms; E starts at 2ms, ends at 110ms.
+	// First call at 5ms..15ms:
+	//   dStart = 5 - 0 = 5ms, dEnd = 110 - 15 = 95ms -> 4*5 = 20 < 95 => pick S.
+	t.Run("picks_earliest_start_when_4x_dStart_lt_dEnd", func(t *testing.T) {
+		cases := []*models.TestCase{
+			makeCase(1, 0, 120*time.Millisecond),
+			makeCase(2, 2*time.Millisecond, 110*time.Millisecond),
+		}
+		mocks := []*models.Mock{
+			makeWrite("m1", "00000000-0000-4000-8000-000000000001", 5*time.Millisecond, 15*time.Millisecond),
+			makeWrite("m2", "00000000-0000-4000-8000-000000000002", 25*time.Millisecond, 35*time.Millisecond),
+		}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("ts", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidates("ts", cases, nil, true, mocks, nil)
+
+		gotS := p.concurrentServing("test-1")
+		gotE := p.concurrentServing("test-2")
+		if len(gotS) == 0 || gotS[0] != "m1" {
+			t.Fatalf("test-1 (S) first planned = %v, want m1", gotS)
+		}
+		if len(gotE) == 0 || gotE[0] != "m2" {
+			t.Fatalf("test-2 (E) first planned = %v, want m2", gotE)
+		}
+	})
+
+	// Case 2: S starts at 0ms, ends at 120ms; E starts at 10ms, ends at 80ms.
+	// First call at 25ms..30ms:
+	//   dStart = 25 - 0 = 25ms, dEnd = 80 - 30 = 50ms -> 4*25 = 100 >= 50 => pick E.
+	t.Run("keeps_earliest_end_when_4x_dStart_ge_dEnd", func(t *testing.T) {
+		cases := []*models.TestCase{
+			makeCase(1, 0, 120*time.Millisecond),
+			makeCase(2, 10*time.Millisecond, 80*time.Millisecond),
+		}
+		mocks := []*models.Mock{
+			makeWrite("m1", "00000000-0000-4000-8000-000000000001", 25*time.Millisecond, 30*time.Millisecond),
+			makeWrite("m2", "00000000-0000-4000-8000-000000000002", 40*time.Millisecond, 45*time.Millisecond),
+		}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("ts", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidates("ts", cases, nil, true, mocks, nil)
+
+		gotE := p.concurrentServing("test-2")
+		gotS := p.concurrentServing("test-1")
+		if len(gotE) == 0 || gotE[0] != "m1" {
+			t.Fatalf("test-2 (E) first planned = %v, want m1", gotE)
+		}
+		if len(gotS) == 0 || gotS[0] != "m2" {
+			t.Fatalf("test-1 (S) first planned = %v, want m2", gotS)
+		}
+	})
+}
