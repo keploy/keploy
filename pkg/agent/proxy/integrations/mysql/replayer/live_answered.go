@@ -244,13 +244,49 @@ func getMySQLLiveAnsweredState(mockDb integrations.MockMemDb) *mysqlLiveAnswered
 	return st
 }
 
+// mysqlExecAllRecordedParamsNull reports whether a COM_STMT_EXECUTE packet has
+// at least one statement parameter (excluding trailing query attributes) and
+// every one of them is NULL. Pure-Python mysql-connector-python on MySQL 8
+// produces this shape when recording prepared statements, hiding the real
+// values; each such recording is served once in recorded order and is never
+// repeated or lent.
+func mysqlExecAllRecordedParamsNull(ep *mysql.StmtExecutePacket) bool {
+	if ep == nil || len(ep.Parameters) == 0 {
+		return false
+	}
+	own := executeOwnParameters(ep, -1)
+	if len(own) == 0 {
+		return false
+	}
+	for _, p := range own {
+		if p.Value != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// mysqlMockAllRecordedParamsNull reports whether mock is a COM_STMT_EXECUTE
+// recording whose statement parameters are all NULL.
+func mysqlMockAllRecordedParamsNull(mock *models.Mock) bool {
+	if mock == nil || mock.Kind != models.MySQL {
+		return false
+	}
+	for i := range mock.Spec.MySQLRequests {
+		if ep, ok := mock.Spec.MySQLRequests[i].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+			return mysqlExecAllRecordedParamsNull(ep)
+		}
+	}
+	return false
+}
+
 // beginMySQLLiveConsume registers an in-flight consume of an own mock for the
 // given LIVE request. Call the returned finish callback immediately after the
 // store consume returns: finish(true) files the response and paired recorded
 // request key under the LIVE request key and records which LIVE key took
 // mock.Name; finish(false) only releases waiters. The callback is idempotent.
 func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, mock *models.Mock, resp *mysql.Response) func(consumed bool) {
-	if mockDb == nil || mock == nil || mock.Name == "" || resp == nil {
+	if mockDb == nil || mock == nil || mock.Name == "" || resp == nil || mysqlMockAllRecordedParamsNull(mock) {
 		return nil
 	}
 	testKey, ok := activeMaskedPairTestKey(mockDb)
@@ -649,10 +685,10 @@ func mysqlOwnAuthRankWithMulti(mockDb integrations.MockMemDb, m *models.Mock, de
 	return userRank*3 + dbRank
 }
 
-// mysqlOwnAuthRankForCall ranks a test's own recording by Point 31 login/DB
-// affinity using ONLY the open test's recordings of the SAME call (recKey) so
-// an unrelated statement on a second DB/login never reorders a call whose own
-// recordings hold only one known DB/login (cc2 Blocker A).
+// mysqlOwnAuthRankForCall ranks a test's own recording by login/DB affinity
+// using ONLY the open test's recordings of the SAME call (recKey) so an
+// unrelated statement on a second DB/login never reorders a call whose own
+// recordings hold only one known DB/login.
 func mysqlOwnAuthRankForCall(mockDb integrations.MockMemDb, m *models.Mock, req mysql.Request, decodeCtx *wire.DecodeContext) int {
 	if m == nil || decodeCtx == nil {
 		return 0
