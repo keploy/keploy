@@ -673,17 +673,26 @@ func TestStrictHTTP_DynamicVal_TwoHostsTwoUsersTwoProcessesAndRestage(t *testing
 			fmt.Sprintf(`{"pad":%q,"request_id":%q,"amount":200}`, bigPad, recUUID2),
 			fmt.Sprintf(`{"bulk":"json-dyn","echo":%q}`, recUUID2), recAt.Add(3*time.Second))
 
-		// Oversized raw XML (> 1 MiB dynamic comparison cap): equal served
-		// exact, differing oversized XML served as unclear look-alikes in
-		// recorded order, different path refused.
+		// Oversized XML (> 1 MiB) now streams token-by-token so a changed
+		// business element is refused while equal bytes or a fresh UUID match.
 		oXMLEq := makeDynHTTPMock("over-xml-eq", http.MethodPost, "api.local", "/v1/bulk-xml", "application/xml",
-			`<bulk><pad>`+bigPad+`</pad><seq>eq</seq></bulk>`, `{"xml":"eq"}`, recAt.Add(4*time.Second))
-		oXML1 := makeDynHTTPMock("over-xml-1", http.MethodPost, "api.local", "/v1/bulk-xml", "application/xml",
-			`<bulk><pad>`+bigPad+`</pad><seq>1</seq></bulk>`, `{"xml":1}`, recAt.Add(5*time.Second))
-		oXML2 := makeDynHTTPMock("over-xml-2", http.MethodPost, "api.local", "/v1/bulk-xml", "application/xml",
-			`<bulk><pad>`+bigPad+`</pad><seq>2</seq></bulk>`, `{"xml":2}`, recAt.Add(6*time.Second))
+			fmt.Sprintf(`<bulk><pad>%s</pad><request_id>%s</request_id><seq>100</seq></bulk>`, bigPad, recUUID),
+			`{"xml":"eq"}`, recAt.Add(4*time.Second))
+		oXMLDyn := makeDynHTTPMock("over-xml-dyn", http.MethodPost, "api.local", "/v1/bulk-xml", "application/xml",
+			fmt.Sprintf(`<bulk><pad>%s</pad><request_id>%s</request_id><seq>200</seq></bulk>`, bigPad, recUUID2),
+			fmt.Sprintf(`{"xml":"dyn","echo":%q}`, recUUID2), recAt.Add(5*time.Second))
 
-		mm := stageFilledDynamicMM(t, "tc-unclear-blob", []*models.Mock{u1, u2, oJSONEq, oJSONDyn, oXMLEq, oXML1, oXML2}, recAt)
+		// Oversized single-line plain text (> 1 MiB dynamic comparison cap):
+		// equal served exact, differing served as unclear look-alikes in
+		// recorded order, different path refused.
+		oTxtEq := makeDynHTTPMock("over-txt-eq", http.MethodPost, "api.local", "/v1/bulk-text", "text/plain",
+			bigPad+"-eq", `{"txt":"eq"}`, recAt.Add(6*time.Second))
+		oTxt1 := makeDynHTTPMock("over-txt-1", http.MethodPost, "api.local", "/v1/bulk-text", "text/plain",
+			bigPad+"-1", `{"txt":1}`, recAt.Add(7*time.Second))
+		oTxt2 := makeDynHTTPMock("over-txt-2", http.MethodPost, "api.local", "/v1/bulk-text", "text/plain",
+			bigPad+"-2", `{"txt":2}`, recAt.Add(8*time.Second))
+
+		mm := stageFilledDynamicMM(t, "tc-unclear-blob", []*models.Mock{u1, u2, oJSONEq, oJSONDyn, oXMLEq, oXMLDyn, oTxtEq, oTxt1, oTxt2}, recAt)
 
 		st1, b1, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/blob", "application/json", "opaque-compressed-live-1", nil))
 		if st1 != http.StatusOK || b1 != `{"seq":1}` {
@@ -711,24 +720,41 @@ func TestStrictHTTP_DynamicVal_TwoHostsTwoUsersTwoProcessesAndRestage(t *testing
 		if stJDyn != http.StatusOK || bJDyn != wantJDyn {
 			t.Fatalf("oversized JSON fresh UUID: status=%d body=%q, want %q", stJDyn, bJDyn, wantJDyn)
 		}
-		// > 1 MiB XML: equal served exact, differing served as unclear look-alikes, different path refused.
+		// > 1 MiB XML: changed business field refused, equal served exact, fresh UUID served & echoed.
+		stXBad, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/bulk-xml", "application/xml",
+			fmt.Sprintf(`<bulk><pad>%s</pad><request_id>%s</request_id><seq>999</seq></bulk>`, bigPad, liveUUID), nil))
+		if stXBad == http.StatusOK {
+			t.Fatalf("oversized XML with changed business field must be refused, got 200")
+		}
 		stXEq, bXEq, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/bulk-xml", "application/xml",
-			`<bulk><pad>`+bigPad+`</pad><seq>eq</seq></bulk>`, nil))
+			fmt.Sprintf(`<bulk><pad>%s</pad><request_id>%s</request_id><seq>100</seq></bulk>`, bigPad, recUUID), nil))
 		if stXEq != http.StatusOK || bXEq != `{"xml":"eq"}` {
 			t.Fatalf("oversized XML equal: status=%d body=%q", stXEq, bXEq)
 		}
-		stX1, bX1, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/bulk-xml", "application/xml",
-			`<bulk><pad>`+bigPad+`</pad><seq>live1</seq></bulk>`, nil))
-		if stX1 != http.StatusOK || bX1 != `{"xml":1}` {
-			t.Fatalf("oversized XML unclear 1: status=%d body=%q, want 200 xml=1", stX1, bX1)
+		stXDyn, bXDyn, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/bulk-xml", "application/xml",
+			fmt.Sprintf(`<bulk><pad>%s</pad><request_id>%s</request_id><seq>200</seq></bulk>`, bigPad, liveUUID2), nil))
+		wantXDyn := fmt.Sprintf(`{"xml":"dyn","echo":%q}`, liveUUID2)
+		if stXDyn != http.StatusOK || bXDyn != wantXDyn {
+			t.Fatalf("oversized XML fresh UUID: status=%d body=%q, want %q", stXDyn, bXDyn, wantXDyn)
 		}
-		stX2, bX2, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/bulk-xml", "application/xml",
-			`<bulk><pad>`+bigPad+`</pad><seq>live2</seq></bulk>`, nil))
-		if stX2 != http.StatusOK || bX2 != `{"xml":2}` {
-			t.Fatalf("oversized XML unclear 2: status=%d body=%q, want 200 xml=2", stX2, bX2)
+		// > 1 MiB single-line plain text: equal served exact, differing served as unclear look-alikes, different path refused.
+		stTEq, bTEq, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/bulk-text", "text/plain",
+			bigPad+"-eq", nil))
+		if stTEq != http.StatusOK || bTEq != `{"txt":"eq"}` {
+			t.Fatalf("oversized text equal: status=%d body=%q", stTEq, bTEq)
 		}
-		stBad, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/other-bulk", "application/xml",
-			`<bulk><pad>`+bigPad+`</pad><seq>live3</seq></bulk>`, nil))
+		stT1, bT1, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/bulk-text", "text/plain",
+			bigPad+"-live1", nil))
+		if stT1 != http.StatusOK || bT1 != `{"txt":1}` {
+			t.Fatalf("oversized text unclear 1: status=%d body=%q, want 200 txt=1", stT1, bT1)
+		}
+		stT2, bT2, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/bulk-text", "text/plain",
+			bigPad+"-live2", nil))
+		if stT2 != http.StatusOK || bT2 != `{"txt":2}` {
+			t.Fatalf("oversized text unclear 2: status=%d body=%q, want 200 txt=2", stT2, bT2)
+		}
+		stBad, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/other-bulk", "text/plain",
+			bigPad+"-live3", nil))
 		if stBad == http.StatusOK {
 			t.Fatalf("oversized body on different path must be refused, got 200")
 		}
@@ -5007,9 +5033,13 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 		m1 := makeDynHTTPMock("j-t1-x", http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", `{"owner":"t1-x"}`, t1Start.Add(time.Second))
 		m2 := makeDynHTTPMock("j-t2-y", http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", `{"owner":"t2-y"}`, t2Start.Add(time.Second))
 		mUnrel := makeDynHTTPMock("j-unrelated", http.MethodGet, "store.local", "/v1/other?k=zzz", "", "", `{"owner":"other"}`, t1Start.Add(2*time.Second))
-		loaded := writeAndLoadYAML(t, []*models.Mock{m1, m2, mUnrel})
+		// Place j-unrelated BEFORE j-t1-x so targeted verification must skip
+		// j-unrelated instead of stopping only because j-t1-x came first.
+		loaded := writeAndLoadYAML(t, []*models.Mock{mUnrel, m2, m1})
+		unrelName := loaded[0].Name
+		targetName := loaded[2].Name
 
-		var rangeCalls, unrelatedLoads int
+		var rangeCalls, unrelatedLoads, targetLoads int
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		defer mm.Close()
 		mm.SetExactMatching(true)
@@ -5018,8 +5048,11 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 			for _, m := range loaded {
 				mc := m
 				if !visit(mc.Name, func() (*models.Mock, error) {
-					if mc.Name == "j-unrelated" {
+					switch mc.Name {
+					case unrelName:
 						unrelatedLoads++
+					case targetName:
+						targetLoads++
 					}
 					return mc, nil
 				}) {
@@ -5029,8 +5062,8 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 			return nil
 		})
 		// Initial set staging (RecordedSetGen = 1).
-		mm.SetMocksWithWindow([]*models.Mock{loaded[0]}, nil, models.BaseTime, t2End.Add(time.Hour))
-		mm.ServeExactTest("tc-1", []*models.Mock{loaded[0]})
+		mm.SetMocksWithWindow([]*models.Mock{loaded[2]}, nil, models.BaseTime, t2End.Add(time.Hour))
+		mm.ServeExactTest("tc-1", []*models.Mock{loaded[2]})
 
 		// Dynamic miss in tc-1 builds both dynamicval KnownSet and exactSetSnapshot once.
 		_, _, _ = sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-9", "", "", nil))
@@ -5049,13 +5082,17 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 		}
 
 		// Known-value hit for mix-0 in tc-2: targeted verification loads ONLY j-t1-x,
-		// NOT j-unrelated (unrelatedLoads stays 1!).
+		// NOT j-unrelated (unrelatedLoads unchanged, targetLoads increments by 1).
 		beforeUnrel := unrelatedLoads
+		beforeTarget := targetLoads
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", nil)); st == http.StatusOK {
 			t.Fatalf("known mix-0 in tc-2 must be refused, got 200 body=%q", b)
 		}
 		if unrelatedLoads != beforeUnrel {
 			t.Fatalf("targeted verification must not load unrelated mock, unrelatedLoads %d -> %d", beforeUnrel, unrelatedLoads)
+		}
+		if targetLoads != beforeTarget+1 {
+			t.Fatalf("targeted verification must load j-t1-x exactly once, targetLoads %d -> %d", beforeTarget, targetLoads)
 		}
 
 		// Fail-closed on load error in RangeAllRecordedSet.

@@ -382,7 +382,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				return prevEntry.answered, nil, false, nil
 			}
 			if allowDynamic && !n.noiseStrict {
-				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true, nil)
+				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true, prevEntry.rec, nil)
 				if dynErr != nil {
 					return nil, nil, false, dynErr
 				}
@@ -399,44 +399,29 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 		}
 		if !knownNoConsumed {
-			if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView && len(consumed) > 0 {
-				for _, cm := range consumed {
-					if cm == nil || cm.Spec.HTTPReq == nil || cm.Spec.HTTPResp == nil {
-						continue
+			if h.hasConsumedExactMatch(ctx, input, live, mockDb, sieve, n, func(cm *models.Mock) bool {
+				return cm.Spec.HTTPResp != nil && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
+			}) {
+				// For a repeated equal write, before refusing check whether
+				// an unused own recording of the same call differs only by
+				// app-made values (new timestamp, UUID, token). Unclear or
+				// different recordings stay unspent and the write is refused.
+				if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
+					dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true, nil)
+					if dynErr != nil {
+						return nil, nil, false, dynErr
 					}
-					if bindingStore.wasLookalikeClaim(testStamp, cm.Name) {
-						continue
+					if dynRetry {
+						return nil, nil, true, nil
 					}
-					if string(cm.Spec.HTTPReq.Method) != input.method || hasVariables(cm) {
-						continue
+					if dynAnswered != nil {
+						return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
 					}
-					if !hasEnv && !sieve.mayBe(cm) {
-						continue
+					if dynServed != nil {
+						return dynServed, nil, false, nil
 					}
-					if !strictFitsMock(ctx, input, live, cm, n) {
-						continue
-					}
-					// For a repeated equal write, before refusing check whether
-					// an unused own recording of the same call differs only by
-					// app-made values (new timestamp, UUID, token). Unclear or
-					// different recordings stay unspent and the write is refused.
-					if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
-						dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true, nil)
-						if dynErr != nil {
-							return nil, nil, false, dynErr
-						}
-						if dynRetry {
-							return nil, nil, true, nil
-						}
-						if dynAnswered != nil {
-							return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
-						}
-						if dynServed != nil {
-							return dynServed, nil, false, nil
-						}
-					}
-					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 				}
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 			}
 		}
 		// Door order: an exact background/start-up recording (when not already
@@ -508,6 +493,13 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			if served != nil || retry {
 				return served, nil, retry, nil
 			}
+			// Second-round READ inside a test: when no unserved recording is
+			// left, a READ carrying the same live dates gets the recording that
+			// those live dates got earlier in this test (never for writes or
+			// message deliveries).
+			if prev := lookupSecondRoundDateRead(input, live, mockDb); prev != nil {
+				return prev, nil, false, nil
+			}
 			if !dynOut.clockRefused && !h.verifying() && !isDryMatch(ctx) && !isKnownElsewhere() {
 				if ldServed, ldRetry, ldErr := h.strictLastDoorServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, dynOut.judged, cachedDiffs); ldErr != nil {
 					return nil, nil, false, ldErr
@@ -553,6 +545,21 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			diag.schemaMatched = []*models.Mock{closest}
 		}
 		return nil, diag, false, nil
+	}
+	if allowDynamic && !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, mockDb) {
+		clkServed, clkAnswered, clkRetry, clkErr := h.strictClockDistanceOverrideFits(ctx, input, live, fits, pool, ownedBy(ctx), mockDb, n, statefulMocks, cachedDiffs)
+		if clkErr != nil {
+			return nil, nil, false, clkErr
+		}
+		if clkRetry {
+			return nil, nil, true, nil
+		}
+		if clkAnswered != nil {
+			return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: clkAnswered}, false, nil
+		}
+		if clkServed != nil {
+			return clkServed, nil, false, nil
+		}
 	}
 	served, answered, retry, err := h.strictServeFitsMode(ctx, input, live, fits, ownedBy(ctx), mockDb, n, statefulMocks, uniformPlain)
 	if answered != nil {
@@ -612,30 +619,28 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		fitsLoginCls, _, _ := classifyLoginForMock(input, fits[0], n)
 		fitsOtherLogin := fitsLoginCls == loginOtherKnown
 		if !fitsSameHost || fitsOtherLogin || (!provenswitch.On() && !fitsOwned) {
-			if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView {
-				for _, cm := range consumed {
-					if cm == nil || cm.Spec.HTTPReq == nil || cm.Spec.HTTPResp == nil || models.IsMessageDelivery(cm) {
-						continue
-					}
-					cmSameHost := sameDestination(live, recordedDestination(cm))
-					if fitsSameHost && !cmSameHost {
-						continue
-					}
-					if !fitsSameHost && fitsOwned && !cmSameHost {
-						continue
-					}
-					if fitsOtherLogin {
-						if cmCls, _, _ := classifyLoginForMock(input, cm, n); cmCls == loginOtherKnown {
-							continue
-						}
-					}
-					if string(cm.Spec.HTTPReq.Method) == input.method && !hasVariables(cm) && strictFitsMock(ctx, input, live, cm, n) {
-						if rollbackHeader != nil {
-							rollbackHeader()
-						}
-						return nil, nil, false, nil
+			if h.hasConsumedExactMatch(ctx, input, live, mockDb, newStrictSieve(input, n), n, func(cm *models.Mock) bool {
+				if cm.Spec.HTTPResp == nil || models.IsMessageDelivery(cm) {
+					return false
+				}
+				cmSameHost := sameDestination(live, recordedDestination(cm))
+				if fitsSameHost && !cmSameHost {
+					return false
+				}
+				if !fitsSameHost && fitsOwned && !cmSameHost {
+					return false
+				}
+				if fitsOtherLogin {
+					if cmCls, _, _ := classifyLoginForMock(input, cm, n); cmCls == loginOtherKnown {
+						return false
 					}
 				}
+				return true
+			}) {
+				if rollbackHeader != nil {
+					rollbackHeader()
+				}
+				return nil, nil, false, nil
 			}
 		}
 	}
@@ -805,6 +810,16 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	if commit != nil {
 		commit()
+	}
+	if st := servedInReplayFor(mockDb); st != nil {
+		st.recordServedInReplay(picked.Name)
+	}
+	if (input.method == http.MethodGet || input.method == http.MethodHead) && served != nil {
+		if bs, ts, _ := dynamicValBindingsFor(mockDb); bs != nil {
+			if dk, hasDK := liveReadDateRepeatKey(input, live); hasDK {
+				bs.recordLiveReadByDate(ts, dk, true, picked, served, nil)
+			}
+		}
 	}
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)

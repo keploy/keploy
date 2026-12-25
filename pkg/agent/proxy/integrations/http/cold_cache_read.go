@@ -1,13 +1,8 @@
 package http
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"net/http"
-	"net/url"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -383,20 +378,24 @@ const maxExactDiskPathCache = 1024
 
 type exactSetSnapshot struct {
 	gen              uint64
+	stageGen         uint64
 	coversDisk       bool
 	byFP             map[[32]byte][]string
 	residentNames    map[string]struct{}
 	rawFallbackPaths map[string]struct{}
+	diskChecked      map[string]bool
+	diskByFP         map[[32]byte][]string
+	diskFallback     map[string]struct{}
 	readErr          error
+	allRangeErr      error
 }
 
 type exactSetHolder struct {
 	mu            sync.Mutex
 	buildMu       sync.Mutex
 	snap          *exactSetSnapshot
-	diskChecked   map[string]bool
-	diskByFP      map[[32]byte][]string
-	diskFallback  map[string]struct{}
+	noiseSnaps    map[string]*exactSetSnapshot
+	snapGen       uint64
 	hooked        bool
 	readErrLogged bool
 	errGen        uint64
@@ -404,21 +403,43 @@ type exactSetHolder struct {
 
 func (e *exactSetHolder) clearLocked() {
 	e.snap = nil
-	e.diskChecked = nil
-	e.diskByFP = nil
-	e.diskFallback = nil
+	e.noiseSnaps = nil
+	e.snapGen = 0
 	e.readErrLogged = false
 	e.errGen = 0
 }
 
-func (e *exactSetHolder) invalidateIfStale(base integrations.MockMemDb) bool {
+func (e *exactSetHolder) invalidateIfStale(base integrations.MockMemDb, onRestage bool) bool {
 	curGen, ok := integrations.RecordedSetGenOf(base)
+	curStageGen, hasStageGen := integrations.StagingGenerationOf(base, models.HTTP)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.snap == nil {
+	if e.snap == nil && len(e.noiseSnaps) == 0 {
 		return true
 	}
-	if !ok || curGen == 0 || curGen != e.snap.gen || !e.snap.coversDisk {
+	if !ok || curGen == 0 || curGen != e.snapGen {
+		e.clearLocked()
+		e.hooked = false
+		return true
+	}
+	partialStale := func(s *exactSetSnapshot) bool {
+		if s.coversDisk {
+			return false
+		}
+		if onRestage {
+			return true
+		}
+		return s.stageGen != 0 && (!hasStageGen || curStageGen != s.stageGen)
+	}
+	if e.snap != nil && partialStale(e.snap) {
+		e.snap = nil
+	}
+	for k, s := range e.noiseSnaps {
+		if partialStale(s) {
+			delete(e.noiseSnaps, k)
+		}
+	}
+	if e.snap == nil && len(e.noiseSnaps) == 0 {
 		e.clearLocked()
 		e.hooked = false
 		return true
@@ -427,23 +448,65 @@ func (e *exactSetHolder) invalidateIfStale(base integrations.MockMemDb) bool {
 }
 
 func (e *exactSetHolder) armWhenRestaged(base integrations.MockMemDb) {
-	var inArm atomic.Bool
-	inArm.Store(true)
-	integrations.WhenRestaged(base, exactSetIndexSlot{}, func() {
-		if !e.invalidateIfStale(base) && !inArm.Load() {
-			e.armWhenRestaged(base)
+	for {
+		var state atomic.Int32 // 0=inArm, 1=doneArm, 2=firedInArm
+		integrations.WhenRestaged(base, exactSetIndexSlot{}, func() {
+			if !e.invalidateIfStale(base, true) {
+				if state.CompareAndSwap(0, 2) {
+					return
+				}
+				e.armWhenRestaged(base)
+			}
+		})
+		if state.CompareAndSwap(0, 1) {
+			e.invalidateIfStale(base, false)
+			return
 		}
-	})
-	inArm.Store(false)
-	e.invalidateIfStale(base)
+		if e.invalidateIfStale(base, false) {
+			return
+		}
+	}
 }
 
-func (e *exactSetHolder) installSnapLocked(built *exactSetSnapshot) {
+func (e *exactSetHolder) lookupSnapLocked(recGen uint64, noiseKey string, curStageGen uint64, hasStageGen bool) *exactSetSnapshot {
+	if e.snapGen != recGen {
+		return nil
+	}
+	var snap *exactSetSnapshot
+	if noiseKey == "" {
+		snap = e.snap
+	} else {
+		snap = e.noiseSnaps[noiseKey]
+	}
+	if snap != nil && !snap.coversDisk && snap.stageGen != 0 && (!hasStageGen || curStageGen != snap.stageGen) {
+		if noiseKey == "" {
+			e.snap = nil
+		} else {
+			delete(e.noiseSnaps, noiseKey)
+		}
+		return nil
+	}
+	return snap
+}
+
+func (e *exactSetHolder) installSnapLocked(noiseKey string, built *exactSetSnapshot) {
 	prevLogged := e.readErrLogged && e.errGen == built.gen
-	e.snap = built
-	e.diskChecked = nil
-	e.diskByFP = nil
-	e.diskFallback = nil
+	if e.snapGen != built.gen {
+		e.snap = nil
+		e.noiseSnaps = nil
+		e.snapGen = built.gen
+	}
+	if noiseKey == "" {
+		e.snap = built
+	} else {
+		if e.noiseSnaps == nil {
+			e.noiseSnaps = make(map[string]*exactSetSnapshot, 2)
+		}
+		if len(e.noiseSnaps) >= maxExactSetNoiseSnapshots {
+			clear(e.noiseSnaps)
+		}
+		e.noiseSnaps[noiseKey] = built
+	}
 	e.readErrLogged = prevLogged
 	if prevLogged {
 		e.errGen = built.gen
@@ -475,81 +538,7 @@ func normalizeExactPath(p string) string {
 	return p
 }
 
-func canonicalValuesForExactFP(vals url.Values) string {
-	if len(vals) == 0 {
-		return ""
-	}
-	copied := make(url.Values, len(vals))
-	for k, vs := range vals {
-		if len(vs) > 1 {
-			sv := append([]string(nil), vs...)
-			sort.Strings(sv)
-			copied[k] = sv
-		} else {
-			copied[k] = vs
-		}
-	}
-	return copied.Encode()
-}
-
-func canonicalQueryForExactFP(rawQuery string) string {
-	if rawQuery == "" {
-		return ""
-	}
-	vals, err := url.ParseQuery(rawQuery)
-	if err != nil {
-		return rawQuery
-	}
-	return canonicalValuesForExactFP(vals)
-}
-
-func canonicalBodyForExactFP(contentType string, body []byte) []byte {
-	if len(body) == 0 || len(body) > 64*1024 {
-		return body
-	}
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
-		if doc, ok := decodeJSONDoc(trimmed); ok {
-			if canon, err := json.Marshal(doc); err == nil {
-				return canon
-			}
-		}
-	}
-	if mediaTypeKey(contentType) == "application/x-www-form-urlencoded" {
-		return []byte(canonicalQueryForExactFP(string(trimmed)))
-	}
-	return body
-}
-
-func exactRequestFingerprint(method, path, canonicalQuery, contentType string, body []byte) [32]byte {
-	h := sha256.New()
-	_, _ = h.Write([]byte(method))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(normalizeExactPath(path)))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(canonicalQuery))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(canonicalBodyForExactFP(contentType, body))
-	var out [32]byte
-	h.Sum(out[:0])
-	return out
-}
-
-func recordedExactRequestFingerprint(m *models.Mock) ([32]byte, string, bool) {
-	if m == nil || m.Spec.HTTPReq == nil {
-		return [32]byte{}, "", false
-	}
-	r := m.Spec.HTTPReq
-	path, vals := recordedURL(r)
-	routeKey := string(r.Method) + "\x00" + normalizeExactPath(path)
-	if r.BodyUndecoded {
-		return [32]byte{}, routeKey, false
-	}
-	ct := headerValue(r.Header, "Content-Type")
-	return exactRequestFingerprint(string(r.Method), path, canonicalValuesForExactFP(vals), ct, []byte(r.Body)), routeKey, true
-}
-
-func (h *HTTP) getOrBuildExactSetSnapshot(mockDb integrations.MockMemDb) (*exactSetHolder, *exactSetSnapshot, bool) {
+func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb, n strictNoise, noiseKey string) (*exactSetHolder, *exactSetSnapshot, bool) {
 	base, ok := cacheKeyBase(mockDb)
 	if !ok {
 		return nil, nil, false
@@ -569,9 +558,9 @@ func (h *HTTP) getOrBuildExactSetSnapshot(mockDb integrations.MockMemDb) (*exact
 	}
 	holder := rawHolder.(*exactSetHolder)
 
+	curStageGen, hasStageGen := integrations.StagingGenerationOf(base, models.HTTP)
 	holder.mu.Lock()
-	if holder.snap != nil && holder.snap.gen == recGen {
-		snap := holder.snap
+	if snap := holder.lookupSnapLocked(recGen, noiseKey, curStageGen, hasStageGen); snap != nil {
 		needHook := !holder.hooked
 		if needHook {
 			holder.hooked = true
@@ -589,9 +578,9 @@ func (h *HTTP) getOrBuildExactSetSnapshot(mockDb integrations.MockMemDb) (*exact
 	holder.buildMu.Lock()
 	defer holder.buildMu.Unlock()
 
+	curStageGen, hasStageGen = integrations.StagingGenerationOf(base, models.HTTP)
 	holder.mu.Lock()
-	if holder.snap != nil && holder.snap.gen == recGen {
-		snap := holder.snap
+	if snap := holder.lookupSnapLocked(recGen, noiseKey, curStageGen, hasStageGen); snap != nil {
 		needHook := !holder.hooked
 		if needHook {
 			holder.hooked = true
@@ -618,10 +607,11 @@ func (h *HTTP) getOrBuildExactSetSnapshot(mockDb integrations.MockMemDb) (*exact
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
 			return
 		}
-		if m.Name != "" {
-			if trackResident {
-				built.residentNames[m.Name] = struct{}{}
-			}
+		nameMismatch := visitName != "" && visitName != m.Name
+		if m.Name != "" && trackResident {
+			built.residentNames[m.Name] = struct{}{}
+		}
+		if !nameMismatch && m.Name != "" {
 			if _, dup := seen[m.Name]; dup {
 				return
 			}
@@ -630,10 +620,10 @@ func (h *HTTP) getOrBuildExactSetSnapshot(mockDb integrations.MockMemDb) (*exact
 		if !isExactLiteralRecording(m) {
 			return
 		}
-		fp, routeKey, fpOK := recordedExactRequestFingerprint(m)
+		fp, routeKey, fpOK := recordedExactRequestFingerprintWithNoise(m, n)
 		// Unnamed mocks (or mocks whose range visit name differs from m.Name)
 		// cannot be verified by targeted name lookup; fall back for that route.
-		if !fpOK || m.Name == "" || (visitName != "" && visitName != m.Name) {
+		if !fpOK || m.Name == "" || nameMismatch {
 			if built.rawFallbackPaths == nil {
 				built.rawFallbackPaths = make(map[string]struct{})
 			}
@@ -657,10 +647,10 @@ func (h *HTTP) getOrBuildExactSetSnapshot(mockDb integrations.MockMemDb) (*exact
 		}
 		return true
 	})
-	if allErr != nil {
-		built.readErr = allErr
+	if allErr != nil && built.readErr == nil {
+		built.allRangeErr = allErr
 	}
-	if wholeAll && built.readErr == nil {
+	if wholeAll && built.readErr == nil && built.allRangeErr == nil {
 		built.coversDisk = true
 	} else if built.readErr == nil {
 		whole, rangeErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
@@ -677,30 +667,47 @@ func (h *HTTP) getOrBuildExactSetSnapshot(mockDb integrations.MockMemDb) (*exact
 		}
 		if whole && built.readErr == nil {
 			built.coversDisk = true
+			built.allRangeErr = nil
 		} else if built.readErr == nil {
+			if sg, okSG := integrations.StagingGenerationOf(base, models.HTTP); okSG {
+				built.stageGen = sg
+			}
 			for _, m := range stagedOf(mockDb) {
 				addMock(m.Name, m, true)
 			}
 		}
 	}
 
-	if built.readErr != nil && h.Logger != nil {
+	reportErr := built.readErr
+	if reportErr == nil {
+		reportErr = built.allRangeErr
+	}
+	if reportErr != nil && h.Logger != nil {
 		holder.mu.Lock()
-		logNow := !(holder.readErrLogged && holder.errGen == recGen)
+		logNow := !holder.readErrLogged || holder.errGen != recGen
 		if logNow {
 			holder.readErrLogged = true
 			holder.errGen = recGen
 		}
 		holder.mu.Unlock()
 		if logNow {
-			h.Logger.Warn("http: failed to read recorded set for exact-value index; failing closed",
+			msg := "http: failed to read recorded set for exact-value index; failing closed"
+			if built.readErr == nil && built.allRangeErr != nil {
+				msg = "http: failed to read full recorded set for exact-value index; reads fail closed, writes fall back to staged recordings"
+			}
+			h.Logger.Warn(msg,
 				zap.Int("indexedBeforeError", len(seen)),
-				zap.Error(built.readErr))
+				zap.Error(reportErr))
 		}
 	}
 
 	if againGen, okGen := integrations.RecordedSetGenOf(mockDb); !okGen || againGen != recGen {
 		return nil, nil, false
+	}
+	if !built.coversDisk && built.stageGen != 0 {
+		if againSG, okSG := integrations.StagingGenerationOf(base, models.HTTP); !okSG || againSG != built.stageGen {
+			return nil, nil, false
+		}
 	}
 
 	holder.mu.Lock()
@@ -708,10 +715,15 @@ func (h *HTTP) getOrBuildExactSetSnapshot(mockDb integrations.MockMemDb) (*exact
 		holder.mu.Unlock()
 		return nil, nil, false
 	}
-	if holder.snap == nil || recGen > holder.snap.gen {
-		holder.installSnapLocked(built)
+	curSG, hasSG := integrations.StagingGenerationOf(base, models.HTTP)
+	if !built.coversDisk && built.stageGen != 0 && (!hasSG || curSG != built.stageGen) {
+		holder.mu.Unlock()
+		return nil, nil, false
 	}
-	snap := holder.snap
+	if holder.snapGen < recGen || holder.lookupSnapLocked(recGen, noiseKey, curSG, hasSG) == nil {
+		holder.installSnapLocked(noiseKey, built)
+	}
+	snap := holder.lookupSnapLocked(recGen, noiseKey, curSG, hasSG)
 	if snap == nil || snap.gen != recGen {
 		holder.mu.Unlock()
 		return nil, nil, false
@@ -755,138 +767,143 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 		}
 		return sameDestination(live, recordedDestination(m)) && strictFitsMock(ctx, input, live, m, n)
 	}
-	livePath := normalizeExactPath(input.url.Path)
-	routeKey := input.method + "\x00" + livePath
+	maskedLivePath := maskedExactPath(input.url.Path, n.url)
+	routeKey := input.method + "\x00" + maskedLivePath
 	target := strings.Join(input.header.Values(amzTargetHeader), ",")
 	reqKeys := RequestKeysOf(input.method, input.url.Path, target, n.loose())
 
-	// Fast O(1) path when no custom URL/body noise regexes or env rewrites can
-	// bridge differing paths or bodies: check the once-per-set fingerprint map.
-	// A value is known because it was recorded, even if a look-alike call
-	// already claimed that recording earlier in the test.
+	// Fast O(1) path via the once-per-(set, noiseKey) fingerprint map (both
+	// plain and custom URL/body noise). A value is known because it was
+	// recorded, even if a look-alike call already claimed that recording
+	// earlier in the test.
 	var wantNames map[string]struct{}
-	if len(n.url) == 0 && n.body.Empty() && !envrewrite.Active(ctx) {
-		if holder, snap, ok := h.getOrBuildExactSetSnapshot(mockDb); ok {
-			if snap.readErr != nil {
-				return true
-			}
-			_, routeRawFallback := snap.rawFallbackPaths[routeKey]
-			if !routeRawFallback {
-				fp := exactRequestFingerprint(input.method, livePath, canonicalQueryForExactFP(input.url.RawQuery), input.header.Get("Content-Type"), input.body)
-				names := snap.byFP[fp]
-				if len(names) > 0 {
-					wantNames = make(map[string]struct{}, len(names))
-					for _, name := range names {
-						wantNames[name] = struct{}{}
+	if !envrewrite.Active(ctx) {
+		if noiseKey, noiseOK := strictNoiseFPKey(n); noiseOK {
+			if fp, fpOK := input.cachedExactFingerprint(n); fpOK {
+				if holder, snap, ok := h.getOrBuildExactSetSnapshotForNoise(mockDb, n, noiseKey); ok {
+					isRead := input.method == http.MethodGet || input.method == http.MethodHead
+					if snap.readErr != nil || (isRead && snap.allRangeErr != nil) {
+						return true
 					}
-				}
-				if !snap.coversDisk {
-					if r, okR := mockDb.(integrations.StagedRecordingReader); okR {
-						// When only SetRecordingSource (DiskMocks.RangeKeys) was
-						// wired without RangeAllRecordedSet/RangeRecordedSet,
-						// index non-resident disk mocks matching (method, path,
-						// target, loose) once per key.
-						diskRouteKey := routeKey + "\x00" + target
-						if n.loose() {
-							diskRouteKey += "\x001"
-						}
-						holder.mu.Lock()
-						checked := holder.diskChecked != nil && holder.diskChecked[diskRouteKey]
-						if checked {
-							if _, fb := holder.diskFallback[diskRouteKey]; fb {
-								routeRawFallback = true
-							}
-							for _, name := range holder.diskByFP[fp] {
-								if wantNames == nil {
-									wantNames = make(map[string]struct{}, 2)
-								}
+					_, routeRawFallback := snap.rawFallbackPaths[routeKey]
+					if !routeRawFallback {
+						names := snap.byFP[fp]
+						if len(names) > 0 {
+							wantNames = make(map[string]struct{}, len(names))
+							for _, name := range names {
 								wantNames[name] = struct{}{}
 							}
 						}
-						holder.mu.Unlock()
-						if !checked {
-							var pathFPs map[[32]byte][]string
-							var pathFallback bool
-							diskErr := r.RangeStagedRecordings(models.HTTP, reqKeys, func(m *models.Mock) bool {
-								if ctx.Err() != nil {
-									return false
+						if !snap.coversDisk {
+							if r, okR := mockDb.(integrations.StagedRecordingReader); okR {
+								// When only SetRecordingSource (DiskMocks.RangeKeys) was
+								// wired without RangeAllRecordedSet/RangeRecordedSet,
+								// index non-resident disk mocks matching (method, path,
+								// target, loose) once per key.
+								diskRouteKey := routeKey + "\x00" + target
+								if n.loose() {
+									diskRouteKey += "\x001"
 								}
-								if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
-									return true
+								holder.mu.Lock()
+								checked := snap.diskChecked != nil && snap.diskChecked[diskRouteKey]
+								if checked {
+									if _, fb := snap.diskFallback[diskRouteKey]; fb {
+										routeRawFallback = true
+									}
+									for _, name := range snap.diskByFP[fp] {
+										if wantNames == nil {
+											wantNames = make(map[string]struct{}, 2)
+										}
+										wantNames[name] = struct{}{}
+									}
 								}
-								if _, inRes := snap.residentNames[m.Name]; inRes {
-									return true
-								}
-								if string(m.Spec.HTTPReq.Method) != input.method {
-									return true
-								}
-								mp, _ := recordedURL(m.Spec.HTTPReq)
-								if normalizeExactPath(mp) != livePath {
-									return true
-								}
-								if !isExactLiteralRecording(m) {
-									return true
-								}
-								mfp, _, fpOK := recordedExactRequestFingerprint(m)
-								if !fpOK || m.Name == "" {
-									pathFallback = true
-									return true
-								}
-								if pathFPs == nil {
-									pathFPs = make(map[[32]byte][]string)
-								}
-								pathFPs[mfp] = append(pathFPs[mfp], m.Name)
-								return true
-							})
-							if ctx.Err() != nil {
-								return false
-							}
-							if diskErr != nil {
-								if h.Logger != nil {
-									h.Logger.Warn("http: failed to read disk recordings for exact-value index; failing closed",
-										zap.String("route", routeKey),
-										zap.Error(diskErr))
-								}
-								return true
-							}
-							if pathFallback {
-								routeRawFallback = true
-							}
-							for _, name := range pathFPs[fp] {
-								if wantNames == nil {
-									wantNames = make(map[string]struct{}, 2)
-								}
-								wantNames[name] = struct{}{}
-							}
-							holder.mu.Lock()
-							if holder.snap == snap {
-								if holder.diskChecked == nil {
-									holder.diskChecked = make(map[string]bool)
-								}
-								if !holder.diskChecked[diskRouteKey] && len(holder.diskChecked) < maxExactDiskPathCache {
-									holder.diskChecked[diskRouteKey] = true
+								holder.mu.Unlock()
+								if !checked {
+									var pathFPs map[[32]byte][]string
+									var pathFallback bool
+									diskErr := r.RangeStagedRecordings(models.HTTP, reqKeys, func(m *models.Mock) bool {
+										if ctx.Err() != nil {
+											return false
+										}
+										if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+											return true
+										}
+										if _, inRes := snap.residentNames[m.Name]; inRes {
+											return true
+										}
+										if string(m.Spec.HTTPReq.Method) != input.method {
+											return true
+										}
+										mp, _ := recordedStrictURL(m)
+										if maskedExactPath(mp, n.url) != maskedLivePath {
+											return true
+										}
+										if !isExactLiteralRecording(m) {
+											return true
+										}
+										mfp, _, mfpOK := recordedExactRequestFingerprintWithNoise(m, n)
+										if !mfpOK || m.Name == "" {
+											pathFallback = true
+											return true
+										}
+										if pathFPs == nil {
+											pathFPs = make(map[[32]byte][]string)
+										}
+										pathFPs[mfp] = append(pathFPs[mfp], m.Name)
+										return true
+									})
+									if ctx.Err() != nil {
+										return false
+									}
+									if diskErr != nil {
+										if h.Logger != nil {
+											h.Logger.Warn("http: failed to read disk recordings for exact-value index; failing closed",
+												zap.String("route", routeKey),
+												zap.Error(diskErr))
+										}
+										return true
+									}
 									if pathFallback {
-										if holder.diskFallback == nil {
-											holder.diskFallback = make(map[string]struct{})
-										}
-										holder.diskFallback[diskRouteKey] = struct{}{}
+										routeRawFallback = true
 									}
-									if len(pathFPs) > 0 {
-										if holder.diskByFP == nil {
-											holder.diskByFP = make(map[[32]byte][]string)
+									for _, name := range pathFPs[fp] {
+										if wantNames == nil {
+											wantNames = make(map[string]struct{}, 2)
 										}
-										for k, vs := range pathFPs {
-											holder.diskByFP[k] = append(holder.diskByFP[k], vs...)
+										wantNames[name] = struct{}{}
+									}
+									curSG, hasSG := integrations.StagingGenerationOf(mockDb, models.HTTP)
+									holder.mu.Lock()
+									if holder.lookupSnapLocked(snap.gen, noiseKey, curSG, hasSG) == snap {
+										if snap.diskChecked == nil {
+											snap.diskChecked = make(map[string]bool)
+										}
+										if !snap.diskChecked[diskRouteKey] && len(snap.diskChecked) < maxExactDiskPathCache {
+											snap.diskChecked[diskRouteKey] = true
+											if pathFallback {
+												if snap.diskFallback == nil {
+													snap.diskFallback = make(map[string]struct{})
+												}
+												snap.diskFallback[diskRouteKey] = struct{}{}
+											}
+											if len(pathFPs) > 0 {
+												if snap.diskByFP == nil {
+													snap.diskByFP = make(map[[32]byte][]string)
+												}
+												for k, vs := range pathFPs {
+													snap.diskByFP[k] = append(snap.diskByFP[k], vs...)
+												}
+											}
 										}
 									}
+									holder.mu.Unlock()
 								}
 							}
-							holder.mu.Unlock()
+						}
+						if !routeRawFallback && len(wantNames) == 0 {
+							return false
 						}
 					}
-				}
-				if !routeRawFallback && len(wantNames) == 0 {
-					return false
 				}
 			}
 		}
@@ -1032,19 +1049,59 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 	}
 
 	if len(wantNames) == 0 || len(remaining) > 0 {
-		foundAll, wholeAll, failClosedAll := verifyViaRange(func(visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
-			return integrations.RangeAllRecordedSet(mockDb, visit)
-		}, "RangeAllRecordedSet")
+		isRead := input.method == http.MethodGet || input.method == http.MethodHead
+		var allLoadFailed bool
+		foundAll, wholeAll, allRangeFailed := func() (found, whole, rangeErr bool) {
+			w, err := integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+				if ctx.Err() != nil {
+					return false
+				}
+				if len(wantNames) > 0 {
+					if _, want := remaining[name]; !want {
+						return true
+					}
+					delete(remaining, name)
+				}
+				m, loadErr := load()
+				if loadErr != nil {
+					if h.Logger != nil {
+						h.Logger.Warn("http: failed to load recorded mock during exact-value verification; failing closed",
+							zap.String("source", "RangeAllRecordedSet"),
+							zap.String("mock", name),
+							zap.Error(loadErr))
+					}
+					allLoadFailed = true
+					return false
+				}
+				if m != nil && m.Kind == models.HTTP && matchesExact(m) {
+					found = true
+					return false
+				}
+				return len(wantNames) == 0 || len(remaining) > 0
+			})
+			if ctx.Err() != nil {
+				return false, w, false
+			}
+			if err != nil {
+				if h.Logger != nil {
+					h.Logger.Warn("http: failed to range recorded mocks during exact-value verification; failing closed",
+						zap.String("source", "RangeAllRecordedSet"),
+						zap.Error(err))
+				}
+				return false, w, true
+			}
+			return found, w, false
+		}()
 		if ctx.Err() != nil {
 			return false
 		}
-		if foundAll || failClosedAll {
+		if foundAll || allLoadFailed || (isRead && allRangeFailed) {
 			return true
 		}
 		if len(wantNames) > 0 && len(remaining) == 0 {
 			return false
 		}
-		if !wholeAll || len(remaining) > 0 {
+		if !wholeAll || allRangeFailed || len(remaining) > 0 {
 			found, whole, failClosed := verifyViaRange(func(visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
 				return integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
 			}, "RangeRecordedSet")

@@ -1970,6 +1970,22 @@ func (h *heldScope) ConsumedTestMocks() []*models.Mock {
 	return h.heldOf(consumedTestMocksIn(h.readView()))
 }
 
+// ConsumedTestMocksSince implements integrations.ExactConsumedSinceReader for
+// h's call when no movedTo per-call hiding filter applies. hideBg only hides
+// background recordings and never hides an own recording, so incremental reads
+// remain exact under hideBg; when movedTo filtering is active it reports
+// ok=false so callers use ConsumedTestMocks without sharing state.
+func (h *heldScope) ConsumedTestMocksSince(from int) (uint64, int, []*models.Mock, bool) {
+	if h.movedTo() != nil {
+		return 0, 0, nil, false
+	}
+	gen, total, delta, ok := consumedTestMocksSinceIn(h.readView(), from)
+	if h.moved() || h.viewGone() {
+		return 0, 0, nil, true
+	}
+	return gen, total, delta, ok
+}
+
 // AnswerRepeatRead is the manager's (integrations.RepeatReadAnswerer) while
 // the staging is still h's call's: a call of a set the replay staged another
 // under is answered by no recording of it. The check and the answer are one

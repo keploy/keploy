@@ -142,7 +142,11 @@ func (n strictNoise) guardsPlace(p variables.Place) bool {
 }
 
 func (h *HTTP) newStrictNoise(headerNoise, bodyNoise map[string][]string, urlNoise []string) strictNoise {
-	n := strictNoise{body: matcher.NewNoiseLookup(bodyNoise), url: compileURLNoise(h.Logger, urlNoise)}
+	n := strictNoise{
+		body:             cachedBodyNoiseLookup(bodyNoise),
+		url:              compileURLNoise(h.Logger, urlNoise),
+		userBodyNoiseRaw: bodyNoise,
+	}
 	if len(headerNoise) > 0 {
 		n.header, n.headerPats = splitHeaderNoiseReadOnly(h.Logger, headerNoise)
 	}
@@ -1330,6 +1334,21 @@ func valueDiff(path, expected, actual string) models.MockFieldDiff {
 // request matcher, the learn step and keploy.yml's url noise read it: a
 // percent-encoded slash ("a%2Fb") reads as two segments.
 func recordedURL(r *models.HTTPReq) (string, url.Values) {
+	if len(r.URLParams) == 0 {
+		raw := r.URL
+		start := 0
+		switch {
+		case strings.HasPrefix(raw, "http://"):
+			start = len("http://")
+		case strings.HasPrefix(raw, "https://"):
+			start = len("https://")
+		}
+		if start > 0 && !strings.ContainsAny(raw[start:], "?#%\\ \t\r\n") {
+			if slash := strings.IndexByte(raw[start:], '/'); slash > 0 {
+				return raw[start+slash:], nil
+			}
+		}
+	}
 	u, err := parseRecordedURL(r.URL)
 	if err != nil {
 		return r.URL, nil

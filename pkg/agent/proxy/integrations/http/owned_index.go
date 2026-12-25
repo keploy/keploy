@@ -210,6 +210,34 @@ type strictOwned struct {
 	// given header noise set.
 	noKnownLoginsMu sync.Mutex
 	noKnownLogins   map[string]bool
+	// queryMu guards byQuery, lazily filing large empty-body buckets (>16
+	// entries) by canonical query string under urlNoise.
+	queryMu sync.RWMutex
+	byQuery map[string]*queryBucket
+	// equalLeaf caches per-route raw equal-leaf inverted buckets (single-flight,
+	// ctx-aware) over fixed recording pointers.
+	equalLeaf equalLeafBucketCache
+}
+
+func (o *strictOwned) queryBucketFor(key string, entries []*models.Mock, exact []int, urlNoise []*regexp.Regexp) *queryBucket {
+	o.queryMu.RLock()
+	qb := o.byQuery[key]
+	o.queryMu.RUnlock()
+	if qb != nil {
+		return qb
+	}
+	built := buildQueryBucket(entries, exact, urlNoise)
+	o.queryMu.Lock()
+	if o.byQuery == nil {
+		o.byQuery = make(map[string]*queryBucket, 4)
+	}
+	if existing := o.byQuery[key]; existing != nil {
+		o.queryMu.Unlock()
+		return existing
+	}
+	o.byQuery[key] = built
+	o.queryMu.Unlock()
+	return built
 }
 
 func (o *strictOwned) bucketHasNoKnownLogins(key string, entries []*models.Mock, n strictNoise) bool {
@@ -291,9 +319,10 @@ func (ix *strictOwned) at(s strictSieve) []int {
 // matches (strictMaskedPrint), and those whose body does not compare plainly,
 // of the view's list owned, which the index is of. Single-recording buckets
 // skip printing so a large exact-byte match avoids scanning the body twice.
-func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, liveBody []byte, livePrintFn func() (uint64, bool)) ([]int, error) {
+func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, input *req, n strictNoise, envActive, declaresSources bool, livePrintFn func() (uint64, bool)) ([]int, error) {
 	key := s.method + " " + s.masked
 	exact := ix.byKey[key]
+	liveBody := input.body
 	if len(exact) > 1 {
 		if body, printed := livePrintFn(); printed {
 			b, err := ix.bodies.fileMasked(ctx, key, exact,
@@ -308,6 +337,27 @@ func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*model
 			exact = b.ofMasked(body, func(mask *bodyNoiseMask) (uint64, bool) {
 				return streamBodyPrintMasked(liveBody, mask)
 			})
+		} else if !envActive && !declaresSources && !n.body.Empty() && len(liveBody) > 0 {
+			if bKey, ok := bodyNoiseCacheKey(n); ok && !headerContentTypeNoisy(n) {
+				mt := mediaTypeKey(input.header.Get("Content-Type"))
+				if mt != "application/x-www-form-urlencoded" && !isMultipartMediaType(mt) {
+					if liveSum, okSum := input.cachedNoiseBodyPrint(bKey, n.body); okSum {
+						b, err := ix.bodies.file(ctx, key+"\x00bn:"+bKey, exact,
+							func(p int) (uint64, bool) { return recordedBodyNoisePrint(owned[p], n) },
+						)
+						if err != nil {
+							return nil, err
+						}
+						exact = b.of(liveSum)
+					}
+				}
+			}
+		}
+		if len(exact) > 16 && len(liveBody) == 0 && !envActive && !declaresSources && input.url != nil {
+			if cq, cqOK := canonicalQueryStringForFP(input.url.RawQuery, n.url); cqOK {
+				qb := ix.queryBucketFor(key, owned, ix.byKey[key], n.url)
+				exact = qb.of(cq)
+			}
 		}
 	}
 	return ix.join(exact, ix.byURL[s.method]), nil

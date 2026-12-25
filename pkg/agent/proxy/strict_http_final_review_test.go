@@ -1238,6 +1238,7 @@ func TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual(t *testing.T) {
 		m1 := makeDynHTTPMock("par3-d1", http.MethodGet, "fx.local", "/rates?date=2026-11-24", "", "", `{"rate":1}`, recAt)
 		m2 := makeDynHTTPMock("par3-d2", http.MethodGet, "fx.local", "/rates?date=2026-11-25", "", "", `{"rate":2}`, recAt.Add(time.Millisecond))
 		mm := stageFilledDynamicMM(t, "tc-par3-d1d1d2", []*models.Mock{m1, m2}, recAt)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return recAt.Add(30 * time.Second), true })
 
 		start := make(chan struct{})
 		type res struct {

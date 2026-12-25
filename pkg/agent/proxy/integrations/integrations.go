@@ -644,6 +644,33 @@ func ConsumedInCallView(db MockMemDb) ([]*models.Mock, bool) {
 	return answered, true
 }
 
+// ExactConsumedSinceReader is an optional extension of ExactConsumedReader
+// that returns only the open test's answered mocks starting at index from,
+// together with the view's monotonic generation and current total length.
+// ok is false when per-call filtering applies and callers should fall back
+// to ConsumedInCallView.
+type ExactConsumedSinceReader interface {
+	ConsumedTestMocksSince(from int) (viewGen uint64, total int, delta []*models.Mock, ok bool)
+}
+
+// ConsumedInCallViewSince reads only the newly answered test mocks starting
+// at from when db implements ExactConsumedSinceReader and supports incremental
+// reads. oneView is false when the call's view moved.
+func ConsumedInCallViewSince(db MockMemDb, from int) (viewGen uint64, total int, delta []*models.Mock, oneView bool, supported bool) {
+	sr, ok := db.(ExactConsumedSinceReader)
+	if !ok {
+		return 0, 0, nil, true, false
+	}
+	gen, tot, d, incOK := sr.ConsumedTestMocksSince(from)
+	if CallViewMoved(db) {
+		return 0, 0, nil, false, true
+	}
+	if !incOK {
+		return 0, 0, nil, true, false
+	}
+	return gen, tot, d, true, true
+}
+
 // ExactSkippedReadsReader is an optional MockMemDb extension of a store that
 // serves each test its own mocks exactly (the proven switch).
 // SkippedReadsAnswered returns the reads of tests the replay's gate skips

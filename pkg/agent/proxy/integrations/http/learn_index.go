@@ -299,23 +299,37 @@ func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb, learnMode bo
 		return scanNonExactGen()
 	}
 	sKey := learnedSharedSkipKey{store: base, shared: sg}
-	oKey := learnedOwnedSkipKey{store: base, view: view}
 	c := &h.learnIx.skip
-	c.mu.Lock()
-	sharedHit := c.hasShared && c.sharedKey == sKey
-	sLearned, sNoise := c.sharedHasLearned, c.sharedHasNoise
-	ownedHit := c.hasOwned && c.ownedKey == oKey
-	oLearned, oNoise := c.ownedHasLearned, c.ownedHasNoise
-	c.mu.Unlock()
-
-	if !ownedHit {
-		integrations.WhenRestaged(base, c, func() { c.release(base) })
+	var (
+		sharedHit        bool
+		sLearned, sNoise bool
+		ownedHit         bool
+		oLearned, oNoise bool
+	)
+	if len(owned) <= 4 {
 		oLearned, oNoise = scan(owned)
 		c.mu.Lock()
-		c.ownedKey, c.hasOwned, c.ownedHasLearned, c.ownedHasNoise = oKey, true, oLearned, oNoise
+		sharedHit = c.hasShared && c.sharedKey == sKey
+		sLearned, sNoise = c.sharedHasLearned, c.sharedHasNoise
 		c.mu.Unlock()
-		if curView, _, curOK := sr.OwnedRecordings(); !curOK || curView != view {
-			c.release(base)
+	} else {
+		oKey := learnedOwnedSkipKey{store: base, view: view}
+		c.mu.Lock()
+		sharedHit = c.hasShared && c.sharedKey == sKey
+		sLearned, sNoise = c.sharedHasLearned, c.sharedHasNoise
+		ownedHit = c.hasOwned && c.ownedKey == oKey
+		oLearned, oNoise = c.ownedHasLearned, c.ownedHasNoise
+		c.mu.Unlock()
+
+		if !ownedHit {
+			integrations.WhenRestaged(base, c, func() { c.release(base) })
+			oLearned, oNoise = scan(owned)
+			c.mu.Lock()
+			c.ownedKey, c.hasOwned, c.ownedHasLearned, c.ownedHasNoise = oKey, true, oLearned, oNoise
+			c.mu.Unlock()
+			if curView, _, curOK := sr.OwnedRecordings(); !curOK || curView != view {
+				c.release(base)
+			}
 		}
 	}
 	if !sharedHit {

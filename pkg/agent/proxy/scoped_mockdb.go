@@ -1000,6 +1000,15 @@ func (s *scopedMockDb) ConsumedTestMocks() []*models.Mock {
 	return nil
 }
 
+// ConsumedTestMocksSince forwards integrations.ExactConsumedSinceReader when
+// the underlying store implements it.
+func (s *scopedMockDb) ConsumedTestMocksSince(from int) (uint64, int, []*models.Mock, bool) {
+	if sr, ok := s.MockMemDb.(integrations.ExactConsumedSinceReader); ok {
+		return sr.ConsumedTestMocksSince(from)
+	}
+	return 0, 0, nil, false
+}
+
 // AnswerRepeatRead forwards the store's answer to a call one more than the
 // open test recorded (integrations.RepeatReadAnswerer), none when it has
 // none.

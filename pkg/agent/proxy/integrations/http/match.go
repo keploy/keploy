@@ -79,6 +79,34 @@ type req struct {
 	jsonDecoded bool
 	jsonDoc     interface{}
 	jsonOK      bool
+
+	// Per-call cached equal-leaf hashes, exact request fingerprints, and
+	// streaming body prints so a large live body is hashed once per call.
+	eqLeafSet      bool
+	eqLeafKey      string
+	eqLeafClock    time.Time
+	eqLeafHasKnown bool
+	eqLeafVals     []uint64
+
+	exactFPSet  bool
+	exactFPKey  string
+	exactFPOK   bool
+	exactFP     [32]byte
+	exactFPMore map[string]cachedExactFP
+
+	plainPrintSet bool
+	plainPrintOK  bool
+	plainPrintSum uint64
+
+	noisePrintSet bool
+	noisePrintKey string
+	noisePrintOK  bool
+	noisePrintSum uint64
+}
+
+type cachedExactFP struct {
+	fp [32]byte
+	ok bool
 }
 
 func (r *req) decodedJSON() (interface{}, bool) {
@@ -90,6 +118,82 @@ func (r *req) decodedJSON() (interface{}, bool) {
 		r.jsonDecoded = true
 	}
 	return r.jsonDoc, r.jsonOK
+}
+
+// cachedPlainBodyPrint returns bodyPrint(r.body, nil), computed at most once
+// per live request.
+func (r *req) cachedPlainBodyPrint() (uint64, bool) {
+	if r == nil {
+		return 0, false
+	}
+	if !r.plainPrintSet {
+		r.plainPrintSum, r.plainPrintOK = bodyPrint(r.body, nil)
+		r.plainPrintSet = true
+	}
+	return r.plainPrintSum, r.plainPrintOK
+}
+
+// cachedNoiseBodyPrint returns streamBodyPrintWithNoiseLookup(r.body, nl),
+// cached on *req by bKey so a large body is hashed at most once per call.
+func (r *req) cachedNoiseBodyPrint(bKey string, nl matcher.NoiseLookup) (uint64, bool) {
+	if r == nil {
+		return 0, false
+	}
+	if r.noisePrintSet && r.noisePrintKey == bKey {
+		return r.noisePrintSum, r.noisePrintOK
+	}
+	sum, ok := streamBodyPrintWithNoiseLookup(r.body, nl)
+	r.noisePrintSet = true
+	r.noisePrintKey = bKey
+	r.noisePrintSum = sum
+	r.noisePrintOK = ok
+	return sum, ok
+}
+
+// cachedExactFingerprint computes exactRequestFingerprintBytesWithNoise once
+// per (req, strictNoiseFPKey) so consumed-exact, exact-set, and repeat checks
+// reuse one hash of the live body.
+func (r *req) cachedExactFingerprint(n strictNoise) ([32]byte, bool) {
+	if r == nil || r.url == nil {
+		return [32]byte{}, false
+	}
+	nk, cacheable := strictNoiseFPKey(n)
+	if cacheable {
+		if r.exactFPSet && r.exactFPKey == nk {
+			return r.exactFP, r.exactFPOK
+		}
+		if r.exactFPMore != nil {
+			if e, ok := r.exactFPMore[nk]; ok {
+				return e.fp, e.ok
+			}
+		}
+	}
+	cq, cqOK := canonicalQueryStringForFP(r.url.RawQuery, n.url)
+	var (
+		fp [32]byte
+		ok bool
+	)
+	if cqOK {
+		ct := ""
+		if r.header != nil {
+			ct = r.header.Get("Content-Type")
+		}
+		fp, ok = exactRequestFingerprintBytesWithNoise(r.method, r.url.Path, cq, ct, r.body, n)
+	}
+	if cacheable {
+		if !r.exactFPSet {
+			r.exactFPSet = true
+			r.exactFPKey = nk
+			r.exactFP = fp
+			r.exactFPOK = ok
+		} else {
+			if r.exactFPMore == nil {
+				r.exactFPMore = make(map[string]cachedExactFP, 2)
+			}
+			r.exactFPMore[nk] = cachedExactFP{fp: fp, ok: ok}
+		}
+	}
+	return fp, ok
 }
 
 // sentBody is the body as the client sent it: what a hash of the payload
@@ -1236,7 +1340,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	// h.MockNoise() (not the httpNoiseAdapter{} literal) so the declaration and
 	// the use stay one source of truth; it never returns nil for HTTP, so New
 	// cannot be handed a nil adapter here.
-	noiseEngine := mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+	var noiseEngine *mocknoise.Engine
 
 	// Under the proven switch no path segment or query value is relaxed for
 	// its shape (design v14 row S1): what may differ between record and
@@ -1258,6 +1362,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		strict = h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 		strict.noiseStrict = schemaNoiseStrict
 		if schemaNoiseDetection && !schemaNoiseStrict {
+			if noiseEngine == nil {
+				noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+			}
 			strict.noiseEngine = noiseEngine
 			strict.userBodyNoiseRaw = userBodyNoise
 		}
@@ -1461,6 +1568,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			bgStrict := h.newStrictNoiseFor(bctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 			bgStrict.noiseStrict = schemaNoiseStrict
 			if schemaNoiseDetection && !schemaNoiseStrict {
+				if noiseEngine == nil {
+					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+				}
 				bgStrict.noiseEngine = noiseEngine
 				bgStrict.userBodyNoiseRaw = userBodyNoise
 			}
@@ -1509,6 +1619,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 				kctx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
 				rd.absentFallbackOnly = fallbackOnly
+				if noiseEngine == nil {
+					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+				}
 				matched, served, diag, retry, err := h.laxPasses(kctx, how, input, mockDb, rd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 				if err != nil {
 					return false, nil, nil, err
@@ -1617,6 +1730,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 							return sameP2, nil
 						},
 					}
+					if noiseEngine == nil {
+						noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+					}
 					shMatched, shServed, _, shRetry, shErr := h.laxPasses(matchCtx, how, input, mockDb, sameRd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 					if errors.Is(shErr, errClaimPreempted) {
 						return false, nil, nil, nil
@@ -1650,6 +1766,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					d.candidates, d.pool = len(live), live
 					return d, nil
 				},
+			}
+			if noiseEngine == nil {
+				noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 			}
 			otMatched, otServed, otDiag, otRetry, otErr := h.laxPasses(matchCtx, how, input, mockDb, otRd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 			if errors.Is(otErr, errClaimPreempted) {
@@ -1767,6 +1886,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, &matchDiag{phase: phase}, refusedOrderPool)
 			if retryBg {
 				continue
+			}
+			if !okBg && errBg == nil && exactMatch && !openOnly && !refusedOnly && !strict.noiseStrict {
+				if prev := lookupSecondRoundDateRead(input, liveDestination(ctx, input), mockDb); prev != nil {
+					return true, prev, nil, nil
+				}
 			}
 			return okBg, servedBg, diagBg, errBg
 		}
@@ -1943,6 +2067,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					compared:           comparedPool,
 					absentFallbackOnly: true,
 				}
+				if noiseEngine == nil {
+					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+				}
 				fbMatched, fbServed, fbDiag, fbRetry, fbErr := h.laxPasses(matchCtx, how, input, mockDb, fbWhole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
 				if errors.Is(fbErr, errClaimPreempted) {
 					return false, nil, nil, nil
@@ -2015,6 +2142,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 						compared:           sameHost,
 						absentFallbackOnly: false,
 					}
+					if noiseEngine == nil {
+						noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+					}
 					shMatched, shServed, _, shRetry, shErr := h.laxPasses(matchCtx, how, input, mockDb, sameWhole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 					if errors.Is(shErr, errClaimPreempted) {
 						return false, nil, nil, nil
@@ -2040,6 +2170,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			pass1:              unfilteredMocks,
 			compared:           comparedPool,
 			absentFallbackOnly: fallbackOnly,
+		}
+		if noiseEngine == nil {
+			noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 		}
 		matched, served, diag, retry, err := h.laxPasses(matchCtx, how, input, mockDb, whole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 		if errors.Is(err, errClaimPreempted) {
