@@ -21,14 +21,9 @@ func TestMaterializeCorrelationsFindsNoneUnderTheSwitch(t *testing.T) {
 }
 
 // The learn step's noise in a request's other parts is not body noise.
-func TestStripBodyPrefixKeepsBodyNoiseOnlyUnderTheSwitch(t *testing.T) {
+func TestStripBodyPrefixKeepsBodyNoise(t *testing.T) {
 	stored := map[string][]string{"body.a": {}, "header.x-trace": {}, "url.query.at": {}, "url.path.2": {}}
-	t.Setenv(provenswitch.Env, "")
-	if got := StripBodyPrefix(stored); len(got) != 4 {
-		t.Fatalf("without the switch nothing changes: %v", got)
-	}
-	t.Setenv(provenswitch.Env, "1")
 	if got := StripBodyPrefix(stored); !reflect.DeepEqual(got, map[string][]string{"a": {}}) {
-		t.Fatalf("under the switch: %v", got)
+		t.Fatalf("expected only body.* noise under exact matching, got: %v", got)
 	}
 }
