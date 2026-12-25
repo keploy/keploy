@@ -1116,3 +1116,280 @@ func TestOverlapPlaceScaleMemory_5000Tests1MB10000Strings(t *testing.T) {
 		t.Fatalf("kept heap delta %.2f MiB exceeds 256 MiB cap", keptMB)
 	}
 }
+
+// TestOverlapPlaceB1_CrossEndpointReadWriteReadPreservesOrder pins the wallet /
+// Django read-write-read scenario (T runs two equal SELECTs X1=50000 at 10ms
+// and X2=45000 at 60ms while overlapping W on another endpoint GET /wallet at
+// 4-40ms shows 50000): X1 MUST precede X2 in T's candidates whether W is
+// finished, unfinished, or unselected.
+func TestOverlapPlaceB1_CrossEndpointReadWriteReadPreservesOrder(t *testing.T) {
+	base := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
+	ms := func(v int) time.Time { return base.Add(time.Duration(v) * time.Millisecond) }
+
+	// Two pairs so (SELECT, GET /wallet, $.balanceCents) reaches >= 2 agreeing tests.
+	t1 := makePlaceTestCase("t1", "POST", "http://app/transfers", "", `{"balanceCents":"45000"}`, nil, ms(0), ms(80))
+	w1 := makePlaceTestCase("w1", "GET", "http://app/wallet", "", `{"balanceCents":"50000"}`, nil, ms(4), ms(40))
+	x1a := makePlacePGV3InsertMock("x1a", "SELECT balance_cents FROM wallets WHERE id=$1", "50000", ms(10), ms(15))
+	x2a := makePlacePGV3InsertMock("x2a", "SELECT balance_cents FROM wallets WHERE id=$1", "45000", ms(60), ms(65))
+
+	t2 := makePlaceTestCase("t2", "POST", "http://app/transfers", "", `{"balanceCents":"35000"}`, nil, ms(200), ms(280))
+	w2 := makePlaceTestCase("w2", "GET", "http://app/wallet", "", `{"balanceCents":"40000"}`, nil, ms(204), ms(240))
+	x1b := makePlacePGV3InsertMock("x1b", "SELECT balance_cents FROM wallets WHERE id=$1", "40000", ms(210), ms(215))
+	x2b := makePlacePGV3InsertMock("x2b", "SELECT balance_cents FROM wallets WHERE id=$1", "35000", ms(260), ms(265))
+
+	allTests := []*models.TestCase{t1, w1, t2, w2}
+	allMocks := []*models.Mock{x1a, x2a, x1b, x2b}
+
+	assertOrder := func(label string, cands []string, first, second string) {
+		t.Helper()
+		i1 := slices.Index(cands, first)
+		i2 := slices.Index(cands, second)
+		if i1 < 0 || i2 < 0 || i1 >= i2 {
+			t.Fatalf("%s: candidates = %v; want %s before %s (i1=%d, i2=%d)", label, cands, first, second, i1, i2)
+		}
+	}
+
+	// State 1: W unfinished (T runs first).
+	rUnfin := &Replayer{
+		logger:          zap.NewNop(),
+		config:          &config.Config{},
+		instrumentation: servesConcurrentInstr{serves: true},
+		exact:           &exactPlan{ownsTestMocks: true},
+	}
+	rUnfin.planOverlapCandidatesWithCounts("ts-b1", allTests, nil, true, nil, allMocks)
+	assertOrder("W unfinished", rUnfin.exact.overlapCandidatesFor("t1"), "x1a", "x2a")
+
+	// State 2: W finished without consuming x1a.
+	rUnfin.exact.noteOverlapBegin("w1")
+	rUnfin.exact.noteOverlapDone("w1", nil)
+	assertOrder("W finished", rUnfin.exact.overlapCandidatesFor("t1"), "x1a", "x2a")
+
+	// State 3: only T1 selected (--testcases t1, W unselected).
+	cfgSel := &config.Config{}
+	cfgSel.Test.SelectedTests = map[string][]string{"ts-b1": {"t1"}}
+	rSel := &Replayer{
+		logger:          zap.NewNop(),
+		config:          cfgSel,
+		instrumentation: servesConcurrentInstr{serves: true},
+		exact:           &exactPlan{ownsTestMocks: true},
+	}
+	rSel.planOverlapCandidatesWithCounts("ts-b1", allTests, nil, true, nil, allMocks)
+	assertOrder("W unselected", rSel.exact.overlapCandidatesFor("t1"), "x1a", "x2a")
+
+	// Row 2: two POST /orders with identical INSERT RETURNING id, unselected long
+	// poll overlapping only insert A -> T1 must still see insA before insB.
+	p1 := makePlaceTestCase("poll1", "GET", "http://app/poll", "", `{"id":"1041"}`, nil, ms(0), ms(30))
+	o1 := makePlaceTestCase("ord1", "POST", "http://app/orders", "", `{"orderNumber":"ORD-1041"}`, nil, ms(10), ms(80))
+	o2 := makePlaceTestCase("ord2", "POST", "http://app/orders", "", `{"orderNumber":"ORD-1042"}`, nil, ms(40), ms(90))
+	insA := makePlacePGV3InsertMock("insA", "INSERT INTO orders VALUES($1) RETURNING id", "1041", ms(15), ms(20))
+	insB := makePlacePGV3InsertMock("insB", "INSERT INTO orders VALUES($1) RETURNING id", "1042", ms(50), ms(55))
+	p2 := makePlaceTestCase("poll2", "GET", "http://app/poll", "", `{"id":"1043"}`, nil, ms(200), ms(230))
+	o3 := makePlaceTestCase("ord3", "POST", "http://app/orders", "", `{"orderNumber":"ORD-1043"}`, nil, ms(210), ms(280))
+	insC := makePlacePGV3InsertMock("insC", "INSERT INTO orders VALUES($1) RETURNING id", "1043", ms(215), ms(220))
+
+	cfgPost := &config.Config{}
+	cfgPost.Test.SelectedTests = map[string][]string{"ts-b1-post": {"ord1", "ord2"}}
+	rPost := &Replayer{
+		logger:          zap.NewNop(),
+		config:          cfgPost,
+		instrumentation: servesConcurrentInstr{serves: true},
+		exact:           &exactPlan{ownsTestMocks: true},
+	}
+	rPost.planOverlapCandidatesWithCounts("ts-b1-post", []*models.TestCase{p1, o1, o2, p2, o3}, nil, true, nil, []*models.Mock{insA, insB, insC})
+	assertOrder("unselected poll + 2 POSTs", rPost.exact.overlapCandidatesFor("ord1"), "insA", "insB")
+
+	// Row 3 (Django timing): U starts BEFORE T (U 0..40ms, T 10..100ms, r1 at 20ms,
+	// r2 at 80ms) -> T must see r1 before r2 with U unfinished, finished, or unselected.
+	u1 := makePlaceTestCase("u1", "GET", "http://app/me", "", `{"balance":"120.00"}`, nil, ms(0), ms(40))
+	d1 := makePlaceTestCase("d1", "POST", "http://app/wallet/spend", "", `{"balance":"80.00"}`, nil, ms(10), ms(100))
+	r1a := makePlacePGV3InsertMock("r1a", "SELECT balance FROM wallet WHERE pk=$1", "120.00", ms(20), ms(25))
+	r2a := makePlacePGV3InsertMock("r2a", "SELECT balance FROM wallet WHERE pk=$1", "80.00", ms(80), ms(85))
+	u2 := makePlaceTestCase("u2", "GET", "http://app/me", "", `{"balance":"80.00"}`, nil, ms(300), ms(340))
+	d2 := makePlaceTestCase("d2", "POST", "http://app/wallet/spend", "", `{"balance":"55.50"}`, nil, ms(310), ms(400))
+	r1b := makePlacePGV3InsertMock("r1b", "SELECT balance FROM wallet WHERE pk=$1", "80.00", ms(320), ms(325))
+	r2b := makePlacePGV3InsertMock("r2b", "SELECT balance FROM wallet WHERE pk=$1", "55.50", ms(380), ms(385))
+
+	djTests := []*models.TestCase{u1, d1, u2, d2}
+	djMocks := []*models.Mock{r1a, r2a, r1b, r2b}
+	rDj := &Replayer{
+		logger:          zap.NewNop(),
+		config:          &config.Config{},
+		instrumentation: servesConcurrentInstr{serves: true},
+		exact:           &exactPlan{ownsTestMocks: true},
+	}
+	rDj.planOverlapCandidatesWithCounts("ts-b1-dj", djTests, nil, true, nil, djMocks)
+	assertOrder("Django U unfinished", rDj.exact.overlapCandidatesFor("d1"), "r1a", "r2a")
+	rDj.exact.noteOverlapBegin("u1")
+	rDj.exact.noteOverlapDone("u1", nil)
+	assertOrder("Django U finished", rDj.exact.overlapCandidatesFor("d1"), "r1a", "r2a")
+
+	cfgDjSel := &config.Config{}
+	cfgDjSel.Test.SelectedTests = map[string][]string{"ts-b1-dj": {"d1"}}
+	rDjSel := &Replayer{
+		logger:          zap.NewNop(),
+		config:          cfgDjSel,
+		instrumentation: servesConcurrentInstr{serves: true},
+		exact:           &exactPlan{ownsTestMocks: true},
+	}
+	rDjSel.planOverlapCandidatesWithCounts("ts-b1-dj", djTests, nil, true, nil, djMocks)
+	assertOrder("Django U unselected", rDjSel.exact.overlapCandidatesFor("d1"), "r1a", "r2a")
+}
+
+// TestOverlapPlaceB2_DeliveryNotForcedOrHidden pins SQS ReceiveMessage (noLend
+// message delivery) inside POST /jobs/run overlapping GET /jobs/current that
+// shows the same job id: Step 2a must NOT hijack noLend deliveries so POST
+// always sees its delivery in both full run and --testcases POST-only.
+func TestOverlapPlaceB2_DeliveryNotForcedOrHidden(t *testing.T) {
+	base := time.Date(2026, 12, 25, 21, 10, 0, 0, time.UTC)
+	ms := func(v int) time.Time { return base.Add(time.Duration(v) * time.Millisecond) }
+
+	makeSQSRecv := func(name, jobID string, reqAt, resAt time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: reqAt,
+				ResTimestampMock: resAt,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://sqs.local/queue",
+					Header: map[string]string{
+						"X-Amz-Target": "AmazonSQS.ReceiveMessage",
+					},
+					Body: `{"QueueUrl":"http://sqs.local/queue"}`,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: http.StatusOK,
+					Body:       fmt.Sprintf(`{"Messages":[{"MessageId":"msg-%s","Body":"%s"}]}`, jobID, jobID),
+				},
+			},
+		}
+	}
+
+	p1 := makePlaceTestCase("post1", "POST", "http://app/jobs/run", "", `{"processed":1}`, nil, ms(0), ms(50))
+	g1 := makePlaceTestCase("get1", "GET", "http://app/jobs/current", "", `{"job":"job-7781"}`, nil, ms(3), ms(70))
+	sqs1 := makeSQSRecv("sqs-1", "job-7781", ms(5), ms(12))
+
+	p2 := makePlaceTestCase("post2", "POST", "http://app/jobs/run", "", `{"processed":1}`, nil, ms(200), ms(250))
+	g2 := makePlaceTestCase("get2", "GET", "http://app/jobs/current", "", `{"job":"job-7782"}`, nil, ms(203), ms(270))
+	sqs2 := makeSQSRecv("sqs-2", "job-7782", ms(205), ms(212))
+
+	if !models.IsMessageDelivery(sqs1) {
+		t.Fatalf("expected SQS ReceiveMessage fixture to classify as models.IsMessageDelivery")
+	}
+
+	allTests := []*models.TestCase{p1, g1, p2, g2}
+	allMocks := []*models.Mock{sqs1, sqs2}
+
+	// Full run: post1 starts first and must see sqs-1.
+	rFull := &Replayer{
+		logger:          zap.NewNop(),
+		config:          &config.Config{},
+		instrumentation: servesConcurrentInstr{serves: true},
+		exact:           &exactPlan{ownsTestMocks: true},
+	}
+	rFull.planOverlapCandidatesWithCounts("ts-b2", allTests, nil, true, nil, allMocks)
+	if cands := rFull.exact.overlapCandidatesFor("post1"); !slices.Contains(cands, "sqs-1") {
+		t.Fatalf("full run: post1 candidates = %v; must contain sqs-1 (noLend delivery must not be hidden by Step 2a)", cands)
+	}
+
+	// Selected-only (--testcases post1): get1 unselected, post1 must still see sqs-1.
+	cfgSel := &config.Config{}
+	cfgSel.Test.SelectedTests = map[string][]string{"ts-b2": {"post1"}}
+	rSel := &Replayer{
+		logger:          zap.NewNop(),
+		config:          cfgSel,
+		instrumentation: servesConcurrentInstr{serves: true},
+		exact:           &exactPlan{ownsTestMocks: true},
+	}
+	rSel.planOverlapCandidatesWithCounts("ts-b2", allTests, nil, true, nil, allMocks)
+	if cands := rSel.exact.overlapCandidatesFor("post1"); !slices.Contains(cands, "sqs-1") {
+		t.Fatalf("selected-only post1: candidates = %v; must contain sqs-1", cands)
+	}
+}
+
+// TestOverlapPlaceFA1_TruncatedOpenGroupPoisonsWholeRecording pins FA1: when one
+// open group of (callKind, testKind) has a truncated mock (>2048 scalars), it
+// poisons whole-recording sureTruncated so another clean open group of the same
+// (callKind, testKind) cannot fire past a potential hidden contradiction.
+func TestOverlapPlaceFA1_TruncatedOpenGroupPoisonsWholeRecording(t *testing.T) {
+	base := time.Date(2026, 12, 25, 21, 20, 0, 0, time.UTC)
+	ms := func(v int) time.Time { return base.Add(time.Duration(v) * time.Millisecond) }
+
+	var huge strings.Builder
+	huge.WriteString(`["tok-x"`)
+	for i := 0; i < overlapPlaceMaxValsPerMock+50; i++ {
+		fmt.Fprintf(&huge, `,"pad-%05d"`, i)
+	}
+	huge.WriteString(`]`)
+
+	// Group 1 (0..100ms): truncated mock m0.
+	t0 := makePlaceTestCase("t0", "GET", "http://app/item", "", `{"id":"tok-x"}`, nil, ms(0), ms(100))
+	t1 := makePlaceTestCase("t1", "GET", "http://app/item", "", `{"id":"tok-y"}`, nil, ms(0), ms(100))
+	m0 := makePlaceHTTPMock("m0", "GET", "http://dep/item", huge.String(), ms(10), ms(20))
+	m1 := makePlaceHTTPMock("m1", "GET", "http://dep/item", `{"v":"tok-y"}`, ms(30), ms(40))
+
+	// Group 2 (500..600ms): clean overlapping pair of the same (callKind, testKind).
+	t2 := makePlaceTestCase("t2", "GET", "http://app/item", "", `{"id":"tok-101"}`, nil, ms(500), ms(600))
+	t3 := makePlaceTestCase("t3", "GET", "http://app/item", "", `{"id":"tok-202"}`, nil, ms(500), ms(600))
+	m2 := makePlaceHTTPMock("m2", "GET", "http://dep/item", `{"v":"tok-101"}`, ms(510), ms(520))
+	m3 := makePlaceHTTPMock("m3", "GET", "http://dep/item", `{"v":"tok-202"}`, ms(530), ms(540))
+
+	ev := NewOverlapAnswerEvidenceSet(context.Background(), []*models.TestCase{t0, t1, t2, t3}, []OverlapAnswerEvidenceCallInput{
+		{MockIdx: 0, Mock: m0, FitTests: []int{0, 1}, PossibleTests: []int{0, 1}},
+		{MockIdx: 1, Mock: m1, FitTests: []int{0, 1}, PossibleTests: []int{0, 1}},
+		{MockIdx: 2, Mock: m2, FitTests: []int{2, 3}, PossibleTests: []int{2, 3}},
+		{MockIdx: 3, Mock: m3, FitTests: []int{2, 3}, PossibleTests: []int{2, 3}},
+	})
+	picks := ev.ResolveRound([]OverlapAnswerEvidenceRoundCall{
+		{MockIdx: 2, PossibleTests: []int{2, 3}},
+		{MockIdx: 3, PossibleTests: []int{2, 3}},
+	})
+	if len(picks) != 0 {
+		t.Fatalf("truncated open group must poison sureTruncated for same (callKind, testKind); got picks %v", picks)
+	}
+}
+
+// TestOverlapPlaceFA2_NonSilentTruncationFlags pins FA2: oversized inner text
+// (>4000 runes), non-UTF8 BodyRaw, undecodable Mongo JSON, and undecodable
+// Generic base64 all set truncated/reqTruncated so Step 2a fails closed.
+func TestOverlapPlaceFA2_NonSilentTruncationFlags(t *testing.T) {
+	out := make(map[string]string)
+	trunc := false
+	addInnerTextPlaces(strings.Repeat("a ", overlapPlaceMaxInnerTextRunes), "$", out, &trunc)
+	if !trunc {
+		t.Fatalf("addInnerTextPlaces over %d runes must set truncated=true", overlapPlaceMaxInnerTextRunes)
+	}
+
+	tc := &models.TestCase{
+		Name: "non-utf8-bodyraw",
+		HTTPReq: models.HTTPReq{
+			Method:  models.Method("POST"),
+			URL:     "http://app/upload",
+			BodyRaw: []byte{0xff, 0xfe, 0xfd},
+		},
+		HTTPResp: models.HTTPResp{Body: `{"id":"abc-123"}`},
+	}
+	meta := extractOverlapPlaceTestMeta(tc)
+	if !meta.reqTruncated {
+		t.Fatalf("non-UTF8 HTTPReq.BodyRaw must set reqTruncated=true")
+	}
+
+	var vals []string
+	mTrunc := false
+	extractPlaceMongoScalars([]models.MongoResponse{
+		{Message: &models.MongoOpMessage{Sections: []string{"{not-valid-json}"}}},
+	}, &vals, overlapPlaceMaxValsPerMock, &mTrunc)
+	if !mTrunc {
+		t.Fatalf("undecodable Mongo section JSON must set truncated=true")
+	}
+
+	gTrunc := false
+	extractPlaceGenericPayloadScalars([]models.Payload{
+		{Message: []models.OutputBinary{{Type: "base64", Data: "!!!not-base64!!!"}}},
+	}, &vals, overlapPlaceMaxValsPerMock, &gTrunc)
+	if !gTrunc {
+		t.Fatalf("undecodable Generic base64 payload must set truncated=true")
+	}
+}

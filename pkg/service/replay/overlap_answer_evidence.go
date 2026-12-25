@@ -442,7 +442,7 @@ func (s *OverlapAnswerEvidenceSet) computeWholeRecordingSure(possible [][]int, d
 		}
 		groups := partitionOverlapPlaceOpenGroups(openCalls, possible, doubted)
 		for _, g := range groups {
-			H, F, ok := s.evalGroupHolds(ck, kindCalls, g, possible, &s.steps)
+			H, F, ok := s.evalGroupHolds(ck, kindCalls, g, possible, &s.steps, true)
 			if !ok {
 				s.aborted = true
 				return
@@ -518,7 +518,7 @@ func (s *OverlapAnswerEvidenceSet) ResolveRound(roundCalls []OverlapAnswerEviden
 		}
 		groups := partitionOverlapPlaceOpenGroups(openCalls, s.roundPossible, s.roundDoubted)
 		for _, g := range groups {
-			H, _, ok := s.evalGroupHolds(ck, kindCalls, g, s.roundPossible, &s.steps)
+			H, _, ok := s.evalGroupHolds(ck, kindCalls, g, s.roundPossible, &s.steps, false)
 			if !ok {
 				s.aborted = true
 				return nil
@@ -654,6 +654,7 @@ func (s *OverlapAnswerEvidenceSet) evalGroupHolds(
 	group []int,
 	possible [][]int,
 	steps *int,
+	recordTrunc bool,
 ) (map[overlapPlaceKindPlace]map[int]overlapPlacePick, map[overlapPlaceKindPlace]struct{}, bool) {
 	testSet := make(map[int]struct{}, len(group)*2)
 	for _, ci := range group {
@@ -689,6 +690,14 @@ func (s *OverlapAnswerEvidenceSet) evalGroupHolds(
 		if s.calls[ci].truncated {
 			// Incomplete scalar set on a call near this group: uniqueness cannot
 			// be proven, so fail closed and emit zero evidence for this group.
+			// When building the whole-recording sure table, poison every
+			// (callKind, testKind) in this group so a hidden contradiction in
+			// this truncated open group cannot be skipped.
+			if recordTrunc {
+				for t := range testSet {
+					s.sureTruncated[overlapPlaceKindPair{callKind: callKind, testKind: s.tests[t].kind}] = true
+				}
+			}
 			return nil, nil, true
 		}
 		near = append(near, ci)
@@ -754,6 +763,9 @@ func (s *OverlapAnswerEvidenceSet) evalGroupHolds(
 			}
 		}
 		if anyTestTrunc {
+			if recordTrunc {
+				s.sureTruncated[overlapPlaceKindPair{callKind: callKind, testKind: testKind}] = true
+			}
 			continue
 		}
 		placeUnion := make(map[string]struct{})
@@ -983,8 +995,12 @@ func extractOverlapPlaceTestMeta(tc *models.TestCase) overlapPlaceTestMeta {
 	}
 	// 4. Request body places -> named (plus positional/root plain-text -> unnamed).
 	rawReqBody := tc.HTTPReq.Body
-	if rawReqBody == "" && len(tc.HTTPReq.BodyRaw) > 0 && utf8.Valid(tc.HTTPReq.BodyRaw) {
-		rawReqBody = string(tc.HTTPReq.BodyRaw)
+	if rawReqBody == "" && len(tc.HTTPReq.BodyRaw) > 0 {
+		if utf8.Valid(tc.HTTPReq.BodyRaw) {
+			rawReqBody = string(tc.HTTPReq.BodyRaw)
+		} else {
+			meta.reqTruncated = true
+		}
 	}
 	reqBody, reqTrunc := truncatePlaceBody(rawReqBody)
 	if reqTrunc {
@@ -1199,6 +1215,7 @@ func addInnerTextPlaces(text, path string, out map[string]string, truncated *boo
 		return
 	}
 	if utf8.RuneCountInString(text) > overlapPlaceMaxInnerTextRunes {
+		*truncated = true
 		return
 	}
 	z := tokenizePlaceText(text)
@@ -2210,6 +2227,7 @@ func extractPlaceMongoScalars(resps []models.MongoResponse, out *[]string, limit
 			dec.UseNumber()
 			var doc map[string]any
 			if err := dec.Decode(&doc); err != nil {
+				*truncated = true
 				continue
 			}
 			for drop := range overlapPlaceProtocolMetaKeys {
@@ -2317,6 +2335,7 @@ func extractPlaceGenericPayloadScalars(resps []models.Payload, out *[]string, li
 			if strings.EqualFold(msg.Type, "base64") {
 				raw, err := base64.StdEncoding.DecodeString(data)
 				if err != nil || !utf8.Valid(raw) {
+					*truncated = true
 					continue
 				}
 				data = string(raw)

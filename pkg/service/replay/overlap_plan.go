@@ -2057,6 +2057,46 @@ func (p *exactPlan) hasServedOwnedByTest(test string) bool {
 	return false
 }
 
+// keepCrossEndpointEqualOrderLocked reports whether demoting mIdx behind a
+// later unconsumed equal-request recording in wIdx's window would swap wIdx's
+// own earlier and later reads across a different endpoint otherW whose window
+// does not cover that later recording. Same-endpoint overlap (e.g. nested or
+// swapped same-route tests) returns false so Tier 1 / Tier 2 separation is
+// preserved.
+func (op *overlapPlan) keepCrossEndpointEqualOrderLocked(wIdx, otherW, mIdx int32) bool {
+	if !op.hasGroups || mIdx < 0 || int(mIdx) >= len(op.mockExactGroup) {
+		return false
+	}
+	egID := op.mockExactGroup[mIdx]
+	if egID < 0 {
+		return false
+	}
+	rSelf := normalizeOverlapPathIDs(op.winRoute(wIdx, false))
+	rOther := normalizeOverlapPathIDs(op.winRoute(otherW, false))
+	if rSelf == "" || rOther == "" || rSelf == rOther {
+		return false
+	}
+	w := op.wins[wIdx]
+	ow := op.wins[otherW]
+	for _, jIdx := range op.exactGroups[egID].mockIdxs {
+		if jIdx <= mIdx || op.consumedBy[jIdx] >= 0 {
+			continue
+		}
+		jm := op.mocks[jIdx]
+		if jm.at < w.start || jm.at > w.end {
+			continue
+		}
+		if ow.start <= jm.reqAt && jm.resAt <= ow.end {
+			continue
+		}
+		if jf := op.forcedOwnerOf(int(jIdx)); jf >= 0 && jf != wIdx {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // inPass1Locked reports whether an unconsumed grouped recording belongs in
 // Pass 1 for window wIdx: either it is planned directly for wIdx, or it is in
 // a multi-caller/masked-auth unplanned group owned by wIdx under the released
@@ -2376,6 +2416,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	winHasOpen := op.hasOpenForWin(wIdx)
 	var groupSawEarlierOpen2a map[int32]bool
 	var deferForcedTo2a map[int]bool
+	var promoteSoftTo1 map[int]bool
 
 	var n1, n2a, n2b, n2bForced int
 	for i := startIdx; i < endIdx; i++ {
@@ -2422,6 +2463,12 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 					} else {
 						n1++
 					}
+				case op.isForcedSoft(i) && op.keepCrossEndpointEqualOrderLocked(wIdx, forced, int32(i)):
+					if promoteSoftTo1 == nil {
+						promoteSoftTo1 = make(map[int]bool)
+					}
+					promoteSoftTo1[i] = true
+					n1++
 				case op.finished[forced]:
 					n2a++
 				default:
@@ -2532,7 +2579,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				continue
 			}
 			if forced := op.forcedOwnerOf(i); forced >= 0 {
-				if forced == wIdx && !deferForcedTo2a[i] {
+				if (forced == wIdx && !deferForcedTo2a[i]) || promoteSoftTo1[i] {
 					out = append(out, op.mocks[i].name)
 				}
 				continue
@@ -2572,7 +2619,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				continue
 			}
 			if forced := op.forcedOwnerOf(i); forced >= 0 {
-				if (forced == wIdx && (deferForcedTo2a[i] || (gID < 0 && op.consumedBy[i] >= 0))) || (forced != wIdx && op.finished[forced]) {
+				if !promoteSoftTo1[i] && ((forced == wIdx && (deferForcedTo2a[i] || (gID < 0 && op.consumedBy[i] >= 0))) || (forced != wIdx && op.finished[forced])) {
 					out = append(out, op.mocks[i].name)
 				}
 				continue
@@ -2734,7 +2781,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if gID < 0 && op.consumedBy[i] == wIdx {
 				continue
 			}
-			if forced := op.forcedOwnerOf(i); forced >= 0 && forced != wIdx && !op.finished[forced] && (op.winIsSelected(forced) || op.isForcedSoft(i)) {
+			if forced := op.forcedOwnerOf(i); forced >= 0 && !promoteSoftTo1[i] && forced != wIdx && !op.finished[forced] && (op.winIsSelected(forced) || op.isForcedSoft(i)) {
 				out = append(out, op.mocks[i].name)
 			}
 		}

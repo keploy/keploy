@@ -92,10 +92,10 @@ type overlapExactMatchStats struct {
 	forcedCount       int
 }
 
-// initOverlapExactMatch runs Step (1) window + exact mappings.yaml count
-// forced-owner matching over every connected overlap component (size >= 2),
-// followed by any registered Step (2a)/(2b) evidence resolvers with Step (1)
-// re-runs after each fixed call until fixed point.
+// initOverlapExactMatchWithSetFactory runs Step (1) window + exact mappings.yaml
+// count forced-owner matching over every connected overlap component (size >= 2),
+// followed by Step (2a)/(2b) evidence resolvers with Step (1) re-runs after each
+// fixed call until fixed point.
 //
 // A call fits a test iff w.start <= m.reqAt && m.resAt <= w.end. When
 // mappings.yaml lists every test in a component (including explicit 0-call
@@ -111,19 +111,6 @@ type overlapExactMatchStats struct {
 // Step 3 as today), never refuses, logs ONCE per fallback reason at debug
 // level, and emits ONE concise Info summary line per set when any component
 // fell back (with zero recorded/live values).
-func (op *overlapPlan) initOverlapExactMatch(
-	testSetID string,
-	tcByName map[string]*models.TestCase,
-	mockObjs []*models.Mock,
-	mappingEntries map[string][]models.MockEntry,
-	answerResolver OverlapAnswerEvidenceResolver,
-	tokenResolver OverlapAnswerEvidenceResolver,
-	bounds overlapExactMatchBounds,
-	logger *zap.Logger,
-) overlapExactMatchStats {
-	return op.initOverlapExactMatchWithSetFactory(testSetID, tcByName, mockObjs, mappingEntries, nil, answerResolver, tokenResolver, bounds, logger)
-}
-
 func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 	testSetID string,
 	tcByName map[string]*models.TestCase,
@@ -637,6 +624,14 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 						if !ok || localForced[lm] >= 0 {
 							continue
 						}
+						// Never apply Step (2a) recorded-answer evidence picks
+						// to message deliveries or answer-placed pops (noLend):
+						// they stay open for the in-window answer-time delivery
+						// rule so a coincidental id in another response cannot
+						// hide a delivery from its real caller.
+						if op.mocks[mkIdx].noLend {
+							continue
+						}
 						localT := picks[mkIdx] - ws
 						if localT < 0 || localT >= nT || !intSliceContains(fitTests[lm], localT) {
 							batchCapConflict = true
@@ -978,10 +973,11 @@ type dinicEdge struct {
 	cap int
 }
 
-// solveOverlapForcedOwners solves the capacitated bipartite matching over
-// openIdxs (kM calls) and tests 0..nT-1 with exact capacities remCap (where
-// sum(remCap) == kM). Returns every (localM, localT) pair that takes the SAME
-// owner in EVERY allowed assignment:
+// solveOverlapForcedOwnersWithPossible solves the capacitated bipartite
+// matching over openIdxs (kM calls) and tests 0..nT-1 with exact capacities
+// remCap (where sum(remCap) == kM). Returns every (localM, localT) pair that
+// takes the SAME owner in EVERY allowed assignment and each open call's set of
+// remaining feasible tests:
 //   - Dinic max-flow finds one valid assignment of size kM (feasible iff flow == kM).
 //   - Because sum(remCap) == kM, every test is saturated in every valid assignment;
 //     an alternative assignment for call i exists iff matched edge (i, t) lies on a
@@ -989,16 +985,6 @@ type dinicEdge struct {
 //     i.e., iff i and kM+t are in the same SCC of G_res.
 //   - Iterative Tarjan SCC computes all SCCs in O(V + E) with zero recursion.
 //   - Bounded deterministically by *workBudget (edge visits); never reads wall clock.
-func solveOverlapForcedOwners(
-	openIdxs []int,
-	fitTests [][]int,
-	remCap []int,
-	workBudget *int,
-) (forced []overlapForcedPair, feasible bool, limitHit bool) {
-	forced, _, feasible, limitHit = solveOverlapForcedOwnersWithPossible(openIdxs, fitTests, remCap, workBudget)
-	return forced, feasible, limitHit
-}
-
 func solveOverlapForcedOwnersWithPossible(
 	openIdxs []int,
 	fitTests [][]int,
