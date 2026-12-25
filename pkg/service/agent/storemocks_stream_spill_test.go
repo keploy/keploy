@@ -1001,7 +1001,7 @@ func TestStoreMocks_UnlimitedHostNever507s(t *testing.T) {
 	}
 	unboundedBudget := hardResidentBudgetBytes(unbounded)
 	for i := 0; i < 3000; i++ { // ~192 MiB > old 153.6 MiB default-1GiB ceiling
-		require.NoError(t, checkResidentMockBudget(&resident, &unboundedBudget, big, nil))
+		require.NoError(t, checkResidentMockBudget(&resident, &unboundedBudget, 0, big, nil))
 	}
 	require.Greater(t, resident, int64(160<<20))
 
@@ -1037,14 +1037,14 @@ func TestStoreMocks_UnlimitedHostNever507s(t *testing.T) {
 	var resMid int64
 	midBudget := hardResidentBudgetBytes(bounded)
 	for i := 0; i < 80; i++ {
-		require.NoError(t, checkResidentMockBudget(&resMid, &midBudget, big, nil))
+		require.NoError(t, checkResidentMockBudget(&resMid, &midBudget, 0, big, nil))
 	}
 	// Exceeding the 90% OOM ceiling MUST fail fast with ErrStoreMocksSpillBudgetExceeded.
 	var resBounded int64
 	boundedBudget := hardResidentBudgetBytes(bounded)
 	var bErr error
 	for i := 0; i < 200; i++ {
-		if err := checkResidentMockBudget(&resBounded, &boundedBudget, big, nil); err != nil {
+		if err := checkResidentMockBudget(&resBounded, &boundedBudget, 0, big, nil); err != nil {
 			bErr = err
 			break
 		}
@@ -1351,13 +1351,14 @@ func TestStoreMocks_Rejected507DoesNotMutateRecordedContainerKeyTally(t *testing
 
 // TestStoreMocks_AutomaticContainerTwoStageLaxSpill verifies that automatic
 // container-bounded lax spilling (!FromEnv):
-//  1. With GOMEMLIMIT set and ample headroom (trigger <= 70% of GOMEMLIMIT),
+//  1. With GOMEMLIMIT set and ample headroom (trigger <= 90% of GOMEMLIMIT),
 //     keeps the initial LaxSpillTriggerBytes responses resident while overflow
 //     is below 10% of the container, then retroactively spills on deep overflow
 //     (>= 10%) or non-spillable headroom pressure without double-counting
 //     pending Stage 1 spills.
-//  2. With tight GOMEMLIMIT (trigger > 70% of GOMEMLIMIT, as in k8s-proxy
-//     576-1024 MiB pods), retroactively spills immediately on Stage 1.
+//  2. With tight GOMEMLIMIT (trigger > 90% of GOMEMLIMIT, as in tight pods
+//     where LaxSpillTriggerBytes >= GOMEMLIMIT), retroactively spills
+//     immediately on Stage 1.
 //  3. Without GOMEMLIMIT, keeps the initial 35% trigger resident for near-trigger
 //     overflow (< 10% of container) and retroactively spills once overflow
 //     reaches 10% of the container so GOGC=100 stays bounded on large corpora.
@@ -1382,7 +1383,7 @@ func TestStoreMocks_AutomaticContainerTwoStageLaxSpill(t *testing.T) {
 
 	t.Run("with GOMEMLIMIT keeps near-trigger resident then retro-spills at 10 pct without double-count", func(t *testing.T) {
 		a := strictAgent(false)
-		// 2 MiB container + 1.8 MiB GOMEMLIMIT => LaxSpillTriggerBytes = 1 MiB (16 * 64 KiB <= 70% of 1.8 MiB),
+		// 2 MiB container + 1.8 MiB GOMEMLIMIT => LaxSpillTriggerBytes = 1 MiB (16 * 64 KiB <= 90% of 1.8 MiB),
 		// deepTrigger = 10% (~204 KiB => 4 * 64 KiB = 256 KiB).
 		resBudget := proxyPkg.MockMemoryBudget{
 			ContainerBytes:  2 << 20,
@@ -1474,10 +1475,49 @@ func TestStoreMocks_AutomaticContainerTwoStageLaxSpill(t *testing.T) {
 		require.Zero(t, st.laxResidentRespBytes)
 	})
 
+	t.Run("with generous GOMEMLIMIT between 70 and 90 pct keeps near-trigger resident", func(t *testing.T) {
+		a := strictAgent(false)
+		// Models a 1400 MiB pod with GOMEMLIMIT=1150 MiB (~82% of container):
+		// here 2 MiB container + 1300 KiB GOMEMLIMIT => 1 MiB trigger (~78.8%
+		// of GOMEMLIMIT, above 70% but <= 90%) stays in Stage 1 overflow-only
+		// until 10% deep overflow.
+		resBudget := proxyPkg.MockMemoryBudget{
+			ContainerBytes:  2 << 20,
+			GoMemLimitBytes: 1300 << 10,
+			BudgetBytes:     1200 << 10,
+			Bounded:         true,
+			FromEnv:         false,
+		}
+		st := mockIngestState{
+			storage:        &ClientMockStorage{},
+			resBudget:      resBudget,
+			resBudgetBytes: 1800 << 10,
+		}
+		t.Cleanup(func() {
+			if st.disk != nil {
+				_ = st.disk.Close()
+			}
+		})
+		for i := 0; i < 18; i++ {
+			require.NoError(t, a.routeAndBoundMock(&st, makeHTTP(i), true))
+		}
+		require.NoError(t, a.flushPendingSpills(&st))
+		require.NotNil(t, st.disk)
+		require.Equal(t, 3, st.disk.SpilledResponses(), "generous GOMEMLIMIT (<=90 pct) must spill only near-trigger overflow")
+		require.NotNil(t, st.storage.filtered[0].Spec.HTTPResp, "initial mock must stay resident before deep overflow")
+		require.Nil(t, st.storage.filtered[17].Spec.HTTPResp, "overflow mock must be spilled")
+
+		require.NoError(t, a.routeAndBoundMock(&st, makeHTTP(18), true))
+		require.NoError(t, a.flushPendingSpills(&st))
+		require.Equal(t, 19, st.disk.SpilledResponses(), "deep overflow must still retro-spill all mocks")
+		require.Nil(t, st.storage.filtered[0].Spec.HTTPResp)
+		require.Zero(t, st.laxResidentRespBytes)
+	})
+
 	t.Run("with tight GOMEMLIMIT retro-spills immediately on Stage 1", func(t *testing.T) {
 		a := strictAgent(false)
-		// Models k8s-proxy 768 MiB pod (GOMEMLIMIT = 256 MiB < 50% trigger 384 MiB):
-		// here 2 MiB container + 1 MiB GOMEMLIMIT => 1 MiB trigger > 70% of 1 MiB.
+		// Models a tight pod where GOMEMLIMIT <= LaxSpillTriggerBytes:
+		// here 2 MiB container + 1 MiB GOMEMLIMIT => 1 MiB trigger > 90% of 1 MiB.
 		resBudget := proxyPkg.MockMemoryBudget{
 			ContainerBytes:  2 << 20,
 			GoMemLimitBytes: 1 << 20,
@@ -1647,7 +1687,7 @@ func TestStoreMocks_ReReadsRaisedContainerLimitBeforeRefusing507(t *testing.T) {
 	// 16 MiB (90% = 14.4 MiB) -> 11 MiB MUST succeed without 507 and update the
 	// caller's cached budget in place.
 	budget := int64(9 << 20)
-	require.NoError(t, checkResidentMockBudget(&resident, &budget, big, nil))
+	require.NoError(t, checkResidentMockBudget(&resident, &budget, 0, big, nil))
 	require.Equal(t, (int64(16<<20)*90)/100, budget)
 }
 

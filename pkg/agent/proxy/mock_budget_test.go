@@ -3,9 +3,12 @@ package proxy
 import (
 	"math"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
+	"go.keploy.io/server/v3/pkg/agent/memoryguard"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -176,6 +179,84 @@ func TestMockWindowKillSwitchAndEnvIntegration(t *testing.T) {
 	}
 	if got := b.WindowBudgetBytes(28 << 20); got != 100<<20 {
 		t.Fatalf("WindowBudgetBytes = %d, want 100MiB", got)
+	}
+}
+
+func TestReadCurrentHardResidentLimit_LiveCgroupResizeOverridesFrozenEnv(t *testing.T) {
+	const mib int64 = 1 << 20
+
+	// Set up a real temporary cgroup v2 tree with memory.current + memory.max
+	// and freeze KEPLOY_MEMORY_LIMIT_BYTES at 512 MiB (simulating a pod whose
+	// downward-API env var was fixed at container start).
+	root := t.TempDir()
+	cgRoot := filepath.Join(root, "cgroup")
+	cgSub := filepath.Join(cgRoot, "pod-resize")
+	if err := os.MkdirAll(cgSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	memCur := filepath.Join(cgSub, "memory.current")
+	memMax := filepath.Join(cgSub, "memory.max")
+	if err := os.WriteFile(memCur, []byte("104857600\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(memMax, []byte(strconv.FormatInt(512*mib, 10)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	procMounts := filepath.Join(root, "mounts")
+	procSelf := filepath.Join(root, "self_cgroup")
+	procMountInfo := filepath.Join(root, "mountinfo")
+	if err := os.WriteFile(procMounts, []byte("cgroup2 "+cgRoot+" cgroup2 rw 0 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(procSelf, []byte("0::/pod-resize\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(procMountInfo, []byte("1 0 0:1 / "+cgRoot+" rw - cgroup2 cgroup2 rw\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restore := memoryguard.SetCgroupProcPathsForTest(procMounts, procSelf, procMountInfo)
+	defer restore()
+
+	// Freeze KEPLOY_MEMORY_LIMIT_BYTES at 512 MiB and never change the env var
+	// for the rest of this test; all changes below happen only in memory.max.
+	t.Setenv(memoryguard.EnvMemoryLimitBytes, strconv.FormatInt(512*mib, 10))
+
+	b := ResolveMockMemoryBudget(nil)
+	if b.InitialCgroupBytes != 512*mib {
+		t.Fatalf("InitialCgroupBytes = %d, want %d", b.InitialCgroupBytes, 512*mib)
+	}
+	got, ok := ReadCurrentHardResidentLimit(b.InitialCgroupBytes)
+	if !ok || got != deriveHardResidentLimit(0, 512*mib) {
+		t.Fatalf("initial limit: got (%d, %v), want (%d, true)", got, ok, deriveHardResidentLimit(0, 512*mib))
+	}
+
+	// In-place pod vertical resize: update ONLY memory.max on disk from 512 MiB to 2 GiB.
+	if err := os.WriteFile(memMax, []byte(strconv.FormatInt(2048*mib, 10)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok = ReadCurrentHardResidentLimit(b.InitialCgroupBytes)
+	if !ok || got != deriveHardResidentLimit(0, 2048*mib) {
+		t.Fatalf("raised cgroup file: got (%d, %v), want (%d, true)", got, ok, deriveHardResidentLimit(0, 2048*mib))
+	}
+
+	// In-place removal of cgroup limit: update ONLY memory.max on disk to "max".
+	if err := os.WriteFile(memMax, []byte("max\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok = ReadCurrentHardResidentLimit(b.InitialCgroupBytes)
+	if ok || got != 0 {
+		t.Fatalf("removed cgroup file limit: got (%d, %v), want (0, false)", got, ok)
+	}
+
+	// Unchanged larger host cgroup must NOT override an explicit smaller
+	// KEPLOY_MEMORY_LIMIT_BYTES (preserves hostPID/downward-API enforcement).
+	if err := os.WriteFile(memMax, []byte(strconv.FormatInt(8192*mib, 10)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bHost := ResolveMockMemoryBudget(nil)
+	got, ok = ReadCurrentHardResidentLimit(bHost.InitialCgroupBytes)
+	if !ok || got != deriveHardResidentLimit(0, 512*mib) {
+		t.Fatalf("unchanged host cgroup file: got (%d, %v), want (%d, true)", got, ok, deriveHardResidentLimit(0, 512*mib))
 	}
 }
 

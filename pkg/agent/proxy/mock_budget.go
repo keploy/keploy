@@ -90,13 +90,14 @@ func MockWindowDisabled() bool {
 // MockMemoryBudget describes the resolved mock residency budget B and its
 // provenance.
 type MockMemoryBudget struct {
-	BudgetBytes      int64
-	LimitBytes       int64 // effective GOMEMLIMIT basis for cache sizing (bytes)
-	ContainerBytes   int64 // raw container cgroup limit if known (0 otherwise)
-	GoMemLimitBytes  int64 // raw explicit GOMEMLIMIT if set (0 otherwise)
-	HardLimitBytes   int64 // monotonic hard HTTP 507 resident ceiling (0 when unbounded)
-	Source           string
-	IndexBudgetBytes int64
+	BudgetBytes        int64
+	LimitBytes         int64 // effective GOMEMLIMIT basis for cache sizing (bytes)
+	ContainerBytes     int64 // raw container cgroup limit if known (0 otherwise)
+	InitialCgroupBytes int64 // live cgroup limit observed at session start (for in-place resize detection)
+	GoMemLimitBytes    int64 // raw explicit GOMEMLIMIT if set (0 otherwise)
+	HardLimitBytes     int64 // monotonic hard HTTP 507 resident ceiling (0 when unbounded)
+	Source             string
+	IndexBudgetBytes   int64
 	// Bounded is true when BudgetBytes was derived from a real memory limit
 	// (cgroup/container limit or explicit GOMEMLIMIT). False when no real limit
 	// was detected (including when only KEPLOY_MOCK_RESIDENT_BUDGET is set on an
@@ -122,7 +123,7 @@ func scalePercent(v int64, pct int64) int64 {
 // resident ceiling from raw (goMemBytes, containerBytes), decoupled from soft
 // GOMEMLIMIT:
 //   - when containerBytes > 0: max(90% of containerBytes, containerBytes - 256 MiB)
-//     (immune to k8s-proxy's GOMEMLIMIT cliff and avoids refusing large
+//     (immune to soft GOMEMLIMIT cliffs and avoids refusing large
 //     containers that still have > 256 MiB headroom);
 //   - when containerBytes <= 0: 0 (GOMEMLIMIT alone is a soft GC target and
 //     never refuses a set with HTTP 507).
@@ -142,14 +143,48 @@ func deriveHardResidentLimit(_ int64, containerBytes int64) int64 {
 // ReadCurrentHardResidentLimit re-reads the live container memory limit right
 // before a hard HTTP 507 refusal so an in-place container limit resize or
 // removal is honoured instead of refusing against a stale value read at
-// session begin. Returns (limit, true) when a container memory limit is
-// active, or (0, false) when the container has no memory limit.
-func ReadCurrentHardResidentLimit() (int64, bool) {
-	containerBytes, _, ok := memoryguard.ReadContainerMemoryLimit()
-	if !ok || containerBytes <= 0 {
+// session begin. When initialCgroupBytes > 0, it also reads cgroupfs directly
+// so an in-place pod vertical resize (or removal to "max") overrides a static
+// KEPLOY_MEMORY_LIMIT_BYTES injected at container launch.
+func ReadCurrentHardResidentLimit(initialCgroupBytes int64) (int64, bool) {
+	return readCurrentHardResidentLimitWith(
+		initialCgroupBytes,
+		memoryguard.ReadContainerMemoryLimit,
+		memoryguard.ReadCgroupMemoryLimit,
+	)
+}
+
+func readCurrentHardResidentLimitWith(
+	initialCgroupBytes int64,
+	containerReader func() (int64, string, bool),
+	cgroupReader func() (int64, string, bool),
+) (int64, bool) {
+	var cur int64
+	var curOK bool
+	if containerReader != nil {
+		cur, _, curOK = containerReader()
+		if cur <= 0 {
+			curOK = false
+		}
+	}
+	if initialCgroupBytes > 0 && cgroupReader != nil {
+		cgNow, _, cgOK := cgroupReader()
+		if !cgOK || cgNow <= 0 {
+			// Live cgroup limit was removed to unlimited ("max").
+			return 0, false
+		}
+		if cgNow > initialCgroupBytes {
+			best := cgNow
+			if curOK && cur > best {
+				best = cur
+			}
+			return deriveHardResidentLimit(0, best), true
+		}
+	}
+	if !curOK {
 		return 0, false
 	}
-	return deriveHardResidentLimit(0, containerBytes), true
+	return deriveHardResidentLimit(0, cur), true
 }
 
 // HardResidentBudgetBytes returns the enforced HTTP 507 resident-mock ceiling:
@@ -253,6 +288,9 @@ func ResolveMockMemoryBudget(logger *zap.Logger) MockMemoryBudget {
 		func() int64 { return debug.SetMemoryLimit(-1) },
 		logger,
 	)
+	if cgBytes, _, ok := memoryguard.ReadCgroupMemoryLimit(); ok && cgBytes > 0 {
+		b.InitialCgroupBytes = cgBytes
+	}
 	if logger != nil {
 		budgetLogOnce.Do(func() {
 			logger.Info("mock residency budget resolved",

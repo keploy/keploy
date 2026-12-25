@@ -4,6 +4,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // EnvMemoryLimitBytes is the downward-API container memory limit injected into
@@ -13,6 +14,34 @@ import (
 // authoritative container limit.
 const EnvMemoryLimitBytes = "KEPLOY_MEMORY_LIMIT_BYTES"
 
+var (
+	cgroupProcPathsMu       sync.RWMutex
+	cgroupProcMountsPath    = "/proc/mounts"
+	cgroupProcSelfPath      = "/proc/self/cgroup"
+	cgroupProcMountInfoPath = "/proc/self/mountinfo"
+)
+
+func getCgroupProcPaths() (string, string, string) {
+	cgroupProcPathsMu.RLock()
+	defer cgroupProcPathsMu.RUnlock()
+	return cgroupProcMountsPath, cgroupProcSelfPath, cgroupProcMountInfoPath
+}
+
+// SetCgroupProcPathsForTest overrides the procfs paths used by
+// ReadContainerMemoryLimit and ReadCgroupMemoryLimit so tests can mutate a
+// real cgroup limit file on disk without modifying host cgroupfs.
+func SetCgroupProcPathsForTest(procMounts, procSelfCgroup, procMountInfo string) func() {
+	cgroupProcPathsMu.Lock()
+	prevMounts, prevSelf, prevInfo := cgroupProcMountsPath, cgroupProcSelfPath, cgroupProcMountInfoPath
+	cgroupProcMountsPath, cgroupProcSelfPath, cgroupProcMountInfoPath = procMounts, procSelfCgroup, procMountInfo
+	cgroupProcPathsMu.Unlock()
+	return func() {
+		cgroupProcPathsMu.Lock()
+		cgroupProcMountsPath, cgroupProcSelfPath, cgroupProcMountInfoPath = prevMounts, prevSelf, prevInfo
+		cgroupProcPathsMu.Unlock()
+	}
+}
+
 // ReadContainerMemoryLimit reads this container's effective memory limit in
 // bytes, returning the limit, its source ("env-memory-limit" for
 // KEPLOY_MEMORY_LIMIT_BYTES, "cgroup-v2" for memory.max, or "cgroup-v1" for
@@ -20,12 +49,22 @@ const EnvMemoryLimitBytes = "KEPLOY_MEMORY_LIMIT_BYTES"
 // Returns (0, "", false) when no finite limit is configured or on non-Linux
 // hosts where procfs/cgroupfs is absent.
 func ReadContainerMemoryLimit() (int64, string, bool) {
+	mounts, selfCgroup, mountInfo := getCgroupProcPaths()
 	return readContainerMemoryLimitWithEnv(
 		os.Getenv(EnvMemoryLimitBytes),
-		"/proc/mounts",
-		"/proc/self/cgroup",
-		"/proc/self/mountinfo",
+		mounts,
+		selfCgroup,
+		mountInfo,
 	)
+}
+
+// ReadCgroupMemoryLimit reads the live cgroup v2/v1 memory limit directly from
+// cgroupfs, ignoring KEPLOY_MEMORY_LIMIT_BYTES so callers can detect an
+// in-place pod memory limit resize even when KEPLOY_MEMORY_LIMIT_BYTES was
+// fixed at container startup.
+func ReadCgroupMemoryLimit() (int64, string, bool) {
+	mounts, selfCgroup, mountInfo := getCgroupProcPaths()
+	return readContainerMemoryLimitFrom(mounts, selfCgroup, mountInfo)
 }
 
 func readContainerMemoryLimitWithEnv(envVal, procMountsPath, procSelfCgroupPath, procMountInfoPath string) (int64, string, bool) {

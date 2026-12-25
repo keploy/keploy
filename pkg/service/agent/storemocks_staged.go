@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -510,7 +511,7 @@ func firstNonNilErr(errs ...error) error {
 // force (*budgetBytes > 0). Right before refusing, it re-reads the live
 // container memory limit and updates *budgetBytes in place so an in-place
 // limit raise or removal is honoured without repeated procfs reads.
-func checkResidentMockBudget(residentBytes *int64, budgetBytes *int64, m *models.Mock, spillCause error) error {
+func checkResidentMockBudget(residentBytes *int64, budgetBytes *int64, initialCgroupBytes int64, m *models.Mock, spillCause error) error {
 	added := approxResidentMockBytes(m)
 	if *residentBytes > math.MaxInt64-added {
 		*residentBytes = math.MaxInt64
@@ -520,7 +521,7 @@ func checkResidentMockBudget(residentBytes *int64, budgetBytes *int64, m *models
 	if budgetBytes == nil || *budgetBytes <= 0 || *residentBytes <= *budgetBytes {
 		return nil
 	}
-	fresh, ok := proxyPkg.ReadCurrentHardResidentLimit()
+	fresh, ok := proxyPkg.ReadCurrentHardResidentLimit(initialCgroupBytes)
 	if !ok {
 		*budgetBytes = 0
 		return nil
@@ -572,7 +573,7 @@ func (a *Agent) flushPendingSpills(st *mockIngestState) error {
 		a.logger.Warn("deferred on-disk response spill flush failed; keeping pending mock responses resident",
 			zap.Error(err))
 		if st.resBudgetBytes > 0 && st.residentBytes > st.resBudgetBytes {
-			fresh, ok := proxyPkg.ReadCurrentHardResidentLimit()
+			fresh, ok := proxyPkg.ReadCurrentHardResidentLimit(st.resBudget.InitialCgroupBytes)
 			if !ok {
 				st.resBudgetBytes = 0
 				return nil
@@ -611,12 +612,23 @@ func (a *Agent) retroactivelySpillResident(st *mockIngestState) error {
 			return err
 		}
 	}
+	// Release accumulated ingest garbage to the OS before retroactive disk
+	// writes begin, and step down anonymous RSS every 96 MiB as resident
+	// responses are flushed to disk, so anonymous Go heap plus spill-file page
+	// cache do not starve Linux cgroup v2 balance_dirty_pages in tight pods.
+	const retroSpillFreeStep int64 = 96 << 20
+	hadLargeRetro := st.laxResidentRespBytes >= retroSpillFreeStep
+	var sinceFreeBytes int64
+	if hadLargeRetro {
+		debug.FreeOSMemory()
+	}
 	spillSlice := func(mocks []*models.Mock) error {
 		for _, pm := range mocks {
 			if !proxyPkg.EligibleForInPlaceResponseSpill(pm) {
 				continue
 			}
 			before := approxResidentMockBytes(pm)
+			respBytes := int64(spillableResponseSize(pm))
 			queued, committed, err := st.disk.SpillResponseDeferred(pm)
 			if st.pendingSpillBefore == nil {
 				st.pendingSpillBefore = make(map[*models.Mock]int64)
@@ -635,6 +647,23 @@ func (a *Agent) retroactivelySpillResident(st *mockIngestState) error {
 			}
 			if !queued {
 				delete(st.pendingSpillBefore, pm)
+			}
+			if hadLargeRetro {
+				sinceFreeBytes += respBytes
+				if sinceFreeBytes >= retroSpillFreeStep {
+					if st.disk.HasPendingSpills() {
+						c2, fErr := st.disk.FlushPendingSpills()
+						st.debitCommittedSpills(c2)
+						if fErr != nil {
+							st.pendingSpillBefore = nil
+							a.logger.Warn("retroactive on-disk response spill flush failed; keeping pending mock responses resident",
+								zap.Error(fErr))
+							return fErr
+						}
+					}
+					debug.FreeOSMemory()
+					sinceFreeBytes = 0
+				}
 			}
 		}
 		return nil
@@ -656,6 +685,9 @@ func (a *Agent) retroactivelySpillResident(st *mockIngestState) error {
 		}
 	}
 	st.laxResidentRespBytes = 0
+	if hadLargeRetro {
+		debug.FreeOSMemory()
+	}
 	return nil
 }
 
@@ -690,7 +722,11 @@ func (a *Agent) maybeSpillInPlace(st *mockIngestState, mock *models.Mock, priorI
 			}
 		} else if !st.resBudget.FromEnv && st.laxResidentRespBytes > 0 {
 			needRetro := false
-			if st.resBudget.GoMemLimitBytes > 0 && st.laxResidentRespBytes > (st.resBudget.GoMemLimitBytes/100)*70 {
+			// Only force immediate Stage 2 retroactive spill when the resident
+			// prefix exceeds 90% of GOMEMLIMIT (tight pods where LaxSpillTrigger
+			// is at or above GOMEMLIMIT); generous GOMEMLIMIT pods keep the
+			// prefix resident until deep (+10%) overflow or hard-ceiling pressure.
+			if st.resBudget.GoMemLimitBytes > 0 && st.laxResidentRespBytes > (st.resBudget.GoMemLimitBytes/100)*90 {
 				needRetro = true
 			}
 			deepBase := st.resBudget.ContainerBytes
@@ -744,6 +780,7 @@ func (a *Agent) maybeSpillInPlace(st *mockIngestState, mock *models.Mock, priorI
 			if d == nil {
 				return false, 0, firstNonNilErr(priorInitErr, st.diskInitErr)
 			}
+			st.inPlaceSpillActive = true
 			if retroErr := a.retroactivelySpillResident(st); retroErr != nil {
 				st.spillFailed = true
 				st.spillErr = retroErr
@@ -789,7 +826,7 @@ func (a *Agent) routeAndBoundMock(st *mockIngestState, mock *models.Mock, isFilt
 				}
 			}
 			if err := st.disk.Add(mock); err != nil {
-				if bErr := checkResidentMockBudget(&st.residentBytes, &st.resBudgetBytes, mock, err); bErr != nil {
+				if bErr := checkResidentMockBudget(&st.residentBytes, &st.resBudgetBytes, st.resBudget.InitialCgroupBytes, mock, err); bErr != nil {
 					return bErr
 				}
 				a.logger.Warn("on-disk mock write failed; keeping mock resident",
@@ -802,7 +839,7 @@ func (a *Agent) routeAndBoundMock(st *mockIngestState, mock *models.Mock, isFilt
 		if fErr := flushBeforeBudgetReject(&queued, &spillErr); fErr != nil {
 			return fErr
 		}
-		if bErr := checkResidentMockBudget(&st.residentBytes, &st.resBudgetBytes, mock, spillErr); bErr != nil {
+		if bErr := checkResidentMockBudget(&st.residentBytes, &st.resBudgetBytes, st.resBudget.InitialCgroupBytes, mock, spillErr); bErr != nil {
 			return bErr
 		}
 		recordQueued(queued, beforeBytes)
@@ -818,7 +855,7 @@ func (a *Agent) routeAndBoundMock(st *mockIngestState, mock *models.Mock, isFilt
 	}
 	if st.unfilteredDisk != nil {
 		if err := st.unfilteredDisk.Add(mock); err != nil {
-			if bErr := checkResidentMockBudget(&st.residentBytes, &st.resBudgetBytes, mock, err); bErr != nil {
+			if bErr := checkResidentMockBudget(&st.residentBytes, &st.resBudgetBytes, st.resBudget.InitialCgroupBytes, mock, err); bErr != nil {
 				return bErr
 			}
 			a.logger.Warn("on-disk unfiltered mock write failed; keeping mock resident",
@@ -831,7 +868,7 @@ func (a *Agent) routeAndBoundMock(st *mockIngestState, mock *models.Mock, isFilt
 	if fErr := flushBeforeBudgetReject(&queued, &spillErr); fErr != nil {
 		return fErr
 	}
-	if bErr := checkResidentMockBudget(&st.residentBytes, &st.resBudgetBytes, mock, spillErr); bErr != nil {
+	if bErr := checkResidentMockBudget(&st.residentBytes, &st.resBudgetBytes, st.resBudget.InitialCgroupBytes, mock, spillErr); bErr != nil {
 		return bErr
 	}
 	recordQueued(queued, beforeBytes)

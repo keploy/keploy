@@ -1559,7 +1559,7 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 		if m != nil {
 			m.DeriveLifetime()
 			mocknoise.MaterializeCorrelations(a.logger, m)
-			if err := checkResidentMockBudget(&residentBytes, &hardBudget, m, nil); err != nil {
+			if err := checkResidentMockBudget(&residentBytes, &hardBudget, resBudget.InitialCgroupBytes, m, nil); err != nil {
 				return err
 			}
 		}
@@ -1574,7 +1574,7 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 			if isUnfilteredModeSensitive(m) {
 				storage.unfilteredModeSensitive = true
 			}
-			if err := checkResidentMockBudget(&residentBytes, &hardBudget, m, nil); err != nil {
+			if err := checkResidentMockBudget(&residentBytes, &hardBudget, resBudget.InitialCgroupBytes, m, nil); err != nil {
 				return err
 			}
 		}

@@ -130,6 +130,7 @@ type DiskMocks struct {
 	pendingSpills           []pendingSpill
 	pendingStartOff         int64 // d.offset before the first un-flushed pendingSpill in fileBuf
 	pageCacheContainerLimit int64 // optional Linux container memory limit (bytes); 0 disables writeback/eviction hints
+	pageCacheCheckedOff     int64 // last file offset checked against container memory pressure (Linux)
 	pageCacheSyncedOff      int64 // last file offset submitted to async writeback (Linux)
 	pageCacheEvictedOff     int64 // last file offset evicted from page cache (Linux)
 	freeSpaceCheckedOff     int64 // last file offset checked against free-space floor (Linux)
@@ -735,6 +736,9 @@ func (d *DiskMocks) spillSplitHTTPResponseLocked(m *models.Mock, isDelivery bool
 		}
 		committed = append(committed, flushed...)
 	}
+	if fErr := d.checkDiskFreeSpaceLocked(d.offset-d.memEnd, totalLen); fErr != nil {
+		return false, committed, fmt.Errorf("disk mocks: write response %q: %w", m.Name, fErr)
+	}
 	baseOff := d.offset
 	fileOff := baseOff - d.memEnd
 	if _, err := d.writeBytesAtFileLocked(metaBlob, fileOff); err != nil {
@@ -913,6 +917,9 @@ func (d *DiskMocks) SpillResponseDeferred(m *models.Mock) (queued bool, committe
 			}
 			committed = append(committed, flushed...)
 		}
+		if fErr := d.checkDiskFreeSpaceLocked(d.offset-d.memEnd, int64(len(d.fileBuf))+estSize); fErr != nil {
+			return false, committed, fmt.Errorf("disk mocks: write response %q: %w", m.Name, fErr)
+		}
 		if sErr := d.spillLargeResponseToFileLocked(m, isDelivery, respSize); sErr != nil {
 			return false, committed, sErr
 		}
@@ -987,6 +994,10 @@ func (d *DiskMocks) SpillResponseDeferred(m *models.Mock) (queued bool, committe
 	if len(respBlob) >= spillWriteBufSize {
 		off := d.offset
 		fileOff := off - d.memEnd
+		if fErr := d.checkDiskFreeSpaceLocked(fileOff, int64(len(respBlob))); fErr != nil {
+			d.records.releaseOversizedEncBufLocked()
+			return false, committed, fmt.Errorf("disk mocks: write response %q: %w", m.Name, fErr)
+		}
 		n, wErr := d.writeBytesAtFileLocked(respBlob, fileOff)
 		d.records.releaseOversizedEncBufLocked()
 		if wErr != nil {
@@ -1060,6 +1071,15 @@ func (d *DiskMocks) FlushPendingSpills() ([]*models.Mock, error) {
 func (d *DiskMocks) flushPendingSpillsLocked() ([]*models.Mock, error) {
 	if len(d.pendingSpills) == 0 {
 		return nil, nil
+	}
+	if err := d.checkDiskFreeSpaceLocked(d.fileBufOff, int64(len(d.fileBuf))); err != nil {
+		d.offset = d.pendingStartOff
+		if d.records.enc == nil && d.offset < d.records.freshFrom {
+			d.records.freshFrom = d.offset
+		}
+		d.fileBuf = d.fileBuf[:0]
+		d.pendingSpills = d.pendingSpills[:0]
+		return nil, err
 	}
 	n, err := d.writeAtFileLocked(d.fileBuf, d.fileBufOff)
 	if err != nil || n != len(d.fileBuf) {
@@ -1330,9 +1350,6 @@ func SetDiskMocksWriteAtForTest(fn func(f *os.File, b []byte, off int64) (int, e
 }
 
 func (d *DiskMocks) writeAtFileLocked(b []byte, fileOff int64) (int, error) {
-	if err := d.checkDiskFreeSpaceLocked(fileOff, int64(len(b))); err != nil {
-		return 0, err
-	}
 	diskMocksWriteHookMu.RLock()
 	hook := diskMocksWriteHook
 	diskMocksWriteHookMu.RUnlock()
@@ -1376,6 +1393,9 @@ func (d *DiskMocks) writeDurableLocked(b []byte) (int64, int, error) {
 		d.offset += int64(len(b))
 		d.memEnd = d.offset
 		return off, len(b), nil
+	}
+	if err := d.checkDiskFreeSpaceLocked(off-d.memEnd, int64(len(d.fileBuf)+len(b))); err != nil {
+		return 0, 0, err
 	}
 	if err := d.flushFileBufLocked(); err != nil {
 		return 0, 0, err
@@ -1422,6 +1442,9 @@ func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
 		return off, len(b), nil
 	}
 	fileOff := off - d.memEnd
+	if err := d.checkDiskFreeSpaceLocked(fileOff, int64(len(d.fileBuf)+len(b))); err != nil {
+		return 0, 0, err
+	}
 	if len(d.fileBuf) == 0 {
 		d.fileBufOff = fileOff
 	}
