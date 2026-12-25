@@ -324,12 +324,68 @@ jobs:
             grep -q -- "--- PASS: ${leg#*:} " "$out" || { echo "${leg#*:} did not pass as root in $out"; exit 1; }
           done
 
-  # Race detector for agent proxy, netnames, routes, and control-plane token
-  # (requires MySQL for proxy's real-server MySQL TLS rows).
+  # Race detector for the proxy packages (plus netnames, routes, and token;
+  # requires MySQL for proxy's real-server MySQL TLS rows).
+  # On a542c081bf (ubuntu-latest), individual packages under -race reached the
+  # 15m ceiling on their own: integrations/http hit 900s (timed out),
+  # mysql/replayer took 857s, and pkg/agent/proxy took 811s (with syncMock at
+  # 430s). Splitting the three heaviest packages internally by top-level test
+  # via go-test-pkg-shard.sh (LPT-packed) and partitioning all remaining
+  # packages via go-test-shard.sh keeps every shard well under 600s on a
+  # normal runner without weakening -race coverage.
   race-proxy:
     timeout-minutes: 35
-    name: go-test-race-proxy
+    name: go-test-race-proxy (${{ matrix.label }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: proxy 0/2
+            mode: pkg-tests
+            pkg: go.keploy.io/server/v3/pkg/agent/proxy
+            shard: 0
+            total: 2
+          - label: proxy 1/2
+            mode: pkg-tests
+            pkg: go.keploy.io/server/v3/pkg/agent/proxy
+            shard: 1
+            total: 2
+          - label: http 0/3
+            mode: pkg-tests
+            pkg: go.keploy.io/server/v3/pkg/agent/proxy/integrations/http
+            shard: 0
+            total: 3
+          - label: http 1/3
+            mode: pkg-tests
+            pkg: go.keploy.io/server/v3/pkg/agent/proxy/integrations/http
+            shard: 1
+            total: 3
+          - label: http 2/3
+            mode: pkg-tests
+            pkg: go.keploy.io/server/v3/pkg/agent/proxy/integrations/http
+            shard: 2
+            total: 3
+          - label: mysql-replayer 0/2
+            mode: pkg-tests
+            pkg: go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer
+            shard: 0
+            total: 2
+          - label: mysql-replayer 1/2
+            mode: pkg-tests
+            pkg: go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer
+            shard: 1
+            total: 2
+          - label: other 0/2
+            mode: pkgs
+            pkg: ""
+            shard: 0
+            total: 2
+          - label: other 1/2
+            mode: pkgs
+            pkg: ""
+            shard: 1
+            total: 2
     env:
       # This lane PROVIDES the MySQL below, so it is entitled to fail when the
       # server is missing. The real-server tests key their hard failure on this
@@ -368,33 +424,45 @@ jobs:
       # hitMu/treesMu lock order — are only meaningful under -race: without
       # it their tests pass on a build that races, so they read as coverage
       # while proving nothing. That applies past the mock manager: util/ keeps the
-      # loopback fallback's process-wide atomic.Bool, and syncMock, supervisor and
-      # tls ship eight tests with Race/Concurrent/Deadlock in their names. Naming
-      # packages here left those eight raced by nothing, so race the whole subtree
-      # instead — it is not slower in any way that matters, because package tests
-      # run in parallel: measured 43s for all 29 packages against 40.5s for
-      # ./pkg/agent/proxy/ alone, which dominates either way.
+      # loopback fallback's process-wide atomic.Bool, syncMock, supervisor and
+      # tls ship concurrency tests, pkg/agent/netnames + pkg/agent/routes close
+      # notification channels under a lock, and pkg/agent/token guards the
+      # control-plane token behind a mutex shared by Session and Adopt.
       #
-      # The proxy's store of the names a docker replay's networks answer lives
-      # in pkg/agent/netnames, and the agent's routes fill it: its waiters rely
-      # on each change closing a channel under the store's lock, and a close
-      # moved outside the lock passes a plain run while it can panic the agent
-      # with "close of closed channel". Only -race sees it, so race both too.
-      #
-      # -timeout 15m gives pkg/agent/proxy (542s) and integrations/http (537s)
-      # headroom beyond go test's 10m default under -race (run 45588244174).
-      - name: Running Race Detector (agent proxy)
-        run: go test -race -count=1 -timeout 15m ./pkg/agent/proxy/... ./pkg/agent/netnames/... ./pkg/agent/routes/...
-
-      # Same argument, different subtree: pkg/agent/token holds the
-      # control-plane token behind a mutex that Session and Adopt share, and a
-      # reader that slipped between them would hand the agent an empty token,
-      # and the agent would refuse to start (or, with the explicit opt-out,
-      # serve its control plane to any caller). Plain `go test` cannot see
-      # that — the guard's absence is a data race, not a failed assertion — so
-      # the test that covers it only proves anything here.
-      - name: Running Race Detector (agent control-plane token)
-        run: go test -race -count=1 ./pkg/agent/token/...
+      # On a542c081bf (ubuntu-latest), integrations/http hit the 900s limit,
+      # mysql/replayer took 857s (two large tests alone take >85% of it), and
+      # pkg/agent/proxy took 811s, while syncMock took 430s. Each of the top
+      # three packages is sharded internally by test via go-test-pkg-shard.sh
+      # (LPT-balanced) so every shard finishes under 600s; all remaining current
+      # and future packages in the four subtrees (including syncMock and
+      # integrations/dynamicval where present) are partitioned across the
+      # "other" shards via go-test-shard.sh so every package and test runs
+      # exactly once under -race -count=1 -timeout 15m.
+      - name: Running Race Detector (agent proxy ${{ matrix.label }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.mode }}" = "pkg-tests" ]; then
+            bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/go-test-pkg-shard.sh" run --timeout 15m "${{ matrix.pkg }}" "${{ matrix.shard }}" "${{ matrix.total }}"
+          elif [ "${{ matrix.mode }}" = "pkgs" ]; then
+            pkg_list=$(go list ./pkg/agent/proxy/... ./pkg/agent/netnames/... ./pkg/agent/routes/... ./pkg/agent/token/... | awk '
+              $0 == "go.keploy.io/server/v3/pkg/agent/proxy" ||
+              $0 == "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http" ||
+              $0 == "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer" { next }
+              { print }
+            ' | bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/go-test-shard.sh" --stdin "${{ matrix.shard }}" "${{ matrix.total }}")
+            mapfile -t pkgs <<< "$pkg_list"
+            if [ "${#pkgs[@]}" -eq 0 ] || [ -z "${pkgs[0]}" ]; then
+              echo "race-proxy shard ${{ matrix.label }} resolved zero packages" >&2
+              exit 1
+            fi
+            printf 'Race-proxy shard %s (%d packages):\n' "${{ matrix.label }}" "${#pkgs[@]}"
+            printf '  %s\n' "${pkgs[@]}"
+            go test -race -count=1 -timeout 15m "${pkgs[@]}"
+          else
+            echo "unknown race-proxy matrix mode: ${{ matrix.mode }}" >&2
+            exit 2
+          fi
 
   # Race detector for mapping file writes (includes the 40k-mock heap-bound
   # passes under -race instrumentation).
