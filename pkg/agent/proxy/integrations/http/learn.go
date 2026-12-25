@@ -3872,6 +3872,13 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 		if len(group) == 0 {
 			return nil, nil
 		}
+		// Outside the active learn step (and without strict-noise mode),
+		// defer learned-noise serving to matchCascade's single ONE-DOOR pass
+		// so marked and unmarked recordings always compete on equal footing
+		// (fewest diffs, exact wins, clock distance, and concurrent plan order).
+		if !opts.Learn && !opts.NoiseStrict() {
+			return nil, nil
+		}
 		if hasURLRedaction() {
 			// Enforce raw %2F segment boundaries (liveParts/recordedParts use
 			// decoded Path), literal-over-redacted specificity tiering, and

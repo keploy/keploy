@@ -215,10 +215,10 @@ func TestStrictParity_ReadOrderNoiseAndClockSoundness(t *testing.T) {
 		earlier.Spec.ReqBodyNoise = map[string][]string{"body.ts": {}}
 		later := postItem("later-exact", "application/json", `{"id":"same","ts":"t2"}`, time.Millisecond)
 
-		// Strict path
+		// Strict path: exact unmasked match beats noise-marked difference.
 		sdb := newViewDb([]*models.Mock{earlier, later}, nil)
-		if got := strictMatchOf(t, newHTTP(), postCall("application/json", `{"id":"same","ts":"t2"}`), sdb, sdb, nil); got == nil || got.Name != "earlier-noisy" {
-			t.Fatalf("strictMatchOf served %v, want earlier-noisy", got)
+		if got := strictMatchOf(t, newHTTP(), postCall("application/json", `{"id":"same","ts":"t2"}`), sdb, sdb, nil); got == nil || got.Name != "later-exact" {
+			t.Fatalf("strictMatchOf served %v, want later-exact", got)
 		}
 		// Learned path
 		hl, ln, _ := learnOn(t)
@@ -328,17 +328,22 @@ func TestStrictParity_ReadOrderNoiseAndClockSoundness(t *testing.T) {
 						if dir == "exact_before_alt" {
 							wantFirst, wantSecond = "exact", "alt"
 						}
+						strictFirst, strictSecond := wantFirst, wantSecond
+						if v.learnedNoise != nil || v.userBodyNoise != nil {
+							// Under one-door noise marks, an exact unmasked fit beats a noise-excused fit.
+							strictFirst, strictSecond = "exact", "alt"
+						}
 
-						// Strict owned-index path: 2 consecutive calls must serve in recorded order.
+						// Strict owned-index path: 2 consecutive calls must serve exact ahead of noise-excused.
 						hs := newHTTP()
 						sdb := newViewDb(makePair(false), nil)
 						ok1, got1, _, err1 := hs.matchOf(context.Background(), makeCall(), sdb, sdb, nil, v.userBodyNoise, nil, false, false, false, true, true)
-						if err1 != nil || !ok1 || got1 == nil || got1.Name != wantFirst {
-							t.Fatalf("strict call 1 = (%v, %v, %v), want %s", ok1, got1, err1, wantFirst)
+						if err1 != nil || !ok1 || got1 == nil || got1.Name != strictFirst {
+							t.Fatalf("strict call 1 = (%v, %v, %v), want %s", ok1, got1, err1, strictFirst)
 						}
 						ok2, got2, _, err2 := hs.matchOf(context.Background(), makeCall(), sdb, sdb, nil, v.userBodyNoise, nil, false, false, false, true, true)
-						if err2 != nil || !ok2 || got2 == nil || got2.Name != wantSecond {
-							t.Fatalf("strict call 2 = (%v, %v, %v), want %s", ok2, got2, err2, wantSecond)
+						if err2 != nil || !ok2 || got2 == nil || got2.Name != strictSecond {
+							t.Fatalf("strict call 2 = (%v, %v, %v), want %s", ok2, got2, err2, strictSecond)
 						}
 
 						// Learned owned-index + raw fast path: 2 consecutive calls must serve in recorded order.

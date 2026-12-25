@@ -45,6 +45,21 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 	if len(answered) == 0 {
 		return 0, time.Time{}, nil
 	}
+	if exactMatchingForCtx(ctx, mockDb) {
+		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {
+			filtered := make([]*models.Mock, 0, len(answered))
+			for _, a := range answered {
+				if a != nil && bindingStore.wasLookalikeClaim(testStamp, a.Name) {
+					continue
+				}
+				filtered = append(filtered, a)
+			}
+			if len(filtered) == 0 {
+				return 0, time.Time{}, nil
+			}
+			answered = filtered
+		}
+	}
 	if livePairs := integrations.HeaderPreferencePairsFor(mockDb); livePairs != nil && exactMatchingForCtx(ctx, mockDb) {
 		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
 		liveDest := liveDestination(ctx, input)

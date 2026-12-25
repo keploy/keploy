@@ -51,7 +51,7 @@ func (h *HTTP) tryColdCacheRead(
 	if method != http.MethodGet && method != http.MethodHead {
 		return nil, false
 	}
-	if diag != nil && (diag.answered != nil || diag.variable != nil) {
+	if diag != nil && (diag.answered != nil || diag.variable != nil || (diag.phase == models.MatchPhaseStrict && !strictMissOnlyMissingNonMeaningHeaders(diag))) {
 		return nil, false
 	}
 	if !coldCacheMissAllowsLookup(lmiss) {
@@ -381,6 +381,7 @@ type exactSetSnapshot struct {
 	stageGen         uint64
 	coversDisk       bool
 	byFP             map[[32]byte][]string
+	byRoutePath      map[string]struct{}
 	residentNames    map[string]struct{}
 	rawFallbackPaths map[string]struct{}
 	diskChecked      map[string]bool
@@ -617,6 +618,12 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 			}
 			seen[m.Name] = struct{}{}
 		}
+		if rp, _ := recordedStrictURL(m); rp != "" {
+			if built.byRoutePath == nil {
+				built.byRoutePath = make(map[string]struct{})
+			}
+			built.byRoutePath[string(m.Spec.HTTPReq.Method)+"\x00"+normalizeExactPath(rp)] = struct{}{}
+		}
 		if !isExactLiteralRecording(m) {
 			return
 		}
@@ -754,6 +761,33 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 //   - Dynamic misses without custom URL/body noise exit in O(1) after a single
 //     map lookup with zero disk decodes and zero strictFitsMock calls, even on
 //     dynamic-path routes where every call has a fresh path segment.
+func (h *HTTP) hasRoutePathInRecordedSet(input *req, livePath string, mockDb integrations.MockMemDb, pool []*models.Mock) bool {
+	if input == nil || livePath == "" {
+		return false
+	}
+	normLive := normalizeExactPath(livePath)
+	key := input.method + "\x00" + normLive
+	if mockDb != nil {
+		if _, snap, ok := h.getOrBuildExactSetSnapshotForNoise(mockDb, strictNoise{}, ""); ok && snap != nil {
+			if _, exists := snap.byRoutePath[key]; exists {
+				return true
+			}
+		}
+	}
+	for _, m := range pool {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+			continue
+		}
+		if string(m.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		if rp, _ := recordedStrictURL(m); normalizeExactPath(rp) == normLive {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live destination, mockDb integrations.MockMemDb, n strictNoise) bool {
 	if input == nil || input.url == nil || mockDb == nil || ctx.Err() != nil {
 		return false

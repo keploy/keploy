@@ -415,9 +415,9 @@ func TestTokenQueryIDEntryNeverMasksNonIDValuesInEitherMode(t *testing.T) {
 	}{
 		{"email fixed length", "alice2024x@example.com", "bobby1999y@example.com", "christophe@example.com", "alexandria@example.com", false},
 		{"email varying length", "alice2024@example.com", "bob77abcdefgh@example.com", "christopher@example.com", "margaretha@example.com", false},
-		{"file name", "report2024abc.pdf", "invoice99xyz1.pdf", "annualsummary.pdf", "quarterlyplan.pdf", true},
+		{"file name", "report2024abc.pdf", "invoice99xyz1.pdf", "annualsummary.pdf", "quarterlyplan.pdf", false},
 		{"field label", "author:alice2024x", "author:bobby1999y", "author:christophe", "author:alexandria", false},
-		{"hostname", "ab12cd34ef.svc.local", "zz98yy76xx.svc.local", "frontendxy.svc.local", "backendabc.svc.local", true},
+		{"hostname", "ab12cd34ef.svc.local", "zz98yy76xx.svc.local", "frontendxy.svc.local", "backendabc.svc.local", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setProven(t, false)
