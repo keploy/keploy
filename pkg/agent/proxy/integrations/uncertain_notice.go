@@ -19,9 +19,10 @@ const (
 	UncertainKindUncomparedPayload = "uncompared_payload"
 	UncertainKindChangedValue      = "changed_value"
 
-	// Closed set of five plain user-facing reason sentences, each naming a
-	// concrete next step. No raw internal parser or matcher code may ever reach
-	// user output.
+	// Closed set of plain user-facing reason sentences, each naming a concrete
+	// next step. No raw internal parser or matcher code may ever reach user
+	// output (four sentences are emitted today; partial-marking moves to a
+	// follow-up release).
 	UncertainReasonDateChoice        = "Request date or time differed and matched another recording. Check this field; mark it as noise if it may change, or record again."
 	UncertainReasonMarkedPartial     = "Field is marked as noise on only some recordings of this call. Check this field; mark it on all recordings if it may differ, or record again."
 	UncertainReasonMarkedLongText    = "Long text field differed even though marked as noise. Check this field; keep the noise mark if it may vary, or record again."
@@ -34,6 +35,10 @@ const (
 
 	markedFieldLongTextWordThreshold = 5
 	uncertainKeyPlaceholder          = "<key>"
+	// maxUncertainDateWindow limits printed date/time values to dates within
+	// 400 days of the recording or replay clock so historical/birth dates on
+	// neutral or non-English fields never reach reports.
+	maxUncertainDateWindow = 400 * 24 * time.Hour
 )
 
 // UncertainAnswerRecorder is an optional MockMemDb capability implemented by
@@ -43,23 +48,39 @@ type UncertainAnswerRecorder interface {
 	RecordUncertainAnswer(notice models.UncertainAnswerNotice)
 }
 
+// UncertainAnswerRecorderWithRefTimes is an optional extension of
+// UncertainAnswerRecorder that preserves caller recording timestamps when the
+// store performs defense-in-depth sanitization for the 400-day date guard.
+type UncertainAnswerRecorderWithRefTimes interface {
+	RecordUncertainAnswerWithRefTimes(notice models.UncertainAnswerNotice, refTimes []time.Time)
+}
+
 // SanitizeUncertainAnswerNotice sanitizes n so that:
 //   - Recorded and Live are kept ONLY when the value is a verified pure date
-//     or timestamp on a non-birth-date field; in every other case both are
-//     omitted ("") so emails, phone numbers, OTPs, PINs, person names, secrets,
-//     and internal placeholders never appear in YAML, text, terminal, or HTML.
+//     or timestamp on a non-birth-date field within 400 days of the recording
+//     or replay clock; in every other case both are omitted ("") so emails,
+//     phone numbers, OTPs, PINs, person names, birth dates, secrets, and
+//     internal placeholders never appear in YAML, text, terminal, or HTML.
 //   - Map-key segments in Field that look like an email, phone number, long
 //     number, UUID, or secret are replaced with "<key>".
 //   - Kind and Reason are mapped onto the closed set of plain user sentences
 //     so no internal matcher/parser token ever reaches a user.
 func SanitizeUncertainAnswerNotice(n models.UncertainAnswerNotice) models.UncertainAnswerNotice {
-	return SanitizeUncertainAnswerNoticeWithRedactors(n)
+	return SanitizeUncertainAnswerNoticeAt(n, nil)
 }
 
 // SanitizeUncertainAnswerNoticeWithRedactors behaves like
 // SanitizeUncertainAnswerNotice and additionally replaces field segments
 // matched by caller-supplied value redactors.
 func SanitizeUncertainAnswerNoticeWithRedactors(n models.UncertainAnswerNotice, extraRedactors ...func(string) bool) models.UncertainAnswerNotice {
+	return SanitizeUncertainAnswerNoticeAt(n, nil, extraRedactors...)
+}
+
+// SanitizeUncertainAnswerNoticeAt behaves like
+// SanitizeUncertainAnswerNoticeWithRedactors and checks date/time values
+// against both the replay clock and any recording reference times in refTimes
+// (keeping a date only when it lies within 400 days of at least one).
+func SanitizeUncertainAnswerNoticeAt(n models.UncertainAnswerNotice, refTimes []time.Time, extraRedactors ...func(string) bool) models.UncertainAnswerNotice {
 	rawField := strings.TrimSpace(n.Field)
 	birthField := isBirthDateField(rawField)
 	baseRedactor := mismatch.ValueRedactor(nil)
@@ -68,8 +89,8 @@ func SanitizeUncertainAnswerNoticeWithRedactors(n models.UncertainAnswerNotice, 
 	kind := normalizeUncertainKind(n.Kind, n.Reason)
 	reason := plainUncertainReason(kind, n.Kind, n.Reason)
 
-	rec := sanitizeUncertainDateOnlyValue(n.Recorded, birthField, baseRedactor, extraRedactors)
-	live := sanitizeUncertainDateOnlyValue(n.Live, birthField, baseRedactor, extraRedactors)
+	rec := sanitizeUncertainDateOnlyValue(n.Recorded, birthField, refTimes, baseRedactor, extraRedactors)
+	live := sanitizeUncertainDateOnlyValue(n.Live, birthField, refTimes, baseRedactor, extraRedactors)
 
 	count := n.Count
 	if count <= 0 {
@@ -99,21 +120,43 @@ func anyRedactorMatches(raw string, redactors []func(string) bool) bool {
 }
 
 // sanitizeUncertainDateOnlyValue keeps ONLY verified pure calendar dates,
-// timestamps, or calendar periods on non-birth-date fields. Every other value
-// (emails, phones, OTPs, PINs, person names, secrets, or internal placeholders
-// like "unclear"/"presigned"/"reordered") is stripped to "".
-func sanitizeUncertainDateOnlyValue(raw string, birthField bool, baseRedactor func(string) bool, extraRedactors []func(string) bool) string {
+// timestamps, or calendar periods on non-birth-date fields that lie within
+// 400 days of the replay or recording clock. Every other value (emails,
+// phones, OTPs, PINs, person names, birth/historical dates, secrets, or
+// internal placeholders like "unclear"/"presigned"/"reordered") is stripped to "".
+func sanitizeUncertainDateOnlyValue(raw string, birthField bool, refTimes []time.Time, baseRedactor func(string) bool, extraRedactors []func(string) bool) string {
 	s := strings.TrimSpace(raw)
 	if s == "" || birthField {
 		return ""
 	}
-	if !isSafeUncertainDateValue(s) {
+	parsed, ok := parseSafeUncertainDateValue(s)
+	if !ok || !isUncertainDateNearRef(parsed, refTimes) {
 		return ""
 	}
 	if (baseRedactor != nil && baseRedactor(s)) || anyRedactorMatches(s, extraRedactors) {
 		return ""
 	}
 	return truncateUncertainValue(cleanUncertainText(s), maxUncertainNoticeValueLen)
+}
+
+func isUncertainDateNearRef(t time.Time, refTimes []time.Time) bool {
+	tu := t.UTC()
+	check := func(ref time.Time) bool {
+		if ref.IsZero() {
+			return false
+		}
+		ru := ref.UTC()
+		return !tu.Before(ru.Add(-maxUncertainDateWindow)) && !tu.After(ru.Add(maxUncertainDateWindow))
+	}
+	if check(time.Now().UTC()) {
+		return true
+	}
+	for _, ref := range refTimes {
+		if check(ref) {
+			return true
+		}
+	}
+	return false
 }
 
 // isBirthDateField reports whether field names a birth-date attribute whose
@@ -126,7 +169,9 @@ func isBirthDateField(field string) bool {
 		return false
 	}
 	low := strings.ToLower(trimmed)
-	if strings.Contains(low, "birth") || strings.Contains(low, "bday") {
+	if strings.Contains(low, "birth") || strings.Contains(low, "bday") ||
+		strings.Contains(low, "geburt") || strings.Contains(low, "nacimiento") ||
+		strings.Contains(low, "naissance") || strings.Contains(low, "d.o.b") {
 		return true
 	}
 	matchBirthTok := func(tok string) bool {
@@ -134,7 +179,13 @@ func isBirthDateField(field string) bool {
 		case "dob", "dateofbirth", "born", "bday", "birthdate", "birthday":
 			return true
 		}
-		return strings.HasSuffix(tok, "dob") && len(tok) > 3
+		if strings.HasSuffix(tok, "dob") && len(tok) > 3 {
+			return true
+		}
+		if strings.HasPrefix(tok, "dob") && len(tok) > 3 && isUncertainAllDigits(tok[3:]) {
+			return true
+		}
+		return false
 	}
 	for _, tok := range strings.FieldsFunc(low, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
@@ -183,16 +234,16 @@ func splitUncertainCamelWords(s string) []string {
 }
 
 // normalizeUncertainKind maps raw internal kinds onto the closed user-facing
-// kind vocabulary (never leaking "unclear" or internal tokens).
+// kind vocabulary (never leaking "unclear" or internal tokens). Only an
+// explicit clock-distance date choice maps to UncertainKindDateChoice; every
+// other date/time difference maps to UncertainKindChangedValue.
 func normalizeUncertainKind(rawKind, rawReason string) string {
 	k := strings.ToLower(strings.TrimSpace(rawKind))
 	r := strings.ToLower(strings.TrimSpace(rawReason))
 	switch {
 	case k == UncertainKindMarkedFieldDiff:
 		return UncertainKindMarkedFieldDiff
-	case k == UncertainKindDateChoice || k == "date_ambiguity" || k == "date_fallback" ||
-		strings.Contains(k, "date") ||
-		strings.Contains(r, "clock distance") || strings.Contains(r, "date or time"):
+	case k == UncertainKindDateChoice:
 		return UncertainKindDateChoice
 	case k == UncertainKindUncomparedPayload ||
 		strings.Contains(r, "could not be compared") ||
@@ -206,22 +257,19 @@ func normalizeUncertainKind(rawKind, rawReason string) string {
 	}
 }
 
-// plainUncertainReason maps any internal kind/reason onto ONE of the five
+// plainUncertainReason maps any internal kind/reason onto the closed set of
 // plain user sentences with a concrete next step.
 func plainUncertainReason(normKind, rawKind, rawReason string) string {
-	r := strings.ToLower(strings.TrimSpace(rawReason))
+	_ = rawKind
+	_ = rawReason
 	switch normKind {
 	case UncertainKindDateChoice:
 		return UncertainReasonDateChoice
 	case UncertainKindMarkedFieldDiff:
-		if strings.Contains(r, "long text") || strings.Contains(r, "5 or more words") {
-			return UncertainReasonMarkedLongText
-		}
-		return UncertainReasonMarkedPartial
+		return UncertainReasonMarkedLongText
 	case UncertainKindUncomparedPayload:
 		return UncertainReasonUncomparedPayload
 	default:
-		_ = rawKind
 		return UncertainReasonChangingValue
 	}
 }
@@ -482,8 +530,8 @@ func looksLikeUserDataPathSegment(seg string, allowSpacedKey bool, baseRedactor 
 		return true
 	}
 	// Spaced person-name or multi-word user map key (e.g. "body.users.Jane Doe.ref"),
-	// restricted to structured path fields (body./query./header.) so SQL statements
-	// like "SELECT name FROM users" keep their query shape intact.
+	// skipped on raw SQL statements (mysql/postgres without a structured prefix)
+	// so statements like "SELECT name FROM users" keep their query shape intact.
 	if allowSpacedKey && strings.ContainsRune(s, ' ') {
 		words := strings.Fields(s)
 		if len(words) >= 2 {
@@ -537,33 +585,49 @@ func isUncertainAllDigits(s string) bool {
 	return true
 }
 
-// isSafeUncertainDateValue reports whether raw is strictly a plain calendar
+// parseSafeUncertainDateValue reports whether raw is strictly a plain calendar
 // date, ISO-8601/SQL date-time, or delimited calendar period — never free-form
-// text, an email, phone number, OTP, PIN, or secret.
-func isSafeUncertainDateValue(raw string) bool {
+// text, an email, phone number, OTP, PIN, or secret — and returns its
+// representative UTC timestamp for the 400-day proximity guard.
+func parseSafeUncertainDateValue(raw string) (time.Time, bool) {
 	s := strings.TrimSpace(raw)
 	n := len(s)
 	if n < 7 || n > 64 {
-		return false
+		return time.Time{}, false
 	}
 	// Plain ISO date: YYYY-MM-DD
 	if n == 10 && s[4] == '-' && s[7] == '-' {
-		_, err := time.Parse("2006-01-02", s)
-		return err == nil
+		t, err := time.Parse("2006-01-02", s)
+		return t.UTC(), err == nil
 	}
 	// Delimited calendar periods: YYYY-MM, YYYY-Qn, YYYY-Www
 	if n == 7 && s[4] == '-' && isUncertainAllDigits(s[:4]) {
 		if isUncertainAllDigits(s[5:]) {
-			_, err := time.Parse("2006-01", s)
-			return err == nil
+			t, err := time.Parse("2006-01", s)
+			if err != nil {
+				return time.Time{}, false
+			}
+			return t.UTC().AddDate(0, 0, 14), true
 		}
 		if (s[5] == 'Q' || s[5] == 'q') && s[6] >= '1' && s[6] <= '4' {
-			return true
+			yr, err := time.Parse("2006", s[:4])
+			if err != nil {
+				return time.Time{}, false
+			}
+			q := int(s[6] - '1')
+			return time.Date(yr.Year(), time.Month(q*3+2), 15, 0, 0, 0, 0, time.UTC), true
 		}
 	}
 	if n == 8 && s[4] == '-' && (s[5] == 'W' || s[5] == 'w') && isUncertainAllDigits(s[:4]) && isUncertainAllDigits(s[6:]) {
 		week := int(s[6]-'0')*10 + int(s[7]-'0')
-		return week >= 1 && week <= 53
+		if week < 1 || week > 53 {
+			return time.Time{}, false
+		}
+		yr, err := time.Parse("2006", s[:4])
+		if err != nil {
+			return time.Time{}, false
+		}
+		return time.Date(yr.Year(), time.January, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, (week-1)*7+3), true
 	}
 	// ISO-8601 / SQL date-times
 	for _, layout := range []string{
@@ -575,11 +639,11 @@ func isSafeUncertainDateValue(raw string) bool {
 		"2006-01-02 15:04:05",
 		"2006-01-02T15:04:05",
 	} {
-		if _, err := time.Parse(layout, s); err == nil {
-			return true
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
 		}
 	}
-	return false
+	return time.Time{}, false
 }
 
 func cleanUncertainText(s string) string {
@@ -628,33 +692,38 @@ func RecordUncertainAnswer(db MockMemDb, notice models.UncertainAnswerNotice) {
 // additional value redactors and records it on db when db implements
 // UncertainAnswerRecorder.
 func RecordUncertainAnswerWithRedactors(db MockMemDb, notice models.UncertainAnswerNotice, extraRedactors ...func(string) bool) {
+	RecordUncertainAnswerWithRefTimes(db, notice, nil, extraRedactors...)
+}
+
+// RecordUncertainAnswerWithRefTimes sanitizes notice using recording reference
+// times (for the 400-day date proximity check) and caller-supplied value
+// redactors, then records it on db when db implements UncertainAnswerRecorder.
+func RecordUncertainAnswerWithRefTimes(db MockMemDb, notice models.UncertainAnswerNotice, refTimes []time.Time, extraRedactors ...func(string) bool) {
 	if db == nil {
 		return
 	}
-	rec, ok := db.(UncertainAnswerRecorder)
-	if !ok {
-		return
-	}
-	clean := SanitizeUncertainAnswerNoticeWithRedactors(notice, extraRedactors...)
+	clean := SanitizeUncertainAnswerNoticeAt(notice, refTimes, extraRedactors...)
 	if clean.Field == "" && clean.Reason == "" && clean.Kind == "" && clean.Recorded == "" && clean.Live == "" {
 		return
 	}
-	rec.RecordUncertainAnswer(clean)
+	if recRef, ok := db.(UncertainAnswerRecorderWithRefTimes); ok {
+		recRef.RecordUncertainAnswerWithRefTimes(clean, refTimes)
+		return
+	}
+	if rec, ok := db.(UncertainAnswerRecorder); ok {
+		rec.RecordUncertainAnswer(clean)
+	}
 }
 
 // ShouldEmitMarkedFieldDiffNotice reports whether a served call with a
-// differing noise-marked field must emit a report notice (shared across all
-// protocols):
-//   - true when the field is marked on only PART of the marked recordings of
-//     its call kind (markedCount < totalMarkedOfKind, totalMarkedOfKind > 0);
-//   - true when either recordedVal or liveVal contains at least 5 words
-//     (e.g. a long prompt/body marked on every recording);
-//   - false (quiet) when the field is marked on ALL marked recordings of its
-//     kind and neither side is a >=5-word text (such as per-run IDs/times).
+// differing user-noise-marked field must emit a report notice (shared across
+// all protocols):
+//   - true ONLY when either recordedVal or liveVal contains at least 5 words
+//     (e.g. a long prompt or text body that differed despite being marked);
+//   - false (quiet) for short marked values (such as per-run IDs, tokens, or
+//     timestamps), where a mark is the user's explicit choice.
 func ShouldEmitMarkedFieldDiffNotice(markedCount, totalMarkedOfKind int, recordedVal, liveVal string) (emit bool, reason string) {
-	if totalMarkedOfKind > 0 && markedCount < totalMarkedOfKind {
-		return true, UncertainReasonMarkedPartial
-	}
+	_, _ = markedCount, totalMarkedOfKind
 	if hasAtLeastNWords(recordedVal, markedFieldLongTextWordThreshold) ||
 		hasAtLeastNWords(liveVal, markedFieldLongTextWordThreshold) {
 		return true, UncertainReasonMarkedLongText

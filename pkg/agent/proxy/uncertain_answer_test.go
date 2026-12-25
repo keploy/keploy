@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -131,6 +132,8 @@ func TestUncertainAnswerMockManagerReuseCapAndRepeatRead(t *testing.T) {
 
 	// Test 5: heldScope attributes notice to h.heldIn even after
 	// MockManager's live open test moves to test-next.
+	recentPrev := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	recentNow := time.Now().UTC().Format("2006-01-02")
 	held := &heldScope{
 		roundScope: roundScope{MockManager: mm},
 		heldIn:     &exactView{test: "test-origin"},
@@ -141,15 +144,36 @@ func TestUncertainAnswerMockManagerReuseCapAndRepeatRead(t *testing.T) {
 		Kind:     integrations.UncertainKindDateChoice,
 		MockName: reusedMock.Name,
 		Field:    "query.day",
-		Recorded: "2026-12-24",
-		Live:     "2026-12-25",
+		Recorded: recentPrev,
+		Live:     recentNow,
 		Reason:   "clock distance matched another recording",
 	})
 	consumedHeld := mm.GetConsumedMocks()
 	if len(consumedHeld) != 1 || len(consumedHeld[0].UncertainAnswers) != 1 ||
 		consumedHeld[0].UncertainAnswers[0].TestName != "test-origin" ||
-		consumedHeld[0].UncertainAnswers[0].Recorded != "2026-12-24" {
+		consumedHeld[0].UncertainAnswers[0].Recorded != recentPrev {
 		t.Fatalf("heldScope must attribute date notice to test-origin, not test-next: %+v", consumedHeld)
+	}
+
+	// Test 5b: real MockManager + scopedMockDb preserve a historical recording's
+	// date when within 400d of refTimes, while still dropping birth dates (>400d).
+	scoped := &scopedMockDb{MockMemDb: mm}
+	recClock := time.Date(2022, 5, 10, 12, 0, 0, 0, time.UTC)
+	mm.SetOpenTestAbsentHeaderNames("test-hist-ref", nil, nil, nil, nil)
+	integrations.RecordUncertainAnswerWithRefTimes(scoped, models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     integrations.UncertainKindChangedValue,
+		MockName: reusedMock.Name,
+		Field:    "query.from",
+		Recorded: "2022-05-01",
+		Live:     "1990-05-12",
+		Reason:   "unrecognized date or time value",
+	}, []time.Time{recClock})
+	consumedHist := mm.GetConsumedMocks()
+	if len(consumedHist) != 1 || len(consumedHist[0].UncertainAnswers) != 1 ||
+		consumedHist[0].UncertainAnswers[0].Recorded != "2022-05-01" ||
+		consumedHist[0].UncertainAnswers[0].Live != "" {
+		t.Fatalf("MockManager+scopedMockDb must preserve refTime-proximal 2022-05-01 and drop 1990-05-12: %+v", consumedHist)
 	}
 
 	// Test 6 (Fix 7 — older runner safety): Proxy.GetConsumedMocks strips

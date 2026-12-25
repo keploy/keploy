@@ -3,6 +3,7 @@ package integrations
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -64,16 +65,26 @@ func TestSanitizeUncertainAnswerNoticeDateOnlyAndNoPIIOrInternalWords(t *testing
 		})
 	}
 
-	// Pure non-birth calendar dates and timestamps ARE preserved.
+	// Pure non-birth calendar dates and timestamps within 400 days ARE preserved.
+	nowUTC := time.Now().UTC()
+	dPrev := nowUTC.AddDate(0, 0, -1).Format("2006-01-02")
+	dNow := nowUTC.Format("2006-01-02")
+	mPrev := nowUTC.AddDate(0, -1, 0).Format("2006-01")
+	mNow := nowUTC.Format("2006-01")
+	yrPrev, wkPrev := nowUTC.AddDate(0, 0, -7).ISOWeek()
+	yrNow, wkNow := nowUTC.ISOWeek()
+	tsPrev := nowUTC.AddDate(0, 0, -1).Format(time.RFC3339)
+	tsNow := nowUTC.Format(time.RFC3339)
 	for _, tc := range []struct {
 		field string
 		rec   string
 		live  string
 	}{
-		{"query.since", "2026-12-24", "2026-12-25"},
-		{"query.month", "2026-11", "2026-12"},
-		{"query.week", "2026-W51", "2026-W52"},
-		{"body.created_at", "2026-12-24T10:00:00Z", "2026-12-25T10:00:00Z"},
+		{"query.since", dPrev, dNow},
+		{"query.month", mPrev, mNow},
+		{"query.week", time.Date(yrPrev, 1, 1, 0, 0, 0, 0, time.UTC).Format("2006") + "-W" + string([]byte{byte('0' + wkPrev/10), byte('0' + wkPrev%10)}),
+			time.Date(yrNow, 1, 1, 0, 0, 0, 0, time.UTC).Format("2006") + "-W" + string([]byte{byte('0' + wkNow/10), byte('0' + wkNow%10)})},
+		{"body.created_at", tsPrev, tsNow},
 	} {
 		got := SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
 			Protocol: "http",
@@ -197,7 +208,6 @@ func TestSanitizeUncertainFieldPathMapKeys(t *testing.T) {
 func TestNoInternalReasonOrWordReachesUser(t *testing.T) {
 	allowedReasons := map[string]bool{
 		UncertainReasonDateChoice:        true,
-		UncertainReasonMarkedPartial:     true,
 		UncertainReasonMarkedLongText:    true,
 		UncertainReasonUncomparedPayload: true,
 		UncertainReasonChangingValue:     true,
@@ -266,9 +276,10 @@ func TestMarkedFieldDiffNoticePartialVsAllAndLongText(t *testing.T) {
 		}
 	}
 
-	// 2. Marked on only PART of the marked recordings of its kind (49/80) -> NOTICE!
-	if emit, reason := ShouldEmitMarkedFieldDiffNotice(49, 80, "user-101", "user-201"); !emit || reason != UncertainReasonMarkedPartial {
-		t.Fatalf("partial-marked field must emit partial notice: emit=%v reason=%q", emit, reason)
+	// 2. Short marked value stays quiet even when counts differ (partial-marking
+	// notices are deferred; user-marked fields emit only for >=5-word text).
+	if emit, reason := ShouldEmitMarkedFieldDiffNotice(49, 80, "user-101", "user-201"); emit {
+		t.Fatalf("short marked value must stay quiet, got emit=%v reason=%q", emit, reason)
 	}
 
 	// 3. Marked on ALL recordings (80/80) BUT >=5 words (LLM prompt) -> NOTICE, field name ONLY!
@@ -305,4 +316,113 @@ type captureMarkedNoticeDB struct {
 
 func (c *captureMarkedNoticeDB) RecordUncertainAnswer(n models.UncertainAnswerNotice) {
 	c.notices = append(c.notices, n)
+}
+
+func TestSanitizeUncertainDate400DayWindowAndNonEnglishBirthFields(t *testing.T) {
+	recent := time.Now().UTC().Format("2006-01-02")
+	recentPrev := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+
+	// Non-English and dotted/digit-suffixed birth-date fields MUST drop even recent dates.
+	for _, field := range []string{
+		"body.geburtstag",
+		"body.geburtsdatum",
+		"body.d.o.b",
+		"body.dob1",
+		"body.fecha_nacimiento",
+		"body.date_naissance",
+	} {
+		got := SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+			Protocol: "http",
+			Kind:     UncertainKindChangedValue,
+			Field:    field,
+			Recorded: recentPrev,
+			Live:     recent,
+		})
+		if got.Recorded != "" || got.Live != "" {
+			t.Fatalf("birth-date field %q leaked values rec=%q live=%q", field, got.Recorded, got.Live)
+		}
+	}
+
+	// Neutral field (e.g. property list) with an old/birth date >400 days away drops values,
+	// including extreme dates >292 years ago (Go zero time / 1700-01-01) without duration overflow.
+	for _, pair := range [][2]string{
+		{"1990-05-12", "1985-03-02"},
+		{"0001-01-01", "1700-01-01"},
+		{"0001-01-01T00:00:00Z", "1699-12-31T23:59:59Z"},
+	} {
+		oldNeutral := SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+			Protocol: "http",
+			Kind:     UncertainKindChangedValue,
+			Field:    "body.properties[0].value",
+			Recorded: pair[0],
+			Live:     pair[1],
+		})
+		if oldNeutral.Recorded != "" || oldNeutral.Live != "" {
+			t.Fatalf("historical/extreme date %v on neutral field must be dropped (>400d): rec=%q live=%q", pair, oldNeutral.Recorded, oldNeutral.Live)
+		}
+		if oldNeutral.Field != "body.properties[0].value" {
+			t.Fatalf("field name must stay intact: got %q", oldNeutral.Field)
+		}
+	}
+
+	// Historical recording date within 400 days of the recording's own refTime stays readable,
+	// while a birth date (>400 days from both recording and replay clock) is dropped.
+	recClock := time.Date(2022, 5, 10, 12, 0, 0, 0, time.UTC)
+	nearRec := SanitizeUncertainAnswerNoticeAt(models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     UncertainKindChangedValue,
+		Field:    "query.from",
+		Recorded: "2022-05-01",
+		Live:     "1990-05-12",
+	}, []time.Time{recClock})
+	if nearRec.Recorded != "2022-05-01" || nearRec.Live != "" {
+		t.Fatalf("expected recorded within 400d of refTime kept and 1990 date dropped, got rec=%q live=%q", nearRec.Recorded, nearRec.Live)
+	}
+
+	// Recent non-birth date within 400 days of replay clock stays readable.
+	nearNow := SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     UncertainKindChangedValue,
+		Field:    "query.from",
+		Recorded: recentPrev,
+		Live:     recent,
+	})
+	if nearNow.Recorded != recentPrev || nearNow.Live != recent {
+		t.Fatalf("recent non-birth date must stay readable, got rec=%q live=%q", nearNow.Recorded, nearNow.Live)
+	}
+}
+
+func TestOnlyExplicitDateChoiceUsesMatchedAnotherRecordingSentence(t *testing.T) {
+	// Non-clock-distance date reasons (e.g. unrecognized date/time on a single
+	// recording) MUST map to changed_value, never "matched another recording".
+	for _, tc := range []struct {
+		kind   string
+		reason string
+	}{
+		{"unclear_value", "unrecognized date or time value"},
+		{"date_ambiguity", "unrecognized date or time value"},
+		{"date_fallback", "date or time differed"},
+		{"", "clock distance matched another recording"},
+	} {
+		got := SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+			Protocol: "http",
+			Kind:     tc.kind,
+			Field:    "query.from",
+			Reason:   tc.reason,
+		})
+		if got.Kind != UncertainKindChangedValue || got.Reason != UncertainReasonChangingValue {
+			t.Fatalf("(%q,%q) must map to changed_value/ChangingValue, got kind=%q reason=%q", tc.kind, tc.reason, got.Kind, got.Reason)
+		}
+	}
+
+	// Explicit UncertainKindDateChoice (from clock-distance override) keeps DateChoice.
+	dc := SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     UncertainKindDateChoice,
+		Field:    "query.from",
+		Reason:   "clock distance matched another recording",
+	})
+	if dc.Kind != UncertainKindDateChoice || dc.Reason != UncertainReasonDateChoice {
+		t.Fatalf("explicit DateChoice must keep DateChoice sentence, got kind=%q reason=%q", dc.Kind, dc.Reason)
+	}
 }

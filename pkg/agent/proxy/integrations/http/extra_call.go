@@ -343,6 +343,10 @@ func (answeredOnly) RecordExcusedAbsentHeaderNames(*models.Mock, []models.Excuse
 // no-op so dry matching on answeredOnly never mutates per-test attribution.
 func (answeredOnly) RecordUncertainAnswer(models.UncertainAnswerNotice) {}
 
+// RecordUncertainAnswerWithRefTimes implements
+// integrations.UncertainAnswerRecorderWithRefTimes as a no-op on answeredOnly.
+func (answeredOnly) RecordUncertainAnswerWithRefTimes(models.UncertainAnswerNotice, []time.Time) {}
+
 // TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator as
 // fail-closed false so dry matching on answeredOnly never enters the Pass-1
 // lenient absent-header-key fallback tier.

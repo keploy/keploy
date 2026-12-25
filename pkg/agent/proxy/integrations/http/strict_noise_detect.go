@@ -668,6 +668,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 			h.emitNoiseDetectNoticeOnce(mockDb, input, served, claimDetected)
 		}
 	}
+	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 	return served, nil, false, nil
 }
 
@@ -684,13 +685,6 @@ func (h *HTTP) emitNoiseDetectNoticeOnce(mockDb integrations.MockMemDb, input *r
 		fields = append(fields, k)
 	}
 	sort.Strings(fields)
-	mockName := ""
-	if served != nil {
-		mockName = served.Name
-	}
-	for _, f := range fields {
-		integrations.RecordMarkedFieldDiffNotice(mockDb, "http", mockName, f, "", "", 0, 1)
-	}
 	if h.Logger == nil {
 		return
 	}

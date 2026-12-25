@@ -615,6 +615,7 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 			"clock distance matched another recording instead of an equal date or time from an earlier day",
 		)
 	}
+	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 	pairsTracker := h.headerPreferencePairsFor(mockDb)
 	if h.Logger != nil && pairsTracker != nil && pairsTracker.EmitNoticeOnce("dynamicval_clock_distance") {
 		h.Logger.Info("HTTP replay notice: clock distance matched another recording instead of an equal date or time from an earlier day (reported once per set; values omitted)",

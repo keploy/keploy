@@ -9654,7 +9654,14 @@ func (m *MockManager) currentOpenTestID() string {
 // drain's MockState trail so they travel via GetConsumedMocks without bleeding
 // into later tests or retaining unbounded per-test state.
 func (m *MockManager) RecordUncertainAnswer(notice models.UncertainAnswerNotice) {
-	clean := integrations.SanitizeUncertainAnswerNotice(notice)
+	m.RecordUncertainAnswerWithRefTimes(notice, nil)
+}
+
+// RecordUncertainAnswerWithRefTimes implements
+// integrations.UncertainAnswerRecorderWithRefTimes, preserving caller
+// recording reference timestamps during defense-in-depth date sanitization.
+func (m *MockManager) RecordUncertainAnswerWithRefTimes(notice models.UncertainAnswerNotice, refTimes []time.Time) {
+	clean := integrations.SanitizeUncertainAnswerNoticeAt(notice, refTimes)
 	if clean.Field == "" && clean.Reason == "" && clean.Kind == "" && clean.Recorded == "" && clean.Live == "" {
 		return
 	}

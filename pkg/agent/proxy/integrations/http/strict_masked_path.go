@@ -267,6 +267,7 @@ func (h *HTTP) strictServeMaskedPathFits(ctx context.Context, input *req, live d
 		emitHeaderNotice(served)
 	}
 	h.emitMaskedPathNoticeOnce(mockDb, input, served)
+	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 	return served, nil, false, nil
 }
 

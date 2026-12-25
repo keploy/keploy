@@ -2029,6 +2029,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	if isUnclear && served != nil {
 		recordHTTPUncertainAnswer(mockDb, served.Name, cand, "", "")
 	}
+	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 
 	if h.Logger != nil && pairsTracker != nil {
 		route := noticeRouteKey(input, served)
@@ -2243,15 +2244,21 @@ func recordHTTPUncertainAnswer(mockDb integrations.MockMemDb, mockName string, c
 	}
 	recVal, liveVal := httpUncertainValuePair(cand, field)
 	var extraRedactors []func(string) bool
-	if cand.mock != nil && cand.mock.Spec.HTTPReq != nil {
-		places := placesFor(cand.mock.Spec.HTTPReq, cand.mock.Noise)
-		extraRedactors = append(extraRedactors, places.shouldRedactValue)
-		if places.urlUnread || (field != "" && isRedactedPlaceField(places, field)) {
-			recVal = ""
-			liveVal = ""
+	var refTimes []time.Time
+	if cand.mock != nil {
+		if recAt := recordedTimestampOf(cand.mock); !recAt.IsZero() {
+			refTimes = append(refTimes, recAt)
+		}
+		if cand.mock.Spec.HTTPReq != nil {
+			places := placesFor(cand.mock.Spec.HTTPReq, cand.mock.Noise)
+			extraRedactors = append(extraRedactors, places.shouldRedactValue)
+			if places.urlUnread || (field != "" && isRedactedPlaceField(places, field)) {
+				recVal = ""
+				liveVal = ""
+			}
 		}
 	}
-	integrations.RecordUncertainAnswerWithRedactors(mockDb, models.UncertainAnswerNotice{
+	integrations.RecordUncertainAnswerWithRefTimes(mockDb, models.UncertainAnswerNotice{
 		Protocol: "http",
 		Kind:     kind,
 		MockName: mockName,
@@ -2259,7 +2266,7 @@ func recordHTTPUncertainAnswer(mockDb integrations.MockMemDb, mockName string, c
 		Recorded: recVal,
 		Live:     liveVal,
 		Reason:   reason,
-	}, extraRedactors...)
+	}, refTimes, extraRedactors...)
 }
 
 func isRedactedPlaceField(places redactedPlaces, field string) bool {
@@ -2314,13 +2321,212 @@ func httpUncertainValuePair(cand dynamicMatchCandidate, field string) (recorded,
 	return recorded, live
 }
 
-func httpUncertainKind(reason string) string {
-	low := strings.ToLower(reason)
-	switch {
-	case strings.Contains(low, "clock distance") || strings.Contains(low, "date"):
-		return integrations.UncertainKindDateChoice
+func httpUncertainKind(_ string) string {
+	// Only strict_clock_distance.go passes explicit UncertainKindDateChoice;
+	// every other date/time or dynamic-value difference maps to changed_value.
+	return integrations.UncertainKindChangedValue
+}
+
+// recordHTTPMarkedBodyFieldDiffs emits AT MOST ONE grouped notice per field
+// per call (after serve) for any user-noise-marked HTTP request body text
+// field (>=5 words) whose value differed between the recorded and live
+// request. Short marked values (UUIDs, IDs, timestamps) stay quiet. Zero work
+// when bodies match or no user body noise is configured.
+func recordHTTPMarkedBodyFieldDiffs(mockDb integrations.MockMemDb, input *req, served *models.Mock, n strictNoise) {
+	if mockDb == nil || input == nil || served == nil || served.Spec.HTTPReq == nil || n.body.Empty() {
+		return
+	}
+	recBody := served.Spec.HTTPReq.Body
+	if len(input.body) == 0 || len(recBody) == 0 || recBody == string(input.body) {
+		return
+	}
+	const maxInspectBytes = 1 << 20
+	if len(input.body) > maxInspectBytes || len(recBody) > maxInspectBytes {
+		return
+	}
+	var extraRedactors []func(string) bool
+	if len(served.Noise) > 0 {
+		places := placesFor(served.Spec.HTTPReq, served.Noise)
+		extraRedactors = append(extraRedactors, places.shouldRedactValue)
+	}
+	// Only an empty root key marks the entire body; a configured key named
+	// "body" matches a JSON/form field literally named "body".
+	wholeBodyMarked := n.body.Covers("", "", false)
+	emitted := make(map[string]struct{})
+	emitOnce := func(field, recVal, liveVal string) {
+		if _, done := emitted[field]; done {
+			return
+		}
+		if integrations.RecordMarkedFieldDiffNotice(mockDb, "http", served.Name, field, recVal, liveVal, 1, 1, extraRedactors...) {
+			emitted[field] = struct{}{}
+		}
+	}
+
+	rv, rok := decodeJSONDoc([]byte(recBody))
+	lv, lok := decodeJSONDoc(input.body)
+	if rok && lok {
+		walkMarkedJSONBodyDiffs("", rv, lv, n, wholeBodyMarked, emitOnce, 0)
+		return
+	}
+	ct := ""
+	for k, v := range served.Spec.HTTPReq.Header {
+		if strings.EqualFold(k, "content-type") {
+			ct = strings.ToLower(v)
+			break
+		}
+	}
+	if strings.Contains(ct, "application/x-www-form-urlencoded") {
+		rf, rErr := url.ParseQuery(recBody)
+		lf, lErr := url.ParseQuery(string(input.body))
+		if rErr == nil && lErr == nil {
+			keySet := make(map[string]struct{}, len(rf)+len(lf))
+			for k := range rf {
+				keySet[k] = struct{}{}
+			}
+			for k := range lf {
+				keySet[k] = struct{}{}
+			}
+			keys := make([]string, 0, len(keySet))
+			for k := range keySet {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				rSlice, inRec := rf[k]
+				lSlice, inLive := lf[k]
+				rSorted := append([]string(nil), rSlice...)
+				lSorted := append([]string(nil), lSlice...)
+				sort.Strings(rSorted)
+				sort.Strings(lSorted)
+				if slices.Equal(rSorted, lSorted) {
+					continue
+				}
+				rVal := strings.Join(rSorted, " ")
+				lVal := strings.Join(lSorted, " ")
+				covered := wholeBodyMarked
+				if !covered {
+					switch {
+					case inRec && inLive:
+						covered = n.body.Covers(k, rVal, true) && n.body.Covers(k, lVal, true)
+					case inRec:
+						covered = n.body.Covers(k, rVal, false)
+					default:
+						covered = n.body.CoversAdded(k)
+					}
+				}
+				if covered {
+					emitOnce("body."+k, rVal, lVal)
+				}
+			}
+			return
+		}
+	}
+	if wholeBodyMarked || (n.body.Covers("", recBody, true) && n.body.Covers("", string(input.body), true)) {
+		emitOnce("body", recBody, string(input.body))
+	}
+}
+
+func walkMarkedJSONBodyDiffs(path string, rv, lv any, n strictNoise, parentMarked bool, emitOnce func(field, recVal, liveVal string), depth int) {
+	if depth > 16 {
+		return
+	}
+	fieldName := "body"
+	if path != "" {
+		fieldName = "body." + path
+	}
+	switch r := rv.(type) {
+	case string:
+		if l, ok := lv.(string); ok {
+			if r == l {
+				return
+			}
+			covered := parentMarked || (path != "" && n.body.Covers(path, r, true) && n.body.Covers(path, l, true))
+			if covered {
+				emitOnce(fieldName, r, l)
+			}
+			return
+		}
+		// Type change (e.g. string -> null/object) on a marked field.
+		covered := parentMarked || (path != "" && n.body.Covers(path, r, false))
+		if covered {
+			emitOnce(fieldName, r, "")
+		}
+	case map[string]any:
+		l, ok := lv.(map[string]any)
+		if !ok {
+			if ls, isStr := lv.(string); isStr && (parentMarked || (path != "" && n.body.Covers(path, ls, false))) {
+				emitOnce(fieldName, "", ls)
+			}
+			return
+		}
+		if !parentMarked && path != "" && n.body.Covers(path, "", false) {
+			parentMarked = true
+		}
+		keySet := make(map[string]struct{}, len(r)+len(l))
+		for k := range r {
+			keySet[k] = struct{}{}
+		}
+		for k := range l {
+			keySet[k] = struct{}{}
+		}
+		keys := make([]string, 0, len(keySet))
+		for k := range keySet {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			childPath := k
+			if path != "" {
+				childPath = path + "." + k
+			}
+			rChild, inR := r[k]
+			lChild, inL := l[k]
+			switch {
+			case inR && inL:
+				walkMarkedJSONBodyDiffs(childPath, rChild, lChild, n, parentMarked, emitOnce, depth+1)
+			case inR:
+				if rs, ok := rChild.(string); ok && (parentMarked || n.body.Covers(childPath, rs, false)) {
+					emitOnce("body."+childPath, rs, "")
+				}
+			default:
+				if ls, ok := lChild.(string); ok && (parentMarked || n.body.CoversAdded(childPath)) {
+					emitOnce("body."+childPath, "", ls)
+				}
+			}
+		}
+	case []any:
+		l, ok := lv.([]any)
+		if !ok {
+			if ls, isStr := lv.(string); isStr && (parentMarked || (path != "" && n.body.Covers(path, ls, false))) {
+				emitOnce(fieldName, "", ls)
+			}
+			return
+		}
+		if !parentMarked && path != "" && n.body.Covers(path, "", false) {
+			parentMarked = true
+		}
+		childPath := path + "[]"
+		limit := len(r)
+		if len(l) > limit {
+			limit = len(l)
+		}
+		if limit > 256 {
+			limit = 256
+		}
+		for i := 0; i < limit; i++ {
+			var rc, lc any
+			if i < len(r) {
+				rc = r[i]
+			}
+			if i < len(l) {
+				lc = l[i]
+			}
+			walkMarkedJSONBodyDiffs(childPath, rc, lc, n, parentMarked, emitOnce, depth+1)
+		}
 	default:
-		return integrations.UncertainKindChangedValue
+		if ls, ok := lv.(string); ok && (parentMarked || (path != "" && n.body.Covers(path, ls, false))) {
+			emitOnce(fieldName, "", ls)
+		}
 	}
 }
 

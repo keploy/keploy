@@ -1339,6 +1339,9 @@ func (r *Report) writeUncertainNoticeSummary(notices []models.TestResult) error 
 }
 
 func uncertainNoticeHeading(test models.TestResult) string {
+	if len(test.VerdictUnknown()) > 0 {
+		return fmt.Sprintf("Testrun not judged (with notices) for %s/%s", test.Name, test.TestCaseID)
+	}
 	switch test.Status {
 	case models.TestStatusPassed:
 		return fmt.Sprintf("Testrun passed (with notices) for %s/%s", test.Name, test.TestCaseID)
@@ -1795,6 +1798,9 @@ func failedTestHeading(test models.TestResult) string {
 		return fmt.Sprintf("Testrun not judged for %s/%s", test.Name, test.TestCaseID)
 	}
 	if test.Status == models.TestStatusPassed {
+		if len(test.VerdictUnknown()) > 0 {
+			return fmt.Sprintf("Testrun not judged (with notices) for %s/%s", test.Name, test.TestCaseID)
+		}
 		return fmt.Sprintf("Testrun passed (with notices) for %s/%s", test.Name, test.TestCaseID)
 	}
 	return fmt.Sprintf("Testrun failed for %s/%s", test.Name, test.TestCaseID)

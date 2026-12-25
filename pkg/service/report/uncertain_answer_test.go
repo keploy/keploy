@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -57,13 +58,15 @@ func TestUncertainAnswerReportRoundTripAndRendering(t *testing.T) {
 		grouped = models.AppendUncertainAnswerCapped(grouped, n, 0)
 	}
 
+	recentPrev := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	recentNow := time.Now().UTC().Format("2006-01-02")
 	dateNotice := integrations.SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
 		Protocol: "http",
 		Kind:     integrations.UncertainKindDateChoice,
 		MockName: "mock-date",
 		Field:    "query.date",
-		Recorded: "2026-12-24",
-		Live:     "2026-12-25",
+		Recorded: recentPrev,
+		Live:     recentNow,
 		Reason:   "clock distance matched another recording",
 	})
 
@@ -175,7 +178,7 @@ func TestUncertainAnswerReportRoundTripAndRendering(t *testing.T) {
 	for _, want := range []string{
 		"Testrun passed (with notices) for test-set-0/test-1",
 		"body.recipients.<key>.ref differed in 50 calls",
-		"query.date differed in 1 call (recorded 2026-12-24, live 2026-12-25)",
+		"query.date differed in 1 call (recorded " + recentPrev + ", live " + recentNow + ")",
 		"Check this field;",
 	} {
 		if !strings.Contains(defOut, want) {
@@ -193,5 +196,51 @@ func TestUncertainAnswerReportRoundTripAndRendering(t *testing.T) {
 		if strings.Contains(defOut, forbidden) {
 			t.Fatalf("default report leaked forbidden string %q:\n%s", forbidden, defOut)
 		}
+	}
+}
+
+func TestUncertainAnswerHeadingNotJudgedWhenVerdictUnknown(t *testing.T) {
+	unjudged := models.TestResult{
+		Kind:       models.HTTP,
+		Name:       "test-set-0",
+		TestCaseID: "test-unjudged",
+		Status:     models.TestStatusPassed,
+		FailureInfo: models.FailureInfo{
+			CaptureUnread: true,
+		},
+		UncertainAnswerCount: 1,
+		UncertainAnswers: []models.UncertainAnswerNotice{
+			integrations.SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+				Protocol: "http",
+				Kind:     integrations.UncertainKindChangedValue,
+				Field:    "body.ref",
+				Reason:   integrations.UncertainReasonChangingValue,
+				Count:    1,
+			}),
+		},
+	}
+	if len(unjudged.VerdictUnknown()) == 0 {
+		t.Fatalf("expected VerdictUnknown() to be non-empty when CaptureUnread=true")
+	}
+
+	var buf bytes.Buffer
+	rep := &Report{
+		logger: zap.NewNop(),
+		config: config.New(),
+		out:    bufio.NewWriter(&buf),
+	}
+	admitted := rep.extractFailedTestsFromResults([]models.TestResult{unjudged})
+	if len(admitted) != 1 {
+		t.Fatalf("expected 1 admitted test, got %d", len(admitted))
+	}
+	if err := rep.printFailedTestReports(context.Background(), admitted); err != nil {
+		t.Fatalf("printFailedTestReports failed: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "Testrun not judged (with notices) for test-set-0/test-unjudged") {
+		t.Fatalf("unjudged test with notices must be headed 'Testrun not judged (with notices)':\n%s", out)
+	}
+	if strings.Contains(out, "Testrun passed (with notices)") {
+		t.Fatalf("unjudged test must NEVER be headed 'Testrun passed (with notices)':\n%s", out)
 	}
 }

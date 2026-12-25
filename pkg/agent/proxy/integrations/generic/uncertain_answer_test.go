@@ -41,7 +41,22 @@ func TestUncertainAnswerGenericServeRedactsPositionalAndBinaryFields(t *testing.
 		t.Fatalf("raw binding value leaked into generic notice: %+v", got)
 	}
 
-	// 2. Marked-field diff caller in Generic emits for partial marking or >=5-word text, with no raw values.
+	// 2. Short masked call (e.g. LOGIN token=abc vs LOGIN token=xyz) stays quiet
+	// even when total recordings exceed masked recordings, and NEVER emits a
+	// false "marked on only some recordings" sentence.
+	noteGenericMarkedFieldDiff(db, &models.Mock{
+		Name: "mock-gen-login",
+		Spec: models.MockSpec{
+			GenericRequests: []models.Payload{
+				{Message: []models.OutputBinary{{Data: "LOGIN token=abc"}}},
+			},
+		},
+	}, [][]byte{[]byte("LOGIN token=xyz")}, 1, 3)
+	if len(db.notices) != 1 {
+		t.Fatalf("short marked generic call must stay quiet, got %+v", db.notices)
+	}
+
+	// 3. Marked-field diff caller in Generic emits ONLY for >=5-word text, with no raw values.
 	noteGenericMarkedFieldDiff(db, &models.Mock{
 		Name: "mock-gen-marked",
 		Spec: models.MockSpec{
@@ -49,7 +64,7 @@ func TestUncertainAnswerGenericServeRedactsPositionalAndBinaryFields(t *testing.
 				{Message: []models.OutputBinary{{Data: "Summarize the quarterly revenue report for Q4"}}},
 			},
 		},
-	}, [][]byte{[]byte("Summarize the annual expense report for Q4")}, 5, 5)
+	}, [][]byte{[]byte("Summarize the annual expense report for Q4")}, 1, 1)
 	if len(db.notices) != 2 {
 		t.Fatalf("expected marked-field notice from noteGenericMarkedFieldDiff, got %+v", db.notices)
 	}
