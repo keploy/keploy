@@ -275,6 +275,114 @@ type strictGate struct {
 	// counts the builds.
 	noiseMade     map[bodyNoiseKey]map[string][]string
 	noiseSetsMade *int
+
+	// Cached decoded body maps and parsed JSON container parameters so the
+	// live body and its JSON parameters are decoded ONCE per call and
+	// recorded bodies are kept across candidates/tiers (Point 25 / M2).
+	liveBodyMap     map[string]any
+	liveBodyMapOK   bool
+	liveBodyMapRead bool
+	legacyBodyMap   map[string]any
+	legacyBodyMapOK bool
+	legacyBodyMapRd bool
+	recBodyMaps     map[*models.Mock]map[string]any
+	liveJSONCache   map[string]cachedJSONVal
+	recJSONLocal    map[recJSONCacheKey]cachedJSONVal
+	recJSONCache    *mysqlRecJSONCache
+}
+
+func (g *strictGate) liveBodyMapFor(mock *models.Mock) (map[string]any, bool) {
+	if g.comparesLegacy(mock) {
+		if !g.legacyBodyMapRd {
+			g.legacyBodyMapRd = true
+			if g.legacyBodyOK {
+				g.legacyBodyMap, g.legacyBodyMapOK = decodeJSONBodyMap(g.legacyBody)
+			}
+		}
+		return g.legacyBodyMap, g.legacyBodyMapOK
+	}
+	if !g.liveBodyMapRead {
+		g.liveBodyMapRead = true
+		if b, ok := g.liveRequestBody(); ok {
+			g.liveBodyMap, g.liveBodyMapOK = decodeJSONBodyMap(b)
+		}
+	}
+	return g.liveBodyMap, g.liveBodyMapOK
+}
+
+func (g *strictGate) recBodyMapFor(mock *models.Mock) (map[string]any, bool) {
+	if mock == nil {
+		return nil, false
+	}
+	if g.recBodyMaps != nil {
+		if m, ok := g.recBodyMaps[mock]; ok {
+			return m, m != nil
+		}
+	}
+	if g.recJSONCache != nil {
+		if m, found := g.recJSONCache.getBodyMap(mock); found {
+			if g.recBodyMaps == nil {
+				g.recBodyMaps = make(map[*models.Mock]map[string]any, 4)
+			}
+			g.recBodyMaps[mock] = m
+			return m, m != nil
+		}
+	}
+	recBytes, recOK := g.recordedBody(mock)
+	var m map[string]any
+	if recOK {
+		m, _ = decodeJSONBodyMap(recBytes)
+	}
+	if g.recBodyMaps == nil {
+		g.recBodyMaps = make(map[*models.Mock]map[string]any, 4)
+	}
+	g.recBodyMaps[mock] = m
+	if g.recJSONCache != nil && m != nil {
+		g.recJSONCache.setBodyMap(mock, m)
+	}
+	return m, m != nil
+}
+
+func (g *strictGate) cachedLiveJSON(path, raw string) (any, bool) {
+	if g.liveJSONCache != nil {
+		if v, ok := g.liveJSONCache[path]; ok {
+			return v.parsed, v.ok
+		}
+	}
+	parsed, ok := decodeStrictJSONContainer(raw)
+	if g.liveJSONCache == nil {
+		g.liveJSONCache = make(map[string]cachedJSONVal, 2)
+	}
+	g.liveJSONCache[path] = cachedJSONVal{parsed: parsed, ok: ok}
+	return parsed, ok
+}
+
+func (g *strictGate) cachedRecJSON(mock *models.Mock, path, raw string) (any, bool) {
+	key := recJSONCacheKey{mock: mock, path: path}
+	if g.recJSONLocal != nil {
+		if v, ok := g.recJSONLocal[key]; ok {
+			return v.parsed, v.ok
+		}
+	}
+	if g.recJSONCache != nil {
+		if v, found := g.recJSONCache.getJSON(key); found {
+			if g.recJSONLocal == nil {
+				g.recJSONLocal = make(map[recJSONCacheKey]cachedJSONVal, 4)
+			}
+			g.recJSONLocal[key] = v
+			return v.parsed, v.ok
+		}
+	}
+	parsed, ok := decodeStrictJSONContainer(raw)
+	v := cachedJSONVal{parsed: parsed, ok: ok}
+	if g.recJSONLocal == nil {
+		g.recJSONLocal = make(map[recJSONCacheKey]cachedJSONVal, 4)
+	}
+	g.recJSONLocal[key] = v
+	if g.recJSONCache != nil {
+		g.recJSONCache.setJSON(key, v)
+	}
+	return parsed, ok
 }
 
 // bodyFor is the live request body mock's recorded one is compared with: the

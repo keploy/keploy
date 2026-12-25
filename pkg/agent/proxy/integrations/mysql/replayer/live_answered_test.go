@@ -1,6 +1,7 @@
 package replayer
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -74,7 +75,7 @@ func TestMySQLLiveAnswered_InFlightWaitStaleViewAndClearIf(t *testing.T) {
 	}
 	done := make(chan mysqlLiveAnsweredEntry, 1)
 	go func() {
-		entry, ok := lookupMySQLLiveAnsweredEntry(db, req, dctx)
+		entry, ok := lookupMySQLLiveAnsweredEntry(context.Background(), db, req, dctx)
 		if !ok {
 			done <- mysqlLiveAnsweredEntry{}
 			return
@@ -104,10 +105,10 @@ func TestMySQLLiveAnswered_InFlightWaitStaleViewAndClearIf(t *testing.T) {
 	// Late caller carrying older view=1 files and looks up: must be ignored without wiping view=2.
 	lateFinish := beginMySQLLiveConsume(db, req, dctx, recMock, resp1)
 	lateFinish(true)
-	if _, ok := lookupMySQLLiveAnsweredEntry(db, req, dctx); ok {
+	if _, ok := lookupMySQLLiveAnsweredEntry(context.Background(), db, req, dctx); ok {
 		t.Fatal("stale older view=1 lookup must return false once view=2 is active")
 	}
-	got2, ok2 := lookupMySQLLiveAnsweredEntry(db2, req, dctx)
+	got2, ok2 := lookupMySQLLiveAnsweredEntry(context.Background(), db2, req, dctx)
 	if !ok2 || got2.resp != resp2 {
 		t.Fatalf("newer view=2 entry wiped by stale view=1: got=%+v ok=%v, want resp2", got2, ok2)
 	}
@@ -127,8 +128,51 @@ func TestMySQLLiveAnswered_InFlightWaitStaleViewAndClearIf(t *testing.T) {
 	}
 	f10 := beginMySQLLiveConsume(db10, req, dctx, recMock, resp1)
 	f10(true)
-	got3, ok3 := lookupMySQLLiveAnsweredEntry(db11, req, dctx)
+	got3, ok3 := lookupMySQLLiveAnsweredEntry(context.Background(), db11, req, dctx)
 	if !ok3 || got3.resp != resp3 {
 		t.Fatalf("clearIf wiped newer view=11 entry: got=%+v ok=%v, want resp3", got3, ok3)
+	}
+
+	// 4. M8: waiting side ends immediately when ctx is cancelled even while an
+	// in-flight consume has not finished, and a deferred guard releases waiters
+	// after a panic.
+	dbWait := &fakeLiveViewDb{view: 20}
+	finishHeld := beginMySQLLiveConsume(dbWait, req, dctx, recMock, resp1)
+	defer finishHeld(false)
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	waitDone := make(chan struct{})
+	go func() {
+		waitMySQLLiveConsume(cancelCtx, dbWait, recMock.Name)
+		_, _ = lookupMySQLLiveAnsweredEntry(cancelCtx, dbWait, req, dctx)
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(time.Second):
+		t.Fatal("M8: waitMySQLLiveConsume / lookupMySQLLiveAnsweredEntry hung despite cancelled ctx")
+	}
+
+	dbPanic := &fakeLiveViewDb{view: 21}
+	func() {
+		defer func() { _ = recover() }()
+		g := beginMySQLLiveConsume(dbPanic, req, dctx, recMock, resp1)
+		defer func() {
+			if g != nil {
+				g(false)
+			}
+		}()
+		panic("simulated store panic")
+	}()
+	panicWake := make(chan struct{})
+	go func() {
+		waitMySQLLiveConsume(context.Background(), dbPanic, recMock.Name)
+		_, _ = lookupMySQLLiveAnsweredEntry(context.Background(), dbPanic, req, dctx)
+		close(panicWake)
+	}()
+	select {
+	case <-panicWake:
+	case <-time.After(time.Second):
+		t.Fatal("M8: waiters hung after deferred liveGuard released on panic")
 	}
 }

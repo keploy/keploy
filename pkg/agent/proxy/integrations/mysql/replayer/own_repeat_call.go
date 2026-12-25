@@ -73,10 +73,15 @@ func sqlIsReadOnly(sqlText string) (readOnly bool) {
 		return false
 	}
 	// Fast-path keyword check: anything not starting with SELECT, SHOW, WITH,
-	// or '(' (parenthesized SELECT/UNION) is immediately treated as a write.
+	// DESC, DESCRIBE, EXPLAIN, or '(' (parenthesized SELECT/UNION) is
+	// immediately treated as a write (CALL stays a write).
+	isDescOrExplain := hasLeadingKeywordFold(trimmed, "DESC") ||
+		hasLeadingKeywordFold(trimmed, "DESCRIBE") ||
+		hasLeadingKeywordFold(trimmed, "EXPLAIN")
 	if !hasLeadingKeywordFold(trimmed, "SELECT") &&
 		!hasLeadingKeywordFold(trimmed, "SHOW") &&
 		!hasLeadingKeywordFold(trimmed, "WITH") &&
+		!isDescOrExplain &&
 		trimmed[0] != '(' {
 		return false
 	}
@@ -95,9 +100,18 @@ func sqlIsReadOnly(sqlText string) (readOnly bool) {
 	if err != nil {
 		return false
 	}
+	return sqlStmtIsReadOnly(stmt, trimmed)
+}
+
+func sqlStmtIsReadOnly(stmt sqlparser.Statement, trimmed string) bool {
 	switch st := stmt.(type) {
-	case *sqlparser.Show:
+	case *sqlparser.Show, *sqlparser.ExplainTab:
 		return true
+	case *sqlparser.ExplainStmt:
+		if st == nil || st.Statement == nil {
+			return false
+		}
+		return sqlStmtIsReadOnly(st.Statement, trimmed)
 	case *sqlparser.Select:
 		return st.Lock == sqlparser.NoLock && !selectHasLockOrOutfileClause(trimmed)
 	case *sqlparser.Union:

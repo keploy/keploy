@@ -103,6 +103,10 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 		switch e := expr.(type) {
 		case *sqlparser.Literal, *sqlparser.Argument:
 			nodeCol[e] = col
+		case *sqlparser.UnaryExpr:
+			if e.Operator == sqlparser.UMinusOp {
+				bindExpr(e.Expr, col)
+			}
 		case sqlparser.ValTuple:
 			for _, elem := range e {
 				bindExpr(elem, col)
@@ -273,10 +277,10 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 				bindExpr(n.Expr, n.Name.Name.String())
 			}
 		case *sqlparser.ComparisonExpr:
-			if cn, ok := n.Left.(*sqlparser.ColName); ok {
-				bindExpr(n.Right, cn.Name.String())
-			} else if cn, ok := n.Right.(*sqlparser.ColName); ok {
-				bindExpr(n.Left, cn.Name.String())
+			if lh := exprFieldHint(n.Left); lh != "" {
+				bindExpr(n.Right, lh)
+			} else if rh := exprFieldHint(n.Right); rh != "" {
+				bindExpr(n.Left, rh)
 			}
 			if (n.Operator == sqlparser.InOp || n.Operator == sqlparser.NotInOp) && n.Right != nil {
 				if vt, ok := n.Right.(sqlparser.ValTuple); ok && len(vt) >= 2 {
@@ -294,13 +298,72 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 						for _, elem := range vt {
 							nodeInGroup[elem] = gid
 						}
+					} else {
+						// Tuple IN list, e.g. (user_id, item_id) IN ((1,10),(2,20))
+						// or ((?,?),(?,?)): give it one row group per IN list and
+						// one row per tuple so swapped tuples serve while different
+						// tuples or swapped cells inside a tuple stay refused.
+						var leftCols []string
+						if lt, ok := n.Left.(sqlparser.ValTuple); ok && len(lt) >= 2 {
+							leftCols = make([]string, len(lt))
+							for ci, le := range lt {
+								if cn, ok := le.(*sqlparser.ColName); ok && cn != nil {
+									leftCols[ci] = cn.Name.String()
+								}
+							}
+						}
+						width := -1
+						allLit := true
+						allArg := true
+						validTuples := true
+						tuples := make([]sqlparser.ValTuple, 0, len(vt))
+						for _, elem := range vt {
+							inner, ok := elem.(sqlparser.ValTuple)
+							if !ok || len(inner) < 2 {
+								validTuples = false
+								break
+							}
+							if width < 0 {
+								width = len(inner)
+							} else if len(inner) != width {
+								validTuples = false
+								break
+							}
+							for _, cell := range inner {
+								switch cell.(type) {
+								case *sqlparser.Literal:
+									allArg = false
+								case *sqlparser.Argument:
+									allLit = false
+								default:
+									validTuples = false
+								}
+							}
+							if !validTuples {
+								break
+							}
+							tuples = append(tuples, inner)
+						}
+						if validTuples && (allLit || allArg) && len(tuples) >= 2 && width >= 2 {
+							rgid := nextRowGroup
+							nextRowGroup++
+							rowGroupCounts[rgid] = len(tuples)
+							for ri, inner := range tuples {
+								for ci, cell := range inner {
+									if ci < len(leftCols) && leftCols[ci] != "" {
+										bindExpr(cell, leftCols[ci])
+									}
+									nodeRowCell[cell] = insertRowCell{groupID: rgid, rowIdx: ri}
+								}
+							}
+						}
 					}
 				}
 			}
 		case *sqlparser.BetweenExpr:
-			if cn, ok := n.Left.(*sqlparser.ColName); ok {
-				bindExpr(n.From, cn.Name.String())
-				bindExpr(n.To, cn.Name.String())
+			if h := exprFieldHint(n.Left); h != "" {
+				bindExpr(n.From, h)
+				bindExpr(n.To, h)
 			}
 		}
 		return true, nil
@@ -372,6 +435,59 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	}
 
 	return res
+}
+
+// exprFieldHint extracts the SQL column name or calendar-unit function hint
+// (MONTH, HOUR, MINUTE, WEEKDAY, DAYOFWEEK, EXTRACT(...)) from an expression
+// so Point 37 value judgments always receive the real column or unit name.
+func exprFieldHint(expr sqlparser.Expr) string {
+	if expr == nil {
+		return ""
+	}
+	switch e := expr.(type) {
+	case *sqlparser.ColName:
+		return e.Name.String()
+	case *sqlparser.FuncExpr:
+		switch strings.ToLower(e.Name.String()) {
+		case "month", "monthname":
+			return "month"
+		case "weekday", "dayofweek", "dayname":
+			return "weekday"
+		case "hour":
+			return "hour"
+		case "minute":
+			return "minute"
+		case "day", "dayofmonth":
+			return "day"
+		case "week", "weekofyear":
+			return "week"
+		case "year":
+			return "year"
+		}
+	}
+	s := strings.TrimSpace(sqlparser.String(expr))
+	if len(s) > 8 && strings.EqualFold(s[:8], "extract(") {
+		rest := strings.TrimSpace(s[8:])
+		if sp := strings.IndexAny(rest, " \t\r\n"); sp > 0 {
+			switch strings.ToLower(rest[:sp]) {
+			case "month":
+				return "month"
+			case "weekday", "dayofweek":
+				return "weekday"
+			case "hour":
+				return "hour"
+			case "minute":
+				return "minute"
+			case "day":
+				return "day"
+			case "week":
+				return "week"
+			case "year":
+				return "year"
+			}
+		}
+	}
+	return ""
 }
 
 // resolveMySQLDynamicFieldName maps a strictGate drift path (or JSON interior
@@ -492,7 +608,42 @@ func (s *mysqlDynamicNoticeState) count() int {
 	return n
 }
 
+func (s *mysqlDynamicNoticeState) has(key string) bool {
+	s.mu.Lock()
+	_, ok := s.seen[key]
+	s.mu.Unlock()
+	return ok
+}
+
+func isProbeMockDb(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil {
+		return false
+	}
+	p, ok := mockDb.(interface{ isProbeMockDb() bool })
+	return ok && p.isProbeMockDb()
+}
+
+func hasMySQLDynamicNotice(mockDb integrations.MockMemDb, key string) bool {
+	if mockDb == nil || isProbeMockDb(mockDb) {
+		return false
+	}
+	v, ok := integrations.Keep(mockDb, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return false
+	}
+	st, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || st == nil {
+		return false
+	}
+	return st.has(key)
+}
+
 func markMySQLDynamicNoticeOnce(logger *zap.Logger, mockDb integrations.MockMemDb, key string) bool {
+	if isProbeMockDb(mockDb) {
+		return false
+	}
 	if mockDb == nil {
 		return true
 	}
@@ -578,16 +729,28 @@ func noticeMySQLDynamicOriginOnce(logger *zap.Logger, mockDb integrations.MockMe
 }
 
 func noticeMySQLUnclearOnce(logger *zap.Logger, mockDb integrations.MockMemDb, fieldPath, reason, sqlShape string) {
-	if logger == nil {
+	if logger == nil || isProbeMockDb(mockDb) {
 		return
 	}
-	key := "unclear:" + fieldPath + ":" + reason
+	key := "unclear:" + sqlShape + ":" + fieldPath + ":" + reason
 	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
 		return
 	}
-	logger.Info("mysql replay notice: served unique MySQL recording for unclear changing value (reported once per test set)",
+	logger.Info("mysql replay notice: served first fitting MySQL recording for unclear changing value (reported once per test set)",
 		zap.String("field", fieldPath),
 		zap.String("reason", reason),
+		zap.String("statement", sqlShape))
+}
+
+func noticeMySQLSpentReadFallbackOnce(logger *zap.Logger, mockDb integrations.MockMemDb, sqlShape string) {
+	if logger == nil || isProbeMockDb(mockDb) {
+		return
+	}
+	key := "spent_read:" + sqlShape
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
+		return
+	}
+	logger.Info("mysql replay notice: served already-used MySQL recording for extra read with differing value (reported once per test set)",
 		zap.String("statement", sqlShape))
 }
 

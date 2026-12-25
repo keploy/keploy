@@ -1032,15 +1032,18 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 		}
 
 		// Reordered JSON array containing [uuid, "pending", time] vs
-		// [new uuid, "shipped", time]: plain word never pairs with id/time -> REFUSED.
+		// [new uuid, "shipped", time]: per DECISION Point 3, word-vs-id pairing
+		// is ranked last rather than refused by an unlisted rule; dynamicval
+		// calls "pending" vs a UUID Unclear, so it is served with 1 notice.
+		// (Point-6 test change disclosed in READY.)
 		mWordList := mkTestMySQLQueryMock(t, "json-word-id-list",
 			`INSERT INTO jobs (meta) VALUES ('["550e8400-e29b-41d4-a716-446655440001","pending","2026-11-30T23:00:00Z"]')`,
 			"ok-word-list", recAt, nil, nil)
 		mmWordList := makeExactTestMySQLManager(t, "tc-word-list", []*models.Mock{mWordList}, []*models.Mock{mWordList}, []*models.Mock{mWordList}, winStart, winEnd, recAt)
-		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
 			liveTestQueryReq(`INSERT INTO jobs (meta) VALUES ('["6ba7b810-9dad-41d1-80b4-00c04fd43002","shipped","2026-11-30T23:00:05Z"]')`),
-			mmWordList, &wire.DecodeContext{}); err != nil || ok {
-			t.Fatalf("JSON list [uuid,pending,time] vs [new uuid,shipped,time] must be REFUSED, got ok=%v err=%v", ok, err)
+			mmWordList, &wire.DecodeContext{}); err != nil || !ok {
+			t.Fatalf("JSON list [uuid,pending,time] vs [new uuid,shipped,time]: want SERVED per Decision Point 3, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
 		// Decision Point 3: one unequal item left on each side after stripping
 		// equal items is judged like a single value by dynamicval (served with 1 notice).
@@ -1142,8 +1145,10 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 		} else if prepOK, okP := resp.Message.(*mysql.StmtPrepareOkPacket); !okP || prepOK.NumColumns != 22 {
 			t.Fatalf("COM_STMT_PREPARE session-known temp table pair: want NumColumns=22, got %#v", resp.Message)
 		}
-		if logsTmp.Len() != 1 {
-			t.Fatalf("5-digit temp table notices = %d, want 1", logsTmp.Len())
+		// M4: Unclear notice keys include the statement shape, so 3 distinct
+		// statement shapes (CREATE, INSERT, SELECT) emit 3 notices (1 per shape).
+		if logsTmp.Len() != 3 {
+			t.Fatalf("5-digit temp table notices = %d, want 3 (one per distinct statement shape)", logsTmp.Len())
 		}
 	})
 

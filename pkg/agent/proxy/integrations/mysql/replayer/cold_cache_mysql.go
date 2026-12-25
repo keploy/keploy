@@ -438,7 +438,7 @@ func matchMySQLColdCacheSet(
 		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 || len(m.Spec.MySQLResponses) == 0 {
 			return true
 		}
-		if skippedAtCommandPhase(m) {
+		if skippedAtCommandPhase(m) || mysqlResponseHasIncompleteExchange(m) {
 			return true
 		}
 		if !mysqlColdCacheIdentityMatches(mockDb, decodeCtx, m) {

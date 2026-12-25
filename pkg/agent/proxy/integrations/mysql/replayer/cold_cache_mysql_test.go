@@ -230,6 +230,39 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("m7_desc_describe_explain_read_vs_write_cold_cache", func(t *testing.T) {
+		for _, tc := range []struct {
+			sql      string
+			wantRead bool
+		}{
+			{"DESC users", true},
+			{"DESCRIBE users", true},
+			{"EXPLAIN users", true},
+			{"EXPLAIN SELECT * FROM users WHERE id = 1", true},
+			{"EXPLAIN FORMAT=JSON SELECT * FROM users WHERE id = 1", true},
+			{"EXPLAIN INSERT INTO users (id) VALUES (1)", false},
+			{"EXPLAIN UPDATE users SET name = 'a' WHERE id = 1", false},
+			{"EXPLAIN DELETE FROM users WHERE id = 1", false},
+			{"EXPLAIN SELECT * FROM users WHERE id = 1 FOR UPDATE", false},
+			{"CALL create_order('1')", false},
+		} {
+			m := mkQueryMock("m7-cc", tc.sql, "tenant_a", "", "cc-ok", base.Add(1*time.Second))
+			set := integrations.ColdCacheSet{
+				Candidates: []integrations.ColdCacheCandidate{mkCand(m, "test-1", 0)},
+				OpenTest:   "test-2",
+				Pivot:      1,
+			}
+			live := mysql.Request{PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Type: comQuery},
+				Message: &mysql.QueryPacket{Query: tc.sql},
+			}}
+			_, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), live, nil, &wire.DecodeContext{Database: "tenant_a"}, nil, nil, set, tc.sql, nil)
+			if ok != tc.wantRead {
+				t.Fatalf("M7 cold-cache %q: got ok=%v, want %v", tc.sql, ok, tc.wantRead)
+			}
+		}
+	})
 }
 
 func TestBinaryUUID16AndUnorderedJSONHelpers(t *testing.T) {

@@ -312,6 +312,10 @@ type answeredOnly struct {
 
 func (answeredOnly) ExactServing() bool { return true }
 
+// isProbeMockDb marks answeredOnly as a dry-run probe store so probes never
+// consume per-set notice keys or mutate table-pair / masked-pair memory.
+func (answeredOnly) isProbeMockDb() bool { return true }
+
 // Keep implements integrations.ParserKeep: the store's, so a parser's data
 // kept through the dry match is the store's.
 func (a answeredOnly) Keep(slot any, mk func() any) (any, bool) {

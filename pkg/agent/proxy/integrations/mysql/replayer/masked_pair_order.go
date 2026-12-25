@@ -56,6 +56,34 @@ func (s *mysqlMaskedPairState) clear() {
 	s.mu.Unlock()
 }
 
+// hasAnyForTest reports in O(1) whether any masked pair has been recorded in
+// the currently active test.
+func (s *mysqlMaskedPairState) hasAnyForTest(key mysqlMaskedTestKey) bool {
+	s.mu.Lock()
+	ok := s.activeKey == key && len(s.recToLive) > 0
+	s.mu.Unlock()
+	return ok
+}
+
+// hasAnyLiveValue reports in O(len(liveVals)) whether any live value in
+// liveVals already has a remembered masked pair in the active test.
+func (s *mysqlMaskedPairState) hasAnyLiveValue(key mysqlMaskedTestKey, liveVals []string) bool {
+	if len(liveVals) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeKey != key || len(s.liveToRec) == 0 {
+		return false
+	}
+	for _, lv := range liveVals {
+		if lv != "" && len(s.liveToRec[lv]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *mysqlMaskedPairState) record(key mysqlMaskedTestKey, pairs []mysqlMaskedPair) bool {
 	if len(pairs) == 0 {
 		return false
