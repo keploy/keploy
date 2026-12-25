@@ -143,6 +143,13 @@ func findHasAnyInboundFieldValueCallers(rootDir string) ([]string, error) {
 	return hits, err
 }
 
+// allowedLearningHasAnyInboundFiles lists the exact learning-only files
+// (--mock-noise-detection) permitted to call HasAnyInboundFieldValue.
+// Ordinary strict matching must NEVER appear here.
+var allowedLearningHasAnyInboundFiles = map[string]bool{
+	"integrations/mysql/replayer/autolearn_strict.go": true,
+}
+
 // TestHasAnyInboundFieldValue_NoOrdinaryMatchingCallers enforces the contract
 // that ordinary strict matching never calls HasAnyInboundFieldValue (only the
 // learning paths under --mock-noise-detection may call it).
@@ -151,8 +158,18 @@ func TestHasAnyInboundFieldValue_NoOrdinaryMatchingCallers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan pkg/agent/proxy: %v", err)
 	}
-	if len(hits) > 0 {
-		t.Fatalf("ordinary matching must not call HasAnyInboundFieldValue; found callers: %v", hits)
+	var disallowed []string
+	for _, h := range hits {
+		filePath := h
+		if idx := strings.IndexByte(h, ':'); idx >= 0 {
+			filePath = filepath.ToSlash(filepath.Clean(h[:idx]))
+		}
+		if !allowedLearningHasAnyInboundFiles[filePath] {
+			disallowed = append(disallowed, h)
+		}
+	}
+	if len(disallowed) > 0 {
+		t.Fatalf("ordinary matching must not call HasAnyInboundFieldValue; found callers: %v", disallowed)
 	}
 
 	// Verify the guard catches a caller if one is added to a non-test file.
