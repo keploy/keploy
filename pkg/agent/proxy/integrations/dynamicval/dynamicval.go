@@ -895,7 +895,7 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 	// (with the credential-rotation exception for credential fields when both
 	// values came from answers of the same token call).
 	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
-	if !rotated && isKnownPair(opts, recVal, liveVal) {
+	if !rotated && !(len(recVal) > 128 && len(liveVal) > 128 && isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal) {
 		return KindNone, false
 	}
 	if !rotated && isAnsweredBeforeRec(opts, recVal) {
@@ -913,7 +913,7 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 	// Deterministic dashless UUID v3/v5 (or any non-dynamic dashed UUID) MUST
 	// stop here and never fall through to hex ID or opaque token matching.
 	if bothDeterministicUUIDNoDash(recVal, liveVal) ||
-		(!allowsHexIDByContext(opts) && (isDeterministicUUIDNoDash(recVal) || isDeterministicUUIDNoDash(liveVal))) {
+		((isDeterministicUUIDNoDash(recVal) || isDeterministicUUIDNoDash(liveVal)) && !allowsHexIDByContext(opts)) {
 		return KindNone, false
 	}
 	if (isAnyUUIDSyntax(recVal) && !IsUUID(recVal)) || (isAnyUUIDSyntax(liveVal) && !IsUUID(liveVal)) {
@@ -979,6 +979,12 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 		if matchSigV4CredentialParam(recVal, liveVal, opts) || matchGCSCredentialParam(recVal, liveVal, opts) {
 			return KindCredentialHeader, true
 		}
+		return KindNone, false
+	}
+
+	// Multi-word (> 128 B) free texts cannot be standalone JWTs, hex tokens,
+	// snowflakes, or opaque tokens.
+	if len(recVal) > 128 && len(liveVal) > 128 && isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal) {
 		return KindNone, false
 	}
 
@@ -2026,13 +2032,13 @@ func hasKnownWrappedSegment(opts Options, recVal, liveVal string) bool {
 	skipRecLettersOnly := otherSideHas12HexContainerID(liveVal, liveLo, liveHi)
 	skipLiveLettersOnly := otherSideHas12HexContainerID(recVal, recLo, recHi)
 	multiWord5 := hasAtLeastFreeTextWords(recVal, 5) && hasAtLeastFreeTextWords(liveVal, 5)
-	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, skipRecLettersOnly, func(sub string) bool {
+	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, skipRecLettersOnly, multiWord5, func(sub string) bool {
 		if multiWord5 {
 			return isKnownInMultiWordText(opts, sub, false)
 		}
 		return isKnownRec(opts, sub)
 	}, recPairMatch) ||
-		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, skipLiveLettersOnly, func(sub string) bool {
+		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, skipLiveLettersOnly, multiWord5, func(sub string) bool {
 			if multiWord5 {
 				return isKnownInMultiWordText(opts, sub, true)
 			}
@@ -2651,7 +2657,16 @@ func extractDifferingPodDeployment(val string, diffLo, diffHi int) string {
 	return ""
 }
 
-func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, extraLoc *time.Location, allowCompact bool, fieldName string, skipLettersOnly bool, check func(string) bool, pairMatch func(string) bool) bool {
+func containsFreeTextSpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if isFreeTextSpace(s[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, extraLoc *time.Location, allowCompact bool, fieldName string, skipLettersOnly, noWhitespace bool, check func(string) bool, pairMatch func(string) bool) bool {
 	if diffLo >= diffHi {
 		return false
 	}
@@ -2667,16 +2682,29 @@ func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, 
 		}
 	}
 	var delims [32]int
+	var wsSeg [32]uint32
 	n := 0
+	var seg uint32
 	for i := scanStart; i < len(val) && n < len(delims); i++ {
-		if isWrapperDelim(val[i]) {
+		c := val[i]
+		if c >= 'a' && c <= 'z' {
+			continue
+		}
+		if noWhitespace && isFreeTextSpace(c) {
+			seg++
+			continue
+		}
+		if isWrapperDelim(c) {
 			delims[n] = i
+			wsSeg[n] = seg
 			n++
 		}
 	}
 	if n == 0 {
 		return false
 	}
+	noWSBeforeScanStart := !noWhitespace || !containsFreeTextSpace(val[:scanStart])
+	noWSTail := !noWhitespace || !containsFreeTextSpace(val[delims[n-1]+1:])
 	overlapsDiff := func(lo, hi int) bool {
 		return hi > diffLo && lo < diffHi
 	}
@@ -2748,13 +2776,16 @@ func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, 
 	}
 	for a := 0; a < n; a++ {
 		idx := delims[a]
-		if idx >= 4 && overlapsDiff(0, idx) && differs(val[:idx]) {
+		if idx >= 4 && (!noWhitespace || (noWSBeforeScanStart && wsSeg[a] == 0)) && overlapsDiff(0, idx) && differs(val[:idx]) {
 			return true
 		}
-		if len(val)-(idx+1) >= 4 && overlapsDiff(idx+1, len(val)) && differs(val[idx+1:]) {
+		if len(val)-(idx+1) >= 4 && (!noWhitespace || (wsSeg[a] == wsSeg[n-1] && noWSTail)) && overlapsDiff(idx+1, len(val)) && differs(val[idx+1:]) {
 			return true
 		}
 		for b := a + 1; b < n; b++ {
+			if noWhitespace && wsSeg[b] != wsSeg[a] {
+				break
+			}
 			lo, hi := idx+1, delims[b]
 			if hi-lo >= 4 && overlapsDiff(lo, hi) && differs(val[lo:hi]) {
 				return true
@@ -2787,7 +2818,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	for k, rv := range recKV {
 		lv, exists := liveKV[k]
 		if !exists {
-			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, nil, false, "", false, func(sub string) bool { return isKnownRec(opts, sub) }, nil)) {
+			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, nil, false, "", false, false, func(sub string) bool { return isKnownRec(opts, sub) }, nil)) {
 				return true
 			}
 			continue
@@ -2801,7 +2832,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	}
 	for k, lv := range liveKV {
 		if _, exists := recKV[k]; !exists {
-			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, nil, false, "", false, func(sub string) bool { return isKnownLive(opts, sub) }, nil)) {
+			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, nil, false, "", false, false, func(sub string) bool { return isKnownLive(opts, sub) }, nil)) {
 				return true
 			}
 		}
@@ -3062,6 +3093,20 @@ func leafFieldName(fieldName string) string {
 }
 
 func splitIdentifierWords(s string) []string {
+	if s == "" {
+		return nil
+	}
+	simpleLower := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			simpleLower = false
+			break
+		}
+	}
+	if simpleLower {
+		return []string{s}
+	}
 	var words []string
 	var cur []byte
 	flush := func() {
@@ -6039,10 +6084,12 @@ afterCompactDateCheck:
 	// rotation (passes through recognized matching below), both-today plain
 	// dates (recorded and live are each TODAY of their own clock ->
 	// VerdictUnclear), near-clock own timestamps, measured runtime numbers,
-	// short (< 6 digits) OS process/thread IDs, and ephemeral client ports.
+	// short (< 6 digits) OS process/thread IDs, ephemeral client ports, and
+	// multi-word (>= 5 words) free texts (never known as a whole; only their
+	// pieces are checked in Step 4).
 	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && (inboundFieldRec || (!isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair && isKnownPair(opts, recVal, liveVal))) {
+		if !rotated && (inboundFieldRec || (!isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -6171,6 +6218,7 @@ afterCompactDateCheck:
 	// CIDRs, and dotted numeric versions refused. Checked before Step (4) so
 	// IPv6 loopback ("::1") is not split into "1" by embedded token scanning.
 	bothJSONText := depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
+		hasJSONContainerPrefix(recVal) && hasJSONContainerPrefix(liveVal) &&
 		isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal))
 	if v, ok := MatchCallerAddrVerdict(recVal, liveVal); ok {
 		if !rotated && isKnownCallerAddr(opts, recVal, liveVal) {
@@ -7669,24 +7717,24 @@ func hasAtLeastFreeTextWords(s string, need int) bool {
 	return true
 }
 
-func hashFreeTextWordLowerFNV64(s string, lo, hi int) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	var h uint64 = offset64
-	for i := lo; i < hi; i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		h ^= uint64(c)
-		h *= prime64
+func isTextTokenTrimPunct(c byte) bool {
+	switch c {
+	case '.', ',', '!', '?', ';', '\'', '"', '(', ')':
+		return true
 	}
-	if h == 0 {
-		h = 1
+	return false
+}
+
+func trimTextTokenPunct(s string) string {
+	lo := 0
+	hi := len(s)
+	for lo < hi && isTextTokenTrimPunct(s[lo]) {
+		lo++
 	}
-	return h
+	for hi > lo && isTextTokenTrimPunct(s[hi-1]) {
+		hi--
+	}
+	return s[lo:hi]
 }
 
 // isLettersOnlyTextToken reports whether s (after trimming outer sentence
@@ -7697,7 +7745,7 @@ func hashFreeTextWordLowerFNV64(s string, lo, hi int) uint64 {
 // known values regardless of length, whereas digit-bearing IDs, emails, URLs,
 // and UUIDs still are.
 func isLettersOnlyTextToken(s string) bool {
-	s = strings.Trim(s, ".,!?;:'\"()")
+	s = trimTextTokenPunct(s)
 	if s == "" {
 		return false
 	}
@@ -7768,9 +7816,10 @@ func isTimeOfDayWithSecondsToken(s string) bool {
 
 // isDateTokenForTextKnown reports whether tok (trimmed of outer punctuation)
 // is a calendar date, datetime, calendar period (YYYY-MM, YYYY-Qn, YYYY-Wnn,
-// YYYYMMDDHH, YYYYMMDDHHmm), time-of-day, weekday, or month name. Dates and
+// YYYYMMDD, YYYYMMDDHH), time-of-day, weekday, or month name. Dates and
 // calendar periods are never treated as known values inside >= 5-word texts
-// (clock-independent), whereas bare Unix epochs and phone numbers return false.
+// (clock-independent), whereas 12-digit date+counter order numbers, bare Unix
+// epochs, and phone numbers return false.
 func isDateTokenForTextKnown(tok string) bool {
 	s := strings.Trim(tok, ".,!?;:'\"()")
 	if s == "" {
@@ -7784,9 +7833,6 @@ func isDateTokenForTextKnown(tok string) bool {
 		return true
 	}
 	if _, ok := parseCompactDateHour(s); ok {
-		return true
-	}
-	if _, _, _, _, _, ok := parseCompactDateHourMinute(s); ok {
 		return true
 	}
 	if _, _, _, ok := parseYearMonth(s); ok {
@@ -7851,6 +7897,57 @@ func isKnownInMultiWordText(opts Options, tok string, liveSide bool) bool {
 	return !isDateTokenForTextKnown(s)
 }
 
+// isMultiWordFreeTextValue reports whether s is a multi-word free text of at
+// least 5 whitespace-separated words (excluding HTML/XML markup, JSON
+// containers, and predominantly key=value lists).
+func isMultiWordFreeTextValue(s string) bool {
+	if len(s) < 9 || !strings.ContainsAny(s, " \t\r\n") || strings.Contains(s, "</") || hasJSONContainerPrefix(s) {
+		return false
+	}
+	if strings.IndexByte(s, '=') < 0 {
+		return hasAtLeastFreeTextWords(s, 5)
+	}
+	words := 0
+	kv := 0
+	pos := 0
+	for {
+		_, _, hasEq, nextPos, ok := nextFreeTextWord(s, pos)
+		if !ok {
+			break
+		}
+		pos = nextPos
+		words++
+		if hasEq {
+			kv++
+		}
+	}
+	return words >= 5 && kv*2 < words
+}
+
+// OrderedCommonWordCount computes the exact number of equal words in order
+// (longest common subsequence) between two multi-word free texts a and b
+// (at least 5 whitespace-separated words each, excluding HTML/XML markup,
+// JSON containers, and predominantly key=value lists) and returns
+// (common, maxWords, true).
+//
+// It returns (0, 0, false) when either side is not a multi-word free text or
+// when more than 1,024 filtered common words remain after trimming equal
+// prefix/suffix words.
+func OrderedCommonWordCount(a, b string) (common int, maxWords int, ok bool) {
+	if len(a) < 9 || len(b) < 9 ||
+		!strings.ContainsAny(a, " \t\r\n") || !strings.ContainsAny(b, " \t\r\n") ||
+		strings.Contains(a, "</") || strings.Contains(b, "</") ||
+		hasJSONContainerPrefix(a) || hasJSONContainerPrefix(b) {
+		return 0, 0, false
+	}
+	const minWords = 5
+	if !hasAtLeastFreeTextWords(a, minWords) || !hasAtLeastFreeTextWords(b, minWords) {
+		return 0, 0, false
+	}
+	common, maxWords, _, ok = orderedCommonWordCountCore(a, b, false)
+	return common, maxWords, ok
+}
+
 // isDifferingMultiWordFreeText reports whether both recVal and liveVal are
 // multi-word free texts (at least 5 whitespace-separated words on each side,
 // excluding HTML/XML markup and predominantly key=value lists) whose ordered
@@ -7866,54 +7963,93 @@ func isDifferingMultiWordFreeText(recVal, liveVal string) bool {
 	if !hasAtLeastFreeTextWords(recVal, minWords) || !hasAtLeastFreeTextWords(liveVal, minWords) {
 		return false
 	}
-	return differingMultiWordFreeTextOverlap(recVal, liveVal)
+	_, _, differing, ok := orderedCommonWordCountCore(recVal, liveVal, true)
+	return ok && differing
 }
 
-func differingMultiWordFreeTextOverlap(recVal, liveVal string) bool {
+func appendFreeTextWordHashes(s string, dst []uint64) (hashes []uint64, kvCount int) {
 	const (
-		stackWords     = 1024
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	hashes = dst
+	n := len(s)
+	pos := 0
+	for pos < n {
+		for pos < n && isFreeTextSpace(s[pos]) {
+			pos++
+		}
+		if pos >= n {
+			break
+		}
+		start := pos
+		hasEq := false
+		var h uint64 = offset64
+		for pos < n {
+			c := s[pos]
+			if c <= ' ' && isFreeTextSpace(c) {
+				break
+			}
+			if c == '=' {
+				hasEq = true
+			}
+			lc := c
+			if lc >= 'A' && lc <= 'Z' {
+				lc += 'a' - 'A'
+			}
+			h ^= uint64(lc)
+			h *= prime64
+			pos++
+		}
+		end := pos
+		if isFreeTextTrimPunct(s[start]) || isFreeTextTrimPunct(s[end-1]) {
+			for start < end && isFreeTextTrimPunct(s[start]) {
+				start++
+			}
+			for end > start && isFreeTextTrimPunct(s[end-1]) {
+				end--
+			}
+			if start >= end {
+				continue
+			}
+			h = offset64
+			for i := start; i < end; i++ {
+				lc := s[i]
+				if lc >= 'A' && lc <= 'Z' {
+					lc += 'a' - 'A'
+				}
+				h ^= uint64(lc)
+				h *= prime64
+			}
+		}
+		if h == 0 {
+			h = 1
+		}
+		hashes = append(hashes, h)
+		if hasEq {
+			kvCount++
+		}
+	}
+	return hashes, kvCount
+}
+
+func orderedCommonWordCountCore(recVal, liveVal string, stopEarlyHalf bool) (common int, maxWords int, differing bool, ok bool) {
+	const (
+		stackWords     = 2048
 		exactLCSMax    = 1024
-		stackTableSize = 4096
+		stackTableSize = 8192
 	)
 	var recBuf [stackWords]uint64
 	var liveBuf [stackWords]uint64
-	recHashes := recBuf[:0]
-	liveHashes := liveBuf[:0]
-
-	recKV := 0
-	pos := 0
-	for {
-		lo, hi, hasEq, nextPos, ok := nextFreeTextWord(recVal, pos)
-		if !ok {
-			break
-		}
-		pos = nextPos
-		recHashes = append(recHashes, hashFreeTextWordLowerFNV64(recVal, lo, hi))
-		if hasEq {
-			recKV++
-		}
-	}
-
-	liveKV := 0
-	pos = 0
-	for {
-		lo, hi, hasEq, nextPos, ok := nextFreeTextWord(liveVal, pos)
-		if !ok {
-			break
-		}
-		pos = nextPos
-		liveHashes = append(liveHashes, hashFreeTextWordLowerFNV64(liveVal, lo, hi))
-		if hasEq {
-			liveKV++
-		}
-	}
+	recHashes, recKV := appendFreeTextWordHashes(recVal, recBuf[:0])
+	liveHashes, liveKV := appendFreeTextWordHashes(liveVal, liveBuf[:0])
 
 	recWords := len(recHashes)
 	liveWords := len(liveHashes)
-	if recKV*2 >= recWords || liveKV*2 >= liveWords {
-		return false
+	if recWords < 5 || liveWords < 5 || recKV*2 >= recWords || liveKV*2 >= liveWords {
+		return 0, 0, false, false
 	}
-	maxWords := recWords
+	maxWords = recWords
 	if liveWords > maxWords {
 		maxWords = liveWords
 	}
@@ -7929,21 +8065,40 @@ func differingMultiWordFreeTextOverlap(recVal, liveVal string) bool {
 		suffix++
 	}
 	baseMatched := prefix + suffix
-	if baseMatched*2 >= maxWords {
-		return false
+	if stopEarlyHalf && baseMatched*2 >= maxWords {
+		return baseMatched, maxWords, false, true
 	}
 	a := recHashes[prefix : recWords-suffix]
 	b := liveHashes[prefix : liveWords-suffix]
 	if len(a) == 0 || len(b) == 0 {
-		return true
+		return baseMatched, maxWords, baseMatched*2 < maxWords, true
 	}
 	m, n := len(a), len(b)
 	minRem := m
 	if n < minRem {
 		minRem = n
 	}
-	if (baseMatched+minRem)*2 < maxWords {
-		return true
+	if stopEarlyHalf {
+		if (baseMatched+minRem)*2 < maxWords {
+			return baseMatched, maxWords, true, true
+		}
+		// Positional equal words form a valid ordered common subsequence, so
+		// baseMatched+posMatches <= exact LCS. If that lower bound already
+		// reaches half of maxWords (common for shared templates whose start and
+		// end words differ), return false immediately without building the
+		// filter table or running bit-parallel LCS.
+		needPos := (maxWords+1)/2 - baseMatched
+		if needPos <= minRem {
+			posMatches := 0
+			for i := 0; i < minRem; i++ {
+				if a[i] == b[i] {
+					posMatches++
+					if posMatches >= needPos {
+						return baseMatched + posMatches, maxWords, false, true
+					}
+				}
+			}
+		}
 	}
 
 	// Filter both remaining sequences to ONLY words appearing on both sides
@@ -7990,8 +8145,11 @@ func differingMultiWordFreeTextOverlap(recVal, liveVal string) bool {
 			aKeep++
 		}
 	}
-	if aKeep == 0 || (baseMatched+aKeep)*2 < maxWords {
-		return true
+	if aKeep == 0 {
+		return baseMatched, maxWords, baseMatched*2 < maxWords, true
+	}
+	if stopEarlyHalf && (baseMatched+aKeep)*2 < maxWords {
+		return baseMatched, maxWords, true, true
 	}
 	bKeep := 0
 	for _, h := range b {
@@ -8004,14 +8162,17 @@ func differingMultiWordFreeTextOverlap(recVal, liveVal string) bool {
 			bKeep++
 		}
 	}
-	if bKeep == 0 || (baseMatched+bKeep)*2 < maxWords {
-		return true
+	if bKeep == 0 {
+		return baseMatched, maxWords, baseMatched*2 < maxWords, true
+	}
+	if stopEarlyHalf && (baseMatched+bKeep)*2 < maxWords {
+		return baseMatched, maxWords, true, true
 	}
 
-	// Above exactLCSMax common words remaining on either side, fall through to
-	// Step (4) so an upper bound never turns VerdictDifferent into VerdictUnclear.
+	// Above exactLCSMax common words remaining on either side, return ok=false
+	// so callers fall through safely without using an upper bound.
 	if aKeep > exactLCSMax || bKeep > exactLCSMax {
-		return false
+		return 0, 0, false, false
 	}
 
 	// Exact bit-parallel Allison-Dix/CIPR LCS on the filtered common words
@@ -8021,7 +8182,8 @@ func differingMultiWordFreeTextOverlap(recVal, liveVal string) bool {
 		outer, inner = inner, outer
 	}
 	midMatched := bitParallelLCS1024(outer, inner)
-	return (baseMatched+midMatched)*2 < maxWords
+	total := baseMatched + midMatched
+	return total, maxWords, total*2 < maxWords, true
 }
 
 // bitParallelLCS256 computes the exact longest common subsequence length of
@@ -9277,20 +9439,98 @@ func isASCIIAlnumByte(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-// timeOfDaySuffixLen returns the length of a leading HH:MM[:SS][.frac][tz]
-// suffix at the start of s (0 if none). Requires a non-alphanumeric boundary
-// immediately after the matched time-of-day.
-func timeOfDaySuffixLen(s string) int {
-	if len(s) < 5 || !isASCIIDigitByte(s[0]) || !isASCIIDigitByte(s[1]) || s[2] != ':' ||
-		!isASCIIDigitByte(s[3]) || !isASCIIDigitByte(s[4]) {
+func parseNumericTZOffsetLen(s string) int {
+	if len(s) < 3 || (s[0] != '+' && s[0] != '-') {
 		return 0
 	}
-	hh := int(s[0]-'0')*10 + int(s[1]-'0')
-	mm := int(s[3]-'0')*10 + int(s[4]-'0')
+	if len(s) >= 6 && isASCIIDigitByte(s[1]) && isASCIIDigitByte(s[2]) &&
+		s[3] == ':' && isASCIIDigitByte(s[4]) && isASCIIDigitByte(s[5]) {
+		tzHH := int(s[1]-'0')*10 + int(s[2]-'0')
+		tzMM := int(s[4]-'0')*10 + int(s[5]-'0')
+		if tzHH <= 14 && tzMM <= 59 {
+			return 6
+		}
+	} else if len(s) >= 5 && isASCIIDigitByte(s[1]) && isASCIIDigitByte(s[2]) &&
+		isASCIIDigitByte(s[3]) && isASCIIDigitByte(s[4]) {
+		tzHH := int(s[1]-'0')*10 + int(s[2]-'0')
+		tzMM := int(s[3]-'0')*10 + int(s[4]-'0')
+		if tzHH <= 14 && tzMM <= 59 {
+			return 5
+		}
+	} else if isASCIIDigitByte(s[1]) && isASCIIDigitByte(s[2]) {
+		tzHH := int(s[1]-'0')*10 + int(s[2]-'0')
+		if tzHH <= 14 {
+			return 3
+		}
+	}
+	return 0
+}
+
+func isShortClockTZAbbr(s string) bool {
+	switch s {
+	case "UTC", "GMT",
+		"EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT", "AKST", "AKDT",
+		"CET", "CEST", "EET", "EEST", "BST", "IST", "JST", "KST", "SGT", "HKT",
+		"AEST", "AEDT", "ACST", "ACDT", "AWST", "NZST", "NZDT", "MSK", "PKT",
+		"ICT", "PHT", "SAST":
+		return true
+	}
+	return false
+}
+
+// parenClockTZNameLen matches an optional parenthesized timezone label emitted
+// by JS Date.prototype.toString() immediately after GMT/UTC offsets, e.g.
+// " (Coordinated Universal Time)" or " (India Standard Time)" or " (UTC)".
+func parenClockTZNameLen(s string) int {
+	if len(s) < 6 || s[0] != ' ' || s[1] != '(' {
+		return 0
+	}
+	maxEnd := len(s)
+	if maxEnd > 54 {
+		maxEnd = 54
+	}
+	closeIdx := strings.IndexByte(s[2:maxEnd], ')')
+	if closeIdx <= 0 {
+		return 0
+	}
+	inner := s[2 : 2+closeIdx]
+	if inner == "UTC" || inner == "GMT" || strings.HasPrefix(inner, "GMT+") || strings.HasPrefix(inner, "GMT-") ||
+		strings.HasPrefix(inner, "UTC+") || strings.HasPrefix(inner, "UTC-") {
+		return 2 + closeIdx + 1
+	}
+	if !strings.HasSuffix(inner, " Time") {
+		return 0
+	}
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == ' ' || c == '-') {
+			return 0
+		}
+	}
+	return 2 + closeIdx + 1
+}
+
+// timeOfDaySuffixLen returns the length of a leading H:MM[:SS][.frac][ AM|PM][tz]
+// or HH:MM[:SS][.frac][ AM|PM][tz] suffix at the start of s (0 if none).
+// Requires a non-alphanumeric boundary immediately after the matched suffix.
+func timeOfDaySuffixLen(s string) int {
+	var hh, mm, pos int
+	if len(s) >= 5 && isASCIIDigitByte(s[0]) && isASCIIDigitByte(s[1]) && s[2] == ':' &&
+		isASCIIDigitByte(s[3]) && isASCIIDigitByte(s[4]) {
+		hh = int(s[0]-'0')*10 + int(s[1]-'0')
+		mm = int(s[3]-'0')*10 + int(s[4]-'0')
+		pos = 5
+	} else if len(s) >= 4 && isASCIIDigitByte(s[0]) && s[1] == ':' &&
+		isASCIIDigitByte(s[2]) && isASCIIDigitByte(s[3]) {
+		hh = int(s[0] - '0')
+		mm = int(s[2]-'0')*10 + int(s[3]-'0')
+		pos = 4
+	} else {
+		return 0
+	}
 	if hh > 23 || mm > 59 {
 		return 0
 	}
-	pos := 5
 	if pos+3 <= len(s) && s[pos] == ':' && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) {
 		ss := int(s[pos+1]-'0')*10 + int(s[pos+2]-'0')
 		if ss > 60 {
@@ -9306,29 +9546,41 @@ func timeOfDaySuffixLen(s string) int {
 			pos = fracEnd
 		}
 	}
+	// Optional 12-hour AM/PM suffix (e.g. "10:32:11 AM", "2:05:09 pm").
+	if hh >= 1 && hh <= 12 && pos+3 <= len(s) && s[pos] == ' ' {
+		c1 := s[pos+1] | 0x20
+		c2 := s[pos+2] | 0x20
+		if (c1 == 'a' || c1 == 'p') && c2 == 'm' && (pos+3 == len(s) || !isASCIIAlnumByte(s[pos+3])) {
+			pos += 3
+		}
+	}
 	if pos < len(s) {
 		switch s[pos] {
 		case 'Z', 'z':
 			pos++
 		case '+', '-':
-			if pos+6 <= len(s) && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) &&
-				s[pos+3] == ':' && isASCIIDigitByte(s[pos+4]) && isASCIIDigitByte(s[pos+5]) {
-				tzHH := int(s[pos+1]-'0')*10 + int(s[pos+2]-'0')
-				tzMM := int(s[pos+4]-'0')*10 + int(s[pos+5]-'0')
-				if tzHH <= 14 && tzMM <= 59 {
-					pos += 6
-				}
-			} else if pos+5 <= len(s) && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) &&
-				isASCIIDigitByte(s[pos+3]) && isASCIIDigitByte(s[pos+4]) {
-				tzHH := int(s[pos+1]-'0')*10 + int(s[pos+2]-'0')
-				tzMM := int(s[pos+3]-'0')*10 + int(s[pos+4]-'0')
-				if tzHH <= 14 && tzMM <= 59 {
-					pos += 5
-				}
-			} else if pos+3 <= len(s) && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) {
-				tzHH := int(s[pos+1]-'0')*10 + int(s[pos+2]-'0')
-				if tzHH <= 14 {
-					pos += 3
+			pos += parseNumericTZOffsetLen(s[pos:])
+		case ' ':
+			tzStart := pos + 1
+			tzEnd := tzStart
+			for tzEnd < len(s) && tzEnd-tzStart < 4 && s[tzEnd] >= 'A' && s[tzEnd] <= 'Z' {
+				tzEnd++
+			}
+			if tzEnd-tzStart >= 3 {
+				tzCode := s[tzStart:tzEnd]
+				if (tzCode == "GMT" || tzCode == "UTC") && tzEnd < len(s) && (s[tzEnd] == '+' || s[tzEnd] == '-') {
+					if offLen := parseNumericTZOffsetLen(s[tzEnd:]); offLen > 0 {
+						candEnd := tzEnd + offLen
+						if candEnd == len(s) || !isASCIIAlnumByte(s[candEnd]) {
+							pos = candEnd
+							pos += parenClockTZNameLen(s[pos:])
+						}
+					}
+				} else if isShortClockTZAbbr(tzCode) && (tzEnd == len(s) || !isASCIIAlnumByte(s[tzEnd])) {
+					pos = tzEnd
+					if tzCode == "GMT" || tzCode == "UTC" {
+						pos += parenClockTZNameLen(s[pos:])
+					}
 				}
 			}
 		}
@@ -9356,11 +9608,17 @@ func embeddedDelimitedDateLenAt(s string, i, candLen int, includeTime bool) int 
 	if !valid {
 		return 0
 	}
-	// If includeTime is enabled and the date is followed by T/t or space +
-	// time-of-day, mask date and time together.
-	if includeTime && end < len(s) && (s[end] == 'T' || s[end] == 't' || s[end] == ' ') {
-		if tLen := timeOfDaySuffixLen(s[end+1:]); tLen > 0 {
-			return candLen + 1 + tLen
+	// If includeTime is enabled and the date is followed by T/t, space, or
+	// ", " + time-of-day, mask date and time together.
+	if includeTime && end < len(s) {
+		if s[end] == 'T' || s[end] == 't' || s[end] == ' ' {
+			if tLen := timeOfDaySuffixLen(s[end+1:]); tLen > 0 {
+				return candLen + 1 + tLen
+			}
+		} else if end+1 < len(s) && s[end] == ',' && s[end+1] == ' ' {
+			if tLen := timeOfDaySuffixLen(s[end+2:]); tLen > 0 {
+				return candLen + 2 + tLen
+			}
 		}
 	}
 	if end < len(s) && isASCIIAlnumByte(s[end]) {
@@ -9416,13 +9674,13 @@ func embeddedProseDateCoreLenAt(s string, i int, includeTime bool) int {
 		for mEnd < n && mEnd-i < 9 && ((s[mEnd] >= 'a' && s[mEnd] <= 'z') || (s[mEnd] >= 'A' && s[mEnd] <= 'Z')) {
 			mEnd++
 		}
-		var ok bool
-		month, _, _, ok = parseEnglishMonthName(s[i:mEnd])
-		if !ok || mEnd >= n || s[mEnd] != ' ' {
+		dStart := mEnd + 1
+		if mEnd-i < 3 || dStart >= n || s[mEnd] != ' ' || !isASCIIDigitByte(s[dStart]) {
 			return 0
 		}
-		dStart := mEnd + 1
-		if dStart >= n || !isASCIIDigitByte(s[dStart]) {
+		var ok bool
+		month, _, _, ok = parseEnglishMonthName(s[i:mEnd])
+		if !ok {
 			return 0
 		}
 		dEnd := dStart + 1
@@ -9450,9 +9708,15 @@ func embeddedProseDateCoreLenAt(s string, i int, includeTime bool) int {
 		return 0
 	}
 	end := pos + 4
-	if includeTime && end < n && s[end] == ' ' {
-		if tLen := timeOfDaySuffixLen(s[end+1:]); tLen > 0 {
-			return (end + 1 + tLen) - i
+	if includeTime && end < n {
+		if s[end] == ' ' {
+			if tLen := timeOfDaySuffixLen(s[end+1:]); tLen > 0 {
+				return (end + 1 + tLen) - i
+			}
+		} else if end+1 < n && s[end] == ',' && s[end+1] == ' ' {
+			if tLen := timeOfDaySuffixLen(s[end+2:]); tLen > 0 {
+				return (end + 2 + tLen) - i
+			}
 		}
 	}
 	if end < n && isASCIIAlnumByte(s[end]) {
@@ -9472,17 +9736,61 @@ func embeddedProseDateLenAt(s string, i int, includeTime bool) int {
 	default:
 		return 0
 	}
-	// Check optional leading "<Weekday>, " prefix before a prose date.
+	// Check optional leading "<Weekday>[,] " prefix before a prose date.
 	wEnd := i
 	for wEnd < len(s) && wEnd-i < 9 && ((s[wEnd] >= 'a' && s[wEnd] <= 'z') || (s[wEnd] >= 'A' && s[wEnd] <= 'Z')) {
 		wEnd++
 	}
-	if wEnd > i && wEnd+2 < len(s) && s[wEnd] == ',' && s[wEnd+1] == ' ' && isEnglishWeekdayName(s[i:wEnd]) {
-		if subLen := embeddedProseDateCoreLenAt(s, wEnd+2, includeTime); subLen > 0 {
-			return (wEnd + 2 - i) + subLen
+	if wEnd-i < 3 || wEnd >= len(s) {
+		return 0
+	}
+	delim := s[wEnd]
+	if delim != ' ' && delim != ',' {
+		return 0
+	}
+	if low == 's' || low == 'm' || low == 't' || low == 'w' || low == 'f' {
+		next := wEnd
+		if s[next] == ',' {
+			next++
+		}
+		if next+1 < len(s) && s[next] == ' ' {
+			nc := s[next+1]
+			nlow := nc | 0x20
+			if isASCIIDigitByte(nc) || nlow == 'j' || nlow == 'f' || nlow == 'm' || nlow == 'a' || nlow == 's' || nlow == 'o' || nlow == 'n' || nlow == 'd' {
+				if isEnglishWeekdayName(s[i:wEnd]) {
+					if subLen := embeddedProseDateCoreLenAt(s, next+1, includeTime); subLen > 0 {
+						return (next + 1 - i) + subLen
+					}
+				}
+			}
 		}
 	}
+	if delim != ' ' {
+		return 0
+	}
 	return embeddedProseDateCoreLenAt(s, i, includeTime)
+}
+
+// hasCalendarYearDigits reports whether s contains 4 consecutive ASCII digits
+// representing a calendar year in 1900..2100. Every delimited, prose, or
+// compact date recognized by maskEmbeddedDatesWithHours contains such a year.
+func hasCalendarYearDigits(s string) bool {
+	n := len(s)
+	for i := 0; i+4 <= n; i++ {
+		c0 := s[i]
+		if c0 == '2' {
+			c1 := s[i+1]
+			if c1 == '0' && isASCIIDigitByte(s[i+2]) && isASCIIDigitByte(s[i+3]) {
+				return true
+			}
+			if c1 == '1' && s[i+2] == '0' && s[i+3] == '0' {
+				return true
+			}
+		} else if c0 == '1' && s[i+1] == '9' && isASCIIDigitByte(s[i+2]) && isASCIIDigitByte(s[i+3]) {
+			return true
+		}
+	}
+	return false
 }
 
 func maskEmbeddedDates(s string, clock time.Time, includeTime, allowCompact bool) (string, int) {
@@ -9491,7 +9799,7 @@ func maskEmbeddedDates(s string, clock time.Time, includeTime, allowCompact bool
 }
 
 func maskEmbeddedDatesWithHours(s string, clock time.Time, includeTime, allowCompact bool) (string, int, []string) {
-	if len(s) < 6 || len(s) > 2048 || strings.IndexByte(s, 0) >= 0 {
+	if len(s) < 6 || len(s) > maxVerdictScanLen || strings.IndexByte(s, 0) >= 0 || !hasCalendarYearDigits(s) {
 		return "", 0, nil
 	}
 	var b strings.Builder
@@ -9662,6 +9970,66 @@ func isKnownEnclosingWrapperToken(opts Options, text, hourStr string, recSide bo
 	}
 }
 
+// hasEmbeddedDateCoveringOffset reports whether s contains any embedded date
+// (delimited, prose, or compact near clock) whose span [start, start+matchedLen]
+// reaches offset (start <= offset <= start+matchedLen). Scanning only the small
+// window ending at offset avoids allocating or masking multi-kilobyte strings
+// whose first difference is already outside any date.
+func hasEmbeddedDateCoveringOffset(s string, offset int, clock time.Time, allowCompact bool) bool {
+	if offset < 0 || offset > len(s) {
+		return false
+	}
+	const maxDateSpan = 128
+	start := 0
+	if offset > maxDateSpan {
+		start = offset - maxDateSpan
+		for start > 0 && isASCIIAlnumByte(s[start-1]) {
+			start--
+		}
+	}
+	limit := offset
+	if limit >= len(s) {
+		limit = len(s) - 1
+	}
+	for i := start; i <= limit && i+6 <= len(s); i++ {
+		if i > 0 && isASCIIAlnumByte(s[i-1]) {
+			continue
+		}
+		matchedLen := 0
+		if isASCIIDigitByte(s[i]) {
+			if i+8 <= len(s) {
+				for _, candLen := range [4]int{11, 10, 9, 8} {
+					if ml := embeddedDelimitedDateLenAt(s, i, candLen, true); ml > 0 {
+						matchedLen = ml
+						break
+					}
+				}
+			}
+			if matchedLen == 0 {
+				matchedLen = embeddedProseDateLenAt(s, i, true)
+			}
+			if matchedLen == 0 && allowCompact && !clock.IsZero() {
+				if i+10 <= len(s) && (i+10 == len(s) || !isASCIIAlnumByte(s[i+10])) &&
+					isCompactDateHourWithinWindow(s[i:i+10], clock, MaxRelativeTimeOffset) {
+					matchedLen = 10
+				} else if i+8 <= len(s) && (i+8 == len(s) || !isASCIIAlnumByte(s[i+8])) &&
+					isCompactDateWithinWindow(s[i:i+8], clock, MaxRelativeTimeOffset) {
+					matchedLen = 8
+				} else if i+6 <= len(s) && (i+6 == len(s) || !isASCIIAlnumByte(s[i+6])) &&
+					isCompactYearMonthWithinWindow(s[i:i+6], clock, 24) {
+					matchedLen = 6
+				}
+			}
+		} else if (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') {
+			matchedLen = embeddedProseDateLenAt(s, i, true)
+		}
+		if matchedLen > 0 && i+matchedLen >= offset {
+			return true
+		}
+	}
+	return false
+}
+
 // isSameTemplateWithDifferentDatesPair reports whether recVal and liveVal are
 // non-date-scalar strings that each contain at least one bounded delimited
 // calendar date/datetime (or near-clock compact date/month), are byte-identical
@@ -9672,21 +10040,13 @@ func isKnownEnclosingWrapperToken(opts Options, text, hourStr string, recSide bo
 // Compact YYYYMMDDHH hour masking does NOT apply to a KNOWN value or token
 // that is not the current hour of its own clock.
 func isSameTemplateWithDifferentDatesPair(recVal, liveVal string, opts Options) bool {
-	if recVal == liveVal || len(recVal) < 7 || len(liveVal) < 7 || len(recVal) > 2048 || len(liveVal) > 2048 {
+	if recVal == liveVal || len(recVal) < 7 || len(liveVal) < 7 || len(recVal) > maxVerdictScanLen || len(liveVal) > maxVerdictScanLen {
 		return false
 	}
 	// Date-only check without ephemeral container-address check so
 	// private-address URLs with dated paths are handled by the template rule.
 	if isTemplateExcludedDateScalar(recVal) || isTemplateExcludedDateScalar(liveVal) {
 		return false
-	}
-	// First try delimited-dates-only masking (leaving time-of-day and compact
-	// numbers as literal text) so "2026-12-25 09:00" and constant numbers at
-	// the compact-month window edge match directly.
-	if recMasked, recCount := maskEmbeddedDates(recVal, time.Time{}, false, false); recCount > 0 && !isPureDateMask(recMasked) {
-		if liveMasked, liveCount := maskEmbeddedDates(liveVal, time.Time{}, false, false); liveCount == recCount && recMasked == liveMasked {
-			return true
-		}
 	}
 	origNowLoc := time.Local
 	now := opts.Now
@@ -9696,11 +10056,53 @@ func isSameTemplateWithDifferentDatesPair(recVal, liveVal string, opts Options) 
 		origNowLoc = now.Location()
 	}
 	allowCompact := !opts.RecordedAt.IsZero() && !isNonCalendarFieldName(opts.FieldName)
-	recMasked, recCount, recHours := maskEmbeddedDatesWithHours(recVal, opts.RecordedAt, true, allowCompact)
-	if recCount == 0 || isPureDateMask(recMasked) {
+	// For long (> 256 B) strings, verify that an embedded date actually covers
+	// the first differing byte lcp and narrow scanning to a 128-byte margin
+	// around [lcp, len-lcs) so identical multi-kilobyte prefixes/suffixes (e.g.
+	// LLM document prompts) and non-date-differing mails are handled in O(1).
+	recSub, liveSub := recVal, liveVal
+	windowed := false
+	if len(recVal) > 256 && len(liveVal) > 256 {
+		const dateContextMargin = 128
+		lcp := commonPrefixLen(recVal, liveVal)
+		if !hasEmbeddedDateCoveringOffset(recVal, lcp, opts.RecordedAt, allowCompact) ||
+			!hasEmbeddedDateCoveringOffset(liveVal, lcp, now, allowCompact) {
+			return false
+		}
+		lcs := commonSuffixLen(recVal[lcp:], liveVal[lcp:])
+		lo := 0
+		if lcp > dateContextMargin {
+			lo = lcp - dateContextMargin
+			for lo > 0 && isASCIIAlnumByte(recVal[lo-1]) {
+				lo--
+			}
+		}
+		tailKeep := 0
+		if lcs > dateContextMargin {
+			tailKeep = lcs - dateContextMargin
+			for tailKeep > 0 && isASCIIAlnumByte(recVal[len(recVal)-tailKeep]) {
+				tailKeep--
+			}
+		}
+		if lo > 0 || tailKeep > 0 {
+			recSub = recVal[lo : len(recVal)-tailKeep]
+			liveSub = liveVal[lo : len(liveVal)-tailKeep]
+			windowed = true
+		}
+	}
+	// First try delimited-dates-only masking (leaving time-of-day and compact
+	// numbers as literal text) so "2026-12-25 09:00" and constant numbers at
+	// the compact-month window edge match directly.
+	if recMasked, recCount := maskEmbeddedDates(recSub, time.Time{}, false, false); recCount > 0 && (windowed || !isPureDateMask(recMasked)) {
+		if liveMasked, liveCount := maskEmbeddedDates(liveSub, time.Time{}, false, false); liveCount == recCount && recMasked == liveMasked {
+			return true
+		}
+	}
+	recMasked, recCount, recHours := maskEmbeddedDatesWithHours(recSub, opts.RecordedAt, true, allowCompact)
+	if recCount == 0 || (!windowed && isPureDateMask(recMasked)) {
 		return false
 	}
-	liveMasked, liveCount, liveHours := maskEmbeddedDatesWithHours(liveVal, now, true, allowCompact)
+	liveMasked, liveCount, liveHours := maskEmbeddedDatesWithHours(liveSub, now, true, allowCompact)
 	if liveCount != recCount || recMasked != liveMasked {
 		return false
 	}
@@ -10185,21 +10587,66 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	// actually known.
 	hasWhitespace := strings.ContainsAny(recVal, " \t\r\n") && strings.ContainsAny(liveVal, " \t\r\n")
 	multiWord5 := hasWhitespace && hasAtLeastFreeTextWords(recVal, 5) && hasAtLeastFreeTextWords(liveVal, 5)
-	recPieceCount := countKeyPieces(recVal)
-	if recPieceCount >= 2 && recPieceCount == countKeyPieces(liveVal) {
+	{
 		rPos, lPos := 0, 0
 		prevRecPiece, prevLivePiece := "", ""
-		for i := 0; i < recPieceCount; i++ {
+		pieceIdx := 0
+		sameRun := 0
+		diffPieces := 0
+		verifiedEqualCount := false
+		foundPieceRefusal := false
+		for {
+			if sameRun >= 2 && opts.IsInboundPair == nil && rPos < len(recVal) && lPos < len(liveVal) && recVal[rPos] == liveVal[lPos] {
+				if eqLen := commonPrefixLen(recVal[rPos:], liveVal[lPos:]); eqLen > 32 {
+					skip := eqLen
+					if rPos+skip < len(recVal) || lPos+skip < len(liveVal) {
+						for skip > 0 && !keyPieceSepTable[recVal[rPos+skip-1]] {
+							skip--
+						}
+					}
+					if skip > 0 {
+						rPos += skip
+						lPos += skip
+						sameRun = 0
+						continue
+					}
+				}
+			}
 			rawRP, nextR, okR := nextKeyPiece(recVal, rPos)
 			rawLP, nextL, okL := nextKeyPiece(liveVal, lPos)
 			if !okR || !okL {
+				if !okR && !okL && pieceIdx >= 2 && foundPieceRefusal {
+					return true
+				}
 				break
 			}
 			rPos, lPos = nextR, nextL
+			pieceIdx++
+			if foundPieceRefusal {
+				if verifiedEqualCount || recVal[rPos:] == liveVal[lPos:] {
+					if pieceIdx >= 2 {
+						return true
+					}
+					if _, _, more := nextKeyPiece(recVal, rPos); more {
+						return true
+					}
+					break
+				}
+				continue
+			}
 			rp, lp := rawRP, rawLP
 			if rp == lp {
+				sameRun++
 				prevRecPiece, prevLivePiece = rawRP, rawLP
 				continue
+			}
+			sameRun = 0
+			diffPieces++
+			if diffPieces == 16 && !verifiedEqualCount {
+				if countKeyPieces(recVal[rPos:]) != countKeyPieces(liveVal[lPos:]) {
+					break
+				}
+				verifiedEqualCount = true
 			}
 			kvKey := ""
 			if rk, rv, ok1 := strings.Cut(rp, "="); ok1 && rk != "" && rv != "" {
@@ -10214,7 +10661,9 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 				knownL = !knownR && isKnownInMultiWordText(opts, lp, true)
 			} else {
 				knownR = len(rp) <= MaxJWTLen && isKnownRec(opts, rp)
-				knownL = !knownR && len(lp) <= MaxJWTLen && isKnownLive(opts, lp)
+				if !knownR || ((kvKey != "" || hasWhitespace) && len(rp) < 6) {
+					knownL = len(lp) <= MaxJWTLen && isKnownLive(opts, lp)
+				}
 			}
 			if !knownR && !knownL {
 				prevRecPiece, prevLivePiece = rawRP, rawLP
@@ -10233,10 +10682,11 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 						prevRecPiece, prevLivePiece = rawRP, rawLP
 						continue
 					}
-					return true
+					foundPieceRefusal = true
+					continue
 				}
 				keyName := opts.FieldName
-				if i > 0 && prevRecPiece == prevLivePiece {
+				if pieceIdx > 1 && prevRecPiece == prevLivePiece {
 					keyName = prevRecPiece
 				}
 				if !isDisallowedWeakInboundPairFieldName(keyName) &&
@@ -10247,7 +10697,8 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 					prevRecPiece, prevLivePiece = rawRP, rawLP
 					continue
 				}
-				return true
+				foundPieceRefusal = true
+				continue
 			}
 			// Do not refuse a short (< 6 bytes) known piece inside a whitespace-
 			// separated text or key=value pair simply because its value matches
@@ -10256,7 +10707,7 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 			// Content-Length: 47). Check length ONLY on the known side(s) so a
 			// >= 6-byte known value paired against a short unknown word ("bob"
 			// or "99") still refuses. Disallowed weak learned pairs already
-			// returned true above.
+			// flagged foundPieceRefusal above.
 			if (kvKey != "" || hasWhitespace) && (!knownR || len(rp) < 6) && (!knownL || len(lp) < 6) {
 				prevRecPiece, prevLivePiece = rawRP, rawLP
 				continue
@@ -10266,7 +10717,7 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 				prevRecPiece, prevLivePiece = rawRP, rawLP
 				continue
 			}
-			return true
+			foundPieceRefusal = true
 		}
 	}
 	// Compare like with like: extract token sets from BOTH sides with the exact
@@ -10274,27 +10725,51 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	// JSON, and JWT payloads identically on both sides). Preserve original-case
 	// token text for callKnownFn (base64 16B UUID probes are case-sensitive)
 	// while comparing set membership case-insensitively.
-	addTokWithDotStems := func(dst map[string]string, full, tok string) {
+	filterMultiWordAlpha := multiWord5 && opts.IsInboundPair == nil
+	addTokWithDotStems := func(dst *map[string]string, full, tok string) {
 		add := func(cand string) {
 			if cand == "" || cand == full {
 				return
 			}
+			if filterMultiWordAlpha {
+				trimmed := trimTextTokenPunct(cand)
+				if len(trimmed) < 6 || isLettersOnlyTextToken(trimmed) {
+					return
+				}
+			}
+			if *dst == nil {
+				*dst = make(map[string]string, 8)
+			}
 			key := strings.ToLower(cand)
-			if _, exists := dst[key]; !exists {
-				dst[key] = cand
+			if _, exists := (*dst)[key]; !exists {
+				(*dst)[key] = cand
 			}
 		}
 		add(tok)
-		visitNonNumericDotStems(tok, add)
+		if !filterMultiWordAlpha || !isLettersOnlyTextToken(tok) {
+			visitNonNumericDotStems(tok, add)
+		}
 	}
-	recToks := make(map[string]string, 16)
-	extractKnownTokens(recVal, false, func(tok string) {
-		addTokWithDotStems(recToks, recVal, tok)
-	})
-	liveToks := make(map[string]string, 16)
-	extractKnownTokens(liveVal, false, func(tok string) {
-		addTokWithDotStems(liveToks, liveVal, tok)
-	})
+	var recToks map[string]string
+	var liveToks map[string]string
+	if filterMultiWordAlpha {
+		extractKnownTokensForMultiWordText(recVal, func(tok string) {
+			addTokWithDotStems(&recToks, recVal, tok)
+		})
+		extractKnownTokensForMultiWordText(liveVal, func(tok string) {
+			addTokWithDotStems(&liveToks, liveVal, tok)
+		})
+	} else {
+		extractKnownTokens(recVal, false, func(tok string) {
+			addTokWithDotStems(&recToks, recVal, tok)
+		})
+		extractKnownTokens(liveVal, false, func(tok string) {
+			addTokWithDotStems(&liveToks, liveVal, tok)
+		})
+	}
+	if len(recToks) == 0 && len(liveToks) == 0 {
+		return false
+	}
 	var liveMaskedDelimSet map[string]struct{}
 	var liveMaskedSet map[string][][]string
 	hasMaskedMatchInLive := func(tok string) bool {

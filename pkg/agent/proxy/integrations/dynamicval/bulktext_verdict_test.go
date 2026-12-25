@@ -1427,3 +1427,497 @@ func BenchmarkOrderedFreeText1024WordsLorem(b *testing.B) {
 		MatchFieldValueVerdict("body", recText, liveText, opts)
 	}
 }
+
+func makeShippingMail420Words(customer, tracking, dateStr string) string {
+	sentences := []string{
+		"Thank you for choosing our regional parcel delivery service for your recent shipment.",
+		"Our fulfillment team has completed final quality inspection at the central distribution center.",
+		"The packaged items have been sealed with protective cushioning and barcode tracking labels.",
+		"Weather conditions along the northern highway corridor remain clear for scheduled transit.",
+		"Drivers scan every container at regional hubs to provide accurate arrival estimates.",
+		"If nobody is available at the reception desk, the courier will leave a delivery notice.",
+		"You may reschedule the drop-off window online up to two hours before local dispatch.",
+		"Please inspect the outer carton upon arrival and report any visible transit damage promptly.",
+		"Standard insurance coverage applies automatically to every verified domestic freight order.",
+		"Customer support representatives are available throughout the week to assist with inquiries.",
+		"Keep your reference details handy whenever contacting the local logistics dispatch desk.",
+		"Return shipping labels can be printed from your account portal within thirty calendar days.",
+	}
+	var b strings.Builder
+	b.Grow(3200)
+	fmt.Fprintf(&b, "Hello %s, your parcel tracking %s left the sorting depot on %s. ", customer, tracking, dateStr)
+	for rep := 0; rep < 2; rep++ {
+		for _, s := range sentences {
+			b.WriteString(s)
+			b.WriteByte(' ')
+		}
+	}
+	for i := 0; i < 6; i++ {
+		b.WriteString(sentences[i])
+		b.WriteByte(' ')
+	}
+	fmt.Fprintf(&b, "Final confirmation for tracking %s scheduled for %s.", tracking, dateStr)
+	return b.String()
+}
+
+func TestWholeTextKnownMultiWordFreeText(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+
+	rec1 := "Import finished for Anna, 12 rows written to the archive"
+	rec2 := "Import finished for Anna, 47 rows written to the archive"
+	rec3 := "Import finished for Anna, 12 rows written to the archive"
+	live31 := "Import finished for Anna, 31 rows written to the archive"
+
+	ks := NewKnownSet()
+	for _, s := range []string{rec1, rec2, rec3} {
+		ks.AddRequestScalar(s)
+		ks.AddRequestTokensFromText(s)
+	}
+	ks.Freeze()
+
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
+
+	// Exact-match callers short-circuit when rec == live; when judging live
+	// against a differing recording (even when live equals ANOTHER recorded
+	// text in IsKnownRecordedValue!), MatchFieldValueVerdict MUST return
+	// VerdictUnclear, never VerdictDifferent.
+	v12vs47, _, msg12vs47 := MatchFieldValueVerdict("message", rec2, rec1, opts)
+	require.Equal(t, VerdictUnclear, v12vs47, "live rec1 vs remaining rec2 must not refuse: %s", msg12vs47)
+
+	v47vs12, _, msg47vs12 := MatchFieldValueVerdict("message", rec1, rec2, opts)
+	require.Equal(t, VerdictUnclear, v47vs12, "live rec2 vs rec1 must not refuse: %s", msg47vs12)
+
+	v31vs12, _, msg31vs12 := MatchFieldValueVerdict("message", rec1, live31, opts)
+	require.Equal(t, VerdictUnclear, v31vs12, "live 31 vs rec1 must not refuse: %s", msg31vs12)
+
+	v31vs47, _, msg31vs47 := MatchFieldValueVerdict("message", rec2, live31, opts)
+	require.Equal(t, VerdictUnclear, v31vs47, "live 31 vs rec2 must not refuse: %s", msg31vs47)
+
+	// Pool check across recordings [12, 47, 12] and live calls [12, 47, 31, 12]:
+	// every live call matches either by equality or VerdictUnclear (0 refusals).
+	recordings := []string{rec1, rec2, rec3}
+	liveCalls := []string{rec1, rec2, live31, rec1}
+	for li, live := range liveCalls {
+		for ri, rec := range recordings {
+			if rec == live {
+				continue
+			}
+			v, _, msg := MatchFieldValueVerdict("message", rec, live, opts)
+			require.Equal(t, VerdictUnclear, v, "live[%d] vs rec[%d] must not refuse: %s", li, ri, msg)
+		}
+	}
+
+	// Even when the whole 5+-word string is in IsKnownValue (e.g. echoed from
+	// an earlier answer), whole-text known must not refuse; only pieces apply.
+	ksOutside := NewKnownSet()
+	ksOutside.AddInbound(rec1)
+	ksOutside.AddInbound(rec2)
+	ksOutside.Freeze()
+	outsideOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksOutside.FromOutside,
+		IsKnownRecordedValue: ksOutside.InRecordedSet,
+	}
+	vOut, _, msgOut := MatchFieldValueVerdict("message", rec2, rec1, outsideOpts)
+	require.Equal(t, VerdictUnclear, vOut, "whole 5+-word text in IsKnownValue must not refuse as a whole: %s", msgOut)
+
+	// Session log line variant.
+	sess101 := "User Anna logged in from desktop session 101"
+	sess405 := "User Anna logged in from desktop session 405"
+	ksSess := NewKnownSet()
+	ksSess.AddRequestScalar(sess101)
+	ksSess.AddRequestScalar(sess405)
+	ksSess.AddRequestTokensFromText(sess101)
+	ksSess.AddRequestTokensFromText(sess405)
+	ksSess.Freeze()
+	sessOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksSess.FromOutside,
+		IsKnownRecordedValue: ksSess.InRecordedSet,
+	}
+	vSessDiff, _, msgSessDiff := MatchFieldValueVerdict("line", sess101, sess405, sessOpts)
+	require.Equal(t, VerdictUnclear, vSessDiff, "session line with whole text in IsKnownRecordedValue must not refuse: %s", msgSessDiff)
+
+	// Control 1: pieces inside 5+-word text STILL refuse when a known >=6-byte
+	// digit-bearing ID differs.
+	ordRec := "Import finished for Anna, order 48213377 written to the archive"
+	ordLive := "Import finished for Anna, order 59930412 written to the archive"
+	ksOrd := NewKnownSet()
+	ksOrd.AddInbound("48213377")
+	ksOrd.AddRequestScalar(ordRec)
+	ksOrd.AddRequestScalar(ordLive)
+	ksOrd.Freeze()
+	ordOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksOrd.FromOutside,
+		IsKnownRecordedValue: ksOrd.InRecordedSet,
+	}
+	vOrd, _, msgOrd := MatchFieldValueVerdict("message", ordRec, ordLive, ordOpts)
+	require.Equal(t, VerdictDifferent, vOrd, "swapped known 8-digit order ID piece must still refuse: %s", msgOrd)
+
+	// Control 2: < 5-word text in IsKnownRecordedValue STILL refuses at Step 2.
+	short1 := "Session 101 for Anna"
+	short2 := "Session 405 for Anna"
+	ksShort := NewKnownSet()
+	ksShort.AddRequestScalar(short1)
+	ksShort.AddRequestScalar(short2)
+	ksShort.Freeze()
+	shortOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksShort.FromOutside,
+		IsKnownRecordedValue: ksShort.InRecordedSet,
+	}
+	vShort, _, msgShort := MatchFieldValueVerdict("line", short1, short2, shortOpts)
+	require.Equal(t, VerdictDifferent, vShort, "<5-word text in IsKnownRecordedValue must still refuse: %s", msgShort)
+}
+
+func TestDateTemplateOver2KBAndJSClocksAnd12DigitOrderID(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	noKnownOpts := Options{RecordedAt: recAt, Now: now}
+
+	t.Run("over_2kb_prompt_same_template_different_dates", func(t *testing.T) {
+		doc := makeProseBody([]string{
+			"Quarterly fulfillment metrics across northern warehouses improved steadily over recent cycles.",
+			"Automated parcel sorting lines reduced average conveyor dwell time during peak volume hours.",
+			"Regional dispatch teams coordinated overnight freight transfers between coastal depots.",
+		}, 12)
+		require.Greater(t, len(doc), 3000)
+
+		recPrompt := "Today is 2026-12-24 10:00:00. Summarize: " + doc
+		livePrompt := "Today is 2026-12-25 11:00:00. Summarize: " + doc
+		v, _, reason := MatchFieldValueVerdict("prompt", recPrompt, livePrompt, noKnownOpts)
+		require.Equal(t, VerdictUnclear, v)
+		require.Equal(t, ReasonSameTemplateDifferentEmbeddedDates, reason, ">2KB prompt differing only in date must return date-template reason")
+
+		// Control: 1 non-date word differs ("blender" vs "toaster") -> unrecognized changing value.
+		vDiffWord, _, reasonDiffWord := MatchFieldValueVerdict(
+			"prompt",
+			recPrompt+" Highlight the blender.",
+			livePrompt+" Highlight the toaster.",
+			noKnownOpts,
+		)
+		require.Equal(t, VerdictUnclear, vDiffWord)
+		require.Equal(t, "unrecognized changing value", reasonDiffWord)
+	})
+
+	t.Run("js_clock_formats_in_templates", func(t *testing.T) {
+		jsDateShapes := []struct {
+			name string
+			rec  string
+			live string
+		}{
+			{"locale_mdy_ampm", "12/24/2026, 9:15:00 AM", "12/25/2026, 10:32:11 AM"},
+			{"locale_dmy_ampm_lower", "24/12/2026, 11:59:59 am", "25/12/2026, 2:05:09 pm"},
+			{"js_tostring_gmt_offset", "Thu Dec 24 2026 09:15:00 GMT+0530", "Fri Dec 25 2026 10:32:11 GMT+0000"},
+			{"js_tostring_full_utc", "Thu Dec 24 2026 09:15:00 GMT+0000 (Coordinated Universal Time)", "Fri Dec 25 2026 10:32:11 GMT+0000 (Coordinated Universal Time)"},
+			{"js_tostring_short_utc", "Thu Dec 24 2026 09:15:00 UTC", "Fri Dec 25 2026 10:32:11 UTC"},
+		}
+		for _, ds := range jsDateShapes {
+			rec := "Today is " + ds.rec + ". Write a short product description for the toaster"
+			live := "Today is " + ds.live + ". Write a short product description for the toaster"
+			v, _, reason := MatchFieldValueVerdict("prompt", rec, live, noKnownOpts)
+			require.Equal(t, VerdictUnclear, v, "%s", ds.name)
+			require.Equal(t, ReasonSameTemplateDifferentEmbeddedDates, reason, "%s must return date-template reason", ds.name)
+		}
+
+		// Controls: invalid dates, non-date "May I help", parenthesized non-TZ
+		// words, and 1-word non-date diff must NEVER return date-template reason.
+		_, _, rInvalid := MatchFieldValueVerdict(
+			"prompt",
+			"Today is May 50, 2026. Write a short product description for the toaster",
+			"Today is May 51, 2026. Write a short product description for the toaster",
+			noKnownOpts,
+		)
+		require.NotEqual(t, ReasonSameTemplateDifferentEmbeddedDates, rInvalid, "invalid calendar date May 50 must not match")
+
+		_, _, rMayHelp := MatchFieldValueVerdict(
+			"prompt",
+			"May I help you choose a new blender today",
+			"May I help you choose a new toaster today",
+			noKnownOpts,
+		)
+		require.NotEqual(t, ReasonSameTemplateDifferentEmbeddedDates, rMayHelp, "non-date May I help must not match")
+
+		vOneWord, _, rOneWord := MatchFieldValueVerdict(
+			"prompt",
+			"Today is 12/24/2026, 9:15:00 AM. Write a short product description for the blender",
+			"Today is 12/25/2026, 10:32:11 AM. Write a short product description for the toaster",
+			noKnownOpts,
+		)
+		require.Equal(t, VerdictUnclear, vOneWord)
+		require.Equal(t, "unrecognized changing value", rOneWord)
+
+		vParenWord, _, rParenWord := MatchFieldValueVerdict(
+			"prompt",
+			"Today is Thu Dec 24 2026 09:15:00 GMT+0000 (blender) write summary now",
+			"Today is Fri Dec 25 2026 10:32:11 GMT+0000 (toaster) write summary now",
+			noKnownOpts,
+		)
+		require.Equal(t, VerdictUnclear, vParenWord)
+		require.Equal(t, "unrecognized changing value", rParenWord)
+	})
+
+	t.Run("compact_12digit_order_number_stays_known", func(t *testing.T) {
+		// 12-digit date+counter order numbers (e.g. "202612240017") must NOT be
+		// treated as dates in isDateTokenForTextKnown; swapping them refuses.
+		ksOutside := NewKnownSet()
+		ksOutside.AddInbound("202612240017")
+		ksOutside.Freeze()
+		optsOut := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ksOutside.FromOutside,
+			IsKnownRecordedValue: ksOutside.InRecordedSet,
+		}
+		vOut, _, msgOut := MatchFieldValueVerdict(
+			"note",
+			"Order 202612240017 confirmed for delivery to Anna today.",
+			"Order 202612240018 confirmed for delivery to Anna today.",
+			optsOut,
+		)
+		require.Equal(t, VerdictDifferent, vOut, "12-digit order number in IsKnownValue must refuse: %s", msgOut)
+
+		ksRec := NewKnownSet()
+		ksRec.AddRequestScalar("202612240017")
+		ksRec.AddRequestScalar("202612240018")
+		ksRec.Freeze()
+		optsRec := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ksRec.FromOutside,
+			IsKnownRecordedValue: ksRec.InRecordedSet,
+		}
+		vRec, _, msgRec := MatchFieldValueVerdict(
+			"note",
+			"Order 202612240017 confirmed for delivery to Anna today.",
+			"Order 202612240018 confirmed for delivery to Anna today.",
+			optsRec,
+		)
+		require.Equal(t, VerdictDifferent, vRec, "12-digit order number in IsKnownRecordedValue must refuse: %s", msgRec)
+	})
+
+	t.Run("over_1024_filtered_common_words_fallthrough", func(t *testing.T) {
+		// Distinct first & last words plus a 1-word shift prevent equal
+		// prefix/suffix trimming and positional shortcutting so >1,024 filtered
+		// common words remain in the middle and genuinely hit the >1,024
+		// fall-through to Step (4), where the swapped known order ID refuses.
+		mid := makeLoremText(424242, 1080)
+		rec := "startrec " + mid + " ORD-482130 endrec"
+		live := "startlive shifted " + mid + " ORD-999999 endlive"
+
+		ks := NewKnownSet()
+		ks.AddInbound("ORD-482130")
+		ks.Freeze()
+		opts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+		}
+		v, _, msg := MatchFieldValueVerdict("body", rec, live, opts)
+		require.Equal(t, VerdictDifferent, v, ">1024 filtered common words must fall through to Step 4 and refuse known ID: %s", msg)
+	})
+}
+
+func TestShortKnownRecDoesNotSuppressLongKnownLive(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+
+	t.Run("kv_short_known_rec_vs_long_known_live", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("1")
+		ks.AddInbound("482130")
+		ks.Freeze()
+		opts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+		}
+		v, _, msg := MatchFieldValueVerdict("query", "from=1&to=482130", "from=482130&to=482130", opts)
+		require.Equal(t, VerdictDifferent, v, "query short known rec vs long known live must refuse: %s", msg)
+	})
+
+	t.Run("whitespace_short_known_rec_vs_long_known_live", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("99")
+		ks.AddInbound("482130")
+		ks.Freeze()
+		opts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+		}
+		v, _, msg := MatchFieldValueVerdict("note", "Transfer 99 to 482130", "Transfer 482130 to 482130", opts)
+		require.Equal(t, VerdictDifferent, v, "note short known rec vs long known live must refuse: %s", msg)
+	})
+
+	t.Run("kv_short_known_rec_vs_recorded_email_live_swapped", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("1")
+		ks.AddRequestScalar("alice@acme.com")
+		ks.Freeze()
+		opts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+		}
+		v, _, msg := MatchFieldValueVerdict("query", "from=1&to=alice@acme.com", "from=alice@acme.com&to=1", opts)
+		require.Equal(t, VerdictDifferent, v, "query swapped short known vs recorded email must refuse: %s", msg)
+	})
+
+	t.Run("whitespace_short_known_rec_vs_recorded_email_live_swapped", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("bob")
+		ks.AddRequestScalar("alice@acme.com")
+		ks.Freeze()
+		opts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+		}
+		v, _, msg := MatchFieldValueVerdict("note", "Transfer bob to alice@acme.com", "Transfer alice@acme.com to bob", opts)
+		require.Equal(t, VerdictDifferent, v, "note swapped short known vs recorded email must refuse: %s", msg)
+	})
+}
+
+func BenchmarkShippingMail420WordsMatchFieldValueVerdict(b *testing.B) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	recMail := makeShippingMail420Words("Ada Lovelace", "482133", "2026-12-24")
+	liveMail := makeShippingMail420Words("Alan Turing", "599304", "2026-12-25")
+	ks := NewKnownSet()
+	ks.AddRequestScalar("482133")
+	ks.AddRequestScalar("599304")
+	ks.AddRequestTokensFromText(recMail)
+	ks.Freeze()
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		MatchFieldValueVerdict("mail", recMail, liveMail, opts)
+	}
+}
+
+func BenchmarkOrderedFreeText3KBPrompt(b *testing.B) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	doc := makeProseBody([]string{
+		"Quarterly fulfillment metrics across northern warehouses improved steadily over recent cycles.",
+		"Automated parcel sorting lines reduced average conveyor dwell time during peak volume hours.",
+		"Regional dispatch teams coordinated overnight freight transfers between coastal depots.",
+	}, 12)
+	recPrompt := "Today is 2026-12-24 10:00:00. Summarize: " + doc
+	livePrompt := "Today is 2026-12-25 11:00:00. Summarize: " + doc
+	opts := Options{RecordedAt: recAt, Now: now}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		MatchFieldValueVerdict("prompt", recPrompt, livePrompt, opts)
+	}
+}
+
+func BenchmarkOrderedFreeTextOver1024CommonWords(b *testing.B) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	mid := makeLoremText(424242, 1080)
+	rec := "startrec " + mid + " ORD-482130 endrec"
+	live := "startlive shifted " + mid + " ORD-999999 endlive"
+	ks := NewKnownSet()
+	ks.AddInbound("ORD-482130")
+	ks.Freeze()
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		MatchFieldValueVerdict("body", rec, live, opts)
+	}
+}
+
+func TestOrderedCommonWordCount(t *testing.T) {
+	// Equal multi-word text returns (words, words, true).
+	p1 := "Today is 2026-12-24 10:00:00. Write a short product description for the toaster"
+	cEq, mEq, okEq := OrderedCommonWordCount(p1, p1)
+	require.True(t, okEq)
+	require.Equal(t, 12, cEq)
+	require.Equal(t, 12, mEq)
+
+	// Same template differing only in embedded date/time vs 1-word diff
+	// ("blender" vs "toaster") vs distinct prompt P2.
+	live := "Today is 2026-12-25 11:00:00. Write a short product description for the toaster"
+	pBlender := "Today is 2026-12-24 10:00:00. Write a short product description for the blender"
+	pDistinct := "Today is 2026-12-24 10:00:00. Summarize quarterly shipping revenue across northern depots"
+
+	cOwn, mOwn, okOwn := OrderedCommonWordCount(p1, live)
+	cBlender, mBlender, okBlender := OrderedCommonWordCount(pBlender, live)
+	cDistinct, mDistinct, okDistinct := OrderedCommonWordCount(pDistinct, live)
+	require.True(t, okOwn)
+	require.True(t, okBlender)
+	require.True(t, okDistinct)
+	require.Equal(t, 12, mOwn)
+	require.Equal(t, 12, mBlender)
+	require.Equal(t, 12, mDistinct)
+	require.Equal(t, 10, cOwn)
+	require.Equal(t, 9, cBlender)
+	require.Equal(t, 2, cDistinct)
+	require.Greater(t, cOwn, cBlender)
+	require.Greater(t, cBlender, cDistinct)
+
+	// 3 KB prompt differing only in clock vs 1-word diff at end.
+	doc := makeProseBody([]string{
+		"Quarterly fulfillment metrics across northern warehouses improved steadily over recent cycles.",
+		"Automated parcel sorting lines reduced average conveyor dwell time during peak volume hours.",
+		"Regional dispatch teams coordinated overnight freight transfers between coastal depots.",
+	}, 12)
+	require.Greater(t, len(doc), 3000)
+	rec3K := "Today is 2026-12-24 10:00:00. Summarize: " + doc + " Focus on toaster."
+	live3K := "Today is 2026-12-25 11:00:00. Summarize: " + doc + " Focus on toaster."
+	wrong3K := "Today is 2026-12-24 10:00:00. Summarize: " + doc + " Focus on blender."
+	c3KOwn, m3KOwn, ok3KOwn := OrderedCommonWordCount(rec3K, live3K)
+	c3KWrong, m3KWrong, ok3KWrong := OrderedCommonWordCount(wrong3K, live3K)
+	require.True(t, ok3KOwn)
+	require.True(t, ok3KWrong)
+	require.Equal(t, m3KOwn, m3KWrong)
+	require.Equal(t, c3KWrong+1, c3KOwn)
+
+	// > 1,024 filtered common words remaining after trimming prefix/suffix -> ok=false.
+	mid := makeLoremText(424242, 1080)
+	overA := "startrec " + mid + " endrec"
+	overB := "startlive " + mid + " endlive"
+	cOver, mOver, okOver := OrderedCommonWordCount(overA, overB)
+	require.False(t, okOver)
+	require.Zero(t, cOver)
+	require.Zero(t, mOver)
+
+	// Non-multi-word texts (<5 words, JSON, HTML, key=value) -> ok=false.
+	for _, pair := range [][2]string{
+		{"short four word text", "other four word text"},
+		{`{"a":"one two three four five"}`, `{"a":"six seven eight nine ten"}`},
+		{"<p>one two three four five</p>", "<p>six seven eight nine ten</p>"},
+		{"a=1 b=2 c=3 d=4 e=5", "a=6 b=7 c=8 d=9 e=0"},
+	} {
+		_, _, ok := OrderedCommonWordCount(pair[0], pair[1])
+		require.False(t, ok, "non-free-text %q vs %q must return ok=false", pair[0], pair[1])
+	}
+}
