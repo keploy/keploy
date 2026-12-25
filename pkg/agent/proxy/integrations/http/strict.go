@@ -385,11 +385,30 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 		liveKey, hasLiveKey := liveCallRepeatKey(input, live)
 		if prevEntry, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
-			// When the same live call arrives again, first look for the next
-			// unused own recording whose recorded request equals the recording
-			// that answered it last time (in recorded order). Only if none is
-			// left is the call a repeat.
 			own := ownedBy(ctx)
+			// For a repeated dynamic write, prefer an unused own recording in
+			// planned/recorded order (e.g. a second call recorded in the next
+			// second) ahead of jumping to a later concurrent neighbour whose
+			// stale recorded timestamp happened to equal prevEntry.rec.
+			if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
+				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true, prevEntry.rec, nil)
+				if dynErr != nil {
+					return nil, nil, false, dynErr
+				}
+				if dynRetry {
+					return nil, nil, true, nil
+				}
+				if dynAnswered != nil {
+					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
+				}
+				if dynServed != nil {
+					return dynServed, nil, false, nil
+				}
+			}
+			// When the same live call arrives again, look for the next unused
+			// own recording whose recorded request equals the recording that
+			// answered it last time (in recorded order). Only if none is left
+			// is the call a repeat.
 			nextUnused := selectNextUnusedLiveRepeatMock(prevEntry.rec, pool, own, mockDb)
 			if nextUnused != nil {
 				claimCtx := ctx
@@ -2038,8 +2057,72 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 	if r != nil {
 		r.Differs = differs
 		r.FieldReasons = reasonsOf(diag.differs)
+		if hint := strictQueryMarkHint(r, phase, request, closest, diffs); hint != "" && !strings.Contains(r.NextSteps, "url.query.") {
+			r.NextSteps = strings.TrimSpace(r.NextSteps + " " + hint)
+		}
 	}
 	return r
+}
+
+const maxQueryHintPaths = 5
+
+func isSensitiveQueryHintParam(param string) bool {
+	lp := strings.ToLower(strings.TrimSpace(param))
+	if lp == "" {
+		return true
+	}
+	if strings.HasPrefix(lp, "x-amz-") || strings.HasPrefix(lp, "x-goog-") {
+		return true
+	}
+	switch lp {
+	case "sig", "signature", "skoid", "sktid", "token", "access_token", "refresh_token",
+		"id_token", "auth", "authorization", "api_key", "apikey", "secret", "client_secret",
+		"password", "passwd", "pwd", "key", "session", "session_id", "sessionid", "jwt":
+		return true
+	}
+	return strings.Contains(lp, "secret") || strings.Contains(lp, "password") || strings.Contains(lp, "passwd") || strings.Contains(lp, "api_key") || strings.Contains(lp, "apikey")
+}
+
+func strictQueryMarkHint(r *models.MockMismatchReport, phase string, request *http.Request, closest *models.Mock, diffs []models.MockFieldDiff) string {
+	if r == nil || r.DestinationScope == models.DestinationScopeNotInComparedSet || phase == models.MatchPhaseSchema || len(diffs) == 0 {
+		return ""
+	}
+	var liveQ, recQ url.Values
+	if request != nil && request.URL != nil {
+		liveQ = request.URL.Query()
+	}
+	if closest != nil && closest.Spec.HTTPReq != nil {
+		if _, rq := recordedStrictURL(closest); rq != nil {
+			recQ = rq
+		}
+	}
+	var qPaths []string
+	seen := make(map[string]struct{}, len(diffs))
+	for _, d := range diffs {
+		if d.Kind != models.DiffKindValueChanged || !strings.HasPrefix(d.Path, "query.") {
+			return ""
+		}
+		param := strings.TrimPrefix(d.Path, "query.")
+		if isSensitiveQueryHintParam(param) {
+			return ""
+		}
+		if len(liveQ[param]) > 1 || len(recQ[param]) > 1 {
+			return ""
+		}
+		markPath := "url." + d.Path
+		if _, dup := seen[markPath]; !dup {
+			seen[markPath] = struct{}{}
+			qPaths = append(qPaths, markPath)
+		}
+	}
+	if len(qPaths) == 0 {
+		return ""
+	}
+	sort.Strings(qPaths)
+	if len(qPaths) > maxQueryHintPaths {
+		qPaths = append(qPaths[:maxQueryHintPaths], "...")
+	}
+	return "To mark dynamic query fields as noise on this recording, add them under noise.req in mocks.yaml (e.g. noise: {req: [" + strings.Join(qPaths, ", ") + "]}) or re-run with --mock-noise-detection if the value varies on every run."
 }
 
 // patternMisses are, of fields, those keploy.yml's noise guards with

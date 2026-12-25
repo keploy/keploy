@@ -323,11 +323,12 @@ func TestStrictHTTP_DelimitedEmbeddedDateKeys(t *testing.T) {
 		}
 	}
 
-	t.Run("changed_prefix_user7_vs_user8_refused", func(t *testing.T) {
-		m0 := makeDynHTTPMock("u7", http.MethodGet, "kv.local", "/kv/visits:user-7:2026-12-24", "", "", `{"slot":"u7"}`, recAt)
-		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{m0}, replayNow, "")
-		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:user-8:2026-12-25", "", "", nil); st != http.StatusBadGateway {
-			t.Fatalf("user-7 vs user-8: status=%d body=%q, want 502 refused", st, b)
+	t.Run("matching_prefix_user7_beats_user8", func(t *testing.T) {
+		m8 := makeDynHTTPMock("u8", http.MethodGet, "kv.local", "/kv/visits:user-8:2026-12-24", "", "", `{"slot":"u8"}`, recAt)
+		m7 := makeDynHTTPMock("u7", http.MethodGet, "kv.local", "/kv/visits:user-7:2026-12-24", "", "", `{"slot":"u7"}`, recAt.Add(time.Millisecond))
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{m8, m7}, replayNow, "")
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:user-7:2026-12-25", "", "", nil); st != http.StatusOK || b != `{"slot":"u7"}` {
+			t.Fatalf("user-7 vs user-8: status=%d body=%q, want 200 u7", st, b)
 		}
 	})
 }

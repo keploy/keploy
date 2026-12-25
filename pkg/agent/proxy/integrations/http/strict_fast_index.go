@@ -2199,6 +2199,12 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !isRead && cand.unclearInPath && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 			continue
 		}
+		if cand.unclearInQuery && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+			continue
+		}
+		if cand.queryCursorDiff {
+			return nil, false, nil
+		}
 		if cand.writePathDigitsDiff {
 			if !isOwn || (servedTracker != nil && servedTracker.wasServedInReplay(m.Name)) {
 				continue

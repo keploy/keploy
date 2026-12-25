@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -68,6 +69,10 @@ type dynamicMatchCandidate struct {
 	allUnclearMeasured      bool
 	unclearInURL            bool
 	unclearInPath           bool
+	unclearInQuery          bool
+	queryCursorDiff         bool
+	queryCursorParam        string
+	queryCursorLiveVal      string
 	writePathDigitsDiff     bool
 	pathLongIDExempt        bool
 	allTimeDiffs            bool
@@ -622,6 +627,9 @@ func selectNextUnusedLiveRepeatMock(prevRec *models.Mock, pool []*models.Mock, o
 		}
 		if prevOwned {
 			if own != nil && !own(m) {
+				continue
+			}
+			if !prevRec.TestModeInfo.Concurrent && m.TestModeInfo.Concurrent {
 				continue
 			}
 		} else {
@@ -1842,7 +1850,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	spent := spentReaderOf(mockDb)
 	now := baseOpts.Now
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = time.Now()
 	}
 	var knownFromInbound func(string) bool
 	if inboundIdx != nil || baseOpts.IsKnownDate != nil {
@@ -2183,6 +2191,24 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				if !isReadReq && cand.unclearInPath && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 					return false, nil
 				}
+				if cand.unclearInQuery && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+					return false, nil
+				}
+				if cand.queryCursorDiff {
+					if !isOwn || !cursorUnserved || (servedTracker != nil && servedTracker.wasServedInReplay(m.Name)) {
+						return false, nil
+					}
+					if hasQueryParamValueInRecordedSet(ctx, mockDb, pool, input.method, livePath, cand.queryCursorParam, cand.queryCursorLiveVal) {
+						return false, nil
+					}
+					exactCheckN := n
+					if !n.noiseStrict {
+						exactCheckN = unmaskedStrictNoise(n)
+					}
+					if h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactCheckN) {
+						return false, nil
+					}
+				}
 				if cand.writePathDigitsDiff {
 					if !isOwn || !cursorUnserved || (servedTracker != nil && servedTracker.wasServedInReplay(m.Name)) {
 						return false, nil
@@ -2207,7 +2233,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				// (b) maxEqual == 0 (no recording shares any non-constant leaf) and
 				//     every unclear leaf is a plain opaque token that cannot match
 				//     another recording as app-made or clock-moved.
-				if judgedSteps == 1 &&
+				if judgedSteps == 1 && !cand.queryCursorDiff &&
 					((baseOpts.IndexIncomplete && cand.allUnclearIndexIncomp && (!cand.hasClockMismatch || maxEqual == 0)) ||
 						(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque) ||
 						(!marks.isEmpty() && cand.diffCount == 1 && !cand.hasClockMismatch && cand.equalLeaves == maxEqual)) &&
@@ -2780,6 +2806,35 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		return cands
 	}
 
+	// Opaque cursor query parameter rule: serve with a notice ONLY when
+	// exactly one unused own recording fits; refuse when multiple fit.
+	if len(unclearCands) > 0 {
+		hasCursorCand := false
+		for _, c := range unclearCands {
+			if c.queryCursorDiff {
+				hasCursorCand = true
+				break
+			}
+		}
+		if hasCursorCand {
+			var nonCursor, cursorOnly []dynamicMatchCandidate
+			for _, c := range unclearCands {
+				if c.queryCursorDiff {
+					cursorOnly = append(cursorOnly, c)
+				} else {
+					nonCursor = append(nonCursor, c)
+				}
+			}
+			if len(nonCursor) > 0 {
+				unclearCands = nonCursor
+			} else if len(cursorOnly) == 1 {
+				unclearCands = cursorOnly
+			} else {
+				unclearCands = nil
+			}
+		}
+	}
+
 	var chosen []dynamicMatchCandidate
 	isUnclear := false
 	if !marks.isEmpty() {
@@ -2820,12 +2875,12 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			break
 		}
 	}
-	if isReadReq && !appMadeOwnOnly && (len(chosen) == 0 || allChosenClockMismatch) {
+	if !appMadeOwnOnly && (len(chosen) == 0 || allChosenClockMismatch) {
 		var recPool []*models.Mock
 		if bindingStore != nil && testStamp != 0 {
 			if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView {
 				for _, cm := range FilterHTTPMocks(consumed) {
-					if cm != nil && bindingStore.wasLookalikeClaim(testStamp, cm.Name) {
+					if cm != nil && (allChosenClockMismatch || bindingStore.wasLookalikeClaim(testStamp, cm.Name)) {
 						recPool = append(recPool, cm)
 					}
 				}
@@ -2833,10 +2888,13 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 		if servedTracker != nil {
 			for _, pm := range pool {
-				if pm != nil && servedTracker.wasServedByLookalike(pm.Name) {
-					if bindingStore == nil || testStamp == 0 || bindingStore.wasLookalikeClaim(testStamp, pm.Name) {
-						recPool = append(recPool, pm)
-					}
+				if pm == nil {
+					continue
+				}
+				if servedTracker.wasServedByLookalike(pm.Name) && (bindingStore == nil || testStamp == 0 || bindingStore.wasLookalikeClaim(testStamp, pm.Name)) {
+					recPool = append(recPool, pm)
+				} else if allChosenClockMismatch && servedTracker.wasServedInReplay(pm.Name) {
+					recPool = append(recPool, pm)
 				}
 			}
 		}
@@ -2893,6 +2951,11 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			}
 		}
 		if recoveredMock != nil {
+			if !isReadReq {
+				// For a write, never re-serve a consumed recording and never
+				// fall through to a wrong-clock-distance recording (refuse).
+				return nil, nil, false, nil
+			}
 			out := recoveredMock.ShallowCopy()
 			if len(recoveredCand.pairs) > 0 {
 				out, _ = applyDynamicEchoes(h.Logger, out, recoveredCand.pairs)
@@ -2959,18 +3022,18 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	if !n.noiseStrict {
 		exactN = unmaskedStrictNoise(n)
 	}
+	allMeasured := len(chosen) > 0
+	for _, c := range chosen {
+		if !c.allUnclearMeasured {
+			allMeasured = false
+			break
+		}
+	}
 	if isRead {
-		if !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN) {
+		if !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN) {
 			return nil, nil, false, nil
 		}
 	} else if isUnclear {
-		allMeasured := len(chosen) > 0
-		for _, c := range chosen {
-			if !c.allUnclearMeasured {
-				allMeasured = false
-				break
-			}
-		}
 		if !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN) {
 			return nil, nil, false, nil
 		}
@@ -3866,6 +3929,11 @@ type dynamicEvalState struct {
 	unclearNonMeasured      bool
 	unclearInURL            bool
 	unclearInPath           bool
+	unclearInQuery          bool
+	queryCursorDiff         bool
+	queryCursorParam        string
+	queryCursorLiveVal      string
+	pathMarkedByNoise       bool
 	writePathDigitsDiff     bool
 	pathLongIDExempt        bool
 	hasTimeDiff             bool
@@ -4053,6 +4121,147 @@ func isPathUUIDOrAppMintedPair(fieldPath, recVal, liveVal string, opts dynamicva
 	return false
 }
 
+func isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal string, opts dynamicval.Options) bool {
+	if (opts.IsKnownValue != nil && opts.IsKnownValue(liveVal)) ||
+		(opts.IsKnownRecordedValue != nil && opts.IsKnownRecordedValue(liveVal)) {
+		return false
+	}
+	if isUUID36(recVal) && isUUID36(liveVal) {
+		return true
+	}
+	if reSegLongHex.MatchString(recVal) && reSegLongHex.MatchString(liveVal) {
+		return true
+	}
+	if isHighEntropyOpaqueToken(recVal) && isHighEntropyOpaqueToken(liveVal) {
+		return true
+	}
+	if opts.IndexIncomplete {
+		completeOpts := opts
+		completeOpts.IndexIncomplete = false
+		vComplete, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, completeOpts)
+		if vComplete == dynamicval.VerdictAppMinted {
+			return true
+		}
+	}
+	return false
+}
+
+func isHighEntropyOpaqueToken(s string) bool {
+	if len(s) < 16 || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	if urlSegmentTypeClass(s) != "token" {
+		return false
+	}
+	if !strings.Contains(s, "-") {
+		return true
+	}
+	digits := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			digits++
+		}
+	}
+	return len(s) >= 24 && digits >= 4
+}
+
+func isCursorQueryParamName(qKey string) bool {
+	switch strings.ToLower(strings.TrimSpace(qKey)) {
+	case "cursor", "page_token", "pagetoken", "next_token", "nexttoken",
+		"next_page_token", "page_cursor", "after", "before",
+		"continuation", "continuation_token", "starting_after", "ending_before":
+		return true
+	}
+	return false
+}
+
+func looksLikeOpaqueBase64Cursor(s string) bool {
+	if len(s) < 16 || len(s) > 4096 || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if raw, err := enc.DecodeString(s); err == nil && len(raw) >= 8 {
+			return true
+		}
+	}
+	return isHighEntropyOpaqueToken(s)
+}
+
+func isOpaqueCursorQueryPair(qKey, recVal, liveVal string, opts dynamicval.Options) bool {
+	if !isCursorQueryParamName(qKey) || recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	if (opts.IsKnownValue != nil && opts.IsKnownValue(liveVal)) ||
+		(opts.IsKnownRecordedValue != nil && opts.IsKnownRecordedValue(liveVal)) {
+		return false
+	}
+	return looksLikeOpaqueBase64Cursor(recVal) && looksLikeOpaqueBase64Cursor(liveVal)
+}
+
+func hasQueryParamValueInRecordedSet(ctx context.Context, mockDb integrations.MockMemDb, pool []*models.Mock, method, livePath, param, val string) bool {
+	if param == "" || val == "" {
+		return false
+	}
+	normLive := normalizeExactPath(livePath)
+	matchMock := func(m *models.Mock) bool {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || string(m.Spec.HTTPReq.Method) != method {
+			return false
+		}
+		rp, rq := recordedStrictURL(m)
+		if normalizeExactPath(rp) != normLive {
+			return false
+		}
+		for _, rv := range rq[param] {
+			if rv == val {
+				return true
+			}
+		}
+		return false
+	}
+	for _, m := range pool {
+		if matchMock(m) {
+			return true
+		}
+	}
+	if mockDb == nil {
+		return false
+	}
+	found := false
+	loadFailed := false
+	visit := func(_ string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			loadFailed = true
+			return false
+		}
+		m, err := load()
+		if err != nil {
+			loadFailed = true
+			return false
+		}
+		if matchMock(m) {
+			found = true
+			return false
+		}
+		return true
+	}
+	if whole, err := integrations.RangeAllRecordedSet(mockDb, visit); err != nil || loadFailed {
+		return true
+	} else if found {
+		return true
+	} else if whole {
+		return false
+	}
+	if _, err := integrations.RangeRecordedSet(mockDb, models.HTTP, visit); err != nil || loadFailed {
+		return true
+	}
+	return found
+}
+
 func (s *dynamicEvalState) noteUnclearKindMoved(field, reason string, kind dynamicval.Kind, movedClock bool) {
 	s.noteUnclearKindMovedPath(field, reason, kind, movedClock, false)
 }
@@ -4076,6 +4285,9 @@ func (s *dynamicEvalState) noteUnclearKindMovedPath(field, reason string, kind d
 		if reason != "field marked as noise" && reason != "PII-masked path segment differs" && !pathAppMinted && (field == "path" || strings.HasPrefix(field, "path.")) {
 			s.unclearInPath = true
 		}
+		if reason != "field marked as noise" && reason != "PII-masked query parameter differs" && reason != "opaque cursor parameter differs" && !pathAppMinted && strings.HasPrefix(field, "query.") {
+			s.unclearInQuery = true
+		}
 	}
 	if s.unclearField == "" {
 		if pathAppMinted && (field == "path" || strings.HasPrefix(field, "path.")) {
@@ -4093,16 +4305,12 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 	}
 	now := opts.Now
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = time.Now()
 	}
-	// Require a genuine clock shift between recording and replay so same-day
-	// distinct timestamps (e.g. 11:55 vs 11:50 replayed 5 seconds later) never
-	// bypass the known-value guard.
-	clockShift := now.Sub(opts.RecordedAt)
-	if clockShift < 0 {
-		clockShift = -clockShift
-	}
-	if clockShift < time.Minute {
+	// Require a genuine clock or zone shift between recording and replay so
+	// same-zone distinct timestamps replayed seconds later never bypass the
+	// known-value guard.
+	if !clockOrZoneMoved(opts.RecordedAt, now) {
 		return false, false
 	}
 	clockOpts := opts
@@ -4111,7 +4319,8 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 	}
 	// For non-midnight RFC3339/ISO/SQL instants, require the offset from each
 	// clock to match within 2 minutes, or a rounded bucket step (60/30/15/10/5/1m),
-	// or a period start/end timestamp (00:00:00 / 23:59:59).
+	// or a period start/end timestamp (00:00:00 / 23:59:59), or the shared
+	// cross-zone clock-distance helper (UTC<->local naive date+time).
 	const maxNearClockDateDist = 31 * 24 * time.Hour
 	nearClockPair := func(rv, lv string) bool {
 		return isNearClockDateOrInstant(rv, opts.RecordedAt, now, maxNearClockDateDist) &&
@@ -4133,11 +4342,17 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 				if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
 					return true, true
 				}
+				if sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, now) {
+					return true, true
+				}
 				return false, false
 			}
 			if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
 				_, exactPeriod := isSamePeriodStartDateHTTPInZones(recVal, liveVal, opts.RecordedAt, now)
 				return true, exactPeriod
+			}
+			if sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, now) {
+				return true, true
 			}
 			if nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
 				return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
@@ -4169,6 +4384,9 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 	}
 	if rPre, rISO, rSuf, ok1 := parseDelimitedEmbeddedDateKey(recVal); ok1 {
 		if lPre, lISO, lSuf, ok2 := parseDelimitedEmbeddedDateKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
+			if sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, now) {
+				return true, true
+			}
 			dayOK := nearClockPair(rISO, lISO) && dynamicval.SameClockDistance(rISO, lISO, clockOpts)
 			if dayOK && sameCalendarDayDistanceInExactZones(rISO, lISO, opts.RecordedAt, now) {
 				return true, true
@@ -4185,6 +4403,9 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 			}
 			return false, false
 		}
+	}
+	if sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, now) {
+		return true, true
 	}
 	dayOK := nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(recVal, liveVal, clockOpts)
 	if dayOK && sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now) {
@@ -4395,7 +4616,7 @@ func sameCalendarDayDistanceInExactZones(recVal, liveVal string, recAt, now time
 	}
 	rDay := dayNum(rd)
 	lDay := dayNum(ld)
-	zones := []*time.Location{time.UTC, now.Location(), recAt.Location()}
+	zones := []*time.Location{time.UTC, time.Local, now.Location(), recAt.Location()}
 	for _, loc := range zones {
 		if loc == nil {
 			continue
@@ -4523,6 +4744,8 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		// ONLY to validate embedded URLs (where a Different inside an embedded
 		// URL may refuse) and to harvest app-made echo pairs.
 		if !s.inNestedText &&
+			kind != dynamicval.KindMeasured &&
+			!isDateOrTimestampLikePair(recVal, liveVal) &&
 			strings.ContainsAny(recVal, " \t\r\n<>\"'") && strings.ContainsAny(liveVal, " \t\r\n<>\"'") {
 			if len(recVal) > maxDynamicTextBytes || len(liveVal) > maxDynamicTextBytes {
 				return s.markUnclear(fieldPath, "text value exceeds dynamic comparison size limit")
@@ -4551,12 +4774,22 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		if movedTime || isDateOrTimestampLikePair(recVal, liveVal) || liveValMayMatchAnotherAsAppMade(liveVal, opts) {
 			s.unclearMayBeAppMade = true
 		}
+		if s.marks.allowsDiff(fieldPath, recVal, liveVal) {
+			if isDateOrTimestampLikePair(recVal, liveVal) {
+				if same, _ := sameClockDistanceStrict(fieldPath, recVal, liveVal, opts); !same {
+					s.hasClockMismatch = true
+				}
+			}
+			return s.noteMarkedNoiseExcuse(fieldPath)
+		}
 		pathAppMinted := !movedTime && (fieldPath == "path" || strings.HasPrefix(fieldPath, "path.")) &&
 			isPathUUIDOrAppMintedPair(fieldPath, recVal, liveVal, opts)
 		if pathAppMinted {
 			s.pathLongIDExempt = true
 		}
-		s.noteUnclearKindMovedPath(fieldPath, reason, kind, movedTime, pathAppMinted)
+		queryAllowed := strings.HasPrefix(fieldPath, "query.") &&
+			(movedTime || isDateOrTimestampLikePair(recVal, liveVal) || kind == dynamicval.KindMeasured || isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal, opts))
+		s.noteUnclearKindMovedPath(fieldPath, reason, kind, movedTime, pathAppMinted || queryAllowed)
 		if kind != dynamicval.KindMeasured &&
 			len(recVal) >= 12 &&
 			!dynamicval.IsCredentialFieldName(fieldPath) &&
@@ -4592,6 +4825,13 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 				}
 			}
 		}
+		// Shared cross-zone clock-distance check (UTC<->local day, hour, minute,
+		// and naive date+time) when the live token is not known from outside.
+		if !liveClockTokenKnownFromOutside(liveVal, opts) &&
+			sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, opts.Now) {
+			s.addTimeField(fieldPath, recVal, liveVal, true)
+			return true
+		}
 		// A live date or timestamp that moved with the clock (e.g. yesterday
 		// replayed one day later equals another recording's recorded today) can
 		// trip IsKnownRecordedValue even though it did not come from this test's
@@ -4618,6 +4858,11 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 				s.addDateOrTimeNonMovedField(fieldPath, recVal, liveVal)
 				return true
 			}
+		}
+		if s.allowUnclear && (fieldPath == "body" || strings.HasPrefix(fieldPath, "body.")) && authid.IsMasked(recVal) && liveVal != "" {
+			s.noteUnclear(fieldPath, "masked body value differs")
+			s.addField(fieldPath, recVal)
+			return true
 		}
 		if s.marks.allowsDiff(fieldPath, recVal, liveVal) {
 			if isDateOrTimestampLikePair(recVal, liveVal) {
@@ -4766,8 +5011,9 @@ func evalCandidateDynamicDiffsWithMarksResult(
 			recPath, _ := recordedStrictURL(m)
 			k := newStrictKnown(m, n, nil)
 			k.envCtx = ctx
+			st.pathMarkedByNoise = !pathHasEmptySegmentMismatch(recPath, livePath) && st.marks.allowsDiff("path", recPath, livePath)
 			if !st.evalPathSegmentsWithKnown(ctx, recPath, livePath, &k, opts, bindings) {
-				if !pathHasEmptySegmentMismatch(recPath, livePath) && st.marks.allowsDiff("path", recPath, livePath) {
+				if st.pathMarkedByNoise {
 					st.noteMarkedNoiseExcuse("path")
 					continue
 				}
@@ -4874,6 +5120,10 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		allUnclearMeasured:      st.anyUnclear && !st.unclearNonMeasured,
 		unclearInURL:            st.unclearInURL,
 		unclearInPath:           st.unclearInPath,
+		unclearInQuery:          st.unclearInQuery,
+		queryCursorDiff:         st.queryCursorDiff,
+		queryCursorParam:        st.queryCursorParam,
+		queryCursorLiveVal:      st.queryCursorLiveVal,
 		writePathDigitsDiff:     st.writePathDigitsDiff,
 		pathLongIDExempt:        st.pathLongIDExempt,
 		allTimeDiffs:            st.hasTimeDiff && !st.hasNonTimeDiff,
@@ -5237,6 +5487,16 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			continue
 		}
 		if !s.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
+			if len(queryDiffs) == 1 && s.allowUnclear && !hasSigParam && len(liveQuery[qKey]) == 1 && isOpaqueCursorQueryPair(qKey, f.diff.Expected, f.diff.Actual, opts) {
+				s.refusalReason = refuseNone
+				s.refusalPlace = ""
+				s.queryCursorDiff = true
+				s.queryCursorParam = qKey
+				s.queryCursorLiveVal = f.diff.Actual
+				s.noteUnclearKindMovedPath(f.diff.Path, "opaque cursor parameter differs", dynamicval.KindNone, false, false)
+				s.addField(f.diff.Path, f.diff.Expected)
+				continue
+			}
 			if len(queryDiffs) == 1 && s.piiMaskSlotsLeft > 0 && !hasSigParam && f.diff.Expected != "" && f.diff.Actual != "" && len(liveQuery[qKey]) == 1 {
 				s.piiMaskSlotsLeft--
 				s.refusalReason = refuseNone
@@ -5346,7 +5606,7 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 			inNestedText:    s.inNestedText,
 			nestedJSONDepth: s.nestedJSONDepth,
 		}
-		if !probe.evalValuePair(fieldPath, recRem[ri], liveRem[lj], opts, bindings) {
+		if !probe.evalValuePair(fieldPath, recRem[ri], liveRem[lj], opts, bindings) || probe.unclearInQuery {
 			return dynMatchOutcome{}
 		}
 		return dynMatchOutcome{
@@ -5682,22 +5942,25 @@ func (s *dynamicEvalState) evalHourlyFolderPair(fieldPath, recDate, liveDate str
 	}
 	now := opts.Now
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = time.Now()
 	}
 	truncHour := func(t time.Time) time.Time {
 		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, time.UTC)
 	}
 	exactZones := []*time.Location{time.UTC}
-	if loc := opts.RecordedAt.Location(); loc != nil && loc != time.UTC {
+	if time.Local != nil && time.Local != time.UTC {
+		exactZones = append(exactZones, time.Local)
+	}
+	if loc := opts.RecordedAt.Location(); loc != nil && loc != time.UTC && loc != time.Local {
 		exactZones = append(exactZones, loc)
 	}
-	if loc := now.Location(); loc != nil && loc != time.UTC && loc != opts.RecordedAt.Location() {
+	if loc := now.Location(); loc != nil && loc != time.UTC && loc != time.Local && loc != opts.RecordedAt.Location() {
 		exactZones = append(exactZones, loc)
 	}
 
 	// 1. Current hour ("this hour" = 0 whole hours before clock on both sides)
-	//    in one consistent time zone (exact zones first, then standard IANA
-	//    UTC offsets).
+	//    in exact zones, or exact cross-zone clock distance via the shared
+	//    dynamicval helper (UTC<->local, covering hour0/hour1/hour3 paths).
 	matched := false
 	exactTZ := false
 	for _, loc := range exactZones {
@@ -5707,6 +5970,12 @@ func (s *dynamicEvalState) evalHourlyFolderPair(fieldPath, recDate, liveDate str
 			matched = true
 			exactTZ = true
 			break
+		}
+	}
+	if !matched && (opts.IsKnownValue == nil || !opts.IsKnownValue(liveDate)) {
+		if sameClockDistanceAcrossZonesHTTP(recDate, opts.RecordedAt, liveDate, now) {
+			matched = true
+			exactTZ = true
 		}
 	}
 	if !matched {
@@ -5725,8 +5994,7 @@ func (s *dynamicEvalState) evalHourlyFolderPair(fieldPath, recDate, liveDate str
 
 	// 2. Non-zero same whole-hour step offset (e.g. previous completed hour
 	//    = -1 on both sides), only when not known from inbound/recorded set
-	//    and the clock hour actually moved. Checked in exact zones only (whole-
-	//    hour UTC offsets are invariant for integer hour differences).
+	//    and the clock hour actually moved.
 	if !matched {
 		isKnown := (opts.IsKnownValue != nil && (opts.IsKnownValue(recDate) || opts.IsKnownValue(liveDate))) ||
 			(opts.IsKnownRecordedValue != nil && opts.IsKnownRecordedValue(recDate))
@@ -5815,6 +6083,11 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 				}
 			}
 		}
+		if !liveClockTokenKnownFromOutside(liveSeg, opts) &&
+			sameClockDistanceAcrossZonesHTTP(recSeg, opts.RecordedAt, liveSeg, opts.Now) {
+			s.addTimeField(fieldPath, recSeg, liveSeg, true)
+			return true
+		}
 		if opts.IsKnownRecordedValue != nil &&
 			(opts.IsKnownValue == nil || !opts.IsKnownValue(liveSeg)) &&
 			isDateOrTimestampLikePair(recSeg, liveSeg) {
@@ -5823,7 +6096,7 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 				return true
 			}
 		}
-		if s.isWrite && s.allowUnclear && isAllASCIIDigits(recSeg) && isAllASCIIDigits(liveSeg) &&
+		if s.isWrite && s.allowUnclear && !s.pathMarkedByNoise && isAllASCIIDigits(recSeg) && isAllASCIIDigits(liveSeg) &&
 			(opts.IsKnownValue == nil || !opts.IsKnownValue(liveSeg)) &&
 			(opts.IsKnownRecordedValue == nil || !opts.IsKnownRecordedValue(liveSeg)) {
 			s.noteUnclearKindMovedPath(fieldPath, "write path number differed", dynamicval.KindNone, false, true)
@@ -6993,6 +7266,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		snapUnclearNonMeasured := s.unclearNonMeasured
 		snapUnclearInURL := s.unclearInURL
 		snapUnclearInPath := s.unclearInPath
+		snapUnclearInQuery := s.unclearInQuery
 		snapHasTimeDiff := s.hasTimeDiff
 		snapHasNonTimeDiff := s.hasNonTimeDiff
 		snapHasNonExactTZ := s.hasNonExactTZTimeDiff
@@ -7057,6 +7331,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		s.unclearNonMeasured = snapUnclearNonMeasured
 		s.unclearInURL = snapUnclearInURL
 		s.unclearInPath = snapUnclearInPath
+		s.unclearInQuery = snapUnclearInQuery
 		s.hasTimeDiff = snapHasTimeDiff
 		s.hasNonTimeDiff = snapHasNonTimeDiff
 		s.hasNonExactTZTimeDiff = snapHasNonExactTZ
