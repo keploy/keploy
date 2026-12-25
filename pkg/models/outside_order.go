@@ -401,13 +401,82 @@ func classifyMySQLOutside(mk *Mock) OutsideCallClass {
 		query = qp.Query
 	case mysql.QueryPacket:
 		query = qp.Query
+	case *mysql.StmtExecutePacket:
+		if qp == nil {
+			return OutsideCallUnknown
+		}
+		query = mk.Spec.MySQLRequests[0].StoredQuery()
+	case mysql.StmtExecutePacket:
+		query = mk.Spec.MySQLRequests[0].StoredQuery()
 	default:
-		// Prepared statement execution (COM_STMT_EXECUTE) or other binary
-		// packets without a parser registration stay unknown until the parser
-		// registers them via RegisterReadKind / RegisterWriteKind.
 		return OutsideCallUnknown
 	}
 	return classifySQLOutside(query)
+}
+
+func stripSQLQuotesForOutside(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	inSingle, inDouble, inBacktick := false, false, false
+	for i := 0; i < len(sql); {
+		ch := sql[i]
+		if inSingle {
+			if ch == '\\' && i+1 < len(sql) {
+				i += 2
+				continue
+			}
+			if ch == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				inSingle = false
+			}
+			i++
+			continue
+		}
+		if inDouble {
+			if ch == '\\' && i+1 < len(sql) {
+				i += 2
+				continue
+			}
+			if ch == '"' {
+				if i+1 < len(sql) && sql[i+1] == '"' {
+					i += 2
+					continue
+				}
+				inDouble = false
+			}
+			i++
+			continue
+		}
+		if inBacktick {
+			if ch == '`' {
+				if i+1 < len(sql) && sql[i+1] == '`' {
+					i += 2
+					continue
+				}
+				inBacktick = false
+			}
+			i++
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+			b.WriteByte(' ')
+		case '"':
+			inDouble = true
+			b.WriteByte(' ')
+		case '`':
+			inBacktick = true
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(ch)
+		}
+		i++
+	}
+	return b.String()
 }
 
 func classifySQLOutside(query string) OutsideCallClass {
@@ -431,7 +500,13 @@ func classifySQLOutside(query string) OutsideCallClass {
 	case "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP", "TRUNCATE", "MERGE", "LOAD", "RENAME", "COPY", "GRANT", "REVOKE":
 		return OutsideCallWrite
 	case "WITH":
-		padded := " " + strings.NewReplacer("(", " ", ")", " ").Replace(strings.ToUpper(clean)) + " "
+		unquoted := stripSQLQuotesForOutside(clean)
+		padded := " " + strings.NewReplacer("(", " ", ")", " ").Replace(strings.ToUpper(unquoted)) + " "
+		// Locking clauses (FOR UPDATE / FOR NO KEY UPDATE) are never writes:
+		// a CTE poll such as WITH pending AS (SELECT ... FOR UPDATE SKIP LOCKED)
+		// SELECT * FROM pending stays OutsideCallUnknown.
+		padded = strings.ReplaceAll(padded, " FOR UPDATE ", " ")
+		padded = strings.ReplaceAll(padded, " FOR NO KEY UPDATE ", " ")
 		for _, kw := range []string{" INSERT ", " UPDATE ", " DELETE ", " MERGE "} {
 			if strings.Contains(padded, kw) {
 				return OutsideCallWrite

@@ -4,15 +4,19 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -988,6 +992,20 @@ func TestMySQLFinalReview_CC2AndPoints31_32_37(t *testing.T) {
 		if err5 != nil || !ok5 || okInfo(r5) != "fc-2026-12-05" {
 			t.Fatalf("int8/int16/uint64 day 05 = (%q, %v, %v, miss=%s), want fc-2026-12-05", okInfo(r5), ok5, err5, miss5)
 		}
+		// Also verify the direct walk path (<32 mocks, no own-test index) so
+		// int8/int16/uint64 numeric normalization in paramValueEqualWithMask is
+		// directly exercised.
+		walkMocks := []*models.Mock{mocks[0], mocks[4]}
+		mmWalk := makeExactTestMySQLManager(t, "int8-walk", walkMocks, nil, walkMocks, winStart, winEnd, base.Add(time.Minute))
+		rw, okw, missw, errw := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeTiny), Value: int8(1)},
+			{Type: uint16(mysql.FieldTypeShort), Value: int16(42)},
+			{Type: uint16(mysql.FieldTypeLongLong), Unsigned: true, Value: uint64(9001)},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-05"},
+		}), mmWalk, dctx)
+		if errw != nil || !okw || okInfo(rw) != "fc-2026-12-05" {
+			t.Fatalf("walk int8/int16/uint64 day 05 = (%q, %v, %v, miss=%s), want fc-2026-12-05", okInfo(rw), okw, errw, missw)
+		}
 	})
 
 	// Point 37: SQL function/EXTRACT expressions hand over real unit hints
@@ -1803,6 +1821,2674 @@ func TestMySQLFinalReview_Walk_ReorderedWriteColsAndSignedLiterals(t *testing.T)
 		mmUNR := makeExactTestMySQLManager(t, "user-noise-regex", []*models.Mock{mUNR}, nil, []*models.Mock{mUNR}, winStart, winEnd, base.Add(time.Minute))
 		if _, okUNR, _, _ := replayer.MatchWithEngineAndUserNoiseForTest(ctx, zap.NewNop(), liveQueryReq("UPDATE users SET b = 'same', a = 'completely_other' WHERE id = 1"), mmUNR, dctx, nil, map[string][]string{"query.literals.0": {"^old_"}}); okUNR {
 			t.Fatal("regex-guarded user globalNoise.requestBody must NOT wildcard reordered write even over ReqBodyNoise")
+		}
+	})
+}
+
+// TestMySQL_ReorderedWhereAndMaskedSwap proves reordered WHERE
+// (reordered top-level WHERE AND conditions across prepared SELECT and text +
+// prepared UPDATE/DELETE, 2 and 4 conditions, plus negatives) and masked-swap
+// (masked text column swapping position with an int column in a reordered
+// prepared UPDATE), plus additional masked-swap cases.
+func TestMySQL_ReorderedWhereAndMaskedSwap(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	winStart := base.Add(-time.Second)
+	winEnd := base.Add(10 * time.Minute)
+	dctx := &wire.DecodeContext{Database: "shop"}
+
+	liveQueryReq := func(sqlText string) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Query: sqlText},
+		}}
+	}
+	liveExecReq := func(stmtID uint32, params []mysql.Parameter) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				StatementID:       stmtID,
+				NewParamsBindFlag: 1,
+				Parameters:        params,
+			},
+		}}
+	}
+	okInfo := func(resp *mysql.Response) string {
+		if resp == nil {
+			return ""
+		}
+		if okp, ok := resp.Message.(*mysql.OKPacket); ok && okp != nil {
+			return okp.Info
+		}
+		return resp.Payload
+	}
+
+	// 1. Prepared SELECT with 2 and 4 reordered WHERE AND conditions.
+	t.Run("prepared_select_reordered_where", func(t *testing.T) {
+		rec2 := "SELECT id, name FROM products WHERE category = ? AND brand = ?"
+		live2 := "SELECT id, name FROM products WHERE brand = ? AND category = ?"
+		m2 := mkTestMySQLExecMock(t, "sel-where-2", rec2, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+		}, "sel2-ok", base.Add(1*time.Second), nil)
+		m2.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 31
+		m2.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		m2.Spec.Metadata["database"] = "shop"
+		mm2 := makeExactTestMySQLManager(t, "sel-where-2-pos", []*models.Mock{m2}, nil, []*models.Mock{m2}, winStart, winEnd, base.Add(time.Minute))
+		dc2 := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{31: live2}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(31, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+		}), mm2, dc2); err != nil || !ok || okInfo(resp) != "sel2-ok" {
+			t.Fatalf("prepared SELECT 2-cond reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+
+		// Negatives: 1 value changed, 2 values swapped between columns, 1 condition missing.
+		for _, tc := range []struct {
+			name   string
+			liveQ  string
+			params []mysql.Parameter
+		}{
+			{"changed_val", live2, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "other"},
+				{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			}},
+			{"swapped_vals", live2, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "books"},
+				{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+			}},
+			{"missing_cond", "SELECT id, name FROM products WHERE brand = ?", []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+			}},
+		} {
+			mN := mkTestMySQLExecMock(t, "sel-where-2-"+tc.name, rec2, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "books"},
+				{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+			}, "sel2-ok", base.Add(1*time.Second), nil)
+			mN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 31
+			mN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+			mN.Spec.Metadata["database"] = "shop"
+			mmN := makeExactTestMySQLManager(t, "sel-where-2-"+tc.name, []*models.Mock{mN}, nil, []*models.Mock{mN}, winStart, winEnd, base.Add(time.Minute))
+			dcN := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{31: tc.liveQ}}
+			if _, okN, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(31, tc.params), mmN, dcN); okN {
+				t.Fatalf("prepared SELECT negative %s must be refused", tc.name)
+			}
+		}
+
+		// 4 conditions reordered.
+		rec4 := "SELECT id FROM products WHERE category = ? AND brand = ? AND region = ? AND active = ?"
+		live4 := "SELECT id FROM products WHERE active = ? AND region = ? AND category = ? AND brand = ?"
+		m4 := mkTestMySQLExecMock(t, "sel-where-4", rec4, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeString), Value: "eu"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(1)},
+		}, "sel4-ok", base.Add(2*time.Second), nil)
+		m4.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 32
+		m4.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		m4.Spec.Metadata["database"] = "shop"
+		mm4 := makeExactTestMySQLManager(t, "sel-where-4-pos", []*models.Mock{m4}, nil, []*models.Mock{m4}, winStart, winEnd, base.Add(time.Minute))
+		dc4 := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{32: live4}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(32, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(1)},
+			{Type: uint16(mysql.FieldTypeString), Value: "eu"},
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+		}), mm4, dc4); err != nil || !ok || okInfo(resp) != "sel4-ok" {
+			t.Fatalf("prepared SELECT 4-cond reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+
+		// OR order stays untouched / refused.
+		recOr := "SELECT id FROM products WHERE category = ? OR brand = ?"
+		liveOr := "SELECT id FROM products WHERE brand = ? OR category = ?"
+		mOr := mkTestMySQLExecMock(t, "sel-where-or", recOr, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+		}, "or-ok", base.Add(2*time.Second), nil)
+		mOr.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 33
+		mOr.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mOr.Spec.Metadata["database"] = "shop"
+		mmOr := makeExactTestMySQLManager(t, "sel-where-or", []*models.Mock{mOr}, nil, []*models.Mock{mOr}, winStart, winEnd, base.Add(time.Minute))
+		dcOr := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{33: liveOr}}
+		if _, okOr, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(33, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+		}), mmOr, dcOr); okOr {
+			t.Fatal("prepared SELECT with reordered OR conditions must stay refused")
+		}
+	})
+
+	// 2. UPDATE (single SET col without comma) + DELETE, both text & prepared, 2 and 4 conditions.
+	t.Run("update_and_delete_reordered_where_text_and_prepared", func(t *testing.T) {
+		// Text UPDATE (no comma in SET!) with 2 and 4 WHERE conditions.
+		mUp2 := mkTestMySQLQueryMock(t, "upd-w2", "UPDATE orders SET status = 'shipped' WHERE id = 7 AND tenant = 'acme'", "upd2-ok", base.Add(3*time.Second), map[string]string{"database": "shop"}, nil)
+		mmUp2 := makeExactTestMySQLManager(t, "upd-w2", []*models.Mock{mUp2}, nil, []*models.Mock{mUp2}, winStart, winEnd, base.Add(time.Minute))
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("UPDATE orders SET status = 'shipped' WHERE tenant = 'acme' AND id = 7"), mmUp2, dctx); err != nil || !ok || okInfo(resp) != "upd2-ok" {
+			t.Fatalf("text UPDATE 2-cond reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		mUp2N := mkTestMySQLQueryMock(t, "upd-w2-neg", "UPDATE orders SET status = 'shipped' WHERE id = 7 AND tenant = 'acme'", "upd2-ok", base.Add(3*time.Second), map[string]string{"database": "shop"}, nil)
+		mmUp2N := makeExactTestMySQLManager(t, "upd-w2-neg", []*models.Mock{mUp2N}, nil, []*models.Mock{mUp2N}, winStart, winEnd, base.Add(time.Minute))
+		if _, okN, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("UPDATE orders SET status = 'shipped' WHERE tenant = 'globex' AND id = 7"), mmUp2N, dctx); okN {
+			t.Fatal("text UPDATE reordered WHERE with changed value must be refused")
+		}
+
+		// Prepared UPDATE (no comma!) with 2 WHERE conditions.
+		recUpP := "UPDATE orders SET status = ? WHERE id = ? AND tenant = ?"
+		liveUpP := "UPDATE orders SET status = ? WHERE tenant = ? AND id = ?"
+		mUpP := mkTestMySQLExecMock(t, "upd-wp2", recUpP, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "shipped"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+		}, "updp-ok", base.Add(4*time.Second), nil)
+		mUpP.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 34
+		mUpP.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mUpP.Spec.Metadata["database"] = "shop"
+		mmUpP := makeExactTestMySQLManager(t, "upd-wp2", []*models.Mock{mUpP}, nil, []*models.Mock{mUpP}, winStart, winEnd, base.Add(time.Minute))
+		dcUpP := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{34: liveUpP}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(34, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "shipped"},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+		}), mmUpP, dcUpP); err != nil || !ok || okInfo(resp) != "updp-ok" {
+			t.Fatalf("prepared UPDATE 2-cond reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+
+		// Text DELETE with 4 reordered WHERE conditions + negatives (swapped + missing).
+		recDel4 := "DELETE FROM sessions WHERE user_id = 42 AND tenant = 'acme' AND channel = 'web' AND kind = 'temp'"
+		liveDel4 := "DELETE FROM sessions WHERE kind = 'temp' AND channel = 'web' AND user_id = 42 AND tenant = 'acme'"
+		mDel4 := mkTestMySQLQueryMock(t, "del-w4", recDel4, "del4-ok", base.Add(5*time.Second), map[string]string{"database": "shop"}, nil)
+		mmDel4 := makeExactTestMySQLManager(t, "del-w4", []*models.Mock{mDel4}, nil, []*models.Mock{mDel4}, winStart, winEnd, base.Add(time.Minute))
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveDel4), mmDel4, dctx); err != nil || !ok || okInfo(resp) != "del4-ok" {
+			t.Fatalf("text DELETE 4-cond reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		for _, badQ := range []string{
+			"DELETE FROM sessions WHERE kind = 'web' AND channel = 'temp' AND user_id = 42 AND tenant = 'acme'",
+			"DELETE FROM sessions WHERE kind = 'temp' AND channel = 'web' AND user_id = 42",
+		} {
+			mDN := mkTestMySQLQueryMock(t, "del-w4-neg", recDel4, "del4-ok", base.Add(5*time.Second), map[string]string{"database": "shop"}, nil)
+			mmDN := makeExactTestMySQLManager(t, "del-w4-neg", []*models.Mock{mDN}, nil, []*models.Mock{mDN}, winStart, winEnd, base.Add(time.Minute))
+			if _, okDN, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(badQ), mmDN, dctx); okDN {
+				t.Fatalf("text DELETE negative %q must be refused", badQ)
+			}
+		}
+
+		// Prepared DELETE with 2 reordered WHERE conditions.
+		recDelP := "DELETE FROM sessions WHERE user_id = ? AND tenant = ?"
+		liveDelP := "DELETE FROM sessions WHERE tenant = ? AND user_id = ?"
+		mDelP := mkTestMySQLExecMock(t, "del-wp2", recDelP, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(42)},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+		}, "delp-ok", base.Add(6*time.Second), nil)
+		mDelP.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 35
+		mDelP.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mDelP.Spec.Metadata["database"] = "shop"
+		mmDelP := makeExactTestMySQLManager(t, "del-wp2", []*models.Mock{mDelP}, nil, []*models.Mock{mDelP}, winStart, winEnd, base.Add(time.Minute))
+		dcDelP := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{35: liveDelP}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(35, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(42)},
+		}), mmDelP, dcDelP); err != nil || !ok || okInfo(resp) != "delp-ok" {
+			t.Fatalf("prepared DELETE 2-cond reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+	})
+
+	// 3. masked-swap: masked text column swapping position with int column
+	//    in a reordered prepared UPDATE (SET password=?, age=? vs SET age=?, password=?).
+	t.Run("reordered_prepared_masked_text_swapped_with_int", func(t *testing.T) {
+		recQ := "UPDATE users SET password = ?, age = ? WHERE id = ?"
+		liveQ := "UPDATE users SET age = ?, password = ? WHERE id = ?"
+		m := mkTestMySQLExecMock(t, "mask-swap-pos", recQ, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "[REDACTED]"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(31)},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(9)},
+		}, "mask-swap-ok", base.Add(7*time.Second), []string{`^\[REDACTED\]$`})
+		m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 36
+		m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		m.Spec.Metadata["database"] = "shop"
+		mm := makeExactTestMySQLManager(t, "mask-swap-pos", []*models.Mock{m}, nil, []*models.Mock{m}, winStart, winEnd, base.Add(time.Minute))
+		dc := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{36: liveQ}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(36, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(31)},
+			{Type: uint16(mysql.FieldTypeString), Value: "s3cr3t-live-pw"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(9)},
+		}), mm, dc); err != nil || !ok || okInfo(resp) != "mask-swap-ok" {
+			t.Fatalf("reordered prepared UPDATE with masked text swapped with int refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+
+		// Negative: changed age MUST stay refused even when password is masked.
+		mN := mkTestMySQLExecMock(t, "mask-swap-neg", recQ, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "[REDACTED]"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(31)},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(9)},
+		}, "mask-swap-ok", base.Add(7*time.Second), []string{`^\[REDACTED\]$`})
+		mN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 36
+		mN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mN.Spec.Metadata["database"] = "shop"
+		mmN := makeExactTestMySQLManager(t, "mask-swap-neg", []*models.Mock{mN}, nil, []*models.Mock{mN}, winStart, winEnd, base.Add(time.Minute))
+		if _, okN, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(36, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(99)},
+			{Type: uint16(mysql.FieldTypeString), Value: "s3cr3t-live-pw"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(9)},
+		}), mmN, dc); okN {
+			t.Fatal("reordered prepared UPDATE with masked text and changed int age must be refused")
+		}
+	})
+
+	// 4. additional masked-swap cases:
+	//    (1) user regex noise pattern matching BOTH recorded & live values serves reordered UPDATE;
+	//    (2) two-table JOIN UPDATE setting same bare col on both tables (o.updated_at, i.updated_at) serves when neither RHS reads it.
+	t.Run("user_regex_noise_both_match_and_two_table_same_col", func(t *testing.T) {
+		mRx := mkTestMySQLQueryMock(t, "user-rx-both", "UPDATE users SET a = '12', b = 'same' WHERE id = 1", "rx-ok", base.Add(8*time.Second), map[string]string{"database": "shop"}, nil)
+		mmRx := makeExactTestMySQLManager(t, "user-rx-both", []*models.Mock{mRx}, nil, []*models.Mock{mRx}, winStart, winEnd, base.Add(time.Minute))
+		if resp, ok, miss, err := replayer.MatchWithEngineAndUserNoiseForTest(ctx, zap.NewNop(), liveQueryReq("UPDATE users SET b = 'same', a = '15' WHERE id = 1"), mmRx, dctx, nil, map[string][]string{"query.literals.0": {"^[0-9]+$"}}); err != nil || !ok || okInfo(resp) != "rx-ok" {
+			t.Fatalf("user regex noise matching both rec & live refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+
+		mJoin := mkTestMySQLQueryMock(t, "join-same-col", "UPDATE orders o JOIN items i ON o.id = i.order_id SET o.updated_at = '2026-12-24', i.updated_at = '2026-12-24' WHERE o.id = 1", "join-ok", base.Add(8*time.Second), map[string]string{"database": "shop"}, nil)
+		mmJoin := makeExactTestMySQLManager(t, "join-same-col", []*models.Mock{mJoin}, nil, []*models.Mock{mJoin}, winStart, winEnd, base.Add(time.Minute))
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("UPDATE orders o JOIN items i ON o.id = i.order_id SET i.updated_at = '2026-12-24', o.updated_at = '2026-12-24' WHERE o.id = 1"), mmJoin, dctx); err != nil || !ok || okInfo(resp) != "join-ok" {
+			t.Fatalf("two-table JOIN UPDATE setting qualified same bare column refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+	})
+
+	// 5. compound reordered WHERE shapes and repeats:
+	//    Shape A: JSON_EXTRACT conditions with identical masked shape & two-word LIKE search;
+	//    Shape B: subquery paging COUNT(*) with reordered inner WHERE;
+	//    repeat/range/IN/LIMIT: repeat d1/d1/d2 (read 1,1,2; write 1,refused,2), range, IN list, LIMIT.
+	t.Run("reordered_where_json_extract_like_subquery_and_repeats", func(t *testing.T) {
+		// Shape A1: JSON_EXTRACT map filter reordered = served; changed value = refused.
+		recJE := "SELECT id FROM products WHERE JSON_EXTRACT(attributes, '$.color') = ? AND JSON_EXTRACT(attributes, '$.size') = ?"
+		liveJE := "SELECT id FROM products WHERE JSON_EXTRACT(attributes, '$.size') = ? AND JSON_EXTRACT(attributes, '$.color') = ?"
+		mJE := mkTestMySQLExecMock(t, "sel-je-pos", recJE, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "red"},
+			{Type: uint16(mysql.FieldTypeString), Value: "L"},
+		}, "je-ok", base.Add(9*time.Second), nil)
+		mJE.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 41
+		mJE.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mJE.Spec.Metadata["database"] = "shop"
+		mmJE := makeExactTestMySQLManager(t, "sel-je-pos", []*models.Mock{mJE}, nil, []*models.Mock{mJE}, winStart, winEnd, base.Add(time.Minute))
+		dcJE := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{41: liveJE}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(41, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "L"},
+			{Type: uint16(mysql.FieldTypeString), Value: "red"},
+		}), mmJE, dcJE); err != nil || !ok || okInfo(resp) != "je-ok" {
+			t.Fatalf("Shape A1 JSON_EXTRACT reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		mJEN := mkTestMySQLExecMock(t, "sel-je-neg", recJE, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "red"},
+			{Type: uint16(mysql.FieldTypeString), Value: "L"},
+		}, "je-ok", base.Add(9*time.Second), nil)
+		mJEN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 41
+		mJEN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mJEN.Spec.Metadata["database"] = "shop"
+		mmJEN := makeExactTestMySQLManager(t, "sel-je-neg", []*models.Mock{mJEN}, nil, []*models.Mock{mJEN}, winStart, winEnd, base.Add(time.Minute))
+		if _, okN, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(41, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "XL"},
+			{Type: uint16(mysql.FieldTypeString), Value: "red"},
+		}), mmJEN, dcJE); okN {
+			t.Fatal("Shape A1 JSON_EXTRACT reordered WHERE with changed value must be refused")
+		}
+
+		// Shape A2: two-word search (name LIKE ? AND name LIKE ?) next to map filter.
+		recLk := "SELECT id FROM products WHERE name LIKE ? AND name LIKE ? AND category = ?"
+		liveLk := "SELECT id FROM products WHERE category = ? AND name LIKE ? AND name LIKE ?"
+		mLk := mkTestMySQLExecMock(t, "sel-like-pos", recLk, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "%cotton%"},
+			{Type: uint16(mysql.FieldTypeString), Value: "%shirt%"},
+			{Type: uint16(mysql.FieldTypeString), Value: "apparel"},
+		}, "like-ok", base.Add(10*time.Second), nil)
+		mLk.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 42
+		mLk.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mLk.Spec.Metadata["database"] = "shop"
+		mmLk := makeExactTestMySQLManager(t, "sel-like-pos", []*models.Mock{mLk}, nil, []*models.Mock{mLk}, winStart, winEnd, base.Add(time.Minute))
+		dcLk := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{42: liveLk}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(42, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "apparel"},
+			{Type: uint16(mysql.FieldTypeString), Value: "%cotton%"},
+			{Type: uint16(mysql.FieldTypeString), Value: "%shirt%"},
+		}), mmLk, dcLk); err != nil || !ok || okInfo(resp) != "like-ok" {
+			t.Fatalf("Shape A2 two-word LIKE reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		mLkN := mkTestMySQLExecMock(t, "sel-like-neg", recLk, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "%cotton%"},
+			{Type: uint16(mysql.FieldTypeString), Value: "%shirt%"},
+			{Type: uint16(mysql.FieldTypeString), Value: "apparel"},
+		}, "like-ok", base.Add(10*time.Second), nil)
+		mLkN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 42
+		mLkN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mLkN.Spec.Metadata["database"] = "shop"
+		mmLkN := makeExactTestMySQLManager(t, "sel-like-neg", []*models.Mock{mLkN}, nil, []*models.Mock{mLkN}, winStart, winEnd, base.Add(time.Minute))
+		if _, okN, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(42, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "shoes"},
+			{Type: uint16(mysql.FieldTypeString), Value: "%cotton%"},
+			{Type: uint16(mysql.FieldTypeString), Value: "%shirt%"},
+		}), mmLkN, dcLk); okN {
+			t.Fatal("Shape A2 two-word LIKE reordered WHERE with changed category must be refused")
+		}
+		mLkWordN := mkTestMySQLExecMock(t, "sel-like-word-neg", recLk, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "cotton"},
+			{Type: uint16(mysql.FieldTypeString), Value: "shirt"},
+			{Type: uint16(mysql.FieldTypeString), Value: "apparel"},
+		}, "like-ok", base.Add(10*time.Second), nil)
+		mLkWordN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 42
+		mLkWordN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mLkWordN.Spec.Metadata["database"] = "shop"
+		mmLkWordN := makeExactTestMySQLManager(t, "sel-like-word-neg", []*models.Mock{mLkWordN}, nil, []*models.Mock{mLkWordN}, winStart, winEnd, base.Add(time.Minute))
+		if _, okN, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(42, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "apparel"},
+			{Type: uint16(mysql.FieldTypeString), Value: "wool"},
+			{Type: uint16(mysql.FieldTypeString), Value: "shirt"},
+		}), mmLkWordN, dcLk); okN {
+			t.Fatal("Shape A2 two-word LIKE reordered WHERE with changed word term must be refused")
+		}
+
+		// Shape B: subquery paging COUNT(*) with reordered inner WHERE.
+		recSub := "SELECT COUNT(*) FROM (SELECT id FROM products WHERE category = ? AND brand = ?) t"
+		liveSub := "SELECT COUNT(*) FROM (SELECT id FROM products WHERE brand = ? AND category = ?) t"
+		mSub := mkTestMySQLExecMock(t, "sel-sub-pos", recSub, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+		}, "sub-ok", base.Add(11*time.Second), nil)
+		mSub.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 43
+		mSub.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mSub.Spec.Metadata["database"] = "shop"
+		mmSub := makeExactTestMySQLManager(t, "sel-sub-pos", []*models.Mock{mSub}, nil, []*models.Mock{mSub}, winStart, winEnd, base.Add(time.Minute))
+		dcSub := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{43: liveSub}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(43, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+		}), mmSub, dcSub); err != nil || !ok || okInfo(resp) != "sub-ok" {
+			t.Fatalf("Shape B subquery reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		mSubN := mkTestMySQLExecMock(t, "sel-sub-neg", recSub, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+		}, "sub-ok", base.Add(11*time.Second), nil)
+		mSubN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 43
+		mSubN.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mSubN.Spec.Metadata["database"] = "shop"
+		mmSubN := makeExactTestMySQLManager(t, "sel-sub-neg", []*models.Mock{mSubN}, nil, []*models.Mock{mSubN}, winStart, winEnd, base.Add(time.Minute))
+		if _, okN, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(43, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "globex"},
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+		}), mmSubN, dcSub); okN {
+			t.Fatal("Shape B subquery reordered WHERE with changed value must be refused")
+		}
+
+		// Shape B regression: '?' in BOTH outer SelectExprs and derived-table From
+		// (Vitess visits Select.From before Select.SelectExprs; wire param indices must use v1..vN).
+		recOuterArg := "SELECT COALESCE(discount, ?) AS d FROM (SELECT id FROM products WHERE category = ? AND brand = ?) t"
+		liveOuterArg := "SELECT COALESCE(discount, ?) AS d FROM (SELECT id FROM products WHERE brand = ? AND category = ?) t"
+		mOA := mkTestMySQLExecMock(t, "sel-outer-arg-pos", recOuterArg, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(10)},
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+		}, "oa-ok", base.Add(11*time.Second), nil)
+		mOA.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 45
+		mOA.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mOA.Spec.Metadata["database"] = "shop"
+		mmOA := makeExactTestMySQLManager(t, "sel-outer-arg-pos", []*models.Mock{mOA}, nil, []*models.Mock{mOA}, winStart, winEnd, base.Add(time.Minute))
+		dcOA := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{45: liveOuterArg}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(45, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(10)},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+		}), mmOA, dcOA); err != nil || !ok || okInfo(resp) != "oa-ok" {
+			t.Fatalf("Shape B outer SelectExprs '?' + inner reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		// Swapped column filter with outer '?' sharing the same value ("books"):
+		// on buggy AST-walk indexing this compares ["books","books","acme"] == ["books","books","acme"]
+		// and silently serves; true v1..vN wire indexing compares brand "acme" vs "books" and refuses.
+		recOuterSwap := "SELECT COALESCE(tag, ?) AS t FROM (SELECT id FROM products WHERE category = ? AND brand = ?) s"
+		liveOuterSwap := "SELECT COALESCE(tag, ?) AS t FROM (SELECT id FROM products WHERE brand = ? AND category = ?) s"
+		mOASwap := mkTestMySQLExecMock(t, "sel-outer-arg-neg", recOuterSwap, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+		}, "oa-swap-ok", base.Add(11*time.Second), nil)
+		mOASwap.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 46
+		mOASwap.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mOASwap.Spec.Metadata["database"] = "shop"
+		mmOASwap := makeExactTestMySQLManager(t, "sel-outer-arg-neg", []*models.Mock{mOASwap}, nil, []*models.Mock{mOASwap}, winStart, winEnd, base.Add(time.Minute))
+		dcOASwap := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{46: liveOuterSwap}}
+		if _, okN, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(46, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "books"},
+			{Type: uint16(mysql.FieldTypeString), Value: "acme"},
+		}), mmOASwap, dcOASwap); okN {
+			t.Fatal("Shape B outer SelectExprs '?' with swapped inner filter columns must be refused")
+		}
+
+		// repeat/range/IN/LIMIT: range + IN list + LIMIT with reordered WHERE.
+		recRng := "SELECT id FROM products WHERE price >= ? AND price <= ? AND status IN (?, ?) AND org_id = ? LIMIT 10"
+		liveRng := "SELECT id FROM products WHERE org_id = ? AND status IN (?, ?) AND price <= ? AND price >= ? LIMIT 10"
+		mRng := mkTestMySQLExecMock(t, "sel-rng-pos", recRng, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(100)},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(500)},
+			{Type: uint16(mysql.FieldTypeString), Value: "active"},
+			{Type: uint16(mysql.FieldTypeString), Value: "featured"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+		}, "rng-ok", base.Add(12*time.Second), nil)
+		mRng.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 44
+		mRng.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mRng.Spec.Metadata["database"] = "shop"
+		mmRng := makeExactTestMySQLManager(t, "sel-rng-pos", []*models.Mock{mRng}, nil, []*models.Mock{mRng}, winStart, winEnd, base.Add(time.Minute))
+		dcRng := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{44: liveRng}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(44, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+			{Type: uint16(mysql.FieldTypeString), Value: "active"},
+			{Type: uint16(mysql.FieldTypeString), Value: "featured"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(500)},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(100)},
+		}), mmRng, dcRng); err != nil || !ok || okInfo(resp) != "rng-ok" {
+			t.Fatalf("range+IN+LIMIT reordered WHERE refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+
+		// repeat/range/IN/LIMIT: repeat rows (d1, d1, d2) for reordered WHERE:
+		// Read SELECT -> served 1, 1, 2; Write DELETE -> served 1, refused, 2.
+		mR1 := mkTestMySQLQueryMock(t, "rep-r1", "SELECT id FROM items WHERE a = 'd1' AND b = 'x'", "r-d1", base.Add(13*time.Second), map[string]string{"database": "shop"}, nil)
+		mR2 := mkTestMySQLQueryMock(t, "rep-r2", "SELECT id FROM items WHERE a = 'd2' AND b = 'x'", "r-d2", base.Add(14*time.Second), map[string]string{"database": "shop"}, nil)
+		mmRepR := makeExactTestMySQLManager(t, "rep-read", []*models.Mock{mR1, mR2}, nil, []*models.Mock{mR1, mR2}, winStart, winEnd, base.Add(time.Minute))
+		for i, want := range []struct {
+			q    string
+			info string
+		}{
+			{"SELECT id FROM items WHERE b = 'x' AND a = 'd1'", "r-d1"},
+			{"SELECT id FROM items WHERE b = 'x' AND a = 'd1'", "r-d1"},
+			{"SELECT id FROM items WHERE b = 'x' AND a = 'd2'", "r-d2"},
+		} {
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(want.q), mmRepR, dctx); err != nil || !ok || okInfo(resp) != want.info {
+				t.Fatalf("reordered read repeat #%d: ok=%v info=%q want=%q err=%v miss=%s", i+1, ok, okInfo(resp), want.info, err, miss)
+			}
+		}
+
+		mW1 := mkTestMySQLQueryMock(t, "rep-w1", "DELETE FROM items WHERE a = 'd1' AND b = 'x'", "w-d1", base.Add(15*time.Second), map[string]string{"database": "shop"}, nil)
+		mW2 := mkTestMySQLQueryMock(t, "rep-w2", "DELETE FROM items WHERE a = 'd2' AND b = 'x'", "w-d2", base.Add(16*time.Second), map[string]string{"database": "shop"}, nil)
+		mmRepW := makeExactTestMySQLManager(t, "rep-write", []*models.Mock{mW1, mW2}, nil, []*models.Mock{mW1, mW2}, winStart, winEnd, base.Add(time.Minute))
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("DELETE FROM items WHERE b = 'x' AND a = 'd1'"), mmRepW, dctx); err != nil || !ok || okInfo(resp) != "w-d1" {
+			t.Fatalf("reordered write #1: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("DELETE FROM items WHERE b = 'x' AND a = 'd1'"), mmRepW, dctx); ok {
+			t.Fatal("reordered write repeat #2 (same d1) must be refused (write-repeat)")
+		}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("DELETE FROM items WHERE b = 'x' AND a = 'd2'"), mmRepW, dctx); err != nil || !ok || okInfo(resp) != "w-d2" {
+			t.Fatalf("reordered write #3 (d2): ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+
+		// compound reordered WHERE text SQL with interpolateParams=true:
+		// text SELECT, UPDATE, DELETE with swapped JSON_EXTRACT conditions (same masked text).
+		for _, tc := range []struct {
+			name    string
+			recSQL  string
+			liveOK  string
+			liveBad string
+		}{
+			{
+				name:    "text_select_json_extract",
+				recSQL:  "SELECT id FROM products WHERE JSON_EXTRACT(attributes, '$.color') = 'red' AND JSON_EXTRACT(attributes, '$.material') = 'cotton'",
+				liveOK:  "SELECT id FROM products WHERE JSON_EXTRACT(attributes, '$.material') = 'cotton' AND JSON_EXTRACT(attributes, '$.color') = 'red'",
+				liveBad: "SELECT id FROM products WHERE JSON_EXTRACT(attributes, '$.material') = 'wool' AND JSON_EXTRACT(attributes, '$.color') = 'red'",
+			},
+			{
+				name:    "text_update_json_extract",
+				recSQL:  "UPDATE products SET stock = 5 WHERE JSON_EXTRACT(attributes, '$.color') = 'red' AND JSON_EXTRACT(attributes, '$.material') = 'cotton'",
+				liveOK:  "UPDATE products SET stock = 5 WHERE JSON_EXTRACT(attributes, '$.material') = 'cotton' AND JSON_EXTRACT(attributes, '$.color') = 'red'",
+				liveBad: "UPDATE products SET stock = 5 WHERE JSON_EXTRACT(attributes, '$.material') = 'silk' AND JSON_EXTRACT(attributes, '$.color') = 'red'",
+			},
+			{
+				name:    "text_delete_json_extract",
+				recSQL:  "DELETE FROM products WHERE JSON_EXTRACT(attributes, '$.color') = 'red' AND JSON_EXTRACT(attributes, '$.material') = 'cotton'",
+				liveOK:  "DELETE FROM products WHERE JSON_EXTRACT(attributes, '$.material') = 'cotton' AND JSON_EXTRACT(attributes, '$.color') = 'red'",
+				liveBad: "DELETE FROM products WHERE JSON_EXTRACT(attributes, '$.material') = 'linen' AND JSON_EXTRACT(attributes, '$.color') = 'red'",
+			},
+			{
+				name:    "text_cte_with_reordered_where",
+				recSQL:  "WITH filtered AS (SELECT id FROM products WHERE category = 'books' AND brand = 'acme') SELECT id FROM filtered",
+				liveOK:  "WITH filtered AS (SELECT id FROM products WHERE brand = 'acme' AND category = 'books') SELECT id FROM filtered",
+				liveBad: "WITH filtered AS (SELECT id FROM products WHERE brand = 'globex' AND category = 'books') SELECT id FROM filtered",
+			},
+			{
+				name:    "text_union_reordered_where",
+				recSQL:  "SELECT id FROM products WHERE category = 'books' AND brand = 'acme' UNION SELECT id FROM products WHERE category = 'music' AND brand = 'beta'",
+				liveOK:  "SELECT id FROM products WHERE brand = 'acme' AND category = 'books' UNION SELECT id FROM products WHERE brand = 'beta' AND category = 'music'",
+				liveBad: "SELECT id FROM products WHERE brand = 'acme' AND category = 'books' UNION SELECT id FROM products WHERE brand = 'gamma' AND category = 'music'",
+			},
+			{
+				name:    "text_delete_nested_subquery_where",
+				recSQL:  "DELETE FROM orders WHERE product_id IN (SELECT id FROM products WHERE category = 'books' AND brand = 'acme')",
+				liveOK:  "DELETE FROM orders WHERE product_id IN (SELECT id FROM products WHERE brand = 'acme' AND category = 'books')",
+				liveBad: "DELETE FROM orders WHERE product_id IN (SELECT id FROM products WHERE brand = 'globex' AND category = 'books')",
+			},
+		} {
+			mOK := mkTestMySQLQueryMock(t, tc.name+"-ok", tc.recSQL, tc.name+"-ok", base.Add(17*time.Second), map[string]string{"database": "shop"}, nil)
+			mmOK := makeExactTestMySQLManager(t, tc.name+"-ok", []*models.Mock{mOK}, nil, []*models.Mock{mOK}, winStart, winEnd, base.Add(time.Minute))
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(tc.liveOK), mmOK, dctx); err != nil || !ok || okInfo(resp) != tc.name+"-ok" {
+				t.Fatalf("%s positive refused: ok=%v info=%q err=%v miss=%s", tc.name, ok, okInfo(resp), err, miss)
+			}
+			mBad := mkTestMySQLQueryMock(t, tc.name+"-bad", tc.recSQL, tc.name+"-ok", base.Add(17*time.Second), map[string]string{"database": "shop"}, nil)
+			mmBad := makeExactTestMySQLManager(t, tc.name+"-bad", []*models.Mock{mBad}, nil, []*models.Mock{mBad}, winStart, winEnd, base.Add(time.Minute))
+			if _, okBad, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(tc.liveBad), mmBad, dctx); okBad {
+				t.Fatalf("%s negative with changed value must be refused", tc.name)
+			}
+		}
+	})
+}
+
+// TestMySQL_UnnamedExprNumberAndTraps verifies unnamed-expr and all
+// four unnamed-number traps:
+//   - unnamed expression plain number (WEEKDAY(start) + 1 = 4 -> 5) = Unclear (served with 1 notice),
+//     except when known >=6-digit number from the test request (45b = refused);
+//   - arithmetic (UPDATE accounts SET balance = balance - 100 -> 200) = refused;
+//   - INSERT without column list (INSERT INTO accounts VALUES (1, 100) -> (1, 200)) = refused;
+//   - LIMIT / OFFSET (LIMIT 10 OFFSET 20 -> LIMIT 20 / OFFSET 40) = refused;
+//   - JSON_EXTRACT numeric field (JSON_EXTRACT(attributes, '$.price') = 100 -> 200) = refused.
+func TestMySQL_UnnamedExprNumberAndTraps(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	winStart := base.Add(-time.Second)
+	winEnd := base.Add(10 * time.Minute)
+	dctx := &wire.DecodeContext{Database: "shop"}
+
+	liveQueryReq := func(sqlText string) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Query: sqlText},
+		}}
+	}
+	liveExecReq := func(stmtID uint32, params []mysql.Parameter) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				StatementID:       stmtID,
+				NewParamsBindFlag: 1,
+				Parameters:        params,
+			},
+		}}
+	}
+	okInfo := func(resp *mysql.Response) string {
+		if resp == nil {
+			return ""
+		}
+		if okp, ok := resp.Message.(*mysql.OKPacket); ok && okp != nil {
+			return okp.Info
+		}
+		return resp.Payload
+	}
+
+	// 1. unnamed-expr positive: WEEKDAY(start) + 1 = 4 vs 5 (both text & prepared) -> SERVED with 1 notice.
+	t.Run("unnamed_weekday_plus_one_served_with_notice", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
+		mTxt := mkTestMySQLQueryMock(t, "un-wd-txt", "SELECT id FROM shifts WHERE WEEKDAY(`start`) + 1 = 4", "wd-txt-ok", base.Add(time.Second), map[string]string{"database": "shop"}, nil)
+		mmTxt := makeExactTestMySQLManager(t, "un-wd-txt", []*models.Mock{mTxt}, nil, []*models.Mock{mTxt}, winStart, winEnd, base.Add(time.Minute))
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, logger, liveQueryReq("SELECT id FROM shifts WHERE WEEKDAY(`start`) + 1 = 5"), mmTxt, dctx); err != nil || !ok || okInfo(resp) != "wd-txt-ok" {
+			t.Fatalf("unnamed-expr text WEEKDAY+1 refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		if logs.Len() == 0 {
+			t.Fatal("unnamed-expr text WEEKDAY+1 expected 1 unclear notice, got 0")
+		}
+
+		qPrep := "SELECT id FROM shifts WHERE WEEKDAY(`start`) + 1 = ?"
+		mPrep := mkTestMySQLExecMock(t, "un-wd-prep", qPrep, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(4)},
+		}, "wd-prep-ok", base.Add(2*time.Second), nil)
+		mPrep.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = 51
+		mPrep.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mPrep.Spec.Metadata["database"] = "shop"
+		mmPrep := makeExactTestMySQLManager(t, "un-wd-prep", []*models.Mock{mPrep}, nil, []*models.Mock{mPrep}, winStart, winEnd, base.Add(time.Minute))
+		dcPrep := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{51: qPrep}}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(51, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(5)},
+		}), mmPrep, dcPrep); err != nil || !ok || okInfo(resp) != "wd-prep-ok" {
+			t.Fatalf("unnamed-expr prepared WEEKDAY+1 refused: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+	})
+
+	// 2. column-expression exception: unnamed plain number >= 6 digits known from test request -> REFUSED.
+	t.Run("unnamed_known_6digit_number_refused", func(t *testing.T) {
+		mKn := mkTestMySQLQueryMock(t, "un-known", "SELECT id FROM shifts WHERE WEEKDAY(`start`) + 1 = 100000", "kn-ok", base.Add(time.Second), map[string]string{"database": "shop"}, nil)
+		mmKn := makeExactTestMySQLManager(t, "un-known", []*models.Mock{mKn}, nil, []*models.Mock{mKn}, winStart, winEnd, base.Add(time.Minute))
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("100000")
+		mmKn.SetInboundOrigin(ks, false)
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT id FROM shifts WHERE WEEKDAY(`start`) + 1 = 200000"), mmKn, dctx); ok {
+			t.Fatal("column-expression known >=6-digit unnamed number 100000 -> 200000 must be refused")
+		}
+	})
+
+	// 3. unnamed-expr TRAPS (must ALL stay REFUSED, both text and prepared):
+	//    (a) arithmetic: UPDATE accounts SET balance = balance - 100 vs 200;
+	//    (b) INSERT without column list: INSERT INTO accounts VALUES (1, 100) vs (1, 200);
+	//    (c) LIMIT & OFFSET: LIMIT 10 OFFSET 20 vs LIMIT 20 / OFFSET 40;
+	//    (d) JSON_EXTRACT numeric field: JSON_EXTRACT(attributes, '$.price') = 100 vs 200.
+	t.Run("traps_arithmetic_insert_no_cols_limit_offset_refused", func(t *testing.T) {
+		textTraps := []struct {
+			name   string
+			recSQL string
+			liveQ  string
+		}{
+			{"arith_update", "UPDATE accounts SET balance = balance - 100 WHERE id = 1", "UPDATE accounts SET balance = balance - 200 WHERE id = 1"},
+			{"arith_where", "SELECT id FROM accounts WHERE balance - 100 > 0", "SELECT id FROM accounts WHERE balance - 200 > 0"},
+			{"insert_no_cols", "INSERT INTO accounts VALUES (1, 100)", "INSERT INTO accounts VALUES (1, 200)"},
+			{"limit_changed", "SELECT id FROM orders WHERE status = 'open' LIMIT 10 OFFSET 20", "SELECT id FROM orders WHERE status = 'open' LIMIT 20 OFFSET 20"},
+			{"offset_changed", "SELECT id FROM orders WHERE status = 'open' LIMIT 10 OFFSET 20", "SELECT id FROM orders WHERE status = 'open' LIMIT 10 OFFSET 40"},
+			{"json_extract_price", "SELECT id FROM products WHERE JSON_EXTRACT(attributes, '$.price') = 100", "SELECT id FROM products WHERE JSON_EXTRACT(attributes, '$.price') = 200"},
+		}
+		for _, tc := range textTraps {
+			m := mkTestMySQLQueryMock(t, "trap-"+tc.name, tc.recSQL, "trap-ok", base.Add(3*time.Second), map[string]string{"database": "shop"}, nil)
+			mm := makeExactTestMySQLManager(t, "trap-"+tc.name, []*models.Mock{m}, nil, []*models.Mock{m}, winStart, winEnd, base.Add(time.Minute))
+			if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(tc.liveQ), mm, dctx); ok {
+				t.Fatalf("unnamed-expr text trap %s must be refused", tc.name)
+			}
+		}
+
+		prepTraps := []struct {
+			name    string
+			sql     string
+			recArgs []mysql.Parameter
+			livArgs []mysql.Parameter
+		}{
+			{
+				name:    "prep_arith_update",
+				sql:     "UPDATE accounts SET balance = balance - ? WHERE id = ?",
+				recArgs: []mysql.Parameter{{Type: uint16(mysql.FieldTypeLong), Value: int32(100)}, {Type: uint16(mysql.FieldTypeLong), Value: int32(1)}},
+				livArgs: []mysql.Parameter{{Type: uint16(mysql.FieldTypeLong), Value: int32(200)}, {Type: uint16(mysql.FieldTypeLong), Value: int32(1)}},
+			},
+			{
+				name:    "prep_insert_no_cols",
+				sql:     "INSERT INTO accounts VALUES (?, ?)",
+				recArgs: []mysql.Parameter{{Type: uint16(mysql.FieldTypeLong), Value: int32(1)}, {Type: uint16(mysql.FieldTypeLong), Value: int32(100)}},
+				livArgs: []mysql.Parameter{{Type: uint16(mysql.FieldTypeLong), Value: int32(1)}, {Type: uint16(mysql.FieldTypeLong), Value: int32(200)}},
+			},
+			{
+				name:    "prep_limit_offset",
+				sql:     "SELECT id FROM orders WHERE status = ? LIMIT ? OFFSET ?",
+				recArgs: []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "open"}, {Type: uint16(mysql.FieldTypeLong), Value: int32(10)}, {Type: uint16(mysql.FieldTypeLong), Value: int32(20)}},
+				livArgs: []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "open"}, {Type: uint16(mysql.FieldTypeLong), Value: int32(10)}, {Type: uint16(mysql.FieldTypeLong), Value: int32(40)}},
+			},
+		}
+		for i, tc := range prepTraps {
+			sid := uint32(60 + i)
+			m := mkTestMySQLExecMock(t, "trap-"+tc.name, tc.sql, tc.recArgs, "trap-ok", base.Add(4*time.Second), nil)
+			m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = sid
+			m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+			m.Spec.Metadata["database"] = "shop"
+			mm := makeExactTestMySQLManager(t, "trap-"+tc.name, []*models.Mock{m}, nil, []*models.Mock{m}, winStart, winEnd, base.Add(time.Minute))
+			dc := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{sid: tc.sql}}
+			if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, tc.livArgs), mm, dc); ok {
+				t.Fatalf("unnamed-expr prepared trap %s must be refused", tc.name)
+			}
+		}
+	})
+}
+
+// TestMySQL_RepeatedWriteMeasuredFields verifies measured-field:
+// a repeated write takes the next unused own recording when the ONLY Unclear
+// places are dynamicval.KindMeasured fields (no second word list in MySQL),
+// across prepared and text SQL, both walk (<32 mocks) and own_test_index (>=32
+// mocks), plus reordered columns, while keeping the write-repeat calendar-date row
+// (1, refused, 2) and mixed measured + non-measured Unclear writes refused.
+func TestMySQL_RepeatedWriteMeasuredFields(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	winStart := base.Add(-time.Second)
+	winEnd := base.Add(2 * time.Minute)
+	dctx := &wire.DecodeContext{Database: "shop"}
+
+	liveTS := base.Add(time.Minute).Format(time.RFC3339)
+
+	t.Run("prepared_walk_120_135_live_1_1_third_refused", func(t *testing.T) {
+		const sqlStmt = "INSERT INTO api_logs (path, duration_ms, created_at) VALUES (?, ?, ?)"
+		const sid = uint32(71)
+		m1 := mkTestMySQLExecMock(t, "mf-prep-w1", sqlStmt, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "/ping"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(120)},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24T10:00:01Z"},
+		}, "ok-1", base.Add(1*time.Second), nil)
+		m2 := mkTestMySQLExecMock(t, "mf-prep-w2", sqlStmt, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "/ping"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(135)},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24T10:00:02Z"},
+		}, "ok-2", base.Add(2*time.Second), nil)
+		for _, m := range []*models.Mock{m1, m2} {
+			m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = sid
+			m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+			m.Spec.Metadata["database"] = "shop"
+		}
+		own := []*models.Mock{m1, m2}
+		mm := makeExactTestMySQLManager(t, "mf-prep-walk", own, nil, own, winStart, winEnd, base.Add(time.Minute))
+		dc := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{sid: sqlStmt}}
+		liveArgs := []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "/ping"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(1)},
+			{Type: uint16(mysql.FieldTypeString), Value: liveTS},
+		}
+		resp1, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, liveArgs), mm, dc)
+		if err != nil || !ok || okInfo(resp1) != "ok-1" {
+			t.Fatalf("call 1 (duration_ms=1 vs 120) must serve ok-1: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp1), err, miss)
+		}
+		resp2, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, liveArgs), mm, dc)
+		if err != nil || !ok || okInfo(resp2) != "ok-2" {
+			t.Fatalf("call 2 (repeated duration_ms=1 vs unused 135) must serve ok-2: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp2), err, miss)
+		}
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, liveArgs), mm, dc); ok {
+			t.Fatalf("call 3 (no unused recordings left) must be refused")
+		}
+	})
+
+	t.Run("prepared_index_ge32_120_135_live_1_1_third_refused", func(t *testing.T) {
+		const sqlStmt = "INSERT INTO api_logs (path, duration_ms, created_at) VALUES (?, ?, ?)"
+		const fillerStmt = "INSERT INTO filler_logs (tag) VALUES (?)"
+		const sid = uint32(72)
+		const fillSid = uint32(74)
+		own := make([]*models.Mock, 0, 36)
+		// Warm own_test_index (>=32 mocks in test) with 34 filler mocks followed
+		// by the two target api_logs recordings (120 and 135).
+		for i := 0; i < 34; i++ {
+			fm := mkTestMySQLExecMock(t, fmt.Sprintf("mf-idx-fill-%d", i), fillerStmt, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("tag_%d", i)},
+			}, "fill-ok", base.Add(time.Duration(i+1)*time.Millisecond), nil)
+			fm.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = fillSid
+			fm.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+			fm.Spec.Metadata["database"] = "shop"
+			own = append(own, fm)
+		}
+		m1 := mkTestMySQLExecMock(t, "mf-idx-w1", sqlStmt, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "/ping"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(120)},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24T10:00:01Z"},
+		}, "ok-1", base.Add(50*time.Millisecond), nil)
+		m2 := mkTestMySQLExecMock(t, "mf-idx-w2", sqlStmt, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "/ping"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(135)},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24T10:00:02Z"},
+		}, "ok-2", base.Add(51*time.Millisecond), nil)
+		for _, m := range []*models.Mock{m1, m2} {
+			m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = sid
+			m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+			m.Spec.Metadata["database"] = "shop"
+		}
+		own = append(own, m1, m2)
+		mm := makeExactTestMySQLManager(t, "mf-prep-idx", own, nil, own, winStart, winEnd, base.Add(time.Minute))
+		dc := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{sid: sqlStmt, fillSid: fillerStmt}}
+		// Call 0 warms own_test_index (>=32 mocks), then calls 1..3 run via index.
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(fillSid, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "tag_0"},
+		}), mm, dc); err != nil || !ok {
+			t.Fatalf("warm call must serve: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		liveArgs := []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "/ping"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(1)},
+			{Type: uint16(mysql.FieldTypeString), Value: liveTS},
+		}
+		resp1, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, liveArgs), mm, dc)
+		if err != nil || !ok || okInfo(resp1) != "ok-1" {
+			t.Fatalf("index call 1 (1 vs 120) must serve ok-1: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp1), err, miss)
+		}
+		resp2, ok, examined2, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveExecReq(sid, liveArgs), mm, dc)
+		if err != nil || !ok || okInfo(resp2) != "ok-2" || examined2 != 0 {
+			t.Fatalf("index call 2 (repeated 1 vs 135) must serve ok-2 via own_test_index (examined=0): ok=%v info=%q examined=%d err=%v", ok, okInfo(resp2), examined2, err)
+		}
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, liveArgs), mm, dc); ok {
+			t.Fatalf("index call 3 (exhausted) must be refused")
+		}
+	})
+
+	t.Run("text_walk_120_135_live_1_1_third_refused", func(t *testing.T) {
+		m1 := mkTestMySQLQueryMock(t, "mf-txt-w1", "INSERT INTO api_logs (path, duration_ms, created_at) VALUES ('/ping', 120, '2026-12-24T10:00:01Z')", "ok-1", base.Add(1*time.Second), nil, nil)
+		m2 := mkTestMySQLQueryMock(t, "mf-txt-w2", "INSERT INTO api_logs (path, duration_ms, created_at) VALUES ('/ping', 135, '2026-12-24T10:00:02Z')", "ok-2", base.Add(2*time.Second), nil, nil)
+		m1.Spec.Metadata["database"] = "shop"
+		m2.Spec.Metadata["database"] = "shop"
+		own := []*models.Mock{m1, m2}
+		mm := makeExactTestMySQLManager(t, "mf-txt-walk", own, nil, own, winStart, winEnd, base.Add(time.Minute))
+		liveQ := fmt.Sprintf("INSERT INTO api_logs (path, duration_ms, created_at) VALUES ('/ping', 1, '%s')", liveTS)
+		resp1, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveQ), mm, dctx)
+		if err != nil || !ok || okInfo(resp1) != "ok-1" {
+			t.Fatalf("text walk call 1 must serve ok-1: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp1), err, miss)
+		}
+		resp2, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveQ), mm, dctx)
+		if err != nil || !ok || okInfo(resp2) != "ok-2" {
+			t.Fatalf("text walk call 2 must serve ok-2: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp2), err, miss)
+		}
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveQ), mm, dctx); ok {
+			t.Fatalf("text walk call 3 must be refused")
+		}
+	})
+
+	t.Run("text_index_ge32_120_135_live_1_1_third_refused", func(t *testing.T) {
+		own := make([]*models.Mock, 0, 36)
+		for i := 0; i < 34; i++ {
+			q := fmt.Sprintf("INSERT INTO filler_logs (tag) VALUES ('tag_%d')", i)
+			fm := mkTestMySQLQueryMock(t, fmt.Sprintf("mf-tidx-fill-%d", i), q, "fill-ok", base.Add(time.Duration(i+1)*time.Millisecond), nil, nil)
+			fm.Spec.Metadata["database"] = "shop"
+			own = append(own, fm)
+		}
+		m1 := mkTestMySQLQueryMock(t, "mf-tidx-w1", "INSERT INTO api_logs (path, duration_ms, created_at) VALUES ('/ping', 120, '2026-12-24T10:00:01Z')", "ok-1", base.Add(50*time.Millisecond), nil, nil)
+		m2 := mkTestMySQLQueryMock(t, "mf-tidx-w2", "INSERT INTO api_logs (path, duration_ms, created_at) VALUES ('/ping', 135, '2026-12-24T10:00:02Z')", "ok-2", base.Add(51*time.Millisecond), nil, nil)
+		m1.Spec.Metadata["database"] = "shop"
+		m2.Spec.Metadata["database"] = "shop"
+		own = append(own, m1, m2)
+		mm := makeExactTestMySQLManager(t, "mf-txt-idx", own, nil, own, winStart, winEnd, base.Add(time.Minute))
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("INSERT INTO filler_logs (tag) VALUES ('tag_0')"), mm, dctx); err != nil || !ok {
+			t.Fatalf("text index warm call must serve: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		liveQ := fmt.Sprintf("INSERT INTO api_logs (path, duration_ms, created_at) VALUES ('/ping', 1, '%s')", liveTS)
+		resp1, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveQ), mm, dctx)
+		if err != nil || !ok || okInfo(resp1) != "ok-1" {
+			t.Fatalf("text index call 1 must serve ok-1: ok=%v info=%q err=%v miss=%s", ok, okInfo(resp1), err, miss)
+		}
+		resp2, ok, examined2, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveQueryReq(liveQ), mm, dctx)
+		if err != nil || !ok || okInfo(resp2) != "ok-2" || examined2 != 0 {
+			t.Fatalf("text index call 2 must serve ok-2 via own_test_index (examined=0): ok=%v info=%q examined=%d err=%v", ok, okInfo(resp2), examined2, err)
+		}
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveQ), mm, dctx); ok {
+			t.Fatalf("text index call 3 must be refused")
+		}
+	})
+
+	t.Run("reordered_write_measured_repeat_served_third_refused", func(t *testing.T) {
+		const recSQL = "INSERT INTO api_logs (path, duration_ms) VALUES (?, ?)"
+		const liveSQL = "INSERT INTO api_logs (duration_ms, path) VALUES (?, ?)"
+		const sid = uint32(73)
+		m1 := mkTestMySQLExecMock(t, "mf-reord-1", recSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "/ping"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(120)},
+		}, "ok-1", base.Add(1*time.Second), nil)
+		m2 := mkTestMySQLExecMock(t, "mf-reord-2", recSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "/ping"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(135)},
+		}, "ok-2", base.Add(2*time.Second), nil)
+		for _, m := range []*models.Mock{m1, m2} {
+			m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = sid
+			m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+			m.Spec.Metadata["database"] = "shop"
+		}
+		own := []*models.Mock{m1, m2}
+		mm := makeExactTestMySQLManager(t, "mf-reord", own, nil, own, winStart, winEnd, base.Add(time.Minute))
+		dc := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{sid: liveSQL}}
+		liveArgs := []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(1)},
+			{Type: uint16(mysql.FieldTypeString), Value: "/ping"},
+		}
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, liveArgs), mm, dc); err != nil || !ok {
+			t.Fatalf("reordered call 1 must serve: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, liveArgs), mm, dc); err != nil || !ok {
+			t.Fatalf("reordered call 2 must serve: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, liveArgs), mm, dc); ok {
+			t.Fatalf("reordered call 3 must be refused")
+		}
+	})
+
+	t.Run("negative_calendar_date_and_mixed_nonmeasured_stay_refused", func(t *testing.T) {
+		// write-repeat calendar-date row: d1, d2 called d1, d1, d2 -> 1, refused, 2.
+		d1 := mkTestMySQLQueryMock(t, "mf-cal-1", "INSERT INTO schedules (job, run_date) VALUES ('daily', '2026-12-23')", "ok-1", base.Add(1*time.Second), nil, nil)
+		d2 := mkTestMySQLQueryMock(t, "mf-cal-2", "INSERT INTO schedules (job, run_date) VALUES ('daily', '2026-12-24')", "ok-2", base.Add(2*time.Second), nil, nil)
+		d1.Spec.Metadata["database"] = "shop"
+		d2.Spec.Metadata["database"] = "shop"
+		mmCal := makeExactTestMySQLManager(t, "mf-cal", []*models.Mock{d1, d2}, nil, []*models.Mock{d1, d2}, winStart, winEnd, base.Add(time.Minute))
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("INSERT INTO schedules (job, run_date) VALUES ('daily', '2026-12-23')"), mmCal, dctx); err != nil || !ok {
+			t.Fatalf("calendar call 1 (d1) must serve: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("INSERT INTO schedules (job, run_date) VALUES ('daily', '2026-12-23')"), mmCal, dctx); ok {
+			t.Fatalf("calendar call 2 (repeated d1) must be refused (non-measured Unclear)")
+		}
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("INSERT INTO schedules (job, run_date) VALUES ('daily', '2026-12-24')"), mmCal, dctx); err != nil || !ok {
+			t.Fatalf("calendar call 3 (d2) must serve: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		// Mixed measured + non-measured Unclear (duration_ms + run_date): repeated
+		// write must stay refused because run_date is NOT KindMeasured.
+		mx1 := mkTestMySQLQueryMock(t, "mf-mix-1", "INSERT INTO api_logs (path, duration_ms, run_date) VALUES ('/ping', 120, '2026-12-23')", "ok-1", base.Add(1*time.Second), nil, nil)
+		mx2 := mkTestMySQLQueryMock(t, "mf-mix-2", "INSERT INTO api_logs (path, duration_ms, run_date) VALUES ('/ping', 135, '2026-12-24')", "ok-2", base.Add(2*time.Second), nil, nil)
+		mx1.Spec.Metadata["database"] = "shop"
+		mx2.Spec.Metadata["database"] = "shop"
+		mmMix := makeExactTestMySQLManager(t, "mf-mix", []*models.Mock{mx1, mx2}, nil, []*models.Mock{mx1, mx2}, winStart, winEnd, base.Add(time.Minute))
+		liveMix := "INSERT INTO api_logs (path, duration_ms, run_date) VALUES ('/ping', 1, '2026-12-25')"
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveMix), mmMix, dctx); err != nil || !ok {
+			t.Fatalf("mixed call 1 must serve: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveMix), mmMix, dctx); ok {
+			t.Fatalf("mixed call 2 (measured + non-measured Unclear) must be refused")
+		}
+	})
+}
+
+// TestMySQL_CallerAddr_10_244_1_5_To_127_0_0_1 verifies the shared
+// caller-address rule in MySQL (armed build): 10.244.1.5 -> 127.0.0.1 serves
+// with one Unclear notice while public 8.8.8.8 -> 1.1.1.1 stays refused.
+func TestMySQL_CallerAddr_10_244_1_5_To_127_0_0_1(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	winStart := base.Add(-time.Second)
+	winEnd := base.Add(time.Minute)
+	dctx := &wire.DecodeContext{Database: "shop"}
+
+	t.Run("prepared_pod_ip_to_loopback_served_public_refused", func(t *testing.T) {
+		const sqlStmt = "INSERT INTO audit_logs (client_ip, action) VALUES (?, ?)"
+		const sid = uint32(75)
+		mPriv := mkTestMySQLExecMock(t, "caller-ip-priv", sqlStmt, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "10.244.1.5"},
+			{Type: uint16(mysql.FieldTypeString), Value: "login"},
+		}, "ok-priv", base.Add(1*time.Second), nil)
+		mPriv.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = sid
+		mPriv.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mPriv.Spec.Metadata["database"] = "shop"
+		mmPriv := makeExactTestMySQLManager(t, "caller-ip-priv", []*models.Mock{mPriv}, nil, []*models.Mock{mPriv}, winStart, winEnd, base.Add(time.Minute))
+		dc := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{sid: sqlStmt}}
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "127.0.0.1"},
+			{Type: uint16(mysql.FieldTypeString), Value: "login"},
+		}), mmPriv, dc); err != nil || !ok {
+			t.Fatalf("caller address 10.244.1.5 -> 127.0.0.1 must serve: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		mPub := mkTestMySQLExecMock(t, "caller-ip-pub", sqlStmt, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "8.8.8.8"},
+			{Type: uint16(mysql.FieldTypeString), Value: "login"},
+		}, "ok-pub", base.Add(2*time.Second), nil)
+		mPub.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = sid
+		mPub.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+		mPub.Spec.Metadata["database"] = "shop"
+		mmPub := makeExactTestMySQLManager(t, "caller-ip-pub", []*models.Mock{mPub}, nil, []*models.Mock{mPub}, winStart, winEnd, base.Add(time.Minute))
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(sid, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "1.1.1.1"},
+			{Type: uint16(mysql.FieldTypeString), Value: "login"},
+		}), mmPub, dc); ok {
+			t.Fatalf("public IP 8.8.8.8 -> 1.1.1.1 must be refused")
+		}
+	})
+
+	t.Run("text_pod_ip_to_loopback_served_public_refused", func(t *testing.T) {
+		mPriv := mkTestMySQLQueryMock(t, "caller-ip-txt-priv", "SELECT id FROM rate_limits WHERE client_ip = '10.244.1.5'", "row-1", base.Add(1*time.Second), nil, nil)
+		mPriv.Spec.Metadata["database"] = "shop"
+		mmPriv := makeExactTestMySQLManager(t, "caller-ip-txt-priv", []*models.Mock{mPriv}, nil, []*models.Mock{mPriv}, winStart, winEnd, base.Add(time.Minute))
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT id FROM rate_limits WHERE client_ip = '127.0.0.1'"), mmPriv, dctx); err != nil || !ok {
+			t.Fatalf("text caller address 10.244.1.5 -> 127.0.0.1 must serve: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		mPub := mkTestMySQLQueryMock(t, "caller-ip-txt-pub", "SELECT id FROM rate_limits WHERE client_ip = '8.8.8.8'", "row-2", base.Add(2*time.Second), nil, nil)
+		mPub.Spec.Metadata["database"] = "shop"
+		mmPub := makeExactTestMySQLManager(t, "caller-ip-txt-pub", []*models.Mock{mPub}, nil, []*models.Mock{mPub}, winStart, winEnd, base.Add(time.Minute))
+		if _, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT id FROM rate_limits WHERE client_ip = '1.1.1.1'"), mmPub, dctx); ok {
+			t.Fatalf("text public IP 8.8.8.8 -> 1.1.1.1 must be refused")
+		}
+	})
+}
+
+// TestMySQL_OutsideCallClassPreparedAndSkipLocked verifies
+// outside-call-class outside-call classification for MySQL:
+//   - COM_STMT_EXECUTE classifies as OutsideCallRead or OutsideCallWrite from
+//     the text of its prepared statement (inside pkg/models without registering
+//     WriteKind, so window_mappings RouteInFlightWrites is never triggered),
+//   - SELECT ... FOR UPDATE SKIP LOCKED and WITH ... FOR UPDATE SKIP LOCKED
+//     (both COM_QUERY and COM_STMT_EXECUTE) classify as OutsideCallUnknown,
+//   - legacy COM_STMT_EXECUTE without StoredQuery stays OutsideCallUnknown.
+func TestMySQL_OutsideCallClassPreparedAndSkipLocked(t *testing.T) {
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	qSkip := mkTestMySQLQueryMock(t, "oc-q-skip", "SELECT id, payload FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", "row-1", base, nil, nil)
+	if got := models.ClassifyOutsideCall(qSkip); got != models.OutsideCallUnknown {
+		t.Fatalf("COM_QUERY SELECT ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallUnknown", got)
+	}
+
+	eSkip := mkTestMySQLExecMock(t, "oc-e-skip", "SELECT id, payload FROM jobs WHERE status = ? ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "pending"},
+	}, "row-1", base, nil)
+	if got := models.ClassifyOutsideCall(eSkip); got != models.OutsideCallUnknown {
+		t.Fatalf("COM_STMT_EXECUTE SELECT ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallUnknown", got)
+	}
+
+	cteSkipSQL := "WITH pending AS (SELECT id FROM jobs WHERE status = ? ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) SELECT * FROM pending"
+	eCTESkip := mkTestMySQLExecMock(t, "oc-e-cte-skip", cteSkipSQL, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "pending"},
+	}, "row-1", base, nil)
+	if got := models.ClassifyOutsideCall(eCTESkip); got != models.OutsideCallUnknown {
+		t.Fatalf("COM_STMT_EXECUTE WITH ... FOR UPDATE SKIP LOCKED = %v, want OutsideCallUnknown", got)
+	}
+	qCTESkip := mkTestMySQLQueryMock(t, "oc-q-cte-skip", "WITH d AS (SELECT id FROM jobs WHERE action = 'DELETE') SELECT * FROM d FOR UPDATE", "row-1", base, nil, nil)
+	if got := models.ClassifyOutsideCall(qCTESkip); got != models.OutsideCallUnknown {
+		t.Fatalf("COM_QUERY WITH literal 'DELETE' + FOR UPDATE = %v, want OutsideCallUnknown", got)
+	}
+	eCTEWrite := mkTestMySQLExecMock(t, "oc-e-cte-del", "WITH old AS (SELECT id FROM jobs WHERE age > ?) DELETE FROM jobs WHERE id IN (SELECT id FROM old)", []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeLong), Value: int32(30)},
+	}, "ok", base, nil)
+	if got := models.ClassifyOutsideCall(eCTEWrite); got != models.OutsideCallWrite {
+		t.Fatalf("COM_STMT_EXECUTE modifying WITH DELETE = %v, want OutsideCallWrite", got)
+	}
+
+	eRead := mkTestMySQLExecMock(t, "oc-e-read", "SELECT val FROM orders WHERE id = ?", []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeLong), Value: int32(42)},
+	}, "row-1", base, nil)
+	if got := models.ClassifyOutsideCall(eRead); got != models.OutsideCallRead {
+		t.Fatalf("COM_STMT_EXECUTE SELECT = %v, want OutsideCallRead", got)
+	}
+
+	eWriteIns := mkTestMySQLExecMock(t, "oc-e-ins", "INSERT INTO orders (id, amount) VALUES (?, ?)", []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeLong), Value: int32(42)},
+		{Type: uint16(mysql.FieldTypeLong), Value: int32(100)},
+	}, "ok", base, nil)
+	if got := models.ClassifyOutsideCall(eWriteIns); got != models.OutsideCallWrite {
+		t.Fatalf("COM_STMT_EXECUTE INSERT = %v, want OutsideCallWrite", got)
+	}
+	eWriteIns.Origin = &models.Origin{Comm: "app"}
+	if wm := models.NewWindowedMock(eWriteIns); wm.WriteKind != "" {
+		t.Fatalf("COM_STMT_EXECUTE INSERT must not set WindowedMock.WriteKind (got %q)", wm.WriteKind)
+	}
+
+	eWriteUpd := mkTestMySQLExecMock(t, "oc-e-upd", "UPDATE orders SET status = ? WHERE id = ?", []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "paid"},
+		{Type: uint16(mysql.FieldTypeLong), Value: int32(42)},
+	}, "ok", base, nil)
+	if got := models.ClassifyOutsideCall(eWriteUpd); got != models.OutsideCallWrite {
+		t.Fatalf("COM_STMT_EXECUTE UPDATE = %v, want OutsideCallWrite", got)
+	}
+
+	eWriteDel := mkTestMySQLExecMock(t, "oc-e-del", "DELETE FROM orders WHERE id = ?", []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeLong), Value: int32(42)},
+	}, "ok", base, nil)
+	if got := models.ClassifyOutsideCall(eWriteDel); got != models.OutsideCallWrite {
+		t.Fatalf("COM_STMT_EXECUTE DELETE = %v, want OutsideCallWrite", got)
+	}
+
+	eLegacy := &models.Mock{
+		Kind: models.MySQL,
+		Name: "oc-e-legacy",
+		Spec: models.MockSpec{
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: "COM_STMT_EXECUTE"},
+					Message: &mysql.StmtExecutePacket{StatementID: 9},
+				},
+			}},
+		},
+	}
+	if got := models.ClassifyOutsideCall(eLegacy); got != models.OutsideCallUnknown {
+		t.Fatalf("legacy COM_STMT_EXECUTE without StoredQuery = %v, want OutsideCallUnknown", got)
+	}
+}
+
+// TestMySQL_UnnamedAndMeasuredAdversarialGuards verifies the adversarial
+// invariants:
+//   - unnamed-expr: EXTRACT(DAY FROM start) + 1 = 4 -> 5 serves as Unclear with
+//     notice, while GROUP BY 1 vs 2, HAVING COUNT(*) > 5 vs 50, ABS/COALESCE/
+//     ROUND/CAST on columns, SELECT projection arithmetic, and ORDER BY 1 vs 2
+//     all stay refused.
+//   - measured-field: mixed JSON containing BOTH a measured field (duration_ms) and
+//     a >64-element unordered_limit_exceeded array is NEVER treated as
+//     measured-only on repeat regardless of Go map iteration order.
+//   - measured-field dynamic table: repeated measured write to a date-partitioned
+//     prepared table advances to the next unused own recording.
+//   - Single-connID tx index fast path (bound != nil): an earlier unused exact
+//     match on the same connection beats a later drifted look-alike.
+func TestMySQL_UnnamedAndMeasuredAdversarialGuards(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	winStart, winEnd := base.Add(-time.Minute), base.Add(time.Hour)
+	appNow := base.Add(24 * time.Hour)
+
+	liveQueryReq := func(sql string) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sql) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: sql},
+		}}
+	}
+	liveExecReq := func(stmtID uint32, params []mysql.Parameter) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 16}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{StatementID: stmtID, Parameters: params},
+		}}
+	}
+
+	t.Run("unnamed_extract_plus_one_unclear_and_business_traps_refused", func(t *testing.T) {
+		mExt := mkTestMySQLQueryMock(t, "un-extract", "SELECT id FROM slots WHERE EXTRACT(DAY FROM start) + 1 = 25", "ok-ext", base, nil, nil)
+		mmExt := makeExactTestMySQLManager(t, "tc-un-ext", []*models.Mock{mExt}, nil, []*models.Mock{mExt}, winStart, winEnd, appNow)
+		core, logs := observer.New(zap.InfoLevel)
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.New(core), liveQueryReq("SELECT id FROM slots WHERE EXTRACT(DAY FROM start) + 1 = 26"), mmExt, &wire.DecodeContext{}); err != nil || !ok || okInfo(resp) != "ok-ext" {
+			t.Fatalf("EXTRACT(DAY FROM start) + 1 = 25 -> 26: want SERVED, got ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		if logs.Len() != 1 {
+			t.Fatalf("EXTRACT(DAY FROM start) + 1 notice count = %d, want 1", logs.Len())
+		}
+
+		refuseCases := [][3]string{
+			{"group_by_pos", "SELECT status, COUNT(*) FROM orders GROUP BY 1", "SELECT status, COUNT(*) FROM orders GROUP BY 2"},
+			{"order_by_pos", "SELECT id, total FROM orders ORDER BY 1", "SELECT id, total FROM orders ORDER BY 2"},
+			{"having_count", "SELECT user_id FROM orders GROUP BY user_id HAVING COUNT(*) > 5", "SELECT user_id FROM orders GROUP BY user_id HAVING COUNT(*) > 50"},
+			{"abs_col", "SELECT id FROM accounts WHERE ABS(balance) > 100", "SELECT id FROM accounts WHERE ABS(balance) > 200"},
+			{"coalesce_col", "SELECT id FROM accounts WHERE COALESCE(balance, 0) = 100", "SELECT id FROM accounts WHERE COALESCE(balance, 0) = 200"},
+			{"round_col", "SELECT id FROM products WHERE ROUND(price, 2) = 100", "SELECT id FROM products WHERE ROUND(price, 2) = 200"},
+			{"cast_col", "SELECT id FROM payments WHERE CAST(amount AS SIGNED) = 100", "SELECT id FROM payments WHERE CAST(amount AS SIGNED) = 200"},
+			{"select_proj", "SELECT price + 100 FROM products WHERE id = 1", "SELECT price + 200 FROM products WHERE id = 1"},
+		}
+		for _, tc := range refuseCases {
+			m := mkTestMySQLQueryMock(t, "un-trap-"+tc[0], tc[1], "ok", base, nil, nil)
+			mm := makeExactTestMySQLManager(t, "tc-un-"+tc[0], []*models.Mock{m}, nil, []*models.Mock{m}, winStart, winEnd, appNow)
+			if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(tc[2]), mm, &wire.DecodeContext{}); err != nil || ok {
+				t.Fatalf("unnamed-expr trap %s (%q vs %q): want REFUSED, got ok=%v err=%v", tc[0], tc[1], tc[2], ok, err)
+			}
+		}
+	})
+
+	t.Run("measured_mixed_and_structural_json_refused_on_repeat", func(t *testing.T) {
+		buildArr := func(prefix string, n int) string {
+			var b strings.Builder
+			b.WriteByte('[')
+			for i := 0; i < n; i++ {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				fmt.Fprintf(&b, `"%s-%03d"`, prefix, i)
+			}
+			b.WriteByte(']')
+			return b.String()
+		}
+		recJSON1 := `{"duration_ms":120,"tags":` + buildArr("rec1", 70) + `}`
+		recJSON2 := `{"duration_ms":125,"tags":` + buildArr("rec2", 70) + `}`
+		liveJSON1 := `{"duration_ms":1,"tags":` + buildArr("live1", 70) + `}`
+		const sql = "INSERT INTO job_runs (payload) VALUES (?)"
+		for iter := 0; iter < 40; iter++ {
+			m1 := mkTestMySQLExecMock(t, "mf-mix-1", sql, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: recJSON1}}, "row-1", base.Add(1*time.Second), nil)
+			m2 := mkTestMySQLExecMock(t, "mf-mix-2", sql, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: recJSON2}}, "row-2", base.Add(2*time.Second), nil)
+			mm := makeExactTestMySQLManager(t, fmt.Sprintf("tc-mf-mix-%d", iter), []*models.Mock{m1, m2}, nil, []*models.Mock{m1, m2}, winStart, winEnd, appNow)
+			dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: sql}}
+			// Call 1 consumes m1 (Unclear). Call 2 repeats exact liveJSON1:
+			// m2 has a different recorded payload (so paired-write does not
+			// apply) and the Unclear includes a non-measured >64 array limit,
+			// so repeat MUST be refused even though duration_ms was measured.
+			if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: liveJSON1}}), mm, dc); err != nil || !ok {
+				t.Fatalf("iter %d call 1: want SERVED, got ok=%v err=%v miss=%s", iter, ok, err, miss)
+			}
+			if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: liveJSON1}}), mm, dc); err != nil || ok {
+				t.Fatalf("iter %d call 2 (mixed measured + >64 array repeat): want REFUSED, got ok=%v err=%v", iter, ok, err)
+			}
+		}
+	})
+
+	t.Run("measured_dynamic_table_repeat_advances", func(t *testing.T) {
+		const recSQL = "INSERT INTO events_20261224 (id, duration_ms) VALUES (?, ?)"
+		const liveSQL = "INSERT INTO events_20261225 (id, duration_ms) VALUES (?, ?)"
+		m1 := mkTestMySQLExecMock(t, "mf-dt-1", recSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(1)},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(120)},
+		}, "dt-1", base.Add(1*time.Second), nil)
+		m2 := mkTestMySQLExecMock(t, "mf-dt-2", recSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(1)},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(125)},
+		}, "dt-2", base.Add(2*time.Second), nil)
+		mm := makeExactTestMySQLManager(t, "tc-mf-dt", []*models.Mock{m1, m2}, nil, []*models.Mock{m1, m2}, winStart, winEnd, appNow)
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: liveSQL}}
+		liveParams := []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(1)},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(2)},
+		}
+		if r1, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, liveParams), mm, dc); err != nil || !ok || okInfo(r1) != "dt-1" {
+			t.Fatalf("dynamic table measured call 1: want dt-1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r1), err, miss)
+		}
+		if r2, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, liveParams), mm, dc); err != nil || !ok || okInfo(r2) != "dt-2" {
+			t.Fatalf("dynamic table measured repeat call 2: want dt-2, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r2), err, miss)
+		}
+	})
+
+	t.Run("tx_bound_index_prefers_offbound_exact_over_later_drift", func(t *testing.T) {
+		const sql = "INSERT INTO tx_items (id, duration_ms) VALUES (?, ?)"
+		// 40 mocks on conn1 so own_test_index warms (>=32).
+		mocks := make([]*models.Mock, 0, 42)
+		mExactEarly := mkTestMySQLExecMock(t, "tx-exact-early", sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(99)},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(10)},
+		}, "exact-early", base.Add(1*time.Second), nil)
+		mExactEarly.Spec.Metadata["connID"] = "conn1"
+		mExactEarly.Spec.Metadata["inTx"] = "true"
+		mocks = append(mocks, mExactEarly)
+
+		mBegin := mkTestMySQLQueryMock(t, "tx-begin", "BEGIN", "begin-ok", base.Add(5*time.Second), nil, nil)
+		mBegin.Spec.Metadata["connID"] = "conn1"
+		mocks = append(mocks, mBegin)
+
+		mDriftLater := mkTestMySQLExecMock(t, "tx-drift-later", sql, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(99)},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(250)},
+		}, "drift-later", base.Add(10*time.Second), nil)
+		mDriftLater.Spec.Metadata["connID"] = "conn1"
+		mDriftLater.Spec.Metadata["inTx"] = "true"
+		mocks = append(mocks, mDriftLater)
+
+		for i := 0; i < 36; i++ {
+			mf := mkTestMySQLQueryMock(t, fmt.Sprintf("tx-fill-%d", i), fmt.Sprintf("SELECT %d", i), "fill", base.Add(time.Duration(20+i)*time.Second), nil, nil)
+			mf.Spec.Metadata["connID"] = "conn1"
+			mocks = append(mocks, mf)
+		}
+		mm := makeExactTestMySQLManager(t, "tc-tx-bound", mocks, nil, mocks, winStart, winEnd, appNow)
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: sql}}
+		// Bind transaction to conn1 at t=5s via BEGIN.
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("BEGIN"), mm, dc); err != nil || !ok {
+			t.Fatalf("BEGIN failed: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		// Now execute (99, 10): mExactEarly (t=1s, off-bound) MUST beat mDriftLater (t=10s, on-bound)!
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(99)},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(10)},
+		}), mm, dc)
+		if err != nil || !ok || okInfo(resp) != "exact-early" {
+			t.Fatalf("tx bound off-bound exact vs later drift: want exact-early, got ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+	})
+}
+
+// TestMySQL_ReorderedExactBeatsEarlierUnclear verifies exact-before-unclear
+// on the reordered door: when d1 and d2 are recorded in one column/condition
+// order and d2 arrives first in the other order, equal d2 MUST answer before
+// UNCLEAR d1 (and then d1 answers for d1), for both prepared SELECT and
+// prepared INSERT, through both the walk (<32 mocks) and the index (>=32 mocks)
+// with d2 behind >64 other UNCLEAR recordings.
+func TestMySQL_ReorderedExactBeatsEarlierUnclear(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	winStart, winEnd := base.Add(-time.Minute), base.Add(time.Hour)
+	appNow := base.Add(time.Minute)
+
+	liveExecReq := func(stmtID uint32, params []mysql.Parameter) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 16}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{StatementID: stmtID, Parameters: params},
+		}}
+	}
+
+	const (
+		selRecSQL  = "SELECT SUM(total) FROM orders WHERE tenant_id = ? AND status = ? AND day = ?"
+		selLiveSQL = "SELECT SUM(total) FROM orders WHERE status = ? AND tenant_id = ? AND day = ?"
+		insRecSQL  = "INSERT INTO report_runs (tenant_id, status, day) VALUES (?, ?, ?)"
+		insLiveSQL = "INSERT INTO report_runs (status, tenant_id, day) VALUES (?, ?, ?)"
+	)
+	recParams := func(day string) []mysql.Parameter {
+		return []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+			{Type: uint16(mysql.FieldTypeString), Value: "paid"},
+			{Type: uint16(mysql.FieldTypeString), Value: day},
+		}
+	}
+	liveParams := func(day string) []mysql.Parameter {
+		return []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "paid"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+			{Type: uint16(mysql.FieldTypeString), Value: day},
+		}
+	}
+
+	cases := []struct {
+		name         string
+		recSQL       string
+		liveSQL      string
+		extraUnclear int
+	}{
+		{"select_walk", selRecSQL, selLiveSQL, 0},
+		{"select_index_behind_80", selRecSQL, selLiveSQL, 80},
+		{"insert_walk", insRecSQL, insLiveSQL, 0},
+		{"insert_index_behind_80", insRecSQL, insLiveSQL, 80},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mocks := make([]*models.Mock, 0, tc.extraUnclear+3)
+			d1 := mkTestMySQLExecMock(t, tc.name+"-d1", tc.recSQL, recParams("2026-11-01"), "ans-d1", base.Add(1*time.Second), nil)
+			mocks = append(mocks, d1)
+			for i := 0; i < tc.extraUnclear; i++ {
+				day := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i).Format("2006-01-02")
+				mx := mkTestMySQLExecMock(t, fmt.Sprintf("%s-extra-%02d", tc.name, i), tc.recSQL, recParams(day), fmt.Sprintf("ans-extra-%02d", i), base.Add(time.Duration(2+i)*time.Second), nil)
+				mocks = append(mocks, mx)
+			}
+			d2 := mkTestMySQLExecMock(t, tc.name+"-d2", tc.recSQL, recParams("2026-11-02"), "ans-d2", base.Add(time.Duration(2+tc.extraUnclear)*time.Second), nil)
+			mocks = append(mocks, d2)
+			if tc.extraUnclear >= 32 {
+				// Place the warmup mock after >=32 mocks so matching it triggers
+				// warmMySQLOwnTestIndex before d2 exercises the O(1) index path.
+				mocks = append(mocks, mkTestMySQLQueryMock(t, tc.name+"-warm", "SELECT 1", "warm-ok", base.Add(time.Duration(3+tc.extraUnclear)*time.Second), nil, nil))
+			}
+
+			mm := makeExactTestMySQLManager(t, "tc-"+tc.name, mocks, nil, mocks, winStart, winEnd, appNow)
+			dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: tc.liveSQL}}
+			if tc.extraUnclear >= 32 {
+				warmReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 9}, Type: "COM_QUERY"},
+					Message: &mysql.QueryPacket{Command: 0x03, Query: "SELECT 1"},
+				}}
+				if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), warmReq, mm, dc); err != nil || !ok {
+					t.Fatalf("%s warmup SELECT 1 failed: ok=%v err=%v", tc.name, ok, err)
+				}
+			}
+
+			r2, ok, examined2, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveExecReq(1, liveParams("2026-11-02")), mm, dc)
+			if err != nil || !ok || okInfo(r2) != "ans-d2" {
+				t.Fatalf("%s live d2 first: want ans-d2, got ok=%v info=%q err=%v", tc.name, ok, okInfo(r2), err)
+			}
+			if tc.extraUnclear >= 32 && examined2 != 0 {
+				t.Fatalf("%s live d2 index path examined=%d, want 0 (O(1) reorderedExactByKey)", tc.name, examined2)
+			}
+
+			r1, ok, examined1, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveExecReq(1, liveParams("2026-11-01")), mm, dc)
+			if err != nil || !ok || okInfo(r1) != "ans-d1" {
+				t.Fatalf("%s live d1 second: want ans-d1, got ok=%v info=%q err=%v", tc.name, ok, okInfo(r1), err)
+			}
+			if tc.extraUnclear >= 32 && examined1 != 0 {
+				t.Fatalf("%s live d1 index path examined=%d, want 0 (O(1) reorderedExactByKey)", tc.name, examined1)
+			}
+		})
+	}
+}
+
+// TestMySQL_ReorderedMovedDates verifies moved-date rows
+// (i)-(iv) when the WHERE filter map changes order across days (walk + index):
+//   - (i) same day: [D-1, D] recorded, live [D, D-1] -> r2, r1
+//   - (ii) next day (D+1): [D-1, D] recorded, live [D, D+1] -> r1, r2 (not swapped)
+//   - (iii) next day (D+1) last-7-days loop: all 7 match r1..r7 in order
+//   - (iv) next day (D+1) with dates known from inbound request: live [D, D-1] -> r2, r1
+func TestMySQL_ReorderedMovedDates(t *testing.T) {
+	ctx := context.Background()
+	dayD := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	dayNext := dayD.Add(24 * time.Hour)
+	winStart, winEnd := dayD.Add(-time.Minute), dayD.Add(time.Hour)
+
+	const (
+		recSQL  = "SELECT SUM(total) FROM orders WHERE tenant_id = ? AND day = ?"
+		liveSQL = "SELECT SUM(total) FROM orders WHERE day = ? AND tenant_id = ?"
+	)
+	recParams := func(day string) []mysql.Parameter {
+		return []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+			{Type: uint16(mysql.FieldTypeString), Value: day},
+		}
+	}
+	liveParams := func(day string) []mysql.Parameter {
+		return []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: day},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+		}
+	}
+	liveExecReq := func(day string) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 16}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{StatementID: 1, Parameters: liveParams(day)},
+		}}
+	}
+
+	for _, useIndex := range []bool{false, true} {
+		mode := "walk"
+		if useIndex {
+			mode = "index"
+		}
+		buildMM := func(t *testing.T, name string, core []*models.Mock, now time.Time, inboundDays []string) *proxy.MockManager {
+			t.Helper()
+			mocks := make([]*models.Mock, 0, len(core)+40)
+			mocks = append(mocks, core...)
+			if useIndex {
+				for i := 0; i < 36; i++ {
+					mocks = append(mocks, mkTestMySQLQueryMock(t, fmt.Sprintf("%s-fill-%d", name, i), fmt.Sprintf("SELECT %d", i+100), "fill", dayD.Add(time.Duration(20+i)*time.Second), nil, nil))
+				}
+				mocks = append(mocks, mkTestMySQLQueryMock(t, name+"-warm", "SELECT 1", "warm-ok", dayD.Add(time.Minute), nil, nil))
+			}
+			mm := makeExactTestMySQLManager(t, name, mocks, nil, mocks, winStart, winEnd, now)
+			if len(inboundDays) > 0 {
+				ks := dynamicval.NewKnownSet()
+				for _, d := range inboundDays {
+					ks.AddInbound(d)
+				}
+				mm.SetInboundOrigin(ks, false)
+			}
+			if useIndex {
+				warmReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 9}, Type: "COM_QUERY"},
+					Message: &mysql.QueryPacket{Command: 0x03, Query: "SELECT 1"},
+				}}
+				if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), warmReq, mm, &wire.DecodeContext{}); err != nil || !ok {
+					t.Fatalf("%s warmup failed: ok=%v err=%v", name, ok, err)
+				}
+			}
+			return mm
+		}
+
+		t.Run(mode+"_i_same_day_swapped", func(t *testing.T) {
+			r1 := mkTestMySQLExecMock(t, "md-i-r1", recSQL, recParams("2026-12-23"), "ans-r1", dayD.Add(1*time.Second), nil)
+			r2 := mkTestMySQLExecMock(t, "md-i-r2", recSQL, recParams("2026-12-24"), "ans-r2", dayD.Add(2*time.Second), nil)
+			mm := buildMM(t, "md-i-"+mode, []*models.Mock{r1, r2}, dayD.Add(time.Minute), nil)
+			dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: liveSQL}}
+			resp1, ok, ex1, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveExecReq("2026-12-24"), mm, dc)
+			if err != nil || !ok || okInfo(resp1) != "ans-r2" {
+				t.Fatalf("row (i) call 1 (D): want ans-r2, got ok=%v info=%q err=%v", ok, okInfo(resp1), err)
+			}
+			if useIndex && ex1 != 0 {
+				t.Fatalf("row (i) index call 1 examined=%d, want 0", ex1)
+			}
+			resp2, ok, _, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveExecReq("2026-12-23"), mm, dc)
+			if err != nil || !ok || okInfo(resp2) != "ans-r1" {
+				t.Fatalf("row (i) call 2 (D-1): want ans-r1, got ok=%v info=%q err=%v", ok, okInfo(resp2), err)
+			}
+		})
+
+		t.Run(mode+"_ii_next_day_moved_date", func(t *testing.T) {
+			r1 := mkTestMySQLExecMock(t, "md-ii-r1", recSQL, recParams("2026-12-23"), "ans-r1", dayD.Add(1*time.Second), nil)
+			r2 := mkTestMySQLExecMock(t, "md-ii-r2", recSQL, recParams("2026-12-24"), "ans-r2", dayD.Add(2*time.Second), nil)
+			mm := buildMM(t, "md-ii-"+mode, []*models.Mock{r1, r2}, dayNext, nil)
+			dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: liveSQL}}
+			resp1, ok, ex1, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveExecReq("2026-12-24"), mm, dc)
+			if err != nil || !ok || okInfo(resp1) != "ans-r1" {
+				t.Fatalf("row (ii) call 1 (live yesterday D): want ans-r1, got ok=%v info=%q err=%v", ok, okInfo(resp1), err)
+			}
+			if useIndex && ex1 != 0 {
+				t.Fatalf("row (ii) index call 1 examined=%d, want 0", ex1)
+			}
+			resp2, ok, ex2, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveExecReq("2026-12-25"), mm, dc)
+			if err != nil || !ok || okInfo(resp2) != "ans-r2" {
+				t.Fatalf("row (ii) call 2 (live today D+1): want ans-r2, got ok=%v info=%q err=%v", ok, okInfo(resp2), err)
+			}
+			if useIndex && ex2 != 0 {
+				t.Fatalf("row (ii) index call 2 examined=%d, want 0", ex2)
+			}
+		})
+
+		t.Run(mode+"_iii_last_7_days_loop", func(t *testing.T) {
+			core := make([]*models.Mock, 0, 7)
+			for i := 0; i < 7; i++ {
+				d := dayD.AddDate(0, 0, -(6 - i)).Format("2006-01-02")
+				core = append(core, mkTestMySQLExecMock(t, fmt.Sprintf("md-iii-r%d", i+1), recSQL, recParams(d), fmt.Sprintf("ans-r%d", i+1), dayD.Add(time.Duration(i+1)*time.Second), nil))
+			}
+			mm := buildMM(t, "md-iii-"+mode, core, dayNext, nil)
+			dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: liveSQL}}
+			for i := 0; i < 7; i++ {
+				liveDay := dayNext.AddDate(0, 0, -(6 - i)).Format("2006-01-02")
+				want := fmt.Sprintf("ans-r%d", i+1)
+				resp, ok, ex, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveExecReq(liveDay), mm, dc)
+				if err != nil || !ok || okInfo(resp) != want {
+					t.Fatalf("row (iii) day %d (%s): want %s, got ok=%v info=%q err=%v", i+1, liveDay, want, ok, okInfo(resp), err)
+				}
+				if useIndex && ex != 0 {
+					t.Fatalf("row (iii) index day %d examined=%d, want 0", i+1, ex)
+				}
+			}
+		})
+
+		t.Run(mode+"_iv_known_dates_in_request_next_day", func(t *testing.T) {
+			r1 := mkTestMySQLExecMock(t, "md-iv-r1", recSQL, recParams("2026-12-23"), "ans-r1", dayD.Add(1*time.Second), nil)
+			r2 := mkTestMySQLExecMock(t, "md-iv-r2", recSQL, recParams("2026-12-24"), "ans-r2", dayD.Add(2*time.Second), nil)
+			mm := buildMM(t, "md-iv-"+mode, []*models.Mock{r1, r2}, dayNext, []string{"2026-12-23", "2026-12-24"})
+			dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: liveSQL}}
+			resp1, ok, _, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveExecReq("2026-12-24"), mm, dc)
+			if err != nil || !ok || okInfo(resp1) != "ans-r2" {
+				t.Fatalf("row (iv) call 1 (known 2026-12-24): want ans-r2, got ok=%v info=%q err=%v", ok, okInfo(resp1), err)
+			}
+			resp2, ok, _, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), liveExecReq("2026-12-23"), mm, dc)
+			if err != nil || !ok || okInfo(resp2) != "ans-r1" {
+				t.Fatalf("row (iv) call 2 (known 2026-12-23): want ans-r1, got ok=%v info=%q err=%v", ok, okInfo(resp2), err)
+			}
+		})
+	}
+}
+
+// TestMySQL_KnownRecordedValueNeverAnsweredWithAnotherRecording verifies
+// through a real mocks.yaml loaded via mockdb and armed proxy.MockManager
+// (ServeExactTest) that a READ whose exact request exists anywhere in the set
+// (outside a test or in another test) NEVER gets another recording's answer:
+//   - Two values X and Y recorded once outside a test (COM_QUERY + COM_STMT_EXECUTE),
+//     asked X X X Y Y Y and X Y X Y -> every X gets X, every Y gets Y.
+//   - A value X recorded only in Test 1 and Y recorded in Test 2 -> Test 2 asking
+//     X is REFUSED (never gets Y's answer) across short words+number (mix-0/mix-1),
+//     ids, UUIDs, email addresses, and names.
+func TestMySQL_KnownRecordedValueNeverAnsweredWithAnotherRecording(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	pairs := []struct {
+		label string
+		valX  string
+		valY  string
+		isNum bool
+	}{
+		{"short_word_num", "mix-0", "mix-1", false},
+		{"numeric_id", "42", "99", true},
+		{"uuid", "550e8400-e29b-41d4-a716-446655440001", "6ba7b810-9dad-41d1-80b4-00c04fd43002", false},
+		{"email", "alice@example.com", "bob@example.com", false},
+		{"name", "alice", "bob", false},
+	}
+
+	writeAndLoadYAML := func(t *testing.T, mocks []*models.Mock) []*models.Mock {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "test-set-0"), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		db := mockdb.New(zap.NewNop(), dir, "mocks")
+		for _, m := range mocks {
+			if err := db.InsertMock(ctx, m, "test-set-0"); err != nil {
+				t.Fatalf("InsertMock(%s): %v", m.Name, err)
+			}
+		}
+		pools, err := db.GetTestSetMocks(ctx, "test-set-0", t0.Add(-time.Hour), t0.Add(time.Hour), nil, nil)
+		if err != nil {
+			t.Fatalf("GetTestSetMocks: %v", err)
+		}
+		all := append(append([]*models.Mock(nil), pools.AllPerTest...), pools.AllSession...)
+		if len(all) != len(mocks) {
+			t.Fatalf("load mocks.yaml: len=%d (perTest=%d session=%d), want %d", len(all), len(pools.AllPerTest), len(pools.AllSession), len(mocks))
+		}
+		return all
+	}
+
+	liveQueryReq := func(sql string) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sql) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: sql},
+		}}
+	}
+	liveExecParam := func(val string, isNum bool) mysql.Parameter {
+		if isNum {
+			var n int32
+			_, _ = fmt.Sscanf(val, "%d", &n)
+			return mysql.Parameter{Type: uint16(mysql.FieldTypeLong), Value: n}
+		}
+		return mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: val}
+	}
+	liveExecReq := func(val string, isNum bool) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 20}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{StatementID: 1, NewParamsBindFlag: 1, Parameters: []mysql.Parameter{liveExecParam(val, isNum)}},
+		}}
+	}
+
+	const prepSQL = "SELECT val FROM lookup_items WHERE lookup_key = ?"
+
+	for _, p := range pairs {
+		qX := fmt.Sprintf("SELECT val FROM lookup_items WHERE lookup_key = '%s'", p.valX)
+		qY := fmt.Sprintf("SELECT val FROM lookup_items WHERE lookup_key = '%s'", p.valY)
+		if p.isNum {
+			qX = fmt.Sprintf("SELECT val FROM lookup_items WHERE lookup_key = %s", p.valX)
+			qY = fmt.Sprintf("SELECT val FROM lookup_items WHERE lookup_key = %s", p.valY)
+		}
+
+		t.Run("outside_read_repeated_"+p.label, func(t *testing.T) {
+			raw := []*models.Mock{
+				mkTestMySQLStartupQueryMock(t, "out-q-x-"+p.label, qX, "ans-q-x", t0.Add(-10*time.Minute)),
+				mkTestMySQLStartupQueryMock(t, "out-q-y-"+p.label, qY, "ans-q-y", t0.Add(-9*time.Minute)),
+				mkTestMySQLExecMock(t, "out-e-x-"+p.label, prepSQL, []mysql.Parameter{liveExecParam(p.valX, p.isNum)}, "ans-e-x", t0.Add(-8*time.Minute), nil),
+				mkTestMySQLExecMock(t, "out-e-y-"+p.label, prepSQL, []mysql.Parameter{liveExecParam(p.valY, p.isNum)}, "ans-e-y", t0.Add(-7*time.Minute), nil),
+			}
+			for _, m := range raw {
+				m.Spec.Metadata["type"] = "config"
+				m.Spec.Metadata["scope"] = "startup"
+				m.TestModeInfo.Lifetime = models.LifetimeSession
+			}
+			loaded := writeAndLoadYAML(t, raw)
+			for _, m := range loaded {
+				m.Spec.Metadata["type"] = "config"
+				m.Spec.Metadata["scope"] = "startup"
+				m.TestModeInfo.Lifetime = models.LifetimeSession
+			}
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetMocksWithWindow(nil, loaded, t0, t0.Add(time.Minute))
+			mm.ServeExactTest("T1-outside-"+p.label, nil)
+			dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+
+			// Ask X X X Y Y Y and X Y X Y for both COM_QUERY and COM_STMT_EXECUTE.
+			for _, seq := range [][]bool{
+				{true, true, true, false, false, false},
+				{true, false, true, false},
+			} {
+				for idxCall, askX := range seq {
+					q, wantQ := qY, "ans-q-y"
+					v, wantE := p.valY, "ans-e-y"
+					if askX {
+						q, wantQ = qX, "ans-q-x"
+						v, wantE = p.valX, "ans-e-x"
+					}
+					rq, okQ, missQ, errQ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q), mm, dc)
+					if errQ != nil || !okQ || okInfo(rq) != wantQ {
+						t.Fatalf("COM_QUERY step %d (askX=%v): want %s, got ok=%v info=%q err=%v miss=%s", idxCall, askX, wantQ, okQ, okInfo(rq), errQ, missQ)
+					}
+					re, okE, missE, errE := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(v, p.isNum), mm, dc)
+					if errE != nil || !okE || okInfo(re) != wantE {
+						t.Fatalf("COM_STMT_EXECUTE step %d (askX=%v): want %s, got ok=%v info=%q err=%v miss=%s", idxCall, askX, wantE, okE, okInfo(re), errE, missE)
+					}
+				}
+			}
+		})
+
+		t.Run("test1_value_asked_in_test2_refused_"+p.label, func(t *testing.T) {
+			t1At := t0.Add(10 * time.Second)
+			t2At := t0.Add(5*time.Minute + 10*time.Second)
+			raw := []*models.Mock{
+				mkTestMySQLQueryMock(t, "t1-q-x-"+p.label, qX, "ans-t1-q-x", t1At, nil, nil),
+				mkTestMySQLExecMock(t, "t1-e-x-"+p.label, prepSQL, []mysql.Parameter{liveExecParam(p.valX, p.isNum)}, "ans-t1-e-x", t1At.Add(time.Second), nil),
+				mkTestMySQLQueryMock(t, "t2-q-y-"+p.label, qY, "ans-t2-q-y", t2At, nil, nil),
+				mkTestMySQLExecMock(t, "t2-e-y-"+p.label, prepSQL, []mysql.Parameter{liveExecParam(p.valY, p.isNum)}, "ans-t2-e-y", t2At.Add(time.Second), nil),
+			}
+			loaded := writeAndLoadYAML(t, raw)
+			t1Mocks := []*models.Mock{loaded[0], loaded[1]}
+			t2Mocks := []*models.Mock{loaded[2], loaded[3]}
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+				if kind != models.MySQL {
+					return nil
+				}
+				for _, m := range loaded {
+					mc := m
+					if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+						return nil
+					}
+				}
+				return nil
+			})
+			mm.SetMocksWithWindow(t1Mocks, nil, t0, t0.Add(time.Minute))
+			mm.ServeExactTest("T1-"+p.label, t1Mocks)
+			mm.SetMocksWithWindow(t2Mocks, nil, t0.Add(5*time.Minute), t0.Add(6*time.Minute))
+			mm.ServeExactTest("T2-"+p.label, t2Mocks)
+			dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+
+			// Asking Test 1's value X inside Test 2 MUST be REFUSED (never served Y's answer!).
+			if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(qX), mm, dc); err != nil || ok {
+				t.Fatalf("COM_QUERY Test 1 value %q asked in Test 2: want REFUSED, got ok=%v info=%q err=%v", p.valX, ok, okInfo(r), err)
+			}
+			if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(p.valX, p.isNum), mm, dc); err != nil || ok {
+				t.Fatalf("COM_STMT_EXECUTE Test 1 value %q asked in Test 2: want REFUSED, got ok=%v info=%q err=%v", p.valX, ok, okInfo(r), err)
+			}
+			// Test 2's own value Y still serves Y.
+			if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(qY), mm, dc); err != nil || !ok || okInfo(r) != "ans-t2-q-y" {
+				t.Fatalf("COM_QUERY Test 2 own value %q: want ans-t2-q-y, got ok=%v info=%q err=%v miss=%s", p.valY, ok, okInfo(r), err, miss)
+			}
+			if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(p.valY, p.isNum), mm, dc); err != nil || !ok || okInfo(r) != "ans-t2-e-y" {
+				t.Fatalf("COM_STMT_EXECUTE Test 2 own value %q: want ans-t2-e-y, got ok=%v info=%q err=%v miss=%s", p.valY, ok, okInfo(r), err, miss)
+			}
+		})
+	}
+
+	// Cross-test moved-date protection: Test 1 records day=2026-12-23 on
+	// Dec 24; Test 2 records day=2026-12-24 on Dec 24. On replay Dec 25,
+	// Test 1 asks day=2026-12-24 (yesterday) and must still serve Test 1's
+	// own recording via SameClockDistance rather than refusing.
+	t.Run("cross_test_moved_date_still_serves_own_clock_twin", func(t *testing.T) {
+		dayNext := t0.Add(24 * time.Hour)
+		const dateSQL = "SELECT SUM(total) FROM orders WHERE day = ?"
+		raw := []*models.Mock{
+			mkTestMySQLExecMock(t, "t1-day-d-1", dateSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-23"}}, "ans-t1-yest", t0.Add(10*time.Second), nil),
+			mkTestMySQLExecMock(t, "t2-day-d", dateSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24"}}, "ans-t2-today", t0.Add(5*time.Minute), nil),
+		}
+		loaded := writeAndLoadYAML(t, raw)
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return dayNext, true })
+		mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			if kind != models.MySQL {
+				return nil
+			}
+			for _, m := range loaded {
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow([]*models.Mock{loaded[0]}, nil, t0, t0.Add(time.Minute))
+		mm.ServeExactTest("T1-moved-date", []*models.Mock{loaded[0]})
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: dateSQL}}
+		r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-24", false), mm, dc)
+		if err != nil || !ok || okInfo(r) != "ans-t1-yest" {
+			t.Fatalf("Test 1 moved date 2026-12-24 on Dec 25: want ans-t1-yest, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+	})
+
+	// Known write protection: INSERT mix-0 and mix-1 recorded once each
+	// (either inside the test or outside a test). Asking mix-0, mix-0, mix-1
+	// must return own, REFUSED, own (never stealing mix-1 via Unclear), and
+	// asking Test 1's INSERT mix-0 inside Test 2 (which owns mix-1) must be
+	// REFUSED while mix-1 still gets its own answer.
+	for _, scope := range []string{"in_test", "outside_test", "cross_test"} {
+		t.Run("write_known_mix0_mix0_mix1_"+scope, func(t *testing.T) {
+			const insPrep = "INSERT INTO items(k) VALUES (?)"
+			q0 := "INSERT INTO items(k) VALUES ('mix-0')"
+			q1 := "INSERT INTO items(k) VALUES ('mix-1')"
+			raw := []*models.Mock{
+				mkTestMySQLQueryMock(t, "w-q-0-"+scope, q0, "nr-q-0", t0.Add(1*time.Second), nil, nil),
+				mkTestMySQLQueryMock(t, "w-q-1-"+scope, q1, "nr-q-1", t0.Add(2*time.Second), nil, nil),
+				mkTestMySQLExecMock(t, "w-e-0-"+scope, insPrep, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "mix-0"}}, "nr-e-0", t0.Add(3*time.Second), nil),
+				mkTestMySQLExecMock(t, "w-e-1-"+scope, insPrep, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "mix-1"}}, "nr-e-1", t0.Add(4*time.Second), nil),
+			}
+			loaded := writeAndLoadYAML(t, raw)
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+				if kind != models.MySQL {
+					return nil
+				}
+				for _, m := range loaded {
+					mc := m
+					if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+						return nil
+					}
+				}
+				return nil
+			})
+			dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: insPrep}}
+			switch scope {
+			case "in_test":
+				mm.SetMocksWithWindow(loaded, nil, t0, t0.Add(time.Minute))
+				mm.ServeExactTest("T1-write-in", loaded)
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q0), mm, dc); err != nil || !ok || okInfo(r) != "nr-q-0" {
+					t.Fatalf("COM_QUERY in_test 1st mix-0: want nr-q-0, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+				}
+				if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q0), mm, dc); err != nil || ok {
+					t.Fatalf("COM_QUERY in_test 2nd mix-0: want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+				}
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q1), mm, dc); err != nil || !ok || okInfo(r) != "nr-q-1" {
+					t.Fatalf("COM_QUERY in_test mix-1: want nr-q-1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+				}
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("mix-0", false), mm, dc); err != nil || !ok || okInfo(r) != "nr-e-0" {
+					t.Fatalf("COM_STMT_EXECUTE in_test 1st mix-0: want nr-e-0, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+				}
+				if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("mix-0", false), mm, dc); err != nil || ok {
+					t.Fatalf("COM_STMT_EXECUTE in_test 2nd mix-0: want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+				}
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("mix-1", false), mm, dc); err != nil || !ok || okInfo(r) != "nr-e-1" {
+					t.Fatalf("COM_STMT_EXECUTE in_test mix-1: want nr-e-1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+				}
+			case "outside_test":
+				for _, m := range loaded {
+					m.Spec.ReqTimestampMock = t0.Add(-10 * time.Minute)
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+				}
+				mm.SetMocksWithWindow(nil, loaded, t0, t0.Add(time.Minute))
+				mm.OpenExactTestConcurrent("T1-write-out", nil, loaded, nil)
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q0), mm, dc); err != nil || !ok || okInfo(r) != "nr-q-0" {
+					t.Fatalf("COM_QUERY outside_test 1st mix-0: want nr-q-0, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+				}
+				if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q0), mm, dc); err != nil || ok {
+					t.Fatalf("COM_QUERY outside_test 2nd mix-0: want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+				}
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q1), mm, dc); err != nil || !ok || okInfo(r) != "nr-q-1" {
+					t.Fatalf("COM_QUERY outside_test mix-1: want nr-q-1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+				}
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("mix-0", false), mm, dc); err != nil || !ok || okInfo(r) != "nr-e-0" {
+					t.Fatalf("COM_STMT_EXECUTE outside_test 1st mix-0: want nr-e-0, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+				}
+				if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("mix-0", false), mm, dc); err != nil || ok {
+					t.Fatalf("COM_STMT_EXECUTE outside_test 2nd mix-0: want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+				}
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("mix-1", false), mm, dc); err != nil || !ok || okInfo(r) != "nr-e-1" {
+					t.Fatalf("COM_STMT_EXECUTE outside_test mix-1: want nr-e-1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+				}
+			case "cross_test":
+				mm.SetMocksWithWindow([]*models.Mock{loaded[0], loaded[2]}, nil, t0, t0.Add(time.Minute))
+				mm.ServeExactTest("T1-write-cross", []*models.Mock{loaded[0], loaded[2]})
+				mm.SetMocksWithWindow([]*models.Mock{loaded[1], loaded[3]}, nil, t0.Add(5*time.Minute), t0.Add(6*time.Minute))
+				mm.ServeExactTest("T2-write-cross", []*models.Mock{loaded[1], loaded[3]})
+				if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q0), mm, dc); err != nil || ok {
+					t.Fatalf("COM_QUERY cross_test T1 mix-0 in T2: want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+				}
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q1), mm, dc); err != nil || !ok || okInfo(r) != "nr-q-1" {
+					t.Fatalf("COM_QUERY cross_test T2 own mix-1: want nr-q-1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+				}
+				if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("mix-0", false), mm, dc); err != nil || ok {
+					t.Fatalf("COM_STMT_EXECUTE cross_test T1 mix-0 in T2: want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+				}
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("mix-1", false), mm, dc); err != nil || !ok || okInfo(r) != "nr-e-1" {
+					t.Fatalf("COM_STMT_EXECUTE cross_test T2 own mix-1: want nr-e-1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+				}
+			}
+		})
+	}
+}
+
+// TestMySQL_AllNullPreparedParamsServedOnceNeverRepeatedNeverLent verifies that
+// COM_STMT_EXECUTE recordings whose parameters are ALL NULL although the
+// statement has parameters (as produced by pure-Python mysql-connector-python
+// on MySQL 8) are served at most once per own recording in recorded order with
+// a single per-set notice naming the driver issue and advising re-recording,
+// and are never repeated or lent across tests or from outside-test recordings.
+func TestMySQL_AllNullPreparedParamsServedOnceNeverRepeatedNeverLent(t *testing.T) {
+	t.Setenv("KEPLOY_REPLAY_STRICT", "1")
+	t.Setenv("KEPLOY_PROVEN", "1")
+
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	const selSQL = "SELECT val FROM kv WHERE k = ?"
+
+	okInfo := func(resp *mysql.Response) string {
+		if resp == nil {
+			return ""
+		}
+		if okp, ok := resp.Message.(*mysql.OKPacket); ok && okp != nil {
+			return okp.Info
+		}
+		return ""
+	}
+	writeAndLoad := func(t *testing.T, mocks []*models.Mock) []*models.Mock {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "test-set-0"), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		db := mockdb.New(zap.NewNop(), dir, "mocks")
+		for _, m := range mocks {
+			if err := db.InsertMock(ctx, m, "test-set-0"); err != nil {
+				t.Fatalf("InsertMock %q: %v", m.Name, err)
+			}
+		}
+		pools, err := db.GetTestSetMocks(ctx, "test-set-0", t0.Add(-time.Hour), t0.Add(time.Hour), nil, nil)
+		if err != nil {
+			t.Fatalf("GetTestSetMocks: %v", err)
+		}
+		all := append(append([]*models.Mock(nil), pools.AllPerTest...), pools.AllSession...)
+		if len(all) != len(mocks) {
+			t.Fatalf("loaded %d mocks from mocks.yaml, want %d", len(all), len(mocks))
+		}
+		return all
+	}
+	nullExecReq := func() mysql.Request {
+		return mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{
+					Header: &mysql.Header{SequenceID: 0},
+					Type:   mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE),
+				},
+				Message: &mysql.StmtExecutePacket{
+					Status:            0x17,
+					StatementID:       1,
+					IterationCount:    1,
+					ParameterCount:    1,
+					NullBitmap:        []byte{1},
+					NewParamsBindFlag: 1,
+					Parameters:        []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: nil}},
+				},
+			},
+		}
+	}
+	mkNullMock := func(t *testing.T, name, info string, ts time.Time) *models.Mock {
+		t.Helper()
+		m := mkTestMySQLExecMock(t, name, selSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: nil}}, info, ts, nil)
+		if ep, ok := m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+			ep.NullBitmap = []byte{1}
+		}
+		return m
+	}
+
+	t.Run("own_served_once_in_order_with_one_notice_never_repeated", func(t *testing.T) {
+		loaded := writeAndLoad(t, []*models.Mock{
+			mkNullMock(t, "an-own-1", "row-1", t0.Add(1*time.Second)),
+			mkNullMock(t, "an-own-2", "row-2", t0.Add(2*time.Second)),
+		})
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow(loaded, nil, t0, t0.Add(time.Minute))
+		mm.ServeExactTest("T1-allnull", loaded)
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: selSQL}}
+
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
+
+		if r, ok, miss, err := replayer.MatchForTest(ctx, logger, nullExecReq(), mm, dc); err != nil || !ok || okInfo(r) != "row-1" {
+			t.Fatalf("call 1: want row-1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, logger, nullExecReq(), mm, dc); err != nil || !ok || okInfo(r) != "row-2" {
+			t.Fatalf("call 2: want row-2, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		// Call 3 must be REFUSED: never repeated via measured-field repeat, ownRepeats,
+		// cold-cache, or read-through.
+		if r, ok, _, err := replayer.MatchForTest(ctx, logger, nullExecReq(), mm, dc); err != nil || ok {
+			t.Fatalf("call 3 (repeat after own exhausted): want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+		}
+
+		noticeCount := 0
+		for _, entry := range logs.All() {
+			if strings.Contains(entry.Message, "mysql-connector-python") && strings.Contains(entry.Message, "record again with a fixed version") {
+				noticeCount++
+			}
+		}
+		if noticeCount != 1 {
+			t.Fatalf("want exactly 1 per-set all-null driver notice, got %d (entries=%d)", noticeCount, logs.Len())
+		}
+	})
+
+	t.Run("outside_test_never_lent_to_open_test", func(t *testing.T) {
+		raw := []*models.Mock{
+			mkNullMock(t, "an-out-1", "out-row-1", t0.Add(-10*time.Minute)),
+			mkNullMock(t, "an-out-2", "out-row-2", t0.Add(-9*time.Minute)),
+		}
+		for _, m := range raw {
+			m.Spec.Metadata["type"] = "config"
+			m.Spec.Metadata["scope"] = "startup"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+		}
+		loaded := writeAndLoad(t, raw)
+		for _, m := range loaded {
+			m.Spec.Metadata["type"] = "config"
+			m.Spec.Metadata["scope"] = "startup"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow(nil, loaded, t0, t0.Add(time.Minute))
+		mm.ServeExactTest("T1-allnull-out", nil)
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: selSQL}}
+
+		if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nullExecReq(), mm, dc); err != nil || ok {
+			t.Fatalf("outside-test all-null recording lent to open test: want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+		}
+	})
+
+	t.Run("cross_test_never_lent_to_other_test", func(t *testing.T) {
+		loaded := writeAndLoad(t, []*models.Mock{
+			mkNullMock(t, "an-t1-1", "t1-row-1", t0.Add(1*time.Second)),
+		})
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow(loaded, nil, t0, t0.Add(time.Minute))
+		mm.ServeExactTest("T1-allnull-cross", loaded)
+		// Open Test 2 with no own recordings while Test 1's recording sits in pool.
+		for _, m := range loaded {
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+		}
+		mm.SetMocksWithWindow(nil, loaded, t0.Add(5*time.Minute), t0.Add(6*time.Minute))
+		mm.ServeExactTest("T2-allnull-cross", nil)
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: selSQL}}
+
+		if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nullExecReq(), mm, dc); err != nil || ok {
+			t.Fatalf("Test 1 all-null recording lent to Test 2: want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+		}
+	})
+}
+
+// TestMySQL_KnownCallCalendarClockAndMultiSetRefresh verifies calendar clock
+// preservation (day writes at 14:00/15:00 UTC, 3-day newest-first write loops,
+// YYYY-MM billing periods, this/last month ranges including reordered columns,
+// Monday weekly starts, hourly buckets, LIKE embedded dates, and daily dated
+// tables) plus multi-test-set cache invalidation on a single MockManager store.
+func TestMySQL_KnownCallCalendarClockAndMultiSetRefresh(t *testing.T) {
+	t.Setenv("KEPLOY_REPLAY_STRICT", "1")
+	t.Setenv("KEPLOY_PROVEN", "1")
+	ctx := context.Background()
+
+	okInfo := func(resp *mysql.Response) string {
+		if resp == nil {
+			return ""
+		}
+		if okp, ok := resp.Message.(*mysql.OKPacket); ok && okp != nil {
+			return okp.Info
+		}
+		return ""
+	}
+	liveQueryReq := func(sql string) mysql.Request {
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sql) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: sql},
+		}}
+	}
+	liveExecReq := func(vals ...string) mysql.Request {
+		params := make([]mysql.Parameter, len(vals))
+		for i, v := range vals {
+			params[i] = mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: v}
+		}
+		return mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 16}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status:            0x17,
+				StatementID:       1,
+				IterationCount:    1,
+				ParameterCount:    len(params),
+				NullBitmap:        make([]byte, (len(params)+7)/8),
+				NewParamsBindFlag: 1,
+				Parameters:        params,
+			},
+		}}
+	}
+	setRecorded := func(mm *proxy.MockManager, list []*models.Mock) {
+		mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			if kind != models.MySQL {
+				return nil
+			}
+			for _, m := range list {
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+	}
+
+	// 1. Moved-date writes across two tests at 14:00 UTC (text + prepared).
+	t.Run("write_moved_date_two_tests_14utc", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+		nowAt := recAt.Add(24 * time.Hour)
+		const prepSQL = "INSERT INTO daily_log (day, note) VALUES (?, 'ok')"
+		qPrev := "INSERT INTO daily_log (day, note) VALUES ('2026-12-23', 'ok')"
+		qCurr := "INSERT INTO daily_log (day, note) VALUES ('2026-12-24', 'ok')"
+		t1Q := mkTestMySQLQueryMock(t, "w14-t1-q", qPrev, "t1-q-ok", recAt.Add(1*time.Second), nil, nil)
+		t2Q := mkTestMySQLQueryMock(t, "w14-t2-q", qCurr, "t2-q-ok", recAt.Add(5*time.Minute), nil, nil)
+		t1E := mkTestMySQLExecMock(t, "w14-t1-e", prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-23"}}, "t1-e-ok", recAt.Add(2*time.Second), nil)
+		t2E := mkTestMySQLExecMock(t, "w14-t2-e", prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24"}}, "t2-e-ok", recAt.Add(5*time.Minute+time.Second), nil)
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowAt, true })
+		setRecorded(mm, []*models.Mock{t1Q, t2Q, t1E, t2E})
+		mm.SetMocksWithWindow([]*models.Mock{t1Q, t1E}, nil, recAt, recAt.Add(time.Minute))
+		mm.ServeExactTest("T1-w14", []*models.Mock{t1Q, t1E})
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(qCurr), mm, dc); err != nil || !ok || okInfo(r) != "t1-q-ok" {
+			t.Fatalf("COM_QUERY 14:00 UTC moved write: want t1-q-ok, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-24"), mm, dc); err != nil || !ok || okInfo(r) != "t1-e-ok" {
+			t.Fatalf("COM_STMT_EXECUTE 14:00 UTC moved write: want t1-e-ok, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+	})
+
+	// 2. Newest-first 3-day write loop (today, yesterday, day-2) at 15:00 UTC,
+	// both walk (<32) and warm index (>=32), text and prepared, while same-day
+	// duplicate live write stays refused.
+	for _, useIndex := range []bool{false, true} {
+		mode := "walk"
+		if useIndex {
+			mode = "index"
+		}
+		t.Run("write_3day_newest_first_15utc_"+mode, func(t *testing.T) {
+			recAt := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+			nowAt := recAt.Add(24 * time.Hour)
+			const prepSQL = "INSERT INTO rollup_log (day, note) VALUES (?, 'ok')"
+			qFor := func(d string) string { return fmt.Sprintf("INSERT INTO rollup_log (day, note) VALUES ('%s', 'ok')", d) }
+
+			recDays := []string{"2026-12-24", "2026-12-23", "2026-12-22"}
+			liveDays := []string{"2026-12-25", "2026-12-24", "2026-12-23"}
+			var own []*models.Mock
+			for i, d := range recDays {
+				own = append(own,
+					mkTestMySQLQueryMock(t, fmt.Sprintf("nf-q-%d", i), qFor(d), fmt.Sprintf("q-day-%d", i), recAt.Add(time.Duration(i+1)*time.Second), nil, nil),
+					mkTestMySQLExecMock(t, fmt.Sprintf("nf-e-%d", i), prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: d}}, fmt.Sprintf("e-day-%d", i), recAt.Add(time.Duration(i+10)*time.Second), nil),
+				)
+			}
+			if useIndex {
+				for i := 0; i < 32; i++ {
+					own = append(own, mkTestMySQLQueryMock(t, fmt.Sprintf("nf-pad-%d", i), fmt.Sprintf("SELECT %d", i+1), fmt.Sprintf("pad-%d", i), recAt.Add(time.Duration(40+i)*time.Second), nil, nil))
+				}
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowAt, true })
+			setRecorded(mm, own)
+			mm.SetMocksWithWindow(own, nil, recAt, recAt.Add(5*time.Minute))
+			mm.ServeExactTest("T1-nf-"+mode, own)
+			dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+
+			if useIndex {
+				_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mm, dc)
+			}
+			for i, d := range liveDays {
+				wantQ := fmt.Sprintf("q-day-%d", i)
+				wantE := fmt.Sprintf("e-day-%d", i)
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(qFor(d)), mm, dc); err != nil || !ok || okInfo(r) != wantQ {
+					t.Fatalf("%s COM_QUERY step %d (%s): want %s, got ok=%v info=%q err=%v miss=%s", mode, i, d, wantQ, ok, okInfo(r), err, miss)
+				}
+				if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(d), mm, dc); err != nil || !ok || okInfo(r) != wantE {
+					t.Fatalf("%s COM_STMT_EXECUTE step %d (%s): want %s, got ok=%v info=%q err=%v miss=%s", mode, i, d, wantE, ok, okInfo(r), err, miss)
+				}
+			}
+			// Repeating already-sent live write 2026-12-25 must stay refused.
+			if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-25"), mm, dc); err != nil || ok {
+				t.Fatalf("%s duplicate live write 2026-12-25: want REFUSED, got ok=%v info=%q err=%v", mode, ok, okInfo(r), err)
+			}
+		})
+	}
+
+	// 3. Billing period YYYY-MM write: 2026-12, 2026-11 -> 2027-01, 2026-12.
+	t.Run("write_billing_period_yyyy_mm", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+		nowAt := time.Date(2027, 1, 5, 15, 0, 0, 0, time.UTC)
+		const prepSQL = "INSERT INTO billing_runs (period, status) VALUES (?, 'open')"
+		m1 := mkTestMySQLExecMock(t, "bp-1", prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12"}}, "bp-curr", recAt.Add(1*time.Second), nil)
+		m2 := mkTestMySQLExecMock(t, "bp-2", prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-11"}}, "bp-prev", recAt.Add(2*time.Second), nil)
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowAt, true })
+		setRecorded(mm, []*models.Mock{m1, m2})
+		mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, recAt, recAt.Add(time.Minute))
+		mm.ServeExactTest("T1-bp", []*models.Mock{m1, m2})
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2027-01"), mm, dc); err != nil || !ok || okInfo(r) != "bp-curr" {
+			t.Fatalf("period 2027-01: want bp-curr, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12"), mm, dc); err != nil || !ok || okInfo(r) != "bp-prev" {
+			t.Fatalf("period 2026-12: want bp-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+	})
+
+	// 4. This/last month range reads across two tests, one test, and reordered
+	// columns: recorded 24 Dec ([12-01,01-01) / [11-01,12-01)), replayed 5 Jan.
+	t.Run("read_this_last_month_two_tests_one_test_and_reordered", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+		nowAt := time.Date(2027, 1, 5, 14, 0, 0, 0, time.UTC)
+		const sqlRange = "SELECT SUM(total) FROM orders WHERE created_at >= ? AND created_at < ?"
+		const sqlRangeReord = "SELECT SUM(total) FROM orders WHERE created_at < ? AND created_at >= ?"
+
+		// Two tests: A owns this month, B owns last month; on 5 Jan B asks [12-01, 01-01).
+		mA := mkTestMySQLExecMock(t, "mon-A", sqlRange, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2027-01-01"},
+		}, "ans-A-curr", recAt.Add(1*time.Second), nil)
+		mB := mkTestMySQLExecMock(t, "mon-B", sqlRange, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-11-01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-01"},
+		}, "ans-B-prev", recAt.Add(5*time.Minute), nil)
+		mm2 := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm2.Close()
+		mm2.SetAppClock(func(time.Time) (time.Time, bool) { return nowAt, true })
+		setRecorded(mm2, []*models.Mock{mA, mB})
+		mm2.SetMocksWithWindow([]*models.Mock{mB}, nil, recAt.Add(4*time.Minute), recAt.Add(6*time.Minute))
+		mm2.ServeExactTest("T-B-month", []*models.Mock{mB})
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: sqlRange}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-01", "2027-01-01"), mm2, dc); err != nil || !ok || okInfo(r) != "ans-B-prev" {
+			t.Fatalf("two-test last-month read: want ans-B-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+
+		// One test with both months AND reordered WHERE columns:
+		// Call 1 ([01-01, 02-01)) must take r1 (not r2), Call 2 ([12-01, 01-01)) takes r2.
+		r1 := mkTestMySQLExecMock(t, "mon-r1", sqlRange, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2027-01-01"},
+		}, "ans-r1", recAt.Add(1*time.Second), nil)
+		r2 := mkTestMySQLExecMock(t, "mon-r2", sqlRange, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-11-01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-01"},
+		}, "ans-r2", recAt.Add(2*time.Second), nil)
+		mm1 := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm1.Close()
+		mm1.SetAppClock(func(time.Time) (time.Time, bool) { return nowAt, true })
+		setRecorded(mm1, []*models.Mock{r1, r2})
+		mm1.SetMocksWithWindow([]*models.Mock{r1, r2}, nil, recAt, recAt.Add(time.Minute))
+		mm1.ServeExactTest("T-1-month-reord", []*models.Mock{r1, r2})
+		dcReord := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: sqlRangeReord}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2027-02-01", "2027-01-01"), mm1, dcReord); err != nil || !ok || okInfo(r) != "ans-r1" {
+			t.Fatalf("reordered month call 1: want ans-r1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2027-01-01", "2026-12-01"), mm1, dcReord); err != nil || !ok || okInfo(r) != "ans-r2" {
+			t.Fatalf("reordered month call 2: want ans-r2, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+	})
+
+	// 5. Weekly Monday starts and hourly buckets across two tests.
+	t.Run("read_monday_weekly_and_hourly_two_tests", func(t *testing.T) {
+		// Weekly Monday starts: recorded Thu 24 Dec (Mon=21 Dec, prev Mon=14 Dec),
+		// replayed Wed 30 Dec (Mon=28 Dec, prev Mon=21 Dec).
+		recW := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+		nowW := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+		const wkSQL = "SELECT SUM(qty) FROM weekly WHERE week_start = ?"
+		wA := mkTestMySQLExecMock(t, "wk-A", wkSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-21"}}, "wk-curr", recW.Add(1*time.Second), nil)
+		wB := mkTestMySQLExecMock(t, "wk-B", wkSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-14"}}, "wk-prev", recW.Add(5*time.Minute), nil)
+		mmW := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmW.Close()
+		mmW.SetAppClock(func(time.Time) (time.Time, bool) { return nowW, true })
+		setRecorded(mmW, []*models.Mock{wA, wB})
+		mmW.SetMocksWithWindow([]*models.Mock{wB}, nil, recW.Add(4*time.Minute), recW.Add(6*time.Minute))
+		mmW.ServeExactTest("T-B-wk", []*models.Mock{wB})
+		dcW := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: wkSQL}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-21"), mmW, dcW); err != nil || !ok || okInfo(r) != "wk-prev" {
+			t.Fatalf("weekly Monday start prev week: want wk-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+
+		// Hourly buckets: recorded 11:20 (this=11:00:00, prev=10:00:00),
+		// replayed 12:10 same day (prev=11:00:00).
+		recH := time.Date(2026, 12, 24, 11, 20, 0, 0, time.UTC)
+		nowH := time.Date(2026, 12, 24, 12, 10, 0, 0, time.UTC)
+		const hrSQL = "SELECT COUNT(*) FROM metrics WHERE bucket_at = ?"
+		hA := mkTestMySQLExecMock(t, "hr-A", hrSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 11:00:00"}}, "hr-curr", recH.Add(1*time.Second), nil)
+		hB := mkTestMySQLExecMock(t, "hr-B", hrSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 10:00:00"}}, "hr-prev", recH.Add(2*time.Minute), nil)
+		mmH := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmH.Close()
+		mmH.SetAppClock(func(time.Time) (time.Time, bool) { return nowH, true })
+		setRecorded(mmH, []*models.Mock{hA, hB})
+		mmH.SetMocksWithWindow([]*models.Mock{hB}, nil, recH.Add(1*time.Minute), recH.Add(3*time.Minute))
+		mmH.ServeExactTest("T-B-hr", []*models.Mock{hB})
+		dcH := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: hrSQL}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-24 11:00:00"), mmH, dcH); err != nil || !ok || okInfo(r) != "hr-prev" {
+			t.Fatalf("hourly bucket prev hour: want hr-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+	})
+
+	// 6. LIKE embedded date and daily dated table across two tests at 14:00 UTC.
+	t.Run("read_like_embedded_date_and_daily_table_14utc", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+		nowAt := recAt.Add(24 * time.Hour)
+		const likePrep = "SELECT id FROM audit WHERE created_at LIKE ?"
+		qL1 := "SELECT id FROM audit WHERE created_at LIKE '2026-12-23%'"
+		qL2 := "SELECT id FROM audit WHERE created_at LIKE '2026-12-24%'"
+		l1Q := mkTestMySQLQueryMock(t, "lk-q-1", qL1, "lk-q-yest", recAt.Add(1*time.Second), nil, nil)
+		l2Q := mkTestMySQLQueryMock(t, "lk-q-2", qL2, "lk-q-today", recAt.Add(5*time.Minute), nil, nil)
+		l1E := mkTestMySQLExecMock(t, "lk-e-1", likePrep, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-23%"}}, "lk-e-yest", recAt.Add(2*time.Second), nil)
+		l2E := mkTestMySQLExecMock(t, "lk-e-2", likePrep, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24%"}}, "lk-e-today", recAt.Add(5*time.Minute+time.Second), nil)
+
+		mmL := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmL.Close()
+		mmL.SetAppClock(func(time.Time) (time.Time, bool) { return nowAt, true })
+		setRecorded(mmL, []*models.Mock{l1Q, l2Q, l1E, l2E})
+		mmL.SetMocksWithWindow([]*models.Mock{l1Q, l1E}, nil, recAt, recAt.Add(time.Minute))
+		mmL.ServeExactTest("T1-like", []*models.Mock{l1Q, l1E})
+		dcL := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: likePrep}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(qL2), mmL, dcL); err != nil || !ok || okInfo(r) != "lk-q-yest" {
+			t.Fatalf("COM_QUERY LIKE embedded date: want lk-q-yest, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-24%"), mmL, dcL); err != nil || !ok || okInfo(r) != "lk-e-yest" {
+			t.Fatalf("COM_STMT_EXECUTE LIKE embedded date: want lk-e-yest, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+
+		// Daily dated tables events_20261223 / events_20261224 (text + prepared).
+		qT1 := "SELECT val FROM events_20261223 WHERE id = 7"
+		qT2 := "SELECT val FROM events_20261224 WHERE id = 7"
+		pT1 := "SELECT val FROM events_20261223 WHERE id = ?"
+		pT2 := "SELECT val FROM events_20261224 WHERE id = ?"
+		t1Q := mkTestMySQLQueryMock(t, "dt-q-1", qT1, "dt-q-yest", recAt.Add(1*time.Second), nil, nil)
+		t2Q := mkTestMySQLQueryMock(t, "dt-q-2", qT2, "dt-q-today", recAt.Add(5*time.Minute), nil, nil)
+		t1E := mkTestMySQLExecMock(t, "dt-e-1", pT1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "7"}}, "dt-e-yest", recAt.Add(2*time.Second), nil)
+		t2E := mkTestMySQLExecMock(t, "dt-e-2", pT2, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "7"}}, "dt-e-today", recAt.Add(5*time.Minute+time.Second), nil)
+
+		mmT := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmT.Close()
+		mmT.SetAppClock(func(time.Time) (time.Time, bool) { return nowAt, true })
+		setRecorded(mmT, []*models.Mock{t1Q, t2Q, t1E, t2E})
+		mmT.SetMocksWithWindow([]*models.Mock{t1Q, t1E}, nil, recAt, recAt.Add(time.Minute))
+		mmT.ServeExactTest("T1-dt", []*models.Mock{t1Q, t1E})
+		dcT := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: pT2}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(qT2), mmT, dcT); err != nil || !ok || okInfo(r) != "dt-q-yest" {
+			t.Fatalf("COM_QUERY daily table: want dt-q-yest, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("7"), mmT, dcT); err != nil || !ok || okInfo(r) != "dt-e-yest" {
+			t.Fatalf("COM_STMT_EXECUTE daily table: want dt-e-yest, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+	})
+
+	// 7. Three consecutive test sets on ONE MockManager store: prove the
+	// known-call set IS kept across lookups within each set (scan count stays
+	// 1 per set) AND rebuilds cleanly on Set 2 and Set 3 (never stale).
+	t.Run("three_test_sets_on_one_store_never_stale", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		dc := &wire.DecodeContext{}
+		scanCount := 0
+
+		for setIdx, prefix := range []string{"s1", "s2", "s3"} {
+			qX := fmt.Sprintf("SELECT val FROM kv WHERE k = '%s-0'", prefix)
+			qY := fmt.Sprintf("SELECT val FROM kv WHERE k = '%s-1'", prefix)
+			mX := mkTestMySQLQueryMock(t, prefix+"-x", qX, prefix+"-ans-x", t0.Add(time.Duration(setIdx*10+1)*time.Second), nil, nil)
+			mY := mkTestMySQLQueryMock(t, prefix+"-y", qY, prefix+"-ans-y", t0.Add(time.Duration(setIdx*10+2)*time.Second), nil, nil)
+			curSet := []*models.Mock{mX, mY}
+			mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+				if kind != models.MySQL {
+					return nil
+				}
+				scanCount++
+				for _, m := range curSet {
+					mc := m
+					if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+						return nil
+					}
+				}
+				return nil
+			})
+			// Open Test 2 owning only mY while mX belongs to Test 1 in this set.
+			mm.SetMocksWithWindow([]*models.Mock{mY}, nil, t0, t0.Add(time.Minute))
+			mm.ServeExactTest(prefix+"-T2", []*models.Mock{mY})
+
+			// Call 1 builds and caches the set for this RecordedSetGen; Call 2
+			// must reuse the cached set without re-scanning.
+			if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(qX), mm, dc); err != nil || ok {
+				t.Fatalf("set %s call 1: asking %s-0 in T2 must be REFUSED, got ok=%v info=%q err=%v", prefix, prefix, ok, okInfo(r), err)
+			}
+			scansAfterFirst := scanCount
+			if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(qX), mm, dc); err != nil || ok {
+				t.Fatalf("set %s call 2: asking %s-0 in T2 must be REFUSED, got ok=%v info=%q err=%v", prefix, prefix, ok, okInfo(r), err)
+			}
+			if scanCount != scansAfterFirst {
+				t.Fatalf("set %s: expected 2nd call to hit cached known-call set (scans stayed %d), got %d", prefix, scansAfterFirst, scanCount)
+			}
+			if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(qY), mm, dc); err != nil || !ok || okInfo(r) != prefix+"-ans-y" {
+				t.Fatalf("set %s: asking own %s-1: want %s-ans-y, got ok=%v info=%q err=%v miss=%s", prefix, prefix, prefix, ok, okInfo(r), err, miss)
+			}
+		}
+		if scanCount != 3 {
+			t.Fatalf("expected exactly 1 scan per test set across 3 sets, got %d", scanCount)
+		}
+	})
+
+	// 8. Last-year range (24 Dec 2026 -> 5 Jan 2027), LIKE '2025-%', IST
+	// half-hour hourly buckets (11:50 IST -> 12:10 IST), and 03:00 IST on 1 Jan.
+	t.Run("last_year_like_year_ist_hourly_and_local_midnight", func(t *testing.T) {
+		// 8a. This year / last year across two tests (reads + writes) & LIKE '2025-%'.
+		recY := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+		nowY := time.Date(2027, 1, 5, 14, 0, 0, 0, time.UTC)
+		const yrSQL = "SELECT SUM(total) FROM orders WHERE created_at >= ? AND created_at < ?"
+		const yrWriteSQL = "INSERT INTO yearly_rollup (period_start, period_end) VALUES (?, ?)"
+		const likeYrSQL = "SELECT id FROM archive WHERE period_tag LIKE ?"
+		yA := mkTestMySQLExecMock(t, "yr-A", yrSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-01-01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2027-01-01"},
+		}, "yr-curr", recY.Add(1*time.Second), nil)
+		yB := mkTestMySQLExecMock(t, "yr-B", yrSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2025-01-01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-01-01"},
+		}, "yr-prev", recY.Add(5*time.Minute), nil)
+		ywA := mkTestMySQLExecMock(t, "yrw-A", yrWriteSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-01-01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2027-01-01"},
+		}, "yrw-curr", recY.Add(2*time.Second), nil)
+		ywB := mkTestMySQLExecMock(t, "yrw-B", yrWriteSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2025-01-01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-01-01"},
+		}, "yrw-prev", recY.Add(5*time.Minute+time.Second), nil)
+		lyA := mkTestMySQLExecMock(t, "lyr-A", likeYrSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-%"}}, "lyr-curr", recY.Add(3*time.Second), nil)
+		lyB := mkTestMySQLExecMock(t, "lyr-B", likeYrSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2025-%"}}, "lyr-prev", recY.Add(5*time.Minute+2*time.Second), nil)
+
+		mmY := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmY.Close()
+		mmY.SetAppClock(func(time.Time) (time.Time, bool) { return nowY, true })
+		setRecorded(mmY, []*models.Mock{yA, yB, ywA, ywB, lyA, lyB})
+		mmY.SetMocksWithWindow([]*models.Mock{yB, ywB, lyB}, nil, recY.Add(4*time.Minute), recY.Add(6*time.Minute))
+		mmY.ServeExactTest("T-B-year", []*models.Mock{yB, ywB, lyB})
+		dcY := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: yrSQL}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-01-01", "2027-01-01"), mmY, dcY); err != nil || !ok || okInfo(r) != "yr-prev" {
+			t.Fatalf("last-year read: want yr-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		dcYW := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: yrWriteSQL}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-01-01", "2027-01-01"), mmY, dcYW); err != nil || !ok || okInfo(r) != "yrw-prev" {
+			t.Fatalf("last-year write: want yrw-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		dcLY := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: likeYrSQL}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-%"), mmY, dcLY); err != nil || !ok || okInfo(r) != "lyr-prev" {
+			t.Fatalf("LIKE year prefix: want lyr-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+
+		// 8b. IST (+05:30) half-hour hourly buckets (11:50 IST = 06:20 UTC -> 12:10 IST = 06:40 UTC).
+		recIST := time.Date(2026, 12, 24, 6, 20, 0, 0, time.UTC)
+		nowIST := time.Date(2026, 12, 24, 6, 40, 0, 0, time.UTC)
+		const hrSQL = "SELECT COUNT(*) FROM metrics WHERE local_hour = ?"
+		ihA := mkTestMySQLExecMock(t, "ist-A", hrSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 11:00:00"}}, "ist-curr", recIST.Add(1*time.Second), nil)
+		ihB := mkTestMySQLExecMock(t, "ist-B", hrSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 10:00:00"}}, "ist-prev", recIST.Add(2*time.Minute), nil)
+		mmI := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmI.Close()
+		mmI.SetAppClock(func(time.Time) (time.Time, bool) { return nowIST, true })
+		setRecorded(mmI, []*models.Mock{ihA, ihB})
+		mmI.SetMocksWithWindow([]*models.Mock{ihB}, nil, recIST.Add(1*time.Minute), recIST.Add(3*time.Minute))
+		mmI.ServeExactTest("T-B-ist-hr", []*models.Mock{ihB})
+		dcI := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: hrSQL}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-24 11:00:00"), mmI, dcI); err != nil || !ok || okInfo(r) != "ist-prev" {
+			t.Fatalf("IST 11:50->12:10 hourly bucket: want ist-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+
+		// 8c. 03:00 IST on 1 Jan 2027 (= 2026-12-31 21:30 UTC) local midnight month edge.
+		recMid := time.Date(2026, 12, 1, 21, 30, 0, 0, time.UTC)
+		nowMid := time.Date(2026, 12, 31, 21, 30, 0, 0, time.UTC)
+		mMidA := mkTestMySQLExecMock(t, "mid-A", yrSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2027-01-01"},
+		}, "mid-curr", recMid.Add(1*time.Second), nil)
+		mMidB := mkTestMySQLExecMock(t, "mid-B", yrSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-11-01"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-01"},
+		}, "mid-prev", recMid.Add(5*time.Minute), nil)
+		mmM := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmM.Close()
+		mmM.SetAppClock(func(time.Time) (time.Time, bool) { return nowMid, true })
+		setRecorded(mmM, []*models.Mock{mMidA, mMidB})
+		mmM.SetMocksWithWindow([]*models.Mock{mMidB}, nil, recMid.Add(4*time.Minute), recMid.Add(6*time.Minute))
+		mmM.ServeExactTest("T-B-ist-mid", []*models.Mock{mMidB})
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-01", "2027-01-01"), mmM, dcY); err != nil || !ok || okInfo(r) != "mid-prev" {
+			t.Fatalf("03:00 IST Jan 1 last-month read: want mid-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+	})
+
+	// 9. Outside-test writenew: INSERT mix-0 & mix-1 recorded outside a test;
+	// test sends mix-0 then never-recorded mix-2 -> mix-2 MUST be REFUSED
+	// (never steals mix-1 via Unclear). For UUIDs (uuid-0 & uuid-1 outside),
+	// never-recorded uuid-2 may take uuid-1 ONLY with a per-set notice.
+	t.Run("writenew_short_refused_and_uuid_emits_notice", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+		const insPrep = "INSERT INTO items(k) VALUES (?)"
+
+		// 9a. Short text mix-0 / mix-1 -> mix-2 MUST be REFUSED (query + prepared).
+		q0 := "INSERT INTO items(k) VALUES ('mix-0')"
+		q1 := "INSERT INTO items(k) VALUES ('mix-1')"
+		q2 := "INSERT INTO items(k) VALUES ('mix-2')"
+		shortOut := []*models.Mock{
+			mkTestMySQLQueryMock(t, "wn-sq-0", q0, "nr-sq-0", t0.Add(-10*time.Minute), nil, nil),
+			mkTestMySQLQueryMock(t, "wn-sq-1", q1, "nr-sq-1", t0.Add(-9*time.Minute), nil, nil),
+			mkTestMySQLExecMock(t, "wn-se-0", insPrep, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "mix-0"}}, "nr-se-0", t0.Add(-8*time.Minute), nil),
+			mkTestMySQLExecMock(t, "wn-se-1", insPrep, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "mix-1"}}, "nr-se-1", t0.Add(-7*time.Minute), nil),
+		}
+		for _, m := range shortOut {
+			m.Spec.Metadata["scope"] = "startup"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+		}
+		setOrigin := func(mm *proxy.MockManager, list []*models.Mock) {
+			setRecorded(mm, list)
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				for _, m := range list {
+					mc := m
+					if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+						return nil
+					}
+				}
+				return nil
+			})
+		}
+		setEmptyInbound := func(mm *proxy.MockManager) {
+			emptyKS := dynamicval.NewKnownSet()
+			emptyKS.Freeze()
+			mm.SetInboundOrigin(emptyKS, false)
+		}
+		mmS := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmS.Close()
+		setOrigin(mmS, shortOut)
+		mmS.SetMocksWithWindow(nil, shortOut, models.BaseTime, t0.Add(time.Hour))
+		mmS.SetMocksWithWindow(nil, shortOut, t0, t0.Add(time.Minute))
+		mmS.OpenExactTestConcurrent("T1-wn-short", nil, shortOut, nil)
+		setEmptyInbound(mmS)
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: insPrep}}
+
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q0), mmS, dc); err != nil || !ok || okInfo(r) != "nr-sq-0" {
+			t.Fatalf("COM_QUERY short.writenew mix-0: want nr-sq-0, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q2), mmS, dc); err != nil || ok {
+			t.Fatalf("COM_QUERY short.writenew never-recorded mix-2: want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("mix-0"), mmS, dc); err != nil || !ok || okInfo(r) != "nr-se-0" {
+			t.Fatalf("COM_STMT_EXECUTE short.writenew mix-0: want nr-se-0, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("mix-2"), mmS, dc); err != nil || ok {
+			t.Fatalf("COM_STMT_EXECUTE short.writenew never-recorded mix-2: want REFUSED, got ok=%v info=%q err=%v", ok, okInfo(r), err)
+		}
+
+		// 9b. UUID uuid-0 / uuid-1 -> never-recorded uuid-2 takes uuid-1 WITH notice.
+		// Use distinct UUIDs for COM_QUERY vs COM_STMT_EXECUTE so neither UUID
+		// has RecClearCount > 1 in the same staged set.
+		u0 := "0b6f7f0e-3a52-4c1b-9d57-1f2a6c9e4d10"
+		u1 := "c4a1d9b2-7e63-4f08-8a2c-5b9e0d7f3a21"
+		u2 := "7e2d5c48-91ab-4d3f-b6e0-2c8f1a4b5d32"
+		ue0 := "d9a4c7e2-5b18-4f31-8c62-3e91a0b4d528"
+		ue1 := "f382b619-c04e-4a75-9d13-7b64e8c20f91"
+		ue2 := "4c71e935-2a8d-4e06-b594-8f23c1d6a704"
+		uq0 := fmt.Sprintf("INSERT INTO items_u(k) VALUES ('%s')", u0)
+		uq1 := fmt.Sprintf("INSERT INTO items_u(k) VALUES ('%s')", u1)
+		uq2 := fmt.Sprintf("INSERT INTO items_u(k) VALUES ('%s')", u2)
+		const insPrepU = "INSERT INTO items_u_prep(k) VALUES (?)"
+		uuidOut := []*models.Mock{
+			mkTestMySQLQueryMock(t, "wn-uq-0", uq0, "nr-uq-0", t0.Add(-10*time.Minute), nil, nil),
+			mkTestMySQLQueryMock(t, "wn-uq-1", uq1, "nr-uq-1", t0.Add(-9*time.Minute), nil, nil),
+			mkTestMySQLExecMock(t, "wn-ue-0", insPrepU, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: ue0}}, "nr-ue-0", t0.Add(-8*time.Minute), nil),
+			mkTestMySQLExecMock(t, "wn-ue-1", insPrepU, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: ue1}}, "nr-ue-1", t0.Add(-7*time.Minute), nil),
+		}
+		for _, m := range uuidOut {
+			m.Spec.Metadata["scope"] = "startup"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+		}
+		mmU := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmU.Close()
+		setOrigin(mmU, uuidOut)
+		mmU.SetMocksWithWindow(nil, uuidOut, models.BaseTime, t0.Add(time.Hour))
+		mmU.SetMocksWithWindow(nil, uuidOut, t0, t0.Add(time.Minute))
+		mmU.OpenExactTestConcurrent("T1-wn-uuid", nil, uuidOut, nil)
+		setEmptyInbound(mmU)
+		dcU := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: insPrepU}}
+
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
+		if r, ok, miss, err := replayer.MatchForTest(ctx, logger, liveQueryReq(uq0), mmU, dcU); err != nil || !ok || okInfo(r) != "nr-uq-0" {
+			t.Fatalf("COM_QUERY uuid.writenew u0: want nr-uq-0, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, logger, liveQueryReq(uq2), mmU, dcU); err != nil || !ok || okInfo(r) != "nr-uq-1" {
+			t.Fatalf("COM_QUERY uuid.writenew u2: want nr-uq-1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, logger, liveExecReq(ue0), mmU, dcU); err != nil || !ok || okInfo(r) != "nr-ue-0" {
+			t.Fatalf("COM_STMT_EXECUTE uuid.writenew ue0: want nr-ue-0, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, logger, liveExecReq(ue2), mmU, dcU); err != nil || !ok || okInfo(r) != "nr-ue-1" {
+			t.Fatalf("COM_STMT_EXECUTE uuid.writenew ue2: want nr-ue-1, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		noticeCount := 0
+		for _, entry := range logs.All() {
+			if strings.Contains(entry.Message, "mysql replay notice") {
+				noticeCount++
+			}
+		}
+		if noticeCount < 2 {
+			t.Fatalf("uuid.writenew expected >=2 mysql replay notices (query + prepared), got %d", noticeCount)
+		}
+	})
+
+	// 10. Calendar and reordered IN-list coverage: Sunday week starts (read + write), midnight epochs,
+	// WEEKDAY(start)+1 unnamed expression numbers, US DST timestamp & HH:00
+	// without seconds, and known READ with reordered IN(...) lists (size 2 and
+	// size 100, text + prepared) across two tests.
+	t.Run("sunday_week_epochs_weekday_dst_and_reordered_in_list_known_read", func(t *testing.T) {
+		// 10a. Sunday week starts (Thu 24 Dec: A=12-20, B=12-13 -> Sun 27 Dec: B asks 12-20).
+		recSun := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+		nowSun := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+		const sunR = "SELECT SUM(qty) FROM weekly_sun WHERE week_start = ?"
+		const sunW = "INSERT INTO weekly_sun (week_start, total) VALUES (?, 10)"
+		srA := mkTestMySQLExecMock(t, "sun-r-A", sunR, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-20"}}, "sun-r-curr", recSun.Add(1*time.Second), nil)
+		srB := mkTestMySQLExecMock(t, "sun-r-B", sunR, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-13"}}, "sun-r-prev", recSun.Add(5*time.Minute), nil)
+		swA := mkTestMySQLExecMock(t, "sun-w-A", sunW, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-20"}}, "sun-w-curr", recSun.Add(2*time.Second), nil)
+		swB := mkTestMySQLExecMock(t, "sun-w-B", sunW, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-13"}}, "sun-w-prev", recSun.Add(5*time.Minute+time.Second), nil)
+		mmSun := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmSun.Close()
+		mmSun.SetAppClock(func(time.Time) (time.Time, bool) { return nowSun, true })
+		setRecorded(mmSun, []*models.Mock{srA, srB, swA, swB})
+		mmSun.SetMocksWithWindow([]*models.Mock{srB, swB}, nil, recSun.Add(4*time.Minute), recSun.Add(6*time.Minute))
+		mmSun.ServeExactTest("T-B-sun", []*models.Mock{srB, swB})
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-20"), mmSun, &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: sunR}}); err != nil || !ok || okInfo(r) != "sun-r-prev" {
+			t.Fatalf("Sunday week read: want sun-r-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-20"), mmSun, &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: sunW}}); err != nil || !ok || okInfo(r) != "sun-w-prev" {
+			t.Fatalf("Sunday week write: want sun-w-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+
+		// 10b. Midnight Unix epochs (1798070400 vs 1797984000, text + prepared)
+		// and WEEKDAY(start)+1 = N (4 vs 5, text + prepared), plus US DST & HH:00.
+		recD := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+		nowD := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+		const epSQL = "SELECT COUNT(*) FROM events WHERE day_epoch = ?"
+		const wdSQL = "SELECT id FROM shifts WHERE WEEKDAY(start_at) + 1 = ?"
+		const dstSQL = "SELECT SUM(total) FROM orders WHERE created_at >= ?"
+		const hmSQL = "SELECT COUNT(*) FROM metrics WHERE hour_bucket = ?"
+		epA := mkTestMySQLExecMock(t, "ep-A", epSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1798070400)}}, "ep-curr", recD.Add(1*time.Second), nil)
+		epB := mkTestMySQLExecMock(t, "ep-B", epSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1797984000)}}, "ep-prev", recD.Add(5*time.Minute), nil)
+		wdA := mkTestMySQLExecMock(t, "wd-A", wdSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLong), Value: int32(5)}}, "wd-fri", recD.Add(2*time.Second), nil)
+		wdB := mkTestMySQLExecMock(t, "wd-B", wdSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLong), Value: int32(4)}}, "wd-thu", recD.Add(5*time.Minute+time.Second), nil)
+		dstA := mkTestMySQLExecMock(t, "dst-A", dstSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-01 05:00:00"}}, "dst-curr", recD.Add(3*time.Second), nil)
+		dstB := mkTestMySQLExecMock(t, "dst-B", dstSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-11-01 04:00:00"}}, "dst-prev", recD.Add(5*time.Minute+2*time.Second), nil)
+		hmA := mkTestMySQLExecMock(t, "hm-A", hmSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 12:00"}}, "hm-curr", recD.Add(4*time.Second), nil)
+		hmB := mkTestMySQLExecMock(t, "hm-B", hmSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 11:00"}}, "hm-prev", recD.Add(5*time.Minute+3*time.Second), nil)
+
+		mmD := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmD.Close()
+		mmD.SetAppClock(func(time.Time) (time.Time, bool) { return nowD, true })
+		setRecorded(mmD, []*models.Mock{epA, epB, wdA, wdB, dstA, dstB, hmA, hmB})
+		mmD.SetMocksWithWindow([]*models.Mock{epB, wdB, dstB, hmB}, nil, recD.Add(4*time.Minute), recD.Add(6*time.Minute))
+		mmD.ServeExactTest("T-B-misc-cal", []*models.Mock{epB, wdB, dstB, hmB})
+
+		epReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 16}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status: 0x17, StatementID: 1, IterationCount: 1, ParameterCount: 1, NullBitmap: []byte{0}, NewParamsBindFlag: 1,
+				Parameters: []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1798070400)}},
+			},
+		}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), epReq, mmD, &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: epSQL}}); err != nil || !ok || okInfo(r) != "ep-prev" {
+			t.Fatalf("midnight epoch known read: want ep-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		wdReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 16}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status: 0x17, StatementID: 1, IterationCount: 1, ParameterCount: 1, NullBitmap: []byte{0}, NewParamsBindFlag: 1,
+				Parameters: []mysql.Parameter{{Type: uint16(mysql.FieldTypeLong), Value: int32(5)}},
+			},
+		}}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), wdReq, mmD, &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: wdSQL}}); err != nil || !ok || okInfo(r) != "wd-thu" {
+			t.Fatalf("WEEKDAY(start)+1 known read: want wd-thu, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-01 05:00:00"), mmD, &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: dstSQL}}); err != nil || !ok || okInfo(r) != "dst-prev" {
+			t.Fatalf("US DST timestamp known read: want dst-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+		if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq("2026-12-24 12:00"), mmD, &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: hmSQL}}); err != nil || !ok || okInfo(r) != "hm-prev" {
+			t.Fatalf("HH:00 no-seconds bucket known read: want hm-prev, got ok=%v info=%q err=%v miss=%s", ok, okInfo(r), err, miss)
+		}
+
+		// 10c. Reordered IN(...) list known READ across two tests (size 2 & 100, text + prepared).
+		for _, n := range []int{2, 100} {
+			ph := make([]string, n)
+			fwdStr := make([]string, n)
+			revStr := make([]string, n)
+			fwdParams := make([]mysql.Parameter, n)
+			revParams := make([]mysql.Parameter, n)
+			for i := 0; i < n; i++ {
+				ph[i] = "?"
+				vFwd := i + 1
+				vRev := n - i
+				fwdStr[i] = fmt.Sprintf("%d", vFwd)
+				revStr[i] = fmt.Sprintf("%d", vRev)
+				fwdParams[i] = mysql.Parameter{Type: uint16(mysql.FieldTypeLong), Value: int32(vFwd)}
+				revParams[i] = mysql.Parameter{Type: uint16(mysql.FieldTypeLong), Value: int32(vRev)}
+			}
+			inPrep := fmt.Sprintf("SELECT id, stock FROM products WHERE id IN (%s)", strings.Join(ph, ", "))
+			inQFwd := fmt.Sprintf("SELECT id, stock FROM products WHERE id IN (%s)", strings.Join(fwdStr, ", "))
+			inQRev := fmt.Sprintf("SELECT id, stock FROM products WHERE id IN (%s)", strings.Join(revStr, ", "))
+			t1Q := mkTestMySQLQueryMock(t, fmt.Sprintf("in%d-t1-q", n), inQFwd, "stock-5-q", recD.Add(1*time.Second), nil, nil)
+			t3Q := mkTestMySQLQueryMock(t, fmt.Sprintf("in%d-t3-q", n), inQRev, "stock-4-q", recD.Add(5*time.Minute), nil, nil)
+			t1E := mkTestMySQLExecMock(t, fmt.Sprintf("in%d-t1-e", n), inPrep, fwdParams, "stock-5-e", recD.Add(2*time.Second), nil)
+			t3E := mkTestMySQLExecMock(t, fmt.Sprintf("in%d-t3-e", n), inPrep, revParams, "stock-4-e", recD.Add(5*time.Minute+time.Second), nil)
+
+			mmIn := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mmIn.Close()
+			setRecorded(mmIn, []*models.Mock{t1Q, t3Q, t1E, t3E})
+			mmIn.SetMocksWithWindow([]*models.Mock{t1Q, t1E}, nil, recD, recD.Add(time.Minute))
+			mmIn.ServeExactTest(fmt.Sprintf("T1-in-%d", n), []*models.Mock{t1Q, t1E})
+			dcIn := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: inPrep}}
+
+			if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(inQRev), mmIn, dcIn); err != nil || !ok || okInfo(r) != "stock-5-q" {
+				t.Fatalf("IN(%d) COM_QUERY reordered known read: want stock-5-q, got ok=%v info=%q err=%v miss=%s", n, ok, okInfo(r), err, miss)
+			}
+			inEReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 16}, Type: "COM_STMT_EXECUTE"},
+				Message: &mysql.StmtExecutePacket{
+					Status: 0x17, StatementID: 1, IterationCount: 1, ParameterCount: n, NullBitmap: make([]byte, (n+7)/8), NewParamsBindFlag: 1,
+					Parameters: revParams,
+				},
+			}}
+			if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), inEReq, mmIn, dcIn); err != nil || !ok || okInfo(r) != "stock-5-e" {
+				t.Fatalf("IN(%d) COM_STMT_EXECUTE reordered known read: want stock-5-e, got ok=%v info=%q err=%v miss=%s", n, ok, okInfo(r), err, miss)
+			}
 		}
 	})
 }

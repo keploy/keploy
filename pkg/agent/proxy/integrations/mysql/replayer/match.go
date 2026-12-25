@@ -699,7 +699,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				if repeats := ownRepeats(ctx, req, held, own, decodeCtx, noiseEngine, userBodyNoise, 0); len(repeats) > 0 {
 					for i := len(repeats) - 1; i >= 0; i-- {
 						r := repeats[i]
-						if r != nil && r.Name != "" && sg.MockSpent(r.Name) && len(r.Spec.MySQLResponses) > 0 {
+						if r != nil && r.Name != "" && sg.MockSpent(r.Name) && len(r.Spec.MySQLResponses) > 0 && !mysqlMockAllRecordedParamsNull(r) {
 							var readSQL string
 							switch req.Header.Type {
 							case comQuery:
@@ -723,12 +723,19 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				}
 			}
 		}
-		if ccResp, hit := tryMySQLColdCacheRead(ctx, logger, req, held, decodeCtx, noiseEngine, userBodyNoise, restaged); hit {
-			return ccResp, true, nil, nil
+		allNullLiveExec := req.Header != nil && req.Header.Type == comStmtExecute
+		if allNullLiveExec {
+			ep, _ := req.Message.(*mysql.StmtExecutePacket)
+			allNullLiveExec = mysqlExecAllRecordedParamsNull(ep)
 		}
-		if !hidden && (miss == nil || (miss.matchPhase != models.MatchPhaseStrict && miss.strictRejected == 0)) {
-			if rtResp, hit := tryReadThrough(logger, req, decodeCtx, held); hit {
-				return rtResp, true, nil, nil
+		if !allNullLiveExec {
+			if ccResp, hit := tryMySQLColdCacheRead(ctx, logger, req, held, decodeCtx, noiseEngine, userBodyNoise, restaged); hit {
+				return ccResp, true, nil, nil
+			}
+			if !hidden && (miss == nil || (miss.matchPhase != models.MatchPhaseStrict && miss.strictRejected == 0)) {
+				if rtResp, hit := tryReadThrough(logger, req, decodeCtx, held); hit {
+					return rtResp, true, nil, nil
+				}
 			}
 		}
 	}
@@ -2322,13 +2329,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		dmlWindowMatches   []*models.Mock
 	)
 	if exactServing && !outside && !opts.fullScan && !opts.wholeWalk && opts.probed == nil && !opts.exactOnly &&
-		bound == nil && (noiseEngine == nil || !noiseEngine.DetectionEnabled()) &&
+		(noiseEngine == nil || !noiseEngine.DetectionEnabled()) &&
 		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
 		hasMySQLOwnTestIndex(mockDb) {
 		fast := tryMySQLOwnTestIndexFastPath(
 			ctx, logger, mockDb, keyReader, req, decodeCtx, gate, &live, liveExec, liveStatementParams,
 			liveStatement, liveStmtQuery, execParamKey, execFallbackKey, userBodyNoise, noiseEngine,
-			txAgrees, isAhead, opts.refused,
+			txAgrees, isAhead, opts.refused, bound,
 		)
 		if fast.repeatResp != nil {
 			return fast.repeatResp, true, nil, nil
@@ -2361,6 +2368,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 			if fast.usedMask {
 				noteMySQLMaskedServe(logger, mockDb, fast.mock.Name)
+			}
+			if sameStatementOnly && mysqlMockAllRecordedParamsNull(fast.mock) {
+				markMySQLOwnTestIndexConsumed(mockDb, fast.mock.Name)
+				noticeMySQLAllNullParamsOnce(logger, mockDb, sqlLogShape(liveStmtQuery))
 			}
 			if len(fast.mock.Noise) > 0 {
 				recordMySQLMaskedPairs(mockDb, req, fast.mock, liveExec, liveStatementParams, statementQuery)
@@ -2659,6 +2670,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							if sameStatementOnly && !gate.allowsLiterals(mock) {
 								if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
 									queryLiteralCands = append(queryLiteralCands, mock)
+								}
+								if !opts.exactOnly && sqlCouldDifferInReorderedWriteCols(recordedIdentity, live.identity) {
+									if len(queryReorderedCands) < maxUniqueFitCandidates || testsOwn(mock) {
+										queryReorderedCands = append(queryReorderedCands, mock)
+									}
 								}
 								continue
 							}
@@ -3011,6 +3027,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								matchedResp, matchedMock, stmtMatched = execAuthFallbackResp, execAuthFallbackMock, true
 								break
 							}
+							if sameStatementOnly && mysqlExecAllRecordedParamsNull(expMsg) {
+								continue
+							}
 							if defExecMockTest == nil {
 								defExecRespTest, defExecMockTest = &mock.Spec.MySQLResponses[0], mock
 							}
@@ -3021,6 +3040,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								}
 								matchedResp, matchedMock, stmtMatched = execAuthFallbackResp, execAuthFallbackMock, true
 								break
+							}
+							if sameStatementOnly && !outside && mysqlExecAllRecordedParamsNull(expMsg) {
+								continue
 							}
 							if rank := outsideGapRank(mock); defExecMock == nil || rank < defExecRank {
 								defExecResp, defExecMock, defExecRank = &mock.Spec.MySQLResponses[0], mock, rank
@@ -3065,7 +3087,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							if len(execDynTableCands) < maxUniqueFitCandidates || testsOwn(mock) {
 								execDynTableCands = append(execDynTableCands, mock)
 							}
-						} else if sameStatementOnly && !opts.exactOnly && !isAhead(mock) && !ev.rejectedMask && !queryExact && sqlCouldDifferInReorderedWriteCols(expectedQuery, liveStmtQuery) {
+						} else if sameStatementOnly && !opts.exactOnly && !isAhead(mock) && !queryExact && sqlCouldDifferInReorderedWriteCols(expectedQuery, liveStmtQuery) {
 							if len(execReorderedCands) < maxUniqueFitCandidates || testsOwn(mock) {
 								execReorderedCands = append(execReorderedCands, mock)
 							}
@@ -3344,10 +3366,36 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			matchedResp, matchedMock = pickMaskedQueryCand(mockDb, cands, fbResp, fbMock, liveSQL)
 		}
 	}
+	// Known-recorded-call guard: when an exact matching recording for req
+	// exists anywhere in the staged set (used, unused, outside a test, or in
+	// another test), the live value is known, not app-made:
+	// - READ: never fit against another recording unless every differing
+	//   literal/parameter/table is a calendar date/period at the exact same
+	//   clock distance (pickMySQLClockDistanceMock / DynamicTableMock).
+	// - WRITE: when not yet sent by this test (!writeRepeatRefused), check
+	//   calendar clock-distance own twins first, then allow only own
+	//   app-made/measured/order diffs (never VerdictUnclear or lending);
+	//   same-test repeated writes stay refused.
+	knownRecordedChecked := false
+	knownRecordedCall := false
+	isKnownRecordedCall := func() bool {
+		if !knownRecordedChecked {
+			knownRecordedChecked = true
+			if sameStatementOnly {
+				knownRecordedCall = mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx)
+			}
+		}
+		return knownRecordedCall
+	}
+	isKnownRecordedRead := func() bool {
+		return !mysqlCommandIsWrite(req, decodeCtx) && isKnownRecordedCall()
+	}
+	isKnownRecordedWrite := func() bool {
+		return mysqlCommandIsWrite(req, decodeCtx) && isKnownRecordedCall()
+	}
 	// Excused-drift matching for COM_QUERY inline literals & read attributes:
-	// Door (b) (answered exact own recording) runs BEFORE Door (d) look-alikes
-	// so d1,d1,d2 returns 1,1,2 for reads and 1,refused,2 for writes without
-	// stealing an unused look-alike.
+	// answered exact own recording runs BEFORE look-alikes so d1,d1,d2 returns
+	// 1,1,2 for reads and 1,refused,2 for writes without stealing a look-alike.
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && sameStatementOnly && !opts.exactOnly && len(queryLiteralCands) > 0 {
 		writeRepeatRefused := false
 		if opts.probed == nil && opts.checkSpentExactOwn != nil {
@@ -3366,8 +3414,41 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			if qp != nil {
 				sqlText = qp.Query
 			}
-			if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, orderMySQLCandsByOwnAuth(mockDb, queryLiteralCands, decodeCtx), testsOwn, sqlText, req, writeRepeatRefused, opts.probed != nil); pick.mock != nil {
-				matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+			orderedCands := orderMySQLCandsByOwnAuth(mockDb, queryLiteralCands, decodeCtx)
+			if isKnownRecordedRead() {
+				if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, false); m != nil {
+					matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
+				} else if m := pickMySQLOrderOnlyOwnMock(ctx, gate, &gate.literalVerdicts, literalsLeftOut, orderedCands, testsOwn, liveStatement, req); m != nil {
+					matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
+				} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStatement, req, false, false); len(calCands) > 0 {
+					if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, calCands, testsOwn, sqlText, req, false, opts.probed != nil); pick.mock != nil {
+						matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+					}
+				} else if calDyn := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStatement, req, false, true); len(calDyn) > 0 {
+					if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, calDyn, testsOwn, sqlText, req, false, opts.probed != nil); pick.mock != nil {
+						matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+					}
+				}
+			} else {
+				knownWrite := isKnownRecordedWrite()
+				if !writeRepeatRefused && knownWrite {
+					if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, false); m != nil {
+						matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
+					} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStatement, req, false, false); len(calCands) > 0 {
+						if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, calCands, testsOwn, sqlText, req, false, opts.probed != nil); pick.mock != nil {
+							matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+						}
+					} else if calDyn := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStatement, req, false, true); len(calDyn) > 0 {
+						if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, calDyn, testsOwn, sqlText, req, false, opts.probed != nil); pick.mock != nil {
+							matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+						}
+					}
+				}
+				if matchedMock == nil {
+					if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, orderedCands, testsOwn, sqlText, req, writeRepeatRefused || knownWrite, opts.probed != nil); pick.mock != nil {
+						matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+					}
+				}
 			}
 		}
 	}
@@ -3384,8 +3465,31 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 		}
 		if matchedMock == nil {
-			if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, orderMySQLCandsByOwnAuth(mockDb, queryReorderedCands, decodeCtx), testsOwn, liveStatement, req, writeRepeatRefused, opts.probed != nil); pick.mock != nil {
-				matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+			orderedCands := orderMySQLCandsByOwnAuth(mockDb, queryReorderedCands, decodeCtx)
+			if isKnownRecordedRead() {
+				if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, true); m != nil {
+					matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
+				} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStatement, req, true, false); len(calCands) > 0 {
+					if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, calCands, testsOwn, liveStatement, req, false, opts.probed != nil); pick.mock != nil {
+						matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+					}
+				}
+			} else {
+				knownWrite := isKnownRecordedWrite()
+				if !writeRepeatRefused && knownWrite {
+					if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, true); m != nil {
+						matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
+					} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStatement, req, true, false); len(calCands) > 0 {
+						if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, calCands, testsOwn, liveStatement, req, false, opts.probed != nil); pick.mock != nil {
+							matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+						}
+					}
+				}
+				if matchedMock == nil {
+					if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, orderedCands, testsOwn, liveStatement, req, writeRepeatRefused || knownWrite, opts.probed != nil); pick.mock != nil {
+						matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+					}
+				}
 			}
 		}
 	}
@@ -3402,7 +3506,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 		}
 		if matchedMock == nil {
-			if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, nil, orderMySQLCandsByOwnAuth(mockDb, prepDynTableCands, decodeCtx), testsOwn, liveStatement, req, writeRepeatRefused, opts.probed != nil); pick.mock != nil {
+			if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, nil, orderMySQLCandsByOwnAuth(mockDb, prepDynTableCands, decodeCtx), testsOwn, liveStatement, req, writeRepeatRefused || isKnownRecordedWrite(), opts.probed != nil); pick.mock != nil {
 				matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
 			}
 		}
@@ -3420,7 +3524,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 		}
 		if matchedMock == nil {
-			if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, orderMySQLCandsByOwnAuth(mockDb, prepReorderedCands, decodeCtx), testsOwn, liveStatement, req, writeRepeatRefused, opts.probed != nil); pick.mock != nil {
+			if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, orderMySQLCandsByOwnAuth(mockDb, prepReorderedCands, decodeCtx), testsOwn, liveStatement, req, writeRepeatRefused || isKnownRecordedWrite(), opts.probed != nil); pick.mock != nil {
 				matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
 			}
 		}
@@ -3618,18 +3722,85 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						}
 					}
 					if matchedMock == nil && len(execDriftCands) > 0 {
-						if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, orderMySQLCandsByOwnAuth(mockDb, execDriftCands, decodeCtx), testsOwn, liveStmtQuery, req, writeRepeatRefused, opts.probed != nil); pick.mock != nil {
-							matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+						orderedCands := orderMySQLCandsByOwnAuth(mockDb, execDriftCands, decodeCtx)
+						if isKnownRecordedRead() {
+							if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, false); m != nil {
+								matchedResp, matchedMock = recordedResponse(m), m
+							} else if m := pickMySQLOrderOnlyOwnMock(ctx, gate, &gate.driftVerdicts, nil, orderedCands, testsOwn, liveStmtQuery, req); m != nil {
+								matchedResp, matchedMock = recordedResponse(m), m
+							} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStmtQuery, req, false, false); len(calCands) > 0 {
+								if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, calCands, testsOwn, liveStmtQuery, req, false, opts.probed != nil); pick.mock != nil {
+									matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+								}
+							}
+						} else {
+							knownWrite := isKnownRecordedWrite()
+							if !writeRepeatRefused && knownWrite {
+								if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, false); m != nil {
+									matchedResp, matchedMock = recordedResponse(m), m
+								} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStmtQuery, req, false, false); len(calCands) > 0 {
+									if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, calCands, testsOwn, liveStmtQuery, req, false, opts.probed != nil); pick.mock != nil {
+										matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+									}
+								}
+							}
+							if matchedMock == nil {
+								if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, orderedCands, testsOwn, liveStmtQuery, req, writeRepeatRefused || knownWrite, opts.probed != nil); pick.mock != nil {
+									matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+								}
+							}
 						}
 					}
 					if matchedMock == nil && len(execDynTableCands) > 0 {
-						if pick := pickExcusedMySQLExecDynamicTableMock(ctx, logger, mockDb, gate, &gate.driftVerdicts, orderMySQLCandsByOwnAuth(mockDb, execDynTableCands, decodeCtx), testsOwn, liveStmtQuery, req, writeRepeatRefused, opts.probed != nil); pick.mock != nil {
-							matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+						orderedCands := orderMySQLCandsByOwnAuth(mockDb, execDynTableCands, decodeCtx)
+						if isKnownRecordedRead() {
+							if calDyn := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStmtQuery, req, false, true); len(calDyn) > 0 {
+								if pick := pickExcusedMySQLExecDynamicTableMock(ctx, logger, mockDb, gate, &gate.driftVerdicts, calDyn, testsOwn, liveStmtQuery, req, false, opts.probed != nil); pick.mock != nil {
+									matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+								}
+							}
+						} else {
+							knownWrite := isKnownRecordedWrite()
+							if !writeRepeatRefused && knownWrite {
+								if calDyn := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStmtQuery, req, false, true); len(calDyn) > 0 {
+									if pick := pickExcusedMySQLExecDynamicTableMock(ctx, logger, mockDb, gate, &gate.driftVerdicts, calDyn, testsOwn, liveStmtQuery, req, false, opts.probed != nil); pick.mock != nil {
+										matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+									}
+								}
+							}
+							if matchedMock == nil {
+								if pick := pickExcusedMySQLExecDynamicTableMock(ctx, logger, mockDb, gate, &gate.driftVerdicts, orderedCands, testsOwn, liveStmtQuery, req, writeRepeatRefused || knownWrite, opts.probed != nil); pick.mock != nil {
+									matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+								}
+							}
 						}
 					}
 					if matchedMock == nil && len(execReorderedCands) > 0 {
-						if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, orderMySQLCandsByOwnAuth(mockDb, execReorderedCands, decodeCtx), testsOwn, liveStmtQuery, req, writeRepeatRefused, opts.probed != nil); pick.mock != nil {
-							matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+						orderedCands := orderMySQLCandsByOwnAuth(mockDb, execReorderedCands, decodeCtx)
+						if isKnownRecordedRead() {
+							if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, true); m != nil {
+								matchedResp, matchedMock = recordedResponse(m), m
+							} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStmtQuery, req, true, false); len(calCands) > 0 {
+								if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, calCands, testsOwn, liveStmtQuery, req, false, opts.probed != nil); pick.mock != nil {
+									matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+								}
+							}
+						} else {
+							knownWrite := isKnownRecordedWrite()
+							if !writeRepeatRefused && knownWrite {
+								if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, true); m != nil {
+									matchedResp, matchedMock = recordedResponse(m), m
+								} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStmtQuery, req, true, false); len(calCands) > 0 {
+									if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, calCands, testsOwn, liveStmtQuery, req, false, opts.probed != nil); pick.mock != nil {
+										matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+									}
+								}
+							}
+							if matchedMock == nil {
+								if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, writeRepeatRefused || knownWrite, opts.probed != nil); pick.mock != nil {
+									matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+								}
+							}
 						}
 					}
 				}
@@ -4235,6 +4406,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			liveConsumed = true
 			liveGuard(true)
 			liveGuard = nil
+		}
+		if opts.probed == nil && sameStatementOnly && mysqlMockAllRecordedParamsNull(matchedMock) {
+			noticeMySQLAllNullParamsOnce(logger, mockDb, sqlLogShape(liveStmtQuery))
 		}
 		matchedViaMask := (req.Header.Type == sCOM_QUERY && !queryMatched && matchedQueryUsedMask) ||
 			(req.Header.Type == sCOM_STMT_EXEC && !stmtMatched && matchedExecUsedMask)
@@ -5187,8 +5361,8 @@ func paramValueEqualWithMask(a, b interface{}, nc *util.NoiseChecker, strictMask
 func paramNumericEqual(a, b interface{}) (equal bool, bothNumeric bool) {
 	// Normalize signed/unsigned/float Go values cleanly so int8/int16/uint/
 	// uint8/uint16/uint32/uint64/int/int32/int64/float32/float64 all compare
-	// by numeric value (cc2 Fix-Along C), preserving float32 narrowing for
-	// MySQL FLOAT off-wire vs YAML float64.
+	// by numeric value, preserving float32 narrowing for MySQL FLOAT off-wire
+	// vs YAML float64.
 	toNum := func(v interface{}) (isInt, isUint, isF32, isF64 bool, iv int64, uv uint64, fv float64) {
 		switch x := v.(type) {
 		case int:

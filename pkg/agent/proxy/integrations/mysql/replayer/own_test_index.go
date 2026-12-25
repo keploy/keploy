@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -27,6 +29,35 @@ type mysqlOwnShapeBucket struct {
 	multiUser     bool
 	multiDB       bool
 	minRankByAuth map[mysqlBucketAuthKey]int
+	connChecked   bool
+	singleConn    bool
+	connID        string
+}
+
+func (b *mysqlOwnShapeBucket) allOnConnLocked(wantConnID string) bool {
+	if wantConnID == "" {
+		return false
+	}
+	if !b.connChecked {
+		b.connChecked = true
+		if len(b.mocks) > 0 {
+			first := b.mocks[0].Spec.Metadata["connID"]
+			if first != "" {
+				same := true
+				for _, m := range b.mocks[1:] {
+					if m.Spec.Metadata["connID"] != first {
+						same = false
+						break
+					}
+				}
+				if same {
+					b.singleConn = true
+					b.connID = first
+				}
+			}
+		}
+	}
+	return b.singleConn && b.connID == wantConnID
 }
 
 type mysqlBucketAuthKey struct {
@@ -35,17 +66,23 @@ type mysqlBucketAuthKey struct {
 }
 
 type mysqlOwnTestIndex struct {
-	mu             sync.Mutex
-	totalOwn       int
-	exactByRecKey  map[[32]byte][]*models.Mock
-	exactAuthMulti map[[32]byte]mysqlExactBucketAuth
-	queryByMasked  map[string]*mysqlOwnShapeBucket
-	execByStmt     map[string]*mysqlOwnShapeBucket
-	consumed       map[string]struct{}
-	strictEngine   *mocknoise.Engine
-	recJSONCache   *mysqlRecJSONCache
-	multiCmdMocks  []*models.Mock
-	hasUnnamedExec bool
+	mu                    sync.Mutex
+	totalOwn              int
+	exactByRecKey         map[[32]byte][]*models.Mock
+	exactAuthMulti        map[[32]byte]mysqlExactBucketAuth
+	queryByMasked         map[string]*mysqlOwnShapeBucket
+	execByStmt            map[string]*mysqlOwnShapeBucket
+	reorderedQueryBuilt   bool
+	reorderedQueryByCanon map[string][]*mysqlOwnShapeBucket
+	reorderedQueryExact   map[string][]*models.Mock
+	reorderedExecBuilt    bool
+	reorderedExecByCanon  map[string][]*mysqlOwnShapeBucket
+	reorderedExecExact    map[string][]*models.Mock
+	consumed              map[string]struct{}
+	strictEngine          *mocknoise.Engine
+	recJSONCache          *mysqlRecJSONCache
+	multiCmdMocks         []*models.Mock
+	hasUnnamedExec        bool
 }
 
 type mysqlExactBucketAuth struct {
@@ -287,11 +324,14 @@ func getOrBuildMySQLOwnTestIndex(mockDb integrations.MockMemDb) *mysqlOwnTestInd
 	st.mu.Lock()
 	var stale bool
 	armRestage, stale = st.resetIfTestChangedLocked(testKey)
-	if !stale && !st.ownIdxBuilt {
-		st.ownIdx = built
-		st.ownIdxBuilt = true
+	var res *mysqlOwnTestIndex
+	if !stale {
+		if !st.ownIdxBuilt {
+			st.ownIdx = built
+			st.ownIdxBuilt = true
+		}
+		res = st.ownIdx
 	}
-	res := st.ownIdx
 	st.mu.Unlock()
 	if armRestage {
 		integrations.WhenRestaged(mockDb, mysqlLiveAnsweredSlot{}, func() {
@@ -477,6 +517,7 @@ func tryMySQLOwnTestIndexFastPath(
 	txAgrees func(*models.Mock) bool,
 	isAhead func(*models.Mock) bool,
 	refused map[*models.Mock]struct{},
+	bound *models.Mock,
 ) mysqlFastPathResult {
 	idx := getOrBuildMySQLOwnTestIndex(mockDb)
 	if idx == nil {
@@ -515,9 +556,9 @@ func tryMySQLOwnTestIndexFastPath(
 		}
 	}
 
-	// Step 1 (Door a): O(1) exact own match by recorded fingerprint.
-	// Per Point 31 & cc2 Fix-Along D: compute multiUser/multiDB ONLY over this
-	// exact key's bucket (cached) and stop immediately at the first rank-0 hit.
+	// Step 1: O(1) exact own match by recorded fingerprint.
+	// Compute multiUser/multiDB ONLY over this exact key's bucket (cached)
+	// and stop immediately at the first rank-0 hit.
 	if liveRecKey, ok := mysqlCommandKey(req, decodeCtx, "", ""); ok {
 		var bestExact *models.Mock
 		bestRank := 9
@@ -554,8 +595,24 @@ func tryMySQLOwnTestIndexFastPath(
 			}
 			multiUser, multiDB = ea.multiUser, ea.multiDB
 		}
+		if bound != nil {
+			boundConn := bound.Spec.Metadata["connID"]
+			for _, m := range cands {
+				if m != nil && m.Spec.Metadata["connID"] != boundConn {
+					idx.mu.Unlock()
+					return mysqlFastPathResult{}
+				}
+			}
+		}
+		hasOffBoundExact := false
 		for _, m := range cands {
 			if idx.isConsumedLocked(m, refused) {
+				continue
+			}
+			if bound != nil && !onBound(bound, m) {
+				if !isAhead(m) && (req.Header.Type != comStmtExecute || executeParamsMatchExact(m, req, liveStatementParams)) {
+					hasOffBoundExact = true
+				}
 				continue
 			}
 			if isAhead(m) {
@@ -579,12 +636,13 @@ func tryMySQLOwnTestIndexFastPath(
 			}
 		}
 		idx.mu.Unlock()
-		if bestExact == nil && hasTxMismatchExact {
-			// Points 13 & 36: an exact own recording with different tx state
-			// still beats any Door (d) look-alike; defer to the full walk.
+		if bestExact == nil && (hasTxMismatchExact || hasOffBoundExact) {
+			// Tx-bound priority: an unused exact own recording (even with
+			// different tx state or earlier than bound) still beats any
+			// excused look-alike; defer to the full walk.
 			return mysqlFastPathResult{}
 		}
-		// Step 1b (Points 30 & 31): for a READ, if the only unused own exact match
+		// Step 1b: for a READ, if the only unused own exact match
 		// belongs to ANOTHER known login or database and this live login/DB
 		// already received an own answer from a DIFFERENT known login/DB (or from
 		// Unknown when two known logins/DBs exist for this call), return the own
@@ -617,12 +675,23 @@ func tryMySQLOwnTestIndexFastPath(
 	if entry, seen := lookupMySQLLiveAnsweredEntry(ctx, mockDb, req, decodeCtx); seen && entry.resp != nil {
 		if entry.hasRec {
 			hasTxMismatchPaired := false
+			hasOffBoundPaired := false
 			idx.mu.Lock()
 			raw := idx.exactByRecKey[entry.recKey]
 			var unused []*models.Mock
 			for _, m := range raw {
 				if idx.isConsumedLocked(m, refused) || isAhead(m) {
 					continue
+				}
+				if bound != nil {
+					if m.Spec.Metadata["connID"] != bound.Spec.Metadata["connID"] {
+						idx.mu.Unlock()
+						return mysqlFastPathResult{}
+					}
+					if !onBound(bound, m) {
+						hasOffBoundPaired = true
+						continue
+					}
 				}
 				if !txAgrees(m) {
 					hasTxMismatchPaired = true
@@ -641,7 +710,7 @@ func tryMySQLOwnTestIndexFastPath(
 					}
 				}
 			}
-			if hasTxMismatchPaired {
+			if hasTxMismatchPaired || hasOffBoundPaired {
 				return mysqlFastPathResult{}
 			}
 		}
@@ -657,9 +726,23 @@ func tryMySQLOwnTestIndexFastPath(
 		return mysqlFastPathResult{}
 	}
 
-	// Step 4 (Door d): O(1) amortized cursor lookup in the statement shape bucket,
+	// Step 4: O(1) amortized cursor lookup in the statement shape bucket,
 	// stopping at the FIRST fit in recorded order across all 3 modes (no rules,
 	// statement noise rules, and secret masking on).
+	// Known-recorded-call guard: when an exact matching recording for req exists
+	// anywhere in the staged set (used, unused, outside a test, or in another
+	// test), the live value is known, never app-made.
+	// - READ or WRITE not yet sent by this test: defer to the full walk so
+	//   calendar clock-distance twins (moved dates/months/weeks/hours/LIKE/
+	//   daily tables) still match while non-date known values stay protected.
+	// - Repeated WRITE already sent by this test: keep writeRepeatRefused so
+	//   same-day repeats are refused.
+	if mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) {
+		if !mysqlCommandIsWrite(req, decodeCtx) || !writeRepeatRefused {
+			return mysqlFastPathResult{}
+		}
+		writeRepeatRefused = true
+	}
 	var bucket *mysqlOwnShapeBucket
 	var sqlText string
 	var leftOut []string
@@ -675,7 +758,14 @@ func tryMySQLOwnTestIndexFastPath(
 		verdicts = &gate.driftVerdicts
 	}
 	if bucket == nil {
-		return mysqlFastPathResult{}
+		// Reordered SQL column / WHERE fast-path: lazily index the distinct
+		// statement templates in this test by canonical template so 2,000
+		// reordered writes/queries hit O(1) amortized cursor lookup instead of
+		// falling back to an O(N^2) full-pool walk.
+		return tryMySQLOwnTestReorderedFastPath(
+			ctx, logger, mockDb, idx, req, decodeCtx, gate, sqlText,
+			writeRepeatRefused, isAhead, txAgrees, refused, bound,
+		)
 	}
 
 	// If masked pairs exist in this test, remember so any masked candidate
@@ -689,6 +779,10 @@ func tryMySQLOwnTestIndexFastPath(
 
 	// Advance cursor past already-consumed mocks in amortized O(1).
 	idx.mu.Lock()
+	if bound != nil && !bucket.allOnConnLocked(bound.Spec.Metadata["connID"]) {
+		idx.mu.Unlock()
+		return mysqlFastPathResult{}
+	}
 	for bucket.cursor < len(bucket.mocks) && idx.isConsumedLocked(bucket.mocks[bucket.cursor], refused) {
 		bucket.cursor++
 	}
@@ -733,7 +827,7 @@ func tryMySQLOwnTestIndexFastPath(
 		idx.mu.Lock()
 		var next *models.Mock
 		for j := pos + 1; j < len(bucket.mocks); j++ {
-			if !idx.isConsumedLocked(bucket.mocks[j], refused) {
+			if !idx.isConsumedLocked(bucket.mocks[j], refused) && (bound == nil || onBound(bound, bucket.mocks[j])) {
 				next = bucket.mocks[j]
 				break
 			}
@@ -753,7 +847,7 @@ func tryMySQLOwnTestIndexFastPath(
 		m := bucket.mocks[pos]
 		consumed := idx.isConsumedLocked(m, refused)
 		idx.mu.Unlock()
-		if consumed || isAhead(m) || !txAgrees(m) {
+		if consumed || isAhead(m) || !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
 			continue
 		}
 
@@ -765,9 +859,9 @@ func tryMySQLOwnTestIndexFastPath(
 			continue
 		}
 
-		// Mode 1: Secret masking (mock.Noise) — cached NoiseChecker per statement shape.
+		// Mode 1: Secret masking (mock.Noise) -- cached NoiseChecker per statement shape.
 		// Known-pair live values were already routed to the full walk above; fresh
-		// masked calls stay in O(1) Mode 1 here (cc2 Blocker B).
+		// masked calls stay in O(1) Mode 1 here.
 		if len(m.Noise) > 0 {
 			idx.mu.Lock()
 			nc := bucket.noiseCheckerLocked(m.Noise)
@@ -857,12 +951,14 @@ func tryMySQLOwnTestIndexFastPath(
 			}
 		}
 		ensureBaseOpts()
-		eval := newMySQLDynamicValVerdictEvaluator(ctx, baseOpts, m, fnames, attrNames)
-		fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, true, &fnames, eval)
+		var tracker mysqlUnclearTracker
+		eval := newMySQLDynamicValVerdictEvaluatorWithTracker(ctx, baseOpts, m, fnames, attrNames, &tracker)
+		fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, true, &fnames, eval, &tracker)
 		if !fit {
 			continue
 		}
-		if writeRepeatRefused && v != dynamicval.VerdictAppMinted {
+		measuredOnly := v == dynamicval.VerdictUnclear && tracker.onlyMeasured()
+		if writeRepeatRefused && v != dynamicval.VerdictAppMinted && !measuredOnly {
 			continue
 		}
 		if authRank <= minAuthRank {
@@ -874,7 +970,7 @@ func tryMySQLOwnTestIndexFastPath(
 			} else if !hasMySQLDynamicNotice(mockDb, "lookalike:"+shape) {
 				if nextMockAlsoFits(pos, func(nm *models.Mock) bool {
 					ne := newMySQLDynamicValVerdictEvaluator(ctx, baseOpts, nm, fnames, attrNames)
-					nfit, nv, _, _ := gate.allowsExcusedDriftVerdict(ctx, nm, verdicts, leftOut, true, true, &fnames, ne)
+					nfit, nv, _, _ := gate.allowsExcusedDriftVerdict(ctx, nm, verdicts, leftOut, true, true, &fnames, ne, nil)
 					return nfit && nv == dynamicval.VerdictAppMinted
 				}) {
 					noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
@@ -901,7 +997,7 @@ func tryMySQLOwnTestIndexFastPath(
 			} else if !hasMySQLDynamicNotice(mockDb, "lookalike:"+shape) && bestFallbackPos >= 0 {
 				if nextMockAlsoFits(bestFallbackPos, func(nm *models.Mock) bool {
 					ne := newMySQLDynamicValVerdictEvaluator(ctx, baseOpts, nm, fnames, attrNames)
-					nfit, nv, _, _ := gate.allowsExcusedDriftVerdict(ctx, nm, verdicts, leftOut, true, true, &fnames, ne)
+					nfit, nv, _, _ := gate.allowsExcusedDriftVerdict(ctx, nm, verdicts, leftOut, true, true, &fnames, ne, nil)
 					return nfit && nv == dynamicval.VerdictAppMinted
 				}) {
 					noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
@@ -916,4 +1012,423 @@ func tryMySQLOwnTestIndexFastPath(
 		}
 	}
 	return mysqlFastPathResult{}
+}
+
+func tryMySQLOwnTestReorderedFastPath(
+	ctx context.Context,
+	logger *zap.Logger,
+	mockDb integrations.MockMemDb,
+	idx *mysqlOwnTestIndex,
+	req mysql.Request,
+	decodeCtx *wire.DecodeContext,
+	gate *strictGate,
+	sqlText string,
+	writeRepeatRefused bool,
+	isAhead func(*models.Mock) bool,
+	txAgrees func(*models.Mock) bool,
+	refused map[*models.Mock]struct{},
+	bound *models.Mock,
+) mysqlFastPathResult {
+	if sqlText == "" || req.Header == nil || isMySQLLearnRound(ctx) {
+		return mysqlFastPathResult{}
+	}
+	liveCanon, ok := canonicalizeReorderedWriteSQL(sqlText)
+	if !ok || liveCanon.canonTemplate == "" {
+		return mysqlFastPathResult{}
+	}
+
+	isExec := req.Header.Type == comStmtExecute
+	var actExec *mysql.StmtExecutePacket
+	var actQuery *mysql.QueryPacket
+	var liveExactKey string
+	var hasLiveExactKey bool
+	if isExec {
+		actExec, _ = req.Message.(*mysql.StmtExecutePacket)
+		liveExactKey, hasLiveExactKey = reorderedExecExactIndexKey(liveCanon, actExec)
+	} else if req.Header.Type == comQuery {
+		actQuery, _ = req.Message.(*mysql.QueryPacket)
+		liveExactKey, hasLiveExactKey = reorderedQueryExactIndexKey(liveCanon, actQuery)
+	}
+
+	idx.mu.Lock()
+	var buckets []*mysqlOwnShapeBucket
+	var exactCands []*models.Mock
+	if isExec {
+		if !idx.reorderedExecBuilt {
+			idx.reorderedExecBuilt = true
+			if len(idx.execByStmt) > 0 {
+				idx.reorderedExecByCanon = make(map[string][]*mysqlOwnShapeBucket, len(idx.execByStmt))
+				idx.reorderedExecExact = make(map[string][]*models.Mock, idx.totalOwn)
+				for _, b := range idx.execByStmt {
+					if len(b.mocks) == 0 || len(b.mocks[0].Spec.MySQLRequests) == 0 {
+						continue
+					}
+					if recQ := b.mocks[0].Spec.MySQLRequests[0].StoredQuery(); recQ != "" {
+						if rc, rcOK := canonicalizeReorderedWriteSQL(sqlStatementIdentity(recQ)); rcOK && rc.canonSQL != "" {
+							idx.reorderedExecByCanon[rc.canonSQL] = append(idx.reorderedExecByCanon[rc.canonSQL], b)
+							for _, m := range b.mocks {
+								if m == nil || len(m.Spec.MySQLRequests) == 0 {
+									continue
+								}
+								if ep, isEP := m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket); isEP && ep != nil {
+									if ek, ekOK := reorderedExecExactIndexKey(rc, ep); ekOK {
+										idx.reorderedExecExact[ek] = append(idx.reorderedExecExact[ek], m)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		buckets = idx.reorderedExecByCanon[liveCanon.canonSQL]
+		if hasLiveExactKey {
+			exactCands = idx.reorderedExecExact[liveExactKey]
+		}
+	} else {
+		if !idx.reorderedQueryBuilt {
+			idx.reorderedQueryBuilt = true
+			if len(idx.queryByMasked) > 0 {
+				idx.reorderedQueryByCanon = make(map[string][]*mysqlOwnShapeBucket, len(idx.queryByMasked))
+				idx.reorderedQueryExact = make(map[string][]*models.Mock, idx.totalOwn)
+				for _, b := range idx.queryByMasked {
+					if len(b.mocks) == 0 || len(b.mocks[0].Spec.MySQLRequests) == 0 {
+						continue
+					}
+					if qp0, qOK := b.mocks[0].Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); qOK && qp0 != nil {
+						if rc0, rcOK := canonicalizeReorderedWriteSQL(sqlStatementIdentity(qp0.Query)); rcOK && rc0.canonTemplate != "" {
+							idx.reorderedQueryByCanon[rc0.canonTemplate] = append(idx.reorderedQueryByCanon[rc0.canonTemplate], b)
+							for _, m := range b.mocks {
+								if m == nil || len(m.Spec.MySQLRequests) == 0 {
+									continue
+								}
+								if qp, isQP := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); isQP && qp != nil && qp.Query != "" {
+									if rc, mOK := canonicalizeReorderedWriteSQL(sqlStatementIdentity(qp.Query)); mOK && rc.canonTemplate == rc0.canonTemplate {
+										if ek, ekOK := reorderedQueryExactIndexKey(rc, qp); ekOK {
+											idx.reorderedQueryExact[ek] = append(idx.reorderedQueryExact[ek], m)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		buckets = idx.reorderedQueryByCanon[liveCanon.canonTemplate]
+		if hasLiveExactKey {
+			exactCands = idx.reorderedQueryExact[liveExactKey]
+		}
+	}
+	if len(buckets) != 1 {
+		idx.mu.Unlock()
+		return mysqlFastPathResult{}
+	}
+	b := buckets[0]
+	if bound != nil && !b.allOnConnLocked(bound.Spec.Metadata["connID"]) {
+		idx.mu.Unlock()
+		return mysqlFastPathResult{}
+	}
+	_, bMultiUser, bMultiDB := b.authInfoLocked(mockDb, decodeCtx)
+	if bMultiUser || bMultiDB {
+		idx.mu.Unlock()
+		return mysqlFastPathResult{}
+	}
+
+	// Step 0: O(1) exact reordered match across the entire bucket (even behind
+	// >64 UNCLEAR recordings) before the 64-cand first-fit loop. When the
+	// replay clock moved and the live call carries a date/time value, check
+	// earlier unused bucket entries before exactHit for a calendar clock-
+	// distance twin so moved dates/months/weeks never swap periods.
+	if len(exactCands) > 0 {
+		var exactHit *models.Mock
+		hasBlockedExact := false
+		for _, m := range exactCands {
+			if idx.isConsumedLocked(m, refused) || isAhead(m) {
+				continue
+			}
+			if !reorderedMockMatchesExact(m, gate, req.Header.Type, sqlText, liveCanon, actQuery, actExec) {
+				continue
+			}
+			if !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
+				hasBlockedExact = true
+				continue
+			}
+			exactHit = m
+			break
+		}
+		if exactHit != nil && len(exactHit.Spec.MySQLResponses) > 0 {
+			var earlier []*models.Mock
+			appNow := integrations.AppClockNow(mockDb, time.Now())
+			// Truncate to 15 minutes so fractional UTC offsets (+05:30, +05:45,
+			// +09:30, -03:30) crossing midnight/hour boundaries still check
+			// earlier SameClockDistance candidates.
+			clockMoved := exactHit.Spec.ReqTimestampMock.IsZero() ||
+				exactHit.Spec.ReqTimestampMock.UTC().Truncate(15*time.Minute) != appNow.UTC().Truncate(15*time.Minute)
+			if clockMoved && reorderedLiveMayHaveClockDate(req.Header.Type, liveCanon, actQuery, actExec) {
+				for pos := b.cursor; pos < len(b.mocks); pos++ {
+					m := b.mocks[pos]
+					if m == exactHit {
+						break
+					}
+					if idx.isConsumedLocked(m, refused) {
+						continue
+					}
+					earlier = append(earlier, m)
+				}
+			}
+			idx.mu.Unlock()
+			if len(earlier) > 0 {
+				baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+				for _, m := range earlier {
+					if isAhead(m) || !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
+						continue
+					}
+					if len(m.Spec.MySQLResponses) > 0 &&
+						reorderedMockMatchesExactOrClock(m, gate, req.Header.Type, sqlText, liveCanon, actQuery, actExec, baseOpts, true) {
+						return mysqlFastPathResult{
+							matched: true,
+							exact:   true,
+							mock:    m,
+							resp:    &m.Spec.MySQLResponses[0],
+						}
+					}
+				}
+			}
+			return mysqlFastPathResult{
+				matched: true,
+				exact:   true,
+				mock:    exactHit,
+				resp:    &exactHit.Spec.MySQLResponses[0],
+			}
+		}
+		if hasBlockedExact {
+			idx.mu.Unlock()
+			return mysqlFastPathResult{}
+		}
+	}
+	for b.cursor < len(b.mocks) && idx.isConsumedLocked(b.mocks[b.cursor], refused) {
+		b.cursor++
+	}
+	const maxFastReorderedBatch = 64
+	cands := make([]*models.Mock, 0, min(len(b.mocks)-b.cursor, maxFastReorderedBatch))
+	for pos := b.cursor; pos < len(b.mocks) && len(cands) < maxFastReorderedBatch; pos++ {
+		m := b.mocks[pos]
+		if idx.isConsumedLocked(m, refused) {
+			continue
+		}
+		cands = append(cands, m)
+	}
+	idx.mu.Unlock()
+
+	if len(cands) == 0 {
+		return mysqlFastPathResult{}
+	}
+	eligible := cands[:0]
+	for _, m := range cands {
+		if isAhead(m) || !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
+			continue
+		}
+		eligible = append(eligible, m)
+	}
+	if len(eligible) == 0 {
+		return mysqlFastPathResult{}
+	}
+
+	pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, eligible, nil, sqlText, req, writeRepeatRefused, true)
+	if pick.mock == nil || len(pick.mock.Spec.MySQLResponses) == 0 {
+		return mysqlFastPathResult{}
+	}
+	usedMask := pick.masked
+	shape := sqlLogShape(sqlText)
+	if pick.verdict == dynamicval.VerdictUnclear {
+		noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)
+	} else if !usedMask && pick.lookAlike {
+		noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
+	}
+	return mysqlFastPathResult{
+		matched:  true,
+		usedMask: usedMask,
+		mock:     pick.mock,
+		resp:     &pick.mock.Spec.MySQLResponses[0],
+	}
+}
+
+type mysqlSetExactReadsSlot struct{}
+
+type mysqlSetExactReadsState struct {
+	mu       sync.Mutex
+	built    bool
+	builtKey uint64
+	keys     map[[32]byte]struct{}
+}
+
+func mysqlKnownSetKey(db integrations.MockMemDb) (uint64, bool) {
+	if gen, ok := integrations.RecordedSetGenOf(db); ok && gen != 0 {
+		return gen, true
+	}
+	if ep, ok := integrations.StagingEpochOf(db); ok && ep != 0 {
+		return ep, true
+	}
+	return integrations.StagingGenerationOf(db, "")
+}
+
+func unwrapMySQLRootMockDb(db integrations.MockMemDb) integrations.MockMemDb {
+	cur := db
+	for i := 0; i < 8 && cur != nil; i++ {
+		u, ok := cur.(interface {
+			RootMockMemDb() integrations.MockMemDb
+		})
+		if !ok {
+			break
+		}
+		next := u.RootMockMemDb()
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+func (s *mysqlSetExactReadsState) invalidateIfStale(db integrations.MockMemDb) bool {
+	cur, ok := mysqlKnownSetKey(db)
+	s.mu.Lock()
+	if !s.built {
+		s.mu.Unlock()
+		return true
+	}
+	if !ok || cur == 0 || !integrations.KeptGeneration(cur) || cur != s.builtKey {
+		s.built = false
+		s.builtKey = 0
+		s.keys = nil
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Unlock()
+	return false
+}
+
+func (s *mysqlSetExactReadsState) armWhenRestaged(db integrations.MockMemDb) {
+	target := unwrapMySQLRootMockDb(db)
+	var inArm atomic.Bool
+	inArm.Store(true)
+	integrations.WhenRestaged(target, mysqlSetExactReadsSlot{}, func() {
+		if !s.invalidateIfStale(target) && !inArm.Load() {
+			s.armWhenRestaged(target)
+		}
+	})
+	inArm.Store(false)
+	s.invalidateIfStale(target)
+}
+
+// mysqlSetHasExactRecordedCall reports whether an exact matching MySQL
+// recording for req exists ANYWHERE in the staged test set (used, unused,
+// outside a test, or in another test). Recordings whose prepared statement
+// parameters are all NULL have unknown values and are excluded. Cache entries
+// are keyed by RecordedSetGenOf/StagingEpochOf and re-armed across restagings
+// so multi-set runs never read stale keys from an earlier test set.
+func mysqlSetHasExactRecordedCall(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) bool {
+	if mockDb == nil || req.Header == nil {
+		return false
+	}
+	if req.Header.Type == comStmtExecute {
+		if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && mysqlExecAllRecordedParamsNull(ep) {
+			return false
+		}
+	}
+	liveKey, ok := mysqlCommandKey(req, decodeCtx, "", "")
+	if !ok {
+		return false
+	}
+	v, kept := integrations.Keep(mockDb, mysqlSetExactReadsSlot{}, func() any {
+		return &mysqlSetExactReadsState{}
+	})
+	if !kept {
+		return false
+	}
+	st, _ := v.(*mysqlSetExactReadsState)
+	if st == nil {
+		return false
+	}
+
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	st.mu.Lock()
+	if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
+		_, hit := st.keys[liveKey]
+		st.mu.Unlock()
+		return hit
+	}
+	st.mu.Unlock()
+
+	keys := make(map[[32]byte]struct{}, 64)
+	addMock := func(m *models.Mock) {
+		if m == nil || m.Kind != models.MySQL || mysqlMockAllRecordedParamsNull(m) {
+			return
+		}
+		if rk, rOK := mysqlRecordedCallKey(m); rOK {
+			keys[rk] = struct{}{}
+		}
+	}
+	loadErr := false
+	_, rangeErr := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+		m, err := load()
+		if err != nil {
+			loadErr = true
+			return true
+		}
+		if m != nil {
+			addMock(m)
+		}
+		return true
+	})
+	if sr, ok := mockDb.(integrations.StagedReader); ok {
+		for _, m := range sr.StagedMocks() {
+			addMock(m)
+		}
+	}
+	if cr, ok := mockDb.(integrations.ExactConsumedReader); ok {
+		for _, m := range cr.ConsumedTestMocks() {
+			addMock(m)
+		}
+	}
+	if list, err := mockDb.GetPerTestMocksInWindow(); err == nil {
+		for _, m := range list {
+			addMock(m)
+		}
+	}
+	if list, err := mockDb.GetStartupMocks(); err == nil {
+		for _, m := range list {
+			addMock(m)
+		}
+	}
+	if ssr, ok := mockDb.(interface {
+		GetSessionScopedMocks() ([]*models.Mock, error)
+	}); ok {
+		if list, err := ssr.GetSessionScopedMocks(); err == nil {
+			for _, m := range list {
+				addMock(m)
+			}
+		}
+	}
+
+	_, hit := keys[liveKey]
+	afterKey, afterOK := mysqlKnownSetKey(mockDb)
+	shouldArm := false
+	if rangeErr == nil && !loadErr && curOK && afterOK && curKey != 0 && afterKey == curKey && integrations.KeptGeneration(curKey) {
+		st.mu.Lock()
+		if !st.built || st.builtKey != curKey {
+			st.keys = keys
+			st.builtKey = curKey
+			st.built = true
+			shouldArm = true
+		} else {
+			_, hit = st.keys[liveKey]
+		}
+		st.mu.Unlock()
+	}
+	if shouldArm {
+		st.armWhenRestaged(mockDb)
+	}
+	return hit
 }
