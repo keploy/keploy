@@ -3970,9 +3970,11 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		//    for 3 reusable startup token POSTs (1 -> 2 -> 3 -> 3) and for
 		//    masked startup logins (Alice, Alice, Bob -> Alice's 3rd call
 		//    repeats Alice's second answer, never Bob's).
+		recTokUUID := "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+		liveTokUUID := "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
 		mkSessTok := func(name, tok string, ts time.Time) *models.Mock {
 			m := makeDynHTTPMock(name, http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
-				"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"`+tok+`"}`, ts)
+				"grant_type=client_credentials&client_id=svc-a&nonce="+recTokUUID, `{"access_token":"`+tok+`"}`, ts)
 			m.TestModeInfo.Lifetime = models.LifetimeSession
 			m.TestModeInfo.Consume = models.ConsumeReuse
 			m.TestModeInfo.LifetimeDerived = true
@@ -3984,7 +3986,7 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		ew2 := mkSessTok("ew-tok-2", "tok-2", t1Start.Add(-4*time.Second))
 		ew3 := mkSessTok("ew-tok-3", "tok-3", t1Start.Add(-3*time.Second))
 		mkSessLogin := func(name, authHdr, body string, ts time.Time) *models.Mock {
-			m := makeDynHTTPMock(name, http.MethodGet, "auth.local", "/v1/session?nonce=rec_nonce_11111111", "", "", body, ts)
+			m := makeDynHTTPMock(name, http.MethodGet, "auth.local", "/v1/session?nonce="+recTokUUID, "", "", body, ts)
 			m.Spec.HTTPReq.Header["Authorization"] = authHdr
 			m.TestModeInfo.Lifetime = models.LifetimeSession
 			m.TestModeInfo.Consume = models.ConsumeReuse
@@ -4017,12 +4019,14 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		mmEW.ServeExactTest("t-exact-startup", nil)
 		defer mmEW.Close()
 
+		liveSessTokReq := makeRawReq(http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
+			"grant_type=client_credentials&client_id=svc-a&nonce="+liveTokUUID, nil)
 		for idx, want := range []string{`{"access_token":"tok-1"}`, `{"access_token":"tok-2"}`, `{"access_token":"tok-3"}`, `{"access_token":"tok-3"}`} {
-			if st, b, _ := sendDynamicRawHTTP(t, h, mmEW, liveTokReq); st != http.StatusOK || b != want {
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmEW, liveSessTokReq); st != http.StatusOK || b != want {
 				t.Fatalf("exact worker startup token POST #%d: status=%d body=%q, want 200 %q", idx+1, st, b, want)
 			}
 		}
-		aliceLiveReq := makeRawReq(http.MethodGet, "auth.local", "/v1/session?nonce=live_nonce_99999999", "", "", map[string]string{"Authorization": "Bearer live_alice_token_1111"})
+		aliceLiveReq := makeRawReq(http.MethodGet, "auth.local", "/v1/session?nonce="+liveTokUUID, "", "", map[string]string{"Authorization": "Bearer live_alice_token_1111"})
 		for idx, want := range []string{`{"user":"alice","seq":1}`, `{"user":"alice","seq":2}`, `{"user":"alice","seq":2}`} {
 			if st, b, _ := sendDynamicRawHTTP(t, h, mmEW, aliceLiveReq); st != http.StatusOK || b != want {
 				t.Fatalf("exact worker masked login Alice #%d: status=%d body=%q, want 200 %q", idx+1, st, b, want)
@@ -4718,6 +4722,186 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 		}
 		if st, b, _ := sendDynamicRawHTTP(t, h, mmDN, makeRawReq(http.MethodDelete, "store.local", "/v1/vals/mix-0", "", "", nil)); st == http.StatusOK {
 			t.Fatalf("G3 DELETE #3 repeated mix-0 must be refused, got 200 body=%q", b)
+		}
+	})
+
+	// Part H: Regression rows for repeat-read, moved-date, and startup edge cases:
+	//  - H1: Y-before-X in tc-2 (ConsumedInCallView already holds Y): X must
+	//    NEVER get Y via strictDynamicRepeatRead (B1 gets tc-1's X, B2 refuses).
+	//  - H2: POST write with moved date 1 day later (cross-test & same-test
+	//    D+1, D) serves own unused recording for ISO date and midnight instant.
+	//  - H3: Startup worker recording with measured duration_ms (120 -> 95)
+	//    and startup moved date stay served inside an open test.
+	//  - H4: Same-day non-midnight & midnight today vs yesterday stay BLOCKED
+	//    by the known-value guard (never falsely treated as clock-moved).
+	t.Run("y_before_x_post_moved_date_startup_measured_and_same_day_guard", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+
+		// H1: Y-before-X in tc-2 (both cold-cache allowed and disallowed).
+		mHX := makeDynHTTPMock("h1-t1-x", http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", `{"owner":"t1-mix-0"}`, t1Start.Add(time.Second))
+		mHY := makeDynHTTPMock("h1-t2-y", http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", `{"owner":"t2-mix-1"}`, t2Start.Add(time.Second))
+		for _, allowCold := range []bool{true, false} {
+			loadedH1 := writeAndLoadYAML(t, []*models.Mock{mHX, mHY})
+			diskH1, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget(H1): %v", err)
+			}
+			t.Cleanup(func() { _ = diskH1.Close() })
+			for _, m := range loadedH1 {
+				if err := diskH1.Add(m); err != nil {
+					t.Fatalf("diskH1.Add: %v", err)
+				}
+			}
+			diskH1.Finalize()
+
+			mmH1 := NewMockManager(nil, nil, zap.NewNop())
+			defer mmH1.Close()
+			mmH1.ResetForReplaySession()
+			mmH1.ArmSetFence()
+			mmH1.SetExactMatching(true)
+			mmH1.SetRecordingSource(diskH1.RangeKeys)
+			mmH1.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "tc-1", Start: t1Start, End: t1End},
+				{TestCase: "tc-2", Start: t2Start, End: t2End},
+			})
+			if allowCold {
+				mmH1.SetColdCacheSource(diskH1.RangeKeysMeta)
+				mmH1.SetColdCacheOwners(map[string]string{
+					loadedH1[0].Name: "tc-1",
+					loadedH1[1].Name: "tc-2",
+				}, []string{"tc-1", "tc-2"}, nil, false)
+			}
+			mmH1.SetMocksWithWindow([]*models.Mock{loadedH1[1]}, nil, models.BaseTime, t2End.Add(time.Hour))
+			mmH1.ServeExactTest("tc-2", []*models.Mock{loadedH1[1]})
+
+			// Call 1: tc-2's own Y first (consumes Y into ConsumedInCallView).
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmH1, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", nil)); st != http.StatusOK || b != `{"owner":"t2-mix-1"}` {
+				t.Fatalf("H1(cold=%v) own Y first failed: status=%d body=%q", allowCold, st, b)
+			}
+			// Call 2: tc-1's X next -- must NEVER get tc-2's consumed Y!
+			st2, b2, _ := sendDynamicRawHTTP(t, h, mmH1, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", nil))
+			if allowCold {
+				if st2 != http.StatusOK || b2 != `{"owner":"t1-mix-0"}` {
+					t.Fatalf("H1(cold=true) Y-before-X must serve tc-1 X, got status=%d body=%q", st2, b2)
+				}
+			} else if st2 == http.StatusOK {
+				t.Fatalf("H1(cold=false) Y-before-X must refuse X (never serve tc-2 Y), got 200 body=%q", b2)
+			}
+		}
+
+		// H2: POST write with moved date 1 day later (cross-test & same-test D+1, D).
+		recDay := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+		replayDay := recDay.Add(24 * time.Hour)
+		postBodies := []struct {
+			label string
+			t1    string
+			t2    string
+			live1 string
+			live2 string
+		}{
+			{
+				label: "iso_date_range",
+				t1:    `{"query":{"range":{"created_at":{"gte":"2026-12-24","lt":"2026-12-25"}}}}`,
+				t2:    `{"query":{"range":{"created_at":{"gte":"2026-12-23","lt":"2026-12-24"}}}}`,
+				live1: `{"query":{"range":{"created_at":{"gte":"2026-12-25","lt":"2026-12-26"}}}}`,
+				live2: `{"query":{"range":{"created_at":{"gte":"2026-12-24","lt":"2026-12-25"}}}}`,
+			},
+			{
+				label: "midnight_instant",
+				t1:    `{"since":"2026-12-24T00:00:00Z"}`,
+				t2:    `{"since":"2026-12-23T00:00:00Z"}`,
+				live1: `{"since":"2026-12-25T00:00:00Z"}`,
+				live2: `{"since":"2026-12-24T00:00:00Z"}`,
+			},
+		}
+		for _, pb := range postBodies {
+			// Cross-test POST moved date 1 day later.
+			mp1 := makeDynHTTPMock("h2-t1-"+pb.label, http.MethodPost, "es.local", "/orders/_search", "application/json", pb.t1, `{"hits":"t1"}`, recDay.Add(time.Second))
+			mp2 := makeDynHTTPMock("h2-t2-"+pb.label, http.MethodPost, "es.local", "/orders/_search", "application/json", pb.t2, `{"hits":"t2"}`, recDay.Add(21*time.Second))
+			loadedP := writeAndLoadYAML(t, []*models.Mock{mp1, mp2})
+			mmP := NewMockManager(nil, nil, zap.NewNop())
+			defer mmP.Close()
+			mmP.SetExactMatching(true)
+			mmP.SetAppClock(func(time.Time) (time.Time, bool) { return replayDay, true })
+			mmP.SetMocksWithWindow(loadedP, nil, models.BaseTime, recDay.Add(time.Hour))
+			mmP.ServeExactTest("tc-2", []*models.Mock{loadedP[1]})
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmP, makeRawReq(http.MethodPost, "es.local", "/orders/_search", "application/json", pb.live2, nil)); st != http.StatusOK || b != `{"hits":"t2"}` {
+				t.Fatalf("H2 cross-test POST moved date [%s] failed: status=%d body=%q", pb.label, st, b)
+			}
+
+			// Same-test POST moved date 1 day later: D+1 then D -> t1 then t2.
+			loadedPSame := writeAndLoadYAML(t, []*models.Mock{mp1, mp2})
+			mmPSame := NewMockManager(nil, nil, zap.NewNop())
+			defer mmPSame.Close()
+			mmPSame.SetExactMatching(true)
+			mmPSame.SetAppClock(func(time.Time) (time.Time, bool) { return replayDay, true })
+			mmPSame.SetMocksWithWindow(loadedPSame, nil, models.BaseTime, recDay.Add(time.Hour))
+			mmPSame.ServeExactTest("tc-1", loadedPSame)
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmPSame, makeRawReq(http.MethodPost, "es.local", "/orders/_search", "application/json", pb.live1, nil)); st != http.StatusOK || b != `{"hits":"t1"}` {
+				t.Fatalf("H2 same-test POST D+1 [%s] failed: status=%d body=%q", pb.label, st, b)
+			}
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmPSame, makeRawReq(http.MethodPost, "es.local", "/orders/_search", "application/json", pb.live2, nil)); st != http.StatusOK || b != `{"hits":"t2"}` {
+				t.Fatalf("H2 same-test POST D [%s] failed: status=%d body=%q", pb.label, st, b)
+			}
+		}
+
+		// H3: Startup worker recordings with measured duration_ms and moved date
+		// stay served inside an open test.
+		mHB := makeDynHTTPMock("h3-hb", http.MethodPost, "metrics.local", "/heartbeat", "application/json", `{"job":"sync","duration_ms":120}`, `{"ok":true,"hb":1}`, recDay.Add(-5*time.Second))
+		mHB.TestModeInfo.Lifetime = models.LifetimeSession
+		mHB.TestModeInfo.Consume = models.ConsumeReuse
+		mDateW := makeDynHTTPMock("h3-date", http.MethodGet, "metrics.local", "/status?day=2026-12-24", "", "", `{"ok":true,"day":1}`, recDay.Add(-4*time.Second))
+		mDateW.TestModeInfo.Lifetime = models.LifetimeSession
+		mDateW.TestModeInfo.Consume = models.ConsumeReuse
+		loadedH3 := writeAndLoadYAML(t, []*models.Mock{mHB, mDateW})
+		for _, m := range loadedH3 {
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+		}
+		mmH3 := NewMockManager(nil, nil, zap.NewNop())
+		defer mmH3.Close()
+		mmH3.SetExactMatching(true)
+		mmH3.SetAppClock(func(time.Time) (time.Time, bool) { return replayDay, true })
+		mmH3.SetMocksWithWindow(nil, loadedH3, models.BaseTime, recDay.Add(time.Hour))
+		mmH3.ServeExactWorker([]string{loadedH3[0].Name, loadedH3[1].Name})
+		mmH3.ServeExactTest("tc-1", nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmH3, makeRawReq(http.MethodPost, "metrics.local", "/heartbeat", "application/json", `{"job":"sync","duration_ms":95}`, nil)); st != http.StatusOK || b != `{"ok":true,"hb":1}` {
+			t.Fatalf("H3 startup measured duration_ms must serve inside test: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmH3, makeRawReq(http.MethodGet, "metrics.local", "/status?day=2026-12-25", "", "", nil)); st != http.StatusOK || b != `{"ok":true,"day":1}` {
+			t.Fatalf("H3 startup moved date must serve inside test: status=%d body=%q", st, b)
+		}
+
+		// H4: Same-day replay (+5s, NO day shift): tc-1 today vs tc-2 yesterday
+		// (non-midnight ISO, midnight ISO, Unix seconds, /YYYY/MM/DD/) must stay
+		// blocked by the known-value guard (refused when cold-cache off, never
+		// served tc-2's yesterday recording).
+		sameDayReplay := recDay.Add(5 * time.Second)
+		todayUnix := fmt.Sprintf("%d", time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC).Unix())
+		yestUnix := fmt.Sprintf("%d", time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC).Unix())
+		sameDayCases := []struct {
+			label  string
+			t1Path string
+			t2Path string
+		}{
+			{"non_midnight_iso", "/v1/events?since=2026-12-24T11:59:59Z", "/v1/events?since=2026-12-23T11:59:59Z"},
+			{"midnight_iso", "/v1/events?timeMin=2026-12-24T00:00:00Z", "/v1/events?timeMin=2026-12-23T00:00:00Z"},
+			{"unix_seconds", "/v1/charges?created%5Bgte%5D=" + todayUnix, "/v1/charges?created%5Bgte%5D=" + yestUnix},
+			{"dated_folder", "/reports/2026/12/24/summary", "/reports/2026/12/23/summary"},
+		}
+		for _, sc := range sameDayCases {
+			ms1 := makeDynHTTPMock("h4-t1-"+sc.label, http.MethodGet, "api.local", sc.t1Path, "", "", `{"owner":"t1-today"}`, recDay.Add(time.Second))
+			ms2 := makeDynHTTPMock("h4-t2-"+sc.label, http.MethodGet, "api.local", sc.t2Path, "", "", `{"owner":"t2-yesterday"}`, recDay.Add(2*time.Second))
+			loadedS := writeAndLoadYAML(t, []*models.Mock{ms1, ms2})
+			mmS := NewMockManager(nil, nil, zap.NewNop())
+			defer mmS.Close()
+			mmS.SetExactMatching(true)
+			mmS.SetAppClock(func(time.Time) (time.Time, bool) { return sameDayReplay, true })
+			mmS.SetMocksWithWindow(loadedS, nil, models.BaseTime, recDay.Add(time.Hour))
+			mmS.ServeExactTest("tc-2", []*models.Mock{loadedS[1]})
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmS, makeRawReq(http.MethodGet, "api.local", sc.t1Path, "", "", nil)); st == http.StatusOK {
+				t.Fatalf("H4 same-day [%s] tc-1 today asked in tc-2 must be refused (never served tc-2 yesterday), got 200 body=%q", sc.label, b)
+			}
 		}
 	})
 }

@@ -636,8 +636,20 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 		} else {
 			st.curStamp++
 			stamp = st.curStamp
-			if st.viewStamps == nil || len(st.viewStamps) >= 64 {
+			if st.viewStamps == nil {
 				st.viewStamps = make(map[any]uint64, 8)
+			} else if len(st.viewStamps) >= 8 {
+				var oldestKey any
+				var oldestVal uint64
+				for k, v := range st.viewStamps {
+					if oldestKey == nil || v < oldestVal {
+						oldestKey = k
+						oldestVal = v
+					}
+				}
+				if oldestKey != nil {
+					delete(st.viewStamps, oldestKey)
+				}
 			}
 			st.viewStamps[sv.Cursor] = stamp
 			st.lastTest = sv.Test
@@ -1045,10 +1057,10 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 						continue
 					}
 					// Outside-test / worker-scope recordings shown inside a test
-					// accept only app-made-by-type differences (fresh UUID,
-					// timestamp, renewed startup token), never Unclear text
-					// look-alikes (e.g. mix-2 stealing mix-1 on DELETE/GET).
-					if integrations.InBackground(mockDb, m.Name) {
+					// accept app-made-by-type differences, measured values, and
+					// clock-moved dates, never Unclear short text look-alikes
+					// (e.g. mix-2 stealing mix-1 on an outside-test DELETE/GET).
+					if !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
 						continue
 					}
 					unclearCands = append(unclearCands, cand)
@@ -1253,14 +1265,14 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 	//    may still take the next unused own recording; Unclear look-alike
 	//    matches must never answer a known recorded write with another recording.
 	isRead := input.method == "GET" || input.method == "HEAD"
-	if isRead {
-		allOwnMovedTime := len(chosen) > 0
-		for _, c := range chosen {
-			if !c.allTimeDiffs || (own != nil && !own(c.mock)) {
-				allOwnMovedTime = false
-				break
-			}
+	allOwnMovedTime := len(chosen) > 0
+	for _, c := range chosen {
+		if !c.allTimeDiffs || (own != nil && !own(c.mock)) {
+			allOwnMovedTime = false
+			break
 		}
+	}
+	if isRead {
 		if !allOwnMovedTime && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
 			return nil, nil, false, nil
 		}
@@ -1272,7 +1284,7 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 				break
 			}
 		}
-		if !allMeasured && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
+		if !allMeasured && !allOwnMovedTime && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
 			return nil, nil, false, nil
 		}
 	}
@@ -1524,7 +1536,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 			continue
 		}
 		if cand.anyUnclear {
-			if integrations.InBackground(mockDb, m.Name) {
+			if !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
 				continue
 			}
 			unclearCands = append(unclearCands, cand)
@@ -1538,6 +1550,16 @@ func (h *HTTP) strictDynamicRepeatRead(
 		chosen = unclearCands
 	}
 	if len(chosen) == 0 {
+		return nil
+	}
+	allMovedTime := len(chosen) > 0
+	for _, c := range chosen {
+		if !c.allTimeDiffs {
+			allMovedTime = false
+			break
+		}
+	}
+	if !allMovedTime && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
 		return nil
 	}
 	maxBound := 0
@@ -2053,9 +2075,37 @@ func isMovedClockTimePair(fieldPath, recVal, liveVal string, opts dynamicval.Opt
 	if recVal == "" || liveVal == "" || recVal == liveVal || opts.RecordedAt.IsZero() {
 		return false
 	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	// Require a genuine clock shift between recording and replay so same-day
+	// distinct timestamps (e.g. 11:55 vs 11:50 replayed 5 seconds later) never
+	// bypass the known-value guard.
+	clockShift := now.Sub(opts.RecordedAt)
+	if clockShift < 0 {
+		clockShift = -clockShift
+	}
+	if clockShift < time.Minute {
+		return false
+	}
 	clockOpts := opts
 	if clockOpts.FieldName == "" {
 		clockOpts.FieldName = fieldPath
+	}
+	// For full RFC3339/ISO instants on the SAME calendar day, require the
+	// offset from each clock to match within 2 minutes (so 11:55 vs 11:50 on
+	// the same day never passes via coarse day-level SameClockDistance).
+	if rt, ok1 := parseHTTPInstant(recVal); ok1 {
+		if lt, ok2 := parseHTTPInstant(liveVal); ok2 {
+			if rt.UTC().Year() == lt.UTC().Year() && rt.UTC().YearDay() == lt.UTC().YearDay() {
+				delta := lt.Sub(now) - rt.Sub(opts.RecordedAt)
+				if delta < 0 {
+					delta = -delta
+				}
+				return delta <= 2*time.Minute
+			}
+		}
 	}
 	if dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
 		return true
@@ -2081,11 +2131,30 @@ func isMovedClockTimePair(fieldPath, recVal, liveVal string, opts dynamicval.Opt
 				}
 			}
 			if !rt.IsZero() && !lt.IsZero() {
+				if rt.Year() == lt.Year() && rt.YearDay() == lt.YearDay() {
+					delta := lt.Sub(now) - rt.Sub(opts.RecordedAt)
+					if delta < 0 {
+						delta = -delta
+					}
+					return delta <= 2*time.Minute
+				}
 				return dynamicval.SameClockDistance(rt.Format(time.RFC3339), lt.Format(time.RFC3339), clockOpts)
 			}
 		}
 	}
 	return false
+}
+
+func parseHTTPInstant(s string) (time.Time, bool) {
+	if len(s) < 19 || len(s) > 40 {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func isAllASCIIDigits(s string) bool {
@@ -2133,7 +2202,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		if shouldEchoDynamicKind(fieldPath, kind) {
 			s.addPair(recVal, liveVal)
 		}
-		if kind == dynamicval.KindTimestamp {
+		if kind == dynamicval.KindTimestamp && isMovedClockTimePair(fieldPath, recVal, liveVal, opts) {
 			s.addTimeField(fieldPath, recVal)
 		} else {
 			s.addField(fieldPath, recVal)
@@ -3275,7 +3344,7 @@ func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal s
 		if shouldEchoDynamicKind(fieldPath, kind) {
 			s.addPair(recVal, liveVal)
 		}
-		if kind == dynamicval.KindTimestamp {
+		if kind == dynamicval.KindTimestamp && isMovedClockTimePair(fieldPath, recVal, liveVal, opts) {
 			s.addTimeField(fieldPath, recVal)
 		} else {
 			s.addField(fieldPath, recVal)

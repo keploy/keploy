@@ -1976,7 +1976,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !ok {
 			continue
 		}
-		if cand.anyUnclear && (cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer" || integrations.InBackground(db, m.Name)) {
+		if cand.anyUnclear && (cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer" || (!cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(db, m.Name))) {
 			return nil, false, nil
 		}
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
@@ -1984,10 +1984,10 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 		isRead := input.method == http.MethodGet || input.method == http.MethodHead
 		if isRead {
-			if !(isOwn && cand.allTimeDiffs) && h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {
+			if (!isOwn || !cand.allTimeDiffs) && h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {
 				return nil, false, nil
 			}
-		} else if cand.anyUnclear && !cand.allUnclearMeasured {
+		} else if cand.anyUnclear && !cand.allUnclearMeasured && (!isOwn || !cand.allTimeDiffs) {
 			if h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {
 				return nil, false, nil
 			}
