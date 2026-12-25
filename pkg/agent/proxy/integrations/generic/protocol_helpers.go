@@ -1160,26 +1160,28 @@ func noteGenericAMQPNoReplyExhausted(logger *zap.Logger, db integrations.MockMem
 
 // splitMQTTPublishUnits decomposes a coalesced MQTT stream (e.g.
 // [P1, P2, ..., PINGREQ] or [P1, P2]) into individual valid PUBLISH packet
-// slices while ignoring interleaved/trailing PINGREQ (0xC0 0x00) frames.
-func splitMQTTPublishUnits(raw []byte) ([][]byte, bool) {
+// slices while noting any interleaved/trailing PINGREQ (0xC0 0x00) frames.
+func splitMQTTPublishUnits(raw []byte) ([][]byte, bool, bool) {
 	if len(raw) < 5 {
-		return nil, false
+		return nil, false, false
 	}
 	pos := 0
+	hasPingReq := false
 	var units [][]byte
 	for pos < len(raw) {
 		if len(raw)-pos >= 2 && raw[pos] == 0xc0 && raw[pos+1] == 0x00 {
+			hasPingReq = true
 			pos += 2
 			continue
 		}
 		span, ok := decodeMQTTPublishSpan(raw[pos:])
 		if !ok {
-			return nil, false
+			return nil, false, false
 		}
 		units = append(units, raw[pos:pos+span])
 		pos += span
 	}
-	return units, len(units) > 0
+	return units, hasPingReq, len(units) > 0
 }
 
 // splitMQTTPubAckResponses decomposes a recorded binary response made strictly
@@ -1349,9 +1351,11 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 	liveRaw := joinChunksBounded(reqBuff, total)
 	protoKind := 0 // 1=MQTT, 2=STOMP
 	var liveUnits [][]byte
-	if u, ok := splitMQTTPublishUnits(liveRaw); ok {
+	liveHasPingReq := false
+	if u, hasPing, ok := splitMQTTPublishUnits(liveRaw); ok {
 		protoKind = 1
 		liveUnits = u
+		liveHasPingReq = hasPing
 	} else if u, ok := splitSTOMPSendUnits(liveRaw); ok {
 		protoKind = 2
 		liveUnits = u
@@ -1365,6 +1369,23 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		for _, lu := range liveUnits {
 			if pkt, ok := parseMQTTPublishPacket(lu); !ok || pkt.qos > 0 {
 				allLiveNoReply = false
+				break
+			}
+		}
+	} else {
+		for _, lu := range liveUnits {
+			f, ok := parseSTOMPSendFrame(lu)
+			if !ok {
+				allLiveNoReply = false
+				break
+			}
+			for _, h := range f.headers {
+				if strings.EqualFold(h.name, "receipt") {
+					allLiveNoReply = false
+					break
+				}
+			}
+			if !allLiveNoReply {
 				break
 			}
 		}
@@ -1398,11 +1419,17 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		var recUnits [][]byte
 		var ok bool
 		if protoKind == 1 {
-			recUnits, ok = splitMQTTPublishUnits(rp.raw)
+			recUnits, _, ok = splitMQTTPublishUnits(rp.raw)
 		} else {
 			recUnits, ok = splitSTOMPSendUnits(rp.raw)
 		}
-		if !ok || len(recUnits) < 2 {
+		minUnits := 2
+		if !crossTest && len(liveUnits) >= 2 {
+			// Reverse gluing: singly-recorded own/bg publishes ([P1], [P2] or
+			// [S1], [S2]) arriving coalesced ([P1, P2] or [S1, S2]) at replay.
+			minUnits = 1
+		}
+		if !ok || len(recUnits) < minUnits {
 			return
 		}
 		if crossTest {
@@ -1493,6 +1520,50 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		return echo.getAMQPUnitUsed(echoEpoch, scopeKey, hasScope, genericUnitMockKey(prefix, c.mock), candShared(c), len(c.units))
 	}
 
+	// hasUnusedOwnTargetMock checks ALL unused ownMocks (including 1-unit
+	// publishes not eligible for joined splitting) so an exhausted or unrelated
+	// joined recording elsewhere in the set can never swallow a changed
+	// business value (e.g. PAID -> REFUNDED) on an unused own publish.
+	hasUnusedOwnTargetMock := func(liveTarget string) bool {
+		if liveTarget == "" {
+			return false
+		}
+		for _, m := range ownMocks {
+			if m == nil || len(m.Spec.GenericRequests) == 0 {
+				continue
+			}
+			rp := echo.getOrPrepareCandidate(m, echoEpoch)
+			if rp == nil || len(rp.raw) < 5 {
+				continue
+			}
+			var recUnits [][]byte
+			var ok bool
+			if protoKind == 1 {
+				recUnits, _, ok = splitMQTTPublishUnits(rp.raw)
+			} else {
+				recUnits, ok = splitSTOMPSendUnits(rp.raw)
+			}
+			if !ok || len(recUnits) == 0 {
+				continue
+			}
+			var used []bool
+			if len(recUnits) >= 2 {
+				shared := allLiveNoReply && ((protoKind == 1 && isMQTTResponsePingRespOrEmpty(m.Spec.GenericResponses)) ||
+					(protoKind == 2 && len(m.Spec.GenericResponses) == 0))
+				used = echo.getAMQPUnitUsed(echoEpoch, scopeKey, hasScope, genericUnitMockKey(prefix, m), shared, len(recUnits))
+			}
+			for ui, ru := range recUnits {
+				if ui < len(used) && used[ui] {
+					continue
+				}
+				if _, rt, okT := extractStrictWriteTarget(ru); okT && rt == liveTarget {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	for claimAttempt := 0; claimAttempt < 4; claimAttempt++ {
 		totalUnconsumed := 0
 		usedSnaps := make([][]bool, len(cands))
@@ -1506,6 +1577,11 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 			}
 		}
 		if totalUnconsumed == 0 {
+			for _, lu := range liveUnits {
+				if _, lt, okT := extractStrictWriteTarget(lu); okT && hasUnusedOwnTargetMock(lt) {
+					return amqpNoReplyRefused, nil
+				}
+			}
 			if allLiveNoReply {
 				noteGenericMQTTNoReplyExhausted(logger, mockDb, protoLabel)
 				return amqpNoReplyExhausted, nil
@@ -1555,6 +1631,9 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 						opts := baseOpts
 						opts.RecordedAt = c.mock.Spec.ReqTimestampMock
 						sess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
+						if len(c.mock.Noise) > 0 {
+							sess.noiseChecker = util.NewNoiseChecker(c.mock.Noise)
+						}
 						recPrep := prepareGenericPayload(ru, false)
 						var handled bool
 						var v genericMatchVerdict
@@ -1608,6 +1687,9 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 					if anyRefusedOwnTarget {
 						break
 					}
+				}
+				if !anyRefusedOwnTarget && hasUnusedOwnTargetMock(liveTarget) {
+					anyRefusedOwnTarget = true
 				}
 				if anyRefusedOwnTarget || !allLiveNoReply {
 					return amqpNoReplyRefused, nil
@@ -1677,6 +1759,9 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		stateServed(ctx, first.mock, reqBuff)
 		if len(combinedAckBytes) > 0 {
 			return amqpNoReplyMatched, bytesPayload(combinedAckBytes)
+		}
+		if protoKind == 1 && liveHasPingReq {
+			return amqpNoReplyMatched, bytesPayload([]byte{0xd0, 0x00})
 		}
 		if first.emptyReply {
 			return amqpNoReplyMatched, nil

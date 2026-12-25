@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/url"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -913,6 +914,7 @@ type genericDynamicEchoState struct {
 	stagedSnapOrder       []genericStagedSnapKey
 	preparedSelectIDs     map[string]struct{}
 	preparedSelectScanned bool
+	inFlightLiveTakes     atomic.Int32
 	setNoticed            bool
 	setUnclearNoticed     bool
 	setIncompleteNoticed  bool
@@ -2064,6 +2066,8 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 	// multi-KB payloads never contend on the state mutex. Never hold a parser
 	// mutex across consumeGenericMock (MockManager.OnConsume hooks may re-enter).
 	digest, total := hashChunksSHA256(reqBuff)
+	st.inFlightLiveTakes.Add(1)
+	defer st.inFlightLiveTakes.Add(-1)
 	if !consumeGenericMock(serving, db, matched, updated, useOutsidePool, false) {
 		return false
 	}
@@ -2204,20 +2208,34 @@ func lookupAnsweredOwnLive(db integrations.MockMemDb, reqBuff [][]byte, reqKey u
 	}
 	// Compute SHA-256 digest outside locks.
 	digest, total := hashChunksSHA256(reqBuff)
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	sc := st.scopes[scopeKey]
-	if sc == nil || len(sc.answeredOwnLive) == 0 {
-		return nil, false
-	}
-	bucket := sc.answeredOwnLive[reqKey]
-	if len(bucket) == 0 {
-		return nil, false
-	}
-	for i := len(bucket) - 1; i >= 0; i-- {
-		if bucket[i].mock != nil && bucket[i].liveLen == total && bucket[i].liveDigest == digest {
-			return bucket[i].mock, true
+	findLocked := func() (*models.Mock, bool) {
+		sc := st.scopes[scopeKey]
+		if sc == nil || len(sc.answeredOwnLive) == 0 {
+			return nil, false
 		}
+		bucket := sc.answeredOwnLive[reqKey]
+		for i := len(bucket) - 1; i >= 0; i-- {
+			if bucket[i].mock != nil && bucket[i].liveLen == total && bucket[i].liveDigest == digest {
+				return bucket[i].mock, true
+			}
+		}
+		return nil, false
+	}
+	st.mu.Lock()
+	if m, ok := findLocked(); ok {
+		st.mu.Unlock()
+		return m, true
+	}
+	st.mu.Unlock()
+	if st.inFlightLiveTakes.Load() > 0 {
+		deadline := time.Now().Add(10 * time.Millisecond)
+		for st.inFlightLiveTakes.Load() > 0 && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		st.mu.Lock()
+		m, ok := findLocked()
+		st.mu.Unlock()
+		return m, ok
 	}
 	return nil, false
 }
@@ -3636,7 +3654,13 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 					return none
 				}
 				if leafIdxLoaded {
+					firstSkippedFreeText := useEcho && matchEcho != nil && matchHasScope &&
+						len(unclearFits) >= 1 &&
+						unclearFits[0].unclearReason == "free_text_body" &&
+						unclearFits[0].mock != nil &&
+						matchEcho.isSkippedFreeText(scopeKey, matchHasScope, unclearFits[0].mock.Name)
 					if !scannedOutOfOrder && allowUnclear && len(orderedAppFits) == 0 && len(reorderedAppFits) == 0 && len(unclearFits) >= 1 &&
+						!firstSkippedFreeText &&
 						isTier1UnclearFitProvablyUnbeatable(unclearFits[0], snapIdx, liveSignals, liveHasClockDate, liveHasBoundRef, liveHasTieID, liveMaxTieID, baseOpts.Now) {
 						break
 					}
@@ -5173,9 +5197,7 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 			// refusal. Still refuse if dynamicval itself says Different.
 			verdict, _, _ := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, s.opts)
 			if verdict == dynamicval.VerdictDifferent {
-				v := refuseGeneric(reasonDynamicVal, fieldName)
-				v.fromUnclearWrite = true
-				return v
+				return refuseGeneric(reasonDynamicVal, fieldName)
 			}
 			s.echoConflict = true
 			s.dynCount++
@@ -7996,22 +8018,6 @@ func isPrefixPlusShortDigits(s string) bool {
 	return hasAlpha
 }
 
-func isPlainSlashPath(s string) bool {
-	if len(s) == 0 || !strings.Contains(s, "/") || strings.Contains(s, "://") || strings.ContainsAny(s, "?#<>{} \t\r\n") {
-		return false
-	}
-	parts := strings.Split(s, "/")
-	for _, p := range parts {
-		if p == "" {
-			continue
-		}
-		if !(isAllASCIILetterStr(p) || isPlainNumericWord(p) || (len(p) <= 6 && isSimpleCodeChars(p)) || isPrefixPlusShortDigits(p)) {
-			return false
-		}
-	}
-	return true
-}
-
 // isStrictWriteRefusableValue reports whether two unrecognized changing values
 // inside a strict MQTT PUBLISH or STOMP SEND write are plain words, plain
 // numbers, or short business codes that must be refused, rather than opaque
@@ -8463,7 +8469,12 @@ func matchSTOMPSendPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep
 	}
 	if okR != okL {
 		if startsWithSTOMPSendFrame(recPrep.raw) && startsWithSTOMPSendFrame(livePrep.raw) {
-			return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
+			if _, okUR := splitSTOMPSendUnits(recPrep.raw); okUR {
+				if _, okUL := splitSTOMPSendUnits(livePrep.raw); okUL {
+					return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
+				}
+			}
+			return false, genericMatchVerdict{}
 		}
 		return true, refuseGeneric(reasonCommand, "stomp_frame_type")
 	}
@@ -8583,17 +8594,17 @@ func newGenericWriteRandomCodeLookup(db integrations.MockMemDb, tcsMocks []*mode
 		cacheKey := strconv.Itoa(int(protoKind)) + "\x00" + targetKey + "\x00" + fieldName
 		if echo != nil {
 			echo.mu.Lock()
-			sameEp := echo.epoch == echoEpoch
-			echo.mu.Unlock()
-			if sameEp {
+			if echo.epoch == echoEpoch {
 				echo.writeCodeMu.Lock()
-				if vals, ok := echo.writeCodeCache[cacheKey]; ok {
-					echo.writeCodeMu.Unlock()
+				vals, ok := echo.writeCodeCache[cacheKey]
+				echo.writeCodeMu.Unlock()
+				if ok {
+					echo.mu.Unlock()
 					localCache[fieldName] = vals
 					return vals
 				}
-				echo.writeCodeMu.Unlock()
 			}
+			echo.mu.Unlock()
 		}
 		vals := make([]string, 0, 16)
 		seenPtrs := make(map[*models.Mock]struct{}, 32)
@@ -8683,9 +8694,7 @@ func newGenericWriteRandomCodeLookup(db integrations.MockMemDb, tcsMocks []*mode
 		}
 		if echo != nil {
 			echo.mu.Lock()
-			stillSame := echo.epoch == echoEpoch
-			echo.mu.Unlock()
-			if stillSame {
+			if echo.epoch == echoEpoch {
 				echo.writeCodeMu.Lock()
 				if echo.writeCodeCache == nil {
 					echo.writeCodeCache = make(map[string][]string, 16)
@@ -8695,6 +8704,7 @@ func newGenericWriteRandomCodeLookup(db integrations.MockMemDb, tcsMocks []*mode
 				}
 				echo.writeCodeMu.Unlock()
 			}
+			echo.mu.Unlock()
 		}
 		localCache[fieldName] = vals
 		return vals
@@ -8776,7 +8786,12 @@ func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePr
 	}
 	if okR != okL {
 		if startsWithMQTTPublishPacket(recPrep.raw) && startsWithMQTTPublishPacket(livePrep.raw) {
-			return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
+			if _, _, okUR := splitMQTTPublishUnits(recPrep.raw); okUR {
+				if _, _, okUL := splitMQTTPublishUnits(livePrep.raw); okUL {
+					return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
+				}
+			}
+			return false, genericMatchVerdict{}
 		}
 		return true, refuseGeneric(reasonCommand, "mqtt_packet_type")
 	}
@@ -12111,9 +12126,7 @@ func matchSlashPathSegments(sess *dynamicMatchSession, fieldName, rPath, lPath s
 				rYM := rSegs[i] + "-" + rSegs[i+1]
 				lYM := lSegs[i] + "-" + lSegs[i+1]
 				if !matchYearOrYearMonthSuffix(sess, fieldName, rYM, lYM) {
-					v := refuseGeneric(reasonDynamicVal, fieldName)
-					v.fromUnclearWrite = true
-					return v
+					return refuseGeneric(reasonDynamicVal, fieldName)
 				}
 				i++
 				continue
@@ -12132,6 +12145,11 @@ func matchSlashPathSegments(sess *dynamicMatchSession, fieldName, rPath, lPath s
 			}
 		}
 		if v := matchTokenOrSegmented(sess, segField, rSegs[i], lSegs[i]); v.isRefused() {
+			if v.fromUnclearWrite && !sess.aborted {
+				sess.dynCount++
+				_ = sess.markUnclearLeaf(segField, "unrecognized changing value", lSegs[i])
+				continue
+			}
 			return v
 		}
 	}

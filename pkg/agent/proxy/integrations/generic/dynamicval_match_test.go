@@ -9422,3 +9422,263 @@ func TestGenericStrict_JoinedMQTTSTOMPAndTopicProseGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	buildMQTTPub := func(hdr byte, topic string, pktID uint16, payload []byte) []byte {
+		var body []byte
+		body = append(body, byte(len(topic)>>8), byte(len(topic)))
+		body = append(body, topic...)
+		if (hdr>>1)&0x03 > 0 {
+			body = append(body, byte(pktID>>8), byte(pktID))
+		}
+		body = append(body, payload...)
+		out := []byte{hdr}
+		rem := len(body)
+		for {
+			b := byte(rem % 128)
+			rem /= 128
+			if rem > 0 {
+				b |= 0x80
+			}
+			out = append(out, b)
+			if rem == 0 {
+				break
+			}
+		}
+		return append(out, body...)
+	}
+	buildMQTTPubAck := func(pktID uint16) []byte {
+		return []byte{0x40, 0x02, byte(pktID >> 8), byte(pktID)}
+	}
+	mkBinMock := func(name string, ts time.Time, reqRaw, respRaw []byte) *models.Mock {
+		var resps []models.Payload
+		if respRaw != nil {
+			resps = []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(respRaw)}}}}
+		}
+		return &models.Mock{
+			Name: name,
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: ts,
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(reqRaw)}}}},
+				GenericResponses: resps,
+			},
+		}
+	}
+	setupMM := func(t *testing.T, testName string, own, all []*models.Mock, inbound []string) *proxy.MockManager {
+		t.Helper()
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		if len(all) == 0 {
+			all = own
+		}
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(own, nil, models.BaseTime, recAt.Add(2*time.Hour))
+		mm.ServeExactTest(testName, own)
+		ks := dynamicval.NewKnownSet()
+		for _, v := range inbound {
+			ks.AddInbound(v)
+		}
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	// B1: Cross-test joined QoS 0 MQTT or STOMP recording in the set MUST NOT
+	// swallow a changed business value (PAID -> REFUNDED) on an unused own
+	// single-unit QoS 0 MQTT PUBLISH or STOMP SEND (including with receipt).
+	t.Run("cross_test_joined_recording_never_swallows_own_single_refusal", func(t *testing.T) {
+		joinedAudit := append(
+			buildMQTTPub(0x30, "events/audit", 0, []byte(`{"event":"a1","status":"OK"}`)),
+			buildMQTTPub(0x30, "events/audit", 0, []byte(`{"event":"a2","status":"OK"}`))...,
+		)
+		joinedAudit = append(joinedAudit, 0xc0, 0x00)
+		mJoined := mkBinMock("joined-audit", recAt, joinedAudit, []byte{0xd0, 0x00})
+		mSingle := mkBinMock("own-single-order", recAt.Add(time.Second),
+			buildMQTTPub(0x30, "events/orders", 0, []byte(`{"status":"PAID"}`)), nil)
+		mm := setupMM(t, "T-own-single-vs-joined", []*models.Mock{mSingle}, []*models.Mock{mJoined, mSingle}, []string{"1"})
+		liveChanged := buildMQTTPub(0x30, "events/orders", 0, []byte(`{"status":"REFUNDED"}`))
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveChanged}, mm); err == nil && ok {
+			t.Fatalf("unused own 1-unit MQTT QoS 0 PAID->REFUNDED MUST stay refused even when another joined mock exists")
+		}
+
+		// STOMP SEND with receipt header MUST NOT be treated as no-reply exhausted.
+		stompJoined := []byte("SEND\ndestination:/queue/audit\n\n{\"k\":\"1\"}\x00SEND\ndestination:/queue/audit\n\n{\"k\":\"2\"}\x00")
+		stompSingle := []byte("SEND\ndestination:/queue/orders\nreceipt:r-1\n\n{\"status\":\"PAID\"}\x00")
+		mStompJoined := mkBinMock("stomp-joined-audit", recAt, stompJoined, nil)
+		mStompSingle := mkBinMock("stomp-own-receipt", recAt.Add(time.Second), stompSingle, []byte("RECEIPT\nreceipt-id:r-1\n\n\x00"))
+		mmS := setupMM(t, "T-stomp-receipt-vs-joined", []*models.Mock{mStompSingle}, []*models.Mock{mStompJoined, mStompSingle}, []string{"1"})
+		liveStompChanged := []byte("SEND\ndestination:/queue/orders\nreceipt:r-2\n\n{\"status\":\"REFUNDED\"}\x00")
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveStompChanged}, mmS); err == nil && ok {
+			t.Fatalf("unused own STOMP SEND with receipt PAID->REFUNDED MUST stay refused")
+		}
+	})
+
+	// B2: Reverse gluing (singly-recorded [P1],[P2] arriving coalesced [P1,P2]
+	// or [S1],[S2] arriving [S1,S2]) MUST serve, and live [P2,PINGREQ] MUST
+	// receive PINGRESP (0xD0 0x00).
+	t.Run("reverse_glued_single_recordings_served_and_live_pingreq_gets_pingresp", func(t *testing.T) {
+		p1 := buildMQTTPub(0x32, "events/order", 1, []byte(`{"id":"11111111-1111-4111-8111-111111111111","status":"PAID"}`))
+		p2 := buildMQTTPub(0x32, "events/order", 2, []byte(`{"id":"22222222-2222-4222-8222-222222222222","status":"PAID"}`))
+		m1 := mkBinMock("single-p1", recAt, p1, buildMQTTPubAck(1))
+		m2 := mkBinMock("single-p2", recAt.Add(time.Millisecond), p2, buildMQTTPubAck(2))
+		mm := setupMM(t, "T-rev-mqtt", []*models.Mock{m1, m2}, nil, []string{"1"})
+		liveCoalesced := append(
+			buildMQTTPub(0x32, "events/order", 11, []byte(`{"id":"33333333-3333-4333-8333-333333333333","status":"PAID"}`)),
+			buildMQTTPub(0x32, "events/order", 12, []byte(`{"id":"44444444-4444-4444-8444-444444444444","status":"PAID"}`))...,
+		)
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveCoalesced}, mm)
+		if err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("reverse-glued MQTT [P1,P2] against single recordings MUST serve: ok=%v err=%v", ok, err)
+		}
+		ackBytes, _ := base64.StdEncoding.DecodeString(resp[0].Message[0].Data)
+		if len(ackBytes) != 8 || ackBytes[0] != 0x40 || ackBytes[4] != 0x40 {
+			t.Fatalf("reverse-glued MQTT [P1,P2] MUST return two PUBACKs, got %x", ackBytes)
+		}
+
+		// Reverse-glued STOMP [S1,S2] against single recordings.
+		s1 := []byte("SEND\ndestination:/queue/orders\n\n{\"id\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"PAID\"}\x00")
+		s2 := []byte("SEND\ndestination:/queue/orders\n\n{\"id\":\"22222222-2222-4222-8222-222222222222\",\"status\":\"PAID\"}\x00")
+		ms1 := mkBinMock("single-s1", recAt, s1, nil)
+		ms2 := mkBinMock("single-s2", recAt.Add(time.Millisecond), s2, nil)
+		mmS := setupMM(t, "T-rev-stomp", []*models.Mock{ms1, ms2}, nil, []string{"1"})
+		liveStomp := []byte("SEND\ndestination:/queue/orders\n\n{\"id\":\"33333333-3333-4333-8333-333333333333\",\"status\":\"PAID\"}\x00SEND\ndestination:/queue/orders\n\n{\"id\":\"44444444-4444-4444-8444-444444444444\",\"status\":\"PAID\"}\x00")
+		if okS, _, errS := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveStomp}, mmS); errS != nil || !okS {
+			t.Fatalf("reverse-glued STOMP [S1,S2] against single recordings MUST serve: ok=%v err=%v", okS, errS)
+		}
+
+		// Live [P2, PINGREQ] against joined [P1, P2, PINGREQ] -> PINGRESP MUST return PINGRESP.
+		q0Joined := append(
+			buildMQTTPub(0x30, "events/hb", 0, []byte(`{"id":"11111111-1111-4111-8111-111111111111","status":"OK"}`)),
+			buildMQTTPub(0x30, "events/hb", 0, []byte(`{"id":"22222222-2222-4222-8222-222222222222","status":"OK"}`))...,
+		)
+		q0Joined = append(q0Joined, 0xc0, 0x00)
+		mq := mkBinMock("joined-hb", recAt, q0Joined, []byte{0xd0, 0x00})
+		mmQ := setupMM(t, "T-pingresp-reply", []*models.Mock{mq}, nil, []string{"1"})
+		liveWithPing := append(buildMQTTPub(0x30, "events/hb", 0, []byte(`{"id":"33333333-3333-4333-8333-333333333333","status":"OK"}`)), 0xc0, 0x00)
+		okQ, respQ, errQ := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveWithPing}, mmQ)
+		if errQ != nil || !okQ || len(respQ) == 0 {
+			t.Fatalf("live [P, PINGREQ] against joined recording MUST return PINGRESP: ok=%v err=%v resp=%v", okQ, errQ, respQ)
+		}
+		pingResp, _ := base64.StdEncoding.DecodeString(respQ[0].Message[0].Data)
+		if !bytes.Equal(pingResp, []byte{0xd0, 0x00}) {
+			t.Fatalf("live [P, PINGREQ] MUST return 0xD0 0x00 PINGRESP, got %x", pingResp)
+		}
+	})
+
+	// B3: bindingConflict + VerdictDifferent on MQTT topic MUST stay refused
+	// (never masked by fromUnclearWrite); leading-slash STOMP numbered client
+	// destination served while changed tenant refused.
+	t.Run("binding_conflict_verdict_different_refused_and_stomp_slash_client_id_served", func(t *testing.T) {
+		mBind := mkBinMock("bind-uuid", recAt,
+			buildMQTTPub(0x32, "events/init", 1, []byte(`{"id":"11111111-1111-4111-8111-111111111111"}`)),
+			buildMQTTPubAck(1))
+		mTopic := mkBinMock("topic-uuid", recAt.Add(time.Millisecond),
+			buildMQTTPub(0x32, "orders/11111111-1111-4111-8111-111111111111/events", 2, []byte(`{"status":"PAID"}`)),
+			buildMQTTPubAck(2))
+		mm := setupMM(t, "T-bind-conflict-topic", []*models.Mock{mBind, mTopic}, nil, []string{"globex"})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{
+			buildMQTTPub(0x32, "events/init", 10, []byte(`{"id":"22222222-2222-4222-8222-222222222222"}`)),
+		}, mm); err != nil || !ok {
+			t.Fatalf("call 1 UUID binding failed: ok=%v err=%v", ok, err)
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{
+			buildMQTTPub(0x32, "orders/globex/events", 11, []byte(`{"status":"PAID"}`)),
+		}, mm); err == nil && ok {
+			t.Fatalf("bindingConflict + VerdictDifferent topic orders/globex/events MUST stay refused")
+		}
+
+		// Leading-slash STOMP destination with numbered client ID served, changed tenant refused.
+		mStompClient := mkBinMock("stomp-client-dest", recAt,
+			[]byte("SEND\ndestination:/topic/python-stomp-583/orders\n\n{\"status\":\"PAID\"}\x00"), nil)
+		mmSC := setupMM(t, "T-stomp-client-dest", []*models.Mock{mStompClient}, nil, []string{"1"})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{
+			[]byte("SEND\ndestination:/topic/python-stomp-214/orders\n\n{\"status\":\"PAID\"}\x00"),
+		}, mmSC); err != nil || !ok {
+			t.Fatalf("STOMP destination with numbered client ID MUST be served: ok=%v err=%v", ok, err)
+		}
+		mStompTenant := mkBinMock("stomp-tenant-dest", recAt,
+			[]byte("SEND\ndestination:/topic/acme/orders\n\n{\"status\":\"PAID\"}\x00"), nil)
+		mmST := setupMM(t, "T-stomp-tenant-dest", []*models.Mock{mStompTenant}, nil, []string{"1"})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{
+			[]byte("SEND\ndestination:/topic/globex/orders\n\n{\"status\":\"PAID\"}\x00"),
+		}, mmST); err == nil && ok {
+			t.Fatalf("STOMP destination with changed tenant acme->globex MUST stay refused")
+		}
+	})
+
+	// B4: Lazy leaf-index build site after stagedSnaps invalidation MUST NOT
+	// early-stop on a skipped free-text mock in a >=33 mock pool.
+	t.Run("refused_prose_cursor_lazy_leaf_index_build_does_not_early_stop_on_skipped", func(t *testing.T) {
+		const otherCount = 9
+		const proseAfter = 32
+		mocks := make([]*models.Mock, 0, 1+otherCount+proseAfter)
+		mkProse := func(idx int, prefix string) string {
+			return fmt.Sprintf("%s entry %03d discussing regional warehouse inventory throughput and shipment routing across depots.", prefix, idx)
+		}
+		mocks = append(mocks, &models.Mock{
+			Name: "prose-000",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub(0x32, "req/plain/cursor", 1, []byte(mkProse(0, "Recorded"))))}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "ack:000"}}}},
+			},
+		})
+		for i := 0; i < otherCount; i++ {
+			mocks = append(mocks, &models.Mock{
+				Name: fmt.Sprintf("other-%02d", i),
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt.Add(time.Duration(i+1) * time.Millisecond),
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub(0x32, "req/other/topic", uint16(i+10), []byte(fmt.Sprintf(`{"other_id":%d}`, i+1))))}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("other:%02d", i)}}}},
+				},
+			})
+		}
+		for i := 1; i <= proseAfter; i++ {
+			mocks = append(mocks, &models.Mock{
+				Name: fmt.Sprintf("prose-%03d", i),
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt.Add(time.Duration(otherCount+i+1) * time.Millisecond),
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub(0x32, "req/plain/cursor", uint16(100+i), []byte(mkProse(i, "Recorded"))))}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:%03d", i)}}}},
+				},
+			})
+		}
+		mm := setupMM(t, "T-lazy-cursor", mocks, nil, []string{"alice@example.com"})
+		// Call 1: refused prose with known inbound -> marks prose-000 skipped.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{
+			buildMQTTPub(0x32, "req/plain/cursor", 500, []byte("Notice for alice@example.com about billing status update.")),
+		}, mm); err == nil && ok {
+			t.Fatalf("call 1 with known inbound email MUST be refused")
+		}
+		// Call 2: match other-00 -> invalidates stagedSnaps so Call 3 builds leafIdx lazily.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{
+			buildMQTTPub(0x32, "req/other/topic", 501, []byte(`{"other_id":1}`)),
+		}, mm); err != nil || !ok {
+			t.Fatalf("call 2 other-00 MUST serve: ok=%v err=%v", ok, err)
+		}
+		// Call 3: live prose MUST skip prose-000 and serve prose-001 (ack:001), NOT ack:000!
+		ok3, resp3, err3 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{
+			buildMQTTPub(0x32, "req/plain/cursor", 502, []byte("Live narrative covering fleet telemetry dashboards and quarterly fulfillment reliability benchmarks.")),
+		}, mm)
+		if err3 != nil || !ok3 || len(resp3) == 0 || resp3[0].Message[0].Data != "ack:001" {
+			t.Fatalf("call 3 after lazy leafIdx build MUST serve ack:001 (skipping prose-000), got ok=%v err=%v resp=%v", ok3, err3, resp3)
+		}
+	})
+}
