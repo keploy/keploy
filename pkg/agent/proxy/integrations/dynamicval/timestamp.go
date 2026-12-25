@@ -2525,32 +2525,23 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 		return false
 	}
 
-	// 3. ISO / SQL date-times cut to the calendar day (same day distance within
-	//    400 days under a consistent timezone, tolerating a 1-hour DST shift).
-	recTime, recFmt := parseTimestamp(recorded, time.UTC)
-	liveTime, liveFmt := parseTimestamp(live, time.UTC)
-	if !isISODateTimeFormat(recFmt) || recFmt != liveFmt {
+	// 3. Date-times (ISO-8601, SQL, RFC1123, BSON $date, and time-named
+	//    Unix epochs): evaluate with strict moving-time Rules 1-4 (exact
+	//    <=10s clock distance, whole-step 1/5/10/15/30/60m/24h rounding,
+	//    one common timezone; zone-less vs zoned stays false/unclear).
+	//    Plain dates that already failed Step 2's same-format check (e.g.
+	//    "2026-12-24" vs "20261225") must not cross-match here.
+	if recDK != plainDateNone && liveDK != plainDateNone {
 		return false
 	}
-	_, recZoneOff := recTime.Zone()
-	_, liveZoneOff := liveTime.Zone()
-	offDiff := recZoneOff - liveZoneOff
-	if offDiff < 0 {
-		offDiff = -offDiff
+	recType := DateTypeUntyped
+	liveType := DateTypeUntyped
+	if IsTimeNamedField(opts.FieldName) {
+		recType = DateTypeTimeNamed
+		liveType = DateTypeTimeNamed
 	}
-	if offDiff > 3600 {
-		return false
-	}
-	recDate := time.Date(recTime.Year(), recTime.Month(), recTime.Day(), 0, 0, 0, 0, time.UTC)
-	liveDate := time.Date(liveTime.Year(), liveTime.Month(), liveTime.Day(), 0, 0, 0, 0, time.UTC)
-	if recFmt == tsFormatRFC3339 || recFmt == tsFormatSQLWithTZ || recFmt == tsFormatAmzDate {
-		if recZoneOff != 0 || liveZoneOff != 0 {
-			rT := opts.RecordedAt.In(recTime.Location())
-			lT := now.In(liveTime.Location())
-			return sameCalendarDayDistanceInClock(recDate, liveDate, rT, lT, 400)
-		}
-	}
-	return sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400)
+	res := evaluateMovingTimeTypedInternal(recorded, recType, live, liveType, opts.RecordedAt, now, 0, opts, false)
+	return res.Confirmed
 }
 
 // isLiquibaseDeploymentIDPair reports whether recVal and liveVal are 10-digit

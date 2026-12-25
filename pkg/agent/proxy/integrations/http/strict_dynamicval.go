@@ -2813,6 +2813,16 @@ func (s *dynamicEvalState) noteUnclearKindMoved(field, reason string, kind dynam
 	}
 }
 
+func httpDateValueType(fieldPath, recVal, liveVal string) dynamicval.DateValueType {
+	if dynamicval.IsTimeNamedField(fieldPath) {
+		return dynamicval.DateTypeTimeNamed
+	}
+	// HTTP epoch query params (e.g. created[gte]=1700000000) only qualify when
+	// the field name is time-like or not a non-calendar/ID field and both sides
+	// are valid epochs; untyped bare numbers on non-time fields stay untyped.
+	return dynamicval.DateTypeUntyped
+}
+
 func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicval.Options) (moved, exactTZ bool) {
 	if recVal == "" || liveVal == "" || recVal == liveVal || opts.RecordedAt.IsZero() {
 		return false, false
@@ -2821,59 +2831,22 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	// Require a genuine clock shift between recording and replay so same-day
-	// distinct timestamps (e.g. 11:55 vs 11:50 replayed 5 seconds later) never
-	// bypass the known-value guard.
-	clockShift := now.Sub(opts.RecordedAt)
-	if clockShift < 0 {
-		clockShift = -clockShift
-	}
-	if clockShift < time.Minute {
-		return false, false
-	}
 	clockOpts := opts
 	if clockOpts.FieldName == "" {
 		clockOpts.FieldName = fieldPath
 	}
-	// For non-midnight RFC3339/ISO/SQL instants, require the offset from each
-	// clock to match within 2 minutes regardless of whether the clock shifted
-	// by hours or days, so now (0h) and an hour ago (-1h) never cross-match.
-	if rt, ok1 := parseHTTPInstant(recVal); ok1 {
-		if lt, ok2 := parseHTTPInstant(liveVal); ok2 {
-			if !isHTTPMidnight(rt) || !isHTTPMidnight(lt) {
-				delta := lt.Sub(now) - rt.Sub(opts.RecordedAt)
-				if delta < 0 {
-					delta = -delta
+	valType := httpDateValueType(clockOpts.FieldName, recVal, liveVal)
+	res := dynamicval.EvaluateMovingTimeTyped(recVal, valType, liveVal, valType, opts.RecordedAt, now, clockOpts)
+	if res.Confirmed {
+		if rt, hasTime1, _, ok1 := dynamicval.ParseUTCInstantTyped(recVal, valType, clockOpts.FieldName); ok1 {
+			if lt, hasTime2, _, ok2 := dynamicval.ParseUTCInstantTyped(liveVal, valType, clockOpts.FieldName); ok2 {
+				if !hasTime1 || !hasTime2 || (isHTTPMidnight(rt) && isHTTPMidnight(lt)) {
+					return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
 				}
-				if delta <= 2*time.Minute {
-					return true, true
-				}
-				return false, false
-			}
-			if dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
-				return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
-			}
-			return false, false
-		}
-	}
-	// Unix epoch seconds (10 digits) or milliseconds (13 digits): compare exact
-	// clock offsets for non-midnight instants, and calendar-day distance for
-	// midnight epochs (e.g. Stripe created[gte]=<midnight>).
-	if rt, lt, ok := parseHTTPEpochPair(recVal, liveVal); ok {
-		if !isHTTPMidnight(rt) || !isHTTPMidnight(lt) {
-			delta := lt.Sub(now) - rt.Sub(opts.RecordedAt)
-			if delta < 0 {
-				delta = -delta
-			}
-			if delta <= 2*time.Minute {
 				return true, true
 			}
-			return false, false
 		}
-		if dynamicval.SameClockDistance(rt.Format(time.RFC3339), lt.Format(time.RFC3339), clockOpts) {
-			return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
-		}
-		return false, false
+		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now)
 	}
 	if dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
 		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now)
@@ -2882,86 +2855,22 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 }
 
 func sameClockDistanceStrict(fieldPath, recVal, liveVal string, opts dynamicval.Options) (same, exactTZ bool) {
-	if moved, exact := isMovedClockTimePairExact(fieldPath, recVal, liveVal, opts); moved {
-		return true, exact
-	}
 	if recVal == "" || liveVal == "" || opts.RecordedAt.IsZero() {
 		return false, false
 	}
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	clockShift := now.Sub(opts.RecordedAt)
-	if clockShift < 0 {
-		clockShift = -clockShift
-	}
-	if clockShift >= time.Minute {
-		return false, false
-	}
-	if rt, ok1 := parseHTTPInstant(recVal); ok1 {
-		if lt, ok2 := parseHTTPInstant(liveVal); ok2 {
-			if !isHTTPMidnight(rt) || !isHTTPMidnight(lt) {
-				delta := lt.Sub(now) - rt.Sub(opts.RecordedAt)
-				if delta < 0 {
-					delta = -delta
-				}
-				return delta <= 2*time.Minute, delta <= 2*time.Minute
-			}
+	if recVal == liveVal {
+		now := opts.Now
+		if now.IsZero() {
+			now = time.Now().UTC()
 		}
+		ok := equalValueAtSameClockDistanceForField(fieldPath, recVal, opts.RecordedAt, now)
+		return ok, ok
 	}
-	if rt, lt, ok := parseHTTPEpochPair(recVal, liveVal); ok {
-		if !isHTTPMidnight(rt) || !isHTTPMidnight(lt) {
-			delta := lt.Sub(now) - rt.Sub(opts.RecordedAt)
-			if delta < 0 {
-				delta = -delta
-			}
-			return delta <= 2*time.Minute, delta <= 2*time.Minute
-		}
-	}
-	return recVal == liveVal, recVal == liveVal
+	return isMovedClockTimePairExact(fieldPath, recVal, liveVal, opts)
 }
 
 func isHTTPMidnight(t time.Time) bool {
 	return t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0
-}
-
-func parseHTTPInstant(s string) (time.Time, bool) {
-	if len(s) < 19 || len(s) > 40 {
-		return time.Time{}, false
-	}
-	for _, layout := range []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02 15:04:05",
-	} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t, true
-		}
-	}
-	return time.Time{}, false
-}
-
-func parseHTTPEpochPair(recVal, liveVal string) (time.Time, time.Time, bool) {
-	if len(recVal) != len(liveVal) || (len(recVal) != 10 && len(recVal) != 13) || !isAllASCIIDigits(recVal) || !isAllASCIIDigits(liveVal) {
-		return time.Time{}, time.Time{}, false
-	}
-	rv, err1 := strconv.ParseInt(recVal, 10, 64)
-	lv, err2 := strconv.ParseInt(liveVal, 10, 64)
-	if err1 != nil || err2 != nil {
-		return time.Time{}, time.Time{}, false
-	}
-	if len(recVal) == 10 {
-		if rv < 1_000_000_000 || rv > 4_102_444_800 || lv < 1_000_000_000 || lv > 4_102_444_800 {
-			return time.Time{}, time.Time{}, false
-		}
-		return time.Unix(rv, 0).UTC(), time.Unix(lv, 0).UTC(), true
-	}
-	if rv < 1_000_000_000_000 || rv > 4_102_444_800_000 || lv < 1_000_000_000_000 || lv > 4_102_444_800_000 {
-		return time.Time{}, time.Time{}, false
-	}
-	return time.UnixMilli(rv).UTC(), time.UnixMilli(lv).UTC(), true
 }
 
 func parseHTTPPlainDate(s string) (time.Time, bool) {

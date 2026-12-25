@@ -243,7 +243,7 @@ func clockMovedFromFits(fits []*models.Mock, mockDb integrations.MockMemDb) bool
 	if shift < 0 {
 		shift = -shift
 	}
-	return shift >= time.Minute
+	return shift > dynamicval.DefaultOffsetTolerance
 }
 
 func httpDynamicValOptions(mockDb integrations.MockMemDb) (dynamicval.Options, *dynamicval.KnownSet, *dynamicval.KnownSet) {
@@ -297,33 +297,30 @@ func isInboundKnownDateOrTime(inboundIdx *dynamicval.KnownSet, liveVal string) b
 }
 
 // equalValueAtSameClockDistance reports whether a literal equal date or
-// timestamp value stands at the same distance from recAt as from now.
+// timestamp value stands at the same distance from recAt as from now under
+// strict moving-time rules (<=10s, whole-step rounding, or same calendar day).
 func equalValueAtSameClockDistance(val string, recAt, now time.Time) bool {
+	return equalValueAtSameClockDistanceForField("", val, recAt, now)
+}
+
+func equalValueAtSameClockDistanceForField(fieldPath, val string, recAt, now time.Time) bool {
 	if val == "" || recAt.IsZero() {
 		return true
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if rt, ok := parseHTTPInstant(val); ok {
-		if !isHTTPMidnight(rt) {
-			shift := now.Sub(recAt)
-			if shift < 0 {
-				shift = -shift
-			}
-			return shift <= 2*time.Minute
+	valType := httpDateValueType(fieldPath, val, val)
+	if rt, hasTime, _, ok := dynamicval.ParseUTCInstantTyped(val, valType, fieldPath); ok {
+		if !hasTime || isHTTPMidnight(rt) {
+			return sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), rt.Format("2006-01-02"), recAt, now)
 		}
-		return sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), rt.Format("2006-01-02"), recAt, now)
-	}
-	if rt, _, ok := parseHTTPEpochPair(val, val); ok {
-		if !isHTTPMidnight(rt) {
-			shift := now.Sub(recAt)
-			if shift < 0 {
-				shift = -shift
-			}
-			return shift <= 2*time.Minute
-		}
-		return sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), rt.Format("2006-01-02"), recAt, now)
+		res := dynamicval.EvaluateMovingTimeTyped(val, valType, val, valType, recAt, now, dynamicval.Options{
+			FieldName:  fieldPath,
+			RecordedAt: recAt,
+			Now:        now,
+		})
+		return res.Confirmed
 	}
 	if _, ok := parseHTTPPlainDate(val); ok {
 		return sameCalendarDayDistanceInExactZones(val, val, recAt, now)
