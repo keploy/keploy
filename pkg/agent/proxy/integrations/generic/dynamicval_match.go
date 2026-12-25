@@ -7801,7 +7801,7 @@ func splitHeaderPrefixedFreeText(b []byte) (headers []textLinePart, sep string, 
 				return nil, "", nil, false
 			}
 			rest := b[bodyStart:]
-			if !isGenericFreeTextPayload(bytes.TrimSpace(rest)) {
+			if !hasAtLeastThreeWords(string(bytes.TrimSpace(rest))) {
 				return nil, "", nil, false
 			}
 			return lines[:i], trim, rest, true
@@ -7851,9 +7851,9 @@ func isGenericFreeTextPayload(b []byte) bool {
 	if !hasAtLeastThreeWords(s) {
 		return false
 	}
-	trimmed := strings.TrimLeft(firstLine, " \t")
-	if sp := strings.IndexAny(trimmed, " \t"); sp > 0 {
-		if isKnownOrUpperCommandVerb(trimmed[:sp]) {
+	if !bytes.ContainsAny(b, "\r\n") && !strings.ContainsAny(s, ".,;!?") {
+		fields := strings.Fields(s)
+		if len(fields) >= 2 && isKnownOrUpperCommandVerb(fields[0]) && allPlainCommandArgTokens(fields[1:]) {
 			return false
 		}
 	}

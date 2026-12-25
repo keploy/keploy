@@ -8383,17 +8383,17 @@ func TestGenericStrict_STOMPSendTemplateChangeAndMQTTHeaderPrefixedProse(t *test
 					ReqTimestampMock: recAt.Add(time.Duration(i) * time.Millisecond),
 					GenericRequests: []models.Payload{{
 						Origin:  models.FromClient,
-						Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("req/text/onesubject", recText))}},
+						Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("req/text/digest", recText))}},
 					}},
 					GenericResponses: []models.Payload{{
 						Origin:  models.FromServer,
-						Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:onesub:%03d", i)}},
+						Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:digest:%03d", i)}},
 					}},
 				},
 			}
 			m.TestModeInfo.Lifetime = models.LifetimePerTest
 			mocks[i] = m
-			lives[i] = buildMQTTPub("req/text/onesubject", liveText)
+			lives[i] = buildMQTTPub("req/text/digest", liveText)
 		}
 
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -8402,23 +8402,213 @@ func TestGenericStrict_STOMPSendTemplateChangeAndMQTTHeaderPrefixedProse(t *test
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		setRecordedAll(mm, mocks)
 		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recAt.Add(time.Hour))
-		mm.ServeExactTest("T-mqtt-onesub", mocks)
+		mm.ServeExactTest("T-mqtt-digest", mocks)
 		ks := dynamicval.NewKnownSet()
 		ks.AddInbound("1")
 		mm.SetInboundOrigin(ks, false)
 
 		// Changed header (Schema: v2 -> v3) MUST still refuse before serving any prose.
 		badHdr := strings.Replace(mkBody(liveDict, 999, 43), "Schema: v2", "Schema: v3", 1)
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("req/text/onesubject", badHdr)}, mm); err == nil && ok {
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("req/text/digest", badHdr)}, mm); err == nil && ok {
 			t.Fatalf("changed header in MQTT header-prefixed prose MUST be refused, got %v", resp)
 		}
 
 		for i := 0; i < n; i++ {
 			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{lives[i]}, mm)
-			want := fmt.Sprintf("ack:onesub:%03d", i)
+			want := fmt.Sprintf("ack:digest:%03d", i)
 			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
 				t.Fatalf("MQTT header-prefixed prose call %d out of order or refused: ok=%v err=%v resp=%v want=%s", i, ok, err, resp, want)
 			}
+		}
+	})
+
+	t.Run("mqtt_prose_starting_with_verb_acronym_or_colon_served_and_commands_refused", func(t *testing.T) {
+		recBodies := []string{
+			"Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\nArbitrary descriptor to customer records across nodes. Every snapshot completes within budget.",
+			"Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\nThe complex snapshot followed versions at length. Response traversal obtained all parameters.",
+			"Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\nOr because traffic executed smoothly across clusters. Merged values returned without delay.",
+			"Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\nCluster metrics stabilized after the scheduled maintenance. All replicas reported healthy status.",
+			"Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\nWorker queues drained completely ahead of the cutoff. Replay verification passed every check.",
+		}
+		liveBodies := []string{
+			"Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\nList every official examples should follow the digest. Throughput remained steady overnight.",
+			"Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\nRead all diagnostic summaries carefully before promotion. Latency stayed within target bounds.",
+			"Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\nQuery execution plans converged after index warmups. Cache hit ratios climbed steadily.",
+			"Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\nAPI gateways handled peak burst traffic cleanly. Zero downstream timeouts were observed.",
+			"Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: v2\n---\nNote: regional failover drills completed cleanly. Operators archived the verification log.",
+		}
+		mocks := make([]*models.Mock, len(recBodies))
+		for i, body := range recBodies {
+			m := &models.Mock{
+				Name: fmt.Sprintf("mqtt-verb-onesub-%02d", i),
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt.Add(time.Duration(i) * time.Millisecond),
+					GenericRequests: []models.Payload{{
+						Origin:  models.FromClient,
+						Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("req/text/digest", body))}},
+					}},
+					GenericResponses: []models.Payload{{
+						Origin:  models.FromServer,
+						Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:verb-digest:%02d", i)}},
+					}},
+				},
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			mocks[i] = m
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		setRecordedAll(mm, mocks)
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactTest("T-mqtt-verb-digest", mocks)
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("1")
+		mm.SetInboundOrigin(ks, false)
+
+		for i, body := range liveBodies {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("req/text/digest", body)}, mm)
+			want := fmt.Sprintf("ack:verb-digest:%02d", i)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+				t.Fatalf("header-prefixed prose %d starting with verb/acronym/colon refused or out of order: ok=%v err=%v resp=%v want=%s", i, ok, err, resp, want)
+			}
+		}
+
+		// Standalone prose starting with a common English word ("List", "Query")
+		// MUST also serve, while short 1-line commands ("SET acct-1001 active") MUST still refuse.
+		standaloneRec := &models.Mock{
+			Name: "mqtt-verb-standalone",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests: []models.Payload{{
+					Origin:  models.FromClient,
+					Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("req/text/prose", "Cluster metrics stabilized after the scheduled maintenance window. All replicas reported healthy."))}},
+				}},
+				GenericResponses: []models.Payload{{
+					Origin:  models.FromServer,
+					Message: []models.OutputBinary{{Type: models.String, Data: "ack:verb-standalone"}},
+				}},
+			},
+		}
+		standaloneRec.TestModeInfo.Lifetime = models.LifetimePerTest
+		mm2 := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm2.Close)
+		mm2.SetExactMatching(true)
+		mm2.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		setRecordedAll(mm2, []*models.Mock{standaloneRec})
+		mm2.SetMocksWithWindow(nil, []*models.Mock{standaloneRec}, models.BaseTime, recAt.Add(time.Hour))
+		mm2.ServeExactTest("T-mqtt-verb-standalone", []*models.Mock{standaloneRec})
+		mm2.SetInboundOrigin(ks, false)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("req/text/prose", "List every official examples should follow the digest. Throughput remained steady overnight.")}, mm2); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack:verb-standalone" {
+			t.Fatalf("standalone prose starting with English verb refused: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+
+		// Guard: short single-line command payload with changed key MUST still refuse.
+		cmdRec := &models.Mock{
+			Name: "mqtt-cmd-guard",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests: []models.Payload{{
+					Origin:  models.FromClient,
+					Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("req/cmd", "SET acct-1001 active"))}},
+				}},
+				GenericResponses: []models.Payload{{
+					Origin:  models.FromServer,
+					Message: []models.OutputBinary{{Type: models.String, Data: "ack:cmd"}},
+				}},
+			},
+		}
+		cmdRec.TestModeInfo.Lifetime = models.LifetimePerTest
+		mm3 := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm3.Close)
+		mm3.SetExactMatching(true)
+		mm3.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		setRecordedAll(mm3, []*models.Mock{cmdRec})
+		mm3.SetMocksWithWindow(nil, []*models.Mock{cmdRec}, models.BaseTime, recAt.Add(time.Hour))
+		mm3.ServeExactTest("T-mqtt-cmd-guard", []*models.Mock{cmdRec})
+		mm3.SetInboundOrigin(ks, false)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("req/cmd", "SET acct-9001 active")}, mm3); err == nil && ok {
+			t.Fatalf("changed 1-line command payload MUST be refused, got %v", resp)
+		}
+	})
+
+	t.Run("after_midnight_local_tz_utc_and_local_day_apps_both_match_own_order", func(t *testing.T) {
+		ist, err := time.LoadLocation("Asia/Kolkata")
+		if err != nil {
+			t.Fatalf("load Asia/Kolkata: %v", err)
+		}
+		recUTC := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+		// 18:52 UTC on 25 Dec == 00:22 IST on 26 Dec (UTC day is 25, local IST day is 26).
+		liveIST := time.Date(2026, 12, 25, 18, 52, 0, 0, time.UTC).In(ist)
+
+		cases := []struct {
+			name  string
+			live1 string
+			live2 string
+		}{
+			{name: "utc_app_today_tomorrow", live1: "2026-12-25", live2: "2026-12-26"},
+			{name: "local_app_today_tomorrow", live1: "2026-12-26", live2: "2026-12-27"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m1 := &models.Mock{
+					Name: "tz-today-" + tc.name,
+					Kind: models.GENERIC,
+					Spec: models.MockSpec{
+						ReqTimestampMock: recUTC,
+						GenericRequests: []models.Payload{{
+							Origin:  models.FromClient,
+							Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("req/dates", `{"day":"2026-12-24"}`))}},
+						}},
+						GenericResponses: []models.Payload{{
+							Origin:  models.FromServer,
+							Message: []models.OutputBinary{{Type: models.String, Data: "ack:today"}},
+						}},
+					},
+				}
+				m2 := &models.Mock{
+					Name: "tz-tomorrow-" + tc.name,
+					Kind: models.GENERIC,
+					Spec: models.MockSpec{
+						ReqTimestampMock: recUTC.Add(time.Millisecond),
+						GenericRequests: []models.Payload{{
+							Origin:  models.FromClient,
+							Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("req/dates", `{"day":"2026-12-25"}`))}},
+						}},
+						GenericResponses: []models.Payload{{
+							Origin:  models.FromServer,
+							Message: []models.OutputBinary{{Type: models.String, Data: "ack:tomorrow"}},
+						}},
+					},
+				}
+				m1.TestModeInfo.Lifetime = models.LifetimePerTest
+				m2.TestModeInfo.Lifetime = models.LifetimePerTest
+				mocks := []*models.Mock{m1, m2}
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveIST, true })
+				setRecordedAll(mm, mocks)
+				mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recUTC.Add(time.Hour))
+				mm.ServeExactTest("T-tz-"+tc.name, mocks)
+				ks := dynamicval.NewKnownSet()
+				ks.AddInbound("1")
+				mm.SetInboundOrigin(ks, false)
+
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("req/dates", fmt.Sprintf(`{"day":%q}`, tc.live1))}, mm)
+				if err1 != nil || !ok1 || len(resp1) == 0 || resp1[0].Message[0].Data != "ack:today" {
+					t.Fatalf("%s call 1 (%s): got ok=%v err=%v resp=%v, want ack:today", tc.name, tc.live1, ok1, err1, resp1)
+				}
+				ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("req/dates", fmt.Sprintf(`{"day":%q}`, tc.live2))}, mm)
+				if err2 != nil || !ok2 || len(resp2) == 0 || resp2[0].Message[0].Data != "ack:tomorrow" {
+					t.Fatalf("%s call 2 (%s): got ok=%v err=%v resp=%v, want ack:tomorrow", tc.name, tc.live2, ok2, err2, resp2)
+				}
+			})
 		}
 	})
 }
