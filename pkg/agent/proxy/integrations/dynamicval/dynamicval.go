@@ -367,7 +367,37 @@ func (o Options) isSingleDiffInboundPairMatch(rec, live string) bool {
 			if p+s >= len(rec) || p+s >= len(live) {
 				continue
 			}
-			if o.IsInboundPair(rec[p:len(rec)-s], live[p:len(live)-s]) {
+			rEnd := len(rec) - s
+			lEnd := len(live) - s
+			rMid := rec[p:rEnd]
+			lMid := live[p:lEnd]
+			if rMid == "" || lMid == "" {
+				continue
+			}
+			// Skip candidates with leading/trailing whitespace so tighter
+			// delimiter boundaries govern numeric/sign/dot checks cleanly.
+			if rMid[0] == ' ' || rMid[0] == '\t' || rMid[len(rMid)-1] == ' ' || rMid[len(rMid)-1] == '\t' ||
+				lMid[0] == ' ' || lMid[0] == '\t' || lMid[len(lMid)-1] == ' ' || lMid[len(lMid)-1] == '\t' {
+				continue
+			}
+			if isUnsignedNumber(rMid) && isUnsignedNumber(lMid) {
+				// Never split on a decimal dot between digits (e.g.
+				// {"amount":1.99} vs 2.99, 10.1 vs 10.2, 10.0.0.1 vs 10.0.0.2,
+				// 1.0.0 vs 2.0.0) while preserving /orders/100.json and item.100.
+				if p > 0 && rec[p-1] == '.' && p >= 2 && isASCIIDigitByte(rec[p-2]) {
+					continue
+				}
+				if s > 0 && rec[rEnd] == '.' && rEnd+1 < len(rec) && isASCIIDigitByte(rec[rEnd+1]) {
+					continue
+				}
+				// Never split after a unary sign before digits (e.g.
+				// {"balance":-1} vs -2, delta=-1 vs -2) while preserving
+				// order-100 vs order-200.
+				if p > 0 && (rec[p-1] == '-' || rec[p-1] == '+') && (p == 1 || !isASCIIAlnumByte(rec[p-2])) {
+					continue
+				}
+			}
+			if o.IsInboundPair(rMid, lMid) {
 				return true
 			}
 		}
@@ -545,6 +575,9 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 	if len(recVal) >= 2 && len(liveVal) >= 2 &&
 		(recVal[0] == '-' || recVal[0] == '+') && recVal[0] == liveVal[0] &&
 		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) {
+		if isRecentEpoch10Or13Pair(recVal[1:], liveVal[1:], opts) && opts.IsInboundPairMatch(recVal[1:], liveVal[1:]) {
+			return KindTimestamp, true, ""
+		}
 		if opts.RecordedAt.IsZero() && looksLikeTimestampPair(recVal[1:], liveVal[1:]) {
 			return KindNone, false, "this recording has no time, record it again"
 		}
@@ -1714,17 +1747,35 @@ func hasInboundPairedTokenInText(sub, thisVal, otherVal string, subIsRec bool, i
 	} else if isPair(otherVal, sub) {
 		return need <= 1
 	}
-	seen := make(map[string]struct{}, 8)
-	have := 0
-	rawMatched := false
-	extractKnownTokens(otherVal, false, func(tok string) {
+	otherToks := make([]string, 0, 8)
+	seenOther := make(map[string]struct{}, 8)
+	addOtherTok := func(tok string) {
 		if tok == "" {
 			return
 		}
 		k := strings.ToLower(tok)
-		if _, dup := seen[k]; dup {
+		if _, dup := seenOther[k]; dup {
 			return
 		}
+		seenOther[k] = struct{}{}
+		otherToks = append(otherToks, tok)
+	}
+	extractKnownTokens(otherVal, false, addOtherTok)
+	for i := 0; i < len(otherVal); {
+		for i < len(otherVal) && isWrapperDelim(otherVal[i]) {
+			i++
+		}
+		start := i
+		for i < len(otherVal) && !isWrapperDelim(otherVal[i]) {
+			i++
+		}
+		if i > start {
+			addOtherTok(otherVal[start:i])
+		}
+	}
+	have := 0
+	rawMatched := false
+	for _, tok := range otherToks {
 		var ok bool
 		if subIsRec {
 			ok = isPair(sub, tok)
@@ -1732,15 +1783,32 @@ func hasInboundPairedTokenInText(sub, thisVal, otherVal string, subIsRec bool, i
 			ok = isPair(tok, sub)
 		}
 		if !ok {
-			return
+			continue
 		}
-		seen[k] = struct{}{}
 		rawMatched = true
-		c := countBoundedTokenOccurrences(otherVal, tok) - countBoundedTokenOccurrences(thisVal, tok)
+		chained := false
+		for _, tok2 := range otherToks {
+			if strings.EqualFold(tok2, tok) {
+				continue
+			}
+			if subIsRec {
+				if isPair(tok, tok2) {
+					chained = true
+					break
+				}
+			} else if isPair(tok2, tok) {
+				chained = true
+				break
+			}
+		}
+		c := countBoundedTokenOccurrences(otherVal, tok)
+		if !chained {
+			c -= countBoundedTokenOccurrences(thisVal, tok)
+		}
 		if c > 0 {
 			have += c
 		}
-	})
+	}
 	if !rawMatched {
 		return false
 	}
@@ -5093,8 +5161,14 @@ afterCompactDateCheck:
 		(recVal[0] == '-' || recVal[0] == '+') && recVal[0] == liveVal[0] &&
 		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) {
 		subOpts := opts
-		subOpts.IsInboundPair = nil
+		recentEpoch := isRecentEpoch10Or13Pair(recVal[1:], liveVal[1:], opts)
+		if !recentEpoch {
+			subOpts.IsInboundPair = nil
+		}
 		v, k, msg := matchValueVerdictDepth(recVal[1:], liveVal[1:], subOpts, depth)
+		if v == VerdictAppMinted && recentEpoch && k == KindID {
+			k = KindTimestamp
+		}
 		if v == VerdictAppMinted && !rotated && isAnsweredBeforeRec(opts, recVal) {
 			return VerdictUnclear, KindNone, "recorded value appeared in an earlier or overlapping answer"
 		}
@@ -7045,10 +7119,20 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 				need := countBoundedTokenOccurrences(recVal, tok) - countBoundedTokenOccurrences(liveVal, tok)
 				have := 0
 				anyPaired := false
-				for _, lt := range liveToks {
+				for lkey, lt := range liveToks {
 					if opts.IsInboundPair(tok, lt) {
 						anyPaired = true
-						c := countBoundedTokenOccurrences(liveVal, lt) - countBoundedTokenOccurrences(recVal, lt)
+						chained := false
+						for lkey2, lt2 := range liveToks {
+							if lkey2 != lkey && opts.IsInboundPair(lt, lt2) {
+								chained = true
+								break
+							}
+						}
+						c := countBoundedTokenOccurrences(liveVal, lt)
+						if !chained {
+							c -= countBoundedTokenOccurrences(recVal, lt)
+						}
 						if c > 0 {
 							have += c
 						}
@@ -7073,10 +7157,20 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 				need := countBoundedTokenOccurrences(liveVal, tok) - countBoundedTokenOccurrences(recVal, tok)
 				have := 0
 				anyPaired := false
-				for _, rt := range recToks {
+				for rkey, rt := range recToks {
 					if opts.IsInboundPair(rt, tok) {
 						anyPaired = true
-						c := countBoundedTokenOccurrences(recVal, rt) - countBoundedTokenOccurrences(liveVal, rt)
+						chained := false
+						for rkey0, rt0 := range recToks {
+							if rkey0 != rkey && opts.IsInboundPair(rt0, rt) {
+								chained = true
+								break
+							}
+						}
+						c := countBoundedTokenOccurrences(recVal, rt)
+						if !chained {
+							c -= countBoundedTokenOccurrences(liveVal, rt)
+						}
 						if c > 0 {
 							have += c
 						}

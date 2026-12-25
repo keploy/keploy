@@ -323,4 +323,24 @@ func TestInboundHyphenatedUUIDAndMultiIDBodies(t *testing.T) {
 			}
 		}
 	}
+
+	// Moved date in query param (date=2026-12-24 -> date=2026-12-25) MUST pair
+	// the full date without leaking a short ("24", "25") fragment pair.
+	dateReq := &models.TestRequest{
+		Parts: []models.TestRequestPart{
+			{Recorded: "GET /reports?date=2026-12-24", Sent: "GET /reports?date=2026-12-25"},
+		},
+	}
+	applyInboundTestRequest(mm, dateReq)
+	dateOpts := integrations.DynamicValOptions(mm, time.Now().UTC())
+	if !dateOpts.IsInboundPairMatch("2026-12-24", "2026-12-25") {
+		t.Fatalf("expected full moved date pair (2026-12-24, 2026-12-25) to match")
+	}
+	if dateOpts.IsInboundPairMatch("24", "25") {
+		t.Fatalf("moved date query MUST NOT leak short pair (24, 25)")
+	}
+	vQty, _, msgQty := dynamicval.MatchFieldValueVerdict("quantity", "24", "25", dateOpts)
+	if vQty != dynamicval.VerdictDifferent {
+		t.Fatalf("quantity 24 vs 25 MUST stay VerdictDifferent under moved date request, got (%v, %q)", vQty, msgQty)
+	}
 }

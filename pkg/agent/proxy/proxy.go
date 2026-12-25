@@ -6793,7 +6793,7 @@ func addAlignedInboundDelimDiff(ks *dynamicval.KnownSet, rec, sent string) {
 		}
 		return false
 	}
-	emitSpan := func(p, s int) {
+	emitSpan := func(p, s int, hyphenInner bool) {
 		if (p == 0 && s == 0) || p+s >= len(rec) || p+s >= len(sent) {
 			return
 		}
@@ -6802,13 +6802,22 @@ func addAlignedInboundDelimDiff(ks *dynamicval.KnownSet, rec, sent string) {
 		}
 		rm := rec[p : len(rec)-s]
 		lm := sent[p : len(sent)-s]
-		if rm != "" && lm != "" && rm != lm {
-			ks.AddInboundPair(rm, lm)
+		if rm == "" || lm == "" || rm == lm {
+			return
 		}
+		// Never emit short hyphen-split fragments (e.g. "24" -> "25" from a
+		// moved date "2026-12-24" -> "2026-12-25"); full 36-char dashed UUIDs
+		// are already emitted above, and the enclosing span is emitted via
+		// backPref/backSuf.
+		if hyphenInner && (len(rm) < 8 || len(lm) < 8) {
+			return
+		}
+		ks.AddInboundPair(rm, lm)
 	}
-	emitSpan(immPref, immSuf)
-	if backPref != immPref || backSuf != immSuf {
-		emitSpan(backPref, backSuf)
+	hyphenInner := backPref != immPref || backSuf != immSuf
+	emitSpan(immPref, immSuf, hyphenInner)
+	if hyphenInner {
+		emitSpan(backPref, backSuf, false)
 	}
 }
 

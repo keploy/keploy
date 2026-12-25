@@ -750,3 +750,132 @@ func TestCompactDateHourClockRule(t *testing.T) {
 		require.False(t, ok)
 	})
 }
+
+func TestInboundPairGuardsAndChainedRanges(t *testing.T) {
+	t.Run("wrapped_decimals_signed_and_multidot_refused_under_numeric_pair", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("1")
+		ks.AddInbound("2")
+		ks.AddInbound("100")
+		ks.AddInbound("200")
+		ks.AddInboundPair("1", "2")
+		ks.AddInboundPair("100", "200")
+		ks.Freeze()
+		opts := Options{
+			IsKnownValue:  ks.FromOutside,
+			IsInboundPair: ks.HasInboundPair,
+		}
+		for _, tc := range []struct {
+			name        string
+			field       string
+			rec         string
+			live        string
+			wantRefused bool
+		}{
+			{"json_decimal", "body", `{"amount":1.99}`, `{"amount":2.99}`, true},
+			{"json_negative", "body", `{"balance":-1}`, `{"balance":-2}`, true},
+			{"json_price_100", "body", `{"price":100.50}`, `{"price":200.50}`, true},
+			{"url_query_decimal", "url", "http://payments/charge?amount=100.50", "http://payments/charge?amount=200.50", false},
+			{"sql_decimal", "sql", "SELECT id FROM t WHERE price = 100.50", "SELECT id FROM t WHERE price = 200.50", false},
+			{"kv_decimal", "param", "price=10.1", "price=10.2", false},
+			{"kv_negative", "param", "delta=-1", "delta=-2", false},
+			{"ipv4_multidot", "host", "10.0.0.1", "10.0.0.2", false},
+			{"semver_multidot", "version", "1.0.0", "2.0.0", false},
+		} {
+			t.Run("refuse/"+tc.name, func(t *testing.T) {
+				require.False(t, opts.IsInboundPairMatch(tc.rec, tc.live))
+				v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
+				if tc.wantRefused {
+					require.Equal(t, VerdictDifferent, v, "msg=%q", msg)
+				} else {
+					require.NotEqual(t, VerdictAppMinted, v, "must not silently serve as AppMinted ID pair: msg=%q", msg)
+				}
+			})
+		}
+		for _, tc := range []struct {
+			name  string
+			field string
+			rec   string
+			live  string
+		}{
+			{"path_json_ext", "path", "/orders/100.json", "/orders/200.json"},
+			{"dotted_item_id", "key", "item.100", "item.200"},
+			{"hyphen_order_id", "key", "order-100", "order-200"},
+		} {
+			t.Run("preserve/"+tc.name, func(t *testing.T) {
+				require.True(t, opts.IsInboundPairMatch(tc.rec, tc.live))
+				v, k, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
+				require.Equal(t, VerdictAppMinted, v, "msg=%q", msg)
+				require.Equal(t, KindID, k)
+			})
+		}
+	})
+
+	t.Run("signed_negative_epoch_from_templatized_request_serves", func(t *testing.T) {
+		recAt := time.UnixMilli(1766554800123).UTC()
+		now := time.UnixMilli(1766641200456).UTC()
+		ks := NewKnownSet()
+		ks.AddInbound("1766554800123")
+		ks.AddInbound("1766641200456")
+		ks.AddInboundPair("1766554800123", "1766641200456")
+		ks.AddInbound("1")
+		ks.AddInbound("2")
+		ks.AddInboundPair("1", "2")
+		ks.Freeze()
+		opts := Options{
+			RecordedAt:    recAt,
+			Now:           now,
+			IsKnownValue:  ks.FromOutside,
+			IsInboundPair: ks.HasInboundPair,
+		}
+		v, k, msg := MatchFieldValueVerdict("score", "-1766554800123", "-1766641200456", opts)
+		require.Equal(t, VerdictAppMinted, v, "msg=%q", msg)
+		require.Equal(t, KindTimestamp, k)
+		k2, ok, msg2 := MatchValueWithReason("-1766554800123", "-1766641200456", opts)
+		require.True(t, ok, "msg=%q", msg2)
+		require.Equal(t, KindTimestamp, k2)
+
+		vNeg, _, _ := MatchFieldValueVerdict("delta", "-1", "-2", opts)
+		require.Equal(t, VerdictDifferent, vNeg)
+	})
+
+	t.Run("chained_day_range_pairs_with_new_job_id_serve", func(t *testing.T) {
+		m24 := "1766534400000"
+		m25 := "1766620800000"
+		m26 := "1766707200000"
+		recAt := time.UnixMilli(1766554800000).UTC()
+		now := time.UnixMilli(1766641200000).UTC()
+		ks := NewKnownSet()
+		ks.AddInbound(m24)
+		ks.AddInbound(m25)
+		ks.AddInbound(m26)
+		ks.AddInboundPair(m24, m25)
+		ks.AddInboundPair(m25, m26)
+		ks.Freeze()
+		opts := Options{
+			RecordedAt:    recAt,
+			Now:           now,
+			IsKnownValue:  ks.FromOutside,
+			IsInboundPair: ks.HasInboundPair,
+		}
+		recJSON := `{"from":` + m24 + `,"to":` + m25 + `,"jobId":"550e8400-e29b-41d4-a716-446655440001"}`
+		liveJSON := `{"from":` + m25 + `,"to":` + m26 + `,"jobId":"7c9e6679-7425-40de-944b-e07fc1f90ae1"}`
+		v, _, msg := MatchFieldValueVerdict("payload", recJSON, liveJSON, opts)
+		require.NotEqual(t, VerdictDifferent, v, "chained JSON day range must not refuse: msg=%q", msg)
+
+		recKey := "reports:" + m24 + ":" + m25 + ":550e8400-e29b-41d4-a716-446655440001"
+		liveKey := "reports:" + m25 + ":" + m26 + ":7c9e6679-7425-40de-944b-e07fc1f90ae1"
+		vKey, _, msgKey := MatchFieldValueVerdict("key", recKey, liveKey, opts)
+		require.NotEqual(t, VerdictDifferent, vKey, "chained colon key day range must not refuse: msg=%q", msgKey)
+
+		// Unpaired duplicate occurrence must still refuse.
+		ks2 := NewKnownSet()
+		ks2.AddInbound("tok-alpha-001")
+		ks2.AddInbound("tok-alpha-002")
+		ks2.AddInboundPair("tok-alpha-001", "tok-alpha-002")
+		ks2.Freeze()
+		opts2 := Options{IsKnownValue: ks2.FromOutside, IsInboundPair: ks2.HasInboundPair}
+		vDup, _, _ := MatchFieldValueVerdict("payload", "tok-alpha-001 tok-alpha-001", "tok-alpha-002 tok-extra-999", opts2)
+		require.Equal(t, VerdictDifferent, vDup)
+	})
+}
