@@ -563,3 +563,325 @@ func TestExactSetHolder_ResidentSnapshotNotClearedOnArm(t *testing.T) {
 		t.Fatal("expected hit after restage added matching mock")
 	}
 }
+
+// TestCanonicalQueryStringForFP_SemicolonAndBadPercent verifies D5: live and
+// recorded query keys use the exact same partial-parse function so queries
+// with ';' or malformed '%' escapes produce identical keys and match in both
+// queryBucket and consumed_exact_index.
+func TestCanonicalQueryStringForFP_SemicolonAndBadPercent(t *testing.T) {
+	h := New(zap.NewNop()).(*HTTP)
+	n := h.newStrictNoise(nil, nil, nil)
+	ctx := context.Background()
+
+	cases := []struct {
+		name   string
+		rawURL string
+	}{
+		{"semicolon", "http://api.local/orders?filter=a;b&label=A9xK2mQ7pL4vR8nW00NN"},
+		{"bad_percent", "http://api.local/orders?bad=%zz&page=300"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := mkDiffMock("r0", "GET", tc.rawURL, "", "", nil)
+			_, recVals := recordedStrictURL(rec)
+			recKey, recOK := canonicalQueryValuesForFP(recVals, n.url)
+			live := mkDiffReq("GET", tc.rawURL, "", "", nil)
+			liveKey, liveOK := canonicalQueryStringForFP(live.url.RawQuery, n.url)
+			if !recOK || !liveOK || recKey != liveKey {
+				t.Fatalf("key mismatch: rec=(%q,%v) live=(%q,%v)", recKey, recOK, liveKey, liveOK)
+			}
+
+			// Verify queryBucket returns the matching mock among >16 entries.
+			mocks := make([]*models.Mock, 18)
+			exactPos := make([]int, 18)
+			for i := 0; i < 18; i++ {
+				u := fmt.Sprintf("http://api.local/orders?filter=a;b&label=OTHER-%02d", i)
+				if i == 9 {
+					u = tc.rawURL
+				}
+				mocks[i] = mkDiffMock(fmt.Sprintf("g-%d", i), "GET", u, "", "", nil)
+				exactPos[i] = i
+			}
+			qb := buildQueryBucket(mocks, exactPos, n.url)
+			got := qb.of(liveKey)
+			found9 := false
+			for _, p := range got {
+				if p == 9 {
+					found9 = true
+				}
+			}
+			if !found9 {
+				t.Fatalf("queryBucket missed recording 9 for %s (key=%q, got=%v)", tc.name, liveKey, got)
+			}
+
+			// Verify repeated POST with ';' / '%zz' matches in consumed_exact_index.
+			st := newConsumedTestStore(true)
+			postMock := mkDiffMock("p0", "POST", tc.rawURL, "application/json", `{"k":"v"}`, nil)
+			st.appendConsumed(postMock)
+			postLive := mkDiffReq("POST", tc.rawURL, "application/json", `{"k":"v"}`, nil)
+			sieve := newStrictSieve(postLive, n)
+			if !h.hasConsumedExactMatch(ctx, postLive, liveDestination(ctx, postLive), st, sieve, n, nil) {
+				t.Fatalf("hasConsumedExactMatch missed repeated POST for %s", tc.name)
+			}
+		})
+	}
+}
+
+type viewEndConsumedStore struct {
+	*consumedTestStore
+	viewEndMu  sync.Mutex
+	viewEndFns []func()
+	declineInc bool
+}
+
+func (s *viewEndConsumedStore) AtViewEnd(f func()) bool {
+	s.viewEndMu.Lock()
+	defer s.viewEndMu.Unlock()
+	s.viewEndFns = append(s.viewEndFns, f)
+	return true
+}
+
+func (s *viewEndConsumedStore) triggerViewEnd() {
+	s.viewEndMu.Lock()
+	fns := s.viewEndFns
+	s.viewEndFns = nil
+	s.viewEndMu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
+func (s *viewEndConsumedStore) ConsumedTestMocksSince(from int) (uint64, int, []*models.Mock, bool) {
+	s.mu.Lock()
+	decl := s.declineInc
+	s.mu.Unlock()
+	if decl {
+		return 0, 0, nil, false
+	}
+	return s.consumedTestStore.ConsumedTestMocksSince(from)
+}
+
+// TestConsumedExactIndex_ViewEndAndB5Guards verifies D7 AtViewEnd release,
+// stale-view reset before total==0 early return, older viewGen monotonicity,
+// and declined ExactConsumedSinceReader (movedTo) never poisoning holder.states.
+func TestConsumedExactIndex_ViewEndAndB5Guards(t *testing.T) {
+	h := New(zap.NewNop()).(*HTTP)
+	n := h.newStrictNoise(nil, nil, nil)
+	ctx := context.Background()
+
+	st := &viewEndConsumedStore{consumedTestStore: newConsumedTestStore(true)}
+	m1 := mkDiffMock("c1", "POST", "http://api.local/v1/pay", "application/json", `{"id":"1"}`, nil)
+	st.appendConsumed(m1)
+
+	req1 := mkDiffReq("POST", "http://api.local/v1/pay", "application/json", `{"id":"1"}`, nil)
+	sieve := newStrictSieve(req1, n)
+	if !h.hasConsumedExactMatch(ctx, req1, liveDestination(ctx, req1), st, sieve, n, nil) {
+		t.Fatal("expected hit in view 1")
+	}
+
+	rawHolder, ok := st.Keep(consumedExactIndexSlot{}, nil)
+	if !ok {
+		t.Fatal("missing holder")
+	}
+	holder := rawHolder.(*consumedExactHolder)
+	holder.mu.Lock()
+	if len(holder.states) != 1 {
+		holder.mu.Unlock()
+		t.Fatalf("expected 1 cached state, got %d", len(holder.states))
+	}
+	holder.mu.Unlock()
+
+	// 1. Declining incremental (simulating heldScope movedTo != nil) must still
+	//    match via linearFallback WITHOUT wiping holder.states.
+	st.mu.Lock()
+	st.declineInc = true
+	st.mu.Unlock()
+	if !h.hasConsumedExactMatch(ctx, req1, liveDestination(ctx, req1), st, sieve, n, nil) {
+		t.Fatal("expected hit when incremental declined (movedTo fallback)")
+	}
+	holder.mu.Lock()
+	if st1 := holder.states[""]; st1 == nil || st1.viewGen != 1 || st1.indexedLen != 1 {
+		holder.mu.Unlock()
+		t.Fatalf("declined incremental poisoned holder state: %+v", st1)
+	}
+	holder.mu.Unlock()
+	st.mu.Lock()
+	st.declineInc = false
+	st.mu.Unlock()
+
+	// 2. AtViewEnd drops ended test's state immediately.
+	st.triggerViewEnd()
+	holder.mu.Lock()
+	if len(holder.states) != 0 {
+		holder.mu.Unlock()
+		t.Fatalf("AtViewEnd did not release view 1 state: len=%d", len(holder.states))
+	}
+	holder.mu.Unlock()
+
+	// 3. Re-index view 1, then advance to empty view 2 (total == 0): stale state
+	//    must be reset before the total==0 early return.
+	if !h.hasConsumedExactMatch(ctx, req1, liveDestination(ctx, req1), st, sieve, n, nil) {
+		t.Fatal("expected hit on re-index of view 1")
+	}
+	st.resetView(nil) // viewGen becomes 2, consumed empty (total==0)
+	if h.hasConsumedExactMatch(ctx, req1, liveDestination(ctx, req1), st, sieve, n, nil) {
+		t.Fatal("unexpected hit in empty view 2")
+	}
+	holder.mu.Lock()
+	if st2 := holder.states[""]; st2 != nil && (st2.indexedLen != 0 || len(st2.byFP) != 0) {
+		holder.mu.Unlock()
+		t.Fatalf("total==0 early return left stale view 1 entries alive: %+v", st2)
+	}
+	holder.mu.Unlock()
+
+	// 4. Older viewGen (1) must never clobber newer cached viewGen (2).
+	m2 := mkDiffMock("c2", "POST", "http://api.local/v1/pay", "application/json", `{"id":"2"}`, nil)
+	st.appendConsumed(m2)
+	req2 := mkDiffReq("POST", "http://api.local/v1/pay", "application/json", `{"id":"2"}`, nil)
+	if !h.hasConsumedExactMatch(ctx, req2, liveDestination(ctx, req2), st, newStrictSieve(req2, n), n, nil) {
+		t.Fatal("expected hit in view 2")
+	}
+	// Simulate an older goroutine reading viewGen=1.
+	st.mu.Lock()
+	st.viewGen = 1
+	st.consumed = []*models.Mock{m1}
+	st.mu.Unlock()
+	if !h.hasConsumedExactMatch(ctx, req1, liveDestination(ctx, req1), st, sieve, n, nil) {
+		t.Fatal("older view goroutine should still verify accurately via fallback")
+	}
+	holder.mu.Lock()
+	if cur := holder.states[""]; cur == nil || cur.viewGen != 2 {
+		holder.mu.Unlock()
+		t.Fatalf("older viewGen clobbered newer viewGen=2: %+v", cur)
+	}
+	holder.mu.Unlock()
+}
+
+// TestExactSetHolder_FA2ToFA4 verifies:
+// - partial (!coversDisk) snapshot invalidates on StagingGeneration bump (FA2b)
+// - concurrent restage during armWhenRestaged does not drop the hook (FA2a)
+// - visitName != m.Name marks rawFallbackPaths even after seen[m.Name] (FA3)
+func TestExactSetHolder_FA2ToFA4(t *testing.T) {
+	h := New(zap.NewNop()).(*HTTP)
+	n := h.newStrictNoise(nil, nil, nil)
+	ctx := context.Background()
+
+	t.Run("partial_snapshot_checks_stageGen_on_lookup", func(t *testing.T) {
+		st := &residentOnlyExactStore{
+			mockMemDb: &mockMemDb{},
+			recSetGen: 1,
+			stageGen:  1,
+			staged: []*models.Mock{
+				mkDiffMock("r1", "POST", "http://api.local/v1/items", "application/json", `{"id":"a"}`, nil),
+			},
+		}
+		miss := mkDiffReq("POST", "http://api.local/v1/items", "application/json", `{"id":"b"}`, nil)
+		if h.hasExactCallElsewhereInSet(ctx, miss, liveDestination(ctx, miss), st, n) {
+			t.Fatal("unexpected hit before stageGen bump")
+		}
+		// Bump stageGen and add matching mock WITHOUT firing restage callback:
+		// lookupSnapLocked must still notice stageGen mismatch on partial snap.
+		st.mu.Lock()
+		st.stageGen = 2
+		st.staged = append(st.staged, mkDiffMock("r2", "POST", "http://api.local/v1/items", "application/json", `{"id":"b"}`, nil))
+		st.mu.Unlock()
+		if !h.hasExactCallElsewhereInSet(ctx, miss, liveDestination(ctx, miss), st, n) {
+			t.Fatal("expected hit after partial snapshot stageGen bumped")
+		}
+	})
+
+	t.Run("req_cachedExactFingerprint_reuses_hash", func(t *testing.T) {
+		r := mkDiffReq("POST", "http://api.local/v1/fp", "application/json", `{"k":"v"}`, nil)
+		fp1, ok1 := r.cachedExactFingerprint(n)
+		fp2, ok2 := r.cachedExactFingerprint(n)
+		if !ok1 || !ok2 || fp1 != fp2 {
+			t.Fatalf("cachedExactFingerprint mismatch: (%x,%v) vs (%x,%v)", fp1, ok1, fp2, ok2)
+		}
+		if !r.exactFPSet {
+			t.Fatal("expected exactFPSet to be true after caching")
+		}
+	})
+
+	t.Run("visitName_mismatch_after_seen_marks_route_fallback", func(t *testing.T) {
+		st := newConsumedTestStore(true)
+		m1 := mkDiffMock("dup-name", "POST", "http://api.local/v1/dup", "application/json", `{"id":"first"}`, nil)
+		m2 := mkDiffMock("dup-name", "POST", "http://api.local/v1/dup", "application/json", `{"id":"second"}`, nil)
+		custom := &visitNameMismatchStore{
+			consumedTestStore: st,
+			entries: []struct {
+				visitName string
+				mock      *models.Mock
+			}{
+				{visitName: "dup-name", mock: m1},
+				{visitName: "disk-alias", mock: m2},
+			},
+		}
+		_, snap, ok := h.getOrBuildExactSetSnapshotForNoise(custom, n, "")
+		if !ok || snap == nil {
+			t.Fatal("expected snapshot")
+		}
+		if _, hasFB := snap.rawFallbackPaths["POST\x00v1/dup"]; !hasFB {
+			t.Fatalf("expected rawFallbackPaths to contain POST\\x00v1/dup when second mock had visitName != m.Name, got %v", snap.rawFallbackPaths)
+		}
+	})
+
+	t.Run("armWhenRestaged_concurrent_fire_rearms_hook", func(t *testing.T) {
+		st := &syncFireRestageStore{
+			mockMemDb: &mockMemDb{},
+			recSetGen: 1,
+		}
+		holder := &exactSetHolder{
+			snapGen: 1,
+			snap:    &exactSetSnapshot{gen: 1, coversDisk: true},
+			hooked:  true,
+		}
+		holder.armWhenRestaged(st)
+		if st.registrations < 2 {
+			t.Fatalf("expected armWhenRestaged to re-arm after fire-during-arm, got %d registrations", st.registrations)
+		}
+		// Now bump recSetGen and fire the re-armed hook: holder must clear!
+		st.recSetGen = 2
+		st.lastFn()
+		holder.mu.Lock()
+		cleared := holder.snap == nil && !holder.hooked
+		holder.mu.Unlock()
+		if !cleared {
+			t.Fatal("re-armed hook did not clear holder after recSetGen changed")
+		}
+	})
+}
+
+type visitNameMismatchStore struct {
+	*consumedTestStore
+	entries []struct {
+		visitName string
+		mock      *models.Mock
+	}
+}
+
+func (s *visitNameMismatchStore) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	for _, e := range s.entries {
+		mc := e.mock
+		if !visit(e.visitName, func() (*models.Mock, error) { return mc, nil }) {
+			break
+		}
+	}
+	return true, nil
+}
+
+type syncFireRestageStore struct {
+	*mockMemDb
+	recSetGen     uint64
+	registrations int
+	lastFn        func()
+}
+
+func (s *syncFireRestageStore) RecordedSetGen() uint64 { return s.recSetGen }
+func (s *syncFireRestageStore) WhenRestaged(_ any, fn func()) {
+	s.registrations++
+	s.lastFn = fn
+	if s.registrations == 1 {
+		// Fire immediately while armWhenRestaged is still inArm.
+		fn()
+	}
+}

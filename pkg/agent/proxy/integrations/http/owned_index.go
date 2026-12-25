@@ -218,6 +218,9 @@ type strictOwned struct {
 	// entries) by dynamic-masked static request fingerprint.
 	dynMaskMu sync.RWMutex
 	dynMask   map[string]*dynamicMaskedBucket
+	// equalLeaf caches per-route raw equal-leaf inverted buckets (single-flight,
+	// ctx-aware) over fixed recording pointers.
+	equalLeaf equalLeafBucketCache
 }
 
 func (o *strictOwned) dynMaskBucketFor(key string, entries []*models.Mock, pos []int, n strictNoise) *dynamicMaskedBucket {
@@ -368,7 +371,7 @@ func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*model
 			if bKey, ok := bodyNoiseCacheKey(n); ok && !headerContentTypeNoisy(n) {
 				mt := mediaTypeKey(input.header.Get("Content-Type"))
 				if mt != "application/x-www-form-urlencoded" && !isMultipartMediaType(mt) {
-					if liveSum, okSum := streamBodyPrintWithNoiseLookup(liveBody, n.body); okSum {
+					if liveSum, okSum := input.cachedNoiseBodyPrint(bKey, n.body); okSum {
 						b, err := ix.bodies.file(ctx, key+"\x00bn:"+bKey, exact,
 							func(p int) (uint64, bool) { return recordedBodyNoisePrint(owned[p], n) },
 						)

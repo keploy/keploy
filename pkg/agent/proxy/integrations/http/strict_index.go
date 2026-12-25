@@ -79,6 +79,9 @@ type strictIndex struct {
 	// entries) by dynamic-masked static request fingerprint.
 	dynMaskMu sync.RWMutex
 	dynMask   map[string]*dynamicMaskedBucket
+	// equalLeaf caches per-route raw equal-leaf inverted buckets (single-flight,
+	// ctx-aware) over fixed recording pointers.
+	equalLeaf equalLeafBucketCache
 }
 
 func (ix *strictIndex) dynMaskBucketFor(key string, pos []int, n strictNoise) *dynamicMaskedBucket {
@@ -371,7 +374,7 @@ func (ix *strictIndex) positions(ctx context.Context, s strictSieve, input *req,
 			if bKey, ok := bodyNoiseCacheKey(n); ok && !headerContentTypeNoisy(n) {
 				mt := mediaTypeKey(input.header.Get("Content-Type"))
 				if mt != "application/x-www-form-urlencoded" && !isMultipartMediaType(mt) {
-					if liveSum, okSum := streamBodyPrintWithNoiseLookup(liveBody, n.body); okSum {
+					if liveSum, okSum := input.cachedNoiseBodyPrint(bKey, n.body); okSum {
 						b, err := ix.bodies.file(ctx, key+"\x00bn:"+bKey, exact,
 							func(p int) (uint64, bool) { return recordedBodyNoisePrint(ix.entries[p], n) },
 						)
@@ -730,7 +733,11 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 			return 0, false
 		}
 		if !printComputed {
-			printSum, printOK = livePrint(db, n, input.body)
+			if !n.body.Empty() || declaresSources {
+				printSum, printOK = 0, false
+			} else {
+				printSum, printOK = input.cachedPlainBodyPrint()
+			}
 			printComputed = true
 		}
 		return printSum, printOK

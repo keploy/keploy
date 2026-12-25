@@ -1971,10 +1971,12 @@ func (h *heldScope) ConsumedTestMocks() []*models.Mock {
 }
 
 // ConsumedTestMocksSince implements integrations.ExactConsumedSinceReader for
-// h's call when no per-call hiding filter applies; when hideBg or movedTo
-// filtering is active it reports ok=false so callers use ConsumedTestMocks.
+// h's call when no movedTo per-call hiding filter applies. hideBg only hides
+// background recordings and never hides an own recording, so incremental reads
+// remain exact under hideBg; when movedTo filtering is active it reports
+// ok=false so callers use ConsumedTestMocks without sharing state.
 func (h *heldScope) ConsumedTestMocksSince(from int) (uint64, int, []*models.Mock, bool) {
-	if h.hideBg || h.movedTo() != nil {
+	if h.movedTo() != nil {
 		return 0, 0, nil, false
 	}
 	gen, total, delta, ok := consumedTestMocksSinceIn(h.readView(), from)

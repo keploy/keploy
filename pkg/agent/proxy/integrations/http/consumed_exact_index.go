@@ -177,18 +177,23 @@ func canonicalQueryValuesForFP(vals url.Values, urlNoise []*regexp.Regexp) (stri
 	return copied.Encode(), true
 }
 
+// parseQueryValuesForFP parses rawQuery using the same partial-parse semantics
+// as net/url.URL.Query (used by strictDiff and recordedStrictURL), keeping all
+// valid pairs even when a raw ';' or malformed '%' causes url.ParseQuery to
+// return an error.
+func parseQueryValuesForFP(rawQuery string) url.Values {
+	if rawQuery == "" {
+		return nil
+	}
+	vals, _ := url.ParseQuery(rawQuery)
+	return vals
+}
+
 func canonicalQueryStringForFP(rawQuery string, urlNoise []*regexp.Regexp) (string, bool) {
 	if rawQuery == "" {
 		return "", true
 	}
-	vals, err := url.ParseQuery(rawQuery)
-	if err != nil {
-		if len(urlNoise) > 0 {
-			return maskURLNoise(rawQuery, urlNoise), true
-		}
-		return rawQuery, true
-	}
-	return canonicalQueryValuesForFP(vals, urlNoise)
+	return canonicalQueryValuesForFP(parseQueryValuesForFP(rawQuery), urlNoise)
 }
 
 func firstNonWSByte(b []byte) (byte, bool) {
@@ -780,17 +785,59 @@ type consumedExactState struct {
 }
 
 type consumedExactHolder struct {
-	mu      sync.Mutex
-	hooked  bool
-	states  map[string]*consumedExactState // noiseKey -> state
-	declSrc bool
+	mu         sync.Mutex
+	hooked     bool
+	viewEndGen uint64
+	states     map[string]*consumedExactState // noiseKey -> state
+	declSrc    bool
 }
 
 func (h *consumedExactHolder) clear() {
 	h.mu.Lock()
 	clear(h.states)
 	h.hooked = false
+	h.viewEndGen = 0
 	h.mu.Unlock()
+}
+
+// dropView releases cached consumed-mock references for an ended test view
+// without disturbing any newer view already installed.
+func (h *consumedExactHolder) dropView(gen uint64) {
+	if gen == 0 {
+		return
+	}
+	h.mu.Lock()
+	for k, st := range h.states {
+		if st != nil && st.viewGen == gen {
+			delete(h.states, k)
+		}
+	}
+	if h.viewEndGen == gen {
+		h.viewEndGen = 0
+	}
+	h.mu.Unlock()
+}
+
+func (h *consumedExactHolder) ensureViewEndHook(db integrations.MockMemDb, viewGen uint64) {
+	if viewGen == 0 {
+		return
+	}
+	ve, ok := db.(integrations.ViewEnd)
+	if !ok {
+		return
+	}
+	h.mu.Lock()
+	if h.viewEndGen == viewGen {
+		h.mu.Unlock()
+		return
+	}
+	h.viewEndGen = viewGen
+	h.mu.Unlock()
+
+	if !ve.AtViewEnd(func() { h.dropView(viewGen) }) {
+		// View already ended (or no view in force): do not keep its recordings.
+		h.dropView(viewGen)
+	}
 }
 
 func (st *consumedExactState) reset(viewGen uint64) {
@@ -803,50 +850,89 @@ func (st *consumedExactState) reset(viewGen uint64) {
 	clear(st.fallbackWild)
 }
 
-func (st *consumedExactState) addMock(cm *models.Mock, n strictNoise, declaresSources bool) {
+type preparedConsumedKind uint8
+
+const (
+	preparedConsumedSkip preparedConsumedKind = iota
+	preparedConsumedFP
+	preparedConsumedFallbackRoute
+	preparedConsumedFallbackWild
+)
+
+type preparedConsumedEntry struct {
+	kind     preparedConsumedKind
+	mock     *models.Mock
+	fp       [32]byte
+	routeKey string
+	method   string
+}
+
+func prepareConsumedEntry(cm *models.Mock, n strictNoise, declaresSources bool) preparedConsumedEntry {
 	if cm == nil || cm.Spec.HTTPReq == nil || hasVariables(cm) {
-		return
+		return preparedConsumedEntry{kind: preparedConsumedSkip}
 	}
 	r := cm.Spec.HTTPReq
 	method := string(r.Method)
 	if declaresSources || !isExactLiteralRecording(cm) || r.BodyUndecoded || len(cm.Spec.Clocks) > 0 {
 		if learnsURL(cm) {
-			if st.fallbackWild == nil {
-				st.fallbackWild = make(map[string][]*models.Mock)
-			}
-			st.fallbackWild[method] = append(st.fallbackWild[method], cm)
-			return
+			return preparedConsumedEntry{kind: preparedConsumedFallbackWild, mock: cm, method: method}
 		}
 		path, _ := recordedStrictURL(cm)
 		rk := method + "\x00" + maskedExactPath(path, n.url)
-		if st.fallbackByRoute == nil {
-			st.fallbackByRoute = make(map[string][]*models.Mock)
-		}
-		st.fallbackByRoute[rk] = append(st.fallbackByRoute[rk], cm)
-		return
+		return preparedConsumedEntry{kind: preparedConsumedFallbackRoute, mock: cm, routeKey: rk}
 	}
 	fp, rk, ok := recordedExactRequestFingerprintWithNoise(cm, n)
 	if !ok {
+		return preparedConsumedEntry{kind: preparedConsumedFallbackRoute, mock: cm, routeKey: rk}
+	}
+	return preparedConsumedEntry{kind: preparedConsumedFP, mock: cm, fp: fp}
+}
+
+func prepareConsumedEntries(mocks []*models.Mock, n strictNoise, declaresSources bool) []preparedConsumedEntry {
+	if len(mocks) == 0 {
+		return nil
+	}
+	out := make([]preparedConsumedEntry, len(mocks))
+	for i, cm := range mocks {
+		out[i] = prepareConsumedEntry(cm, n, declaresSources)
+	}
+	return out
+}
+
+func (st *consumedExactState) addPrepared(e preparedConsumedEntry) {
+	switch e.kind {
+	case preparedConsumedFP:
+		if st.byFP == nil {
+			st.byFP = make(map[[32]byte][]*models.Mock)
+		}
+		st.byFP[e.fp] = append(st.byFP[e.fp], e.mock)
+	case preparedConsumedFallbackRoute:
 		if st.fallbackByRoute == nil {
 			st.fallbackByRoute = make(map[string][]*models.Mock)
 		}
-		st.fallbackByRoute[rk] = append(st.fallbackByRoute[rk], cm)
-		return
+		st.fallbackByRoute[e.routeKey] = append(st.fallbackByRoute[e.routeKey], e.mock)
+	case preparedConsumedFallbackWild:
+		if st.fallbackWild == nil {
+			st.fallbackWild = make(map[string][]*models.Mock)
+		}
+		st.fallbackWild[e.method] = append(st.fallbackWild[e.method], e.mock)
 	}
-	if st.byFP == nil {
-		st.byFP = make(map[[32]byte][]*models.Mock)
-	}
-	st.byFP[fp] = append(st.byFP[fp], cm)
+}
+
+func (st *consumedExactState) addMock(cm *models.Mock, n strictNoise, declaresSources bool) {
+	st.addPrepared(prepareConsumedEntry(cm, n, declaresSources))
 }
 
 // hasConsumedExactMatch reports whether any mock in integrations.ConsumedInCallView(db)
 // matches input under strictFitsMock and satisfies extraFilter (when non-nil).
 //
 // In the common path it incrementally indexes newly consumed mocks per
-// (open test view, noiseKey) in O(1) amortized time and O(1) lookup, verifying
-// every candidate with strictFitsMock so there are zero false positives and
-// zero false negatives. When envrewrite is active, noise cannot be keyed, or
-// the call's store cannot be cached, it falls back cleanly to a linear scan.
+// (open test view, noiseKey) in O(1) amortized time and O(1) lookup, computing
+// fingerprints outside the holder lock and releasing ended-test references via
+// integrations.ViewEnd. Every candidate is verified with strictFitsMock so
+// there are zero false positives and zero false negatives. When envrewrite is
+// active, noise cannot be keyed, per-call movedTo filtering is active, or the
+// call's store cannot be cached, it falls back cleanly to a linear scan.
 func (h *HTTP) hasConsumedExactMatch(
 	ctx context.Context,
 	input *req,
@@ -918,29 +1004,38 @@ func (h *HTTP) hasConsumedExactMatch(
 		holder.declSrc = declSrc
 	}
 	st := holder.states[noiseKey]
-	if st == nil {
-		if len(holder.states) >= maxConsumedNoiseStates {
-			clear(holder.states)
-		}
-		st = &consumedExactState{}
-		holder.states[noiseKey] = st
+	curFrom := 0
+	curGen := uint64(0)
+	if st != nil {
+		curFrom = st.indexedLen
+		curGen = st.viewGen
 	}
-	curFrom := st.indexedLen
-	curGen := st.viewGen
 	holder.mu.Unlock()
 
+	_, hasSinceReader := db.(integrations.ExactConsumedSinceReader)
+
 	// Prefer incremental ConsumedInCallViewSince (O(delta) allocations instead
-	// of copying the whole slice on every call). Check emptiness before hashing
-	// so calls with zero consumed mocks return in O(1) with zero work.
+	// of copying the whole slice on every call). Reset stale view state before
+	// the total == 0 early return so ended tests release their recordings.
 	if viewGen, total, delta, oneView, supported := integrations.ConsumedInCallViewSince(db, curFrom); supported {
-		if !oneView || total == 0 {
+		if !oneView {
 			return false
 		}
-		cq, cqOK := canonicalQueryStringForFP(input.url.RawQuery, n.url)
-		if !cqOK {
+		if total == 0 {
+			if curGen != 0 && (viewGen == 0 || viewGen > curGen) {
+				holder.mu.Lock()
+				if cur := holder.states[noiseKey]; cur != nil && cur.viewGen == curGen {
+					cur.reset(viewGen)
+				}
+				holder.mu.Unlock()
+			}
+			return false
+		}
+		// Never let an older view clobber a newer cached view.
+		if curGen != 0 && viewGen != 0 && viewGen < curGen {
 			return linearFallback()
 		}
-		liveFP, fpOK := exactRequestFingerprintBytesWithNoise(input.method, input.url.Path, cq, input.header.Get("Content-Type"), input.body, n)
+		liveFP, fpOK := input.cachedExactFingerprint(n)
 		if !fpOK {
 			return linearFallback()
 		}
@@ -954,30 +1049,75 @@ func (h *HTTP) hasConsumedExactMatch(
 				return false
 			}
 			curFrom = 0
+		} else if curFrom > 0 && curFrom+len(delta) != total {
+			if len(delta) == total {
+				// Store clamped out-of-range curFrom to 0 and returned full slice.
+				curFrom = 0
+			} else {
+				viewGen, total, delta, oneView, supported = integrations.ConsumedInCallViewSince(db, 0)
+				if !supported {
+					return linearFallback()
+				}
+				if !oneView || total == 0 {
+					return false
+				}
+				curFrom = 0
+			}
 		}
+
+		// Compute recorded fingerprints outside holder.mu.
+		prepared := prepareConsumedEntries(delta, n, declSrc)
+
+		var (
+			fpHits      []*models.Mock
+			fbRoute     []*models.Mock
+			fbWild      []*models.Mock
+			needRefetch bool
+			staleOlder  bool
+			indexedNow  bool
+		)
 		holder.mu.Lock()
 		st = holder.states[noiseKey]
 		if st == nil {
+			if len(holder.states) >= maxConsumedNoiseStates {
+				clear(holder.states)
+			}
 			st = &consumedExactState{}
 			holder.states[noiseKey] = st
 		}
 		switch {
+		case st.viewGen != 0 && viewGen != 0 && viewGen < st.viewGen:
+			staleOlder = true
 		case st.viewGen == viewGen && st.indexedLen >= total:
 			// Already up to date through total.
-		case st.viewGen == viewGen && curFrom <= st.indexedLen && curFrom+len(delta) >= st.indexedLen:
+		case st.viewGen == viewGen && curFrom <= st.indexedLen && curFrom+len(delta) == total && curFrom+len(delta) > st.indexedLen:
 			startIdx := st.indexedLen - curFrom
-			for _, cm := range delta[startIdx:] {
-				st.addMock(cm, n, declSrc)
+			for _, e := range prepared[startIdx:] {
+				st.addPrepared(e)
 			}
-			st.indexedLen = curFrom + len(delta)
-		case curFrom == 0:
+			st.indexedLen = total
+			indexedNow = true
+		case curFrom == 0 && len(delta) == total && (viewGen > st.viewGen || (viewGen == st.viewGen && st.indexedLen < total)):
 			st.reset(viewGen)
-			for _, cm := range delta {
-				st.addMock(cm, n, declSrc)
+			for _, e := range prepared {
+				st.addPrepared(e)
 			}
-			st.indexedLen = len(delta)
+			st.indexedLen = total
+			indexedNow = true
 		default:
-			holder.mu.Unlock()
+			needRefetch = true
+		}
+		if !staleOlder && !needRefetch {
+			fpHits = copyMockSlice(st.byFP[liveFP])
+			fbRoute = copyMockSlice(st.fallbackByRoute[routeKey])
+			fbWild = copyMockSlice(st.fallbackWild[input.method])
+		}
+		holder.mu.Unlock()
+
+		if staleOlder {
+			return linearFallback()
+		}
+		if needRefetch {
 			viewGen, total, delta, oneView, supported = integrations.ConsumedInCallViewSince(db, 0)
 			if !supported {
 				return linearFallback()
@@ -985,47 +1125,85 @@ func (h *HTTP) hasConsumedExactMatch(
 			if !oneView || total == 0 {
 				return false
 			}
+			prepared = prepareConsumedEntries(delta, n, declSrc)
 			holder.mu.Lock()
 			st = holder.states[noiseKey]
 			if st == nil {
+				if len(holder.states) >= maxConsumedNoiseStates {
+					clear(holder.states)
+				}
 				st = &consumedExactState{}
 				holder.states[noiseKey] = st
 			}
-			if st.viewGen != viewGen || st.indexedLen < total {
-				st.reset(viewGen)
-				for _, cm := range delta {
-					st.addMock(cm, n, declSrc)
-				}
-				st.indexedLen = len(delta)
+			if st.viewGen != 0 && viewGen != 0 && viewGen < st.viewGen {
+				holder.mu.Unlock()
+				return linearFallback()
 			}
+			if len(delta) == total && (viewGen > st.viewGen || (st.viewGen == viewGen && st.indexedLen < total)) {
+				st.reset(viewGen)
+				for _, e := range prepared {
+					st.addPrepared(e)
+				}
+				st.indexedLen = total
+				indexedNow = true
+			}
+			fpHits = copyMockSlice(st.byFP[liveFP])
+			fbRoute = copyMockSlice(st.fallbackByRoute[routeKey])
+			fbWild = copyMockSlice(st.fallbackWild[input.method])
+			holder.mu.Unlock()
 		}
-		fpHits := copyMockSlice(st.byFP[liveFP])
-		fbRoute := copyMockSlice(st.fallbackByRoute[routeKey])
-		fbWild := copyMockSlice(st.fallbackWild[input.method])
-		holder.mu.Unlock()
-
+		if indexedNow {
+			holder.ensureViewEndHook(db, viewGen)
+		}
 		return verifyConsumedCandidates(ctx, input, live, sieve, n, extraFilter, fpHits, fbRoute, fbWild)
 	}
 
+	// If db implements ExactConsumedSinceReader but declined incremental reads
+	// (per-call movedTo hiding filter active), never share or reset holder.states
+	// with the filtered slice: verify via linearFallback without poisoning cache.
+	if hasSinceReader {
+		return linearFallback()
+	}
+
 	// Fallback for stores that implement ExactConsumedReader without
-	// ExactConsumedSinceReader: read ConsumedInCallView and index only the
-	// appended suffix whenever the prefix matches.
+	// ExactConsumedSinceReader: read ConsumedInCallView, prepare fingerprints
+	// outside holder.mu, and index only the appended suffix when prefix matches.
 	consumed, oneView := integrations.ConsumedInCallView(db)
 	if !oneView || len(consumed) == 0 {
 		return false
 	}
-	cq, cqOK := canonicalQueryStringForFP(input.url.RawQuery, n.url)
-	if !cqOK {
-		return linearFallback()
-	}
-	liveFP, fpOK := exactRequestFingerprintBytesWithNoise(input.method, input.url.Path, cq, input.header.Get("Content-Type"), input.body, n)
+	liveFP, fpOK := input.cachedExactFingerprint(n)
 	if !fpOK {
 		return linearFallback()
 	}
 	routeKey := input.method + "\x00" + maskedExactPath(input.url.Path, n.url)
+
+	holder.mu.Lock()
+	st = holder.states[noiseKey]
+	prevLen := 0
+	var prevFirst, prevLast *models.Mock
+	if st != nil {
+		prevLen = st.indexedLen
+		prevFirst = st.firstPtr
+		prevLast = st.lastPtr
+	}
+	holder.mu.Unlock()
+
+	startFrom := prevLen
+	if len(consumed) < prevLen || (prevLen > 0 && (consumed[0] != prevFirst || consumed[prevLen-1] != prevLast)) {
+		startFrom = 0
+	}
+	var prepared []preparedConsumedEntry
+	if startFrom < len(consumed) {
+		prepared = prepareConsumedEntries(consumed[startFrom:], n, declSrc)
+	}
+
 	holder.mu.Lock()
 	st = holder.states[noiseKey]
 	if st == nil {
+		if len(holder.states) >= maxConsumedNoiseStates {
+			clear(holder.states)
+		}
 		st = &consumedExactState{}
 		holder.states[noiseKey] = st
 	}
@@ -1039,8 +1217,29 @@ func (h *HTTP) hasConsumedExactMatch(
 		st.reset(0)
 	}
 	if len(consumed) > st.indexedLen {
-		for _, cm := range consumed[st.indexedLen:] {
-			st.addMock(cm, n, declSrc)
+		if startFrom <= st.indexedLen && startFrom+len(prepared) == len(consumed) {
+			for _, e := range prepared[st.indexedLen-startFrom:] {
+				st.addPrepared(e)
+			}
+		} else {
+			needMore := consumed[st.indexedLen:]
+			holder.mu.Unlock()
+			extraPrep := prepareConsumedEntries(needMore, n, declSrc)
+			holder.mu.Lock()
+			st = holder.states[noiseKey]
+			if st == nil {
+				st = &consumedExactState{}
+				holder.states[noiseKey] = st
+			}
+			if len(consumed) < st.indexedLen || (st.indexedLen > 0 && (consumed[0] != st.firstPtr || consumed[st.indexedLen-1] != st.lastPtr)) {
+				holder.mu.Unlock()
+				return linearFallback()
+			}
+			if st.indexedLen+len(extraPrep) == len(consumed) {
+				for _, e := range extraPrep {
+					st.addPrepared(e)
+				}
+			}
 		}
 		st.indexedLen = len(consumed)
 		st.firstPtr = consumed[0]
