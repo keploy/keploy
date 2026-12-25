@@ -1471,6 +1471,22 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					return false, nil, nil
 				}
 
+				// Joined MQTT PUBLISH ([P1,P2,...,PINGREQ] -> PINGRESP or
+				// [P1,P2] -> [A1,A2]) and joined STOMP SEND ([S1,S2]) writes:
+				// match each live publish against an unclaimed recorded unit
+				// strictly via the closed-list publish judge.
+				brokerOutcome, brokerResp := tryMatchMQTTOrSTOMPJoinedPublish(
+					ctx, logger, reqBuff, reqKey, serving, mockDb,
+					ownExact, bgUnfiltered, dynBaseOpts,
+					useOutsidePool, outside,
+				)
+				switch brokerOutcome {
+				case amqpNoReplyMatched, amqpNoReplyExhausted:
+					return true, brokerResp, nil
+				case amqpNoReplyRefused:
+					return false, nil, nil
+				}
+
 				// When unused own and unused background are exhausted, repeat
 				// the last fitting spent background recording (latest first,
 				// never message deliveries or AMQP no-reply publishes) with one
