@@ -296,6 +296,28 @@ func isInboundKnownDateOrTime(inboundIdx *dynamicval.KnownSet, liveVal string) b
 	return false
 }
 
+// sameCalendarDayAcrossClocks reports whether a and b fall on the same calendar
+// date in UTC as well as in both timestamps' own locations.
+func sameCalendarDayAcrossClocks(a, b time.Time) bool {
+	au, bu := a.UTC(), b.UTC()
+	if au.Year() != bu.Year() || au.Month() != bu.Month() || au.Day() != bu.Day() {
+		return false
+	}
+	if al := a.Location(); al != nil && al != time.UTC {
+		aa, ba := a.In(al), b.In(al)
+		if aa.Year() != ba.Year() || aa.Month() != ba.Month() || aa.Day() != ba.Day() {
+			return false
+		}
+	}
+	if bl := b.Location(); bl != nil && bl != time.UTC && bl != a.Location() {
+		ab, bb := a.In(bl), b.In(bl)
+		if ab.Year() != bb.Year() || ab.Month() != bb.Month() || ab.Day() != bb.Day() {
+			return false
+		}
+	}
+	return true
+}
+
 // equalValueAtSameClockDistance reports whether a literal equal date or
 // timestamp value stands at the same distance from recAt as from now under
 // strict moving-time rules (<=10s, whole-step rounding, or same calendar day).
@@ -310,7 +332,7 @@ func equalValueAtSameClockDistanceForField(fieldPath, val string, recAt, now tim
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	valType := httpDateValueType(fieldPath, val, val)
+	valType := httpDateValueType(fieldPath, val, val, recAt, now)
 	if rt, hasTime, _, ok := dynamicval.ParseUTCInstantTyped(val, valType, fieldPath); ok {
 		if !hasTime || isHTTPMidnight(rt) {
 			return sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), rt.Format("2006-01-02"), recAt, now)
@@ -364,6 +386,12 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 	now := baseOpts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+	// A same-clock-distance recording may override an unused literally equal
+	// recording ONLY when the calendar day moved between recording and replay
+	// (never on a same-day replay).
+	if sameCalendarDayAcrossClocks(eqRecAt, now) {
+		return nil, nil, false, nil
 	}
 	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 	servedTracker := servedInReplayFor(mockDb)

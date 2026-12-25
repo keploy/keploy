@@ -1142,4 +1142,19 @@ func TestIsTimeNamedField_ExcludesGenericPhoneParams(t *testing.T) {
 			t.Fatalf("IsTimeNamedField(%q) = false, want true", timeField)
 		}
 	}
+
+	// IsRecentTimeRangeEpochPair accepts recent 10/13-digit epochs on from/to/start/end
+	// while still rejecting 10-digit phone numbers (far from clock).
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	if !IsRecentTimeRangeEpochPair("body.from", fmt.Sprintf("%d", recAt.UnixMilli()), fmt.Sprintf("%d", now.UnixMilli()), recAt, now) {
+		t.Fatalf("expected recent 13-digit ms epoch pair on body.from to qualify")
+	}
+	if IsRecentTimeRangeEpochPair("body.from", "1555123456", "1555987654", recAt, now) {
+		t.Fatalf("10-digit phone numbers on body.from must NOT qualify as recent epochs")
+	}
+	// Compact 10-digit YYYYMMDDHH parses as 2026-12-25 09:00, not year-2034 Unix epoch.
+	if pt, hasTime, _, ok := ParseUTCInstantTyped("2026122509", DateTypeTimeNamed, "query.hour"); !ok || !hasTime || pt.Year() != 2026 || pt.Hour() != 9 {
+		t.Fatalf("ParseUTCInstantTyped(2026122509) = (%v, hasTime=%v, ok=%v), want 2026-12-25 09:00", pt, hasTime, ok)
+	}
 }

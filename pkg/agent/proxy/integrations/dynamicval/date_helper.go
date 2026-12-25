@@ -129,6 +129,95 @@ func IsTimeNamedField(fieldName string) bool {
 	return false
 }
 
+// IsRecentTimeRangeEpochPair reports whether fieldName is a generic range-bound
+// parameter ("from", "to", "start", "end") carrying 10- or 13-digit Unix epochs
+// within MaxRelativeTimeOffset (400 days) of recAt and now. This supports
+// metrics/range APIs (e.g. Datadog from/to ms epochs, Prometheus start/end)
+// without mistaking 10-digit phone numbers on from/to for timestamps.
+func IsRecentTimeRangeEpochPair(fieldName, recVal, liveVal string, recAt, now time.Time) bool {
+	if !isGenericTimeRangeFieldName(fieldName) || recAt.IsZero() {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rt, rok := parseRecentRangeEpoch10Or13(recVal, recAt)
+	if !rok {
+		return false
+	}
+	lt, lok := parseRecentRangeEpoch10Or13(liveVal, now)
+	if !lok {
+		return false
+	}
+	_ = rt
+	_ = lt
+	return true
+}
+
+func isGenericTimeRangeFieldName(fieldName string) bool {
+	if fieldName == "" {
+		return false
+	}
+	leaf := fieldName
+	if idx := strings.LastIndexByte(leaf, '.'); idx >= 0 {
+		leaf = leaf[idx+1:]
+	}
+	words := splitDateFieldWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	for _, w := range words {
+		switch w {
+		case "id", "ids", "phone", "number", "num", "email", "address", "name", "user", "account":
+			return false
+		}
+	}
+	switch words[0] {
+	case "from", "to", "start", "end":
+		return true
+	}
+	return false
+}
+
+func parseRecentRangeEpoch10Or13(s string, ref time.Time) (time.Time, bool) {
+	n := len(s)
+	if (n != 10 && n != 13) || !isAllDigits(s) {
+		return time.Time{}, false
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	var t time.Time
+	if n == 10 {
+		t = time.Unix(v, 0).UTC()
+	} else {
+		t = time.UnixMilli(v).UTC()
+	}
+	if exceedsDuration(t.Sub(ref.UTC()), MaxRelativeTimeOffset) {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func parseCompactYYYYMMDDHH(s string) parsedInstant {
+	if len(s) != 10 || !isAllDigits(s) {
+		return parsedInstant{}
+	}
+	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	m := int(s[4]-'0')*10 + int(s[5]-'0')
+	d := int(s[6]-'0')*10 + int(s[7]-'0')
+	h := int(s[8]-'0')*10 + int(s[9]-'0')
+	if y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31 || h < 0 || h > 23 {
+		return parsedInstant{}
+	}
+	t := time.Date(y, time.Month(m), d, h, 0, 0, 0, time.UTC)
+	if t.Year() != y || int(t.Month()) != m || t.Day() != d {
+		return parsedInstant{}
+	}
+	return parsedInstant{t: t, hasTime: true, hasExplicit: false, ok: true}
+}
+
 func isExplicitDateTimeWord(w string) bool {
 	switch w {
 	case "date", "dates", "time", "times", "timestamp", "timestamps", "datetime",
@@ -470,6 +559,15 @@ func parseInstantTyped(raw string, typ DateValueType, fieldName string) parsedIn
 			return parsedInstant{t: dt, hasTime: false, ok: true}
 		}
 		return parsedInstant{}
+	}
+
+	// 4b. Compact 10-digit YYYYMMDDHH (e.g. 2026122509 -> 2026-12-25 09:00):
+	//     check BEFORE 10-digit Unix epoch so compact hourly buckets are never
+	//     misread as year-2034 Unix timestamps.
+	if allowNumericEpoch && n == 10 && isAllDigits(s) && !isNonCalendarFieldName(fieldName) {
+		if p := parseCompactYYYYMMDDHH(s); p.ok {
+			return p
+		}
 	}
 
 	// 5. Bare Unix epochs (10-digit s, 13-digit ms, 16-digit us) and fractional

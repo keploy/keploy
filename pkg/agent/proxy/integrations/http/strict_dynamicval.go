@@ -2824,13 +2824,13 @@ func (s *dynamicEvalState) noteUnclearKindMoved(field, reason string, kind dynam
 	}
 }
 
-func httpDateValueType(fieldPath, recVal, liveVal string) dynamicval.DateValueType {
+func httpDateValueType(fieldPath, recVal, liveVal string, recAt, now time.Time) dynamicval.DateValueType {
 	if dynamicval.IsTimeNamedField(fieldPath) {
 		return dynamicval.DateTypeTimeNamed
 	}
-	// HTTP epoch query params (e.g. created[gte]=1700000000) only qualify when
-	// the field name is time-like or not a non-calendar/ID field and both sides
-	// are valid epochs; untyped bare numbers on non-time fields stay untyped.
+	if dynamicval.IsRecentTimeRangeEpochPair(fieldPath, recVal, liveVal, recAt, now) {
+		return dynamicval.DateTypeTimeNamed
+	}
 	return dynamicval.DateTypeUntyped
 }
 
@@ -2851,7 +2851,7 @@ func isMovedClockTimePairExactDetail(fieldPath, recVal, liveVal string, opts dyn
 	if clockOpts.FieldName == "" {
 		clockOpts.FieldName = fieldPath
 	}
-	valType := httpDateValueType(clockOpts.FieldName, recVal, liveVal)
+	valType := httpDateValueType(clockOpts.FieldName, recVal, liveVal, opts.RecordedAt, now)
 	res := dynamicval.EvaluateMovingTimeTyped(recVal, valType, liveVal, valType, opts.RecordedAt, now, clockOpts)
 	if res.Confirmed {
 		isSubDay := res.MatchedStep > 0 && res.MatchedStep < 24*time.Hour
@@ -2866,7 +2866,9 @@ func isMovedClockTimePairExactDetail(fieldPath, recVal, liveVal string, opts dyn
 		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now), isSubDay
 	}
 	if dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
-		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now), false
+		// Compact 10-digit YYYYMMDDHH hourly buckets are sub-day steps.
+		isCompactHour := len(recVal) == 10 && len(liveVal) == 10 && isAllASCIIDigits(recVal) && isAllASCIIDigits(liveVal)
+		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now), isCompactHour
 	}
 	return false, false, false
 }

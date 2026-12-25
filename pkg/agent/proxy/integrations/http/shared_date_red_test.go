@@ -271,3 +271,129 @@ func TestHTTP_SharedDate_RepeatedWriteAppMintedTime25sOffNotRefused(t *testing.T
 		t.Fatalf("repeated write with AppMinted timestamp 25s off = %s, want usage-r2 (must not be refused)", gotName)
 	}
 }
+
+func TestHTTP_SharedDate_CompactYYYYMMDDHH_SameDayNeverOverridesEqual(t *testing.T) {
+	// Node dashboard calling GET /stats?hour=2026122509 (R1) and 2026122510 (R2)
+	// replayed on the same day: hour 10 arriving first MUST get R2 (override=nil),
+	// never R1, even if wall-clock happens to sit near minute 50.
+	now := time.Now().UTC()
+	curHour := now.Truncate(time.Hour)
+	prevHour := curHour.Add(-time.Hour)
+	recAt := prevHour.Add(50 * time.Minute)
+	h1 := prevHour.Add(-5 * time.Hour).Format("2006010215")
+	h2 := curHour.Add(-5 * time.Hour).Format("2006010215")
+
+	r1 := makeHTTPUnitMock("stats-h1", nethttp.MethodGet,
+		"http://api.dash.local/stats?hour="+h1,
+		map[string]string{"Host": "api.dash.local"}, "", models.LifetimePerTest, recAt)
+	r2 := makeHTTPUnitMock("stats-h2", nethttp.MethodGet,
+		"http://api.dash.local/stats?hour="+h2,
+		map[string]string{"Host": "api.dash.local"}, "", models.LifetimePerTest, recAt.Add(time.Second))
+
+	db := &noSDKExactMockDb{
+		mockMemDb: &mockMemDb{
+			mocks:                  []*models.Mock{r1, r2},
+			updateUnFilteredReturn: true,
+			deleteFilteredReturn:   true,
+		},
+		pairs: models.NewHeaderPreferencePairs(),
+	}
+	u2, err := url.Parse("http://api.dash.local/stats?hour=" + h2)
+	if err != nil {
+		t.Fatalf("url.Parse failed: %v", err)
+	}
+	input2 := &req{
+		method: nethttp.MethodGet,
+		url:    u2,
+		header: nethttp.Header{"Host": {"api.dash.local"}},
+	}
+	live := destination{host: "api.dash.local"}
+	h := &HTTP{Logger: zap.NewNop()}
+
+	served, _, _, err := h.strictClockDistanceOverrideFits(
+		context.Background(), input2, live,
+		[]*models.Mock{r2}, []*models.Mock{r1, r2},
+		nil, db, strictNoise{}, false, nil,
+	)
+	if err != nil {
+		t.Fatalf("strictClockDistanceOverrideFits error: %v", err)
+	}
+	if served != nil {
+		t.Fatalf("compact YYYYMMDDHH on same day must NOT override equal r2, got %s", served.Name)
+	}
+}
+
+func TestHTTP_SharedDate_RepeatedWriteFromToRoundedEpochNotRefused(t *testing.T) {
+	// Datadog-style POST /api/v2/query/timeseries with minute-rounded ms epochs
+	// in "from" and "to" sent twice after a 25s slow call is mocked in replay.
+	// R2's "to" is 15s before recAt2; live "to" is 40s before now (>10s Rule 1,
+	// matches 1m rounded step). Second POST must be SERVED (r2), not refused.
+	realNow := time.Now().UTC()
+	liveMin := realNow.Truncate(time.Minute)
+	// Ensure live offset from minute boundary is >15s away from recAt2's offset.
+	recAt2 := liveMin.Add(-2*time.Hour + 15*time.Second)
+	if realNow.Sub(liveMin) < 25*time.Second {
+		recAt2 = liveMin.Add(-2*time.Hour + 45*time.Second)
+	}
+	recAt1 := recAt2.Add(-25 * time.Second)
+
+	r1To := recAt1.Truncate(time.Minute)
+	r1From := r1To.Add(-5 * time.Minute)
+	r2To := recAt2.Truncate(time.Minute)
+	r2From := r2To.Add(-5 * time.Minute)
+	liveTo := liveMin
+	liveFrom := liveTo.Add(-5 * time.Minute)
+
+	r1 := makeHTTPUnitMock("dd-r1", nethttp.MethodPost,
+		"http://api.metrics.local/api/v2/query/timeseries",
+		map[string]string{"Host": "api.metrics.local", "Content-Type": "application/json"},
+		fmt.Sprintf(`{"metric":"cpu","from":%d,"to":%d}`, r1From.UnixMilli(), r1To.UnixMilli()),
+		models.LifetimePerTest, recAt1)
+	r2 := makeHTTPUnitMock("dd-r2", nethttp.MethodPost,
+		"http://api.metrics.local/api/v2/query/timeseries",
+		map[string]string{"Host": "api.metrics.local", "Content-Type": "application/json"},
+		fmt.Sprintf(`{"metric":"cpu","from":%d,"to":%d}`, r2From.UnixMilli(), r2To.UnixMilli()),
+		models.LifetimePerTest, recAt2)
+
+	db := &indexedExactMockDb{
+		noSDKExactMockDb: &noSDKExactMockDb{
+			mockMemDb: &mockMemDb{
+				mocks:                  []*models.Mock{r2},
+				updateUnFilteredReturn: true,
+				deleteFilteredReturn:   true,
+			},
+			pairs: models.NewHeaderPreferencePairs(),
+		},
+		all: []*models.Mock{r1, r2},
+	}
+	u, err := url.Parse("http://api.metrics.local/api/v2/query/timeseries")
+	if err != nil {
+		t.Fatalf("url.Parse failed: %v", err)
+	}
+	input := &req{
+		method: nethttp.MethodPost,
+		url:    u,
+		header: nethttp.Header{"Host": {"api.metrics.local"}, "Content-Type": {"application/json"}},
+		body:   []byte(fmt.Sprintf(`{"metric":"cpu","from":%d,"to":%d}`, liveFrom.UnixMilli(), liveTo.UnixMilli())),
+	}
+	live := destination{host: "api.metrics.local"}
+	h := &HTTP{Logger: zap.NewNop()}
+	own := func(*models.Mock) bool { return true }
+
+	served, _, _, err := h.strictDynamicValServeModeWithPrev(
+		context.Background(), input, live,
+		[]*models.Mock{r2}, own, db,
+		strictNoise{}, true, nil, nil,
+		true, r1, nil,
+	)
+	if err != nil {
+		t.Fatalf("strictDynamicValServeModeWithPrev error: %v", err)
+	}
+	if served == nil || served.Name != "dd-r2" {
+		gotName := "<nil>"
+		if served != nil {
+			gotName = served.Name
+		}
+		t.Fatalf("repeated POST with minute-rounded from/to ms epochs = %s, want dd-r2 (must not be refused)", gotName)
+	}
+}

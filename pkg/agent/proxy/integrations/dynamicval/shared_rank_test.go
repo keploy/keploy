@@ -688,7 +688,6 @@ func TestSharedRank_RepeatingTextTrackerConcurrency(t *testing.T) {
 }
 
 func TestSharedRank_OneDoorOverlappingMarkedBusinessField(t *testing.T) {
-	// Red row from INBOX 22:48 / prbatch 20:47:
 	// 10 overlapping requests of one kind, a business field (e.g. messages[].content)
 	// marked on 10/10 recordings, and then on 7/10 recordings. Each live request
 	// matches exactly one recording's business field value. Even when another
