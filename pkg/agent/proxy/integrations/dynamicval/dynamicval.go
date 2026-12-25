@@ -1984,8 +1984,10 @@ func hasKnownWrappedSegment(opts Options, recVal, liveVal string) bool {
 			return ensureSearch().matchLiveToken(sub)
 		}
 	}
-	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownRec(opts, sub) }, recPairMatch) ||
-		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownLive(opts, sub) }, livePairMatch)
+	skipRecLettersOnly := otherSideHas12HexContainerID(liveVal, liveLo, liveHi)
+	skipLiveLettersOnly := otherSideHas12HexContainerID(recVal, recLo, recHi)
+	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, skipRecLettersOnly, func(sub string) bool { return isKnownRec(opts, sub) }, recPairMatch) ||
+		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, skipLiveLettersOnly, func(sub string) bool { return isKnownLive(opts, sub) }, livePairMatch)
 }
 
 func isTokenSubSplitByte(c byte) bool {
@@ -2529,7 +2531,77 @@ func containsBoundedDateToken(s, tok string, fold bool) bool {
 	return false
 }
 
-func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, extraLoc *time.Location, allowCompact bool, fieldName string, check func(string) bool, pairMatch func(string) bool) bool {
+// isDockerContainerID12Hex reports whether s is a 12-char mixed-hex Docker
+// container ID (all ASCII hex digits with at least one digit and one letter).
+func isDockerContainerID12Hex(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	hasDigit, hasAlpha := false, false
+	for i := 0; i < 12; i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			hasAlpha = true
+		default:
+			return false
+		}
+	}
+	return hasDigit && hasAlpha
+}
+
+func otherSideHas12HexContainerID(otherVal string, otherLo, otherHi int) bool {
+	if otherLo >= otherHi || otherHi > len(otherVal) {
+		return false
+	}
+	lo := otherLo
+	for lo > 0 && !isKnownTokenBoundaryByte(otherVal[lo-1]) {
+		lo--
+	}
+	hi := otherHi
+	for hi < len(otherVal) && !isKnownTokenBoundaryByte(otherVal[hi]) {
+		hi++
+	}
+	return isDockerContainerID12Hex(otherVal[lo:hi])
+}
+
+func isLettersOrHostSeparators(s string) bool {
+	hasLetter := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasLetter = true
+		case c == '-' || c == '_' || c == '.':
+		default:
+			return false
+		}
+	}
+	return hasLetter
+}
+
+func extractDifferingPodDeployment(val string, diffLo, diffHi int) string {
+	if diffLo >= diffHi || diffHi > len(val) {
+		return ""
+	}
+	lo := diffLo
+	for lo > 0 && !isKnownTokenBoundaryByte(val[lo-1]) {
+		lo--
+	}
+	hi := diffHi
+	for hi < len(val) && !isKnownTokenBoundaryByte(val[hi]) {
+		hi++
+	}
+	if kind, group, _, valid := parseEphemeralContainerHostPort(val[lo:hi], false); valid && kind == ephemeralAddrPodName {
+		name, _, _ := strings.Cut(group, "|")
+		return name
+	}
+	return ""
+}
+
+func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, extraLoc *time.Location, allowCompact bool, fieldName string, skipLettersOnly bool, check func(string) bool, pairMatch func(string) bool) bool {
 	if diffLo >= diffHi {
 		return false
 	}
@@ -2571,7 +2643,14 @@ func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, 
 		extraLoc:  extraLoc,
 		fieldName: fieldName,
 	}
+	podDeploy := ""
+	if skipLettersOnly {
+		podDeploy = extractDifferingPodDeployment(val, diffLo, diffHi)
+	}
 	differs := func(sub string) bool {
+		if skipLettersOnly && (isLettersOrHostSeparators(sub) || (podDeploy != "" && strings.Contains(podDeploy, sub))) {
+			return false
+		}
 		if len(sub) > MaxJWTLen || !check(sub) || strings.Contains(otherVal, sub) {
 			return false
 		}
@@ -2658,7 +2737,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	for k, rv := range recKV {
 		lv, exists := liveKV[k]
 		if !exists {
-			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, nil, false, "", func(sub string) bool { return isKnownRec(opts, sub) }, nil)) {
+			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, nil, false, "", false, func(sub string) bool { return isKnownRec(opts, sub) }, nil)) {
 				return true
 			}
 			continue
@@ -2672,7 +2751,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	}
 	for k, lv := range liveKV {
 		if _, exists := recKV[k]; !exists {
-			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, nil, false, "", func(sub string) bool { return isKnownLive(opts, sub) }, nil)) {
+			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, nil, false, "", false, func(sub string) bool { return isKnownLive(opts, sub) }, nil)) {
 				return true
 			}
 		}
@@ -5989,11 +6068,17 @@ afterCompactDateCheck:
 	}
 
 	// (4) Embedded KNOWN values inside wrappers, URLs, HTML mails (including
-	// repeated links and > 16 KiB mail HTML up to 256 KiB), JSON text, base64
-	// JSON, and JWT payloads stay VerdictDifferent ONLY when a known token
-	// appears on one side and not the other (comparing like-with-like sets).
+	// repeated links and > 16 KiB mail HTML up to 256 KiB), base64 JSON, and
+	// JWT payloads stay VerdictDifferent ONLY when a known token appears on
+	// one side and not the other (comparing like-with-like sets). When BOTH
+	// sides are valid JSON text within the Step (9) depth/size bounds, skip
+	// whole-string embedded refusal and let Step (9) judge every JSON leaf
+	// field-by-field (including known values and near-clock timestamps).
+	bothJSONText := depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
+		isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal))
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && !isMeasuredPair && !isProcessIDPair && !isClientPortPair && (hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
+		if !rotated && !isMeasuredPair && !isProcessIDPair && !isClientPortPair && !bothJSONText &&
+			(hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
 	}
@@ -6130,7 +6215,7 @@ afterCompactDateCheck:
 	// A new unknown ID inside nested JSON, Base64 JSON, or JWT sub returns
 	// VerdictUnclear.
 	if depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal)) {
+		if bothJSONText {
 			if jsonTextHasDifferentLeaf(recVal, liveVal, opts, false, false, depth+1) {
 				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 			}

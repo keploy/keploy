@@ -722,18 +722,38 @@ func TestInboundPairAndValueRules(t *testing.T) {
 			v, _, msg := MatchFieldValueVerdict("body", tc.rec, tc.live, optsNum)
 			require.Equal(t, VerdictUnclear, v, "%s must stay Unclear (msg=%q)", tc.name, msg)
 		}
-		// Plain letters-only words cut from dotted host names must not refuse
-		// when that word appears in an earlier answer.
+		// Plain letters-only pieces cut from dotted/hyphenated host or pod names
+		// must not refuse when the other side has a 12-hex Docker container ID
+		// (log text ending in EC2 hostname, bare hostname column, ShedLock
+		// locked_by pod name vs container ID), while tenant:acme -> tenant:globex
+		// stays Different.
 		ksHost := NewKnownSet()
 		ksHost.AddAnswer("internal")
+		ksHost.AddInboundTokensFromText("http://orders-api/orders/42")
+		ksHost.AddInboundTokensFromText("http://payments-v2/orders/42")
+		ksHost.AddInbound("orders")
+		ksHost.AddInbound("acme")
+		ksHost.AddInbound("ORD-998877")
 		ksHost.Freeze()
-		vHost, _, msgHost := MatchFieldValueVerdict(
-			"body",
-			"Order 42 done on ip-10-0-3-14.ec2.internal at 10:15",
-			"Order 42 done on 3f2a9c1b7d4e at 10:16",
-			Options{RecordedAt: recAt, Now: now, IsKnownValue: ksHost.FromOutside},
-		)
-		require.Equal(t, VerdictUnclear, vHost, "dotted host name with plain word must stay Unclear (msg=%q)", msgHost)
+		optsHost := Options{RecordedAt: recAt, Now: now, IsKnownValue: ksHost.FromOutside}
+		for _, tc := range []struct {
+			name, field, rec, live string
+		}{
+			{"log_text_with_trailing_words", "body", "Order 42 done on ip-10-0-3-14.ec2.internal at 10:15", "Order 42 done on 3f2a9c1b7d4e at 10:16"},
+			{"log_text_ending_in_ec2_host", "body", "Order 42 done on ip-10-0-3-14.ec2.internal", "Order 42 done on 3f2a9c1b7d4e"},
+			{"bare_hostname_column", "hostname", "ip-10-0-3-14.ec2.internal", "3f2a9c1b7d4e"},
+			{"shedlock_locked_by_k8s_to_docker", "locked_by", "orders-api-7c9d8b6f5-x2k4p", "3f2a9c1b7d4e"},
+			{"shedlock_locked_by_docker_to_k8s", "locked_by", "3f2a9c1b7d4e", "orders-api-7c9d8b6f5-x2k4p"},
+			{"shedlock_digit_deploy_k8s_to_docker", "locked_by", "payments-v2-7c9d8b6f5-x2k4p", "3f2a9c1b7d4e"},
+			{"shedlock_digit_deploy_docker_to_k8s", "locked_by", "3f2a9c1b7d4e", "payments-v2-7c9d8b6f5-x2k4p"},
+		} {
+			vHost, _, msgHost := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, optsHost)
+			require.Equal(t, VerdictUnclear, vHost, "%s must stay Unclear (msg=%q)", tc.name, msgHost)
+		}
+		vTenantSwap, _, _ := MatchFieldValueVerdict("key", "tenant:acme", "tenant:globex", optsHost)
+		require.Equal(t, VerdictDifferent, vTenantSwap, "tenant:acme -> tenant:globex must stay Different")
+		vKnownOrderVsContainer, _, _ := MatchFieldValueVerdict("key", "orders-ORD-998877", "3f2a9c1b7d4e", optsHost)
+		require.Equal(t, VerdictDifferent, vKnownOrderVsContainer, "known order ID against container ID must stay Different")
 
 		// Inbound-paired tokens with dot suffixes count consistently across
 		// extractKnownTokens and countTokensOnePass.
@@ -789,9 +809,10 @@ func TestInboundPairAndValueRules(t *testing.T) {
 			require.Equal(t, VerdictUnclear, v, "%s must stay Unclear (msg=%q)", field, msg)
 		}
 
-		// Plain numbers under 10 integer digits in fields ending in _time, Time,
-		// or taken are Unclear whatever stands before them; bare "time" requires
-		// a decimal point or exponent (integer "time" stays Different).
+		// Plain non-timestamp numbers in fields ending in _time, Time, or taken
+		// are Unclear whatever stands before them (including Go time.Duration
+		// nanoseconds >= 1 s); bare "time" requires a decimal point or exponent
+		// under 10 integer digits (integer "time" stays Different).
 		for _, tc := range []struct{ field, rec, live string }{
 			{"time_taken", "12", "9"},
 			{"timeTaken", "41", "38"},
@@ -806,7 +827,9 @@ func TestInboundPairAndValueRules(t *testing.T) {
 			{"api_audit.time_taken", "12", "9"},
 			{"time", "0.45", "0.51"},
 			{"time", "9.8e-05", "1.2e-04"},
+			{"response_time", "1234567890", "4123456"},
 			{"response_time", "1234567890", "3512345"},
+			{"execution_time", "12400000000", "3900000"},
 			{"execution_time", "12345678901", "3512345"},
 			{"time_taken", "1234567890", "3512345"},
 			{"execution_time_nanos", "1234567890", "1345678901"},
@@ -850,5 +873,48 @@ func TestInboundPairAndValueRules(t *testing.T) {
 		require.Equal(t, VerdictDifferent, vFixedEpoch, "known fixed unix epoch must stay Different")
 		vFixedEpochInTimeField, _, _ := MatchFieldValueVerdict("event_time", "1700000000", "1700003600", optsClock)
 		require.Equal(t, VerdictDifferent, vFixedEpochInTimeField, "known fixed 10-digit past epoch in event_time must stay Different")
+
+		// Both-JSON text skips whole-string embedded known refusal so Step (9)
+		// judges each leaf field-by-field: own-clock "now" beside a new UUID
+		// serves (VerdictUnclear), while a changed known order ID stays Different.
+		ksClockJSON := NewKnownSet()
+		ksClockJSON.AddInbound(recUnix)
+		ksClockJSON.AddInbound(recRFC)
+		ksClockJSON.AddInbound("12")
+		ksClockJSON.AddInbound("ORD-998877")
+		ksClockJSON.Freeze()
+		optsClockJSON := Options{
+			RecordedAt:   recAt,
+			Now:          now,
+			IsKnownValue: ksClockJSON.FromOutside,
+		}
+		vJSONNowUnix, _, msgJNU := MatchFieldValueVerdict(
+			"Detail",
+			fmt.Sprintf(`{"id":"11111111-1111-4111-8111-111111111111","received_at":%s}`, recUnix),
+			fmt.Sprintf(`{"id":"22222222-2222-4222-8222-222222222222","received_at":%s}`, liveUnix),
+			optsClockJSON,
+		)
+		require.Equal(t, VerdictUnclear, vJSONNowUnix, "JSON text with new UUID + own-clock unix received_at must be Unclear (msg=%q)", msgJNU)
+		vJSONNowRFC, _, msgJNR := MatchFieldValueVerdict(
+			"Detail",
+			fmt.Sprintf(`{"id":"11111111-1111-4111-8111-111111111111","created_at":%q}`, recRFC),
+			fmt.Sprintf(`{"id":"22222222-2222-4222-8222-222222222222","created_at":%q}`, liveRFC),
+			optsClockJSON,
+		)
+		require.Equal(t, VerdictUnclear, vJSONNowRFC, "JSON text with new UUID + own-clock RFC3339 created_at must be Unclear (msg=%q)", msgJNR)
+		vJSONDur, _, msgJDur := MatchFieldValueVerdict(
+			"payload",
+			`{"type":"invoice.paid","duration_ms":12}`,
+			`{"type":"invoice.paid","duration_ms":9}`,
+			optsClockJSON,
+		)
+		require.Equal(t, VerdictUnclear, vJSONDur, "JSON text with duration_ms matching header token must be Unclear (msg=%q)", msgJDur)
+		vJSONKnownOrder, _, _ := MatchFieldValueVerdict(
+			"Detail",
+			`{"id":"11111111-1111-4111-8111-111111111111","order_id":"ORD-998877"}`,
+			`{"id":"22222222-2222-4222-8222-222222222222","order_id":"ORD-998878"}`,
+			optsClockJSON,
+		)
+		require.Equal(t, VerdictDifferent, vJSONKnownOrder, "known order_id changed inside JSON text must stay Different")
 	})
 }
