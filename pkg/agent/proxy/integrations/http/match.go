@@ -79,6 +79,12 @@ type req struct {
 	jsonDecoded bool
 	jsonDoc     interface{}
 	jsonOK      bool
+	// Last recorded JSON body decoded while matching this request, reused by
+	// post-serve marked-field notice checks above maxCachedRecordedJSONBytes
+	// without keeping large docs in the global cache.
+	lastRecReq *models.HTTPReq
+	lastRecDoc interface{}
+	lastRecOK  bool
 
 	// Per-call cached equal-leaf hashes, exact request fingerprints, and
 	// streaming body prints so a large live body is hashed once per call.
@@ -118,6 +124,22 @@ func (r *req) decodedJSON() (interface{}, bool) {
 		r.jsonDecoded = true
 	}
 	return r.jsonDoc, r.jsonOK
+}
+
+func (r *req) recordedJSONDocFor(rec *models.HTTPReq) (interface{}, bool) {
+	if rec == nil {
+		return nil, false
+	}
+	if r != nil && r.lastRecReq == rec {
+		return r.lastRecDoc, r.lastRecOK
+	}
+	doc, ok := recordedJSONDoc(rec)
+	if r != nil {
+		r.lastRecReq = rec
+		r.lastRecDoc = doc
+		r.lastRecOK = ok
+	}
+	return doc, ok
 }
 
 // cachedPlainBodyPrint returns bodyPrint(r.body, nil), computed at most once

@@ -2362,8 +2362,8 @@ func recordHTTPMarkedBodyFieldDiffs(mockDb integrations.MockMemDb, input *req, s
 		}
 	}
 
-	rv, rok := decodeJSONDoc([]byte(recBody))
-	lv, lok := decodeJSONDoc(input.body)
+	rv, rok := input.recordedJSONDocFor(served.Spec.HTTPReq)
+	lv, lok := input.decodedJSON()
 	if rok && lok {
 		walkMarkedJSONBodyDiffs("", rv, lv, n, wholeBodyMarked, emitOnce, 0)
 		return
