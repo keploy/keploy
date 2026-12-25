@@ -2417,9 +2417,12 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		builder *indexBuilder
 		kept    *indexedFile
 	)
+	overlapRanges := models.OverlapRangesFromContext(ctx)
 	// An observing read sees every mock decoded, which an index kept in the
-	// cache would skip: it neither uses nor fills the cache.
-	if src != nil && !ys.NoIndexCache && seeWhole == nil && mockIndexCache.on() {
+	// cache would skip: it neither uses nor fills the cache. Same when overlap
+	// ranges are active so recordings inside overlap components compute their
+	// 16-byte call-shape keys once during decode.
+	if src != nil && !ys.NoIndexCache && seeWhole == nil && len(overlapRanges) == 0 && mockIndexCache.on() {
 		if probe, err = newFileProbe(reader); err == nil {
 			if kept = mockIndexCache.lookup(probe); kept == nil {
 				builder = newIndexBuilder(mockIndexCache.budgetNow())
@@ -2438,7 +2441,7 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		}
 		hasContent, connFailures, unmet = kept.hasContent, kept.connFailures, kept.unmet
 	} else {
-		if unmet, hasContent, connFailures, err = ys.decodeMockDocs(reader, logger, builder, src, r, &out, path); err != nil {
+		if unmet, hasContent, connFailures, err = ys.decodeMockDocs(reader, logger, builder, src, r, &out, path, overlapRanges); err != nil {
 			return models.TestSetMocks{}, err
 		}
 		if builder != nil {
@@ -2459,7 +2462,7 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 // is recorded for the index cache, and what the decoders log through it. It
 // returns the requirements no mock of the file meets, whether the file holds
 // any document, and how many connection failures it holds.
-func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, builder *indexBuilder, src *payloadSource, r *mockRouter, out *models.TestSetMocks, path string) (unmet []models.UnmetRequirement, hasContent bool, connFailures int, err error) {
+func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, builder *indexBuilder, src *payloadSource, r *mockRouter, out *models.TestSetMocks, path string, overlapRanges []models.OverlapTimeRange) (unmet []models.UnmetRequirement, hasContent bool, connFailures int, err error) {
 	// When the mocks file is JSON we go through ReadNextDocJSON +
 	// DecodeMocksJSON, skipping the yaml.Node bridge entirely. YAML files
 	// keep the original path for full backwards compatibility with
@@ -2506,8 +2509,14 @@ func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, 
 			if src != nil {
 				// Routing reads the payload, so after it. The links (deps.Add)
 				// are read from what LeavePayloadOnDisk keeps of it, which
-				// works them out once.
-				mock.LeavePayloadOnDisk(src, models.PayloadAt{Offset: doc.off, Length: doc.n, Name: mock.Name})
+				// works them out once. Only recordings inside an overlap
+				// component compute the 16-byte call-shape key.
+				ts := models.PlaceOf(mock)
+				if ts.IsZero() {
+					ts = mock.Spec.ReqTimestampMock
+				}
+				needShape := len(overlapRanges) > 0 && models.InOverlapRanges(overlapRanges, ts)
+				mock.LeavePayloadOnDiskForOverlap(src, models.PayloadAt{Offset: doc.off, Length: doc.n, Name: mock.Name}, needShape)
 			}
 			if r.visit == nil {
 				deps.Add(mock) // after routing, as the gob reader
