@@ -1781,16 +1781,12 @@ func (r *Report) addHeaderDiffs(test models.TestResult, logDiffs *matcherUtils.D
 		if !headerResult.Normal {
 			actualValue := strings.Join(headerResult.Actual.Value, ", ")
 			expectedValue := strings.Join(headerResult.Expected.Value, ", ")
-			logDiffs.PushHeaderDiff(expectedValue, actualValue, headerResult.Actual.Key, nil)
+			logDiffs.PushHeaderDiff(expectedValue, actualValue, headerDiffKey(headerResult), nil)
 		}
 	}
 	for _, tr := range test.Result.TrailerResult {
 		if !tr.Normal {
-			key := tr.Expected.Key
-			if key == "" {
-				key = tr.Actual.Key
-			}
-			logDiffs.PushHeaderDiff(strings.Join(tr.Expected.Value, ", "), strings.Join(tr.Actual.Value, ", "), "trailer "+key, nil)
+			logDiffs.PushHeaderDiff(strings.Join(tr.Expected.Value, ", "), strings.Join(tr.Actual.Value, ", "), "trailer "+headerDiffKey(tr), nil)
 		}
 	}
 	return nil
