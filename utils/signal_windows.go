@@ -45,10 +45,11 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 	}
 
 	o := execOptionsOf(opts)
+	execCmd := wrapNativeCommand(kind, userCmd)
 	// On Windows, commands are executed via 'cmd /S /C "..."' so complex
 	// shell-like logic in userCmd works as typed. What starts is
 	// SysProcAttr.CmdLine below; these arguments are what is logged.
-	cmd := exec.CommandContext(ctx, "cmd", "/C", userCmd)
+	cmd := exec.CommandContext(ctx, "cmd", "/C", execCmd)
 	cmd.Cancel = cancel(cmd)
 
 	// Always seed cmd.Env with the inherited environment plus extraEnv so a
@@ -59,7 +60,7 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 	cmd.WaitDelay = waitDelay
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		// As the user typed it, not escaped again by os/exec (windowsCommandLine).
-		CmdLine: windowsCommandLine(userCmd, regularFileIn(cmd.Dir)),
+		CmdLine: windowsCommandLine(execCmd, regularFileIn(cmd.Dir)),
 	}
 
 	logAppStart(logger, startingApplicationWindows, NewAppCommand(userCmd), "executing_cli", cmd.Args)

@@ -5,7 +5,9 @@ package utils
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"syscall"
@@ -82,5 +84,78 @@ func TestStartingApplicationNamesTheProgramAloneAtInfo(t *testing.T) {
 			t.Fatalf("executeWithPTY: %v", res.Err)
 		}
 		check(t, logs, "Starting Application:", c.Args)
+	})
+}
+
+func TestExecuteCommandNativeCommandWrapper(t *testing.T) {
+	t.Cleanup(func() { SetNativeCommandWrapper(nil) })
+
+	t.Run("wraps Native command while logging original user command", func(t *testing.T) {
+		outFile := filepath.Join(t.TempDir(), "wrapped.txt")
+		const origCmd = "true arg1"
+
+		var seen string
+		calls := 0
+		SetNativeCommandWrapper(func(cmd string) string {
+			calls++
+			seen = cmd
+			return fmt.Sprintf("printf 'wrapped' > %q", outFile)
+		})
+
+		core, logs := observer.New(zapcore.InfoLevel)
+		res := ExecuteCommand(context.Background(), zap.New(core), origCmd, Native, noCancel, time.Second, nil, nil)
+		if res.Err != nil {
+			t.Fatalf("ExecuteCommand(Native): %v", res.Err)
+		}
+		if calls != 1 || seen != origCmd {
+			t.Fatalf("wrapper calls=%d seen=%q, want calls=1 seen=%q", calls, seen, origCmd)
+		}
+		data, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatalf("expected wrapped command to write %s: %v", outFile, err)
+		}
+		if string(data) != "wrapped" {
+			t.Fatalf("wrapped output = %q, want %q", string(data), "wrapped")
+		}
+
+		// User-facing INFO log must still describe the original command.
+		foundStart := false
+		for _, e := range logs.All() {
+			if e.Message == "Starting Application :" {
+				foundStart = true
+				want := map[string]any{"program": "true", "args": int64(1)}
+				if got := e.ContextMap(); !reflect.DeepEqual(got, want) {
+					t.Errorf("Starting Application logged %v, want %v", got, want)
+				}
+			}
+		}
+		if !foundStart {
+			t.Errorf("expected Starting Application INFO log, got %v", logs.All())
+		}
+	})
+
+	t.Run("does not invoke wrapper for Empty kind", func(t *testing.T) {
+		outFile := filepath.Join(t.TempDir(), "direct.txt")
+		calls := 0
+		SetNativeCommandWrapper(func(cmd string) string {
+			calls++
+			return "false"
+		})
+
+		directCmd := fmt.Sprintf("printf 'direct' > %q", outFile)
+		res := ExecuteCommand(context.Background(), zap.NewNop(), directCmd, Empty, noCancel, time.Second, nil, nil)
+		if res.Err != nil {
+			t.Fatalf("ExecuteCommand(Empty): %v", res.Err)
+		}
+		if calls != 0 {
+			t.Fatalf("wrapper calls=%d for Empty kind, want 0", calls)
+		}
+		data, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatalf("expected direct command to write %s: %v", outFile, err)
+		}
+		if string(data) != "direct" {
+			t.Fatalf("direct output = %q, want %q", string(data), "direct")
+		}
 	})
 }

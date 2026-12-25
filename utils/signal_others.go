@@ -47,7 +47,8 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 
 	// Run through `sh -c` when a shell is available; fall back to a direct exec
 	// (no /bin/sh) on distroless images. See utils.CommandContext.
-	cmd, err := CommandContext(ctx, userCmd)
+	execCmd := wrapNativeCommand(kind, userCmd)
+	cmd, err := CommandContext(ctx, execCmd)
 	if err != nil {
 		return CmdError{Type: Init, Err: err}
 	}
