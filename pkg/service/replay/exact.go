@@ -167,6 +167,21 @@ type exactPlan struct {
 	// windows overlapped (overlap_candidates.go), computing each test's shared
 	// candidates on demand without materializing O(W*M) maps at plan time.
 	overlap *overlapPlan
+	// overlapAnswerEvidenceSetFactory overrides the package-level Step (2a)
+	// whole-recording place-evidence factory for this plan (nil uses default).
+	overlapAnswerEvidenceSetFactory OverlapAnswerEvidenceSetFactory
+	// overlapAnswerEvidenceFactory overrides the package-level Step (2a)
+	// set-scoped factory for this plan (nil uses overlapAnswerEvidenceFactory).
+	overlapAnswerEvidenceFactory OverlapAnswerEvidenceFactory
+	// overlapAnswerEvidence overrides the package-level Step (2a) resolver for
+	// this plan (nil uses factory or overlapAnswerEvidenceResolver).
+	overlapAnswerEvidence OverlapAnswerEvidenceResolver
+	// overlapTokenChain overrides the package-level Step (2b) resolver for this
+	// plan (nil uses overlapTokenChainResolver).
+	overlapTokenChain OverlapAnswerEvidenceResolver
+	// overlapExactBounds overrides the Step (1) component/work bounds for tests
+	// (nil uses defaultOverlapExactMatchBounds).
+	overlapExactBounds *overlapExactMatchBounds
 	// background says background serving serves the set (s12Serves): its
 	// staging says so to the agent, and its end does not require its worker
 	// scope answered (unansweredWorker).
@@ -742,12 +757,21 @@ func (r *Replayer) provenMappings(ctx context.Context, testSetID string) (map[st
 // (models.Mapping.RecordedWith): none for a set with no such mark, and for
 // one whose ownership its test windows give.
 func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, string, error) {
+	mappings, worker, conc, recordedWith, why, _, err := r.provenMappingsWithCounts(ctx, testSetID)
+	return mappings, worker, conc, recordedWith, why, err
+}
+
+// provenMappingsWithCounts extends provenMappingsOf by also returning the
+// per-test entry map from a source: keploy test mappings.yaml (including
+// tests explicitly listed with 0 mocks) so Step (1) overlap matching can read
+// each test's exact call count while ownership itself stays window-derived.
+func (r *Replayer) provenMappingsWithCounts(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, string, map[string][]models.MockEntry, error) {
 	const absent = "the test set has no mappings.yaml"
 	if r.config != nil && r.config.DisableMapping {
-		return map[string][]models.MockEntry{}, nil, nil, nil, "mapping is disabled (disableMapping)", nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, "mapping is disabled (disableMapping)", nil, nil
 	}
 	if r.mappingDB == nil {
-		return map[string][]models.MockEntry{}, nil, nil, nil, absent, nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, absent, nil, nil
 	}
 	mappingFile := filepath.Join(testSetID, "mappings.yaml")
 	if r.config != nil && strings.TrimSpace(r.config.Path) != "" {
@@ -760,13 +784,21 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 				zap.String("testSetID", testSetID),
 				zap.String("file", mappingFile),
 				zap.Error(err))
-			return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil
+			return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil, nil
 		}
 		if m != nil && m.Source == models.MappingSourceKeployTest {
-			// Reject only the file's test entries; keep its worker: entries
-			// (curated-background, worker-rule, or hand-added) alongside
-			// window-derived background entries.
-			return map[string][]models.MockEntry{}, append([]models.MockEntry(nil), m.Worker...), nil, nil, "the test set's mappings.yaml was written by keploy test, from what a replay consumed, not by keploy record", nil
+			// Reject only the file's test entries for direct ownership; keep
+			// its worker: entries alongside window-derived background entries,
+			// and expose its listed per-test entries for exact-count overlap
+			// matching.
+			var countEntries map[string][]models.MockEntry
+			if len(m.TestCases) > 0 {
+				countEntries = make(map[string][]models.MockEntry, len(m.TestCases))
+				for _, tc := range m.TestCases {
+					countEntries[tc.ID] = tc.Mocks
+				}
+			}
+			return map[string][]models.MockEntry{}, append([]models.MockEntry(nil), m.Worker...), nil, nil, "the test set's mappings.yaml was written by keploy test, from what a replay consumed, not by keploy record", countEntries, nil
 		}
 		mappings := map[string][]models.MockEntry{}
 		var worker []models.MockEntry
@@ -793,7 +825,7 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 			conc = concurrencyOf(m.Groups, mappings, m.Shared)
 			recordedWith = m.RecordedWith
 		}
-		return mappings, worker, conc, recordedWith, absent, nil
+		return mappings, worker, conc, recordedWith, absent, nil, nil
 	}
 	mappings, _, err := r.mappingDB.Get(ctx, testSetID)
 	if err != nil {
@@ -801,12 +833,12 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 			zap.String("testSetID", testSetID),
 			zap.String("file", mappingFile),
 			zap.Error(err))
-		return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil, nil
 	}
 	if mappings == nil {
 		mappings = map[string][]models.MockEntry{}
 	}
-	return mappings, nil, nil, nil, absent, nil
+	return mappings, nil, nil, nil, absent, nil, nil
 }
 
 // s12Serves reports, under the proven switch (the caller's), whether background
