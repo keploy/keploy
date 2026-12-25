@@ -761,7 +761,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 						}
 					}
 					if m := pickMySQLClockDistanceMockWithOutside(ctx, held, nil, spentOwn, nil, clockReadSQL, req, false, false); m != nil {
-						noticeMySQLSpentReadFallbackOnce(logger, held, sqlLogShape(clockReadSQL))
+						noticeMySQLSpentReadFallbackOnce(logger, held, m.Name, sqlLogShape(clockReadSQL))
 						return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &m.Spec.MySQLResponses[0], decodeCtx), true, nil, nil
 					}
 				}
@@ -3717,7 +3717,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						probe := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, orderedCands, testsOwn, sqlText, req, false, true)
 						if probe.mock == nil || !testsOwn(probe.mock) || probe.verdict != dynamicval.VerdictAppMinted ||
 							!mysqlCandidateWithinSlowClockWindow(mockDb, probe.mock, gate, liveStatement, req, newMySQLDynamicValBaseOpts(nil, mockDb), 5*time.Minute) {
-							noticeMySQLSpentReadFallbackOnce(logger, mockDb, sqlLogShape(liveStatement))
+							noticeMySQLSpentReadFallbackOnce(logger, mockDb, m.Name, sqlLogShape(liveStatement))
 							return &m.Spec.MySQLResponses[0], true, nil, nil
 						}
 					}
@@ -4152,7 +4152,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 									probe := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, orderedCands, testsOwn, liveStmtQuery, req, false, true)
 									if probe.mock == nil || !testsOwn(probe.mock) || probe.verdict != dynamicval.VerdictAppMinted ||
 										!mysqlCandidateWithinSlowClockWindow(mockDb, probe.mock, gate, liveStmtQuery, req, newMySQLDynamicValBaseOpts(nil, mockDb), 5*time.Minute) {
-										noticeMySQLSpentReadFallbackOnce(logger, mockDb, sqlLogShape(liveStmtQuery))
+										noticeMySQLSpentReadFallbackOnce(logger, mockDb, m.Name, sqlLogShape(liveStmtQuery))
 										return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &m.Spec.MySQLResponses[0], decodeCtx), true, nil, nil
 									}
 								}
