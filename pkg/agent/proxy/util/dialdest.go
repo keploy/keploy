@@ -151,12 +151,18 @@ func tlsConfigForAddr(cfg *tls.Config, requestedHost, addr string) *tls.Config {
 func DialDestinationWith(ctx context.Context, logger *zap.Logger, target DialTarget,
 	dial func(context.Context, string) (net.Conn, error)) (net.Conn, error) {
 
-	conn, err := dial(ctx, target.Addr)
+	// A loopback port keploy's ingress moved (a same-pod sidecar's, or the
+	// application's own) is dialled where the real listener is, not at
+	// keploy's forwarder on the original port (WithRelocatedPorts). The
+	// target itself is left as the connection names it: its mocks and logs
+	// stay on the address the application used.
+	addr := dialAddrFor(ctx, target.Addr)
+	conn, err := dial(ctx, addr)
 	if err == nil || !neterr.IsConnRefused(err) || target.Fabricated {
 		return conn, err
 	}
 
-	alt, ok := loopbackCounterpart(target.Addr)
+	alt, ok := loopbackCounterpart(addr)
 	if !ok {
 		return nil, err
 	}
@@ -181,7 +187,7 @@ func DialDestinationWith(ctx context.Context, logger *zap.Logger, target DialTar
 		logger.Info("proxy: the dependency is reachable on only one loopback address family, so the dial "+
 			"fell back to the other — the fallback an application resolving a dual-stack name would have "+
 			"made itself had its connect not been intercepted. Bind the dependency on both families to remove the extra dial",
-			zap.String("requested", target.Addr), zap.String("connected", alt))
+			zap.String("requested", addr), zap.String("connected", alt))
 	}
 	return altConn, nil
 }
