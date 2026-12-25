@@ -6341,16 +6341,34 @@ func applyInboundTestRequest(m *MockManager, req *models.TestRequest) {
 	m.SetInboundOrigin(ks, false)
 }
 
+func inboundTestRequestPartFieldName(partName string) string {
+	trimmed := strings.TrimSpace(partName)
+	low := strings.ToLower(trimmed)
+	for _, prefix := range []string{"header.", "query.", "form."} {
+		if strings.HasPrefix(low, prefix) {
+			return strings.TrimSpace(trimmed[len(prefix):])
+		}
+	}
+	return ""
+}
+
 func buildInboundTestRequestKnownSet(req *models.TestRequest) *dynamicval.KnownSet {
 	ks := dynamicval.NewKnownSet()
 	for _, part := range req.Parts {
+		partField := inboundTestRequestPartFieldName(part.Name)
 		if part.Recorded != "" {
 			ks.AddInbound(part.Recorded)
 			ks.AddInboundTokensFromText(part.Recorded)
+			if partField != "" {
+				ks.AddInboundFieldValue(partField, part.Recorded)
+			}
 		}
 		if part.Sent != "" && part.Sent != part.Recorded {
 			ks.AddInbound(part.Sent)
 			ks.AddInboundTokensFromText(part.Sent)
+			if partField != "" {
+				ks.AddInboundFieldValue(partField, part.Sent)
+			}
 			if part.Recorded != "" {
 				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(part.Name)), "header.") {
 					hdrName := strings.TrimSpace(part.Name[len("header."):])
@@ -6904,17 +6922,21 @@ func (p *Proxy) mergeInboundHTTPRequest(req *models.HTTPReq, unread string) {
 	}
 	ks := dynamicval.NewKnownSet()
 	ks.AddInboundTokensFromText(req.URL)
-	for _, v := range req.URLParams {
-		ks.AddInbound(v)
+	for k, v := range req.URLParams {
+		ks.AddInboundFieldValue(k, v)
 		ks.AddInboundTokensFromText(v)
 	}
-	for _, v := range req.Header {
-		ks.AddInbound(v)
+	for k, v := range req.Header {
+		ks.AddInboundFieldValue(k, v)
 		ks.AddInboundTokensFromText(v)
 	}
 	for _, f := range req.Form {
 		for _, v := range f.Values {
-			ks.AddInbound(v)
+			if f.Key != "" {
+				ks.AddInboundFieldValue(f.Key, v)
+			} else {
+				ks.AddInbound(v)
+			}
 			ks.AddInboundTokensFromText(v)
 		}
 		for _, fc := range f.FileContents {

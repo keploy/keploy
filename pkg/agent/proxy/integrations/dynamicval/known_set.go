@@ -125,6 +125,7 @@ type KnownSet struct {
 	reqDates          map[uint64]struct{}
 	inboundPairs      map[[32]byte]struct{}
 	inboundFieldPairs map[[32]byte]struct{}
+	inboundFields     map[[32]byte]struct{}
 	inboundByRec      map[[32]byte][][32]byte
 	inboundByLive     map[[32]byte][][32]byte
 	recordedAt        time.Time
@@ -142,6 +143,7 @@ type KnownSet struct {
 	respStartNanos          []int64
 	frozenInboundPairs      [][32]byte
 	frozenInboundFieldPairs [][32]byte
+	frozenInboundFields     [][32]byte
 	frozenInboundByRec      []inboundPairEdge
 	frozenInboundByLive     []inboundPairEdge
 }
@@ -213,6 +215,7 @@ func (s *KnownSet) Reset() {
 	clear(s.reqDates)
 	clear(s.inboundPairs)
 	clear(s.inboundFieldPairs)
+	clear(s.inboundFields)
 	clear(s.inboundByRec)
 	clear(s.inboundByLive)
 	s.recordedAt = time.Time{}
@@ -559,6 +562,17 @@ func (s *KnownSet) Freeze() {
 		})
 	}
 
+	var frozenFields [][32]byte
+	if len(s.inboundFields) > 0 {
+		frozenFields = make([][32]byte, 0, len(s.inboundFields))
+		for d := range s.inboundFields {
+			frozenFields = append(frozenFields, d)
+		}
+		slices.SortFunc(frozenFields, func(a, b [32]byte) int {
+			return bytes.Compare(a[:], b[:])
+		})
+	}
+
 	var frozenByRec []inboundPairEdge
 	if len(s.inboundByRec) > 0 {
 		for k, vals := range s.inboundByRec {
@@ -592,6 +606,7 @@ func (s *KnownSet) Freeze() {
 	s.reqDates = nil
 	s.inboundPairs = nil
 	s.inboundFieldPairs = nil
+	s.inboundFields = nil
 	s.inboundByRec = nil
 	s.inboundByLive = nil
 	s.recordedAt = time.Time{}
@@ -606,6 +621,7 @@ func (s *KnownSet) Freeze() {
 	s.answerDateHashes = answerDates
 	s.frozenInboundPairs = frozenPairs
 	s.frozenInboundFieldPairs = frozenFieldPairs
+	s.frozenInboundFields = frozenFields
 	s.frozenInboundByRec = frozenByRec
 	s.frozenInboundByLive = frozenByLive
 	s.frozen.Store(true)
@@ -889,6 +905,129 @@ func (s *KnownSet) HasInboundFieldPair(fieldName, rec, sent string) bool {
 	}
 	if hasCanon {
 		_, exists := s.inboundFieldPairs[canon]
+		return exists
+	}
+	return false
+}
+
+func hashInboundFieldValue(normField, val string) (primary [32]byte, canon [32]byte, hasCanon bool, ok bool) {
+	if normField == "" || len(val) > MaxJWTLen {
+		return primary, canon, false, false
+	}
+	v := trimASCIIWhitespace(val)
+	if v == "" {
+		return primary, canon, false, false
+	}
+	primary = sha256PairDigest(normField, v)
+	if cv, ok1 := canonicalUUID32Lower(v); ok1 {
+		canon = sha256PairDigest(normField, string(cv[:]))
+		if canon != primary {
+			hasCanon = true
+		}
+	}
+	return primary, canon, hasCanon, true
+}
+
+// AddInboundFieldValue records a hash-only binding of (normalized field name,
+// value) from the open test's own inbound request (zero plaintext kept), and
+// also indexes val via AddInbound so FromOutside(val) is true.
+func (s *KnownSet) AddInboundFieldValue(fieldName, val string) {
+	if s == nil || s.frozen.Load() || len(val) > MaxJWTLen {
+		return
+	}
+	trimmed := trimASCIIWhitespace(val)
+	if trimmed == "" {
+		return
+	}
+	s.AddInbound(trimmed)
+	normField := normalizeInboundFieldName(fieldName)
+	if normField == "" {
+		return
+	}
+	primary, canon, hasCanon, ok := hashInboundFieldValue(normField, trimmed)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if s.inboundFields == nil {
+			s.inboundFields = make(map[[32]byte]struct{}, 4)
+		}
+		s.inboundFields[primary] = struct{}{}
+		if hasCanon {
+			s.inboundFields[canon] = struct{}{}
+		}
+	}
+	s.mu.Unlock()
+}
+
+// HasInboundFieldValues reports whether s holds at least one inbound
+// (field name, value) binding.
+func (s *KnownSet) HasInboundFieldValues() bool {
+	if s == nil {
+		return false
+	}
+	if s.frozen.Load() {
+		return len(s.frozenInboundFields) > 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return len(s.frozenInboundFields) > 0
+	}
+	return len(s.inboundFields) > 0
+}
+
+// HasInboundFieldValue reports whether val appeared under a field with the
+// same normalized leaf name as fieldName in the open test's inbound request.
+func (s *KnownSet) HasInboundFieldValue(fieldName, val string) bool {
+	if s == nil || len(val) > MaxJWTLen {
+		return false
+	}
+	normField := normalizeInboundFieldName(fieldName)
+	if normField == "" {
+		return false
+	}
+	if s.frozen.Load() {
+		if len(s.frozenInboundFields) == 0 {
+			return false
+		}
+		primary, canon, hasCanon, ok := hashInboundFieldValue(normField, val)
+		if !ok {
+			return false
+		}
+		if containsSortedSHA256(s.frozenInboundFields, primary) {
+			return true
+		}
+		return hasCanon && containsSortedSHA256(s.frozenInboundFields, canon)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if len(s.frozenInboundFields) == 0 {
+			return false
+		}
+		primary, canon, hasCanon, ok := hashInboundFieldValue(normField, val)
+		if !ok {
+			return false
+		}
+		if containsSortedSHA256(s.frozenInboundFields, primary) {
+			return true
+		}
+		return hasCanon && containsSortedSHA256(s.frozenInboundFields, canon)
+	}
+	if len(s.inboundFields) == 0 {
+		return false
+	}
+	primary, canon, hasCanon, ok := hashInboundFieldValue(normField, val)
+	if !ok {
+		return false
+	}
+	if _, exists := s.inboundFields[primary]; exists {
+		return true
+	}
+	if hasCanon {
+		_, exists := s.inboundFields[canon]
 		return exists
 	}
 	return false
@@ -1429,12 +1568,14 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 	var src []uint64
 	var srcPairs [][32]byte
 	var srcFieldPairs [][32]byte
+	var srcFields [][32]byte
 	var srcByRec []inboundPairEdge
 	var srcByLive []inboundPairEdge
 	if other.frozen.Load() {
 		src = other.outsideHashes
 		srcPairs = other.frozenInboundPairs
 		srcFieldPairs = other.frozenInboundFieldPairs
+		srcFields = other.frozenInboundFields
 		srcByRec = other.frozenInboundByRec
 		srcByLive = other.frozenInboundByLive
 	} else {
@@ -1443,6 +1584,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			src = other.outsideHashes
 			srcPairs = other.frozenInboundPairs
 			srcFieldPairs = other.frozenInboundFieldPairs
+			srcFields = other.frozenInboundFields
 			srcByRec = other.frozenInboundByRec
 			srcByLive = other.frozenInboundByLive
 		} else {
@@ -1462,6 +1604,12 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 				srcFieldPairs = make([][32]byte, 0, len(other.inboundFieldPairs))
 				for d := range other.inboundFieldPairs {
 					srcFieldPairs = append(srcFieldPairs, d)
+				}
+			}
+			if len(other.inboundFields) > 0 {
+				srcFields = make([][32]byte, 0, len(other.inboundFields))
+				for d := range other.inboundFields {
+					srcFields = append(srcFields, d)
 				}
 			}
 			if len(other.inboundByRec) > 0 {
@@ -1503,6 +1651,14 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			}
 			for _, d := range srcFieldPairs {
 				s.inboundFieldPairs[d] = struct{}{}
+			}
+		}
+		if len(srcFields) > 0 {
+			if s.inboundFields == nil {
+				s.inboundFields = make(map[[32]byte]struct{}, len(srcFields))
+			}
+			for _, d := range srcFields {
+				s.inboundFields[d] = struct{}{}
 			}
 		}
 		if len(srcByRec) > 0 {
@@ -1667,8 +1823,8 @@ func (s *KnownSet) AddTokensFromText(text string) {
 	s.AddInboundTokensFromText(text)
 }
 
-// AddInboundTokensFromText extracts tokens from inbound request text (URL,
-// headers, body) and marks them as FromOutside.
+// AddInboundTokensFromText extracts tokens and (fieldName, value) bindings
+// from inbound request text (URL, headers, body) and marks them as FromOutside.
 func (s *KnownSet) AddInboundTokensFromText(text string) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
@@ -1676,6 +1832,217 @@ func (s *KnownSet) AddInboundTokensFromText(text string) {
 	extractKnownTokens(text, false, func(tok string) {
 		s.AddInbound(tok)
 	})
+	extractInboundFieldValuesFromText(text, func(fieldName, val string) {
+		s.AddInboundFieldValue(fieldName, val)
+	})
+}
+
+const (
+	maxInboundFieldJSONBytes    = 512 * 1024
+	maxInboundFieldTextBytes    = 512 * 1024
+	maxInboundFieldJSONDepth    = 8
+	maxInboundFieldValuesBudget = 4096
+)
+
+func extractInboundFieldValuesFromText(text string, emit func(fieldName, val string)) {
+	if text == "" || emit == nil {
+		return
+	}
+	emitted := 0
+	emitBounded := func(k, v string) bool {
+		if emitted >= maxInboundFieldValuesBudget {
+			return false
+		}
+		k = trimASCIIWhitespace(k)
+		v = trimASCIIWhitespace(v)
+		if k == "" || v == "" || len(k) > 128 || len(v) > MaxJWTLen {
+			return true
+		}
+		emitted++
+		emit(k, v)
+		return emitted < maxInboundFieldValuesBudget
+	}
+
+	// 1. JSON objects / arrays (recursively up to depth 8).
+	trimmed := trimASCIIWhitespace(text)
+	if len(trimmed) >= 2 && len(trimmed) <= maxInboundFieldJSONBytes &&
+		((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') ||
+			(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) {
+		var root any
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&root); err == nil {
+			walkInboundFieldJSON("", root, 0, emitBounded)
+			return
+		}
+	}
+
+	// 2. URL query strings / form-encoded / key=value text.
+	if len(text) > maxInboundFieldTextBytes {
+		text = text[:maxInboundFieldTextBytes]
+	}
+	if strings.IndexByte(text, '=') < 0 {
+		return
+	}
+	extractInboundKVFieldValues(text, emitBounded)
+}
+
+func walkInboundFieldJSON(fieldName string, v any, depth int, emit func(k, val string) bool) bool {
+	if depth > maxInboundFieldJSONDepth || v == nil {
+		return true
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		if depth == maxInboundFieldJSONDepth {
+			return true
+		}
+		for k, child := range x {
+			if !walkInboundFieldJSON(k, child, depth+1, emit) {
+				return false
+			}
+		}
+	case []any:
+		if depth == maxInboundFieldJSONDepth {
+			return true
+		}
+		for _, item := range x {
+			if !walkInboundFieldJSON(fieldName, item, depth+1, emit) {
+				return false
+			}
+		}
+	case string:
+		if fieldName != "" && x != "" {
+			if !emit(fieldName, x) {
+				return false
+			}
+			if strings.IndexByte(x, '?') >= 0 && strings.IndexByte(x, '=') >= 0 {
+				extractInboundKVFieldValues(x, emit)
+			}
+		}
+	case json.Number:
+		if fieldName != "" {
+			if s := x.String(); s != "" {
+				if !emit(fieldName, s) {
+					return false
+				}
+			}
+		}
+	case bool:
+		if fieldName != "" {
+			if x {
+				if !emit(fieldName, "true") {
+					return false
+				}
+			} else {
+				if !emit(fieldName, "false") {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func isInboundKVSepByte(c byte) bool {
+	if c <= 0x20 || c >= 0x7f {
+		return true
+	}
+	switch c {
+	case '&', '?', ';', ',', '(', ')', '{', '}', '<', '>', '#', '"', '\'':
+		return true
+	}
+	return false
+}
+
+func isValidInboundKVKey(k string) bool {
+	if len(k) == 0 || len(k) > 128 {
+		return false
+	}
+	hasAlpha := false
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasAlpha = true
+		case (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':' || c == '[' || c == ']':
+		default:
+			return false
+		}
+	}
+	return hasAlpha
+}
+
+func extractInboundKVFieldValues(text string, emit func(k, v string) bool) {
+	n := len(text)
+	i := 0
+	for i < n {
+		for i < n && (isInboundKVSepByte(text[i]) || text[i] == '=') {
+			i++
+		}
+		keyStart := i
+		for i < n && !isInboundKVSepByte(text[i]) && text[i] != '=' {
+			i++
+		}
+		if i >= n || text[i] != '=' {
+			continue
+		}
+		rawKey := text[keyStart:i]
+		i++ // consume '='
+		if i >= n || text[i] == '=' {
+			continue
+		}
+		var rawVal string
+		quoted := false
+		if text[i] == '"' || text[i] == '\'' {
+			quote := text[i]
+			valStart := i + 1
+			j := valStart
+			for j < n && text[j] != '\n' && text[j] != '\r' {
+				if text[j] == '\\' && quote == '"' && j+1 < n {
+					j += 2
+					continue
+				}
+				if text[j] == quote {
+					break
+				}
+				j++
+			}
+			if j < n && text[j] == quote {
+				rawVal = text[valStart:j]
+				i = j + 1
+				quoted = true
+			}
+		}
+		if !quoted {
+			valStart := i
+			for i < n && !isInboundKVSepByte(text[i]) {
+				i++
+			}
+			rawVal = text[valStart:i]
+		}
+		if rawKey == "" || rawVal == "" {
+			continue
+		}
+		key := rawKey
+		if strings.IndexByte(key, '%') >= 0 {
+			if unesc, err := url.QueryUnescape(key); err == nil && unesc != "" {
+				key = unesc
+			}
+		}
+		if !isValidInboundKVKey(key) {
+			continue
+		}
+		if !emit(key, rawVal) {
+			return
+		}
+		if !quoted && (strings.IndexByte(rawVal, '%') >= 0 || strings.IndexByte(rawVal, '+') >= 0) {
+			if unesc, err := url.QueryUnescape(rawVal); err == nil && unesc != "" && unesc != rawVal {
+				if !emit(key, unesc) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // AddAnswerTokensFromText extracts tokens from recorded answer text (response

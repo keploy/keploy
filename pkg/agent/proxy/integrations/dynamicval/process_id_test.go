@@ -18,7 +18,7 @@ func TestProcessIDField(t *testing.T) {
 			"processId", "ProcessId", "PROCESSID", "processid",
 			"process_id", "PROCESS_ID", "Process_Id",
 			"process-id", "Process-ID",
-			"tid", "TID", "threadId", "ThreadId", "thread_id", "thread-id", "threadid",
+			"threadId", "ThreadId", "thread_id", "thread-id", "threadid",
 			"ppid", "PPID", "parent_pid", "parentPid", "parentpid", "parent-pid",
 			"host.processId", "meta.pid", "worker.process_id", "log.ThreadId",
 			"t.pid", "`t`.`pid`", `"host"."processId"`,
@@ -59,7 +59,7 @@ func TestProcessIDField(t *testing.T) {
 
 	t.Run("negative_field_names", func(t *testing.T) {
 		badFields := []string{
-			"", "rapid", "cupid", "stupid",
+			"", "rapid", "cupid", "stupid", "tid", "TID",
 			"pid_count", "max_pid", "min_pid", "pids", "pids[0]",
 			"process_count", "process_name", "process_id_count",
 			"order_id", "user_id", "quantity", "amount", "price", "status",
@@ -69,6 +69,9 @@ func TestProcessIDField(t *testing.T) {
 			v, _, msg := MatchFieldValueVerdict(field, "48213", "51877", opts)
 			require.Equal(t, VerdictDifferent, v, "field=%q must stay VerdictDifferent (got %s: %q)", field, v, msg)
 		}
+		// Letter B1: tid 5 -> 7 stays VerdictDifferent.
+		vTid, _, msgTid := MatchFieldValueVerdict("tid", "5", "7", opts)
+		require.Equal(t, VerdictDifferent, vTid, "tid 5->7 must be Different (msg=%q)", msgTid)
 	})
 
 	t.Run("negative_values_and_known_or_repeated", func(t *testing.T) {
@@ -89,17 +92,25 @@ func TestProcessIDField(t *testing.T) {
 			require.Equal(t, VerdictDifferent, v, "pid %q->%q must stay VerdictDifferent (got %s: %q)", pair[0], pair[1], v, msg)
 		}
 
-		// Known value (FA3): pid runs BEFORE Step (2) known-value check so
-		// container PID 1 -> 48213 is not refused when Upgrade-Insecure-Requests: 1
-		// is indexed from the request headers.
+		// Known value (Letter B1): short (< 6 digits) pid runs BEFORE Step (2)
+		// known-value check so container PID 1 -> 48213 is not refused when
+		// Upgrade-Insecure-Requests: 1 is indexed from the request headers,
+		// while 6+ digit recorded IDs (e.g. thread_id 100234 known -> 100999)
+		// hit Step (2) known check FIRST and return VerdictDifferent.
 		knownOpts := opts
-		knownOpts.IsKnownValue = func(s string) bool { return s == "1" || s == "48213" || s == "51877" }
+		knownOpts.IsKnownValue = func(s string) bool {
+			return s == "1" || s == "48213" || s == "51877" || s == "100234"
+		}
 		vKnown, kKnown, msgKnown := MatchFieldValueVerdict("host.processId", "1", "48213", knownOpts)
 		require.Equal(t, VerdictUnclear, vKnown, "msg=%q", msgKnown)
 		require.Equal(t, KindNone, kKnown)
 		require.Equal(t, "process id value", msgKnown)
 
-		// Repeated clear-count (Step 3b) stays VerdictDifferent.
+		vKnownLong, _, msgKnownLong := MatchFieldValueVerdict("thread_id", "100234", "100999", knownOpts)
+		require.Equal(t, VerdictDifferent, vKnownLong, "6-digit known thread_id must be Different (msg=%q)", msgKnownLong)
+
+		// Repeated clear-count check exempts process IDs (like measured numbers), so
+		// repeated clear-count on pid/processId still serves as VerdictUnclear.
 		repOpts := opts
 		repOpts.RecClearCount = func(s string) int {
 			if s == "48213" {
@@ -107,8 +118,8 @@ func TestProcessIDField(t *testing.T) {
 			}
 			return 0
 		}
-		vRep, _, _ := MatchFieldValueVerdict("host.processId", "48213", "51877", repOpts)
-		require.Equal(t, VerdictDifferent, vRep)
+		vRep, _, msgRep := MatchFieldValueVerdict("host.processId", "48213", "51877", repOpts)
+		require.Equal(t, VerdictUnclear, vRep, "msg=%q", msgRep)
 	})
 
 	t.Run("nested_json_processId_vs_business_field", func(t *testing.T) {

@@ -928,3 +928,420 @@ func TestInboundPairGuardsAndChainedRanges(t *testing.T) {
 		require.Equal(t, VerdictDifferent, vDup)
 	})
 }
+
+func TestKindMeasuredReturnedOnBothPaths(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	t.Run("complete_index", func(t *testing.T) {
+		v, kind, msg := MatchFieldValueVerdict("duration_ms", "120", "1", Options{
+			RecordedAt: recAt,
+			Now:        now,
+		})
+		require.Equal(t, VerdictUnclear, v)
+		require.Equal(t, KindMeasured, kind)
+		require.Equal(t, Kind("measured"), kind)
+		require.Equal(t, "measured runtime value", msg)
+	})
+
+	t.Run("index_incomplete", func(t *testing.T) {
+		v, kind, msg := MatchFieldValueVerdict("duration_ms", "120", "1", Options{
+			RecordedAt:      recAt,
+			Now:             now,
+			IndexIncomplete: true,
+		})
+		require.Equal(t, VerdictUnclear, v)
+		require.Equal(t, KindMeasured, kind)
+		require.Equal(t, Kind("measured"), kind)
+		require.Equal(t, "origin index is incomplete", msg)
+	})
+
+	t.Run("non_measured_unclear_stays_kind_none", func(t *testing.T) {
+		v, kind, _ := MatchFieldValueVerdict("pid", "1234", "5678", Options{
+			RecordedAt: recAt,
+			Now:        now,
+		})
+		require.Equal(t, VerdictUnclear, v)
+		require.Equal(t, KindNone, kind)
+	})
+}
+
+func TestInboundFieldMeasuredCallerAddrAndSortListRules(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 14, 15, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 16, 42, 0, 0, time.UTC)
+	baseOpts := Options{RecordedAt: recAt, Now: now}
+
+	t.Run("inbound_field_value_guards", func(t *testing.T) {
+		inboundFields := map[string]map[string]bool{
+			"seats_taken":   {"3": true, "5": true},
+			"start_time":    {"2026-12-25": true, "2026-12-26": true, "2026-12-25T14:15:00Z": true, "2026-12-26T16:42:00Z": true},
+			"delivery_time": {"30": true, "45": true},
+			"size_us":       {"10": true, "12": true},
+			"retention_ms":  {"60000": true, "120000": true},
+			"thread_id":     {"1": true, "2": true},
+			"code":          {"4711": true, "4712": true},
+			"client_port":   {"54321": true, "54322": true},
+			"minute":        {"15": true, "42": true},
+			"timezone":      {"UTC": true, "EST": true},
+		}
+		opts := baseOpts
+		opts.IsInboundFieldValue = func(field, val string) bool {
+			return inboundFields[field][val]
+		}
+		// User-sent fields must be refused (VerdictDifferent) in BOTH directions,
+		// even when IsKnownValue is nil.
+		refusedRows := []struct {
+			field, rec, live string
+		}{
+			{"seats_taken", "3", "5"},
+			{"start_time", "2026-12-25", "2026-12-26"},
+			{"start_time", "2026-12-25T14:15:00Z", "2026-12-26T16:42:00Z"},
+			{"delivery_time", "30", "45"},
+			{"size_us", "10", "12"},
+			{"retention_ms", "60000", "120000"},
+			{"thread_id", "1", "2"},
+			{"code", "4711", "4712"},
+			{"client_port", "54321", "54322"},
+			{"minute", "15", "42"},
+			{"timezone", "UTC", "EST"},
+		}
+		for _, tc := range refusedRows {
+			vFwd, _, msgFwd := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
+			require.Equal(t, VerdictDifferent, vFwd, "A fwd %s %q->%q msg=%q", tc.field, tc.rec, tc.live, msgFwd)
+			vRev, _, msgRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, opts)
+			require.Equal(t, VerdictDifferent, vRev, "A rev %s %q->%q msg=%q", tc.field, tc.live, tc.rec, msgRev)
+		}
+		// App-computed values (IsInboundFieldValue == false) stay served.
+		vDur, kDur, msgDur := MatchFieldValueVerdict("duration_ms", "120", "135", opts)
+		require.Equal(t, VerdictUnclear, vDur, "msg=%q", msgDur)
+		require.Equal(t, KindMeasured, kDur)
+		vPid, _, msgPid := MatchFieldValueVerdict("pid", "1", "48213", opts)
+		require.Equal(t, VerdictUnclear, vPid, "msg=%q", msgPid)
+
+		// Templatized inbound pairs (Step 1a) still win over IsInboundFieldValue.
+		pairOpts := opts
+		pairOpts.IsInboundPair = func(r, l string) bool { return r == "1" && l == "2" }
+		pairOpts.IsInboundFieldPair = func(f, r, l string) bool { return f == "thread_id" && r == "1" && l == "2" }
+		vPair, _, msgPair := MatchFieldValueVerdict("thread_id", "1", "2", pairOpts)
+		require.Equal(t, VerdictUnclear, vPair, "templatized inbound pair must stay served: msg=%q", msgPair)
+	})
+
+	t.Run("process_id_six_digit_known_and_tid_refusal", func(t *testing.T) {
+		knownOpts := baseOpts
+		knownOpts.IsKnownValue = func(s string) bool {
+			return s == "1" || s == "100234" || s == "100999"
+		}
+		// 6+ digit recorded thread_id hits known check FIRST -> Different (both directions).
+		vFwd, _, _ := MatchFieldValueVerdict("thread_id", "100234", "100999", knownOpts)
+		require.Equal(t, VerdictDifferent, vFwd)
+		vRev, _, _ := MatchFieldValueVerdict("thread_id", "100999", "100234", knownOpts)
+		require.Equal(t, VerdictDifferent, vRev)
+
+		// tid leaves the list -> Different (both directions).
+		for _, pair := range [][2]string{{"5", "7"}, {"7", "5"}} {
+			v, _, msg := MatchFieldValueVerdict("tid", pair[0], pair[1], baseOpts)
+			require.Equal(t, VerdictDifferent, v, "tid %v msg=%q", pair, msg)
+		}
+
+		// pid 1 -> 48213 (even with "1" known) stays served (both directions).
+		vPidFwd, _, msgPidFwd := MatchFieldValueVerdict("pid", "1", "48213", knownOpts)
+		require.Equal(t, VerdictUnclear, vPidFwd, "msg=%q", msgPidFwd)
+		vPidRev, _, msgPidRev := MatchFieldValueVerdict("pid", "48213", "1", knownOpts)
+		require.Equal(t, VerdictUnclear, vPidRev, "msg=%q", msgPidRev)
+	})
+
+	t.Run("one_time_code_qualifiers", func(t *testing.T) {
+		served := []string{
+			"two_factor_code", "twoFactorCode", "twofactor_code",
+			"reset_password_code", "resetPasswordCode",
+			"forgot_password_code", "forgotPasswordCode",
+			"authentication_code", "recovery_code",
+		}
+		for _, f := range served {
+			vFwd, _, msgFwd := MatchFieldValueVerdict(f, "483920", "128374", baseOpts)
+			require.Equal(t, VerdictUnclear, vFwd, "B2 fwd %s msg=%q", f, msgFwd)
+			vRev, _, msgRev := MatchFieldValueVerdict(f, "128374", "483920", baseOpts)
+			require.Equal(t, VerdictUnclear, vRev, "B2 rev %s msg=%q", f, msgRev)
+		}
+		refused := []string{"pinCode", "sort_code", "hsn_code", "result_code", "password_code"}
+		for _, f := range refused {
+			vFwd, _, msgFwd := MatchFieldValueVerdict(f, "483920", "128374", baseOpts)
+			require.Equal(t, VerdictDifferent, vFwd, "B2 neg fwd %s msg=%q", f, msgFwd)
+			vRev, _, msgRev := MatchFieldValueVerdict(f, "128374", "483920", baseOpts)
+			require.Equal(t, VerdictDifferent, vRev, "B2 neg rev %s msg=%q", f, msgRev)
+		}
+	})
+
+	t.Run("taken_suffix_time_only", func(t *testing.T) {
+		for _, f := range []string{"seats_taken", "days_taken", "leave_taken"} {
+			vFwd, _, _ := MatchFieldValueVerdict(f, "3", "5", baseOpts)
+			require.Equal(t, VerdictDifferent, vFwd, "C neg fwd %s", f)
+			vRev, _, _ := MatchFieldValueVerdict(f, "5", "3", baseOpts)
+			require.Equal(t, VerdictDifferent, vRev, "C neg rev %s", f)
+		}
+		for _, f := range []string{"time_taken", "ms_taken", "ns_taken", "seconds_taken", "taken"} {
+			vFwd, kFwd, msgFwd := MatchFieldValueVerdict(f, "120", "135", baseOpts)
+			require.Equal(t, VerdictUnclear, vFwd, "C pos fwd %s msg=%q", f, msgFwd)
+			require.Equal(t, KindMeasured, kFwd)
+			vRev, kRev, msgRev := MatchFieldValueVerdict(f, "135", "120", baseOpts)
+			require.Equal(t, VerdictUnclear, vRev, "C pos rev %s msg=%q", f, msgRev)
+			require.Equal(t, KindMeasured, kRev)
+		}
+	})
+
+	t.Run("us_suffix_measured_only", func(t *testing.T) {
+		for _, f := range []string{"size_us", "stock_us", "cost_us", "price_us", "region_us"} {
+			vFwd, _, _ := MatchFieldValueVerdict(f, "10", "12", baseOpts)
+			require.Equal(t, VerdictDifferent, vFwd, "D neg fwd %s", f)
+			vRev, _, _ := MatchFieldValueVerdict(f, "12", "10", baseOpts)
+			require.Equal(t, VerdictDifferent, vRev, "D neg rev %s", f)
+		}
+		for _, f := range []string{"duration_us", "latency_us", "rtt_us", "time_us", "elapsed_us"} {
+			vFwd, kFwd, msgFwd := MatchFieldValueVerdict(f, "120", "135", baseOpts)
+			require.Equal(t, VerdictUnclear, vFwd, "D pos fwd %s msg=%q", f, msgFwd)
+			require.Equal(t, KindMeasured, kFwd)
+			vRev, kRev, msgRev := MatchFieldValueVerdict(f, "135", "120", baseOpts)
+			require.Equal(t, VerdictUnclear, vRev, "D pos rev %s msg=%q", f, msgRev)
+			require.Equal(t, KindMeasured, kRev)
+		}
+	})
+
+	t.Run("ms_ns_timestamps_known_and_clock_first", func(t *testing.T) {
+		tsRecAt := time.UnixMilli(1766554800000).UTC()
+		tsNow := time.UnixMilli(1766641200000).UTC()
+		knownTSOpts := Options{
+			RecordedAt: tsRecAt,
+			Now:        tsNow,
+			IsKnownValue: func(s string) bool {
+				return s == "1766534400000" || s == "1766620800000" ||
+					s == "1766534400000000000" || s == "1766620800000000000"
+			},
+		}
+		// start_ms known 13-digit epoch moved by a day -> Different (both directions).
+		vMsFwd, _, msgMsFwd := MatchFieldValueVerdict("start_ms", "1766534400000", "1766620800000", knownTSOpts)
+		require.Equal(t, VerdictDifferent, vMsFwd, "msg=%q", msgMsFwd)
+		vMsRev, _, msgMsRev := MatchFieldValueVerdict("start_ms", "1766620800000", "1766534400000", knownTSOpts)
+		require.Equal(t, VerdictDifferent, vMsRev, "msg=%q", msgMsRev)
+
+		// start_ns known 19-digit epoch moved by a day -> Different (both directions).
+		vNsFwd, _, msgNsFwd := MatchFieldValueVerdict("start_ns", "1766534400000000000", "1766620800000000000", knownTSOpts)
+		require.Equal(t, VerdictDifferent, vNsFwd, "msg=%q", msgNsFwd)
+		vNsRev, _, msgNsRev := MatchFieldValueVerdict("start_ns", "1766620800000000000", "1766534400000000000", knownTSOpts)
+		require.Equal(t, VerdictDifferent, vNsRev, "msg=%q", msgNsRev)
+
+		// Non-timestamp duration_ms and Go time.Duration response_time_ns stay KindMeasured.
+		vDur, kDur, _ := MatchFieldValueVerdict("duration_ms", "120", "135", knownTSOpts)
+		require.Equal(t, VerdictUnclear, vDur)
+		require.Equal(t, KindMeasured, kDur)
+		vGoDurFwd, kGoDurFwd, _ := MatchFieldValueVerdict("response_time_ns", "1234567890", "4123456", knownTSOpts)
+		require.Equal(t, VerdictUnclear, vGoDurFwd)
+		require.Equal(t, KindMeasured, kGoDurFwd)
+		vGoDurRev, kGoDurRev, _ := MatchFieldValueVerdict("response_time_ns", "4123456", "1234567890", knownTSOpts)
+		require.Equal(t, VerdictUnclear, vGoDurRev)
+		require.Equal(t, KindMeasured, kGoDurRev)
+	})
+
+	t.Run("minute_exact_vs_bucket_slot_window", func(t *testing.T) {
+		// Exact clock minute (15 -> 42) serves on bare minute; stepped (15 -> 40) refuses.
+		vExact, _, _ := MatchFieldValueVerdict("minute", "15", "42", baseOpts)
+		require.Equal(t, VerdictUnclear, vExact)
+		vStepRefused, _, _ := MatchFieldValueVerdict("minute", "15", "40", baseOpts)
+		require.Equal(t, VerdictDifferent, vStepRefused)
+
+		for _, f := range []string{"minute_bucket", "minute_slot", "minute_window"} {
+			vStep, _, msgStep := MatchFieldValueVerdict(f, "15", "40", baseOpts)
+			require.Equal(t, VerdictUnclear, vStep, "F %s msg=%q", f, msgStep)
+		}
+		// Reverse clock (sat1642 -> fri1415): stepped works on bucket/slot/window, refuses on minute.
+		revOpts := Options{RecordedAt: now, Now: recAt}
+		vStepRevRefused, _, _ := MatchFieldValueVerdict("minute", "40", "15", revOpts)
+		require.Equal(t, VerdictDifferent, vStepRevRefused)
+		vStepRevOK, _, _ := MatchFieldValueVerdict("minute_window", "40", "15", revOpts)
+		require.Equal(t, VerdictUnclear, vStepRevOK)
+	})
+
+	t.Run("clear_count_exempts_pid_and_client_port", func(t *testing.T) {
+		repOpts := baseOpts
+		repOpts.RecClearCount = func(string) int { return 2 }
+		repOpts.LiveClearCount = func(string) int { return 2 }
+
+		vPidFwd, _, msgPidFwd := MatchFieldValueVerdict("pid", "48213", "51877", repOpts)
+		require.Equal(t, VerdictUnclear, vPidFwd, "msg=%q", msgPidFwd)
+		vPidRev, _, msgPidRev := MatchFieldValueVerdict("pid", "51877", "48213", repOpts)
+		require.Equal(t, VerdictUnclear, vPidRev, "msg=%q", msgPidRev)
+
+		vPortFwd, _, msgPortFwd := MatchFieldValueVerdict("client_port", "54321", "54322", repOpts)
+		require.Equal(t, VerdictUnclear, vPortFwd, "msg=%q", msgPortFwd)
+		vPortRev, _, msgPortRev := MatchFieldValueVerdict("client_port", "54322", "54321", repOpts)
+		require.Equal(t, VerdictUnclear, vPortRev, "msg=%q", msgPortRev)
+	})
+
+	t.Run("caller_addr_all_four_contexts_and_static_guards", func(t *testing.T) {
+		xffOpts := baseOpts
+		xffOpts.IsKnownValue = func(s string) bool { return s == "10.244.1.5" }
+
+		oneKnownOpts := baseOpts
+		oneKnownOpts.IsKnownValue = func(s string) bool { return s == "1" }
+
+		incOpts := baseOpts
+		incOpts.IndexIncomplete = true
+
+		// 1. Value judge: live loopback/private/CGNAT/ULA/link-local -> Unclear;
+		// live public -> Different; known bare host (X-Forwarded-For) -> Different.
+		vPubToLoop, _, msg := MatchFieldValueVerdict("client_ip", "203.0.113.5", "127.0.0.1", baseOpts)
+		require.Equal(t, VerdictUnclear, vPubToLoop, "msg=%q", msg)
+		vLoopToPub, _, _ := MatchFieldValueVerdict("client_ip", "127.0.0.1", "203.0.113.5", baseOpts)
+		require.Equal(t, VerdictDifferent, vLoopToPub)
+		vPubToPub, _, _ := MatchFieldValueVerdict("client_ip", "8.8.8.8", "1.1.1.1", baseOpts)
+		require.Equal(t, VerdictDifferent, vPubToPub)
+		vPubToPubRev, _, _ := MatchFieldValueVerdict("client_ip", "1.1.1.1", "8.8.8.8", baseOpts)
+		require.Equal(t, VerdictDifferent, vPubToPubRev)
+
+		// IndexIncomplete preserves "origin index is incomplete" on allowed caller IP.
+		vInc, _, msgInc := MatchFieldValueVerdict("client_ip", "203.0.113.5", "127.0.0.1", incOpts)
+		require.Equal(t, VerdictUnclear, vInc)
+		require.Equal(t, "origin index is incomplete", msgInc)
+
+		// Known X-Forwarded-For: 10.244.1.5 refuses 10.244.1.5 vs 10.244.1.5:51234
+		// and 10.244.1.5:51234 vs 127.0.0.1:59999 in BOTH directions.
+		for _, pair := range [][2]string{
+			{"10.244.1.5", "10.244.1.5:51234"},
+			{"10.244.1.5:51234", "10.244.1.5"},
+			{"10.244.1.5:51234", "127.0.0.1:59999"},
+			{"127.0.0.1:59999", "10.244.1.5:51234"},
+			{"[::ffff:10.244.1.5]:51234", "::1"},
+			{"::1", "[::ffff:10.244.1.5]:51234"},
+		} {
+			v, _, m := MatchFieldValueVerdict("client_ip", pair[0], pair[1], xffOpts)
+			require.Equal(t, VerdictDifferent, v, "XFF %q->%q msg=%q", pair[0], pair[1], m)
+		}
+
+		// Step 8: CIDRs and dotted numeric versions stay Different (both directions),
+		// while DD.MM.YYYY calendar dates are NOT caught as dotted versions.
+		for _, pair := range [][2]string{
+			{"10.244.1.0/24", "10.244.2.0/24"},
+			{"10.244.2.0/24", "10.244.1.0/24"},
+			{"fd00::/8", "fd01::/8"},
+			{"10.2.1", "10.2.2"},
+			{"10.2.2", "10.2.1"},
+		} {
+			v, _, m := MatchFieldValueVerdict("val", pair[0], pair[1], baseOpts)
+			require.Equal(t, VerdictDifferent, v, "Step8 %q->%q msg=%q", pair[0], pair[1], m)
+		}
+		vDotDate, _, msgDotDate := MatchFieldValueVerdict("date", "25.12.2026", "26.12.2026", baseOpts)
+		require.NotEqual(t, VerdictDifferent, vDotDate, "dot calendar date must not be refused as version: msg=%q", msgDotDate)
+
+		// 2. key=value text (space/;/,/&/?/| separated, quotes, ::1 with "1" known).
+		vKV1, _, mKV1 := MatchFieldValueVerdict("log", `client="10.244.1.5:51234"; status=200`, `client="[::1]:59999"; status=200`, oneKnownOpts)
+		require.Equal(t, VerdictUnclear, vKV1, "msg=%q", mKV1)
+		vKV2, _, mKV2 := MatchFieldValueVerdict("log", `client=10.244.1.5 method=GET`, `client=::1 method=GET`, oneKnownOpts)
+		require.Equal(t, VerdictUnclear, vKV2, "msg=%q", mKV2)
+		vKVXFF, _, _ := MatchFieldValueVerdict("log", `client=10.244.1.5:51234 method=GET`, `client=127.0.0.1:59999 method=GET`, xffOpts)
+		require.Equal(t, VerdictDifferent, vKVXFF)
+		vKVXFFRev, _, _ := MatchFieldValueVerdict("log", `client=127.0.0.1:59999 method=GET`, `client=10.244.1.5:51234 method=GET`, xffOpts)
+		require.Equal(t, VerdictDifferent, vKVXFFRev)
+		vKVPub, _, _ := MatchFieldValueVerdict("log", `client=127.0.0.1 status=200`, `client=8.8.8.8 status=200`, baseOpts)
+		require.Equal(t, VerdictDifferent, vKVPub)
+		vKVCIDR, _, _ := MatchFieldValueVerdict("log", `net=10.244.1.0/24 status=200`, `net=10.244.2.0/24 status=200`, baseOpts)
+		require.Equal(t, VerdictDifferent, vKVCIDR)
+		vKVVer, _, _ := MatchFieldValueVerdict("log", `ver=10.2.1 status=200`, `ver=10.2.2 status=200`, baseOpts)
+		require.Equal(t, VerdictDifferent, vKVVer)
+
+		// 3. JSON leaves.
+		vJSONOK, _, mJSONOK := MatchValueVerdict(`{"client_ip":"10.244.1.5","ok":true}`, `{"client_ip":"::1","ok":true}`, oneKnownOpts)
+		require.Equal(t, VerdictUnclear, vJSONOK, "msg=%q", mJSONOK)
+		vJSONXFF, _, _ := MatchValueVerdict(`{"client_ip":"10.244.1.5:51234"}`, `{"client_ip":"127.0.0.1:59999"}`, xffOpts)
+		require.Equal(t, VerdictDifferent, vJSONXFF)
+		vJSONPub, _, _ := MatchValueVerdict(`{"client_ip":"127.0.0.1"}`, `{"client_ip":"8.8.8.8"}`, baseOpts)
+		require.Equal(t, VerdictDifferent, vJSONPub)
+		vJSONCIDR, _, _ := MatchValueVerdict(`{"cidr":"10.244.1.0/24"}`, `{"cidr":"10.244.2.0/24"}`, baseOpts)
+		require.Equal(t, VerdictDifferent, vJSONCIDR)
+		vJSONVer, _, _ := MatchValueVerdict(`{"version":"10.2.1"}`, `{"version":"10.2.2"}`, baseOpts)
+		require.Equal(t, VerdictDifferent, vJSONVer)
+
+		// 4. URL / path segments (scheme://host/path?query AND non-URL /rl/...).
+		vURLHostOK, _, mUH := MatchFieldValueVerdict("url", "http://203.0.113.5:8080/ping", "http://127.0.0.1:8080/ping", baseOpts)
+		require.Equal(t, VerdictUnclear, vURLHostOK, "msg=%q", mUH)
+		vURLHostPub, _, _ := MatchFieldValueVerdict("url", "http://127.0.0.1:8080/ping", "http://203.0.113.5:8080/ping", baseOpts)
+		require.Equal(t, VerdictDifferent, vURLHostPub)
+		vURLHostXFF, _, _ := MatchFieldValueVerdict("url", "http://10.244.1.5:8080/ping", "http://127.0.0.1:8080/ping", xffOpts)
+		require.Equal(t, VerdictDifferent, vURLHostXFF)
+
+		vURLPathOK, _, mUP := MatchFieldValueVerdict("url", "http://example.com/rl/10.244.1.5/hit?ip=203.0.113.5", "http://example.com/rl/::1/hit?ip=127.0.0.1", oneKnownOpts)
+		require.Equal(t, VerdictUnclear, vURLPathOK, "msg=%q", mUP)
+		vURLQueryPub, _, _ := MatchFieldValueVerdict("url", "http://example.com/hit?ip=127.0.0.1", "http://example.com/hit?ip=8.8.8.8", baseOpts)
+		require.Equal(t, VerdictDifferent, vURLQueryPub)
+		vURLCIDR, _, _ := MatchFieldValueVerdict("url", "http://example.com/net/10.244.1.0/24", "http://example.com/net/10.244.2.0/24", baseOpts)
+		require.Equal(t, VerdictDifferent, vURLCIDR)
+		vURLVer, _, _ := MatchFieldValueVerdict("url", "http://example.com/api/10.2.1/items", "http://example.com/api/10.2.2/items", baseOpts)
+		require.Equal(t, VerdictDifferent, vURLVer)
+
+		// Non-URL /rl/... path.
+		vPathOK, _, mP := MatchFieldValueVerdict("key", "/rl/10.244.1.5/hit", "/rl/127.0.0.1/hit", baseOpts)
+		require.Equal(t, VerdictUnclear, vPathOK, "msg=%q", mP)
+		vPathIPv6, _, mP6 := MatchFieldValueVerdict("key", "/rl/10.244.1.5/hit", "/rl/::1/hit", oneKnownOpts)
+		require.Equal(t, VerdictUnclear, vPathIPv6, "msg=%q", mP6)
+		vPathXFF, _, _ := MatchFieldValueVerdict("key", "/rl/10.244.1.5/hit", "/rl/127.0.0.1/hit", xffOpts)
+		require.Equal(t, VerdictDifferent, vPathXFF)
+		vPathXFFRev, _, _ := MatchFieldValueVerdict("key", "/rl/127.0.0.1/hit", "/rl/10.244.1.5/hit", xffOpts)
+		require.Equal(t, VerdictDifferent, vPathXFFRev)
+		vPathPub, _, _ := MatchFieldValueVerdict("key", "/rl/127.0.0.1/hit", "/rl/8.8.8.8/hit", baseOpts)
+		require.Equal(t, VerdictDifferent, vPathPub)
+		vPathCIDR, _, _ := MatchFieldValueVerdict("key", "/net/10.244.1.0/24", "/net/10.244.2.0/24", baseOpts)
+		require.Equal(t, VerdictDifferent, vPathCIDR)
+		vPathVer, _, _ := MatchFieldValueVerdict("key", "/api/10.2.1/hit", "/api/10.2.2/hit", baseOpts)
+		require.Equal(t, VerdictDifferent, vPathVer)
+	})
+
+	t.Run("sort_filter_field_lists_and_comparison_ops", func(t *testing.T) {
+		diffCases := []struct {
+			name, field, rec, live string
+		}{
+			{"sort_sign_added", "sort", "price", "-price"},
+			{"sort_sign_flipped", "sort", "+price", "-price"},
+			{"sort_dir_changed", "sort", "name:asc", "name:desc"},
+			{"filter_value_changed", "filter", "status:open", "status:closed"},
+			{"fields_word_changed", "fields", "id,name", "id,email"},
+			{"fields_sign_changed", "sort", "id,name", "id,-name"},
+			{"pipe_list_changed", "scope", "read|write", "read|admin"},
+			{"cmp_gt_to_lt", "filter", "price>10", "price<10"},
+			{"cmp_gte_to_lte", "filter", "price>=10", "price<=10"},
+			{"cmp_prefix_gte_to_lte", "price", ">=10", "<=10"},
+			{"cmp_neq_to_eq", "filter", "status!=open", "status==open"},
+		}
+		for _, tc := range diffCases {
+			vFwd, _, mFwd := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, baseOpts)
+			require.Equal(t, VerdictDifferent, vFwd, "%s fwd: msg=%q", tc.name, mFwd)
+			vRev, _, mRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, baseOpts)
+			require.Equal(t, VerdictDifferent, vRev, "%s rev: msg=%q", tc.name, mRev)
+		}
+
+		// Reorder only -> VerdictUnclear (both directions).
+		for _, tc := range []struct {
+			name, field, rec, live string
+		}{
+			{"comma_reorder", "fields", "id,name", "name,id"},
+			{"pipe_reorder", "fields", "id|name|email", "email|id|name"},
+			{"sort_dir_reorder", "sort", "name:asc,price:desc", "price:desc,name:asc"},
+			{"signed_reorder", "sort", "-price,name", "name,-price"},
+		} {
+			vFwd, _, mFwd := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, baseOpts)
+			require.Equal(t, VerdictUnclear, vFwd, "%s fwd: msg=%q", tc.name, mFwd)
+			vRev, _, mRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, baseOpts)
+			require.Equal(t, VerdictUnclear, vRev, "%s rev: msg=%q", tc.name, mRev)
+		}
+
+		// Unchanged: host:port, URLs, emails, names with digits, weekday lists.
+		monRec := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC) // Monday
+		wedNow := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC) // Wednesday
+		wkOpts := Options{RecordedAt: monRec, Now: wedNow}
+		vWk, _, mWk := MatchFieldValueVerdict("days", "Mon,Tue", "Wed,Thu", wkOpts)
+		require.Equal(t, VerdictUnclear, vWk, "weekday list Mon,Tue -> Wed,Thu must stay served: msg=%q", mWk)
+
+		vDigit, _, mDig := MatchFieldValueVerdict("fields", "user1,user2", "user1,user3", baseOpts)
+		require.Equal(t, VerdictUnclear, vDigit, "names with digits unchanged: msg=%q", mDig)
+
+		vHostPort, _, mHP := MatchFieldValueVerdict("host", "svc:8080", "svc:9090", baseOpts)
+		require.Equal(t, VerdictUnclear, vHostPort, "host:port unchanged: msg=%q", mHP)
+	})
+}

@@ -138,6 +138,7 @@ const (
 	KindTimestamp         Kind = "timestamp"
 	KindCorrelationHeader Kind = "correlation_header"
 	KindCredentialHeader  Kind = "credential_header"
+	KindMeasured          Kind = "measured"
 )
 
 // Options supplies the per-call context required for known-value refusal,
@@ -237,6 +238,11 @@ type Options struct {
 	// learned from a request field with the same leaf name as fieldName
 	// (typically KnownSet.HasInboundFieldPair).
 	IsInboundFieldPair func(fieldName, rec, live string) bool
+
+	// IsInboundFieldValue, when non-nil, reports whether val appeared under a
+	// field with the same leaf name as fieldName in the open test's own
+	// inbound request (typically KnownSet.HasInboundFieldValue).
+	IsInboundFieldValue func(fieldName, val string) bool
 
 	// LookupInboundLiveHashes and LookupInboundRecHashes, when non-nil, return
 	// the SHA-256 partner digests for a single token in O(log P) (typically
@@ -5866,6 +5872,17 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if isCommaSeparatedShortNumbersPermutation(recVal, liveVal) {
 		return VerdictUnclear, KindNone, "reordered comma-separated number list"
 	}
+	// (1b2) Request's own field values: when recVal appeared under the same
+	// field name in the open test's own inbound request (and was not matched
+	// as a templatized inbound pair in Step 1a or a rotated credential), it is
+	// NEVER treated as measured, process id, client port, one-time code,
+	// numeric nonce, or clock part — the known check decides VerdictDifferent.
+	if opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
+		len(recVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, recVal) {
+		if opts.IsCredentialRotation == nil || !IsCredentialFieldName(opts.FieldName) || !isCredentialRotationAllowed(opts, recVal, liveVal) {
+			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+	}
 	// (1c) Ephemeral container/pod addresses (same Deployment/IP -> Unclear;
 	// different Deployment pod prefix -> Different only when the live
 	// Deployment name is known from recorded answers and the index is complete)
@@ -5956,6 +5973,7 @@ afterCompactDateCheck:
 		return VerdictUnclear, KindNone, "liquibase deployment id value"
 	}
 	isMeasuredPair := isMeasuredNumberValue(recVal) && isMeasuredNumberValue(liveVal) &&
+		!isRecentEpoch10Or13Pair(recVal, liveVal, opts) &&
 		isMeasuredNumberFieldName(opts.FieldName, recVal, liveVal)
 	isProcessIDPair := len(recVal) >= 1 && len(recVal) <= 10 &&
 		len(liveVal) >= 1 && len(liveVal) <= 10 &&
@@ -5965,14 +5983,15 @@ afterCompactDateCheck:
 		isProcessIDFieldName(opts.FieldName)
 	isClientPortPair := isValidClientPort(recVal) && isValidClientPort(liveVal) &&
 		isClientPortFieldName(opts.FieldName)
+	bypassProcessIDKnown := isProcessIDPair && len(recVal) < 6
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
 	// rotation (passes through recognized matching below), both-today plain
 	// dates (recorded and live are each TODAY of their own clock ->
-	// VerdictUnclear), measured runtime numbers, OS process/thread IDs, and
-	// ephemeral client ports.
-	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
+	// VerdictUnclear), measured runtime numbers, short (< 6 digits) OS
+	// process/thread IDs, and ephemeral client ports.
+	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && !isMeasuredPair && !isProcessIDPair && !isClientPortPair && isKnownPair(opts, recVal, liveVal) {
+		if !rotated && !isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair && isKnownPair(opts, recVal, liveVal) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -5991,8 +6010,8 @@ afterCompactDateCheck:
 
 	// (2a) Signed 15 to 19 digit numbers stay VerdictDifferent under financial
 	// fields (amount, balance, price, total, value, delta), e.g. wei debits.
-	if isFinancialAmountFieldName(opts.FieldName) &&
-		(isSigned15To19Digits(recVal) || isSigned15To19Digits(liveVal)) {
+	if (isSigned15To19Digits(recVal) || isSigned15To19Digits(liveVal)) &&
+		isFinancialAmountFieldName(opts.FieldName) {
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 
@@ -6002,11 +6021,12 @@ afterCompactDateCheck:
 	// IsInboundPair on the unsigned delegation so an unsigned pair ("1","2")
 	// cannot bypass plain-number refusal for signed ("-1","-2"). Skip for
 	// timezone offset fields so signed offsets ("-330", "-0500") keep their sign.
-	if !isTimezoneFieldName(opts.FieldName) &&
-		len(recVal) >= 2 && len(liveVal) >= 2 &&
+	if len(recVal) >= 2 && len(liveVal) >= 2 &&
 		(recVal[0] == '-' || recVal[0] == '+') && recVal[0] == liveVal[0] &&
-		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) {
+		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) &&
+		!isTimezoneFieldName(opts.FieldName) {
 		subOpts := opts
+		subOpts.IsInboundFieldValue = nil
 		recentEpoch := isRecentEpoch10Or13Pair(recVal[1:], liveVal[1:], opts)
 		if !recentEpoch {
 			subOpts.IsInboundPair = nil
@@ -6058,12 +6078,53 @@ afterCompactDateCheck:
 
 	// (3b) Repeated clear-count values (checked after recognized UUID/token
 	// matching so a freshly minted ID repeated inside one request stays
-	// VerdictAppMinted). Measured runtime numbers skip clear-count refusal so
-	// small durations matching another number in the request still serve.
-	if !isMeasuredPair && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
+	// VerdictAppMinted). Measured runtime numbers, process IDs, and ephemeral
+	// client ports skip clear-count refusal so small values matching another
+	// number in the request still serve.
+	if !isMeasuredPair && !isProcessIDPair && !isClientPortPair && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
 		if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
 			(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
 			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+	}
+
+	// (3c) Caller IP addresses (bare IPv4/IPv6/IPv4-mapped IPv6 with optional
+	// port, URL / slash-delimited paths, and key=value text), with known-value
+	// checks (including bare host / unmapped IP) IN FRONT and public IPs,
+	// CIDRs, and dotted numeric versions refused. Checked before Step (4) so
+	// IPv6 loopback ("::1") is not split into "1" by embedded token scanning.
+	bothJSONText := depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
+		isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal))
+	if v, ok := MatchCallerAddrVerdict(recVal, liveVal); ok {
+		if !rotated && isKnownCallerAddr(opts, recVal, liveVal) {
+			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+		if v == VerdictDifferent {
+			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "caller address value"
+	}
+	if !bothJSONText {
+		if v, ok := matchURLOrPathCallerAddr(recVal, liveVal, opts, rotated); ok {
+			if v == VerdictDifferent {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "caller address value"
+		}
+		if v, ok := matchKeyValueCallerAddrText(recVal, liveVal, opts, rotated); ok {
+			if v == VerdictDifferent {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "caller address value"
 		}
 	}
 
@@ -6074,10 +6135,8 @@ afterCompactDateCheck:
 	// sides are valid JSON text within the Step (9) depth/size bounds, skip
 	// whole-string embedded refusal and let Step (9) judge every JSON leaf
 	// field-by-field (including known values and near-clock timestamps).
-	bothJSONText := depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
-		isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal))
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && !isMeasuredPair && !isProcessIDPair && !isClientPortPair && !bothJSONText &&
+		if !rotated && !isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair && !bothJSONText &&
 			(hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
@@ -6129,9 +6188,9 @@ afterCompactDateCheck:
 	// refusals.
 	if isMeasuredPair {
 		if opts.IndexIncomplete {
-			return VerdictUnclear, KindNone, "origin index is incomplete"
+			return VerdictUnclear, KindMeasured, "origin index is incomplete"
 		}
-		return VerdictUnclear, KindNone, "measured runtime value"
+		return VerdictUnclear, KindMeasured, "measured runtime value"
 	}
 	if isProcessIDPair {
 		if opts.IndexIncomplete {
@@ -6170,8 +6229,9 @@ afterCompactDateCheck:
 		}
 		return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
 	}
-	if isTimezoneFieldName(opts.FieldName) &&
-		isValidTimezoneOrOffset(recVal) && isValidTimezoneOrOffset(liveVal) {
+	if opts.FieldName != "" &&
+		isValidTimezoneOrOffset(recVal) && isValidTimezoneOrOffset(liveVal) &&
+		isTimezoneFieldName(opts.FieldName) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
@@ -6196,6 +6256,21 @@ afterCompactDateCheck:
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
 		return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
+	}
+
+	// (7c) Sort, filter, and field lists (plain words joined by ':', ',', '|'
+	// or with leading '+'/'-') and comparison operator changes ('price>10' ->
+	// 'price<10', '>=' -> '<='): same words+signs in another order ->
+	// VerdictUnclear; another word, another sign, or changed comparison
+	// operator -> VerdictDifferent.
+	if listV, listOK := classifySortFilterFieldListPair(recVal, liveVal); listOK {
+		if listV == VerdictDifferent {
+			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "reordered sort or field list"
 	}
 
 	// (8) Plain words, dotted events, plain emails, and static non-app-made
@@ -6386,9 +6461,9 @@ func isSigned15To19Digits(s string) bool {
 
 func isAllowedCodeQualifierWord(w string) bool {
 	switch w {
-	case "otp", "verification", "verify", "auth", "login", "security",
-		"confirm", "confirmation", "sms", "email", "mfa", "2fa", "totp",
-		"access", "pass", "reset", "activation", "invite", "captcha":
+	case "otp", "verification", "verify", "auth", "authentication", "login", "security",
+		"confirm", "confirmation", "sms", "email", "mfa", "2fa", "totp", "twofactor",
+		"access", "pass", "reset", "recovery", "activation", "invite", "captcha":
 		return true
 	}
 	return false
@@ -6403,6 +6478,12 @@ func isAllowedCodeQualifierTail(words []string) bool {
 		return true
 	}
 	if n >= 2 && words[n-2] == "one" && words[n-1] == "time" {
+		return true
+	}
+	if n >= 2 && words[n-2] == "two" && words[n-1] == "factor" {
+		return true
+	}
+	if n >= 2 && words[n-1] == "password" && (words[n-2] == "reset" || words[n-2] == "forgot") {
 		return true
 	}
 	return n >= 2 && words[n-2] == "2" && words[n-1] == "fa"
@@ -6716,6 +6797,18 @@ func isMeasuredLoadWindowWord(w string) bool {
 	return false
 }
 
+func isTakenTimePrefixWord(w string) bool {
+	switch w {
+	case "time", "ms", "ns", "us", "sec", "secs", "second", "seconds",
+		"millis", "millisecond", "milliseconds",
+		"micros", "microsecond", "microseconds",
+		"nanos", "nanosecond", "nanoseconds",
+		"min", "mins", "minute", "minutes", "hour", "hours":
+		return true
+	}
+	return false
+}
+
 // isMeasuredNumberFieldName reports whether fieldName denotes a measured
 // runtime duration, latency, elapsed/execution/response/cost time, *_ms/*_ns/
 // *_us timing metric, memory usage, or system/CPU load metric, rejecting
@@ -6740,15 +6833,27 @@ func isMeasuredNumberFieldName(fieldName, recVal, liveVal string) bool {
 	}
 	n := len(words)
 	last := words[n-1]
-	// Any plain non-timestamp number in a field ending in _time, Time, or taken
-	// is treated as a measured duration whatever stands before it (handling Go
-	// time.Duration nanoseconds >= 1 s while leaving 10-digit Unix epoch pairs
-	// in *_time fields to clock/known rules). Bare "time" requires a decimal
-	// point or exponent under 10 integer digits so integer "time" stays refused.
-	if last == "taken" || (last == "time" && n >= 2) {
-		if !looksLikeTimestampPair(recVal, liveVal) {
-			return true
+	// Two timestamps (10/13/16/19-digit epochs, fractional epochs, compact
+	// dates) go to the clock and known rules first, never to measured numbers,
+	// except 10-digit nanosecond durations (~1s Go time.Duration) under
+	// *_time_ns / *_time_nanos fields (which caller already screened against
+	// recent 10/13-digit epochs).
+	if len(recVal) >= 8 && len(liveVal) >= 8 && looksLikeTimestampPair(recVal, liveVal) {
+		isNano10Duration := len(recVal) == 10 && len(liveVal) == 10 && n >= 3 && words[n-2] == "time" &&
+			(last == "ns" || last == "nanos" || last == "nanosecond" || last == "nanoseconds")
+		if !isNano10Duration {
+			return false
 		}
+	}
+	// Any plain non-timestamp number in a field ending in _time / Time, or
+	// "taken" as the whole name or directly after "time" or a time unit, is
+	// treated as a measured duration (handling Go time.Duration nanoseconds
+	// >= 1 s while leaving epoch timestamp pairs to clock/known rules). Bare
+	// "time" requires a decimal point or exponent under 10 integer digits so
+	// integer "time" stays refused.
+	isAllowedTaken := last == "taken" && (n == 1 || isTakenTimePrefixWord(words[n-2]))
+	if isAllowedTaken || (last == "time" && n >= 2) {
+		return true
 	} else if last == "time" && n == 1 {
 		if hasUnder10IntegerDigits(recVal) && hasUnder10IntegerDigits(liveVal) {
 			return strings.ContainsAny(recVal, ".eE") || strings.ContainsAny(liveVal, ".eE")
@@ -6791,12 +6896,20 @@ func isMeasuredNumberFieldName(fieldName, recVal, liveVal string) bool {
 	case n >= 2 && words[n-2] == "array" && last == "buffers":
 		coreStart = n - 2
 	case n >= 2 && isMeasuredTimeUnitWord(last):
-		if isMeasuredTimeBaseWord(words[n-2]) || isMeasuredOneWordTimeName(words[n-2]) {
+		if last == "us" {
+			switch words[n-2] {
+			case "duration", "latency", "rtt", "time", "elapsed":
+				coreStart = n - 2
+			default:
+				if isMeasuredOneWordTimeName(words[n-2]) {
+					coreStart = n - 2
+				}
+			}
+		} else if isMeasuredTimeBaseWord(words[n-2]) || isMeasuredOneWordTimeName(words[n-2]) {
 			coreStart = n - 2
-		} else if n >= 3 && words[n-2] == "time" &&
-			(last == "ns" || last == "nanos" || last == "nanosecond" || last == "nanoseconds" || !looksLikeTimestampPair(recVal, liveVal)) {
+		} else if n >= 3 && words[n-2] == "time" {
 			return true
-		} else if last == "ms" || last == "ns" || last == "us" {
+		} else if last == "ms" || last == "ns" {
 			if words[n-2] == "quantity" || words[n-2] == "page" || words[n-2] == "offset" {
 				return false
 			}
@@ -6882,7 +6995,7 @@ func exactLeafFieldName(fieldName string) string {
 
 // isProcessIDFieldName reports whether the leaf field or key name of fieldName
 // is an exact OS process or thread identifier name ("pid", "processid",
-// "process_id", "process-id", "tid", "threadid", "thread_id", "thread-id",
+// "process_id", "process-id", "threadid", "thread_id", "thread-id",
 // "ppid", "parentpid", "parent_pid", or "parent-pid", case-insensitive),
 // stripping dot/slash/colon/bracket prefixes and surrounding quotes.
 func isProcessIDFieldName(fieldName string) bool {
@@ -6892,7 +7005,7 @@ func isProcessIDFieldName(fieldName string) bool {
 	}
 	switch strings.ToLower(s) {
 	case "pid", "processid", "process_id", "process-id",
-		"tid", "threadid", "thread_id", "thread-id",
+		"threadid", "thread_id", "thread-id",
 		"ppid", "parentpid", "parent_pid", "parent-pid":
 		return true
 	}
@@ -7262,10 +7375,10 @@ func isHexIDDigitsOnlyPair(a, b string) bool {
 // characters under a numeric code or nonce field name (e.g. verificationCode
 // "3f9a2c" vs "482910").
 func isHexCodeDigitsOnlyPair(a, b, fieldName string) bool {
-	if !isNumericCodeFieldName(fieldName) && !isNumericNonceFieldName(fieldName) {
+	if !isHexDigitsOnlyPairMinLen(a, b, 4) {
 		return false
 	}
-	return isHexDigitsOnlyPairMinLen(a, b, 4)
+	return isNumericCodeFieldName(fieldName) || isNumericNonceFieldName(fieldName)
 }
 
 func isHexDigitsOnlyPairMinLen(a, b string, minLen int) bool {
@@ -7750,6 +7863,442 @@ func isPrivateContainerAddr(addr netip.Addr) bool {
 		return b[0] == 0xfd
 	}
 	return false
+}
+
+func parseIPWithOptionalPort(s string) (addr netip.Addr, host string, hasPort bool, ok bool) {
+	if s == "" || len(s) > 64 || (strings.IndexByte(s, '.') < 0 && strings.IndexByte(s, ':') < 0) {
+		return netip.Addr{}, "", false, false
+	}
+	h, hp, valid := splitOptionalHostPort(s)
+	if !valid {
+		return netip.Addr{}, "", false, false
+	}
+	a, err := netip.ParseAddr(h)
+	if err != nil {
+		return netip.Addr{}, "", false, false
+	}
+	if s[0] == '[' && !a.Is6() {
+		return netip.Addr{}, "", false, false
+	}
+	return a, h, hp, true
+}
+
+func isLocalOrPrivateCallerAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+		return true
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		return b[0] == 100 && b[1] >= 64 && b[1] <= 127
+	}
+	return false
+}
+
+// MatchCallerAddrVerdict judges a pair of IP addresses (IPv4, IPv6, or
+// IPv4-mapped IPv6, each with or without a TCP port). When both sides are valid
+// IP addresses:
+//   - if the live address is loopback, private (RFC 1918), CGNAT (RFC 6598),
+//     ULA (fc00::/7), or link-local (169.254.0.0/16, fe80::/10), it returns
+//     (VerdictUnclear, true) regardless of the recorded address;
+//   - otherwise (live address is public/global), when rec != live it returns
+//     (VerdictDifferent, true).
+//
+// Non-IP values (including version numbers such as "10.2.1" and CIDRs such as
+// "10.244.1.0/24") return (VerdictDifferent, false).
+func MatchCallerAddrVerdict(rec, live string) (Verdict, bool) {
+	if _, _, _, ok := parseIPWithOptionalPort(rec); !ok {
+		return VerdictDifferent, false
+	}
+	liveAddr, _, _, ok := parseIPWithOptionalPort(live)
+	if !ok {
+		return VerdictDifferent, false
+	}
+	if isLocalOrPrivateCallerAddr(liveAddr) {
+		return VerdictUnclear, true
+	}
+	if rec == live {
+		return VerdictUnclear, false
+	}
+	return VerdictDifferent, true
+}
+
+func isKnownCallerAddr(opts Options, rec, live string) bool {
+	if isKnownPair(opts, rec, live) {
+		return true
+	}
+	if rAddr, rHost, _, ok := parseIPWithOptionalPort(rec); ok {
+		if rHost != rec && isKnownRec(opts, rHost) {
+			return true
+		}
+		if u := rAddr.Unmap().String(); u != rec && u != rHost && isKnownRec(opts, u) {
+			return true
+		}
+	}
+	if lAddr, lHost, _, ok := parseIPWithOptionalPort(live); ok {
+		if lHost != live && isKnownLive(opts, lHost) {
+			return true
+		}
+		if u := lAddr.Unmap().String(); u != live && u != lHost && isKnownLive(opts, u) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCIDRToken(s string) bool {
+	if len(s) < 4 || len(s) > 64 || strings.IndexByte(s, '/') < 0 {
+		return false
+	}
+	_, err := netip.ParsePrefix(s)
+	return err == nil
+}
+
+// isDottedNumericVersion reports whether s is a 3-part dotted numeric version
+// (e.g. "10.2.1", "1.0.0"), guarding against calendar dates such as
+// "24.12.2026", "2026.12.24", "12.24.2026", and "2.1.2026".
+func isDottedNumericVersion(s string) bool {
+	if len(s) < 5 || len(s) > 24 {
+		return false
+	}
+	d1 := strings.IndexByte(s, '.')
+	if d1 <= 0 || d1 > 4 {
+		return false
+	}
+	rest := s[d1+1:]
+	d2Rel := strings.IndexByte(rest, '.')
+	if d2Rel <= 0 || d2Rel > 4 {
+		return false
+	}
+	p0 := s[:d1]
+	p1 := rest[:d2Rel]
+	p2 := rest[d2Rel+1:]
+	if len(p2) == 0 || len(p2) > 4 || strings.IndexByte(p2, '.') >= 0 {
+		return false
+	}
+	if !isAllDigits(p0) || !isAllDigits(p1) || !isAllDigits(p2) {
+		return false
+	}
+	if plainDateKind(s) != plainDateNone || isAdditionalNumericDate(s) {
+		return false
+	}
+	if len(p0) == 4 && (p0[0] == '1' || p0[0] == '2') {
+		y, _ := strconv.Atoi(p0)
+		a, _ := strconv.Atoi(p1)
+		b, _ := strconv.Atoi(p2)
+		if y >= 1900 && y <= 2150 && ((a >= 1 && a <= 12 && b >= 1 && b <= 31) || (b >= 1 && b <= 12 && a >= 1 && a <= 31)) {
+			return false
+		}
+	}
+	if len(p2) == 4 && (p2[0] == '1' || p2[0] == '2') {
+		y, _ := strconv.Atoi(p2)
+		a, _ := strconv.Atoi(p0)
+		b, _ := strconv.Atoi(p1)
+		if y >= 1900 && y <= 2150 && ((a >= 1 && a <= 31 && b >= 1 && b <= 12) || (a >= 1 && a <= 12 && b >= 1 && b <= 31)) {
+			return false
+		}
+	}
+	return true
+}
+
+func isKVCallerSep(c byte) bool {
+	switch c {
+	case ' ', '\t', '\r', '\n', ';', ',', '&', '?', '|':
+		return true
+	}
+	return false
+}
+
+func splitKVCallerTokensAndSeps(s string) (tokens, seps []string) {
+	i := 0
+	n := len(s)
+	start := i
+	for i < n && isKVCallerSep(s[i]) {
+		i++
+	}
+	seps = append(seps, s[start:i])
+	for i < n {
+		tStart := i
+		for i < n && !isKVCallerSep(s[i]) {
+			i++
+		}
+		tokens = append(tokens, s[tStart:i])
+		sStart := i
+		for i < n && isKVCallerSep(s[i]) {
+			i++
+		}
+		seps = append(seps, s[sStart:i])
+	}
+	return tokens, seps
+}
+
+func stripMatchingOuterQuotes(a, b string) (string, string, bool) {
+	if len(a) >= 2 && (a[0] == '"' || a[0] == '\'') && a[len(a)-1] == a[0] {
+		if len(b) >= 2 && b[0] == a[0] && b[len(b)-1] == a[0] {
+			return a[1 : len(a)-1], b[1 : len(b)-1], true
+		}
+		return a, b, false
+	}
+	if len(b) >= 2 && (b[0] == '"' || b[0] == '\'') && b[len(b)-1] == b[0] {
+		return a, b, false
+	}
+	return a, b, true
+}
+
+// judgeEmbeddedCallerToken judges a differing embedded token pair (rv, lv)
+// inside key=value text, URL host/path/query, or slash-delimited paths.
+// Returns (VerdictDifferent, true) for known caller IPs, public caller IPs,
+// CIDRs, or dotted numeric versions; (VerdictUnclear, true) for allowed
+// non-known loopback/private/CGNAT/ULA/link-local caller IPs; and
+// (VerdictDifferent, false) when the diff is not a caller-IP/CIDR/version.
+func judgeEmbeddedCallerToken(fieldKey, rv, lv string, opts Options, rotated bool) (Verdict, bool) {
+	if v, ok := MatchCallerAddrVerdict(rv, lv); ok {
+		strongPair := opts.classifyInboundPairMatch(rv, lv) == inboundPairStrong
+		if !rotated && !strongPair {
+			if isKnownCallerAddr(opts, rv, lv) {
+				return VerdictDifferent, true
+			}
+			if fieldKey != "" && opts.IsInboundFieldValue != nil && opts.IsInboundFieldValue(fieldKey, rv) {
+				return VerdictDifferent, true
+			}
+		}
+		if v == VerdictDifferent {
+			return VerdictDifferent, true
+		}
+		return VerdictUnclear, true
+	}
+	if (isCIDRToken(rv) && isCIDRToken(lv)) || (isDottedNumericVersion(rv) && isDottedNumericVersion(lv)) {
+		return VerdictDifferent, true
+	}
+	return VerdictDifferent, false
+}
+
+func matchKeyValueCallerAddrText(recVal, liveVal string, opts Options, rotated bool) (Verdict, bool) {
+	if len(recVal) > maxVerdictScanLen || len(liveVal) > maxVerdictScanLen {
+		return VerdictDifferent, false
+	}
+	if strings.IndexByte(recVal, '=') < 0 || strings.IndexByte(liveVal, '=') < 0 {
+		return VerdictDifferent, false
+	}
+	rToks, rSeps := splitKVCallerTokensAndSeps(recVal)
+	lToks, lSeps := splitKVCallerTokensAndSeps(liveVal)
+	if len(rToks) == 0 || len(rToks) != len(lToks) || len(rSeps) != len(lSeps) {
+		return VerdictDifferent, false
+	}
+	sepsMatch := true
+	for i := range rSeps {
+		if rSeps[i] != lSeps[i] {
+			sepsMatch = false
+			break
+		}
+	}
+	callerIPDiffs := 0
+	allCallerIP := sepsMatch
+	for i := range rToks {
+		rt, lt := rToks[i], lToks[i]
+		if rt == lt {
+			continue
+		}
+		rk, rv, ok1 := strings.Cut(rt, "=")
+		lk, lv, ok2 := strings.Cut(lt, "=")
+		if !ok1 || !ok2 || rk == "" || rk != lk || rv == "" || lv == "" {
+			allCallerIP = false
+			continue
+		}
+		rv, lv, qOK := stripMatchingOuterQuotes(rv, lv)
+		if !qOK || rv == "" || lv == "" {
+			allCallerIP = false
+			continue
+		}
+		v, decided := judgeEmbeddedCallerToken(rk, rv, lv, opts, rotated)
+		if !decided {
+			allCallerIP = false
+			continue
+		}
+		if v == VerdictDifferent {
+			return VerdictDifferent, true
+		}
+		callerIPDiffs++
+	}
+	if callerIPDiffs > 0 && allCallerIP {
+		return VerdictUnclear, true
+	}
+	return VerdictDifferent, false
+}
+
+func unescapeURLSegment(s string, query bool) string {
+	if strings.IndexByte(s, '%') < 0 && (!query || strings.IndexByte(s, '+') < 0) {
+		return s
+	}
+	if query {
+		if u, err := url.QueryUnescape(s); err == nil {
+			return u
+		}
+		return s
+	}
+	if u, err := url.PathUnescape(s); err == nil {
+		return u
+	}
+	return s
+}
+
+func judgePathSegmentsCallerAddr(rPath, lPath string, opts Options, rotated bool) (callerIPDiffs int, allCallerIP bool, refused bool) {
+	if rPath == lPath {
+		return 0, true, false
+	}
+	rSegs := strings.Split(rPath, "/")
+	lSegs := strings.Split(lPath, "/")
+	if len(rSegs) != len(lSegs) {
+		return 0, false, false
+	}
+	allCallerIP = true
+	for i := 0; i < len(rSegs); i++ {
+		rs, ls := rSegs[i], lSegs[i]
+		if rs == ls {
+			continue
+		}
+		// Check adjacent CIDR segments like /net/10.244.1.0/24 vs /net/10.244.2.0/24
+		// before treating the IP segment as a standalone caller IP.
+		if i+1 < len(rSegs) && isCIDRToken(rs+"/"+rSegs[i+1]) && isCIDRToken(ls+"/"+lSegs[i+1]) {
+			return 0, false, true
+		}
+		urs := unescapeURLSegment(rs, false)
+		uls := unescapeURLSegment(ls, false)
+		v, decided := judgeEmbeddedCallerToken("", urs, uls, opts, rotated)
+		if !decided {
+			allCallerIP = false
+			continue
+		}
+		if v == VerdictDifferent {
+			return 0, false, true
+		}
+		if (urs != rs || uls != ls) && !rotated && opts.classifyInboundPairMatch(rs, ls) != inboundPairStrong && isKnownPair(opts, rs, ls) {
+			return 0, false, true
+		}
+		callerIPDiffs++
+	}
+	return callerIPDiffs, allCallerIP, false
+}
+
+func judgeQueryParamsCallerAddr(rQuery, lQuery string, opts Options, rotated bool) (callerIPDiffs int, allCallerIP bool, refused bool) {
+	if rQuery == lQuery {
+		return 0, true, false
+	}
+	rParams := strings.Split(rQuery, "&")
+	lParams := strings.Split(lQuery, "&")
+	if len(rParams) != len(lParams) {
+		return 0, false, false
+	}
+	allCallerIP = true
+	for i := range rParams {
+		rp, lp := rParams[i], lParams[i]
+		if rp == lp {
+			continue
+		}
+		rk, rv, ok1 := strings.Cut(rp, "=")
+		lk, lv, ok2 := strings.Cut(lp, "=")
+		if !ok1 || !ok2 || rk == "" || rk != lk || rv == "" || lv == "" {
+			allCallerIP = false
+			continue
+		}
+		urv := unescapeURLSegment(rv, true)
+		ulv := unescapeURLSegment(lv, true)
+		v, decided := judgeEmbeddedCallerToken(rk, urv, ulv, opts, rotated)
+		if !decided {
+			allCallerIP = false
+			continue
+		}
+		if v == VerdictDifferent {
+			return 0, false, true
+		}
+		if (urv != rv || ulv != lv) && !rotated && opts.classifyInboundPairMatch(rv, lv) != inboundPairStrong && isKnownPair(opts, rv, lv) {
+			return 0, false, true
+		}
+		callerIPDiffs++
+	}
+	return callerIPDiffs, allCallerIP, false
+}
+
+func matchURLOrPathCallerAddr(recVal, liveVal string, opts Options, rotated bool) (Verdict, bool) {
+	if len(recVal) > 4096 || len(liveVal) > 4096 {
+		return VerdictDifferent, false
+	}
+	if strings.IndexByte(recVal, '/') < 0 || strings.IndexByte(liveVal, '/') < 0 {
+		return VerdictDifferent, false
+	}
+	if isCIDRToken(recVal) && isCIDRToken(liveVal) {
+		return VerdictDifferent, true
+	}
+	if strings.Contains(recVal, "://") && strings.Contains(liveVal, "://") {
+		ru, err1 := url.Parse(recVal)
+		lu, err2 := url.Parse(liveVal)
+		if err1 != nil || err2 != nil || ru.Scheme == "" || lu.Scheme == "" || ru.Host == "" || lu.Host == "" {
+			return VerdictDifferent, false
+		}
+		callerIPDiffs := 0
+		allCallerIP := strings.EqualFold(ru.Scheme, lu.Scheme) &&
+			ru.User.String() == lu.User.String() &&
+			ru.Fragment == lu.Fragment
+		if ru.Host != lu.Host {
+			v, decided := judgeEmbeddedCallerToken("", ru.Host, lu.Host, opts, rotated)
+			if decided {
+				if v == VerdictDifferent {
+					return VerdictDifferent, true
+				}
+				callerIPDiffs++
+			} else {
+				allCallerIP = false
+			}
+		}
+		pDiffs, pAll, pRefused := judgePathSegmentsCallerAddr(ru.Path, lu.Path, opts, rotated)
+		if pRefused {
+			return VerdictDifferent, true
+		}
+		callerIPDiffs += pDiffs
+		if !pAll {
+			allCallerIP = false
+		}
+		qDiffs, qAll, qRefused := judgeQueryParamsCallerAddr(ru.RawQuery, lu.RawQuery, opts, rotated)
+		if qRefused {
+			return VerdictDifferent, true
+		}
+		callerIPDiffs += qDiffs
+		if !qAll {
+			allCallerIP = false
+		}
+		if callerIPDiffs > 0 && allCallerIP {
+			return VerdictUnclear, true
+		}
+		return VerdictDifferent, false
+	}
+	// Non-URL slash-delimited path (e.g. /rl/10.244.1.5/hit -> /rl/127.0.0.1/hit),
+	// skipping whitespace-separated prose / key=value lines.
+	if strings.ContainsAny(recVal, " \t\r\n") || strings.ContainsAny(liveVal, " \t\r\n") {
+		return VerdictDifferent, false
+	}
+	rPath, rQuery, rHasQ := strings.Cut(recVal, "?")
+	lPath, lQuery, lHasQ := strings.Cut(liveVal, "?")
+	if rHasQ != lHasQ {
+		return VerdictDifferent, false
+	}
+	pDiffs, pAll, pRefused := judgePathSegmentsCallerAddr(rPath, lPath, opts, rotated)
+	if pRefused {
+		return VerdictDifferent, true
+	}
+	qDiffs, qAll, qRefused := 0, true, false
+	if rHasQ {
+		qDiffs, qAll, qRefused = judgeQueryParamsCallerAddr(rQuery, lQuery, opts, rotated)
+		if qRefused {
+			return VerdictDifferent, true
+		}
+	}
+	if pDiffs+qDiffs > 0 && pAll && qAll {
+		return VerdictUnclear, true
+	}
+	return VerdictDifferent, false
 }
 
 func isLowerDNSLabel(s string) bool {
@@ -8591,6 +9140,146 @@ func isDelimitedWordVsNumberPair(a, b string) bool {
 	return hasWordVsNum
 }
 
+func splitFirstComparisonOp(s string) (left, op, right string, ok bool) {
+	if len(s) < 2 || len(s) > 256 || strings.Contains(s, "://") {
+		return "", "", "", false
+	}
+	if s[0] == '<' && s[len(s)-1] == '>' {
+		return "", "", "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '>' || c == '<' {
+			end := i + 1
+			if end < len(s) && (s[end] == '=' || (c == '<' && s[end] == '>')) {
+				end++
+			}
+			r := s[end:]
+			if r == "" || strings.ContainsAny(r, "<>") {
+				return "", "", "", false
+			}
+			return s[:i], s[i:end], r, true
+		}
+		if (c == '!' || c == '=') && i+1 < len(s) && s[i+1] == '=' {
+			r := s[i+2:]
+			if r == "" || strings.ContainsAny(r, "<>") {
+				return "", "", "", false
+			}
+			return s[:i], s[i : i+2], r, true
+		}
+	}
+	return "", "", "", false
+}
+
+func isPlainListWord(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if !isASCIIAlpha(s[0]) || !isASCIIAlpha(s[len(s)-1]) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !isASCIIAlpha(c) && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isPlainSignedWord(s string) (hasSign bool, ok bool) {
+	if len(s) == 0 {
+		return false, false
+	}
+	if s[0] == '+' || s[0] == '-' {
+		return true, isPlainListWord(s[1:])
+	}
+	return false, isPlainListWord(s)
+}
+
+func isSortFilterListCharset(s string) bool {
+	if len(s) == 0 || len(s) > 256 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !isASCIIAlpha(c) && c != '_' && c != '-' && c != '+' && c != ':' && c != ',' && c != '|' {
+			return false
+		}
+	}
+	return true
+}
+
+func classifySortFilterFieldListPair(recVal, liveVal string) (Verdict, bool) {
+	if rl, rop, rr, ok1 := splitFirstComparisonOp(recVal); ok1 {
+		if ll, lop, lr, ok2 := splitFirstComparisonOp(liveVal); ok2 {
+			if rop != lop && rl == ll && rr == lr {
+				return VerdictDifferent, true
+			}
+		}
+	}
+	if !isSortFilterListCharset(recVal) || !isSortFilterListCharset(liveVal) {
+		return VerdictDifferent, false
+	}
+	var sep byte
+	switch {
+	case strings.ContainsRune(recVal, ',') || strings.ContainsRune(liveVal, ','):
+		sep = ','
+	case strings.ContainsRune(recVal, '|') || strings.ContainsRune(liveVal, '|'):
+		sep = '|'
+	case strings.ContainsRune(recVal, ':') || strings.ContainsRune(liveVal, ':'):
+		sep = ':'
+	}
+	if sep == 0 {
+		rSign, rOK := isPlainSignedWord(recVal)
+		lSign, lOK := isPlainSignedWord(liveVal)
+		if rOK && lOK && (rSign || lSign) {
+			return VerdictDifferent, true
+		}
+		return VerdictDifferent, false
+	}
+	validItem := func(item string) bool {
+		if sep == ':' {
+			_, ok := isPlainSignedWord(item)
+			return ok
+		}
+		if strings.ContainsRune(item, ':') {
+			sub := strings.Split(item, ":")
+			for _, p := range sub {
+				if _, ok := isPlainSignedWord(p); !ok {
+					return false
+				}
+			}
+			return true
+		}
+		_, ok := isPlainSignedWord(item)
+		return ok
+	}
+	rItems := strings.Split(recVal, string(sep))
+	lItems := strings.Split(liveVal, string(sep))
+	if len(rItems) < 2 && len(lItems) < 2 {
+		return VerdictDifferent, false
+	}
+	for _, it := range rItems {
+		if !validItem(it) {
+			return VerdictDifferent, false
+		}
+	}
+	for _, it := range lItems {
+		if !validItem(it) {
+			return VerdictDifferent, false
+		}
+	}
+	if len(rItems) == len(lItems) {
+		slices.Sort(rItems)
+		slices.Sort(lItems)
+		if slices.Equal(rItems, lItems) {
+			return VerdictUnclear, true
+		}
+	}
+	return VerdictDifferent, true
+}
+
 func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 	if isWordWithSingleUpperSuffix(recVal) && isWordWithSingleUpperSuffix(liveVal) {
 		return true
@@ -8604,6 +9293,12 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 		}
 	}
 	if isVersionToken(recVal) && isVersionToken(liveVal) {
+		return true
+	}
+	if isCIDRToken(recVal) && isCIDRToken(liveVal) {
+		return true
+	}
+	if isDottedNumericVersion(recVal) && isDottedNumericVersion(liveVal) {
 		return true
 	}
 	if isFiscalQuarter(recVal) && isFiscalQuarter(liveVal) {

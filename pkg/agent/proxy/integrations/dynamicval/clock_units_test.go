@@ -432,16 +432,33 @@ func TestClockUnits_WeekdayHourMinute(t *testing.T) {
 		require.True(t, SameClockDistance("15", "16", opts1h))
 		require.False(t, SameClockDistance("14", "16", opts1h))
 
-		// FA1: floored 5/10/15/30-minute buckets + up to 10s older minute.
+		// Floored 5/10/15/30-minute buckets ONLY when the field
+		// name says bucket, slot, or window; plain minute / *_minute accepts
+		// exact clock minute (+ up to 10s older minute) and refuses stepped diffs.
 		optsMin := Options{RecordedAt: fri1415, Now: sat1642}
-		for _, tc := range []struct{ name, rec, live string }{
-			{"bucket_5m", "15", "40"},
-			{"bucket_10m", "10", "40"},
-			{"bucket_15m", "15", "30"},
-			{"bucket_30m", "0", "30"},
-		} {
-			v, _, msg := MatchFieldValueVerdict("minute_bucket", tc.rec, tc.live, optsMin)
-			require.Equal(t, VerdictUnclear, v, "%s msg=%q", tc.name, msg)
+		for _, field := range []string{"minute_bucket", "minute_slot", "minute_window"} {
+			for _, tc := range []struct{ name, rec, live string }{
+				{"bucket_5m", "15", "40"},
+				{"bucket_10m", "10", "40"},
+				{"bucket_15m", "15", "30"},
+				{"bucket_30m", "0", "30"},
+			} {
+				v, _, msg := MatchFieldValueVerdict(field, tc.rec, tc.live, optsMin)
+				require.Equal(t, VerdictUnclear, v, "%s %s msg=%q", field, tc.name, msg)
+			}
+		}
+		for _, plainField := range []string{"minute", "created_minute", "minute_of_hour"} {
+			for _, tc := range []struct{ name, rec, live string }{
+				{"step_5m", "15", "40"},
+				{"step_10m", "10", "40"},
+				{"step_15m", "15", "30"},
+				{"step_30m", "0", "30"},
+			} {
+				v, _, msg := MatchFieldValueVerdict(plainField, tc.rec, tc.live, optsMin)
+				require.Equal(t, VerdictDifferent, v, "%s %s must refuse stepped minute (msg=%q)", plainField, tc.name, msg)
+			}
+			vExact, _, msgExact := MatchFieldValueVerdict(plainField, "15", "42", optsMin)
+			require.Equal(t, VerdictUnclear, vExact, "%s exact clock minute must serve (msg=%q)", plainField, msgExact)
 		}
 		opts10s := Options{
 			RecordedAt: time.Date(2026, 12, 25, 10, 18, 0, 0, time.UTC),

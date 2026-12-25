@@ -901,15 +901,15 @@ func isRecentCompactDatePair(recVal, liveVal string, opts Options) bool {
 	if !isAllDigits(recVal) || !isAllDigits(liveVal) {
 		return false
 	}
-	if isNonCalendarFieldName(opts.FieldName) {
-		return false
-	}
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	return isCompactDateWithinWindow(recVal, opts.RecordedAt, MaxRelativeTimeOffset) &&
-		isCompactDateWithinWindow(liveVal, now, MaxRelativeTimeOffset)
+	if !isCompactDateWithinWindow(recVal, opts.RecordedAt, MaxRelativeTimeOffset) ||
+		!isCompactDateWithinWindow(liveVal, now, MaxRelativeTimeOffset) {
+		return false
+	}
+	return !isNonCalendarFieldName(opts.FieldName)
 }
 
 // isRecentCompactDateHourPair reports whether recVal and liveVal are two valid
@@ -922,15 +922,15 @@ func isRecentCompactDateHourPair(recVal, liveVal string, opts Options) bool {
 	if !isAllDigits(recVal) || !isAllDigits(liveVal) {
 		return false
 	}
-	if isNonCalendarFieldName(opts.FieldName) {
-		return false
-	}
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	return isCompactDateHourWithinWindow(recVal, opts.RecordedAt, MaxRelativeTimeOffset) &&
-		isCompactDateHourWithinWindow(liveVal, now, MaxRelativeTimeOffset)
+	if !isCompactDateHourWithinWindow(recVal, opts.RecordedAt, MaxRelativeTimeOffset) ||
+		!isCompactDateHourWithinWindow(liveVal, now, MaxRelativeTimeOffset) {
+		return false
+	}
+	return !isNonCalendarFieldName(opts.FieldName)
 }
 
 func parseYearMonth(s string) (year, month int, sep byte, ok bool) {
@@ -1693,6 +1693,10 @@ func bareCalendarUnitFromWords(fieldName string) bareCalendarUnit {
 			if words[effLen-2] == "hour" || words[effLen-2] == "minute" {
 				unitIdx = effLen - 2
 			}
+		case "window":
+			if words[effLen-2] == "minute" {
+				unitIdx = effLen - 2
+			}
 		case "start", "utc":
 			if words[effLen-2] == "hour" {
 				unitIdx = effLen - 2
@@ -1979,6 +1983,20 @@ func isBareDayColumnFieldName(fieldName string) bool {
 	}
 	words := splitIdentifierWords(leaf)
 	return len(words) == 1 && words[0] == "day"
+}
+
+func isMinuteBucketFieldName(fieldName string) bool {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	for _, w := range splitIdentifierWords(leaf) {
+		switch w {
+		case "bucket", "slot", "window":
+			return true
+		}
+	}
+	return false
 }
 
 func matchCalendarPeriodClockPair(recVal, liveVal string, opts Options, includeMinutes bool) bool {
@@ -2358,6 +2376,7 @@ func matchCalendarPeriodClockPair(recVal, liveVal string, opts Options, includeM
 		if !ok1 || !ok2 || rmin == lmin || hasMixedSingleDigitPadding(recVal, liveVal, rmin, lmin) {
 			return false
 		}
+		allowBucketSteps := isMinuteBucketFieldName(opts.FieldName)
 		return matchOneCommonZone(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
 			matchMin := func(t time.Time, target int) bool {
 				if t.Minute() == target {
@@ -2368,10 +2387,12 @@ func matchCalendarPeriodClockPair(recVal, liveVal string, opts Options, includeM
 			if matchMin(recT, rmin) && matchMin(liveT, lmin) {
 				return true
 			}
-			for _, step := range [4]int{5, 10, 15, 30} {
-				if rmin%step == 0 && lmin%step == 0 &&
-					(recT.Minute()/step)*step == rmin && (liveT.Minute()/step)*step == lmin {
-					return true
+			if allowBucketSteps {
+				for _, step := range [4]int{5, 10, 15, 30} {
+					if rmin%step == 0 && lmin%step == 0 &&
+						(recT.Minute()/step)*step == rmin && (liveT.Minute()/step)*step == lmin {
+						return true
+					}
 				}
 			}
 			return false
@@ -2601,12 +2622,12 @@ func isCompactDateHourMinutePair(recVal, liveVal string, opts Options) bool {
 	if opts.RecordedAt.IsZero() || len(recVal) != 12 || len(liveVal) != 12 {
 		return false
 	}
-	if isNonCalendarFieldName(opts.FieldName) {
-		return false
-	}
 	ry, rmo, rd, rh, rmi, ok1 := parseCompactDateHourMinute(recVal)
 	ly, lmo, ld, lh, lmi, ok2 := parseCompactDateHourMinute(liveVal)
 	if !ok1 || !ok2 {
+		return false
+	}
+	if isNonCalendarFieldName(opts.FieldName) {
 		return false
 	}
 	origNowLoc := time.Local
@@ -2739,10 +2760,16 @@ func calendarEpochDay(t time.Time) int {
 // both sides are an exact match for their own clocks in one common zone AND
 // fieldName contains a time/date word.
 func isExactClockShortTimePair(recVal, liveVal string, opts Options) bool {
-	if opts.RecordedAt.IsZero() || !isTimeOrDateWordFieldName(opts.FieldName) {
+	if opts.RecordedAt.IsZero() || opts.FieldName == "" {
 		return false
 	}
-	if !isAllDigits(recVal) || !isAllDigits(liveVal) {
+	rl, ll := len(recVal), len(liveVal)
+	validLen := (rl == 6 && ll == 6) || (rl == 5 && ll == 5) ||
+		(rl >= 1 && rl <= 3 && ll >= 1 && ll <= 3)
+	if !validLen || !isAllDigits(recVal) || !isAllDigits(liveVal) {
+		return false
+	}
+	if !isTimeOrDateWordFieldName(opts.FieldName) {
 		return false
 	}
 	origNowLoc := time.Local
@@ -2805,29 +2832,10 @@ func isExactClockShortTimePair(recVal, liveVal string, opts Options) bool {
 // English weekday or month names whose values match the recording and live
 // clocks in one common zone (same style/case, -1/0/+1 distance).
 func isPlainTextDifferingOnlyInClockWeekdayOrMonth(recVal, liveVal string, opts Options) bool {
-	if opts.RecordedAt.IsZero() || isNonCalendarFieldName(opts.FieldName) {
+	if opts.RecordedAt.IsZero() {
 		return false
 	}
 	if len(recVal) < 4 || len(liveVal) < 4 || len(recVal) > 2048 || len(liveVal) > 2048 {
-		return false
-	}
-	splitLetterRuns := func(s string) []string {
-		var out []string
-		i := 0
-		for i < len(s) {
-			isL := isASCIIAlpha(s[i])
-			start := i
-			i++
-			for i < len(s) && isASCIIAlpha(s[i]) == isL {
-				i++
-			}
-			out = append(out, s[start:i])
-		}
-		return out
-	}
-	rParts := splitLetterRuns(recVal)
-	lParts := splitLetterRuns(liveVal)
-	if len(rParts) < 2 || len(rParts) != len(lParts) {
 		return false
 	}
 	origNowLoc := time.Local
@@ -2837,14 +2845,42 @@ func isPlainTextDifferingOnlyInClockWeekdayOrMonth(recVal, liveVal string, opts 
 	} else {
 		origNowLoc = now.Location()
 	}
+	ri, li := 0, 0
+	rLen, lLen := len(recVal), len(liveVal)
+	runCount := 0
 	diffCount := 0
-	for i := range rParts {
-		rp, lp := rParts[i], lParts[i]
+	checkedField := false
+	for ri < rLen && li < lLen {
+		rAlpha := isASCIIAlpha(recVal[ri])
+		lAlpha := isASCIIAlpha(liveVal[li])
+		if rAlpha != lAlpha {
+			return false
+		}
+		runCount++
+		rStart, lStart := ri, li
+		ri++
+		li++
+		for ri < rLen && isASCIIAlpha(recVal[ri]) == rAlpha {
+			ri++
+		}
+		for li < lLen && isASCIIAlpha(liveVal[li]) == lAlpha {
+			li++
+		}
+		rp, lp := recVal[rStart:ri], liveVal[lStart:li]
 		if rp == lp {
 			continue
 		}
-		if !isASCIIAlpha(rp[0]) || !isASCIIAlpha(lp[0]) {
+		if !rAlpha {
 			return false
+		}
+		if len(rp) < 3 || len(rp) > 9 || len(lp) < 3 || len(lp) > 9 {
+			return false
+		}
+		if !checkedField {
+			checkedField = true
+			if isNonCalendarFieldName(opts.FieldName) {
+				return false
+			}
 		}
 		diffCount++
 		matched := false
@@ -2886,7 +2922,7 @@ func isPlainTextDifferingOnlyInClockWeekdayOrMonth(recVal, liveVal string, opts 
 			return false
 		}
 	}
-	return diffCount > 0
+	return ri == rLen && li == lLen && runCount >= 2 && diffCount > 0
 }
 
 // isTimeFieldName reports whether fieldName explicitly denotes a timestamp or
