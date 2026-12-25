@@ -9172,10 +9172,7 @@ func splitFirstComparisonOp(s string) (left, op, right string, ok bool) {
 }
 
 func isPlainListWord(s string) bool {
-	if len(s) == 0 {
-		return false
-	}
-	if !isASCIIAlpha(s[0]) || !isASCIIAlpha(s[len(s)-1]) {
+	if len(s) == 0 || !isASCIIAlpha(s[0]) || !isASCIIAlpha(s[len(s)-1]) {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -9184,7 +9181,7 @@ func isPlainListWord(s string) bool {
 			return false
 		}
 	}
-	return true
+	return isPlainAlphaWord(s) || isStrictDelimitedAlphaPhrase(s)
 }
 
 func isPlainSignedWord(s string) (hasSign bool, ok bool) {

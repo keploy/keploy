@@ -1408,5 +1408,9 @@ func TestInboundFieldMeasuredCallerAddrAndSortListRules(t *testing.T) {
 
 		vHostPort, _, mHP := MatchFieldValueVerdict("host", "svc:8080", "svc:9090", baseOpts)
 		require.Equal(t, VerdictUnclear, vHostPort, "host:port unchanged: msg=%q", mHP)
+
+		// Leading-hyphen random mixed-case NanoIDs must NOT be refused as signed sort words.
+		vNano, _, mNano := MatchFieldValueVerdict("id", "-CYgkKHdzktXUpdhvYMjs", "BKnMpOstavD-UqtAHBWNz", baseOpts)
+		require.NotEqual(t, VerdictDifferent, vNano, "leading-hyphen nanoid must stay served: msg=%q", mNano)
 	})
 }

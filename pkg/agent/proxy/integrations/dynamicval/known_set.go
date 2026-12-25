@@ -1904,9 +1904,10 @@ func skipInboundJSONValue(dec *json.Decoder) bool {
 				return false
 			}
 			if dd, isD := t.(json.Delim); isD {
-				if dd == '{' || dd == '[' {
+				switch dd {
+				case '{', '[':
 					depth++
-				} else if dd == '}' || dd == ']' {
+				case '}', ']':
 					depth--
 				}
 			}
