@@ -378,12 +378,23 @@ func selectNextUnusedLiveRepeatMock(prevRec *models.Mock, pool []*models.Mock, o
 	}
 	prevProf := buildRecordedRepeatIdentityProfile(prevRec)
 	var firstMaskedShape *models.Mock
+	prevOwned := own == nil || own(prevRec)
+	cs, hasCursor := mockDb.(integrations.MockCursor)
 	for _, m := range pool {
 		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || integrations.InBackground(mockDb, m.Name) {
 			continue
 		}
-		if own != nil && !own(m) {
-			continue
+		if prevOwned {
+			if own != nil && !own(m) {
+				continue
+			}
+		} else {
+			if m.Name == prevRec.Name {
+				continue
+			}
+			if hasCursor && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) > 0 {
+				continue
+			}
 		}
 		if !sameRecordedHTTPRequestShapeForLiveRepeat(prevRec, m) {
 			continue
@@ -1491,7 +1502,7 @@ func mayFitDynamicRoute(livePath string, liveQuery url.Values, m *models.Mock, n
 			return false
 		}
 		maxStaticDiffs := 0
-		if mockMadeWithPIIMasking(m) {
+		if mockMayHaveMaskedURL(m) {
 			maxStaticDiffs = 1
 		}
 		staticDiffs := 0
@@ -2052,7 +2063,7 @@ func evalCandidateDynamicDiffsWithResult(
 	bindings dynamicBindingSnapshot,
 ) (dynamicMatchCandidate, dynJudgeResult) {
 	piiSlots := 0
-	if mockMadeWithPIIMasking(m) {
+	if mockMayHaveMaskedURL(m) {
 		piiSlots = 1
 	}
 	st := dynamicEvalState{ctx: ctx, allowUnclear: true, piiMaskSlotsLeft: piiSlots}
@@ -3989,6 +4000,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		snapBound := s.boundHits
 		snapAnyLiveBound := s.anyLiveBound
 		snapUnclear := s.anyUnclear
+		snapUnclearNonMeasured := s.unclearNonMeasured
 		snapUnclearField := s.unclearField
 		snapUnclearReason := s.unclearReason
 		snapRefusalReason := s.refusalReason
@@ -4038,6 +4050,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		s.boundHits = snapBound
 		s.anyLiveBound = snapAnyLiveBound
 		s.anyUnclear = snapUnclear
+		s.unclearNonMeasured = snapUnclearNonMeasured
 		s.unclearField = snapUnclearField
 		s.unclearReason = snapUnclearReason
 		s.refusalReason = snapRefusalReason

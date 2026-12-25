@@ -29,6 +29,30 @@ func mockMadeWithPIIMasking(m *models.Mock) bool {
 		strings.TrimSpace(m.Spec.Metadata[piiFieldsMetadataKey]) != ""
 }
 
+// mockMayHaveMaskedURL reports whether m was recorded with PII masking that
+// may have altered its URL path or query. When keployPIIFields explicitly lists
+// only non-URL fields (for example header.authorization or body.email), the
+// URL was not masked and must not widen route matching.
+func mockMayHaveMaskedURL(m *models.Mock) bool {
+	if !mockMadeWithPIIMasking(m) {
+		return false
+	}
+	fields := strings.TrimSpace(m.Spec.Metadata[piiFieldsMetadataKey])
+	if fields == "" {
+		return true
+	}
+	for _, part := range strings.Split(fields, ",") {
+		f := strings.ToLower(strings.TrimSpace(part))
+		if f == "" {
+			continue
+		}
+		if strings.HasPrefix(f, "url") || strings.HasPrefix(f, "path") || strings.HasPrefix(f, "query") {
+			return true
+		}
+	}
+	return false
+}
+
 // strictMaskedPathUniqueFits runs ONLY after the strict pass finds zero fits
 // and ONLY considers unused recordings made with PII masking. One path segment
 // OR one query parameter value may differ when everything else (method,
@@ -45,7 +69,7 @@ func strictMaskedPathUniqueFits(ctx context.Context, input *req, live destinatio
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		if m == nil || m.Spec.HTTPReq == nil || !mockMadeWithPIIMasking(m) {
+		if m == nil || m.Spec.HTTPReq == nil || !mockMayHaveMaskedURL(m) {
 			continue
 		}
 		if _, dup := seen[m]; dup {

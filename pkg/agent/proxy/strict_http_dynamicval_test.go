@@ -3863,9 +3863,16 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		mStartupTok.TestModeInfo.LifetimeDerived = true
 		mStartupTok.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
 
+		mStartupTok2 := makeDynHTTPMock("startup-oauth-2", http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
+			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"tok-2"}`, t1Start.Add(-4*time.Second))
+		mStartupTok2.TestModeInfo.Lifetime = models.LifetimeSession
+		mStartupTok2.TestModeInfo.Consume = models.ConsumeCursorSaturate
+		mStartupTok2.TestModeInfo.LifetimeDerived = true
+		mStartupTok2.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		mm.SetExactMatching(true)
-		mm.SetMocksWithWindow([]*models.Mock{mPut, mList, mInv, mBodyURL, mUserNum}, []*models.Mock{mStartupTok}, t1Start, t1End)
+		mm.SetMocksWithWindow([]*models.Mock{mPut, mList, mInv, mBodyURL, mUserNum}, []*models.Mock{mStartupTok, mStartupTok2}, t1Start, t1End)
 		defer mm.Close()
 
 		// 1) YYYY/MM/DD path folder + fresh UUID filename.
@@ -3888,14 +3895,18 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/users/25", "", "", nil)); st == http.StatusOK {
 			t.Fatalf("plain numeric path /v1/users/25 must stay refused, got 200 body=%q", b)
 		}
-		// 6) Reusable startup OAuth token POST with changed client_secret sent twice in one test.
+		// 6) Reusable startup OAuth token POST with changed client_secret: two
+		//    recordings advance 1 -> 2 before repeating 2 cleanly.
 		liveTokReq := makeRawReq(http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
 			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_live_99999999", nil)
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-1"}` {
-			t.Fatalf("startup token POST #1 must serve: status=%d body=%q", st, b)
+			t.Fatalf("startup token POST #1 must serve tok-1: status=%d body=%q", st, b)
 		}
-		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-1"}` {
-			t.Fatalf("startup token POST #2 must repeat cleanly: status=%d body=%q", st, b)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-2"}` {
+			t.Fatalf("startup token POST #2 must advance to unused tok-2: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-2"}` {
+			t.Fatalf("startup token POST #3 must repeat tok-2 cleanly: status=%d body=%q", st, b)
 		}
 
 		// 7) X-Amz-Copy-Source dated folder (/2026/12/24/ -> /2026/12/25/).
