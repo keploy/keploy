@@ -189,7 +189,11 @@ func pruneMixedFixture() []*models.Mock {
 		case 0:
 			mocks = append(mocks, pruneMySQLMock(i, 3))
 		case 1:
-			mocks = append(mocks, pruneHTTPMock(i))
+			m := pruneHTTPMock(i)
+			if i == 1 {
+				m.Start = "app-start-1"
+			}
+			mocks = append(mocks, m)
 		case 2:
 			mocks = append(mocks, pruneMongoMock(i))
 		case 3:
@@ -496,6 +500,47 @@ func TestUpdateMocks_WritesWhatTheReadAllPruneWrote(t *testing.T) {
 			t.Fatalf("the prune left files behind: %v", names)
 		}
 	})
+}
+
+// TestUpdateMocks_PreservesStartRoundTrip verifies that rewriting a mock file
+// through UpdateMocks preserves top-level Start across YAML, JSON, and gob.
+func TestUpdateMocks_PreservesStartRoundTrip(t *testing.T) {
+	for _, format := range []string{"yaml", "json", "gob"} {
+		t.Run(format, func(t *testing.T) {
+			kept := pruneHTTPMock(1)
+			kept.Start = "app-start-1"
+			dropped := pruneHTTPMock(2)
+			dropped.Start = "app-start-drop"
+			dir := t.TempDir()
+			path := writePruneFixture(t, dir, format, []*models.Mock{kept, dropped}, "")
+
+			ys := New(zap.NewNop(), dir, "mocks")
+			consumed := map[string]models.MockState{"mock-0": {Name: "mock-0"}}
+			if err := ys.UpdateMocks(context.Background(), pruneSet, consumed, pruneT0.Add(time.Hour), time.Time{}); err != nil {
+				t.Fatalf("UpdateMocks: %v", err)
+			}
+			if format == "yaml" {
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Contains(raw, []byte("start: app-start-1\n")) {
+					t.Fatalf("pruned YAML missing top-level start key:\n%s", raw)
+				}
+			}
+			set, err := ys.GetTestSetMocks(context.Background(), pruneSet, time.Time{}, time.Time{}, nil, nil)
+			if err != nil {
+				t.Fatalf("GetTestSetMocks after prune: %v", err)
+			}
+			all := append(append([]*models.Mock(nil), set.Filtered...), set.Unfiltered...)
+			if len(all) != 1 {
+				t.Fatalf("read back %d mocks after prune, want 1", len(all))
+			}
+			if all[0].Start != "app-start-1" {
+				t.Fatalf("Start after prune round trip = %q, want %q", all[0].Start, "app-start-1")
+			}
+		})
+	}
 }
 
 // TestPersistMockNoise_WritesWhatTheReadAllPathWrote does the same for the

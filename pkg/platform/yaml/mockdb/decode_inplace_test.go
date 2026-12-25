@@ -584,10 +584,10 @@ func TestDecodeYAMLDocInPlaceFallbacks(t *testing.T) {
 			raw:  "version: api.keploy.io/v1beta1\nkind: PostgresV3\nname: mock-pg3\nspec:\n  postgresV3:\n    type: query\n",
 		},
 		{
-			name: "streaming_http_body",
+			name: "streaming_http_body_nested_map",
 			raw: `version: api.keploy.io/v1beta1
 kind: Http
-name: mock-sse
+name: mock-sse-nested
 spec:
   metadata: {}
   req:
@@ -601,7 +601,8 @@ spec:
       - ts: "2026-10-12T09:15:30Z"
         data:
           event: message
-          data: '{"id":1}'
+          data:
+            nested: 1
 `,
 		},
 		{
@@ -1603,4 +1604,365 @@ func BenchmarkDecodeYAMLDoc_PostgresV2(b *testing.B) {
 		b.Fatal(err)
 	}
 	benchmarkDecodePair(b, raw)
+}
+
+// TestDecodeYAMLDocInPlace_StreamedHTTPBodies verifies that SSE and raw
+// streaming HTTP response bodies decode in place without fallback and match
+// yaml.v3 DecodeMocks identically.
+func TestDecodeYAMLDocInPlace_StreamedHTTPBodies(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "sse-frames-header-before-body",
+			raw: `version: api.keploy.io/v1beta1
+kind: Http
+name: mock-sse-1
+spec:
+  metadata:
+    type: mocks
+  req:
+    method: GET
+    proto_major: 1
+    proto_minor: 1
+    url: http://api.local/events
+    header:
+      Accept: text/event-stream
+    body: ""
+    timestamp: 2026-10-12T10:00:00Z
+  resp:
+    status_code: 200
+    header:
+      Content-Type: text/event-stream
+    body:
+      - ts: 2026-10-12T10:00:00.1Z
+        data:
+          event: update
+          id: "1"
+          data: '{"seq":1}'
+      - ts: 2026-10-12T10:00:00.2Z
+        data:
+          event: update
+          data: line-a
+          data: line-b
+    timestamp: 2026-10-12T10:00:00.3Z
+  reqTimestampMock: 2026-10-12T10:00:00Z
+  resTimestampMock: 2026-10-12T10:00:00.3Z
+`,
+		},
+		{
+			name: "sse-frames-body-before-header",
+			raw: `version: api.keploy.io/v1beta1
+kind: Http
+name: mock-sse-2
+spec:
+  metadata:
+    type: mocks
+  req:
+    method: GET
+    proto_major: 1
+    proto_minor: 1
+    url: http://api.local/events
+    timestamp: 2026-10-12T10:00:00Z
+  resp:
+    status_code: 200
+    body:
+      - ts: 2026-10-12T10:00:00.1Z
+        data:
+          data: hello
+    header:
+      Content-Type: text/event-stream; charset=utf-8
+    timestamp: 2026-10-12T10:00:00.3Z
+  reqTimestampMock: 2026-10-12T10:00:00Z
+  resTimestampMock: 2026-10-12T10:00:00.3Z
+`,
+		},
+		{
+			name: "raw-ndjson-scalar-data",
+			raw: `version: api.keploy.io/v1beta1
+kind: Http
+name: mock-ndjson-1
+spec:
+  metadata:
+    type: mocks
+  req:
+    method: GET
+    proto_major: 1
+    proto_minor: 1
+    url: http://api.local/stream
+    timestamp: 2026-10-12T10:00:00Z
+  resp:
+    status_code: 200
+    header:
+      Content-Type: application/x-ndjson
+    body:
+      - ts: 2026-10-12T10:00:00.1Z
+        data: '{"chunk":1}'
+      - ts: 2026-10-12T10:00:00.2Z
+        data:
+          raw: '{"chunk":2}'
+    timestamp: 2026-10-12T10:00:00.3Z
+  reqTimestampMock: 2026-10-12T10:00:00Z
+  resTimestampMock: 2026-10-12T10:00:00.3Z
+`,
+		},
+		{
+			name: "lowercase-t-chunk-ts-parity",
+			raw: `version: api.keploy.io/v1beta1
+kind: Http
+name: mock-sse-lower-t
+spec:
+  metadata:
+    type: mocks
+  req:
+    method: GET
+    proto_major: 1
+    proto_minor: 1
+    url: http://api.local/events
+    timestamp: 2026-10-12T10:00:00Z
+  resp:
+    status_code: 200
+    header:
+      Content-Type: text/event-stream
+    body:
+      - ts: 2026-10-12t10:00:00Z
+        data:
+          data: lower-t
+    timestamp: 2026-10-12T10:00:00.3Z
+  reqTimestampMock: 2026-10-12T10:00:00Z
+  resTimestampMock: 2026-10-12T10:00:00.3Z
+`,
+		},
+		{
+			name: "zero-time-with-offset-chunk-ts-parity",
+			raw: `version: api.keploy.io/v1beta1
+kind: Http
+name: mock-sse-zero-ts
+spec:
+  metadata:
+    type: mocks
+  req:
+    method: GET
+    proto_major: 1
+    proto_minor: 1
+    url: http://api.local/events
+    timestamp: 2026-10-12T10:00:00Z
+  resp:
+    status_code: 200
+    header:
+      Content-Type: text/event-stream
+    body:
+      - ts: 0001-01-01T00:00:00+00:00
+        data:
+          data: zero-offset
+    timestamp: 2026-10-12T10:00:00.3Z
+  reqTimestampMock: 2026-10-12T10:00:00Z
+  resTimestampMock: 2026-10-12T10:00:00.3Z
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, _, handled, err := decodeYAMLDocInPlace([]byte(tc.raw), zap.NewNop(), false)
+			if err != nil {
+				t.Fatalf("decodeYAMLDocInPlace: %v", err)
+			}
+			if !handled {
+				t.Fatalf("expected streamed HTTP body %s to decode in place without fallback", tc.name)
+			}
+			var doc yaml.NetworkTrafficDoc
+			if err := yamlLib.Unmarshal([]byte(tc.raw), &doc); err != nil {
+				t.Fatalf("yaml.v3 Unmarshal: %v", err)
+			}
+			want, err := decodeMocks([]*yaml.NetworkTrafficDoc{&doc}, zap.NewNop(), false)
+			if err != nil {
+				t.Fatalf("decodeMocks: %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("streamed HTTP mismatch:\ngot:  %#v\nwant: %#v", got[0].Spec.HTTPResp, want[0].Spec.HTTPResp)
+			}
+			if tc.name == "lowercase-t-chunk-ts-parity" && !got[0].Spec.HTTPResp.StreamBody[0].TS.IsZero() {
+				t.Fatalf("expected lowercase-t chunk TS to be zero, got %v", got[0].Spec.HTTPResp.StreamBody[0].TS)
+			}
+			if tc.name == "zero-time-with-offset-chunk-ts-parity" && got[0].Spec.HTTPResp.StreamBody[0].TS != (time.Time{}) {
+				t.Fatalf("expected zero-time chunk TS to equal time.Time{}, got %#v", got[0].Spec.HTTPResp.StreamBody[0].TS)
+			}
+		})
+	}
+
+	t.Run("duplicate-ts-and-data-fallback", func(t *testing.T) {
+		dupTSRaw := `version: api.keploy.io/v1beta1
+kind: Http
+name: mock-sse-dup-ts
+spec:
+  metadata:
+    type: mocks
+  req:
+    method: GET
+    proto_major: 1
+    proto_minor: 1
+    url: http://api.local/events
+    timestamp: 2026-10-12T10:00:00Z
+  resp:
+    status_code: 200
+    header:
+      Content-Type: text/event-stream
+    body:
+      - ts: 2026-10-12T10:00:00.1Z
+        ts: 0001-01-01T00:00:00+00:00
+        data:
+          data: dup-ts
+    timestamp: 2026-10-12T10:00:00.3Z
+  reqTimestampMock: 2026-10-12T10:00:00Z
+  resTimestampMock: 2026-10-12T10:00:00.3Z
+`
+		_, _, _, handled, err := decodeYAMLDocInPlace([]byte(dupTSRaw), zap.NewNop(), false)
+		if err != nil {
+			t.Fatalf("decodeYAMLDocInPlace duplicate ts unexpected err: %v", err)
+		}
+		if handled {
+			t.Fatal("expected duplicate ts key in stream chunk to fall back to yaml.v3")
+		}
+		var doc yaml.NetworkTrafficDoc
+		if err := yamlLib.Unmarshal([]byte(dupTSRaw), &doc); err != nil {
+			t.Fatalf("yaml.v3 Unmarshal duplicate ts: %v", err)
+		}
+		want, err := decodeMocks([]*yaml.NetworkTrafficDoc{&doc}, zap.NewNop(), false)
+		if err != nil {
+			t.Fatalf("decodeMocks duplicate ts: %v", err)
+		}
+		expectedTS, _ := time.Parse(time.RFC3339Nano, "2026-10-12T10:00:00.1Z")
+		if !want[0].Spec.HTTPResp.StreamBody[0].TS.Equal(expectedTS) {
+			t.Fatalf("expected fallback duplicate ts to keep first non-zero ts %v, got %v", expectedTS, want[0].Spec.HTTPResp.StreamBody[0].TS)
+		}
+
+		dupDataRaw := `version: api.keploy.io/v1beta1
+kind: Http
+name: mock-sse-dup-data
+spec:
+  metadata:
+    type: mocks
+  req:
+    method: GET
+    proto_major: 1
+    proto_minor: 1
+    url: http://api.local/events
+    timestamp: 2026-10-12T10:00:00Z
+  resp:
+    status_code: 200
+    header:
+      Content-Type: text/event-stream
+    body:
+      - ts: 2026-10-12T10:00:00.1Z
+        data:
+          data: first
+        data:
+          data: second
+    timestamp: 2026-10-12T10:00:00.3Z
+  reqTimestampMock: 2026-10-12T10:00:00Z
+  resTimestampMock: 2026-10-12T10:00:00.3Z
+`
+		_, _, _, handled, err = decodeYAMLDocInPlace([]byte(dupDataRaw), zap.NewNop(), false)
+		if err != nil {
+			t.Fatalf("decodeYAMLDocInPlace duplicate data unexpected err: %v", err)
+		}
+		if handled {
+			t.Fatal("expected duplicate data key in stream chunk to fall back to yaml.v3")
+		}
+	})
+}
+
+// TestDecodeYAMLDocInPlace_MySQLPlainDates verifies that MySQL TextResultSet
+// rows containing YAML plain dates and space-separated datetimes decode in
+// place without late fallback and match yaml.v3 DecodeMocks identically.
+func TestDecodeYAMLDocInPlace_MySQLPlainDates(t *testing.T) {
+	raw := `version: api.keploy.io/v1beta1
+kind: MySQL
+name: mock-mysql-dates
+spec:
+  metadata:
+    type: mocks
+    operation: COM_QUERY
+  requests:
+    - header:
+        header:
+          payload_length: 20
+          sequence_id: 0
+        packet_type: COM_QUERY
+      message:
+        command: 3
+        query: SELECT d FROM events
+  responses:
+    - header:
+        header:
+          payload_length: 1
+          sequence_id: 1
+        packet_type: TextResultSet
+      message:
+        columnCount: 10
+        rows:
+          - header:
+              payload_length: 120
+              sequence_id: 2
+            values:
+              - type: 10
+                name: d1
+                value: 2026-10-12
+              - type: 10
+                name: d2
+                value: 2026-1-2
+              - type: 12
+                name: d3
+                value: 2026-10-12 10:20:30
+              - type: 12
+                name: d4
+                value: 2026-10-12 10:20:30.123456
+              - type: 12
+                name: d5
+                value: 2026-10-12t10:20:30Z
+              - type: 253
+                name: d6
+                value: 2026-02-30
+              - type: 253
+                name: d7
+                value: 2026-not-a-date
+              - type: 10
+                name: d8
+                value: 0000-01-01
+              - type: 10
+                name: d9
+                value: 2024-02-29
+              - type: 253
+                name: d10
+                value: 2023-02-29
+  reqtimestampmock: 2026-10-12T10:00:00Z
+  restimestampmock: 2026-10-12T10:00:01Z
+`
+	got, _, _, handled, err := decodeYAMLDocInPlace([]byte(raw), zap.NewNop(), false)
+	if err != nil {
+		t.Fatalf("decodeYAMLDocInPlace: %v", err)
+	}
+	if !handled {
+		t.Fatal("expected MySQL mock with plain dates to decode in place without fallback")
+	}
+	rs, ok := got[0].Spec.MySQLResponses[0].Message.(*mysql.TextResultSet)
+	if !ok || rs == nil || len(rs.Rows) != 1 || len(rs.Rows[0].Values) != 10 {
+		t.Fatalf("unexpected decoded MySQL TextResultSet: %#v", got[0].Spec.MySQLResponses[0].Message)
+	}
+	if _, ok := rs.Rows[0].Values[0].Value.(time.Time); !ok {
+		t.Fatalf("expected plain date d1 to decode as time.Time, got %T", rs.Rows[0].Values[0].Value)
+	}
+	var doc yaml.NetworkTrafficDoc
+	if err := yamlLib.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("yaml.v3 Unmarshal: %v", err)
+	}
+	want, err := decodeMocks([]*yaml.NetworkTrafficDoc{&doc}, zap.NewNop(), false)
+	if err != nil {
+		t.Fatalf("decodeMocks: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("MySQL plain-date mismatch:\ngot:  %#v\nwant: %#v", got, want)
+	}
 }

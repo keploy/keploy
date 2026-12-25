@@ -694,11 +694,12 @@ func (s *agentSession) reapply(ctx context.Context, logger *zap.Logger) error {
 				continue
 			}
 			if step.kind == stepStoreMocks && errors.Is(err, models.ErrPayloadFileReplaced) {
-				// The stored mocks are of a set that has run: its mock
-				// file was rewritten once it ended, and the set being set
-				// up stores its own.
-				logger.Debug("keploy's restarted agent: not storing the mocks of a test set that has run; the next set stores its own", zap.Error(err))
-				continue
+				// The mock file was rewritten or removed after its mocks were
+				// indexed, so the restarted agent cannot be sent the set's
+				// mocks again; surface the failure instead of continuing
+				// without mocks.
+				logger.Error("keploy's restarted agent: cannot send the mocks again because the mock file was replaced or removed", zap.Error(err))
+				return fmt.Errorf("failed to set keploy's restarted agent up again (%s): %w", step.kind, err)
 			}
 			return fmt.Errorf("failed to set keploy's restarted agent up again (%s): %w", step.kind, err)
 		}

@@ -214,6 +214,13 @@ func (h *HTTPResp) UnmarshalYAML(node *yamlLib.Node) error {
 	return nil
 }
 
+// ApplyStreamBody sets h.StreamBody to chunks and reconstructs h.Body using
+// the same SSE/raw rules as HTTPResp.UnmarshalYAML.
+func (h *HTTPResp) ApplyStreamBody(chunks []HTTPStreamChunk) {
+	h.StreamBody = chunks
+	h.Body = streamChunksToLegacyBody(chunks, detectStreamBodyKind(h.Header))
+}
+
 // ── Stream body kind detection ─────────────────────────────────────────────────
 
 // streamBodyKind identifies what format a streaming response body uses.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,8 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -94,10 +97,11 @@ func TestSessionKeepsNothingItWillNotUse(t *testing.T) {
 	}
 }
 
-// A restarted agent is not sent the mocks of a test set that has run, whose
-// mock file was rewritten once it ended (models.ErrPayloadFileReplaced): the
-// set being set up stores its own. The rest of the setup is made again.
-func TestSessionReapplyGoesOnPastStoredMocksOfASetThatHasRun(t *testing.T) {
+// If a restarted agent cannot be sent the mocks again because the mock file
+// was replaced or removed (models.ErrPayloadFileReplaced), reapply surfaces an
+// error at Error level and fails the setup instead of releasing the app onto
+// an agent without mocks.
+func TestSessionReapplyFailsWhenStoredMocksCannotBeReadBack(t *testing.T) {
 	s := newSession(t, true)
 	var mu sync.Mutex
 	var got []string
@@ -107,11 +111,21 @@ func TestSessionReapplyGoesOnPastStoredMocksOfASetThatHasRun(t *testing.T) {
 	})
 	s.record(stepMockParams, noteStep(&got, &mu, "params"))
 	s.record(stepAgentReady, noteStep(&got, &mu, "ready"))
-	if err := s.reapply(context.Background(), zap.NewNop()); err != nil {
-		t.Fatalf("reapply: %v", err)
+
+	core, logs := observer.New(zapcore.WarnLevel)
+	err := s.reapply(context.Background(), zap.New(core))
+	if err == nil {
+		t.Fatal("reapply succeeded when stored mocks could not be read back; want an error")
 	}
-	if want := "outgoing params ready"; strings.Join(got, " ") != want {
-		t.Fatalf("set up again with %v, want %s", got, want)
+	if !errors.Is(err, models.ErrPayloadFileReplaced) {
+		t.Fatalf("reapply error = %v, want models.ErrPayloadFileReplaced", err)
+	}
+	if want := "outgoing"; strings.Join(got, " ") != want {
+		t.Fatalf("reapply ran %v after store-mocks failure, want only %q", got, want)
+	}
+	errLogs := logs.FilterLevelExact(zapcore.ErrorLevel).All()
+	if len(errLogs) == 0 {
+		t.Fatalf("expected an Error-level log when restarted agent cannot resend mocks, got %v", logs.All())
 	}
 
 	// Any other failure to store the mocks still fails the setup.
