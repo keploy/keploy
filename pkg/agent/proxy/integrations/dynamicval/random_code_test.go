@@ -82,6 +82,12 @@ func TestMatchRandomCodeColumnVerdict_PositiveForms(t *testing.T) {
 	// 20 recordings with 18 distinct (90.0% >= 90%, 2 repeats): allowed.
 	rec20At90Pct := makeDeterministicCodes("0123456789", 6, 18, 710)
 	rec20At90Pct = append(rec20At90Pct, rec20At90Pct[0], rec20At90Pct[1])
+	// 29 recordings with 27 distinct (93.1% >= 90%, 2 repeats): allowed.
+	rec29At93Pct := makeDeterministicCodes("0123456789", 6, 27, 712)
+	rec29At93Pct = append(rec29At93Pct, rec29At93Pct[0], rec29At93Pct[1])
+	// 20 recordings with repeat at index 0 and 1 (19 distinct, 95%): allowed.
+	rec20RepeatAt01 := makeDeterministicCodes("0123456789", 6, 19, 713)
+	rec20RepeatAt01 = append([]string{rec20RepeatAt01[0]}, rec20RepeatAt01...)
 	// 40 recordings with 36 distinct (90.0% >= 90%, 4 repeats): allowed.
 	rec40At90Pct := makeDeterministicCodes("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 6, 36, 715)
 	for i := 0; i < 4; i++ {
@@ -210,6 +216,18 @@ func TestMatchRandomCodeColumnVerdict_PositiveForms(t *testing.T) {
 			live:      "000001",
 		},
 		{
+			name:      "29_recordings_27_distinct_93pct_allowed_order_no",
+			fieldName: "order_no",
+			rec:       rec29At93Pct,
+			live:      "000004",
+		},
+		{
+			name:      "20_recordings_repeat_at_index_0_1_allowed_order_no",
+			fieldName: "order_no",
+			rec:       rec20RepeatAt01,
+			live:      "000005",
+		},
+		{
 			name: "40_recordings_36_distinct_90pct_allowed_letters_only",
 			rec:  rec40At90Pct,
 			live: "ZZZZZZ",
@@ -308,6 +326,30 @@ func TestMatchRandomCodeColumnVerdict_PositiveForms(t *testing.T) {
 		{
 			name:      "digits_both_sides_array_indexed_order_no",
 			fieldName: "order_no[0]",
+			rec:       []string{"482913", "105577", "739104"},
+			live:      "604281",
+		},
+		{
+			name:      "digits_both_sides_empty_array_suffix_serial",
+			fieldName: "serial[]",
+			rec:       []string{"482913", "105577", "739104"},
+			live:      "604281",
+		},
+		{
+			name:      "digits_both_sides_bracketed_form_and_index_order_no",
+			fieldName: "order[order_no][0]",
+			rec:       []string{"482913", "105577", "739104"},
+			live:      "604281",
+		},
+		{
+			name:      "digits_both_sides_sqlserver_bracket_order_no",
+			fieldName: "[order_no]",
+			rec:       []string{"482913", "105577", "739104"},
+			live:      "604281",
+		},
+		{
+			name:      "digits_both_sides_sqlserver_bracket_id",
+			fieldName: "[id]",
 			rec:       []string{"482913", "105577", "739104"},
 			live:      "604281",
 		},
@@ -417,7 +459,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 			live:    "VOID",
 		},
 
-		// Mandatory counter-rows for repeats and < 100 / > 1% thresholds.
+		// Mandatory counter-rows for repeats and < 20 / < 90% distinct thresholds.
 		{
 			name:    "counter_status_repeated_value",
 			isWrite: true,
@@ -756,6 +798,13 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 			rec:     []string{"a1b2c3d4", "e5f60718", "9a0b1c2d"},
 			live:    "3e4f5a6b",
 			opts:    Options{FieldName: "payload[sha256]"},
+		},
+		{
+			name:    "bracketed_empty_array_denied_digest_payload_sha256_refused",
+			isWrite: true,
+			rec:     []string{"a1b2c3d4", "e5f60718", "9a0b1c2d"},
+			live:    "3e4f5a6b",
+			opts:    Options{FieldName: "payload[sha256][]"},
 		},
 
 		// Writes-only enforcement.
@@ -1254,7 +1303,7 @@ func TestRandomCodeColumn_2000WritesFastZeroAllocAndConcurrent(t *testing.T) {
 		}
 
 		// Numeric order_no column (including bracketed form field): MatchLive
-		// allocates 0 times per call.
+		// and direct field-name parser both allocate 0 times per call.
 		numOpts := Options{FieldName: "order[order_no]"}
 		numCol := PrepareRandomCodeColumn([]string{"482913", "105577", "739104"}, numOpts)
 		allocsNum := testing.AllocsPerRun(100, func() {
@@ -1265,6 +1314,14 @@ func TestRandomCodeColumn_2000WritesFastZeroAllocAndConcurrent(t *testing.T) {
 		})
 		if allocsNum != 0 {
 			t.Fatalf("MatchLive (numeric order[order_no]) allocated %.1f times per call, want 0", allocsNum)
+		}
+		allocsField := testing.AllocsPerRun(100, func() {
+			if !isAllowedNumericRandomCodeFieldName("order[order_no][]") {
+				t.Fatalf("expected order[order_no][] to be allowed")
+			}
+		})
+		if allocsField != 0 {
+			t.Fatalf("isAllowedNumericRandomCodeFieldName allocated %.1f times per call, want 0", allocsField)
 		}
 	}
 

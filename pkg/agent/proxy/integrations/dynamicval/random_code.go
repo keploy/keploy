@@ -246,19 +246,19 @@ func extractNumericCodeLeaf(s string) (string, bool) {
 		return strings.TrimSpace(unq), true
 	}
 
-	// Handle trailing bracket segments: strip numeric array indices such as
-	// order_no[0], or unwrap bracketed form keys such as order[order_no] /
-	// items[0][order_no].
+	// Handle trailing bracket segments: strip numeric or empty array indices
+	// such as order_no[0] / order_no[], or unwrap bracketed form keys such as
+	// order[order_no] / items[0][order_no].
 	for len(leaf) > 0 && leaf[len(leaf)-1] == ']' {
 		openIdx := strings.LastIndexByte(leaf, '[')
 		if openIdx <= 0 {
 			return "", false
 		}
 		inner := strings.TrimSpace(leaf[openIdx+1 : len(leaf)-1])
-		if inner == "" || strings.ContainsAny(inner, "./:[]") {
+		if strings.ContainsAny(inner, "./:[]") {
 			return "", false
 		}
-		if isASCIIAllDigits(inner) {
+		if inner == "" || isASCIIAllDigits(inner) {
 			leaf = strings.TrimSpace(leaf[:openIdx])
 			continue
 		}

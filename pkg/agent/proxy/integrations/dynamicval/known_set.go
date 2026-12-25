@@ -126,10 +126,14 @@ type KnownSet struct {
 	inboundPairs      map[[32]byte]struct{}
 	inboundFieldPairs map[[32]byte]struct{}
 	inboundFields     map[[32]byte]struct{}
-	inboundByRec      map[[32]byte][][32]byte
-	inboundByLive     map[[32]byte][][32]byte
-	recordedAt        time.Time
-	mergeSeq          int64
+	inboundByRec        map[[32]byte][][32]byte
+	inboundByLive       map[[32]byte][][32]byte
+	phraseWordFlags     map[uint64]uint8
+	phraseWordFirstReq  map[uint64]int64
+	phraseWordFirstResp map[uint64]int64
+	recordedPhrases     map[uint64]struct{}
+	recordedAt          time.Time
+	mergeSeq            int64
 
 	// Immutable post-Freeze tables: sorted []uint64 (8 bytes/entry, noscan).
 	frozen                  atomic.Bool
@@ -137,6 +141,8 @@ type KnownSet struct {
 	recordHashes            []uint64
 	sharedHashes            []uint64
 	answerDateHashes        []uint64
+	outsidePhraseWordHashes []uint64
+	recordedPhraseHashes    []uint64
 	tokenKeys               []uint64
 	tokenVals               []uint64
 	respStartKeys           []uint64
@@ -218,6 +224,10 @@ func (s *KnownSet) Reset() {
 	clear(s.inboundFields)
 	clear(s.inboundByRec)
 	clear(s.inboundByLive)
+	clear(s.phraseWordFlags)
+	clear(s.phraseWordFirstReq)
+	clear(s.phraseWordFirstResp)
+	clear(s.recordedPhrases)
 	s.recordedAt = time.Time{}
 	s.mergeSeq = 0
 	s.mu.Unlock()
@@ -434,6 +444,7 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 			}
 		}
 	}
+	s.mergePhraseWordsLocked(reqSet, respSet, reqOrder, respOrder)
 }
 
 func (s *KnownSet) isHashOutsideMutableLocked(h uint64) bool {
@@ -624,6 +635,7 @@ func (s *KnownSet) Freeze() {
 	s.frozenInboundFields = frozenFields
 	s.frozenInboundByRec = frozenByRec
 	s.frozenInboundByLive = frozenByLive
+	s.freezePhraseWordsLocked()
 	s.frozen.Store(true)
 }
 
@@ -681,6 +693,7 @@ func (s *KnownSet) Add(v string) {
 // AddInbound marks v as originating from the open test's inbound request.
 func (s *KnownSet) AddInbound(v string) {
 	s.addBit(v, originBitOutside|originBitInbound)
+	s.addPhraseAndWords(v, true, false, false)
 }
 
 func compareInboundPairEdge(a, b inboundPairEdge) int {
@@ -1513,6 +1526,7 @@ func (s *KnownSet) addRecordedBit(v string, bit uint8) {
 // dates/months/weeks are never indexed.
 func (s *KnownSet) AddAnswer(v string) {
 	s.addRecordedBit(v, originBitOutside|originBitRecorded)
+	s.addPhraseAndWords(v, false, true, false)
 }
 
 // AddRequest marks v as appearing in a recorded outgoing request. Sets
@@ -1522,6 +1536,7 @@ func (s *KnownSet) AddAnswer(v string) {
 // near-clock compact dates/months/weeks are never indexed.
 func (s *KnownSet) AddRequest(v string) {
 	s.addRecordedBit(v, originBitRecorded)
+	s.addPhraseAndWords(v, false, false, true)
 }
 
 // AddOutgoingRequest is an alias of AddRequest marking v as appearing in a
@@ -1541,6 +1556,9 @@ func (s *KnownSet) AddAnswerScalar(v string) {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
+	if len(trimmed) > 0 && len(trimmed) <= MaxGeneratedPhraseLen {
+		s.addPhraseAndWords(trimmed, false, true, false)
+	}
 	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen {
 		return
 	}
@@ -1554,6 +1572,9 @@ func (s *KnownSet) AddRequestScalar(v string) {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
+	if len(trimmed) > 0 && len(trimmed) <= MaxGeneratedPhraseLen {
+		s.addPhraseAndWords(trimmed, false, false, true)
+	}
 	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen {
 		return
 	}
@@ -1680,6 +1701,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 		}
 	}
 	s.mu.Unlock()
+	s.mergeOutsidePhraseWordsFrom(other)
 }
 
 // AddTokenAnswer records that token appeared in a credential/token field of a
@@ -1836,6 +1858,7 @@ func (s *KnownSet) AddInboundTokensFromText(text string) {
 	extractInboundFieldValuesFromText(text, func(fieldName, val string) {
 		s.AddInboundFieldValue(fieldName, val)
 	})
+	s.addPhraseLeavesFromText(text, true, false, false)
 }
 
 const (
@@ -2099,6 +2122,7 @@ func (s *KnownSet) AddAnswerTokensFromText(text string) {
 	}, func(dateTok string) {
 		s.addAnswerDate(dateTok)
 	})
+	s.addPhraseLeavesFromText(text, false, true, false)
 }
 
 // AddRequestTokensFromText extracts tokens from recorded outgoing request text
@@ -2112,6 +2136,7 @@ func (s *KnownSet) AddRequestTokensFromText(text string) {
 	}, func(dateTok string) {
 		s.addRequestDate(dateTok)
 	})
+	s.addPhraseLeavesFromText(text, false, false, true)
 }
 
 // AddOutgoingRequestTokensFromText is an alias of AddRequestTokensFromText.
