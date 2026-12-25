@@ -2,11 +2,14 @@ package replayer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -155,9 +158,20 @@ func extractSQLSignedLiteralDiffs(recTpl, liveTpl string) (diffs []signedLiteral
 	return diffs, true
 }
 
-// sqlCouldDifferInReorderedWriteCols is a fast zero-parse pre-filter reporting
-// whether two non-identical SQL statements could be the same UPDATE or
-// explicit-column INSERT/REPLACE with reordered SET assignments or column list.
+// hasWhereAnd reports whether sql contains both WHERE and AND keywords
+// (case-insensitive fast pre-filter for top-level WHERE AND reordering).
+func hasWhereAnd(sql string) bool {
+	low := strings.ToLower(sql)
+	wi := strings.Index(low, "where")
+	if wi < 0 {
+		return false
+	}
+	return strings.Contains(low[wi+5:], "and")
+}
+
+// sqlCouldDifferInReorderedWriteCols is a fast, zero-parse pre-filter for
+// UPDATE SET / explicit-column INSERT & REPLACE reordering AND top-level
+// WHERE AND condition reordering across SELECT, UPDATE, DELETE, and CTE/UNION.
 func sqlCouldDifferInReorderedWriteCols(recSQL, liveSQL string) bool {
 	if recSQL == "" || liveSQL == "" || recSQL == liveSQL {
 		return false
@@ -168,8 +182,23 @@ func sqlCouldDifferInReorderedWriteCols(recSQL, liveSQL string) bool {
 		return false
 	}
 	switch rv {
+	case "UPDATE", "SELECT", "DELETE", "INSERT", "REPLACE", "WITH":
+	default:
+		return false
+	}
+	recTbl := stripSQLTableName(firstSQLTableToken(recSQL))
+	liveTbl := stripSQLTableName(firstSQLTableToken(liveSQL))
+	if recTbl == "" || !strings.EqualFold(recTbl, liveTbl) {
+		return false
+	}
+	switch rv {
 	case "UPDATE":
-		if strings.IndexByte(recSQL, ',') < 0 || strings.IndexByte(liveSQL, ',') < 0 {
+		hasComma := strings.IndexByte(recSQL, ',') >= 0 && strings.IndexByte(liveSQL, ',') >= 0
+		if !hasComma && (!hasWhereAnd(recSQL) || !hasWhereAnd(liveSQL)) {
+			return false
+		}
+	case "SELECT", "DELETE", "WITH":
+		if !hasWhereAnd(recSQL) || !hasWhereAnd(liveSQL) {
 			return false
 		}
 	case "INSERT", "REPLACE":
@@ -179,12 +208,8 @@ func sqlCouldDifferInReorderedWriteCols(recSQL, liveSQL string) bool {
 		if strings.IndexByte(recSQL, '(') < 0 || strings.IndexByte(liveSQL, '(') < 0 {
 			return false
 		}
-	default:
-		return false
 	}
-	recTbl := stripSQLTableName(firstSQLTableToken(recSQL))
-	liveTbl := stripSQLTableName(firstSQLTableToken(liveSQL))
-	return recTbl != "" && strings.EqualFold(recTbl, liveTbl)
+	return true
 }
 
 type canonicalWriteSQL struct {
@@ -216,6 +241,8 @@ func sortUpdateExprsSafe(exprs sqlparser.UpdateExprs) bool {
 	}
 	seenKeys := make(map[string]struct{}, len(exprs))
 	lhsCols := make(map[string]struct{}, len(exprs))
+	lhsQual := make(map[string]bool, len(exprs))
+	dupBareCols := make(map[string]struct{})
 	for _, e := range exprs {
 		if e == nil || e.Name == nil {
 			return false
@@ -224,18 +251,28 @@ func sortUpdateExprsSafe(exprs sqlparser.UpdateExprs) bool {
 		if _, dup := seenKeys[k]; dup {
 			return false
 		}
-		low := e.Name.Name.Lowered()
-		if _, dup := lhsCols[low]; dup {
-			return false
-		}
 		seenKeys[k] = struct{}{}
+		low := e.Name.Name.Lowered()
+		isQual := !e.Name.Qualifier.IsEmpty()
+		if prevQual, seen := lhsQual[low]; seen {
+			// Refuse SET t.a = 1, a = 2 (unqualified duplicate refers to the
+			// same table column). Two-table JOIN SET o.updated_at=?, i.updated_at=?
+			// is allowed only when both are table-qualified AND no RHS reads that name.
+			if !prevQual || !isQual {
+				return false
+			}
+			dupBareCols[low] = struct{}{}
+		} else {
+			lhsQual[low] = isQual
+		}
 		lhsCols[low] = struct{}{}
 	}
 	// MySQL evaluates UPDATE SET clauses left-to-right; refuse reordering when
 	// any RHS expression references a DIFFERENT column assigned by the same SET
-	// list (e.g. SET a = b, b = 1). VALUES(col) reads the inserted row (not the
-	// updated column) and self-updates (likes = likes + ?) depend only on
-	// themselves since each column appears once.
+	// list (e.g. SET a = b, b = 1) or ANY bare column name assigned to multiple
+	// joined tables (e.g. SET t1.a = t2.a, t2.a = 1). VALUES(col) reads the
+	// inserted row (not the updated column) and single-table self-updates
+	// (likes = likes + ?) depend only on themselves.
 	for _, e := range exprs {
 		ownCol := e.Name.Name.Lowered()
 		dep := false
@@ -245,6 +282,10 @@ func sortUpdateExprsSafe(exprs sqlparser.UpdateExprs) bool {
 			}
 			if col, ok := node.(*sqlparser.ColName); ok && col != nil {
 				colLow := col.Name.Lowered()
+				if _, isDupBare := dupBareCols[colLow]; isDupBare {
+					dep = true
+					return false, nil
+				}
 				if colLow != ownCol {
 					if _, hit := lhsCols[colLow]; hit {
 						dep = true
@@ -264,12 +305,168 @@ func sortUpdateExprsSafe(exprs sqlparser.UpdateExprs) bool {
 	return true
 }
 
-// canonicalizeReorderedWriteSQL parses an UPDATE or explicit-column
-// INSERT/REPLACE statement, sorts its SET assignments or (column, value) pairs
-// by normalized column name (rejecting duplicates or cross-column left-to-right
-// SET dependencies), preserves executable/optimizer hint comments, and returns
-// both the canonical template and exact placeholder/literal index permutations.
+func flattenAndExprs(e sqlparser.Expr) []sqlparser.Expr {
+	if e == nil {
+		return nil
+	}
+	if ae, ok := e.(*sqlparser.AndExpr); ok {
+		return append(flattenAndExprs(ae.Left), flattenAndExprs(ae.Right)...)
+	}
+	return []sqlparser.Expr{e}
+}
+
+func stripKPArgIndex(s string) string {
+	const prefix = ":__kp_arg_"
+	if !strings.Contains(s, prefix) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], prefix) {
+			b.WriteString(":?")
+			i += len(prefix)
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+// sortWhereAndExprsSafe stably sorts top-level AND conjuncts of a WHERE clause
+// by placeholder/literal-masked canonical SQL shape, breaking ties by the full
+// placeholder-unnumbered SQL text so conditions with identical masked shapes
+// (e.g. JSON_EXTRACT(attributes,'$.color') = ? AND JSON_EXTRACT(attributes,'$.size') = ?
+// or repeated name LIKE ? predicates) sort deterministically while OR and
+// ORDER BY remain untouched.
+func sortWhereAndExprsSafe(where *sqlparser.Where) bool {
+	if where == nil || where.Expr == nil {
+		return false
+	}
+	conjuncts := flattenAndExprs(where.Expr)
+	if len(conjuncts) < 2 {
+		return false
+	}
+	type keyedConj struct {
+		masked string
+		raw    string
+		expr   sqlparser.Expr
+	}
+	items := make([]keyedConj, len(conjuncts))
+	for i, c := range conjuncts {
+		raw := stripKPArgIndex(sqlparser.String(c))
+		masked := maskSQLLiterals(raw)
+		if masked == "" {
+			return false
+		}
+		items[i] = keyedConj{masked: masked, raw: raw, expr: c}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].masked != items[j].masked {
+			return items[i].masked < items[j].masked
+		}
+		return items[i].raw < items[j].raw
+	})
+	tree := items[0].expr
+	for _, it := range items[1:] {
+		tree = &sqlparser.AndExpr{Left: tree, Right: it.expr}
+	}
+	where.Expr = tree
+	return true
+}
+
+// sortAllWhereAndExprsSafe canonicalizes every WHERE clause inside node
+// bottom-up (so nested subquery WHERE clauses are sorted before any enclosing
+// WHERE builds its sort keys).
+func sortAllWhereAndExprsSafe(node sqlparser.SQLNode) bool {
+	var wheres []*sqlparser.Where
+	_ = sqlparser.Walk(func(n sqlparser.SQLNode) (bool, error) {
+		if w, ok := n.(*sqlparser.Where); ok && w != nil && w.Type == sqlparser.WhereClause {
+			wheres = append(wheres, w)
+		}
+		return true, nil
+	}, node)
+	sortedAny := false
+	for i := len(wheres) - 1; i >= 0; i-- {
+		if sortWhereAndExprsSafe(wheres[i]) {
+			sortedAny = true
+		}
+	}
+	return sortedAny
+}
+
+type canonSQLCacheEntry struct {
+	res canonicalWriteSQL
+	ok  bool
+}
+
+const (
+	maxCanonWriteSQLCacheEntries   = 4096
+	maxCanonWriteSQLCacheBytes     = 4 << 20
+	maxCanonWriteSQLCacheSingleSQL = 16 << 10
+)
+
+var (
+	canonWriteSQLCacheMu    sync.RWMutex
+	canonWriteSQLCache      = make(map[string]canonSQLCacheEntry, 256)
+	canonWriteSQLCacheBytes int
+)
+
+func canonSQLCacheEntryBytes(sql string, res canonicalWriteSQL) int {
+	n := len(sql) + len(res.canonSQL) + len(res.canonTemplate) + len(res.canonComments) + 256
+	for _, s := range res.literals {
+		n += len(s)
+	}
+	for _, s := range res.litCols {
+		n += len(s)
+	}
+	for _, s := range res.paramCols {
+		n += len(s)
+	}
+	return n
+}
+
+// canonicalizeReorderedWriteSQL parses an UPDATE, SELECT, DELETE, UNION, or
+// explicit-column INSERT/REPLACE statement, sorts its SET assignments,
+// (column, value) pairs, or WHERE AND conjuncts, preserves executable/optimizer
+// hint comments, and returns both the canonical template and exact
+// placeholder/literal index permutations. Results are cached in a small bounded
+// read-only cache (capped by both entry count and total bytes) so repeated
+// calls with the same SQL do not re-parse.
 func canonicalizeReorderedWriteSQL(sql string) (res canonicalWriteSQL, ok bool) {
+	if sql == "" {
+		return canonicalWriteSQL{}, false
+	}
+	canonWriteSQLCacheMu.RLock()
+	entry, hit := canonWriteSQLCache[sql]
+	canonWriteSQLCacheMu.RUnlock()
+	if hit {
+		return entry.res, entry.ok
+	}
+	res, ok = computeCanonicalReorderedWriteSQL(sql)
+	if len(sql) <= maxCanonWriteSQLCacheSingleSQL {
+		entryBytes := canonSQLCacheEntryBytes(sql, res)
+		if entryBytes <= maxCanonWriteSQLCacheSingleSQL*4 {
+			canonWriteSQLCacheMu.Lock()
+			if _, exists := canonWriteSQLCache[sql]; !exists {
+				if len(canonWriteSQLCache) >= maxCanonWriteSQLCacheEntries || canonWriteSQLCacheBytes+entryBytes > maxCanonWriteSQLCacheBytes {
+					canonWriteSQLCache = make(map[string]canonSQLCacheEntry, 256)
+					canonWriteSQLCacheBytes = 0
+				}
+				canonWriteSQLCache[sql] = canonSQLCacheEntry{res: res, ok: ok}
+				canonWriteSQLCacheBytes += entryBytes
+			}
+			canonWriteSQLCacheMu.Unlock()
+		}
+	}
+	return res, ok
+}
+
+func computeCanonicalReorderedWriteSQL(sql string) (res canonicalWriteSQL, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			res, ok = canonicalWriteSQL{}, false
@@ -291,15 +488,33 @@ func canonicalizeReorderedWriteSQL(sql string) (res canonicalWriteSQL, ok bool) 
 		c.SetComments(nil)
 	}
 
-	// Tag original '?' placeholder positions and original inline literal
-	// positions BEFORE reordering so we can recover exact parameter/noise maps.
+	// Tag original '?' placeholder positions using Vitess's 1-based SQL-text
+	// positional bind name ("v1".."vN") rather than AST walk order (Vitess
+	// visits Select.From before Select.SelectExprs, which otherwise swaps wire
+	// parameter indices when '?' appears in both SelectExprs and From).
+	// Also tag original inline literal positions in AST walk order (matching
+	// computeQueryShape's body.query.literals.N numbering).
 	origArgCount := 0
+	badArg := false
+	seenArgIdx := make(map[int]struct{})
 	origLitIndex := make(map[sqlparser.SQLNode]int)
 	origLitCount := 0
 	tagged := sqlparser.Rewrite(stmt, func(cursor *sqlparser.Cursor) bool {
 		switch n := cursor.Node().(type) {
 		case *sqlparser.Argument:
-			cursor.Replace(sqlparser.NewArgument("__kp_arg_" + strconv.Itoa(origArgCount)))
+			rest, isPos := strings.CutPrefix(n.Name, "v")
+			idx, err := strconv.Atoi(rest)
+			if !isPos || err != nil || idx < 1 {
+				badArg = true
+				return false
+			}
+			zeroIdx := idx - 1
+			if _, dup := seenArgIdx[zeroIdx]; dup {
+				badArg = true
+				return false
+			}
+			seenArgIdx[zeroIdx] = struct{}{}
+			cursor.Replace(sqlparser.NewArgument("__kp_arg_" + strconv.Itoa(zeroIdx)))
 			origArgCount++
 			return false
 		case *sqlparser.UnaryExpr:
@@ -318,14 +533,36 @@ func canonicalizeReorderedWriteSQL(sql string) (res canonicalWriteSQL, ok bool) 
 		}
 		return true
 	}, nil)
+	if badArg {
+		return canonicalWriteSQL{}, false
+	}
+	for i := 0; i < origArgCount; i++ {
+		if _, exists := seenArgIdx[i]; !exists {
+			return canonicalWriteSQL{}, false
+		}
+	}
 	stmt, ok = tagged.(sqlparser.Statement)
 	if !ok {
 		return canonicalWriteSQL{}, false
 	}
 
 	switch s := stmt.(type) {
+	case *sqlparser.Select:
+		if !sortAllWhereAndExprsSafe(s) {
+			return canonicalWriteSQL{}, false
+		}
+	case *sqlparser.Union:
+		if !sortAllWhereAndExprsSafe(s) {
+			return canonicalWriteSQL{}, false
+		}
+	case *sqlparser.Delete:
+		if !sortAllWhereAndExprsSafe(s) {
+			return canonicalWriteSQL{}, false
+		}
 	case *sqlparser.Update:
-		if !sortUpdateExprsSafe(s.Exprs) {
+		sortedSet := len(s.Exprs) >= 2 && sortUpdateExprsSafe(s.Exprs)
+		sortedWhere := sortAllWhereAndExprsSafe(s)
+		if !sortedSet && !sortedWhere {
 			return canonicalWriteSQL{}, false
 		}
 	case *sqlparser.Insert:
@@ -394,6 +631,9 @@ func canonicalizeReorderedWriteSQL(sql string) (res canonicalWriteSQL, ok bool) 
 		}
 		return true
 	}, nil)
+	if len(paramPerm) != origArgCount {
+		return canonicalWriteSQL{}, false
+	}
 	canonSQL := sqlparser.String(canonArgStmt)
 	if strings.Contains(canonSQL, "AST node missing") {
 		return canonicalWriteSQL{}, false
@@ -537,15 +777,25 @@ func sameMySQLParamExact(rp, lp mysql.Parameter, checkTypes bool) bool {
 	return false
 }
 
-func isMySQLBodyPathNoisy(m *models.Mock, gate *strictGate, path string) bool {
+func isMySQLBodyPathNoisy(m *models.Mock, gate *strictGate, path, recVal, liveVal string) bool {
 	if gate != nil && len(gate.userBodyNoise) > 0 {
 		low := strings.ToLower(path)
 		short := strings.TrimPrefix(low, "body.")
-		if pats, ok := gate.userBodyNoise[short]; ok {
-			return len(pats) == 0
+		pats, ok := gate.userBodyNoise[short]
+		if !ok {
+			pats, ok = gate.userBodyNoise[low]
 		}
-		if pats, ok := gate.userBodyNoise[low]; ok {
-			return len(pats) == 0
+		if ok {
+			if len(pats) == 0 {
+				return true
+			}
+			for _, pat := range pats {
+				nc := util.NewNoiseChecker([]string{pat})
+				if nc != nil && nc.IsNoisy(recVal) && nc.IsNoisy(liveVal) {
+					return true
+				}
+			}
+			return false
 		}
 	}
 	if m != nil && len(m.Spec.ReqBodyNoise) > 0 {
@@ -554,6 +804,313 @@ func isMySQLBodyPathNoisy(m *models.Mock, gate *strictGate, path string) bool {
 		}
 	}
 	return false
+}
+
+const maxReorderedExactInlineVal = 4096
+
+func writeReorderedExactBytes(b *strings.Builder, tag string, raw []byte) {
+	b.WriteString(tag)
+	b.WriteString(strconv.Itoa(len(raw)))
+	b.WriteByte(':')
+	if len(raw) > maxReorderedExactInlineVal {
+		sum := sha256.Sum256(raw)
+		b.WriteString("h:")
+		b.WriteString(hex.EncodeToString(sum[:]))
+		return
+	}
+	b.Write(raw)
+}
+
+func writeReorderedExactStr(b *strings.Builder, tag, s string) {
+	b.WriteString(tag)
+	b.WriteString(strconv.Itoa(len(s)))
+	b.WriteByte(':')
+	if len(s) > maxReorderedExactInlineVal {
+		sum := sha256.Sum256([]byte(s))
+		b.WriteString("h:")
+		b.WriteString(hex.EncodeToString(sum[:]))
+		return
+	}
+	b.WriteString(s)
+}
+
+// reorderedExecExactIndexKey builds a deterministic O(1) lookup key for a
+// COM_STMT_EXECUTE request in canonical column/condition order so the index
+// fast path finds an equal reordered recording even behind >64 UNCLEAR mocks
+// without scanning O(N). Values longer than 4 KiB are hashed with SHA-256
+// (Point 39) so large uploads are never copied twice. Callers always verify
+// exactness via reorderedMockMatchesExact on a hit.
+func reorderedExecExactIndexKey(canon canonicalWriteSQL, ep *mysql.StmtExecutePacket) (string, bool) {
+	if ep == nil || canon.canonSQL == "" || len(ep.Parameters) != len(canon.paramPerm) {
+		return "", false
+	}
+	for i := range ep.Parameters {
+		if ep.Parameters[i].Name != "" {
+			return "", false
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(canon.canonSQL) + len(canon.canonComments) + len(canon.paramPerm)*16 + 8)
+	b.WriteString(canon.canonSQL)
+	b.WriteByte(0)
+	b.WriteString(canon.canonComments)
+	for _, idx := range canon.paramPerm {
+		b.WriteByte(0)
+		p := ep.Parameters[idx]
+		if p.Value == nil {
+			b.WriteString("N")
+			continue
+		}
+		if raw, isBin := extractRawBinaryBytes(p.Value); isBin {
+			writeReorderedExactBytes(&b, "B:", raw)
+			continue
+		}
+		if s, ok := rawMySQLParamScalarText(p.Value); ok {
+			writeReorderedExactStr(&b, "S:", s)
+			continue
+		}
+		return "", false
+	}
+	return b.String(), true
+}
+
+// reorderedQueryExactIndexKey builds a deterministic O(1) lookup key for a
+// COM_QUERY request in canonical column/condition order (hashing >4 KiB
+// literals with SHA-256 per Point 39).
+func reorderedQueryExactIndexKey(canon canonicalWriteSQL, qp *mysql.QueryPacket) (string, bool) {
+	if qp == nil || canon.canonTemplate == "" || len(qp.Parameters) > 0 {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(canon.canonTemplate) + len(canon.canonComments) + len(canon.literals)*16 + 8)
+	b.WriteString(canon.canonTemplate)
+	b.WriteByte(0)
+	b.WriteString(canon.canonComments)
+	for k, lit := range canon.literals {
+		b.WriteByte(0)
+		tag := "n"
+		if canon.litIsStr[k] {
+			tag = "s"
+		}
+		writeReorderedExactStr(&b, tag, lit)
+	}
+	return b.String(), true
+}
+
+func sameMySQLQueryParamsSlice(a, b []mysql.Parameter) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name || !sameMySQLParamExact(a[i], b[i], true) {
+			return false
+		}
+	}
+	return true
+}
+
+// reorderedLiveMayHaveClockDate reports whether any live literal or parameter
+// could plausibly be a calendar date/period/timestamp for Point 19
+// SameClockDistance matching.
+func reorderedLiveMayHaveClockDate(
+	reqType string,
+	liveCanon canonicalWriteSQL,
+	actQuery *mysql.QueryPacket,
+	actExec *mysql.StmtExecutePacket,
+) bool {
+	looksClockToken := func(s string) bool {
+		n := len(s)
+		if n < 1 || n > 40 {
+			return false
+		}
+		for i := 0; i < n; i++ {
+			c := s[i]
+			if c == '-' || c == '/' || c == ':' || c == '.' || (c >= '0' && c <= '9') {
+				return true
+			}
+		}
+		// English weekday/month names (e.g. "Monday", "Dec", "December").
+		return n >= 3 && n <= 9
+	}
+	switch reqType {
+	case comQuery:
+		if actQuery == nil {
+			return false
+		}
+		for _, lit := range liveCanon.literals {
+			if looksClockToken(lit) {
+				return true
+			}
+		}
+	case comStmtExecute:
+		if actExec == nil {
+			return false
+		}
+		for _, idx := range liveCanon.paramPerm {
+			if idx < 0 || idx >= len(actExec.Parameters) {
+				continue
+			}
+			if s, ok := rawMySQLParamScalarText(actExec.Parameters[idx].Value); ok && looksClockToken(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// reorderedMockMatchesExact reports whether m equals the live request in
+// canonical column/condition order with every literal/parameter strictly equal
+// (zero dynamicval judge calls, zero noise/masking).
+func reorderedMockMatchesExact(
+	m *models.Mock,
+	gate *strictGate,
+	reqType string,
+	liveSQL string,
+	liveCanon canonicalWriteSQL,
+	actQuery *mysql.QueryPacket,
+	actExec *mysql.StmtExecutePacket,
+) bool {
+	return reorderedMockMatchesExactOrClock(m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, dynamicval.Options{}, false)
+}
+
+// reorderedMockMatchesExactOrClock reports whether m matches the live request
+// in canonical column/condition order with every literal/parameter either
+// strictly equal or (when allowClock is true) at the exact SameClockDistance
+// (Point 19) relative to m.Spec.ReqTimestampMock and baseOpts.Now.
+func reorderedMockMatchesExactOrClock(
+	m *models.Mock,
+	gate *strictGate,
+	reqType string,
+	liveSQL string,
+	liveCanon canonicalWriteSQL,
+	actQuery *mysql.QueryPacket,
+	actExec *mysql.StmtExecutePacket,
+	baseOpts dynamicval.Options,
+	allowClock bool,
+) bool {
+	if m == nil || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 {
+		return false
+	}
+	var recSQL string
+	var expExec *mysql.StmtExecutePacket
+	var expQuery *mysql.QueryPacket
+	switch reqType {
+	case comQuery:
+		for i := range m.Spec.MySQLRequests {
+			if qp, isQP := m.Spec.MySQLRequests[i].Message.(*mysql.QueryPacket); isQP && qp != nil && qp.Query != "" {
+				expQuery = qp
+				recSQL = sqlStatementIdentity(qp.Query)
+				break
+			}
+		}
+		if actQuery != nil && expQuery != nil && (len(expQuery.Parameters) > 0 || len(actQuery.Parameters) > 0) {
+			if !sameMySQLQueryParamsSlice(expQuery.Parameters, actQuery.Parameters) {
+				return false
+			}
+		}
+	case comStmtPrepare:
+		for i := range m.Spec.MySQLRequests {
+			if sp, isSP := m.Spec.MySQLRequests[i].Message.(*mysql.StmtPreparePacket); isSP && sp != nil && sp.Query != "" {
+				recSQL = sqlStatementIdentity(sp.Query)
+				break
+			}
+		}
+	case comStmtExecute:
+		if gate != nil {
+			recSQL = gate.queries[m]
+		}
+		for i := range m.Spec.MySQLRequests {
+			if ep, isEP := m.Spec.MySQLRequests[i].Message.(*mysql.StmtExecutePacket); isEP && ep != nil {
+				expExec = ep
+				if recSQL == "" {
+					if stored := m.Spec.MySQLRequests[i].StoredQuery(); stored != "" {
+						recSQL = sqlStatementIdentity(stored)
+					}
+				}
+				break
+			}
+		}
+		if expExec == nil {
+			return false
+		}
+	default:
+		return false
+	}
+	if recSQL == "" || recSQL == liveSQL {
+		return false
+	}
+	recCanon, recOK := canonicalizeReorderedWriteSQL(recSQL)
+	if !recOK || recCanon.canonComments != liveCanon.canonComments {
+		return false
+	}
+	canClock := allowClock && !baseOpts.Now.IsZero() && !m.Spec.ReqTimestampMock.IsZero()
+	switch reqType {
+	case comStmtPrepare:
+		return recCanon.canonSQL == liveCanon.canonSQL
+	case comQuery:
+		if recCanon.canonTemplate != liveCanon.canonTemplate || len(recCanon.literals) != len(liveCanon.literals) {
+			return false
+		}
+		for k := range liveCanon.literals {
+			if recCanon.litIsStr[k] != liveCanon.litIsStr[k] {
+				return false
+			}
+			if recCanon.literals[k] == liveCanon.literals[k] {
+				continue
+			}
+			if !canClock {
+				return false
+			}
+			cOpts := baseOpts
+			cOpts.RecordedAt = m.Spec.ReqTimestampMock
+			if k < len(liveCanon.litCols) {
+				cOpts.FieldName = liveCanon.litCols[k]
+			}
+			if !dynamicval.SameClockDistance(recCanon.literals[k], liveCanon.literals[k], cOpts) {
+				return false
+			}
+		}
+		return true
+	case comStmtExecute:
+		if actExec == nil || recCanon.canonSQL != liveCanon.canonSQL || len(expExec.Parameters) != len(recCanon.paramPerm) || len(recCanon.paramPerm) != len(liveCanon.paramPerm) || len(actExec.Parameters) != len(liveCanon.paramPerm) {
+			return false
+		}
+		for i := range expExec.Parameters {
+			if expExec.Parameters[i].Name != "" || actExec.Parameters[i].Name != "" {
+				return false
+			}
+		}
+		checkTypes := typesSentByBoth(expExec, actExec)
+		for k := range liveCanon.paramPerm {
+			rp := expExec.Parameters[recCanon.paramPerm[k]]
+			lp := actExec.Parameters[liveCanon.paramPerm[k]]
+			if checkTypes && (rp.Type != lp.Type || rp.Unsigned != lp.Unsigned) {
+				return false
+			}
+			if sameMySQLParamExact(rp, lp, checkTypes) {
+				continue
+			}
+			if !canClock || mysqlParamBroadKind(rp.Value) != mysqlParamBroadKind(lp.Value) {
+				return false
+			}
+			rs, rOK := rawMySQLParamScalarText(rp.Value)
+			ls, lOK := rawMySQLParamScalarText(lp.Value)
+			if !rOK || !lOK {
+				return false
+			}
+			cOpts := baseOpts
+			cOpts.RecordedAt = m.Spec.ReqTimestampMock
+			if k < len(liveCanon.paramCols) {
+				cOpts.FieldName = liveCanon.paramCols[k]
+			}
+			if !dynamicval.SameClockDistance(rs, ls, cOpts) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // pickReorderedMySQLWriteMock is a miss-path last door for COM_QUERY,
@@ -598,22 +1155,12 @@ func pickReorderedMySQLWriteMock(
 	if reqType == comStmtExecute && (actExec == nil || len(actExec.Parameters) != len(liveCanon.paramPerm)) {
 		return mysqlExcusedPick{}
 	}
-	sameParamsSlice := func(a, b []mysql.Parameter) bool {
-		if len(a) != len(b) {
-			return false
-		}
-		for i := range a {
-			if a[i].Name != b[i].Name || !sameMySQLParamExact(a[i], b[i], true) {
-				return false
-			}
-		}
-		return true
-	}
 
-	evalMock := func(m *models.Mock) (fit bool, verdict dynamicval.Verdict, uPath, uReason string, usedMask bool) {
+	evalMock := func(m *models.Mock) (fit bool, verdict dynamicval.Verdict, uPath, uReason string, usedMask bool, measuredOnly bool) {
 		if m == nil || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 {
-			return false, dynamicval.VerdictDifferent, "", "", false
+			return false, dynamicval.VerdictDifferent, "", "", false, false
 		}
+		var tracker mysqlUnclearTracker
 		var recSQL string
 		var expExec *mysql.StmtExecutePacket
 		var expQuery *mysql.QueryPacket
@@ -627,8 +1174,8 @@ func pickReorderedMySQLWriteMock(
 				}
 			}
 			if actQuery != nil && expQuery != nil && (len(expQuery.Parameters) > 0 || len(actQuery.Parameters) > 0) {
-				if !sameParamsSlice(expQuery.Parameters, actQuery.Parameters) {
-					return false, dynamicval.VerdictDifferent, "", "", false
+				if !sameMySQLQueryParamsSlice(expQuery.Parameters, actQuery.Parameters) {
+					return false, dynamicval.VerdictDifferent, "", "", false, false
 				}
 			}
 		case comStmtPrepare:
@@ -645,21 +1192,26 @@ func pickReorderedMySQLWriteMock(
 			for i := range m.Spec.MySQLRequests {
 				if ep, isEP := m.Spec.MySQLRequests[i].Message.(*mysql.StmtExecutePacket); isEP && ep != nil {
 					expExec = ep
+					if recSQL == "" {
+						if stored := m.Spec.MySQLRequests[i].StoredQuery(); stored != "" {
+							recSQL = sqlStatementIdentity(stored)
+						}
+					}
 					break
 				}
 			}
 			if expExec == nil {
-				return false, dynamicval.VerdictDifferent, "", "", false
+				return false, dynamicval.VerdictDifferent, "", "", false, false
 			}
 		default:
-			return false, dynamicval.VerdictDifferent, "", "", false
+			return false, dynamicval.VerdictDifferent, "", "", false, false
 		}
 		if recSQL == "" || recSQL == liveSQL {
-			return false, dynamicval.VerdictDifferent, "", "", false
+			return false, dynamicval.VerdictDifferent, "", "", false, false
 		}
 		recCanon, recOK := canonicalizeReorderedWriteSQL(recSQL)
 		if !recOK || recCanon.canonComments != liveCanon.canonComments {
-			return false, dynamicval.VerdictDifferent, "", "", false
+			return false, dynamicval.VerdictDifferent, "", "", false, false
 		}
 
 		nc := util.NewNoiseChecker(m.Noise)
@@ -669,36 +1221,36 @@ func pickReorderedMySQLWriteMock(
 		switch reqType {
 		case comStmtPrepare:
 			if recCanon.canonSQL != liveCanon.canonSQL {
-				return false, dynamicval.VerdictDifferent, "", "", false
+				return false, dynamicval.VerdictDifferent, "", "", false, false
 			}
-			return true, dynamicval.VerdictAppMinted, "", "", false
+			return true, dynamicval.VerdictAppMinted, "", "", false, false
 
 		case comQuery:
 			if recCanon.canonTemplate != liveCanon.canonTemplate || len(recCanon.literals) != len(liveCanon.literals) {
-				return false, dynamicval.VerdictDifferent, "", "", false
+				return false, dynamicval.VerdictDifferent, "", "", false, false
 			}
 			overall := dynamicval.VerdictAppMinted
 			for k := range liveCanon.literals {
 				// SQL string (?s) vs numeric (?n) literal kind must always agree.
 				if recCanon.litIsStr[k] != liveCanon.litIsStr[k] {
-					return false, dynamicval.VerdictDifferent, "", "", false
+					return false, dynamicval.VerdictDifferent, "", "", false, false
 				}
 				rv, lv := recCanon.literals[k], liveCanon.literals[k]
 				if rv == lv {
 					continue
 				}
-				if k < len(recCanon.litPerm) && isMySQLBodyPathNoisy(m, gate, "body.query.literals."+strconv.Itoa(recCanon.litPerm[k])) {
+				if k < len(recCanon.litPerm) && isMySQLBodyPathNoisy(m, gate, "body.query.literals."+strconv.Itoa(recCanon.litPerm[k]), rv, lv) {
 					continue
 				}
 				if nc.IsNoisy(rv) {
 					if !maskedMySQLValueMatch(rv, lv) {
-						return false, dynamicval.VerdictDifferent, "", "", false
+						return false, dynamicval.VerdictDifferent, "", "", false, false
 					}
 					usedMask = true
 					continue
 				}
 				if learnRound {
-					return false, dynamicval.VerdictDifferent, "", "", false
+					return false, dynamicval.VerdictDifferent, "", "", false, false
 				}
 				colName := ""
 				if k < len(liveCanon.litCols) {
@@ -709,8 +1261,10 @@ func pickReorderedMySQLWriteMock(
 					fn := colName
 					if key, cut := strings.CutPrefix(fp, "json:"); cut {
 						fn = key
+					} else if strings.HasPrefix(fp, "json_key:") {
+						fn = ""
 					}
-					return evaluateMySQLCompoundOrIdentPair(ctx, fn, rVal, lVal, opts, false)
+					return evaluateMySQLCompoundOrIdentPairWithTracker(ctx, fn, rVal, lVal, opts, false, &tracker)
 				}
 				var fv dynamicval.Verdict
 				var fr string
@@ -721,23 +1275,28 @@ func pickReorderedMySQLWriteMock(
 					fv, fr = leafEval(litPath, rs, ls)
 				}
 				if fv == dynamicval.VerdictDifferent {
-					return false, dynamicval.VerdictDifferent, "", "", false
+					return false, dynamicval.VerdictDifferent, "", "", false, false
 				}
-				if fv == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
-					overall = dynamicval.VerdictUnclear
-					uPath = litPath
-					uReason = fr
+				if fv == dynamicval.VerdictUnclear {
+					if isMySQLStructuralUnclearReason(fr) {
+						tracker.noteNonMeasured()
+					}
+					if overall != dynamicval.VerdictUnclear {
+						overall = dynamicval.VerdictUnclear
+						uPath = litPath
+						uReason = fr
+					}
 				}
 			}
-			return true, overall, uPath, uReason, usedMask
+			return true, overall, uPath, uReason, usedMask, overall == dynamicval.VerdictUnclear && tracker.onlyMeasured()
 
 		case comStmtExecute:
 			if recCanon.canonSQL != liveCanon.canonSQL || len(expExec.Parameters) != len(recCanon.paramPerm) || len(recCanon.paramPerm) != len(liveCanon.paramPerm) {
-				return false, dynamicval.VerdictDifferent, "", "", false
+				return false, dynamicval.VerdictDifferent, "", "", false, false
 			}
 			for i := range expExec.Parameters {
 				if expExec.Parameters[i].Name != "" || actExec.Parameters[i].Name != "" {
-					return false, dynamicval.VerdictDifferent, "", "", false
+					return false, dynamicval.VerdictDifferent, "", "", false, false
 				}
 			}
 			checkTypes := typesSentByBoth(expExec, actExec)
@@ -748,15 +1307,27 @@ func pickReorderedMySQLWriteMock(
 				rp := expExec.Parameters[rIdx]
 				lp := actExec.Parameters[lIdx]
 				if checkTypes && (rp.Type != lp.Type || rp.Unsigned != lp.Unsigned) {
-					return false, dynamicval.VerdictDifferent, "", "", false
+					return false, dynamicval.VerdictDifferent, "", "", false, false
 				}
 				if sameMySQLParamExact(rp, lp, checkTypes) {
 					continue
 				}
-				if isMySQLBodyPathNoisy(m, gate, "body.parameters."+strconv.Itoa(rIdx)+".value") ||
-					isMySQLBodyPathNoisy(m, gate, "body.parameters."+strconv.Itoa(rIdx)) {
+				rNoiseTxt, rNoiseOK := rawMySQLParamScalarText(rp.Value)
+				if !rNoiseOK {
+					if rb, ok := extractRawBinaryBytes(rp.Value); ok {
+						rNoiseTxt = string(rb)
+					}
+				}
+				lNoiseTxt, lNoiseOK := rawMySQLParamScalarText(lp.Value)
+				if !lNoiseOK {
+					if lb, ok := extractRawBinaryBytes(lp.Value); ok {
+						lNoiseTxt = string(lb)
+					}
+				}
+				if isMySQLBodyPathNoisy(m, gate, "body.parameters."+strconv.Itoa(rIdx)+".value", rNoiseTxt, lNoiseTxt) ||
+					isMySQLBodyPathNoisy(m, gate, "body.parameters."+strconv.Itoa(rIdx), rNoiseTxt, lNoiseTxt) {
 					if (rp.Value == nil) != (lp.Value == nil) || mysqlParamBroadKind(rp.Value) != mysqlParamBroadKind(lp.Value) {
-						return false, dynamicval.VerdictDifferent, "", "", false
+						return false, dynamicval.VerdictDifferent, "", "", false, false
 					}
 					continue
 				}
@@ -777,13 +1348,13 @@ func pickReorderedMySQLWriteMock(
 						lvForMask = lBin
 					}
 					if !maskedMySQLParamMatch(rvForMask, lvForMask) {
-						return false, dynamicval.VerdictDifferent, "", "", false
+						return false, dynamicval.VerdictDifferent, "", "", false, false
 					}
 					usedMask = true
 					continue
 				}
 				if learnRound || rp.Value == nil || lp.Value == nil {
-					return false, dynamicval.VerdictDifferent, "", "", false
+					return false, dynamicval.VerdictDifferent, "", "", false, false
 				}
 				colName := ""
 				if k < len(liveCanon.paramCols) {
@@ -794,8 +1365,10 @@ func pickReorderedMySQLWriteMock(
 					fn := colName
 					if key, cut := strings.CutPrefix(fp, "json:"); cut {
 						fn = key
+					} else if strings.HasPrefix(fp, "json_key:") {
+						fn = ""
 					}
-					return evaluateMySQLCompoundOrIdentPair(ctx, fn, rVal, lVal, opts, false)
+					return evaluateMySQLCompoundOrIdentPairWithTracker(ctx, fn, rVal, lVal, opts, false, &tracker)
 				}
 				var fv dynamicval.Verdict
 				var fr string
@@ -803,7 +1376,7 @@ func pickReorderedMySQLWriteMock(
 					if lBin, lIsBin := extractRawBinaryBytes(lp.Value); lIsBin {
 						fv, fr = evaluateBinaryBytesPair(ctx, paramPath, rBin, lBin, true, true, leafEval)
 					} else {
-						return false, dynamicval.VerdictDifferent, "", "", false
+						return false, dynamicval.VerdictDifferent, "", "", false, false
 					}
 				} else if rStr, rIsStr := rp.Value.(string); rIsStr {
 					if lStr, lIsStr := lp.Value.(string); lIsStr {
@@ -813,40 +1386,71 @@ func pickReorderedMySQLWriteMock(
 							fv, fr = evaluateUTF8StringPair(ctx, paramPath, rStr, lStr, true, true, leafEval)
 						}
 					} else {
-						return false, dynamicval.VerdictDifferent, "", "", false
+						return false, dynamicval.VerdictDifferent, "", "", false, false
 					}
 				} else if rTxt, rOK := rawMySQLParamScalarText(rp.Value); rOK {
 					if mysqlParamBroadKind(rp.Value) != mysqlParamBroadKind(lp.Value) {
-						return false, dynamicval.VerdictDifferent, "", "", false
+						return false, dynamicval.VerdictDifferent, "", "", false, false
 					}
 					if lTxt, lOK := rawMySQLParamScalarText(lp.Value); lOK && rTxt != lTxt {
 						rs, ls := normalizeEpochNumberPair(rTxt, lTxt)
 						fv, fr = leafEval(paramPath, rs, ls)
 					} else {
-						return false, dynamicval.VerdictDifferent, "", "", false
+						return false, dynamicval.VerdictDifferent, "", "", false, false
 					}
 				} else {
-					return false, dynamicval.VerdictDifferent, "", "", false
+					return false, dynamicval.VerdictDifferent, "", "", false, false
 				}
 				if fv == dynamicval.VerdictDifferent {
-					return false, dynamicval.VerdictDifferent, "", "", false
+					return false, dynamicval.VerdictDifferent, "", "", false, false
 				}
-				if fv == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
-					overall = dynamicval.VerdictUnclear
-					uPath = paramPath
-					uReason = fr
+				if fv == dynamicval.VerdictUnclear {
+					if isMySQLStructuralUnclearReason(fr) {
+						tracker.noteNonMeasured()
+					}
+					if overall != dynamicval.VerdictUnclear {
+						overall = dynamicval.VerdictUnclear
+						uPath = paramPath
+						uReason = fr
+					}
 				}
 			}
-			return true, overall, uPath, uReason, usedMask
+			return true, overall, uPath, uReason, usedMask, overall == dynamicval.VerdictUnclear && tracker.onlyMeasured()
 		}
-		return false, dynamicval.VerdictDifferent, "", "", false
+		return false, dynamicval.VerdictDifferent, "", "", false, false
 	}
 
 	evalTier := func(wantOwn bool) mysqlExcusedPick {
+		// Pass 1 (Points 13 & 19): walk unused candidates in recorded order and
+		// take the first where every value is strictly equal or at the exact
+		// SameClockDistance from RecordedAt before any dynamicval/Unclear fit
+		// so equal reordered recordings beat earlier UNCLEAR ones while moved
+		// dates on a later day keep their clock-distance pairing.
+		seenExact := make(map[*models.Mock]struct{}, min(len(cands), 16))
+		for i, m := range cands {
+			if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
+				return mysqlExcusedPick{}
+			}
+			if m == nil {
+				continue
+			}
+			if _, dup := seenExact[m]; dup {
+				continue
+			}
+			seenExact[m] = struct{}{}
+			if testsOwn != nil && testsOwn(m) != wantOwn {
+				continue
+			}
+			if reorderedMockMatchesExactOrClock(m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, baseOpts, !learnRound) {
+				return mysqlExcusedPick{mock: m, verdict: dynamicval.VerdictAppMinted}
+			}
+		}
+
 		var firstApp *models.Mock
 		var firstUnclear *models.Mock
 		unclearPath, unclearReason := "", ""
 		firstAppMasked, firstUnclearMasked := false, false
+		firstUnclearMeasuredOnly := false
 		evaluated := 0
 		seenPtr := make(map[*models.Mock]struct{}, min(len(cands), 16))
 		for _, m := range cands {
@@ -867,29 +1471,35 @@ func pickReorderedMySQLWriteMock(
 				break
 			}
 			evaluated++
-			fit, v, up, ur, masked := evalMock(m)
+			fit, v, up, ur, masked, measuredOnly := evalMock(m)
 			if !fit {
 				continue
 			}
 			if v == dynamicval.VerdictAppMinted {
-				if firstApp == nil {
+				if firstApp == nil || (firstAppMasked && !masked) {
 					firstApp = m
 					firstAppMasked = masked
 					if !masked {
 						break
 					}
 				}
-			} else if !appMadeOrOrderOnly && firstUnclear == nil {
+			} else if (!appMadeOrOrderOnly || measuredOnly) && (firstUnclear == nil || (firstUnclearMasked && !masked)) {
 				firstUnclear = m
 				unclearPath, unclearReason = up, ur
 				firstUnclearMasked = masked
+				firstUnclearMeasuredOnly = measuredOnly
+				// Stop at the first fit in recorded order (Point 25 / 28 / M2),
+				// also when Unclear, unless masked (keep scanning for an unmasked fit).
+				if !masked && firstApp == nil {
+					break
+				}
 			}
 		}
 		if firstApp != nil {
 			if firstAppMasked && !probed {
 				noteMySQLMaskedServe(logger, mockDb, firstApp.Name)
 			}
-			return mysqlExcusedPick{mock: firstApp, verdict: dynamicval.VerdictAppMinted}
+			return mysqlExcusedPick{mock: firstApp, verdict: dynamicval.VerdictAppMinted, masked: firstAppMasked}
 		}
 		if firstUnclear != nil {
 			if firstUnclearMasked && !probed {
@@ -898,7 +1508,14 @@ func pickReorderedMySQLWriteMock(
 			if !probed {
 				noticeMySQLUnclearOnce(logger, mockDb, unclearPath, unclearReason, shape)
 			}
-			return mysqlExcusedPick{mock: firstUnclear, verdict: dynamicval.VerdictUnclear, unclearPath: unclearPath, unclearReason: unclearReason}
+			return mysqlExcusedPick{
+				mock:          firstUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				masked:        firstUnclearMasked,
+				measuredOnly:  firstUnclearMeasuredOnly,
+				unclearPath:   unclearPath,
+				unclearReason: unclearReason,
+			}
 		}
 		return mysqlExcusedPick{}
 	}
@@ -910,4 +1527,196 @@ func pickReorderedMySQLWriteMock(
 		return mysqlExcusedPick{}
 	}
 	return evalTier(false)
+}
+
+// pickMySQLClockDistanceReadMock selects the first unused own recording whose
+// differing literals/parameters ALL satisfy dynamicval.SameClockDistance
+// (Point 19 moved dates across days) without running Door (d) Unclear or
+// non-clock AppMinted matching. Used for a READ whose exact request exists
+// elsewhere in the staged set (e.g. Test 1 recorded D-1, Test 2 recorded D,
+// and on D+1 Test 1 asks D).
+func pickMySQLClockDistanceReadMock(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	cands []*models.Mock,
+	testsOwn func(*models.Mock) bool,
+	liveSQL string,
+	req mysql.Request,
+	reordered bool,
+) *models.Mock {
+	if len(cands) == 0 || liveSQL == "" || req.Header == nil || isMySQLLearnRound(ctx) {
+		return nil
+	}
+	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+	if baseOpts.Now.IsZero() {
+		return nil
+	}
+	reqType := req.Header.Type
+	var actQuery *mysql.QueryPacket
+	var actExec *mysql.StmtExecutePacket
+	switch reqType {
+	case comQuery:
+		actQuery, _ = req.Message.(*mysql.QueryPacket)
+		if actQuery == nil {
+			return nil
+		}
+	case comStmtExecute:
+		actExec, _ = req.Message.(*mysql.StmtExecutePacket)
+		if actExec == nil {
+			return nil
+		}
+	default:
+		return nil
+	}
+
+	if reordered {
+		liveCanon, ok := canonicalizeReorderedWriteSQL(liveSQL)
+		if !ok || !reorderedLiveMayHaveClockDate(reqType, liveCanon, actQuery, actExec) {
+			return nil
+		}
+		for i, m := range cands {
+			if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			if m == nil || (testsOwn != nil && !testsOwn(m)) {
+				continue
+			}
+			if reorderedMockMatchesExactOrClock(m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, baseOpts, true) {
+				return m
+			}
+		}
+		return nil
+	}
+
+	fnames := extractSQLValueFieldNames(liveSQL)
+	var liveShape *queryShape
+	var liveParams []mysql.Parameter
+	if reqType == comQuery {
+		liveShape = extractQueryShape(liveSQL)
+		if liveShape == nil || !liveShape.ok || len(liveShape.literals) == 0 {
+			return nil
+		}
+	} else {
+		liveParams = executeOwnParameters(actExec, -1)
+		if len(liveParams) == 0 {
+			return nil
+		}
+	}
+
+	for i, m := range cands {
+		if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
+			return nil
+		}
+		if m == nil || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 {
+			continue
+		}
+		if testsOwn != nil && !testsOwn(m) {
+			continue
+		}
+		if m.Spec.ReqTimestampMock.IsZero() {
+			continue
+		}
+		switch reqType {
+		case comQuery:
+			var expQuery *mysql.QueryPacket
+			for j := range m.Spec.MySQLRequests {
+				if qp, ok := m.Spec.MySQLRequests[j].Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {
+					expQuery = qp
+					break
+				}
+			}
+			if expQuery == nil {
+				continue
+			}
+			if (len(expQuery.Parameters) > 0 || len(actQuery.Parameters) > 0) && !sameMySQLQueryParamsSlice(expQuery.Parameters, actQuery.Parameters) {
+				continue
+			}
+			recShape := extractQueryShape(sqlStatementIdentity(expQuery.Query))
+			if recShape == nil || !recShape.ok || recShape.template != liveShape.template || recShape.comments != liveShape.comments || len(recShape.literals) != len(liveShape.literals) {
+				continue
+			}
+			allOK := true
+			anyDiff := false
+			for k := range liveShape.literals {
+				if recShape.literals[k] == liveShape.literals[k] {
+					continue
+				}
+				anyDiff = true
+				cOpts := baseOpts
+				cOpts.RecordedAt = m.Spec.ReqTimestampMock
+				if k < len(fnames.litCols) {
+					cOpts.FieldName = fnames.litCols[k]
+				}
+				if !dynamicval.SameClockDistance(recShape.literals[k], liveShape.literals[k], cOpts) {
+					allOK = false
+					break
+				}
+			}
+			if allOK && anyDiff {
+				return m
+			}
+		case comStmtExecute:
+			var expExec *mysql.StmtExecutePacket
+			recSQL := ""
+			if gate != nil {
+				recSQL = gate.queries[m]
+			}
+			for j := range m.Spec.MySQLRequests {
+				if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+					expExec = ep
+					if recSQL == "" {
+						if stored := m.Spec.MySQLRequests[j].StoredQuery(); stored != "" {
+							recSQL = sqlStatementIdentity(stored)
+						}
+					}
+					break
+				}
+			}
+			if expExec == nil || recSQL == "" || !strings.EqualFold(recSQL, liveSQL) {
+				continue
+			}
+			recParams := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, len(liveParams))]
+			if len(recParams) != len(liveParams) {
+				continue
+			}
+			checkTypes := typesSentByBoth(expExec, actExec)
+			allOK := true
+			anyDiff := false
+			for k := range liveParams {
+				rp, lp := recParams[k], liveParams[k]
+				if checkTypes && (rp.Type != lp.Type || rp.Unsigned != lp.Unsigned || rp.Name != lp.Name) {
+					allOK = false
+					break
+				}
+				if sameMySQLParamExact(rp, lp, checkTypes) {
+					continue
+				}
+				anyDiff = true
+				if mysqlParamBroadKind(rp.Value) != mysqlParamBroadKind(lp.Value) {
+					allOK = false
+					break
+				}
+				rs, rOK := rawMySQLParamScalarText(rp.Value)
+				ls, lOK := rawMySQLParamScalarText(lp.Value)
+				if !rOK || !lOK {
+					allOK = false
+					break
+				}
+				cOpts := baseOpts
+				cOpts.RecordedAt = m.Spec.ReqTimestampMock
+				if k < len(fnames.paramCols) {
+					cOpts.FieldName = fnames.paramCols[k]
+				}
+				if !dynamicval.SameClockDistance(rs, ls, cOpts) {
+					allOK = false
+					break
+				}
+			}
+			if allOK && anyDiff {
+				return m
+			}
+		}
+	}
+	return nil
 }

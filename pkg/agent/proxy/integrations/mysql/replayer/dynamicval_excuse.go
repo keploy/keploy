@@ -19,12 +19,14 @@ import (
 )
 
 type sqlFieldNames struct {
-	paramCols      []string
-	litCols        []string
-	paramInGroups  [][]int
-	litInGroups    [][]int
-	paramRowGroups [][][]int
-	litRowGroups   [][][]int
+	paramCols        []string
+	litCols          []string
+	paramUnnamedExpr []bool
+	litUnnamedExpr   []bool
+	paramInGroups    [][]int
+	litInGroups      [][]int
+	paramRowGroups   [][][]int
+	litRowGroups     [][][]int
 }
 
 // mysqlLeafEvaluator judges one differing value pair (recVal, liveVal) at
@@ -86,6 +88,7 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	// hashable pointer nodes (*sqlparser.Literal and *sqlparser.Argument);
 	// ValTuple is a slice type and panics as a map key.
 	nodeCol := make(map[sqlparser.SQLNode]string)
+	nodeUnnamedExpr := make(map[sqlparser.SQLNode]bool)
 	nodeInGroup := make(map[sqlparser.SQLNode]int)
 	nextInGroup := 1
 	type insertRowCell struct {
@@ -95,6 +98,50 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	nodeRowCell := make(map[sqlparser.SQLNode]insertRowCell)
 	nextRowGroup := 1
 	rowGroupCounts := make(map[int]int)
+	var markUnnamedExpr func(expr sqlparser.Expr)
+	markUnnamedExpr = func(expr sqlparser.Expr) {
+		if expr == nil {
+			return
+		}
+		switch e := expr.(type) {
+		case *sqlparser.Literal, *sqlparser.Argument:
+			nodeUnnamedExpr[e] = true
+		case *sqlparser.UnaryExpr:
+			if e.Operator == sqlparser.UMinusOp {
+				markUnnamedExpr(e.Expr)
+			}
+		case sqlparser.ValTuple:
+			for _, elem := range e {
+				markUnnamedExpr(elem)
+			}
+		}
+	}
+	isValueOnlyExpr := func(expr sqlparser.Expr) bool {
+		switch e := expr.(type) {
+		case *sqlparser.Literal, *sqlparser.Argument:
+			return true
+		case *sqlparser.UnaryExpr:
+			if e.Operator == sqlparser.UMinusOp {
+				switch e.Expr.(type) {
+				case *sqlparser.Literal, *sqlparser.Argument:
+					return true
+				}
+			}
+		case sqlparser.ValTuple:
+			if len(e) == 0 {
+				return false
+			}
+			for _, elem := range e {
+				switch elem.(type) {
+				case *sqlparser.Literal, *sqlparser.Argument:
+				default:
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
 	var bindExpr func(expr sqlparser.Expr, col string)
 	bindExpr = func(expr sqlparser.Expr, col string) {
 		if expr == nil || col == "" {
@@ -111,6 +158,24 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 			for _, elem := range e {
 				bindExpr(elem, col)
 			}
+		case *sqlparser.BinaryExpr:
+			bindExpr(e.Left, col)
+			bindExpr(e.Right, col)
+		case *sqlparser.FuncExpr:
+			for _, a := range e.Exprs {
+				bindExpr(a, col)
+			}
+		case *sqlparser.CaseExpr:
+			bindExpr(e.Expr, col)
+			for _, w := range e.Whens {
+				if w != nil {
+					bindExpr(w.Cond, col)
+					bindExpr(w.Val, col)
+				}
+			}
+			bindExpr(e.Else, col)
+		case *sqlparser.ConvertExpr:
+			bindExpr(e.Expr, col)
 		}
 	}
 
@@ -124,6 +189,16 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 							if i < len(n.Columns) {
 								bindExpr(expr, n.Columns[i].String())
 							}
+						}
+					}
+				} else {
+					// Point 46 trap: INSERT INTO t VALUES (...) without a column
+					// list still writes to positional table columns; bind a
+					// non-empty synthetic column name so changed amounts stay
+					// refused rather than falling into the unnamed-number rule.
+					for _, row := range vals {
+						for i, expr := range row {
+							bindExpr(expr, "col_"+strconv.Itoa(i))
 						}
 					}
 				}
@@ -281,6 +356,16 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 				bindExpr(n.Right, lh)
 			} else if rh := exprFieldHint(n.Right); rh != "" {
 				bindExpr(n.Left, rh)
+			} else if ah := arithmeticColHint(n.Left); ah != "" {
+				bindExpr(n.Left, ah)
+				bindExpr(n.Right, ah)
+			} else if ah := arithmeticColHint(n.Right); ah != "" {
+				bindExpr(n.Right, ah)
+				bindExpr(n.Left, ah)
+			} else if !isValueOnlyExpr(n.Left) && isValueOnlyExpr(n.Right) {
+				markUnnamedExpr(n.Right)
+			} else if !isValueOnlyExpr(n.Right) && isValueOnlyExpr(n.Left) {
+				markUnnamedExpr(n.Left)
 			}
 			if (n.Operator == sqlparser.InOp || n.Operator == sqlparser.NotInOp) && n.Right != nil {
 				if vt, ok := n.Right.(sqlparser.ValTuple); ok && len(vt) >= 2 {
@@ -364,6 +449,36 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 			if h := exprFieldHint(n.Left); h != "" {
 				bindExpr(n.From, h)
 				bindExpr(n.To, h)
+			} else if ah := arithmeticColHint(n.Left); ah != "" {
+				bindExpr(n.Left, ah)
+				bindExpr(n.From, ah)
+				bindExpr(n.To, ah)
+			} else if !isValueOnlyExpr(n.Left) {
+				markUnnamedExpr(n.From)
+				markUnnamedExpr(n.To)
+			}
+		case *sqlparser.Limit:
+			if n.Rowcount != nil {
+				bindExpr(n.Rowcount, "sql_limit")
+			}
+			if n.Offset != nil {
+				bindExpr(n.Offset, "sql_offset")
+			}
+		case *sqlparser.Order:
+			if n.Expr != nil {
+				switch n.Expr.(type) {
+				case *sqlparser.Literal, *sqlparser.Argument:
+					bindExpr(n.Expr, "sql_order_by")
+				}
+			}
+		case *sqlparser.Select:
+			if n.GroupBy != nil {
+				for _, ge := range n.GroupBy.Exprs {
+					switch ge.(type) {
+					case *sqlparser.Literal, *sqlparser.Argument:
+						bindExpr(ge, "sql_group_by")
+					}
+				}
 			}
 		}
 		return true, nil
@@ -380,6 +495,7 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 		case *sqlparser.Literal:
 			idx := len(res.litCols)
 			res.litCols = append(res.litCols, nodeCol[n])
+			res.litUnnamedExpr = append(res.litUnnamedExpr, nodeCol[n] == "" && nodeUnnamedExpr[n])
 			if gid := nodeInGroup[n]; gid > 0 {
 				if litGroupByID == nil {
 					litGroupByID = make(map[int][]int)
@@ -398,6 +514,7 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 		case *sqlparser.Argument:
 			idx := len(res.paramCols)
 			res.paramCols = append(res.paramCols, nodeCol[n])
+			res.paramUnnamedExpr = append(res.paramUnnamedExpr, nodeCol[n] == "" && nodeUnnamedExpr[n])
 			if gid := nodeInGroup[n]; gid > 0 {
 				if paramGroupByID == nil {
 					paramGroupByID = make(map[int][]int)
@@ -463,10 +580,26 @@ func exprFieldHint(expr sqlparser.Expr) string {
 			return "week"
 		case "year":
 			return "year"
+		case "json_unquote":
+			if len(e.Exprs) >= 1 {
+				return exprFieldHint(e.Exprs[0])
+			}
+		case "json_extract", "json_value":
+			if len(e.Exprs) >= 2 {
+				if lit, isLit := e.Exprs[1].(*sqlparser.Literal); isLit && lit.Type == sqlparser.StrVal {
+					if key := lastJSONPathField(lit.Val); key != "" {
+						return key
+					}
+				}
+			}
+			if len(e.Exprs) >= 1 {
+				return exprFieldHint(e.Exprs[0])
+			}
 		}
 	}
 	s := strings.TrimSpace(sqlparser.String(expr))
-	if len(s) > 8 && strings.EqualFold(s[:8], "extract(") {
+	low := strings.ToLower(s)
+	if _, isExtract := expr.(*sqlparser.ExtractFuncExpr); isExtract && len(s) > 8 && strings.HasPrefix(low, "extract(") {
 		rest := strings.TrimSpace(s[8:])
 		if sp := strings.IndexAny(rest, " \t\r\n"); sp > 0 {
 			switch strings.ToLower(rest[:sp]) {
@@ -487,43 +620,211 @@ func exprFieldHint(expr sqlparser.Expr) string {
 			}
 		}
 	}
+	// Vitess parses JSON_EXTRACT / JSON_UNQUOTE / col->'$.key' / col->>'$.key'
+	// into dedicated AST node types (not FuncExpr); extract the trailing JSON
+	// path key (or base column) so numeric JSON comparisons keep a column name.
+	if strings.HasPrefix(low, "json_extract(") || strings.HasPrefix(low, "json_unquote(") ||
+		strings.HasPrefix(low, "json_value(") || strings.Contains(s, "->") {
+		for _, marker := range []string{"'$.", `"$.`} {
+			if idx := strings.Index(s, marker); idx >= 0 {
+				q := marker[0]
+				rest := s[idx+1:]
+				if end := strings.IndexByte(rest, q); end > 0 {
+					if key := lastJSONPathField(rest[:end]); key != "" {
+						return key
+					}
+				}
+			}
+		}
+		return "json_value"
+	}
 	return ""
+}
+
+// isCalendarSQLFuncName reports whether fnName is a calendar/date/time SQL
+// function whose compound expressions (e.g. WEEKDAY(start) + 1 or
+// EXTRACT(DAY FROM start) + 1) produce unnamed derived numbers under Point 46.
+func isCalendarSQLFuncName(fnName string) bool {
+	switch strings.ToLower(fnName) {
+	case "weekday", "dayofweek", "dayofmonth", "dayofyear", "month", "hour",
+		"minute", "second", "day", "week", "weekofyear", "year", "quarter",
+		"extract", "date_part", "timestampdiff", "datediff", "unix_timestamp",
+		"to_days", "from_days", "time_to_sec", "sec_to_time":
+		return true
+	default:
+		return false
+	}
+}
+
+// arithmeticColHint extracts a column or aggregate name from a non-calendar
+// comparison expression (e.g. "balance - 100", "ABS(balance)", "COALESCE(balance, 0)",
+// "ROUND(price, 2)", "CAST(amount AS SIGNED)", or "COUNT(*)") while returning ""
+// for compound calendar/time expressions such as "WEEKDAY(start) + 1" or
+// "EXTRACT(DAY FROM start) + 1" so Point 46 unnamed expression numbers become
+// Unclear while real column arithmetic, scalar transforms, and aggregates stay
+// named and refused.
+func arithmeticColHint(expr sqlparser.Expr) string {
+	if expr == nil {
+		return ""
+	}
+	col := ""
+	hasCalendarFunc := false
+	hasAggregate := false
+	_ = sqlparser.Walk(func(n sqlparser.SQLNode) (bool, error) {
+		switch x := n.(type) {
+		case *sqlparser.ExtractFuncExpr:
+			hasCalendarFunc = true
+			return false, nil
+		case *sqlparser.FuncExpr:
+			if x != nil {
+				fn := strings.ToLower(x.Name.String())
+				if isCalendarSQLFuncName(fn) {
+					hasCalendarFunc = true
+					return false, nil
+				}
+				switch fn {
+				case "count", "sum", "avg", "min", "max":
+					hasAggregate = true
+				}
+			}
+		case *sqlparser.CountStar, *sqlparser.Count, *sqlparser.Sum, *sqlparser.Avg, *sqlparser.Min, *sqlparser.Max:
+			hasAggregate = true
+		case *sqlparser.ColName:
+			if col == "" && x != nil {
+				col = x.Name.String()
+			}
+		}
+		return true, nil
+	}, expr)
+	if hasCalendarFunc {
+		return ""
+	}
+	if col != "" {
+		return col
+	}
+	if hasAggregate {
+		return "sql_aggregate"
+	}
+	return ""
+}
+
+// lastJSONPathField extracts the trailing property name from a MySQL JSON path
+// literal such as "$.price" or "$.meta.duration_ms".
+func lastJSONPathField(path string) string {
+	s := strings.TrimSpace(path)
+	s = strings.TrimPrefix(s, "$")
+	s = strings.TrimPrefix(s, ".")
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(s, '.'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if b := strings.IndexByte(s, '['); b >= 0 {
+		s = s[:b]
+	}
+	s = strings.Trim(s, `"'`+"` ")
+	return s
+}
+
+func isMySQLPlainNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '-' || s[0] == '+' {
+		i = 1
+	}
+	if i >= len(s) {
+		return false
+	}
+	digits := 0
+	dots := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' && dots == 0 {
+			dots++
+		} else {
+			return false
+		}
+	}
+	return digits > 0
+}
+
+func mySQLNumberDigitCount(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			n++
+		}
+	}
+	return n
+}
+
+func isMySQLKnown6DigitNumber(recVal, liveVal string, opts dynamicval.Options) bool {
+	if opts.IsKnownValue != nil &&
+		((mySQLNumberDigitCount(recVal) >= 6 && opts.IsKnownValue(recVal)) ||
+			(mySQLNumberDigitCount(liveVal) >= 6 && opts.IsKnownValue(liveVal))) {
+		return true
+	}
+	if opts.IsKnownRecordedValue != nil && mySQLNumberDigitCount(liveVal) >= 6 && opts.IsKnownRecordedValue(liveVal) {
+		return true
+	}
+	if opts.SeenClear != nil &&
+		((mySQLNumberDigitCount(recVal) >= 6 && opts.SeenClear(recVal)) ||
+			(mySQLNumberDigitCount(liveVal) >= 6 && opts.SeenClear(liveVal))) {
+		return true
+	}
+	return false
 }
 
 // resolveMySQLDynamicFieldName maps a strictGate drift path (or JSON interior
 // key prefixed with "json:") to the best field name for
 // dynamicval.MatchFieldValueVerdict.
 func resolveMySQLDynamicFieldName(fieldPath string, names sqlFieldNames, attrNames []string) string {
+	name, _ := resolveMySQLDynamicField(fieldPath, names, attrNames)
+	return name
+}
+
+// resolveMySQLDynamicField also reports whether the drift path is an unnamed
+// SQL comparison expression value (Point 46, e.g. WEEKDAY(start) + 1 = 4 -> 5).
+// JSON leaves, raw unparsed SQL, INSERT VALUES, LIMIT/OFFSET, ORDER/GROUP BY,
+// and named column/aggregate expressions always return allowUnnamedNum=false.
+func resolveMySQLDynamicField(fieldPath string, names sqlFieldNames, attrNames []string) (string, bool) {
 	if key, isJSON := strings.CutPrefix(fieldPath, "json:"); isJSON {
-		return key
+		return key, false
 	}
 	if rest, ok := strings.CutPrefix(fieldPath, "body.query.literals."); ok {
 		if idx, err := strconv.Atoi(rest); err == nil && idx >= 0 && idx < len(names.litCols) {
-			return names.litCols[idx]
+			unnamed := idx < len(names.litUnnamedExpr) && names.litUnnamedExpr[idx]
+			return names.litCols[idx], unnamed
 		}
-		return ""
+		return "", false
 	}
 	if rest, ok := strings.CutPrefix(fieldPath, "body.parameters."); ok {
 		dot := strings.IndexByte(rest, '.')
 		if dot > 0 {
 			if idx, err := strconv.Atoi(rest[:dot]); err == nil && idx >= 0 && idx < len(names.paramCols) {
-				return names.paramCols[idx]
+				unnamed := idx < len(names.paramUnnamedExpr) && names.paramUnnamedExpr[idx]
+				return names.paramCols[idx], unnamed
 			}
 		}
-		return ""
+		return "", false
 	}
 	if rest, ok := strings.CutPrefix(fieldPath, "body.attributes."); ok {
 		dot := strings.IndexByte(rest, '.')
 		if dot > 0 {
 			name := rest[:dot]
 			if idx, err := strconv.Atoi(name); err == nil && idx >= 0 && idx < len(attrNames) {
-				return attrNames[idx]
+				return attrNames[idx], false
 			}
-			return name
+			return name, false
 		}
-		return ""
+		return "", false
 	}
-	return ""
+	return "", false
 }
 
 func extractLiveAttrNames(req mysql.Request) []string {
@@ -754,6 +1055,18 @@ func noticeMySQLSpentReadFallbackOnce(logger *zap.Logger, mockDb integrations.Mo
 		zap.String("statement", sqlShape))
 }
 
+func noticeMySQLAllNullParamsOnce(logger *zap.Logger, mockDb integrations.MockMemDb, sqlShape string) {
+	if logger == nil || isProbeMockDb(mockDb) {
+		return
+	}
+	key := "all_null_params:" + sqlShape
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
+		return
+	}
+	logger.Info("mysql replay notice: prepared statement recorded all parameters as NULL (known mysql-connector-python driver issue); serving each own recording once in order without repeating or lending; record again with a fixed version",
+		zap.String("statement", sqlShape))
+}
+
 func noticeMySQLDynamicLookAlikeOnce(logger *zap.Logger, mockDb integrations.MockMemDb, sqlShape string) {
 	if logger == nil {
 		return
@@ -796,10 +1109,61 @@ func noticeMySQLUserDiffOnce(logger *zap.Logger, mockDb integrations.MockMemDb, 
 		zap.String("statement", sqlShape))
 }
 
+// mysqlUnclearTracker tracks whether every VerdictUnclear leaf evaluated for a
+// candidate came exclusively from dynamicval.KindMeasured fields (Point 48).
+type mysqlUnclearTracker struct {
+	sawMeasured    bool
+	sawNonMeasured bool
+}
+
+func (t *mysqlUnclearTracker) note(v dynamicval.Verdict, kind dynamicval.Kind) {
+	if t == nil || v != dynamicval.VerdictUnclear {
+		return
+	}
+	if kind == dynamicval.KindMeasured {
+		t.sawMeasured = true
+		return
+	}
+	t.sawNonMeasured = true
+}
+
+func (t *mysqlUnclearTracker) noteNonMeasured() {
+	if t != nil {
+		t.sawNonMeasured = true
+	}
+}
+
+func (t *mysqlUnclearTracker) onlyMeasured() bool {
+	return t != nil && t.sawMeasured && !t.sawNonMeasured
+}
+
+// isMySQLStructuralUnclearReason identifies internal MySQL structural/budget
+// fallback reasons (non-measured) returned by JSON/binary/IN-list helpers.
+func isMySQLStructuralUnclearReason(reason string) bool {
+	switch reason {
+	case "json_over_limit",
+		"invalid_recorded_json",
+		"invalid_live_json",
+		"json_depth_limit",
+		"json_node_limit",
+		"unordered_limit_exceeded",
+		"json_array_unclear",
+		"binary_blob_unclear",
+		"binary_over_limit":
+		return true
+	default:
+		return false
+	}
+}
+
 // newMySQLDynamicValVerdictEvaluator builds a per-candidate three-way verdict
 // evaluator from a pinned call-level baseOpts by copying baseOpts and setting
 // RecordedAt from cand.
 func newMySQLDynamicValVerdictEvaluator(ctx context.Context, baseOpts dynamicval.Options, cand *models.Mock, names sqlFieldNames, attrNames []string) mysqlLeafEvaluator {
+	return newMySQLDynamicValVerdictEvaluatorWithTracker(ctx, baseOpts, cand, names, attrNames, nil)
+}
+
+func newMySQLDynamicValVerdictEvaluatorWithTracker(ctx context.Context, baseOpts dynamicval.Options, cand *models.Mock, names sqlFieldNames, attrNames []string, tracker *mysqlUnclearTracker) mysqlLeafEvaluator {
 	if cand == nil {
 		return nil
 	}
@@ -807,10 +1171,10 @@ func newMySQLDynamicValVerdictEvaluator(ctx context.Context, baseOpts dynamicval
 	opts.RecordedAt = cand.Spec.ReqTimestampMock
 	return func(fieldPath, recVal, liveVal string) (dynamicval.Verdict, string) {
 		if fieldPath == "body.query.template" {
-			return evaluateMySQLCompoundOrIdentPair(ctx, "table_name", recVal, liveVal, opts, true)
+			return evaluateMySQLCompoundOrIdentPairWithMode(ctx, "table_name", recVal, liveVal, opts, true, false, tracker)
 		}
-		fieldName := resolveMySQLDynamicFieldName(fieldPath, names, attrNames)
-		return evaluateMySQLCompoundOrIdentPair(ctx, fieldName, recVal, liveVal, opts, false)
+		fieldName, allowUnnamedNum := resolveMySQLDynamicField(fieldPath, names, attrNames)
+		return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, opts, false, allowUnnamedNum, tracker)
 	}
 }
 
@@ -824,6 +1188,14 @@ func newMySQLDynamicValVerdictEvaluator(ctx context.Context, baseOpts dynamicval
 // without pre- or post-dynamicval known-value filters so dynamicval owns every
 // known-value, list-order, and date/time decision in one place.
 func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool) (dynamicval.Verdict, string) {
+	return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, opts, isIdent, false, nil)
+}
+
+func evaluateMySQLCompoundOrIdentPairWithTracker(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, tracker *mysqlUnclearTracker) (dynamicval.Verdict, string) {
+	return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, opts, isIdent, false, tracker)
+}
+
+func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
 	}
@@ -836,9 +1208,13 @@ func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, li
 		lJSON := isJSONContainerString(liveVal)
 		if rJSON && lJSON {
 			leafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
-				return evaluateMySQLCompoundOrIdentPair(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false)
+				return evaluateMySQLCompoundOrIdentPairWithMode(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, tracker)
 			}
-			return sameJSONStringValueVerdict(ctx, recVal, liveVal, true, leafEval)
+			jv, jr := sameJSONStringValueVerdict(ctx, recVal, liveVal, true, leafEval)
+			if jv == dynamicval.VerdictUnclear && isMySQLStructuralUnclearReason(jr) {
+				tracker.noteNonMeasured()
+			}
+			return jv, jr
 		}
 		if rJSON != lJSON {
 			if rJSON {
@@ -856,10 +1232,20 @@ func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, li
 	// SQL table/identifier names delegate directly to the shared dynamicval
 	// helper (shared with PostgreSQL so both SQL parsers apply identical rules).
 	if isIdent {
-		return dynamicval.MatchTableNameVerdict(recVal, liveVal, opts)
+		sqlOpts := opts
+		sqlOpts.SQLName = true
+		v, reason := dynamicval.MatchTableNameVerdict(recVal, liveVal, sqlOpts)
+		tracker.note(v, dynamicval.KindNone)
+		return v, reason
 	}
 
-	v, _, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, opts)
+	v, kind, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, opts)
+	if v == dynamicval.VerdictDifferent && allowUnnamedNum && fieldName == "" &&
+		isMySQLPlainNumber(recVal) && isMySQLPlainNumber(liveVal) &&
+		!isMySQLKnown6DigitNumber(recVal, liveVal, opts) {
+		tracker.noteNonMeasured()
+		return dynamicval.VerdictUnclear, "unnamed_number"
+	}
 	if v == dynamicval.VerdictAppMinted || v == dynamicval.VerdictDifferent {
 		return v, reason
 	}
@@ -872,6 +1258,7 @@ func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, li
 	if dynamicval.MatchDelimitedRoundedTimeBucket(recVal, liveVal, opts, false) {
 		return dynamicval.VerdictAppMinted, ""
 	}
+	tracker.note(v, kind)
 	return v, reason
 }
 
@@ -1157,7 +1544,7 @@ func tablePairCouldBeDynamic(recTbl, liveTbl string) bool {
 	if hasASCIIDigitStr(recTbl) && hasASCIIDigitStr(liveTbl) {
 		return true
 	}
-	v, _ := dynamicval.MatchTableNameVerdict(recTbl, liveTbl, dynamicval.Options{})
+	v, _ := dynamicval.MatchTableNameVerdict(recTbl, liveTbl, dynamicval.Options{SQLName: true})
 	return v != dynamicval.VerdictDifferent
 }
 
