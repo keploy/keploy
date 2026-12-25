@@ -410,29 +410,34 @@ func (p *exactPlan) concurrentServing(name string) []string {
 		return nil
 	}
 	var sources [][]string
+	overlapOnly := false
 	if p.share != nil && p.share.sharing {
 		if s := p.share.cands[name]; len(s) > 0 {
 			sources = append(sources, s)
 		}
 	}
 	if s := p.overlapCandidatesFor(name); len(s) > 0 {
+		overlapOnly = len(sources) == 0
 		sources = append(sources, s)
 	}
 	if s := p.omittedCands[name]; len(s) > 0 {
+		overlapOnly = false
 		sources = append(sources, s)
 	}
 	if len(sources) == 0 {
 		return nil
 	}
-	if len(sources) == 1 && len(p.ownedSet[name]) == 0 {
+	if len(sources) == 1 && !p.hasServedOwnedByTest(name) {
+		if overlapOnly {
+			return sources[0]
+		}
 		return append([]string(nil), sources[0]...)
 	}
-	owned := p.ownedSet[name]
 	var out []string
 	var seen map[string]bool
 	for _, list := range sources {
 		for _, n := range list {
-			if n == "" || owned[n] {
+			if n == "" || p.isServedOwnedByTest(name, n) {
 				continue
 			}
 			if len(sources) > 1 {
@@ -467,7 +472,15 @@ func (sp *sharePlan) noteRun(name string, served bool) {
 // the shares read; readErr is why its consumption could not be read, nil
 // when it was.
 func (p *exactPlan) noteShares(test string, consumed []models.MockState, readErr error) {
-	if p == nil || p.share == nil || !p.share.sharing {
+	if p == nil {
+		return
+	}
+	if readErr == nil {
+		p.noteOverlapDone(test, consumed)
+	} else {
+		p.noteOverlapDone(test, nil)
+	}
+	if p.share == nil || !p.share.sharing {
 		return
 	}
 	sp := p.share

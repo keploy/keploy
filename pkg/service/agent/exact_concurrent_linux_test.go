@@ -133,6 +133,33 @@ func TestAProxyThatCannotShareRefusesSharedRecordings(t *testing.T) {
 	require.Contains(t, err.Error(), "cannot serve t the recordings it shares")
 }
 
+// Point 49b (INBOX 15:40 point 5): serveTestConcurrently MUST preserve the
+// caller's exact Concurrent order (Tier 1 -> Tier 2a -> Tier 2b -> Tier 3)
+// rather than re-sorting by ReqTimestampMock. When mock-later (recorded 10s
+// after mock-earlier for the identical request) is planned first, the real
+// HTTP matcher serves mock-later first.
+func TestServeTestConcurrentlyPreservesPlannedOrder(t *testing.T) {
+	a, p := keployTestAgent(t,
+		[]*models.Mock{
+			pingMock("mock-earlier", "/changing", "val-earlier", t0),
+			pingMock("mock-later", "/changing", "val-later", t0.Add(10*time.Second)),
+		}, nil)
+	ctx := context.Background()
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		Exact: &models.ExactServing{
+			Test:       "test-later",
+			Concurrent: []string{"mock-later", "mock-earlier"},
+		},
+	}))
+	code, body := p.call(t, "/changing")
+	require.Equal(t, 200, code)
+	require.Equal(t, "val-later", strings.TrimSpace(body), "serveTestConcurrently re-sorted Concurrent by timestamp and destroyed the 49b plan order")
+	consumed := p.mm.GetConsumedMocks()
+	require.Len(t, consumed, 1)
+	require.Equal(t, "mock-later", consumed[0].Name)
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{Exact: &models.ExactServing{}}))
+}
+
 // noShareProxy is an exact server without shared serving: an older proxy.
 type noShareProxy struct{ inner *servingProxy }
 
