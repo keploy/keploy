@@ -130,11 +130,11 @@ type KnownSet struct {
 	inboundByLive       map[[32]byte][][32]byte
 	inboundDays         map[uint32]struct{}
 	phraseWordFlags     map[uint64]uint8
-	phraseWordFirstReq  map[uint64]int64
 	phraseWordFirstResp map[uint64]int64
 	recordedPhrases     map[uint64]struct{}
 	phraseIndexCut      bool
 	recordedPhraseCut   bool
+	phraseCutReason     string
 	recordedAt          time.Time
 	mergeSeq            int64
 
@@ -142,11 +142,14 @@ type KnownSet struct {
 	frozen                  atomic.Bool
 	frozenPhraseCut         bool
 	frozenRecPhraseCut      bool
+	frozenPhraseCutReason   string
 	outsideHashes           []uint64
 	recordHashes            []uint64
 	sharedHashes            []uint64
 	answerDateHashes        []uint64
 	outsidePhraseWordHashes []uint64
+	phraseRespKeys          []uint64
+	phraseRespStartNanos    []int64
 	recordedPhraseHashes    []uint64
 	tokenKeys               []uint64
 	tokenVals               []uint64
@@ -232,11 +235,11 @@ func (s *KnownSet) Reset() {
 	clear(s.inboundByLive)
 	clear(s.inboundDays)
 	clear(s.phraseWordFlags)
-	clear(s.phraseWordFirstReq)
 	clear(s.phraseWordFirstResp)
 	clear(s.recordedPhrases)
 	s.phraseIndexCut = false
 	s.recordedPhraseCut = false
+	s.phraseCutReason = ""
 	s.recordedAt = time.Time{}
 	s.mergeSeq = 0
 	s.mu.Unlock()
@@ -453,7 +456,7 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 			}
 		}
 	}
-	s.mergePhraseWordsLocked(reqSet, respSet, reqOrder, respOrder)
+	s.mergePhraseWordsLocked(reqSet, respSet, reqOrder, respOrder, isStream)
 }
 
 func (s *KnownSet) isHashOutsideMutableLocked(h uint64) bool {
@@ -711,11 +714,17 @@ func (s *KnownSet) Add(v string) {
 }
 
 // AddInbound marks v as originating from the open test's inbound request.
+// Single-token values up to MaxJWTLen are also indexed into the phrase-word
+// table; callers passing full bodies larger than MaxJWTLen must also call
+// AddInboundTokensFromText (values above maxPhraseTextScanBytes mark the
+// phrase index cut immediately so direct oversized calls still fail closed).
 func (s *KnownSet) AddInbound(v string) {
 	s.addBit(v, originBitOutside|originBitInbound)
 	s.addInboundDaysFromValue(v)
 	if len(v) <= MaxJWTLen {
 		s.addPhraseTextOrScalar(v, true, false, false)
+	} else if len(v) > maxPhraseTextScanBytes {
+		s.markPhraseCutReason(true, false, false, phraseCutReasonTextSize)
 	}
 }
 
@@ -1812,11 +1821,14 @@ func (s *KnownSet) addRecordedBit(v string, bit uint8) {
 // body, header, DB row, broker message, etc.). Sets both FromOutside and
 // InRecordedSet even on a single occurrence. Calendar dates, year-month
 // strings, month names, bare years, timestamps, and near-clock compact
-// dates/months/weeks are never indexed.
+// dates/months/weeks are never indexed. Callers passing full bodies larger
+// than MaxJWTLen must also call AddAnswerTokensFromText.
 func (s *KnownSet) AddAnswer(v string) {
 	s.addRecordedBit(v, originBitOutside|originBitRecorded)
 	if len(v) <= MaxJWTLen {
 		s.addPhraseTextOrScalar(v, false, true, false)
+	} else if len(v) > maxPhraseTextScanBytes {
+		s.markPhraseCutReason(false, true, false, phraseCutReasonTextSize)
 	}
 }
 
@@ -1824,11 +1836,14 @@ func (s *KnownSet) AddAnswer(v string) {
 // InRecordedSet ONLY (never FromOutside), so app-minted values sent in two or
 // more outgoing calls are not misclassified as coming from outside. Calendar
 // dates, year-month strings, month names, bare years, timestamps, and
-// near-clock compact dates/months/weeks are never indexed.
+// near-clock compact dates/months/weeks are never indexed. Callers passing
+// full bodies larger than MaxJWTLen must also call AddRequestTokensFromText.
 func (s *KnownSet) AddRequest(v string) {
 	s.addRecordedBit(v, originBitRecorded)
 	if len(v) <= MaxJWTLen {
 		s.addPhraseTextOrScalar(v, false, false, true)
+	} else if len(v) > maxPhraseTextScanBytes {
+		s.markPhraseCutReason(false, false, true, phraseCutReasonTextSize)
 	}
 }
 
@@ -1843,14 +1858,20 @@ func (s *KnownSet) AddOutgoingRequest(v string) {
 // scalars (< 6 bytes), over-long values, and recording timestamps/dates so
 // response Date headers and SQL date columns never poison timestamp matching.
 // Skipped dates are recorded in answerDates for SameClockDistance, and skipped
-// pod hostnames record their Deployment prefix marker.
+// pod hostnames record their Deployment prefix marker. Phrase indexing is
+// bounded to <= MaxGeneratedPhraseLen here so large DB cells paired with
+// AddAnswerTokensFromText are not scanned twice.
 func (s *KnownSet) AddAnswerScalar(v string) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
 	if len(trimmed) > 0 {
-		s.addPhraseTextOrScalar(trimmed, false, true, false)
+		if len(trimmed) <= MaxGeneratedPhraseLen {
+			s.addPhraseTextOrScalar(trimmed, false, true, false)
+		} else if len(trimmed) > maxPhraseTextScanBytes {
+			s.markPhraseCutReason(false, true, false, phraseCutReasonTextSize)
+		}
 	}
 	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen {
 		return
@@ -1860,18 +1881,61 @@ func (s *KnownSet) AddAnswerScalar(v string) {
 
 // AddRequestScalar marks a standalone outgoing request scalar in InRecordedSet
 // only, skipping short scalars (< 6 bytes), over-long values, and timestamps.
+// Phrase indexing is bounded to <= MaxGeneratedPhraseLen here so large DB
+// cells paired with AddRequestTokensFromText are not scanned twice.
 func (s *KnownSet) AddRequestScalar(v string) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
 	if len(trimmed) > 0 {
-		s.addPhraseTextOrScalar(trimmed, false, false, true)
+		if len(trimmed) <= MaxGeneratedPhraseLen {
+			s.addPhraseTextOrScalar(trimmed, false, false, true)
+		} else if len(trimmed) > maxPhraseTextScanBytes {
+			s.markPhraseCutReason(false, false, true, phraseCutReasonTextSize)
+		}
 	}
 	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen {
 		return
 	}
 	s.addRecordedBit(trimmed, originBitRecorded)
+}
+
+// AddAnswerScalarAndTokens combines AddAnswerScalar and AddAnswerTokensFromText
+// for decoded DB cells and headers while running phrase indexing only once.
+func (s *KnownSet) AddAnswerScalarAndTokens(v string) {
+	if s == nil || s.frozen.Load() || v == "" {
+		return
+	}
+	trimmed := trimASCIIWhitespace(v)
+	if len(trimmed) >= 6 && len(trimmed) <= MaxJWTLen {
+		s.addRecordedBit(trimmed, originBitOutside|originBitRecorded)
+	}
+	extractKnownTokensWithSkippedDates(v, true, func(tok string) {
+		s.addRecordedBit(tok, originBitOutside|originBitRecorded)
+	}, func(dateTok string) {
+		s.addAnswerDate(dateTok)
+	})
+	s.addPhraseTextOrScalar(v, false, true, false)
+}
+
+// AddRequestScalarAndTokens combines AddRequestScalar and
+// AddRequestTokensFromText for decoded DB cells and headers while running
+// phrase indexing only once.
+func (s *KnownSet) AddRequestScalarAndTokens(v string) {
+	if s == nil || s.frozen.Load() || v == "" {
+		return
+	}
+	trimmed := trimASCIIWhitespace(v)
+	if len(trimmed) >= 6 && len(trimmed) <= MaxJWTLen {
+		s.addRecordedBit(trimmed, originBitRecorded)
+	}
+	extractKnownTokensWithSkippedDates(v, true, func(tok string) {
+		s.addRecordedBit(tok, originBitRecorded)
+	}, func(dateTok string) {
+		s.addRequestDate(dateTok)
+	})
+	s.addPhraseTextOrScalar(v, false, false, true)
 }
 
 // MergeOutsideFrom merges all FromOutside hashes and directed inbound pairs
@@ -1882,7 +1946,9 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 	}
 	var src []uint64
 	var srcPhraseWords []uint64
+	var srcPhraseResp []uint64
 	var srcPhraseCut bool
+	var srcPhraseCutReason string
 	var srcPairs [][32]byte
 	var srcFieldPairs [][32]byte
 	var srcFields [][32]byte
@@ -1892,7 +1958,9 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 	if other.frozen.Load() {
 		src = other.outsideHashes
 		srcPhraseWords = other.outsidePhraseWordHashes
+		srcPhraseResp = other.phraseRespKeys
 		srcPhraseCut = other.frozenPhraseCut
+		srcPhraseCutReason = other.frozenPhraseCutReason
 		srcPairs = other.frozenInboundPairs
 		srcFieldPairs = other.frozenInboundFieldPairs
 		srcFields = other.frozenInboundFields
@@ -1904,7 +1972,9 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 		if other.frozen.Load() {
 			src = other.outsideHashes
 			srcPhraseWords = other.outsidePhraseWordHashes
+			srcPhraseResp = other.phraseRespKeys
 			srcPhraseCut = other.frozenPhraseCut
+			srcPhraseCutReason = other.frozenPhraseCutReason
 			srcPairs = other.frozenInboundPairs
 			srcFieldPairs = other.frozenInboundFieldPairs
 			srcFields = other.frozenInboundFields
@@ -1913,6 +1983,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			srcDays = other.frozenInboundDays
 		} else {
 			srcPhraseCut = other.phraseIndexCut
+			srcPhraseCutReason = other.phraseCutReason
 			src = make([]uint64, 0, len(other.flags))
 			for h := range other.flags {
 				if other.isHashOutsideMutableLocked(h) {
@@ -1921,10 +1992,16 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			}
 			if len(other.phraseWordFlags) > 0 {
 				srcPhraseWords = make([]uint64, 0, len(other.phraseWordFlags))
-				for h := range other.phraseWordFlags {
-					if other.isPhraseWordOutsideMutableLocked(h) {
+				for h, f := range other.phraseWordFlags {
+					if f&originBitOutside != 0 {
 						srcPhraseWords = append(srcPhraseWords, h)
 					}
+				}
+			}
+			if len(other.phraseWordFirstResp) > 0 {
+				srcPhraseResp = make([]uint64, 0, len(other.phraseWordFirstResp))
+				for h := range other.phraseWordFirstResp {
+					srcPhraseResp = append(srcPhraseResp, h)
 				}
 			}
 			if len(other.inboundPairs) > 0 {
@@ -2024,16 +2101,22 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 				s.inboundDays[d] = struct{}{}
 			}
 		}
-		if len(srcPhraseWords) > 0 {
+		if len(srcPhraseWords) > 0 || len(srcPhraseResp) > 0 {
 			if s.phraseWordFlags == nil {
-				s.phraseWordFlags = make(map[uint64]uint8, len(srcPhraseWords))
+				s.phraseWordFlags = make(map[uint64]uint8, len(srcPhraseWords)+len(srcPhraseResp))
 			}
 			for _, h := range srcPhraseWords {
+				s.phraseWordFlags[h] |= originBitOutside | originBitInbound
+			}
+			for _, h := range srcPhraseResp {
 				s.phraseWordFlags[h] |= originBitOutside | originBitInbound
 			}
 		}
 		if srcPhraseCut {
 			s.phraseIndexCut = true
+			if s.phraseCutReason == "" && srcPhraseCutReason != "" {
+				s.phraseCutReason = srcPhraseCutReason
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -2813,6 +2896,23 @@ func (s *KnownSet) Len() int {
 	return len(s.flags)
 }
 
+// PhraseLen returns the number of mutable phrase-index entries currently held
+// in s (used to bound scratch map retention between mocks).
+func (s *KnownSet) PhraseLen() int {
+	if s == nil {
+		return 0
+	}
+	if s.frozen.Load() {
+		return len(s.outsidePhraseWordHashes) + len(s.phraseRespKeys) + len(s.recordedPhraseHashes)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return len(s.outsidePhraseWordHashes) + len(s.phraseRespKeys) + len(s.recordedPhraseHashes)
+	}
+	return len(s.phraseWordFlags) + len(s.phraseWordFirstResp) + len(s.recordedPhrases)
+}
+
 func containsSortedUint64(sorted []uint64, target uint64) bool {
 	_, found := slices.BinarySearch(sorted, target)
 	return found
@@ -3338,7 +3438,9 @@ func isTemplateExcludedDateScalar(s string) bool {
 		}
 	}
 	// Standard HTTP date headers (RFC1123 / RFC1123Z / RFC850 / ANSIC).
-	if len(s) >= 24 && len(s) <= 40 {
+	// Every layout contains spaces, so skip space-less tokens (e.g. 36-byte UUIDs)
+	// before invoking time.Parse.
+	if len(s) >= 24 && len(s) <= 40 && strings.IndexByte(s, ' ') >= 0 {
 		for _, layout := range [4]string{time.RFC1123, time.RFC1123Z, time.RFC850, time.ANSIC} {
 			if _, err := time.Parse(layout, s); err == nil {
 				return true
