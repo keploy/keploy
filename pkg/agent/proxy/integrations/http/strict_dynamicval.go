@@ -58,7 +58,6 @@ type dynamicMatchCandidate struct {
 	anyUnclear              bool
 	unclearCount            int
 	equalLeaves             int
-	sameDistLeaves          int
 	anyEarlierAnswerUnclear bool
 	allUnclearIndexIncomp   bool
 	unclearAllPlainOpaque   bool
@@ -105,7 +104,6 @@ type dynamicValTestBindings struct {
 	liveToRec      map[string]string
 	lookalikeMocks map[string]struct{}
 	liveAnswers    map[[32]byte]liveAnswerEntry
-	liveReadByDate map[[32]byte]liveAnswerEntry
 	hooked         bool
 }
 
@@ -115,6 +113,7 @@ type servedInReplayTracker struct {
 	mu        sync.RWMutex
 	lastEpoch uint64
 	served    map[string]struct{}
+	hooked    bool
 }
 
 func servedInReplayFor(mockDb integrations.MockMemDb) *servedInReplayTracker {
@@ -136,11 +135,28 @@ func servedInReplayFor(mockDb integrations.MockMemDb) *servedInReplayTracker {
 		return nil
 	}
 	tr.mu.Lock()
+	if epoch < tr.lastEpoch {
+		tr.mu.Unlock()
+		return nil
+	}
 	if epoch > tr.lastEpoch {
 		tr.lastEpoch = epoch
 		tr.served = nil
 	}
+	needHook := !tr.hooked
+	if needHook {
+		tr.hooked = true
+	}
 	tr.mu.Unlock()
+	if needHook {
+		integrations.WhenRestaged(mockDb, servedInReplaySlot{}, func() {
+			tr.mu.Lock()
+			tr.lastEpoch = 0
+			tr.served = nil
+			tr.hooked = false
+			tr.mu.Unlock()
+		})
+	}
 	return tr
 }
 
@@ -756,7 +772,6 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 			st.liveToRec = nil
 			st.lookalikeMocks = nil
 			st.liveAnswers = nil
-			st.liveReadByDate = nil
 			st.hooked = false
 			st.mu.Unlock()
 		})
@@ -786,7 +801,6 @@ func (b *dynamicValTestBindings) snapshot(testStamp uint64) dynamicBindingSnapsh
 			b.liveToRec = nil
 			b.lookalikeMocks = nil
 			b.liveAnswers = nil
-			b.liveReadByDate = nil
 		}
 		b.mu.Unlock()
 	}
@@ -808,7 +822,6 @@ func (b *dynamicValTestBindings) recordLookalikeAnswer(testStamp uint64, mockNam
 		b.liveToRec = nil
 		b.lookalikeMocks = nil
 		b.liveAnswers = nil
-		b.liveReadByDate = nil
 	}
 	if mockName != "" {
 		if b.lookalikeMocks == nil {
@@ -847,60 +860,12 @@ func (b *dynamicValTestBindings) wasLookalikeClaim(testStamp uint64, mockName st
 	return ok
 }
 
-func (b *dynamicValTestBindings) recordLiveReadByDate(testStamp uint64, dateKey [32]byte, hasKey bool, rec, answered *models.Mock, pairs []dynamicEchoPair) {
-	if b == nil || testStamp == 0 || !hasKey || rec == nil || answered == nil {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if testStamp < b.testStamp {
-		return
-	}
-	if testStamp > b.testStamp {
-		b.testStamp = testStamp
-		b.recToLive = nil
-		b.liveToRec = nil
-		b.lookalikeMocks = nil
-		b.liveAnswers = nil
-		b.liveReadByDate = nil
-	}
-	if b.liveReadByDate == nil {
-		b.liveReadByDate = make(map[[32]byte]liveAnswerEntry, 16)
-	}
-	if len(b.liveReadByDate) < maxLiveAnswerEntriesPerTest {
-		var pairsCopy []dynamicEchoPair
-		if len(pairs) > 0 {
-			pairsCopy = append([]dynamicEchoPair(nil), pairs...)
-		}
-		b.liveReadByDate[dateKey] = liveAnswerEntry{
-			rec:      rec,
-			answered: answered.ShallowCopy(),
-			pairs:    pairsCopy,
-		}
-	}
-}
-
-func (b *dynamicValTestBindings) lookupLiveReadByDate(testStamp uint64, dateKey [32]byte, hasKey bool) (liveAnswerEntry, bool) {
-	if b == nil || testStamp == 0 || !hasKey {
-		return liveAnswerEntry{}, false
-	}
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.testStamp != testStamp || len(b.liveReadByDate) == 0 {
-		return liveAnswerEntry{}, false
-	}
-	entry, ok := b.liveReadByDate[dateKey]
-	if !ok || entry.answered == nil {
-		return liveAnswerEntry{}, false
-	}
-	entry.answered = entry.answered.ShallowCopy()
-	return entry, true
-}
-
-// lookupSecondRoundDateRead returns the earlier in-test answer for a GET/HEAD
-// carrying the same live dates when no unserved recording remains for the call.
+// lookupExactLiveReadRepeat returns the earlier in-test answer for an exact
+// repeat of a GET/HEAD request (keyed by liveCallRepeatKey: whole method,
+// host/destination, path, query, body, authid login, and request-meaning
+// headers, with no placeholders) after normal repeat doors have missed.
 // Never fires for writes, message deliveries, or outside-test calls.
-func lookupSecondRoundDateRead(input *req, live destination, mockDb integrations.MockMemDb) *models.Mock {
+func lookupExactLiveReadRepeat(input *req, live destination, mockDb integrations.MockMemDb) *models.Mock {
 	if input == nil || (input.method != "GET" && input.method != "HEAD") {
 		return nil
 	}
@@ -908,105 +873,15 @@ func lookupSecondRoundDateRead(input *req, live destination, mockDb integrations
 	if bindingStore == nil || testStamp == 0 {
 		return nil
 	}
-	dk, hasDK := liveReadDateRepeatKey(input, live)
-	if !hasDK {
+	lk, hasLK := liveCallRepeatKey(input, live)
+	if !hasLK {
 		return nil
 	}
-	prevDate, hitDate := bindingStore.lookupLiveReadByDate(testStamp, dk, true)
-	if !hitDate || prevDate.answered == nil || models.IsMessageDelivery(prevDate.rec) || models.IsMessageDelivery(prevDate.answered) {
+	prev, hit := bindingStore.lookupLiveAnswer(testStamp, lk, true)
+	if !hit || prev.answered == nil || models.IsMessageDelivery(prev.rec) || models.IsMessageDelivery(prev.answered) {
 		return nil
 	}
-	return prevDate.answered
-}
-
-// liveReadDateRepeatKey builds a canonical key over (method, destination, path
-// shape, static query params, and all calendar-date / timestamp tokens carried
-// by the live READ), omitting per-call random IDs so when no unserved recording
-// remains inside a test, a repeated READ with the same live dates gets the
-// recording it got before.
-func liveReadDateRepeatKey(input *req, live destination) ([32]byte, bool) {
-	if input == nil || input.url == nil || (input.method != "GET" && input.method != "HEAD") {
-		return [32]byte{}, false
-	}
-	var dateTokens []string
-	var staticQuery []string
-	segs := strings.Split(input.url.Path, "/")
-	for i, seg := range segs {
-		if isClockDateOrTimeToken(seg) {
-			dateTokens = append(dateTokens, "p"+strconv.Itoa(i)+"="+seg)
-		}
-	}
-	if input.url.RawQuery != "" {
-		q := input.url.Query()
-		keys := make([]string, 0, len(q))
-		for k := range q {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			for _, v := range q[k] {
-				if isClockDateOrTimeToken(v) {
-					dateTokens = append(dateTokens, "q:"+k+"="+v)
-				} else if !isRandomOpaqueIDToken(v) {
-					staticQuery = append(staticQuery, "s:"+k+"="+v)
-				}
-			}
-		}
-	}
-	if len(dateTokens) == 0 {
-		return [32]byte{}, false
-	}
-	h := sha256.New()
-	_, _ = h.Write([]byte(input.method))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(live.host))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(live.key))
-	_, _ = h.Write([]byte{0})
-	for i, seg := range segs {
-		if i > 0 {
-			_, _ = h.Write([]byte{'/'})
-		}
-		if isClockDateOrTimeToken(seg) || isRandomOpaqueIDToken(seg) {
-			_, _ = h.Write([]byte{'*'})
-		} else {
-			_, _ = h.Write([]byte(seg))
-		}
-	}
-	_, _ = h.Write([]byte{0})
-	for _, dt := range dateTokens {
-		_, _ = h.Write([]byte(dt))
-		_, _ = h.Write([]byte{0})
-	}
-	for _, sq := range staticQuery {
-		_, _ = h.Write([]byte(sq))
-		_, _ = h.Write([]byte{0})
-	}
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out, true
-}
-
-func isRandomOpaqueIDToken(v string) bool {
-	if len(v) < 16 {
-		return false
-	}
-	if dynamicval.IsUUID(v) {
-		return true
-	}
-	hexRun := 0
-	for i := 0; i < len(v); i++ {
-		c := v[i]
-		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
-			hexRun++
-			if hexRun >= 16 {
-				return true
-			}
-		} else {
-			hexRun = 0
-		}
-	}
-	return len(v) >= 32
+	return prev.answered
 }
 
 func (b *dynamicValTestBindings) lookupLiveAnswer(testStamp uint64, liveKey [32]byte, hasLiveKey bool) (liveAnswerEntry, bool) {
@@ -1041,7 +916,6 @@ func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPai
 		b.liveToRec = nil
 		b.lookalikeMocks = nil
 		b.liveAnswers = nil
-		b.liveReadByDate = nil
 	}
 	if b.recToLive == nil {
 		b.recToLive = make(map[string]string, len(pairs))
@@ -1241,15 +1115,16 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			noPrint := func() (uint64, bool) { return 0, false }
 			if look, okLook, lErr := h.strictIx.of(ctx, baseStoreOf(ctx, mockDb), mockDb, n, sieve, input, false, false, noPrint); lErr == nil && okLook && look.ix != nil {
 				pk := sieve.method + " " + sieve.masked
+				dynKey := dynExactBucketKey(sieve.method, sieve.masked)
 				if look.shared && look.ownedIx != nil && len(look.ownedIx.byURL[sieve.method]) == 0 && len(look.ownedIx.byKey[pk]) >= 2 {
 					if b, bErr := look.ownedIx.equalLeafBucketFor(ctx, pk, look.ownedAll, n); bErr == nil && b != nil {
 						exactELB = b
-						exactELBKey = "dyn:" + pk
+						exactELBKey = dynKey
 					}
 				} else if !look.shared && len(look.ix.wild[sieve.method]) == 0 && len(look.ix.byPath[pk]) >= 2 {
 					if b, bErr := look.ix.equalLeafBucketFor(ctx, pk, n); bErr == nil && b != nil {
 						exactELB = b
-						exactELBKey = "dyn:" + pk
+						exactELBKey = dynKey
 					}
 				}
 			}
@@ -1343,7 +1218,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		var elb *equalLeafBucket
 		if !hasEnvRewrites && len(cands) >= 2 {
 			var elbErr error
-			if exactELB != nil && (cursorKey == exactELBKey || cursorKey == "") {
+			if exactELB != nil && cursorKey != "" && cursorKey == exactELBKey {
 				elb = exactELB
 			} else if dynIx != nil && strings.HasPrefix(cursorKey, "dyn:") {
 				pk := strings.TrimPrefix(cursorKey, "dyn:")
@@ -1361,7 +1236,10 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 				elb, elbErr = metaIx.equalLeafBucketFor(ctx, metaPK, full, n)
 			} else if len(cands) > 16 {
-				elb, elbErr = buildEqualLeafBucket(ctx, cands, nil, n)
+				routeCands := filterDynamicRouteCandidates(cands, input.method, livePath, liveQuery, n, hasEnvRewrites)
+				if len(routeCands) > 16 {
+					elb, elbErr = buildEqualLeafBucket(ctx, routeCands, nil, n)
+				}
 			}
 			if elbErr != nil {
 				return elbErr
@@ -1370,7 +1248,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 
 		var seen map[*models.Mock]struct{}
 		judgedSteps := 0
-		evalOne := func(m *models.Mock, equalLeaves, sameDistLeaves, maxEqual int, cursorUnserved bool, sourceELB *equalLeafBucket) (stopNow bool, err error) {
+		evalOne := func(m *models.Mock, nonDateEqualLeaves, maxEqual int, cursorUnserved bool, sourceELB *equalLeafBucket) (stopNow bool, err error) {
 			if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 				return false, nil
 			}
@@ -1432,8 +1310,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			if !ok {
 				return false, nil
 			}
-			cand.equalLeaves = equalLeaves
-			cand.sameDistLeaves = sameDistLeaves
+			cand.equalLeaves = nonDateEqualLeaves
 			if appMadeOwnOnly {
 				if cand.hasClockMismatch {
 					return false, nil
@@ -1442,18 +1319,11 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					return false, nil
 				}
 			}
-			// Outside-test / unowned recordings whose only difference is a
-			// date/time at a mismatched clock distance (e.g. recorded -1h vs
-			// live now on an extra write X, X+1s, Y) must never answer a call
-			// at a different clock distance.
-			if cand.hasClockMismatch && !cand.hasNonDateOrTimeDiff && (integrations.InBackground(mockDb, m.Name) || (own != nil && !own(m))) {
-				return false, nil
-			}
 			if cand.anyUnclear {
 				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs {
 					return false, nil
 				}
-				if (cand.unclearInURL || cand.hasClockMismatch) && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
+				if cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
 					return false, nil
 				}
 				unclearCands = append(unclearCands, cand)
@@ -1480,7 +1350,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			if sourceELB != nil {
 				claimedELB = sourceELB
 			}
-			if !cand.hasNonDateOrTimeDiff && (cand.hasClockMismatch || (cand.allTimeDiffs && !cand.exactTZTimeDiffs)) {
+			if cand.hasClockMismatch || (!cand.hasNonDateOrTimeDiff && cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
 				return false, nil
 			}
 			if canUnbeatableStop(m, isOwn, cursorUnserved) {
@@ -1505,6 +1375,12 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			}
 			isEligible := func(m *models.Mock, requireUnserved bool) bool {
 				if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
+					return false
+				}
+				if string(m.Spec.HTTPReq.Method) != input.method {
+					return false
+				}
+				if !hasEnvRewrites && !mayFitDynamicRoute(livePath, liveQuery, m, n) {
 					return false
 				}
 				if isExcluded != nil && isExcluded(m) {
@@ -1539,7 +1415,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					if pi&15 == 0 && ctx.Err() != nil {
 						return ctx.Err()
 					}
-					stop, err := evalOne(prop.mock, prop.equalLeaves, prop.sameDistLeaves, maxEq, requireUnserved || isCursorUnserved(prop.mock), elb)
+					stop, err := evalOne(prop.mock, prop.nonDateEqualLeaves, maxEq, requireUnserved || isCursorUnserved(prop.mock), elb)
 					if err != nil {
 						return err
 					}
@@ -1603,6 +1479,142 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					return err
 				}
 			}
+			if elb == exactELB && !brokeEarly && !appMadeOwnOnly {
+				// exactELB holds only the open test's own recordings (or exact
+				// store index); any eligible candidates in cands outside
+				// exactELB (such as start-up / worker / session recordings on
+				// the same path, e.g. AWS STS POST / beside own DynamoDB
+				// POST /) must still be judged whenever exactELB did not stop
+				// early.
+				var remCands []*models.Mock
+				for _, m := range cands {
+					if m == nil {
+						continue
+					}
+					if _, inELB := exactELB.recIndex[m]; inELB {
+						continue
+					}
+					if seen != nil {
+						if _, dup := seen[m]; dup {
+							continue
+						}
+					}
+					remCands = append(remCands, m)
+				}
+				if len(remCands) > 0 {
+					if len(appCands) == 0 && len(unclearCands) == 0 {
+						judgedSteps = 0
+					}
+					if judgedSteps < maxDynamicJudgeSteps {
+						if len(remCands) > 16 && !hasEnvRewrites {
+							var remELB *equalLeafBucket
+							var remErr error
+							if dynIx != nil && strings.HasPrefix(cursorKey, "dyn:") {
+								remKey := "rem:" + strings.TrimPrefix(cursorKey, "dyn:")
+								remELB, remErr = dynIx.equalLeafBucketFor(ctx, remKey, remCands, n)
+							} else {
+								remELB, remErr = buildEqualLeafBucket(ctx, remCands, nil, n)
+							}
+							if remErr != nil {
+								return remErr
+							}
+							if remELB != nil {
+								remSkipped := false
+								remEligible := func(m *models.Mock, reqUnserved bool) bool {
+									if seen != nil {
+										if _, dup := seen[m]; dup {
+											return false
+										}
+									}
+									if !isEligible(m, false) {
+										return false
+									}
+									if reqUnserved && !isCursorUnserved(m) {
+										remSkipped = true
+										return false
+									}
+									return true
+								}
+								runRemProposals := func(props []equalLeafProposal, maxEq int, reqUnserved bool) error {
+									for pi, prop := range props {
+										if judgedSteps >= maxDynamicJudgeSteps {
+											break
+										}
+										if pi&15 == 0 && ctx.Err() != nil {
+											return ctx.Err()
+										}
+										stop, err := evalOne(prop.mock, prop.nonDateEqualLeaves, maxEq, reqUnserved || isCursorUnserved(prop.mock), remELB)
+										if err != nil {
+											return err
+										}
+										if stop {
+											break
+										}
+									}
+									return nil
+								}
+								remBudget := maxDynamicJudgeSteps - judgedSteps
+								remProps, remMaxEq := remELB.propose(ctx, cursorStamp, leaves, func(m *models.Mock) bool {
+									return remEligible(m, requireUnserved)
+								}, remBudget)
+								if err := runRemProposals(remProps, remMaxEq, requireUnserved); err != nil {
+									return err
+								}
+								if len(appCands) == 0 && len(unclearCands) == 0 && remSkipped {
+									judgedSteps = 0
+									satProps, satMaxEq := remELB.propose(ctx, 0, leaves, func(m *models.Mock) bool {
+										return remEligible(m, false)
+									}, maxDynamicJudgeSteps)
+									if err := runRemProposals(satProps, satMaxEq, false); err != nil {
+										return err
+									}
+								}
+							}
+						} else {
+							remSkipped := false
+							scanRem := func(reqUnserved bool) error {
+								for i, m := range remCands {
+									if judgedSteps >= maxDynamicJudgeSteps {
+										break
+									}
+									if i&63 == 0 && ctx.Err() != nil {
+										return ctx.Err()
+									}
+									if seen != nil {
+										if _, dup := seen[m]; dup {
+											continue
+										}
+									}
+									if !isEligible(m, false) {
+										continue
+									}
+									if reqUnserved && !isCursorUnserved(m) {
+										remSkipped = true
+										continue
+									}
+									stop, err := evalOne(m, 0, -1, reqUnserved || isCursorUnserved(m), nil)
+									if err != nil {
+										return err
+									}
+									if stop {
+										break
+									}
+								}
+								return nil
+							}
+							if err := scanRem(requireUnserved); err != nil {
+								return err
+							}
+							if len(appCands) == 0 && len(unclearCands) == 0 && remSkipped {
+								judgedSteps = 0
+								if err := scanRem(false); err != nil {
+									return err
+								}
+							}
+						}
+					}
+				}
+			}
 			return nil
 		}
 
@@ -1645,7 +1657,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					skippedAny = true
 					continue
 				}
-				stop, err := evalOne(m, 0, 0, -1, cursorUnserved, nil)
+				stop, err := evalOne(m, 0, -1, cursorUnserved, nil)
 				if err != nil {
 					return err
 				}
@@ -1678,23 +1690,35 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			}
 		}
 		if len(appCands) == 0 && !brokeEarly {
-			segBucket := dynIx.segCountBucket(input.method, livePath)
+			segBucket := filterDynamicRouteCandidates(dynIx.segCountBucket(input.method, livePath), input.method, livePath, liveQuery, n, hasEnvRewrites)
 			if len(segBucket) > 0 {
 				skipMasked := ""
 				if len(exactBucket) > 0 {
 					skipMasked = strings.TrimPrefix(maskURLNoise(livePath, n.url), "/")
 				}
-				segKey := "seg:" + input.method + " " + strconv.Itoa(countPathSegments(livePath))
-				if err := evaluateCandidates(segBucket, segKey, len(pool) > 16, skipMasked); err != nil {
-					if errors.Is(err, errClockRuleOnlyDiff) {
-						return nil, nil, false, nil
+				hasSegCand := skipMasked == ""
+				if !hasSegCand {
+					for _, m := range segBucket {
+						rp, _ := recordedStrictURL(m)
+						if strings.TrimPrefix(maskURLNoise(rp, n.url), "/") != skipMasked {
+							hasSegCand = true
+							break
+						}
 					}
-					return nil, nil, false, err
+				}
+				if hasSegCand {
+					segKey := dynSegBucketKey(input.method, livePath, liveQuery, n)
+					if err := evaluateCandidates(segBucket, segKey, len(pool) > 16, skipMasked); err != nil {
+						if errors.Is(err, errClockRuleOnlyDiff) {
+							return nil, nil, false, nil
+						}
+						return nil, nil, false, err
+					}
 				}
 			}
 		}
 		if len(appCands) == 0 && !brokeEarly {
-			wildBucket := dynIx.wildBucket(input.method)
+			wildBucket := filterDynamicRouteCandidates(dynIx.wildBucket(input.method), input.method, livePath, liveQuery, n, hasEnvRewrites)
 			if len(wildBucket) > 0 {
 				if err := evaluateCandidates(wildBucket, "", len(pool) > 16, ""); err != nil {
 					if errors.Is(err, errClockRuleOnlyDiff) {
@@ -1705,7 +1729,12 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			}
 		}
 	} else {
-		if err := evaluateCandidates(pool, "", !hasEnvRewrites, ""); err != nil {
+		poolCands := filterDynamicRouteCandidates(pool, input.method, livePath, liveQuery, n, hasEnvRewrites)
+		poolKey := ""
+		if exactELB != nil && !hasEnvRewrites {
+			poolKey = exactELBKey
+		}
+		if err := evaluateCandidates(poolCands, poolKey, !hasEnvRewrites, ""); err != nil {
 			if errors.Is(err, errClockRuleOnlyDiff) {
 				return nil, nil, false, nil
 			}
@@ -1755,20 +1784,17 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	}
 	if isUnclear && len(chosen) > 1 {
 		minUnclear := chosen[0].unclearCount
-		maxSameDist := chosen[0].sameDistLeaves
 		maxEqual := chosen[0].equalLeaves
 		for _, c := range chosen[1:] {
 			if c.unclearCount < minUnclear ||
-				(c.unclearCount == minUnclear && c.sameDistLeaves > maxSameDist) ||
-				(c.unclearCount == minUnclear && c.sameDistLeaves == maxSameDist && c.equalLeaves > maxEqual) {
+				(c.unclearCount == minUnclear && c.equalLeaves > maxEqual) {
 				minUnclear = c.unclearCount
-				maxSameDist = c.sameDistLeaves
 				maxEqual = c.equalLeaves
 			}
 		}
 		var best []dynamicMatchCandidate
 		for _, c := range chosen {
-			if c.unclearCount == minUnclear && c.sameDistLeaves == maxSameDist && c.equalLeaves == maxEqual {
+			if c.unclearCount == minUnclear && c.equalLeaves == maxEqual {
 				best = append(best, c)
 			}
 		}
@@ -1872,20 +1898,16 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			}
 		}
 		if len(fits) > 1 {
-			maxSameDist := candByMock[fits[0]].sameDistLeaves
 			maxEqual := candByMock[fits[0]].equalLeaves
 			for _, m := range fits[1:] {
-				c := candByMock[m]
-				if c.sameDistLeaves > maxSameDist || (c.sameDistLeaves == maxSameDist && c.equalLeaves > maxEqual) {
-					maxSameDist = c.sameDistLeaves
+				if c := candByMock[m]; c.equalLeaves > maxEqual {
 					maxEqual = c.equalLeaves
 				}
 			}
-			if maxSameDist > 0 || maxEqual > 0 {
+			if maxEqual > 0 {
 				var bestEq []*models.Mock
 				for _, m := range fits {
-					c := candByMock[m]
-					if c.sameDistLeaves == maxSameDist && c.equalLeaves == maxEqual {
+					if candByMock[m].equalLeaves == maxEqual {
 						bestEq = append(bestEq, m)
 					}
 				}
@@ -1984,9 +2006,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		emitHeaderNotice(served)
 	}
 	if claimedELB != nil {
-		consumed := integrations.ExactServing(mockDb) ||
-			(statefulMocks && picked.TestModeInfo.Consume == models.ConsumeCursorSaturate) ||
-			!isRead
+		consumed := (picked.TestModeInfo.Lifetime == models.LifetimePerTest && picked.TestModeInfo.Consume != models.ConsumeReuse &&
+			(integrations.ExactServing(mockDb) || provenswitch.On() || !isRead)) ||
+			(statefulMocks && picked.TestModeInfo.Consume == models.ConsumeCursorSaturate)
 		if consumed {
 			claimedELB.noteClaimed(cursorStamp, picked)
 		}
@@ -2003,11 +2025,6 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	if served != nil {
 		lk, hasLK := liveCallRepeatKey(input, live)
 		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, lk, hasLK, picked, served, cand.pairs)
-		if isRead {
-			if dk, hasDK := liveReadDateRepeatKey(input, live); hasDK {
-				bindingStore.recordLiveReadByDate(testStamp, dk, true, picked, served, cand.pairs)
-			}
-		}
 	}
 
 	if h.Logger != nil && pairsTracker != nil {
@@ -2118,7 +2135,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 			continue
 		}
 		if cand.anyUnclear {
-			if (cand.unclearInURL || cand.hasClockMismatch) && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
+			if cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(mockDb, m.Name) {
 				continue
 			}
 			unclearCands = append(unclearCands, cand)
@@ -2199,6 +2216,79 @@ func (h *HTTP) strictDynamicRepeatRead(
 		}
 	}
 	return nil
+}
+
+// filterDynamicRouteCandidates narrows cands to recordings whose HTTP method
+// and dynamic route shape can fit the live request, preserving recorded order
+// with zero allocations when every candidate already fits.
+func filterDynamicRouteCandidates(cands []*models.Mock, method, livePath string, liveQuery url.Values, n strictNoise, hasEnvRewrites bool) []*models.Mock {
+	if len(cands) == 0 {
+		return nil
+	}
+	var out []*models.Mock
+	for i, m := range cands {
+		if m != nil && m.Spec.HTTPReq != nil && string(m.Spec.HTTPReq.Method) == method &&
+			(hasEnvRewrites || mayFitDynamicRoute(livePath, liveQuery, m, n)) {
+			if out != nil {
+				out = append(out, m)
+			}
+			continue
+		}
+		if out == nil {
+			out = make([]*models.Mock, i, len(cands)-1)
+			copy(out, cands[:i])
+		}
+	}
+	if out == nil {
+		return cands
+	}
+	return out
+}
+
+// dynSegBucketKey returns a route-scoped cache key for segBucket so distinct
+// routes sharing a method and segment count (e.g. POST /v1/charges vs
+// POST /v1/batch) never share a cached equal-leaf bucket, while requests
+// differing only in dynamic path segments (e.g. UUIDs) share one bucket.
+func dynSegBucketKey(method, livePath string, liveQuery url.Values, n strictNoise) string {
+	if len(n.url) > 0 {
+		return "seg:" + method + "\x00url\x00" + strconv.Itoa(countPathSegments(livePath))
+	}
+	var sb strings.Builder
+	sb.Grow(len(method) + len(livePath) + 16)
+	sb.WriteString("seg:")
+	sb.WriteString(method)
+	sb.WriteByte('\x00')
+	segs := strings.Split(livePath, "/")
+	for i, s := range segs {
+		if i > 0 {
+			sb.WriteByte('/')
+		}
+		if s == "" || isStaticRouteSegment(s) {
+			sb.WriteString(s)
+		} else {
+			sb.WriteByte('*')
+		}
+	}
+	if len(liveQuery) > 0 {
+		var keys []string
+		for k := range liveQuery {
+			if isKeployQueryKey(k) {
+				continue
+			}
+			keys = append(keys, k)
+		}
+		if len(keys) > 0 {
+			sort.Strings(keys)
+			sb.WriteString("\x00?")
+			for i, k := range keys {
+				if i > 0 {
+					sb.WriteByte('\x00')
+				}
+				sb.WriteString(k)
+			}
+		}
+	}
+	return sb.String()
 }
 
 // mayFitDynamicRoute rejects off-route recordings in O(1) before invoking
@@ -2721,11 +2811,6 @@ func (s *dynamicEvalState) noteUnclearKindMoved(field, reason string, kind dynam
 		s.unclearField = field
 		s.unclearReason = reason
 	}
-}
-
-func isMovedClockTimePair(fieldPath, recVal, liveVal string, opts dynamicval.Options) bool {
-	moved, _ := isMovedClockTimePairExact(fieldPath, recVal, liveVal, opts)
-	return moved
 }
 
 func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicval.Options) (moved, exactTZ bool) {
@@ -5802,13 +5887,25 @@ func (s *dynamicEvalState) evalPlainTextBody(prefix string, recBytes, liveBytes 
 					}
 				}
 				if len(diffIdx) > 0 && len(diffIdx) <= 16 {
+					prevRefusal := s.refusalReason
+					prevPlace := s.refusalPlace
+					allLinesOK := true
 					for _, idx := range diffIdx {
 						linePath := prefix + ".line[" + strconv.Itoa(idx) + "]"
 						if !s.evalValuePair(linePath, strings.TrimSpace(rLines[idx]), strings.TrimSpace(lLines[idx]), opts, bindings) {
-							return false
+							allLinesOK = false
+							break
 						}
 					}
-					return true
+					if allLinesOK {
+						return true
+					}
+					// Cut lines of a large plain text must not refuse when the
+					// whole-text judge above did not return Different: fall
+					// through to Unclear so the call is ranked and served with
+					// a notice consistently with <= 64 KB texts.
+					s.refusalReason = prevRefusal
+					s.refusalPlace = prevPlace
 				}
 			}
 		}

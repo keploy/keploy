@@ -813,6 +813,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						}
 					}
 				}
+				if !ok && exactForCall && !opts.NoiseStrict() && reqCtx.Err() == nil &&
+					(input.method == http.MethodGet || input.method == http.MethodHead) {
+					if exactPrev := lookupExactLiveReadRepeat(input, liveDestination(reqCtx, input), db); exactPrev != nil {
+						stub, ok, diag, lmiss, repeat = exactPrev, true, nil, nil, true
+					}
+				}
 				if !ok && exactForCall && !provenswitch.On() && !opts.NoiseStrict() && reqCtx.Err() == nil &&
 					(input.method == http.MethodGet || input.method == http.MethodHead) {
 					repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)

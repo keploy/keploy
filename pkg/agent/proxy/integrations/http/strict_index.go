@@ -964,8 +964,55 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		return outCtx, nil, false, 0, 0, nil
 	}
 	if !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, db) {
-		bodyNoisePruned := !urlHasClockDateOrTime(input) && len(cands) <= len(fits) && (!n.body.Empty() || len(fits[0].Spec.ReqBodyNoise) > 0 || len(fits[0].Noise) > 0)
-		if !bodyNoisePruned {
+		// When fits[0] is still unserved and stands ahead of every other
+		// unserved recording on this route, no earlier unserved same-distance
+		// recording can beat it, so serve it in O(1) without leaving the index.
+		earliestUnserved := false
+		if eq := fits[0]; eq != nil {
+			servedTracker := servedInReplayFor(db)
+			if servedTracker == nil || !servedTracker.wasServedInReplay(eq.Name) {
+				pk := sieve.method + " " + sieve.masked
+				var bucketEntries []*models.Mock
+				var bucketPos []int
+				if look.shared && look.ownedIx != nil && len(look.ownedIx.byURL[sieve.method]) == 0 {
+					bucketEntries = look.ownedAll
+					bucketPos = look.ownedIx.byKey[pk]
+				} else if !look.shared && look.ix != nil && len(look.ix.wild[sieve.method]) == 0 {
+					bucketEntries = look.ix.entries
+					bucketPos = look.ix.byPath[pk]
+				}
+				if len(bucketPos) > 0 {
+					eqOwn := own != nil && own(eq)
+					hasEarlierFree := false
+					foundEq := false
+					for _, p := range bucketPos {
+						bm := bucketEntries[p]
+						if bm == eq {
+							foundEq = true
+							break
+						}
+						if bm == nil || bm.Spec.HTTPReq == nil || hasVariables(bm) {
+							continue
+						}
+						if mockSpent(bm.Name) || spent(bm) || (integrations.S12Background(db) && integrations.InBackground(db, bm.Name)) {
+							continue
+						}
+						if eqOwn && own != nil && !own(bm) {
+							continue
+						}
+						if servedTracker != nil && servedTracker.wasServedInReplay(bm.Name) {
+							continue
+						}
+						hasEarlierFree = true
+						break
+					}
+					if foundEq && !hasEarlierFree {
+						earliestUnserved = true
+					}
+				}
+			}
+		}
+		if !earliestUnserved {
 			return outCtx, nil, false, 0, 0, nil
 		}
 	}

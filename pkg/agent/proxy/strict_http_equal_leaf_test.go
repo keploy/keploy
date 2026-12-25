@@ -434,7 +434,7 @@ func TestStrictHTTP_EqualLeafSelectionMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("2_nights_reverse_order_shift_1d", func(t *testing.T) {
+		t.Run("2_nights_reverse_order_shift_3d", func(t *testing.T) {
 			mocks := []*models.Mock{
 				makeDynHTTPMock("night-1", http.MethodPost, "hotel.local", "/stay", "application/json",
 					fmt.Sprintf(`{"id":%q,"night":%q}`, deterministicTestUUIDv4("rev", 2), recAt.AddDate(0, 0, 1).Format("2006-01-02")),
@@ -443,13 +443,226 @@ func TestStrictHTTP_EqualLeafSelectionMatrix(t *testing.T) {
 					fmt.Sprintf(`{"id":%q,"night":%q}`, deterministicTestUUIDv4("rev", 1), recAt.Format("2006-01-02")),
 					`{"nightIdx":0}`, recAt.Add(time.Millisecond)),
 			}
-			replayNow := recAt.AddDate(0, 0, 1)
+			// Under Date Rule V3, at +3d neither live night equals a recorded
+			// date, so same-clock-distance picks night-0 even in reverse order.
+			replayNow := recAt.AddDate(0, 0, 3)
 			mm, h, _ := runSingleOpenTestMM(t, mocks, replayNow, "")
 			liveBody := fmt.Sprintf(`{"id":%q,"night":%q}`, deterministicTestUUIDv4("rev-live", 1), replayNow.Format("2006-01-02"))
 			st, resp := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "hotel.local", "/stay", "application/json", liveBody, nil)
 			if st != http.StatusOK || resp != `{"nightIdx":0}` {
-				t.Fatalf("reverse order shift +1d: want 200 nightIdx 0, got status=%d body=%q", st, resp)
+				t.Fatalf("reverse order shift +3d: want 200 nightIdx 0, got status=%d body=%q", st, resp)
 			}
+		})
+
+		// Date Rule V3 paging rows: pagetoday, pagetodaymid, pagedate, pagemid,
+		// pagets, pagenow at +1d (+0m, +30m, +4h), inside and outside a test.
+		t.Run("date_rule_v3_paging_all_times_of_day", func(t *testing.T) {
+			baseRec := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+			offsets := []struct {
+				name  string
+				delta time.Duration
+			}{
+				{"0m", 24 * time.Hour},
+				{"30m", 24*time.Hour + 30*time.Minute},
+				{"4h", 24*time.Hour + 4*time.Hour},
+			}
+			for _, off := range offsets {
+				off := off
+				t.Run(off.name, func(t *testing.T) {
+					replayNow := baseRec.Add(off.delta)
+					cases := []struct {
+						name    string
+						outside bool
+						withID  bool
+						recVals [3]string
+						live0   string
+					}{
+						{
+							name:    "pagetoday_plain",
+							recVals: [3]string{"2026-12-24", "2026-12-23", "2026-12-22"},
+							live0:   "2026-12-25",
+						},
+						{
+							name:    "pagetoday_plain_with_uuid",
+							withID:  true,
+							recVals: [3]string{"2026-12-24", "2026-12-23", "2026-12-22"},
+							live0:   "2026-12-25",
+						},
+						{
+							name:    "pagetodaymid",
+							recVals: [3]string{"2026-12-24T00:00:00Z", "2026-12-23T00:00:00Z", "2026-12-22T00:00:00Z"},
+							live0:   "2026-12-25T00:00:00Z",
+						},
+						{
+							name:    "pagedate_inside",
+							recVals: [3]string{"2026-12-20", "2026-12-19", "2026-12-18"},
+							live0:   "2026-12-20",
+						},
+						{
+							name:    "pagedate_outside",
+							outside: true,
+							recVals: [3]string{"2026-12-20", "2026-12-19", "2026-12-18"},
+							live0:   "2026-12-20",
+						},
+						{
+							name:    "pagemid_inside",
+							recVals: [3]string{"2026-12-20T00:00:00Z", "2026-12-19T00:00:00Z", "2026-12-18T00:00:00Z"},
+							live0:   "2026-12-20T00:00:00Z",
+						},
+						{
+							name:    "pagemid_outside",
+							outside: true,
+							recVals: [3]string{"2026-12-20T00:00:00Z", "2026-12-19T00:00:00Z", "2026-12-18T00:00:00Z"},
+							live0:   "2026-12-20T00:00:00Z",
+						},
+						{
+							name:    "pagets_inside",
+							recVals: [3]string{"2026-12-24T10:00:00Z", "2026-12-23T10:00:00Z", "2026-12-22T10:00:00Z"},
+							live0:   "2026-12-24T10:00:00Z",
+						},
+						{
+							name:    "pagets_outside",
+							outside: true,
+							recVals: [3]string{"2026-12-24T10:00:00Z", "2026-12-23T10:00:00Z", "2026-12-22T10:00:00Z"},
+							live0:   "2026-12-24T10:00:00Z",
+						},
+						{
+							name:    "pagenow_inside",
+							recVals: [3]string{"2026-12-24T10:00:00Z", "2026-12-23T10:00:00Z", "2026-12-22T10:00:00Z"},
+							live0:   replayNow.Format(time.RFC3339),
+						},
+						{
+							name:    "pagenow_outside",
+							outside: true,
+							recVals: [3]string{"2026-12-24T10:00:00Z", "2026-12-23T10:00:00Z", "2026-12-22T10:00:00Z"},
+							live0:   replayNow.Format(time.RFC3339),
+						},
+						{
+							name:    "pagetoday_outside",
+							outside: true,
+							recVals: [3]string{"2026-12-24", "2026-12-23", "2026-12-22"},
+							live0:   "2026-12-25",
+						},
+					}
+					for _, tc := range cases {
+						tc := tc
+						t.Run(tc.name, func(t *testing.T) {
+							mocks := make([]*models.Mock, 0, 3)
+							for i := 0; i < 3; i++ {
+								u := "/events?before=" + tc.recVals[i]
+								if tc.withID {
+									u += "&req=" + deterministicTestUUIDv4("pg-rec-"+tc.name, i+1)
+								}
+								nextVal := ""
+								if i+1 < 3 {
+									nextVal = tc.recVals[i+1]
+								}
+								m := makeDynHTTPMock(fmt.Sprintf("%s-%d", tc.name, i), http.MethodGet, "page.local", u, "", "", fmt.Sprintf(`{"page":%d,"next":%q}`, i, nextVal), baseRec.Add(time.Duration(i)*time.Millisecond))
+								if tc.outside {
+									m.TestModeInfo.Lifetime = models.LifetimeSession
+									m.TestModeInfo.Consume = models.ConsumeReuse
+								}
+								mocks = append(mocks, m)
+							}
+							var mm *MockManager
+							var h integrations.Integrations
+							if tc.outside {
+								h = httpint.New(zap.NewNop())
+								mm = NewMockManager(nil, nil, zap.NewNop())
+								t.Cleanup(mm.Close)
+								mm.SetExactMatching(true)
+								mm.SetAppClock(func(time.Time) (time.Time, bool) { return replayNow, true })
+								mm.ResetForReplaySession()
+								mm.ArmSetFence()
+								wireRecordedAllForTest(mm, mocks)
+								mm.SetMocksWithWindow(nil, mocks, models.BaseTime, replayNow.Add(24*time.Hour))
+								names := make([]string, 0, len(mocks))
+								for _, m := range mocks {
+									names = append(names, m.Name)
+								}
+								mm.ServeExactWorker(names)
+							} else {
+								mm, h, _ = runSingleOpenTestMM(t, mocks, replayNow, "")
+							}
+							liveVals := [3]string{tc.live0, tc.recVals[1], tc.recVals[2]}
+							for i := 0; i < 3; i++ {
+								u := "/events?before=" + liveVals[i]
+								if tc.withID {
+									u += "&req=" + deterministicTestUUIDv4("pg-live-"+tc.name, i+1)
+								}
+								st, resp := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "page.local", u, "", "", nil)
+								nextVal := ""
+								if i+1 < 3 {
+									nextVal = tc.recVals[i+1]
+								}
+								want := fmt.Sprintf(`{"page":%d,"next":%q}`, i, nextVal)
+								if st != http.StatusOK || resp != want {
+									t.Fatalf("%s/%s page %d (val=%s): want 200 %s, got status=%d body=%q", off.name, tc.name, i, liveVals[i], want, st, resp)
+								}
+							}
+						})
+					}
+				})
+			}
+		})
+
+		t.Run("fixed_date_twice_then_day_before_inside_test_no_id", func(t *testing.T) {
+			// Same fixed date asked twice, then the day before, inside a test,
+			// with no per-call ID, replayed +1d later: call 1 gets rec 0 (D0),
+			// call 2 (repeated D0) gets rec 0 (repeat) or rec 1 (if recorded
+			// twice), call 3 (D-1) gets D-1 (never stolen by call 2).
+			baseRec := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+			d0 := "2026-12-20"
+			dm1 := "2026-12-19"
+			mocks := []*models.Mock{
+				makeDynHTTPMock("fx-1", http.MethodGet, "hotel.local", "/rates?day="+d0, "", "", `{"day":"D0-1"}`, baseRec),
+				makeDynHTTPMock("fx-2", http.MethodGet, "hotel.local", "/rates?day="+d0, "", "", `{"day":"D0-2"}`, baseRec.Add(time.Millisecond)),
+				makeDynHTTPMock("fx-3", http.MethodGet, "hotel.local", "/rates?day="+dm1, "", "", `{"day":"D-1"}`, baseRec.Add(2*time.Millisecond)),
+			}
+			replayNow := baseRec.AddDate(0, 0, 1)
+			mm, h, _ := runSingleOpenTestMM(t, mocks, replayNow, "")
+			if st, r := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "hotel.local", "/rates?day="+d0, "", "", nil); st != http.StatusOK || r != `{"day":"D0-1"}` {
+				t.Fatalf("call 1 (D0): got %d %q, want 200 D0-1", st, r)
+			}
+			if st, r := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "hotel.local", "/rates?day="+d0, "", "", nil); st != http.StatusOK || r != `{"day":"D0-2"}` {
+				t.Fatalf("call 2 (D0 repeat): got %d %q, want 200 D0-2", st, r)
+			}
+			if st, r := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "hotel.local", "/rates?day="+dm1, "", "", nil); st != http.StatusOK || r != `{"day":"D-1"}` {
+				t.Fatalf("call 3 (D-1): got %d %q, want 200 D-1", st, r)
+			}
+		})
+
+		t.Run("fixed_date_2000_invoices_next_day_zero_judgments", func(t *testing.T) {
+			prevVerify := integrations.ExactViewVerify.Swap(false)
+			t.Cleanup(func() { integrations.ExactViewVerify.Store(prevVerify) })
+			const n = 2000
+			mocks := make([]*models.Mock, 0, n)
+			for i := 0; i < n; i++ {
+				body := fmt.Sprintf(`{"invoice":"INV-%04d","dueDate":"2026-12-24","amount":%d}`, i+1, (i+1)*10)
+				m := makeDynHTTPMock(fmt.Sprintf("inv-%d", i+1), http.MethodPost, "billing.local", "/invoices", "application/json", body, fmt.Sprintf(`{"ok":%d}`, i+1), recAt.Add(time.Duration(i)*time.Millisecond))
+				m.TestModeInfo.IsFiltered = true
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				m.DeriveLifetime()
+				mocks = append(mocks, m)
+			}
+			replayNow := recAt.AddDate(0, 0, 1)
+			mm, h, _ := runSingleOpenTestMM(t, mocks, replayNow, "")
+			before := httpint.StrictDynamicJudgedCount()
+			start := time.Now()
+			for i := 0; i < n; i++ {
+				body := fmt.Sprintf(`{"invoice":"INV-%04d","dueDate":"2026-12-24","amount":%d}`, i+1, (i+1)*10)
+				st, resp := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "billing.local", "/invoices", "application/json", body, nil)
+				want := fmt.Sprintf(`{"ok":%d}`, i+1)
+				if st != http.StatusOK || resp != want {
+					t.Fatalf("invoice %d: want 200 %s, got status=%d body=%q", i+1, want, st, resp)
+				}
+			}
+			elapsed := time.Since(start)
+			judged := httpint.StrictDynamicJudgedCount() - before
+			if judged != 0 {
+				t.Fatalf("fixed-date 2000 invoices in recorded order must cost 0 dynamic judgments, got %d (elapsed=%s)", judged, elapsed)
+			}
+			t.Logf("2000 fixed-date invoices next day: judged=%d elapsed=%s", judged, elapsed)
 		})
 
 		t.Run("fixed_inbound_business_date_1d_later", func(t *testing.T) {
@@ -580,30 +793,167 @@ func TestStrictHTTP_EqualLeafSelectionMatrix(t *testing.T) {
 		t.Logf("2000 calls with 2 unclear leaves: judged=%d elapsed=%s", judged, elapsed)
 	})
 
-	t.Run("second_round_date_reads_inside_test", func(t *testing.T) {
-		// 7 moving nights GET inside a test replayed 1 day later: round 1
-		// consumes all 7 recordings; round 2 asks the same 7 live dates again
-		// with new UUIDs and must receive each date's round-1 answer.
-		const nights = 7
-		baseRec := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-		mocks := make([]*models.Mock, 0, nights)
-		for i := 0; i < nights; i++ {
-			day := baseRec.AddDate(0, 0, i).Format("2006-01-02")
-			u := fmt.Sprintf("/stay?id=%s&day=%s", deterministicTestUUIDv4("r2-rec", i+1), day)
-			mocks = append(mocks, makeDynHTTPMock(fmt.Sprintf("r2-%d", i+1), http.MethodGet, "hotel.local", u, "", "", fmt.Sprintf(`{"night":%d}`, i), baseRec.Add(time.Duration(i)*time.Millisecond)))
-		}
-		replayClock := baseRec.AddDate(0, 0, 1)
-		mm, h, _ := runSingleOpenTestMM(t, mocks, replayClock, "")
-		for round := 0; round < 2; round++ {
+	t.Run("second_round_exact_reads_inside_test", func(t *testing.T) {
+		// Exact whole-request second-round reads inside a test:
+		// (a) Moving-night GETs repeated with the exact same live request return
+		//     each request's round-1 answer after all recordings are consumed.
+		// (b) Two users (Alice & Bob) with distinct Bearer tokens never collide.
+		// (c) Accounts A, B, then A again return A's answer (never B's); an
+		//     unrecorded Account C is refused (502).
+		t.Run("moving_nights_same_request_round2", func(t *testing.T) {
+			const nights = 7
+			baseRec := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+			mocks := make([]*models.Mock, 0, nights)
 			for i := 0; i < nights; i++ {
-				liveDay := replayClock.AddDate(0, 0, i).Format("2006-01-02")
-				liveU := fmt.Sprintf("/stay?id=%s&day=%s", deterministicTestUUIDv4(fmt.Sprintf("r2-live-%d", round), i+1), liveDay)
-				st, resp := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "hotel.local", liveU, "", "", nil)
-				want := fmt.Sprintf(`{"night":%d}`, i)
-				if st != http.StatusOK || resp != want {
-					t.Fatalf("round %d night %d (day %s): want 200 %s, got status=%d body=%q", round+1, i, liveDay, want, st, resp)
+				day := baseRec.AddDate(0, 0, i).Format("2006-01-02")
+				u := fmt.Sprintf("/stay?id=%s&day=%s", deterministicTestUUIDv4("r2-rec", i+1), day)
+				mocks = append(mocks, makeDynHTTPMock(fmt.Sprintf("r2-%d", i+1), http.MethodGet, "hotel.local", u, "", "", fmt.Sprintf(`{"night":%d}`, i), baseRec.Add(time.Duration(i)*time.Millisecond)))
+			}
+			replayClock := baseRec.AddDate(0, 0, 1)
+			mm, h, _ := runSingleOpenTestMM(t, mocks, replayClock, "")
+			for round := 0; round < 2; round++ {
+				for i := 0; i < nights; i++ {
+					liveDay := replayClock.AddDate(0, 0, i).Format("2006-01-02")
+					liveU := fmt.Sprintf("/stay?id=%s&day=%s", deterministicTestUUIDv4("r2-live-same", i+1), liveDay)
+					st, resp := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "hotel.local", liveU, "", "", nil)
+					want := fmt.Sprintf(`{"night":%d}`, i)
+					if st != http.StatusOK || resp != want {
+						t.Fatalf("round %d night %d (day %s): want 200 %s, got status=%d body=%q", round+1, i, liveDay, want, st, resp)
+					}
 				}
 			}
+		})
+
+		t.Run("two_users_alice_bob_never_collide", func(t *testing.T) {
+			baseRec := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+			aliceTok := makeJWTTokenForSub("alice")
+			bobTok := makeJWTTokenForSub("bob")
+			mAlice := makeDynHTTPMockWithHeaders("u-alice", http.MethodGet, "api.local", "/me/usage?date=2026-12-24", "", "", `{"user":"alice"}`, baseRec, map[string]string{"Authorization": aliceTok})
+			mBob := makeDynHTTPMockWithHeaders("u-bob", http.MethodGet, "api.local", "/me/usage?date=2026-12-24", "", "", `{"user":"bob"}`, baseRec.Add(time.Millisecond), map[string]string{"Authorization": bobTok})
+			mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{mAlice, mBob}, baseRec.AddDate(0, 0, 1), "")
+
+			st1, r1 := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/me/usage?date=2026-12-25", "", "", map[string]string{"Authorization": aliceTok})
+			if st1 != http.StatusOK || r1 != `{"user":"alice"}` {
+				t.Fatalf("alice call 1: got %d %q", st1, r1)
+			}
+			st2, r2 := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/me/usage?date=2026-12-25", "", "", map[string]string{"Authorization": bobTok})
+			if st2 != http.StatusOK || r2 != `{"user":"bob"}` {
+				t.Fatalf("bob call 1: got %d %q", st2, r2)
+			}
+			st3, r3 := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/me/usage?date=2026-12-25", "", "", map[string]string{"Authorization": aliceTok})
+			if st3 != http.StatusOK || r3 != `{"user":"alice"}` {
+				t.Fatalf("alice repeat: must get alice (not bob), got %d %q", st3, r3)
+			}
+		})
+
+		t.Run("accounts_A_B_A_and_unrecorded_C_refused", func(t *testing.T) {
+			baseRec := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+			accA := deterministicTestUUIDv4("acc-walk", 1)
+			accB := deterministicTestUUIDv4("acc-walk", 2)
+			accC := deterministicTestUUIDv4("acc-walk", 3)
+			mList := makeDynHTTPMock("acc-list", http.MethodGet, "ads.local", "/accounts", "", "",
+				fmt.Sprintf(`{"accounts":[%q,%q,%q]}`, accA, accB, accC), baseRec.Add(-5*time.Second))
+			mA := makeDynHTTPMock("acc-a", http.MethodGet, "ads.local", "/accounts/"+accA+"/balance?asOf=2026-12-24", "", "", `{"bal":"A"}`, baseRec)
+			mB := makeDynHTTPMock("acc-b", http.MethodGet, "ads.local", "/accounts/"+accB+"/balance?asOf=2026-12-24", "", "", `{"bal":"B"}`, baseRec.Add(time.Millisecond))
+			h := httpint.New(zap.NewNop())
+			mm := stageFilledDynamicMM(t, "tc-acc-aba", []*models.Mock{mList, mA, mB}, baseRec.Add(-5*time.Second))
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return baseRec.Add(5 * time.Second), true })
+
+			if st, _ := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "ads.local", "/accounts", "", "", nil); st != http.StatusOK {
+				t.Fatalf("list accounts: got %d", st)
+			}
+			if st, r := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "ads.local", "/accounts/"+accA+"/balance?asOf=2026-12-24", "", "", nil); st != http.StatusOK || r != `{"bal":"A"}` {
+				t.Fatalf("A call 1: got %d %q", st, r)
+			}
+			if st, r := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "ads.local", "/accounts/"+accB+"/balance?asOf=2026-12-24", "", "", nil); st != http.StatusOK || r != `{"bal":"B"}` {
+				t.Fatalf("B call 1: got %d %q", st, r)
+			}
+			if st, r := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "ads.local", "/accounts/"+accA+"/balance?asOf=2026-12-24", "", "", nil); st != http.StatusOK || r != `{"bal":"A"}` {
+				t.Fatalf("A repeat: must get A (not B), got %d %q", st, r)
+			}
+			if st, r := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "ads.local", "/accounts/"+accC+"/balance?asOf=2026-12-24", "", "", nil); st == http.StatusOK {
+				t.Fatalf("unrecorded known account C must be refused, got 200 %q", r)
+			}
+
+			// 16-digit ad account IDs A, B, A must return A (never B).
+			adA, adB := "1000000000000001", "2000000000000002"
+			mAdA := makeDynHTTPMock("ad-a", http.MethodGet, "ads.local", "/insights/"+adA+"?date=2026-12-24", "", "", `{"ad":"A"}`, baseRec)
+			mAdB := makeDynHTTPMock("ad-b", http.MethodGet, "ads.local", "/insights/"+adB+"?date=2026-12-24", "", "", `{"ad":"B"}`, baseRec.Add(time.Millisecond))
+			mmAd, hAd, _ := runSingleOpenTestMM(t, []*models.Mock{mAdA, mAdB}, baseRec.AddDate(0, 0, 1), "")
+			if st, r := sendRawHTTPWithHeaders(t, hAd, mmAd, http.MethodGet, "ads.local", "/insights/"+adA+"?date=2026-12-25", "", "", nil); st != http.StatusOK || r != `{"ad":"A"}` {
+				t.Fatalf("ad A call 1: got %d %q", st, r)
+			}
+			if st, r := sendRawHTTPWithHeaders(t, hAd, mmAd, http.MethodGet, "ads.local", "/insights/"+adB+"?date=2026-12-25", "", "", nil); st != http.StatusOK || r != `{"ad":"B"}` {
+				t.Fatalf("ad B call 1: got %d %q", st, r)
+			}
+			if st, r := sendRawHTTPWithHeaders(t, hAd, mmAd, http.MethodGet, "ads.local", "/insights/"+adA+"?date=2026-12-25", "", "", nil); st != http.StatusOK || r != `{"ad":"A"}` {
+				t.Fatalf("ad A repeat: must get A (not B), got %d %q", st, r)
+			}
+		})
+	})
+
+	t.Run("background_clock_distance_mismatch_ordered_not_refused", func(t *testing.T) {
+		// OpenSearch-style startup/background POST /logs/_search with a "gte"
+		// timestamp called inside a test at a different clock distance must be
+		// ordered (not refused by an own clock-distance refusal).
+		baseRec := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+		replayNow := baseRec.AddDate(0, 0, 1).Add(2 * time.Hour)
+		bg := makeDynHTTPMock("os-bg", http.MethodPost, "search.local", "/logs/_search", "application/json",
+			`{"query":{"range":{"@timestamp":{"gte":"2026-12-24T09:00:00Z"}}}}`, `{"hits":7}`, baseRec)
+		bg.TestModeInfo.Lifetime = models.LifetimeSession
+		bg.TestModeInfo.Consume = models.ConsumeReuse
+		core, _ := observer.New(zap.InfoLevel)
+		h := httpint.New(zap.New(core))
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return replayNow, true })
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		wireRecordedAllForTest(mm, []*models.Mock{bg})
+		mm.SetMocksWithWindow(nil, []*models.Mock{bg}, models.BaseTime, replayNow.Add(24*time.Hour))
+		mm.ServeExactWorker([]string{bg.Name})
+		mm.ServeExactTest("tc-os-bg", nil)
+
+		liveBody := `{"query":{"range":{"@timestamp":{"gte":"2026-12-25T11:55:00Z"}}}}`
+		st, resp := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "search.local", "/logs/_search", "application/json", liveBody, nil)
+		if st != http.StatusOK || resp != `{"hits":7}` {
+			t.Fatalf("background clock-mismatch POST must be served (ordered, not refused): got %d %q", st, resp)
+		}
+	})
+
+	t.Run("large_csv_over_64kb_single_changed_word_unclear_not_refused", func(t *testing.T) {
+		// A >64 KB multi-line text where one cut line changes a single short
+		// word ("active" -> "paused") must be treated as Unclear and served
+		// with a notice (consistent with <= 64 KB plain text), never refused
+		// by cut-line splitting.
+		var recB, liveB strings.Builder
+		for i := 0; i < 2000; i++ {
+			if i == 1500 {
+				recB.WriteString("active\n")
+				liveB.WriteString("paused\n")
+			} else {
+				line := fmt.Sprintf("row-%04d,alpha,beta,gamma,delta,epsilon,zeta,eta\n", i)
+				recB.WriteString(line)
+				liveB.WriteString(line)
+			}
+		}
+		m := makeDynHTTPMock("csv-1", http.MethodPut, "s3.local", "/bucket/report.csv", "text/csv", recB.String(), `{"etag":"ok"}`, recAt)
+		mm, h, logs := runSingleOpenTestMM(t, []*models.Mock{m}, recAt.Add(5*time.Second), "")
+		st, resp := sendRawHTTPWithHeaders(t, h, mm, http.MethodPut, "s3.local", "/bucket/report.csv", "text/csv", liveB.String(), nil)
+		if st != http.StatusOK || resp != `{"etag":"ok"}` {
+			t.Fatalf("large CSV with 1 changed word must be served as Unclear: got %d %q", st, resp)
+		}
+		foundNotice := false
+		for _, e := range logs.All() {
+			if strings.Contains(e.Message, "unclear dynamic request value") {
+				foundNotice = true
+				break
+			}
+		}
+		if !foundNotice {
+			t.Fatalf("expected unclear dynamic request value notice for large CSV, got logs=%v", logs.All())
 		}
 	})
 

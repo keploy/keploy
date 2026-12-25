@@ -493,13 +493,6 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			if served != nil || retry {
 				return served, nil, retry, nil
 			}
-			// Second-round READ inside a test: when no unserved recording is
-			// left, a READ carrying the same live dates gets the recording that
-			// those live dates got earlier in this test (never for writes or
-			// message deliveries).
-			if prev := lookupSecondRoundDateRead(input, live, mockDb); prev != nil {
-				return prev, nil, false, nil
-			}
 			if !dynOut.clockRefused && !h.verifying() && !isDryMatch(ctx) && !isKnownElsewhere() {
 				if ldServed, ldRetry, ldErr := h.strictLastDoorServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, dynOut.judged, cachedDiffs); ldErr != nil {
 					return nil, nil, false, ldErr
@@ -813,13 +806,6 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	if st := servedInReplayFor(mockDb); st != nil {
 		st.recordServedInReplay(picked.Name)
-	}
-	if (input.method == http.MethodGet || input.method == http.MethodHead) && served != nil {
-		if bs, ts, _ := dynamicValBindingsFor(mockDb); bs != nil {
-			if dk, hasDK := liveReadDateRepeatKey(input, live); hasDK {
-				bs.recordLiveReadByDate(ts, dk, true, picked, served, nil)
-			}
-		}
 	}
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)

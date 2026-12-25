@@ -16,9 +16,10 @@ import (
 	"go.uber.org/zap"
 )
 
-// selectClockPreferredDynamicCandidates ranks dynamic candidates so that when
-// no equal recording exists, candidates matching the exact same clock distance
-// win ahead of recordings at a different clock distance or plain recorded order.
+// selectClockPreferredDynamicCandidates ranks dynamic candidates by Date Rule
+// V3: prefer candidates without a clock-distance mismatch ahead of mismatched
+// ones while preserving non-date equal-leaf count and recorded order across
+// both equal-date and same-clock-distance fits.
 func selectClockPreferredDynamicCandidates(
 	appCands []dynamicMatchCandidate,
 	unclearCands []dynamicMatchCandidate,
@@ -34,26 +35,6 @@ func selectClockPreferredDynamicCandidates(
 		return out
 	}
 
-	if exactApp := filter(appCands, func(c dynamicMatchCandidate) bool {
-		return c.exactTZTimeDiffs && !c.hasClockMismatch
-	}); len(exactApp) > 0 {
-		return chooseOwn(exactApp), false
-	}
-	if exactUnclear := filter(unclearCands, func(c dynamicMatchCandidate) bool {
-		return c.exactTZTimeDiffs && !c.hasClockMismatch
-	}); len(exactUnclear) > 0 {
-		return chooseOwn(exactUnclear), true
-	}
-	if movedApp := filter(appCands, func(c dynamicMatchCandidate) bool {
-		return c.allTimeDiffs && !c.hasClockMismatch
-	}); len(movedApp) > 0 {
-		return chooseOwn(movedApp), false
-	}
-	if movedUnclear := filter(unclearCands, func(c dynamicMatchCandidate) bool {
-		return c.allTimeDiffs && !c.hasClockMismatch
-	}); len(movedUnclear) > 0 {
-		return chooseOwn(movedUnclear), true
-	}
 	if len(appCands) > 0 {
 		if noMismatch := filter(appCands, func(c dynamicMatchCandidate) bool {
 			return !c.hasClockMismatch
@@ -315,18 +296,6 @@ func isInboundKnownDateOrTime(inboundIdx *dynamicval.KnownSet, liveVal string) b
 	return false
 }
 
-func hasAnyInboundKnownLiveVal(inboundIdx *dynamicval.KnownSet, liveVals []string) bool {
-	if inboundIdx == nil || len(liveVals) == 0 {
-		return false
-	}
-	for _, lv := range liveVals {
-		if isInboundKnownDateOrTime(inboundIdx, lv) {
-			return true
-		}
-	}
-	return false
-}
-
 // equalValueAtSameClockDistance reports whether a literal equal date or
 // timestamp value stands at the same distance from recAt as from now.
 func equalValueAtSameClockDistance(val string, recAt, now time.Time) bool {
@@ -425,9 +394,29 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 	}
 	eqOwn := own != nil && own(eq)
 
+	eqIdx := -1
+	for idx, pm := range pool {
+		if pm == eq {
+			eqIdx = idx
+			break
+		}
+	}
+	scanLimit := len(pool)
+	if !eqServedInReplay && eqIdx >= 0 {
+		// Date Rule V3: when the literal equal recording is still unserved,
+		// only an unserved same-clock-distance recording standing EARLIER in
+		// recorded order can win ahead of it. Calls arriving in recorded order
+		// therefore stop immediately with zero comparisons.
+		scanLimit = eqIdx
+	}
+	if scanLimit == 0 {
+		return nil, nil, false, nil
+	}
+
 	var exactClockCands []dynamicMatchCandidate
 	var fallbackClockCands []dynamicMatchCandidate
-	for i, m := range pool {
+	for i := 0; i < scanLimit; i++ {
+		m := pool[i]
 		if i&63 == 0 && ctx.Err() != nil {
 			return nil, nil, false, ctx.Err()
 		}
@@ -618,11 +607,6 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 	if served != nil {
 		lk, hasLK := liveCallRepeatKey(input, live)
 		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, lk, hasLK, picked, served, cand.pairs)
-		if input.method == http.MethodGet || input.method == http.MethodHead {
-			if dk, hasDK := liveReadDateRepeatKey(input, live); hasDK {
-				bindingStore.recordLiveReadByDate(testStamp, dk, true, picked, served, cand.pairs)
-			}
-		}
 	}
 	pairsTracker := h.headerPreferencePairsFor(mockDb)
 	if h.Logger != nil && pairsTracker != nil && pairsTracker.EmitNoticeOnce("dynamicval_clock_distance") {

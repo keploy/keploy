@@ -670,12 +670,20 @@ func buildDynamicPoolBucketIndex(gen uint64, urlKey string, pool []*models.Mock,
 		}
 		recPath, _ := recordedStrictURL(m)
 		masked := strings.TrimPrefix(maskURLNoise(recPath, n.url), "/")
-		pk := method + "\x00" + masked
+		pk := dynExactBucketPathKey(method, masked)
 		ix.byMethodPath[pk] = append(ix.byMethodPath[pk], m)
 		sk := method + "\x00" + strconv.Itoa(countPathSegments(recPath))
 		ix.byMethodSegCount[sk] = append(ix.byMethodSegCount[sk], m)
 	}
 	return ix
+}
+
+func dynExactBucketPathKey(method, maskedPath string) string {
+	return method + "\x00" + maskedPath
+}
+
+func dynExactBucketKey(method, maskedPath string) string {
+	return "dyn:" + dynExactBucketPathKey(method, maskedPath)
 }
 
 func countPathSegments(p string) int {
@@ -687,7 +695,7 @@ func (ix *dynamicPoolBucketIndex) exactPathBucket(method, livePath string, n str
 		return "", nil
 	}
 	masked := strings.TrimPrefix(maskURLNoise(livePath, n.url), "/")
-	pk := method + "\x00" + masked
+	pk := dynExactBucketPathKey(method, masked)
 	return pk, ix.byMethodPath[pk]
 }
 
@@ -1950,9 +1958,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
 			cs.AdvanceMockCursor(servedKeyFor(m, isOwn), 0, 2)
 		}
-		consumed := integrations.ExactServing(db) ||
-			(statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate) ||
-			!isRead
+		consumed := (m.TestModeInfo.Lifetime == models.LifetimePerTest && m.TestModeInfo.Consume != models.ConsumeReuse &&
+			(integrations.ExactServing(db) || provenswitch.On() || !isRead)) ||
+			(statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate)
 		if consumed && elb != nil {
 			elb.noteClaimed(cursorStamp, m)
 		}
@@ -1968,11 +1976,6 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 		if claimedMock != nil {
 			bindingStore.recordLookalikeAnswer(testStamp, m.Name, liveKey, hasLiveKey, m, claimedMock, cand.pairs)
-			if isRead {
-				if dk, hasDK := liveReadDateRepeatKey(input, live); hasDK {
-					bindingStore.recordLiveReadByDate(testStamp, dk, true, m, claimedMock, cand.pairs)
-				}
-			}
 		}
 		if h.Logger != nil && pairsTracker != nil && claimedMock != nil {
 			route := noticeRouteKey(input, claimedMock)
@@ -2033,11 +2036,10 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		return nil, false, nil
 	}
 	type fastUnclearPick struct {
-		m              *models.Mock
-		isOwn          bool
-		cand           dynamicMatchCandidate
-		equalLeaves    int
-		sameDistLeaves int
+		m                  *models.Mock
+		isOwn              bool
+		cand               dynamicMatchCandidate
+		nonDateEqualLeaves int
 	}
 	var bestUnclear *fastUnclearPick
 	for pi, prop := range proposals {
@@ -2097,9 +2099,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !ok {
 			continue
 		}
-		cand.equalLeaves = prop.equalLeaves
-		cand.sameDistLeaves = prop.sameDistLeaves
-		if !cand.hasNonDateOrTimeDiff && (cand.hasClockMismatch || (cand.allTimeDiffs && !cand.exactTZTimeDiffs)) {
+		cand.equalLeaves = prop.nonDateEqualLeaves
+		if cand.hasClockMismatch || (!cand.hasNonDateOrTimeDiff && cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
 			return nil, false, nil
 		}
 		if !cand.anyUnclear {
@@ -2112,7 +2113,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			return claimFastCandidate(m, isOwn, cand, elb)
 		}
 		if cand.anyLiveBound || cand.anyEarlierAnswerUnclear ||
-			((cand.unclearInURL || cand.hasClockMismatch) && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(db, m.Name)) {
+			(cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(db, m.Name)) {
 			return nil, false, nil
 		}
 		// Fast accept on proposals[0] when either:
@@ -2127,9 +2128,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 		if bestUnclear == nil ||
 			cand.unclearCount < bestUnclear.cand.unclearCount ||
-			(cand.unclearCount == bestUnclear.cand.unclearCount && prop.sameDistLeaves > bestUnclear.sameDistLeaves) ||
-			(cand.unclearCount == bestUnclear.cand.unclearCount && prop.sameDistLeaves == bestUnclear.sameDistLeaves && prop.equalLeaves > bestUnclear.equalLeaves) {
-			bestUnclear = &fastUnclearPick{m: m, isOwn: isOwn, cand: cand, equalLeaves: prop.equalLeaves, sameDistLeaves: prop.sameDistLeaves}
+			(cand.unclearCount == bestUnclear.cand.unclearCount && prop.nonDateEqualLeaves > bestUnclear.nonDateEqualLeaves) {
+			bestUnclear = &fastUnclearPick{m: m, isOwn: isOwn, cand: cand, nonDateEqualLeaves: prop.nonDateEqualLeaves}
 		}
 	}
 	if bestUnclear != nil {

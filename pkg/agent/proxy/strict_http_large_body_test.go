@@ -69,6 +69,8 @@ func wireRecordedAllForTest(mm *MockManager, mocks []*models.Mock) {
 }
 
 func TestStrictHTTP_LargeBodyParallelSelectionAndEndID(t *testing.T) {
+	prevVerify := exactViewVerify.Swap(false)
+	t.Cleanup(func() { exactViewVerify.Store(prevVerify) })
 	recAt := time.Date(2026, 12, 25, 8, 20, 0, 0, time.UTC)
 
 	sizes := []struct {

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 	"weak"
@@ -30,9 +31,9 @@ import (
 // equalLeafProposal pairs a candidate recording with the number of
 // non-ubiquitous raw leaves it shares with the live request.
 type equalLeafProposal struct {
-	mock           *models.Mock
-	equalLeaves    int
-	sameDistLeaves int
+	mock               *models.Mock
+	equalLeaves        int
+	nonDateEqualLeaves int
 }
 
 const (
@@ -57,10 +58,15 @@ const (
 	// equalLeafMaxTimestampLen caps date/time parsing to match dynamicval.
 	equalLeafMaxTimestampLen = 96
 
-	// equalLeafDateDistBit tags DATE_DIST hashes in bit 63 so propose ranks
-	// same-clock-distance matches ahead of raw-equal dates at another distance
-	// while keeping []uint64 and equalLeafProposal unchanged.
-	equalLeafDateDistBit uint64 = 1 << 63
+	// equalLeafDateBit tags date/time leaves (both RAW_DATE and DATE_DIST) in
+	// bit 63 so propose counts non-date equal leaves separately from fitting
+	// date leaves and ties equal/same-distance dates by recorded order.
+	// equalLeafDateSlotBit tags secondary time-of-day slot hashes in bit 62 so
+	// a single timestamp leaf matching both minute and slot buckets does not
+	// outscore a raw-equal date leaf.
+	equalLeafDateBit     uint64 = 1 << 63
+	equalLeafDateSlotBit uint64 = 1 << 62
+	equalLeafTagMask     uint64 = equalLeafDateBit | equalLeafDateSlotBit
 )
 
 var equalLeafHashSeed = maphash.MakeSeed()
@@ -252,7 +258,13 @@ func (ix *dynamicPoolBucketIndex) equalLeafBucketFor(ctx context.Context, pk str
 	return dynPoolEqualLeafCacheFor(ix).getOrBuild(ctx, pk+"\x00"+nk, build)
 }
 
+var (
+	equalLeafBuildCount  atomic.Int64
+	equalLeafExtractHook atomic.Pointer[func(*models.Mock)]
+)
+
 func buildEqualLeafBucket(ctx context.Context, entries []*models.Mock, pos []int, n strictNoise) (*equalLeafBucket, error) {
+	equalLeafBuildCount.Add(1)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -343,7 +355,7 @@ func buildEqualLeafBucket(ctx context.Context, entries []*models.Mock, pos []int
 				}
 			}
 		}
-		recLeaves[i] = arena[start:len(arena)]
+		recLeaves[i] = arena[start:]
 	}
 
 	return &equalLeafBucket{
@@ -420,14 +432,15 @@ func (b *equalLeafBucket) equalLeavesOf(liveLeaves []uint64, m *models.Mock) int
 }
 
 func countSortedLeafIntersection(liveLeaves, recLeaves []uint64) int {
-	eq, _ := countSortedLeafIntersectionDetailed(liveLeaves, recLeaves)
-	return eq
+	nonDate, dateEq := countSortedLeafIntersectionDetailed(liveLeaves, recLeaves)
+	return nonDate + dateEq
 }
 
-func countSortedLeafIntersectionDetailed(liveLeaves, recLeaves []uint64) (eq, sameDist int) {
+func countSortedLeafIntersectionDetailed(liveLeaves, recLeaves []uint64) (nonDateEq, dateEq int) {
 	if len(liveLeaves) == 0 || len(recLeaves) == 0 {
 		return 0, 0
 	}
+	var slotOnly bool
 	if !slices.IsSorted(liveLeaves) {
 		var seenSmall [16]uint64
 		seenN := 0
@@ -454,12 +467,18 @@ func countSortedLeafIntersectionDetailed(liveLeaves, recLeaves []uint64) (eq, sa
 				}
 				seenMap[h] = struct{}{}
 			}
-			eq++
-			if (h & equalLeafDateDistBit) != 0 {
-				sameDist++
+			if (h & equalLeafDateBit) == 0 {
+				nonDateEq++
+			} else if (h & equalLeafDateSlotBit) != 0 {
+				slotOnly = true
+			} else {
+				dateEq++
 			}
 		}
-		return eq, sameDist
+		if dateEq == 0 && slotOnly {
+			dateEq = 1
+		}
+		return nonDateEq, dateEq
 	}
 	i, j := 0, 0
 	var lastMatched uint64
@@ -473,9 +492,12 @@ func countSortedLeafIntersectionDetailed(liveLeaves, recLeaves []uint64) (eq, sa
 			j++
 		default:
 			if !hasLast || lv != lastMatched {
-				eq++
-				if (lv & equalLeafDateDistBit) != 0 {
-					sameDist++
+				if (lv & equalLeafDateBit) == 0 {
+					nonDateEq++
+				} else if (lv & equalLeafDateSlotBit) != 0 {
+					slotOnly = true
+				} else {
+					dateEq++
 				}
 				lastMatched = lv
 				hasLast = true
@@ -484,7 +506,10 @@ func countSortedLeafIntersectionDetailed(liveLeaves, recLeaves []uint64) (eq, sa
 			j++
 		}
 	}
-	return eq, sameDist
+	if dateEq == 0 && slotOnly {
+		dateEq = 1
+	}
+	return nonDateEq, dateEq
 }
 
 type matchedPosting struct {
@@ -494,14 +519,15 @@ type matchedPosting struct {
 }
 
 type recScore struct {
-	eq       int
-	sameDist int
+	nonDateEq int
+	dateEq    int
+	slotHit   bool
 }
 
 type scoredRec struct {
-	recIdx   int
-	eq       int
-	sameDist int
+	recIdx    int
+	nonDateEq int
+	dateEq    int
 }
 
 // propose returns up to limit free recordings ordered by (equalLeaves DESC,
@@ -644,7 +670,8 @@ func (b *equalLeafBucket) propose(
 	steps := 0
 
 	for _, mp := range matched {
-		isDist := (mp.hash & equalLeafDateDistBit) != 0
+		isDate := (mp.hash & equalLeafDateBit) != 0
+		isSlot := (mp.hash & equalLeafDateSlotBit) != 0
 		rem := len(mp.list) - mp.start
 		if rem <= equalLeafRarePostingThreshold {
 			for _, recIdx := range mp.list[mp.start:] {
@@ -653,17 +680,24 @@ func (b *equalLeafBucket) propose(
 					break
 				}
 				if sc, already := counts[recIdx]; already {
-					sc.eq++
-					if isDist {
-						sc.sameDist++
+					if !isDate {
+						sc.nonDateEq++
+					} else if isSlot {
+						sc.slotHit = true
+					} else {
+						sc.dateEq++
 					}
 					counts[recIdx] = sc
 					continue
 				}
 				if free(b.recs[recIdx]) {
-					sc := recScore{eq: 1}
-					if isDist {
-						sc.sameDist = 1
+					var sc recScore
+					if !isDate {
+						sc.nonDateEq = 1
+					} else if isSlot {
+						sc.slotHit = true
+					} else {
+						sc.dateEq = 1
 					}
 					counts[recIdx] = sc
 				}
@@ -681,7 +715,7 @@ func (b *equalLeafBucket) propose(
 				continue
 			}
 			if free(b.recs[recIdx]) {
-				counts[recIdx] = recScore{eq: 1}
+				counts[recIdx] = recScore{nonDateEq: 1}
 				foundFree++
 				if foundFree >= hugeLimit {
 					break
@@ -691,29 +725,33 @@ func (b *equalLeafBucket) propose(
 	}
 
 	// When any posting exceeded the rare threshold, compute exact non-ubiquitous
-	// equal-leaf and same-clock-distance counts for every discovered candidate.
+	// non-date and fitting-date leaf counts for every discovered candidate.
 	scored := make([]scoredRec, 0, len(counts))
 	if hadHuge {
 		for recIdx := range counts {
-			eq, sd := countSortedLeafIntersectionDetailed(liveLeaves, b.recLeaves[recIdx])
-			if eq > 0 {
-				scored = append(scored, scoredRec{recIdx: recIdx, eq: eq, sameDist: sd})
+			nd, de := countSortedLeafIntersectionDetailed(liveLeaves, b.recLeaves[recIdx])
+			if nd > 0 || de > 0 {
+				scored = append(scored, scoredRec{recIdx: recIdx, nonDateEq: nd, dateEq: de})
 			}
 		}
 	} else {
 		for recIdx, sc := range counts {
-			if sc.eq > 0 {
-				scored = append(scored, scoredRec{recIdx: recIdx, eq: sc.eq, sameDist: sc.sameDist})
+			de := sc.dateEq
+			if de == 0 && sc.slotHit {
+				de = 1
+			}
+			if sc.nonDateEq > 0 || de > 0 {
+				scored = append(scored, scoredRec{recIdx: recIdx, nonDateEq: sc.nonDateEq, dateEq: de})
 			}
 		}
 	}
 
 	sort.Slice(scored, func(i, j int) bool {
-		if scored[i].sameDist != scored[j].sameDist {
-			return scored[i].sameDist > scored[j].sameDist
+		if scored[i].nonDateEq != scored[j].nonDateEq {
+			return scored[i].nonDateEq > scored[j].nonDateEq
 		}
-		if scored[i].eq != scored[j].eq {
-			return scored[i].eq > scored[j].eq
+		if scored[i].dateEq != scored[j].dateEq {
+			return scored[i].dateEq > scored[j].dateEq
 		}
 		return scored[i].recIdx < scored[j].recIdx
 	})
@@ -724,7 +762,11 @@ func (b *equalLeafBucket) propose(
 		if len(out) >= limit {
 			break
 		}
-		out = append(out, equalLeafProposal{mock: b.recs[sc.recIdx], equalLeaves: sc.eq, sameDistLeaves: sc.sameDist})
+		out = append(out, equalLeafProposal{
+			mock:               b.recs[sc.recIdx],
+			equalLeaves:        sc.nonDateEq + sc.dateEq,
+			nonDateEqualLeaves: sc.nonDateEq,
+		})
 		picked[sc.recIdx] = struct{}{}
 	}
 	if len(out) > 0 {
@@ -797,11 +839,15 @@ type leafCollector struct {
 }
 
 func (lc *leafCollector) addHash(h uint64) {
-	lc.hashes = append(lc.hashes, h&^equalLeafDateDistBit)
+	lc.hashes = append(lc.hashes, h&^equalLeafTagMask)
 }
 
-func (lc *leafCollector) addDateDistHash(h uint64) {
-	lc.hashes = append(lc.hashes, h|equalLeafDateDistBit)
+func (lc *leafCollector) addDateHash(h uint64, isSlot bool) {
+	v := (h &^ equalLeafTagMask) | equalLeafDateBit
+	if isSlot {
+		v |= equalLeafDateSlotBit
+	}
+	lc.hashes = append(lc.hashes, v)
 }
 
 func (lc *leafCollector) finish() []uint64 {
@@ -822,8 +868,9 @@ func (lc *leafCollector) finish() []uint64 {
 // emitScalarLeaf hashes a scalar (path, value) leaf. If value parses as a
 // date/time/epoch within +/-400 days of lc.clock, clock-distance rules apply:
 //   - Recorded side: emits DATE_DIST (clock-distance bucket) AND RAW_DATE.
-//   - Live side: emits RAW_DATE when knownFromInbound(val) is true, otherwise
-//     DATE_DIST (never raw date at another clock distance).
+//   - Live side: emits RAW_DATE only when knownFromInbound(val) is true,
+//     otherwise emits both DATE_DIST and RAW_DATE with equal date-match weight
+//     so recorded order picks the earliest unserved fitting recording.
 func (lc *leafCollector) emitScalarLeaf(kind byte, path string, val string, isNumeric bool) {
 	if dt, ok := classifyDateTimeLeaf(val, isNumeric); ok {
 		lc.emitDateTimeLeaf(kind, path, val, dt)
@@ -879,7 +926,7 @@ func (lc *leafCollector) emitRawDateLeaf(kind byte, path string, rawVal string) 
 	_, _ = h.WriteString(path)
 	_ = h.WriteByte(0)
 	_, _ = h.WriteString(rawVal)
-	lc.addHash(h.Sum64())
+	lc.addDateHash(h.Sum64(), false)
 }
 
 func (lc *leafCollector) emitDateDistLeaf(kind byte, path string, subKind byte, fmtCode uint8, v1, v2 int64) {
@@ -894,7 +941,7 @@ func (lc *leafCollector) emitDateDistLeaf(kind byte, path string, subKind byte, 
 	binary.LittleEndian.PutUint64(buf[:8], uint64(v1))
 	binary.LittleEndian.PutUint64(buf[8:], uint64(v2))
 	_, _ = h.Write(buf[:])
-	lc.addDateDistHash(h.Sum64())
+	lc.addDateHash(h.Sum64(), subKind == 's')
 }
 
 func (lc *leafCollector) emitDateTimeLeaf(kind byte, path string, rawVal string, dt parsedDateTimeLeaf) {
@@ -922,10 +969,9 @@ func (lc *leafCollector) emitDateTimeLeaf(kind byte, path string, rawVal string,
 			lc.emitRawDateLeaf(kind, path, rawVal)
 			return
 		}
-		// Emit both DATE_DIST (ranked higher via equalLeafDateDistBit) and
-		// RAW_DATE so moving dates rank same-distance first while fixed dates
-		// and nightsfix still propose the raw-equal recording when no free
-		// same-distance recording exists.
+		// Emit both DATE_DIST and RAW_DATE with equal date-match weight so
+		// non-date equal leaves and recorded order pick the earliest unserved
+		// fitting recording (whether equal or at the same clock distance).
 		lc.emitDateDistLeaf(kind, path, 'd', dt.fmtCode, dayDelta, 0)
 		lc.emitRawDateLeaf(kind, path, rawVal)
 		return
@@ -1156,7 +1202,7 @@ func extractRecordedEqualLeafHashes(m *models.Mock, n strictNoise) []uint64 {
 	}
 	r := m.Spec.HTTPReq
 	lc := leafCollector{
-		clock:      m.Spec.ReqTimestampMock,
+		clock:      recordedTimestampOf(m),
 		isRecorded: true,
 	}
 	_, vals := recordedStrictURL(m)
@@ -1171,6 +1217,9 @@ func extractRecordedEqualLeafHashes(m *models.Mock, n strictNoise) []uint64 {
 		}
 	} else if len(r.Body) > 0 {
 		body = unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))
+	}
+	if fn := equalLeafExtractHook.Load(); fn != nil && len(body) > 0 {
+		(*fn)(m)
 	}
 	collectBodyEqualLeaves(&lc, ct, body, n)
 	return lc.finish()

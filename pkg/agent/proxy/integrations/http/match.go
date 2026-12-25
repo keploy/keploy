@@ -1887,11 +1887,6 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			if retryBg {
 				continue
 			}
-			if !okBg && errBg == nil && exactMatch && !openOnly && !refusedOnly && !strict.noiseStrict {
-				if prev := lookupSecondRoundDateRead(input, liveDestination(ctx, input), mockDb); prev != nil {
-					return true, prev, nil, nil
-				}
-			}
 			return okBg, servedBg, diagBg, errBg
 		}
 

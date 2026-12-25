@@ -919,10 +919,6 @@ func (st *consumedExactState) addPrepared(e preparedConsumedEntry) {
 	}
 }
 
-func (st *consumedExactState) addMock(cm *models.Mock, n strictNoise, declaresSources bool) {
-	st.addPrepared(prepareConsumedEntry(cm, n, declaresSources))
-}
-
 // hasConsumedExactMatch reports whether any mock in integrations.ConsumedInCallView(db)
 // matches input under strictFitsMock and satisfies extraFilter (when non-nil).
 //
