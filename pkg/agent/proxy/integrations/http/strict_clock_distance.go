@@ -35,11 +35,33 @@ func selectClockPreferredDynamicCandidates(
 		return out
 	}
 
+	sortByRecordedOrder := func(in []dynamicMatchCandidate) []dynamicMatchCandidate {
+		if len(in) <= 1 {
+			return in
+		}
+		out := append([]dynamicMatchCandidate(nil), in...)
+		for i := 1; i < len(out); i++ {
+			cur := out[i]
+			j := i - 1
+			for j >= 0 && cur.equalLeaves == out[j].equalLeaves && recordedBefore(cur.mock, out[j].mock) {
+				out[j+1] = out[j]
+				j--
+			}
+			out[j+1] = cur
+		}
+		return out
+	}
+
 	if len(appCands) > 0 {
 		if noMismatch := filter(appCands, func(c dynamicMatchCandidate) bool {
 			return !c.hasClockMismatch
 		}); len(noMismatch) > 0 {
-			return chooseOwn(noMismatch), false
+			if exact := filter(noMismatch, func(c dynamicMatchCandidate) bool {
+				return !c.hasTimeDiff || c.allTimeDiffsExactTZ
+			}); len(exact) > 0 {
+				return chooseOwn(sortByRecordedOrder(exact)), false
+			}
+			return chooseOwn(sortByRecordedOrder(noMismatch)), false
 		}
 		return chooseOwn(appCands), false
 	}
@@ -47,7 +69,7 @@ func selectClockPreferredDynamicCandidates(
 		if noMismatch := filter(unclearCands, func(c dynamicMatchCandidate) bool {
 			return !c.hasClockMismatch
 		}); len(noMismatch) > 0 {
-			return chooseOwn(noMismatch), true
+			return chooseOwn(sortByRecordedOrder(noMismatch)), true
 		}
 		return chooseOwn(unclearCands), true
 	}
@@ -240,6 +262,192 @@ func isNearClockDateOrInstant(val string, recAt, now time.Time, maxDist time.Dur
 
 func daysInMonthHTTP(year, month int) int {
 	return time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
+}
+
+// sameBucketStepDistanceHTTP reports whether recVal and liveVal are distinct
+// rounded sub-day bucket timestamps (on 60, 30, 15, 10, 5, or 1 minute
+// boundaries) standing at the exact same whole-step offset relative to recAt
+// and now. UTC matches return exactUTC=true so direct UTC bucket steps always
+// beat fractional-offset timezone promotions (such as +05:30).
+func sameBucketStepDistanceHTTP(recVal, liveVal string, recAt, now time.Time) (same bool, exactUTC bool) {
+	if recVal == liveVal || recAt.IsZero() || now.IsZero() {
+		return false, false
+	}
+	shift := now.Sub(recAt)
+	if shift < 0 {
+		shift = -shift
+	}
+	if shift < time.Minute {
+		return false, false
+	}
+	rt, okR := parseHTTPInstant(recVal)
+	lt, okL := parseHTTPInstant(liveVal)
+	if !okR || !okL {
+		var okE bool
+		rt, lt, okE = parseHTTPEpochPair(recVal, liveVal)
+		if !okE {
+			return false, false
+		}
+	}
+	if isHTTPMidnight(rt) && isHTTPMidnight(lt) {
+		return false, false
+	}
+	// Only near-clock bucket timestamps (within 48h of their own clock).
+	if d := rt.Sub(recAt); d < -48*time.Hour || d > 48*time.Hour {
+		return false, false
+	}
+	if d := lt.Sub(now); d < -48*time.Hour || d > 48*time.Hour {
+		return false, false
+	}
+	if rt.Second() != 0 || rt.Nanosecond() != 0 || lt.Second() != 0 || lt.Nanosecond() != 0 {
+		return false, false
+	}
+	rUnix := rt.UTC().Unix()
+	lUnix := lt.UTC().Unix()
+	rClk := recAt.UTC().Unix()
+	lClk := now.UTC().Unix()
+
+	checkAtOffset := func(offSec int64) bool {
+		rLoc := rUnix + offSec
+		lLoc := lUnix + offSec
+		rNowLoc := rClk + offSec
+		lNowLoc := lClk + offSec
+		for _, stepMin := range []int64{60, 30, 15, 10, 5, 1} {
+			stepSec := stepMin * 60
+			if rLoc%stepSec != 0 || lLoc%stepSec != 0 {
+				continue
+			}
+			rNowStep := floorDiv64HTTP(rNowLoc, stepSec)
+			lNowStep := floorDiv64HTTP(lNowLoc, stepSec)
+			if rNowStep == lNowStep {
+				continue
+			}
+			rStep := floorDiv64HTTP(rLoc, stepSec) - rNowStep
+			lStep := floorDiv64HTTP(lLoc, stepSec) - lNowStep
+			if rStep == lStep && rStep >= -48 && rStep <= 2 {
+				return true
+			}
+		}
+		return false
+	}
+
+	if checkAtOffset(0) {
+		return true, true
+	}
+	// If both timestamps carry the same explicit numeric zone offset, test it as exact.
+	_, rOff := rt.Zone()
+	_, lOff := lt.Zone()
+	if rOff != 0 && rOff == lOff && checkAtOffset(int64(rOff)) {
+		return true, true
+	}
+	// Fractional-offset fallback (e.g. +05:30 IST hourly buckets) with lower priority.
+	for _, offMin := range []int64{330, 345, -210, 570, 630, 210, 270, 390} {
+		if checkAtOffset(offMin * 60) {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+// hasEqualNearClockDateAtWrongDistance reports whether input and m share a
+// raw-equal near-clock (<=31d) date or sub-day timestamp that was NOT in the
+// candidate's diffs, is NOT known from the inbound request or earlier answers,
+// and stands at a different distance from recAt than from now. When another
+// candidate matches at the exact moved clock/period/bucket distance, that
+// candidate wins ahead of m (curing months/monthsi/weeks/buckets with a new ID
+// while leaving far fixed dates >31d such as nightsfixpar untouched).
+func hasEqualNearClockDateAtWrongDistance(
+	input *req,
+	m *models.Mock,
+	recAt, now time.Time,
+	baseOpts dynamicval.Options,
+	inboundIdx *dynamicval.KnownSet,
+) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || recAt.IsZero() || now.IsZero() {
+		return false
+	}
+	shift := now.Sub(recAt)
+	if shift < 0 {
+		shift = -shift
+	}
+	if shift < time.Minute {
+		return false
+	}
+	const maxNearClockDist = 31 * 24 * time.Hour
+	checkEqualVal := func(v string) bool {
+		if !isClockDateOrTimeToken(v) {
+			return false
+		}
+		if isKnownDateOrTimeForHTTP(v, baseOpts, inboundIdx) {
+			return false
+		}
+		if !isNearClockDateOrInstant(v, recAt, now, maxNearClockDist) {
+			return false
+		}
+		return !equalValueAtSameClockDistance(v, recAt, now)
+	}
+
+	recPath, recQuery := recordedStrictURL(m)
+	if input.url != nil {
+		if input.url.Path != "" && input.url.Path == recPath && urlPathHasClockDateOrTime(input.url.Path) {
+			for _, seg := range strings.Split(input.url.Path, "/") {
+				if checkEqualVal(seg) {
+					return true
+				}
+			}
+		}
+		if input.url.RawQuery != "" && len(recQuery) > 0 {
+			liveQuery := input.url.Query()
+			for k, lvs := range liveQuery {
+				rvs := recQuery[k]
+				if len(lvs) != 1 || len(rvs) != 1 || lvs[0] != rvs[0] {
+					continue
+				}
+				if checkEqualVal(lvs[0]) {
+					return true
+				}
+			}
+		}
+	}
+	if len(input.body) > 0 && len(input.body) <= 64<<10 && m.Spec.HTTPReq.Body != "" {
+		mt := mediaTypeKey(input.header.Get("Content-Type"))
+		if mt == "application/x-www-form-urlencoded" {
+			lv, lerr := url.ParseQuery(string(input.body))
+			rv, rerr := url.ParseQuery(m.Spec.HTTPReq.Body)
+			if lerr == nil && rerr == nil {
+				for k, lvs := range lv {
+					rvs := rv[k]
+					if len(lvs) != 1 || len(rvs) != 1 || lvs[0] != rvs[0] {
+						continue
+					}
+					if checkEqualVal(lvs[0]) {
+						return true
+					}
+				}
+			}
+		} else if bodyHasClockDateOrTimeToken(input.body, mt) {
+			if ldoc, lok := decodeJSONDoc(input.body); lok {
+				if rdoc, rok := decodeJSONDoc([]byte(m.Spec.HTTPReq.Body)); rok {
+					if lm, lokM := ldoc.(map[string]any); lokM {
+						if rm, rokM := rdoc.(map[string]any); rokM {
+							for k, lv := range lm {
+								ls, lokS := lv.(string)
+								if !lokS {
+									continue
+								}
+								if rs, rokS := rm[k].(string); rokS && ls == rs {
+									if checkEqualVal(ls) {
+										return true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func parsePeriodBoundaryDateHTTP(raw string) (year int, month time.Month, day int, todKey string, ok bool) {
@@ -454,7 +662,7 @@ func clockMovedFromFits(fits []*models.Mock, mockDb integrations.MockMemDb) bool
 	if recAt.IsZero() {
 		return false
 	}
-	now := integrations.AppClockNow(mockDb, time.Now())
+	now := integrations.AppClockNow(mockDb, time.Now().UTC())
 	shift := now.Sub(recAt)
 	if shift < 0 {
 		shift = -shift

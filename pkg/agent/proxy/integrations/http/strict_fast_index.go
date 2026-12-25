@@ -2175,7 +2175,13 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			continue
 		}
 		cand.equalLeaves = prop.nonDateEqualLeaves
-		if cand.hasClockMismatch || (!cand.hasNonDateOrTimeDiff && cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
+		if !cand.hasClockMismatch && requestHasClockDateOrTime(input) &&
+			hasEqualNearClockDateAtWrongDistance(input, m, opts.RecordedAt, now, baseOpts, inboundIdx) {
+			cand.equalClockDateWrongDist = true
+		}
+		if cand.hasClockMismatch || cand.equalClockDateWrongDist ||
+			(cand.hasTimeDiff && !cand.allTimeDiffsExactTZ) ||
+			(!cand.hasNonDateOrTimeDiff && cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
 			return nil, false, nil
 		}
 		if !cand.anyUnclear {
