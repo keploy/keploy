@@ -7258,7 +7258,7 @@ func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.
 	if diag != nil {
 		closest = diag.closest
 	}
-	return r, sessionCallHintForReport(request, places, exactMatchingForCtx(ctx, mockDb), r, closest)
+	return r, sessionCallHint(request, places, exactMatchingForCtx(ctx, mockDb), r, closest)
 }
 
 // viewless makes r the miss of a call whose view a test's begin or end
@@ -7294,11 +7294,7 @@ func viewless(r *models.MockMismatchReport) {
 // no method the exact entry to declare. places are the report's
 // (poolPlaces): a path the hint names stops before the first segment a
 // recording of the pool redacted (redactedPlaces.pathPrefix).
-func sessionCallHint(request *http.Request, places redactedPlaces, proven bool) string {
-	return sessionCallHintForReport(request, places, proven, nil, nil)
-}
-
-func sessionCallHintForReport(request *http.Request, places redactedPlaces, proven bool, report *models.MockMismatchReport, closest *models.Mock) string {
+func sessionCallHint(request *http.Request, places redactedPlaces, proven bool, report *models.MockMismatchReport, closest *models.Mock) string {
 	host := request.Host
 	if host == "" && request.URL != nil {
 		host = request.URL.Host

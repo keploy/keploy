@@ -41,12 +41,19 @@ func selectClockPreferredDynamicCandidates(
 			return in
 		}
 		out := append([]dynamicMatchCandidate(nil), in...)
-		sort.SliceStable(out, func(i, j int) bool {
-			if out[i].equalLeaves != out[j].equalLeaves {
-				return false
+		for i := 0; i < len(out); {
+			j := i + 1
+			for j < len(out) && out[j].equalLeaves == out[i].equalLeaves {
+				j++
 			}
-			return servedBefore(out[i].mock, out[j].mock)
-		})
+			if j-i > 1 {
+				sub := out[i:j]
+				sort.SliceStable(sub, func(a, b int) bool {
+					return servedBefore(sub[a].mock, sub[b].mock)
+				})
+			}
+			i = j
+		}
 		return out
 	}
 
@@ -54,11 +61,6 @@ func selectClockPreferredDynamicCandidates(
 		if noMismatch := filter(appCands, func(c dynamicMatchCandidate) bool {
 			return !c.hasClockMismatch
 		}); len(noMismatch) > 0 {
-			if rightDist := filter(noMismatch, func(c dynamicMatchCandidate) bool {
-				return !c.equalClockDateWrongDist
-			}); len(rightDist) > 0 {
-				noMismatch = rightDist
-			}
 			if exact := filter(noMismatch, func(c dynamicMatchCandidate) bool {
 				return !c.hasTimeDiff || c.allTimeDiffsExactTZ
 			}); len(exact) > 0 {

@@ -780,8 +780,7 @@ func selectOneDoorDynamicCandidates(
 	}
 
 	// Step 0: prefer candidates without a clock-distance mismatch, keeping
-	// same-clock-distance fits ahead of wrong-distance raw-equal dates and
-	// preserving served order across tied candidates.
+	// equal-date and moved-date fits competing in served order.
 	var noClock []dynamicMatchCandidate
 	for _, c := range all {
 		if !c.hasClockMismatch {
@@ -789,15 +788,6 @@ func selectOneDoorDynamicCandidates(
 		}
 	}
 	if len(noClock) > 0 {
-		var rightDist []dynamicMatchCandidate
-		for _, c := range noClock {
-			if !c.equalClockDateWrongDist {
-				rightDist = append(rightDist, c)
-			}
-		}
-		if len(rightDist) > 0 {
-			noClock = rightDist
-		}
 		var exact []dynamicMatchCandidate
 		for _, c := range noClock {
 			if !c.hasTimeDiff || c.allTimeDiffsExactTZ {
@@ -807,25 +797,52 @@ func selectOneDoorDynamicCandidates(
 		if len(exact) > 0 {
 			noClock = exact
 		}
-		sort.SliceStable(noClock, func(i, j int) bool {
-			if noClock[i].equalLeaves != noClock[j].equalLeaves {
-				return false
+		for i := 0; i < len(noClock); {
+			j := i + 1
+			for j < len(noClock) && noClock[j].equalLeaves == noClock[i].equalLeaves {
+				j++
 			}
-			return servedBefore(noClock[i].mock, noClock[j].mock)
-		})
+			if j-i > 1 {
+				sub := noClock[i:j]
+				sort.SliceStable(sub, func(a, b int) bool {
+					return servedBefore(sub[a].mock, sub[b].mock)
+				})
+			}
+			i = j
+		}
 		all = noClock
 	}
 
-	// Step 1: fewest differing values, marked fields included.
-	minDiff := all[0].diffCount
+	// Step 1: fewest differing values, marked fields included. When an equal
+	// date at the wrong clock distance competes with a moved date at the exact
+	// clock/period distance, do not penalize the moved date field against the
+	// raw-equal wrong-distance date so served order decides fairly between them.
+	hasWrongDist := false
+	for _, c := range all {
+		if c.equalClockDateWrongDist {
+			hasWrongDist = true
+			break
+		}
+	}
+	effDiff := func(c dynamicMatchCandidate) int {
+		d := c.diffCount
+		if hasWrongDist && c.hasTimeDiff && !c.hasClockMismatch && c.allTimeDiffsExactTZ && len(c.timePairs) > 0 {
+			d -= len(c.timePairs)
+			if d < 0 {
+				d = 0
+			}
+		}
+		return d
+	}
+	minDiff := effDiff(all[0])
 	for _, c := range all[1:] {
-		if c.diffCount < minDiff {
-			minDiff = c.diffCount
+		if d := effDiff(c); d < minDiff {
+			minDiff = d
 		}
 	}
 	var bestDiff []dynamicMatchCandidate
 	for _, c := range all {
-		if c.diffCount == minDiff {
+		if effDiff(c) == minDiff {
 			bestDiff = append(bestDiff, c)
 		}
 	}

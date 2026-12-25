@@ -305,4 +305,63 @@ func TestStrictHTTP_R1Blockers_MarksDatesPathDateAndRepeats(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("row34_paging_by_date_and_timestamp_with_uuid_and_marks", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+		replayNow := recAt.Add(24 * time.Hour)
+		cases := []struct {
+			name    string
+			recVals [3]string
+			live0   string
+			marked  bool
+		}{
+			{
+				name:    "pagedate_uuid",
+				recVals: [3]string{"2026-12-20", "2026-12-19", "2026-12-18"},
+				live0:   "2026-12-20",
+			},
+			{
+				name:    "pagets_uuid",
+				recVals: [3]string{"2026-12-24T10:00:00Z", "2026-12-23T10:00:00Z", "2026-12-22T10:00:00Z"},
+				live0:   "2026-12-24T10:00:00Z",
+			},
+			{
+				name:    "pagetoday_uuid_marked",
+				recVals: [3]string{"2026-12-24", "2026-12-23", "2026-12-22"},
+				live0:   "2026-12-25",
+				marked:  true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mocks := make([]*models.Mock, 3)
+				for i := 0; i < 3; i++ {
+					nextVal := ""
+					if i+1 < 3 {
+						nextVal = tc.recVals[i+1]
+					}
+					body := fmt.Sprintf(`{"before":%q,"request_id":%q}`, tc.recVals[i], deterministicTestUUIDv4("r34-rec-"+tc.name, i+1))
+					resp := fmt.Sprintf(`{"page":%d,"next":%q}`, i, nextVal)
+					m := makeDynHTTPMock(fmt.Sprintf("r34-%s-%d", tc.name, i), http.MethodPost, "page.local", "/events", "application/json", body, resp, recAt.Add(time.Duration(i)*time.Millisecond))
+					if tc.marked {
+						m.Spec.ReqBodyNoise = map[string][]string{"body.request_id": {}}
+					}
+					mocks[i] = m
+				}
+				mm, h, _ := runSingleOpenTestMM(t, mocks, replayNow, "")
+				liveVals := [3]string{tc.live0, tc.recVals[1], tc.recVals[2]}
+				for i := 0; i < 3; i++ {
+					nextVal := ""
+					if i+1 < 3 {
+						nextVal = tc.recVals[i+1]
+					}
+					want := fmt.Sprintf(`{"page":%d,"next":%q}`, i, nextVal)
+					liveBody := fmt.Sprintf(`{"before":%q,"request_id":%q}`, liveVals[i], deterministicTestUUIDv4("r34-live-"+tc.name, i+1))
+					if st, b := sendOneDoorHTTP(t, h, mm, http.MethodPost, "page.local", "/events", "application/json", liveBody, nil, models.OutgoingOptions{}); st != http.StatusOK || b != want {
+						t.Fatalf("%s page %d: status=%d body=%q, want 200 %s", tc.name, i, st, b, want)
+					}
+				}
+			})
+		}
+	})
 }
