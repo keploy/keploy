@@ -2,6 +2,7 @@ package contract
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -61,7 +62,7 @@ func (r *recordingMethodOpenAPIDB) GetMocksSchemas(context.Context, string, stri
 	return nil, nil
 }
 
-func (r *recordingMethodOpenAPIDB) WriteSchema(_ context.Context, _ *zap.Logger, _, name string, _ models.OpenAPI, isAppend bool) error {
+func (r *recordingMethodOpenAPIDB) WriteSchema(_ context.Context, _ *zap.Logger, _, _, name string, _ models.OpenAPI, isAppend bool) error {
 	r.writes = append(r.writes, recordedSchemaWrite{name: name, isAppend: isAppend})
 	return nil
 }
@@ -80,9 +81,31 @@ func TestHTTPDocToOpenAPI_UnsupportedMethod(t *testing.T) {
 		}
 	}
 
-	// A supported method is unaffected by the sentinel.
-	if _, err := svc.HTTPDocToOpenAPI(zap.NewNop(), httpDocWith("GET", "", `{"id":1}`)); err != nil {
-		t.Fatalf("GET: unexpected error %v", err)
+	// A supported method is unaffected by the sentinel (including lowercase,
+	// which is normalized before comparison).
+	for _, method := range []string{"GET", "get"} {
+		if _, err := svc.HTTPDocToOpenAPI(zap.NewNop(), httpDocWith(method, "", `{"id":1}`)); err != nil {
+			t.Fatalf("%s: unexpected error %v", method, err)
+		}
+	}
+}
+
+// Regression test for the reviewer's second point on #5560: an unsupported
+// method with a non-JSON response body (e.g. an OPTIONS "Allow" response)
+// must be rejected by the method check before any body parsing, not fail with
+// a JSON decoding error and abort the run.
+func TestHTTPDocToOpenAPI_UnsupportedMethodNonJSONBody(t *testing.T) {
+	doc := httpDocWith("OPTIONS", "", "Allow: GET, POST")
+	oapi, err := (&contract{}).HTTPDocToOpenAPI(zap.NewNop(), doc)
+	if !errors.Is(err, errUnsupportedMethod) {
+		t.Fatalf("err = %v, want errUnsupportedMethod (method check must run before body parsing)", err)
+	}
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		t.Fatalf("err = %v, got a JSON parsing error instead of errUnsupportedMethod", err)
+	}
+	if oapi.OpenAPI != "" || len(oapi.Paths) != 0 {
+		t.Fatalf("got non-empty document %+v, want empty", oapi)
 	}
 }
 

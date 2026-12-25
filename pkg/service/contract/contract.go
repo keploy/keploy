@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/fatih/color"
 	"go.keploy.io/server/v3/config"
@@ -53,6 +54,17 @@ func New(logger *zap.Logger, testDB TestDB, mockDB MockDB, openAPIDB OpenAPIDB, 
 }
 
 func (s *contract) HTTPDocToOpenAPI(logger *zap.Logger, custom models.HTTPDoc) (models.OpenAPI, error) {
+
+	// Reject methods models.PathItem cannot hold before any body or URL
+	// parsing. An unsupported method with a non-JSON body (e.g. an OPTIONS
+	// response like "Allow: GET, POST") must be skipped as unsupported rather
+	// than failing with a JSON decoding error and aborting generation.
+	method := strings.ToUpper(string(custom.Spec.Request.Method))
+	switch method {
+	case "GET", "POST", "PUT", "PATCH", "DELETE":
+	default:
+		return models.OpenAPI{}, fmt.Errorf("%w: %q", errUnsupportedMethod, custom.Spec.Request.Method)
+	}
 
 	// Decode the response body (root may be an object or an array). Empty
 	// bodies decode to an empty object so a body-less doc still serializes its
@@ -120,7 +132,7 @@ func (s *contract) HTTPDocToOpenAPI(logger *zap.Logger, custom models.HTTPDoc) (
 	}
 	// Determine if the request method is GET or POST
 	var pathItem models.PathItem
-	switch custom.Spec.Request.Method {
+	switch method {
 	case "GET":
 		pathItem = models.PathItem{
 			Get: &models.Operation{
