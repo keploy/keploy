@@ -112,7 +112,7 @@ func (h *HTTP) MatchRequestShape(ctx context.Context, live, recorded *models.Moc
 	// verdict only counts a flag: the engine serves
 	// the recorded epoch either way (async.Engine.decideServe), as a lane the
 	// user declared asks.
-	matched, err := h.SchemaMatch(ctx, liveReq, []*models.Mock{rec}, flakyHeaderNoise(), nil, !provenswitch.ExactMatching())
+	matched, err := h.SchemaMatch(ctx, liveReq, []*models.Mock{rec}, flakyHeaderNoise(), nil, !provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP))
 	if err != nil {
 		return false, "schema match error: " + utils.WithholdInput(err).Error()
 	}
@@ -245,7 +245,7 @@ func liveReqToMock(input *req) *models.Mock {
 // assertion shares the underlying models list but not this function — it must
 // compare names exactly, not through a noise map.
 func flakyHeaderNoise() map[string][]string {
-	return flakyHeaderNoiseFor(provenswitch.ExactMatching())
+	return flakyHeaderNoiseFor(provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP))
 }
 
 func flakyHeaderNoiseFor(exact bool) map[string][]string {
@@ -261,7 +261,7 @@ func flakyHeaderNoiseFor(exact bool) map[string][]string {
 // models.CredentialHeaders leave this list as well so both their presence and
 // values are compared.
 func flakyValueOnlyHeaderNoise() map[string][]string {
-	return flakyValueOnlyHeaderNoiseFor(provenswitch.ExactMatching())
+	return flakyValueOnlyHeaderNoiseFor(provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP))
 }
 
 func flakyValueOnlyHeaderNoiseFor(exact bool) map[string][]string {

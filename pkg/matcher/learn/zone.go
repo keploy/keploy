@@ -1079,6 +1079,11 @@ func WithProcZone(ctx context.Context, z ProcZone) context.Context {
 	return context.WithValue(ctx, procZoneKey{}, z)
 }
 
+// WithoutProcZone clears any process zone carried on ctx.
+func WithoutProcZone(ctx context.Context) context.Context {
+	return context.WithValue(ctx, procZoneKey{}, nil)
+}
+
 // procZoneFrom is the zone ctx carries (WithProcZone), ok where it carries
 // one, known or not.
 func procZoneFrom(ctx context.Context) (ProcZone, bool) {

@@ -401,6 +401,7 @@ func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, i
 		st.asyncMocks = append(st.asyncMocks, mock)
 	}
 	if idx < st.header.FilteredCount {
+		st.storage.noteProtocol(mock, true)
 		if st.disk != nil && proxyPkg.EligibleForDisk(mock) {
 			if err := st.disk.Add(mock); err != nil {
 				a.logger.Warn("on-disk mock write failed; keeping mock resident",
@@ -411,6 +412,7 @@ func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, i
 			st.storage.filtered = append(st.storage.filtered, mock)
 		}
 	} else {
+		st.storage.noteProtocol(mock, false)
 		if isUnfilteredWindowSensitive(mock) {
 			st.storage.unfilteredWindowSensitive = true
 		}

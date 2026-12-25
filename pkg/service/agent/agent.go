@@ -54,6 +54,13 @@ type ClientMockStorage struct {
 	// (config/session/connection) pool in a DiskMocks store with bounded
 	// resident memory and lazy HTTP/Mongo response spilling.
 	unfilteredDisk *proxyPkg.DiskMocks
+	// Protocol classification summary computed at StoreMocks / StoreMocksStream:
+	// hasAnyMock is true if at least one non-DNS/non-ConnFailure mock was stored;
+	// hasExactProtocol is true if any stored mock has provenswitch.ExactMatchingFor == true;
+	// hasLegacyFiltered is true if any stored filtered mock has provenswitch.ExactMatchingFor == false.
+	hasAnyMock        bool
+	hasExactProtocol  bool
+	hasLegacyFiltered bool
 	// decodedUnf caches a single decoded immutable snapshot of unfilteredDisk
 	// for retain-off stagings (BaseTime, mode switches) when keptGen is
 	// unchanged and neither replaced nor promotedToSession is non-empty.
@@ -1553,12 +1560,14 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 		if m != nil {
 			m.DeriveLifetime()
 			mocknoise.MaterializeCorrelations(a.logger, m)
+			storage.noteProtocol(m, true)
 		}
 	}
 	for _, m := range storage.unfiltered {
 		if m != nil {
 			m.DeriveLifetime()
 			mocknoise.MaterializeCorrelations(a.logger, m)
+			storage.noteProtocol(m, false)
 			if isUnfilteredWindowSensitive(m) {
 				storage.unfilteredWindowSensitive = true
 			}
@@ -1660,7 +1669,7 @@ func (a *Agent) wireAppClock() {
 	// then (coreAgent.BackgroundClockSetter): on the real clock where the
 	// hooks say no clock is moved (BackgroundClockReader), or are this
 	// build's own, which move none; hooks that say neither hand it none.
-	if bs, ok := a.Proxy.(coreAgent.BackgroundClockSetter); ok && !provenswitch.ExactMatching() {
+	if bs, ok := a.Proxy.(coreAgent.BackgroundClockSetter); ok {
 		var f func(time.Time) (time.Time, bool)
 		if br, tells := ActiveHooks.(BackgroundClockReader); tells {
 			f = br.BackgroundAppClock
@@ -1830,6 +1839,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 			asyncMocks = append(asyncMocks, mock)
 		}
 		if i < header.FilteredCount {
+			storage.noteProtocol(mock, true)
 			// Per-test region: window-eligible mocks go to disk, ineligible ones
 			// (missing/invalid timestamps) stay resident so filter routing is exact.
 			if disk != nil && proxyPkg.EligibleForDisk(mock) {
@@ -1843,6 +1853,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 				storage.filtered = append(storage.filtered, mock)
 			}
 		} else {
+			storage.noteProtocol(mock, false)
 			if isUnfilteredWindowSensitive(mock) {
 				storage.unfilteredWindowSensitive = true
 			}
@@ -3053,7 +3064,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 		// Unlock.
 		a.exactMatchingMu.Lock()
 		defer a.exactMatchingMu.Unlock()
-		if params.ExactMatching && provenswitch.ExactMatching() {
+		if params.ExactMatching && provenswitch.ExactMatching() && !a.storageOnlyLegacyProtocols() {
 			prev := em.SetExactMatching(true)
 			a.exactMatching.Store(true)
 			defer func() {
@@ -3062,7 +3073,7 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 					a.exactMatching.Store(prev)
 				}
 			}()
-		} else if params.StagesSet() || params.ExactStaging {
+		} else if params.StagesSet() || params.ExactStaging || (params.ExactMatching && a.storageOnlyLegacyProtocols()) {
 			defer func() {
 				if retErr == nil {
 					em.SetExactMatching(false)

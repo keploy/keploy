@@ -92,10 +92,14 @@ func (m *MockManager) isNameConsumed(name string) bool {
 // overlapping test window containing consumed can reclaim it by consuming one
 // of those still-unconsumed alternatives instead.
 func (m *MockManager) RecordWindowAlternatives(consumed *models.Mock, winStart, winEnd time.Time, alts []*models.Mock) {
-	if consumed == nil || consumed.Name == "" || len(alts) == 0 || winStart.IsZero() || winEnd.IsZero() {
+	if m.exactView() != nil {
 		return
 	}
-	if m.exactView() != nil {
+	m.recordWindowAlternatives(consumed, winStart, winEnd, alts)
+}
+
+func (m *MockManager) recordWindowAlternatives(consumed *models.Mock, winStart, winEnd time.Time, alts []*models.Mock) {
+	if consumed == nil || consumed.Name == "" || len(alts) == 0 || winStart.IsZero() || winEnd.IsZero() {
 		return
 	}
 	filtered := make([]*models.Mock, 0, len(alts))
@@ -155,7 +159,14 @@ func (m *MockManager) testOfWindow(start, end time.Time) string {
 // inside [winStart, winEnd], or given to it by the edge rule, that have
 // recorded reclaim alternatives, ordered by place then sort order.
 func (m *MockManager) ReclaimableInWindow(winStart, winEnd time.Time) []*models.Mock {
-	if winStart.IsZero() || winEnd.IsZero() || m.exactView() != nil {
+	if m.exactView() != nil {
+		return nil
+	}
+	return m.reclaimableInWindow(winStart, winEnd)
+}
+
+func (m *MockManager) reclaimableInWindow(winStart, winEnd time.Time) []*models.Mock {
+	if winStart.IsZero() || winEnd.IsZero() {
 		return nil
 	}
 	m.reclaim.mu.Lock()
@@ -206,7 +217,14 @@ func (m *MockManager) ReclaimableInWindow(winStart, winEnd time.Time) []*models.
 // (deleteByName), and, under consumedMu, the open test windows' (m.windows,
 // noteAnsweredInLocked); none of them is held where reclaim.mu is taken.
 func (m *MockManager) CommitWindowReclaim(reclaimed *models.Mock, winStart, winEnd time.Time) (*models.Mock, bool) {
-	if reclaimed == nil || reclaimed.Name == "" || m.exactView() != nil {
+	if m.exactView() != nil {
+		return nil, false
+	}
+	return m.commitWindowReclaim(reclaimed, winStart, winEnd)
+}
+
+func (m *MockManager) commitWindowReclaim(reclaimed *models.Mock, winStart, winEnd time.Time) (*models.Mock, bool) {
+	if reclaimed == nil || reclaimed.Name == "" {
 		return nil, false
 	}
 	// The open test: the window the call was matched in.

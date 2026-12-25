@@ -341,7 +341,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			nextUnused := selectNextUnusedLiveRepeatMock(prevEntry.rec, pool, own, mockDb)
 			if nextUnused != nil {
 				claimCtx := ctx
-				if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
+				if !provenswitch.On() && !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && (input.method == "GET" || input.method == "HEAD") {
 					claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 				}
 				servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
@@ -427,7 +427,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		// Door order: an exact background/start-up recording (when not already
 		// included in pool) also beats look-alike stages; return miss so
 		// tryExactBackground serves the equal background recording.
-		if !integrations.ExactServing(mockDb) && integrations.S12Background(mockDb) {
+		if !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && integrations.S12Background(mockDb) {
 			for _, bm := range integrations.Background(mockDb, models.HTTP) {
 				if bm == nil || bm.Spec.HTTPReq == nil || hasVariables(bm) {
 					continue
@@ -769,7 +769,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) {
+	if !provenswitch.On() && !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && (input.method == http.MethodGet || input.method == http.MethodHead) {
 		// Restore exact-only repeat for per-test stateful READ recordings
 		// (ConsumeCursorSaturate && StatesLifetime && !IsMessageDelivery),
 		// never for writes (POST/PUT/PATCH/DELETE) or message deliveries,

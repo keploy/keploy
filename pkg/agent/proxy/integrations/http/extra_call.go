@@ -6,6 +6,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -351,7 +352,7 @@ func (answeredOnly) IsExplicitWorkerOrStartup(string) bool { return false }
 // ExactServing forwards integrations.ExactServingReader so dry matches see
 // the real store's exact-serving state instead of degrading origin lookups.
 func (a answeredOnly) ExactServing() bool {
-	return integrations.ExactServing(a.MockMemDb)
+	return integrations.ExactServingFor(a.MockMemDb, provenswitch.ProtocolHTTP)
 }
 
 // ExactMatchingArmed forwards integrations.ExactMatchingReader so dry matches

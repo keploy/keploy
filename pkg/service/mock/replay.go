@@ -417,6 +417,9 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 				return mismatchErr
 			}
 		}
+		if exactMatching && mockSetOnlyLegacyProtocols(filtered, unfiltered) {
+			exactMatching = false
+		}
 		if err := m.instrumentation.UpdateMockParams(ctx, models.MockFilterParams{
 			AfterTime:     models.BaseTime,
 			BeforeTime:    time.Now(),
@@ -3841,6 +3844,22 @@ var (
 // Only an HTTP 200 /agent/health answer without the header falls back to
 // released matching (with a WARN log); persistent probe failures return an
 // error so strict matching is never turned off silently on a new agent.
+func mockSetOnlyLegacyProtocols(filtered, unfiltered []*models.Mock) bool {
+	hasAny := false
+	for _, list := range [][]*models.Mock{filtered, unfiltered} {
+		for _, mk := range list {
+			if mk == nil || models.ExcludedFromDependencyAssertion(mk.Kind) {
+				continue
+			}
+			hasAny = true
+			if models.MockExactMatching(mk) {
+				return false
+			}
+		}
+	}
+	return hasAny
+}
+
 func (m *mockService) resolveMockReplayExactMatching(ctx context.Context, mockSet string) (bool, error) {
 	if !provenswitch.ExactMatching() {
 		return false, nil

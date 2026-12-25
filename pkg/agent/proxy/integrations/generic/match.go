@@ -14,12 +14,12 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
-	"go.uber.org/zap"
-
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.uber.org/zap"
 )
 
 // fuzzyMatch performs a fuzzy matching algorithm to find the best matching mock for the given request.
@@ -73,7 +73,7 @@ func consumeGenericMock(serving, mockDb integrations.MockMemDb, matched, updated
 			return true
 		}
 	}
-	if integrations.ExactServing(mockDb) {
+	if integrations.ExactServingFor(mockDb, provenswitch.ProtocolGeneric) {
 		return serving.MarkMockAsUsed(*matched)
 	}
 	return false

@@ -1400,6 +1400,14 @@ type ExactMatchingSetter interface {
 	SetExactMatching(on bool) bool
 }
 
+// LegacyWindowUpdater is an optional Proxy extension implemented by the
+// proxy's MockManager so exact-serving staging in a mixed (ON + OFF protocol)
+// test set can update the per-test window for OFF-protocol mocks without
+// disturbing the active exactView.
+type LegacyWindowUpdater interface {
+	UpdateLegacyTestWindow(filtered []*models.Mock, start, end time.Time)
+}
+
 // ExactSkippedReadsReader is an optional ExactServer capability:
 // ExactTestSkippedReads is the latest test opened, open or ended, as
 // ExactTestOutcome names it, and the reads of the tests the replay's gate

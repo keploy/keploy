@@ -9,6 +9,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -291,7 +292,7 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 
 func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, scope varScope, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks, reread bool, endTurn *func()) (outCtx context.Context, served *models.Mock, retry bool, err error) {
 	outCtx = ctx
-	if integrations.ExactServing(mockDb) {
+	if integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) {
 		return outCtx, nil, false, nil
 	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {

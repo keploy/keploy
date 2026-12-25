@@ -19,7 +19,6 @@ import (
 // TestExactMatchingAllowlist with file:line and instructions.
 var allowedExactMatchingFiles = map[string]bool{
 	"pkg/agent/proxy/app_start.go":                                  true,
-	"pkg/agent/proxy/background_hook.go":                            true,
 	"pkg/agent/proxy/diskmocks.go":                                  true,
 	"pkg/agent/proxy/exact.go":                                      true,
 	"pkg/agent/proxy/exact_background.go":                           true,
@@ -40,8 +39,8 @@ var allowedExactMatchingFiles = map[string]bool{
 	"pkg/agent/proxy/integrations/mocknoise/mocknoise.go":           true,
 	"pkg/agent/proxy/integrations/mysql/replayer/outside_notice.go": true,
 	"pkg/agent/proxy/integrations/own_repeat.go":                    true,
-	"pkg/agent/proxy/integrations/served_view.go":                   true,
 	"pkg/agent/proxy/kept_learning.go":                              true,
+	"pkg/agent/proxy/legacy_protocol_db.go":                         true,
 	"pkg/agent/proxy/mockmanager.go":                                true,
 	"pkg/agent/proxy/recorded_destinations.go":                      true,
 	"pkg/agent/proxy/scoped_mockdb.go":                              true,
@@ -54,6 +53,8 @@ var allowedExactMatchingFiles = map[string]bool{
 	"pkg/matcher/learn/tracker.go":                                  true,
 	"pkg/matcher/utils.go":                                          true,
 	"pkg/models/agent.go":                                           true,
+	"pkg/models/protocol.go":                                        true,
+	"pkg/provenswitch/protocol.go":                                  true,
 	"pkg/service/agent/background_recordings.go":                    true,
 	"pkg/service/agent/exact_proven.go":                             true,
 	"pkg/service/agent/scope_stage.go":                              true,
@@ -74,17 +75,19 @@ var allowedExactMatchingFiles = map[string]bool{
 // appear here.
 var allowedMixedExactMatchingFuncs = map[string]map[string]bool{
 	"pkg/agent/proxy/proxy.go": {
-		"(Proxy).EndTestErrorCapture":   true,
-		"(Proxy).Mock":                  true,
-		"(Proxy).TakeRecordedBegin":     true,
-		"(Proxy).TakeTestRequest":       true,
-		"(Proxy).getMockErrorsOn":       true,
-		"(Proxy).giveExactOn":           true,
-		"(Proxy).openCaptureOn":         true,
-		"(Proxy).serveConnection":       true,
-		"(Proxy).warmLearnSet":          true,
-		"(Proxy).wireReplayMockManager": true,
-		"(Proxy).withdrawCaptureOn":     true,
+		"(Proxy).EndTestErrorCapture":       true,
+		"(Proxy).Mock":                      true,
+		"(Proxy).TakeRecordedBegin":         true,
+		"(Proxy).TakeTestRequest":           true,
+		"(Proxy).getMockErrorsOn":           true,
+		"(Proxy).giveExactOn":               true,
+		"(Proxy).openCaptureOn":             true,
+		"(Proxy).protocolReplayEnv":         true,
+		"(Proxy).sendMockNotFoundErrorFrom": true,
+		"(Proxy).serveConnection":           true,
+		"(Proxy).warmLearnSet":              true,
+		"(Proxy).wireReplayMockManager":     true,
+		"(Proxy).withdrawCaptureOn":         true,
 	},
 	"pkg/agent/routes/record.go": {
 		"(Agent).Health": true,
@@ -155,7 +158,7 @@ func formatFuncKey(fd *ast.FuncDecl) string {
 }
 
 func isGuardedIdent(name string) bool {
-	return name == "ExactMatching" || name == "ExactMatchingArmed"
+	return name == "ExactMatching" || name == "ExactMatchingArmed" || name == "ExactMatchingFor"
 }
 
 func scanFileExactRefs(fset *token.FileSet, relPath string, f *ast.File) []exactRef {

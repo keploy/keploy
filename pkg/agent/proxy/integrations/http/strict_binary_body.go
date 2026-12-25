@@ -178,7 +178,7 @@ func strictBinaryBodyFitsWithMeta(ctx context.Context, input *req, live destinat
 				if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
 					cursorOK = cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) == 0
 				} else {
-					cursorOK = !integrations.ExactServing(mockDb) && m.TestModeInfo.Lifetime == models.LifetimePerTest
+					cursorOK = !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && m.TestModeInfo.Lifetime == models.LifetimePerTest
 				}
 			}
 			if (len(pool) > 16 || metaIx != nil) && !hasEnv && len(fits) == 1 && ownerOK && cursorOK &&
@@ -276,7 +276,7 @@ func (h *HTTP) strictServeBinaryBodyFits(ctx context.Context, input *req, live d
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
+	if !provenswitch.On() && !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && (input.method == "GET" || input.method == "HEAD") {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)

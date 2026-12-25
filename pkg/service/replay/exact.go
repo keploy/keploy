@@ -76,7 +76,13 @@ type exactPlan struct {
 	// this test set (including "" when no key can be extracted) so on-disk
 	// recordings are decoded at most once across all refused calls in the set.
 	callKeyCache map[string]string
-	pool         []string
+	// hasLegacyMocks is true in a mixed set that holds both ON-protocol and
+	// OFF-protocol mocks; serveExactTest then includes the test's recorded
+	// window [AfterTime, BeforeTime] so the agent updates legacyFiltered for
+	// OFF-protocol parsers without disturbing exactView.
+	hasLegacyMocks bool
+	testWindows    map[string]models.TestWindow
+	pool           []string
 	// worker is the set's worker scope (models.Mapping.Worker): the mocks of
 	// it the agent holds, in recorded order, each with its place. The
 	// staging call hands it to the agent, which serves each from its place
@@ -720,7 +726,7 @@ func (p *exactPlan) unansweredWorkerOf(consumed map[string]models.MockState, sto
 // exactServing reports whether this replay serves each test case exactly
 // its own mocks: under the proven switch, with an agent to serve them.
 func (r *Replayer) exactServing() bool {
-	return r.exactMatchingForSet() && r.instrument && !r.noAgent
+	return r.exactMatchingForSet() && r.instrument && !r.noAgent && !r.setAllProtocolsOff
 }
 
 // provenMappings reads what each test case of testSetID owns, under the
@@ -1190,6 +1196,10 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk != nil && mk.Name != "" {
+				if !models.ExcludedFromDependencyAssertion(mk.Kind) && !models.MockExactMatching(mk) {
+					p.hasLegacyMocks = true
+					continue
+				}
 				held[mk.Name] = !mk.OutsideTestScopes() && !excluded[mk.Name]
 				if _, seen := storedByName[mk.Name]; !seen {
 					storedByName[mk.Name] = mk
@@ -1314,11 +1324,33 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			if mk == nil || mk.Name == "" || mapped[mk.Name] || seen[mk.Name] {
 				continue
 			}
+			if !models.ExcludedFromDependencyAssertion(mk.Kind) && !models.MockExactMatching(mk) {
+				p.hasLegacyMocks = true
+				continue
+			}
 			seen[mk.Name] = true
 			p.pool = append(p.pool, mk.Name)
 		}
 	}
 	return p
+}
+
+// noteTestWindows records each test case's recorded window on p when p is a
+// mixed set (ON + OFF protocols) so serveExactTest can send [AfterTime,
+// BeforeTime] alongside Exact for the agent's OFF-protocol legacy window.
+func (p *exactPlan) noteTestWindows(cases []*models.TestCase) {
+	if p == nil || !p.hasLegacyMocks || len(cases) == 0 {
+		return
+	}
+	p.testWindows = make(map[string]models.TestWindow, len(cases))
+	for _, tc := range cases {
+		if tc == nil || tc.Name == "" {
+			continue
+		}
+		if w := models.RecordedWindow(tc); !w.Start.IsZero() && !w.End.IsZero() {
+			p.testWindows[tc.Name] = w
+		}
+	}
 }
 
 // promoteSyncStartupPool promotes unowned pre-first-test start-up recordings
@@ -1538,6 +1570,12 @@ func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name str
 		Exact:                    ex,
 		LearnEnded:               plan.learnEnded,
 		ConsumedRewinds:          plan.rewinds,
+	}
+	if plan.hasLegacyMocks && plan.testWindows != nil {
+		if w, ok := plan.testWindows[name]; ok {
+			params.AfterTime = w.Start
+			params.BeforeTime = w.End
+		}
 	}
 	err := r.sendFilter(ctx, params)
 	if err != nil {
@@ -2033,7 +2071,7 @@ func keployTestMappingsDiffer(fileTests, windowTests map[string][]models.MockEnt
 // least one test in the set was served an answer carrying PII-masked personal
 // data under strict matching.
 func (r *Replayer) piiMaskedStrictNotice(served bool) string {
-	if !served || !r.exactMatchingForSet() {
+	if !served || !r.exactServing() {
 		return ""
 	}
 	return models.PIIMaskedStrictNotice

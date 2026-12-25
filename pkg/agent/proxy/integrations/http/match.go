@@ -545,7 +545,7 @@ func (h *HTTP) hasExpectContinueRefusedHTTPMocks(mockDb integrations.MockMemDb) 
 					if found {
 						return true
 					}
-					if !integrations.ExactServing(mockDb) && integrations.S12Background(mockDb) {
+					if !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && integrations.S12Background(mockDb) {
 						for _, m := range integrations.Background(mockDb, models.HTTP) {
 							if m != nil && !isOpenAtStop(m) && isExpectContinueRefused(m) {
 								return true
@@ -572,7 +572,7 @@ func (h *HTTP) hasExpectContinueRefusedHTTPMocks(mockDb integrations.MockMemDb) 
 			}
 		}
 	}
-	if !integrations.ExactServing(mockDb) && integrations.S12Background(mockDb) {
+	if !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && integrations.S12Background(mockDb) {
 		for _, m := range integrations.Background(mockDb, models.HTTP) {
 			if m != nil && !isOpenAtStop(m) && isExpectContinueRefused(m) {
 				return true
@@ -746,7 +746,7 @@ func nonKeployQueryEqualWithRedacted(live, rec url.Values, recNoise []string) bo
 // fallback holds the re-armed watch instead of re-serving a stale boot/session
 // answer. Operates purely on already-read candidate slices (zero store reads).
 func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, headerNoise map[string][]string) bool {
-	return shouldHoldOpenAtStopRearmFor(input, candidates, headerNoise, provenswitch.ExactMatching())
+	return shouldHoldOpenAtStopRearmFor(input, candidates, headerNoise, provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP))
 }
 
 func shouldHoldOpenAtStopRearmFor(input *req, candidates []*models.Mock, headerNoise map[string][]string, exact bool) bool {
@@ -1068,20 +1068,20 @@ func httpExactMatchingSuppressed(db integrations.MockMemDb) bool {
 //     serving a PII-masked answer), returns false in both default and explicit
 //     proven mode.
 //   - If db implements integrations.ExactMatchingReader (such as MockManager or
-//     scopedMockDb), asks integrations.ExactMatching(db) so SetExactMatching(false)
+//     scopedMockDb), asks integrations.ExactMatchingFor(db, provenswitch.ProtocolHTTP) so SetExactMatching(false)
 //     relaxes HTTP to released selection in every mode.
 //   - Otherwise (bare unit-test MockMemDb stubs that do not implement
-//     ExactMatchingReader), falls back to provenswitch.ExactMatching().
+//     ExactMatchingReader), falls back to provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP).
 func httpStoreExactMatching(db integrations.MockMemDb) bool {
 	if db != nil {
 		if httpExactMatchingSuppressed(db) {
 			return false
 		}
 		if _, hasReader := db.(integrations.ExactMatchingReader); hasReader {
-			return integrations.ExactMatching(db)
+			return integrations.ExactMatchingFor(db, provenswitch.ProtocolHTTP)
 		}
 	}
-	return provenswitch.ExactMatching()
+	return provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP)
 }
 
 func (h *HTTP) exactMatchingForCtxWithCache(ctx context.Context, db, base integrations.MockMemDb) bool {
@@ -1531,7 +1531,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		tryExactBackground := func(bctx context.Context, ownDiag *matchDiag, primaryPool []*models.Mock) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
 			var bgAll []*models.Mock
 			var bgMocks []*models.Mock
-			if !integrations.ExactServing(mockDb) && integrations.S12Background(mockDb) {
+			if !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && integrations.S12Background(mockDb) {
 				bgAll = integrations.Background(mockDb, models.HTTP)
 				if refusedOnly {
 					bgMocks = filterHTTPExpectContinueRefused(bgAll, input, headerNoise)
@@ -1993,7 +1993,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			}
 			var skEntry *shrinkingStrictEntry
 			if exactMatch && !fallbackOnly && !openOnly && !refusedOnly && !exactGiant && !outsideTest && !hasOTPool && !envActive && !h.verifying() && !isDryMatch(matchCtx) &&
-				!integrations.ExactServing(mockDb) && !integrations.S12Background(mockDb) && len(comparedPool) == len(unfilteredMocks) && len(unfilteredMocks) > 64 {
+				!integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && !integrations.S12Background(mockDb) && len(comparedPool) == len(unfilteredMocks) && len(unfilteredMocks) > 64 {
 				if consumed, oneView := integrations.ConsumedInCallView(mockDb); !oneView || len(consumed) == 0 {
 					if sk, okSK := shrinkingStrictKeyFor(base, strict); okSK {
 						skEntry = h.shrinkingStrict.lookup(sk)
@@ -2487,7 +2487,7 @@ func (h *HTTP) matchGiantStrict(
 		}
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) {
+	if !provenswitch.On() && !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && (input.method == http.MethodGet || input.method == http.MethodHead) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	sv, claimed, cErr := h.claim(claimCtx, picked, mockDb, nil, nil)

@@ -238,6 +238,27 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// (integrations.CallServed).
 			integrations.CallServed(ctx)
 
+			if handled, derr := delegateKeepAliveRequest(ctx, h.Logger, clientConn, reqBuf, dstCfg, mockDb, opts); handled {
+				if derr != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					errCh <- derr
+					return
+				}
+				if request.Close {
+					errCh <- nil
+					return
+				}
+				reqBuf, err = nextRequest(ctx, h.Logger, client, rest)
+				if err != nil {
+					h.Logger.Debug("delegated keep-alive request: client closed connection", zap.Error(err))
+					errCh <- nil
+					return
+				}
+				continue
+			}
+
 			reqBody, err := io.ReadAll(request.Body)
 			if err != nil {
 				utils.LogError(h.Logger, err, "failed to read from request body", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
@@ -260,7 +281,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// as it comes: a use of its connection's container in the scope
 			// open now (containerkey), which every match of it then reads.
 			reqCtx := ctx
-			if provenswitch.ExactMatching() {
+			if provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP) {
 				reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
 			}
 
@@ -540,7 +561,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				exactForCall = httpStoreExactMatching(mockDb)
 			)
 			switch {
-			case provenswitch.ExactMatching() && opts.Learn && !integrations.LearnEnded(mockDb):
+			case provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP) && opts.Learn && !integrations.LearnEnded(mockDb):
 				// Record's full round: the learn step decides every request
 				// (design v14 §7.2), and its first pass is the request's
 				// first read of the round. Once the set's learn step ended
@@ -643,7 +664,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// Mark and hold the call round BEFORE querying OutsideTestView
 				// / SequenceView so a test opening concurrently cannot pull a
 				// between-tests call into the opening test's view or cursor.
-				proven := provenswitch.ExactMatching()
+				proven := provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP)
 				if proven {
 					// The request's first read of the round, before any
 					// matcher reads the store: its staging and view, kept
@@ -1394,12 +1415,12 @@ func (h *HTTP) tryServeExpectContinueRefused(
 		tls:     isHTTPExchangeTLS(dstCfg, clientConn, opts.TLS, request.URL),
 	}
 	reqCtx := ctx
-	if provenswitch.ExactMatching() {
+	if provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP) {
 		reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
 	}
 
 	db := mockDb
-	if provenswitch.ExactMatching() {
+	if provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP) {
 		call = integrations.MarkCallRound(mockDb)
 		db, _ = integrations.HoldToRound(mockDb, call)
 	}
@@ -1771,7 +1792,7 @@ func requestHeaderValueOnlyNoise(opts models.OutgoingOptions, headerNoise, flaky
 
 // NewRequestNoise is the request noise of a call under opts.
 func NewRequestNoise(logger *zap.Logger, opts models.OutgoingOptions) RequestNoise {
-	return newRequestNoiseFor(logger, opts, provenswitch.ExactMatching())
+	return newRequestNoiseFor(logger, opts, provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP))
 }
 
 func newRequestNoiseFor(logger *zap.Logger, opts models.OutgoingOptions, exact bool) RequestNoise {
@@ -1862,7 +1883,7 @@ var requestNoiseBuilds atomic.Int64
 // (the matchers only read it). Building it on every request was about 15% of
 // a served call's CPU.
 func requestNoiseFor(logger *zap.Logger, opts models.OutgoingOptions) RequestNoise {
-	return requestNoiseForMode(logger, opts, provenswitch.ExactMatching())
+	return requestNoiseForMode(logger, opts, provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP))
 }
 
 func requestNoiseForMode(logger *zap.Logger, opts models.OutgoingOptions, exact bool) RequestNoise {

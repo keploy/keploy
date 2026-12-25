@@ -82,7 +82,7 @@ type VariableResult struct {
 // connection counted in it, and a check compared its mocks against two
 // destinations. With the switch off ctx is returned as it is.
 func PinLiveDestination(ctx context.Context, call VariableCall) context.Context {
-	if !provenswitch.ExactMatching() {
+	if !provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP) {
 		return ctx
 	}
 	return withLiveDestination(ctx, liveDestination(ctx, call.req()))
@@ -129,7 +129,7 @@ func (h *HTTP) VariableMatch(ctx context.Context, scope VariableScope, call Vari
 // variableMatch is VariableMatch, with why the call was not served
 // (VariableExactOnly, VariableMiss) as the problem, not yet a text.
 func (h *HTTP) variableMatch(ctx context.Context, scope VariableScope, call VariableCall, noise RequestNoise, pool []*models.Mock, mockDb integrations.MockMemDb, consume func(*models.Mock) bool, written func(*models.Mock) *models.Mock) (VariableResult, *varProblem, error) {
-	if !provenswitch.ExactMatching() {
+	if !provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP) {
 		return VariableResult{Outcome: VariableNone, Rest: pool}, nil, nil
 	}
 	withVars, rest := splitVariableMocks(pool)

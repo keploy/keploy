@@ -966,7 +966,7 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 		return nil, &varProblem{mock: m.Name, why: "this keploy's mock store keeps no variables, so it cannot follow them", next: "run the keploy agent of this keploy version"}
 	}
 	var declared map[string]bool
-	if user.timeForm && m != nil && user.sources != nil && provenswitch.ExactMatching() {
+	if user.timeForm && m != nil && user.sources != nil && provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP) {
 		declared = learn.WholeDeclaredClockFields(user.sources(m.Name))
 	}
 	return holdVariables(m, decls, liveAt, table, user.timeForm, declared, refuse)
@@ -2075,9 +2075,9 @@ func variableMismatchReport(request *http.Request, liveBody []byte, dest string,
 	return r, places
 }
 
-// withRoutePlaces is withRoutePlacesFor using provenswitch.ExactMatching().
+// withRoutePlaces is withRoutePlacesFor using provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP).
 func withRoutePlaces(r *models.MockMismatchReport, request *http.Request, closest *models.Mock, pool []*models.Mock, table *variables.Table, places redactedPlaces) *models.MockMismatchReport {
-	return withRoutePlacesFor(r, request, closest, pool, table, places, provenswitch.ExactMatching())
+	return withRoutePlacesFor(r, request, closest, pool, table, places, provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP))
 }
 
 // withRoutePlacesFor is r carrying, when exact is true, the URL path places

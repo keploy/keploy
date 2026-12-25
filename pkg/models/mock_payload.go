@@ -151,6 +151,10 @@ type payloadOnDisk struct {
 	longSummary, longTarget bool
 	// fingerprint is RequestFingerprint's.
 	fingerprint string
+	// protocol caches models.MockProtocol(m) before the payload is dropped so
+	// protocols sharing a Kind on disk (e.g. SQS stored as Kind HTTP) keep
+	// their true canonical protocol after LeavePayloadOnDisk.
+	protocol string
 	// matched has the bit of each registry in onDiskPredicates that matched
 	// the mock.
 	matched uint8
@@ -247,6 +251,7 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 		d.overlapShape, d.overlapExact, d.overlapCoarse, d.overlapIsRead, d.hasOverlapKeys = computeOverlapKeysFull(m)
 	}
 	d.fingerprint = requestFingerprint(m)
+	d.protocol = MockProtocol(m)
 	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))
 	d.target, d.longTarget = keptDisplay(MockTargetFromSpec(m))
 	d.authored = m.Spec.Authored != nil

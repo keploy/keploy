@@ -789,7 +789,7 @@ type testOpening struct {
 // OpeningAbsentPropagatedHeadersProvider) runs in both non-proven and proven
 // modes whenever tc is non-nil.
 func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.TestCase) testOpening {
-	exact := r.exactMatchingForSet()
+	exact := r.exactMatchingForSet() && !r.setAllProtocolsOff
 	o := testOpening{vars: requestVariablesFor(run, tc, exact)}
 	if tc != nil {
 		o.testID = tc.Name
@@ -1090,7 +1090,7 @@ type variableReader interface {
 // test case that captured nothing only loses its report rows, said once per
 // set (warned).
 func (r *Replayer) testVariables(ctx context.Context, run *templates.Run, tc *models.TestCase, caps []templates.Capture, openingVars []models.VariableBinding, warned *bool) (bound []models.VariableBinding, fails []models.TemplateFailure, unjudged string) {
-	if !r.exactMatchingForSet() || !r.instrument || tc == nil || tc.Kind != models.HTTP {
+	if !r.exactMatchingForSet() || r.setAllProtocolsOff || !r.instrument || tc == nil || tc.Kind != models.HTTP {
 		return nil, nil, ""
 	}
 	err := errors.New("this keploy cannot read the variables its agent bound")

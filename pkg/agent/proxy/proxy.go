@@ -1835,7 +1835,8 @@ func (p *Proxy) mockMySQLOutgoing(parserCtx context.Context, srcConn net.Conn, d
 	reportCtx = models.WithMockMismatchReporter(reportCtx, func(err error) {
 		p.sendMockNotFoundErrorFrom(parserCtx, err, outgoingOpts.SrcPid, outgoingOpts.SrcInstance, mysqlDst)
 	})
-	err := mysqlMocker.MockOutgoing(reportCtx, srcConn, mysqlDst, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
+	reportCtx, mysqlDb := p.protocolReplayEnv(reportCtx, integrations.MYSQL, m, outgoingOpts.SrcPid)
+	err := mysqlMocker.MockOutgoing(reportCtx, srcConn, mysqlDst, mysqlDb, outgoingOpts)
 	p.countParserPanic(parserCtx, err, integrations.MYSQL, dstAddr)
 	if errors.Is(err, util.ErrParserPanicked) {
 		// Counted as a capture loss just above; no miss (mockFailedFrom).
@@ -2661,7 +2662,11 @@ func (p *Proxy) wireReplayMockManager(m *MockManager) {
 	if !provenswitch.ExactMatching() || m == nil || p.learnTracker == nil {
 		return
 	}
-	m.SetServeClock(nil)
+	// Keep p.serveClock wired so OFF protocols in provenswitch.ExactMatchingFor
+	// receive live serve-clock timestamps just as in v3.13.23.
+	if p.serveClock != nil {
+		m.SetServeClock(p.serveClock)
+	}
 	m.SetServedObserver(p.learnTracker.ServedMock)
 	m.SetServedInObserver(p.learnTracker.ServedMockIn)
 	m.SetOpenTestEpoch(p.learnTracker.OpenEpoch)
@@ -4890,7 +4895,8 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			if rw := p.envRewrites.Load(); rw != nil && len(*rw) > 0 {
 				testCtx = models.WithEnvRewrites(testCtx, *rw)
 			}
-			err := matchedParser.MockOutgoing(testCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
+			testCtx, parserDb := p.protocolReplayEnv(testCtx, parserType, m, outgoingOpts.SrcPid)
+			err := matchedParser.MockOutgoing(testCtx, srcConn, dstCfg, parserDb, outgoingOpts)
 			p.countParserPanic(testCtx, err, parserType, dstAddr)
 			if err != nil && err != io.EOF && !errors.Is(err, context.Canceled) && !isNetworkClosedErr(err) {
 				// Send specific error type to error channel for external monitoring
@@ -5001,7 +5007,8 @@ func (p *Proxy) mockGenericOutgoing(
 		err := errors.New("no generic parser is registered to mock this connection")
 		return p.mockFailedFrom(parserCtx, logger, err, outgoingOpts.SrcPid, outgoingOpts.SrcInstance, dstCfg)
 	}
-	err := genericParser.MockOutgoing(parserCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
+	parserCtx, genericDb := p.protocolReplayEnv(parserCtx, integrations.GENERIC, m, outgoingOpts.SrcPid)
+	err := genericParser.MockOutgoing(parserCtx, srcConn, dstCfg, genericDb, outgoingOpts)
 	p.countParserPanic(parserCtx, err, integrations.GENERIC, dstCfg.Addr)
 	if err != nil && err != io.EOF && !errors.Is(err, context.Canceled) && !isNetworkClosedErr(err) {
 		// Send specific error type to error channel for external monitoring
@@ -5465,9 +5472,10 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 		// tracker alone; the set's staging reads the tracker's set itself
 		// (MockManager.SetTrackerSetAt).
 		p.learnBoundary(func(t *learn.Tracker) { t.NewSet() })
-	} else {
-		// With the switch off the background check bounds a call's read of
-		// the app's clock by the set's begin (learn.ServeClock.SpansOf).
+	}
+	// Always reset the non-exact serve clock on a new set so OFF protocols in
+	// provenswitch.ExactMatchingFor observe fresh v3.13.23 spans.
+	if p.serveClock != nil {
 		p.serveClock.NewSet()
 	}
 	if mm := p.getMockManager(); mm == nil {
@@ -7202,6 +7210,47 @@ func (p *Proxy) SetExactMatching(on bool) bool {
 }
 
 var _ agent.ExactMatchingSetter = (*Proxy)(nil)
+
+// UpdateLegacyTestWindow implements agent.LegacyWindowUpdater so exact-serving
+// staging in a mixed (ON + OFF protocol) set can populate the OFF-protocol
+// per-test window without disturbing the active exactView.
+func (p *Proxy) UpdateLegacyTestWindow(filtered []*models.Mock, start, end time.Time) {
+	m := p.getMockManager()
+	if m == nil {
+		return
+	}
+	p.stage(m, "legacy-window", func(mm *MockManager) {
+		mm.UpdateLegacyTestWindow(filtered, start, end)
+	})
+}
+
+var _ agent.LegacyWindowUpdater = (*Proxy)(nil)
+
+// protocolReplayEnv adapts ctx and mockDb for parserType according to
+// provenswitch.ExactMatchingFor: ON protocols keep the exact-matching tracker,
+// zone, and store; OFF protocols run with v3.13.23's serve-clock context and
+// legacyProtocolMockDB (inside scopedFor so worker scoping still applies).
+// It also attaches a ProtocolEnvSwitcher to ctx so keep-alive connections
+// multiplexing two protocols (e.g. SQS and plain HTTP) can switch per request.
+func (p *Proxy) protocolReplayEnv(ctx context.Context, parserType integrations.IntegrationType, m integrations.MockMemDb, srcPid uint32) (context.Context, integrations.MockMemDb) {
+	baseCtx := ctx
+	baseScoped := p.scopedFor(srcPid, m)
+	legacyCtx := learn.WithServeClock(learn.WithoutProcZone(learn.WithTracker(baseCtx, nil)), p.serveClock)
+	legacyScoped := p.scopedFor(srcPid, newLegacyProtocolMockDB(m))
+	switcher := func(callCtx context.Context, proto string) (context.Context, integrations.MockMemDb) {
+		if provenswitch.NoteUnknownProtocol(proto) && p.logger != nil {
+			p.logger.Debug("protocol not listed in strict exact-matching table; using legacy replay behavior",
+				zap.String("protocol", proto))
+		}
+		if provenswitch.ExactMatchingFor(proto) {
+			return baseCtx, baseScoped
+		}
+		return legacyCtx, legacyScoped
+	}
+	baseCtx = integrations.WithProtocolEnvSwitcher(baseCtx, switcher)
+	legacyCtx = integrations.WithProtocolEnvSwitcher(legacyCtx, switcher)
+	return switcher(ctx, string(parserType))
+}
 
 // ServeExactPoolAhead implements agent.ExactAheadServer (exact.go).
 func (p *Proxy) ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error {
@@ -9300,7 +9349,7 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	if m != nil {
 		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
 			toSend = asBeforeSet(proxyErr)
-		} else if !m.ExactServing() && !madeOutsideEveryTest(proxyErr) && m.isCarryOverCandidate(proxyErr.MismatchReport) {
+		} else if (!m.ExactServing() || (proxyErr.MismatchReport != nil && !provenswitch.ExactMatchingFor(proxyErr.MismatchReport.Protocol))) && !madeOutsideEveryTest(proxyErr) && m.isCarryOverCandidate(proxyErr.MismatchReport) {
 			toSend = carryOverMiss{proxyErr}
 		}
 	}

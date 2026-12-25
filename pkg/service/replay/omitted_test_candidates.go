@@ -78,6 +78,9 @@ func (r *Replayer) planOmittedTestCandidates(
 			if mk == nil || mk.Name == "" || !poolSet[mk.Name] || seen[mk.Name] {
 				continue
 			}
+			if !models.MockExactMatching(mk) {
+				continue
+			}
 			seen[mk.Name] = true
 			if excluded[mk.Name] {
 				continue

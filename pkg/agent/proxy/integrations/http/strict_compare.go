@@ -427,7 +427,7 @@ type strictKnown struct {
 // application's clock (MockSpec.Clocks), under the proven switch; none
 // without it, which compares as before it.
 func clocksOf(m *models.Mock) map[string]models.ClockOffset {
-	if m == nil || !provenswitch.ExactMatching() {
+	if m == nil || !provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP) {
 		return nil
 	}
 	return m.Spec.Clocks
@@ -445,7 +445,7 @@ func clocksOf(m *models.Mock) map[string]models.ClockOffset {
 // proven switch, sources or a reader of the background.
 func clocksWith(m *models.Mock, d declaredRules) map[string]models.ClockOffset {
 	clocks := clocksOf(m)
-	if m == nil || d.sources == nil || d.background == nil || !provenswitch.ExactMatching() {
+	if m == nil || d.sources == nil || d.background == nil || !provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP) {
 		return clocks
 	}
 	var leaves map[string]learn.Leaf
@@ -467,7 +467,7 @@ func clocksWith(m *models.Mock, d declaredRules) map[string]models.ClockOffset {
 // older learner, excuses nothing, so the learn step reads the field again
 // and a replay compares it as recorded until it does.
 func declaredClockFields(m *models.Mock, d declaredRules) map[string]models.ClockOffset {
-	if m == nil || d.sources == nil || !provenswitch.ExactMatching() {
+	if m == nil || d.sources == nil || !provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP) {
 		return nil
 	}
 	return learn.DeclaredClocks(d.sources(m.Name), nil)

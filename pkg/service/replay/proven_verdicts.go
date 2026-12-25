@@ -10,6 +10,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.uber.org/zap"
 )
 
 // The per-test verdict of the proven model for `keploy test`, under the proven
@@ -199,6 +200,78 @@ func counterpartDisplayKey(name string, lookup map[string]mockDisplayInfo) strin
 // canShareCallKeyProtocol reports whether a recording with lookup protocol
 // could produce a canonical call key matching closestKey's protocol prefix.
 // Unknown or generic protocols return true so no valid match is ever skipped.
+// setProtocolsAllOff reports whether the loaded set holds at least one
+// non-excluded recording and ZERO recordings whose protocol is enabled in
+// provenswitch.ExactMatchingFor. When true, the replay runs v3.13.23's
+// window-based path verbatim.
+func setProtocolsAllOff(logger *zap.Logger, filtered, unfiltered []*models.Mock, skippedKinds map[string]models.Kind, skippedWindowed []models.WindowedMock) bool {
+	hasAny := false
+	noteUnknown := func(kind models.Kind) {
+		if provenswitch.NoteUnknownProtocol(string(kind)) && logger != nil {
+			logger.Debug("protocol not listed in strict exact-matching table; using legacy replay behavior",
+				zap.String("kind", string(kind)))
+		}
+	}
+	for _, list := range [][]*models.Mock{filtered, unfiltered} {
+		for _, mk := range list {
+			if mk == nil || models.ExcludedFromDependencyAssertion(mk.Kind) {
+				continue
+			}
+			hasAny = true
+			if models.MockExactMatching(mk) {
+				return false
+			}
+			noteUnknown(mk.Kind)
+		}
+	}
+	for _, k := range skippedKinds {
+		if k == "" || models.ExcludedFromDependencyAssertion(k) {
+			continue
+		}
+		hasAny = true
+		if provenswitch.ExactMatchingFor(string(k)) {
+			return false
+		}
+		noteUnknown(k)
+	}
+	for _, w := range skippedWindowed {
+		if w.Kind == "" || models.ExcludedFromDependencyAssertion(w.Kind) {
+			continue
+		}
+		hasAny = true
+		if provenswitch.ExactMatchingFor(string(w.Kind)) {
+			return false
+		}
+		noteUnknown(w.Kind)
+	}
+	return hasAny
+}
+
+// callProtocolExactMatching reports whether strict counterpart verdicts apply
+// to call c under provenswitch.ExactMatchingFor. Calls whose closest recording
+// or call protocol resolves to an OFF protocol return false. Synthetic test
+// calls carrying no protocol metadata default to true.
+func callProtocolExactMatching(c models.UnmatchedCall, lookup map[string]mockDisplayInfo) bool {
+	if c.ClosestMock != "" && lookup != nil {
+		if info, ok := lookup[c.ClosestMock]; ok {
+			if info.exactProtocol != "" {
+				return provenswitch.ExactMatchingFor(info.exactProtocol)
+			}
+			if info.protocol != "" {
+				if canon := provenswitch.CanonicalProtocol(info.protocol); canon != "" {
+					return provenswitch.ExactMatchingFor(canon)
+				}
+			}
+		}
+	}
+	if c.Protocol != "" {
+		if canon := provenswitch.CanonicalProtocol(c.Protocol); canon != "" {
+			return provenswitch.ExactMatchingFor(canon)
+		}
+	}
+	return true
+}
+
 func canShareCallKeyProtocol(closestKey, protocol string) bool {
 	if protocol == "" {
 		return true
@@ -305,6 +378,9 @@ func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, tes
 	for _, c := range dataPlaneCalls(calls) {
 		if ctx.Err() != nil {
 			return 0
+		}
+		if !callProtocolExactMatching(c, lookup) {
+			continue
 		}
 		if c.ClosestMock == "" || c.ClosestOnAnotherRoute || c.NotOwned || c.Earlier != "" || c.Concurrent != nil {
 			continue

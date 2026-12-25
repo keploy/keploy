@@ -1,6 +1,7 @@
 package generic
 
 import (
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"reflect"
 	"sort"
 	"sync"
@@ -13,7 +14,7 @@ import (
 
 // genericExactMatching reports whether strict exact matching is armed for db.
 func genericExactMatching(db integrations.MockMemDb) bool {
-	return integrations.ExactMatching(db)
+	return integrations.ExactMatchingFor(db, provenswitch.ProtocolGeneric)
 }
 
 // genericCallMode freezes the single outside-of-test + exact-matching decision
@@ -397,7 +398,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 		return nil, false, nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
-	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev) && integrations.ExactServing(db)
+	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev) && integrations.ExactServingFor(db, provenswitch.ProtocolGeneric)
 	var cache *genericOutsideCache
 	if canCache {
 		if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {

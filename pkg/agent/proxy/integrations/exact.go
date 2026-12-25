@@ -1,6 +1,9 @@
 package integrations
 
-import "go.keploy.io/server/v3/pkg/models"
+import (
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
+)
 
 // ExactServingReader is an optional MockMemDb capability: a store that can
 // serve each test exactly its own mocks (the proven switch, design v14
@@ -23,6 +26,12 @@ type ExactServingReader interface {
 func ExactServing(db MockMemDb) bool {
 	es, ok := db.(ExactServingReader)
 	return ok && es.ExactServing()
+}
+
+// ExactServingFor reports whether db serves exact per-test views AND strict
+// exact matching is enabled for protocol in provenswitch.ExactMatchingFor.
+func ExactServingFor(db MockMemDb, protocol string) bool {
+	return provenswitch.ExactMatchingFor(protocol) && ExactServing(db)
 }
 
 // ExactMatchingReader is an optional MockMemDb capability: a store that can
@@ -58,6 +67,12 @@ func ExactMatching(db MockMemDb) bool {
 	}
 	em, ok := db.(ExactMatchingReader)
 	return ok && em.ExactMatchingArmed()
+}
+
+// ExactMatchingFor reports whether db enforces exact request matching AND
+// strict exact matching is enabled for protocol in provenswitch.ExactMatchingFor.
+func ExactMatchingFor(db MockMemDb, protocol string) bool {
+	return provenswitch.ExactMatchingFor(protocol) && ExactMatching(db)
 }
 
 // ConsumeRefused reports whether MarkMockAsUsed's false for the mock named

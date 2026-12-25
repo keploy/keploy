@@ -310,6 +310,9 @@ func (r *Replayer) planOverlapCandidates(
 			if mk == nil || mk.Name == "" {
 				continue
 			}
+			if !models.MockExactMatching(mk) {
+				continue
+			}
 			if mk.OutsideTestScopes() || models.IsIdleAnswer(mk) {
 				continue
 			}

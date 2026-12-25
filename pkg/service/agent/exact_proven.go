@@ -845,6 +845,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.stageMocks(ctx, staging, append(append([]string(nil), ex.Pool...), entryNames(ex.Worker)...), nil); err != nil {
 			return fmt.Errorf("stage the test set's mocks: %w", err)
 		}
+		a.stageMixedLegacyStartup(staging)
 		// A test's own are staged only as it opens: what reads them before
 		// reads the on-disk store.
 		if err := a.readUnstagedFromDisk(); err != nil {
@@ -956,6 +957,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if inbReq != nil && inbSetter != nil {
 			inbSetter.SetInboundTestRequest(inbReq)
 		}
+		a.updateMixedLegacyWindow(params)
 		return nil
 	default:
 		a.scopeMu.Lock()
@@ -971,11 +973,140 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// agent-header sets with nil before pool/ahead mocks go live so
 		// the previous test's values never leak into between-test calls.
 		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
+		a.clearMixedLegacyWindow()
 		if err := a.servePoolAhead(es, pool, ex.Ahead); err != nil {
 			return err
 		}
 		return unknown
 	}
+}
+
+func (s *ClientMockStorage) noteProtocol(m *models.Mock, isFiltered bool) {
+	if s == nil || m == nil || models.ExcludedFromDependencyAssertion(m.Kind) {
+		return
+	}
+	s.hasAnyMock = true
+	if models.MockExactMatching(m) {
+		s.hasExactProtocol = true
+	} else if isFiltered {
+		s.hasLegacyFiltered = true
+	}
+}
+
+func (a *Agent) storageOnlyLegacyProtocols() bool {
+	v, ok := a.clientMocks.Load(uint64(0))
+	if !ok {
+		return false
+	}
+	s, _ := v.(*ClientMockStorage)
+	return s != nil && s.hasAnyMock && !s.hasExactProtocol
+}
+
+func (a *Agent) stageMixedLegacyStartup(staging models.MockFilterParams) {
+	lu, ok := a.Proxy.(coreAgent.LegacyWindowUpdater)
+	if !ok {
+		return
+	}
+	v, ok := a.clientMocks.Load(uint64(0))
+	if !ok {
+		return
+	}
+	s, _ := v.(*ClientMockStorage)
+	if s == nil || !s.hasLegacyFiltered {
+		return
+	}
+	var boot []*models.Mock
+	for _, mk := range s.filtered {
+		if mk != nil && !models.MockExactMatching(mk) {
+			boot = append(boot, mk)
+		}
+	}
+	if s.diskMocks != nil {
+		if cutoff, ok := stagingStartupCutoff(staging); ok && !cutoff.IsZero() {
+			if diskBoot, err := s.diskMocks.LoadBefore(cutoff); err == nil {
+				for _, mk := range diskBoot {
+					if mk != nil && !models.MockExactMatching(mk) {
+						boot = append(boot, mk)
+					}
+				}
+			}
+		}
+	}
+	lu.UpdateLegacyTestWindow(boot, models.BaseTime, time.Time{})
+}
+
+func (a *Agent) updateMixedLegacyWindow(params models.MockFilterParams) {
+	lu, ok := a.Proxy.(coreAgent.LegacyWindowUpdater)
+	if !ok {
+		return
+	}
+	v, ok := a.clientMocks.Load(uint64(0))
+	if !ok {
+		return
+	}
+	s, _ := v.(*ClientMockStorage)
+	if s == nil || !s.hasLegacyFiltered {
+		return
+	}
+	if params.AfterTime.IsZero() || params.BeforeTime.IsZero() {
+		return
+	}
+	var loaded []*models.Mock
+	for _, mk := range s.filtered {
+		if mk != nil && !models.MockExactMatching(mk) {
+			loaded = append(loaded, mk)
+		}
+	}
+	if s.diskMocks != nil {
+		loadStart, loadEnd := params.AfterTime, params.BeforeTime
+		if !loadStart.Equal(models.BaseTime) && !loadEnd.Before(loadStart) {
+			loadStart = loadStart.Add(-models.MockWindowEdgeSkew)
+			loadEnd = loadEnd.Add(models.MockWindowEdgeSkew)
+		}
+		if diskLoaded, err := s.diskMocks.LoadWindow(loadStart, loadEnd); err == nil {
+			for _, mk := range diskLoaded {
+				if mk != nil && !models.MockExactMatching(mk) {
+					loaded = append(loaded, mk)
+				}
+			}
+		}
+		if from, ok := a.inFlightFrom(params); ok {
+			if inFlight, err := s.diskMocks.LoadInFlight(from, params.AfterTime); err == nil {
+				for _, mk := range inFlight {
+					if mk != nil && !models.MockExactMatching(mk) {
+						loaded = append(loaded, mk)
+					}
+				}
+			}
+		}
+	}
+	if len(loaded) > 0 {
+		if reader, ok := a.Proxy.(coreAgent.ConsumedStateReader); ok {
+			if persistent := reader.GetPersistentConsumed(); len(persistent) > 0 {
+				loaded = a.filterOutDeleted(loaded, persistent)
+			}
+		}
+		if len(params.TotalConsumedMocks) > 0 {
+			loaded = a.filterOutDeleted(loaded, params.TotalConsumedMocks)
+		}
+	}
+	lu.UpdateLegacyTestWindow(loaded, params.AfterTime, params.BeforeTime)
+}
+
+func (a *Agent) clearMixedLegacyWindow() {
+	lu, ok := a.Proxy.(coreAgent.LegacyWindowUpdater)
+	if !ok {
+		return
+	}
+	v, ok := a.clientMocks.Load(uint64(0))
+	if !ok {
+		return
+	}
+	s, _ := v.(*ClientMockStorage)
+	if s == nil || !s.hasLegacyFiltered {
+		return
+	}
+	lu.UpdateLegacyTestWindow(nil, time.Time{}, time.Time{})
 }
 
 // loadKeptLearning puts what the replay keeps of the set's first-cycle

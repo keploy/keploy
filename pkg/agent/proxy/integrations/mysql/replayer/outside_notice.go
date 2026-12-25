@@ -15,12 +15,13 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
 // mysqlExactMatching reports whether strict exact matching is armed for db.
 func mysqlExactMatching(db integrations.MockMemDb) bool {
-	return integrations.ExactMatching(db)
+	return integrations.ExactMatchingFor(db, provenswitch.ProtocolMySQL)
 }
 
 type mysqlOutsideIdxKind uint8
@@ -486,7 +487,7 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 		return nil, false, nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.MySQL)
-	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev) && integrations.ExactServing(db)
+	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev) && integrations.ExactServingFor(db, provenswitch.ProtocolMySQL)
 	if canCache {
 		if kept, ok := integrations.Keep(db, mysqlOutsideCacheSlot{}, func() any {
 			return &mysqlOutsideCache{}

@@ -25,6 +25,7 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -1137,7 +1138,7 @@ func (h *HTTP) learnReads(mockDb integrations.MockMemDb, tracker *learn.Tracker)
 func (h *HTTP) learnRules(mockDb integrations.MockMemDb, tracker *learn.Tracker) scopeReads {
 	r := scopeReads{open: tracker.Open(), answered: tracker.Answered, answeredMocks: tracker.AnsweredMocks, verify: h.verifying()}
 	r.owner, _ = mockDb.(integrations.TestOwnership)
-	if integrations.ExactServing(mockDb) {
+	if integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) {
 		// Under exact serving the store alone says what the open test owns:
 		// what its per-test tier shows, as on the bare manager. A worker's
 		// view made before exact serving began passes straight through, and

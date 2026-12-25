@@ -684,7 +684,7 @@ func sameMockCursor(a, b integrations.MockCursor) bool {
 }
 
 func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindings, uint64, bool) {
-	if mockDb == nil || !integrations.ExactServing(mockDb) {
+	if mockDb == nil || !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) {
 		return nil, 0, false
 	}
 	epoch, hasEpoch := integrations.StagingEpochOf(mockDb)
@@ -1371,7 +1371,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					isOwn := own == nil || own(m)
 					return cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) == 0
 				}
-				return !integrations.ExactServing(mockDb) && m.TestModeInfo.Lifetime == models.LifetimePerTest
+				return !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && m.TestModeInfo.Lifetime == models.LifetimePerTest
 			}
 			isEligible := func(m *models.Mock, requireUnserved bool) bool {
 				if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
@@ -1650,7 +1650,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					if hasCursor {
 						cursorUnserved = cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) == 0
 					} else {
-						cursorUnserved = !integrations.ExactServing(mockDb) && m.TestModeInfo.Lifetime == models.LifetimePerTest
+						cursorUnserved = !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && m.TestModeInfo.Lifetime == models.LifetimePerTest
 					}
 				}
 				if skipServed && !cursorUnserved {
@@ -1968,7 +1968,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	}
 
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
+	if !provenswitch.On() && !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && (input.method == "GET" || input.method == "HEAD") {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)
@@ -2007,7 +2007,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	}
 	if claimedELB != nil {
 		consumed := (picked.TestModeInfo.Lifetime == models.LifetimePerTest && picked.TestModeInfo.Consume != models.ConsumeReuse &&
-			(integrations.ExactServing(mockDb) || provenswitch.On() || !isRead)) ||
+			(integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) || provenswitch.On() || !isRead)) ||
 			(statefulMocks && picked.TestModeInfo.Consume == models.ConsumeCursorSaturate)
 		if consumed {
 			claimedELB.noteClaimed(cursorStamp, picked)

@@ -797,6 +797,7 @@ func (r *Replayer) resetExactForSet() {
 	r.exactForSetMu.Lock()
 	r.exactForSetState = 0
 	r.exactForSetLegacyWarning = ""
+	r.setAllProtocolsOff = false
 	r.exactForSetMu.Unlock()
 }
 

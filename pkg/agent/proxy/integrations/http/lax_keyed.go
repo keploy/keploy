@@ -9,6 +9,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -157,7 +158,7 @@ func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoi
 }
 
 func (h *HTTP) keyedLaxReadCtx(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string) (laxRead, func(*models.Mock) bool, bool) {
-	if exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb) {
+	if exactMatchingForCtx(ctx, mockDb) || integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) {
 		return laxRead{}, nil, false
 	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {

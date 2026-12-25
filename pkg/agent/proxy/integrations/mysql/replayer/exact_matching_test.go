@@ -9,6 +9,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -50,6 +51,9 @@ func (d *exactMatchingOnlyMySQLDb) MarkMockAsUsed(models.Mock) bool {
 //     StoredQuery() via gate.recordedQuery(cand, expectedQuery) under strict
 //     enforcement with query attributes.
 func TestExactMatchingWithoutExactViewRefusesDifferentStatementAndPreventsDoubleServe(t *testing.T) {
+	if !provenswitch.ExactMatchingFor(provenswitch.ProtocolMySQL) {
+		t.Skip("mysql strict exact matching is currently off in provenswitch.ExactMatchingFor")
+	}
 	logger := zap.NewNop()
 	base := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
 

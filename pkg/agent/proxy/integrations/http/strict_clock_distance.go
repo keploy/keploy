@@ -559,7 +559,7 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 	}
 
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) {
+	if !provenswitch.On() && !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && (input.method == http.MethodGet || input.method == http.MethodHead) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)

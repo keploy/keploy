@@ -16,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // learnIndex is the learn step's index of the HTTP recordings a store's
@@ -443,7 +444,7 @@ func (x *genIndexes[T]) sharedOf(ctx context.Context, base, db integrations.Mock
 // on their own context; if the builder cancels or fails, the next waiter builds.
 func (x *genIndexes[T]) keyed(ctx context.Context, base, db integrations.MockMemDb, url string, sample func(integrations.MockMemDb) (learnIndexKey, bool), eager bool, read func() error, build func(learnIndexKey) T) (T, learnIndexKey, bool) {
 	var none T
-	if !integrations.ExactServing(db) || base == nil || reflect.ValueOf(base).Kind() != reflect.Pointer {
+	if !integrations.ExactServingFor(db, provenswitch.ProtocolHTTP) || base == nil || reflect.ValueOf(base).Kind() != reflect.Pointer {
 		return none, learnIndexKey{}, false
 	}
 	if ctx == nil {

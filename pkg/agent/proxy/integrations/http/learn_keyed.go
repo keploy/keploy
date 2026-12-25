@@ -7,6 +7,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // learnKeyIndexes holds an index for each url noise a learned call read
@@ -105,7 +106,7 @@ func learnWideKey(method string, segments int) string {
 // neither, and a spent one the read holds is in both, which the scope tells
 // as the read's scope tells it.
 func keyedLearnEntries(db integrations.MockMemDb, n learnNoise, method, masked string, body uint64, printed bool) ([]learnEntry, bool) {
-	if integrations.ExactServing(db) {
+	if integrations.ExactServingFor(db, provenswitch.ProtocolHTTP) {
 		return nil, false
 	}
 	if _, exact := integrations.SequenceViewOf(db); exact {

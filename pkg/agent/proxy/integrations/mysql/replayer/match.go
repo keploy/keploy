@@ -29,6 +29,7 @@ import (
 	"go.keploy.io/server/v3/pkg/lru"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/textcut"
 	"go.uber.org/zap"
@@ -561,7 +562,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		isAheadFn = call.Held
 	}
 	var checkSpentExactFn func(cands []*models.Mock, testsOwn func(*models.Mock) bool) (*models.Mock, *mysql.Response, bool, bool)
-	if integrations.ExactServing(held) && !integrations.IsOutsideTest(held) {
+	if integrations.ExactServingFor(held, provenswitch.ProtocolMySQL) && !integrations.IsOutsideTest(held) {
 		checkSpentExactFn = func(cands []*models.Mock, testsOwn func(*models.Mock) bool) (*models.Mock, *mysql.Response, bool, bool) {
 			entry, seen := lookupMySQLLiveAnsweredEntry(ctx, held, req, decodeCtx)
 			if !seen || entry.resp == nil {
@@ -666,7 +667,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		// a1,a1 before start-up boot) before consulting cold-cache or
 		// read-through. ownRepeats runs the full strict matcher against this
 		// test's own recordings, so unrecorded keys still miss strictly.
-		if !isWrite && integrations.ExactServing(held) && !integrations.IsOutsideTest(held) {
+		if !isWrite && integrations.ExactServingFor(held, provenswitch.ProtocolMySQL) && !integrations.IsOutsideTest(held) {
 			// Door (b): if this exact LIVE call was already answered by an own
 			// recording in this open test, return its last live answer ahead of
 			// any start-up copy or spent look-alike (Point 18).
@@ -847,7 +848,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// pass nor the binding (boundRecording), and the first pass and the full
 	// scan agree.
 	winStart, winEnd := mockDb.CurrentTestWindow()
-	rawExactServing := integrations.ExactServing(mockDb)
+	rawExactServing := integrations.ExactServingFor(mockDb, provenswitch.ProtocolMySQL)
 	outside := opts.outsideTestView
 	useOutsidePool := opts.useOutsidePool
 	var outsideSnap *mysqlOutsideSnapshot
@@ -5481,7 +5482,7 @@ func updateMockWithOutside(ctx context.Context, logger *zap.Logger, matchedMock 
 	// consume is matched again (matchCommand) and only a refused one.
 	// Without exact serving the false stays failed bookkeeping.
 	usedOrRefused := func() bool {
-		if !integrations.ExactServing(mockDb) && outsideCache == nil && !integrations.IsOutsideTest(mockDb) {
+		if !integrations.ExactServingFor(mockDb, provenswitch.ProtocolMySQL) && outsideCache == nil && !integrations.IsOutsideTest(mockDb) {
 			return false
 		}
 		used := *matchedMock
@@ -5525,7 +5526,7 @@ func updateMockWithOutside(ctx context.Context, logger *zap.Logger, matchedMock 
 	// in the pool, or another call took it out and noted it too, or it was
 	// read from a pool a staging has since replaced: it is then noted in
 	// the window the store tells now, which redacts more, never less.
-	if !integrations.ExactServing(mockDb) {
+	if !integrations.ExactServingFor(mockDb, provenswitch.ProtocolMySQL) {
 		answeredNote(mockDb).add(mockDb, placesOf(matchedMock))
 	}
 	if mockDb.DeleteFilteredMock(deleteMock) {

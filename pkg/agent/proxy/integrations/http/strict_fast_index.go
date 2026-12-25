@@ -585,7 +585,7 @@ func (c *dynamicPoolIndexCache) get(mockDb integrations.MockMemDb, pool []*model
 	// first call if every consume deletes a mock and bumps StagingGeneration;
 	// if StagingGeneration and pool length stay flat across two calls (such as
 	// ConsumeCursorSaturate writes kept in the store), build and cache it once.
-	if !integrations.ExactServing(mockDb) && firstM != nil && firstM.TestModeInfo.Lifetime == models.LifetimePerTest {
+	if !integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) && firstM != nil && firstM.TestModeInfo.Lifetime == models.LifetimePerTest {
 		c.mu.Lock()
 		prev, seen := c.flatProbe[base]
 		isFlat := seen && prev.gen == gen && prev.count == len(pool)
@@ -899,7 +899,7 @@ func (ix *dynamicPoolBucketIndex) bucketHasNoOwned(pk string, own func(*models.M
 		return false
 	}
 	winSig, canCache := liveWindowSig(db)
-	if integrations.ExactServing(db) {
+	if integrations.ExactServingFor(db, provenswitch.ProtocolHTTP) {
 		canCache = false
 	}
 	if canCache {
@@ -1789,7 +1789,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		return nil, false, nil
 	}
 	// Door (c): exact background check when S12 background is active.
-	if !integrations.ExactServing(db) && integrations.S12Background(db) {
+	if !integrations.ExactServingFor(db, provenswitch.ProtocolHTTP) && integrations.S12Background(db) {
 		for _, bm := range integrations.Background(db, models.HTTP) {
 			if bm == nil || bm.Spec.HTTPReq == nil || hasVariables(bm) {
 				continue
@@ -1883,7 +1883,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 				return nil, false, nil
 			}
 			claimCtx := ctx
-			if !provenswitch.On() && !integrations.ExactServing(db) && (input.method == http.MethodGet || input.method == http.MethodHead) {
+			if !provenswitch.On() && !integrations.ExactServingFor(db, provenswitch.ProtocolHTTP) && (input.method == http.MethodGet || input.method == http.MethodHead) {
 				claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 			}
 			claimedMock, claimed, claimErr := h.claim(claimCtx, m, db, nil, nil)
@@ -1945,7 +1945,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			}
 		}
 		claimCtx := ctx
-		if !provenswitch.On() && !integrations.ExactServing(db) && isRead {
+		if !provenswitch.On() && !integrations.ExactServingFor(db, provenswitch.ProtocolHTTP) && isRead {
 			claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 		}
 		claimedMock, claimed, claimErr := h.claim(claimCtx, m, db, nil, nil)
@@ -1959,7 +1959,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			cs.AdvanceMockCursor(servedKeyFor(m, isOwn), 0, 2)
 		}
 		consumed := (m.TestModeInfo.Lifetime == models.LifetimePerTest && m.TestModeInfo.Consume != models.ConsumeReuse &&
-			(integrations.ExactServing(db) || provenswitch.On() || !isRead)) ||
+			(integrations.ExactServingFor(db, provenswitch.ProtocolHTTP) || provenswitch.On() || !isRead)) ||
 			(statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate)
 		if consumed && elb != nil {
 			elb.noteClaimed(cursorStamp, m)
@@ -2246,7 +2246,7 @@ func (h *HTTP) strictLastDoorServe(
 	livePath := input.url.Path
 	liveQuery := input.url.Query()
 	cs, hasCursor := mockDb.(integrations.MockCursor)
-	exactServing := integrations.ExactServing(mockDb)
+	exactServing := integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP)
 	eligible := make([]*models.Mock, 0, min(len(pool), maxLastDoorCandidates))
 	hitCap := false
 	for i, m := range pool {
@@ -2609,7 +2609,7 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 	if input.method == http.MethodGet || input.method == http.MethodHead {
 		return nil, false, nil
 	}
-	if n.noiseStrict || (n.noiseEngine != nil && n.noiseEngine.DetectionEnabled()) || integrations.ExactServing(mockDb) || integrations.S12Background(mockDb) {
+	if n.noiseStrict || (n.noiseEngine != nil && n.noiseEngine.DetectionEnabled()) || integrations.ExactServingFor(mockDb, provenswitch.ProtocolHTTP) || integrations.S12Background(mockDb) {
 		return nil, false, nil
 	}
 	live := liveDestination(ctx, input)

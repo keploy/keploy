@@ -145,7 +145,7 @@ func (n strictNoise) loose() bool {
 // recordedRequestKeys are a recorded HTTP mock's request keys
 // (RequestKeysOf); none for one with no request.
 func recordedRequestKeys(m *models.Mock) []string {
-	return requestKeysIn(m, provenswitch.ExactMatching())
+	return requestKeysIn(m, provenswitch.ExactMatchingFor(provenswitch.ProtocolHTTP))
 }
 
 // requestKeysIn is recordedRequestKeys as the proven switch, set as proven

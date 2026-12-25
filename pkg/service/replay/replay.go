@@ -708,6 +708,11 @@ type Replayer struct {
 	exactForSetState         int
 	exactForSetLegacyWarning string
 	exactLegacyNoticed       bool
+	// setAllProtocolsOff is true for a test set that holds at least one
+	// non-excluded mock and ZERO mocks whose protocol has
+	// provenswitch.ExactMatchingFor == true; the set then runs v3.13.23's
+	// window replay path verbatim.
+	setAllProtocolsOff bool
 
 	logger          *zap.Logger
 	testDB          TestDB
@@ -2906,7 +2911,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	noteConsumedFetchErr := func(err error) {
 		if !anyConsumedFetchErr {
 			anyConsumedFetchErr = true
-			if !provenswitch.On() && r.exactMatchingForSet() && r.logger != nil {
+			if !provenswitch.On() && r.exactServing() && r.logger != nil {
 				r.logger.Warn("Could not read answered recordings for this test set; strict counterpart failure checks are skipped for the rest of the set and unmatched calls are kept as report notices",
 					zap.String("testSetID", testSetID),
 					zap.Error(err))
@@ -3276,6 +3281,35 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if err != nil {
 			return nil, nil, err
 		}
+		if setProtocolsAllOff(r.logger, filtered, unfiltered, skipped.kinds, skipped.windowed) {
+			r.setAllProtocolsOff = true
+			useMappingBased = fileUseMappingBased
+			expectedTestMockMappings = fileExpectedMappings
+			fromWindows = false
+			workerScope = nil
+			conc = nil
+			s12Background = false
+			returnedMoves = nil
+			workerRuleMocks, curatedMocks = r.defaultWorkerScopeSplit(ctx, testSetID)
+		} else if r.exactServing() {
+			offWorker, offCurated := r.rawWorkerScopeSplit(ctx, testSetID)
+			if len(offWorker) > 0 || len(offCurated) > 0 {
+				var offFiltered, onFiltered []*models.Mock
+				for _, mk := range filtered {
+					if mk != nil && !models.MockExactMatching(mk) {
+						offFiltered = append(offFiltered, mk)
+					} else {
+						onFiltered = append(onFiltered, mk)
+					}
+				}
+				if len(offFiltered) > 0 {
+					var offUnf []*models.Mock
+					offFiltered, offUnf = models.ServeWorkerScopeAsSession(offFiltered, nil, offWorker, offCurated)
+					filtered = append(onFiltered, offFiltered...)
+					unfiltered = append(unfiltered, offUnf...)
+				}
+			}
+		}
 		filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
 		servingMappings := expectedTestMockMappings
 		if fromWindows {
@@ -3327,6 +3361,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		perTestRegion = pkg.PerTestRegion(filtered)
 		if r.exactServing() {
 			r.exact = newExactPlanWithExcluded(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
+			r.exact.noteTestWindows(testCases)
 			if !s12Background && !fromWindows {
 				syncCutoff := firstRecordedTestStart(testCases)
 				if recorded := r.recordedFirstTestStart(ctx, testSetID); !recorded.IsZero() && (syncCutoff.IsZero() || recorded.Before(syncCutoff)) {
@@ -8526,7 +8561,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			r.logger.Warn("skipping --remove-unused-mocks: agent could not read cold-cache served recording names from its proxy",
 				zap.String("testSetID", testSetID),
 				zap.String("coldCacheError", coldStats.ColdCacheError))
-		case !coldStats.ColdCacheCounted && r.exactMatchingForSet():
+		case !coldStats.ColdCacheCounted && r.exactServing():
 			prune = false
 			r.logger.Warn("skipping --remove-unused-mocks: agent did not report cold-cache served recording names",
 				zap.String("testSetID", testSetID))
@@ -9575,6 +9610,7 @@ func addMockDisplayInfo(lookup map[string]mockDisplayInfo, mocks []*models.Mock)
 			}
 			info.callKey = models.MockCallKey(mock)
 		}
+		info.exactProtocol = models.MockProtocol(mock)
 		info.destination = mockDestinationHost(mock)
 		info.carryOver, info.place = models.IsCarryOver(mock), models.PlaceOf(mock)
 		info.messageDelivery = models.IsMessageDelivery(mock)
@@ -12440,6 +12476,13 @@ func (r *Replayer) defaultWorkerScope(ctx context.Context, testSetID string) []s
 // can enforce the read-only and non-delivery guard on curated entries alone.
 func (r *Replayer) defaultWorkerScopeSplit(ctx context.Context, testSetID string) (workerRule, curated []string) {
 	if r.mappingDB == nil || r.exactServing() || (r.config != nil && r.config.DisableMapping) {
+		return nil, nil
+	}
+	return r.rawWorkerScopeSplit(ctx, testSetID)
+}
+
+func (r *Replayer) rawWorkerScopeSplit(ctx context.Context, testSetID string) (workerRule, curated []string) {
+	if r.mappingDB == nil || (r.config != nil && r.config.DisableMapping) {
 		return nil, nil
 	}
 	mr, ok := r.mappingDB.(mappingReader)

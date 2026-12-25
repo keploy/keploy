@@ -119,6 +119,19 @@ type MockManager struct {
 	filtered   *TreeDb
 	unfiltered *TreeDb
 
+	// legacyFiltered holds OFF-protocol per-test mocks for the active test
+	// window inside a mixed (ON + OFF) exact-serving set so ON-protocol
+	// exactView pool/worker mocks in m.filtered remain untouched. Guarded by
+	// treesMu; cleared whenever publishFiltered stages a new pool.
+	legacyFiltered       *TreeDb
+	legacyFilteredByKind map[models.Kind]*TreeDb
+
+	// legacyDB caches ONE stable *legacyProtocolMockDB wrapper per MockManager
+	// so pointer-keyed parser caches/cursors (redis, couchbase, memcached,
+	// hbase) hit on every connection and never leak across connections.
+	legacyDBOnce sync.Once
+	legacyDB     *legacyProtocolMockDB
+
 	// startup tier (Wave 2) holds app-bootstrap traffic recorded BEFORE
 	// the first test window fires — Flyway migrations, Hibernate
 	// metadata-boot queries, HikariCP pool validation, driver-handshake
@@ -5579,10 +5592,20 @@ func (m *MockManager) SessionMockHitCounts() map[string]uint64 {
 func (m *MockManager) HasMocksByKind(kind models.Kind, match func(*models.Mock) bool) bool {
 	m.treesMu.RLock()
 	flt := m.filteredByKind[kind]
+	legFlt := m.legacyFilteredByKind[kind]
 	unf := m.unfilteredByKind[kind]
 	startup := m.startup
 	m.treesMu.RUnlock()
 	v := m.exactView()
+	if v != nil && !provenswitch.ExactMatchingFor(string(kind)) {
+		// OFF-protocol mocks are excluded from exactView in mixed sets; read
+		// their legacy trees so TLS ALPN (e.g. HTTP/2 + gRPC alongside HTTPS)
+		// and other kind presence probes see them as in v3.13.23.
+		v = nil
+		if legFlt != nil {
+			flt = legFlt
+		}
+	}
 	if v != nil {
 		for _, mk := range v.unanswered(kind) {
 			if match(mk) {
@@ -6043,6 +6066,7 @@ func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
 		b.tree.enableNameIndex()
 	}
 	m.filtered, m.filteredByKind, m.statelessFiltered = b.tree, b.byKind, b.stateless
+	m.legacyFiltered, m.legacyFilteredByKind = nil, nil
 	m.exact.piiMaskedFiltered.Store(b.piiMaskedPtr())
 	m.treesMu.Unlock()
 	if bump {
@@ -6616,6 +6640,10 @@ func sameOutsideMockValue(old, new *models.Mock) bool {
 // updateUnFilteredTier files new over old in the session tier, and reports
 // whether it was consumed. It may run holding the round lock (consumeAt).
 func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, trackUnscoped, piiRelaxed bool, piiTest string) bool {
+	return m.updateUnFilteredTierWithExact(old, new, trackUnscoped, piiRelaxed, piiTest, true)
+}
+
+func (m *MockManager) updateUnFilteredTierWithExact(old *models.Mock, new *models.Mock, trackUnscoped, piiRelaxed bool, piiTest string, useExact bool) bool {
 	if old != nil && m.stalePooled(old) {
 		return false
 	}
@@ -6624,42 +6652,44 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	// SortOrder) did not change does not mutate the unfiltered tree: verify old
 	// is present, record usage, and bump SessionRevision/Consumed only so
 	// StagingGeneration and SharedGeneration remain both consistent and flat.
-	if v := m.exactView(); v != nil && v.test == "" && new != nil && !new.IsProtocolPhase() && sameOutsideMockValue(old, new) {
-		m.treesMu.RLock()
-		globalTree := m.unfiltered
-		m.treesMu.RUnlock()
-		if globalTree != nil && globalTree.hasSame(old.TestModeInfo, *old) {
-			if err := m.flagMockAsUsed(models.MockState{
-				Name:                  new.Name,
-				Kind:                  new.Kind,
-				Usage:                 models.Updated,
-				IsFiltered:            new.TestModeInfo.IsFiltered,
-				SortOrder:             new.TestModeInfo.SortOrder,
-				Type:                  new.Spec.Metadata["type"],
-				DataPlane:             dataPlaneTyped(new),
-				Lifetime:              new.TestModeInfo.Lifetime,
-				ReqTimestampMock:      models.FormatMockTimestamp(new.Spec.ReqTimestampMock),
-				ResTimestampMock:      models.FormatMockTimestamp(new.Spec.ResTimestampMock),
-				AnswerPlaced:          models.IsAnswerPlaced(new),
-				ReqBodyNoise:          reqBodyNoiseOf(new.Spec),
-				Variables:             variablesOf(new.Spec),
-				Clocks:                clocksOf(new.Spec),
-				Binds:                 bindsOf(new.Spec),
-				LearnedAfterEnd:       m.learnedAfterEnd(old, new),
-				PIIMaskedRelaxed:      piiRelaxed,
-				PIIMaskedRelaxedTests: piiRelaxedTestsOf(piiTest),
-			}, old.TestModeInfo.StagedSet); err != nil {
-				if errors.Is(err, errPreviousSet) {
-					return false
+	if useExact {
+		if v := m.exactView(); v != nil && v.test == "" && new != nil && !new.IsProtocolPhase() && sameOutsideMockValue(old, new) {
+			m.treesMu.RLock()
+			globalTree := m.unfiltered
+			m.treesMu.RUnlock()
+			if globalTree != nil && globalTree.hasSame(old.TestModeInfo, *old) {
+				if err := m.flagMockAsUsed(models.MockState{
+					Name:                  new.Name,
+					Kind:                  new.Kind,
+					Usage:                 models.Updated,
+					IsFiltered:            new.TestModeInfo.IsFiltered,
+					SortOrder:             new.TestModeInfo.SortOrder,
+					Type:                  new.Spec.Metadata["type"],
+					DataPlane:             dataPlaneTyped(new),
+					Lifetime:              new.TestModeInfo.Lifetime,
+					ReqTimestampMock:      models.FormatMockTimestamp(new.Spec.ReqTimestampMock),
+					ResTimestampMock:      models.FormatMockTimestamp(new.Spec.ResTimestampMock),
+					AnswerPlaced:          models.IsAnswerPlaced(new),
+					ReqBodyNoise:          reqBodyNoiseOf(new.Spec),
+					Variables:             variablesOf(new.Spec),
+					Clocks:                clocksOf(new.Spec),
+					Binds:                 bindsOf(new.Spec),
+					LearnedAfterEnd:       m.learnedAfterEnd(old, new),
+					PIIMaskedRelaxed:      piiRelaxed,
+					PIIMaskedRelaxedTests: piiRelaxedTestsOf(piiTest),
+				}, old.TestModeInfo.StagedSet); err != nil {
+					if errors.Is(err, errPreviousSet) {
+						return false
+					}
+					if m.logger != nil {
+						m.logger.Error("failed to flag mock as used", zap.Error(err))
+					}
 				}
-				if m.logger != nil {
-					m.logger.Error("failed to flag mock as used", zap.Error(err))
-				}
+				m.noteKeptAnswer(new)
+				m.bumpSessionKind(new.Kind)
+				m.bumpConsumed(new.Kind)
+				return true
 			}
-			m.noteKeptAnswer(new)
-			m.bumpSessionKind(new.Kind)
-			m.bumpConsumed(new.Kind)
-			return true
 		}
 	}
 	claimUnscoped := false
@@ -6682,7 +6712,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	// Update legacy/global tree first (it keeps its window index right; see
 	// TreeDb.update)
 	updatedGlobal, replaced, replacedKey := globalTree.updateReplacingWithKey(old.TestModeInfo, new.TestModeInfo, new, *old)
-	if updatedGlobal && replaced != nil && provenswitch.ExactMatching() && m.exactView() != nil {
+	if useExact && updatedGlobal && replaced != nil && provenswitch.ExactMatching() && m.exactView() != nil {
 		// What the staging put in the trees, before this staging's first
 		// filing of a copy of it: the base its retry cycles are served
 		// (keptOverlay.onto).

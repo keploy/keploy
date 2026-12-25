@@ -21,11 +21,12 @@ import (
 // swallow their errors at the build site, so a lookup miss is normal and
 // consumers must degrade rather than assume a hit.
 type mockDisplayInfo struct {
-	summary     string
-	protocol    string
-	target      string
-	destination string
-	callKey     string
+	summary       string
+	protocol      string
+	exactProtocol string
+	target        string
+	destination   string
+	callKey       string
 	// request is the mock's models.Mock.RequestFingerprint and recordedAt
 	// its request's time at record, for a mock whose payload is in memory.
 	request    string
