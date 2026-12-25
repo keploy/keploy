@@ -356,3 +356,69 @@ func coldCacheHasKnownOtherLogin(rec map[string]string, live http.Header) bool {
 	}
 	return false
 }
+
+// hasExactReadElsewhereInSet reports whether a GET or HEAD request matches an
+// exact recording anywhere in the recorded set (another test, outside a test,
+// or an already-used staged recording). When true, the live value is a known
+// recorded value rather than an app-minted one, so no look-alike stage may
+// answer it with a different recording; the caller either serves that exact
+// recording via cold-cache read (when allowed) or refuses it.
+func hasExactReadElsewhereInSet(ctx context.Context, input *req, live destination, mockDb integrations.MockMemDb, n strictNoise) bool {
+	if input == nil || input.url == nil || mockDb == nil || ctx.Err() != nil {
+		return false
+	}
+	if input.method != http.MethodGet && input.method != http.MethodHead {
+		return false
+	}
+	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
+	matchesExact := func(m *models.Mock) bool {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+			return false
+		}
+		if string(m.Spec.HTTPReq.Method) != input.method || hasVariables(m) || isOpenAtStop(m) || isExpectContinueRefused(m) {
+			return false
+		}
+		if bindingStore.wasLookalikeClaim(testStamp, m.Name) {
+			return false
+		}
+		if mockMayHaveMaskedURL(m) {
+			return false
+		}
+		return sameDestination(live, recordedDestination(m)) && strictFitsMock(ctx, input, live, m, n)
+	}
+	target := strings.Join(input.header.Values(amzTargetHeader), ",")
+	keys := RequestKeysOf(input.method, input.url.Path, target, n.loose())
+	if set, ok := integrations.ColdCacheReadPool(mockDb, models.HTTP, keys); ok && len(set.Candidates) > 0 {
+		found := false
+		set.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			m, err := c.Load()
+			if err != nil {
+				return true
+			}
+			if matchesExact(m) {
+				found = true
+				return false
+			}
+			return true
+		})
+		if found {
+			return true
+		}
+	}
+	cands, ok := stagedCandidatesForExactRead(mockDb, input.method, input.url.Path, n.url)
+	if !ok {
+		cands = stagedOf(mockDb)
+	}
+	for _, m := range cands {
+		if ctx.Err() != nil {
+			return false
+		}
+		if matchesExact(m) {
+			return true
+		}
+	}
+	return false
+}

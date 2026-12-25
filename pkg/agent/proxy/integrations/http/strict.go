@@ -293,7 +293,17 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		// claims the remaining unused own recording instead of being refused.
 		var deferredAOFits []*models.Mock
 		var deferredAOField string
-		if dynIx == nil || dynIx.hasArrayBody {
+		exactReadElsewhereChecked := false
+		exactReadElsewhere := false
+		isKnownReadElsewhere := func() bool {
+			if !exactReadElsewhereChecked {
+				exactReadElsewhereChecked = true
+				exactReadElsewhere = (input.method == http.MethodGet || input.method == http.MethodHead) &&
+					hasExactReadElsewhereInSet(ctx, input, live, mockDb, n)
+			}
+			return exactReadElsewhere
+		}
+		if (dynIx == nil || dynIx.hasArrayBody) && !(len(input.body) > 0 && isKnownReadElsewhere()) {
 			if aoFits, aoField, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); aoErr != nil {
 				return nil, nil, false, aoErr
 			} else if aoOK {
@@ -448,6 +458,14 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 				}
 			}
+		}
+		// Known recorded value rule for reads: when an exact recording of this
+		// read exists anywhere in the set (another test, outside a test, or
+		// already used), never answer it via an Unclear/app-made look-alike fit
+		// to another recording. Returning miss here lets decodeHTTP serve that
+		// exact recording via tryColdCacheRead (when allowed) or refuse cleanly.
+		if isKnownReadElsewhere() {
+			return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 		}
 		if len(deferredAOFits) > 0 {
 			served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, deferredAOFits, deferredAOField, ownedBy(ctx), mockDb, n, statefulMocks)

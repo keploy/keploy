@@ -82,6 +82,9 @@ type liveAnswerEntry struct {
 type dynamicValTestBindings struct {
 	mu             sync.RWMutex
 	testStamp      uint64
+	lastEpoch      uint64
+	lastTest       string
+	curStamp       uint64
 	recToLive      map[string]string
 	liveToRec      map[string]string
 	lookalikeMocks map[string]struct{}
@@ -381,7 +384,7 @@ func selectNextUnusedLiveRepeatMock(prevRec *models.Mock, pool []*models.Mock, o
 	prevOwned := own == nil || own(prevRec)
 	cs, hasCursor := mockDb.(integrations.MockCursor)
 	for _, m := range pool {
-		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || integrations.InBackground(mockDb, m.Name) {
+		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || (integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name)) {
 			continue
 		}
 		if prevOwned {
@@ -449,7 +452,7 @@ func selectNextUnusedLiveRepeatMock(prevRec *models.Mock, pool []*models.Mock, o
 	}
 	checkMock(prevRec)
 	for _, m := range pool {
-		if m == nil || hasVariables(m) || integrations.InBackground(mockDb, m.Name) {
+		if m == nil || hasVariables(m) || (integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name)) {
 			continue
 		}
 		if prevOwned && own != nil && !own(m) {
@@ -583,10 +586,11 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 	if mockDb == nil || !integrations.ExactServing(mockDb) {
 		return nil, 0, false
 	}
-	gen, hasGen := integrations.StagingGenerationOf(mockDb, models.HTTP)
-	if !hasGen || gen == 0 || !integrations.KeptGeneration(gen) {
+	epoch, hasEpoch := integrations.StagingEpochOf(mockDb)
+	if !hasEpoch || epoch == 0 || !integrations.KeptGeneration(epoch) {
 		return nil, 0, false
 	}
+	sv, _ := integrations.SequenceViewOf(mockDb)
 	v, kept := integrations.Keep(mockDb, dynamicValBindingSlot{}, func() any {
 		return &dynamicValTestBindings{}
 	})
@@ -598,6 +602,16 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 		return nil, 0, false
 	}
 	st.mu.Lock()
+	if epoch < st.lastEpoch {
+		st.mu.Unlock()
+		return nil, 0, false
+	}
+	if st.curStamp == 0 || epoch > st.lastEpoch || sv.Test != st.lastTest {
+		st.lastEpoch = epoch
+		st.lastTest = sv.Test
+		st.curStamp++
+	}
+	stamp := st.curStamp
 	needHook := !st.hooked
 	if needHook {
 		st.hooked = true
@@ -607,6 +621,8 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 		integrations.WhenRestaged(mockDb, dynamicValBindingSlot{}, func() {
 			st.mu.Lock()
 			st.testStamp = 0
+			st.lastEpoch = 0
+			st.lastTest = ""
 			st.recToLive = nil
 			st.liveToRec = nil
 			st.lookalikeMocks = nil
@@ -615,7 +631,7 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 			st.mu.Unlock()
 		})
 	}
-	return st, gen, true
+	return st, stamp, true
 }
 
 func (b *dynamicValTestBindings) snapshot(testStamp uint64) dynamicBindingSnapshot {
@@ -889,7 +905,7 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 				if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 					continue
 				}
-				if integrations.InBackground(mockDb, m.Name) {
+				if integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name) {
 					continue
 				}
 				isOwn := own == nil || own(m)

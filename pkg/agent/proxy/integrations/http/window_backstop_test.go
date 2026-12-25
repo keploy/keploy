@@ -825,10 +825,10 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 				}
 			}
 
-			// 2b: Giant cohort — wk-00000 resident + wk-04199 off-heap (both worker mocks).
+			// 2b: Giant cohort -- wk-00000 resident + wk-04199 off-heap (both worker write mocks).
 			poolG := make([]*models.Mock, 4200)
 			for i := 0; i < 4200; i++ {
-				m := makeHTTPWindowMock(fmt.Sprintf("wk-%05d", i), "GET", "http://api.internal/v1/wk-giant", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
+				m := makeHTTPWindowMock(fmt.Sprintf("wk-%05d", i), "PUT", "http://api.internal/v1/wk-giant", fmt.Sprintf(`{"i":%d}`, i), base.Add(time.Duration(i)*time.Millisecond))
 				m.TestModeInfo.Consume = models.ConsumeReuse
 				poolG[i] = m
 			}
@@ -839,8 +839,8 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 			wG.ServeExactTest("t1", nil)
 
 			for _, want := range []string{"wk-00000", "wk-04199"} {
-				uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/wk-giant", getHdrs, nil, uG, uG, nil, true, true)
-				wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/wk-giant", getHdrs, nil, wG, wG, nil, true, true)
+				uOk, uStub, _, _, uErr := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/v1/wk-giant", getHdrs, nil, uG, uG, nil, true, true)
+				wOk, wStub, _, _, wErr := httpparser.MatchForWindowTest(ctx, "PUT", "http://api.internal/v1/wk-giant", getHdrs, nil, wG, wG, nil, true, true)
 				if ctx.Err() != nil {
 					t.Fatalf("infinite retry loop on giant off-heap worker mock %s", want)
 				}

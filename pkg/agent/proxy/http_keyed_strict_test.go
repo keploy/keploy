@@ -27,6 +27,7 @@ func TestAProvenCallWithNoExactViewReadsOnlyItsRecordings(t *testing.T) {
 	at := time.Unix(1_700_000_000, 0)
 	h := httpint.New(zap.NewNop())
 	mm := NewMockManager(nil, nil, zap.NewNop())
+	mm.SetExactMatching(true)
 	defer mm.Close()
 	stageScale(mm, n, at, "none")
 	defer exactViewVerify.Store(exactViewVerify.Load())

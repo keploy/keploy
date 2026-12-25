@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/textproto"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,8 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
+	yamlPkg "go.keploy.io/server/v3/pkg/platform/yaml"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -3919,7 +3922,7 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 			t.Fatalf("startup token POST #4 must repeat tok-3 cleanly: status=%d body=%q", st, b)
 		}
 
-		// 8) Real recorder PII field labels ("<kind>: <place>"):
+		// 7) Real recorder PII field labels ("<kind>: <place>"):
 		//    URL/query labels serve masked numbers; header/body-only labels never widen routes.
 		mPIIURL := makeDynHTTPMock("pii-real-url", http.MethodGet, "pii.local", "/orders/9876543210", "", "", `{"order":"ok"}`, t1Start.Add(6*time.Millisecond))
 		mPIIURL.Spec.Metadata = map[string]string{"keployPII": "v1:1", "keployPIIFields": "phone: request.url"}
@@ -3948,7 +3951,7 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 			t.Fatalf("real label 'email: request.body.email' must not widen URL path, got 200 body=%q", b)
 		}
 
-		// 7) X-Amz-Copy-Source dated folder (/2026/12/24/ -> /2026/12/25/).
+		// 8) X-Amz-Copy-Source dated folder (/2026/12/24/ -> /2026/12/25/).
 		mCopy := makeDynHTTPMock("s3-copy-dated", http.MethodPut, "s3.local", "/dest/archive.png", "", "", `{"copied":true}`, t1Start.Add(5*time.Millisecond))
 		mCopy.Spec.HTTPReq.Header["X-Amz-Copy-Source"] = "/bucket/uploads/2026/12/24/" + u1 + ".png"
 		mmCopy := NewMockManager(nil, nil, zap.NewNop())
@@ -3960,6 +3963,95 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 			"X-Amz-Copy-Source": "/bucket/uploads/2026/12/25/" + v1 + ".png",
 		})); st != http.StatusOK || b != `{"copied":true}` {
 			t.Fatalf("X-Amz-Copy-Source dated folder must serve: status=%d body=%q", st, b)
+		}
+
+		// 9) Exact-serving worker startup look-alikes (ServeExactWorker +
+		//    ServeExactTest): exercises the live-repeat cursor advance directly
+		//    for 3 reusable startup token POSTs (1 -> 2 -> 3 -> 3) and for
+		//    masked startup logins (Alice, Alice, Bob -> Alice's 3rd call
+		//    repeats Alice's second answer, never Bob's).
+		mkSessTok := func(name, tok string, ts time.Time) *models.Mock {
+			m := makeDynHTTPMock(name, http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
+				"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"`+tok+`"}`, ts)
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+			m.TestModeInfo.LifetimeDerived = true
+			m.TestModeInfo.IsFiltered = false
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+			return m
+		}
+		ew1 := mkSessTok("ew-tok-1", "tok-1", t1Start.Add(-5*time.Second))
+		ew2 := mkSessTok("ew-tok-2", "tok-2", t1Start.Add(-4*time.Second))
+		ew3 := mkSessTok("ew-tok-3", "tok-3", t1Start.Add(-3*time.Second))
+		mkSessLogin := func(name, authHdr, body string, ts time.Time) *models.Mock {
+			m := makeDynHTTPMock(name, http.MethodGet, "auth.local", "/v1/session?nonce=rec_nonce_11111111", "", "", body, ts)
+			m.Spec.HTTPReq.Header["Authorization"] = authHdr
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+			m.TestModeInfo.LifetimeDerived = true
+			m.TestModeInfo.IsFiltered = false
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+			return m
+		}
+		al1 := mkSessLogin("ew-alice-1", "Bearer ***alice***", `{"user":"alice","seq":1}`, t1Start.Add(-5*time.Second))
+		al2 := mkSessLogin("ew-alice-2", "Bearer ***alice***", `{"user":"alice","seq":2}`, t1Start.Add(-4*time.Second))
+		bo1 := mkSessLogin("ew-bob-1", "Bearer ***bob***", `{"user":"bob","seq":1}`, t1Start.Add(-3*time.Second))
+		ewAll := []*models.Mock{ew1, ew2, ew3, al1, al2, bo1}
+
+		mmEW := NewMockManager(nil, nil, zap.NewNop())
+		mmEW.ResetForReplaySession()
+		mmEW.ArmSetFence()
+		mmEW.SetExactMatching(true)
+		mmEW.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range ewAll {
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mmEW.SeedRecordedWindows([]models.TestWindow{{TestCase: "t-exact-startup", Start: t1Start, End: t1End}})
+		mmEW.SetMocksWithWindow(nil, ewAll, models.BaseTime, t1End.Add(time.Hour))
+		mmEW.ServeExactWorker([]string{"ew-tok-1", "ew-tok-2", "ew-tok-3", "ew-alice-1", "ew-alice-2", "ew-bob-1"})
+		mmEW.ServeExactTest("t-exact-startup", nil)
+		defer mmEW.Close()
+
+		for idx, want := range []string{`{"access_token":"tok-1"}`, `{"access_token":"tok-2"}`, `{"access_token":"tok-3"}`, `{"access_token":"tok-3"}`} {
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmEW, liveTokReq); st != http.StatusOK || b != want {
+				t.Fatalf("exact worker startup token POST #%d: status=%d body=%q, want 200 %q", idx+1, st, b, want)
+			}
+		}
+		aliceLiveReq := makeRawReq(http.MethodGet, "auth.local", "/v1/session?nonce=live_nonce_99999999", "", "", map[string]string{"Authorization": "Bearer live_alice_token_1111"})
+		for idx, want := range []string{`{"user":"alice","seq":1}`, `{"user":"alice","seq":2}`, `{"user":"alice","seq":2}`} {
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmEW, aliceLiveReq); st != http.StatusOK || b != want {
+				t.Fatalf("exact worker masked login Alice #%d: status=%d body=%q, want 200 %q", idx+1, st, b, want)
+			}
+		}
+
+		// 10) 100 overlapping equal calls with changing answers: HTTP serves
+		//     strictly in the store view's order without re-sorting candidates
+		//     by recorded timestamp.
+		ovMocks := make([]*models.Mock, 100)
+		for i := 0; i < 100; i++ {
+			ovMocks[i] = makeDynHTTPMock(
+				fmt.Sprintf("ov-eq-%03d", i),
+				http.MethodPost, "api.local", "/v1/counter",
+				"application/json", `{"op":"inc"}`,
+				fmt.Sprintf(`{"count":%d}`, i+1),
+				t1Start.Add(time.Duration(i+1)*time.Millisecond),
+			)
+		}
+		mmOv := NewMockManager(nil, nil, zap.NewNop())
+		mmOv.SetExactMatching(true)
+		mmOv.SetMocksWithWindow(ovMocks, nil, t1Start, t1End)
+		defer mmOv.Close()
+		ovReq := makeRawReq(http.MethodPost, "api.local", "/v1/counter", "application/json", `{"op":"inc"}`, nil)
+		for i := 0; i < 100; i++ {
+			want := fmt.Sprintf(`{"count":%d}`, i+1)
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmOv, ovReq); st != http.StatusOK || b != want {
+				t.Fatalf("overlapping equal call #%d: status=%d body=%q, want 200 %q", i+1, st, b, want)
+			}
 		}
 	})
 
@@ -4059,6 +4151,204 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		}
 		if st, b, _ := sendDynamicRawHTTP(t, h, mmSort, makeRawReq(http.MethodGet, "api.local", "/users?fields=name,id", "", "", nil)); st != http.StatusOK || b != `{"fields":"id,name"}` {
 			t.Fatalf("reordered fields=id,name -> name,id must serve: status=%d body=%q", st, b)
+		}
+	})
+}
+
+// TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording loads a
+// real mocks.yaml from disk through the shipped YAML reader/decoder and
+// verifies that when a live read matches an exact recording anywhere in the
+// set (outside a test or in another test), it is NEVER answered with another
+// value's recording via Unclear or app-made matching. Covers short words with
+// numbers (mix-0/mix-1), numeric IDs, UUIDs, email addresses, and names.
+func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testing.T) {
+	recBase := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	t1Start, t1End := recBase.Add(10*time.Second), recBase.Add(20*time.Second)
+	t2Start, t2End := recBase.Add(30*time.Second), recBase.Add(40*time.Second)
+
+	cases := []struct {
+		label string
+		pathX string
+		pathY string
+	}{
+		{"short_word_num", "/v1/items/mix-0", "/v1/items/mix-1"},
+		{"numeric_id", "/v1/accounts/100001", "/v1/accounts/200002"},
+		{"uuid", "/v1/orders/550e8400-e29b-41d4-a716-446655440001", "/v1/orders/550e8400-e29b-41d4-a716-446655440002"},
+		{"email", "/v1/users?email=alice%40example.com", "/v1/users?email=bob%40example.com"},
+		{"name", "/v1/profiles/alice", "/v1/profiles/bob"},
+	}
+
+	writeAndLoadYAML := func(t *testing.T, mocks []*models.Mock) []*models.Mock {
+		t.Helper()
+		dir := t.TempDir()
+		const setID = "test-set-0"
+		ys := mockdb.New(zap.NewNop(), dir, "")
+		for _, m := range mocks {
+			if err := ys.InsertMock(context.Background(), m, setID); err != nil {
+				t.Fatalf("InsertMock(%s): %v", m.Name, err)
+			}
+		}
+		if err := ys.Close(); err != nil {
+			t.Fatalf("Close yaml store: %v", err)
+		}
+		reader, err := yamlPkg.NewMockReaderF(context.Background(), zap.NewNop(), filepath.Join(dir, setID), "mocks", yamlPkg.FormatYAML)
+		if err != nil {
+			t.Fatalf("NewMockReaderF: %v", err)
+		}
+		defer func() { _ = reader.Close() }()
+		var docs []*yamlPkg.NetworkTrafficDoc
+		for {
+			doc, derr := reader.ReadNextDoc()
+			if derr != nil {
+				break
+			}
+			docs = append(docs, doc)
+		}
+		decoded, err := mockdb.DecodeMocks(docs, zap.NewNop())
+		if err != nil {
+			t.Fatalf("DecodeMocks: %v", err)
+		}
+		if len(decoded) != len(mocks) {
+			t.Fatalf("decoded %d mocks from mocks.yaml, want %d", len(decoded), len(mocks))
+		}
+		return decoded
+	}
+
+	// Part A: X and Y recorded once outside a test; asked X X X Y Y Y and X Y X Y.
+	// Every call must receive its own exact answer and never the other value's.
+	t.Run("outside_reads_repeated_never_cross_serve", func(t *testing.T) {
+		var toWrite []*models.Mock
+		var workerNames []string
+		for idx, tc := range cases {
+			mx := makeDynHTTPMock("out-x-"+tc.label, http.MethodGet, "store.local", tc.pathX, "", "", fmt.Sprintf(`{"k":%q,"side":"X"}`, tc.label), recBase.Add(time.Duration(idx*2)*time.Millisecond))
+			mx.TestModeInfo.Lifetime = models.LifetimeSession
+			mx.TestModeInfo.Consume = models.ConsumeReuse
+			mx.TestModeInfo.LifetimeDerived = true
+			mx.TestModeInfo.IsFiltered = false
+			mx.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
+			my := makeDynHTTPMock("out-y-"+tc.label, http.MethodGet, "store.local", tc.pathY, "", "", fmt.Sprintf(`{"k":%q,"side":"Y"}`, tc.label), recBase.Add(time.Duration(idx*2+1)*time.Millisecond))
+			my.TestModeInfo.Lifetime = models.LifetimeSession
+			my.TestModeInfo.Consume = models.ConsumeReuse
+			my.TestModeInfo.LifetimeDerived = true
+			my.TestModeInfo.IsFiltered = false
+			my.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
+			toWrite = append(toWrite, mx, my)
+			workerNames = append(workerNames, mx.Name, my.Name)
+		}
+		loaded := writeAndLoadYAML(t, toWrite)
+		for _, m := range loaded {
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+			m.TestModeInfo.LifetimeDerived = true
+			m.TestModeInfo.IsFiltered = false
+		}
+
+		h := httpint.New(zap.NewNop())
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetExactMatching(true)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-1", Start: t1Start, End: t1End}})
+		mm.SetMocksWithWindow(nil, loaded, models.BaseTime, t2End.Add(time.Hour))
+		mm.ServeExactWorker(workerNames)
+		mm.ServeExactTest("tc-1", nil)
+
+		for _, tc := range cases {
+			wantX := fmt.Sprintf(`{"k":%q,"side":"X"}`, tc.label)
+			wantY := fmt.Sprintf(`{"k":%q,"side":"Y"}`, tc.label)
+			reqX := makeRawReq(http.MethodGet, "store.local", tc.pathX, "", "", nil)
+			reqY := makeRawReq(http.MethodGet, "store.local", tc.pathY, "", "", nil)
+			seq := []struct {
+				tag  string
+				req  []byte
+				want string
+			}{
+				{"X1", reqX, wantX}, {"X2", reqX, wantX}, {"X3", reqX, wantX},
+				{"Y1", reqY, wantY}, {"Y2", reqY, wantY}, {"Y3", reqY, wantY},
+				{"X4", reqX, wantX}, {"Y4", reqY, wantY}, {"X5", reqX, wantX}, {"Y5", reqY, wantY},
+			}
+			for _, step := range seq {
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, step.req); st != http.StatusOK || b != step.want {
+					t.Fatalf("[%s] outside read %s: status=%d body=%q, want 200 %q", tc.label, step.tag, st, b, step.want)
+				}
+			}
+		}
+	})
+
+	// Part B: Value X recorded in test 1, asked in test 2 whose own recording is Y.
+	// - When cross-test cold-cache read is allowed (same user/host): test 2 gets
+	//   test 1's exact recording for X, never Y.
+	// - When cross-test cold-cache read is disallowed (no cold-cache pool):
+	//   test 2 is refused (502), never answered with Y.
+	t.Run("test1_value_asked_in_test2_never_served_test2_answer", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.label, func(t *testing.T) {
+				mT1 := makeDynHTTPMock("t1-"+tc.label, http.MethodGet, "store.local", tc.pathX, "", "", fmt.Sprintf(`{"k":%q,"owner":"t1-X"}`, tc.label), t1Start.Add(time.Second))
+				mT2 := makeDynHTTPMock("t2-"+tc.label, http.MethodGet, "store.local", tc.pathY, "", "", fmt.Sprintf(`{"k":%q,"owner":"t2-Y"}`, tc.label), t2Start.Add(time.Second))
+				loaded := writeAndLoadYAML(t, []*models.Mock{mT1, mT2})
+				loadedT1, loadedT2 := loaded[0], loaded[1]
+
+				// Subcase B1: cold-cache read allowed (same host/user) -> serves t1's exact X.
+				disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+				if err != nil {
+					t.Fatalf("NewDiskMocksWithBudget: %v", err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				for _, m := range loaded {
+					if err := disk.Add(m); err != nil {
+						t.Fatalf("disk.Add(%s): %v", m.Name, err)
+					}
+				}
+				disk.Finalize()
+
+				h := httpint.New(zap.NewNop())
+				mmAllowed := NewMockManager(nil, nil, zap.NewNop())
+				defer mmAllowed.Close()
+				mmAllowed.ResetForReplaySession()
+				mmAllowed.ArmSetFence()
+				mmAllowed.SetExactMatching(true)
+				mmAllowed.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: t1Start, End: t1End},
+					{TestCase: "tc-2", Start: t2Start, End: t2End},
+				})
+				mmAllowed.SetColdCacheSource(disk.RangeKeysMeta)
+				mmAllowed.SetColdCacheOwners(map[string]string{
+					loadedT1.Name: "tc-1",
+					loadedT2.Name: "tc-2",
+				}, []string{"tc-1", "tc-2"}, nil, false)
+				mmAllowed.SetMocksWithWindow(loaded, nil, models.BaseTime, t2End.Add(time.Hour))
+				mmAllowed.ServeExactTest("tc-2", []*models.Mock{loadedT2})
+
+				wantT1 := fmt.Sprintf(`{"k":%q,"owner":"t1-X"}`, tc.label)
+				wantT2 := fmt.Sprintf(`{"k":%q,"owner":"t2-Y"}`, tc.label)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mmAllowed, makeRawReq(http.MethodGet, "store.local", tc.pathX, "", "", nil)); st != http.StatusOK || b != wantT1 {
+					t.Fatalf("[%s] B1 allowed cross-test read X in tc-2: status=%d body=%q, want 200 %q (never %q)", tc.label, st, b, wantT1, wantT2)
+				}
+				if st, b, _ := sendDynamicRawHTTP(t, h, mmAllowed, makeRawReq(http.MethodGet, "store.local", tc.pathY, "", "", nil)); st != http.StatusOK || b != wantT2 {
+					t.Fatalf("[%s] B1 own read Y in tc-2 must stay unspent and serve: status=%d body=%q, want 200 %q", tc.label, st, b, wantT2)
+				}
+
+				// Subcase B2: cross-test cold-cache read NOT allowed (no cold-cache pool) ->
+				// must refuse X in tc-2 (502), never answer X with tc-2's Y recording!
+				loaded2 := writeAndLoadYAML(t, []*models.Mock{mT1, mT2})
+				mmRefuse := NewMockManager(nil, nil, zap.NewNop())
+				defer mmRefuse.Close()
+				mmRefuse.SetExactMatching(true)
+				mmRefuse.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: t1Start, End: t1End},
+					{TestCase: "tc-2", Start: t2Start, End: t2End},
+				})
+				mmRefuse.SetMocksWithWindow(loaded2, nil, models.BaseTime, t2End.Add(time.Hour))
+				mmRefuse.ServeExactTest("tc-2", []*models.Mock{loaded2[1]})
+
+				if st, b, _ := sendDynamicRawHTTP(t, h, mmRefuse, makeRawReq(http.MethodGet, "store.local", tc.pathX, "", "", nil)); st == http.StatusOK {
+					t.Fatalf("[%s] B2 disallowed cross-test read X in tc-2 must be refused, got 200 body=%q", tc.label, b)
+				}
+				if st, b, _ := sendDynamicRawHTTP(t, h, mmRefuse, makeRawReq(http.MethodGet, "store.local", tc.pathY, "", "", nil)); st != http.StatusOK || b != wantT2 {
+					t.Fatalf("[%s] B2 own read Y in tc-2 must still serve after X refusal: status=%d body=%q, want 200 %q", tc.label, st, b, wantT2)
+				}
+			})
 		}
 	})
 }
