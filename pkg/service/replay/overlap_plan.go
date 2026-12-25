@@ -2426,10 +2426,12 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 					n2a++
 				default:
 					// Recording is forced to another unfinished test: hide it
-					// when that owner is unselected/ignored or when it is a
-					// message delivery / answer-placed pop; otherwise offer it
-					// dead last so a reordered test is not refused a lazy call.
-					if op.winIsSelected(forced) && !op.mocks[i].noLend {
+					// when proven by Step (1) counts and that owner is
+					// unselected/ignored, or when it is a message delivery /
+					// answer-placed pop; otherwise (selected owner OR Step (2a)
+					// evidence-only pick) offer it dead last so it never hides
+					// a real caller's recording.
+					if (op.winIsSelected(forced) || op.isForcedSoft(i)) && !op.mocks[i].noLend {
 						n2bForced++
 					}
 				}
@@ -2474,7 +2476,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			case op.finished[forced]:
 				n2a++
 			default:
-				if op.winIsSelected(forced) && !op.mocks[i].noLend {
+				if (op.winIsSelected(forced) || op.isForcedSoft(i)) && !op.mocks[i].noLend {
 					n2bForced++
 				}
 			}
@@ -2643,7 +2645,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 					return true
 				}
 				f := op.forcedOwnerOf(int(mIdx))
-				return f >= 0 && f != wIdx && !op.finished[f] && !op.winIsSelected(f)
+				return f >= 0 && f != wIdx && !op.finished[f] && !op.winIsSelected(f) && !op.isForcedSoft(int(mIdx))
 			}
 			for _, gID := range touched {
 				if op.shapeInWinStolen[gID] <= 0 {
@@ -2732,7 +2734,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if gID < 0 && op.consumedBy[i] == wIdx {
 				continue
 			}
-			if forced := op.forcedOwnerOf(i); forced >= 0 && forced != wIdx && !op.finished[forced] && op.winIsSelected(forced) {
+			if forced := op.forcedOwnerOf(i); forced >= 0 && forced != wIdx && !op.finished[forced] && (op.winIsSelected(forced) || op.isForcedSoft(i)) {
 				out = append(out, op.mocks[i].name)
 			}
 		}
@@ -2766,7 +2768,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				if op.consumedBy[mIdx] >= 0 || op.mocks[mIdx].noLend {
 					return false
 				}
-				if f := op.forcedOwnerOf(int(mIdx)); f >= 0 && !op.winIsSelected(f) {
+				if f := op.forcedOwnerOf(int(mIdx)); f >= 0 && !op.winIsSelected(f) && !op.isForcedSoft(int(mIdx)) {
 					return false
 				}
 				return !alreadyEmitted(op.mocks[mIdx].name)

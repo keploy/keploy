@@ -167,6 +167,9 @@ type exactPlan struct {
 	// windows overlapped (overlap_candidates.go), computing each test's shared
 	// candidates on demand without materializing O(W*M) maps at plan time.
 	overlap *overlapPlan
+	// overlapAnswerEvidenceSetFactory overrides the package-level Step (2a)
+	// whole-recording place-evidence factory for this plan (nil uses default).
+	overlapAnswerEvidenceSetFactory OverlapAnswerEvidenceSetFactory
 	// overlapAnswerEvidenceFactory overrides the package-level Step (2a)
 	// set-scoped factory for this plan (nil uses overlapAnswerEvidenceFactory).
 	overlapAnswerEvidenceFactory OverlapAnswerEvidenceFactory

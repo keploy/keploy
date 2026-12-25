@@ -49,15 +49,25 @@ type OverlapAnswerEvidenceFactory func(
 	allMocks []*models.Mock,
 ) OverlapAnswerEvidenceResolver
 
+// OverlapAnswerEvidenceSetFactory builds a whole-recording Step (2a) place
+// evidence index after Pass 1 (Step 1) completes across every component
+// (including single-test components and unselected tests).
+type OverlapAnswerEvidenceSetFactory func(
+	allTests []*models.TestCase,
+	allCalls []OverlapAnswerEvidenceCallInput,
+) *OverlapAnswerEvidenceSet
+
 // Package-level Step (2) plug-in hooks:
+//   - overlapAnswerEvidenceSetFactory: whole-recording Step (2a) place evidence.
 //   - overlapAnswerEvidenceFactory: optional set-scoped Step (2a) initializer.
 //   - overlapAnswerEvidenceResolver: Step (2a) recorded-answer evidence (runs first).
 //   - overlapTokenChainResolver: Step (2b) returned token in later fixed call's
 //     request (ranks after answer evidence, never overrides Step 1 or Step 2a).
 var (
-	overlapAnswerEvidenceFactory  OverlapAnswerEvidenceFactory
-	overlapAnswerEvidenceResolver OverlapAnswerEvidenceResolver
-	overlapTokenChainResolver     OverlapAnswerEvidenceResolver
+	overlapAnswerEvidenceSetFactory OverlapAnswerEvidenceSetFactory
+	overlapAnswerEvidenceFactory    OverlapAnswerEvidenceFactory
+	overlapAnswerEvidenceResolver   OverlapAnswerEvidenceResolver
+	overlapTokenChainResolver       OverlapAnswerEvidenceResolver
 )
 
 type overlapExactMatchBounds struct {
@@ -111,6 +121,20 @@ func (op *overlapPlan) initOverlapExactMatch(
 	bounds overlapExactMatchBounds,
 	logger *zap.Logger,
 ) overlapExactMatchStats {
+	return op.initOverlapExactMatchWithSetFactory(testSetID, tcByName, mockObjs, mappingEntries, nil, answerResolver, tokenResolver, bounds, logger)
+}
+
+func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
+	testSetID string,
+	tcByName map[string]*models.TestCase,
+	mockObjs []*models.Mock,
+	mappingEntries map[string][]models.MockEntry,
+	setFactory OverlapAnswerEvidenceSetFactory,
+	answerResolver OverlapAnswerEvidenceResolver,
+	tokenResolver OverlapAnswerEvidenceResolver,
+	bounds overlapExactMatchBounds,
+	logger *zap.Logger,
+) overlapExactMatchStats {
 	var st overlapExactMatchStats
 	if !op.fromWindows || len(op.compSize) == 0 || len(op.mocks) == 0 || len(op.mockComp) != len(op.mocks) {
 		return st
@@ -135,7 +159,7 @@ func (op *overlapPlan) initOverlapExactMatch(
 
 	compMocks := make([][]int32, nC)
 	for mIdx, c := range op.mockComp {
-		if c >= 0 && int(c) < nC && op.compSize[c] >= 2 {
+		if c >= 0 && int(c) < nC {
 			compMocks[c] = append(compMocks[c], int32(mIdx))
 		}
 	}
@@ -156,10 +180,11 @@ func (op *overlapPlan) initOverlapExactMatch(
 		noteFallbackN(reason, 1)
 	}
 
+	hasAnswerStep := setFactory != nil || answerResolver != nil
 	hasMappingFile := len(mappingEntries) > 0
 	if !hasMappingFile {
 		noteFallbackN("missing_mappings", ovComps)
-		if answerResolver == nil {
+		if !hasAnswerStep {
 			logOverlapExactMatchFallbacks(logger, testSetID, st.componentsSolved, fallbackOrder, fallbackCounts)
 			return st
 		}
@@ -169,10 +194,27 @@ func (op *overlapPlan) initOverlapExactMatch(
 		op.ensureMockIndex()
 	}
 
-	var forcedOwner []int32
-	var forcedComp []bool
-	var winHasOpen []bool
+	type compPass1State struct {
+		active      bool
+		ws          int
+		nT          int
+		kM          int
+		mIdxs       []int32
+		fitTests    [][]int
+		remCap      []int
+		localForced []int
+		pass1Forced []bool
+		possible    [][]int
+		hasCounts   bool
+		workBudget  int
+		openCount   int
+	}
+	compStates := make([]compPass1State, nC)
+	anyOpenComp := false
+	anySkippedComp := false
 
+	// Pass 1: run Step (1) window + exact count matching across every overlap
+	// component (size >= 2).
 	for c := 0; c < nC; c++ {
 		if op.compSize[c] < 2 {
 			continue
@@ -185,13 +227,15 @@ func (op *overlapPlan) initOverlapExactMatch(
 		kM := len(mIdxs)
 
 		if nT > bounds.maxTests || kM > bounds.maxCalls {
-			noteFallback("component_size_bound")
+			anySkippedComp = true
+			if hasMappingFile || hasAnswerStep {
+				noteFallback("component_size_bound")
+			}
 			continue
 		}
 
 		ws := int(op.compWinStart[c])
 
-		// Determine per-test exact counts when mappings.yaml is present.
 		hasCounts := false
 		var caps []int
 		if hasMappingFile {
@@ -226,14 +270,11 @@ func (op *overlapPlan) initOverlapExactMatch(
 			}
 		}
 
-		if !hasCounts && answerResolver == nil {
+		if !hasCounts && !hasAnswerStep {
 			continue
 		}
 
 		// Build fit edges: call m fits test t iff w.start <= m.reqAt && m.resAt <= w.end.
-		// Sweep active windows in O(kM * concurrency) using sorted op.wins[ws:we].
-		// Because m.reqAt <= m.at <= m.resAt, advancing wPtr up to m.at admits
-		// every window with start <= m.reqAt.
 		fitTests := make([][]int, kM)
 		active := make([]int, 0, min(nT, 16))
 		wPtr := 0
@@ -274,23 +315,21 @@ func (op *overlapPlan) initOverlapExactMatch(
 			}
 		}
 		if edgeOverflow {
-			noteFallback("edge_bound")
+			anySkippedComp = true
+			if hasMappingFile || hasAnswerStep {
+				noteFallback("edge_bound")
+			}
 			continue
 		}
 
 		localForced := make([]int, kM)
+		possible := make([][]int, kM)
 		for i := range localForced {
 			localForced[i] = -1
+			possible[i] = fitTests[i]
 		}
 		var remCap []int
 		workBudget := bounds.maxWorkSteps
-		loggedWorkBound := false
-		noteWorkBound := func() {
-			if !loggedWorkBound {
-				noteFallback("work_step_bound")
-				loggedWorkBound = true
-			}
-		}
 
 		if hasCounts {
 			if anyUnfit {
@@ -303,40 +342,371 @@ func (op *overlapPlan) initOverlapExactMatch(
 				for i := range openIdxs {
 					openIdxs[i] = i
 				}
-				forcedPairs, feasible, limitHit := solveOverlapForcedOwners(openIdxs, fitTests, remCap, &workBudget)
+				forcedPairs, possOut, feasible, limitHit := solveOverlapForcedOwnersWithPossible(openIdxs, fitTests, remCap, &workBudget)
 				if limitHit {
-					noteWorkBound()
+					noteFallback("work_step_bound")
 					hasCounts = false
 				} else if !feasible {
 					noteFallback("no_allowed_assignment")
 					hasCounts = false
 				} else {
 					st.componentsSolved++
+					for i, lm := range openIdxs {
+						possible[lm] = possOut[i]
+					}
 					for _, pair := range forcedPairs {
 						localForced[pair.localM] = pair.localT
+						possible[pair.localM] = []int{pair.localT}
 						remCap[pair.localT]--
 					}
 				}
 			}
 		}
 
-		// Step (2a) answer evidence, then Step (2b) token-in-later-request
-		// evidence, each re-running Step (1) after every accepted call until
-		// fixed point. Never overrides Step (1) or an earlier Step (2) pick.
 		openCount := 0
-		for _, f := range localForced {
+		pass1Forced := make([]bool, kM)
+		for lm, f := range localForced {
 			if f < 0 {
 				openCount++
+			} else {
+				pass1Forced[lm] = true
 			}
 		}
-		needEvidence := openCount > 0 && (answerResolver != nil || (tokenResolver != nil && openCount < kM))
-		if needEvidence && len(mockObjs) == nM {
-			compTests := make([]*models.TestCase, nT)
-			for t := 0; t < nT; t++ {
-				if tcByName != nil {
-					compTests[t] = tcByName[op.wins[ws+t].test]
+		if openCount > 0 {
+			anyOpenComp = true
+		}
+		compStates[c] = compPass1State{
+			active:      true,
+			ws:          ws,
+			nT:          nT,
+			kM:          kM,
+			mIdxs:       mIdxs,
+			fitTests:    fitTests,
+			remCap:      remCap,
+			localForced: localForced,
+			pass1Forced: pass1Forced,
+			possible:    possible,
+			hasCounts:   hasCounts,
+			workBudget:  workBudget,
+			openCount:   openCount,
+		}
+	}
+
+	// Pass 2: build the whole-recording Step (2a) place index ONCE across all
+	// tests (including single-test components and unselected tests) ONLY when
+	// at least one overlap component still has open calls and no component was
+	// skipped by a size/edge bound (which could hide a contradiction).
+	var evSet *OverlapAnswerEvidenceSet
+	if anyOpenComp && anySkippedComp && setFactory != nil {
+		noteFallback("answer_evidence_skipped_component")
+	} else if anyOpenComp && setFactory != nil && len(mockObjs) == nM {
+		allTests := make([]*models.TestCase, nW)
+		if tcByName != nil {
+			for wIdx := 0; wIdx < nW; wIdx++ {
+				allTests[wIdx] = tcByName[op.wins[wIdx].test]
+			}
+		}
+		// Pre-count single-test component owned mocks when mappings.yaml is
+		// present so missing/mismatched single-test components carry Doubted=true.
+		singleCompCount := make(map[int]int)
+		singleMatches := make([]int, 0, 2)
+		type singleMockAssign struct {
+			mIdx int32
+			ws   int
+		}
+		var singleAssigns []singleMockAssign
+		singleCPtr := 0
+		for mIdx, m := range op.mocks {
+			if op.mockComp[mIdx] >= 0 {
+				continue
+			}
+			for singleCPtr < nC && (op.compSize[singleCPtr] != 1 || op.wins[op.compWinStart[singleCPtr]].end < m.at) {
+				singleCPtr++
+			}
+			if singleCPtr >= nC {
+				break
+			}
+			singleMatches = singleMatches[:0]
+			for scan := singleCPtr; scan < nC; scan++ {
+				if op.compSize[scan] != 1 {
+					continue
+				}
+				ws := int(op.compWinStart[scan])
+				wt := op.wins[ws]
+				if wt.start > m.at {
+					break
+				}
+				if wt.start <= m.reqAt && m.resAt <= wt.end {
+					singleMatches = append(singleMatches, ws)
 				}
 			}
+			if len(singleMatches) == 1 {
+				ws := singleMatches[0]
+				singleCompCount[ws]++
+				singleAssigns = append(singleAssigns, singleMockAssign{mIdx: int32(mIdx), ws: ws})
+			}
+		}
+		singleDoubted := make(map[int]bool)
+		if hasMappingFile {
+			for ws, actual := range singleCompCount {
+				entries, ok := mappingEntries[op.wins[ws].test]
+				if !ok {
+					singleDoubted[ws] = true
+					continue
+				}
+				cnt := 0
+				for _, e := range entries {
+					if e.Name == "" {
+						continue
+					}
+					if _, owned := op.mockIdxByName[e.Name]; owned {
+						cnt++
+					}
+				}
+				if cnt != actual {
+					singleDoubted[ws] = true
+				}
+			}
+		}
+		allCalls := make([]OverlapAnswerEvidenceCallInput, 0, nM)
+		for _, sa := range singleAssigns {
+			allCalls = append(allCalls, OverlapAnswerEvidenceCallInput{
+				MockIdx:       sa.mIdx,
+				Mock:          mockObjs[sa.mIdx],
+				FitTests:      []int{sa.ws},
+				PossibleTests: []int{sa.ws},
+				Doubted:       singleDoubted[sa.ws],
+			})
+		}
+		for c := 0; c < nC; c++ {
+			if op.compSize[c] < 2 {
+				continue
+			}
+			cs := &compStates[c]
+			if !cs.active {
+				continue
+			}
+			for lm, mIdx := range cs.mIdxs {
+				if len(cs.fitTests[lm]) == 0 {
+					continue
+				}
+				gFit := make([]int, len(cs.fitTests[lm]))
+				for i, t := range cs.fitTests[lm] {
+					gFit[i] = cs.ws + t
+				}
+				var gPoss []int
+				var isDoubted bool
+				if cs.localForced[lm] >= 0 {
+					gPoss = []int{cs.ws + cs.localForced[lm]}
+					isDoubted = false
+				} else {
+					gPoss = make([]int, len(cs.possible[lm]))
+					for i, t := range cs.possible[lm] {
+						gPoss[i] = cs.ws + t
+					}
+					isDoubted = !cs.hasCounts
+				}
+				allCalls = append(allCalls, OverlapAnswerEvidenceCallInput{
+					MockIdx:       mIdx,
+					Mock:          mockObjs[mIdx],
+					FitTests:      gFit,
+					PossibleTests: gPoss,
+					Doubted:       isDoubted,
+				})
+			}
+		}
+		if len(allCalls) > 0 {
+			evSet = setFactory(allTests, allCalls)
+			if evSet != nil && evSet.Aborted() {
+				noteFallback("answer_evidence_work_bound")
+				evSet = nil
+			}
+		}
+	}
+
+	var forcedOwner []int32
+	var forcedSoft []bool
+	var forcedComp []bool
+	var winHasOpen []bool
+	loggedAnswerWorkBound := false
+
+	// Pass 3: run Step (2a) recorded-answer evidence and Step (2b) token-chain
+	// evidence until fixed point per open component, then commit results.
+	for c := 0; c < nC; c++ {
+		cs := &compStates[c]
+		if !cs.active {
+			continue
+		}
+		ws := cs.ws
+		nT := cs.nT
+		kM := cs.kM
+		mIdxs := cs.mIdxs
+		fitTests := cs.fitTests
+		remCap := cs.remCap
+		localForced := cs.localForced
+		possible := cs.possible
+		hasCounts := cs.hasCounts
+		workBudget := cs.workBudget
+		openCount := cs.openCount
+		loggedWorkBound := false
+
+		needEvidence := openCount > 0 && (evSet != nil || answerResolver != nil || (tokenResolver != nil && openCount < kM))
+		if needEvidence && len(mockObjs) == nM {
+			var compTests []*models.TestCase
+			if answerResolver != nil || tokenResolver != nil {
+				compTests = make([]*models.TestCase, nT)
+				for t := 0; t < nT; t++ {
+					if tcByName != nil {
+						compTests[t] = tcByName[op.wins[ws+t].test]
+					}
+				}
+			}
+
+			runSetPlaceStep := func() bool {
+				if evSet == nil {
+					return false
+				}
+				progressedAny := false
+				localByMock := make(map[int32]int, kM)
+				for lm, mIdx := range mIdxs {
+					localByMock[mIdx] = lm
+				}
+				for iter := 0; iter < kM; iter++ {
+					if workBudget <= 0 {
+						if !loggedWorkBound {
+							noteFallback("work_step_bound")
+							loggedWorkBound = true
+						}
+						return progressedAny
+					}
+					roundCalls := make([]OverlapAnswerEvidenceRoundCall, 0, kM)
+					hasOpen := false
+					for lm, mIdx := range mIdxs {
+						if len(fitTests[lm]) == 0 {
+							continue
+						}
+						if localForced[lm] >= 0 {
+							roundCalls = append(roundCalls, OverlapAnswerEvidenceRoundCall{
+								MockIdx:       mIdx,
+								PossibleTests: []int{ws + localForced[lm]},
+								Doubted:       false,
+							})
+							continue
+						}
+						hasOpen = true
+						gPoss := make([]int, len(possible[lm]))
+						for i, t := range possible[lm] {
+							gPoss[i] = ws + t
+						}
+						roundCalls = append(roundCalls, OverlapAnswerEvidenceRoundCall{
+							MockIdx:       mIdx,
+							PossibleTests: gPoss,
+							Doubted:       !hasCounts,
+						})
+					}
+					if !hasOpen {
+						break
+					}
+					picks := evSet.ResolveRound(roundCalls)
+					if evSet.Aborted() {
+						if !loggedAnswerWorkBound {
+							noteFallback("answer_evidence_work_bound")
+							loggedAnswerWorkBound = true
+						}
+						return progressedAny
+					}
+					if len(picks) == 0 {
+						break
+					}
+					// Collect all valid picks in deterministic MockIdx order and
+					// apply the whole round atomically against Step (1) counts.
+					pickKeys := make([]int32, 0, len(picks))
+					for mkIdx := range picks {
+						pickKeys = append(pickKeys, mkIdx)
+					}
+					sort.Slice(pickKeys, func(i, j int) bool { return pickKeys[i] < pickKeys[j] })
+
+					type validPick struct {
+						lm   int
+						tIdx int
+					}
+					batch := make([]validPick, 0, len(pickKeys))
+					batchCapConflict := false
+					for _, mkIdx := range pickKeys {
+						lm, ok := localByMock[mkIdx]
+						if !ok || localForced[lm] >= 0 {
+							continue
+						}
+						localT := picks[mkIdx] - ws
+						if localT < 0 || localT >= nT || !intSliceContains(fitTests[lm], localT) {
+							batchCapConflict = true
+							break
+						}
+						batch = append(batch, validPick{lm: lm, tIdx: localT})
+					}
+					if batchCapConflict || len(batch) == 0 {
+						break
+					}
+
+					if !hasCounts {
+						for _, vp := range batch {
+							localForced[vp.lm] = vp.tIdx
+							possible[vp.lm] = []int{vp.tIdx}
+						}
+						progressedAny = true
+						continue
+					}
+
+					// Tentatively apply the entire round batch and re-run Step (1) ONCE.
+					savedForced := append([]int(nil), localForced...)
+					savedCap := append([]int(nil), remCap...)
+					for _, vp := range batch {
+						if remCap[vp.tIdx] <= 0 {
+							batchCapConflict = true
+							break
+						}
+						localForced[vp.lm] = vp.tIdx
+						remCap[vp.tIdx]--
+					}
+					if batchCapConflict {
+						copy(localForced, savedForced)
+						copy(remCap, savedCap)
+						break
+					}
+					var remOpen []int
+					for j := 0; j < kM; j++ {
+						if localForced[j] < 0 {
+							remOpen = append(remOpen, j)
+						}
+					}
+					if len(remOpen) > 0 {
+						cascaded, possOut, feasible, limitHit := solveOverlapForcedOwnersWithPossible(remOpen, fitTests, remCap, &workBudget)
+						if limitHit || !feasible {
+							copy(localForced, savedForced)
+							copy(remCap, savedCap)
+							if limitHit && !loggedWorkBound {
+								noteFallback("work_step_bound")
+								loggedWorkBound = true
+							}
+							break
+						}
+						for i, lm := range remOpen {
+							possible[lm] = possOut[i]
+						}
+						for _, pair := range cascaded {
+							localForced[pair.localM] = pair.localT
+							possible[pair.localM] = []int{pair.localT}
+							remCap[pair.localT]--
+						}
+					}
+					for _, vp := range batch {
+						possible[vp.lm] = []int{vp.tIdx}
+					}
+					progressedAny = true
+				}
+				return progressedAny
+			}
+
 			runEvidenceStep := func(resolver OverlapAnswerEvidenceResolver, singlePass bool) bool {
 				if resolver == nil {
 					return false
@@ -344,7 +714,10 @@ func (op *overlapPlan) initOverlapExactMatch(
 				progressedAny := false
 				for iter := 0; iter < kM; iter++ {
 					if workBudget <= 0 {
-						noteWorkBound()
+						if !loggedWorkBound {
+							noteFallback("work_step_bound")
+							loggedWorkBound = true
+						}
 						return progressedAny
 					}
 					var openCalls []OverlapOpenCall
@@ -414,25 +787,34 @@ func (op *overlapPlan) initOverlapExactMatch(
 								}
 							}
 							if len(remOpen) > 0 {
-								cascaded, feasible, limitHit := solveOverlapForcedOwners(remOpen, fitTests, remCap, &workBudget)
+								cascaded, possOut, feasible, limitHit := solveOverlapForcedOwnersWithPossible(remOpen, fitTests, remCap, &workBudget)
 								if limitHit || !feasible {
 									localForced[lm] = -1
 									remCap[tIdx]++
 									if limitHit {
-										noteWorkBound()
+										if !loggedWorkBound {
+											noteFallback("work_step_bound")
+											loggedWorkBound = true
+										}
 										return progressedAny
 									}
 									continue
 								}
+								for i, rlm := range remOpen {
+									possible[rlm] = possOut[i]
+								}
 								for _, pair := range cascaded {
 									localForced[pair.localM] = pair.localT
+									possible[pair.localM] = []int{pair.localT}
 									remCap[pair.localT]--
 								}
 							}
+							possible[lm] = []int{tIdx}
 							appliedInPass = true
 							progressedAny = true
 						} else {
 							localForced[lm] = tIdx
+							possible[lm] = []int{tIdx}
 							appliedInPass = true
 							progressedAny = true
 						}
@@ -445,10 +827,19 @@ func (op *overlapPlan) initOverlapExactMatch(
 			}
 
 			for outer := 0; outer < kM; outer++ {
-				p1 := runEvidenceStep(answerResolver, false)
-				// When answerResolver is active, run at most one token-chain
-				// pass before re-entering higher-priority answer evidence.
-				p2 := runEvidenceStep(tokenResolver, answerResolver != nil)
+				if workBudget <= 0 {
+					break
+				}
+				var p1 bool
+				if evSet != nil {
+					p1 = runSetPlaceStep()
+				} else {
+					p1 = runEvidenceStep(answerResolver, false)
+				}
+				if workBudget <= 0 {
+					break
+				}
+				p2 := runEvidenceStep(tokenResolver, evSet != nil || answerResolver != nil)
 				if !p1 && !p2 {
 					break
 				}
@@ -471,6 +862,12 @@ func (op *overlapPlan) initOverlapExactMatch(
 				forcedComp = make([]bool, nC)
 			}
 			forcedOwner[mIdxs[lm]] = int32(ws + tIdx)
+			if !cs.pass1Forced[lm] {
+				if forcedSoft == nil {
+					forcedSoft = make([]bool, nM)
+				}
+				forcedSoft[mIdxs[lm]] = true
+			}
 			st.forcedCount++
 			compHadForced = true
 		}
@@ -507,6 +904,7 @@ func (op *overlapPlan) initOverlapExactMatch(
 	}
 
 	op.forcedOwner = forcedOwner
+	op.forcedSoft = forcedSoft
 	op.hasForced = true
 	op.winHasOpen = winHasOpen
 	if op.consumedBy == nil {
@@ -597,10 +995,20 @@ func solveOverlapForcedOwners(
 	remCap []int,
 	workBudget *int,
 ) (forced []overlapForcedPair, feasible bool, limitHit bool) {
+	forced, _, feasible, limitHit = solveOverlapForcedOwnersWithPossible(openIdxs, fitTests, remCap, workBudget)
+	return forced, feasible, limitHit
+}
+
+func solveOverlapForcedOwnersWithPossible(
+	openIdxs []int,
+	fitTests [][]int,
+	remCap []int,
+	workBudget *int,
+) (forced []overlapForcedPair, possible [][]int, feasible bool, limitHit bool) {
 	kM := len(openIdxs)
 	nT := len(remCap)
 	if kM == 0 {
-		return nil, true, false
+		return nil, nil, true, false
 	}
 
 	src := kM + nT
@@ -623,7 +1031,7 @@ func solveOverlapForcedOwners(
 			}
 		}
 		if deg == 0 {
-			return nil, false, false
+			return nil, nil, false, false
 		}
 	}
 	for t, c := range remCap {
@@ -670,7 +1078,7 @@ func solveOverlapForcedOwners(
 	flow := 0
 	for {
 		if workBudget != nil && *workBudget <= 0 {
-			return nil, false, true
+			return nil, nil, false, true
 		}
 		for i := range level {
 			level[i] = -1
@@ -684,7 +1092,7 @@ func solveOverlapForcedOwners(
 				if workBudget != nil {
 					*workBudget--
 					if *workBudget < 0 {
-						return nil, false, true
+						return nil, nil, false, true
 					}
 				}
 				if e.cap > 0 && level[e.to] < 0 {
@@ -702,7 +1110,7 @@ func solveOverlapForcedOwners(
 		for {
 			pushed := dfs(src, kM-flow)
 			if budgetExhausted {
-				return nil, false, true
+				return nil, nil, false, true
 			}
 			if pushed == 0 {
 				break
@@ -714,7 +1122,7 @@ func solveOverlapForcedOwners(
 		}
 	}
 	if flow != kM {
-		return nil, false, false
+		return nil, nil, false, false
 	}
 
 	// Build residual directed graph on V = kM + nT (excluding src and sink).
@@ -772,7 +1180,7 @@ func solveOverlapForcedOwners(
 				if workBudget != nil {
 					*workBudget--
 					if *workBudget < 0 {
-						return nil, false, true
+						return nil, nil, false, true
 					}
 				}
 				w := resAdj[u][top.ei]
@@ -812,13 +1220,24 @@ func solveOverlapForcedOwners(
 	}
 
 	forced = make([]overlapForcedPair, 0, kM)
+	possible = make([][]int, kM)
 	for i := 0; i < kM; i++ {
 		t := matched[i]
 		if t >= 0 && sccID[i] != sccID[kM+t] {
 			forced = append(forced, overlapForcedPair{localM: openIdxs[i], localT: t})
+			possible[i] = []int{t}
+			continue
 		}
+		lm := openIdxs[i]
+		var poss []int
+		for _, u := range fitTests[lm] {
+			if u == t || (remCap[u] > 0 && sccID[kM+u] == sccID[i]) {
+				poss = append(poss, u)
+			}
+		}
+		possible[i] = poss
 	}
-	return forced, true, false
+	return forced, possible, true, false
 }
 
 func (op *overlapPlan) forcedOwnerOf(mIdx int) int32 {
@@ -826,6 +1245,14 @@ func (op *overlapPlan) forcedOwnerOf(mIdx int) int32 {
 		return -1
 	}
 	return op.forcedOwner[mIdx]
+}
+
+// isForcedSoft reports whether mIdx's forced owner was inferred via Step (2a)
+// recorded-answer evidence (or cascaded from it) rather than proven by Step (1)
+// counts alone. Soft owners order candidates first for their inferred owner but
+// remain available dead last to every other in-window test.
+func (op *overlapPlan) isForcedSoft(mIdx int) bool {
+	return op != nil && mIdx >= 0 && mIdx < len(op.forcedSoft) && op.forcedSoft[mIdx]
 }
 
 func (op *overlapPlan) hasOpenForWin(wIdx int32) bool {

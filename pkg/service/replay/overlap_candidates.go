@@ -140,6 +140,7 @@ type overlapPlan struct {
 	hasGroups                bool
 	hasForced                bool
 	forcedOwner              []int32
+	forcedSoft               []bool
 	winHasOpen               []bool
 	winSelected              []bool
 	compUngrouped            [][]int32
@@ -511,6 +512,10 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 	shapeStats := op.initOverlapShapePlan(fromWindows, mockObjs)
 	op.shapeStats = shapeStats
 	ansResolver := overlapAnswerEvidenceResolver
+	setFactory := overlapAnswerEvidenceSetFactory
+	if r.exact.overlapAnswerEvidenceSetFactory != nil {
+		setFactory = r.exact.overlapAnswerEvidenceSetFactory
+	}
 	if r.exact.overlapAnswerEvidence != nil {
 		ansResolver = r.exact.overlapAnswerEvidence
 	} else {
@@ -522,6 +527,9 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 			ansResolver = factory(testCases, mockObjs)
 		}
 	}
+	if ansResolver != nil {
+		setFactory = nil
+	}
 	tokResolver := overlapTokenChainResolver
 	if r.exact.overlapTokenChain != nil {
 		tokResolver = r.exact.overlapTokenChain
@@ -530,7 +538,7 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 	if r.exact.overlapExactBounds != nil {
 		bounds = *r.exact.overlapExactBounds
 	}
-	exactStats := op.initOverlapExactMatch(testSetID, tcByName, mockObjs, mappingCounts, ansResolver, tokResolver, bounds, r.logger)
+	exactStats := op.initOverlapExactMatchWithSetFactory(testSetID, tcByName, mockObjs, mappingCounts, setFactory, ansResolver, tokResolver, bounds, r.logger)
 	r.exact.overlap = op
 	if r.logger != nil {
 		if op.hasGroups {
