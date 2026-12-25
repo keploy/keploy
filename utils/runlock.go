@@ -3,6 +3,7 @@ package utils
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -22,15 +23,23 @@ var errLockHeld = errors.New("lock held")
 // when the process exits, however it exits, so a crash never leaves a lock behind.
 // The returned func releases the lock and is safe to call more than once.
 //
+// A dir that does not exist yet is not locked, and not created: a record that then
+// fails to start would leave a keploy folder holding nothing but the lock file.
+//
 // The file itself is left in place: removing it on release would let a run that
 // opened the old file and a run that creates a new one both get a lock.
 func AcquireRunLock(dir string) (func(), error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("failed to create keploy folder for the run lock: %w", err)
-	}
 	lockPath := filepath.Join(dir, RunLockFileName)
 
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	root, err := OpenRecordingDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return func() {}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to open the keploy folder for the run lock: %w", err)
+	}
+	f, err := root.OpenFile(RunLockFileName, os.O_CREATE|os.O_RDWR, 0o644)
+	_ = root.Close() // f stays open without it
 	if err != nil {
 		return nil, fmt.Errorf("failed to open the run lock %s: %w", lockPath, err)
 	}

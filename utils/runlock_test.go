@@ -54,11 +54,16 @@ func TestAcquireRunLock_LeftoverFileDoesNotBlock(t *testing.T) {
 	}
 }
 
-func TestAcquireRunLock_CreatesMissingFolder(t *testing.T) {
+// A record that fails before it writes anything must not leave a keploy folder
+// behind: `keploy test` reads one as "there are recordings".
+func TestAcquireRunLock_MissingFolderIsNotCreated(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "keploy")
 	release, err := AcquireRunLock(dir)
 	if err != nil {
 		t.Fatalf("lock in a missing folder: %v", err)
 	}
 	release()
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat %s: got %v, want it not to exist", dir, err)
+	}
 }
