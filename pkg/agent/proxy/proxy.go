@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -6350,10 +6351,470 @@ func buildInboundTestRequestKnownSet(req *models.TestRequest) *dynamicval.KnownS
 		if part.Sent != "" && part.Sent != part.Recorded {
 			ks.AddInbound(part.Sent)
 			ks.AddInboundTokensFromText(part.Sent)
+			if part.Recorded != "" {
+				ks.AddInboundPair(part.Recorded, part.Sent)
+				addAlignedInboundPairs(ks, part.Name, part.Recorded, part.Sent)
+			}
 		}
 	}
 	ks.Freeze()
 	return ks
+}
+
+func addAlignedInboundPairs(ks *dynamicval.KnownSet, partName, rec, sent string) {
+	if ks == nil || rec == "" || sent == "" || rec == sent {
+		return
+	}
+	nameLow := strings.ToLower(strings.TrimSpace(partName))
+	isURL := nameLow == "url" || (strings.HasPrefix(rec, "/") && strings.HasPrefix(sent, "/")) ||
+		(strings.Contains(rec, "://") && strings.Contains(sent, "://"))
+	if isURL {
+		addAlignedInboundURLPairs(ks, rec, sent)
+	}
+	isHeader := strings.HasPrefix(nameLow, "header.")
+	if nameLow == "header.cookie" {
+		addAlignedInboundCookiePairs(ks, rec, sent)
+	} else if isHeader {
+		addAlignedInboundHeaderPairs(ks, rec, sent)
+	}
+	recTrim := strings.TrimSpace(rec)
+	sentTrim := strings.TrimSpace(sent)
+	isJSON := len(recTrim) >= 2 && len(sentTrim) >= 2 &&
+		((recTrim[0] == '{' && sentTrim[0] == '{') || (recTrim[0] == '[' && sentTrim[0] == '['))
+	if isJSON {
+		addAlignedInboundJSONPairs(ks, recTrim, sentTrim)
+	} else if nameLow == "body" && isFormURLEncodedBody(recTrim, sentTrim) {
+		addAlignedInboundQueryPairs(ks, recTrim, sentTrim)
+	} else if !isURL && !isHeader {
+		addAlignedInboundTokenPairs(ks, rec, sent)
+	}
+	addAlignedInboundDelimDiff(ks, rec, sent)
+}
+
+func isFormURLEncodedBody(rec, sent string) bool {
+	if !strings.Contains(rec, "=") || !strings.Contains(sent, "=") {
+		return false
+	}
+	if rec[0] == '<' || sent[0] == '<' {
+		return false
+	}
+	for _, s := range [2]string{rec, sent} {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c <= 0x20 || c >= 0x7f || c == '<' || c == '>' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isInboundBodyTokenByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '_' || c == '-' || c == '.'
+}
+
+func extractInboundBodyTokens(s string) []string {
+	var toks []string
+	i := 0
+	n := len(s)
+	for i < n {
+		for i < n && !isInboundBodyTokenByte(s[i]) {
+			i++
+		}
+		start := i
+		for i < n && isInboundBodyTokenByte(s[i]) {
+			i++
+		}
+		if i > start {
+			tok := strings.Trim(s[start:i], ".")
+			if tok != "" {
+				toks = append(toks, tok)
+				if len(toks) > 2048 {
+					return nil
+				}
+			}
+		}
+	}
+	return toks
+}
+
+// addAlignedInboundTokenPairs pairs differing tokens strictly by position for
+// non-JSON/non-form bodies (gRPC/protobuf, XML, plain text) when both sides
+// extract the exact same number of tokens, never cross-pairing unrelated IDs.
+func addAlignedInboundTokenPairs(ks *dynamicval.KnownSet, rec, sent string) {
+	if len(rec) > 65536 || len(sent) > 65536 {
+		return
+	}
+	rToks := extractInboundBodyTokens(rec)
+	lToks := extractInboundBodyTokens(sent)
+	if len(rToks) < 2 || len(rToks) != len(lToks) {
+		return
+	}
+	for i := range rToks {
+		if rToks[i] != lToks[i] {
+			ks.AddInboundPair(rToks[i], lToks[i])
+			addAlignedInboundDelimDiff(ks, rToks[i], lToks[i])
+		}
+	}
+}
+
+func addAlignedInboundURLPairs(ks *dynamicval.KnownSet, rec, sent string) {
+	ru, err1 := url.Parse(rec)
+	lu, err2 := url.Parse(sent)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	rPath := ru.Path
+	lPath := lu.Path
+	if rPath != "" && lPath != "" && rPath != lPath {
+		rSegs := strings.Split(rPath, "/")
+		lSegs := strings.Split(lPath, "/")
+		if len(rSegs) == len(lSegs) {
+			for i := range rSegs {
+				rs, ls := rSegs[i], lSegs[i]
+				if rs != "" && ls != "" && rs != ls {
+					ks.AddInboundPair(rs, ls)
+					addAlignedInboundDelimDiff(ks, rs, ls)
+				}
+			}
+		}
+	}
+	if ru.RawQuery != "" && lu.RawQuery != "" && ru.RawQuery != lu.RawQuery {
+		addAlignedInboundQueryPairs(ks, ru.RawQuery, lu.RawQuery)
+	}
+}
+
+func addAlignedInboundQueryPairs(ks *dynamicval.KnownSet, recQuery, sentQuery string) {
+	rq, err1 := url.ParseQuery(recQuery)
+	lq, err2 := url.ParseQuery(sentQuery)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	for k, rVals := range rq {
+		lVals, ok := lq[k]
+		if !ok || len(rVals) != len(lVals) {
+			continue
+		}
+		for i := range rVals {
+			if rVals[i] != "" && lVals[i] != "" && rVals[i] != lVals[i] {
+				ks.AddInboundPair(rVals[i], lVals[i])
+				addAlignedInboundDelimDiff(ks, rVals[i], lVals[i])
+			}
+		}
+	}
+}
+
+func addAlignedInboundCookiePairs(ks *dynamicval.KnownSet, rec, sent string) {
+	parseCookies := func(raw string) map[string]string {
+		out := make(map[string]string)
+		for _, item := range strings.Split(raw, ";") {
+			k, v, ok := strings.Cut(item, "=")
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if k != "" {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	rc := parseCookies(rec)
+	lc := parseCookies(sent)
+	for k, rv := range rc {
+		lv, ok := lc[k]
+		if !ok || rv == "" || lv == "" || rv == lv {
+			continue
+		}
+		ks.AddInboundPair(rv, lv)
+		addAlignedInboundDelimDiff(ks, rv, lv)
+		ur := strings.Trim(rv, `"`)
+		ul := strings.Trim(lv, `"`)
+		if ur != rv || ul != lv {
+			ks.AddInboundPair(ur, ul)
+			addAlignedInboundDelimDiff(ks, ur, ul)
+		}
+		if strings.IndexByte(ur, '%') >= 0 || strings.IndexByte(ul, '%') >= 0 {
+			dr, err1 := url.QueryUnescape(ur)
+			dl, err2 := url.QueryUnescape(ul)
+			if err1 == nil && err2 == nil && dr != dl {
+				ks.AddInboundPair(dr, dl)
+				addAlignedInboundDelimDiff(ks, dr, dl)
+			}
+		}
+	}
+}
+
+func addAlignedInboundHeaderPairs(ks *dynamicval.KnownSet, rec, sent string) {
+	rFields := strings.Fields(rec)
+	lFields := strings.Fields(sent)
+	if len(rFields) >= 2 && len(rFields) == len(lFields) && strings.EqualFold(rFields[0], lFields[0]) {
+		for i := 1; i < len(rFields); i++ {
+			if rFields[i] != lFields[i] {
+				ks.AddInboundPair(rFields[i], lFields[i])
+				addAlignedInboundDelimDiff(ks, rFields[i], lFields[i])
+			}
+		}
+	}
+	if strings.Contains(rec, "=") && strings.Contains(sent, "=") {
+		parseKV := func(raw string) map[string]string {
+			out := make(map[string]string)
+			for _, item := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ';' }) {
+				k, v, ok := strings.Cut(item, "=")
+				if !ok {
+					continue
+				}
+				k = strings.TrimSpace(k)
+				v = strings.Trim(strings.TrimSpace(v), `"`)
+				if k != "" {
+					out[k] = v
+				}
+			}
+			return out
+		}
+		rk := parseKV(rec)
+		lk := parseKV(sent)
+		for k, rv := range rk {
+			if lv, ok := lk[k]; ok && rv != "" && lv != "" && rv != lv {
+				ks.AddInboundPair(rv, lv)
+				addAlignedInboundDelimDiff(ks, rv, lv)
+			}
+		}
+	}
+}
+
+func addAlignedInboundJSONPairs(ks *dynamicval.KnownSet, rec, sent string) {
+	var recAny, sentAny any
+	rDec := json.NewDecoder(strings.NewReader(rec))
+	rDec.UseNumber()
+	if err := rDec.Decode(&recAny); err != nil {
+		return
+	}
+	lDec := json.NewDecoder(strings.NewReader(sent))
+	lDec.UseNumber()
+	if err := lDec.Decode(&sentAny); err != nil {
+		return
+	}
+	walkAlignedInboundJSON(ks, recAny, sentAny, 0)
+}
+
+func walkAlignedInboundJSON(ks *dynamicval.KnownSet, rec, sent any, depth int) {
+	if depth > 16 || rec == nil || sent == nil {
+		return
+	}
+	switch r := rec.(type) {
+	case map[string]any:
+		l, ok := sent.(map[string]any)
+		if !ok {
+			return
+		}
+		for k, rv := range r {
+			if lv, exists := l[k]; exists {
+				walkAlignedInboundJSON(ks, rv, lv, depth+1)
+			}
+		}
+	case []any:
+		l, ok := sent.([]any)
+		if !ok || len(r) != len(l) {
+			return
+		}
+		for i := range r {
+			walkAlignedInboundJSON(ks, r[i], l[i], depth+1)
+		}
+	case string:
+		l, ok := sent.(string)
+		if ok && r != "" && l != "" && r != l {
+			ks.AddInboundPair(r, l)
+			addAlignedInboundDelimDiff(ks, r, l)
+		}
+	case json.Number:
+		l, ok := sent.(json.Number)
+		if ok && r.String() != "" && l.String() != "" && r.String() != l.String() {
+			ks.AddInboundPair(r.String(), l.String())
+		}
+	}
+}
+
+func isInboundPartDelim(c byte) bool {
+	switch c {
+	case '/', ':', '_', '-', '.', '=', ' ', '\t', '?', '&', ';', ',', '"', '\'', '{', '}', '[', ']', '(', ')', '|', '#', '@':
+		return true
+	}
+	return false
+}
+
+func isDashedUUID36(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// addAlignedInboundDelimDiff extracts delimiter-aligned differing inner token
+// pairs when rec and sent share a common prefix/suffix (e.g. "order_<id1>.json"
+// vs "order_<id2>.json", "order-<uuid1>" vs "order-<uuid2>", or "<uuid1>-v1" vs
+// "<uuid2>-v1"), recording both immediate hyphen boundaries and backed-off UUID
+// or stronger-delimiter spans when valid.
+func addAlignedInboundDelimDiff(ks *dynamicval.KnownSet, rec, sent string) {
+	if rec == "" || sent == "" || rec == sent {
+		return
+	}
+	minLen := len(rec)
+	if len(sent) < minLen {
+		minLen = len(sent)
+	}
+	pLen := 0
+	for pLen < minLen && rec[pLen] == sent[pLen] {
+		pLen++
+	}
+	sLen := 0
+	for sLen < minLen-pLen && rec[len(rec)-1-sLen] == sent[len(sent)-1-sLen] {
+		sLen++
+	}
+
+	var pCands [8]int
+	pN := 0
+	addP := func(pos int) {
+		for i := 0; i < pN; i++ {
+			if pCands[i] == pos {
+				return
+			}
+		}
+		if pN < len(pCands) {
+			pCands[pN] = pos
+			pN++
+		}
+	}
+	immPref := 0
+	backPref := 0
+	for i := pLen - 1; i >= 0; i-- {
+		if isInboundPartDelim(rec[i]) {
+			immPref = i + 1
+			backPref = immPref
+			addP(immPref)
+			if rec[i] == '-' {
+				backPref = 0
+				for j := i - 1; j >= 0; j-- {
+					if isInboundPartDelim(rec[j]) {
+						if rec[j] == '-' {
+							addP(j + 1)
+						} else {
+							backPref = j + 1
+							addP(backPref)
+							break
+						}
+					}
+				}
+			}
+			break
+		}
+	}
+	addP(0)
+
+	var sCands [8]int
+	sN := 0
+	addS := func(sl int) {
+		for i := 0; i < sN; i++ {
+			if sCands[i] == sl {
+				return
+			}
+		}
+		if sN < len(sCands) {
+			sCands[sN] = sl
+			sN++
+		}
+	}
+	immSuf := 0
+	backSuf := 0
+	for i := len(rec) - sLen; i < len(rec); i++ {
+		if isInboundPartDelim(rec[i]) {
+			immSuf = len(rec) - i
+			backSuf = immSuf
+			addS(immSuf)
+			if rec[i] == '-' {
+				backSuf = 0
+				for j := i + 1; j < len(rec); j++ {
+					if isInboundPartDelim(rec[j]) {
+						if rec[j] == '-' {
+							addS(len(rec) - j)
+						} else {
+							backSuf = len(rec) - j
+							addS(backSuf)
+							break
+						}
+					}
+				}
+			}
+			break
+		}
+	}
+	addS(0)
+
+	type span struct{ p, s int }
+	var uuidSpans []span
+	for pi := 0; pi < pN; pi++ {
+		p := pCands[pi]
+		for si := 0; si < sN; si++ {
+			s := sCands[si]
+			if p == 0 && s == 0 {
+				continue
+			}
+			if p+s >= len(rec) || p+s >= len(sent) {
+				continue
+			}
+			rm := rec[p : len(rec)-s]
+			lm := sent[p : len(sent)-s]
+			if rm != lm && isDashedUUID36(rm) && isDashedUUID36(lm) {
+				ks.AddInboundPair(rm, lm)
+				uuidSpans = append(uuidSpans, span{p: p, s: s})
+			}
+		}
+	}
+	enclosedByUUID := func(p, s int) bool {
+		for _, u := range uuidSpans {
+			if p >= u.p && s >= u.s && (p > u.p || s > u.s) {
+				return true
+			}
+		}
+		return false
+	}
+	emitSpan := func(p, s int, hyphenInner bool) {
+		if (p == 0 && s == 0) || p+s >= len(rec) || p+s >= len(sent) {
+			return
+		}
+		if enclosedByUUID(p, s) {
+			return
+		}
+		rm := rec[p : len(rec)-s]
+		lm := sent[p : len(sent)-s]
+		if rm == "" || lm == "" || rm == lm {
+			return
+		}
+		// Never emit short hyphen-split fragments (e.g. "24" -> "25" from a
+		// moved date "2026-12-24" -> "2026-12-25"); full 36-char dashed UUIDs
+		// are already emitted above, and the enclosing span is emitted via
+		// backPref/backSuf.
+		if hyphenInner && (len(rm) < 8 || len(lm) < 8) {
+			return
+		}
+		ks.AddInboundPair(rm, lm)
+	}
+	hyphenInner := backPref != immPref || backSuf != immSuf
+	emitSpan(immPref, immSuf, hyphenInner)
+	if hyphenInner {
+		emitSpan(backPref, backSuf, false)
+	}
 }
 
 // SetInboundTestRequest implements agent.InboundTestRequestSetter: builds a
