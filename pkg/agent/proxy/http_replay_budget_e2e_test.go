@@ -89,7 +89,7 @@ func mediumEntropyJSONPayload(tag string, totalBytes int) string {
 	var buf strings.Builder
 	buf.Grow(totalBytes + 128)
 	fmt.Fprintf(&buf, `{"tag":%q,"rows":[`, tag)
-	var x uint64 = 0x9e3779b97f4a7c15 ^ uint64(len(tag))
+	x := uint64(0x9e3779b97f4a7c15) ^ uint64(len(tag))
 	for i := 0; i < len(tag); i++ {
 		x = x*31 + uint64(tag[i])
 	}
