@@ -79,6 +79,7 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 		var carry [][]byte
 		var carryTimes []time.Time
 		connEOF := false
+		var amqpConfirmed map[uint16]bool
 		for {
 			start := nowFn()
 			var chunkTimes []time.Time
@@ -304,15 +305,19 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 					}
 				}
 			}
+			// Update per-connection AMQP confirm.select / channel.close state
+			// AFTER the decision-point cut so a pipelined channel.close in the
+			// carried tail (or at the end of this read) never clears
+			// confirmation for a publish sent before it.
+			mode.amqpConfirmed, amqpConfirmed = advanceAMQP091ConfirmedChannels(genericRequests, amqpConfirmed)
 			// An exchange one of the open test's own recordings is, byte for
 			// byte (extraCall's reading), answered or not, is read with the
 			// set's background hidden once the background is about to answer
-			// it: no pool or worker recording answers an exchange one more
-			// than the test recorded, which then misses as such, its
-			// background copy left unspent, even when two of them are made at
-			// once. An exchange the test's own recordings answer never asks.
+			// it for writes/unknown commands; recognized reads (including
+			// binary reads) allow equal start-up copies.
 			held := db
-			db = integrations.OwnRepeatRead(db, call, func() bool {
+			isWriteCall := !isGenericReadRequest(genericRequests)
+			db = integrations.OwnRepeatCall(db, call, isWriteCall, func() bool {
 				if findExactMatch(ownExchanges.Of(held, sentKey(genericRequests)), genericRequests, true) != -1 {
 					return true
 				}

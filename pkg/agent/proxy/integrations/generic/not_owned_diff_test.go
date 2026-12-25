@@ -29,7 +29,7 @@ func (s elsewhereView) HoldToRound(integrations.CallRound) (integrations.MockMem
 // the open view, another recording, so the miss would name one recording and
 // describe another. Before, the diff named the test's own mock-auth-1.
 func TestAMissMadeElsewhereShowsNoDiffOfAnotherExchange(t *testing.T) {
-	own, other := exchange("mock-auth-1", "AUTH step1"), exchange("mock-auth-x", "AUTH step2")
+	own, other := exchange("mock-auth-1", "AUTH alpha"), exchange("mock-auth-x", "AUTH beta")
 	for _, m := range []*models.Mock{own, other} {
 		m.Spec.Metadata = map[string]string{"type": "config", models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
 	}
@@ -37,11 +37,11 @@ func TestAMissMadeElsewhereShowsNoDiffOfAnotherExchange(t *testing.T) {
 		exactStore: exactStore{exact: true, own: map[string]bool{"mock-auth-1": true}, staged: []*models.Mock{own, other}},
 		view:       []*models.Mock{own},
 	}
-	r := missReport(t, store, "AUTH step3")
+	r := missReport(t, store, "AUTH gamma")
 	if r.ClosestMock != "mock-auth-1" || !strings.Contains(r.Diff, "mock-auth-1") || r.NotOwned {
 		t.Fatalf("precondition: the miss of an exchange no recording is names %q (not owned %v) with diff %q; want the view's mock-auth-1 and a diff of it", r.ClosestMock, r.NotOwned, r.Diff)
 	}
-	r = missReport(t, store, "AUTH step2")
+	r = missReport(t, store, "AUTH beta")
 	if r.ClosestMock != "mock-auth-x" || !r.NotOwned || r.Diff != "" {
 		t.Errorf("the miss made elsewhere names %q (not owned %v) with diff %q; want mock-auth-x and no diff", r.ClosestMock, r.NotOwned, r.Diff)
 	}

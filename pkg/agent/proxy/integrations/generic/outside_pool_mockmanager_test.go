@@ -805,9 +805,9 @@ func TestGenericOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testi
 	runOrder(t, "svc2_then_svc1_and_repeats", []string{"svc2", "svc1", "svc2", "svc1", "svc1"})
 	runOrder(t, "runner_first_then_svc1_then_svc2", []string{"runner", "svc1", "svc2", "runner", "svc1", "svc2"})
 
-	// Point 40: scoped mock replay (no snapshot index cached, !canCache) with
+	// Scoped mock replay (no snapshot index cached, !canCache) with
 	// 3 recordings split cross-tree (p1 t=1s and p2 t=2s in unfiltered, p3 t=3s
-	// in startup) called 5 times MUST give 1, 2, 3, 3, 3 — never 3, 1, 2, 2, 2.
+	// in startup) called 5 times MUST give 1, 2, 3, 3, 3 (never 3, 1, 2, 2, 2).
 	t.Run("scoped_mock_replay_cross_tree_5_reads_1_2_3_3_3", func(t *testing.T) {
 		orig := starts.Default
 		fp := &fakeGenProc{byPID: map[uint32]fakeGenProcEntry{
@@ -849,7 +849,7 @@ func TestGenericOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testi
 		}
 	})
 
-	// Point 40 (ElsewhereGeneration / non-kept revision on heldScope):
+	// ElsewhereGeneration (non-kept revision on heldScope):
 	// When a held call crosses into ElsewhereGeneration after T1 opens, it keeps
 	// nothing on MockManager.Keep and still follows exact store usage order:
 	// unused cross-tree serves ans-1, after 1 used serves ans-2, and after all
@@ -994,35 +994,60 @@ func TestGenericOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testi
 		}
 
 		// A. Literal in pool beats masked in open test's own (0 Info notices).
-		mmLit := proxy.NewMockManager(nil, nil, logger)
+		coreA, obsA := observer.New(zapcore.InfoLevel)
+		logA := zap.New(coreA)
+		mmLit := proxy.NewMockManager(nil, nil, logA)
 		ownMasked := mkTok("mm-own-masked", recTokA, "OWN-MASKED", true, t0)
 		poolLit := mkTok("mm-pool-lit", liveTok, "POOL-LITERAL", false, t0.Add(time.Second))
 		poolLit.TestModeInfo.Lifetime = models.LifetimeSession
 		poolLit.Spec.Metadata["type"] = "config"
 		mmLit.SetMocksWithWindow([]*models.Mock{ownMasked}, []*models.Mock{poolLit}, models.BaseTime, t0.Add(time.Hour))
 		mmLit.ServeExactTest("T-lit", []*models.Mock{ownMasked})
-		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmLit)
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logA, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmLit)
 		mmLit.Close()
 		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "POOL-LITERAL" {
 			t.Fatalf("real MockManager literal vs masked: ok=%v resp=%v err=%v, want POOL-LITERAL", ok, resp, err)
 		}
+		if obsA.Len() != 0 {
+			t.Fatalf("literal win must emit 0 Info notices, got %d: %v", obsA.Len(), obsA.All())
+		}
 
-		// B. Two masked writes -> served in recorded order (M1, M2), 3rd misses;
-		// Set 2 restage resets notice budget cleanly.
-		mmSet := proxy.NewMockManager(nil, nil, logger)
+		// B. Two masked writes -> served in recorded order (M1, M2), 3rd misses,
+		// with 1 Info notice in Set 1; Set 2 restage resets notice budget to 1 Info notice again.
+		coreB, obsB := observer.New(zapcore.InfoLevel)
+		logB := zap.New(coreB)
+		mmSet := proxy.NewMockManager(nil, nil, logB)
 		defer mmSet.Close()
 		m1 := mkTok("mm-m1", recTokA, "M1", true, t0)
 		m2 := mkTok("mm-m2", recTokB, "M2", true, t0.Add(time.Second))
 		mmSet.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, models.BaseTime, t0.Add(time.Hour))
 		mmSet.ServeExactTest("T-set1", []*models.Mock{m1, m2})
 		for i, want := range []string{"M1", "M2"} {
-			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmSet)
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logB, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmSet)
 			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
 				t.Fatalf("Set 1 masked call %d: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, want)
 			}
 		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmSet); err != nil || ok {
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logB, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmSet); err != nil || ok {
 			t.Fatalf("Set 1 masked 3rd call (exhausted): ok=%v err=%v, want miss", ok, err)
+		}
+		if obsB.Len() != 1 {
+			t.Fatalf("Set 1 masked pair must emit exactly 1 Info notice, got %d: %v", obsB.Len(), obsB.All())
+		}
+
+		// Set 2 restage resets per-set notice budget -> 1 new Info notice (total 2).
+		m3 := mkTok("mm-m3", recTokA, "M3", true, t0.Add(2*time.Second))
+		m4 := mkTok("mm-m4", recTokB, "M4", true, t0.Add(3*time.Second))
+		mmSet.SetMocksWithWindow([]*models.Mock{m3, m4}, nil, models.BaseTime, t0.Add(2*time.Hour))
+		mmSet.ServeExactTest("T-set2", []*models.Mock{m3, m4})
+		for i, want := range []string{"M3", "M4"} {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logB, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmSet)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+				t.Fatalf("Set 2 masked call %d: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, want)
+			}
+		}
+		if obsB.Len() != 2 {
+			t.Fatalf("Set 2 restage must emit 1 new Info notice (total 2), got %d: %v", obsB.Len(), obsB.All())
 		}
 	})
 }

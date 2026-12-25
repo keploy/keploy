@@ -293,7 +293,7 @@ func TestEveryGenericServeStatesTheViewItGave(t *testing.T) {
 		{"a binary request like the recording", false, []string{bin + "1\r\n"}, false, []string{bin + "4242\r\n"}, false, fresh, false, ""},
 		{"a request other than its obfuscated recorded piece", false, []string{lookup + "1\r\n"}, true, []string{lookup + "4242\r\n"}, false, fresh, false, ""},
 		{"a later binary exchange like the recording", true, []string{bin + "1\r\n"}, false, []string{bin + "4242\r\n"}, true, "", false, ""},
-		{"a later exchange other than its obfuscated recorded piece", true, []string{lookup + "1\r\n"}, true, []string{lookup + "4242\r\n"}, true, "", false, ""},
+		{"a later exchange other than its obfuscated recorded piece", true, []string{lookup + "1\r\n"}, true, []string{lookup + "4242\r\n"}, false, fresh, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			served := exchange("mocks-lookup", at, tc.perTest, "+balance=17 currency=EUR\r\n", tc.rec...)

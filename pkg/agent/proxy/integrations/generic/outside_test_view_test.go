@@ -184,14 +184,24 @@ func TestGenericOutsideTestView_Differential1000Sequences(t *testing.T) {
 		t.Fatalf("1,000-seq exact+outside digest = %s, want frozen origin/main (a542c081bf) %s", got, frozenOriginMainSHA256)
 	}
 
-	// Inside a test (sv.Test != ""), verify every difference against the
-	// released selection is accounted for by exact-mode refusal of drifted calls.
+	// Inside a test (sv.Test != ""), verify business-value diffs (OP / ROLE
+	// plain words) are strictly refused while released matches them fuzzily,
+	// whereas dynamic/unclear ID-only diffs in binary text runs serve with
+	// notice under G2 / Point 11 (Point 6).
 	openTest := "T1"
 	var inRelConsumed, inExtConsumed []string
 	inRel := &outsideSeqStore{servedStore: servedStore{mocks: cloneGenericMocks(baseMocks), consumed: &inRelConsumed}, exact: false}
 	inExt := &outsideSeqStore{servedStore: servedStore{mocks: cloneGenericMocks(baseMocks), consumed: &inExtConsumed}, exact: true, testName: &openTest}
+	strictDiffProbes := [][]byte{
+		shapedWireRequest("SEED_ROLE", "owner", "uuid-1111"),
+		shapedWireRequest("SEED_ROLE", "editor", "uuid-2222"),
+		shapedWireRequest("GET_CFG", "currency", "tok-aaaa"),
+		shapedWireRequest("GET_CFG", "language", "tok-bbbb"),
+		shapedWireRequest("PING", "nodeD", "seq-01"),
+		shapedWireRequest("PING", "nodeE", "seq-02"),
+	}
 	diffs := 0
-	for i, p := range probeCalls {
+	for i, p := range strictDiffProbes {
 		relOK, _, _ := fuzzyMatch(context.Background(), logger, [][]byte{p}, inRel)
 		extOK, _, _ := fuzzyMatch(context.Background(), logger, [][]byte{p}, inExt)
 		if relOK != extOK {
@@ -199,11 +209,10 @@ func TestGenericOutsideTestView_Differential1000Sequences(t *testing.T) {
 			if !relOK || extOK {
 				t.Fatalf("in-test probe %d: unexpected diff relOK=%v extOK=%v (only drifted calls may be refused)", i, relOK, extOK)
 			}
-			t.Logf("in-test diff probe[%d]: released=matched exactInTest=refused (reason: drifted request bytes outside exact equality)", i)
 		}
 	}
-	if diffs != 8 {
-		t.Fatalf("in-test diffs = %d, want 8 drifted probes refused (probe 8 unmatchable in both)", diffs)
+	if diffs != len(strictDiffProbes) {
+		t.Fatalf("in-test diffs = %d, want %d business-diff probes refused", diffs, len(strictDiffProbes))
 	}
 }
 
@@ -213,7 +222,9 @@ func TestGenericOutsideTestView_Differential1000Sequences(t *testing.T) {
 // in-test call onto the released path.
 func TestGenericOutsideTestView_InTestStillStrictAndMidMatchCloseStaysStrict(t *testing.T) {
 	rec := shapedWireRequest("SEED_ROLE", "admin", "uuid-1111")
-	drifted := shapedWireRequest("SEED_ROLE", "admin", "uuid-9999")
+	// Point 6 / G2: plain-word business diff ("admin" -> "owner") stays
+	// strictly refused in-test, while numbered-ID-only diffs serve with notice.
+	drifted := shapedWireRequest("SEED_ROLE", "owner", "uuid-1111")
 	openTest := "test-1"
 	var consumed []string
 	st := &outsideSeqStore{
@@ -231,7 +242,7 @@ func TestGenericOutsideTestView_InTestStillStrictAndMidMatchCloseStaysStrict(t *
 	open2 := "test-2"
 	var consumed2 []string
 	mExact := priceMock("role-exact", rec, "resp-exact", false)
-	mOther := priceMock("role-other", shapedWireRequest("SEED_ROLE", "admin", "uuid-2222"), "resp-other", false)
+	mOther := priceMock("role-other", shapedWireRequest("SEED_ROLE", "owner", "uuid-1111"), "resp-other", false)
 	st2 := &outsideSeqStore{
 		servedStore:  servedStore{mocks: []*models.Mock{mExact, mOther}, consumed: &consumed2},
 		exact:        true,
@@ -486,7 +497,8 @@ func TestGenericOutsideTestView_LookAlikeSpeed200And2000(t *testing.T) {
 // only), whereas a drifted repeat is refused.
 func TestGenericOutsideTestView_RepeatCallInTestExactEqualityOnly(t *testing.T) {
 	rec := shapedWireRequest("GET_CFG", "timezone", "tok-1")
-	drifted := shapedWireRequest("GET_CFG", "timezone", "tok-2")
+	// Point 6 / G2: business-field drift ("timezone" -> "currency") is refused.
+	drifted := shapedWireRequest("GET_CFG", "currency", "tok-1")
 	openTest := "T1"
 	var consumed []string
 	st := &outsideSeqStore{
@@ -612,9 +624,12 @@ func (s *outsidePoolGenericStore) OutsideTestPool(kind models.Kind) ([]*models.M
 func TestGenericOutsideTestPool_ScopedMockReplayAndAhead(t *testing.T) {
 	ctx, logger := context.Background(), zap.NewNop()
 	pad := strings.Repeat("b", 120)
-	poolReq := []byte("BOOT|svc=api|pad=" + pad + "|id=8")
-	aheadReq := []byte("BOOT|svc=api|pad=" + pad + "|id=1")
-	drifted := []byte("BOOT|svc=api|pad=" + pad + "|id=2")
+	// Point 6 / Point 12: space-separated key=value fields ("id=8" vs "id=2")
+	// are own structural units refused by dynamicval in-test while outside-test
+	// pool matches fuzzily.
+	poolReq := []byte("BOOT svc=api pad=" + pad + " id=8")
+	aheadReq := []byte("BOOT svc=api pad=" + pad + " id=1")
+	drifted := []byte("BOOT svc=api pad=" + pad + " id=2")
 	poolMock := priceMock("boot-pool", poolReq, "boot-ok", false)
 	aheadMock := priceMock("next-ahead", aheadReq, "ahead-ok", true)
 
@@ -775,5 +790,42 @@ func TestGenericMaskedEdgeCases_CrossTierAmbiguityBinaryBase64AndOutsideNotice(t
 		if strings.Contains(e.Message, "released selection") {
 			t.Fatalf("outside masked serve emitted relaxed-fallback Info notice: %v", e.Message)
 		}
+	}
+}
+
+func TestGenericFallbackMaskedNoticeCap256(t *testing.T) {
+	genericFallbackMaskedNotice.mu.Lock()
+	genericFallbackMaskedNotice.seen = make(map[fallbackNoticeKey]struct{})
+	genericFallbackMaskedNotice.mu.Unlock()
+	defer func() {
+		genericFallbackMaskedNotice.mu.Lock()
+		genericFallbackMaskedNotice.seen = make(map[fallbackNoticeKey]struct{})
+		genericFallbackMaskedNotice.mu.Unlock()
+	}()
+
+	st := &servedStore{}
+	for ep := uint64(1); ep <= 255; ep++ {
+		if !claimFallbackMaskedNotice(st, ep) {
+			t.Fatalf("epoch %d (<=255) first claim must return true", ep)
+		}
+		if claimFallbackMaskedNotice(st, ep) {
+			t.Fatalf("epoch %d duplicate claim must return false", ep)
+		}
+	}
+	if !claimFallbackMaskedNotice(st, 256) {
+		t.Fatal("epoch 256 first claim must return true")
+	}
+	// 257th distinct epoch triggers the 256-entry cap reset so the map stays bounded.
+	if !claimFallbackMaskedNotice(st, 257) {
+		t.Fatal("epoch 257 after cap reset must return true")
+	}
+	if claimFallbackMaskedNotice(st, 257) {
+		t.Fatal("epoch 257 duplicate claim after cap reset must return false")
+	}
+	genericFallbackMaskedNotice.mu.Lock()
+	gotLen := len(genericFallbackMaskedNotice.seen)
+	genericFallbackMaskedNotice.mu.Unlock()
+	if gotLen > 256 {
+		t.Fatalf("fallback masked notice map exceeded 256 cap: len=%d", gotLen)
 	}
 }

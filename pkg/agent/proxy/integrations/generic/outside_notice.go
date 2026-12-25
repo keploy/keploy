@@ -26,6 +26,7 @@ type genericCallMode struct {
 	exact          bool
 	outsideSnap    *genericOutsideSnapshot
 	outsideCache   *genericOutsideCache
+	amqpConfirmed  map[uint16]bool
 }
 
 type genericOutsideCacheSlot struct{}
@@ -404,6 +405,16 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 			delete(cache.inFlight, rev)
 			if postHasRev && postRev != 0 && postRev == rev && integrations.KeptGeneration(postRev) {
 				if !cache.hasRev || cache.rev != rev || epoch != cache.stagingEpoch {
+					if epoch == cache.stagingEpoch && len(cache.used) > 0 {
+						for name := range cache.used {
+							if integrations.IsOutsidePoolUsed(db, name) {
+								if storeUsed == nil {
+									storeUsed = make(map[string]struct{})
+								}
+								storeUsed[name] = struct{}{}
+							}
+						}
+					}
 					cache.used = storeUsed
 					cache.deleted = nil
 					cache.promoted = nil
@@ -548,7 +559,8 @@ func pickOutsideGenericExact(bucket []*models.Mock, req *sentRequest, refused ma
 			}
 		}
 		if len(m.Noise) > 0 {
-			if !req.isRecorded(m.Spec.GenericRequests, util.NewNoiseChecker(m.Noise), false) {
+			nc := util.NewNoiseChecker(m.Noise)
+			if !req.isRecorded(m.Spec.GenericRequests, nc, false) && !req.isRecordedMasked(m.Spec.GenericRequests, nc) {
 				continue
 			}
 		} else if !req.isRecorded(m.Spec.GenericRequests, nil, true) {
