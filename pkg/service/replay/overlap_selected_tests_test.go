@@ -213,7 +213,9 @@ func TestSelectedOverlap_OneOfPair_Orders(t *testing.T) {
 		}
 
 		// Verify planner level: post-orders-2 must NOT be offered mock-0.
-		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		selCfg := &config.Config{}
+		selCfg.Test.SelectedTests = map[string][]string{"test-set-0": {"post-orders-2"}}
+		r := &Replayer{logger: zap.NewNop(), config: selCfg, instrumentation: servesConcurrent(true)}
 		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
 		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
 		r.exact = p
@@ -406,7 +408,9 @@ func TestSelectedOverlap_OneOfTen(t *testing.T) {
 			app := newOrdersTestApp(t, host, func() *realExactHTTPInstr { return instr }, liveSec)
 			cases, mocks, mockAt := buildTenChain(app.addr)
 
-			r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+			selCfg := &config.Config{}
+			selCfg.Test.SelectedTests = map[string][]string{"test-set-0": {pick.testID}}
+			r := &Replayer{logger: zap.NewNop(), config: selCfg, instrumentation: servesConcurrent(true)}
 			wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
 			p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
 			r.exact = p
@@ -553,7 +557,9 @@ func TestSelectedOverlap_SecondReplayOfSameSelection(t *testing.T) {
 		t.Setenv(provenswitch.Env, "0")
 		cases, mocks := makeOrdersPairData("127.0.0.1:8080", host, 1)
 
-		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		selCfg := &config.Config{}
+		selCfg.Test.SelectedTests = map[string][]string{"test-set-0": {"post-orders-2"}}
+		r := &Replayer{logger: zap.NewNop(), config: selCfg, instrumentation: servesConcurrent(true)}
 		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
 		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
 		r.exact = p
@@ -1683,7 +1689,9 @@ func TestSelectedOverlap_MultiProtocol_EndToEnd(t *testing.T) {
 				proto.nativeMk(proto.name+"-n3", ts1, ms(110)),
 				proto.nativeMk(proto.name+"-n2", ts2, ms(203)),
 			}
-			r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+			cfg := &config.Config{}
+			cfg.Test.SelectedTests = map[string][]string{"test-set-0": {tc2.Name}}
+			r := &Replayer{logger: zap.NewNop(), config: cfg, instrumentation: servesConcurrent(true)}
 			wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, nativeMocks, nil)
 			p := newExactPlanWithExcluded(wm, worker, nil, nativeMocks, nil)
 			r.exact = p
@@ -1728,64 +1736,80 @@ func TestSelectedOverlap_MultiProtocol_EndToEnd(t *testing.T) {
 func TestSelectedOverlap_SpanningUnfinishedWithLateFinished_BorrowExact(t *testing.T) {
 	const nShort = 5000
 	base := time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)
-	cases := make([]*models.TestCase, 0, nShort+1)
-	mocks := make([]*models.Mock, 0, nShort+1)
 
-	tcSpan := tmplCase(0, "127.0.0.1:8080", http.MethodPost, "/span", nil, "", recorded(200, nil, "ok", nil))
-	tcSpan.Name = "test-span"
-	tcSpan.HTTPReq.Timestamp = base
-	tcSpan.HTTPResp.Timestamp = base.Add(10_000 * time.Millisecond)
-	cases = append(cases, tcSpan)
-	mSpan := recordedHTTPPostMock("mock-span", "audit.local", "/track", `{"event":"click"}`, `{"ok":true}`, base.Add(1*time.Millisecond))
-	mocks = append(mocks, mSpan)
+	run := func(t *testing.T, spanSelected bool, spanMockOffset time.Duration) {
+		t.Helper()
+		cases := make([]*models.TestCase, 0, nShort+1)
+		mocks := make([]*models.Mock, 0, nShort+1)
 
-	for i := 0; i < nShort; i++ {
-		start := base.Add(time.Duration(i*2) * time.Millisecond)
-		end := start.Add(10 * time.Millisecond)
-		tc := tmplCase(i+1, "127.0.0.1:8080", http.MethodPost, "/req", nil, "", recorded(200, nil, "ok", nil))
-		tc.Name = fmt.Sprintf("test-%d", i+1)
-		tc.HTTPReq.Timestamp = start
-		tc.HTTPResp.Timestamp = end
-		cases = append(cases, tc)
+		tcSpan := tmplCase(0, "127.0.0.1:8080", http.MethodPost, "/span", nil, "", recorded(200, nil, "ok", nil))
+		tcSpan.Name = "test-span"
+		tcSpan.HTTPReq.Timestamp = base
+		tcSpan.HTTPResp.Timestamp = base.Add(10_000 * time.Millisecond)
+		cases = append(cases, tcSpan)
+		mSpan := recordedHTTPPostMock("mock-span", "audit.local", "/track", `{"event":"click"}`, `{"ok":true}`, base.Add(spanMockOffset))
+		mocks = append(mocks, mSpan)
 
-		mk := recordedHTTPPostMock(fmt.Sprintf("mock-%d", i+1), "audit.local", "/track", `{"event":"click"}`, `{"ok":true}`, start.Add(5*time.Millisecond))
-		mocks = append(mocks, mk)
+		for i := 0; i < nShort; i++ {
+			start := base.Add(time.Duration(i*2) * time.Millisecond)
+			end := start.Add(10 * time.Millisecond)
+			tc := tmplCase(i+1, "127.0.0.1:8080", http.MethodPost, "/req", nil, "", recorded(200, nil, "ok", nil))
+			tc.Name = fmt.Sprintf("test-%d", i+1)
+			tc.HTTPReq.Timestamp = start
+			tc.HTTPResp.Timestamp = end
+			cases = append(cases, tc)
+
+			mk := recordedHTTPPostMock(fmt.Sprintf("mock-%d", i+1), "audit.local", "/track", `{"event":"click"}`, `{"ok":true}`, start.Add(5*time.Millisecond))
+			mocks = append(mocks, mk)
+		}
+
+		cfg := &config.Config{}
+		if !spanSelected {
+			cfg.Test.SelectedTests = map[string][]string{"span-late-fin": {"test-1000", "test-1001", "test-5000"}}
+		}
+
+		r := &Replayer{logger: zap.NewNop(), config: cfg, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("span-late-fin", cases, "no-mappings", nil, mocks)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks)
+		r.exact = p
+		r.planOverlapCandidates("span-late-fin", cases, nil, true, mocks)
+
+		// test-5000 (last window [9998ms, 10008ms]) finishes without consuming
+		// mock-5000, while test-span [0, 10000ms] stays unfinished.
+		// test-1000 steals mock-1001 from test-1001's window [2000ms, 2010ms],
+		// opening fallback for test-1001.
+		p.noteOverlapBegin("test-5000")
+		p.noteOverlapDone("test-5000", nil)
+		p.noteOverlapBegin("test-1000")
+		p.noteOverlapDone("test-1000", []models.MockState{{Name: "mock-1001"}})
+
+		p.noteOverlapBegin("test-1001")
+		cands := p.overlapCandidatesFor("test-1001")
+		if !slices.Contains(cands, "mock-5000") {
+			t.Fatalf("expected test-1001 to borrow finished test-5000 leftover mock-5000, got len=%d tail=%v", len(cands), cands)
+		}
+		if slices.Contains(cands, "mock-span") {
+			t.Fatalf("test-1001 must NOT borrow unfinished test-span recording mock-span: len=%d", len(cands))
+		}
+		if slices.Contains(cands, "mock-2500") {
+			t.Fatalf("test-1001 must NOT borrow unfinished test-2500 recording mock-2500: len=%d", len(cands))
+		}
+
+		// Retrying test-5000 clears its finished state in the segment tree so
+		// test-1001 can no longer borrow mock-5000.
+		p.noteOverlapBegin("test-5000")
+		candsAfterRetry := p.overlapCandidatesFor("test-1001")
+		if slices.Contains(candsAfterRetry, "mock-5000") {
+			t.Fatalf("after retrying test-5000, test-1001 must NOT borrow mock-5000: len=%d", len(candsAfterRetry))
+		}
 	}
 
-	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
-	wm, worker, _ := r.windowOwnershipOf("span-late-fin", cases, "no-mappings", nil, mocks)
-	p := newExactPlanWithExcluded(wm, worker, nil, mocks)
-	r.exact = p
-	r.planOverlapCandidates("span-late-fin", cases, nil, true, mocks)
-
-	// test-5000 (last window [9998ms, 10008ms]) finishes without consuming
-	// mock-5000, while test-span [0, 10000ms] stays unfinished.
-	// test-1000 steals mock-1001 from test-1001's window [2000ms, 2010ms],
-	// opening fallback for test-1001.
-	p.noteOverlapBegin("test-5000")
-	p.noteOverlapDone("test-5000", nil)
-	p.noteOverlapBegin("test-1000")
-	p.noteOverlapDone("test-1000", []models.MockState{{Name: "mock-1001"}})
-
-	p.noteOverlapBegin("test-1001")
-	cands := p.overlapCandidatesFor("test-1001")
-	if !slices.Contains(cands, "mock-5000") {
-		t.Fatalf("expected test-1001 to borrow finished test-5000 leftover mock-5000, got len=%d tail=%v", len(cands), cands)
-	}
-	if slices.Contains(cands, "mock-span") {
-		t.Fatalf("test-1001 must NOT borrow unfinished test-span recording mock-span: %v", cands)
-	}
-	if slices.Contains(cands, "mock-2500") {
-		t.Fatalf("test-1001 must NOT borrow unfinished test-2500 recording mock-2500: %v", cands)
-	}
-
-	// Retrying test-5000 clears its finished state in the segment tree so
-	// test-1001 can no longer borrow mock-5000.
-	p.noteOverlapBegin("test-5000")
-	candsAfterRetry := p.overlapCandidatesFor("test-1001")
-	if slices.Contains(candsAfterRetry, "mock-5000") {
-		t.Fatalf("after retrying test-5000, test-1001 must NOT borrow mock-5000: %v", candsAfterRetry)
-	}
+	t.Run("unselected_spanning_test", func(t *testing.T) {
+		run(t, false, 1*time.Millisecond)
+	})
+	t.Run("selected_spanning_test_post_window_mock", func(t *testing.T) {
+		run(t, true, 9000*time.Millisecond)
+	})
 }
 
 // TestSelectedOverlap_FallbackSkipsOtherForcedUnselected verifies that when
@@ -1993,19 +2017,25 @@ func TestSelectedOverlap_SlimDiskMocks_IndexTestSetMocks_FallbackGating(t *testi
 		t.Fatalf("failed to locate indexed slim mocks: m0=%q m1=%q", m0Name, m1Name)
 	}
 
+	// Unselected T1: T2 must NOT borrow T1's outside-window m0.
+	unselCfg := &config.Config{}
+	unselCfg.Test.SelectedTests = map[string][]string{"test-set-0": {"post-orders-2"}}
+	rUnsel := &Replayer{logger: zap.NewNop(), config: unselCfg, instrumentation: servesConcurrent(true)}
+	wmU, workerU, _ := rUnsel.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, set.Filtered, set.Unfiltered)
+	pU := newExactPlanWithExcluded(wmU, workerU, nil, set.Filtered, set.Unfiltered)
+	rUnsel.exact = pU
+	rUnsel.planOverlapCandidates("test-set-0", cases, nil, true, set.Filtered, set.Unfiltered)
+	pU.noteOverlapBegin("post-orders-2")
+	if cands := pU.overlapCandidatesFor("post-orders-2"); slices.Contains(cands, m0Name) {
+		t.Fatalf("slim mocks: post-orders-2 leaked unselected T1 mock %s: %v", m0Name, cands)
+	}
+
+	// Finished T1 stole m1 inside T2's window: T2 MUST borrow T1's unused m0.
 	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
 	wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, set.Filtered, set.Unfiltered)
 	p := newExactPlanWithExcluded(wm, worker, nil, set.Filtered, set.Unfiltered)
 	r.exact = p
 	r.planOverlapCandidates("test-set-0", cases, nil, true, set.Filtered, set.Unfiltered)
-
-	// Unselected T1: T2 must NOT borrow T1's outside-window m0.
-	p.noteOverlapBegin("post-orders-2")
-	if cands := p.overlapCandidatesFor("post-orders-2"); slices.Contains(cands, m0Name) {
-		t.Fatalf("slim mocks: post-orders-2 leaked unselected T1 mock %s: %v", m0Name, cands)
-	}
-
-	// Finished T1 stole m1 inside T2's window: T2 MUST borrow T1's unused m0.
 	p.noteOverlapBegin("post-orders-1")
 	p.noteOverlapDone("post-orders-1", []models.MockState{{Name: m1Name}})
 	p.noteOverlapBegin("post-orders-2")
@@ -2185,6 +2215,191 @@ func TestSelectedOverlap_PreWindowGroupedAndUncapped(t *testing.T) {
 					t.Fatalf("inner-C mock-tok-20 present=%v, want %v (len=%d cands=%v)", got, tc.wantTok, len(cands), cands)
 				}
 			})
+		}
+	})
+}
+
+// TestSelectedOverlap_PreWindowExactGroupNotSuppressedByInWindow verifies that
+// an in-window recording does not suppress pre-window recordings of the same
+// exact group (or another component's exact group) when:
+//  1. two clients differ only by Authorization header (omitted from exactHash),
+//  2. the in-window recording was already consumed by another overlapping test,
+//  3. the in-window recording is forced to an unselected/ignored test, or
+//  4. a boundary-touching adjacent component's recording sits at w.end.
+func TestSelectedOverlap_PreWindowExactGroupNotSuppressedByInWindow(t *testing.T) {
+	base := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+
+	t.Run("two_auth_headers_pre_and_in_window", func(t *testing.T) {
+		tcO := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/outer", nil, "", recorded(200, nil, "ok", nil))
+		tcO.Name = "outer-O"
+		tcO.HTTPReq.Timestamp, tcO.HTTPResp.Timestamp = ms(0), ms(100)
+
+		tcC := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/inner", nil, "", recorded(200, nil, "ok", nil))
+		tcC.Name = "inner-C"
+		tcC.HTTPReq.Timestamp, tcC.HTTPResp.Timestamp = ms(40), ms(80)
+
+		mA := recordedHTTPPostMock("mock-auth-A", "auth.local", "/oauth/token", `{"grant":"cc"}`, `{"token":"tok-A"}`, ms(10))
+		mA.Spec.HTTPReq.Header["Authorization"] = "Basic QTpB"
+		mB := recordedHTTPPostMock("mock-auth-B", "auth.local", "/oauth/token", `{"grant":"cc"}`, `{"token":"tok-B"}`, ms(50))
+		mB.Spec.HTTPReq.Header["Authorization"] = "Basic QjpC"
+
+		cases := []*models.TestCase{tcO, tcC}
+		mocks := []*models.Mock{mA, mB}
+
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidates("test-set-0", cases, nil, true, mocks, nil)
+
+		p.noteOverlapBegin("inner-C")
+		cands := p.overlapCandidatesFor("inner-C")
+		if !slices.Contains(cands, "mock-auth-B") || !slices.Contains(cands, "mock-auth-A") {
+			t.Fatalf("inner-C must receive both mock-auth-B (in-window) and mock-auth-A (pre-window), got %v", cands)
+		}
+		if slices.Index(cands, "mock-auth-B") > slices.Index(cands, "mock-auth-A") {
+			t.Fatalf("in-window mock-auth-B must rank before pre-window mock-auth-A, got %v", cands)
+		}
+	})
+
+	t.Run("consumed_in_window_mock_still_offers_pre_window", func(t *testing.T) {
+		tcO := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/outer", nil, "", recorded(200, nil, "ok", nil))
+		tcO.Name = "outer-O"
+		tcO.HTTPReq.Timestamp, tcO.HTTPResp.Timestamp = ms(0), ms(100)
+
+		tcB := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/mid", nil, "", recorded(200, nil, "ok", nil))
+		tcB.Name = "mid-B"
+		tcB.HTTPReq.Timestamp, tcB.HTTPResp.Timestamp = ms(20), ms(60)
+
+		tcC := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/inner", nil, "", recorded(200, nil, "ok", nil))
+		tcC.Name = "inner-C"
+		tcC.HTTPReq.Timestamp, tcC.HTTPResp.Timestamp = ms(40), ms(80)
+
+		m1 := recordedHTTPPostMock("mock-pre-1", "auth.local", "/oauth/token", `{"grant":"cc"}`, `{"token":"tok-1"}`, ms(10))
+		m2 := recordedHTTPPostMock("mock-mid-2", "auth.local", "/oauth/token", `{"grant":"cc"}`, `{"token":"tok-2"}`, ms(50))
+
+		cases := []*models.TestCase{tcO, tcB, tcC}
+		mocks := []*models.Mock{m1, m2}
+
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidates("test-set-0", cases, nil, true, mocks, nil)
+
+		// mid-B runs first and consumes mock-mid-2; inner-C runs before outer-O
+		// finishes and still needs outer-O's free pre-window mock-pre-1.
+		p.noteOverlapBegin("mid-B")
+		p.noteOverlapDone("mid-B", []models.MockState{{Name: "mock-mid-2"}})
+
+		p.noteOverlapBegin("inner-C")
+		cands := p.overlapCandidatesFor("inner-C")
+		if !slices.Contains(cands, "mock-pre-1") {
+			t.Fatalf("inner-C must still receive outer-O pre-window mock-pre-1 after mid-B consumed mock-mid-2, got %v", cands)
+		}
+		if slices.Contains(cands, "mock-mid-2") {
+			t.Fatalf("inner-C must not receive consumed mock-mid-2, got %v", cands)
+		}
+	})
+
+	t.Run("unselected_forced_in_window_still_offers_pre_window", func(t *testing.T) {
+		tcO := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/outer", nil, "", recorded(200, nil, "ok", nil))
+		tcO.Name = "outer-O"
+		tcO.HTTPReq.Timestamp, tcO.HTTPResp.Timestamp = ms(0), ms(100)
+
+		tcC := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/inner", nil, "", recorded(200, nil, "ok", nil))
+		tcC.Name = "inner-C"
+		tcC.HTTPReq.Timestamp, tcC.HTTPResp.Timestamp = ms(40), ms(80)
+
+		tcU := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/unsel", nil, "", recorded(200, nil, "ok", nil))
+		tcU.Name = "unsel-U"
+		tcU.HTTPReq.Timestamp, tcU.HTTPResp.Timestamp = ms(45), ms(55)
+
+		m1 := recordedHTTPPostMock("mock-pre-1", "auth.local", "/oauth/token", `{"grant":"cc"}`, `{"token":"tok-1"}`, ms(10))
+		m2 := recordedHTTPPostMock("mock-unsel-2", "auth.local", "/oauth/token", `{"grant":"cc"}`, `{"token":"tok-2"}`, ms(50))
+
+		cases := []*models.TestCase{tcO, tcC, tcU}
+		mocks := []*models.Mock{m1, m2}
+
+		cfg := &config.Config{}
+		cfg.Test.SelectedTests = map[string][]string{"test-set-0": {"outer-O", "inner-C"}}
+
+		counts := map[string][]models.MockEntry{
+			"outer-O": {{Name: "mock-pre-1", Kind: string(models.HTTP)}},
+			"unsel-U": {{Name: "mock-unsel-2", Kind: string(models.HTTP)}},
+			"inner-C": nil,
+		}
+
+		r := &Replayer{logger: zap.NewNop(), config: cfg, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidatesWithCounts("test-set-0", cases, nil, true, counts, mocks, nil)
+
+		// Verify Step 1 exact-count forcing organically assigned mock-unsel-2
+		// to unselected unsel-U so it is hidden from inner-C inside [40, 80].
+		op := p.overlap
+		op.ensureWinIndex()
+		op.ensureMockIndex()
+		m2Idx := int(op.mockIdxByName["mock-unsel-2"])
+		wU := op.winIdxByTest["unsel-U"]
+		if got := op.forcedOwnerOf(m2Idx); got != wU {
+			t.Fatalf("expected mock-unsel-2 to be Step-1-forced to unsel-U (%d), got %d", wU, got)
+		}
+
+		p.noteOverlapBegin("inner-C")
+		cands := p.overlapCandidatesFor("inner-C")
+		if !slices.Contains(cands, "mock-pre-1") {
+			t.Fatalf("inner-C must still receive outer-O pre-window mock-pre-1 when in-window mock-unsel-2 is hidden, got %v", cands)
+		}
+		if slices.Contains(cands, "mock-unsel-2") {
+			t.Fatalf("inner-C must not receive unselected forced mock-unsel-2, got %v", cands)
+		}
+	})
+
+	t.Run("boundary_touching_component_does_not_suppress_pre_window", func(t *testing.T) {
+		// Component c0 spans [0, 200] with outer-O [0, 200] (m1a at t=10,
+		// m1b at t=50 in eg0 of c0) and inner-C [40, 200]. Component c1 starts
+		// at t=200 (strict overlap starts a new component when start == prevEnd)
+		// with next-N1 [200, 300], next-N2 [220, 280], and m2a at t=200 sitting
+		// on inner-C's right boundary.
+		tcO := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/outer", nil, "", recorded(200, nil, "ok", nil))
+		tcO.Name = "outer-O"
+		tcO.HTTPReq.Timestamp, tcO.HTTPResp.Timestamp = ms(0), ms(200)
+
+		tcC := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/inner", nil, "", recorded(200, nil, "ok", nil))
+		tcC.Name = "inner-C"
+		tcC.HTTPReq.Timestamp, tcC.HTTPResp.Timestamp = ms(40), ms(200)
+
+		tcN1 := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/next1", nil, "", recorded(200, nil, "ok", nil))
+		tcN1.Name = "next-N1"
+		tcN1.HTTPReq.Timestamp, tcN1.HTTPResp.Timestamp = ms(200), ms(300)
+
+		tcN2 := tmplCase(4, "127.0.0.1:8080", http.MethodPost, "/next2", nil, "", recorded(200, nil, "ok", nil))
+		tcN2.Name = "next-N2"
+		tcN2.HTTPReq.Timestamp, tcN2.HTTPResp.Timestamp = ms(220), ms(280)
+
+		m1a := recordedHTTPPostMock("mock-c0-pre-1", "auth.local", "/oauth/token", `{"grant":"cc"}`, `{"token":"tok-c0-1"}`, ms(10))
+		m1a.Spec.HTTPReq.Header["Authorization"] = "Basic QTpB"
+		m1b := recordedHTTPPostMock("mock-c0-in-2", "auth.local", "/oauth/token", `{"grant":"cc"}`, `{"token":"tok-c0-2"}`, ms(50))
+		m1b.Spec.HTTPReq.Header["Authorization"] = "Basic QjpC"
+		m2a := recordedHTTPPostMock("mock-c1-edge-1", "orders.local", "/orders", `{"id":1}`, `{"ok":true}`, ms(200))
+		m2b := recordedHTTPPostMock("mock-c1-edge-2", "orders.local", "/orders", `{"id":1}`, `{"ok":true}`, ms(250))
+
+		cases := []*models.TestCase{tcO, tcC, tcN1, tcN2}
+		mocks := []*models.Mock{m1a, m1b, m2a, m2b}
+
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidates("test-set-0", cases, nil, true, mocks, nil)
+
+		p.noteOverlapBegin("inner-C")
+		cands := p.overlapCandidatesFor("inner-C")
+		if !slices.Contains(cands, "mock-c0-pre-1") || !slices.Contains(cands, "mock-c0-in-2") {
+			t.Fatalf("inner-C must still receive outer-O pre-window mock-c0-pre-1 beside mock-c0-in-2 and boundary mock-c1-edge-1, got %v", cands)
 		}
 	})
 }

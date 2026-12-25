@@ -177,7 +177,6 @@ type overlapPlan struct {
 	planCounts       []int32
 	statGen          uint32
 	shapeStatGen     []uint32
-	egInWinGen       []uint32
 	shapeInWinStolen []int32
 	touchedShapes    []int32
 
