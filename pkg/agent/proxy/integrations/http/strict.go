@@ -573,6 +573,11 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 						return dynServed, nil, false, nil
 					}
 				}
+				if !isDryMatch(ctx) && !n.noiseStrict {
+					if reclaimed := h.strictReclaimWordStolenMock(ctx, input, live, ownedBy(ctx), mockDb, n); reclaimed != nil {
+						return reclaimed, nil, false, nil
+					}
+				}
 				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 			}
 		}
@@ -662,6 +667,11 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 			if served != nil || retry || err != nil {
 				return served, nil, retry, err
+			}
+		}
+		if !isDryMatch(ctx) && !n.noiseStrict {
+			if reclaimed := h.strictReclaimWordStolenMock(ctx, input, live, ownedBy(ctx), mockDb, n); reclaimed != nil {
+				return reclaimed, nil, false, nil
 			}
 		}
 		// A miss: if strictFitsAndNear already found a route-matching nearest
@@ -760,6 +770,9 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		_, rollbackHeader, emitHeaderNotice = h.rankHeaderFits(input, live, fits[:1], own, mockDb, n)
 	} else {
 		fits, rollbackHeader, emitHeaderNotice = h.rankFitsWithLoginPolicy(input, live, fits, own, mockDb, n)
+	}
+	if !uniformPlain && !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 {
+		fits = narrowFitsByWordSkeleton(input, live, n, fits)
 	}
 	// Own-test repeat BEFORE startup band, cross-host, or another known login:
 	// when every remaining unused fit belongs to another host, another known
@@ -983,6 +996,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	if st := servedInReplayFor(mockDb); st != nil {
 		st.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
+		st.recordWordClaim(picked, input.body)
 	}
 	if !uniformPlain && served != nil && (input.method == http.MethodGet || input.method == http.MethodHead) &&
 		input.url != nil && (input.url.RawQuery != "" || len(input.body) > 0) {

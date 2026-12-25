@@ -1258,6 +1258,7 @@ func (h *HTTP) noteOutsideTestServe(ctx context.Context, input *req, mockDb inte
 	if served != nil && isNarrowOutsideHTTPWrite(input) {
 		if st := servedInReplayFor(mockDb); st != nil {
 			st.recordServedWithDateSig(served.Name, "")
+			st.recordWordClaim(served, input.body)
 		}
 	}
 	if h.Logger == nil || served == nil {
@@ -1899,6 +1900,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, &matchDiag{phase: phase}, refusedOrderPool)
 			if retryBg {
 				continue
+			}
+			if !okBg && exactMatch && !openOnly && !refusedOnly && !isDryMatch(matchCtx) && !strict.noiseStrict {
+				if reclaimed := h.strictReclaimWordStolenMock(matchCtx, input, liveDestination(matchCtx, input), own, mockDb, strict); reclaimed != nil {
+					return true, reclaimed, nil, nil
+				}
 			}
 			return okBg, servedBg, diagBg, errBg
 		}
@@ -7675,6 +7681,9 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		} else if d == bestDiffs {
 			best = append(best, m)
 		}
+	}
+	if !n.noiseStrict && len(best) > 1 && len(input.body) > 0 {
+		best = narrowFitsByWordSkeleton(input, live, n, best)
 	}
 	if len(best) == 0 {
 		return nil
