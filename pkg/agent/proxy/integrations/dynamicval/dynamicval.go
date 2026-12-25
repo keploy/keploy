@@ -34,6 +34,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math"
+	"math/bits"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -55,6 +56,12 @@ const (
 	// MaxJWTLen bounds JWT and long base64 credential token scanning (e.g.
 	// RS256/ES256 JWTs and AWS X-Amz-Security-Token).
 	MaxJWTLen = 16384
+
+	// ReasonMostlyDifferentText is the VerdictUnclear reason returned when two
+	// multi-word free texts (5+ words each) differ in more than half of their
+	// words in order, allowing callers to rank it below specific unclear rules
+	// such as same-template-with-different-dates.
+	ReasonMostlyDifferentText = "mostly different text"
 
 	// MinOpaqueTokenEntropy is the minimum Shannon entropy (bits/char) for a
 	// generic opaque token.
@@ -1904,7 +1911,7 @@ func callKnownFn(fn func(string) bool, v string) bool {
 	if fn(v) {
 		return true
 	}
-	if hasUpperOrNonASCII(v) {
+	if len(v) <= 256 && hasUpperOrNonASCII(v) {
 		if low := strings.ToLower(v); low != v && fn(low) {
 			return true
 		}
@@ -2012,8 +2019,19 @@ func hasKnownWrappedSegment(opts Options, recVal, liveVal string) bool {
 	}
 	skipRecLettersOnly := otherSideHas12HexContainerID(liveVal, liveLo, liveHi)
 	skipLiveLettersOnly := otherSideHas12HexContainerID(recVal, recLo, recHi)
-	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, skipRecLettersOnly, func(sub string) bool { return isKnownRec(opts, sub) }, recPairMatch) ||
-		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, skipLiveLettersOnly, func(sub string) bool { return isKnownLive(opts, sub) }, livePairMatch)
+	multiWord5 := hasAtLeastFreeTextWords(recVal, 5) && hasAtLeastFreeTextWords(liveVal, 5)
+	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, skipRecLettersOnly, func(sub string) bool {
+		if multiWord5 {
+			return isKnownInMultiWordText(opts, sub, false)
+		}
+		return isKnownRec(opts, sub)
+	}, recPairMatch) ||
+		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, skipLiveLettersOnly, func(sub string) bool {
+			if multiWord5 {
+				return isKnownInMultiWordText(opts, sub, true)
+			}
+			return isKnownLive(opts, sub)
+		}, livePairMatch)
 }
 
 func isTokenSubSplitByte(c byte) bool {
@@ -6083,9 +6101,13 @@ afterCompactDateCheck:
 	// (2c) Fast-path long (> 128 byte) multi-word free texts differing in more
 	// than half their words before Step (3) MatchIDOrToken (after Step 2 whole-
 	// value known check and clear-count check), avoiding redundant field-name
-	// parsing and token extraction on multi-kilobyte differing texts.
+	// parsing and token extraction on multi-kilobyte differing texts. Skip when
+	// either side looks like JSON or both sides contain '=' or "://" so Step
+	// (3c) caller-addr checks and Step (4) format-mismatch checks still run.
 	if (len(recVal) > 128 || len(liveVal) > 128) &&
-		!(hasJSONContainerPrefix(recVal) && hasJSONContainerPrefix(liveVal)) &&
+		!(hasJSONContainerPrefix(recVal) || hasJSONContainerPrefix(liveVal)) &&
+		!(strings.IndexByte(recVal, '=') >= 0 && strings.IndexByte(liveVal, '=') >= 0) &&
+		!(strings.Contains(recVal, "://") && strings.Contains(liveVal, "://")) &&
 		isDifferingMultiWordFreeText(recVal, liveVal) {
 		if !isMeasuredPair && !isProcessIDPair && !isClientPortPair && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
 			if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
@@ -6096,7 +6118,7 @@ afterCompactDateCheck:
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
-		return VerdictUnclear, KindNone, "unrecognized changing value"
+		return VerdictUnclear, KindNone, ReasonMostlyDifferentText
 	}
 
 	// (3) Recognized dynamic class matching when the origin index is complete.
@@ -6178,12 +6200,16 @@ afterCompactDateCheck:
 	// that differ in more than half of their words return VerdictUnclear as a
 	// whole, skipping embedded known-token scans, plain-word refusal, and
 	// base64/JWT decoding. Shared templates differing in at most half their
-	// words and short phrases (< 5 words) continue through Steps (4)-(9).
-	if !bothJSONText && isDifferingMultiWordFreeText(recVal, liveVal) {
+	// words, short phrases (< 5 words), and JSON-vs-prose format mismatches
+	// continue through Steps (4)-(9).
+	eitherJSONText := bothJSONText ||
+		(hasJSONContainerPrefix(recVal) && len(recVal) <= maxVerdictScanLen && isJSONPayload([]byte(recVal))) ||
+		(hasJSONContainerPrefix(liveVal) && len(liveVal) <= maxVerdictScanLen && isJSONPayload([]byte(liveVal)))
+	if !eitherJSONText && isDifferingMultiWordFreeText(recVal, liveVal) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
-		return VerdictUnclear, KindNone, "unrecognized changing value"
+		return VerdictUnclear, KindNone, ReasonMostlyDifferentText
 	}
 
 	// (4) Embedded KNOWN values inside wrappers, URLs, HTML mails (including
@@ -7654,10 +7680,132 @@ func hashFreeTextWordLowerFNV64(s string, lo, hi int) uint64 {
 	return h
 }
 
+// isLettersOnlyTextToken reports whether s (after trimming outer sentence
+// punctuation) consists strictly of letters, with no digits, '@', '/', ':',
+// '-', '_', or '.' characters. Inside a >= 5-word text, letters-only words are
+// never treated as known values regardless of length, whereas digit-bearing
+// IDs, emails, URLs, and UUIDs still are.
+func isLettersOnlyTextToken(s string) bool {
+	s = strings.Trim(s, ".,!?;:'\"()")
+	if s == "" {
+		return false
+	}
+	hasASCII := false
+	hasNonASCII := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			hasASCII = true
+			continue
+		}
+		return false
+	}
+	if !hasNonASCII {
+		return hasASCII
+	}
+	if !utf8.ValidString(s) {
+		return false
+	}
+	hasLetter := false
+	for _, r := range s {
+		if !unicode.IsLetter(r) {
+			return false
+		}
+		hasLetter = true
+	}
+	return hasLetter
+}
+
+// isTimeOfDayWithSecondsToken reports whether s is a clock time-of-day token
+// such as "14:02:11", "14:02:11.120", or "14:02:11.120Z".
+func isTimeOfDayWithSecondsToken(s string) bool {
+	if len(s) < 8 || len(s) > 20 || s[2] != ':' || s[5] != ':' {
+		return false
+	}
+	hh, okH := parseSmallASCIIInt(s[0:2])
+	mm, okM := parseSmallASCIIInt(s[3:5])
+	ss, okS := parseSmallASCIIInt(s[6:8])
+	if !okH || !okM || !okS || hh > 23 || mm > 59 || ss > 60 {
+		return false
+	}
+	rest := s[8:]
+	if len(rest) > 0 && (rest[len(rest)-1] == 'Z' || rest[len(rest)-1] == 'z') {
+		rest = rest[:len(rest)-1]
+	}
+	if rest == "" {
+		return true
+	}
+	return rest[0] == '.' && len(rest) >= 2 && len(rest) <= 10 && isAllDigits(rest[1:])
+}
+
+// isDateTokenForTextKnown reports whether tok (trimmed of outer punctuation)
+// is a calendar date, time-of-day, or month name (ISO, DD.MM.YYYY, MM/DD/YYYY,
+// YYYY/MM/DD, compact YYYYMMDD, bare year, HH:MM:SS[.fff], or English month
+// name). Dates are never treated as known values inside >= 5-word texts even
+// when 10 characters long.
+func isDateTokenForTextKnown(tok string) bool {
+	s := strings.Trim(tok, ".,!?;:'\"()")
+	if s == "" {
+		return false
+	}
+	if isKnownSetSkippedDate(s) || isEnglishMonthName(s) || isBareCalendarYear(s) || isTimeOfDayWithSecondsToken(s) {
+		return true
+	}
+	if _, ok := parseCompactCalendarDate(s); ok {
+		return true
+	}
+	return false
+}
+
+// isLongOrContactTextToken reports whether a non-alpha, non-date token inside
+// a >= 5-word text qualifies for recorded-set / seen-clear lookup (>= 10 chars
+// such as long IDs, UUIDs, phone numbers, URLs; or an e-mail address / URL).
+func isLongOrContactTextToken(tok string) bool {
+	s := strings.Trim(tok, ".,!?;:'\"()")
+	if len(s) >= 10 {
+		return true
+	}
+	return strings.IndexByte(s, '@') >= 0 || strings.Contains(s, "://")
+}
+
+// isKnownInMultiWordText applies the >= 5-word text known-value rules:
+//   - pieces < 6 bytes, letters-only words, and dates are never known;
+//   - tokens <= 9 chars (not e-mail/URL) are known ONLY from opts.IsKnownValue
+//     (the open test's own request or an earlier answer in this test);
+//   - tokens >= 10 chars, e-mail addresses, URLs, UUIDs, and phone numbers are
+//     known from anywhere (IsKnownValue on rec; IsKnownValue/IsKnownRecordedValue/
+//     SeenClear on live).
+func isKnownInMultiWordText(opts Options, tok string, liveSide bool) bool {
+	s := strings.Trim(tok, ".,!?;:'\"()")
+	if len(s) < 6 || len(s) > MaxJWTLen {
+		return false
+	}
+	if isLettersOnlyTextToken(s) || isDateTokenForTextKnown(s) {
+		return false
+	}
+	if isKnownRec(opts, tok) || (s != tok && isKnownRec(opts, s)) {
+		return true
+	}
+	if !liveSide || !isLongOrContactTextToken(s) {
+		return false
+	}
+	if callKnownFn(opts.IsKnownRecordedValue, tok) || callKnownFn(opts.SeenClear, tok) {
+		return true
+	}
+	if s != tok {
+		return callKnownFn(opts.IsKnownRecordedValue, s) || callKnownFn(opts.SeenClear, s)
+	}
+	return false
+}
+
 // isDifferingMultiWordFreeText reports whether both recVal and liveVal are
 // multi-word free texts (at least 5 whitespace-separated words on each side,
-// excluding HTML/XML markup and predominantly key=value lists) that differ in
-// more than half of their words (matched*2 < max(recWords, liveWords)).
+// excluding HTML/XML markup and predominantly key=value lists) whose ordered
+// word overlap is less than half of max(recWords, liveWords).
 func isDifferingMultiWordFreeText(recVal, liveVal string) bool {
 	if !strings.ContainsAny(recVal, " \t\r\n") || !strings.ContainsAny(liveVal, " \t\r\n") {
 		return false
@@ -7674,71 +7822,325 @@ func isDifferingMultiWordFreeText(recVal, liveVal string) bool {
 
 func differingMultiWordFreeTextOverlap(recVal, liveVal string) bool {
 	const (
-		maxScanWords = 512
-		tableSize    = 1024
-		tableMask    = tableSize - 1
+		stackWords     = 1024
+		exactDPMax     = 300
+		stackTableSize = 4096
 	)
-	var keys [tableSize]uint64
-	var counts [tableSize]uint16
+	var recBuf [stackWords]uint64
+	var liveBuf [stackWords]uint64
+	recHashes := recBuf[:0]
+	liveHashes := liveBuf[:0]
 
-	recWords := 0
 	recKV := 0
 	pos := 0
-	for recWords < maxScanWords {
+	for {
 		lo, hi, hasEq, nextPos, ok := nextFreeTextWord(recVal, pos)
 		if !ok {
 			break
 		}
 		pos = nextPos
-		recWords++
+		recHashes = append(recHashes, hashFreeTextWordLowerFNV64(recVal, lo, hi))
 		if hasEq {
 			recKV++
 		}
-		h := hashFreeTextWordLowerFNV64(recVal, lo, hi)
-		slot := h & tableMask
-		for keys[slot] != 0 && keys[slot] != h {
-			slot = (slot + 1) & tableMask
-		}
-		keys[slot] = h
-		counts[slot]++
 	}
 
-	liveWords := 0
 	liveKV := 0
-	matched := 0
 	pos = 0
-	for liveWords < maxScanWords {
+	for {
 		lo, hi, hasEq, nextPos, ok := nextFreeTextWord(liveVal, pos)
 		if !ok {
 			break
 		}
 		pos = nextPos
-		liveWords++
+		liveHashes = append(liveHashes, hashFreeTextWordLowerFNV64(liveVal, lo, hi))
 		if hasEq {
 			liveKV++
 		}
-		h := hashFreeTextWordLowerFNV64(liveVal, lo, hi)
-		slot := h & tableMask
-		for keys[slot] != 0 {
-			if keys[slot] == h {
-				if counts[slot] > 0 {
-					counts[slot]--
-					matched++
-				}
-				break
-			}
-			slot = (slot + 1) & tableMask
-		}
 	}
 
-	if recKV*2 >= recWords && liveKV*2 >= liveWords {
+	recWords := len(recHashes)
+	liveWords := len(liveHashes)
+	if recKV*2 >= recWords || liveKV*2 >= liveWords {
 		return false
 	}
 	maxWords := recWords
 	if liveWords > maxWords {
 		maxWords = liveWords
 	}
-	return matched*2 < maxWords
+
+	// Trim equal words at the start and end.
+	prefix := 0
+	for prefix < recWords && prefix < liveWords && recHashes[prefix] == liveHashes[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < recWords-prefix && suffix < liveWords-prefix &&
+		recHashes[recWords-1-suffix] == liveHashes[liveWords-1-suffix] {
+		suffix++
+	}
+	baseMatched := prefix + suffix
+	if baseMatched*2 >= maxWords {
+		return false
+	}
+	a := recHashes[prefix : recWords-suffix]
+	b := liveHashes[prefix : liveWords-suffix]
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	m, n := len(a), len(b)
+	minRem, midMax := m, n
+	if n < minRem {
+		minRem, midMax = n, m
+	}
+	if (baseMatched+minRem)*2 < maxWords {
+		return true
+	}
+
+	// Count frequencies across ALL remaining words in a and b (for exact
+	// unique-word denominators onceInA / onceInB) while filtering both
+	// sequences to words appearing on both sides (preserving the exact LCS).
+	var stackKeys [stackTableSize]uint64
+	var stackACnt [stackTableSize]uint32
+	var stackBCnt [stackTableSize]uint32
+	var stackBPos [stackTableSize]uint32
+	var keys []uint64
+	var aCnt, bCnt, bPos []uint32
+	var tableMask uint64
+
+	totalRem := m + n
+	if totalRem*2 <= stackTableSize {
+		keys = stackKeys[:]
+		aCnt = stackACnt[:]
+		bCnt = stackBCnt[:]
+		bPos = stackBPos[:]
+		tableMask = stackTableSize - 1
+	} else {
+		sz := stackTableSize
+		need := totalRem * 2
+		for sz < need {
+			sz <<= 1
+		}
+		keys = make([]uint64, sz)
+		aCnt = make([]uint32, sz)
+		bCnt = make([]uint32, sz)
+		bPos = make([]uint32, sz)
+		tableMask = uint64(sz - 1)
+	}
+
+	onceInB := 0
+	for j, h := range b {
+		slot := h & tableMask
+		for keys[slot] != 0 && keys[slot] != h {
+			slot = (slot + 1) & tableMask
+		}
+		keys[slot] = h
+		bCnt[slot]++
+		if bCnt[slot] == 1 {
+			onceInB++
+		} else if bCnt[slot] == 2 {
+			onceInB--
+		}
+		bPos[slot] = uint32(j)
+	}
+	onceInA := 0
+	aKeep := 0
+	for _, h := range a {
+		slot := h & tableMask
+		for keys[slot] != 0 && keys[slot] != h {
+			slot = (slot + 1) & tableMask
+		}
+		keys[slot] = h
+		aCnt[slot]++
+		if aCnt[slot] == 1 {
+			onceInA++
+		} else if aCnt[slot] == 2 {
+			onceInA--
+		}
+		if bCnt[slot] > 0 {
+			a[aKeep] = h
+			aKeep++
+		}
+	}
+	if aKeep == 0 || (baseMatched+aKeep)*2 < maxWords {
+		return true
+	}
+	bKeep := 0
+	for _, h := range b {
+		slot := h & tableMask
+		for keys[slot] != 0 && keys[slot] != h {
+			slot = (slot + 1) & tableMask
+		}
+		if keys[slot] == h && aCnt[slot] > 0 {
+			b[bKeep] = h
+			bKeep++
+		}
+	}
+	if bKeep == 0 || (baseMatched+bKeep)*2 < maxWords {
+		return true
+	}
+
+	aFilt := a[:aKeep]
+	bFilt := b[:bKeep]
+
+	var midMatched int
+	if aKeep <= exactDPMax && bKeep <= exactDPMax {
+		// Exact bit-parallel Allison-Dix/CIPR LCS on the filtered remaining
+		// words (shorter slice as the <= 300-bit word vector, 0 heap allocs).
+		outer, inner := aFilt, bFilt
+		if len(outer) < len(inner) {
+			outer, inner = inner, outer
+		}
+		midMatched = bitParallelLCS300(outer, inner)
+	} else {
+		// Above exactDPMax words left on a side: Patience LIS of unique anchors
+		// (words occurring once in a and once in b), scaled against the number
+		// of unique-occurring words (max(onceInA, onceInB)) so long shared
+		// templates with repeated stopwords are not underestimated.
+		var tailsBuf [stackWords]uint32
+		tails := tailsBuf[:0]
+		for _, h := range aFilt {
+			slot := h & tableMask
+			for keys[slot] != 0 && keys[slot] != h {
+				slot = (slot + 1) & tableMask
+			}
+			if keys[slot] == h && aCnt[slot] == 1 && bCnt[slot] == 1 {
+				p := bPos[slot]
+				lo, hi := 0, len(tails)
+				for lo < hi {
+					mid := (lo + hi) >> 1
+					if tails[mid] < p {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
+				if lo == len(tails) {
+					tails = append(tails, p)
+				} else {
+					tails[lo] = p
+				}
+			}
+		}
+		uniqueLIS := len(tails)
+		uniqDenom := onceInA
+		if onceInB > uniqDenom {
+			uniqDenom = onceInB
+		}
+		if uniqDenom > 0 {
+			midMatched = (uniqueLIS * midMax) / uniqDenom
+			if midMatched > minRem {
+				midMatched = minRem
+			}
+		}
+		// For degenerate texts with almost no unique words (< 10% of middle,
+		// e.g. small-vocabulary text repeated many times), also run a fast
+		// 2-word-sync windowed ordered alignment.
+		if uniqDenom*10 < midMax {
+			const syncWindow = 8
+			greedy := 0
+			i, j := 0, 0
+			for i < aKeep && j < bKeep {
+				if aFilt[i] == bFilt[j] {
+					greedy++
+					i++
+					j++
+					continue
+				}
+				synced := false
+				for d := 1; d <= syncWindow; d++ {
+					if i+d+1 < aKeep && j+1 < bKeep && aFilt[i+d] == bFilt[j] && aFilt[i+d+1] == bFilt[j+1] {
+						i += d + 2
+						j += 2
+						greedy += 2
+						synced = true
+						break
+					}
+					if j+d+1 < bKeep && i+1 < aKeep && aFilt[i] == bFilt[j+d] && aFilt[i+1] == bFilt[j+d+1] {
+						i += 2
+						j += d + 2
+						greedy += 2
+						synced = true
+						break
+					}
+				}
+				if !synced {
+					i++
+					j++
+				}
+			}
+			if greedy > midMatched {
+				midMatched = greedy
+			}
+		}
+	}
+
+	return (baseMatched+midMatched)*2 < maxWords
+}
+
+// bitParallelLCS300 computes the exact longest common subsequence length of
+// outer and inner (with 1 <= len(inner) <= 300, non-zero hashes) using the
+// Allison-Dix/CIPR bit-parallel recurrence in O(len(outer) * ceil(len(inner)/64))
+// time with zero heap allocations.
+func bitParallelLCS300(outer, inner []uint64) int {
+	const (
+		maxWords      = 5 // 5 * 64 = 320 >= 300
+		maskTableSize = 512
+		maskTableMask = maskTableSize - 1
+	)
+	n := len(inner)
+	if n == 0 || len(outer) == 0 {
+		return 0
+	}
+	nWords := (n + 63) / 64
+
+	var mKeys [maskTableSize]uint64
+	var mBits [maskTableSize][maxWords]uint64
+	for j, h := range inner {
+		slot := h & maskTableMask
+		for mKeys[slot] != 0 && mKeys[slot] != h {
+			slot = (slot + 1) & maskTableMask
+		}
+		mKeys[slot] = h
+		mBits[slot][j>>6] |= uint64(1) << (uint(j) & 63)
+	}
+
+	var v [maxWords]uint64
+	for w := 0; w < nWords; w++ {
+		v[w] = ^uint64(0)
+	}
+	for _, h := range outer {
+		slot := h & maskTableMask
+		for mKeys[slot] != 0 && mKeys[slot] != h {
+			slot = (slot + 1) & maskTableMask
+		}
+		if mKeys[slot] != h {
+			continue
+		}
+		mask := &mBits[slot]
+		var carry uint64
+		for w := 0; w < nWords; w++ {
+			vw := v[w]
+			mw := mask[w]
+			u := vw & mw
+			var sum uint64
+			sum, carry = bits.Add64(vw, u, carry)
+			v[w] = sum | (vw &^ mw)
+		}
+	}
+
+	zeros := 0
+	for w := 0; w < nWords; w++ {
+		vw := v[w]
+		if w == nWords-1 {
+			rem := n - w*64
+			if rem < 64 {
+				vw |= ^((uint64(1) << uint(rem)) - 1)
+			}
+		}
+		zeros += bits.OnesCount64(^vw)
+	}
+	return zeros
 }
 
 // isStrictPlainWords reports whether s consists strictly of plain alphabetic
@@ -9574,10 +9976,11 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	// detected even when both token sets are equal. Check the cheap known-set
 	// lookup FIRST and run date masking / today checks only when a piece is
 	// actually known.
+	hasWhitespace := strings.ContainsAny(recVal, " \t\r\n") && strings.ContainsAny(liveVal, " \t\r\n")
+	multiWord5 := hasWhitespace && hasAtLeastFreeTextWords(recVal, 5) && hasAtLeastFreeTextWords(liveVal, 5)
 	recPieces := splitKeyPieces(recVal)
 	livePieces := splitKeyPieces(liveVal)
 	if len(recPieces) >= 2 && len(recPieces) == len(livePieces) {
-		hasWhitespace := strings.ContainsAny(recVal, " \t\r\n") && strings.ContainsAny(liveVal, " \t\r\n")
 		for i := range recPieces {
 			rp, lp := recPieces[i], livePieces[i]
 			if rp == lp {
@@ -9590,8 +9993,14 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 					rp, lp = rv, lv
 				}
 			}
-			knownR := len(rp) <= MaxJWTLen && isKnownRec(opts, rp)
-			knownL := !knownR && len(lp) <= MaxJWTLen && isKnownLive(opts, lp)
+			var knownR, knownL bool
+			if multiWord5 {
+				knownR = isKnownInMultiWordText(opts, rp, false)
+				knownL = !knownR && isKnownInMultiWordText(opts, lp, true)
+			} else {
+				knownR = len(rp) <= MaxJWTLen && isKnownRec(opts, rp)
+				knownL = !knownR && len(lp) <= MaxJWTLen && isKnownLive(opts, lp)
+			}
 			if !knownR && !knownL {
 				continue
 			}
@@ -9619,6 +10028,7 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 						isCompositeURLOrPathWeakPair(recVal, liveVal)) {
 					continue
 				}
+				return true
 			}
 			// Do not refuse a short (< 6 bytes) piece inside a whitespace-
 			// separated text or key=value pair simply because its value matches
@@ -9769,7 +10179,13 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 		if _, same := liveToks[key]; same {
 			continue
 		}
-		if isKnownRec(opts, tok) {
+		var known bool
+		if multiWord5 {
+			known = isKnownInMultiWordText(opts, tok, false)
+		} else {
+			known = isKnownRec(opts, tok)
+		}
+		if known {
 			if opts.IsInboundPair != nil && ensurePairSearch().matchRecToken(tok) {
 				continue
 			}
@@ -9783,7 +10199,13 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 		if _, same := recToks[key]; same {
 			continue
 		}
-		if isKnownLive(opts, tok) {
+		var known bool
+		if multiWord5 {
+			known = isKnownInMultiWordText(opts, tok, true)
+		} else {
+			known = isKnownLive(opts, tok)
+		}
+		if known {
 			if opts.IsInboundPair != nil && ensurePairSearch().matchLiveToken(tok) {
 				continue
 			}

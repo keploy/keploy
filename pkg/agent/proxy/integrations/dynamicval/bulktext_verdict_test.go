@@ -319,3 +319,577 @@ func BenchmarkBulkTextMatchFieldValueVerdict(b *testing.B) {
 		MatchFieldValueVerdict("body", recText, liveText, opts)
 	}
 }
+
+func makeVocabText(seed uint64, vocabSize int, wordCount int) string {
+	// Generate deterministic 6-10 letter ASCII words of exact vocabSize (e.g. 182).
+	vocab := make([]string, vocabSize)
+	syllables := []string{"al", "be", "cor", "del", "en", "for", "gar", "hel", "in", "jor", "kal", "lor", "mar", "nor", "op", "par", "qu", "rem", "sol", "ter", "ul", "val"}
+	for i := 0; i < vocabSize; i++ {
+		vocab[i] = syllables[i%len(syllables)] + syllables[(i*7+3)%len(syllables)] + syllables[(i*13+5)%len(syllables)]
+	}
+	var b strings.Builder
+	b.Grow(wordCount * 8)
+	x := seed
+	for i := 0; i < wordCount; i++ {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		b.WriteString(vocab[x%uint64(len(vocab))])
+	}
+	return b.String()
+}
+
+func makeLoremText(seed uint64, wordCount int) string {
+	vocab := []string{
+		"lorem", "ipsum", "dolor", "sit", "amet", "consectetur", "adipiscing", "elit",
+		"sed", "do", "eiusmod", "tempor", "incididunt", "ut", "labore", "et",
+		"dolore", "magna", "aliqua", "enim", "ad", "minim", "veniam", "quis",
+		"nostrud", "exercitation", "ullamco", "laboris", "nisi", "aliquip", "ex", "ea",
+		"commodo", "consequat", "duis", "aute", "irure", "in", "reprehenderit", "voluptate",
+		"velit", "esse", "cillum", "eu", "fugiat", "nulla", "pariatur", "excepteur",
+		"sint", "occaecat", "cupidatat", "non", "proident", "sunt", "culpa", "qui",
+		"officia", "deserunt", "mollit", "anim", "id", "est", "laborum", "curabitur",
+	}
+	var b strings.Builder
+	b.Grow(wordCount * 7)
+	x := seed
+	for i := 0; i < wordCount; i++ {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		b.WriteString(vocab[x%uint64(len(vocab))])
+	}
+	return b.String()
+}
+
+func TestOrderedFreeTextLCSAndLettersOnlyKnown(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+
+	recUUID := "550e8400-e29b-41d4-a716-446655440001"
+	liveUUID := "661f9511-f3ac-42e5-b827-557766551111"
+	knownVals := map[string]bool{
+		"delivered":                   true,
+		"processing":                  true,
+		"customer":                    true,
+		"merchant":                    true,
+		"account":                     true,
+		"482130":                      true,
+		"ord-48213":                   true,
+		"alice@acme.com":              true,
+		"https://acme.com/inv/482130": true,
+		recUUID:                       true,
+	}
+	opts := Options{
+		RecordedAt: recAt,
+		Now:        now,
+		IsKnownValue: func(v string) bool {
+			return knownVals[strings.ToLower(v)]
+		},
+	}
+
+	// Rule 1: Inside a >= 5-word text, a letters-only word is never treated as
+	// a known value regardless of length, while digit-bearing IDs, emails,
+	// URLs, and UUIDs stay VerdictDifferent.
+	t.Run("letters_only_word_never_known_in_5plus_word_text", func(t *testing.T) {
+		unclearCases := []struct {
+			name string
+			rec  string
+			live string
+		}{
+			{
+				"same_len_known_delivered_word",
+				"Order #9981 was delivered to the warehouse",
+				"Order #9981 was processing at the warehouse",
+			},
+			{
+				"same_len_known_customer_word",
+				"Ticket #4412 assigned to customer today morning",
+				"Ticket #4412 assigned to merchant today morning",
+			},
+			{
+				"shifted_len_known_account_word",
+				"Job #771 updated account profile for team alpha",
+				"Job #771 updated billing workspace profile for team alpha",
+			},
+		}
+		for _, tc := range unclearCases {
+			v, _, msg := MatchFieldValueVerdict("note", tc.rec, tc.live, opts)
+			require.Equal(t, VerdictUnclear, v, "%s must be VerdictUnclear: %s", tc.name, msg)
+		}
+
+		diffControls := []struct {
+			name string
+			rec  string
+			live string
+		}{
+			{
+				"digit_order_number_swapped",
+				"Your order 482130 was delivered to the warehouse",
+				"Your order 482140 was delivered to the warehouse",
+			},
+			{
+				"prefixed_order_id_swapped",
+				"Your order ORD-48213 was delivered to the warehouse",
+				"Your order ORD-48214 was delivered to the warehouse",
+			},
+			{
+				"email_swapped_in_text",
+				"Confirmation sent to alice@acme.com for shipment #9981",
+				"Confirmation sent to bob@acme.com for shipment #9981",
+			},
+			{
+				"url_swapped_in_text",
+				"Download invoice at https://acme.com/inv/482130 today",
+				"Download invoice at https://acme.com/inv/482140 today",
+			},
+			{
+				"uuid_swapped_in_text",
+				"Trace " + recUUID + " completed for job #7",
+				"Trace " + liveUUID + " completed for job #7",
+			},
+		}
+		for _, tc := range diffControls {
+			v, _, msg := MatchFieldValueVerdict("note", tc.rec, tc.live, opts)
+			require.Equal(t, VerdictDifferent, v, "%s must stay VerdictDifferent: %s", tc.name, msg)
+		}
+	})
+
+	// Rule 2: Ordered LCS comparison (not a bag-of-words set and not strict
+	// position-by-position).
+	t.Run("ordered_lcs_scrambled_vs_shifted_template", func(t *testing.T) {
+		// Same 16 words in reversed order (+ a known ID): bag-of-words overlap
+		// is ~94%, but ordered LCS is 1/17 (< 50%) -> VerdictUnclear.
+		fwdWords := []string{
+			"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+			"india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+		}
+		revWords := make([]string, len(fwdWords))
+		for i := range fwdWords {
+			revWords[i] = fwdWords[len(fwdWords)-1-i]
+		}
+		recRev := strings.Join(fwdWords, " ") + " ORD-48213"
+		liveRev := strings.Join(revWords, " ") + " ORD-99999"
+		vRev, _, msgRev := MatchFieldValueVerdict("body", recRev, liveRev, opts)
+		require.Equal(t, VerdictUnclear, vRev, "reversed word list must be VerdictUnclear (ordered LCS < 50%%): %s", msgRev)
+
+		// Two 5 KB lorem ipsum texts drawn from the same 64-word vocabulary in
+		// different orders (bag-of-words overlap ~95%, ordered LCS < 50%) with
+		// a known token at the end -> MUST be VerdictUnclear.
+		recLorem := makeLoremText(1234567, 780) + " ORD-48213"
+		liveLorem := makeLoremText(7654321, 780) + " ORD-99999"
+		require.Greater(t, len(recLorem), 5000)
+		require.Greater(t, len(liveLorem), 5000)
+		vLorem, _, msgLorem := MatchFieldValueVerdict("body", recLorem, liveLorem, opts)
+		require.Equal(t, VerdictUnclear, vLorem, "5KB differently ordered lorem texts must be VerdictUnclear: %s", msgLorem)
+
+		// Longer name shifts all subsequent positions (position-by-position
+		// would match only 1/11), but ordered LCS matches 8/11 (> 50%) -> NOT
+		// differing free text -> swapped known order number stays VerdictDifferent.
+		vShift, _, msgShift := MatchFieldValueVerdict(
+			"message",
+			"Dear Sir, your order 482130 is ready for pickup today",
+			"Dear Alexandra Catherine, your order 482140 is ready for pickup today",
+			opts,
+		)
+		require.Equal(t, VerdictDifferent, vShift, "shifted shared template with known order swap must stay VerdictDifferent: %s", msgShift)
+	})
+
+	// Regression guards: disallowed weak inbound pairs in whitespace text,
+	// JSON-vs-prose and KV-vs-prose format mismatches with a known token, and
+	// >128-byte texts with differing public caller IPs in key=value pairs must
+	// all stay VerdictDifferent.
+	t.Run("disallowed_weak_pair_format_mismatch_and_caller_ip_guards", func(t *testing.T) {
+		// 1. Disallowed weak learned pair (< 6 bytes) in whitespace-separated
+		// non-k=v text must NOT fall through the < 6-byte skip.
+		weakOpts := Options{
+			RecordedAt: recAt,
+			Now:        now,
+			IsKnownValue: func(v string) bool {
+				return v == "100" || v == "200"
+			},
+			IsInboundPair: func(r, l string) bool {
+				return r == "100" && l == "200"
+			},
+		}
+		vWeak, _, msgWeak := MatchFieldValueVerdict("note", "amount: 100 #1", "amount: 200 #1", weakOpts)
+		require.Equal(t, VerdictDifferent, vWeak, "disallowed weak pair in whitespace text must stay VerdictDifferent: %s", msgWeak)
+
+		// 2. JSON-vs-prose and KV-vs-prose format mismatches with a known ID
+		// must NOT be bypassed by differing-free-text short-circuit.
+		recJSON := `{"order": "ORD-48213", "status": "paid", "region": "us", "tier": "pro", "note": "alpha beta"}`
+		liveProse := "Completely different plain prose sentence without any matching json keys or order tokens at all"
+		vJSONProse, _, msgJP := MatchFieldValueVerdict("payload", recJSON, liveProse, opts)
+		require.Equal(t, VerdictDifferent, vJSONProse, "JSON-vs-prose with known token must stay VerdictDifferent: %s", msgJP)
+		vProseJSON, _, msgPJ := MatchFieldValueVerdict("payload", liveProse, recJSON, opts)
+		require.Equal(t, VerdictDifferent, vProseJSON, "prose-vs-JSON with known token must stay VerdictDifferent: %s", msgPJ)
+
+		recKV := "order=ORD-48213 status=paid region=us tier=pro channel=web"
+		vKVProse, _, msgKP := MatchFieldValueVerdict("payload", recKV, liveProse, opts)
+		require.Equal(t, VerdictDifferent, vKVProse, "KV-vs-prose with known token must stay VerdictDifferent: %s", msgKP)
+		vProseKV, _, msgPK := MatchFieldValueVerdict("payload", liveProse, recKV, opts)
+		require.Equal(t, VerdictDifferent, vProseKV, "prose-vs-KV with known token must stay VerdictDifferent: %s", msgPK)
+
+		// 3. >128-byte text with differing public caller IPs in key=value pairs
+		// must still hit Step (3c) matchKeyValueCallerAddrText -> VerdictDifferent.
+		padRec := "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor "
+		padLive := "zulu yankee xray whiskey victor uniform tango sierra romeo quebec papa oscar november mike lima kilo juliet india hotel golf foxtrot echo "
+		recIP := padRec + "client=8.8.8.8"
+		liveIP := padLive + "client=1.1.1.1"
+		require.Greater(t, len(recIP), 128)
+		require.Greater(t, len(liveIP), 128)
+		vIP, _, msgIP := MatchFieldValueVerdict("log", recIP, liveIP, Options{RecordedAt: recAt, Now: now})
+		require.Equal(t, VerdictDifferent, vIP, ">128B text with differing public caller IP in k=v must stay VerdictDifferent: %s", msgIP)
+	})
+
+	// Distinct ReasonMostlyDifferentText vs same-template-with-different-dates,
+	// plus >600-word and >1200-word full-text (no truncation) guards.
+	t.Run("reason_mostly_different_text_and_no_word_truncation", func(t *testing.T) {
+		// Short (<=128B, Step 3d) and long (>128B, Step 2c) differing texts
+		// both return ReasonMostlyDifferentText.
+		vShort, _, rShort := MatchFieldValueVerdict("prompt",
+			"Summarize quarterly revenue growth across northern stores",
+			"Translate medical dosage charts into spoken French audio",
+			opts,
+		)
+		require.Equal(t, VerdictUnclear, vShort)
+		require.Equal(t, ReasonMostlyDifferentText, rShort)
+
+		vLong, _, rLong := MatchFieldValueVerdict("prompt",
+			makeLoremText(11111, 200),
+			makeLoremText(22222, 200),
+			opts,
+		)
+		require.Equal(t, VerdictUnclear, vLong)
+		require.Equal(t, ReasonMostlyDifferentText, rLong)
+
+		// Same template with different embedded dates returns its specific
+		// reason, NOT ReasonMostlyDifferentText (so parsers can rank it above
+		// unrelated differing prompts).
+		vDate, _, rDate := MatchFieldValueVerdict("prompt",
+			"Summarize quarterly revenue report generated on 2026-12-24 10:00:00 for board",
+			"Summarize quarterly revenue report generated on 2026-12-25 11:00:00 for board",
+			opts,
+		)
+		require.Equal(t, VerdictUnclear, vDate)
+		require.Equal(t, "same template with different embedded dates", rDate)
+		require.NotEqual(t, ReasonMostlyDifferentText, rDate)
+
+		// >600 words and >1200 words (crossing the 1024-word stack threshold):
+		// first 50/100 words differ, remaining 600/1150 words are identical
+		// except a swapped known order ID in the tail -> MUST NOT truncate,
+		// MUST NOT return ReasonMostlyDifferentText, MUST refuse as VerdictDifferent.
+		for _, tc := range []struct {
+			name       string
+			diffHead   int
+			sharedTail int
+		}{
+			{"over_600_words_tail_known_swap", 50, 600},
+			{"over_1200_words_tail_known_swap", 100, 1150},
+		} {
+			headA := makeLoremText(33333, tc.diffHead)
+			headB := makeLoremText(44444, tc.diffHead)
+			sharedTail := makeLoremText(55555, tc.sharedTail)
+			recFull := headA + " " + sharedTail + " ORD-48213"
+			liveFull := headB + " " + sharedTail + " ORD-99999"
+			vFull, _, rFull := MatchFieldValueVerdict("body", recFull, liveFull, opts)
+			require.Equal(t, VerdictDifferent, vFull, "%s must refuse known tail swap (got reason=%q)", tc.name, rFull)
+		}
+	})
+
+	// Shared-vocabulary (182-word) texts of 30 and 400 words + same-subject
+	// English texts with 6+-letter words in IsKnownRecordedValue.
+	t.Run("shared_182_vocab_and_same_subject_english_unclear", func(t *testing.T) {
+		rec30 := makeVocabText(9001, 182, 30)
+		live30 := makeVocabText(9002, 182, 30)
+		rec400 := makeVocabText(9003, 182, 400)
+		live400 := makeVocabText(9004, 182, 400)
+
+		ksVocab := NewKnownSet()
+		ksVocab.AddRequestTokensFromText(rec30)
+		ksVocab.AddRequestTokensFromText(rec400)
+		ksVocab.AddAnswerTokensFromText(rec30)
+		ksVocab.AddAnswerTokensFromText(rec400)
+		ksVocab.AddRequestTokensFromText("database latency replication failover checkpoint storage throughput partition")
+		ksVocab.AddAnswerTokensFromText("database latency replication failover checkpoint storage throughput partition")
+		ksVocab.Freeze()
+
+		vocabOpts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ksVocab.FromOutside,
+			IsKnownRecordedValue: ksVocab.InRecordedSet,
+		}
+
+		v30, _, r30 := MatchFieldValueVerdict("body", rec30, live30, vocabOpts)
+		require.Equal(t, VerdictUnclear, v30, "30-word 182-vocab pair must be VerdictUnclear: %s", r30)
+		require.Equal(t, ReasonMostlyDifferentText, r30)
+
+		v400, _, r400 := MatchFieldValueVerdict("body", rec400, live400, vocabOpts)
+		require.Equal(t, VerdictUnclear, v400, "400-word 182-vocab pair must be VerdictUnclear: %s", r400)
+		require.Equal(t, ReasonMostlyDifferentText, r400)
+
+		// Two real English texts about the same subject sharing domain words
+		// (database, latency, replication, failover, checkpoint, storage) in
+		// different sentences with those 6+-letter words in IsKnownRecordedValue.
+		recEng := "During peak load the database storage engine delayed checkpoint writes while replication lagged behind primary nodes causing higher tail latency before failover completed."
+		liveEng := "Engineers tuned failover thresholds after storage throughput dropped and checkpoint compaction paused replication streams across every regional database shard under elevated latency."
+		vEng, _, rEng := MatchFieldValueVerdict("summary", recEng, liveEng, vocabOpts)
+		require.Equal(t, VerdictUnclear, vEng, "same-subject English texts with known domain words must be VerdictUnclear: %s", rEng)
+	})
+
+	// Long template mails (280 & 400 words) with 6 changed words (name at start,
+	// known 8-digit order ID in middle, date at end), short recorded-only piece
+	// exclusion (<= 9 chars), dates-never-known (even at 10 chars), and email /
+	// phone refusal.
+	t.Run("long_mail_unique_anchors_short_scope_dates_and_contacts", func(t *testing.T) {
+		buildLongMail := func(totalWords int, name, orderID, items, city, dateStr string) string {
+			head := fmt.Sprintf("Dear %s, thank you for your message.", name)
+			mid := fmt.Sprintf("Your order %s has %s items and ships to %s with the next van.", orderID, items, city)
+			tail := fmt.Sprintf("Delivery is scheduled for %s and needs no answer.", dateStr)
+			used := len(strings.Fields(head)) + len(strings.Fields(mid)) + len(strings.Fields(tail))
+			padN := totalWords - used
+			if padN < 20 {
+				padN = 20
+			}
+			// Unique-rich body prose (drawn from 400 distinct words so unique-anchor
+			// scaling mirrors real natural-language mail paragraphs).
+			padWords := make([]string, padN)
+			for i := 0; i < padN; i++ {
+				padWords[i] = fmt.Sprintf("clause%dterm", i+1)
+			}
+			half := padN / 2
+			return head + " " + strings.Join(padWords[:half], " ") + " " + mid + " " + strings.Join(padWords[half:], " ") + " " + tail
+		}
+
+		// (a) 400-word mail & (b) 280-word mail: 6 words differ (name at start,
+		// known 8-digit order ID in middle, date at end) -> MUST stay VerdictDifferent
+		// when the 8-digit order ID is in IsKnownValue (open test request/answer).
+		for _, size := range []int{280, 400} {
+			recMail := buildLongMail(size, "Ada Lovelace", "48213377", "3", "London", "2026-12-28")
+			liveMail := buildLongMail(size, "Alan Turing", "59930412", "7", "Berlin", "2027-01-03")
+			ksOutside := NewKnownSet()
+			ksOutside.AddInbound("48213377")
+			ksOutside.AddInbound("59930412")
+			ksOutside.Freeze()
+			outsideOpts := Options{
+				RecordedAt:           recAt,
+				Now:                  now,
+				IsKnownValue:         ksOutside.FromOutside,
+				IsKnownRecordedValue: ksOutside.InRecordedSet,
+			}
+			v, _, msg := MatchFieldValueVerdict("mail", recMail, liveMail, outsideOpts)
+			require.Equal(t, VerdictDifferent, v, "long %d-word mail with outside known 8-digit order ID must stay VerdictDifferent: %s", size, msg)
+		}
+
+		// (c) 6-digit random number in IsKnownRecordedValue ONLY (NOT in IsKnownValue)
+		// inside a >= 5-word shipping mail -> MUST return VerdictUnclear.
+		ksRecOnly := NewKnownSet()
+		ksRecOnly.AddRequestScalar("482133")
+		ksRecOnly.AddRequestScalar("599304")
+		ksRecOnly.AddRequestScalar("2026-12-28")
+		ksRecOnly.AddRequestScalar("28.12.2026")
+		ksRecOnly.AddRequestScalar("12/28/2026")
+		ksRecOnly.AddRequestScalar("2026/12/28")
+		ksRecOnly.AddRequestScalar("20261228")
+		ksRecOnly.AddRequestScalar("anna.smith@example.com")
+		ksRecOnly.AddRequestScalar("peter.jones@example.com")
+		ksRecOnly.AddRequestScalar("41555512345")
+		ksRecOnly.AddRequestScalar("91987654321")
+		ksRecOnly.Freeze()
+		recOnlyOpts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ksRecOnly.FromOutside,   // empty!
+			IsKnownRecordedValue: ksRecOnly.InRecordedSet, // populated!
+		}
+		vShortRecOnly, _, msgShortRecOnly := MatchFieldValueVerdict(
+			"mail",
+			"Dear Ada, thank you for your order 482133 packed today with code a1b2c3d4e5f6.",
+			"Dear Ada, thank you for your order 599304 packed today with code z9y8x7w6v5u4.",
+			recOnlyOpts,
+		)
+		require.Equal(t, VerdictUnclear, vShortRecOnly, "6-digit number in IsKnownRecordedValue only must be VerdictUnclear: %s", msgShortRecOnly)
+
+		// (d) 10-char and 8-char dates in KnownSet (even in IsKnownValue!) inside
+		// a >= 5-word text -> MUST return VerdictUnclear.
+		ksDates := NewKnownSet()
+		for _, d := range []string{"2026-12-28", "28.12.2026", "12/28/2026", "2026/12/28", "20261228", "2027-01-03", "03.01.2027", "01/03/2027", "2027/01/03", "20270103"} {
+			ksDates.AddInbound(d)
+			ksDates.AddRequestScalar(d)
+		}
+		ksDates.Freeze()
+		dateOpts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ksDates.FromOutside,
+			IsKnownRecordedValue: ksDates.InRecordedSet,
+		}
+		for _, pair := range [][2]string{
+			{"2026-12-28", "2027-01-03"},
+			{"28.12.2026", "03.01.2027"},
+			{"12/28/2026", "01/03/2027"},
+			{"2026/12/28", "2027/01/03"},
+			{"20261228", "20270103"},
+		} {
+			vDate, _, msgDate := MatchFieldValueVerdict(
+				"mail",
+				"Parcel #4412 should reach you on "+pair[0]+" at the latest.",
+				"Parcel #4412 should reach you on "+pair[1]+" at the latest.",
+				dateOpts,
+			)
+			require.Equal(t, VerdictUnclear, vDate, "date %q vs %q inside >=5-word text must never be known: %s", pair[0], pair[1], msgDate)
+		}
+
+		// (e) Different customer e-mail or 11-digit phone number (from
+		// IsKnownRecordedValue) inside a >= 5-word text -> MUST stay VerdictDifferent.
+		vEmail, _, msgEmail := MatchFieldValueVerdict(
+			"mail",
+			"Parcel #4412 copy sent to anna.smith@example.com for pickup today.",
+			"Parcel #4412 copy sent to peter.jones@example.com for pickup today.",
+			recOnlyOpts,
+		)
+		require.Equal(t, VerdictDifferent, vEmail, "swapped recorded e-mail inside >=5-word text must stay VerdictDifferent: %s", msgEmail)
+
+		vPhone, _, msgPhone := MatchFieldValueVerdict(
+			"mail",
+			"Parcel #4412 driver will call 41555512345 before arrival today.",
+			"Parcel #4412 driver will call 91987654321 before arrival today.",
+			recOnlyOpts,
+		)
+		require.Equal(t, VerdictDifferent, vPhone, "swapped recorded phone number inside >=5-word text must stay VerdictDifferent: %s", msgPhone)
+	})
+}
+
+func TestBitParallelLCSMatchesExactDP(t *testing.T) {
+	exactDP := func(a, b []uint64) int {
+		prev := make([]int, len(b)+1)
+		curr := make([]int, len(b)+1)
+		for i := range a {
+			curr[0] = 0
+			for j := range b {
+				if a[i] == b[j] {
+					curr[j+1] = prev[j] + 1
+				} else if prev[j+1] >= curr[j] {
+					curr[j+1] = prev[j+1]
+				} else {
+					curr[j+1] = curr[j]
+				}
+			}
+			prev, curr = curr, prev
+		}
+		return prev[len(b)]
+	}
+	x := uint64(0x9e3779b97f4a7c15)
+	nextRand := func() uint64 {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		return x
+	}
+	lengths := []int{1, 2, 7, 63, 64, 65, 127, 128, 129, 255, 256, 300}
+	for _, n := range lengths {
+		for trial := 0; trial < 10; trial++ {
+			alpha := uint64(3 + (trial*7)%40)
+			m := 1 + int(nextRand()%uint64(n))
+			a := make([]uint64, m)
+			b := make([]uint64, n)
+			for i := range a {
+				a[i] = 1 + (nextRand() % alpha)
+			}
+			for j := range b {
+				b[j] = 1 + (nextRand() % alpha)
+			}
+			got := bitParallelLCS300(a, b)
+			want := exactDP(a, b)
+			require.Equal(t, want, got, "mismatch for m=%d n=%d alpha=%d", m, n, alpha)
+		}
+	}
+}
+
+func BenchmarkOrderedFreeText5KBHex(b *testing.B) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	ks := NewKnownSet()
+	ks.AddInbound("1")
+	ks.AddInbound("9")
+	ks.Freeze()
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
+	recText := makeBulkHexText(202, 78, "1")  // ~5.1 KB
+	liveText := makeBulkHexText(101, 78, "9") // ~5.1 KB
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		MatchFieldValueVerdict("body", recText, liveText, opts)
+	}
+}
+
+func BenchmarkOrderedFreeText5KBLorem(b *testing.B) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	ks := NewKnownSet()
+	ks.AddInbound("ORD-48213")
+	ks.Freeze()
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
+	recText := makeLoremText(1234567, 780) + " ORD-48213"  // ~5.1 KB (>300 words -> anchor path)
+	liveText := makeLoremText(7654321, 780) + " ORD-99999" // ~5.1 KB
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		MatchFieldValueVerdict("body", recText, liveText, opts)
+	}
+}
+
+func BenchmarkOrderedFreeText300WordsLorem(b *testing.B) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	ks := NewKnownSet()
+	ks.AddInbound("ORD-48213")
+	ks.Freeze()
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
+	recText := makeLoremText(1234567, 290) + " ORD-48213"  // ~2 KB (<=300 words -> exact DP path)
+	liveText := makeLoremText(7654321, 290) + " ORD-99999" // ~2 KB
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		MatchFieldValueVerdict("body", recText, liveText, opts)
+	}
+}
+
+func BenchmarkOrderedFreeText400Words182Vocab(b *testing.B) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	recText := makeVocabText(9003, 182, 400)
+	liveText := makeVocabText(9004, 182, 400)
+	ks := NewKnownSet()
+	ks.AddRequestTokensFromText(recText)
+	ks.Freeze()
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		MatchFieldValueVerdict("body", recText, liveText, opts)
+	}
+}
