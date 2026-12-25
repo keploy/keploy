@@ -1341,6 +1341,10 @@ func stripBalancedOuterParens(s string) string {
 	return s
 }
 
+func isSQLFuncNameByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
 func isBalancedSingleSQLCall(s string, open int) bool {
 	if open <= 0 || !strings.HasSuffix(s, ")") {
 		return false
@@ -1350,8 +1354,7 @@ func isBalancedSingleSQLCall(s string, open int) bool {
 		return false
 	}
 	for i := 0; i < len(fn); i++ {
-		c := fn[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.') {
+		if !isSQLFuncNameByte(fn[i]) {
 			return false
 		}
 	}
@@ -1533,6 +1536,9 @@ func bareCalendarUnitFromFieldName(fieldName string) bareCalendarUnit {
 			return u
 		}
 		stripped := stripBalancedOuterParens(fieldName)
+		if !strings.ContainsAny(stripped, "()") {
+			return bareCalendarUnitFromWords(stripped)
+		}
 		open := strings.IndexByte(stripped, '(')
 		if !isBalancedSingleSQLCall(stripped, open) {
 			return bareCalendarUnitNone

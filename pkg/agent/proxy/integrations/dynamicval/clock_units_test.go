@@ -894,16 +894,21 @@ func main() {
 	require.Greater(t, parentHourOfDayMisclass, 0, "expected hour_of_day day-of-month misclassification check to exercise")
 	t.Logf("COMPARED_MONOTONE_CASES=%d parent=%s", totalCases, partAParentSHA)
 
-	if hasCommit(frozenBaseSHA) {
-		baseVerdicts := runFrozen(frozenBaseSHA, "frozen_base")
-		for key, hv := range headVerdicts {
-			bv := baseVerdicts[key]
-			if bv != VerdictDifferent.String() && hv == VerdictDifferent.String() {
-				t.Fatalf("monotone violation vs base (%s): base=%s head=%s", key, bv, hv)
-			}
-			if bv == VerdictAppMinted.String() && hv != VerdictAppMinted.String() {
-				t.Fatalf("app_minted downgrade vs base (%s): base=%s head=%s", key, bv, hv)
-			}
+	if !hasCommit(frozenBaseSHA) {
+		if os.Getenv("REQUIRE_MONOTONE_GIT") == "1" {
+			t.Fatalf("REQUIRE_MONOTONE_GIT=1 set but frozen base commit %s is unavailable in git", frozenBaseSHA)
+		}
+		t.Skipf("frozen base commit %s not available in git history", frozenBaseSHA)
+	}
+	baseVerdicts := runFrozen(frozenBaseSHA, "frozen_base")
+	for key, hv := range headVerdicts {
+		bv := baseVerdicts[key]
+		if bv != VerdictDifferent.String() && hv == VerdictDifferent.String() {
+			t.Fatalf("monotone violation vs base (%s): base=%s head=%s", key, bv, hv)
+		}
+		if bv == VerdictAppMinted.String() && hv != VerdictAppMinted.String() {
+			t.Fatalf("app_minted downgrade vs base (%s): base=%s head=%s", key, bv, hv)
 		}
 	}
+	t.Logf("COMPARED_MONOTONE_BASE_CASES=%d base=%s", totalCases, frozenBaseSHA)
 }

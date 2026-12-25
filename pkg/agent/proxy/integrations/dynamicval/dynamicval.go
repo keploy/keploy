@@ -5288,6 +5288,8 @@ afterCompactDateCheck:
 	}
 	if len(recVal) >= 1 && len(recVal) <= 10 &&
 		len(liveVal) >= 1 && len(liveVal) <= 10 &&
+		(len(recVal) == 1 || recVal[0] != '0') &&
+		(len(liveVal) == 1 || liveVal[0] != '0') &&
 		isAllDigits(recVal) && isAllDigits(liveVal) &&
 		isProcessIDFieldName(opts.FieldName) {
 		if opts.IndexIncomplete {
