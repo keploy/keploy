@@ -73,8 +73,28 @@ func TestMatchRandomCodeColumnVerdict_PositiveForms(t *testing.T) {
 		strings.Repeat("A", MaxRandomCodeColumnLen),
 		strings.Repeat("B", MaxRandomCodeColumnLen),
 		strings.Repeat("C", MaxRandomCodeColumnLen),
+		strings.Repeat("D", MaxRandomCodeColumnLen),
+		strings.Repeat("E", MaxRandomCodeColumnLen),
+		strings.Repeat("F", MaxRandomCodeColumnLen),
 	}
-	maxLenLive := strings.Repeat("D", MaxRandomCodeColumnLen)
+	maxLenLive := strings.Repeat("G", MaxRandomCodeColumnLen)
+
+	// 20 recordings with 18 distinct (90.0% >= 90%, 2 repeats): allowed.
+	rec20At90Pct := makeDeterministicCodes("0123456789", 6, 18, 710)
+	rec20At90Pct = append(rec20At90Pct, rec20At90Pct[0], rec20At90Pct[1])
+	// 40 recordings with 36 distinct (90.0% >= 90%, 4 repeats): allowed.
+	rec40At90Pct := makeDeterministicCodes("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 6, 36, 715)
+	for i := 0; i < 4; i++ {
+		rec40At90Pct = append(rec40At90Pct, rec40At90Pct[i])
+	}
+	// 2,000 six-digit order_no recordings with 2 repeats (99.9%) and with
+	// 200 repeats (exact 90.0% boundary): both allowed.
+	rec2000TwoRepeats := makeDeterministicCodes("0123456789", 6, 1998, 720)
+	rec2000TwoRepeats = append(rec2000TwoRepeats, rec2000TwoRepeats[0], rec2000TwoRepeats[1])
+	rec2000At90Pct := makeDeterministicCodes("0123456789", 6, 1800, 730)
+	for i := 0; i < 200; i++ {
+		rec2000At90Pct = append(rec2000At90Pct, rec2000At90Pct[i])
+	}
 
 	cases := []struct {
 		name      string
@@ -138,13 +158,23 @@ func TestMatchRandomCodeColumnVerdict_PositiveForms(t *testing.T) {
 			live: "z9Y8x7",
 		},
 		{
-			name: "min_boundary_3_recordings_len_4_upper",
-			rec:  []string{"XKQP", "BRTY", "LMNW"},
-			live: "DJFH",
+			name: "min_boundary_6_recordings_len_4_letters_only",
+			rec:  []string{"XKQP", "BRTY", "LMNW", "DJFH", "QRST", "VXYZ"},
+			live: "NPKM",
+		},
+		{
+			name: "min_boundary_3_recordings_len_4_alnum",
+			rec:  []string{"K7P2", "9B4M", "Z3W8"},
+			live: "M4R8",
+		},
+		{
+			name: "small_base62_nonhex_in_one_case_expands_both_cases",
+			rec:  []string{"a1Z9", "b2Y8", "c3X7"},
+			live: "z4A6",
 		},
 		{
 			name: "letters_only_small_af_sample_allows_gz_live",
-			rec:  []string{"ABCD", "BCDE", "CDEF"},
+			rec:  []string{"ABCD", "BCDE", "CDEF", "DEFA", "EFAB", "FABC"},
 			live: "GHIJ",
 		},
 		{
@@ -171,6 +201,30 @@ func TestMatchRandomCodeColumnVerdict_PositiveForms(t *testing.T) {
 			name: "max_len_boundary_256",
 			rec:  maxLenRec,
 			live: maxLenLive,
+		},
+		// >= 20 recordings: at least 90% distinct values allowed.
+		{
+			name:      "20_recordings_18_distinct_90pct_allowed_order_no",
+			fieldName: "order_no",
+			rec:       rec20At90Pct,
+			live:      "000001",
+		},
+		{
+			name: "40_recordings_36_distinct_90pct_allowed_letters_only",
+			rec:  rec40At90Pct,
+			live: "ZZZZZZ",
+		},
+		{
+			name:      "2000_recordings_2_repeats_allowed_order_no",
+			fieldName: "order_no",
+			rec:       rec2000TwoRepeats,
+			live:      "000002",
+		},
+		{
+			name:      "2000_recordings_1800_distinct_exact_90pct_allowed_order_no",
+			fieldName: "order_no",
+			rec:       rec2000At90Pct,
+			live:      "000003",
 		},
 		// Digits-on-both-sides allow-listed column/field names.
 		{
@@ -240,6 +294,24 @@ func TestMatchRandomCodeColumnVerdict_PositiveForms(t *testing.T) {
 			live:      "604281",
 		},
 		{
+			name:      "digits_both_sides_bracketed_form_order_no",
+			fieldName: "order[order_no]",
+			rec:       []string{"482913", "105577", "739104"},
+			live:      "604281",
+		},
+		{
+			name:      "digits_both_sides_nested_bracketed_form_order_no",
+			fieldName: "items[0][order_no]",
+			rec:       []string{"482913", "105577", "739104"},
+			live:      "604281",
+		},
+		{
+			name:      "digits_both_sides_array_indexed_order_no",
+			fieldName: "order_no[0]",
+			rec:       []string{"482913", "105577", "739104"},
+			live:      "604281",
+		},
+		{
 			name:      "digits_both_sides_exact_id",
 			fieldName: "id",
 			rec:       []string{"482913", "105577", "739104"},
@@ -279,8 +351,38 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		strings.Repeat("A", MaxRandomCodeColumnLen+1),
 		strings.Repeat("B", MaxRandomCodeColumnLen+1),
 		strings.Repeat("C", MaxRandomCodeColumnLen+1),
+		strings.Repeat("D", MaxRandomCodeColumnLen+1),
+		strings.Repeat("E", MaxRandomCodeColumnLen+1),
+		strings.Repeat("F", MaxRandomCodeColumnLen+1),
 	}
-	overMaxLive := strings.Repeat("D", MaxRandomCodeColumnLen+1)
+	overMaxLive := strings.Repeat("G", MaxRandomCodeColumnLen+1)
+
+	// Repeat-cap negative boundaries (< 20 -> all different; >= 20 -> >= 90%):
+	// - 19 recordings with 1 repeat (below 20 -> 0 repeats allowed): refused.
+	// - 20 recordings with 17 distinct (85% < 90%, 3 repeats): refused.
+	// - 20 recordings with 1 value appearing 4 times (17 distinct, 3 repeats): refused.
+	// - 29 recordings with 26 distinct (89.66% < 90%, 3 repeats): refused.
+	// - 2,000 recordings with 1,799 distinct (89.95% < 90%, 201 repeats): refused.
+	// - 20 recordings with 18 distinct where live equals a repeated value: refused.
+	// - 20 recordings with 18 distinct where a repeated value is known: refused.
+	rec19OneRepeat := makeDeterministicCodes("0123456789", 6, 18, 810)
+	rec19OneRepeat = append(rec19OneRepeat, rec19OneRepeat[0])
+	rec19LettersOneRepeat := makeDeterministicCodes("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 6, 18, 815)
+	rec19LettersOneRepeat = append(rec19LettersOneRepeat, rec19LettersOneRepeat[0])
+	rec20Under90Pct := makeDeterministicCodes("0123456789", 6, 17, 820)
+	rec20Under90Pct = append(rec20Under90Pct, rec20Under90Pct[0], rec20Under90Pct[1], rec20Under90Pct[2])
+	rec20QuadRepeat := makeDeterministicCodes("0123456789", 6, 17, 825)
+	rec20QuadRepeat = append(rec20QuadRepeat, rec20QuadRepeat[0], rec20QuadRepeat[0], rec20QuadRepeat[0])
+	rec29Under90Pct := makeDeterministicCodes("0123456789", 6, 26, 828)
+	rec29Under90Pct = append(rec29Under90Pct, rec29Under90Pct[0], rec29Under90Pct[1], rec29Under90Pct[2])
+	rec2000Under90Pct := makeDeterministicCodes("0123456789", 6, 1799, 830)
+	for i := 0; i < 201; i++ {
+		rec2000Under90Pct = append(rec2000Under90Pct, rec2000Under90Pct[i])
+	}
+	rec20At90Pct := makeDeterministicCodes("0123456789", 6, 18, 840)
+	rec20At90Pct = append(rec20At90Pct, rec20At90Pct[0], rec20At90Pct[1])
+
+	sixLetters := []string{"XKQPMZ", "BRTYVN", "LMNWPQ", "QRSTUV", "WXYZAB", "CDEFGH"}
 
 	cases := []struct {
 		name    string
@@ -289,7 +391,33 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		live    string
 		opts    Options
 	}{
-		// Mandatory counter-rows for letters/alnum.
+		// Mandatory counter-rows for letters-only minimum (< 6 recordings).
+		{
+			name:    "counter_letters_only_3_statuses_open_done_paid_void_refused",
+			isWrite: true,
+			rec:     []string{"open", "done", "paid"},
+			live:    "void",
+		},
+		{
+			name:    "counter_letters_only_3_uppercase_statuses_refused",
+			isWrite: true,
+			rec:     []string{"ACTIVE", "PAUSED", "CLOSED"},
+			live:    "LOCKED",
+		},
+		{
+			name:    "counter_letters_only_5_recordings_refused",
+			isWrite: true,
+			rec:     []string{"open", "done", "paid", "sent", "held"},
+			live:    "void",
+		},
+		{
+			name:    "counter_letters_only_6_case_variants_of_two_words_refused",
+			isWrite: true,
+			rec:     []string{"OPEN", "open", "Open", "DONE", "done", "Done"},
+			live:    "VOID",
+		},
+
+		// Mandatory counter-rows for repeats and < 100 / > 1% thresholds.
 		{
 			name:    "counter_status_repeated_value",
 			isWrite: true,
@@ -311,70 +439,110 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "counter_names_different_lengths",
 			isWrite: true,
-			rec:     []string{"Alice", "Bob", "Charlie", "Diana"},
+			rec:     []string{"Alice", "Bob", "Charlie", "Diana", "Edward", "Fiona"},
 			live:    "Grace",
 		},
 		{
 			name:    "counter_titlecase_names_same_length_4",
 			isWrite: true,
-			rec:     []string{"John", "Mary", "Paul"},
+			rec:     []string{"John", "Mary", "Paul", "Mark", "Liam", "Noah"},
 			live:    "Jane",
 		},
 		{
 			name:    "counter_titlecase_names_same_length_5",
 			isWrite: true,
-			rec:     []string{"Alice", "Carol", "Diana"},
+			rec:     []string{"Alice", "Carol", "Diana", "Helen", "Julia", "Nadia"},
 			live:    "Grace",
 		},
 		{
 			name:    "counter_two_recordings_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN"},
-			live:    "LMNWPQ",
+			rec:     []string{"K7P2QX", "9B4M2L"},
+			live:    "Z3W8RT",
 		},
 		{
 			name:    "counter_one_recording_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ"},
-			live:    "LMNWPQ",
+			rec:     []string{"K7P2QX"},
+			live:    "Z3W8RT",
 		},
 		{
 			name:    "counter_zero_recordings_refused",
 			isWrite: true,
 			rec:     nil,
-			live:    "LMNWPQ",
+			live:    "Z3W8RT",
 		},
 		{
 			name:    "counter_three_recordings_with_duplicate",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "XKQPMZ"},
-			live:    "LMNWPQ",
+			rec:     []string{"K7P2QX", "9B4M2L", "K7P2QX"},
+			live:    "Z3W8RT",
 		},
 		{
-			name:    "counter_case_variant_duplicates_of_one_word",
+			name:    "counter_19_recordings_1_repeat_refused",
 			isWrite: true,
-			rec:     []string{"ACTIVE", "active", "Active"},
-			live:    "PAUSED",
+			rec:     rec19OneRepeat,
+			live:    "000001",
+			opts:    Options{FieldName: "order_no"},
 		},
 		{
-			name:    "counter_case_variant_duplicates_of_two_words",
+			name:    "counter_19_letters_1_repeat_refused",
 			isWrite: true,
-			rec:     []string{"ACTIVE", "active", "PAUSED", "paused"},
-			live:    "CLOSED",
-		},
-		{
-			name:    "counter_many_recordings_with_late_duplicate",
-			isWrite: true,
-			rec:     append(makeDeterministicCodes("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 6, 20, 777), "AAAAAA", "AAAAAA"),
+			rec:     rec19LettersOneRepeat,
 			live:    "ZZZZZZ",
+		},
+		{
+			name:    "counter_20_recordings_17_distinct_under_90pct_refused",
+			isWrite: true,
+			rec:     rec20Under90Pct,
+			live:    "000001",
+			opts:    Options{FieldName: "order_no"},
+		},
+		{
+			name:    "counter_20_recordings_quad_repeat_under_90pct_refused",
+			isWrite: true,
+			rec:     rec20QuadRepeat,
+			live:    "000001",
+			opts:    Options{FieldName: "order_no"},
+		},
+		{
+			name:    "counter_29_recordings_26_distinct_under_90pct_refused",
+			isWrite: true,
+			rec:     rec29Under90Pct,
+			live:    "000001",
+			opts:    Options{FieldName: "order_no"},
+		},
+		{
+			name:    "counter_2000_recordings_1799_distinct_under_90pct_refused",
+			isWrite: true,
+			rec:     rec2000Under90Pct,
+			live:    "000001",
+			opts:    Options{FieldName: "order_no"},
+		},
+		{
+			name:    "counter_20_recordings_live_equals_repeated_value_refused",
+			isWrite: true,
+			rec:     rec20At90Pct,
+			live:    rec20At90Pct[0],
+			opts:    Options{FieldName: "order_no"},
+		},
+		{
+			name:    "counter_20_recordings_known_repeated_value_refused",
+			isWrite: true,
+			rec:     rec20At90Pct,
+			live:    "000001",
+			opts: Options{
+				FieldName:    "order_no",
+				IsKnownValue: func(v string) bool { return v == rec20At90Pct[0] },
+			},
 		},
 
 		// Static-entity classes from dynamicval must stay refused.
 		{
 			name:    "static_entity_tenant_suffix_refused",
 			isWrite: true,
-			rec:     []string{"tenantA", "tenantB", "tenantC"},
-			live:    "tenantD",
+			rec:     []string{"tenantA", "tenantB", "tenantC", "tenantD", "tenantE", "tenantF"},
+			live:    "tenantG",
 		},
 		{
 			name:    "static_entity_fiscal_quarter_refused",
@@ -459,6 +627,34 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 			rec:     []string{"1001", "2002", "3003"},
 			live:    "4004",
 			opts:    Options{FieldName: "customer.id"},
+		},
+		{
+			name:    "digits_counter_bracketed_order_id_refused",
+			isWrite: true,
+			rec:     []string{"1001", "2002", "3003"},
+			live:    "4004",
+			opts:    Options{FieldName: "order[id]"},
+		},
+		{
+			name:    "digits_counter_bracketed_order_customer_id_refused",
+			isWrite: true,
+			rec:     []string{"1001", "2002", "3003"},
+			live:    "4004",
+			opts:    Options{FieldName: "order[customer_id]"},
+		},
+		{
+			name:    "digits_counter_delimiter_inside_brackets_refused",
+			isWrite: true,
+			rec:     []string{"1001", "2002", "3003"},
+			live:    "4004",
+			opts:    Options{FieldName: "total[x.code]"},
+		},
+		{
+			name:    "digits_counter_unbalanced_brackets_refused",
+			isWrite: true,
+			rec:     []string{"1001", "2002", "3003"},
+			live:    "4004",
+			opts:    Options{FieldName: "order[order_no"},
 		},
 		{
 			name:    "digits_counter_underscore_id_refused",
@@ -547,12 +743,26 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 			live:    "604281",
 			opts:    Options{FieldName: "sha256_code"},
 		},
+		{
+			name:    "digits_counter_bracketed_denied_digest_sha256_code_refused",
+			isWrite: true,
+			rec:     []string{"482913", "105577", "739104"},
+			live:    "604281",
+			opts:    Options{FieldName: "order[sha256_code]"},
+		},
+		{
+			name:    "bracketed_denied_digest_payload_sha256_refused",
+			isWrite: true,
+			rec:     []string{"a1b2c3d4", "e5f60718", "9a0b1c2d"},
+			live:    "3e4f5a6b",
+			opts:    Options{FieldName: "payload[sha256]"},
+		},
 
 		// Writes-only enforcement.
 		{
 			name:    "read_call_always_refused",
 			isWrite: false,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ", "QRSTUV"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 		},
 
@@ -560,19 +770,19 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "len_3_too_short",
 			isWrite: true,
-			rec:     []string{"ABC", "DEF", "GHI"},
-			live:    "JKL",
+			rec:     []string{"A1B", "C2D", "E3F"},
+			live:    "G4H",
 		},
 		{
 			name:    "live_len_shorter_than_recorded",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHK",
 		},
 		{
 			name:    "live_len_longer_than_recorded",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKSZ",
 		},
 		{
@@ -604,25 +814,25 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "upper_column_lower_live_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "djfhks",
 		},
 		{
 			name:    "lower_column_upper_live_refused",
 			isWrite: true,
-			rec:     []string{"xkqpmz", "brtyvn", "lmnwpq"},
+			rec:     []string{"xkqpmz", "brtyvn", "lmnwpq", "qrstuv", "wxyzab", "cdefgh"},
 			live:    "DJFHKS",
 		},
 		{
 			name:    "letters_only_column_alnum_live_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "K7P2QX",
 		},
 		{
 			name:    "letters_only_column_digits_live_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "847291",
 		},
 		{
@@ -634,19 +844,19 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "hyphen_in_recorded_refused",
 			isWrite: true,
-			rec:     []string{"XKQ-MZ", "BRT-VN", "LMN-PQ"},
-			live:    "DJF-KS",
+			rec:     []string{"K7P-QX", "9B4-2L", "Z3W-RT"},
+			live:    "M4R-Q1",
 		},
 		{
 			name:    "underscore_in_live_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJF_KS",
 		},
 		{
 			name:    "space_in_live_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJF KS",
 		},
 		{
@@ -660,7 +870,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "live_equals_recorded_value_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "BRTYVN",
 		},
 
@@ -668,7 +878,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "known_recorded_value_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				IsKnownValue: func(v string) bool { return v == "BRTYVN" },
@@ -677,7 +887,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "known_live_value_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				IsKnownValue: func(v string) bool { return v == "DJFHKS" },
@@ -686,7 +896,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "known_live_in_other_recording_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				IsKnownRecordedValue: func(v string) bool { return v == "DJFHKS" },
@@ -695,7 +905,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "live_seen_clear_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				SeenClear: func(v string) bool { return v == "DJFHKS" },
@@ -704,7 +914,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "rec_clear_count_gt1_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				RecClearCount: func(v string) int {
@@ -718,7 +928,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "live_clear_count_gt1_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				LiveClearCount: func(v string) int {
@@ -732,7 +942,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "inbound_field_value_on_recorded_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				FieldName: "code",
@@ -744,7 +954,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "inbound_field_value_on_live_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				FieldName: "code",
@@ -756,7 +966,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "incomplete_index_fails_closed",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				IndexIncomplete: true,
@@ -774,7 +984,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "denied_digest_field_checksum_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				FieldName: "checksum",
@@ -783,7 +993,7 @@ func TestMatchRandomCodeColumnVerdict_CounterRowsAndRefusals(t *testing.T) {
 		{
 			name:    "denied_iban_field_refused",
 			isWrite: true,
-			rec:     []string{"XKQPMZ", "BRTYVN", "LMNWPQ"},
+			rec:     sixLetters,
 			live:    "DJFHKS",
 			opts: Options{
 				FieldName: "account_iban",
@@ -897,16 +1107,18 @@ func TestRandomCodeColumn_KnownSetInterleavedCreateThenSelect(t *testing.T) {
 	assertRandomCodeVerdict(t, "live_from_other_recording", true, recCodes, "OTHER9", optsLatest, VerdictDifferent)
 	assertRandomCodeVerdict(t, "live_from_answer", true, recCodes, "ANSWR1", optsLatest, VerdictDifferent)
 	assertRandomCodeVerdict(t, "live_from_inbound", true, recCodes, "INBND1", optsLatest, VerdictDifferent)
-	assertRandomCodeVerdict(t, "recorded_contains_answer", true, []string{"XKQPMZ", "ANSWR1", "LMNWPQ"}, "DJFHKS", optsLatest, VerdictDifferent)
-	assertRandomCodeVerdict(t, "recorded_contains_inbound", true, []string{"XKQPMZ", "INBND1", "LMNWPQ"}, "DJFHKS", optsLatest, VerdictDifferent)
+	assertRandomCodeVerdict(t, "recorded_contains_answer", true, []string{"XKQPMZ", "ANSWR1", "K7P2QX"}, "DJFHKS", optsLatest, VerdictDifferent)
+	assertRandomCodeVerdict(t, "recorded_contains_inbound", true, []string{"XKQPMZ", "INBND1", "K7P2QX"}, "DJFHKS", optsLatest, VerdictDifferent)
 }
 
 func TestRandomCodeColumn_ShapeOnlyPrepAndPerTestIsolation(t *testing.T) {
 	t.Parallel()
 
+	sixLetters := []string{"XKQPMZ", "BRTYVN", "LMNWPQ", "QRSTUV", "WXYZAB", "CDEFGH"}
+
 	// Shape-only preparation (no origin hooks at prepare time) must still
 	// enforce origin hooks, field name changes, and incomplete index on MatchLive.
-	col := PrepareRandomCodeColumn([]string{"XKQPMZ", "BRTYVN", "LMNWPQ"}, Options{FieldName: "code"})
+	col := PrepareRandomCodeColumn(sixLetters, Options{FieldName: "code"})
 	if !col.Valid() {
 		t.Fatalf("expected valid prepared column")
 	}
@@ -956,7 +1168,6 @@ func TestRandomCodeColumn_ShapeOnlyPrepAndPerTestIsolation(t *testing.T) {
 
 	// Separate per-test preparations (Test 1 vs Test 2 with different inbound
 	// requests) must stay in exact parity with MatchRandomCodeColumnVerdict.
-	rec := []string{"XKQPMZ", "BRTYVN", "LMNWPQ"}
 	optsTest1 := Options{
 		FieldName:    "code",
 		IsKnownValue: func(s string) bool { return s == "UNRELATED" },
@@ -965,8 +1176,8 @@ func TestRandomCodeColumn_ShapeOnlyPrepAndPerTestIsolation(t *testing.T) {
 		FieldName:    "code",
 		IsKnownValue: func(s string) bool { return s == "XKQPMZ" },
 	}
-	assertRandomCodeVerdict(t, "test1_unknown", true, rec, "DJFHKS", optsTest1, VerdictUnclear)
-	assertRandomCodeVerdict(t, "test2_inbound_known", true, rec, "DJFHKS", optsTest2, VerdictDifferent)
+	assertRandomCodeVerdict(t, "test1_unknown", true, sixLetters, "DJFHKS", optsTest1, VerdictUnclear)
+	assertRandomCodeVerdict(t, "test2_inbound_known", true, sixLetters, "DJFHKS", optsTest2, VerdictDifferent)
 
 	// Zero-value RandomCodeColumn is invalid and always refuses.
 	var zero RandomCodeColumn
@@ -1031,7 +1242,7 @@ func TestRandomCodeColumn_2000WritesFastZeroAllocAndConcurrent(t *testing.T) {
 		// Uppercase live value with matching FieldName and nil hooks: MatchLive
 		// allocates 0 times per call.
 		upperOpts := Options{FieldName: "code"}
-		upperCol := PrepareRandomCodeColumn([]string{"XKQPMZ", "BRTYVN", "LMNWPQ"}, upperOpts)
+		upperCol := PrepareRandomCodeColumn([]string{"XKQPMZ", "BRTYVN", "LMNWPQ", "QRSTUV", "WXYZAB", "CDEFGH"}, upperOpts)
 		allocsUpper := testing.AllocsPerRun(100, func() {
 			v, _ := upperCol.MatchLive(true, "DJFHKS", upperOpts)
 			if v != VerdictUnclear {
@@ -1042,8 +1253,9 @@ func TestRandomCodeColumn_2000WritesFastZeroAllocAndConcurrent(t *testing.T) {
 			t.Fatalf("MatchLive (uppercase) allocated %.1f times per call, want 0", allocsUpper)
 		}
 
-		// Numeric order_no column: MatchLive allocates 0 times per call.
-		numOpts := Options{FieldName: "order_no"}
+		// Numeric order_no column (including bracketed form field): MatchLive
+		// allocates 0 times per call.
+		numOpts := Options{FieldName: "order[order_no]"}
 		numCol := PrepareRandomCodeColumn([]string{"482913", "105577", "739104"}, numOpts)
 		allocsNum := testing.AllocsPerRun(100, func() {
 			v, _ := numCol.MatchLive(true, "604281", numOpts)
@@ -1052,7 +1264,7 @@ func TestRandomCodeColumn_2000WritesFastZeroAllocAndConcurrent(t *testing.T) {
 			}
 		})
 		if allocsNum != 0 {
-			t.Fatalf("MatchLive (numeric order_no) allocated %.1f times per call, want 0", allocsNum)
+			t.Fatalf("MatchLive (numeric order[order_no]) allocated %.1f times per call, want 0", allocsNum)
 		}
 	}
 
