@@ -2208,15 +2208,22 @@ func (s *KnownSet) FromOutside(v string) bool {
 	if s == nil {
 		return false
 	}
-	h, canonical, hasCanon, ok := hashKnownValue(v)
-	if !ok {
-		return false
-	}
 	if s.frozen.Load() {
+		if len(s.outsideHashes) == 0 {
+			return false
+		}
+		h, canonical, hasCanon, ok := hashKnownValue(v)
+		if !ok {
+			return false
+		}
 		if containsSortedUint64(s.outsideHashes, h) {
 			return true
 		}
 		return hasCanon && containsSortedUint64(s.outsideHashes, canonical)
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -2238,15 +2245,22 @@ func (s *KnownSet) InRecordedSet(v string) bool {
 	if s == nil {
 		return false
 	}
-	h, canonical, hasCanon, ok := hashKnownValue(v)
-	if !ok {
-		return false
-	}
 	if s.frozen.Load() {
+		if len(s.recordHashes) == 0 {
+			return false
+		}
+		h, canonical, hasCanon, ok := hashKnownValue(v)
+		if !ok {
+			return false
+		}
 		if containsSortedUint64(s.recordHashes, h) {
 			return true
 		}
 		return hasCanon && containsSortedUint64(s.recordHashes, canonical)
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()

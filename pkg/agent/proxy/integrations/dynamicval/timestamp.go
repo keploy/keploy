@@ -654,7 +654,8 @@ func (c *todayDatePairCache) init() {
 }
 
 func (c *todayDatePairCache) matchPair(recVal, liveVal string) bool {
-	if c.recAt.IsZero() || c.now.IsZero() || len(recVal) < 8 || len(liveVal) < 8 || len(recVal) > 11 || len(liveVal) > 11 {
+	if c.recAt.IsZero() || c.now.IsZero() || len(recVal) < 8 || len(liveVal) < 8 || len(recVal) > 11 || len(liveVal) > 11 ||
+		!isASCIIDigitByte(recVal[0]) || !isASCIIDigitByte(liveVal[0]) {
 		return false
 	}
 	if !c.ready {
@@ -668,7 +669,7 @@ func (c *todayDatePairCache) matchPair(recVal, liveVal string) bool {
 }
 
 func (c *todayDatePairCache) matchEmbedded(sub, otherVal string) bool {
-	if c.recAt.IsZero() || c.now.IsZero() || len(sub) < 8 || len(sub) > 11 {
+	if c.recAt.IsZero() || c.now.IsZero() || len(sub) < 8 || len(sub) > 11 || !isASCIIDigitByte(sub[0]) {
 		return false
 	}
 	if !c.ready {
