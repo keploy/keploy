@@ -1830,6 +1830,8 @@ func benchmarkOutside20kStartup(b *testing.B, nRec, nCalls int, manyShapes bool)
 	}
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	b.Cleanup(mm.Close)
+	prevVerify := exactViewVerify.Swap(false)
+	b.Cleanup(func() { exactViewVerify.Store(prevVerify) })
 	mm.SetExactMatching(true)
 	mm.SetMocksWithWindow(nil, mocks, models.BaseTime, time.Now())
 	mm.ServeExactWorker(names)
@@ -1849,5 +1851,271 @@ func benchmarkOutside20kStartup(b *testing.B, nRec, nCalls int, manyShapes bool)
 	b.StopTimer()
 	if genAfter, _ := mm.SharedGeneration(models.HTTP); genAfter != genBefore {
 		b.Fatalf("SharedGeneration moved during HTTP start-up calls: before=%+v after=%+v", genBefore, genAfter)
+	}
+}
+
+// TestShownOfDelGenAndReusableUnionInvalidation verifies that exactView's
+// cached shownOf slice and cached reusable union drop deleted recordings
+// immediately when TreeDb removes an entry, and stay consistent with
+// exactViewVerify both off and on.
+func TestShownOfDelGenAndReusableUnionInvalidation(t *testing.T) {
+	for _, verify := range []bool{false, true} {
+		t.Run(fmt.Sprintf("verify=%v", verify), func(t *testing.T) {
+			prev := exactViewVerify.Swap(verify)
+			t.Cleanup(func() { exactViewVerify.Store(prev) })
+			t.Setenv(provenswitch.Env, "1")
+
+			m1 := makeOutsideMySQLMock("m-1", 10*time.Millisecond, "SELECT 1")
+			m2 := makeOutsideMySQLMock("m-2", 20*time.Millisecond, "SELECT 2")
+			m3 := makeOutsideMySQLMock("m-3", 30*time.Millisecond, "INSERT INTO audit(k) VALUES ('a')")
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2, m3}, models.BaseTime, time.Now())
+			mm.ServeExactWorker([]string{m1.Name, m2.Name, m3.Name})
+			mm.ServeExactTest("t-1", nil)
+
+			// Warm cached shownOf and cachedReusableUnion.
+			got1, err := mm.GetUnFilteredMocks()
+			if err != nil || len(got1) != 3 {
+				t.Fatalf("warm GetUnFilteredMocks = len %d err=%v, want 3", len(got1), err)
+			}
+			got2, err := mm.GetUnFilteredMocks()
+			if err != nil || len(got2) != 3 {
+				t.Fatalf("cached GetUnFilteredMocks = len %d err=%v, want 3", len(got2), err)
+			}
+			// Mutating caller's returned slice must not corrupt cached backing array.
+			got2[0] = nil
+			got3, err := mm.GetUnFilteredMocks()
+			if err != nil || len(got3) != 3 || got3[0] == nil {
+				t.Fatalf("post-caller-mutate GetUnFilteredMocks corrupted cached slice: %+v", got3)
+			}
+
+			// Mark a read used (updates usedNames) and spend a write (updates spentNames).
+			if !mm.MarkMockAsUsed(*m1) {
+				t.Fatalf("expected read m-1 serve to succeed")
+			}
+			if !mm.MarkMockAsUsed(*m3) {
+				t.Fatalf("expected write m-3 first serve to succeed")
+			}
+			if mm.MarkMockAsUsed(*m3) {
+				t.Fatalf("expected write m-3 second serve in same test to be refused")
+			}
+			afterUse, err := mm.GetUnFilteredMocks()
+			if err != nil {
+				t.Fatalf("afterUse GetUnFilteredMocks err=%v", err)
+			}
+			// m-3 is spent in this test; m-2 (unused) must precede m-1 (used read).
+			if len(afterUse) != 2 || afterUse[0].Name != "m-2" || afterUse[1].Name != "m-1" {
+				names := make([]string, len(afterUse))
+				for i, mk := range afterUse {
+					names[i] = mk.Name
+				}
+				t.Fatalf("afterUse order = %v, want [m-2 m-1]", names)
+			}
+
+			// Removing m-2 from unfiltered and startup must invalidate cached shownOf via delGen.
+			mm.unfiltered.deleteByName("m-2")
+			if st := mm.startupTree(); st != nil {
+				st.deleteByName("m-2")
+			}
+			afterDel, err := mm.GetUnFilteredMocks()
+			if err != nil {
+				t.Fatalf("afterDel GetUnFilteredMocks err=%v", err)
+			}
+			if len(afterDel) != 1 || afterDel[0].Name != "m-1" {
+				names := make([]string, len(afterDel))
+				for i, mk := range afterDel {
+					names[i] = mk.Name
+				}
+				t.Fatalf("afterDel = %v, want [m-1]", names)
+			}
+
+			// Removing m-1 through deleteStartupMockFromRelaxed must also move delGen
+			// so warm shownOf and reusableUnion drop it immediately.
+			mm.unfiltered.deleteByName("m-1")
+			if st := mm.startupTree(); st != nil {
+				if !mm.deleteStartupMockFrom(st, *m1) {
+					t.Fatalf("deleteStartupMockFrom(m-1) = false, want true")
+				}
+			}
+			afterStartupDel, err := mm.GetUnFilteredMocks()
+			if err != nil {
+				t.Fatalf("afterStartupDel GetUnFilteredMocks err=%v", err)
+			}
+			if len(afterStartupDel) != 0 {
+				names := make([]string, len(afterStartupDel))
+				for i, mk := range afterStartupDel {
+					names[i] = mk.Name
+				}
+				t.Fatalf("afterStartupDel = %v, want []", names)
+			}
+		})
+	}
+
+	// Verify cursor ordering via GetUnFilteredMocks for both dual-tier
+	// (cachedReusableUnion.hasCursor) and single-tier (shownSliceMeta.hasCursor).
+	for _, tc := range []struct {
+		name     string
+		lifetime models.Lifetime
+	}{
+		{name: "dual_tier_cachedReusableUnion", lifetime: models.LifetimeSession},
+		{name: "single_tier_shownSliceHasCursor", lifetime: models.LifetimePerTest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			makeCursor := func(name string, at time.Duration, sec string) *models.Mock {
+				return &models.Mock{
+					Name: name,
+					Kind: models.Mongo,
+					Spec: models.MockSpec{
+						ReqTimestampMock: models.BaseTime.Add(at),
+						ResTimestampMock: models.BaseTime.Add(at + time.Millisecond),
+						MongoRequests: []models.MongoRequest{{
+							Message: &models.MongoOpMessage{Sections: []string{sec}},
+						}},
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: tc.lifetime},
+				}
+			}
+			p2 := makeCursor("cursor-p2", 2*time.Second, `{ SectionSingle msg: {"getMore":77,"collection":"items","$db":"app"} }`)
+			p3 := makeCursor("cursor-p3", 3*time.Second, `{ SectionSingle msg: {"getMore":77,"collection":"items","$db":"app"} }`)
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetMocksWithWindow(nil, []*models.Mock{p2, p3}, models.BaseTime, time.Now())
+			mm.ServeExactWorker([]string{p2.Name, p3.Name})
+			mm.ServeExactTest("t-1", nil)
+			if !mm.MarkMockAsUsed(*p2) {
+				t.Fatalf("t-1: p2 refused")
+			}
+			mm.ServeExactTest("t-2", nil)
+			got, err := mm.GetUnFilteredMocks()
+			if err != nil {
+				t.Fatalf("t-2 GetUnFilteredMocks err=%v", err)
+			}
+			if len(got) != 2 || got[0].Name != "cursor-p2" || got[1].Name != "cursor-p3" {
+				names := make([]string, len(got))
+				for i, mk := range got {
+					names[i] = mk.Name
+				}
+				t.Fatalf("t-2 cursor order = %v, want [cursor-p2 cursor-p3]", names)
+			}
+		})
+	}
+}
+
+// TestMarkUnmarkWindowUsedConcurrentParity verifies that concurrent
+// markWindowUsed and unmarkWindowUsed calls keep outsideState.windowUsed,
+// windowUsedN, and usedNames in exact agreement under -race.
+func TestMarkUnmarkWindowUsedConcurrentParity(t *testing.T) {
+	st := &outsideState{epoch: 1}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 400; i++ {
+				name := fmt.Sprintf("k-%d", (id*7+i)%32)
+				if (id+i)%2 == 0 {
+					st.markWindowUsed(name, uint64(i+1), i%3 == 0)
+				} else {
+					st.unmarkWindowUsed(name)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	st.usedMu.RLock()
+	defer st.usedMu.RUnlock()
+	inSyncMap := map[string]struct{}{}
+	st.windowUsed.Range(func(k, _ any) bool {
+		inSyncMap[k.(string)] = struct{}{}
+		return true
+	})
+	if got := int(st.windowUsedN.Load()); got != len(inSyncMap) {
+		t.Fatalf("windowUsedN = %d, sync.Map len = %d", got, len(inSyncMap))
+	}
+	if len(st.usedNames) != len(inSyncMap) {
+		t.Fatalf("usedNames len = %d, sync.Map len = %d", len(st.usedNames), len(inSyncMap))
+	}
+	for k := range inSyncMap {
+		if _, ok := st.usedNames[k]; !ok {
+			t.Fatalf("key %q in windowUsed missing from usedNames", k)
+		}
+	}
+}
+
+// TestMarkSpentConcurrentParity verifies that concurrent markSpent calls keep
+// exactView.spent, spentNames, spentMapN, and reusableWithMode in exact
+// agreement under -race: once markSpent observes a name as spent, any
+// subsequent reusableWithMode read omits it.
+func TestMarkSpentConcurrentParity(t *testing.T) {
+	const nMocks = 32
+	mocks := make([]*models.Mock, nMocks)
+	for i := 0; i < nMocks; i++ {
+		mocks[i] = &models.Mock{
+			Name: fmt.Sprintf("w-%d", i),
+			Kind: models.HTTP,
+		}
+	}
+	v := &exactView{
+		shown: map[shownAt]*shownExtra{
+			{}: {merged: mocks},
+		},
+	}
+	// Seed one spent write so spentMapN > 0 and reusableWithMode uses spentNames.
+	if !v.markSpent("seed-write") {
+		t.Fatal("seed-write markSpent returned false")
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan string, 16)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < nMocks; i++ {
+				idx := (id*5 + i) % nMocks
+				name := mocks[idx].Name
+				v.markSpent(name)
+				// Once markSpent returns (whether first or duplicate),
+				// reusableWithMode must never hand this mock back as unspent.
+				got := v.reusableWithMode(models.HTTP, nil, v.shows, true, mocks)
+				for _, mk := range got {
+					if mk.Name == name {
+						select {
+						case errCh <- fmt.Sprintf("spent mock %q returned by reusableWithMode", name):
+						default:
+						}
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+
+	v.spentMu.RLock()
+	defer v.spentMu.RUnlock()
+	inSyncMap := map[string]struct{}{}
+	v.spent.Range(func(k, _ any) bool {
+		inSyncMap[k.(string)] = struct{}{}
+		return true
+	})
+	if got := int(v.spentMapN.Load()); got != len(inSyncMap) {
+		t.Fatalf("spentMapN = %d, sync.Map len = %d", got, len(inSyncMap))
+	}
+	if len(v.spentNames) != len(inSyncMap) {
+		t.Fatalf("spentNames len = %d, sync.Map len = %d", len(v.spentNames), len(inSyncMap))
+	}
+	for k := range inSyncMap {
+		if _, ok := v.spentNames[k]; !ok {
+			t.Fatalf("key %q in spent missing from spentNames", k)
+		}
 	}
 }

@@ -186,6 +186,10 @@ type payloadOnDisk struct {
 	// consumerLoop is ConsumerLoopOf's: a registered predicate (Kafka's
 	// Fetch/OffsetCommit) reads the payload's requests.
 	consumerLoop ConsumerLoopInfo
+	// writeKind is WriteKindOf's, worked out before the payload is dropped so
+	// CLI-side window derivation and background write accounting see the
+	// registered write kind on slim mocks loaded from mocks.yaml.
+	writeKind string
 	// asRead is stateDigest of the mock when its payload was left on disk:
 	// RecordedDocument tells by it whether the mock is still as recorded.
 	asRead uint64
@@ -230,6 +234,9 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 	d.replaces = m.Spec.Authored.replaces()
 	d.httpPassThrough = extractHTTPPassThrough(m)
 	d.consumerLoop = consumerLoopHooks.lookup(m)
+	if wk, ok := WriteKindOf(m); ok {
+		d.writeKind = strings.Clone(wk)
+	}
 	if m.Kind == HTTP && m.Spec.HTTPReq != nil {
 		// Kept for every HTTP mock, not only a cursor recording: a replay can
 		// make a mock one later (curation's ReclassAsBackgroundConfig turns a
@@ -786,7 +793,7 @@ func (m *Mock) IndexEntryBytes() int64 {
 	}
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
-	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence) + str(d.consumerLoop.ClientID)
+	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence) + str(d.consumerLoop.ClientID) + str(d.writeKind)
 	for _, k := range d.deps.Provides {
 		n += int(unsafe.Sizeof(k)) + str(k)
 	}

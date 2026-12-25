@@ -337,6 +337,117 @@ func isOutsideCursorCall(mk *Mock) bool {
 	}
 }
 
+// MayBeOutsideCursor is a zero-allocation pre-check for OutsideCallCursor:
+// it returns false whenever mk cannot classify as OutsideCallCursor, letting
+// hot ordering passes skip JSON/SQL parsing on non-cursor recordings.
+func MayBeOutsideCursor(mk *Mock) bool {
+	if mk == nil {
+		return false
+	}
+	switch mk.Kind {
+	case Mongo:
+		if len(mk.Spec.MongoRequests) != 1 {
+			return false
+		}
+		var sections []string
+		switch v := mk.Spec.MongoRequests[0].Message.(type) {
+		case *MongoOpMessage:
+			if v != nil {
+				sections = v.Sections
+			}
+		case MongoOpMessage:
+			sections = v.Sections
+		default:
+			return false
+		}
+		for _, sec := range sections {
+			if strings.Contains(sec, "getMore") || strings.Contains(sec, "getmore") || strings.Contains(sec, `\u`) {
+				return true
+			}
+		}
+		return false
+	case HTTP:
+		if mk.Spec.HTTPReq == nil {
+			return false
+		}
+		return mayBeHTTPPostCursor(string(mk.Spec.HTTPReq.Method), mk.Spec.HTTPReq.URL, mk.Spec.HTTPReq.Body)
+	case HTTP2:
+		if mk.Spec.HTTP2Req == nil {
+			return false
+		}
+		return mayBeHTTPPostCursor(string(mk.Spec.HTTP2Req.Method), mk.Spec.HTTP2Req.URL, mk.Spec.HTTP2Req.Body)
+	case PostgresV3:
+		if mk.Spec.PostgresV3 == nil || mk.Spec.PostgresV3.Type != PostgresV3TypeQuery || mk.Spec.PostgresV3.Query == nil {
+			return false
+		}
+		return containsASCIIFold(mk.Spec.PostgresV3.Query.SQLNormalized, "fetch")
+	case MySQL:
+		if len(mk.Spec.MySQLRequests) != 1 {
+			return false
+		}
+		var query string
+		switch qp := mk.Spec.MySQLRequests[0].Message.(type) {
+		case *mysql.QueryPacket:
+			if qp == nil {
+				return false
+			}
+			query = qp.Query
+		case mysql.QueryPacket:
+			query = qp.Query
+		default:
+			return false
+		}
+		return containsASCIIFold(query, "fetch")
+	default:
+		return false
+	}
+}
+
+func mayBeHTTPPostCursor(method, rawURL, body string) bool {
+	if !strings.EqualFold(strings.TrimSpace(method), "POST") {
+		return false
+	}
+	if containsASCIIFold(body, "fetch") || containsASCIIFold(rawURL, "fetch") {
+		return true
+	}
+	if q := strings.IndexByte(rawURL, '?'); q >= 0 && strings.IndexByte(rawURL[q+1:], '%') >= 0 {
+		return true
+	}
+	return false
+}
+
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 || len(s) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 func hasJSONIntField(data, key string, want int) bool {
 	prefix := `"` + key + `":`
 	wantStr := strconv.Itoa(want)

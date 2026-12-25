@@ -441,3 +441,113 @@ func TestIndexTestSetMocksObserving(t *testing.T) {
 		t.Fatalf("the observing read used the cache: before %+v, after %+v", before, after)
 	}
 }
+
+// TestIndexTestSetMocksPreservesWriteKindFromMocksYAML verifies that reading a
+// real mocks.yaml through the shipped IndexTestSetMocks path (which drops
+// payloads via LeavePayloadOnDisk) preserves models.WriteKindOf and
+// models.NewWindowedMock.WriteKind on both first read and cached IndexEntryFrom
+// reads.
+func TestIndexTestSetMocksPreservesWriteKindFromMocksYAML(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_FORMAT", "")
+	unreg := models.RegisterWriteKind(models.HTTP, func(m *models.Mock) (string, bool) {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return "", false
+		}
+		if m.Spec.HTTPReq.Method == "POST" {
+			return "HTTP POST " + m.Spec.HTTPReq.URL, true
+		}
+		return "", false
+	})
+	t.Cleanup(unreg)
+
+	dir := t.TempDir()
+	setDir := filepath.Join(dir, "set-wk")
+	if err := os.MkdirAll(setDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	ys := NewWithFormat(zap.NewNop(), dir, "mocks", yaml.FormatYAML)
+	writeMock := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "http-write-1",
+		Kind:    models.HTTP,
+		Origin:  &models.Origin{Clock: "proxy:run-1", Comm: "app"},
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks", "role": "write"},
+			ReqTimestampMock: base.Add(1 * time.Second),
+			ResTimestampMock: base.Add(1*time.Second + 5*time.Millisecond),
+			HTTPReq: &models.HTTPReq{
+				Method: "POST",
+				URL:    "http://api.example/orders",
+				Body:   `{"item":"book"}`,
+			},
+			HTTPResp: &models.HTTPResp{StatusCode: 201, Body: `{"id":1}`},
+		},
+	}
+	readMock := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "http-read-1",
+		Kind:    models.HTTP,
+		Origin:  &models.Origin{Clock: "proxy:run-1", Comm: "app"},
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks", "role": "read"},
+			ReqTimestampMock: base.Add(2 * time.Second),
+			ResTimestampMock: base.Add(2*time.Second + 5*time.Millisecond),
+			HTTPReq: &models.HTTPReq{
+				Method: "GET",
+				URL:    "http://api.example/orders/1",
+			},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":1}`},
+		},
+	}
+	ctx := context.Background()
+	if err := ys.InsertMock(ctx, writeMock, "set-wk"); err != nil {
+		t.Fatalf("InsertMock write: %v", err)
+	}
+	if err := ys.InsertMock(ctx, readMock, "set-wk"); err != nil {
+		t.Fatalf("InsertMock read: %v", err)
+	}
+	if err := ys.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	withIndexCache(t, 64<<20)
+	wantKind := "HTTP POST http://api.example/orders"
+	for pass, label := range []string{"first_read", "cached_read"} {
+		idx, err := ys.IndexTestSetMocks(ctx, "set-wk", time.Time{}, time.Time{}, nil, nil)
+		if err != nil {
+			t.Fatalf("%s IndexTestSetMocks: %v", label, err)
+		}
+		if idx.Payloads == nil {
+			t.Fatalf("%s: expected on-disk payloads from mocks.yaml", label)
+		}
+		all := append(append([]*models.Mock(nil), idx.AllPerTest...), idx.AllSession...)
+		if len(all) != 2 {
+			t.Fatalf("%s: got %d mocks, want 2", label, len(all))
+		}
+		byRole := map[string]*models.Mock{}
+		for _, m := range all {
+			if !m.PayloadOnDisk() {
+				t.Fatalf("%s: mock %s must have PayloadOnDisk=true", label, m.Name)
+			}
+			byRole[m.Spec.Metadata["role"]] = m
+		}
+		wm := byRole["write"]
+		if wm == nil {
+			t.Fatalf("%s: missing write mock", label)
+		}
+		if got, ok := models.WriteKindOf(wm); !ok || got != wantKind {
+			t.Fatalf("%s (pass %d): WriteKindOf(slim write) = (%q, %v), want (%q, true)", label, pass, got, ok, wantKind)
+		}
+		if got := models.NewWindowedMock(wm).WriteKind; got != wantKind {
+			t.Fatalf("%s (pass %d): NewWindowedMock(slim write).WriteKind = %q, want %q", label, pass, got, wantKind)
+		}
+		rm := byRole["read"]
+		if rm == nil {
+			t.Fatalf("%s: missing read mock", label)
+		}
+		if got, ok := models.WriteKindOf(rm); ok || got != "" {
+			t.Fatalf("%s (pass %d): WriteKindOf(slim read) = (%q, %v), want (\"\", false)", label, pass, got, ok)
+		}
+	}
+}

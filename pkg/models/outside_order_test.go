@@ -548,3 +548,35 @@ func TestClassifyOutsideCall(t *testing.T) {
 		})
 	}
 }
+
+func TestMayBeOutsideCursor(t *testing.T) {
+	cases := []struct {
+		name string
+		mk   *Mock
+		want bool
+	}{
+		{name: "nil", mk: nil, want: false},
+		{name: "http_get", mk: &Mock{Kind: HTTP, Spec: MockSpec{HTTPReq: &HTTPReq{Method: "GET", URL: "http://a/fetch"}}}, want: false},
+		{name: "http_post_sql_fetch", mk: &Mock{Kind: HTTP, Spec: MockSpec{HTTPReq: &HTTPReq{Method: "POST", URL: "http://db:8123/", Body: "FETCH NEXT 10 FROM cur"}}}, want: true},
+		{name: "http_post_sql_fetch_percent_encoded_query", mk: &Mock{Kind: HTTP, Spec: MockSpec{HTTPReq: &HTTPReq{Method: "POST", URL: "http://db:8123/?query=%46ETCH%20NEXT%2010"}}}, want: true},
+		{name: "http_post_whitespace_method_fetch", mk: &Mock{Kind: HTTP, Spec: MockSpec{HTTPReq: &HTTPReq{Method: " POST ", URL: "http://db:8123/", Body: "FETCH NEXT 10 FROM cur"}}}, want: true},
+		{name: "http2_post_sql_fetch_percent_encoded_query", mk: &Mock{Kind: HTTP2, Spec: MockSpec{HTTP2Req: &HTTP2Req{Method: "POST", URL: "https://db:8443/?query=%66etch%2010"}}}, want: true},
+		{name: "mongo_getmore", mk: &Mock{Kind: Mongo, Spec: MockSpec{MongoRequests: []MongoRequest{{Message: &MongoOpMessage{Sections: []string{`{ SectionSingle msg: {"getMore":42,"collection":"orders","$db":"app"} }`}}}}}}, want: true},
+		{name: "mongo_getmore_unicode_escape", mk: &Mock{Kind: Mongo, Spec: MockSpec{MongoRequests: []MongoRequest{{Message: &MongoOpMessage{Sections: []string{`{ SectionSingle msg: {"\u0067etMore":42,"collection":"orders","$db":"app"} }`}}}}}}, want: true},
+		{name: "mongo_find", mk: &Mock{Kind: Mongo, Spec: MockSpec{MongoRequests: []MongoRequest{{Message: &MongoOpMessage{Sections: []string{`{ SectionSingle msg: {"find":"orders","$db":"app"} }`}}}}}}, want: false},
+		{name: "pg_fetch", mk: &Mock{Kind: PostgresV3, Spec: MockSpec{PostgresV3: &PostgresV3Spec{Type: PostgresV3TypeQuery, Query: &PostgresV3QuerySpec{SQLNormalized: "FETCH FORWARD 100 FROM c1"}}}}, want: true},
+		{name: "pg_select", mk: &Mock{Kind: PostgresV3, Spec: MockSpec{PostgresV3: &PostgresV3Spec{Type: PostgresV3TypeQuery, Query: &PostgresV3QuerySpec{SQLNormalized: "SELECT id FROM orders"}}}}, want: false},
+		{name: "mysql_fetch", mk: &Mock{Kind: MySQL, Spec: MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "fetch next from cur"}}}}}}, want: true},
+		{name: "mysql_select", mk: &Mock{Kind: MySQL, Spec: MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "SELECT v FROM settings WHERE k = 'a'"}}}}}}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := MayBeOutsideCursor(tc.mk); got != tc.want {
+				t.Fatalf("MayBeOutsideCursor = %v, want %v", got, tc.want)
+			}
+			if tc.mk != nil && ClassifyOutsideCall(tc.mk) == OutsideCallCursor && !MayBeOutsideCursor(tc.mk) {
+				t.Fatalf("MayBeOutsideCursor returned false for OutsideCallCursor mock")
+			}
+		})
+	}
+}
