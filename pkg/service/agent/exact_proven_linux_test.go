@@ -533,19 +533,22 @@ func TestAWorkerMockAnswersInAnyTestOnceAndIsRequiredOfNone(t *testing.T) {
 	_, e = runTest(t, a, p, "TestB")
 	require.Empty(t, e.Action, "a worker: mock no call answered (mock-4) is required of no test: %s", e.Reason)
 	// The windows' sequence goes on after TestA's mock-2, whatever the call
-	// between tests answered: mock-3 answers TestC's first POST /token, a
-	// second POST /token in TestC is refused, and another key's worker scope
-	// (/other) is refused.
-	got, e = runTest(t, a, p, "TestC", "POST /token", "POST /token", "/other")
+	// between tests answered: mock-3 answers TestC's first POST /token, mock-2
+	// wraps in recorded order for the second (N=2 recordings give at most 2
+	// answers in one test), a third POST /token in TestC is refused, and
+	// another key's worker scope (/other) is refused.
+	got, e = runTest(t, a, p, "TestC", "POST /token", "POST /token", "POST /token", "/other")
 	require.Equal(t, "200 again", got[0], "a worker: mock no window used yet answers TestC's call")
-	require.True(t, strings.HasPrefix(got[1], "502"), "second POST /token in TestC must be refused: %s", got[1])
-	require.True(t, strings.HasPrefix(got[2], "502"), "another key's worker scope answered: %s", got[2])
+	require.Equal(t, "200 first-use", got[1], "second POST /token in TestC wraps to mock-2 in recorded order")
+	require.True(t, strings.HasPrefix(got[2], "502"), "third POST /token in TestC must be refused: %s", got[2])
+	require.True(t, strings.HasPrefix(got[3], "502"), "another key's worker scope answered: %s", got[3])
 	require.Equal(t, models.ScopeActionFail, e.Action)
-	// A later test (TestD) stays on the last token mock-3 once per test and
-	// refuses a second POST /token in TestD.
-	got, _ = runTest(t, a, p, "TestD", "POST /token", "POST /token")
-	require.Equal(t, "200 again", got[0], "TestD stays on last recorded token mock-3")
-	require.True(t, strings.HasPrefix(got[1], "502"), "second POST /token in TestD must be refused: %s", got[1])
+	// A later test (TestD) begins with the last token mock-3, continues in
+	// recorded order with mock-2, and refuses a third POST /token in TestD.
+	got, _ = runTest(t, a, p, "TestD", "POST /token", "POST /token", "POST /token")
+	require.Equal(t, "200 again", got[0], "TestD begins with last recorded token mock-3")
+	require.Equal(t, "200 first-use", got[1], "TestD continues in recorded order with mock-2")
+	require.True(t, strings.HasPrefix(got[2], "502"), "third POST /token in TestD must be refused: %s", got[2])
 }
 
 // sqsEmpty is the answer enterprise SQS's parser writes for a ReceiveMessage

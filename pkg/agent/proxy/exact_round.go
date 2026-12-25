@@ -565,6 +565,16 @@ type roundGuard struct {
 	readIn   *exactView
 }
 
+// readAtAppStart reports whether the call guarded by g was read before the
+// first test fired (on an app-start pool view), even if it commits after the
+// first test opened.
+func (g *roundGuard) readAtAppStart(v *exactView) bool {
+	if g != nil && g.readIn != nil {
+		return g.readIn.atAppStart
+	}
+	return v != nil && v.atAppStart
+}
+
 // windowed reports whether a consume settled in v is a test window's: made
 // by a call read in a test's view. It decides which spend of the worker
 // scope the consume reads and makes (exactView.spendsInTests,

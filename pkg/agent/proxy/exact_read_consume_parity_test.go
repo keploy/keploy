@@ -86,6 +86,7 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 				ReqTimestampMock: at,
 				ResTimestampMock: at.Add(time.Millisecond),
 				Metadata:         map[string]string{"type": "mocks"},
+				HTTPReq:          &models.HTTPReq{Method: models.Method("POST"), URL: "http://deps/orders"},
 			},
 		}
 		m.TestModeInfo.Lifetime = lifetime

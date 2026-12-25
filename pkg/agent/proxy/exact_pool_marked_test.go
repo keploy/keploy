@@ -306,12 +306,22 @@ func TestAPoolExchangeTheGenericParserServesAnswersOnce(t *testing.T) {
 			if got, _ := genericCall(t, mm, "INFO"); got != "INF0" {
 				t.Fatalf("the pool's exchange did not answer the first INFO: %q", got)
 			}
-			for call := 2; call <= 3; call++ {
-				if got, _ := genericCall(t, mm, "INFO"); got != "" {
-					t.Fatalf("call %d of the exchange the pool holds once was answered by the pool (%q); want a miss", call, got)
+			if inTest {
+				// Generic recordings have unknown read/write class: inside a
+				// test their last recording repeats rather than refusing.
+				for call := 2; call <= 3; call++ {
+					if got, _ := genericCall(t, mm, "INFO"); got != "INF0" {
+						t.Fatalf("call %d of the unknown-class generic pool exchange inside a test = %q; want INF0", call, got)
+					}
 				}
+			} else {
+				for call := 2; call <= 3; call++ {
+					if got, _ := genericCall(t, mm, "INFO"); got != "" {
+						t.Fatalf("call %d of the exchange the pool holds once was answered by the pool (%q); want a miss", call, got)
+					}
+				}
+				equalNames(t, "the spent background", mm.SpentBackground(models.GENERIC), pool.Name)
 			}
-			equalNames(t, "the spent background", mm.SpentBackground(models.GENERIC), pool.Name)
 		})
 	}
 }

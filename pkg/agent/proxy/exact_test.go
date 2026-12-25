@@ -977,6 +977,9 @@ func TestACallReadBeforeATestOpensIsWalkedInTheViewItWasReadIn(t *testing.T) {
 			mm := stagedManager(t, nil, []*models.Mock{seqCall("s0", time.Second, "s0"), seqCall("s1", 2*time.Second, "s1")})
 			mm.SeedRecordedWindows([]models.TestWindow{window})
 			mm.ServeExactWorker([]string{"s0", "s1"})
+			// Open and close an earlier test so the pool view below is a
+			// post-first-test gap (between tests), not pre-first-test app start.
+			mm.ServeExactTest("T0", nil)
 			mm.ServeExactPool("k", nil)
 			opened := false
 			open := func() {
@@ -1280,27 +1283,26 @@ func TestAWorkerScopeRequestIsWalkedByPlacementWhereverItsCallsLand(t *testing.T
 			}{
 				{[]string{"start", "gapA", "gapB"}, []string{"0", "1", "2"}, nil,
 					"made where recorded, all between tests: one sequence, as on main"},
-				{[]string{"start", "inA", "gapB"}, []string{"0", "0", "1"}, []string{"g2"},
-					"A's poll starts the windows' sequence at g0, whatever the gap answered; gapB goes on from the gap's g0"},
-				{[]string{"start", "inB", "gapB"}, []string{"0", "0", "1"}, []string{"g2"},
-					"B's poll starts the windows' sequence at g0; gapB goes on from the gap's g0"},
+				{[]string{"start", "inA", "gapB"}, []string{"0", "1", "1"}, []string{"g2"},
+					"start consumes g0 at app start, so A starts where start-up stopped (g1); gapB goes on from the gap's g0"},
+				{[]string{"start", "inB", "gapB"}, []string{"0", "1", "1"}, []string{"g2"},
+					"start consumes g0 at app start, so B starts where start-up stopped (g1); gapB goes on from the gap's g0"},
 				{[]string{"inA", "gapA", "gapB"}, []string{"0", "0", "1"}, []string{"g2"},
 					"the gaps' sequence starts at g0, whatever A's window answered"},
-				{[]string{"start", "gapA", "inB"}, []string{"0", "1", "0"}, []string{"g2"},
-					"B's poll starts the windows' sequence at g0, however many polls the gaps made"},
+				{[]string{"start", "gapA", "inB"}, []string{"0", "1", "1"}, []string{"g2"},
+					"start consumes g0 at app start, gapA between tests does not move the windows' cursor, so B starts at g1"},
 			} {
 				got, unanswered := run(c.lands...)
 				if !reflect.DeepEqual(got, c.want) || !reflect.DeepEqual(unanswered, c.unanswered) {
 					t.Errorf("polls made %v answered %v, leaving %v unanswered at the set's end; want %v and %v: %s", c.lands, got, unanswered, c.want, c.unanswered, c.why)
 				}
 			}
-			// Polls in one window walk the windows' sequence in placement
-			// order; for GET reads under per-test outside spending, once all reached
-			// recordings answered, the last reached read repeats, while a
-			// recording whose place the run has not reached (g2) still answers
-			// nothing. The gap's poll before them moves none of A's answers.
-			if got, _ := run("start", "inA", "inA", "inA"); !reflect.DeepEqual(got, []string{"0", "0", "1", "1"}) {
-				t.Errorf("a gap poll, then three GET polls in A, answered %v; want [0 0 1 1]: g2's place is after B began", got)
+			// Polls in one window walk the windows' sequence from where app
+			// start stopped; for GET reads, once all reached recordings
+			// answered, the last reached read repeats, while a recording whose
+			// place the run has not reached (g2) still answers nothing.
+			if got, _ := run("start", "inA", "inA", "inA"); !reflect.DeepEqual(got, []string{"0", "1", "1", "1"}) {
+				t.Errorf("a start-up poll, then three GET polls in A, answered %v; want [0 1 1 1]: g2's place is after B began", got)
 			}
 		})
 	}
@@ -4269,10 +4271,8 @@ func TestAWindowsWorkerAnswersDoNotMoveWithTheCallsBetweenTests(t *testing.T) {
 func TestAWorkerSpendFollowsTheViewTheCallWasReadIn(t *testing.T) {
 	names := []string{"w-0", "w-1"}
 	setup := func(t *testing.T) (*MockManager, models.Mock) {
-		w0 := httpCall("w-0", time.Second, "/poll")
-		w0.Spec.HTTPReq.Method = models.Method("POST")
-		w1 := httpCall("w-1", 2*time.Second, "/poll")
-		w1.Spec.HTTPReq.Method = models.Method("POST")
+		w0 := makeOutsideMySQLMock("w-0", time.Second, "INSERT INTO polls VALUES (1)")
+		w1 := makeOutsideMySQLMock("w-1", 2*time.Second, "INSERT INTO polls VALUES (1)")
 		polls := []*models.Mock{w0, w1}
 		mm := stagedManager(t, nil, polls)
 		mm.ServeExactWorker(names)
@@ -4289,6 +4289,10 @@ func TestAWorkerSpendFollowsTheViewTheCallWasReadIn(t *testing.T) {
 	} {
 		t.Run(door.name+"/read between tests, committed after the test opened", func(t *testing.T) {
 			mm, w0 := setup(t)
+			// Fire an initial test so the subsequent pool view is a true
+			// between-tests gap (atAppStart == false), not app start.
+			mm.ServeExactTest("T0", nil)
+			mm.ServeExactWorker(names)
 			mm.ServeExactPool("k", nil)
 			held, _ := mm.HoldToRound(mm.MarkCallRound())
 			mm.ServeExactWorker(names)
@@ -4320,8 +4324,9 @@ func TestAWorkerSpendFollowsTheViewTheCallWasReadIn(t *testing.T) {
 			if door.consume(held2, w0) {
 				t.Fatal("TestA's second held call wrongly reused w-0 after TestA's first held call spent it")
 			}
-			// TestB continues the windows' sequence at w-1 (not w-0), then
-			// wraps to w-0 if a second POST is made, and refuses a third.
+			// TestB continues the list-ordered windows' sequence at w-1 (not
+			// w-0), then wraps to w-0 in recorded order if a second write is
+			// made, and refuses a third.
 			mm.ServeExactWorker(names)
 			mm.ServeExactTest("TestB", nil)
 			if got := door.ask(t, mm, "w-"); got != "w-1" {
@@ -4369,10 +4374,8 @@ func heldFirst(t *testing.T, held integrations.MockMemDb, prefix string, evicts 
 func TestAHeldCallReadsTheWorkerScopeInTheViewItWasReadIn(t *testing.T) {
 	names := []string{"w-0", "w-1"}
 	setup := func(t *testing.T) *MockManager {
-		w0 := httpCall("w-0", time.Second, "/poll")
-		w0.Spec.HTTPReq.Method = models.Method("POST")
-		w1 := httpCall("w-1", 2*time.Second, "/poll")
-		w1.Spec.HTTPReq.Method = models.Method("POST")
+		w0 := makeOutsideMySQLMock("w-0", time.Second, "INSERT INTO polls VALUES (1)")
+		w1 := makeOutsideMySQLMock("w-1", 2*time.Second, "INSERT INTO polls VALUES (1)")
 		polls := []*models.Mock{w0, w1}
 		mm := stagedManager(t, nil, polls)
 		mm.ServeExactWorker(names)
@@ -4393,6 +4396,9 @@ func TestAHeldCallReadsTheWorkerScopeInTheViewItWasReadIn(t *testing.T) {
 	}{{"delete door", pollFirst, true}, {"keeping door", markFirst, false}} {
 		t.Run(door.name+"/read between tests after a call between tests, landing in the next test", func(t *testing.T) {
 			mm := setup(t)
+			// Open an earlier test first so the pool call below is between
+			// tests (post-first-test gap), not pre-first-test app start.
+			open(mm, "Test0")
 			open(mm, "")
 			if got := door.ask(t, mm, "w-"); got != "w-0" {
 				t.Fatalf("the first call between tests was answered %s; want w-0", got)
@@ -4445,10 +4451,11 @@ func TestAHeldCallReadsTheWorkerScopeInTheViewItWasReadIn(t *testing.T) {
 			if got := heldFirst(t, held3, "w-", door.evicts); got != "a miss" {
 				t.Errorf("TestA's third call, its read landing after TestA ended, was answered %s; want a miss: TestA's window spent both", got)
 			}
-			// Both w-0 and w-1 answered in TestA: TestB stays on last (w-1).
+			// Both w-0 and w-1 answered in TestA: list-ordered writes wrap in
+			// recorded order starting at w-0 in TestB.
 			open(mm, "TestB")
-			if got := door.ask(t, mm, "w-"); got != "w-1" {
-				t.Errorf("TestB's window was answered %s; want w-1 (last recorded after TestA used both)", got)
+			if got := door.ask(t, mm, "w-"); got != "w-0" {
+				t.Errorf("TestB's window was answered %s; want w-0 (list-ordered writes wrap in recorded order)", got)
 			}
 		})
 	}
@@ -4596,6 +4603,9 @@ func TestAHeldHTTPCallIsAnsweredInTheViewItWasReadInThroughTheIndexes(t *testing
 		}
 		t.Run(pass.name+"/read between tests, landing in the next test", func(t *testing.T) {
 			_, ask, late, open := setup(t)
+			// Open an earlier test first so the pool call below is between
+			// tests (post-first-test gap), not pre-first-test app start.
+			open("Test0")
 			open("")
 			if got := ask("/probe"); got != "0" {
 				t.Fatalf("the first call between tests was answered %s; want 0", got)
@@ -4741,7 +4751,8 @@ func TestAHeldStoreThatReadsInAnotherViewSaysWhatItReads(t *testing.T) {
 // SharedMocks is what the view shows whatever it spent (showsStatic). A
 // startup: recording is not offered in a window.
 func TestAWorkerRecordingIsInAWindowsPerTestRead(t *testing.T) {
-	w := exactMock("w-0", time.Second, models.LifetimePerTest)
+	w := makeOutsideHTTPMock("w-0", time.Second, "POST", "http://deps/orders", `{"id":1}`, `{"ok":true}`, nil)
+	w.TestModeInfo.Lifetime = models.LifetimePerTest
 	s := exactMock("s-0", 2*time.Second, models.LifetimePerTest)
 	if w.IsProtocolPhase() {
 		t.Fatal("the fixture is protocol-phase; the row is about a data-plane recording")
@@ -4876,7 +4887,8 @@ func TestAWorkerRecordingAnswersOnceInTheWindowsAndAgainOutsideThem(t *testing.T
 				{"between,between", []string{"", ""}, []string{"w-0", "w-0"}},
 			} {
 				t.Run(fmt.Sprintf("%s/%s/%s", lt, door.name, c.shape), func(t *testing.T) {
-					w := exactMongo("w-0", time.Second, lt)
+					w := makeOutsideMongoMock("w-0", time.Second, `{"insert":"events","documents":[{"id":1}],"$db":"app"}`)
+					w.TestModeInfo.Lifetime = lt
 					mm := NewMockManager(nil, nil, zap.NewNop())
 					t.Cleanup(mm.Close)
 					if lt == models.LifetimePerTest {
@@ -5012,7 +5024,12 @@ func TestBetweenTestsAWorkerRequestWalksItsRecordingsThenStaysOnItsLast(t *testi
 		ask  func(*testing.T, *MockManager, string) string
 	}{{"delete door", pollFirst}, {"keeping door", markFirst}} {
 		t.Run(door.name, func(t *testing.T) {
-			polls := []*models.Mock{httpCall("w-0", time.Second, "/poll"), httpCall("w-1", 2*time.Second, "/poll"), httpCall("w-2", 3*time.Second, "/poll"), httpCall("x-0", 4*time.Second, "/other")}
+			polls := []*models.Mock{
+				makeOutsideMySQLMock("w-0", time.Second, "SELECT id FROM polls"),
+				makeOutsideMySQLMock("w-1", 2*time.Second, "SELECT id FROM polls"),
+				makeOutsideMySQLMock("w-2", 3*time.Second, "SELECT id FROM polls"),
+				makeOutsideMySQLMock("x-0", 4*time.Second, "SELECT id FROM other"),
+			}
 			mm := stagedManager(t, nil, polls)
 			names := []string{"w-0", "w-1", "w-2", "x-0"}
 			mm.ServeExactWorker(names)

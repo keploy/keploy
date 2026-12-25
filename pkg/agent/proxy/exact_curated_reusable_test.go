@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
@@ -69,6 +70,9 @@ func TestExactServing_CuratedBackgroundReusableAcrossMultipleTests(t *testing.T)
 	curatedEvict := makeExactCuratedMock("curated-pgv3", models.PostgresV3, t0, true)
 	curatedNonEvict := makeExactCuratedMock("curated-redis", models.Kind("Redis"), t0.Add(time.Second), true)
 	oneShotWorker := makeExactCuratedMock("oneshot-worker", models.Mongo, t0.Add(2*time.Second), false)
+	oneShotWorker.Spec.MongoRequests = []models.MongoRequest{{
+		Message: &models.MongoOpMessage{Sections: []string{`{ SectionSingle msg: {"insert":"orders","documents":[{"id":1}],"$db":"app"} }`}},
+	}}
 	delivWorker := makeKafkaFetchDeliveryMock("deliv-worker", t0.Add(2500*time.Millisecond), false)
 	unreachedCurated := makeExactCuratedMock("unreached-curated", models.Mongo, t0.Add(3*time.Second), true)
 	ownB := makeExactCuratedMock("own-b", models.HTTP, t0.Add(5*time.Second), false)
@@ -197,6 +201,7 @@ func TestExactServing_CuratedWritesAndDeliveriesFailClosedOneShot(t *testing.T) 
 	}
 
 	mysqlWrite := makeExactCuratedMock("curated-mysql-write", models.MySQL, t0.Add(3*time.Second), false)
+	mysqlWrite.Spec.MySQLRequests = []mysql.Request{{Message: &mysql.QueryPacket{Query: "INSERT INTO orders VALUES (1)"}}}
 	kafkaCommit := makeKafkaOffsetCommitMock("curated-kafka-commit", t0.Add(4*time.Second))
 	kafkaFetch := makeKafkaFetchDeliveryMock("curated-kafka-fetch", t0.Add(5*time.Second), true)
 	sqsDelivery := makeSQSDeliveryMock("curated-sqs-recv", t0.Add(6*time.Second), true)

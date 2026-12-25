@@ -369,7 +369,7 @@ func TestKeployTestPlainStartupRepeatIsTheTestsOwnMissNamingSessionCalls(t *test
 				rates = pingMock("mock-0", "/rates", "rates", t0)
 			}
 			if tc.awsTarget {
-				rates.Spec.HTTPReq.Header["X-Amz-Target"] = "DynamoDB_20120810.DescribeTable"
+				rates.Spec.HTTPReq.Header["X-Amz-Target"] = "DynamoDB_20120810.PutItem"
 			}
 			if !tc.own {
 				// With per-test outside spending, covered/undeclarable background POST
@@ -394,7 +394,7 @@ func TestKeployTestPlainStartupRepeatIsTheTestsOwnMissNamingSessionCalls(t *test
 					target = "POST /rates"
 				}
 				if tc.awsTarget {
-					return p.callWith(t, target, "X-Amz-Target: DynamoDB_20120810.DescribeTable\r\n")
+					return p.callWith(t, target, "X-Amz-Target: DynamoDB_20120810.PutItem\r\n")
 				}
 				return p.call(t, target)
 			}

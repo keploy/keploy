@@ -71,16 +71,17 @@ func TestOwnRepeatCall_RepeatedReadUsesStartupPoolWhileWriteStaysRefused(t *test
 			t.Fatal("repeated READ must be answered by equal start-up pool recording")
 		}
 
-		// Once the start-up copy is spent, a third READ misses and OwnRepeat still
-		// reports true so the parser diagnoses an extra call.
-		missCall := mm.MarkCallRound()
-		missHeld, _ := mm.HoldToRound(missCall)
-		missDB := integrations.OwnRepeatCall(missHeld, missCall, false, func() bool { return true })
-		if missDB.DeleteFilteredMock(*boot) {
-			t.Fatal("spent start-up pool recording answered twice in the same test")
+		// Start-up read/unknown recordings continue to answer repeated READs
+		// inside the same test without spending, while OwnRepeat still reports
+		// true for diagnosis.
+		repeatCall := mm.MarkCallRound()
+		repeatHeld, _ := mm.HoldToRound(repeatCall)
+		repeatDB := integrations.OwnRepeatCall(repeatHeld, repeatCall, false, func() bool { return true })
+		if !repeatDB.DeleteFilteredMock(*boot) {
+			t.Fatal("start-up pool read/unknown recording must continue answering repeated READs in the same test")
 		}
-		if !integrations.OwnRepeat(missDB) {
-			t.Fatal("missed repeated READ must still report OwnRepeat == true for extra-call diagnosis")
+		if !integrations.OwnRepeat(repeatDB) {
+			t.Fatal("repeated READ must still report OwnRepeat == true for extra-call diagnosis")
 		}
 	})
 
@@ -255,11 +256,12 @@ func TestOwnRepeatCall_Differential1000RandomSequencesAgainstReleased(t *testing
 					t.Fatalf("seq=%d step=%d: repeated WRITE consumed start-up copy", seq, step)
 				}
 			} else {
-				relGot := rel.DeleteStartupMock(*relBoot)
-				if exGot != relGot {
+				// Start-up read/unknown recordings stay reusable across
+				// repeated READs in the same test (never refused).
+				if !exGot {
 					rel.Close()
 					ex.Close()
-					t.Fatalf("seq=%d step=%d: repeated READ exact=%v != released=%v", seq, step, exGot, relGot)
+					t.Fatalf("seq=%d step=%d: repeated READ against start-up pool was wrongly refused", seq, step)
 				}
 			}
 		}
