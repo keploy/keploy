@@ -294,17 +294,15 @@ func TestOverlapPlaceWholeRecordingLengthThresholds(t *testing.T) {
 		t.Fatalf("minLen=3 must disable 1-2 char picks, got %v", picks)
 	}
 
-	// 3. Explicit minLen=1 (minAgreeShort=10) on 4 pairs (8 tests < 10) -> must NOT resolve.
+	// 3. Default (minLen=1, minAgreeShort=10) on 4 pairs (8 tests < 10) -> must NOT resolve.
 	tests8, inputs8, round8 := makePairs(4, false)
-	shortCfg := defaultOverlapAnswerPlaceConfig()
-	shortCfg.minLen = 1
-	setShortLow := newOverlapAnswerEvidenceSetWithConfig(context.Background(), tests8, inputs8, shortCfg)
+	setShortLow := NewOverlapAnswerEvidenceSet(context.Background(), tests8, inputs8)
 	if picks := setShortLow.ResolveRound(round8); len(picks) != 0 {
 		t.Fatalf("minLen=1 with 8 agreeing tests (<10) must not emit 2-char picks, got %v", picks)
 	}
 
-	// 4. Explicit minLen=1 (minAgreeShort=10) on 5 pairs (10 tests >= 10) -> resolves all 10.
-	setShortOk := newOverlapAnswerEvidenceSetWithConfig(context.Background(), tests10, inputs10, shortCfg)
+	// 4. Default (minLen=1, minAgreeShort=10) on 5 pairs (10 tests >= 10) -> resolves all 10.
+	setShortOk := NewOverlapAnswerEvidenceSet(context.Background(), tests10, inputs10)
 	picks10 := setShortOk.ResolveRound(round10)
 	if len(picks10) != 10 {
 		t.Fatalf("minLen=1 with 10 agreeing tests resolved %d/10 picks: %v", len(picks10), picks10)

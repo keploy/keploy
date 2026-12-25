@@ -39,7 +39,7 @@ const (
 	// allowed to emit a recorded-answer place pick. Shorter (1-2 character)
 	// values require >= overlapPlaceMinAgreeShort agreeing tests across the
 	// whole recording with zero contradictions.
-	overlapPlaceMinLenDefault = 3
+	overlapPlaceMinLenDefault = 1
 	overlapPlaceMinAgreeLong  = 2
 	overlapPlaceMinAgreeShort = 10
 
