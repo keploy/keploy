@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
@@ -297,7 +298,7 @@ type reqView struct {
 }
 
 func liveView(input *req) reqView {
-	v := reqView{method: input.method, header: input.header, body: string(input.body)}
+	v := reqView{method: input.method, header: input.header, body: readOnlyBytesString(input.body)}
 	if input.url != nil {
 		v.segments = pathSegments(input.url.EscapedPath())
 		v.query = input.url.Query()
@@ -384,14 +385,14 @@ func (v reqView) leaf(p variables.Place) (held, bool) {
 			if !ok {
 				return held{}, false
 			}
-			return held{value: l.Value(v.body), kind: l.Kind, raw: l.Raw(v.body), body: true}, true
+			return held{value: strings.Clone(l.Value(v.body)), kind: l.Kind, raw: strings.Clone(l.Raw(v.body)), body: true}, true
 		}
 		if ct := v.header.Get("Content-Type"); variables.IsFormMediaType(ct) {
 			val, ok := variables.FormLeafAt(v.body, ct, p.Path)
 			if !ok {
 				return held{}, false
 			}
-			return held{value: val, kind: templates.LeafString}, true
+			return held{value: strings.Clone(val), kind: templates.LeafString}, true
 		}
 		return held{}, false
 	case variables.PartPath:
@@ -507,7 +508,11 @@ func (v reqView) putBack(p variables.Place, rec held) (reqView, bool) {
 }
 
 func (v reqView) asReq(input *req) *req {
-	out := &req{method: v.method, header: v.header, body: []byte(v.body), raw: input.raw, encoded: input.sentBody(), arrived: input.arrived, headerValueOnly: input.headerValueOnly}
+	body := input.body
+	if len(v.body) != len(input.body) || (len(v.body) > 0 && unsafe.StringData(v.body) != unsafe.SliceData(input.body)) {
+		body = []byte(v.body)
+	}
+	out := &req{method: v.method, header: v.header, body: body, raw: input.raw, encoded: input.sentBody(), arrived: input.arrived, headerValueOnly: input.headerValueOnly}
 	u := url.URL{}
 	if input.url != nil {
 		u = *input.url
@@ -684,6 +689,9 @@ func (s varScope) moved() bool {
 // scope is the variables' scopes the caller read before it fetched pool: each
 // mock is checked in the one a call it answers binds in.
 func (h *HTTP) variablePass(ctx context.Context, input *req, pool []*models.Mock, scope varScope, headerNoise, userBodyNoise map[string][]string, urlNoise []string) ([]*varHit, *varProblem, error) {
+	if len(pool) == 0 {
+		return nil, nil, nil
+	}
 	live := liveView(input)
 	var hits []*varHit
 	var first *varProblem

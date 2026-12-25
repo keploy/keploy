@@ -238,7 +238,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// (integrations.CallServed).
 			integrations.CallServed(ctx)
 
-			reqBody, err := io.ReadAll(request.Body)
+			reqBody, err := extractRequestBody(reqBuf, request)
 			if err != nil {
 				utils.LogError(h.Logger, err, "failed to read from request body", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 				errCh <- err
@@ -1916,4 +1916,24 @@ func passOneCallThrough(ctx context.Context, logger *zap.Logger, clientConn net.
 		// the close, which resp.Write tells the client as Connection: close.
 		return resp.Close, nil
 	}
+}
+
+// extractRequestBody returns the live request's body bytes. When the request
+// is framed by Content-Length (not chunked) and reqBuf already contains the
+// exact contiguous body after its header terminator, it returns a capacity-
+// capped slice of reqBuf directly, avoiding io.ReadAll's slice-doubling
+// garbage and second full-body allocation. All other framings fall back to
+// io.ReadAll(request.Body).
+func extractRequestBody(reqBuf []byte, request *http.Request) ([]byte, error) {
+	if len(request.TransferEncoding) == 0 && request.ContentLength >= 0 {
+		if _, bodyStart, _, ok := messageHead(reqBuf, false); ok &&
+			bodyStart >= 0 && bodyStart <= len(reqBuf) &&
+			int64(len(reqBuf)-bodyStart) == request.ContentLength {
+			if request.ContentLength == 0 {
+				return []byte{}, nil
+			}
+			return reqBuf[bodyStart:len(reqBuf):len(reqBuf)], nil
+		}
+	}
+	return io.ReadAll(request.Body)
 }

@@ -97,13 +97,118 @@ func (h *HTTP) HandleChunkedRequests(ctx context.Context, finalReq *[]byte, clie
 	return nil
 }
 
+const (
+	// maxReplayPreallocBytes caps a single replay preallocation in
+	// contentLengthRequest so an invalid or oversized Content-Length header
+	// cannot force an unbounded allocation upfront.
+	maxReplayPreallocBytes = 128 << 20
+	// eagerReplayPreallocBytes is preallocated immediately on replay; larger
+	// Content-Length requests stay on bounded chunk reads until at least this
+	// many actual body bytes have arrived from clientConn before preallocating.
+	eagerReplayPreallocBytes = 1 << 20
+)
+
+// growExact ensures *buf has at least need bytes of spare capacity beyond its
+// current length, allocating the exact target capacity once to avoid append's
+// slice-doubling garbage on large replay request bodies.
+func growExact(buf *[]byte, need int) {
+	if need <= 0 || cap(*buf)-len(*buf) >= need {
+		return
+	}
+	grown := make([]byte, len(*buf), len(*buf)+need)
+	copy(grown, *buf)
+	*buf = grown
+}
+
 // Handled chunked requests when content-length is given.
 func (h *HTTP) contentLengthRequest(ctx context.Context, finalReq *[]byte, clientConn, destConn net.Conn, contentLength int) error {
-	// Use a larger buffer (e.g., 32KB) for better performance than 1KB
-	buf := make([]byte, 32*1024)
 	// The deadlines below bound each body read; the connection outlives this
 	// request (keep-alive), so leave no deadline behind for the next one.
 	defer func() { _ = clientConn.SetReadDeadline(time.Time{}) }()
+
+	if destConn == nil {
+		// Replay path: preallocate *finalReq once (capped safely) and read
+		// directly into its spare capacity so large bodies avoid slice-doubling
+		// garbage and per-chunk scratch copies. Requests claiming more than
+		// eagerReplayPreallocBytes stay bounded until at least 1 MiB of actual
+		// body bytes have been read from clientConn.
+		preallocated := false
+		if contentLength <= eagerReplayPreallocBytes {
+			growExact(finalReq, contentLength)
+			preallocated = true
+		}
+		readBytes := 0
+
+		for contentLength > 0 {
+			// 1. Refresh the deadline
+			err := clientConn.SetReadDeadline(time.Now().Add(20 * time.Second))
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err() // the connection was closed at the call's end
+				}
+				utils.LogError(h.Logger, err, "failed to set the read deadline for the client conn")
+				return err
+			}
+
+			// 2. Check if context is already done before trying to read. After
+			// the deadline is set, not before: a context that ended in between
+			// had the deadline that ends this read (pUtil.InterruptOnDone)
+			// replaced by this one, and the read waited it out.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
+			// 3. Ensure capacity and read directly into *finalReq.
+			if !preallocated {
+				if readBytes >= eagerReplayPreallocBytes {
+					growExact(finalReq, min(contentLength, maxReplayPreallocBytes))
+					preallocated = true
+				} else if cap(*finalReq)-len(*finalReq) == 0 {
+					grow := min(max(readBytes, 32*1024), min(contentLength, eagerReplayPreallocBytes-readBytes))
+					growExact(finalReq, grow)
+				}
+			} else if cap(*finalReq)-len(*finalReq) == 0 {
+				growExact(finalReq, min(contentLength, maxReplayPreallocBytes))
+			}
+			cur := len(*finalReq)
+			step := min(contentLength, cap(*finalReq)-cur)
+			if !preallocated {
+				step = min(step, 32*1024)
+			}
+			n, err := clientConn.Read((*finalReq)[cur : cur+step])
+			if n > 0 {
+				*finalReq = (*finalReq)[:cur+n]
+				contentLength -= n
+				readBytes += n
+				h.Logger.Debug("Read chunk", zap.Int("chunkSize", n), zap.Int("remaining", contentLength))
+				if !preallocated && readBytes >= eagerReplayPreallocBytes && contentLength > 0 && err == nil {
+					growExact(finalReq, min(contentLength, maxReplayPreallocBytes))
+					preallocated = true
+				}
+			}
+
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					h.Logger.Debug("conn closed by the user client", zap.Error(err))
+					return err
+				}
+				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+					h.Logger.Debug("no request body bytes before the read deadline; reading on",
+						zap.Int("remaining", contentLength), zap.Error(err))
+					continue
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				utils.LogError(h.Logger, err, "failed to read the response message from the destination server")
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Use a larger buffer (e.g., 32KB) for better performance than 1KB
+	buf := make([]byte, 32*1024)
 
 	for contentLength > 0 {
 		// 1. Refresh the deadline
@@ -142,15 +247,13 @@ func (h *HTTP) contentLengthRequest(ctx context.Context, finalReq *[]byte, clien
 			h.Logger.Debug("Read chunk", zap.Int("chunkSize", n), zap.Int("remaining", contentLength))
 
 			// Write to destination
-			if destConn != nil {
-				_, wErr := destConn.Write(chunk)
-				if wErr != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					utils.LogError(h.Logger, wErr, "failed to write request message to the destination server")
-					return wErr
+			_, wErr := destConn.Write(chunk)
+			if wErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
+				utils.LogError(h.Logger, wErr, "failed to write request message to the destination server")
+				return wErr
 			}
 		}
 
@@ -212,6 +315,7 @@ func (h *HTTP) chunkedRequest(ctx context.Context, finalReq *[]byte, clientConn,
 		}
 		return done, nil
 	}
+	var replayBuf []byte
 	for {
 		done, err := complete()
 		if err != nil {
@@ -226,10 +330,31 @@ func (h *HTTP) chunkedRequest(ctx context.Context, finalReq *[]byte, clientConn,
 		}
 		// A client may legitimately pause mid-body, so a timeout just reads on.
 		if err := clientConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			utils.LogError(h.Logger, err, "failed to set the read deadline for the client conn")
 			return err
 		}
-		piece, err := pUtil.ReadBytes(ctx, h.Logger, clientConn)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var piece []byte
+		if destConn == nil {
+			if replayBuf == nil {
+				replayBuf = make([]byte, 32*1024)
+			}
+			n, rerr := clientConn.Read(replayBuf)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if n > 0 {
+				piece = replayBuf[:n]
+			}
+			err = rerr
+		} else {
+			piece, err = pUtil.ReadBytes(ctx, h.Logger, clientConn)
+		}
 		// ReadBytes hands back what it read before an error along with the
 		// error; those bytes are part of the request and must be kept (dropping
 		// them on a timeout lost chunks and the terminator).
