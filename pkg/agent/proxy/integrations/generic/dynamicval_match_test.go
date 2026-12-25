@@ -10102,4 +10102,96 @@ func TestGenericStrict_CrossTestJoinedDateShiftAndOpaqueBinaryRefusals(t *testin
 			t.Fatalf("outside CQL INSERT MUST NOT match unrelated opaque binary recording, got resp=%v", resp)
 		}
 	})
+
+	// Large (>64 KiB) outside-test CQL INSERT MUST still be classified as a
+	// write (refusing a spent unowned write rather than falling through to 0.4
+	// binary fuzzy fallback), and same-day replays with >=3 equal dates MUST
+	// still prefer 1-diff consistent binding over earlier 3-diff echo conflict.
+	t.Run("large_cql_outside_write_and_same_day_equal_dates_diff_ranking", func(t *testing.T) {
+		// 1. >64 KiB bare CQL v4 QUERY INSERT: spent mock MUST be refused on 2nd write.
+		bigPad := strings.Repeat("p", 70000)
+		mkBigCQL := func(u string) []byte {
+			q := "INSERT INTO big_events (id, body) VALUES ('" + u + "', '" + bigPad + "')"
+			cqlBody := make([]byte, 4+len(q)+3)
+			cqlBody[0] = byte(len(q) >> 24)
+			cqlBody[1] = byte(len(q) >> 16)
+			cqlBody[2] = byte(len(q) >> 8)
+			cqlBody[3] = byte(len(q))
+			copy(cqlBody[4:], q)
+			cqlBody[4+len(q)] = 0x00
+			cqlBody[4+len(q)+1] = 0x01
+			cqlBody[4+len(q)+2] = 0x00
+			frame := make([]byte, 9+len(cqlBody))
+			frame[0] = 0x04
+			frame[4] = 0x07
+			frame[5] = byte(len(cqlBody) >> 24)
+			frame[6] = byte(len(cqlBody) >> 16)
+			frame[7] = byte(len(cqlBody) >> 8)
+			frame[8] = byte(len(cqlBody))
+			copy(frame[9:], cqlBody)
+			return frame
+		}
+		mBigCQL := mkBinMock("unowned-big-cql", mkBigCQL("9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e"), []byte("cql-ack-1"), models.LifetimeSession, false, recAt)
+		mmBig := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmBig.Close)
+		mmBig.SetExactMatching(true)
+		mmBig.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmBig.SetMocksWithWindow(nil, []*models.Mock{mBigCQL}, models.BaseTime, recAt.Add(2*time.Hour))
+		mmBig.ServeExactPool(models.PoolKeyNone, []string{mBigCQL.Name})
+
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBigCQL("3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30")}, mmBig); err != nil || !ok {
+			t.Fatalf("first >64 KiB CQL outside write MUST serve unused mock: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBigCQL("7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")}, mmBig); err == nil && ok {
+			t.Fatalf("second >64 KiB CQL outside write MUST refuse spent mock (not fall through to 0.4 fuzzy), got resp=%v", resp)
+		}
+
+		// 2. Same-day replay with 3 equal dates: 1-diff recording (<A>, <Y>)
+		//    MUST beat earlier 2-diff recording (<B>, <C>) without clamping
+		//    diffs-sameDistDateCount to 0.
+		sameDay := recAt
+		dates := "2026-12-24 2026-12-24 2026-12-24"
+		sharedUUID := "d4e5f6a7-8b9c-4d0e-9f1a-2b3c4d5e6f7a"
+		mWorse := mkBinMock("unowned-sameday-2diff",
+			[]byte("INSERT INTO audit "+dates+" 4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d c3d4e5f6-7a8b-4c9d-8e0f-1a2b3c4d5e6f OK"),
+			[]byte("ack-worse-2diff"), models.LifetimeSession, false, sameDay)
+		mBetter := mkBinMock("unowned-sameday-1diff",
+			[]byte("INSERT INTO audit "+dates+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e "+sharedUUID+" OK"),
+			[]byte("ack-better-1diff"), models.LifetimeSession, false, sameDay.Add(time.Second))
+		mmSame := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmSame.Close)
+		mmSame.SetExactMatching(true)
+		mmSame.SetAppClock(func(time.Time) (time.Time, bool) { return sameDay.Add(time.Minute), true })
+		mmSame.SetMocksWithWindow(nil, []*models.Mock{mWorse, mBetter}, models.BaseTime, sameDay.Add(2*time.Hour))
+		mmSame.ServeExactPool(models.PoolKeyNone, []string{mWorse.Name, mBetter.Name})
+
+		liveSame := []byte("INSERT INTO audit " + dates + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 " + sharedUUID + " OK")
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveSame}, mmSame)
+		if err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("same-day outside write MUST serve ack-better-1diff: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+		gotBytes, _ := base64.StdEncoding.DecodeString(resp[0].Message[0].Data)
+		if string(gotBytes) != "ack-better-1diff" {
+			t.Fatalf("same-day outside write MUST prefer 1-diff ack-better-1diff over earlier 2-diff ack-worse-2diff, got=%q", string(gotBytes))
+		}
+
+		// 3. Redis SET whose value contains '=' is still classified as a write
+		//    (refusing a spent mock on a second changed write), whereas SQL
+		//    session SET client_id = <uuid> stays non-write (repeatable).
+		mRedisEq := mkBinMock("unowned-redis-set-eq",
+			[]byte("SET callback https://example.com/cb?id=9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e"),
+			[]byte("+OK\r\n"), models.LifetimeSession, false, recAt)
+		mmRedisEq := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmRedisEq.Close)
+		mmRedisEq.SetExactMatching(true)
+		mmRedisEq.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmRedisEq.SetMocksWithWindow(nil, []*models.Mock{mRedisEq}, models.BaseTime, recAt.Add(2*time.Hour))
+		mmRedisEq.ServeExactPool(models.PoolKeyNone, []string{mRedisEq.Name})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("SET callback https://example.com/cb?id=3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30")}, mmRedisEq); err != nil || !ok {
+			t.Fatalf("first Redis SET with '=' in value MUST serve unused mock: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("SET callback https://example.com/cb?id=7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")}, mmRedisEq); err == nil && ok {
+			t.Fatalf("second Redis SET with '=' in value MUST refuse spent mock, got resp=%v", resp)
+		}
+	})
 }

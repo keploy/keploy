@@ -191,10 +191,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				if outsideWrite {
 					// Changed writes outside a test may ONLY be answered by an
 					// exact/masked match OR an UNUSED recording belonging to no
-					// test (neither by file nor by window) with a clear unique
-					// fewest-differing-values winner; never reuse spent mocks,
-					// never touch test-owned filtered mocks on drift, and never
-					// fall back to binary similarity.
+					// test (neither by file nor by window), choosing the best
+					// clock-distance and fewest-differing-values fit (breaking
+					// ties by earliest unused in recorded order); never reuse
+					// spent mocks, never touch test-owned filtered mocks on
+					// drift, and never fall back to binary similarity.
 					exactCandidate := pickOutsideGenericExact(snap.filteredByKey[reqKey], sentReq, refused, cache, 1)
 					if exactCandidate == nil && len(snap.unkeyedFiltered) > 0 {
 						exactCandidate = pickOutsideGenericExact(snap.unkeyedFiltered, sentReq, refused, cache, 1)
@@ -1856,12 +1857,6 @@ func isGenericReadRequestWithDB(mockDb integrations.MockMemDb, reqBuff [][]byte)
 	return isKnownPreparedSelectExecute(mockDb, reqBuff)
 }
 
-// isGenericOutsideWriteRequest reports whether reqBuff is a recognized
-// mutating write across protocols carried by the generic parser (MQTT PUBLISH,
-// STOMP SEND, AMQP 0-9-1 Basic.Publish, LDAP Add/Modify/Delete/ModifyDN, CQL
-// write QUERY/BATCH or non-SELECT EXECUTE, Bolt write RUN, Memcached mutators,
-// or SQL/JSON write verbs). Opaque non-write frames return false so existing
-// outside-test startup/session protocols keep their released behavior.
 // isGenericOutsideWriteRequest narrowly classifies explicit mutating write
 // requests for outside-of-test changed-write enforcement (MQTT PUBLISH, STOMP
 // SEND, AMQP basic.publish, LDAP Modify/Add/Del/ModifyDN, CQL BATCH and
@@ -1907,7 +1902,14 @@ func isGenericOutsideWriteRequest(mockDb integrations.MockMemDb, reqBuff [][]byt
 	if inner, ok := unwrapCassandraV5Frames(buf); ok {
 		cql = inner
 	}
-	if op, ok := parseCassandraRequestOpcode(cql); ok {
+	op, okCQL := parseCassandraRequestOpcode(cql)
+	if !okCQL && len(cql) >= 9 && cql[0] >= 0x03 && cql[0] <= 0x05 && (cql[1]&^0x0f) == 0 {
+		bodyLen := uint64(binary.BigEndian.Uint32(cql[5:9]))
+		if bodyLen+9 == uint64(total) {
+			op, okCQL = cql[4], true
+		}
+	}
+	if okCQL {
 		if op == 0x0d { // CQL BATCH
 			return true
 		}
@@ -1971,12 +1973,8 @@ func isGenericOutsideWriteRequest(mockDb integrations.MockMemDb, reqBuff [][]byt
 		case "session", "local", "names", "time", "timezone", "search_path", "transaction", "constraints", "role":
 			return true
 		}
-		for _, f := range fields[1:] {
-			if strings.Contains(f, "=") {
-				return true
-			}
-		}
-		return false
+		return strings.Contains(fields[1], "=") ||
+			(len(fields) >= 3 && (strings.HasPrefix(fields[2], "=") || strings.EqualFold(fields[2], "to")))
 	}
 	isWriteCommandText := func(s string) bool {
 		cleaned := stripLeadingSQLComments(s)
@@ -2095,7 +2093,9 @@ func matchOutsideChangedWrite(
 	var best *models.Mock
 	bestMissedClock := true
 	bestSameDist := -1
+	bestEchoConflict := true
 	bestDiffs := -1
+	bestUnclear := -1
 	bestEqual := -1
 	work := 0
 	for i, m := range unfiltered {
@@ -2134,18 +2134,19 @@ func matchOutsideChangedWrite(
 		if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" {
 			continue
 		}
-		effDiffs := res.dynCount + res.unclearCount - res.sameDistDateCount
-		if effDiffs < 0 {
-			effDiffs = 0
-		}
+		diffs := res.dynCount + res.unclearCount
 		better := best == nil
 		if !better {
 			if res.missedSameClockDist != bestMissedClock {
 				better = !res.missedSameClockDist
 			} else if res.sameDistDateCount != bestSameDist {
 				better = res.sameDistDateCount > bestSameDist
-			} else if effDiffs != bestDiffs {
-				better = effDiffs < bestDiffs
+			} else if res.echoConflict != bestEchoConflict {
+				better = !res.echoConflict
+			} else if diffs != bestDiffs {
+				better = diffs < bestDiffs
+			} else if res.unclearCount != bestUnclear {
+				better = res.unclearCount < bestUnclear
 			} else if res.equalLeafCount != bestEqual {
 				better = res.equalLeafCount > bestEqual
 			} else {
@@ -2156,7 +2157,9 @@ func matchOutsideChangedWrite(
 			best = m
 			bestMissedClock = res.missedSameClockDist
 			bestSameDist = res.sameDistDateCount
-			bestDiffs = effDiffs
+			bestEchoConflict = res.echoConflict
+			bestDiffs = diffs
+			bestUnclear = res.unclearCount
 			bestEqual = res.equalLeafCount
 		}
 	}
