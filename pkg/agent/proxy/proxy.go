@@ -6354,9 +6354,57 @@ func inboundTestRequestPartFieldName(partName string) string {
 	return ""
 }
 
+// isPureFramingInboundHeader reports whether headerName is a pure transport
+// framing, hop-by-hop, or browser-metadata header that applications do not
+// store as business or audit values (e.g. Content-Length: 47, Cf-Ray: 1,
+// Upgrade-Insecure-Requests: 1, Sec-Fetch-Mode: cors).
+//
+// This list is intentionally separate from and much narrower than
+// overlapPerRequestHeaders in pkg/service/replay/overlap_plan.go:
+// overlap_plan.go ignores per-request headers when matching overlapping replay
+// windows (where client IP, User-Agent, and trace headers vary across calls),
+// whereas proxy.go builds the inbound KnownSet for dynamicval, which MUST keep
+// client-IP, host, origin, referer, user-agent, locale, auth, correlation, and
+// tenant headers (e.g. X-Forwarded-For: 203.0.113.5 so an Express trust-proxy
+// bug writing 127.0.0.1 stays refused as VerdictDifferent) and all recorded-to-
+// sent header pairs.
+func isPureFramingInboundHeader(headerName string) bool {
+	low := strings.ToLower(strings.TrimSpace(headerName))
+	if low == "" {
+		return false
+	}
+	switch low {
+	case "content-length",
+		"connection",
+		"keep-alive",
+		"transfer-encoding",
+		"te",
+		"trailer",
+		"accept-encoding",
+		"upgrade",
+		"upgrade-insecure-requests",
+		"cf-ray",
+		"dnt",
+		"priority",
+		"pragma",
+		"cache-control",
+		"expect":
+		return true
+	}
+	return strings.HasPrefix(low, "sec-fetch-") || strings.HasPrefix(low, "sec-ch-ua")
+}
+
 func buildInboundTestRequestKnownSet(req *models.TestRequest) *dynamicval.KnownSet {
 	ks := dynamicval.NewKnownSet()
 	for _, part := range req.Parts {
+		trimmedName := strings.TrimSpace(part.Name)
+		lowName := strings.ToLower(trimmedName)
+		if strings.HasPrefix(lowName, "header.") {
+			hdrName := strings.TrimSpace(trimmedName[len("header."):])
+			if isPureFramingInboundHeader(hdrName) {
+				continue
+			}
+		}
 		partField := inboundTestRequestPartFieldName(part.Name)
 		if part.Recorded != "" {
 			ks.AddInbound(part.Recorded)
@@ -6372,8 +6420,8 @@ func buildInboundTestRequestKnownSet(req *models.TestRequest) *dynamicval.KnownS
 				ks.AddInboundFieldValue(partField, part.Sent)
 			}
 			if part.Recorded != "" {
-				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(part.Name)), "header.") {
-					hdrName := strings.TrimSpace(part.Name[len("header."):])
+				if strings.HasPrefix(lowName, "header.") {
+					hdrName := strings.TrimSpace(trimmedName[len("header."):])
 					ks.AddInboundFieldPair(hdrName, part.Recorded, part.Sent)
 				} else {
 					ks.AddInboundPair(part.Recorded, part.Sent)
@@ -6929,6 +6977,9 @@ func (p *Proxy) mergeInboundHTTPRequest(req *models.HTTPReq, unread string) {
 		ks.AddInboundTokensFromText(v)
 	}
 	for k, v := range req.Header {
+		if isPureFramingInboundHeader(k) {
+			continue
+		}
 		ks.AddInboundFieldValue(k, v)
 		ks.AddInboundTokensFromText(v)
 	}
