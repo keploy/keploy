@@ -3753,11 +3753,11 @@ func genericServeIn(t *testing.T, ctx context.Context, mm integrations.MockMemDb
 // that test under the call; and none is once the replay staged the next set
 // under it.
 func TestAGenericMissIsAskedOfTheRoundItsRequestWasReadIn(t *testing.T) {
-	mine := genericExchange("ex-mine", 0, "AUTH step2")
-	theirs := genericExchange("ex-theirs", time.Second, "AUTH step3")
+	mine := genericExchange("ex-mine", 0, "AUTH beta")
+	theirs := genericExchange("ex-theirs", time.Second, "AUTH gamma")
 	mm := stagedManager(t, nil, []*models.Mock{mine, theirs})
 	mm.ServeExactTest("T1", []*models.Mock{mine})
-	if r := genericMiss(t, mm, "AUTH step3"); !r.NotOwned || r.ClosestMock != "ex-theirs" {
+	if r := genericMiss(t, mm, "AUTH gamma"); !r.NotOwned || r.ClosestMock != "ex-theirs" {
 		t.Fatalf("another test's exchange was not named: %+v", r)
 	}
 
@@ -3782,13 +3782,13 @@ func TestAGenericMissIsAskedOfTheRoundItsRequestWasReadIn(t *testing.T) {
 			offeredAgain()
 		}
 	})
-	r := genericServeIn(t, ctx, mm, "AUTH step2")
+	r := genericServeIn(t, ctx, mm, "AUTH beta")
 	mm.OnConsume(nil)
 	if n := consumes.Load(); n != 1 {
 		t.Fatalf("precondition: the matcher consumed %s %d times; want once, in T1's view, refused in T2's", mine.Name, n)
 	}
 	if r == nil {
-		t.Fatal(`"AUTH step2": no miss with a report: the parser answered it`)
+		t.Fatal(`"AUTH beta": no miss with a report: the parser answered it`)
 	}
 	if r.NotOwned {
 		t.Fatalf("the exchange the call's test owned when its request was read was named as made elsewhere: %+v", r)
@@ -3799,13 +3799,13 @@ func TestAGenericMissIsAskedOfTheRoundItsRequestWasReadIn(t *testing.T) {
 	mm.ServeExactTest("T3", nil)
 	mm.exact.onMarked = func() {
 		mm.exact.onMarked = nil
-		mm.SetMocksWithWindow(nil, []*models.Mock{genericExchange("s2-ex", 2*time.Second, "AUTH step4")}, models.BaseTime, time.Now())
+		mm.SetMocksWithWindow(nil, []*models.Mock{genericExchange("s2-ex", 2*time.Second, "AUTH delta")}, models.BaseTime, time.Now())
 		mm.ServeExactTest("S2-T1", nil)
 	}
-	if r := genericMiss(t, mm, "AUTH step4"); r.NotOwned {
+	if r := genericMiss(t, mm, "AUTH delta"); r.NotOwned {
 		t.Fatalf("a request of the set before was named as the next set's exchange: %+v", r)
 	}
-	if r := genericMiss(t, mm, "AUTH step4"); !r.NotOwned || r.ClosestMock != "s2-ex" {
+	if r := genericMiss(t, mm, "AUTH delta"); !r.NotOwned || r.ClosestMock != "s2-ex" {
 		t.Fatalf("the next set's exchange lost its one miss to a request of the set before: %+v", r)
 	}
 }
