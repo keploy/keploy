@@ -82,6 +82,13 @@ func overlapInboundRouteKey(tc *models.TestCase) string {
 	return base + "#" + strconv.FormatUint(qh, 16)
 }
 
+// overlapRoutePath is the method and path of a route key, without the hash of
+// the query and body.
+func overlapRoutePath(route string) string {
+	path, _, _ := strings.Cut(route, "#")
+	return path
+}
+
 type overlapShapeKey struct {
 	comp int32
 	hash uint64
@@ -92,7 +99,19 @@ type overlapShapeGroup struct {
 	isRead         bool
 	singleExact    bool
 	eligibleRoutes map[string]bool // nil => all windows in comp are eligible (fast path)
+	routesByPath   bool            // eligibleRoutes holds method+path only, not the hash of query and body
 	mockIdxs       []int32         // indices into op.mocks, strictly ascending (recorded order)
+}
+
+// allows reports whether a test of that route may make the calls of g.
+func (g *overlapShapeGroup) allows(route string) bool {
+	if g.eligibleRoutes == nil {
+		return true
+	}
+	if g.routesByPath {
+		route = overlapRoutePath(route)
+	}
+	return g.eligibleRoutes[route]
 }
 
 type overlapExactGroup struct {
@@ -315,6 +334,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 	// Mark multi-route components so single-route components (e.g. 5,000 tests
 	// on POST /req) keep eligibleRoutes == nil for zero-overhead planning.
 	compMultiRoute := make([]bool, nC)
+	compMultiPath := make([]bool, nC) // several method+path in the component
 	for c := 0; c < nC; c++ {
 		if compSize[c] < 2 {
 			continue
@@ -324,7 +344,10 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 		for i := ws + 1; i < we; i++ {
 			if op.wins[i].route != firstRoute {
 				compMultiRoute[c] = true
-				break
+				if overlapRoutePath(op.wins[i].route) != overlapRoutePath(firstRoute) {
+					compMultiPath[c] = true
+					break
+				}
 			}
 		}
 	}
@@ -394,18 +417,15 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			if !coveringMixed && singleCoveringRoute != "" {
 				elig[singleCoveringRoute] = true
 			}
-			// Keep route restriction when elig is empty (multi-route ambiguity
-			// where no recording is solely covered -> stay unplanned in
-			// recorded order so unrelated endpoints never swap r1/r2) OR when
-			// every recording in g is covered by at least one window whose
-			// route is in elig. Only when elig is non-empty AND fails to cover
-			// some recording of g (e.g. staggered Sim3 with 10 distinct static
-			// bodies where test-1's first recording was sole-covered) fall
-			// back to nil so all windows in the component stay eligible.
-			if len(elig) == 0 {
-				g.eligibleRoutes = elig
-			} else {
-				allCovered := true
+			// The full key (with query and body) decides only when it says which
+			// tests make the calls of g: some route is eligible and its windows
+			// cover every recording of g. Otherwise tests that differ only in
+			// query or body (parallel POST /orders with different bodies) cannot be
+			// told apart by it, and method+path decides alone: with one path in the
+			// component every window is eligible, with several the same rule
+			// applies to the paths, so unrelated endpoints never swap calls.
+			allCovered := len(elig) > 0
+			if allCovered {
 				wPtr = ws
 				activeWins = activeWins[:0]
 				for _, mIdx := range g.mockIdxs {
@@ -434,9 +454,11 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 						break
 					}
 				}
-				if allCovered {
-					g.eligibleRoutes = elig
-				}
+			}
+			if allCovered {
+				g.eligibleRoutes = elig
+			} else if compMultiPath[g.comp] {
+				g.eligibleRoutes, g.routesByPath = op.eligiblePaths(g, mockUncertain), true
 			}
 		}
 
@@ -516,6 +538,45 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 	return st
 }
 
+// eligiblePaths returns the method+path values whose tests may make the calls
+// of g: those with a window that alone covers a recording of g, or the only one
+// among the windows that cover any recording of g. Empty when nothing tells.
+func (op *overlapPlan) eligiblePaths(g *overlapShapeGroup, mockUncertain []bool) map[string]bool {
+	elig := make(map[string]bool, 2)
+	wPtr, we := int(op.compWinStart[g.comp]), int(op.compWinEnd[g.comp])
+	var active []int32
+	only, mixed := "", false
+	for _, mIdx := range g.mockIdxs {
+		at := op.mocks[mIdx].at
+		for wPtr < we && op.wins[wPtr].start <= at {
+			active = append(active, int32(wPtr))
+			wPtr++
+		}
+		keep := 0
+		for _, wi := range active {
+			if op.wins[wi].end < at {
+				continue
+			}
+			active[keep] = wi
+			keep++
+			path := overlapRoutePath(op.wins[wi].route)
+			if !mockUncertain[mIdx] {
+				elig[path] = true
+			}
+			if only == "" {
+				only = path
+			} else if only != path {
+				mixed = true
+			}
+		}
+		active = active[:keep]
+	}
+	if !mixed && only != "" {
+		elig[only] = true
+	}
+	return elig
+}
+
 // planMockSliceLocked assigns every unconsumed mock in mockIdxs (belonging to
 // overlap component c) to an unfinished eligible open test in recorded order,
 // preferring open tests whose own answer came AFTER the call's answer
@@ -527,7 +588,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 //
 // Prunes expired windows (end < at) in-place on every step so the active slice
 // never grows beyond the number of concurrently open tests (zero allocations).
-func (op *overlapPlan) planMockSliceLocked(c int32, elig map[string]bool, mockIdxs []int32, dst []int32) {
+func (op *overlapPlan) planMockSliceLocked(c int32, g *overlapShapeGroup, mockIdxs []int32, dst []int32) {
 	wStart := int(op.compWinStart[c])
 	wEnd := int(op.compWinEnd[c])
 
@@ -541,7 +602,7 @@ func (op *overlapPlan) planMockSliceLocked(c int32, elig map[string]bool, mockId
 		}
 		at := op.mocks[mIdx].at
 		for wPtr < wEnd && op.wins[wPtr].start <= at {
-			if !op.finished[wPtr] && op.wins[wPtr].end >= at && (elig == nil || elig[op.wins[wPtr].route]) {
+			if !op.finished[wPtr] && op.wins[wPtr].end >= at && g.allows(op.wins[wPtr].route) {
 				active = append(active, overlapPlanHeapItem{
 					wIdx:  int32(wPtr),
 					count: 0,
@@ -622,14 +683,14 @@ func (op *overlapPlan) planMockSliceLocked(c int32, elig map[string]bool, mockId
 
 func (op *overlapPlan) planShapeGroupLocked(gID int32) {
 	g := &op.groups[gID]
-	op.planMockSliceLocked(g.comp, g.eligibleRoutes, g.mockIdxs, op.shapePlanned)
+	op.planMockSliceLocked(g.comp, g, g.mockIdxs, op.shapePlanned)
 	op.shapeDirty[gID] = false
 }
 
 func (op *overlapPlan) planExactGroupLocked(egID int32) {
 	eg := &op.exactGroups[egID]
 	g := &op.groups[eg.shapeGroup]
-	op.planMockSliceLocked(eg.comp, g.eligibleRoutes, eg.mockIdxs, op.exactPlanned)
+	op.planMockSliceLocked(eg.comp, g, eg.mockIdxs, op.exactPlanned)
 	op.exactDirty[egID] = false
 }
 

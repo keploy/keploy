@@ -2403,3 +2403,64 @@ func TestPoint49b_EdgeTieBreak_StartVsEndRatioQuarter(t *testing.T) {
 		}
 	})
 }
+
+// TestPoint49b_DistinctBodies_NoCallAlone_StillPlanned: parallel requests to one
+// endpoint, each with its own body or query, where no recorded call lies in the
+// window of one test alone, are planned like requests with the same body.
+// Requests to different paths stay unplanned there.
+func TestPoint49b_DistinctBodies_NoCallAlone_StillPlanned(t *testing.T) {
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	const n = 10
+	for _, row := range []struct {
+		name    string
+		request func(i int) (method, path, body string)
+		planned bool
+	}{
+		{"different_bodies", func(i int) (string, string, string) {
+			return http.MethodPost, "/orders", fmt.Sprintf(`{"order":"item-%d"}`, i)
+		}, true},
+		{"different_queries", func(i int) (string, string, string) {
+			return http.MethodGet, fmt.Sprintf("/orders?from=%d", i), ""
+		}, true},
+		{"same_body", func(int) (string, string, string) {
+			return http.MethodPost, "/orders", `{"order":"item"}`
+		}, true},
+		{"different_paths", func(i int) (string, string, string) {
+			return http.MethodPost, fmt.Sprintf("/stock/%d/reserve", i), ""
+		}, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var cases []*models.TestCase
+			var mocks []*models.Mock
+			for i := 0; i < n; i++ {
+				method, path, body := row.request(i)
+				tc := tmplCase(i+1, "127.0.0.1:8080", method, path, nil, body, recorded(200, nil, "ok", nil))
+				tc.HTTPReq.Timestamp = base.Add(time.Duration(i) * 100 * time.Microsecond)
+				tc.HTTPResp.Timestamp = base.Add(time.Duration(100+10*i) * time.Millisecond)
+				cases = append(cases, tc)
+				at := base.Add(time.Duration(2+i) * time.Millisecond) // all ten tests are open
+				mk := recordedHTTPMock(fmt.Sprintf("w-%d", i+1), "db.local", "/events", `{"ok":true}`, at)
+				mk.Spec.HTTPReq.Method = models.Method("POST")
+				mk.Spec.HTTPReq.Body = fmt.Sprintf(`{"ts":%d}`, at.UnixMilli())
+				mocks = append(mocks, mk)
+			}
+			r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+			wm, worker, _ := r.windowOwnershipOf("ts", cases, "no-mappings", nil, mocks, nil)
+			p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+			r.exact = p
+			r.planOverlapCandidates("ts", cases, nil, true, mocks, nil)
+			if p.overlap == nil || len(p.overlap.groups) != 1 {
+				t.Fatalf("expected one group, got %+v", p.overlap)
+			}
+			for i := 0; i < n; i++ {
+				want := int32(-1)
+				if row.planned {
+					want = int32(i)
+				}
+				if got := p.overlap.shapePlanned[i]; got != want {
+					t.Errorf("call %d is planned for window %d, want %d", i+1, got, want)
+				}
+			}
+		})
+	}
+}
