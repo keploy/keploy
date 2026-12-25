@@ -2395,7 +2395,7 @@ func alphaWordIdx(i int) string {
 }
 
 // TestMySQL_RealMockManager_Point49EightEverydayShapes exercises all eight
-// everyday shapes of SELF-REVIEW Point 49 through the real MockManager and
+// everyday dynamic-value shapes through the real MockManager and
 // MySQL entry function, each once app-made (SERVED) and once really different
 // (REFUSED).
 func TestMySQL_RealMockManager_Point49EightEverydayShapes(t *testing.T) {

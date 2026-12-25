@@ -175,6 +175,7 @@ type mysqlLiveAnsweredState struct {
 	activeKey         mysqlMaskedTestKey
 	byLiveKey         map[[32]byte]mysqlLiveAnsweredEntry
 	spentMockLiveKey  map[string][32]byte
+	spentMockDateKey  map[string]string
 	authByRecKey      map[[32]byte]*mysqlRecKeyAuthSummary
 	authByRecKeyBuilt bool
 	ownIdx            *mysqlOwnTestIndex
@@ -188,6 +189,7 @@ func (s *mysqlLiveAnsweredState) clear() {
 	s.activeKey = mysqlMaskedTestKey{}
 	s.byLiveKey = nil
 	s.spentMockLiveKey = nil
+	s.spentMockDateKey = nil
 	s.authByRecKey = nil
 	s.authByRecKeyBuilt = false
 	s.ownIdx = nil
@@ -201,6 +203,7 @@ func (s *mysqlLiveAnsweredState) clearIf(key mysqlMaskedTestKey) {
 		s.activeKey = mysqlMaskedTestKey{}
 		s.byLiveKey = nil
 		s.spentMockLiveKey = nil
+		s.spentMockDateKey = nil
 		s.authByRecKey = nil
 		s.authByRecKeyBuilt = false
 		s.ownIdx = nil
@@ -223,6 +226,7 @@ func (s *mysqlLiveAnsweredState) resetIfTestChangedLocked(key mysqlMaskedTestKey
 	s.activeKey = key
 	s.byLiveKey = nil
 	s.spentMockLiveKey = nil
+	s.spentMockDateKey = nil
 	s.authByRecKey = nil
 	s.authByRecKeyBuilt = false
 	s.ownIdx = nil
@@ -244,13 +248,49 @@ func getMySQLLiveAnsweredState(mockDb integrations.MockMemDb) *mysqlLiveAnswered
 	return st
 }
 
+// mysqlExecAllRecordedParamsNull reports whether a COM_STMT_EXECUTE packet has
+// at least one statement parameter (excluding trailing query attributes) and
+// every one of them is NULL. Pure-Python mysql-connector-python on MySQL 8
+// produces this shape when recording prepared statements, hiding the real
+// values; each such recording is served once in recorded order and is never
+// repeated or lent.
+func mysqlExecAllRecordedParamsNull(ep *mysql.StmtExecutePacket) bool {
+	if ep == nil || len(ep.Parameters) == 0 {
+		return false
+	}
+	own := executeOwnParameters(ep, -1)
+	if len(own) == 0 {
+		return false
+	}
+	for _, p := range own {
+		if p.Value != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// mysqlMockAllRecordedParamsNull reports whether mock is a COM_STMT_EXECUTE
+// recording whose statement parameters are all NULL.
+func mysqlMockAllRecordedParamsNull(mock *models.Mock) bool {
+	if mock == nil || mock.Kind != models.MySQL {
+		return false
+	}
+	for i := range mock.Spec.MySQLRequests {
+		if ep, ok := mock.Spec.MySQLRequests[i].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+			return mysqlExecAllRecordedParamsNull(ep)
+		}
+	}
+	return false
+}
+
 // beginMySQLLiveConsume registers an in-flight consume of an own mock for the
 // given LIVE request. Call the returned finish callback immediately after the
 // store consume returns: finish(true) files the response and paired recorded
 // request key under the LIVE request key and records which LIVE key took
 // mock.Name; finish(false) only releases waiters. The callback is idempotent.
 func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, mock *models.Mock, resp *mysql.Response) func(consumed bool) {
-	if mockDb == nil || mock == nil || mock.Name == "" || resp == nil {
+	if mockDb == nil || mock == nil || mock.Name == "" || resp == nil || mysqlMockAllRecordedParamsNull(mock) {
 		return nil
 	}
 	testKey, ok := activeMaskedPairTestKey(mockDb)
@@ -267,6 +307,7 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 	}
 	recKey, hasRec := mysqlRecordedCallKey(mock)
 	recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, mock, decodeCtx != nil && !decodeCtx.UsernameUnknown && strings.TrimSpace(decodeCtx.Username) != "")
+	liveDateKey, hasLiveDate := mysqlLiveDateSlotKey(req, "")
 	mockName := mock.Name
 	entry := &liveConsumeEntry{done: make(chan struct{})}
 	ifKey := liveInFlightKey{testKey: testKey, mockName: mockName}
@@ -341,6 +382,14 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 					}
 					if len(st.spentMockLiveKey) < maxLiveAnsweredPerTest {
 						st.spentMockLiveKey[mockName] = liveKey
+					}
+					if hasLiveDate {
+						if st.spentMockDateKey == nil {
+							st.spentMockDateKey = make(map[string]string)
+						}
+						if len(st.spentMockDateKey) < maxLiveAnsweredPerTest {
+							st.spentMockDateKey[mockName] = liveDateKey
+						}
 					}
 					if st.ownIdx != nil {
 						st.ownIdx.markConsumed(mockName)
@@ -457,6 +506,7 @@ func lookupMySQLLiveAnsweredEntry(ctx context.Context, mockDb integrations.MockM
 			st.activeKey = mysqlMaskedTestKey{}
 			st.byLiveKey = nil
 			st.spentMockLiveKey = nil
+			st.spentMockDateKey = nil
 			st.authByRecKey = nil
 			st.authByRecKeyBuilt = false
 			st.ownIdx = nil
@@ -478,18 +528,69 @@ func hasMySQLLiveAnswered(ctx context.Context, mockDb integrations.MockMemDb, re
 	return ok
 }
 
+// mysqlActiveRecordedWindow returns the open test's recorded [start, end]
+// window under exact serving (SequenceViewOf) or window serving
+// (CurrentTestWindow). Returns false when no test window is active.
+func mysqlActiveRecordedWindow(mockDb integrations.MockMemDb) (time.Time, time.Time, bool) {
+	if mockDb == nil {
+		return time.Time{}, time.Time{}, false
+	}
+	if sv, ok := integrations.SequenceViewOf(mockDb); ok && !sv.Start.IsZero() && !sv.End.IsZero() {
+		return sv.Start, sv.End, true
+	}
+	ws, we := mockDb.CurrentTestWindow()
+	if !ws.IsZero() && !we.IsZero() {
+		return ws, we, true
+	}
+	return time.Time{}, time.Time{}, false
+}
+
+// mysqlMockInRecordedWindow reports whether m's recorded request timestamp
+// lies within [winStart, winEnd]. Undated mocks or zero windows return true.
+func mysqlMockInRecordedWindow(m *models.Mock, winStart, winEnd time.Time) bool {
+	if m == nil || winStart.IsZero() || winEnd.IsZero() {
+		return true
+	}
+	req := m.Spec.ReqTimestampMock
+	if req.IsZero() {
+		return true
+	}
+	return !req.Before(winStart) && !req.After(winEnd)
+}
+
 // findPairedUnusedOwnMock returns the first unused own candidate in recorded
 // order whose recorded request fingerprint equals entry.recKey and whose
 // recorded database/user does not contradict entry (an unknown, absent, or
 // masked database/user fits any in recorded order, while two known different
-// values never pair — Points 20 and 21b).
+// values never pair). When an active recorded test window contains at least
+// one unused own candidate in cands, out-of-window concurrent fallback
+// candidates are never preferred over unused in-window recordings.
 func findPairedUnusedOwnMock(mockDb integrations.MockMemDb, cands []*models.Mock, testsOwn func(*models.Mock) bool, entry mysqlLiveAnsweredEntry) *models.Mock {
 	resolveUser := entry.recUser != ""
+	winStart, winEnd, hasWin := mysqlActiveRecordedWindow(mockDb)
+	requireInWin := false
+	if hasWin {
+		for _, cand := range cands {
+			if cand == nil || len(cand.Spec.MySQLResponses) == 0 {
+				continue
+			}
+			if testsOwn != nil && !testsOwn(cand) {
+				continue
+			}
+			if mysqlMockInRecordedWindow(cand, winStart, winEnd) {
+				requireInWin = true
+				break
+			}
+		}
+	}
 	for _, cand := range cands {
 		if cand == nil || len(cand.Spec.MySQLResponses) == 0 {
 			continue
 		}
 		if testsOwn != nil && !testsOwn(cand) {
+			continue
+		}
+		if requireInWin && !mysqlMockInRecordedWindow(cand, winStart, winEnd) {
 			continue
 		}
 		if candKey, ok := mysqlRecordedCallKey(cand); ok && candKey == entry.recKey {
@@ -531,6 +632,34 @@ func wasMySQLMockTakenByOtherLive(mockDb integrations.MockMemDb, req mysql.Reque
 	}
 	takenKey, taken := st.spentMockLiveKey[mockName]
 	return taken && takenKey != liveKey
+}
+
+// mysqlSpentMockServedDateKey returns the canonical calendar-day slot key of
+// the LIVE request that consumed own mock m in the currently open test,
+// falling back to m's own recorded calendar-day slot key when no live entry
+// was cached. Used by Door (d) so a spent recording never answers a different
+// calendar day.
+func mysqlSpentMockServedDateKey(mockDb integrations.MockMemDb, m *models.Mock) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	if mockDb != nil && m.Name != "" {
+		if testKey, ok := activeMaskedPairTestKey(mockDb); ok {
+			if st := getMySQLLiveAnsweredState(mockDb); st != nil {
+				st.mu.Lock()
+				var dk string
+				var found bool
+				if st.activeKey == testKey && st.spentMockDateKey != nil {
+					dk, found = st.spentMockDateKey[m.Name]
+				}
+				st.mu.Unlock()
+				if found {
+					return dk, true
+				}
+			}
+		}
+	}
+	return mysqlMockRecordedDateSlotKey(m)
 }
 
 // mysqlRecordedDBAndUser extracts the known recorded database (lowercased) and
@@ -649,10 +778,10 @@ func mysqlOwnAuthRankWithMulti(mockDb integrations.MockMemDb, m *models.Mock, de
 	return userRank*3 + dbRank
 }
 
-// mysqlOwnAuthRankForCall ranks a test's own recording by Point 31 login/DB
-// affinity using ONLY the open test's recordings of the SAME call (recKey) so
-// an unrelated statement on a second DB/login never reorders a call whose own
-// recordings hold only one known DB/login (cc2 Blocker A).
+// mysqlOwnAuthRankForCall ranks a test's own recording by login/DB affinity
+// using ONLY the open test's recordings of the SAME call (recKey) so an
+// unrelated statement on a second DB/login never reorders a call whose own
+// recordings hold only one known DB/login.
 func mysqlOwnAuthRankForCall(mockDb integrations.MockMemDb, m *models.Mock, req mysql.Request, decodeCtx *wire.DecodeContext) int {
 	if m == nil || decodeCtx == nil {
 		return 0
