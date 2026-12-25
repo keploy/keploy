@@ -3314,6 +3314,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		perTestRegion = pkg.PerTestRegion(filtered)
 		if r.exactServing() {
 			r.exact = newExactPlanWithExcluded(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
+			if !s12Background && !fromWindows {
+				syncCutoff := firstRecordedTestStart(testCases)
+				if recorded := r.recordedFirstTestStart(ctx, testSetID); !recorded.IsZero() && (syncCutoff.IsZero() || recorded.Before(syncCutoff)) {
+					syncCutoff = recorded
+				}
+				r.exact.promoteSyncStartupPool(syncCutoff, testCases, startupMockNames, passThroughMockNames, filtered, unfiltered)
+			}
 			r.exact.noteAhead(servingMappings, testCases)
 			r.exact.noteWindowOverlaps(testCases, filtered, unfiltered)
 			r.exact.order, r.exact.mainPass = passOrder(testCases)
@@ -8488,6 +8495,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// startup: name directly from mappings.yaml regardless of disableMapping
 		// or whether a test also lists it in tests:.
 		for _, name := range r.backgroundMockNames(runTestSetCtx, testSetID) {
+			if r.exact != nil && r.exact.promotedGap[name] {
+				continue
+			}
 			if _, exists := passingTotalConsumedMocks[name]; !exists {
 				passingTotalConsumedMocks[name] = models.MockState{Name: name}
 			}

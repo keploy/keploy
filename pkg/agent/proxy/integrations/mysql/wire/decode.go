@@ -172,6 +172,10 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 			if db := strings.TrimSpace(pkt.Database); db != "" {
 				decodeCtx.Database = db
 			}
+			if user := strings.TrimSpace(pkt.Username); user != "" {
+				decodeCtx.Username = user
+				decodeCtx.UsernameUnknown = false
+			}
 
 			// Its auth response is the client's credential, or derived
 			// from it: the password in clear under mysql_clear_password
@@ -188,7 +192,11 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 			}
 
 			pktType = mysql.HandshakeResponse41
-			lastOp = payloadType
+			// A login opens with the client's capability flags, not with a
+			// command byte, so nothing of it may be kept as the last
+			// operation: with the low byte 0x0a the next packet would be
+			// taken for a login again, with 0x03 for a query's response.
+			lastOp = RESET
 		case *mysql.SSLRequestPacket:
 			// Store the client capabilities to use it later
 			decodeCtx.ClientCapabilities = pkt.CapabilityFlags

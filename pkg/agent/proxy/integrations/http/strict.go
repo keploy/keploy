@@ -1745,10 +1745,10 @@ func bandWalkStagedURL(group []*models.Mock, cs integrations.MockCursor, bg bool
 	}
 	switch {
 	case bg:
-		sv = integrations.SequenceView{Cursor: cs}
+		sv = integrations.SequenceView{Cursor: cs, WorkerBand: sv.Test != ""}
 	case sv.Worker != nil && allOf(group, sv.Worker):
 		worker := sv.Worker
-		sv = integrations.SequenceView{Cursor: sv.Between}
+		sv = integrations.SequenceView{Cursor: sv.Between, WorkerBand: true}
 		if member != nil {
 			of := member
 			member = func(m *models.Mock) bool { return worker(m) && of(m) }

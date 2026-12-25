@@ -29,6 +29,7 @@ func TestExactServing_WorkerRuleMockReusableAcrossTestsAndFailClosedOnDelivery(t
 
 	// Unmarked curated-background write must still fail closed.
 	curatedWrite := makeExactCuratedMock("curated-post-1", models.HTTP, t0.Add(3*time.Second), false)
+	curatedWrite.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT"), URL: "http://deps/orders"}
 
 	own1 := makeExactCuratedMock("own-1", models.HTTP, t0.Add(5*time.Second), false)
 	own2 := makeExactCuratedMock("own-2", models.HTTP, t0.Add(10*time.Second), false)
@@ -73,9 +74,19 @@ func TestExactServing_WorkerRuleMockReusableAcrossTestsAndFailClosedOnDelivery(t
 			t.Fatalf("test-1 DeleteFilteredMock(%s) returned false", mk.Name)
 		}
 	}
+	// Second equal write/delivery in test-1 must be refused, while jwks repeats.
+	if !mm.DeleteFilteredMock(*jwks) {
+		t.Fatalf("test-1 second DeleteFilteredMock(%s) returned false", jwks.Name)
+	}
+	for _, mk := range []*models.Mock{kafkaDel, sqsDel, curatedWrite} {
+		if mm.DeleteFilteredMock(*mk) {
+			t.Fatalf("test-1 second DeleteFilteredMock(%s) wrongly succeeded", mk.Name)
+		}
+	}
 
-	// test-2 must still see jwks-1 (reusable worker-rule), while kafkaDel,
-	// sqsDel, and curatedWrite must have been spent in test-1 (fail closed).
+	// test-2 must still see jwks-1 (reusable worker-rule) and curatedWrite
+	// (fresh once per test per test), while kafkaDel and sqsDel
+	// MUST remain spent across tests (single-use deliveries).
 	mm.ServeExactTest("test-2", []*models.Mock{own2})
 	f2, err := mm.GetFilteredMocks()
 	if err != nil {
@@ -84,13 +95,19 @@ func TestExactServing_WorkerRuleMockReusableAcrossTestsAndFailClosedOnDelivery(t
 	if !hasName(f2, jwks.Name) {
 		t.Fatalf("test-2 missing reusable worker-rule mock %s", jwks.Name)
 	}
-	for _, spent := range []string{kafkaDel.Name, sqsDel.Name, curatedWrite.Name} {
+	if !hasName(f2, curatedWrite.Name) {
+		t.Fatalf("test-2 missing per-test worker write mock %s", curatedWrite.Name)
+	}
+	for _, spent := range []string{kafkaDel.Name, sqsDel.Name} {
 		if hasName(f2, spent) {
-			t.Fatalf("test-2 still sees fail-closed mock %s after test-1 consumed it", spent)
+			t.Fatalf("test-2 still sees single-use delivery %s after test-1 consumed it", spent)
 		}
 	}
 	if !mm.DeleteFilteredMock(*jwks) {
 		t.Fatalf("test-2 DeleteFilteredMock(%s) returned false", jwks.Name)
+	}
+	if !mm.DeleteFilteredMock(*curatedWrite) || mm.DeleteFilteredMock(*curatedWrite) {
+		t.Fatalf("test-2 curatedWrite must answer once and refuse second consume")
 	}
 
 	// test-3 must still see jwks-1 as well.

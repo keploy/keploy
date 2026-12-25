@@ -174,8 +174,17 @@ func (p *servingProxy) call(t *testing.T, path string) (int, string) {
 }
 
 // callWith is call with headers (each "Name: value\r\n") sent after Host.
+// If path begins with "METHOD " (e.g. "POST /token"), that HTTP method is sent
+// with Content-Length: 0; otherwise GET is used.
 func (p *servingProxy) callWith(t *testing.T, path, headers string) (int, string) {
 	t.Helper()
+	method := "GET"
+	if m, rest, ok := strings.Cut(path, " "); ok && strings.HasPrefix(rest, "/") {
+		method, path = m, rest
+		if !strings.Contains(strings.ToLower(headers), "content-length:") {
+			headers += "Content-Length: 0\r\n"
+		}
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
@@ -190,7 +199,7 @@ func (p *servingProxy) callWith(t *testing.T, path, headers string) (int, string
 	go func() {
 		_ = httpparser.New(zap.NewNop()).MockOutgoing(ctx, prox, &models.ConditionalDstCfg{Port: 18093}, p.mm, models.OutgoingOptions{})
 	}()
-	_, err = io.WriteString(app, "GET "+path+" HTTP/1.1\r\nHost: 127.0.0.1:18093\r\n"+headers+"\r\n")
+	_, err = io.WriteString(app, method+" "+path+" HTTP/1.1\r\nHost: 127.0.0.1:18093\r\n"+headers+"\r\n")
 	require.NoError(t, err)
 	resp, err := nethttp.ReadResponse(bufio.NewReader(app), nil)
 	require.NoError(t, err)
@@ -499,10 +508,14 @@ func TestAWorkerMockAnswersInAnyTestOnceAndIsRequiredOfNone(t *testing.T) {
 	p := newServingProxy()
 	a.Proxy = p
 	ctx := context.Background()
+	tok1 := pingMock("mock-2", "/token", "first-use", t0.Add(time.Second))
+	tok1.Spec.HTTPReq.Method = models.Method("PUT")
+	tok2 := pingMock("mock-3", "/token", "again", t0.Add(2*time.Second))
+	tok2.Spec.HTTPReq.Method = models.Method("PUT")
 	require.NoError(t, a.StoreMocks(ctx, nil, []*models.Mock{
 		pingMock("mock-1", "/a", "a", t0),
-		pingMock("mock-2", "/token", "first-use", t0.Add(time.Second)),
-		pingMock("mock-3", "/token", "again", t0.Add(2*time.Second)),
+		tok1,
+		tok2,
 		pingMock("mock-4", "/never", "unused", t0.Add(3*time.Second)),
 		pingMock("mock-5", "/other", "other key", t0.Add(4*time.Second)),
 	}))
@@ -510,24 +523,32 @@ func TestAWorkerMockAnswersInAnyTestOnceAndIsRequiredOfNone(t *testing.T) {
 	require.NoError(t, a.SetScopeWorker(ctx, map[string][]string{"o": {"mock-2", "mock-3", "mock-4"}, "p": {"mock-5"}}))
 	require.NoError(t, a.SetScopePool(ctx, map[string][]string{"o": {"mock-2", "mock-3", "mock-4"}, "p": {"mock-5"}}))
 	claimSelf(t, a)
-	got, e := runTest(t, a, p, "TestA", "/a", "/token")
-	require.Equal(t, []string{"200 a", "200 first-use"}, got, "a worker: mock answers in a test's window, in recorded order")
+	got, e := runTest(t, a, p, "TestA", "/a", "PUT /token")
+	require.Equal(t, []string{"200 a", "200 first-use"}, got, "a worker: PUT mock answers in a test's window, in recorded order")
 	require.Empty(t, e.Action, e.Reason)
 	// Between tests the calls walk their own sequence, from its first
-	// recording, whatever the windows answered (main walked one sequence
-	// for both, so this call's answer moved with the windows' calls).
-	code, body := p.call(t, "/token")
+	// recording, whatever the windows answered.
+	code, body := p.call(t, "PUT /token")
 	require.Equal(t, "200 first-use", fmt.Sprintf("%d %s", code, body), "and between tests, on the calls between tests' own sequence")
 	_, e = runTest(t, a, p, "TestB")
 	require.Empty(t, e.Action, "a worker: mock no call answered (mock-4) is required of no test: %s", e.Reason)
 	// The windows' sequence goes on after TestA's mock-2, whatever the call
-	// between tests answered: mock-3 answers TestC's first /token, and is
-	// then spent for the set's windows, as mock-2 was in TestA's.
-	got, e = runTest(t, a, p, "TestC", "/token", "/token", "/other")
-	require.Equal(t, "200 again", got[0], "a worker: mock no window spent answers a test's call")
-	require.True(t, strings.HasPrefix(got[1], "502"), "a worker: mock answers at most once in the set's windows: %s", got[1])
-	require.True(t, strings.HasPrefix(got[2], "502"), "another key's worker scope answered: %s", got[2])
+	// between tests answered: mock-3 answers TestC's first PUT /token, mock-2
+	// wraps in recorded order for the second (N=2 recordings give at most 2
+	// answers in one test), a third PUT /token in TestC is refused, and
+	// another key's worker scope (/other) is refused.
+	got, e = runTest(t, a, p, "TestC", "PUT /token", "PUT /token", "PUT /token", "/other")
+	require.Equal(t, "200 again", got[0], "a worker: mock no window used yet answers TestC's call")
+	require.Equal(t, "200 first-use", got[1], "second PUT /token in TestC wraps to mock-2 in recorded order")
+	require.True(t, strings.HasPrefix(got[2], "502"), "third PUT /token in TestC must be refused: %s", got[2])
+	require.True(t, strings.HasPrefix(got[3], "502"), "another key's worker scope answered: %s", got[3])
 	require.Equal(t, models.ScopeActionFail, e.Action)
+	// A later test (TestD) begins with the last token mock-3, continues in
+	// recorded order with mock-2, and refuses a third PUT /token in TestD.
+	got, _ = runTest(t, a, p, "TestD", "PUT /token", "PUT /token", "PUT /token")
+	require.Equal(t, "200 again", got[0], "TestD begins with last recorded token mock-3")
+	require.Equal(t, "200 first-use", got[1], "TestD continues in recorded order with mock-2")
+	require.True(t, strings.HasPrefix(got[2], "502"), "third PUT /token in TestD must be refused: %s", got[2])
 }
 
 // sqsEmpty is the answer enterprise SQS's parser writes for a ReceiveMessage
@@ -1482,9 +1503,11 @@ func TestKeployTestServesTheWorkerScopeFromItsPlaces(t *testing.T) {
 	p := newServingProxy()
 	a.Proxy = p
 	ctx := context.Background()
+	boot := pingMock("mock-boot", "/boot", "boot", t0.Add(time.Second))
+	boot.Spec.HTTPReq.Method = models.Method("PUT")
 	mocks := []*models.Mock{
 		pingMock("mock-own", "/own", "own", t0),
-		pingMock("mock-boot", "/boot", "boot", t0.Add(time.Second)),
+		boot,
 		pingMock("mock-late", "/late", "late", t0.Add(2*time.Second)),
 	}
 	require.NoError(t, a.StoreMocks(ctx, nil, mocks))
@@ -1499,10 +1522,10 @@ func TestKeployTestServesTheWorkerScopeFromItsPlaces(t *testing.T) {
 	require.Len(t, before, 1)
 	require.Equal(t, models.MissOutsideTest, before[0].Kind, "a call before a worker mock's place is a miss outside every test")
 
-	got, misses := keployTestCase(t, a, p, "test-1", []string{"mock-own"}, "/own", "/boot", "/boot")
+	got, misses := keployTestCase(t, a, p, "test-1", []string{"mock-own"}, "/own", "PUT /boot", "PUT /boot")
 	require.Equal(t, "200 own", got[0])
 	require.Equal(t, "200 boot", got[1], "a worker mock placed at the set's start answers in a test case")
-	require.True(t, strings.HasPrefix(got[2], "502"), "a worker mock answered twice: %v", got)
+	require.True(t, strings.HasPrefix(got[2], "502"), "a worker write mock answered twice in the same test: %v", got)
 	require.Len(t, misses, 1)
 	require.Equal(t, models.MissInTest, misses[0].Kind, "the worker mock's second call is a miss in the test")
 

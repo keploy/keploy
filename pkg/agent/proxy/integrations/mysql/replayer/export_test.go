@@ -51,7 +51,13 @@ func MatchForTest(ctx context.Context, logger *zap.Logger, req mysql.Request, db
 // MatchWithEngineForTest is MatchForTest with the schema-noise engine eng
 // (StrictEngineForTest: strict enforcement).
 func MatchWithEngineForTest(ctx context.Context, logger *zap.Logger, req mysql.Request, db integrations.MockMemDb, dctx *wire.DecodeContext, eng *mocknoise.Engine) (*mysql.Response, bool, string, error) {
-	resp, ok, miss, err := matchCommand(ctx, logger, req, db, dctx, eng, nil)
+	return MatchWithEngineAndUserNoiseForTest(ctx, logger, req, db, dctx, eng, nil)
+}
+
+// MatchWithEngineAndUserNoiseForTest is MatchWithEngineForTest with user
+// request-body noise rules (as stripped of "body." by query.go:requestBodyNoise).
+func MatchWithEngineAndUserNoiseForTest(ctx context.Context, logger *zap.Logger, req mysql.Request, db integrations.MockMemDb, dctx *wire.DecodeContext, eng *mocknoise.Engine, userNoise map[string][]string) (*mysql.Response, bool, string, error) {
+	resp, ok, miss, err := matchCommand(ctx, logger, req, db, dctx, eng, userNoise)
 	missText := ""
 	if miss != nil {
 		missText = fmt.Sprintf("%+v", *miss)
@@ -85,6 +91,12 @@ func MatchWithNoiseConfigForTest(ctx context.Context, logger *zap.Logger, req my
 // strict enforcement.
 func StrictEngineForTest() *mocknoise.Engine {
 	return mocknoise.New(mysqlNoiseAdapter{}, false, true)
+}
+
+// ExtractSQLLitColsForTest returns the literal column/unit hints extracted from
+// sqlText by extractSQLValueFieldNames (used by Point 37 unit tests).
+func ExtractSQLLitColsForTest(sqlText string) []string {
+	return extractSQLValueFieldNames(sqlText).litCols
 }
 
 // MatchCommandExaminedForTest is MatchCommandForTest that also returns how
@@ -191,7 +203,7 @@ func CountStatementKeysForTest(f func()) (int, map[string]int) {
 			}
 		}
 	)
-	for _, ix := range []*integrations.MockIndex{preparedIndex, queryIndex, executeIndex} {
+	for _, ix := range []*integrations.MockIndex{preparedIndex, queryIndex, executeIndex, executeParamIndex} {
 		keys := ix.Keys
 		ix.Keys = counts(keys)
 		defer func() { ix.Keys = keys }()
@@ -432,9 +444,22 @@ func MatchBoundForTest(ctx context.Context, logger *zap.Logger, req mysql.Reques
 	return resp, ok, missText, err
 }
 
+// WithLearnRoundForTest marks ctx as running inside an active learn round
+// (mirroring simulateCommandPhase's opts.Learn && !integrations.LearnEnded).
+func WithLearnRoundForTest(ctx context.Context, active bool) context.Context {
+	return withMySQLLearnRound(ctx, active)
+}
+
 // MySQLOutsideCacheRetainedForTest reports how many cached outside-pool
 // snapshots are currently retained on db so tests can assert WhenRestaged
 // drops per-set caches immediately on restage and Close().
 func MySQLOutsideCacheRetainedForTest(db integrations.MockMemDb) int {
 	return mysqlOutsideCacheRetained(db)
+}
+
+// MySQLZeroNoiseQuickLiteralMismatchForTest exposes
+// mysqlZeroNoiseQuickLiteralMismatch for unit testing its quote/escape/comment
+// bail-out guards directly.
+func MySQLZeroNoiseQuickLiteralMismatchForTest(recSQL, liveSQL string) bool {
+	return mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL)
 }

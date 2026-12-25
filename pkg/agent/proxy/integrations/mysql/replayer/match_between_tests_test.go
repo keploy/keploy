@@ -497,36 +497,49 @@ func TestKeployMockReplayAnswersAnExecuteWithItsOwnParametersRecording(t *testin
 	}
 }
 
-// Under the proven switch, on a set served by the background rules, a command
-// identical to one the open test's own recording already answered is one
-// command more than the test recorded: the background never answers it,
-// though its pool (a recording made at start-up) or its worker scope (one a
-// worker made in an earlier test's window) holds a recording of it. It
-// misses as an extra call, recorded once, and the pool's recording stays the
-// background's: between tests it answers the command. Answered by the
-// background's copy, a test that ran a recorded write twice passed.
+// Under strict exact matching, on a set served by the background rules:
+//   - A repeated WRITE (e.g. UPDATE/INSERT) identical to one the open test's
+//     own recording already answered is never answered by either the start-up
+//     pool or the worker scope: it misses as an extra call (extraCall:1) and
+//     leaves the pool's copy unspent.
+//   - A repeated plain READ (SELECT / SHOW / EXECUTE of a SELECT) is answered
+//     with the test's own last matching recording (a1,a1) BEFORE the start-up
+//     band or worker scope, leaving the background copy unspent.
+//   - A repeated WRITE (UPDATE / INSERT / DELETE) is never answered by own
+//     repeat or background and still misses as extraCall:1.
 func TestTheBackgroundNeverAnswersACommandOneMoreThanTheTestRecorded(t *testing.T) {
-	for _, scope := range []string{"pool", "worker"} {
-		t.Run(scope, func(t *testing.T) {
+	const writeSQL = "UPDATE kv SET v = ? WHERE id = 1"
+	for _, tc := range []struct {
+		name          string
+		scope         string
+		sqlText       string
+		wantOwnRepeat bool
+	}{
+		{"read_pool_own_repeat_before_boot", "pool", diffQueryA, true},
+		{"read_worker_own_repeat_before_bg", "worker", diffQueryA, true},
+		{"write_pool_refused", "pool", writeSQL, false},
+		{"write_worker_refused", "worker", writeSQL, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, "1")
 			s0, _ := diffWindow(0)
 			s1, _ := diffWindow(1)
-			prep, _, _ := betweenTestsRecording()
+			prep := diffPrepareMock("prep-c1", "c1", tc.sqlText, 7, diffBase.Add(-time.Millisecond))
 			at := s0.Add(7 * time.Millisecond)
-			if scope == "pool" {
+			if tc.scope == "pool" {
 				at = diffBase.Add(-500 * time.Microsecond)
 			}
-			bg := diffMock(scope+"-exec-1", "c1", []mysql.Request{executeReq(7, "1")}, at, models.LifetimePerTest, "mocks")
+			bg := diffMock(tc.scope+"-exec-1", "c1", []mysql.Request{executeReq(7, "1")}, at, models.LifetimePerTest, "mocks")
 			// other is the background's recording of the statement with other
 			// parameters: no call of the test's own, so it answers one.
-			other := diffMock(scope+"-exec-2", "c1", []mysql.Request{executeReq(7, "2")}, at.Add(time.Microsecond), models.LifetimePerTest, "mocks")
+			other := diffMock(tc.scope+"-exec-2", "c1", []mysql.Request{executeReq(7, "2")}, at.Add(time.Microsecond), models.LifetimePerTest, "mocks")
 			own := diffMock("t1-exec-1", "c1", []mysql.Request{executeReq(7, "1")}, s1.Add(time.Millisecond), models.LifetimePerTest, "mocks")
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			defer mm.Close()
 			mm.SetMocksWithWindow(nil, []*models.Mock{prep, bg, other, own}, models.BaseTime, time.Now().Add(time.Hour))
 			seedWindows(mm, 2)
 			var pool []string
-			if scope == "pool" {
+			if tc.scope == "pool" {
 				pool = []string{bg.Name, other.Name}
 				mm.ServeExactBackground(models.RecordedWithS12Routing, pool, nil)
 			} else {
@@ -537,68 +550,82 @@ func TestTheBackgroundNeverAnswersACommandOneMoreThanTheTestRecorded(t *testing.
 			if !mm.ExactServing() {
 				t.Fatal("precondition: test T1 is not served exactly")
 			}
-			ctx, dctx := betweenTestsConn()
+			ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+			dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{7: tc.sqlText}, NextStmtID: 100}
 
 			if got := matchPayload(t, ctx, executeReq(7, "1"), mm, dctx); got != own.Name {
 				t.Fatalf("T1's EXECUTE id=1 was answered with %s; want its own %s", got, own.Name)
 			}
 			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), executeReq(7, "1"), mm, dctx)
-			if ok || err != nil {
-				payload := ""
-				if resp != nil {
-					payload = resp.Payload
+			if tc.wantOwnRepeat {
+				if err != nil || !ok || resp == nil || resp.Payload != own.Name {
+					t.Fatalf("T1's repeated READ EXECUTE id=1: got ok=%v resp=%v err=%v miss=%s; want own last recording %s before background %s", ok, resp, err, miss, own.Name, bg.Name)
 				}
-				t.Fatalf("T1's second EXECUTE id=1, one more than it recorded, was answered with %q (err %v)", payload, err)
-			}
-			if !strings.Contains(miss, "extraCall:1") {
-				t.Fatalf("the second EXECUTE id=1 missed with %s; want an extra call, recorded once", miss)
+			} else {
+				if ok || err != nil {
+					payload := ""
+					if resp != nil {
+						payload = resp.Payload
+					}
+					t.Fatalf("T1's second EXECUTE id=1, one more than it recorded, was answered with %q (err %v)", payload, err)
+				}
+				if !strings.Contains(miss, "extraCall:1") {
+					t.Fatalf("the second EXECUTE id=1 missed with %s; want an extra call, recorded once", miss)
+				}
 			}
 			if got := matchPayload(t, ctx, executeReq(7, "2"), mm, dctx); got != other.Name {
 				t.Fatalf("T1's EXECUTE id=2, a call it never recorded, was answered with %s; want the background's %s", got, other.Name)
 			}
 
-			if scope != "pool" {
+			if tc.scope != "pool" {
 				return
 			}
 			mm.ServeExactPool(models.PoolKeyNone, pool)
 			if got := matchPayload(t, ctx, executeReq(7, "1"), mm, dctx); got != bg.Name {
-				t.Fatalf("the EXECUTE id=1 between tests was answered with %s; want the pool's %s", got, bg.Name)
+				t.Fatalf("the EXECUTE id=1 between tests was answered with %s; want the pool's %s, unspent", got, bg.Name)
 			}
 		})
 	}
 }
 
-// Under the proven switch, two identical commands run at once on two
-// connections, of a command the open test recorded once, while the
-// background holds an identical recording (the pool's, or the worker
-// scope's): one is answered with the test's own recording, and the other
-// misses as one command more than the test recorded, recorded once. The
-// background's recording stays unspent. The interleave is fixed, not timed:
-// the first command matches the test's recording, and before its consume
-// settles the second runs to its end (MockManager.OnConsume), so the first
-// finds the recording taken and is matched again (matchCommand's retry).
-// Decided on what the test had answered so far, both commands read the
-// background, and the retry answered the first with the background's copy
-// every run: a write the app ran twice at once passed.
+// Two identical commands run at once on two connections of a command the open
+// test recorded once while the background holds an identical recording:
+//   - For a WRITE (pool or worker): one is answered with the test's own
+//     recording and the other misses as extraCall:1, leaving the background
+//     copy unspent.
+//   - For a plain READ (pool or worker): one takes the test's own recording
+//     and the retry answers with the test's own last recording (a1,a1) before
+//     background, leaving the background copy unspent.
 func TestTwoIdenticalCommandsAtOnceOfACommandTheTestRecordedOnceAnswerOnlyOne(t *testing.T) {
-	for _, scope := range []string{"pool", "worker"} {
-		t.Run(scope, func(t *testing.T) {
+	const writeSQL = "UPDATE kv SET v = ? WHERE id = 1"
+	for _, tc := range []struct {
+		name          string
+		scope         string
+		sqlText       string
+		wantOwnRepeat bool
+	}{
+		{"read_pool_own_repeat_before_boot", "pool", diffQueryA, true},
+		{"read_worker_own_repeat_before_bg", "worker", diffQueryA, true},
+		{"write_pool_refused", "pool", writeSQL, false},
+		{"write_worker_refused", "worker", writeSQL, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, "1")
 			s0, _ := diffWindow(0)
 			s1, _ := diffWindow(1)
-			prep, _, _ := betweenTestsRecording()
+			prep := diffPrepareMock("prep-c1", "c1", tc.sqlText, 7, diffBase.Add(-time.Millisecond))
 			at := s0.Add(7 * time.Millisecond)
-			if scope == "pool" {
+			if tc.scope == "pool" {
 				at = diffBase.Add(-500 * time.Microsecond)
 			}
-			bg := diffMock(scope+"-exec-1", "c1", []mysql.Request{executeReq(7, "1")}, at, models.LifetimePerTest, "mocks")
+			bg := diffMock(tc.scope+"-exec-1", "c1", []mysql.Request{executeReq(7, "1")}, at, models.LifetimePerTest, "mocks")
 			own := diffMock("t1-exec-1", "c1", []mysql.Request{executeReq(7, "1")}, s1.Add(time.Millisecond), models.LifetimePerTest, "mocks")
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			defer mm.Close()
 			mm.SetMocksWithWindow(nil, []*models.Mock{prep, bg, own}, models.BaseTime, time.Now().Add(time.Hour))
 			seedWindows(mm, 2)
 			var pool []string
-			if scope == "pool" {
+			if tc.scope == "pool" {
 				pool = []string{bg.Name}
 				mm.ServeExactBackground(models.RecordedWithS12Routing, pool, nil)
 			} else {
@@ -609,9 +636,10 @@ func TestTwoIdenticalCommandsAtOnceOfACommandTheTestRecordedOnceAnswerOnlyOne(t 
 			if !mm.ExactServing() {
 				t.Fatal("precondition: test T1 is not served exactly")
 			}
-			ctx, dctx := betweenTestsConn()
-			ctx2, dctx2 := betweenTestsConn()
-			ctx2 = context.WithValue(ctx2, models.ClientConnectionIDKey, "c2")
+			ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+			dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{7: tc.sqlText}, NextStmtID: 100}
+			ctx2 := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c2")
+			dctx2 := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{7: tc.sqlText}, NextStmtID: 100}
 
 			armed := true
 			var second string
@@ -630,6 +658,18 @@ func TestTwoIdenticalCommandsAtOnceOfACommandTheTestRecordedOnceAnswerOnlyOne(t 
 			if second != own.Name {
 				t.Fatalf("the EXECUTE id=1 run while the first was consuming was answered with %s; want T1's own %s", second, own.Name)
 			}
+			if tc.wantOwnRepeat {
+				if err != nil || !ok || resp == nil || resp.Payload != own.Name {
+					t.Fatalf("the first concurrent READ EXECUTE id=1: got ok=%v resp=%v err=%v miss=%s; want own last recording %s before background %s", ok, resp, err, miss, own.Name, bg.Name)
+				}
+				if tc.scope == "pool" {
+					mm.ServeExactPool(models.PoolKeyNone, pool)
+					if got := matchPayload(t, ctx, executeReq(7, "1"), mm, dctx); got != bg.Name {
+						t.Fatalf("the EXECUTE id=1 between tests was answered with %s; want the pool's %s, unspent", got, bg.Name)
+					}
+				}
+				return
+			}
 			if ok || err != nil {
 				payload := ""
 				if resp != nil {
@@ -641,7 +681,7 @@ func TestTwoIdenticalCommandsAtOnceOfACommandTheTestRecordedOnceAnswerOnlyOne(t 
 				t.Fatalf("the first EXECUTE id=1 missed with %s; want an extra call, recorded once", miss)
 			}
 
-			if scope != "pool" {
+			if tc.scope != "pool" {
 				return
 			}
 			mm.ServeExactPool(models.PoolKeyNone, pool)

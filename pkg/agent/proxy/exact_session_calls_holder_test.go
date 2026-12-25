@@ -239,7 +239,7 @@ func TestARecordingTheViewNeverOffersChangesNothingADeclaredCallIsServed(t *test
 		{name: "the start-up recording alone, background rules", bg: true, rules: []models.SessionCallRule{ratesRule}, pool: []string{"mock-0"},
 			recs: rates(), calls: 2, want: []string{"R0", "R0"}},
 		{name: "beside an undeclared pool recording, background rules", bg: true, rules: []models.SessionCallRule{ratesRule}, pool: []string{"mock-0", "mock-p"},
-			calls: 3, want: []string{"R0", "P", "miss"}},
+			calls: 3, want: []string{"R0", "P", "P"}},
 	} {
 		// The recordings a case makes are made once the case's rules are
 		// installed (t1Answers), never here.
@@ -487,8 +487,8 @@ func TestAWalkOfAnUndeclaredCallIsAsBeforeBesideADeclaredOne(t *testing.T) {
 				if got, r := httpMissCall(t, mm, "/echo/cfg"); got != "C" {
 					t.Fatalf("T1's call to the declared /echo/cfg was answered %q (miss %+v); want C", got, r)
 				}
-				ratesAnswered(t, mm, "W", "T1's call to the worker scope's call")
-				ratesMissed(t, mm, "T1's second call, the worker scope's recording answered")
+				ratesAnswered(t, mm, "W", "T1's call to the worker scope's GET read")
+				ratesAnswered(t, mm, "W", "T1's second GET read of the worker scope's recording")
 			})
 		}
 	})
