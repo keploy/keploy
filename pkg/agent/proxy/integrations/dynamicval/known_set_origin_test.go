@@ -2,6 +2,7 @@ package dynamicval
 
 import (
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -219,8 +220,48 @@ func TestKnownSet_InboundFieldValueHashAndExtraction(t *testing.T) {
 		if !s.HasInboundFieldValue("requestId", uDashless) {
 			t.Fatalf("%s: expected canonical dashless UUID match for requestId", phase)
 		}
-		if !s.FromOutside("3") || !s.FromOutside("1") || !s.FromOutside("500") {
-			t.Fatalf("%s: expected AddInboundFieldValue to also set FromOutside", phase)
+		if s.FromOutside("3") || s.FromOutside("1") || s.FromOutside("500") {
+			t.Fatalf("%s: short values from AddInboundFieldValue must NOT pollute global FromOutside", phase)
+		}
+	}
+
+	// Short JSON scalars (< 6 chars) must NOT pollute global FromOutside while
+	// still matching under their own field name.
+	shortKS := NewKnownSet()
+	shortKS.AddInboundTokensFromText(`{"page":1,"limit":10,"active":true,"country":"US"}`)
+	shortKS.Freeze()
+	for _, tok := range []string{"1", "10", "true", "US"} {
+		if shortKS.FromOutside(tok) {
+			t.Fatalf("short request token %q must not be marked FromOutside", tok)
+		}
+	}
+	if !shortKS.HasInboundFieldValue("limit", "10") || !shortKS.HasInboundFieldValue("country", "US") {
+		t.Fatal("short request scalars must still match under their own field name")
+	}
+
+	// Document-order determinism: >4096 JSON fields must keep the exact first
+	// 4096 fields in document order across 20 consecutive builds.
+	var big strings.Builder
+	big.WriteByte('{')
+	for i := 0; i < 5000; i++ {
+		if i > 0 {
+			big.WriteByte(',')
+		}
+		fmt.Fprintf(&big, `"k%d_taken":"%d"`, i, i)
+	}
+	big.WriteByte('}')
+	bigBody := big.String()
+	for build := 0; build < 20; build++ {
+		ksBig := NewKnownSet()
+		ksBig.AddInboundTokensFromText(bigBody)
+		ksBig.Freeze()
+		if !ksBig.HasInboundFieldValue("k0_taken", "0") ||
+			!ksBig.HasInboundFieldValue("k17_taken", "17") ||
+			!ksBig.HasInboundFieldValue("k4095_taken", "4095") {
+			t.Fatalf("build %d: first 4096 fields must always be retained deterministically", build)
+		}
+		if ksBig.HasInboundFieldValue("k4096_taken", "4096") || ksBig.HasInboundFieldValue("k4999_taken", "4999") {
+			t.Fatalf("build %d: fields past 4096 must always be excluded deterministically", build)
 		}
 	}
 

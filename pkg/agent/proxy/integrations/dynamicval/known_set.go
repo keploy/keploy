@@ -929,8 +929,10 @@ func hashInboundFieldValue(normField, val string) (primary [32]byte, canon [32]b
 }
 
 // AddInboundFieldValue records a hash-only binding of (normalized field name,
-// value) from the open test's own inbound request (zero plaintext kept), and
-// also indexes val via AddInbound so FromOutside(val) is true.
+// value) from the open test's own inbound request (zero plaintext kept).
+// Short values (< 6 chars) are never added to the global FromOutside token
+// set so unrelated fields are not poisoned by common request scalars like "1",
+// "10", "true", or "US".
 func (s *KnownSet) AddInboundFieldValue(fieldName, val string) {
 	if s == nil || s.frozen.Load() || len(val) > MaxJWTLen {
 		return
@@ -939,7 +941,6 @@ func (s *KnownSet) AddInboundFieldValue(fieldName, val string) {
 	if trimmed == "" {
 		return
 	}
-	s.AddInbound(trimmed)
 	normField := normalizeInboundFieldName(fieldName)
 	if normField == "" {
 		return
@@ -1863,16 +1864,15 @@ func extractInboundFieldValuesFromText(text string, emit func(fieldName, val str
 		return emitted < maxInboundFieldValuesBudget
 	}
 
-	// 1. JSON objects / arrays (recursively up to depth 8).
+	// 1. JSON objects / arrays in deterministic document order (up to depth 8,
+	// first maxInboundFieldValuesBudget values).
 	trimmed := trimASCIIWhitespace(text)
 	if len(trimmed) >= 2 && len(trimmed) <= maxInboundFieldJSONBytes &&
 		((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') ||
 			(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) {
-		var root any
 		dec := json.NewDecoder(strings.NewReader(trimmed))
 		dec.UseNumber()
-		if err := dec.Decode(&root); err == nil {
-			walkInboundFieldJSON("", root, 0, emitBounded)
+		if walkInboundFieldJSONDecoder(dec, "", 0, emitBounded) {
 			return
 		}
 	}
@@ -1887,41 +1887,81 @@ func extractInboundFieldValuesFromText(text string, emit func(fieldName, val str
 	extractInboundKVFieldValues(text, emitBounded)
 }
 
-func walkInboundFieldJSON(fieldName string, v any, depth int, emit func(k, val string) bool) bool {
-	if depth > maxInboundFieldJSONDepth || v == nil {
+func skipInboundJSONValue(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
 		return true
 	}
-	switch x := v.(type) {
-	case map[string]any:
-		if depth == maxInboundFieldJSONDepth {
-			return true
-		}
-		for k, child := range x {
-			if !walkInboundFieldJSON(k, child, depth+1, emit) {
+	if d == '{' || d == '[' {
+		depth := 1
+		for depth > 0 {
+			t, terr := dec.Token()
+			if terr != nil {
 				return false
 			}
+			if dd, isD := t.(json.Delim); isD {
+				if dd == '{' || dd == '[' {
+					depth++
+				} else if dd == '}' || dd == ']' {
+					depth--
+				}
+			}
 		}
-	case []any:
-		if depth == maxInboundFieldJSONDepth {
-			return true
-		}
-		for _, item := range x {
-			if !walkInboundFieldJSON(fieldName, item, depth+1, emit) {
+	}
+	return true
+}
+
+func walkInboundFieldJSONDecoder(dec *json.Decoder, fieldName string, depth int, emit func(k, val string) bool) bool {
+	if depth > maxInboundFieldJSONDepth {
+		return skipInboundJSONValue(dec)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			for dec.More() {
+				ktok, kerr := dec.Token()
+				if kerr != nil {
+					return false
+				}
+				key, _ := ktok.(string)
+				if !walkInboundFieldJSONDecoder(dec, key, depth+1, emit) {
+					return false
+				}
+			}
+			if _, err := dec.Token(); err != nil {
+				return false
+			}
+		case '[':
+			for dec.More() {
+				if !walkInboundFieldJSONDecoder(dec, fieldName, depth+1, emit) {
+					return false
+				}
+			}
+			if _, err := dec.Token(); err != nil {
 				return false
 			}
 		}
 	case string:
-		if fieldName != "" && x != "" {
-			if !emit(fieldName, x) {
+		if fieldName != "" && t != "" {
+			if !emit(fieldName, t) {
 				return false
 			}
-			if strings.IndexByte(x, '?') >= 0 && strings.IndexByte(x, '=') >= 0 {
-				extractInboundKVFieldValues(x, emit)
+			if strings.IndexByte(t, '?') >= 0 && strings.IndexByte(t, '=') >= 0 {
+				extractInboundKVFieldValues(t, emit)
 			}
 		}
 	case json.Number:
 		if fieldName != "" {
-			if s := x.String(); s != "" {
+			if s := t.String(); s != "" {
 				if !emit(fieldName, s) {
 					return false
 				}
@@ -1929,7 +1969,7 @@ func walkInboundFieldJSON(fieldName string, v any, depth int, emit func(k, val s
 		}
 	case bool:
 		if fieldName != "" {
-			if x {
+			if t {
 				if !emit(fieldName, "true") {
 					return false
 				}

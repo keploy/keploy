@@ -974,7 +974,7 @@ func TestInboundFieldMeasuredCallerAddrAndSortListRules(t *testing.T) {
 	t.Run("inbound_field_value_guards", func(t *testing.T) {
 		inboundFields := map[string]map[string]bool{
 			"seats_taken":   {"3": true, "5": true},
-			"start_time":    {"2026-12-25": true, "2026-12-26": true, "2026-12-25T14:15:00Z": true, "2026-12-26T16:42:00Z": true},
+			"start_time":    {"2026-12-20": true, "2026-12-21": true, "2026-12-25T11:15:00Z": true, "2026-12-26T13:42:00Z": true, "2026-12-25T14:15:00Z": true, "2026-12-26T16:42:00Z": true},
 			"delivery_time": {"30": true, "45": true},
 			"size_us":       {"10": true, "12": true},
 			"retention_ms":  {"60000": true, "120000": true},
@@ -988,14 +988,14 @@ func TestInboundFieldMeasuredCallerAddrAndSortListRules(t *testing.T) {
 		opts.IsInboundFieldValue = func(field, val string) bool {
 			return inboundFields[field][val]
 		}
-		// User-sent fields must be refused (VerdictDifferent) in BOTH directions,
-		// even when IsKnownValue is nil.
+		// User-sent fields not matching own clock/today must be refused
+		// (VerdictDifferent) in BOTH directions, even when IsKnownValue is nil.
 		refusedRows := []struct {
 			field, rec, live string
 		}{
 			{"seats_taken", "3", "5"},
-			{"start_time", "2026-12-25", "2026-12-26"},
-			{"start_time", "2026-12-25T14:15:00Z", "2026-12-26T16:42:00Z"},
+			{"start_time", "2026-12-20", "2026-12-21"},                     // date not today
+			{"start_time", "2026-12-25T11:15:00Z", "2026-12-26T13:42:00Z"}, // 3h away from clock
 			{"delivery_time", "30", "45"},
 			{"size_us", "10", "12"},
 			{"retention_ms", "60000", "120000"},
@@ -1007,10 +1007,70 @@ func TestInboundFieldMeasuredCallerAddrAndSortListRules(t *testing.T) {
 		}
 		for _, tc := range refusedRows {
 			vFwd, _, msgFwd := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
-			require.Equal(t, VerdictDifferent, vFwd, "A fwd %s %q->%q msg=%q", tc.field, tc.rec, tc.live, msgFwd)
+			require.Equal(t, VerdictDifferent, vFwd, "fwd %s %q->%q msg=%q", tc.field, tc.rec, tc.live, msgFwd)
 			vRev, _, msgRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, opts)
-			require.Equal(t, VerdictDifferent, vRev, "A rev %s %q->%q msg=%q", tc.field, tc.live, tc.rec, msgRev)
+			require.Equal(t, VerdictDifferent, vRev, "rev %s %q->%q msg=%q", tc.field, tc.live, tc.rec, msgRev)
 		}
+
+		// Known-check clock exceptions (both-today plain/compact dates and
+		// both-near-own-clock timestamps) stay VerdictUnclear even when the
+		// request also held that field name with its own now/today.
+		recClock := time.Date(2026, 12, 20, 14, 15, 3, 0, time.UTC)
+		nowClock := time.Date(2026, 12, 25, 16, 42, 7, 0, time.UTC)
+		recEpoch := "1797776103"
+		nowEpoch := "1798216927"
+		for _, tc := range []struct {
+			name, body, field, rec, live string
+		}{
+			{"start_time_on_both_clocks", `{"start_time":"2026-12-20T14:15:03Z"}`, "start_time", "2026-12-20T14:15:03Z", "2026-12-25T16:42:07Z"},
+			{"epoch_same_second", `{"timestamp":` + recEpoch + `}`, "timestamp", recEpoch, nowEpoch},
+			{"iso_now", `{"created_at":"2026-12-20T14:15:03Z"}`, "created_at", "2026-12-20T14:15:03Z", "2026-12-25T16:42:07Z"},
+			{"today_iso", `{"date":"2026-12-20"}`, "date", "2026-12-20", "2026-12-25"},
+			{"today_compact", `{"date":"20261220"}`, "date", "20261220", "20261225"},
+		} {
+			ksClock := NewKnownSet()
+			ksClock.AddInboundTokensFromText(tc.body)
+			ksClock.Freeze()
+			cOpts := Options{
+				RecordedAt:          recClock,
+				Now:                 nowClock,
+				IsKnownValue:        ksClock.FromOutside,
+				IsInboundFieldValue: ksClock.HasInboundFieldValue,
+			}
+			v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, cOpts)
+			require.Equal(t, VerdictUnclear, v, "%s must stay VerdictUnclear via known clock exception, msg=%q", tc.name, msg)
+		}
+
+		// Short request scalars (< 6 chars) must not pollute global FromOutside
+		// or break unrelated fields holding "10" or "4711".
+		ksShort := NewKnownSet()
+		ksShort.AddInboundTokensFromText(`{"page":1,"limit":10,"active":true,"country":"US"}`)
+		ksShort.Freeze()
+		sOpts := Options{
+			RecordedAt:          recClock,
+			Now:                 nowClock,
+			IsKnownValue:        ksShort.FromOutside,
+			IsInboundFieldValue: ksShort.HasInboundFieldValue,
+		}
+		for _, tok := range []string{"1", "10", "true", "US"} {
+			require.False(t, sOpts.IsKnownValue(tok), "short scalar %q must not be globally known", tok)
+		}
+		vLog, _, mLog := MatchFieldValueVerdict("message", "request took 12 ms", "request took 10 ms", sOpts)
+		require.Equal(t, VerdictUnclear, vLog, "unrelated field holding 10 must stay Unclear: msg=%q", mLog)
+		vRetry, _, mRetry := MatchFieldValueVerdict("", "attempt=3 dur=12ms", "attempt=3 dur=10ms", sOpts)
+		require.Equal(t, VerdictUnclear, vRetry, "unrelated kv holding 10ms must stay Unclear: msg=%q", mRetry)
+
+		ksZip := NewKnownSet()
+		ksZip.AddInboundTokensFromText(`{"zip":"4711"}`)
+		ksZip.Freeze()
+		zOpts := Options{
+			RecordedAt:          recClock,
+			Now:                 nowClock,
+			IsKnownValue:        ksZip.FromOutside,
+			IsInboundFieldValue: ksZip.HasInboundFieldValue,
+		}
+		vOTP, _, mOTP := MatchFieldValueVerdict("verification_code", "8213", "4711", zOpts)
+		require.Equal(t, VerdictUnclear, vOTP, "zip=4711 must not block verification_code: msg=%q", mOTP)
 		// App-computed values (IsInboundFieldValue == false) stay served.
 		vDur, kDur, msgDur := MatchFieldValueVerdict("duration_ms", "120", "135", opts)
 		require.Equal(t, VerdictUnclear, vDur, "msg=%q", msgDur)
@@ -1188,6 +1248,11 @@ func TestInboundFieldMeasuredCallerAddrAndSortListRules(t *testing.T) {
 
 		// 1. Value judge: live loopback/private/CGNAT/ULA/link-local -> Unclear;
 		// live public -> Different; known bare host (X-Forwarded-For) -> Different.
+		for _, liveLocal := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1", "10.244.1.5", "100.64.1.5", "fd00::1", "169.254.1.5", "fe80::1"} {
+			vLoc, okLoc := MatchCallerAddrVerdict("203.0.113.5", liveLocal)
+			require.True(t, okLoc, "expected IP pair for live=%q", liveLocal)
+			require.Equal(t, VerdictUnclear, vLoc, "expected Unclear for live=%q", liveLocal)
+		}
 		vPubToLoop, _, msg := MatchFieldValueVerdict("client_ip", "203.0.113.5", "127.0.0.1", baseOpts)
 		require.Equal(t, VerdictUnclear, vPubToLoop, "msg=%q", msg)
 		vLoopToPub, _, _ := MatchFieldValueVerdict("client_ip", "127.0.0.1", "203.0.113.5", baseOpts)

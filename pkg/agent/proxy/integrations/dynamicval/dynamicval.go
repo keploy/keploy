@@ -5874,89 +5874,89 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	}
 	// (1b2) Request's own field values: when recVal appeared under the same
 	// field name in the open test's own inbound request (and was not matched
-	// as a templatized inbound pair in Step 1a or a rotated credential), it is
-	// NEVER treated as measured, process id, client port, one-time code,
-	// numeric nonce, or clock part — the known check decides VerdictDifferent.
-	if opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
-		len(recVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, recVal) {
-		if opts.IsCredentialRotation == nil || !IsCredentialFieldName(opts.FieldName) || !isCredentialRotationAllowed(opts, recVal, liveVal) {
-			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
-		}
-	}
+	// as a templatized inbound pair in Step 1a), it is NEVER treated as
+	// measured, process id, client port, one-time code, numeric nonce, or
+	// clock part — Step (2) known check decides with its two clock exceptions
+	// (isBothTodayPlainDatePair incl. compact dates, and
+	// isBothNearOwnClockTimestampPair).
+	inboundFieldRec := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
+		len(recVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, recVal)
 	// (1c) Ephemeral container/pod addresses (same Deployment/IP -> Unclear;
 	// different Deployment pod prefix -> Different only when the live
 	// Deployment name is known from recorded answers and the index is complete)
 	// and identical templates differing only in embedded dates/datetimes
 	// (delimited or near-clock compact dates, skipping credential scope fields
 	// so X-Amz-Credential stays VerdictAppMinted).
-	epClass, recPodGroup, livePodGroup := classifyEphemeralContainerAddressPair(recVal, liveVal)
-	switch epClass {
-	case ephemeralPairSame:
-		if opts.IndexIncomplete {
-			return VerdictUnclear, KindNone, "origin index is incomplete"
+	if !inboundFieldRec {
+		epClass, recPodGroup, livePodGroup := classifyEphemeralContainerAddressPair(recVal, liveVal)
+		switch epClass {
+		case ephemeralPairSame:
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "ephemeral container or pod address"
+		case ephemeralPairDifferentPodDeployment:
+			if !opts.IndexIncomplete && isKnownPodDeployment(opts, recPodGroup, livePodGroup) {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
 		}
-		return VerdictUnclear, KindNone, "ephemeral container or pod address"
-	case ephemeralPairDifferentPodDeployment:
-		if !opts.IndexIncomplete && isKnownPodDeployment(opts, recPodGroup, livePodGroup) {
-			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		if !isCredentialScopeFieldName(opts.FieldName) && isSameTemplateWithDifferentDatesPair(recVal, liveVal, opts) {
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "same template with different embedded dates"
 		}
-	}
-	if !isCredentialScopeFieldName(opts.FieldName) && isSameTemplateWithDifferentDatesPair(recVal, liveVal, opts) {
-		if opts.IndexIncomplete {
-			return VerdictUnclear, KindNone, "origin index is incomplete"
-		}
-		return VerdictUnclear, KindNone, "same template with different embedded dates"
-	}
-	// (1d) Unified calendar-period rule and near-clock YYYYMMDD rule run
-	// BEFORE the known check (excluding non-calendar field names). The 10-digit
-	// YYYYMMDDHH hour rule does NOT apply to a KNOWN value that is not the
-	// current hour of its own clock. Non-known both-today YYYYMMDD and
-	// current-hour YYYYMMDDHH values pass through to Step (3) MatchTimestamp so
-	// they stay VerdictAppMinted like ISO dates today.
-	skipKnownNonCurrentHour := false
-	if len(recVal) == 10 && len(liveVal) == 10 && isAllDigits(recVal) && isAllDigits(liveVal) && isKnownPair(opts, recVal, liveVal) {
-		origNowLoc := time.Local
-		now := opts.Now
-		if now.IsZero() && !opts.RecordedAt.IsZero() {
-			now = time.Now().UTC()
-		} else if !now.IsZero() {
-			origNowLoc = now.Location()
-		}
-		if !isCompactDateHourCurrentConsistent(recVal, liveVal, opts.RecordedAt, now, origNowLoc) {
-			skipKnownNonCurrentHour = true
-		}
-	}
-	if !skipKnownNonCurrentHour && isCalendarPeriodClockPair(recVal, liveVal, opts) {
-		if opts.IndexIncomplete {
-			return VerdictUnclear, KindNone, "origin index is incomplete"
-		}
-		if len(recVal) == 10 && len(liveVal) == 10 && !isKnownPair(opts, recVal, liveVal) {
+		// (1d) Unified calendar-period rule and near-clock YYYYMMDD rule run
+		// BEFORE the known check (excluding non-calendar field names). The 10-digit
+		// YYYYMMDDHH hour rule does NOT apply to a KNOWN value that is not the
+		// current hour of its own clock. Non-known both-today YYYYMMDD and
+		// current-hour YYYYMMDDHH values pass through to Step (3) MatchTimestamp so
+		// they stay VerdictAppMinted like ISO dates today.
+		skipKnownNonCurrentHour := false
+		if len(recVal) == 10 && len(liveVal) == 10 && isAllDigits(recVal) && isAllDigits(liveVal) && isKnownPair(opts, recVal, liveVal) {
 			origNowLoc := time.Local
 			now := opts.Now
-			if now.IsZero() {
+			if now.IsZero() && !opts.RecordedAt.IsZero() {
 				now = time.Now().UTC()
-			} else {
+			} else if !now.IsZero() {
 				origNowLoc = now.Location()
 			}
-			if isCompactDateHourCurrentConsistent(recVal, liveVal, opts.RecordedAt, now, origNowLoc) {
-				goto afterCompactDateCheck
+			if !isCompactDateHourCurrentConsistent(recVal, liveVal, opts.RecordedAt, now, origNowLoc) {
+				skipKnownNonCurrentHour = true
 			}
 		}
-		return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
-	}
-	if isRecentCompactDatePair(recVal, liveVal, opts) {
-		if opts.IndexIncomplete {
-			return VerdictUnclear, KindNone, "origin index is incomplete"
+		if !skipKnownNonCurrentHour && isCalendarPeriodClockPair(recVal, liveVal, opts) {
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			if len(recVal) == 10 && len(liveVal) == 10 && !isKnownPair(opts, recVal, liveVal) {
+				origNowLoc := time.Local
+				now := opts.Now
+				if now.IsZero() {
+					now = time.Now().UTC()
+				} else {
+					origNowLoc = now.Location()
+				}
+				if isCompactDateHourCurrentConsistent(recVal, liveVal, opts.RecordedAt, now, origNowLoc) {
+					goto afterCompactDateCheck
+				}
+			}
+			return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
 		}
-		if isKnownPair(opts, recVal, liveVal) || !isBothTodayPlainDatePair(recVal, liveVal, opts) {
-			return VerdictUnclear, KindNone, "compact calendar date within 400 days of clock"
+		if isRecentCompactDatePair(recVal, liveVal, opts) {
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			if isKnownPair(opts, recVal, liveVal) || !isBothTodayPlainDatePair(recVal, liveVal, opts) {
+				return VerdictUnclear, KindNone, "compact calendar date within 400 days of clock"
+			}
 		}
-	}
-	if !skipKnownNonCurrentHour && isRecentCompactDateHourPair(recVal, liveVal, opts) {
-		if opts.IndexIncomplete {
-			return VerdictUnclear, KindNone, "origin index is incomplete"
+		if !skipKnownNonCurrentHour && isRecentCompactDateHourPair(recVal, liveVal, opts) {
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "compact calendar date-hour within 400 days of clock"
 		}
-		return VerdictUnclear, KindNone, "compact calendar date-hour within 400 days of clock"
 	}
 afterCompactDateCheck:
 	// (1e) Liquibase DEPLOYMENT_ID (10 digits equal to own clock in ms mod 10^10)
@@ -5966,32 +5966,32 @@ afterCompactDateCheck:
 	// matching request headers (e.g. Content-Length: 47, Upgrade-Insecure-Requests: 1)
 	// are not refused while Step (3) MatchTimestamp still preserves AppMinted
 	// for real timestamps.
-	if isLiquibaseDeploymentIDPair(recVal, liveVal, opts) {
+	if !inboundFieldRec && isLiquibaseDeploymentIDPair(recVal, liveVal, opts) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
 		return VerdictUnclear, KindNone, "liquibase deployment id value"
 	}
-	isMeasuredPair := isMeasuredNumberValue(recVal) && isMeasuredNumberValue(liveVal) &&
+	isMeasuredPair := !inboundFieldRec && isMeasuredNumberValue(recVal) && isMeasuredNumberValue(liveVal) &&
 		!isRecentEpoch10Or13Pair(recVal, liveVal, opts) &&
 		isMeasuredNumberFieldName(opts.FieldName, recVal, liveVal)
-	isProcessIDPair := len(recVal) >= 1 && len(recVal) <= 10 &&
+	isProcessIDPair := !inboundFieldRec && len(recVal) >= 1 && len(recVal) <= 10 &&
 		len(liveVal) >= 1 && len(liveVal) <= 10 &&
 		(len(recVal) == 1 || recVal[0] != '0') &&
 		(len(liveVal) == 1 || liveVal[0] != '0') &&
 		isAllDigits(recVal) && isAllDigits(liveVal) &&
 		isProcessIDFieldName(opts.FieldName)
-	isClientPortPair := isValidClientPort(recVal) && isValidClientPort(liveVal) &&
+	isClientPortPair := !inboundFieldRec && isValidClientPort(recVal) && isValidClientPort(liveVal) &&
 		isClientPortFieldName(opts.FieldName)
 	bypassProcessIDKnown := isProcessIDPair && len(recVal) < 6
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
 	// rotation (passes through recognized matching below), both-today plain
 	// dates (recorded and live are each TODAY of their own clock ->
-	// VerdictUnclear), measured runtime numbers, short (< 6 digits) OS
-	// process/thread IDs, and ephemeral client ports.
+	// VerdictUnclear), near-clock own timestamps, measured runtime numbers,
+	// short (< 6 digits) OS process/thread IDs, and ephemeral client ports.
 	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && !isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair && isKnownPair(opts, recVal, liveVal) {
+		if !rotated && (inboundFieldRec || (!isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair && isKnownPair(opts, recVal, liveVal))) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"
