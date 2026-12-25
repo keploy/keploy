@@ -522,6 +522,7 @@ func (r *Replayer) rewindConsumedForRetryCycle(total *models.ConsumedHistory, ba
 	next := total.RewoundTo(baseline)
 	if r.exact != nil {
 		r.exact.rewinds = next.Rewinds()
+		r.exact.resetOverlapForRetryCycle()
 	}
 	return next
 }
@@ -3152,11 +3153,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		var s12Background bool
 		var returnedMoves map[string]string
 		var recordedWith []string
+		var keployTestMappings map[string][]models.MockEntry
 		if r.exactServing() {
 			// Under exact serving the mapping decides what each test case
 			// owns; a missing, disabled, or unreadable mapping falls back to
 			// test-window ownership (with one warning when unreadable).
-			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, err = r.provenMappingsOf(ctx, testSetID); err != nil {
+			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, keployTestMappings, err = r.provenMappingsWithCounts(ctx, testSetID); err != nil {
 				return nil, nil, err
 			}
 			s12Background = r.s12Serves(testSetID, recordedWith)
@@ -3349,7 +3351,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// recorded ownership whole.
 			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
 			r.planOmittedTestCandidates(testSetID, testCases, servingMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
-			r.planOverlapCandidates(testSetID, testCases, passThroughMockNames, fromWindows, filtered, unfiltered)
+			r.planOverlapCandidatesWithCounts(testSetID, testCases, passThroughMockNames, fromWindows, keployTestMappings, filtered, unfiltered)
+			if len(conf.Template) == 0 && len(conf.Secret) == 0 {
+				r.exact.order, r.exact.mainPass = passOrder(r.exact.orderOverlapTests(testCases))
+			}
 			r.exact.background = s12Background
 			r.exact.returned = returnedMoves
 			r.exact.stopsDerived = fromWindows
@@ -4453,6 +4458,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 
 	testsToRun := activeTestCases
+	if len(conf.Template) == 0 && len(conf.Secret) == 0 && r.exact != nil {
+		testsToRun = r.exact.orderOverlapTests(activeTestCases)
+	}
 	// Each pass's template values: a RetryPassing cycle that skips a test
 	// case still gives later ones the value a whole pass gives them.
 	tmplPass := newPassValues(tmplRun, activeTestCases)
@@ -4484,17 +4492,19 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			sendAborted = true
 		}
 	}
-	// drainBeforeFiling reads, under the proven switch, what a test that
-	// ends early (no answer, an answer of another type, or one judged on its
-	// start) consumed, before its row is filed: its calls are its own, not
-	// the next test's, whose drain would read them otherwise. Without the
-	// switch an early row files as it always did.
+	// drainBeforeFiling reads, under the proven switch or when exact serving
+	// has active overlap sharing, what a test that ends early (no answer, an
+	// answer of another type, or one judged on its start) consumed, before its
+	// row is filed: its calls are its own, not the next test's, whose drain
+	// would read them otherwise, and overlap planning needs both what it
+	// consumed and its finished state in default mode too. Without the switch
+	// on non-overlapping sets an early row files as it always did.
 	//
 	// answeredInGap and gapReadErr are what the gap before it answered of its
 	// calls in flight, read as it opened under exact serving
 	// (drainAnsweredInGap), and that read's failure: they are its own too.
 	drainBeforeFiling := func(ctx context.Context, name string, answeredInGap []models.MockState, gapReadErr error) {
-		if !provenswitch.On() || !r.instrument {
+		if (!provenswitch.On() && !r.exact.hasOverlapShared()) || !r.instrument {
 			return
 		}
 		early, err := r.hookImpl.GetConsumedMocks(ctx)
@@ -4928,6 +4938,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					}
 					notePIIMaskedConsumed(drainedConsumed)
 					r.exact.notePIIMaskedRelaxed(testCase.Name, drainedConsumed)
+					// Fold drainedConsumed into answeredInGap so
+					// drainBeforeFiling reports every mock this failed request
+					// consumed to r.exact.noteShares / overlapPlan.
+					if len(drainedConsumed) > 0 {
+						answeredInGap = append(answeredInGap, drainedConsumed...)
+					}
+					if drainErr != nil && gapReadErr == nil {
+						gapReadErr = drainErr
+					}
 					// No test's mapping reads this drain: its flagged mocks go
 					// to their owners by the release rule.
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
@@ -5897,7 +5916,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		testsToRun = nextTestsToRun
 		r.logger.Info("Retrying passing test cases to validate mock consistency", zap.Int("replay", replay+1), zap.Int("remaining_tests", len(testsToRun)))
 	}
-	for _, tcResult := range finalTestCaseResults.inRunOrder() {
+	finalRows := finalTestCaseResults.inRunOrder()
+	runOrder.sortPtrs(finalRows)
+	for _, tcResult := range finalRows {
 		insertStart := time.Now()
 		err := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, tcResult)
 		if time.Since(insertStart) > 50*time.Millisecond {
@@ -6226,6 +6247,16 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					}
 					notePIIMaskedConsumed(drainedConsumed)
 					r.exact.notePIIMaskedRelaxed(tc.Name, drainedConsumed)
+					// Fold drainedConsumed into answeredInGap so
+					// drainBeforeFiling reports every mock this failed
+					// streaming request consumed to r.exact.noteShares /
+					// overlapPlan.
+					if len(drainedConsumed) > 0 {
+						answeredInGap = append(answeredInGap, drainedConsumed...)
+					}
+					if drainErr != nil && gapReadErr == nil {
+						gapReadErr = drainErr
+					}
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
 					if drainErr != nil && unreadDrain == "" {
 						unreadDrain = "what " + tc.Name + " consumed before its connection reset"
@@ -7555,8 +7586,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// With the proven switch off nothing else reads what the application
 	// consumed after the set's last read: the last test's publish made after
 	// it answered (its own by the release rule), or what a last test that got
-	// no answer consumed (drainBeforeFiling reads only under the switch), an
-	// earlier test's carry-over among it. Read now, before the prune and the
+	// no answer consumed without overlap sharing, an earlier test's carry-over
+	// among it. Read now, before the prune and the
 	// mapping, as the set's own, as the switch's stop drain is read: counted
 	// as consumed (so the prune keeps what was consumed, and a flagged mock
 	// whatever the verdict, keepWhateverTheVerdict), and its flagged mocks
