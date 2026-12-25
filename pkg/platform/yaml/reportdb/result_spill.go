@@ -497,37 +497,6 @@ func hydrateRowBodiesReader(sr *spillSeqReader, ref bodyRef, dst *models.TestRes
 	return hydrateRowBodiesFromBytes(raw, dst, transient, bodyResScratch)
 }
 
-// hydrateRowBodies reads ref from f using reusable scratch storage and assigns
-// newly allocated decoded body strings onto dst without mutating any shared
-// BodyResult slice backing array.
-func hydrateRowBodies(f *os.File, ref bodyRef, dst *models.TestResult, scratch *[]byte) error {
-	if !ref.hasBodies || ref.size <= 0 {
-		return nil
-	}
-	if f == nil {
-		return fmt.Errorf("%s spilled body handle is closed", utils.Emoji)
-	}
-	need := int(ref.size)
-	buf := *scratch
-	if cap(buf) < need {
-		buf = make([]byte, need)
-	} else {
-		buf = buf[:need]
-	}
-	if err := readAllAt(f, buf, ref.off); err != nil {
-		return fmt.Errorf("%s failed to read spilled test result body: %w", utils.Emoji, err)
-	}
-	if err := hydrateRowBodiesFromBytes(buf, dst, false, nil); err != nil {
-		return err
-	}
-	if cap(buf) > maxRetainedEncBuf {
-		*scratch = nil
-	} else {
-		*scratch = buf
-	}
-	return nil
-}
-
 type verdictEntry struct {
 	testCaseID string
 	status     models.TestStatus
