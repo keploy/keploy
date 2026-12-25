@@ -307,7 +307,8 @@ func TestOutsideTestPool_StartupRestoredAtNextStaging(t *testing.T) {
 	t.Run("ServeExactBackground_spendsAsPool_stays_spent_across_test1_even_with_cutoff", func(t *testing.T) {
 		bootUsed := outsidePoolMock("boot-bg-used", models.REDIS, 100*time.Millisecond, models.LifetimeSession)
 		bootUpd := outsidePoolMock("boot-bg-upd", models.GENERIC, 120*time.Millisecond, models.LifetimeSession)
-		bootInTest := outsidePoolMock("boot-bg-intest", models.REDIS, 140*time.Millisecond, models.LifetimeSession)
+		bootInTest := outsidePoolMock("boot-bg-intest", models.HTTP, 140*time.Millisecond, models.LifetimeSession)
+		bootInTest.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT"), URL: "http://deps/orders"}
 		t1Owned := outsidePoolMock("t1-redis", models.REDIS, 1100*time.Millisecond, models.LifetimePerTest)
 
 		mm := NewMockManager(nil, nil, zap.NewNop())
@@ -361,7 +362,8 @@ func TestOutsideTestPool_StartupRestoredAtNextStaging(t *testing.T) {
 	})
 
 	t.Run("in_test_background_consume_settling_after_test_end_is_not_restored", func(t *testing.T) {
-		bootBG := outsidePoolMock("boot-bg-late", models.REDIS, 100*time.Millisecond, models.LifetimeSession)
+		bootBG := outsidePoolMock("boot-bg-late", models.HTTP, 100*time.Millisecond, models.LifetimeSession)
+		bootBG.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT"), URL: "http://deps/orders"}
 		t1Owned := outsidePoolMock("t1-r", models.REDIS, 1100*time.Millisecond, models.LifetimePerTest)
 
 		mm := NewMockManager(nil, nil, zap.NewNop())

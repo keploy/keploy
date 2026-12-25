@@ -222,7 +222,7 @@ func TestATakeSpentInItsStepIsNeverUnserved(t *testing.T) {
 			s.mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
 		}},
 		{"a spend for the staging in a test", "pool", func(s *roundStore) {
-			s.ms["pool"].Spec.HTTPReq.Method = models.Method("POST")
+			s.ms["pool"].Spec.HTTPReq.Method = models.Method("PUT")
 			s.mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
 			s.inTest()
 		}},

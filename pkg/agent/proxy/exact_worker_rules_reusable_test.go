@@ -29,6 +29,7 @@ func TestExactServing_WorkerRuleMockReusableAcrossTestsAndFailClosedOnDelivery(t
 
 	// Unmarked curated-background write must still fail closed.
 	curatedWrite := makeExactCuratedMock("curated-post-1", models.HTTP, t0.Add(3*time.Second), false)
+	curatedWrite.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("PUT"), URL: "http://deps/orders"}
 
 	own1 := makeExactCuratedMock("own-1", models.HTTP, t0.Add(5*time.Second), false)
 	own2 := makeExactCuratedMock("own-2", models.HTTP, t0.Add(10*time.Second), false)

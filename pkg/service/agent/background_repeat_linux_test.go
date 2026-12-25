@@ -32,7 +32,7 @@ func TestAMissRepeatingASpentBackgroundRecordingFailsNoTest(t *testing.T) {
 	a.Proxy = p
 	ctx := context.Background()
 	sweep := pingMock("mock-1", "/sweep", "swept", t0)
-	sweep.Spec.HTTPReq.Method = models.Method("POST")
+	sweep.Spec.HTTPReq.Method = models.Method("PUT")
 	require.NoError(t, a.StoreMocks(ctx, nil, []*models.Mock{
 		sweep,
 		pingMock("mock-2", "/a", "a", t0.Add(time.Second)),
@@ -44,13 +44,13 @@ func TestAMissRepeatingASpentBackgroundRecordingFailsNoTest(t *testing.T) {
 	claimSelf(t, a)
 	// With per-test outside spending, a background write answers once per test and
 	// refuses a second equal write in the same test (charged to no test).
-	got, e := runTest(t, a, p, "TestA", "/a", "POST /sweep", "POST /sweep")
+	got, e := runTest(t, a, p, "TestA", "/a", "PUT /sweep", "PUT /sweep")
 	t.Logf("TestA got %v action=%q reason=%q", got, e.Action, e.Reason)
 	require.Equal(t, []string{"200 a", "200 swept"}, got[:2], "the worker recording answers the first sweep in TestA's window")
 	require.True(t, strings.HasPrefix(got[2], "502"), "a spent worker write answered a second sweep in TestA: %s", got[2])
 	require.NotEqual(t, models.ScopeActionFail, e.Action, "the background's repeated sweep failed TestA: %s", e.Reason)
 	// With per-test outside spending, TestB starts fresh for the worker write.
-	got, e = runTest(t, a, p, "TestB", "/b", "POST /sweep")
+	got, e = runTest(t, a, p, "TestB", "/b", "PUT /sweep")
 	require.Equal(t, []string{"200 b", "200 swept"}, got, "TestB starts fresh per test")
 	require.NotEqual(t, models.ScopeActionFail, e.Action, e.Reason)
 	ws, err := a.GetScopeWindows(ctx)
@@ -62,7 +62,7 @@ func TestAMissRepeatingASpentBackgroundRecordingFailsNoTest(t *testing.T) {
 	}
 	var sweeps []models.UnmatchedCall
 	for _, m := range a.takeChargedMisses() {
-		if m.ActualSummary == "POST /sweep" {
+		if m.ActualSummary == "PUT /sweep" {
 			sweeps = append(sweeps, m)
 		}
 	}

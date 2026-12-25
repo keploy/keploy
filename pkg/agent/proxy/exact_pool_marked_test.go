@@ -74,8 +74,8 @@ func poolAnswersOnceInATest(t *testing.T, consume func(mm *MockManager, m *model
 		return pollKept(t, mm, prefix, consume)
 	}
 	mm, ms := s12Set(t)
-	ms["pool"].Spec.HTTPReq.Method = models.Method("POST")
-	ms["w-boot"].Spec.HTTPReq.Method = models.Method("POST")
+	ms["pool"].Spec.HTTPReq.Method = models.Method("PUT")
+	ms["w-boot"].Spec.HTTPReq.Method = models.Method("PUT")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactWorker([]string{"w-boot"})
 	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
@@ -131,7 +131,7 @@ func poolSpentBetweenTests(t *testing.T, consume func(mm *MockManager, m *models
 		return pollKept(t, mm, prefix, consume)
 	}
 	mm, ms := s12Set(t)
-	ms["pool"].Spec.HTTPReq.Method = models.Method("POST")
+	ms["pool"].Spec.HTTPReq.Method = models.Method("PUT")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactWorker(nil)
 	mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
@@ -170,7 +170,7 @@ func TestTheBackgroundRulesSpendOnlyThePoolThroughAKeepingDoor(t *testing.T) {
 
 func workerKeptBetweenTestsUnderTheBackgroundRules(t *testing.T, consume func(mm *MockManager, m *models.Mock) bool) {
 	mm, ms := s12Set(t)
-	ms["w-boot"].Spec.HTTPReq.Method = models.Method("POST")
+	ms["w-boot"].Spec.HTTPReq.Method = models.Method("PUT")
 	poll := func(prefix string) string {
 		t.Helper()
 		return pollKept(t, mm, prefix, consume)
@@ -306,12 +306,22 @@ func TestAPoolExchangeTheGenericParserServesAnswersOnce(t *testing.T) {
 			if got, _ := genericCall(t, mm, "INFO"); got != "INF0" {
 				t.Fatalf("the pool's exchange did not answer the first INFO: %q", got)
 			}
-			for call := 2; call <= 3; call++ {
-				if got, _ := genericCall(t, mm, "INFO"); got != "" {
-					t.Fatalf("call %d of the exchange the pool holds once was answered by the pool (%q); want a miss", call, got)
+			if inTest {
+				// Generic recordings have unknown read/write class: inside a
+				// test their last recording repeats rather than refusing.
+				for call := 2; call <= 3; call++ {
+					if got, _ := genericCall(t, mm, "INFO"); got != "INF0" {
+						t.Fatalf("call %d of the unknown-class generic pool exchange inside a test = %q; want INF0", call, got)
+					}
 				}
+			} else {
+				for call := 2; call <= 3; call++ {
+					if got, _ := genericCall(t, mm, "INFO"); got != "" {
+						t.Fatalf("call %d of the exchange the pool holds once was answered by the pool (%q); want a miss", call, got)
+					}
+				}
+				equalNames(t, "the spent background", mm.SpentBackground(models.GENERIC), pool.Name)
 			}
-			equalNames(t, "the spent background", mm.SpentBackground(models.GENERIC), pool.Name)
 		})
 	}
 }

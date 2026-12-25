@@ -797,9 +797,11 @@ func (m *MockManager) spendByKindInWithReuse(v *exactView, mk *models.Mock, g *r
 		// (consumeBetween): it is listed spent for the next by-kind answer
 		// between tests (spentBackground), which reuses it once its kind's
 		// unused ones are used up, and the other doors still read it.
-		verdict, first := m.consumeBetween(mk)
+		verdict, firstBetween, firstWindow := m.consumeBetweenIn(mk, g.readAtAppStart(v))
 		v.mu.Unlock()
-		if first {
+		if firstWindow {
+			m.bumpWindowOrder(mk.Kind)
+		} else if firstBetween {
 			m.bumpGapOrder(mk.Kind)
 		}
 		return verdict == exactServed, false, nil
@@ -826,10 +828,13 @@ func (m *MockManager) spendByKindInWithReuse(v *exactView, mk *models.Mock, g *r
 		m.takeLocked(integrations.Take{Mock: staged, How: integrations.TakeSpent, Gen: target.round, Test: target.test, ForView: outcome == outsideWindowPerTest})
 		return true, false, nil
 	}
-	verdict := m.consumeOutside(mk, false)
+	verdict, firstWindow := m.consumeOutsideOptAtStart(mk, false, restoreDoorNone, g.readAtAppStart(v))
 	v.mu.Unlock()
 	if verdict != exactServed {
 		return false, false, nil
+	}
+	if firstWindow {
+		m.bumpWindowOrder(mk.Kind)
 	}
 	m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
 	return true, false, nil
@@ -860,10 +865,6 @@ func (v *exactView) usedBetween(name string) bool {
 
 func (v *exactView) usedBetweenIn(name string, windowed bool) bool {
 	return !windowed && v.outside != nil && v.isWorker(name) && v.outside.consumedBetween(name, v.epoch.Load())
-}
-
-func (v *exactView) usedInWindow(name string) bool {
-	return v.test != "" && v.outside != nil && v.outside.consumedInWindow(name, v.epoch.Load())
 }
 
 // BackgroundCursor is, under the background rules, the stateful cursor of
@@ -938,11 +939,12 @@ var _ integrations.BackgroundCursor = (*MockManager)(nil)
 
 // windowsCursor is, in a test under any rules, the worker scope's stateful
 // cursor (SequenceView.Between): one sequence across the test windows of the
-// staging, kept apart from the one the calls between tests advance
-// (backgroundCursor), so no gap call walks or saturates what a window reads.
-// It is under the key of the pool view installed last, as the calls between
-// tests are, so a test process claimed again (RestartExactKey) starts it
-// over and two keys' windows never share a sequence.
+// staging, seeded from calls made while the app started (v.atAppStart) and
+// kept apart from calls between tests after the first test (backgroundCursor),
+// so no gap call after the first test walks or saturates what a window reads.
+// It is keyed by the pool view's poolKey, so a test process claimed again
+// (RestartExactKey) starts it over and two keys' windows never share a
+// sequence.
 type windowsCursor struct {
 	m *MockManager
 	v *exactView
@@ -953,7 +955,7 @@ type windowsCursor struct {
 const windowsCursorTag = "\x00windows\x00"
 
 func (c windowsCursor) slot(key string) cursorSlot {
-	if c.v != nil && c.v.test != "" {
+	if c.v != nil {
 		pk := c.v.poolKey
 		if pk == "" {
 			pk = models.PoolKeyNone

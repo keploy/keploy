@@ -541,7 +541,7 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			a.Proxy = p
 
 			startupToken := httpStartupMock("mock-startup-seed", "/seed", "seed-value-42", base)
-			startupToken.Spec.HTTPReq.Method = models.Method("POST")
+			startupToken.Spec.HTTPReq.Method = models.Method("PUT")
 			ownT1 := httpStartupMock("mock-t1-out", "/echo?v=seed-value-42", "echo:seed-value-42", base.Add(2*time.Second))
 			ownT2 := httpStartupMock("mock-t2-out", "/next", "ok", base.Add(4*time.Second))
 
@@ -576,12 +576,12 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			}
 
 			// Startup answer arrives inside TestConsumer and its output feeds TestConsumer's own call.
-			st1, body1 := p.call(t, "POST /seed")
+			st1, body1 := p.call(t, "PUT /seed")
 			require.Equal(t, 200, st1)
 			require.Equal(t, "seed-value-42", body1)
-			// Second equal POST /seed in the same test is refused.
-			stDup, _ := p.call(t, "POST /seed")
-			require.NotEqual(t, 200, stDup, "second equal POST /seed in TestConsumer must be refused")
+			// Second equal PUT /seed in the same test is refused.
+			stDup, _ := p.call(t, "PUT /seed")
+			require.NotEqual(t, 200, stDup, "second equal PUT /seed in TestConsumer must be refused")
 
 			st2, body2 := p.call(t, "/echo?v="+body1)
 			require.Equal(t, 200, st2)
@@ -622,12 +622,12 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			// Sequential next test: under per-test outside spending (KEPLOY_PROVEN=1),
 			// TestAfter starts fresh for POST /seed (answers once, refuses second);
 			// unset legacy mode keeps once-per-staging behavior.
-			st3, body3 := p.call(t, "POST /seed")
+			st3, body3 := p.call(t, "PUT /seed")
 			if mode.proven == "1" {
-				require.Equal(t, 200, st3, "TestAfter must get fresh POST /seed per test")
+				require.Equal(t, 200, st3, "TestAfter must get fresh PUT /seed per test")
 				require.Equal(t, "seed-value-42", body3)
-				st4, _ := p.call(t, "POST /seed")
-				require.NotEqual(t, 200, st4, "second POST /seed in TestAfter must be refused")
+				st4, _ := p.call(t, "PUT /seed")
+				require.NotEqual(t, 200, st4, "second PUT /seed in TestAfter must be refused")
 				_, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestAfter", CanSkip: true, Outcome: models.ScopeOutcomePassed})
 				require.Nil(t, serr)
 			} else {
@@ -738,7 +738,7 @@ func TestMockReplayUnsetOwnKeepsLegacyMatchingWhileBackgroundStaysExact(t *testi
 			a.Proxy = p
 
 			startupSeed := httpStartupMock("mock-startup-seed", "/seed/1001", "boot-seed", base)
-			startupSeed.Spec.HTTPReq.Method = models.Method("POST")
+			startupSeed.Spec.HTTPReq.Method = models.Method("PUT")
 			ownItem := httpStartupMock("mock-own-item", "/items/1001", "own-item", base.Add(2*time.Second))
 
 			require.NoError(t, a.StoreMocks(ctx, []*models.Mock{startupSeed}, []*models.Mock{ownItem}))
@@ -775,15 +775,15 @@ func TestMockReplayUnsetOwnKeepsLegacyMatchingWhileBackgroundStaysExact(t *testi
 			require.Equal(t, 200, stExact)
 			require.Equal(t, "own-item", bodyExact)
 
-			// 2. Drifted call against @startup (POST /seed/9999 vs recorded POST /seed/1001) MUST FAIL CLOSED in BOTH modes.
-			stBadBG, _ := p.call(t, "POST /seed/9999")
+			// 2. Drifted call against @startup (PUT /seed/9999 vs recorded PUT /seed/1001) MUST FAIL CLOSED in BOTH modes.
+			stBadBG, _ := p.call(t, "PUT /seed/9999")
 			require.NotEqual(t, 200, stBadBG, "background pass must stay exact-only (fail closed) in %s", mode.name)
 
-			// 3. Exact recorded @startup write (POST /seed/1001) IS served once in this test, then misses on 2nd call.
-			stBG, bodyBG := p.call(t, "POST /seed/1001")
+			// 3. Exact recorded @startup write (PUT /seed/1001) IS served once in this test, then misses on 2nd call.
+			stBG, bodyBG := p.call(t, "PUT /seed/1001")
 			require.Equal(t, 200, stBG, "exact recorded @startup call must be served in %s", mode.name)
 			require.Equal(t, "boot-seed", bodyBG)
-			stBG2, _ := p.call(t, "POST /seed/1001")
+			stBG2, _ := p.call(t, "PUT /seed/1001")
 			require.NotEqual(t, 200, stBG2, "spent @startup write must miss on 2nd call in %s", mode.name)
 		})
 	}

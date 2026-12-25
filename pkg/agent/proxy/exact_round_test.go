@@ -1194,7 +1194,7 @@ func TestTheTakeLogHoldsEverySpend(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newRoundStore(t)
 			if tc.mock == "w-boot" {
-				s.ms["w-boot"].Spec.HTTPReq.Method = models.Method("POST")
+				s.ms["w-boot"].Spec.HTTPReq.Method = models.Method("PUT")
 			}
 			tc.at(s)
 			before := s.snapshot(t)

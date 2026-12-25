@@ -34,8 +34,8 @@ func TestABackgroundRecordingsLaterIdenticalMissNamesIt(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bg := workerProbe("mock-bg-x", time.Second, "/x", "background")
-			bg.Spec.HTTPReq.Method = models.Method("POST")
-			rawPost := "POST /x HTTP/1.1\r\nHost: deps\r\nContent-Length: 0\r\n\r\n"
+			bg.Spec.HTTPReq.Method = models.Method("PUT")
+			rawPost := "PUT /x HTTP/1.1\r\nHost: deps\r\nContent-Length: 0\r\n\r\n"
 			mm := stagedManager(t, nil, []*models.Mock{bg})
 			names := []string{bg.Name}
 			c.serve(mm, names)

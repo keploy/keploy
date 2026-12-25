@@ -17,7 +17,7 @@ import (
 func seriesSweep(t *testing.T) *MockManager {
 	t.Helper()
 	w := httpCall("w", 3*time.Second, "/poll")
-	w.Spec.HTTPReq.Method = models.Method("POST")
+	w.Spec.HTTPReq.Method = models.Method("PUT")
 	mks := []*models.Mock{
 		httpCall("s1", time.Second, sweepURL),
 		httpCall("s2", 2*time.Second, sweepURL),

@@ -76,7 +76,7 @@ func TestTodaysRulesShowNoBackground(t *testing.T) {
 // starts fresh.
 func TestS12ShowsThePoolInATestAfterOwnAndWorker(t *testing.T) {
 	mm, ms := s12Set(t)
-	ms["pool"].Spec.HTTPReq.Method = models.Method("POST")
+	ms["pool"].Spec.HTTPReq.Method = models.Method("PUT")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactWorker([]string{"w-boot"})
 	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
@@ -731,7 +731,7 @@ func TestAnswersAndMissesHaveRoomOfTheirOwn(t *testing.T) {
 // rules have none; a scoped view forwards it.
 func TestKindBackgroundIgnoresPlace(t *testing.T) {
 	mm, ms := s12Set(t)
-	ms["w-later"].Spec.HTTPReq.Method = models.Method("POST")
+	ms["w-later"].Spec.HTTPReq.Method = models.Method("PUT")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactWorker([]string{"w-boot"})
 	mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
@@ -825,7 +825,7 @@ func TestAByKindSpendFollowsTheViewTheCallWasReadIn(t *testing.T) {
 	})
 	t.Run("read in a test, spent after its end", func(t *testing.T) {
 		mm, ms := s12Set(t)
-		ms["w-later"].Spec.HTTPReq.Method = models.Method("POST")
+		ms["w-later"].Spec.HTTPReq.Method = models.Method("PUT")
 		serve(mm)
 		mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
 		held1, _ := mm.HoldToRound(mm.MarkCallRound())
@@ -1026,7 +1026,7 @@ func TestAConsumeInAClosedViewIsSettledInTheViewThatReplacesIt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mm, ms := s12Set(t)
-			ms["pool"].Spec.HTTPReq.Method = models.Method("POST")
+			ms["pool"].Spec.HTTPReq.Method = models.Method("PUT")
 			mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 			mm.ServeExactWorker([]string{"w-boot"})
 			mm.ServeExactPool("k", []string{"pool"}, ms["own"])

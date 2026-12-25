@@ -368,7 +368,7 @@ func walkSharedIndex(t *testing.T, w sharedWalk) {
 	if !w.kept {
 		// Each rebuild must be explained by a worker-scope change, a restage,
 		// or a stored value update — never by an unchanged test open.
-		maxExpected := (opens - sameOpens) + changedStored + restages + len(workers)
+		maxExpected := (opens - sameOpens) + changedStored + restages
 		if b := caches[0].builds; b > maxExpected {
 			t.Fatalf("the shared index was built %d times over %d test opens (%d unchanged, %d restages, %d stored updates; max expected %d): a test's open rebuilds it", b, opens, sameOpens, restages, changedStored, maxExpected)
 		}

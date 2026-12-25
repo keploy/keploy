@@ -30,6 +30,7 @@ func TestEveryRuleChangeStartsANewGeneration(t *testing.T) {
 			}
 		}},
 		{"RegisterWriteKind", func() func() { return RegisterWriteKind(kind, named) }},
+		{"RegisterReadKind", func() func() { return RegisterReadKind(kind, pred) }},
 		{"RegisterExactKey", func() func() { return RegisterExactKey(kind, named) }},
 		{"RegisterRequestKeys", func() func() { return RegisterRequestKeys(kind, func(*Mock) []string { return nil }) }},
 		{"RegisterConcurrentKeys", func() func() { return RegisterConcurrentKeys(kind, ConcurrentKeys{}) }},

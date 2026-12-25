@@ -31,7 +31,7 @@ func TestSyncRecordingPromotesStartupRecordingsAndServesOncePerTest(t *testing.T
 	// Boot calls recorded at 500ms-750ms (before test-1 window at 1000ms).
 	bootToken := httpAt("mock-boot-token", 500)
 	bootToken.Spec.HTTPReq = &models.HTTPReq{
-		Method: models.Method("POST"),
+		Method: models.Method("PUT"),
 		URL:    "http://auth.internal/oauth/token",
 		Body:   "grant_type=client_credentials",
 	}
@@ -63,15 +63,21 @@ func TestSyncRecordingPromotesStartupRecordingsAndServesOncePerTest(t *testing.T
 		URL:    "http://cfg.internal/unused",
 	}
 
-	// Post-first-test unowned mock (1500ms, after test-1 start at 1000ms): must
-	// remain in the pool, not promoted as a boot recording.
-	postUnowned := httpAt("mock-post-unowned", 1500)
+	// Unowned mock inside test-1's window [1000ms, 1100ms]: stays in pool.
+	inWindowUnowned := httpAt("mock-in-window-unowned", 1050)
+	// Scheduler GET recorded in the gap between test-1 [1000..1100ms]
+	// and test-2 [2000..2100ms]: promoted to worker with Place="test-1".
+	gapScheduler := httpAt("mock-gap-scheduler", 1500)
+	gapScheduler.Spec.HTTPReq = &models.HTTPReq{
+		Method: models.Method("GET"),
+		URL:    "http://sched.internal/jobs",
+	}
 
 	own1 := httpAt("mock-own-1", 1010)
 	own2 := httpAt("mock-own-2", 2010)
 	own3 := httpAt("mock-own-3", 3010)
 
-	h.mocks.filtered = []*models.Mock{bootToken, bootDeclared, bootConfig, bootUncalled, own1, postUnowned, own2, own3}
+	h.mocks.filtered = []*models.Mock{bootToken, bootDeclared, bootConfig, bootUncalled, own1, inWindowUnowned, gapScheduler, own2, own3}
 	// Explicit --sync mappings.yaml: tests: populated, no worker:, no s12 mark.
 	mappingFile(t, h, map[string][]models.MockEntry{
 		"test-1": {{Name: "mock-own-1", Kind: string(models.HTTP), ReqTimestampMock: models.FormatMockTimestamp(attrAt(1010))}},
@@ -89,16 +95,16 @@ func TestSyncRecordingPromotesStartupRecordingsAndServesOncePerTest(t *testing.T
 	}
 
 	pool, worker := stagedPoolAndWorker(h)
-	for _, want := range []string{"mock-boot-token@", "mock-boot-config@", "mock-boot-uncalled@"} {
+	for _, want := range []string{"mock-boot-token@", "mock-boot-config@", "mock-boot-uncalled@", "mock-gap-scheduler@test-1"} {
 		if !slices.Contains(worker, want) {
-			t.Fatalf("staged worker = %v; missing promoted boot mock %q", worker, want)
+			t.Fatalf("staged worker = %v; missing promoted mock %q", worker, want)
 		}
 	}
 	if slices.Contains(worker, "mock-boot-declared@") {
 		t.Fatalf("staged worker = %v; declared sessionCall must stay in pool, not worker", worker)
 	}
-	if !slices.Equal(pool, []string{"mock-boot-declared", "mock-post-unowned"}) {
-		t.Fatalf("staged pool = %v; want [mock-boot-declared mock-post-unowned]", pool)
+	if !slices.Equal(pool, []string{"mock-boot-declared", "mock-in-window-unowned"}) {
+		t.Fatalf("staged pool = %v; want [mock-boot-declared mock-in-window-unowned]", pool)
 	}
 
 	// Drive the real MockManager store with the exact staged worker + pool
@@ -152,5 +158,70 @@ func TestSyncRecordingPromotesStartupRecordingsAndServesOncePerTest(t *testing.T
 		if !mm.MarkMockAsUsed(*bootConfig) || !mm.MarkMockAsUsed(*bootConfig) {
 			t.Fatalf("%s (idx %d): repeated GET /config in same test refused", tc.id, idx)
 		}
+	}
+
+	// Verify gap scheduler mock has Place set to test-1.
+	var gapPlace string
+	for _, w := range staged.Worker {
+		if w.Name == "mock-gap-scheduler" {
+			gapPlace = w.Place
+		}
+	}
+	if gapPlace != "test-1" {
+		t.Fatalf("mock-gap-scheduler Place = %q; want test-1", gapPlace)
+	}
+}
+
+// TestSyncRecordingDedupedEarlyTestUsesRecordedFirstTestStartCutoff verifies
+// that when earlier tests were removed by deduplication, promoteSyncStartupPool
+// uses the earlier of firstRecordedTestStart(testCases) and RecordedFirstTestStart
+// so calls from removed early tests stay in the pool instead of leaking as
+// start-up recordings into remaining tests, while true boot calls before
+// RecordedFirstTestStart are still promoted.
+func TestSyncRecordingDedupedEarlyTestUsesRecordedFirstTestStartCutoff(t *testing.T) {
+	h := newPartialRunHarness(t, 2, 0)
+	// Remaining tests are test-1 [2000ms..2100ms] and test-2 [3000ms..3100ms],
+	// while the earliest ever-recorded test (removed by dedup) started at 1000ms.
+	h.cases[0].HTTPReq.Timestamp = attrAt(2000)
+	h.cases[0].HTTPResp.Timestamp = attrAt(2100)
+	h.cases[1].HTTPReq.Timestamp = attrAt(3000)
+	h.cases[1].HTTPResp.Timestamp = attrAt(3100)
+	h.replayer.testDB = &recordedStartDB{
+		prTestDB: *h.replayer.testDB.(*prTestDB),
+		at:       attrAt(1000),
+	}
+
+	trueBoot := httpAt("mock-true-boot", 500)
+	removedEarlyTestCall := httpAt("mock-removed-early-test", 1200)
+	gapBetweenRemaining := httpAt("mock-gap-remaining", 2500)
+	own1 := httpAt("mock-own-1", 2010)
+	own2 := httpAt("mock-own-2", 3010)
+
+	h.mocks.filtered = []*models.Mock{trueBoot, removedEarlyTestCall, own1, gapBetweenRemaining, own2}
+	mappingFile(t, h, map[string][]models.MockEntry{
+		"test-1": {{Name: "mock-own-1", Kind: string(models.HTTP), ReqTimestampMock: models.FormatMockTimestamp(attrAt(2010))}},
+		"test-2": {{Name: "mock-own-2", Kind: string(models.HTTP), ReqTimestampMock: models.FormatMockTimestamp(attrAt(3010))}},
+	})
+	h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{
+		"test-1": {mongoAt("mock-own-1", 2010)},
+		"test-2": {mongoAt("mock-own-2", 3010)},
+	})}
+
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("deduped sync set status = %q; want PASSED", status)
+	}
+
+	pool, worker := stagedPoolAndWorker(h)
+	if !slices.Contains(worker, "mock-true-boot@") {
+		t.Fatalf("staged worker = %v; missing true boot mock before RecordedFirstTestStart", worker)
+	}
+	if !slices.Contains(worker, "mock-gap-remaining@test-1") {
+		t.Fatalf("staged worker = %v; missing gap mock between remaining tests", worker)
+	}
+	if slices.Contains(worker, "mock-removed-early-test@") || slices.Contains(worker, "mock-removed-early-test@test-1") {
+		t.Fatalf("staged worker = %v; call from dedup-removed early test leaked into worker scope", worker)
+	}
+	if !slices.Contains(pool, "mock-removed-early-test") {
+		t.Fatalf("staged pool = %v; expected removed early test's call to stay in pool", pool)
 	}
 }

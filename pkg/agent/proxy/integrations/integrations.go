@@ -418,11 +418,16 @@ type SequenceView struct {
 	// in them.
 	Worker func(*models.Mock) bool
 	// Between is, with Worker, the worker scope's stateful cursor in the
-	// test windows: one sequence across the windows of the staging. The
-	// calls between tests never advance it (they walk the last pool view's
-	// cursor), so a window's answers never depend on how many calls landed
-	// between tests.
+	// test windows: one sequence across the windows of the staging, seeded
+	// from what calls before the first test used while the app started. Calls
+	// between tests after the first test never advance it (they walk the pool
+	// view's cursor), so a window's answers never depend on how many calls
+	// landed between tests.
 	Between MockCursor
+	// WorkerBand is true when a band walk is resolving start-up or worker
+	// recordings inside a test window, enabling shared wrap-around ordering
+	// when all recordings have already been used in the run.
+	WorkerBand bool
 	// Declared reports whether a data-plane recording is one a keploy.yaml
 	// sessionCalls entry serves to every test: a recording of the view's pool
 	// slice (a pool view's own; in a test, the one served before it opened),

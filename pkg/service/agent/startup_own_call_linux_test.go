@@ -369,13 +369,17 @@ func TestKeployTestPlainStartupRepeatIsTheTestsOwnMissNamingSessionCalls(t *test
 				rates = pingMock("mock-0", "/rates", "rates", t0)
 			}
 			if tc.awsTarget {
-				rates.Spec.HTTPReq.Header["X-Amz-Target"] = "DynamoDB_20120810.DescribeTable"
+				rates.Spec.HTTPReq.Header["X-Amz-Target"] = "DynamoDB_20120810.PutItem"
 			}
 			if !tc.own {
-				// With per-test outside spending, covered/undeclarable background POST
-				// answers fresh once in test-1 and refuses a second equal POST
+				// With per-test outside spending, covered/undeclarable background write
+				// answers fresh once in test-1 and refuses a second equal write
 				// in test-1 with RepeatBackgroundPool.
-				rates.Spec.HTTPReq.Method = models.Method("POST")
+				if tc.awsTarget {
+					rates.Spec.HTTPReq.Method = models.Method("POST")
+				} else {
+					rates.Spec.HTTPReq.Method = models.Method("PUT")
+				}
 			}
 			require.NoError(t, a.StoreMocks(ctx, nil, []*models.Mock{
 				rates,
@@ -391,10 +395,14 @@ func TestKeployTestPlainStartupRepeatIsTheTestsOwnMissNamingSessionCalls(t *test
 			callRates := func() (int, string) {
 				target := "/rates"
 				if !tc.own {
-					target = "POST /rates"
+					if tc.awsTarget {
+						target = "POST /rates"
+					} else {
+						target = "PUT /rates"
+					}
 				}
 				if tc.awsTarget {
-					return p.callWith(t, target, "X-Amz-Target: DynamoDB_20120810.DescribeTable\r\n")
+					return p.callWith(t, target, "X-Amz-Target: DynamoDB_20120810.PutItem\r\n")
 				}
 				return p.call(t, target)
 			}
@@ -413,7 +421,11 @@ func TestKeployTestPlainStartupRepeatIsTheTestsOwnMissNamingSessionCalls(t *test
 			require.NoError(t, err)
 			wantSummary := "GET /rates"
 			if !tc.own {
-				wantSummary = "POST /rates"
+				if tc.awsTarget {
+					wantSummary = "POST /rates"
+				} else {
+					wantSummary = "PUT /rates"
+				}
 			}
 			var m *models.UnmatchedCall
 			for i := range misses {
@@ -470,7 +482,7 @@ func TestAWorkerScopeThatChangesThePlainStartupNamesStagesTheSetAgain(t *testing
 func TestABackgroundRepeatInATestsWindowIsListedAsItsBackgroundMiss(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	rates := statedRates("mock-0")
-	rates.Spec.HTTPReq.Method = models.Method("POST")
+	rates.Spec.HTTPReq.Method = models.Method("PUT")
 	a, p := unclaimedExactAgent(t, []*models.Mock{
 		rates,
 		pingMock("mock-1", "/b", "b", t0.Add(2)),
@@ -481,14 +493,14 @@ func TestABackgroundRepeatInATestsWindowIsListedAsItsBackgroundMiss(t *testing.T
 	require.NoError(t, a.SetScopeWorker(ctx, map[string][]string{"o": {"mock-0"}}))
 	require.NoError(t, a.SetScopeBackground(ctx, []string{"mock-0"}))
 	claimSelf(t, a)
-	got, e := runTest(t, a, p, "TestReload", "/b", "POST /rates", "POST /rates")
+	got, e := runTest(t, a, p, "TestReload", "/b", "PUT /rates", "PUT /rates")
 	require.Equal(t, []string{"200 b", "200 rates"}, got[:2])
 	require.True(t, strings.HasPrefix(got[2], "502"), "the worker: write recording answered twice in the same test: %s", got[2])
 	require.NotEqual(t, models.ScopeActionFail, e.Action, "a background repeat failed TestReload: %s", e.Reason)
 	ev := evidenceOf(t, a, "o::TestReload")
 	require.Empty(t, ev.Misses, "a background repeat is TestReload's miss")
 	require.Len(t, ev.Background, 1, "the background repeat is not listed in TestReload's evidence")
-	require.Equal(t, "POST /rates", ev.Background[0].ActualSummary)
+	require.Equal(t, "PUT /rates", ev.Background[0].ActualSummary)
 	require.NotNil(t, ev.Background[0].Repeat)
 	require.Equal(t, models.RepeatBackgroundWorker, ev.Background[0].Repeat.Background)
 }
