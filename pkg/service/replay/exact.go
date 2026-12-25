@@ -1520,8 +1520,9 @@ func carriesLearning(states map[string]models.MockState) []models.MockState {
 // mocks, with what its opening carries (testOpening).
 func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name string, open testOpening) error {
 	plan.begin(name)
+	plan.noteOverlapBegin(name)
 	plan.testView = name
-	ex := &models.ExactServing{Test: name, Owned: append([]string(nil), plan.owned[name]...)}
+	ex := &models.ExactServing{Test: name, Owned: plan.ownedServing(name)}
 	// keploy record's full round: the recordings it shares with the tests
 	// that ran beside it, after its own.
 	ex.Concurrent = plan.concurrentServing(name)

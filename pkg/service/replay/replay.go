@@ -3261,8 +3261,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 			}
 		}
+		// Attach overlap component ranges so IndexTestSetMocks computes the
+		// 16-byte call-shape key once during decode ONLY for recordings that
+		// fall inside an overlap component (before LeavePayloadOnDisk drops
+		// payloads from memory).
+		loadCtx := ctx
+		if r.exactServing() {
+			if overlapRanges := models.OverlapRangesOf(testCases); len(overlapRanges) > 0 {
+				loadCtx = models.WithOverlapRanges(ctx, overlapRanges)
+			}
+		}
 		// Get all mocks for mapping-based filtering
-		filtered, unfiltered, payloads, lookup, skipped, err := r.loadTestSetMocks(ctx, testSetID, mocksThatHaveMappings, mocksWeNeed)
+		filtered, unfiltered, payloads, lookup, skipped, err := r.loadTestSetMocks(loadCtx, testSetID, mocksThatHaveMappings, mocksWeNeed)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -3339,7 +3349,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// recorded ownership whole.
 			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
 			r.planOmittedTestCandidates(testSetID, testCases, servingMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
-			r.planOverlapCandidates(testSetID, testCases, passThroughMockNames, filtered, unfiltered)
+			r.planOverlapCandidates(testSetID, testCases, passThroughMockNames, fromWindows, filtered, unfiltered)
 			r.exact.background = s12Background
 			r.exact.returned = returnedMoves
 			r.exact.stopsDerived = fromWindows
