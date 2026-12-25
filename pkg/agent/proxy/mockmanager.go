@@ -7279,6 +7279,7 @@ func (m *MockManager) deleteStartupMockFromRelaxed(tree *TreeDb, mock models.Moc
 		key := it.Key()
 		tree.rbt.Remove(key)
 		tree.hasDeletes = true
+		tree.delGen++
 		tree.byNameRemoveLocked(mk)
 		if info, ok := key.(models.TestModeInfo); ok {
 			delete(tree.idIndex, info.ID)

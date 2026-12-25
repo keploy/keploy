@@ -374,7 +374,7 @@ func TestAShownKeyedReadIsTheWalkBeforeTheSplitUnderRandomChanges(t *testing.T) 
 		case op < 18:
 			mk := pick()
 			v.mu.Lock()
-			v.spent.Store(mk.Name, true)
+			v.markSpent(mk.Name)
 			v.mu.Unlock()
 		default:
 			v = newView()
