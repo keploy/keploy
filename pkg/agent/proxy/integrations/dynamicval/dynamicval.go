@@ -374,10 +374,11 @@ func (o Options) isSingleDiffInboundPairMatch(rec, live string) bool {
 			if rMid == "" || lMid == "" {
 				continue
 			}
-			// Skip candidates with leading/trailing whitespace so tighter
-			// delimiter boundaries govern numeric/sign/dot checks cleanly.
-			if rMid[0] == ' ' || rMid[0] == '\t' || rMid[len(rMid)-1] == ' ' || rMid[len(rMid)-1] == '\t' ||
-				lMid[0] == ' ' || lMid[0] == '\t' || lMid[len(lMid)-1] == ' ' || lMid[len(lMid)-1] == '\t' {
+			// Skip candidates with leading/trailing ASCII whitespace (matching
+			// hashInboundPair's trimASCIIWhitespace) so tighter delimiter
+			// boundaries govern numeric/sign/dot checks cleanly.
+			if isASCIIWhitespace(rMid[0]) || isASCIIWhitespace(rMid[len(rMid)-1]) ||
+				isASCIIWhitespace(lMid[0]) || isASCIIWhitespace(lMid[len(lMid)-1]) {
 				continue
 			}
 			if isUnsignedNumber(rMid) && isUnsignedNumber(lMid) {
@@ -407,7 +408,7 @@ func (o Options) isSingleDiffInboundPairMatch(rec, live string) bool {
 
 func isInboundCompositeDelim(c byte) bool {
 	switch c {
-	case ':', '/', '_', '-', '.', '=', ' ', '\t', '?', '&', ';', ',', '"', '\'', '{', '}', '[', ']', '(', ')', '<', '>', '|', '#', '@':
+	case ':', '/', '_', '-', '.', '=', ' ', '\t', '\r', '\n', '?', '&', ';', ',', '"', '\'', '{', '}', '[', ']', '(', ')', '<', '>', '|', '#', '@':
 		return true
 	}
 	return false

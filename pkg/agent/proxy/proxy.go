@@ -6704,6 +6704,7 @@ func addAlignedInboundDelimDiff(ks *dynamicval.KnownSet, rec, sent string) {
 			backPref = immPref
 			addP(immPref)
 			if rec[i] == '-' {
+				backPref = 0
 				for j := i - 1; j >= 0; j-- {
 					if isInboundPartDelim(rec[j]) {
 						if rec[j] == '-' {
@@ -6713,9 +6714,6 @@ func addAlignedInboundDelimDiff(ks *dynamicval.KnownSet, rec, sent string) {
 							addP(backPref)
 							break
 						}
-					}
-					if j == 0 {
-						backPref = 0
 					}
 				}
 			}
@@ -6745,6 +6743,7 @@ func addAlignedInboundDelimDiff(ks *dynamicval.KnownSet, rec, sent string) {
 			backSuf = immSuf
 			addS(immSuf)
 			if rec[i] == '-' {
+				backSuf = 0
 				for j := i + 1; j < len(rec); j++ {
 					if isInboundPartDelim(rec[j]) {
 						if rec[j] == '-' {
@@ -6754,9 +6753,6 @@ func addAlignedInboundDelimDiff(ks *dynamicval.KnownSet, rec, sent string) {
 							addS(backSuf)
 							break
 						}
-					}
-					if j == len(rec)-1 {
-						backSuf = 0
 					}
 				}
 			}

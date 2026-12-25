@@ -343,4 +343,16 @@ func TestInboundHyphenatedUUIDAndMultiIDBodies(t *testing.T) {
 	if vQty != dynamicval.VerdictDifferent {
 		t.Fatalf("quantity 24 vs 25 MUST stay VerdictDifferent under moved date request, got (%v, %q)", vQty, msgQty)
 	}
+
+	// Signed query param (delta=-1 -> delta=-2) MUST NOT leak positive pair ("1", "2").
+	negReq := &models.TestRequest{
+		Parts: []models.TestRequestPart{
+			{Recorded: "GET /calc?delta=-1", Sent: "GET /calc?delta=-2"},
+		},
+	}
+	applyInboundTestRequest(mm, negReq)
+	negOpts := integrations.DynamicValOptions(mm, time.Now().UTC())
+	if negOpts.IsInboundPairMatch("1", "2") {
+		t.Fatalf("signed query param delta=-1 -> delta=-2 MUST NOT leak positive pair (1, 2)")
+	}
 }

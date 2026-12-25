@@ -774,12 +774,18 @@ func TestInboundPairGuardsAndChainedRanges(t *testing.T) {
 		}{
 			{"json_decimal", "body", `{"amount":1.99}`, `{"amount":2.99}`, true},
 			{"json_negative", "body", `{"balance":-1}`, `{"balance":-2}`, true},
+			{"json_pretty_negative", "body", "{\n  \"balance\": -1\n}", "{\n  \"balance\": -2\n}", true},
+			{"json_pretty_decimal", "body", "{\n  \"amount\": 10.1\n}", "{\n  \"amount\": 10.2\n}", true},
 			{"json_price_100", "body", `{"price":100.50}`, `{"price":200.50}`, true},
 			{"url_query_decimal", "url", "http://payments/charge?amount=100.50", "http://payments/charge?amount=200.50", false},
 			{"sql_decimal", "sql", "SELECT id FROM t WHERE price = 100.50", "SELECT id FROM t WHERE price = 200.50", false},
+			{"sql_multiline_decimal", "sql", "SELECT id FROM t WHERE price =\n100.50", "SELECT id FROM t WHERE price =\n200.50", false},
 			{"kv_decimal", "param", "price=10.1", "price=10.2", false},
+			{"kv_crlf_decimal", "param", "price=10.1\r\n", "price=10.2\r\n", false},
 			{"kv_negative", "param", "delta=-1", "delta=-2", false},
+			{"newline_negative", "param", "-1\n", "-2\n", false},
 			{"ipv4_multidot", "host", "10.0.0.1", "10.0.0.2", false},
+			{"ipv4_newline", "host", "10.0.0.1\n", "10.0.0.2\n", false},
 			{"semver_multidot", "version", "1.0.0", "2.0.0", false},
 		} {
 			t.Run("refuse/"+tc.name, func(t *testing.T) {
