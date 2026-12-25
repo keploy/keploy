@@ -124,6 +124,7 @@ type Kind string
 
 const (
 	KindNone              Kind = ""
+	KindID                Kind = "id"
 	KindUUID              Kind = "uuid"
 	KindULID              Kind = "ulid"
 	KindObjectID          Kind = "objectid"
@@ -137,6 +138,7 @@ const (
 	KindTimestamp         Kind = "timestamp"
 	KindCorrelationHeader Kind = "correlation_header"
 	KindCredentialHeader  Kind = "credential_header"
+	KindMeasured          Kind = "measured"
 )
 
 // Options supplies the per-call context required for known-value refusal,
@@ -224,6 +226,443 @@ type Options struct {
 	// KnownSet.IsAnswerDate). Consulted only by SameClockDistance, never by
 	// MatchValueVerdict.
 	IsKnownDate func(v string) bool
+
+	// IsInboundPair, when non-nil, reports whether (recVal, liveVal) is a
+	// directed (recorded, sent) pair from the open test's templatized inbound
+	// request (typically KnownSet.HasInboundPair). Matching inbound pairs are
+	// accepted before the known-value check so templatized request IDs pass
+	// while unrelated IDs stay refused.
+	IsInboundPair func(rec, live string) bool
+
+	// IsInboundFieldPair, when non-nil, reports whether (recVal, liveVal) was
+	// learned from a request field with the same leaf name as fieldName
+	// (typically KnownSet.HasInboundFieldPair).
+	IsInboundFieldPair func(fieldName, rec, live string) bool
+
+	// IsInboundFieldValue, when non-nil, reports whether val appeared under a
+	// field with the same leaf name as fieldName in the open test's own
+	// inbound request (typically KnownSet.HasInboundFieldValue).
+	IsInboundFieldValue func(fieldName, val string) bool
+
+	// LookupInboundLiveHashes and LookupInboundRecHashes, when non-nil, return
+	// the SHA-256 partner digests for a single token in O(log P) (typically
+	// KnownSet.LookupInboundLiveHashes / LookupInboundRecHashes), enabling
+	// O(R+L) paired-token search inside long texts.
+	LookupInboundLiveHashes func(rec string) [][32]byte
+	LookupInboundRecHashes  func(live string) [][32]byte
+}
+
+type inboundPairMatchKind uint8
+
+const (
+	inboundPairNone inboundPairMatchKind = iota
+	inboundPairStrong
+	inboundPairWeak
+)
+
+func isWeakInboundToken(v string) bool {
+	s := trimASCIIWhitespace(v)
+	if len(s) < 6 {
+		return true
+	}
+	if isPlainNumber(s) {
+		digits := 0
+		for i := 0; i < len(s); i++ {
+			if s[i] >= '0' && s[i] <= '9' {
+				digits++
+			}
+		}
+		if digits < 6 {
+			return true
+		}
+	}
+	return isStrictPlainWords(s)
+}
+
+func isDisallowedWeakInboundPairFieldName(fieldName string) bool {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	lowLeaf := strings.ToLower(leaf)
+	switch lowLeaf {
+	case "per_page", "page_size", "pagesize", "perpage":
+		return true
+	}
+	last := words[len(words)-1]
+	switch last {
+	case "quantity", "qty", "amount", "amt", "price", "cost", "total",
+		"subtotal", "balance", "tax", "fee", "discount", "page", "limit",
+		"offset", "size", "count", "status", "state", "currency", "type",
+		"kind", "mode", "role", "level", "priority", "retries", "retry",
+		"score", "weight", "rate", "ratio", "percent", "pct", "remaining",
+		"available", "stock", "inventory", "version", "ver", "port",
+		"timeout", "ttl":
+		return true
+	}
+	return false
+}
+
+func isIDLikeFieldName(fieldName string) bool {
+	if isDisallowedWeakInboundPairFieldName(fieldName) {
+		return false
+	}
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	last := words[len(words)-1]
+	switch last {
+	case "id", "ids", "uid", "uuid", "guid", "oid", "key", "ref", "reference",
+		"pk", "fk", "handle", "slug", "cursor", "token",
+		"userid", "orderid", "invoiceid", "accountid", "customerid", "tenantid",
+		"itemid", "productid", "sessionid", "clientid", "memberid", "orgid",
+		"projectid", "entityid", "recordid", "objectid", "externalid",
+		"requestid", "traceid", "correlationid", "paymentid":
+		return true
+	}
+	return false
+}
+
+// IsInboundPairMatch reports whether (rec, live) matches a strong inbound
+// templatized pair directly or as a composite value that becomes identical when
+// its aligned inbound pair token(s) are replaced (e.g. "order:<recUUID>" vs
+// "order:<sentUUID>" or "/api/orders/<recUUID>" vs "/api/orders/<sentUUID>").
+// Weak pairs (plain numbers < 6 digits, plain words, or tokens < 6 chars)
+// return false here and are scoped separately inside MatchFieldValueVerdict.
+func (o Options) IsInboundPairMatch(rec, live string) bool {
+	return o.classifyInboundPairMatch(rec, live) == inboundPairStrong
+}
+
+func (o Options) classifyInboundPairMatch(rec, live string) inboundPairMatchKind {
+	if o.IsInboundPair == nil || rec == "" || live == "" || rec == live {
+		return inboundPairNone
+	}
+	// Size guard BEFORE hashing so multi-MB values never reach SHA-256.
+	if len(rec) > MaxJWTLen || len(live) > MaxJWTLen {
+		return inboundPairNone
+	}
+	if o.IsInboundPair(rec, live) {
+		if isWeakInboundToken(rec) || isWeakInboundToken(live) {
+			return inboundPairWeak
+		}
+		return inboundPairStrong
+	}
+	if isPlainNumber(rec) && isPlainNumber(live) {
+		return inboundPairNone
+	}
+	// Never run delimiter/composite splitting on JSON objects or arrays:
+	// let Step (9) inspect every JSON leaf under its real field name.
+	if isJSONPayload([]byte(rec)) || isJSONPayload([]byte(live)) {
+		return inboundPairNone
+	}
+	if k := o.classifySingleDiffInboundPairMatch(rec, live); k != inboundPairNone {
+		return k
+	}
+	// Multi-occurrence composite values (e.g. "/orders/<id1>/copy/<id1>" vs
+	// "/orders/<id2>/copy/<id2>" or "a=<id1>&b=<id1>" vs "a=<id2>&b=<id2>"):
+	// split on top-level structural delimiters and require equal delimiter
+	// structure with every differing piece paired.
+	for _, sep := range [4]byte{'/', ':', ';', '&'} {
+		if strings.IndexByte(rec, sep) < 0 || strings.IndexByte(live, sep) < 0 {
+			continue
+		}
+		rParts := strings.Split(rec, string(sep))
+		lParts := strings.Split(live, string(sep))
+		if len(rParts) < 2 || len(rParts) != len(lParts) {
+			continue
+		}
+		diffCount := 0
+		allPaired := true
+		anyWeak := false
+		for i := range rParts {
+			if rParts[i] == lParts[i] {
+				continue
+			}
+			diffCount++
+			rp, lp := rParts[i], lParts[i]
+			kvKey := ""
+			if sep == '&' || sep == ';' {
+				if rk, rv, ok1 := strings.Cut(rp, "="); ok1 {
+					if lk, lv, ok2 := strings.Cut(lp, "="); ok2 && strings.TrimSpace(rk) == strings.TrimSpace(lk) {
+						kvKey = strings.TrimSpace(rk)
+						rp, lp = strings.TrimSpace(rv), strings.TrimSpace(lv)
+					}
+				}
+			}
+			pk := o.classifySingleDiffInboundPairMatch(rp, lp)
+			if pk == inboundPairNone {
+				allPaired = false
+				break
+			}
+			if pk == inboundPairWeak {
+				if kvKey != "" {
+					if isDisallowedWeakInboundPairFieldName(kvKey) ||
+						(!isIDLikeFieldName(kvKey) && (o.IsInboundFieldPair == nil || !o.IsInboundFieldPair(kvKey, rp, lp))) {
+						allPaired = false
+						break
+					}
+				} else if sep == '/' && i > 0 && rParts[i-1] == lParts[i-1] && isDisallowedWeakInboundPairFieldName(rParts[i-1]) {
+					allPaired = false
+					break
+				}
+				anyWeak = true
+			}
+		}
+		if diffCount >= 2 && allPaired {
+			if anyWeak {
+				return inboundPairWeak
+			}
+			return inboundPairStrong
+		}
+	}
+	return inboundPairNone
+}
+
+func isKVKeyStopByte(c byte) bool {
+	if isASCIIWhitespace(c) {
+		return true
+	}
+	switch c {
+	case '=', ':', '&', ';', '?', ',', '{', '}', '[', ']', '(', ')', '"', '\'', '/', '<', '>', '|', '#', '@':
+		return true
+	}
+	return false
+}
+
+// compositePrecedingKey extracts the key immediately preceding position p in s
+// when separated by '=' (always strict KV) or ':' (strict KV when the key is
+// quoted, e.g. JSON `"order_id": 1`, and non-strict prefix when unquoted, e.g.
+// Redis key `order:100`).
+func compositePrecedingKey(s string, p int) (key string, isStrictKV bool) {
+	i := p - 1
+	for i >= 0 && isASCIIWhitespace(s[i]) {
+		i--
+	}
+	if i >= 0 && (s[i] == '"' || s[i] == '\'') {
+		i--
+		for i >= 0 && isASCIIWhitespace(s[i]) {
+			i--
+		}
+	}
+	if i < 0 || (s[i] != '=' && s[i] != ':') {
+		return "", false
+	}
+	sep := s[i]
+	i--
+	for i >= 0 && isASCIIWhitespace(s[i]) {
+		i--
+	}
+	quoted := false
+	if i >= 0 && (s[i] == '"' || s[i] == '\'') {
+		quoted = true
+		i--
+	}
+	end := i + 1
+	for i >= 0 && !isKVKeyStopByte(s[i]) {
+		i--
+	}
+	k := s[i+1 : end]
+	if k == "" {
+		return "", false
+	}
+	return k, sep == '=' || quoted
+}
+
+func compositePrecedingPathSeg(s string, p int) string {
+	if p <= 0 || s[p-1] != '/' {
+		return ""
+	}
+	end := p - 1
+	i := end - 1
+	for i >= 0 && s[i] != '/' && s[i] != '?' && s[i] != '#' {
+		i--
+	}
+	return s[i+1 : end]
+}
+
+// isCompositeURLOrPathWeakPair reports whether (rec, live) is a non-weak
+// path/URL composite string (len >= 6, contains '/', not a plain number/word
+// or slash-formatted calendar date) such as "/orders/1" -> "/orders/2" or
+// "http://svc/orders/1" -> "http://svc/orders/2".
+func isCompositeURLOrPathWeakPair(rec, live string) bool {
+	if len(rec) < 6 || len(live) < 6 {
+		return false
+	}
+	if isWeakInboundToken(rec) || isWeakInboundToken(live) {
+		return false
+	}
+	if strings.IndexByte(rec, '/') < 0 || strings.IndexByte(live, '/') < 0 {
+		return false
+	}
+	if plainDateKind(rec) != plainDateNone || plainDateKind(live) != plainDateNone ||
+		isAdditionalNumericDate(rec) || isAdditionalNumericDate(live) {
+		return false
+	}
+	isPathLike := func(s string) bool {
+		if s[0] == '/' || strings.Contains(s, "://") {
+			return true
+		}
+		return ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) &&
+			!strings.ContainsAny(s, " \t\r\n")
+	}
+	return isPathLike(rec) && isPathLike(live)
+}
+
+func (o Options) classifySingleDiffInboundPairMatch(rec, live string) inboundPairMatchKind {
+	if rec == "" || live == "" || rec == live {
+		return inboundPairNone
+	}
+	if o.IsInboundPair(rec, live) {
+		if isWeakInboundToken(rec) || isWeakInboundToken(live) {
+			return inboundPairWeak
+		}
+		return inboundPairStrong
+	}
+	if isPlainNumber(rec) && isPlainNumber(live) {
+		return inboundPairNone
+	}
+	pLen := commonPrefixLen(rec, live)
+	sLen := commonSuffixLen(rec[pLen:], live[pLen:])
+	if pLen == 0 && sLen == 0 {
+		return inboundPairNone
+	}
+	// Collect delimiter-aligned prefix boundaries <= pLen (closest first).
+	var pCands [10]int
+	pN := 0
+	addP := func(pos int) {
+		for i := 0; i < pN; i++ {
+			if pCands[i] == pos {
+				return
+			}
+		}
+		if pN < len(pCands) {
+			pCands[pN] = pos
+			pN++
+		}
+	}
+	if pLen == 0 || isInboundCompositeDelim(rec[pLen-1]) {
+		addP(pLen)
+	}
+	for i := pLen - 1; i >= 0 && pN < len(pCands)-1; i-- {
+		if isInboundCompositeDelim(rec[i]) {
+			addP(i + 1)
+		}
+	}
+	addP(0)
+
+	// Collect delimiter-aligned suffix lengths <= sLen (closest first).
+	var sCands [10]int
+	sN := 0
+	addS := func(sl int) {
+		for i := 0; i < sN; i++ {
+			if sCands[i] == sl {
+				return
+			}
+		}
+		if sN < len(sCands) {
+			sCands[sN] = sl
+			sN++
+		}
+	}
+	if sLen == 0 || isInboundCompositeDelim(rec[len(rec)-sLen]) {
+		addS(sLen)
+	}
+	for i := len(rec) - sLen; i < len(rec) && sN < len(sCands)-1; i++ {
+		if isInboundCompositeDelim(rec[i]) {
+			addS(len(rec) - i)
+		}
+	}
+	addS(0)
+
+	matchedWeak := false
+	for pi := 0; pi < pN; pi++ {
+		p := pCands[pi]
+		for si := 0; si < sN; si++ {
+			s := sCands[si]
+			if p == 0 && s == 0 {
+				continue
+			}
+			if p+s >= len(rec) || p+s >= len(live) {
+				continue
+			}
+			rEnd := len(rec) - s
+			lEnd := len(live) - s
+			rMid := rec[p:rEnd]
+			lMid := live[p:lEnd]
+			if rMid == "" || lMid == "" {
+				continue
+			}
+			// Skip candidates with leading/trailing ASCII whitespace (matching
+			// hashInboundPair's trimASCIIWhitespace) so tighter delimiter
+			// boundaries govern numeric/sign/dot checks cleanly.
+			if isASCIIWhitespace(rMid[0]) || isASCIIWhitespace(rMid[len(rMid)-1]) ||
+				isASCIIWhitespace(lMid[0]) || isASCIIWhitespace(lMid[len(lMid)-1]) {
+				continue
+			}
+			if isUnsignedNumber(rMid) && isUnsignedNumber(lMid) {
+				// Never split on a decimal dot between digits (e.g.
+				// {"amount":1.99} vs 2.99, 10.1 vs 10.2, 10.0.0.1 vs 10.0.0.2,
+				// 1.0.0 vs 2.0.0) while preserving /orders/100.json and item.100.
+				if p > 0 && rec[p-1] == '.' && p >= 2 && isASCIIDigitByte(rec[p-2]) {
+					continue
+				}
+				if s > 0 && rec[rEnd] == '.' && rEnd+1 < len(rec) && isASCIIDigitByte(rec[rEnd+1]) {
+					continue
+				}
+				// Never split after a unary sign before digits (e.g.
+				// {"balance":-1} vs -2, delta=-1 vs -2) while preserving
+				// order-100 vs order-200.
+				if p > 0 && (rec[p-1] == '-' || rec[p-1] == '+') && (p == 1 || !isASCIIAlnumByte(rec[p-2])) {
+					continue
+				}
+			}
+			if o.IsInboundPair(rMid, lMid) {
+				if isWeakInboundToken(rMid) || isWeakInboundToken(lMid) {
+					if kvKey, isStrictKV := compositePrecedingKey(rec, p); kvKey != "" {
+						if isDisallowedWeakInboundPairFieldName(kvKey) {
+							continue
+						}
+						if isStrictKV && !isIDLikeFieldName(kvKey) &&
+							(o.IsInboundFieldPair == nil || !o.IsInboundFieldPair(kvKey, rMid, lMid)) {
+							continue
+						}
+					} else if prevPath := compositePrecedingPathSeg(rec, p); prevPath != "" && isDisallowedWeakInboundPairFieldName(prevPath) {
+						continue
+					}
+					matchedWeak = true
+					continue
+				}
+				return inboundPairStrong
+			}
+		}
+	}
+	if matchedWeak {
+		return inboundPairWeak
+	}
+	return inboundPairNone
+}
+
+func isInboundCompositeDelim(c byte) bool {
+	switch c {
+	case ':', '/', '_', '-', '.', '=', ' ', '\t', '\r', '\n', '?', '&', ';', ',', '"', '\'', '{', '}', '[', ']', '(', ')', '<', '>', '|', '#', '@':
+		return true
+	}
+	return false
 }
 
 // correlationHeaders is the closed allowlist of standard request-ID,
@@ -369,6 +808,9 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
 		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
+	if opts.classifyInboundPairMatch(recVal, liveVal) == inboundPairStrong {
+		return KindID, true, ""
+	}
 	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if !rotated && isKnownPair(opts, recVal, liveVal) {
 		return KindNone, false, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
@@ -381,6 +823,25 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 	}
 	if kind, ok := MatchIDOrToken(recVal, liveVal, opts); ok {
 		return kind, true, ""
+	}
+	if len(recVal) >= 2 && len(liveVal) >= 2 &&
+		(recVal[0] == '-' || recVal[0] == '+') && recVal[0] == liveVal[0] &&
+		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) {
+		if isRecentEpoch10Or13Pair(recVal[1:], liveVal[1:], opts) && opts.IsInboundPairMatch(recVal[1:], liveVal[1:]) {
+			return KindTimestamp, true, ""
+		}
+		if opts.RecordedAt.IsZero() && looksLikeTimestampPair(recVal[1:], liveVal[1:]) {
+			return KindNone, false, "this recording has no time, record it again"
+		}
+		if !rotated && isKnownPair(opts, recVal[1:], liveVal[1:]) {
+			return KindNone, false, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+		if MatchTimestamp(recVal[1:], liveVal[1:], opts) {
+			if !rotated && isAnsweredBeforeRec(opts, recVal[1:]) {
+				return KindNone, false, "recorded value appeared in an earlier or overlapping answer"
+			}
+			return KindTimestamp, true, ""
+		}
 	}
 	if opts.RecordedAt.IsZero() && looksLikeTimestampPair(recVal, liveVal) {
 		return KindNone, false, "this recording has no time, record it again"
@@ -402,6 +863,9 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 	}
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
 		return KindNone, false
+	}
+	if opts.classifyInboundPairMatch(recVal, liveVal) == inboundPairStrong {
+		return KindID, true
 	}
 	if opts.IndexIncomplete {
 		return KindNone, false
@@ -609,11 +1073,14 @@ func MatchHeader(headerName, recVal, liveVal string, opts Options) (Kind, bool) 
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
 		return KindNone, false
 	}
-	if opts.IndexIncomplete {
-		return KindNone, false
-	}
 	hdrLower := strings.ToLower(strings.TrimSpace(headerName))
 	if hdrLower == "" {
+		return KindNone, false
+	}
+	if opts.classifyInboundPairMatch(recVal, liveVal) == inboundPairStrong {
+		return KindID, true
+	}
+	if opts.IndexIncomplete {
 		return KindNone, false
 	}
 
@@ -761,6 +1228,9 @@ func matchCredentialTokenPairWithRotation(recVal, liveVal string, opts Options, 
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
 	}
+	if opts.classifyInboundPairMatch(recVal, liveVal) == inboundPairStrong {
+		return true
+	}
 	rotated := parentRotated || isCredentialRotationAllowed(opts, recVal, liveVal)
 	if !rotated && (isKnownPair(opts, recVal, liveVal) || hasKnownWrappedSegment(opts, recVal, liveVal)) {
 		return false
@@ -770,6 +1240,9 @@ func matchCredentialTokenPairWithRotation(recVal, liveVal string, opts Options, 
 	uRec := unescapeIfPercentEncoded(recVal)
 	uLive := unescapeIfPercentEncoded(liveVal)
 	if uRec != recVal || uLive != liveVal {
+		if opts.classifyInboundPairMatch(uRec, uLive) == inboundPairStrong {
+			return true
+		}
 		rotated = rotated || isCredentialRotationAllowed(opts, uRec, uLive)
 		if !rotated && (isKnownPair(opts, uRec, uLive) || hasKnownWrappedSegment(opts, uRec, uLive)) {
 			return false
@@ -1473,8 +1946,575 @@ func hasKnownWrappedSegment(opts Options, recVal, liveVal string) bool {
 		origNowLoc = now.Location()
 	}
 	allowCompact := !opts.RecordedAt.IsZero() && !isNonCalendarFieldName(opts.FieldName)
-	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownRec(opts, sub) }) ||
-		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownLive(opts, sub) })
+	var recPairMatch, livePairMatch func(string) bool
+	if opts.IsInboundPair != nil {
+		var pairSearch *inboundPairTextSearch
+		ensureSearch := func() *inboundPairTextSearch {
+			if pairSearch == nil {
+				pairSearch = newInboundPairTextSearch(recVal, liveVal, nil, nil, opts)
+			}
+			return pairSearch
+		}
+		recPairMatch = func(sub string) bool {
+			if isWeakInboundToken(sub) {
+				if kvKey, isStrictKV := compositePrecedingKey(recVal, recLo); kvKey != "" {
+					if isDisallowedWeakInboundPairFieldName(kvKey) {
+						return false
+					}
+					if isStrictKV && !isIDLikeFieldName(kvKey) && opts.IsInboundFieldPair == nil {
+						return false
+					}
+				} else if prevPath := compositePrecedingPathSeg(recVal, recLo); prevPath != "" && isDisallowedWeakInboundPairFieldName(prevPath) {
+					return false
+				} else if isDisallowedWeakInboundPairFieldName(opts.FieldName) {
+					return false
+				}
+			}
+			return ensureSearch().matchRecToken(sub)
+		}
+		livePairMatch = func(sub string) bool {
+			if isWeakInboundToken(sub) {
+				if kvKey, isStrictKV := compositePrecedingKey(liveVal, liveLo); kvKey != "" {
+					if isDisallowedWeakInboundPairFieldName(kvKey) {
+						return false
+					}
+					if isStrictKV && !isIDLikeFieldName(kvKey) && opts.IsInboundFieldPair == nil {
+						return false
+					}
+				} else if prevPath := compositePrecedingPathSeg(liveVal, liveLo); prevPath != "" && isDisallowedWeakInboundPairFieldName(prevPath) {
+					return false
+				} else if isDisallowedWeakInboundPairFieldName(opts.FieldName) {
+					return false
+				}
+			}
+			return ensureSearch().matchLiveToken(sub)
+		}
+	}
+	skipRecLettersOnly := otherSideHas12HexContainerID(liveVal, liveLo, liveHi)
+	skipLiveLettersOnly := otherSideHas12HexContainerID(recVal, recLo, recHi)
+	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, skipRecLettersOnly, func(sub string) bool { return isKnownRec(opts, sub) }, recPairMatch) ||
+		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, skipLiveLettersOnly, func(sub string) bool { return isKnownLive(opts, sub) }, livePairMatch)
+}
+
+func isTokenSubSplitByte(c byte) bool {
+	switch c {
+	case ':', '/', '=', '&', ';', ',', '(', ')', '[', ']', '{', '}', '?', '#', '@', '|':
+		return true
+	}
+	return false
+}
+
+// visitNonNumericDotStems calls fn once per unique mixed alphanumeric
+// dot-delimited stem or segment of length >= 6 containing at least one digit
+// within tok (e.g. trailing dots, multi-dot extensions like ".tar.gz", or
+// leading dot prefixes like "orders.ORD-..."). Pure numeric decimals,
+// fractional Unix epochs, and letters-only plain words (e.g. "order.created"
+// or "internal" in host names) are skipped.
+func visitNonNumericDotStems(tok string, fn func(string)) {
+	trimmed := strings.TrimRight(tok, ".")
+	if trimmed == "" || isPlainNumber(trimmed) || isUnsignedNumber(trimmed) {
+		return
+	}
+	isMixedIDStem := func(s string) bool {
+		if len(s) < 6 || isPlainNumber(s) || isUnsignedNumber(s) {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] >= '0' && s[i] <= '9' {
+				return true
+			}
+		}
+		return false
+	}
+	if trimmed != tok && isMixedIDStem(trimmed) {
+		fn(trimmed)
+	}
+	firstDot := strings.IndexByte(trimmed, '.')
+	if firstDot < 0 {
+		return
+	}
+	const maxDotStems = 32
+	emitted := 0
+	cur := trimmed
+	for emitted < maxDotStems {
+		dot := strings.LastIndexByte(cur, '.')
+		if dot < 6 {
+			break
+		}
+		cur = cur[:dot]
+		if isMixedIDStem(cur) {
+			fn(cur)
+			emitted++
+		}
+	}
+	// Emit remaining dot-separated segments after the first dot (the first
+	// segment was already emitted above when firstDot >= 6).
+	start := firstDot + 1
+	for start < len(trimmed) && emitted < maxDotStems {
+		rel := strings.IndexByte(trimmed[start:], '.')
+		end := len(trimmed)
+		if rel >= 0 {
+			end = start + rel
+		}
+		seg := trimmed[start:end]
+		if isMixedIDStem(seg) {
+			fn(seg)
+			emitted++
+		}
+		if rel < 0 {
+			break
+		}
+		start = end + 1
+	}
+}
+
+// countTokensOnePass counts bounded occurrences of every token and
+// delimiter-split sub-token (plus embedded 36-char UUIDs) in a single linear
+// pass over text, replacing repeated O(len(text)) scans per token.
+func countTokensOnePass(text string) map[string]int {
+	counts := make(map[string]int, 16)
+	i := 0
+	n := len(text)
+	for i < n {
+		for i < n {
+			if step, esc := isJSONEscapeSplit(text, i); esc {
+				i += step
+				continue
+			}
+			if isTokenSplitByte(text[i]) {
+				i++
+				continue
+			}
+			break
+		}
+		start := i
+		for i < n && !isTokenSplitByte(text[i]) && text[i] != '\\' {
+			i++
+		}
+		if i <= start {
+			continue
+		}
+		span := strings.TrimLeft(text[start:i], ":")
+		if span == "" {
+			continue
+		}
+		counts[strings.ToLower(span)]++
+		hasSubDelim := false
+		for j := 0; j < len(span); j++ {
+			if isTokenSubSplitByte(span[j]) {
+				hasSubDelim = true
+				break
+			}
+		}
+		if hasSubDelim {
+			j := 0
+			for j < len(span) {
+				for j < len(span) && isTokenSubSplitByte(span[j]) {
+					j++
+				}
+				sStart := j
+				for j < len(span) && !isTokenSubSplitByte(span[j]) {
+					j++
+				}
+				if j > sStart {
+					sub := span[sStart:j]
+					if sub != span {
+						counts[strings.ToLower(sub)]++
+					}
+					visitNonNumericDotStems(sub, func(stem string) {
+						counts[strings.ToLower(stem)]++
+					})
+					if len(sub) > 36 {
+						scanEmbeddedUUIDs(sub, func(u string) {
+							counts[strings.ToLower(u)]++
+						})
+					}
+				}
+			}
+		} else {
+			visitNonNumericDotStems(span, func(stem string) {
+				counts[strings.ToLower(stem)]++
+			})
+			if len(span) > 36 {
+				scanEmbeddedUUIDs(span, func(u string) {
+					counts[strings.ToLower(u)]++
+				})
+			}
+		}
+	}
+	return counts
+}
+
+// inboundPairTextSearch performs O(R + L) paired-token lookup between recVal
+// and liveVal using one pass per text and one hash map per call.
+type inboundPairTextSearch struct {
+	recVal     string
+	liveVal    string
+	opts       Options
+	recToks    map[string]string
+	liveToks   map[string]string
+	recCounts  map[string]int
+	liveCounts map[string]int
+	liveByHash map[[32]byte][]string
+	recByHash  map[[32]byte][]string
+}
+
+func newInboundPairTextSearch(recVal, liveVal string, recToks, liveToks map[string]string, opts Options) *inboundPairTextSearch {
+	s := &inboundPairTextSearch{
+		recVal:     recVal,
+		liveVal:    liveVal,
+		opts:       opts,
+		recToks:    recToks,
+		liveToks:   liveToks,
+		recCounts:  countTokensOnePass(recVal),
+		liveCounts: countTokensOnePass(liveVal),
+	}
+	if s.recToks == nil {
+		s.recToks = collectWrappedPairTokens(recVal)
+	}
+	if s.liveToks == nil {
+		s.liveToks = collectWrappedPairTokens(liveVal)
+	}
+	return s
+}
+
+func collectWrappedPairTokens(text string) map[string]string {
+	toks := make(map[string]string, 16)
+	add := func(tok string) {
+		if tok == "" {
+			return
+		}
+		k := strings.ToLower(tok)
+		if _, exists := toks[k]; !exists {
+			toks[k] = tok
+		}
+	}
+	extractKnownTokens(text, false, add)
+	for i := 0; i < len(text); {
+		for i < len(text) && isWrapperDelim(text[i]) {
+			i++
+		}
+		start := i
+		for i < len(text) && !isWrapperDelim(text[i]) {
+			i++
+		}
+		if i > start {
+			add(text[start:i])
+		}
+	}
+	return toks
+}
+
+func buildInboundTokenHashIndex(toks map[string]string) map[[32]byte][]string {
+	idx := make(map[[32]byte][]string, len(toks))
+	for k, raw := range toks {
+		h, canon, hasCanon, ok := hashInboundToken(raw)
+		if !ok {
+			continue
+		}
+		idx[h] = append(idx[h], k)
+		if hasCanon {
+			idx[canon] = append(idx[canon], k)
+		}
+	}
+	return idx
+}
+
+func (s *inboundPairTextSearch) ensureLiveHashIndex() {
+	if s.liveByHash == nil {
+		s.liveByHash = buildInboundTokenHashIndex(s.liveToks)
+	}
+}
+
+func (s *inboundPairTextSearch) ensureRecHashIndex() {
+	if s.recByHash == nil {
+		s.recByHash = buildInboundTokenHashIndex(s.recToks)
+	}
+}
+
+func (s *inboundPairTextSearch) countIn(m map[string]int, fullText, tok string) int {
+	k := strings.ToLower(tok)
+	if c, ok := m[k]; ok {
+		return c
+	}
+	if tok == fullText {
+		return 1
+	}
+	return 0
+}
+
+func isWeakInboundFieldAllowed(field, rt, lt string, opts Options) bool {
+	if isDisallowedWeakInboundPairFieldName(field) {
+		return false
+	}
+	return isIDLikeFieldName(field) ||
+		(opts.IsInboundFieldPair != nil && opts.IsInboundFieldPair(field, rt, lt))
+}
+
+// countAllowedWeakOccurrences counts bounded occurrences of tok in text that
+// stand in an allowed weak-inbound-pair context (id-like or learned KV key,
+// composite URL/path segment whose preceding segment is not disallowed, or
+// id-like/learned field name), rejecting disallowed business KV keys such as
+// status=active, quantity=1, page=1, or JSON "quantity":2.
+func countAllowedWeakOccurrences(text, otherText, tok, rt, lt string, opts Options) int {
+	if tok == "" || text == "" {
+		return 0
+	}
+	pathOK := !isDisallowedWeakInboundPairFieldName(opts.FieldName) && isCompositeURLOrPathWeakPair(text, otherText)
+	fieldOK := isWeakInboundFieldAllowed(opts.FieldName, rt, lt, opts)
+	foundAny := false
+	allowed := 0
+	for i := 0; i+len(tok) <= len(text); i++ {
+		if i > 0 && !isInboundCompositeDelim(text[i-1]) {
+			continue
+		}
+		end := i + len(tok)
+		if end < len(text) && !isInboundCompositeDelim(text[end]) {
+			continue
+		}
+		if !strings.EqualFold(text[i:end], tok) {
+			continue
+		}
+		foundAny = true
+		if kvKey, isStrictKV := compositePrecedingKey(text, i); kvKey != "" {
+			if isDisallowedWeakInboundPairFieldName(kvKey) {
+				continue
+			}
+			if isWeakInboundFieldAllowed(kvKey, rt, lt, opts) || (!isStrictKV && fieldOK) {
+				allowed++
+			}
+		} else if i > 0 && text[i-1] == '/' {
+			prevPath := compositePrecedingPathSeg(text, i)
+			if prevPath != "" && isDisallowedWeakInboundPairFieldName(prevPath) {
+				continue
+			}
+			if pathOK || fieldOK {
+				allowed++
+			}
+		} else if fieldOK {
+			allowed++
+		}
+	}
+	if !foundAny && fieldOK {
+		return 1
+	}
+	return allowed
+}
+
+func (s *inboundPairTextSearch) matchRecToken(tok string) bool {
+	if s.opts.IsInboundPair == nil || tok == "" || s.liveVal == "" {
+		return false
+	}
+	need := s.countIn(s.recCounts, s.recVal, tok) - s.countIn(s.liveCounts, s.liveVal, tok)
+	reqRec := need
+	if reqRec < 1 {
+		reqRec = 1
+	}
+	if len(tok) <= MaxJWTLen && len(s.liveVal) <= MaxJWTLen && s.opts.IsInboundPair(tok, s.liveVal) {
+		if isWeakInboundToken(tok) || isWeakInboundToken(s.liveVal) {
+			if countAllowedWeakOccurrences(s.recVal, s.liveVal, tok, tok, s.liveVal, s.opts) < reqRec ||
+				!isWeakInboundFieldAllowed(s.opts.FieldName, tok, s.liveVal, s.opts) {
+				return false
+			}
+		}
+		return need <= 1
+	}
+	have := 0
+	anyPaired := false
+	tokWeak := isWeakInboundToken(tok)
+	if s.opts.LookupInboundLiveHashes != nil {
+		partners := s.opts.LookupInboundLiveHashes(tok)
+		if len(partners) == 0 {
+			return false
+		}
+		s.ensureLiveHashIndex()
+		seenL := make(map[string]struct{}, len(partners))
+		for _, pHash := range partners {
+			for _, lkey := range s.liveByHash[pHash] {
+				if _, dup := seenL[lkey]; dup {
+					continue
+				}
+				seenL[lkey] = struct{}{}
+				lt := s.liveToks[lkey]
+				maxAllowedLive := -1
+				if tokWeak || isWeakInboundToken(lt) {
+					if countAllowedWeakOccurrences(s.recVal, s.liveVal, tok, tok, lt, s.opts) < reqRec {
+						continue
+					}
+					maxAllowedLive = countAllowedWeakOccurrences(s.liveVal, s.recVal, lt, tok, lt, s.opts)
+					if maxAllowedLive < 1 {
+						continue
+					}
+				}
+				anyPaired = true
+				chained := false
+				for _, p2 := range s.opts.LookupInboundLiveHashes(lt) {
+					for _, lkey2 := range s.liveByHash[p2] {
+						if lkey2 != lkey {
+							chained = true
+							break
+						}
+					}
+					if chained {
+						break
+					}
+				}
+				c := s.liveCounts[lkey]
+				if !chained {
+					c -= s.recCounts[lkey]
+				}
+				if maxAllowedLive >= 0 && c > maxAllowedLive {
+					c = maxAllowedLive
+				}
+				if c > 0 {
+					have += c
+				}
+			}
+		}
+	} else {
+		for lkey, lt := range s.liveToks {
+			if !s.opts.IsInboundPair(tok, lt) {
+				continue
+			}
+			maxAllowedLive := -1
+			if tokWeak || isWeakInboundToken(lt) {
+				if countAllowedWeakOccurrences(s.recVal, s.liveVal, tok, tok, lt, s.opts) < reqRec {
+					continue
+				}
+				maxAllowedLive = countAllowedWeakOccurrences(s.liveVal, s.recVal, lt, tok, lt, s.opts)
+				if maxAllowedLive < 1 {
+					continue
+				}
+			}
+			anyPaired = true
+			chained := false
+			for lkey2, lt2 := range s.liveToks {
+				if lkey2 != lkey && s.opts.IsInboundPair(lt, lt2) {
+					chained = true
+					break
+				}
+			}
+			c := s.liveCounts[lkey]
+			if !chained {
+				c -= s.recCounts[lkey]
+			}
+			if maxAllowedLive >= 0 && c > maxAllowedLive {
+				c = maxAllowedLive
+			}
+			if c > 0 {
+				have += c
+			}
+		}
+	}
+	return anyPaired && (need <= 0 || have >= need)
+}
+
+func (s *inboundPairTextSearch) matchLiveToken(tok string) bool {
+	if s.opts.IsInboundPair == nil || tok == "" || s.recVal == "" {
+		return false
+	}
+	need := s.countIn(s.liveCounts, s.liveVal, tok) - s.countIn(s.recCounts, s.recVal, tok)
+	reqLive := need
+	if reqLive < 1 {
+		reqLive = 1
+	}
+	if len(s.recVal) <= MaxJWTLen && len(tok) <= MaxJWTLen && s.opts.IsInboundPair(s.recVal, tok) {
+		if isWeakInboundToken(s.recVal) || isWeakInboundToken(tok) {
+			if countAllowedWeakOccurrences(s.liveVal, s.recVal, tok, s.recVal, tok, s.opts) < reqLive ||
+				!isWeakInboundFieldAllowed(s.opts.FieldName, s.recVal, tok, s.opts) {
+				return false
+			}
+		}
+		return need <= 1
+	}
+	have := 0
+	anyPaired := false
+	tokWeak := isWeakInboundToken(tok)
+	if s.opts.LookupInboundRecHashes != nil {
+		partners := s.opts.LookupInboundRecHashes(tok)
+		if len(partners) == 0 {
+			return false
+		}
+		s.ensureRecHashIndex()
+		seenR := make(map[string]struct{}, len(partners))
+		for _, pHash := range partners {
+			for _, rkey := range s.recByHash[pHash] {
+				if _, dup := seenR[rkey]; dup {
+					continue
+				}
+				seenR[rkey] = struct{}{}
+				rt := s.recToks[rkey]
+				maxAllowedRec := -1
+				if tokWeak || isWeakInboundToken(rt) {
+					if countAllowedWeakOccurrences(s.liveVal, s.recVal, tok, rt, tok, s.opts) < reqLive {
+						continue
+					}
+					maxAllowedRec = countAllowedWeakOccurrences(s.recVal, s.liveVal, rt, rt, tok, s.opts)
+					if maxAllowedRec < 1 {
+						continue
+					}
+				}
+				anyPaired = true
+				chained := false
+				for _, p0 := range s.opts.LookupInboundRecHashes(rt) {
+					for _, rkey0 := range s.recByHash[p0] {
+						if rkey0 != rkey {
+							chained = true
+							break
+						}
+					}
+					if chained {
+						break
+					}
+				}
+				c := s.recCounts[rkey]
+				if !chained {
+					c -= s.liveCounts[rkey]
+				}
+				if maxAllowedRec >= 0 && c > maxAllowedRec {
+					c = maxAllowedRec
+				}
+				if c > 0 {
+					have += c
+				}
+			}
+		}
+	} else {
+		for rkey, rt := range s.recToks {
+			if !s.opts.IsInboundPair(rt, tok) {
+				continue
+			}
+			maxAllowedRec := -1
+			if tokWeak || isWeakInboundToken(rt) {
+				if countAllowedWeakOccurrences(s.liveVal, s.recVal, tok, rt, tok, s.opts) < reqLive {
+					continue
+				}
+				maxAllowedRec = countAllowedWeakOccurrences(s.recVal, s.liveVal, rt, rt, tok, s.opts)
+				if maxAllowedRec < 1 {
+					continue
+				}
+			}
+			anyPaired = true
+			chained := false
+			for rkey0, rt0 := range s.recToks {
+				if rkey0 != rkey && s.opts.IsInboundPair(rt0, rt) {
+					chained = true
+					break
+				}
+			}
+			c := s.recCounts[rkey]
+			if !chained {
+				c -= s.liveCounts[rkey]
+			}
+			if maxAllowedRec >= 0 && c > maxAllowedRec {
+				c = maxAllowedRec
+			}
+			if c > 0 {
+				have += c
+			}
+		}
+	}
+	return anyPaired && (need <= 0 || have >= need)
 }
 
 func containsBoundedDateToken(s, tok string, fold bool) bool {
@@ -1497,7 +2537,77 @@ func containsBoundedDateToken(s, tok string, fold bool) bool {
 	return false
 }
 
-func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, extraLoc *time.Location, allowCompact bool, fieldName string, check func(string) bool) bool {
+// isDockerContainerID12Hex reports whether s is a 12-char mixed-hex Docker
+// container ID (all ASCII hex digits with at least one digit and one letter).
+func isDockerContainerID12Hex(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	hasDigit, hasAlpha := false, false
+	for i := 0; i < 12; i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			hasAlpha = true
+		default:
+			return false
+		}
+	}
+	return hasDigit && hasAlpha
+}
+
+func otherSideHas12HexContainerID(otherVal string, otherLo, otherHi int) bool {
+	if otherLo >= otherHi || otherHi > len(otherVal) {
+		return false
+	}
+	lo := otherLo
+	for lo > 0 && !isKnownTokenBoundaryByte(otherVal[lo-1]) {
+		lo--
+	}
+	hi := otherHi
+	for hi < len(otherVal) && !isKnownTokenBoundaryByte(otherVal[hi]) {
+		hi++
+	}
+	return isDockerContainerID12Hex(otherVal[lo:hi])
+}
+
+func isLettersOrHostSeparators(s string) bool {
+	hasLetter := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasLetter = true
+		case c == '-' || c == '_' || c == '.':
+		default:
+			return false
+		}
+	}
+	return hasLetter
+}
+
+func extractDifferingPodDeployment(val string, diffLo, diffHi int) string {
+	if diffLo >= diffHi || diffHi > len(val) {
+		return ""
+	}
+	lo := diffLo
+	for lo > 0 && !isKnownTokenBoundaryByte(val[lo-1]) {
+		lo--
+	}
+	hi := diffHi
+	for hi < len(val) && !isKnownTokenBoundaryByte(val[hi]) {
+		hi++
+	}
+	if kind, group, _, valid := parseEphemeralContainerHostPort(val[lo:hi], false); valid && kind == ephemeralAddrPodName {
+		name, _, _ := strings.Cut(group, "|")
+		return name
+	}
+	return ""
+}
+
+func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, extraLoc *time.Location, allowCompact bool, fieldName string, skipLettersOnly bool, check func(string) bool, pairMatch func(string) bool) bool {
 	if diffLo >= diffHi {
 		return false
 	}
@@ -1531,6 +2641,7 @@ func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, 
 	maskedOtherDelimReady := false
 	var maskedOther string
 	var maskedOtherCnt int
+	var maskedOtherHours []string
 	maskedOtherReady := false
 	todayCache := todayDatePairCache{
 		recAt:     valClock,
@@ -1538,8 +2649,18 @@ func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, 
 		extraLoc:  extraLoc,
 		fieldName: fieldName,
 	}
+	podDeploy := ""
+	if skipLettersOnly {
+		podDeploy = extractDifferingPodDeployment(val, diffLo, diffHi)
+	}
 	differs := func(sub string) bool {
+		if skipLettersOnly && (isLettersOrHostSeparators(sub) || (podDeploy != "" && strings.Contains(podDeploy, sub))) {
+			return false
+		}
 		if len(sub) > MaxJWTLen || !check(sub) || strings.Contains(otherVal, sub) {
+			return false
+		}
+		if pairMatch != nil && pairMatch(sub) {
 			return false
 		}
 		// Do not refuse on a known piece when the other side carries the same
@@ -1554,17 +2675,27 @@ func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, 
 				return false
 			}
 		}
-		if maskedSub, cnt := maskEmbeddedDates(sub, valClock, true, allowCompact); cnt > 0 {
+		if maskedSub, cnt, subHours := maskEmbeddedDatesWithHours(sub, valClock, true, allowCompact); cnt > 0 {
 			if isPureDateMask(maskedSub) {
-				if todayCache.matchEmbedded(sub, otherVal) {
+				if len(subHours) > 0 {
+					if !maskedOtherReady {
+						maskedOther, maskedOtherCnt, maskedOtherHours = maskEmbeddedDatesWithHours(otherVal, otherClock, true, allowCompact)
+						maskedOtherReady = true
+					}
+					for _, oh := range maskedOtherHours {
+						if isCompactDateHourCurrentConsistent(subHours[0], oh, valClock, otherClock, extraLoc) {
+							return false
+						}
+					}
+				} else if todayCache.matchEmbedded(sub, otherVal) {
 					return false
 				}
 			} else {
 				if !maskedOtherReady {
-					maskedOther, maskedOtherCnt = maskEmbeddedDates(otherVal, otherClock, true, allowCompact)
+					maskedOther, maskedOtherCnt, maskedOtherHours = maskEmbeddedDatesWithHours(otherVal, otherClock, true, allowCompact)
 					maskedOtherReady = true
 				}
-				if maskedOtherCnt > 0 && strings.Contains(maskedOther, maskedSub) {
+				if maskedOtherCnt > 0 && maskedSubstringMatchesWithCurrentHours(maskedOther, maskedSub, subHours, maskedOtherHours, valClock, otherClock, extraLoc) {
 					return false
 				}
 			}
@@ -1612,7 +2743,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	for k, rv := range recKV {
 		lv, exists := liveKV[k]
 		if !exists {
-			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, nil, false, "", func(sub string) bool { return isKnownRec(opts, sub) })) {
+			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, nil, false, "", false, func(sub string) bool { return isKnownRec(opts, sub) }, nil)) {
 				return true
 			}
 			continue
@@ -1626,7 +2757,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	}
 	for k, lv := range liveKV {
 		if _, exists := recKV[k]; !exists {
-			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, nil, false, "", func(sub string) bool { return isKnownLive(opts, sub) })) {
+			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, nil, false, "", false, func(sub string) bool { return isKnownLive(opts, sub) }, nil)) {
 				return true
 			}
 		}
@@ -4724,6 +5855,23 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return VerdictDifferent, KindNone, ""
 	}
+	// (1a) Templatized inbound request pair (whole or composite): strong pairs
+	// (UUIDs, tokens, long IDs >= 6 chars) stay VerdictAppMinted / KindID;
+	// weak pairs (plain number < 6 digits, plain word, or < 6 chars) return
+	// VerdictUnclear / KindNone (no echo, no binding) ONLY in an id-like field
+	// or the field the pair came from, while business fields (quantity, amount,
+	// price, page, limit, ...) stay VerdictDifferent.
+	switch opts.classifyInboundPairMatch(recVal, liveVal) {
+	case inboundPairStrong:
+		return VerdictAppMinted, KindID, ""
+	case inboundPairWeak:
+		if !isDisallowedWeakInboundPairFieldName(opts.FieldName) &&
+			(isIDLikeFieldName(opts.FieldName) ||
+				(opts.IsInboundFieldPair != nil && opts.IsInboundFieldPair(opts.FieldName, recVal, liveVal)) ||
+				isCompositeURLOrPathWeakPair(recVal, liveVal)) {
+			return VerdictUnclear, KindNone, "same change as in the test's own request"
+		}
+	}
 	// (1b) Pure reordering of a comma-separated list of short numbers carries
 	// the exact same multiset of IDs with nothing swapped in from elsewhere, so
 	// keep it VerdictUnclear before both whole-value and piece-by-piece known
@@ -4731,63 +5879,185 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if isCommaSeparatedShortNumbersPermutation(recVal, liveVal) {
 		return VerdictUnclear, KindNone, "reordered comma-separated number list"
 	}
+	// (1b2) Request's own field values: when recVal appeared under the same
+	// field name in the open test's own inbound request (and was not matched
+	// as a templatized inbound pair in Step 1a), it is NEVER treated as
+	// measured, process id, client port, one-time code, numeric nonce, or
+	// clock part — Step (2) known check decides with its two clock exceptions
+	// (isBothTodayPlainDatePair incl. compact dates, and
+	// isBothNearOwnClockTimestampPair).
+	inboundFieldRec := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
+		len(recVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, recVal)
 	// (1c) Ephemeral container/pod addresses (same Deployment/IP -> Unclear;
 	// different Deployment pod prefix -> Different only when the live
 	// Deployment name is known from recorded answers and the index is complete)
 	// and identical templates differing only in embedded dates/datetimes
 	// (delimited or near-clock compact dates, skipping credential scope fields
 	// so X-Amz-Credential stays VerdictAppMinted).
-	epClass, recPodGroup, livePodGroup := classifyEphemeralContainerAddressPair(recVal, liveVal)
-	switch epClass {
-	case ephemeralPairSame:
+	if !inboundFieldRec {
+		epClass, recPodGroup, livePodGroup := classifyEphemeralContainerAddressPair(recVal, liveVal)
+		switch epClass {
+		case ephemeralPairSame:
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "ephemeral container or pod address"
+		case ephemeralPairDifferentPodDeployment:
+			if !opts.IndexIncomplete && isKnownPodDeployment(opts, recPodGroup, livePodGroup) {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+		}
+		if !isCredentialScopeFieldName(opts.FieldName) && isSameTemplateWithDifferentDatesPair(recVal, liveVal, opts) {
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "same template with different embedded dates"
+		}
+		// (1d) Unified calendar-period rule and near-clock YYYYMMDD rule run
+		// BEFORE the known check (excluding non-calendar field names). The 10-digit
+		// YYYYMMDDHH hour rule does NOT apply to a KNOWN value that is not the
+		// current hour of its own clock. Non-known both-today YYYYMMDD and
+		// current-hour YYYYMMDDHH values pass through to Step (3) MatchTimestamp so
+		// they stay VerdictAppMinted like ISO dates today.
+		skipKnownNonCurrentHour := false
+		if len(recVal) == 10 && len(liveVal) == 10 && isAllDigits(recVal) && isAllDigits(liveVal) && isKnownPair(opts, recVal, liveVal) {
+			origNowLoc := time.Local
+			now := opts.Now
+			if now.IsZero() && !opts.RecordedAt.IsZero() {
+				now = time.Now().UTC()
+			} else if !now.IsZero() {
+				origNowLoc = now.Location()
+			}
+			if !isCompactDateHourCurrentConsistent(recVal, liveVal, opts.RecordedAt, now, origNowLoc) {
+				skipKnownNonCurrentHour = true
+			}
+		}
+		if !skipKnownNonCurrentHour && isCalendarPeriodClockPair(recVal, liveVal, opts) {
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			if len(recVal) == 10 && len(liveVal) == 10 && !isKnownPair(opts, recVal, liveVal) {
+				origNowLoc := time.Local
+				now := opts.Now
+				if now.IsZero() {
+					now = time.Now().UTC()
+				} else {
+					origNowLoc = now.Location()
+				}
+				if isCompactDateHourCurrentConsistent(recVal, liveVal, opts.RecordedAt, now, origNowLoc) {
+					goto afterCompactDateCheck
+				}
+			}
+			return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
+		}
+		if isRecentCompactDatePair(recVal, liveVal, opts) {
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			if isKnownPair(opts, recVal, liveVal) || !isBothTodayPlainDatePair(recVal, liveVal, opts) {
+				return VerdictUnclear, KindNone, "compact calendar date within 400 days of clock"
+			}
+		}
+		if !skipKnownNonCurrentHour && isRecentCompactDateHourPair(recVal, liveVal, opts) {
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "compact calendar date-hour within 400 days of clock"
+		}
+	}
+afterCompactDateCheck:
+	// (1e) Liquibase DEPLOYMENT_ID (10 digits equal to own clock in ms mod 10^10)
+	// runs BEFORE the known-value check since every DATABASECHANGELOG row of one
+	// startup shares the same DEPLOYMENT_ID. Measured runtime numbers and OS
+	// process/thread IDs bypass Step (2) known-value refusal so small numbers
+	// matching request headers (e.g. Content-Length: 47, Upgrade-Insecure-Requests: 1)
+	// are not refused while Step (3) MatchTimestamp still preserves AppMinted
+	// for real timestamps.
+	if !inboundFieldRec && isLiquibaseDeploymentIDPair(recVal, liveVal, opts) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
-		return VerdictUnclear, KindNone, "ephemeral container or pod address"
-	case ephemeralPairDifferentPodDeployment:
-		if !opts.IndexIncomplete && isKnownPodDeployment(opts, recPodGroup, livePodGroup) {
-			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
-		}
+		return VerdictUnclear, KindNone, "liquibase deployment id value"
 	}
-	if !isCredentialScopeFieldName(opts.FieldName) && isSameTemplateWithDifferentDatesPair(recVal, liveVal, opts) {
-		if opts.IndexIncomplete {
-			return VerdictUnclear, KindNone, "origin index is incomplete"
-		}
-		return VerdictUnclear, KindNone, "same template with different embedded dates"
-	}
-	// (1d) Unified calendar-period rule and near-clock YYYYMMDD rule run
-	// BEFORE the known check (excluding non-calendar field names). Non-known
-	// both-today YYYYMMDD values pass through to Step (3) MatchTimestamp so
-	// they stay VerdictAppMinted like ISO dates today.
-	if isCalendarPeriodClockPair(recVal, liveVal, opts) {
-		if opts.IndexIncomplete {
-			return VerdictUnclear, KindNone, "origin index is incomplete"
-		}
-		return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
-	}
-	if isRecentCompactDatePair(recVal, liveVal, opts) {
-		if opts.IndexIncomplete {
-			return VerdictUnclear, KindNone, "origin index is incomplete"
-		}
-		if isKnownPair(opts, recVal, liveVal) || !isBothTodayPlainDatePair(recVal, liveVal, opts) {
-			return VerdictUnclear, KindNone, "compact calendar date within 400 days of clock"
-		}
-	}
+	isMeasuredPair := !inboundFieldRec && isMeasuredNumberValue(recVal) && isMeasuredNumberValue(liveVal) &&
+		!isRecentEpoch10Or13Pair(recVal, liveVal, opts) &&
+		isMeasuredNumberFieldName(opts.FieldName, recVal, liveVal)
+	isProcessIDPair := !inboundFieldRec && len(recVal) >= 1 && len(recVal) <= 10 &&
+		len(liveVal) >= 1 && len(liveVal) <= 10 &&
+		(len(recVal) == 1 || recVal[0] != '0') &&
+		(len(liveVal) == 1 || liveVal[0] != '0') &&
+		isAllDigits(recVal) && isAllDigits(liveVal) &&
+		isProcessIDFieldName(opts.FieldName)
+	isClientPortPair := !inboundFieldRec && isValidClientPort(recVal) && isValidClientPort(liveVal) &&
+		isClientPortFieldName(opts.FieldName)
+	bypassProcessIDKnown := isProcessIDPair && len(recVal) < 6
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
-	// rotation (passes through recognized matching below) and both-today
-	// plain dates (recorded and live are each TODAY of their own clock ->
-	// VerdictUnclear).
-	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
+	// rotation (passes through recognized matching below), both-today plain
+	// dates (recorded and live are each TODAY of their own clock ->
+	// VerdictUnclear), near-clock own timestamps, measured runtime numbers,
+	// short (< 6 digits) OS process/thread IDs, and ephemeral client ports.
+	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && isKnownPair(opts, recVal, liveVal) {
+		if !rotated && (inboundFieldRec || (!isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair && isKnownPair(opts, recVal, liveVal))) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"
 				}
 				return VerdictUnclear, KindNone, "both dates match today of their own clock"
 			}
+			if isBothNearOwnClockTimestampPair(recVal, liveVal, opts) {
+				if opts.IndexIncomplete {
+					return VerdictUnclear, KindNone, "origin index is incomplete"
+				}
+				return VerdictUnclear, KindNone, "both timestamps match their own clock"
+			}
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
+	}
+
+	// (2a) Signed 15 to 19 digit numbers stay VerdictDifferent under financial
+	// fields (amount, balance, price, total, value, delta), e.g. wei debits.
+	if (isSigned15To19Digits(recVal) || isSigned15To19Digits(liveVal)) &&
+		isFinancialAmountFieldName(opts.FieldName) {
+		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
+
+	// (2b) Equal leading signs ('-' on both or '+' on both) on numeric values:
+	// strip the equal sign and judge the unsigned pair through the normal judge
+	// (after checking Step 2 known status on the original signed values). Clear
+	// IsInboundPair on the unsigned delegation so an unsigned pair ("1","2")
+	// cannot bypass plain-number refusal for signed ("-1","-2"). Skip for
+	// timezone offset fields so signed offsets ("-330", "-0500") keep their sign.
+	if len(recVal) >= 2 && len(liveVal) >= 2 &&
+		(recVal[0] == '-' || recVal[0] == '+') && recVal[0] == liveVal[0] &&
+		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) &&
+		!isTimezoneFieldName(opts.FieldName) {
+		subOpts := opts
+		subOpts.IsInboundFieldValue = nil
+		recentEpoch := isRecentEpoch10Or13Pair(recVal[1:], liveVal[1:], opts)
+		if !recentEpoch {
+			subOpts.IsInboundPair = nil
+			subOpts.IsInboundFieldPair = nil
+			subOpts.LookupInboundLiveHashes = nil
+			subOpts.LookupInboundRecHashes = nil
+		}
+		if isProcessIDFieldName(opts.FieldName) || isClientPortFieldName(opts.FieldName) || isMeasuredNumberFieldName(opts.FieldName, recVal[1:], liveVal[1:]) {
+			subOpts.FieldName = ""
+		}
+		v, k, msg := matchValueVerdictDepth(recVal[1:], liveVal[1:], subOpts, depth)
+		if v == VerdictAppMinted && recentEpoch && k == KindID {
+			k = KindTimestamp
+		}
+		if v == VerdictAppMinted && !rotated && isAnsweredBeforeRec(opts, recVal) {
+			return VerdictUnclear, KindNone, "recorded value appeared in an earlier or overlapping answer"
+		}
+		if v != VerdictAppMinted {
+			if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
+				(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+		}
+		return v, k, msg
 	}
 
 	// (3) Recognized dynamic class matching when the origin index is complete.
@@ -4815,20 +6085,66 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 
 	// (3b) Repeated clear-count values (checked after recognized UUID/token
 	// matching so a freshly minted ID repeated inside one request stays
-	// VerdictAppMinted).
-	if len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
+	// VerdictAppMinted). Measured runtime numbers, process IDs, and ephemeral
+	// client ports skip clear-count refusal so small values matching another
+	// number in the request still serve.
+	if !isMeasuredPair && !isProcessIDPair && !isClientPortPair && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
 		if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
 			(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
 			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
 	}
 
+	// (3c) Caller IP addresses (bare IPv4/IPv6/IPv4-mapped IPv6 with optional
+	// port, URL / slash-delimited paths, and key=value text), with known-value
+	// checks (including bare host / unmapped IP) IN FRONT and public IPs,
+	// CIDRs, and dotted numeric versions refused. Checked before Step (4) so
+	// IPv6 loopback ("::1") is not split into "1" by embedded token scanning.
+	bothJSONText := depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
+		isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal))
+	if v, ok := MatchCallerAddrVerdict(recVal, liveVal); ok {
+		if !rotated && isKnownCallerAddr(opts, recVal, liveVal) {
+			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+		if v == VerdictDifferent {
+			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "caller address value"
+	}
+	if !bothJSONText {
+		if v, ok := matchURLOrPathCallerAddr(recVal, liveVal, opts, rotated); ok {
+			if v == VerdictDifferent {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "caller address value"
+		}
+		if v, ok := matchKeyValueCallerAddrText(recVal, liveVal, opts, rotated); ok {
+			if v == VerdictDifferent {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "caller address value"
+		}
+	}
+
 	// (4) Embedded KNOWN values inside wrappers, URLs, HTML mails (including
-	// repeated links and > 16 KiB mail HTML up to 256 KiB), JSON text, base64
-	// JSON, and JWT payloads stay VerdictDifferent ONLY when a known token
-	// appears on one side and not the other (comparing like-with-like sets).
+	// repeated links and > 16 KiB mail HTML up to 256 KiB), base64 JSON, and
+	// JWT payloads stay VerdictDifferent ONLY when a known token appears on
+	// one side and not the other (comparing like-with-like sets). When BOTH
+	// sides are valid JSON text within the Step (9) depth/size bounds, skip
+	// whole-string embedded refusal and let Step (9) judge every JSON leaf
+	// field-by-field (including known values and near-clock timestamps).
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && (hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
+		if !rotated && !isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair && !bothJSONText &&
+			(hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
 	}
@@ -4869,12 +6185,99 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 		}
 	}
 
+	// (6b) Numeric one-time / verification / trace codes (allow-listed names,
+	// equal length 4..8 digits), numeric nonce / random / msg_random (1..14
+	// digits, any length), compact yyyyMMddHHmm / date-prefixed counter
+	// (11..14 digits) / exact-clock short time values (HHmmss, day_of_year,
+	// epoch day with a time/date word), and timezone / UTC offset fields
+	// return VerdictUnclear after Step (2) known checks and Step (3b) repeated
+	// clear-count checks, before Step (7) plain-number and Step (8) plain-word
+	// refusals.
+	if isMeasuredPair {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindMeasured, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindMeasured, "measured runtime value"
+	}
+	if isProcessIDPair {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "process id value"
+	}
+	if isClientPortPair {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "client port value"
+	}
+	if len(recVal) == len(liveVal) && len(recVal) >= 4 && len(recVal) <= 8 &&
+		isAllDigits(recVal) && isAllDigits(liveVal) &&
+		isNumericCodeFieldName(opts.FieldName) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "numeric code value"
+	}
+	if len(recVal) >= 1 && len(recVal) <= 14 &&
+		len(liveVal) >= 1 && len(liveVal) <= 14 &&
+		isAllDigits(recVal) && isAllDigits(liveVal) &&
+		isNumericNonceFieldName(opts.FieldName) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "numeric code value"
+	}
+	if isCompactDateHourMinutePair(recVal, liveVal, opts) ||
+		isDatePrefixedCounterPair(recVal, liveVal, opts) ||
+		isExactClockShortTimePair(recVal, liveVal, opts) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
+	}
+	if opts.FieldName != "" &&
+		isValidTimezoneOrOffset(recVal) && isValidTimezoneOrOffset(liveVal) &&
+		isTimezoneFieldName(opts.FieldName) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "timezone or utc offset value"
+	}
+
 	// (7) Plain numbers stay VerdictDifferent, except when one side is an
-	// unsigned ASCII digit string of length >= 7 paired with an equal-length
-	// hex ID containing at least one hex letter (a hex ID that drew only
-	// digits).
-	if (isPlainNumber(recVal) || isPlainNumber(liveVal)) && !isHexIDDigitsOnlyPair(recVal, liveVal) {
+	// unsigned ASCII digit string paired with an equal-length hex ID/code
+	// containing at least one hex letter (>= 7 chars in any field, or >= 4
+	// chars under a code/nonce field name).
+	if (isPlainNumber(recVal) || isPlainNumber(liveVal)) &&
+		!isHexIDDigitsOnlyPair(recVal, liveVal) &&
+		!isHexCodeDigitsOnlyPair(recVal, liveVal, opts.FieldName) {
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
+
+	// (7b) Plain texts differing only in clock-matching English weekday or
+	// month names (e.g. "Daily report for Friday" -> "Daily report for
+	// Saturday") return VerdictUnclear before Step (8) plain-word refusal.
+	if isPlainTextDifferingOnlyInClockWeekdayOrMonth(recVal, liveVal, opts) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
+	}
+
+	// (7c) Sort, filter, and field lists (plain words joined by ':', ',', '|'
+	// or with leading '+'/'-') and comparison operator changes ('price>10' ->
+	// 'price<10', '>=' -> '<='): same words+signs in another order ->
+	// VerdictUnclear; another word, another sign, or changed comparison
+	// operator -> VerdictDifferent.
+	if listV, listOK := classifySortFilterFieldListPair(recVal, liveVal); listOK {
+		if listV == VerdictDifferent {
+			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "reordered sort or field list"
 	}
 
 	// (8) Plain words, dotted events, plain emails, and static non-app-made
@@ -4894,7 +6297,7 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	// A new unknown ID inside nested JSON, Base64 JSON, or JWT sub returns
 	// VerdictUnclear.
 	if depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal)) {
+		if bothJSONText {
 			if jsonTextHasDifferentLeaf(recVal, liveVal, opts, false, false, depth+1) {
 				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 			}
@@ -4919,6 +6322,28 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	return VerdictUnclear, KindNone, "unrecognized changing value"
 }
 
+func isUnsignedNumber(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	digits := 0
+	dots := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' {
+			dots++
+			if dots > 1 {
+				return false
+			}
+		} else {
+			return false
+		}
+	}
+	return digits > 0
+}
+
 func isPlainNumber(s string) bool {
 	if len(s) == 0 || len(s) > 32 {
 		return false
@@ -4932,6 +6357,7 @@ func isPlainNumber(s string) bool {
 	if i >= len(s) {
 		return false
 	}
+	firstDigit := s[i]
 	digits := 0
 	dots := 0
 	for ; i < len(s); i++ {
@@ -4950,17 +6376,1020 @@ func isPlainNumber(s string) bool {
 	if digits == 0 {
 		return false
 	}
-	if !hasSign && dots == 0 && digits >= 15 && digits <= 19 && s[0] != '0' {
+	if dots == 0 && digits >= 15 && digits <= 19 && firstDigit != '0' {
 		return false
 	}
-	return digits <= 14 || hasSign || dots == 1 || s[0] == '0'
+	return digits <= 14 || hasSign || dots == 1 || firstDigit == '0'
+}
+
+func isMeasuredNumberValue(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	if s[0] == '+' || s[0] == '-' {
+		return false
+	}
+	digits := 0
+	dots := 0
+	i := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' {
+			dots++
+			if dots > 1 {
+				return false
+			}
+		} else if c == 'e' || c == 'E' {
+			break
+		} else {
+			return false
+		}
+	}
+	if digits == 0 {
+		return false
+	}
+	if i == len(s) {
+		return true
+	}
+	// Exponent part: e/E [+-] digits
+	i++
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		i++
+	}
+	expDigits := 0
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		expDigits++
+	}
+	return expDigits > 0 && expDigits <= 4
+}
+
+func isFinancialAmountFieldName(fieldName string) bool {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	last := words[len(words)-1]
+	if last == "id" || last == "ids" || last == "uuid" || last == "guid" {
+		return false
+	}
+	for _, w := range words {
+		switch w {
+		case "amount", "balance", "price", "total", "value", "delta":
+			return true
+		}
+	}
+	return false
+}
+
+func isSigned15To19Digits(s string) bool {
+	if len(s) < 16 || len(s) > 20 {
+		return false
+	}
+	if s[0] != '-' && s[0] != '+' {
+		return false
+	}
+	if s[1] == '0' {
+		return false
+	}
+	return isAllDigits(s[1:])
+}
+
+func isAllowedCodeQualifierWord(w string) bool {
+	switch w {
+	case "otp", "verification", "verify", "auth", "authentication", "login", "security",
+		"confirm", "confirmation", "sms", "email", "mfa", "2fa", "totp", "twofactor",
+		"access", "pass", "reset", "recovery", "activation", "invite", "captcha":
+		return true
+	}
+	return false
+}
+
+func isAllowedCodeQualifierTail(words []string) bool {
+	n := len(words)
+	if n == 0 {
+		return false
+	}
+	if isAllowedCodeQualifierWord(words[n-1]) {
+		return true
+	}
+	if n >= 2 && words[n-2] == "one" && words[n-1] == "time" {
+		return true
+	}
+	if n >= 2 && words[n-2] == "two" && words[n-1] == "factor" {
+		return true
+	}
+	if n >= 2 && words[n-1] == "password" && (words[n-2] == "reset" || words[n-2] == "forgot") {
+		return true
+	}
+	return n >= 2 && words[n-2] == "2" && words[n-1] == "fa"
+}
+
+func isAllowedBareCodeDotPrefix(prevWords []string) bool {
+	if len(prevWords) == 0 {
+		return false
+	}
+	last := prevWords[len(prevWords)-1]
+	// Single-letter SQL table aliases (e.g. t.code, u.code) and short letter+digit
+	// table aliases (e.g. t1.code, u0.code).
+	if len(last) >= 1 && len(last) <= 3 && last[0] >= 'a' && last[0] <= 'z' &&
+		(len(last) == 1 || isAllDigits(last[1:])) {
+		return true
+	}
+	switch last {
+	case "body", "data", "payload", "req", "request", "params", "param",
+		"query", "form", "input", "args", "arg", "user", "users",
+		"member", "session", "challenge", "token",
+		"record", "row", "entry", "msg", "message",
+		"json", "xml", "doc", "root", "obj", "object",
+		"fields", "field", "values", "value", "meta", "context", "ctx",
+		"details", "info":
+		return true
+	}
+	return false
+}
+
+func splitCodeFieldSegments(fieldName string) (leafSeg, prevSeg string, dotQualified, ok bool) {
+	s := strings.TrimSpace(stripArraySubscripts(fieldName))
+	if s == "" {
+		return "", "", false, false
+	}
+	if strings.ContainsAny(s, ":/") {
+		rawSegs := strings.FieldsFunc(s, func(r rune) bool { return r == ':' || r == '/' })
+		kept := make([]string, 0, len(rawSegs))
+		for _, seg := range rawSegs {
+			seg = strings.TrimSpace(seg)
+			if seg == "" {
+				continue
+			}
+			kept = append(kept, seg)
+		}
+		for len(kept) > 0 && isDelimitedKeyIDSegment(kept[len(kept)-1]) {
+			kept = kept[:len(kept)-1]
+		}
+		if len(kept) == 0 {
+			return "", "", false, false
+		}
+		leafSeg = kept[len(kept)-1]
+		if len(kept) >= 2 {
+			prevSeg = kept[len(kept)-2]
+		}
+		if dot := strings.LastIndexByte(leafSeg, '.'); dot >= 0 && dot+1 < len(leafSeg) {
+			prevSeg = leafSeg[:dot]
+			leafSeg = leafSeg[dot+1:]
+			dotQualified = true
+		}
+		return leafSeg, prevSeg, dotQualified, true
+	}
+	leafSeg = s
+	if dot := strings.LastIndexByte(s, '.'); dot >= 0 && dot+1 < len(s) {
+		prevSeg = s[:dot]
+		leafSeg = s[dot+1:]
+		dotQualified = true
+	}
+	return leafSeg, prevSeg, dotQualified, true
+}
+
+func stripArraySubscripts(s string) string {
+	if strings.IndexByte(s, '[') < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inBracket := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			inBracket = true
+		case ']':
+			inBracket = false
+		default:
+			if !inBracket {
+				b.WriteByte(s[i])
+			}
+		}
+	}
+	return b.String()
+}
+
+func isDelimitedKeyIDSegment(seg string) bool {
+	if seg == "" {
+		return true
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c == '@' || c == '+' || (c >= '0' && c <= '9') {
+			return true
+		}
+	}
+	return false
+}
+
+// isNumericCodeFieldName reports whether fieldName names an allow-listed
+// one-time / verification / captcha / auth / trace code field. Bare "code" or
+// "code" immediately preceded by an allow-listed auth/OTP qualifier matches,
+// while postal, pin, sort, hsn, merchant, company, result, status, country,
+// currency, product, error, zip, area, promo, coupon, and discount codes stay
+// refused.
+func isNumericCodeFieldName(fieldName string) bool {
+	leafSeg, prevSeg, dotQualified, ok := splitCodeFieldSegments(fieldName)
+	if !ok {
+		return false
+	}
+	leafWords := splitIdentifierWords(leafSeg)
+	if len(leafWords) == 0 {
+		return false
+	}
+	last := leafWords[len(leafWords)-1]
+	switch last {
+	case "otp", "totp", "passcode", "captcha", "vcode", "smscode",
+		"verifycode", "authcode", "verification", "verify", "stan", "trace":
+		return true
+	case "password":
+		return len(leafWords) >= 3 && leafWords[len(leafWords)-3] == "one" && leafWords[len(leafWords)-2] == "time"
+	case "codes":
+		return len(leafWords) >= 2 && leafWords[len(leafWords)-2] == "captcha"
+	case "token":
+		if isStoredEntityTokenField(leafWords) {
+			return false
+		}
+		if len(leafWords) == 1 && prevSeg != "" {
+			prevWords := splitIdentifierWords(prevSeg)
+			if len(prevWords) > 0 && isStoredEntityTokenField(prevWords[len(prevWords)-1:]) {
+				return false
+			}
+		}
+		return true
+	case "code":
+		if len(leafWords) == 1 {
+			if prevSeg == "" {
+				return true
+			}
+			prevWords := splitIdentifierWords(prevSeg)
+			return isAllowedCodeQualifierTail(prevWords) ||
+				(dotQualified && isAllowedBareCodeDotPrefix(prevWords))
+		}
+		return isAllowedCodeQualifierTail(leafWords[:len(leafWords)-1])
+	}
+	return false
+}
+
+// isNumericNonceFieldName reports whether fieldName names a numeric nonce or
+// random field (nonce, random, msg_random, MsgRandom, etc.) accepting 1..14
+// digits of any length.
+func isNumericNonceFieldName(fieldName string) bool {
+	leafSeg, _, _, ok := splitCodeFieldSegments(fieldName)
+	if !ok {
+		return false
+	}
+	leafWords := splitIdentifierWords(leafSeg)
+	if len(leafWords) == 0 {
+		return false
+	}
+	last := leafWords[len(leafWords)-1]
+	if last != "nonce" && last != "random" && strings.ToLower(leafSeg) != "msgrandom" {
+		return false
+	}
+	for _, w := range leafWords[:len(leafWords)-1] {
+		switch w {
+		case "min", "max", "limit", "count", "size", "len", "length":
+			return false
+		}
+	}
+	return true
+}
+
+func isMeasuredDisqualifierWord(w string) bool {
+	switch w {
+	case "max", "min", "limit", "target", "threshold", "budget", "quota",
+		"allowed", "default", "booking", "meeting", "video", "audio",
+		"trial", "loan", "session", "lock", "ban", "course", "subscription":
+		return true
+	}
+	return false
+}
+
+func isMeasuredGenericUnitDisqualifierWord(w string) bool {
+	if isMeasuredDisqualifierWord(w) {
+		return true
+	}
+	switch w {
+	case "timeout", "ttl", "interval", "delay", "backoff", "retry", "retries",
+		"window", "expire", "expiry", "expiration", "sleep", "keepalive",
+		"debounce", "throttle", "poll", "heartbeat", "price", "amount":
+		return true
+	}
+	return false
+}
+
+func isMeasuredExternalQualifierWord(w string) bool {
+	switch w {
+	case "memory", "mem", "heap", "v8", "node", "process", "rss", "runtime":
+		return true
+	}
+	return false
+}
+
+func isMeasuredMemoryQualifierWord(w string) bool {
+	switch w {
+	case "used", "free", "rss", "heap", "resident", "process", "runtime",
+		"node", "jvm", "go", "sys", "system", "alloc", "allocated":
+		return true
+	}
+	return false
+}
+
+func isMeasuredLoadQualifierWord(w string) bool {
+	switch w {
+	case "cpu", "system", "sys", "os", "host", "node", "server", "avg", "average":
+		return true
+	}
+	return false
+}
+
+func isMeasuredTimeBaseWord(w string) bool {
+	switch w {
+	case "duration", "elapsed", "latency", "took", "rtt", "uptime":
+		return true
+	}
+	return false
+}
+
+func hasUnder10IntegerDigits(s string) bool {
+	i := 0
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		i++
+	}
+	digits := 0
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			break
+		}
+		digits++
+	}
+	return digits > 0 && digits < 10
+}
+
+func isMeasuredTimeUnitWord(w string) bool {
+	switch w {
+	case "ms", "millis", "millisecond", "milliseconds",
+		"ns", "nanos", "nanosecond", "nanoseconds",
+		"us", "micros", "microsecond", "microseconds",
+		"s", "sec", "secs", "second", "seconds":
+		return true
+	}
+	return false
+}
+
+func isMeasuredSizeUnitWord(w string) bool {
+	switch w {
+	case "bytes", "kb", "mb":
+		return true
+	}
+	return false
+}
+
+func isMeasuredMemoryBaseWord(w string) bool {
+	switch w {
+	case "rss", "heap", "memory", "mem", "external":
+		return true
+	}
+	return false
+}
+
+func isMeasuredOneWordTimeName(w string) bool {
+	switch w {
+	case "responsetime", "costtime", "executiontime", "processingtime",
+		"processtime", "elapsedtime", "runtime", "querytime":
+		return true
+	}
+	return false
+}
+
+func isMeasuredOneWordMemoryName(w string) bool {
+	switch w {
+	case "heapused", "heaptotal", "heapalloc", "heapinuse", "arraybuffers",
+		"memoryused", "memoryusage", "memused", "memusage", "memoryrss", "memrss":
+		return true
+	}
+	return false
+}
+
+func isMeasuredOneWordLoadName(w string) bool {
+	switch w {
+	case "loadavg", "loadaverage", "cpuload", "systemload", "sysload",
+		"load1", "load5", "load15", "load1m", "load5m", "load15m",
+		"loadavg1", "loadavg5", "loadavg15":
+		return true
+	}
+	return false
+}
+
+func isMeasuredLoadWindowWord(w string) bool {
+	switch w {
+	case "1", "5", "15", "1m", "5m", "15m":
+		return true
+	}
+	return false
+}
+
+func isTakenTimePrefixWord(w string) bool {
+	switch w {
+	case "time", "ms", "ns", "us", "sec", "secs", "second", "seconds",
+		"millis", "millisecond", "milliseconds",
+		"micros", "microsecond", "microseconds",
+		"nanos", "nanosecond", "nanoseconds",
+		"min", "mins", "minute", "minutes", "hour", "hours":
+		return true
+	}
+	return false
+}
+
+// isMeasuredNumberFieldName reports whether fieldName denotes a measured
+// runtime duration, latency, elapsed/execution/response/cost time, *_ms/*_ns/
+// *_us timing metric, memory usage, or system/CPU load metric, rejecting
+// threshold/config/domain qualifiers and requiring a fractional/exponent value
+// for AWS-style camelCase DurationSeconds.
+func isMeasuredNumberFieldName(fieldName, recVal, liveVal string) bool {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	// AWS STS DurationSeconds (camelCase/PascalCase without separator) is
+	// measured ONLY when at least one side has a fractional or exponent form.
+	if strings.EqualFold(leaf, "durationseconds") {
+		return strings.ContainsAny(recVal, ".eE") || strings.ContainsAny(liveVal, ".eE")
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	n := len(words)
+	last := words[n-1]
+	// Two timestamps (10/13/16/19-digit epochs, fractional epochs, compact
+	// dates) go to the clock and known rules first, never to measured numbers,
+	// except 10-digit nanosecond durations (~1s Go time.Duration) under
+	// *_time_ns / *_time_nanos fields (which caller already screened against
+	// recent 10/13-digit epochs).
+	if len(recVal) >= 8 && len(liveVal) >= 8 && looksLikeTimestampPair(recVal, liveVal) {
+		isNano10Duration := len(recVal) == 10 && len(liveVal) == 10 && n >= 3 && words[n-2] == "time" &&
+			(last == "ns" || last == "nanos" || last == "nanosecond" || last == "nanoseconds")
+		if !isNano10Duration {
+			return false
+		}
+	}
+	// Any plain non-timestamp number in a field ending in _time / Time, or
+	// "taken" as the whole name or directly after "time" or a time unit, is
+	// treated as a measured duration (handling Go time.Duration nanoseconds
+	// >= 1 s while leaving epoch timestamp pairs to clock/known rules). Bare
+	// "time" requires a decimal point or exponent under 10 integer digits so
+	// integer "time" stays refused.
+	isAllowedTaken := last == "taken" && (n == 1 || isTakenTimePrefixWord(words[n-2]))
+	if isAllowedTaken || (last == "time" && n >= 2) {
+		return true
+	} else if last == "time" && n == 1 {
+		if hasUnder10IntegerDigits(recVal) && hasUnder10IntegerDigits(liveVal) {
+			return strings.ContainsAny(recVal, ".eE") || strings.ContainsAny(liveVal, ".eE")
+		}
+	}
+	coreStart := -1
+	switch {
+	case isMeasuredTimeBaseWord(last) || last == "rss" ||
+		isMeasuredOneWordTimeName(last) || isMeasuredOneWordMemoryName(last) ||
+		isMeasuredOneWordLoadName(last):
+		coreStart = n - 1
+	case last == "external":
+		if n == 1 {
+			coreStart = 0
+		} else if isMeasuredExternalQualifierWord(words[n-2]) {
+			coreStart = n - 2
+		}
+	case last == "memory":
+		if n == 1 {
+			coreStart = 0
+		} else if isMeasuredMemoryQualifierWord(words[n-2]) {
+			coreStart = n - 2
+		}
+	case last == "load":
+		if n == 1 {
+			coreStart = 0
+		} else if isMeasuredLoadQualifierWord(words[n-2]) {
+			coreStart = n - 2
+		}
+	case n >= 2 && words[n-2] == "load" && (last == "avg" || last == "average" || isMeasuredLoadWindowWord(last)):
+		coreStart = n - 2
+	case n >= 3 && words[n-3] == "load" && (words[n-2] == "avg" || words[n-2] == "average") && isMeasuredLoadWindowWord(last):
+		coreStart = n - 3
+	case n >= 2 && (words[n-2] == "memory" || words[n-2] == "mem") && (last == "used" || last == "usage" || last == "rss"):
+		coreStart = n - 2
+	case n >= 2 && words[n-2] == "heap" && (last == "used" || last == "total" || last == "alloc" || last == "inuse"):
+		coreStart = n - 2
+	case n >= 3 && words[n-3] == "heap" && words[n-2] == "in" && last == "use":
+		coreStart = n - 3
+	case n >= 2 && words[n-2] == "array" && last == "buffers":
+		coreStart = n - 2
+	case n >= 2 && isMeasuredTimeUnitWord(last):
+		if last == "us" {
+			switch words[n-2] {
+			case "duration", "latency", "rtt", "time", "elapsed":
+				coreStart = n - 2
+			default:
+				if isMeasuredOneWordTimeName(words[n-2]) {
+					coreStart = n - 2
+				}
+			}
+		} else if isMeasuredTimeBaseWord(words[n-2]) || isMeasuredOneWordTimeName(words[n-2]) {
+			coreStart = n - 2
+		} else if n >= 3 && words[n-2] == "time" {
+			return true
+		} else if last == "ms" || last == "ns" {
+			if words[n-2] == "quantity" || words[n-2] == "page" || words[n-2] == "offset" {
+				return false
+			}
+			for i := 0; i < n-1; i++ {
+				if isMeasuredGenericUnitDisqualifierWord(words[i]) {
+					return false
+				}
+				if words[i] == "keep" && i+1 < n-1 && words[i+1] == "alive" {
+					return false
+				}
+			}
+			return true
+		}
+	case n >= 2 && isMeasuredSizeUnitWord(last):
+		if isMeasuredMemoryBaseWord(words[n-2]) || isMeasuredOneWordMemoryName(words[n-2]) {
+			if words[n-2] == "external" && n >= 3 && !isMeasuredExternalQualifierWord(words[n-3]) {
+				return false
+			}
+			coreStart = n - 2
+		} else if n >= 3 && (((words[n-3] == "memory" || words[n-3] == "mem") && (words[n-2] == "used" || words[n-2] == "usage" || words[n-2] == "rss")) ||
+			(words[n-3] == "heap" && (words[n-2] == "used" || words[n-2] == "total" || words[n-2] == "alloc" || words[n-2] == "inuse")) ||
+			(words[n-3] == "array" && words[n-2] == "buffers")) {
+			coreStart = n - 3
+		}
+	}
+	if coreStart < 0 {
+		// One-word glued form with a unit suffix (e.g. responsetimems, costtimems).
+		low := strings.ToLower(leaf)
+		for _, suf := range []string{"milliseconds", "microseconds", "nanoseconds", "seconds", "millis", "micros", "nanos", "secs", "sec", "ms", "us", "ns"} {
+			if strings.HasSuffix(low, suf) {
+				stem := low[:len(low)-len(suf)]
+				if isMeasuredOneWordTimeName(stem) {
+					return true
+				}
+			}
+		}
+		for _, suf := range []string{"bytes", "kb", "mb"} {
+			if strings.HasSuffix(low, suf) {
+				stem := low[:len(low)-len(suf)]
+				if isMeasuredOneWordMemoryName(stem) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for i := 0; i < coreStart; i++ {
+		if isMeasuredDisqualifierWord(words[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func exactLeafFieldName(fieldName string) string {
+	s := strings.TrimSpace(fieldName)
+	if s == "" {
+		return ""
+	}
+	if strings.HasSuffix(s, "]") {
+		if open := strings.LastIndexByte(s, '['); open >= 0 {
+			inner := strings.TrimSpace(s[open+1 : len(s)-1])
+			if inner == "" || isAllDigits(inner) {
+				s = strings.TrimSpace(s[:open])
+				if idx := strings.LastIndexAny(s, "./:"); idx >= 0 {
+					s = s[idx+1:]
+				}
+			} else {
+				s = inner
+			}
+		}
+	} else if idx := strings.LastIndexAny(s, "./:"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') ||
+		(s[0] == '\'' && s[len(s)-1] == '\'') ||
+		(s[0] == '`' && s[len(s)-1] == '`')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+// isProcessIDFieldName reports whether the leaf field or key name of fieldName
+// is an exact OS process or thread identifier name ("pid", "processid",
+// "process_id", "process-id", "threadid", "thread_id", "thread-id",
+// "ppid", "parentpid", "parent_pid", or "parent-pid", case-insensitive),
+// stripping dot/slash/colon/bracket prefixes and surrounding quotes.
+func isProcessIDFieldName(fieldName string) bool {
+	s := exactLeafFieldName(fieldName)
+	if len(s) < 3 || len(s) > 10 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "pid", "processid", "process_id", "process-id",
+		"threadid", "thread_id", "thread-id",
+		"ppid", "parentpid", "parent_pid", "parent-pid":
+		return true
+	}
+	return false
+}
+
+// isClientPortFieldName reports whether the leaf field or key name of
+// fieldName is an exact ephemeral client/peer/source/local port name
+// (remote_port, remotePort, client_port, clientPort, peer_port, peerPort,
+// src_port, srcPort, source_port, sourcePort, local_port, localPort, and
+// hyphen variants, case-insensitive). Bare "port", "server_port",
+// "listen_port", and "db_port" stay false.
+func isClientPortFieldName(fieldName string) bool {
+	s := exactLeafFieldName(fieldName)
+	if len(s) < 7 || len(s) > 12 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "remote_port", "remoteport", "remote-port",
+		"client_port", "clientport", "client-port",
+		"peer_port", "peerport", "peer-port",
+		"src_port", "srcport", "src-port",
+		"source_port", "sourceport", "source-port",
+		"local_port", "localport", "local-port":
+		return true
+	}
+	return false
+}
+
+// isValidClientPort reports whether s is a plain unpadded integer in the
+// non-well-known TCP/UDP port range 1024..65535.
+func isValidClientPort(s string) bool {
+	if len(s) < 4 || len(s) > 5 || s[0] == '0' || !isAllDigits(s) {
+		return false
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= 1024 && n <= 65535
+}
+
+// isTimezoneFieldName reports whether fieldName denotes a timezone or UTC
+// offset field (tz, timezone, time_zone, utc_offset, timezone_offset,
+// time_zone_offset, tz_offset, gmt_offset). A bare "offset" stays false.
+func isTimezoneFieldName(fieldName string) bool {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	switch strings.ToLower(leaf) {
+	case "utcoffset", "timezoneoffset", "tzoffset", "gmtoffset":
+		return true
+	}
+	words := splitIdentifierWords(leaf)
+	n := len(words)
+	if n == 0 {
+		return false
+	}
+	last := words[n-1]
+	if last == "tz" || last == "timezone" {
+		return true
+	}
+	if n >= 2 && words[n-2] == "time" && last == "zone" {
+		return true
+	}
+	if last == "offset" {
+		if n >= 2 && (words[n-2] == "utc" || words[n-2] == "gmt" || words[n-2] == "tz" || words[n-2] == "timezone") {
+			return true
+		}
+		if n >= 3 && words[n-3] == "time" && words[n-2] == "zone" {
+			return true
+		}
+	}
+	return false
+}
+
+var validTimezoneAbbrevs = map[string]bool{
+	"UTC": true, "GMT": true, "EST": true, "EDT": true, "CST": true, "CDT": true,
+	"MST": true, "MDT": true, "PST": true, "PDT": true, "AKST": true, "AKDT": true,
+	"HST": true, "AST": true, "ADT": true, "NST": true, "NDT": true, "IST": true,
+	"CET": true, "CEST": true, "EET": true, "EEST": true, "WET": true, "WEST": true,
+	"BST": true, "JST": true, "KST": true, "AEST": true, "AEDT": true, "ACST": true,
+	"ACDT": true, "AWST": true, "SGT": true, "HKT": true, "PHT": true, "MSK": true,
+	"BRT": true, "ART": true, "NZST": true, "NZDT": true, "WAT": true, "CAT": true,
+	"EAT": true, "SAST": true, "PKT": true, "WIB": true, "WITA": true, "WIT": true,
+	"ICT": true, "TRT": true, "GST": true, "KSA": true, "IRST": true, "AFT": true,
+	"NPT": true, "BDT": true, "MMT": true, "COT": true, "PET": true, "CLT": true,
+	"CLST": true, "VET": true, "BOT": true, "PYT": true, "UYT": true,
+}
+
+func isValidUTCOffsetClockStr(s string) bool {
+	if len(s) < 2 || (s[0] != '+' && s[0] != '-') {
+		return false
+	}
+	rest := s[1:]
+	switch len(rest) {
+	case 1:
+		return isASCIIDigitByte(rest[0])
+	case 2:
+		if !isAllDigits(rest) {
+			return false
+		}
+		hh := int(rest[0]-'0')*10 + int(rest[1]-'0')
+		return hh <= 14
+	case 4:
+		if !isAllDigits(rest) {
+			return false
+		}
+		hh := int(rest[0]-'0')*10 + int(rest[1]-'0')
+		mm := int(rest[2]-'0')*10 + int(rest[3]-'0')
+		return hh <= 14 && mm <= 59 && (hh < 14 || mm == 0)
+	case 5:
+		if rest[2] != ':' || !isAllDigits(rest[:2]) || !isAllDigits(rest[3:]) {
+			return false
+		}
+		hh := int(rest[0]-'0')*10 + int(rest[1]-'0')
+		mm := int(rest[3]-'0')*10 + int(rest[4]-'0')
+		return hh <= 14 && mm <= 59 && (hh < 14 || mm == 0)
+	}
+	return false
+}
+
+func isValidIANAZoneName(s string) bool {
+	slash := strings.IndexByte(s, '/')
+	if slash <= 0 || slash+1 >= len(s) {
+		return false
+	}
+	area := s[:slash]
+	loc := s[slash+1:]
+	switch area {
+	case "Africa", "America", "Antarctica", "Arctic", "Asia", "Atlantic",
+		"Australia", "Europe", "Indian", "Pacific", "Etc", "US", "Canada":
+	default:
+		return false
+	}
+	if len(loc) == 0 || loc[0] < 'A' || loc[0] > 'Z' {
+		return false
+	}
+	if strings.HasSuffix(loc, "/") || strings.Contains(loc, "//") {
+		return false
+	}
+	for i := 0; i < len(loc); i++ {
+		c := loc[i]
+		if !isASCIIAlnumByte(c) && c != '_' && c != '-' && c != '+' && c != '/' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidTimezoneOrOffset(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	if s == "Z" || s == "z" || validTimezoneAbbrevs[s] {
+		return true
+	}
+	if isValidUTCOffsetClockStr(s) {
+		return true
+	}
+	if len(s) >= 4 && (strings.HasPrefix(s, "UTC") || strings.HasPrefix(s, "GMT") ||
+		strings.HasPrefix(s, "utc") || strings.HasPrefix(s, "gmt")) {
+		if isValidUTCOffsetClockStr(s[3:]) {
+			return true
+		}
+	}
+	if isValidIANAZoneName(s) {
+		return true
+	}
+	// Numeric minute offsets (-840..840, e.g. JS Date.getTimezoneOffset() -330, 0, 300, 240)
+	// or 15-minute-aligned second offsets (-50400..50400).
+	body := s
+	if body[0] == '+' || body[0] == '-' {
+		body = body[1:]
+	}
+	if len(body) >= 1 && len(body) <= 5 && isAllDigits(body) {
+		if n, err := strconv.Atoi(s); err == nil {
+			if n >= -840 && n <= 840 {
+				return true
+			}
+			if n >= -50400 && n <= 50400 && n%900 == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func dateArrayInt(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case int32:
+		return int64(x), true
+	case int16:
+		return int64(x), true
+	case int8:
+		return int64(x), true
+	case uint:
+		if uint64(x) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(x), true
+	case uint64:
+		if x > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(x), true
+	case uint32:
+		return int64(x), true
+	case uint16:
+		return int64(x), true
+	case uint8:
+		return int64(x), true
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x || x < -1e15 || x > 1e15 {
+			return 0, false
+		}
+		return int64(x), true
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < -1e15 || f > 1e15 {
+			return 0, false
+		}
+		return int64(f), true
+	case json.Number:
+		n, err := strconv.ParseInt(x.String(), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func parseDateArrayParts(arr []any) (y, mo, d, h, mi, sec, nsec, n int, ok bool) {
+	n = len(arr)
+	if n < 3 || n > 7 {
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
+	}
+	var vals [7]int64
+	for i := 0; i < n; i++ {
+		v, valid := dateArrayInt(arr[i])
+		if !valid {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
+		}
+		vals[i] = v
+	}
+	if vals[0] < 1970 || vals[0] > 2100 || vals[1] < 1 || vals[1] > 12 {
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
+	}
+	y, mo = int(vals[0]), int(vals[1])
+	if vals[2] < 1 || vals[2] > int64(daysInCalendarMonth(y, mo)) {
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
+	}
+	d = int(vals[2])
+	if n >= 4 {
+		if vals[3] < 0 || vals[3] > 23 {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
+		}
+		h = int(vals[3])
+	}
+	if n >= 5 {
+		if vals[4] < 0 || vals[4] > 59 {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
+		}
+		mi = int(vals[4])
+	}
+	if n >= 6 {
+		if vals[5] < 0 || vals[5] > 59 {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
+		}
+		sec = int(vals[5])
+	}
+	if n >= 7 {
+		if vals[6] < 0 || vals[6] > 999999999 {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
+		}
+		nsec = int(vals[6])
+	}
+	return y, mo, d, h, mi, sec, nsec, n, true
+}
+
+func formatDatePartsISO(y, mo, d, h, mi, sec, nsec int, withTime bool) string {
+	var buf [29]byte
+	buf[0] = byte('0' + (y/1000)%10)
+	buf[1] = byte('0' + (y/100)%10)
+	buf[2] = byte('0' + (y/10)%10)
+	buf[3] = byte('0' + y%10)
+	buf[4] = '-'
+	buf[5] = byte('0' + mo/10)
+	buf[6] = byte('0' + mo%10)
+	buf[7] = '-'
+	buf[8] = byte('0' + d/10)
+	buf[9] = byte('0' + d%10)
+	if !withTime {
+		return string(buf[:10])
+	}
+	buf[10] = 'T'
+	buf[11] = byte('0' + h/10)
+	buf[12] = byte('0' + h%10)
+	buf[13] = ':'
+	buf[14] = byte('0' + mi/10)
+	buf[15] = byte('0' + mi%10)
+	buf[16] = ':'
+	buf[17] = byte('0' + sec/10)
+	buf[18] = byte('0' + sec%10)
+	buf[19] = '.'
+	v := nsec
+	for i := 28; i >= 20; i-- {
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[:])
+}
+
+// FormatDateArray formats a Jackson-style integer date/datetime array
+// ([Y, M, D] or [Y, M, D, h, m, s, ns], 3 to 7 valid Gregorian calendar
+// integers with year in 1970..2100 and missing trailing parts defaulted to 0)
+// as an ISO-8601 date ("2006-01-02") or naive ISO-8601 datetime
+// ("2006-01-02T15:04:05.000000000").
+func FormatDateArray(arr []any) (string, bool) {
+	y, mo, d, h, mi, sec, nsec, n, ok := parseDateArrayParts(arr)
+	if !ok {
+		return "", false
+	}
+	return formatDatePartsISO(y, mo, d, h, mi, sec, nsec, n >= 4), true
+}
+
+// MatchDateArrayVerdict compares two Jackson-style integer date/datetime arrays
+// (3 to 7 integers each, year in 1970..2100). When both sides are valid date
+// arrays, both are normalized to the same ISO format ("2006-01-02" when both
+// have length 3, or "2006-01-02T15:04:05.000000000" when either side has
+// length >= 4) and judged once via MatchFieldValueVerdict. Returns
+// matched=false when either side is not a valid date array.
+func MatchDateArrayVerdict(rec, live []any, opts Options) (Verdict, Kind, string, bool) {
+	ry, rmo, rd, rh, rmi, rsec, rnsec, rn, ok1 := parseDateArrayParts(rec)
+	if !ok1 {
+		return VerdictDifferent, KindNone, "", false
+	}
+	ly, lmo, ld, lh, lmi, lsec, lnsec, ln, ok2 := parseDateArrayParts(live)
+	if !ok2 {
+		return VerdictDifferent, KindNone, "", false
+	}
+	withTime := rn >= 4 || ln >= 4
+	recISO := formatDatePartsISO(ry, rmo, rd, rh, rmi, rsec, rnsec, withTime)
+	liveISO := formatDatePartsISO(ly, lmo, ld, lh, lmi, lsec, lnsec, withTime)
+	if recISO == liveISO {
+		return VerdictAppMinted, KindTimestamp, "", true
+	}
+	v, k, msg := MatchFieldValueVerdict(opts.FieldName, recISO, liveISO, opts)
+	return v, k, msg, true
 }
 
 // isHexIDDigitsOnlyPair reports whether one side is an unsigned ASCII digit
 // string of length >= 7 and the other side has the exact same length and is
 // valid ASCII hex containing at least one hex letter (a-f or A-F).
 func isHexIDDigitsOnlyPair(a, b string) bool {
-	if len(a) < 7 || len(a) != len(b) {
+	return isHexDigitsOnlyPairMinLen(a, b, 7)
+}
+
+// isHexCodeDigitsOnlyPair allows equal-length hex-vs-all-digits pairs from 4
+// characters under a numeric code or nonce field name (e.g. verificationCode
+// "3f9a2c" vs "482910").
+func isHexCodeDigitsOnlyPair(a, b, fieldName string) bool {
+	if !isHexDigitsOnlyPairMinLen(a, b, 4) {
+		return false
+	}
+	return isNumericCodeFieldName(fieldName) || isNumericNonceFieldName(fieldName)
+}
+
+func isHexDigitsOnlyPairMinLen(a, b string, minLen int) bool {
+	if len(a) < minLen || len(a) != len(b) {
 		return false
 	}
 	isHexWithLetter := func(s string) bool {
@@ -5226,7 +7655,7 @@ func isStrictPlainWordEmailPair(recVal, liveVal string) bool {
 func splitKeyPieces(s string) []string {
 	return strings.FieldsFunc(s, func(r rune) bool {
 		switch r {
-		case ':', '/', ';', ',', '|', ' ', '\t', '\r', '\n':
+		case ':', '/', ';', ',', '|', ' ', '\t', '\r', '\n', '?', '&':
 			return true
 		}
 		return false
@@ -5441,6 +7870,442 @@ func isPrivateContainerAddr(addr netip.Addr) bool {
 		return b[0] == 0xfd
 	}
 	return false
+}
+
+func parseIPWithOptionalPort(s string) (addr netip.Addr, host string, hasPort bool, ok bool) {
+	if s == "" || len(s) > 64 || (strings.IndexByte(s, '.') < 0 && strings.IndexByte(s, ':') < 0) {
+		return netip.Addr{}, "", false, false
+	}
+	h, hp, valid := splitOptionalHostPort(s)
+	if !valid {
+		return netip.Addr{}, "", false, false
+	}
+	a, err := netip.ParseAddr(h)
+	if err != nil {
+		return netip.Addr{}, "", false, false
+	}
+	if s[0] == '[' && !a.Is6() {
+		return netip.Addr{}, "", false, false
+	}
+	return a, h, hp, true
+}
+
+func isLocalOrPrivateCallerAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+		return true
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		return b[0] == 100 && b[1] >= 64 && b[1] <= 127
+	}
+	return false
+}
+
+// MatchCallerAddrVerdict judges a pair of IP addresses (IPv4, IPv6, or
+// IPv4-mapped IPv6, each with or without a TCP port). When both sides are valid
+// IP addresses:
+//   - if the live address is loopback, private (RFC 1918), CGNAT (RFC 6598),
+//     ULA (fc00::/7), or link-local (169.254.0.0/16, fe80::/10), it returns
+//     (VerdictUnclear, true) regardless of the recorded address;
+//   - otherwise (live address is public/global), when rec != live it returns
+//     (VerdictDifferent, true).
+//
+// Non-IP values (including version numbers such as "10.2.1" and CIDRs such as
+// "10.244.1.0/24") return (VerdictDifferent, false).
+func MatchCallerAddrVerdict(rec, live string) (Verdict, bool) {
+	if _, _, _, ok := parseIPWithOptionalPort(rec); !ok {
+		return VerdictDifferent, false
+	}
+	liveAddr, _, _, ok := parseIPWithOptionalPort(live)
+	if !ok {
+		return VerdictDifferent, false
+	}
+	if isLocalOrPrivateCallerAddr(liveAddr) {
+		return VerdictUnclear, true
+	}
+	if rec == live {
+		return VerdictUnclear, false
+	}
+	return VerdictDifferent, true
+}
+
+func isKnownCallerAddr(opts Options, rec, live string) bool {
+	if isKnownPair(opts, rec, live) {
+		return true
+	}
+	if rAddr, rHost, _, ok := parseIPWithOptionalPort(rec); ok {
+		if rHost != rec && isKnownRec(opts, rHost) {
+			return true
+		}
+		if u := rAddr.Unmap().String(); u != rec && u != rHost && isKnownRec(opts, u) {
+			return true
+		}
+	}
+	if lAddr, lHost, _, ok := parseIPWithOptionalPort(live); ok {
+		if lHost != live && isKnownLive(opts, lHost) {
+			return true
+		}
+		if u := lAddr.Unmap().String(); u != live && u != lHost && isKnownLive(opts, u) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCIDRToken(s string) bool {
+	if len(s) < 4 || len(s) > 64 || strings.IndexByte(s, '/') < 0 {
+		return false
+	}
+	_, err := netip.ParsePrefix(s)
+	return err == nil
+}
+
+// isDottedNumericVersion reports whether s is a 3-part dotted numeric version
+// (e.g. "10.2.1", "1.0.0"), guarding against calendar dates such as
+// "24.12.2026", "2026.12.24", "12.24.2026", and "2.1.2026".
+func isDottedNumericVersion(s string) bool {
+	if len(s) < 5 || len(s) > 24 {
+		return false
+	}
+	d1 := strings.IndexByte(s, '.')
+	if d1 <= 0 || d1 > 4 {
+		return false
+	}
+	rest := s[d1+1:]
+	d2Rel := strings.IndexByte(rest, '.')
+	if d2Rel <= 0 || d2Rel > 4 {
+		return false
+	}
+	p0 := s[:d1]
+	p1 := rest[:d2Rel]
+	p2 := rest[d2Rel+1:]
+	if len(p2) == 0 || len(p2) > 4 || strings.IndexByte(p2, '.') >= 0 {
+		return false
+	}
+	if !isAllDigits(p0) || !isAllDigits(p1) || !isAllDigits(p2) {
+		return false
+	}
+	if plainDateKind(s) != plainDateNone || isAdditionalNumericDate(s) {
+		return false
+	}
+	if len(p0) == 4 && (p0[0] == '1' || p0[0] == '2') {
+		y, _ := strconv.Atoi(p0)
+		a, _ := strconv.Atoi(p1)
+		b, _ := strconv.Atoi(p2)
+		if y >= 1900 && y <= 2150 && ((a >= 1 && a <= 12 && b >= 1 && b <= 31) || (b >= 1 && b <= 12 && a >= 1 && a <= 31)) {
+			return false
+		}
+	}
+	if len(p2) == 4 && (p2[0] == '1' || p2[0] == '2') {
+		y, _ := strconv.Atoi(p2)
+		a, _ := strconv.Atoi(p0)
+		b, _ := strconv.Atoi(p1)
+		if y >= 1900 && y <= 2150 && ((a >= 1 && a <= 31 && b >= 1 && b <= 12) || (a >= 1 && a <= 12 && b >= 1 && b <= 31)) {
+			return false
+		}
+	}
+	return true
+}
+
+func isKVCallerSep(c byte) bool {
+	switch c {
+	case ' ', '\t', '\r', '\n', ';', ',', '&', '?', '|':
+		return true
+	}
+	return false
+}
+
+func splitKVCallerTokensAndSeps(s string) (tokens, seps []string) {
+	i := 0
+	n := len(s)
+	start := i
+	for i < n && isKVCallerSep(s[i]) {
+		i++
+	}
+	seps = append(seps, s[start:i])
+	for i < n {
+		tStart := i
+		for i < n && !isKVCallerSep(s[i]) {
+			i++
+		}
+		tokens = append(tokens, s[tStart:i])
+		sStart := i
+		for i < n && isKVCallerSep(s[i]) {
+			i++
+		}
+		seps = append(seps, s[sStart:i])
+	}
+	return tokens, seps
+}
+
+func stripMatchingOuterQuotes(a, b string) (string, string, bool) {
+	if len(a) >= 2 && (a[0] == '"' || a[0] == '\'') && a[len(a)-1] == a[0] {
+		if len(b) >= 2 && b[0] == a[0] && b[len(b)-1] == a[0] {
+			return a[1 : len(a)-1], b[1 : len(b)-1], true
+		}
+		return a, b, false
+	}
+	if len(b) >= 2 && (b[0] == '"' || b[0] == '\'') && b[len(b)-1] == b[0] {
+		return a, b, false
+	}
+	return a, b, true
+}
+
+// judgeEmbeddedCallerToken judges a differing embedded token pair (rv, lv)
+// inside key=value text, URL host/path/query, or slash-delimited paths.
+// Returns (VerdictDifferent, true) for known caller IPs, public caller IPs,
+// CIDRs, or dotted numeric versions; (VerdictUnclear, true) for allowed
+// non-known loopback/private/CGNAT/ULA/link-local caller IPs; and
+// (VerdictDifferent, false) when the diff is not a caller-IP/CIDR/version.
+func judgeEmbeddedCallerToken(fieldKey, rv, lv string, opts Options, rotated bool) (Verdict, bool) {
+	if v, ok := MatchCallerAddrVerdict(rv, lv); ok {
+		strongPair := opts.classifyInboundPairMatch(rv, lv) == inboundPairStrong
+		if !rotated && !strongPair {
+			if isKnownCallerAddr(opts, rv, lv) {
+				return VerdictDifferent, true
+			}
+			if fieldKey != "" && opts.IsInboundFieldValue != nil && opts.IsInboundFieldValue(fieldKey, rv) {
+				return VerdictDifferent, true
+			}
+		}
+		if v == VerdictDifferent {
+			return VerdictDifferent, true
+		}
+		return VerdictUnclear, true
+	}
+	if (isCIDRToken(rv) && isCIDRToken(lv)) || (isDottedNumericVersion(rv) && isDottedNumericVersion(lv)) {
+		return VerdictDifferent, true
+	}
+	return VerdictDifferent, false
+}
+
+func matchKeyValueCallerAddrText(recVal, liveVal string, opts Options, rotated bool) (Verdict, bool) {
+	if len(recVal) > maxVerdictScanLen || len(liveVal) > maxVerdictScanLen {
+		return VerdictDifferent, false
+	}
+	if strings.IndexByte(recVal, '=') < 0 || strings.IndexByte(liveVal, '=') < 0 {
+		return VerdictDifferent, false
+	}
+	rToks, rSeps := splitKVCallerTokensAndSeps(recVal)
+	lToks, lSeps := splitKVCallerTokensAndSeps(liveVal)
+	if len(rToks) == 0 || len(rToks) != len(lToks) || len(rSeps) != len(lSeps) {
+		return VerdictDifferent, false
+	}
+	sepsMatch := true
+	for i := range rSeps {
+		if rSeps[i] != lSeps[i] {
+			sepsMatch = false
+			break
+		}
+	}
+	callerIPDiffs := 0
+	allCallerIP := sepsMatch
+	for i := range rToks {
+		rt, lt := rToks[i], lToks[i]
+		if rt == lt {
+			continue
+		}
+		rk, rv, ok1 := strings.Cut(rt, "=")
+		lk, lv, ok2 := strings.Cut(lt, "=")
+		if !ok1 || !ok2 || rk == "" || rk != lk || rv == "" || lv == "" {
+			allCallerIP = false
+			continue
+		}
+		rv, lv, qOK := stripMatchingOuterQuotes(rv, lv)
+		if !qOK || rv == "" || lv == "" {
+			allCallerIP = false
+			continue
+		}
+		v, decided := judgeEmbeddedCallerToken(rk, rv, lv, opts, rotated)
+		if !decided {
+			allCallerIP = false
+			continue
+		}
+		if v == VerdictDifferent {
+			return VerdictDifferent, true
+		}
+		callerIPDiffs++
+	}
+	if callerIPDiffs > 0 && allCallerIP {
+		return VerdictUnclear, true
+	}
+	return VerdictDifferent, false
+}
+
+func unescapeURLSegment(s string, query bool) string {
+	if strings.IndexByte(s, '%') < 0 && (!query || strings.IndexByte(s, '+') < 0) {
+		return s
+	}
+	if query {
+		if u, err := url.QueryUnescape(s); err == nil {
+			return u
+		}
+		return s
+	}
+	if u, err := url.PathUnescape(s); err == nil {
+		return u
+	}
+	return s
+}
+
+func judgePathSegmentsCallerAddr(rPath, lPath string, opts Options, rotated bool) (callerIPDiffs int, allCallerIP bool, refused bool) {
+	if rPath == lPath {
+		return 0, true, false
+	}
+	rSegs := strings.Split(rPath, "/")
+	lSegs := strings.Split(lPath, "/")
+	if len(rSegs) != len(lSegs) {
+		return 0, false, false
+	}
+	allCallerIP = true
+	for i := 0; i < len(rSegs); i++ {
+		rs, ls := rSegs[i], lSegs[i]
+		if rs == ls {
+			continue
+		}
+		// Check adjacent CIDR segments like /net/10.244.1.0/24 vs /net/10.244.2.0/24
+		// before treating the IP segment as a standalone caller IP.
+		if i+1 < len(rSegs) && isCIDRToken(rs+"/"+rSegs[i+1]) && isCIDRToken(ls+"/"+lSegs[i+1]) {
+			return 0, false, true
+		}
+		urs := unescapeURLSegment(rs, false)
+		uls := unescapeURLSegment(ls, false)
+		v, decided := judgeEmbeddedCallerToken("", urs, uls, opts, rotated)
+		if !decided {
+			allCallerIP = false
+			continue
+		}
+		if v == VerdictDifferent {
+			return 0, false, true
+		}
+		if (urs != rs || uls != ls) && !rotated && opts.classifyInboundPairMatch(rs, ls) != inboundPairStrong && isKnownPair(opts, rs, ls) {
+			return 0, false, true
+		}
+		callerIPDiffs++
+	}
+	return callerIPDiffs, allCallerIP, false
+}
+
+func judgeQueryParamsCallerAddr(rQuery, lQuery string, opts Options, rotated bool) (callerIPDiffs int, allCallerIP bool, refused bool) {
+	if rQuery == lQuery {
+		return 0, true, false
+	}
+	rParams := strings.Split(rQuery, "&")
+	lParams := strings.Split(lQuery, "&")
+	if len(rParams) != len(lParams) {
+		return 0, false, false
+	}
+	allCallerIP = true
+	for i := range rParams {
+		rp, lp := rParams[i], lParams[i]
+		if rp == lp {
+			continue
+		}
+		rk, rv, ok1 := strings.Cut(rp, "=")
+		lk, lv, ok2 := strings.Cut(lp, "=")
+		if !ok1 || !ok2 || rk == "" || rk != lk || rv == "" || lv == "" {
+			allCallerIP = false
+			continue
+		}
+		urv := unescapeURLSegment(rv, true)
+		ulv := unescapeURLSegment(lv, true)
+		v, decided := judgeEmbeddedCallerToken(rk, urv, ulv, opts, rotated)
+		if !decided {
+			allCallerIP = false
+			continue
+		}
+		if v == VerdictDifferent {
+			return 0, false, true
+		}
+		if (urv != rv || ulv != lv) && !rotated && opts.classifyInboundPairMatch(rv, lv) != inboundPairStrong && isKnownPair(opts, rv, lv) {
+			return 0, false, true
+		}
+		callerIPDiffs++
+	}
+	return callerIPDiffs, allCallerIP, false
+}
+
+func matchURLOrPathCallerAddr(recVal, liveVal string, opts Options, rotated bool) (Verdict, bool) {
+	if len(recVal) > 4096 || len(liveVal) > 4096 {
+		return VerdictDifferent, false
+	}
+	if strings.IndexByte(recVal, '/') < 0 || strings.IndexByte(liveVal, '/') < 0 {
+		return VerdictDifferent, false
+	}
+	if isCIDRToken(recVal) && isCIDRToken(liveVal) {
+		return VerdictDifferent, true
+	}
+	if strings.Contains(recVal, "://") && strings.Contains(liveVal, "://") {
+		ru, err1 := url.Parse(recVal)
+		lu, err2 := url.Parse(liveVal)
+		if err1 != nil || err2 != nil || ru.Scheme == "" || lu.Scheme == "" || ru.Host == "" || lu.Host == "" {
+			return VerdictDifferent, false
+		}
+		callerIPDiffs := 0
+		allCallerIP := strings.EqualFold(ru.Scheme, lu.Scheme) &&
+			ru.User.String() == lu.User.String() &&
+			ru.Fragment == lu.Fragment
+		if ru.Host != lu.Host {
+			v, decided := judgeEmbeddedCallerToken("", ru.Host, lu.Host, opts, rotated)
+			if decided {
+				if v == VerdictDifferent {
+					return VerdictDifferent, true
+				}
+				callerIPDiffs++
+			} else {
+				allCallerIP = false
+			}
+		}
+		pDiffs, pAll, pRefused := judgePathSegmentsCallerAddr(ru.Path, lu.Path, opts, rotated)
+		if pRefused {
+			return VerdictDifferent, true
+		}
+		callerIPDiffs += pDiffs
+		if !pAll {
+			allCallerIP = false
+		}
+		qDiffs, qAll, qRefused := judgeQueryParamsCallerAddr(ru.RawQuery, lu.RawQuery, opts, rotated)
+		if qRefused {
+			return VerdictDifferent, true
+		}
+		callerIPDiffs += qDiffs
+		if !qAll {
+			allCallerIP = false
+		}
+		if callerIPDiffs > 0 && allCallerIP {
+			return VerdictUnclear, true
+		}
+		return VerdictDifferent, false
+	}
+	// Non-URL slash-delimited path (e.g. /rl/10.244.1.5/hit -> /rl/127.0.0.1/hit),
+	// skipping whitespace-separated prose / key=value lines.
+	if strings.ContainsAny(recVal, " \t\r\n") || strings.ContainsAny(liveVal, " \t\r\n") {
+		return VerdictDifferent, false
+	}
+	rPath, rQuery, rHasQ := strings.Cut(recVal, "?")
+	lPath, lQuery, lHasQ := strings.Cut(liveVal, "?")
+	if rHasQ != lHasQ {
+		return VerdictDifferent, false
+	}
+	pDiffs, pAll, pRefused := judgePathSegmentsCallerAddr(rPath, lPath, opts, rotated)
+	if pRefused {
+		return VerdictDifferent, true
+	}
+	qDiffs, qAll, qRefused := 0, true, false
+	if rHasQ {
+		qDiffs, qAll, qRefused = judgeQueryParamsCallerAddr(rQuery, lQuery, opts, rotated)
+		if qRefused {
+			return VerdictDifferent, true
+		}
+	}
+	if pDiffs+qDiffs > 0 && pAll && qAll {
+		return VerdictUnclear, true
+	}
+	return VerdictDifferent, false
 }
 
 func isLowerDNSLabel(s string) bool {
@@ -5698,11 +8563,12 @@ func classifyEphemeralContainerAddressPair(recVal, liveVal string) (ephemeralPai
 const (
 	dateMaskPlaceholder        = "\x00<DATE>\x00"
 	compactDateMaskPlaceholder = "\x00<CDATE>\x00"
+	compactDateHourPlaceholder = "\x00<CDH>\x00"
 	compactYMMaskPlaceholder   = "\x00<CYM>\x00"
 )
 
 func isPureDateMask(s string) bool {
-	return s == dateMaskPlaceholder || s == compactDateMaskPlaceholder || s == compactYMMaskPlaceholder
+	return s == dateMaskPlaceholder || s == compactDateMaskPlaceholder || s == compactDateHourPlaceholder || s == compactYMMaskPlaceholder
 }
 
 func isASCIIAlnumByte(c byte) bool {
@@ -5802,10 +8668,16 @@ func embeddedDelimitedDateLenAt(s string, i, candLen int, includeTime bool) int 
 }
 
 func maskEmbeddedDates(s string, clock time.Time, includeTime, allowCompact bool) (string, int) {
+	masked, count, _ := maskEmbeddedDatesWithHours(s, clock, includeTime, allowCompact)
+	return masked, count
+}
+
+func maskEmbeddedDatesWithHours(s string, clock time.Time, includeTime, allowCompact bool) (string, int, []string) {
 	if len(s) < 6 || len(s) > 2048 || strings.IndexByte(s, 0) >= 0 {
-		return "", 0
+		return "", 0, nil
 	}
 	var b strings.Builder
+	var compactHours []string
 	count := 0
 	last := 0
 	for i := 0; i+6 <= len(s); {
@@ -5823,11 +8695,16 @@ func maskEmbeddedDates(s string, clock time.Time, includeTime, allowCompact bool
 				}
 			}
 		}
-		// Mask compact YYYYMMDD (within 400 days) and YYYYMM (within 24 months)
-		// near clock inside filenames/paths while leaving far-from-clock numeric
-		// IDs untouched.
+		// Mask compact YYYYMMDDHH (within 400 days), YYYYMMDD (within 400 days),
+		// and YYYYMM (within 24 months) near clock inside filenames/paths/keys
+		// while leaving far-from-clock numeric IDs untouched.
 		if matchedLen == 0 && allowCompact && !clock.IsZero() {
-			if i+8 <= len(s) && (i+8 == len(s) || !isASCIIAlnumByte(s[i+8])) &&
+			if i+10 <= len(s) && (i+10 == len(s) || !isASCIIAlnumByte(s[i+10])) &&
+				isCompactDateHourWithinWindow(s[i:i+10], clock, MaxRelativeTimeOffset) {
+				matchedLen = 10
+				placeholder = compactDateHourPlaceholder
+				compactHours = append(compactHours, s[i:i+10])
+			} else if i+8 <= len(s) && (i+8 == len(s) || !isASCIIAlnumByte(s[i+8])) &&
 				isCompactDateWithinWindow(s[i:i+8], clock, MaxRelativeTimeOffset) {
 				matchedLen = 8
 				placeholder = compactDateMaskPlaceholder
@@ -5851,10 +8728,113 @@ func maskEmbeddedDates(s string, clock time.Time, includeTime, allowCompact bool
 		i++
 	}
 	if count == 0 {
-		return "", 0
+		return "", 0, nil
 	}
 	b.WriteString(s[last:])
-	return b.String(), count
+	return b.String(), count, compactHours
+}
+
+func compactHoursAllCurrentConsistent(recHours, liveHours []string, recClock, liveClock time.Time, extraLoc *time.Location) bool {
+	if len(recHours) != len(liveHours) {
+		return false
+	}
+	for i := range recHours {
+		if recHours[i] == liveHours[i] {
+			continue
+		}
+		if !isCompactDateHourCurrentConsistent(recHours[i], liveHours[i], recClock, liveClock, extraLoc) {
+			return false
+		}
+	}
+	return true
+}
+
+func maskedSubstringMatchesWithCurrentHours(maskedOther, maskedSub string, subHours, otherHours []string, valClock, otherClock time.Time, extraLoc *time.Location) bool {
+	if len(subHours) == 0 {
+		return strings.Contains(maskedOther, maskedSub)
+	}
+	offset := 0
+	for {
+		idx := strings.Index(maskedOther[offset:], maskedSub)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		hourIdx := strings.Count(maskedOther[:pos], compactDateHourPlaceholder)
+		if hourIdx+len(subHours) <= len(otherHours) &&
+			compactHoursAllCurrentConsistent(subHours, otherHours[hourIdx:hourIdx+len(subHours)], valClock, otherClock, extraLoc) {
+			return true
+		}
+		offset = pos + 1
+		if offset >= len(maskedOther) {
+			return false
+		}
+	}
+}
+
+func isKnownTokenBoundaryByte(b byte) bool {
+	if b <= ' ' {
+		return true
+	}
+	switch b {
+	case '"', '\'', '`', '=', '&', ';', '?', '#', '/', ':', ',', '{', '}', '[', ']', '(', ')', '<', '>', '|', '\\':
+		return true
+	}
+	return false
+}
+
+func isKnownEnclosingWrapperToken(opts Options, text, hourStr string, recSide bool) bool {
+	offset := 0
+	for {
+		idx := strings.Index(text[offset:], hourStr)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		lo := pos
+		for lo > 0 && !isKnownTokenBoundaryByte(text[lo-1]) {
+			lo--
+		}
+		hi := pos + len(hourStr)
+		for hi < len(text) && !isKnownTokenBoundaryByte(text[hi]) {
+			hi++
+		}
+		checkKnown := func(cand string) bool {
+			if cand == "" || len(cand) > MaxJWTLen {
+				return false
+			}
+			if recSide {
+				return isKnownRec(opts, cand)
+			}
+			return isKnownLive(opts, cand)
+		}
+		hiTrim := hi
+		for hiTrim > pos+len(hourStr) && text[hiTrim-1] == '.' {
+			hiTrim--
+		}
+		if checkKnown(text[lo:hiTrim]) {
+			return true
+		}
+		if !isPlainNumber(text[lo:hiTrim]) && !isUnsignedNumber(text[lo:hiTrim]) {
+			segLo := lo
+			if dot := strings.LastIndexByte(text[lo:pos], '.'); dot >= 0 {
+				segLo = lo + dot + 1
+			}
+			segHi := hiTrim
+			if dot := strings.IndexByte(text[pos+len(hourStr):hiTrim], '.'); dot >= 0 {
+				segHi = pos + len(hourStr) + dot
+			}
+			if (segHi < hiTrim && checkKnown(text[lo:segHi])) ||
+				(segLo > lo && checkKnown(text[segLo:hiTrim])) ||
+				(segLo > lo && segHi < hiTrim && checkKnown(text[segLo:segHi])) {
+				return true
+			}
+		}
+		offset = pos + len(hourStr)
+		if offset >= len(text) {
+			return false
+		}
+	}
 }
 
 // isSameTemplateWithDifferentDatesPair reports whether recVal and liveVal are
@@ -5864,6 +8844,8 @@ func maskEmbeddedDates(s string, clock time.Time, includeTime, allowCompact bool
 // (e.g. report-2026-12-23 vs report-2026-12-24, sales_20261224.csv vs
 // sales_20270102.csv, created:>=2026-12-23T00:00:00Z vs
 // created:>=2026-12-24T00:00:00Z, or private-address URLs with dated paths).
+// Compact YYYYMMDDHH hour masking does NOT apply to a KNOWN value or token
+// that is not the current hour of its own clock.
 func isSameTemplateWithDifferentDatesPair(recVal, liveVal string, opts Options) bool {
 	if recVal == liveVal || len(recVal) < 7 || len(liveVal) < 7 || len(recVal) > 2048 || len(liveVal) > 2048 {
 		return false
@@ -5881,17 +8863,38 @@ func isSameTemplateWithDifferentDatesPair(recVal, liveVal string, opts Options) 
 			return true
 		}
 	}
+	origNowLoc := time.Local
 	now := opts.Now
 	if now.IsZero() && !opts.RecordedAt.IsZero() {
 		now = time.Now().UTC()
+	} else if !now.IsZero() {
+		origNowLoc = now.Location()
 	}
 	allowCompact := !opts.RecordedAt.IsZero() && !isNonCalendarFieldName(opts.FieldName)
-	recMasked, recCount := maskEmbeddedDates(recVal, opts.RecordedAt, true, allowCompact)
+	recMasked, recCount, recHours := maskEmbeddedDatesWithHours(recVal, opts.RecordedAt, true, allowCompact)
 	if recCount == 0 || isPureDateMask(recMasked) {
 		return false
 	}
-	liveMasked, liveCount := maskEmbeddedDates(liveVal, now, true, allowCompact)
-	return liveCount == recCount && recMasked == liveMasked
+	liveMasked, liveCount, liveHours := maskEmbeddedDatesWithHours(liveVal, now, true, allowCompact)
+	if liveCount != recCount || recMasked != liveMasked {
+		return false
+	}
+	if len(recHours) > 0 && len(recHours) == len(liveHours) {
+		wholeKnown := isKnownPair(opts, recVal, liveVal)
+		for i := range recHours {
+			if recHours[i] == liveHours[i] {
+				continue
+			}
+			if !isCompactDateHourCurrentConsistent(recHours[i], liveHours[i], opts.RecordedAt, now, origNowLoc) {
+				if wholeKnown || isKnownPair(opts, recHours[i], liveHours[i]) ||
+					isKnownEnclosingWrapperToken(opts, recVal, recHours[i], true) ||
+					isKnownEnclosingWrapperToken(opts, liveVal, liveHours[i], false) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func isCurrencyAmount(s string) bool {
@@ -6144,6 +9147,143 @@ func isDelimitedWordVsNumberPair(a, b string) bool {
 	return hasWordVsNum
 }
 
+func splitFirstComparisonOp(s string) (left, op, right string, ok bool) {
+	if len(s) < 2 || len(s) > 256 || strings.Contains(s, "://") {
+		return "", "", "", false
+	}
+	if s[0] == '<' && s[len(s)-1] == '>' {
+		return "", "", "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '>' || c == '<' {
+			end := i + 1
+			if end < len(s) && (s[end] == '=' || (c == '<' && s[end] == '>')) {
+				end++
+			}
+			r := s[end:]
+			if r == "" || strings.ContainsAny(r, "<>") {
+				return "", "", "", false
+			}
+			return s[:i], s[i:end], r, true
+		}
+		if (c == '!' || c == '=') && i+1 < len(s) && s[i+1] == '=' {
+			r := s[i+2:]
+			if r == "" || strings.ContainsAny(r, "<>") {
+				return "", "", "", false
+			}
+			return s[:i], s[i : i+2], r, true
+		}
+	}
+	return "", "", "", false
+}
+
+func isPlainListWord(s string) bool {
+	if len(s) == 0 || !isASCIIAlpha(s[0]) || !isASCIIAlpha(s[len(s)-1]) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !isASCIIAlpha(c) && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return isPlainAlphaWord(s) || isStrictDelimitedAlphaPhrase(s)
+}
+
+func isPlainSignedWord(s string) (hasSign bool, ok bool) {
+	if len(s) == 0 {
+		return false, false
+	}
+	if s[0] == '+' || s[0] == '-' {
+		return true, isPlainListWord(s[1:])
+	}
+	return false, isPlainListWord(s)
+}
+
+func isSortFilterListCharset(s string) bool {
+	if len(s) == 0 || len(s) > 256 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !isASCIIAlpha(c) && c != '_' && c != '-' && c != '+' && c != ':' && c != ',' && c != '|' {
+			return false
+		}
+	}
+	return true
+}
+
+func classifySortFilterFieldListPair(recVal, liveVal string) (Verdict, bool) {
+	if rl, rop, rr, ok1 := splitFirstComparisonOp(recVal); ok1 {
+		if ll, lop, lr, ok2 := splitFirstComparisonOp(liveVal); ok2 {
+			if rop != lop && rl == ll && rr == lr {
+				return VerdictDifferent, true
+			}
+		}
+	}
+	if !isSortFilterListCharset(recVal) || !isSortFilterListCharset(liveVal) {
+		return VerdictDifferent, false
+	}
+	var sep byte
+	switch {
+	case strings.ContainsRune(recVal, ',') || strings.ContainsRune(liveVal, ','):
+		sep = ','
+	case strings.ContainsRune(recVal, '|') || strings.ContainsRune(liveVal, '|'):
+		sep = '|'
+	case strings.ContainsRune(recVal, ':') || strings.ContainsRune(liveVal, ':'):
+		sep = ':'
+	}
+	if sep == 0 {
+		rSign, rOK := isPlainSignedWord(recVal)
+		lSign, lOK := isPlainSignedWord(liveVal)
+		if rOK && lOK && (rSign || lSign) {
+			return VerdictDifferent, true
+		}
+		return VerdictDifferent, false
+	}
+	validItem := func(item string) bool {
+		if sep == ':' {
+			_, ok := isPlainSignedWord(item)
+			return ok
+		}
+		if strings.ContainsRune(item, ':') {
+			sub := strings.Split(item, ":")
+			for _, p := range sub {
+				if _, ok := isPlainSignedWord(p); !ok {
+					return false
+				}
+			}
+			return true
+		}
+		_, ok := isPlainSignedWord(item)
+		return ok
+	}
+	rItems := strings.Split(recVal, string(sep))
+	lItems := strings.Split(liveVal, string(sep))
+	if len(rItems) < 2 && len(lItems) < 2 {
+		return VerdictDifferent, false
+	}
+	for _, it := range rItems {
+		if !validItem(it) {
+			return VerdictDifferent, false
+		}
+	}
+	for _, it := range lItems {
+		if !validItem(it) {
+			return VerdictDifferent, false
+		}
+	}
+	if len(rItems) == len(lItems) {
+		slices.Sort(rItems)
+		slices.Sort(lItems)
+		if slices.Equal(rItems, lItems) {
+			return VerdictUnclear, true
+		}
+	}
+	return VerdictDifferent, true
+}
+
 func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 	if isWordWithSingleUpperSuffix(recVal) && isWordWithSingleUpperSuffix(liveVal) {
 		return true
@@ -6157,6 +9297,12 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 		}
 	}
 	if isVersionToken(recVal) && isVersionToken(liveVal) {
+		return true
+	}
+	if isCIDRToken(recVal) && isCIDRToken(liveVal) {
+		return true
+	}
+	if isDottedNumericVersion(recVal) && isDottedNumericVersion(liveVal) {
 		return true
 	}
 	if isFiscalQuarter(recVal) && isFiscalQuarter(liveVal) {
@@ -6220,9 +9366,49 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 			if rp == lp {
 				continue
 			}
+			kvKey := ""
+			if rk, rv, ok1 := strings.Cut(rp, "="); ok1 && rk != "" && rv != "" {
+				if lk, lv, ok2 := strings.Cut(lp, "="); ok2 && rk == lk && lv != "" {
+					kvKey = strings.TrimSpace(rk)
+					rp, lp = rv, lv
+				}
+			}
 			knownR := len(rp) <= MaxJWTLen && isKnownRec(opts, rp)
 			knownL := !knownR && len(lp) <= MaxJWTLen && isKnownLive(opts, lp)
 			if !knownR && !knownL {
+				continue
+			}
+			pairKind := opts.classifyInboundPairMatch(rp, lp)
+			switch pairKind {
+			case inboundPairStrong:
+				continue
+			case inboundPairWeak:
+				if kvKey != "" {
+					if !isDisallowedWeakInboundPairFieldName(kvKey) &&
+						(isIDLikeFieldName(kvKey) ||
+							(opts.IsInboundFieldPair != nil && opts.IsInboundFieldPair(kvKey, rp, lp))) {
+						continue
+					}
+					return true
+				}
+				keyName := opts.FieldName
+				if i > 0 && recPieces[i-1] == livePieces[i-1] {
+					keyName = recPieces[i-1]
+				}
+				if !isDisallowedWeakInboundPairFieldName(keyName) &&
+					!isDisallowedWeakInboundPairFieldName(opts.FieldName) &&
+					(isIDLikeFieldName(keyName) ||
+						(opts.IsInboundFieldPair != nil && opts.IsInboundFieldPair(keyName, rp, lp)) ||
+						isCompositeURLOrPathWeakPair(recVal, liveVal)) {
+					continue
+				}
+			}
+			// Do not refuse a cut-out short key=value piece (< 6 bytes) simply
+			// because its value matches a short header/request token (e.g.
+			// took=1->took=3 under Upgrade-Insecure-Requests: 1, or took=12->47
+			// under Content-Length: 47). Disallowed weak learned pairs already
+			// returned true above.
+			if kvKey != "" && (len(rp) < 6 || len(lp) < 6) {
 				continue
 			}
 			initClock()
@@ -6237,28 +9423,29 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	// JSON, and JWT payloads identically on both sides). Preserve original-case
 	// token text for callKnownFn (base64 16B UUID probes are case-sensitive)
 	// while comparing set membership case-insensitively.
+	addTokWithDotStems := func(dst map[string]string, full, tok string) {
+		add := func(cand string) {
+			if cand == "" || cand == full {
+				return
+			}
+			key := strings.ToLower(cand)
+			if _, exists := dst[key]; !exists {
+				dst[key] = cand
+			}
+		}
+		add(tok)
+		visitNonNumericDotStems(tok, add)
+	}
 	recToks := make(map[string]string, 16)
 	extractKnownTokens(recVal, false, func(tok string) {
-		if tok == "" || tok == recVal {
-			return
-		}
-		key := strings.ToLower(tok)
-		if _, exists := recToks[key]; !exists {
-			recToks[key] = tok
-		}
+		addTokWithDotStems(recToks, recVal, tok)
 	})
 	liveToks := make(map[string]string, 16)
 	extractKnownTokens(liveVal, false, func(tok string) {
-		if tok == "" || tok == liveVal {
-			return
-		}
-		key := strings.ToLower(tok)
-		if _, exists := liveToks[key]; !exists {
-			liveToks[key] = tok
-		}
+		addTokWithDotStems(liveToks, liveVal, tok)
 	})
 	var liveMaskedDelimSet map[string]struct{}
-	var liveMaskedSet map[string]struct{}
+	var liveMaskedSet map[string][][]string
 	hasMaskedMatchInLive := func(tok string) bool {
 		initClock()
 		if m, cnt := maskEmbeddedDates(tok, time.Time{}, false, false); cnt > 0 && !isPureDateMask(m) {
@@ -6274,26 +9461,39 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 				return true
 			}
 		}
-		m, cnt := maskEmbeddedDates(tok, opts.RecordedAt, true, allowCompact)
+		m, cnt, recHours := maskEmbeddedDatesWithHours(tok, opts.RecordedAt, true, allowCompact)
 		if cnt == 0 {
 			return false
 		}
 		if isPureDateMask(m) {
+			if len(recHours) > 0 {
+				for _, lt := range liveToks {
+					if isCompactDateHourCurrentConsistent(recHours[0], lt, opts.RecordedAt, now, origNowLoc) {
+						return true
+					}
+				}
+				return false
+			}
 			return recTodayCache.matchEmbedded(tok, liveVal)
 		}
 		if liveMaskedSet == nil {
-			liveMaskedSet = make(map[string]struct{}, len(liveToks))
+			liveMaskedSet = make(map[string][][]string, len(liveToks))
 			for _, lt := range liveToks {
-				if lm, lcnt := maskEmbeddedDates(lt, now, true, allowCompact); lcnt > 0 && !isPureDateMask(lm) {
-					liveMaskedSet[strings.ToLower(lm)] = struct{}{}
+				if lm, lcnt, lHours := maskEmbeddedDatesWithHours(lt, now, true, allowCompact); lcnt > 0 && !isPureDateMask(lm) {
+					lk := strings.ToLower(lm)
+					liveMaskedSet[lk] = append(liveMaskedSet[lk], lHours)
 				}
 			}
 		}
-		_, ok := liveMaskedSet[strings.ToLower(m)]
-		return ok
+		for _, lHours := range liveMaskedSet[strings.ToLower(m)] {
+			if compactHoursAllCurrentConsistent(recHours, lHours, opts.RecordedAt, now, origNowLoc) {
+				return true
+			}
+		}
+		return false
 	}
 	var recMaskedDelimSet map[string]struct{}
-	var recMaskedSet map[string]struct{}
+	var recMaskedSet map[string][][]string
 	hasMaskedMatchInRec := func(tok string) bool {
 		initClock()
 		if m, cnt := maskEmbeddedDates(tok, time.Time{}, false, false); cnt > 0 && !isPureDateMask(m) {
@@ -6309,29 +9509,52 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 				return true
 			}
 		}
-		m, cnt := maskEmbeddedDates(tok, now, true, allowCompact)
+		m, cnt, liveHours := maskEmbeddedDatesWithHours(tok, now, true, allowCompact)
 		if cnt == 0 {
 			return false
 		}
 		if isPureDateMask(m) {
+			if len(liveHours) > 0 {
+				for _, rt := range recToks {
+					if isCompactDateHourCurrentConsistent(rt, liveHours[0], opts.RecordedAt, now, origNowLoc) {
+						return true
+					}
+				}
+				return false
+			}
 			return liveTodayCache.matchEmbedded(tok, recVal)
 		}
 		if recMaskedSet == nil {
-			recMaskedSet = make(map[string]struct{}, len(recToks))
+			recMaskedSet = make(map[string][][]string, len(recToks))
 			for _, rt := range recToks {
-				if rm, rcnt := maskEmbeddedDates(rt, opts.RecordedAt, true, allowCompact); rcnt > 0 && !isPureDateMask(rm) {
-					recMaskedSet[strings.ToLower(rm)] = struct{}{}
+				if rm, rcnt, rHours := maskEmbeddedDatesWithHours(rt, opts.RecordedAt, true, allowCompact); rcnt > 0 && !isPureDateMask(rm) {
+					rk := strings.ToLower(rm)
+					recMaskedSet[rk] = append(recMaskedSet[rk], rHours)
 				}
 			}
 		}
-		_, ok := recMaskedSet[strings.ToLower(m)]
-		return ok
+		for _, rHours := range recMaskedSet[strings.ToLower(m)] {
+			if compactHoursAllCurrentConsistent(rHours, liveHours, opts.RecordedAt, now, origNowLoc) {
+				return true
+			}
+		}
+		return false
+	}
+	var pairSearch *inboundPairTextSearch
+	ensurePairSearch := func() *inboundPairTextSearch {
+		if pairSearch == nil {
+			pairSearch = newInboundPairTextSearch(recVal, liveVal, recToks, liveToks, opts)
+		}
+		return pairSearch
 	}
 	for key, tok := range recToks {
 		if _, same := liveToks[key]; same {
 			continue
 		}
 		if isKnownRec(opts, tok) {
+			if opts.IsInboundPair != nil && ensurePairSearch().matchRecToken(tok) {
+				continue
+			}
 			if hasMaskedMatchInLive(tok) {
 				continue
 			}
@@ -6343,6 +9566,9 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 			continue
 		}
 		if isKnownLive(opts, tok) {
+			if opts.IsInboundPair != nil && ensurePairSearch().matchLiveToken(tok) {
+				continue
+			}
 			if hasMaskedMatchInRec(tok) {
 				continue
 			}
@@ -6413,7 +9639,15 @@ func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isT
 		return false
 	case []any:
 		l, ok := lv.([]any)
-		if !ok || len(r) != len(l) {
+		if !ok {
+			return true
+		}
+		subOpts := opts
+		subOpts.FieldName = fieldName
+		if v, _, _, matched := MatchDateArrayVerdict(r, l, subOpts); matched {
+			return v == VerdictDifferent
+		}
+		if len(r) != len(l) {
 			return true
 		}
 		for i := range r {
