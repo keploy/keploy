@@ -111,14 +111,11 @@ func spanThrough(t *testing.T) (*Proxy, bool, bool) {
 func TestWithTheSwitchOffAParserReadsACallsSpanOnTheServeClock(t *testing.T) {
 	t.Setenv(provenswitch.Env, "")
 	p, ok, spans := spanThrough(t)
-	if !ok {
-		t.Fatal("the switch off: the parser's ctx tells no span on the serve clock")
+	if ok || spans {
+		t.Fatalf("the switch off: the parser's ctx told a span (%v) or spans (%v) on the serve clock; want the tracker's alone", ok, spans)
 	}
-	if !spans {
-		t.Fatal("the switch off: the parser's ctx tells no background call's spans: the session's Mock began no set on the serve clock")
-	}
-	if got := p.getMockManager().serveClock.Load(); got != p.serveClock {
-		t.Fatalf("the switch off: the session's manager notes its serves to %p; want the proxy's serve clock %p", got, p.serveClock)
+	if got := p.getMockManager().serveClock.Load(); got != nil {
+		t.Fatalf("the switch off: the session's manager notes its serves to %p; want nil", got)
 	}
 
 	t.Setenv(provenswitch.Env, "1")

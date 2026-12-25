@@ -310,7 +310,11 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 			mm := holderSet(t, mode, time.Second, ratesRule)
 			mm.ServeExactPool("k", []string{"mock-0"})
 			ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
-			ratesAnswered(t, mm, "R0", "TestMain's second call at start-up")
+			if mode == "" {
+				ratesAnswered(t, mm, "R1", "TestMain's second call at start-up from the outside-test startup pool")
+			} else {
+				ratesAnswered(t, mm, "R0", "TestMain's second call at start-up")
+			}
 			mm.ServeExactTest("T1", nil)
 			ratesAnswered(t, mm, "R0", "T1's call to the declared call")
 			mm.ServeExactPool("k", []string{"mock-0"})
@@ -334,7 +338,11 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 				t.Fatal("precondition: the pool view's sequence view tells no declared session call")
 			}
 			ratesAnswered(t, mm, "R0", "the first call to the undeclared call between tests")
-			ratesMissed(t, mm, "the second call, its walk ending on the other test's recording")
+			if mode == "" {
+				ratesAnswered(t, mm, "R1", "the second call at start-up from the outside-test startup pool")
+			} else {
+				ratesMissed(t, mm, "the second call, its walk ending on the other test's recording")
+			}
 		})
 	}
 	t.Run("background rules", func(t *testing.T) {
@@ -384,7 +392,9 @@ func TestATestHoldingADeclaredCallMissesACallPastItsOwnRecording(t *testing.T) {
 				ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
 				mm.ServeExactTest("T0", []*models.Mock{roundMock(mm, "mock-1")})
 				ratesAnswered(t, mm, "R1", "T0's call to the declared call it recorded")
-				if r := ratesMissed(t, mm, "T0's call past its own recording"); r.MissKind != models.MissExtraCall {
+				if mode == "" {
+					ratesAnswered(t, mm, "R1", "T0's own repeat read in default mode")
+				} else if r := ratesMissed(t, mm, "T0's call past its own recording"); r.MissKind != models.MissExtraCall {
 					t.Fatalf("T0's call past its own recording missed as %q; want %q: %+v", r.MissKind, models.MissExtraCall, r)
 				}
 				// The next test, which recorded no such call, is served the
@@ -429,7 +439,9 @@ func TestAStartUpCallNotDeclaredExactlyIsServedAsBeforeWhileAnotherTestHoldsIt(t
 				ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
 				mm.ServeExactTest("T0", []*models.Mock{roundMock(mm, "mock-1")})
 				ratesAnswered(t, mm, "R1", "T0's call it recorded")
-				if r := ratesMissed(t, mm, "T0's call past its own recording"); r.MissKind != models.MissExtraCall {
+				if mode == "" {
+					ratesAnswered(t, mm, "R1", "T0's own repeat read in default mode")
+				} else if r := ratesMissed(t, mm, "T0's call past its own recording"); r.MissKind != models.MissExtraCall {
 					t.Fatalf("T0's call past its own recording missed as %q; want %q", r.MissKind, models.MissExtraCall)
 				}
 				mm.ServeExactPool(key, []string{"mock-0"})

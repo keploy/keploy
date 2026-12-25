@@ -7,9 +7,11 @@ import (
 	nethttp "net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -52,6 +54,40 @@ type strictIndex struct {
 	// bodies are buckets of byPath filed by their recordings' bodies
 	// (plainPrint), each on the first call that reads it so.
 	bodies *bodyFilings
+	// fastCursorMu guards fastCursors, a forward-only per-route first-unused
+	// index into byPath[key] for O(1) sequential dynamic/binary matching.
+	fastCursorMu    sync.Mutex
+	fastCursorStamp uint64
+	fastCursors     map[string]int
+}
+
+func (ix *strictIndex) getFastCursor(stamp uint64, key string) int {
+	ix.fastCursorMu.Lock()
+	defer ix.fastCursorMu.Unlock()
+	if ix.fastCursorStamp != stamp {
+		ix.fastCursorStamp = stamp
+		clear(ix.fastCursors)
+		return 0
+	}
+	return ix.fastCursors[key]
+}
+
+func (ix *strictIndex) advanceFastCursor(stamp uint64, key string, next int) {
+	if next <= 0 {
+		return
+	}
+	ix.fastCursorMu.Lock()
+	defer ix.fastCursorMu.Unlock()
+	if ix.fastCursorStamp != stamp {
+		ix.fastCursorStamp = stamp
+		clear(ix.fastCursors)
+	}
+	if ix.fastCursors == nil {
+		ix.fastCursors = make(map[string]int)
+	}
+	if next > ix.fastCursors[key] {
+		ix.fastCursors[key] = next
+	}
 }
 
 // strictIndexBuilds counts the strict indexes built, and strictVisits the
@@ -164,6 +200,8 @@ type strictLook struct {
 	singleOwned *models.Mock
 	owned       []*models.Mock
 	ownedVars   []*models.Mock
+	ownedIx     *strictOwned
+	ownedAll    []*models.Mock
 	gen         uint64
 }
 
@@ -201,7 +239,7 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 			if !ok {
 				return strictLook{}, false, nil
 			}
-			look := strictLook{ix: ix, shared: true, gen: gen}
+			look := strictLook{ix: ix, shared: true, ownedIx: own, ownedAll: owned, gen: gen}
 			if len(live) == 1 {
 				if m := owned[live[0]]; hasVariables(m) {
 					look.ownedVars = []*models.Mock{m}
@@ -429,8 +467,16 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		return printSum, printOK
 	}
 	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, input.body, livePrintFn)
-	if err != nil || !ok {
+	if err != nil {
 		return outCtx, nil, false, 0, 0, err
+	}
+	if !ok && !h.verifying() && !integrations.ExactServing(db) && base != nil {
+		if neIx, neOK := h.nonExactStrictIx.of(base, db, n); neOK {
+			look, ok = strictLook{ix: neIx, gen: neIx.gen}, true
+		}
+	}
+	if !ok {
+		return outCtx, nil, false, 0, 0, nil
 	}
 	own := owner.OwnedByOpenTest
 	ctx = context.WithValue(ctx, ownedKey{}, own)
@@ -522,6 +568,33 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		firstFitSame bool
 		firstFitCan  bool
 	)
+	if !verifying && !envActive && len(cands) > 16 && !n.body.Empty() && len(input.body) > 0 {
+		if userMask, _, maskOK := buildUserBodyNoiseMask(n); maskOK && userMask != nil {
+			if liveMaskedSum, liveOK := streamBodyPrintMasked(input.body, userMask); liveOK {
+				filtered := cands[:0]
+				for _, m := range cands {
+					r := m.Spec.HTTPReq
+					if r != nil && !r.BodyUndecoded && len(m.Spec.ReqBodyNoise) == 0 && !bodyClock(m.Spec.Clocks) {
+						mt := mediaTypeKey(headerValue(r.Header, "Content-Type"))
+						if mt != "application/x-www-form-urlencoded" && !strings.HasPrefix(mt, "multipart/") {
+							redacted := false
+							if len(m.Noise) > 0 {
+								k := strictKnown{values: util.NewNoiseChecker(m.Noise)}
+								redacted = k.redacted(r.Body)
+							}
+							if !redacted {
+								if rSum, rOK := streamBodyPrintMasked(recordedBody(r), userMask); rOK && rSum != liveMaskedSum {
+									continue
+								}
+							}
+						}
+					}
+					filtered = append(filtered, m)
+				}
+				cands = filtered
+			}
+		}
+	}
 	for _, m := range cands {
 		if ctx.Err() != nil {
 			return outCtx, nil, false, 0, 0, ctx.Err()
@@ -584,6 +657,15 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		}
 	}
 	if len(fits) == 0 {
+		if !verifying && !isDryMatch(ctx) && !envActive && !n.noiseStrict && (n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled()) && len(withVars) == 0 {
+			if dynServed, dynRetry, dynErr := h.strictIndexedDynamicOrBinaryFast(ctx, input, live, db, look, sieve, own, n, statefulMocks, mockSpent, spent); dynErr != nil {
+				return outCtx, nil, false, 0, 0, dynErr
+			} else if dynRetry {
+				return outCtx, nil, true, 0, 0, nil
+			} else if dynServed != nil {
+				return outCtx, dynServed, false, 0, 0, nil
+			}
+		}
 		if len(withVars) == 0 && !envActive && integrations.KeptGeneration(look.gen) {
 			noFitsGen = look.gen
 			if !look.shared && !spentSeen {

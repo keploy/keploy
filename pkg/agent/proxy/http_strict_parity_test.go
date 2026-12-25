@@ -181,7 +181,7 @@ func TestHTTPStrictParity_2000CandidatesPlainAndNoisy(t *testing.T) {
 		if avg := time.Since(start) / 5; avg > 20*time.Millisecond {
 			t.Fatalf("2000-cand plain warm average = %v, want O(1) (< 20ms)", avg)
 		}
-		flipped := `{"id":"item-01994","payload":"0123456789abcde0","seq":1994}`
+		flipped := `{"id":"item-01994","payload":"0123456789abcdef","seq":9994}`
 		if st := sendStrictParityHTTP(t, h, mm, rawStrictParityReq("POST", "/api/items", flipped)); st != http.StatusBadGateway {
 			t.Fatalf("1-byte flip status = %d, want 502", st)
 		}
@@ -232,9 +232,9 @@ func TestHTTPStrictParity_2000CandidatesPlainAndNoisy(t *testing.T) {
 func TestDecodeHTTP_LargeBodyOWPool_ClosestIsOwnAndCountsAgainstTest(t *testing.T) {
 	at := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
 	pad := strings.Repeat("z", (1<<20)+1024)
-	bodyO := fmt.Sprintf(`{"f0":"v0","f1":"v1","f2":"v2","f3":"v3","f4":"v4","f5":"v5","f6":"v6","f7":"v7","f8":"v8","f9":"v9","pad":"%s"}`, pad)
-	bodyW := fmt.Sprintf(`{"f0":"w0","f1":"w1","f2":"w2","f3":"w3","f4":"w4","f5":"w5","f6":"w6","f7":"w7","f8":"w8","f9":"w9","pad":"%s"}`, pad)
-	bodyLive := fmt.Sprintf(`{"f0":"LIVE","f1":"v1","f2":"v2","f3":"v3","f4":"v4","f5":"v5","f6":"v6","f7":"v7","f8":"v8","f9":"v9","pad":"%s"}`, pad)
+	bodyO := fmt.Sprintf(`{"f0":100,"f1":101,"f2":102,"f3":103,"f4":104,"f5":105,"f6":106,"f7":107,"f8":108,"f9":109,"pad":"%s"}`, pad)
+	bodyW := fmt.Sprintf(`{"f0":200,"f1":201,"f2":202,"f3":203,"f4":204,"f5":205,"f6":206,"f7":207,"f8":208,"f9":209,"pad":"%s"}`, pad)
+	bodyLive := fmt.Sprintf(`{"f0":999,"f1":101,"f2":102,"f3":103,"f4":104,"f5":105,"f6":106,"f7":107,"f8":108,"f9":109,"pad":"%s"}`, pad)
 
 	mockO := makeStrictParityMock("own-flush", "POST", "/v1/flush?seq=1", bodyO, `{"ok":1}`, at, nil)
 	mockW := makeStrictParityMock("worker:flush", "POST", "/v1/flush?seq=2", bodyW, `{"ok":2}`, at.Add(time.Millisecond), nil)

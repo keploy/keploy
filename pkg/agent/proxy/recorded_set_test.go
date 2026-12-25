@@ -222,14 +222,8 @@ func TestAKindTheDiskDoesNotListIsToldNoWholeSet(t *testing.T) {
 			mm.SetMocksWithWindow([]*models.Mock{early}, nil, now.Add(-time.Second), now.Add(time.Second))
 			return rangedNames(t, mm)
 		}()
-		if on {
-			if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
-				t.Fatalf("switch on: the range told whole %v and visited %v; want the whole set %v", whole, got, want)
-			}
-			continue
-		}
-		if whole || got != nil {
-			t.Fatalf("switch off, a kind the disk does not list: the range told whole %v and visited %v; want neither", whole, got)
+		if want := []string{"t-early", "t-late"}; !whole || !reflect.DeepEqual(got, want) {
+			t.Fatalf("switch %v: the range told whole %v and visited %v; want the whole set %v", on, whole, got, want)
 		}
 	}
 }

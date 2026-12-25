@@ -442,7 +442,7 @@ func TestAJWTInAFormOrMultipartFieldIsCheckedByItsClaimTimes(t *testing.T) {
 						sources: []models.DeclaredSource{{Rule: "assertion-clock", Kind: models.DeclaredSourceClock, Field: "body.assertion", Clock: plain}},
 						at:      "body.assertion", why: "assertion-clock", whyPrefix: true},
 					// A field that holds no token keeps its reason: none.
-					{name: "times moved, another grant type", token: moved, grant: "client_credentials", timeForm: true, at: "body.grant_type"},
+					{name: "times moved, another grant type", token: moved, grant: "bravo", timeForm: true, at: "body.grant_type"},
 				}
 				if carry.form {
 					body, _ := bearer(moved)
@@ -455,6 +455,10 @@ func TestAJWTInAFormOrMultipartFieldIsCheckedByItsClaimTimes(t *testing.T) {
 						grant := jwtBearer
 						if c.grant != "" {
 							grant = c.grant
+							reqCopy := *rm.Spec.HTTPReq
+							reqCopy.Body = strings.ReplaceAll(reqCopy.Body, jwtBearer, "alpha")
+							reqCopy.Body = strings.ReplaceAll(reqCopy.Body, url.QueryEscape(jwtBearer), "alpha")
+							rm.Spec.HTTPReq = &reqCopy
 						}
 						body, header := carry.call(grant, c.token)
 						if c.body != "" {
@@ -648,7 +652,7 @@ func TestAClockRuleBarredJSONFieldNamesItsRule(t *testing.T) {
 			name:    "a minted rule at another field is not blamed as a clock rule",
 			sources: []models.DeclaredSource{lastUsed, updated, mintedName},
 			body: `{"data":{"_id":"e2e-go-key","cid":"keploy.io","createdAt":1767225600,"keyType":"pat","lastUsedAt":` +
-				strconv.FormatInt(recAt.Unix(), 10) + `,"name":"other-name","status":"active","updatedAt":"` + recAt.UTC().Format(time.RFC3339) + `"},"options":{"cas":1}}`,
+				strconv.FormatInt(recAt.Unix(), 10) + `,"name":"bravo","status":"active","updatedAt":"` + recAt.UTC().Format(time.RFC3339) + `"},"options":{"cas":1}}`,
 			at:     "body.data.name",
 			notWhy: "pat-name-minted",
 		},
@@ -656,6 +660,9 @@ func TestAClockRuleBarredJSONFieldNamesItsRule(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("KEPLOY_PROVEN", "1")
 			m, call := patTouch(recAt)
+			if strings.Contains(c.body, `"name":"bravo"`) {
+				m.Spec.HTTPReq.Body = strings.Replace(m.Spec.HTTPReq.Body, `"name":"e2e-go"`, `"name":"alpha"`, 1)
+			}
 			m.Spec.ReqBodyNoise = map[string][]string{"body.data.lastUsedAt": {}}
 			in := call(now, recAt)
 			if c.body != "" {

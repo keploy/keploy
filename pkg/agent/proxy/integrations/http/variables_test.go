@@ -23,11 +23,14 @@ import (
 // variable table.
 type varDb struct {
 	mockMemDb
-	perTest  []*models.Mock
-	session  []*models.Mock
-	table    variables.Table
-	consumed map[string]bool
+	perTest     []*models.Mock
+	session     []*models.Mock
+	table       variables.Table
+	consumed    map[string]bool
+	disarmExact bool
 }
+
+func (d *varDb) ExactMatchingArmed() bool { return !d.disarmExact }
 
 func (d *varDb) GetPerTestMocksInWindow() ([]*models.Mock, error) {
 	return append([]*models.Mock(nil), d.perTest...), nil
@@ -1009,7 +1012,7 @@ func TestVariables_ADeclarationKeployCannotFollowIsRefused(t *testing.T) {
 func TestVariables_SwitchOffTheBlockIsNotRead(t *testing.T) {
 	t.Setenv(provenswitch.Env, "0")
 	h := newHTTP()
-	db := &varDb{perTest: createAndReadBack("ord-rec-1")}
+	db := &varDb{perTest: createAndReadBack("ord-rec-1"), disarmExact: true}
 	// As on main: the exact pass answers a call that holds the recorded value,
 	// as recorded, and nothing is bound.
 	ok, stub, _ := matchVar(t, h, db, liveReq("POST", "/orders", `{"id":"ord-rec-1","item":"pen"}`))
@@ -1079,19 +1082,19 @@ func TestVariables_ABrokenDeclarationLeavesOtherCallsAlone(t *testing.T) {
 	}
 }
 
-// Under the switch a correlation written on a mock by any other means is not
-// honoured: an echo is a variable of its call.
+// Under exact matching, an app-made UUID in the request is matched and echoed
+// into the response by dynamic value matching.
 func TestVariables_ACorrelationIsNotHonouredUnderTheSwitch(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &mockMemDb{mocks: []*models.Mock{correlationMock(recUUID, true)}, updateUnFilteredReturn: true}
 	live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
-	_, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true, false, false, true, true)
+	ok, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true, false, false, true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stub != nil && strings.Contains(stub.Spec.HTTPResp.Body, newUUID) {
-		t.Fatalf("a correlation was honoured under the switch: %s", stub.Spec.HTTPResp.Body)
+	if !ok || stub == nil || !strings.Contains(stub.Spec.HTTPResp.Body, newUUID) || strings.Contains(stub.Spec.HTTPResp.Body, recUUID) {
+		t.Fatalf("expected dynamic value echo of %q, got ok=%v stub=%+v", newUUID, ok, stub)
 	}
 }
 
@@ -1928,14 +1931,14 @@ func TestVariables_AWrongHeaderTokenMissesThoughAnotherRecordingHasItAsALiteral(
 func TestVariables_ARefusedMockIsNoOtherHostsEvidence(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
-	bad := at(varMock("bad-on-store", "POST", "http://store/orders", `{"id":"r1"}`, 201, `{"id":"r1"}`,
-		models.MockVariables{"orderId": bindV("r1", "body.missing")}), 1)
-	good := at(varMock("plain-on-other", "POST", "http://other/orders", `{"id":"r1"}`, 201, `{"id":"r1"}`, nil), 1)
-	ok, stub, diag := matchVar(t, h, &varDb{perTest: []*models.Mock{bad, good}}, liveReq("POST", "http://other/orders", `{"id":"r1"}`))
+	bad := at(varMock("bad-on-store", "POST", "http://store/orders", `{"id":"alpha"}`, 201, `{"id":"alpha"}`,
+		models.MockVariables{"orderId": bindV("alpha", "body.missing")}), 1)
+	good := at(varMock("plain-on-other", "POST", "http://other/orders", `{"id":"alpha"}`, 201, `{"id":"alpha"}`, nil), 1)
+	ok, stub, diag := matchVar(t, h, &varDb{perTest: []*models.Mock{bad, good}}, liveReq("POST", "http://other/orders", `{"id":"alpha"}`))
 	if !ok || stub.Name != "plain-on-other" {
 		t.Fatalf("a call to host other was not answered by its own recording (ok=%v, diag %+v)", ok, diag)
 	}
-	ok, _, diag = matchVar(t, h, &varDb{perTest: []*models.Mock{bad, good}}, liveReq("POST", "http://other/orders", `{"id":"r2"}`))
+	ok, _, diag = matchVar(t, h, &varDb{perTest: []*models.Mock{bad, good}}, liveReq("POST", "http://other/orders", `{"id":"bravo"}`))
 	if ok {
 		t.Fatal("a call no recording is was answered")
 	}
@@ -1945,7 +1948,7 @@ func TestVariables_ARefusedMockIsNoOtherHostsEvidence(t *testing.T) {
 	if diag.live == nil || diag.live.host != "other" {
 		t.Fatalf("the miss does not name where the call went: %+v", diag.live)
 	}
-	ok, _, diag = matchVar(t, h, &varDb{perTest: []*models.Mock{bad}}, liveReq("POST", "http://store/orders", `{"id":"r1"}`))
+	ok, _, diag = matchVar(t, h, &varDb{perTest: []*models.Mock{bad}}, liveReq("POST", "http://store/orders", `{"id":"alpha"}`))
 	if p := wantProblem(t, ok, diag, "cannot be followed"); p.mock != "bad-on-store" {
 		t.Fatalf("evidence %+v, want bad-on-store's", p)
 	}
@@ -2026,10 +2029,10 @@ func TestVariables_KeployYmlNoiseWidensTheComparison(t *testing.T) {
 	// A call whose variable does not hold, which only an exact recording of
 	// that very call may answer: its body differs in a field keploy.yml's
 	// request-body noise names.
-	use := at(varMock("use", "POST", "http://store/confirm", `{"id":"ord-rec","ts":"t1"}`, 200, `{}`,
+	use := at(varMock("use", "POST", "http://store/confirm", `{"id":"ord-rec","ts":"alpha"}`, 200, `{}`,
 		models.MockVariables{"orderId": useV("ord-rec", []string{"body.id"})}), 2)
-	exact := at(varMock("exact", "POST", "http://store/confirm", `{"id":"ord-x","ts":"t1"}`, 200, `{}`, nil), 3)
-	confirm := liveReq("POST", "/confirm", `{"id":"ord-x","ts":"t9"}`)
+	exact := at(varMock("exact", "POST", "http://store/confirm", `{"id":"ord-x","ts":"alpha"}`, 200, `{}`, nil), 3)
+	confirm := liveReq("POST", "/confirm", `{"id":"ord-x","ts":"bravo"}`)
 	db := func() *varDb { return &varDb{perTest: []*models.Mock{use, exact}} }
 	if ok, stub := call(db(), confirm, nil, nil); ok {
 		t.Fatalf("a body differing outside noise was served %s", stub.Name)

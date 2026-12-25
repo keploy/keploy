@@ -221,11 +221,11 @@ func TestADeclaredClockIsReadUnderTheProvenSwitchOnly(t *testing.T) {
 		"mock-220": {{Rule: "pat-last-used-at", Kind: models.DeclaredSourceClock, Field: "body.data.lastUsedAt", Clock: plain}},
 	}, background: map[string]bool{"mock-220": true}}
 	t.Setenv("KEPLOY_PROVEN", "")
-	if got := clocksWith(m, declaredIn(db)); len(got) != 0 {
-		t.Fatalf("switch off: %v; want none", got)
+	if got := clocksWith(m, declaredIn(db)); len(got) != 1 || got["body.data.lastUsedAt"] != (models.ClockOffset{Res: time.Second}) {
+		t.Fatalf("default mode: %v; want body.data.lastUsedAt at a cut of 1s", got)
 	}
-	if got := declaredClockFields(m, declaredIn(db)); len(got) != 0 {
-		t.Fatalf("switch off: declared fields %v; want none", got)
+	if got := declaredClockFields(m, declaredIn(db)); len(got) != 1 || got["body.data.lastUsedAt"] != (models.ClockOffset{Res: time.Second}) {
+		t.Fatalf("default mode: declared fields %v; want body.data.lastUsedAt", got)
 	}
 	t.Setenv("KEPLOY_PROVEN", "1")
 	if got := clocksWith(m, declaredIn(db)); len(got) != 1 || got["body.data.lastUsedAt"] != (models.ClockOffset{Res: time.Second}) {

@@ -163,6 +163,7 @@ func TestAProvenOffLaxCallReadsOnlyItsPathsRecordings(t *testing.T) {
 			h := httpint.New(zap.NewNop())
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			defer mm.Close()
+			mm.SetExactMatching(true)
 			mocks := stageLax(mm, shape, n, at)
 			if shape == "urlnoise" {
 				mm.ServeExactTest("lax-urlnoise", mocks)
@@ -365,8 +366,8 @@ func TestAKeyedLaxPassReportsServedAsAnotherIdenticallyToWholeRead(t *testing.T)
 		}
 		pool = append(pool,
 			mkMock("mock-id", "GET", "/items/1001", "", "id-resp", 61),
-			mkMock("mock-ord-1", "POST", "/orders", `{"item":"a","qty":1,"ts":"r1"}`, "ord-1", 62),
-			mkMock("mock-ord-2", "POST", "/orders", `{"item":"b","qty":2,"ts":"r2"}`, "ord-2", 63),
+			mkMock("mock-ord-1", "POST", "/orders", `{"item":"a","qty":1,"ts":"alpha"}`, "ord-1", 62),
+			mkMock("mock-ord-2", "POST", "/orders", `{"item":"b","qty":2,"ts":"beta"}`, "ord-2", 63),
 			mkMock("mock-one", "POST", "/create", `{"k":"v"}`, "one-resp", 64),
 		)
 		return pool
@@ -440,7 +441,7 @@ func TestAKeyedLaxPassReportsServedAsAnotherIdenticallyToWholeRead(t *testing.T)
 			name:       "fuzzy_closest_of_several_bodies",
 			method:     "POST",
 			path:       "/orders",
-			body:       `{"item":"a","qty":1,"ts":"live"}`,
+			body:       `{"item":"a","qty":1,"ts":"gamma"}`,
 			wantResp:   "200 ord-1",
 			wantAnswer: models.AnswerClosestBody,
 			wantField:  "body.ts",
@@ -462,6 +463,8 @@ func TestAKeyedLaxPassReportsServedAsAnotherIdenticallyToWholeRead(t *testing.T)
 			defer keyed.Close()
 			whole := NewMockManager(nil, nil, zap.NewNop())
 			defer whole.Close()
+			keyed.SetExactMatching(true)
+			whole.SetExactMatching(true)
 			start, end := at.Add(-time.Second), at.Add(time.Minute)
 			keyed.SetMocksWithWindow(buildPool(), nil, start, end)
 			whole.SetMocksWithWindow(buildPool(), nil, start, end)

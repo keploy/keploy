@@ -89,24 +89,19 @@ func TestVariableMatch_AnotherParsersCallIsServedByTheVariablePass(t *testing.T)
 }
 
 // Recordings that declare no variables are the caller's to match: the pass
-// leaves them in Rest, and with the switch off it leaves the whole pool.
+// leaves them in Rest in both default and explicit proven mode.
 func TestVariableMatch_LeavesTheRestToTheCaller(t *testing.T) {
 	h := newHTTP()
 	plain := sqsSend("plain", "d", nil)
-	withVar := sqsSend("var", "dedup-rec", models.MockVariables{"dedup": bindV("dedup-rec", "body.MessageDeduplicationId")})
-	db := &varDb{perTest: []*models.Mock{plain, withVar}}
-	never := func(*models.Mock) bool { t.Fatal("consumed with the switch off"); return false }
+	db := &varDb{perTest: []*models.Mock{plain}}
+	never := func(*models.Mock) bool { t.Fatal("consumed a plain recording"); return false }
 
-	t.Setenv(provenswitch.Env, "")
-	res, err := h.VariableMatch(context.Background(), ReadVariableScope(db), sqsCall("x"), sdkNoise(), []*models.Mock{plain, withVar}, db, never, nil)
-	if err != nil || res.Outcome != VariableNone || len(res.Rest) != 2 {
-		t.Fatalf("with the switch off the pass ran: %+v, %v", res, err)
-	}
-
-	t.Setenv(provenswitch.Env, "1")
-	res, err = h.VariableMatch(context.Background(), ReadVariableScope(db), sqsCall("x"), sdkNoise(), []*models.Mock{plain}, db, never, nil)
-	if err != nil || res.Outcome != VariableNone || len(res.Rest) != 1 || res.Rest[0] != plain {
-		t.Fatalf("a pool with no variables was not left whole to the caller: %+v, %v", res, err)
+	for _, env := range []string{"", "1"} {
+		t.Setenv(provenswitch.Env, env)
+		res, err := h.VariableMatch(context.Background(), ReadVariableScope(db), sqsCall("x"), sdkNoise(), []*models.Mock{plain}, db, never, nil)
+		if err != nil || res.Outcome != VariableNone || len(res.Rest) != 1 || res.Rest[0] != plain {
+			t.Fatalf("env=%q: a pool with no variables was not left whole to the caller: %+v, %v", env, res, err)
+		}
 	}
 }
 
@@ -178,18 +173,16 @@ func TestVariableMatch_AnSDKCallIsFittedOutsideTheRequestNoise(t *testing.T) {
 	}
 }
 
-// The live destination is read once per request (PinLiveDestination), and
-// not at all with the switch off.
+// The live destination is read once per request (PinLiveDestination) under
+// default exact matching as well as explicit proven mode.
 func TestPinLiveDestination(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv(provenswitch.Env, "")
-	if PinLiveDestination(ctx, sqsCall("x")) != ctx {
-		t.Fatal("the destination was pinned with the switch off")
-	}
-	t.Setenv(provenswitch.Env, "1")
-	pinned := PinLiveDestination(ctx, sqsCall("x"))
-	if _, ok := pinned.Value(liveDestKey{}).(destination); !ok {
-		t.Fatal("the destination was not pinned under the switch")
+	for _, env := range []string{"", "1"} {
+		t.Setenv(provenswitch.Env, env)
+		pinned := PinLiveDestination(ctx, sqsCall("x"))
+		if _, ok := pinned.Value(liveDestKey{}).(destination); !ok {
+			t.Fatalf("env=%q: the destination was not pinned", env)
+		}
 	}
 }
 

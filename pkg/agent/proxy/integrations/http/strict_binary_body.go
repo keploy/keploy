@@ -56,7 +56,14 @@ func isBinaryBody(mt string, body []byte) bool {
 // served in recorded order with one per-set notice ("binary body differs, not
 // compared").
 func strictBinaryBodyFits(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise) ([]*models.Mock, error) {
+	return strictBinaryBodyFitsIndexed(ctx, input, live, pool, nil, nil, n, nil)
+}
+
+func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destination, pool []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, dynIx *dynamicPoolBucketIndex) ([]*models.Mock, error) {
 	if input == nil || len(input.body) == 0 {
+		return nil, nil
+	}
+	if dynIx != nil && !dynIx.hasBinaryBody {
 		return nil, nil
 	}
 	liveCT := input.header.Get("Content-Type")
@@ -72,6 +79,70 @@ func strictBinaryBodyFits(ctx context.Context, input *req, live destination, poo
 
 	sieve := newStrictSieve(input, n)
 	hasEnv := envrewrite.Active(ctx)
+	if dynIx != nil && !hasEnv && input.url != nil && len(dynIx.wildBucket(input.method)) == 0 {
+		pk, bucket := dynIx.exactPathBucket(input.method, input.url.Path, n)
+		if len(bucket) == 0 {
+			return nil, nil
+		}
+		cs, hasCursor := mockDb.(integrations.MockCursor)
+		_, testStamp, _ := dynamicValBindingsFor(mockDb)
+		cursorKey := "bin:" + pk
+		start := dynIx.getCursor(testStamp, cursorKey)
+		if start > len(bucket) {
+			start = len(bucket)
+		}
+		scanSlice := func(sl []*models.Mock, offset int) ([]*models.Mock, error) {
+			var out []*models.Mock
+			for i, m := range sl {
+				if i&63 == 0 && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if m == nil || m.Spec.HTTPReq == nil {
+					continue
+				}
+				isOwn := own == nil || own(m)
+				if hasCursor && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) > 0 {
+					if offset+i >= start && len(out) == 0 {
+						dynIx.advanceCursor(testStamp, cursorKey, offset+i+1)
+					}
+					continue
+				}
+				if strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart) {
+					out = append(out, m)
+					if (isOwn || (!integrations.ExactServing(mockDb) && m.TestModeInfo.Lifetime == models.LifetimePerTest)) && sameDestination(live, recordedDestination(m)) {
+						cls, _, _ := classifyLoginForMock(input, m, n)
+						if cls != loginOtherKnown {
+							if offset+i >= start {
+								dynIx.advanceCursor(testStamp, cursorKey, offset+i+1)
+							}
+							return out, nil
+						}
+					}
+				}
+			}
+			return out, nil
+		}
+		if fits, err := scanSlice(bucket[start:], start); err != nil || len(fits) > 0 {
+			return fits, err
+		}
+		if start > 0 {
+			var fallback []*models.Mock
+			for _, m := range bucket[:start] {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if m == nil || m.Spec.HTTPReq == nil {
+					continue
+				}
+				if strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart) {
+					fallback = append(fallback, m)
+				}
+			}
+			return fallback, nil
+		}
+		return nil, nil
+	}
+
 	seen := make(map[*models.Mock]struct{}, len(pool))
 	var fits []*models.Mock
 

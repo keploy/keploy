@@ -10,6 +10,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.uber.org/zap"
 )
 
 const (
@@ -222,11 +223,11 @@ func (h *HTTP) strictServeMaskedPathFits(ctx context.Context, input *req, live d
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
 	}
-	h.emitMaskedPathNoticeOnce(mockDb)
+	h.emitMaskedPathNoticeOnce(mockDb, input, served)
 	return served, nil, false, nil
 }
 
-func (h *HTTP) emitMaskedPathNoticeOnce(mockDb integrations.MockMemDb) {
+func (h *HTTP) emitMaskedPathNoticeOnce(mockDb integrations.MockMemDb, input *req, served *models.Mock) {
 	if h.Logger == nil {
 		return
 	}
@@ -234,7 +235,9 @@ func (h *HTTP) emitMaskedPathNoticeOnce(mockDb integrations.MockMemDb) {
 	if pairs == nil {
 		return
 	}
-	if pairs.EmitNoticeOnce("masked_path") {
-		h.Logger.Info("http: served PII-masked recording with one differing URL segment or query value")
+	route := noticeRouteKey(input, served)
+	if pairs.EmitNoticeOnce("masked_path:" + route) {
+		h.Logger.Info("http: served PII-masked recording with one differing URL segment or query value",
+			zap.String("route", route))
 	}
 }

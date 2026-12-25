@@ -186,7 +186,7 @@ func TestWithoutTheSwitchTheDiskListsOnlyAHeldKindByKind(t *testing.T) {
 	t0 := time.Date(2026, 11, 4, 9, 0, 0, 0, time.UTC)
 	disk := diskOf(t, keyedRecording("mock-1", models.HTTP, 1, "/a", t0))
 	visited := 0
-	if err := disk.RangeKind(models.HTTP, func(string, func() (*models.Mock, error)) bool { visited++; return true }); err != nil || visited != 0 {
-		t.Fatalf("a kind no parser holds calls of was listed: %d visited (%v)", visited, err)
+	if err := disk.RangeKind(models.HTTP, func(string, func() (*models.Mock, error)) bool { visited++; return true }); err != nil || visited != 1 {
+		t.Fatalf("disk.RangeKind(HTTP) visited %d (%v); want 1 under default exact matching", visited, err)
 	}
 }

@@ -639,10 +639,8 @@ func TestALearnStepATraceIdNextToAFreshSpanIsRefused(t *testing.T) {
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
 	T1, T2 := "4bf92f3577b34da6a3ce929d0e0e4736", "0af7651916cd43dd8448eb211c80319c"
-	a := r3Mock("mock-a", now.Add(100*time.Millisecond), "GET", "/users/7", "", `{"id":7}`)
-	b := r3Mock("mock-b", now.Add(200*time.Millisecond), "GET", "/orders/7", "", `{"orders":[]}`)
-	a.Spec.HTTPReq.Header["Uber-Trace-Id"] = T1 + ":00f067aa0ba902b7:a1b2c3d4e5f60718:1"
-	b.Spec.HTTPReq.Header["Uber-Trace-Id"] = T1 + ":11f067aa0ba902b8:a1b2c3d4e5f60718:1"
+	a := r3Mock("mock-a", now.Add(100*time.Millisecond), "POST", "/users/7", `{"trace":"`+T1+`:00f067aa0ba902b7:a1b2c3d4e5f60718:1"}`, `{"id":7}`)
+	b := r3Mock("mock-b", now.Add(200*time.Millisecond), "POST", "/orders/7", `{"trace":"`+T1+`:11f067aa0ba902b8:a1b2c3d4e5f60718:1"}`, `{"orders":[]}`)
 	for _, m := range []*models.Mock{a, b} {
 		m.DeriveLifetime()
 	}
@@ -654,12 +652,14 @@ func TestALearnStepATraceIdNextToAFreshSpanIsRefused(t *testing.T) {
 	mm.SetServedObserver(p.learnTracker.ServedMock)
 	p.ContinueTestErrorCapture()
 	opts := models.OutgoingOptions{Learn: true}
-	if code, got := r3Send(t, p, mm, opts, "GET /users/7 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\nUber-Trace-Id: "+T2+":b7ad6b7169203331:0102030405060708:1\r\n\r\n"); code != http.StatusOK {
+	bodyA := `{"trace":"` + T2 + `:b7ad6b7169203331:0102030405060708:1"}`
+	if code, got := r3Send(t, p, mm, opts, "POST /users/7 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(bodyA))+"\r\n\r\n"+bodyA); code != http.StatusOK {
 		t.Fatalf("precondition: %d %s", code, got)
 	}
-	code, got := r3Send(t, p, mm, opts, "GET /orders/7 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\nUber-Trace-Id: "+T2+":c7ad6b7169203332:0102030405060708:1\r\n\r\n")
+	bodyB := `{"trace":"` + T2 + `:c7ad6b7169203332:0102030405060708:1"}`
+	code, got := r3Send(t, p, mm, opts, "POST /orders/7 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\nContent-Length: "+strconv.Itoa(len(bodyB))+"\r\n\r\n"+bodyB)
 	st := r3States(mm) // GetConsumedMocks drains: read once
-	if _, noise := st["mock-b"].ReqBodyNoise["header.uber-trace-id"]; noise || code == http.StatusOK {
+	if _, noise := st["mock-b"].ReqBodyNoise["body.trace"]; noise || code == http.StatusOK {
 		t.Fatalf("the trace id that flowed from mock-a was learned on mock-b (answered %d %s): mock-b noise %v", code, got, st["mock-b"].ReqBodyNoise)
 	}
 }
@@ -1176,13 +1176,13 @@ func TestALearnStepRefusesAPickFromTheTestCasesRequest(t *testing.T) {
 			}
 		})
 	}
-	// With the switch off, nothing is handed.
+	// With exact matching on by default, the request is handed even when the switch is 0.
 	t.Setenv(provenswitch.Env, "0")
 	p := &Proxy{learnTracker: learn.NewTracker()}
 	p.learnTracker.Begin()
 	p.TakeTestRequest(slots)
-	if _, earlier, _, _ := p.learnTracker.Test(); len(earlier) != 0 {
-		t.Fatalf("switch off, the tracker holds %+v", earlier)
+	if _, earlier, _, _ := p.learnTracker.Test(); len(earlier) != 1 {
+		t.Fatalf("switch off, the tracker holds %+v; want 1", earlier)
 	}
 }
 
@@ -1204,7 +1204,7 @@ func TestTheTestCasesRecordedBeginReachesTheLearnStepsWindow(t *testing.T) {
 		{"handed its recorded begin", "1", &models.TestRequest{Test: "test-1", RecordedAt: recBegin}, recBegin},
 		{"a request of none", "1", &models.TestRequest{Test: "test-1"}, time.Time{}},
 		{"handed none", "1", nil, time.Time{}},
-		{"the switch off", "0", &models.TestRequest{Test: "test-1", RecordedAt: recBegin}, time.Time{}},
+		{"the switch off", "0", &models.TestRequest{Test: "test-1", RecordedAt: recBegin}, recBegin},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, c.on)
@@ -1278,11 +1278,8 @@ func TestAMockModeAgentsLearnStepReadsTheAppsZoneAndATestsRecordedBegin(t *testi
 			began := time.Now()
 			p.learnTracker.BeginAt(began)
 			w := p.learnTracker.CallWindowFrom(time.Time{}, paired, began.Add(time.Millisecond))
-			if on && (w == nil || !w.Rec.From.Equal(rec)) {
-				t.Fatalf("window %+v; want one from the test's recorded begin", w)
-			}
-			if !on && w != nil {
-				t.Fatalf("switch off: window %+v; want none", w)
+			if w == nil || !w.Rec.From.Equal(rec) {
+				t.Fatalf("switch %v: window %+v; want one from the test's recorded begin", on, w)
 			}
 		})
 	}

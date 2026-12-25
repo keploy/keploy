@@ -665,7 +665,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 	}
 	if len(claimDetected) > 0 {
 		if _, dry := mockDb.(answeredOnly); !dry {
-			h.emitNoiseDetectNoticeOnce(mockDb, claimDetected)
+			h.emitNoiseDetectNoticeOnce(mockDb, input, served, claimDetected)
 		}
 	}
 	return served, nil, false, nil
@@ -675,12 +675,13 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 // recording is served via --mock-noise-detection (naming field paths only,
 // never request values). Dry-match / moved heldScope stores return nil from
 // headerPreferencePairsFor and emit nothing.
-func (h *HTTP) emitNoiseDetectNoticeOnce(mockDb integrations.MockMemDb, detected map[string][]string) {
+func (h *HTTP) emitNoiseDetectNoticeOnce(mockDb integrations.MockMemDb, input *req, served *models.Mock, detected map[string][]string) {
 	if h.Logger == nil || len(detected) == 0 {
 		return
 	}
 	pairs := h.headerPreferencePairsFor(mockDb)
-	if pairs == nil || !pairs.EmitNoticeOnce("noise_detect") {
+	route := noticeRouteKey(input, served)
+	if pairs == nil || !pairs.EmitNoticeOnce("noise_detect:"+route) {
 		return
 	}
 	fields := make([]string, 0, len(detected))
@@ -689,5 +690,6 @@ func (h *HTTP) emitNoiseDetectNoticeOnce(mockDb integrations.MockMemDb, detected
 	}
 	sort.Strings(fields)
 	h.Logger.Info("http: learned dynamic request-body noise under --mock-noise-detection",
+		zap.String("route", route),
 		zap.Strings("fields", fields))
 }

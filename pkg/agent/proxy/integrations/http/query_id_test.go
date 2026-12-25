@@ -45,30 +45,34 @@ func TestAnotherIDInTheQueryIsNamedAndItsNoiseMakesTheRecordingItsOwn(t *testing
 		name, rec, live string
 		differs         []string
 		entries         []string
+		strictMiss      bool
 	}{
-		{"a uuid query id", "/orders?id=" + queryUUID1 + "&keploy-run=1", "/orders?id=" + queryUUID2 + "&keploy-run=2", []string{"url.query.id"}, []string{uuid}},
-		{"a 14-digit query id", "/orders?id=12345678901234", "/orders?id=98765432109876", []string{"url.query.id"}, []string{`^[0-9]{10,}$`}},
-		{"a path id and a query uuid", "/users/1?v=" + queryUUID1, "/users/3?v=" + queryUUID2, []string{"url.path.1", "url.query.v"}, []string{`^/users/[0-9]+$`, uuid}},
-		{"a token id beside a page that is the same", "/orders?page=2&ref=ord_8ab071aa4d5a130a", "/orders?page=2&ref=ord_dcce109751713323", []string{"url.query.ref"}, []string{ordHex16}},
-		{"a Stripe-like customer query id", "/customers?id=cus_NffrFeUfNV2Hib", "/customers?id=cus_Qa1b2C3d4E5f6G", []string{"url.query.id"}, []string{cusAlnum14}},
-		{"two uuid ids, one entry", "/orders?a=" + queryUUID1 + "&b=" + queryUUID1, "/orders?a=" + queryUUID2 + "&b=" + queryUUID2, []string{"url.query.a", "url.query.b"}, []string{uuid}},
-		{"a repeated parameter, one member differs", "/orders?tag=a&tag=" + queryUUID1, "/orders?tag=" + queryUUID2 + "&tag=a", []string{"url.query.tag"}, []string{uuid}},
-		{"a uuid query id beside a Keploy parameter in capitals", "/orders?id=" + queryUUID1 + "&Keploy-Run=1", "/orders?id=" + queryUUID2 + "&Keploy-Run=2", []string{"url.query.id"}, []string{uuid}},
-		{"a repeated parameter, a long number the same in both", "/orders?tag=12345678901234&tag=" + queryUUID1, "/orders?tag=" + queryUUID2 + "&tag=12345678901234", []string{"url.query.tag"}, []string{uuid}},
-		{"a repeated parameter of a uuid and a token", "/orders?tag=ord_8ab071aa4d5a130a&tag=" + queryUUID1, "/orders?tag=" + queryUUID2 + "&tag=ord_dcce109751713323", []string{"url.query.tag"}, []string{uuid, ordHex16}},
-		{"a path id alone", "/users/1", "/users/3", []string{"url.path.1"}, []string{`^/users/[0-9]+$`}},
-		{"a value that holds a comma, the same in both", "/orders?id=" + queryUUID1 + "&tag=a%2C%20b", "/orders?id=" + queryUUID2 + "&tag=a%2C%20b", []string{"url.query.id"}, []string{uuid}},
-		{"a query parameter named as a path place", "/users/1?a=" + queryUUID1 + "&url.path.1=12345678901234", "/users/3?a=" + queryUUID2 + "&url.path.1=98765432109876", []string{"url.path.1", "url.query.a", "url.query.url.path.1"}, []string{`^/users/[0-9]+$`, uuid, `^[0-9]{10,}$`}},
+		{"a uuid query id", "/orders?id=" + queryUUID1 + "&keploy-run=1", "/orders?id=" + queryUUID2 + "&keploy-run=2", []string{"url.query.id"}, []string{uuid}, false},
+		{"a 14-digit query id", "/orders?id=12345678901234", "/orders?id=98765432109876", []string{"url.query.id"}, []string{`^[0-9]{10,}$`}, true},
+		{"a path id and a query uuid", "/users/1?v=" + queryUUID1, "/users/3?v=" + queryUUID2, []string{"url.path.1", "url.query.v"}, []string{`^/users/[0-9]+$`, uuid}, true},
+		{"a token id beside a page that is the same", "/orders?page=2&ref=ord_8ab071aa4d5a130a", "/orders?page=2&ref=ord_dcce109751713323", []string{"url.query.ref"}, []string{ordHex16}, false},
+		{"a Stripe-like customer query id", "/customers?id=cus_NffrFeUfNV2Hib", "/customers?id=cus_Qa1b2C3d4E5f6G", []string{"url.query.id"}, []string{cusAlnum14}, false},
+		{"two uuid ids, one entry", "/orders?a=" + queryUUID1 + "&b=" + queryUUID1, "/orders?a=" + queryUUID2 + "&b=" + queryUUID2, []string{"url.query.a", "url.query.b"}, []string{uuid}, false},
+		{"a repeated parameter, one member differs", "/orders?tag=a&tag=" + queryUUID1, "/orders?tag=" + queryUUID2 + "&tag=a", []string{"url.query.tag"}, []string{uuid}, false},
+		{"a uuid query id beside a Keploy parameter in capitals", "/orders?id=" + queryUUID1 + "&Keploy-Run=1", "/orders?id=" + queryUUID2 + "&Keploy-Run=2", []string{"url.query.id"}, []string{uuid}, false},
+		{"a repeated parameter, a long number the same in both", "/orders?tag=12345678901234&tag=" + queryUUID1, "/orders?tag=" + queryUUID2 + "&tag=12345678901234", []string{"url.query.tag"}, []string{uuid}, false},
+		{"a repeated parameter of a uuid and a token", "/orders?tag=ord_8ab071aa4d5a130a&tag=" + queryUUID1, "/orders?tag=" + queryUUID2 + "&tag=ord_dcce109751713323", []string{"url.query.tag"}, []string{uuid, ordHex16}, false},
+		{"a path id alone", "/users/1", "/users/3", []string{"url.path.1"}, []string{`^/users/[0-9]+$`}, true},
+		{"a value that holds a comma, the same in both", "/orders?id=" + queryUUID1 + "&tag=a%2C%20b", "/orders?id=" + queryUUID2 + "&tag=a%2C%20b", []string{"url.query.id"}, []string{uuid}, false},
+		{"a query parameter named as a path place", "/users/1?a=" + queryUUID1 + "&url.path.1=12345678901234", "/users/3?a=" + queryUUID2 + "&url.path.1=98765432109876", []string{"url.path.1", "url.query.a", "url.query.url.path.1"}, []string{`^/users/[0-9]+$`, uuid, `^[0-9]{10,}$`}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := func(t *testing.T, h *HTTP) *mockMemDb {
-				return &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-					recordedAs(t, h, "mock-a", 1, getTarget(tc.rec), jsonAnswer(200, `{"order":"A"}`), nil),
-				}}
+			db := func(t *testing.T, h *HTTP, armed bool) *exactMatchingMockReplayDb {
+				return &exactMatchingMockReplayDb{
+					mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+						recordedAs(t, h, "mock-a", 1, getTarget(tc.rec), jsonAnswer(200, `{"order":"A"}`), nil),
+					}},
+					armed: armed,
+				}
 			}
 			setProven(t, false)
 			h := newHTTP()
-			got := serveReported(t, h, db(t, h), getTarget(tc.live))
+			got := serveReported(t, h, db(t, h, false), getTarget(tc.live))
 			a := got.answers()
 			if got.status != 200 || got.body != `{"order":"A"}` || len(a) != 1 || a[0].Answer != models.AnswerOtherID {
 				t.Fatalf("%s got %d %q with answer reports %+v, want the recording served and reported %q", tc.live, got.status, got.body, a, models.AnswerOtherID)
@@ -97,15 +101,22 @@ func TestAnotherIDInTheQueryIsNamedAndItsNoiseMakesTheRecordingItsOwn(t *testing
 			for _, proven := range []bool{false, true} {
 				setProven(t, proven)
 				h := newHTTP()
-				own := serveReportedWith(t, h, db(t, h), models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}, getTarget(tc.live))
+				own := serveReportedWith(t, h, db(t, h, proven), models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}, getTarget(tc.live))
 				if own.status != 200 || own.body != `{"order":"A"}` || len(own.reports) != 0 {
 					t.Errorf("proven=%v: with keploy.yml's url %v, %s got %d %q with reports %+v, want the recording as its own and none", proven, noise, tc.live, own.status, own.body, own.reports)
 				}
 			}
 			setProven(t, true)
 			h = newHTTP()
-			if miss := serveReported(t, h, db(t, h), getTarget(tc.live)); miss.status == 200 || len(miss.answers()) != 0 {
-				t.Errorf("under the switch %s got %d %q with answer reports %+v, want a miss", tc.live, miss.status, miss.body, miss.answers())
+			res := serveReported(t, h, db(t, h, true), getTarget(tc.live))
+			if tc.strictMiss {
+				if res.status == 200 || len(res.answers()) != 0 {
+					t.Errorf("under exact matching %s got %d %q with answer reports %+v, want a miss", tc.live, res.status, res.body, res.answers())
+				}
+			} else {
+				if res.status != 200 || len(res.answers()) != 0 {
+					t.Errorf("under exact matching %s got %d %q with answer reports %+v, want served cleanly", tc.live, res.status, res.body, res.answers())
+				}
 			}
 		})
 	}
@@ -120,17 +131,20 @@ func TestAnotherIDInTheQueryIsNamedAndItsNoiseMakesTheRecordingItsOwn(t *testing
 func TestAnotherIDInTheQueryIsNamedOutsideTheURLNoiseKeployYmlHolds(t *testing.T) {
 	user := map[string][]string{"^t[0-9]+$": {}}
 	rec, live := "/orders?at=t1&id="+queryUUID1, "/orders?at=t2&id="+queryUUID2
-	db := func(t *testing.T, h *HTTP) *mockMemDb {
-		return &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-			recordedAs(t, h, "mock-a", 1, getTarget(rec), jsonAnswer(200, `{"order":"A"}`), nil),
-		}}
+	db := func(t *testing.T, h *HTTP, armed bool) *exactMatchingMockReplayDb {
+		return &exactMatchingMockReplayDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+				recordedAs(t, h, "mock-a", 1, getTarget(rec), jsonAnswer(200, `{"order":"A"}`), nil),
+			}},
+			armed: armed,
+		}
 	}
 	with := func(noise map[string][]string) models.OutgoingOptions {
 		return models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}
 	}
 	setProven(t, false)
 	h := newHTTP()
-	got := serveReportedWith(t, h, db(t, h), with(user), getTarget(live))
+	got := serveReportedWith(t, h, db(t, h, false), with(user), getTarget(live))
 	a := got.answers()
 	if got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerOtherID {
 		t.Fatalf("%s got %d with answer reports %+v, want the recording served and reported %q", live, got.status, a, models.AnswerOtherID)
@@ -146,14 +160,14 @@ func TestAnotherIDInTheQueryIsNamedOutsideTheURLNoiseKeployYmlHolds(t *testing.T
 	for _, proven := range []bool{false, true} {
 		setProven(t, proven)
 		h := newHTTP()
-		if own := serveReportedWith(t, h, db(t, h), with(entries), getTarget(live)); own.status != 200 || len(own.reports) != 0 {
+		if own := serveReportedWith(t, h, db(t, h, proven), with(entries), getTarget(live)); own.status != 200 || len(own.reports) != 0 {
 			t.Errorf("proven=%v: with keploy.yml's url %v, %s got %d with reports %+v, want the recording as its own and none", proven, entries, live, own.status, own.reports)
 		}
 	}
 	setProven(t, true)
 	h = newHTTP()
-	if miss := serveReportedWith(t, h, db(t, h), with(user), getTarget(live)); miss.status == 200 || len(miss.answers()) != 0 {
-		t.Errorf("under the switch %s got %d with answer reports %+v, want a miss", live, miss.status, miss.answers())
+	if res := serveReportedWith(t, h, db(t, h, true), with(user), getTarget(live)); res.status != 200 || len(res.answers()) != 0 {
+		t.Errorf("under exact matching %s got %d with answer reports %+v, want served cleanly", live, res.status, res.answers())
 	}
 }
 
@@ -259,9 +273,12 @@ func TestTokenQueryIDWithSlashSuggestsRecordAloneAndNeverMasksPaths(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			setProven(t, false)
 			h := newHTTP()
-			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-				recordedAs(t, h, "mock-a", 1, getTarget(tc.rec), jsonAnswer(200, `{"order":"A"}`), nil),
-			}}
+			db := &exactMatchingMockReplayDb{
+				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+					recordedAs(t, h, "mock-a", 1, getTarget(tc.rec), jsonAnswer(200, `{"order":"A"}`), nil),
+				}},
+				armed: false,
+			}
 			got := serveReported(t, h, db, getTarget(tc.live))
 			a := got.answers()
 			if len(a) != 1 || a[0].Answer != models.AnswerOtherID || !slices.Equal(a[0].Differs, tc.differs) {
@@ -292,12 +309,15 @@ func TestConfinedTokenQueryIDEntryNeverMasksWordsEnumsOrPaths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setProven(t, false)
 			h := newHTTP()
-			dbA := func(t *testing.T, h *HTTP) *mockMemDb {
-				return &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-					recordedAs(t, h, "mock-a", 1, getTarget(tc.rec), jsonAnswer(200, `{"ok":true}`), nil),
-				}}
+			dbA := func(t *testing.T, h *HTTP, armed bool) *exactMatchingMockReplayDb {
+				return &exactMatchingMockReplayDb{
+					mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+						recordedAs(t, h, "mock-a", 1, getTarget(tc.rec), jsonAnswer(200, `{"ok":true}`), nil),
+					}},
+					armed: armed,
+				}
 			}
-			a := serveReported(t, h, dbA(t, h), getTarget(tc.live)).answers()
+			a := serveReported(t, h, dbA(t, h, false), getTarget(tc.live)).answers()
 			if len(a) != 1 || a[0].Answer != models.AnswerOtherID {
 				t.Fatalf("step1: %+v", a)
 			}
@@ -308,7 +328,7 @@ func TestConfinedTokenQueryIDEntryNeverMasksWordsEnumsOrPaths(t *testing.T) {
 				setProven(t, proven)
 				// A third id of the exact same shape is answered as its own.
 				h := newHTTP()
-				own := serveReportedWith(t, h, dbA(t, h), opts, getTarget(tc.third))
+				own := serveReportedWith(t, h, dbA(t, h, proven), opts, getTarget(tc.third))
 				if own.status != 200 || len(own.reports) != 0 {
 					t.Errorf("proven=%v third id %s: got %d reports=%d; want 200 with no report", proven, tc.third, own.status, len(own.reports))
 				}
@@ -320,9 +340,12 @@ func TestConfinedTokenQueryIDEntryNeverMasksWordsEnumsOrPaths(t *testing.T) {
 					{tc.letterRec, tc.letterLive},
 				} {
 					h := newHTTP()
-					dbOther := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-						recordedAs(t, h, "mock-other", 1, getTarget(pair.rec), jsonAnswer(200, `{"hit":"other"}`), nil),
-					}}
+					dbOther := &exactMatchingMockReplayDb{
+						mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+							recordedAs(t, h, "mock-other", 1, getTarget(pair.rec), jsonAnswer(200, `{"hit":"other"}`), nil),
+						}},
+						armed: proven,
+					}
 					got := serveReportedWith(t, h, dbOther, opts, getTarget(pair.live))
 					if got.status == 200 {
 						t.Errorf("proven=%v noise %v falsely matched %s against %s (%d %q reports=%d)", proven, noise, pair.live, pair.rec, got.status, got.body, len(got.reports))
@@ -388,19 +411,23 @@ func TestDigitCorePatternCoversEveryDigitPositionAndRejectsLetterOnly(t *testing
 func TestTokenQueryIDEntryNeverMasksNonIDValuesInEitherMode(t *testing.T) {
 	for _, tc := range []struct {
 		name, idRec, idLive, wordRec, wordLive string
+		strictUnclear                          bool
 	}{
-		{"email fixed length", "alice2024x@example.com", "bobby1999y@example.com", "christophe@example.com", "alexandria@example.com"},
-		{"email varying length", "alice2024@example.com", "bob77abcdefgh@example.com", "christopher@example.com", "margaretha@example.com"},
-		{"file name", "report2024abc.pdf", "invoice99xyz1.pdf", "annualsummary.pdf", "quarterlyplan.pdf"},
-		{"field label", "author:alice2024x", "author:bobby1999y", "author:christophe", "author:alexandria"},
-		{"hostname", "ab12cd34ef.svc.local", "zz98yy76xx.svc.local", "frontendxy.svc.local", "backendabc.svc.local"},
+		{"email fixed length", "alice2024x@example.com", "bobby1999y@example.com", "christophe@example.com", "alexandria@example.com", false},
+		{"email varying length", "alice2024@example.com", "bob77abcdefgh@example.com", "christopher@example.com", "margaretha@example.com", false},
+		{"file name", "report2024abc.pdf", "invoice99xyz1.pdf", "annualsummary.pdf", "quarterlyplan.pdf", true},
+		{"field label", "author:alice2024x", "author:bobby1999y", "author:christophe", "author:alexandria", true},
+		{"hostname", "ab12cd34ef.svc.local", "zz98yy76xx.svc.local", "frontendxy.svc.local", "backendabc.svc.local", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setProven(t, false)
 			h := newHTTP()
-			db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-				recordedAs(t, h, "m", 1, getTarget("/users?v="+url.QueryEscape(tc.idRec)), jsonAnswer(200, `{}`), nil),
-			}}
+			db := &exactMatchingMockReplayDb{
+				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+					recordedAs(t, h, "m", 1, getTarget("/users?v="+url.QueryEscape(tc.idRec)), jsonAnswer(200, `{}`), nil),
+				}},
+				armed: false,
+			}
 			a := serveReported(t, h, db, getTarget("/users?v="+url.QueryEscape(tc.idLive))).answers()
 			if len(a) != 1 || a[0].Answer != models.AnswerOtherID {
 				t.Fatalf("step1: %+v", a)
@@ -409,13 +436,28 @@ func TestTokenQueryIDEntryNeverMasksNonIDValuesInEitherMode(t *testing.T) {
 			if strings.Contains(a[0].NextSteps, "test.globalNoise.global.url: ") {
 				noise = keployYmlGlobalNoise(t, a[0].NextSteps, "url")["url"]
 			}
+			for pat := range noise {
+				re := regexp.MustCompile(pat)
+				if re.MatchString(tc.wordRec) || re.MatchString(tc.wordLive) {
+					t.Errorf("emitted url-noise entry %q matched non-id word pair (%q, %q)", pat, tc.wordRec, tc.wordLive)
+				}
+			}
 			for _, proven := range []bool{false, true} {
 				setProven(t, proven)
 				h := newHTTP()
-				dbW := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-					recordedAs(t, h, "mock-w", 1, getTarget("/users?v="+url.QueryEscape(tc.wordRec)), jsonAnswer(200, `{"who":"`+tc.wordRec+`"}`), nil),
-				}}
+				dbW := &exactMatchingMockReplayDb{
+					mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+						recordedAs(t, h, "mock-w", 1, getTarget("/users?v="+url.QueryEscape(tc.wordRec)), jsonAnswer(200, `{"who":"`+tc.wordRec+`"}`), nil),
+					}},
+					armed: proven,
+				}
 				got := serveReportedWith(t, h, dbW, models.OutgoingOptions{NoiseConfig: map[string]map[string][]string{"url": noise}}, getTarget("/users?v="+url.QueryEscape(tc.wordLive)))
+				if proven && tc.strictUnclear {
+					if got.status != 200 {
+						t.Errorf("proven=true: unclear pair (%s, %s) got %d; want 200", tc.wordRec, tc.wordLive, got.status)
+					}
+					continue
+				}
 				if got.status == 200 {
 					t.Errorf("proven=%v: %s falsely answered with %s under entry %v (%d %q reports=%d)", proven, tc.wordLive, tc.wordRec, noise, got.status, got.body, len(got.reports))
 				}

@@ -82,6 +82,12 @@ type HTTP struct {
 	// strictIx is the strict pass's index of the last staging generation, or
 	// shared part of an open test's reads, a strict call read (strictIndex).
 	strictIx strictIndexes
+	// dynPoolIx caches per-(method, path) buckets and forward-only cursors for
+	// dynamic, binary, and masked-path strict matching on the current pool.
+	dynPoolIx dynamicPoolIndexCache
+	// nonExactStrictIx caches a revision-keyed strictIndex for SetExactMatching
+	// stores that do not install an exactView (such as mock replay).
+	nonExactStrictIx nonExactStrictIndexCache
 	// outsidePoolIx caches the outside-of-test HTTP pool keyed by
 	// integrations.OutsidePoolRevision(models.HTTP), ordered by recordedBefore,
 	// so start-up and gap calls do not scan the whole pool on every call.

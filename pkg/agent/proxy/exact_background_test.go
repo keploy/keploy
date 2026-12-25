@@ -60,13 +60,11 @@ func TestTodaysRulesShowNoBackground(t *testing.T) {
 	if s := mm.SpentBackground(models.HTTP); s != nil {
 		t.Fatalf("today's rules show a spent background: %v", exactNames(s))
 	}
-	// Nor does a set staged under the background rules without the proven switch.
+	// Under default exact matching, the background rules apply even when the switch is unset.
 	t.Setenv(provenswitch.Env, "")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
-	if b := mm.Background(models.HTTP); b != nil {
-		t.Fatalf("the background rules apply without the switch: %v", exactNames(b))
-	}
+	equalNames(t, "the background with switch unset", mm.Background(models.HTTP), "w-boot", "pool")
 }
 
 // Under the background rules the pool answers in a test too, after the test's own and
@@ -154,14 +152,12 @@ func TestPairingIsOffWithoutLearn(t *testing.T) {
 	if mm.ClaimPairing(ms["other"]) {
 		t.Fatal("today's rules claim a pairing")
 	}
-	// Nor without the switch.
+	// Under default exact matching, pairing stays enabled when the switch is unset.
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
 	t.Setenv(provenswitch.Env, "")
 	mm.SetPairing(true)
-	if c := mm.PairingCandidates(models.HTTP); c != nil {
-		t.Fatalf("a session without the switch has pairing candidates: %v", exactNames(c))
-	}
+	equalNames(t, "the candidates with Learn and switch unset", mm.PairingCandidates(models.HTTP), "other")
 }
 
 // Once the set's learn step has ended (SetLearnEnded: a retry cycle of
@@ -239,12 +235,12 @@ func TestAStagingReadsItsSetsRulesBeforeItsBackgroundIsNamed(t *testing.T) {
 	if integrations.S12Background(mm) {
 		t.Fatal("an unmarked set's staging reads the set as served by the background rules")
 	}
-	// And so does a marked one without the switch.
+	// Under default exact matching, a marked staging reads under background rules even when the switch is unset.
 	t.Setenv(provenswitch.Env, "")
 	mm.StageExactBackground(models.RecordedWithS12Routing)
 	mm.ServeExactPool(models.PoolKeyNone, nil)
-	if integrations.S12Background(mm) {
-		t.Fatal("without the switch a marked set's staging reads the set as served by the background rules")
+	if !integrations.S12Background(mm) {
+		t.Fatal("without the switch a marked set's staging did not read the set as served by the background rules")
 	}
 }
 
@@ -1215,11 +1211,11 @@ func TestWorkerManagerUnsetMatchesMainExactServingAndBackgroundOff(t *testing.T)
 	if wm.exactView() == nil {
 		t.Fatal("exactView must be armed after ServeExactPool")
 	}
-	if wm.exactView().bg != nil {
-		t.Fatal("an exact view must never carry the background rules with KEPLOY_PROVEN unset")
+	if wm.exactView().bg == nil {
+		t.Fatal("an exact view must carry the background rules under default exact matching")
 	}
-	if bg, exact := wm.servedBackground(wm.exactView()); bg != nil || exact {
-		t.Fatal("servedBackground must serve no background through an exact view with KEPLOY_PROVEN unset")
+	if bg, exact := wm.servedBackground(wm.exactView()); bg == nil || !exact {
+		t.Fatal("servedBackground must serve background through an exact view under default exact matching")
 	}
 	if bg, exact := wm.servedBackground(nil); bg != nil || exact {
 		t.Fatal("servedBackground must serve no background by the rules while an exact view is armed")
@@ -1236,12 +1232,10 @@ func TestWorkerManagerUnsetMatchesMainExactServingAndBackgroundOff(t *testing.T)
 	if !integrations.ConsumeRefused(wm, "mock-startup-seed") {
 		t.Fatal("ConsumeRefused(bg) must stay true on an exact-view worker manager (identical to main)")
 	}
-	if integrations.S12Background(wm) {
-		t.Fatal("S12Background must stay false on an exact-view worker manager with KEPLOY_PROVEN unset (identical to main)")
+	if !integrations.S12Background(wm) {
+		t.Fatal("S12Background must be true on an exact-view worker manager under default exact matching")
 	}
-	if bg := wm.Background(models.HTTP); bg != nil {
-		t.Fatalf("Background must be nil on an exact-view worker manager with KEPLOY_PROVEN unset; got %v", exactNames(bg))
-	}
+	equalNames(t, "Background on exact-view worker manager", wm.Background(models.HTTP), "mock-startup-seed")
 	if wrapped := integrations.OwnRepeatRead(wm, wm.MarkCallRound(), func() bool { return true }); integrations.OwnRepeat(wrapped) {
 		t.Fatal("OwnRepeatRead must remain a no-op on an exact-view worker manager with KEPLOY_PROVEN unset")
 	}
@@ -1308,12 +1302,12 @@ func TestServedBackgroundDecidesEveryReadInBothModes(t *testing.T) {
 		// Under the switch the agent arms the view before it names the
 		// background; this row guards against the switch-off rules for a
 		// manager with no view ever running under the switch.
-		{name: "proven no view in a test", proven: "1", open: true},
+		{name: "proven no view in a test", proven: "1", open: true, wantBg: true, wantExact: true, wantS12: true, wantInBackgrnd: true},
 		{name: "proven exact view", proven: "1", view: true, wantBg: true, wantExact: true, wantS12: true, wantInBackgrnd: true},
 		{name: "proven exact view settling", proven: "1", view: true, settling: true, wantBg: true, wantExact: true, wantS12: true},
-		{name: "unset exact view between tests", proven: "", view: true},
-		{name: "unset exact view in a test", proven: "", view: true, open: true},
-		{name: "unset exact view settling", proven: "", view: true, settling: true},
+		{name: "unset exact view between tests", proven: "", view: true, wantBg: true, wantExact: true, wantS12: true, wantInBackgrnd: true},
+		{name: "unset exact view in a test", proven: "", view: true, open: true, wantBg: true, wantExact: true, wantS12: true, wantInBackgrnd: true},
+		{name: "unset exact view settling", proven: "", view: true, settling: true, wantBg: true, wantExact: true, wantS12: true},
 		{name: "unset no view between tests", proven: "", wantBg: true},
 		{name: "unset no view in a test", proven: "", open: true, wantBg: true, wantExact: true, wantS12: true, wantInBackgrnd: true},
 		{name: "unset no view in a test settling", proven: "", open: true, settling: true},

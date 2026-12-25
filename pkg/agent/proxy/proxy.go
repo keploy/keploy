@@ -3722,6 +3722,8 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			// background check alone on the serve clock (learn.CallSpanOf).
 			parserCtx = learn.WithServeClock(parserCtx, p.serveClock)
 		}
+	} else if provenswitch.On() {
+		parserCtx = containerkey.WithConn(parserCtx, containerkey.Default, fmt.Sprint(clientConnID))
 	}
 	// A handshake made under parserCtx (a parser's STARTTLS upgrade, MySQL
 	// or Postgres; opportunistic TLS) names its leaf for the IP the client

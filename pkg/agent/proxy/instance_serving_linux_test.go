@@ -769,7 +769,7 @@ func TestServeInstancePlainStartupServesOwnCallsIdenticallyToMain(t *testing.T) 
 			}
 
 			m1 := instanceMgrOf(t, p, 1)
-			wantS12 := mode.proven == "1"
+			wantS12 := true
 			if m1.exactView() == nil || !m1.ExactServing() || !integrations.ConsumeRefused(m1, "mock-own-1") || integrations.S12Background(m1) != wantS12 {
 				t.Fatalf("worker 1 state (%s): exactView=%v ExactServing=%v ConsumeRefused(own)=%v S12Background=%v (wantS12=%v)",
 					mode.name, m1.exactView() != nil, m1.ExactServing(), integrations.ConsumeRefused(m1, "mock-own-1"), integrations.S12Background(m1), wantS12)
@@ -789,7 +789,11 @@ func TestServeInstancePlainStartupServesOwnCallsIdenticallyToMain(t *testing.T) 
 			if st, body := callWorker(t, p, dest, 1, "/items/1001"); st != 200 || body != "own-1" {
 				t.Fatalf("worker 1 own exact call (%s): got %d:%q; want 200:own-1", mode.name, st, body)
 			}
-			if st, body := callWorker(t, p, dest, 1, "/items/1001"); st == 200 {
+			if mode.proven == "" {
+				if st, body := callWorker(t, p, dest, 1, "/items/1001"); st != 200 || body != "own-1" {
+					t.Fatalf("worker 1 own repeat read (%s): want own last answer 200:own-1 in default mode, got %d:%q", mode.name, st, body)
+				}
+			} else if st, body := callWorker(t, p, dest, 1, "/items/1001"); st == 200 {
 				t.Fatalf("worker 1 own repeat call (%s): must miss under exact serving, got 200:%q", mode.name, body)
 			}
 			if st, body := callWorker(t, p, dest, 1, "/items/9999"); st == 200 {

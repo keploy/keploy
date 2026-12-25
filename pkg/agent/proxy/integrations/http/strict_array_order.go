@@ -42,7 +42,7 @@ func strictArrayOrderUniqueFits(ctx context.Context, input *req, live destinatio
 	if input == nil || len(input.body) == 0 || !bytes.Contains(input.body, []byte{'['}) {
 		return nil, "", false, nil
 	}
-	liveDoc, lOK := decodeJSONDoc(input.body)
+	liveDoc, lOK := input.decodedJSON()
 	if !lOK {
 		return nil, "", false, nil
 	}
@@ -134,7 +134,7 @@ func strictArrayOrderMatchesMock(ctx context.Context, input *req, live destinati
 	if len(strictHeadDiff(ctx, input, live, m, n)) > 0 {
 		return "", false
 	}
-	recDoc, rOK := decodeJSONDoc(rec)
+	recDoc, rOK := recordedJSONDoc(r)
 	if !rOK {
 		return "", false
 	}
@@ -786,7 +786,7 @@ func (h *HTTP) strictServeArrayOrderFits(ctx context.Context, input *req, live d
 		if strictFitsMock(ctx, input, live, m, n) {
 			return true
 		}
-		liveDoc, lOK := decodeJSONDoc(input.body)
+		liveDoc, lOK := input.decodedJSON()
 		if !lOK {
 			return false
 		}
@@ -835,7 +835,7 @@ func (h *HTTP) strictServeArrayOrderFits(ctx context.Context, input *req, live d
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
 	}
-	h.emitArrayOrderNoticeOnce(mockDb, arrayField)
+	h.emitArrayOrderNoticeOnce(mockDb, input, served, arrayField)
 	return served, nil, false, nil
 }
 
@@ -843,15 +843,17 @@ func (h *HTTP) strictServeArrayOrderFits(ctx context.Context, input *req, live d
 // recording is served via JSON array-order unique-fit (naming the field shape
 // only, never request values). Dry-match / moved heldScope stores return nil
 // from headerPreferencePairsFor and emit nothing.
-func (h *HTTP) emitArrayOrderNoticeOnce(mockDb integrations.MockMemDb, field string) {
+func (h *HTTP) emitArrayOrderNoticeOnce(mockDb integrations.MockMemDb, input *req, served *models.Mock, field string) {
 	if h.Logger == nil {
 		return
 	}
 	pairs := h.headerPreferencePairsFor(mockDb)
-	if pairs == nil || !pairs.EmitNoticeOnce("array_order") {
+	route := noticeRouteKey(input, served)
+	if pairs == nil || !pairs.EmitNoticeOnce("array_order:"+route) {
 		return
 	}
 	h.Logger.Info("http: served recording with JSON array in another order",
+		zap.String("route", route),
 		zap.String("field", field))
 }
 

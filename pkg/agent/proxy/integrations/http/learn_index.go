@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -103,6 +104,10 @@ type learnedSkipCache struct {
 	hasOwned         bool
 	ownedHasLearned  bool
 	ownedHasNoise    bool
+	genKey           learnedOwnedSkipKey
+	hasGen           bool
+	genHasLearned    bool
+	genHasNoise      bool
 }
 
 func (c *learnedSkipCache) release(store integrations.MockMemDb) {
@@ -115,7 +120,27 @@ func (c *learnedSkipCache) release(store integrations.MockMemDb) {
 		c.hasOwned = false
 		c.ownedKey = learnedOwnedSkipKey{}
 	}
+	if c.hasGen && c.genKey.store == store {
+		c.hasGen = false
+		c.genKey = learnedOwnedSkipKey{}
+	}
 	c.mu.Unlock()
+}
+
+func mockNoiseTouchesURL(m *models.Mock) bool {
+	if m == nil || m.Spec.HTTPReq == nil || len(m.Noise) == 0 {
+		return false
+	}
+	rawURL := m.Spec.HTTPReq.URL
+	if rawURL == "" {
+		return false
+	}
+	for _, pat := range m.Noise {
+		if pat != "" && strings.Contains(rawURL, pat) {
+			return true
+		}
+	}
+	return util.NewNoiseChecker(m.Noise).IsNoisyWithin(rawURL)
 }
 
 // mayHaveLearnedMatch reports whether db may hold any HTTP recording that
@@ -125,8 +150,61 @@ func (c *learnedSkipCache) release(store integrations.MockMemDb) {
 // and the owned part is cached per (base, view), so replay skips
 // learnedMatchOf in O(1) without re-reading SharedMocks on each test open.
 func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb) bool {
-	if base == nil || reflect.ValueOf(base).Kind() != reflect.Pointer || !integrations.ExactServing(db) {
+	if base == nil || reflect.ValueOf(base).Kind() != reflect.Pointer {
 		return true
+	}
+	scan := func(ms []*models.Mock) (hasLearned, hasNoise bool) {
+		for _, m := range ms {
+			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || hasVariables(m) || isOpenAtStop(m) || isExpectContinueRefused(m) {
+				continue
+			}
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				hasLearned = true
+			}
+			if len(m.Noise) > 0 && mockNoiseTouchesURL(m) {
+				hasNoise = true
+			}
+			if hasLearned && hasNoise {
+				return true, true
+			}
+		}
+		return hasLearned, hasNoise
+	}
+	if !integrations.ExactServing(db) {
+		gen, ok := integrations.StagingGenerationOf(db, models.HTTP)
+		if !ok {
+			return true
+		}
+		gKey := learnedOwnedSkipKey{store: base, view: gen}
+		c := &h.learnIx.skip
+		c.mu.Lock()
+		hit := c.hasGen && c.genKey == gKey
+		gLearned, gNoise := c.genHasLearned, c.genHasNoise
+		c.mu.Unlock()
+		if !hit {
+			integrations.WhenRestaged(base, c, func() { c.release(base) })
+			pt, err1 := db.GetPerTestMocksInWindow()
+			ss, err2 := db.GetSessionMocks()
+			if err1 != nil || err2 != nil {
+				return true
+			}
+			if again, ok := integrations.StagingGenerationOf(db, models.HTTP); !ok || again != gen {
+				return true
+			}
+			ptL, ptN := scan(pt)
+			sL, sN := false, false
+			if !ptL || !ptN {
+				sL, sN = scan(ss)
+			}
+			gLearned, gNoise = ptL || sL, ptN || sN
+			c.mu.Lock()
+			c.genKey, c.hasGen, c.genHasLearned, c.genHasNoise = gKey, true, gLearned, gNoise
+			c.mu.Unlock()
+			if again, ok := integrations.StagingGenerationOf(db, models.HTTP); !ok || again != gen {
+				c.release(base)
+			}
+		}
+		return gLearned || (hasURLRedaction() && gNoise)
 	}
 	sr, ok := db.(integrations.SharedReads)
 	if !ok {
@@ -149,24 +227,6 @@ func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb) bool {
 	ownedHit := c.hasOwned && c.ownedKey == oKey
 	oLearned, oNoise := c.ownedHasLearned, c.ownedHasNoise
 	c.mu.Unlock()
-
-	scan := func(ms []*models.Mock) (hasLearned, hasNoise bool) {
-		for _, m := range ms {
-			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || hasVariables(m) || isOpenAtStop(m) || isExpectContinueRefused(m) {
-				continue
-			}
-			if len(m.Spec.ReqBodyNoise) > 0 {
-				hasLearned = true
-			}
-			if len(m.Noise) > 0 {
-				hasNoise = true
-			}
-			if hasLearned && hasNoise {
-				return true, true
-			}
-		}
-		return hasLearned, hasNoise
-	}
 
 	if !ownedHit {
 		integrations.WhenRestaged(base, c, func() { c.release(base) })

@@ -1130,8 +1130,12 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 				mm.SeedRecordedWindows([]models.TestWindow{win("T", 500*time.Millisecond, 4*time.Second)})
 				mm.ServeExactPool("k", nil)
 				mm.ServeExactTest("T", own)
-				if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"0", "1", "2", miss}) {
-					t.Fatalf("in a test answered %v; want 0 1 2, then nothing", got)
+				want := []string{"0", "1", "2", miss}
+				if pass.sw == "" {
+					want = []string{"0", "1", "2", "2"}
+				}
+				if got := asks(mm, 4); !reflect.DeepEqual(got, want) {
+					t.Fatalf("in a test answered %v; want %v", got, want)
 				}
 			})
 			t.Run("a test's own, not an earlier test's", func(t *testing.T) {
@@ -1152,6 +1156,9 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 					return asks(mm, 3)
 				}
 				want := []string{"b", "b2", miss}
+				if pass.sw == "" {
+					want = []string{"b", "b2", "b2"}
+				}
 				if got := run(false); !reflect.DeepEqual(got, want) {
 					t.Fatalf("test B, run without test A, answered %v; want %v: its own, then nothing", got, want)
 				}
@@ -1168,8 +1175,8 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 				mm.ServeExactWorker([]string{"s0", "s1"})
 				mm.ServeExactTest("A", []*models.Mock{own})
 				if pass.sw == "" {
-					if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"mine", "false", "true", miss}) {
-						t.Fatalf("test A answered %v; want its own, then the worker scope's by placement, then nothing", got)
+					if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"mine", "mine", "mine", "mine"}) {
+						t.Fatalf("test A answered %v; want its own answer repeated in default mode", got)
 					}
 					return
 				}

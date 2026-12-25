@@ -74,6 +74,22 @@ type req struct {
 	// learn step states its view of a serve with the answer written
 	// (servedExchange).
 	written func(served *models.Mock) *models.Mock
+	// Lazily decoded live JSON body so each request is decoded at most once
+	// across exact comparison, array-order, noise-detect, and dynamic matching.
+	jsonDecoded bool
+	jsonDoc     interface{}
+	jsonOK      bool
+}
+
+func (r *req) decodedJSON() (interface{}, bool) {
+	if r == nil {
+		return nil, false
+	}
+	if !r.jsonDecoded {
+		r.jsonDoc, r.jsonOK = decodeJSONDoc(r.body)
+		r.jsonDecoded = true
+	}
+	return r.jsonDoc, r.jsonOK
 }
 
 // sentBody is the body as the client sent it: what a hash of the payload
@@ -4155,6 +4171,9 @@ func servedWalk(live, full []*models.Mock, sv integrations.SequenceView) (int, f
 // names and record times are read: none of them is handed out. member nil
 // reads none.
 func stagedGroup(mockDb integrations.MockMemDb, live []*models.Mock, member func(*models.Mock) bool) []*models.Mock {
+	if bucket, ok := stagedCandidatesForGroup(mockDb, live); ok {
+		return stagedGroupFrom(bucket, live, member)
+	}
 	return stagedGroupFrom(stagedOf(mockDb), live, member)
 }
 

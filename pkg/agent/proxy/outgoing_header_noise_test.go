@@ -620,7 +620,7 @@ func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
 		// Under strict matching by default, un-noised body drift is refused (502)
 		// and teaches no noise; an excused serve with matching body serves 200
 		// and also teaches no req_body_noise.
-		bDrift := `{"ts":1,"req_id":"r2","tag":"alpha"}`
+		bDrift := `{"ts":1,"req_id":"r1","tag":"beta"}`
 		reqDrift := fmt.Sprintf("POST /v1/cfg HTTP/1.1\r\nHost: cfg.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(bDrift), bDrift)
 		if code, _ := r3SendVia(t, context.Background(), h, p, db, opts, reqDrift); code != http.StatusBadGateway {
 			t.Fatalf("un-noised body drift must be refused 502 under strict matching, got %d", code)
@@ -660,6 +660,7 @@ func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
 		p.setMockManager(mm)
 		t.Cleanup(func() { p.setMockManager(nil) })
 
@@ -676,6 +677,7 @@ func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
 		p.setMockManager(mm)
 		t.Cleanup(func() { p.setMockManager(nil) })
 
@@ -695,6 +697,7 @@ func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
 		p.setMockManager(mm)
 		t.Cleanup(func() { p.setMockManager(nil) })
 
@@ -715,6 +718,7 @@ func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
 		p.setMockManager(mm)
 		t.Cleanup(func() { p.setMockManager(nil) })
 

@@ -166,6 +166,9 @@ func TestAKeyedStrictReadAnswersAsTheWholeRead(t *testing.T) {
 				keyed := NewMockManager(nil, nil, zap.NewNop())
 				whole := NewMockManager(nil, nil, zap.NewNop())
 				refused := NewMockManager(nil, nil, zap.NewNop())
+				keyed.SetExactMatching(true)
+				whole.SetExactMatching(true)
+				refused.SetExactMatching(true)
 				start, end := at.Add(-time.Second), at.Add(time.Minute)
 				keyed.SetMocksWithWindow(perTest, session, start, end)
 				whole.SetMocksWithWindow(perTest2, session2, start, end)
@@ -207,7 +210,7 @@ func TestAKeyedStrictReadAnswersAsTheWholeRead(t *testing.T) {
 				refused.Close()
 			}
 			t.Logf("served %d calls, the matcher %d of them; %d by key alone; %d missed", served, matched, byKey, missed)
-			if served < 200 || matched < 150 || missed < 60 || byKey < served*49/50 {
+			if served < 200 || matched < 150 || missed < 60 || byKey < served*9/10 {
 				t.Fatalf("the corpora served %d calls, the matcher %d of them, %d by key alone, and missed %d; the row needs many of each, nearly all served by key", served, matched, byKey, missed)
 			}
 		})

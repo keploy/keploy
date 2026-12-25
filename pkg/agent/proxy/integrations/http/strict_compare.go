@@ -1721,6 +1721,13 @@ func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]s
 				}
 				continue
 			}
+		} else if len(rv) == len(lv) && len(rv) > 1 {
+			if keys, ok := matchMultiValueQueryEnvRewrite(k.envCtx, rv, lv); ok {
+				if collect {
+					excusals = append(excusals, envrewrite.SubstitutedFieldExcusal(path, keys))
+				}
+				continue
+			}
 		}
 		if len(rv) == 1 && len(lv) == 1 && k.learnedAt("url.query."+name, "") {
 			continue
@@ -1731,6 +1738,68 @@ func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]s
 		out = append(out, shaped(path, shape, models.DiffKindValueChanged, strings.Join(rv, ", "), strings.Join(lv, ", ")))
 	}
 	return out, excusals
+}
+
+// matchMultiValueQueryEnvRewrite cancels equal members between rv and lv and
+// checks whether every remaining member pair matches via envrewrite.MatchValue.
+func matchMultiValueQueryEnvRewrite(ctx context.Context, rv, lv []string) ([]string, bool) {
+	if !envrewrite.Active(ctx) || len(rv) != len(lv) || len(rv) == 0 {
+		return nil, false
+	}
+	liveCounts := make(map[string]int, len(lv))
+	for _, v := range lv {
+		liveCounts[v]++
+	}
+	var remR []string
+	for _, v := range rv {
+		if liveCounts[v] > 0 {
+			liveCounts[v]--
+			continue
+		}
+		remR = append(remR, v)
+	}
+	recCounts := make(map[string]int, len(rv))
+	for _, v := range rv {
+		recCounts[v]++
+	}
+	var remL []string
+	for _, v := range lv {
+		if recCounts[v] > 0 {
+			recCounts[v]--
+			continue
+		}
+		remL = append(remL, v)
+	}
+	if len(remR) == 0 || len(remR) != len(remL) {
+		return nil, false
+	}
+	usedL := make([]bool, len(remL))
+	var allKeys []string
+	seenKey := make(map[string]bool)
+	for _, rVal := range remR {
+		matched := false
+		for j, lVal := range remL {
+			if usedL[j] {
+				continue
+			}
+			if keys, ok := envrewrite.MatchValue(ctx, rVal, lVal); ok {
+				usedL[j] = true
+				matched = true
+				for _, k := range keys {
+					if !seenKey[k] {
+						seenKey[k] = true
+						allKeys = append(allKeys, k)
+					}
+				}
+				break
+			}
+		}
+		if !matched {
+			return nil, false
+		}
+	}
+	sort.Strings(allKeys)
+	return allKeys, true
 }
 
 // headerDiffs compares two header sets: the same headers, each with the same
@@ -1813,14 +1882,14 @@ func (k strictKnown) headersMatchBoolFast(rec map[string]string, live http.Heade
 			}
 		}
 		if len(lvs) == 0 {
-			if !k.n.strictMissingOnly && !models.IsRequestMeaningHeader(name) && v31323FlakyPresence[name] {
-				continue
-			}
 			verdict := integrations.AbsentVerdictNotGoverned
 			if absentVerdict != nil {
 				verdict = absentVerdict(name, rv)
 			}
 			if verdict == integrations.AbsentVerdictExcused {
+				continue
+			}
+			if verdict != integrations.AbsentVerdictRefused && !k.n.strictMissingOnly && !models.IsRequestMeaningHeader(name) && k.n.headerValueOnly[name] && v31323FlakyPresence[name] {
 				continue
 			}
 			if verdict != integrations.AbsentVerdictRefused {
@@ -1915,14 +1984,14 @@ func (k strictKnown) headerDiffsWithExcusalsVerdict(rec map[string]string, live 
 			// automatic excusals. Missing recorded non-meaning headers follow
 			// v3.13.23 (FlakyPresenceExcusedHeaderNoise + absent excusals).
 			if !guarded {
-				if !k.n.strictMissingOnly && !models.IsRequestMeaningHeader(name) && v31323FlakyPresence[name] {
-					continue
-				}
 				verdict := integrations.AbsentVerdictNotGoverned
 				if absentVerdict != nil {
 					verdict = absentVerdict(name, rv)
 				}
 				if verdict == integrations.AbsentVerdictExcused {
+					continue
+				}
+				if verdict != integrations.AbsentVerdictRefused && !k.n.strictMissingOnly && !models.IsRequestMeaningHeader(name) && k.n.headerValueOnly[name] && v31323FlakyPresence[name] {
 					continue
 				}
 				if ex, ok := envrewrite.MatchOutgoingHeader(k.envCtx, name, rv, "", true, false, k.mockMeta); ok {
@@ -2333,8 +2402,8 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 			}
 		}
 	}
-	rv, rok := decodeJSONDoc(rec)
-	lv, lok := decodeJSONDoc(live)
+	rv, rok := recordedJSONDoc(r)
+	lv, lok := input.decodedJSON()
 	if rok && lok {
 		var out []strictField
 		k.jsonDiffsTracked(rv, lv, "body", "", "body", false, &out, track)

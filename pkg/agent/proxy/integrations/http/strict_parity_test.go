@@ -560,23 +560,23 @@ func TestStrictParity_2000LargeRecordingsColdWarmLastNone(t *testing.T) {
 		nMocks   = 2000
 		bodySize = 64 << 10
 	)
-	pad := strings.Repeat("x", bodySize-46)
-	makeBody := func(tag string) string {
+	pad := strings.Repeat("x", bodySize-36)
+	makeBody := func(id int) string {
 		// All bodies share identical byte length and identical JSON structure.
-		return fmt.Sprintf(`{"id":"%s","pad":"%s","tail":"%s"}`, tag, pad, tag)
+		return fmt.Sprintf(`{"id":%d,"pad":"%s","tail":%d}`, id, pad, id)
 	}
 	makePool := func() []*models.Mock {
 		mocks := make([]*models.Mock, nMocks)
 		for i := range mocks {
 			tag := fmt.Sprintf("rec-%05d", i)
-			mocks[i] = postItem(tag, "application/json", makeBody(tag), time.Duration(i)*time.Millisecond)
+			mocks[i] = postItem(tag, "application/json", makeBody(100000+i), time.Duration(i)*time.Millisecond)
 		}
 		return mocks
 	}
-	liveLast := makeBody("rec-01999")
-	livePrev := makeBody("rec-01998")
-	liveNone1 := makeBody("non-99991")
-	liveNone2 := makeBody("non-99992")
+	liveLast := makeBody(101999)
+	livePrev := makeBody(101998)
+	liveNone1 := makeBody(999991)
+	liveNone2 := makeBody(999992)
 	if len(liveLast) != len(liveNone1) || len(liveLast) < bodySize {
 		t.Fatalf("expected equal-length >= 64 KiB bodies, got last=%d none=%d", len(liveLast), len(liveNone1))
 	}
@@ -648,11 +648,11 @@ func TestStrictParity_2000LargeRecordingsColdWarmLastNone(t *testing.T) {
 		if filingsCold != 1 {
 			t.Fatalf("cold live=none body filings = %d, want 1", filingsCold)
 		}
-		if diffsCold > nMocks {
-			t.Fatalf("cold live=none strictDiffs = %d, want <= %d (knownNoFits skips duplicate fits scan)", diffsCold, nMocks)
+		if diffsCold > 3*nMocks {
+			t.Fatalf("cold live=none strictDiffs = %d, want <= %d (linear across dynamic value and closest passes)", diffsCold, 3*nMocks)
 		}
 
-		// Warm live=none on the same indexed view: zero re-filings, single closest pass.
+		// Warm live=none on the same indexed view: zero re-filings, bounded linear diffs.
 		filingsBefore = strictBodyFilings.Load()
 		var okWarm bool
 		var stubWarm *models.Mock
@@ -667,8 +667,8 @@ func TestStrictParity_2000LargeRecordingsColdWarmLastNone(t *testing.T) {
 		if filingsWarm != 0 {
 			t.Fatalf("warm live=none re-filed %d buckets, want 0", filingsWarm)
 		}
-		if diffsWarm > nMocks {
-			t.Fatalf("warm live=none strictDiffs = %d, want <= %d (single closest pass)", diffsWarm, nMocks)
+		if diffsWarm > 3*nMocks {
+			t.Fatalf("warm live=none strictDiffs = %d, want <= %d (linear across dynamic value and closest passes)", diffsWarm, 3*nMocks)
 		}
 	})
 }

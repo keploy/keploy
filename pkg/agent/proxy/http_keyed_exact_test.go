@@ -387,6 +387,7 @@ func TestAProvenCallIsNotAnsweredByTheKeyedExactBodyPass(t *testing.T) {
 		t.Run(fmt.Sprintf("proven=%s/%s=%s", c.proven, c.headerName, c.liveVal), func(t *testing.T) {
 			t.Setenv("KEPLOY_PROVEN", c.proven)
 			mm := keyedRowManager(t, keyedRowMock(0, "POST", "/a", `{"x":1}`, map[string]string{c.headerName: c.recVal}))
+			mm.SetExactMatching(true)
 			got := serveWith(httpint.New(zap.NewNop()), mm, models.OutgoingOptions{}, c.headerName+": "+c.liveVal+"\r\n", "POST", "/a", `{"x":1}`)
 			if served := got == "200 resp-0"; served != c.served {
 				t.Fatalf("the call of %s %s was answered %q; want served %v", c.headerName, c.liveVal, got, c.served)

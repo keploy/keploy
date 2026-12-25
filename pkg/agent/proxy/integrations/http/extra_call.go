@@ -357,7 +357,7 @@ func (a answeredOnly) ExactServing() bool {
 // ExactMatchingArmed forwards integrations.ExactMatchingReader so dry matches
 // see the real store's exact-matching state and origin index.
 func (a answeredOnly) ExactMatchingArmed() bool {
-	return integrations.ExactMatching(a.MockMemDb)
+	return httpStoreExactMatching(a.MockMemDb)
 }
 
 // Keep forwards integrations.ParserKeep so dry matches reuse the real store's

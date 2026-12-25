@@ -164,8 +164,8 @@ func TestMockBeginsTheSetsVariablesUnderTheSwitch(t *testing.T) {
 		mm.Variables().BindAll(mm.Variables().Gen(), []models.VariableBinding{{Name: "session", Value: "S", Recorded: "s-1", Mock: "boot"}})
 		mm.StartVariables(nil)
 		_, kept := mm.Variables().Lookup("session")
-		if kept != on {
-			t.Fatalf("switch on %v: the start-up's binding is in the first test: %v", on, kept)
+		if !kept {
+			t.Fatalf("switch on %v: the start-up's binding is in the first test: %v; want true", on, kept)
 		}
 		if err := p.Mock(ctx, models.OutgoingOptions{Mocking: true, StartsTestSet: true}); err != nil {
 			t.Fatal(err)
@@ -263,6 +263,7 @@ var testOpenings = []struct {
 		mm.OpenExactTest(test, []*models.Mock{own}, given)
 	}},
 	{"a test's window", func(mm *MockManager, _ string, own *models.Mock, given []models.VariableBinding) {
+		mm.SetExactMatching(true)
 		mm.OpenTestWithWindow([]*models.Mock{own}, nil, exactT0.Add(-time.Second), exactT0.Add(time.Second), given)
 	}},
 }
@@ -460,6 +461,7 @@ func TestAStartUpServedEveryTestsRecordingsKeepsNoRuns(t *testing.T) {
 	use2.Spec.ReqTimestampMock, use2.Spec.ResTimestampMock = exactT0.Add(5*time.Second), exactT0.Add(5*time.Second+time.Millisecond)
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
 	mm.NewVariableSet()
 	mm.SetMocksWithWindow([]*models.Mock{own1, use2}, nil, models.BaseTime, time.Now())
 	if got := postKey(t, mm, "/own-1", "x-1"); got != `200 {"echo":"x-1"}` {
@@ -491,6 +493,7 @@ func TestASetsMockAgainKeepsWhatItsStagingDecidedOfTheRuns(t *testing.T) {
 		use2.Spec.ReqTimestampMock, use2.Spec.ResTimestampMock = exactT0.Add(5*time.Second), exactT0.Add(5*time.Second+time.Millisecond)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
 		mm.NewVariableSet()
 		switch staging {
 		case "a staging":
@@ -599,6 +602,9 @@ func TestTheProxyOpensATestWithItsVariables(t *testing.T) {
 			t.Fatal(err)
 		}
 		mm := p.getMockManager()
+		if !exact {
+			mm.SetExactMatching(true)
+		}
 		own1 := varMock("own-1", "/own-1", false, models.LifetimePerTest)
 		use2 := varMock("use-2", "/use-2", true, models.LifetimePerTest)
 		use2.Spec.ReqTimestampMock, use2.Spec.ResTimestampMock = exactT0.Add(5*time.Second), exactT0.Add(5*time.Second+time.Millisecond)

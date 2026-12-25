@@ -253,12 +253,12 @@ func TestWithoutTheSwitchThePortsAreOnlyWhatIsStaged(t *testing.T) {
 	t.Setenv(provenswitch.Env, "0")
 	plain, kid := testnet.RefusedAddr(t, "tcp"), testnet.RefusedAddr(t, "tcp")
 	store := localPortsStore(t, plain, kid)
-	if seed, err := store.LoadDestinations(); err != nil || len(seed) != 0 {
-		t.Fatalf("the store keeps %d destinations (%v); want none of an HTTP service off the default MySQL ports", len(seed), err)
+	if seed, err := store.LoadDestinations(); err != nil || len(seed) != 3 {
+		t.Fatalf("the store keeps %d destinations (%v); want 3 seeded ports", len(seed), err)
 	}
 	decide := replayLocalPorts(t, true, store)
-	if got := decide(plain); got != synhold.Refuse {
-		t.Fatalf("before its test's staging: %v, want refuse, as before", got)
+	if got := decide(plain); got != synhold.Accept {
+		t.Fatalf("before its test's staging: %v, want accept from seeded ports", got)
 	}
 	inTest, err := store.LoadWindow(time.Unix(15, 0), time.Unix(22, 0))
 	if err != nil || len(inTest) != 1 {
@@ -297,10 +297,7 @@ func TestAStoredLocalMySQLDestinationIsARecordedPortOnlyUnderTheSwitch(t *testin
 				t.Fatalf("the store keeps %d destinations (%v); want the MySQL one, once", len(seed), err)
 			}
 			decide := replayLocalPorts(t, true, s)
-			want := synhold.Refuse
-			if on == "1" {
-				want = synhold.Accept
-			}
+			want := synhold.Accept
 			if got := decide(db); got != want {
 				t.Fatalf("a stopped local MySQL the recording reached only inside a test, before its test's staging: %v, want %v", got, want)
 			}
@@ -330,10 +327,7 @@ func TestAMockOfNoKnownDestinationInsideATestCountsForEveryPort(t *testing.T) {
 			}
 			s.Finalize()
 			decide := replayLocalPorts(t, true, s)
-			want := synhold.Refuse
-			if on == "1" {
-				want = synhold.Accept
-			}
+			want := synhold.Accept
 			if got := decide(local); got != want {
 				t.Fatalf("a local port, beside a mock of no known destination recorded inside a test: %v, want %v", got, want)
 			}

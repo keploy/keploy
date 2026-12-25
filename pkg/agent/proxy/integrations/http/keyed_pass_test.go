@@ -29,6 +29,8 @@ type keyedMemDb struct {
 	wholeReads int
 }
 
+func (*keyedMemDb) ExactMatchingArmed() bool { return false }
+
 func (s *keyedMemDb) holds(ix *integrations.MockIndex, key string, mk *models.Mock) bool {
 	if ix == requestIndex && s.filed != nil {
 		return s.filed(mk)

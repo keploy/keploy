@@ -16,8 +16,8 @@ import (
 // the report or a debug line.
 func TestAStringHoldingAValueAnAlternationOrAFlaggedPatternNamesIsRedacted(t *testing.T) {
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
-	recordedBody := `{"cb":"https://hook.example/?k=REDACTED_abc&z=1","a":"alpha1"}`
-	liveBody := `{"cb":"https://hook.example/?k=` + liveSecret + `&z=1","a":"alpha1"}`
+	recordedBody := `{"cb":"https://hook.example/?k=REDACTED_abc&z=1","a":"alpha"}`
+	liveBody := `{"cb":"https://hook.example/?k=` + liveSecret + `&z=1","a":"bravo"}`
 	for _, noise := range [][]string{
 		{`^REDACTED_abc$|^REDACTED_def$`},
 		{`(?i)^REDACTED_abc$`},

@@ -183,8 +183,8 @@ func TestServeTreeListenerListsAStoppedLocalPortTheStoreSeeds(t *testing.T) {
 				if served || outside == nil || int(outside.Port) != mustPort(t, plain) {
 					t.Fatalf("a stopped local dependency the recording reached only inside a test: served=%v outside=%+v, want it left to the mock path and listed", served, outside)
 				}
-			} else if !served || outside != nil {
-				t.Fatalf("without the switch the store seeds no port: served=%v outside=%+v, want closed", served, outside)
+			} else if served || outside != nil {
+				t.Fatalf("with exact matching on by default the seeded port stays on the mock path without outside listing: served=%v outside=%+v, want false and nil", served, outside)
 			}
 			for _, addr := range []string{never, kid} {
 				if served, outside := serve(addr); !served || outside != nil {

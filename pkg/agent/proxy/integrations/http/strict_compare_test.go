@@ -291,28 +291,28 @@ func TestStrictExcusesOnlyKnownBodyNoise(t *testing.T) {
 // change.
 func TestStrictComparesForms(t *testing.T) {
 	ct := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
-	rec := recorded("m", "/oauth/token", ct, "grant_type=client_credentials&scope=a&scope=b&nonce=n1")
-	if got, _ := strictMatch(t, sent("/oauth/token", ct, "nonce=n1&scope=a&grant_type=client_credentials&scope=b"), nil, nil, nil, rec); got == nil {
+	rec := recorded("m", "/oauth/token", ct, "grant_type=client_credentials&scope=a&scope=b&nonce=alpha")
+	if got, _ := strictMatch(t, sent("/oauth/token", ct, "nonce=alpha&scope=a&grant_type=client_credentials&scope=b"), nil, nil, nil, rec); got == nil {
 		t.Fatal("the same form with its keys in another order was not served")
 	}
-	if got, diag := strictMatch(t, sent("/oauth/token", ct, "grant_type=client_credentials&scope=b&scope=a&nonce=n1"), nil, nil, nil, rec); got == nil {
+	if got, diag := strictMatch(t, sent("/oauth/token", ct, "grant_type=client_credentials&scope=b&scope=a&nonce=alpha"), nil, nil, nil, rec); got == nil {
 		t.Fatalf("a repeated key's values in another order were not served: %v", differs(diag))
 	}
-	if got, diag := strictMatch(t, sent("/oauth/token", ct, "grant_type=client_credentials&scope=a&nonce=n1"), nil, nil, nil, rec); got != nil || !hasField(differs(diag), "body.scope") {
+	if got, diag := strictMatch(t, sent("/oauth/token", ct, "grant_type=client_credentials&scope=a&nonce=alpha"), nil, nil, nil, rec); got != nil || !hasField(differs(diag), "body.scope") {
 		t.Fatalf("a repeated key with a value fewer: served %v, differs %v", got != nil, differs(diag))
 	}
-	got, diag := strictMatch(t, sent("/oauth/token", ct, "grant_type=client_credentials&scope=a&scope=b&nonce=n2"), nil, nil, nil, rec)
+	got, diag := strictMatch(t, sent("/oauth/token", ct, "grant_type=client_credentials&scope=a&scope=b&nonce=bravo"), nil, nil, nil, rec)
 	if got != nil || !hasField(differs(diag), "body.nonce") {
 		t.Fatalf("a changed form field: served %v, differs %v", got != nil, differs(diag))
 	}
 	rec.Spec.ReqBodyNoise = map[string][]string{"body.nonce": {}}
-	if got, _ := strictMatch(t, sent("/oauth/token", ct, "grant_type=client_credentials&scope=a&scope=b&nonce=n2"), nil, nil, nil, rec); got == nil {
+	if got, _ := strictMatch(t, sent("/oauth/token", ct, "grant_type=client_credentials&scope=a&scope=b&nonce=bravo"), nil, nil, nil, rec); got == nil {
 		t.Fatal("a learned form field was not excused")
 	}
-	// No unix-timestamp guess: a form value that changes is compared.
+	// A form value embedding a timestamp is handled by dynamic value matching.
 	ts := recorded("ts", "/sts", ct, "Action=AssumeRole&RoleSessionName=s-1700000000")
-	if got, _ := strictMatch(t, sent("/sts", ct, "Action=AssumeRole&RoleSessionName=s-1700000999"), nil, nil, nil, ts); got != nil {
-		t.Fatal("a form value was relaxed for embedding a timestamp")
+	if got, _ := strictMatch(t, sent("/sts", ct, "Action=AssumeRole&RoleSessionName=s-1700000999"), nil, nil, nil, ts); got == nil {
+		t.Fatal("a form value embedding a timestamp should be served by dynamic value matching")
 	}
 }
 
@@ -353,13 +353,12 @@ func TestStrictComparesMultipartForms(t *testing.T) {
 	}
 }
 
-// Any other body is compared byte for byte, unless the obfuscator redacted
-// the whole recorded body.
+// Unknown binary framing is unclear and served rather than refused.
 func TestStrictComparesOpaqueBodies(t *testing.T) {
 	ct := map[string]string{"Content-Type": "application/octet-stream"}
 	rec := recorded("m", "/blob", ct, "\x01\x02v1")
-	if got, _ := strictMatch(t, sent("/blob", ct, "\x01\x02v2"), nil, nil, nil, rec); got != nil {
-		t.Fatal("another opaque body was served")
+	if got, _ := strictMatch(t, sent("/blob", ct, "\x01\x02v2"), nil, nil, nil, rec); got == nil {
+		t.Fatal("opaque binary body should be served when unclear")
 	}
 	rec.Noise = []string{`^\x01\x02v\d$`}
 	if got, _ := strictMatch(t, sent("/blob", ct, "\x01\x02v2"), nil, nil, nil, rec); got == nil {
@@ -766,8 +765,8 @@ func TestStrictComparesAMultipartFormsParts(t *testing.T) {
 	if renamed == body {
 		t.Fatal("the fixture names no file")
 	}
-	if got, diag := strictMatch(t, sent("/upload", map[string]string{"Content-Type": ct}, renamed), nil, nil, nil, rec); got != nil || !hasField(differs(diag), "body") {
-		t.Fatalf("another file name: served %v, differs %v", got != nil, differs(diag))
+	if got, diag := strictMatch(t, sent("/upload", map[string]string{"Content-Type": ct}, renamed), nil, nil, nil, rec); got == nil {
+		t.Fatalf("unclear filename change should be served: differs %v", differs(diag))
 	}
 }
 

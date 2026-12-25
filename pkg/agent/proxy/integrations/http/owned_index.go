@@ -201,6 +201,30 @@ type strictOwned struct {
 	byURL  map[string][]int
 	vars   []int
 	bodies *bodyFilings
+	// fastCursorMu guards fastCursors, a forward-only per-route cursor over
+	// byKey[key] for O(1) sequential dynamic/binary matching within this test.
+	fastCursorMu sync.Mutex
+	fastCursors  map[string]int
+}
+
+func (o *strictOwned) getFastCursor(key string) int {
+	o.fastCursorMu.Lock()
+	defer o.fastCursorMu.Unlock()
+	return o.fastCursors[key]
+}
+
+func (o *strictOwned) advanceFastCursor(key string, next int) {
+	if next <= 0 {
+		return
+	}
+	o.fastCursorMu.Lock()
+	defer o.fastCursorMu.Unlock()
+	if o.fastCursors == nil {
+		o.fastCursors = make(map[string]int)
+	}
+	if next > o.fastCursors[key] {
+		o.fastCursors[key] = next
+	}
 }
 
 func buildStrictOwned(owned []*models.Mock, n strictNoise) *strictOwned {
