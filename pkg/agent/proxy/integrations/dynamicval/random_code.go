@@ -5,7 +5,8 @@ import "strings"
 const (
 	// MinRandomCodeColumnRecordings is the minimum number of distinct
 	// recordings of the same call required before a column of equal-length,
-	// same-alphabet unknown values can be judged as a per-run random code.
+	// same-alphabet unknown values (with digits) can be judged as a per-run
+	// random code. Letters-only columns require at least 6 recordings.
 	MinRandomCodeColumnRecordings = 3
 
 	// MinRandomCodeColumnLen is the minimum byte length of a per-run random
@@ -19,7 +20,23 @@ const (
 	// RandomCodeColumnReason is the non-empty notice reason returned alongside
 	// VerdictUnclear when a write matches a random-code column.
 	RandomCodeColumnReason = "random code column"
+
+	// minLettersOnlyRandomCodeRecordings is the stricter recording floor for
+	// columns with zero digits across all recorded values so 3-5 same-length
+	// status words ("open", "done", "paid") stay VerdictDifferent.
+	minLettersOnlyRandomCodeRecordings = 6
+
+	// minRecordingsForRandomCodeRepeats is the recording count at which up to
+	// 1% chance repeats (n/100) are tolerated across the column.
+	minRecordingsForRandomCodeRepeats = 100
 )
+
+func maxRandomCodeRepeats(n int) int {
+	if n < minRecordingsForRandomCodeRepeats {
+		return 0
+	}
+	return n / 100
+}
 
 type randomCodeAlphaMask uint8
 
@@ -33,6 +50,7 @@ const (
 	randomCodeAlphaLower     = randomCodeAlphaLowerHex | randomCodeAlphaLowerNonHex
 	randomCodeAlphaUpper     = randomCodeAlphaUpperHex | randomCodeAlphaUpperNonHex
 	randomCodeAlphaAnyLetter = randomCodeAlphaLower | randomCodeAlphaUpper
+	randomCodeAlphaNonHex    = randomCodeAlphaLowerNonHex | randomCodeAlphaUpperNonHex
 )
 
 // randomCodeCharMask returns the ASCII alphanumeric character-class mask of s,
@@ -67,28 +85,23 @@ func randomCodeCharMask(s string) randomCodeAlphaMask {
 //   - Letters-only columns (no digits) expand hex/non-hex letters within each
 //     observed letter case so [a-z], [A-Z], and [A-Za-z] columns never narrow
 //     accidentally to [a-f] or [A-F].
-//   - Hex columns (digits + only [a-f] or only [A-F]) keep hex-only letters so
-//     non-hex words such as "active" or "ACTIVE" are refused against hex codes.
-//   - Alphanumeric columns with any non-hex letter expand to include [a-f] or
-//     [A-F] within that case so small samples without a-f still allow a-f.
+//   - Hex columns (digits + only [a-f] and/or [A-F], zero non-hex letters) keep
+//     hex-only letters so non-hex words such as "active" or "ACTIVE" are refused
+//     against hex codes.
+//   - Alphanumeric columns with any non-hex letter expand every observed letter
+//     case to full [a-z] / [A-Z] so small base36/base62 samples never narrow
+//     one case to hex accidentally.
 //   - Pure-digit columns stay digits-only (and require an allow-listed numeric
 //     column/field name).
 func allowedRandomCodeLiveMask(recUnion randomCodeAlphaMask) randomCodeAlphaMask {
 	allowed := recUnion
-	if recUnion&randomCodeAlphaDigit == 0 {
+	if recUnion&randomCodeAlphaDigit == 0 || recUnion&randomCodeAlphaNonHex != 0 {
 		if recUnion&randomCodeAlphaLower != 0 {
 			allowed |= randomCodeAlphaLower
 		}
 		if recUnion&randomCodeAlphaUpper != 0 {
 			allowed |= randomCodeAlphaUpper
 		}
-		return allowed
-	}
-	if recUnion&randomCodeAlphaLowerNonHex != 0 {
-		allowed |= randomCodeAlphaLowerHex
-	}
-	if recUnion&randomCodeAlphaUpperNonHex != 0 {
-		allowed |= randomCodeAlphaUpperHex
 	}
 	return allowed
 }
@@ -174,15 +187,97 @@ func unquoteSimpleIdent(s string) (string, bool) {
 	return inner, true
 }
 
+func isASCIIAllDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// extractNumericCodeLeaf extracts the leaf identifier segment of fieldName
+// without heap allocations, supporting SQL quotes (`...`, "...", [...]),
+// dotted/slashed/colon paths, numeric array indices (order_no[0],
+// items[0].device_serial), and bracketed form fields (order[order_no],
+// items[0][order_no]). Malformed/unbalanced brackets or path delimiters inside
+// brackets return ("", false).
+func extractNumericCodeLeaf(s string) (string, bool) {
+	depth := 0
+	lastDelim := -1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth < 0 {
+				return "", false
+			}
+		case '.', '/', ':':
+			if depth == 0 {
+				lastDelim = i
+			}
+		}
+	}
+	if depth != 0 {
+		return "", false
+	}
+
+	leaf := s
+	if lastDelim >= 0 {
+		if lastDelim+1 >= len(s) {
+			return "", false
+		}
+		leaf = strings.TrimSpace(s[lastDelim+1:])
+	}
+	if leaf == "" {
+		return "", false
+	}
+
+	if unq, ok := unquoteSimpleIdent(leaf); ok {
+		if strings.ContainsAny(unq, "./:[]") {
+			return "", false
+		}
+		return strings.TrimSpace(unq), true
+	}
+
+	// Handle trailing bracket segments: strip numeric array indices such as
+	// order_no[0], or unwrap bracketed form keys such as order[order_no] /
+	// items[0][order_no].
+	for len(leaf) > 0 && leaf[len(leaf)-1] == ']' {
+		openIdx := strings.LastIndexByte(leaf, '[')
+		if openIdx <= 0 {
+			return "", false
+		}
+		inner := strings.TrimSpace(leaf[openIdx+1 : len(leaf)-1])
+		if inner == "" || strings.ContainsAny(inner, "./:[]") {
+			return "", false
+		}
+		if isASCIIAllDigits(inner) {
+			leaf = strings.TrimSpace(leaf[:openIdx])
+			continue
+		}
+		return inner, true
+	}
+	if strings.IndexByte(leaf, '[') >= 0 || strings.IndexByte(leaf, ']') >= 0 {
+		return "", false
+	}
+	return leaf, true
+}
+
 // isAllowedNumericRandomCodeFieldName reports whether fieldName authorizes a
 // digits-only random-code column (digits on both recorded and live sides):
 // either the column/field name is exact "id" (unqualified, optional SQL
 // quotes) OR its final identifier word is one of:
 // no, nr, num, number, ref, reference, code, otp, pin, serial.
 //
-// Composite *_id names (e.g. customer_id, customerId, customer.id, _id),
-// quantities/amounts (total, amount, price, qty, count, balance, status), and
-// empty/unknown names always return false.
+// Composite *_id names (e.g. customer_id, customerId, customer.id, order[id],
+// _id), quantities/amounts (total, amount, price, qty, count, balance, status),
+// and empty/unknown names always return false.
 func isAllowedNumericRandomCodeFieldName(fieldName string) bool {
 	s := strings.TrimSpace(fieldName)
 	if s == "" {
@@ -192,17 +287,9 @@ func isAllowedNumericRandomCodeFieldName(fieldName string) bool {
 		return true
 	}
 
-	leaf := s
-	if idx := strings.LastIndexAny(leaf, "./:"); idx >= 0 {
-		if idx+1 >= len(leaf) {
-			return false
-		}
-		leaf = strings.TrimSpace(leaf[idx+1:])
-	}
-	if unq, ok := unquoteSimpleIdent(leaf); ok {
-		leaf = unq
-	} else if idx := strings.IndexByte(leaf, '['); idx > 0 {
-		leaf = leaf[:idx]
+	leaf, ok := extractNumericCodeLeaf(s)
+	if !ok || leaf == "" {
+		return false
 	}
 
 	last := lastIdentifierWord(leaf)
@@ -258,28 +345,20 @@ func isDisqualifiedLiveCode(opts Options, v string) bool {
 
 type foldDistinctCounter struct {
 	count int
-	s0    string
-	s1    string
+	vals  [minLettersOnlyRandomCodeRecordings]string
 }
 
 func (f *foldDistinctCounter) add(v string) {
-	if f.count >= MinRandomCodeColumnRecordings {
+	if f.count >= len(f.vals) {
 		return
 	}
-	switch f.count {
-	case 0:
-		f.s0 = v
-		f.count = 1
-	case 1:
-		if !strings.EqualFold(f.s0, v) {
-			f.s1 = v
-			f.count = 2
-		}
-	case 2:
-		if !strings.EqualFold(f.s0, v) && !strings.EqualFold(f.s1, v) {
-			f.count = 3
+	for i := 0; i < f.count; i++ {
+		if strings.EqualFold(f.vals[i], v) {
+			return
 		}
 	}
+	f.vals[f.count] = v
+	f.count++
 }
 
 // MatchRandomCodeColumnVerdict evaluates whether a differing value in its own
@@ -291,10 +370,13 @@ func (f *foldDistinctCounter) add(v string) {
 //  1. isWrite is true (reads always return VerdictDifferent).
 //  2. The origin index is complete (!opts.IndexIncomplete) and opts.FieldName
 //     is not a denied digest/hash/IBAN field name.
-//  3. There are at least MinRandomCodeColumnRecordings (3) recorded values for
-//     this column across recordings of this call.
-//  4. Every recorded value is pairwise distinct (with at least 3 case-folded
-//     distinct values so case-variant duplicates of 1-2 words stay refused).
+//  3. There are at least 3 recordings of this call for columns containing
+//     digits, or at least 6 recordings for letters-only columns (zero digits in
+//     every recording).
+//  4. Below 100 recordings every recorded value is pairwise distinct; from 100
+//     recordings on, up to 1% (len/100) repeated values are allowed. In all
+//     cases at least the minimum recording count (3 or 6) must be case-folded
+//     distinct so case-variant duplicates of status words stay refused.
 //  5. None of the recorded values is known (opts.IsKnownValue,
 //     opts.IsInboundFieldValue) or a valid IBAN, and live is not known
 //     (opts.IsKnownValue, opts.IsKnownRecordedValue, opts.SeenClear,
@@ -336,6 +418,8 @@ func MatchRandomCodeColumnVerdict(isWrite bool, recordedValues []string, live st
 	if len(recordedValues) > 16 {
 		seen = make(map[string]struct{}, len(recordedValues))
 	}
+	maxRepeats := maxRandomCodeRepeats(len(recordedValues))
+	repeats := 0
 	var fold foldDistinctCounter
 	allTitleCase := true
 	allSingleUpperSuffix := true
@@ -346,26 +430,38 @@ func MatchRandomCodeColumnVerdict(isWrite bool, recordedValues []string, live st
 		if len(r) != codeLen || r == live {
 			return VerdictDifferent, ""
 		}
-		rMask := randomCodeCharMask(r)
-		if rMask == 0 {
-			return VerdictDifferent, ""
-		}
 		if seen != nil {
 			if _, dup := seen[r]; dup {
+				repeats++
+				if repeats > maxRepeats {
+					return VerdictDifferent, ""
+				}
+				continue
+			}
+			rMask := randomCodeCharMask(r)
+			if rMask == 0 {
+				return VerdictDifferent, ""
+			}
+			if isDisqualifiedRecordedCode(opts, r) {
 				return VerdictDifferent, ""
 			}
 			seen[r] = struct{}{}
+			recUnion |= rMask
 		} else {
+			rMask := randomCodeCharMask(r)
+			if rMask == 0 {
+				return VerdictDifferent, ""
+			}
 			for j := 0; j < i; j++ {
 				if recordedValues[j] == r {
 					return VerdictDifferent, ""
 				}
 			}
+			if isDisqualifiedRecordedCode(opts, r) {
+				return VerdictDifferent, ""
+			}
+			recUnion |= rMask
 		}
-		if isDisqualifiedRecordedCode(opts, r) {
-			return VerdictDifferent, ""
-		}
-		recUnion |= rMask
 		fold.add(r)
 		if allTitleCase && !isStrictTitleCaseWord(r) {
 			allTitleCase = false
@@ -381,7 +477,11 @@ func MatchRandomCodeColumnVerdict(isWrite bool, recordedValues []string, live st
 		}
 	}
 
-	if fold.count < MinRandomCodeColumnRecordings {
+	minRecs := MinRandomCodeColumnRecordings
+	if recUnion&randomCodeAlphaDigit == 0 {
+		minRecs = minLettersOnlyRandomCodeRecordings
+	}
+	if len(recordedValues) < minRecs || fold.count < minRecs {
 		return VerdictDifferent, ""
 	}
 	if allTitleCase || allSingleUpperSuffix || allFiscalQuarter || allVersionToken {
@@ -399,9 +499,10 @@ func MatchRandomCodeColumnVerdict(isWrite bool, recordedValues []string, live st
 // RandomCodeColumn is an immutable, pre-validated summary of a single column's
 // recorded values across all recordings of one call within one open test.
 // Building it once via PrepareRandomCodeColumn lets callers judge each live
-// write via MatchLive in O(1) time with zero allocations of its own (any
-// allocation comes only from caller-supplied Options callbacks) and safe
-// concurrent access across goroutines.
+// write via MatchLive in O(1) time with zero allocations in MatchLive itself
+// (caller-supplied Options callbacks and case-folding of uppercase live strings
+// in callKnownFn may still allocate) and safe concurrent access across
+// goroutines.
 type RandomCodeColumn struct {
 	valid                bool
 	codeLen              int
@@ -421,10 +522,11 @@ type RandomCodeColumn struct {
 // Pass the column/field name in opts.FieldName (required for digits-only
 // columns such as order_no or id, and to reject denied digest/IBAN fields up
 // front) together with the open test's opts.IsKnownValue and
-// opts.IsInboundFieldValue. Because those recorded-side origin hooks are
-// evaluated during preparation, build one RandomCodeColumn per (open test,
-// call shape, column) and do not reuse a column prepared for one test across
-// another test with a different inbound request.
+// opts.IsInboundFieldValue. Omitting opts.IsKnownValue at prepare time and
+// supplying it only at MatchLive degrades MatchLive from O(1) to O(N) because
+// MatchLive must verify recordedValues on each call. Build one RandomCodeColumn
+// per (open test, call shape, column) and do not reuse a column prepared for
+// one test across another test with a different inbound request.
 func PrepareRandomCodeColumn(recordedValues []string, opts Options) RandomCodeColumn {
 	if opts.IndexIncomplete || isDeniedDigestFieldName(opts.FieldName) {
 		return RandomCodeColumn{}
@@ -436,8 +538,13 @@ func PrepareRandomCodeColumn(recordedValues []string, opts Options) RandomCodeCo
 	if codeLen < MinRandomCodeColumnLen || codeLen > MaxRandomCodeColumnLen {
 		return RandomCodeColumn{}
 	}
+	if len(recordedValues[1]) != codeLen || randomCodeCharMask(recordedValues[0]) == 0 {
+		return RandomCodeColumn{}
+	}
 
 	seen := make(map[string]struct{}, len(recordedValues))
+	maxRepeats := maxRandomCodeRepeats(len(recordedValues))
+	repeats := 0
 	var recUnion randomCodeAlphaMask
 	var fold foldDistinctCounter
 	allTitleCase := true
@@ -449,11 +556,15 @@ func PrepareRandomCodeColumn(recordedValues []string, opts Options) RandomCodeCo
 		if len(r) != codeLen {
 			return RandomCodeColumn{}
 		}
+		if _, dup := seen[r]; dup {
+			repeats++
+			if repeats > maxRepeats {
+				return RandomCodeColumn{}
+			}
+			continue
+		}
 		rMask := randomCodeCharMask(r)
 		if rMask == 0 {
-			return RandomCodeColumn{}
-		}
-		if _, dup := seen[r]; dup {
 			return RandomCodeColumn{}
 		}
 		if isDisqualifiedRecordedCode(opts, r) {
@@ -476,7 +587,11 @@ func PrepareRandomCodeColumn(recordedValues []string, opts Options) RandomCodeCo
 		}
 	}
 
-	if fold.count < MinRandomCodeColumnRecordings {
+	minRecs := MinRandomCodeColumnRecordings
+	if recUnion&randomCodeAlphaDigit == 0 {
+		minRecs = minLettersOnlyRandomCodeRecordings
+	}
+	if len(recordedValues) < minRecs || fold.count < minRecs {
 		return RandomCodeColumn{}
 	}
 	if allTitleCase || allSingleUpperSuffix || allFiscalQuarter || allVersionToken {
