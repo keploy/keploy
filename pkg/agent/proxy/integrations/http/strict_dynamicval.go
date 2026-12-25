@@ -47,15 +47,16 @@ const (
 var errClockRuleOnlyDiff = errors.New("clock rule only diff")
 
 type dynamicMatchCandidate struct {
-	mock          *models.Mock
-	fields        []string
-	recVals       []string
-	pairs         []dynamicEchoPair
-	boundHits     int
-	anyLiveBound  bool
-	anyUnclear    bool
-	unclearField  string
-	unclearReason string
+	mock               *models.Mock
+	fields             []string
+	recVals            []string
+	pairs              []dynamicEchoPair
+	boundHits          int
+	anyLiveBound       bool
+	anyUnclear         bool
+	allUnclearMeasured bool
+	unclearField       string
+	unclearReason      string
 }
 
 type dynamicEchoPair struct {
@@ -965,7 +966,7 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 					continue
 				}
 				if cand.anyUnclear {
-					if appMadeOwnOnly {
+					if appMadeOwnOnly && !cand.allUnclearMeasured {
 						continue
 					}
 					unclearCands = append(unclearCands, cand)
@@ -1496,7 +1497,11 @@ func mayFitDynamicRoute(livePath string, liveQuery url.Values, m *models.Mock, n
 		staticDiffs := 0
 		recSegs := strings.Split(recPath, "/")
 		liveSegs := strings.Split(livePath, "/")
-		for i := range recSegs {
+		for i := 0; i < len(recSegs); i++ {
+			if runLen, _, _, ok := matchDatedFolderRun(recSegs, liveSegs, i); ok {
+				i += runLen - 1
+				continue
+			}
 			rs, ls := recSegs[i], liveSegs[i]
 			if rs == ls {
 				continue
@@ -1765,6 +1770,7 @@ func shouldEchoDynamicKind(fieldPath string, kind dynamicval.Kind) bool {
 	switch kind {
 	case dynamicval.KindNone,
 		dynamicval.KindTimestamp,
+		dynamicval.KindMeasured,
 		dynamicval.KindCredentialHeader,
 		dynamicval.KindJWT:
 		return false
@@ -1830,23 +1836,24 @@ func judgeDifferent(reason dynRefusalReason, place string) dynJudgeResult {
 }
 
 type dynamicEvalState struct {
-	ctx              context.Context
-	allowUnclear     bool
-	inPairProbe      bool
-	piiMaskSlotsLeft int
-	inNestedText     bool
-	nestedJSONDepth  int
-	fields           []string
-	recVals          []string
-	pairs            []dynamicEchoPair
-	seenPair         map[string]bool
-	boundHits        int
-	anyLiveBound     bool
-	anyUnclear       bool
-	unclearField     string
-	unclearReason    string
-	refusalReason    dynRefusalReason
-	refusalPlace     string
+	ctx                context.Context
+	allowUnclear       bool
+	inPairProbe        bool
+	piiMaskSlotsLeft   int
+	inNestedText       bool
+	nestedJSONDepth    int
+	fields             []string
+	recVals            []string
+	pairs              []dynamicEchoPair
+	seenPair           map[string]bool
+	boundHits          int
+	anyLiveBound       bool
+	anyUnclear         bool
+	unclearNonMeasured bool
+	unclearField       string
+	unclearReason      string
+	refusalReason      dynRefusalReason
+	refusalPlace       string
 }
 
 // refuse is the sole refusal constructor for HTTP's dynamic value judge.
@@ -1900,7 +1907,14 @@ func (s *dynamicEvalState) addField(path, recVal string) {
 }
 
 func (s *dynamicEvalState) noteUnclear(field, reason string) {
+	s.noteUnclearKind(field, reason, dynamicval.KindNone)
+}
+
+func (s *dynamicEvalState) noteUnclearKind(field, reason string, kind dynamicval.Kind) {
 	s.anyUnclear = true
+	if kind != dynamicval.KindMeasured {
+		s.unclearNonMeasured = true
+	}
 	if s.unclearField == "" {
 		s.unclearField = field
 		s.unclearReason = reason
@@ -1994,8 +2008,9 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		// notice. Never record Unclear pairs into per-test bindings so
 		// look-alike calls never conflict; only long (>=12-byte) non-secret
 		// unclear tokens may echo on whole-token boundaries.
-		s.noteUnclear(fieldPath, reason)
-		if len(recVal) >= 12 &&
+		s.noteUnclearKind(fieldPath, reason, kind)
+		if kind != dynamicval.KindMeasured &&
+			len(recVal) >= 12 &&
 			!dynamicval.IsCredentialFieldName(fieldPath) &&
 			!isTimestampLikeString(recVal) &&
 			!isJWTLike(recVal) &&
@@ -2151,15 +2166,16 @@ func evalCandidateDynamicDiffsWithResult(
 		kind = dynUnclear
 	}
 	return dynamicMatchCandidate{
-		mock:          m,
-		fields:        st.fields,
-		recVals:       st.recVals,
-		pairs:         st.pairs,
-		boundHits:     st.boundHits,
-		anyLiveBound:  st.anyLiveBound,
-		anyUnclear:    st.anyUnclear,
-		unclearField:  st.unclearField,
-		unclearReason: st.unclearReason,
+		mock:               m,
+		fields:             st.fields,
+		recVals:            st.recVals,
+		pairs:              st.pairs,
+		boundHits:          st.boundHits,
+		anyLiveBound:       st.anyLiveBound,
+		anyUnclear:         st.anyUnclear,
+		allUnclearMeasured: st.anyUnclear && !st.unclearNonMeasured,
+		unclearField:       st.unclearField,
+		unclearReason:      st.unclearReason,
 	}, dynJudgeResult{kind: kind}
 }
 
@@ -2313,10 +2329,10 @@ func (s *dynamicEvalState) evalPresignedQuerySubset(fieldPath string, rq, lq url
 	}
 	// When MatchQuery declines (for example an Azure SAS expiry or hour-rounded
 	// X-Amz-Date at another distance from the clock), judge each changed signing
-	// parameter individually: fixed policy parameters (X-Amz-Expires, sv, sp,
-	// region/service/access-key) still refuse, while variable signing times and
-	// signatures go through dynamicval.MatchFieldValueVerdict so Unclear times
-	// are served with one notice instead of refused by clock distance.
+	// parameter individually: target cloud scope parts (region/service/terminator)
+	// and VerdictDifferent policy parameters (e.g. X-Amz-Expires) refuse, while
+	// access keys, dates, signatures, and VerdictUnclear values go through
+	// dynamicval.MatchFieldValueVerdict so Unclear values are served with one notice.
 	if len(recSign) != len(liveSign) {
 		return nil, s.refuse(refuseMissingOrExtraKey, fieldPath)
 	}
@@ -2695,9 +2711,36 @@ func (s *dynamicEvalState) evalPathSegmentsAt(ctx context.Context, fieldPath, re
 	}
 	matchedAny := false
 	segIdx := -1
-	for i := range recSegs {
+	for i := 0; i < len(recSegs); i++ {
 		if recSegs[i] != "" {
 			segIdx++
+		}
+		if runLen, recDate, liveDate, ok := matchDatedFolderRun(recSegs, liveSegs, i); ok {
+			if k != nil {
+				for j := 0; j < runLen; j++ {
+					if recSegs[i+j] == liveSegs[i+j] {
+						continue
+					}
+					if len(k.mockNoise) > 0 && noiseHasURLLiteral(k.mockNoise, recSegs[i+j]) &&
+						!redactedURLValueMatches(k.mockNoise, URLRedactionSite{Kind: URLRedactionPathSegment}, recSegs[i+j], liveSegs[i+j]) {
+						return s.refuse(refuseDynamicValDifferent, fieldPath)
+					}
+					if urlNoiseClassMismatch(k.n.url, recSegs[i+j], liveSegs[i+j]) {
+						return s.refuse(refuseDynamicValDifferent, fieldPath)
+					}
+				}
+			}
+			if !s.evalValuePair(fieldPath+".date", recDate, liveDate, opts, bindings) {
+				return false
+			}
+			matchedAny = true
+			for j := 1; j < runLen; j++ {
+				if recSegs[i+j] != "" {
+					segIdx++
+				}
+			}
+			i += runLen - 1
+			continue
 		}
 		if recSegs[i] == liveSegs[i] {
 			continue
@@ -2736,6 +2779,60 @@ func (s *dynamicEvalState) evalPathSegmentsAt(ctx context.Context, fieldPath, re
 		matchedAny = true
 	}
 	return matchedAny
+}
+
+func parseDateFolderUint(s string, minLen, maxLen, lo, hi int) (int, bool) {
+	if len(s) < minLen || len(s) > maxLen {
+		return 0, false
+	}
+	v := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int(c-'0')
+	}
+	if v < lo || v > hi {
+		return 0, false
+	}
+	return v, true
+}
+
+// matchDatedFolderRun joins adjacent YYYY/MM/DD (3 segments) or YYYY/MM
+// (2 segments) numeric path segments starting at idx when at least one segment
+// differs, handing the joined piece to dynamicval rather than judging an
+// isolated day or month integer.
+func matchDatedFolderRun(recSegs, liveSegs []string, idx int) (int, string, string, bool) {
+	if idx+1 >= len(recSegs) || idx+1 >= len(liveSegs) {
+		return 0, "", "", false
+	}
+	if _, ok := parseDateFolderUint(recSegs[idx], 4, 4, 1970, 2100); !ok {
+		return 0, "", "", false
+	}
+	if _, ok := parseDateFolderUint(liveSegs[idx], 4, 4, 1970, 2100); !ok {
+		return 0, "", "", false
+	}
+	if _, ok := parseDateFolderUint(recSegs[idx+1], 1, 2, 1, 12); !ok {
+		return 0, "", "", false
+	}
+	if _, ok := parseDateFolderUint(liveSegs[idx+1], 1, 2, 1, 12); !ok {
+		return 0, "", "", false
+	}
+	if idx+2 < len(recSegs) && idx+2 < len(liveSegs) {
+		_, rDOK := parseDateFolderUint(recSegs[idx+2], 1, 2, 1, 31)
+		_, lDOK := parseDateFolderUint(liveSegs[idx+2], 1, 2, 1, 31)
+		if rDOK && lDOK {
+			if recSegs[idx] == liveSegs[idx] && recSegs[idx+1] == liveSegs[idx+1] && recSegs[idx+2] == liveSegs[idx+2] {
+				return 0, "", "", false
+			}
+			return 3, recSegs[idx] + "/" + recSegs[idx+1] + "/" + recSegs[idx+2], liveSegs[idx] + "/" + liveSegs[idx+1] + "/" + liveSegs[idx+2], true
+		}
+	}
+	if recSegs[idx] == liveSegs[idx] && recSegs[idx+1] == liveSegs[idx+1] {
+		return 0, "", "", false
+	}
+	return 2, recSegs[idx] + "/" + recSegs[idx+1], liveSegs[idx] + "/" + liveSegs[idx+1], true
 }
 
 // evalDynamicSegment matches a single path segment or filename, supporting both
@@ -2813,18 +2910,27 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 		if !s.allowUnclear {
 			return false
 		}
-		if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recURL, liveURL, opts); v == dynamicval.VerdictDifferent {
-			return s.refuse(refuseDynamicValDifferent, fieldPath)
-		}
 		rh, lh := ru.Hostname(), lu.Hostname()
-		if !samePortPrivateIPv4(ru.Host, lu.Host) &&
-			rh != lh &&
-			(!isPrivateOrLoopbackIPv4(rh) || !isPrivateOrLoopbackIPv4(lh)) {
-			if hv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath+".host", rh, lh, opts); hv == dynamicval.VerdictDifferent {
+		if v, isAddr := dynamicval.MatchCallerAddrVerdict(rh, lh); isAddr {
+			if v == dynamicval.VerdictDifferent {
 				return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
 			}
-			if urlHostLabelsDifferentByDynamicVal(fieldPath+".host", rh, lh, opts) {
-				return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
+			if uv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recURL, liveURL, opts); uv == dynamicval.VerdictDifferent {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
+		} else {
+			if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recURL, liveURL, opts); v == dynamicval.VerdictDifferent {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
+			if !samePortPrivateIPv4(ru.Host, lu.Host) &&
+				rh != lh &&
+				(!isPrivateOrLoopbackIPv4(rh) || !isPrivateOrLoopbackIPv4(lh)) {
+				if hv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath+".host", rh, lh, opts); hv == dynamicval.VerdictDifferent {
+					return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
+				}
+				if urlHostLabelsDifferentByDynamicVal(fieldPath+".host", rh, lh, opts) {
+					return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
+				}
 			}
 		}
 		s.noteUnclear(fieldPath+".host", "body URL host differs")

@@ -350,7 +350,11 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				}
 				return servedNext, nil, false, nil
 			}
-			if (input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered) {
+			isReusableStartup := prevEntry.rec != nil && (own == nil || !own(prevEntry.rec)) &&
+				prevEntry.rec.TestModeInfo.Lifetime == models.LifetimeSession &&
+				(prevEntry.rec.TestModeInfo.Consume == models.ConsumeReuse || prevEntry.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate) &&
+				!models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)
+			if ((input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)) || isReusableStartup {
 				return prevEntry.answered, nil, false, nil
 			}
 			if allowDynamic && !n.noiseStrict {
@@ -1745,10 +1749,10 @@ func bandWalkStagedURL(group []*models.Mock, cs integrations.MockCursor, bg bool
 	}
 	switch {
 	case bg:
-		sv = integrations.SequenceView{Cursor: cs, WorkerBand: sv.Test != ""}
+		sv = integrations.SequenceView{Cursor: cs}
 	case sv.Worker != nil && allOf(group, sv.Worker):
 		worker := sv.Worker
-		sv = integrations.SequenceView{Cursor: sv.Between, WorkerBand: true}
+		sv = integrations.SequenceView{Cursor: sv.Between}
 		if member != nil {
 			of := member
 			member = func(m *models.Mock) bool { return worker(m) && of(m) }

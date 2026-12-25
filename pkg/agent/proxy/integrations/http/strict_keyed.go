@@ -99,7 +99,7 @@ func (c *uniformKeyedSessionCache) pickNext(e *uniformKeyedSessionEntry, mockDb 
 		idx = 0
 	}
 	const maxUnservedWindow = 16
-	var picks []*models.Mock
+	picks := make([]*models.Mock, 0, maxUnservedWindow)
 	firstIdx := -1
 	for i := idx; i < len(e.sorted) && len(picks) < maxUnservedWindow; i++ {
 		m := e.sorted[i]
@@ -225,8 +225,10 @@ func strictKeys(m *models.Mock, n strictNoise) []string {
 	}
 	k := strictKey(m, n)
 	body := strictUnprintedKey(k)
-	if sum, ok := plainPrint(m); ok {
-		body = strictPrintKey(k, sum)
+	if int64(len(recordedBody(r))) <= heavyCallBytes {
+		if sum, ok := plainPrint(m); ok {
+			body = strictPrintKey(k, sum)
+		}
 	}
 	return []string{strictMethodKey(method), strictPathKey(k), body}
 }
@@ -396,7 +398,7 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, bas
 		}
 	}
 	keys := []string{strictPathKey(key)}
-	if !envrewrite.Active(ctx) {
+	if !envrewrite.Active(ctx) && int64(len(input.body)) <= heavyCallBytes {
 		if sum, printed := livePrint(mockDb, n, input.body); printed {
 			keys = []string{strictPrintKey(key, sum), strictUnprintedKey(key)}
 		}

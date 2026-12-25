@@ -1462,8 +1462,8 @@ func TestStrictHTTP_DynamicVal_TwoHostsTwoUsersTwoProcessesAndRestage(t *testing
 			t.Fatalf("different-host webhook URL must be refused, got 200")
 		}
 		if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/callback-url", "application/json",
-			fmt.Sprintf(`{"url":"https://blob.local/obj/a.bin?sv=2024-11-02&sp=r&sr=b&st=%s&se=%s&sig=zYxWvUtSrQpOnMlKjIhGfEdCbA0987654321"}`, sasLiveST, sasLiveSE), nil)); st == http.StatusOK {
-			t.Fatalf("body presigned URL with changed Azure SAS sv must be refused, got 200")
+			fmt.Sprintf(`{"url":"https://blob.local/obj/a.bin?sv=2022-11-02&sp=w&sr=b&st=%s&se=%s&sig=zYxWvUtSrQpOnMlKjIhGfEdCbA0987654321"}`, sasLiveST, sasLiveSE), nil)); st == http.StatusOK {
+			t.Fatalf("body presigned URL with changed Azure SAS sp=w must be refused, got 200")
 		}
 		if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/url-frag", "application/json",
 			fmt.Sprintf(`{"url":"https://bob@api.example/orders/%s#fragB"}`, noDigitUUID2), nil)); st == http.StatusOK {
@@ -3185,9 +3185,13 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		`{"callbackUrl":"http://100.64.30.9:8080/cb"}`, nil)); st != http.StatusOK || b != `{"cgnat":"ok"}` {
 		t.Fatalf("CGNAT 100.64.x.x IPv4 callback URL must be served with one notice: status=%d body=%q", st, b)
 	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-pubip", "application/json",
+		`{"callbackUrl":"http://198.51.100.20:8080/cb"}`, nil)); st == http.StatusOK {
+		t.Fatalf("different public IPv4 callback URL must be refused, got 200")
+	}
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-pubip", "application/json",
-		`{"callbackUrl":"http://198.51.100.20:8080/cb"}`, nil)); st != http.StatusOK || b != `{"pubip":"ok"}` {
-		t.Fatalf("public IPv4 callback URL must be served with one notice: status=%d body=%q", st, b)
+		`{"callbackUrl":"http://127.0.0.1:8080/cb"}`, nil)); st != http.StatusOK || b != `{"pubip":"ok"}` {
+		t.Fatalf("public IPv4 to loopback callback URL must be served with one notice: status=%d body=%q", st, b)
 	}
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-ec2", "application/json",
 		`{"callbackUrl":"http://ip-10-0-1-5.eu-west-1.compute.internal:8080/cb"}`, nil)); st != http.StatusOK || b != `{"ec2":"ok"}` {
@@ -3839,6 +3843,172 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		st3, b3, _ := sendDynamicRawHTTP(t, h, mm3, makeRawReq(http.MethodPost, "api.local", "/v1/fetch", "application/json", liveBody, nil))
 		if st3 != http.StatusOK || b3 != `{"fetched":true}` {
 			t.Fatalf("JSON-embedded presigned S3 URL with dummy access key must serve: status=%d body=%q", st3, b3)
+		}
+	})
+
+	t.Run("dated_folders_and_repeated_startup_token_post", func(t *testing.T) {
+		h := httpint.New(zap.NewNop()).(*httpint.HTTP)
+		u1 := "11111111-1111-4111-8111-000000000101"
+		v1 := "22222222-2222-4222-8222-000000000202"
+		mPut := makeDynHTTPMock("s3-dated-put", http.MethodPut, "s3.local", "/bucket/uploads/2026/12/24/"+u1+".png", "application/octet-stream", "png-data", `{"stored":true}`, t1Start)
+		mList := makeDynHTTPMock("s3-dated-list", http.MethodGet, "s3.local", "/bucket?list-type=2&prefix=logs%2F2026%2F12%2F24%2F", "", "", `{"keys":["a"]}`, t1Start.Add(time.Millisecond))
+		mInv := makeDynHTTPMock("inv-ym", http.MethodGet, "inv.local", "/invoices/2026/12/summary", "", "", `{"total":42}`, t1Start.Add(2*time.Millisecond))
+		mBodyURL := makeDynHTTPMock("body-dated-url", http.MethodPost, "api.local", "/v1/notify", "application/json", `{"asset":"https://s3.local/uploads/2026/12/24/`+u1+`.png"}`, `{"notified":true}`, t1Start.Add(3*time.Millisecond))
+		mUserNum := makeDynHTTPMock("user-num", http.MethodGet, "api.local", "/v1/users/24", "", "", `{"id":24}`, t1Start.Add(4*time.Millisecond))
+
+		mStartupTok := makeDynHTTPMock("startup-oauth", http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
+			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"tok-1"}`, t1Start.Add(-5*time.Second))
+		mStartupTok.TestModeInfo.Lifetime = models.LifetimeSession
+		mStartupTok.TestModeInfo.Consume = models.ConsumeCursorSaturate
+		mStartupTok.TestModeInfo.LifetimeDerived = true
+		mStartupTok.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow([]*models.Mock{mPut, mList, mInv, mBodyURL, mUserNum}, []*models.Mock{mStartupTok}, t1Start, t1End)
+		defer mm.Close()
+
+		// 1) YYYY/MM/DD path folder + fresh UUID filename.
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "s3.local", "/bucket/uploads/2026/12/25/"+v1+".png", "application/octet-stream", "png-data", nil)); st != http.StatusOK || b != `{"stored":true}` {
+			t.Fatalf("dated folder PUT /2026/12/25 must serve: status=%d body=%q", st, b)
+		}
+		// 2) Slash-separated prefix query with YYYY/MM/DD folder.
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "s3.local", "/bucket?list-type=2&prefix=logs%2F2026%2F12%2F25%2F", "", "", nil)); st != http.StatusOK || b != `{"keys":["a"]}` {
+			t.Fatalf("dated folder query prefix must serve: status=%d body=%q", st, b)
+		}
+		// 3) YYYY/MM year rollover folder (/2026/12/ -> /2027/01/).
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "inv.local", "/invoices/2027/01/summary", "", "", nil)); st != http.StatusOK || b != `{"total":42}` {
+			t.Fatalf("year-month folder /2027/01 must serve: status=%d body=%q", st, b)
+		}
+		// 4) Dated folder inside body URL.
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/notify", "application/json", `{"asset":"https://s3.local/uploads/2026/12/25/`+v1+`.png"}`, nil)); st != http.StatusOK || b != `{"notified":true}` {
+			t.Fatalf("body URL dated folder must serve: status=%d body=%q", st, b)
+		}
+		// 5) Isolated numeric path segment (/v1/users/24 -> /v1/users/25) stays refused.
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/users/25", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("plain numeric path /v1/users/25 must stay refused, got 200 body=%q", b)
+		}
+		// 6) Reusable startup OAuth token POST with changed client_secret sent twice in one test.
+		liveTokReq := makeRawReq(http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
+			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_live_99999999", nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-1"}` {
+			t.Fatalf("startup token POST #1 must serve: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-1"}` {
+			t.Fatalf("startup token POST #2 must repeat cleanly: status=%d body=%q", st, b)
+		}
+
+		// 7) X-Amz-Copy-Source dated folder (/2026/12/24/ -> /2026/12/25/).
+		mCopy := makeDynHTTPMock("s3-copy-dated", http.MethodPut, "s3.local", "/dest/archive.png", "", "", `{"copied":true}`, t1Start.Add(5*time.Millisecond))
+		mCopy.Spec.HTTPReq.Header["X-Amz-Copy-Source"] = "/bucket/uploads/2026/12/24/" + u1 + ".png"
+		mmCopy := NewMockManager(nil, nil, zap.NewNop())
+		mmCopy.SetExactMatching(true)
+		mmCopy.SetFilteredMocks([]*models.Mock{mCopy})
+		mmCopy.SetCurrentTestWindow(t1Start, t1End)
+		defer mmCopy.Close()
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmCopy, makeRawReq(http.MethodPut, "s3.local", "/dest/archive.png", "", "", map[string]string{
+			"X-Amz-Copy-Source": "/bucket/uploads/2026/12/25/" + v1 + ".png",
+		})); st != http.StatusOK || b != `{"copied":true}` {
+			t.Fatalf("X-Amz-Copy-Source dated folder must serve: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("measured_fields_repeated_write_codes_weekday_and_caller_addr", func(t *testing.T) {
+		h := httpint.New(zap.NewNop()).(*httpint.HTTP)
+		recDay := time.Now().UTC().AddDate(0, 0, -1).Truncate(time.Second)
+		recDayStart := recDay.Add(-time.Second)
+		recDayEnd := recDay.Add(time.Hour)
+		recWD := int(recDay.Weekday())
+		liveWD := int(time.Now().UTC().Weekday())
+		if recWD == liveWD {
+			recWD = (liveWD + 6) % 7
+		}
+		mDur := makeDynHTTPMock("dur-1", http.MethodPost, "api.local", "/v1/webhook", "application/json", `{"job":"sync","duration_ms":120}`, `{"ok":1}`, recDay)
+		mLat := makeDynHTTPMock("lat-1", http.MethodPost, "api.local", "/v1/metrics", "application/json", `{"metric":"rpc","latency":0.123}`, `{"ok":2}`, recDay.Add(time.Millisecond))
+		mOTP := makeDynHTTPMock("otp-1", http.MethodPost, "api.local", "/v1/sms", "application/json", `{"to":"+491701234567","code":"482910"}`, `{"ok":3}`, recDay.Add(2*time.Millisecond))
+		mAudit1 := makeDynHTTPMock("audit-1", http.MethodPost, "api.local", "/v1/audit", "application/json", `{"job":"sync","duration_ms":120}`, `{"audit":1}`, recDay.Add(3*time.Millisecond))
+		mAudit2 := makeDynHTTPMock("audit-2", http.MethodPost, "api.local", "/v1/audit", "application/json", `{"job":"sync","duration_ms":135}`, `{"audit":2}`, recDay.Add(4*time.Millisecond))
+		mWD := makeDynHTTPMock("wd-1", http.MethodPost, "api.local", "/v1/schedule", "application/json", fmt.Sprintf(`{"job":"cron","weekday":%d}`, recWD), `{"ok":5}`, recDay.Add(5*time.Millisecond))
+		mCallerJSON := makeDynHTTPMock("caller-json", http.MethodPost, "api.local", "/v1/login-log", "application/json", `{"user":"alice","ip_address":"10.244.1.5"}`, `{"logged":true}`, recDay.Add(6*time.Millisecond))
+		mCallerURL := makeDynHTTPMock("caller-url", http.MethodPost, "api.local", "/v1/cb-reg", "application/json", `{"callback":"http://10.244.1.5:8080/hook"}`, `{"reg":1}`, recDay.Add(7*time.Millisecond))
+		mCallerV6 := makeDynHTTPMock("caller-v6", http.MethodPost, "api.local", "/v1/cb-reg-v6", "application/json", `{"callback":"http://[::ffff:10.244.1.5]:8080/hook"}`, `{"reg":2}`, recDay.Add(8*time.Millisecond))
+		mCallerPub := makeDynHTTPMock("caller-pub", http.MethodPost, "api.local", "/v1/cb-pub", "application/json", `{"callback":"http://8.8.8.8:8080/hook"}`, `{"reg":3}`, recDay.Add(9*time.Millisecond))
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		mm.SetExactMatching(true)
+		mm.SetFilteredMocks([]*models.Mock{mDur, mLat, mOTP, mAudit1, mAudit2, mWD, mCallerJSON, mCallerURL, mCallerV6, mCallerPub})
+		mm.SetCurrentTestWindow(recDayStart, recDayEnd)
+		defer mm.Close()
+
+		// Measured duration_ms (120 -> 95) and latency (0.123 -> 0.098).
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/webhook", "application/json", `{"job":"sync","duration_ms":95}`, nil)); st != http.StatusOK || b != `{"ok":1}` {
+			t.Fatalf("duration_ms 120->95 must serve: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/metrics", "application/json", `{"metric":"rpc","latency":0.098}`, nil)); st != http.StatusOK || b != `{"ok":2}` {
+			t.Fatalf("latency 0.123->0.098 must serve: status=%d body=%q", st, b)
+		}
+		// Login OTP code ("482910" -> "739104").
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/sms", "application/json", `{"to":"+491701234567","code":"739104"}`, nil)); st != http.StatusOK || b != `{"ok":3}` {
+			t.Fatalf("OTP code 482910->739104 must serve: status=%d body=%q", st, b)
+		}
+		// Repeated audit write with measured duration_ms (recorded 120, 135; live 1, 1 -> both served, 3rd refused).
+		liveAudit := makeRawReq(http.MethodPost, "api.local", "/v1/audit", "application/json", `{"job":"sync","duration_ms":1}`, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveAudit); st != http.StatusOK || b != `{"audit":1}` {
+			t.Fatalf("repeated measured audit write #1 must serve: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveAudit); st != http.StatusOK || b != `{"audit":2}` {
+			t.Fatalf("repeated measured audit write #2 must advance to unused recording: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveAudit); st == http.StatusOK {
+			t.Fatalf("repeated measured audit write #3 must be refused, got 200 body=%q", b)
+		}
+		// Weekday shift across recording and live day.
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/schedule", "application/json", fmt.Sprintf(`{"job":"cron","weekday":%d}`, liveWD), nil)); st != http.StatusOK || b != `{"ok":5}` {
+			t.Fatalf("weekday %d->%d must serve: status=%d body=%q", recWD, liveWD, st, b)
+		}
+		// Caller address 10.244.1.5 -> 127.0.0.1 (JSON leaf & URL hosts, plus v4-mapped -> ::1) served; public 8.8.8.8 -> 1.1.1.1 refused.
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/login-log", "application/json", `{"user":"alice","ip_address":"127.0.0.1"}`, nil)); st != http.StatusOK || b != `{"logged":true}` {
+			t.Fatalf("caller addr JSON 10.244.1.5->127.0.0.1 must serve: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/cb-reg", "application/json", `{"callback":"http://127.0.0.1:8080/hook"}`, nil)); st != http.StatusOK || b != `{"reg":1}` {
+			t.Fatalf("caller addr URL 10.244.1.5->127.0.0.1 must serve: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/cb-reg-v6", "application/json", `{"callback":"http://[::1]:8080/hook"}`, nil)); st != http.StatusOK || b != `{"reg":2}` {
+			t.Fatalf("caller addr URL ::ffff:10.244.1.5->::1 must serve: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/cb-pub", "application/json", `{"callback":"http://1.1.1.1:8080/hook"}`, nil)); st == http.StatusOK {
+			t.Fatalf("public IP URL 8.8.8.8->1.1.1.1 must be refused, got 200 body=%q", b)
+		}
+
+		// Sort direction, filter, comparison operator, and field-list rows.
+		mSort1 := makeDynHTTPMock("sort-drf", http.MethodGet, "api.local", "/products?sort=price", "", "", `{"sort":"asc"}`, recDay.Add(10*time.Millisecond))
+		mSort2 := makeDynHTTPMock("sort-strapi", http.MethodGet, "api.local", "/products?sort=name%3Aasc", "", "", `{"sort":"name_asc"}`, recDay.Add(11*time.Millisecond))
+		mFilter := makeDynHTTPMock("filter-status", http.MethodGet, "api.local", "/orders?q=status%3Aopen", "", "", `{"q":"open"}`, recDay.Add(12*time.Millisecond))
+		mOp := makeDynHTTPMock("filter-op", http.MethodGet, "api.local", "/items?filter=price%3E10", "", "", `{"f":"gt"}`, recDay.Add(13*time.Millisecond))
+		mFields := makeDynHTTPMock("fields-list", http.MethodGet, "api.local", "/users?fields=id,name", "", "", `{"fields":"id,name"}`, recDay.Add(14*time.Millisecond))
+		mmSort := NewMockManager(nil, nil, zap.NewNop())
+		mmSort.SetExactMatching(true)
+		mmSort.SetFilteredMocks([]*models.Mock{mSort1, mSort2, mFilter, mOp, mFields})
+		mmSort.SetCurrentTestWindow(recDayStart, recDayEnd)
+		defer mmSort.Close()
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSort, makeRawReq(http.MethodGet, "api.local", "/products?sort=-price", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("sort=price -> sort=-price must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSort, makeRawReq(http.MethodGet, "api.local", "/products?sort=name%3Adesc", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("sort=name:asc -> name:desc must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSort, makeRawReq(http.MethodGet, "api.local", "/orders?q=status%3Aclosed", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("q=status:open -> status:closed must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSort, makeRawReq(http.MethodGet, "api.local", "/items?filter=price%3C10", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("filter=price>10 -> price<10 must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSort, makeRawReq(http.MethodGet, "api.local", "/users?fields=id,email", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("fields=id,name -> id,email must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSort, makeRawReq(http.MethodGet, "api.local", "/users?fields=name,id", "", "", nil)); st != http.StatusOK || b != `{"fields":"id,name"}` {
+			t.Fatalf("reordered fields=id,name -> name,id must serve: status=%d body=%q", st, b)
 		}
 	})
 }
