@@ -692,7 +692,7 @@ type overlapExactGroup struct {
 	isRead               bool
 	useExactRoute        bool
 	unplanned            bool            // true when len(mockIdxs) > eligible covering windows in a singleExact burst
-	allowPreWinWithInWin bool            // true for HTTP/gRPC where unkeyed headers/metadata can differ inside one exactHash
+	allowPreWinWithInWin bool            // true unless every mock in mockIdxs has the same known (database, user, destAddr)
 	eligibleRoutes       map[string]bool // nil => all windows in comp are eligible
 	mockIdxs             []int32         // indices into op.mocks, strictly ascending (recorded order)
 }
@@ -1017,16 +1017,16 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 				allSame = false
 			}
 		}
+		egStart := len(exactGroups)
 		if allSame {
 			g.singleExact = true
 			egID := int32(len(exactGroups))
 			exactGroups = append(exactGroups, overlapExactGroup{
-				shapeGroup:           int32(gID),
-				comp:                 g.comp,
-				isRead:               g.isRead,
-				unplanned:            true,
-				allowPreWinWithInWin: mockKindHasUnkeyedHeaders(mockObjs[g.mockIdxs[0]]),
-				mockIdxs:             g.mockIdxs,
+				shapeGroup: int32(gID),
+				comp:       g.comp,
+				isRead:     g.isRead,
+				unplanned:  true,
+				mockIdxs:   g.mockIdxs,
 			})
 			for _, mIdx := range g.mockIdxs {
 				mockExactGroup[mIdx] = egID
@@ -1046,16 +1046,18 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 					egID = int32(len(exactGroups))
 					exactIdxByHash[eh] = egID
 					exactGroups = append(exactGroups, overlapExactGroup{
-						shapeGroup:           int32(gID),
-						comp:                 g.comp,
-						isRead:               g.isRead,
-						unplanned:            true,
-						allowPreWinWithInWin: mockKindHasUnkeyedHeaders(mockObjs[mIdx]),
-						mockIdxs:             []int32{mIdx},
+						shapeGroup: int32(gID),
+						comp:       g.comp,
+						isRead:     g.isRead,
+						unplanned:  true,
+						mockIdxs:   []int32{mIdx},
 					})
 					mockExactGroup[mIdx] = egID
 				}
 			}
+		}
+		for egID := egStart; egID < len(exactGroups); egID++ {
+			exactGroups[egID].allowPreWinWithInWin = !exactGroupCanHidePreWin(mockObjs, exactGroups[egID].mockIdxs)
 		}
 
 		g.unplanned = true
@@ -1154,16 +1156,56 @@ func (op *overlapPlan) winRoute(wIdx int32, useExact bool) string {
 	return op.wins[wIdx].route
 }
 
-// mockKindHasUnkeyedHeaders reports whether mk belongs to a protocol whose
-// exactHash omits per-request identity/auth headers or metadata (HTTP/1,
-// HTTP/2 Authorization/Cookie/X-Tenant, gRPC metadata), so two distinct
-// clients can share one exactGroup and pre-window recordings must stay visible
-// beside an in-window recording of the same exactGroup.
-func mockKindHasUnkeyedHeaders(mk *models.Mock) bool {
-	if mk == nil {
+// mockTargetScope extracts the (database, user, serverAddr) scope of mk.
+// ok is true ONLY when all three fields are explicitly known and non-empty
+// (and databaseUnknown is not "true"). Unknown or partial metadata returns
+// ok=false so pre-window hiding fails closed for every protocol without any
+// protocol exception list.
+func mockTargetScope(mk *models.Mock) (db, user, addr string, ok bool) {
+	if mk == nil || len(mk.Spec.Metadata) == 0 {
+		return "", "", "", false
+	}
+	md := mk.Spec.Metadata
+	if strings.EqualFold(strings.TrimSpace(md["databaseUnknown"]), "true") {
+		return "", "", "", false
+	}
+	db = strings.TrimSpace(md["database"])
+	user = strings.TrimSpace(md["user"])
+	if un := strings.TrimSpace(md["username"]); un != "" {
+		if user != "" && user != un {
+			return "", "", "", false
+		}
+		if user == "" {
+			user = un
+		}
+	}
+	addr = strings.TrimSpace(md["destAddr"])
+	if db == "" || user == "" || addr == "" {
+		return "", "", "", false
+	}
+	return db, user, addr, true
+}
+
+// exactGroupCanHidePreWin reports whether every recording in mockIdxs carries
+// the exact same known (database, user, serverAddr) scope. Only when true may
+// an in-window free recording suppress pre-window recordings of the same exact
+// group; any unknown or differing database, user, or server address keeps
+// pre-window recordings visible across all protocols.
+func exactGroupCanHidePreWin(mockObjs []*models.Mock, mockIdxs []int32) bool {
+	if len(mockIdxs) == 0 {
 		return false
 	}
-	return mk.Kind == models.HTTP || mk.Kind == models.HTTP2 || mk.Kind == models.GRPC_EXPORT
+	firstDB, firstUser, firstAddr, ok := mockTargetScope(mockObjs[mockIdxs[0]])
+	if !ok {
+		return false
+	}
+	for _, mIdx := range mockIdxs[1:] {
+		db, user, addr, mOK := mockTargetScope(mockObjs[mIdx])
+		if !mOK || db != firstDB || user != firstUser || addr != firstAddr {
+			return false
+		}
+	}
+	return true
 }
 
 // planMockSliceLocked assigns every unconsumed mock in mockIdxs (belonging to

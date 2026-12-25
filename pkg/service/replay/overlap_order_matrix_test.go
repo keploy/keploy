@@ -37,6 +37,8 @@ func TestOverlapPlan_OrderMatrix(t *testing.T) {
 					"type":                     "MySQL",
 					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
 					"connID":                   connID,
+					"database":                 "shop",
+					"user":                     "app_user",
 					"destAddr":                 "mysql.local:3306",
 				},
 				MySQLRequests: []mysql.Request{{
@@ -925,13 +927,13 @@ func TestOverlapPlan_HTTP2TwoLoginsPreAndInWindow(t *testing.T) {
 	}
 }
 
-// TestOverlapPlan_AllMockKindsClassifiedForUnkeyedHeaders walks every Kind
-// constant declared in pkg/models/mock.go and fails if any Kind is missing
-// from both explicit classification lists (login/auth headers NOT in exactHash
-// vs login in exactHash / non-header kind) or disagrees with
-// mockKindHasUnkeyedHeaders. Adding a new Kind to pkg/models/mock.go without
-// classifying it immediately fails this test.
-func TestOverlapPlan_AllMockKindsClassifiedForUnkeyedHeaders(t *testing.T) {
+// TestOverlapPlan_AllMockKindsFailClosedWithoutKnownTargetScope walks every
+// Kind constant declared in pkg/models/mock.go and verifies that pre-window
+// hiding fails closed (exactGroupCanHidePreWin == false) for every protocol
+// whenever any of (database, user, destAddr) is unknown, missing, flagged
+// databaseUnknown, or differs across recordings, and allows hiding only when
+// all three fields are known and identical across the group.
+func TestOverlapPlan_AllMockKindsFailClosedWithoutKnownTargetScope(t *testing.T) {
 	mockGoPath := filepath.Join("..", "..", "models", "mock.go")
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, mockGoPath, nil, 0)
@@ -981,56 +983,232 @@ func TestOverlapPlan_AllMockKindsClassifiedForUnkeyedHeaders(t *testing.T) {
 		t.Fatalf("parsed only %d Kind constants from %s, expected at least 15", len(declared), mockGoPath)
 	}
 
-	// Kinds whose exactHash omits per-request auth/identity headers or metadata
-	// (mockKindHasUnkeyedHeaders MUST return true).
-	loginNotInKey := map[models.Kind]bool{
-		models.HTTP:        true,
-		models.HTTP2:       true,
-		models.GRPC_EXPORT: true,
+	mkKind := func(k models.Kind, meta map[string]string) *models.Mock {
+		return &models.Mock{Kind: k, Spec: models.MockSpec{Metadata: meta}}
 	}
-
-	// Kinds classified as keyed or non-header control/protocol kinds
-	// (mockKindHasUnkeyedHeaders MUST return false).
-	loginInKeyOrNonHeader := map[models.Kind]bool{
-		models.GENERIC:           true,
-		models.REDIS:             true,
-		models.KAFKA:             true,
-		models.MySQL:             true,
-		models.Postgres:          true,
-		models.PostgresV2:        true,
-		models.PostgresV3:        true,
-		models.Mongo:             true,
-		models.DNS:               true,
-		models.Aerospike:         true,
-		models.ConnectionFailure: true,
-		models.RevokedTests:      true,
-	}
-
+	idxs := []int32{0, 1}
 	for kind, constName := range declared {
-		inNotKey := loginNotInKey[kind]
-		inKey := loginInKeyOrNonHeader[kind]
-		if !inNotKey && !inKey {
-			t.Errorf("pkg/models/mock.go Kind %s (%q) is unclassified: add it to loginNotInKey or loginInKeyOrNonHeader and update mockKindHasUnkeyedHeaders", constName, kind)
-			continue
+		// Empty metadata MUST fail closed (never hide).
+		if exactGroupCanHidePreWin([]*models.Mock{mkKind(kind, nil), mkKind(kind, nil)}, idxs) {
+			t.Errorf("%s (%q): empty metadata must NOT allow pre-window hiding", constName, kind)
 		}
-		if inNotKey && inKey {
-			t.Errorf("pkg/models/mock.go Kind %s (%q) appears in BOTH classification lists", constName, kind)
-			continue
+		// Partial metadata (missing user) MUST fail closed.
+		if exactGroupCanHidePreWin([]*models.Mock{
+			mkKind(kind, map[string]string{"database": "shop", "destAddr": "db.local:3306"}),
+			mkKind(kind, map[string]string{"database": "shop", "destAddr": "db.local:3306"}),
+		}, idxs) {
+			t.Errorf("%s (%q): missing user must NOT allow pre-window hiding", constName, kind)
 		}
-		got := mockKindHasUnkeyedHeaders(&models.Mock{Kind: kind})
-		if got != inNotKey {
-			t.Errorf("mockKindHasUnkeyedHeaders(%s/%q) = %v, want %v", constName, kind, got, inNotKey)
+		// Differing database MUST fail closed.
+		if exactGroupCanHidePreWin([]*models.Mock{
+			mkKind(kind, map[string]string{"database": "db_a", "user": "u1", "destAddr": "db.local:3306"}),
+			mkKind(kind, map[string]string{"database": "db_b", "user": "u1", "destAddr": "db.local:3306"}),
+		}, idxs) {
+			t.Errorf("%s (%q): differing database must NOT allow pre-window hiding", constName, kind)
+		}
+		// Differing user MUST fail closed.
+		if exactGroupCanHidePreWin([]*models.Mock{
+			mkKind(kind, map[string]string{"database": "shop", "user": "u1", "destAddr": "db.local:3306"}),
+			mkKind(kind, map[string]string{"database": "shop", "user": "u2", "destAddr": "db.local:3306"}),
+		}, idxs) {
+			t.Errorf("%s (%q): differing user must NOT allow pre-window hiding", constName, kind)
+		}
+		// Differing server address with equal database MUST fail closed.
+		if exactGroupCanHidePreWin([]*models.Mock{
+			mkKind(kind, map[string]string{"database": "shop", "user": "u1", "destAddr": "db-a.local:3306"}),
+			mkKind(kind, map[string]string{"database": "shop", "user": "u1", "destAddr": "db-b.local:3306"}),
+		}, idxs) {
+			t.Errorf("%s (%q): differing destAddr must NOT allow pre-window hiding", constName, kind)
+		}
+		// Identical known (database, user, destAddr) allows hiding.
+		if !exactGroupCanHidePreWin([]*models.Mock{
+			mkKind(kind, map[string]string{"database": "shop", "user": "u1", "destAddr": "db.local:3306"}),
+			mkKind(kind, map[string]string{"database": "shop", "user": "u1", "destAddr": "db.local:3306"}),
+		}, idxs) {
+			t.Errorf("%s (%q): identical known (database, user, destAddr) should allow pre-window hiding", constName, kind)
+		}
+	}
+}
+
+// TestOverlapPlan_PreWindowRequiresKnownEqualTargetScope pins that pre-window
+// hiding within an exact group is permitted ONLY when every recording in the
+// group carries the same known non-empty database, user, and server address.
+// Differing database, differing user, differing server address with equal
+// database names, or any unknown/missing field keeps pre-window recordings
+// visible across every protocol.
+func TestOverlapPlan_PreWindowRequiresKnownEqualTargetScope(t *testing.T) {
+	base := time.Date(2026, 12, 26, 4, 45, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+
+	mkMySQLScoped := func(name, connID, db, user, addr, dbUnknown, sqlText string, at time.Time) *models.Mock {
+		meta := map[string]string{
+			"type":                     "MySQL",
+			models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+			"connID":                   connID,
+		}
+		if db != "" {
+			meta["database"] = db
+		}
+		if user != "" {
+			meta["user"] = user
+		}
+		if addr != "" {
+			meta["destAddr"] = addr
+		}
+		if dbUnknown != "" {
+			meta["databaseUnknown"] = dbUnknown
+		}
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: meta,
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_QUERY"},
+						Message: &mysql.QueryPacket{Command: 0x03, Query: sqlText},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "MySQLOK"},
+						Message: &mysql.OKPacket{AffectedRows: 1, LastInsertID: 1, StatusFlags: 0x0001},
+					},
+				}},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
 		}
 	}
 
-	for kind := range loginNotInKey {
-		if _, ok := declared[kind]; !ok {
-			t.Errorf("stale Kind %q in loginNotInKey not found in %s", kind, mockGoPath)
+	mkPGScoped := func(name, db, user, addr, sqlText, val string, at time.Time) *models.Mock {
+		m := makePlacePGV3InsertMock(name, sqlText, val, at, at.Add(time.Millisecond))
+		if m.Spec.Metadata == nil {
+			m.Spec.Metadata = make(map[string]string)
 		}
+		if db != "" {
+			m.Spec.Metadata["database"] = db
+		}
+		if user != "" {
+			m.Spec.Metadata["user"] = user
+		}
+		if addr != "" {
+			m.Spec.Metadata["destAddr"] = addr
+		}
+		return m
 	}
-	for kind := range loginInKeyOrNonHeader {
-		if _, ok := declared[kind]; !ok {
-			t.Errorf("stale Kind %q in loginInKeyOrNonHeader not found in %s", kind, mockGoPath)
-		}
+
+	const settingsSQL = "SELECT value FROM settings WHERE name='currency'"
+
+	rows := []struct {
+		name           string
+		preMock        *models.Mock
+		inMock         *models.Mock
+		counts         map[string][]models.MockEntry
+		wantPreVisible bool
+	}{
+		{
+			name:           "two_databases_keeps_pre_window",
+			preMock:        mkMySQLScoped("mock-central", "c1", "central", "app_user", "mysql.local:3306", "", settingsSQL, ms(10)),
+			inMock:         mkMySQLScoped("mock-tenantB", "c2", "tenant_b", "app_user", "mysql.local:3306", "", settingsSQL, ms(55)),
+			wantPreVisible: true,
+		},
+		{
+			name:           "two_users_keeps_pre_window",
+			preMock:        mkMySQLScoped("mock-userA", "c1", "shop", "app_ro", "mysql.local:3306", "", settingsSQL, ms(10)),
+			inMock:         mkMySQLScoped("mock-userB", "c2", "shop", "app_admin", "mysql.local:3306", "", settingsSQL, ms(55)),
+			wantPreVisible: true,
+		},
+		{
+			name:           "two_servers_equal_database_keeps_pre_window",
+			preMock:        mkMySQLScoped("mock-srvA", "c1", "shop", "app_user", "mysql-a.local:3306", "", settingsSQL, ms(10)),
+			inMock:         mkMySQLScoped("mock-srvB", "c2", "shop", "app_user", "mysql-b.local:3306", "", settingsSQL, ms(55)),
+			wantPreVisible: true,
+		},
+		{
+			name:           "unknown_user_keeps_pre_window",
+			preMock:        mkMySQLScoped("mock-nouserA", "c1", "shop", "", "mysql.local:3306", "", settingsSQL, ms(10)),
+			inMock:         mkMySQLScoped("mock-nouserB", "c2", "shop", "", "mysql.local:3306", "", settingsSQL, ms(55)),
+			wantPreVisible: true,
+		},
+		{
+			name:           "unknown_database_flag_keeps_pre_window",
+			preMock:        mkMySQLScoped("mock-unkA", "c1", "shop", "app_user", "mysql.local:3306", "true", settingsSQL, ms(10)),
+			inMock:         mkMySQLScoped("mock-unkB", "c2", "shop", "app_user", "mysql.local:3306", "", settingsSQL, ms(55)),
+			wantPreVisible: true,
+		},
+		{
+			name:           "unknown_server_addr_keeps_pre_window",
+			preMock:        mkMySQLScoped("mock-noaddrA", "c1", "shop", "app_user", "", "", settingsSQL, ms(10)),
+			inMock:         mkMySQLScoped("mock-noaddrB", "c2", "shop", "app_user", "", "", settingsSQL, ms(55)),
+			wantPreVisible: true,
+		},
+		{
+			name:           "postgres_v3_two_databases_keeps_pre_window",
+			preMock:        mkPGScoped("mock-pg-dbA", "central", "pg_user", "pg.local:5432", settingsSQL, "USD", ms(10)),
+			inMock:         mkPGScoped("mock-pg-dbB", "tenant_b", "pg_user", "pg.local:5432", settingsSQL, "EUR", ms(55)),
+			wantPreVisible: true,
+		},
+		{
+			name:           "postgres_v3_two_servers_equal_database_keeps_pre_window",
+			preMock:        mkPGScoped("mock-pg-srvA", "shop", "pg_user", "pg-a.local:5432", settingsSQL, "USD", ms(10)),
+			inMock:         mkPGScoped("mock-pg-srvB", "shop", "pg_user", "pg-b.local:5432", settingsSQL, "EUR", ms(55)),
+			wantPreVisible: true,
+		},
+		{
+			name:    "two_databases_with_mappings_file_keeps_pre_window",
+			preMock: mkMySQLScoped("mock-map-dbA", "c1", "central", "app_user", "mysql.local:3306", "", settingsSQL, ms(10)),
+			inMock:  mkMySQLScoped("mock-map-dbB", "c2", "tenant_b", "app_user", "mysql.local:3306", "", settingsSQL, ms(55)),
+			counts: map[string][]models.MockEntry{
+				"outer-O": {{Name: "mock-map-dbA"}, {Name: "mock-map-dbB"}},
+				"inner-C": {{Name: "mock-map-dbB"}},
+			},
+			wantPreVisible: true,
+		},
+		{
+			name:           "same_known_database_user_server_hides_pre_window",
+			preMock:        mkMySQLScoped("mock-sameA", "c1", "shop", "app_user", "mysql.local:3306", "", settingsSQL, ms(10)),
+			inMock:         mkMySQLScoped("mock-sameB", "c2", "shop", "app_user", "mysql.local:3306", "", settingsSQL, ms(55)),
+			wantPreVisible: false,
+		},
+	}
+
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			tcO := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/outer", nil, "", recorded(200, nil, "ok", nil))
+			tcO.Name = "outer-O"
+			tcO.HTTPReq.Timestamp, tcO.HTTPResp.Timestamp = ms(0), ms(100)
+			tcC := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/inner", nil, "", recorded(200, nil, "ok", nil))
+			tcC.Name = "inner-C"
+			tcC.HTTPReq.Timestamp, tcC.HTTPResp.Timestamp = ms(40), ms(80)
+
+			cases := []*models.TestCase{tcO, tcC}
+			// Include a distinct literal query in the same shape group so both
+			// single-exact (allSame) and multi-exact (!allSame) exactGroup
+			// initialization paths are exercised.
+			extra := mkMySQLScoped("mock-other-key", "c3", "central", "app_user", "mysql.local:3306", "", "SELECT value FROM settings WHERE name='timezone'", ms(90))
+			for _, multiExact := range []bool{false, true} {
+				mocks := []*models.Mock{tc.preMock, tc.inMock}
+				if multiExact {
+					mocks = append(mocks, extra)
+				}
+				r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+				wm, worker, _ := r.windowOwnershipOf("ts-scope", cases, "no-mappings", nil, mocks, nil)
+				p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+				r.exact = p
+				r.planOverlapCandidatesWithCounts("ts-scope", cases, nil, true, tc.counts, mocks, nil)
+
+				p.noteOverlapBegin("inner-C")
+				got := p.concurrentServing("inner-C")
+				hasPre := slices.Contains(got, tc.preMock.Name)
+				if hasPre != tc.wantPreVisible {
+					t.Fatalf("multiExact=%v inner-C concurrentServing = %v (has %q = %v), want %v", multiExact, got, tc.preMock.Name, hasPre, tc.wantPreVisible)
+				}
+				if !slices.Contains(got, tc.inMock.Name) {
+					t.Fatalf("multiExact=%v inner-C concurrentServing = %v, missing in-window %q", multiExact, got, tc.inMock.Name)
+				}
+			}
+		})
 	}
 }

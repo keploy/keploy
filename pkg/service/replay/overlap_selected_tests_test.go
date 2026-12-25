@@ -2603,6 +2603,8 @@ func TestSelectedOverlap_MySQLColdCacheDoesNotLendInWindowEqualInsert(t *testing
 					"type":                     "MySQL",
 					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
 					"connID":                   connID,
+					"database":                 "shop",
+					"user":                     "app_user",
 					"destAddr":                 "mysql.local:3306",
 				},
 				MySQLRequests: []mysql.Request{{
@@ -2639,6 +2641,8 @@ func TestSelectedOverlap_MySQLColdCacheDoesNotLendInWindowEqualInsert(t *testing
 					"type":                     "MySQL",
 					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
 					"connID":                   connID,
+					"database":                 "shop",
+					"user":                     "app_user",
 					"destAddr":                 "mysql.local:3306",
 				},
 				MySQLRequests: []mysql.Request{{
