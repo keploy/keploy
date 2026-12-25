@@ -43,22 +43,11 @@ func isBinaryBody(mt string, body []byte) bool {
 	return isBinaryMediaType(mt) || !utf8.Valid(body)
 }
 
-// strictBinaryBodyFits runs ONLY after the strict pass (and JSON array-order
-// unique-fit pass) finds zero fits. A binary body is defined strictly as a
-// non-UTF-8 byte sequence (!utf8.Valid): valid UTF-8 text stays strictly
-// compared.
-//
-// For a binary request body (or a multipart/* body containing a binary part),
-// candidates matching method, path, query, media type, request-meaning
-// headers, clocks, and all non-binary multipart parts are returned in pool
-// order so equal binary bodies always win first (in the strict pass) and
-// differing binary bodies (such as ZIP archives with fresh timestamps) are
-// served in recorded order with one per-set notice ("binary body differs, not
-// compared").
 // strictBinaryBodyFitsIndexed runs ONLY after the strict pass (and JSON
-// array-order pass) found zero fits. It handles opaque binary request bodies
-// (and multipart bodies containing an opaque binary part) on an exact route
-// without mutating or relaxing non-binary text/JSON matching.
+// array-order unique-fit pass) finds zero fits. A binary body is defined as a
+// binary media type or non-UTF-8 byte sequence: valid UTF-8 text stays strictly
+// compared. Candidates matching method, path, query, media type, request-meaning
+// headers, clocks, and non-binary multipart parts are returned in recorded order.
 func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destination, pool []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, dynIx *dynamicPoolBucketIndex) ([]*models.Mock, error) {
 	if input == nil || len(input.body) == 0 {
 		return nil, nil
@@ -110,7 +99,7 @@ func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destinati
 				}
 				if strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart) {
 					out = append(out, m)
-					if isOwn && offset+i == start && sameDestination(live, recordedDestination(m)) && singleFitNoHeaderRankWork(input.header, m.Spec.HTTPReq.Header, n) {
+					if isOwn && offset+i == start && sameDestination(live, recordedDestination(m)) && singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
 						cls, _, _ := classifyLoginForMock(input, m, n)
 						if cls == loginSameKnown {
 							dynIx.advanceCursor(testStamp, cursorKey, start+1)
@@ -165,6 +154,12 @@ func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destinati
 		}
 		if strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart) {
 			fits = append(fits, m)
+			if len(pool) > 16 && !hasEnv && len(fits) == 1 && (own == nil || own(m)) &&
+				sameDestination(live, recordedDestination(m)) && singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
+				if cls, _, _ := classifyLoginForMock(input, m, n); cls == loginSameKnown {
+					return fits, nil
+				}
+			}
 		}
 	}
 	return fits, nil

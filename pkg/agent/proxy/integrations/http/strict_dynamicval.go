@@ -742,6 +742,11 @@ func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPai
 	}
 }
 
+type dynamicValOutcome struct {
+	clockRefused bool
+	judged       map[*models.Mock]struct{}
+}
+
 // strictDynamicValServe handles dynamic app-minted HTTP/1.1 value matching on
 // an in-test strict miss (never on outside-test calls, ahead recordings, or
 // failed variable bindings).
@@ -763,11 +768,6 @@ func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPai
 //     test win over recorded order and match the same freshly minted value;
 //     matched non-credential, non-timestamp IDs are echoed into a fresh copy of
 //     the served response.
-type dynamicValOutcome struct {
-	clockRefused bool
-	judged       map[*models.Mock]struct{}
-}
-
 func (h *HTTP) strictDynamicValServe(
 	ctx context.Context,
 	input *req,
@@ -825,7 +825,10 @@ func (h *HTTP) strictDynamicValServeMode(
 	var unclearCands []dynamicMatchCandidate
 	liveHasBound := bindings.hasAnyBoundLiveToken(input)
 	cs, hasCursor := mockDb.(integrations.MockCursor)
-	dynIx := h.dynPoolIx.get(mockDb, pool, n)
+	var dynIx *dynamicPoolBucketIndex
+	if integrations.ExactServing(mockDb) || len(pool) == 0 || pool[0] == nil || pool[0].TestModeInfo.Lifetime != models.LifetimePerTest {
+		dynIx = h.dynPoolIx.get(mockDb, pool, n)
+	}
 
 	// evaluateCandidates walks a slice of candidate mocks in recorded order,
 	// optionally jumping past already-served ConsumeCursorSaturate entries via
@@ -945,11 +948,17 @@ func (h *HTTP) strictDynamicValServeMode(
 					appCands = append(appCands, cand)
 				}
 				// First-fit early stop in recorded order on large pools (>16)
-				// for sequential own calls at the leading unserved slot when no
-				// live bound token, header-ranking difference, or login-order
-				// ambiguity requires scanning further candidates.
+				// for sequential own calls at the leading unserved slot on the
+				// exact path when no live bound token, header-ranking difference,
+				// or login-order ambiguity requires scanning further candidates.
+				exactPathOK := cursorKey != ""
+				if !exactPathOK && livePath != "" {
+					if rp, _ := recordedStrictURL(m); rp == livePath {
+						exactPathOK = true
+					}
+				}
 				if allowFastBreak &&
-					cursorKey != "" &&
+					exactPathOK &&
 					len(pool) > 16 &&
 					!hasEnvRewrites &&
 					!liveHasBound &&
@@ -958,9 +967,14 @@ func (h *HTTP) strictDynamicValServeMode(
 					offset+i == start &&
 					(m.TestModeInfo.Lifetime == models.LifetimePerTest || integrations.StartupCutoffOf(mockDb).IsZero()) &&
 					sameDestination(live, recordedDestination(m)) &&
-					singleFitNoHeaderRankWork(input.header, m.Spec.HTTPReq.Header, n) {
-					loginCls, _, _ := classifyLoginForMock(input, m, n)
-					if loginCls == loginSameKnown {
+					singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
+					loginCls, maskedUnk, _, _ := classifyLoginDetail(input, m, n)
+					loginOK := loginCls == loginSameKnown
+					if !loginOK && loginCls == loginUnknown && maskedUnk {
+						pk := strings.TrimPrefix(cursorKey, "dyn:")
+						loginOK = h.dynPoolIx.poolHasNoKnownLogins(mockDb, cands, dynIx, pk, n)
+					}
+					if loginOK {
 						if dynIx != nil && cursorKey != "" {
 							dynIx.advanceCursor(testStamp, cursorKey, start+1)
 						}
@@ -1843,23 +1857,22 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	if recVal == liveVal {
 		return true
 	}
-	if recVal == "" || liveVal == "" {
-		return s.refuse(refuseDynamicValDifferent, fieldPath)
-	}
-	bound, conflict := bindings.lookup(recVal, liveVal)
-	if conflict {
-		return s.refuse(refuseDynamicValDifferent, fieldPath)
-	}
-	if bindings.hasLive(liveVal) {
-		s.anyLiveBound = true
-	}
-	if bound {
-		s.boundHits++
-		if !dynamicval.IsCredentialFieldName(fieldPath) {
-			s.addPair(recVal, liveVal)
+	if recVal != "" && liveVal != "" {
+		bound, conflict := bindings.lookup(recVal, liveVal)
+		if conflict {
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
-		s.addField(fieldPath, recVal)
-		return true
+		if bindings.hasLive(liveVal) {
+			s.anyLiveBound = true
+		}
+		if bound {
+			s.boundHits++
+			if !dynamicval.IsCredentialFieldName(fieldPath) {
+				s.addPair(recVal, liveVal)
+			}
+			s.addField(fieldPath, recVal)
+			return true
+		}
 	}
 	if strings.HasPrefix(recVal, "http://") || strings.HasPrefix(recVal, "https://") ||
 		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {

@@ -607,11 +607,12 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		firstFitCan  bool
 		uniformHit   bool
 	)
-	if !verifying && !envActive && len(cands) > 16 && len(look.owned) == 0 && look.singleOwned == nil && len(look.ix.wild[sieve.method]) == 0 &&
+	if !verifying && !envActive && n.absent == nil && n.absentNames == nil && (own == nil || look.shared) &&
+		len(cands) > 16 && len(look.owned) == 0 && look.singleOwned == nil && len(look.ix.wild[sieve.method]) == 0 &&
 		look.ix.isUniformPlainBucket(sieve.method+" "+sieve.masked) {
 		if strictFitsMock(ctx, input, live, cands[0], n) {
 			fits = cands
-			uniformHit = own == nil || (own(cands[0]) == own(cands[len(cands)-1]) && !own(cands[0]))
+			uniformHit = true
 		}
 		cands = nil
 	}

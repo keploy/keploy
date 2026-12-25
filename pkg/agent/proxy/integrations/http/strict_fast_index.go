@@ -165,6 +165,12 @@ type dynamicPoolBucketIndex struct {
 	// exactPrints lazily indexes byMethodPath[pk] by canonical body print
 	// while preserving original bucket order.
 	exactPrints map[string]*exactPrintBucket
+	// uniformPlain lazily caches whether every recording in byMethodPath[pk]
+	// is an identical plain recording with the same consume/lifetime settings.
+	uniformPlain map[string]bool
+	// noKnownLogins lazily caches whether byMethodPath[pk] contains zero
+	// recordings with a known (unmasked) login identity.
+	noKnownLogins map[string]bool
 }
 
 type indexedPrintEntry struct {
@@ -177,15 +183,71 @@ type exactPrintBucket struct {
 	unprinted []indexedPrintEntry
 }
 
+type nonExactLoginMeta struct {
+	lastMock      *models.Mock
+	maxLen        int
+	noKnownLogins bool
+}
+
 type dynamicPoolIndexCache struct {
-	mu   sync.Mutex
-	byDB map[integrations.MockMemDb]*dynamicPoolBucketIndex
+	mu          sync.Mutex
+	byDB        map[integrations.MockMemDb]*dynamicPoolBucketIndex
+	nonExactLog map[integrations.MockMemDb]*nonExactLoginMeta
 }
 
 func (c *dynamicPoolIndexCache) release(base integrations.MockMemDb) {
 	c.mu.Lock()
 	delete(c.byDB, base)
+	delete(c.nonExactLog, base)
 	c.mu.Unlock()
+}
+
+// poolHasNoKnownLogins reports whether every recording in cands has no known
+// login identity (e.g. secret-masked Authorization on all recordings). On
+// cached buckets it computes once per StagingGeneration; on shrinking non-exact
+// pools it computes once per (base, lastMock) and reuses monotonically while
+// len(cands) <= maxLen.
+func (c *dynamicPoolIndexCache) poolHasNoKnownLogins(mockDb integrations.MockMemDb, cands []*models.Mock, dynIx *dynamicPoolBucketIndex, pk string, n strictNoise) bool {
+	if len(cands) == 0 {
+		return true
+	}
+	if dynIx != nil && pk != "" {
+		return dynIx.bucketHasNoKnownLogins(pk, n)
+	}
+	base, ok := cacheKeyBase(mockDb)
+	if !ok {
+		return false
+	}
+	lastM := cands[len(cands)-1]
+	c.mu.Lock()
+	meta := c.nonExactLog[base]
+	c.mu.Unlock()
+	if meta != nil && meta.lastMock == lastM && len(cands) <= meta.maxLen {
+		return meta.noKnownLogins
+	}
+	noKnown := true
+	for _, m := range cands {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		var nc *util.NoiseChecker
+		if len(m.Noise) > 0 {
+			nc = util.NewNoiseChecker(m.Noise)
+		}
+		id, kind, _, present := primaryLoginIdentityFromHeaders(m.Spec.HTTPReq.Header, m.Noise, nc, n)
+		if present && kind != authid.KindUnknown && id != "" {
+			noKnown = false
+			break
+		}
+	}
+	integrations.WhenRestaged(base, c, func() { c.release(base) })
+	c.mu.Lock()
+	if c.nonExactLog == nil {
+		c.nonExactLog = make(map[integrations.MockMemDb]*nonExactLoginMeta)
+	}
+	c.nonExactLog[base] = &nonExactLoginMeta{lastMock: lastM, maxLen: len(cands), noKnownLogins: noKnown}
+	c.mu.Unlock()
+	return noKnown
 }
 
 func (c *dynamicPoolIndexCache) get(mockDb integrations.MockMemDb, pool []*models.Mock, n strictNoise) *dynamicPoolBucketIndex {
@@ -247,6 +309,8 @@ func buildDynamicPoolBucketIndex(gen uint64, urlKey string, pool []*models.Mock,
 		byMethodWild:     make(map[string][]*models.Mock),
 		nextUnserved:     make(map[string]int),
 		exactPrints:      make(map[string]*exactPrintBucket),
+		uniformPlain:     make(map[string]bool),
+		noKnownLogins:    make(map[string]bool),
 	}
 	seen := make(map[*models.Mock]struct{}, len(pool))
 	for _, m := range pool {
@@ -315,6 +379,136 @@ func (ix *dynamicPoolBucketIndex) wildBucket(method string) []*models.Mock {
 		return nil
 	}
 	return ix.byMethodWild[method]
+}
+
+// isUniformPlainBucket reports whether every recording in byMethodPath[pk] is
+// an identical plain recording with identical consume/lifetime settings, and
+// ensures the bucket is in recordedBefore order once per StagingGeneration.
+func (ix *dynamicPoolBucketIndex) isUniformPlainBucket(pk string) bool {
+	if ix == nil || pk == "" {
+		return false
+	}
+	bucket := ix.byMethodPath[pk]
+	if len(bucket) <= 16 {
+		return false
+	}
+	ix.mu.Lock()
+	if v, ok := ix.uniformPlain[pk]; ok {
+		ix.mu.Unlock()
+		return v
+	}
+	ix.mu.Unlock()
+
+	uniform := true
+	first := bucket[0]
+	if first == nil || first.Spec.HTTPReq == nil || len(first.Noise) > 0 || len(first.Spec.Clocks) > 0 || len(first.Spec.ReqBodyNoise) > 0 ||
+		isOpenAtStop(first) || isExpectContinueRefused(first) || first.Spec.Metadata[models.BootEpochMetadataKey] != "" {
+		uniform = false
+	}
+	if uniform {
+		for _, m := range bucket[1:] {
+			if m == nil || m.Spec.HTTPReq == nil || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
+				isOpenAtStop(m) || isExpectContinueRefused(m) || m.Spec.Metadata[models.BootEpochMetadataKey] != "" ||
+				m.TestModeInfo.Consume != first.TestModeInfo.Consume || m.TestModeInfo.Lifetime != first.TestModeInfo.Lifetime ||
+				!sameRecordedHTTPPlainRequest(first, m) {
+				uniform = false
+				break
+			}
+		}
+	}
+	ix.mu.Lock()
+	if uniform {
+		sort.SliceStable(bucket, func(i, j int) bool { return recordedBefore(bucket[i], bucket[j]) })
+		ix.byMethodPath[pk] = bucket
+	}
+	ix.uniformPlain[pk] = uniform
+	ix.mu.Unlock()
+	return uniform
+}
+
+func (ix *dynamicPoolBucketIndex) bucketHasNoKnownLogins(pk string, n strictNoise) bool {
+	if ix == nil || pk == "" {
+		return false
+	}
+	ix.mu.Lock()
+	if v, ok := ix.noKnownLogins[pk]; ok {
+		ix.mu.Unlock()
+		return v
+	}
+	ix.mu.Unlock()
+
+	bucket := ix.byMethodPath[pk]
+	noKnown := true
+	for _, m := range bucket {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		var nc *util.NoiseChecker
+		if len(m.Noise) > 0 {
+			nc = util.NewNoiseChecker(m.Noise)
+		}
+		id, kind, _, present := primaryLoginIdentityFromHeaders(m.Spec.HTTPReq.Header, m.Noise, nc, n)
+		if present && kind != authid.KindUnknown && id != "" {
+			noKnown = false
+			break
+		}
+	}
+	ix.mu.Lock()
+	ix.noKnownLogins[pk] = noKnown
+	ix.mu.Unlock()
+	return noKnown
+}
+
+// singleFitNoDynamicHeaderRankWorkForMock reports whether every non-meaning
+// header (including login headers) is byte-equal between live and m, or for a
+// secret-masked recording, only redacted login headers differ.
+func singleFitNoDynamicHeaderRankWorkForMock(live map[string][]string, m *models.Mock, n strictNoise) bool {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	rec := m.Spec.HTTPReq.Header
+	if singleFitNoDynamicHeaderRankWork(live, rec, n) {
+		return true
+	}
+	if len(m.Noise) == 0 {
+		return false
+	}
+	nc := util.NewNoiseChecker(m.Noise)
+	for hk, rv := range rec {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		lvs := live[hk]
+		if len(lvs) == 0 {
+			for lhk, vs := range live {
+				if strings.EqualFold(lhk, hk) {
+					lvs = vs
+					break
+				}
+			}
+		}
+		if len(lvs) == 1 && lvs[0] == rv {
+			continue
+		}
+		if models.IsRequestLoginHeader(lk) && len(lvs) == 1 && (authid.IsMasked(rv) || nc.IsNoisy(rv) || nc.IsNoisyWithin(rv)) {
+			continue
+		}
+		return false
+	}
+	for hk := range live {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		if _, exact := rec[hk]; exact {
+			continue
+		}
+		if !outsideHasHeaderKeyCI(rec, lk) {
+			return false
+		}
+	}
+	return true
 }
 
 func (ix *dynamicPoolBucketIndex) getCursor(stamp uint64, bucketKey string) int {
@@ -721,31 +915,68 @@ func hasMultipleKnownLogins(fits []*models.Mock, n strictNoise) bool {
 	return false
 }
 
-// rankFitsWithLoginPolicy applies the shared header/destination ranking while
-// enforcing both multi-login ordering (same known -> Unknown -> other known)
-// and single-known-login + masked-Unknown recorded-order preservation (with
-// same-host always kept ahead of other-host).
+// rankFitsWithLoginPolicy applies the shared destination-first and login-tier
+// ranking rules:
+//   - Same host ALWAYS comes first (before any login tier), everywhere.
+//   - Within each host group: when two distinct known logins are involved,
+//     order is sameKnown -> Unknown -> otherKnown; when at most one known login
+//     and a masked/Unknown login exist, recorded order is preserved.
+//   - Only the highest-priority non-empty tier receives mockDb for
+//     HeaderPreferencePairs binding so lower unserved tiers never pollute pairs.
 func (h *HTTP) rankFitsWithLoginPolicy(input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise) ([]*models.Mock, func(), func(*models.Mock)) {
 	if len(fits) <= 1 {
 		return h.rankHeaderFits(input, live, fits, own, mockDb, n)
 	}
+	var sameHost, otherHost []*models.Mock
+	for _, m := range fits {
+		if sameDestination(live, recordedDestination(m)) {
+			sameHost = append(sameHost, m)
+		} else {
+			otherHost = append(otherHost, m)
+		}
+	}
+	if len(sameHost) == 0 || len(otherHost) == 0 {
+		return h.rankSingleHostFitsWithLoginPolicy(input, live, fits, own, mockDb, n, true)
+	}
+	rankedSame, rbSame, emitSame := h.rankSingleHostFitsWithLoginPolicy(input, live, sameHost, own, mockDb, n, true)
+	// Never mutate HeaderPreferencePairs for the lower-priority otherHost group.
+	rankedOther, _, emitOther := h.rankSingleHostFitsWithLoginPolicy(input, live, otherHost, own, nil, n, false)
+	out := make([]*models.Mock, 0, len(fits))
+	out = append(out, rankedSame...)
+	out = append(out, rankedOther...)
+	emit := emitSame
+	if emit == nil {
+		emit = emitOther
+	}
+	return out, rbSame, emit
+}
+
+func (h *HTTP) rankSingleHostFitsWithLoginPolicy(input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, allowPairBind bool) ([]*models.Mock, func(), func(*models.Mock)) {
+	if len(fits) <= 1 {
+		dbForRank := mockDb
+		if !allowPairBind {
+			dbForRank = nil
+		}
+		return h.rankHeaderFits(input, live, fits, own, dbForRank, n)
+	}
 	multiKnown := hasMultipleKnownLogins(fits, n)
 	var sameKnown, unknown, otherKnown []*models.Mock
+	var hasMaskedUnknown bool
 	for _, m := range fits {
-		cls, _, _ := classifyLoginForMock(input, m, n)
+		cls, maskedUnk, _, _ := classifyLoginDetail(input, m, n)
 		switch cls {
 		case loginSameKnown:
 			sameKnown = append(sameKnown, m)
 		case loginUnknown:
 			unknown = append(unknown, m)
+			if maskedUnk {
+				hasMaskedUnknown = true
+			}
 		case loginOtherKnown:
 			otherKnown = append(otherKnown, m)
 		}
 	}
 	if multiKnown || (len(otherKnown) > 0 && (len(sameKnown) > 0 || len(unknown) > 0)) {
-		// Apply tiered login partitioning (sameKnown -> unknown -> otherKnown)
-		// whenever two distinct known logins are involved (including after
-		// sameKnown has already been consumed and live differs from otherKnown).
 		nonEmpty := 0
 		if len(sameKnown) > 0 {
 			nonEmpty++
@@ -757,69 +988,63 @@ func (h *HTTP) rankFitsWithLoginPolicy(input *req, live destination, fits []*mod
 			nonEmpty++
 		}
 		if nonEmpty > 1 {
-			var rollbacks []func()
+			var firstRB func()
 			var emitNotice func(*models.Mock)
 			out := make([]*models.Mock, 0, len(fits))
+			firstTier := true
 			for _, tier := range [][]*models.Mock{sameKnown, unknown, otherKnown} {
 				if len(tier) == 0 {
 					continue
 				}
-				rankedTier, rb, emit := h.rankHeaderFits(input, live, tier, own, mockDb, n)
-				if rb != nil {
-					rollbacks = append(rollbacks, rb)
+				tierDB := integrations.MockMemDb(nil)
+				if firstTier && allowPairBind {
+					tierDB = mockDb
+				}
+				rankedTier, rb, emit := h.rankHeaderFits(input, live, tier, own, tierDB, n)
+				if firstTier {
+					firstRB = rb
+					firstTier = false
 				}
 				if emitNotice == nil && emit != nil {
 					emitNotice = emit
 				}
 				out = append(out, rankedTier...)
 			}
-			var combinedRB func()
-			if len(rollbacks) > 0 {
-				combinedRB = func() {
-					for i := len(rollbacks) - 1; i >= 0; i-- {
-						rollbacks[i]()
-					}
+			if emitNotice == nil && mockDb != nil {
+				pairs := h.headerPreferencePairsFor(mockDb)
+				liveH := buildLiveHeaderLower(input.header)
+				emitNotice = func(served *models.Mock) {
+					h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
 				}
 			}
-			return out, combinedRB, emitNotice
+			return out, firstRB, emitNotice
 		}
-		return h.rankHeaderFits(input, live, fits, own, mockDb, n)
+		dbForRank := mockDb
+		if !allowPairBind {
+			dbForRank = nil
+		}
+		return h.rankHeaderFits(input, live, fits, own, dbForRank, n)
 	}
 
-	// Single-known-login + masked/Unknown login rule: when fits holds at most
-	// one known login and at least one masked/redacted Unknown login alongside
-	// it, preserve recorded order within each host group (same-host first!).
-	var hasMaskedUnknown, hasSameKnown bool
-	for _, m := range fits {
-		cls, maskedUnk, _, _ := classifyLoginDetail(input, m, n)
-		if cls == loginUnknown && maskedUnk {
-			hasMaskedUnknown = true
-		} else if cls == loginSameKnown {
-			hasSameKnown = true
-		}
-	}
-	if hasMaskedUnknown && hasSameKnown {
-		var sameHost, otherHost []*models.Mock
-		for _, m := range fits {
-			if sameDestination(live, recordedDestination(m)) {
-				sameHost = append(sameHost, m)
-			} else {
-				otherHost = append(otherHost, m)
+	if hasMaskedUnknown && len(sameKnown) > 0 {
+		ordered := make([]*models.Mock, len(fits))
+		copy(ordered, fits)
+		sort.SliceStable(ordered, func(i, j int) bool { return recordedBefore(ordered[i], ordered[j]) })
+		var emit func(*models.Mock)
+		if mockDb != nil {
+			pairs := h.headerPreferencePairsFor(mockDb)
+			liveH := buildLiveHeaderLower(input.header)
+			emit = func(served *models.Mock) {
+				h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
 			}
-		}
-		sort.SliceStable(sameHost, func(i, j int) bool { return recordedBefore(sameHost[i], sameHost[j]) })
-		sort.SliceStable(otherHost, func(i, j int) bool { return recordedBefore(otherHost[i], otherHost[j]) })
-		ordered := make([]*models.Mock, 0, len(fits))
-		ordered = append(ordered, sameHost...)
-		ordered = append(ordered, otherHost...)
-		pairs := h.headerPreferencePairsFor(mockDb)
-		liveH := buildLiveHeaderLower(input.header)
-		emit := func(served *models.Mock) {
-			h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
 		}
 		return ordered, nil, emit
 	}
-	return h.rankHeaderFits(input, live, fits, own, mockDb, n)
+	dbForRank := mockDb
+	if !allowPairBind {
+		dbForRank = nil
+	}
+	return h.rankHeaderFits(input, live, fits, own, dbForRank, n)
 }
 
 func emitCrossLoginNoticeOnce(logger *zap.Logger, pairs *models.HeaderPreferencePairs, input *req, served *models.Mock, recLabel, liveLabel string) {
@@ -870,7 +1095,7 @@ func stagedCandidatesForGroup(mockDb integrations.MockMemDb, live []*models.Mock
 	if !ok {
 		return nil, false
 	}
-	gen, genOK := integrations.StagingGenerationOf(mockDb, models.HTTP)
+	gen, genOK := integrations.StagingGenerationOf(base, models.HTTP)
 	if !genOK || !integrations.KeptGeneration(gen) {
 		return nil, false
 	}
@@ -894,7 +1119,7 @@ func stagedCandidatesForGroup(mockDb integrations.MockMemDb, live []*models.Mock
 
 	if ix == nil || ix.gen != gen {
 		all := stagedOf(mockDb)
-		afterGen, afterOK := integrations.StagingGenerationOf(mockDb, models.HTTP)
+		afterGen, afterOK := integrations.StagingGenerationOf(base, models.HTTP)
 		if !afterOK || afterGen != gen || !integrations.KeptGeneration(afterGen) {
 			return nil, false
 		}
@@ -927,7 +1152,7 @@ func stagedCandidatesForGroup(mockDb integrations.MockMemDb, live []*models.Mock
 		holder.mu.Lock()
 		holder.byURL[uKey] = built
 		holder.mu.Unlock()
-		if again, ok := integrations.StagingGenerationOf(mockDb, models.HTTP); !ok || again != gen {
+		if again, ok := integrations.StagingGenerationOf(base, models.HTTP); !ok || again != gen {
 			holder.clear()
 		}
 		ix = built
@@ -1077,7 +1302,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 				return nil, false, ctx.Err()
 			}
 			m := entries[pos[idx]]
-			if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || mockMadeWithPIIMasking(m) {
+			if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 				continue
 			}
 			if mockSpent(m.Name) || spent(m) || integrations.InBackground(db, m.Name) {
@@ -1089,9 +1314,12 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 				}
 				continue
 			}
+			if mockMadeWithPIIMasking(m) {
+				return nil, false, nil
+			}
 			isOwn := useOwned || own == nil || own(m)
 			if !isOwn {
-				continue
+				return nil, false, nil
 			}
 			if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
 				if hasSeqView {
@@ -1108,13 +1336,13 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 				}
 			}
 			if !sameDestination(live, recordedDestination(m)) {
-				continue
+				return nil, false, nil
 			}
 			if cls, _, _ := classifyLoginForMock(input, m, n); cls != loginSameKnown {
-				continue
+				return nil, false, nil
 			}
-			if !singleFitNoHeaderRankWork(input.header, m.Spec.HTTPReq.Header, n) {
-				continue
+			if !singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
+				return nil, false, nil
 			}
 			if !strictBinaryBodyMatchesMock(ctx, input, live, m, n, false) {
 				continue
@@ -1168,7 +1396,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			return nil, false, ctx.Err()
 		}
 		m := entries[pos[idx]]
-		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || mockMadeWithPIIMasking(m) {
+		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 			continue
 		}
 		if mockSpent(m.Name) || spent(m) || integrations.InBackground(db, m.Name) {
@@ -1180,9 +1408,12 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			}
 			continue
 		}
+		if mockMadeWithPIIMasking(m) || len(m.Spec.ReqBodyNoise) > 0 {
+			return nil, false, nil
+		}
 		isOwn := useOwned || own == nil || own(m)
 		if !isOwn {
-			continue
+			return nil, false, nil
 		}
 		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
 			if hasSeqView {
@@ -1199,13 +1430,30 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			}
 		}
 		if !sameDestination(live, recordedDestination(m)) {
-			continue
+			return nil, false, nil
 		}
-		if cls, _, _ := classifyLoginForMock(input, m, n); cls != loginSameKnown {
-			continue
+		cls, maskedUnk, _, _ := classifyLoginDetail(input, m, n)
+		if cls != loginSameKnown {
+			if !(cls == loginUnknown && maskedUnk) {
+				return nil, false, nil
+			}
+			for _, p := range pos[idx:] {
+				bm := entries[p]
+				if bm == nil || bm.Spec.HTTPReq == nil {
+					continue
+				}
+				var bnc *util.NoiseChecker
+				if len(bm.Noise) > 0 {
+					bnc = util.NewNoiseChecker(bm.Noise)
+				}
+				bid, bkind, _, bpres := primaryLoginIdentityFromHeaders(bm.Spec.HTTPReq.Header, bm.Noise, bnc, n)
+				if bpres && bkind != authid.KindUnknown && bid != "" {
+					return nil, false, nil
+				}
+			}
 		}
-		if !singleFitNoHeaderRankWork(input.header, m.Spec.HTTPReq.Header, n) || len(m.Spec.ReqBodyNoise) > 0 {
-			continue
+		if !singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
+			return nil, false, nil
 		}
 		diffs := strictDiff(ctx, input, live, m, n)
 		if len(diffs) == 0 {
@@ -1329,6 +1577,8 @@ func (h *HTTP) strictLastDoorServe(
 		return nil, false, nil
 	}
 	isWrite := input.method != http.MethodGet && input.method != http.MethodHead
+	cs, hasCursor := mockDb.(integrations.MockCursor)
+	exactServing := integrations.ExactServing(mockDb)
 	eligible := make([]*models.Mock, 0, min(len(pool), maxLastDoorCandidates))
 	for i, m := range pool {
 		if i&63 == 0 && ctx.Err() != nil {
@@ -1346,6 +1596,11 @@ func (h *HTTP) strictLastDoorServe(
 		isOwn := own == nil || own(m)
 		if !isOwn && m.TestModeInfo.Lifetime == models.LifetimePerTest {
 			continue
+		}
+		if isWrite && statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor && !exactServing {
+			if cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) > 0 {
+				continue
+			}
 		}
 		eligible = append(eligible, m)
 		if len(eligible) >= maxLastDoorCandidates {
@@ -1442,7 +1697,7 @@ func (h *HTTP) strictLastDoorServe(
 		if pairs := h.headerPreferencePairsFor(mockDb); pairs != nil {
 			route := noticeRouteKey(input, claimedMock)
 			if pairs.EmitNoticeOnce("last_door:" + route) {
-				h.Logger.Info("HTTP replay notice: served recording through released-selection fallback after closed-list check (reported once per route)",
+				h.Logger.Info("HTTP replay notice: served recording through fallback match after value check (reported once per route)",
 					zap.String("route", route),
 					zap.String("mock", claimedMock.Name))
 			}

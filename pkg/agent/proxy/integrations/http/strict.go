@@ -233,13 +233,32 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		near        nearest
 		cachedDiffs map[*models.Mock][]strictField
 	)
-	var dynIx *dynamicPoolBucketIndex
+	var (
+		dynIx        *dynamicPoolBucketIndex
+		uniformPlain bool
+	)
 	if !knownNoFits || h.verifying() {
 		if !h.verifying() && allowDynamic && len(pool) > 16 {
-			if !isDryMatch(ctx) {
+			// Skip building a per-generation pool index when !ExactServing
+			// on a LifetimePerTest pool (every consume deletes a mock and
+			// advances StagingGeneration); session-only pools stay flat.
+			buildDynIx := !isDryMatch(ctx) && (integrations.ExactServing(mockDb) || pool[0] == nil || pool[0].TestModeInfo.Lifetime != models.LifetimePerTest)
+			if buildDynIx {
 				dynIx = h.dynPoolIx.get(mockDb, pool, n)
 			}
-			fits, err = strictFitsFast(ctx, input, live, pool, mockDb, n, dynIx)
+			if dynIx != nil && !envrewrite.Active(ctx) && n.absent == nil && n.absentNames == nil && ownedBy(ctx) == nil && input != nil && input.url != nil && len(dynIx.wildBucket(input.method)) == 0 {
+				pk, bucket := dynIx.exactPathBucket(input.method, input.url.Path, n)
+				if len(bucket) > 16 && dynIx.isUniformPlainBucket(pk) {
+					if strictFitsMock(ctx, input, live, bucket[0], n) {
+						fits = bucket
+						uniformPlain = true
+					}
+				} else {
+					fits, err = strictFitsFast(ctx, input, live, pool, mockDb, n, dynIx)
+				}
+			} else {
+				fits, err = strictFitsFast(ctx, input, live, pool, mockDb, n, dynIx)
+			}
 			if len(fits) == 0 && err == nil {
 				cachedDiffs = make(map[*models.Mock][]strictField)
 			}
@@ -269,7 +288,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		if isDryMatch(ctx) {
 			return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 		}
-		if dynIx == nil {
+		if dynIx == nil && (integrations.ExactServing(mockDb) || len(pool) == 0 || pool[0] == nil || pool[0].TestModeInfo.Lifetime != models.LifetimePerTest) {
 			dynIx = h.dynPoolIx.get(mockDb, pool, n)
 		}
 		// Recordings differing only in JSON array element order represent the
@@ -511,7 +530,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		}
 		return nil, diag, false, nil
 	}
-	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, ownedBy(ctx), mockDb, n, statefulMocks)
+	served, answered, retry, err := h.strictServeFitsMode(ctx, input, live, fits, ownedBy(ctx), mockDb, n, statefulMocks, uniformPlain)
 	if answered != nil {
 		return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 	}
@@ -600,12 +619,13 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		picked *models.Mock
 		commit func()
 	)
+	exactPathStaged := !envrewrite.Active(ctx)
 	if statefulMocks && fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
 		if uniformPlain {
 			member := func(m *models.Mock) bool {
 				return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
 			}
-			picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
+			picked, commit, answered = h.strictCursorPickExactPathURL(fits, own, mockDb, statefulMocks, n.url, exactPathStaged, true, member)
 		} else {
 			_, exactSeq := integrations.SequenceViewOf(mockDb)
 			cs, hasCursor := mockDb.(integrations.MockCursor)
@@ -688,7 +708,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 				member := func(m *models.Mock) bool {
 					return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) && strictFitsMock(ctx, input, live, m, n)
 				}
-				picked, commit, answered = h.strictCursorPickURL(sameGroup, own, mockDb, statefulMocks, n.url, member)
+				picked, commit, answered = h.strictCursorPickExactPathURL(sameGroup, own, mockDb, statefulMocks, n.url, exactPathStaged, false, member)
 				if answered == nil {
 					pickedFromGroup = true
 					break
@@ -711,14 +731,14 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 				member := func(m *models.Mock) bool {
 					return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
 				}
-				picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
+				picked, commit, answered = h.strictCursorPickExactPathURL(fits, own, mockDb, statefulMocks, n.url, exactPathStaged, false, member)
 			}
 		}
 	} else {
 		member := func(m *models.Mock) bool {
 			return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
 		}
-		picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
+		picked, commit, answered = h.strictCursorPickExactPathURL(fits, own, mockDb, statefulMocks, n.url, exactPathStaged, false, member)
 	}
 	if answered != nil {
 		if rollbackHeader != nil {
@@ -1595,10 +1615,14 @@ func routeMatches(diffs []strictField) bool {
 // non-nil, is then the call's miss. commit marks the answer served once the
 // answer is; nil when no mark applies.
 func (h *HTTP) strictCursorPick(fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool, member func(*models.Mock) bool) (*models.Mock, func(), *answeredSequence) {
-	return h.strictCursorPickURL(fits, own, mockDb, statefulMocks, nil, member)
+	return h.strictCursorPickExactPathURL(fits, own, mockDb, statefulMocks, nil, false, false, member)
 }
 
 func (h *HTTP) strictCursorPickURL(fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool, urlNoise []*regexp.Regexp, member func(*models.Mock) bool) (*models.Mock, func(), *answeredSequence) {
+	return h.strictCursorPickExactPathURL(fits, own, mockDb, statefulMocks, urlNoise, false, false, member)
+}
+
+func (h *HTTP) strictCursorPickExactPathURL(fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool, urlNoise []*regexp.Regexp, exactPathStaged, preSorted bool, member func(*models.Mock) bool) (*models.Mock, func(), *answeredSequence) {
 	first := fits[0]
 	if !statefulMocks || first.TestModeInfo.Consume != models.ConsumeCursorSaturate {
 		return first, nil, nil
@@ -1608,15 +1632,22 @@ func (h *HTTP) strictCursorPickURL(fits []*models.Mock, own func(*models.Mock) b
 	if !ok && !exact {
 		return first, nil, nil
 	}
-	group := make([]*models.Mock, 0, len(fits))
-	for _, m := range fits {
-		if m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
-			group = append(group, m)
+	var group []*models.Mock
+	if preSorted {
+		group = fits
+	} else {
+		group = make([]*models.Mock, 0, len(fits))
+		for _, m := range fits {
+			if m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+				group = append(group, m)
+			}
 		}
 	}
 	group, cs, bg, ofBand := statefulBand(first, group, own, mockDb, cs)
-	sort.SliceStable(group, func(i, j int) bool { return recordedBefore(group[i], group[j]) })
-	i, commit, answered := bandPickURL(group, cs, bg, own, mockDb, urlNoise, statefulMember(member, ofBand))
+	if !preSorted {
+		sort.SliceStable(group, func(i, j int) bool { return recordedBefore(group[i], group[j]) })
+	}
+	i, commit, answered := bandPickURL(group, cs, bg, own, mockDb, urlNoise, exactPathStaged, statefulMember(member, ofBand))
 	if answered != nil {
 		return nil, nil, answered
 	}
@@ -1638,12 +1669,12 @@ func statefulMember(member, ofBand func(*models.Mock) bool) func(*models.Mock) b
 // cs; under exact serving it is bandWalk's, over one view. answered is
 // servedWalk's miss.
 func bandPick(group []*models.Mock, cs integrations.MockCursor, bg bool, own func(*models.Mock) bool, mockDb integrations.MockMemDb, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
-	return bandPickURL(group, cs, bg, own, mockDb, nil, member)
+	return bandPickURL(group, cs, bg, own, mockDb, nil, false, member)
 }
 
-func bandPickURL(group []*models.Mock, cs integrations.MockCursor, bg bool, own func(*models.Mock) bool, mockDb integrations.MockMemDb, urlNoise []*regexp.Regexp, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
+func bandPickURL(group []*models.Mock, cs integrations.MockCursor, bg bool, own func(*models.Mock) bool, mockDb integrations.MockMemDb, urlNoise []*regexp.Regexp, exactPathStaged bool, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
 	if sv, exact := integrations.SequenceViewOf(mockDb); exact {
-		return bandWalkStagedURL(group, cs, bg, sv, mockDb, nil, urlNoise, member)
+		return bandWalkStagedURL(group, cs, bg, sv, mockDb, nil, urlNoise, exactPathStaged, member)
 	}
 	i, commit := servedPickFor(group, cs, own)
 	return i, commit, nil
@@ -1689,15 +1720,11 @@ func bandPickURL(group []*models.Mock, cs integrations.MockCursor, bg bool, own 
 // applies), and the call the declaration serves would miss. Every recording
 // the view offers stays in it, spent or not. A walk with no declared
 // recording live is left as it is (declaredMember).
-func bandWalk(group []*models.Mock, cs integrations.MockCursor, bg bool, sv integrations.SequenceView, mockDb integrations.MockMemDb, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
-	return bandWalkStaged(group, cs, bg, sv, mockDb, nil, member)
-}
-
 func bandWalkStaged(group []*models.Mock, cs integrations.MockCursor, bg bool, sv integrations.SequenceView, mockDb integrations.MockMemDb, stagedOverride []*models.Mock, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
-	return bandWalkStagedURL(group, cs, bg, sv, mockDb, stagedOverride, nil, member)
+	return bandWalkStagedURL(group, cs, bg, sv, mockDb, stagedOverride, nil, false, member)
 }
 
-func bandWalkStagedURL(group []*models.Mock, cs integrations.MockCursor, bg bool, sv integrations.SequenceView, mockDb integrations.MockMemDb, stagedOverride []*models.Mock, urlNoise []*regexp.Regexp, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
+func bandWalkStagedURL(group []*models.Mock, cs integrations.MockCursor, bg bool, sv integrations.SequenceView, mockDb integrations.MockMemDb, stagedOverride []*models.Mock, urlNoise []*regexp.Regexp, exactPathStaged bool, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
 	if member != nil {
 		member = declaredMember(group, sv, member)
 	}
@@ -1715,7 +1742,7 @@ func bandWalkStagedURL(group []*models.Mock, cs integrations.MockCursor, bg bool
 	if stagedOverride != nil {
 		return servedWalk(group, stagedGroupFrom(stagedOverride, group, member), sv)
 	}
-	return servedWalk(group, stagedGroupURL(mockDb, group, urlNoise, member), sv)
+	return servedWalk(group, stagedGroupURL(mockDb, group, urlNoise, exactPathStaged, member), sv)
 }
 
 // declaredMember is member (non-nil) narrowed, for a band (group) that holds

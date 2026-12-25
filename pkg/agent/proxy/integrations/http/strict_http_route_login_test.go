@@ -546,7 +546,7 @@ func TestStrictHTTP_LastDoorConsultsReleasedSelectionBeforeRefusal(t *testing.T)
 	if err != nil || retry || served == nil || served.Name != "ld-ok" {
 		t.Fatalf("last door must serve recording accepted by closed list; got served=%v retry=%v err=%v", served, retry, err)
 	}
-	if logs.FilterMessageSnippet("released-selection fallback").Len() != 1 {
+	if logs.FilterMessageSnippet("fallback match after value check").Len() != 1 {
 		t.Fatalf("expected 1 last-door route notice, got %d", logs.Len())
 	}
 
@@ -746,5 +746,96 @@ func TestStrictHTTP_JSONNumericLeafKindMixReachesJudge(t *testing.T) {
 	}
 	if ok || stub != nil {
 		t.Fatalf("JSON amount 100 vs 100.5 must be refused by judge; got %v", stub)
+	}
+}
+
+// TestStrictHTTP_SameHostAlwaysBeatsOtherHostAcrossLoginTiers verifies that
+// same-host ALWAYS outranks another host even when the same-host recording has
+// a different known login and the other-host recording has no login (Unknown),
+// for both reads and writes.
+func TestStrictHTTP_SameHostAlwaysBeatsOtherHostAcrossLoginTiers(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+	for _, method := range []string{nethttp.MethodGet, nethttp.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			body := ""
+			ct := ""
+			if method == nethttp.MethodPost {
+				body = `{"check":"ready"}`
+				ct = "application/json"
+			}
+			payHdr := map[string]string{"Host": "payments.local", "X-Api-Key": "rec-payments-key"}
+			invHdr := map[string]string{"Host": "inventory.local"}
+			if ct != "" {
+				payHdr["Content-Type"] = ct
+				invHdr["Content-Type"] = ct
+			}
+			mPay := makeHTTPUnitMock("host-payments", method, "http://payments.local/health",
+				payHdr, body, models.LifetimePerTest, t0)
+			mPay.Spec.HTTPResp.Body = `{"svc":"payments"}`
+			mInv := makeHTTPUnitMock("host-inventory", method, "http://inventory.local/health",
+				invHdr, body, models.LifetimePerTest, t0.Add(time.Second))
+			mInv.Spec.HTTPResp.Body = `{"svc":"inventory"}`
+
+			db := &outsideConsumeMockDb{
+				mockMemDb:  &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				perTest:    []*models.Mock{mInv, mPay},
+				testName:   "test-host-before-login-" + method,
+				loginPairs: models.NewHeaderPreferencePairs(),
+			}
+			h := &HTTP{Logger: zap.NewNop()}
+			u, _ := url.Parse("http://payments.local/health")
+			liveHdr := nethttp.Header{"Host": {"payments.local"}, "X-Api-Key": {"ci-live-payments-key"}}
+			if ct != "" {
+				liveHdr.Set("Content-Type", ct)
+			}
+			ok, stub, _, err := h.match(context.Background(), &req{
+				method: method,
+				url:    u,
+				header: liveHdr,
+				body:   []byte(body),
+			}, db, nil, nil, nil, false, false, false, true, false)
+			if err != nil || !ok || stub == nil || stub.Name != "host-payments" {
+				t.Fatalf("%s on payments.local with changed API key must serve same-host host-payments, not inventory.local; got ok=%v stub=%v err=%v", method, ok, stub, err)
+			}
+		})
+	}
+}
+
+// TestStrictHTTP_LowerLoginTierDoesNotMutateHeaderPreferencePairs verifies
+// that when an Unknown-login recording outranks an otherKnown recording and is
+// served, the unserved otherKnown tier never binds a phantom pair in
+// HeaderPreferencePairs.
+func TestStrictHTTP_LowerLoginTierDoesNotMutateHeaderPreferencePairs(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+	aliceAuth := basicAuthHeader("alice", "pw-a")
+	bobAuth := basicAuthHeader("bob", "pw-b")
+
+	mUnknown := makeHTTPUnitMock("tier-unknown", nethttp.MethodPost, "http://api.local/v1/tier",
+		map[string]string{"Host": "api.local", "Content-Type": "application/json"},
+		`{"op":"run"}`, models.LifetimePerTest, t0)
+	mBob := makeHTTPUnitMock("tier-bob", nethttp.MethodPost, "http://api.local/v1/tier",
+		map[string]string{"Host": "api.local", "Authorization": bobAuth, "Content-Type": "application/json"},
+		`{"op":"run"}`, models.LifetimePerTest, t0.Add(time.Second))
+
+	pairs := models.NewHeaderPreferencePairs()
+	db := &outsideConsumeMockDb{
+		mockMemDb:  &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+		perTest:    []*models.Mock{mBob, mUnknown},
+		testName:   "test-tier-no-pollute",
+		loginPairs: pairs,
+	}
+	h := &HTTP{Logger: zap.NewNop()}
+	u, _ := url.Parse("http://api.local/v1/tier")
+	ok, stub, _, err := h.match(context.Background(), &req{
+		method: nethttp.MethodPost,
+		url:    u,
+		header: nethttp.Header{"Host": {"api.local"}, "Authorization": {aliceAuth}, "Content-Type": {"application/json"}},
+		body:   []byte(`{"op":"run"}`),
+	}, db, nil, nil, nil, false, false, false, true, false)
+	if err != nil || !ok || stub == nil || stub.Name != "tier-unknown" {
+		t.Fatalf("expected tier-unknown to be served ahead of tier-bob; got ok=%v stub=%v err=%v", ok, stub, err)
+	}
+	if pairs.AllPaired("api.local:80", []models.HeaderLoginDiff{{Header: "authorization", Recorded: bobAuth, Live: aliceAuth}}) {
+		t.Fatal("unserved lower tier-bob must not bind a phantom pair with alice in HeaderPreferencePairs")
 	}
 }
