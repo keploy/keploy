@@ -99,8 +99,12 @@ func TestACallRecordedOnceIsNotAnsweredOnceMoreForASiblingsHeader(t *testing.T) 
 		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
 			t.Setenv(provenswitch.Env, on)
 			missed, _ := headerRun(t, usersReads("u"), models.OutgoingOptions{}, &models.OutgoingOptions{}, nil, []string{asUser("a"), asUser("b"), asUser("a")})
-			if !reflect.DeepEqual(missed, []int{2}) {
-				t.Errorf("user a's second call, recorded once: missed %v; want [2]", missed)
+			if on == "1" {
+				if !reflect.DeepEqual(missed, []int{2}) {
+					t.Errorf("user a's second call, recorded once: missed %v; want [2]", missed)
+				}
+			} else if len(missed) != 0 {
+				t.Errorf("default mode own-repeat GET for user a: missed %v; want none", missed)
 			}
 		})
 	}
@@ -139,17 +143,29 @@ func TestARepeatedReadIsProvedUnderTheSessionsHeaderNoise(t *testing.T) {
 			if missed, unmade := headerRun(t, pageReads(), referer, &referer, nil, four); len(missed) != 0 || len(unmade) != 0 {
 				t.Errorf("under keploy.yml's Referer noise: missed %v, unmade %v; want none", missed, unmade)
 			}
-			if missed, _ := headerRun(t, pageReads(), referer, &referer, nil, append(four, fromPage("e"))); !reflect.DeepEqual(missed, []int{4}) {
-				t.Errorf("under keploy.yml's Referer noise, two more than recorded: missed %v; want [4]", missed)
+			if missed, _ := headerRun(t, pageReads(), referer, &referer, nil, append(four, fromPage("e"))); on == "1" {
+				if !reflect.DeepEqual(missed, []int{4}) {
+					t.Errorf("under keploy.yml's Referer noise, two more than recorded: missed %v; want [4]", missed)
+				}
+			} else if len(missed) != 0 {
+				t.Errorf("default mode own-repeat GET under Referer noise: missed %v; want none", missed)
 			}
 			if _, unmade := headerRun(t, pageReads(), referer, &referer, nil, four[:2]); len(unmade) != 0 {
 				t.Errorf("under keploy.yml's Referer noise, one fewer: unmade %v; want none", unmade)
 			}
-			if missed, _ := headerRun(t, pageReads(), referer, nil, nil, four); !reflect.DeepEqual(missed, []int{3}) {
-				t.Errorf("with no noise set for the proof: missed %v; want [3]", missed)
+			if missed, _ := headerRun(t, pageReads(), referer, nil, nil, four); on == "1" {
+				if !reflect.DeepEqual(missed, []int{3}) {
+					t.Errorf("with no noise set for the proof: missed %v; want [3]", missed)
+				}
+			} else if len(missed) != 0 {
+				t.Errorf("default mode own-repeat GET with no proof noise: missed %v; want none", missed)
 			}
-			if missed, _ := headerRun(t, pageReads(), referer, &models.OutgoingOptions{}, nil, four); !reflect.DeepEqual(missed, []int{3}) {
-				t.Errorf("with a session that names no Referer noise: missed %v; want [3]", missed)
+			if missed, _ := headerRun(t, pageReads(), referer, &models.OutgoingOptions{}, nil, four); on == "1" {
+				if !reflect.DeepEqual(missed, []int{3}) {
+					t.Errorf("with a session that names no Referer noise: missed %v; want [3]", missed)
+				}
+			} else if len(missed) != 0 {
+				t.Errorf("default mode own-repeat GET without Referer proof noise: missed %v; want none", missed)
 			}
 		})
 	}

@@ -104,6 +104,17 @@ type MockManager struct {
 	// (roundState.stagedSet).
 	trackerSetAt atomic.Pointer[func() uint64]
 
+	// loginPairs holds the set-scoped bijective pairing table for explicit
+	// login headers (models.RequestLoginHeaders), shared across HTTP/1.1,
+	// HTTP/2, and gRPC and reset on ResetForReplaySession. loginPairsGen is an
+	// explicit monotonic session fence incremented BEFORE loginPairs.Store
+	// in ResetForReplaySession and checked AFTER loginPairs.Load in
+	// heldScope.HeaderPreferencePairs so an in-flight Set 1 call can never
+	// mutate Set 2's table even before Set 2's SetMocksWithWindow bumps
+	// stagingEpoch.
+	loginPairs    atomic.Pointer[models.HeaderPreferencePairs]
+	loginPairsGen atomic.Uint64
+
 	// legacy "all" trees (kept for compatibility with existing callers)
 	filtered   *TreeDb
 	unfiltered *TreeDb
@@ -991,6 +1002,7 @@ func NewMockManager(filtered, unfiltered *TreeDb, logger *zap.Logger) *MockManag
 	mm.setGen.Store(1)
 	mm.answered.fence(1)
 	mm.coldCache.init()
+	mm.loginPairs.Store(models.NewHeaderPreferencePairs())
 	// The test variables keep what each ended test's scope bound, for the
 	// background calls the application makes for that test after it ended
 	// (variables.Table.EndedOf). The scope the next test's calls in flight
@@ -1171,9 +1183,17 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.ended.Store(nil)
 	m.exact.round.bound = nil
 	m.startPassLocked()
+	// Increment loginPairsGen BEFORE installing the fresh HeaderPreferencePairs
+	// table (paired with heldScope.HeaderPreferencePairs loading the table BEFORE
+	// checking loginPairsGen != h.loginPairsGen) so any heldScope created
+	// before ResetForReplaySession immediately fails closed (returns nil)
+	// before Set 2's SetMocksWithWindow even runs.
+	m.loginPairsGen.Add(1)
+	m.loginPairs.Store(models.NewHeaderPreferencePairs())
 	m.exact.round.mu.Unlock()
 	m.clearUnscopedSpent()
 	m.bumpOutsidePoolRevision()
+	m.letDerivedGo()
 	// Nor any of its worker scope (models.Mapping.Worker), or its recording
 	// source: names are unique only within a set, and the next set names its
 	// own.
@@ -9638,6 +9658,22 @@ func (m *MockManager) TolerateAbsentHeaderKeys() bool {
 }
 
 var _ integrations.Pass1AbsentTolerator = (*MockManager)(nil)
+
+// HeaderPreferencePairs implements integrations.HeaderPreferencePairStore,
+// returning the set-scoped models.HeaderPreferencePairs table shared across
+// HTTP/1.1, HTTP/2, and gRPC.
+func (m *MockManager) HeaderPreferencePairs() *models.HeaderPreferencePairs {
+	if p := m.loginPairs.Load(); p != nil {
+		return p
+	}
+	fresh := models.NewHeaderPreferencePairs()
+	if m.loginPairs.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return m.loginPairs.Load()
+}
+
+var _ integrations.HeaderPreferencePairStore = (*MockManager)(nil)
 
 // AbsentVerdict implements integrations.AbsentVerdictMatcher.
 // Pure read: never mutates MockState and enforces models.IsProtectedHeader

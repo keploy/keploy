@@ -48,7 +48,7 @@ func notOwnedRecordingBefore(ctx context.Context, input *req, mockDb integration
 	// another miss spent its name first, and then offers the next.
 	var accepted *models.Mock
 	match := func(m *models.Mock) bool {
-		if m.Spec.HTTPReq == nil || len(strictDiff(ctx, input, live, m, n)) != 0 {
+		if m.Spec.HTTPReq == nil || !strictFitsMock(ctx, input, live, m, n) {
 			return false
 		}
 		if at := m.Spec.ReqTimestampMock; !before.IsZero() && (at.IsZero() || !at.Before(before)) {
@@ -156,16 +156,20 @@ func requestKeysIn(m *models.Mock, proven bool) []string {
 		return nil
 	}
 	r := m.Spec.HTTPReq
-	path, _ := recordedURL(r)
+	method, path, fastOK := fastIndexedRequest(m)
+	if !fastOK {
+		path, _ = recordedURL(r)
+		method = string(r.Method)
+	}
 	segs := pathSegments(path)
-	method := string(r.Method)
 	// The target as headerDiffs reads it: of the header's spellings, the
-	// first in sorted order.
-	target, hasTarget := "", false
-	for _, name := range sortedStringKeys(r.Header) {
+	// first in sorted order (zero-alloc single-pass scan).
+	target, targetKey, hasTarget := "", "", false
+	for name, val := range r.Header {
 		if strings.EqualFold(name, amzTargetHeader) {
-			target, hasTarget = r.Header[name], true
-			break
+			if !hasTarget || name < targetKey {
+				targetKey, target, hasTarget = name, val, true
+			}
 		}
 	}
 	// A read of the application's clock learned in the path or the target
@@ -174,22 +178,32 @@ func requestKeysIn(m *models.Mock, proven bool) []string {
 	if proven {
 		clocks = m.Spec.Clocks
 	}
-	k := strictKnown{learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise, clocks: clocks}
-	learned := hasTarget && (k.learnedAt("header."+strings.ToLower(amzTargetHeader), "") || k.redacted(target))
-	for i := range segs {
-		if learned {
-			break
+	learned := false
+	if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 || len(clocks) > 0 {
+		var checker *util.NoiseChecker
+		if len(m.Noise) > 0 {
+			checker = util.NewNoiseChecker(m.Noise)
 		}
-		learned = k.learnedAt("url.path."+strconv.Itoa(i), "") || noiseHasURLLiteral(m.Noise, segs[i])
+		k := strictKnown{learned: m.Spec.ReqBodyNoise, values: checker, mockNoise: m.Noise, clocks: clocks}
+		learned = hasTarget && (k.learnedAt("header."+strings.ToLower(amzTargetHeader), "") || k.redacted(target))
+		for i := range segs {
+			if learned {
+				break
+			}
+			learned = k.learnedAt("url.path."+strconv.Itoa(i), "") || noiseHasURLLiteral(m.Noise, segs[i])
+		}
 	}
 	if !learned && hasVariables(m) {
 		learned = variableKeyed(m, len(segs))
 	}
-	keys := []string{requestKeyShape(method, len(segs))}
+	keys := make([]string, 2)
+	keys[0] = requestKeyShape(method, len(segs))
 	if learned {
-		return append(keys, requestKeyLearned(method, len(segs)))
+		keys[1] = requestKeyLearned(method, len(segs))
+		return keys
 	}
-	return append(keys, requestKeyExact(method, segs, target))
+	keys[1] = requestKeyExact(method, segs, target)
+	return keys
 }
 
 // variableKeyed reports whether a variable of m (variablePlaces) sits where

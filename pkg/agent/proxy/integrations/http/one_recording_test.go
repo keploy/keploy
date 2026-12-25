@@ -59,7 +59,7 @@ func TestTheOneRecordingLeftIsAnotherCallsWhereAFieldIsOnOneSide(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setProven(t, false)
 			h := newHTTP()
-			got := serveReportedWith(t, h, oneRecording(t, h, mk, tc.recorded), opts, mk(tc.call))
+			got := serveReportedWith(t, h, &exactMatchingMockReplayDb{mockMemDb: oneRecording(t, h, mk, tc.recorded), armed: false}, opts, mk(tc.call))
 			a := got.answers()
 			if got.status != 200 || got.body != `{"hit":1}` || len(a) != 1 || a[0].Answer != models.AnswerClosestBody || !slices.Equal(a[0].Differs, tc.differs) || a[0].ClosestMock != "mock-one-1" {
 				t.Fatalf("%s against the one recording %s got %d %q with answer reports %+v, want it served, and one %q of mock-one-1 naming %q", tc.call, tc.recorded, got.status, got.body, a, models.AnswerClosestBody, tc.differs)
@@ -69,7 +69,7 @@ func TestTheOneRecordingLeftIsAnotherCallsWhereAFieldIsOnOneSide(t *testing.T) {
 			}
 			next := models.OutgoingOptions{NoiseConfig: keployYmlRequestBodyNoise(t, a[0].NextSteps)}
 			h = newHTTP()
-			again := serveReportedWith(t, h, oneRecording(t, h, mk, tc.recorded), next, mk(tc.call))
+			again := serveReportedWith(t, h, &exactMatchingMockReplayDb{mockMemDb: oneRecording(t, h, mk, tc.recorded), armed: false}, next, mk(tc.call))
 			if again.status != 200 || again.body != `{"hit":1}` || len(again.answers()) != 0 {
 				t.Fatalf("with the next step's keploy.yml noise %v, %s got %d %q with answer reports %+v, want the recording served as its own", next.NoiseConfig, tc.call, again.status, again.body, again.answers())
 			}
@@ -125,7 +125,7 @@ func TestTheOneRecordingLeftIsTheCallsOwnWithNoFieldOnOneSide(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setProven(t, false)
 			h := newHTTP()
-			got := serveReportedWith(t, h, oneRecording(t, h, mk, tc.recorded), opts, mk(tc.call))
+			got := serveReportedWith(t, h, &exactMatchingMockReplayDb{mockMemDb: oneRecording(t, h, mk, tc.recorded), armed: false}, opts, mk(tc.call))
 			if got.status != 200 || got.body != `{"hit":1}` || len(got.answers()) != 0 {
 				t.Fatalf("%s against the one recording %s got %d %q with answer reports %+v, want it served as its own with none", tc.call, tc.recorded, got.status, got.body, got.answers())
 			}
@@ -140,8 +140,11 @@ func TestTheOneRecordingLeftIsTheCallsOwnWithNoFieldOnOneSide(t *testing.T) {
 func TestAnotherIDsOneRecordingWithAFieldOnOneSideIsOtherID(t *testing.T) {
 	setProven(t, false)
 	h := newHTTP()
-	db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
-		recordedAs(t, h, "mock-order-1", 1, orderOfID("1", "application/json", `{"name":"ada"}`), jsonAnswer(200, `{"order":1}`), nil)}}
+	db := &exactMatchingMockReplayDb{
+		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{
+			recordedAs(t, h, "mock-order-1", 1, orderOfID("1", "application/json", `{"name":"ada"}`), jsonAnswer(200, `{"order":1}`), nil)}},
+		armed: false,
+	}
 	got := serveReported(t, h, db, orderOfID("7", "application/json", `{"name":"ada","role":"admin"}`))
 	a := got.answers()
 	if got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerOtherID || !slices.Equal(a[0].Differs, []string{"url.path.1"}) {

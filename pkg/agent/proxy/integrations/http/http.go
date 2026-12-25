@@ -82,8 +82,28 @@ type HTTP struct {
 	// strictIx is the strict pass's index of the last staging generation, or
 	// shared part of an open test's reads, a strict call read (strictIndex).
 	strictIx strictIndexes
+	// dynPoolIx caches per-(method, path) buckets and forward-only cursors for
+	// dynamic, binary, and masked-path strict matching on the current pool.
+	dynPoolIx dynamicPoolIndexCache
+	// uniformKeyed caches uniform plain session buckets per (store, key,
+	// sessionRev) for keyedStrictReadAdmit so large homogeneous startup pools
+	// avoid O(N) range/fit/rank walks per call.
+	uniformKeyed uniformKeyedSessionCache
+	// shrinkingStrict caches per-route buckets and monotonic cursors for
+	// non-exact-view DeleteFilteredMock pools keyed by
+	// (store, outsideRev, stagingEpoch, recordedSetGen, sessionRev, urlNoise),
+	// avoiding O(N) full-tree reads per write call.
+	shrinkingStrict shrinkingStrictCache
+	// outsidePoolIx caches the outside-of-test HTTP pool keyed by
+	// integrations.OutsidePoolRevision(models.HTTP), ordered by recordedBefore,
+	// so start-up and gap calls do not scan the whole pool on every call.
+	outsidePoolIx outsidePoolCache
 	// ownBodies is each recording's request body as sameCallBodies read it.
 	ownBodies ownBodies
+	// outsideFallbackOnce emits at most one Info notice when mockDb does not
+	// implement integrations.HeaderPreferencePairStore (when it does, the per-set
+	// flag lives on models.HeaderPreferencePairs and resets on ResetForReplaySession).
+	outsideFallbackOnce atomic.Bool
 	// verify is the exact view's verify mode of this handler's own reads
 	// (verifying): nil follows the process's (integrations.ExactViewVerify),
 	// what every handler the proxy makes does; a row gives a handler its

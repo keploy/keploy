@@ -78,7 +78,7 @@ func TestAPoolOfOtherCallsRecordingsIsComparedByPrintsAlone(t *testing.T) {
 	for i := range 50 {
 		bodies = append(bodies, `{"q":"user-`+strconv.Itoa(i)+`","first":`+strconv.Itoa(i%9)+`}`)
 	}
-	db := searchRecordings(t, h, nil, bodies...)
+	db := &exactMatchingMockReplayDb{mockMemDb: searchRecordings(t, h, nil, bodies...), armed: false}
 	before := counts()
 	got := serveReportedWith(t, h, db, models.OutgoingOptions{}, searchCall(`{"q":"user-1000","first":1}`))
 	if a := got.answers(); got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerClosestBody {

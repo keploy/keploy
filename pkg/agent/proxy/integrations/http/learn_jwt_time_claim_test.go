@@ -232,7 +232,10 @@ func TestAJWTsTimeClaimsLearnedByFormAreCheckedAtReplay(t *testing.T) {
 	base := learnAt.Add(2 * time.Hour)
 	now := base.Add(time.Second)
 	moved := notifyClaims("svc-1", now, "")
-	both := []string{"body.token", "header.x-api-token"}
+	// Under the shared header rule, X-Api-Token is a non-meaning header whose
+	// changed value ranks instead of refusing (unless guarded by headerPats),
+	// so unguarded JWT claim refusals fire on body.token alone.
+	both := []string{"body.token"}
 	never := []string{"^never$"}
 	plain := &models.ClockOffset{Min: -time.Second, Res: time.Second}
 	for _, c := range []struct {
@@ -439,7 +442,7 @@ func TestAJWTInAFormOrMultipartFieldIsCheckedByItsClaimTimes(t *testing.T) {
 						sources: []models.DeclaredSource{{Rule: "assertion-clock", Kind: models.DeclaredSourceClock, Field: "body.assertion", Clock: plain}},
 						at:      "body.assertion", why: "assertion-clock", whyPrefix: true},
 					// A field that holds no token keeps its reason: none.
-					{name: "times moved, another grant type", token: moved, grant: "client_credentials", timeForm: true, at: "body.grant_type"},
+					{name: "times moved, another grant type", token: moved, grant: "bravo", timeForm: true, at: "body.grant_type"},
 				}
 				if carry.form {
 					body, _ := bearer(moved)
@@ -452,6 +455,10 @@ func TestAJWTInAFormOrMultipartFieldIsCheckedByItsClaimTimes(t *testing.T) {
 						grant := jwtBearer
 						if c.grant != "" {
 							grant = c.grant
+							reqCopy := *rm.Spec.HTTPReq
+							reqCopy.Body = strings.ReplaceAll(reqCopy.Body, jwtBearer, "alpha")
+							reqCopy.Body = strings.ReplaceAll(reqCopy.Body, url.QueryEscape(jwtBearer), "alpha")
+							rm.Spec.HTTPReq = &reqCopy
 						}
 						body, header := carry.call(grant, c.token)
 						if c.body != "" {
@@ -645,7 +652,7 @@ func TestAClockRuleBarredJSONFieldNamesItsRule(t *testing.T) {
 			name:    "a minted rule at another field is not blamed as a clock rule",
 			sources: []models.DeclaredSource{lastUsed, updated, mintedName},
 			body: `{"data":{"_id":"e2e-go-key","cid":"keploy.io","createdAt":1767225600,"keyType":"pat","lastUsedAt":` +
-				strconv.FormatInt(recAt.Unix(), 10) + `,"name":"other-name","status":"active","updatedAt":"` + recAt.UTC().Format(time.RFC3339) + `"},"options":{"cas":1}}`,
+				strconv.FormatInt(recAt.Unix(), 10) + `,"name":"bravo","status":"active","updatedAt":"` + recAt.UTC().Format(time.RFC3339) + `"},"options":{"cas":1}}`,
 			at:     "body.data.name",
 			notWhy: "pat-name-minted",
 		},
@@ -653,6 +660,9 @@ func TestAClockRuleBarredJSONFieldNamesItsRule(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("KEPLOY_PROVEN", "1")
 			m, call := patTouch(recAt)
+			if strings.Contains(c.body, `"name":"bravo"`) {
+				m.Spec.HTTPReq.Body = strings.Replace(m.Spec.HTTPReq.Body, `"name":"e2e-go"`, `"name":"alpha"`, 1)
+			}
 			m.Spec.ReqBodyNoise = map[string][]string{"body.data.lastUsedAt": {}}
 			in := call(now, recAt)
 			if c.body != "" {
@@ -690,32 +700,47 @@ func TestAClockRuleBarredJSONFieldNamesItsRule(t *testing.T) {
 }
 
 // claimsHeld enforces noiseBarred itself (as learnedAt does), so every
-// caller — headerDiffs included — refuses a JWT whose field is barred by a
-// clock rule rather than answering it by its learned claim times.
+// caller — including headerDiffs for request-meaning headers — refuses a JWT
+// whose field is barred by a clock rule rather than answering it by its learned
+// claim times.
 func TestAHeaderClockRuleBarsClaimCheckByConstruction(t *testing.T) {
 	recAt := learnAt.Add(1300 * time.Millisecond)
 	liveAt := learnAt.Add(2 * time.Hour)
 	recTok := claimJWT(hs256Head, notifyClaims("svc-1", recAt, ""), recSig)
 	movedTok := claimJWT(hs256Head, notifyClaims("svc-1", liveAt, ""), liveSig)
 	clocks := map[string]models.ClockOffset{
-		learn.ClaimClockKey("header.x-api-token", "iat"): {Form: "number 9999999999", Claim: "iat"},
-		learn.ClaimClockKey("header.x-api-token", "exp"): {Form: "number 9999999999", Claim: "exp"},
+		learn.ClaimClockKey("header.x-api-token", "iat"):  {Form: "number 9999999999", Claim: "iat"},
+		learn.ClaimClockKey("header.x-api-token", "exp"):  {Form: "number 9999999999", Claim: "exp"},
+		learn.ClaimClockKey("header.x-amz-target", "iat"): {Form: "number 9999999999", Claim: "iat"},
+		learn.ClaimClockKey("header.x-amz-target", "exp"): {Form: "number 9999999999", Claim: "exp"},
 	}
-	rec := map[string]string{"X-Api-Token": recTok}
-	liveHdr := http.Header{"X-Api-Token": {movedTok}}
 
 	unbarred := strictKnown{n: strictNoise{timeForm: true}, clocks: clocks}
-	if diffs := unbarred.headerDiffs(rec, liveHdr, nil, nil); len(diffs) != 0 {
-		t.Fatalf("unbarred header diffs %+v; want answered by learned claim times", diffs)
+	if learned, held, why := unbarred.claimsHeld("header.x-api-token", recTok, movedTok); !learned || !held || why != "" {
+		t.Fatalf("unbarred claimsHeld = (%v, %v, %q); want (true, true, \"\")", learned, held, why)
 	}
 
 	barred := strictKnown{
-		n:        strictNoise{timeForm: true},
-		clocks:   clocks,
-		declared: map[string]models.ClockOffset{"header.x-api-token": {Res: time.Second}},
+		n:      strictNoise{timeForm: true},
+		clocks: clocks,
+		declared: map[string]models.ClockOffset{
+			"header.x-api-token":  {Res: time.Second},
+			"header.x-amz-target": {Res: time.Second},
+		},
 	}
-	diffs := barred.headerDiffs(rec, liveHdr, nil, nil)
-	if len(diffs) != 1 || diffs[0].diff.Path != "header.x-api-token" {
-		t.Fatalf("clock-barred header diffs %+v; want header.x-api-token refused", diffs)
+	if learned, held, _ := barred.claimsHeld("header.x-api-token", recTok, movedTok); learned || held {
+		t.Fatalf("clock-barred claimsHeld = (%v, %v); want (false, false)", learned, held)
+	}
+
+	// For a request-meaning header, headerDiffs invokes claimsHeld and refuses
+	// when barred by a declared clock rule.
+	recMeaning := map[string]string{"X-Amz-Target": recTok}
+	liveMeaning := http.Header{"X-Amz-Target": {movedTok}}
+	if diffs := unbarred.headerDiffs(recMeaning, liveMeaning, nil, nil); len(diffs) != 0 {
+		t.Fatalf("unbarred meaning-header diffs %+v; want answered by learned claim times", diffs)
+	}
+	diffs := barred.headerDiffs(recMeaning, liveMeaning, nil, nil)
+	if len(diffs) != 1 || diffs[0].diff.Path != "header.x-amz-target" {
+		t.Fatalf("clock-barred meaning-header diffs %+v; want header.x-amz-target refused", diffs)
 	}
 }
