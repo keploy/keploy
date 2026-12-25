@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"slices"
 	"strings"
@@ -636,18 +638,34 @@ func (s *KnownSet) AddInboundPair(rec, sent string) {
 	s.mu.Unlock()
 }
 
+// HasInboundPairs reports whether s holds at least one directed inbound pair.
+func (s *KnownSet) HasInboundPairs() bool {
+	if s == nil {
+		return false
+	}
+	if s.frozen.Load() {
+		return len(s.frozenInboundPairs) > 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return len(s.frozenInboundPairs) > 0
+	}
+	return len(s.inboundPairs) > 0
+}
+
 // HasInboundPair reports whether the directed pair (rec, sent) was recorded
 // from the open test's templatized inbound request.
 func (s *KnownSet) HasInboundPair(rec, sent string) bool {
 	if s == nil {
 		return false
 	}
-	primary, canon, hasCanon, ok := hashInboundPair(rec, sent)
-	if !ok {
-		return false
-	}
 	if s.frozen.Load() {
 		if len(s.frozenInboundPairs) == 0 {
+			return false
+		}
+		primary, canon, hasCanon, ok := hashInboundPair(rec, sent)
+		if !ok {
 			return false
 		}
 		if containsSortedSHA256(s.frozenInboundPairs, primary) {
@@ -661,12 +679,20 @@ func (s *KnownSet) HasInboundPair(rec, sent string) bool {
 		if len(s.frozenInboundPairs) == 0 {
 			return false
 		}
+		primary, canon, hasCanon, ok := hashInboundPair(rec, sent)
+		if !ok {
+			return false
+		}
 		if containsSortedSHA256(s.frozenInboundPairs, primary) {
 			return true
 		}
 		return hasCanon && containsSortedSHA256(s.frozenInboundPairs, canon)
 	}
 	if len(s.inboundPairs) == 0 {
+		return false
+	}
+	primary, canon, hasCanon, ok := hashInboundPair(rec, sent)
+	if !ok {
 		return false
 	}
 	if _, exists := s.inboundPairs[primary]; exists {
@@ -686,19 +712,56 @@ func containsSortedSHA256(sorted [][32]byte, target [32]byte) bool {
 	return found
 }
 
+func writeASCIIFolded(w io.Writer, s string) {
+	var chunk [256]byte
+	for off := 0; off < len(s); {
+		n := len(s) - off
+		if n > len(chunk) {
+			n = len(chunk)
+		}
+		for i := 0; i < n; i++ {
+			c := s[off+i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			chunk[i] = c
+		}
+		_, _ = w.Write(chunk[:n])
+		off += n
+	}
+}
+
+// sha256PairDigest computes an unambiguous SHA-256 digest of (a, b) with an
+// 8-byte big-endian length prefix for a and ASCII case folding consistent with
+// KnownSet.FromOutside.
 func sha256PairDigest(a, b string) [32]byte {
-	n := len(a) + 1 + len(b)
+	n := 8 + len(a) + len(b)
 	if n <= 512 {
 		var buf [512]byte
-		copy(buf[:], a)
-		buf[len(a)] = 0
-		copy(buf[len(a)+1:], b)
+		binary.BigEndian.PutUint64(buf[:8], uint64(len(a)))
+		for i := 0; i < len(a); i++ {
+			c := a[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[8+i] = c
+		}
+		off := 8 + len(a)
+		for i := 0; i < len(b); i++ {
+			c := b[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[off+i] = c
+		}
 		return sha256.Sum256(buf[:n])
 	}
 	h := sha256.New()
-	_, _ = h.Write([]byte(a))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(b))
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(a)))
+	_, _ = h.Write(lenBuf[:])
+	writeASCIIFolded(h, a)
+	writeASCIIFolded(h, b)
 	var out [32]byte
 	h.Sum(out[:0])
 	return out
@@ -744,19 +807,38 @@ func canonicalUUID32Lower(s string) ([32]byte, bool) {
 	}
 }
 
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 func hashInboundPair(rec, sent string) (primary [32]byte, canon [32]byte, hasCanon bool, ok bool) {
 	r := trimASCIIWhitespace(rec)
 	l := trimASCIIWhitespace(sent)
-	if r == "" || l == "" || r == l {
+	if r == "" || l == "" || asciiEqualFold(r, l) {
 		return primary, canon, false, false
 	}
 	primary = sha256PairDigest(r, l)
 	if cr, ok1 := canonicalUUID32Lower(r); ok1 {
 		if cl, ok2 := canonicalUUID32Lower(l); ok2 && cr != cl {
-			var buf [65]byte
-			copy(buf[:32], cr[:])
-			buf[32] = 0
-			copy(buf[33:], cl[:])
+			var buf [8 + 32 + 32]byte
+			binary.BigEndian.PutUint64(buf[:8], 32)
+			copy(buf[8:40], cr[:])
+			copy(buf[40:72], cl[:])
 			canon = sha256.Sum256(buf[:])
 			if canon != primary {
 				hasCanon = true

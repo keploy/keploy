@@ -38,6 +38,9 @@ func TestNumericCodesRule(t *testing.T) {
 		{"camel_sms_code", "smsCode", "483920", "128374"},
 		{"nested_array_otp", "items[0].otp", "483920", "128374"},
 		{"country_parent_verification_code", "country.verification_code", "551920", "884102"},
+		{"auth_colon_token_id", "auth:token:42", "483920", "739104"},
+		{"mfa_dot_token", "mfa.token", "483920", "739104"},
+		{"order_verification_token", "order.verification_token", "483920", "739104"},
 	}
 	for _, tc := range positive {
 		t.Run("pos/"+tc.name, func(t *testing.T) {
@@ -77,6 +80,10 @@ func TestNumericCodesRule(t *testing.T) {
 		{"otp_too_long", "otp", "123456789", "987654321"},
 		{"unrelated_amount", "amount", "483920", "128374"},
 		{"stored_entity_token", "payment_token", "483920", "128374"},
+		{"stored_entity_dot_payment_token", "payment.token", "483920", "128374"},
+		{"stored_entity_dot_card_token", "card.token", "483920", "128374"},
+		{"stored_entity_colon_device_token", "device:token:42", "483920", "128374"},
+		{"stored_entity_colon_order_token", "order:token:123", "483920", "128374"},
 	}
 	for _, tc := range negative {
 		t.Run("neg/"+tc.name, func(t *testing.T) {
@@ -175,6 +182,51 @@ func TestSignedNumbersRule(t *testing.T) {
 		require.Equal(t, VerdictDifferent, v1)
 		v2, _, _ := MatchFieldValueVerdict("arg", "-4827364827364827364", "1928374655647382910", opts)
 		require.Equal(t, VerdictDifferent, v2)
+	})
+
+	t.Run("nested_json_signed_epoch_timestamp", func(t *testing.T) {
+		v1, _, msg1 := MatchFieldValueVerdict(
+			"body",
+			`{"feed":{"score":-1766554800123}}`,
+			`{"feed":{"score":-1766641200456}}`,
+			baseOpts,
+		)
+		require.NotEqual(t, VerdictDifferent, v1, "msg=%q", msg1)
+
+		v2, _, msg2 := MatchFieldValueVerdict(
+			"body",
+			`{"a":{"b":{"c":{"score":-1766554800123}}}}`,
+			`{"a":{"b":{"c":{"score":-1766641200456}}}}`,
+			baseOpts,
+		)
+		require.NotEqual(t, VerdictDifferent, v2, "msg=%q", msg2)
+	})
+
+	t.Run("was_answered_before_parity_signed_and_unsigned", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			matched string
+		}{
+			{"signed_answered_before", "-1766554800123"},
+			{"unsigned_answered_before", "1766554800123"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				opts := baseOpts
+				opts.WasAnsweredBefore = func(v string, _ time.Time) bool { return v == tc.matched }
+				v, _, msg := MatchFieldValueVerdict("score", "-1766554800123", "-1766641200456", opts)
+				require.Equal(t, VerdictUnclear, v, "msg=%q", msg)
+
+				_, ok, reason := MatchValueWithReason("-1766554800123", "-1766641200456", opts)
+				require.False(t, ok)
+				require.Equal(t, "recorded value appeared in an earlier or overlapping answer", reason)
+			})
+		}
+	})
+
+	t.Run("zero_recorded_at_signed_timestamp_reason", func(t *testing.T) {
+		_, ok, reason := MatchValueWithReason("-1766554800123", "-1766641200456", Options{FieldName: "score"})
+		require.False(t, ok)
+		require.Equal(t, "this recording has no time, record it again", reason)
 	})
 }
 
@@ -387,6 +439,14 @@ func TestInboundPairsAndKnownSet(t *testing.T) {
 	sentUUID := "7c9e6679-7425-40de-944b-e07fc1f90ae1"
 	otherUUID := "99999999-9999-4999-8999-999999999999"
 
+	// Check empty HasInboundPairs before and after Freeze.
+	emptyKS := NewKnownSet()
+	require.False(t, emptyKS.HasInboundPairs())
+	require.False(t, emptyKS.HasInboundPair(recUUID, sentUUID))
+	emptyKS.Freeze()
+	require.False(t, emptyKS.HasInboundPairs())
+	require.False(t, emptyKS.HasInboundPair(recUUID, sentUUID))
+
 	ks := NewKnownSet()
 	ks.AddInbound(recUUID)
 	ks.AddInbound(sentUUID)
@@ -395,23 +455,42 @@ func TestInboundPairsAndKnownSet(t *testing.T) {
 	ks.AddInbound("550e8400-e29b-41d4-a716-446655440001")
 	ks.AddInbound("550e8400-e29b-41d4-a716-446655440002")
 	ks.AddInboundPair("550e8400-e29b-41d4-a716-446655440001", "550e8400-e29b-41d4-a716-446655440002")
+	// Numeric inbound pairs to verify plain-number composite guard.
+	ks.AddInbound("1")
+	ks.AddInbound("2")
+	ks.AddInboundPair("1", "2")
+	ks.AddInbound("100")
+	ks.AddInbound("200")
+	ks.AddInboundPair("100", "200")
+	// Non-UUID hex token (e.g. Mongo ObjectID) to verify ASCII case folding.
+	ks.AddInbound("507f1f77bcf86cd799439011")
+	ks.AddInbound("507f1f77bcf86cd799439022")
+	ks.AddInboundPair("507f1f77bcf86cd799439011", "507f1f77bcf86cd799439022")
+	// Embedded NUL framing ambiguity check.
+	ks.AddInboundPair("a\x00b", "c")
 
 	// Check mutable lookup before Freeze.
+	require.True(t, ks.HasInboundPairs())
 	require.True(t, ks.HasInboundPair(recUUID, sentUUID))
 	require.False(t, ks.HasInboundPair(sentUUID, recUUID))
 	require.False(t, ks.HasInboundPair(recUUID, otherUUID))
 
 	// Check Freeze and MergeOutsideFrom preservation.
 	ks.Freeze()
+	require.True(t, ks.HasInboundPairs())
 	require.True(t, ks.HasInboundPair(recUUID, sentUUID))
 	require.True(t, ks.HasInboundPair("550E8400-E29B-41D4-A716-446655440001", "7C9E6679-7425-40DE-944B-E07FC1F90AE1"))
 	require.True(t, ks.HasInboundPair("550e8400e29b41d4a716446655440001", "7c9e6679742540de944be07fc1f90ae1"))
+	require.True(t, ks.HasInboundPair("507F1F77BCF86CD799439011", "507F1F77BCF86CD799439022"))
+	require.True(t, ks.HasInboundPair("a\x00b", "c"))
+	require.False(t, ks.HasInboundPair("a", "b\x00c"))
 	require.False(t, ks.HasInboundPair(sentUUID, recUUID))
 	require.False(t, ks.HasInboundPair(recUUID, otherUUID))
 
 	merged := NewKnownSet()
 	merged.MergeOutsideFrom(ks)
 	merged.Freeze()
+	require.True(t, merged.HasInboundPairs())
 	require.True(t, merged.HasInboundPair(recUUID, sentUUID))
 	require.False(t, merged.HasInboundPair(recUUID, otherUUID))
 
@@ -431,6 +510,12 @@ func TestInboundPairsAndKnownSet(t *testing.T) {
 		{"url_path", "/api/orders/" + recUUID, "/api/orders/" + sentUUID},
 		{"shared_prefix_composite", "order:550e8400-e29b-41d4-a716-446655440001", "order:550e8400-e29b-41d4-a716-446655440002"},
 		{"repeated_segment", "/orders/" + recUUID + "/copy/" + recUUID, "/orders/" + sentUUID + "/copy/" + sentUUID},
+		{"query_kv_multi_occurrence", "a=" + recUUID + "&b=" + recUUID, "a=" + sentUUID + "&b=" + sentUUID},
+		{"semicolon_kv_multi_occurrence", "session=" + recUUID + "; ref=" + recUUID, "session=" + sentUUID + "; ref=" + sentUUID},
+		{"exact_numeric_pair", "100", "200"},
+		{"composite_numeric_colon", "order:100", "order:200"},
+		{"composite_numeric_file", "/orders/100.json", "/orders/200.json"},
+		{"non_uuid_hex_case_fold", "507F1F77BCF86CD799439011", "507F1F77BCF86CD799439022"},
 	} {
 		t.Run("pos/"+tc.name, func(t *testing.T) {
 			v, k, msg := MatchFieldValueVerdict("key", tc.rec, tc.live, opts)
@@ -438,6 +523,74 @@ func TestInboundPairsAndKnownSet(t *testing.T) {
 			require.Equal(t, KindID, k)
 		})
 	}
+
+	// Plain decimal/signed numbers MUST NOT pass via composite decomposition of numeric pairs (1->2, 100->200).
+	for _, tc := range []struct {
+		name  string
+		field string
+		rec   string
+		live  string
+	}{
+		{"decimal_amount_1_to_2", "amount", "1.99", "2.99"},
+		{"decimal_price_frac_1_to_2", "price", "10.1", "10.2"},
+		{"decimal_amount_100_to_200", "amount", "100.50", "200.50"},
+		{"signed_balance_neg1_to_neg2", "balance", "-1", "-2"},
+	} {
+		t.Run("neg_plain_num/"+tc.name, func(t *testing.T) {
+			require.False(t, opts.IsInboundPairMatch(tc.rec, tc.live))
+			v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
+			require.Equal(t, VerdictDifferent, v, "msg=%q", msg)
+		})
+	}
+
+	// Mixed Cookie header with one inbound-paired session cookie + one app-minted CSRF cookie.
+	t.Run("mixed_cookie_inbound_session_and_app_csrf", func(t *testing.T) {
+		k, ok := MatchHeader(
+			"Cookie",
+			"session="+recUUID+"; csrf=csrf_a9f3k2m8q1w7x4z0",
+			"session="+sentUUID+"; csrf=csrf_p4d7v2n9r6t1y8c3",
+			opts,
+		)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+
+		// Unrelated known CSRF cookie stays refused.
+		_, okBad := MatchHeader(
+			"Cookie",
+			"session="+recUUID+"; csrf="+recUUID,
+			"session="+sentUUID+"; csrf="+otherUUID,
+			opts,
+		)
+		require.False(t, okBad)
+	})
+
+	// Unstructured text with unpaired duplicate known token stays VerdictDifferent when piece counts differ.
+	t.Run("unstructured_duplicate_known_token_counts", func(t *testing.T) {
+		unknownUUID := "11111111-1111-4111-8111-111111111111"
+		vUnpairedRec, _, msg1 := MatchFieldValueVerdict(
+			"note",
+			"see "+recUUID+" and "+recUUID,
+			"see "+sentUUID+" and also "+unknownUUID,
+			opts,
+		)
+		require.Equal(t, VerdictDifferent, vUnpairedRec, "msg=%q", msg1)
+
+		vUnpairedLive, _, msg2 := MatchFieldValueVerdict(
+			"note",
+			"see "+recUUID+" and also "+unknownUUID,
+			"see "+sentUUID+" and "+sentUUID,
+			opts,
+		)
+		require.Equal(t, VerdictDifferent, vUnpairedLive, "msg=%q", msg2)
+
+		vPairedBoth, _, msg3 := MatchFieldValueVerdict(
+			"note",
+			"see "+recUUID+" and "+recUUID,
+			"see "+sentUUID+" and also "+sentUUID,
+			opts,
+		)
+		require.Equal(t, VerdictUnclear, vPairedBoth, "msg=%q", msg3)
+	})
 
 	// JSON containing BOTH the templatized inbound pair AND an app-minted UUID.
 	t.Run("json_with_inbound_pair_and_app_uuid", func(t *testing.T) {
@@ -455,6 +608,9 @@ func TestInboundPairsAndKnownSet(t *testing.T) {
 		require.False(t, opts.IsInboundPairMatch("order:"+recUUID+":alice", "order:"+sentUUID+":bob"))
 		_, ok := MatchFieldValue("key", "order:"+recUUID+":alice", "order:"+sentUUID+":bob", opts)
 		require.False(t, ok)
+		require.False(t, opts.IsInboundPairMatch("a="+recUUID+"&b="+recUUID, "a="+sentUUID+"&c="+sentUUID))
+		_, okKV := MatchFieldValue("query", "a="+recUUID+"&b="+recUUID, "a="+sentUUID+"&c="+sentUUID, opts)
+		require.False(t, okKV)
 	})
 
 	// Unrelated second ID, reversed pair, and composite with extra known ID stay VerdictDifferent.
@@ -530,6 +686,41 @@ func TestCompactDateHourClockRule(t *testing.T) {
 		}
 	})
 
+	t.Run("since_midnight_2026122400_vs_2026122500", func(t *testing.T) {
+		midnightOpts := Options{
+			RecordedAt: time.Date(2026, 12, 24, 10, 25, 0, 0, time.UTC),
+			Now:        time.Date(2026, 12, 25, 11, 40, 0, 0, time.UTC),
+		}
+		v, _, msg := MatchFieldValueVerdict("hour_key", "2026122400", "2026122500", midnightOpts)
+		require.Equal(t, VerdictUnclear, v, "msg=%q", msg)
+		midnightOpts.FieldName = "hour_key"
+		require.False(t, MatchTimestamp("2026122400", "2026122500", midnightOpts))
+	})
+
+	t.Run("mismatched_hour_offset_within_window_unclear", func(t *testing.T) {
+		mismatchOpts := Options{
+			RecordedAt: time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC),
+			Now:        time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC),
+		}
+		v, _, msg := MatchFieldValueVerdict("hour_bucket", "2026122310", "2026122511", mismatchOpts)
+		require.Equal(t, VerdictUnclear, v, "msg=%q", msg)
+		mismatchOpts.FieldName = "hour_bucket"
+		require.False(t, MatchTimestamp("2026122310", "2026122511", mismatchOpts))
+		require.False(t, SameClockDistance("2026122310", "2026122511", mismatchOpts))
+	})
+
+	t.Run("same_clock_hour_within_window_unclear", func(t *testing.T) {
+		sameHourOpts := Options{
+			RecordedAt: time.Date(2026, 12, 25, 11, 10, 0, 0, time.UTC),
+			Now:        time.Date(2026, 12, 25, 11, 20, 0, 0, time.UTC),
+		}
+		v, _, msg := MatchFieldValueVerdict("hour_bucket", "2026122310", "2026122511", sameHourOpts)
+		require.Equal(t, VerdictUnclear, v, "msg=%q", msg)
+		sameHourOpts.FieldName = "hour_bucket"
+		require.False(t, MatchTimestamp("2026122310", "2026122511", sameHourOpts))
+		require.False(t, SameClockDistance("2026122310", "2026122511", sameHourOpts))
+	})
+
 	negCases := []struct {
 		name  string
 		field string
@@ -542,14 +733,6 @@ func TestCompactDateHourClockRule(t *testing.T) {
 		{"old_2020_hours", "hour_bucket", "2020010110", "2020010211", utcOpts},
 		{"unrelated_10_digits", "hour_bucket", "1234567890", "9876543210", utcOpts},
 		{"non_calendar_amount", "amount", "2026122310", "2026122511", utcOpts},
-		{"mismatched_hour_offset", "hour_bucket", "2026122310", "2026122511", Options{
-			RecordedAt: time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC),
-			Now:        time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC),
-		}},
-		{"same_clock_hour", "hour_bucket", "2026122310", "2026122511", Options{
-			RecordedAt: time.Date(2026, 12, 25, 11, 10, 0, 0, time.UTC),
-			Now:        time.Date(2026, 12, 25, 11, 20, 0, 0, time.UTC),
-		}},
 	}
 	for _, tc := range negCases {
 		t.Run("neg/"+tc.name, func(t *testing.T) {

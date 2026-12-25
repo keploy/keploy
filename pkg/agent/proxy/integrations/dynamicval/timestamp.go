@@ -760,7 +760,7 @@ func isCompactDateHourCurrentConsistent(recVal, liveVal string, recAt, now time.
 		return false
 	}
 	return matchConsistentClock(recAt, now, extraLoc, func(recT, liveT time.Time) bool {
-		return clockTruncHourUTC(recT) == recH && clockTruncHourUTC(liveT) == liveH
+		return clockTruncHourUTC(recT).Equal(recH) && clockTruncHourUTC(liveT).Equal(liveH)
 	})
 }
 
@@ -773,7 +773,7 @@ func isCompactDateHourSameOffsetConsistent(recVal, liveVal string, recAt, now ti
 	return matchConsistentClock(recAt, now, extraLoc, func(recT, liveT time.Time) bool {
 		rClockH := clockTruncHourUTC(recT)
 		lClockH := clockTruncHourUTC(liveT)
-		if rClockH == lClockH {
+		if rClockH.Equal(lClockH) {
 			return false
 		}
 		rOff := recH.Sub(rClockH)
@@ -827,6 +827,27 @@ func isRecentCompactDatePair(recVal, liveVal string, opts Options) bool {
 	}
 	return isCompactDateWithinWindow(recVal, opts.RecordedAt, MaxRelativeTimeOffset) &&
 		isCompactDateWithinWindow(liveVal, now, MaxRelativeTimeOffset)
+}
+
+// isRecentCompactDateHourPair reports whether recVal and liveVal are two valid
+// YYYYMMDDHH calendar hour numbers each within 400 days of their own clock
+// (RecordedAt and Now), for every field name not excluded as a non-calendar field.
+func isRecentCompactDateHourPair(recVal, liveVal string, opts Options) bool {
+	if len(recVal) != 10 || len(liveVal) != 10 || opts.RecordedAt.IsZero() {
+		return false
+	}
+	if !isAllDigits(recVal) || !isAllDigits(liveVal) {
+		return false
+	}
+	if isNonCalendarFieldName(opts.FieldName) {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return isCompactDateHourWithinWindow(recVal, opts.RecordedAt, MaxRelativeTimeOffset) &&
+		isCompactDateHourWithinWindow(liveVal, now, MaxRelativeTimeOffset)
 }
 
 func parseYearMonth(s string) (year, month int, sep byte, ok bool) {

@@ -169,4 +169,158 @@ func TestInboundTemplatizedRequestPairsEndToEnd(t *testing.T) {
 	if optsPool.IsInboundPairMatch(recOrderUUID, sentOrderUUID) {
 		t.Fatal("ServeExactPool failed to clear inbound pairs")
 	}
+
+	// 5. Non-templatized inbound request (no Recorded vs Sent diffs) leaves IsInboundPair nil.
+	mm.ServeExactTest("test-static", []*models.Mock{m})
+	p.SetInboundTestRequest(&models.TestRequest{
+		Test: "test-static",
+		Parts: []models.TestRequestPart{
+			{
+				Name:     "url",
+				Recorded: "http://app.local/orders/" + recOrderUUID,
+				Sent:     "http://app.local/orders/" + recOrderUUID,
+			},
+		},
+	})
+	optsStatic := integrations.DynamicValOptions(mm, recAt)
+	if optsStatic.IsInboundPair != nil {
+		t.Fatal("expected nil IsInboundPair when inbound request has no differing pairs")
+	}
+}
+
+func TestInboundHyphenatedUUIDAndMultiIDBodies(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+
+	recPrefUUID := "550e8400-e29b-41d4-a716-446655440001"
+	sentPrefUUID := "7c9e6679-7425-40de-944b-e07fc1f90ae1"
+	recSufUUID := "11111111-1111-4111-8111-111111111111"
+	sentSufUUID := "22222222-2222-4222-8222-222222222222"
+	recSharedUUID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001"
+	sentSharedUUID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0002"
+
+	xmlRecUser := "33333333-3333-4333-8333-333333333331"
+	xmlSentUser := "44444444-4444-4444-8444-444444444441"
+	xmlRecOrder := "55555555-5555-4555-8555-555555555551"
+	xmlSentOrder := "66666666-6666-4666-8666-666666666661"
+
+	grpcRecUser := "77777777-7777-4777-8777-777777777771"
+	grpcSentUser := "88888888-8888-4888-8888-888888888881"
+	grpcRecOrder := "99999999-9999-4999-8999-999999999991"
+	grpcSentOrder := "12121212-1212-4121-8121-121212121212"
+
+	txtRecUser := "13131313-1313-4131-8131-131313131313"
+	txtSentUser := "14141414-1414-4141-8141-141414141414"
+	txtRecOrder := "15151515-1515-4151-8151-151515151515"
+	txtSentOrder := "16161616-1616-4161-8161-161616161616"
+
+	dm, err := NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewDiskMocks: %v", err)
+	}
+	defer func() { _ = dm.Close() }()
+
+	m := &models.Mock{
+		Name: "m-hyphen-multi",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/orders/" + recPrefUUID},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+		},
+	}
+	if err := dm.Add(m); err != nil {
+		t.Fatalf("dm.Add: %v", err)
+	}
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer mm.Close()
+
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return dm.RangeAll(visit)
+	})
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+
+	p := &Proxy{logger: zap.NewNop()}
+	p.setMockManager(mm)
+	mm.ServeExactTest("test-hyphen-multi", []*models.Mock{m})
+	p.SetInboundTestRequest(&models.TestRequest{
+		Test: "test-hyphen-multi",
+		Parts: []models.TestRequestPart{
+			{
+				Name:     "url",
+				Recorded: "http://app.local/orders/order-" + recPrefUUID + "/rev/" + recSufUUID + "-v1",
+				Sent:     "http://app.local/orders/order-" + sentPrefUUID + "/rev/" + sentSufUUID + "-v1",
+			},
+			{
+				Name:     "body",
+				Recorded: `{"ref":"order-` + recSharedUUID + `"}`,
+				Sent:     `{"ref":"order-` + sentSharedUUID + `"}`,
+			},
+			{
+				Name:     "xml.body",
+				Recorded: `<req version="1"><userId>` + xmlRecUser + `</userId><orderId>` + xmlRecOrder + `</orderId></req>`,
+				Sent:     `<req version="1"><userId>` + xmlSentUser + `</userId><orderId>` + xmlSentOrder + `</orderId></req>`,
+			},
+			{
+				Name:     "grpc.body",
+				Recorded: "\x0a$" + grpcRecUser + "\x12$" + grpcRecOrder,
+				Sent:     "\x0a$" + grpcSentUser + "\x12$" + grpcSentOrder,
+			},
+			{
+				Name:     "text.body",
+				Recorded: "user=" + txtRecUser + " order=" + txtRecOrder,
+				Sent:     "user=" + txtSentUser + " order=" + txtSentOrder,
+			},
+		},
+	})
+
+	opts := integrations.DynamicValOptions(mm, recAt)
+	if opts.IsInboundPair == nil {
+		t.Fatal("expected IsInboundPair to be wired")
+	}
+
+	for _, tc := range []struct {
+		name string
+		rec  string
+		live string
+	}{
+		{"hyphen_prefix_bare_uuid", recPrefUUID, sentPrefUUID},
+		{"hyphen_prefix_redis_key", "order:" + recPrefUUID, "order:" + sentPrefUUID},
+		{"hyphen_suffix_bare_uuid", recSufUUID, sentSufUUID},
+		{"hyphen_shared_prefix_bare_uuid", recSharedUUID, sentSharedUUID},
+		{"xml_user_id", xmlRecUser, xmlSentUser},
+		{"xml_order_id", xmlRecOrder, xmlSentOrder},
+		{"grpc_user_id", grpcRecUser, grpcSentUser},
+		{"grpc_order_id", grpcRecOrder, grpcSentOrder},
+		{"text_user_id", txtRecUser, txtSentUser},
+		{"text_order_id", txtRecOrder, txtSentOrder},
+	} {
+		v, k, msg := dynamicval.MatchFieldValueVerdict("id", tc.rec, tc.live, opts)
+		if v != dynamicval.VerdictAppMinted || k != dynamicval.KindID {
+			t.Errorf("%s: got (%v, %v, %q), want (app_minted, id)", tc.name, v, k, msg)
+		}
+	}
+
+	// Cross-pairs and partial UUID fragments MUST NOT be accepted.
+	for _, tc := range []struct {
+		name string
+		rec  string
+		live string
+	}{
+		{"xml_cross_pair", xmlRecUser, xmlSentOrder},
+		{"grpc_cross_pair", grpcRecUser, grpcSentOrder},
+		{"text_cross_pair", txtRecUser, txtSentOrder},
+		{"partial_shared_uuid_fragment", "eeeeeeee0001", "eeeeeeee0002"},
+	} {
+		if opts.IsInboundPairMatch(tc.rec, tc.live) {
+			t.Errorf("%s: expected IsInboundPairMatch=false", tc.name)
+		}
+		if tc.name != "partial_shared_uuid_fragment" {
+			v, _, msg := dynamicval.MatchFieldValueVerdict("id", tc.rec, tc.live, opts)
+			if v != dynamicval.VerdictDifferent {
+				t.Errorf("%s: got (%v, %q), want VerdictDifferent", tc.name, v, msg)
+			}
+		}
+	}
 }

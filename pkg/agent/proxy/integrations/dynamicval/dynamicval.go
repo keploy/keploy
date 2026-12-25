@@ -248,76 +248,16 @@ func (o Options) IsInboundPairMatch(rec, live string) bool {
 	if len(rec) > MaxJWTLen || len(live) > MaxJWTLen {
 		return false
 	}
-	pLen := commonPrefixLen(rec, live)
-	sLen := commonSuffixLen(rec[pLen:], live[pLen:])
-	if pLen > 0 || sLen > 0 {
-		// Collect delimiter-aligned prefix boundaries <= pLen (closest first).
-		var pCands [10]int
-		pN := 0
-		addP := func(pos int) {
-			for i := 0; i < pN; i++ {
-				if pCands[i] == pos {
-					return
-				}
-			}
-			if pN < len(pCands) {
-				pCands[pN] = pos
-				pN++
-			}
-		}
-		if pLen == 0 || isInboundCompositeDelim(rec[pLen-1]) {
-			addP(pLen)
-		}
-		for i := pLen - 1; i >= 0 && pN < len(pCands)-1; i-- {
-			if isInboundCompositeDelim(rec[i]) {
-				addP(i + 1)
-			}
-		}
-		addP(0)
-
-		// Collect delimiter-aligned suffix lengths <= sLen (closest first).
-		var sCands [10]int
-		sN := 0
-		addS := func(sl int) {
-			for i := 0; i < sN; i++ {
-				if sCands[i] == sl {
-					return
-				}
-			}
-			if sN < len(sCands) {
-				sCands[sN] = sl
-				sN++
-			}
-		}
-		if sLen == 0 || isInboundCompositeDelim(rec[len(rec)-sLen]) {
-			addS(sLen)
-		}
-		for i := len(rec) - sLen; i < len(rec) && sN < len(sCands)-1; i++ {
-			if isInboundCompositeDelim(rec[i]) {
-				addS(len(rec) - i)
-			}
-		}
-		addS(0)
-
-		for pi := 0; pi < pN; pi++ {
-			p := pCands[pi]
-			for si := 0; si < sN; si++ {
-				s := sCands[si]
-				if p == 0 && s == 0 {
-					continue
-				}
-				if p+s >= len(rec) || p+s >= len(live) {
-					continue
-				}
-				if o.IsInboundPair(rec[p:len(rec)-s], live[p:len(live)-s]) {
-					return true
-				}
-			}
-		}
+	if isPlainNumber(rec) && isPlainNumber(live) {
+		return false
+	}
+	if o.isSingleDiffInboundPairMatch(rec, live) {
+		return true
 	}
 	// Multi-occurrence composite values (e.g. "/orders/<id1>/copy/<id1>" vs
-	// "/orders/<id2>/copy/<id2>"): split on top-level structural delimiters and
-	// require equal delimiter structure with every differing piece paired.
+	// "/orders/<id2>/copy/<id2>" or "a=<id1>&b=<id1>" vs "a=<id2>&b=<id2>"):
+	// split on top-level structural delimiters and require equal delimiter
+	// structure with every differing piece paired.
 	for _, sep := range [4]byte{'/', ':', ';', '&'} {
 		if strings.IndexByte(rec, sep) < 0 || strings.IndexByte(live, sep) < 0 {
 			continue
@@ -334,13 +274,102 @@ func (o Options) IsInboundPairMatch(rec, live string) bool {
 				continue
 			}
 			diffCount++
-			if !o.IsInboundPair(rParts[i], lParts[i]) {
+			rp, lp := rParts[i], lParts[i]
+			if sep == '&' || sep == ';' {
+				if rk, rv, ok1 := strings.Cut(rp, "="); ok1 {
+					if lk, lv, ok2 := strings.Cut(lp, "="); ok2 && strings.TrimSpace(rk) == strings.TrimSpace(lk) {
+						rp, lp = strings.TrimSpace(rv), strings.TrimSpace(lv)
+					}
+				}
+			}
+			if !o.isSingleDiffInboundPairMatch(rp, lp) {
 				allPaired = false
 				break
 			}
 		}
 		if diffCount >= 2 && allPaired {
 			return true
+		}
+	}
+	return false
+}
+
+func (o Options) isSingleDiffInboundPairMatch(rec, live string) bool {
+	if rec == "" || live == "" || rec == live {
+		return false
+	}
+	if o.IsInboundPair(rec, live) {
+		return true
+	}
+	if isPlainNumber(rec) && isPlainNumber(live) {
+		return false
+	}
+	pLen := commonPrefixLen(rec, live)
+	sLen := commonSuffixLen(rec[pLen:], live[pLen:])
+	if pLen == 0 && sLen == 0 {
+		return false
+	}
+	// Collect delimiter-aligned prefix boundaries <= pLen (closest first).
+	var pCands [10]int
+	pN := 0
+	addP := func(pos int) {
+		for i := 0; i < pN; i++ {
+			if pCands[i] == pos {
+				return
+			}
+		}
+		if pN < len(pCands) {
+			pCands[pN] = pos
+			pN++
+		}
+	}
+	if pLen == 0 || isInboundCompositeDelim(rec[pLen-1]) {
+		addP(pLen)
+	}
+	for i := pLen - 1; i >= 0 && pN < len(pCands)-1; i-- {
+		if isInboundCompositeDelim(rec[i]) {
+			addP(i + 1)
+		}
+	}
+	addP(0)
+
+	// Collect delimiter-aligned suffix lengths <= sLen (closest first).
+	var sCands [10]int
+	sN := 0
+	addS := func(sl int) {
+		for i := 0; i < sN; i++ {
+			if sCands[i] == sl {
+				return
+			}
+		}
+		if sN < len(sCands) {
+			sCands[sN] = sl
+			sN++
+		}
+	}
+	if sLen == 0 || isInboundCompositeDelim(rec[len(rec)-sLen]) {
+		addS(sLen)
+	}
+	for i := len(rec) - sLen; i < len(rec) && sN < len(sCands)-1; i++ {
+		if isInboundCompositeDelim(rec[i]) {
+			addS(len(rec) - i)
+		}
+	}
+	addS(0)
+
+	for pi := 0; pi < pN; pi++ {
+		p := pCands[pi]
+		for si := 0; si < sN; si++ {
+			s := sCands[si]
+			if p == 0 && s == 0 {
+				continue
+			}
+			if p+s >= len(rec) || p+s >= len(live) {
+				continue
+			}
+			if o.IsInboundPair(rec[p:len(rec)-s], live[p:len(live)-s]) {
+				return true
+			}
 		}
 	}
 	return false
@@ -516,7 +545,16 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 	if len(recVal) >= 2 && len(liveVal) >= 2 &&
 		(recVal[0] == '-' || recVal[0] == '+') && recVal[0] == liveVal[0] &&
 		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) {
+		if opts.RecordedAt.IsZero() && looksLikeTimestampPair(recVal[1:], liveVal[1:]) {
+			return KindNone, false, "this recording has no time, record it again"
+		}
+		if !rotated && isKnownPair(opts, recVal[1:], liveVal[1:]) {
+			return KindNone, false, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
 		if MatchTimestamp(recVal[1:], liveVal[1:], opts) {
+			if !rotated && isAnsweredBeforeRec(opts, recVal[1:]) {
+				return KindNone, false, "recorded value appeared in an earlier or overlapping answer"
+			}
 			return KindTimestamp, true, ""
 		}
 	}
@@ -905,6 +943,9 @@ func matchCredentialTokenPairWithRotation(recVal, liveVal string, opts Options, 
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
 	}
+	if opts.IsInboundPairMatch(recVal, liveVal) {
+		return true
+	}
 	rotated := parentRotated || isCredentialRotationAllowed(opts, recVal, liveVal)
 	if !rotated && (isKnownPair(opts, recVal, liveVal) || hasKnownWrappedSegment(opts, recVal, liveVal)) {
 		return false
@@ -914,6 +955,9 @@ func matchCredentialTokenPairWithRotation(recVal, liveVal string, opts Options, 
 	uRec := unescapeIfPercentEncoded(recVal)
 	uLive := unescapeIfPercentEncoded(liveVal)
 	if uRec != recVal || uLive != liveVal {
+		if opts.IsInboundPairMatch(uRec, uLive) {
+			return true
+		}
 		rotated = rotated || isCredentialRotationAllowed(opts, uRec, uLive)
 		if !rotated && (isKnownPair(opts, uRec, uLive) || hasKnownWrappedSegment(opts, uRec, uLive)) {
 			return false
@@ -1620,41 +1664,90 @@ func hasKnownWrappedSegment(opts Options, recVal, liveVal string) bool {
 	var recPairMatch, livePairMatch func(string) bool
 	if opts.IsInboundPair != nil {
 		recPairMatch = func(sub string) bool {
-			return hasInboundPairedTokenInText(sub, liveVal, true, opts.IsInboundPair)
+			return hasInboundPairedTokenInText(sub, recVal, liveVal, true, opts.IsInboundPair)
 		}
 		livePairMatch = func(sub string) bool {
-			return hasInboundPairedTokenInText(sub, recVal, false, opts.IsInboundPair)
+			return hasInboundPairedTokenInText(sub, liveVal, recVal, false, opts.IsInboundPair)
 		}
 	}
 	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownRec(opts, sub) }, recPairMatch) ||
 		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownLive(opts, sub) }, livePairMatch)
 }
 
-func hasInboundPairedTokenInText(sub, otherVal string, subIsRec bool, isPair func(rec, live string) bool) bool {
+func countBoundedTokenOccurrences(s, tok string) int {
+	if tok == "" || len(tok) > len(s) {
+		return 0
+	}
+	startAlnum := isASCIIAlnumByte(tok[0])
+	endAlnum := isASCIIAlnumByte(tok[len(tok)-1])
+	count := 0
+	for i := 0; i+len(tok) <= len(s); {
+		if startAlnum && i > 0 && isASCIIAlnumByte(s[i-1]) {
+			i++
+			continue
+		}
+		end := i + len(tok)
+		if endAlnum && end < len(s) && isASCIIAlnumByte(s[end]) {
+			i++
+			continue
+		}
+		cand := s[i:end]
+		if cand == tok || strings.EqualFold(cand, tok) {
+			count++
+			i = end
+			continue
+		}
+		i++
+	}
+	return count
+}
+
+func hasInboundPairedTokenInText(sub, thisVal, otherVal string, subIsRec bool, isPair func(rec, live string) bool) bool {
 	if isPair == nil || sub == "" || otherVal == "" {
 		return false
 	}
+	need := countBoundedTokenOccurrences(thisVal, sub) - countBoundedTokenOccurrences(otherVal, sub)
 	if subIsRec {
 		if isPair(sub, otherVal) {
-			return true
+			return need <= 1
 		}
 	} else if isPair(otherVal, sub) {
-		return true
+		return need <= 1
 	}
-	matched := false
+	seen := make(map[string]struct{}, 8)
+	have := 0
+	rawMatched := false
 	extractKnownTokens(otherVal, false, func(tok string) {
-		if matched || tok == "" {
+		if tok == "" {
 			return
 		}
+		k := strings.ToLower(tok)
+		if _, dup := seen[k]; dup {
+			return
+		}
+		var ok bool
 		if subIsRec {
-			if isPair(sub, tok) {
-				matched = true
-			}
-		} else if isPair(tok, sub) {
-			matched = true
+			ok = isPair(sub, tok)
+		} else {
+			ok = isPair(tok, sub)
+		}
+		if !ok {
+			return
+		}
+		seen[k] = struct{}{}
+		rawMatched = true
+		c := countBoundedTokenOccurrences(otherVal, tok) - countBoundedTokenOccurrences(thisVal, tok)
+		if c > 0 {
+			have += c
 		}
 	})
-	return matched
+	if !rawMatched {
+		return false
+	}
+	if need <= 0 {
+		return true
+	}
+	return have >= need
 }
 
 func containsBoundedDateToken(s, tok string, fold bool) bool {
@@ -4967,6 +5060,12 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 			return VerdictUnclear, KindNone, "compact calendar date within 400 days of clock"
 		}
 	}
+	if isRecentCompactDateHourPair(recVal, liveVal, opts) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "compact calendar date-hour within 400 days of clock"
+	}
 afterCompactDateCheck:
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
 	// rotation (passes through recognized matching below) and both-today
@@ -4987,11 +5086,18 @@ afterCompactDateCheck:
 
 	// (2b) Equal leading signs ('-' on both or '+' on both) on numeric values:
 	// strip the equal sign and judge the unsigned pair through the normal judge
-	// (after checking Step 2 known status on the original signed values).
-	if depth < 4 && len(recVal) >= 2 && len(liveVal) >= 2 &&
+	// (after checking Step 2 known status on the original signed values). Clear
+	// IsInboundPair on the unsigned delegation so an unsigned pair ("1","2")
+	// cannot bypass plain-number refusal for signed ("-1","-2").
+	if len(recVal) >= 2 && len(liveVal) >= 2 &&
 		(recVal[0] == '-' || recVal[0] == '+') && recVal[0] == liveVal[0] &&
 		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) {
-		v, k, msg := matchValueVerdictDepth(recVal[1:], liveVal[1:], opts, depth+1)
+		subOpts := opts
+		subOpts.IsInboundPair = nil
+		v, k, msg := matchValueVerdictDepth(recVal[1:], liveVal[1:], subOpts, depth)
+		if v == VerdictAppMinted && !rotated && isAnsweredBeforeRec(opts, recVal) {
+			return VerdictUnclear, KindNone, "recorded value appeared in an earlier or overlapping answer"
+		}
 		if v != VerdictAppMinted {
 			if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
 				(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
@@ -5316,8 +5422,16 @@ func isNumericCodeFieldName(fieldName string) bool {
 	if !isNumericCodeWord(last) {
 		return false
 	}
-	if last == "token" && isStoredEntityTokenField(leafWords) {
-		return false
+	if last == "token" {
+		if isStoredEntityTokenField(leafWords) {
+			return false
+		}
+		if len(leafWords) == 1 && prevSeg != "" {
+			prevWords := splitIdentifierWords(prevSeg)
+			if len(prevWords) > 0 && isStoredEntityTokenField(prevWords[len(prevWords)-1:]) {
+				return false
+			}
+		}
 	}
 	if last == "code" {
 		for _, w := range leafWords[:len(leafWords)-1] {
@@ -6928,14 +7042,19 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 		}
 		if isKnownRec(opts, tok) {
 			if opts.IsInboundPair != nil {
-				paired := false
+				need := countBoundedTokenOccurrences(recVal, tok) - countBoundedTokenOccurrences(liveVal, tok)
+				have := 0
+				anyPaired := false
 				for _, lt := range liveToks {
 					if opts.IsInboundPair(tok, lt) {
-						paired = true
-						break
+						anyPaired = true
+						c := countBoundedTokenOccurrences(liveVal, lt) - countBoundedTokenOccurrences(recVal, lt)
+						if c > 0 {
+							have += c
+						}
 					}
 				}
-				if paired {
+				if anyPaired && (need <= 0 || have >= need) {
 					continue
 				}
 			}
@@ -6951,14 +7070,19 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 		}
 		if isKnownLive(opts, tok) {
 			if opts.IsInboundPair != nil {
-				paired := false
+				need := countBoundedTokenOccurrences(liveVal, tok) - countBoundedTokenOccurrences(recVal, tok)
+				have := 0
+				anyPaired := false
 				for _, rt := range recToks {
 					if opts.IsInboundPair(rt, tok) {
-						paired = true
-						break
+						anyPaired = true
+						c := countBoundedTokenOccurrences(recVal, rt) - countBoundedTokenOccurrences(liveVal, rt)
+						if c > 0 {
+							have += c
+						}
 					}
 				}
-				if paired {
+				if anyPaired && (need <= 0 || have >= need) {
 					continue
 				}
 			}
