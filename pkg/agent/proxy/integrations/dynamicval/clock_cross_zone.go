@@ -72,10 +72,10 @@ func SameClockDistanceAcrossZones(recorded string, recordedAt time.Time, live st
 }
 
 // ClockDayMoved reports whether the calendar day changed between recordedAt
-// and now in UTC, recordedAt.Location(), or now.Location(). Callers use this
-// to decide whether a shifted calendar-day match may outrank an exact date
-// string (e.g. local-midnight rollover while UTC is still on the same day) or
-// whether whole-value exact equality must stay first.
+// and now in UTC, recordedAt.Location(), or now.Location(). When false (e.g.
+// same-day replay shortly after local midnight), callers keep whole-value
+// exact equality first. When true, shifted and equal candidates stand at the
+// same door and recorded order decides.
 func ClockDayMoved(recordedAt, now time.Time) bool {
 	if recordedAt.IsZero() {
 		return false
@@ -121,8 +121,14 @@ func forEachCrossZoneClockPair(recordedAt, now time.Time, fn func(recT, liveT ti
 	nowLoc := now.Location()
 	_, nowOff := now.Zone()
 
-	// Pair 2: local -> local.
-	if nowLoc != nil && nowOff != 0 {
+	var recInNowOff int
+	if nowLoc != nil {
+		_, recInNowOff = recordedAt.In(nowLoc).Zone()
+	}
+
+	// Pair 2: local -> local (also run when recordedAt had a non-zero offset in
+	// nowLoc, e.g. Europe/London summer BST +01:00 replayed in winter GMT +00:00).
+	if nowLoc != nil && (nowOff != 0 || recInNowOff != 0) {
 		if fn(recordedAt.In(nowLoc), now.In(nowLoc)) {
 			return true
 		}
@@ -136,10 +142,8 @@ func forEachCrossZoneClockPair(recordedAt, now time.Time, fn func(recT, liveT ti
 	// Same non-UTC zone on both sides: only Pairs 1 and 2 are real clock
 	// pairings; running Pairs 3/4 would shift by the zone offset and match
 	// wrong hours or days (e.g. 1h ago in +01:00 or yesterday at 02:20 +05:30).
-	if nowLoc != nil && recOff != 0 {
-		if _, o := recordedAt.In(nowLoc).Zone(); o == recOff {
-			return false
-		}
+	if nowLoc != nil && recOff != 0 && recInNowOff == recOff {
+		return false
 	}
 
 	// Pair 3: third distance (CI UTC -> non-UTC replay zone).
@@ -349,9 +353,6 @@ func matchCrossZoneFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, rec
 			}
 			rClockDay := time.Date(recT.Year(), recT.Month(), recT.Day(), 0, 0, 0, 0, time.UTC)
 			lClockDay := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), 0, 0, 0, 0, time.UTC)
-			if rClockDay.Equal(lClockDay) {
-				return false
-			}
 			rValDay := time.Date(rIn.Year(), rIn.Month(), rIn.Day(), 0, 0, 0, 0, time.UTC)
 			lValDay := time.Date(lIn.Year(), lIn.Month(), lIn.Day(), 0, 0, 0, 0, time.UTC)
 			rDays := int(rValDay.Sub(rClockDay) / (24 * time.Hour))
@@ -367,10 +368,27 @@ func matchCrossZoneFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, rec
 			withinDuration(lOff-rOff, DefaultOffsetTolerance)
 	}
 
-	// Naive date+time strings without an explicit zone: compare wall-clock
-	// distance across the real zone pairings within DefaultOffsetTolerance (10s).
+	// Naive date+time strings without an explicit zone: when both sides are
+	// rounded to whole hours (MM=00, SS=00, e.g. truncatedTo(HOURS)) within
+	// +/-3h of each clock, compare whole-hour distance first.
 	rWall := time.Date(rTime.Year(), rTime.Month(), rTime.Day(), rTime.Hour(), rTime.Minute(), rTime.Second(), rTime.Nanosecond(), time.UTC)
 	lWall := time.Date(lTime.Year(), lTime.Month(), lTime.Day(), lTime.Hour(), lTime.Minute(), lTime.Second(), lTime.Nanosecond(), time.UTC)
+	if rWall.Minute() == 0 && rWall.Second() == 0 && rWall.Nanosecond() == 0 &&
+		lWall.Minute() == 0 && lWall.Second() == 0 && lWall.Nanosecond() == 0 {
+		maxHourDur := time.Duration(maxBareHourOffset) * time.Hour
+		if forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
+			rClock := clockTruncHourUTC(recT)
+			lClock := clockTruncHourUTC(liveT)
+			if rClock.Equal(lClock) {
+				return false
+			}
+			rOff := rWall.Sub(rClock)
+			lOff := lWall.Sub(lClock)
+			return rOff == lOff && withinDuration(rOff, maxHourDur)
+		}) {
+			return true
+		}
+	}
 	return forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 		rClock := time.Date(recT.Year(), recT.Month(), recT.Day(), recT.Hour(), recT.Minute(), recT.Second(), recT.Nanosecond(), time.UTC)
 		lClock := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), liveT.Hour(), liveT.Minute(), liveT.Second(), liveT.Nanosecond(), time.UTC)
@@ -448,6 +466,14 @@ func matchCrossZoneHourInstant(recHour, liveHour, recordedAt, now time.Time) boo
 }
 
 func matchCrossZoneMinuteInstant(recMin, liveMin, recordedAt, now time.Time) bool {
+	if (recMin.Hour() == 0 && recMin.Minute() == 0 && liveMin.Hour() == 0 && liveMin.Minute() == 0) ||
+		(recMin.Hour() == 23 && recMin.Minute() == 59 && liveMin.Hour() == 23 && liveMin.Minute() == 59) {
+		rDate := time.Date(recMin.Year(), recMin.Month(), recMin.Day(), 0, 0, 0, 0, time.UTC)
+		lDate := time.Date(liveMin.Year(), liveMin.Month(), liveMin.Day(), 0, 0, 0, 0, time.UTC)
+		if matchCrossZoneCalendarDay(rDate, lDate, recordedAt, now) {
+			return true
+		}
+	}
 	return forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 		rClock := time.Date(recT.Year(), recT.Month(), recT.Day(), recT.Hour(), recT.Minute(), 0, 0, time.UTC)
 		lClock := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), liveT.Hour(), liveT.Minute(), 0, 0, time.UTC)
