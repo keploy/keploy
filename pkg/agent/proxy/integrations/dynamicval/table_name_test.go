@@ -176,6 +176,30 @@ func TestMatchTableNameVerdictAndPairMemory(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("MatchTableNameVerdict(%q, %q) = (%v, %q), want %v", tc.rec, tc.live, got, reason, tc.want)
 			}
+			// Schema-prefix invariance: verdict("s.A", "s.B") == verdict("A", "B")
+			// in both directions, across unquoted, quoted, and multi-level forms.
+			sqlOpts := tc.opts
+			sqlOpts.SQLName = true
+			sqlGot, _ := MatchTableNameVerdict(tc.rec, tc.live, sqlOpts)
+			revWant, _ := MatchTableNameVerdict(tc.live, tc.rec, sqlOpts)
+			for _, wrap := range []func(string) string{
+				func(s string) string { return "s." + s },
+				func(s string) string { return "`s`.`" + s + "`" },
+				func(s string) string { return "`s`." + s },
+				func(s string) string { return `"s"."` + s + `"` },
+				func(s string) string { return "[s].[" + s + "]" },
+				func(s string) string { return "cat.s." + s },
+			} {
+				qr, ql := wrap(tc.rec), wrap(tc.live)
+				if gv, gr := MatchTableNameVerdict(qr, ql, sqlOpts); gv != sqlGot {
+					t.Fatalf("schema invariance fwd (%q, %q) = (%v, %q), want %v (bare %q, %q)",
+						qr, ql, gv, gr, sqlGot, tc.rec, tc.live)
+				}
+				if rv, rr := MatchTableNameVerdict(ql, qr, sqlOpts); rv != revWant {
+					t.Fatalf("schema invariance rev (%q, %q) = (%v, %q), want %v (bare %q, %q)",
+						ql, qr, rv, rr, revWant, tc.live, tc.rec)
+				}
+			}
 		})
 	}
 

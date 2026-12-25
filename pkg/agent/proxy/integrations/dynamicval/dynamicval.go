@@ -163,6 +163,14 @@ type Options struct {
 	// time-field epoch handling, and user-facing refusal diagnostics.
 	FieldName string
 
+	// SQLName, when true, tells MatchTableNameVerdict that the two values are
+	// SQL table or schema identifiers rather than Redis/cache keys: equal
+	// leading SQL schema qualifiers ("s.A" vs "s.B") are stripped first and
+	// uniform-case letter-only pieces (with optional trailing digits) stay
+	// VerdictDifferent. Leave false for Redis keys so colon-less keys such as
+	// "room.K7P2QX" or "otp_xkqd42" keep B1 short-code matching.
+	SQLName bool
+
 	// IsKnownValue, when non-nil, reports whether v came "from outside" (the
 	// open test's own inbound request or any recorded answer). Checked in ONE
 	// place for EVERY kind on both recVal and liveVal (and inner wrapped IDs).
@@ -4083,8 +4091,8 @@ func isNamedRandomOpaqueToken(s string) bool {
 	}
 	// Reject PascalCase/camelCase English words (with or without trailing digits)
 	// and delimited word phrases while never rejecting genuine random NanoIDs
-	// or Base64URL tokens.
-	if isNonRandomWordOrBusinessValue(s) {
+	// or Base64URL tokens (Point 27 / T1).
+	if isNonRandomWordOrBusinessValue(s) || isStructuredAlphaOrEdgeDigits(s) {
 		return false
 	}
 	return shannonEntropy(s) >= 2.5
@@ -4103,7 +4111,7 @@ func isShortConnectorOrTechWord(low string) bool {
 	case "id", "is", "to", "by", "no", "ok", "in", "on", "of", "at", "or", "as",
 		"up", "go", "do", "my", "me", "us", "we", "it", "he", "be", "db", "ip",
 		"os", "vm", "io", "ui", "ux", "qa", "ci", "cd", "pr", "mr", "pk", "fk",
-		"tx", "tz", "v1", "v2", "v3", "v4", "v5", "s3",
+		"tx", "tz", "pg", "ql", "v1", "v2", "v3", "v4", "v5", "s3",
 		"jwt", "http", "https", "html", "rpc", "grpc", "sql", "ssl", "tls", "mtls", "dns",
 		"xml", "json", "csv", "css", "pdf", "ssh", "sso", "mfa", "otp", "url", "uri", "cdn",
 		"sdk", "cli", "api", "aws", "gcp", "kms", "sts", "iam", "arn", "sqs",
