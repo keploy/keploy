@@ -324,6 +324,40 @@ type dynamicPoolBucketIndex struct {
 	// owned by the open test for the live window channel noOwnedWinSig.
 	noOwned       map[string]bool
 	noOwnedWinSig <-chan struct{}
+	// dynMask lazily files large byMethodPath[pk] buckets by dynamic-masked
+	// static request fingerprint so unclear fast-break never misses a 0-unclear
+	// recording later in the bucket.
+	dynMask map[string]*dynamicMaskedBucket
+}
+
+func (ix *dynamicPoolBucketIndex) dynMaskBucketFor(pk string, cands []*models.Mock, n strictNoise) *dynamicMaskedBucket {
+	if ix == nil || pk == "" || len(cands) <= 16 {
+		return nil
+	}
+	nk, ok := dynamicMaskedNoiseKey(n)
+	if !ok {
+		return nil
+	}
+	cacheKey := pk + "\x00" + nk
+	ix.mu.Lock()
+	if b := ix.dynMask[cacheKey]; b != nil {
+		ix.mu.Unlock()
+		return b
+	}
+	ix.mu.Unlock()
+
+	built := buildDynamicMaskedBucket(cands, nil, n)
+	ix.mu.Lock()
+	if ix.dynMask == nil {
+		ix.dynMask = make(map[string]*dynamicMaskedBucket, 4)
+	}
+	if existing := ix.dynMask[cacheKey]; existing != nil {
+		ix.mu.Unlock()
+		return existing
+	}
+	ix.dynMask[cacheKey] = built
+	ix.mu.Unlock()
+	return built
 }
 
 type indexedPrintEntry struct {
@@ -961,10 +995,10 @@ func singleFitNoDynamicHeaderRankWorkForMock(live map[string][]string, m *models
 	if singleFitNoDynamicHeaderRankWork(live, rec, n) {
 		return true
 	}
-	if len(m.Noise) == 0 {
-		return false
+	var nc *util.NoiseChecker
+	if len(m.Noise) > 0 {
+		nc = util.NewNoiseChecker(m.Noise)
 	}
-	nc := util.NewNoiseChecker(m.Noise)
 	for hk, rv := range rec {
 		lk := strings.ToLower(hk)
 		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
@@ -982,7 +1016,7 @@ func singleFitNoDynamicHeaderRankWorkForMock(live map[string][]string, m *models
 		if len(lvs) == 1 && lvs[0] == rv {
 			continue
 		}
-		if models.IsRequestLoginHeader(lk) && len(lvs) == 1 && (authid.IsMasked(rv) || nc.IsNoisy(rv) || nc.IsNoisyWithin(rv)) {
+		if models.IsRequestLoginHeader(lk) && len(lvs) == 1 && (authid.IsMasked(rv) || (nc != nil && (nc.IsNoisy(rv) || nc.IsNoisyWithin(rv)))) {
 			continue
 		}
 		return false
@@ -1715,6 +1749,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		getCursorFn        func(uint64, string) int
 		advCursorFn        func(uint64, string, int)
 		bucketNoKnownLogin func() bool
+		getDynMaskBucket   func() *dynamicMaskedBucket
 	)
 	if look.shared {
 		if look.ownedIx == nil || len(look.ownedIx.byURL[sieve.method]) > 0 {
@@ -1729,6 +1764,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		getCursorFn = func(_ uint64, k string) int { return look.ownedIx.getFastCursor(k) }
 		advCursorFn = func(_ uint64, k string, next int) { look.ownedIx.advanceFastCursor(k, next) }
 		bucketNoKnownLogin = func() bool { return look.ownedIx.bucketHasNoKnownLogins(key, look.ownedAll, n) }
+		getDynMaskBucket = func() *dynamicMaskedBucket {
+			return look.ownedIx.dynMaskBucketFor(key, look.ownedAll, pos, n)
+		}
 	} else {
 		pos = look.ix.byPath[key]
 		if len(pos) <= 16 || len(look.ix.wild[sieve.method]) > 0 {
@@ -1738,6 +1776,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		getCursorFn = look.ix.getFastCursor
 		advCursorFn = look.ix.advanceFastCursor
 		bucketNoKnownLogin = func() bool { return look.ix.bucketHasNoKnownLogins(key, n) }
+		getDynMaskBucket = func() *dynamicMaskedBucket {
+			return look.ix.dynMaskBucketFor(key, pos, n)
+		}
 	}
 	// Door (b1): live repeat check in O(1).
 	bindingStore, testStamp, _ := dynamicValBindingsFor(db)
@@ -1747,18 +1788,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	}
 	// Door (b2): check ConsumedInCallView so an exact repeat (read or write)
 	// never steals an unused look-alike or binary recording.
-	if consumed, oneView := integrations.ConsumedInCallView(db); oneView && len(consumed) > 0 {
-		for _, cm := range consumed {
-			if cm == nil || cm.Spec.HTTPReq == nil || hasVariables(cm) {
-				continue
-			}
-			if string(cm.Spec.HTTPReq.Method) != input.method || !sieve.mayBe(cm) {
-				continue
-			}
-			if strictFitsMock(ctx, input, live, cm, n) {
-				return nil, false, nil
-			}
-		}
+	if h.hasConsumedExactMatch(ctx, input, live, db, sieve, n, nil) {
+		return nil, false, nil
 	}
 	bindings := bindingStore.snapshot(testStamp)
 	if bindings.hasAnyBoundLiveToken(input) {
@@ -1901,6 +1932,218 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	livePath := input.url.Path
 	liveRawQuery := input.url.RawQuery
 	liveQuery := input.url.Query()
+	isRead := input.method == http.MethodGet || input.method == http.MethodHead
+
+	// claimFastCandidate completes the exact-elsewhere check, claims m,
+	// records dynamic bindings/echoes, and emits the once-per-set notice.
+	claimFastCandidate := func(idx int, m *models.Mock, isOwn bool, cand dynamicMatchCandidate) (*models.Mock, bool, error) {
+		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
+			return nil, false, nil
+		}
+		if isRead {
+			if (!isOwn || !cand.allTimeDiffs) && h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {
+				return nil, false, nil
+			}
+		} else if cand.anyUnclear && !cand.allUnclearMeasured && (!isOwn || !cand.allTimeDiffs) {
+			if h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {
+				return nil, false, nil
+			}
+		}
+		claimCtx := ctx
+		if !provenswitch.On() && !integrations.ExactServing(db) && isRead {
+			claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+		}
+		claimedMock, claimed, claimErr := h.claim(claimCtx, m, db, nil, nil)
+		if claimErr != nil {
+			return nil, false, claimErr
+		}
+		if !claimed {
+			return nil, true, nil
+		}
+		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
+			cs.AdvanceMockCursor(servedKeyFor(m, isOwn), 0, 2)
+		}
+		if idx == start && (cursorStamp != 0 || useOwned) {
+			advCursorFn(cursorStamp, key, idx+1)
+		}
+		if bindingStore != nil && len(cand.pairs) > 0 {
+			bindingStore.record(testStamp, cand.pairs)
+		}
+		echoed := 0
+		if len(cand.pairs) > 0 {
+			claimedMock, echoed = applyDynamicEchoes(h.Logger, claimedMock, cand.pairs)
+		}
+		if claimedMock != nil {
+			bindingStore.recordLookalikeAnswer(testStamp, m.Name, liveKey, hasLiveKey, m, claimedMock, cand.pairs)
+		}
+		if h.Logger != nil && pairsTracker != nil && claimedMock != nil {
+			route := noticeRouteKey(input, claimedMock)
+			if cand.anyUnclear {
+				if pairsTracker.EmitNoticeOnce("dynamicval_unclear:" + route) {
+					h.Logger.Info("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)",
+						zap.String("route", route),
+						zap.String("mock", claimedMock.Name),
+						zap.String("field", cand.unclearField),
+						zap.String("reason", cand.unclearReason),
+						zap.Strings("fields", cand.fields))
+				}
+			} else if pairsTracker.EmitNoticeOnce("dynamicval_app_minted:" + route) {
+				h.Logger.Info("HTTP replay notice: served recording matching app-minted dynamic request values (reported once per set; values omitted)",
+					zap.String("route", route),
+					zap.String("mock", claimedMock.Name),
+					zap.Strings("fields", cand.fields),
+					zap.Int("echoedValues", echoed))
+			}
+		}
+		return claimedMock, false, nil
+	}
+
+	// evalZeroUnclearAt checks whether entries[pos[pIdx]] is a free, clean
+	// 0-unclear app-minted match. bailOut=true means the caller must fall
+	// through to the full strictDynamicValServe path.
+	evalZeroUnclearAt := func(pIdx int) (m *models.Mock, isOwn bool, cand dynamicMatchCandidate, matched bool, spentEntry bool, bailOut bool) {
+		m = entries[pos[pIdx]]
+		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
+			return nil, false, dynamicMatchCandidate{}, false, true, false
+		}
+		if mockSpent(m.Name) || spent(m) || (integrations.S12Background(db) && integrations.InBackground(db, m.Name)) {
+			return nil, false, dynamicMatchCandidate{}, false, true, false
+		}
+		if mockMadeWithPIIMasking(m) || len(m.Spec.ReqBodyNoise) > 0 {
+			return nil, false, dynamicMatchCandidate{}, false, false, true
+		}
+		isOwn = useOwned || own == nil || own(m)
+		if !isOwn {
+			return nil, false, dynamicMatchCandidate{}, false, false, true
+		}
+		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+			if hasSeqView {
+				return nil, false, dynamicMatchCandidate{}, false, false, true
+			}
+			if hasCursor && cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) > 0 {
+				return nil, false, dynamicMatchCandidate{}, false, true, false
+			}
+		}
+		if !sameDestination(live, recordedDestination(m)) {
+			return nil, false, dynamicMatchCandidate{}, false, false, true
+		}
+		cls, maskedUnk, _, _ := classifyLoginDetail(input, m, n)
+		if cls != loginSameKnown {
+			if cls != loginUnknown || !maskedUnk {
+				return nil, false, dynamicMatchCandidate{}, false, false, true
+			}
+			if !bucketNoKnownLogin() {
+				return nil, false, dynamicMatchCandidate{}, false, false, true
+			}
+		}
+		if !singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
+			return nil, false, dynamicMatchCandidate{}, false, false, true
+		}
+		diffs := strictDiff(ctx, input, live, m, n)
+		if len(diffs) == 0 {
+			return nil, false, dynamicMatchCandidate{}, false, false, false
+		}
+		onlyClockDiffs := true
+		for _, f := range diffs {
+			if !f.clock {
+				onlyClockDiffs = false
+				break
+			}
+		}
+		if onlyClockDiffs {
+			return nil, false, dynamicMatchCandidate{}, false, false, true
+		}
+		opts := baseOpts
+		opts.RecordedAt = recordedTimestampOf(m)
+		strictDynamicJudged.Add(1)
+		c, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
+		if !ok || c.anyUnclear {
+			return nil, false, dynamicMatchCandidate{}, false, false, false
+		}
+		return m, isOwn, c, true, false, false
+	}
+
+	// Tier-1 O(1) lookup: before accepting any unclear candidate (or scanning
+	// linearly after a non-match), check the lazy dynamic-masked bucket index
+	// for any free 0-unclear app-minted match later in the bucket.
+	triedDynMask := false
+	dynMaskProvenEmpty := false
+	tryDynMaskTier1 := func(skipIdx int) (*models.Mock, bool, bool, error) {
+		triedDynMask = true
+		dmb := getDynMaskBucket()
+		liveFP, fpOK := dynamicMaskedLiveFingerprint(input, n)
+		if !fpOK || dmb == nil {
+			return nil, false, false, nil
+		}
+		if len(dmb.fallback) > 32 {
+			return nil, false, true, nil
+		}
+		bPos := dmb.byFP[liveFP]
+		fpStart := dmb.getCursor(cursorStamp, liveFP)
+		if fpStart > len(bPos) {
+			fpStart = len(bPos)
+		}
+		if fpStart > 0 && hasCursor && len(bPos) > 0 {
+			if m0 := entries[pos[bPos[0]]]; m0 != nil && m0.TestModeInfo.Consume == models.ConsumeCursorSaturate &&
+				cs.MockCursorIndex(servedKeyFor(m0, useOwned || own == nil || own(m0)), 2) == 0 {
+				fpStart = 0
+			}
+		}
+		for bi := fpStart; bi < len(bPos); bi++ {
+			if (bi-fpStart)&63 == 0 && ctx.Err() != nil {
+				return nil, false, false, ctx.Err()
+			}
+			pIdx := bPos[bi]
+			if pIdx == skipIdx {
+				continue
+			}
+			cm, cOwn, cCand, matched, isSpent, bailOut := evalZeroUnclearAt(pIdx)
+			if isSpent {
+				if bi == fpStart {
+					fpStart = bi + 1
+					dmb.advanceCursor(cursorStamp, liveFP, fpStart)
+				}
+				continue
+			}
+			if bailOut {
+				return nil, false, true, nil
+			}
+			if matched {
+				servedM, ret, cErr := claimFastCandidate(pIdx, cm, cOwn, cCand)
+				if cErr != nil || ret {
+					return nil, ret, false, cErr
+				}
+				if servedM == nil {
+					return nil, false, true, nil
+				}
+				if bi == fpStart {
+					dmb.advanceCursor(cursorStamp, liveFP, bi+1)
+				}
+				return servedM, false, false, nil
+			}
+		}
+		for _, pIdx := range dmb.fallback {
+			if pIdx == skipIdx {
+				continue
+			}
+			cm, cOwn, cCand, matched, _, bailOut := evalZeroUnclearAt(pIdx)
+			if bailOut {
+				return nil, false, true, nil
+			}
+			if matched {
+				servedM, ret, cErr := claimFastCandidate(pIdx, cm, cOwn, cCand)
+				if cErr != nil || ret {
+					return nil, ret, false, cErr
+				}
+				if servedM == nil {
+					return nil, false, true, nil
+				}
+				return servedM, false, false, nil
+			}
+		}
+		dynMaskProvenEmpty = true
+		return nil, false, false, nil
+	}
 
 	for idx := start; idx < len(pos); idx++ {
 		if (idx-start)&63 == 0 && ctx.Err() != nil {
@@ -1974,71 +2217,53 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		strictDynamicJudged.Add(1)
 		cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
 		if !ok {
+			if !triedDynMask {
+				servedM, ret, bailOut, tErr := tryDynMaskTier1(idx)
+				if tErr != nil || ret {
+					return nil, ret, tErr
+				}
+				if servedM != nil {
+					return servedM, false, nil
+				}
+				if bailOut {
+					return nil, false, nil
+				}
+			}
 			continue
 		}
-		if cand.anyUnclear && (cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer" || (cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(db, m.Name))) {
-			return nil, false, nil
-		}
-		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
-			return nil, false, nil
-		}
-		isRead := input.method == http.MethodGet || input.method == http.MethodHead
-		if isRead {
-			if (!isOwn || !cand.allTimeDiffs) && h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {
+		if cand.anyUnclear {
+			if cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer" || (cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(db, m.Name)) {
 				return nil, false, nil
 			}
-		} else if cand.anyUnclear && !cand.allUnclearMeasured && (!isOwn || !cand.allTimeDiffs) {
-			if h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {
-				return nil, false, nil
-			}
-		}
-		claimCtx := ctx
-		if !provenswitch.On() && !integrations.ExactServing(db) && (input.method == http.MethodGet || input.method == http.MethodHead) {
-			claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
-		}
-		claimedMock, claimed, claimErr := h.claim(claimCtx, m, db, nil, nil)
-		if claimErr != nil {
-			return nil, false, claimErr
-		}
-		if !claimed {
-			return nil, true, nil
-		}
-		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
-			cs.AdvanceMockCursor(servedKeyFor(m, isOwn), 0, 2)
-		}
-		if idx == start && (cursorStamp != 0 || useOwned) {
-			advCursorFn(cursorStamp, key, idx+1)
-		}
-		if bindingStore != nil && len(cand.pairs) > 0 {
-			bindingStore.record(testStamp, cand.pairs)
-		}
-		echoed := 0
-		if len(cand.pairs) > 0 {
-			claimedMock, echoed = applyDynamicEchoes(h.Logger, claimedMock, cand.pairs)
-		}
-		if claimedMock != nil {
-			bindingStore.recordLookalikeAnswer(testStamp, m.Name, liveKey, hasLiveKey, m, claimedMock, cand.pairs)
-		}
-		if h.Logger != nil && pairsTracker != nil && claimedMock != nil {
-			route := noticeRouteKey(input, claimedMock)
-			if cand.anyUnclear {
-				if pairsTracker.EmitNoticeOnce("dynamicval_unclear:" + route) {
-					h.Logger.Info("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)",
-						zap.String("route", route),
-						zap.String("mock", claimedMock.Name),
-						zap.String("field", cand.unclearField),
-						zap.String("reason", cand.unclearReason),
-						zap.Strings("fields", cand.fields))
+			zeroStaticDiff := false
+			if lfp, lOK := dynamicMaskedLiveFingerprint(input, n); lOK {
+				if rfp, rOK := dynamicMaskedRecordedFingerprint(m, n); rOK && lfp == rfp {
+					zeroStaticDiff = true
 				}
-			} else if pairsTracker.EmitNoticeOnce("dynamicval_app_minted:" + route) {
-				h.Logger.Info("HTTP replay notice: served recording matching app-minted dynamic request values (reported once per set; values omitted)",
-					zap.String("route", route),
-					zap.String("mock", claimedMock.Name),
-					zap.Strings("fields", cand.fields),
-					zap.Int("echoedValues", echoed))
+			}
+			if !zeroStaticDiff {
+				if !triedDynMask {
+					servedM, ret, bailOut, tErr := tryDynMaskTier1(idx)
+					if tErr != nil || ret {
+						return nil, ret, tErr
+					}
+					if servedM != nil {
+						return servedM, false, nil
+					}
+					if bailOut {
+						return nil, false, nil
+					}
+				}
+				// Tier 2 soundness: only fast-accept an unclear candidate after
+				// Tier 1 proved in O(1) that no 0-unclear recording exists in the
+				// bucket, and only for single-field unclear diffs; multi-field
+				// unclear falls through to full ranking/fewer-diffs tiebreak.
+				if !dynMaskProvenEmpty || cand.unclearCount > 1 {
+					return nil, false, nil
+				}
 			}
 		}
-		return claimedMock, false, nil
+		return claimFastCandidate(idx, m, isOwn, cand)
 	}
 	return nil, false, nil
 }
@@ -2489,7 +2714,8 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 	if n.noiseStrict || (n.noiseEngine != nil && n.noiseEngine.DetectionEnabled()) || integrations.ExactServing(mockDb) || integrations.S12Background(mockDb) {
 		return nil, false, nil
 	}
-	if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView && len(consumed) > 0 {
+	live := liveDestination(ctx, input)
+	if h.hasConsumedExactMatch(ctx, input, live, mockDb, newStrictSieve(input, n), n, nil) {
 		return nil, false, nil
 	}
 	k, ok := shrinkingStrictKeyFor(base, n)
@@ -2500,7 +2726,6 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 	if entry == nil || entry.dynIx == nil || entry.dynIx.hasPIIMasked || len(entry.dynIx.wildBucket(input.method)) > 0 {
 		return nil, false, nil
 	}
-	live := liveDestination(ctx, input)
 	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 	liveKey, hasLiveKey := liveCallRepeatKey(input, live)
 	if _, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {

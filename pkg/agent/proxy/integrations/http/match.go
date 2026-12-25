@@ -1236,7 +1236,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	// h.MockNoise() (not the httpNoiseAdapter{} literal) so the declaration and
 	// the use stay one source of truth; it never returns nil for HTTP, so New
 	// cannot be handed a nil adapter here.
-	noiseEngine := mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+	var noiseEngine *mocknoise.Engine
 
 	// Under the proven switch no path segment or query value is relaxed for
 	// its shape (design v14 row S1): what may differ between record and
@@ -1258,6 +1258,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		strict = h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 		strict.noiseStrict = schemaNoiseStrict
 		if schemaNoiseDetection && !schemaNoiseStrict {
+			if noiseEngine == nil {
+				noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+			}
 			strict.noiseEngine = noiseEngine
 			strict.userBodyNoiseRaw = userBodyNoise
 		}
@@ -1461,6 +1464,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			bgStrict := h.newStrictNoiseFor(bctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 			bgStrict.noiseStrict = schemaNoiseStrict
 			if schemaNoiseDetection && !schemaNoiseStrict {
+				if noiseEngine == nil {
+					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+				}
 				bgStrict.noiseEngine = noiseEngine
 				bgStrict.userBodyNoiseRaw = userBodyNoise
 			}
@@ -1509,6 +1515,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 				kctx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
 				rd.absentFallbackOnly = fallbackOnly
+				if noiseEngine == nil {
+					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+				}
 				matched, served, diag, retry, err := h.laxPasses(kctx, how, input, mockDb, rd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 				if err != nil {
 					return false, nil, nil, err
@@ -1617,6 +1626,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 							return sameP2, nil
 						},
 					}
+					if noiseEngine == nil {
+						noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+					}
 					shMatched, shServed, _, shRetry, shErr := h.laxPasses(matchCtx, how, input, mockDb, sameRd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 					if errors.Is(shErr, errClaimPreempted) {
 						return false, nil, nil, nil
@@ -1650,6 +1662,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					d.candidates, d.pool = len(live), live
 					return d, nil
 				},
+			}
+			if noiseEngine == nil {
+				noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 			}
 			otMatched, otServed, otDiag, otRetry, otErr := h.laxPasses(matchCtx, how, input, mockDb, otRd, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 			if errors.Is(otErr, errClaimPreempted) {
@@ -1943,6 +1958,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					compared:           comparedPool,
 					absentFallbackOnly: true,
 				}
+				if noiseEngine == nil {
+					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+				}
 				fbMatched, fbServed, fbDiag, fbRetry, fbErr := h.laxPasses(matchCtx, how, input, mockDb, fbWhole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
 				if errors.Is(fbErr, errClaimPreempted) {
 					return false, nil, nil, nil
@@ -2015,6 +2033,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 						compared:           sameHost,
 						absentFallbackOnly: false,
 					}
+					if noiseEngine == nil {
+						noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
+					}
 					shMatched, shServed, _, shRetry, shErr := h.laxPasses(matchCtx, how, input, mockDb, sameWhole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 					if errors.Is(shErr, errClaimPreempted) {
 						return false, nil, nil, nil
@@ -2040,6 +2061,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			pass1:              unfilteredMocks,
 			compared:           comparedPool,
 			absentFallbackOnly: fallbackOnly,
+		}
+		if noiseEngine == nil {
+			noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 		}
 		matched, served, diag, retry, err := h.laxPasses(matchCtx, how, input, mockDb, whole, own, &endTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseStrict, statefulMocks, mockCorrelation)
 		if errors.Is(err, errClaimPreempted) {

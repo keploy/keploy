@@ -55,6 +55,7 @@ type dynamicMatchCandidate struct {
 	boundHits          int
 	anyLiveBound       bool
 	anyUnclear         bool
+	unclearCount       int
 	allUnclearMeasured bool
 	unclearInURL       bool
 	allTimeDiffs       bool
@@ -958,6 +959,108 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 		}
 		var seen map[*models.Mock]struct{}
 		skippedAny := false
+		triedDynMask := false
+		dynMaskProvenEmpty := false
+		tryDynMaskTier1 := func(skipIdx int, skipServed bool) (bool, error) {
+			triedDynMask = true
+			var dmb *dynamicMaskedBucket
+			if dynIx != nil && cursorKey != "" {
+				dmb = dynIx.dynMaskBucketFor(strings.TrimPrefix(cursorKey, "dyn:"), cands, n)
+			} else if metaIx != nil && metaPK != "" {
+				dmb = metaIx.dynMaskBucketFor(metaPK, cands, n)
+			}
+			liveFP, fpOK := dynamicMaskedLiveFingerprint(input, n)
+			if dmb == nil || !fpOK || len(dmb.fallback) > 0 {
+				return false, nil
+			}
+			if bPos := dmb.byFP[liveFP]; len(bPos) > 0 {
+				fpStart := dmb.getCursor(cursorStamp, liveFP)
+				if fpStart > len(bPos) {
+					fpStart = len(bPos)
+				}
+				if fpStart > 0 && hasCursor && len(bPos) > 0 {
+					if m0 := cands[bPos[0]]; m0 != nil && m0.TestModeInfo.Consume == models.ConsumeCursorSaturate &&
+						cs.MockCursorIndex(servedKeyFor(m0, own == nil || own(m0)), 2) == 0 {
+						fpStart = 0
+					}
+				}
+				for bi := fpStart; bi < len(bPos); bi++ {
+					pIdx := bPos[bi]
+					if pIdx == skipIdx || pIdx < 0 || pIdx >= len(cands) {
+						continue
+					}
+					cm := cands[pIdx]
+					if cm == nil || cm.Spec.HTTPReq == nil || hasVariables(cm) {
+						continue
+					}
+					if integrations.S12Background(mockDb) && integrations.InBackground(mockDb, cm.Name) {
+						continue
+					}
+					cOwn := own == nil || own(cm)
+					if appMadeOwnOnly && !cOwn {
+						continue
+					}
+					cUnserved := !statefulMocks || cm.TestModeInfo.Consume != models.ConsumeCursorSaturate
+					if !cUnserved {
+						if hasCursor {
+							cUnserved = cs.MockCursorIndex(servedKeyFor(cm, cOwn), 2) == 0
+						} else {
+							cUnserved = !integrations.ExactServing(mockDb) && cm.TestModeInfo.Lifetime == models.LifetimePerTest
+						}
+					}
+					if skipServed && !cUnserved {
+						if bi == fpStart {
+							fpStart = bi + 1
+							dmb.advanceCursor(cursorStamp, liveFP, fpStart)
+						}
+						continue
+					}
+					cDiffs, cCached := cachedDiffs[cm]
+					if !cCached {
+						cDiffs = strictDiff(ctx, input, live, cm, n)
+						if cachedDiffs != nil {
+							cachedDiffs[cm] = cDiffs
+						}
+					}
+					if len(cDiffs) == 0 {
+						continue
+					}
+					cOnlyClock := true
+					for _, f := range cDiffs {
+						if !f.clock {
+							cOnlyClock = false
+							break
+						}
+					}
+					if cOnlyClock {
+						if outcome != nil {
+							outcome.clockRefused = true
+						}
+						return false, errClockRuleOnlyDiff
+					}
+					if outcome != nil {
+						if outcome.judged == nil {
+							outcome.judged = make(map[*models.Mock]struct{})
+						}
+						outcome.judged[cm] = struct{}{}
+					}
+					cOpts := baseOpts
+					cOpts.RecordedAt = recordedTimestampOf(cm)
+					strictDynamicJudged.Add(1)
+					cCand, cOK := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, cm, n, cDiffs, cOpts, bindings)
+					if cOK && !cCand.anyUnclear {
+						appCands = append(appCands, cCand)
+						if bi == fpStart {
+							dmb.advanceCursor(cursorStamp, liveFP, bi+1)
+						}
+						brokeEarly = true
+						return true, nil
+					}
+				}
+			}
+			dynMaskProvenEmpty = true
+			return false, nil
+		}
 		scanRange := func(slice []*models.Mock, offset int, skipServed bool) error {
 			for i, m := range slice {
 				if i&63 == 0 && ctx.Err() != nil {
@@ -1051,6 +1154,15 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 				strictDynamicJudged.Add(1)
 				cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
 				if !ok {
+					if !triedDynMask && allowFastBreak && len(cands) > 16 && !hasEnvRewrites && !liveHasBound {
+						hit, dErr := tryDynMaskTier1(offset+i, skipServed)
+						if dErr != nil {
+							return dErr
+						}
+						if hit {
+							break
+						}
+					}
 					continue
 				}
 				if cand.anyUnclear {
@@ -1068,6 +1180,33 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 					unclearCands = append(unclearCands, cand)
 					if !allowFastBreak || len(pool) <= 16 || cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer" {
 						continue
+					}
+					// If every static field already matches (liveFP == recFP,
+					// e.g. only UUID/timestamp differed under IndexIncomplete),
+					// this leading candidate has zero static diffs and cannot
+					// be beaten by any later entry.
+					zeroStaticDiff := false
+					if lfp, lOK := dynamicMaskedLiveFingerprint(input, n); lOK {
+						if rfp, rOK := dynamicMaskedRecordedFingerprint(m, n); rOK && lfp == rfp {
+							zeroStaticDiff = true
+						}
+					}
+					if !zeroStaticDiff {
+						if cand.unclearCount > 1 {
+							continue
+						}
+						if !triedDynMask {
+							hit, dErr := tryDynMaskTier1(offset+i, skipServed)
+							if dErr != nil {
+								return dErr
+							}
+							if hit {
+								break
+							}
+						}
+						if !dynMaskProvenEmpty {
+							continue
+						}
 					}
 				} else {
 					appCands = append(appCands, cand)
@@ -1250,8 +1389,29 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 	} else if len(unclearCands) > 0 {
 		// Look-alike rule: several unused recordings that differ only at
 		// app-made or unclear places are served in recorded order with one
-		// notice per set (never refused as ambiguous).
+		// notice per set (never refused as ambiguous). When multiple unclear
+		// candidates survive, prefer fewer unclear diffs (then fewer total
+		// diffs) before falling back to recorded order.
 		chosen = chooseOwn(unclearCands)
+		if len(chosen) > 1 {
+			minUnclear := chosen[0].unclearCount
+			minFields := len(chosen[0].fields)
+			for _, c := range chosen[1:] {
+				if c.unclearCount < minUnclear || (c.unclearCount == minUnclear && len(c.fields) < minFields) {
+					minUnclear = c.unclearCount
+					minFields = len(c.fields)
+				}
+			}
+			var best []dynamicMatchCandidate
+			for _, c := range chosen {
+				if c.unclearCount == minUnclear && len(c.fields) == minFields {
+					best = append(best, c)
+				}
+			}
+			if len(best) > 0 {
+				chosen = best
+			}
+		}
 		isUnclear = true
 	} else {
 		return nil, nil, false, nil
@@ -1992,6 +2152,7 @@ type dynamicEvalState struct {
 	boundHits          int
 	anyLiveBound       bool
 	anyUnclear         bool
+	unclearCount       int
 	unclearNonMeasured bool
 	unclearInURL       bool
 	hasTimeDiff        bool
@@ -2065,6 +2226,7 @@ func (s *dynamicEvalState) noteUnclear(field, reason string) {
 
 func (s *dynamicEvalState) noteUnclearKind(field, reason string, kind dynamicval.Kind) {
 	s.anyUnclear = true
+	s.unclearCount++
 	if kind != dynamicval.KindMeasured {
 		s.unclearNonMeasured = true
 	}
@@ -2435,6 +2597,7 @@ func evalCandidateDynamicDiffsWithResult(
 		boundHits:          st.boundHits,
 		anyLiveBound:       st.anyLiveBound,
 		anyUnclear:         st.anyUnclear,
+		unclearCount:       st.unclearCount,
 		allUnclearMeasured: st.anyUnclear && !st.unclearNonMeasured,
 		unclearInURL:       st.unclearInURL,
 		allTimeDiffs:       st.hasTimeDiff && !st.hasNonTimeDiff,

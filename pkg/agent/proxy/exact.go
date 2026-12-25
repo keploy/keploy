@@ -4214,7 +4214,38 @@ func consumedTestMocksIn(v *exactView) []*models.Mock {
 	return out
 }
 
-var _ integrations.ExactConsumedReader = (*MockManager)(nil)
+// consumedTestMocksSinceIn returns v's view generation, total answered count,
+// and only the newly answered mocks starting at from (clamping out-of-range
+// from to 0 so callers detect resets cleanly).
+func consumedTestMocksSinceIn(v *exactView, from int) (uint64, int, []*models.Mock, bool) {
+	if v == nil || v.test == "" {
+		return 0, 0, nil, true
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	total := len(v.order)
+	if from < 0 || from > total {
+		from = 0
+	}
+	if from == total {
+		return v.gen, total, nil, true
+	}
+	out := make([]*models.Mock, 0, total-from)
+	for _, i := range v.order[from:] {
+		out = append(out, v.owned[i])
+	}
+	return v.gen, total, out, true
+}
+
+// ConsumedTestMocksSince implements integrations.ExactConsumedSinceReader.
+func (m *MockManager) ConsumedTestMocksSince(from int) (uint64, int, []*models.Mock, bool) {
+	return consumedTestMocksSinceIn(m.exactView(), from)
+}
+
+var (
+	_ integrations.ExactConsumedReader      = (*MockManager)(nil)
+	_ integrations.ExactConsumedSinceReader = (*MockManager)(nil)
+)
 
 // SkippedReadsAnswered implements integrations.ExactSkippedReadsReader: the
 // skipped tests' reads that answered a call in the open test's window, in
