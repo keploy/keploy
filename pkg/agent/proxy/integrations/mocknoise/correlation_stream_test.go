@@ -1,12 +1,15 @@
 package mocknoise
 
 import (
+	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 
+	"go.keploy.io/server/v3/pkg/matcher"
 	"go.uber.org/zap"
 )
 
@@ -154,6 +157,24 @@ func TestStreamingCorrelationsDifferential(t *testing.T) {
 		{"colliding_dotted_reverse_empty_obj_preserves_earlier",
 			`{"a.b":"` + u1 + `","a":{"b":{}}}`,
 			`{"a.b":"` + u1 + `"}`},
+		{"numbers_neg_zero_1_0_1e3",
+			`{"id":"` + u1 + `","z":-0,"f":1.0,"e":1e3}`,
+			`{"id":"` + u1 + `","z":-0,"f":1.0,"e":1e3}`},
+		{"utf8_bom_refused_req",
+			"\xef\xbb\xbf{\"id\":\"" + u1 + "\"}",
+			`{"id":"` + u1 + `"}`},
+		{"utf8_bom_refused_resp",
+			`{"id":"` + u1 + `"}`,
+			"\xef\xbb\xbf{\"id\":\"" + u1 + "\"}"},
+		{"depth_10000_accepted",
+			strings.Repeat("[", 10000) + `"` + u1 + `"` + strings.Repeat("]", 10000),
+			strings.Repeat("[", 10000) + `"` + u1 + `"` + strings.Repeat("]", 10000)},
+		{"depth_10001_refused_req",
+			strings.Repeat("[", 10001) + `"` + u1 + `"` + strings.Repeat("]", 10001),
+			`"` + u1 + `"`},
+		{"depth_10001_refused_resp",
+			`"` + u1 + `"`,
+			strings.Repeat("[", 10001) + `"` + u1 + `"` + strings.Repeat("]", 10001)},
 	}
 
 	for _, tc := range cases {
@@ -164,8 +185,161 @@ func TestStreamingCorrelationsDifferential(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("mismatch:\n got  %+v\n want %+v", got, want)
 			}
+			switch tc.name {
+			case "numbers_neg_zero_1_0_1e3", "depth_10000_accepted":
+				if len(got) != 1 {
+					t.Fatalf("expected 1 correlation for %s, got %+v", tc.name, got)
+				}
+			case "utf8_bom_refused_req", "utf8_bom_refused_resp", "depth_10001_refused_req", "depth_10001_refused_resp":
+				if len(got) != 0 {
+					t.Fatalf("expected 0 correlations (refused) for %s, got %+v", tc.name, got)
+				}
+			}
 		})
 	}
+}
+
+func domHasCollidingDottedPaths(j any) bool {
+	switch v := j.(type) {
+	case map[string]any:
+		seen := make(map[string]string, len(v))
+		for k, child := range v {
+			if domHasCollidingDottedPaths(child) {
+				return true
+			}
+			nm := matcher.Flatten(child)
+			for nk := range nm {
+				fk := k
+				if nk != "" {
+					fk = fk + "." + nk
+				}
+				if prevK, dup := seen[fk]; dup && prevK != k {
+					return true
+				}
+				seen[fk] = k
+			}
+		}
+	case []any:
+		for _, elem := range v {
+			if domHasCollidingDottedPaths(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func rawHasDupKeyWithDottedAncestor(raw string) bool {
+	b := strings.TrimSpace(raw)
+	if b == "" {
+		return false
+	}
+	dec := jsontext.NewDecoder(
+		strings.NewReader(b),
+		jsontext.AllowInvalidUTF8(true),
+		jsontext.AllowDuplicateNames(true),
+	)
+	var walk func(depth int, ancestorDotted bool) bool
+	walk = func(depth int, ancestorDotted bool) bool {
+		if depth > corrJSONMaxDepth {
+			return false
+		}
+		switch dec.PeekKind() {
+		case '{':
+			if _, err := dec.ReadToken(); err != nil {
+				return false
+			}
+			seen := make(map[string]struct{}, 4)
+			hasDup := false
+			dotted := ancestorDotted
+			for dec.PeekKind() != '}' {
+				tok, err := dec.ReadToken()
+				if err != nil || tok.Kind() != '"' {
+					return false
+				}
+				k := tok.String()
+				if k == "" || strings.IndexByte(k, '.') >= 0 {
+					dotted = true
+				}
+				if _, ok := seen[k]; ok {
+					hasDup = true
+				} else {
+					seen[k] = struct{}{}
+				}
+				if walk(depth+1, dotted) {
+					return true
+				}
+			}
+			if _, err := dec.ReadToken(); err != nil {
+				return false
+			}
+			return hasDup && dotted
+		case '[':
+			if _, err := dec.ReadToken(); err != nil {
+				return false
+			}
+			for dec.PeekKind() != ']' {
+				if walk(depth+1, ancestorDotted) {
+					return true
+				}
+			}
+			if _, err := dec.ReadToken(); err != nil {
+				return false
+			}
+			return false
+		default:
+			_, _ = dec.ReadToken()
+			return false
+		}
+	}
+	return walk(0, false)
+}
+
+func hasCollidingDottedInput(body string) bool {
+	b := strings.TrimSpace(body)
+	if b == "" {
+		return false
+	}
+	var j any
+	if err := json.Unmarshal([]byte(b), &j); err != nil {
+		return false
+	}
+	return domHasCollidingDottedPaths(j) || rawHasDupKeyWithDottedAncestor(b)
+}
+
+// FuzzCorrelationsFromMock compares streaming CorrelationsFromMock against the
+// legacy flattenJSONBody-based correlationsByFullParse reference, skipping
+// inputs with colliding dotted paths where legacy map iteration order was
+// nondeterministic.
+func FuzzCorrelationsFromMock(f *testing.F) {
+	const (
+		u1    = "550e8400-e29b-41d4-a716-446655440000"
+		u2    = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+		hexT  = "deadbeefcafe1234"
+		nonce = "aZ09kQ7xP2mN4rT8vB1c"
+	)
+	f.Add(`{"id":"`+u1+`","z":-0,"f":1.0,"e":1e3}`, `{"echo":"`+u1+`"}`)
+	f.Add(`{"k":"`+u1+`","k":"static"}`, `{"k":"`+u1+`"}`)
+	f.Add(`{"a":{"b":[{"c":"`+u1+`"},{"c":"`+u2+`"}]}}`, `{"out":["`+u2+`","`+u1+`"]}`)
+	f.Add(`{"t":"`+hexT+`","n":"`+nonce+`"}`, `{"o":"`+hexT+`","p":"`+nonce+`"}`)
+	f.Add("\xef\xbb\xbf{\"id\":\""+u1+"\"}", `{"id":"`+u1+`"}`)
+	f.Add(`{"id":"`+u1+`","big":1e500}`, `{"id":"`+u1+`"}`)
+	f.Add(`{"id":"`+u1+`"} trailing`, `{"id":"`+u1+`"}`)
+
+	f.Fuzz(func(t *testing.T, req, resp string) {
+		if len(req) > 64<<10 || len(resp) > 64<<10 {
+			return
+		}
+		if hasCollidingDottedInput(req) || hasCollidingDottedInput(resp) {
+			return
+		}
+		m := mockWithBodies(req, resp)
+		want := correlationsByFullParse(m)
+		got := CorrelationsFromMock(zap.NewNop(), m)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("CorrelationsFromMock mismatch:\n req  %q\n resp %q\n got  %+v\n want %+v", req, resp, got, want)
+		}
+	})
 }
 
 // TestStreamingCorrelationsCollidingDottedPaths verifies that colliding dotted

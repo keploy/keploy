@@ -98,19 +98,20 @@ func (h *HTTP) HandleChunkedRequests(ctx context.Context, finalReq *[]byte, clie
 }
 
 const (
-	// maxReplayPreallocBytes caps a single replay preallocation in
+	// maxReplayPreallocBytes caps a single replay buffer growth step in
 	// contentLengthRequest so an invalid or oversized Content-Length header
-	// cannot force an unbounded allocation upfront.
+	// cannot force an unbounded allocation at once.
 	maxReplayPreallocBytes = 128 << 20
 	// eagerReplayPreallocBytes is preallocated immediately on replay; larger
-	// Content-Length requests stay on bounded chunk reads until at least this
-	// many actual body bytes have arrived from clientConn before preallocating.
+	// Content-Length requests grow by doubling as bytes arrive (capped at the
+	// remaining Content-Length and maxReplayPreallocBytes) so a bogus header or
+	// stalled upload never holds 64-128 MiB before bytes arrive.
 	eagerReplayPreallocBytes = 1 << 20
 )
 
 // growExact ensures *buf has at least need bytes of spare capacity beyond its
-// current length, allocating the exact target capacity once to avoid append's
-// slice-doubling garbage on large replay request bodies.
+// current length, allocating the exact target capacity once so small requests
+// allocate once and large doubling steps cap cleanly at Content-Length.
 func growExact(buf *[]byte, need int) {
 	if need <= 0 || cap(*buf)-len(*buf) >= need {
 		return
@@ -127,15 +128,13 @@ func (h *HTTP) contentLengthRequest(ctx context.Context, finalReq *[]byte, clien
 	defer func() { _ = clientConn.SetReadDeadline(time.Time{}) }()
 
 	if destConn == nil {
-		// Replay path: preallocate *finalReq once (capped safely) and read
-		// directly into its spare capacity so large bodies avoid slice-doubling
-		// garbage and per-chunk scratch copies. Requests claiming more than
-		// eagerReplayPreallocBytes stay bounded until at least 1 MiB of actual
-		// body bytes have been read from clientConn.
-		preallocated := false
+		// Replay path: read directly into *finalReq's spare capacity to avoid
+		// per-chunk scratch copies. Requests up to eagerReplayPreallocBytes
+		// preallocate once upfront; larger requests grow by doubling as bytes
+		// arrive up to the remaining Content-Length so a bogus header or
+		// stalled upload cannot pin 64-128 MiB of unused memory.
 		if contentLength <= eagerReplayPreallocBytes {
 			growExact(finalReq, contentLength)
-			preallocated = true
 		}
 		readBytes := 0
 
@@ -158,21 +157,19 @@ func (h *HTTP) contentLengthRequest(ctx context.Context, finalReq *[]byte, clien
 				return ctx.Err()
 			}
 
-			// 3. Ensure capacity and read directly into *finalReq.
-			if !preallocated {
-				if readBytes >= eagerReplayPreallocBytes {
-					growExact(finalReq, min(contentLength, maxReplayPreallocBytes))
-					preallocated = true
-				} else if cap(*finalReq)-len(*finalReq) == 0 {
-					grow := min(max(readBytes, 32*1024), min(contentLength, eagerReplayPreallocBytes-readBytes))
-					growExact(finalReq, grow)
+			// 3. Ensure capacity (doubling after the first 1 MiB, capped at the
+			// remaining Content-Length and maxReplayPreallocBytes) and read
+			// directly into *finalReq.
+			if cap(*finalReq)-len(*finalReq) == 0 {
+				grow := min(max(readBytes, 32*1024), min(contentLength, maxReplayPreallocBytes))
+				if readBytes < eagerReplayPreallocBytes {
+					grow = min(grow, eagerReplayPreallocBytes-readBytes)
 				}
-			} else if cap(*finalReq)-len(*finalReq) == 0 {
-				growExact(finalReq, min(contentLength, maxReplayPreallocBytes))
+				growExact(finalReq, grow)
 			}
 			cur := len(*finalReq)
 			step := min(contentLength, cap(*finalReq)-cur)
-			if !preallocated {
+			if readBytes < eagerReplayPreallocBytes {
 				step = min(step, 32*1024)
 			}
 			n, err := clientConn.Read((*finalReq)[cur : cur+step])
@@ -181,10 +178,6 @@ func (h *HTTP) contentLengthRequest(ctx context.Context, finalReq *[]byte, clien
 				contentLength -= n
 				readBytes += n
 				h.Logger.Debug("Read chunk", zap.Int("chunkSize", n), zap.Int("remaining", contentLength))
-				if !preallocated && readBytes >= eagerReplayPreallocBytes && contentLength > 0 && err == nil {
-					growExact(finalReq, min(contentLength, maxReplayPreallocBytes))
-					preallocated = true
-				}
 			}
 
 			if err != nil {

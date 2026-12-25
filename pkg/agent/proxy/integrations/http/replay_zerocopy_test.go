@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"io"
 	"net"
@@ -85,11 +86,55 @@ func TestContentLengthRequestReplayPrealloc64MiB(t *testing.T) {
 	if !bytes.Equal(finalReq[:len(hdr)], hdr) || finalReq[len(hdr)] != 'a' || finalReq[len(finalReq)-1] != 'a' {
 		t.Fatal("finalReq content mismatch")
 	}
-	// Exact preallocation allocates ~64 MiB (plus the 32 KiB probe chunk);
-	// slice doubling allocated > 140 MiB.
-	const maxAlloc = 72 << 20
+	// Doubling after the first 1 MiB (capped at exact Content-Length) allocates
+	// ~128 MiB total with exact final capacity (vs > 320 MiB from Go's 1.25x
+	// append growth plus io.ReadAll's second full-body copy).
+	if cap(finalReq) != len(finalReq) {
+		t.Fatalf("cap(finalReq) = %d, want exact %d", cap(finalReq), len(finalReq))
+	}
+	const maxAlloc = 136 << 20
 	if totalAlloc > maxAlloc {
-		t.Fatalf("64 MiB contentLengthRequest TotalAlloc = %.2f MiB, want <= 72 MiB", float64(totalAlloc)/(1<<20))
+		t.Fatalf("64 MiB contentLengthRequest TotalAlloc = %.2f MiB, want <= 136 MiB", float64(totalAlloc)/(1<<20))
+	}
+}
+
+// TestContentLengthRequestStalledUploadDoesNotPrealloc64MiB verifies that a
+// stalled replay upload claiming 64 MiB that delivers 1.1 MiB grows only by
+// doubling past 1 MiB (~2 MiB capacity) and never preallocates 64 MiB.
+func TestContentLengthRequestStalledUploadDoesNotPrealloc64MiB(t *testing.T) {
+	const (
+		claimedLen = 64 << 20
+		sentLen    = (1 << 20) + (100 << 10) // 1.1 MiB
+	)
+	hdr := fmt.Appendf(nil, "POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n", claimedLen)
+	partial := bytes.Repeat([]byte("s"), sentLen)
+
+	h := &HTTP{Logger: zap.NewNop()}
+	conn := &sliceReaderConn{data: partial, chunkSize: 32 << 10}
+	finalReq := append([]byte(nil), hdr...)
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	err := h.contentLengthRequest(context.Background(), &finalReq, conn, nil, claimedLen)
+	if err != io.EOF {
+		t.Fatalf("err = %v, want io.EOF", err)
+	}
+
+	runtime.ReadMemStats(&after)
+	totalAlloc := after.TotalAlloc - before.TotalAlloc
+
+	if len(finalReq) != len(hdr)+sentLen {
+		t.Fatalf("len(finalReq) = %d, want %d", len(finalReq), len(hdr)+sentLen)
+	}
+	if cap(finalReq) > len(hdr)+(2<<20) {
+		t.Fatalf("stalled 64 MiB upload held cap = %.2f MiB after 1.1 MiB, want <= 2 MiB",
+			float64(cap(finalReq)-len(hdr))/(1<<20))
+	}
+	if totalAlloc > 8<<20 {
+		t.Fatalf("stalled 64 MiB upload TotalAlloc = %.2f MiB after 1.1 MiB, want <= 8 MiB",
+			float64(totalAlloc)/(1<<20))
 	}
 }
 
@@ -234,46 +279,233 @@ func TestExtractRequestBodyZeroCopyAndFallback(t *testing.T) {
 	})
 }
 
-// TestFlattenJSONBytesDifferential verifies streaming flattenJSONBytes against
-// json.Unmarshal + matcher.Flatten across scalars, nested objects, arrays,
-// duplicate keys, empty keys, escapes, invalid numbers, and trailing garbage.
-func TestFlattenJSONBytesDifferential(t *testing.T) {
-	docs := []string{
-		`{"a":1,"b":"two","c":true,"d":false,"e":null}`,
-		`{"a":{"b":[{"c":"x"},{"c":"y"}]},"empty":{},"arr":[]}`,
-		`{"k":"first","k":"second"}`,
-		`{"k":{"a":"old"},"k":{"b":"new"}}`,
-		`{"k":{"a":"old"},"k":{}}`,
-		`{"arr":[{"k":"keep"},{"k":"drop","k":"new"}]}`,
-		`{"a":{"":"v1"},"":{"b":"v2"},"c":{"":{"d":"v3"}},"":"v4"}`,
-		`{"a":{"b":"550e8400-e29b-41d4-a716-446655440000"},"a.b":"550e8400-e29b-41d4-a716-446655440000"}`,
-		`{"":{"a":"v"},".a":"v"}`,
-		`{"a":{"b":"v1"},"a.b":{}}`,
-		`{"a.b":"v1","a":{"b":{}}}`,
-		`{"k\u0031":"val\n\t\"\\\u0041"}`,
-		`"bare-string"`,
-		`[1,2,3]`,
-		`null`,
-		`{"big":1e500}`,
-		`{"tiny":1e-500}`,
-		`{"a":1} trailing`,
-		`{"a":1}{"b":2}`,
-		`not json`,
-		``,
+// legacyFlattenJSONBytes is the pre-streaming json.Unmarshal + matcher.Flatten
+// reference kept in tests to hold flattenJSONBytes to identical output.
+func legacyFlattenJSONBytes(body []byte) map[string][]string {
+	b := bytes.TrimSpace(body)
+	if len(b) == 0 {
+		return nil
 	}
-	for i, doc := range docs {
-		var j any
-		var want map[string][]string
-		if b := strings.TrimSpace(doc); b != "" {
-			if err := json.Unmarshal([]byte(b), &j); err == nil {
-				want = matcher.Flatten(j)
+	var j any
+	if err := json.Unmarshal(b, &j); err != nil {
+		return nil
+	}
+	return matcher.Flatten(j)
+}
+
+// domHasCollidingDottedPaths reports whether any JSON object in j has two
+// distinct keys whose matcher.Flatten paths collide (where Go map iteration
+// order makes the legacy flatten winner nondeterministic).
+func domHasCollidingDottedPaths(j any) bool {
+	switch v := j.(type) {
+	case map[string]any:
+		seen := make(map[string]string, len(v))
+		for k, child := range v {
+			if domHasCollidingDottedPaths(child) {
+				return true
+			}
+			nm := matcher.Flatten(child)
+			for nk := range nm {
+				fk := k
+				if nk != "" {
+					fk = fk + "." + nk
+				}
+				if prevK, dup := seen[fk]; dup && prevK != k {
+					return true
+				}
+				seen[fk] = k
 			}
 		}
-		got := flattenJSONBytes([]byte(doc))
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("case %d (%q):\n got  %#v\n want %#v", i, doc, got, want)
+	case []any:
+		for _, elem := range v {
+			if domHasCollidingDottedPaths(elem) {
+				return true
+			}
 		}
 	}
+	return false
+}
+
+// rawHasDupKeyWithDottedAncestor reports whether raw contains an object with a
+// duplicate key alongside a dotted or empty key in the same or an ancestor
+// object (the documented colliding-path-plus-empty-override edge case).
+func rawHasDupKeyWithDottedAncestor(raw []byte) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return false
+	}
+	dec := jsontext.NewDecoder(
+		bytes.NewReader(b),
+		jsontext.AllowInvalidUTF8(true),
+		jsontext.AllowDuplicateNames(true),
+	)
+	var walk func(depth int, ancestorDotted bool) bool
+	walk = func(depth int, ancestorDotted bool) bool {
+		if depth > httpCorrJSONMaxDepth {
+			return false
+		}
+		switch dec.PeekKind() {
+		case '{':
+			if _, err := dec.ReadToken(); err != nil {
+				return false
+			}
+			seen := make(map[string]struct{}, 4)
+			hasDup := false
+			dotted := ancestorDotted
+			for dec.PeekKind() != '}' {
+				tok, err := dec.ReadToken()
+				if err != nil || tok.Kind() != '"' {
+					return false
+				}
+				k := tok.String()
+				if k == "" || strings.IndexByte(k, '.') >= 0 {
+					dotted = true
+				}
+				if _, ok := seen[k]; ok {
+					hasDup = true
+				} else {
+					seen[k] = struct{}{}
+				}
+				if walk(depth+1, dotted) {
+					return true
+				}
+			}
+			if _, err := dec.ReadToken(); err != nil {
+				return false
+			}
+			return hasDup && dotted
+		case '[':
+			if _, err := dec.ReadToken(); err != nil {
+				return false
+			}
+			for dec.PeekKind() != ']' {
+				if walk(depth+1, ancestorDotted) {
+					return true
+				}
+			}
+			if _, err := dec.ReadToken(); err != nil {
+				return false
+			}
+			return false
+		default:
+			_, _ = dec.ReadToken()
+			return false
+		}
+	}
+	return walk(0, false)
+}
+
+// TestFlattenJSONBytesDifferential verifies streaming flattenJSONBytes against
+// legacyFlattenJSONBytes across scalars, number formats (-0, 1.0, 1e3), BOM,
+// depth 10,000 / 10,001, nested objects, arrays, duplicate keys, empty keys,
+// escapes, invalid numbers, and trailing garbage.
+func TestFlattenJSONBytesDifferential(t *testing.T) {
+	depth10000 := strings.Repeat("[", 10000) + "1" + strings.Repeat("]", 10000)
+	depth10001 := strings.Repeat("[", 10001) + "1" + strings.Repeat("]", 10001)
+
+	cases := []struct {
+		name      string
+		doc       string
+		wantNil   bool
+		wantValue string // optional key "" or "n" sanity check when non-empty
+	}{
+		{name: "basic_types", doc: `{"a":1,"b":"two","c":true,"d":false,"e":null}`},
+		{name: "nested_and_empties", doc: `{"a":{"b":[{"c":"x"},{"c":"y"}]},"empty":{},"arr":[]}`},
+		{name: "dup_scalar", doc: `{"k":"first","k":"second"}`},
+		{name: "dup_nested_obj", doc: `{"k":{"a":"old"},"k":{"b":"new"}}`},
+		{name: "dup_empty_obj", doc: `{"k":{"a":"old"},"k":{}}`},
+		{name: "dup_in_array", doc: `{"arr":[{"k":"keep"},{"k":"drop","k":"new"}]}`},
+		{name: "empty_keys", doc: `{"a":{"":"v1"},"":{"b":"v2"},"c":{"":{"d":"v3"}},"":"v4"}`},
+		{name: "dotted_same_val", doc: `{"a":{"b":"550e8400-e29b-41d4-a716-446655440000"},"a.b":"550e8400-e29b-41d4-a716-446655440000"}`},
+		{name: "empty_dotted_same_val", doc: `{"":{"a":"v"},".a":"v"}`},
+		{name: "dotted_empty_obj", doc: `{"a":{"b":"v1"},"a.b":{}}`},
+		{name: "dotted_reverse_empty_obj", doc: `{"a.b":"v1","a":{"b":{}}}`},
+		{name: "escapes", doc: `{"k\u0031":"val\n\t\"\\\u0041"}`},
+		{name: "bare_string", doc: `"bare-string"`},
+		{name: "bare_array", doc: `[1,2,3]`},
+		{name: "bare_null", doc: `null`},
+		{name: "neg_zero", doc: `{"n":-0}`, wantValue: "-0E+00"},
+		{name: "bare_neg_zero", doc: `-0`, wantValue: "-0E+00"},
+		{name: "float_one_dot_zero", doc: `{"n":1.0}`, wantValue: "1E+00"},
+		{name: "sci_1e3", doc: `{"n":1e3}`, wantValue: "1E+03"},
+		{name: "utf8_bom_refused", doc: "\xef\xbb\xbf{\"a\":1}", wantNil: true},
+		{name: "depth_10000_accepted", doc: depth10000, wantValue: "1E+00"},
+		{name: "depth_10001_refused", doc: depth10001, wantNil: true},
+		{name: "overflow_1e500", doc: `{"big":1e500}`, wantNil: true},
+		{name: "underflow_1e-500", doc: `{"tiny":1e-500}`},
+		{name: "trailing_garbage", doc: `{"a":1} trailing`, wantNil: true},
+		{name: "ndjson_trailing_token", doc: `{"a":1}{"b":2}`, wantNil: true},
+		{name: "not_json", doc: `not json`, wantNil: true},
+		{name: "empty", doc: ``, wantNil: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.doc)
+			want := legacyFlattenJSONBytes(raw)
+			got := flattenJSONBytes(raw)
+			if tc.wantNil && (got != nil || want != nil) {
+				t.Fatalf("expected both nil, got=%#v want=%#v", got, want)
+			}
+			if !tc.wantNil && want == nil {
+				t.Fatalf("expected accepted document, legacyFlattenJSONBytes returned nil")
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("mismatch:\n got  %#v\n want %#v", got, want)
+			}
+			if tc.wantValue != "" {
+				vals := got["n"]
+				if len(vals) == 0 {
+					vals = got[""]
+				}
+				if len(vals) != 1 || vals[0] != tc.wantValue {
+					t.Fatalf("got %#v, want scalar %q", got, tc.wantValue)
+				}
+			}
+		})
+	}
+}
+
+// FuzzFlattenJSONBytes compares streaming flattenJSONBytes against
+// legacyFlattenJSONBytes on arbitrary inputs, skipping documents with
+// colliding dotted paths where legacy map iteration order was random.
+func FuzzFlattenJSONBytes(f *testing.F) {
+	seeds := []string{
+		`{"a":1,"b":"two","c":true,"d":false,"e":null}`,
+		`{"n":-0,"f":1.0,"e":1e3,"u":1e-500}`,
+		`{"a":{"b":[{"c":"x"},{"c":"y"}]},"empty":{},"arr":[]}`,
+		`{"k":"first","k":"second"}`,
+		`{"k":{"a":"old"},"k":{}}`,
+		`{"a":{"":"v1"},"":{"b":"v2"}}`,
+		`{"k\u0031":"val\n\t\"\\\u0041"}`,
+		"\xef\xbb\xbf{\"a\":1}",
+		`{"big":1e500}`,
+		`{"a":1} trailing`,
+		`[1,2,3]`,
+		`"bare"`,
+		`null`,
+		`{"bad":"\xff\xfe","s":"\uD800"}`,
+	}
+	for _, s := range seeds {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64<<10 {
+			return
+		}
+		b := bytes.TrimSpace(data)
+		var j any
+		var want map[string][]string
+		if len(b) > 0 && json.Unmarshal(b, &j) == nil {
+			if domHasCollidingDottedPaths(j) || rawHasDupKeyWithDottedAncestor(b) {
+				return
+			}
+			want = matcher.Flatten(j)
+		}
+		got := flattenJSONBytes(data)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("flattenJSONBytes(%q):\n got  %#v\n want %#v", data, got, want)
+		}
+	})
 }
 
 // TestFlattenJSONBytesCollidingDottedPaths verifies that colliding dotted and

@@ -372,3 +372,194 @@ func TestAB_CorrelationMatchesFlatObj(t *testing.T) {
 	fmt.Printf("AB_CORRMATCH_FLAT_OBJ arm=%s run=%s ms=%.2f total_alloc_mib=%.2f peak_heap_delta_mib=%.2f\n",
 		arm, run, float64(elapsed.Microseconds())/1000.0, totalAllocMiB, peakDeltaMiB)
 }
+
+func buildABSmall1KBJSONBody(reqUUID string, orderIdx int) string {
+	var sb strings.Builder
+	sb.Grow(1152)
+	fmt.Fprintf(&sb,
+		`{"requestId":"%s","orderCode":"ORD-%04d","tenant":"acme-corp","region":"us-east-1","channel":"web","currency":"USD","priority":"standard","notes":"customer checkout request payload for small json correlation ab",`,
+		reqUUID, orderIdx)
+	sb.WriteString(`"customer":{"tier":"gold","country":"US","locale":"en-US","verified":true,"segment":"enterprise"},`)
+	sb.WriteString(`"items":[`)
+	for i := 0; i < 10; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"sku":"SKU-%03d","qty":%d,"unitPrice":%d.50,"taxable":true}`, i+1, i+1, (i+1)*10)
+	}
+	sb.WriteString(`],"meta":{"source":"checkout-api","version":"2026.1","attempt":1,"flags":["fast","strict","audit"]}}`)
+	return sb.String()
+}
+
+// TestAB_CorrelationMatchesSmall1KB benchmarks correlationMatches on a ~1 KiB
+// JSON body with a changed UUID id against 100 correlated recordings.
+func TestAB_CorrelationMatchesSmall1KB(t *testing.T) {
+	if os.Getenv("RUN_WP11_AB") != "1" {
+		t.Skip("set RUN_WP11_AB=1 to run WP11 A/B harness")
+	}
+	arm, run := abEnvMeta()
+
+	const (
+		numRecordings = 100
+		matchIdx      = numRecordings - 1
+		iters         = 50
+		liveUUID      = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+	)
+
+	candidates := make([]*models.Mock, numRecordings)
+	for i := 0; i < numRecordings; i++ {
+		recUUID := fmt.Sprintf("550e8400-e29b-41d4-a716-%012d", i+1)
+		candidates[i] = &models.Mock{
+			Name: fmt.Sprintf("order-%03d", i),
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://api.local/v1/orders",
+					Body:   buildABSmall1KBJSONBody(recUUID, i),
+				},
+				Correlations: []models.FieldCorrelation{{
+					RequestPath:   "body.requestId",
+					ResponsePaths: []string{"body.requestId"},
+					RecordedValue: recUUID,
+					ValueClass:    "uuid",
+				}},
+			},
+		}
+	}
+	liveBody := []byte(buildABSmall1KBJSONBody(liveUUID, matchIdx))
+	if len(liveBody) < 900 || len(liveBody) > 1400 {
+		t.Fatalf("unexpected 1 KB fixture size: %d bytes", len(liveBody))
+	}
+
+	h := &HTTP{Logger: zap.NewNop()}
+
+	// Warmup
+	for w := 0; w < 5; w++ {
+		hits := h.correlationMatches(liveBody, candidates, true)
+		if len(hits) != 1 || hits[0].mock != candidates[matchIdx] || hits[0].bindings["body.requestId"] != liveUUID {
+			t.Fatalf("warmup unexpected hits: len=%d", len(hits))
+		}
+	}
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	for i := 0; i < iters; i++ {
+		hits := h.correlationMatches(liveBody, candidates, true)
+		if len(hits) != 1 || hits[0].mock != candidates[matchIdx] {
+			t.Fatalf("iter %d unexpected hits: len=%d", i, len(hits))
+		}
+	}
+	elapsed := time.Since(start)
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(candidates)
+	runtime.KeepAlive(liveBody)
+
+	usPerCall := float64(elapsed.Microseconds()) / float64(iters)
+	kibPerCall := float64(after.TotalAlloc-before.TotalAlloc) / float64(iters) / 1024.0
+	fmt.Printf("AB_CORRMATCH_1K_X100 arm=%s run=%s us_per_req=%.2f kib_per_req=%.2f\n",
+		arm, run, usPerCall, kibPerCall)
+}
+
+func buildABChunkedWireBody(payload []byte, chunkSize int) []byte {
+	var out bytes.Buffer
+	numChunks := (len(payload) + chunkSize - 1) / chunkSize
+	out.Grow(len(payload) + numChunks*12 + 8)
+	for off := 0; off < len(payload); off += chunkSize {
+		end := min(off+chunkSize, len(payload))
+		fmt.Fprintf(&out, "%x\r\n", end-off)
+		out.Write(payload[off:end])
+		out.WriteString("\r\n")
+	}
+	out.WriteString("0\r\n\r\n")
+	return out.Bytes()
+}
+
+// TestAB_HTTPReplayChunked benchmarks end-to-end Transfer-Encoding: chunked
+// HTTP/1 replay uploads through decodeHTTP for both 32 KiB and 64 MiB bodies.
+func TestAB_HTTPReplayChunked(t *testing.T) {
+	if os.Getenv("RUN_WP11_AB") != "1" {
+		t.Skip("set RUN_WP11_AB=1 to run WP11 A/B harness")
+	}
+	arm, run := abEnvMeta()
+
+	const (
+		reqHdr   = "POST /chunked-up HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+		respWire = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+	)
+
+	t.Run("chunked_32k", func(t *testing.T) {
+		const (
+			bodySize = 32 << 10
+			iters    = 200
+		)
+		payload := bytes.Repeat([]byte("c"), bodySize)
+		wireBody := buildABChunkedWireBody(payload, 8<<10)
+		hdr := []byte(reqHdr)
+		h := &HTTP{Logger: zap.NewNop()}
+		db := serveHTTPMock(t, h, reqHdr+string(wireBody), respWire)
+
+		for w := 0; w < 5; w++ {
+			conn := &abSliceConn{data: wireBody, chunkSize: 32 << 10}
+			reqBuf := append([]byte(nil), hdr...)
+			if err := h.decodeHTTP(context.Background(), reqBuf, conn, nil, db, models.OutgoingOptions{}); err != nil {
+				t.Fatalf("chunked_32k warmup failed: %v", err)
+			}
+			if !bytes.HasPrefix(conn.respHead[:conn.respLen], []byte("HTTP/1.1 200 OK")) {
+				t.Fatalf("chunked_32k warmup unexpected response: %q", string(conn.respHead[:conn.respLen]))
+			}
+		}
+
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		for i := 0; i < iters; i++ {
+			conn := &abSliceConn{data: wireBody, chunkSize: 32 << 10}
+			reqBuf := append([]byte(nil), hdr...)
+			if err := h.decodeHTTP(context.Background(), reqBuf, conn, nil, db, models.OutgoingOptions{}); err != nil {
+				t.Fatalf("chunked_32k iter %d failed: %v", i, err)
+			}
+		}
+		elapsed := time.Since(start)
+		runtime.ReadMemStats(&after)
+		runtime.KeepAlive(wireBody)
+		runtime.KeepAlive(db)
+
+		usPerReq := float64(elapsed.Microseconds()) / float64(iters)
+		kibPerReq := float64(after.TotalAlloc-before.TotalAlloc) / float64(iters) / 1024.0
+		fmt.Printf("AB_HTTP_CHUNKED_32k arm=%s run=%s us_per_req=%.2f kib_per_req=%.2f\n",
+			arm, run, usPerReq, kibPerReq)
+	})
+
+	t.Run("chunked_64m", func(t *testing.T) {
+		const bodySize = 64 << 20
+		payload := bytes.Repeat([]byte("d"), bodySize)
+		wireBody := buildABChunkedWireBody(payload, 32<<10)
+		hdr := []byte(reqHdr)
+		h := &HTTP{Logger: zap.NewNop()}
+		db := serveHTTPMock(t, h, reqHdr+string(wireBody), respWire)
+
+		var runErr error
+		var conn *abSliceConn
+		elapsed, totalAllocMiB, peakDeltaMiB := measureHeapAndTime(func() {
+			conn = &abSliceConn{data: wireBody, chunkSize: 32 << 10}
+			reqBuf := append([]byte(nil), hdr...)
+			runErr = h.decodeHTTP(context.Background(), reqBuf, conn, nil, db, models.OutgoingOptions{})
+		})
+		runtime.KeepAlive(wireBody)
+		runtime.KeepAlive(db)
+
+		if runErr != nil {
+			t.Fatalf("chunked_64m decodeHTTP failed: %v", runErr)
+		}
+		if !bytes.HasPrefix(conn.respHead[:conn.respLen], []byte("HTTP/1.1 200 OK")) {
+			t.Fatalf("chunked_64m unexpected response head: %q (written=%d)", string(conn.respHead[:conn.respLen]), conn.written)
+		}
+
+		fmt.Printf("AB_HTTP_CHUNKED_64m arm=%s run=%s ms=%.2f total_alloc_mib=%.2f peak_heap_delta_mib=%.2f\n",
+			arm, run, float64(elapsed.Microseconds())/1000.0, totalAllocMiB, peakDeltaMiB)
+	})
+}
