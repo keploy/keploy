@@ -1155,15 +1155,15 @@ func (op *overlapPlan) winRoute(wIdx int32, useExact bool) string {
 }
 
 // mockKindHasUnkeyedHeaders reports whether mk belongs to a protocol whose
-// exactHash omits per-request identity/auth headers or metadata (HTTP
-// Authorization/Cookie/X-Tenant, gRPC metadata), so two distinct clients can
-// share one exactGroup and pre-window recordings must stay visible beside an
-// in-window recording of the same exactGroup.
+// exactHash omits per-request identity/auth headers or metadata (HTTP/1,
+// HTTP/2 Authorization/Cookie/X-Tenant, gRPC metadata), so two distinct
+// clients can share one exactGroup and pre-window recordings must stay visible
+// beside an in-window recording of the same exactGroup.
 func mockKindHasUnkeyedHeaders(mk *models.Mock) bool {
 	if mk == nil {
 		return false
 	}
-	return mk.Kind == models.HTTP || mk.Kind == models.GRPC_EXPORT
+	return mk.Kind == models.HTTP || mk.Kind == models.HTTP2 || mk.Kind == models.GRPC_EXPORT
 }
 
 // planMockSliceLocked assigns every unconsumed mock in mockIdxs (belonging to

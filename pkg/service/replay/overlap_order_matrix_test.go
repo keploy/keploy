@@ -1,8 +1,13 @@
 package replay
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -823,5 +828,209 @@ func TestFileKeepOwned_ProofContradiction(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestOverlapPlan_HTTP2TwoLoginsPreAndInWindow pins two overlapping tests
+// making HTTP/2 requests to the same authority, path, and body with different
+// Authorization headers (one recorded before the inner test's window, one
+// inside it): both recordings must remain visible in Concurrent so each login
+// receives its own answer, both without and with a mappings.yaml file.
+func TestOverlapPlan_HTTP2TwoLoginsPreAndInWindow(t *testing.T) {
+	base := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+
+	mkHTTP2Auth := func(name, authHdr, respBody string, at time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP2,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":                     "Http2",
+					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+				},
+				HTTP2Req: &models.HTTP2Req{
+					Method:    models.Method("POST"),
+					URL:       "/oauth/token",
+					Authority: "auth.local:443",
+					Scheme:    "https",
+					Headers: map[string]string{
+						"content-type":  "application/json",
+						"authorization": authHdr,
+					},
+					Body:      `{"grant":"client_credentials"}`,
+					Timestamp: at,
+				},
+				HTTP2Resp: &models.HTTP2Resp{
+					StatusCode: 200,
+					Headers:    map[string]string{"content-type": "application/json"},
+					Body:       respBody,
+					Timestamp:  at.Add(time.Millisecond),
+				},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+		}
+	}
+
+	subtests := []struct {
+		name   string
+		counts map[string][]models.MockEntry
+	}{
+		{
+			name:   "without_mappings_file",
+			counts: nil,
+		},
+		{
+			name: "with_mappings_file",
+			counts: map[string][]models.MockEntry{
+				"outer-O": {{Name: "mock-h2-auth-A"}, {Name: "mock-h2-auth-B"}},
+				"inner-C": {{Name: "mock-h2-auth-B"}},
+			},
+		},
+	}
+
+	for _, tc := range subtests {
+		t.Run(tc.name, func(t *testing.T) {
+			tcO := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/outer", nil, "", recorded(200, nil, "ok", nil))
+			tcO.Name = "outer-O"
+			tcO.HTTPReq.Timestamp, tcO.HTTPResp.Timestamp = ms(0), ms(100)
+			tcC := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/inner", nil, "", recorded(200, nil, "ok", nil))
+			tcC.Name = "inner-C"
+			tcC.HTTPReq.Timestamp, tcC.HTTPResp.Timestamp = ms(40), ms(80)
+
+			mA := mkHTTP2Auth("mock-h2-auth-A", "Basic QTpB", `{"token":"tok-A"}`, ms(10))
+			mB := mkHTTP2Auth("mock-h2-auth-B", "Basic QjpC", `{"token":"tok-B"}`, ms(50))
+
+			cases := []*models.TestCase{tcO, tcC}
+			mocks := []*models.Mock{mA, mB}
+			r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+			wm, worker, _ := r.windowOwnershipOf("ts-h2", cases, "no-mappings", nil, mocks, nil)
+			p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+			r.exact = p
+			r.planOverlapCandidatesWithCounts("ts-h2", cases, nil, true, tc.counts, mocks, nil)
+
+			p.noteOverlapBegin("inner-C")
+			gotInner := p.concurrentServing("inner-C")
+			if !slices.Contains(gotInner, "mock-h2-auth-B") || !slices.Contains(gotInner, "mock-h2-auth-A") {
+				t.Fatalf("inner-C concurrentServing = %v, want both mock-h2-auth-B and pre-window mock-h2-auth-A", gotInner)
+			}
+			p.noteOverlapBegin("outer-O")
+			gotOuter := p.concurrentServing("outer-O")
+			if !slices.Contains(gotOuter, "mock-h2-auth-A") || !slices.Contains(gotOuter, "mock-h2-auth-B") {
+				t.Fatalf("outer-O concurrentServing = %v, want both mock-h2-auth-A and mock-h2-auth-B", gotOuter)
+			}
+		})
+	}
+}
+
+// TestOverlapPlan_AllMockKindsClassifiedForUnkeyedHeaders walks every Kind
+// constant declared in pkg/models/mock.go and fails if any Kind is missing
+// from both explicit classification lists (login/auth headers NOT in exactHash
+// vs login in exactHash / non-header kind) or disagrees with
+// mockKindHasUnkeyedHeaders. Adding a new Kind to pkg/models/mock.go without
+// classifying it immediately fails this test.
+func TestOverlapPlan_AllMockKindsClassifiedForUnkeyedHeaders(t *testing.T) {
+	mockGoPath := filepath.Join("..", "..", "models", "mock.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, mockGoPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", mockGoPath, err)
+	}
+
+	declared := make(map[models.Kind]string)
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		var prevType ast.Expr
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			typ := vs.Type
+			if typ != nil {
+				prevType = typ
+			} else {
+				typ = prevType
+			}
+			id, ok := typ.(*ast.Ident)
+			if !ok || id.Name != "Kind" {
+				continue
+			}
+			for i, name := range vs.Names {
+				if i >= len(vs.Values) {
+					continue
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatalf("unquote %s (%s): %v", name.Name, lit.Value, err)
+				}
+				declared[models.Kind(val)] = name.Name
+			}
+		}
+	}
+	if len(declared) < 15 {
+		t.Fatalf("parsed only %d Kind constants from %s, expected at least 15", len(declared), mockGoPath)
+	}
+
+	// Kinds whose exactHash omits per-request auth/identity headers or metadata
+	// (mockKindHasUnkeyedHeaders MUST return true).
+	loginNotInKey := map[models.Kind]bool{
+		models.HTTP:        true,
+		models.HTTP2:       true,
+		models.GRPC_EXPORT: true,
+	}
+
+	// Kinds classified as keyed or non-header control/protocol kinds
+	// (mockKindHasUnkeyedHeaders MUST return false).
+	loginInKeyOrNonHeader := map[models.Kind]bool{
+		models.GENERIC:           true,
+		models.REDIS:             true,
+		models.KAFKA:             true,
+		models.MySQL:             true,
+		models.Postgres:          true,
+		models.PostgresV2:        true,
+		models.PostgresV3:        true,
+		models.Mongo:             true,
+		models.DNS:               true,
+		models.Aerospike:         true,
+		models.ConnectionFailure: true,
+		models.RevokedTests:      true,
+	}
+
+	for kind, constName := range declared {
+		inNotKey := loginNotInKey[kind]
+		inKey := loginInKeyOrNonHeader[kind]
+		if !inNotKey && !inKey {
+			t.Errorf("pkg/models/mock.go Kind %s (%q) is unclassified: add it to loginNotInKey or loginInKeyOrNonHeader and update mockKindHasUnkeyedHeaders", constName, kind)
+			continue
+		}
+		if inNotKey && inKey {
+			t.Errorf("pkg/models/mock.go Kind %s (%q) appears in BOTH classification lists", constName, kind)
+			continue
+		}
+		got := mockKindHasUnkeyedHeaders(&models.Mock{Kind: kind})
+		if got != inNotKey {
+			t.Errorf("mockKindHasUnkeyedHeaders(%s/%q) = %v, want %v", constName, kind, got, inNotKey)
+		}
+	}
+
+	for kind := range loginNotInKey {
+		if _, ok := declared[kind]; !ok {
+			t.Errorf("stale Kind %q in loginNotInKey not found in %s", kind, mockGoPath)
+		}
+	}
+	for kind := range loginInKeyOrNonHeader {
+		if _, ok := declared[kind]; !ok {
+			t.Errorf("stale Kind %q in loginInKeyOrNonHeader not found in %s", kind, mockGoPath)
+		}
 	}
 }
