@@ -5505,16 +5505,6 @@ func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, li
 	if handled, v := matchSTOMPSendPayloadsWithPrep(binSess, recPrep, livePrep); handled {
 		return makeDynamicMatchResult(binSess, v, false)
 	}
-	if handled, v := matchBinaryUUIDSegments(binSess, recPrep.raw, livePrep.raw); handled {
-		if !v.isRefused() {
-			for _, r := range extractBinaryTextRuns(livePrep.raw) {
-				if r.end <= len(recPrep.raw) && bytes.Equal(recPrep.raw[r.start:r.end], livePrep.raw[r.start:r.end]) {
-					noteEqualBinaryRun(binSess, r.data)
-				}
-			}
-		}
-		return makeDynamicMatchResult(binSess, v, false)
-	}
 	// Cassandra v5 segment unwrap + CQL STARTUP unordered string map + CQL opcode check.
 	rCQLRaw, rIsV5 := unwrapCassandraV5Frames(recPrep.raw)
 	lCQLRaw, lIsV5 := unwrapCassandraV5Frames(livePrep.raw)
@@ -5566,6 +5556,20 @@ func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, li
 		}
 	}
 	if handled, v := matchBinaryTimestampSegments(binSess, rTSRaw, lTSRaw); handled {
+		if !v.isRefused() {
+			for _, r := range extractBinaryTextRuns(lTSRaw) {
+				if r.end <= len(rTSRaw) && bytes.Equal(rTSRaw[r.start:r.end], lTSRaw[r.start:r.end]) {
+					noteEqualBinaryRun(binSess, r.data)
+				}
+			}
+		}
+		return makeDynamicMatchResult(binSess, v, false)
+	}
+	// Run binary UUID detection after protocol opcode/magic checks and binary
+	// epoch timestamp matching so an 8-byte CQL v5 timestamp + 4-byte CRC can
+	// never be swallowed by a sliding 16-byte UUID window when byte 4 of the
+	// microsecond epoch lands in 0x80..0xBF.
+	if handled, v := matchBinaryUUIDSegments(binSess, rTSRaw, lTSRaw); handled {
 		if !v.isRefused() {
 			for _, r := range extractBinaryTextRuns(lTSRaw) {
 				if r.end <= len(rTSRaw) && bytes.Equal(rTSRaw[r.start:r.end], lTSRaw[r.start:r.end]) {

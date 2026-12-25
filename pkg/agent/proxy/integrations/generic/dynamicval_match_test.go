@@ -9028,4 +9028,91 @@ func TestGenericStrict_ReviewBlockersAndRefusedProseCursor(t *testing.T) {
 			}
 		}
 	})
+
+	// 8. CQL v5 8-byte microsecond timestamp + 4-byte trailing CRC32 MUST NOT
+	// be swallowed by matchBinaryUUIDSegments when byte 4 of the microsecond
+	// clock lies in 0x80..0xBF (e.g. 2026-12-25T19:58:29Z).
+	t.Run("cql_v5_timestamp_never_swallowed_as_binary_uuid_at_195829Z", func(t *testing.T) {
+		fixedNow := time.Date(2026, 12, 25, 19, 58, 29, 0, time.UTC)
+		fixedYest := fixedNow.AddDate(0, 0, -1)
+		prepID := []byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04}
+		buildCQLV5Exec := func(key string, tsMicros uint64) []byte {
+			var b []byte
+			b = binary.BigEndian.AppendUint16(b, uint16(len(prepID)))
+			b = append(b, prepID...)
+			b = binary.BigEndian.AppendUint16(b, 0)
+			b = append(b, 0x00, 0x01)
+			b = binary.BigEndian.AppendUint32(b, 0x00000021)
+			b = binary.BigEndian.AppendUint16(b, 1)
+			b = binary.BigEndian.AppendUint32(b, uint32(len(key)))
+			b = append(b, key...)
+			b = binary.BigEndian.AppendUint64(b, tsMicros)
+			frame := make([]byte, 9+len(b))
+			frame[0], frame[4] = 0x05, 0x0a
+			binary.BigEndian.PutUint16(frame[2:4], 1)
+			binary.BigEndian.PutUint32(frame[5:9], uint32(len(b)))
+			copy(frame[9:], b)
+			hdr := make([]byte, 6)
+			pLen := uint32(len(frame)) | (1 << 17)
+			hdr[0], hdr[1], hdr[2] = byte(pLen), byte(pLen>>8), byte(pLen>>16)
+			return append(append(hdr, frame...), 0, 0, 0, 0)
+		}
+		recTS := uint64(fixedYest.UnixMicro())
+		liveTS := uint64(fixedNow.UnixMicro())
+		keys := []string{"EUR:2026-12-20", "EUR:2026-12-19", "EUR:2026-12-18"}
+		wants := []string{"ROWS-20", "ROWS-19", "ROWS-18"}
+		mocks := make([]*models.Mock, 3)
+		for i, k := range keys {
+			mocks[i] = &models.Mock{
+				Name: fmt.Sprintf("cqlv5-195829-%d", i),
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: fixedYest.Add(time.Duration(i) * time.Second),
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildCQLV5Exec(k, recTS+uint64(i)*1000))}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: wants[i]}}}},
+				},
+			}
+		}
+		mm := setupMM(t, fixedNow, mocks, nil)
+		for i, k := range keys {
+			live := buildCQLV5Exec(k, liveTS+uint64(i)*1000)
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wants[i] {
+				t.Fatalf("CQL v5 at 19:58:29Z [%d] %s: ok=%v got=%v want=%s err=%v", i, k, ok, resp, wants[i], err)
+			}
+		}
+	})
+
+	// 9. Row 29 (INBOX 01:15 #2): 7 local days descending, recorded 2026-12-25
+	// 23:40+05:30 (18:10Z), replayed 2026-12-26 01:10+05:30 (19:40Z, Saturday)
+	// on a UTC machine: every day MUST receive its own recording (never shifted
+	// by one via a week-start offset).
+	t.Run("row29_seven_local_days_utc_evening_to_next_local_saturday", func(t *testing.T) {
+		recUTC := time.Date(2026, 12, 25, 18, 10, 0, 0, time.UTC)
+		liveUTC := time.Date(2026, 12, 25, 19, 40, 0, 0, time.UTC)
+		recDays := []string{"2026-12-25", "2026-12-24", "2026-12-23", "2026-12-22", "2026-12-21", "2026-12-20", "2026-12-19"}
+		liveDays := []string{"2026-12-26", "2026-12-25", "2026-12-24", "2026-12-23", "2026-12-22", "2026-12-21", "2026-12-20"}
+		mocks := make([]*models.Mock, 7)
+		for i, d := range recDays {
+			body := fmt.Sprintf(`{"op":"days7","day":"%s"}`, d)
+			mocks[i] = &models.Mock{
+				Name: fmt.Sprintf("row29-day-%d", i),
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recUTC.Add(time.Duration(i) * time.Millisecond),
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: body}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("N%d", i)}}}},
+				},
+			}
+		}
+		mm := setupMM(t, liveUTC, mocks, nil)
+		for i, d := range liveDays {
+			live := []byte(fmt.Sprintf(`{"op":"days7","day":"%s"}`, d))
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm)
+			want := fmt.Sprintf("N%d", i)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+				t.Fatalf("row29 day[%d] %s: ok=%v got=%v want=%s err=%v", i, d, ok, resp, want, err)
+			}
+		}
+	})
 }
