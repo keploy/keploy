@@ -83,7 +83,10 @@ func TestTheProxyHandsTheLearnStepTheTestsGivens(t *testing.T) {
 
 	t.Setenv(provenswitch.Env, "0")
 	p = open(t)
-	if err := p.GiveExactTest("test-1", given); err != nil || len(gave(p)) != 0 {
-		t.Fatalf("with the switch off (%v) a given is a place: %+v", err, gave(p))
+	if err := p.GiveExactTest("test-1", given); err != nil {
+		t.Fatalf("with KEPLOY_PROVEN=0 under default exact matching: %v", err)
+	}
+	if g := gave(p); len(g) != 1 || g[0].Mock != "test test-1" || g[0].Seen[0].Leaf.Path != "given:app" || g[0].Seen[0].Leaf.Value != "app-1" || g[0].Seen[0].Live != "app-2" {
+		t.Fatalf("with KEPLOY_PROVEN=0 under default exact matching, the given's place %+v", g)
 	}
 }

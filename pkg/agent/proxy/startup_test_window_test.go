@@ -71,10 +71,11 @@ func TestAPlainStartupRecordingIsATestsOwnCallInItsWindow(t *testing.T) {
 		t.Fatalf("a test's repeat of the plain startup recording reads %+v (%v); want it with no background scope, made outside every test", a, ok)
 	}
 
-	// With the switch off nothing of this applies.
+	// Under default exact matching the plain startup recording stays excluded
+	// from in-test background even when KEPLOY_PROVEN is unset.
 	t.Setenv(provenswitch.Env, "")
-	if got := bgNames(mm.BackgroundRecordingsIn(inTest(), models.HTTP)); !reflect.DeepEqual(got, []string{"w-boot", "pool"}) {
-		t.Fatalf("with the switch off a call in a test reads %v; want [w-boot pool]", got)
+	if got := bgNames(mm.BackgroundRecordingsIn(inTest(), models.HTTP)); !reflect.DeepEqual(got, []string{"w-boot"}) {
+		t.Fatalf("with KEPLOY_PROVEN unset a call in a test reads %v; want [w-boot]", got)
 	}
 }
 
