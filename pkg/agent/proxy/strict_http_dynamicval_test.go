@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -3689,6 +3690,155 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 			`{"req_id":"bbbbbbbb-bbbb-4bbb-8bbb-000000000002","q":"books"}`, bobHdr))
 		if st2 != http.StatusOK || b2 != `{"user":"bob"}` {
 			t.Fatalf("bob search call: status=%d body=%q, want 200 bob", st2, b2)
+		}
+	})
+
+	t.Run("concurrent_overlapping_startup_get_poll_advances_cursor", func(t *testing.T) {
+		h := httpint.New(zap.NewNop()).(*httpint.HTTP)
+		const pollCount = 24
+		var sess []*models.Mock
+		for i := 0; i < pollCount; i++ {
+			ts := t1Start.Add(time.Duration(i) * time.Millisecond)
+			status := http.StatusServiceUnavailable
+			body := fmt.Sprintf(`{"poll":%d,"ready":false}`, i)
+			if i == pollCount-1 {
+				status = http.StatusOK
+				body = fmt.Sprintf(`{"poll":%d,"ready":true}`, i)
+			}
+			m := makeDynHTTPMock(fmt.Sprintf("poll-%02d", i), http.MethodGet, "boot.local", "/actuator/health", "", "", body, ts)
+			m.Spec.HTTPResp.StatusCode = status
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+			sess = append(sess, m)
+		}
+		for i := 0; i < 24; i++ {
+			ts := t1Start.Add(time.Duration(100+i) * time.Millisecond)
+			m := makeDynHTTPMock(fmt.Sprintf("other-%02d", i), http.MethodGet, "boot.local", "/other/meta", "", "", fmt.Sprintf(`{"other":%d}`, i), ts)
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			m.TestModeInfo.LifetimeDerived = true
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+			sess = append(sess, m)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(nil, sess, models.BaseTime, t1End)
+		defer mm.Close()
+
+		pollReq := makeRawReq(http.MethodGet, "boot.local", "/actuator/health", "", "", nil)
+		otherReq := makeRawReq(http.MethodGet, "boot.local", "/other/meta", "", "", nil)
+
+		// Advance poll #0 first so re-serving #0 on a cache miss would be obvious.
+		st0, b0, _ := sendDynamicRawHTTP(t, h, mm, pollReq)
+		if st0 != http.StatusServiceUnavailable || b0 != `{"poll":0,"ready":false}` {
+			t.Fatalf("poll 0: status=%d body=%q", st0, b0)
+		}
+
+		// Concurrently advance /other/meta (moving SessionRevisionByKind) while
+		// polling /actuator/health through the rest of the sequence to 200.
+		var wg sync.WaitGroup
+		stopOther := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopOther:
+					return
+				default:
+					_, _, _ = sendDynamicRawHTTP(t, h, mm, otherReq)
+				}
+			}
+		}()
+
+		for i := 1; i < pollCount; i++ {
+			st, b, _ := sendDynamicRawHTTP(t, h, mm, pollReq)
+			wantSt := http.StatusServiceUnavailable
+			wantBody := fmt.Sprintf(`{"poll":%d,"ready":false}`, i)
+			if i == pollCount-1 {
+				wantSt = http.StatusOK
+				wantBody = fmt.Sprintf(`{"poll":%d,"ready":true}`, i)
+			}
+			if st != wantSt || b != wantBody {
+				close(stopOther)
+				wg.Wait()
+				t.Fatalf("poll %d under concurrent session churn: status=%d body=%q, want %d %q", i, st, b, wantSt, wantBody)
+			}
+		}
+		close(stopOther)
+		wg.Wait()
+
+		// Also run two goroutines concurrently polling /actuator/health under -race.
+		var raceWG sync.WaitGroup
+		for g := 0; g < 2; g++ {
+			raceWG.Add(1)
+			go func() {
+				defer raceWG.Done()
+				for k := 0; k < 4; k++ {
+					st, b, _ := sendDynamicRawHTTP(t, h, mm, pollReq)
+					if st != http.StatusOK || b != fmt.Sprintf(`{"poll":%d,"ready":true}`, pollCount-1) {
+						t.Errorf("concurrent saturated poll: status=%d body=%q", st, b)
+					}
+				}
+			}()
+		}
+		raceWG.Wait()
+	})
+
+	t.Run("presigned_s3_dummy_access_key_unclear_serves_changed_expires_refused", func(t *testing.T) {
+		h := httpint.New(zap.NewNop()).(*httpint.HTTP)
+		u1 := "11111111-1111-4111-8111-000000000011"
+		v1 := "22222222-2222-4222-8222-000000000022"
+		sig1 := "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"
+		sig2 := "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180"
+		sig3 := "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+		recURI := "/bucket/" + u1 + ".bin?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261224%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261224T100001Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=" + sig1 + "&req=" + u1
+		recMock := makeDynHTTPMock("s3-presigned-1", http.MethodGet, "s3.us-east-1.amazonaws.com", recURI, "", "", `{"file":"ok"}`, t1Start)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		mm.SetExactMatching(true)
+		mm.SetFilteredMocks([]*models.Mock{recMock})
+		mm.SetCurrentTestWindow(t1Start, t1End)
+		defer mm.Close()
+
+		// CI replay with dummy AWS_ACCESS_KEY_ID=test: dynamicval judges AKIA...
+		// vs test as Unclear, which must serve rather than refuse.
+		dummyKeyURI := "/bucket/" + v1 + ".bin?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=test%2F20261225%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261225T100001Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=" + sig2 + "&req=" + v1
+		st1, b1, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "s3.us-east-1.amazonaws.com", dummyKeyURI, "", "", nil))
+		if st1 != http.StatusOK || b1 != `{"file":"ok"}` {
+			t.Fatalf("presigned S3 URL with CI dummy access key 'test' must serve: status=%d body=%q", st1, b1)
+		}
+
+		// Changed X-Amz-Expires (300 -> 600) is a plain number (VerdictDifferent)
+		// and must still be refused.
+		mm2 := NewMockManager(nil, nil, zap.NewNop())
+		mm2.SetExactMatching(true)
+		mm2.SetFilteredMocks([]*models.Mock{makeDynHTTPMock("s3-presigned-2", http.MethodGet, "s3.us-east-1.amazonaws.com", recURI, "", "", `{"file":"ok"}`, t1Start)})
+		mm2.SetCurrentTestWindow(t1Start, t1End)
+		defer mm2.Close()
+
+		badExpiresURI := "/bucket/" + v1 + ".bin?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261225%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261225T100001Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=" + sig3 + "&req=" + v1
+		st2, b2, _ := sendDynamicRawHTTP(t, h, mm2, makeRawReq(http.MethodGet, "s3.us-east-1.amazonaws.com", badExpiresURI, "", "", nil))
+		if st2 == http.StatusOK {
+			t.Fatalf("presigned S3 URL with changed X-Amz-Expires=600 must be refused, got 200 body=%q", b2)
+		}
+
+		// Also cover nested presigned URL inside a JSON body field with CI dummy
+		// access key 'test'.
+		recBody := fmt.Sprintf(`{"url":"https://s3.us-east-1.amazonaws.com%s"}`, recURI)
+		liveBody := fmt.Sprintf(`{"url":"https://s3.us-east-1.amazonaws.com%s"}`, dummyKeyURI)
+		mm3 := NewMockManager(nil, nil, zap.NewNop())
+		mm3.SetExactMatching(true)
+		mm3.SetFilteredMocks([]*models.Mock{makeDynHTTPMock("s3-presigned-body", http.MethodPost, "api.local", "/v1/fetch", "application/json", recBody, `{"fetched":true}`, t1Start)})
+		mm3.SetCurrentTestWindow(t1Start, t1End)
+		defer mm3.Close()
+
+		st3, b3, _ := sendDynamicRawHTTP(t, h, mm3, makeRawReq(http.MethodPost, "api.local", "/v1/fetch", "application/json", liveBody, nil))
+		if st3 != http.StatusOK || b3 != `{"fetched":true}` {
+			t.Fatalf("JSON-embedded presigned S3 URL with dummy access key must serve: status=%d body=%q", st3, b3)
 		}
 	})
 }

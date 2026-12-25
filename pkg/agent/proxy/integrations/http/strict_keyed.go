@@ -57,8 +57,9 @@ func (c *uniformKeyedSessionCache) lookup(store integrations.MockMemDb, key stri
 		c.entry = nil
 		e = nil
 	}
+	matched := e != nil && e.store == store && e.key == key && e.outsideRev == outsideRev && e.sessKindRev == sessKindRev && e.winSig == winSig
 	c.mu.Unlock()
-	if e != nil && e.store == store && e.key == key && e.outsideRev == outsideRev && e.sessKindRev == sessKindRev && e.winSig == winSig {
+	if matched {
 		return e, true
 	}
 	return nil, false
@@ -97,24 +98,34 @@ func (c *uniformKeyedSessionCache) pickNext(e *uniformKeyedSessionEntry, mockDb 
 	if idx > 0 && !isSkipped(first) && cs.MockCursorIndex(servedKeyFor(first, false), 2) == 0 {
 		idx = 0
 	}
-	var picked *models.Mock
-	for idx < len(e.sorted) {
-		m := e.sorted[idx]
+	const maxUnservedWindow = 16
+	var picks []*models.Mock
+	firstIdx := -1
+	for i := idx; i < len(e.sorted) && len(picks) < maxUnservedWindow; i++ {
+		m := e.sorted[i]
 		if isSkipped(m) {
-			idx++
+			if firstIdx < 0 {
+				idx = i + 1
+			}
 			continue
 		}
 		cur := cs.MockCursorIndex(servedKeyFor(m, false), 2)
 		if cur <= 0 {
-			picked = m
-			break
+			if firstIdx < 0 {
+				firstIdx = i
+				idx = i
+			}
+			picks = append(picks, m)
+			continue
 		}
-		idx++
+		if firstIdx < 0 {
+			idx = i + 1
+		}
 	}
-	if picked == nil {
+	if len(picks) == 0 {
 		for j := len(e.sorted) - 1; j >= 0; j-- {
 			if !isSkipped(e.sorted[j]) {
-				picked = e.sorted[j]
+				picks = []*models.Mock{e.sorted[j]}
 				idx = j
 				break
 			}
@@ -122,10 +133,10 @@ func (c *uniformKeyedSessionCache) pickNext(e *uniformKeyedSessionEntry, mockDb 
 	}
 	e.nextIdx = idx
 	c.mu.Unlock()
-	if picked == nil {
+	if len(picks) == 0 {
 		return nil
 	}
-	return []*models.Mock{picked}
+	return picks
 }
 
 func (c *uniformKeyedSessionCache) store(e *uniformKeyedSessionEntry) {
@@ -518,7 +529,7 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, bas
 						if cur, ok := h.uniformKeyed.lookup(ukBase, key, ukOutsideRev, ukSessRev, ukWinSig); ok {
 							pick = h.uniformKeyed.pickNext(cur, mockDb, statefulMocks, mockSpentOf(mockDb), spentReaderOf(mockDb))
 						} else {
-							pick = sorted[:1]
+							pick = h.uniformKeyed.pickNext(&uniformKeyedSessionEntry{sorted: sorted}, mockDb, statefulMocks, mockSpentOf(mockDb), spentReaderOf(mockDb))
 						}
 						if len(pick) > 0 {
 							beforeKindRev := ukSR.SessionRevisionByKind(models.HTTP)

@@ -2364,15 +2364,18 @@ func (s *dynamicEvalState) evalPresignedQuerySubset(fieldPath string, rq, lq url
 					if rParts[pi] == lParts[pi] {
 						continue
 					}
+					if pi >= 2 {
+						// Parts 2+ of SigV4/GoogV4 credentials are the target
+						// cloud scope (region, service such as s3/sqs, and
+						// terminator), not the caller access key or date.
+						return nil, s.refuse(refusePathShape, fieldPath+"."+k)
+					}
 					partName := fieldPath + "." + k + ".part" + strconv.Itoa(pi)
 					if pi == 1 {
 						partName = fieldPath + "." + k + ".date"
 					}
 					v, _, reason := dynamicval.MatchFieldValueVerdict(partName, rParts[pi], lParts[pi], opts)
-					if pi != 1 || v == dynamicval.VerdictDifferent {
-						if pi != 1 && v == dynamicval.VerdictAppMinted {
-							continue
-						}
+					if v == dynamicval.VerdictDifferent {
 						return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
 					}
 					if v == dynamicval.VerdictUnclear {
@@ -2395,10 +2398,18 @@ func (s *dynamicEvalState) evalPresignedQuerySubset(fieldPath string, rq, lq url
 				}
 			default:
 				// Fixed signing policy parameters (X-Amz-Expires, X-Amz-Algorithm,
-				// X-Amz-SignedHeaders, Azure sv/sp/sr/etc.) are still judged via
-				// dynamicval and refused unless VerdictAppMinted (never unclear).
-				if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k, rv, lv, opts); v != dynamicval.VerdictAppMinted {
+				// X-Amz-SignedHeaders, Azure sv/sp/sr/etc.) are judged via
+				// dynamicval: VerdictDifferent refuses (e.g. changed X-Amz-Expires
+				// plain numbers), while VerdictUnclear records an unclear notice.
+				v, _, reason := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k, rv, lv, opts)
+				if v == dynamicval.VerdictDifferent {
 					return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+				}
+				if v == dynamicval.VerdictUnclear {
+					sawUnclear = true
+					if unclearWhy == "" {
+						unclearWhy = reason
+					}
 				}
 			}
 		}
