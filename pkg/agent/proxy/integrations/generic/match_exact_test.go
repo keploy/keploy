@@ -163,9 +163,11 @@ func TestUnderExactServingOnlyAnIdenticalExchangeIsServed(t *testing.T) {
 // Under exact serving a one-byte change ("book" -> "booK") is a miss, with
 // nothing consumed: the recording answers its own exchange only, not one
 // near enough. Without exact serving the closest recording answers it.
+// Note (Point 6 / G2): "book" -> "cook" is a 1-byte mutation (Jaccard > 0.99)
+// whose plain-word change dynamicval classifies as VerdictDifferent (refused).
 func TestUnderExactServingAOneByteChangeIsAMiss(t *testing.T) {
-	book, booK := longWireRequest("book"), longWireRequest("booK")
-	if sim := fuzzyCheck(book, booK); sim <= 0.99 {
+	book, cook := longWireRequest("book"), longWireRequest("cook")
+	if sim := fuzzyCheck(book, cook); sim <= 0.99 {
 		t.Fatalf("the changed request is %.4f like the recording; the row needs one above 0.99", sim)
 	}
 	ctx, logger := context.Background(), zap.NewNop()
@@ -173,7 +175,7 @@ func TestUnderExactServingAOneByteChangeIsAMiss(t *testing.T) {
 		for _, on := range []bool{true, false} {
 			var consumed []string
 			db := switchedStore{servedStore{mocks: []*models.Mock{priceMock("mock-book", book, "1250", filtered)}, consumed: &consumed}, &on}
-			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{booK}, db)
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{cook}, db)
 			if err != nil {
 				t.Fatalf("filtered=%v exact=%v: %v", filtered, on, err)
 			}
@@ -186,7 +188,7 @@ func TestUnderExactServingAOneByteChangeIsAMiss(t *testing.T) {
 		}
 	}
 	// Nor is it the answered exchange again: an extra call is an identical one.
-	if n := extraCall([][]byte{booK}, answered{mocks: []*models.Mock{priceMock("mock-book", book, "1250", false)}}); n != 0 {
+	if n := extraCall([][]byte{cook}, answered{mocks: []*models.Mock{priceMock("mock-book", book, "1250", false)}}); n != 0 {
 		t.Fatalf("a one-byte change of the answered exchange is an extra call recorded %d times", n)
 	}
 }
@@ -205,7 +207,7 @@ func (s exactMatchingOnlyStore) ExactMatchingArmed() bool { return s.on }
 // identical exchange, reports exact-matching wording in buildGenericMismatchReport,
 // and arms exact byte specs in newPrefixTrackerFromDb.
 func TestUnderExactMatchingWithoutExactViewAOneByteChangeIsAMiss(t *testing.T) {
-	book, booK := longWireRequest("book"), longWireRequest("booK")
+	book, cook := longWireRequest("book"), longWireRequest("cook")
 	ctx, logger := context.Background(), zap.NewNop()
 	for _, filtered := range []bool{true, false} {
 		for _, on := range []bool{false, true} {
@@ -220,7 +222,7 @@ func TestUnderExactMatchingWithoutExactViewAOneByteChangeIsAMiss(t *testing.T) {
 			if integrations.ExactMatching(db) != on {
 				t.Fatalf("ExactMatching = %v; want %v", integrations.ExactMatching(db), on)
 			}
-			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{booK}, db)
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{cook}, db)
 			if err != nil {
 				t.Fatalf("filtered=%v on=%v: %v", filtered, on, err)
 			}
@@ -231,7 +233,7 @@ func TestUnderExactMatchingWithoutExactViewAOneByteChangeIsAMiss(t *testing.T) {
 				if ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{book}, db); err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "1250" || len(consumed) != 1 {
 					t.Fatalf("filtered=%v on=true: identical request must be served, got ok=%v resp=%v consumed=%v err=%v", filtered, ok, resp, consumed, err)
 				}
-				r := buildGenericMismatchReport(ctx, [][]byte{booK}, db, nil)
+				r := buildGenericMismatchReport(ctx, [][]byte{cook}, db, nil)
 				if !strings.Contains(r.Diff, "exact serving answers only an identical exchange") {
 					t.Fatalf("filtered=%v on=true: mismatch report diff %q lacks exact-matching wording", filtered, r.Diff)
 				}
@@ -401,8 +403,10 @@ func TestAChangedRedactedBufferIsNotAnExtraCall(t *testing.T) {
 	if n := extraCall([][]byte{[]byte("HELLO v2"), []byte(recordedToken), []byte("GET balance")}, db); n != 0 {
 		t.Fatalf("an exchange with changed non-masked piece is an extra call recorded %d times", n)
 	}
-	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte("SHORT_TOKEN"), []byte("GET balance")}, db); n != 0 {
-		t.Fatalf("an exchange with wrong-length token is an extra call recorded %d times", n)
+	// Point 16 (Point 6): a masked token of different length still matches the
+	// answered masked recording (only non-masked diffs or multi-word commands miss).
+	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte("SHORT_TOKEN"), []byte("GET balance")}, db); n != 1 {
+		t.Fatalf("an exchange with different-length masked token is an extra call recorded %d times, want 1", n)
 	}
 	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte(redactedToken), []byte("GET balance")}, db); n != 1 {
 		t.Fatalf("the answered exchange's own bytes again: %d, want an extra call recorded once", n)

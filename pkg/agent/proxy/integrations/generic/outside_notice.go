@@ -26,6 +26,7 @@ type genericCallMode struct {
 	exact          bool
 	outsideSnap    *genericOutsideSnapshot
 	outsideCache   *genericOutsideCache
+	amqpConfirmed  map[uint16]bool
 }
 
 type genericOutsideCacheSlot struct{}
@@ -90,6 +91,7 @@ type genericOutsideCache struct {
 	snap         *genericOutsideSnapshot
 	inFlight     map[uint64]*genericOutsideBuildCall
 	used         map[string]struct{}
+	servedNames  map[string]struct{}
 	deleted      map[string]struct{}
 	promoted     map[string]struct{}
 	builds       int64
@@ -107,6 +109,7 @@ func (c *genericOutsideCache) dropAll() {
 	c.outside = false
 	c.snap = nil
 	c.used = nil
+	c.servedNames = nil
 	c.deleted = nil
 	c.promoted = nil
 	c.mu.Unlock()
@@ -123,12 +126,67 @@ func (c *genericOutsideCache) retainedCount() int {
 		return 0
 	}
 	c.mu.Lock()
-	n := len(c.used) + len(c.deleted) + len(c.promoted)
+	n := len(c.used) + len(c.servedNames) + len(c.deleted) + len(c.promoted)
 	if c.snap != nil {
 		n++
 	}
 	c.mu.Unlock()
 	return n
+}
+
+func markOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) {
+	if db == nil || m == nil || m.Name == "" {
+		return
+	}
+	kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+		return &genericOutsideCache{}
+	})
+	if !ok {
+		return
+	}
+	c := kept.(*genericOutsideCache)
+	ep := outsideNoticeEpoch(db)
+	c.mu.Lock()
+	if !c.armed {
+		c.armed = true
+		c.mu.Unlock()
+		c.armWhenRestaged(db)
+		c.mu.Lock()
+	}
+	if c.stagingEpoch != 0 && ep != c.stagingEpoch {
+		c.servedNames = nil
+		c.stagingEpoch = ep
+	} else if c.stagingEpoch == 0 {
+		c.stagingEpoch = ep
+	}
+	if c.servedNames == nil {
+		c.servedNames = make(map[string]struct{})
+	}
+	if len(c.servedNames) < 4096 {
+		c.servedNames[m.Name] = struct{}{}
+	}
+	c.mu.Unlock()
+}
+
+func isOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) bool {
+	if db == nil || m == nil || m.Name == "" {
+		return false
+	}
+	kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+		return &genericOutsideCache{}
+	})
+	if !ok {
+		return false
+	}
+	c := kept.(*genericOutsideCache)
+	ep := outsideNoticeEpoch(db)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stagingEpoch != 0 && ep != c.stagingEpoch {
+		return false
+	}
+	_, seen := c.servedNames[m.Name]
+	return seen
 }
 
 func (c *genericOutsideCache) isUsed(name string) bool {
@@ -404,6 +462,19 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 			delete(cache.inFlight, rev)
 			if postHasRev && postRev != 0 && postRev == rev && integrations.KeptGeneration(postRev) {
 				if !cache.hasRev || cache.rev != rev || epoch != cache.stagingEpoch {
+					if epoch == cache.stagingEpoch && len(cache.used) > 0 {
+						for name := range cache.used {
+							if integrations.IsOutsidePoolUsed(db, name) {
+								if storeUsed == nil {
+									storeUsed = make(map[string]struct{})
+								}
+								storeUsed[name] = struct{}{}
+							}
+						}
+					}
+					if epoch != cache.stagingEpoch {
+						cache.servedNames = nil
+					}
 					cache.used = storeUsed
 					cache.deleted = nil
 					cache.promoted = nil
@@ -548,7 +619,8 @@ func pickOutsideGenericExact(bucket []*models.Mock, req *sentRequest, refused ma
 			}
 		}
 		if len(m.Noise) > 0 {
-			if !req.isRecorded(m.Spec.GenericRequests, util.NewNoiseChecker(m.Noise), false) {
+			nc := util.NewNoiseChecker(m.Noise)
+			if !req.isRecorded(m.Spec.GenericRequests, nc, false) && !req.isRecordedMasked(m.Spec.GenericRequests, nc) {
 				continue
 			}
 		} else if !req.isRecorded(m.Spec.GenericRequests, nil, true) {

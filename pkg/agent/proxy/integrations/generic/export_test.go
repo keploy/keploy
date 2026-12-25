@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -12,6 +13,10 @@ import (
 // exercise real proxy.MockManager (avoiding an import cycle in package generic).
 func FuzzyMatchForTest(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockDb integrations.MockMemDb) (bool, []models.Payload, error) {
 	return fuzzyMatch(ctx, logger, reqBuff, mockDb)
+}
+
+func FindDynamicValMatchIndexWithOptsForTest(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, baseOpts dynamicval.Options) int {
+	return findDynamicValMatchOutcomeWithOpts(ctx, tcsMocks, reqBuffs, nil, baseOpts, zap.NewNop()).index
 }
 
 // OutsideCacheBuildsForTest returns the number of outside-pool index builds
@@ -25,4 +30,77 @@ func OutsideCacheBuildsForTest(db integrations.MockMemDb) int64 {
 // cache so tests can verify WhenRestaged drops the cache on restage and Close.
 func OutsideCacheRetainedForTest(db integrations.MockMemDb) int {
 	return genericOutsideCacheRetained(db)
+}
+
+// DynamicEchoBoundCountForTest reports the number of currently retained echo
+// bindings in the per-set generic dynamicval cache without re-arming it, so
+// tests can verify WhenRestaged drops the cache immediately upon restaging.
+func DynamicEchoBoundCountForTest(db integrations.MockMemDb) int {
+	if db == nil {
+		return 0
+	}
+	kept, ok := integrations.Keep(db, genericDynamicEchoSlot{}, func() any {
+		return &genericDynamicEchoState{}
+	})
+	if !ok {
+		return 0
+	}
+	return kept.(*genericDynamicEchoState).boundCount()
+}
+
+// DynamicParsedCacheCountForTest reports the number of cached compiled
+// candidate payloads retained in the per-set generic dynamicval cache.
+func DynamicParsedCacheCountForTest(db integrations.MockMemDb) int {
+	if db == nil {
+		return 0
+	}
+	kept, ok := integrations.Keep(db, genericDynamicEchoSlot{}, func() any {
+		return &genericDynamicEchoState{}
+	})
+	if !ok {
+		return 0
+	}
+	return kept.(*genericDynamicEchoState).parsedCount()
+}
+
+// ResetDynamicLiveJSONDecodeCountForTest zeroes the live JSON decode counter
+// used by scale tests to verify live payloads are decoded at most once per call.
+func ResetDynamicLiveJSONDecodeCountForTest() {
+	genericDynamicLiveJSONDecodeCount.Store(0)
+}
+
+// DynamicLiveJSONDecodeCountForTest returns the number of live JSON decodes
+// performed since the last reset.
+func DynamicLiveJSONDecodeCountForTest() int64 {
+	return genericDynamicLiveJSONDecodeCount.Load()
+}
+
+// FindBinaryMatchForTest exposes the released fuzzy binary matcher for
+// apples-to-apples A/B timing comparisons against exact+dynamicval matching.
+func FindBinaryMatchForTest(tcsMocks []*models.Mock, reqBuffs [][]byte, mxSim float64) int {
+	return findBinaryMatch(tcsMocks, reqBuffs, mxSim)
+}
+
+// MatchBipartiteForTest exposes matchBipartiteOutcomes directly so unit tests
+// can exercise pair-check budget, DFS-step budget, immediate left/right
+// partnerless refusal, and mid-flight cancellation without outer array caps.
+func MatchBipartiteForTest(
+	nR, nL int,
+	pairFn func(ri, lj int) (matched bool, dynDiffs int),
+	canceled func() bool,
+) bool {
+	_, _, st := matchBipartiteOutcomes(nR, nL, func(ri, lj int) genericBipartiteOutcome {
+		m, d := pairFn(ri, lj)
+		return genericBipartiteOutcome{matched: m, dynDiffs: d}
+	}, canceled, nil)
+	return st == bipartiteMatched
+}
+
+// JudgeGenericPairForTest runs the closed-list generic verdict judge on a
+// recorded/live byte pair and returns (kind, reason, place) where kind is
+// "same", "app_made", "unclear", or "different". Every "different" verdict is
+// guaranteed to carry a non-empty closed-list reason and place.
+func JudgeGenericPairForTest(ctx context.Context, recRaw, liveRaw []byte, opts dynamicval.Options) (kind, reason, place string) {
+	v := judgeGenericPair(ctx, recRaw, liveRaw, opts)
+	return v.kind.String(), string(v.reason), v.place
 }
