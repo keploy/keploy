@@ -34,9 +34,9 @@ func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 		len(rec) > maxDurationTextLen || len(live) > maxDurationTextLen {
 		return durationTextNone
 	}
-	fieldIsSetting := isDurationSettingFieldName(fieldName)
-	fieldIsDuration := !fieldIsSetting && isDurationTextFieldName(fieldName)
-	sawSetting := fieldIsSetting
+	fieldChecked := false
+	fieldIsDuration := false
+	sawSetting := false
 	hasUnguardedBareIntS := false
 
 	r, l := 0, 0
@@ -103,6 +103,11 @@ func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 		lSpanLen, lBareIntS, okL := parseDurationSpanPrefix(live[startL:])
 		if !okR || !okL {
 			return durationTextNone
+		}
+		if !fieldChecked {
+			fieldChecked = true
+			fieldIsDuration = isDurationTextFieldName(fieldName)
+			sawSetting = !fieldIsDuration && isDurationSettingFieldName(fieldName)
 		}
 		if !sawSetting && (hasDurationSettingPrefix(rec, startR) || hasDurationSettingPrefix(live, startL)) {
 			sawSetting = true
@@ -201,6 +206,9 @@ func parseDurationSpanPrefix(s string) (spanLen int, bareIntS bool, ok bool) {
 	}
 	unit := string(buf[:uLen])
 	if !isDurationUnitToken(unit) {
+		return 0, false, false
+	}
+	if (unit == "us" || unit == "ns") && s[i:uEnd] != unit {
 		return 0, false, false
 	}
 	return uEnd, !hasDot && unit == "s", true
@@ -338,11 +346,11 @@ scanWord:
 	return s[i:end], i
 }
 
-// hasDurationSettingPrefix reports whether the phrase immediately preceding a
-// differing duration span is an explicit setting prefix ("limit", "ttl",
-// "threshold", "expires in", or "retry after").
+// hasDurationSettingPrefix reports whether the last identifier word immediately
+// preceding a differing duration span is an explicit setting keyword ("limit",
+// "ttl", or "threshold").
 func hasDurationSettingPrefix(s string, pos int) bool {
-	tok, nextPos := readPrevIdentToken(s, pos)
+	tok, _ := readPrevIdentToken(s, pos)
 	if tok == "" {
 		return false
 	}
@@ -350,29 +358,8 @@ func hasDurationSettingPrefix(s string, pos int) bool {
 	if len(words) == 0 {
 		return false
 	}
-	for _, w := range words {
-		if w == "limit" || w == "ttl" || w == "threshold" {
-			return true
-		}
-	}
-	if len(words) == 1 && words[0] == "in" {
-		prevTok, _ := readPrevIdentToken(s, nextPos)
-		prevWords := splitIdentifierWords(prevTok)
-		if len(prevWords) > 0 {
-			last := prevWords[len(prevWords)-1]
-			if last == "expires" || last == "expire" {
-				return true
-			}
-		}
-	}
-	if len(words) == 1 && words[0] == "after" {
-		prevTok, _ := readPrevIdentToken(s, nextPos)
-		prevWords := splitIdentifierWords(prevTok)
-		if len(prevWords) > 0 && prevWords[len(prevWords)-1] == "retry" {
-			return true
-		}
-	}
-	return false
+	last := words[len(words)-1]
+	return last == "limit" || last == "ttl" || last == "threshold"
 }
 
 func isCurrencyNumber(s string) bool {

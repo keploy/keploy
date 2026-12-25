@@ -233,6 +233,8 @@ func TestDurationText_CounterRow1_OtherUnitWords(t *testing.T) {
 		{"bytes", "100 bytes", "124 bytes"},
 		{"clock_am", "10 AM", "11 AM"},
 		{"italian_date", "24 dicembre", "25 dicembre"},
+		{"shoe_size_US", "10 US", "11 US"},
+		{"uppercase_NS", "10 NS", "12 NS"},
 	}
 	for _, tc := range notMeasuredUnclear {
 		t.Run("not_measured_"+tc.name, func(t *testing.T) {
@@ -370,8 +372,6 @@ func TestDurationText_CounterRow2_SettingColumnsAndPrefixes(t *testing.T) {
 		{"text_prefix_limit_empty", "", "limit 10 ms", "limit 20 ms"},
 		{"text_prefix_ttl", "note", "ttl 10 s", "ttl 20 s"},
 		{"text_prefix_threshold", "note", "threshold 10 ms", "threshold 20 ms"},
-		{"text_prefix_expires_in", "note", "expires in 10 s", "expires in 20 s"},
-		{"text_prefix_retry_after", "note", "retry after 10 ms", "retry after 20 ms"},
 		{"text_prefix_parenthesized_limit_changed", "log", "query ran in 10 ms (limit 50 ms)", "query ran in 10 ms (limit 100 ms)"},
 		{"json_limit_key", "payload", `{"limit":"10 ms"}`, `{"limit":"20 ms"}`},
 	}
@@ -404,6 +404,15 @@ func TestDurationText_CounterRow2_SettingColumnsAndPrefixes(t *testing.T) {
 		{"wait_and_exec", "log", "wait=4ms exec=10ms", "wait=6ms exec=12ms"},
 		{"timeout_after_error", "log", "timeout after 5003 ms", "timeout after 5001 ms"},
 		{"retry_in_jitter", "log", "retry in 312 ms", "retry in 287 ms"},
+		{"col_config_load_time", "config_load_time", "12.4ms", "15.1ms"},
+		{"col_policy_eval_time", "policy_eval_time", "0.42ms", "0.51ms"},
+		{"col_config_reload_duration", "config_reload_duration", "1.24s", "1.31s"},
+		{"col_retention_job_duration", "retention_job_duration", "2.1 s", "2.4 s"},
+		{"col_timeout_elapsed", "timeout_elapsed", "500 ms", "520 ms"},
+		{"log_rate_limit_wait", "log", "rate_limit_wait=1.2ms", "rate_limit_wait=1.9ms"},
+		{"text_expires_in_seconds", "note", "Access token expires in 3598 seconds", "Access token expires in 3597 seconds"},
+		{"text_retry_after_jitter", "note", "rate limited, retry after 312 ms", "rate limited, retry after 287 ms"},
+		{"text_expires_in_short", "note", "expires in 10 s", "expires in 20 s"},
 	}
 
 	for _, tc := range telemetryMeasured {

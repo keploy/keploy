@@ -6074,15 +6074,18 @@ afterCompactDateCheck:
 	bothJSONText := depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
 		hasJSONContainerPrefix(recVal) && hasJSONContainerPrefix(liveVal) &&
 		isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal))
-	inboundFieldLive := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
-		len(liveVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, liveVal)
 	durTextClass := durationTextNone
 	if !inboundFieldRec && !isMeasuredPair && !bothJSONText {
 		durTextClass = classifyDurationTextDiff(opts.FieldName, recVal, liveVal)
 	}
-	isKnownOutside := len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
-		(callKnownFn(opts.IsKnownValue, recVal) || callKnownFn(opts.IsKnownValue, liveVal))
-	isMeasuredDurationText := durTextClass == durationTextMeasured && !inboundFieldLive && !isKnownOutside
+	isMeasuredDurationText := false
+	if durTextClass == durationTextMeasured {
+		inboundFieldLive := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
+			len(liveVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, liveVal)
+		isKnownOutside := len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
+			(callKnownFn(opts.IsKnownValue, recVal) || callKnownFn(opts.IsKnownValue, liveVal))
+		isMeasuredDurationText = !inboundFieldLive && !isKnownOutside
+	}
 	durTextCanBypassKnown := isMeasuredDurationText && !opts.IndexIncomplete
 	isProcessIDPair := !inboundFieldRec && len(recVal) >= 1 && len(recVal) <= 10 &&
 		len(liveVal) >= 1 && len(liveVal) <= 10 &&
