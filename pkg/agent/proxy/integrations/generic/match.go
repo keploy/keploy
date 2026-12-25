@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -184,8 +185,69 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				nowClock := integrations.AppClockNow(mockDb, time.Now())
 				outsideClockDate := reqBuffContainsDateCandidate(reqBuff) &&
 					(poolHasClockShiftedDate(snap.filtered, reqBuff, nowClock) || poolHasClockShiftedDate(snap.unfiltered, reqBuff, nowClock))
+				outsideWrite := isGenericOutsideWriteRequest(mockDb, reqBuff)
 				sentReq := newSentRequest(reqBuff)
 				var matched *models.Mock
+				if outsideWrite {
+					// Changed writes outside a test may ONLY be answered by an
+					// exact/masked match OR an UNUSED recording belonging to no
+					// test (neither by file nor by window) with a clear unique
+					// fewest-differing-values winner; never reuse spent mocks,
+					// never touch test-owned filtered mocks on drift, and never
+					// fall back to binary similarity.
+					exactCandidate := pickOutsideGenericExact(snap.filteredByKey[reqKey], sentReq, refused, cache, 1)
+					if exactCandidate == nil && len(snap.unkeyedFiltered) > 0 {
+						exactCandidate = pickOutsideGenericExact(snap.unkeyedFiltered, sentReq, refused, cache, 1)
+					}
+					if exactCandidate == nil {
+						exactCandidate = pickOutsideGenericExact(snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0)
+					}
+					if exactCandidate == nil && len(snap.filteredByKey[reqKey]) > 0 {
+						exactCandidate = pickOutsideGenericExact(snap.filteredByKey[reqKey], sentReq, refused, cache, 2)
+					}
+					if exactCandidate == nil && len(snap.unkeyedUnfiltered) > 0 {
+						exactCandidate = pickOutsideGenericExact(snap.unkeyedUnfiltered, sentReq, refused, cache, 0)
+					}
+					if exactCandidate == nil && len(snap.unkeyedFiltered) > 0 {
+						exactCandidate = pickOutsideGenericExact(snap.unkeyedFiltered, sentReq, refused, cache, 2)
+					}
+					if exactCandidate != nil && outsideClockDate && deferLiteralExactForClockShift(exactCandidate, reqBuff, nowClock) {
+						exactCandidate = nil
+					}
+					matched = exactCandidate
+					if matched == nil && len(snap.unfiltered) > 0 {
+						if !dynBaseOptsReady {
+							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+							dynBaseOptsReady = true
+						}
+						matched = matchOutsideChangedWrite(ctx, mockDb, reqBuff, snap.unfiltered, refused, cache, dynBaseOpts)
+					}
+					if matched != nil {
+						if err := ctx.Err(); err != nil {
+							return false, nil, err
+						}
+						responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+						copy(responseMock, matched.Spec.GenericResponses)
+						updatedMock := *matched
+						updatedMock.TestModeInfo.IsFiltered = false
+						updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+						if !consumeGenericMock(serving, mockDb, matched, &updatedMock, true, false) {
+							markRefused(&refused, matched)
+							continue
+						}
+						cache.markUsed(matched.Name)
+						if matched.TestModeInfo.IsFiltered {
+							cache.markPromoted(matched.Name)
+						}
+						markOutsideServedOnDB(mockDb, matched)
+						stateServed(ctx, matched, reqBuff)
+						if outside && !isExactOrMaskedMatch(matched, reqBuff) {
+							noteGenericOutsideServe(logger, mockDb, updatedMock.Name)
+						}
+						return true, responseMock, nil
+					}
+					return false, nil, nil
+				}
 				if outsideClockDate && len(snap.filtered) > 0 {
 					ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1)
 					if len(ordered) > 0 {
@@ -1198,6 +1260,36 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					return true, responseMock, nil
 				}
 				if outside || integrations.OutsideTestView(mockDb) {
+					if isGenericOutsideWriteRequest(mockDb, reqBuff) {
+						if len(bgUnfiltered) > 0 {
+							if !dynBaseOptsReady {
+								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+								dynBaseOptsReady = true
+							}
+							if matched := matchOutsideChangedWrite(ctx, mockDb, reqBuff, bgUnfiltered, refused, nil, dynBaseOpts); matched != nil {
+								if err := ctx.Err(); err != nil {
+									return false, nil, err
+								}
+								responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+								copy(responseMock, matched.Spec.GenericResponses)
+								updatedMock := *matched
+								updatedMock.TestModeInfo.IsFiltered = false
+								updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+								if !consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false) {
+									markRefused(&refused, matched)
+									continue
+								}
+								markOutsideServedOnDB(mockDb, matched)
+								stateServed(ctx, matched, reqBuff)
+								noteGenericBgServed(logger, mockDb, matched)
+								if outside && !isExactOrMaskedMatch(matched, reqBuff) {
+									noteGenericOutsideServe(logger, mockDb, updatedMock.Name)
+								}
+								return true, responseMock, nil
+							}
+						}
+						return false, nil, nil
+					}
 					if len(bgUnfiltered) > 0 && poolHasClockShiftedDate(bgUnfiltered, reqBuff, nowClock) {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
@@ -1634,6 +1726,56 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				return false, nil, nil
 			}
 
+			if outside && genericExactMatching(mockDb) && isGenericOutsideWriteRequest(mockDb, reqBuff) {
+				nowClock := integrations.AppClockNow(mockDb, time.Now())
+				outsideClockDate := reqBuffContainsDateCandidate(reqBuff) &&
+					(poolHasClockShiftedDate(filteredMocks, reqBuff, nowClock) || poolHasClockShiftedDate(unfilteredMocks, reqBuff, nowClock))
+				var matched *models.Mock
+				if idx, _ := findExactMatchOutcome(filteredMocks, reqBuff, true); idx != -1 {
+					cand := filteredMocks[idx]
+					if !outsideClockDate || !deferLiteralExactForClockShift(cand, reqBuff, nowClock) {
+						matched = cand
+					}
+				}
+				if matched == nil {
+					if idx, _ := findExactMatchOutcome(unfilteredMocks, reqBuff, true); idx != -1 {
+						cand := unfilteredMocks[idx]
+						if !outsideClockDate || !deferLiteralExactForClockShift(cand, reqBuff, nowClock) {
+							matched = cand
+						}
+					}
+				}
+				if matched == nil && len(unfilteredMocks) > 0 {
+					if !dynBaseOptsReady {
+						dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+						dynBaseOptsReady = true
+					}
+					matched = matchOutsideChangedWrite(ctx, mockDb, reqBuff, unfilteredMocks, refused, nil, dynBaseOpts)
+				}
+				if matched != nil {
+					if err := ctx.Err(); err != nil {
+						return false, nil, err
+					}
+					responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+					copy(responseMock, matched.Spec.GenericResponses)
+					updatedMock := *matched
+					updatedMock.TestModeInfo.IsFiltered = false
+					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+					if !consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false) {
+						markRefused(&refused, matched)
+						continue
+					}
+					markOutsideServedOnDB(mockDb, matched)
+					stateServed(ctx, matched, reqBuff)
+					noteGenericBgServed(logger, mockDb, matched)
+					if !isExactOrMaskedMatch(matched, reqBuff) {
+						noteGenericOutsideServe(logger, mockDb, updatedMock.Name)
+					}
+					return true, responseMock, nil
+				}
+				return false, nil, nil
+			}
+
 			index, _ := findExactMatchOutcome(filteredMocks, reqBuff, false)
 			if index == -1 {
 				index = findBinaryMatch(filteredMocks, reqBuff, 0.9)
@@ -1712,6 +1854,230 @@ func isGenericReadRequestWithDB(mockDb integrations.MockMemDb, reqBuff [][]byte)
 		return true
 	}
 	return isKnownPreparedSelectExecute(mockDb, reqBuff)
+}
+
+// isGenericOutsideWriteRequest reports whether reqBuff is a recognized
+// mutating write across protocols carried by the generic parser (MQTT PUBLISH,
+// STOMP SEND, AMQP 0-9-1 Basic.Publish, LDAP Add/Modify/Delete/ModifyDN, CQL
+// write QUERY/BATCH or non-SELECT EXECUTE, Bolt write RUN, Memcached mutators,
+// or SQL/JSON write verbs). Opaque non-write frames return false so existing
+// outside-test startup/session protocols keep their released behavior.
+func isGenericOutsideWriteRequest(mockDb integrations.MockMemDb, reqBuff [][]byte) bool {
+	if len(reqBuff) == 0 || isGenericReadRequestWithDB(mockDb, reqBuff) {
+		return false
+	}
+	const maxInspect = 65536
+	total := totalBytes(reqBuff)
+	var buf []byte
+	for _, ch := range reqBuff {
+		if len(buf) >= maxInspect {
+			break
+		}
+		remain := maxInspect - len(buf)
+		if len(ch) > remain {
+			buf = append(buf, ch[:remain]...)
+			break
+		}
+		buf = append(buf, ch...)
+	}
+	if len(buf) == 0 {
+		return false
+	}
+	if startsWithMQTTPublishPacket(buf) || startsWithSTOMPSendFrame(buf) {
+		return true
+	}
+	if frames, ok := parseAMQP091Frames(buf); ok {
+		for _, f := range frames {
+			if f.frameType == 1 && len(f.payload) >= 4 && f.payload[0] == 0x00 && f.payload[1] == 0x3c && f.payload[2] == 0x00 && f.payload[3] == 0x28 {
+				return true
+			}
+		}
+	}
+	if op, ok := parseLDAPBERRequestOp(buf); ok && (op == 0x66 || op == 0x68 || op == 0x4a || op == 0x6c) {
+		return true
+	}
+	cql := buf
+	if inner, ok := unwrapCassandraV5Frames(buf); ok {
+		cql = inner
+	}
+	if op, ok := parseCassandraRequestOpcode(cql); ok {
+		if op == 0x0d { // CQL BATCH
+			return true
+		}
+		if op == 0x07 && len(cql) >= 13 { // CQL QUERY with explicit mutating DML/DDL verb
+			qLen := int(binary.BigEndian.Uint32(cql[9:13]))
+			if qLen > 0 && 13+qLen <= len(cql) {
+				qLine := stripLeadingSQLComments(string(cql[13 : 13+qLen]))
+				if qFields := strings.Fields(qLine); len(qFields) > 0 {
+					switch strings.ToLower(qFields[0]) {
+					case "insert", "update", "delete", "batch", "create", "drop", "alter", "truncate":
+						return true
+					}
+				}
+			}
+		}
+	}
+	if msgs, ok := parseBoltPackStreamMessages(buf); ok && len(msgs) > 0 {
+		for _, m := range msgs {
+			if m.tag == 0x10 && len(m.fields) > 0 {
+				if cypher, okStr := m.fields[0].(string); okStr {
+					for _, tok := range strings.Fields(strings.ToUpper(cypher)) {
+						switch tok {
+						case "CREATE", "MERGE", "SET", "DELETE", "DETACH", "REMOVE":
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	trimmed := bytes.TrimSpace(trimIncompleteUTF8Tail(buf, total))
+	if len(trimmed) == 0 || !utf8.Valid(trimmed) {
+		return false
+	}
+	isWriteVerb := func(v string) bool {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "insert", "update", "delete", "upsert", "replace", "merge",
+			"create", "drop", "alter", "truncate",
+			"set", "add", "append", "prepend", "cas", "incr", "decr", "touch", "flush_all",
+			"put", "patch", "publish", "send", "del", "remove",
+			"lpush", "rpush", "hset", "sadd", "zadd":
+			return true
+		}
+		return false
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]any
+		if json.Unmarshal(trimmed, &obj) == nil && obj != nil {
+			for _, k := range []string{"op", "operation", "action", "method", "cmd", "command", "type", "query"} {
+				if raw, ok := obj[k]; ok {
+					if s, ok := raw.(string); ok {
+						if isWriteVerb(s) {
+							return true
+						}
+						if fields := strings.Fields(s); len(fields) > 0 && isWriteVerb(fields[0]) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	line := stripLeadingSQLComments(string(trimmed))
+	if nl := strings.IndexAny(line, "\r\n"); nl >= 0 {
+		line = line[:nl]
+	}
+	fields := strings.Fields(line)
+	return len(fields) > 0 && isWriteVerb(fields[0])
+}
+
+// genericOutsideMockBelongsToNoTest reports whether m belongs to no test,
+// neither by mapping/filter/worker scope nor by its recorded test window.
+func genericOutsideMockBelongsToNoTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	if m.TestModeInfo.IsFiltered {
+		return false
+	}
+	if integrations.IsWorkerScopeMock(mockDb, m.Name) {
+		return false
+	}
+	if to, ok := mockDb.(integrations.TestOwnership); ok {
+		if owned, known := to.OwnedByTest(m); known && owned {
+			return false
+		}
+	}
+	if pool, known := integrations.InPool(mockDb, m); known && !pool {
+		return false
+	}
+	if tw, ok := mockDb.(integrations.TestWindows); ok && !m.Spec.ReqTimestampMock.IsZero() {
+		if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known && inside {
+			return false
+		}
+	}
+	return true
+}
+
+// matchOutsideChangedWrite enforces the outside-test changed-write rule:
+// only an UNUSED recording belonging to no test (neither by file nor by window)
+// may answer a changed write outside a test, selecting the unique candidate
+// with the fewest differing values and refusing when none fits or when two or
+// more candidates tie at the minimum differing count.
+func matchOutsideChangedWrite(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	unfiltered []*models.Mock,
+	refused map[any]struct{},
+	cache *genericOutsideCache,
+	baseOpts dynamicval.Options,
+) *models.Mock {
+	if len(unfiltered) == 0 || (ctx != nil && ctx.Err() != nil) {
+		return nil
+	}
+	liveRaw := joinChunksBounded(reqBuff, totalBytes(reqBuff))
+	livePrep := getOrPrepareLivePayload(ctx, liveRaw)
+	if livePrep == nil {
+		return nil
+	}
+	echo, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
+	var best *models.Mock
+	bestDiffs := -1
+	bestEqual := -1
+	tieCount := 0
+	work := 0
+	for i, m := range unfiltered {
+		if i&63 == 0 && ctx != nil && ctx.Err() != nil {
+			return nil
+		}
+		if m == nil || len(m.Spec.GenericRequests) == 0 {
+			continue
+		}
+		if !genericOutsideMockBelongsToNoTest(mockDb, m) {
+			continue
+		}
+		if _, skip := refused[genericRefusedKey(m)]; skip {
+			continue
+		}
+		if cache != nil && (cache.isDeleted(m.Name) || cache.isUsed(m.Name)) {
+			continue
+		}
+		if integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m) || wasBgMockServed(mockDb, m) {
+			continue
+		}
+		recPrep := echo.getOrPrepareCandidate(m, echoEpoch)
+		if recPrep == nil {
+			continue
+		}
+		opts := baseOpts
+		opts.RecordedAt = m.Spec.ReqTimestampMock
+		var candNoise *util.NoiseChecker
+		if len(m.Noise) > 0 {
+			candNoise = util.NewNoiseChecker(m.Noise)
+		}
+		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &work)
+		if res.aborted {
+			return nil
+		}
+		if !res.matched {
+			continue
+		}
+		diffs := res.dynCount + res.unclearCount
+		if best == nil || diffs < bestDiffs || (diffs == bestDiffs && res.equalLeafCount > bestEqual) {
+			bestDiffs = diffs
+			bestEqual = res.equalLeafCount
+			best = m
+			tieCount = 1
+		} else if diffs == bestDiffs && res.equalLeafCount == bestEqual {
+			tieCount++
+		}
+	}
+	if tieCount != 1 {
+		return nil
+	}
+	return best
 }
 
 // isGenericReadRequest reports whether reqBuff is a recognized idempotent read

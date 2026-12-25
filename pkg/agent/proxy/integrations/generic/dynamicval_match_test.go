@@ -9748,3 +9748,205 @@ func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *t
 		}
 	})
 }
+
+func TestGenericStrict_OutsideTestChangedWriteOnlyUnusedUnownedClearWinner(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	mkOutsideMock := func(name string, req, resp string, lifetime models.Lifetime, filtered bool, ts time.Time) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: ts,
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString([]byte(req))}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: resp}}}},
+			},
+			TestModeInfo: models.TestModeInfo{
+				IsFiltered: filtered,
+				Lifetime:   lifetime,
+			},
+		}
+	}
+	setupOutsideMM := func(t *testing.T, pool []*models.Mock) *proxy.MockManager {
+		t.Helper()
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow(nil, pool, models.BaseTime, recAt.Add(2*time.Hour))
+		names := make([]string, len(pool))
+		for i, m := range pool {
+			names[i] = m.Name
+		}
+		mm.ServeExactPool(models.PoolKeyNone, names)
+		return mm
+	}
+
+	// 1. Already-used unowned write outside a test MUST NOT answer a second
+	// changed write (no reuse of spent gap write recordings).
+	t.Run("used_unowned_write_refused_on_second_changed_write", func(t *testing.T) {
+		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
+		mGap := mkOutsideMock("gap-write-1",
+			"INSERT INTO worker_jobs "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e OK",
+			"ack-gap-1", models.LifetimeSession, false, recAt)
+		mm := setupOutsideMM(t, []*models.Mock{mGap})
+
+		// First changed write consumes the unused unowned gap mock.
+		live1 := []byte("INSERT INTO worker_jobs " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live1}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-gap-1" {
+			t.Fatalf("first changed write against unused unowned mock MUST serve: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+		// Second changed write MUST be refused because gap-write-1 is already used.
+		live2 := []byte("INSERT INTO worker_jobs " + pad + " 7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live2}, mm); err == nil && ok {
+			t.Fatalf("second changed write outside a test MUST NOT reuse spent gap mock, got resp=%v", resp)
+		}
+	})
+
+	// 2. Test-owned write (LifetimePerTest / IsFiltered=true) exposed at app
+	// start MUST NOT answer a changed write outside a test.
+	t.Run("test_owned_write_refused_for_changed_write_outside_test", func(t *testing.T) {
+		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
+		mOwned := mkOutsideMock("test-owned-write",
+			"INSERT INTO orders "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e PAID",
+			"ack-owned", models.LifetimePerTest, true, recAt)
+		mm := setupOutsideMM(t, []*models.Mock{mOwned})
+
+		liveChanged := []byte("INSERT INTO orders " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 PAID")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveChanged}, mm); err == nil && ok {
+			t.Fatalf("test-owned mock MUST NOT answer a changed write outside a test, got resp=%v", resp)
+		}
+	})
+
+	// 3. Multiple unused unowned writes: clear fewest-differing-values winner
+	// serves; ambiguous tie at minimum differing values or business change refuses.
+	t.Run("fewest_differing_values_serves_and_tie_or_business_change_refuses", func(t *testing.T) {
+		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
+		m1Diff := mkOutsideMock("unowned-1diff",
+			"INSERT INTO jobs "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e 2026-12-25T10:00:00Z OK",
+			"ack-1diff", models.LifetimeSession, false, recAt)
+		m2Diff := mkOutsideMock("unowned-2diff",
+			"INSERT INTO jobs "+pad+" 4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d 2026-12-24T10:00:00Z OK",
+			"ack-2diff", models.LifetimeSession, false, recAt.Add(time.Second))
+		mmClear := setupOutsideMM(t, []*models.Mock{m2Diff, m1Diff})
+		liveClear := []byte("INSERT INTO jobs " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 2026-12-25T10:00:00Z OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveClear}, mmClear); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-1diff" {
+			t.Fatalf("clear fewest-differing-values winner MUST serve ack-1diff, got ok=%v err=%v resp=%v", ok, err, resp)
+		}
+
+		// Ambiguous tie: two unused unowned writes each differing in 1 field -> REFUSE.
+		mTie1 := mkOutsideMock("unowned-tie-1",
+			"INSERT INTO jobs "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e OK",
+			"ack-tie-1", models.LifetimeSession, false, recAt)
+		mTie2 := mkOutsideMock("unowned-tie-2",
+			"INSERT INTO jobs "+pad+" 4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d OK",
+			"ack-tie-2", models.LifetimeSession, false, recAt.Add(time.Second))
+		mmTie := setupOutsideMM(t, []*models.Mock{mTie1, mTie2})
+		liveTie := []byte("INSERT INTO jobs " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTie}, mmTie); err == nil && ok {
+			t.Fatalf("ambiguous tie between two unused unowned writes MUST refuse, got resp=%v", resp)
+		}
+
+		// Changed business value (PAID -> REFUNDED) on unused unowned write -> REFUSE.
+		mBiz := mkOutsideMock("unowned-biz",
+			"INSERT INTO orders "+pad+" PAID",
+			"ack-biz", models.LifetimeSession, false, recAt)
+		mmBiz := setupOutsideMM(t, []*models.Mock{mBiz})
+		liveBiz := []byte("INSERT INTO orders " + pad + " REFUNDED")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveBiz}, mmBiz); err == nil && ok {
+			t.Fatalf("changed business value PAID->REFUNDED on outside-test write MUST refuse, got resp=%v", resp)
+		}
+	})
+
+	// 4. Unowned startup/gap data write (IsFiltered=false, LifetimePerTest,
+	// outside recorded test windows) serves once; a recording inside a recorded
+	// test window (even with IsFiltered=false) is refused; and Door (2)
+	// (!useOutsidePool clock-shifted bgUnfiltered) also refuses spent reuse.
+	t.Run("window_owned_refused_unowned_startup_serves_and_door2_refuses_spent", func(t *testing.T) {
+		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
+		testWinStart := recAt.Add(10 * time.Minute)
+		testWinEnd := recAt.Add(20 * time.Minute)
+
+		// Startup data write with default LifetimePerTest outside any test window MUST serve once.
+		mStartup := mkOutsideMock("startup-write-1",
+			"INSERT INTO boot_events "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e OK",
+			"ack-startup-1", models.LifetimePerTest, false, recAt)
+		mmStartup := setupOutsideMM(t, []*models.Mock{mStartup})
+		mmStartup.SeedRecordedWindows([]models.TestWindow{{Start: testWinStart, End: testWinEnd}})
+		liveStart := []byte("INSERT INTO boot_events " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveStart}, mmStartup); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-startup-1" {
+			t.Fatalf("unowned startup data write outside test windows MUST serve ack-startup-1: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+
+		// Recording whose timestamp falls inside a recorded test window (even
+		// with IsFiltered=false) MUST NOT answer an outside-test changed write.
+		mInWin := mkOutsideMock("in-window-write",
+			"INSERT INTO orders "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e PAID",
+			"ack-in-win", models.LifetimePerTest, false, testWinStart.Add(time.Minute))
+		mmInWin := setupOutsideMM(t, []*models.Mock{mInWin})
+		mmInWin.SeedRecordedWindows([]models.TestWindow{{Start: testWinStart, End: testWinEnd}})
+		liveInWin := []byte("INSERT INTO orders " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 PAID")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveInWin}, mmInWin); err == nil && ok {
+			t.Fatalf("recording inside a recorded test window MUST NOT answer changed write outside test, got resp=%v", resp)
+		}
+
+		// Background JSON POST poll is NOT classified as a mutating write (stays repeatable).
+		mPoll := mkOutsideMock("bg-post-poll",
+			`{"method":"POST /poll","pad":"`+pad+`","reqId":"9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e"}`,
+			"poll-ok", models.LifetimeSession, false, recAt)
+		mmPoll := setupOutsideMM(t, []*models.Mock{mPoll})
+		livePoll1 := []byte(`{"method":"POST /poll","pad":"` + pad + `","reqId":"3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30"}`)
+		livePoll2 := []byte(`{"method":"POST /poll","pad":"` + pad + `","reqId":"7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d"}`)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{livePoll1}, mmPoll); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "poll-ok" {
+			t.Fatalf("first POST poll outside test MUST serve poll-ok: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{livePoll2}, mmPoll); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "poll-ok" {
+			t.Fatalf("second POST poll outside test MUST remain repeatable: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+
+		// Door (2) (!useOutsidePool): outside-test view with clock-shifted date
+		// on bgUnfiltered MUST serve unused once and refuse a second changed write.
+		mDoor2 := mkOutsideMock("door2-date-write",
+			"INSERT INTO daily_log "+pad+" 2026-12-24 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e OK",
+			"ack-door2", models.LifetimeSession, false, recAt)
+		mmBase := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmBase.Close)
+		door2DB := &outsideDoor2DateDB{
+			MockMemDb:  mmBase,
+			base:       mmBase,
+			unfiltered: []*models.Mock{mDoor2},
+			now:        liveNow,
+		}
+		liveD2a := []byte("INSERT INTO daily_log " + pad + " 2026-12-25 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveD2a}, door2DB); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-door2" {
+			t.Fatalf("Door (2) first changed write against unused unowned mock MUST serve ack-door2: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+		liveD2b := []byte("INSERT INTO daily_log " + pad + " 2026-12-25 7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveD2b}, door2DB); err == nil && ok {
+			t.Fatalf("Door (2) second changed write MUST NOT reuse spent bgUnfiltered mock, got resp=%v", resp)
+		}
+	})
+}
+
+type outsideDoor2DateDB struct {
+	integrations.MockMemDb
+	base       *proxy.MockManager
+	unfiltered []*models.Mock
+	now        time.Time
+}
+
+func (d *outsideDoor2DateDB) GetFilteredMocks() ([]*models.Mock, error)           { return nil, nil }
+func (d *outsideDoor2DateDB) GetUnFilteredMocks() ([]*models.Mock, error)         { return d.unfiltered, nil }
+func (d *outsideDoor2DateDB) GetSessionMocks() ([]*models.Mock, error)            { return d.unfiltered, nil }
+func (d *outsideDoor2DateDB) GetPerTestMocksInWindow() ([]*models.Mock, error)    { return nil, nil }
+func (d *outsideDoor2DateDB) UpdateUnFilteredMock(old, newMock *models.Mock) bool { return true }
+func (d *outsideDoor2DateDB) Keep(slot any, mk func() any) (any, bool)            { return d.base.Keep(slot, mk) }
+func (d *outsideDoor2DateDB) WhenRestaged(slot any, release func()) {
+	d.base.WhenRestaged(slot, release)
+}
+func (d *outsideDoor2DateDB) ExactMatchingArmed() bool                { return true }
+func (d *outsideDoor2DateDB) OutsideTestView() (bool, bool)           { return true, true }
+func (d *outsideDoor2DateDB) InBackground(string) bool                { return true }
+func (d *outsideDoor2DateDB) AppClockNow(time.Time) (time.Time, bool) { return d.now, true }

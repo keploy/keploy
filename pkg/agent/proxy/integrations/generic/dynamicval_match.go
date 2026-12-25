@@ -2893,6 +2893,7 @@ type genericDynamicFit struct {
 	softBoltBookmarks         bool
 	exactLiteral              bool
 	unclearCount              int
+	dynCount                  int
 	mostlyDiffTextCount       int
 	sameTemplateDiffDateCount int
 	sameDistDateCount         int
@@ -4424,6 +4425,7 @@ type dynamicMatchResult struct {
 	softBoltBookmarks         bool
 	exactLiteral              bool
 	unclearCount              int
+	dynCount                  int
 	mostlyDiffTextCount       int
 	sameTemplateDiffDateCount int
 	sameDistDateCount         int
@@ -5365,6 +5367,7 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		softDateUnclear:           sess.softDateUnclear,
 		softBoltBookmarks:         sess.softBoltBookmarks,
 		unclearCount:              sess.unclearCount,
+		dynCount:                  sess.dynCount,
 		mostlyDiffTextCount:       sess.mostlyDiffTextCount,
 		sameTemplateDiffDateCount: sess.sameTemplateDiffDateCount,
 		sameDistDateCount:         sess.sameDistDateCount,
