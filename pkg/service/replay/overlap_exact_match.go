@@ -792,6 +792,12 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 						if !isOpen || localForced[lm] >= 0 {
 							continue
 						}
+						// Never apply Step (2) evidence picks to message deliveries
+						// or answer-placed pops (noLend): they remain governed by
+						// the in-window answer-time delivery rule.
+						if op.mocks[mkIdx].noLend {
+							continue
+						}
 						tIdx := picks[mkIdx]
 						if tIdx < 0 || tIdx >= nT {
 							continue
@@ -813,7 +819,16 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 							}
 							if len(remOpen) > 0 {
 								cascaded, possOut, feasible, limitHit := solveOverlapForcedOwnersWithPossible(remOpen, fitTests, remCap, &workBudget)
-								if limitHit || !feasible {
+								cascadesDelivery := false
+								if !limitHit && feasible {
+									for _, pair := range cascaded {
+										if op.mocks[mIdxs[pair.localM]].noLend {
+											cascadesDelivery = true
+											break
+										}
+									}
+								}
+								if limitHit || !feasible || cascadesDelivery {
 									localForced[lm] = -1
 									remCap[tIdx]++
 									if limitHit {
