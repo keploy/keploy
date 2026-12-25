@@ -1560,13 +1560,18 @@ func (d *inPlaceDecoder) decodeHTTPStreamChunksFromCurrent() ([]models.HTTPStrea
 				}
 				raw := strings.TrimSpace(string(d.ev.Value))
 				var ts time.Time
-				if len(raw) >= 20 && raw[10] == 'T' {
-					if parsed, err := parseRFC3339NanoBytes([]byte(raw)); err == nil {
-						ts = parsed
-					} else if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-						ts = parsed
-					} else if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
-						ts = parsed
+				if raw != "" {
+					if len(raw) >= 20 && raw[10] == 'T' {
+						if parsed, err := parseRFC3339NanoBytes([]byte(raw)); err == nil {
+							ts = parsed
+						}
+					}
+					if ts.IsZero() {
+						if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+							ts = parsed
+						} else if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+							ts = parsed
+						}
 					}
 				}
 				if !ts.IsZero() {

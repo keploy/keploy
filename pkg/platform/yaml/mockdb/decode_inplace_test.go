@@ -1761,6 +1761,33 @@ spec:
   resTimestampMock: 2026-10-12T10:00:00.3Z
 `,
 		},
+		{
+			name: "single-digit-hour-chunk-ts-parity",
+			raw: `version: api.keploy.io/v1beta1
+kind: Http
+name: mock-sse-1digit-hour
+spec:
+  metadata:
+    type: mocks
+  req:
+    method: GET
+    proto_major: 1
+    proto_minor: 1
+    url: http://api.local/events
+    timestamp: 2026-10-12T10:00:00Z
+  resp:
+    status_code: 200
+    header:
+      Content-Type: text/event-stream
+    body:
+      - ts: 2026-10-12T9:00:00Z
+        data:
+          data: one-digit-hour
+    timestamp: 2026-10-12T10:00:00.3Z
+  reqTimestampMock: 2026-10-12T10:00:00Z
+  resTimestampMock: 2026-10-12T10:00:00.3Z
+`,
+		},
 	}
 
 	for _, tc := range cases {

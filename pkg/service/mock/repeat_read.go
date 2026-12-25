@@ -387,42 +387,54 @@ func compactRepeatReadBody(nonce [16]byte, s string) string {
 
 // compactHTTPRespForRepeatRead returns a lightweight shallow copy of mk whose
 // large HTTPResp.Body/Binary (> 4 KiB) are replaced with collision-resistant
-// salted SHA-256 digests and unused response buffers (BodyRaw, Marks, stream
-// chunk details) are dropped for GC. httpint.RepeatReadOf only compares
-// HTTPResp.Body/Binary for exact equality and checks len(StreamBody) > 0.
+// salted SHA-256 digests and unused raw buffers (HTTPReq.BodyRaw,
+// HTTPResp.BodyRaw, HTTPResp.Marks, stream chunk details) are dropped for GC.
+// httpint.RepeatReadOf and enterprise's repeatread.Name only read
+// HTTPReq.Method/URL/Header/Body and HTTPResp.StatusCode/Header/Body/Binary
+// plus len(StreamBody) > 0, never HTTPReq.BodyRaw.
 func compactHTTPRespForRepeatRead(nonce [16]byte, mk *models.Mock) *models.Mock {
-	if mk == nil || mk.Kind != models.HTTP || mk.Spec.HTTPResp == nil {
+	if mk == nil || mk.Kind != models.HTTP {
 		return mk
 	}
+	req := mk.Spec.HTTPReq
 	resp := mk.Spec.HTTPResp
-	if resp.BodyRaw == nil &&
-		resp.Marks == nil &&
-		len(resp.StreamBody) == 0 &&
-		!resp.BodySkipped &&
-		len(resp.Body) <= repeatReadCompactThreshold &&
-		len(resp.Binary) <= repeatReadCompactThreshold {
+	needReq := req != nil && req.BodyRaw != nil
+	needResp := resp != nil && (resp.BodyRaw != nil ||
+		resp.Marks != nil ||
+		len(resp.StreamBody) > 0 ||
+		resp.BodySkipped ||
+		len(resp.Body) > repeatReadCompactThreshold ||
+		len(resp.Binary) > repeatReadCompactThreshold)
+	if !needReq && !needResp {
 		return mk
 	}
 	cp := *mk
-	respCopy := *resp
-	respCopy.BodyRaw = nil
-	respCopy.Marks = nil
-	if len(respCopy.StreamBody) > 0 {
-		respCopy.StreamBody = streamBodyPresentSentinel
-		respCopy.Body = ""
-		respCopy.Binary = ""
-	} else if respCopy.BodySkipped {
-		respCopy.Body = ""
-		respCopy.Binary = ""
-	} else {
-		if len(respCopy.Body) > repeatReadCompactThreshold {
-			respCopy.Body = compactRepeatReadBody(nonce, respCopy.Body)
-		}
-		if len(respCopy.Binary) > repeatReadCompactThreshold {
-			respCopy.Binary = compactRepeatReadBody(nonce, respCopy.Binary)
-		}
+	if needReq {
+		reqCopy := *req
+		reqCopy.BodyRaw = nil
+		cp.Spec.HTTPReq = &reqCopy
 	}
-	cp.Spec.HTTPResp = &respCopy
+	if needResp {
+		respCopy := *resp
+		respCopy.BodyRaw = nil
+		respCopy.Marks = nil
+		if len(respCopy.StreamBody) > 0 {
+			respCopy.StreamBody = streamBodyPresentSentinel
+			respCopy.Body = ""
+			respCopy.Binary = ""
+		} else if respCopy.BodySkipped {
+			respCopy.Body = ""
+			respCopy.Binary = ""
+		} else {
+			if len(respCopy.Body) > repeatReadCompactThreshold {
+				respCopy.Body = compactRepeatReadBody(nonce, respCopy.Body)
+			}
+			if len(respCopy.Binary) > repeatReadCompactThreshold {
+				respCopy.Binary = compactRepeatReadBody(nonce, respCopy.Binary)
+			}
+		}
+		cp.Spec.HTTPResp = &respCopy
+	}
 	return &cp
 }
 
@@ -517,7 +529,7 @@ func finalizeRepeatReadSlot(
 		}
 		base := int64(512)
 		if q := mk.Spec.HTTPReq; q != nil {
-			base += int64(len(q.URL))
+			base += int64(len(q.URL) + len(q.BodyRaw))
 			for k, v := range q.Header {
 				base += int64(len(k) + len(v) + 32)
 			}
