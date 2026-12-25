@@ -1032,7 +1032,7 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 		}
 
 		// Reordered JSON array containing [uuid, "pending", time] vs
-		// [new uuid, "shipped", time]: per DECISION Point 3, word-vs-id pairing
+		// [new uuid, "shipped", time]: per strict rule, word-vs-id pairing
 		// is ranked last rather than refused by an unlisted rule; dynamicval
 		// calls "pending" vs a UUID Unclear, so it is served with 1 notice.
 		// (Point-6 test change disclosed in READY.)
@@ -1043,9 +1043,9 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
 			liveTestQueryReq(`INSERT INTO jobs (meta) VALUES ('["6ba7b810-9dad-41d1-80b4-00c04fd43002","shipped","2026-11-30T23:00:05Z"]')`),
 			mmWordList, &wire.DecodeContext{}); err != nil || !ok {
-			t.Fatalf("JSON list [uuid,pending,time] vs [new uuid,shipped,time]: want SERVED per Decision Point 3, got ok=%v err=%v miss=%s", ok, err, miss)
+			t.Fatalf("JSON list [uuid,pending,time] vs [new uuid,shipped,time]: want SERVED per Decision rule, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
-		// Decision Point 3: one unequal item left on each side after stripping
+		// Decision rule: one unequal item left on each side after stripping
 		// equal items is judged like a single value by dynamicval (served with 1 notice).
 		mOneLeft := mkTestMySQLQueryMock(t, "json-one-left",
 			`INSERT INTO jobs (meta) VALUES ('["ok","label"]')`, "ok-one-left", recAt, nil, nil)
@@ -1082,13 +1082,16 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 
 		// >=8 hex table suffix with letters+digits (and same-length 8+ all-digit
 		// non-calendar draw, 1-in-22 random hex case) -> SERVED with 1 notice;
-		// pure letters (deadbeef), static calendar (20200101), short digits (1234) -> REFUSED.
+		// two pure-letter names (deadbeef vs cafebabe), static calendar (20200101),
+		// short digits (1234) -> REFUSED.
+		mPureAlpha := mkTestMySQLQueryMock(t, "tbl-hex-pure-alpha", "INSERT INTO tmp_deadbeef (id) VALUES (1)", "ok-hex-alpha", recAt, nil, nil)
+		mmPureAlpha := makeExactTestMySQLManager(t, "tc-tbl-hex-alpha", []*models.Mock{mPureAlpha}, []*models.Mock{mPureAlpha}, []*models.Mock{mPureAlpha}, winStart, winEnd, recAt)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq("INSERT INTO tmp_cafebabe (id) VALUES (1)"), mmPureAlpha, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("pure-letter hex table parts (tmp_deadbeef vs tmp_cafebabe) must be REFUSED, got ok=%v err=%v", ok, err)
+		}
 		mHex := mkTestMySQLQueryMock(t, "tbl-hex", "INSERT INTO tmp_a1b2c3d4 (id) VALUES (1)", "ok-hex", recAt, nil, nil)
 		mmHex := makeExactTestMySQLManager(t, "tc-tbl-hex", []*models.Mock{mHex}, []*models.Mock{mHex}, []*models.Mock{mHex}, winStart, winEnd, recAt)
 		core, logs := observer.New(zapcore.InfoLevel)
-		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.New(core), liveTestQueryReq("INSERT INTO tmp_deadbeef (id) VALUES (1)"), mmHex, &wire.DecodeContext{}); err != nil || ok {
-			t.Fatalf("pure-letter hex table part must be REFUSED, got ok=%v err=%v", ok, err)
-		}
 		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.New(core), liveTestQueryReq("INSERT INTO tmp_20200101 (id) VALUES (1)"), mmHex, &wire.DecodeContext{}); err != nil || ok {
 			t.Fatalf("static calendar table part against hex must be REFUSED, got ok=%v err=%v", ok, err)
 		}
