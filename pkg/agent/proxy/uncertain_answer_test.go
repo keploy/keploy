@@ -1,0 +1,166 @@
+package proxy
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+func TestUncertainAnswerMockManagerReuseCapAndRepeatRead(t *testing.T) {
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+
+	reusedMock := &models.Mock{
+		Name: "mock-keepword",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "config"},
+		},
+	}
+
+	// Test 1: open test-1, serve reusedMock with an uncertain answer.
+	mm.SetOpenTestAbsentHeaderNames("test-1", nil, nil, nil, nil)
+	if !mm.MarkMockAsUsed(*reusedMock) {
+		t.Fatalf("expected MarkMockAsUsed to succeed in test-1")
+	}
+	integrations.RecordUncertainAnswer(mm, models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     "unclear_value",
+		MockName: reusedMock.Name,
+		Field:    "body.keepword",
+		Recorded: "mailorderold",
+		Live:     "mailordernew",
+		Reason:   "unclear dynamic request value",
+	})
+
+	consumed1 := mm.GetConsumedMocks()
+	if len(consumed1) != 1 {
+		t.Fatalf("len(consumed1) = %d, want 1", len(consumed1))
+	}
+	if consumed1[0].UncertainAnswerCount != 1 || len(consumed1[0].UncertainAnswers) != 1 {
+		t.Fatalf("test-1 consumed uncertain = %+v (count=%d), want 1", consumed1[0].UncertainAnswers, consumed1[0].UncertainAnswerCount)
+	}
+	if consumed1[0].UncertainAnswers[0].TestName != "test-1" ||
+		consumed1[0].UncertainAnswers[0].Field != "body.keepword" ||
+		consumed1[0].UncertainAnswers[0].Recorded != "mailorderold" ||
+		consumed1[0].UncertainAnswers[0].Live != "mailordernew" {
+		t.Fatalf("unexpected test-1 uncertain notice: %+v", consumed1[0].UncertainAnswers[0])
+	}
+	if consumed1[0].UncertainAnswerCounts["test-1"] != 1 {
+		t.Fatalf("UncertainAnswerCounts[test-1] = %d, want 1", consumed1[0].UncertainAnswerCounts["test-1"])
+	}
+
+	// Test 2: reuse the exact same mock cleanly -> ZERO uncertain answers must bleed over.
+	mm.SetOpenTestAbsentHeaderNames("test-2", nil, nil, nil, nil)
+	if !mm.MarkMockAsUsed(*reusedMock) {
+		t.Fatalf("expected MarkMockAsUsed to succeed in test-2")
+	}
+	consumed2 := mm.GetConsumedMocks()
+	if len(consumed2) != 1 {
+		t.Fatalf("len(consumed2) = %d, want 1", len(consumed2))
+	}
+	if consumed2[0].UncertainAnswerCount != 0 || len(consumed2[0].UncertainAnswers) != 0 || len(consumed2[0].UncertainAnswerCounts) != 0 {
+		t.Fatalf("test-2 reused mock leaked uncertain answers: %+v (count=%d)", consumed2[0].UncertainAnswers, consumed2[0].UncertainAnswerCount)
+	}
+
+	// Test 3: 200 uncertain calls in one test -> capped at 64 unique entries, accurate total 200.
+	mm.SetOpenTestAbsentHeaderNames("test-3", nil, nil, nil, nil)
+	if !mm.MarkMockAsUsed(*reusedMock) {
+		t.Fatalf("expected MarkMockAsUsed to succeed in test-3")
+	}
+	for i := 0; i < 200; i++ {
+		integrations.RecordUncertainAnswer(mm, models.UncertainAnswerNotice{
+			Protocol: "http",
+			Kind:     "unclear_value",
+			MockName: reusedMock.Name,
+			Field:    fmt.Sprintf("body.field_%d", i),
+			Recorded: fmt.Sprintf("rec_%d", i),
+			Live:     fmt.Sprintf("live_%d", i),
+			Reason:   "unclear dynamic request value",
+		})
+	}
+	consumed3 := mm.GetConsumedMocks()
+	if len(consumed3) != 1 {
+		t.Fatalf("len(consumed3) = %d, want 1", len(consumed3))
+	}
+	if len(consumed3[0].UncertainAnswers) != models.MaxUncertainAnswersPerTest {
+		t.Fatalf("len(consumed3[0].UncertainAnswers) = %d, want %d", len(consumed3[0].UncertainAnswers), models.MaxUncertainAnswersPerTest)
+	}
+	if consumed3[0].UncertainAnswerCount != 200 || consumed3[0].UncertainAnswerCounts["test-3"] != 200 {
+		t.Fatalf("consumed3 count = %d / map=%v, want 200", consumed3[0].UncertainAnswerCount, consumed3[0].UncertainAnswerCounts)
+	}
+
+	// Test 4 (R1 Blocker 3): repeat-read notice when consumedList is empty MUST NOT be dropped!
+	mm.SetOpenTestAbsentHeaderNames("test-repeat", nil, nil, nil, nil)
+	integrations.RecordUncertainAnswer(mm, models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     "unclear_value",
+		MockName: reusedMock.Name,
+		Field:    "body.repeat_note",
+		Recorded: "old",
+		Live:     "new",
+		Reason:   "repeat read unclear value",
+	})
+	consumedRepeat := mm.GetConsumedMocks()
+	if len(consumedRepeat) != 1 || !consumedRepeat[0].NoticeOnly || consumedRepeat[0].Name != reusedMock.Name ||
+		len(consumedRepeat[0].UncertainAnswers) != 1 || consumedRepeat[0].UncertainAnswers[0].TestName != "test-repeat" {
+		t.Fatalf("repeat-read notice with empty consumedList must be a NoticeOnly carrier: %+v", consumedRepeat)
+	}
+
+	// Test 5 (R1 Blocker 2): heldScope attributes notice to h.heldIn even after
+	// MockManager's live open test moves to test-next.
+	held := &heldScope{
+		roundScope: roundScope{MockManager: mm},
+		heldIn:     &exactView{test: "test-origin"},
+	}
+	mm.SetOpenTestAbsentHeaderNames("test-next", nil, nil, nil, nil)
+	held.RecordUncertainAnswer(models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     "date_choice",
+		MockName: reusedMock.Name,
+		Field:    "query.day",
+		Recorded: "2026-12-24",
+		Live:     "2026-12-25",
+		Reason:   "late held serve",
+	})
+	consumedHeld := mm.GetConsumedMocks()
+	if len(consumedHeld) != 1 || len(consumedHeld[0].UncertainAnswers) != 1 ||
+		consumedHeld[0].UncertainAnswers[0].TestName != "test-origin" {
+		t.Fatalf("heldScope must attribute notice to test-origin, not test-next: %+v", consumedHeld)
+	}
+}
+
+func TestUncertainAnswerPreConsumeUnattachedAndDirectRedaction(t *testing.T) {
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetOpenTestAbsentHeaderNames("test-mysql", nil, nil, nil, nil)
+
+	// Record before consume (MySQL-style unattached notice) + direct secret call.
+	mm.RecordUncertainAnswer(models.UncertainAnswerNotice{
+		Protocol: "mysql",
+		Kind:     "unclear_value",
+		Field:    "header.Authorization",
+		Recorded: "Bearer " + strings.Repeat("x", 300),
+		Live:     "Bearer " + strings.Repeat("y", 300),
+		Reason:   "unclear changing value",
+	})
+	mysqlMock := &models.Mock{Name: "mock-mysql-1", Kind: models.MySQL}
+	if !mm.MarkMockAsUsed(*mysqlMock) {
+		t.Fatalf("expected MarkMockAsUsed to succeed")
+	}
+
+	consumed := mm.GetConsumedMocks()
+	if len(consumed) != 1 {
+		t.Fatalf("len(consumed) = %d, want 1", len(consumed))
+	}
+	if consumed[0].UncertainAnswerCount != 1 || len(consumed[0].UncertainAnswers) != 1 {
+		t.Fatalf("expected unattached notice delivered via GetConsumedMocks, got %+v", consumed[0])
+	}
+	got := consumed[0].UncertainAnswers[0]
+	if got.Recorded != mismatch.ValueRedacted || got.Live != mismatch.ValueRedacted {
+		t.Fatalf("expected redacted values, got %+v", got)
+	}
+}

@@ -339,6 +339,10 @@ func (a answeredOnly) AbsentNameOK(key string) bool {
 // a no-op so dry matching on answeredOnly never mutates per-test attribution.
 func (answeredOnly) RecordExcusedAbsentHeaderNames(*models.Mock, []models.ExcusedAbsentHeader) {}
 
+// RecordUncertainAnswer implements integrations.UncertainAnswerRecorder as a
+// no-op so dry matching on answeredOnly never mutates per-test attribution.
+func (answeredOnly) RecordUncertainAnswer(models.UncertainAnswerNotice) {}
+
 // TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator as
 // fail-closed false so dry matching on answeredOnly never enters the Pass-1
 // lenient absent-header-key fallback tier.
@@ -375,6 +379,7 @@ var (
 	_ integrations.AbsentPropagatedMatcher   = answeredOnly{}
 	_ integrations.AbsentVerdictMatcher      = answeredOnly{}
 	_ integrations.AbsentNamesMatcher        = answeredOnly{}
+	_ integrations.UncertainAnswerRecorder   = answeredOnly{}
 	_ integrations.Pass1AbsentTolerator      = answeredOnly{}
 	_ integrations.HeaderPreferencePairStore = answeredOnly{}
 	_ integrations.ExactServingReader        = answeredOnly{}

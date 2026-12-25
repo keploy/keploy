@@ -68,6 +68,12 @@ type exactPlan struct {
 	// test red; those calls stay listed in the report.
 	piiRelaxedMu sync.RWMutex
 	piiRelaxed   map[string]bool
+	// uncertainMu guards per-test uncertain-answer and date-choice notices
+	// collected across every drain (including late answers, parallel tests,
+	// and shared recordings serving multiple tests), mirroring piiRelaxed.
+	uncertainMu      sync.RWMutex
+	uncertainNotices map[string][]models.UncertainAnswerNotice
+	uncertainCounts  map[string]int
 	// onDiskMySQLPreparedResolved records that resolveOnDiskMySQLPreparedCallKeysCtx
 	// has already run once for this test set so missed tests never re-scan
 	// on-disk MySQL payloads repeatedly.
@@ -318,6 +324,207 @@ func (p *exactPlan) isPIIMaskedRelaxed(test string) bool {
 	ok := p.piiRelaxed[test]
 	p.piiRelaxedMu.RUnlock()
 	return ok
+}
+
+func (p *exactPlan) addUncertainNoticeForTest(test string, n models.UncertainAnswerNotice) {
+	if p == nil || test == "" {
+		return
+	}
+	if n.Field == "" && n.Reason == "" && n.Kind == "" && n.Recorded == "" && n.Live == "" {
+		return
+	}
+	p.uncertainMu.Lock()
+	defer p.uncertainMu.Unlock()
+	if p.uncertainNotices == nil {
+		p.uncertainNotices = make(map[string][]models.UncertainAnswerNotice)
+	}
+	p.uncertainNotices[test] = models.AppendUncertainAnswerCapped(
+		p.uncertainNotices[test],
+		n,
+		models.MaxUncertainAnswersPerTest,
+	)
+}
+
+func (p *exactPlan) addUncertainCount(test string, delta int) {
+	if p == nil || test == "" || delta <= 0 {
+		return
+	}
+	p.uncertainMu.Lock()
+	if p.uncertainCounts == nil {
+		p.uncertainCounts = make(map[string]int)
+	}
+	p.uncertainCounts[test] += delta
+	if len(p.uncertainNotices[test]) > p.uncertainCounts[test] {
+		p.uncertainCounts[test] = len(p.uncertainNotices[test])
+	}
+	p.uncertainMu.Unlock()
+}
+
+// applyUncertainStateCounts adds exact per-test counts for one drained
+// MockState. Every GetConsumedMocks() drain is strictly one-shot, so counts
+// across multiple mocks and multiple drains in a test accumulate additively.
+func (p *exactPlan) applyUncertainStateCounts(st models.MockState, fallbackTest string, namedSeen map[string]int, namedOnly bool) {
+	if len(st.UncertainAnswerCounts) > 0 {
+		for target, cnt := range st.UncertainAnswerCounts {
+			if target == "" || cnt <= 0 {
+				continue
+			}
+			p.addUncertainCount(target, cnt)
+		}
+		return
+	}
+	if st.UncertainAnswerCount > 0 {
+		if len(namedSeen) == 1 {
+			for target, seen := range namedSeen {
+				c := st.UncertainAnswerCount
+				if seen > c {
+					c = seen
+				}
+				p.addUncertainCount(target, c)
+			}
+			return
+		}
+		if len(namedSeen) > 1 {
+			totalSeen := 0
+			for target, seen := range namedSeen {
+				p.addUncertainCount(target, seen)
+				totalSeen += seen
+			}
+			if rem := st.UncertainAnswerCount - totalSeen; rem > 0 && !namedOnly && fallbackTest != "" {
+				p.addUncertainCount(fallbackTest, rem)
+			}
+			return
+		}
+		if !namedOnly && fallbackTest != "" {
+			p.addUncertainCount(fallbackTest, st.UncertainAnswerCount)
+		}
+		return
+	}
+	for target, seen := range namedSeen {
+		p.addUncertainCount(target, seen)
+	}
+}
+
+// noteUncertainAnswers attributes drained MockState.UncertainAnswers to the
+// exact test named in each notice (TestName), falling back to test only when
+// TestName is empty (older agent) and the mock is not owned exclusively by
+// another test. Mirrors notePIIMaskedRelaxed.
+func (p *exactPlan) noteUncertainAnswers(test string, states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if len(st.UncertainAnswers) == 0 && st.UncertainAnswerCount <= 0 && len(st.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		namedSeen := map[string]int{}
+		for _, n := range st.UncertainAnswers {
+			target := n.TestName
+			if target == "" && test != "" && !p.isOwnedExclusivelyByOtherTest(test, st.Name) {
+				target = test
+				n.TestName = target
+			}
+			if target == "" {
+				continue
+			}
+			p.addUncertainNoticeForTest(target, n)
+			namedSeen[target]++
+		}
+		fallback := ""
+		if test != "" && !p.isOwnedExclusivelyByOtherTest(test, st.Name) {
+			fallback = test
+		}
+		p.applyUncertainStateCounts(st, fallback, namedSeen, false)
+	}
+}
+
+// noteUncertainAnswersNamed attributes drained notices ONLY to tests
+// explicitly named in notice.TestName (used on gap, worker, and set-end drains
+// so late-settling serves still credit their originating test without ever
+// landing on an unrelated test). Mirrors notePIIMaskedRelaxedNamed.
+func (p *exactPlan) noteUncertainAnswersNamed(states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if len(st.UncertainAnswers) == 0 && len(st.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		namedSeen := map[string]int{}
+		for _, n := range st.UncertainAnswers {
+			if n.TestName == "" {
+				continue
+			}
+			p.addUncertainNoticeForTest(n.TestName, n)
+			namedSeen[n.TestName]++
+		}
+		p.applyUncertainStateCounts(st, "", namedSeen, true)
+	}
+}
+
+// noteUncertainAnswersOwned attributes notices from a pre-test gap drain:
+// notices carrying TestName always credit that named test; unnamed notices
+// credit test only when test owns the mock. Mirrors notePIIMaskedRelaxedOwned.
+func (p *exactPlan) noteUncertainAnswersOwned(test string, states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if len(st.UncertainAnswers) == 0 && st.UncertainAnswerCount <= 0 && len(st.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		namedSeen := map[string]int{}
+		for _, n := range st.UncertainAnswers {
+			target := n.TestName
+			if target == "" && test != "" && p.isOwnedByTest(test, st.Name) {
+				target = test
+				n.TestName = target
+			}
+			if target == "" {
+				continue
+			}
+			p.addUncertainNoticeForTest(target, n)
+			namedSeen[target]++
+		}
+		fallback := ""
+		if test != "" && p.isOwnedByTest(test, st.Name) {
+			fallback = test
+		}
+		p.applyUncertainStateCounts(st, fallback, namedSeen, false)
+	}
+}
+
+// clearUncertainAnswers clears test's recorded uncertain-answer notices before
+// a fresh test run or retry cycle so each retry is judged on its own serves.
+func (p *exactPlan) clearUncertainAnswers(test string) {
+	if p == nil || test == "" {
+		return
+	}
+	p.uncertainMu.Lock()
+	delete(p.uncertainNotices, test)
+	delete(p.uncertainCounts, test)
+	p.uncertainMu.Unlock()
+}
+
+// uncertainAnswersForTest returns a copy of test's attributed uncertain-answer
+// notices and total event count.
+func (p *exactPlan) uncertainAnswersForTest(test string) ([]models.UncertainAnswerNotice, int) {
+	if p == nil || test == "" {
+		return nil, 0
+	}
+	p.uncertainMu.RLock()
+	defer p.uncertainMu.RUnlock()
+	src := p.uncertainNotices[test]
+	cnt := p.uncertainCounts[test]
+	if len(src) == 0 && cnt == 0 {
+		return nil, 0
+	}
+	out := make([]models.UncertainAnswerNotice, len(src))
+	copy(out, src)
+	if len(out) > cnt {
+		cnt = len(out)
+	}
+	return out, cnt
 }
 
 // noteWindowOverlaps detects, once per set, tests that overlapped in recorded

@@ -100,6 +100,8 @@ func summaryTestResult(tc *models.TestResult) models.TestResult {
 		Result: models.Result{
 			DepResult: tc.Result.DepResult,
 		},
+		UncertainAnswers:     tc.UncertainAnswers,
+		UncertainAnswerCount: tc.UncertainAnswerCount,
 	}
 }
 
@@ -264,6 +266,8 @@ func (r *Report) printTests(ctx context.Context, tests []models.TestResult) erro
 		// Background writes its window answered by their kind, unchecked: a
 		// report without answers prints nothing more.
 		fmt.Fprint(r.out, uncheckedLines(t))
+		// Uncertain answers served during this test (even when PASSED).
+		fmt.Fprint(r.out, uncertainAnswerLines(t))
 		fmt.Fprintln(r.out, "\n--------------------------------------------------------------------")
 	}
 	err := r.out.Flush()
@@ -305,7 +309,7 @@ func testStatusLabel(status models.TestStatus) string {
 
 // printSummary prints the grand summary + per test-set table.
 func (r *Report) printSummary(reports map[string]*models.TestReport) error {
-	var total, passed, failed, obsolete int
+	var total, passed, failed, obsolete, uncertainAnswers int
 	var highRisk, mediumRisk, lowRisk int
 	categoryCounts := make(map[models.FailureCategory]int)
 
@@ -321,6 +325,7 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 		passed += rep.Success
 		failed += rep.Failure
 		obsolete += rep.Obsolete
+		uncertainAnswers += models.ReportUncertainAnswerCount(rep)
 
 		// Count risk levels for failed tests that carry one.
 		for _, test := range rep.Tests {
@@ -396,6 +401,9 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 	fmt.Fprintf(r.out, "\tTotal test failed: %d\n", failed)
 	if obsolete > 0 {
 		fmt.Fprintf(r.out, "\tTotal test obsolete: %d\n", obsolete)
+	}
+	if uncertainAnswers > 0 {
+		fmt.Fprintf(r.out, "\tUncertain answers: %s\n", models.FormatUncertainAnswersCount(uncertainAnswers))
 	}
 	// Tests keploy skipped for a reason, counted by kind of skip
 	// (TestResult.SkipKind: a quarantine, a skip for that run only, or one
@@ -1414,6 +1422,7 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 	// sits in the same place in both modes instead of moving depending on
 	// whether --full was passed.
 	renderDepResults(sb, test)
+	sb.WriteString(uncertainAnswerLines(test))
 
 	sb.WriteString("\n--------------------------------------------------------------------\n")
 	return nil
@@ -1698,6 +1707,7 @@ func (r *Report) renderSingleFullBodyFailedTest(ctx context.Context, sb *strings
 	// Dependency assertions sit after the body diffs, using the same
 	// expected/actual vocabulary. No-op when the test carries no rows.
 	renderDepResults(sb, test)
+	sb.WriteString(uncertainAnswerLines(test))
 
 	sb.WriteString("\n--------------------------------------------------------------------\n")
 	return nil
@@ -1759,6 +1769,37 @@ func notJudgedLines(test models.TestResult) string {
 	var sb strings.Builder
 	for _, why := range test.VerdictUnknown() {
 		fmt.Fprintf(&sb, "  not judged: %s\n", strings.TrimPrefix(why, "not judged: "))
+	}
+	return sb.String()
+}
+
+// uncertainAnswerLines renders per-test uncertain-answer and date-choice
+// notices showing field, recorded, live, and reason. Returns "" when none.
+func uncertainAnswerLines(test models.TestResult) string {
+	count := models.TestUncertainAnswerCount(&test)
+	if count == 0 && len(test.UncertainAnswers) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "  Uncertain answers (%s):\n", models.FormatUncertainAnswersCount(count))
+	for _, u := range test.UncertainAnswers {
+		var parts []string
+		if u.Field != "" {
+			parts = append(parts, "field="+u.Field)
+		}
+		if u.Recorded != "" {
+			parts = append(parts, "recorded="+u.Recorded)
+		}
+		if u.Live != "" {
+			parts = append(parts, "live="+u.Live)
+		}
+		if u.Reason != "" {
+			parts = append(parts, "reason="+u.Reason)
+		}
+		if len(parts) == 0 && u.Kind != "" {
+			parts = append(parts, "kind="+u.Kind)
+		}
+		fmt.Fprintf(&sb, "    - %s\n", strings.Join(parts, " | "))
 	}
 	return sb.String()
 }

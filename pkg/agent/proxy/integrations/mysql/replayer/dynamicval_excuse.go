@@ -728,8 +728,26 @@ func noticeMySQLDynamicOriginOnce(logger *zap.Logger, mockDb integrations.MockMe
 		zap.Strings("skippedBodies", opts.SkippedBodies))
 }
 
-func noticeMySQLUnclearOnce(logger *zap.Logger, mockDb integrations.MockMemDb, fieldPath, reason, sqlShape string) {
-	if logger == nil || isProbeMockDb(mockDb) {
+func noticeMySQLUnclearOnce(logger *zap.Logger, mockDb integrations.MockMemDb, mockName, fieldPath, reason, sqlShape string) {
+	if isProbeMockDb(mockDb) {
+		return
+	}
+	field := fieldPath
+	if field == "" {
+		field = sqlShape
+	}
+	why := reason
+	if why == "" {
+		why = "unclear changing request value"
+	}
+	integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
+		Protocol: "mysql",
+		Kind:     "unclear_value",
+		MockName: mockName,
+		Field:    field,
+		Reason:   why,
+	})
+	if logger == nil {
 		return
 	}
 	key := "unclear:" + sqlShape + ":" + fieldPath + ":" + reason

@@ -89,6 +89,9 @@ func (s *testSetSetup) mergeConsumed(mocks []models.MockState) {
 	s.consumedMu.Lock()
 	defer s.consumedMu.Unlock()
 	for _, m := range mocks {
+		if m.NoticeOnly {
+			continue
+		}
 		s.totalConsumed[m.Name] = m
 	}
 }
@@ -903,7 +906,7 @@ func (r *Runner) checkMockMismatches(setup *testSetSetup, expected []MockRef, co
 
 	filteredConsumed := make([]MockRef, 0, len(consumed))
 	for _, s := range consumed {
-		if unasserted(s.Name, s.Kind) || isStartup(s.Name) {
+		if s.NoticeOnly || unasserted(s.Name, s.Kind) || isStartup(s.Name) {
 			continue
 		}
 		filteredConsumed = append(filteredConsumed, MockRef{

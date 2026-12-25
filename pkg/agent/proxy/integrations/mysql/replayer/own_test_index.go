@@ -868,7 +868,7 @@ func tryMySQLOwnTestIndexFastPath(
 		if authRank <= minAuthRank {
 			shape := sqlLogShape(sqlText)
 			if v == dynamicval.VerdictUnclear {
-				noticeMySQLUnclearOnce(logger, mockDb, uPath, uReason, shape)
+				noticeMySQLUnclearOnce(logger, mockDb, m.Name, uPath, uReason, shape)
 			} else if writeRepeatRefused {
 				noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 			} else if !hasMySQLDynamicNotice(mockDb, "lookalike:"+shape) {
@@ -895,7 +895,7 @@ func tryMySQLOwnTestIndexFastPath(
 		if !bestFallbackMask && !bestFallbackNoiseRule {
 			shape := sqlLogShape(sqlText)
 			if bestFallbackVerdict == dynamicval.VerdictUnclear {
-				noticeMySQLUnclearOnce(logger, mockDb, bestFallbackUPath, bestFallbackUReason, shape)
+				noticeMySQLUnclearOnce(logger, mockDb, bestFallback.Name, bestFallbackUPath, bestFallbackUReason, shape)
 			} else if writeRepeatRefused {
 				noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 			} else if !hasMySQLDynamicNotice(mockDb, "lookalike:"+shape) && bestFallbackPos >= 0 {

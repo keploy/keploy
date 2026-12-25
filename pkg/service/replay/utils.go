@@ -1668,14 +1668,94 @@ func healthURLAddress(healthURL string) (host, port string, ok bool) {
 }
 
 type TestReportVerdict struct {
-	total     int
-	passed    int
-	failed    int
-	obsolete  int
-	ignored   int
-	status    bool
-	duration  time.Duration
-	timeTaken string
+	total            int
+	passed           int
+	failed           int
+	obsolete         int
+	ignored          int
+	uncertainAnswers int
+	status           bool
+	duration         time.Duration
+	timeTaken        string
+}
+
+// stripNoticeOnlyMocks removes synthetic NoticeOnly MockState carriers after
+// uncertain-answer notices have been extracted, so consumption history,
+// mappings.yaml, subset checks, and telemetry never see synthetic entries.
+func stripNoticeOnlyMocks(in []models.MockState) []models.MockState {
+	hasNoticeOnly := false
+	for i := range in {
+		if in[i].NoticeOnly {
+			hasNoticeOnly = true
+			break
+		}
+	}
+	if !hasNoticeOnly {
+		return in
+	}
+	out := make([]models.MockState, 0, len(in)-1)
+	for _, m := range in {
+		if !m.NoticeOnly {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func collectUncertainAnswersFromConsumed(consumed []models.MockState) ([]models.UncertainAnswerNotice, int) {
+	return collectUncertainAnswersFromConsumedForTest("", consumed)
+}
+
+func collectUncertainAnswersFromConsumedForTest(testName string, consumed []models.MockState) ([]models.UncertainAnswerNotice, int) {
+	var notices []models.UncertainAnswerNotice
+	total := 0
+	for _, m := range consumed {
+		if len(m.UncertainAnswers) == 0 && m.UncertainAnswerCount <= 0 && len(m.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		matched := 0
+		for _, n := range m.UncertainAnswers {
+			if testName != "" && n.TestName != "" && n.TestName != testName {
+				continue
+			}
+			notices = models.AppendUncertainAnswerCapped(notices, n, models.MaxUncertainAnswersPerTest)
+			matched++
+		}
+		if len(m.UncertainAnswerCounts) > 0 {
+			if testName != "" {
+				if c := m.UncertainAnswerCounts[testName]; c > 0 {
+					total += c
+				} else if matched > 0 {
+					total += matched
+				}
+			} else {
+				sum := 0
+				for _, c := range m.UncertainAnswerCounts {
+					if c > 0 {
+						sum += c
+					}
+				}
+				if m.UncertainAnswerCount > sum {
+					sum = m.UncertainAnswerCount
+				}
+				total += sum
+			}
+			continue
+		}
+		if matched > 0 {
+			c := matched
+			if len(m.UncertainAnswers) == matched && m.UncertainAnswerCount > c {
+				c = m.UncertainAnswerCount
+			}
+			total += c
+		} else if testName == "" && m.UncertainAnswerCount > 0 {
+			total += m.UncertainAnswerCount
+		}
+	}
+	if total < len(notices) {
+		total = len(notices)
+	}
+	return notices, total
 }
 
 func LeftJoinNoise(globalNoise config.GlobalNoise, tsNoise config.GlobalNoise) config.GlobalNoise {

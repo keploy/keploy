@@ -1976,6 +1976,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 		if claimedMock != nil {
 			bindingStore.recordLookalikeAnswer(testStamp, m.Name, liveKey, hasLiveKey, m, claimedMock, cand.pairs)
+			if cand.anyUnclear {
+				recordHTTPUncertainAnswer(db, claimedMock.Name, cand, "", "")
+			}
 		}
 		if h.Logger != nil && pairsTracker != nil && claimedMock != nil {
 			route := noticeRouteKey(input, claimedMock)

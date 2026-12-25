@@ -2368,6 +2368,25 @@ func noteGenericDynamicIndexIncomplete(logger *zap.Logger, db integrations.MockM
 }
 
 func noteGenericDynamicValServe(logger *zap.Logger, db integrations.MockMemDb, mockName string, out genericDynamicMatchOutcome) {
+	if out.unclear {
+		field := out.unclearField
+		if field == "" {
+			field = "payload"
+		}
+		reason := out.unclearReason
+		if reason == "" {
+			reason = "unclear changing request value"
+		}
+		// Never grab an unrelated out.bindings[0] value for an unclear field;
+		// emit the field and reason cleanly so secret/positional values cannot leak.
+		integrations.RecordUncertainAnswer(db, models.UncertainAnswerNotice{
+			Protocol: "generic",
+			Kind:     "unclear_value",
+			MockName: mockName,
+			Field:    field,
+			Reason:   reason,
+		})
+	}
 	if logger == nil {
 		return
 	}

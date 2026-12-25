@@ -331,6 +331,14 @@ type MockManager struct {
 	// test ID (not cumulative consumed-mock state). Guarded by consumedMu and
 	// reset with consumedPersistent.
 	excusedAbsentNamesByTest map[string][]models.ExcusedAbsentHeader
+	// uncertainPendingByMock buffers uncertain-answer notices recorded before
+	// their mock enters consumedList in the current drain (or on repeat reads).
+	// Guarded by consumedMu and cleared on GetConsumedMocks / session reset.
+	uncertainPendingByMock map[string]*uncertainAnswerBucket
+	// uncertainPendingUnattached buffers uncertain-answer notices without a
+	// MockName for the current drain. Guarded by consumedMu and cleared on
+	// GetConsumedMocks / session reset.
+	uncertainPendingUnattached *uncertainAnswerBucket
 
 	// cursorMu guards cursors: the per-request-key cursor used to serve
 	// successive recorded responses for a stateful data-plane dependency
@@ -1296,6 +1304,8 @@ func (m *MockManager) ResetForReplaySession() {
 	}
 	m.excusedAbsentByMock = nil
 	m.excusedAbsentNamesByTest = nil
+	m.uncertainPendingByMock = nil
+	m.uncertainPendingUnattached = nil
 	if m.servedCount != nil {
 		m.servedCount = make(map[string]uint64)
 	}
@@ -9368,6 +9378,10 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 	if exc := m.excusedAbsentByMock[mock.Name]; len(exc) > 0 {
 		mock.ExcusedAbsentHeaders = integrations.MergeExcusedAbsentHeaders(exc, mock.ExcusedAbsentHeaders)
 	}
+	if pend := m.uncertainPendingByMock[mock.Name]; pend != nil {
+		attachUncertainBucketToMockState(&mock, pend)
+		delete(m.uncertainPendingByMock, mock.Name)
+	}
 	// Variables/clocks/binds stay proven-switch-gated: that is where record's
 	// full-round learning accumulates them across a reusable recording's pairings.
 	if provenswitch.ExactMatching() && havePrev {
@@ -9406,6 +9420,23 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 		mock.ServedWithHeaderExcusal = mock.ServedWithHeaderExcusal || m.consumedList[idx].ServedWithHeaderExcusal
 		mock.PIIMaskedRelaxed = mock.PIIMaskedRelaxed || m.consumedList[idx].PIIMaskedRelaxed
 		mock.PIIMaskedRelaxedTests = unionTestNames(m.consumedList[idx].PIIMaskedRelaxedTests, mock.PIIMaskedRelaxedTests)
+		if len(m.consumedList[idx].UncertainAnswers) > 0 || m.consumedList[idx].UncertainAnswerCount > 0 || len(m.consumedList[idx].UncertainAnswerCounts) > 0 {
+			prevCount := m.consumedList[idx].UncertainAnswerCount
+			if prevCount < len(m.consumedList[idx].UncertainAnswers) {
+				prevCount = len(m.consumedList[idx].UncertainAnswers)
+			}
+			curCount := mock.UncertainAnswerCount
+			if curCount < len(mock.UncertainAnswers) {
+				curCount = len(mock.UncertainAnswers)
+			}
+			mock.UncertainAnswers = models.MergeUncertainAnswersCapped(
+				m.consumedList[idx].UncertainAnswers,
+				mock.UncertainAnswers,
+				models.MaxUncertainAnswersPerTest,
+			)
+			mock.UncertainAnswerCount = prevCount + curCount
+			mock.UncertainAnswerCounts = mergeUncertainCountsMap(m.consumedList[idx].UncertainAnswerCounts, mock.UncertainAnswerCounts)
+		}
 		// A consume of the open test's that the edge rule gave it stays said
 		// so (MockState.EdgeOwned) when a later state for it, recorded after
 		// a staging that no longer holds it, does not say it; a credit to
@@ -9427,6 +9458,9 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 		persist.ServedWithHeaderExcusal = false
 		persist.PIIMaskedRelaxed = false
 		persist.PIIMaskedRelaxedTests = nil
+		persist.UncertainAnswers = nil
+		persist.UncertainAnswerCount = 0
+		persist.UncertainAnswerCounts = nil
 		m.consumedPersistent[mock.Name] = persist
 	}
 	if served && m.servedCount != nil {
@@ -9478,8 +9512,43 @@ func (m *MockManager) GetConsumedMocks() []models.MockState {
 	for i, s := range m.consumedList {
 		out[i] = m.withAnsweredInLocked(s)
 	}
+	if len(m.uncertainPendingByMock) > 0 {
+		names := make([]string, 0, len(m.uncertainPendingByMock))
+		for name := range m.uncertainPendingByMock {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			pend := m.uncertainPendingByMock[name]
+			if pend == nil || (len(pend.notices) == 0 && pend.total <= 0) {
+				continue
+			}
+			if idx, ok := m.consumedIndex[name]; ok && idx < len(out) {
+				attachUncertainBucketToMockState(&out[idx], pend)
+				continue
+			}
+			// Pending notices for a mock not re-added to consumedList in this
+			// drain (e.g. repeat read or pre-consume notice): synthesize a
+			// NoticeOnly carrier so notices are never silently dropped while
+			// consumption/mapping/subset accounting ignores it.
+			synth := models.MockState{Name: name, Usage: models.Updated, NoticeOnly: true}
+			attachUncertainBucketToMockState(&synth, pend)
+			out = append(out, synth)
+		}
+	}
+	if m.uncertainPendingUnattached != nil && (len(m.uncertainPendingUnattached.notices) > 0 || m.uncertainPendingUnattached.total > 0) {
+		if len(out) > 0 {
+			attachUncertainBucketToMockState(&out[len(out)-1], m.uncertainPendingUnattached)
+		} else {
+			synth := models.MockState{Usage: models.Updated, NoticeOnly: true}
+			attachUncertainBucketToMockState(&synth, m.uncertainPendingUnattached)
+			out = append(out, synth)
+		}
+	}
 	m.consumedList = m.consumedList[:0]
 	m.consumedIndex = make(map[string]int)
+	m.uncertainPendingByMock = nil
+	m.uncertainPendingUnattached = nil
 	m.dropAnsweredInLocked()
 	m.consumedMu.Unlock()
 	return out
@@ -9503,6 +9572,118 @@ func (m *MockManager) GetPersistentConsumed() map[string]models.MockState {
 var _ integrations.AbsentPropagatedMatcher = (*MockManager)(nil)
 var _ integrations.AbsentVerdictMatcher = (*MockManager)(nil)
 var _ integrations.AbsentNamesMatcher = (*MockManager)(nil)
+var _ integrations.UncertainAnswerRecorder = (*MockManager)(nil)
+
+type uncertainAnswerBucket struct {
+	notices []models.UncertainAnswerNotice
+	total   int
+	byTest  map[string]int
+}
+
+func (b *uncertainAnswerBucket) add(n models.UncertainAnswerNotice) {
+	b.total++
+	if n.TestName != "" {
+		if b.byTest == nil {
+			b.byTest = make(map[string]int)
+		}
+		b.byTest[n.TestName]++
+	}
+	b.notices = models.AppendUncertainAnswerCapped(b.notices, n, models.MaxUncertainAnswersPerTest)
+}
+
+func mergeUncertainCountsMap(a, b map[string]int) map[string]int {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(a)+len(b))
+	for k, v := range a {
+		if v > 0 {
+			out[k] += v
+		}
+	}
+	for k, v := range b {
+		if v > 0 {
+			out[k] += v
+		}
+	}
+	return out
+}
+
+func attachUncertainBucketToMockState(st *models.MockState, b *uncertainAnswerBucket) {
+	if st == nil || b == nil || (len(b.notices) == 0 && b.total <= 0) {
+		return
+	}
+	st.UncertainAnswers = models.MergeUncertainAnswersCapped(st.UncertainAnswers, b.notices, models.MaxUncertainAnswersPerTest)
+	count := b.total
+	if count < len(b.notices) {
+		count = len(b.notices)
+	}
+	st.UncertainAnswerCount += count
+	if len(b.byTest) > 0 {
+		st.UncertainAnswerCounts = mergeUncertainCountsMap(st.UncertainAnswerCounts, b.byTest)
+	}
+}
+
+func attachUncertainSingleToMockState(st *models.MockState, n models.UncertainAnswerNotice) {
+	if st == nil {
+		return
+	}
+	st.UncertainAnswers = models.AppendUncertainAnswerCapped(st.UncertainAnswers, n, models.MaxUncertainAnswersPerTest)
+	st.UncertainAnswerCount++
+	if n.TestName != "" {
+		if st.UncertainAnswerCounts == nil {
+			st.UncertainAnswerCounts = make(map[string]int)
+		}
+		st.UncertainAnswerCounts[n.TestName]++
+	}
+}
+
+func (m *MockManager) currentOpenTestID() string {
+	if snap := m.openTestAbsent.Load(); snap != nil && snap.testID != "" {
+		return snap.testID
+	}
+	if v := m.exactView(); v != nil && v.test != "" {
+		return v.test
+	}
+	return ""
+}
+
+// RecordUncertainAnswer implements integrations.UncertainAnswerRecorder.
+// Notices are sanitized defensively before storage and attached to the current
+// drain's MockState trail so they travel via GetConsumedMocks without bleeding
+// into later tests or retaining unbounded per-test state.
+func (m *MockManager) RecordUncertainAnswer(notice models.UncertainAnswerNotice) {
+	clean := integrations.SanitizeUncertainAnswerNotice(notice)
+	if clean.Field == "" && clean.Reason == "" && clean.Kind == "" && clean.Recorded == "" && clean.Live == "" {
+		return
+	}
+	if clean.TestName == "" {
+		clean.TestName = m.currentOpenTestID()
+	}
+	m.consumedMu.Lock()
+	defer m.consumedMu.Unlock()
+
+	if clean.MockName != "" {
+		if idx, exists := m.consumedIndex[clean.MockName]; exists {
+			attachUncertainSingleToMockState(&m.consumedList[idx], clean)
+			return
+		}
+		if m.uncertainPendingByMock == nil {
+			m.uncertainPendingByMock = make(map[string]*uncertainAnswerBucket)
+		}
+		pb := m.uncertainPendingByMock[clean.MockName]
+		if pb == nil {
+			pb = &uncertainAnswerBucket{}
+			m.uncertainPendingByMock[clean.MockName] = pb
+		}
+		pb.add(clean)
+		return
+	}
+	if m.uncertainPendingUnattached == nil {
+		m.uncertainPendingUnattached = &uncertainAnswerBucket{}
+	}
+	m.uncertainPendingUnattached.add(clean)
+}
 
 // openTestAbsentHeaders is the immutable normalized snapshot of absent
 // agent-header and per-test absent-name excusal rules installed for the
@@ -10164,6 +10345,8 @@ func (m *MockManager) dropPreviousSetConsumes() {
 	}
 	m.excusedAbsentByMock = nil
 	m.excusedAbsentNamesByTest = nil
+	m.uncertainPendingByMock = nil
+	m.uncertainPendingUnattached = nil
 	m.openTestAbsent.Store(nil)
 	// What the previous set's calls taught its recordings is not this
 	// set's: recordings' names restart in each set. Its count is said

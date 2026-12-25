@@ -27,6 +27,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/bodydigest"
@@ -2026,6 +2027,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		lk, hasLK := liveCallRepeatKey(input, live)
 		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, lk, hasLK, picked, served, cand.pairs)
 	}
+	if isUnclear && served != nil {
+		recordHTTPUncertainAnswer(mockDb, served.Name, cand, "", "")
+	}
 
 	if h.Logger != nil && pairsTracker != nil {
 		route := noticeRouteKey(input, served)
@@ -2193,6 +2197,9 @@ func (h *HTTP) strictDynamicRepeatRead(
 			if len(c.pairs) > 0 {
 				served, echoed = applyDynamicEchoes(h.Logger, c.mock, c.pairs)
 			}
+			if c.anyUnclear && served != nil {
+				recordHTTPUncertainAnswer(mockDb, served.Name, c, "", "")
+			}
 			if h.Logger != nil && livePairs != nil {
 				route := noticeRouteKey(input, served)
 				if c.anyUnclear {
@@ -2216,6 +2223,113 @@ func (h *HTTP) strictDynamicRepeatRead(
 		}
 	}
 	return nil
+}
+
+// recordHTTPUncertainAnswer records a redacted uncertain-answer or date-choice
+// notice on mockDb using the candidate's differing field and values, honoring
+// the recording's own redacted places and mock.Noise patterns (same as
+// mismatch_render.go) so no secret or redacted value ever leaks raw.
+func recordHTTPUncertainAnswer(mockDb integrations.MockMemDb, mockName string, cand dynamicMatchCandidate, kindOverride, reasonOverride string) {
+	field := cand.unclearField
+	if field == "" && len(cand.fields) > 0 {
+		field = cand.fields[0]
+	}
+	reason := reasonOverride
+	if reason == "" {
+		reason = cand.unclearReason
+	}
+	if reason == "" {
+		reason = "unclear dynamic request value"
+	}
+	kind := kindOverride
+	if kind == "" {
+		kind = httpUncertainKind(reason)
+	}
+	recVal, liveVal := httpUncertainValuePair(cand, field)
+	var extraRedactors []func(string) bool
+	if cand.mock != nil && cand.mock.Spec.HTTPReq != nil {
+		places := placesFor(cand.mock.Spec.HTTPReq, cand.mock.Noise)
+		extraRedactors = append(extraRedactors, places.shouldRedactValue)
+		if places.urlUnread || (field != "" && isRedactedPlaceField(places, field)) {
+			recVal = mismatch.ValueRedacted
+			liveVal = mismatch.ValueRedacted
+		}
+	}
+	integrations.RecordUncertainAnswerWithRedactors(mockDb, models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     kind,
+		MockName: mockName,
+		Field:    field,
+		Recorded: recVal,
+		Live:     liveVal,
+		Reason:   reason,
+	}, extraRedactors...)
+}
+
+func isRedactedPlaceField(places redactedPlaces, field string) bool {
+	if places.covers(field) {
+		return true
+	}
+	if strings.HasPrefix(field, "header.") {
+		return places.headers[strings.ToLower(strings.TrimPrefix(field, "header."))]
+	}
+	if field == "path" || strings.HasPrefix(field, "path.") || strings.HasPrefix(field, "path[") {
+		return places.urlUnread || len(places.segments) > 0
+	}
+	return false
+}
+
+func httpUncertainValuePair(cand dynamicMatchCandidate, field string) (recorded, live string) {
+	if field != "" {
+		for i, f := range cand.fields {
+			if f == field {
+				if i < len(cand.recVals) {
+					recorded = cand.recVals[i]
+				}
+				if i < len(cand.liveVals) {
+					live = cand.liveVals[i]
+				}
+				if live == "" && recorded != "" {
+					for _, pair := range cand.pairs {
+						if pair.recorded == recorded {
+							live = pair.live
+							break
+						}
+					}
+				}
+				return recorded, live
+			}
+		}
+	}
+	if len(cand.recVals) > 0 {
+		recorded = cand.recVals[0]
+	}
+	if len(cand.liveVals) > 0 {
+		live = cand.liveVals[0]
+	}
+	if live == "" && recorded != "" {
+		for _, pair := range cand.pairs {
+			if pair.recorded == recorded {
+				live = pair.live
+				break
+			}
+		}
+	}
+	return recorded, live
+}
+
+func httpUncertainKind(reason string) string {
+	low := strings.ToLower(reason)
+	switch {
+	case strings.Contains(low, "date") && strings.Contains(low, "ambigu"):
+		return "date_ambiguity"
+	case strings.Contains(low, "date") && strings.Contains(low, "fallback"):
+		return "date_fallback"
+	case strings.Contains(low, "clock distance") || strings.Contains(low, "date"):
+		return "date_choice"
+	default:
+		return "unclear_value"
+	}
 }
 
 // filterDynamicRouteCandidates narrows cands to recordings whose HTTP method
@@ -2766,12 +2880,14 @@ func (s *dynamicEvalState) addField(path, recVal string) {
 	s.hasNonDateOrTimeDiff = true
 	s.fields = append(s.fields, path)
 	s.recVals = append(s.recVals, recVal)
+	s.liveVals = append(s.liveVals, "")
 }
 
 func (s *dynamicEvalState) addDateOrTimeNonMovedField(path, recVal string) {
 	s.hasNonTimeDiff = true
 	s.fields = append(s.fields, path)
 	s.recVals = append(s.recVals, recVal)
+	s.liveVals = append(s.liveVals, "")
 }
 
 func (s *dynamicEvalState) addTimeField(path, recVal, liveVal string, exactTZ bool) {
