@@ -238,8 +238,7 @@ func TestHTTPMarkedBodyFieldDiffNoticeLongTextOnly(t *testing.T) {
 	recordHTTPMarkedBodyFieldDiffs(longDB, &req{
 		method: "POST",
 		url:    u,
-		body:   []byte(`{"id":"id-2","prompt":"Summarize the annual expense report for Q4","messages":[{"content":"Write a detailed engineering postmortem for today"}]}`,
-		),
+		body:   []byte(`{"id":"id-2","prompt":"Summarize the annual expense report for Q4","messages":[{"content":"Write a detailed engineering postmortem for today"}]}`),
 	}, longMock, n)
 	if len(longDB.recorded) != 2 {
 		t.Fatalf("expected 2 marked long-text notices (messages[].content + prompt), got %+v", longDB.recorded)
