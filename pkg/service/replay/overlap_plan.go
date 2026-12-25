@@ -658,32 +658,48 @@ func (op *overlapPlan) winRoute(wIdx int32, useExact bool) string {
 // (open == 0) return false and fall back to the minimum-size tie rule.
 func (op *overlapPlan) anyAnswerInOneWindow(comp int32, elig map[string]bool, useExactRoute bool, mockIdxs []int32) bool {
 	ws, we := int(op.compWinStart[comp]), int(op.compWinEnd[comp])
+	if elig != nil {
+		// Single O(|W_c| + |mockIdxs|) forward two-pointer sweep tracking the
+		// top-2 eligible window ends started at or before m.at.
+		wPtr := ws
+		top1End, top2End := int64(math.MinInt64), int64(math.MinInt64)
+		for _, mIdx := range mockIdxs {
+			m := op.mocks[mIdx]
+			if m.resAt <= m.at {
+				continue
+			}
+			for wPtr < we && op.wins[wPtr].start <= m.at {
+				if elig[op.winRoute(int32(wPtr), useExactRoute)] {
+					end := op.wins[wPtr].end
+					if end >= top1End {
+						top2End = top1End
+						top1End = end
+					} else if end > top2End {
+						top2End = end
+					}
+				}
+				wPtr++
+			}
+			if top1End >= m.resAt && top2End < m.resAt {
+				return true
+			}
+		}
+		return false
+	}
 	for _, mIdx := range mockIdxs {
 		m := op.mocks[mIdx]
 		if m.resAt <= m.at {
 			continue
 		}
-		if elig == nil {
-			// O(log W) fast path using prefix top-2 ends (disjoint components).
-			idx := sort.Search(we-ws, func(i int) bool {
-				return op.wins[ws+i].start > m.at
-			}) - 1
-			if idx < 0 {
-				continue
-			}
-			absIdx := ws + idx
-			if op.prefixEnd1[absIdx] >= m.resAt && (absIdx == 0 || op.prefixEnd2[absIdx] < m.resAt) {
-				return true
-			}
+		// O(log W) fast path using prefix top-2 ends (disjoint components).
+		idx := sort.Search(we-ws, func(i int) bool {
+			return op.wins[ws+i].start > m.at
+		}) - 1
+		if idx < 0 {
 			continue
 		}
-		open := 0
-		for wi := ws; wi < we && op.wins[wi].start <= m.at && open < 2; wi++ {
-			if op.wins[wi].end >= m.resAt && elig[op.winRoute(int32(wi), useExactRoute)] {
-				open++
-			}
-		}
-		if open == 1 {
+		absIdx := ws + idx
+		if op.prefixEnd1[absIdx] >= m.resAt && (absIdx == 0 || op.prefixEnd2[absIdx] < m.resAt) {
 			return true
 		}
 	}
@@ -890,7 +906,7 @@ func (op *overlapPlan) planMockSliceLinearLocked(wStart, wEnd int, elig map[stri
 			}
 			dStart := at - active[bestS].start
 			dEnd := active[bestE].end - endRef
-			if dStart >= 0 && dEnd > 0 && dStart <= math.MaxInt64/4 && 4*dStart < dEnd {
+			if dStart >= 0 && dEnd > 0 && dStart <= math.MaxInt64/2 && 2*dStart < dEnd {
 				pickIdx = bestS
 			}
 		}
@@ -1169,7 +1185,7 @@ func (op *overlapPlan) planMockSliceHeapLocked(wStart, wEnd int, elig map[string
 			}
 			dStart := at - bestS.start
 			dEnd := bestE.end - endRef
-			if dStart >= 0 && dEnd > 0 && dStart <= math.MaxInt64/4 && 4*dStart < dEnd {
+			if dStart >= 0 && dEnd > 0 && dStart <= math.MaxInt64/2 && 2*dStart < dEnd {
 				pick = bestS
 			}
 		}
@@ -1448,6 +1464,24 @@ func (p *exactPlan) hasServedOwnedByTest(test string) bool {
 	return false
 }
 
+// inPass1Locked reports whether an unconsumed grouped recording belongs in
+// Pass 1 for window wIdx: either it is planned directly for wIdx, or it is an
+// unplanned repeated-exact recording in a mixed (!singleExact, !unplanned)
+// shape group whose eligible routes admit wIdx.
+func (op *overlapPlan) inPass1Locked(gID, wIdx int32, repeatedExact bool, who int32) bool {
+	if who == wIdx {
+		return true
+	}
+	if !repeatedExact || who >= 0 {
+		return false
+	}
+	g := &op.groups[gID]
+	if g.singleExact || g.unplanned {
+		return false
+	}
+	return g.eligibleRoutes == nil || g.eligibleRoutes[op.winRoute(wIdx, g.useExactRoute)]
+}
+
 // overlapCandidatesPlanned computes the ordered candidate list for test wIdx
 // when op.hasGroups is true:
 //   - Planned in-window recordings for wIdx (both unique-exact shape-planned
@@ -1507,7 +1541,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if repeatedExact {
 				who = op.exactPlanned[i]
 			}
-			inPass1 := who == wIdx || (repeatedExact && who < 0 && !op.groups[gID].singleExact && !op.groups[gID].unplanned)
+			inPass1 := op.inPass1Locked(gID, wIdx, repeatedExact, who)
 			switch {
 			case inPass1:
 				n1++
@@ -1564,7 +1598,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if repeatedExact {
 				who = op.exactPlanned[i]
 			}
-			if who == wIdx || (repeatedExact && who < 0 && !op.groups[gID].singleExact && !op.groups[gID].unplanned) {
+			if op.inPass1Locked(gID, wIdx, repeatedExact, who) {
 				out = append(out, op.mocks[i].name)
 			}
 		}
@@ -1584,8 +1618,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				if repeatedExact {
 					who = op.exactPlanned[i]
 				}
-				inPass1 := who == wIdx || (repeatedExact && who < 0 && !op.groups[gID].singleExact && !op.groups[gID].unplanned)
-				if !inPass1 && (who < 0 || op.finished[who]) {
+				if !op.inPass1Locked(gID, wIdx, repeatedExact, who) && (who < 0 || op.finished[who]) {
 					out = append(out, op.mocks[i].name)
 				}
 				continue

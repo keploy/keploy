@@ -611,4 +611,273 @@ func TestOverlapPlan_AnswerInOneWindow_LongShortDoubleBothInAndFallbacks(t *test
 			}
 		})
 	}
+
+	// 4. Real mocks.yaml (Point 80): verify slim loading through
+	// mockdb.InsertMock + IndexTestSetMocks preserves ResTimestampMock so
+	// anyAnswerInOneWindow plans longshort end-to-end.
+	t.Run("longshort_answer_after_short_real_mocks_yaml", func(t *testing.T) {
+		t.Setenv("KEPLOY_MOCK_FORMAT", "")
+		long := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/orders", nil, `{"item":"long"}`, recorded(200, nil, "ok", nil))
+		short := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/orders", nil, `{"item":"short"}`, recorded(200, nil, "ok", nil))
+		long.HTTPReq.Timestamp, long.HTTPResp.Timestamp = ms(0), ms(100)
+		short.HTTPReq.Timestamp, short.HTTPResp.Timestamp = ms(10), ms(60)
+		cases := []*models.TestCase{long, short}
+
+		dir := t.TempDir()
+		ctx := context.Background()
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		for _, m := range []*models.Mock{mkEq("w1", 30, 35), mkEq("w2", 55, 70)} {
+			if err := ys.InsertMock(ctx, m, "ts-ans"); err != nil {
+				t.Fatalf("InsertMock(%s): %v", m.Name, err)
+			}
+		}
+		if err := ys.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		set, err := ys.IndexTestSetMocks(models.WithOverlapRanges(ctx, models.OverlapRangesOf(cases)), "ts-ans", models.BaseTime, time.Now(), nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		loaded := append(append([]*models.Mock(nil), set.Filtered...), set.Unfiltered...)
+		var w2Name string
+		for _, mk := range loaded {
+			if mk.Spec.ReqTimestampMock.UnixNano() == ms(55).UnixNano() {
+				w2Name = mk.Name
+			}
+		}
+
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("ts-ans", cases, "no-mappings", nil, set.Filtered, set.Unfiltered)
+		p := newExactPlanWithExcluded(wm, worker, nil, set.Filtered, set.Unfiltered)
+		r.exact = p
+		r.planOverlapCandidates("ts-ans", cases, nil, true, set.Filtered, set.Unfiltered)
+		if p.overlap == nil || len(p.overlap.exactPlanned) != 2 || p.overlap.exactPlanned[0] != 1 || p.overlap.exactPlanned[1] != 0 {
+			t.Fatalf("real mocks.yaml longshort planned=%v, want [1 0]", p.overlap.exactPlanned)
+		}
+		p.noteOverlapBegin(long.Name)
+		gotLong := p.concurrentServing(long.Name)
+		if len(gotLong) < 2 || gotLong[0] != w2Name {
+			t.Fatalf("long offered %v, want %s first", gotLong, w2Name)
+		}
+	})
+
+	// 5. Non-nil elig (multi-route component): verify the O(|W_c|+|M_eg|)
+	// two-pointer sweep skips ineligible routes (GET /health) while counting
+	// open eligible windows (open==1 plans; open>=2 stays unplanned).
+	t.Run("elig_non_nil_ignores_ineligible_and_counts_two_eligible", func(t *testing.T) {
+		long := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/orders", nil, `{"item":"long"}`, recorded(200, nil, "ok", nil))
+		health0 := tmplCase(2, "127.0.0.1:8080", http.MethodGet, "/health", nil, "", recorded(200, nil, "ok", nil))
+		short := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/orders", nil, `{"item":"short"}`, recorded(200, nil, "ok", nil))
+		long.HTTPReq.Timestamp, long.HTTPResp.Timestamp = ms(0), ms(100)
+		health0.HTTPReq.Timestamp, health0.HTTPResp.Timestamp = ms(5), ms(25)
+		short.HTTPReq.Timestamp, short.HTTPResp.Timestamp = ms(10), ms(60)
+		mocks := []*models.Mock{mkEq("w1", 30, 35), mkEq("w2", 55, 70)}
+		op := overlapPlanOf(t, []*models.TestCase{long, health0, short}, mocks)
+		// windows sorted by start: 0=long, 1=health0, 2=short -> w1->short (2), w2->long (0).
+		if op.exactPlanned[0] != 2 || op.exactPlanned[1] != 0 {
+			t.Fatalf("elig non-nil open==1: planned=%v, want [2 0]", op.exactPlanned)
+		}
+
+		// Adding a second eligible window open at resAt=70 makes open==2 ->
+		// must fall back to unplanned [-1 -1 -1].
+		mid := tmplCase(4, "127.0.0.1:8080", http.MethodPost, "/orders", nil, `{"item":"mid"}`, recorded(200, nil, "ok", nil))
+		mid.HTTPReq.Timestamp, mid.HTTPResp.Timestamp = ms(12), ms(80)
+		mocks3 := []*models.Mock{mkEq("w1", 30, 35), mkEq("w2", 55, 70), mkEq("w3", 58, 72)}
+		op2 := overlapPlanOf(t, []*models.TestCase{long, health0, short, mid}, mocks3)
+		for i, who := range op2.exactPlanned {
+			if who != -1 {
+				t.Fatalf("elig non-nil open>=2: exactPlanned[%d]=%d, want -1 (all=%v)", i, who, op2.exactPlanned)
+			}
+		}
+	})
+}
+
+// TestOverlapPlan_MixedEmptyElig_PreservesRecordedOrderAndNoIneligiblePass1Leak_RealMocksYAML
+// verifies through real mocks.yaml that unplanned repeated-exact recordings in
+// a mixed shape group never jump into Pass 1 when the test's route is not in
+// g.eligibleRoutes:
+//  1. Empty non-nil eligibleRoutes (all mocks covered by two base routes):
+//     T1's sequential writes (unique @20ms, repeated @40ms, repeated @60ms)
+//     stay in recorded order [m1, m2, m3] (never reversed to [m2, m3, m1]).
+//  2. Non-empty eligibleRoutes {"GET /orders"}: ineligible overlapping
+//     GET /health does not receive GET /orders's unplanned repeated-exact
+//     mocks in Pass 1 ahead of its own calls.
+func TestOverlapPlan_MixedEmptyElig_PreservesRecordedOrderAndNoIneligiblePass1Leak_RealMocksYAML(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_FORMAT", "")
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+	mkWrite := func(name, sql string, at int) *models.Mock {
+		return &models.Mock{Version: models.GetVersion(), Kind: models.MySQL, Name: name, Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", "lifetime": "perTest"}, ReqTimestampMock: ms(at), ResTimestampMock: ms(at + 1),
+			MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: sql}}}}}}
+	}
+
+	t.Run("empty_non_nil_elig_preserves_order", func(t *testing.T) {
+		t1 := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/orders", nil, `{"id":1}`, recorded(200, nil, "ok", nil))
+		t2 := tmplCase(2, "127.0.0.1:8080", http.MethodGet, "/health", nil, "", recorded(200, nil, "ok", nil))
+		t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(0), ms(200)
+		t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(0), ms(200)
+		cases := []*models.TestCase{t1, t2}
+
+		dir := t.TempDir()
+		ctx := context.Background()
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		specs := []struct {
+			logical string
+			sql     string
+			at      int
+		}{
+			{"m1", "INSERT INTO order_items (sku, ts) VALUES ('sku-1', '12:00:01')", 20},
+			{"m2", "INSERT INTO order_items (sku, ts) VALUES ('sku-1', '12:00:02')", 40},
+			{"m3", "INSERT INTO order_items (sku, ts) VALUES ('sku-1', '12:00:02')", 60},
+		}
+		for _, s := range specs {
+			if err := ys.InsertMock(ctx, mkWrite(s.logical, s.sql, s.at), "ts-empty-elig"); err != nil {
+				t.Fatalf("InsertMock(%s): %v", s.logical, err)
+			}
+		}
+		if err := ys.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		set, err := ys.IndexTestSetMocks(models.WithOverlapRanges(ctx, models.OverlapRangesOf(cases)), "ts-empty-elig", models.BaseTime, time.Now(), nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		loaded := append(append([]*models.Mock(nil), set.Filtered...), set.Unfiltered...)
+		byLogical := make(map[string]string, len(specs))
+		for _, s := range specs {
+			for _, mk := range loaded {
+				if mk.Spec.ReqTimestampMock.UnixNano() == ms(s.at).UnixNano() {
+					byLogical[s.logical] = mk.Name
+				}
+			}
+		}
+
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("ts-empty-elig", cases, "no-mappings", nil, set.Filtered, set.Unfiltered)
+		p := newExactPlanWithExcluded(wm, worker, nil, set.Filtered, set.Unfiltered)
+		r.exact = p
+		r.planOverlapCandidates("ts-empty-elig", cases, nil, true, set.Filtered, set.Unfiltered)
+
+		p.noteOverlapBegin(t1.Name)
+		got := append(append([]string(nil), p.ownedServing(t1.Name)...), p.concurrentServing(t1.Name)...)
+		if len(got) != 3 || got[0] != byLogical["m1"] || got[1] != byLogical["m2"] || got[2] != byLogical["m3"] {
+			t.Fatalf("T1 offered %v, want [%s %s %s] in recorded order", got, byLogical["m1"], byLogical["m2"], byLogical["m3"])
+		}
+	})
+
+	t.Run("ineligible_route_does_not_get_repeated_exact_in_pass1", func(t *testing.T) {
+		orders1 := tmplCase(1, "127.0.0.1:8080", http.MethodGet, "/orders?id=1", nil, "", recorded(200, nil, "ok", nil))
+		orders2 := tmplCase(2, "127.0.0.1:8080", http.MethodGet, "/orders?id=2", nil, "", recorded(200, nil, "ok", nil))
+		health := tmplCase(3, "127.0.0.1:8080", http.MethodGet, "/health", nil, "", recorded(200, nil, "ok", nil))
+		orders1.HTTPReq.Timestamp, orders1.HTTPResp.Timestamp = ms(0), ms(120)
+		orders2.HTTPReq.Timestamp, orders2.HTTPResp.Timestamp = ms(5), ms(120)
+		health.HTTPReq.Timestamp, health.HTTPResp.Timestamp = ms(40), ms(200)
+		cases := []*models.TestCase{orders1, orders2, health}
+
+		dir := t.TempDir()
+		ctx := context.Background()
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		specs := []struct {
+			logical string
+			sql     string
+			at      int
+		}{
+			{"m1", "SELECT qty FROM order_items WHERE ts = '2026-12-25 12:00:01'", 10},
+			{"m2", "SELECT qty FROM order_items WHERE ts = '2026-12-25 12:00:02'", 60},
+			{"m3", "SELECT qty FROM order_items WHERE ts = '2026-12-25 12:00:02'", 80},
+			{"h1", "SELECT 1 FROM health_checks WHERE k = 1", 90},
+			{"h2", "SELECT 1 FROM health_checks WHERE k = 2", 150},
+		}
+		for _, s := range specs {
+			if err := ys.InsertMock(ctx, mkWrite(s.logical, s.sql, s.at), "ts-inelig"); err != nil {
+				t.Fatalf("InsertMock(%s): %v", s.logical, err)
+			}
+		}
+		if err := ys.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		set, err := ys.IndexTestSetMocks(models.WithOverlapRanges(ctx, models.OverlapRangesOf(cases)), "ts-inelig", models.BaseTime, time.Now(), nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		loaded := append(append([]*models.Mock(nil), set.Filtered...), set.Unfiltered...)
+		byLogical := make(map[string]string, len(specs))
+		for _, s := range specs {
+			for _, mk := range loaded {
+				if mk.Spec.ReqTimestampMock.UnixNano() == ms(s.at).UnixNano() {
+					byLogical[s.logical] = mk.Name
+				}
+			}
+		}
+
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("ts-inelig", cases, "no-mappings", nil, set.Filtered, set.Unfiltered)
+		p := newExactPlanWithExcluded(wm, worker, nil, set.Filtered, set.Unfiltered)
+		r.exact = p
+		r.planOverlapCandidates("ts-inelig", cases, nil, true, set.Filtered, set.Unfiltered)
+
+		// GET /health must see its own Pass-1 h1 (and h2) BEFORE GET /orders's
+		// unplanned repeated-exact m2/m3 (never promoted into GET /health's Pass 1).
+		p.noteOverlapBegin(health.Name)
+		gotHealth := p.concurrentServing(health.Name)
+		if len(gotHealth) < 2 || gotHealth[0] != byLogical["h1"] {
+			t.Fatalf("ineligible GET /health offered %v, want %s first (m2/m3 must not leak into Pass 1)", gotHealth, byLogical["h1"])
+		}
+	})
+}
+
+// TestOverlapPlan_EarlyWriteTieBreak_Factor2 verifies that in a tie between
+// earliest-start and earliest-end windows, a write occurring early in a
+// request (e.g. 12 ms after start against a 48 ms..187 ms neighbour, where
+// 2*dStart < dEnd but 4*dStart >= dEnd) picks the earliest-start window on
+// both the small-active (<=16) and dual-heap (>16) paths, while keeping
+// earliest-end when 2*dStart >= dEnd.
+func TestOverlapPlan_EarlyWriteTieBreak_Factor2(t *testing.T) {
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+	mkWrite := func(name string, id, reqMS, resMS int) *models.Mock {
+		return &models.Mock{Version: models.GetVersion(), Kind: models.MySQL, Name: name, Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", "lifetime": "perTest"}, ReqTimestampMock: ms(reqMS), ResTimestampMock: ms(resMS),
+			MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: fmt.Sprintf("UPDATE accounts SET bal = %d WHERE id = %d", id, id)}}}}}}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		nExtra    int // 0 -> small-active path; 20 -> dual-heap path (>16)
+		reqMS     int
+		resMS     int
+		wantFirst int32 // 0 -> T1 [0,187ms] (earliest start), 1 -> T2 [2,48ms] (earliest end)
+	}{
+		// dStart=12ms, dEnd=48-14=34ms: 2*12=24 < 34 (picks T1), whereas 4*12=48 >= 34.
+		{"early_12ms_small_active", 0, 12, 14, 0},
+		{"early_12ms_dual_heap", 20, 12, 14, 0},
+		// dStart=18ms, dEnd=48-20=28ms: 2*18=36 >= 28 (keeps earliest-end T2).
+		{"late_18ms_keeps_earliest_end_small", 0, 18, 20, 1},
+		{"late_18ms_keeps_earliest_end_heap", 20, 18, 20, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t1 := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/two", nil, `{"k":1}`, recorded(200, nil, "ok", nil))
+			t2 := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/two", nil, `{"k":2}`, recorded(200, nil, "ok", nil))
+			t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(0), ms(187)
+			t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(2), ms(48)
+			cases := []*models.TestCase{t1, t2}
+			mocks := []*models.Mock{
+				mkWrite("m1", 1, tc.reqMS, tc.resMS),
+				mkWrite("m2", 2, 30, 32),
+			}
+			for i := 0; i < tc.nExtra; i++ {
+				ex := tmplCase(i+3, "127.0.0.1:8080", http.MethodPost, "/two", nil, fmt.Sprintf(`{"k":%d}`, i+3), recorded(200, nil, "ok", nil))
+				ex.HTTPReq.Timestamp, ex.HTTPResp.Timestamp = ms(5+i), ms(200+i)
+				cases = append(cases, ex)
+				mocks = append(mocks, mkWrite(fmt.Sprintf("mx-%d", i), i+3, 60+i, 62+i))
+			}
+			op := overlapPlanOf(t, cases, mocks)
+			if op.shapePlanned[0] != tc.wantFirst {
+				t.Fatalf("%s: m1 planned for window %d, want %d (all=%v)", tc.name, op.shapePlanned[0], tc.wantFirst, op.shapePlanned[:2])
+			}
+		})
+	}
 }
