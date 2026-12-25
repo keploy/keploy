@@ -1016,3 +1016,130 @@ func BenchmarkSelectDateCandidate(b *testing.B) {
 		}
 	}
 }
+
+func TestEvaluateMovingTime_PlainDateMonthAndYearBoundaries(t *testing.T) {
+	cases := []struct {
+		name  string
+		rec   string
+		live  string
+		recAt time.Time
+		now   time.Time
+		want  bool
+	}{
+		{
+			name:  "month_end_jan31_to_feb28",
+			rec:   "2026-01-31",
+			live:  "2026-02-28",
+			recAt: time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC),
+			now:   time.Date(2026, 2, 15, 10, 0, 0, 0, time.UTC),
+			want:  true,
+		},
+		{
+			name:  "month_start_jan01_to_feb01_different_day_of_month",
+			rec:   "2026-01-01",
+			live:  "2026-02-01",
+			recAt: time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC),
+			now:   time.Date(2026, 2, 10, 10, 0, 0, 0, time.UTC),
+			want:  true,
+		},
+		{
+			name:  "year_end_dec31_to_jan31_next_year",
+			rec:   "2026-12-31",
+			live:  "2027-01-31",
+			recAt: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+			now:   time.Date(2027, 1, 10, 10, 0, 0, 0, time.UTC),
+			want:  true,
+		},
+		{
+			name:  "same_clock_day_different_plain_dates_rejected",
+			rec:   "2026-01-01",
+			live:  "2026-01-31",
+			recAt: time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC),
+			now:   time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC),
+			want:  false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := EvaluateMovingTime(tc.rec, tc.live, tc.recAt, tc.now, Options{})
+			if res.Confirmed != tc.want {
+				t.Fatalf("EvaluateMovingTime(%s->%s) = %+v, want confirmed=%v", tc.rec, tc.live, res, tc.want)
+			}
+			if tc.want {
+				sel := SelectDateCandidate([]DateCandidate{
+					{Name: "m1", RecordedOrder: 1, RecordedAt: tc.recAt, Values: []string{tc.rec}, Own: true},
+				}, DateSelectRequest{
+					CallKind:   "GET /billing",
+					FieldName:  "end_date",
+					LiveValues: []string{tc.live},
+					Now:        tc.now,
+				})
+				if !sel.Matched || sel.Reason != DateSelectSameClockDistance {
+					t.Fatalf("SelectDateCandidate(%s->%s) = %+v, want DateSelectSameClockDistance", tc.rec, tc.live, sel)
+				}
+			}
+		})
+	}
+}
+
+func TestSelectDateCandidate_Step3ChecksMemoryWithoutServedLiveValues(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	mem := NewSecondRoundDateMemory()
+	mem.Record("GET /orders", []string{"2026-12-20"}, "m1")
+
+	// m1 was served in round 1 for live date 2026-12-20, tracked ONLY via mem
+	// (ServedLiveValues omitted). m2 is an unused sibling with a different date.
+	// Repeating 2026-12-20 must return m1 via Step 4 memory, NOT steal m2 in Step 3.
+	cands := []DateCandidate{
+		{Name: "m1", RecordedOrder: 1, RecordedAt: recAt, Values: []string{"2026-12-19"}, Own: true, Served: true},
+		{Name: "m2", RecordedOrder: 2, RecordedAt: recAt, Values: []string{"2026-12-10"}, Own: true, Served: false},
+	}
+	res := SelectDateCandidate(cands, DateSelectRequest{
+		CallKind:          "GET /orders",
+		FieldName:         "since",
+		LiveValues:        []string{"2026-12-20"},
+		Now:               now,
+		Memory:            mem,
+		AllowRepeatServed: true,
+	})
+	if !res.Matched || res.CandidateName != "m1" || res.Reason != DateSelectSecondRoundMemory {
+		t.Fatalf("expected Step 4 memory m1 without stealing unused m2, got %+v", res)
+	}
+}
+
+func TestSelectDateCandidate_HourlyGridAcrossMidnightForces60mStep(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 2, 15, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 5, 15, 0, 0, time.UTC)
+	// Hourly candidate grid spanning midnight (00:00Z, 01:00Z, 02:00Z).
+	// Live value 2026-12-26T00:00:00Z is 5 hours before now (05:15Z), whereas
+	// rec 2026-12-25T00:00:00Z is only 2 hours before recAt (02:15Z).
+	// Under 60m grid step it must NOT falsely confirm as a 24h day boundary.
+	cands := []DateCandidate{
+		{Name: "h0", RecordedOrder: 1, RecordedAt: recAt, Values: []string{"2026-12-25T00:00:00Z"}, Own: true},
+		{Name: "h1", RecordedOrder: 2, RecordedAt: recAt, Values: []string{"2026-12-25T01:00:00Z"}, Own: true},
+		{Name: "h2", RecordedOrder: 3, RecordedAt: recAt, Values: []string{"2026-12-25T02:00:00Z"}, Own: true},
+	}
+	res := SelectDateCandidate(cands, DateSelectRequest{
+		CallKind:   "GET /metrics/hourly",
+		FieldName:  "bucket",
+		LiveValues: []string{"2026-12-26T00:00:00Z"},
+		Now:        now,
+	})
+	if res.Reason == DateSelectSameClockDistance {
+		t.Fatalf("hourly grid spanning midnight must not match 00:00Z via 24h day boundary when 60m offsets differ (2h vs 5h): %+v", res)
+	}
+}
+
+func TestIsTimeNamedField_ExcludesGenericPhoneParams(t *testing.T) {
+	for _, nonTime := range []string{"from", "to", "start", "end", "order_id", "phone", "query.from", "query.to"} {
+		if IsTimeNamedField(nonTime) {
+			t.Fatalf("IsTimeNamedField(%q) = true, want false (10-digit phone/ID risk)", nonTime)
+		}
+	}
+	for _, timeField := range []string{"created[gte]", "created_at", "since", "until", "start_time", "end_time", "from_date", "to_date", "timestamp"} {
+		if !IsTimeNamedField(timeField) {
+			t.Fatalf("IsTimeNamedField(%q) = false, want true", timeField)
+		}
+	}
+}

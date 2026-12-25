@@ -114,12 +114,15 @@ func IsTimeNamedField(fieldName string) bool {
 		}
 	}
 	// Accept common single-word or range-qualifier clock params (e.g.
-	// created[gte], since, until, from, to, start, end, exp, iat, nbf).
+	// created[gte], since, until, exp, iat, nbf). Deliberately exclude generic
+	// words like "from", "to", "start", "end" so 10-digit phone numbers on
+	// "from"/"to" are never treated as Unix epochs; "start_time"/"from_date"
+	// still match via isExplicitDateTimeWord above.
 	first := words[0]
 	switch first {
 	case "created", "updated", "modified", "deleted", "expires", "expired",
 		"issued", "occurred", "recorded", "sent", "received", "started", "ended",
-		"since", "until", "after", "before", "from", "to", "start", "end",
+		"since", "until", "after", "before",
 		"exp", "iat", "nbf", "clock", "now", "when", "today", "yesterday", "tomorrow":
 		return true
 	}
@@ -997,9 +1000,7 @@ func evaluateMovingTimeTypedInternal(recorded string, recType DateValueType, liv
 		if pl.hasTime && (!pl.hasExplicit || !isMidnightTime(pl.t.UTC())) {
 			return MovingTimeResult{Verdict: MovingTimeUnclear, Reason: "mixed date and non-midnight or zone-less datetime"}
 		}
-		recDay := calendarEpochDay(pr.t.UTC())
-		liveDay := calendarEpochDay(pl.t.UTC())
-		if dist, ok := matchPlainDateDayStep(recDay, liveDay, recAt, now); ok {
+		if dist, ok := matchPlainDateDayStep(pr.t.UTC(), pl.t.UTC(), recAt, now); ok {
 			return MovingTimeResult{
 				Verdict:      MovingTimeConfirmed,
 				Confirmed:    true,
@@ -1107,19 +1108,28 @@ func matchNaiveRule1(pr, pl parsedInstant, recAt, now time.Time, tol time.Durati
 	return false
 }
 
-func matchPlainDateDayStep(recDay, liveDay int, recAt, now time.Time) (int64, bool) {
+func matchPlainDateDayStep(recDate, liveDate, recAt, now time.Time) (int64, bool) {
+	recDateUTC := time.Date(recDate.Year(), recDate.Month(), recDate.Day(), 0, 0, 0, 0, time.UTC)
+	liveDateUTC := time.Date(liveDate.Year(), liveDate.Month(), liveDate.Day(), 0, 0, 0, 0, time.UTC)
+	recDay := calendarEpochDay(recDateUTC)
+	liveDay := calendarEpochDay(liveDateUTC)
 	checkLoc := func(loc *time.Location) (int64, bool) {
-		rClockDay := calendarEpochDay(recAt.In(loc))
-		lClockDay := calendarEpochDay(now.In(loc))
-		rSteps := int64(rClockDay - recDay)
-		lSteps := int64(lClockDay - liveDay)
-		if rSteps != lSteps || rSteps < -maxMovingTimeDays || rSteps > maxMovingTimeDays {
-			return 0, false
-		}
+		rClock := recAt.In(loc)
+		lClock := now.In(loc)
+		rClockDay := calendarEpochDay(rClock)
+		lClockDay := calendarEpochDay(lClock)
 		if recDay != liveDay && rClockDay == lClockDay {
 			return 0, false
 		}
-		return rSteps, true
+		rSteps := int64(rClockDay - recDay)
+		lSteps := int64(lClockDay - liveDay)
+		if rSteps == lSteps && rSteps >= -maxMovingTimeDays && rSteps <= maxMovingTimeDays {
+			return rSteps, true
+		}
+		if sameCalendarDayDistanceInClock(recDateUTC, liveDateUTC, rClock, lClock, int(maxMovingTimeDays)) {
+			return rSteps, true
+		}
+		return 0, false
 	}
 	if rl := recAt.Location(); rl != nil && rl != time.UTC {
 		if dist, ok := checkLoc(rl); ok {
@@ -1311,9 +1321,7 @@ func matchRoundedStep(pr, pl parsedInstant, recAt, now time.Time, forcedStep tim
 		// Midnight/EOD UTC values emitted by a local-zone app (Rule 3): check
 		// one common UTC offset across commonUTCOffsets.
 		if (forcedStep == 0 || forcedStep == 24*time.Hour) && isDayBoundaryPairInLoc(pr.t.UTC(), pl.t.UTC()) {
-			recDay := calendarEpochDay(pr.t.UTC())
-			liveDay := calendarEpochDay(pl.t.UTC())
-			if dist, ok := matchPlainDateDayStep(recDay, liveDay, recAt, now); ok {
+			if dist, ok := matchPlainDateDayStep(pr.t.UTC(), pl.t.UTC(), recAt, now); ok {
 				return 24 * time.Hour, dist, true
 			}
 		}
@@ -2246,6 +2254,20 @@ func SelectDateCandidate(cands []DateCandidate, req DateSelectRequest) DateSelec
 		}
 	}
 
+	// Also check SecondRoundDateMemory when a caller tracked round-1 serves
+	// via req.Memory + c.Served without populating c.ServedLiveValues, so a
+	// repeated round-1 live date never steals an unused sibling in Step 3.
+	if !sameLiveAlreadyServedToOwn && req.Memory != nil {
+		if prevName, ok := req.Memory.Lookup(req.CallKind, req.LiveValues); ok && prevName != "" {
+			for i := range cands {
+				if cands[i].Own && cands[i].Served && cands[i].Name == prevName {
+					sameLiveAlreadyServedToOwn = true
+					break
+				}
+			}
+		}
+	}
+
 	// Step 2 resolution on own recordings (or non-own only when no own
 	// candidates exist in the pool).
 	eqIdx := firstOwnEqual
@@ -2599,7 +2621,7 @@ func detectCandidateGridSteps(cands []DateCandidate, nVals int, fieldName string
 				commonStep = narrowed
 			}
 		}
-		if allRoundedDateTime && distinctCount >= 2 && commonStep > 0 && commonStep < 60*time.Minute {
+		if allRoundedDateTime && distinctCount >= 2 && commonStep > 0 && commonStep < 24*time.Hour {
 			out[vi] = commonStep
 		}
 	}

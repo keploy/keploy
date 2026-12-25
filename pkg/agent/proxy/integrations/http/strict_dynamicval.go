@@ -66,6 +66,8 @@ type dynamicMatchCandidate struct {
 	allTimeDiffs            bool
 	exactTZTimeDiffs        bool
 	hasClockMismatch        bool
+	hasUnclearClockMismatch bool
+	hasSubDayStepTimeDiff   bool
 	hasNonDateOrTimeDiff    bool
 	unclearField            string
 	unclearReason           string
@@ -1312,7 +1314,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			}
 			cand.equalLeaves = nonDateEqualLeaves
 			if appMadeOwnOnly {
-				if cand.hasClockMismatch {
+				if cand.hasUnclearClockMismatch {
 					return false, nil
 				}
 				if prevRepeatRec != nil && prevRepeatDateConflicts(prevRepeatRec, m) {
@@ -2673,6 +2675,8 @@ type dynamicEvalState struct {
 	hasNonTimeDiff          bool
 	hasNonExactTZTimeDiff   bool
 	hasClockMismatch        bool
+	hasUnclearClockMismatch bool
+	hasSubDayStepTimeDiff   bool
 	hasNonDateOrTimeDiff    bool
 	unclearField            string
 	unclearReason           string
@@ -2775,9 +2779,16 @@ func (s *dynamicEvalState) addDateOrTimeNonMovedField(path, recVal string) {
 }
 
 func (s *dynamicEvalState) addTimeField(path, recVal, liveVal string, exactTZ bool) {
+	s.addTimeFieldDetail(path, recVal, liveVal, exactTZ, false)
+}
+
+func (s *dynamicEvalState) addTimeFieldDetail(path, recVal, liveVal string, exactTZ, subDayStep bool) {
 	s.hasTimeDiff = true
 	if !exactTZ {
 		s.hasNonExactTZTimeDiff = true
+	}
+	if subDayStep {
+		s.hasSubDayStepTimeDiff = true
 	}
 	s.fields = append(s.fields, path)
 	s.recVals = append(s.recVals, recVal)
@@ -2824,8 +2835,13 @@ func httpDateValueType(fieldPath, recVal, liveVal string) dynamicval.DateValueTy
 }
 
 func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicval.Options) (moved, exactTZ bool) {
+	moved, exactTZ, _ = isMovedClockTimePairExactDetail(fieldPath, recVal, liveVal, opts)
+	return moved, exactTZ
+}
+
+func isMovedClockTimePairExactDetail(fieldPath, recVal, liveVal string, opts dynamicval.Options) (moved, exactTZ, subDayStep bool) {
 	if recVal == "" || liveVal == "" || recVal == liveVal || opts.RecordedAt.IsZero() {
-		return false, false
+		return false, false, false
 	}
 	now := opts.Now
 	if now.IsZero() {
@@ -2838,20 +2854,21 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 	valType := httpDateValueType(clockOpts.FieldName, recVal, liveVal)
 	res := dynamicval.EvaluateMovingTimeTyped(recVal, valType, liveVal, valType, opts.RecordedAt, now, clockOpts)
 	if res.Confirmed {
+		isSubDay := res.MatchedStep > 0 && res.MatchedStep < 24*time.Hour
 		if rt, hasTime1, _, ok1 := dynamicval.ParseUTCInstantTyped(recVal, valType, clockOpts.FieldName); ok1 {
 			if lt, hasTime2, _, ok2 := dynamicval.ParseUTCInstantTyped(liveVal, valType, clockOpts.FieldName); ok2 {
 				if !hasTime1 || !hasTime2 || (isHTTPMidnight(rt) && isHTTPMidnight(lt)) {
-					return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
+					return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now), isSubDay
 				}
-				return true, true
+				return true, true, isSubDay
 			}
 		}
-		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now)
+		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now), isSubDay
 	}
 	if dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
-		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now)
+		return true, sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now), false
 	}
-	return false, false
+	return false, false, false
 }
 
 func sameClockDistanceStrict(fieldPath, recVal, liveVal string, opts dynamicval.Options) (same, exactTZ bool) {
@@ -2987,8 +3004,8 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			s.addPair(recVal, liveVal)
 		}
 		if kind == dynamicval.KindTimestamp {
-			if moved, exactTZ := isMovedClockTimePairExact(fieldPath, recVal, liveVal, opts); moved {
-				s.addTimeField(fieldPath, recVal, liveVal, exactTZ)
+			if moved, exactTZ, subDayStep := isMovedClockTimePairExactDetail(fieldPath, recVal, liveVal, opts); moved {
+				s.addTimeFieldDetail(fieldPath, recVal, liveVal, exactTZ, subDayStep)
 			} else if same, _ := sameClockDistanceStrict(fieldPath, recVal, liveVal, opts); same {
 				s.addDateOrTimeNonMovedField(fieldPath, recVal)
 			} else {
@@ -3051,7 +3068,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		// notice. Never record Unclear pairs into per-test bindings so
 		// look-alike calls never conflict; only long (>=12-byte) non-secret
 		// unclear tokens may echo on whole-token boundaries.
-		movedTime, exactTZ := isMovedClockTimePairExact(fieldPath, recVal, liveVal, opts)
+		movedTime, exactTZ, subDayStep := isMovedClockTimePairExactDetail(fieldPath, recVal, liveVal, opts)
 		// A calendar date or timestamp at the exact same distance from the
 		// moved clock (for example day+2..day+6 or +7d expiry replayed 1 or 3
 		// days later) is app-made by clock distance, not unclear, so an equal
@@ -3060,7 +3077,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		if movedTime && exactTZ && isDateOrTimestampLikePair(recVal, liveVal) &&
 			reason != "origin index is incomplete" &&
 			reason != "recorded value appeared in an earlier or overlapping answer" {
-			s.addTimeField(fieldPath, recVal, liveVal, true)
+			s.addTimeFieldDetail(fieldPath, recVal, liveVal, true, subDayStep)
 			return true
 		}
 		if movedTime || isDateOrTimestampLikePair(recVal, liveVal) || liveValMayMatchAnotherAsAppMade(liveVal, opts) {
@@ -3076,10 +3093,11 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			s.addEchoOnlyPair(recVal, liveVal)
 		}
 		if movedTime {
-			s.addTimeField(fieldPath, recVal, liveVal, exactTZ)
+			s.addTimeFieldDetail(fieldPath, recVal, liveVal, exactTZ, subDayStep)
 		} else if isDateOrTimestampLikePair(recVal, liveVal) {
 			if same, _ := sameClockDistanceStrict(fieldPath, recVal, liveVal, opts); !same {
 				s.hasClockMismatch = true
+				s.hasUnclearClockMismatch = true
 			}
 			s.addDateOrTimeNonMovedField(fieldPath, recVal)
 		} else {
@@ -3263,6 +3281,8 @@ func evalCandidateDynamicDiffsWithResult(
 		allTimeDiffs:            st.hasTimeDiff && !st.hasNonTimeDiff,
 		exactTZTimeDiffs:        st.hasTimeDiff && !st.hasNonTimeDiff && !st.hasNonExactTZTimeDiff,
 		hasClockMismatch:        st.hasClockMismatch,
+		hasUnclearClockMismatch: st.hasUnclearClockMismatch,
+		hasSubDayStepTimeDiff:   st.hasSubDayStepTimeDiff,
 		hasNonDateOrTimeDiff:    st.hasNonDateOrTimeDiff,
 		unclearField:            st.unclearField,
 		unclearReason:           st.unclearReason,
@@ -4186,8 +4206,8 @@ func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal s
 			s.addPair(recVal, liveVal)
 		}
 		if kind == dynamicval.KindTimestamp {
-			if moved, exactTZ := isMovedClockTimePairExact(fieldPath, recVal, liveVal, opts); moved {
-				s.addTimeField(fieldPath, recVal, liveVal, exactTZ)
+			if moved, exactTZ, subDayStep := isMovedClockTimePairExactDetail(fieldPath, recVal, liveVal, opts); moved {
+				s.addTimeFieldDetail(fieldPath, recVal, liveVal, exactTZ, subDayStep)
 			} else if same, _ := sameClockDistanceStrict(fieldPath, recVal, liveVal, opts); same {
 				s.addDateOrTimeNonMovedField(fieldPath, recVal)
 			} else {
@@ -5112,6 +5132,8 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		snapHasNonTimeDiff := s.hasNonTimeDiff
 		snapHasNonExactTZ := s.hasNonExactTZTimeDiff
 		snapClockMismatch := s.hasClockMismatch
+		snapUnclearClockMismatch := s.hasUnclearClockMismatch
+		snapSubDayStepTimeDiff := s.hasSubDayStepTimeDiff
 		snapNonDateOrTime := s.hasNonDateOrTimeDiff
 		snapUnclearField := s.unclearField
 		snapUnclearReason := s.unclearReason
@@ -5173,6 +5195,8 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		s.hasNonTimeDiff = snapHasNonTimeDiff
 		s.hasNonExactTZTimeDiff = snapHasNonExactTZ
 		s.hasClockMismatch = snapClockMismatch
+		s.hasUnclearClockMismatch = snapUnclearClockMismatch
+		s.hasSubDayStepTimeDiff = snapSubDayStepTimeDiff
 		s.hasNonDateOrTimeDiff = snapNonDateOrTime
 		s.unclearField = snapUnclearField
 		s.unclearReason = snapUnclearReason

@@ -217,19 +217,28 @@ func TestSharedRank_Table(t *testing.T) {
 			wantFound: true,
 		},
 		{
-			name: "elapsed distance under 1ms is equal so recorded order wins",
+			name: "within one test elapsed distance never overrides recorded order",
 			candidates: []CandidateRank{
-				{RecordedIndex: 0, OwnTest: true, ElapsedDistance: 800 * time.Microsecond, EqualLeaves: 2},
+				{RecordedIndex: 0, OwnTest: true, ElapsedDistance: 50 * time.Millisecond, EqualLeaves: 2},
 				{RecordedIndex: 1, OwnTest: true, ElapsedDistance: 200 * time.Microsecond, EqualLeaves: 2},
 			},
 			wantIndex: 0,
 			wantFound: true,
 		},
 		{
-			name: "elapsed distance 1ms or more prefers closer call to test start",
+			name: "cross-test elapsed distance under 1ms is equal so recorded order wins",
 			candidates: []CandidateRank{
-				{RecordedIndex: 0, OwnTest: true, ElapsedDistance: 15 * time.Millisecond, EqualLeaves: 2},
-				{RecordedIndex: 1, OwnTest: true, ElapsedDistance: 800 * time.Microsecond, EqualLeaves: 2},
+				{RecordedIndex: 0, OwnTest: false, ElapsedDistance: 800 * time.Microsecond, EqualLeaves: 2},
+				{RecordedIndex: 1, OwnTest: false, ElapsedDistance: 200 * time.Microsecond, EqualLeaves: 2},
+			},
+			wantIndex: 0,
+			wantFound: true,
+		},
+		{
+			name: "cross-test elapsed distance 1ms or more prefers closer foreign test",
+			candidates: []CandidateRank{
+				{RecordedIndex: 0, OwnTest: false, ElapsedDistance: 15 * time.Millisecond, EqualLeaves: 2},
+				{RecordedIndex: 1, OwnTest: false, ElapsedDistance: 800 * time.Microsecond, EqualLeaves: 2},
 			},
 			wantIndex: 1,
 			wantFound: true,
@@ -882,6 +891,67 @@ func BenchmarkPickBestCandidate(b *testing.B) {
 			}
 			if sink == 1<<62 {
 				b.Fatal("unreachable")
+			}
+		})
+	}
+}
+
+func TestSharedRank_RepeatingTextKeepsOtherUnclearLeaves(t *testing.T) {
+	// In repeating-text mode, only the repeating-text unclear leaf is excused;
+	// another unrelated unclear leaf on candidate 0 must still lose to candidate 1.
+	var c0, c1 CandidateRank
+	c0.RecordedIndex = 0
+	c0.TextMode = TextOrderRecordedOrder
+	c0.ObserveLeaf(LeafComparison{Equal: false, Verdict: VerdictUnclear, Reason: ReasonMostlyDifferentText})
+	c0.ObserveLeaf(LeafComparison{Equal: false, Verdict: VerdictUnclear, Reason: "other unclear field"})
+
+	c1.RecordedIndex = 1
+	c1.TextMode = TextOrderRecordedOrder
+	c1.ObserveLeaf(LeafComparison{Equal: false, Verdict: VerdictUnclear, Reason: ReasonMostlyDifferentText})
+
+	res := PickBestCandidate([]CandidateRank{c0, c1})
+	if !res.Found || res.Index != 1 {
+		t.Fatalf("candidate with extra non-text unclear leaf must lose even in repeating-text mode, got %+v", res)
+	}
+}
+
+func TestSharedRank_SameTest2000CallsHalfAndDoubleSpeedFollowsRecordedOrder(t *testing.T) {
+	// Red row: one test, 2,000 equal-looking calls, replayed at half speed (2x
+	// elapsed) and at double speed (0.5x elapsed). Within one test, distance in
+	// time must NEVER pick among recordings of the same test; recorded order
+	// must win 2,000 of 2,000 calls at both speeds.
+	const n = 2000
+	for _, tc := range []struct {
+		name      string
+		speedMult float64
+	}{
+		{name: "half_speed", speedMult: 2.0},
+		{name: "double_speed", speedMult: 0.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cands := make([]CandidateRank, n)
+			for i := 0; i < n; i++ {
+				cands[i] = CandidateRank{
+					RecordedIndex: i,
+					OwnTest:       true,
+					EqualLeaves:   3,
+				}
+			}
+			for call := 0; call < n; call++ {
+				liveElapsed := time.Duration(float64(call)*tc.speedMult) * 5 * time.Millisecond
+				for i := call; i < n; i++ {
+					recElapsed := time.Duration(i) * 5 * time.Millisecond
+					diff := liveElapsed - recElapsed
+					if diff < 0 {
+						diff = -diff
+					}
+					cands[i].ElapsedDistance = diff
+				}
+				res := PickBestCandidate(cands[call:])
+				if !res.Found || res.Index != 0 {
+					t.Fatalf("%s call %d: picked offset %d, want 0 (recorded index %d)", tc.name, call, res.Index, call)
+				}
+				cands[call].AlreadyServed = true
 			}
 		})
 	}

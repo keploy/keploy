@@ -280,8 +280,10 @@ func (t *RepeatingTextTracker) ResetAll() {
 //     DifferingValues (excused/app-minted/missing-vs-present differences), and
 //     wrong-clock timestamps.
 //   - Tier 2 (owner): MappedToOpenTest, then OwnTest.
-//   - Tier 3 (elapsed time): ElapsedDistance from test start, quantized in
-//     1ms buckets (under 1ms = equal).
+//   - Tier 3 (elapsed time, cross-test only): ElapsedDistance decides ONLY
+//     which test a recording comes from (never which of several recordings of
+//     the same test; within one test recorded order decides). Quantized in
+//     1ms buckets (under 1ms = equal). Skipped when MappedToOpenTest || OwnTest.
 //   - Tier 4 (fit tie-breakers & order): KnownPairMatches, equal/clock date
 //     fit, EqualLeaves + MarkedEqualLeaves, then RecordedIndex.
 //
@@ -313,9 +315,14 @@ type CandidateRank struct {
 	MappedToOpenTest bool
 	OwnTest          bool
 
-	// Tier 3: Distance of the call's time since the test's start. Values under
-	// ElapsedDistanceEqualThreshold (1ms) are equal; larger values are
-	// compared in 1ms buckets so CompareCandidateRank stays transitive.
+	// Tier 3: Distance of time since the test's start (cross-test only).
+	// Decides ONLY which test a recording comes from, never which of several
+	// recordings of the same test (within one test recorded order decides).
+	// Values under ElapsedDistanceEqualThreshold (1ms) are equal; larger values
+	// are compared in 1ms buckets so CompareCandidateRank stays transitive.
+	// Ignored when MappedToOpenTest || OwnTest; for foreign tests, callers
+	// supply the recording's test-level distance so recordings from the same
+	// foreign test always tie here and fall through to recorded order.
 	ElapsedDistance time.Duration
 
 	// Tier 4: Secondary fit tie-breakers (known-pair matches, equal/clock date
@@ -562,12 +569,22 @@ func compareCandidateRankBeforeOrderPtr(a, b *CandidateRank) int {
 	aMostly, bMostly := a.MostlyDifferentTextCount, b.MostlyDifferentTextCount
 	aUnclear, bUnclear := a.UnclearLeaves+a.MarkedUnclearLeaves, b.UnclearLeaves+b.MarkedUnclearLeaves
 	if aUsesText {
+		// Repeating-text mode excuses ONLY the repeating-text unclear leaves,
+		// keeping any other unclear leaves counted in candidate ranking.
+		if aUnclear > aMostly {
+			aUnclear -= aMostly
+		} else {
+			aUnclear = 0
+		}
 		aMostly = 0
-		aUnclear = 0
 	}
 	if bUsesText {
+		if bUnclear > bMostly {
+			bUnclear -= bMostly
+		} else {
+			bUnclear = 0
+		}
 		bMostly = 0
-		bUnclear = 0
 	}
 	if aMostly != bMostly {
 		return compareIntAsc(aMostly, bMostly)
@@ -596,11 +613,18 @@ func compareCandidateRankBeforeOrderPtr(a, b *CandidateRank) int {
 		return 1
 	}
 
-	// 3. Distance of time since the test's start (under 1ms = equal).
-	aElapsed := elapsedDistanceBucket(a.ElapsedDistance)
-	bElapsed := elapsedDistanceBucket(b.ElapsedDistance)
-	if aElapsed != bElapsed {
-		return compareInt64Asc(aElapsed, bElapsed)
+	// 3. Distance of time since the test's start (under 1ms = equal): decides
+	//    ONLY which test a recording comes from, never which of several
+	//    recordings of the same test (within one test recorded order decides).
+	//    Rule 2 above guarantees both candidates agree on MappedToOpenTest and
+	//    OwnTest, so skipping Tier 3 for own-test candidates preserves strict
+	//    weak ordering with zero allocations.
+	if !a.MappedToOpenTest && !a.OwnTest {
+		aElapsed := elapsedDistanceBucket(a.ElapsedDistance)
+		bElapsed := elapsedDistanceBucket(b.ElapsedDistance)
+		if aElapsed != bElapsed {
+			return compareInt64Asc(aElapsed, bElapsed)
+		}
 	}
 
 	// 4. Secondary fit tie-breakers: known-pair matches, equal/clock date fit,

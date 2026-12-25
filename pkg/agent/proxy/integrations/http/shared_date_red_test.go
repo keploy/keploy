@@ -1,10 +1,16 @@
 package http
 
 import (
+	"context"
+	"fmt"
+	nethttp "net/http"
+	"net/url"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 func TestHTTP_SharedDate_NowVsMinus1h_No2MinDrift_NoShortShiftGate(t *testing.T) {
@@ -54,5 +60,214 @@ func TestHTTP_SharedDate_NowVsMinus1h_No2MinDrift_NoShortShiftGate(t *testing.T)
 	optsCreated := dynamicval.Options{FieldName: "query.created_at", RecordedAt: recAt, Now: nowNextDay}
 	if moved, _ := isMovedClockTimePairExact("query.created_at", "1766671200", "1766757600", optsCreated); !moved {
 		t.Fatalf("HTTP isMovedClockTimePairExact must confirm time-named created_at Unix epoch moved by 1 day")
+	}
+}
+
+func TestHTTP_SharedDate_StrictClockDistanceOverrideFits_UnixEpochCreatedGte(t *testing.T) {
+	now := time.Now().UTC()
+	day2 := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	day1 := day2.Add(-24 * time.Hour)
+	recAt := now.Add(-24 * time.Hour)
+
+	day1Epoch := fmt.Sprintf("%d", day1.Unix())
+	day2Epoch := fmt.Sprintf("%d", day2.Unix())
+
+	rec1 := makeHTTPUnitMock("stripe-day1", nethttp.MethodGet,
+		"http://api.stripe.local/v1/charges?created[gte]="+day1Epoch,
+		map[string]string{"Host": "api.stripe.local"}, "", models.LifetimePerTest, recAt)
+	rec2 := makeHTTPUnitMock("stripe-day2", nethttp.MethodGet,
+		"http://api.stripe.local/v1/charges?created[gte]="+day2Epoch,
+		map[string]string{"Host": "api.stripe.local"}, "", models.LifetimePerTest, recAt.Add(time.Second))
+
+	db := &noSDKExactMockDb{
+		mockMemDb: &mockMemDb{
+			mocks:                  []*models.Mock{rec1, rec2},
+			updateUnFilteredReturn: true,
+			deleteFilteredReturn:   true,
+		},
+		pairs: models.NewHeaderPreferencePairs(),
+	}
+
+	u, err := url.Parse("http://api.stripe.local/v1/charges?created[gte]=" + day2Epoch)
+	if err != nil {
+		t.Fatalf("url.Parse failed: %v", err)
+	}
+	input := &req{
+		method: nethttp.MethodGet,
+		url:    u,
+		header: nethttp.Header{"Host": {"api.stripe.local"}},
+	}
+	live := destination{host: "api.stripe.local"}
+	h := &HTTP{Logger: zap.NewNop()}
+
+	served, _, _, err := h.strictClockDistanceOverrideFits(
+		context.Background(),
+		input,
+		live,
+		[]*models.Mock{rec2},
+		[]*models.Mock{rec1, rec2},
+		nil,
+		db,
+		strictNoise{},
+		false,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("strictClockDistanceOverrideFits error: %v", err)
+	}
+	if served == nil || served.Name != "stripe-day1" {
+		gotName := "<nil>"
+		if served != nil {
+			gotName = served.Name
+		}
+		t.Fatalf("strictClockDistanceOverrideFits on created[gte] Unix epoch = %s, want stripe-day1", gotName)
+	}
+}
+
+func TestHTTP_SharedDate_SameDaySubDayStepNeverOverridesEqual(t *testing.T) {
+	now := time.Now().UTC()
+	curHour := now.Truncate(time.Hour)
+	prevHour := curHour.Add(-time.Hour)
+	recAt := prevHour.Add(50 * time.Minute)
+	slot1 := prevHour.Add(-5 * time.Hour).Format(time.RFC3339)
+	slot2 := curHour.Add(-5 * time.Hour).Format(time.RFC3339)
+
+	r1 := makeHTTPUnitMock("avail-slot1", nethttp.MethodGet,
+		"http://api.booking.local/availability?start="+slot1,
+		map[string]string{"Host": "api.booking.local"}, "", models.LifetimePerTest, recAt)
+	r2 := makeHTTPUnitMock("avail-slot2", nethttp.MethodGet,
+		"http://api.booking.local/availability?start="+slot2,
+		map[string]string{"Host": "api.booking.local"}, "", models.LifetimePerTest, recAt.Add(time.Second))
+
+	db := &noSDKExactMockDb{
+		mockMemDb: &mockMemDb{
+			mocks:                  []*models.Mock{r1, r2},
+			updateUnFilteredReturn: true,
+			deleteFilteredReturn:   true,
+		},
+		pairs: models.NewHeaderPreferencePairs(),
+	}
+	u2, err := url.Parse("http://api.booking.local/availability?start=" + slot2)
+	if err != nil {
+		t.Fatalf("url.Parse failed: %v", err)
+	}
+	input2 := &req{
+		method: nethttp.MethodGet,
+		url:    u2,
+		header: nethttp.Header{"Host": {"api.booking.local"}},
+	}
+	live := destination{host: "api.booking.local"}
+	h := &HTTP{Logger: zap.NewNop()}
+
+	// Order 1: 10:00 arrives before 09:00 on the same day. Sub-day 60m step
+	// must NEVER override unused literally equal r2 with r1.
+	served, _, _, err := h.strictClockDistanceOverrideFits(
+		context.Background(), input2, live,
+		[]*models.Mock{r2}, []*models.Mock{r1, r2},
+		nil, db, strictNoise{}, false, nil,
+	)
+	if err != nil {
+		t.Fatalf("strictClockDistanceOverrideFits error: %v", err)
+	}
+	if served != nil {
+		t.Fatalf("same-day sub-day step must NOT override equal r2, got %s", served.Name)
+	}
+
+	// Order 2 (point 58 shape: 10:00, 10:00, 09:00): after r2 is served once,
+	// a second 10:00 must STILL not steal unused r1 (09:00) via 60m step.
+	servedInReplayFor(db).recordServedInReplay(r2.Name)
+	served2, _, _, err := h.strictClockDistanceOverrideFits(
+		context.Background(), input2, live,
+		[]*models.Mock{r2}, []*models.Mock{r1, r2},
+		nil, db, strictNoise{}, false, nil,
+	)
+	if err != nil {
+		t.Fatalf("second strictClockDistanceOverrideFits error: %v", err)
+	}
+	if served2 != nil {
+		t.Fatalf("repeat 10:00 on same day must NOT steal 09:00 via sub-day step, got %s", served2.Name)
+	}
+}
+
+type indexedExactMockDb struct {
+	*noSDKExactMockDb
+	all []*models.Mock
+}
+
+func (d *indexedExactMockDb) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	for _, m := range d.all {
+		m := m
+		if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+			break
+		}
+	}
+	return true, nil
+}
+
+func TestHTTP_SharedDate_RepeatedWriteAppMintedTime25sOffNotRefused(t *testing.T) {
+	realNow := time.Now().UTC().Truncate(time.Second)
+	recAt1 := realNow.Add(-2*time.Hour - 30*time.Second)
+	recAt2 := realNow.Add(-2 * time.Hour)
+
+	// In recording, the worker captured started_at BEFORE a 25s OpenAI call,
+	// so started_at is 25s before recAt2 (25s apart from liveTs so they can
+	// never both land on a 1m step). In replay, the OpenAI call is mocked so
+	// both POSTs leave with started_at == realNow (25s offset delta > 10s,
+	// non-step, AppMinted timestamp).
+	t1 := recAt1.Add(-25 * time.Second).Format(time.RFC3339)
+	t2 := recAt2.Add(-25 * time.Second).Format(time.RFC3339)
+	liveTs := realNow.Format(time.RFC3339)
+
+	r1 := makeHTTPUnitMock("usage-r1", nethttp.MethodPost,
+		"http://api.worker.local/usage",
+		map[string]string{"Host": "api.worker.local", "Content-Type": "application/json"},
+		fmt.Sprintf(`{"model":"gpt-4","started_at":"%s"}`, t1), models.LifetimePerTest, recAt1)
+	r2 := makeHTTPUnitMock("usage-r2", nethttp.MethodPost,
+		"http://api.worker.local/usage",
+		map[string]string{"Host": "api.worker.local", "Content-Type": "application/json"},
+		fmt.Sprintf(`{"model":"gpt-4","started_at":"%s"}`, t2), models.LifetimePerTest, recAt2)
+
+	db := &indexedExactMockDb{
+		noSDKExactMockDb: &noSDKExactMockDb{
+			mockMemDb: &mockMemDb{
+				mocks:                  []*models.Mock{r2},
+				updateUnFilteredReturn: true,
+				deleteFilteredReturn:   true,
+			},
+			pairs: models.NewHeaderPreferencePairs(),
+		},
+		all: []*models.Mock{r1, r2},
+	}
+	u, err := url.Parse("http://api.worker.local/usage")
+	if err != nil {
+		t.Fatalf("url.Parse failed: %v", err)
+	}
+	// Second repeated write arrives in the same second as the first (25s off
+	// from r2's started_at, >10s, non-step, AppMinted). Must be SERVED, not refused.
+	input := &req{
+		method: nethttp.MethodPost,
+		url:    u,
+		header: nethttp.Header{"Host": {"api.worker.local"}, "Content-Type": {"application/json"}},
+		body:   []byte(fmt.Sprintf(`{"model":"gpt-4","started_at":"%s"}`, liveTs)),
+	}
+	live := destination{host: "api.worker.local"}
+	h := &HTTP{Logger: zap.NewNop()}
+	own := func(*models.Mock) bool { return true }
+
+	served, _, _, err := h.strictDynamicValServeModeWithPrev(
+		context.Background(), input, live,
+		[]*models.Mock{r2}, own, db,
+		strictNoise{}, true, nil, nil,
+		true, r1, nil,
+	)
+	if err != nil {
+		t.Fatalf("strictDynamicValServeModeWithPrev error: %v", err)
+	}
+	if served == nil || served.Name != "usage-r2" {
+		gotName := "<nil>"
+		if served != nil {
+			gotName = served.Name
+		}
+		t.Fatalf("repeated write with AppMinted timestamp 25s off = %s, want usage-r2 (must not be refused)", gotName)
 	}
 }

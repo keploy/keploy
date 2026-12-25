@@ -942,11 +942,17 @@ func normalizePolicyPeriod(raw string) string {
 	if n == 7 && (s[4] == '-' || s[4] == '/' || s[4] == '.') && allASCIIDigits(s[:4]) && allASCIIDigits(s[5:]) {
 		return s[:4] + "-" + s[5:]
 	}
-	if (n == 7 || n == 8) && (low[4] == 'w' || (n == 8 && (s[4] == '-' || s[4] == '/' || s[4] == '_') && low[5] == 'w')) {
-		return low
+	if n == 7 && low[4] == 'w' && allASCIIDigits(s[:4]) && allASCIIDigits(s[5:]) {
+		return s[:4] + "-w" + s[5:]
 	}
-	if (n == 6 || n == 7) && (low[4] == 'q' || (n == 7 && (s[4] == '-' || s[4] == '/' || s[4] == '_') && low[5] == 'q')) {
-		return low
+	if n == 8 && (s[4] == '-' || s[4] == '/' || s[4] == '_') && low[5] == 'w' && allASCIIDigits(s[:4]) && allASCIIDigits(s[6:]) {
+		return s[:4] + "-w" + s[6:]
+	}
+	if n == 6 && low[4] == 'q' && allASCIIDigits(s[:4]) && allASCIIDigits(s[5:]) {
+		return s[:4] + "-q" + s[5:]
+	}
+	if n == 7 && (s[4] == '-' || s[4] == '/' || s[4] == '_') && low[5] == 'q' && allASCIIDigits(s[:4]) && allASCIIDigits(s[6:]) {
+		return s[:4] + "-q" + s[6:]
 	}
 	return ""
 }

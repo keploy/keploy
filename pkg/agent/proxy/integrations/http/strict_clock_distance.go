@@ -475,15 +475,19 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 		// so inbound request values and earlier answers stay strictly protected.
 		opts.IsKnownRecordedValue = nil
 		cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
-		if !ok || !cand.allTimeDiffs || cand.hasClockMismatch || len(cand.liveVals) == 0 {
+		if !ok || !cand.allTimeDiffs || cand.hasClockMismatch || cand.hasSubDayStepTimeDiff || len(cand.liveVals) == 0 {
 			continue
 		}
 		if hasAnyKnownDateOrTimeLiveVal(baseOpts, inboundIdx, cand.liveVals) {
 			continue
 		}
 		eqDifferentDistance := false
-		for _, lv := range cand.liveVals {
-			if !equalValueAtSameClockDistance(lv, eqRecAt, now) {
+		for i, lv := range cand.liveVals {
+			fieldPath := ""
+			if i < len(cand.fields) {
+				fieldPath = cand.fields[i]
+			}
+			if !equalValueAtSameClockDistanceForField(fieldPath, lv, eqRecAt, now) {
 				eqDifferentDistance = true
 				break
 			}
