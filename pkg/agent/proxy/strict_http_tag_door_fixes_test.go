@@ -13,8 +13,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// TestStrictHTTP_SameTestRecordedOrderAndTextOrder verifies Order Rule Point 3
-// (INBOX 23:47):
+// TestStrictHTTP_SameTestRecordedOrderAndTextOrder verifies same-test order:
 //  1. Within a single test, elapsed time since test start never reorders equal-
 //     looking recordings even when replay runs faster or slower than recording
 //     (2,000 calls, both marked and unmarked, arrive 2,000/2,000 in recorded
@@ -117,7 +116,7 @@ func TestStrictHTTP_SameTestRecordedOrderAndTextOrder(t *testing.T) {
 	})
 }
 
-// TestStrictHTTP_FarFixedDatesReverseOrder verifies INBOX 23:44 #3
+// TestStrictHTTP_FarFixedDatesReverseOrder verifies that far fixed dates
 // (nightsfixpar_read and nightsfixpar_write): seven fixed dates more than 31
 // days from both recording and replay clocks asked in reverse order (N6..N0)
 // one day later match their own exact recordings 7/7 with zero clock override.
@@ -181,7 +180,7 @@ func TestStrictHTTP_FarFixedDatesReverseOrder(t *testing.T) {
 	})
 }
 
-// TestStrictHTTP_SpentFixedDateRefused verifies INBOX 23:36 (fixf):
+// TestStrictHTTP_SpentFixedDateRefused verifies that a spent fixed date
 // a GET recording already spent on its recorded fixed date refuses a second
 // request asking a different fixed date (table_birth_both7, table_near_both7,
 // req_future_both), while a single unused recording still serves its first call.
@@ -399,7 +398,7 @@ func TestStrictHTTP_NewFirstLookalikeRecovery(t *testing.T) {
 	}
 }
 
-// TestStrictHTTP_WriteUnclearPathSegmentRefused verifies INBOX 26 Dec 00:08 #1:
+// TestStrictHTTP_WriteUnclearPathSegmentRefused verifies write path refusal:
 // an HTTP write with an unclear changed word or code in its URL path (e.g.
 // PUT /items/bolt-7 against one recorded PUT /items/bolt-0) is refused (502),
 // matching 3.13.23, while an app-made UUID in a write path and an unclear word

@@ -881,10 +881,10 @@ func TestStrictHTTP_WritePathIncompleteOriginIndexRefused(t *testing.T) {
 			wantServe: false,
 		},
 		{
-			name:      "changed_number_in_path_refused",
+			name:      "new_number_in_path_served",
 			recURL:    "http://api.local/items/2002",
 			liveURL:   "http://api.local/items/8002",
-			wantServe: false,
+			wantServe: true,
 		},
 		{
 			name:      "new_uuid_in_path_served",
