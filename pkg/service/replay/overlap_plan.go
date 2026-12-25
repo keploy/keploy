@@ -260,8 +260,6 @@ var overlapPerRequestHeaders = map[string]bool{
 	"pragma":                      true,
 	"if-none-match":               true,
 	"if-modified-since":           true,
-	"origin":                      true,
-	"referer":                     true,
 	"content-encoding":            true,
 	"dnt":                         true,
 	"sec-gpc":                     true,
@@ -290,9 +288,44 @@ func isOverlapPerRequestHeader(lk string) bool {
 		strings.HasPrefix(lk, "x-envoy-") ||
 		strings.HasPrefix(lk, "sec-fetch-") ||
 		strings.HasPrefix(lk, "sec-ch-") ||
-		strings.Contains(lk, "request-id") ||
-		strings.Contains(lk, "trace-id") ||
-		strings.Contains(lk, "correlation-id")
+		strings.HasSuffix(lk, "request-id") ||
+		strings.HasSuffix(lk, "trace-id") ||
+		strings.HasSuffix(lk, "correlation-id")
+}
+
+// extractOverlapSchemeHost extracts the lowercased "scheme://host[:port]" and
+// "host[:port]" from an Origin or Referer header value, dropping any path,
+// query, or fragment. Returns ("", "") when no host can be parsed.
+func extractOverlapSchemeHost(raw string) (schemeHost, host string) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "null") {
+		return "", ""
+	}
+	scheme := ""
+	rest := s
+	if idx := strings.Index(s, "://"); idx > 0 {
+		scheme = strings.ToLower(s[:idx])
+		rest = s[idx+3:]
+	}
+	if cut := strings.IndexAny(rest, "/?#"); cut >= 0 {
+		rest = rest[:cut]
+	}
+	host = strings.ToLower(strings.TrimSpace(rest))
+	if host == "" {
+		return "", ""
+	}
+	if scheme != "" {
+		return scheme + "://" + host, host
+	}
+	return host, host
+}
+
+func isOverlapNonAuthCookie(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "awsalb", "awsalbcors", "_ga", "_gid", "_gat":
+		return true
+	}
+	return false
 }
 
 func isOverlapIdentityHeaderName(lk string) bool {
@@ -407,6 +440,23 @@ func writeOverlapInboundHeaders(callerH, reqH interface{ Write([]byte) (int, err
 		if isOverlapPerRequestHeader(lk) {
 			continue
 		}
+		if lk == "origin" || lk == "referer" {
+			schemeHost, hdrHost := extractOverlapSchemeHost(val)
+			// Only cross-origin Origin/Referer host names a distinct caller;
+			// same-origin GET (no Origin/Referer) and POST (with same-origin
+			// Origin/Referer) keep the same callerKey. Never hash Referer path.
+			if hdrHost != "" && hdrHost != host {
+				tag := byte(0x26)
+				if lk == "referer" {
+					tag = 0x27
+				}
+				_, _ = callerH.Write([]byte{tag})
+				_, _ = callerH.Write([]byte(schemeHost))
+				_, _ = callerH.Write([]byte{0})
+				callerDetail = true
+			}
+			continue
+		}
 		if lk == "content-type" {
 			if semi := strings.IndexByte(val, ';'); semi >= 0 {
 				val = strings.TrimSpace(val[:semi])
@@ -459,6 +509,9 @@ func writeOverlapInboundHeaders(callerH, reqH interface{ Write([]byte) (int, err
 					ck = strings.TrimSpace(part[:eq])
 					cv = strings.TrimSpace(part[eq+1:])
 				}
+				if isOverlapNonAuthCookie(ck) {
+					continue
+				}
 				if authid.IsMasked(cv) {
 					maskedAuth = true
 					continue
@@ -500,12 +553,14 @@ func writeOverlapInboundHeaders(callerH, reqH interface{ Write([]byte) (int, err
 		if isOverlapAppMadeHeaderValue(val, recTime) {
 			continue
 		}
-		_, _ = callerH.Write([]byte{0x25})
-		_, _ = callerH.Write([]byte(lk))
-		_, _ = callerH.Write([]byte{'='})
-		_, _ = callerH.Write([]byte(val))
-		_, _ = callerH.Write([]byte{0})
-		callerDetail = true
+		// Non-identity, non-per-request headers (e.g. X-From, X-Region) enter
+		// reqH (exactRoute) only, never callerKey.
+		_, _ = reqH.Write([]byte{0x25})
+		_, _ = reqH.Write([]byte(lk))
+		_, _ = reqH.Write([]byte{'='})
+		_, _ = reqH.Write([]byte(val))
+		_, _ = reqH.Write([]byte{0})
+		reqDetail = true
 	}
 	return callerDetail, reqDetail, maskedAuth
 }
@@ -881,6 +936,29 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 		consumedBy[i] = -1
 	}
 
+	var releasedOwner []int32
+	var compSched []*models.WindowSchedule
+	getCompSched := func(c int32) *models.WindowSchedule {
+		if compSched == nil {
+			compSched = make([]*models.WindowSchedule, nC)
+		}
+		if compSched[c] != nil {
+			return compSched[c]
+		}
+		ws, we := int(compWinStart[c]), int(compWinEnd[c])
+		tws := make([]models.TestWindow, we-ws)
+		for i := ws; i < we; i++ {
+			w := op.wins[i]
+			tws[i-ws] = models.TestWindow{
+				TestCase: w.test,
+				Start:    time.Unix(0, w.start).UTC(),
+				End:      time.Unix(0, w.end).UTC(),
+			}
+		}
+		compSched[c] = models.NewWindowSchedule(tws)
+		return compSched[c]
+	}
+
 	// Partition each shape group into exact-request subgroups by exactHash
 	// FIRST (so g.singleExact is known), then determine route-aware eligibility
 	// in strict O(|W_c| + |M_g|) time.
@@ -935,6 +1013,11 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 		}
 
 		// Shape-group eligibility:
+		//   - Multi-caller or masked-auth components leave every group
+		//     unplanned and fall back to the released owner rule (OwnerOfSpan,
+		//     else OwnerOf) followed by remaining in-window recordings in
+		//     recorded order so distinct tenants/users never swap and nested
+		//     long/short recordings keep released-version accuracy.
 		//   - Read shape groups (e.g. SELECT ... hold_until < now() under
 		//     POST /hold {"show":7} vs {"show":8}) try exactRoute first and
 		//     keep it when non-empty and covering every recording of g; else
@@ -948,6 +1031,27 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 		//     never ordered ahead of an earlier test's own call.
 		if compMultiCaller[g.comp] || compHasMaskedAuth[g.comp] {
 			g.unplanned = true
+			if releasedOwner == nil {
+				releasedOwner = make([]int32, nM)
+				for i := range releasedOwner {
+					releasedOwner[i] = -1
+				}
+			}
+			sched := getCompSched(g.comp)
+			ws := compWinStart[g.comp]
+			for _, mIdx := range g.mockIdxs {
+				m := op.mocks[mIdx]
+				atT := time.Unix(0, m.at).UTC()
+				var resT time.Time
+				if m.resAt > m.at {
+					resT = time.Unix(0, m.resAt).UTC()
+				}
+				if idx, ok := sched.OwnerOfSpan(atT, resT); ok {
+					releasedOwner[mIdx] = ws + int32(idx)
+				} else if idx, _, ok := sched.OwnerOf(atT, 0); ok {
+					releasedOwner[mIdx] = ws + int32(idx)
+				}
+			}
 			continue
 		}
 		if g.isRead && compMultiExactRoute[g.comp] {
@@ -1040,6 +1144,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 	op.hasGroups = true
 	op.mockGroup = mockGroup
 	op.mockExactGroup = mockExactGroup
+	op.releasedOwner = releasedOwner
 	op.groups = compact
 	op.exactGroups = exactGroups
 	op.shapePlanned = shapePlanned
@@ -1890,12 +1995,14 @@ func (p *exactPlan) hasServedOwnedByTest(test string) bool {
 }
 
 // inPass1Locked reports whether an unconsumed grouped recording belongs in
-// Pass 1 for window wIdx: either it is planned directly for wIdx, or it is an
-// unplanned recording in a mixed (!singleExact, !unplanned) shape group whose
-// eligible routes are empty non-nil (no route proven -> keep all unplanned
-// members in Pass 1 in recorded order alongside any planned subgroup), or an
-// unplanned repeated-exact recording whose group's eligible routes admit wIdx.
-func (op *overlapPlan) inPass1Locked(gID, wIdx int32, repeatedExact bool, who int32) bool {
+// Pass 1 for window wIdx: either it is planned directly for wIdx, or it is in
+// a multi-caller/masked-auth unplanned group owned by wIdx under the released
+// rule (OwnerOfSpan, else OwnerOf), or it is an unplanned recording in a mixed
+// (!singleExact, !unplanned) shape group whose eligible routes are empty
+// non-nil (no route proven -> keep all unplanned members in Pass 1 in recorded
+// order alongside any planned subgroup), or an unplanned repeated-exact
+// recording whose group's eligible routes admit wIdx.
+func (op *overlapPlan) inPass1Locked(gID, wIdx, mIdx int32, repeatedExact bool, who int32) bool {
 	if who == wIdx {
 		return true
 	}
@@ -1903,7 +2010,10 @@ func (op *overlapPlan) inPass1Locked(gID, wIdx int32, repeatedExact bool, who in
 		return false
 	}
 	g := &op.groups[gID]
-	if g.singleExact || g.unplanned {
+	if g.unplanned {
+		return op.releasedOwner != nil && op.releasedOwner[mIdx] == wIdx
+	}
+	if g.singleExact {
 		return false
 	}
 	if g.eligibleRoutes != nil && len(g.eligibleRoutes) == 0 {
@@ -1974,7 +2084,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if repeatedExact {
 				who = op.exactPlanned[i]
 			}
-			inPass1 := op.inPass1Locked(gID, wIdx, repeatedExact, who)
+			inPass1 := op.inPass1Locked(gID, wIdx, int32(i), repeatedExact, who)
 			switch {
 			case inPass1:
 				n1++
@@ -2031,7 +2141,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if repeatedExact {
 				who = op.exactPlanned[i]
 			}
-			if op.inPass1Locked(gID, wIdx, repeatedExact, who) {
+			if op.inPass1Locked(gID, wIdx, int32(i), repeatedExact, who) {
 				out = append(out, op.mocks[i].name)
 			}
 		}
@@ -2051,7 +2161,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				if repeatedExact {
 					who = op.exactPlanned[i]
 				}
-				if !op.inPass1Locked(gID, wIdx, repeatedExact, who) && (who < 0 || op.finished[who]) {
+				if !op.inPass1Locked(gID, wIdx, int32(i), repeatedExact, who) && (who < 0 || op.finished[who]) {
 					out = append(out, op.mocks[i].name)
 				}
 				continue

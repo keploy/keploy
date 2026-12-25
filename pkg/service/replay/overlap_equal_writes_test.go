@@ -1506,3 +1506,255 @@ func TestOverlapPlan_MultiCallerChainAndVariants_RealMocksYAML(t *testing.T) {
 		}
 	})
 }
+
+// TestOverlapPlan_HeaderCallerScopeAndUniqueWindowProof_RealMocksYAML verifies
+// through real mocks.yaml that:
+//  1. Unknown non-identity headers (e.g. X-From per request) enter exactRoute
+//     only (never callerKey), so longshort and stock stay planned (50/50).
+//  2. Cross-origin Origin and Referer host (never Referer path) enter
+//     callerKey while same-origin GET (no Origin/Referer) and POST (with
+//     same-origin Origin/Referer) share callerKey; X-Request-Identity is kept
+//     as a caller header (suffix matching for request-id/trace-id/correlation-id).
+//  3. Multi-caller and masked-auth components whose windows alone prove a
+//     unique 1-to-1 assignment by iterative degree-1 peeling (e.g. two-tenant
+//     longshort, answer-after-short longshort, masked-auth longshort) are
+//     planned cleanly, while ambiguous multi-caller chains (tenants3 by Host
+//     or Origin) stay unplanned in recorded order.
+func TestOverlapPlan_HeaderCallerScopeAndUniqueWindowProof_RealMocksYAML(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_FORMAT", "")
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+	mkSQL := func(sql string, reqMS, resMS int) *models.Mock {
+		return &models.Mock{Version: models.GetVersion(), Kind: models.MySQL, Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", "lifetime": "perTest"}, ReqTimestampMock: ms(reqMS), ResTimestampMock: ms(resMS),
+			MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: sql}}}}}}
+	}
+
+	type mockSpec struct {
+		logical string
+		sql     string
+		reqMS   int
+		resMS   int
+	}
+	loadAndPlan := func(t *testing.T, tsName string, cases []*models.TestCase, specs []mockSpec) (*exactPlan, map[string]string) {
+		t.Helper()
+		dir := t.TempDir()
+		ctx := context.Background()
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		for _, s := range specs {
+			if err := ys.InsertMock(ctx, mkSQL(s.sql, s.reqMS, s.resMS), tsName); err != nil {
+				t.Fatalf("InsertMock(%s): %v", s.logical, err)
+			}
+		}
+		if err := ys.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		set, err := ys.IndexTestSetMocks(models.WithOverlapRanges(ctx, models.OverlapRangesOf(cases)), tsName, models.BaseTime, time.Now(), nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		loaded := append(append([]*models.Mock(nil), set.Filtered...), set.Unfiltered...)
+		byLogical := make(map[string]string, len(specs))
+		for _, s := range specs {
+			for _, mk := range loaded {
+				if mk.Spec.ReqTimestampMock.UnixNano() == ms(s.reqMS).UnixNano() {
+					byLogical[s.logical] = mk.Name
+				}
+			}
+		}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf(tsName, cases, "no-mappings", nil, set.Filtered, set.Unfiltered)
+		p := newExactPlanWithExcluded(wm, worker, nil, set.Filtered, set.Unfiltered)
+		r.exact = p
+		r.planOverlapCandidates(tsName, cases, nil, true, set.Filtered, set.Unfiltered)
+		return p, byLogical
+	}
+
+	const insertSQL = "INSERT INTO orders (status) VALUES ('new')"
+	const selectSQL = "SELECT id, total FROM orders ORDER BY id LIMIT 50"
+
+	// 1. longshort with per-request X-From header: must stay planned (long gets m90 first).
+	t.Run("longshort_with_x_from_header", func(t *testing.T) {
+		long := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/orders", map[string]string{"X-From": "1"}, `{"item":"a"}`, recorded(200, nil, "ok", nil))
+		short := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/orders", map[string]string{"X-From": "2"}, `{"item":"b"}`, recorded(200, nil, "ok", nil))
+		long.HTTPReq.Timestamp, long.HTTPResp.Timestamp = ms(0), ms(100)
+		short.HTTPReq.Timestamp, short.HTTPResp.Timestamp = ms(20), ms(60)
+		p, byL := loadAndPlan(t, "ts-ls-xfrom", []*models.TestCase{long, short}, []mockSpec{
+			{"m50", insertSQL, 50, 52},
+			{"m90", insertSQL, 90, 92},
+		})
+		p.noteOverlapBegin(long.Name)
+		gotLong := append(append([]string(nil), p.ownedServing(long.Name)...), p.concurrentServing(long.Name)...)
+		if len(gotLong) < 2 || gotLong[0] != byL["m90"] {
+			t.Fatalf("longshort X-From: long offered %v, want %s first", gotLong, byL["m90"])
+		}
+	})
+
+	// 2. stock with per-request X-From header: long [0,100] writes at 90, short [20,60] writes at 50.
+	t.Run("stock_with_x_from_header", func(t *testing.T) {
+		long := tmplCase(1, "127.0.0.1:8080", http.MethodPut, "/stock", map[string]string{"X-From": "101"}, `{"qty":1}`, recorded(200, nil, "ok", nil))
+		short := tmplCase(2, "127.0.0.1:8080", http.MethodPut, "/stock", map[string]string{"X-From": "102"}, `{"qty":2}`, recorded(200, nil, "ok", nil))
+		long.HTTPReq.Timestamp, long.HTTPResp.Timestamp = ms(0), ms(100)
+		short.HTTPReq.Timestamp, short.HTTPResp.Timestamp = ms(20), ms(60)
+		p, byL := loadAndPlan(t, "ts-stock-xfrom", []*models.TestCase{long, short}, []mockSpec{
+			{"m50", "UPDATE stock SET qty = qty - 1 WHERE sku = 'a'", 50, 52},
+			{"m90", "UPDATE stock SET qty = qty - 1 WHERE sku = 'a'", 90, 92},
+		})
+		p.noteOverlapBegin(long.Name)
+		gotLong := append(append([]string(nil), p.ownedServing(long.Name)...), p.concurrentServing(long.Name)...)
+		if len(gotLong) < 2 || gotLong[0] != byL["m90"] {
+			t.Fatalf("stock X-From: long offered %v, want %s first", gotLong, byL["m90"])
+		}
+	})
+
+	// 3. Two tenants by Host (and masked auth) with longshort timing: windows
+	// alone prove the unique 1-to-1 assignment (m90 -> long, m50 -> short).
+	for _, tc := range []struct {
+		name   string
+		hostA  string
+		hostB  string
+		hdr    map[string]string
+		req2   int
+		res2   int
+		shortE int
+	}{
+		{"longshort_two_tenants_by_host", "a.shop.test", "b.shop.test", nil, 90, 92, 60},
+		{"longshort_two_tenants_answer_after_short", "a.shop.test", "b.shop.test", nil, 55, 70, 60},
+		{"longshort_masked_auth", "127.0.0.1:8080", "127.0.0.1:8080", map[string]string{"Authorization": "Bearer ***REDACTED***"}, 90, 92, 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := tmplCase(1, tc.hostA, http.MethodPost, "/orders", tc.hdr, `{"v":1}`, recorded(200, nil, "ok", nil))
+			b := tmplCase(2, tc.hostB, http.MethodPost, "/orders", tc.hdr, `{"v":1}`, recorded(200, nil, "ok", nil))
+			a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+			b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(20), ms(tc.shortE)
+			p, byL := loadAndPlan(t, "ts-"+tc.name, []*models.TestCase{a, b}, []mockSpec{
+				{"m1", insertSQL, 40, 42},
+				{"m2", insertSQL, tc.req2, tc.res2},
+			})
+			p.noteOverlapBegin(a.Name)
+			gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+			if len(gotA) < 2 || gotA[0] != byL["m2"] {
+				t.Fatalf("%s: Tenant A (long) offered %v, want %s first", tc.name, gotA, byL["m2"])
+			}
+			p.noteOverlapBegin(b.Name)
+			gotB := append(append([]string(nil), p.ownedServing(b.Name)...), p.concurrentServing(b.Name)...)
+			if len(gotB) < 1 || gotB[0] != byL["m1"] {
+				t.Fatalf("%s: Tenant B (short) offered %v, want %s first", tc.name, gotB, byL["m1"])
+			}
+		})
+	}
+
+	// 4. Two and three tenants told apart ONLY by Origin on one central API host:
+	// must stay unplanned in recorded order (Tenant A offered m1 before m2).
+	t.Run("two_tenants_by_origin", func(t *testing.T) {
+		a := tmplCase(1, "api.shop.test", http.MethodGet, "/products", map[string]string{"Origin": "https://a.shop.test"}, "", recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "api.shop.test", http.MethodGet, "/products", map[string]string{"Origin": "https://b.shop.test"}, "", recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+		p, byL := loadAndPlan(t, "ts-origin-2", []*models.TestCase{a, b}, []mockSpec{
+			{"m1", selectSQL, 20, 22},
+			{"m2", selectSQL, 25, 27},
+		})
+		p.noteOverlapBegin(a.Name)
+		gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+		if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+			t.Fatalf("two_tenants_by_origin: A offered %v, want [%s %s]", gotA, byL["m1"], byL["m2"])
+		}
+	})
+
+	t.Run("three_tenants_by_origin", func(t *testing.T) {
+		a := tmplCase(1, "api.shop.test", http.MethodGet, "/products", map[string]string{"Origin": "https://a.shop.test"}, "", recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "api.shop.test", http.MethodGet, "/products", map[string]string{"Origin": "https://b.shop.test"}, "", recorded(200, nil, "ok", nil))
+		c := tmplCase(3, "api.shop.test", http.MethodGet, "/products", map[string]string{"Origin": "https://c.shop.test"}, "", recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+		c.HTTPReq.Timestamp, c.HTTPResp.Timestamp = ms(90), ms(130)
+		p, byL := loadAndPlan(t, "ts-origin-3", []*models.TestCase{a, b, c}, []mockSpec{
+			{"m1", selectSQL, 20, 22},
+			{"m2", selectSQL, 25, 27},
+			{"m3", selectSQL, 110, 112},
+		})
+		p.noteOverlapBegin(a.Name)
+		gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+		if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+			t.Fatalf("three_tenants_by_origin: A offered %v, want [%s %s ...]", gotA, byL["m1"], byL["m2"])
+		}
+	})
+
+	// 5. Same-origin GET (no Origin/Referer) beside POST (with same-origin Origin
+	// and Referer path) share callerKey, while X-Request-Identity splits callerKey.
+	t.Run("same_origin_and_x_request_identity_suffix", func(t *testing.T) {
+		getTC := tmplCase(1, "a.shop.test", http.MethodGet, "/products", nil, "", recorded(200, nil, "ok", nil))
+		postTC := tmplCase(2, "a.shop.test", http.MethodPost, "/orders", map[string]string{
+			"Origin":  "https://a.shop.test",
+			"Referer": "https://a.shop.test/checkout?step=2",
+		}, `{"v":1}`, recorded(200, nil, "ok", nil))
+		_, _, ckGet, _ := overlapInboundRouteInfo(getTC)
+		_, _, ckPost, _ := overlapInboundRouteInfo(postTC)
+		if ckGet != ckPost {
+			t.Fatalf("same-origin GET vs POST split callerKey: %x vs %x", ckGet, ckPost)
+		}
+
+		// Cross-origin Referer with different paths on the same origin host shares callerKey,
+		// while different Referer hosts split callerKey.
+		refA1 := tmplCase(3, "api.shop.test", http.MethodGet, "/p", map[string]string{"Referer": "https://a.shop.test/page-1"}, "", recorded(200, nil, "ok", nil))
+		refA2 := tmplCase(4, "api.shop.test", http.MethodGet, "/p", map[string]string{"Referer": "https://a.shop.test/page-2"}, "", recorded(200, nil, "ok", nil))
+		refB := tmplCase(5, "api.shop.test", http.MethodGet, "/p", map[string]string{"Referer": "https://b.shop.test/page-1"}, "", recorded(200, nil, "ok", nil))
+		_, _, ckRA1, _ := overlapInboundRouteInfo(refA1)
+		_, _, ckRA2, _ := overlapInboundRouteInfo(refA2)
+		_, _, ckRB, _ := overlapInboundRouteInfo(refB)
+		if ckRA1 != ckRA2 {
+			t.Fatalf("Referer path split callerKey: %x vs %x", ckRA1, ckRA2)
+		}
+		if ckRA1 == ckRB {
+			t.Fatalf("different cross-origin Referer hosts collapsed callerKey: %x", ckRA1)
+		}
+
+		// X-Request-Identity must NOT be swallowed by request-id suffix skip.
+		idA := tmplCase(6, "api.shop.test", http.MethodGet, "/p", map[string]string{"X-Request-Identity": "user-a"}, "", recorded(200, nil, "ok", nil))
+		idB := tmplCase(7, "api.shop.test", http.MethodGet, "/p", map[string]string{"X-Request-Identity": "user-b"}, "", recorded(200, nil, "ok", nil))
+		_, _, ckIdA, _ := overlapInboundRouteInfo(idA)
+		_, _, ckIdB, _ := overlapInboundRouteInfo(idB)
+		if ckIdA == ckIdB {
+			t.Fatalf("X-Request-Identity collapsed callerKey: %x == %x", ckIdA, ckIdB)
+		}
+	})
+
+	// 6. Kube-probe without login in the overlap chain and changing per-response
+	// cookies (AWSALB, laravel_session): released OwnerOfSpan/OwnerOf keeps
+	// longshort right (long gets m90 first, short gets m50 first).
+	t.Run("longshort_with_kube_probe_and_changing_cookies", func(t *testing.T) {
+		jwtSame := "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEiLCJpYXQiOjEwMH0.sig"
+		long := tmplCase(1, "api.shop.test", http.MethodPost, "/orders", map[string]string{"Authorization": jwtSame}, `{"v":1}`, recorded(200, nil, "ok", nil))
+		probe := tmplCase(2, "10.0.0.5:8080", http.MethodGet, "/healthz", nil, "", recorded(200, nil, "ok", nil))
+		short := tmplCase(3, "api.shop.test", http.MethodPost, "/orders", map[string]string{"Authorization": jwtSame}, `{"v":1}`, recorded(200, nil, "ok", nil))
+		long.HTTPReq.Timestamp, long.HTTPResp.Timestamp = ms(0), ms(100)
+		probe.HTTPReq.Timestamp, probe.HTTPResp.Timestamp = ms(5), ms(15)
+		short.HTTPReq.Timestamp, short.HTTPResp.Timestamp = ms(20), ms(60)
+		p, byL := loadAndPlan(t, "ts-ls-probe", []*models.TestCase{long, probe, short}, []mockSpec{
+			{"m50", insertSQL, 50, 52},
+			{"m90", insertSQL, 90, 92},
+		})
+		p.noteOverlapBegin(long.Name)
+		gotLong := append(append([]string(nil), p.ownedServing(long.Name)...), p.concurrentServing(long.Name)...)
+		if len(gotLong) < 2 || gotLong[0] != byL["m90"] {
+			t.Fatalf("kube-probe longshort: long offered %v, want %s first", gotLong, byL["m90"])
+		}
+
+		// Changing AWSALB + laravel_session cookies per response.
+		cLong := tmplCase(1, "api.shop.test", http.MethodPost, "/orders", map[string]string{"Cookie": "AWSALB=alb1; laravel_session=enc1"}, `{"v":1}`, recorded(200, nil, "ok", nil))
+		cShort := tmplCase(2, "api.shop.test", http.MethodPost, "/orders", map[string]string{"Cookie": "AWSALB=alb2; laravel_session=enc2"}, `{"v":1}`, recorded(200, nil, "ok", nil))
+		cLong.HTTPReq.Timestamp, cLong.HTTPResp.Timestamp = ms(0), ms(100)
+		cShort.HTTPReq.Timestamp, cShort.HTTPResp.Timestamp = ms(20), ms(60)
+		p2, byL2 := loadAndPlan(t, "ts-ls-cookies", []*models.TestCase{cLong, cShort}, []mockSpec{
+			{"m50", insertSQL, 50, 52},
+			{"m90", insertSQL, 90, 92},
+		})
+		p2.noteOverlapBegin(cLong.Name)
+		gotCLong := append(append([]string(nil), p2.ownedServing(cLong.Name)...), p2.concurrentServing(cLong.Name)...)
+		if len(gotCLong) < 2 || gotCLong[0] != byL2["m90"] {
+			t.Fatalf("changing-cookies longshort: long offered %v, want %s first", gotCLong, byL2["m90"])
+		}
+	})
+}

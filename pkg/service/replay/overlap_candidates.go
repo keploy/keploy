@@ -142,6 +142,7 @@ type overlapPlan struct {
 	winUngroupedToConcurrent []bool
 	mockGroup                []int32
 	mockExactGroup           []int32
+	releasedOwner            []int32
 	groups                   []overlapShapeGroup
 	exactGroups              []overlapExactGroup
 
