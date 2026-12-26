@@ -1,6 +1,7 @@
 package dynamicval
 
 import (
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -786,5 +787,21 @@ func TestHuntZones_ISTToNYCOrdinaryTimeFields(t *testing.T) {
 				t.Fatalf("expected MatchTimestamp to allow IST->NYC %s", field)
 			}
 		})
+	}
+}
+
+func TestOutsideClockDoor_StandaloneFieldNameDerivesProcessStartAndDurationFlags(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 7, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+	recMS := strconv.FormatInt(recAt.Add(-24*time.Hour).UnixMilli(), 10)
+	liveMS := strconv.FormatInt(now.Add(-5*time.Minute).UnixMilli(), 10)
+	opts := Options{
+		RecordedAt:   recAt,
+		Now:          now,
+		FieldName:    "lastDirtyTimestamp",
+		ClockZonePin: NewClockZonePin(),
+	}
+	if OutsideToInsideClockMismatchWithOptions(recMS, recAt, liveMS, now, opts) {
+		t.Fatalf("expected standalone lastDirtyTimestamp (%s -> %s) to be excused as process-start timestamp", recMS, liveMS)
 	}
 }

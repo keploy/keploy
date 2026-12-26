@@ -184,7 +184,11 @@ func outsideToInsideClockMismatchOne(recorded string, recordedAt time.Time, live
 	}
 
 	// Path 2: standalone clock token or single embedded clock span.
-	if mismatch, parsed := matchOutsideClockLeaf(recNorm, recordedAt, liveNorm, now, false, processStartNone, false, opts.FieldName, opts); parsed {
+	leafKey := leafFieldName(opts.FieldName)
+	allowBareHour := isNumericHourFieldKey(leafKey)
+	startKind := processStartKeyKind(leafKey)
+	skipDuration := isDurationFieldKey(leafKey)
+	if mismatch, parsed := matchOutsideClockLeaf(recNorm, recordedAt, liveNorm, now, allowBareHour, startKind, skipDuration, opts.FieldName, opts); parsed {
 		return mismatch
 	}
 

@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -850,4 +851,54 @@ func TestHTTPOutsideClockDoor_HuntZonesAppZonePlainDateDSTAndQueryPin(t *testing
 			t.Fatalf("ClockZonePin.Pair() = (%d, %d, %v), want (22, -20, true)", z1, z2, pinned)
 		}
 	})
+}
+
+func TestHTTPOutsideClockDoor_EurekaLastDirtyTimestampQueryServed(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 7, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+	recDirty := strconv.FormatInt(recAt.Add(-24*time.Hour).UnixMilli(), 10)
+	liveDirty := strconv.FormatInt(now.Add(-5*time.Minute).UnixMilli(), 10)
+	recURL := "http://eureka.internal:8761/eureka/apps/ORDERS/h:orders:8080?status=UP&lastDirtyTimestamp=" + recDirty
+	liveURL := "http://eureka.internal:8761/eureka/apps/ORDERS/h:orders:8080?status=UP&lastDirtyTimestamp=" + liveDirty
+
+	m := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "eureka-heartbeat-outside",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			ReqTimestampMock: recAt,
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method("PUT"),
+				URL:    recURL,
+				Header: map[string]string{"Host": "eureka.internal:8761"},
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+			},
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime: models.LifetimeSession,
+		},
+	}
+	db := &outsideClockNoiseTestDb{
+		hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+			bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
+			appClock:                now,
+		},
+		sessionMocks: []*models.Mock{m},
+		openTest:     "test-1",
+	}
+	h := &HTTP{Logger: zap.NewNop()}
+	in := mkHourlyPerfReq("PUT", liveURL, map[string]string{"Host": "eureka.internal:8761"}, "")
+	n := h.newStrictNoise(nil, nil, nil)
+	if outsideToInsideClockMismatch(context.Background(), in, m, func(*models.Mock) bool { return false }, db, n) {
+		t.Fatal("outsideToInsideClockMismatch must excuse Eureka lastDirtyTimestamp process-start query param")
+	}
+	ok, matched, _, err := h.matchOf(context.Background(), in, db, db, nil, nil, nil, false, false, false, false, false)
+	if err != nil {
+		t.Fatalf("matchOf returned error: %v", err)
+	}
+	if !ok || matched == nil {
+		t.Fatal("expected Eureka heartbeat PUT with differing lastDirtyTimestamp query param to be served")
+	}
 }
