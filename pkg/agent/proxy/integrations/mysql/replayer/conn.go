@@ -51,6 +51,22 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 	// holding a greeting further in, or a greeting and nothing more (a
 	// connection that closed once greeted), was chosen before and then
 	// never served, ahead of a mock that could have been.
+	copied := false
+	for i, m := range mocks {
+		if m != nil && m.HasSpilledResponse() {
+			hm, herr := ensureMySQLMockHydrated(m)
+			if herr != nil {
+				return handshakeRes{}, herr
+			}
+			if !copied {
+				cp := make([]*models.Mock, len(mocks))
+				copy(cp, mocks)
+				mocks = cp
+				copied = true
+			}
+			mocks[i] = hm
+		}
+	}
 	isHandshakeMock := func(m *models.Mock) bool {
 		if m == nil || len(m.Spec.MySQLResponses) == 0 || m.Spec.MySQLResponses[0].Header == nil {
 			return false

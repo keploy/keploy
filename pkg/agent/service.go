@@ -1286,11 +1286,26 @@ type RecordedOfKindSetter interface {
 	SetRecordedOfKind(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error
 }
 
+// RecordedOfKindRequestsOnlySetter is implemented by a proxy that exposes an
+// explicit opt-in request-only kind reader (leaving spilled response payloads
+// elided on disk) for multi-recording proof/index scans.
+type RecordedOfKindRequestsOnlySetter interface {
+	SetRecordedOfKindRequestsOnly(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
 // RecordedAllSetter is implemented by a proxy whose origin index reads the
 // complete staged test set across all kinds (both resident and on-disk mocks,
 // each once by name, decoding on-disk mocks lazily via load; nil for none).
 type RecordedAllSetter interface {
 	SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
+// RecordedAllRequestsOnlySetter is implemented by a proxy that exposes an
+// explicit opt-in request-only all-kind reader (leaving spilled response
+// payloads elided on disk) for multi-recording index scans that hydrate one
+// ShallowCopy at a time.
+type RecordedAllRequestsOnlySetter interface {
+	SetRecordedAllRequestsOnly(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error
 }
 
 // InboundTestRequestSetter is implemented by a proxy that records the open

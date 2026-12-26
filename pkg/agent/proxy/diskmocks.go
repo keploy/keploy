@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/gob"
 	"fmt"
 	"math"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
@@ -139,6 +142,7 @@ type DiskMocks struct {
 	loadAllCalls       atomic.Int64
 	diskLoads          atomic.Int64
 	totalRecordBytes   atomic.Int64
+	decodedAnswerBytes atomic.Int64
 
 	// kindCache holds sorted (name, diskEntry) lists per models.Kind for
 	// RangeKind so repeated pairing/miss lookups on large stores do not
@@ -260,10 +264,62 @@ const responseSpillMinBytes = 8 * 1024
 const residentBudgetBytes = 64 << 20
 
 // spilledResponse is the elided response payload, stored apart from the mock so
-// the resident window holds only matchers. Exactly one field is populated.
+// scans and the resident window hold only matchers. Exactly one field is set.
 type spilledResponse struct {
 	HTTP  *models.HTTPResp
 	Mongo []models.MongoResponse
+	MySQL []mysql.Response
+	GRPC  *models.GrpcResp
+}
+
+// mysqlResponseMayExceedSpillMin cheaply filters out small protocol/ack MySQL
+// packets (HandshakeV10, OK, ERR, EOF, StmtPrepareOk) before encoding a
+// separate response blob or hashing response payloads.
+func mysqlResponseMayExceedSpillMin(resps []mysql.Response) bool {
+	for i := range resps {
+		if len(resps[i].Payload) >= responseSpillMinBytes {
+			return true
+		}
+		switch resps[i].Message.(type) {
+		case *mysql.TextResultSet, *mysql.BinaryProtocolResultSet:
+			return true
+		case nil, *mysql.HandshakeV10Packet, *mysql.OKPacket, *mysql.ERRPacket,
+			*mysql.EOFPacket, *mysql.StmtPrepareOkPacket, *mysql.AuthSwitchRequestPacket,
+			*mysql.AuthMoreDataPacket:
+			continue
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// grpcResponseSpillCandidate reports whether m carries a large unary gRPC
+// response body (>= responseSpillMinBytes) eligible for spilling while keeping
+// its lightweight headers/trailers/timestamp shell inline. Multi-message and
+// streaming gRPC responses stay inline.
+func grpcResponseSpillCandidate(m *models.Mock) bool {
+	if m == nil || m.Kind != models.GRPC_EXPORT || m.Spec.GRPCResp == nil {
+		return false
+	}
+	r := m.Spec.GRPCResp
+	if len(r.AdditionalMessages) > 0 || r.OmittedMessages > 0 {
+		return false
+	}
+	return len(r.Body.DecodedData) >= responseSpillMinBytes
+}
+
+// grpcRespHeaderShell returns a lightweight copy of r with Headers, Trailers,
+// Timestamp, and framing flags intact but Body.DecodedData elided, so scan-time
+// readers (login wall, timestamps, passthrough status) need no hydration.
+func grpcRespHeaderShell(r *models.GrpcResp) *models.GrpcResp {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.Body.DecodedData = ""
+	cp.AdditionalMessages = nil
+	return &cp
 }
 
 // NewDiskMocks creates the store over a fresh temp file, keeping up to
@@ -316,10 +372,11 @@ func EligibleForDisk(m *models.Mock) bool {
 	return true
 }
 
-// EligibleForResponseSpill reports whether a disk-eligible mock's HTTP/Mongo
-// response may be worth eliding from the window (matching never reads it): an
-// HTTP body of responseSpillMinBytes or more, or any Mongo responses, which
-// Add keeps apart only when they encode to responseSpillMinBytes or more.
+// EligibleForResponseSpill reports whether a disk-eligible mock's response may
+// be worth eliding from scans/windows (matching reads only the request): an
+// HTTP body or unary gRPC body of responseSpillMinBytes or more, or Mongo /
+// MySQL result-set responses, which Add keeps apart only when they encode to
+// responseSpillMinBytes or more.
 func EligibleForResponseSpill(m *models.Mock) bool {
 	if !EligibleForDisk(m) {
 		return false
@@ -329,23 +386,27 @@ func EligibleForResponseSpill(m *models.Mock) bool {
 		return m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes
 	case models.Mongo:
 		return len(m.Spec.MongoResponses) > 0
+	case models.MySQL:
+		return mysqlResponseMayExceedSpillMin(m.Spec.MySQLResponses)
+	case models.GRPC_EXPORT:
+		return grpcResponseSpillCandidate(m)
 	}
 	return false
 }
 
 // Add stores a mock and indexes it; caller drops its resident ref after.
-// A mock with a big answer (EligibleForResponseSpill, and for Mongo
+// A mock with a big answer (EligibleForResponseSpill, and for Mongo/MySQL
 // responses that encode to responseSpillMinBytes or more) has its answer
 // written as a separate blob and the record encoded with it elided. Called
 // from the single-threaded ingest loop.
 func (d *DiskMocks) Add(m *models.Mock) error {
-	// Per-test HTTP/Mongo mocks spill large answers via EligibleForResponseSpill;
-	// non-read-through HTTP and Mongo session/config mocks stored in an
-	// unfiltered DiskMocks also spill large response bodies
-	// (>= responseSpillMinBytes) because both the HTTP and Mongo v2 matchers
-	// hydrate spilled responses on serve. Read-through mocks are never spilled
-	// because models.ReadThroughKey fails closed on spilled responses.
-	spill := EligibleForResponseSpill(m) || (m != nil && !m.IsReadThrough() && ((m.Kind == models.HTTP && m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes) || (m.Kind == models.Mongo && len(m.Spec.MongoResponses) > 0)))
+	// Per-test HTTP/Mongo/MySQL/gRPC mocks spill large answers via
+	// EligibleForResponseSpill; non-read-through session/config mocks stored in
+	// an unfiltered DiskMocks also spill large answers (>= responseSpillMinBytes)
+	// so set-wide scans (RangeKind/RangeAll/RangeKeys/RangeRecordedBefore) never
+	// decode multi-megabyte response payloads. Read-through mocks are never
+	// spilled because models.ReadThroughKey fails closed on spilled responses.
+	spill := EligibleForResponseSpill(m) || (m != nil && !m.IsReadThrough() && ((m.Kind == models.HTTP && m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes) || (m.Kind == models.Mongo && len(m.Spec.MongoResponses) > 0) || (m.Kind == models.MySQL && mysqlResponseMayExceedSpillMin(m.Spec.MySQLResponses)) || grpcResponseSpillCandidate(m)))
 
 	// Capture IsMessageDelivery, cold-cache exclusion flags, and response body
 	// digest BEFORE taking d.mu so hashing large bodies (e.g. 88 MB) never
@@ -366,24 +427,44 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	}
 	var respBlob []byte
 	if spill {
-		sr := spilledResponse{HTTP: m.Spec.HTTPResp, Mongo: m.Spec.MongoResponses}
-		b, err := d.records.encodeLocked(&sr, true, d.offset, d.writeLocked)
+		sr := spilledResponse{
+			HTTP:  m.Spec.HTTPResp,
+			Mongo: m.Spec.MongoResponses,
+			MySQL: m.Spec.MySQLResponses,
+			GRPC:  m.Spec.GRPCResp,
+		}
+		var b []byte
+		var err error
+		// Large spilled responses (>= 256 KiB) encode as standalone gob
+		// streams so they never grow the shared gob.Encoder buffer, never
+		// pin a multi-megabyte type lesson in d.mem/lessons, and never grow
+		// pooled keptDecoder read buffers on load.
+		if spillMeta != nil && spillMeta.bytes >= standaloneSpillGobMinBytes {
+			b, err = d.records.encodeStandalone(&sr)
+		} else {
+			b, err = d.records.encodeLocked(&sr, true, d.offset, d.writeLocked)
+		}
 		if err != nil {
 			return fmt.Errorf("disk mocks: encode response %q: %w", m.Name, err)
 		}
 		respBlob = b
-		if m.Kind == models.Mongo && len(respBlob) < responseSpillMinBytes {
+		if (m.Kind == models.Mongo || m.Kind == models.MySQL) && len(respBlob) < responseSpillMinBytes {
 			spill, respBlob, spillMeta = false, nil, nil
 		}
 	}
 
 	// Elide a spilled response for encoding, then restore (caller drops m anyway).
-	httpResp, mongoResp := m.Spec.HTTPResp, m.Spec.MongoResponses
+	httpResp, mongoResp, mysqlResp, grpcResp := m.Spec.HTTPResp, m.Spec.MongoResponses, m.Spec.MySQLResponses, m.Spec.GRPCResp
 	if spill {
-		m.Spec.HTTPResp, m.Spec.MongoResponses = nil, nil
+		m.Spec.HTTPResp, m.Spec.MongoResponses, m.Spec.MySQLResponses = nil, nil, nil
+		if m.Kind == models.GRPC_EXPORT {
+			m.Spec.GRPCResp = grpcRespHeaderShell(grpcResp)
+		} else {
+			m.Spec.GRPCResp = nil
+		}
 	}
 	rec, err := d.records.encodeLocked(m, false, d.offset, d.writeLocked)
-	m.Spec.HTTPResp, m.Spec.MongoResponses = httpResp, mongoResp
+	m.Spec.HTTPResp, m.Spec.MongoResponses, m.Spec.MySQLResponses, m.Spec.GRPCResp = httpResp, mongoResp, mysqlResp, grpcResp
 	if err != nil {
 		return fmt.Errorf("disk mocks: encode %q: %w", m.Name, err)
 	}
@@ -732,10 +813,11 @@ func recordedFirst(a, b diskEntry, at func(diskEntry) int64) int {
 func entryPlace(e diskEntry) int64   { return e.placeTsNano }
 func entryRequest(e diskEntry) int64 { return e.reqTsNano }
 
-// readAt decodes the mock at an entry, into a mock of its own (gobRecords).
-// Stored records never change, so reads are concurrency-safe. Elided
-// responses get a lazy serve-time loader.
-func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
+// readAtRequestsOnly decodes the mock at an entry without hydrating spilled
+// response payloads (HTTP, Mongo, MySQL, gRPC stay elided with a lazy
+// serve-time hydrator attached). Only explicit RequestsOnly readers and
+// destination-only catalogs call this directly; default readers call readAt.
+func (d *DiskMocks) readAtRequestsOnly(e diskEntry) (*models.Mock, error) {
 	d.diskLoads.Add(1)
 	buf, err := d.bytesAt(e.off, e.length)
 	if err != nil {
@@ -754,17 +836,56 @@ func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 	}
 	if e.respOff >= 0 {
 		respOff, respLen := e.respOff, e.respLen
-		hydrate := func() (*models.HTTPResp, []models.MongoResponse, error) {
+		hydrate := func() (models.SpilledResponse, error) {
 			return d.loadResponse(respOff, respLen)
 		}
 		if e.respMeta != nil {
-			m.SetSpilled(hydrate, e.respMeta.bytes, e.respMeta.digest)
+			m.SetSpilledPayload(hydrate, e.respMeta.bytes, e.respMeta.digest)
 		} else {
-			m.SetResponseHydrator(hydrate)
+			m.SetResponsePayloadHydrator(hydrate)
+		}
+	} else if n := inlineDecodedAnswerBytes(m); n > 0 {
+		d.decodedAnswerBytes.Add(n)
+	}
+	return m, nil
+}
+
+// readAt decodes the mock at an entry, into a mock of its own (gobRecords).
+// Stored records never change, so reads are concurrency-safe. By default every
+// reader (RangeKind, RangeAll, RangeKeys, RangeRecordedBefore, StreamRecorded,
+// LoadByNames, LoadWindow, LoadBefore, LoadAll) receives complete MySQL and
+// gRPC recordings (spilled MySQL/gRPC answers are hydrated here), while HTTP
+// and Mongo keep their existing lazy serve-time hydration. Multi-recording
+// scan/index callers that want spilled MySQL/gRPC payloads must explicitly opt
+// in via the ...RequestsOnly methods.
+func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
+	m, err := d.readAtRequestsOnly(e)
+	if err != nil {
+		return nil, err
+	}
+	if m.HasSpilledResponse() && (m.Kind == models.MySQL || m.Kind == models.GRPC_EXPORT) {
+		if err := m.HydrateResponse(); err != nil {
+			return nil, err
 		}
 	}
 	return m, nil
 }
+
+func inlineDecodedAnswerBytes(m *models.Mock) int64 {
+	if m == nil {
+		return 0
+	}
+	if n, ok := models.RecordedResponseBytes(m); ok {
+		return n
+	}
+	return 0
+}
+
+// DecodedAnswerBytes returns the cumulative encoded/payload response bytes
+// decoded by this store (spilled blobs hydrated via HydrateResponse plus
+// inline response payloads decoded during readAt). Scans over spilled mocks
+// add 0 bytes until HydrateResponse runs.
+func (d *DiskMocks) DecodedAnswerBytes() int64 { return d.decodedAnswerBytes.Load() }
 
 // DecodersBuilt returns how many gob decoders the store has made to read
 // what it holds (gobRecords; diagnostics/tests).
@@ -800,16 +921,33 @@ func (d *DiskMocks) SetOnLoad(f func(*models.Mock)) {
 }
 
 // loadResponse reads and decodes an elided response blob on demand at serve.
-func (d *DiskMocks) loadResponse(off int64, length int) (*models.HTTPResp, []models.MongoResponse, error) {
+func (d *DiskMocks) loadResponse(off int64, length int) (models.SpilledResponse, error) {
 	buf, err := d.bytesAt(off, length)
 	if err != nil {
-		return nil, nil, fmt.Errorf("disk mocks: read response at %d: %w", off, err)
+		return models.SpilledResponse{}, fmt.Errorf("disk mocks: read response at %d: %w", off, err)
 	}
-	sr, err := decodeRecord[spilledResponse](d, off, buf)
-	if err != nil {
-		return nil, nil, fmt.Errorf("disk mocks: decode response at %d: %w", off, err)
+	var sr *spilledResponse
+	if hasTopLevelTypeDef(buf) {
+		// Standalone large response blob: decode with a throwaway decoder so
+		// pooled keptDecoders never retain multi-megabyte saferio read buffers.
+		var standalone spilledResponse
+		if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&standalone); err != nil {
+			return models.SpilledResponse{}, fmt.Errorf("disk mocks: decode response at %d: %w", off, err)
+		}
+		sr = &standalone
+	} else {
+		sr, err = decodeRecord[spilledResponse](d, off, buf)
+		if err != nil {
+			return models.SpilledResponse{}, fmt.Errorf("disk mocks: decode response at %d: %w", off, err)
+		}
 	}
-	return sr.HTTP, sr.Mongo, nil
+	d.decodedAnswerBytes.Add(int64(length))
+	return models.SpilledResponse{
+		HTTP:  sr.HTTP,
+		Mongo: sr.Mongo,
+		MySQL: sr.MySQL,
+		GRPC:  sr.GRPC,
+	}, nil
 }
 
 // LoadWindow returns mocks placed in [start,end] (inclusive, matching
@@ -1095,6 +1233,9 @@ func (d *DiskMocks) LoadBefore(t time.Time) ([]*models.Mock, error) {
 		var used int64
 		for k, e := range sel {
 			est := 2*int64(e.length) + decodedOverhead
+			if e.respOff >= 0 && decoded[k] != nil && !decoded[k].HasSpilledResponse() {
+				est += 2 * int64(e.respLen)
+			}
 			if used+est <= budget {
 				cached[k] = decoded[k]
 				used += est
@@ -1215,6 +1356,23 @@ func (d *DiskMocks) RangeRecordedBefore(t time.Time, visit func(m *models.Mock) 
 // caching into the learn RecordingKeeper. Each decoded mock is eligible for GC
 // as soon as visit returns unless visit retains it.
 func (d *DiskMocks) StreamRecorded(visit func(m *models.Mock) bool) error {
+	return d.streamRecorded(visit, false)
+}
+
+// StreamRecordedRequestsOnly streams every on-disk mock in ascending request
+// timestamp order like StreamRecorded, leaving spilled response payloads
+// elided on disk (with lazy hydrators attached). Only audited request/metadata
+// scanners (e.g. background recording derivation and destination discovery)
+// should call this.
+func (d *DiskMocks) StreamRecordedRequestsOnly(visit func(m *models.Mock) bool) error {
+	return d.streamRecorded(visit, true)
+}
+
+func (d *DiskMocks) streamRecorded(visit func(m *models.Mock) bool, requestsOnly bool) error {
+	decodeEntry := d.readAt
+	if requestsOnly {
+		decodeEntry = d.readAtRequestsOnly
+	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -1251,7 +1409,7 @@ func (d *DiskMocks) StreamRecorded(visit func(m *models.Mock) bool) error {
 			d.mu.Unlock()
 			for _, e := range batch {
 				d.recordedReads.Add(1)
-				m, err := d.readAt(e)
+				m, err := decodeEntry(e)
 				if err != nil {
 					return err
 				}
@@ -1277,7 +1435,7 @@ func (d *DiskMocks) StreamRecorded(visit func(m *models.Mock) bool) error {
 	sortRecorded(sel, entryRequest)
 	for _, e := range sel {
 		d.recordedReads.Add(1)
-		m, err := d.readAt(e)
+		m, err := decodeEntry(e)
 		if err != nil {
 			return err
 		}
@@ -1376,7 +1534,7 @@ func (d *DiskMocks) LoadDestinations() ([]*models.Mock, error) {
 	}
 	d.mu.Unlock()
 	sortRecorded(sel, entryRequest)
-	return d.decodeAll(sel)
+	return d.decodeAllRequestsOnly(sel)
 }
 
 // LoadHTTP1Destinations returns, in recorded order, the first mock on disk of
@@ -1398,7 +1556,7 @@ func (d *DiskMocks) LoadHTTP1Destinations() ([]*models.Mock, error) {
 	}
 	d.mu.Unlock()
 	sortRecorded(sel, entryRequest)
-	return d.decodeAll(sel)
+	return d.decodeAllRequestsOnly(sel)
 }
 
 // LoadByNames returns mocks by name (mapping-based replay ignores the window).
@@ -1681,6 +1839,17 @@ func diskListsKind(kind models.Kind) bool {
 // (MockManager.PairingCandidates's source), and a parser of the staged set
 // as recorded (MockManager.RangeRecordedSet).
 func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKind(kind, visit, false)
+}
+
+// RangeKindRequestsOnly ranges every on-disk mock of kind like RangeKind, but
+// load decodes without hydrating spilled response payloads and bypasses the
+// shared RecordingKeeper so spilled stubs are never cached for default readers.
+func (d *DiskMocks) RangeKindRequestsOnly(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKind(kind, visit, true)
+}
+
+func (d *DiskMocks) rangeKind(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) error {
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -1694,10 +1863,22 @@ func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load fun
 	}
 	if cached, ok := d.kindCache[kind]; ok {
 		d.mu.Unlock()
-		keep := d.keeper.Load()
+		var keep *RecordingKeeper
+		if !requestsOnly {
+			keep = d.keeper.Load()
+		}
 		for _, c := range cached {
 			e := c.e
-			if !visit(c.name, func() (*models.Mock, error) { return d.recordedAt(e, keep) }) {
+			var loader func() (*models.Mock, error)
+			if requestsOnly {
+				loader = func() (*models.Mock, error) {
+					d.recordedReads.Add(1)
+					return d.readAtRequestsOnly(e)
+				}
+			} else {
+				loader = func() (*models.Mock, error) { return d.recordedAt(e, keep) }
+			}
+			if !visit(c.name, loader) {
 				return nil
 			}
 		}
@@ -1754,10 +1935,22 @@ func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load fun
 		}
 		d.mu.Unlock()
 	}
-	keep := d.keeper.Load()
+	var keep *RecordingKeeper
+	if !requestsOnly {
+		keep = d.keeper.Load()
+	}
 	for _, c := range cs {
 		e := c.e
-		if !visit(c.name, func() (*models.Mock, error) { return d.recordedAt(e, keep) }) {
+		var loader func() (*models.Mock, error)
+		if requestsOnly {
+			loader = func() (*models.Mock, error) {
+				d.recordedReads.Add(1)
+				return d.readAtRequestsOnly(e)
+			}
+		} else {
+			loader = func() (*models.Mock, error) { return d.recordedAt(e, keep) }
+		}
+		if !visit(c.name, loader) {
 			return nil
 		}
 	}
@@ -1769,6 +1962,22 @@ func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load fun
 // demand. Unlike RangeKind, RangeAll does not filter by kind or diskListsKind,
 // so set-wide origin indexing observes every parser's on-disk recordings.
 func (d *DiskMocks) RangeAll(visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeAll(visit, false)
+}
+
+// RangeAllRequestsOnly ranges every on-disk mock across all kinds like
+// RangeAll, leaving spilled response payloads elided on disk (with lazy
+// hydrators attached) for explicit opt-in index/proof scanners that inspect
+// requests or hydrate one ShallowCopy at a time.
+func (d *DiskMocks) RangeAllRequestsOnly(visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeAll(visit, true)
+}
+
+func (d *DiskMocks) rangeAll(visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) error {
+	decodeEntry := d.readAt
+	if requestsOnly {
+		decodeEntry = d.readAtRequestsOnly
+	}
 	type candidate struct {
 		name string
 		e    diskEntry
@@ -1812,7 +2021,7 @@ func (d *DiskMocks) RangeAll(visit func(name string, load func() (*models.Mock, 
 	d.mu.Unlock()
 	for _, c := range cs {
 		e := c.e
-		if !visit(c.name, func() (*models.Mock, error) { return d.readAt(e) }) {
+		if !visit(c.name, func() (*models.Mock, error) { return decodeEntry(e) }) {
 			return nil
 		}
 	}
@@ -1973,6 +2182,18 @@ func (d *DiskMocks) decodeAll(sel []diskEntry) ([]*models.Mock, error) {
 	out := make([]*models.Mock, 0, len(sel))
 	for _, e := range sel {
 		m, err := d.readAt(e)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func (d *DiskMocks) decodeAllRequestsOnly(sel []diskEntry) ([]*models.Mock, error) {
+	out := make([]*models.Mock, 0, len(sel))
+	for _, e := range sel {
+		m, err := d.readAtRequestsOnly(e)
 		if err != nil {
 			return nil, err
 		}

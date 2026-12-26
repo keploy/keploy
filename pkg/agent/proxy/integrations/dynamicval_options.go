@@ -538,17 +538,18 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 		firstPhraseCutMock   string
 		firstPhraseCutReason string
 	)
-	whole, err := RangeAllRecordedSet(db, func(visitName string, load func() (*models.Mock, error)) bool {
+	whole, err := RangeAllRecordedSetRequestsOnly(db, func(visitName string, load func() (*models.Mock, error)) bool {
 		m, lerr := load()
 		if lerr != nil {
 			loadErr = lerr
 			return false
 		}
 		if m != nil {
-			// Spilled HTTP/Mongo responses (>= 8 KiB on DiskMocks) elide
-			// Spec.HTTPResp / Spec.MongoResponses until HydrateResponse runs.
-			// Hydrate a ShallowCopy so shared resident mocks are never mutated
-			// and the hydrated response body is immediately GC-eligible after
+			// Spilled responses (>= 8 KiB on DiskMocks) elide large answer
+			// payloads until HydrateResponse runs. Hydrate one ShallowCopy at
+			// a time so shared resident mocks are never mutated, every listed
+			// value of any size stays known in the origin index, and the
+			// hydrated copy is immediately GC-eligible after
 			// indexMockOriginSplit returns.
 			if m.HasSpilledResponse() {
 				cp := m.ShallowCopy()

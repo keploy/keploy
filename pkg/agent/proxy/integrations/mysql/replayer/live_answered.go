@@ -1051,7 +1051,7 @@ func (idx *mysqlSetAuthIndex) ensureBuilt(mockDb integrations.MockMemDb) {
 	}
 
 	visited := false
-	_, _ = integrations.RangeRecordedSet(rootDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+	_, _ = integrations.RangeRecordedSetRequestsOnly(rootDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
 		visited = true
 		if m, err := load(); err == nil && m != nil {
 			recordMock(m)
@@ -1059,7 +1059,7 @@ func (idx *mysqlSetAuthIndex) ensureBuilt(mockDb integrations.MockMemDb) {
 		return true
 	})
 	if !visited {
-		_, _ = integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
+		_, _ = integrations.RangeAllRecordedSetRequestsOnly(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
 			visited = true
 			if m, err := load(); err == nil && m != nil && m.Kind == models.MySQL {
 				recordMock(m)

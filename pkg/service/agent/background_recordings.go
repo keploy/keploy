@@ -184,6 +184,7 @@ func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, 
 		}
 	}
 	var recs []models.BackgroundRecording
+	var hydrateErr error
 	got := make(map[string]bool, len(names))
 	tracker := newPrevCallTracker()
 	err := streamRecordedMerged(resident, disks, func(mk *models.Mock) bool {
@@ -197,14 +198,26 @@ func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, 
 		tracker.recordCall(mk)
 		if want[mk.Name] && !got[mk.Name] {
 			got[mk.Name] = true
+			kept := mk
+			if kept.HasSpilledResponse() && (kept.Kind == models.MySQL || kept.Kind == models.GRPC_EXPORT) {
+				cp := kept.ShallowCopy()
+				if herr := cp.HydrateResponse(); herr != nil {
+					hydrateErr = herr
+					return false
+				}
+				kept = cp
+			}
 			recs = append(recs, models.BackgroundRecording{
-				Mock:    mk,
+				Mock:    kept,
 				From:    from,
 				Startup: plain[mk.Name] && models.StartupDeclarable(mk) && !mk.ServedAsSessionCall(),
 			})
 		}
 		return true
 	})
+	if hydrateErr != nil {
+		return nil, hydrateErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +261,7 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 	if len(active) == 1 {
 		ri := 0
 		stopped := false
-		err := active[0].StreamRecorded(func(dm *models.Mock) bool {
+		err := active[0].StreamRecordedRequestsOnly(func(dm *models.Mock) bool {
 			if dm == nil {
 				return true
 			}
@@ -296,7 +309,7 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 		var streamErr error
 		diskRef := d
 		next, stop := iter.Pull(func(yield func(*models.Mock) bool) {
-			streamErr = diskRef.StreamRecorded(func(dm *models.Mock) bool {
+			streamErr = diskRef.StreamRecordedRequestsOnly(func(dm *models.Mock) bool {
 				if dm == nil {
 					return true
 				}

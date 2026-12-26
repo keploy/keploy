@@ -47,12 +47,27 @@ func (m *MockManager) DynamicValLogger() *zap.Logger {
 // source before it stages that set, so a read between the two still ranges
 // the set staged, never its trees with the next set's on-disk recordings.
 func (m *MockManager) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	return m.rangeRecordedSet(kind, visit, false)
+}
+
+// RangeRecordedSetRequestsOnly implements integrations.RecordedSetRequestsOnlyRanger.
+func (m *MockManager) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(m) {
+		return integrations.RangeRecordedSet(self, kind, visit)
+	}
+	return m.rangeRecordedSet(kind, visit, true)
+}
+
+func (m *MockManager) rangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
 	if m.closed.Load() || !diskListsKind(kind) {
 		return false, nil
 	}
 	m.swapMu.RLock()
 	m.exact.ofKind.mu.Lock()
 	src := m.exact.ofKind.staged
+	if requestsOnly && m.exact.ofKind.reqOnlyStaged != nil {
+		src = m.exact.ofKind.reqOnlyStaged
+	}
 	m.exact.ofKind.mu.Unlock()
 	var staged []*models.Mock
 	if src != nil {
@@ -86,12 +101,27 @@ func (m *MockManager) RangeRecordedSet(kind models.Kind, visit func(name string,
 // source has been installed (e.g. an older proxy), the manager is closed, or
 // the source returns a load error.
 func (m *MockManager) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	return m.rangeAllRecordedSet(visit, false)
+}
+
+// RangeAllRecordedSetRequestsOnly implements integrations.AllRecordedSetRequestsOnlyRanger.
+func (m *MockManager) RangeAllRecordedSetRequestsOnly(self integrations.MockMemDb, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(m) {
+		return integrations.RangeAllRecordedSet(self, visit)
+	}
+	return m.rangeAllRecordedSet(visit, true)
+}
+
+func (m *MockManager) rangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
 	if m.closed.Load() {
 		return false, nil
 	}
 	m.swapMu.RLock()
 	m.exact.ofKind.mu.Lock()
 	src := m.exact.ofKind.allStaged
+	if requestsOnly && m.exact.ofKind.allReqOnlyStaged != nil {
+		src = m.exact.ofKind.allReqOnlyStaged
+	}
 	m.exact.ofKind.mu.Unlock()
 	m.swapMu.RUnlock()
 	if src == nil {
@@ -213,15 +243,26 @@ func (m *MockManager) AppClockNow(real time.Time) (time.Time, bool) {
 // visited and whole is false, so the call is never decided from the
 // recordings of a set the replay staged after its mark.
 func (h *heldScope) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	return h.rangeRecordedSet(kind, visit, false)
+}
+
+func (h *heldScope) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(h) {
+		return integrations.RangeRecordedSet(self, kind, visit)
+	}
+	return h.rangeRecordedSet(kind, visit, true)
+}
+
+func (h *heldScope) rangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
 	type seen struct {
 		name string
 		load func() (*models.Mock, error)
 	}
 	var all []seen
-	whole, err := h.MockManager.RangeRecordedSet(kind, func(name string, load func() (*models.Mock, error)) bool {
+	whole, err := h.MockManager.rangeRecordedSet(kind, func(name string, load func() (*models.Mock, error)) bool {
 		all = append(all, seen{name, load})
 		return true
-	})
+	}, requestsOnly)
 	// The manager tells no whole set whenever its source failed.
 	if !whole || h.moved() {
 		return false, err
@@ -237,15 +278,26 @@ func (h *heldScope) RangeRecordedSet(kind models.Kind, visit func(name string, l
 // RangeAllRecordedSet forwards to MockManager while h's staging epoch has not
 // moved; returns whole=false (fail-closed) once the staging moves.
 func (h *heldScope) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	return h.rangeAllRecordedSet(visit, false)
+}
+
+func (h *heldScope) RangeAllRecordedSetRequestsOnly(self integrations.MockMemDb, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(h) {
+		return integrations.RangeAllRecordedSet(self, visit)
+	}
+	return h.rangeAllRecordedSet(visit, true)
+}
+
+func (h *heldScope) rangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
 	if h.moved() {
 		return false, nil
 	}
-	whole, err := h.MockManager.RangeAllRecordedSet(func(name string, load func() (*models.Mock, error)) bool {
+	whole, err := h.MockManager.rangeAllRecordedSet(func(name string, load func() (*models.Mock, error)) bool {
 		if h.moved() {
 			return false
 		}
 		return visit(name, load)
-	})
+	}, requestsOnly)
 	if !whole || h.moved() {
 		return false, err
 	}
@@ -329,8 +381,22 @@ func (s *scopedMockDb) RangeRecordedSet(kind models.Kind, visit func(name string
 	return integrations.RangeRecordedSet(s.MockMemDb, kind, visit)
 }
 
+func (s *scopedMockDb) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(s) {
+		return integrations.RangeRecordedSet(self, kind, visit)
+	}
+	return integrations.RangeRecordedSetRequestsOnly(s.MockMemDb, kind, visit)
+}
+
 func (s *scopedMockDb) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	return integrations.RangeAllRecordedSet(s.MockMemDb, visit)
+}
+
+func (s *scopedMockDb) RangeAllRecordedSetRequestsOnly(self integrations.MockMemDb, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(s) {
+		return integrations.RangeAllRecordedSet(self, visit)
+	}
+	return integrations.RangeAllRecordedSetRequestsOnly(s.MockMemDb, visit)
 }
 
 func (s *scopedMockDb) RecordedSetGen() uint64 {
