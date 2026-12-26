@@ -332,6 +332,40 @@ type nilEmbeddedMockMemDbStub struct {
 	MockMemDb
 }
 
+type windowSnapshotOnlyStubDB struct {
+	MockMemDb
+	ws      models.WindowSnapshot
+	ownMock map[string]bool
+}
+
+func (s windowSnapshotOnlyStubDB) WindowSnapshot() models.WindowSnapshot { return s.ws }
+func (s windowSnapshotOnlyStubDB) OwnedByOpenTest(m *models.Mock) bool {
+	return m != nil && s.ownMock[m.Name]
+}
+
+func TestOutsideRecordingGuard_WindowSnapshotOnlyStubOwnsInOpenTest(t *testing.T) {
+	ownMk := &models.Mock{
+		Name:         "mock-own-pg",
+		Kind:         models.PostgresV3,
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+	}
+	db := windowSnapshotOnlyStubDB{
+		ws:      models.WindowSnapshot{Active: true, FirstTestFired: true},
+		ownMock: map[string]bool{ownMk.Name: true},
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(db, ownMk, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("windowSnapshotOnlyStubDB with WindowSnapshot().Active=true must classify owned mock as own (not another test's)")
+	}
+	otherMk := &models.Mock{
+		Name:         "mock-other-pg",
+		Kind:         models.PostgresV3,
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+	}
+	if AllowOutsideRecordingChangedValueWithKind(db, otherMk, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("windowSnapshotOnlyStubDB must still refuse unowned per-test recording on VerdictUnclear")
+	}
+}
+
 func TestOutsideRecordingGuard_NilEmbeddedMockMemDbNeverPanics(t *testing.T) {
 	db := nilEmbeddedMockMemDbStub{}
 	mk := &models.Mock{

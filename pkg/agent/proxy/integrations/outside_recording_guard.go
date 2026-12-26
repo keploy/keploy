@@ -94,7 +94,20 @@ func inOpenTestForOutsideGuard(db MockMemDb) bool {
 	if sv, exact := SequenceViewOf(db); exact {
 		return sv.Test != ""
 	}
+	if ws, ok := safeWindowSnapshot(db); ok && ws.Active {
+		return true
+	}
 	return false
+}
+
+func safeWindowSnapshot(db MockMemDb) (ws models.WindowSnapshot, ok bool) {
+	defer func() {
+		if recover() != nil {
+			ws = models.WindowSnapshot{}
+			ok = false
+		}
+	}()
+	return db.WindowSnapshot(), true
 }
 
 // OutsideRecordingWritePolicy controls how

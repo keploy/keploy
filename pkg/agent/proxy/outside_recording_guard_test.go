@@ -924,3 +924,62 @@ func TestOutsideRecordingGuard_SetScopeMocksRerunAndStartupThenOwn(t *testing.T)
 		t.Fatal("recording served at start-up then staged afresh for its own test must be allowed")
 	}
 }
+
+func TestOutsideRecordingGuard_ServeExactPoolPerTestWithoutPoolNames(t *testing.T) {
+	base := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+	mBootPerTest := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.PostgresV3,
+		Name:    "mock-boot-pertest-pool",
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(time.Second),
+			ResTimestampMock: base.Add(2 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime:   models.LifetimePerTest,
+			IsFiltered: true,
+		},
+	}
+	mT1Own := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.PostgresV3,
+		Name:    "mock-t1-own-pg",
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(10 * time.Second),
+			ResTimestampMock: base.Add(11 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime:   models.LifetimePerTest,
+			IsFiltered: true,
+		},
+	}
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow([]*models.Mock{mBootPerTest, mT1Own}, nil, models.BaseTime, base.Add(time.Hour))
+	// ServeExactPool without SetPoolNames or SetColdCacheOwners.
+	mm.ServeExactPool(models.PoolKeyNone, []string{mBootPerTest.Name})
+
+	if !mm.IsOutsideEveryTestRecording(mBootPerTest) {
+		t.Fatal("ServeExactPool recording without SetPoolNames must be classified as outside-every-test")
+	}
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(mm, mBootPerTest, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("before-first-test unused ServeExactPool recording must be allowed")
+	}
+
+	mm.ServeExactTest("test-1", []*models.Mock{mT1Own})
+	if !mm.IsOutsideEveryTestRecording(mBootPerTest) {
+		t.Fatal("lastPool ServeExactPool recording inside test-1 must stay classified as outside-every-test")
+	}
+	if integrations.AllowOutsideRecordingChangedValueWithKind(mm, mBootPerTest, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("inside test-1, ServeExactPool recording must refuse changed read")
+	}
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(mm, mT1Own, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("inside test-1, own unused recording must be allowed")
+	}
+
+	mm.ServeExactPool(models.PoolKeyNone, []string{mBootPerTest.Name})
+	if integrations.AllowOutsideRecordingChangedValueWithKind(mm, mBootPerTest, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("in post-test gap, ServeExactPool recording must refuse changed read")
+	}
+}

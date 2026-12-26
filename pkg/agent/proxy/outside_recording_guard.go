@@ -98,6 +98,16 @@ func (m *MockManager) isOutsideEveryTestRecordingIn(v *exactView, mk *models.Moc
 			return true
 		}
 	}
+	if name != "" {
+		if v != nil && v.test == "" {
+			if _, inPool := v.pool[name]; inPool {
+				return true
+			}
+		}
+		if last := m.exact.lastPool.Load(); last != nil && last.has(name) {
+			return true
+		}
+	}
 	lt := mk.TestModeInfo.Lifetime
 	return lt == models.LifetimeSession || lt == models.LifetimeConnection
 }
