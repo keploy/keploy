@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -128,11 +129,15 @@ func RangeAppStartByKeys(db MockMemDb, kind models.Kind, keys []string, visit fu
 //     payload may still be lazy/spilled on disk, materialize the response onto
 //     a copy before using or mutating it.
 //  6. Errors & non-start phases: an error means "unknown" -- continue with the
-//     in-memory search and NEVER close the application's connection. In the
-//     gap between tests, inside an open test, and in mock replay
-//     (BeforeFirstTest == false), FindExactAppStartDiskMock always returns
-//     (nil, nil) with no disk read. A closed backing store during a set
-//     transition is treated as not found (nil, nil).
+//     in-memory search and NEVER close the application's connection. In stated-
+//     lifetime sets, under KEPLOY_PROVEN=1, and in mock replay
+//     (BeforeFirstTest == false), FindExactAppStartDiskMock returns (nil, nil)
+//     with no disk read. For pre-lifetime-tag legacy recordings (HTTP, HTTP/2,
+//     MySQL in default mode when the set states no lifetimes for Kind), gaps
+//     between tests and opted-in open-test misses (AllowInOpenTestLegacy) use
+//     the complete keyed RangeRecordedSetByKeys path instead of staging the
+//     whole set into RAM. A closed backing store during a set transition is
+//     treated as not found (nil, nil).
 type AppStartDiskLookup struct {
 	// Kind is the recording kind to search (models.GENERIC, models.HTTP,
 	// models.MySQL, etc.).
@@ -190,9 +195,14 @@ type AppStartDiskLookup struct {
 
 	// RepeatWriteInGap is the caller's gap-phase write-repeat policy flag kept
 	// alongside RepeatWriteAtStart for uniform per-phase caller configuration.
-	// FindExactAppStartDiskMock itself performs no disk lookup in the gap
-	// between tests (it returns nil immediately when !BeforeFirstTest).
 	RepeatWriteInGap bool
+
+	// AllowInOpenTestLegacy opts an open-test miss (OutsideTestView == false)
+	// into key-indexed disk lookup strictly for pre-lifetime-tag HTTP/HTTP2/MySQL
+	// recordings in default mode (!KEPLOY_PROVEN && !StatesLifetimes) when the
+	// open test has no matching own recording. Callers must invoke this only
+	// after primary own-mock matching and extra-call checks have missed.
+	AllowInOpenTestLegacy bool
 
 	// Logger optionally logs warnings on disk read errors or bounded unkeyed
 	// fallbacks, and the debug trace ("answered from disk at the start: NAME")
@@ -213,12 +223,30 @@ type appStartDiskGenKey struct {
 }
 
 type appStartDiskMissKey struct {
-	gen     appStartDiskGenKey
-	poolRev uint64
-	isRead  bool
-	repeat  bool
-	kind    models.Kind
-	reqKey  string
+	gen        appStartDiskGenKey
+	poolRev    uint64
+	isRead     bool
+	repeat     bool
+	legacyGap  bool
+	legacyOpen bool
+	kind       models.Kind
+	reqKey     string
+}
+
+// isLegacyUntaggedGapDiskEligible reports whether db and kind allow on-demand
+// key-indexed disk lookup during a gap between tests for pre-lifetime-tag
+// session recordings (default mode only, HTTP/HTTP2/MySQL only, when the set
+// does not state explicit lifetimes for kind).
+func isLegacyUntaggedGapDiskEligible(db MockMemDb, kind models.Kind) bool {
+	if provenswitch.On() {
+		return false
+	}
+	switch kind {
+	case models.HTTP, models.HTTP2, models.MySQL:
+	default:
+		return false
+	}
+	return !StatesLifetimes(db, kind)
 }
 
 type appStartDiskMissCache struct {
@@ -353,11 +381,13 @@ func isAppStartStoreClosedErr(err error) bool {
 // (RepeatWriteAtStart) repeat the last admissible equal recording in store
 // order; other exhausted writes return (nil, nil).
 //
-// When the store supports RecordedSetKeyRanger and Keys is non-empty, only
-// entries indexed under Keys are visited. When a store cannot perform keyed
-// lookup, the unkeyed RangeRecordedSet fallback is strictly bounded to
-// maxUnkeyedAppStartDiskDecodes decodes and answers not found with one warning
-// per set/kind rather than scanning 100k recordings per call.
+// When the store supports AppStartKeyRanger (at app start) or
+// RecordedSetKeyRanger (in legacy untagged gaps and opted-in open-test misses)
+// and Keys is non-empty, only entries indexed under Keys are visited. When a
+// store cannot perform keyed lookup, the unkeyed RangeRecordedSet fallback is
+// strictly bounded to maxUnkeyedAppStartDiskDecodes decodes and answers not
+// found with one warning per set/kind rather than scanning 100k recordings per
+// call.
 //
 // Every hit is consumed through the store's normal door (AppStartDiskClaimer /
 // MarkMockAsUsed), which records outside usage order and flags the recording as
@@ -372,12 +402,16 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 	if db == nil || opts.Kind == "" || opts.Equal == nil {
 		return nil, nil
 	}
-	if !OutsideTestView(db) {
-		return nil, nil
+	outside := OutsideTestView(db)
+	legacyEligible := isLegacyUntaggedGapDiskEligible(db, opts.Kind)
+	var atStart, legacyGap, legacyOpen bool
+	if outside {
+		atStart = MarkCallRound(db).BeforeFirstTest()
+		legacyGap = !atStart && legacyEligible
+	} else {
+		legacyOpen = opts.AllowInOpenTestLegacy && legacyEligible
 	}
-	// In the gap between tests (after the first test has started) and in mock
-	// replay, BeforeFirstTest is false; perform no disk lookup.
-	if !MarkCallRound(db).BeforeFirstTest() {
+	if !atStart && !legacyGap && !legacyOpen {
 		return nil, nil
 	}
 
@@ -387,7 +421,7 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 		return nil, nil
 	}
 	poolRev, hasPoolRev := OutsidePoolRevision(db, opts.Kind)
-	repeat := opts.IsRead || opts.RepeatWriteAtStart
+	repeat := opts.IsRead || (atStart && opts.RepeatWriteAtStart) || (legacyGap && opts.RepeatWriteInGap)
 	memoReqKey := appStartDiskMemoRequestKey(opts)
 
 	var cache *appStartDiskMissCache
@@ -404,12 +438,14 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 	if memoReqKey != "" && cache != nil && (!hasPoolRev || KeptGeneration(poolRev)) {
 		canMemo = true
 		missKey = appStartDiskMissKey{
-			gen:     setGen,
-			poolRev: poolRev,
-			isRead:  opts.IsRead,
-			repeat:  repeat,
-			kind:    opts.Kind,
-			reqKey:  memoReqKey,
+			gen:        setGen,
+			poolRev:    poolRev,
+			isRead:     opts.IsRead,
+			repeat:     repeat,
+			legacyGap:  legacyGap,
+			legacyOpen: legacyOpen,
+			kind:       opts.Kind,
+			reqKey:     memoReqKey,
 		}
 		if cache.hasMiss(missKey) {
 			return nil, nil
@@ -506,6 +542,14 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 		if mk == nil || mk.Kind != opts.Kind {
 			return true
 		}
+		if legacyGap || legacyOpen {
+			if mk.StatesLifetime() ||
+				mk.TestModeInfo.Lifetime != models.LifetimeSession ||
+				mk.IsProtocolPhase() || models.IsMessageDelivery(mk) ||
+				models.PlaceOf(mk).IsZero() {
+				return true
+			}
+		}
 		mName := mk.Name
 		if mName == "" {
 			mName = name
@@ -567,9 +611,13 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 	whole := false
 	if len(lookupKeys) > 0 {
 		var err error
-		usedIndex, err = RangeAppStartByKeys(db, opts.Kind, lookupKeys, visit)
-		if errors.Is(err, ErrNotAtAppStart) {
-			return nil, nil
+		if atStart {
+			usedIndex, err = RangeAppStartByKeys(db, opts.Kind, lookupKeys, visit)
+			if errors.Is(err, ErrNotAtAppStart) {
+				return nil, nil
+			}
+		} else {
+			usedIndex, err = RangeRecordedSetByKeys(db, opts.Kind, lookupKeys, visit)
 		}
 		if storeClosed || isAppStartStoreClosedErr(err) {
 			return nil, nil

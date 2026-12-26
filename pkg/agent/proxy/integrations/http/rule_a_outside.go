@@ -701,6 +701,13 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		}
 	}
 
+	// At app start or in a pre-lifetime-tag gap, check the shared exact disk
+	// store first so hits are consumed through MarkMockAsUsed (retained by
+	// pruning) before any non-consuming second-look step.
+	if diskHit, diskErr := h.tryFindLegacyOrAppStartDiskMock(ctx, mockDb, input, live, httpExactDiskLookupOpts{strictN: &n}); diskErr == nil && diskHit != nil {
+		return diskHit
+	}
+
 	// Equal in everything including marked fields first, from the whole
 	// recorded set, never from a test that has not begun (except when all
 	// wall-passing visible route candidates share the same plain receipt
@@ -782,8 +789,21 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if len(exactWall) > 0 && len(cands) > 0 {
 			receiptPool := make([]*models.Mock, 0, len(cands)+1)
 			receiptPool = append(receiptPool, exactWall[0])
+			seenReceipt := map[string]struct{}{}
+			if exactWall[0].Name != "" {
+				seenReceipt[exactWall[0].Name] = struct{}{}
+			}
 			for _, cm := range cands {
-				if cm != nil && passesRouteAndAuthWall(cm) {
+				if cm == nil || cm == exactWall[0] {
+					continue
+				}
+				if cm.Name != "" {
+					if _, dup := seenReceipt[cm.Name]; dup {
+						continue
+					}
+					seenReceipt[cm.Name] = struct{}{}
+				}
+				if passesRouteAndAuthWall(cm) {
 					receiptPool = append(receiptPool, cm)
 				}
 			}
@@ -811,7 +831,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			(servedTracker != nil && servedTracker.wasServedInReplay(m.Name))
 		if usedOrUnowned {
 			safeTier = append(safeTier, m)
-		} else {
+		} else if !provenswitch.On() && !(m.StatesLifetime() && m.TestModeInfo.Lifetime == models.LifetimePerTest) {
 			testTier = append(testTier, m)
 		}
 	}

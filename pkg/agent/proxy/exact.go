@@ -7317,6 +7317,38 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 	return true
 }
 
+// legacyUntaggedAdmittedVisible reports whether mk is a pre-lifetime-tag
+// session recording (HTTP, HTTP/2, MySQL in default mode when the set states
+// no lifetimes for mk.Kind) that appStartPreAdmit admitted on demand into
+// st.admitted during a gap between tests or on an open-test miss.
+func (m *MockManager) legacyUntaggedAdmittedVisible(v *exactView, mk *models.Mock, windowed bool) bool {
+	if v == nil || v.atAppStart || mk == nil || mk.Name == "" {
+		return false
+	}
+	if !m.isLegacyUntaggedSessionCandidate(mk) {
+		return false
+	}
+	if v.holds(mk.Name) {
+		return false
+	}
+	if _, replaced := v.sourcesReplaced[mk.Name]; replaced {
+		return false
+	}
+	if v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, windowed) || m.bootConsumed(mk) {
+		return false
+	}
+	st := m.outsideNow()
+	if st == nil {
+		return false
+	}
+	admitted, ok := st.admitted.Load(mk.Name)
+	if !ok {
+		return false
+	}
+	staged, _ := admitted.(*models.Mock)
+	return staged != nil && staged.Kind == mk.Kind
+}
+
 // resolveAppStartDiskMock verifies and admits a single session-tier recording
 // left on unfilteredDisk by exact staging when an app-start call misses the
 // staged OutsideTestPool and finds the recording via RangeRecordedSet. It scans
@@ -7324,7 +7356,10 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 // a warning on any read error, and admits only the single winning hit into
 // st.admitted.
 func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk *models.Mock) *models.Mock {
-	if v == nil || !v.atAppStart || mk == nil || mk.Name == "" || mk.Kind == "" {
+	if v == nil || mk == nil || mk.Name == "" || mk.Kind == "" {
+		return nil
+	}
+	if !v.atAppStart && !m.isLegacyUntaggedSessionCandidate(mk) {
 		return nil
 	}
 	if mk.TestModeInfo.Lifetime == models.LifetimePerTest || m.activeUnfilteredWindow() != nil {
@@ -7842,7 +7877,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 	if target != nil {
 		checkView = target
 	}
-	if !checkView.showsTo(mk, windowed) && !(!windowed && m.bootStagedVisible(v, mk)) {
+	if !checkView.showsTo(mk, windowed) && !(!windowed && m.bootStagedVisible(v, mk)) && !m.legacyUntaggedAdmittedVisible(v, mk, windowed) {
 		// Unconsumed carry-over mocks (models.RegisterCarryOver, e.g. delayed
 		// Pulsar SEND follow-ups) filed when an earlier exact test closed stay
 		// consumable once across later tests and gaps while held in m.carry.

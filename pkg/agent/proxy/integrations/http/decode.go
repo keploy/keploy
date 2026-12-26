@@ -735,6 +735,27 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if exactForCall && !ok && err == nil && integrations.OwnRepeat(db) {
 						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
 					}
+					// App-start and pre-lifetime-tag gap exact disk lookup before
+					// non-consuming second-look or similarity passes. Errors mean
+					// "unknown" and fall through without closing the connection.
+					if !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil)) &&
+						!integrations.LearnEnded(db) && !integrations.MockReplaySession(db) &&
+						h.isHTTPOutsideTestAnyMode(db, mockDb) {
+						if diskHit, diskErr := h.tryFindLegacyOrAppStartDiskMock(reqCtx, db, input, liveDestination(reqCtx, input), httpExactDiskLookupOpts{
+							headerNoise: headerNoise,
+							bodyNoise:   bodyNoise,
+							urlNoise:    urlNoise,
+							request:     request,
+							diag:        diag,
+							lmiss:       lmiss,
+						}); diskErr != nil {
+							if h.Logger != nil {
+								h.Logger.Debug("app-start exact disk lookup fell through on error", zap.Error(diskErr))
+							}
+						} else if diskHit != nil {
+							ok, stub, diag = true, diskHit, nil
+						}
+					}
 					// Rule A (outside every test, after strict refusal under
 					// KEPLOY_PROVEN=1): take a non-consuming second look with
 					// 3.13.23's selection over visible HTTP recordings without
@@ -856,6 +877,22 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				if !ok && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
 					if rt, hit := h.tryReadThrough(reqCtx, input, db, diag, lmiss); hit {
 						stub, ok, diag, lmiss, repeat = rt, true, nil, nil, true
+					}
+				}
+				if !ok && exactForCall && !opts.Learn && !provenswitch.On() && !ambiguousRedacted && extra == 0 && !restaged() &&
+					integrations.UnheldWhy(db) == "" && (diag == nil || (diag.answered == nil && diag.variable == nil)) &&
+					!integrations.LearnEnded(db) && !integrations.MockReplaySession(db) &&
+					!integrations.StatesLifetimes(db, models.HTTP) {
+					if diskHit, diskErr := h.tryFindLegacyOrAppStartDiskMock(reqCtx, db, input, liveDestination(reqCtx, input), httpExactDiskLookupOpts{
+						headerNoise:           headerNoise,
+						bodyNoise:             bodyNoise,
+						urlNoise:              urlNoise,
+						request:               request,
+						diag:                  diag,
+						lmiss:                 lmiss,
+						allowInOpenTestLegacy: true,
+					}); diskErr == nil && diskHit != nil {
+						stub, ok, diag, lmiss = diskHit, true, nil, nil
 					}
 				}
 				if !ok && (exactForCall || httpExactMatchingSuppressed(db)) && !ambiguousRedacted && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {

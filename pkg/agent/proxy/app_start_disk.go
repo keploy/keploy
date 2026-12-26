@@ -7,6 +7,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // appStartDiskMeta is the lightweight metadata remembered on outsideState when
@@ -49,12 +50,68 @@ func (st *outsideState) matchDiskVerified(mk *models.Mock) bool {
 		meta.resTsNano == mk.Spec.ResTimestampMock.UnixNano()
 }
 
+func isLegacyUntaggedSessionKind(kind models.Kind) bool {
+	switch kind {
+	case models.HTTP, models.HTTP2, models.MySQL:
+		return true
+	default:
+		return false
+	}
+}
+
+// isLegacyUntaggedSessionCandidate reports whether mk is a pre-lifetime-tag
+// session recording of a legacy-implicit kind (HTTP, HTTP/2, MySQL) eligible
+// for on-demand key-indexed lookup at app start and in gaps in default mode
+// (!KEPLOY_PROVEN) when the set states no lifetimes for mk.Kind.
+func (m *MockManager) isLegacyUntaggedSessionCandidate(mk *models.Mock) bool {
+	if m == nil || mk == nil || provenswitch.On() {
+		return false
+	}
+	if !isLegacyUntaggedSessionKind(mk.Kind) {
+		return false
+	}
+	if m.StatesLifetimes(mk.Kind) || mk.StatesLifetime() {
+		return false
+	}
+	if mk.TestModeInfo.Lifetime != models.LifetimeSession {
+		return false
+	}
+	if mk.IsProtocolPhase() || models.IsMessageDelivery(mk) || models.PlaceOf(mk).IsZero() {
+		return false
+	}
+	return true
+}
+
+// isOwnedByAnyTestInStore reports whether mk belongs to a recorded test
+// according to the staged ownership tables or recorded test windows.
+func (m *MockManager) isOwnedByAnyTestInStore(mk *models.Mock) bool {
+	if m == nil || mk == nil {
+		return false
+	}
+	if mk.Name != "" {
+		if cfg := m.coldCache.cfg.Load(); cfg != nil && cfg.ownersPresent {
+			if owner, _, ok := cfg.ownerOf(mk.Name); ok && owner != "" {
+				return true
+			}
+		}
+		if pt := m.exact.poolTests.Load(); pt != nil && len(pt.of[mk.Name]) > 0 {
+			return true
+		}
+	}
+	if tw := m.testWindows.Load(); tw != nil && tw.Len() > 0 {
+		if at := models.PlaceOf(mk); !at.IsZero() && tw.Contains(at) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *MockManager) noteAppStartDiskVerified(mk *models.Mock) {
 	if m == nil || mk == nil || mk.Name == "" || mk.TestModeInfo.Lifetime == models.LifetimePerTest {
 		return
 	}
 	v := m.exactView()
-	if v == nil || !v.atAppStart {
+	if v == nil || (!v.atAppStart && !m.isLegacyUntaggedSessionCandidate(mk)) {
 		return
 	}
 	if st := m.outsideNow(); st != nil {
@@ -411,7 +468,7 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 			}
 		}
 		wrappedLoad := load
-		if atAppStart {
+		if atAppStart || (!provenswitch.On() && isLegacyUntaggedSessionKind(kind) && !m.StatesLifetimes(kind)) {
 			wrappedLoad = func() (*models.Mock, error) {
 				mk, lerr := load()
 				if lerr == nil && mk != nil {
@@ -652,23 +709,35 @@ func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit
 	return true, nil
 }
 
-// appStartPreAdmit verifies and admits a disk-backed app-start candidate into
-// st.admitted OUTSIDE round.mu so MarkMockAsUsed never performs disk I/O or a
-// linear name scan while holding the round lock.
+// appStartPreAdmit verifies and admits a disk-backed app-start (or legacy
+// untagged gap) candidate into st.admitted OUTSIDE round.mu so MarkMockAsUsed
+// never performs disk I/O or a linear name scan while holding the round lock.
 func (m *MockManager) appStartPreAdmit(v *exactView, st *outsideState, mk *models.Mock) bool {
-	if v == nil || !v.atAppStart || st == nil || mk == nil || mk.Name == "" || mk.Kind == "" {
+	if v == nil || st == nil || mk == nil || mk.Name == "" || mk.Kind == "" {
 		return false
 	}
-	if m.lookupLiveOutsideMock(mk) != nil || st.lookupStaged(mk.Name) != nil {
-		return true
-	}
-	if mk.TestModeInfo.Lifetime == models.LifetimePerTest {
+	legacyCand := m.isLegacyUntaggedSessionCandidate(mk)
+	if !v.atAppStart && !legacyCand {
 		return false
 	}
-	if v.holds(mk.Name) || v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, false) || m.bootConsumed(mk) {
+	if mk.TestModeInfo.Lifetime == models.LifetimePerTest && m.isOwnedByAnyTestInStore(mk) && !legacyCand {
+		return false
+	}
+	if v.holds(mk.Name) || v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, v.test != "") || m.bootConsumed(mk) {
 		return false
 	}
 	if _, replaced := v.sourcesReplaced[mk.Name]; replaced {
+		return false
+	}
+	if live := m.lookupLiveOutsideMock(mk); live != nil {
+		st.admitted.LoadOrStore(live.Name, live)
+		return true
+	}
+	if staged := st.lookupStaged(mk.Name); staged != nil {
+		st.admitted.LoadOrStore(staged.Name, staged)
+		return true
+	}
+	if mk.TestModeInfo.Lifetime == models.LifetimePerTest {
 		return false
 	}
 	if w := m.activeUnfilteredWindow(); w != nil && w.store != nil {
@@ -710,13 +779,16 @@ func (m *MockManager) claimAppStartDiskMock(mk *models.Mock, unusedOnly bool, po
 	m.prepareOutside()
 	v := m.exactView()
 	st := m.outsideNow()
-	if v == nil || !v.atAppStart || st == nil {
+	if v == nil || st == nil || (!v.atAppStart && !m.isLegacyUntaggedSessionCandidate(mk)) {
 		return false, false, true
 	}
 	if !m.appStartPreAdmit(v, st, mk) {
 		return false, false, true
 	}
 	if unusedOnly {
+		if m.exact.claims.isClaimed(m.stagingEpoch.Load(), mk.Name) {
+			return false, false, false
+		}
 		st.spendMu.Lock()
 		_, inKept := st.keptBetween.Load(mk.Name)
 		_, inBet := st.between.Load(mk.Name)
