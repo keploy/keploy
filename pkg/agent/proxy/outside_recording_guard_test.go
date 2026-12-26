@@ -118,11 +118,11 @@ func TestAllowOutsideRecordingChangedValue_RealMockManagerAndWrappers(t *testing
 				if !integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictUnclear, true, false) {
 					t.Fatalf("%s: in-test read markedNoise refused on outside recording %s", dbCase.label, outsideCand.Name)
 				}
-				if !integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictUnclear, false, true) {
-					t.Fatalf("%s: in-test status-only write default policy refused on outside recording %s", dbCase.label, outsideCand.Name)
+				if integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictUnclear, false, true) {
+					t.Fatalf("%s: in-test PG write default policy allowed on outside recording %s", dbCase.label, outsideCand.Name)
 				}
-				if integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictUnclear, false, true, integrations.OutsideRecordingWriteRefuse) {
-					t.Fatalf("%s: in-test write with refuse policy allowed on outside recording %s", dbCase.label, outsideCand.Name)
+				if !integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictUnclear, false, true, integrations.OutsideRecordingWriteAllow) {
+					t.Fatalf("%s: in-test write with explicit allow override refused on outside recording %s", dbCase.label, outsideCand.Name)
 				}
 			}
 			for _, testOwned := range []*models.Mock{mT1Own, mT2Own} {
@@ -202,5 +202,116 @@ func TestAllowOutsideRecordingChangedValue_WindowScheduleFallbackAndWorkerScope(
 	}
 	if !integrations.AllowOutsideRecordingChangedValue(outsideWorkerScope, mBefore, dynamicval.VerdictUnclear, false, false) {
 		t.Fatalf("worker outside scope blocked outside pool recording")
+	}
+}
+
+func TestAllowSingleRecordedOutsideValue_RealMockManagerAndWrappers(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	mk := func(name string, at time.Time, lt models.Lifetime) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:   lt,
+				IsFiltered: lt == models.LifetimePerTest,
+			},
+		}
+	}
+
+	mBootKept := mk("mock-boot-kept", base.Add(time.Second), models.LifetimeSession)
+	mBootDel := mk("mock-boot-del", base.Add(2*time.Second), models.LifetimePerTest)
+	mT1Own := mk("mock-t1-own", base.Add(10*time.Second), models.LifetimePerTest)
+	mGapUnused := mk("mock-gap-unused", base.Add(15*time.Second), models.LifetimeSession)
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow(
+		[]*models.Mock{mBootDel, mT1Own},
+		[]*models.Mock{mBootKept, mGapUnused},
+		models.BaseTime,
+		base.Add(time.Hour),
+	)
+
+	// 1. Before first test: unused recordings are allowed on MockManager,
+	// heldScope, and scopedMockDb.
+	mm.ServeExactPool(models.PoolKeyNone, []string{mBootKept.Name, mBootDel.Name, mGapUnused.Name})
+	bootCall := mm.MarkCallRound()
+	bootHeld, _ := mm.HoldToRound(bootCall)
+	bootScoped := &scopedMockDb{MockMemDb: bootHeld}
+
+	for _, tc := range []struct {
+		label string
+		db    integrations.MockMemDb
+	}{
+		{"MockManager", mm},
+		{"heldScope", bootHeld},
+		{"scopedMockDb", bootScoped},
+	} {
+		if !integrations.AllowSingleRecordedOutsideValue(tc.db, mBootKept) {
+			t.Fatalf("%s: before first test refused unused mBootKept", tc.label)
+		}
+		if !integrations.AllowSingleRecordedOutsideValue(tc.db, mBootDel) {
+			t.Fatalf("%s: before first test refused unused mBootDel", tc.label)
+		}
+	}
+
+	// 2. Before first test, once used via keeping door (MarkMockAsUsed) or
+	// delete door (DeleteFilteredMock), the single-recorded-value exception
+	// MUST return false.
+	if !bootHeld.MarkMockAsUsed(*mBootKept) {
+		t.Fatal("setup: MarkMockAsUsed(mBootKept) returned false")
+	}
+	if !bootHeld.DeleteFilteredMock(*mBootDel) {
+		t.Fatal("setup: DeleteFilteredMock(mBootDel) returned false")
+	}
+	for _, tc := range []struct {
+		label string
+		db    integrations.MockMemDb
+	}{
+		{"MockManager", mm},
+		{"heldScope", bootHeld},
+		{"scopedMockDb", bootScoped},
+	} {
+		if integrations.AllowSingleRecordedOutsideValue(tc.db, mBootKept) {
+			t.Fatalf("%s: allowed already-used (keeping door) mBootKept before first test", tc.label)
+		}
+		if integrations.AllowSingleRecordedOutsideValue(tc.db, mBootDel) {
+			t.Fatalf("%s: allowed already-spent (delete door) mBootDel before first test", tc.label)
+		}
+		if !integrations.AllowSingleRecordedOutsideValue(tc.db, mGapUnused) {
+			t.Fatalf("%s: refused still-unused mGapUnused before first test", tc.label)
+		}
+	}
+
+	// 3. Inside test-1: MUST return false even on an unused recording.
+	mm.ServeExactTest("test-1", []*models.Mock{mT1Own})
+	t1Call := mm.MarkCallRound()
+	t1Held, _ := mm.HoldToRound(t1Call)
+	if integrations.AllowSingleRecordedOutsideValue(t1Held, mGapUnused) {
+		t.Fatal("inside test-1 allowed single-recorded-value exception")
+	}
+
+	// 4. Ordinary gap after test-1: MUST return false even on an UNUSED
+	// recording (no longer before the first test).
+	mm.ServeExactPool(models.PoolKeyNone, []string{mBootKept.Name, mGapUnused.Name})
+	gapCall := mm.MarkCallRound()
+	gapHeld, _ := mm.HoldToRound(gapCall)
+	gapScoped := &scopedMockDb{MockMemDb: gapHeld}
+	for _, tc := range []struct {
+		label string
+		db    integrations.MockMemDb
+	}{
+		{"MockManager", mm},
+		{"heldScope", gapHeld},
+		{"scopedMockDb", gapScoped},
+	} {
+		if integrations.AllowSingleRecordedOutsideValue(tc.db, mGapUnused) {
+			t.Fatalf("%s: ordinary gap after test-1 allowed single-recorded-value exception on unused mGapUnused", tc.label)
+		}
 	}
 }

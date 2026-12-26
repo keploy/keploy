@@ -100,7 +100,23 @@ func (m *MockManager) isOutsideEveryTestRecordingIn(v *exactView, mk *models.Moc
 	return lt == models.LifetimeSession || lt == models.LifetimeConnection
 }
 
-var _ integrations.OutsideEveryTestRecordingChecker = (*MockManager)(nil)
+// BeforeFirstTest implements integrations.BeforeFirstTestChecker on
+// MockManager: true only while strictly before the first test (or test scope)
+// has begun in the current test set.
+func (m *MockManager) BeforeFirstTest() bool {
+	if m == nil {
+		return false
+	}
+	if v := m.activeReadView(); v != nil {
+		return v.test == "" && v.atAppStart && !m.exact.fired.Load()
+	}
+	return !m.IsTestWindowActive() && !m.HasAnyTestOrScopeFired()
+}
+
+var (
+	_ integrations.OutsideEveryTestRecordingChecker = (*MockManager)(nil)
+	_ integrations.BeforeFirstTestChecker           = (*MockManager)(nil)
+)
 
 // IsOutsideEveryTestRecording implements
 // integrations.OutsideEveryTestRecordingChecker on heldScope pinned to the
@@ -112,7 +128,29 @@ func (h *heldScope) IsOutsideEveryTestRecording(mk *models.Mock) bool {
 	return h.MockManager.isOutsideEveryTestRecordingIn(h.readView(), mk)
 }
 
-var _ integrations.OutsideEveryTestRecordingChecker = (*heldScope)(nil)
+// BeforeFirstTest implements integrations.BeforeFirstTestChecker on heldScope
+// pinned to the call's held readView, failing closed once restaged or when the
+// learn tracker has already opened the next test ahead of the store.
+func (h *heldScope) BeforeFirstTest() bool {
+	if h == nil || h.MockManager == nil {
+		return false
+	}
+	if h.g.at.Epoch != 0 && h.moved() {
+		return false
+	}
+	if h.trackerAhead {
+		return false
+	}
+	if v := h.readView(); v != nil {
+		return v.test == "" && v.atAppStart
+	}
+	return h.MockManager.BeforeFirstTest()
+}
+
+var (
+	_ integrations.OutsideEveryTestRecordingChecker = (*heldScope)(nil)
+	_ integrations.BeforeFirstTestChecker           = (*heldScope)(nil)
+)
 
 // InOpenTest implements integrations.OpenTestChecker on scopedMockDb so
 // per-PID worker scopes in scoped mock replay accurately report when a test
@@ -173,7 +211,27 @@ func (s *scopedMockDb) IsOutsideEveryTestRecording(mk *models.Mock) bool {
 	return integrations.IsOutsideEveryTestRecording(s.MockMemDb, mk)
 }
 
+// BeforeFirstTest implements integrations.BeforeFirstTestChecker on
+// scopedMockDb: false when this worker has an open test scope or when any test
+// or scope has already fired on the underlying store.
+func (s *scopedMockDb) BeforeFirstTest() bool {
+	if s == nil {
+		return false
+	}
+	if s.InOpenTest() {
+		return false
+	}
+	if b, ok := s.MockMemDb.(integrations.BeforeFirstTestChecker); ok {
+		return b.BeforeFirstTest()
+	}
+	if tw, ok := s.MockMemDb.(interface{ HasFirstTestFired() bool }); ok {
+		return !tw.HasFirstTestFired()
+	}
+	return false
+}
+
 var (
 	_ integrations.OpenTestChecker                  = (*scopedMockDb)(nil)
 	_ integrations.OutsideEveryTestRecordingChecker = (*scopedMockDb)(nil)
+	_ integrations.BeforeFirstTestChecker           = (*scopedMockDb)(nil)
 )
