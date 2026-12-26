@@ -330,15 +330,3 @@ func matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recAt, now time.Time, fiel
 	}
 	return true
 }
-
-func matchNaiveClockZoneStateless(rWall, lWall, recAt, now time.Time, tol time.Duration) bool {
-	z1, ok1 := nearestQuarterHourOffset(rWall.Sub(wallUTCClockWithNano(recAt.UTC())), clockZoneSnapTol)
-	z2, ok2 := nearestQuarterHourOffset(lWall.Sub(wallUTCClockWithNano(now.UTC())), clockZoneSnapTol)
-	if !ok1 || !ok2 {
-		return false
-	}
-	if !naiveClockZoneCandidateAllowedUnpinned(z1, z2, rWall, lWall, recAt, now, tol) {
-		return false
-	}
-	return matchOutsideNaiveClockZonePinned(rWall, lWall, recAt, now, z1, z2, tol)
-}

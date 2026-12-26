@@ -413,7 +413,7 @@ func matchCrossZoneFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, rec
 	if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
 		rWall := time.Date(rTime.Year(), rTime.Month(), rTime.Day(), rTime.Hour(), rTime.Minute(), rTime.Second(), rTime.Nanosecond(), time.UTC)
 		lWall := time.Date(lTime.Year(), lTime.Month(), lTime.Day(), lTime.Hour(), lTime.Minute(), lTime.Second(), lTime.Nanosecond(), time.UTC)
-		return matchNaiveClockZoneStateless(rWall, lWall, recordedAt, now, DefaultOffsetTolerance)
+		return matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now, DefaultOffsetTolerance)
 	}
 	return false
 }

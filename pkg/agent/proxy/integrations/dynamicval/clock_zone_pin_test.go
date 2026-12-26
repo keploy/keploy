@@ -28,11 +28,16 @@ func TestClockZone_DockerToCIAndCIToDocker(t *testing.T) {
 		if !pinned || z1 != 22 || z2 != 0 {
 			t.Fatalf("pin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
 		}
-		if !SameClockDistanceAcrossZones(rec, recAt, live, now) {
-			t.Fatal("expected SameClockDistanceAcrossZones to allow Docker(+05:30) -> CI(UTC)")
+		ist := time.FixedZone("IST", 5*3600+30*60)
+		if !SameClockDistanceAcrossZones(rec, recAt.In(ist), live, now) {
+			t.Fatal("expected SameClockDistanceAcrossZones to allow IST -> UTC when zone is present")
 		}
 		if OutsideToInsideClockMismatchWithOptions(rec, recAt, live, now, opts) {
 			t.Fatal("expected OutsideToInsideClockMismatch to allow Docker(+05:30) -> CI(UTC)")
+		}
+		// Embedded ts: token with 1h mismatch stays refused even with an unpinned ClockZonePin.
+		if !OutsideToInsideClockMismatchWithOptions("ts:2026-12-26 00:05:07", time.Date(2026, 12, 26, 0, 5, 7, 0, time.UTC), "ts:2026-12-25 23:05:12", time.Date(2026, 12, 26, 0, 5, 12, 0, time.UTC), Options{ClockZonePin: NewClockZonePin()}) {
+			t.Fatal("expected embedded ts: 1h mismatch to stay refused with unpinned ClockZonePin")
 		}
 		// Control expiry (+1h -> +1h) under pinned (+22, 0) passes; expmore (+1h -> +2h) fails.
 		expOpts := Options{RecordedAt: recAt, Now: now, FieldName: "expires_at", ClockZonePin: pin}
@@ -63,8 +68,9 @@ func TestClockZone_DockerToCIAndCIToDocker(t *testing.T) {
 		if !pinned || z1 != 0 || z2 != 22 {
 			t.Fatalf("pin.Pair() = (%d, %d, %v), want (0, 22, true)", z1, z2, pinned)
 		}
-		if !SameClockDistanceAcrossZones(rec, recAt, live, now) {
-			t.Fatal("expected SameClockDistanceAcrossZones to allow CI(UTC) -> Docker(+05:30)")
+		ist := time.FixedZone("IST", 5*3600+30*60)
+		if !SameClockDistanceAcrossZones(rec, recAt, live, now.In(ist)) {
+			t.Fatal("expected SameClockDistanceAcrossZones to allow UTC -> IST when zone is present")
 		}
 		if OutsideToInsideClockMismatchWithOptions(rec, recAt, live, now, opts) {
 			t.Fatal("expected OutsideToInsideClockMismatch to allow CI(UTC) -> Docker(+05:30)")

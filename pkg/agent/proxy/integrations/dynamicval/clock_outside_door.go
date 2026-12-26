@@ -387,7 +387,7 @@ func matchOutsideClockLeaf(rec string, recordedAt time.Time, live string, now ti
 		return false, false
 	}
 	if len(rec) <= maxCrossZoneEmbeddedSpan && len(live) <= maxCrossZoneEmbeddedSpan {
-		if m, p := checkOutsideClockTokenPair(rec, live, recordedAt, now, allowBareHour, startKind, skipDuration, fieldKey, opts); p {
+		if m, p := checkOutsideClockTokenPair(rec, live, recordedAt, now, allowBareHour, startKind, skipDuration, fieldKey, opts, true); p {
 			return m, true
 		}
 	}
@@ -459,7 +459,7 @@ func matchEmbeddedOutsideClock(recorded string, recordedAt time.Time, live strin
 				skipDuration = hasDurationPrefix(recorded[:start])
 				fieldKey, _ = extractPrefixFieldKey(recorded[:start])
 			}
-			if m, ok := checkOutsideClockTokenPair(rSpan, lSpan, recordedAt, now, allowBareHour, startKind, skipDuration, fieldKey, opts); ok {
+			if m, ok := checkOutsideClockTokenPair(rSpan, lSpan, recordedAt, now, allowBareHour, startKind, skipDuration, fieldKey, opts, false); ok {
 				return m, true
 			}
 		}
@@ -478,7 +478,7 @@ func isInvalidExtraDateFormHourAt(s string, start int) bool {
 	return isInvalidExtraDateFormHour(s[start:end])
 }
 
-func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, allowBareHour bool, startKind processStartKind, skipDuration bool, fieldKey string, opts Options) (mismatch, parsed bool) {
+func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, allowBareHour bool, startKind processStartKind, skipDuration bool, fieldKey string, opts Options, allowUnpinnedZonePin bool) (mismatch, parsed bool) {
 	if fieldKey != "" && isOutsideClockFieldNoised(opts, fieldKey, leafFieldName(fieldKey)) {
 		return false, true
 	}
@@ -507,7 +507,7 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 		if !isFullDateTimeClockNear(rTime, lTime, rFmt, lFmt, recordedAt, now) {
 			return false, true
 		}
-		return !matchOutsideFullDateTime(rTime, lTime, rFmt, lFmt, recordedAt, now, fieldKey, opts), true
+		return !matchOutsideFullDateTime(rTime, lTime, rFmt, lFmt, recordedAt, now, fieldKey, opts, allowUnpinnedZonePin), true
 	}
 
 	// 3. Time-of-day HH:MM:SS or HH:MM.
@@ -930,7 +930,7 @@ func hasMatchingWallClockOffset(rWall, lWall, recordedAt, now time.Time, minuteO
 		return true
 	}
 	if !minuteOnly {
-		return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, outsideClockTimeTolerance)
+		return matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now, outsideClockTimeTolerance)
 	}
 	return false
 }
@@ -1072,7 +1072,7 @@ func isPastProcessStartFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat,
 	})
 }
 
-func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recordedAt, now time.Time, fieldKey string, opts Options) bool {
+func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recordedAt, now time.Time, fieldKey string, opts Options, allowUnpinnedZonePin bool) bool {
 	if (isMidnightTime(rTime) && isMidnightTime(lTime)) ||
 		(isEndOfDayTime(rTime) && isEndOfDayTime(lTime)) ||
 		sameTimeOfDay(rTime, lTime) {
@@ -1146,7 +1146,10 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 		return true
 	}
 	if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
-		return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, outsideClockTimeTolerance)
+		if allowUnpinnedZonePin && opts.ClockZonePin != nil {
+			return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, outsideClockTimeTolerance)
+		}
+		return matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now, outsideClockTimeTolerance)
 	}
 	return false
 }
