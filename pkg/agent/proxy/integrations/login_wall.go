@@ -508,24 +508,74 @@ func hasJSONStringOrFormField(low, key string) bool {
 	return false
 }
 
-func isVolatileOrSecretLoginKey(lowKey string) bool {
+func unwrapLoginFieldLeaf(lowKey string) string {
 	if br := strings.LastIndexByte(lowKey, '['); br >= 0 && strings.HasSuffix(lowKey, "]") {
 		if inner := lowKey[br+1 : len(lowKey)-1]; inner != "" {
 			lowKey = inner
 		}
 	}
-	switch lowKey {
+	if dot := strings.LastIndexByte(lowKey, '.'); dot >= 0 && dot+1 < len(lowKey) {
+		lowKey = lowKey[dot+1:]
+	}
+	return lowKey
+}
+
+func isVolatileOrSecretLoginKey(lowKey string, isJSONRPC bool) bool {
+	leaf := unwrapLoginFieldLeaf(lowKey)
+	if leaf == "id" {
+		return isJSONRPC
+	}
+	switch leaf {
 	case "password", "passwd", "pwd", "pass", "passcode", "_password", "j_password",
 		"secret", "client_secret", "otp", "pin", "samlresponse",
-		"id", "_token", "csrfmiddlewaretoken", "csrf_token", "csrftoken",
-		"authenticity_token", "nonce", "state", "timestamp", "ts", "iat", "exp", "jti", "jsonrpc":
+		"_token", "authenticity_token", "nonce", "state", "timestamp", "ts",
+		"iat", "exp", "jti", "jsonrpc", "form_build_id", "form_token",
+		"execution", "lt", "crumb", "sign", "signature", "captcha":
+		return true
+	}
+	if strings.Contains(leaf, "csrf") ||
+		strings.Contains(leaf, "xsrf") ||
+		strings.Contains(leaf, "verificationtoken") ||
+		strings.Contains(leaf, "captcha") ||
+		strings.Contains(leaf, "deviceid") ||
+		strings.Contains(leaf, "device_id") ||
+		strings.Contains(leaf, "requestid") ||
+		strings.Contains(leaf, "request_id") ||
+		strings.Contains(leaf, "logintime") ||
+		strings.Contains(leaf, "login_time") {
 		return true
 	}
 	return false
 }
 
-func collectJSONLoginIdentityScalars(prefix string, v any, out map[string]string, masked *bool, depth int) {
-	if depth > 6 || *masked {
+func isRecognizedLoginUserField(lowKey string, isJSONRPC bool) bool {
+	leaf := unwrapLoginFieldLeaf(lowKey)
+	if leaf == "id" {
+		return !isJSONRPC
+	}
+	switch leaf {
+	case "username", "user", "usr", "userid", "user_id",
+		"email", "mail", "login", "login_id", "loginid",
+		"account", "account_id", "accountid", "principal",
+		"subject", "sub", "uid", "handle", "member",
+		"member_id", "memberid", "name", "j_username", "_username",
+		"phone", "mobile":
+		return true
+	}
+	return false
+}
+
+func isTenantLoginBodyField(lowKey string) bool {
+	leaf := unwrapLoginFieldLeaf(lowKey)
+	return strings.Contains(leaf, "tenant") ||
+		strings.Contains(leaf, "org") ||
+		strings.Contains(leaf, "workspace") ||
+		strings.Contains(leaf, "project") ||
+		leaf == "domain" || leaf == "realm" || leaf == "company" || leaf == "db" || leaf == "database"
+}
+
+func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out map[string]string, hasUser, maskedIdentity *bool, depth int) {
+	if depth > 6 || *maskedIdentity {
 		return
 	}
 	obj, ok := v.(map[string]any)
@@ -534,7 +584,7 @@ func collectJSONLoginIdentityScalars(prefix string, v any, out map[string]string
 	}
 	for k, child := range obj {
 		low := strings.ToLower(strings.TrimSpace(k))
-		if low == "" || isVolatileOrSecretLoginKey(low) {
+		if low == "" || isVolatileOrSecretLoginKey(low, isJSONRPC) {
 			continue
 		}
 		path := low
@@ -548,12 +598,30 @@ func collectJSONLoginIdentityScalars(prefix string, v any, out map[string]string
 				continue
 			}
 			if models.LooksMaskedLoginValue(s) {
-				*masked = true
-				return
+				if isRecognizedLoginUserField(low, isJSONRPC) || isTenantLoginBodyField(low) {
+					*maskedIdentity = true
+					return
+				}
+				continue
 			}
 			out[path] = s
+			if isRecognizedLoginUserField(low, isJSONRPC) {
+				*hasUser = true
+			}
+		case json.Number:
+			s := strings.TrimSpace(tv.String())
+			if s == "" {
+				continue
+			}
+			out[path] = s
+			if isRecognizedLoginUserField(low, isJSONRPC) {
+				*hasUser = true
+			}
 		case float64:
 			out[path] = fmt.Sprintf("%g", tv)
+			if isRecognizedLoginUserField(low, isJSONRPC) {
+				*hasUser = true
+			}
 		case bool:
 			if tv {
 				out[path] = "true"
@@ -561,7 +629,7 @@ func collectJSONLoginIdentityScalars(prefix string, v any, out map[string]string
 				out[path] = "false"
 			}
 		case map[string]any:
-			collectJSONLoginIdentityScalars(path, tv, out, masked, depth+1)
+			collectJSONLoginIdentityScalars(path, tv, isJSONRPC, out, hasUser, maskedIdentity, depth+1)
 		}
 	}
 }
@@ -569,7 +637,16 @@ func collectJSONLoginIdentityScalars(prefix string, v any, out map[string]string
 func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 	normHost := models.NormalizeLoginWallHost(host)
 	fields := make(map[string]string, 4)
-	masked := false
+	hasUser := false
+	maskedIdentity := false
+	for k, v := range hdrs {
+		if strings.EqualFold(strings.TrimSpace(k), "authorization") {
+			if u := models.ReadableLoginUser("authorization", v); u != "" {
+				fields["\x01auth"] = u
+				hasUser = true
+			}
+		}
+	}
 	trimmed := strings.TrimSpace(body)
 	if len(trimmed) > 0 {
 		const maxScan = 64 * 1024
@@ -578,13 +655,16 @@ func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 		}
 		if trimmed[0] == '{' {
 			var obj map[string]any
-			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
-				collectJSONLoginIdentityScalars("", obj, fields, &masked, 0)
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			dec.UseNumber()
+			if err := dec.Decode(&obj); err == nil && obj != nil {
+				_, isJSONRPC := obj["jsonrpc"]
+				collectJSONLoginIdentityScalars("", obj, isJSONRPC, fields, &hasUser, &maskedIdentity, 0)
 			}
 		} else if vals, err := url.ParseQuery(trimmed); err == nil {
 			for k, vs := range vals {
 				low := strings.ToLower(strings.TrimSpace(k))
-				if low == "" || len(vs) == 0 || isVolatileOrSecretLoginKey(low) {
+				if low == "" || len(vs) == 0 || isVolatileOrSecretLoginKey(low, false) {
 					continue
 				}
 				v := strings.TrimSpace(vs[0])
@@ -592,36 +672,32 @@ func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 					continue
 				}
 				if models.LooksMaskedLoginValue(v) {
-					masked = true
-					break
+					if isRecognizedLoginUserField(low, false) || isTenantLoginBodyField(low) {
+						maskedIdentity = true
+						break
+					}
+					continue
 				}
 				fields[low] = v
+				if isRecognizedLoginUserField(low, false) {
+					hasUser = true
+				}
 			}
 		}
 	}
-	if masked {
+	if maskedIdentity || !hasUser || len(fields) == 0 {
 		return ""
 	}
-	if len(fields) > 0 {
-		keys := make([]string, 0, len(fields))
-		for k := range fields {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			parts = append(parts, k+"="+fields[k])
-		}
-		return normHost + "\x00" + strings.Join(parts, "\x00")
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
 	}
-	for k, v := range hdrs {
-		if strings.EqualFold(strings.TrimSpace(k), "authorization") {
-			if u := models.ReadableLoginUser("authorization", v); u != "" {
-				return normHost + "\x00auth:" + u
-			}
-		}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+fields[k])
 	}
-	return ""
+	return normHost + "\x00" + strings.Join(parts, "\x00")
 }
 
 func classifyAuthCookieSwitchMock(m *models.Mock, kind models.Kind, host string, hdrs map[string]string) (isSwitch bool, isLogout bool, loginKey string) {
