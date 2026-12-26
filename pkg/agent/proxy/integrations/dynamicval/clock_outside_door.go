@@ -263,7 +263,68 @@ func unescapeOutsideClockPercent(s string) string {
 	if strings.IndexByte(s, '+') < 0 {
 		return s
 	}
-	return normalizeQueryPlusDateTime(s)
+	return normalizeQueryPlusNamedDate(normalizeQueryPlusDateTime(s))
+}
+
+// normalizeQueryPlusNamedDate replaces form-encoded '+' inside English
+// month-day-year query values (e.g. "Dec+26,+2026" or "December+26,+2026"
+// produced by url.Values.Encode after '%2C' unescaping) with spaces without
+// altering timezone offsets or arithmetic expressions.
+func normalizeQueryPlusNamedDate(s string) string {
+	if strings.IndexByte(s, '+') < 0 || strings.IndexByte(s, ',') < 0 {
+		return s
+	}
+	n := len(s)
+	var b strings.Builder
+	last := 0
+	for i := 0; i+11 <= n; i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+			continue
+		}
+		if i > 0 && isASCIIAlnumByte(s[i-1]) {
+			continue
+		}
+		mEnd := i
+		for mEnd < n && mEnd-i < 9 && ((s[mEnd] >= 'a' && s[mEnd] <= 'z') || (s[mEnd] >= 'A' && s[mEnd] <= 'Z')) {
+			mEnd++
+		}
+		if mEnd-i < 3 || mEnd >= n || s[mEnd] != '+' {
+			continue
+		}
+		mo, _, _, ok := parseEnglishMonthName(s[i:mEnd])
+		if !ok {
+			continue
+		}
+		d, afterDay, ok := parseOneOrTwoDigitsInRange(s, mEnd+1, 1, 31)
+		if !ok || afterDay+6 > n || s[afterDay] != ',' || s[afterDay+1] != '+' {
+			continue
+		}
+		yStart := afterDay + 2
+		yEnd := yStart + 4
+		if !isAllDigits(s[yStart:yEnd]) || (yEnd < n && isASCIIAlnumByte(s[yEnd])) {
+			continue
+		}
+		y := int(s[yStart]-'0')*1000 + int(s[yStart+1]-'0')*100 + int(s[yStart+2]-'0')*10 + int(s[yStart+3]-'0')
+		if !isValidCalendarYMD(y, mo, d) {
+			continue
+		}
+		if b.Len() == 0 {
+			b.Grow(n)
+		}
+		b.WriteString(s[last:mEnd])
+		b.WriteByte(' ')
+		b.WriteString(s[mEnd+1 : afterDay+1])
+		b.WriteByte(' ')
+		b.WriteString(s[yStart:yEnd])
+		last = yEnd
+		i = yEnd - 1
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // normalizeQueryPlusDateTime replaces form-encoded '+' between YYYY-MM-DD and
@@ -343,6 +404,9 @@ func matchEmbeddedOutsideClock(recorded string, recordedAt time.Time, live strin
 		if start > 0 && isASCIIAlnumByte(recorded[start-1]) {
 			continue
 		}
+		if isInvalidExtraDateFormHourAt(recorded, start) || isInvalidExtraDateFormHourAt(live, start) {
+			continue
+		}
 		minSuf := maxStrLen - (start + maxCrossZoneEmbeddedSpan)
 		if minSuf < 0 {
 			minSuf = 0
@@ -377,6 +441,17 @@ func matchEmbeddedOutsideClock(recorded string, recordedAt time.Time, live strin
 		}
 	}
 	return false, false
+}
+
+func isInvalidExtraDateFormHourAt(s string, start int) bool {
+	if start >= len(s) || s[start] != 'y' {
+		return false
+	}
+	end := start + maxExtraDateFormLen
+	if end > len(s) {
+		end = len(s)
+	}
+	return isInvalidExtraDateFormHour(s[start:end])
 }
 
 func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, allowBareHour bool, startKind processStartKind, skipDuration bool, opts Options) (mismatch, parsed bool) {
@@ -464,12 +539,19 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 		return m, true
 	}
 
-	// 7. Year-month (YYYY-MM, YYYY.MM, YYYY/MM) within +/-13 months.
+	// 7. Year-month (YYYY-MM, YYYY.MM, YYYY/MM, or partitioned
+	//    year=YYYY/month=M(M), y=YYYY&m=M(M)) within +/-13 months.
 	if ry, rm, rSep, ok1 := parseYearMonth(rec); ok1 {
 		if ly, lm, lSep, ok2 := parseYearMonth(live); ok2 && rSep == lSep {
 			if !isYearMonthClockNear(ry, rm, ly, lm, recordedAt, now) {
 				return false, true
 			}
+			return !matchOutsideYearMonth(ry, rm, ly, lm, recordedAt, now), true
+		}
+		return false, false
+	}
+	if ry, rm, rSig, ok1 := parsePartitionedYearMonth(rec); ok1 {
+		if ly, lm, lSig, ok2 := parsePartitionedYearMonth(live); ok2 && rSig == lSig {
 			return !matchOutsideYearMonth(ry, rm, ly, lm, recordedAt, now), true
 		}
 		return false, false
@@ -502,7 +584,180 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 		}
 	}
 
+	// 10. Static non-day fragments and picture dimensions (e.g. y=1080 vs y=720,
+	//     day=25 vs day=26, month=11 vs month=12, x=1920&y=1080 vs x=1280&y=720)
+	//     recorded outside a test must never answer a differing live value.
+	if isStaticNonDayFragmentPair(rec, live) {
+		return true, true
+	}
+
 	return false, false
+}
+
+func parsePartitionedYearMonth(s string) (y, mo int, sig uint32, ok bool) {
+	y, mo, sig, end, ok := parsePartitionedYearMonthPrefix(s, 0)
+	if !ok || end != len(s) {
+		return 0, 0, 0, false
+	}
+	return y, mo, sig, true
+}
+
+func parsePartitionedYearMonthPrefix(s string, start int) (y, mo int, sig uint32, end int, ok bool) {
+	n := len(s)
+	if start >= n || s[start] != 'y' {
+		return 0, 0, 0, 0, false
+	}
+	pos := start
+	longForm := false
+	switch {
+	case pos+5 <= n && s[pos:pos+5] == "year=":
+		longForm = true
+		pos += 5
+	case pos+2 <= n && s[pos:pos+2] == "y=":
+		pos += 2
+	default:
+		return 0, 0, 0, 0, false
+	}
+	if pos+4 >= n || !isAllDigits(s[pos:pos+4]) {
+		return 0, 0, 0, 0, false
+	}
+	y = int(s[pos]-'0')*1000 + int(s[pos+1]-'0')*100 + int(s[pos+2]-'0')*10 + int(s[pos+3]-'0')
+	if y < 1970 || y > 2100 {
+		return 0, 0, 0, 0, false
+	}
+	pos += 4
+	sep := s[pos]
+	if sep != '/' && sep != '&' {
+		return 0, 0, 0, 0, false
+	}
+	pos++
+	if longForm {
+		if pos+6 > n || s[pos:pos+6] != "month=" {
+			return 0, 0, 0, 0, false
+		}
+		pos += 6
+	} else {
+		if pos+2 > n || s[pos:pos+2] != "m=" {
+			return 0, 0, 0, 0, false
+		}
+		pos += 2
+	}
+	mo, end, ok = parseOneOrTwoDigitsInRange(s, pos, 1, 12)
+	if !ok || (end < n && isASCIIAlnumByte(s[end])) {
+		return 0, 0, 0, 0, false
+	}
+	// Do not match a year/month prefix when a day= or d= segment follows.
+	if end < n && s[end] == sep {
+		rest := s[end+1:]
+		if (longForm && strings.HasPrefix(rest, "day=")) || (!longForm && strings.HasPrefix(rest, "d=")) {
+			return 0, 0, 0, 0, false
+		}
+	}
+	return y, mo, makePartitionSig(sep, longForm, 0), end, true
+}
+
+// isStaticNonDayFragmentPair reports whether recVal and liveVal are differing
+// non-day calendar fragments or static picture dimensions written as closed-list
+// key=unsigned-integer tokens (e.g. "day=25" vs "day=26", "month=11" vs
+// "month=12", "year=2025" vs "year=2026", "year=2026/month=11" vs
+// "year=2026/month=12", "y=1080" vs "y=720", "x=1920&y=1080" vs "x=1280&y=720").
+// It intentionally does NOT match arbitrary key=number tokens such as seq=,
+// attempt=, retry=, hour=, ttl=, order=, or signed/decimal metrics.
+func isStaticNonDayFragmentPair(recVal, liveVal string) bool {
+	if len(recVal) < 3 || len(liveVal) < 3 || len(recVal) > 40 || len(liveVal) > 40 {
+		return false
+	}
+	if isExtraDateForm(recVal) || isExtraDateForm(liveVal) {
+		return false
+	}
+	sep := byte(0)
+	for i := 0; i < len(recVal); i++ {
+		c := recVal[i]
+		if c == '&' || c == '/' {
+			if sep == 0 {
+				sep = c
+			} else if sep != c {
+				return false
+			}
+		}
+	}
+	if sep == 0 {
+		rk, rv, ok1 := parseStaticNonDayKV(recVal)
+		if !ok1 {
+			return false
+		}
+		lk, lv, ok2 := parseStaticNonDayKV(liveVal)
+		return ok2 && rk == lk && rv != lv
+	}
+	return matchStaticNonDayKVList(recVal, liveVal, sep)
+}
+
+func matchStaticNonDayKVList(recVal, liveVal string, sep byte) bool {
+	rPos, lPos := 0, 0
+	parts := 0
+	diff := false
+	for {
+		rEnd := rPos
+		for rEnd < len(recVal) && recVal[rEnd] != sep {
+			rEnd++
+		}
+		lEnd := lPos
+		for lEnd < len(liveVal) && liveVal[lEnd] != sep {
+			lEnd++
+		}
+		rk, rv, ok1 := parseStaticNonDayKV(recVal[rPos:rEnd])
+		lk, lv, ok2 := parseStaticNonDayKV(liveVal[lPos:lEnd])
+		if !ok1 || !ok2 || rk != lk {
+			return false
+		}
+		if rv != lv {
+			diff = true
+		}
+		parts++
+		if parts > 3 {
+			return false
+		}
+		rDone := rEnd == len(recVal)
+		lDone := lEnd == len(liveVal)
+		if rDone != lDone {
+			return false
+		}
+		if rDone {
+			return parts >= 2 && diff
+		}
+		rPos = rEnd + 1
+		lPos = lEnd + 1
+	}
+}
+
+func parseStaticNonDayKV(s string) (key, val string, ok bool) {
+	eq := -1
+	for i := 0; i < len(s); i++ {
+		if s[i] == '=' {
+			if eq >= 0 {
+				return "", "", false
+			}
+			eq = i
+		}
+	}
+	if eq <= 0 || eq+1 >= len(s) {
+		return "", "", false
+	}
+	key = s[:eq]
+	val = s[eq+1:]
+	if len(val) == 0 || len(val) > 6 || !isAllDigits(val) {
+		return "", "", false
+	}
+	switch key {
+	case "year", "month", "day", "y", "m", "d", "x", "w", "width", "height":
+		return key, val, true
+	case "h":
+		// Only picture height (e.g. h=720, h=1080), never 0..23 hours.
+		if isQueryPictureDimensionDigits(val, 0) {
+			return key, val, true
+		}
+	}
+	return "", "", false
 }
 
 func sameTimeOfDay(a, b time.Time) bool {
@@ -970,11 +1225,29 @@ func matchOutsideMinuteOfDay(recMin, liveMin int, recordedAt, now time.Time) boo
 		}
 		rDiff := circularModDiff(recMin, rClock, 1440)
 		lDiff := circularModDiff(liveMin, lClock, 1440)
-		if rDiff < -maxMin || rDiff > maxMin || lDiff < -maxMin || lDiff > maxMin {
-			return false
+		if rDiff >= -maxMin && rDiff <= maxMin && lDiff >= -maxMin && lDiff <= maxMin {
+			delta := lDiff - rDiff
+			if delta >= -1 && delta <= 1 {
+				return true
+			}
 		}
-		delta := lDiff - rDiff
-		return delta >= -1 && delta <= 1
+		for _, step := range outsideClockSubHourGridSteps {
+			stepMin := int(step / time.Minute)
+			if recMin%stepMin != 0 || liveMin%stepMin != 0 {
+				continue
+			}
+			rGrid := rClock - rClock%stepMin
+			lGrid := lClock - lClock%stepMin
+			if rGrid == lGrid {
+				continue
+			}
+			rgDiff := circularModDiff(recMin, rGrid, 1440)
+			lgDiff := circularModDiff(liveMin, lGrid, 1440)
+			if rgDiff == lgDiff && rgDiff >= -maxMin && rgDiff <= maxMin {
+				return true
+			}
+		}
+		return false
 	})
 }
 
@@ -1308,11 +1581,29 @@ func matchOutsideSecondOfDay(recSec, liveSec int, recordedAt, now time.Time) boo
 		lClock := liveT.Hour()*3600 + liveT.Minute()*60 + liveT.Second()
 		rDiff := circularModDiff(recSec, rClock, 86400)
 		lDiff := circularModDiff(liveSec, lClock, 86400)
-		if rDiff < -maxSec || rDiff > maxSec || lDiff < -maxSec || lDiff > maxSec {
-			return false
+		if rDiff >= -maxSec && rDiff <= maxSec && lDiff >= -maxSec && lDiff <= maxSec {
+			delta := lDiff - rDiff
+			if delta >= -tolSec && delta <= tolSec {
+				return true
+			}
 		}
-		delta := lDiff - rDiff
-		return delta >= -tolSec && delta <= tolSec
+		for _, step := range outsideClockSubHourGridSteps {
+			stepSec := int(step / time.Second)
+			if recSec%stepSec != 0 || liveSec%stepSec != 0 {
+				continue
+			}
+			rGrid := rClock - rClock%stepSec
+			lGrid := lClock - lClock%stepSec
+			if rGrid == lGrid {
+				continue
+			}
+			rgDiff := circularModDiff(recSec, rGrid, 86400)
+			lgDiff := circularModDiff(liveSec, lGrid, 86400)
+			if rgDiff == lgDiff && rgDiff >= -maxSec && rgDiff <= maxSec {
+				return true
+			}
+		}
+		return false
 	})
 }
 
@@ -1487,6 +1778,21 @@ func checkOutsideCalendarDatePair(rec, live string, recordedAt, now time.Time, o
 	}
 
 	if !parsed {
+		if rDate, lDate, ok := parseExtraDateFormDayPair(rec, live); ok {
+			parsed = true
+			if opts.HasInboundDay != nil && opts.HasInboundDay(lDate.Year(), int(lDate.Month()), lDate.Day()) {
+				return true, true
+			}
+			if matchOutsideCalendarDay(rDate, lDate, recordedAt, now) {
+				return false, true
+			}
+			if isCalendarDayClockNear(rDate, lDate, recordedAt, now) {
+				anyClockNear = true
+			}
+		}
+	}
+
+	if !parsed {
 		return false, false
 	}
 	return anyClockNear, true
@@ -1528,12 +1834,20 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key st
 		if !ok {
 			return false
 		}
+		var rollingBoundKeys map[string]struct{}
+		if opts.HasInboundDay != nil && len(rv) >= 2 && len(lv) >= 2 {
+			rollingBoundKeys = rollingObjectDateBoundKeys(rv, lv, recordedAt, now, depth, opts)
+		}
 		for k, rChild := range rv {
 			lChild, exists := lv[k]
 			if !exists {
 				continue
 			}
-			if walkOutsideClockJSON(rChild, lChild, recordedAt, now, k, depth+1, opts) {
+			childOpts := opts
+			if _, ok := rollingBoundKeys[k]; ok {
+				childOpts.HasInboundDay = nil
+			}
+			if walkOutsideClockJSON(rChild, lChild, recordedAt, now, k, depth+1, childOpts) {
 				return true
 			}
 		}
@@ -1569,7 +1883,8 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key st
 						slices.Sort(liveAll)
 					}
 					keyOpts := opts
-					if opts.HasInboundDay != nil && allDateKeys && len(recAll) >= 2 && hasNonInboundDate(liveDates, opts) {
+					if opts.HasInboundDay != nil && allDateKeys && len(recAll) >= 2 &&
+						hasNonInboundDate(liveDates, opts) && !hasAnyKnownValue(liveAll, opts) {
 						keyOpts.HasInboundDay = nil
 					}
 					allMismatch := false
@@ -1817,6 +2132,39 @@ func parseAllPlainDateKeys(recKeys, liveKeys []string) ([]time.Time, []time.Time
 			}
 		}
 	}
+	if base, ok := parseExtraDateForm(recKeys[0]); ok && base.kind != extraDateFormPartitionHour {
+		rDates := make([]time.Time, len(recKeys))
+		rDates[0] = base.t
+		allOK := true
+		for i := 1; i < len(recKeys); i++ {
+			f, ok := parseExtraDateForm(recKeys[i])
+			if !ok || !extraDateFormsCompatible(base, f) {
+				allOK = false
+				break
+			}
+			if base.kind == extraDateFormNamedMonthDay && base.monthStyle == monthStyleMayBoth && f.monthStyle != monthStyleMayBoth {
+				base.monthStyle = f.monthStyle
+			}
+			rDates[i] = f.t
+		}
+		if allOK {
+			lDates := make([]time.Time, len(liveKeys))
+			for i, k := range liveKeys {
+				f, ok := parseExtraDateForm(k)
+				if !ok || !extraDateFormsCompatible(base, f) {
+					allOK = false
+					break
+				}
+				if base.kind == extraDateFormNamedMonthDay && base.monthStyle == monthStyleMayBoth && f.monthStyle != monthStyleMayBoth {
+					base.monthStyle = f.monthStyle
+				}
+				lDates[i] = f.t
+			}
+			if allOK {
+				return rDates, lDates, true
+			}
+		}
+	}
 	return nil, nil, false
 }
 
@@ -1856,6 +2204,157 @@ func hasNonInboundDate(dates []time.Time, opts Options) bool {
 	return false
 }
 
+func hasAnyKnownValue(vals []string, opts Options) bool {
+	if opts.IsKnownValue == nil {
+		return false
+	}
+	for _, v := range vals {
+		if opts.IsKnownValue(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func isInboundInstantDay(t, now time.Time, explicitZone bool, opts Options) bool {
+	if opts.HasInboundDay == nil {
+		return false
+	}
+	if opts.HasInboundDay(t.Year(), int(t.Month()), t.Day()) {
+		return true
+	}
+	if !explicitZone {
+		return false
+	}
+	loc := now.Location()
+	if loc == nil {
+		loc = time.UTC
+	}
+	tIn := t.In(loc)
+	if opts.HasInboundDay(tIn.Year(), int(tIn.Month()), tIn.Day()) {
+		return true
+	}
+	tUTC := t.UTC()
+	return opts.HasInboundDay(tUTC.Year(), int(tUTC.Month()), tUTC.Day())
+}
+
+// parseObjectDateBoundField checks whether (rVal, lVal) is a compatible plain
+// calendar date, day-bound datetime (00:00:00 or 23:59:59), or day-bound Unix
+// epoch pair. It returns the raw live string and whether the live day is NOT
+// in opts.HasInboundDay.
+func parseObjectDateBoundField(rVal, lVal any, recordedAt, now time.Time, opts Options) (liveRaw string, liveNonInbound bool, ok bool) {
+	switch rv := rVal.(type) {
+	case string:
+		lv, isStr := lVal.(string)
+		if !isStr {
+			return "", false, false
+		}
+		rNorm := unescapeOutsideClockPercent(rv)
+		lNorm := unescapeOutsideClockPercent(lv)
+		if rNorm == lNorm {
+			// Equal plain date or day-bound value still counts as a member of
+			// a rolling window (e.g. an unchanged start bound).
+			if dk := plainDateKind(lNorm); dk != plainDateNone {
+				if dt, err := time.Parse(dk.layout(), lNorm); err == nil {
+					return lv, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), true
+				}
+			}
+			if ef, ok := parseExtraDateForm(lNorm); ok && ef.kind != extraDateFormPartitionHour {
+				return lv, !opts.HasInboundDay(ef.t.Year(), int(ef.t.Month()), ef.t.Day()), true
+			}
+			return "", false, false
+		}
+		if rTime, lTime, rFmt, lFmt, parsed := parseCrossZoneFullDateTimePair(rNorm, lNorm); parsed {
+			explicit := hasExplicitDateTimeZone(rFmt) && hasExplicitDateTimeZone(lFmt)
+			var rBound, lBound bool
+			if explicit {
+				rBound = isLiveInstantDayBound(rTime, recordedAt)
+				lBound = isLiveInstantDayBound(lTime, now)
+			} else {
+				rBound = isLiveWallTimeDayBound(rTime, false)
+				lBound = isLiveWallTimeDayBound(lTime, false)
+			}
+			if rBound && lBound {
+				return lv, !isInboundInstantDay(lTime, now, explicit, opts), true
+			}
+			return "", false, false
+		}
+		if rEp, lEp, parsed := parseOutsideClockEpochPair(rNorm, lNorm, recordedAt, now); parsed {
+			if isLiveInstantDayBound(rEp, recordedAt) && isLiveInstantDayBound(lEp, now) {
+				return lv, !isInboundInstantDay(lEp, now, true, opts), true
+			}
+			return "", false, false
+		}
+		if _, lDates, parsed := parseAllPlainDateKeys([]string{rNorm}, []string{lNorm}); parsed {
+			dt := lDates[0]
+			return lv, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), true
+		}
+		return "", false, false
+	case json.Number:
+		lv, isNum := lVal.(json.Number)
+		if !isNum {
+			return "", false, false
+		}
+		rs, ls := rv.String(), lv.String()
+		if len(rs) == 8 && len(ls) == 8 && plainDateKind(rs) == plainDateCompact && plainDateKind(ls) == plainDateCompact {
+			if dt, err := time.Parse("20060102", ls); err == nil {
+				return ls, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), true
+			}
+		}
+		if rEp, lEp, parsed := parseOutsideClockEpochPair(rs, ls, recordedAt, now); parsed {
+			if isLiveInstantDayBound(rEp, recordedAt) && isLiveInstantDayBound(lEp, now) {
+				return ls, !isInboundInstantDay(lEp, now, true, opts), true
+			}
+		}
+		return "", false, false
+	}
+	return "", false, false
+}
+
+// rollingObjectDateBoundKeys identifies direct date or day-bound fields in a
+// JSON object that form a >=2-field rolling window shifting consistently with
+// the clock, with at least one non-inbound live day and no live value literally
+// present in the inbound request.
+func rollingObjectDateBoundKeys(rv, lv map[string]any, recordedAt, now time.Time, depth int, opts Options) map[string]struct{} {
+	if opts.HasInboundDay == nil {
+		return nil
+	}
+	var keys []string
+	hasNonInbound := false
+	for k, rChild := range rv {
+		lChild, exists := lv[k]
+		if !exists {
+			continue
+		}
+		liveRaw, nonInbound, ok := parseObjectDateBoundField(rChild, lChild, recordedAt, now, opts)
+		if !ok {
+			continue
+		}
+		if opts.IsKnownValue != nil && opts.IsKnownValue(liveRaw) {
+			return nil
+		}
+		keys = append(keys, k)
+		if nonInbound {
+			hasNonInbound = true
+		}
+	}
+	if len(keys) < 2 || !hasNonInbound {
+		return nil
+	}
+	noInboundOpts := opts
+	noInboundOpts.HasInboundDay = nil
+	for _, k := range keys {
+		if walkOutsideClockJSON(rv[k], lv[k], recordedAt, now, k, depth+1, noInboundOpts) {
+			return nil
+		}
+	}
+	out := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
 func isRollingPlainDateArrayMatch(rv, lv []any, recordedAt, now time.Time, opts Options) bool {
 	recStrs := make([]string, len(rv))
 	liveStrs := make([]string, len(lv))
@@ -1869,7 +2368,7 @@ func isRollingPlainDateArrayMatch(rv, lv []any, recordedAt, now time.Time, opts 
 		liveStrs[i] = ls
 	}
 	_, liveDates, ok := parseAllPlainDateKeys(recStrs, liveStrs)
-	if !ok || !hasNonInboundDate(liveDates, opts) {
+	if !ok || !hasNonInboundDate(liveDates, opts) || hasAnyKnownValue(liveStrs, opts) {
 		return false
 	}
 	noInboundOpts := opts
@@ -2151,9 +2650,36 @@ func matchOutsideClockCompoundToken(rec string, recordedAt time.Time, live strin
 	return false
 }
 
+// extendPartitionedDateEnd checks whether s[segStart:sepPos] ends with a
+// partitioned date key prefix ("year=YYYY" or "y=YYYY") followed by sep
+// ('/' or '&') and a complete partitioned date (or date+hour) form in s.
+// Returns the byte index right after the parsed span, or 0 if none matches.
+func extendPartitionedDateEnd(s string, segStart, sepPos int, sep byte) int {
+	if sepPos >= len(s) || s[sepPos] != sep {
+		return 0
+	}
+	yStart := -1
+	if sepPos-segStart >= 9 && s[sepPos-9:sepPos-4] == "year=" && (sepPos-9 == 0 || !isASCIIAlnumByte(s[sepPos-10])) {
+		yStart = sepPos - 9
+	} else if sepPos-segStart >= 6 && s[sepPos-6:sepPos-4] == "y=" && (sepPos-6 == 0 || !isASCIIAlnumByte(s[sepPos-7])) {
+		yStart = sepPos - 6
+	}
+	if yStart < 0 {
+		return 0
+	}
+	if _, end, ok := parsePartitionedDateFormPrefix(s, yStart); ok && end > sepPos {
+		return end
+	}
+	if _, _, _, end, ok := parsePartitionedYearMonthPrefix(s, yStart); ok && end > sepPos {
+		return end
+	}
+	return 0
+}
+
 // splitOutsideClockSlash splits s on '/' while keeping slash-formatted
-// calendar dates (YYYY/MM/DD, DD/MM/YYYY, MM/DD/YYYY) and date-hours
-// (YYYY/MM/DD/HH) intact as single segments.
+// calendar dates (YYYY/MM/DD, DD/MM/YYYY, MM/DD/YYYY), date-hours
+// (YYYY/MM/DD/HH), and partitioned dates (year=YYYY/month=M/day=D[/hour=H],
+// y=YYYY/m=M/d=D[/h=H]) intact as single segments.
 func splitOutsideClockSlash(s string) []string {
 	var parts []string
 	n := len(s)
@@ -2175,6 +2701,14 @@ func splitOutsideClockSlash(s string) []string {
 		}
 		for i < n && s[i] != '/' {
 			i++
+		}
+		if i < n && s[i] == '/' {
+			if end := extendPartitionedDateEnd(s, segStart, i, '/'); end > i {
+				i = end
+				for i < n && s[i] != '/' {
+					i++
+				}
+			}
 		}
 		parts = append(parts, s[segStart:i])
 		if i >= n {
@@ -2290,6 +2824,15 @@ func tokenizeOutsideClockText(s string) []string {
 		start := i
 		for i < n && !isOutsideClockTokenSep(s[i]) && s[i] != '\'' && s[i] != '"' {
 			i++
+		}
+		if i < n && s[i] == ' ' {
+			if subStart, spanLen := findExtraDateFormSpanInToken(s, start, i); spanLen > 0 {
+				i = subStart + spanLen
+			}
+		} else if i < n && s[i] == '&' {
+			if end := extendPartitionedDateEnd(s, start, i, '&'); end > i {
+				i = end
+			}
 		}
 		raw = append(raw, s[start:i])
 	}
