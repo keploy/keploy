@@ -25,12 +25,18 @@ type arrivalTracker struct {
 	acceptAt          time.Time
 	acceptTest        string
 	reqAt             time.Time
+	reqAtKernel       bool
 	wroteOnce         bool
 	firstCallDone     bool
 	firstReadDone     bool
 	firstBytesWaiting bool
 	rawSuperseded     bool
+	hasStamp          atomic.Bool
 	disabled          atomic.Bool
+}
+
+func (a *arrivalTracker) wantKernelRxAt() bool {
+	return a != nil && !a.disabled.Load() && !a.hasStamp.Load()
 }
 
 func (a *arrivalTracker) disable() {
@@ -40,6 +46,8 @@ func (a *arrivalTracker) disable() {
 	a.disabled.Store(true)
 	a.mu.Lock()
 	a.reqAt = time.Time{}
+	a.reqAtKernel = false
+	a.hasStamp.Store(false)
 	a.mu.Unlock()
 }
 
@@ -65,15 +73,24 @@ func (a *arrivalTracker) recordFirstReadWaiting(waiting bool) {
 	a.mu.Unlock()
 }
 
-func (a *arrivalTracker) onRead(now time.Time) {
+func (a *arrivalTracker) onRead(at time.Time, fromKernel bool) {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
 	if a.reqAt.IsZero() {
-		a.reqAt = now
+		a.reqAt = at
+		a.reqAtKernel = fromKernel
+		a.hasStamp.Store(true)
 	}
 	a.mu.Unlock()
+}
+
+func resolveRxAt(rxAt, now time.Time) (time.Time, bool) {
+	if rxAt.IsZero() || rxAt.After(now) {
+		return now, false
+	}
+	return rxAt, true
 }
 
 func (a *arrivalTracker) onWrite() {
@@ -84,6 +101,8 @@ func (a *arrivalTracker) onWrite() {
 	a.wroteOnce = true
 	a.firstCallDone = true
 	a.reqAt = time.Time{}
+	a.reqAtKernel = false
+	a.hasStamp.Store(a.rawSuperseded)
 	a.mu.Unlock()
 }
 
@@ -94,6 +113,8 @@ func (a *arrivalTracker) resetNoResponse() {
 	a.mu.Lock()
 	a.firstCallDone = true
 	a.reqAt = time.Time{}
+	a.reqAtKernel = false
+	a.hasStamp.Store(a.rawSuperseded)
 	a.mu.Unlock()
 }
 
@@ -105,7 +126,11 @@ func (a *arrivalTracker) onTLSHandshakeDone() {
 	a.wroteOnce = true
 	a.firstCallDone = true
 	a.reqAt = time.Time{}
+	a.reqAtKernel = false
 	a.rawSuperseded = true
+	// Proxy-terminated TLS connections never use kernel receive timestamps (no
+	// kernel time -> in-test misses stay in their test), so disable raw Recvmsg.
+	a.hasStamp.Store(true)
 	a.mu.Unlock()
 }
 
@@ -139,24 +164,36 @@ func (a *arrivalTracker) isRawSuperseded() bool {
 //     pre-warmed idle connections, idle-pooled connections, calls after
 //     no-response commands, gap-started calls reaching into a later test) use
 //     reqAt captured on the first Read that returned bytes for that request.
-func (a *arrivalTracker) takeCallAt(markedTest string) time.Time {
+func (a *arrivalTracker) takeCallAt(markedTest string) (time.Time, bool) {
 	if a == nil || a.disabled.Load() {
-		return time.Time{}
+		return time.Time{}, false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.disabled.Load() {
-		return time.Time{}
+		return time.Time{}, false
+	}
+	if a.reqAtKernel && !a.reqAt.IsZero() {
+		at := a.reqAt
+		a.firstCallDone = true
+		a.reqAt = time.Time{}
+		a.reqAtKernel = false
+		a.hasStamp.Store(a.rawSuperseded)
+		return at, true
 	}
 	if !a.wroteOnce && !a.firstCallDone && a.firstBytesWaiting && !a.acceptAt.IsZero() && markedTest != "" && a.acceptTest == markedTest {
 		a.firstCallDone = true
 		a.reqAt = time.Time{}
-		return a.acceptAt
+		a.reqAtKernel = false
+		a.hasStamp.Store(a.rawSuperseded)
+		return a.acceptAt, false
 	}
 	at := a.reqAt
 	a.firstCallDone = true
 	a.reqAt = time.Time{}
-	return at
+	a.reqAtKernel = false
+	a.hasStamp.Store(a.rawSuperseded)
+	return at, false
 }
 
 type connArrivalKey struct{}
@@ -183,15 +220,40 @@ func connArrivalFrom(ctx context.Context) *arrivalTracker {
 // HoldTLSLayer, and half-close capabilities.
 type arrivalConn struct {
 	net.Conn
-	a     *arrivalTracker
-	outer bool
+	a       *arrivalTracker
+	tracked *trackedConn
+	outer   bool
+}
+
+func findTrackedConn(c net.Conn) *trackedConn {
+	for cur := c; cur != nil; {
+		if tc, ok := cur.(*trackedConn); ok {
+			return tc
+		}
+		switch u := cur.(type) {
+		case interface{ Unwrap() net.Conn }:
+			cur = u.Unwrap()
+		case interface{ NetConn() net.Conn }:
+			cur = u.NetConn()
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 func newArrivalConn(c net.Conn, a *arrivalTracker) net.Conn {
 	if c == nil || a == nil {
 		return c
 	}
-	return &arrivalConn{Conn: c, a: a}
+	tc := findTrackedConn(c)
+	if rxTimestampsSupported {
+		enableConnRxTimestamp(c)
+		if tc != nil {
+			tc.attachRxTracker(a)
+		}
+	}
+	return &arrivalConn{Conn: c, a: a, tracked: tc}
 }
 
 func newOuterArrivalConn(c net.Conn, a *arrivalTracker) net.Conn {
@@ -205,12 +267,35 @@ func (c *arrivalConn) Read(b []byte) (int, error) {
 	if c.a.disabled.Load() || (!c.outer && c.a.isRawSuperseded()) {
 		return c.Conn.Read(b)
 	}
-	if !c.outer && c.a.needFirstReadCheck() {
+	if c.outer {
+		n, err := c.Conn.Read(b)
+		if n > 0 && !c.a.disabled.Load() {
+			c.a.onRead(time.Now(), false)
+		}
+		return n, err
+	}
+	if c.a.needFirstReadCheck() {
 		c.a.recordFirstReadWaiting(connHasBufferedBytes(c.Conn))
+	}
+	if c.tracked != nil {
+		n, err := c.Conn.Read(b)
+		if n > 0 && !c.a.disabled.Load() {
+			at, fromKernel := resolveRxAt(c.tracked.takeRxTimestamp(), time.Now())
+			c.a.onRead(at, fromKernel)
+		}
+		return n, err
+	}
+	if rxTimestampsSupported && c.a.wantKernelRxAt() {
+		n, rxAt, err := readConnWithRxTimestamp(c.Conn, b)
+		if n > 0 && !c.a.disabled.Load() {
+			at, fromKernel := resolveRxAt(rxAt, time.Now())
+			c.a.onRead(at, fromKernel)
+		}
+		return n, err
 	}
 	n, err := c.Conn.Read(b)
 	if n > 0 && !c.a.disabled.Load() {
-		c.a.onRead(time.Now())
+		c.a.onRead(time.Now(), false)
 	}
 	return n, err
 }

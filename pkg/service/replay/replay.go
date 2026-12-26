@@ -8315,6 +8315,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 		}
 	}
+	// In default mode (!provenswitch.On()), any remaining Late miss whose
+	// kernel SO_TIMESTAMPNS arrival timestamp proves it arrived strictly inside
+	// its owning test's [reqSentAt, respAt) window belongs on that test's own
+	// FailureInfo.UnmatchedCalls rather than TestReport.OutsideTestMisses.
+	if !provenswitch.On() && r.setCalls.reattributeKernelCalls(testCaseResults, func(owner string, c models.UnmatchedCall) {
+		r.mockMismatchFailures.AddUnmatchedCallForTest(testSetID, owner, c)
+	}) && r.reportDB != nil {
+		r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
+		for i := range testCaseResults {
+			if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
+				utils.LogError(r.logger, insErr, "failed to sync updated test result after kernel-timestamp miss reattribution")
+			}
+		}
+	}
 
 	// Snapshot this set's plan and consumption so any earlier-set call from
 	// this set read during a later set applies the same counterpart gate.

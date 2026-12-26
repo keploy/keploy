@@ -70,6 +70,15 @@ type setCalls struct {
 	// ONLY those exact calls while keeping every other late call (including calls
 	// kept green by the exact plan gate).
 	claimedIdx map[int]bool
+	// reattributedIdx records indices in calls that were reattributed back onto
+	// their owning test's TestResult.FailureInfo.UnmatchedCalls at set end on
+	// the strength of a kernel receive timestamp inside that test's
+	// [reqSentAt, respAt) window, so outside() omits them without losing them.
+	reattributedIdx map[int]bool
+	// order records test names in the order they ran during the current set so
+	// kernel-proven straggler misses arriving in a later window can be matched
+	// back to the exact test whose [reqSentAt, respAt) window contained them.
+	order []string
 	// piiRelaxedIdx records indices in calls whose owning test was already
 	// PII-masked relaxed before a subsequent retry cycle cleared that test's
 	// current-cycle relaxation, so a later unmasked retry cycle cannot
@@ -121,8 +130,18 @@ func (r *Replayer) agentTime(local time.Time) (time.Time, time.Duration) {
 // reset forgets the previous set's calls and response timestamps.
 func (s *setCalls) reset() {
 	s.mu.Lock()
-	s.calls, s.after, s.last, s.respAt, s.claimedIdx, s.piiRelaxedIdx, s.piiRelaxedBefore = nil, nil, "", nil, nil, nil, nil
+	s.calls, s.after, s.last, s.respAt, s.reqSentAt, s.claimedIdx, s.reattributedIdx, s.order, s.piiRelaxedIdx, s.piiRelaxedBefore = nil, nil, "", nil, nil, nil, nil, nil, nil, nil
 	s.mu.Unlock()
+}
+
+func (s *setCalls) recordTestOrderLocked(test string) {
+	if test == "" {
+		return
+	}
+	if i := slices.Index(s.order, test); i >= 0 {
+		s.order = append(s.order[:i], s.order[i+1:]...)
+	}
+	s.order = append(s.order, test)
 }
 
 // markPIIMaskedRelaxedFor preserves PII-masked relaxation on any already-filed
@@ -182,6 +201,7 @@ func (s *setCalls) noteRequestSent(test string, at time.Time, unc ...time.Durati
 		s.reqSentAt = make(map[string]respTiming)
 	}
 	s.reqSentAt[test] = respTiming{at: at, uncertainty: u}
+	s.recordTestOrderLocked(test)
 	s.mu.Unlock()
 }
 
@@ -233,17 +253,20 @@ func (s *setCalls) noteResponseReceived(test string, at time.Time, unc ...time.D
 		s.respAt = make(map[string]respTiming)
 	}
 	s.respAt[test] = respTiming{at: at, uncertainty: u}
+	if !slices.Contains(s.order, test) {
+		s.order = append(s.order, test)
+	}
 	s.mu.Unlock()
 }
 
-// provenAfterResponseLocked reports whether call c has a proven call-arrival
-// timestamp (c.ArrivalAt) strictly after test's response plus clock
-// uncertainty. Requiring At > respAt + uncertainty ensures that even over a
-// remote link with non-zero RTT uncertainty, a synchronous in-test call made
-// before the response is never reclassified as a post-response notice.
-// When ArrivalAt is false or either timestamp is zero, it returns false.
+// provenAfterResponseLocked reports whether call c has a kernel-proven
+// call-arrival timestamp (c.ArrivalAt && c.KernelArrivalAt) strictly after
+// test's response plus clock uncertainty. A timestamp taken in our own process
+// is never proof that a call was sent after the response; without a kernel
+// receive timestamp (non-Linux, wrapped or proxy-terminated TLS connection,
+// Recvmsg error, or SO_TIMESTAMPNS unavailable), the miss stays in its test.
 func (s *setCalls) provenAfterResponseLocked(c models.UnmatchedCall, test string) bool {
-	if !c.ArrivalAt || test == "" || c.At.IsZero() || s.respAt == nil {
+	if !c.ArrivalAt || !c.KernelArrivalAt || test == "" || c.At.IsZero() || s.respAt == nil {
 		return false
 	}
 	rt, ok := s.respAt[test]
@@ -254,6 +277,74 @@ func (s *setCalls) provenAfterResponseLocked(c models.UnmatchedCall, test string
 		return c.At.After(rt.at.Add(rt.uncertainty))
 	}
 	return c.At.After(rt.at)
+}
+
+// provenInsideTestLocked reports whether call c has a kernel-proven receive
+// timestamp strictly inside owner's [reqSentAt + unc, respAt - unc) execution
+// window. Without a kernel receive timestamp, or when owner has no recorded
+// request-send timestamp and c does not explicitly name owner, it returns
+// false so genuine between-tests calls are never pulled into a test.
+func (s *setCalls) provenInsideTestLocked(c models.UnmatchedCall, owner string) bool {
+	if !c.ArrivalAt || !c.KernelArrivalAt || owner == "" || c.At.IsZero() || s.respAt == nil {
+		return false
+	}
+	respT, ok := s.respAt[owner]
+	if !ok || respT.at.IsZero() {
+		return false
+	}
+	if !c.At.Before(respT.at.Add(-respT.uncertainty)) {
+		return false
+	}
+	if s.reqSentAt != nil {
+		if reqT, hasReq := s.reqSentAt[owner]; hasReq && !reqT.at.IsZero() {
+			return !c.At.Before(reqT.at.Add(reqT.uncertainty))
+		}
+	}
+	// When reqSentAt was not recorded (e.g. a synthetic unit test), never
+	// infer an unnamed call; require c to explicitly name owner and fall
+	// after any preceding test's response.
+	if c.MadeIn != owner && c.TrailsOf != owner && c.Marked.Test != owner {
+		return false
+	}
+	if idx := slices.Index(s.order, owner); idx > 0 {
+		if prevResp, ok := s.respAt[s.order[idx-1]]; ok && !prevResp.at.IsZero() {
+			if !c.At.After(prevResp.at.Add(prevResp.uncertainty)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// kernelOwnerTestLocked returns the earlier completed test (never currentTest)
+// whose [reqSentAt + unc, respAt - unc) execution window contains c's kernel
+// receive timestamp. Returns "" when c has no kernel receive timestamp or does
+// not fall strictly inside any earlier test's window.
+func (s *setCalls) kernelOwnerTestLocked(c models.UnmatchedCall, currentTest string) string {
+	if c.Answer != "" || c.BeforeSet || c.Held || !c.ArrivalAt || !c.KernelArrivalAt || c.At.IsZero() {
+		return ""
+	}
+	if owner := lateCallOwner(c); owner != "" && owner != currentTest {
+		if s.provenInsideTestLocked(c, owner) {
+			return owner
+		}
+	}
+	for i := len(s.order) - 1; i >= 0; i-- {
+		cand := s.order[i]
+		if cand == "" || cand == currentTest {
+			continue
+		}
+		if s.reqSentAt == nil {
+			continue
+		}
+		if reqT, ok := s.reqSentAt[cand]; !ok || reqT.at.IsZero() {
+			continue
+		}
+		if s.provenInsideTestLocked(c, cand) {
+			return cand
+		}
+	}
+	return ""
 }
 
 // lateCallOwner returns the test that owns a late or trailing call.
@@ -342,7 +433,7 @@ func (s *setCalls) outside(proven bool) []models.UnmatchedCall {
 	defer s.mu.Unlock()
 	var out []models.UnmatchedCall
 	for i, c := range s.calls {
-		if c.Answer != "" {
+		if c.Answer != "" || s.reattributedIdx[i] {
 			continue
 		}
 		if c.Late && !c.Held {
@@ -408,11 +499,47 @@ func (s *setCalls) takeOfSplitAt(read []models.UnmatchedCall, test string, answe
 			continue
 		}
 
+		// A miss whose kernel SO_TIMESTAMPNS receive time falls strictly
+		// inside an earlier completed test's [reqSentAt, respAt) window was
+		// sent by that earlier test before it answered, even if parser
+		// dispatch lagged past serveExactPool/GetMockErrors and caused the
+		// proxy to label it MissOutsideTest/Between or let it land in the
+		// next test's open window.
+		if owner := s.kernelOwnerTestLocked(c, test); owner != "" {
+			c.Between = false
+			c.BeforeSet = false
+			c.Late = true
+			c.MadeIn = owner
+			if c.Kind == models.MissOutsideTest && c.Recorded == 0 {
+				c.Kind = models.MissInTest
+			}
+			if c.MadeAfter == "" {
+				c.MadeAfter = s.last
+			}
+			if c.MadeBefore == "" {
+				c.MadeBefore = test
+			}
+			s.calls = append(s.calls, c)
+			taken = append(taken, c)
+			continue
+		}
+
 		// An unflagged MissOutsideTest arriving during a test's end read
-		// (test != "") was made outside every test: keep as a notice without
-		// asking the clock. Either right after test's own answer
-		// (At >= answeredAt), between s.last and test, or before the first test.
+		// (test != "") was normally made outside every test. However, when
+		// serveExactPool moves the agent off test's view right after HTTP 200
+		// while a pre-response call is still entering parser dispatch,
+		// MarkCallRound tags it MissOutsideTest even though it still lands in
+		// test's own open capture window. When its Linux kernel SO_TIMESTAMPNS
+		// timestamp proves it arrived inside [reqSentAt+unc, respAt-unc) of
+		// test, keep it in test's own misses instead of evicting it as Between.
 		if c.Answer == "" && !c.Between && !c.Late && !trailsAnotherTest(c, test) && c.Kind == models.MissOutsideTest {
+			if test != "" && s.provenInsideTestLocked(c, test) {
+				if c.Recorded == 0 {
+					c.Kind = models.MissInTest
+				}
+				rest = append(rest, c)
+				continue
+			}
 			if test == "" {
 				c.Between = false
 				rest = append(rest, c)
@@ -534,12 +661,68 @@ func (s *setCalls) failing() []models.UnmatchedCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var fail []models.UnmatchedCall
-	for _, c := range s.calls {
+	for i, c := range s.calls {
+		if s.reattributedIdx[i] {
+			continue
+		}
 		if c.Late && !c.Held {
 			fail = append(fail, c)
 		}
 	}
 	return dataPlaneCalls(fail)
+}
+
+// reattributeKernelCalls moves unclaimed, non-held Late misses whose kernel
+// SO_TIMESTAMPNS receive timestamp proves they arrived strictly inside their
+// owning test's [reqSentAt, respAt) execution window back onto that test's
+// TestResult.FailureInfo.UnmatchedCalls and marks them reattributed so
+// outside() does not also report them in TestReport.OutsideTestMisses.
+func (s *setCalls) reattributeKernelCalls(testCaseResults []models.TestResult, onAttach func(owner string, c models.UnmatchedCall)) bool {
+	if len(testCaseResults) == 0 {
+		return false
+	}
+	idxByTest := make(map[string]int, len(testCaseResults))
+	for i := range testCaseResults {
+		if id := testCaseResults[i].TestCaseID; id != "" {
+			idxByTest[id] = i
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mutated := false
+	for i, c := range s.calls {
+		if c.Answer != "" || !c.Late || c.Held || s.claimedIdx[i] || s.reattributedIdx[i] {
+			continue
+		}
+		if !c.ArrivalAt || !c.KernelArrivalAt {
+			continue
+		}
+		owner := lateCallOwner(c)
+		if !s.provenInsideTestLocked(c, owner) {
+			continue
+		}
+		idx, ok := idxByTest[owner]
+		if !ok {
+			continue
+		}
+		attached := c
+		attached.Late = false
+		attached.Between = false
+		attached.BeforeSet = false
+		attached.MadeIn = ""
+		attached.MadeAfter = ""
+		attached.MadeBefore = ""
+		testCaseResults[idx].FailureInfo.UnmatchedCalls = append(testCaseResults[idx].FailureInfo.UnmatchedCalls, attached)
+		if onAttach != nil {
+			onAttach(owner, attached)
+		}
+		if s.reattributedIdx == nil {
+			s.reattributedIdx = make(map[int]bool)
+		}
+		s.reattributedIdx[i] = true
+		mutated = true
+	}
+	return mutated
 }
 
 // hasLate reports whether any Late (non-Held) call has already been recorded

@@ -432,7 +432,8 @@ type Proxy struct {
 	// them, for the bytes a test's end waits for (pairbytes.go).
 	paired pairedConns
 
-	Listener net.Listener
+	Listener   net.Listener
+	rxListener atomic.Pointer[net.Listener]
 
 	// inflight keeps, under the proven switch or for an agent that settles
 	// its reads (settleReads), every accepted connection, so a test's end, or
@@ -3149,6 +3150,10 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		}
 	}
 	p.Listener = listener
+	p.rxListener.Store(&listener)
+	if rule := p.getSession(); rule != nil && rule.Mode == models.MODE_TEST {
+		enableListenerRxTimestamps(listener)
+	}
 	// The kernel's count is proven before the proxy says it is ready
 	// (accepts.go); the stop ends the proof.
 	p.canary(ctx, listener)
@@ -3163,6 +3168,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 	// Signal that the server is ready
 	readyChan <- nil
 	defer func(listener net.Listener) {
+		p.rxListener.Store(nil)
 		err := listener.Close()
 
 		if err != nil && !isNetworkClosedErr(err) {
@@ -5337,6 +5343,9 @@ func (p *Proxy) Record(ctx context.Context, mocks chan<- *models.Mock, opts mode
 	// Reset graceful shutdown flag for a new recording session.
 	p.isGracefulShutdown.Store(false)
 	p.stopBegun.Store(false)
+	if lp := p.rxListener.Load(); lp != nil {
+		disableListenerRxTimestamps(*lp)
+	}
 	p.mockReplaySession.Store(false)
 	p.forEachMockManager(func(m *MockManager) {
 		m.SetMockReplaySession(false)
@@ -5441,6 +5450,9 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// Reset graceful shutdown flag for a new mocking session.
 	p.isGracefulShutdown.Store(false)
 	p.stopBegun.Store(false)
+	if lp := p.rxListener.Load(); lp != nil {
+		enableListenerRxTimestamps(*lp)
+	}
 	p.totalMissed.Store(0)
 	// Forget the previous recording's MySQL ports before this test set derives
 	// its own. The agent is a single long-lived process and this registry is
@@ -8920,18 +8932,19 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		if parserErr, ok := err.(models.ParserError); ok && parserErr.ParserErrorType == models.ErrMockNotFound {
 			if parserErr.MismatchReport != nil {
 				errs = append(errs, models.UnmatchedCall{
-					Instance:      parserErr.Instance,
-					At:            parserErr.MismatchReport.At,
-					ArrivalAt:     parserErr.MismatchReport.ArrivalAt,
-					Protocol:      parserErr.MismatchReport.Protocol,
-					ActualSummary: parserErr.MismatchReport.ActualSummary,
-					Operation:     parserErr.MismatchReport.Operation,
-					Command:       parserErr.MismatchReport.Command,
-					Destination:   parserErr.MismatchReport.Destination,
-					ClosestMock:   parserErr.MismatchReport.ClosestMock,
-					Diff:          parserErr.MismatchReport.Diff,
-					NextSteps:     withStagingNote(parserErr, parserErr.MismatchReport.NextSteps),
-					MatchPhase:    parserErr.MismatchReport.MatchPhase,
+					Instance:        parserErr.Instance,
+					At:              parserErr.MismatchReport.At,
+					ArrivalAt:       parserErr.MismatchReport.ArrivalAt,
+					KernelArrivalAt: parserErr.MismatchReport.KernelArrivalAt,
+					Protocol:        parserErr.MismatchReport.Protocol,
+					ActualSummary:   parserErr.MismatchReport.ActualSummary,
+					Operation:       parserErr.MismatchReport.Operation,
+					Command:         parserErr.MismatchReport.Command,
+					Destination:     parserErr.MismatchReport.Destination,
+					ClosestMock:     parserErr.MismatchReport.ClosestMock,
+					Diff:            parserErr.MismatchReport.Diff,
+					NextSteps:       withStagingNote(parserErr, parserErr.MismatchReport.NextSteps),
+					MatchPhase:      parserErr.MismatchReport.MatchPhase,
 					// Separate axis from MatchPhase: the phase still reports
 					// where the cascade stopped, the scope says whether any
 					// mock this miss was compared against targeted that
@@ -9267,12 +9280,27 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 		origReport = reporter.MismatchReport()
 		proxyErr.MismatchReport = origReport
 	}
-	// Refine proven call-arrival timestamps with the connection's accept or
-	// first-read arrival time when parser dispatch (MarkCallRound) lagged.
-	if r := proxyErr.MismatchReport; r != nil && r.ArrivalAt {
-		if arrivalAt := connArrivalFrom(ctx).takeCallAt(r.MarkedTest); !arrivalAt.IsZero() && (r.At.IsZero() || arrivalAt.Before(r.At)) {
+	// Refine call-arrival timestamps with the connection's kernel receive time
+	// (Linux SO_TIMESTAMPNS in MODE_TEST) or accept/first-read time when parser
+	// dispatch (MarkCallRound) lagged. Only a kernel-proven receive timestamp
+	// sets KernelArrivalAt=true so replay never evicts an in-test miss on a
+	// userspace clock read. A kernel stamp is stamped even when the parser did
+	// not set ArrivalAt (e.g. non-exact or late-marked calls), but never
+	// overwrites an earlier proven parser mark (r.At < arrivalAt).
+	if r := proxyErr.MismatchReport; r != nil {
+		arrivalAt, fromKernel := connArrivalFrom(ctx).takeCallAt(r.MarkedTest)
+		if fromKernel && !arrivalAt.IsZero() {
+			if !r.ArrivalAt || r.At.IsZero() || !arrivalAt.After(r.At) {
+				stamped := *r
+				stamped.At = arrivalAt
+				stamped.ArrivalAt = true
+				stamped.KernelArrivalAt = true
+				proxyErr.MismatchReport = &stamped
+			}
+		} else if r.ArrivalAt && !arrivalAt.IsZero() && (r.At.IsZero() || arrivalAt.Before(r.At)) {
 			stamped := *r
 			stamped.At = arrivalAt
+			stamped.KernelArrivalAt = false
 			proxyErr.MismatchReport = &stamped
 		}
 	}
