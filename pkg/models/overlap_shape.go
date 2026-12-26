@@ -683,7 +683,7 @@ func isOverlapReadShape(mk *Mock) bool {
 		for _, req := range mk.Spec.GenericRequests {
 			for _, msg := range req.Message {
 				raw := decodeOutputBinaryBytes(msg)
-				if len(raw) == 0 || raw[0] != '*' {
+				if len(raw) == 0 || raw[0] != '*' || len(raw) > 1<<20 {
 					return false
 				}
 				cmds := parseRESPCommands(string(raw))

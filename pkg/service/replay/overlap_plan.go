@@ -1092,7 +1092,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			}
 			var excludedRoutes map[string]bool
 			for i := int(ws); i < int(we); i++ {
-				rt := op.winRoute(int32(i), false)
+				rt := normalizeOverlapPathIDs(op.winRoute(int32(i), false))
 				if rt == "" || !routeHasAlone[rt] {
 					continue
 				}
@@ -1110,7 +1110,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 				tws := make([]models.TestWindow, 0, int(we-ws))
 				filtOrig = make([]int32, 0, int(we-ws))
 				for i := int(ws); i < int(we); i++ {
-					if excludedRoutes[op.winRoute(int32(i), false)] {
+					if excludedRoutes[normalizeOverlapPathIDs(op.winRoute(int32(i), false))] {
 						continue
 					}
 					w := op.wins[i]
@@ -3337,6 +3337,125 @@ type overlapRouteHashKey struct {
 	hash  uint64
 }
 
+// overlapRangesWithAloneRoutes returns models.OverlapRangesOf(testCases)
+// extended with standalone window intervals for routes participating in any
+// multi-route overlap component so IndexTestSetMocks computes the 24-byte
+// overlap shape keys on disk-backed mocks inside those alone windows too.
+// Returns nil when no two test windows overlap (zero overhead for
+// non-overlapping test sets) and returns the base ranges unchanged when all
+// overlapping components involve a single route.
+func overlapRangesWithAloneRoutes(testCases []*models.TestCase) []models.OverlapTimeRange {
+	base := models.OverlapRangesOf(testCases)
+	if len(base) == 0 {
+		return nil
+	}
+	type winRec struct {
+		start int64
+		end   int64
+		route string
+	}
+	wins := make([]winRec, 0, len(testCases))
+	for _, tc := range testCases {
+		if tc == nil || tc.Name == "" {
+			continue
+		}
+		w := models.RecordedWindow(tc)
+		if w.Start.IsZero() || w.End.IsZero() || w.End.Before(w.Start) {
+			continue
+		}
+		baseRt, _ := overlapInboundRouteKeys(tc)
+		wins = append(wins, winRec{
+			start: w.Start.UnixNano(),
+			end:   w.End.UnixNano(),
+			route: normalizeOverlapPathIDs(baseRt),
+		})
+	}
+	if len(wins) < 2 {
+		return base
+	}
+	sort.Slice(wins, func(i, j int) bool {
+		if wins[i].start != wins[j].start {
+			return wins[i].start < wins[j].start
+		}
+		return wins[i].end < wins[j].end
+	})
+
+	var multiRoutes map[string]bool
+	flushComp := func(cs, ce int) {
+		if ce-cs < 2 {
+			return
+		}
+		firstRt := ""
+		diff := false
+		for i := cs; i < ce; i++ {
+			rt := wins[i].route
+			if rt == "" {
+				continue
+			}
+			if firstRt == "" {
+				firstRt = rt
+			} else if rt != firstRt {
+				diff = true
+				break
+			}
+		}
+		if !diff {
+			return
+		}
+		if multiRoutes == nil {
+			multiRoutes = make(map[string]bool)
+		}
+		for i := cs; i < ce; i++ {
+			if wins[i].route != "" {
+				multiRoutes[wins[i].route] = true
+			}
+		}
+	}
+	compStart := 0
+	compEnd := wins[0].end
+	for i := 1; i < len(wins); i++ {
+		if wins[i].start < compEnd {
+			if wins[i].end > compEnd {
+				compEnd = wins[i].end
+			}
+		} else {
+			flushComp(compStart, i)
+			compStart = i
+			compEnd = wins[i].end
+		}
+	}
+	flushComp(compStart, len(wins))
+	if len(multiRoutes) == 0 {
+		return base
+	}
+
+	merged := make([]models.OverlapTimeRange, 0, len(base)+len(wins))
+	merged = append(merged, base...)
+	for _, w := range wins {
+		if multiRoutes[w.route] {
+			merged = append(merged, models.OverlapTimeRange{Start: w.start, End: w.end})
+		}
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Start != merged[j].Start {
+			return merged[i].Start < merged[j].Start
+		}
+		return merged[i].End < merged[j].End
+	})
+	out := merged[:1]
+	for _, r := range merged[1:] {
+		last := &out[len(out)-1]
+		if r.Start <= last.End {
+			if r.End > last.End {
+				last.End = r.End
+			}
+		} else {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // computeAloneRouteShapes implements the alone-window route evidence rule:
 // a window of route R is "alone" when no window of any route != R overlaps it.
 // For routes participating in a multi-route overlap component, this returns
@@ -3351,6 +3470,11 @@ func (op *overlapPlan) computeAloneRouteShapes(
 		return nil, nil, nil
 	}
 
+	winNormRt := make([]string, nW)
+	for i := 0; i < nW; i++ {
+		winNormRt[i] = normalizeOverlapPathIDs(op.winRoute(int32(i), false))
+	}
+
 	// Collect routes that appear inside a multi-route overlap component.
 	var multiRouteOverlap map[string]bool
 	for c := range compSize {
@@ -3361,7 +3485,7 @@ func (op *overlapPlan) computeAloneRouteShapes(
 		firstRt := ""
 		diff := false
 		for i := ws; i < we; i++ {
-			rt := op.winRoute(int32(i), false)
+			rt := winNormRt[i]
 			if rt == "" {
 				continue
 			}
@@ -3379,7 +3503,7 @@ func (op *overlapPlan) computeAloneRouteShapes(
 			multiRouteOverlap = make(map[string]bool)
 		}
 		for i := ws; i < we; i++ {
-			if rt := op.winRoute(int32(i), false); rt != "" {
+			if rt := winNormRt[i]; rt != "" {
 				multiRouteOverlap[rt] = true
 			}
 		}
@@ -3396,7 +3520,7 @@ func (op *overlapPlan) computeAloneRouteShapes(
 	hasMax1, hasMax2 := false, false
 	for i := 0; i < nW; i++ {
 		w := op.wins[i]
-		rt := op.winRoute(int32(i), false)
+		rt := winNormRt[i]
 		if hasMax1 {
 			if maxEnd1Route != rt {
 				if w.start <= maxEnd1 {
@@ -3427,7 +3551,7 @@ func (op *overlapPlan) computeAloneRouteShapes(
 	hasMin1, hasMin2 := false, false
 	for i := nW - 1; i >= 0; i-- {
 		w := op.wins[i]
-		rt := op.winRoute(int32(i), false)
+		rt := winNormRt[i]
 		if hasMin1 {
 			if minStart1Route != rt {
 				if minStart1 <= w.end {
@@ -3463,7 +3587,7 @@ func (op *overlapPlan) computeAloneRouteShapes(
 		if hasOtherRouteOverlap[i] {
 			continue
 		}
-		rt := op.winRoute(int32(i), false)
+		rt := winNormRt[i]
 		if !multiRouteOverlap[rt] {
 			continue
 		}
@@ -3484,8 +3608,12 @@ func (op *overlapPlan) computeAloneRouteShapes(
 	// Single forward sweep over sorted op.mocks: record every fine/coarse shape
 	// observed inside an alone window of a multi-route-overlapping route.
 	// Active alone windows at any timestamp all belong to the same route.
+	// Fail closed: if any mock in an alone window is still on disk without
+	// precomputed overlap keys, drop that route from routeHasAlone so missing
+	// keys can never be mistaken for "0 calls of this shape".
 	nextAlone := 0
 	var active []aloneSpan
+	var poisonedRoutes map[string]bool
 	for mIdx, m := range op.mocks {
 		for nextAlone < len(aloneWins) && aloneWins[nextAlone].start <= m.at {
 			active = append(active, aloneWins[nextAlone])
@@ -3506,11 +3634,18 @@ func (op *overlapPlan) computeAloneRouteShapes(
 			}
 		}
 		active = kept
-		if matchedRoute == "" {
+		if matchedRoute == "" || poisonedRoutes[matchedRoute] {
 			continue
 		}
 		fineH, _, coarseH, _, ok := mockObjs[mIdx].OverlapKeysWithCoarse()
 		if !ok {
+			if mockObjs[mIdx] != nil && mockObjs[mIdx].PayloadOnDisk() {
+				if poisonedRoutes == nil {
+					poisonedRoutes = make(map[string]bool)
+				}
+				poisonedRoutes[matchedRoute] = true
+				delete(routeHasAlone, matchedRoute)
+			}
 			continue
 		}
 		if routeAloneFine == nil {
@@ -3532,7 +3667,7 @@ func (op *overlapPlan) hasUnfinishedSameRouteCoverLocked(mIdx int, wIdx int32) b
 		return false
 	}
 	at := op.mocks[mIdx].at
-	wRoute := op.winRoute(wIdx, false)
+	wRoute := normalizeOverlapPathIDs(op.winRoute(wIdx, false))
 	ws, we := int(op.compWinStart[c]), int(op.compWinEnd[c])
 	for other := ws; other < we; other++ {
 		if int32(other) == wIdx || op.finished[other] {
@@ -3542,7 +3677,7 @@ func (op *overlapPlan) hasUnfinishedSameRouteCoverLocked(mIdx int, wIdx int32) b
 		if ow.start > at {
 			break
 		}
-		if ow.end >= at && op.winRoute(int32(other), false) == wRoute {
+		if ow.end >= at && normalizeOverlapPathIDs(op.winRoute(int32(other), false)) == wRoute {
 			return true
 		}
 	}

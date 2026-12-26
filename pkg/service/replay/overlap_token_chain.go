@@ -327,6 +327,7 @@ func buildOverlapEvidenceAndTokenSets(
 	var possible [][]int
 	var doubted []bool
 	var callIdxByMockIdx []int32
+	evRemaining := 0
 	if len(allCalls) > 0 {
 		ev, possible, doubted = newOverlapAnswerEvidenceSetInit(allTests, allCalls, defaultOverlapAnswerPlaceConfig())
 		if !ev.aborted {
@@ -337,6 +338,7 @@ func buildOverlapEvidenceAndTokenSets(
 			for ci, in := range allCalls {
 				if int(in.MockIdx) >= 0 && int(in.MockIdx) < nOwned {
 					callIdxByMockIdx[in.MockIdx] = int32(ci)
+					evRemaining++
 				}
 			}
 		}
@@ -344,51 +346,117 @@ func buildOverlapEvidenceAndTokenSets(
 
 	tok, bytesLeft, tokReady := newOverlapTokenChainSetInit(allTests, winEnds, nOwned, total)
 
-	needEv := ev != nil && !ev.aborted
+	needEv := ev != nil && !ev.aborted && evRemaining > 0
 	needTok := tokReady && !tok.aborted
 	if !needEv && !needTok {
+		if ev != nil && !ev.aborted {
+			ev.computeWholeRecordingSure(possible, doubted)
+		}
 		return ev, tok
 	}
 
 	batchRaw := make([]*models.Mock, 0, overlapPlacePayloadBatchSize)
+	batchIdxs := make([]int, 0, overlapPlacePayloadBatchSize)
 	ansAllScratch := make(map[string]struct{}, 64)
 	ansProofScratch := make(map[string]struct{}, 64)
 	reqScratch := make(map[string]struct{}, 64)
 
-	for batchStart := 0; batchStart < total && (needEv || needTok); batchStart += overlapPlacePayloadBatchSize {
-		if !needTok && batchStart >= nOwned {
+	abortEv := func() {
+		if ev != nil {
+			ev.tests = nil
+			ev.calls = nil
+			ev.aborted = true
+		}
+		needEv = false
+	}
+	ingestEvBatch := func(idxs []int, mocks []*models.Mock) {
+		for k, mk := range mocks {
+			ci := callIdxByMockIdx[idxs[k]]
+			if ci < 0 {
+				continue
+			}
+			if _, ok := ev.ingestHydratedCall(int(ci), allCalls[ci], mk, possible, doubted); !ok {
+				needEv = false
+				return
+			}
+			evRemaining--
+			if evRemaining == 0 {
+				needEv = false
+				return
+			}
+		}
+	}
+
+	cursor := 0
+	for cursor < total && (needEv || needTok) {
+		if !needTok && cursor >= nOwned {
 			break
-		}
-		batchEnd := batchStart + overlapPlacePayloadBatchSize
-		if batchEnd > total {
-			batchEnd = total
-		}
-		if !needTok && batchEnd > nOwned {
-			batchEnd = nOwned
 		}
 		batchRaw = batchRaw[:0]
-		for i := batchStart; i < batchEnd; i++ {
-			if i < nOwned {
-				batchRaw = append(batchRaw, allMocks[i])
-			} else {
-				batchRaw = append(batchRaw, extraContextMocks[i-nOwned])
+		batchIdxs = batchIdxs[:0]
+		if !needTok {
+			for cursor < nOwned && len(batchRaw) < overlapPlacePayloadBatchSize {
+				if callIdxByMockIdx[cursor] >= 0 {
+					batchRaw = append(batchRaw, allMocks[cursor])
+					batchIdxs = append(batchIdxs, cursor)
+				}
+				cursor++
+			}
+		} else {
+			limit := cursor + overlapPlacePayloadBatchSize
+			if limit > total {
+				limit = total
+			}
+			for ; cursor < limit; cursor++ {
+				if cursor < nOwned {
+					batchRaw = append(batchRaw, allMocks[cursor])
+				} else {
+					batchRaw = append(batchRaw, extraContextMocks[cursor-nOwned])
+				}
+				batchIdxs = append(batchIdxs, cursor)
 			}
 		}
-		resolved, _, err := models.WithPayloads(ctx, batchRaw)
-		if err != nil || len(resolved) != len(batchRaw) {
-			if needEv {
-				ev.tests = nil
-				ev.calls = nil
-				ev.aborted = true
-			}
-			if needTok {
-				tok = abortedTokenChainSet("token_chain_incomplete_payload")
-			}
-			break
+		if len(batchRaw) == 0 {
+			continue
 		}
 
-		for offset, mk := range resolved {
-			i := batchStart + offset
+		resolved, _, err := models.WithPayloads(ctx, batchRaw)
+		if err != nil || len(resolved) != len(batchRaw) {
+			if needTok {
+				tok = abortedTokenChainSet("token_chain_incomplete_payload")
+				needTok = false
+			}
+			if needEv {
+				// Preserve exact two-pass abort isolation: an error on
+				// extraContextMocks or a non-allCalls mock aborts only tok;
+				// retry WithPayloads on this chunk's allCalls subset alone.
+				evRaw := make([]*models.Mock, 0, len(batchRaw))
+				evIdxs := make([]int, 0, len(batchRaw))
+				for k, idx := range batchIdxs {
+					if idx < nOwned && callIdxByMockIdx[idx] >= 0 {
+						evRaw = append(evRaw, batchRaw[k])
+						evIdxs = append(evIdxs, idx)
+					}
+				}
+				if len(evRaw) == 0 {
+					continue
+				}
+				if len(evRaw) == len(batchRaw) {
+					abortEv()
+					continue
+				}
+				evRes, _, evErr := models.WithPayloads(ctx, evRaw)
+				if evErr != nil || len(evRes) != len(evRaw) {
+					abortEv()
+					continue
+				}
+				ingestEvBatch(evIdxs, evRes)
+			}
+			continue
+		}
+
+		for k, mk := range resolved {
+			i := batchIdxs[k]
 			kind := ""
 			if needEv && i < nOwned {
 				if ci := callIdxByMockIdx[i]; ci >= 0 {
@@ -396,6 +464,11 @@ func buildOverlapEvidenceAndTokenSets(
 					kind, ok = ev.ingestHydratedCall(int(ci), allCalls[ci], mk, possible, doubted)
 					if !ok {
 						needEv = false
+					} else {
+						evRemaining--
+						if evRemaining == 0 {
+							needEv = false
+						}
 					}
 				}
 			}
@@ -607,7 +680,7 @@ func (s *OverlapTokenChainSet) HasUnreferencedProofTokenForWin(mIdx, wIdx int, w
 				continue
 			}
 			b := &s.slots[carrierIdx]
-			if !b.validTimes || b.reqAt <= a.resAt {
+			if !b.validTimes || b.reqAt < a.resAt {
 				continue
 			}
 			if b.reqAt >= winStart && b.reqAt <= winEnd {
