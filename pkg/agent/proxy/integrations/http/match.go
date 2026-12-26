@@ -8621,7 +8621,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		}
 		diffs := len(candDiffs)
 		if alreadyUsed {
-			if outsideWriteRepeatSafeForCall(ctx, input, live, n, []*models.Mock{m}) && (minUsedDiffs < 0 || diffs < minUsedDiffs) {
+			if minUsedDiffs < 0 || diffs < minUsedDiffs {
 				minUsedDiffs = diffs
 			}
 			continue

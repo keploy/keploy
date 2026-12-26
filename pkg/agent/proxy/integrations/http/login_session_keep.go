@@ -1,10 +1,6 @@
 package http
 
 import (
-	"context"
-	"encoding/json"
-	"strings"
-
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -122,73 +118,9 @@ func httpRespOf(m *models.Mock) *models.HTTPResp {
 	return nil
 }
 
-func outsideWriteResponseJSONObj(resp *models.HTTPResp) (map[string]any, bool) {
-	if resp == nil {
-		return nil, false
-	}
-	body := strings.TrimSpace(resp.EffectiveBody())
-	if len(body) < 2 || body[0] != '{' {
-		return nil, false
-	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(body), &obj); err != nil || obj == nil {
-		return nil, false
-	}
-	return obj, true
-}
-
-func outsideWriteResponseIsJSONRPC(resp *models.HTTPResp) bool {
-	obj, ok := outsideWriteResponseJSONObj(resp)
-	if !ok {
-		return false
-	}
-	_, isRPC := obj["jsonrpc"]
-	return isRPC
-}
-
-func jsonValueHasAssignedIDKey(v any) bool {
-	switch x := v.(type) {
-	case map[string]any:
-		for rawK, child := range x {
-			k := strings.ToLower(strings.TrimSpace(rawK))
-			if k == "id" || k == "uuid" || strings.HasSuffix(k, "_id") ||
-				(len(rawK) > 2 && (strings.HasSuffix(rawK, "Id") || strings.HasSuffix(rawK, "ID"))) {
-				return true
-			}
-			if jsonValueHasAssignedIDKey(child) {
-				return true
-			}
-		}
-	case []any:
-		for _, child := range x {
-			if jsonValueHasAssignedIDKey(child) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func outsideWriteResponseCarriesAssignedID(resp *models.HTTPResp) bool {
-	if resp == nil {
-		return true
-	}
-	if isHTTPPureReceiptResponse(resp) {
-		return false
-	}
-	obj, ok := outsideWriteResponseJSONObj(resp)
-	if !ok {
-		return false
-	}
-	if _, isRPC := obj["jsonrpc"]; isRPC {
-		return false
-	}
-	return jsonValueHasAssignedIDKey(obj)
-}
-
 // outsideWritePoolHasPlainReceiptAnswer reports whether all recordings in pool
 // can safely repeat once used up in outside-of-test second look: a single
-// recording on the route whose response carries no assigned entity ID, or >=2
+// recording on the route (no evidence of distinct per-call answers), or >=2
 // recordings whose responses are identical ignoring receipt headers like
 // Date/X-Request-Id.
 func outsideWritePoolHasPlainReceiptAnswer(pool []*models.Mock) bool {
@@ -196,8 +128,7 @@ func outsideWritePoolHasPlainReceiptAnswer(pool []*models.Mock) bool {
 		return false
 	}
 	if len(pool) == 1 {
-		resp := httpRespOf(pool[0])
-		return resp != nil && !outsideWriteResponseCarriesAssignedID(resp)
+		return hasHTTPResponseOrSpilled(pool[0])
 	}
 	ref := httpRespOf(pool[0])
 	if ref == nil {
@@ -207,29 +138,6 @@ func outsideWritePoolHasPlainReceiptAnswer(pool []*models.Mock) bool {
 		resp := httpRespOf(m)
 		if resp == nil || !httpOutsideResponsesEqualIgnoringReceiptHeaders(ref, resp) {
 			return false
-		}
-	}
-	return true
-}
-
-func outsideWriteRepeatSafeForCall(
-	ctx context.Context,
-	input *req,
-	live destination,
-	n strictNoise,
-	pool []*models.Mock,
-) bool {
-	if !outsideWritePoolHasPlainReceiptAnswer(pool) {
-		return false
-	}
-	if input != nil && len(input.body) > 0 {
-		last := pool[len(pool)-1]
-		if last != nil && len(last.Spec.Correlations) == 0 {
-			if resp := httpRespOf(last); resp != nil && !outsideWriteResponseIsJSONRPC(resp) {
-				if responseEchoesUnmatchedRequestDiff(resp, strictDiff(ctx, input, live, last, n)) {
-					return false
-				}
-			}
 		}
 	}
 	return true

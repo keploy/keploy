@@ -394,6 +394,60 @@ func TestStrictHTTP_OutsideRepeatEnvScopeDiskStreamAndSpilledPerson(t *testing.T
 					t.Fatalf("leaf service field with app-made UUID must be answered (200): status=%d body=%q", st, b)
 				}
 			})
+
+			t.Run("equal_writes_at_start_repeat_last_even_with_id", func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+				m1 := makeDynHTTPMock("seqw-1", http.MethodPost, "api.local", "/v1/items",
+					"application/json", `{"item":"alpha"}`, `{"id":1}`, t0.Add(time.Second))
+				m2 := makeDynHTTPMock("seqw-2", http.MethodPost, "api.local", "/v1/items",
+					"application/json", `{"item":"alpha"}`, `{"id":2}`, t0.Add(2*time.Second))
+				for _, m := range []*models.Mock{m1, m2} {
+					m.TestModeInfo.IsFiltered = false
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+				}
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(30 * time.Second), true })
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "test-1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
+				})
+				wireRecordedAllForTest(mm, []*models.Mock{m1, m2})
+				mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, models.BaseTime, models.BaseTime)
+				mm.ServeExactPool(models.PoolKeyNone, []string{m1.Name, m2.Name})
+				for i, want := range []string{`{"id":1}`, `{"id":2}`, `{"id":2}`} {
+					st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/v1/items",
+						"application/json", `{"item":"alpha"}`, nil)
+					if st != http.StatusOK || b != want {
+						t.Fatalf("equal start write #%d: status=%d body=%q, want 200 %s", i+1, st, b, want)
+					}
+				}
+			})
+
+			t.Run("repeated_notify_with_bot_id_stays_on_own_channel", func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+				mOps := makeDynHTTPMock("slack-ops", http.MethodPost, "slack.local", "/api/chat.postMessage",
+					"application/json", `{"channel":"ops","text":"boot-1"}`,
+					`{"ok":true,"channel":"ops","message":{"bot_id":"B01OPS"}}`, t0.Add(time.Second))
+				mBill := makeDynHTTPMock("slack-billing", http.MethodPost, "slack.local", "/api/chat.postMessage",
+					"application/json", `{"channel":"billing","text":"invoice-1"}`,
+					`{"ok":true,"channel":"billing","message":{"bot_id":"B02BILL"}}`, t0.Add(2*time.Second))
+				mm := newOutsideMM(t, []*models.Mock{mOps, mBill})
+
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "slack.local", "/api/chat.postMessage",
+					"application/json", `{"channel":"ops","text":"boot-1"}`, nil); st != http.StatusOK || !strings.Contains(b, `"ops"`) {
+					t.Fatalf("first ops notify failed: status=%d body=%q", st, b)
+				}
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "slack.local", "/api/chat.postMessage",
+					"application/json", `{"channel":"ops","text":"boot-2"}`, nil); st != http.StatusOK || !strings.Contains(b, `"ops"`) || strings.Contains(b, `"billing"`) {
+					t.Fatalf("second ops notify with bot_id in answer must stay on ops, never billing: status=%d body=%q", st, b)
+				}
+			})
 		})
 	}
 }

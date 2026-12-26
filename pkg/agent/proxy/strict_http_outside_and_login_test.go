@@ -2934,11 +2934,12 @@ func TestStrictHTTP_RuleA_Row116_Row118_And_Hunt1b(t *testing.T) {
 					"application/json", `{"job":"a","n":99}`, map[string]string{"X-Tenant": "alpha"}); st != http.StatusOK || b != `{"id":10}` {
 					t.Fatalf("ruleA call 1 got %d %q, want 200 id=10", st, b)
 				}
-				// Call 2 (one POST more, all unowned used): Row 146 refuses an exhausted
-				// distinct-ID write ({"id":10}) rather than repeating its ID or stealing future-test mFuture.
+				// Call 2 (one POST more on single unowned recording): outside-of-test
+				// second look repeats the single unowned recording (matching v3.13.23)
+				// without stealing future-test mFuture.
 				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/v1/events",
-					"application/json", `{"job":"a","n":100}`, map[string]string{"X-Tenant": "alpha"}); st != http.StatusBadGateway {
-					t.Fatalf("ruleA second look call 2 (exhausted distinct-id write) got %d %q, want 502", st, b)
+					"application/json", `{"job":"a","n":100}`, map[string]string{"X-Tenant": "alpha"}); st != http.StatusOK || b != `{"id":10}` {
+					t.Fatalf("outside second look call 2 (single unowned recording repeat) got %d %q, want 200 id=10", st, b)
 				}
 				// Control: future test's own exact call must STILL get its own answer mFuture.
 				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/v1/events",

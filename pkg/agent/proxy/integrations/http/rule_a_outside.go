@@ -768,9 +768,10 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				outsidePersonRank(chosenExact[topExactEnd], namelessExactPref) == topExactPerson {
 				topExactEnd++
 			}
-			pickedExact := h.ruleAPickForCall(mockDb, chosenExact[:topExactEnd], isReadOnlyExact, servedTracker)
+			allowRepeatEqual := func([]*models.Mock) bool { return true }
+			pickedExact := h.ruleAPickForCallChecked(mockDb, chosenExact[:topExactEnd], isReadOnlyExact, servedTracker, allowRepeatEqual)
 			if pickedExact == nil && topExactEnd < len(chosenExact) {
-				pickedExact = h.ruleAPickForCall(mockDb, chosenExact[topExactEnd:], isReadOnlyExact, servedTracker)
+				pickedExact = h.ruleAPickForCallChecked(mockDb, chosenExact[topExactEnd:], isReadOnlyExact, servedTracker, allowRepeatEqual)
 			}
 			if pickedExact != nil {
 				h.emitRuleAOutsideNotice(mockDb, input, pickedExact)
@@ -862,34 +863,31 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	// while single recordings and identical-receipt writes continue to answer.
 	isReadOnlyCall := input.method == "GET" || input.method == "HEAD" ||
 		(len(chosenTier) > 0 && isReadOnlyHTTPMock(chosenTier[0]))
-	canRepeatWrite := func(p []*models.Mock) bool {
-		return outsideWriteRepeatSafeForCall(ctx, input, live, n, p)
-	}
+	allowRepeatEqual := func([]*models.Mock) bool { return true }
 	pickFromTier := func(tier []*models.Mock) *models.Mock {
 		if len(tier) == 0 {
 			return nil
 		}
 		if exactAllFields := exactPathQueryBodyMatches(input, tier); len(exactAllFields) > 0 {
-			return h.ruleAPickForCallChecked(mockDb, exactAllFields, isReadOnlyCall, servedTracker, canRepeatWrite)
+			return h.ruleAPickForCallChecked(mockDb, exactAllFields, isReadOnlyCall, servedTracker, allowRepeatEqual)
 		}
 		if byteEq := h.byteEqualBodyMatches(input.body, tier); len(byteEq) > 0 {
-			return h.ruleAPickForCallChecked(mockDb, byteEq, isReadOnlyCall, servedTracker, canRepeatWrite)
+			return h.ruleAPickForCallChecked(mockDb, byteEq, isReadOnlyCall, servedTracker, allowRepeatEqual)
 		}
 		callBody := callBodyRead{raw: input.body}
 		if sameCall := h.sameCallBodies(tier, callBody.get(), userBodyNoise); len(sameCall) > 0 {
-			return h.ruleAPickForCallChecked(mockDb, sameCall, isReadOnlyCall, servedTracker, canRepeatWrite)
+			return h.ruleAPickForCall(mockDb, sameCall, isReadOnlyCall, servedTracker)
 		}
 		pool := tier
 		if len(pool) == 1 {
-			return h.ruleAPickForCallChecked(mockDb, pool, isReadOnlyCall, servedTracker, canRepeatWrite)
+			return h.ruleAPickForCall(mockDb, pool, isReadOnlyCall, servedTracker)
 		}
 		// For writes with multiple route candidates, find the closest request
 		// over the whole tier (used and unused included) BEFORE dropping used
 		// recordings. Otherwise a repeated operation (e.g. a second JSON-RPC
 		// eth_blockNumber or second ops notify) could have its used recording
 		// dropped and fall onto an unrelated unused operation (eth_getBalance
-		// or billing notify). If the closest used recording carries an assigned
-		// ID and cannot repeat, fall through to remaining unused recordings.
+		// or billing notify).
 		if !isReadOnlyCall {
 			minDiffs := -1
 			var closest []*models.Mock
@@ -907,8 +905,9 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				}
 			}
 			if len(closest) > 0 && len(closest) < len(pool) {
-				if pickedClosest := h.ruleAPickForCallChecked(mockDb, closest, isReadOnlyCall, servedTracker, canRepeatWrite); pickedClosest != nil {
-					return pickedClosest
+				pool = closest
+				if len(pool) == 1 {
+					return h.ruleAPickForCall(mockDb, pool, isReadOnlyCall, servedTracker)
 				}
 			}
 		}
@@ -929,7 +928,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			}
 			if len(unserved) > 0 {
 				candPool = unserved
-			} else if isReadOnlyCall || canRepeatWrite(pool) {
+			} else if isReadOnlyCall || outsideWritePoolHasPlainReceiptAnswer(pool) {
 				candPool = pool[len(pool)-1:]
 			} else {
 				candPool = nil
@@ -939,7 +938,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			return nil
 		}
 		if len(candPool) == 1 {
-			return h.ruleAPickForCallChecked(mockDb, candPool, isReadOnlyCall, servedTracker, canRepeatWrite)
+			return h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
 		}
 		if okF, fuzzyBest, errF := h.performFuzzyMatch(ctx, candPool, input.body); errF == nil && okF && fuzzyBest != nil {
 			if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
@@ -947,7 +946,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			}
 			return fuzzyBest
 		}
-		return h.ruleAPickForCallChecked(mockDb, candPool, isReadOnlyCall, servedTracker, canRepeatWrite)
+		return h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
 	}
 	topTierEnd := 1
 	topHost := outsideWriteHostTier(live, chosenTier[0], liveHostKnown)
