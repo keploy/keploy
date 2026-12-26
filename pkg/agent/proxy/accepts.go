@@ -175,6 +175,7 @@ func (p *Proxy) noteMark(ln net.Listener, markErr error) {
 		p.acceptsErr, p.acceptsLn = nil, ln
 	}
 	p.acceptsMu.Unlock()
+	p.netstat.reset()
 	if markErr != nil {
 		p.warnUncounted(markErr)
 	}
@@ -558,6 +559,7 @@ func (p *Proxy) closeAccepts() {
 	p.acceptsLn = nil
 	p.accepts.Fail(errListenerClosed)
 	p.acceptsMu.Unlock()
+	p.netstat.close()
 	p.paired.fail(errListenerClosed)
 }
 
@@ -651,50 +653,78 @@ func (p *Proxy) WaitAccepted(ctx context.Context, n uint64) error {
 	return p.accepts.WaitAccepted(ctx, n)
 }
 
-// ListenDrops are the kernel's counts of what it dropped at the proxy's
-// marked listener (models.ListenDrops): the listener's own, then its network
-// namespace's. It fails as Accepted does, and where the platform cannot read
-// the listener's; the namespace's it cannot read is said in NetUnread, and
-// every drop at the listener then counts.
-func (p *Proxy) ListenDrops() (models.ListenDrops, error) {
+// readListenerDrops sums the kernel's per-listener drop count across every
+// TCP socket backing the marked listener and returns the listener alongside
+// its first RawConn for namespace verification.
+func (p *Proxy) readListenerDrops() (uint64, net.Listener, syscall.RawConn, error) {
 	ln, err := p.markedListener()
 	if err != nil {
-		return models.ListenDrops{}, err
+		return 0, nil, nil, err
 	}
 	if _, err := p.accepts.Accepted(); err != nil {
-		return models.ListenDrops{}, err
+		return 0, nil, nil, err
 	}
-	var tcpLns []*net.TCPListener
-	if ml, ok := ln.(*bindaddr.MultiListener); ok {
-		for _, sub := range ml.Listeners() {
-			if tl, ok := sub.(*net.TCPListener); ok {
-				tcpLns = append(tcpLns, tl)
-			}
+	if tl, ok := ln.(*net.TCPListener); ok {
+		rc, err := tl.SyscallConn()
+		if err != nil {
+			return 0, nil, nil, fmt.Errorf("%w: reach the proxy's listener: %v", models.ErrProxyConnsUnsupported, err)
 		}
-	} else if tl, ok := ln.(*net.TCPListener); ok {
-		tcpLns = append(tcpLns, tl)
+		own, err := listenerDrops(rc)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		return own, ln, rc, nil
 	}
-	if len(tcpLns) == 0 {
-		return models.ListenDrops{}, fmt.Errorf("%w: proxy listener %T is not a TCP listener", models.ErrProxyConnsUnsupported, ln)
+	ml, ok := ln.(*bindaddr.MultiListener)
+	if !ok {
+		return 0, nil, nil, fmt.Errorf("%w: proxy listener %T is not a TCP listener", models.ErrProxyConnsUnsupported, ln)
 	}
 	var totalOwn uint64
 	var firstRC syscall.RawConn
-	for _, tl := range tcpLns {
+	for _, sub := range ml.Listeners() {
+		tl, ok := sub.(*net.TCPListener)
+		if !ok {
+			continue
+		}
 		rc, err := tl.SyscallConn()
 		if err != nil {
-			return models.ListenDrops{}, fmt.Errorf("%w: reach the proxy's listener: %v", models.ErrProxyConnsUnsupported, err)
+			return 0, nil, nil, fmt.Errorf("%w: reach the proxy's listener: %v", models.ErrProxyConnsUnsupported, err)
 		}
 		if firstRC == nil {
 			firstRC = rc
 		}
 		own, err := listenerDrops(rc)
 		if err != nil {
-			return models.ListenDrops{}, err
+			return 0, nil, nil, err
 		}
 		totalOwn += own
 	}
+	if firstRC == nil {
+		return 0, nil, nil, fmt.Errorf("%w: proxy listener %T is not a TCP listener", models.ErrProxyConnsUnsupported, ln)
+	}
+	return totalOwn, ln, firstRC, nil
+}
+
+// ListenerOwnDrops reads only the listening socket's own kernel drop count
+// without reading the network namespace's global counters. It fails exactly
+// as ListenDrops does when the listener is unmarked, closed, or unreadable.
+func (p *Proxy) ListenerOwnDrops() (uint64, error) {
+	own, _, _, err := p.readListenerDrops()
+	return own, err
+}
+
+// ListenDrops are the kernel's counts of what it dropped at the proxy's
+// marked listener (models.ListenDrops): the listener's own, then its network
+// namespace's. It fails as Accepted does, and where the platform cannot read
+// the listener's; the namespace's it cannot read is said in NetUnread, and
+// every drop at the listener then counts.
+func (p *Proxy) ListenDrops() (models.ListenDrops, error) {
+	totalOwn, ln, firstRC, err := p.readListenerDrops()
+	if err != nil {
+		return models.ListenDrops{}, err
+	}
 	d := models.ListenDrops{Listener: totalOwn}
-	if d.Net, err = netListenDrops(firstRC); err != nil {
+	if d.Net, err = p.netstat.read(ln, firstRC); err != nil {
 		d.Net, d.NetUnread = 0, err.Error()
 	} else {
 		d.NetKnown = true
@@ -713,10 +743,11 @@ func (p *Proxy) Serve(ctx context.Context, ready chan<- error) error {
 // counter: were a method renamed, the agent's type assertion would stop
 // matching and every begin and end would read "unknown".
 var (
-	_ agent.AcceptCounter      = (*Proxy)(nil)
-	_ agent.ListenerCountTaker = (*Proxy)(nil)
-	_ agent.PairedBytesWaiter  = (*Proxy)(nil)
-	_ agent.PairedBytesSettler = (*Proxy)(nil)
-	_ agent.PairedBytesChecker = (*Proxy)(nil)
-	_ agent.CountingReporter   = (*Proxy)(nil)
+	_ agent.AcceptCounter       = (*Proxy)(nil)
+	_ agent.ListenerDropsReader = (*Proxy)(nil)
+	_ agent.ListenerCountTaker  = (*Proxy)(nil)
+	_ agent.PairedBytesWaiter   = (*Proxy)(nil)
+	_ agent.PairedBytesSettler  = (*Proxy)(nil)
+	_ agent.PairedBytesChecker  = (*Proxy)(nil)
+	_ agent.CountingReporter    = (*Proxy)(nil)
 )

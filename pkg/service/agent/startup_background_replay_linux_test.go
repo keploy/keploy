@@ -29,6 +29,7 @@ type realInstanceProxy struct{ *proxyPkg.Proxy }
 func (realInstanceProxy) Accepted() (uint64, error)                  { return 0, nil }
 func (realInstanceProxy) WaitAccepted(context.Context, uint64) error { return nil }
 func (realInstanceProxy) ListenDrops() (models.ListenDrops, error)   { return models.ListenDrops{}, nil }
+func (realInstanceProxy) ListenerOwnDrops() (uint64, error)          { return 0, nil }
 
 func httpStartupMock(name, path, body string, at time.Time) *models.Mock {
 	fullURL := "http://127.0.0.1:18093" + path

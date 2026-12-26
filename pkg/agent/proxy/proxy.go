@@ -399,6 +399,9 @@ type Proxy struct {
 	acceptsMu  sync.Mutex
 	acceptsLn  net.Listener
 	acceptsErr error
+	// netstat keeps /proc/self/net/netstat open across ListenDrops reads on
+	// Linux (zero-size no-op on other platforms), closed on listener/proxy teardown.
+	netstat netstatReader
 	// listenerCounter is the hooks' count of the listener's connections
 	// (SetListenerCounter); nil under the switch off. early holds what the
 	// canary accepted before its own connection, for the accept loop, until
@@ -5134,6 +5137,8 @@ func (p *Proxy) StopProxyServer(ctx context.Context) {
 	if p.removeCaptureWatermark != nil {
 		p.removeCaptureWatermark()
 	}
+
+	p.netstat.close()
 
 	p.CloseErrorChannel()
 	if len(cleanupErrors) > 0 {

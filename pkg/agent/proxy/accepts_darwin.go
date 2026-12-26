@@ -24,13 +24,17 @@ import (
 // listener's count is charged as a capture loss to the open test.
 func listenerDrops(syscall.RawConn) (uint64, error) { return 0, nil }
 
-// netListenDrops is not read on darwin: macOS has no network namespace, and
+// netstatReader is a no-op on darwin: macOS has no network namespace, and
 // keploy does not read the system's count of listen-queue drops. The error
 // leaves models.ListenDrops.NetKnown false, so every rise of the listener's
 // own count is charged (the agent's chargeDrops).
-func netListenDrops(syscall.RawConn) (uint64, error) {
+type netstatReader struct{}
+
+func (*netstatReader) read(net.Listener, syscall.RawConn) (uint64, error) {
 	return 0, errors.New("macOS has no network namespace's listen drops for keploy to read")
 }
+func (*netstatReader) reset() {}
+func (*netstatReader) close() {}
 
 // noFastOpen is a no-op on darwin.
 func noFastOpen(net.Listener) error { return nil }

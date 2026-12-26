@@ -1287,3 +1287,128 @@ func TestWithTheSwitchOffABeginWaitsForEveryConnection(t *testing.T) {
 	defer sp.fmu.Unlock()
 	require.Zero(t, sp.scopes, "with the switch off a settle keeps to no scope")
 }
+
+// countingDropsProxy wraps settleProxy and implements coreAgent.ListenerDropsReader
+// so tests can prove settle reads the namespace's ListenDrops exactly once per
+// settle while intermediate looks use the cheap per-listener counter.
+type countingDropsProxy struct {
+	*settleProxy
+	fullReads atomic.Int64
+	ownReads  atomic.Int64
+	ownErr    atomic.Pointer[error]
+}
+
+var _ coreAgent.ListenerDropsReader = (*countingDropsProxy)(nil)
+
+func (c *countingDropsProxy) ListenDrops() (models.ListenDrops, error) {
+	c.fullReads.Add(1)
+	return c.settleProxy.ListenDrops()
+}
+
+func (c *countingDropsProxy) ListenerOwnDrops() (uint64, error) {
+	c.ownReads.Add(1)
+	if ep := c.ownErr.Load(); ep != nil {
+		return 0, *ep
+	}
+	d, err := c.settleProxy.ListenDrops()
+	return d.Listener, err
+}
+
+// Cure (a): a full settle reads the network namespace's ListenDrops exactly
+// once (at settle completion), using the cheap listener-only counter for all
+// intermediate looks (initial snapshot, watchdog wake-ups, waitProxyPhases,
+// WaitProxyAccepted), while preserving drop window accounting and error
+// propagation identically.
+func TestSettleReadsNamespaceDropsOncePerSettle(t *testing.T) {
+	for _, provenVal := range []string{"", "1"} {
+		name := "proven=0"
+		if provenVal == "1" {
+			name = "proven=1"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, provenVal)
+			w := stallWake(t)
+			a, h, base := settleAgent()
+			cp := &countingDropsProxy{settleProxy: base}
+			a.Proxy = cp
+
+			// Start with an unsettled connection and pending work so every
+			// phase (waitProxyPhases, WaitProxyAccepted, watchdog tick, final
+			// settled read) executes.
+			h.established = 2
+			h.setApp(2, 1)
+			base.set(1, 1)
+			base.smu.Lock()
+			base.drops, base.netDrops = 4, 2
+			base.smu.Unlock()
+
+			done := make(chan models.ListenDrops, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				d, err := a.settle(context.Background(), true)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				done <- d
+			}()
+
+			// Wait until settle blocks on app connections and trigger a watchdog
+			// wake-up: intermediate looks must never call ListenDrops().
+			<-w.blocked
+			w.wake <- struct{}{}
+			<-w.woken
+			require.Zero(t, cp.fullReads.Load(), "intermediate settle looks must not read namespace ListenDrops")
+			require.GreaterOrEqual(t, cp.ownReads.Load(), int64(2), "intermediate settle looks must use ListenerOwnDrops")
+
+			// Finish app connections, accepts, and pending work; bump drops right
+			// before settle completes so the single final read captures them.
+			h.setApp(2, 2)
+			base.smu.Lock()
+			base.drops, base.netDrops = 5, 3
+			base.smu.Unlock()
+			base.set(2, 0)
+
+			select {
+			case err := <-errCh:
+				t.Fatalf("settle failed: %v", err)
+			case got := <-done:
+				require.Equal(t, models.ListenDrops{Listener: 5, Net: 3, NetKnown: true}, got)
+			}
+			require.Equal(t, int64(1), cp.fullReads.Load(), "settle must read namespace ListenDrops exactly once")
+			require.GreaterOrEqual(t, cp.ownReads.Load(), int64(5), "intermediate looks must read listener-only drops")
+
+			// Drop window accounting across a start settle + end settle stays
+			// identical: an abandoned connect (listener+1, net+0) charges 0, and
+			// a real accept-queue drop (listener+1, net+1) charges 1.
+			a.markDrops(context.Background(), models.ListenDrops{Listener: 5, Net: 3, NetKnown: true}, true)
+			base.smu.Lock()
+			base.drops, base.netDrops = 6, 3 // abandoned connect only
+			base.smu.Unlock()
+			require.NoError(t, a.settledSince(context.Background(), true, 0, "TestAbandoned"))
+			require.Equal(t, int64(2), cp.fullReads.Load(), "end settle also reads namespace ListenDrops exactly once")
+			require.Empty(t, a.listenerDrops.Snapshot(), "abandoned connect must not charge CaptureLossListenerDropped")
+
+			base.smu.Lock()
+			base.drops, base.netDrops = 7, 4 // real queue drop
+			base.smu.Unlock()
+			a.markDrops(context.Background(), models.ListenDrops{Listener: 6, Net: 3, NetKnown: true}, true)
+			require.NoError(t, a.settledSince(context.Background(), true, 0, "TestRealDrop"))
+			require.Equal(t, int64(3), cp.fullReads.Load())
+			snap := a.listenerDrops.Snapshot()
+			require.Len(t, snap, 1, "real queue drop must charge CaptureLossListenerDropped")
+			require.Equal(t, models.CaptureLossListenerDropped, snap[0].Kind)
+			require.Equal(t, uint64(1), snap[0].Count)
+
+			// An error from ListenerOwnDrops on intermediate looks must still fail
+			// settle, WaitProxyAccepted, and WaitProxySettled.
+			brokenErr := fmt.Errorf("%w: listener closed", models.ErrProxyConnsUnsupported)
+			cp.ownErr.Store(&brokenErr)
+			_, err := a.settle(context.Background(), true)
+			require.ErrorIs(t, err, models.ErrProxyConnsUnsupported)
+			require.ErrorIs(t, a.WaitProxyAccepted(context.Background(), 2), models.ErrProxyConnsUnsupported)
+			require.ErrorIs(t, a.WaitProxySettled(context.Background(), models.ProxyConnCounts{Established: 2, AppConns: 2}), models.ErrProxyConnsUnsupported)
+			require.Equal(t, int64(3), cp.fullReads.Load(), "failing intermediate looks must not fall back to ListenDrops")
+		})
+	}
+}
