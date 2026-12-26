@@ -72,8 +72,10 @@ func (tfs *TestFailureStore) GetUnmadeOutgoingCalls() []TestFailure {
 		return nil
 	}
 	keys := make([][2]string, 0, len(tfs.unmadeCalls))
-	for k := range tfs.unmadeCalls {
+	total := 0
+	for k, rows := range tfs.unmadeCalls {
 		keys = append(keys, k)
+		total += len(rows)
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i][0] != keys[j][0] {
@@ -81,7 +83,7 @@ func (tfs *TestFailureStore) GetUnmadeOutgoingCalls() []TestFailure {
 		}
 		return keys[i][1] < keys[j][1]
 	})
-	var out []TestFailure
+	out := make([]TestFailure, 0, total)
 	for _, k := range keys {
 		out = append(out, tfs.unmadeCalls[k]...)
 	}
