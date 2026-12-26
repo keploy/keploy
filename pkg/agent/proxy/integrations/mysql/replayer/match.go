@@ -729,7 +729,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			// Door (c): allow an equal start-up copy to answer a plain READ
 			// before any spent look-alike (passing the real isWrite=false to
 			// OwnRepeatCall so worker-scope recordings stay hidden).
-			if hidden && (miss == nil || !miss.ownAuthRefused) {
+			if hidden {
 				startupDb := integrations.OwnRepeatCall(held, call, isWrite, func() bool { return true })
 				startupOpts := opts
 				startupOpts.refused = nil
@@ -4602,12 +4602,22 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		}
 	}
 	if skippedOwnAuthMock != nil && matchedMock != nil && !testsOwn(matchedMock) {
-		if outsideWriteClaimed {
-			unclaimMySQLOutsideMock(mockDb, matchedMock.Name)
-			outsideWriteClaimed = false
+		keepStartupUser := false
+		if skippedOwnAuthField == "user" && !isConsumablePerTestMock(matchedMock) {
+			_, liveUser := mysqlLiveDBAndUser(decodeCtx)
+			_, recUser := mysqlRecordedDBAndUserWithConn(mockDb, matchedMock, true)
+			if liveUser != "" && recUser != "" && recUser == liveUser {
+				keepStartupUser = true
+			}
 		}
-		matchedMock = nil
-		matchedResp = nil
+		if !keepStartupUser {
+			if outsideWriteClaimed {
+				unclaimMySQLOutsideMock(mockDb, matchedMock.Name)
+				outsideWriteClaimed = false
+			}
+			matchedMock = nil
+			matchedResp = nil
+		}
 	}
 
 	if len(lost) > 0 && matchedMock != nil {
