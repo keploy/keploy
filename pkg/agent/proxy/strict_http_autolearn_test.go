@@ -471,23 +471,25 @@ func TestStrictHTTP_AutoLearnValueNoise_AndRefusalHint(t *testing.T) {
 				t.Fatalf("non-owned recording must not be mutated with ReqBodyNoise")
 			}
 
-			// Outside a test under exact matching: business-value drift may be
-			// served by the outside-test changed-write door, but must NOT persist
-			// ReqBodyNoise via value-only learning.
-			mPool := makeExactHTTPMock("outside-pool-w", http.MethodPost, "127.0.0.1:8097", "/orders", "application/json", `{"amount":100,"city":"Pune"}`, `{"ok":1}`, t0)
-			mmOut := NewMockManager(nil, nil, zap.NewNop())
-			t.Cleanup(mmOut.Close)
-			mmOut.SetExactMatching(true)
-			mmOut.ResetForReplaySession()
-			mmOut.ArmSetFence()
-			seedNoiseDetectOrigin(mmOut, []*models.Mock{mPool})
-			mmOut.SetMocksWithWindow(nil, []*models.Mock{mPool}, t0.Add(-time.Second), t0.Add(time.Hour))
-			mmOut.SetPoolNames([]string{mPool.Name})
-			mmOut.ServeExactPool("before", []string{mPool.Name})
-			_, _, _ = sendRawHTTPWithOpts(t, h, mmOut, models.OutgoingOptions{MockNoiseDetection: true},
+			// Concurrent-shared recording during an open test must NOT be
+			// served or persist ReqBodyNoise via value-only learning.
+			mConc := makeExactHTTPMock("concurrent-own-w", http.MethodPost, "127.0.0.1:8097", "/orders", "application/json", `{"amount":100,"city":"Pune"}`, `{"ok":1}`, t0)
+			mmConc := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mmConc.Close)
+			mmConc.ResetForReplaySession()
+			mmConc.ArmSetFence()
+			seedNoiseDetectOrigin(mmConc, []*models.Mock{mConc})
+			mmConc.SetMocksWithWindow([]*models.Mock{mConc}, nil, t0.Add(-time.Second), t0.Add(time.Hour))
+			mmConc.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-conc", Start: t0.Add(-time.Second), End: t0.Add(time.Hour)}})
+			mmConc.ServeExactPool(models.PoolKeyNone, nil)
+			mmConc.ServeExactTestConcurrent("tc-conc", nil, []*models.Mock{mConc})
+			stConc, _, _ := sendRawHTTPWithOpts(t, h, mmConc, models.OutgoingOptions{MockNoiseDetection: true},
 				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/orders", "application/json", `{"amount":999,"city":"Pune"}`))
-			if len(consumedReqBodyNoiseByName(mmOut, "outside-pool-w")) > 0 || len(mPool.Spec.ReqBodyNoise) > 0 {
-				t.Fatalf("outside-test business-value drift must not persist ReqBodyNoise")
+			if stConc == http.StatusOK {
+				t.Fatalf("concurrent-shared business-value drift must not be served via value-only learning, got 200")
+			}
+			if len(consumedReqBodyNoiseByName(mmConc, "concurrent-own-w")) > 0 || len(mConc.Spec.ReqBodyNoise) > 0 {
+				t.Fatalf("concurrent-shared business-value drift must not persist ReqBodyNoise")
 			}
 
 			// Outside a test (startup call): app-made values (UUID/timestamp) MUST

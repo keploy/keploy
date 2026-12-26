@@ -736,6 +736,7 @@ type strictValueNoiseCandidate struct {
 //   - cardinality holds: either exactly one recording it can mean, or several
 //     unused recordings that all belong to the open test and differ in the
 //     exact same field set (served in recorded order).
+//
 // isOutsideOpenTestForNoiseLearn reports whether the current call is outside
 // any open test, honoring both outsideTestPinned(ctx) (default mode) and the
 // exact SequenceView (sv.Test == "", even under KEPLOY_PROVEN=1).
