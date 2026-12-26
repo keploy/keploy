@@ -387,7 +387,7 @@ func TestDeclaredClockDoesNotBypassUndeclaredFieldVeto(t *testing.T) {
 		`{"data":{"reportDay":"2026-12-24","updatedAt":"2026-12-25T14:22:00Z"}}`)
 	bad.method = "POST"
 	bad.header.Set("Host", "api.local")
-	if !outsideToInsideClockMismatch(clockConn(true, sameDayNow), bad, m, func(*models.Mock) bool { return false }, db) {
+	if !outsideToInsideClockMismatch(clockConn(true, sameDayNow), bad, m, func(*models.Mock) bool { return false }, db, strictNoise{}) {
 		t.Fatal("undeclared body.data.reportDay mismatch must still be vetoed even when body.data.updatedAt has a declared clock rule")
 	}
 
@@ -396,7 +396,7 @@ func TestDeclaredClockDoesNotBypassUndeclaredFieldVeto(t *testing.T) {
 		`{"data":{"reportDay":"2026-12-25","updatedAt":"2026-12-25T10:00:00Z"}}`)
 	good.method = "POST"
 	good.header.Set("Host", "api.local")
-	if outsideToInsideClockMismatch(clockConn(true, sameDayNow), good, m, func(*models.Mock) bool { return false }, db) {
+	if outsideToInsideClockMismatch(clockConn(true, sameDayNow), good, m, func(*models.Mock) bool { return false }, db, strictNoise{}) {
 		t.Fatal("when only declared body.data.updatedAt differs, outsideToInsideClockMismatch must not veto")
 	}
 }

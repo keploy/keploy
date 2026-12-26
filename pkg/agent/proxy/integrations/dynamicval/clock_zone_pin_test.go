@@ -234,3 +234,104 @@ func TestClockZone_DockerToCIAndCIToDocker(t *testing.T) {
 		}
 	})
 }
+
+func TestDynamicVal_HostRenameThreadPoolAndCountdownSeconds(t *testing.T) {
+	t.Run("host_rename_plain_words_unclear_while_non_host_and_known_refused", func(t *testing.T) {
+		for _, field := range []string{"host", "hostname", "host_name", "node", "node_name", "instance", "instance_name", "body.host"} {
+			v, _, _ := MatchFieldValueVerdict(field, "devbox", "builder", Options{})
+			if v != VerdictUnclear {
+				t.Fatalf("host field %q (devbox -> builder) = %v, want VerdictUnclear", field, v)
+			}
+		}
+		// Non-host plain words stay refused.
+		for _, field := range []string{"user", "name", "author", ""} {
+			v, _, _ := MatchFieldValueVerdict(field, "alice", "bob", Options{})
+			if v != VerdictDifferent {
+				t.Fatalf("non-host field %q (alice -> bob) = %v, want VerdictDifferent", field, v)
+			}
+		}
+		// Known or inbound host values stay refused.
+		vKnown, _, _ := MatchFieldValueVerdict("host", "devbox", "builder", Options{
+			IsKnownValue: func(v string) bool { return v == "builder" },
+		})
+		if vKnown != VerdictDifferent {
+			t.Fatalf("known host builder = %v, want VerdictDifferent", vKnown)
+		}
+		vInbound, _, _ := MatchFieldValueVerdict("host", "devbox", "builder", Options{
+			IsInboundFieldValue: func(f, v string) bool { return f == "host" && v == "devbox" },
+		})
+		if vInbound != VerdictDifferent {
+			t.Fatalf("inbound host devbox = %v, want VerdictDifferent", vInbound)
+		}
+	})
+
+	t.Run("thread_worker_pool_labels_bypass_recorded_only_not_inbound", func(t *testing.T) {
+		recordedOnly := Options{
+			IsKnownRecordedValue: func(v string) bool { return v == "http-nio-8080-exec-2" || v == "worker-12" },
+		}
+		for _, tc := range []struct {
+			field, rec, live string
+		}{
+			{"thread", "http-nio-8080-exec-1", "http-nio-8080-exec-2"},
+			{"thread_name", "http-nio-8080-exec-1", "http-nio-8080-exec-2"},
+			{"worker", "worker-1", "worker-12"},
+			{"worker_name", "worker-1", "worker-12"},
+			{"worker_id", "worker-1", "worker-12"},
+		} {
+			v, _, _ := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, recordedOnly)
+			if v != VerdictUnclear {
+				t.Fatalf("thread/worker field %q (%q -> %q) = %v, want VerdictUnclear", tc.field, tc.rec, tc.live, v)
+			}
+		}
+		// Must stay refused when live value came from inbound or prior answer (IsKnownValue).
+		vInbound := Options{
+			IsKnownValue:         func(v string) bool { return v == "http-nio-8080-exec-2" },
+			IsKnownRecordedValue: func(v string) bool { return v == "http-nio-8080-exec-2" },
+		}
+		if v, _, _ := MatchFieldValueVerdict("thread", "http-nio-8080-exec-1", "http-nio-8080-exec-2", vInbound); v != VerdictDifferent {
+			t.Fatalf("inbound/answer thread label = %v, want VerdictDifferent", v)
+		}
+		// Non-thread field with recorded-only value stays refused.
+		if v, _, _ := MatchFieldValueVerdict("service", "http-nio-8080-exec-1", "http-nio-8080-exec-2", recordedOnly); v != VerdictDifferent {
+			t.Fatalf("non-thread field with recorded-only value = %v, want VerdictDifferent", v)
+		}
+		// Different prefix stays refused when recorded-only.
+		if v, _, _ := MatchFieldValueVerdict("thread", "http-nio-8080-exec-1", "grpc-nio-8080-exec-2", Options{
+			IsKnownRecordedValue: func(v string) bool { return v == "grpc-nio-8080-exec-2" },
+		}); v != VerdictDifferent {
+			t.Fatalf("different thread prefix = %v, want VerdictDifferent", v)
+		}
+	})
+
+	t.Run("countdown_seconds_non_round_within_60s_unclear_round_config_refused", func(t *testing.T) {
+		for _, field := range []string{"expires_in", "ttl", "remaining_seconds", "remaining_sec", "seconds_left", "secs_left"} {
+			if v, _, _ := MatchFieldValueVerdict(field, "3598", "3597", Options{}); v != VerdictUnclear {
+				t.Fatalf("countdown field %q (3598 -> 3597) = %v, want VerdictUnclear", field, v)
+			}
+			if v, _, _ := MatchFieldValueVerdict(field, "3600", "3599", Options{}); v != VerdictUnclear {
+				t.Fatalf("countdown field %q (3600 -> 3599) = %v, want VerdictUnclear", field, v)
+			}
+		}
+		// Negative controls: round config changes stay refused.
+		for _, tc := range []struct {
+			field, rec, live string
+		}{
+			{"expires_in", "3600", "7200"},
+			{"ttl", "60", "120"},
+			{"ttl", "300", "360"},
+			{"expires_in", "3598", "3500"},
+			{"expires_in", "1", "0"},
+			{"quantity", "3598", "3597"},
+		} {
+			if v, _, _ := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, Options{}); v != VerdictDifferent {
+				t.Fatalf("negative control %q (%q -> %q) = %v, want VerdictDifferent", tc.field, tc.rec, tc.live, v)
+			}
+		}
+		// Known/inbound countdown value stays refused.
+		if v, _, _ := MatchFieldValueVerdict("expires_in", "3598", "3597", Options{
+			IsKnownValue: func(v string) bool { return v == "3597" },
+		}); v != VerdictDifferent {
+			t.Fatalf("known countdown value = %v, want VerdictDifferent", v)
+		}
+	})
+}

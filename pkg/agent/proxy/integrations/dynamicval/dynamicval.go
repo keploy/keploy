@@ -6157,18 +6157,26 @@ afterCompactDateCheck:
 	isClientPortPair := !inboundFieldRec && isValidClientPort(recVal) && isValidClientPort(liveVal) &&
 		isClientPortFieldName(opts.FieldName)
 	bypassProcessIDKnown := isProcessIDPair && len(recVal) < 6
+	isThreadPoolPair := !inboundFieldRec &&
+		isThreadWorkerFieldName(opts.FieldName) &&
+		isThreadWorkerPoolLabelPair(recVal, liveVal)
+	bypassThreadPoolRecordedOnly := isThreadPoolPair &&
+		!callKnownFn(opts.IsKnownValue, recVal) &&
+		!callKnownFn(opts.IsKnownValue, liveVal) &&
+		!callKnownFn(opts.SeenClear, liveVal)
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
 	// rotation (passes through recognized matching below), both-today plain
 	// dates (recorded and live are each TODAY of their own clock ->
 	// VerdictUnclear), near-clock own timestamps, measured runtime numbers,
 	// duration-only text diffs (only for recorded-set/clear-count when the
 	// origin index is complete and neither side came from IsKnownValue),
-	// short (< 6 digits) OS process/thread IDs, ephemeral client ports, and
-	// multi-word (>= 5 words) free texts (never known as a whole; only their
-	// pieces are checked in Step 4).
+	// short (< 6 digits) OS process/thread IDs, ephemeral client ports,
+	// thread/worker pool labels seen only in other recorded outgoing calls,
+	// and multi-word (>= 5 words) free texts (never known as a whole; only
+	// their pieces are checked in Step 4).
 	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && (inboundFieldRec || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
+		if !rotated && (inboundFieldRec || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bypassThreadPoolRecordedOnly && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -6183,6 +6191,12 @@ afterCompactDateCheck:
 			}
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
+	}
+	if bypassThreadPoolRecordedOnly {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "thread or worker pool label"
 	}
 
 	// (2a) Signed 15 to 19 digit numbers stay VerdictDifferent under financial
@@ -6465,6 +6479,13 @@ afterCompactDateCheck:
 		return VerdictUnclear, KindNone, "timezone or utc offset value"
 	}
 
+	if isCountdownSecondsFieldName(opts.FieldName) && isCountdownSecondsPair(recVal, liveVal) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "remaining countdown seconds"
+	}
+
 	// (7) Plain numbers stay VerdictDifferent, except when one side is an
 	// unsigned ASCII digit string paired with an equal-length hex ID/code
 	// containing at least one hex letter (>= 4 chars in any field).
@@ -6505,7 +6526,7 @@ afterCompactDateCheck:
 	// VerdictDifferent; numbered identifiers stay VerdictUnclear.
 	if durTextClass == durationTextSetting ||
 		(!bothJSONText && hasDifferingEmbeddedCurrencyAmount(recVal, liveVal)) ||
-		(isStrictPlainWords(recVal) && isStrictPlainWords(liveVal)) ||
+		(isStrictPlainWords(recVal) && isStrictPlainWords(liveVal) && !isHostIdentityFieldName(opts.FieldName)) ||
 		isDottedEventPair(recVal, liveVal) ||
 		isStrictPlainWordEmailPair(recVal, liveVal) ||
 		isStaticEntityOrCodePair(recVal, liveVal) {
@@ -7271,6 +7292,122 @@ func isValidClientPort(s string) bool {
 	}
 	n, err := strconv.Atoi(s)
 	return err == nil && n >= 1024 && n <= 65535
+}
+
+// isHostIdentityFieldName reports whether the leaf field name is an explicit
+// host, node, or instance identity field whose plain-letter machine names
+// (e.g. "devbox" -> "builder") should be judged as VerdictUnclear when neither
+// value is known or inbound.
+func isHostIdentityFieldName(fieldName string) bool {
+	s := exactLeafFieldName(fieldName)
+	if len(s) < 4 || len(s) > 13 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "host", "hostname", "host_name", "host-name",
+		"node", "nodename", "node_name", "node-name",
+		"instance", "instancename", "instance_name", "instance-name":
+		return true
+	}
+	return false
+}
+
+// isThreadWorkerFieldName reports whether the leaf field name is an explicit
+// thread or worker pool label field.
+func isThreadWorkerFieldName(fieldName string) bool {
+	s := exactLeafFieldName(fieldName)
+	if len(s) < 6 || len(s) > 11 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "thread", "threadname", "thread_name", "thread-name",
+		"worker", "workername", "worker_name", "worker-name",
+		"workerid", "worker_id", "worker-id":
+		return true
+	}
+	return false
+}
+
+// isThreadWorkerPoolLabelPair reports whether recVal and liveVal share the
+// exact same non-numeric prefix (>= 3 chars containing at least one ASCII
+// letter and ending in a non-digit) and differ only in a short trailing
+// unsigned integer (1..5 ASCII digits), e.g. "http-nio-8080-exec-1" vs
+// "http-nio-8080-exec-2".
+func isThreadWorkerPoolLabelPair(recVal, liveVal string) bool {
+	if recVal == liveVal || len(recVal) < 4 || len(liveVal) < 4 ||
+		len(recVal) > 128 || len(liveVal) > 128 {
+		return false
+	}
+	rCut := len(recVal)
+	for rCut > 0 && recVal[rCut-1] >= '0' && recVal[rCut-1] <= '9' {
+		rCut--
+	}
+	lCut := len(liveVal)
+	for lCut > 0 && liveVal[lCut-1] >= '0' && liveVal[lCut-1] <= '9' {
+		lCut--
+	}
+	rDigits := len(recVal) - rCut
+	lDigits := len(liveVal) - lCut
+	if rDigits < 1 || rDigits > 5 || lDigits < 1 || lDigits > 5 {
+		return false
+	}
+	if rCut != lCut || rCut < 3 || recVal[:rCut] != liveVal[:lCut] {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < rCut; i++ {
+		c := recVal[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			hasLetter = true
+			break
+		}
+	}
+	return hasLetter
+}
+
+// isCountdownSecondsFieldName reports whether the leaf field name is an
+// explicit remaining-time countdown field in seconds.
+func isCountdownSecondsFieldName(fieldName string) bool {
+	s := exactLeafFieldName(fieldName)
+	if len(s) < 3 || len(s) > 17 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "expires_in", "expiresin", "expires-in",
+		"ttl",
+		"remaining_seconds", "remainingseconds", "remaining-seconds",
+		"remaining_sec", "remainingsec", "remaining-sec",
+		"seconds_left", "secondsleft", "seconds-left",
+		"secs_left", "secsleft", "secs-left":
+		return true
+	}
+	return false
+}
+
+// isCountdownSecondsPair reports whether recVal and liveVal are positive
+// integer countdown values within 60 seconds of each other where at least one
+// value is non-round (not divisible by 60), so round configuration changes
+// like 3600 -> 7200 or 60 -> 120 stay refused.
+func isCountdownSecondsPair(recVal, liveVal string) bool {
+	if len(recVal) < 1 || len(recVal) > 10 || len(liveVal) < 1 || len(liveVal) > 10 {
+		return false
+	}
+	if recVal[0] == '0' || liveVal[0] == '0' || !isAllDigits(recVal) || !isAllDigits(liveVal) {
+		return false
+	}
+	r, err1 := strconv.ParseInt(recVal, 10, 64)
+	l, err2 := strconv.ParseInt(liveVal, 10, 64)
+	if err1 != nil || err2 != nil || r < 1 || l < 1 {
+		return false
+	}
+	if r%60 == 0 && l%60 == 0 {
+		return false
+	}
+	diff := r - l
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff >= 1 && diff <= 60
 }
 
 // isTimezoneFieldName reports whether fieldName denotes a timezone or UTC
