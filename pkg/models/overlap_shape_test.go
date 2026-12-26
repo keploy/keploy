@@ -909,4 +909,151 @@ func TestOverlapKeys_EpochNearRecordingTime_ShapeNormalizedExactPreserved(t *tes
 			t.Fatalf("distinct gRPC strings collided in shapeHash: %x", shA)
 		}
 	})
+
+	t.Run("overlap_keys_with_class_preserves_cursor_write_and_unknown_on_disk", func(t *testing.T) {
+		rows := []struct {
+			name     string
+			mk       *Mock
+			wantRead bool
+			wantCls  OutsideCallClass
+		}{
+			{
+				name: "mongo_getmore_cursor",
+				mk: &Mock{
+					Name: "m-getmore",
+					Kind: Mongo,
+					Spec: MockSpec{
+						ReqTimestampMock: t1,
+						MongoRequests: []MongoRequest{{
+							Header:  &MongoHeader{Opcode: 2013},
+							Message: &MongoOpMessage{Sections: []string{`{ SectionSingle msg: {"getMore":42,"collection":"orders","$db":"app"} }`}},
+						}},
+					},
+				},
+				wantRead: false,
+				wantCls:  OutsideCallCursor,
+			},
+			{
+				name: "pg_fetch_cursor",
+				mk: &Mock{
+					Name: "m-fetch",
+					Kind: PostgresV3,
+					Spec: MockSpec{
+						ReqTimestampMock: t1,
+						PostgresV3: &PostgresV3Spec{
+							Type:  PostgresV3TypeQuery,
+							Query: &PostgresV3QuerySpec{Class: "read", SQLNormalized: "FETCH 100 FROM c1"},
+						},
+					},
+				},
+				wantRead: false,
+				wantCls:  OutsideCallCursor,
+			},
+			{
+				name: "pg_move_cursor",
+				mk: &Mock{
+					Name: "m-move",
+					Kind: PostgresV3,
+					Spec: MockSpec{
+						ReqTimestampMock: t1,
+						PostgresV3: &PostgresV3Spec{
+							Type:  PostgresV3TypeQuery,
+							Query: &PostgresV3QuerySpec{Class: "read", SQLNormalized: "MOVE FORWARD 10 FROM c1"},
+						},
+					},
+				},
+				wantRead: false,
+				wantCls:  OutsideCallCursor,
+			},
+			{
+				name: "pg_portal_suspended_cursor",
+				mk: &Mock{
+					Name: "m-portal",
+					Kind: PostgresV3,
+					Spec: MockSpec{
+						ReqTimestampMock: t1,
+						PostgresV3: &PostgresV3Spec{
+							Type: PostgresV3TypeQuery,
+							Query: &PostgresV3QuerySpec{
+								Class:         "read",
+								SQLNormalized: "SELECT id FROM big_table",
+								Response:      &PostgresV3Response{CommandComplete: "PORTAL_SUSPENDED"},
+							},
+						},
+					},
+				},
+				wantRead: false,
+				wantCls:  OutsideCallCursor,
+			},
+			{
+				name: "pg_nextval_unknown",
+				mk: &Mock{
+					Name: "m-nextval",
+					Kind: PostgresV3,
+					Spec: MockSpec{
+						ReqTimestampMock: t1,
+						PostgresV3: &PostgresV3Spec{
+							Type:  PostgresV3TypeQuery,
+							Query: &PostgresV3QuerySpec{Class: "app", SQLNormalized: "select nextval('hibernate_sequence')"},
+						},
+					},
+				},
+				wantRead: false,
+				wantCls:  OutsideCallUnknown,
+			},
+			{
+				name: "http_post_poll_unknown",
+				mk: &Mock{
+					Name: "m-post-poll",
+					Kind: HTTP,
+					Spec: MockSpec{
+						ReqTimestampMock: t1,
+						HTTPReq:          &HTTPReq{Method: Method("POST"), URL: "http://worker.local/jobs/status", Body: `{"job":"a"}`},
+					},
+				},
+				wantRead: false,
+				wantCls:  OutsideCallUnknown,
+			},
+			{
+				name: "redis_rpush_write",
+				mk: &Mock{
+					Name: "m-rpush",
+					Kind: REDIS,
+					Spec: MockSpec{
+						ReqTimestampMock: t1,
+						GenericRequests:  []Payload{{Message: []OutputBinary{{Data: "*3\r\n$5\r\nRPUSH\r\n$5\r\nmarks\r\n$1\r\n0\r\n"}}}},
+					},
+				},
+				wantRead: false,
+				wantCls:  OutsideCallWrite,
+			},
+			{
+				name: "redis_get_read",
+				mk: &Mock{
+					Name: "m-get",
+					Kind: REDIS,
+					Spec: MockSpec{
+						ReqTimestampMock: t1,
+						GenericRequests:  []Payload{{Message: []OutputBinary{{Data: "*2\r\n$3\r\nGET\r\n$5\r\nstock\r\n"}}}},
+					},
+				},
+				wantRead: true,
+				wantCls:  OutsideCallUnknown,
+			},
+		}
+		for _, tc := range rows {
+			t.Run(tc.name, func(t *testing.T) {
+				sh1, ex1, co1, rd1, cls1, ok1 := tc.mk.OverlapKeysWithClass()
+				if !ok1 || rd1 != tc.wantRead || cls1 != tc.wantCls {
+					t.Fatalf("in-memory OverlapKeysWithClass = (rd=%v cls=%v ok=%v), want (rd=%v cls=%v ok=true)", rd1, cls1, ok1, tc.wantRead, tc.wantCls)
+				}
+				slim := tc.mk.ShallowCopy()
+				slim.LeavePayloadOnDiskForOverlap(stubOverlapPayloadSource{}, PayloadAt{Name: tc.mk.Name}, true)
+				sh2, ex2, co2, rd2, cls2, ok2 := slim.OverlapKeysWithClass()
+				if !ok2 || sh2 != sh1 || ex2 != ex1 || co2 != co1 || rd2 != rd1 || cls2 != cls1 {
+					t.Fatalf("on-disk OverlapKeysWithClass = (%x,%x,%x,%v,%v,%v), want (%x,%x,%x,%v,%v,true)", sh2, ex2, co2, rd2, cls2, ok2, sh1, ex1, co1, rd1, cls1)
+				}
+			})
+		}
+	})
 }

@@ -147,11 +147,19 @@ func (m *Mock) OverlapKeys() (shapeHash uint64, exactHash uint64, isRead bool, o
 //     component fallback still order candidates without changing the parser's
 //     value judge.
 func (m *Mock) OverlapKeysWithCoarse() (shapeHash uint64, exactHash uint64, coarseHash uint64, isRead bool, ok bool) {
+	sh, ex, co, rd, _, ok := m.OverlapKeysWithClass()
+	return sh, ex, co, rd, ok
+}
+
+// OverlapKeysWithClass returns the 24-byte compact overlap identity together
+// with the read-only flag and OutsideCallClass (including OutsideCallCursor and
+// OutsideCallWrite) computed once while the payload is in memory.
+func (m *Mock) OverlapKeysWithClass() (shapeHash uint64, exactHash uint64, coarseHash uint64, isRead bool, cls OutsideCallClass, ok bool) {
 	if m == nil {
-		return 0, 0, 0, false, false
+		return 0, 0, 0, false, OutsideCallUnknown, false
 	}
 	if m.onDisk != nil {
-		return m.onDisk.overlapShape, m.onDisk.overlapExact, m.onDisk.overlapCoarse, m.onDisk.overlapIsRead, m.onDisk.hasOverlapKeys
+		return m.onDisk.overlapShape, m.onDisk.overlapExact, m.onDisk.overlapCoarse, m.onDisk.overlapIsRead, m.onDisk.overlapClass, m.onDisk.hasOverlapKeys
 	}
 	return computeOverlapKeysFull(m)
 }
@@ -381,9 +389,9 @@ func (k *overlapKeyHasher) writeBothBytes(b []byte) {
 	k.exact.writeBytes(b)
 }
 
-func computeOverlapKeysFull(mk *Mock) (uint64, uint64, uint64, bool, bool) {
+func computeOverlapKeysFull(mk *Mock) (uint64, uint64, uint64, bool, OutsideCallClass, bool) {
 	if mk == nil {
-		return 0, 0, 0, false, false
+		return 0, 0, 0, false, OutsideCallUnknown, false
 	}
 	k := newOverlapKeyHasherFor(mk)
 	k.writeBothString(string(mk.Kind))
@@ -632,11 +640,71 @@ func computeOverlapKeysFull(mk *Mock) (uint64, uint64, uint64, bool, bool) {
 	}
 
 	if !matched {
-		return 0, 0, 0, false, false
+		return 0, 0, 0, false, OutsideCallUnknown, false
 	}
 	cls := ClassifyOutsideCall(mk)
 	isRead := cls == OutsideCallRead || (cls == OutsideCallUnknown && isOverlapReadShape(mk))
-	return k.shape.h, k.exact.h, k.coarse.h, isRead, true
+	if cls == OutsideCallUnknown && isOverlapWriteShape(mk) {
+		cls = OutsideCallWrite
+	}
+	return k.shape.h, k.exact.h, k.coarse.h, isRead, cls, true
+}
+
+// isOverlapWriteShape recognizes mutating calls among OutsideCallUnknown mocks
+// strictly for overlap candidate ordering (Redis mutating RESP commands and
+// MySQL prepared write statements). Never classifies HTTP POST polls,
+// SELECT ... FOR UPDATE, read-only WITH queries, or sequence nextval calls.
+func isOverlapWriteShape(mk *Mock) bool {
+	if mk == nil {
+		return false
+	}
+	if len(mk.Spec.MySQLRequests) > 0 {
+		for _, req := range mk.Spec.MySQLRequests {
+			q := strings.TrimSpace(req.Meta["query"])
+			if q == "" {
+				q = strings.TrimSpace(extractMySQLQueryText(req.Message))
+			}
+			if classifySQLOutside(q) == OutsideCallWrite {
+				return true
+			}
+		}
+		return false
+	}
+	if len(mk.Spec.GenericRequests) > 0 {
+		for _, req := range mk.Spec.GenericRequests {
+			for _, msg := range req.Message {
+				raw := decodeOutputBinaryBytes(msg)
+				if len(raw) == 0 || raw[0] != '*' || len(raw) > 1<<20 {
+					return false
+				}
+				cmds := parseRESPCommands(string(raw))
+				for _, cmd := range cmds {
+					if len(cmd) > 0 && isOverlapWriteRESPCommand(cmd[0]) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isOverlapWriteRESPCommand(cmd string) bool {
+	switch strings.ToUpper(strings.TrimSpace(cmd)) {
+	case "SET", "SETEX", "PSETEX", "SETNX", "MSET", "MSETNX", "DEL", "UNLINK",
+		"INCR", "INCRBY", "INCRBYFLOAT", "DECR", "DECRBY", "APPEND", "GETSET", "GETDEL", "SETRANGE",
+		"HSET", "HMSET", "HSETNX", "HDEL", "HINCRBY", "HINCRBYFLOAT",
+		"LPUSH", "LPUSHX", "RPUSH", "RPUSHX", "LPOP", "RPOP", "RPOPLPUSH", "LMOVE", "LSET", "LREM", "LTRIM", "LINSERT",
+		"SADD", "SREM", "SPOP", "SMOVE",
+		"ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE",
+		"EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST", "RENAME", "RENAMENX",
+		"XADD", "XDEL", "XACK", "XTRIM", "PUBLISH",
+		"SETBIT", "PFADD", "PFMERGE",
+		"JSON.SET", "JSON.DEL", "JSON.NUMINCRBY", "JSON.ARRAPPEND":
+		return true
+	default:
+		return false
+	}
 }
 
 // isOverlapReadShape recognizes read-only calls among OutsideCallUnknown mocks

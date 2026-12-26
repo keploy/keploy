@@ -192,6 +192,7 @@ type payloadOnDisk struct {
 	overlapCoarse  uint64
 	hasOverlapKeys bool
 	overlapIsRead  bool
+	overlapClass   OutsideCallClass
 	// consumerLoop is ConsumerLoopOf's: a registered predicate (Kafka's
 	// Fetch/OffsetCommit) reads the payload's requests.
 	consumerLoop ConsumerLoopInfo
@@ -244,7 +245,7 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
 	}
 	if computeShape {
-		d.overlapShape, d.overlapExact, d.overlapCoarse, d.overlapIsRead, d.hasOverlapKeys = computeOverlapKeysFull(m)
+		d.overlapShape, d.overlapExact, d.overlapCoarse, d.overlapIsRead, d.overlapClass, d.hasOverlapKeys = computeOverlapKeysFull(m)
 	}
 	d.fingerprint = requestFingerprint(m)
 	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))

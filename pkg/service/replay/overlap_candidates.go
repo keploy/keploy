@@ -136,6 +136,7 @@ type overlapPlan struct {
 	compWinStart             []int32
 	compWinEnd               []int32
 	compSize                 []int32
+	winNormRoute             []string
 	fromWindows              bool
 	hasGroups                bool
 	hasForced                bool
