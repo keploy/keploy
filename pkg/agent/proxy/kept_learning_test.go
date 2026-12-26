@@ -72,6 +72,7 @@ func TestARetryCyclesStagedRecordingIsMatchedWithWhatTheFirstCycleLearned(t *tes
 		t.Run(tc.name, func(t *testing.T) {
 			beat := beatMock("beat")
 			mm := stagedManager(t, nil, []*models.Mock{beat})
+			mm.SetLearnEnded(true)
 			tc.serve(mm)
 			if got := beatAt(t, mm, "beta"); got == answered {
 				t.Fatalf("precondition: a drifted call is answered with nothing learned: %s", got)
@@ -90,9 +91,11 @@ func TestARetryCyclesStagedRecordingIsMatchedWithWhatTheFirstCycleLearned(t *tes
 			}
 
 			// The next set's staging takes the learn step up again, with
-			// its own recordings.
+			// its own recordings, clearing the previous set's kept learning
+			// for the next retry cycle.
 			mm.SetLearnEnded(false)
 			mm.SetMocksWithWindow(nil, []*models.Mock{beatMock("beat")}, models.BaseTime, time.Now())
+			mm.SetLearnEnded(true)
 			tc.serve(mm)
 			if got := beatAt(t, mm, "delta"); got == answered {
 				t.Fatalf("the learning outlived the set's learn step: %s", got)
