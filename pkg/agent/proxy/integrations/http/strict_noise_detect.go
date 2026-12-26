@@ -55,6 +55,9 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 	}
 
 	baseOpts := integrations.DynamicValOptions(mockDb, time.Time{})
+	// Explicit --mock-noise-detection learns dynamic fields even under scoped
+	// mock replay; only unmarked/unlearned default replay enforces byte equality.
+	baseOpts.MockReplay = false
 	sieve := newStrictSieve(input, n)
 	hasEnv := envrewrite.Active(ctx)
 	seen := make(map[*models.Mock]struct{}, len(pool))
@@ -519,6 +522,9 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 		}
 	}
 	baseOpts := integrations.DynamicValOptions(mockDb, time.Time{})
+	// Explicit --mock-noise-detection learns dynamic fields even under scoped
+	// mock replay; only unmarked/unlearned default replay enforces byte equality.
+	baseOpts.MockReplay = false
 	baseMember := func(m *models.Mock) bool {
 		if hasVariables(m) || string(m.Spec.HTTPReq.Method) != input.method {
 			return false
