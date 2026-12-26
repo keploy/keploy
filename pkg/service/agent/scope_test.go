@@ -493,3 +493,27 @@ func TestATestsBeginEndsTheStartupPhase(t *testing.T) {
 	require.NoError(t, a.BeginScope(context.Background(), "unmapped", 0))
 	require.Equal(t, 1, e.ended)
 }
+
+type testBegunNoter struct {
+	coreAgent.Proxy
+	noted int
+}
+
+func (n *testBegunNoter) NoteTestBegun() { n.noted++ }
+
+func TestBeginScopeUnmappedMarksTestBegunButSuiteDoesNot(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	a := newReplayAgent()
+	n := &testBegunNoter{}
+	a.Proxy = n
+
+	// A suite begin (even with no mapping entry) must NOT mark a test as begun.
+	a.NoteScope("suite-1", 4201, "/app", true)
+	require.NoError(t, a.BeginScope(context.Background(), "suite-1", 4201))
+	require.Equal(t, 0, n.noted)
+
+	// A non-suite test begin with no mapping entry MUST mark a test as begun.
+	a.NoteScope("unmapped-test", 4201, "/app", false)
+	require.NoError(t, a.BeginScope(context.Background(), "unmapped-test", 4201))
+	require.Equal(t, 1, n.noted)
+}

@@ -449,6 +449,11 @@ func (s *scopedMockDb) MarkMockAsUsed(mock models.Mock) bool {
 	if s.passThrough() {
 		return true
 	}
+	if scope := s.scope(); scope != "" {
+		if mm, ok := s.MockMemDb.(*MockManager); ok && mm != nil {
+			mm.noteScopeUsed(keptPrefix(scope) + mock.Name)
+		}
+	}
 	// Only the open test's own: a recording every test may be served stays
 	// for the next.
 	if s.src != nil && !s.live && retainsForRepeats(&mock) && s.OwnedByOpenTest(&mock) {
@@ -469,6 +474,19 @@ func (s *scopedMockDb) UpdateUnFilteredMock(old *models.Mock, new *models.Mock) 
 			}
 			if mode == relaxModeWorker {
 				s.noteWorkerPIIRelaxedFor(piiScope, new, old)
+			}
+			if scope := s.scope(); scope != "" {
+				name := ""
+				if new != nil && new.Name != "" {
+					name = new.Name
+				} else if old != nil {
+					name = old.Name
+				}
+				if name != "" {
+					if mm, ok := s.MockMemDb.(*MockManager); ok && mm != nil {
+						mm.noteScopeUsed(keptPrefix(scope) + name)
+					}
+				}
 			}
 			return true
 		}
@@ -2041,6 +2059,7 @@ func (p *Proxy) SetWorkerScope(pid uint32, names []string) {
 	p.clearWorkerPIIRelaxedOnManagers(oldScope)
 	consumeRetained(ended)
 	p.setScopedSuiteOnManagers(true)
+	p.NoteTestBegun()
 }
 
 // RefuseWorker refuses every read of a connection worker pid, or a process
@@ -2294,6 +2313,8 @@ func (p *Proxy) ClearAllWorkerScopes() {
 	p.workerScopeMu.Unlock()
 	p.clearAllWorkerPIIRelaxedOnManagers()
 	p.setScopedSuiteOnManagers(false)
+	p.anyTestBegun.Store(false)
+	p.setTestBegunOnManagers(false)
 }
 
 // SetMappedUniverse records the union of every test's mapped mock names (from

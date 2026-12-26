@@ -1,0 +1,436 @@
+package proxy
+
+import (
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/starts"
+	"go.keploy.io/server/v3/pkg/models"
+)
+
+// IsOutsideEveryTestRecording implements
+// integrations.OutsideEveryTestRecordingChecker on MockManager using its
+// active read view, staged startup/background/worker/pool sets, staged owner
+// tables (SetColdCacheOwners and SetPoolTests), and recorded test windows.
+func (m *MockManager) IsOutsideEveryTestRecording(mk *models.Mock) bool {
+	if m == nil || mk == nil {
+		return false
+	}
+	return m.isOutsideEveryTestRecordingIn(m.activeReadView(), mk)
+}
+
+func (m *MockManager) isOutsideEveryTestRecordingIn(v *exactView, mk *models.Mock) bool {
+	if m == nil || mk == nil {
+		return false
+	}
+	name := mk.Name
+	// 1. Owned by the open test's view (including a recording moved in from
+	// the background or worker set by judging): never a recording from outside
+	// every test.
+	if v != nil && v.test != "" && name != "" && v.holds(name) {
+		return false
+	}
+	// 2. Explicit outside-of-test sets on the store: startup, background,
+	// worker scope, and pool.
+	if name != "" {
+		if names := m.startupNames.Load(); names != nil {
+			if _, ok := (*names)[name]; ok {
+				return true
+			}
+		}
+		if v != nil {
+			if v.bg.has(name) || v.isWorker(name) {
+				return true
+			}
+		} else if m.InBackground(name) {
+			return true
+		}
+		if m.IsWorkerScopeMock(name) {
+			return true
+		}
+		if pool, known := m.InPool(mk); known && pool {
+			return true
+		}
+	}
+	// 3. Staged ownership tables (ColdCacheOwners / SetPoolTests): when
+	// populated, any recording owned by a test is not from outside every test,
+	// while any recording owned by no test is from outside every test (even if
+	// it carries LifetimePerTest/IsFiltered or lies after the first test).
+	if name != "" {
+		known := false
+		if coldCfg := m.coldCache.cfg.Load(); coldCfg != nil && coldCfg.ownersPresent {
+			known = true
+			if owner, _, ok := coldCfg.ownerOf(name); ok && owner != "" {
+				return false
+			}
+		}
+		if pt := m.exact.poolTests.Load(); pt != nil && len(pt.lists) > 0 {
+			known = true
+			if len(pt.of[name]) > 0 {
+				return false
+			}
+		}
+		if known {
+			return true
+		}
+	}
+	// 4. Fallback when no explicit owner table is installed: open-test window
+	// ownership, recorded WindowSchedule (before first test or strict gap),
+	// FirstTestWindowStart, and derived lifetime.
+	if v == nil && m.OwnedByOpenTest(mk) {
+		return false
+	}
+	sched := m.testWindows.Load()
+	hasWindows := sched != nil && sched.Len() > 0
+	if hasWindows {
+		if place := models.PlaceOf(mk); !place.IsZero() {
+			if place.Before(sched.Window(0).Start) {
+				return !sched.InFlightInto(mk.Spec.ReqTimestampMock, mk.Spec.ResTimestampMock, sched.Window(0).Start)
+			}
+			if _, _, owned := sched.OwnerOf(place, models.MockWindowEdgeSkew); owned {
+				return false
+			}
+			if next := sched.CurrentIndex(place) + 1; next < sched.Len() &&
+				sched.InFlightInto(mk.Spec.ReqTimestampMock, mk.Spec.ResTimestampMock, sched.Window(next).Start) {
+				return false
+			}
+			return true
+		}
+	}
+	firstStart := m.FirstTestWindowStart()
+	if !firstStart.IsZero() {
+		if place := models.PlaceOf(mk); !place.IsZero() && place.Before(firstStart) {
+			return true
+		}
+	}
+	if name != "" {
+		if v != nil && v.test == "" {
+			if _, inPool := v.pool[name]; inPool {
+				return true
+			}
+		}
+		if last := m.exact.lastPool.Load(); last != nil && last.has(name) {
+			return true
+		}
+	}
+	lt := mk.TestModeInfo.Lifetime
+	if lt == models.LifetimeSession || lt == models.LifetimeConnection {
+		return true
+	}
+	// Legacy SetUnFilteredMocks path with unset Lifetime (0) when no exact view,
+	// owner table, or test windows are installed: treat recordings staged in the
+	// unfiltered tree as outside-every-test (allowed while unused before the
+	// first test, refused afterward).
+	if v == nil && !hasWindows && firstStart.IsZero() && lt == 0 && !mk.TestModeInfo.IsFiltered {
+		m.treesMu.RLock()
+		unfiltered := m.unfiltered
+		m.treesMu.RUnlock()
+		if unfiltered != nil && unfiltered.findByKeyOrID(mk) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// InOpenTest implements integrations.OpenTestChecker on MockManager.
+func (m *MockManager) InOpenTest() bool {
+	if m == nil {
+		return false
+	}
+	if v := m.activeReadView(); v != nil {
+		return v.test != ""
+	}
+	return m.IsTestWindowActive()
+}
+
+// BeforeFirstTest implements integrations.BeforeFirstTestChecker on
+// MockManager: true only while strictly before the first test (or test scope)
+// has begun in the current test set.
+func (m *MockManager) BeforeFirstTest() bool {
+	if m == nil {
+		return false
+	}
+	if m.testBegunThisSet.Load() {
+		return false
+	}
+	if v := m.activeReadView(); v != nil {
+		return v.test == "" && v.atAppStart
+	}
+	return !m.IsTestWindowActive() && !m.HasAnyTestOrScopeFired()
+}
+
+// ownUsedInView reports whether an open test's own recording (v.holds(name))
+// has been consumed or spent during this test view v, ignoring prior start-up
+// or outside-pool uses from before v opened.
+func (v *exactView) ownUsedInView(name string) bool {
+	if v == nil || name == "" {
+		return false
+	}
+	if _, gone := v.spent.Load(name); gone {
+		return true
+	}
+	v.mu.Lock()
+	var used bool
+	if i, own := v.index[name]; own {
+		used = v.consumed[i] || v.takenByOther(i)
+	}
+	v.mu.Unlock()
+	return used
+}
+
+// IsRecordingUsed implements integrations.RecordingUsedChecker on MockManager.
+func (m *MockManager) IsRecordingUsed(mk *models.Mock) bool {
+	if m == nil || mk == nil || mk.Name == "" {
+		return false
+	}
+	if v := m.activeReadView(); v != nil {
+		if v.test != "" && v.holds(mk.Name) {
+			return v.ownUsedInView(mk.Name)
+		}
+		return v.spentNow(mk.Name) || m.IsOutsidePoolUsed(mk.Name) || m.OutsideUsedBetween(mk.Name)
+	}
+	// For an open test's own recording without an exact view, only per-test
+	// state (scopeUsed, cleared at every SetScopeMocks/SetScopeMocksWithReplaced)
+	// marks it used -- never session-wide servedCount, m.spent, or prior
+	// start-up outside-pool uses.
+	if m.OwnedByOpenTest(mk) {
+		return m.isScopeUsed(mk.Name)
+	}
+	if m.MockSpent(mk.Name) || m.Spent(mk) || m.IsOutsidePoolUsed(mk.Name) || m.OutsideUsedBetween(mk.Name) {
+		return true
+	}
+	if m.isScopeUsed(mk.Name) {
+		return true
+	}
+	m.consumedMu.Lock()
+	used := m.servedCount[mk.Name] > 0
+	m.consumedMu.Unlock()
+	return used
+}
+
+var (
+	_ integrations.OpenTestChecker                  = (*MockManager)(nil)
+	_ integrations.OutsideEveryTestRecordingChecker = (*MockManager)(nil)
+	_ integrations.BeforeFirstTestChecker           = (*MockManager)(nil)
+	_ integrations.RecordingUsedChecker             = (*MockManager)(nil)
+)
+
+// InOpenTest implements integrations.OpenTestChecker on heldScope pinned to
+// the call's held readView.
+func (h *heldScope) InOpenTest() bool {
+	if h == nil || h.MockManager == nil {
+		return false
+	}
+	if h.TrackerAhead() {
+		return true
+	}
+	if v := h.readView(); v != nil {
+		return v.test != ""
+	}
+	return h.MockManager.IsTestWindowActive()
+}
+
+// OwnedByOpenTest implements integrations.TestOwner on heldScope pinned to the
+// call's held readView so a call that began inside an open test keeps its own
+// test ownership even after the manager moves to a gap view.
+func (h *heldScope) OwnedByOpenTest(mk *models.Mock) bool {
+	if h == nil || h.MockManager == nil || mk == nil {
+		return false
+	}
+	if v := h.readView(); v != nil {
+		return v.test != "" && mk.Name != "" && v.holds(mk.Name)
+	}
+	return h.MockManager.OwnedByOpenTest(mk)
+}
+
+// IsOutsideEveryTestRecording implements
+// integrations.OutsideEveryTestRecordingChecker on heldScope pinned to the
+// call's held readView.
+func (h *heldScope) IsOutsideEveryTestRecording(mk *models.Mock) bool {
+	if h == nil || h.MockManager == nil || mk == nil {
+		return false
+	}
+	return h.MockManager.isOutsideEveryTestRecordingIn(h.readView(), mk)
+}
+
+// BeforeFirstTest implements integrations.BeforeFirstTestChecker on heldScope
+// pinned to the call's held readView, failing closed once restaged or when the
+// learn tracker has already opened the next test ahead of the store.
+func (h *heldScope) BeforeFirstTest() bool {
+	if h == nil || h.MockManager == nil {
+		return false
+	}
+	if h.g.at.Epoch != 0 && h.moved() {
+		return false
+	}
+	if h.TrackerAhead() {
+		return false
+	}
+	if h.MockManager.testBegunThisSet.Load() {
+		return false
+	}
+	if v := h.readView(); v != nil {
+		return v.test == "" && v.atAppStart
+	}
+	return h.MockManager.BeforeFirstTest()
+}
+
+// IsRecordingUsed implements integrations.RecordingUsedChecker on heldScope
+// pinned to the call's held readView.
+func (h *heldScope) IsRecordingUsed(mk *models.Mock) bool {
+	if h == nil || h.MockManager == nil || mk == nil || mk.Name == "" {
+		return false
+	}
+	if h.hidesName(mk.Name) {
+		return true
+	}
+	if v := h.readView(); v != nil {
+		if v.test != "" && v.holds(mk.Name) {
+			return v.ownUsedInView(mk.Name)
+		}
+		return v.spentNow(mk.Name) || h.MockManager.IsOutsidePoolUsed(mk.Name) || h.OutsideUsedBetween(mk.Name)
+	}
+	return h.MockManager.IsRecordingUsed(mk)
+}
+
+var (
+	_ integrations.OpenTestChecker                  = (*heldScope)(nil)
+	_ integrations.TestOwner                        = (*heldScope)(nil)
+	_ integrations.OutsideEveryTestRecordingChecker = (*heldScope)(nil)
+	_ integrations.BeforeFirstTestChecker           = (*heldScope)(nil)
+	_ integrations.RecordingUsedChecker             = (*heldScope)(nil)
+)
+
+// InOpenTest implements integrations.OpenTestChecker on scopedMockDb so
+// per-PID worker scopes and live SDK views in scoped mock replay accurately
+// report when a test scope is open (even when the underlying MockManager's
+// global window flag is false, or when a begin without a PID opened the
+// manager's own scope).
+func (s *scopedMockDb) InOpenTest() bool {
+	if s == nil {
+		return false
+	}
+	if s.passThrough() {
+		if integrations.OutsideTestView(s.MockMemDb) {
+			return false
+		}
+		if t, ok := s.MockMemDb.(integrations.TrackerAheadTeller); ok && t.TrackerAhead() {
+			return true
+		}
+		if c, ok := s.MockMemDb.(integrations.OpenTestChecker); ok {
+			return c.InOpenTest()
+		}
+		if v, ok := s.MockMemDb.(integrations.OutsideTestViewer); ok {
+			if outside, decided := v.OutsideTestView(); decided {
+				return !outside
+			}
+		}
+		if sv, exact := integrations.SequenceViewOf(s.MockMemDb); exact {
+			return sv.Test != ""
+		}
+		return false
+	}
+	outside, _ := s.outsideUnscopedStatus()
+	if !outside {
+		return true
+	}
+	if s.MockMemDb != nil {
+		if c, ok := s.MockMemDb.(integrations.OpenTestChecker); ok {
+			return c.InOpenTest()
+		}
+		if m, ok := s.MockMemDb.(*MockManager); ok && m != nil {
+			return m.IsTestWindowActive()
+		}
+	}
+	return false
+}
+
+// IsOutsideEveryTestRecording implements
+// integrations.OutsideEveryTestRecordingChecker on scopedMockDb.
+func (s *scopedMockDb) IsOutsideEveryTestRecording(mk *models.Mock) bool {
+	if s == nil || mk == nil {
+		return false
+	}
+	if s.passThrough() {
+		return integrations.IsOutsideEveryTestRecording(s.MockMemDb, mk)
+	}
+	if s.OwnedByOpenTest(mk) {
+		return false
+	}
+	if !s.live && s.src != nil {
+		v := s.current()
+		if v.universe != nil {
+			if _, inAnyTest := v.universe[mk.Name]; inAnyTest {
+				return false
+			}
+			return true
+		}
+	}
+	return integrations.IsOutsideEveryTestRecording(s.MockMemDb, mk)
+}
+
+// BeforeFirstTest implements integrations.BeforeFirstTestChecker on
+// scopedMockDb: false when this worker has an open test scope or when any
+// non-suite test has already begun in the current set.
+func (s *scopedMockDb) BeforeFirstTest() bool {
+	if s == nil {
+		return false
+	}
+	if s.InOpenTest() {
+		return false
+	}
+	if s.live && starts.Default.AnyTestBegun() {
+		return false
+	}
+	if s.src != nil && s.src.anyTestBegun.Load() {
+		return false
+	}
+	if b, ok := s.MockMemDb.(integrations.BeforeFirstTestChecker); ok {
+		return b.BeforeFirstTest()
+	}
+	return false
+}
+
+// IsRecordingUsed implements integrations.RecordingUsedChecker on scopedMockDb.
+func (s *scopedMockDb) IsRecordingUsed(mk *models.Mock) bool {
+	if s == nil || mk == nil || mk.Name == "" {
+		return false
+	}
+	if s.passThrough() {
+		return integrations.IsRecordingUsed(s.MockMemDb, mk)
+	}
+	if s.InOpenTest() && s.OwnedByOpenTest(mk) {
+		if mm, ok := s.MockMemDb.(*MockManager); ok && mm != nil {
+			if mm.activeReadView() != nil {
+				return mm.IsRecordingUsed(mk)
+			}
+			if mm.isScopeUsed(s.keptKey(mk.Name)) {
+				return true
+			}
+			if outside, _ := s.outsideUnscopedStatus(); outside && mm.isScopeUsed(mk.Name) {
+				return true
+			}
+		}
+		if s.live && s.scope() != "" {
+			return s.MockSpent(mk.Name)
+		}
+		return false
+	}
+	if s.MockSpent(mk.Name) || s.Spent(mk) || integrations.IsOutsidePoolUsed(s.MockMemDb, mk.Name) || integrations.OutsideUsedBetween(s.MockMemDb, mk.Name) {
+		return true
+	}
+	if mm, ok := s.MockMemDb.(*MockManager); ok && mm != nil {
+		if mm.isScopeUsed(s.keptKey(mk.Name)) {
+			return true
+		}
+		if outside, _ := s.outsideUnscopedStatus(); outside && mm.isScopeUsed(mk.Name) {
+			return true
+		}
+	}
+	return integrations.IsRecordingUsed(s.MockMemDb, mk)
+}
+
+var (
+	_ integrations.OpenTestChecker                  = (*scopedMockDb)(nil)
+	_ integrations.OutsideEveryTestRecordingChecker = (*scopedMockDb)(nil)
+	_ integrations.BeforeFirstTestChecker           = (*scopedMockDb)(nil)
+	_ integrations.RecordingUsedChecker             = (*scopedMockDb)(nil)
+)

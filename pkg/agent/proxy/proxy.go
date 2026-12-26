@@ -354,6 +354,11 @@ type Proxy struct {
 	// workerScopeMu.
 	retained map[string][]retainedUse
 
+	// anyTestBegun is sticky per replay session/set: set on any non-suite
+	// test begin (including worker scopes and tests with no mapping) and
+	// cleared by ClearAllWorkerScopes at session start.
+	anyTestBegun atomic.Bool
+
 	// asyncEngine, when non-nil (config.Async.Lanes non-empty), tracks
 	// async-lane replay state: registered parsers and the per-test
 	// position counter consumed by Engine.Decide's anchor gating. The

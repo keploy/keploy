@@ -7390,8 +7390,13 @@ func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsi
 		rawTier = func() bool { return tier(relaxed, "") }
 	}
 	if handled, ok := m.consumeUnsetBackground(mk, evicts, g, relaxed, rawTier, observe); handled {
-		if ok && flipManager {
-			m.exact.piiMaskedServed.Store(true)
+		if ok {
+			if flipManager {
+				m.exact.piiMaskedServed.Store(true)
+			}
+			if mk != nil && mk.Name != "" && m.IsTestWindowActive() {
+				m.noteScopeUsed(mk.Name)
+			}
 		}
 		return ok
 	}
@@ -7401,6 +7406,9 @@ func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsi
 	}
 	if !tier(relaxed, "") {
 		return false
+	}
+	if mk != nil && mk.Name != "" && m.IsTestWindowActive() {
+		m.noteScopeUsed(mk.Name)
 	}
 	if flipManager {
 		m.exact.piiMaskedServed.Store(true)
@@ -8127,8 +8135,13 @@ func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door
 		}
 	}
 	if handled, ok := m.consumeUnsetBackground(&mock, evicts, g, relaxed, func() bool { return tier(mock, relaxed, "") }, tell); handled {
-		if ok && flipManager {
-			m.exact.piiMaskedServed.Store(true)
+		if ok {
+			if flipManager {
+				m.exact.piiMaskedServed.Store(true)
+			}
+			if mock.Name != "" && m.IsTestWindowActive() {
+				m.noteScopeUsed(mock.Name)
+			}
 		}
 		return ok
 	}
@@ -8138,6 +8151,9 @@ func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door
 	}
 	if !tier(mock, relaxed, "") {
 		return false
+	}
+	if mock.Name != "" && m.IsTestWindowActive() {
+		m.noteScopeUsed(mock.Name)
 	}
 	if flipManager {
 		m.exact.piiMaskedServed.Store(true)

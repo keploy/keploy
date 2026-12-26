@@ -554,6 +554,18 @@ type MockManager struct {
 	// swapMu.
 	scopeFiredThisSet bool
 
+	// testBegunThisSet is a sticky per-set bit set whenever any non-suite
+	// test scope begins (including per-PID worker scopes and tests with no
+	// mapping), cleared at set boundaries (ResetForReplaySession and
+	// boundaryPending staging). Kept separate from scopeFiredThisSet so
+	// app-start re-arming rules are unchanged.
+	testBegunThisSet atomic.Bool
+
+	// scopeUsed records recording names consumed via keeping doors inside a
+	// scoped view (keyed by keptKey). Guarded by cursorMu and cleared with
+	// per-test cursors and on session reset.
+	scopeUsed map[string]struct{}
+
 	// testStagedThisSet records whether any non-initial per-test staging has
 	// run in the current test set (SetMocksWithWindow / OpenTestWithWindow
 	// with start != models.BaseTime), including zero-start windows for
@@ -1162,6 +1174,9 @@ func (m *MockManager) ResetForReplaySession() {
 	m.spentMu.Lock()
 	m.spent = nil
 	m.spentMu.Unlock()
+	m.cursorMu.Lock()
+	m.scopeUsed = nil
+	m.cursorMu.Unlock()
 	m.treesMu.Lock()
 	m.readThrough.clear()
 	m.treesMu.Unlock()
@@ -1187,6 +1202,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.lockRound()
 	m.exact.fired.Store(false)
 	m.exact.scopedSuite.Store(false)
+	m.testBegunThisSet.Store(false)
 	m.exact.last.Store(nil)
 	m.exact.ended.Store(nil)
 	m.exact.round.bound = nil
@@ -3130,6 +3146,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			m.testFiredThisSet = false
 			m.testStagedThisSet = false
 			m.scopeFiredThisSet = false
+			m.testBegunThisSet.Store(false)
 			// Install this set's seeded cutoff. Zero when nothing was seeded,
 			// which is exactly the historical clear.
 			m.setFirstWindowStartLocked(m.cutoffSeeded)
@@ -4156,6 +4173,54 @@ func (m *MockManager) resetPerTestCursors() {
 	m.kept = nil
 	m.keptGen++
 	m.usedUp = nil
+	m.scopeUsed = nil
+}
+
+// NoteTestBegun records that at least one non-suite test has begun in the
+// current set. Distinct from scopeFiredThisSet so app-start re-arming rules
+// remain unchanged.
+func (m *MockManager) NoteTestBegun() {
+	if m == nil {
+		return
+	}
+	m.testBegunThisSet.Store(true)
+}
+
+func (m *MockManager) clearTestBegun() {
+	if m == nil {
+		return
+	}
+	m.testBegunThisSet.Store(false)
+}
+
+func (m *MockManager) noteScopeUsed(key string) {
+	if m == nil || key == "" {
+		return
+	}
+	m.cursorMu.Lock()
+	if m.scopeUsed == nil {
+		m.scopeUsed = make(map[string]struct{})
+	}
+	m.scopeUsed[key] = struct{}{}
+	m.cursorMu.Unlock()
+}
+
+func (m *MockManager) isScopeUsed(key string) bool {
+	if m == nil || key == "" {
+		return false
+	}
+	m.cursorMu.Lock()
+	defer m.cursorMu.Unlock()
+	if _, ok := m.kept[key]; ok {
+		return true
+	}
+	if _, ok := m.usedUp[key]; ok {
+		return true
+	}
+	if _, ok := m.scopeUsed[key]; ok {
+		return true
+	}
+	return false
 }
 
 // holdUsedUp records that the recording key names (a scope and a name) was
