@@ -1710,3 +1710,118 @@ func TestMySQL_WorkerClockMovedDateAndMarkedPollsAdvance1233(t *testing.T) {
 		}
 	}
 }
+
+// TestMySQL_WorkerSingleWriteServedAcrossThreeTestsAndGaps verifies that a
+// single recorded worker write (both text and prepared, plain OK and with
+// LastInsertID > 0) continues to answer across three tests and gaps without
+// being permanently marked used by test 1.
+func TestMySQL_WorkerSingleWriteServedAcrossThreeTestsAndGaps(t *testing.T) {
+	ctx := context.Background()
+	recNow := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	replayNow := recNow.Add(24 * time.Hour)
+
+	for _, tc := range []struct {
+		name         string
+		isText       bool
+		lastInsertID uint64
+	}{
+		{"text_plain_ok", true, 0},
+		{"text_insert_id", true, 42},
+		{"prepared_plain_ok", false, 0},
+		{"prepared_insert_id", false, 42},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prepSQL := "UPDATE worker_ticks SET seen_at = ? WHERE worker_id = ?"
+			if tc.lastInsertID > 0 {
+				prepSQL = "INSERT INTO worker_ticks (seen_at, worker_id) VALUES (?, ?)"
+			}
+			var wMock *models.Mock
+			if tc.isText {
+				q := fmt.Sprintf("UPDATE worker_ticks SET seen_at = '%s' WHERE worker_id = 1", recNow.Format("2006-01-02 15:04:05"))
+				if tc.lastInsertID > 0 {
+					q = fmt.Sprintf("INSERT INTO worker_ticks (seen_at, worker_id) VALUES ('%s', 1)", recNow.Format("2006-01-02 15:04:05"))
+				}
+				wMock = mkAutoLearnQueryMock("wk-single-write", q, 1, recNow)
+				wMock.Spec.Metadata["database"] = "shop"
+			} else {
+				wMock = mkAutoLearnExecMockWithAuth("wk-single-write", prepSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: recNow.Format("2006-01-02 15:04:05")},
+					{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+				}, 1, recNow, "shop", "app")
+			}
+			wMock.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = tc.lastInsertID
+			wMock.TestModeInfo.Lifetime = models.LifetimeSession
+			wMock.Spec.Metadata["scope"] = "worker"
+
+			ownByTest := make([][]*models.Mock, 3)
+			all := []*models.Mock{wMock}
+			for ti := 0; ti < 3; ti++ {
+				m := mkAutoLearnQueryMock(fmt.Sprintf("t%d-sel", ti+1), fmt.Sprintf("SELECT val FROM items WHERE id = %d", ti+1), uint64(ti+1), recNow.Add(time.Duration(ti+1)*time.Second))
+				m.Spec.Metadata["database"] = "shop"
+				ownByTest[ti] = []*models.Mock{m}
+				all = append(all, m)
+			}
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return replayNow, true })
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				for _, m := range all {
+					mc := m
+					if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+						return nil
+					}
+				}
+				return nil
+			})
+			mm.SetMocksWithWindow(all, []*models.Mock{wMock}, recNow.Add(-time.Minute), recNow.Add(time.Hour))
+			mm.ServeExactBackground(models.RecordedWithS12Routing, nil, []string{wMock.Name})
+			mm.ServeExactWorker([]string{wMock.Name})
+
+			mkLive := func(ts string) (mysql.Request, *wire.DecodeContext) {
+				if tc.isText {
+					q := fmt.Sprintf("UPDATE worker_ticks SET seen_at = '%s' WHERE worker_id = 1", ts)
+					if tc.lastInsertID > 0 {
+						q = fmt.Sprintf("INSERT INTO worker_ticks (seen_at, worker_id) VALUES ('%s', 1)", ts)
+					}
+					req, dctx := mkAutoLearnQueryLive(q)
+					dctx.Database = "shop"
+					return req, dctx
+				}
+				return mkAutoLearnExecLiveWithAuth(1, prepSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: ts},
+					{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+				}, "shop", "app")
+			}
+
+			for ti := 0; ti < 3; ti++ {
+				mm.ServeExactTest(fmt.Sprintf("wk-test-%d", ti+1), ownByTest[ti])
+				// Exact-timestamp worker write inside test (covers LastInsertID > 0 path)
+				// and clock-moved worker write inside test.
+				ts := recNow.Format("2006-01-02 15:04:05")
+				if tc.lastInsertID == 0 {
+					ts = replayNow.Add(time.Duration(ti*3) * time.Second).Format("2006-01-02 15:04:05")
+				}
+				req, dctx := mkLive(ts)
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("test %d worker write: want ok, got ok=%v err=%v miss=%s", ti+1, ok, err, miss)
+				}
+				if okP, _ := resp.Message.(*mysql.OKPacket); okP == nil || okP.LastInsertID != tc.lastInsertID {
+					t.Fatalf("test %d worker write: want LastInsertID=%d, got %+v", ti+1, tc.lastInsertID, resp.Message)
+				}
+			}
+			// Gap after the three tests also answers with the worker write (never marked used by tests).
+			mm.ServeExactPool("gap-after-t3", nil)
+			tsGap := recNow.Format("2006-01-02 15:04:05")
+			if tc.lastInsertID == 0 {
+				tsGap = replayNow.Add(20 * time.Second).Format("2006-01-02 15:04:05")
+			}
+			reqG, dcG := mkLive(tsGap)
+			if respG, okG, missG, errG := replayer.MatchForTest(ctx, zap.NewNop(), reqG, mm, dcG); errG != nil || !okG || respG == nil {
+				t.Fatalf("gap after tests worker write: want ok, got ok=%v err=%v miss=%s", okG, errG, missG)
+			}
+		})
+	}
+}

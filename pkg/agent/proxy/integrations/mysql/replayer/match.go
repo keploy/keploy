@@ -937,7 +937,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	// Only a command matchCommandWith answered with a recording wrote served.
 	bindAfter(decodeCtx, req, served)
 	if ok && resp != nil {
-		if !outside && served.mock != nil && served.mock.Name != "" && integrations.IsWorkerScopeMock(held, served.mock.Name) {
+		if !outside && !mysqlCommandIsWrite(req, decodeCtx) && served.mock != nil && served.mock.Name != "" && integrations.IsWorkerScopeMock(held, served.mock.Name) {
 			noteMySQLWorkerInTestServed(held, served.mock.Name)
 		}
 		if mysqlExactMatching(held) && !integrations.MockReplaySession(held) &&
