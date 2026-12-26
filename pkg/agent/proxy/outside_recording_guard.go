@@ -351,6 +351,9 @@ func (s *scopedMockDb) IsRecordingUsed(mk *models.Mock) bool {
 		if mm.isScopeUsed(s.keptKey(mk.Name)) {
 			return true
 		}
+		if outside, _ := s.outsideUnscopedStatus(); outside && mm.isScopeUsed(mk.Name) {
+			return true
+		}
 	}
 	if !s.InOpenTest() || !s.OwnedByOpenTest(mk) {
 		return integrations.IsRecordingUsed(s.MockMemDb, mk)
