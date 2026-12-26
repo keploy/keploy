@@ -909,6 +909,13 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 			mkHTTP("kr-2", "POST", "https://"+host+"/self-service/login", "", `{"identifier":"svc@co","password":"x","csrf_token":"c2"}`, "kr=kr2; Path=/"),
 			mkHTTP("tid-1", "POST", "https://"+host+"/pos/login", "", `{"terminal":{"id":"T1"},"pin":"1234"}`, "sid=tid1; Path=/"),
 			mkHTTP("tid-2", "POST", "https://"+host+"/pos/login", "", `{"terminal":{"id":"T1"},"pin":"5678"}`, "sid=tid2; Path=/"),
+			// B3: Two cashiers with different PINs under Basic till app or shared store account MUST NOT merge; OTP+Basic MUST NOT merge
+			mkHTTPAuth("pinb-1", "https://"+host+"/pos/login", "Basic dGlsbDpwdw==", `{"terminal":"T1","pin":"1234"}`, "sid=pinb1; Path=/"),
+			mkHTTPAuth("pinb-2", "https://"+host+"/pos/login", "Basic dGlsbDpwdw==", `{"terminal":"T1","pin":"5678"}`, "sid=pinb2; Path=/"),
+			mkHTTP("pina-1", "POST", "https://"+host+"/pos/login", "", `{"account":"store-12","pin":"1234"}`, "sid=pina1; Path=/"),
+			mkHTTP("pina-2", "POST", "https://"+host+"/pos/login", "", `{"account":"store-12","pin":"5678"}`, "sid=pina2; Path=/"),
+			mkHTTPAuth("otpb-1", "https://"+host+"/mfa/verify", "Basic dGlsbDpwdw==", `{"otp":"111111","trustDevice":true}`, "sid=otpb1; Path=/"),
+			mkHTTPAuth("otpb-2", "https://"+host+"/mfa/verify", "Basic dGlsbDpwdw==", `{"otp":"222222","trustDevice":true}`, "sid=otpb2; Path=/"),
 		}
 		mmCL := proxy.NewMockManager(nil, nil, zap.NewNop())
 		defer mmCL.Close()
@@ -940,6 +947,9 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 			{"id_ann_bob", "sid=idann", "sid=idbob"},
 			{"pos_terminal_pin", "sid=pos1", "sid=pos2"},
 			{"pos_nested_terminal_id_pin", "sid=tid1", "sid=tid2"},
+			{"pos_basic_two_pins", "sid=pinb1", "sid=pinb2"},
+			{"pos_account_two_pins", "sid=pina1", "sid=pina2"},
+			{"mfa_basic_otp", "sid=otpb1", "sid=otpb2"},
 			{"mfa_otp_trust", "sid=mfa1", "sid=mfa2"},
 			{"saml_relaystate", "sid=saml1", "sid=saml2"},
 			{"basic_remember", "sid=bann", "sid=bbob"},

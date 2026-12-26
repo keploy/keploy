@@ -1,6 +1,7 @@
 package models
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -259,17 +260,34 @@ func ReadableLoginUser(lowerHeader, rawVal string) string {
 			}
 			if err == nil && len(payload) > 2 && payload[0] == '{' {
 				var claims map[string]any
-				if json.Unmarshal(payload, &claims) == nil {
+				dec := json.NewDecoder(bytes.NewReader(payload))
+				dec.UseNumber()
+				if dec.Decode(&claims) == nil && claims != nil {
+					claimStr := func(ck string) string {
+						switch cv := claims[ck].(type) {
+						case string:
+							return strings.TrimSpace(cv)
+						case json.Number:
+							return strings.TrimSpace(cv.String())
+						}
+						return ""
+					}
 					var user string
-					for _, ck := range []string{"sub", "client_id", "azp", "email", "preferred_username", "upn"} {
-						if s, ok := claims[ck].(string); ok && strings.TrimSpace(s) != "" {
-							user = strings.TrimSpace(s)
+					for _, ck := range []string{"sub", "uid", "user_id", "userId", "client_id", "azp", "email", "preferred_username", "upn"} {
+						if s := claimStr(ck); s != "" {
+							user = s
 							break
 						}
 					}
+					// Firebase custom tokens put the service account in "sub"
+					// and the actual end-user in "uid". Include "uid" whenever
+					// it differs from "sub" so two users never collide.
+					if uid := claimStr("uid"); uid != "" && user != "" && uid != user {
+						user = user + "|" + uid
+					}
 					if user != "" {
-						iss, _ := claims["iss"].(string)
-						return "jwt:" + strings.TrimSpace(iss) + ":" + user
+						iss := claimStr("iss")
+						return "jwt:" + iss + ":" + user
 					}
 				}
 			}
@@ -368,8 +386,8 @@ func ExtractBodyTokenJWT(body string) (string, bool) {
 	}
 	lowBody := strings.ToLower(trimmed)
 	tokenKeys := []string{
-		"id_token", "credential", "assertion", "subject_token",
-		"client_assertion", "webidentitytoken", "jwt", "token", "access_token",
+		"id_token", "idtoken", "credential", "assertion", "subject_token",
+		"client_assertion", "webidentitytoken", "jwt", "token", "access_token", "accesstoken",
 	}
 	hasHint := false
 	for _, want := range tokenKeys {
@@ -397,7 +415,7 @@ func ExtractBodyTokenJWT(body string) (string, bool) {
 			if len(vs) == 0 || !strings.EqualFold(strings.TrimSpace(k), want) {
 				continue
 			}
-			if isCompactThreePartJWT(vs[0]) {
+			if isCompactThreePartJWT(vs[0]) && ReadableLoginUser("authorization", vs[0]) != "" {
 				return strings.TrimSpace(vs[0]), true
 			}
 		}
@@ -414,7 +432,7 @@ func extractBodyTokenJWTFromJSON(obj map[string]any, tokenKeys []string, depth i
 			if !strings.EqualFold(strings.TrimSpace(k), want) {
 				continue
 			}
-			if s, ok := v.(string); ok && isCompactThreePartJWT(s) {
+			if s, ok := v.(string); ok && isCompactThreePartJWT(s) && ReadableLoginUser("authorization", s) != "" {
 				return strings.TrimSpace(s), true
 			}
 		}

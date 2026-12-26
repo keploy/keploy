@@ -616,5 +616,33 @@ func TestLoginWall_ClassifyReadOrderAndInTestRenewal(t *testing.T) {
 		if pAliceNested == "" || pBobNested == "" || pAliceNested == pBobNested || pBobNested != pBobFreshID {
 			t.Fatalf("nested id_token person mismatch: alice=%q bob=%q", pAliceNested, pBobNested)
 		}
+
+		// 8. idToken/accessToken camelCase, Django user_id, Laravel numeric sub, Firebase uid, and non-JWT "token":"v1.2.3"
+		mkRawJWT := func(payloadJSON string) string {
+			h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`))
+			p := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
+			return h + "." + p + ".sig"
+		}
+		djA := mkRawJWT(`{"user_id":7,"jti":"1"}`)
+		djB := mkRawJWT(`{"user_id":8,"jti":"2"}`)
+		laA := mkRawJWT(`{"sub":7,"jti":"1"}`)
+		laB := mkRawJWT(`{"sub":8,"jti":"2"}`)
+		fbA := mkRawJWT(`{"sub":"firebase-sa@proj.iam","uid":"alice-uid"}`)
+		fbB := mkRawJWT(`{"sub":"firebase-sa@proj.iam","uid":"bob-uid"}`)
+		if pa, pb := RequestPersonIdentity(nil, `{"idToken":"`+aliceRec+`"}`), RequestPersonIdentity(nil, `{"idToken":"`+bobRec+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("camelCase idToken must distinguish users: %q vs %q", pa, pb)
+		}
+		if pa, pb := RequestPersonIdentity(nil, `{"token":"v1.2.3","accessToken":"`+aliceRec+`"}`), RequestPersonIdentity(nil, `{"token":"v1.2.3","accessToken":"`+bobRec+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("version-shaped token must not hide real accessToken JWT: %q vs %q", pa, pb)
+		}
+		if pa, pb := RequestPersonIdentity(nil, `{"access_token":"`+djA+`"}`), RequestPersonIdentity(nil, `{"access_token":"`+djB+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("Django numeric user_id JWT must distinguish users: %q vs %q", pa, pb)
+		}
+		if pa, pb := RequestPersonIdentity(nil, `{"access_token":"`+laA+`"}`), RequestPersonIdentity(nil, `{"access_token":"`+laB+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("Laravel numeric sub JWT must distinguish users: %q vs %q", pa, pb)
+		}
+		if pa, pb := RequestPersonIdentity(nil, `{"token":"`+fbA+`"}`), RequestPersonIdentity(nil, `{"token":"`+fbB+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("Firebase custom token uid must distinguish users: %q vs %q", pa, pb)
+		}
 	})
 }
