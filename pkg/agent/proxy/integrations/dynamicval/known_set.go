@@ -115,40 +115,42 @@ type KnownSet struct {
 	// Mutable build-time tables (guarded by mu; cleared on Freeze to release
 	// map overhead). Once frozen is stored true, all read methods take the
 	// lock-free fast path over the immutable sorted []uint64 slices.
-	mu                sync.RWMutex
-	flags             map[uint64]uint8
-	firstMockHash     map[uint64]uint64
-	tokenEndpoints    map[uint64]uint64
-	firstReqOrder     map[uint64]int64
-	firstRespOrder    map[uint64]respTimeSpan
-	compactCal        map[uint64]compactCalToken
-	answerDates       map[uint64]struct{}
-	reqDates          map[uint64]struct{}
-	inboundPairs      map[[32]byte]struct{}
-	inboundFieldPairs map[[32]byte]struct{}
-	inboundFields     map[[32]byte]struct{}
-	inboundAnyValues  []uint64
-	inboundByRec      map[[32]byte][][32]byte
-	inboundByLive     map[[32]byte][][32]byte
-	recordedAt        time.Time
-	mergeSeq          int64
+	mu                  sync.RWMutex
+	flags               map[uint64]uint8
+	firstMockHash       map[uint64]uint64
+	tokenEndpoints      map[uint64]uint64
+	firstReqOrder       map[uint64]int64
+	firstRespOrder      map[uint64]respTimeSpan
+	compactCal          map[uint64]compactCalToken
+	answerDates         map[uint64]struct{}
+	reqDates            map[uint64]struct{}
+	inboundPairs        map[[32]byte]struct{}
+	inboundFieldPairs   map[[32]byte]struct{}
+	inboundFields       map[[32]byte]struct{}
+	inboundAnyValues    []uint64
+	inboundAnyTruncated bool
+	inboundByRec        map[[32]byte][][32]byte
+	inboundByLive       map[[32]byte][][32]byte
+	recordedAt          time.Time
+	mergeSeq            int64
 
 	// Immutable post-Freeze tables: sorted []uint64 (8 bytes/entry, noscan).
-	frozen                  atomic.Bool
-	outsideHashes           []uint64
-	recordHashes            []uint64
-	sharedHashes            []uint64
-	answerDateHashes        []uint64
-	tokenKeys               []uint64
-	tokenVals               []uint64
-	respStartKeys           []uint64
-	respStartNanos          []int64
-	frozenInboundPairs      [][32]byte
-	frozenInboundFieldPairs [][32]byte
-	frozenInboundFields     [][32]byte
-	frozenInboundAnyValues  []uint64
-	frozenInboundByRec      []inboundPairEdge
-	frozenInboundByLive     []inboundPairEdge
+	frozen                    atomic.Bool
+	outsideHashes             []uint64
+	recordHashes              []uint64
+	sharedHashes              []uint64
+	answerDateHashes          []uint64
+	tokenKeys                 []uint64
+	tokenVals                 []uint64
+	respStartKeys             []uint64
+	respStartNanos            []int64
+	frozenInboundPairs        [][32]byte
+	frozenInboundFieldPairs   [][32]byte
+	frozenInboundFields       [][32]byte
+	frozenInboundAnyValues    []uint64
+	frozenInboundAnyTruncated bool
+	frozenInboundByRec        []inboundPairEdge
+	frozenInboundByLive       []inboundPairEdge
 }
 
 // NewKnownSet returns an empty mutable KnownSet.
@@ -220,6 +222,7 @@ func (s *KnownSet) Reset() {
 	clear(s.inboundFieldPairs)
 	clear(s.inboundFields)
 	s.inboundAnyValues = s.inboundAnyValues[:0]
+	s.inboundAnyTruncated = false
 	clear(s.inboundByRec)
 	clear(s.inboundByLive)
 	s.recordedAt = time.Time{}
@@ -583,6 +586,7 @@ func (s *KnownSet) Freeze() {
 		slices.Sort(frozenAnyValues)
 		frozenAnyValues = slices.Compact(frozenAnyValues)
 	}
+	frozenAnyTruncated := s.inboundAnyTruncated
 
 	var frozenByRec []inboundPairEdge
 	if len(s.inboundByRec) > 0 {
@@ -619,6 +623,7 @@ func (s *KnownSet) Freeze() {
 	s.inboundFieldPairs = nil
 	s.inboundFields = nil
 	s.inboundAnyValues = nil
+	s.inboundAnyTruncated = false
 	s.inboundByRec = nil
 	s.inboundByLive = nil
 	s.recordedAt = time.Time{}
@@ -635,6 +640,7 @@ func (s *KnownSet) Freeze() {
 	s.frozenInboundFieldPairs = frozenFieldPairs
 	s.frozenInboundFields = frozenFields
 	s.frozenInboundAnyValues = frozenAnyValues
+	s.frozenInboundAnyTruncated = frozenAnyTruncated
 	s.frozenInboundByRec = frozenByRec
 	s.frozenInboundByLive = frozenByLive
 	s.frozen.Store(true)
@@ -683,6 +689,9 @@ func (s *KnownSet) addInbound(v string, recordAnyValue bool) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
+	if recordAnyValue && len(v) > MaxJWTLen {
+		s.markInboundAnyTruncated()
+	}
 	h, canonical, hasCanon, ok := hashKnownValue(v)
 	if !ok {
 		return
@@ -703,16 +712,32 @@ func (s *KnownSet) addInbound(v string, recordAnyValue bool) {
 	s.mu.Unlock()
 }
 
+func (s *KnownSet) markInboundAnyTruncated() {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		s.inboundAnyTruncated = true
+	}
+	s.mu.Unlock()
+}
+
 func (s *KnownSet) appendInboundAnyValueLocked(h, canonical uint64, hasCanon bool) {
 	if len(s.inboundAnyValues) >= maxInboundAnyValuesCap {
+		s.inboundAnyTruncated = true
 		return
 	}
 	if s.inboundAnyValues == nil {
 		s.inboundAnyValues = make([]uint64, 0, 8)
 	}
 	s.inboundAnyValues = append(s.inboundAnyValues, h)
-	if hasCanon && len(s.inboundAnyValues) < maxInboundAnyValuesCap {
-		s.inboundAnyValues = append(s.inboundAnyValues, canonical)
+	if hasCanon {
+		if len(s.inboundAnyValues) < maxInboundAnyValuesCap {
+			s.inboundAnyValues = append(s.inboundAnyValues, canonical)
+		} else {
+			s.inboundAnyTruncated = true
+		}
 	}
 }
 
@@ -967,7 +992,11 @@ func hashInboundFieldValue(normField, val string) (primary [32]byte, canon [32]b
 // set so unrelated fields are not poisoned by common request scalars like "1",
 // "10", "true", or "US".
 func (s *KnownSet) AddInboundFieldValue(fieldName, val string) {
-	if s == nil || s.frozen.Load() || len(val) > MaxJWTLen {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	if len(val) > MaxJWTLen {
+		s.markInboundAnyTruncated()
 		return
 	}
 	trimmed := trimASCIIWhitespace(val)
@@ -1000,7 +1029,11 @@ func (s *KnownSet) AddInboundFieldValue(fieldName, val string) {
 }
 
 func (s *KnownSet) addInboundAnyValue(val string) {
-	if s == nil || s.frozen.Load() || len(val) > MaxJWTLen {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	if len(val) > MaxJWTLen {
+		s.markInboundAnyTruncated()
 		return
 	}
 	h, canonical, hasCanon, ok := hashKnownValue(val)
@@ -1019,20 +1052,30 @@ func (s *KnownSet) addInboundAnyValue(val string) {
 // parameter, header, form field, URL path segment, JSON value, or gRPC
 // protoscope field), using hashes only (no plaintext retained).
 //
+// Fail-closed: if any inbound value was dropped at an indexing limit (4,096
+// values, 512 KiB text/JSON, JSON depth > 8, value > MaxJWTLen, or the hash
+// slice cap), HasAnyInboundFieldValue returns true for every non-empty value
+// so callers refuse to learn rather than silently treating an unindexed value
+// as absent. Callers should also check FromOutside for long tokens inside free
+// text (such as Bearer tokens).
+//
 // Intended exclusively for learning (--mock-noise-detection) vetoes so short
 // (< 6 char) request values moved to a different column or protobuf field
 // number are never learned as noise. Ordinary strict matching must NOT call
 // this method; it uses FromOutside and HasInboundFieldValue instead.
 func (s *KnownSet) HasAnyInboundFieldValue(val string) bool {
-	if s == nil || len(val) > MaxJWTLen {
-		return false
-	}
-	h, canonical, hasCanon, ok := hashKnownValue(val)
-	if !ok {
+	if s == nil || trimASCIIWhitespace(val) == "" {
 		return false
 	}
 	if s.frozen.Load() {
-		if len(s.frozenInboundAnyValues) == 0 {
+		if s.frozenInboundAnyTruncated {
+			return true
+		}
+		if len(s.frozenInboundAnyValues) == 0 || len(val) > MaxJWTLen {
+			return false
+		}
+		h, canonical, hasCanon, ok := hashKnownValue(val)
+		if !ok {
 			return false
 		}
 		if _, found := slices.BinarySearch(s.frozenInboundAnyValues, h); found {
@@ -1047,7 +1090,14 @@ func (s *KnownSet) HasAnyInboundFieldValue(val string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.frozen.Load() {
-		if len(s.frozenInboundAnyValues) == 0 {
+		if s.frozenInboundAnyTruncated {
+			return true
+		}
+		if len(s.frozenInboundAnyValues) == 0 || len(val) > MaxJWTLen {
+			return false
+		}
+		h, canonical, hasCanon, ok := hashKnownValue(val)
+		if !ok {
 			return false
 		}
 		if _, found := slices.BinarySearch(s.frozenInboundAnyValues, h); found {
@@ -1057,6 +1107,16 @@ func (s *KnownSet) HasAnyInboundFieldValue(val string) bool {
 			_, found := slices.BinarySearch(s.frozenInboundAnyValues, canonical)
 			return found
 		}
+		return false
+	}
+	if s.inboundAnyTruncated {
+		return true
+	}
+	if len(s.inboundAnyValues) == 0 || len(val) > MaxJWTLen {
+		return false
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(val)
+	if !ok {
 		return false
 	}
 	for _, existing := range s.inboundAnyValues {
@@ -1676,6 +1736,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 	var srcFieldPairs [][32]byte
 	var srcFields [][32]byte
 	var srcAnyValues []uint64
+	var srcAnyTruncated bool
 	var srcByRec []inboundPairEdge
 	var srcByLive []inboundPairEdge
 	if other.frozen.Load() {
@@ -1684,6 +1745,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 		srcFieldPairs = other.frozenInboundFieldPairs
 		srcFields = other.frozenInboundFields
 		srcAnyValues = other.frozenInboundAnyValues
+		srcAnyTruncated = other.frozenInboundAnyTruncated
 		srcByRec = other.frozenInboundByRec
 		srcByLive = other.frozenInboundByLive
 	} else {
@@ -1694,6 +1756,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			srcFieldPairs = other.frozenInboundFieldPairs
 			srcFields = other.frozenInboundFields
 			srcAnyValues = other.frozenInboundAnyValues
+			srcAnyTruncated = other.frozenInboundAnyTruncated
 			srcByRec = other.frozenInboundByRec
 			srcByLive = other.frozenInboundByLive
 		} else {
@@ -1724,6 +1787,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			if len(other.inboundAnyValues) > 0 {
 				srcAnyValues = append([]uint64(nil), other.inboundAnyValues...)
 			}
+			srcAnyTruncated = other.inboundAnyTruncated
 			if len(other.inboundByRec) > 0 {
 				for k, vals := range other.inboundByRec {
 					for _, v := range vals {
@@ -1773,12 +1837,20 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 				s.inboundFields[d] = struct{}{}
 			}
 		}
-		if len(srcAnyValues) > 0 && len(s.inboundAnyValues) < maxInboundAnyValuesCap {
-			rem := maxInboundAnyValuesCap - len(s.inboundAnyValues)
-			if len(srcAnyValues) > rem {
-				srcAnyValues = srcAnyValues[:rem]
+		if srcAnyTruncated {
+			s.inboundAnyTruncated = true
+		}
+		if len(srcAnyValues) > 0 {
+			if len(s.inboundAnyValues) >= maxInboundAnyValuesCap {
+				s.inboundAnyTruncated = true
+			} else {
+				rem := maxInboundAnyValuesCap - len(s.inboundAnyValues)
+				if len(srcAnyValues) > rem {
+					srcAnyValues = srcAnyValues[:rem]
+					s.inboundAnyTruncated = true
+				}
+				s.inboundAnyValues = append(s.inboundAnyValues, srcAnyValues...)
 			}
-			s.inboundAnyValues = append(s.inboundAnyValues, srcAnyValues...)
 		}
 		if len(srcByRec) > 0 {
 			if s.inboundByRec == nil {
@@ -1956,6 +2028,8 @@ func (s *KnownSet) AddInboundTokensFromText(text string) {
 		s.AddInboundFieldValue(fieldName, val)
 	}, func(val string) {
 		s.addInboundAnyValue(val)
+	}, func() {
+		s.markInboundAnyTruncated()
 	})
 }
 
@@ -1967,29 +2041,39 @@ const (
 	maxInboundAnyValuesCap      = maxInboundFieldValuesBudget * 2
 )
 
-func extractInboundFieldValuesFromText(text string, emit func(fieldName, val string), emitAny func(val string)) {
+func extractInboundFieldValuesFromText(text string, emit func(fieldName, val string), emitAny func(val string), onCut func()) {
 	if text == "" || (emit == nil && emitAny == nil) {
 		return
 	}
+	cut := func() {
+		if onCut != nil {
+			onCut()
+		}
+	}
 	emitted := 0
 	emitBounded := func(k, v string) bool {
-		if emitted >= maxInboundFieldValuesBudget {
-			return false
-		}
 		k = trimASCIIWhitespace(k)
 		v = trimASCIIWhitespace(v)
-		if v == "" || len(v) > MaxJWTLen {
+		if v == "" {
 			return true
+		}
+		if len(v) > MaxJWTLen {
+			cut()
+			return true
+		}
+		if emitted >= maxInboundFieldValuesBudget {
+			cut()
+			return false
 		}
 		if k != "" && len(k) <= 128 && emit != nil {
 			emitted++
 			emit(k, v)
-			return emitted < maxInboundFieldValuesBudget
+			return true
 		}
-		if k == "" && emitAny != nil {
+		if emitAny != nil {
 			emitted++
 			emitAny(v)
-			return emitted < maxInboundFieldValuesBudget
+			return true
 		}
 		return true
 	}
@@ -1997,17 +2081,23 @@ func extractInboundFieldValuesFromText(text string, emit func(fieldName, val str
 	// 1. JSON objects / arrays in deterministic document order (up to depth 8,
 	// first maxInboundFieldValuesBudget values).
 	trimmed := trimASCIIWhitespace(text)
-	if len(trimmed) >= 2 && len(trimmed) <= maxInboundFieldJSONBytes &&
+	isJSONLike := len(trimmed) >= 2 &&
 		((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') ||
-			(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) {
-		dec := json.NewDecoder(strings.NewReader(trimmed))
-		dec.UseNumber()
-		if walkInboundFieldJSONDecoder(dec, "", 0, emitBounded) {
-			return
+			(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']'))
+	if isJSONLike {
+		if len(trimmed) > maxInboundFieldJSONBytes {
+			cut()
+		} else {
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			dec.UseNumber()
+			if walkInboundFieldJSONDecoder(dec, "", 0, emitBounded, cut) {
+				return
+			}
 		}
 	}
 
 	if len(text) > maxInboundFieldTextBytes {
+		cut()
 		text = text[:maxInboundFieldTextBytes]
 	}
 
@@ -2063,8 +2153,11 @@ func skipInboundJSONValue(dec *json.Decoder) bool {
 	return true
 }
 
-func walkInboundFieldJSONDecoder(dec *json.Decoder, fieldName string, depth int, emit func(k, val string) bool) bool {
+func walkInboundFieldJSONDecoder(dec *json.Decoder, fieldName string, depth int, emit func(k, val string) bool, onCut func()) bool {
 	if depth > maxInboundFieldJSONDepth {
+		if onCut != nil {
+			onCut()
+		}
 		return skipInboundJSONValue(dec)
 	}
 	tok, err := dec.Token()
@@ -2081,7 +2174,7 @@ func walkInboundFieldJSONDecoder(dec *json.Decoder, fieldName string, depth int,
 					return false
 				}
 				key, _ := ktok.(string)
-				if !walkInboundFieldJSONDecoder(dec, key, depth+1, emit) {
+				if !walkInboundFieldJSONDecoder(dec, key, depth+1, emit, onCut) {
 					return false
 				}
 			}
@@ -2090,7 +2183,7 @@ func walkInboundFieldJSONDecoder(dec *json.Decoder, fieldName string, depth int,
 			}
 		case '[':
 			for dec.More() {
-				if !walkInboundFieldJSONDecoder(dec, fieldName, depth+1, emit) {
+				if !walkInboundFieldJSONDecoder(dec, fieldName, depth+1, emit, onCut) {
 					return false
 				}
 			}
