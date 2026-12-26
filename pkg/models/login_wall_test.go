@@ -538,4 +538,63 @@ func TestLoginWall_ClassifyReadOrderAndInTestRenewal(t *testing.T) {
 			t.Fatalf("human user JWTs Bob vs Alice must be refused, got tier=%v", tier)
 		}
 	})
+
+	t.Run("request_person_identity_and_filter_candidates_header_idtoken_obo_and_workload_exempt", func(t *testing.T) {
+		mkJWT := func(sub, email, jti string) string {
+			h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+			p := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"iss":"https://login.example.test","sub":%q,"email":%q,"jti":%q}`, sub, email, jti)))
+			return h + "." + p + ".sig"
+		}
+		aliceRec := mkJWT("00u1a4c8d3", "alice@example.test", "j1")
+		bobRec := mkJWT("00u2b7k9q1", "bob@example.test", "j2")
+		bobFresh := mkJWT("00u2b7k9q1", "bob@example.test", "j3")
+		charlie := mkJWT("00u3c9m1z9", "charlie@example.test", "j4")
+		saA := mkJWT("system:serviceaccount:shop:api", "", "j5")
+		saB := mkJWT("system:serviceaccount:shop:worker", "", "j6")
+
+		// 1. Header Bearer JWT
+		pAliceH := RequestPersonIdentity(map[string]string{"Authorization": "Bearer " + aliceRec}, `{"client":"shop-web"}`)
+		pBobH := RequestPersonIdentity(map[string]string{"Authorization": "Bearer " + bobRec}, `{"client":"shop-web"}`)
+		pBobFreshH := RequestPersonIdentity(map[string]string{"Authorization": "Bearer " + bobFresh}, `{"client":"shop-web"}`)
+		if pAliceH == "" || pBobH == "" || pAliceH == pBobH || pBobH != pBobFreshH {
+			t.Fatalf("header person mismatch: alice=%q bob=%q bobFresh=%q", pAliceH, pBobH, pBobFreshH)
+		}
+		if idxs, matched := FilterPersonCandidates(pBobFreshH, []string{pAliceH, pBobH}); !matched || len(idxs) != 1 || idxs[0] != 1 {
+			t.Fatalf("header bob-first want [1] matched=true, got %v matched=%v", idxs, matched)
+		}
+
+		// 2. JSON id_token body
+		pAliceID := RequestPersonIdentity(nil, `{"id_token":"`+aliceRec+`","client":"shop-web"}`)
+		pBobID := RequestPersonIdentity(nil, `{"id_token":"`+bobRec+`","client":"shop-web"}`)
+		pBobFreshID := RequestPersonIdentity(nil, `{"id_token":"`+bobFresh+`","client":"shop-web"}`)
+		if pAliceID == "" || pBobID == "" || pAliceID == pBobID || pBobID != pBobFreshID {
+			t.Fatalf("id_token person mismatch: alice=%q bob=%q bobFresh=%q", pAliceID, pBobID, pBobFreshID)
+		}
+		if idxs, matched := FilterPersonCandidates(pBobFreshID, []string{pAliceID, pBobID}); !matched || len(idxs) != 1 || idxs[0] != 1 {
+			t.Fatalf("id_token bob-first want [1] matched=true, got %v matched=%v", idxs, matched)
+		}
+
+		// 3. OBO form assertion (with shared Basic client auth header too)
+		basicClient := map[string]string{"Authorization": "Basic Y2xpZW50OnNlY3JldA=="}
+		pAliceOBO := RequestPersonIdentity(basicClient, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion="+aliceRec)
+		pBobOBO := RequestPersonIdentity(basicClient, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion="+bobRec)
+		pBobFreshOBO := RequestPersonIdentity(basicClient, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion="+bobFresh)
+		if pAliceOBO == "" || pBobOBO == "" || pAliceOBO == pBobOBO || pBobOBO != pBobFreshOBO {
+			t.Fatalf("obo person mismatch: alice=%q bob=%q bobFresh=%q", pAliceOBO, pBobOBO, pBobFreshOBO)
+		}
+		if idxs, matched := FilterPersonCandidates(pBobFreshOBO, []string{pAliceOBO, "", pBobOBO}); !matched || len(idxs) != 2 || idxs[0] != 2 || idxs[1] != 1 {
+			t.Fatalf("obo bob-first want [2, 1] matched=true, got %v matched=%v", idxs, matched)
+		}
+
+		// 4. Unrecorded person (charlie) drops nothing
+		pCharlie := RequestPersonIdentity(map[string]string{"Authorization": "Bearer " + charlie}, "")
+		if idxs, matched := FilterPersonCandidates(pCharlie, []string{pAliceH, pBobH}); matched || len(idxs) != 2 || idxs[0] != 0 || idxs[1] != 1 {
+			t.Fatalf("unrecorded person want unchanged [0, 1] matched=false, got %v matched=%v", idxs, matched)
+		}
+
+		// 5. Kubernetes workload SA tokens return "" (never filtered by person rule)
+		if p := RequestPersonIdentity(map[string]string{"Authorization": "Bearer " + saA}, "WebIdentityToken="+saB); p != "" {
+			t.Fatalf("workload SA tokens must return empty person identity, got %q", p)
+		}
+	})
 }
