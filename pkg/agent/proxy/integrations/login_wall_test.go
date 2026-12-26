@@ -901,6 +901,14 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 			mkHTTPAuth("bas-bob", "https://"+host+"/login", "Basic Ym9iOnB3", `{"remember":true}`, "sid=bbob; Path=/"),
 			mkHTTP("big-1", "POST", "https://"+host+"/api/login", "", `{"tenantId":9007199254740993,"username":"admin","password":"x"}`, "sid=big1; Path=/"),
 			mkHTTP("big-2", "POST", "https://"+host+"/api/login", "", `{"tenantId":9007199254740994,"username":"admin","password":"x"}`, "sid=big2; Path=/"),
+			// WordPress log, Ory Kratos identifier, ServiceNow user_name MUST link same user; nested terminal.id+pin MUST NOT link
+			mkHTTP("wp-1", "POST", "https://"+host+"/wp-login.php", "", "log=svc&pwd=x&wp-submit=Log+In&testcookie=1", "wp=wp1; Path=/"),
+			mkHTTP("wp-2", "POST", "https://"+host+"/wp-login.php", "", "log=svc&pwd=x&wp-submit=Log+In&testcookie=1", "wp=wp2; Path=/"),
+			mkHTTP("wp-other", "POST", "https://"+host+"/wp-login.php", "", "log=bob&pwd=x&wp-submit=Log+In&testcookie=1", "wp=wpbob; Path=/"),
+			mkHTTP("kr-1", "POST", "https://"+host+"/self-service/login", "", `{"identifier":"svc@co","password":"x","csrf_token":"c1"}`, "kr=kr1; Path=/"),
+			mkHTTP("kr-2", "POST", "https://"+host+"/self-service/login", "", `{"identifier":"svc@co","password":"x","csrf_token":"c2"}`, "kr=kr2; Path=/"),
+			mkHTTP("tid-1", "POST", "https://"+host+"/pos/login", "", `{"terminal":{"id":"T1"},"pin":"1234"}`, "sid=tid1; Path=/"),
+			mkHTTP("tid-2", "POST", "https://"+host+"/pos/login", "", `{"terminal":{"id":"T1"},"pin":"5678"}`, "sid=tid2; Path=/"),
 		}
 		mmCL := proxy.NewMockManager(nil, nil, zap.NewNop())
 		defer mmCL.Close()
@@ -919,9 +927,19 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 		if !idxCL.SameCookieLogin(host, "sid=dv1", "sid=dv2") {
 			t.Error("JSON deviceId same-user login MUST link")
 		}
+		if !idxCL.SameCookieLogin(host, "wp=wp1", "wp=wp2") {
+			t.Error("WordPress log same-user login MUST link")
+		}
+		if idxCL.SameCookieLogin(host, "wp=wp1", "wp=wpbob") {
+			t.Error("WordPress distinct users MUST NOT link")
+		}
+		if !idxCL.SameCookieLogin(host, "kr=kr1", "kr=kr2") {
+			t.Error("Ory Kratos identifier same-user login MUST link")
+		}
 		for _, pair := range [][3]string{
 			{"id_ann_bob", "sid=idann", "sid=idbob"},
 			{"pos_terminal_pin", "sid=pos1", "sid=pos2"},
+			{"pos_nested_terminal_id_pin", "sid=tid1", "sid=tid2"},
 			{"mfa_otp_trust", "sid=mfa1", "sid=mfa2"},
 			{"saml_relaystate", "sid=saml1", "sid=saml2"},
 			{"basic_remember", "sid=bann", "sid=bbob"},

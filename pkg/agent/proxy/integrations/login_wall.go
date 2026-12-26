@@ -548,14 +548,29 @@ func isVolatileOrSecretLoginKey(lowKey string, isJSONRPC bool) bool {
 	return false
 }
 
-func isRecognizedLoginUserField(lowKey string, isJSONRPC bool) bool {
-	leaf := unwrapLoginFieldLeaf(lowKey)
+func isRecognizedLoginUserField(fullPath string, isJSONRPC bool) bool {
+	leaf := unwrapLoginFieldLeaf(fullPath)
 	if leaf == "id" {
-		return !isJSONRPC
+		if isJSONRPC {
+			return false
+		}
+		// Only top-level "id" or user-object "<user|account|member|auth|login>.id"
+		// counts as a user field; nested "terminal.id" stays non-user.
+		if !strings.Contains(fullPath, ".") {
+			return true
+		}
+		parent := fullPath[:strings.LastIndexByte(fullPath, '.')]
+		switch unwrapLoginFieldLeaf(parent) {
+		case "user", "account", "member", "auth", "login", "principal", "credentials", "params":
+			return true
+		}
+		return false
 	}
 	switch leaf {
-	case "username", "user", "usr", "userid", "user_id",
-		"email", "mail", "login", "login_id", "loginid",
+	case "username", "user", "usr", "userid", "user_id", "user_name",
+		"email", "mail", "email_address", "emailaddress",
+		"login", "login_id", "loginid", "loginname", "log",
+		"identifier", "os_username",
 		"account", "account_id", "accountid", "principal",
 		"subject", "sub", "uid", "handle", "member",
 		"member_id", "memberid", "name", "j_username", "_username",
@@ -598,14 +613,14 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out m
 				continue
 			}
 			if models.LooksMaskedLoginValue(s) {
-				if isRecognizedLoginUserField(low, isJSONRPC) || isTenantLoginBodyField(low) {
+				if isRecognizedLoginUserField(path, isJSONRPC) || isTenantLoginBodyField(low) {
 					*maskedIdentity = true
 					return
 				}
 				continue
 			}
 			out[path] = s
-			if isRecognizedLoginUserField(low, isJSONRPC) {
+			if isRecognizedLoginUserField(path, isJSONRPC) {
 				*hasUser = true
 			}
 		case json.Number:
@@ -614,12 +629,12 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out m
 				continue
 			}
 			out[path] = s
-			if isRecognizedLoginUserField(low, isJSONRPC) {
+			if isRecognizedLoginUserField(path, isJSONRPC) {
 				*hasUser = true
 			}
 		case float64:
 			out[path] = fmt.Sprintf("%g", tv)
-			if isRecognizedLoginUserField(low, isJSONRPC) {
+			if isRecognizedLoginUserField(path, isJSONRPC) {
 				*hasUser = true
 			}
 		case bool:
@@ -658,7 +673,10 @@ func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 			dec := json.NewDecoder(strings.NewReader(trimmed))
 			dec.UseNumber()
 			if err := dec.Decode(&obj); err == nil && obj != nil {
-				_, isJSONRPC := obj["jsonrpc"]
+				_, hasJRPC := obj["jsonrpc"]
+				_, hasMethod := obj["method"]
+				_, hasParams := obj["params"]
+				isJSONRPC := hasJRPC || (hasMethod && hasParams)
 				collectJSONLoginIdentityScalars("", obj, isJSONRPC, fields, &hasUser, &maskedIdentity, 0)
 			}
 		} else if vals, err := url.ParseQuery(trimmed); err == nil {
