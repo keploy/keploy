@@ -835,7 +835,9 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						if appPrev, hit := h.lookupAppMadeLiveReadRepeat(reqCtx, input, liveDest, db, repeatNoise); hit && appPrev.answered != nil {
 							remPool, _ := db.GetPerTestMocksInWindow()
 							if h.selectNextUnusedAppMadeRepeatMock(reqCtx, appPrev.rec, FilterHTTPMocks(remPool), nil, db, repeatNoise) == nil {
-								stub, ok, diag, lmiss, repeat = appPrev.answered, true, nil, nil, true
+								if hydrated, herr := withResponse(appPrev.answered); herr == nil && hydrated != nil {
+									stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
+								}
 							}
 						}
 					}

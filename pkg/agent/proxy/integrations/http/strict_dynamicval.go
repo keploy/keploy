@@ -1382,9 +1382,18 @@ func (b *dynamicValTestBindings) recordLiveServedRead(testStamp uint64, input *r
 	if len(pairs) > 0 {
 		pairsCopy = append([]dynamicEchoPair(nil), pairs...)
 	}
+	var storedAnswered *models.Mock
+	if exact && len(pairs) == 0 && rec != nil && rec.HasSpilledResponse() {
+		// Exact match with no dynamic echoes: keep the spilled recording
+		// reference instead of pinning a hydrated HTTPResp copy in RAM;
+		// repeat hits hydrate on demand via withResponse.
+		storedAnswered = rec
+	} else {
+		storedAnswered = answered.ShallowCopy()
+	}
 	b.liveReads[bk] = append(b.liveReads[bk], liveServedReadEntry{
 		rec:      rec,
-		answered: answered.ShallowCopy(),
+		answered: storedAnswered,
 		liveMock: liveMock,
 		liveDest: live,
 		livePath: input.url.Path,

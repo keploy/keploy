@@ -3787,30 +3787,31 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// Capture the initial srcConn before it gets reassigned (TLS upgrade, wrapping).
 	initialSrcConn := srcConn
 
-	// connCloser is started later (after dstConn is established) to close
-	// both connections on context cancellation, unblocking any goroutine
-	// stuck in a blocking read (ReadBytes → reader.Read).
-	var connCloserStarted bool
+	// connCloser is registered once dstConn is established to close both
+	// connections on context cancellation, unblocking any goroutine stuck in
+	// a blocking read (ReadBytes -> reader.Read), without parking an extra
+	// goroutine per live connection.
+	var stopConnCloser func() bool
 	startConnCloser := func() {
-		if connCloserStarted {
+		if stopConnCloser != nil {
 			return
 		}
-		connCloserStarted = true
 		// Capture dstConn NOW (after dial) so there's no data race, and
-		// parserCtx's Done too, so a later reassignment of parserCtx cannot
-		// race the goroutine.
+		// attach to parserCtx via AfterFunc so normal closes never spawn a
+		// closer goroutine.
 		closeDst := dstConn
-		done := parserCtx.Done()
-		go func() {
-			<-done
+		stopConnCloser = context.AfterFunc(parserCtx, func() {
 			initialSrcConn.Close()
 			if closeDst != nil {
 				closeDst.Close()
 			}
-		}()
+		})
 	}
 
 	defer func() {
+		if stopConnCloser != nil {
+			stopConnCloser()
+		}
 		parserCtxCancel()
 
 		if srcConn != nil {
