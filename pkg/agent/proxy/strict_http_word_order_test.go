@@ -448,13 +448,13 @@ func TestStrictHTTP_WordSkeletonRankingAndReclaimSafetyNet(t *testing.T) {
 		h := httpint.New(zap.NewNop())
 		m1 := makeExactHTTPMock("m-alice", http.MethodPost, "127.0.0.1:8097", "/items", "application/json",
 			`{"user":"alice","item":"book"}`, `{"ok":1}`, t0)
-		m1.Spec.ReqBodyNoise = map[string][]string{"user": {"alice"}}
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.user": nil}
 		m2 := makeExactHTTPMock("m-bob", http.MethodPost, "127.0.0.1:8097", "/items", "application/json",
 			`{"user":"bob","item":"book"}`, `{"ok":2}`, t0.Add(time.Second))
-		m2.Spec.ReqBodyNoise = map[string][]string{"user": {"bob"}}
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.user": nil}
 		m3 := makeExactHTTPMock("m-hex", http.MethodPost, "127.0.0.1:8097", "/items", "application/json",
 			`{"user":"a1b2c3d4","item":"1234"}`, `{"ok":3}`, t0.Add(2*time.Second))
-		m3.Spec.ReqBodyNoise = map[string][]string{"user": {"a1b2c3d4"}, "item": {"1234"}}
+		m3.Spec.ReqBodyNoise = map[string][]string{"body.user": nil, "body.item": nil}
 
 		mm := newStagedMM(t, []*models.Mock{m1, m2, m3}, nil)
 		mm.SeedRecordedWindows([]models.TestWindow{
