@@ -1034,26 +1034,34 @@ func mysqlNoticeIfRenamedServed(logger *zap.Logger, mockDb integrations.MockMemD
 	}
 }
 
+// mysqlOtherAuthDiff returns ("database" or "user", recorded, live) when m
+// belongs to another known database or user while the live database/user also
+// appears in the recorded set. Never returns a password.
+func mysqlOtherAuthDiff(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext) (field, recVal, liveVal string) {
+	if m == nil || decodeCtx == nil {
+		return "", "", ""
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	if liveDB == "" && liveUser == "" {
+		return "", "", ""
+	}
+	recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, m, liveUser != "")
+	if liveDB != "" && recDB != "" && recDB != liveDB && mysqlSetHasRecordedDB(mockDb, liveDB) {
+		return "database", recDB, liveDB
+	}
+	if liveUser != "" && recUser != "" && recUser != liveUser && mysqlSetHasRecordedUser(mockDb, liveUser) {
+		return "user", recUser, liveUser
+	}
+	return "", "", ""
+}
+
 // mysqlOwnAuthIsOtherKnown reports whether m carries a KNOWN different login
 // user or database than the live connection AND the live name also appears in
 // the recorded set (never true for Unknown/absent/masked or for a renamed
 // database/user that occurs nowhere in the recording).
 func mysqlOwnAuthIsOtherKnown(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext) bool {
-	if m == nil || decodeCtx == nil {
-		return false
-	}
-	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
-	if liveDB == "" && liveUser == "" {
-		return false
-	}
-	recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, m, liveUser != "")
-	if liveUser != "" && recUser != "" && recUser != liveUser && mysqlSetHasRecordedUser(mockDb, liveUser) {
-		return true
-	}
-	if liveDB != "" && recDB != "" && recDB != liveDB && mysqlSetHasRecordedDB(mockDb, liveDB) {
-		return true
-	}
-	return false
+	field, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx)
+	return field != ""
 }
 
 // mysqlAuthFieldRank computes the 0..2 affinity rank of one auth field

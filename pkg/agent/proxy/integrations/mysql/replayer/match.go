@@ -1100,6 +1100,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		mysqlCommandIsWrite(req, decodeCtx)
 	outsideWriteClaimed := false
 	var outsideWriteExecNoiseCands []*models.Mock
+	var skippedOtherAuthField, skippedOtherAuthRec, skippedOtherAuthLive string
 	if opts.probed == nil && decodeCtx != nil {
 		if ldb, luser := mysqlLiveDBAndUser(decodeCtx); ldb != "" || luser != "" {
 			noteMySQLLiveAuth(mockDb, ldb, luser)
@@ -2636,6 +2637,20 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// or another test.
 			if exactServing && !testsOwn(mock) && mysqlResponseHasIncompleteExchange(mock) {
 				continue
+			}
+			// Row 58 / Row 70: never let a recording from another known database
+			// or user answer when the live database/user also appears in the
+			// recorded set. When the live name occurs nowhere in the recording
+			// (a rename), mysqlOtherAuthDiff returns empty so renames continue
+			// to serve with one notice.
+			if mysqlExactMatching(mockDb) &&
+				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) {
+				if f, rv, lv := mysqlOtherAuthDiff(mockDb, mock, decodeCtx); f != "" {
+					if skippedOtherAuthField == "" {
+						skippedOtherAuthField, skippedOtherAuthRec, skippedOtherAuthLive = f, rv, lv
+					}
+					continue
+				}
 			}
 			// Never re-serve a used outside DML write carrying a non-zero
 			// LastInsertID / non-OK answer during a test (preventing duplicate

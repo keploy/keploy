@@ -2711,10 +2711,7 @@ func pickExcusedMySQLMockWithOpts(
 					continue
 				}
 			} else if isWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
-				if _, isPureOK := mysqlPureOKReceipt(m); !isPureOK {
-					continue
-				}
-				if mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
+				if isMySQLOutsideMockUsed(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
 					continue
 				}
 			} else if isWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
@@ -2968,18 +2965,16 @@ func pickExcusedMySQLMockWithOpts(
 	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
 		allowOutsideTier := true
 		if isWrite && mysqlIsInOpenTest(mockDb) {
-			outsidePureOK := 0
+			outsideUnused := 0
 			for _, m := range cands {
-				if m != nil && !testsOwn(m) {
-					if _, ok := mysqlPureOKReceipt(m); ok {
-						outsidePureOK++
-						if outsidePureOK >= 2 {
-							break
-						}
+				if m != nil && !testsOwn(m) && !isMySQLOutsideMockUsed(mockDb, m.Name) && !isMySQLMockServedInReplay(mockDb, m.Name) {
+					outsideUnused++
+					if outsideUnused >= 2 {
+						break
 					}
 				}
 			}
-			allowOutsideTier = outsidePureOK >= 2
+			allowOutsideTier = outsideUnused >= 2
 		}
 		if allowOutsideTier {
 			pick, _ = evalTier(false)
