@@ -399,6 +399,132 @@ func TestOverlapSoftForced_SameTestEarlierEqualCallNotSwapped(t *testing.T) {
 			t.Fatalf("%s offered %v, want [poll-outer-1 poll-outer-2] in recorded order", outer.Name, cands)
 		}
 	})
+
+	t.Run("http_post_stock_same_route_nested_outer_keeps_own_calls", func(t *testing.T) {
+		mkMark := func(name, val string, reqT, resT time.Time) *models.Mock {
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Name:    name,
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					ReqTimestampMock: reqT,
+					ResTimestampMock: resT,
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method("POST"),
+						URL:    "http://svc.local/marks",
+						Body:   `{"at":0}`,
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Body:       fmt.Sprintf(`{"value":"%s"}`, val),
+					},
+				},
+			}
+		}
+
+		type pair struct {
+			outer, inner *models.TestCase
+			m1, m2, m3   string
+		}
+		build := func(tsID string) (*exactPlan, []pair) {
+			var cases []*models.TestCase
+			var mocks []*models.Mock
+			var pairs []pair
+			for k := 0; k < 3; k++ {
+				off := time.Duration(k*300) * time.Millisecond
+				at := func(ms int) time.Time { return base.Add(off + time.Duration(ms)*time.Millisecond) }
+				v1, v2, v3 := 401+3*k, 402+3*k, 403+3*k
+				tOut := tmplCase(2*k+1, "127.0.0.1:8096", http.MethodPost, "/stock/1", nil, `{"qty":1}`,
+					recorded(200, nil, fmt.Sprintf(`{"answer":"%d %d","request":"q%06dq"}`, v1, v3, 2*k+1), nil))
+				tIn := tmplCase(2*k+2, "127.0.0.1:8096", http.MethodPost, "/stock/1", nil, `{"qty":1}`,
+					recorded(200, nil, fmt.Sprintf(`{"answer":"%d","request":"q%06dq"}`, v2, 2*k+2), nil))
+				tOut.Name = fmt.Sprintf("post-stock-http-%d", 2*k+1)
+				tIn.Name = fmt.Sprintf("post-stock-http-%d", 2*k+2)
+				tOut.HTTPReq.Timestamp, tOut.HTTPResp.Timestamp = at(0), at(100)
+				tIn.HTTPReq.Timestamp, tIn.HTTPResp.Timestamp = at(30), at(60)
+
+				n1 := fmt.Sprintf("mark-%d", 3*k+1)
+				n2 := fmt.Sprintf("mark-%d", 3*k+2)
+				n3 := fmt.Sprintf("mark-%d", 3*k+3)
+				mocks = append(mocks,
+					mkMark(n1, fmt.Sprintf("%d", v1), at(20), at(22)),
+					mkMark(n2, fmt.Sprintf("%d", v2), at(45), at(47)),
+					mkMark(n3, fmt.Sprintf("%d", v3), at(80), at(82)),
+				)
+				cases = append(cases, tOut, tIn)
+				pairs = append(pairs, pair{outer: tOut, inner: tIn, m1: n1, m2: n2, m3: n3})
+			}
+
+			r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+			wm, worker, _ := r.windowOwnershipOf(tsID, cases, "no-mappings", nil, mocks, nil)
+			p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+			r.exact = p
+			r.planOverlapCandidatesWithCounts(tsID, cases, nil, true, nil, mocks)
+			if p.overlap == nil || !p.overlap.hasForced {
+				t.Fatalf("%s: expected Step 2a soft-forcing on outer exclusive marks", tsID)
+			}
+			p.overlap.ensureWinIndex()
+			p.overlap.ensureMockIndex()
+			for _, pr := range pairs {
+				wOut := p.overlap.winIdxByTest[pr.outer.Name]
+				wIn := p.overlap.winIdxByTest[pr.inner.Name]
+				i1 := int(p.overlap.mockIdxByName[pr.m1])
+				i2 := int(p.overlap.mockIdxByName[pr.m2])
+				i3 := int(p.overlap.mockIdxByName[pr.m3])
+				if f := p.overlap.forcedOwnerOf(i1); f != wOut || !p.overlap.isForcedSoft(i1) {
+					t.Fatalf("%s: expected %s soft-forced to %s (%d), got forced=%d soft=%v", tsID, pr.m1, pr.outer.Name, wOut, f, p.overlap.isForcedSoft(i1))
+				}
+				if f := p.overlap.forcedOwnerOf(i3); f != wOut || !p.overlap.isForcedSoft(i3) {
+					t.Fatalf("%s: expected %s soft-forced to %s (%d), got forced=%d soft=%v", tsID, pr.m3, pr.outer.Name, wOut, f, p.overlap.isForcedSoft(i3))
+				}
+				if f := p.overlap.forcedOwnerOf(i2); f != -1 {
+					t.Fatalf("%s: expected %s open (-1), got forced=%d", tsID, pr.m2, f)
+				}
+				if ro := p.overlap.releasedOwner[i2]; ro != wIn {
+					t.Fatalf("%s: expected releasedOwner[%s]=%d (%s), got %d", tsID, pr.m2, wIn, pr.inner.Name, ro)
+				}
+			}
+			return p, pairs
+		}
+
+		t.Run("forward_T1_then_T2", func(t *testing.T) {
+			p, pairs := build("ts-http-stock-fwd")
+			for _, pr := range pairs {
+				p.noteOverlapBegin(pr.outer.Name)
+				gotOut := append(append([]string(nil), p.ownedServing(pr.outer.Name)...), p.concurrentServing(pr.outer.Name)...)
+				if len(gotOut) < 2 || gotOut[0] != pr.m1 || gotOut[1] != pr.m3 {
+					t.Fatalf("%s offered %v, want [%s %s] ahead of inner's %s", pr.outer.Name, gotOut, pr.m1, pr.m3, pr.m2)
+				}
+				p.noteOverlapDone(pr.outer.Name, []models.MockState{{Name: pr.m1}, {Name: pr.m3}})
+
+				p.noteOverlapBegin(pr.inner.Name)
+				gotIn := append(append([]string(nil), p.ownedServing(pr.inner.Name)...), p.concurrentServing(pr.inner.Name)...)
+				if len(gotIn) < 1 || gotIn[0] != pr.m2 {
+					t.Fatalf("%s offered %v, want %s first", pr.inner.Name, gotIn, pr.m2)
+				}
+				p.noteOverlapDone(pr.inner.Name, []models.MockState{{Name: pr.m2}})
+			}
+		})
+
+		t.Run("reverse_T2_then_T1", func(t *testing.T) {
+			p, pairs := build("ts-http-stock-rev")
+			for _, pr := range pairs {
+				p.noteOverlapBegin(pr.inner.Name)
+				gotIn := append(append([]string(nil), p.ownedServing(pr.inner.Name)...), p.concurrentServing(pr.inner.Name)...)
+				if len(gotIn) < 1 || gotIn[0] != pr.m2 {
+					t.Fatalf("%s offered %v, want %s first", pr.inner.Name, gotIn, pr.m2)
+				}
+				p.noteOverlapDone(pr.inner.Name, []models.MockState{{Name: pr.m2}})
+
+				p.noteOverlapBegin(pr.outer.Name)
+				gotOut := append(append([]string(nil), p.ownedServing(pr.outer.Name)...), p.concurrentServing(pr.outer.Name)...)
+				if len(gotOut) < 2 || gotOut[0] != pr.m1 || gotOut[1] != pr.m3 {
+					t.Fatalf("%s offered %v, want [%s %s] in order", pr.outer.Name, gotOut, pr.m1, pr.m3)
+				}
+				p.noteOverlapDone(pr.outer.Name, []models.MockState{{Name: pr.m1}, {Name: pr.m3}})
+			}
+		})
+	})
 }
 
 func TestOverlapCursorPages_PreserveRecordedOrder(t *testing.T) {
@@ -488,10 +614,17 @@ func TestOverlapCursorPages_PreserveRecordedOrder(t *testing.T) {
 		expB.HTTPReq.Timestamp, expB.HTTPResp.Timestamp = ms(50), ms(250)
 
 		const exportSQL = "SELECT id, name FROM big_table"
+		addRow := func(mk *models.Mock, extra string) *models.Mock {
+			mk.Spec.PostgresV3.Query.Response.Rows = append(
+				mk.Spec.PostgresV3.Query.Response.Rows,
+				models.PostgresV3Cells{{Value: extra}},
+			)
+			return mk
+		}
 		mocks := []*models.Mock{
-			makePGQueryWithBind("a-p1", "read", exportSQL, nil, "id", "1", "PORTAL_SUSPENDED", ms(40), ms(42)),
-			makePGQueryWithBind("b-p1", "read", exportSQL, nil, "id", "10", "PORTAL_SUSPENDED", ms(80), ms(82)),
-			makePGQueryWithBind("a-p2", "read", exportSQL, nil, "id", "2", "PORTAL_SUSPENDED", ms(100), ms(102)),
+			addRow(makePGQueryWithBind("a-p1", "read", exportSQL, nil, "id", "1", "PORTAL_SUSPENDED", ms(40), ms(42)), "2"),
+			addRow(makePGQueryWithBind("b-p1", "read", exportSQL, nil, "id", "10", "PORTAL_SUSPENDED", ms(80), ms(82)), "11"),
+			addRow(makePGQueryWithBind("a-p2", "read", exportSQL, nil, "id", "2", "PORTAL_SUSPENDED", ms(100), ms(102)), "3"),
 			makePGQueryWithBind("b-p2", "read", exportSQL, nil, "id", "20", "SELECT 15", ms(240), ms(242)),
 			makePGQueryWithBind("a-p3", "read", exportSQL, nil, "id", "3", "SELECT 42", ms(280), ms(282)),
 		}

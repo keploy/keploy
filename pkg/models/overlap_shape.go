@@ -643,11 +643,31 @@ func computeOverlapKeysFull(mk *Mock) (uint64, uint64, uint64, bool, OutsideCall
 		return 0, 0, 0, false, OutsideCallUnknown, false
 	}
 	cls := ClassifyOutsideCall(mk)
-	isRead := cls == OutsideCallRead || (cls == OutsideCallUnknown && isOverlapReadShape(mk))
 	if cls == OutsideCallUnknown && isOverlapWriteShape(mk) {
 		cls = OutsideCallWrite
 	}
+	if cls != OutsideCallWrite && !IsMessageDelivery(mk) && isOverlapPostgresPortalPage(mk) {
+		cls = OutsideCallCursor
+	}
+	isRead := cls == OutsideCallRead || (cls == OutsideCallUnknown && isOverlapReadShape(mk))
 	return k.shape.h, k.exact.h, k.coarse.h, isRead, cls, true
+}
+
+// isOverlapPostgresPortalPage reports whether mk is a multi-row PostgreSQL
+// PORTAL_SUSPENDED page (2+ rows) for overlap candidate ordering only.
+// Single-row PORTAL_SUSPENDED responses (e.g. asyncpg fetchrow/fetchval) and
+// writes (e.g. INSERT ... RETURNING) are never treated as cursor pages, and
+// outside-of-test store ordering is left unchanged.
+func isOverlapPostgresPortalPage(mk *Mock) bool {
+	if mk == nil || mk.Kind != PostgresV3 || mk.Spec.PostgresV3 == nil ||
+		mk.Spec.PostgresV3.Type != PostgresV3TypeQuery || mk.Spec.PostgresV3.Query == nil {
+		return false
+	}
+	resp := mk.Spec.PostgresV3.Query.Response
+	if resp == nil || len(resp.Rows) < 2 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(resp.CommandComplete), "PORTAL_SUSPENDED")
 }
 
 // isOverlapWriteShape recognizes mutating calls among OutsideCallUnknown mocks

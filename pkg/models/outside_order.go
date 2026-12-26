@@ -381,10 +381,8 @@ func MayBeOutsideCursor(mk *Mock) bool {
 			return false
 		}
 		q := mk.Spec.PostgresV3.Query
-		if q.Response != nil && strings.EqualFold(strings.TrimSpace(q.Response.CommandComplete), "PORTAL_SUSPENDED") {
-			return true
-		}
-		return containsASCIIFold(q.SQLNormalized, "fetch") || containsASCIIFold(q.SQLNormalized, "move")
+		return (containsASCIIFold(q.SQLNormalized, "fetch") || containsASCIIFold(q.SQLNormalized, "move")) &&
+			classifySQLOutside(q.SQLNormalized) == OutsideCallCursor
 	case MySQL:
 		if len(mk.Spec.MySQLRequests) != 1 {
 			return false
@@ -401,7 +399,8 @@ func MayBeOutsideCursor(mk *Mock) bool {
 		default:
 			return false
 		}
-		return containsASCIIFold(query, "fetch") || containsASCIIFold(query, "move")
+		return (containsASCIIFold(query, "fetch") || containsASCIIFold(query, "move")) &&
+			classifySQLOutside(query) == OutsideCallCursor
 	default:
 		return false
 	}
@@ -412,11 +411,15 @@ func mayBeHTTPPostCursor(method, rawURL, body string) bool {
 		return false
 	}
 	if containsASCIIFold(body, "fetch") || containsASCIIFold(rawURL, "fetch") ||
-		containsASCIIFold(body, "move") || containsASCIIFold(rawURL, "move") {
+		(len(body) > 0 && body[0] != '{' && body[0] != '[' && body[0] != '<' &&
+			containsASCIIFold(body, "move") && classifySQLOutside(body) == OutsideCallCursor) {
 		return true
 	}
-	if q := strings.IndexByte(rawURL, '?'); q >= 0 && strings.IndexByte(rawURL[q+1:], '%') >= 0 {
-		return true
+	if q := strings.IndexByte(rawURL, '?'); q >= 0 {
+		qs := rawURL[q+1:]
+		if strings.IndexByte(qs, '%') >= 0 || containsASCIIFold(qs, "move") {
+			return true
+		}
 	}
 	return false
 }
@@ -493,9 +496,6 @@ func classifyPostgresV3Outside(mk *Mock) OutsideCallClass {
 		return OutsideCallUnknown
 	}
 	q := mk.Spec.PostgresV3.Query
-	if q.Response != nil && strings.EqualFold(strings.TrimSpace(q.Response.CommandComplete), "PORTAL_SUSPENDED") {
-		return OutsideCallCursor
-	}
 	if classifySQLOutside(q.SQLNormalized) == OutsideCallCursor {
 		return OutsideCallCursor
 	}

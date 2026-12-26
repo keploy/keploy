@@ -1352,10 +1352,6 @@ func TestOverlapPlan_ReadWriteReadUnrelatedOverlap_PreservesRecordedOrder(t *tes
 
 	for _, tcSpec := range variants {
 		t.Run(tcSpec.name, func(t *testing.T) {
-			if tcSpec.name == "variant_b_U_10_40_T_first" || tcSpec.name == "variant_b_U_10_40_U_first" {
-				// Sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies.
-				t.Skip("sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies")
-			}
 			tcT := tmplCase(1, "127.0.0.1:8080", http.MethodGet, "/stock/1", nil, "", recorded(200, nil, "ok", nil))
 			tcU := tmplCase(2, "127.0.0.1:8080", http.MethodGet, "/report", nil, "", recorded(200, nil, "ok", nil))
 			tcT.HTTPReq.Timestamp, tcT.HTTPResp.Timestamp = base.Add(tcSpec.tStart), base.Add(tcSpec.tEnd)
@@ -1437,8 +1433,6 @@ func TestOverlapPlan_ReadWriteReadUnrelatedOverlap_PreservesRecordedOrder(t *tes
 			name = "run_a_two_unrelated_reports_U_first"
 		}
 		t.Run(name, func(t *testing.T) {
-			// Sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies.
-			t.Skip("sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies")
 			tcT := tmplCase(1, "127.0.0.1:8080", http.MethodGet, "/stock/1", nil, "", recorded(200, nil, "ok", nil))
 			tcU1 := tmplCase(2, "127.0.0.1:8080", http.MethodGet, "/report", nil, "", recorded(200, nil, "ok", nil))
 			tcU2 := tmplCase(3, "127.0.0.1:8080", http.MethodGet, "/report", nil, "", recorded(200, nil, "ok", nil))
@@ -1486,8 +1480,6 @@ func TestOverlapPlan_ReadWriteReadUnrelatedOverlap_PreservesRecordedOrder(t *tes
 			name = "run_b_same_endpoint_two_items_T2_first"
 		}
 		t.Run(name, func(t *testing.T) {
-			// Sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies.
-			t.Skip("sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies")
 			tcT1 := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/stock/1/reserve", nil, "", recorded(200, nil, "ok", nil))
 			tcT2 := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/stock/2/reserve", nil, "", recorded(200, nil, "ok", nil))
 			tcT1.HTTPReq.Timestamp, tcT1.HTTPResp.Timestamp = base, base.Add(100*time.Millisecond)
