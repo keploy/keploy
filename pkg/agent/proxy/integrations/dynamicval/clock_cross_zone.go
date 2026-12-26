@@ -323,6 +323,9 @@ func matchCrossZoneClockToken(rec, live string, recordedAt, now time.Time, allow
 	}
 
 	// 4. Hour-precision full date-hour (YYYYMMDDHH, YYYY-MM-DD:HH, YYYY/MM/DD/HH, etc.).
+	if isInvalidExtraDateFormHour(rec) || isInvalidExtraDateFormHour(live) {
+		return false, true
+	}
 	if rt, rSig, ok1 := parseCrossZoneDateHour(rec); ok1 {
 		if lt, lSig, ok2 := parseCrossZoneDateHour(live); ok2 && rSig == lSig {
 			return matchCrossZoneHourInstant(rt, lt, recordedAt, now), true
@@ -734,7 +737,7 @@ func parseCrossZoneDateHour(s string) (time.Time, uint32, bool) {
 		}
 		return time.Date(y, time.Month(mo), d, h, 0, 0, 0, time.UTC), (uint32(dateSep) << 8) | uint32(sep), true
 	}
-	return time.Time{}, 0, false
+	return parseExtraDateFormHour(s)
 }
 
 func matchCrossZoneCalendarDatePair(rec, live string, recordedAt, now time.Time) (matched, parsed bool) {
@@ -777,6 +780,12 @@ func matchCrossZoneCalendarDatePair(rec, live string, recordedAt, now time.Time)
 					return true, true
 				}
 			}
+		}
+	}
+
+	if !parsed {
+		if rDate, lDate, ok := parseExtraDateFormDayPair(rec, live); ok {
+			return matchCrossZoneCalendarDay(rDate, lDate, recordedAt, now), true
 		}
 	}
 

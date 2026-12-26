@@ -104,6 +104,9 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 		}
 		return isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, origNowLoc)
 	}
+	if matched, handled := matchExtraDateFormTimestamp(recVal, liveVal, opts.RecordedAt, now, origNowLoc); handled {
+		return matched
+	}
 
 	// Compact YYYYMMDDHH hour numbers (e.g. 2026122310 vs 2026122511) matching
 	// the recording and live clock hour in one consistent timezone/offset.
@@ -152,6 +155,9 @@ func looksLikeTimestampPair(recVal, liveVal string) bool {
 	rdk := plainDateKind(recVal)
 	ldk := plainDateKind(liveVal)
 	if rdk != plainDateNone && rdk == ldk {
+		return true
+	}
+	if isSameExtraDateFormPair(recVal, liveVal) {
 		return true
 	}
 	_, rf := parseTimestamp(recVal, time.UTC)
@@ -457,7 +463,7 @@ func isAdditionalNumericDate(s string) bool {
 }
 
 func isKnownSetSkippedDate(s string) bool {
-	return isNonCompactPlainDate(s) || isAdditionalNumericDate(s)
+	return isNonCompactPlainDate(s) || isAdditionalNumericDate(s) || isExtraDateForm(s)
 }
 
 func matchConsistentClock(recAt, now time.Time, extraLoc *time.Location, pred func(recT, liveT time.Time) bool) bool {
@@ -608,6 +614,7 @@ type todayDatePairCache struct {
 	now       time.Time
 	extraLoc  *time.Location
 	fieldName string
+	dayPairs  []calendarYMDPair
 	pairs     map[todayDatePairKey]struct{}
 	recToLive map[string][]string
 }
@@ -627,6 +634,7 @@ func (c *todayDatePairCache) init() {
 	if len(dayPairs) == 0 {
 		return
 	}
+	c.dayPairs = dayPairs
 	allowCompact := !isNonCalendarFieldName(c.fieldName)
 	c.pairs = make(map[todayDatePairKey]struct{}, len(dayPairs)*16)
 	c.recToLive = make(map[string][]string, len(dayPairs)*16)
@@ -654,12 +662,21 @@ func (c *todayDatePairCache) init() {
 }
 
 func (c *todayDatePairCache) matchPair(recVal, liveVal string) bool {
-	if c.recAt.IsZero() || c.now.IsZero() || len(recVal) < 8 || len(liveVal) < 8 || len(recVal) > 11 || len(liveVal) > 11 ||
-		!isASCIIDigitByte(recVal[0]) || !isASCIIDigitByte(liveVal[0]) {
+	if c.recAt.IsZero() || c.now.IsZero() || len(recVal) < 8 || len(liveVal) < 8 || len(recVal) > maxExtraDateFormLen || len(liveVal) > maxExtraDateFormLen {
 		return false
 	}
 	if !c.ready {
 		c.init()
+	}
+	if len(c.dayPairs) == 0 {
+		return false
+	}
+	if matchExtraDateFormTodayPair(recVal, liveVal, c.dayPairs) ||
+		matchExtraDateFormCurrentHourPair(recVal, liveVal, c.recAt, c.now, c.extraLoc) {
+		return true
+	}
+	if len(recVal) > 11 || len(liveVal) > 11 || !isASCIIDigitByte(recVal[0]) || !isASCIIDigitByte(liveVal[0]) {
+		return false
 	}
 	if len(c.pairs) == 0 {
 		return false
@@ -669,11 +686,20 @@ func (c *todayDatePairCache) matchPair(recVal, liveVal string) bool {
 }
 
 func (c *todayDatePairCache) matchEmbedded(sub, otherVal string) bool {
-	if c.recAt.IsZero() || c.now.IsZero() || len(sub) < 8 || len(sub) > 11 || !isASCIIDigitByte(sub[0]) {
+	if c.recAt.IsZero() || c.now.IsZero() || len(sub) < 8 || len(sub) > maxExtraDateFormLen {
 		return false
 	}
 	if !c.ready {
 		c.init()
+	}
+	if len(c.dayPairs) == 0 {
+		return false
+	}
+	if isExtraDateForm(sub) {
+		return matchExtraDateFormEmbeddedToday(sub, otherVal, c.dayPairs, c.recAt, c.now, c.extraLoc)
+	}
+	if len(sub) > 11 || !isASCIIDigitByte(sub[0]) {
+		return false
 	}
 	lives := c.recToLive[strings.ToLower(sub)]
 	for _, lv := range lives {
@@ -743,7 +769,7 @@ func isBothNearOwnClockTimestampPair(recVal, liveVal string, opts Options) bool 
 // one consistent timezone. Compact YYYYMMDD dates are excluded for non-calendar
 // field names.
 func isBothTodayPlainDatePair(recVal, liveVal string, opts Options) bool {
-	if opts.RecordedAt.IsZero() || len(recVal) < 8 || len(liveVal) < 8 || len(recVal) > 11 || len(liveVal) > 11 {
+	if opts.RecordedAt.IsZero() || len(recVal) < 8 || len(liveVal) < 8 || len(recVal) > maxExtraDateFormLen || len(liveVal) > maxExtraDateFormLen {
 		return false
 	}
 	origNowLoc := time.Local
@@ -755,6 +781,13 @@ func isBothTodayPlainDatePair(recVal, liveVal string, opts Options) bool {
 	}
 	dayPairs := collectConsistentClockDayPairs(opts.RecordedAt, now, origNowLoc)
 	if len(dayPairs) == 0 {
+		return false
+	}
+	if matchExtraDateFormTodayPair(recVal, liveVal, dayPairs) ||
+		matchExtraDateFormCurrentHourPair(recVal, liveVal, opts.RecordedAt, now, origNowLoc) {
+		return true
+	}
+	if len(recVal) > 11 || len(liveVal) > 11 {
 		return false
 	}
 	recDK := plainDateKind(recVal)
@@ -2524,6 +2557,9 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 			}
 		}
 		return false
+	}
+	if matchExtraDateFormClockDistance(recorded, live, opts.RecordedAt, now, origNowLoc) {
+		return true
 	}
 
 	// 3. ISO / SQL date-times cut to the calendar day (same day distance within
