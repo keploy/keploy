@@ -2829,6 +2829,18 @@ func pickExcusedMySQLMockWithOpts(
 						firstLitUnclearRank = candRank
 						firstLitUnclearPath = uPath
 						firstLitUnclearReason = uReason
+						unclearDatesSatisfied := !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
+						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
+							firstLitApp == nil && firstAppMinted == nil && firstUnclear == nil &&
+							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
+							return mysqlExcusedPick{
+								mock:          firstLitUnclear,
+								verdict:       dynamicval.VerdictUnclear,
+								measuredOnly:  measuredOnly,
+								unclearPath:   firstLitUnclearPath,
+								unclearReason: firstLitUnclearReason,
+							}, true
+						}
 					}
 				} else {
 					if kc == 0 && km > bestKnownUnclearMatches {
@@ -2851,9 +2863,10 @@ func pickExcusedMySQLMockWithOpts(
 						firstUnclearRank = candRank
 						unclearPath = uPath
 						unclearReason = uReason
-						if !isOutsideWrite && kc == 0 && datesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
+						unclearDatesSatisfied := !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
+						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
 							firstLitApp == nil && firstAppMinted == nil && firstLitUnclear == nil &&
-							len(evalCands) > 32 && mysqlNoLaterExactInCands(evalCands[candIdx+1:], req, sqlText, m, baseOpts) {
+							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
 							return mysqlExcusedPick{
 								mock:          firstUnclear,
 								verdict:       dynamicval.VerdictUnclear,
@@ -2965,16 +2978,101 @@ func pickExcusedMySQLMockWithOpts(
 	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
 		allowOutsideTier := true
 		if isWrite && mysqlIsInOpenTest(mockDb) {
-			outsideUnused := 0
+			outsideNames := make(map[string]struct{}, 4)
+			outsideTotal := 0
+			addOutsideCand := func(m *models.Mock) {
+				if m == nil || testsOwn(m) {
+					return
+				}
+				if m.Name != "" {
+					if _, dup := outsideNames[m.Name]; dup {
+						return
+					}
+					outsideNames[m.Name] = struct{}{}
+				}
+				outsideTotal++
+			}
 			for _, m := range cands {
-				if m != nil && !testsOwn(m) && !isMySQLOutsideMockUsed(mockDb, m.Name) && !isMySQLMockServedInReplay(mockDb, m.Name) {
-					outsideUnused++
-					if outsideUnused >= 2 {
-						break
+				addOutsideCand(m)
+				if outsideTotal >= 2 {
+					break
+				}
+			}
+			if outsideTotal == 1 && mockDb != nil {
+				// Earlier beats of the same outside background write loop may
+				// already have been consumed and filtered out of cands; count
+				// all recorded outside beats of this statement shape so the
+				// final unused beat is still eligible while a single-recording
+				// startup write stays refused.
+				var wantKey mysqlWriteShapeKey
+				wantOK := false
+				if req.Header != nil && sqlText != "" {
+					if id := sqlStatementIdentity(sqlText); id != "" {
+						switch req.Header.Type {
+						case comQuery:
+							wantKey = mysqlWriteShapeKey{reqType: comQuery, shape: maskSQLLiterals(id)}
+							wantOK = true
+						case comStmtExecute:
+							wantKey = mysqlWriteShapeKey{reqType: comStmtExecute, shape: foldKey(id)}
+							wantOK = true
+						}
+					}
+				}
+				mockShapeKey := func(m *models.Mock) (mysqlWriteShapeKey, bool) {
+					r := m.Spec.MySQLRequests[0]
+					if r.Header == nil {
+						return mysqlWriteShapeKey{}, false
+					}
+					switch r.Header.Type {
+					case comQuery:
+						if qp, ok := r.Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {
+							if id := sqlStatementIdentity(qp.Query); id != "" {
+								return mysqlWriteShapeKey{reqType: comQuery, shape: maskSQLLiterals(id)}, true
+							}
+						}
+					case comStmtExecute:
+						if q := r.StoredQuery(); q != "" {
+							if id := sqlStatementIdentity(q); id != "" {
+								return mysqlWriteShapeKey{reqType: comStmtExecute, shape: foldKey(id)}, true
+							}
+						}
+					}
+					return mysqlWriteShapeKey{}, false
+				}
+				checkExtra := func(list []*models.Mock) {
+					for _, m := range list {
+						if outsideTotal >= 2 {
+							return
+						}
+						if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 || testsOwn(m) {
+							continue
+						}
+						if wantOK {
+							if k, ok := mockShapeKey(m); !ok || k != wantKey {
+								continue
+							}
+						}
+						addOutsideCand(m)
+					}
+				}
+				if list, err := mockDb.GetStartupMocks(); err == nil {
+					checkExtra(list)
+				}
+				if outsideTotal < 2 {
+					checkExtra(servedOutsideWriteMocks(mockDb))
+				}
+			}
+			allowOutsideTier = outsideTotal >= 2
+			if !allowOutsideTier && outsideTotal == 1 && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sqlText)), "UPDATE ") {
+				for _, m := range cands {
+					if m != nil && !testsOwn(m) {
+						if _, isPureOK := mysqlPureOKReceipt(m); isPureOK {
+							allowOutsideTier = true
+							break
+						}
 					}
 				}
 			}
-			allowOutsideTier = outsideUnused >= 2
 		}
 		if allowOutsideTier {
 			pick, _ = evalTier(false)

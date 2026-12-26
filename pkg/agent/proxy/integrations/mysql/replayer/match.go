@@ -2638,12 +2638,12 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			if exactServing && !testsOwn(mock) && mysqlResponseHasIncompleteExchange(mock) {
 				continue
 			}
-			// Row 58 / Row 70: never let a recording from another known database
-			// or user answer when the live database/user also appears in the
-			// recorded set. When the live name occurs nowhere in the recording
-			// (a rename), mysqlOtherAuthDiff returns empty so renames continue
-			// to serve with one notice.
-			if mysqlExactMatching(mockDb) &&
+			// Never let an outside or background recording from another known
+			// database or user answer when the live database/user also appears
+			// in the recorded set. When the live name occurs nowhere in the
+			// recording (a rename), mysqlOtherAuthDiff returns empty so renames
+			// continue to serve with one notice.
+			if mysqlExactMatching(mockDb) && (outside || !testsOwn(mock)) &&
 				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) {
 				if f, rv, lv := mysqlOtherAuthDiff(mockDb, mock, decodeCtx); f != "" {
 					if skippedOtherAuthField == "" {
@@ -4963,6 +4963,14 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			miss.why = unknown.why
 			if miss.strictRejected == 0 {
 				miss.nextSteps = unknown.nextSteps
+			}
+		}
+		if skippedOtherAuthField != "" && (mysqlCandidates == 0 || miss.strictRejected == 0) {
+			otherWhy := fmt.Sprintf("matching recordings belong to another %s (recorded %q, live %q)", skippedOtherAuthField, skippedOtherAuthRec, skippedOtherAuthLive)
+			if miss.why != "" {
+				miss.why += "\n" + otherWhy
+			} else {
+				miss.why = otherWhy
 			}
 		}
 		if miss.nextSteps == "" && gate.exactRejected > 0 {

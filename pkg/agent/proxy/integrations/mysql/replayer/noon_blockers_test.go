@@ -477,7 +477,7 @@ func TestMySQL_InTestBackgroundWriteRequiresTwoPureOKAndFixedTenant(t *testing.T
 		}
 	})
 
-	t.Run("two_outside_writes_with_last_insert_id_refused_in_test", func(t *testing.T) {
+	t.Run("two_outside_writes_with_last_insert_id_consume_once_then_refuse", func(t *testing.T) {
 		mkW := func(id, ts string) mysql.Request {
 			return nbQueryReq(fmt.Sprintf("INSERT INTO bg_events (id, at) VALUES ('%s', '%s')", id, ts))
 		}
@@ -495,12 +495,21 @@ func TestMySQL_InTestBackgroundWriteRequiresTwoPureOKAndFixedTenant(t *testing.T
 		ks.Freeze()
 		mm.SetInboundOrigin(ks, false)
 
-		r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), mkW("99999999-9999-9999-9999-999999999999", "2026-12-25 11:00:00"), mm, nil)
-		if err != nil {
-			t.Fatalf("unexpected err: %v", err)
+		r1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), mkW("99999999-9999-9999-9999-999999999991", "2026-12-25 11:00:00"), mm, nil)
+		if err1 != nil || !ok1 || r1 == nil || r1.Payload != "ok-id-1" {
+			t.Fatalf("call 1 unused outside write: want ok-id-1, got ok=%v resp=%v err=%v miss=%s", ok1, r1, err1, miss1)
 		}
-		if ok && r != nil {
-			t.Fatalf("LastInsertID!=0 outside writes should be refused in test, got %q", r.Payload)
+		r2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), mkW("99999999-9999-9999-9999-999999999992", "2026-12-25 11:00:05"), mm, nil)
+		if err2 != nil || !ok2 || r2 == nil || r2.Payload != "ok-id-2" {
+			t.Fatalf("call 2 unused outside write: want ok-id-2, got ok=%v resp=%v err=%v miss=%s", ok2, r2, err2, miss2)
+		}
+		// Once both unused LastInsertID!=0 writes are consumed, a 3rd call must be refused rather than repeating an ID.
+		r3, ok3, _, err3 := replayer.MatchForTest(ctx, zap.NewNop(), mkW("99999999-9999-9999-9999-999999999993", "2026-12-25 11:00:10"), mm, nil)
+		if err3 != nil {
+			t.Fatalf("unexpected err on call 3: %v", err3)
+		}
+		if ok3 && r3 != nil {
+			t.Fatalf("exhausted LastInsertID!=0 outside writes must not repeat an ID, got %q", r3.Payload)
 		}
 	})
 
@@ -734,6 +743,283 @@ func TestMySQL_ConcurrentNeighbourPriorityAndSameSecondRepeat(t *testing.T) {
 		r2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), mkQ("2026-12-26 10:00:56"), mm, nil)
 		if err2 != nil || !ok2 || r2 == nil || r2.Payload != "row-57" {
 			t.Fatalf("call 2 same-second repeat: want row-57, got ok=%v resp=%v err=%v miss=%s", ok2, r2, err2, miss2)
+		}
+	})
+}
+
+// TestMySQL_TwoDBBackgroundWriteSwapNeverCrossMatches verifies that when two
+// databases are recorded in the same test set and a background write swaps
+// payloads between databases at replay, neither database ever receives the
+// other database's recording.
+func TestMySQL_TwoDBBackgroundWriteSwapNeverCrossMatches(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	for _, prepared := range []bool{false, true} {
+		name := "text"
+		if prepared {
+			name = "prepared"
+		}
+		t.Run(name, func(t *testing.T) {
+			const prepSQL = "INSERT INTO ticks (note) VALUES (?)"
+			mkReq := func(note string) mysql.Request {
+				if prepared {
+					return nbExecReq(prepSQL, note)
+				}
+				return nbQueryReq(fmt.Sprintf("INSERT INTO ticks (note) VALUES ('%s')", note))
+			}
+			metaC := map[string]string{"connID": "c-central", "database": "central", "user": "app", "scope": "worker"}
+			metaT := map[string]string{"connID": "c-tenant", "database": "tenant", "user": "app", "scope": "worker"}
+			if prepared {
+				metaC["statementQuery"] = prepSQL
+				metaT["statementQuery"] = prepSQL
+			}
+			mCentral := nbMock("bg-central", 1, models.LifetimeSession, metaC, recBase, mkReq("alpha"), nbOKResp("ok-central", 101))
+			mTenant := nbMock("bg-tenant", 2, models.LifetimeSession, metaT, recBase.Add(time.Second), mkReq("beta"), nbOKResp("ok-tenant", 201))
+			mTenantExtra := nbMock("bg-tenant-2", 3, models.LifetimeSession, metaT, recBase.Add(2*time.Second), mkReq("beta"), nbOKResp("ok-tenant-2", 202))
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(func() { mm.Close() })
+			mm.SetExactMatching(true)
+			mm.SetMocksWithWindow(nil, []*models.Mock{mCentral, mTenant, mTenantExtra}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+			mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+			mm.ServeExactPool("startup", []string{mCentral.Name, mTenant.Name, mTenantExtra.Name})
+
+			dcCentral := &wire.DecodeContext{Database: "central", Username: "app"}
+			dcTenant := &wire.DecodeContext{Database: "tenant", Username: "app"}
+			if prepared {
+				dcCentral.StmtIDToQuery = map[uint32]string{1: prepSQL}
+				dcTenant.StmtIDToQuery = map[uint32]string{1: prepSQL}
+			}
+
+			// Live central sends tenant's exact recorded word "beta" -> MUST match central's own recording (NEVER ok-tenant)!
+			rC, okC, missC, errC := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("beta"), mm, dcCentral)
+			if errC != nil || !okC || rC == nil || rC.Payload != "ok-central" {
+				t.Fatalf("central swapped write: want ok-central (never ok-tenant), got ok=%v resp=%v err=%v miss=%s", okC, rC, errC, missC)
+			}
+
+			// Live tenant sends central's exact recorded word "alpha" -> MUST match tenant's own recording (NEVER ok-central)!
+			rT, okT, missT, errT := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("alpha"), mm, dcTenant)
+			if errT != nil || !okT || rT == nil || rT.Payload != "ok-tenant" {
+				t.Fatalf("tenant swapped write: want ok-tenant (never ok-central), got ok=%v resp=%v err=%v miss=%s", okT, rT, errT, missT)
+			}
+
+			// Now central has no unused recordings left while tenant still has an unused exact "beta" recording:
+			// live central sending "beta" MUST be refused (NEVER ok-tenant-2) with an explicit other-database reason!
+			rC2, okC2, missC2, errC2 := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("beta"), mm, dcCentral)
+			if errC2 != nil {
+				t.Fatalf("central exhausted err: %v", errC2)
+			}
+			if okC2 && rC2 != nil {
+				t.Fatalf("exhausted central must NEVER receive tenant recording, got %q", rC2.Payload)
+			}
+			if !strings.Contains(missC2, "another database") {
+				t.Fatalf("exhausted central miss should explain other-database skip, got %q", missC2)
+			}
+		})
+	}
+}
+
+// TestMySQL_BulkPhrase40GeneratedPhraseColumn verifies that 40 writes carrying
+// fresh 3-word app-generated phrases and timestamps are served in recorded
+// order, while an inbound-known word disables promotion and stays refused.
+func TestMySQL_BulkPhrase40GeneratedPhraseColumn(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+	nowPlus1 := time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC)
+	const prepSQL = "INSERT INTO notes (body, made) VALUES (?, ?)"
+
+	adjs := []string{"Rustic", "Smooth", "Gentle", "Velvet", "Bright", "Silent", "Golden", "Silver"}
+	mats := []string{"Linen", "Copper", "Glass", "Oak", "Cedar", "Marble", "Cotton", "Willow"}
+	nouns := []string{"Shelf", "Blanket", "Bottle", "Clock", "Lantern", "Basket", "Mirror", "Kettle"}
+
+	recMocks := make([]*models.Mock, 40)
+	for i := 0; i < 40; i++ {
+		phrase := fmt.Sprintf("%s %s %s", adjs[i%len(adjs)], mats[(i/len(adjs)+i)%len(mats)], nouns[(i*3)%len(nouns)])
+		ts := recBase.Add(time.Duration(i) * time.Second)
+		meta := map[string]string{"connID": "c1", "statementQuery": prepSQL}
+		recMocks[i] = nbMock(
+			fmt.Sprintf("phrase-%02d", i),
+			i + 1,
+			models.LifetimePerTest,
+			meta,
+			ts,
+			nbExecReq(prepSQL, phrase, ts.Format("2006-01-02 15:04:05")),
+			nbOKResp(fmt.Sprintf("ok-%02d", i), uint64(i+1)),
+		)
+	}
+
+	installAll := func(mm *proxy.MockManager, mocks []*models.Mock, winEnd time.Time) {
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, mk := range mocks {
+				m := mk
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(mocks, nil, models.BaseTime, winEnd)
+	}
+
+	t.Run("fresh_phrases_served_in_order", func(t *testing.T) {
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowPlus1, true })
+		installAll(mm, recMocks, recBase.Add(2*time.Minute))
+		mm.SetMocksWithWindow(recMocks, nil, recBase.Add(-time.Minute), recBase.Add(2*time.Minute))
+		mm.ServeExactTest("T-phrase40", recMocks)
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("batch-run")
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+		liveAdjs := []string{"Misty", "Crisp", "Amber", "Coral", "Ivory", "Slate", "Breezy", "Warm"}
+		liveMats := []string{"Birch", "Brass", "Quartz", "Maple", "Canvas", "Walnut", "Bamboo", "Pebble"}
+		liveNouns := []string{"Tray", "Frame", "Pitcher", "Cushion", "Vase", "Stool", "Candle", "Platter"}
+		for i := 0; i < 40; i++ {
+			livePhrase := fmt.Sprintf("%s %s %s", liveAdjs[i%len(liveAdjs)], liveMats[(i/len(liveAdjs)+i)%len(liveMats)], liveNouns[(i*3)%len(liveNouns)])
+			liveTS := nowPlus1.Add(time.Duration(i) * time.Second).Format("2006-01-02 15:04:05")
+			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, livePhrase, liveTS), mm, dc)
+			if err != nil || !ok || r == nil || r.Payload != fmt.Sprintf("ok-%02d", i) {
+				t.Fatalf("call %d (%q): want ok-%02d, got ok=%v resp=%v err=%v miss=%s", i, livePhrase, i, ok, r, err, miss)
+			}
+		}
+	})
+
+	t.Run("inbound_word_refuses_phrase", func(t *testing.T) {
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowPlus1, true })
+		installAll(mm, recMocks, recBase.Add(2*time.Minute))
+		mm.SetMocksWithWindow(recMocks, nil, recBase.Add(-time.Minute), recBase.Add(2*time.Minute))
+		mm.ServeExactTest("T-phrase40-known", recMocks)
+		ks := dynamicval.NewKnownSet()
+		ks.AddInboundTokensFromText(`{"title":"Misty Birch Tray"}`)
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+		r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, "Misty Birch Tray", nowPlus1.Format("2006-01-02 15:04:05")), mm, dc)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if ok && r != nil {
+			t.Fatalf("phrase containing inbound word must be refused, got %q", r.Payload)
+		}
+	})
+}
+
+// TestMySQL_BulkFewLines200RecordedOrder verifies that 200 writes sharing the
+// same multi-word log line template differing only in a small count (1..20)
+// and timestamp are served 200/200 in exact recorded order rather than letting
+// a later accidental number match steal an earlier slot, while differing-word
+// lines still match by word.
+func TestMySQL_BulkFewLines200RecordedOrder(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+	nowPlus1 := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	const prepSQL = "INSERT INTO notes (body, made) VALUES (?, ?)"
+
+	t.Run("200_same_template_small_counts_stay_in_order", func(t *testing.T) {
+		recMocks := make([]*models.Mock, 200)
+		for i := 0; i < 200; i++ {
+			n := (i*7)%20 + 1
+			line := fmt.Sprintf("Import finished, %d rows written to the archive", n)
+			ts := recBase.Add(time.Duration(i) * 10 * time.Millisecond)
+			meta := map[string]string{"connID": "c1", "statementQuery": prepSQL}
+			recMocks[i] = nbMock(
+				fmt.Sprintf("few-%03d", i),
+				i + 1,
+				models.LifetimePerTest,
+				meta,
+				ts,
+				nbExecReq(prepSQL, line, ts.Format("2006-01-02 15:04:05.000000000")),
+				nbOKResp(fmt.Sprintf("ok-%03d", i), uint64(i+1)),
+			)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowPlus1, true })
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, mk := range recMocks {
+				m := mk
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(recMocks, nil, models.BaseTime, recBase.Add(time.Minute))
+		mm.SetMocksWithWindow(recMocks, nil, recBase.Add(-time.Minute), recBase.Add(time.Minute))
+		mm.ServeExactTest("T-fewlines200", recMocks)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+		for i := 0; i < 200; i++ {
+			// Intentionally choose a different small count (that DOES appear in later mocks!)
+			liveN := ((i*7 + 3) % 20) + 1
+			liveLine := fmt.Sprintf("Import finished, %d rows written to the archive", liveN)
+			liveTS := nowPlus1.Add(time.Duration(i) * 10 * time.Millisecond).Format("2006-01-02 15:04:05.000000000")
+			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, liveLine, liveTS), mm, dc)
+			if err != nil || !ok || r == nil || r.Payload != fmt.Sprintf("ok-%03d", i) {
+				t.Fatalf("call %d (%q): want ok-%03d, got ok=%v resp=%v err=%v miss=%s", i, liveLine, i, ok, r, err, miss)
+			}
+		}
+	})
+
+	t.Run("differing_word_lines_still_match_by_word", func(t *testing.T) {
+		names := []string{"Yasmin", "Igor", "Christian", "Christopher", "Priya", "Lukas"}
+		recMocks := make([]*models.Mock, len(names))
+		for i, nm := range names {
+			line := fmt.Sprintf("Import finished for %s, %d rows written to the archive", nm, (i+1)*10)
+			ts := recBase.Add(time.Duration(i) * time.Second)
+			meta := map[string]string{"connID": "c1", "statementQuery": prepSQL}
+			recMocks[i] = nbMock(
+				fmt.Sprintf("named-%d", i),
+				i+1,
+				models.LifetimePerTest,
+				meta,
+				ts,
+				nbExecReq(prepSQL, line, ts.Format("2006-01-02 15:04:05")),
+				nbOKResp(fmt.Sprintf("ok-%s", nm), uint64(i+1)),
+			)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowPlus1, true })
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, mk := range recMocks {
+				m := mk
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(recMocks, nil, models.BaseTime, recBase.Add(time.Minute))
+		mm.SetMocksWithWindow(recMocks, nil, recBase.Add(-time.Minute), recBase.Add(time.Minute))
+		mm.ServeExactTest("T-named-swap", recMocks)
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("Christopher")
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+		// Ask for Christopher's exact recorded text first (index 3, fresh timestamp) -> must match ok-Christopher, not ok-Yasmin!
+		r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, "Import finished for Christopher, 40 rows written to the archive", nowPlus1.Format("2006-01-02 15:04:05")), mm, dc)
+		if err != nil || !ok || r == nil || r.Payload != "ok-Christopher" {
+			t.Fatalf("named swap: want ok-Christopher, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
 		}
 	})
 }
