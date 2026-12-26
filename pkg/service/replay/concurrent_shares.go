@@ -424,6 +424,10 @@ func (p *exactPlan) concurrentServing(name string) []string {
 		overlapOnly = false
 		sources = append(sources, s)
 	}
+	if len(p.timelessCands) > 0 {
+		overlapOnly = false
+		sources = append(sources, p.timelessCands)
+	}
 	if len(sources) == 0 {
 		return nil
 	}

@@ -163,6 +163,11 @@ type exactPlan struct {
 	// (omitted_test_candidates.go). Served via models.ExactServing.Concurrent
 	// without removing them from pool or making them required.
 	omittedCands map[string][]string
+	// timelessCands holds unowned data-plane recordings without timestamps in
+	// recorded order when no mappings.yaml exists and all data-plane
+	// recordings of the set lack timestamps (timeless_mappings.go). Served via
+	// models.ExactServing.Concurrent without removing them from pool.
+	timelessCands []string
 	// overlap holds compact sorted window/mock spans for tests whose recorded
 	// windows overlapped (overlap_candidates.go), computing each test's shared
 	// candidates on demand without materializing O(W*M) maps at plan time.
