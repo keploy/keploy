@@ -478,7 +478,7 @@ func (c *compactDiskIndex) ensureRunFile() error {
 	if c.runFile != nil {
 		return nil
 	}
-	f, err := os.CreateTemp("", "keploy-diskidx-runs-*.bin")
+	f, err := CreateRealDiskTempFileNoFloor("keploy-diskidx-runs-*.bin")
 	if err != nil {
 		return fmt.Errorf("disk index: create run file: %w", err)
 	}
@@ -744,7 +744,7 @@ func (c *compactDiskIndex) finalizeSegmented() error {
 			return err
 		}
 	}
-	f, err := os.CreateTemp("", "keploy-diskidx-seg-*.bin")
+	f, err := CreateRealDiskTempFileNoFloor("keploy-diskidx-seg-*.bin")
 	if err != nil {
 		return fmt.Errorf("disk index: create segment file: %w", err)
 	}

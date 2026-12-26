@@ -410,7 +410,8 @@ func (h *HTTP) tryExactLearnMatch(
 
 	claimDb := integrations.WithinRound(mockDb, meta.At)
 	ownerFn := func(m *models.Mock) bool { return m == picked && firstOwn }
-	out, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, ownerFn), picked, claimDb, nil, nil)
+	claimCtx := context.WithValue(context.WithValue(ctx, ownedKey{}, ownerFn), needHydratedResponseKey{}, true)
+	out, claimed, err := h.claim(claimCtx, picked, claimDb, nil, nil)
 	if err != nil || !claimed {
 		if firstOwn {
 			tracker.Unanswer(meta.Learn.Number, picked.Name)

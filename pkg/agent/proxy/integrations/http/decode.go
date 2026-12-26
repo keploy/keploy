@@ -1463,8 +1463,13 @@ func (h *HTTP) tryServeExpectContinueRefused(
 		}
 	}
 
-	wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, stub)
-	_, werr := h.writeMockResponse(ctx, writeConn, stub)
+	hydratedStub, herr := withResponse(stub)
+	if herr != nil {
+		utils.LogError(h.Logger, herr, "failed to hydrate spilled 100-continue refusal mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+		return "", call, false, false, herr
+	}
+	wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, hydratedStub)
+	_, werr := h.writeMockResponse(ctx, writeConn, hydratedStub)
 	wireTee.finish(werr == nil)
 	if werr != nil {
 		if ctx.Err() != nil {
@@ -1473,7 +1478,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 		utils.LogError(h.Logger, werr, "failed to write the refused 100-continue mock output to the user application", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 		return stub.Name, call, false, false, werr
 	}
-	return stub.Name, call, true, request.Close || mockResponseClosesConn(stub), nil
+	return stub.Name, call, true, request.Close || mockResponseClosesConn(hydratedStub), nil
 }
 
 // nextRequest returns the start of the client's next request: rest, what it
@@ -1549,7 +1554,7 @@ func withResponse(m *models.Mock) (*models.Mock, error) {
 		return m, nil
 	}
 	loaded := m.ShallowCopy()
-	if err := loaded.HydrateResponse(); err != nil {
+	if err := loaded.HydrateResponseKeepingOrigin(); err != nil {
 		return nil, fmt.Errorf("http: load the recorded response of mock %q: %w", m.Name, err)
 	}
 	return loaded, nil
@@ -1580,6 +1585,10 @@ func (h *HTTP) buildMockResponseBytes(stub *models.Mock) ([]byte, error) {
 func (h *HTTP) buildAnswer(stub *models.Mock, rewrite answerRewrite) ([]byte, error) {
 	if rewrite == nil && keepsAnswer(stub) {
 		return keptAnswers.serve(stub, h.encodeRecordedAnswer)
+	}
+	if rewrite == nil && keepsSpilledAnswer(stub) {
+		wire, _, err := keptAnswers.serveSpilled(stub, h.encodeSpilledRecordedAnswer)
+		return wire, err
 	}
 	name := ""
 	if stub != nil {
