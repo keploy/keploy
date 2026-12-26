@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -333,6 +334,156 @@ func BothWorkloadTokens(recRaw, liveRaw string) bool {
 	}
 	_, ok := WorkloadTokenSubject(liveRaw)
 	return ok
+}
+
+func isCompactThreePartJWT(s string) bool {
+	v := strings.TrimSpace(s)
+	if v == "" || LooksMaskedLoginValue(v) {
+		return false
+	}
+	p1 := strings.IndexByte(v, '.')
+	if p1 <= 0 {
+		return false
+	}
+	rest := v[p1+1:]
+	p2 := strings.IndexByte(rest, '.')
+	if p2 <= 0 || p2+1 >= len(rest) {
+		return false
+	}
+	return strings.IndexByte(rest[p2+1:], '.') < 0
+}
+
+// ExtractBodyTokenJWT extracts a compact 3-part JWS JWT carried in a known
+// JSON or form-urlencoded sign-in body field (id_token, assertion,
+// subject_token, client_assertion, WebIdentityToken, jwt, token, access_token).
+func ExtractBodyTokenJWT(body string) (string, bool) {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return "", false
+	}
+	const maxScan = 64 * 1024
+	if len(trimmed) > maxScan {
+		trimmed = trimmed[:maxScan]
+	}
+	tokenKeys := []string{
+		"id_token", "assertion", "subject_token",
+		"client_assertion", "webidentitytoken", "jwt", "token", "access_token",
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) != nil || len(obj) == 0 {
+			return "", false
+		}
+		for _, want := range tokenKeys {
+			for k, v := range obj {
+				if !strings.EqualFold(strings.TrimSpace(k), want) {
+					continue
+				}
+				if s, ok := v.(string); ok && isCompactThreePartJWT(s) {
+					return strings.TrimSpace(s), true
+				}
+			}
+		}
+		return "", false
+	}
+	vals, err := url.ParseQuery(trimmed)
+	if err != nil || len(vals) == 0 {
+		return "", false
+	}
+	for _, want := range tokenKeys {
+		for k, vs := range vals {
+			if len(vs) == 0 || !strings.EqualFold(strings.TrimSpace(k), want) {
+				continue
+			}
+			if isCompactThreePartJWT(vs[0]) {
+				return strings.TrimSpace(vs[0]), true
+			}
+		}
+	}
+	return "", false
+}
+
+// ReadableTokenPerson returns the canonical readable person identity for a
+// raw JWT (with or without "Bearer " prefix), HTTP Basic credential, or static
+// SigV4 credential. Returns "" for Kubernetes workload tokens
+// ("system:serviceaccount:"), masked values, or unreadable/opaque tokens.
+func ReadableTokenPerson(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || LooksMaskedLoginValue(v) {
+		return ""
+	}
+	if _, ok := WorkloadTokenSubject(v); ok {
+		return ""
+	}
+	return ReadableLoginUser("authorization", v)
+}
+
+// RequestPersonIdentity extracts the readable non-workload person identity
+// from a request's headers (authorization / :authorization) and/or sign-in
+// body token (id_token, assertion, subject_token, etc.). When both a body
+// person token and an Authorization header person exist (for example client
+// Basic auth plus an on-behalf-of user assertion), both are combined so
+// distinct end-users never collide.
+func RequestPersonIdentity(headers map[string]string, body string) string {
+	var bodyPerson string
+	if tok, ok := ExtractBodyTokenJWT(body); ok {
+		bodyPerson = ReadableTokenPerson(tok)
+	}
+	var hdrPerson string
+	for k, v := range headers {
+		low := strings.ToLower(strings.TrimSpace(k))
+		if low == "authorization" || low == ":authorization" {
+			if p := ReadableTokenPerson(v); p != "" {
+				hdrPerson = p
+				break
+			}
+		}
+	}
+	if bodyPerson != "" && hdrPerson != "" {
+		return bodyPerson + "\x00" + hdrPerson
+	}
+	if bodyPerson != "" {
+		return bodyPerson
+	}
+	return hdrPerson
+}
+
+// FilterPersonCandidates applies the shared person-identity selection rule
+// across HTTP/1.1, HTTP/2, and gRPC: same person first, and whenever
+// livePerson stands in at least one candidate of this call, every candidate
+// carrying a different non-empty person drops out. When livePerson is "" or
+// matches no candidate, all indices are returned unchanged in original order.
+func FilterPersonCandidates(livePerson string, candPersons []string) (indices []int, matched bool) {
+	if len(candPersons) == 0 {
+		return nil, false
+	}
+	if livePerson != "" {
+		for _, cp := range candPersons {
+			if cp == livePerson {
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched {
+		out := make([]int, len(candPersons))
+		for i := range candPersons {
+			out[i] = i
+		}
+		return out, false
+	}
+	out := make([]int, 0, len(candPersons))
+	for i, cp := range candPersons {
+		if cp == livePerson {
+			out = append(out, i)
+		}
+	}
+	for i, cp := range candPersons {
+		if cp == "" {
+			out = append(out, i)
+		}
+	}
+	return out, true
 }
 
 // HasDifferentReadableLoginUser reports whether recRaw and liveRaw both carry
