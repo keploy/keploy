@@ -381,6 +381,14 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 		}
 		pkt, err := preparedstmt.DecodeStmtExecute(ctx, logger, payload, decodeCtx.PreparedStatements, decodeCtx.ClientCapabilities, longData, decodeCtx.StmtParamTypes[stmtID])
 		if err != nil {
+			// Decoding failed (for example an unsupported parameter type such
+			// as NEWDECIMAL on new_params_bind_flag=1). The server may have
+			// replaced the statement's bound parameter types, so discard the
+			// previously remembered ones rather than misdecoding a subsequent
+			// flag=0 EXECUTE with stale types.
+			if len(payload) >= 10 {
+				delete(decodeCtx.StmtParamTypes, stmtID)
+			}
 			return parsedPacket, fmt.Errorf("failed to decode COM_STMT_EXECUTE packet: %w", err)
 		}
 		if pkt.NewParamsBindFlag == 1 {
