@@ -1631,3 +1631,105 @@ func TestStrictHTTP_K3_StartupBodyTokenLogin(t *testing.T) {
 		})
 	}
 }
+
+func TestStrictHTTP_Row87_RenewOverlapAndConcurrentTwoUsers(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+
+	t.Run("overlapping_tests_sequential_token_renewal_serves_own_unused_recordings", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "0")
+		h := httpint.New(zap.NewNop())
+
+		// 10 overlapping tests with token T1 (counts 11..20), then 10 overlapping
+		// tests with renewed token T2 (counts 21..30). Replay sends T1 throughout.
+		const tok1 = "Bearer overlap-tok-111111111111"
+		const tok2 = "Bearer overlap-tok-222222222222"
+		allMocks := make([]*models.Mock, 0, 20)
+		windows := make([]models.TestWindow, 0, 20)
+		for i := 0; i < 20; i++ {
+			tok := tok1
+			if i >= 10 {
+				tok = tok2
+			}
+			// Staggered overlapping windows: each test lasts 3s, starts 1s after previous.
+			start := t0.Add(time.Duration(i) * time.Second)
+			if i >= 10 {
+				// Clean renewal gap between T1's last call and T2's first call while
+				// keeping tests 11..20 overlapping with each other.
+				start = t0.Add(20*time.Second + time.Duration(i-10)*time.Second)
+			}
+			reqAt := start.Add(500 * time.Millisecond)
+			m := makeDynHTTPMock(fmt.Sprintf("ov-m-%02d", i+1), http.MethodGet, "api.local", "/me", "", "",
+				fmt.Sprintf(`{"login":"ann","path":"/me","count":%d}`, 11+i), reqAt)
+			m.Spec.HTTPReq.Header["Authorization"] = tok
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			m.TestModeInfo.Concurrent = true
+			allMocks = append(allMocks, m)
+			windows = append(windows, models.TestWindow{
+				TestCase: fmt.Sprintf("test-%02d", i+1),
+				Start:    start,
+				End:      start.Add(3 * time.Second),
+			})
+		}
+
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		wireRecordedAllForTest(mm, allMocks)
+		mm.SetMocksWithWindow(allMocks, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.SeedRecordedWindows(windows)
+
+		// Replay tests 1..20 sending T1 on every call; tests 11..20 must each
+		// receive their own unused T2 recording (count 21..30), never count 20.
+		for i := 0; i < 20; i++ {
+			mm.ServeExactTest(fmt.Sprintf("test-%02d", i+1), []*models.Mock{allMocks[i]})
+			raw := makeRawReq(http.MethodGet, "api.local", "/me", "", "", map[string]string{"Authorization": tok1})
+			want := fmt.Sprintf(`{"login":"ann","path":"/me","count":%d}`, 11+i)
+			st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("test-%02d: got %d %q, want 200 %s", i+1, st, b, want)
+			}
+		}
+	})
+
+	t.Run("interleaved_concurrent_two_users_never_treated_as_renewal", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "0")
+		h := httpint.New(zap.NewNop())
+
+		// User A and User B interleave in overlapping windows (A, B, A, B):
+		// A returns after B, so strictlySequential is false and B's recording
+		// must be refused when A asks.
+		const tokA = "Bearer user-ann-aaaaaaaaaaaa"
+		const tokB = "Bearer user-bob-bbbbbbbbbbbb"
+		m1 := makeDynHTTPMock("cu-a1", http.MethodGet, "api.local", "/me", "", "", `{"user":"ann","n":1}`, t0.Add(100*time.Millisecond))
+		m2 := makeDynHTTPMock("cu-b1", http.MethodGet, "api.local", "/me", "", "", `{"user":"bob","n":1}`, t0.Add(200*time.Millisecond))
+		m3 := makeDynHTTPMock("cu-a2", http.MethodGet, "api.local", "/me", "", "", `{"user":"ann","n":2}`, t0.Add(300*time.Millisecond))
+		m4 := makeDynHTTPMock("cu-b2", http.MethodGet, "api.local", "/me", "", "", `{"user":"bob","n":2}`, t0.Add(400*time.Millisecond))
+		m1.Spec.HTTPReq.Header["Authorization"] = tokA
+		m2.Spec.HTTPReq.Header["Authorization"] = tokB
+		m3.Spec.HTTPReq.Header["Authorization"] = tokA
+		m4.Spec.HTTPReq.Header["Authorization"] = tokB
+		all := []*models.Mock{m1, m2, m3, m4}
+		for _, m := range all {
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.Concurrent = true
+		}
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		wireRecordedAllForTest(mm, all)
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-1", Start: t0, End: t0.Add(time.Second)},
+			{TestCase: "tc-2", Start: t0.Add(50 * time.Millisecond), End: t0.Add(time.Second)},
+		})
+		// Open test owns only bob's recording, live request sends ann's token -> refused.
+		mm.ServeExactTest("tc-2", []*models.Mock{m2})
+		raw := makeRawReq(http.MethodGet, "api.local", "/me", "", "", map[string]string{"Authorization": tokA})
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusBadGateway {
+			t.Fatalf("interleaved concurrent two users must refuse (502): got %d %q", st, b)
+		}
+	})
+}
