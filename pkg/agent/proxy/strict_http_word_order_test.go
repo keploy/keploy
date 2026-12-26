@@ -441,4 +441,61 @@ func TestStrictHTTP_WordSkeletonRankingAndReclaimSafetyNet(t *testing.T) {
 			})
 		}
 	})
+
+	// Short-word (<4 chars) or uncomparable (cmp==0) candidate must NEVER jump
+	// ahead of an earlier recording with equal matched real-word count.
+	t.Run("short_word_and_uncomparable_candidate_preserve_recorded_order", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+		m1 := makeExactHTTPMock("m-alice", http.MethodPost, "127.0.0.1:8097", "/items", "application/json",
+			`{"user":"alice","item":"book"}`, `{"ok":1}`, t0)
+		m1.Spec.ReqBodyNoise = map[string][]string{"user": {"alice"}}
+		m2 := makeExactHTTPMock("m-bob", http.MethodPost, "127.0.0.1:8097", "/items", "application/json",
+			`{"user":"bob","item":"book"}`, `{"ok":2}`, t0.Add(time.Second))
+		m2.Spec.ReqBodyNoise = map[string][]string{"user": {"bob"}}
+		m3 := makeExactHTTPMock("m-hex", http.MethodPost, "127.0.0.1:8097", "/items", "application/json",
+			`{"user":"a1b2c3d4","item":"1234"}`, `{"ok":3}`, t0.Add(2*time.Second))
+		m3.Spec.ReqBodyNoise = map[string][]string{"user": {"a1b2c3d4"}, "item": {"1234"}}
+
+		mm := newStagedMM(t, []*models.Mock{m1, m2, m3}, nil)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-short", Start: t0.Add(-time.Second), End: t0.Add(10 * time.Second)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("tc-short", []*models.Mock{m1, m2, m3})
+
+		st, body, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/items", "application/json",
+				`{"user":"charlie","item":"book"}`))
+		if st != http.StatusOK || body != `{"ok":1}` {
+			t.Fatalf("short-word/cmp==0 candidate must not overtake m1, got status=%d body=%q", st, body)
+		}
+	})
+
+	// Embedded RFC3339 fixed timestamp inside a noise-marked prose field must
+	// NEVER pass Part B reclaim when its date/time does not move with the clock.
+	t.Run("reclaim_rejects_embedded_fixed_rfc3339_timestamp_mismatch", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+		mOwn := makeAuditMock("mock-own-emb-ts", "invoice due 2025-01-15T12:00:00Z for customer", "88001", t0, true)
+		mm := newStagedMM(t, []*models.Mock{mOwn}, nil)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-emb-ts", Start: t0.Add(-time.Second), End: t0.Add(10 * time.Second)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("tc-emb-ts", []*models.Mock{mOwn})
+
+		// First call with different words claims mOwn.
+		st1, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json",
+				fmt.Sprintf(`{"at":"%s","note":"heartbeat 1, trace deadbeef12345678"}`, liveTS1)))
+		if st1 != http.StatusOK {
+			t.Fatalf("initial steal expected 200, got %d", st1)
+		}
+		// Second call with matching words but changed fixed RFC3339 timestamp must be refused.
+		st2, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json",
+				fmt.Sprintf(`{"at":"%s","note":"invoice due 2025-01-16T12:00:00Z for customer"}`, liveTS2)))
+		if st2 == http.StatusOK {
+			t.Fatalf("changed embedded fixed RFC3339 timestamp must NEVER pass reclaim, got 200")
+		}
+	})
 }

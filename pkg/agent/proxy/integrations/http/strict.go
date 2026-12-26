@@ -772,7 +772,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		fits, rollbackHeader, emitHeaderNotice = h.rankFitsWithLoginPolicy(input, live, fits, own, mockDb, n)
 	}
 	if !uniformPlain && !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 {
-		fits = narrowFitsByWordSkeleton(input, live, n, fits)
+		fits = narrowFitsByWordSkeleton(ctx, input, live, n, fits, nil, nil)
 	}
 	// Own-test repeat BEFORE startup band, cross-host, or another known login:
 	// when every remaining unused fit belongs to another host, another known
