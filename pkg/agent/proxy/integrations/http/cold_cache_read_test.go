@@ -231,3 +231,115 @@ func TestColdCacheReadHelper_TwoUsersTwoHostsAndWriteGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestColdCacheReadHelper_PersonDiffRefusedAndColdCacheAllowed(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	h := &HTTP{Logger: zap.NewNop()}
+	makeRouteMock := func(name, pathWithQuery, resp string) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "HttpClient"},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method(http.MethodGet),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://127.0.0.1:8097" + pathWithQuery,
+					Header:     map[string]string{"Host": "127.0.0.1:8097", "User-Agent": "Go-http-client/1.1"},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       resp,
+				},
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(time.Millisecond),
+			},
+		}
+	}
+
+	personCases := []struct {
+		name      string
+		route     string
+		ownSlot   string
+		otherSlot string
+	}{
+		{"slash_alice_bob_db", "/person_read_1", "alice/db", "bob/db"},
+		{"colon_user_alice_bob", "/person_read_2", "user:alice", "user:bob"},
+		{"slash_dave_erin_db", "/person_read_3", "dave/db", "erin/db"},
+		{"colon_user_grace_heidi", "/person_read_4", "user:grace", "user:heidi"},
+		{"slash_judy_mallory_cache", "/person_read_5", "judy/cache", "mallory/cache"},
+	}
+	for _, tc := range personCases {
+		t.Run("refuse_"+tc.name, func(t *testing.T) {
+			ownMock := makeRouteMock("own-"+tc.name, tc.route+"?team=core&slot="+url.QueryEscape(tc.ownSlot), `{"name":"own"}`)
+			otherMock := makeRouteMock("other-"+tc.name, tc.route+"?team=core&slot="+url.QueryEscape(tc.otherSlot), `{"name":"other"}`)
+			db := &stubColdCacheMemDb{
+				poolOK: true,
+				pool: integrations.ColdCacheSet{
+					OpenTest: "tc-1",
+					Pivot:    1,
+					Candidates: []integrations.ColdCacheCandidate{{
+						Name:      otherMock.Name,
+						OwnerTest: "tc-2",
+						Load:      func() (*models.Mock, error) { return otherMock, nil },
+					}},
+				},
+			}
+			u, _ := url.Parse("http://127.0.0.1:8097" + tc.route + "?team=core&slot=" + url.QueryEscape(tc.otherSlot))
+			liveReq := &req{
+				method: http.MethodGet,
+				url:    u,
+				header: http.Header{"Host": {"127.0.0.1:8097"}, "User-Agent": {"Go-http-client/1.1"}},
+			}
+			diag := &matchDiag{closest: ownMock}
+			if got, ok := h.tryColdCacheRead(context.Background(), liveReq, nil, db, nil, nil, nil, diag, nil, nil); ok || got != nil {
+				t.Fatalf("%s: person diff (%s -> %s) must be refused by cold cache, got %v", tc.name, tc.ownSlot, tc.otherSlot, got.Name)
+			}
+		})
+	}
+
+	allowCases := []struct {
+		name      string
+		route     string
+		ownSlot   string
+		otherSlot string
+	}{
+		{"coldcache_alice_5_to_7", "/coldcache_read_1", "alice/5", "alice/7"},
+		{"slot_alice_db_to_cache", "/slot_read_1", "alice/db", "alice/cache"},
+		{"words_weekly_to_monthly", "/words_read_1", "weekly", "monthly"},
+	}
+	for _, tc := range allowCases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			ownMock := makeRouteMock("own-"+tc.name, tc.route+"?team=core&slot="+url.QueryEscape(tc.ownSlot), `{"name":"own"}`)
+			otherMock := makeRouteMock("other-"+tc.name, tc.route+"?team=core&slot="+url.QueryEscape(tc.otherSlot), `{"name":"other"}`)
+			db := &stubColdCacheMemDb{
+				poolOK: true,
+				pool: integrations.ColdCacheSet{
+					OpenTest: "tc-1",
+					Pivot:    1,
+					Candidates: []integrations.ColdCacheCandidate{{
+						Name:      otherMock.Name,
+						OwnerTest: "tc-2",
+						Load:      func() (*models.Mock, error) { return otherMock, nil },
+					}},
+				},
+			}
+			u, _ := url.Parse("http://127.0.0.1:8097" + tc.route + "?team=core&slot=" + url.QueryEscape(tc.otherSlot))
+			liveReq := &req{
+				method: http.MethodGet,
+				url:    u,
+				header: http.Header{"Host": {"127.0.0.1:8097"}, "User-Agent": {"Go-http-client/1.1"}},
+			}
+			diag := &matchDiag{closest: ownMock}
+			if _, enabled := integrations.ColdCacheReadPool(db, models.HTTP, []string{"probe"}); enabled {
+				got, ok := h.tryColdCacheRead(context.Background(), liveReq, nil, db, nil, nil, nil, diag, nil, nil)
+				if !ok || got == nil || got.Name != otherMock.Name {
+					t.Fatalf("%s: non-person cold cache (%s -> %s) must still serve, got ok=%v mock=%v", tc.name, tc.ownSlot, tc.otherSlot, ok, got)
+				}
+			}
+		})
+	}
+}

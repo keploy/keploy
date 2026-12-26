@@ -835,22 +835,59 @@ func TestClass14_T2_RotatingCredentialHandshakeHeadersAndRefusalMessage(t *testi
 
 	// Fast-path give-up guard: BOTH right below MaxJWTLen (16,001 B alpha-only
 	// and 15,601 B digit-bearing, entering loops!) AND above MaxJWTLen (60 KiB)
-	// must reject quickly with bounded work.
+	// must reject with bounded linear (non-quadratic) work, checked via a
+	// box-independent same-run scaling ratio rather than a fixed wall-clock cap.
+	medianDur := func(rec, live string) time.Duration {
+		var durs [3]time.Duration
+		for i := range durs {
+			start := time.Now()
+			_, matched := MatchValue(rec, live, Options{FieldName: "token", ObservedChanging: true})
+			durs[i] = time.Since(start)
+			require.False(t, matched)
+		}
+		if durs[0] > durs[1] {
+			durs[0], durs[1] = durs[1], durs[0]
+		}
+		if durs[1] > durs[2] {
+			durs[1], durs[2] = durs[2], durs[1]
+		}
+		if durs[0] > durs[1] {
+			durs[0], durs[1] = durs[1], durs[0]
+		}
+		return durs[1]
+	}
+	var maxInCapDur time.Duration
 	for _, tc := range []struct {
 		unit, suf string
 		reps      int
 	}{
 		{"a-", "-b", 4000},   // 16,001 B <= MaxJWTLen (alpha-only, enters loop)
 		{"a1-", "-b1", 2600}, // 15,601 B <= MaxJWTLen (digit-bearing, enters loop)
-		{"a-", "-b", 15000},  // 60,001 B > MaxJWTLen (early cap)
 	} {
+		smallReps := tc.reps / 8
+		smallRec := strings.Repeat(tc.unit, smallReps) + "x" + strings.Repeat(tc.suf, smallReps)
+		smallLive := strings.Repeat(tc.unit, smallReps) + "y" + strings.Repeat(tc.suf, smallReps)
 		bigRec := strings.Repeat(tc.unit, tc.reps) + "x" + strings.Repeat(tc.suf, tc.reps)
 		bigLive := strings.Repeat(tc.unit, tc.reps) + "y" + strings.Repeat(tc.suf, tc.reps)
-		start := time.Now()
-		_, ok = MatchValue(bigRec, bigLive, Options{FieldName: "token", ObservedChanging: true})
-		require.False(t, ok)
-		require.Less(t, time.Since(start), 200*time.Millisecond)
+		smallDur := medianDur(smallRec, smallLive)
+		bigDur := medianDur(bigRec, bigLive)
+		if bigDur > maxInCapDur {
+			maxInCapDur = bigDur
+		}
+		// 8x input length is ~8x for O(N) and ~64x for O(N^2); floor smallDur
+		// to 100us to avoid clock-quantization noise on fast hosts.
+		floorDur := smallDur
+		if floorDur < 100*time.Microsecond {
+			floorDur = 100 * time.Microsecond
+		}
+		require.Less(t, bigDur, floorDur*32, "8x larger input scaled super-linearly: small=%v big=%v", smallDur, bigDur)
 	}
+	// 60,001 B > MaxJWTLen must hit the early length cap and finish faster than
+	// the 16 KiB in-cap inputs measured in the same run.
+	overCapRec := strings.Repeat("a-", 15000) + "x" + strings.Repeat("-b", 15000)
+	overCapLive := strings.Repeat("a-", 15000) + "y" + strings.Repeat("-b", 15000)
+	overCapDur := medianDur(overCapRec, overCapLive)
+	require.LessOrEqual(t, overCapDur, maxInCapDur+5*time.Millisecond, "over-MaxJWTLen input must give up early: overCap=%v inCap=%v", overCapDur, maxInCapDur)
 
 	// Rule 4 regression: slash-separated URL paths (lowercase, TitleCase, and
 	// >256 B wrapped git commit SHAs) MUST NOT match as KindBase64Token, while

@@ -80,6 +80,16 @@ func (e *outsidePoolEntry) noteKeepingServe(db integrations.MockMemDb, m *models
 	e.keptUsed.Store(true)
 }
 
+func (e *outsidePoolEntry) wasKeptServed(name string) bool {
+	if e == nil || name == "" || !e.keptUsed.Load() {
+		return false
+	}
+	e.keptMu.RLock()
+	seq := e.keptOrder[name]
+	e.keptMu.RUnlock()
+	return seq > 0
+}
+
 func (e *outsidePoolEntry) orderOutsideBucket(db integrations.MockMemDb, bucket []*models.Mock) []*models.Mock {
 	live := filterOutsideBucket(db, bucket)
 	if len(live) <= 1 || !e.keptUsed.Load() {

@@ -510,9 +510,7 @@ func wordSkelEligibleForRoute(ctx context.Context, mockDb integrations.MockMemDb
 	if mockDb != nil && input != nil && input.url != nil {
 		if snap := getOrBuildWordSkelRouteSnap(ctx, mockDb); snap != nil {
 			rk := input.method + "\x00" + normalizeExactPath(input.url.Path)
-			if elig, found := snap.byRoute[rk]; found {
-				return elig
-			}
+			return snap.byRoute[rk]
 		}
 	}
 	return buildWordSkelEligibleKeys(ctx, fallbackRecs)
@@ -556,7 +554,23 @@ func (b *equalLeafBucket) hasBetterWordSkeletonCandidate(ctx context.Context, mo
 	if b == nil || len(b.recs) <= 1 || live == nil || live.kind == wordSkelKindNone || len(live.fields) == 0 || cand == nil || cand.Spec.HTTPReq == nil {
 		return false
 	}
-	eligible := wordSkelEligibleForRoute(ctx, mockDb, input, b.recs)
+	var eligible map[uint64]struct{}
+	if mockDb != nil && input != nil && input.url != nil {
+		if snap := getOrBuildWordSkelRouteSnap(ctx, mockDb); snap != nil {
+			rk := input.method + "\x00" + normalizeExactPath(input.url.Path)
+			eligible = snap.byRoute[rk]
+		} else {
+			b.wordSkelEligOnce.Do(func() {
+				b.wordSkelElig = buildWordSkelEligibleKeys(context.Background(), b.recs)
+			})
+			eligible = b.wordSkelElig
+		}
+	} else {
+		b.wordSkelEligOnce.Do(func() {
+			b.wordSkelElig = buildWordSkelEligibleKeys(context.Background(), b.recs)
+		})
+		eligible = b.wordSkelElig
+	}
 	effSkel, reuseCache := filterLiveWordSkeletonEligible(live, eligible)
 	if effSkel == nil {
 		return false
@@ -1066,7 +1080,7 @@ func reclaimBodyDiffsAllowed(
 		bare := strings.TrimPrefix(f.diff.Path, "body.")
 		recVal := strings.Trim(strings.TrimSpace(f.diff.Expected), "\"")
 		liveVal := strings.Trim(strings.TrimSpace(f.diff.Actual), "\"")
-		if isOutsideWriteProtectedBodyKey(bare) || mismatch.IsSensitiveKey(bare) {
+		if isOutsideWriteProtectedBodyKey(bare) || isOutsideWriteEnvOrServiceBodyKey(bare) || mismatch.IsSensitiveKey(bare) {
 			return false
 		}
 		if mismatch.LooksLikeSecretValue(recVal) || mismatch.LooksLikeSecretValue(liveVal) ||

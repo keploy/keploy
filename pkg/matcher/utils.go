@@ -260,7 +260,7 @@ func (ni noiseIndex) lookup(keyLower string, idKeys bool) (regs []*regexp.Regexp
 			}
 			continue
 		}
-		if e.typeStrict && provenswitch.ExactMatching() {
+		if e.typeStrict && provenswitch.On() {
 			// Under the proven switch a learned entry names exactly the field
 			// that drifted and its subtree (the learn step writes it so,
 			// package matcher/learn). As a substring it would also excuse a

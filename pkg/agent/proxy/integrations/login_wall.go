@@ -22,9 +22,17 @@ type loginWallCacheKey struct {
 	sched *models.WindowSchedule
 }
 
+type loginWallBuild struct {
+	done    chan struct{}
+	idx     *models.LoginWallIndex
+	noCache bool
+}
+
 type loginWallCache struct {
-	mu      sync.Mutex
-	entries map[loginWallCacheKey]*models.LoginWallIndex
+	mu       sync.Mutex
+	entries  map[loginWallCacheKey]*models.LoginWallIndex
+	inflight map[loginWallCacheKey]*loginWallBuild
+	hooked   bool
 }
 
 func (c *loginWallCache) reset() {
@@ -33,27 +41,65 @@ func (c *loginWallCache) reset() {
 	c.mu.Unlock()
 }
 
-func (c *loginWallCache) get(k loginWallCacheKey) (*models.LoginWallIndex, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.entries == nil {
-		return nil, false
+func (c *loginWallCache) resetIfGenMoved(root MockMemDb) {
+	if root != nil {
+		if curGen, ok := RecordedSetGenOf(root); ok && curGen != 0 && KeptGeneration(curGen) {
+			c.mu.Lock()
+			for k := range c.entries {
+				if k.gen != curGen {
+					delete(c.entries, k)
+				}
+			}
+			c.mu.Unlock()
+			return
+		}
 	}
-	idx, ok := c.entries[k]
-	return idx, ok
+	c.reset()
 }
 
-func (c *loginWallCache) set(k loginWallCacheKey, idx *models.LoginWallIndex) {
+func (c *loginWallCache) getOrStartBuild(k loginWallCacheKey) (cached *models.LoginWallIndex, wait *loginWallBuild, owned *loginWallBuild) {
 	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[loginWallCacheKey]*models.LoginWallIndex, 4)
+	defer c.mu.Unlock()
+	if c.entries != nil {
+		if idx, ok := c.entries[k]; ok {
+			return idx, nil, nil
+		}
 	}
-	// Keep cache bounded per set (drop older generations/schedules).
-	if len(c.entries) >= 8 {
-		clear(c.entries)
+	if c.inflight != nil {
+		if b, ok := c.inflight[k]; ok {
+			return nil, b, nil
+		}
+	} else {
+		c.inflight = make(map[loginWallCacheKey]*loginWallBuild, 2)
 	}
-	c.entries[k] = idx
+	b := &loginWallBuild{done: make(chan struct{})}
+	c.inflight[k] = b
+	return nil, nil, b
+}
+
+func (c *loginWallCache) finishBuild(k loginWallCacheKey, b *loginWallBuild, idx *models.LoginWallIndex, store, noCache bool) (needHook bool) {
+	c.mu.Lock()
+	if store && idx != nil {
+		if c.entries == nil {
+			c.entries = make(map[loginWallCacheKey]*models.LoginWallIndex, 4)
+		}
+		if len(c.entries) >= 8 {
+			clear(c.entries)
+		}
+		c.entries[k] = idx
+		if !c.hooked {
+			c.hooked = true
+			needHook = true
+		}
+	}
+	if c.inflight != nil && c.inflight[k] == b {
+		delete(c.inflight, k)
+	}
+	b.idx = idx
+	b.noCache = noCache
+	close(b.done)
 	c.mu.Unlock()
+	return needHook
 }
 
 type rootMockMemDbReader interface {
@@ -408,6 +454,34 @@ func hasStructuredBodyField(low string, key string, allowGraphQL bool) bool {
 	return false
 }
 
+func hasGrantTypeClientCredentials(low string) bool {
+	const needle = "grant_type=client_credentials"
+	for off := 0; off < len(low); {
+		idx := strings.Index(low[off:], needle)
+		if idx < 0 {
+			break
+		}
+		abs := off + idx
+		after := abs + len(needle)
+		beforeOK := abs == 0 || low[abs-1] == '&' || low[abs-1] == '?' || low[abs-1] == ';' || low[abs-1] == '\n'
+		afterOK := after == len(low) || low[after] == '&' || low[after] == ';' || low[after] == '\r' || low[after] == '\n'
+		if beforeOK && afterOK {
+			return true
+		}
+		off = abs + len(needle)
+	}
+	if idx := strings.Index(low, `"grant_type"`); idx >= 0 {
+		rest := strings.TrimSpace(low[idx+len(`"grant_type"`):])
+		if strings.HasPrefix(rest, ":") {
+			rest = strings.TrimSpace(rest[1:])
+			if strings.HasPrefix(rest, `"client_credentials"`) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func hasCredentialSwitchBody(method, last, parent, body string, pathSwitch bool) bool {
 	if body == "" || strings.ToUpper(strings.TrimSpace(method)) != "POST" {
 		return false
@@ -427,7 +501,10 @@ func hasCredentialSwitchBody(method, last, parent, body string, pathSwitch bool)
 	if !pathSwitch && isNonLoginResourcePath(strings.ToLower(last)) {
 		return false
 	}
-	if hasStructuredBodyField(low, "client_secret", allowGQL) {
+	if !pathSwitch && hasGrantTypeClientCredentials(low) {
+		return false
+	}
+	if hasStructuredBodyField(low, "client_secret", allowGQL) || hasStructuredBodyField(low, "clientsecret", allowGQL) {
 		return true
 	}
 	hasUser := false
@@ -453,7 +530,7 @@ func hasCredentialSwitchBody(method, last, parent, body string, pathSwitch bool)
 		}
 	}
 	if pathSwitch || isExplicitVerifyPath(last, parent) {
-		for _, wk := range []string{"pass", "passcode", "otp", "pin"} {
+		for _, wk := range []string{"pass", "passcode", "otp", "otp_code", "otpcode", "totp", "twofactorcode", "mfacode", "pin"} {
 			if hasStructuredBodyField(low, wk, allowGQL) {
 				return true
 			}
@@ -522,15 +599,43 @@ func unwrapLoginFieldLeaf(lowKey string) string {
 	return lowKey
 }
 
+func isPasswordLoginField(lowKey string) bool {
+	switch unwrapLoginFieldLeaf(lowKey) {
+	case "password", "passwd", "pwd", "pass", "_password", "j_password":
+		return true
+	}
+	return false
+}
+
+func isStaticSecretLoginField(lowKey string) bool {
+	if isPasswordLoginField(lowKey) {
+		return true
+	}
+	switch unwrapLoginFieldLeaf(lowKey) {
+	case "secret", "client_secret", "clientsecret", "apikey", "api_key":
+		return true
+	}
+	return false
+}
+
+func isOneTimeSecretField(lowKey string) bool {
+	switch unwrapLoginFieldLeaf(lowKey) {
+	case "otp", "otp_code", "otpcode", "totp", "twofactorcode", "mfacode", "samlresponse":
+		return true
+	}
+	return false
+}
+
 func isVolatileOrSecretLoginKey(lowKey string, isJSONRPC bool, depth int) bool {
 	leaf := unwrapLoginFieldLeaf(lowKey)
 	if leaf == "id" {
 		return isJSONRPC && depth == 0
 	}
+	if isStaticSecretLoginField(lowKey) || isOneTimeSecretField(lowKey) {
+		return true
+	}
 	switch leaf {
-	case "password", "passwd", "pwd", "pass", "_password", "j_password",
-		"secret", "client_secret", "otp", "totp", "twofactorcode", "mfacode", "samlresponse",
-		"_token", "authenticity_token", "logintoken", "requesttoken",
+	case "_token", "authenticity_token", "logintoken", "requesttoken",
 		"nonce", "state", "timestamp", "ts",
 		"iat", "exp", "jti", "jsonrpc", "form_build_id", "form_token",
 		"execution", "lt", "crumb", "sign", "signature", "captcha":
@@ -556,9 +661,37 @@ func isHashedSecretIdentityField(lowKey string) bool {
 	return leaf == "pin" || leaf == "passcode"
 }
 
-func isOneTimeSecretField(lowKey string) bool {
-	leaf := unwrapLoginFieldLeaf(lowKey)
-	return leaf == "otp" || leaf == "samlresponse"
+func isSharedAccountLoginField(fullPath string) bool {
+	leaf := unwrapLoginFieldLeaf(fullPath)
+	switch leaf {
+	case "account", "account_id", "accountid", "client_id", "clientid":
+		return true
+	case "id":
+		var parent string
+		if br := strings.LastIndexByte(fullPath, '['); br > 0 && strings.HasSuffix(fullPath, "]") {
+			parent = fullPath[:br]
+		} else if dot := strings.LastIndexByte(fullPath, '.'); dot > 0 {
+			parent = fullPath[:dot]
+		}
+		if parent != "" {
+			switch unwrapLoginFieldLeaf(parent) {
+			case "account", "client", "tenant", "org", "organization", "store", "workspace", "project", "company":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isAllowedLoginIDParent(parent string) bool {
+	switch unwrapLoginFieldLeaf(parent) {
+	case "user", "member", "principal", "subject", "person", "employee",
+		"staff", "operator", "cashier", "agent", "customer",
+		"data", "input", "payload", "credentials", "auth", "login",
+		"params", "variables", "body", "req", "request":
+		return true
+	}
+	return false
 }
 
 func hashLoginSecretValue(v string) string {
@@ -569,26 +702,20 @@ func hashLoginSecretValue(v string) string {
 func isRecognizedLoginUserField(fullPath string, isJSONRPC bool) bool {
 	leaf := unwrapLoginFieldLeaf(fullPath)
 	if leaf == "id" {
-		if isJSONRPC {
-			return false
+		if br := strings.LastIndexByte(fullPath, '['); br > 0 && strings.HasSuffix(fullPath, "]") {
+			return isAllowedLoginIDParent(fullPath[:br])
 		}
-		// Only top-level "id" or user-object "<user|account|member|auth|login>.id"
-		// counts as a user field; nested "terminal.id" stays non-user.
-		if !strings.Contains(fullPath, ".") {
-			return true
+		if dot := strings.LastIndexByte(fullPath, '.'); dot > 0 {
+			return isAllowedLoginIDParent(fullPath[:dot])
 		}
-		parent := fullPath[:strings.LastIndexByte(fullPath, '.')]
-		switch unwrapLoginFieldLeaf(parent) {
-		case "user", "account", "member", "auth", "login", "principal", "credentials", "params":
-			return true
-		}
-		return false
+		return !isJSONRPC
 	}
 	switch leaf {
 	case "username", "user", "usr", "userid", "user_id", "user_name",
 		"email", "mail", "email_address", "emailaddress",
-		"login", "login_id", "loginid", "loginname", "log",
+		"login", "login_id", "loginid", "loginname", "login_name", "log",
 		"identifier", "os_username",
+		"client_id", "clientid",
 		"account", "account_id", "accountid", "principal",
 		"subject", "sub", "uid", "handle", "member",
 		"member_id", "memberid", "name", "j_username", "_username",
@@ -607,8 +734,34 @@ func isTenantLoginBodyField(lowKey string) bool {
 		leaf == "domain" || leaf == "realm" || leaf == "company" || leaf == "db" || leaf == "database"
 }
 
-func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out map[string]string, hasBodyUser, hasOneTimeSecret, maskedIdentity *bool, depth int) {
-	if depth > 6 || *maskedIdentity {
+type loginKeyParseState struct {
+	fields               map[string]string
+	secretHashes         map[string]string
+	passcodeKeys         []string
+	hasBodyUser          bool
+	hasNonSharedBodyUser bool
+	hasPasswordField     bool
+	hasOneTimeSecret     bool
+	maskedIdentity       bool
+	maskedSecret         bool
+}
+
+func scalarStringValue(v any) (string, bool) {
+	switch tv := v.(type) {
+	case string:
+		s := strings.TrimSpace(tv)
+		return s, s != ""
+	case json.Number:
+		s := strings.TrimSpace(tv.String())
+		return s, s != ""
+	case float64:
+		return fmt.Sprintf("%g", tv), true
+	}
+	return "", false
+}
+
+func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, st *loginKeyParseState, depth int) {
+	if depth > 6 || st.maskedIdentity {
 		return
 	}
 	obj, ok := v.(map[string]any)
@@ -620,15 +773,41 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out m
 		if low == "" {
 			continue
 		}
+		path := low
+		if prefix != "" {
+			path = prefix + "." + low
+		}
 		if isOneTimeSecretField(low) {
-			*hasOneTimeSecret = true
+			if _, nonEmpty := scalarStringValue(child); nonEmpty {
+				st.hasOneTimeSecret = true
+			}
+			continue
+		}
+		if isStaticSecretLoginField(low) {
+			if s, nonEmpty := scalarStringValue(child); nonEmpty {
+				if isPasswordLoginField(low) {
+					st.hasPasswordField = true
+				}
+				if models.LooksMaskedLoginValue(s) {
+					st.maskedSecret = true
+				} else {
+					st.secretHashes[path] = hashLoginSecretValue(s)
+				}
+			}
+			continue
 		}
 		if isVolatileOrSecretLoginKey(low, isJSONRPC, depth) {
 			continue
 		}
-		path := low
-		if prefix != "" {
-			path = prefix + "." + low
+		if low == "query" {
+			if s, nonEmpty := scalarStringValue(child); nonEmpty {
+				if models.LooksMaskedLoginValue(s) {
+					st.maskedSecret = true
+				} else {
+					st.secretHashes[path] = hashLoginSecretValue(s)
+				}
+			}
+			continue
 		}
 		hashedPin := isHashedSecretIdentityField(low)
 		switch tv := child.(type) {
@@ -639,18 +818,24 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out m
 			}
 			if models.LooksMaskedLoginValue(s) {
 				if hashedPin || isRecognizedLoginUserField(path, isJSONRPC) || isTenantLoginBodyField(low) {
-					*maskedIdentity = true
+					st.maskedIdentity = true
 					return
 				}
 				continue
 			}
 			if hashedPin {
-				out[path] = hashLoginSecretValue(s)
+				st.fields[path] = hashLoginSecretValue(s)
+				if unwrapLoginFieldLeaf(low) == "passcode" {
+					st.passcodeKeys = append(st.passcodeKeys, path)
+				}
 				continue
 			}
-			out[path] = s
+			st.fields[path] = s
 			if isRecognizedLoginUserField(path, isJSONRPC) {
-				*hasBodyUser = true
+				st.hasBodyUser = true
+				if !isSharedAccountLoginField(path) {
+					st.hasNonSharedBodyUser = true
+				}
 			}
 		case json.Number:
 			s := strings.TrimSpace(tv.String())
@@ -658,46 +843,58 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out m
 				continue
 			}
 			if hashedPin {
-				out[path] = hashLoginSecretValue(s)
+				st.fields[path] = hashLoginSecretValue(s)
+				if unwrapLoginFieldLeaf(low) == "passcode" {
+					st.passcodeKeys = append(st.passcodeKeys, path)
+				}
 				continue
 			}
-			out[path] = s
+			st.fields[path] = s
 			if isRecognizedLoginUserField(path, isJSONRPC) {
-				*hasBodyUser = true
+				st.hasBodyUser = true
+				if !isSharedAccountLoginField(path) {
+					st.hasNonSharedBodyUser = true
+				}
 			}
 		case float64:
 			s := fmt.Sprintf("%g", tv)
 			if hashedPin {
-				out[path] = hashLoginSecretValue(s)
+				st.fields[path] = hashLoginSecretValue(s)
+				if unwrapLoginFieldLeaf(low) == "passcode" {
+					st.passcodeKeys = append(st.passcodeKeys, path)
+				}
 				continue
 			}
-			out[path] = s
+			st.fields[path] = s
 			if isRecognizedLoginUserField(path, isJSONRPC) {
-				*hasBodyUser = true
+				st.hasBodyUser = true
+				if !isSharedAccountLoginField(path) {
+					st.hasNonSharedBodyUser = true
+				}
 			}
 		case bool:
 			if tv {
-				out[path] = "true"
+				st.fields[path] = "true"
 			} else {
-				out[path] = "false"
+				st.fields[path] = "false"
 			}
 		case map[string]any:
-			collectJSONLoginIdentityScalars(path, tv, isJSONRPC, out, hasBodyUser, hasOneTimeSecret, maskedIdentity, depth+1)
+			collectJSONLoginIdentityScalars(path, tv, isJSONRPC, st, depth+1)
 		}
 	}
 }
 
 func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 	normHost := models.NormalizeLoginWallHost(host)
-	fields := make(map[string]string, 4)
+	st := loginKeyParseState{
+		fields:       make(map[string]string, 4),
+		secretHashes: make(map[string]string, 2),
+	}
 	hasAuthUser := false
-	hasBodyUser := false
-	hasOneTimeSecret := false
-	maskedIdentity := false
 	for k, v := range hdrs {
 		if strings.EqualFold(strings.TrimSpace(k), "authorization") {
 			if u := models.ReadableLoginUser("authorization", v); u != "" {
-				fields["\x01auth"] = u
+				st.fields["\x01auth"] = u
 				hasAuthUser = true
 			}
 		}
@@ -717,7 +914,13 @@ func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 				_, hasMethod := obj["method"]
 				_, hasParams := obj["params"]
 				isJSONRPC := hasJRPC || (hasMethod && hasParams)
-				collectJSONLoginIdentityScalars("", obj, isJSONRPC, fields, &hasBodyUser, &hasOneTimeSecret, &maskedIdentity, 0)
+				collectJSONLoginIdentityScalars("", obj, isJSONRPC, &st, 0)
+			}
+		} else if trimmed[0] == '<' {
+			if models.LooksMaskedLoginValue(trimmed) {
+				st.maskedSecret = true
+			} else {
+				st.secretHashes["\x01xml"] = hashLoginSecretValue(trimmed)
 			}
 		} else if vals, err := url.ParseQuery(trimmed); err == nil {
 			for k, vs := range vals {
@@ -725,46 +928,91 @@ func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 				if low == "" || len(vs) == 0 {
 					continue
 				}
+				v := strings.TrimSpace(vs[0])
 				if isOneTimeSecretField(low) {
-					hasOneTimeSecret = true
+					if v != "" {
+						st.hasOneTimeSecret = true
+					}
+					continue
+				}
+				if isStaticSecretLoginField(low) {
+					if v != "" {
+						if isPasswordLoginField(low) {
+							st.hasPasswordField = true
+						}
+						if models.LooksMaskedLoginValue(v) {
+							st.maskedSecret = true
+						} else {
+							st.secretHashes[low] = hashLoginSecretValue(v)
+						}
+					}
+					continue
 				}
 				if isVolatileOrSecretLoginKey(low, false, 0) {
 					continue
 				}
-				v := strings.TrimSpace(vs[0])
 				if v == "" {
 					continue
 				}
 				hashedPin := isHashedSecretIdentityField(low)
 				if models.LooksMaskedLoginValue(v) {
 					if hashedPin || isRecognizedLoginUserField(low, false) || isTenantLoginBodyField(low) {
-						maskedIdentity = true
+						st.maskedIdentity = true
 						break
 					}
 					continue
 				}
 				if hashedPin {
-					fields[low] = hashLoginSecretValue(v)
+					st.fields[low] = hashLoginSecretValue(v)
+					if unwrapLoginFieldLeaf(low) == "passcode" {
+						st.passcodeKeys = append(st.passcodeKeys, low)
+					}
 					continue
 				}
-				fields[low] = v
+				st.fields[low] = v
 				if isRecognizedLoginUserField(low, false) {
-					hasBodyUser = true
+					st.hasBodyUser = true
+					if !isSharedAccountLoginField(low) {
+						st.hasNonSharedBodyUser = true
+					}
 				}
 			}
 		}
 	}
-	if maskedIdentity || (hasOneTimeSecret && !hasBodyUser) || (!hasBodyUser && !hasAuthUser) || len(fields) == 0 {
+	if st.hasPasswordField {
+		for _, pk := range st.passcodeKeys {
+			delete(st.fields, pk)
+		}
+	}
+	if st.maskedIdentity {
 		return ""
 	}
-	keys := make([]string, 0, len(fields))
-	for k := range fields {
+	if st.hasOneTimeSecret && (!st.hasBodyUser || (!st.hasNonSharedBodyUser && !st.hasPasswordField)) {
+		return ""
+	}
+	if !st.hasBodyUser {
+		if st.maskedSecret {
+			return ""
+		}
+		if len(st.secretHashes) > 0 {
+			for k, v := range st.secretHashes {
+				st.fields[k] = v
+			}
+		} else if !hasAuthUser {
+			return ""
+		}
+	}
+	if len(st.fields) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(st.fields))
+	for k := range st.fields {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
-		parts = append(parts, k+"="+fields[k])
+		parts = append(parts, k+"="+st.fields[k])
 	}
 	return normHost + "\x00" + strings.Join(parts, "\x00")
 }
@@ -920,31 +1168,44 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 	}
 	cache := loginWallCacheFor(db)
 	cacheKey := loginWallCacheKey{kind: kind, gen: gen, sched: sched}
+	var ownedBuild *loginWallBuild
 	if cache != nil && hasGen && KeptGeneration(gen) {
-		if cached, ok := cache.get(cacheKey); ok {
-			return cached
+		for {
+			cached, wait, owned := cache.getOrStartBuild(cacheKey)
+			if cached != nil {
+				return cached
+			}
+			if wait != nil {
+				<-wait.done
+				if wait.idx != nil {
+					return wait.idx
+				}
+				if wait.noCache {
+					break
+				}
+				continue
+			}
+			ownedBuild = owned
+			break
 		}
+	}
+
+	buildFinished := false
+	if ownedBuild != nil {
+		defer func() {
+			if !buildFinished {
+				cache.finishBuild(cacheKey, ownedBuild, nil, false, true)
+			}
+		}()
 	}
 
 	idx := models.NewLoginWallIndex(sched)
 	var issuers map[string]string
 	whole := false
 
-	// Prefer RangeAllRecordedSet (covers both resident and disk-spilled sets).
-	tryAll := func(target MockMemDb) bool {
-		if target == nil {
-			return false
-		}
-		ok, err := RangeAllRecordedSet(target, func(_ string, load func() (*models.Mock, error)) bool {
-			mk, lerr := load()
-			if lerr != nil || mk == nil || mk.Kind != kind {
-				return true
-			}
-			addMockToLoginWallIndex(idx, &issuers, mk, kind)
-			return true
-		})
-		return err == nil && ok
-	}
+	// Prefer RangeRecordedSet(kind) first so non-matching protocol recordings
+	// are never decoded from disk; fall back to RangeAllRecordedSet only when
+	// no per-kind ranger is wired.
 	tryKind := func(target MockMemDb) bool {
 		if target == nil {
 			return false
@@ -959,14 +1220,32 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 		})
 		return err == nil && ok
 	}
+	tryAll := func(target MockMemDb) bool {
+		if target == nil {
+			return false
+		}
+		ok, err := RangeAllRecordedSet(target, func(_ string, load func() (*models.Mock, error)) bool {
+			mk, lerr := load()
+			if lerr != nil || mk == nil || mk.Kind != kind {
+				return true
+			}
+			addMockToLoginWallIndex(idx, &issuers, mk, kind)
+			return true
+		})
+		return err == nil && ok
+	}
 
-	if tryAll(db) || (root != db && tryAll(root)) {
+	if tryKind(db) || (root != db && tryKind(root)) {
 		whole = true
-	} else if tryKind(db) || (root != db && tryKind(root)) {
+	} else if tryAll(db) || (root != db && tryAll(root)) {
 		whole = true
 	}
 
 	if !whole {
+		if ownedBuild != nil {
+			buildFinished = true
+			cache.finishBuild(cacheKey, ownedBuild, nil, false, true)
+		}
 		for _, pool := range fallbackPools {
 			for _, mk := range pool {
 				addMockToLoginWallIndex(idx, &issuers, mk, kind)
@@ -991,15 +1270,25 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 	}
 
 	idx.Finalize()
+	storeInCache := false
 	if cache != nil && hasGen && KeptGeneration(gen) {
 		curGen, curOK := RecordedSetGenOf(db)
 		if (!curOK || curGen == 0) && root != nil && root != db {
 			curGen, curOK = RecordedSetGenOf(root)
 		}
 		if !curOK || curGen == 0 || curGen == gen {
-			cache.set(cacheKey, idx)
-			WhenRestaged(root, loginWallSlot{}, cache.reset)
+			storeInCache = true
 		}
+	}
+	needHook := false
+	if ownedBuild != nil {
+		buildFinished = true
+		needHook = cache.finishBuild(cacheKey, ownedBuild, idx, storeInCache, false)
+	}
+	if needHook {
+		WhenRestaged(root, loginWallSlot{}, func() {
+			cache.resetIfGenMoved(root)
+		})
 	}
 	return idx
 }
