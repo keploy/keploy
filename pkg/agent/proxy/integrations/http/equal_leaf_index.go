@@ -26,6 +26,7 @@ import (
 	"unsafe"
 	"weak"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -966,7 +967,7 @@ func (lc *leafCollector) emitScalarLeaf(kind byte, path string, val string, isNu
 }
 
 func (lc *leafCollector) emitScalarBytesLeaf(kind byte, path string, val []byte) {
-	if len(val) >= 8 && len(val) <= equalLeafMaxTimestampLen {
+	if len(val) >= 7 && len(val) <= equalLeafMaxTimestampLen {
 		s := unsafe.String(unsafe.SliceData(val), len(val))
 		if dt, ok := classifyDateTimeLeaf(s, false); ok {
 			lc.emitDateTimeLeaf(kind, path, s, dt)
@@ -1025,6 +1026,25 @@ func (lc *leafCollector) emitDateTimeLeaf(kind byte, path string, rawVal string,
 		return
 	}
 	clkUTC := lc.clock.UTC()
+	if dt.isYearMonth {
+		monthDelta := int64((dt.t.Year()*12 + int(dt.t.Month()) - 1) - (clkUTC.Year()*12 + int(clkUTC.Month()) - 1))
+		if monthDelta > 24 || monthDelta < -24 {
+			lc.emitRawDateLeaf(kind, path, rawVal)
+			return
+		}
+		if lc.isRecorded {
+			lc.emitDateDistLeaf(kind, path, 'y', dt.fmtCode, monthDelta, 0)
+			lc.emitRawDateLeaf(kind, path, rawVal)
+			return
+		}
+		if lc.knownFromInbound != nil && lc.knownFromInbound(rawVal) {
+			lc.emitRawDateLeaf(kind, path, rawVal)
+			return
+		}
+		lc.emitDateDistLeaf(kind, path, 'y', dt.fmtCode, monthDelta, 0)
+		lc.emitRawDateLeaf(kind, path, rawVal)
+		return
+	}
 	var dayDelta int64
 	if dt.isDateOnly || dt.isMidnight {
 		valDay := time.Date(dt.t.Year(), dt.t.Month(), dt.t.Day(), 0, 0, 0, 0, time.UTC)
@@ -1092,11 +1112,12 @@ func (lc *leafCollector) emitDateTimeLeaf(kind byte, path string, rawVal string,
 }
 
 type parsedDateTimeLeaf struct {
-	t          time.Time
-	fmtCode    uint8
-	isDateOnly bool
-	isMidnight bool
-	isDateTime bool
+	t           time.Time
+	fmtCode     uint8
+	isDateOnly  bool
+	isYearMonth bool
+	isMidnight  bool
+	isDateTime  bool
 }
 
 const (
@@ -1107,6 +1128,10 @@ const (
 	dtFmtDateDotDMY
 	dtFmtDateNamedDMY
 	dtFmtDateNamedYMD
+	dtFmtYearMonthDash
+	dtFmtYearMonthSlash
+	dtFmtYearMonthDot
+	dtFmtYearMonthUnder
 	dtFmtCompactDateHour
 	dtFmtRFC3339
 	dtFmtISOSecond
@@ -1131,7 +1156,28 @@ func equalLeafAllDigits(s string) bool {
 
 func classifyDateTimeLeaf(s string, isNumeric bool) (parsedDateTimeLeaf, bool) {
 	n := len(s)
-	if n < 8 || n > equalLeafMaxTimestampLen {
+	if n < 7 || n > equalLeafMaxTimestampLen {
+		return parsedDateTimeLeaf{}, false
+	}
+	if !isNumeric && n == 7 {
+		if y, mo, sep, ok := dynamicval.ParseYearMonthToken(s); ok {
+			var code uint8
+			switch sep {
+			case '-':
+				code = dtFmtYearMonthDash
+			case '/':
+				code = dtFmtYearMonthSlash
+			case '.':
+				code = dtFmtYearMonthDot
+			case '_':
+				code = dtFmtYearMonthUnder
+			}
+			return parsedDateTimeLeaf{
+				t:           time.Date(y, time.Month(mo), 1, 0, 0, 0, 0, time.UTC),
+				fmtCode:     code,
+				isYearMonth: true,
+			}, true
+		}
 		return parsedDateTimeLeaf{}, false
 	}
 
