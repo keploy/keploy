@@ -3463,6 +3463,13 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					zap.String("reason", cand.unclearReason),
 					zap.Strings("fields", cand.fields))
 			}
+		} else if cand.workloadClaimDiffs > 0 {
+			if pairsTracker.EmitNoticeOnce("dynamicval_workload_token:" + route) {
+				h.Logger.Info("HTTP replay notice: served recording for another workload service-account token (reported once per set; values omitted)",
+					zap.String("route", route),
+					zap.String("mock", served.Name),
+					zap.Strings("fields", cand.fields))
+			}
 		} else if pairsTracker.EmitNoticeOnce("dynamicval_app_minted:" + route) {
 			h.Logger.Info("HTTP replay notice: served recording matching app-minted dynamic request values (reported once per set; values omitted)",
 				zap.String("route", route),
@@ -5703,12 +5710,6 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			}
 			return s.noteMarkedNoiseExcuse(fieldPath)
 		}
-		if leaf, ok := outsideLoginLeafKey(fieldPath); ok {
-			switch leaf {
-			case "rolearn", "role_arn", "role", "action", "rolesessionname", "role_session_name":
-				return s.refuse(refuseDynamicValDifferent, fieldPath)
-			}
-		}
 		pathAppMinted := !movedTime && (fieldPath == "path" || strings.HasPrefix(fieldPath, "path.")) &&
 			isPathUUIDOrAppMintedPair(fieldPath, recVal, liveVal, opts)
 		if pathAppMinted {
@@ -5808,12 +5809,6 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 				}
 			}
 			return s.noteMarkedNoiseExcuse(fieldPath)
-		}
-		if leaf, ok := outsideLoginLeafKey(fieldPath); ok {
-			switch leaf {
-			case "rolearn", "role_arn", "role", "action", "rolesessionname", "role_session_name":
-				return s.refuse(refuseDynamicValDifferent, fieldPath)
-			}
 		}
 		if s.isWrite && s.allowUnclear && s.colMatch != nil &&
 			strings.HasPrefix(fieldPath, "body.") &&

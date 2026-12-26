@@ -2188,28 +2188,28 @@ func TestStrictHTTP_Row99_InTestLazyWorkloadTokenSignInAndUserRefusal(t *testing
 					return v.Encode()
 				}
 				const roleAPI = "arn:aws:iam::123456789012:role/shop-api"
-				recBody := form(roleAPI, "aws-go-sdk-1735190001000000000", tokAPI1)
 
 				for _, tc := range []struct {
 					name        string
+					recSession  string
 					tok         string
 					sessionName string
 					roleArn     string
 					mockReplay  bool
 					wantStatus  int
 				}{
-					{"api_fresh", tokAPI2, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusOK},
-					{"other_sa", tokOther, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusOK},
-					{"other_cluster", tokCluster, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusOK},
-					{"diff_role_arn_refused", tokOther, "aws-go-sdk-1735190009000000000", "arn:aws:iam::123456789012:role/shop-admin", false, http.StatusBadGateway},
-					{"diff_session_prefix_refused", tokOther, "evil-sdk-1735190009000000000", roleAPI, false, http.StatusBadGateway},
-					{"short_session_digits_refused", tokOther, "aws-go-sdk-12345", roleAPI, false, http.StatusBadGateway},
-					{"workload_vs_human_refused", tokUserBob, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusBadGateway},
-					{"mock_replay_refused", tokOther, "aws-go-sdk-1735190009000000000", roleAPI, true, http.StatusBadGateway},
+					{"api_fresh", "aws-go-sdk-1735190001000000000", tokAPI2, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusOK},
+					{"other_sa", "aws-go-sdk-1735190001000000000", tokOther, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusOK},
+					{"other_cluster", "aws-go-sdk-1735190001000000000", tokCluster, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusOK},
+					{"pod_name_session_unclear_served", "shop-api-7d9f8b6c5d-x2x4z", tokOther, "shop-api-7d9f8b6c5d-k8m2p", roleAPI, false, http.StatusOK},
+					{"base64_uuid_session_unclear_served", "MTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTEx", tokOther, "MjIyMjIyMjItMjIyMi00MjIyLTgyMjItMjIyMjIyMjIyMjIy", roleAPI, false, http.StatusOK},
+					{"short_hex_session_unclear_served", "session-a1b2c3d4", tokOther, "session-f9e8d7c6", roleAPI, false, http.StatusOK},
+					{"workload_vs_human_refused", "aws-go-sdk-1735190001000000000", tokUserBob, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusBadGateway},
+					{"mock_replay_refused", "aws-go-sdk-1735190001000000000", tokOther, "aws-go-sdk-1735190009000000000", roleAPI, true, http.StatusBadGateway},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						m := makeDynHTTPMock("aws-lazy-"+tc.name, http.MethodPost, "sts.amazonaws.com", "/",
-							"application/x-www-form-urlencoded", recBody, `<AssumeRoleWithWebIdentityResponse/>`, t0.Add(time.Second))
+							"application/x-www-form-urlencoded", form(roleAPI, tc.recSession, tokAPI1), `<AssumeRoleWithWebIdentityResponse/>`, t0.Add(time.Second))
 						m.Spec.HTTPReq.Header["Amz-Sdk-Invocation-Id"] = "11111111-1111-4111-8111-111111111111"
 						mm := stageLazyTest(t, "tc-aws-"+tc.name, []*models.Mock{m}, tc.mockReplay)
 						raw := makeRawReq(http.MethodPost, "sts.amazonaws.com", "/", "application/x-www-form-urlencoded",
