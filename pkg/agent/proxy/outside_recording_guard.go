@@ -124,7 +124,7 @@ func (m *MockManager) BeforeFirstTest() bool {
 		return false
 	}
 	if v := m.activeReadView(); v != nil {
-		return v.test == "" && v.atAppStart && !m.exact.fired.Load()
+		return v.test == "" && v.atAppStart
 	}
 	return !m.IsTestWindowActive() && !m.HasAnyTestOrScopeFired()
 }
@@ -218,7 +218,7 @@ func (h *heldScope) BeforeFirstTest() bool {
 		return false
 	}
 	if v := h.readView(); v != nil {
-		return v.test == "" && v.atAppStart && !h.MockManager.exact.fired.Load()
+		return v.test == "" && v.atAppStart
 	}
 	return h.MockManager.BeforeFirstTest()
 }

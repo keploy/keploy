@@ -4936,7 +4936,8 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	m.lockRound()
 	r := &m.exact.round
 	r.boundary("a view was installed")
-	v.atAppStart = v.test == "" && !m.exact.fired.Load()
+	wasFired := m.exact.fired.Load()
+	v.atAppStart = v.test == "" && !wasFired
 	v.round = r.gen
 	v.installed = integrations.RoundAt{Epoch: m.stagingEpoch.Load(), Gen: r.gen, Bounds: r.bounds}
 	m.exact.shared.of(v, w, m.background.Load().at(v.installed.Epoch))
@@ -4954,7 +4955,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		psp.bg, psp.workerOrder = v.bg, v.workerOrder
 		psp.round, psp.installed = v.round, v.installed
 		psp.scope, psp.scoped = v.scope, v.scoped
-		psp.atAppStart = !m.exact.fired.Load()
+		psp.atAppStart = !wasFired
 		if len(psp.owned) > 0 {
 			psp.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", psp.owned, nil)
 		}
