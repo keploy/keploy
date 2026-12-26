@@ -65,7 +65,7 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || m.TestModeInfo.Concurrent {
+		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 			continue
 		}
 		if _, dup := seen[m]; dup {
@@ -182,8 +182,8 @@ func isNoiseDetectDynamicScalar(path, recStr, liveStr string, opts dynamicval.Op
 	}
 	callOpts := opts
 	callOpts.FieldName = path
-	verdict, _, _ := dynamicval.MatchValueVerdict(recStr, liveStr, callOpts)
-	return verdict == dynamicval.VerdictAppMinted
+	verdict, kind, _ := dynamicval.MatchValueVerdict(recStr, liveStr, callOpts)
+	return verdict == dynamicval.VerdictAppMinted || (verdict == dynamicval.VerdictUnclear && kind == dynamicval.KindMeasured)
 }
 
 func verifyJSONDetectedDynamicOnly(recBody, liveBody []byte, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, opts dynamicval.Options) bool {
@@ -636,7 +636,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 		excAbsentNames = excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(picked), n.absentNameOK(), n.effectiveAbsentBucket(ctx))
 	}
 	claimDetected := detectedByMock[picked]
-	if picked.TestModeInfo.Concurrent || len(excAbsentNames) > 0 || hasHeaderFallbackDiff(input, live, picked, n) {
+	if len(excAbsentNames) > 0 || (memberMatch != nil && (picked.TestModeInfo.Concurrent || hasHeaderFallbackDiff(input, live, picked, n))) {
 		claimDetected = nil
 	}
 
@@ -719,6 +719,19 @@ type strictValueNoiseCandidate struct {
 	changedVals map[string][]changedScalarPair // exactPath -> all differing (rec, live) scalar pairs
 }
 
+// isOutsideOpenTestForNoiseLearn reports whether the current call is outside
+// any open test, honoring both outsideTestPinned(ctx) (default mode) and the
+// exact SequenceView (sv.Test == "", even under KEPLOY_PROVEN=1).
+func isOutsideOpenTestForNoiseLearn(ctx context.Context, mockDb integrations.MockMemDb) bool {
+	if outsideCall, _ := outsideTestPinned(ctx); outsideCall {
+		return true
+	}
+	if sv, exact := integrations.SequenceViewOf(mockDb); exact && sv.Test == "" {
+		return true
+	}
+	return false
+}
+
 // strictNoiseDetectValueFits runs ONLY when --mock-noise-detection is ON,
 // --mock-noise-strict is OFF, and strict matching (including dynamicval and
 // last-door) would otherwise refuse the call. It serves and persists
@@ -736,20 +749,6 @@ type strictValueNoiseCandidate struct {
 //   - cardinality holds: either exactly one recording it can mean, or several
 //     unused recordings that all belong to the open test and differ in the
 //     exact same field set (served in recorded order).
-//
-// isOutsideOpenTestForNoiseLearn reports whether the current call is outside
-// any open test, honoring both outsideTestPinned(ctx) (default mode) and the
-// exact SequenceView (sv.Test == "", even under KEPLOY_PROVEN=1).
-func isOutsideOpenTestForNoiseLearn(ctx context.Context, mockDb integrations.MockMemDb) bool {
-	if outsideCall, _ := outsideTestPinned(ctx); outsideCall {
-		return true
-	}
-	if sv, exact := integrations.SequenceViewOf(mockDb); exact && sv.Test == "" {
-		return true
-	}
-	return false
-}
-
 func strictNoiseDetectValueFits(
 	ctx context.Context,
 	input *req,
@@ -788,7 +787,7 @@ func strictNoiseDetectValueFits(
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
-		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || m.TestModeInfo.Concurrent {
+		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 			continue
 		}
 		if _, dup := seen[m]; dup {
@@ -1167,7 +1166,7 @@ func isNoiseLearnBlockedKey(path string) bool {
 			"client", "clientid", "client_id",
 			"auth", "credential", "credentials", "session",
 			"token", "secret", "password", "passwd", "apikey", "api_key",
-			"sig", "signature", "hmac", "x-amz-signature", "x-amz-credential", "x-amz-security-token":
+			"sig", "signature", "hmac", "x_amz_signature", "x_amz_credential", "x_amz_security_token":
 			return true
 		}
 	}
@@ -1605,7 +1604,7 @@ func learnedNoiseForDynamicUnclearPick(
 		return nil
 	}
 	if baseOpts.IndexIncomplete || len(baseOpts.SkippedBodies) > 0 ||
-		cand.hasClockMismatch || cand.hasTimeDiff || cand.allTimeDiffs ||
+		cand.hasClockMismatch ||
 		cand.unclearInURL || cand.unclearInPath ||
 		len(cand.fields) == 0 {
 		return nil
@@ -1637,19 +1636,25 @@ func learnedNoiseForDynamicUnclearPick(
 	if !ok || len(detected) == 0 || len(changedVals) == 0 {
 		return nil
 	}
-	// Every differing scalar in the body must be multi-word free-text prose on
-	// BOTH recorded and live sides; numbered IDs (e.g. "ord-12345") or mixed
-	// bodies (e.g. note + order_ref) fail closed here.
-	for _, pairs := range changedVals {
+	// Every differing scalar in the body must be either multi-word free-text
+	// prose on BOTH sides or an app-made/measured value (UUID/timestamp/duration);
+	// numbered IDs (e.g. "ord-12345") or mixed prose+ID bodies fail closed here.
+	opts := baseOpts
+	opts.RecordedAt = recordedTimestampOf(picked)
+	for path, pairs := range changedVals {
 		if len(pairs) == 0 {
 			return nil
 		}
 		for _, pair := range pairs {
 			rs, rOK := pair.rec.(string)
 			ls, lOK := pair.live.(string)
-			if !rOK || !lOK || !isLearnProseFreeText(rs) || !isLearnProseFreeText(ls) {
-				return nil
+			if rOK && lOK && isLearnProseFreeText(rs) && isLearnProseFreeText(ls) {
+				continue
 			}
+			if isNoiseDetectDynamicScalar(path, scalarText(pair.rec), scalarText(pair.live), opts) {
+				continue
+			}
+			return nil
 		}
 	}
 	sameRoute, complete, err := collectSameRouteRecordedHTTPMocks(ctx, input, pool, mockDb, n)

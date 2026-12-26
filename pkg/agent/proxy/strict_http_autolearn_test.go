@@ -652,5 +652,171 @@ func TestStrictHTTP_AutoLearnValueNoise_AndRefusalHint(t *testing.T) {
 				t.Fatalf("neighx concurrent neighbour mock must never persist ReqBodyNoise, got %v", got)
 			}
 		})
+
+		// App-made body values must still learn and persist ReqBodyNoise when
+		// Authorization (SigV4 or rotated same-user JWT) or Idempotency-Key
+		// changes per call, so a subsequent --mock-noise-strict replay serves 200.
+		t.Run("learn_then_strict_sigv4_idempotency_key_and_rotated_jwt", func(t *testing.T) {
+			recTS := t0.Format(time.RFC3339Nano)
+			liveTS := time.Now().UTC().Format(time.RFC3339Nano)
+			cases := []struct {
+				name       string
+				headerKey  string
+				recHdrVal  string
+				liveHdrVal string
+			}{
+				{
+					name:       "aws_sigv4",
+					headerKey:  "Authorization",
+					recHdrVal:  "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261225/us-east-1/dynamodb/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					liveHdrVal: "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261226/us-east-1/dynamodb/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				},
+				{
+					name:       "idempotency_key",
+					headerKey:  "Idempotency-Key",
+					recHdrVal:  "11111111-1111-4111-8111-111111111111",
+					liveHdrVal: "22222222-2222-4222-8222-222222222222",
+				},
+				{
+					name:       "rotated_jwt",
+					headerKey:  "Authorization",
+					recHdrVal:  "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEiLCJleHAiOjE3MDAwMDAwMDF9.sig111111111111111111111111",
+					liveHdrVal: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEiLCJleHAiOjE4MDAwMDAwMDJ9.sig222222222222222222222222",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					h := httpint.New(zap.NewNop())
+					recBody := fmt.Sprintf(`{"request_id":"9a4f8a60-fc71-4e31-a910-3a1554e8e744","at":%q,"sku":"A1"}`, recTS)
+					liveBody := fmt.Sprintf(`{"request_id":"c2b8e4d1-7f3a-4b92-8c61-7e50d2a19f08","at":%q,"sku":"A1"}`, liveTS)
+					m := makeExactHTTPMock("m-"+tc.name, http.MethodPost, "127.0.0.1:8097", "/v1/orders", "application/json", recBody, `{"ok":1}`, t0)
+					m.Spec.HTTPReq.Header[tc.headerKey] = tc.recHdrVal
+
+					mm := stageNoiseDetectMM(t, "tc-"+tc.name, []*models.Mock{m}, t0)
+					liveReq := []byte(fmt.Sprintf("POST /v1/orders HTTP/1.1\r\nHost: 127.0.0.1:8097\r\nUser-Agent: Go-http-client/1.1\r\nContent-Type: application/json\r\n%s: %s\r\nContent-Length: %d\r\n\r\n%s",
+						tc.headerKey, tc.liveHdrVal, len(liveBody), liveBody))
+
+					st1, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true}, liveReq)
+					if st1 != http.StatusOK {
+						t.Fatalf("learn run expected 200, got %d", st1)
+					}
+					learned := consumedReqBodyNoiseByName(mm, m.Name)
+					if _, ok := learned["body.request_id"]; !ok {
+						t.Fatalf("expected body.request_id learned with %s rotation, got %v", tc.headerKey, learned)
+					}
+
+					// Pass 2: --mock-noise-strict with learned ReqBodyNoise must serve 200.
+					mStrict := *m
+					mStrict.Spec.ReqBodyNoise = learned
+					mmStrict := stageNoiseDetectMM(t, "tc-"+tc.name+"-strict", []*models.Mock{&mStrict}, t0)
+					st2, _, _ := sendRawHTTPWithOpts(t, h, mmStrict, models.OutgoingOptions{MockNoiseStrict: true}, liveReq)
+					if st2 != http.StatusOK {
+						t.Fatalf("strict run after learning with %s expected 200, got %d", tc.headerKey, st2)
+					}
+				})
+			}
+		})
+
+		// Overlapping tests' shared recordings must still learn app-made body
+		// values (UUID/timestamp) so --mock-noise-strict serves 200.
+		t.Run("learn_then_strict_concurrent_shared_app_made_uuid", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			recBody := `{"request_id":"9a4f8a60-fc71-4e31-a910-3a1554e8e744","sku":"A1"}`
+			liveBody := `{"request_id":"d4e7f129-3b65-4a88-9e12-6f0c84b3a715","sku":"A1"}`
+			mShared := makeExactHTTPMock("conc-appmade", http.MethodPost, "127.0.0.1:8097", "/v1/shared", "application/json", recBody, `{"ok":1}`, t0)
+
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			seedNoiseDetectOrigin(mm, []*models.Mock{mShared})
+			mm.SetMocksWithWindow([]*models.Mock{mShared}, nil, models.BaseTime, t0.Add(time.Hour))
+			mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-conc-app", Start: t0, End: t0.Add(5 * time.Second)}})
+			mm.ServeExactPool(models.PoolKeyNone, nil)
+			mm.ServeExactTestConcurrent("tc-conc-app", nil, []*models.Mock{mShared})
+
+			liveReq := makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/v1/shared", "application/json", liveBody)
+			st1, _, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{MockNoiseDetection: true}, liveReq)
+			if st1 != http.StatusOK {
+				t.Fatalf("concurrent shared app-made learn run expected 200, got %d", st1)
+			}
+			learned := consumedReqBodyNoiseByName(mm, "conc-appmade")
+			if _, ok := learned["body.request_id"]; !ok {
+				t.Fatalf("expected body.request_id learned on shared overlapping recording, got %v", learned)
+			}
+
+			mStrict := *mShared
+			mStrict.Spec.ReqBodyNoise = learned
+			mmStrict := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mmStrict.Close)
+			mmStrict.ResetForReplaySession()
+			mmStrict.ArmSetFence()
+			seedNoiseDetectOrigin(mmStrict, []*models.Mock{&mStrict})
+			mmStrict.SetMocksWithWindow([]*models.Mock{&mStrict}, nil, models.BaseTime, t0.Add(time.Hour))
+			mmStrict.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-conc-app-strict", Start: t0, End: t0.Add(5 * time.Second)}})
+			mmStrict.ServeExactPool(models.PoolKeyNone, nil)
+			mmStrict.ServeExactTestConcurrent("tc-conc-app-strict", nil, []*models.Mock{&mStrict})
+
+			st2, _, _ := sendRawHTTPWithOpts(t, h, mmStrict, models.OutgoingOptions{MockNoiseStrict: true}, liveReq)
+			if st2 != http.StatusOK {
+				t.Fatalf("strict run on concurrent shared app-made recording expected 200, got %d", st2)
+			}
+		})
+
+		// Measured fields (duration_ms) alongside app-made UUID and timestamp,
+		// as well as multi-word prose alongside UUID, must learn and serve 200
+		// under --mock-noise-strict.
+		t.Run("learn_then_strict_uuid_with_measured_duration_and_prose", func(t *testing.T) {
+			recTS := t0.Format(time.RFC3339Nano)
+			liveTS := time.Now().UTC().Format(time.RFC3339Nano)
+
+			// Case 1: UUID + timestamp + measured duration_ms.
+			h1 := httpint.New(zap.NewNop())
+			recAudit := fmt.Sprintf(`{"event_id":"9a4f8a60-fc71-4e31-a910-3a1554e8e744","at":%q,"duration_ms":120}`, recTS)
+			liveAudit := fmt.Sprintf(`{"event_id":"f18a2c53-9d04-4e7b-b321-8c94e50a6d27","at":%q,"duration_ms":135}`, liveTS)
+			mAudit := makeExactHTTPMock("m-audit-meas", http.MethodPost, "127.0.0.1:8097", "/audit", "application/json", recAudit, `{"ok":1}`, t0)
+			mm1 := stageNoiseDetectMM(t, "tc-audit-meas", []*models.Mock{mAudit}, t0)
+			liveReq1 := makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/audit", "application/json", liveAudit)
+			st1, _, _ := sendRawHTTPWithOpts(t, h1, mm1, models.OutgoingOptions{MockNoiseDetection: true}, liveReq1)
+			if st1 != http.StatusOK {
+				t.Fatalf("audit measured learn run expected 200, got %d", st1)
+			}
+			learned1 := consumedReqBodyNoiseByName(mm1, "m-audit-meas")
+			for _, wantKey := range []string{"body.event_id", "body.at", "body.duration_ms"} {
+				if _, ok := learned1[wantKey]; !ok {
+					t.Fatalf("expected %s learned on audit measured call, got %v", wantKey, learned1)
+				}
+			}
+			mAuditStrict := *mAudit
+			mAuditStrict.Spec.ReqBodyNoise = learned1
+			mm1Strict := stageNoiseDetectMM(t, "tc-audit-meas-strict", []*models.Mock{&mAuditStrict}, t0)
+			if stS1, _, _ := sendRawHTTPWithOpts(t, h1, mm1Strict, models.OutgoingOptions{MockNoiseStrict: true}, liveReq1); stS1 != http.StatusOK {
+				t.Fatalf("audit measured strict run expected 200, got %d", stS1)
+			}
+
+			// Case 2: UUID + multi-word prose note.
+			h2 := httpint.New(zap.NewNop())
+			recMail := `{"event_id":"9a4f8a60-fc71-4e31-a910-3a1554e8e744","note":"for quiet 101","city":"Pune"}`
+			liveMail := `{"event_id":"e73b5d91-2c48-4f6a-8190-5a2d7c4e9b13","note":"for brisk 202","city":"Pune"}`
+			mMail := makeExactHTTPMock("m-mail-prose", http.MethodPost, "127.0.0.1:8097", "/mail", "application/json", recMail, `{"ok":1}`, t0)
+			mm2 := stageNoiseDetectMM(t, "tc-mail-prose", []*models.Mock{mMail}, t0)
+			liveReq2 := makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/mail", "application/json", liveMail)
+			st2, _, _ := sendRawHTTPWithOpts(t, h2, mm2, models.OutgoingOptions{MockNoiseDetection: true}, liveReq2)
+			if st2 != http.StatusOK {
+				t.Fatalf("mail uuid+prose learn run expected 200, got %d", st2)
+			}
+			learned2 := consumedReqBodyNoiseByName(mm2, "m-mail-prose")
+			for _, wantKey := range []string{"body.event_id", "body.note"} {
+				if _, ok := learned2[wantKey]; !ok {
+					t.Fatalf("expected %s learned on mail uuid+prose call, got %v", wantKey, learned2)
+				}
+			}
+			mMailStrict := *mMail
+			mMailStrict.Spec.ReqBodyNoise = learned2
+			mm2Strict := stageNoiseDetectMM(t, "tc-mail-prose-strict", []*models.Mock{&mMailStrict}, t0)
+			if stS2, _, _ := sendRawHTTPWithOpts(t, h2, mm2Strict, models.OutgoingOptions{MockNoiseStrict: true}, liveReq2); stS2 != http.StatusOK {
+				t.Fatalf("mail uuid+prose strict run expected 200, got %d", stS2)
+			}
+		})
 	})
 }

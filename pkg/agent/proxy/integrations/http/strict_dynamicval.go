@@ -3201,11 +3201,63 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		(n.absentNames != nil || !n.effectiveAbsentBucket(ctx).Empty()) {
 		excAbsentForNoise = excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(picked), n.absentNameOK(), n.effectiveAbsentBucket(ctx))
 	}
-	canPersistNoise := n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() &&
+	canPersistAppMadeNoise := n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() &&
+		len(excAbsentForNoise) == 0
+	canPersistNoise := canPersistAppMadeNoise &&
 		!outsideCall && own != nil && own(picked) && !picked.TestModeInfo.Concurrent &&
 		!integrations.InBackground(mockDb, picked.Name) &&
-		!baseOpts.IndexIncomplete && len(baseOpts.SkippedBodies) == 0 && len(excAbsentForNoise) == 0 &&
+		!baseOpts.IndexIncomplete && len(baseOpts.SkippedBodies) == 0 &&
 		!hasHeaderFallbackDiff(input, live, picked, n)
+	if pickedCand, okCand := candByMock[picked]; okCand && canPersistAppMadeNoise && !pickedCand.hasClockMismatch &&
+		len(pickedCand.fields) > 0 && len(pickedCand.fields) == len(pickedCand.recVals) && len(pickedCand.fields) == len(pickedCand.liveVals) {
+		kn := newStrictKnown(picked, n, nil)
+		clockLegacy := make(map[string]struct{}, len(kn.clocks)*2)
+		for cp := range kn.clocks {
+			clockLegacy[cp] = struct{}{}
+			clockLegacy[collapseClockArrayIndices(cp)] = struct{}{}
+		}
+		opts := baseOpts
+		opts.RecordedAt = recordedTimestampOf(picked)
+		for i, f := range pickedCand.fields {
+			if !strings.HasPrefix(f, "body.") {
+				continue
+			}
+			bare := strings.TrimPrefix(f, "body.")
+			legacy := collapseClockArrayIndices(bare)
+			if pats, ok := n.body.Patterns(bare); ok && len(pats) > 0 {
+				continue
+			}
+			if pats, ok := n.body.Patterns(legacy); ok && len(pats) > 0 {
+				continue
+			}
+			if kn.noiseBarred("body."+bare) || kn.noiseBarred("body."+legacy) {
+				continue
+			}
+			if _, isClock := clockLegacy["body."+bare]; isClock {
+				continue
+			}
+			if _, isClock := clockLegacy["body."+legacy]; isClock {
+				continue
+			}
+			fullKey := "body." + legacy
+			if _, exists := picked.Spec.ReqBodyNoise[fullKey]; exists {
+				continue
+			}
+			if _, exists := picked.Spec.ReqBodyNoise[legacy]; exists {
+				continue
+			}
+			if _, exists := picked.Spec.ReqBodyNoise[bare]; exists {
+				continue
+			}
+			if !isNoiseDetectDynamicScalar(bare, pickedCand.recVals[i], pickedCand.liveVals[i], opts) {
+				continue
+			}
+			if claimNoise == nil {
+				claimNoise = make(map[string][]string, 4)
+			}
+			claimNoise[fullKey] = nil
+		}
+	}
 	if pickedCand, okCand := candByMock[picked]; okCand && pickedCand.hasMarkedNoiseExcuse && len(marks.callKindNoise) > 0 && canPersistNoise {
 		excused := make(map[string]struct{}, len(pickedCand.fields)*3)
 		for _, f := range pickedCand.fields {
