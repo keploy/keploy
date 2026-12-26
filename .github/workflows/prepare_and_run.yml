@@ -842,6 +842,11 @@ jobs:
     # HTTP dependency on 4000, a MySQL default port, records and replays.
     needs: [build-and-upload, upload-latest]
     uses: ./.github/workflows/repeated-headers-linux.yml
+  run_protobuf_http_linux:
+    # Guard: a protobuf response over plain HTTP is compared by field, with
+    # noise, and a changed field is named.
+    needs: [build-and-upload, upload-latest]
+    uses: ./.github/workflows/protobuf-http-linux.yml
   run_interim_responses_linux:
     # Guard: an app's interim (1xx) responses are forwarded to the client and
     # the final response is recorded, in default and --sync record.
@@ -1499,6 +1504,7 @@ jobs:
       - run_held_request_under_load_linux
       - run_startup_mock_capture_linux
       - run_repeated_headers_linux
+      - run_protobuf_http_linux
       - run_interim_responses_linux
       - run_unpublished_port_docker
       - run_golang_docker
@@ -1533,6 +1539,7 @@ jobs:
             "${{ needs.run_held_request_under_load_linux.result }}" \
             "${{ needs.run_startup_mock_capture_linux.result }}" \
             "${{ needs.run_repeated_headers_linux.result }}" \
+            "${{ needs.run_protobuf_http_linux.result }}" \
             "${{ needs.run_interim_responses_linux.result }}" \
             "${{ needs.run_unpublished_port_docker.result }}" \
             "${{ needs.run_golang_docker.result }}" \

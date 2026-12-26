@@ -1,0 +1,63 @@
+name: Protobuf over HTTP (Linux)
+# Guard: a protobuf response over plain HTTP is compared by field, with noise,
+# and a changed field is named (python-linux.sh lists the cases).
+#
+# Runs only the `build` (PR) binary, for record and replay: the published
+# `latest` does not compare one.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: 'The type of runner to use for this job'
+        type: string
+        required: false
+        default: 'ubuntu-latest'
+      jobs_to_run:
+        description: 'Controls which jobs to run. "all" runs everything.'
+        type: string
+        required: false
+        default: 'all'
+
+# keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
+env:
+  KEPLOY_INTERNAL: "1"
+
+jobs:
+  protobuf_http_linux:
+    if: ${{ inputs.jobs_to_run == 'all' }}
+    runs-on: ${{ inputs.runner }}
+    name: protobuf-http (record_build_replay_build)
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: keploy/keploy
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - id: record
+        uses: ./.github/actions/download-binary
+        with:
+          src: build
+
+      - name: Run protobuf-http guard
+        env:
+          RECORD_BIN: ${{ steps.record.outputs.path }}
+          REPLAY_BIN: ${{ steps.record.outputs.path }}
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/workflows/test_workflow_scripts/python/protobuf-http/python-linux.sh"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: protobuf-http-logs
+          path: |
+            .github/workflows/test_workflow_scripts/python/protobuf-http/*.txt
+            .github/workflows/test_workflow_scripts/python/protobuf-http/keploy/
+          if-no-files-found: warn
+          retention-days: 7

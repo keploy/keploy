@@ -7,12 +7,13 @@ import (
 	"unsafe"
 
 	"github.com/protocolbuffers/protoscope"
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
 
-// canonicalizeSame must be canonicalizePair's output for two equal texts,
-// for every order and schema option canonicalizePair reads, so a passing
+// CanonicalizeSame must be CanonicalizePair's output for two equal texts,
+// for every order and schema option CanonicalizePair reads, so a passing
 // message's row is what it always was.
 func TestCanonicalizeSameIsCanonicalizePair(t *testing.T) {
 	bodies := []string{
@@ -27,20 +28,20 @@ func TestCanonicalizeSameIsCanonicalizePair(t *testing.T) {
 	raw := make([]byte, 3000)
 	_, _ = r.Read(raw)
 	bodies = append(bodies, protoscope.Write(append([]byte{0x0a, 0xb8, 0x17}, raw...), protoscope.WriterOptions{}))
-	ords := []canonOrder{
+	ords := []protobuf.Order{
 		{},
-		{unordered: map[string]bool{"5": true}},
-		{packed: map[string]models.GrpcFieldShape{"1": {Kind: models.GrpcFieldScalar, Repeated: true}, "2.3": {Kind: models.GrpcFieldScalar, Repeated: true}}},
+		{Unordered: map[string]bool{"5": true}},
+		{Packed: map[string]models.GrpcFieldShape{"1": {Kind: models.GrpcFieldScalar, Repeated: true}, "2.3": {Kind: models.GrpcFieldScalar, Repeated: true}}},
 	}
 	for bi, b := range bodies {
 		for oi, ord := range ords {
 			for _, keep := range []bool{false, true} {
-				e, a := canonicalizePair(b, b, keep, ord)
+				e, a := protobuf.CanonicalizePair(b, b, keep, ord)
 				if e != a {
-					t.Fatalf("body %d ord %d keep %v: canonicalizePair of equal texts differs: %q vs %q", bi, oi, keep, e, a)
+					t.Fatalf("body %d ord %d keep %v: CanonicalizePair of equal texts differs: %q vs %q", bi, oi, keep, e, a)
 				}
-				if got := canonicalizeSame(b, keep, ord); got != e {
-					t.Fatalf("body %d ord %d keep %v: canonicalizeSame = %q, canonicalizePair = %q", bi, oi, keep, got, e)
+				if got := protobuf.CanonicalizeSame(b, keep, ord); got != e {
+					t.Fatalf("body %d ord %d keep %v: CanonicalizeSame = %q, CanonicalizePair = %q", bi, oi, keep, got, e)
 				}
 			}
 		}

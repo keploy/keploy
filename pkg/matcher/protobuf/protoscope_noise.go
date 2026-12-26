@@ -1,4 +1,4 @@
-package grpc
+package protobuf
 
 import (
 	"maps"
@@ -10,7 +10,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// ProtoscopeNoisePaths are the body noise paths, by field number ("5.9"),
+// NoisePaths are the body noise paths, by field number ("5.9"),
 // that excuse the difference between two protoscope messages as the matcher
 // compared them (a failed GrpcData row's Expected and Actual: noise already
 // taken out, canonicalized). It is how a learner of noise (k8s-proxy's
@@ -18,7 +18,7 @@ import (
 // honours such a path with no schema (body: ["8.2.1"]).
 //
 // A field a noise entry with patterns names stands, where its value matched,
-// as a mark (stripNoisyBlocks) that differs from any value: a value outside
+// as a mark (StripNoisyBlocks) that differs from any value: a value outside
 // the patterns comes back as that field's path, which the caller, holding
 // the entry, refuses as the user's pattern being too narrow; the field
 // missing from one side is a field removed or added.
@@ -26,7 +26,7 @@ import (
 // As matcher.BodyNoiseFromJSONDiff, only a value that drifted under an
 // unchanged schema becomes a path; everything else is skipped with its
 // reason, and the caller leaves the case failed:
-//   - a body with no field-by-field reading (protoscopeFields), or a field
+//   - a body with no field-by-field reading (Fields), or a field
 //     added, removed or of another wire shape: NoiseSkipStructural;
 //   - a repeated field holding more or fewer occurrences (a field one side
 //     holds once and the other more often too):
@@ -95,17 +95,17 @@ import (
 //     elements pair, and is learned as such, as a JSON array of scalars is.
 //
 // Both results are sorted.
-func ProtoscopeNoisePaths(expected, actual string, ignoreOrdering bool) (paths []string, skipped []matcher.NoiseSkip) {
-	return protoscopeNoisePathsWith(expected, actual, nil, nil, matcher.ResponseIgnoreOrdering(ignoreOrdering))
+func NoisePaths(expected, actual string, ignoreOrdering bool) (paths []string, skipped []matcher.NoiseSkip) {
+	return NoisePathsWith(expected, actual, nil, nil, matcher.ResponseIgnoreOrdering(ignoreOrdering))
 }
 
-// protoscopeNoisePathsWith is ProtoscopeNoisePaths read with the recorded
+// NoisePathsWith is NoisePaths read with the recorded
 // schema's field shapes (diffProtoscope), nil for none, its opaque fields by
 // field-number path (GrpcDecodeInfo.OpaqueFieldNumbers: maps, a Struct; the
 // matcher may compare their entries in any order, and the caller refuses a
 // path in one as UNREPRESENTABLE), and ignoreOrdering as the matcher used
 // it.
-func protoscopeNoisePathsWith(expected, actual string, shapes map[string]models.GrpcFieldShape, opaque []string, ignoreOrdering bool) (paths []string, skipped []matcher.NoiseSkip) {
+func NoisePathsWith(expected, actual string, shapes map[string]models.GrpcFieldShape, opaque []string, ignoreOrdering bool) (paths []string, skipped []matcher.NoiseSkip) {
 	exp, act, ok := protoscopeFieldsOfBoth(expected, actual, shapes)
 	if !ok {
 		return nil, []matcher.NoiseSkip{{Reason: matcher.NoiseSkipStructural}}
@@ -171,8 +171,8 @@ func protoscopeNoisePathsWith(expected, actual string, shapes map[string]models.
 	if len(moved) > 0 || len(unpairable) > 0 {
 		act = paired
 		if len(unpairable) > 0 {
-			keep := func(fields map[string]protoscopeField) map[string]protoscopeField {
-				out := make(map[string]protoscopeField, len(fields))
+			keep := func(fields map[string]Field) map[string]Field {
+				out := make(map[string]Field, len(fields))
 				for p, f := range fields {
 					if !insideOccurrence(p, unpairable) {
 						out[p] = f
@@ -299,7 +299,7 @@ func protoscopeNoisePathsWith(expected, actual string, shapes map[string]models.
 // the matcher could no longer see an element replaced, or the order
 // changed. They are left out, and the list refused at its field
 // (NoiseSkipOrderAmbiguous), as the JSON learner refuses the array.
-func pairsStandOnWhatStaysCompared(exp, act, live map[string]protoscopeField, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, pairedLists, reordered map[string]string, paths []string, skipped []matcher.NoiseSkip) ([]string, []matcher.NoiseSkip) {
+func pairsStandOnWhatStaysCompared(exp, act, live map[string]Field, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, pairedLists, reordered map[string]string, paths []string, skipped []matcher.NoiseSkip) ([]string, []matcher.NoiseSkip) {
 	if len(pairedLists) == 0 || len(paths) == 0 {
 		return paths, skipped
 	}
@@ -393,7 +393,7 @@ func insideRepeatedMessage(np string, repeated map[string]bool) bool {
 // occurrence to another differ in both. A value its pattern allowed is the
 // field held, with no value to compare; a proto3 default written out is the
 // same value as none.
-func insideReorderedTally(exp, act map[string]protoscopeField, shapes map[string]models.GrpcFieldShape, reordered map[string]string, d *protoscopeDiff) (unpaired map[string]bool) {
+func insideReorderedTally(exp, act map[string]Field, shapes map[string]models.GrpcFieldShape, reordered map[string]string, d *protoscopeDiff) (unpaired map[string]bool) {
 	type held struct {
 		values  map[string]int
 		classes map[string]bool
@@ -405,40 +405,40 @@ func insideReorderedTally(exp, act map[string]protoscopeField, shapes map[string
 		// byOccurrence: values, by the unpairable occurrence holding them.
 		byOccurrence map[string]map[string]int
 	}
-	tally := func(fields map[string]protoscopeField) map[string]*held {
+	tally := func(fields map[string]Field) map[string]*held {
 		out := map[string]*held{}
 		for p, f := range fields {
 			if !insideOccurrence(p, reordered) {
 				continue
 			}
-			np := fieldNoisePath(p)
+			np := FieldNoisePath(p)
 			h := out[np]
 			if h == nil {
 				h = &held{values: map[string]int{}, classes: map[string]bool{}, counts: map[string]int{}, byOccurrence: map[string]map[string]int{}}
 				out[np] = h
 			}
 			holder := p[:strings.LastIndex(p, "#")]
-			if c := packedCount(f.value, shapes[np]); c > 0 && lenBytes(f) {
+			if c := packedCount(f.Value, shapes[np]); c > 0 && lenBytes(f) {
 				h.counts[holder] += c
 			} else {
 				h.counts[holder]++
 			}
-			switch f.kind {
-			case kindNoise:
+			switch f.Kind {
+			case KindNoise:
 				// A mark that names no class could be any field.
-				class := f.value
+				class := f.Value
 				if class == "" {
 					class = "any"
 				}
 				h.classes[class] = true
 				continue
-			case kindEmpty:
+			case KindEmpty:
 				// Empty bytes or an empty message: either shape.
 				h.classes["empty"] = true
 			default:
-				h.classes[f.kind] = true
+				h.classes[f.Kind] = true
 			}
-			if f.kind == kindMessage || f.kind == kindGroup {
+			if f.Kind == KindMessage || f.Kind == KindGroup {
 				continue
 			}
 			if kind, v, ok := leafValue(f, shapes[np], false); ok {
@@ -481,7 +481,7 @@ func insideReorderedTally(exp, act map[string]protoscopeField, shapes map[string
 	}
 	// A field that is a message (or a group) there, on either side: a path
 	// naming it would silence that message whole, whatever else it holds.
-	isMessage := func(h *held) bool { return h != nil && (h.classes[kindMessage] || h.classes[kindGroup]) }
+	isMessage := func(h *held) bool { return h != nil && (h.classes[KindMessage] || h.classes[KindGroup]) }
 	for np, ah := range a {
 		if isMessage(ah) {
 			d.namesMessage[np] = true
