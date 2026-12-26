@@ -3419,9 +3419,10 @@ func (m *MockManager) SetRecordingSource(src RecordingSource) {
 	m.exact.recorded.src = src
 }
 
-// SetAppStartRecordingSource sets the keyed on-disk source staged atomically
-// into recorded.staged on the next staging for RangeRecordedSetByKeys /
-// FindExactAppStartDiskMock without modifying miss-diagnosis recorded.src.
+// SetAppStartRecordingSource sets the complete keyed source staged atomically
+// into recorded.staged on the next staging for RangeRecordedSetByKeys (all
+// on-disk stores plus any agent-memory-only recordings, skipping nothing)
+// without modifying miss-diagnosis recorded.src.
 func (m *MockManager) SetAppStartRecordingSource(src RecordingSource) {
 	m.exact.recorded.mu.Lock()
 	defer m.exact.recorded.mu.Unlock()
@@ -3430,11 +3431,13 @@ func (m *MockManager) SetAppStartRecordingSource(src RecordingSource) {
 	m.exact.recorded.appStartAllOnDisk = false
 }
 
-// SetAppStartDiskSource sets a residency-aware keyed disk source staged
-// atomically on the next staging. When allStagedOnDisk is true, every
-// recording in the set is indexed in src so app-start lookup resolves
-// resident copies in O(1) via outsideState.lookupStaged without scanning
-// resident trees.
+// SetAppStartDiskSource sets an app-start-only residency-aware keyed disk
+// source staged atomically on the next staging for RangeAppStartByKeys
+// (FindExactAppStartDiskMock only; never used by RangeRecordedSetByKeys). When
+// allStagedOnDisk is true, every recording in the set is indexed in src so
+// app-start lookup resolves resident copies in O(1) via
+// outsideState.lookupStaged without scanning resident trees. Must be called
+// after SetAppStartRecordingSource for the same staging.
 func (m *MockManager) SetAppStartDiskSource(src AppStartDiskSource, allStagedOnDisk bool) {
 	m.exact.recorded.mu.Lock()
 	defer m.exact.recorded.mu.Unlock()

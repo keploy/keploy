@@ -21,7 +21,7 @@ import (
 // for set-wide origin indexing.
 func (a *Agent) readKindFromDisk() {
 	if rs, ok := a.Proxy.(coreAgent.AppStartRecordingSourceSetter); ok {
-		_ = rs.SetAppStartRecordingSource(a.appStartRecordingSource())
+		_ = rs.SetAppStartRecordingSource(a.recordedSetByKeysSource())
 	}
 	if ds, ok := a.Proxy.(coreAgent.AppStartDiskSourceSetter); ok {
 		src, allOnDisk := a.appStartDiskSource()

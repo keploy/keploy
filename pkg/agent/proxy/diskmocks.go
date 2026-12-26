@@ -1624,6 +1624,14 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 	})
 }
 
+// RangeKeysTimed visits EVERY on-disk entry of kind indexed under any of keys
+// in ascending recorded request-time order (skipping no per-test entries),
+// passing each entry's reqTsNano so multi-store callers can merge stores in
+// recorded order without decoding.
+func (d *DiskMocks) RangeKeysTimed(kind models.Kind, keys []string, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, visit)
+}
+
 // RangeKeysSessionOnly is RangeKeys restricted to entries whose indexed
 // lifetime is not models.LifetimePerTest (used by app-start disk lookup so
 // non-resident per-test recordings belonging to tests are skipped before

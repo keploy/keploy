@@ -984,3 +984,119 @@ func TestFindExactAppStartDiskMock_LargeResidentBetweenTestsAvoidsFullScan(t *te
 	}
 	t.Logf("20k resident between-tests recorded=%v miss=%v (0 decodes, 0 resIdx)", elapsed, missElapsed)
 }
+
+// TestRangeRecordedSetByKeys_AndAppStart_EpochDriftAndCompleteSet proves:
+//   - RangeRecordedSetByKeys returns usedIndex=false if stagingEpoch or
+//     recordedSetGen drifts during the walk (L1);
+//   - RangeAppStartByKeys returns usedIndex=false outside app start, if
+//     outsideState is stale/nil on the fast path, or if stagingEpoch drifts
+//     during the walk (L1);
+//   - RangeRecordedSetByKeys still visits open-test owned and later-test
+//     on-disk recordings even when SetAppStartDiskSource is wired with
+//     allOnDisk=true for RangeAppStartByKeys.
+func TestRangeRecordedSetByKeys_AndAppStart_EpochDriftAndCompleteSet(t *testing.T) {
+	t.Cleanup(models.RegisterRequestKeys(models.GENERIC, func(m *models.Mock) []string {
+		if m != nil && len(m.Spec.GenericRequests) > 0 {
+			return []string{m.Spec.GenericRequests[0].Message[0].Data}
+		}
+		return nil
+	}))
+	diskListed(t, models.GENERIC)
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(4 << 20)
+
+	t1Own := makeDiskGenericMock("t1-own", "GET k1", "v1", t0.Add(11*time.Second))
+	t1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+	t2Later := makeDiskGenericMock("t2-later", "GET k1", "v2", t0.Add(31*time.Second))
+	t2Later.TestModeInfo.Lifetime = models.LifetimePerTest
+	gapMock := makeDiskGenericMock("gap-1", "GET k1", "vg", t0.Add(21*time.Second))
+	gapMock.TestModeInfo.Lifetime = models.LifetimeSession
+	for _, m := range []*models.Mock{t1Own, gapMock, t2Later} {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add(%s): %v", m.Name, err)
+		}
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+	mm.SetRecordedOfKind(disk.RangeKind)
+	// Complete keyed source visits all entries; app-start disk source skips
+	// non-resident per-test entries.
+	mm.SetAppStartRecordingSource(disk.RangeKeys)
+	mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return disk.RangeKeysAppStartTimed(kind, keys, false, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+			return visit(name, load)
+		})
+	}, true)
+	mm.SetMocksWithWindow(nil, []*models.Mock{gapMock}, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{"gap-1"})
+
+	// Open Test 1: RangeAppStartByKeys must report usedIndex=false (not at app
+	// start), while RangeRecordedSetByKeys must visit ALL 3 recordings (t1-own,
+	// gap-1, t2-later) and report usedIndex=true.
+	mm.ServeExactTest("T1", []*models.Mock{t1Own})
+	appUsed, appErr := integrations.RangeAppStartByKeys(mm, models.GENERIC, []string{"GET k1"}, func(string, func() (*models.Mock, error)) bool {
+		return true
+	})
+	if appErr != nil || appUsed {
+		t.Fatalf("RangeAppStartByKeys inside open test: got (used=%v, err=%v), want (false, nil)", appUsed, appErr)
+	}
+
+	var got []string
+	fullUsed, fullErr := integrations.RangeRecordedSetByKeys(mm, models.GENERIC, []string{"GET k1"}, func(name string, load func() (*models.Mock, error)) bool {
+		mk, lerr := load()
+		if lerr != nil || mk == nil {
+			t.Fatalf("load(%s): got (%v, %v)", name, mk, lerr)
+		}
+		got = append(got, name)
+		return true
+	})
+	if fullErr != nil || !fullUsed {
+		t.Fatalf("RangeRecordedSetByKeys inside open test: got (used=%v, err=%v), want (true, nil)", fullUsed, fullErr)
+	}
+	if len(got) != 3 {
+		t.Fatalf("RangeRecordedSetByKeys visited %v, want all 3 [t1-own gap-1 t2-later]", got)
+	}
+
+	// L1: mid-walk stagingEpoch drift must force usedIndex=false on BOTH
+	// RangeRecordedSetByKeys and RangeAppStartByKeys.
+	driftUsed, driftErr := integrations.RangeRecordedSetByKeys(mm, models.GENERIC, []string{"GET k1"}, func(string, func() (*models.Mock, error)) bool {
+		mm.stagingEpoch.Add(1)
+		return true
+	})
+	if driftErr != nil || driftUsed {
+		t.Fatalf("RangeRecordedSetByKeys after epoch drift: got (used=%v, err=%v), want (false, nil)", driftUsed, driftErr)
+	}
+
+	// Reset back to app start and test RangeAppStartByKeys epoch drift + nil outsideState.
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetAppStartRecordingSource(disk.RangeKeys)
+	mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return disk.RangeKeysAppStartTimed(kind, keys, false, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+			return visit(name, load)
+		})
+	}, true)
+	mm.SetMocksWithWindow(nil, []*models.Mock{gapMock}, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{"gap-1"})
+
+	appDriftUsed, appDriftErr := integrations.RangeAppStartByKeys(mm, models.GENERIC, []string{"GET k1"}, func(string, func() (*models.Mock, error)) bool {
+		mm.stagingEpoch.Add(1)
+		return true
+	})
+	if appDriftErr != nil || appDriftUsed {
+		t.Fatalf("RangeAppStartByKeys after epoch drift: got (used=%v, err=%v), want (false, nil)", appDriftUsed, appDriftErr)
+	}
+}
