@@ -67,7 +67,7 @@ func TestStrictHTTP_NoonOutsideWriteAndQueryRules(t *testing.T) {
 		}
 
 		// 1b. Static AWS AKIA start write under unseen CI AKIA (single recorded login): MUST SERVE;
-		// when the second static AKIA has a recording of its own on the same host: MUST REFUSE.
+		// once the recorded static AKIA has been seen live, a distinct static AKIA MUST REFUSE.
 		mStaticAWS := makeDynHTTPMock("ow-aws-static", http.MethodPost, "sts.amazonaws.com", "/v1/register",
 			"application/json", `{"instance":"pod-a"}`, `{"ok":"aws-static"}`, t0.Add(time.Second))
 		mStaticAWS.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=AKIAFIRSTUSER1234567/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigA
@@ -78,15 +78,21 @@ func TestStrictHTTP_NoonOutsideWriteAndQueryRules(t *testing.T) {
 			}); st != http.StatusOK || b != `{"ok":"aws-static"}` {
 			t.Fatalf("unseen CI static AKIA on single-login route must serve (200): status=%d body=%q", st, b)
 		}
-		mStaticAWS2 := makeDynHTTPMock("ow-aws-static-other", http.MethodGet, "sts.amazonaws.com", "/v1/whoami",
-			"", "", `{"who":"second"}`, t0.Add(2*time.Second))
-		mStaticAWS2.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=AKIASECONDUSER765432/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigA
-		mmStaticAWSTwo := newOutsideMM(t, []*models.Mock{mStaticAWS, mStaticAWS2}, "aws-static-two")
+		mStaticAWSPing := makeDynHTTPMock("ow-aws-static-ping", http.MethodGet, "sts.amazonaws.com", "/v1/whoami",
+			"", "", `{"who":"first"}`, t0.Add(2*time.Second))
+		mStaticAWSPing.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=AKIAFIRSTUSER1234567/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigA
+		mmStaticAWSTwo := newOutsideMM(t, []*models.Mock{mStaticAWS, mStaticAWSPing}, "aws-static-two")
+		if st, _ := sendRawHTTPWithHeaders(t, h, mmStaticAWSTwo, http.MethodGet, "sts.amazonaws.com", "/v1/whoami",
+			"", "", map[string]string{
+				"Authorization": "AWS4-HMAC-SHA256 Credential=AKIAFIRSTUSER1234567/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigA,
+			}); st != http.StatusOK {
+			t.Fatalf("first static AKIA whoami setup call failed: status=%d", st)
+		}
 		if st, b := sendRawHTTPWithHeaders(t, h, mmStaticAWSTwo, http.MethodPost, "sts.amazonaws.com", "/v1/register",
 			"application/json", `{"instance":"pod-b"}`, map[string]string{
 				"Authorization": "AWS4-HMAC-SHA256 Credential=AKIASECONDUSER765432/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigB,
 			}); st != http.StatusBadGateway {
-			t.Fatalf("distinct static AKIA with its own recording on host must be refused: status=%d body=%q", st, b)
+			t.Fatalf("distinct static AKIA after recorded AKIA seen live must be refused: status=%d body=%q", st, b)
 		}
 
 		// 2. Two JWT users outside a test: live bob picks bob first; distinct JWT sub charlie must be refused.
@@ -1843,36 +1849,36 @@ func TestStrictHTTP_Row94_RestartBodyTokenSignInAndBusinessCounterRows(t *testin
 	})
 
 	t.Run("counter_rows_business_bizjwt_vaultrole_awsststenant_answered_on_restart_by_rule_a", func(t *testing.T) {
-		// Under outside-of-test second look, an unspent changed write outside
-		// every test with no competing user/tenant is answered once from the
-		// recording; once a non-plain write carrying its own ID has been used,
-		// a subsequent write is refused rather than re-emitting that ID.
-		// 1) business: changed amount on unspent order-1 -> answered once, then used-up ID write refuses.
+		// Under outside-of-test second look, a single recording on a route with
+		// no competing user/tenant repeats on restart with one notice (matching
+		// v3.13.23); distinct-ID refusal applies when >=2 recordings carry
+		// different answers.
+		// 1) business: changed amount on single recording order-1 -> answered on both starts.
 		mb := makeDynHTTPMock("order-1", http.MethodPost, "shop.local", "/v1/orders",
 			"application/json", `{"customer":"c-17","amount":100}`, `{"order":"ord-1","amount":100}`, recAt)
 		mmb, hb := newOutsideMM(t, mb)
 		rawB1 := makeRawReq(http.MethodPost, "shop.local", "/v1/orders", "application/json", `{"customer":"c-17","amount":250}`, nil)
 		if st, b, _ := sendDynamicRawHTTP(t, hb, mmb, rawB1); st != http.StatusOK || b != `{"order":"ord-1","amount":100}` {
-			t.Fatalf("business amount changed on unspent recording must be answered once (200): got %d %q", st, b)
+			t.Fatalf("business amount changed on unspent recording must be answered (200): got %d %q", st, b)
 		}
 		rawB2 := makeRawReq(http.MethodPost, "shop.local", "/v1/orders", "application/json", `{"customer":"c-17","amount":300}`, nil)
-		if st, b, _ := sendDynamicRawHTTP(t, hb, mmb, rawB2); st != http.StatusBadGateway {
-			t.Fatalf("business used-up order write carrying ID must refuse (502): got %d %q", st, b)
+		if st, b, _ := sendDynamicRawHTTP(t, hb, mmb, rawB2); st != http.StatusOK || b != `{"order":"ord-1","amount":100}` {
+			t.Fatalf("business restart on single recording must answer (200): got %d %q", st, b)
 		}
 
-		// 2) bizjwt: changed amount + fresh JWT on unspent bizjwt-1 -> answered once, then used-up ID write refuses.
+		// 2) bizjwt: changed amount + fresh JWT on single recording bizjwt-1 -> answered on both starts.
 		mj := makeDynHTTPMock("bizjwt-1", http.MethodPost, "shop.local", "/v1/orders",
 			"application/json", fmt.Sprintf(`{"customer":"c-17","amount":100,"approval":%q}`, jwt1), `{"order":"ord-2","amount":100}`, recAt)
 		mmj, hj := newOutsideMM(t, mj)
 		rawJ1 := makeRawReq(http.MethodPost, "shop.local", "/v1/orders", "application/json",
 			fmt.Sprintf(`{"customer":"c-17","amount":250,"approval":%q}`, jwt2), nil)
 		if st, b, _ := sendDynamicRawHTTP(t, hj, mmj, rawJ1); st != http.StatusOK || b != `{"order":"ord-2","amount":100}` {
-			t.Fatalf("bizjwt amount+jwt changed on unspent recording must be answered once (200): got %d %q", st, b)
+			t.Fatalf("bizjwt amount+jwt changed on unspent recording must be answered (200): got %d %q", st, b)
 		}
 		rawJ2 := makeRawReq(http.MethodPost, "shop.local", "/v1/orders", "application/json",
 			fmt.Sprintf(`{"customer":"c-17","amount":300,"approval":%q}`, jwt3), nil)
-		if st, b, _ := sendDynamicRawHTTP(t, hj, mmj, rawJ2); st != http.StatusBadGateway {
-			t.Fatalf("bizjwt used-up order write carrying ID must refuse (502): got %d %q", st, b)
+		if st, b, _ := sendDynamicRawHTTP(t, hj, mmj, rawJ2); st != http.StatusOK || b != `{"order":"ord-2","amount":100}` {
+			t.Fatalf("bizjwt restart on single recording must answer (200): got %d %q", st, b)
 		}
 
 		// 3) vaultrole: role changed from shop-api to shop-admin + fresh jwt on unspent recording -> answered once.

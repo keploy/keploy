@@ -3581,13 +3581,34 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			if len(fallbackPool) == 0 && rd.outsidePool != nil {
 				fallbackPool = rd.outsidePool.orderOutsideBucket(mockDb, rd.outsidePool.primary())
 			}
-			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, fallbackPool); receipt != nil {
-				noteServedAs(how, false, false)
-				return true, receipt.ShallowCopy(), nil, false, nil
+			// Enforce released SchemaMatch header-presence, content-type, and
+			// body-type checks before any outside fallback runs.
+			if len(fallbackPool) > 0 {
+				var headerValid []*models.Mock
+				for _, fm := range fallbackPool {
+					if h.outsideCandidateMatchesReleasedHeadersAndType(ctx, input, fm, mockDb, headerNoise) {
+						headerValid = append(headerValid, fm)
+					}
+				}
+				fallbackPool = headerValid
 			}
-			if ruleAPicked := h.selectOutsideRuleASecondLook(ctx, input, liveDest, mockDb, strictN, fallbackPool, userBodyNoise); ruleAPicked != nil {
-				noteServedAs(how, false, false)
-				return true, ruleAPicked.ShallowCopy(), nil, false, nil
+			if len(fallbackPool) > 0 && len(input.body) > 0 && pkg.IsJSON(input.body) && bytes.HasPrefix(bytes.TrimSpace(input.body), []byte("{")) {
+				bm, bErr := h.PerformBodyMatch(ctx, fallbackPool, input.body)
+				if bErr != nil {
+					fallbackPool = nil
+				} else {
+					fallbackPool = bm
+				}
+			}
+			if len(fallbackPool) > 0 {
+				if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, fallbackPool); receipt != nil {
+					noteServedAs(how, false, false)
+					return true, h.renderOutsidePickedMock(input, receipt), nil, false, nil
+				}
+				if ruleAPicked := h.selectOutsideRuleASecondLook(ctx, input, liveDest, mockDb, strictN, fallbackPool, userBodyNoise); ruleAPicked != nil {
+					noteServedAs(how, false, false)
+					return true, ruleAPicked, nil, false, nil
+				}
 			}
 		}
 		return rd.miss(&matchDiag{phase: models.MatchPhaseSchema})
@@ -3904,10 +3925,10 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		schemaMatched = h.filterOutsideChangedWriteCandidates(ctx, input, liveDest, mockDb, strictN, rawOutsideCands)
 		if len(schemaMatched) == 0 {
 			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, rawOutsideCands); receipt != nil {
-				return true, receipt.ShallowCopy(), nil, false, nil
+				return true, h.renderOutsidePickedMock(input, receipt), nil, false, nil
 			}
 			if ruleAPicked := h.selectOutsideRuleASecondLook(ctx, input, liveDest, mockDb, strictN, rawOutsideCands, userBodyNoise); ruleAPicked != nil {
-				return true, ruleAPicked.ShallowCopy(), nil, false, nil
+				return true, ruleAPicked, nil, false, nil
 			}
 			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
 		}

@@ -745,7 +745,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if exactForCall && !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil)) && !integrations.LearnEnded(db) && !integrations.MockReplaySession(db) && !hasURLRedaction() && h.isHTTPOutsideTestAnyMode(db, mockDb) {
 						strictN := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 						if picked := h.selectOutsideRuleASecondLookFromStore(reqCtx, input, liveDestination(reqCtx, input), db, strictN, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic); picked != nil {
-							ok, stub, diag = true, picked.ShallowCopy(), nil
+							ok, stub, diag = true, picked, nil
 						}
 					}
 				}

@@ -794,11 +794,22 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		return recordedBefore(chosenTier[i], chosenTier[j])
 	})
 
+	// Enforce released PerformBodyMatch on every JSON-object candidate
+	// (including a single candidate): if the released body-key check finds
+	// nothing, outside second look must miss too.
+	if len(input.body) > 0 && pkg.IsJSON(input.body) && bytes.HasPrefix(bytes.TrimSpace(input.body), []byte("{")) {
+		bm, bErr := h.PerformBodyMatch(ctx, chosenTier, input.body)
+		if bErr != nil || len(bm) == 0 {
+			return nil
+		}
+		chosenTier = bm
+	}
+
 	// 3.13.23 selection within the winning tier, advancing through equally-good
 	// candidates via outside second look's non-consuming per-set mark:
 	// READs repeat the last recording (polling: 1,2,3,3,3); used-up WRITEs
 	// with distinct per-call answers (e.g. an ID already given out) refuse,
-	// while plain identical-receipt writes continue to answer.
+	// while single recordings and identical-receipt writes continue to answer.
 	isReadOnlyCall := input.method == "GET" || input.method == "HEAD" ||
 		(len(chosenTier) > 0 && isReadOnlyHTTPMock(chosenTier[0]))
 	var picked *models.Mock
@@ -814,11 +825,6 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			picked = h.ruleAPickForCall(mockDb, chosenTier, isReadOnlyCall, servedTracker)
 		} else {
 			pool := chosenTier
-			if pkg.IsJSON(input.body) {
-				if bm, err := h.PerformBodyMatch(ctx, chosenTier, input.body); err == nil && len(bm) > 0 {
-					pool = bm
-				}
-			}
 			if len(pool) == 1 {
 				picked = h.ruleAPickForCall(mockDb, pool, isReadOnlyCall, servedTracker)
 			} else {
@@ -865,7 +871,59 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		return nil
 	}
 	h.emitRuleAOutsideNotice(mockDb, input, picked)
-	return picked
+	return h.renderOutsidePickedMock(input, picked)
+}
+
+// renderOutsidePickedMock returns a shallow copy of picked with any matching
+// released request->response correlation bindings rendered onto the copy so
+// repeated start-up writes echo the live request's ID instead of the stale
+// recorded ID.
+func (h *HTTP) renderOutsidePickedMock(input *req, picked *models.Mock) *models.Mock {
+	if picked == nil {
+		return nil
+	}
+	out := picked.ShallowCopy()
+	if input != nil && len(input.body) > 0 && len(picked.Spec.Correlations) > 0 {
+		if okC, _, bindings := h.correlationMatch(input.body, []*models.Mock{picked}, true); okC && len(bindings) > 0 {
+			out = renderCorrelations(out, bindings)
+		}
+	}
+	return out
+}
+
+// outsideCandidateMatchesReleasedHeadersAndType applies the released
+// SchemaMatch content-type, body-type, and header-presence checks to a single
+// candidate without mutating any state.
+func (h *HTTP) outsideCandidateMatchesReleasedHeadersAndType(
+	ctx context.Context,
+	input *req,
+	m *models.Mock,
+	db integrations.MockMemDb,
+	headerNoise map[string][]string,
+) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	inputCTValues := input.header.Values("Content-Type")
+	mockCT := m.Spec.HTTPReq.Header["Content-Type"]
+	if len(inputCTValues) > 0 && mockCT != "" {
+		mockMediaTypes := parseMediaTypes(mockCT)
+		inputMediaTypes := parseMediaTypes(strings.Join(inputCTValues, ","))
+		if mediaTypesRefused(mockMediaTypes, inputMediaTypes) {
+			return false
+		}
+	}
+	var reqBodyType models.BodyType
+	reqBodyTypeRead := false
+	if !h.matchMockBodyType(m, input.body, &reqBodyType, &reqBodyTypeRead) {
+		return false
+	}
+	absentNames := integrations.AbsentNamesFor(db)
+	absentBucket := absentHeaderBucketFrom(ctx)
+	absentVerdict := integrations.AbsentVerdictFor(db, m)
+	host := liveHost(input)
+	ok, _ := h.headersContainKeysWithAbsentCtx(ctx, m.Spec.HTTPReq.Header, input.header, headerNoise, m.Spec.Metadata, absentVerdict, absentNames, absentBucket, host)
+	return ok
 }
 
 func (h *HTTP) emitRuleAOutsideNotice(mockDb integrations.MockMemDb, input *req, picked *models.Mock) {
@@ -953,13 +1011,17 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 	// If SchemaMatch found no dated/id match (e.g. a dated path with empty clock
 	// or extra query param drift), still allow exact check via empty cands.
 	if len(cands) == 0 {
-		// Include same-path (exact or dated/id-normalized) candidates so
-		// outside second look's "ONLY ONE VALUE" query exception (e.g. GET /settings?env=ci
-		// when only env=prod was recorded) and dated paths are evaluated by
-		// selectOutsideRuleASecondLook's strict path/query/wall checks.
+		// Include same-path (exact or dated/id-normalized) candidates ONLY when
+		// they still pass released SchemaMatch content-type, body-type, and
+		// header-presence checks (so query-value drift and dated paths still
+		// reach the second look while missing headers or wrong content-types
+		// always miss just as released SchemaMatch does).
 		liveNorm := idKey(input.method, input.url.Path)
 		liveExact := normalizeExactPath(input.url.Path)
 		for _, m := range raw {
+			if !h.outsideCandidateMatchesReleasedHeadersAndType(laxCtx, input, m, db, headerNoise) {
+				continue
+			}
 			if mp, okP := recordedURLPath(m.Spec.HTTPReq.URL); okP {
 				if normalizeExactPath(mp) == liveExact || (autoURLDynamic && idKey(input.method, mp) == liveNorm) {
 					cands = append(cands, m)
