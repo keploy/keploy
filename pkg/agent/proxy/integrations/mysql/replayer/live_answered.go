@@ -1096,6 +1096,36 @@ func mysqlSetHasRecordedUser(mockDb integrations.MockMemDb, user string) bool {
 	return ok
 }
 
+func mysqlSetHasMultipleRecordedUsers(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil {
+		return false
+	}
+	idx := getMySQLSetAuthIndex(mockDb)
+	if idx == nil {
+		return false
+	}
+	idx.ensureBuilt(mockDb)
+	idx.mu.Lock()
+	n := len(idx.recordedUsers)
+	idx.mu.Unlock()
+	return n >= 2
+}
+
+func mysqlSetHasMultipleRecordedDBs(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil {
+		return false
+	}
+	idx := getMySQLSetAuthIndex(mockDb)
+	if idx == nil {
+		return false
+	}
+	idx.ensureBuilt(mockDb)
+	idx.mu.Lock()
+	n := len(idx.recordedDBs)
+	idx.mu.Unlock()
+	return n >= 2
+}
+
 func mysqlSetIsLiveDB(mockDb integrations.MockMemDb, db string) bool {
 	db = strings.ToLower(strings.TrimSpace(db))
 	if db == "" || mockDb == nil {
@@ -1401,8 +1431,9 @@ func orderSliceByOwnAuth[T any](mockDb integrations.MockMemDb, cands []T, mockOf
 	}
 	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
 	hasAuth := decodeCtx != nil && (liveDB != "" || liveUser != "")
+	multiUser := liveUser != "" && mysqlSetHasMultipleRecordedUsers(mockDb)
+	multiDB := liveDB != "" && mysqlSetHasMultipleRecordedDBs(mockDb)
 	var firstUser, firstDB string
-	multiUser, multiDB := false, false
 	hasConc := false
 	hasNonConc := false
 	for _, c := range cands {

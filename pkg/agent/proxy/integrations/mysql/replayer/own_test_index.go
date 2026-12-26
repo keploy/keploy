@@ -462,7 +462,10 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 		if isWriteCmd {
 			liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
 			if dynamicval.IsMeasuredEqualValue("", liveClean) {
-				continue
+				recClean := unquoteSQLLiteral(strings.TrimPrefix(recVals[k], mysqlSlotBytesPrefix))
+				if _, knd, _ := dynamicval.MatchFieldValueVerdict("", recClean, liveClean, cOpts); knd == dynamicval.KindMeasured {
+					continue
+				}
 			}
 		}
 		if b.slotValUnhashableMaxPos != nil {

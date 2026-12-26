@@ -3647,7 +3647,10 @@ func mysqlNoLaterExactInCands(
 		if isInTestWrite {
 			liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
 			if dynamicval.IsMeasuredEqualValue("", liveClean) {
-				continue
+				recClean := unquoteSQLLiteral(strings.TrimPrefix(recVals[k], mysqlSlotBytesPrefix))
+				if _, knd, _ := dynamicval.MatchFieldValueVerdict("", recClean, liveClean, cOpts); knd == dynamicval.KindMeasured {
+					continue
+				}
 			}
 		}
 		sum, hOK := mysqlSlotValueHash(liveVals[k])
@@ -5390,10 +5393,21 @@ func pickMySQLClockDistanceMockWithOutside(
 	}
 	if isWrite && !integrations.IsOutsideTest(mockDb) && len(cands) >= 5 {
 		if liveVals, ok := extractMySQLLiveSlotScalars(req, liveSQL, -1); ok {
-			for k := range liveVals {
-				liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
-				if dynamicval.IsMeasuredEqualValue("", liveClean) {
-					return nil
+			if rec0Vals, rOK := extractMySQLMockSlotScalars(cands[0], req.Header.Type, len(liveVals)); rOK && len(rec0Vals) == len(liveVals) {
+				c0Opts := baseOpts
+				c0Opts.RecordedAt = cands[0].Spec.ReqTimestampMock
+				for k := range liveVals {
+					liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
+					if !dynamicval.IsMeasuredEqualValue("", liveClean) {
+						continue
+					}
+					rec0Clean := unquoteSQLLiteral(strings.TrimPrefix(rec0Vals[k], mysqlSlotBytesPrefix))
+					if rec0Clean == liveClean {
+						return nil
+					}
+					if _, knd, _ := dynamicval.MatchFieldValueVerdict("", rec0Clean, liveClean, c0Opts); knd == dynamicval.KindMeasured {
+						return nil
+					}
 				}
 			}
 		}
