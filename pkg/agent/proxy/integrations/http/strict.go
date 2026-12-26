@@ -271,7 +271,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, mockDb, n); ndErr != nil {
 			return nil, nil, false, ndErr
 		} else if better := betterNoiseDetectCandidatesForWeakStrictFits(fits, ndFits, input, live, n); len(better) > 0 {
-			served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, better, ownedBy(ctx), mockDb, n, statefulMocks)
+			served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, better, ownedBy(ctx), mockDb, n, statefulMocks, nil)
 			if answered != nil {
 				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 			}
@@ -662,7 +662,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, mockDb, n); ndErr != nil {
 				return nil, nil, false, ndErr
 			} else if len(ndFits) > 0 && !isKnownElsewhere() {
-				served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, ndFits, ownedBy(ctx), mockDb, n, statefulMocks)
+				served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, ndFits, ownedBy(ctx), mockDb, n, statefulMocks, nil)
 				if answered != nil {
 					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 				}
@@ -681,13 +681,26 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			if served != nil || retry {
 				return served, nil, retry, nil
 			}
-			if !mockReplay && !dynOut.clockRefused && !h.verifying() && !isDryMatch(ctx) && !isKnownElsewhere() {
-				if ldServed, ldRetry, ldErr := h.strictLastDoorServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, dynOut.judged, cachedDiffs); ldErr != nil {
-					return nil, nil, false, ldErr
-				} else if ldRetry {
-					return nil, nil, true, nil
-				} else if ldServed != nil {
-					return ldServed, nil, false, nil
+			if !dynOut.clockRefused && !isDryMatch(ctx) && !isKnownElsewhere() {
+				if !mockReplay && !h.verifying() {
+					if ldServed, ldRetry, ldErr := h.strictLastDoorServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, dynOut.judged, cachedDiffs); ldErr != nil {
+						return nil, nil, false, ldErr
+					} else if ldRetry {
+						return nil, nil, true, nil
+					} else if ldServed != nil {
+						return ldServed, nil, false, nil
+					}
+				}
+				if n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() {
+					if valFits, valMatchFn, valErr := strictNoiseDetectValueFits(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks); valErr != nil {
+						return nil, nil, false, valErr
+					} else if len(valFits) > 0 {
+						served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, valFits, ownedBy(ctx), mockDb, n, statefulMocks, valMatchFn)
+						if answered != nil {
+							return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+						}
+						return served, nil, retry, err
+					}
 				}
 			}
 		}
@@ -2194,7 +2207,7 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 	if r != nil {
 		r.Differs = differs
 		r.FieldReasons = reasonsOf(diag.differs)
-		if hint := strictQueryMarkHint(r, phase, request, closest, diffs); hint != "" && !strings.Contains(r.NextSteps, "url.query.") {
+		if hint := strictQueryMarkHint(r, phase, request, closest, diag.differs); hint != "" && !strings.Contains(r.NextSteps, "url.query.") {
 			r.NextSteps = strings.TrimSpace(r.NextSteps + " " + hint)
 		}
 	}
@@ -2212,7 +2225,7 @@ func isSensitiveQueryHintParam(param string) bool {
 		return true
 	}
 	switch lp {
-	case "sig", "signature", "skoid", "sktid", "token", "access_token", "refresh_token",
+	case "sig", "signature", "hmac", "skoid", "sktid", "token", "access_token", "refresh_token",
 		"id_token", "auth", "authorization", "api_key", "apikey", "secret", "client_secret",
 		"password", "passwd", "pwd", "key", "session", "session_id", "sessionid", "jwt":
 		return true
@@ -2220,8 +2233,11 @@ func isSensitiveQueryHintParam(param string) bool {
 	return mismatch.IsSensitiveKey(lp) || strings.Contains(lp, "secret") || strings.Contains(lp, "password") || strings.Contains(lp, "passwd") || strings.Contains(lp, "api_key") || strings.Contains(lp, "apikey")
 }
 
-func strictQueryMarkHint(r *models.MockMismatchReport, phase string, request *http.Request, closest *models.Mock, diffs []models.MockFieldDiff) string {
-	if r == nil || r.DestinationScope == models.DestinationScopeNotInComparedSet || phase == models.MatchPhaseSchema || len(diffs) == 0 {
+func strictQueryMarkHint(r *models.MockMismatchReport, phase string, request *http.Request, closest *models.Mock, fields []strictField) string {
+	if r == nil || r.DestinationScope == models.DestinationScopeNotInComparedSet || phase == models.MatchPhaseSchema || len(fields) == 0 {
+		return ""
+	}
+	if request != nil && closest != nil && hasBlockedAuthOrIdentityHeaderDiffRaw(request.Header, closest) {
 		return ""
 	}
 	var liveQ, recQ url.Values
@@ -2234,19 +2250,23 @@ func strictQueryMarkHint(r *models.MockMismatchReport, phase string, request *ht
 		}
 	}
 	var qPaths []string
-	seen := make(map[string]struct{}, len(diffs))
-	for _, d := range diffs {
-		if d.Kind != models.DiffKindValueChanged || !strings.HasPrefix(d.Path, "query.") {
+	seen := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		if f.clock || f.pattern != nil {
 			return ""
 		}
-		param := strings.TrimPrefix(d.Path, "query.")
+		if f.diff.Kind != models.DiffKindValueChanged || !strings.HasPrefix(f.diff.Path, "query.") {
+			return ""
+		}
+		param := strings.TrimPrefix(f.diff.Path, "query.")
 		if isSensitiveQueryHintParam(param) {
 			return ""
 		}
+		// strict_compare.go only honors url.query.<name> on single-valued params.
 		if len(liveQ[param]) > 1 || len(recQ[param]) > 1 {
 			return ""
 		}
-		markPath := "url." + d.Path
+		markPath := "url." + f.diff.Path
 		if _, dup := seen[markPath]; !dup {
 			seen[markPath] = struct{}{}
 			qPaths = append(qPaths, markPath)
@@ -2259,7 +2279,7 @@ func strictQueryMarkHint(r *models.MockMismatchReport, phase string, request *ht
 	if len(qPaths) > maxQueryHintPaths {
 		qPaths = append(qPaths[:maxQueryHintPaths], "...")
 	}
-	return "To mark dynamic query fields as noise on this recording, add them under noise.req in mocks.yaml (e.g. noise: {req: [" + strings.Join(qPaths, ", ") + "]}) or re-run with --mock-noise-detection if the value varies on every run."
+	return "To mark dynamic query fields as noise on this recording, add them under noise.req in mocks.yaml (e.g. noise: {req: [" + strings.Join(qPaths, ", ") + "]})."
 }
 
 // patternMisses are, of fields, those keploy.yml's noise guards with
