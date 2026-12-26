@@ -3196,13 +3196,14 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	}
 	var claimNoise map[string][]string
 	var excAbsentForNoise []models.ExcusedAbsentHeader
-	outsideCall, _ := outsideTestPinned(ctx)
+	outsideCall := isOutsideOpenTestForNoiseLearn(ctx, mockDb)
 	if n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() &&
 		(n.absentNames != nil || !n.effectiveAbsentBucket(ctx).Empty()) {
 		excAbsentForNoise = excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(picked), n.absentNameOK(), n.effectiveAbsentBucket(ctx))
 	}
 	canPersistNoise := n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() &&
 		!outsideCall && own != nil && own(picked) && !picked.TestModeInfo.Concurrent &&
+		!integrations.InBackground(mockDb, picked.Name) &&
 		!baseOpts.IndexIncomplete && len(baseOpts.SkippedBodies) == 0 && len(excAbsentForNoise) == 0 &&
 		!hasHeaderFallbackDiff(input, live, picked, n)
 	if pickedCand, okCand := candByMock[picked]; okCand && pickedCand.hasMarkedNoiseExcuse && len(marks.callKindNoise) > 0 && canPersistNoise {

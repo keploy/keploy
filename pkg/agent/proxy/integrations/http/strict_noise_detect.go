@@ -736,6 +736,19 @@ type strictValueNoiseCandidate struct {
 //   - cardinality holds: either exactly one recording it can mean, or several
 //     unused recordings that all belong to the open test and differ in the
 //     exact same field set (served in recorded order).
+// isOutsideOpenTestForNoiseLearn reports whether the current call is outside
+// any open test, honoring both outsideTestPinned(ctx) (default mode) and the
+// exact SequenceView (sv.Test == "", even under KEPLOY_PROVEN=1).
+func isOutsideOpenTestForNoiseLearn(ctx context.Context, mockDb integrations.MockMemDb) bool {
+	if outsideCall, _ := outsideTestPinned(ctx); outsideCall {
+		return true
+	}
+	if sv, exact := integrations.SequenceViewOf(mockDb); exact && sv.Test == "" {
+		return true
+	}
+	return false
+}
+
 func strictNoiseDetectValueFits(
 	ctx context.Context,
 	input *req,
@@ -752,7 +765,7 @@ func strictNoiseDetectValueFits(
 	if own == nil {
 		return nil, nil, nil
 	}
-	if outsideCall, _ := outsideTestPinned(ctx); outsideCall {
+	if isOutsideOpenTestForNoiseLearn(ctx, mockDb) {
 		return nil, nil, nil
 	}
 	if n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled() || n.noiseEngine.StrictEnabled() {
@@ -783,8 +796,8 @@ func strictNoiseDetectValueFits(
 		seen[m] = struct{}{}
 		// Value-only learning is restricted strictly to the open test's own
 		// non-concurrent recordings; never serve or mutate a neighbour test's,
-		// concurrent-shared, or outside-test recording.
-		if !own(m) || m.TestModeInfo.Concurrent {
+		// concurrent-shared, background, or outside-test recording.
+		if !own(m) || m.TestModeInfo.Concurrent || integrations.InBackground(mockDb, m.Name) {
 			continue
 		}
 		if servedTracker != nil && servedTracker.wasServedInReplay(m.Name) {
@@ -1481,7 +1494,7 @@ func indexJSONLeaves(exactPath string, v any, mockName string, depth int, idx *s
 		}
 	case string, json.Number:
 		if key, ok := normRouteScalarKey(x); ok {
-			idx.record(exactPath, key, mockName)
+			idx.record(collapseClockArrayIndices(exactPath), key, mockName)
 		}
 	}
 }
@@ -1534,7 +1547,7 @@ func (idx *sameRouteFieldIndex) hasKnownOtherValue(self *models.Mock, changedVal
 		selfName = self.Name
 	}
 	for path, pairs := range changedVals {
-		byVal := idx.values[path]
+		byVal := idx.values[collapseClockArrayIndices(path)]
 		if len(byVal) == 0 {
 			continue
 		}
@@ -1583,7 +1596,8 @@ func learnedNoiseForDynamicUnclearPick(
 	if picked == nil || picked.Spec.HTTPReq == nil || input == nil || len(input.body) == 0 {
 		return nil
 	}
-	if own == nil || !own(picked) || picked.TestModeInfo.Concurrent {
+	if own == nil || !own(picked) || picked.TestModeInfo.Concurrent ||
+		isOutsideOpenTestForNoiseLearn(ctx, mockDb) || integrations.InBackground(mockDb, picked.Name) {
 		return nil
 	}
 	if n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled() || n.noiseEngine.StrictEnabled() {
