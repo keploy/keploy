@@ -9300,11 +9300,13 @@ func parseEphemeralContainerHostPort(s string, inURL bool) (kind ephemeralAddrKi
 	if !valid {
 		return ephemeralAddrNone, "", false, false
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		if isPrivateContainerAddr(addr) {
-			return ephemeralAddrIP, "", hp, true
+	if len(host) <= 45 && (strings.IndexByte(host, '.') >= 0 || strings.IndexByte(host, ':') >= 0) {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if isPrivateContainerAddr(addr) {
+				return ephemeralAddrIP, "", hp, true
+			}
+			return ephemeralAddrNone, "", false, false
 		}
-		return ephemeralAddrNone, "", false, false
 	}
 	h := strings.ToLower(host)
 	// Form A: *.pod.cluster.local (e.g. 10-244-1-15.default.pod.cluster.local).

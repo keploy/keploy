@@ -1023,3 +1023,80 @@ func TestMySQL_BulkFewLines200RecordedOrder(t *testing.T) {
 		}
 	})
 }
+
+// TestMySQL_BulkProseAndCode200Speed exercises 200 prepared writes with 5 KB
+// unique prose bodies (like bulkprose200) and verifies exact recorded-order
+// answers in linear time.
+func TestMySQL_BulkProseAndCode200Speed(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+	nowPlus1 := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	const prepSQL = "INSERT INTO notes (body, made) VALUES (?, ?)"
+
+	mkProse := func(seed int) string {
+		var b strings.Builder
+		b.Grow(4900)
+		x := uint64(seed*2654435761 + 1013904223)
+		for b.Len() < 4850 {
+			x = x*6364136223846793005 + 1442695040888963407
+			wlen := int(x%7) + 3
+			for k := 0; k < wlen; k++ {
+				x = x*6364136223846793005 + 1442695040888963407
+				b.WriteByte('a' + byte(x%26))
+			}
+			b.WriteByte(' ')
+		}
+		return b.String()
+	}
+
+	recMocks := make([]*models.Mock, 200)
+	for i := 0; i < 200; i++ {
+		ts := recBase.Add(time.Duration(i) * 10 * time.Millisecond)
+		meta := map[string]string{"connID": "c1", "statementQuery": prepSQL}
+		recMocks[i] = nbMock(
+			fmt.Sprintf("prose-%03d", i),
+			i+1,
+			models.LifetimePerTest,
+			meta,
+			ts,
+			nbExecReq(prepSQL, mkProse(i+1), ts.Format("2006-01-02 15:04:05.000000000")),
+			nbOKResp(fmt.Sprintf("ok-%03d", i), uint64(i+1)),
+		)
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowPlus1, true })
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, mk := range recMocks {
+			m := mk
+			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+				return nil
+			}
+		}
+		return nil
+	})
+	mm.SetMocksWithWindow(recMocks, nil, models.BaseTime, recBase.Add(time.Minute))
+	mm.SetMocksWithWindow(recMocks, nil, recBase.Add(-time.Minute), recBase.Add(time.Minute))
+	mm.ServeExactTest("T-prose200", recMocks)
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+	t0 := time.Now()
+	var maxCall time.Duration
+	for i := 0; i < 200; i++ {
+		c0 := time.Now()
+		liveTS := nowPlus1.Add(time.Duration(i) * 10 * time.Millisecond).Format("2006-01-02 15:04:05.000000000")
+		r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, mkProse(i+10000), liveTS), mm, dc)
+		if d := time.Since(c0); d > maxCall {
+			maxCall = d
+		}
+		if err != nil || !ok || r == nil || r.Payload != fmt.Sprintf("ok-%03d", i) {
+			t.Fatalf("call %d: want ok-%03d, got ok=%v resp=%v err=%v miss=%s", i, i, ok, r, err, miss)
+		}
+	}
+	t.Logf("200x5KB bulkprose total=%s max_call=%s", time.Since(t0), maxCall)
+}

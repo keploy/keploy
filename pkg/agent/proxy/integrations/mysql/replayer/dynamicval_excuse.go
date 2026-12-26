@@ -2142,22 +2142,6 @@ type mysqlParsedDateInstant struct {
 	isDayOrMidnight bool
 }
 
-var mysqlInstantLayouts = []string{
-	time.RFC3339Nano,
-	time.RFC3339,
-	"2006-01-02 15:04:05.999999999-07:00",
-	"2006-01-02 15:04:05.999999999-0700",
-	"2006-01-02 15:04:05.999999999-07",
-	"2006-01-02 15:04:05.999999999Z07:00",
-	"2006-01-02 15:04:05.999999999",
-	"2006-01-02 15:04:05-07:00",
-	"2006-01-02 15:04:05-0700",
-	"2006-01-02 15:04:05-07",
-	"2006-01-02 15:04:05",
-	"2006-01-02T15:04:05.999999999",
-	"2006-01-02T15:04:05",
-}
-
 func parseMySQLDateInstant(raw string) mysqlParsedDateInstant {
 	s := strings.TrimSpace(strings.TrimSuffix(raw, "%"))
 	if len(s) < 8 || len(s) > 40 {
@@ -2172,20 +2156,18 @@ func parseMySQLDateInstant(raw string) mysqlParsedDateInstant {
 			isDayOrMidnight: true,
 		}
 	}
-	for _, layout := range mysqlInstantLayouts {
-		if t, err := time.Parse(layout, s); err == nil {
-			u := t.UTC()
-			mid := u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0
-			dk := ""
-			if mid {
-				dk = u.Format("2006-01-02")
-			}
-			return mysqlParsedDateInstant{
-				unixSec:         u.Unix(),
-				hasInstant:      true,
-				dayKey:          dk,
-				isDayOrMidnight: mid,
-			}
+	if t, _, hasSec, ok := parseMySQLFastISODateTime(s); ok && hasSec {
+		u := t.UTC()
+		mid := u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0
+		dk := ""
+		if mid {
+			dk = u.Format("2006-01-02")
+		}
+		return mysqlParsedDateInstant{
+			unixSec:         u.Unix(),
+			hasInstant:      true,
+			dayKey:          dk,
+			isDayOrMidnight: mid,
 		}
 	}
 	return mysqlParsedDateInstant{}

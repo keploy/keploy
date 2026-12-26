@@ -4171,6 +4171,28 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 			return fb
 		}
+		if chosenMock == nil && exactServing && sameStatementOnly && !opts.fullScan && !opts.wholeWalk &&
+			opts.probed == nil && !opts.exactOnly && !isMySQLLearnRound(ctx) &&
+			(noiseEngine == nil || !noiseEngine.DetectionEnabled()) &&
+			!hasMySQLOwnTestIndex(mockDb) && len(fallbacks.list) >= mysqlOwnTestIndexMinMocks &&
+			len(maskedExecOwnCands) == 0 {
+			warmMySQLOwnTestIndex(mockDb)
+			if hasMySQLOwnTestIndex(mockDb) {
+				fast := tryMySQLOwnTestIndexFastPath(
+					ctx, logger, mockDb, keyReader, req, decodeCtx, gate, &live, liveExec, liveStatementParams,
+					liveStatement, liveStmtQuery, execParamKey, execFallbackKey, userBodyNoise, noiseEngine,
+					txAgrees, isAhead, opts.refused, bound,
+				)
+				if fast.repeatResp != nil {
+					return fast.repeatResp, true, nil, nil
+				}
+				if fast.matched && fast.mock != nil && fast.resp != nil {
+					chosenResp, chosenMock = fast.resp, fast.mock
+					inWindow = true
+					matchedExecUsedMask = fast.usedMask
+				}
+			}
+		}
 		if chosenMock == nil && (!sameStatementOnly || len(maskedExecOwnCands) == 0) {
 			if fbWin := fallbacks.windowPick(); fbWin != nil {
 				if deferNoiseExecFallback {

@@ -2174,23 +2174,126 @@ func parseMySQLCalendarDate(s string) (time.Time, bool) {
 	}
 }
 
+// parseMySQLFastISODateTime parses standard ISO/SQL timestamps of the form
+// YYYY-MM-DD[ T]HH:MM[:SS[.f...]][Z|(+|-)HH[:MM]|(+|-)HHMM] directly from
+// ASCII bytes without invoking time.Parse (avoiding *time.ParseError heap
+// allocations across multi-layout probes on hot bulk writes).
+func parseMySQLFastISODateTime(s string) (t time.Time, hasTZ bool, hasSec bool, ok bool) {
+	n := len(s)
+	if n < 16 || n > 40 {
+		return time.Time{}, false, false, false
+	}
+	if s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' {
+		return time.Time{}, false, false, false
+	}
+	parse2 := func(i int) (int, bool) {
+		a, b := s[i], s[i+1]
+		if a < '0' || a > '9' || b < '0' || b > '9' {
+			return 0, false
+		}
+		return int(a-'0')*10 + int(b-'0'), true
+	}
+	y1, ok1 := parse2(0)
+	y2, ok2 := parse2(2)
+	mo, ok3 := parse2(5)
+	d, ok4 := parse2(8)
+	hh, ok5 := parse2(11)
+	mm, ok6 := parse2(14)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+		return time.Time{}, false, false, false
+	}
+	year := y1*100 + y2
+	if mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 {
+		return time.Time{}, false, false, false
+	}
+	// Validate calendar day (handles Feb 29 leap years, 30-day months).
+	if d > mysqlDaysInMonth(year, time.Month(mo)) {
+		return time.Time{}, false, false, false
+	}
+	pos := 16
+	ss := 0
+	ns := 0
+	if pos < n && s[pos] == ':' {
+		if pos+3 > n {
+			return time.Time{}, false, false, false
+		}
+		var okS bool
+		ss, okS = parse2(pos + 1)
+		if !okS || ss > 59 {
+			return time.Time{}, false, false, false
+		}
+		hasSec = true
+		pos += 3
+		if pos < n && s[pos] == '.' {
+			pos++
+			fracStart := pos
+			scale := 100_000_000
+			for pos < n && s[pos] >= '0' && s[pos] <= '9' {
+				if pos-fracStart >= 9 {
+					return time.Time{}, false, false, false
+				}
+				ns += int(s[pos]-'0') * scale
+				scale /= 10
+				pos++
+			}
+			if pos == fracStart {
+				return time.Time{}, false, false, false
+			}
+		}
+	}
+	loc := time.UTC
+	if pos < n {
+		switch s[pos] {
+		case 'Z':
+			if pos+1 != n {
+				return time.Time{}, false, false, false
+			}
+			hasTZ = true
+		case '+', '-':
+			sign := 1
+			if s[pos] == '-' {
+				sign = -1
+			}
+			tz := s[pos+1:]
+			var tzh, tzm int
+			var okH, okM bool
+			switch len(tz) {
+			case 2:
+				tzh, okH = parse2(pos + 1)
+				okM = true
+			case 4:
+				tzh, okH = parse2(pos + 1)
+				tzm, okM = parse2(pos + 3)
+			case 5:
+				if tz[2] != ':' {
+					return time.Time{}, false, false, false
+				}
+				tzh, okH = parse2(pos + 1)
+				tzm, okM = parse2(pos + 4)
+			default:
+				return time.Time{}, false, false, false
+			}
+			if !okH || !okM || tzh > 23 || tzm > 59 {
+				return time.Time{}, false, false, false
+			}
+			off := sign * (tzh*3600 + tzm*60)
+			if off != 0 {
+				loc = time.FixedZone("", off)
+			}
+			hasTZ = true
+		default:
+			return time.Time{}, false, false, false
+		}
+	}
+	return time.Date(year, time.Month(mo), d, hh, mm, ss, ns, loc), hasTZ, hasSec, true
+}
+
 func parseMySQLCalendarTimestamp(s string) (time.Time, bool) {
 	if len(s) < 16 || len(s) > 35 {
 		return time.Time{}, false
 	}
-	for _, layout := range []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05.999999999",
-		"2006-01-02T15:04:05",
-		"2006-01-02 15:04",
-		"2006-01-02T15:04",
-	} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t, true
-		}
+	if t, _, _, ok := parseMySQLFastISODateTime(s); ok {
+		return t, true
 	}
 	return time.Time{}, false
 }
@@ -2357,39 +2460,14 @@ func parseMySQLTimeOfDay(s string) (t time.Time, hasTZ bool, isTopOfHour bool, o
 	if len(s) < 19 || len(s) > 64 {
 		return time.Time{}, false, false, false
 	}
-	if s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':' {
+	parsed, tz, hasSec, fastOK := parseMySQLFastISODateTime(s)
+	if !fastOK || !hasSec {
 		return time.Time{}, false, false, false
 	}
-	for _, layout := range []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02 15:04:05.999999999Z07:00",
-		"2006-01-02 15:04:05Z07:00",
-		"2006-01-02 15:04:05.999999999-0700",
-		"2006-01-02 15:04:05-0700",
-		"2006-01-02 15:04:05-07",
-	} {
-		if parsed, err := time.Parse(layout, s); err == nil {
-			if parsed.Hour() == 0 && parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0 {
-				return time.Time{}, false, false, false
-			}
-			return parsed, true, parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0, true
-		}
+	if parsed.Hour() == 0 && parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0 {
+		return time.Time{}, false, false, false
 	}
-	for _, layout := range []string{
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05.999999999",
-		"2006-01-02T15:04:05",
-	} {
-		if parsed, err := time.Parse(layout, s); err == nil {
-			if parsed.Hour() == 0 && parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0 {
-				return time.Time{}, false, false, false
-			}
-			return parsed, false, parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0, true
-		}
-	}
-	return time.Time{}, false, false, false
+	return parsed, tz, parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0, true
 }
 
 func mysqlClockOffsetDelta(rec, live string, recAt, now time.Time) (delta time.Duration, isFullTime bool, topOfHour bool, bothFuture bool, ok bool) {
@@ -2502,41 +2580,15 @@ func parseMySQLRoundedBucketTime(s string) (t time.Time, hasTZ bool, isMidnight 
 	if len(s) < 19 || len(s) > 64 {
 		return time.Time{}, false, false, false
 	}
-	if s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':' {
+	parsed, tz, hasSec, fastOK := parseMySQLFastISODateTime(s)
+	if !fastOK || !hasSec {
 		return time.Time{}, false, false, false
 	}
-	for _, layout := range []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02 15:04:05.999999999Z07:00",
-		"2006-01-02 15:04:05Z07:00",
-		"2006-01-02 15:04:05.999999999-0700",
-		"2006-01-02 15:04:05-0700",
-		"2006-01-02 15:04:05-07",
-	} {
-		if parsed, err := time.Parse(layout, s); err == nil {
-			if parsed.Second() != 0 || parsed.Nanosecond() != 0 || (parsed.Minute() != 0 && parsed.Minute() != 30) {
-				return time.Time{}, false, false, false
-			}
-			mid := parsed.Hour() == 0 && parsed.Minute() == 0
-			return parsed, true, mid, true
-		}
+	if parsed.Second() != 0 || parsed.Nanosecond() != 0 || (parsed.Minute() != 0 && parsed.Minute() != 30) {
+		return time.Time{}, false, false, false
 	}
-	for _, layout := range []string{
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05.999999999",
-		"2006-01-02T15:04:05",
-	} {
-		if parsed, err := time.Parse(layout, s); err == nil {
-			if parsed.Second() != 0 || parsed.Nanosecond() != 0 || (parsed.Minute() != 0 && parsed.Minute() != 30) {
-				return time.Time{}, false, false, false
-			}
-			mid := parsed.Hour() == 0 && parsed.Minute() == 0
-			return parsed, false, mid, true
-		}
-	}
-	return time.Time{}, false, false, false
+	mid := parsed.Hour() == 0 && parsed.Minute() == 0
+	return parsed, tz, mid, true
 }
 
 // mysqlRoundedSlotOffsetWithinStep reports whether rec and live are both whole
@@ -2681,19 +2733,17 @@ func mysqlParsePeriodBoundaryDate(raw string) (year int, month time.Month, day i
 	if d, okD := parseMySQLCalendarDate(s); okD {
 		return d.Year(), d.Month(), d.Day(), "date", true
 	}
-	for _, layout := range mysqlInstantLayouts {
-		if t, err := time.Parse(layout, s); err == nil {
-			u := t.UTC()
-			h, m, sec := u.Clock()
-			ns := u.Nanosecond()
-			if h == 0 && m == 0 && sec == 0 && ns == 0 {
-				return u.Year(), u.Month(), u.Day(), "bod", true
-			}
-			if h == 23 && m == 59 && sec == 59 && (ns == 0 || ns == 999_000_000 || ns == 999_999_000 || ns == 999_999_999) {
-				return u.Year(), u.Month(), u.Day(), "eod", true
-			}
-			return 0, 0, 0, "", false
+	if t, _, hasSec, fastOK := parseMySQLFastISODateTime(s); fastOK && hasSec {
+		u := t.UTC()
+		h, m, sec := u.Clock()
+		ns := u.Nanosecond()
+		if h == 0 && m == 0 && sec == 0 && ns == 0 {
+			return u.Year(), u.Month(), u.Day(), "bod", true
 		}
+		if h == 23 && m == 59 && sec == 59 && (ns == 0 || ns == 999_000_000 || ns == 999_999_000 || ns == 999_999_999) {
+			return u.Year(), u.Month(), u.Day(), "eod", true
+		}
+		return 0, 0, 0, "", false
 	}
 	return 0, 0, 0, "", false
 }
@@ -4173,6 +4223,49 @@ func mysqlLongTextValueBytes(v any) ([]byte, bool) {
 	return nil, false
 }
 
+func mysqlStringContainCalendarDate(s string) bool {
+	if len(s) < 10 {
+		return false
+	}
+	for i := 0; i <= len(s)-10; i++ {
+		if (s[i] != '1' && s[i] != '2') || (s[i] == '1' && s[i+1] != '9') || (s[i] == '2' && s[i+1] != '0') {
+			continue
+		}
+		if s[i+2] < '0' || s[i+2] > '9' || s[i+3] < '0' || s[i+3] > '9' {
+			continue
+		}
+		sep := s[i+4]
+		if sep != '-' && sep != '/' {
+			continue
+		}
+		if s[i+5] < '0' || s[i+5] > '1' || s[i+6] < '0' || s[i+6] > '9' {
+			continue
+		}
+		month := (s[i+5]-'0')*10 + (s[i+6] - '0')
+		if month < 1 || month > 12 {
+			continue
+		}
+		if s[i+7] != sep {
+			continue
+		}
+		if s[i+8] < '0' || s[i+8] > '3' || s[i+9] < '0' || s[i+9] > '9' {
+			continue
+		}
+		day := (s[i+8]-'0')*10 + (s[i+9] - '0')
+		if day < 1 || day > 31 {
+			continue
+		}
+		if i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+			continue
+		}
+		if i+10 < len(s) && s[i+10] >= '0' && s[i+10] <= '9' {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func extractMySQLLongTextKeys(req mysql.Request, liveSQL string, liveStatementParams int) []mysqlLongTextKey {
 	if req.Header == nil {
 		return nil
@@ -4189,12 +4282,11 @@ func extractMySQLLongTextKeys(req mysql.Request, liveSQL string, liveStatementPa
 		var out []mysqlLongTextKey
 		for k, lit := range shape.literals {
 			if len(lit) >= mysqlLongTextIndexMinBytes {
-				b := []byte(lit)
 				out = append(out, mysqlLongTextKey{
 					slot:    k,
-					n:       len(b),
-					sum:     sha256.Sum256(b),
-					hasDate: mysqlBytesContainCalendarDate(b),
+					n:       len(lit),
+					sum:     mysqlSHA256String(lit),
+					hasDate: mysqlStringContainCalendarDate(lit),
 				})
 			}
 		}
@@ -4210,6 +4302,17 @@ func extractMySQLLongTextKeys(req mysql.Request, liveSQL string, liveStatementPa
 		}
 		var out []mysqlLongTextKey
 		for k, p := range params {
+			if s, isStr := p.Value.(string); isStr {
+				if len(s) >= mysqlLongTextIndexMinBytes {
+					out = append(out, mysqlLongTextKey{
+						slot:    k,
+						n:       len(s),
+						sum:     mysqlSHA256String(s),
+						hasDate: mysqlStringContainCalendarDate(s),
+					})
+				}
+				continue
+			}
 			if raw, ok := mysqlLongTextValueBytes(p.Value); ok {
 				out = append(out, mysqlLongTextKey{
 					slot:    k,
@@ -4310,6 +4413,12 @@ func mysqlMockLongTextMatchMask(m *models.Mock, want []mysqlLongTextKey, ignoreS
 			for i := 0; i < limit; i++ {
 				wk := want[i]
 				if wk.slot < 0 || wk.slot >= len(params) {
+					continue
+				}
+				if s, isStr := params[wk.slot].Value.(string); isStr {
+					if len(s) == wk.n && mysqlSHA256String(s) == wk.sum {
+						mask |= 1 << uint(i)
+					}
 					continue
 				}
 				if raw, ok := mysqlLongTextValueBytes(params[wk.slot].Value); ok && len(raw) == wk.n && sha256.Sum256(raw) == wk.sum {

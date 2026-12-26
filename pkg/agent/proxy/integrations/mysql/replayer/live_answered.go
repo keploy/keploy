@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
-	"io"
 	"math"
 	"sort"
 	"strings"
@@ -1461,15 +1460,34 @@ func mysqlCommandKey(req mysql.Request, decodeCtx *wire.DecodeContext, dbName, u
 	return sum, true
 }
 
+var mysqlSHA256BufPool = sync.Pool{
+	New: func() any {
+		return new([512]byte)
+	},
+}
+
 func writeLiveUint64(h hash.Hash, v uint64) {
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], v)
-	_, _ = h.Write(buf[:])
+	bp := mysqlSHA256BufPool.Get().(*[512]byte)
+	binary.LittleEndian.PutUint64(bp[:8], v)
+	_, _ = h.Write(bp[:8])
+	mysqlSHA256BufPool.Put(bp)
+}
+
+func writeSHA256String(h hash.Hash, s string) {
+	if len(s) == 0 {
+		return
+	}
+	bp := mysqlSHA256BufPool.Get().(*[512]byte)
+	for i := 0; i < len(s); i += len(bp) {
+		n := copy(bp[:], s[i:])
+		_, _ = h.Write(bp[:n])
+	}
+	mysqlSHA256BufPool.Put(bp)
 }
 
 func writeLiveStr(h hash.Hash, s string) {
 	writeLiveUint64(h, uint64(len(s)))
-	_, _ = io.WriteString(h, s)
+	writeSHA256String(h, s)
 }
 
 func writeLiveBytes(h hash.Hash, b []byte) {

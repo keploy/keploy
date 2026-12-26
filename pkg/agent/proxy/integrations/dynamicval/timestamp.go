@@ -3217,6 +3217,30 @@ func parseTimestamp(s string, loc *time.Location) (time.Time, tsFormat) {
 
 	// 3. SQL / PostgreSQL timestamptz / Ruby Time#to_s / BigQuery / Go time.String().
 	if len(s) >= 19 && s[4] == '-' && s[7] == '-' && s[10] == ' ' && s[13] == ':' && s[16] == ':' {
+		// Fast path for naive SQL timestamps ("2006-01-02 15:04:05" or
+		// "2006-01-02 15:04:05.999999999") with no trailing timezone: avoids
+		// allocating 17 *time.ParseError structs before reaching the naive
+		// layouts below.
+		isNaiveSQLTail := len(s) == 19
+		if !isNaiveSQLTail && s[19] == '.' && len(s) > 20 && len(s) <= 29 {
+			isNaiveSQLTail = true
+			for i := 20; i < len(s); i++ {
+				if s[i] < '0' || s[i] > '9' {
+					isNaiveSQLTail = false
+					break
+				}
+			}
+		}
+		if isNaiveSQLTail {
+			layout := "2006-01-02 15:04:05"
+			if len(s) > 19 {
+				layout = "2006-01-02 15:04:05.999999999"
+			}
+			if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+				return t, tsFormatNaiveDateTime
+			}
+			return time.Time{}, tsFormatNone
+		}
 		clean := s
 		if mIdx := strings.Index(clean, " m="); mIdx > 19 {
 			clean = clean[:mIdx]

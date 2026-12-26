@@ -234,6 +234,14 @@ const (
 	mysqlSlotBytesPrefix  = "\x00keploy_mysql_bytes:"
 )
 
+func mysqlSHA256String(s string) [32]byte {
+	h := sha256.New()
+	writeSHA256String(h, s)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
 func mysqlSlotValueHash(s string) ([32]byte, bool) {
 	inner := s
 	isBytes := strings.HasPrefix(s, mysqlSlotBytesPrefix)
@@ -246,7 +254,7 @@ func mysqlSlotValueHash(s string) ([32]byte, bool) {
 		}
 		parsed, ok := decodeStrictJSONContainer(inner)
 		if !ok {
-			return sha256.Sum256([]byte(s)), true
+			return mysqlSHA256String(s), true
 		}
 		nodes := 0
 		canon, ok := canonicalOrderFreeJSONKeyBounded(parsed, 0, &nodes)
@@ -255,15 +263,15 @@ func mysqlSlotValueHash(s string) ([32]byte, bool) {
 		}
 		if isBytes {
 			h := sha256.New()
-			_, _ = h.Write([]byte(mysqlSlotBytesPrefix))
-			_, _ = h.Write([]byte(canon))
+			writeSHA256String(h, mysqlSlotBytesPrefix)
+			writeSHA256String(h, canon)
 			var sum [32]byte
 			h.Sum(sum[:0])
 			return sum, true
 		}
-		return sha256.Sum256([]byte(canon)), true
+		return mysqlSHA256String(canon), true
 	}
-	return sha256.Sum256([]byte(s)), true
+	return mysqlSHA256String(s), true
 }
 
 func extractMySQLMockSlotScalars(m *models.Mock, reqType string, wantCount int) ([]string, bool) {
@@ -484,8 +492,12 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 				} else if first != v {
 					b.slotValMulti[k] = true
 				}
-				b.slotValRawMaxPos[mysqlSlotValKey{slot: k, sum: sha256.Sum256([]byte(v))}] = p
-				if sum, hOK := mysqlSlotValueHash(v); hOK {
+				rawSum := mysqlSHA256String(v)
+				b.slotValRawMaxPos[mysqlSlotValKey{slot: k, sum: rawSum}] = p
+				inner := strings.TrimPrefix(v, mysqlSlotBytesPrefix)
+				if !mysqlLooksLikeJSONContainerText(inner) {
+					b.slotValMaxPos[mysqlSlotValKey{slot: k, sum: rawSum}] = p
+				} else if sum, hOK := mysqlSlotValueHash(v); hOK {
 					b.slotValMaxPos[mysqlSlotValKey{slot: k, sum: sum}] = p
 				} else {
 					if b.slotValUnhashableMaxPos == nil {
@@ -529,7 +541,7 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 			return false
 		}
 		if recSum, rOK := mysqlSlotValueHash(recVals[k]); rOK && recSum == sum {
-			if rawMax, exists := b.slotValRawMaxPos[mysqlSlotValKey{slot: k, sum: sha256.Sum256([]byte(liveVals[k]))}]; exists && rawMax > maxAllowedPos {
+			if rawMax, exists := b.slotValRawMaxPos[mysqlSlotValKey{slot: k, sum: mysqlSHA256String(liveVals[k])}]; exists && rawMax > maxAllowedPos {
 				return false
 			}
 			continue
@@ -1262,7 +1274,8 @@ func tryMySQLOwnTestIndexFastPath(
 	// Step 1: O(1) exact own match by recorded fingerprint.
 	// Compute multiUser/multiDB ONLY over this exact key's bucket (cached)
 	// and stop immediately at the first rank-0 hit.
-	if liveRecKey, ok := mysqlCommandKey(req, decodeCtx, "", ""); ok {
+	liveRecKey, liveRecKeyOK := mysqlCommandKey(req, decodeCtx, "", "")
+	if liveRecKeyOK {
 		var bestExact *models.Mock
 		bestRank := 18
 		hasTxMismatchExact := false
@@ -1555,7 +1568,7 @@ func tryMySQLOwnTestIndexFastPath(
 	//   daily tables) still match while non-date known values stay protected.
 	// - Repeated WRITE already sent by this test: keep writeRepeatRefused so
 	//   same-day repeats are refused.
-	if mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) {
+	if mysqlSetHasExactRecordedCallWithKey(mockDb, req, liveRecKey, liveRecKeyOK) {
 		if !mysqlCommandIsWrite(req, decodeCtx) || !writeRepeatRefused {
 			return mysqlFastPathResult{}
 		}
@@ -2500,8 +2513,17 @@ func mysqlSetHasExactRecordedCall(mockDb integrations.MockMemDb, req mysql.Reque
 		}
 	}
 	liveKey, ok := mysqlCommandKey(req, decodeCtx, "", "")
-	if !ok {
+	return mysqlSetHasExactRecordedCallWithKey(mockDb, req, liveKey, ok)
+}
+
+func mysqlSetHasExactRecordedCallWithKey(mockDb integrations.MockMemDb, req mysql.Request, liveKey [32]byte, ok bool) bool {
+	if mockDb == nil || req.Header == nil || !ok {
 		return false
+	}
+	if req.Header.Type == comStmtExecute {
+		if ep, epOK := req.Message.(*mysql.StmtExecutePacket); epOK && mysqlExecAllRecordedParamsNull(ep) {
+			return false
+		}
 	}
 	keys, _ := loadMySQLSetExactAndShapeNoise(mockDb)
 	_, hit := keys[liveKey]
