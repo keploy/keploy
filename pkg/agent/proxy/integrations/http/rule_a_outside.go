@@ -162,13 +162,12 @@ func recordedQueryEqual(rawURL string, urlParams map[string]string, liveQuery ur
 	return true
 }
 
-// outsideRuleAQueryValuesOK enforces INBOX 12:59 (1) on outside-of-test
-// Rule A second-look candidates: query parameter keys must match, and each
-// differing query value is accepted only when it is a date/time token,
-// same-class dynamic/app-made value, OR the "ONLY ONE VALUE" exception holds
-// (the full recorded set on this method+path template holds only one distinct
-// recorded value at that query key AND the live value is not known elsewhere).
-func outsideRuleAQueryValuesOK(mockDb integrations.MockMemDb, input *req, m *models.Mock, allCands []*models.Mock) bool {
+// outsideRuleAQueryValuesOK enforces Rule A on outside-of-test second-look
+// candidates: query parameter keys must match, and each differing query value
+// is accepted only when it is a date/time token or same-class dynamic/app-made
+// value (matching v3.13.23, which refuses changed query words like ?env=ci
+// against ?env=prod outside a test).
+func outsideRuleAQueryValuesOK(mockDb integrations.MockMemDb, input *req, m *models.Mock) bool {
 	if input == nil || input.url == nil || m == nil || m.Spec.HTTPReq == nil {
 		return false
 	}
@@ -177,7 +176,6 @@ func outsideRuleAQueryValuesOK(mockDb integrations.MockMemDb, input *req, m *mod
 	if len(recQ) != len(liveQ) {
 		return false
 	}
-	var differingKeys []string
 	for k, lvs := range liveQ {
 		rvs, ok := recQ[k]
 		if !ok {
@@ -200,61 +198,7 @@ func outsideRuleAQueryValuesOK(mockDb integrations.MockMemDb, input *req, m *mod
 		if rc := queryValueTypeClass(rv); rc != "" && rc == queryValueTypeClass(lv) {
 			continue
 		}
-		differingKeys = append(differingKeys, k)
-	}
-	if len(differingKeys) == 0 {
-		return true
-	}
-	// Exception "ONLY ONE VALUE": for each differing query key, scan the full
-	// recorded set (plus allCands) on this (method, path template) to verify
-	// only 1 distinct value was recorded at that key AND the live value does
-	// not appear as a known value in any other recording on this route/set.
-	liveNormPath := idKey(input.method, input.url.Path)
-	distinctByKey := make(map[string]map[string]struct{}, len(differingKeys))
-	liveKnown := make(map[string]bool, len(differingKeys))
-	for _, k := range differingKeys {
-		distinctByKey[k] = make(map[string]struct{}, 2)
-	}
-	inspect := func(rm *models.Mock) {
-		if rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil {
-			return
-		}
-		if string(rm.Spec.HTTPReq.Method) != input.method {
-			return
-		}
-		mp, okP := recordedURLPath(rm.Spec.HTTPReq.URL)
-		if !okP || idKey(input.method, mp) != liveNormPath {
-			return
-		}
-		rq := recordedCleanQuery(rm.Spec.HTTPReq.URL, rm.Spec.HTTPReq.URLParams)
-		for _, k := range differingKeys {
-			if vs, ok := rq[k]; ok {
-				joined := strings.Join(vs, ", ")
-				distinctByKey[k][joined] = struct{}{}
-				if joined == strings.Join(liveQ[k], ", ") {
-					liveKnown[k] = true
-				}
-			}
-		}
-	}
-	for _, cm := range allCands {
-		inspect(cm)
-	}
-	if mockDb != nil {
-		visit := func(_ string, load func() (*models.Mock, error)) bool {
-			if rm, err := load(); err == nil {
-				inspect(rm)
-			}
-			return true
-		}
-		if okAll, errAll := integrations.RangeAllRecordedSet(mockDb, visit); errAll != nil || !okAll {
-			_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
-		}
-	}
-	for _, k := range differingKeys {
-		if liveKnown[k] || len(distinctByKey[k]) != 1 {
-			return false
-		}
+		return false
 	}
 	return true
 }
@@ -402,7 +346,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				}) {
 				return false
 			}
-			if !outsideRuleAQueryValuesOK(mockDb, input, m, cands) {
+			if !outsideRuleAQueryValuesOK(mockDb, input, m) {
 				return false
 			}
 		}

@@ -3084,25 +3084,20 @@ func TestStrictHTTP_RuleA_Row116_Row118_And_Hunt1b(t *testing.T) {
 		}
 	})
 
-	t.Run("ruleA_onlyone_query_value_exception_single_served_two_refused", func(t *testing.T) {
+	t.Run("ruleA_changed_query_word_outside_stays_refused_like_31323", func(t *testing.T) {
 		for _, mode := range []string{"0", "1"} {
 			t.Run("KEPLOY_PROVEN="+mode, func(t *testing.T) {
 				t.Setenv("KEPLOY_PROVEN", mode)
 				h := httpint.New(zap.NewNop())
 
-				// Single distinct value recorded at ?env=prod -> ?env=ci served via ONLY ONE VALUE exception.
+				// v3.13.23 refuses changed query words (?env=prod -> ?env=ci) outside a test.
 				mProd := makeDynHTTPMock("onlyone-prod", http.MethodGet, "api.local", "/v1/settings?env=prod", "", "", `{"cfg":"prod"}`, t0.Add(time.Second))
 				mmOne := newOutsideMM(t, []*models.Mock{mProd}, nil, nil, t0.Add(30*time.Second))
-				if st, b := sendRawHTTPWithHeaders(t, h, mmOne, http.MethodGet, "api.local", "/v1/settings?env=ci", "", "", nil); st != http.StatusOK || b != `{"cfg":"prod"}` {
-					t.Fatalf("ruleA onlyone single recorded value ?env=ci got %d %q, want 200 prod", st, b)
+				if st, b := sendRawHTTPWithHeaders(t, h, mmOne, http.MethodGet, "api.local", "/v1/settings?env=ci", "", "", nil); st != http.StatusBadGateway {
+					t.Fatalf("ruleA changed query word ?env=ci must stay refused 502 like 3.13.23, got %d %q", st, b)
 				}
-
-				// Two distinct values recorded (?env=prod and ?env=staging) -> ?env=ci MUST be refused 502.
-				mProd2 := makeDynHTTPMock("two-prod", http.MethodGet, "api.local", "/v1/settings?env=prod", "", "", `{"cfg":"prod"}`, t0.Add(time.Second))
-				mStg := makeDynHTTPMock("two-stg", http.MethodGet, "api.local", "/v1/settings?env=staging", "", "", `{"cfg":"staging"}`, t0.Add(2*time.Second))
-				mmTwo := newOutsideMM(t, []*models.Mock{mProd2, mStg}, nil, nil, t0.Add(30*time.Second))
-				if st, b := sendRawHTTPWithHeaders(t, h, mmTwo, http.MethodGet, "api.local", "/v1/settings?env=ci", "", "", nil); st != http.StatusBadGateway {
-					t.Fatalf("ruleA two distinct values ?env=ci must refuse 502, got %d %q", st, b)
+				if st, b := sendRawHTTPWithHeaders(t, h, mmOne, http.MethodGet, "api.local", "/v1/settings?env=prod", "", "", nil); st != http.StatusOK || b != `{"cfg":"prod"}` {
+					t.Fatalf("ruleA exact query ?env=prod control got %d %q, want 200 prod", st, b)
 				}
 			})
 		}

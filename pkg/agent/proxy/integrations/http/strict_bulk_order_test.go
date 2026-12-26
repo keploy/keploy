@@ -409,7 +409,7 @@ func TestStrictHTTP_BulkWriteReorderedNDJSONAndNumberedForms(t *testing.T) {
 						in := sent(tc.path, map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, tc.liveBody)
 						live := destination{host: "api.local"}
 						n := strictNoise{noiseEngine: mocknoise.New(nil, true, false)}
-						if d := strictNoiseDetectServedDynamicBody(t.Context(), in, live, m, n, cand); len(d) != 0 {
+						if d := strictNoiseDetectServedDynamicBody(t.Context(), in, live, m, n, dynamicval.Options{}, cand); len(d) != 0 {
 							t.Fatalf("%s: strictNoiseDetectServedDynamicBody must return nil for reordered body, got %v", tc.name, d)
 						}
 
@@ -663,7 +663,7 @@ func TestStrictHTTP_BulkWriteReorderedNDJSONAndNumberedForms(t *testing.T) {
 				cand.mock = m
 				n := strictNoise{noiseEngine: mocknoise.New(nil, true, false)}
 				own := func(mm *models.Mock) bool { return mm == m }
-				if got := learnedNoiseForDynamicUnclearPick(t.Context(), m, in, destination{host: "api.local"}, []*models.Mock{m}, []dynamicMatchCandidate{cand}, own, nil, n, dynamicval.Options{}, cand); len(got) != 0 {
+				if got := newHTTP().learnedNoiseForDynamicUnclearPick(t.Context(), m, in, destination{host: "api.local"}, []*models.Mock{m}, []dynamicMatchCandidate{cand}, own, nil, n, dynamicval.Options{}, cand); len(got) != 0 {
 					t.Fatalf("reordered prose form must not persist unclear noise, got %v", got)
 				}
 			})

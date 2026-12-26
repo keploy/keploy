@@ -260,14 +260,14 @@ func TestStrictNoiseDetect_SameLeafPathVetoAndOutsideTestOrder(t *testing.T) {
 			method: "POST",
 			body:   []byte(`{"text":"gamma delta zeta"}`),
 		}
-		live := destination{host: "svc.local", port: "80"}
+		live := destination{host: "svc.local:80"}
 		// Inside a test: closest-text choice puts m2 (2 shared words) ahead of m1 (0).
 		inside := preferHigherTextOverlapInTopTier(context.Background(), nil, input, live, []*models.Mock{m1, m2}, nil, strictNoise{})
 		if len(inside) != 1 || inside[0] != m2 {
 			t.Fatalf("inside test expected closest-text m2, got %v", inside)
 		}
 		// Outside a test: closest-text choice must not run; recorded order stays [m1, m2].
-		outCtx := withOutsideTestPin(context.Background(), true)
+		outCtx := withOutsideTest(context.Background(), true)
 		outside := preferHigherTextOverlapInTopTier(outCtx, nil, input, live, []*models.Mock{m1, m2}, nil, strictNoise{})
 		if len(outside) != 2 || outside[0] != m1 || outside[1] != m2 {
 			t.Fatalf("outside test must preserve recorded order [m1, m2], got %v", outside)
