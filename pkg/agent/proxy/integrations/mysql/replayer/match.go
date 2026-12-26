@@ -1383,29 +1383,41 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		return 2
 	}
 	pastFirstTest := false
+	outsideWindowIdx := -1
 	if outside && !windowActive && gapsKnown {
 		placer, ok := mockDb.(integrations.RunPlacer)
 		if (!ok || placer == nil) && unwrapMySQLRootMockDb(mockDb) != nil {
 			placer, ok = unwrapMySQLRootMockDb(mockDb).(integrations.RunPlacer)
 		}
-		if ok && placer != nil && placer.RunPlace().Reached > 0 {
-			pastFirstTest = true
+		if ok && placer != nil {
+			if reached := placer.RunPlace().Reached; reached > 0 {
+				pastFirstTest = true
+				outsideWindowIdx = (reached - 1) / 2
+			}
 		}
 	}
 	outsideGapEffRank := func(mk *models.Mock) int {
-		if outside && mk != nil && mk.Name != "" && isMySQLOutsideMockUsed(mockDb, mk.Name) {
-			return 3
-		}
-		rank := outsideGapRank(mk)
+		used := outside && mk != nil && mk.Name != "" && isMySQLOutsideMockUsed(mockDb, mk.Name)
 		if pastFirstTest && gapsKnown && mk != nil {
-			if gap, known := windowIndex.RecordedWindowIndex(mk.Spec.ReqTimestampMock); known {
-				if gap >= 0 {
+			gap, known := windowIndex.RecordedWindowIndex(mk.Spec.ReqTimestampMock)
+			if !used {
+				if known && outsideWindowIdx > 0 && gap == outsideWindowIdx-1 {
+					return 0
+				}
+				if known && gap == outsideWindowIdx {
 					return 1
 				}
+				return 3
+			}
+			if known && gap >= 0 {
 				return 2
 			}
+			return 4
 		}
-		return rank
+		if used {
+			return 3
+		}
+		return outsideGapRank(mk)
 	}
 
 	// pool is the full merged pool, filled on first need. When the in-window

@@ -1538,9 +1538,6 @@ func mysqlOutsideSlotDiffAllowed(
 	rv, lv string,
 	cOpts dynamicval.Options,
 ) bool {
-	if isWrite && !slotNoise && mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, cOpts, true, true) {
-		return false
-	}
 	if isWrite && slotRole == mysqlSlotRolePayload {
 		return true
 	}
@@ -2166,15 +2163,6 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 			return false
 		}
 		if recShape.template != ev.liveShape.template {
-			if ev.isWrite {
-				normLive := ev.liveSQLNorm
-				if normLive == "" {
-					normLive = ev.liveSQL
-				}
-				if mysqlCandidateHasClockDistanceMismatch(ev.mockDb, m, nil, normLive, ev.req, ev.baseOpts, true, true, true, nil) {
-					return false
-				}
-			}
 			pairs, ok := extractSQLDifferingTablePairs(recShape.template, ev.liveShape.template)
 			if !ok || len(pairs) == 0 {
 				return false
@@ -2185,6 +2173,9 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 					return false
 				}
 			}
+		}
+		if _, pureOK := mysqlPureOKReceipt(m); ev.isWrite && pureOK && !ev.liveValueKnown(m) {
+			return true
 		}
 		for k := range ev.liveShape.literals {
 			if ev.liveShape.literals[k] == recShape.literals[k] {
@@ -2197,9 +2188,6 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 				role = ev.roles[k]
 			}
 			slotNoise := mysqlSlotIsExplicitNoise(nil, m, comQuery, k)
-			if ev.isWrite && !slotNoise && mysqlValueHasClockDistanceMismatch(ev.mockDb, rv, lv, cOpts, true, true) {
-				return false
-			}
 			if !mysqlOutsideSlotDiffAllowed(ctx, ev.mockDb, role, ev.hasRowKey, ev.isWrite, slotNoise, rv, lv, cOpts) &&
 				!ev.singleRecordedSlot(m, k) {
 				return false
@@ -2232,9 +2220,6 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 			if !sqlCouldDifferInDynamicTable(recSQL, ev.liveSQLNorm) {
 				return false
 			}
-			if ev.isWrite && mysqlCandidateHasClockDistanceMismatch(ev.mockDb, m, nil, ev.liveSQLNorm, ev.req, ev.baseOpts, true, true, true, nil) {
-				return false
-			}
 			pairs, ok := extractSQLDifferingTablePairs(recSQL, ev.liveSQLNorm)
 			if !ok || len(pairs) == 0 {
 				return false
@@ -2245,6 +2230,9 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 					return false
 				}
 			}
+		}
+		if _, pureOK := mysqlPureOKReceipt(m); ev.isWrite && pureOK && !ev.liveValueKnown(m) {
+			return true
 		}
 		checkTypes := typesSentByBoth(expExec, ev.actExec)
 		for k := range ev.liveParams {
@@ -2264,9 +2252,6 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 				return false
 			}
 			slotNoise := mysqlSlotIsExplicitNoise(nil, m, comStmtExecute, k)
-			if ev.isWrite && !slotNoise && mysqlValueHasClockDistanceMismatch(ev.mockDb, rs, ls, cOpts, true, true) {
-				return false
-			}
 			if !mysqlOutsideSlotDiffAllowed(ctx, ev.mockDb, role, ev.hasRowKey, ev.isWrite, slotNoise, rs, ls, cOpts) &&
 				!ev.singleRecordedSlot(m, k) {
 				return false

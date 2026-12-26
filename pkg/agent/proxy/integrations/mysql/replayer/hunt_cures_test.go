@@ -362,6 +362,57 @@ func TestMySQL_OutsideBetweenTestsReadPrefersCurrentGapOverStartup(t *testing.T)
 		if err2 != nil || !ok2 || okRowsOf(resp2) != 200 {
 			t.Fatalf("gap-2 prepared read with leftover startup: want r2(200), got ok=%v rows=%d err=%v miss=%s", ok2, okRowsOf(resp2), err2, miss2)
 		}
+
+		// Second poll in gap 2 (Run B): used gap-2 r2(200) must still beat leftover unused start-up r0b(100).
+		resp3, ok3, miss3, err3 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+		if err3 != nil || !ok3 || okRowsOf(resp3) != 200 {
+			t.Fatalf("second gap-2 prepared read with leftover startup: want r2(200), got ok=%v rows=%d err=%v miss=%s", ok3, okRowsOf(resp3), err3, miss3)
+		}
+	})
+
+	t.Run("prepared_execute_fast_replay_skips_early_gap_for_recent_gap", func(t *testing.T) {
+		// Run A: recorded gap1=100, gap2=200, gap3=200; live first poll after start-up lands in gap3 -> want 200.
+		const sqlText = "SELECT value FROM settings WHERE name = ?"
+		params := []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "limits"}}
+
+		g1 := mkAutoLearnExecMockWithAuth("r-g1", sqlText, params, 100, base.Add(17*time.Second), "shop", "app")
+		g1.TestModeInfo.Lifetime = models.LifetimeSession
+		g2 := mkAutoLearnExecMockWithAuth("r-g2", sqlText, params, 200, base.Add(28*time.Second), "shop", "app")
+		g2.TestModeInfo.Lifetime = models.LifetimeSession
+		g3 := mkAutoLearnExecMockWithAuth("r-g3", sqlText, params, 200, base.Add(42*time.Second), "shop", "app")
+		g3.TestModeInfo.Lifetime = models.LifetimeSession
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "t1", Start: w1Start, End: w1End},
+			{TestCase: "t2", Start: w2Start, End: w2End},
+			{TestCase: "t3", Start: w3Start, End: w3End},
+		})
+		pool := []*models.Mock{g1, g2, g3}
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range pool {
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, pool, models.BaseTime, w3End)
+
+		mm.ServeExactTest("t1", nil)
+		mm.ServeExactPool("gap1", []string{g1.Name})
+		mm.ServeExactTest("t2", nil)
+		mm.ServeExactPool("gap2", []string{g1.Name, g2.Name})
+		mm.ServeExactTest("t3", nil)
+		mm.ServeExactPool("gap3", []string{g1.Name, g2.Name, g3.Name})
+
+		req, dctx := mkAutoLearnExecLiveWithAuth(1, sqlText, params, "shop", "app")
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+		if err != nil || !ok || okRowsOf(resp) != 200 {
+			t.Fatalf("gap-3 prepared read skipping gap1/gap2: want 200, got ok=%v rows=%d err=%v miss=%s", ok, okRowsOf(resp), err, miss)
+		}
 	})
 
 	t.Run("text_query", func(t *testing.T) {
@@ -730,4 +781,165 @@ func TestMySQL_OutsideSecondLookProperty200ChangedRequests(t *testing.T) {
 			t.Fatalf("exec case %d (%q): released missed but strict served", i, stmtSQL)
 		}
 	}
+}
+
+// TestMySQL_OutsidePureOKWriteWithoutDataServedAcrossClockAndKeyDrift verifies
+// that an outside-of-test write whose recorded answer is a pure OK packet with
+// LastInsertID == 0 (carries no data) is served across clock, sequence, and
+// fresh-ID drift when no other recorded key matches, while writes with
+// LastInsertID > 0, extra/missing columns, and other-DB calls remain guarded.
+func TestMySQL_OutsidePureOKWriteWithoutDataServedAcrossClockAndKeyDrift(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	mkPureOKQuery := func(name, sqlText string, ts time.Time) *models.Mock {
+		m := mkAutoLearnQueryMock(name, sqlText, 1, ts)
+		m.Spec.Metadata["database"] = "shop"
+		m.Spec.Metadata["user"] = "app"
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		return m
+	}
+	mkPureOKExec := func(name, sqlText string, params []mysql.Parameter, ts time.Time) *models.Mock {
+		m := mkAutoLearnExecMockWithAuth(name, sqlText, params, 1, ts, "shop", "app")
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		return m
+	}
+
+	recIns := mkPureOKQuery("w-ins", "INSERT INTO audit_events (actor, payload, created_at) VALUES ('svc-a', 'v1', '2026-12-26 10:00:00')", base.Add(1*time.Second))
+	recUpd := mkPureOKQuery("w-upd", "UPDATE worker_leases SET heartbeat_at = '2026-12-26 10:00:00', seq = 1 WHERE worker_id = 'w-1'", base.Add(2*time.Second))
+	recDel := mkPureOKQuery("w-del", "DELETE FROM stale_tokens WHERE expires_at < '2026-12-26 09:00:00' AND scope = 'boot'", base.Add(3*time.Second))
+	recExecIns := mkPureOKExec("w-eins", "INSERT INTO job_runs (run_id, status, started_at) VALUES (?, ?, ?)", []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "11111111-1111-4111-8111-111111111111"},
+		{Type: uint16(mysql.FieldTypeString), Value: "started"},
+		{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:00"},
+	}, base.Add(4*time.Second))
+	recExecUpd := mkPureOKExec("w-eupd", "UPDATE job_runs SET status = ?, updated_at = ? WHERE run_id = ?", []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "ready"},
+		{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:05"},
+		{Type: uint16(mysql.FieldTypeString), Value: "11111111-1111-4111-8111-111111111111"},
+	}, base.Add(5*time.Second))
+	recWithID := mkPureOKQuery("w-with-id", "INSERT INTO seq_jobs (tag, at) VALUES ('a', '2026-12-26 10:00:00')", base.Add(6*time.Second))
+	recWithID.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = 42
+
+	mkMgr := func(mocks ...*models.Mock) *proxy.MockManager {
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(2 * time.Hour), true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "t1", Start: base.Add(20 * time.Second), End: base.Add(30 * time.Second)},
+		})
+		pool := make([]*models.Mock, len(mocks))
+		names := make([]string, len(mocks))
+		for i, m := range mocks {
+			pool[i] = m.ShallowCopy()
+			names[i] = m.Name
+		}
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range pool {
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, pool, models.BaseTime, base.Add(30*time.Second))
+		mm.ServeExactPool("startup", names)
+		return mm
+	}
+
+	// All 5 pure-OK outside writes with drifted timestamps/seq/UUIDs MUST serve.
+	for _, q := range []struct {
+		name string
+		mock *models.Mock
+		sql  string
+	}{
+		{"ins_drifted_ts_payload", recIns, "INSERT INTO audit_events (actor, payload, created_at) VALUES ('svc-a', 'v9', '2026-12-26 12:07:00')"},
+		{"upd_drifted_ts_seq", recUpd, "UPDATE worker_leases SET heartbeat_at = '2026-12-26 12:15:00', seq = 17 WHERE worker_id = 'w-1'"},
+		{"del_drifted_ts", recDel, "DELETE FROM stale_tokens WHERE expires_at < '2026-12-26 11:08:00' AND scope = 'boot'"},
+	} {
+		req, dc := mkAutoLearnQueryLive(q.sql)
+		dc.Database, dc.Username = "shop", "app"
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mkMgr(q.mock), dc); err != nil || !ok {
+			t.Fatalf("%s: want pure-OK outside write served, got ok=%v err=%v miss=%s", q.name, ok, err, miss)
+		}
+	}
+	for _, e := range []struct {
+		name   string
+		mock   *models.Mock
+		sql    string
+		params []mysql.Parameter
+	}{
+		{"eins_fresh_uuid_ts", recExecIns, "INSERT INTO job_runs (run_id, status, started_at) VALUES (?, ?, ?)", []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "22222222-2222-4222-8222-222222222209"},
+			{Type: uint16(mysql.FieldTypeString), Value: "started"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 12:08:00"},
+		}},
+		{"eupd_fresh_uuid_ts", recExecUpd, "UPDATE job_runs SET status = ?, updated_at = ? WHERE run_id = ?", []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "ready"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 12:14:00"},
+			{Type: uint16(mysql.FieldTypeString), Value: "33333333-3333-4333-8333-333333333309"},
+		}},
+	} {
+		req, dc := mkAutoLearnExecLiveWithAuth(1, e.sql, e.params, "shop", "app")
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mkMgr(e.mock), dc); err != nil || !ok {
+			t.Fatalf("%s: want pure-OK prepared outside write served, got ok=%v err=%v miss=%s", e.name, ok, err, miss)
+		}
+	}
+
+	// Outside writes with shifted date/time distances (db-scheduler 02:30 job,
+	// weekly roll-up Tue->Sat, last-business-day Mon->Wed) MUST be served in
+	// both text and prepared protocols even when LastInsertID > 0 (clock
+	// distance is an order, never a refusal).
+	for _, tc := range []struct {
+		name     string
+		recAt    time.Time
+		liveNow  time.Time
+		table    string
+		col      string
+		recDate  string
+		liveDate string
+	}{
+		{"db_scheduler_0230", time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC), time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC), "scheduled_tasks", "execution_time", "2026-12-26 02:30:00", "2026-12-26 02:30:00"},
+		{"weekly_rollup_tue_to_sat", time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC), time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC), "weekly_stats", "week_start", "2026-12-14", "2026-12-21"},
+		{"settlement_last_bday_mon_to_wed", time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC), time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC), "settlements", "business_date", "2026-12-18", "2026-12-22"},
+	} {
+		// Text protocol (with LastInsertID > 0).
+		recSQL := fmt.Sprintf("INSERT INTO %s (job_name, %s) VALUES ('daily', '%s')", tc.table, tc.col, tc.recDate)
+		liveSQL := fmt.Sprintf("INSERT INTO %s (job_name, %s) VALUES ('daily', '%s')", tc.table, tc.col, tc.liveDate)
+		mq := mkPureOKQuery("w-q-"+tc.name, recSQL, tc.recAt)
+		mq.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = 77
+		mmQ := mkMgr(mq)
+		mmQ.SetAppClock(func(time.Time) (time.Time, bool) { return tc.liveNow, true })
+		reqQ, dcQ := mkAutoLearnQueryLive(liveSQL)
+		dcQ.Database, dcQ.Username = "shop", "app"
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqQ, mmQ, dcQ); err != nil || !ok {
+			t.Fatalf("%s text: want served, got ok=%v err=%v miss=%s", tc.name, ok, err, miss)
+		}
+
+		// Prepared protocol (with LastInsertID > 0).
+		prepSQL := fmt.Sprintf("INSERT INTO %s (job_name, %s) VALUES (?, ?)", tc.table, tc.col)
+		me := mkPureOKExec("w-e-"+tc.name, prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "daily"},
+			{Type: uint16(mysql.FieldTypeString), Value: tc.recDate},
+		}, tc.recAt)
+		me.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = 78
+		mmE := mkMgr(me)
+		mmE.SetAppClock(func(time.Time) (time.Time, bool) { return tc.liveNow, true })
+		reqE, dcE := mkAutoLearnExecLiveWithAuth(1, prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "daily"},
+			{Type: uint16(mysql.FieldTypeString), Value: tc.liveDate},
+		}, "shop", "app")
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqE, mmE, dcE); err != nil || !ok {
+			t.Fatalf("%s prepared: want served, got ok=%v err=%v miss=%s", tc.name, ok, err, miss)
+		}
+	}
+
+	// Negative 1: extra column still misses (matches released miss).
+	reqExtra, dcExtra := mkAutoLearnQueryLive("INSERT INTO audit_events (actor, payload, created_at, extra_1) VALUES ('svc-a', 'v1', '2026-12-26 10:00:00', 1)")
+	dcExtra.Database, dcExtra.Username = "shop", "app"
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqExtra, mkMgr(recIns), dcExtra); err != nil || ok {
+		t.Fatalf("outside write with extra column must stay refused, got ok=%v err=%v", ok, err)
+	}
+	_ = recWithID
 }

@@ -241,13 +241,13 @@ func TestMySQL_LiveAnsweredScaleGuard_OutsideSecondLookWritePayloadClockDrift(t 
 	now := recAt.Add(24 * time.Hour)
 	dc := &wire.DecodeContext{Database: "shop"}
 
-	t.Run("com_query_wrong_day_payload_refused", func(t *testing.T) {
+	t.Run("com_query_shifted_day_payload_allowed_as_order_only", func(t *testing.T) {
 		m := scaleGuardQueryMock("w-day", "shop", "UPDATE jobs SET run_day = '2026-12-25', note = 'rec' WHERE id = 1", recAt)
 		stub := &scaleGuardMockDb{gen: 1, appNow: now, mysqlMocks: []*models.Mock{m}}
 
-		wrongDaySQL := "UPDATE jobs SET run_day = '2026-12-28', note = 'live' WHERE id = 1"
-		if mysqlOutsideSecondLookAllowed(ctx, stub, scaleGuardQueryReq(wrongDaySQL), wrongDaySQL, -1, m, dc, true) {
-			t.Fatal("expected wrong-day write payload slot to be refused in outside second look")
+		shiftedDaySQL := "UPDATE jobs SET run_day = '2026-12-28', note = 'live' WHERE id = 1"
+		if !mysqlOutsideSecondLookAllowed(ctx, stub, scaleGuardQueryReq(shiftedDaySQL), shiftedDaySQL, -1, m, dc, true) {
+			t.Fatal("expected shifted-day write payload slot to be allowed (clock distance is an order, not a refusal)")
 		}
 
 		sameDistSQL := "UPDATE jobs SET run_day = '2026-12-26', note = 'live' WHERE id = 1"
@@ -256,13 +256,13 @@ func TestMySQL_LiveAnsweredScaleGuard_OutsideSecondLookWritePayloadClockDrift(t 
 		}
 	})
 
-	t.Run("com_query_clock_drifted_timestamp_payload_refused", func(t *testing.T) {
+	t.Run("com_query_shifted_timestamp_payload_allowed_as_order_only", func(t *testing.T) {
 		m := scaleGuardQueryMock("w-ts", "shop", "INSERT INTO audit_events(id, occurred_at, body) VALUES (42, '2026-12-25 10:00:00', 'a')", recAt)
 		stub := &scaleGuardMockDb{gen: 1, appNow: now, mysqlMocks: []*models.Mock{m}}
 
 		driftedSQL := "INSERT INTO audit_events(id, occurred_at, body) VALUES (42, '2026-12-26 13:00:00', 'b')"
-		if mysqlOutsideSecondLookAllowed(ctx, stub, scaleGuardQueryReq(driftedSQL), driftedSQL, -1, m, dc, true) {
-			t.Fatal("expected clock-drifted timestamp in write payload slot to be refused")
+		if !mysqlOutsideSecondLookAllowed(ctx, stub, scaleGuardQueryReq(driftedSQL), driftedSQL, -1, m, dc, true) {
+			t.Fatal("expected shifted timestamp in write payload slot to be allowed (clock distance is an order, not a refusal)")
 		}
 
 		alignedSQL := "INSERT INTO audit_events(id, occurred_at, body) VALUES (42, '2026-12-26 10:00:05', 'b')"
@@ -271,7 +271,7 @@ func TestMySQL_LiveAnsweredScaleGuard_OutsideSecondLookWritePayloadClockDrift(t 
 		}
 	})
 
-	t.Run("com_stmt_execute_wrong_day_payload_refused", func(t *testing.T) {
+	t.Run("com_stmt_execute_shifted_day_payload_allowed_as_order_only", func(t *testing.T) {
 		const stmtSQL = "UPDATE jobs SET run_day = ? WHERE id = ?"
 		m := scaleGuardExecMock("w-exec-day", "shop", stmtSQL, recAt,
 			mysql.Parameter{Type: 0xfd, Value: "2026-12-25"},
@@ -279,12 +279,12 @@ func TestMySQL_LiveAnsweredScaleGuard_OutsideSecondLookWritePayloadClockDrift(t 
 		)
 		stub := &scaleGuardMockDb{gen: 1, appNow: now, mysqlMocks: []*models.Mock{m}}
 
-		wrongReq := scaleGuardExecReq(stmtSQL,
+		shiftedReq := scaleGuardExecReq(stmtSQL,
 			mysql.Parameter{Type: 0xfd, Value: "2026-12-29"},
 			mysql.Parameter{Type: 0x08, Value: int64(1)},
 		)
-		if mysqlOutsideSecondLookAllowed(ctx, stub, wrongReq, stmtSQL, 2, m, dc, true) {
-			t.Fatal("expected prepared wrong-day write payload slot to be refused")
+		if !mysqlOutsideSecondLookAllowed(ctx, stub, shiftedReq, stmtSQL, 2, m, dc, true) {
+			t.Fatal("expected prepared shifted-day write payload slot to be allowed (clock distance is an order, not a refusal)")
 		}
 
 		alignedReq := scaleGuardExecReq(stmtSQL,
