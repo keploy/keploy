@@ -1,7 +1,9 @@
 package integrations
 
 import (
+	"encoding/json"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 
@@ -271,6 +273,12 @@ func isAuthCookieSwitchPath(method, last, parent string, isGRPC bool) (isSwitch 
 	if !isGRPC && upperMethod == "DELETE" && (lowLast == "session" || lowLast == "sessions") {
 		return true, true
 	}
+	if !isGRPC && upperMethod == "POST" {
+		switch lowLast {
+		case "login_check", "j_security_check", "j_spring_security_check":
+			return true, false
+		}
+	}
 	if hasReadOnlyHistoryWord(words) {
 		return false, false
 	}
@@ -308,7 +316,33 @@ func isAuthCookieSwitchPath(method, last, parent string, isGRPC bool) (isSwitch 
 	return false, false
 }
 
-func hasStructuredBodyField(low string, key string) bool {
+func isNonLoginResourcePath(lowLast string) bool {
+	switch lowLast {
+	case "user", "users", "account", "accounts", "customer", "customers", "password", "passwords":
+		return true
+	}
+	return false
+}
+
+func isExplicitVerifyPath(last, parent string) bool {
+	for _, seg := range []string{strings.ToLower(last), strings.ToLower(parent)} {
+		switch seg {
+		case "verify", "otp", "mfa", "totp", "2fa", "pin", "passcode", "challenge", "confirm":
+			return true
+		}
+	}
+	return false
+}
+
+func isGraphQLBody(low string) bool {
+	if hasJSONKey(low, "query") {
+		return true
+	}
+	trimmed := strings.TrimSpace(low)
+	return strings.HasPrefix(trimmed, "mutation ") || strings.HasPrefix(trimmed, "mutation{") || strings.HasPrefix(trimmed, "mutation(")
+}
+
+func hasJSONKey(low, key string) bool {
 	jsonNeedle := `"` + key + `"`
 	for off := 0; off < len(low); {
 		idx := strings.Index(low[off:], jsonNeedle)
@@ -324,6 +358,13 @@ func hasStructuredBodyField(low string, key string) bool {
 		}
 		off += idx + len(jsonNeedle)
 	}
+	return false
+}
+
+func hasStructuredBodyField(low string, key string, allowGraphQL bool) bool {
+	if hasJSONKey(low, key) {
+		return true
+	}
 	formNeedle := key + "="
 	for off := 0; off < len(low); {
 		idx := strings.Index(low[off:], formNeedle)
@@ -335,6 +376,9 @@ func hasStructuredBodyField(low string, key string) bool {
 			return true
 		}
 		off = abs + len(formNeedle)
+	}
+	if !allowGraphQL {
+		return false
 	}
 	for off := 0; off < len(low); {
 		idx := strings.Index(low[off:], key)
@@ -361,8 +405,11 @@ func hasStructuredBodyField(low string, key string) bool {
 	return false
 }
 
-func hasCredentialSwitchBody(method, body string) bool {
+func hasCredentialSwitchBody(method, last, parent, body string, pathSwitch bool) bool {
 	if body == "" || strings.ToUpper(strings.TrimSpace(method)) != "POST" {
+		return false
+	}
+	if isRefreshOrKeepaliveWords(splitIdentWords(last)) {
 		return false
 	}
 	const maxScanBytes = 64 * 1024
@@ -370,18 +417,160 @@ func hasCredentialSwitchBody(method, body string) bool {
 		body = body[:maxScanBytes]
 	}
 	low := strings.ToLower(body)
-	for _, key := range []string{
-		"password", "passwd", "pwd", "pass", "passcode",
-		"client_secret", "otp", "pin", "samlresponse",
+	allowGQL := isGraphQLBody(low)
+	if hasStructuredBodyField(low, "samlresponse", allowGQL) {
+		return true
+	}
+	if !pathSwitch && isNonLoginResourcePath(strings.ToLower(last)) {
+		return false
+	}
+	if hasStructuredBodyField(low, "client_secret", allowGQL) {
+		return true
+	}
+	hasUser := false
+	for _, uk := range []string{
+		"user", "username", "login", "log", "email", "phone", "account",
+		"_username", "j_username",
+		"user[email]", "user[username]", "user[login]",
+		"user%5bemail%5d", "user%5busername%5d", "user%5blogin%5d",
 	} {
-		if hasStructuredBodyField(low, key) {
-			return true
+		if hasStructuredBodyField(low, uk, allowGQL) {
+			hasUser = true
+			break
+		}
+	}
+	for _, pk := range []string{
+		"password", "passwd", "pwd", "_password", "j_password",
+		"user[password]", "user%5bpassword%5d",
+	} {
+		if hasStructuredBodyField(low, pk, allowGQL) {
+			if pathSwitch || hasUser {
+				return true
+			}
+		}
+	}
+	if pathSwitch || isExplicitVerifyPath(last, parent) {
+		for _, wk := range []string{"pass", "passcode", "otp", "pin"} {
+			if hasStructuredBodyField(low, wk, allowGQL) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func classifyAuthCookieSwitchMock(m *models.Mock, kind models.Kind, host string) (isSwitch bool, isLogout bool, loginKey string) {
+func classifyLoginUserField(k string) (canonical string, isUser bool, isContext bool) {
+	low := strings.ToLower(strings.TrimSpace(k))
+	if low == "" {
+		return "", false, false
+	}
+	if br := strings.LastIndexByte(low, '['); br >= 0 && strings.HasSuffix(low, "]") {
+		inner := low[br+1 : len(low)-1]
+		if inner != "" {
+			low = inner
+		}
+	}
+	switch low {
+	case "user", "username", "user_name", "login", "log", "email", "mail", "phone", "account", "_username", "j_username":
+		return low, true, false
+	case "db", "database", "company", "companydb", "tenant", "tenant_id", "org", "realm":
+		return low, false, true
+	}
+	return "", false, false
+}
+
+func collectJSONLoginIdentity(v any, users, ctxs map[string]string, depth int) {
+	if depth > 6 {
+		return
+	}
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return
+	}
+	for k, child := range obj {
+		if s, ok := child.(string); ok {
+			s = strings.TrimSpace(s)
+			if s == "" || models.LooksMaskedLoginValue(s) {
+				continue
+			}
+			canon, isU, isC := classifyLoginUserField(k)
+			if isU {
+				users[canon] = s
+			} else if isC {
+				ctxs[canon] = s
+			}
+			continue
+		}
+		if sub, ok := child.(map[string]any); ok {
+			collectJSONLoginIdentity(sub, users, ctxs, depth+1)
+		}
+	}
+}
+
+func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
+	normHost := models.NormalizeLoginWallHost(host)
+	users := make(map[string]string, 2)
+	ctxs := make(map[string]string, 2)
+	trimmed := strings.TrimSpace(body)
+	if len(trimmed) > 0 {
+		const maxScan = 64 * 1024
+		if len(trimmed) > maxScan {
+			trimmed = trimmed[:maxScan]
+		}
+		if trimmed[0] == '{' {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+				collectJSONLoginIdentity(obj, users, ctxs, 0)
+			}
+		} else if vals, err := url.ParseQuery(trimmed); err == nil {
+			for k, vs := range vals {
+				if len(vs) == 0 {
+					continue
+				}
+				v := strings.TrimSpace(vs[0])
+				if v == "" || models.LooksMaskedLoginValue(v) {
+					continue
+				}
+				canon, isU, isC := classifyLoginUserField(k)
+				if isU {
+					users[canon] = v
+				} else if isC {
+					ctxs[canon] = v
+				}
+			}
+		}
+	}
+	if len(users) > 0 {
+		parts := make([]string, 0, len(users)+len(ctxs))
+		ukeys := make([]string, 0, len(users))
+		for k := range users {
+			ukeys = append(ukeys, k)
+		}
+		sort.Strings(ukeys)
+		for _, k := range ukeys {
+			parts = append(parts, "u:"+k+"="+users[k])
+		}
+		ckeys := make([]string, 0, len(ctxs))
+		for k := range ctxs {
+			ckeys = append(ckeys, k)
+		}
+		sort.Strings(ckeys)
+		for _, k := range ckeys {
+			parts = append(parts, "c:"+k+"="+ctxs[k])
+		}
+		return normHost + "\x00" + strings.Join(parts, "\x00")
+	}
+	for k, v := range hdrs {
+		if strings.EqualFold(strings.TrimSpace(k), "authorization") {
+			if u := models.ReadableLoginUser("authorization", v); u != "" {
+				return normHost + "\x00auth:" + u
+			}
+		}
+	}
+	return ""
+}
+
+func classifyAuthCookieSwitchMock(m *models.Mock, kind models.Kind, host string, hdrs map[string]string) (isSwitch bool, isLogout bool, loginKey string) {
 	if m == nil {
 		return false, false, ""
 	}
@@ -415,79 +604,39 @@ func classifyAuthCookieSwitchMock(m *models.Mock, kind models.Kind, host string)
 	}
 	last, parent := extractPathSegmentsForSwitch(rawURL, isGRPC)
 	pathSwitch, pathLogout := isAuthCookieSwitchPath(method, last, parent, isGRPC)
-	bodySwitch := !isGRPC && hasCredentialSwitchBody(method, body)
+	bodySwitch := !isGRPC && hasCredentialSwitchBody(method, last, parent, body, pathSwitch)
 	if !pathSwitch && !bodySwitch {
 		return false, false, ""
 	}
 	if pathLogout {
 		return true, true, ""
 	}
-	trimmedBody := strings.TrimSpace(body)
-	if trimmedBody != "" {
-		loginKey = models.NormalizeLoginWallHost(host) + "\x00" + strings.ToLower(last) + "\x00" + trimmedBody
-	}
-	return true, false, loginKey
+	return true, false, extractLoginIdentityKey(host, body, hdrs)
 }
 
-func extractCookiePairsForIssuer(hdrs map[string]string, isResp bool) map[string]string {
+func extractRespSetCookiePairs(hdrs map[string]string) map[string]string {
 	var out map[string]string
 	for k, raw := range hdrs {
-		lk := strings.ToLower(strings.TrimSpace(k))
-		if (!isResp && lk != "cookie") || (isResp && lk != "set-cookie") {
+		if !strings.EqualFold(strings.TrimSpace(k), "set-cookie") || strings.TrimSpace(raw) == "" {
 			continue
 		}
-		if isResp {
-			for _, line := range strings.Split(raw, "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-				first := line
-				cleared := false
-				if sc := strings.IndexByte(first, ';'); sc >= 0 {
-					for _, attr := range strings.Split(first[sc+1:], ";") {
-						a := strings.ToLower(strings.TrimSpace(attr))
-						if strings.HasPrefix(a, "max-age=") {
-							v := strings.TrimSpace(a[len("max-age="):])
-							if v == "0" || strings.HasPrefix(v, "-") {
-								cleared = true
-								break
-							}
-						}
-					}
-					first = first[:sc]
-				}
-				if cleared {
-					continue
-				}
-				if eq := strings.IndexByte(first, '='); eq > 0 {
-					name := strings.ToLower(strings.TrimSpace(first[:eq]))
-					val := strings.TrimSpace(first[eq+1:])
-					if name != "" && val != "" && !models.IsLoadBalancerCookieName(name) && !models.IsAnalyticsCookieName(name) {
-						if out == nil {
-							out = make(map[string]string, 2)
-						}
-						out[name] = val
-					}
-				}
+		for name, val := range models.ParseSetCookiePairs(raw) {
+			if out == nil {
+				out = make(map[string]string, 2)
 			}
-		} else {
-			for _, part := range strings.Split(raw, ";") {
-				part = strings.TrimSpace(part)
-				if eq := strings.IndexByte(part, '='); eq > 0 {
-					name := strings.ToLower(strings.TrimSpace(part[:eq]))
-					val := strings.TrimSpace(part[eq+1:])
-					if name != "" && val != "" && !models.IsLoadBalancerCookieName(name) && !models.IsAnalyticsCookieName(name) {
-						if out == nil {
-							out = make(map[string]string, 2)
-						}
-						out[name] = val
-					}
-				}
-			}
+			out[name] = val
 		}
 	}
 	return out
+}
+
+func hasHeaderCI(hdrs map[string]string, wantLower string) bool {
+	for k, v := range hdrs {
+		if strings.EqualFold(strings.TrimSpace(k), wantLower) && strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func addMockToLoginWallIndex(idx *models.LoginWallIndex, issuers *map[string]string, m *models.Mock, kind models.Kind) {
@@ -503,52 +652,37 @@ func addMockToLoginWallIndex(idx *models.LoginWallIndex, issuers *map[string]str
 		}
 	}
 	idx.AddRecording(host, m.Spec.ReqTimestampMock, hdrs, isRedacted)
-	if len(respHdrs) == 0 {
+	if len(respHdrs) == 0 || !hasHeaderCI(respHdrs, "set-cookie") {
+		return
+	}
+	isSwitch, isLogout, loginKey := classifyAuthCookieSwitchMock(m, kind, host, hdrs)
+	if !isSwitch {
+		if hasHeaderCI(hdrs, "cookie") {
+			idx.AddCookieRenewalResponse(host, hdrs, respHdrs, isRedacted)
+		}
+		return
+	}
+	if isLogout || loginKey == "" {
+		return
+	}
+	respC := extractRespSetCookiePairs(respHdrs)
+	if len(respC) == 0 {
 		return
 	}
 	normHost := models.NormalizeLoginWallHost(host)
-	isSwitch, isLogout, loginKey := classifyAuthCookieSwitchMock(m, kind, host)
-	if !isSwitch {
-		idx.AddCookieRenewalResponse(host, hdrs, respHdrs, isRedacted)
-		if issuers != nil && len(*issuers) > 0 {
-			reqC := extractCookiePairsForIssuer(hdrs, false)
-			respC := extractCookiePairsForIssuer(respHdrs, true)
-			for name, outVal := range respC {
-				if inVal, ok := reqC[name]; ok {
-					if iss, found := (*issuers)[normHost+"\x00"+name+"\x00"+inVal]; found {
-						(*issuers)[normHost+"\x00"+name+"\x00"+outVal] = iss
-					}
-				}
-			}
+	if issuers != nil {
+		if *issuers == nil {
+			*issuers = make(map[string]string, 4)
 		}
-		return
-	}
-	if isLogout {
-		return
-	}
-	respC := extractCookiePairsForIssuer(respHdrs, true)
-	if loginKey != "" && len(respC) > 0 {
-		sameUser := false
-		if issuers != nil && len(*issuers) > 0 {
-			reqC := extractCookiePairsForIssuer(hdrs, false)
-			for name := range respC {
-				if inVal, ok := reqC[name]; ok {
-					if iss, found := (*issuers)[normHost+"\x00"+name+"\x00"+inVal]; found && iss == loginKey {
-						sameUser = true
-						break
-					}
-				}
+		for name, outVal := range respC {
+			if isRedacted != nil && isRedacted("set-cookie", outVal) {
+				continue
 			}
-		}
-		if sameUser {
-			idx.AddCookieRenewalResponse(host, hdrs, respHdrs, isRedacted)
-		}
-		if issuers != nil {
-			if *issuers == nil {
-				*issuers = make(map[string]string, 4)
-			}
-			for name, outVal := range respC {
-				(*issuers)[normHost+"\x00"+name+"\x00"+outVal] = loginKey
+			k := normHost + "\x00" + name + "\x00" + loginKey
+			if prev, exists := (*issuers)[k]; exists && prev != outVal {
+				idx.LinkCookieValues(host, name, prev, outVal)
+			} else if !exists {
+				(*issuers)[k] = outVal
 			}
 		}
 	}
