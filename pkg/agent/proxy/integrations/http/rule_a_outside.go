@@ -275,12 +275,38 @@ func hasAnyHeaderURLUserinfoMismatch(input *req, m *models.Mock, n strictNoise) 
 	return false
 }
 
+func outsideRuleAWorkloadTokenDiff(m *models.Mock, input *req, d strictField) bool {
+	rv := unquoteStrictDiffVal(d.diff.Expected)
+	lv := unquoteStrictDiffVal(d.diff.Actual)
+	if rv == "" && lv == "" && m != nil && m.Spec.HTTPReq != nil && input != nil && strings.HasPrefix(d.diff.Path, "body.") {
+		key := strings.TrimPrefix(d.diff.Path, "body.")
+		if rf, err := url.ParseQuery(string(recordedBody(m.Spec.HTTPReq))); err == nil {
+			if vs := rf[key]; len(vs) == 1 {
+				rv = vs[0]
+			}
+		}
+		if lf, err := url.ParseQuery(string(input.body)); err == nil {
+			if vs := lf[key]; len(vs) == 1 {
+				lv = vs[0]
+			}
+		}
+	}
+	return models.BothWorkloadTokens(rv, lv)
+}
+
 func outsideRuleAProtectedBodyDiff(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise) bool {
 	if input == nil || m == nil || len(input.body) == 0 {
 		return false
 	}
 	diffs := strictDiff(ctx, input, live, m, n)
 	for _, d := range diffs {
+		if leaf, ok := outsideLoginLeafKey(d.diff.Path); ok {
+			if (isOutsideLoginTokenKey(leaf) && outsideRuleAWorkloadTokenDiff(m, input, d)) ||
+				isOutsideLoginEphemeralSessionKey(leaf) ||
+				leaf == "role" || leaf == "rolearn" || leaf == "role_arn" {
+				continue
+			}
+		}
 		if isOutsideWriteProtectedBodyKey(d.diff.Path) {
 			return true
 		}
@@ -469,16 +495,21 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	})
 
 	// 3.13.23 selection within the winning tier, advancing through equally-good
-	// candidates via outside second look's non-consuming per-set mark (polling: 1,2,3,3,3).
+	// candidates via outside second look's non-consuming per-set mark:
+	// READs repeat the last recording (polling: 1,2,3,3,3); used-up WRITEs
+	// with distinct per-call answers (e.g. an ID already given out) refuse,
+	// while plain identical-receipt writes continue to answer.
+	isReadOnlyCall := input.method == "GET" || input.method == "HEAD" ||
+		(len(chosenTier) > 0 && isReadOnlyHTTPMock(chosenTier[0]))
 	var picked *models.Mock
 	if byteEq := h.byteEqualBodyMatches(input.body, chosenTier); len(byteEq) > 0 {
-		picked = h.ruleAPickWithNonConsumingMark(mockDb, byteEq)
+		picked = h.ruleAPickForCall(mockDb, byteEq, isReadOnlyCall, servedTracker)
 	} else {
 		callBody := callBodyRead{raw: input.body}
 		if sameCall := h.sameCallBodies(chosenTier, callBody.get(), userBodyNoise); len(sameCall) > 0 {
-			picked = h.ruleAPickWithNonConsumingMark(mockDb, sameCall)
+			picked = h.ruleAPickForCall(mockDb, sameCall, isReadOnlyCall, servedTracker)
 		} else if len(chosenTier) == 1 {
-			picked = h.ruleAPickWithNonConsumingMark(mockDb, chosenTier)
+			picked = h.ruleAPickForCall(mockDb, chosenTier, isReadOnlyCall, servedTracker)
 		} else {
 			pool := chosenTier
 			if pkg.IsJSON(input.body) {
@@ -487,7 +518,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				}
 			}
 			if len(pool) == 1 {
-				picked = h.ruleAPickWithNonConsumingMark(mockDb, pool)
+				picked = h.ruleAPickForCall(mockDb, pool, isReadOnlyCall, servedTracker)
 			} else {
 				// Filter to candidates not yet served by outside second look's non-consuming
 				// mark first so polling sequences (loading, loading, ready)
@@ -496,25 +527,34 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
 					var unserved []*models.Mock
 					for _, m := range pool {
-						if m != nil && !tr.wasRuleAServed(m.Name) {
-							unserved = append(unserved, m)
+						if m == nil || tr.wasRuleAServed(m.Name) {
+							continue
 						}
+						if !isReadOnlyCall && servedTracker != nil && servedTracker.wasServedInReplay(m.Name) {
+							continue
+						}
+						unserved = append(unserved, m)
 					}
 					if len(unserved) > 0 {
 						candPool = unserved
-					} else {
+					} else if isReadOnlyCall || outsideWritePoolHasPlainReceiptAnswer(pool) {
 						candPool = pool[len(pool)-1:]
+					} else {
+						candPool = nil
 					}
 				}
+				if len(candPool) == 0 {
+					return nil
+				}
 				if len(candPool) == 1 {
-					picked = h.ruleAPickWithNonConsumingMark(mockDb, candPool)
+					picked = h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
 				} else if okF, fuzzyBest, errF := h.performFuzzyMatch(ctx, candPool, input.body); errF == nil && okF && fuzzyBest != nil {
 					picked = fuzzyBest
 					if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
 						tr.markRuleAServed(picked.Name)
 					}
 				} else {
-					picked = h.ruleAPickWithNonConsumingMark(mockDb, candPool)
+					picked = h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
 				}
 			}
 		}

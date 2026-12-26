@@ -302,11 +302,9 @@ func (h *HTTP) matchOf(ctx context.Context, input *req, mockDb, base integration
 // reported as served.
 func (h *HTTP) matchServing(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
 	ctx = context.WithValue(ctx, statefulMocksKey{}, statefulMocks)
-	if !isDryMatch(ctx) {
-		h.recordLiveLoginForCI(ctx, input, liveDestination(ctx, input), mockDb, headerNoise)
-	}
 	ok, stub, diag, err := h.matchCascade(ctx, how, input, mockDb, base, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
 	if err == nil && ok && stub != nil && !isDryMatch(ctx) {
+		h.recordLiveLoginForCI(ctx, input, liveDestination(ctx, input), mockDb, headerNoise)
 		h.recordServedLoginResponseCookies(ctx, input, liveDestination(ctx, input), mockDb, stub, headerNoise)
 	}
 	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
@@ -3736,7 +3734,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					return false, nil, nil, false, errAmbiguousRedactedURL
 				}
 				bestTier = preferLatestStartupBoot(bestTier, own, integrations.StartupCutoffOf(mockDb))
-				if laxExact && len(bestTier) > 1 {
+				if httpStoreExactMatching(mockDb) && len(bestTier) > 1 {
 					if personCands, personMatched := h.filterMocksByRequestPerson(input, bestTier); personMatched && len(personCands) > 0 {
 						bestTier = personCands
 					}
@@ -3774,7 +3772,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		// never dropped in favor of a different body that shares the login.
 		byteEq := h.byteEqualBodyMatches(input.body, schemaMatched)
 		if len(byteEq) > 0 {
-			if laxExact && len(byteEq) > 1 {
+			if httpStoreExactMatching(mockDb) && len(byteEq) > 1 {
 				if personCands, personMatched := h.filterMocksByRequestPerson(input, byteEq); personMatched && len(personCands) > 0 {
 					byteEq = personCands
 				}
@@ -3808,7 +3806,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			ok = true
 		} else {
 			bodyCands := schemaMatched
-			if laxExact && len(bodyCands) > 1 {
+			if httpStoreExactMatching(mockDb) && len(bodyCands) > 1 {
 				if personCands, personMatched := h.filterMocksByRequestPerson(input, bodyCands); personMatched && len(personCands) > 0 {
 					bodyCands = personCands
 				}

@@ -257,32 +257,56 @@ func TestStrictHTTP_OneLoginInCI_SeenLiveAndOwnLedger(t *testing.T) {
 		}
 	})
 
-	t.Run("tenant_header_always_refused_even_when_unseen", func(t *testing.T) {
+	t.Run("unseen_tenant_header_serves_until_recorded_tenant_seen_live", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "")
-		mBob := makeHTTPUnitMock("bob-tenant", nethttp.MethodPost, "http://api.local/v1/items",
+		mBob1 := makeHTTPUnitMock("bob-tenant-1", nethttp.MethodPost, "http://api.local/v1/items",
 			map[string]string{"Host": "api.local", "X-Tenant-Id": "bob", "Content-Type": "application/json"},
 			`{"item":"note"}`, models.LifetimePerTest, t0)
+		mBob2 := makeHTTPUnitMock("bob-tenant-2", nethttp.MethodPost, "http://api.local/v1/items",
+			map[string]string{"Host": "api.local", "X-Tenant-Id": "bob", "Content-Type": "application/json"},
+			`{"item":"note"}`, models.LifetimePerTest, t0.Add(time.Second))
 		db := &oneLoginCITestDB{
 			outsideConsumeMockDb: &outsideConsumeMockDb{
 				mockMemDb:  &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
-				perTest:    []*models.Mock{mBob},
-				testName:   "test-tenant-bob",
+				perTest:    []*models.Mock{mBob1},
+				testName:   "test-tenant-bob-1",
 				loginPairs: models.NewHeaderPreferencePairs(),
 			},
-			allRecorded: []*models.Mock{mBob},
-			owners:      map[string]string{"bob-tenant": "test-tenant-bob"},
+			allRecorded: []*models.Mock{mBob1, mBob2},
+			owners:      map[string]string{"bob-tenant-1": "test-tenant-bob-1", "bob-tenant-2": "test-tenant-bob-2"},
 		}
 		h := &HTTP{Logger: zap.NewNop()}
 		u, _ := url.Parse("http://api.local/v1/items")
-		reqAnn := &req{
-			method: nethttp.MethodPost,
-			url:    u,
-			header: nethttp.Header{"Host": {"api.local"}, "X-Tenant-Id": {"ann"}, "Content-Type": {"application/json"}},
-			body:   []byte(`{"item":"note"}`),
+		makeTenantReq := func(tenant string) *req {
+			return &req{
+				method: nethttp.MethodPost,
+				url:    u,
+				header: nethttp.Header{"Host": {"api.local"}, "X-Tenant-Id": {tenant}, "Content-Type": {"application/json"}},
+				body:   []byte(`{"item":"note"}`),
+			}
 		}
-		ok, stub, _, err := h.match(context.Background(), reqAnn, db, nil, nil, nil, false, false, false, true, false)
-		if err != nil || ok || stub != nil {
-			t.Fatalf("tenant mismatch must always refuse; got ok=%v stub=%v err=%v", ok, stub, err)
+		// Unseen CI tenant "ann" before "bob" is seen live -> served.
+		ok, stub, _, err := h.match(context.Background(), makeTenantReq("ann"), db, nil, nil, nil, false, false, false, true, false)
+		if err != nil || !ok || stub == nil {
+			t.Fatalf("unseen CI tenant before recorded tenant seen live must serve; got ok=%v stub=%v err=%v", ok, stub, err)
+		}
+		// Now recorded tenant "bob" is seen live on test 2 -> "ann" must refuse.
+		db.testName = "test-tenant-bob-2"
+		db.perTest = []*models.Mock{mBob2}
+		okBob, stubBob, _, errBob := h.match(context.Background(), makeTenantReq("bob"), db, nil, nil, nil, false, false, false, true, false)
+		if errBob != nil || !okBob || stubBob == nil {
+			t.Fatalf("recorded tenant bob must serve; got ok=%v stub=%v err=%v", okBob, stubBob, errBob)
+		}
+		mBob3 := makeHTTPUnitMock("bob-tenant-3", nethttp.MethodPost, "http://api.local/v1/items",
+			map[string]string{"Host": "api.local", "X-Tenant-Id": "bob", "Content-Type": "application/json"},
+			`{"item":"note"}`, models.LifetimePerTest, t0.Add(2*time.Second))
+		db.testName = "test-tenant-bob-3"
+		db.perTest = []*models.Mock{mBob3}
+		db.allRecorded = append(db.allRecorded, mBob3)
+		db.owners["bob-tenant-3"] = "test-tenant-bob-3"
+		okAfter, stubAfter, _, errAfter := h.match(context.Background(), makeTenantReq("ann"), db, nil, nil, nil, false, false, false, true, false)
+		if errAfter != nil || okAfter || stubAfter != nil {
+			t.Fatalf("differing tenant must refuse once recorded tenant was seen live; got ok=%v stub=%v err=%v", okAfter, stubAfter, errAfter)
 		}
 	})
 }

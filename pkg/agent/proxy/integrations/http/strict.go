@@ -230,6 +230,16 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks, knownNoFits, knownNoConsumed, allowDynamic bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
 	live := liveDestination(ctx, input)
 	mockReplay := integrations.MockReplaySession(mockDb)
+	if !provenswitch.On() && !mockReplay && !isDryMatch(ctx) {
+		if own := ownedBy(ctx); own != nil {
+			if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+				if extra := tr.matchingKeptForOwnLogin(input, live, own); len(extra) > 0 {
+					pool = appendUniqueMocksByName(pool, extra)
+					knownNoFits = false
+				}
+			}
+		}
+	}
 	var (
 		fits        []*models.Mock
 		near        nearest
@@ -699,6 +709,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				return served, nil, retry, err
 			}
 		}
+		var dynClockRefused bool
 		if allowDynamic && !n.noiseStrict {
 			var dynOut dynamicValOutcome
 			served, answered, retry, err := h.strictDynamicValServeMode(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, &near, cachedDiffs, false, &dynOut)
@@ -711,6 +722,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			if served != nil || retry {
 				return served, nil, retry, nil
 			}
+			dynClockRefused = dynOut.clockRefused
 			if !dynOut.clockRefused && !isDryMatch(ctx) && !isKnownElsewhere() {
 				if !mockReplay && !h.verifying() {
 					if ldServed, ldRetry, ldErr := h.strictLastDoorServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, dynOut.judged, cachedDiffs); ldErr != nil {
@@ -746,6 +758,18 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		if !mockReplay && !isDryMatch(ctx) && !n.noiseStrict {
 			if reclaimed := h.strictReclaimWordStolenMock(ctx, input, live, ownedBy(ctx), mockDb, n); reclaimed != nil {
 				return reclaimed, nil, false, nil
+			}
+		}
+		if !mockReplay && !isDryMatch(ctx) && !n.noiseStrict && !dynClockRefused {
+			served, answered, retry, err := h.tryRow126SoleOwnWrite(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if answered != nil {
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+			}
+			if served != nil || retry {
+				return served, nil, retry, nil
 			}
 		}
 		// A miss: if strictFitsAndNear already found a route-matching nearest
@@ -1157,6 +1181,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	if ledgerKey, isCrossUnseen := h.oneLoginCICrossServeKey(ctx, input, live, picked, own, mockDb, n); isCrossUnseen {
 		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
 			tr.markServedForLiveLogin(ledgerKey, picked.Name)
+			tr.keepForOwnLogin(picked)
 		}
 		if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
 			_ = dbUsed.MarkMockAsUsed(*picked)
@@ -1187,7 +1212,13 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		// MissExtraCall semantics intact.
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
-	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)
+	var claimed bool
+	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil && tr.consumeKeptForOwnLogin(picked.Name) {
+		served, err = withResponse(picked)
+		claimed = err == nil && served != nil
+	} else {
+		served, claimed, err = h.claim(claimCtx, picked, mockDb, nil, nil)
+	}
 	if err != nil {
 		if rollbackHeader != nil {
 			rollbackHeader()

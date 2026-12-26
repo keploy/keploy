@@ -3476,8 +3476,17 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				fits = sameGroup
 			}
 		}
-		if len(fits) > 1 {
-			fits = preferHigherTextOverlapInTopTier(ctx, mockDb, input, live, fits, own, n)
+		if len(fits) > 1 && hasBodyNoiseMarksInFits(fits, n) {
+			anyOverlap := false
+			for _, fm := range fits {
+				if c, okC := candByMock[fm]; okC && c.hasOverlapText {
+					anyOverlap = true
+					break
+				}
+			}
+			if anyOverlap {
+				fits = preferHigherTextOverlapInTopTier(ctx, mockDb, input, live, fits, own, n)
+			}
 		}
 
 		member := func(m *models.Mock) bool {
@@ -3518,6 +3527,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	if ledgerKey, isCrossUnseen := h.oneLoginCICrossServeKey(ctx, input, live, picked, own, mockDb, n); isCrossUnseen {
 		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
 			tr.markServedForLiveLogin(ledgerKey, picked.Name)
+			tr.keepForOwnLogin(picked)
 		}
 		if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
 			_ = dbUsed.MarkMockAsUsed(*picked)
@@ -3632,7 +3642,13 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			}
 		}
 	}
-	served, claimed, err := h.claim(claimCtx, picked, mockDb, claimNoise, nil)
+	var claimed bool
+	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil && tr.consumeKeptForOwnLogin(picked.Name) {
+		served, err = withResponse(picked)
+		claimed = err == nil && served != nil
+	} else {
+		served, claimed, err = h.claim(claimCtx, picked, mockDb, claimNoise, nil)
+	}
 	if err != nil {
 		if rollbackHeader != nil {
 			rollbackHeader()
@@ -5963,9 +5979,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			return false
 		}
 		if s.marks.allowsDiff(fieldPath, recVal, liveVal) {
-			if s.nestedJSONDepth > 0 || isLearnProseFreeText(recVal) || isLearnProseFreeText(liveVal) ||
-				strings.ContainsAny(recVal, " \t\r\n") || strings.ContainsAny(liveVal, " \t\r\n") ||
-				isJSONContainerString(recVal) || isJSONContainerString(liveVal) {
+			if s.nestedJSONDepth > 0 || hasOverlapTextValue(recVal) || hasOverlapTextValue(liveVal) {
 				s.hasOverlapText = true
 			}
 			if isDateOrTimestampLikePair(recVal, liveVal) {
@@ -6010,7 +6024,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			s.unclearMayBeAppMade = true
 		}
 		if s.marks.allowsDiff(fieldPath, recVal, liveVal) {
-			if s.nestedJSONDepth > 0 || isLearnProseFreeText(recVal) || isLearnProseFreeText(liveVal) || isJSONContainerString(recVal) || isJSONContainerString(liveVal) {
+			if s.nestedJSONDepth > 0 || hasOverlapTextValue(recVal) || hasOverlapTextValue(liveVal) {
 				s.hasOverlapText = true
 			}
 			if isDateOrTimestampLikePair(recVal, liveVal) {
@@ -6119,7 +6133,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			return true
 		}
 		if s.marks.allowsDiff(fieldPath, recVal, liveVal) {
-			if s.nestedJSONDepth > 0 || isLearnProseFreeText(recVal) || isLearnProseFreeText(liveVal) || isJSONContainerString(recVal) || isJSONContainerString(liveVal) {
+			if s.nestedJSONDepth > 0 || hasOverlapTextValue(recVal) || hasOverlapTextValue(liveVal) {
 				s.hasOverlapText = true
 			}
 			if isDateOrTimestampLikePair(recVal, liveVal) {
@@ -6914,8 +6928,7 @@ func (s *dynamicEvalState) evalQueryDiffs(
 		if len(recVals) > 0 || len(liveVals) > 0 {
 			if len(recVals) != len(liveVals) {
 				if s.marks.strictKnownActive && s.marks.allowsDiff(f.diff.Path, f.diff.Expected, f.diff.Actual) {
-					if isLearnProseFreeText(f.diff.Expected) || isLearnProseFreeText(f.diff.Actual) ||
-						strings.ContainsAny(f.diff.Expected, " \t") || strings.ContainsAny(f.diff.Actual, " \t") {
+					if hasOverlapTextValue(f.diff.Expected) || hasOverlapTextValue(f.diff.Actual) {
 						s.hasOverlapText = true
 					}
 					s.noteMarkedNoiseExcuse(f.diff.Path)
@@ -6937,8 +6950,7 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
 		if s.marks.strictKnownActive && s.marks.allowsDiff(f.diff.Path, f.diff.Expected, f.diff.Actual) {
-			if isLearnProseFreeText(f.diff.Expected) || isLearnProseFreeText(f.diff.Actual) ||
-				strings.ContainsAny(f.diff.Expected, " \t") || strings.ContainsAny(f.diff.Actual, " \t") {
+			if hasOverlapTextValue(f.diff.Expected) || hasOverlapTextValue(f.diff.Actual) {
 				s.hasOverlapText = true
 			}
 			s.noteMarkedNoiseExcuse(f.diff.Path)
@@ -6948,23 +6960,31 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
 		if strings.Contains(f.diff.Expected, "/") && strings.Contains(f.diff.Actual, "/") &&
-			!s.shouldEvalSlashValueWhole(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
+			!s.shouldEvalSlashValueWhole(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) &&
+			!isOpaqueCursorQueryPair(qKey, f.diff.Expected, f.diff.Actual, opts) {
 			if !s.evalPathSegmentsAt(s.ctx, f.diff.Path, f.diff.Expected, f.diff.Actual, nil, opts, bindings) {
 				return false
 			}
 			continue
 		}
-		if !s.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
-			if len(queryDiffs) == 1 && s.allowUnclear && !hasSigParam && len(liveQuery[qKey]) == 1 && isOpaqueCursorQueryPair(qKey, f.diff.Expected, f.diff.Actual, opts) {
-				s.refusalReason = refuseNone
-				s.refusalPlace = ""
-				s.queryCursorDiff = true
-				s.queryCursorParam = qKey
-				s.queryCursorLiveVal = f.diff.Actual
+		prevUnclearInQuery := s.unclearInQuery
+		okVal := s.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings)
+		if (!okVal || (!prevUnclearInQuery && s.unclearInQuery)) &&
+			len(queryDiffs) == 1 && s.allowUnclear && !hasSigParam && len(liveQuery[qKey]) == 1 &&
+			isOpaqueCursorQueryPair(qKey, f.diff.Expected, f.diff.Actual, opts) {
+			s.refusalReason = refuseNone
+			s.refusalPlace = ""
+			s.unclearInQuery = prevUnclearInQuery
+			s.queryCursorDiff = true
+			s.queryCursorParam = qKey
+			s.queryCursorLiveVal = f.diff.Actual
+			if !okVal {
 				s.noteUnclearKindMovedPath(f.diff.Path, "opaque cursor parameter differs", dynamicval.KindNone, false, false)
 				s.addField(f.diff.Path, f.diff.Expected)
-				continue
 			}
+			continue
+		}
+		if !okVal {
 			if len(queryDiffs) == 1 && s.piiMaskSlotsLeft > 0 && !hasSigParam && f.diff.Expected != "" && f.diff.Actual != "" && len(liveQuery[qKey]) == 1 {
 				s.piiMaskSlotsLeft--
 				s.refusalReason = refuseNone
