@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -1721,9 +1722,14 @@ func (d *DiskMocks) LoadByNames(names []string) ([]*models.Mock, error) {
 // passes over: what a miss's diagnosis under exact serving reads for a
 // recording of a test not begun yet (MockManager.FindStagedNotOwnedByKeys's
 // recording source).
+// ErrDiskMocksClosed is returned when an operation runs against a closed
+// DiskMocks store.
+var ErrDiskMocksClosed = errors.New("disk mocks: store closed")
+
 func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
 	type candidate struct {
 		name string
+		gIdx int
 		e    diskEntry
 	}
 	var cs []candidate
@@ -1731,7 +1737,7 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
-		return fmt.Errorf("disk mocks: store closed")
+		return ErrDiskMocksClosed
 	}
 	if d.compact != nil && !d.finalize {
 		if err := d.finalizeLocked(); err != nil {
@@ -1766,8 +1772,9 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 						continue
 					}
 					seen[name] = true
+					idxOut := int(gIdx)
 					if hasDup {
-						latest, ok, err := d.findByNameLocked(name)
+						latIdx, _, latest, ok, err := d.compact.findMetaByName(name)
 						if err != nil {
 							d.mu.Unlock()
 							return err
@@ -1776,8 +1783,9 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 							continue
 						}
 						de = latest
+						idxOut = latIdx
 					}
-					cs = append(cs, candidate{name: name, e: de})
+					cs = append(cs, candidate{name: name, gIdx: idxOut, e: de})
 				}
 			}
 		}
@@ -1801,7 +1809,7 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 					return err
 				}
 				if ok {
-					cs = append(cs, candidate{name: name, e: e})
+					cs = append(cs, candidate{name: name, gIdx: -1, e: e})
 				}
 			}
 		}
@@ -1811,7 +1819,14 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 	keep := d.keeper.Load()
 	for _, c := range cs {
 		e := c.e
-		if !visit(c.name, func() (*models.Mock, error) { return d.recordedAt(e, keep) }) {
+		gIdx := c.gIdx
+		if !visit(c.name, func() (*models.Mock, error) {
+			mk, err := d.recordedAt(e, keep)
+			if err == nil && mk != nil && gIdx >= 0 {
+				mk.TestModeInfo.ID = gIdx
+			}
+			return mk, err
+		}) {
 			return nil
 		}
 	}
@@ -2816,7 +2831,7 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
-		return OffHeapEntryMeta{}, false, fmt.Errorf("disk mocks: store closed")
+		return OffHeapEntryMeta{}, false, ErrDiskMocksClosed
 	}
 	if d.compact == nil {
 		return OffHeapEntryMeta{}, false, nil
@@ -2839,6 +2854,53 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 	}
 	return OffHeapEntryMeta{
 		GlobalIdx:       globalIdx,
+		Name:            name,
+		Kind:            kind,
+		ReqTsNano:       ce.reqTsNano,
+		PreSetSortOrder: d.compact.preSetSortOrders[de.off],
+		OrigLifetime:    ce.origLifetime(),
+		de:              de,
+	}, true, nil
+}
+
+// LookupEntryMetaByName returns off-heap metadata for name in O(log N)/O(1)
+// without decoding the mock body.
+func (d *DiskMocks) LookupEntryMetaByName(name string) (OffHeapEntryMeta, bool, error) {
+	if name == "" {
+		return OffHeapEntryMeta{}, false, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return OffHeapEntryMeta{}, false, ErrDiskMocksClosed
+	}
+	if d.compact == nil {
+		e, ok := d.byName[name]
+		if !ok {
+			return OffHeapEntryMeta{}, false, nil
+		}
+		return OffHeapEntryMeta{
+			GlobalIdx: -1,
+			Name:      name,
+			ReqTsNano: e.reqTsNano,
+			de:        e,
+		}, true, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			return OffHeapEntryMeta{}, false, err
+		}
+	}
+	gIdx, ce, de, ok, err := d.compact.findMetaByName(name)
+	if err != nil || !ok {
+		return OffHeapEntryMeta{}, false, err
+	}
+	var kind models.Kind
+	if int(ce.kindID) < len(d.compact.kinds) {
+		kind = d.compact.kinds[ce.kindID]
+	}
+	return OffHeapEntryMeta{
+		GlobalIdx:       gIdx,
 		Name:            name,
 		Kind:            kind,
 		ReqTsNano:       ce.reqTsNano,

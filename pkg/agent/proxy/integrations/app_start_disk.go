@@ -1,7 +1,10 @@
 package integrations
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -32,6 +35,23 @@ type RecordedSetKeyRanger interface {
 	RangeRecordedSetByKeys(self MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (usedIndex bool, err error)
 }
 
+// AppStartDiskClaimer is an optional MockMemDb capability that atomically
+// verifies, admits (including off-heap entries behind an active bounded
+// UnfilteredWindow), and marks an app-start recording used in one step.
+//
+// When unusedOnly is true, ClaimAppStartDiskMock succeeds (claimed=true,
+// firstUse=true) ONLY if no prior or concurrent call has claimed mk yet; if
+// another caller already claimed mk, it returns (false, false, false) so the
+// caller continues walking to the next unused equal recording. If mk is not
+// admissible at app start (for example a non-resident per-test recording
+// belonging to a test), it returns (false, false, true). When unusedOnly is
+// false (repeating the last equal recording after all unused copies are used),
+// it marks mk through the normal door and returns (true, false, false) on
+// acceptance.
+type AppStartDiskClaimer interface {
+	ClaimAppStartDiskMock(mk *models.Mock, unusedOnly bool) (claimed, firstUse, refused bool)
+}
+
 // RangeRecordedSetByKeys calls db's key-indexed recorded-set ranger when
 // implemented; usedIndex is false when db does not support keyed lookup for
 // kind/keys.
@@ -46,6 +66,36 @@ func RangeRecordedSetByKeys(db MockMemDb, kind models.Kind, keys []string, visit
 }
 
 // AppStartDiskLookup configures FindExactAppStartDiskMock.
+//
+// Caller rules (read before wiring any protocol parser):
+//  1. Memory first: look for an UNUSED exact recording in memory first, then
+//     call FindExactAppStartDiskMock, and only then repeat a used recording in
+//     memory or fall back to a similar match. Returning (nil, nil) does not
+//     prove that no equal recording exists.
+//  2. Full equality & tenant/login/database isolation: FindExactAppStartDiskMock
+//     checks no login, database, or tenant itself. Equal MUST verify everything
+//     that makes the call identical (full request, login/user, database, and
+//     tenant), and for writes MUST exclude recordings that belong to a test
+//     (session-tier recordings owned by a test may be visited).
+//  3. RequestKey & Keys: always pass RequestKey as a hash/key of the full live
+//     request INCLUDING login, database, and tenant (omitting them lets one
+//     user's miss hide another user's recording). Pass Keys computed by the
+//     same models.RequestKeys extractor used when recordings are indexed.
+//  4. Concurrency: stores implementing AppStartDiskClaimer (MockManager,
+//     heldScope, roundScope, scopedMockDb) claim unused recordings atomically
+//     so concurrent calls receive distinct recordings for both reads and
+//     writes. On custom stores without AppStartDiskClaimer, lookups with a
+//     non-empty RequestKey are serialized per store, kind, and request.
+//  5. Shared read-only result & lazy payloads: treat the returned *models.Mock
+//     as shared and read-only. For HTTP and MongoDB recordings whose response
+//     payload may still be lazy/spilled on disk, materialize the response onto
+//     a copy before using or mutating it.
+//  6. Errors & non-start phases: an error means "unknown" -- continue with the
+//     in-memory search and NEVER close the application's connection. In the
+//     gap between tests, inside an open test, and in mock replay
+//     (BeforeFirstTest == false), FindExactAppStartDiskMock always returns
+//     (nil, nil) with no disk read. A closed backing store during a set
+//     transition is treated as not found (nil, nil).
 type AppStartDiskLookup struct {
 	// Kind is the recording kind to search (models.GENERIC, models.HTTP,
 	// models.MySQL, etc.).
@@ -68,11 +118,11 @@ type AppStartDiskLookup struct {
 	// without a decode cap so no recording is ever swallowed.
 	Keys []string
 
-	// RequestKey uniquely identifies this full live request (never a coarse
-	// route/command key shared by distinct requests) for the per-set miss memo
-	// so repeated unrecorded start-up polls short-circuit in O(1) without
-	// re-scanning disk. When empty, or when MatchKey is non-nil, miss
-	// memoization is disabled for this call.
+	// RequestKey uniquely identifies this full live request INCLUDING login,
+	// database, and tenant (never a coarse route/command key shared by distinct
+	// requests or distinct users) for the per-set miss memo so repeated
+	// unrecorded start-up polls short-circuit in O(1) without re-scanning disk.
+	// When empty, or when MatchKey is non-nil, miss memoization is disabled.
 	RequestKey string
 
 	// MatchKey is an optional cheap pre-decode check called with each
@@ -82,20 +132,23 @@ type AppStartDiskLookup struct {
 	MatchKey func(name string) bool
 
 	// Equal is the parser's own exact equality predicate over a decoded
-	// candidate recording (required).
+	// candidate recording (required). It MUST check the full request as well as
+	// login/user, database, and tenant, and for writes MUST exclude recordings
+	// that belong to a test.
 	Equal func(candidate *models.Mock) bool
 
 	// IsRead reports whether this live call is a read/idempotent call.
-	// When true, once every unused equal recording has been used, the last
-	// equal recording in store order repeats and skipped-test worker mocks
-	// remain eligible. When false (writes), skipped-test worker mocks are
-	// always skipped and exhausted writes repeat only when permitted for the
-	// active phase (RepeatWriteAtStart / RepeatWriteInGap).
+	// When true, once every unused admissible equal recording has been used,
+	// the last admissible equal recording in store order repeats and
+	// skipped-test worker mocks remain eligible. When false (writes),
+	// skipped-test worker mocks are always skipped and exhausted writes repeat
+	// only when RepeatWriteAtStart is true.
 	IsRead bool
 
-	// RepeatWriteAtStart allows repeating the last equal recording in store
-	// order once all unused copies are used when called at app start (before
-	// the first test), for protocols whose baseline repeats writes at start.
+	// RepeatWriteAtStart allows repeating the last admissible equal recording
+	// in store order once all unused copies are used when called at app start
+	// (before the first test), for protocols whose baseline repeats writes at
+	// start.
 	RepeatWriteAtStart bool
 
 	// RepeatWriteInGap is the caller's gap-phase write-repeat policy flag kept
@@ -112,7 +165,6 @@ type AppStartDiskLookup struct {
 
 const (
 	maxAppStartMissMemoEntries    = 8192
-	maxAppStartConsumeRetries     = 4
 	maxUnkeyedAppStartDiskDecodes = 1024
 )
 
@@ -137,6 +189,7 @@ type appStartDiskMissCache struct {
 	gen           appStartDiskGenKey
 	misses        map[appStartDiskMissKey]struct{}
 	unkeyedWarned map[models.Kind]bool
+	fallbackMu    sync.Mutex
 }
 
 func (c *appStartDiskMissCache) hasMiss(key appStartDiskMissKey) bool {
@@ -237,17 +290,31 @@ func isAppStartMockUsed(db MockMemDb, name string) bool {
 	return IsOutsidePoolUsed(db, name) || OutsideUsedBetween(db, name)
 }
 
+func isAppStartStoreClosedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrClosed) {
+		return true
+	}
+	return strings.Contains(err.Error(), "disk mocks: store closed")
+}
+
 // FindExactAppStartDiskMock searches the staged set (including recordings kept
-// on disk by exact staging) for an exact match to an app-start call (before
-// the first test). In the gap between tests or inside an open test, it returns
-// (nil, nil) immediately with no disk lookup.
+// on disk by exact staging or behind an active bounded UnfilteredWindow) for an
+// exact match to an app-start call (strictly before the first test). In the gap
+// between tests, inside an open test, and in mock replay
+// (BeforeFirstTest == false), it returns (nil, nil) immediately with no disk
+// lookup.
 //
-// It strictly follows the store's own recorded order (never imposing a
-// separate sort), returning the first unused equal recording (stopping early
-// on the first unused hit). Once all equal recordings have been used, reads
-// (IsRead == true) or phase-permitted start-up writes (RepeatWriteAtStart)
-// repeat the last equal recording in store order; other exhausted writes
-// return (nil, nil).
+// It follows the store's own recorded order within each store, atomically
+// claiming the first unused admissible equal recording (stopping early on the
+// first accepted unused hit). Non-resident per-test recordings belonging to
+// tests are never admitted at app start and never exhaust retries or hide
+// later admissible recordings. Once all unused admissible equal recordings have
+// been used, reads (IsRead == true) or phase-permitted start-up writes
+// (RepeatWriteAtStart) repeat the last admissible equal recording in store
+// order; other exhausted writes return (nil, nil).
 //
 // When the store supports RecordedSetKeyRanger and Keys is non-empty, only
 // entries indexed under Keys are visited. When a store cannot perform keyed
@@ -255,14 +322,15 @@ func isAppStartMockUsed(db MockMemDb, name string) bool {
 // maxUnkeyedAppStartDiskDecodes decodes and answers not found with one warning
 // per set/kind rather than scanning 100k recordings per call.
 //
-// Every hit is consumed through the store's normal door (MarkMockAsUsed, which
-// resolves and admits app-start disk hits through resolveAppStartDiskMock,
-// records outside usage order, and flags the recording as used so
-// --remove-unused-mocks retains it). Clean misses (no read error, no unkeyed
-// cap cut, no equal match, and no policy-filtered skip) are memoized per
-// store, set generation, outside revision, read/repeat flags, kind, and explicit
-// full-request key. Any read error is logged (when Logger != nil), never
-// memoized as a miss, and returned.
+// Every hit is consumed through the store's normal door (AppStartDiskClaimer /
+// MarkMockAsUsed), which records outside usage order and flags the recording as
+// used so --remove-unused-mocks retains it. Clean misses (no read error, no
+// closed store, no unkeyed cap cut, no equal match, and no policy-filtered
+// skip) are memoized per store, set generation, outside revision, read/repeat
+// flags, kind, and explicit full-request key. A closed backing store returns
+// (nil, nil) without memoization; any other read error is logged (when Logger
+// != nil), never memoized as a miss, and returned (callers treat errors as
+// "unknown" and never close the application's connection).
 func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.Mock, error) {
 	if db == nil || opts.Kind == "" || opts.Equal == nil {
 		return nil, nil
@@ -270,10 +338,8 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 	if !OutsideTestView(db) {
 		return nil, nil
 	}
-	// In the gap between tests (after the first test has started), staged and
-	// worker recordings are already in memory (OutsideTestPool) and
-	// resolveAppStartDiskMock does not admit unstaged disk recordings; perform
-	// no disk lookup in the gap.
+	// In the gap between tests (after the first test has started) and in mock
+	// replay, BeforeFirstTest is false; perform no disk lookup.
 	if !MarkCallRound(db).BeforeFirstTest() {
 		return nil, nil
 	}
@@ -313,216 +379,239 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 		}
 	}
 
+	claimer, hasClaimer := db.(AppStartDiskClaimer)
+	if !hasClaimer && cache != nil {
+		// Serialize scan-and-mark on custom MockMemDb implementations that do
+		// not provide an atomic AppStartDiskClaimer door.
+		cache.fallbackMu.Lock()
+		defer cache.fallbackMu.Unlock()
+	}
+
 	spentReader, hasSpent := db.(StagingGenerations)
-	var refused map[string]struct{}
 	bootOfferedArmed := false
 
-	for attempt := 0; attempt < maxAppStartConsumeRetries; attempt++ {
-		var firstUnused *models.Mock
-		var lastUsed *models.Mock
-		foundAnyEqual := false
-		skippedByPolicy := false
-		unkeyedMode := false
-		unkeyedDecodes := 0
-		unkeyedCapped := false
-		var readErr error
+	claimCandidate := func(cand *models.Mock, unusedOnly bool) (claimed, refused bool) {
+		if cand == nil {
+			return false, true
+		}
+		if hasClaimer {
+			ok, _, ref := claimer.ClaimAppStartDiskMock(cand, unusedOnly)
+			return ok, ref
+		}
+		if unusedOnly && isAppStartMockUsed(db, cand.Name) {
+			return false, false
+		}
+		if db.MarkMockAsUsed(*cand) {
+			return true, false
+		}
+		if !bootOfferedArmed {
+			bootOfferedArmed = true
+			if _, _, ok := OutsideTestPool(db, opts.Kind); ok && db.MarkMockAsUsed(*cand) {
+				return true, false
+			}
+		}
+		if !ConsumeRefused(db, cand.Name) {
+			return true, false
+		}
+		return false, true
+	}
 
-		visit := func(name string, load func() (*models.Mock, error)) bool {
-			if name != "" {
-				if refused != nil {
-					if _, skip := refused[name]; skip {
-						return true
-					}
-				}
-				if opts.MatchKey != nil && !opts.MatchKey(name) {
-					return true
-				}
-				if hasSpent && spentReader.MockSpent(name) {
-					return true
-				}
-				if !opts.IsRead && IsSkippedWorkerMock(db, name) {
-					skippedByPolicy = true
-					return true
-				}
-				if !repeat && isAppStartMockUsed(db, name) {
-					skippedByPolicy = true
-					return true
-				}
-			}
-			if unkeyedMode {
-				if unkeyedDecodes >= maxUnkeyedAppStartDiskDecodes {
-					unkeyedCapped = true
-					return false
-				}
-				unkeyedDecodes++
-			}
-			mk, lerr := load()
-			if lerr != nil {
-				readErr = fmt.Errorf("app-start disk lookup %s (%s): %w", opts.Kind, name, lerr)
-				if opts.Logger != nil {
-					opts.Logger.Warn("app-start disk lookup hit a read error",
-						zap.String("kind", string(opts.Kind)),
-						zap.String("mock", name),
-						zap.Error(lerr))
-				}
-				return false
-			}
-			if mk == nil || mk.Kind != opts.Kind {
+	var claimedHit *models.Mock
+	var lastUsed *models.Mock
+	foundAnyEqual := false
+	skippedByPolicy := false
+	anyRefused := false
+	unkeyedMode := false
+	unkeyedDecodes := 0
+	unkeyedCapped := false
+	storeClosed := false
+	var readErr error
+
+	visit := func(name string, load func() (*models.Mock, error)) bool {
+		if name != "" {
+			if opts.MatchKey != nil && !opts.MatchKey(name) {
 				return true
 			}
-			mName := mk.Name
-			if mName == "" {
-				mName = name
-			}
-			if mName != "" && mName != name {
-				if refused != nil {
-					if _, skip := refused[mName]; skip {
-						return true
-					}
-				}
-				if hasSpent && spentReader.MockSpent(mName) {
-					return true
-				}
-				if !opts.IsRead && IsSkippedWorkerMock(db, mName) {
-					skippedByPolicy = true
-					return true
-				}
-				if !repeat && isAppStartMockUsed(db, mName) {
-					skippedByPolicy = true
-					return true
-				}
-			}
-			if !opts.Equal(mk) {
+			if hasSpent && spentReader.MockSpent(name) {
 				return true
 			}
-			foundAnyEqual = true
-			if !isAppStartMockUsed(db, mName) {
-				firstUnused = mk
-				// Store yields in recorded order; stop immediately on the first
-				// unused equal recording without decoding later entries.
+			if !opts.IsRead && IsSkippedWorkerMock(db, name) {
+				skippedByPolicy = true
+				return true
+			}
+			if !repeat && isAppStartMockUsed(db, name) {
+				skippedByPolicy = true
+				return true
+			}
+		}
+		if unkeyedMode {
+			if unkeyedDecodes >= maxUnkeyedAppStartDiskDecodes {
+				unkeyedCapped = true
 				return false
 			}
+			unkeyedDecodes++
+		}
+		mk, lerr := load()
+		if lerr != nil {
+			if isAppStartStoreClosedErr(lerr) {
+				storeClosed = true
+				return false
+			}
+			readErr = fmt.Errorf("app-start disk lookup %s (%s): %w", opts.Kind, name, lerr)
+			if opts.Logger != nil {
+				opts.Logger.Warn("app-start disk lookup hit a read error",
+					zap.String("kind", string(opts.Kind)),
+					zap.String("mock", name),
+					zap.Error(lerr))
+			}
+			return false
+		}
+		if mk == nil || mk.Kind != opts.Kind {
+			return true
+		}
+		mName := mk.Name
+		if mName == "" {
+			mName = name
+		}
+		if mName != "" && mName != name {
+			if hasSpent && spentReader.MockSpent(mName) {
+				return true
+			}
+			if !opts.IsRead && IsSkippedWorkerMock(db, mName) {
+				skippedByPolicy = true
+				return true
+			}
+			if !repeat && isAppStartMockUsed(db, mName) {
+				skippedByPolicy = true
+				return true
+			}
+		}
+		if !opts.Equal(mk) {
+			return true
+		}
+		foundAnyEqual = true
+		if !isAppStartMockUsed(db, mName) {
+			ok, refused := claimCandidate(mk, true)
+			if ok {
+				claimedHit = mk
+				return false
+			}
+			if refused {
+				// Non-admissible recording (for example a non-resident per-test
+				// recording belonging to a test): keep walking rather than
+				// exhausting retries or discarding lastUsed.
+				anyRefused = true
+				return true
+			}
+			// Another concurrent call just claimed mk; treat it as used and
+			// continue walking to the next unused equal recording.
 			if repeat {
 				lastUsed = mk
 			}
 			return true
 		}
+		if repeat {
+			lastUsed = mk
+		}
+		return true
+	}
 
-		var lookupKeys []string
-		for _, k := range opts.Keys {
-			if k != "" {
-				lookupKeys = append(lookupKeys, k)
-			}
+	var lookupKeys []string
+	for _, k := range opts.Keys {
+		if k != "" {
+			lookupKeys = append(lookupKeys, k)
 		}
-		if len(lookupKeys) == 0 && models.HasRequestKeys(opts.Kind) {
-			lookupKeys = []string{KeylessRequestKey}
-		}
+	}
+	if len(lookupKeys) == 0 && models.HasRequestKeys(opts.Kind) {
+		lookupKeys = []string{KeylessRequestKey}
+	}
 
-		usedIndex := false
-		whole := false
-		if len(lookupKeys) > 0 {
-			var err error
-			usedIndex, err = RangeRecordedSetByKeys(db, opts.Kind, lookupKeys, visit)
-			if readErr != nil {
-				return nil, readErr
-			}
-			if err != nil {
-				if opts.Logger != nil {
-					opts.Logger.Warn("app-start keyed disk lookup hit a read error",
-						zap.String("kind", string(opts.Kind)),
-						zap.Error(err))
-				}
-				return nil, err
-			}
-			whole = usedIndex
+	usedIndex := false
+	whole := false
+	if len(lookupKeys) > 0 {
+		var err error
+		usedIndex, err = RangeRecordedSetByKeys(db, opts.Kind, lookupKeys, visit)
+		if storeClosed || isAppStartStoreClosedErr(err) {
+			return nil, nil
 		}
-		if !usedIndex {
-			// Apply the 1,024 decode bound strictly when the store itself does
-			// not support key-indexed lookup for a keyed kind. Kinds without
-			// registered RequestKeys altogether have no key index and walk
-			// their kind list without a bound so no recording is swallowed.
-			unkeyedMode = models.HasRequestKeys(opts.Kind)
-			var err error
-			whole, err = RangeRecordedSet(db, opts.Kind, visit)
-			if readErr != nil {
-				return nil, readErr
-			}
-			if err != nil {
-				if opts.Logger != nil {
-					opts.Logger.Warn("app-start disk lookup hit a read error",
-						zap.String("kind", string(opts.Kind)),
-						zap.Error(err))
-				}
-				return nil, err
-			}
-			if unkeyedCapped {
-				shouldWarn := true
-				if cache != nil {
-					shouldWarn = cache.markUnkeyedCapWarned(setGen, opts.Kind)
-					if shouldWarn {
-						cache.arm(root)
-					}
-				}
-				if shouldWarn && opts.Logger != nil {
-					opts.Logger.Warn("app-start disk lookup stopped unkeyed fallback walk at decode bound; store does not support key-indexed lookup",
-						zap.String("kind", string(opts.Kind)),
-						zap.Int("decodeBound", maxUnkeyedAppStartDiskDecodes))
-				}
-				if firstUnused == nil && (!repeat || lastUsed == nil) {
-					return nil, nil
-				}
-			}
+		if readErr != nil {
+			return nil, readErr
 		}
-
-		winner := firstUnused
-		if winner == nil && repeat {
-			winner = lastUsed
+		if err != nil {
+			if opts.Logger != nil {
+				opts.Logger.Warn("app-start keyed disk lookup hit a read error",
+					zap.String("kind", string(opts.Kind)),
+					zap.Error(err))
+			}
+			return nil, err
 		}
-		if winner == nil {
-			if whole && !unkeyedCapped && !foundAnyEqual && !skippedByPolicy && len(refused) == 0 && canMemo && cache != nil {
-				// Re-verify generation before memoizing so a concurrent restage
-				// never poisons the new generation's miss cache.
-				if curGen, ok := appStartDiskSetGen(db); ok && curGen == setGen && KeptGeneration(curGen.gen) {
-					cache.recordMiss(missKey)
+		whole = usedIndex
+	}
+	if !usedIndex {
+		// Apply the 1,024 decode bound strictly when the store itself does
+		// not support key-indexed lookup for a keyed kind. Kinds without
+		// registered RequestKeys altogether have no key index and walk
+		// their kind list without a bound so no recording is swallowed.
+		unkeyedMode = models.HasRequestKeys(opts.Kind)
+		var err error
+		whole, err = RangeRecordedSet(db, opts.Kind, visit)
+		if storeClosed || isAppStartStoreClosedErr(err) {
+			return nil, nil
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		if err != nil {
+			if opts.Logger != nil {
+				opts.Logger.Warn("app-start disk lookup hit a read error",
+					zap.String("kind", string(opts.Kind)),
+					zap.Error(err))
+			}
+			return nil, err
+		}
+		if unkeyedCapped {
+			shouldWarn := true
+			if cache != nil {
+				shouldWarn = cache.markUnkeyedCapWarned(setGen, opts.Kind)
+				if shouldWarn {
 					cache.arm(root)
 				}
 			}
-			return nil, nil
-		}
-
-		if db.MarkMockAsUsed(*winner) {
-			if opts.Logger != nil {
-				opts.Logger.Debug("answered from disk at the start: "+winner.Name,
+			if shouldWarn && opts.Logger != nil {
+				opts.Logger.Warn("app-start disk lookup stopped unkeyed fallback walk at decode bound; store does not support key-indexed lookup",
 					zap.String("kind", string(opts.Kind)),
-					zap.String("mock", winner.Name))
-			}
-			return winner, nil
-		}
-		// At app start, MockManager.bootStagedVisible requires OutsideTestPool
-		// to have registered the kind (and any held startup mocks) on the
-		// active view. If a caller reached FindExactAppStartDiskMock without
-		// calling OutsideTestPool first, prime it once and retry the door.
-		if !bootOfferedArmed {
-			bootOfferedArmed = true
-			if _, _, ok := OutsideTestPool(db, opts.Kind); ok && db.MarkMockAsUsed(*winner) {
-				if opts.Logger != nil {
-					opts.Logger.Debug("answered from disk at the start: "+winner.Name,
-						zap.String("kind", string(opts.Kind)),
-						zap.String("mock", winner.Name))
-				}
-				return winner, nil
+					zap.Int("decodeBound", maxUnkeyedAppStartDiskDecodes))
 			}
 		}
-		if !ConsumeRefused(db, winner.Name) {
-			return winner, nil
+	}
+
+	if claimedHit != nil {
+		if opts.Logger != nil {
+			opts.Logger.Debug("answered from disk at the start: "+claimedHit.Name,
+				zap.String("kind", string(opts.Kind)),
+				zap.String("mock", claimedHit.Name))
 		}
-		if winner.Name == "" {
-			return nil, nil
+		return claimedHit, nil
+	}
+
+	if repeat && lastUsed != nil {
+		if ok, _ := claimCandidate(lastUsed, false); ok {
+			if opts.Logger != nil {
+				opts.Logger.Debug("answered from disk at the start: "+lastUsed.Name,
+					zap.String("kind", string(opts.Kind)),
+					zap.String("mock", lastUsed.Name))
+			}
+			return lastUsed, nil
 		}
-		if refused == nil {
-			refused = make(map[string]struct{}, 4)
+	}
+
+	if whole && !unkeyedCapped && !foundAnyEqual && !skippedByPolicy && !anyRefused && canMemo && cache != nil {
+		// Re-verify generation before memoizing so a concurrent restage
+		// never poisons the new generation's miss cache.
+		if curGen, ok := appStartDiskSetGen(db); ok && curGen == setGen && KeptGeneration(curGen.gen) {
+			cache.recordMiss(missKey)
+			cache.arm(root)
 		}
-		refused[winner.Name] = struct{}{}
 	}
 	return nil, nil
 }

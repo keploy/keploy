@@ -1215,6 +1215,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.recorded.mu.Lock()
 	m.exact.recorded.appStartSrc = nil
 	m.exact.recorded.staged = nil
+	m.exact.recorded.resIdx = nil
 	m.exact.recorded.mu.Unlock()
 	m.SetRecordedBefore(nil)
 	m.SetRecordedOfKind(nil)
@@ -1222,6 +1223,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.SetRecordedAll(nil)
 	m.SetRecordedAllRequestsOnly(nil)
 	m.exact.ofKind.mu.Lock()
+	m.exact.ofKind.staged = nil
 	m.exact.ofKind.reqOnlyStaged = nil
 	m.exact.ofKind.allStaged = nil
 	m.exact.ofKind.allReqOnlyStaged = nil

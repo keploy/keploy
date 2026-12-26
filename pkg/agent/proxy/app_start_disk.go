@@ -1,9 +1,128 @@
 package proxy
 
 import (
+	"sync"
+
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 )
+
+// appStartDiskMeta is the lightweight metadata remembered on outsideState when
+// MockManager's own disk rangers decode a non-LifetimePerTest recording outside
+// any lock. It retains zero payload pointers.
+type appStartDiskMeta struct {
+	kind      models.Kind
+	reqTsNano int64
+	resTsNano int64
+	lifetime  models.Lifetime
+}
+
+func (st *outsideState) noteDiskVerified(mk *models.Mock) {
+	if st == nil || mk == nil || mk.Name == "" || mk.Kind == "" || mk.TestModeInfo.Lifetime == models.LifetimePerTest {
+		return
+	}
+	st.verifiedDisk.Store(mk.Name, appStartDiskMeta{
+		kind:      mk.Kind,
+		reqTsNano: mk.Spec.ReqTimestampMock.UnixNano(),
+		resTsNano: mk.Spec.ResTimestampMock.UnixNano(),
+		lifetime:  mk.TestModeInfo.Lifetime,
+	})
+}
+
+func (st *outsideState) matchDiskVerified(mk *models.Mock) bool {
+	if st == nil || mk == nil || mk.Name == "" || mk.Kind == "" || mk.TestModeInfo.Lifetime == models.LifetimePerTest {
+		return false
+	}
+	v, ok := st.verifiedDisk.Load(mk.Name)
+	if !ok {
+		return false
+	}
+	meta, ok := v.(appStartDiskMeta)
+	if !ok {
+		return false
+	}
+	return meta.kind == mk.Kind &&
+		meta.lifetime != models.LifetimePerTest &&
+		meta.reqTsNano == mk.Spec.ReqTimestampMock.UnixNano() &&
+		meta.resTsNano == mk.Spec.ResTimestampMock.UnixNano()
+}
+
+func (m *MockManager) noteAppStartDiskVerified(mk *models.Mock) {
+	if m == nil || mk == nil || mk.Name == "" || mk.TestModeInfo.Lifetime == models.LifetimePerTest {
+		return
+	}
+	if st := m.outsideNow(); st != nil {
+		st.noteDiskVerified(mk)
+	}
+}
+
+// appStartResidentKindIndex indexes a kind's resident staged recordings once
+// per (stagingEpoch, recordedSetGen) so repeated RangeRecordedSetByKeys calls
+// do O(1) key lookups instead of re-computing models.RequestKeys over every
+// resident recording on every call.
+type appStartResidentKindIndex struct {
+	byKey   map[string][]*models.Mock
+	keyless []*models.Mock
+	byName  map[string]*models.Mock
+}
+
+type appStartResidentCache struct {
+	mu      sync.Mutex
+	epoch   uint64
+	setGen  uint64
+	byKind  map[models.Kind]*appStartResidentKindIndex
+}
+
+func (m *MockManager) residentIndexForKind(kind models.Kind, epoch, setGen uint64, staged []*models.Mock) *appStartResidentKindIndex {
+	m.exact.recorded.mu.Lock()
+	cache := m.exact.recorded.resIdx
+	if cache == nil || cache.epoch != epoch || cache.setGen != setGen {
+		cache = &appStartResidentCache{
+			epoch:  epoch,
+			setGen: setGen,
+			byKind: make(map[models.Kind]*appStartResidentKindIndex, 4),
+		}
+		m.exact.recorded.resIdx = cache
+	}
+	m.exact.recorded.mu.Unlock()
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if idx := cache.byKind[kind]; idx != nil {
+		return idx
+	}
+	idx := &appStartResidentKindIndex{
+		byKey:  make(map[string][]*models.Mock, len(staged)),
+		byName: make(map[string]*models.Mock, len(staged)),
+	}
+	for _, mk := range staged {
+		if mk == nil || mk.Name == "" {
+			continue
+		}
+		if _, dup := idx.byName[mk.Name]; dup {
+			continue
+		}
+		idx.byName[mk.Name] = mk
+		hasKey := false
+		seenK := make(map[string]struct{}, 2)
+		for _, k := range models.RequestKeys(mk) {
+			if k == "" {
+				continue
+			}
+			hasKey = true
+			if _, dup := seenK[k]; dup {
+				continue
+			}
+			seenK[k] = struct{}{}
+			idx.byKey[k] = append(idx.byKey[k], mk)
+		}
+		if !hasKey {
+			idx.keyless = append(idx.keyless, mk)
+		}
+	}
+	cache.byKind[kind] = idx
+	return idx
+}
 
 // RangeRecordedSetByKeys implements integrations.RecordedSetKeyRanger on
 // MockManager: visits recordings of kind matching any of keys
@@ -29,10 +148,13 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 	if m == nil || m.closed.Load() || len(keys) == 0 || !models.HasRequestKeys(kind) || !diskListsKind(kind) {
 		return false, nil
 	}
+	m.prepareOutside()
 	m.swapMu.RLock()
 	m.exact.recorded.mu.Lock()
 	src := m.exact.recorded.staged
 	m.exact.recorded.mu.Unlock()
+	epoch := m.stagingEpoch.Load()
+	setGen := m.recordedSetGen.Load()
 	var staged []*models.Mock
 	if src != nil {
 		staged = m.stagedOfKind(kind)
@@ -42,8 +164,9 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 		return false, nil
 	}
 
-	want := make(map[string]struct{}, len(keys))
+	var cleanKeys []string
 	wantKeyless := false
+	seenReqKey := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
 		if k == "" {
 			continue
@@ -52,44 +175,41 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 			wantKeyless = true
 			continue
 		}
-		want[k] = struct{}{}
+		if _, dup := seenReqKey[k]; dup {
+			continue
+		}
+		seenReqKey[k] = struct{}{}
+		cleanKeys = append(cleanKeys, k)
 	}
-	if len(want) == 0 && !wantKeyless {
+	if len(cleanKeys) == 0 && !wantKeyless {
 		return false, nil
 	}
 
+	resIdx := m.residentIndexForKind(kind, epoch, setGen, staged)
 	var stagedMatching []*models.Mock
 	var stagedByName map[string]*models.Mock
-	for _, mk := range staged {
-		if mk == nil || mk.Name == "" {
-			continue
-		}
-		matched := false
-		hasNonEmptyKey := false
-		for _, k := range models.RequestKeys(mk) {
-			if k == "" {
+	addStaged := func(list []*models.Mock) {
+		for _, mk := range list {
+			if mk == nil || mk.Name == "" {
 				continue
 			}
-			hasNonEmptyKey = true
-			if _, ok := want[k]; ok {
-				matched = true
-				break
+			if stagedByName == nil {
+				stagedByName = make(map[string]*models.Mock, len(list))
 			}
+			if _, dup := stagedByName[mk.Name]; dup {
+				continue
+			}
+			stagedByName[mk.Name] = mk
+			stagedMatching = append(stagedMatching, mk)
 		}
-		if !matched && wantKeyless && !hasNonEmptyKey {
-			matched = true
+	}
+	for _, k := range cleanKeys {
+		if list := resIdx.byKey[k]; len(list) > 0 {
+			addStaged(list)
 		}
-		if !matched {
-			continue
-		}
-		if stagedByName == nil {
-			stagedByName = make(map[string]*models.Mock)
-		}
-		if _, dup := stagedByName[mk.Name]; dup {
-			continue
-		}
-		stagedByName[mk.Name] = mk
-		stagedMatching = append(stagedMatching, mk)
+	}
+	if wantKeyless && len(resIdx.keyless) > 0 {
+		addStaged(resIdx.keyless)
 	}
 
 	seen := make(map[string]struct{})
@@ -109,7 +229,14 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 				return true
 			}
 		}
-		if !visit(name, load) {
+		wrappedLoad := func() (*models.Mock, error) {
+			mk, lerr := load()
+			if lerr == nil && mk != nil {
+				m.noteAppStartDiskVerified(mk)
+			}
+			return mk, lerr
+		}
+		if !visit(name, wrappedLoad) {
 			stopped = true
 			return false
 		}
@@ -132,6 +259,102 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 		}
 	}
 	return true, nil
+}
+
+// appStartPreAdmit verifies and admits a disk-backed app-start candidate into
+// st.admitted OUTSIDE round.mu so MarkMockAsUsed never performs disk I/O or a
+// linear name scan while holding the round lock.
+func (m *MockManager) appStartPreAdmit(v *exactView, st *outsideState, mk *models.Mock) bool {
+	if v == nil || !v.atAppStart || st == nil || mk == nil || mk.Name == "" || mk.Kind == "" {
+		return false
+	}
+	if m.lookupLiveOutsideMock(mk) != nil || st.lookupStaged(mk.Name) != nil {
+		return true
+	}
+	if mk.TestModeInfo.Lifetime == models.LifetimePerTest {
+		return false
+	}
+	if v.holds(mk.Name) || v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, false) || m.bootConsumed(mk) {
+		return false
+	}
+	if _, replaced := v.sourcesReplaced[mk.Name]; replaced {
+		return false
+	}
+	if w := m.activeUnfilteredWindow(); w != nil && w.store != nil {
+		var meta OffHeapEntryMeta
+		var ok bool
+		var err error
+		if mk.TestModeInfo.ID >= 0 {
+			meta, ok, err = w.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
+		}
+		if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
+			meta, ok, err = w.store.LookupEntryMetaByName(mk.Name)
+		}
+		if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) || (meta.GlobalIdx >= 0 && meta.OrigLifetime == models.LifetimePerTest) {
+			return false
+		}
+		if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
+			return false
+		}
+		st.admitted.LoadOrStore(mk.Name, mk)
+		return true
+	}
+	if st.matchDiskVerified(mk) {
+		st.admitted.LoadOrStore(mk.Name, mk)
+		return true
+	}
+	return m.resolveAppStartDiskMock(v, st, mk) != nil
+}
+
+// ClaimAppStartDiskMock implements integrations.AppStartDiskClaimer on
+// MockManager.
+func (m *MockManager) ClaimAppStartDiskMock(mk *models.Mock, unusedOnly bool) (claimed, firstUse, refused bool) {
+	return m.claimAppStartDiskMock(mk, unusedOnly, m, m.MarkMockAsUsed)
+}
+
+func (m *MockManager) claimAppStartDiskMock(mk *models.Mock, unusedOnly bool, poolDB integrations.MockMemDb, markFn func(models.Mock) bool) (claimed, firstUse, refused bool) {
+	if m == nil || m.closed.Load() || mk == nil || mk.Name == "" || mk.Kind == "" {
+		return false, false, true
+	}
+	m.prepareOutside()
+	v := m.exactView()
+	st := m.outsideNow()
+	if v == nil || !v.atAppStart || st == nil {
+		return false, false, true
+	}
+	if !m.appStartPreAdmit(v, st, mk) {
+		return false, false, true
+	}
+	if unusedOnly {
+		st.spendMu.Lock()
+		_, inKept := st.keptBetween.Load(mk.Name)
+		_, inBet := st.between.Load(mk.Name)
+		_, inSpent := st.spent.Load(mk.Name)
+		_, inAfter := st.usedAfterStart.Load(mk.Name)
+		_, inClaimed := st.appStartClaimed.Load(mk.Name)
+		if inKept || inBet || inSpent || inAfter || inClaimed {
+			st.spendMu.Unlock()
+			return false, false, false
+		}
+		st.appStartClaimed.Store(mk.Name, true)
+		st.spendMu.Unlock()
+	}
+
+	ok := markFn(*mk)
+	if !ok {
+		// Prime OutsideTestPool once so bootStagedVisible knows the kind was
+		// offered at app start even if the caller did not call OutsideTestPool first.
+		if _, _, poolOK := integrations.OutsideTestPool(poolDB, mk.Kind); poolOK {
+			ok = markFn(*mk)
+		}
+	}
+	if ok {
+		return true, unusedOnly, false
+	}
+	if unusedOnly {
+		st.appStartClaimed.Delete(mk.Name)
+	}
+	return false, false, true
 }
 
 // RangeRecordedSetByKeys forwards keyed recorded-set lookup on heldScope while
@@ -169,6 +392,18 @@ func (h *heldScope) RangeRecordedSetByKeys(self integrations.MockMemDb, kind mod
 	return true, nil
 }
 
+// ClaimAppStartDiskMock implements integrations.AppStartDiskClaimer on heldScope.
+func (h *heldScope) ClaimAppStartDiskMock(mk *models.Mock, unusedOnly bool) (claimed, firstUse, refused bool) {
+	if h == nil || h.MockManager == nil || h.moved() || h.refuses(mk) {
+		return false, false, true
+	}
+	claimed, firstUse, refused = h.MockManager.claimAppStartDiskMock(mk, unusedOnly, h, h.MarkMockAsUsed)
+	if refused {
+		h.settled(false)
+	}
+	return claimed, firstUse, refused
+}
+
 // RangeRecordedSetByKeys forwards keyed recorded-set lookup on roundScope so
 // WithinRound scopes never drop to unkeyed RangeRecordedSet walks.
 func (s *roundScope) RangeRecordedSetByKeys(self integrations.MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
@@ -179,6 +414,14 @@ func (s *roundScope) RangeRecordedSetByKeys(self integrations.MockMemDb, kind mo
 		return false, nil
 	}
 	return s.MockManager.rangeRecordedSetByKeys(kind, keys, visit)
+}
+
+// ClaimAppStartDiskMock implements integrations.AppStartDiskClaimer on roundScope.
+func (s *roundScope) ClaimAppStartDiskMock(mk *models.Mock, unusedOnly bool) (claimed, firstUse, refused bool) {
+	if s == nil || s.MockManager == nil {
+		return false, false, true
+	}
+	return s.MockManager.claimAppStartDiskMock(mk, unusedOnly, s, s.MarkMockAsUsed)
 }
 
 // RangeRecordedSetByKeys forwards keyed recorded-set lookup on scopedMockDb.
@@ -192,9 +435,25 @@ func (s *scopedMockDb) RangeRecordedSetByKeys(self integrations.MockMemDb, kind 
 	return integrations.RangeRecordedSetByKeys(s.MockMemDb, kind, keys, visit)
 }
 
+// ClaimAppStartDiskMock implements integrations.AppStartDiskClaimer on scopedMockDb.
+func (s *scopedMockDb) ClaimAppStartDiskMock(mk *models.Mock, unusedOnly bool) (claimed, firstUse, refused bool) {
+	if s == nil {
+		return false, false, true
+	}
+	if cl, ok := s.MockMemDb.(integrations.AppStartDiskClaimer); ok {
+		return cl.ClaimAppStartDiskMock(mk, unusedOnly)
+	}
+	return false, false, true
+}
+
 var (
 	_ integrations.RecordedSetKeyRanger = (*MockManager)(nil)
 	_ integrations.RecordedSetKeyRanger = (*heldScope)(nil)
 	_ integrations.RecordedSetKeyRanger = (*roundScope)(nil)
 	_ integrations.RecordedSetKeyRanger = (*scopedMockDb)(nil)
+
+	_ integrations.AppStartDiskClaimer = (*MockManager)(nil)
+	_ integrations.AppStartDiskClaimer = (*heldScope)(nil)
+	_ integrations.AppStartDiskClaimer = (*roundScope)(nil)
+	_ integrations.AppStartDiskClaimer = (*scopedMockDb)(nil)
 )

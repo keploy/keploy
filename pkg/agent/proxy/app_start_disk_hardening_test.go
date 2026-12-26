@@ -1,0 +1,688 @@
+package proxy
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+)
+
+func makeHTTPAppStartMock(name, path, respBody string, ts time.Time, lifetime models.Lifetime, explicitLifetime bool) *models.Mock {
+	md := map[string]string{
+		"type": "mocks",
+	}
+	if explicitLifetime {
+		switch lifetime {
+		case models.LifetimePerTest:
+			md[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		case models.LifetimeSession:
+			md[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		}
+	}
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: md,
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method("GET"),
+				URL:    "http://app.local" + path,
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Body:       respBody,
+			},
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime: lifetime,
+		},
+	}
+}
+
+func httpPathEquals(wantPath string) func(*models.Mock) bool {
+	wantURL := "http://app.local" + wantPath
+	return func(cand *models.Mock) bool {
+		return cand != nil && cand.Spec.HTTPReq != nil && cand.Spec.HTTPReq.URL == wantURL
+	}
+}
+
+// TestFindExactAppStartDiskMock_A1_PerTestNonResidentDoesNotBlockRepeat proves
+// that 4+ non-resident LifetimePerTest recordings matching the same request on
+// disk never exhaust consume retries or hide the last used startup recording
+// (reads and RepeatWriteAtStart writes return r1, r2, r3, r3, r3), and never
+// hide an unused session-tier recording in a second store.
+func TestFindExactAppStartDiskMock_A1_PerTestNonResidentDoesNotBlockRepeat(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name               string
+		isRead             bool
+		repeatWriteAtStart bool
+	}{
+		{name: "read_repeats_r3_past_5_pertest", isRead: true},
+		{name: "write_repeat_at_start_repeats_r3_past_5_pertest", isRead: false, repeatWriteAtStart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetSortByReqTime()
+
+			var startMocks []*models.Mock
+			for i := 1; i <= 3; i++ {
+				m := makeHTTPAppStartMock(
+					fmt.Sprintf("r%d", i),
+					"/config",
+					fmt.Sprintf("cfg-%d", i),
+					t0.Add(time.Duration(i)*time.Millisecond),
+					models.LifetimePerTest,
+					true,
+				)
+				startMocks = append(startMocks, m)
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add(%s): %v", m.Name, err)
+				}
+			}
+			// 5 per-test recordings belonging to tests (NOT resident at start).
+			for i := 1; i <= 5; i++ {
+				m := makeHTTPAppStartMock(
+					fmt.Sprintf("t%d", i),
+					"/config",
+					fmt.Sprintf("test-cfg-%d", i),
+					t0.Add(time.Duration(10+i)*time.Second),
+					models.LifetimePerTest,
+					true,
+				)
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add(%s): %v", m.Name, err)
+				}
+			}
+			disk.Finalize()
+
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetAppStartRecordingSource(disk.RangeKeys)
+			mm.SetMocksWithWindow(nil, startMocks, models.BaseTime, t0.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{"r1", "r2", "r3"})
+
+			keys := models.RequestKeys(startMocks[0])
+			wantOrder := []string{"r1", "r2", "r3", "r3", "r3"}
+			for i, want := range wantOrder {
+				hit, herr := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+					Kind:               models.HTTP,
+					Keys:               keys,
+					RequestKey:         "GET http://app.local/config",
+					IsRead:             tc.isRead,
+					RepeatWriteAtStart: tc.repeatWriteAtStart,
+					Equal:              httpPathEquals("/config"),
+				})
+				if herr != nil {
+					t.Fatalf("call %d err=%v, want %s", i+1, herr, want)
+				}
+				if hit == nil || hit.Name != want {
+					got := "<nil>"
+					if hit != nil {
+						got = hit.Name
+					}
+					t.Fatalf("call %d got %s, want %s", i+1, got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("five_pertest_do_not_hide_session_recording_in_second_store", func(t *testing.T) {
+		perTestDisk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget perTest: %v", err)
+		}
+		t.Cleanup(func() { _ = perTestDisk.Close() })
+		perTestDisk.SetSortByReqTime()
+
+		sessionDisk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget session: %v", err)
+		}
+		t.Cleanup(func() { _ = sessionDisk.Close() })
+		sessionDisk.SetSortByReqTime()
+
+		for i := 1; i <= 5; i++ {
+			m := makeHTTPAppStartMock(
+				fmt.Sprintf("pt-%d", i),
+				"/bootstrap",
+				fmt.Sprintf("pt-%d", i),
+				t0.Add(time.Duration(i)*time.Second),
+				models.LifetimePerTest,
+				true,
+			)
+			if err := perTestDisk.Add(m); err != nil {
+				t.Fatalf("perTestDisk.Add: %v", err)
+			}
+		}
+		perTestDisk.Finalize()
+
+		sess := makeHTTPAppStartMock(
+			"sess-1",
+			"/bootstrap",
+			"sess-ok",
+			t0.Add(20*time.Second),
+			models.LifetimeSession,
+			true,
+		)
+		if err := sessionDisk.Add(sess); err != nil {
+			t.Fatalf("sessionDisk.Add: %v", err)
+		}
+		sessionDisk.Finalize()
+
+		combinedKeys := func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			stopped := false
+			if err := perTestDisk.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+				if !visit(name, load) {
+					stopped = true
+					return false
+				}
+				return true
+			}); err != nil || stopped {
+				return err
+			}
+			return sessionDisk.RangeKeys(kind, keys, visit)
+		}
+		combinedKind := func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			stopped := false
+			if err := perTestDisk.RangeKind(kind, func(name string, load func() (*models.Mock, error)) bool {
+				if !visit(name, load) {
+					stopped = true
+					return false
+				}
+				return true
+			}); err != nil || stopped {
+				return err
+			}
+			return sessionDisk.RangeKind(kind, visit)
+		}
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedStartupCutoff(t0)
+		mm.SetRecordedOfKind(combinedKind)
+		mm.SetAppStartRecordingSource(combinedKeys)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+
+		hit, herr := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+			Kind:       models.HTTP,
+			Keys:       models.RequestKeys(sess),
+			RequestKey: "GET http://app.local/bootstrap",
+			IsRead:     true,
+			Equal:      httpPathEquals("/bootstrap"),
+		})
+		if herr != nil || hit == nil || hit.Name != "sess-1" {
+			t.Fatalf("expected sess-1 past 5 per-test recordings, got (%v, %v)", hit, herr)
+		}
+	})
+}
+
+// TestFindExactAppStartDiskMock_B1_Concurrent50CallsGet50DistinctRecordings
+// proves that 50 goroutines calling FindExactAppStartDiskMock at the same
+// instant for 50 equal recordings receive 50 distinct recordings for both
+// reads and writes, with zero double-claims.
+func TestFindExactAppStartDiskMock_B1_Concurrent50CallsGet50DistinctRecordings(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	for _, isRead := range []bool{true, false} {
+		label := "read"
+		if !isRead {
+			label = "write"
+		}
+		t.Run(label, func(t *testing.T) {
+			const n = 50
+			disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetSortByReqTime()
+
+			var sample *models.Mock
+			for i := 0; i < n; i++ {
+				m := makeHTTPAppStartMock(
+					fmt.Sprintf("conc-%s-%02d", label, i),
+					"/item",
+					fmt.Sprintf("ans-%02d", i),
+					t0.Add(time.Duration(i)*time.Millisecond),
+					models.LifetimeSession,
+					true,
+				)
+				if sample == nil {
+					sample = m
+				}
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add: %v", err)
+				}
+			}
+			disk.Finalize()
+
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			mm.SeedStartupCutoff(t0)
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetAppStartRecordingSource(disk.RangeKeys)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, nil)
+
+			keys := models.RequestKeys(sample)
+			start := make(chan struct{})
+			results := make([]string, n)
+			errs := make([]error, n)
+			var wg sync.WaitGroup
+			wg.Add(n)
+			for i := 0; i < n; i++ {
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					hit, herr := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+						Kind:       models.HTTP,
+						Keys:       keys,
+						RequestKey: "GET http://app.local/item",
+						IsRead:     isRead,
+						Equal:      httpPathEquals("/item"),
+					})
+					errs[idx] = herr
+					if hit != nil {
+						results[idx] = hit.Name
+					}
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+
+			seen := make(map[string]int, n)
+			for i := 0; i < n; i++ {
+				if errs[i] != nil {
+					t.Fatalf("goroutine %d err=%v", i, errs[i])
+				}
+				if results[i] == "" {
+					t.Fatalf("goroutine %d got nil hit", i)
+				}
+				seen[results[i]]++
+			}
+			if len(seen) != n {
+				t.Fatalf("%s: got %d distinct recordings out of %d concurrent calls (want %d): %v", label, len(seen), n, n, seen)
+			}
+
+			// For a write without RepeatWriteAtStart, a 51st call must return nil.
+			if !isRead {
+				extra, err := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+					Kind:       models.HTTP,
+					Keys:       keys,
+					RequestKey: "GET http://app.local/item",
+					IsRead:     false,
+					Equal:      httpPathEquals("/item"),
+				})
+				if err != nil || extra != nil {
+					t.Fatalf("51st write call after all 50 claimed: got (%v, %v), want (nil, nil)", extra, err)
+				}
+			}
+		})
+	}
+}
+
+// TestFindExactAppStartDiskMock_C1_ResetBetweenSetsNeverReadsSetAOrErrorsOnClosedStore
+// proves that between ResetForReplaySession and set B staging, FindExactAppStartDiskMock
+// never falls back to set A's ofKind.staged and never returns a "store closed" error.
+func TestFindExactAppStartDiskMock_C1_ResetBetweenSetsNeverReadsSetAOrErrorsOnClosedStore(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	diskA, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	diskA.SetSortByReqTime()
+	mA := makeHTTPAppStartMock("setA-boot-1", "/poll", "from-A", t0, models.LifetimeSession, true)
+	if err := diskA.Add(mA); err != nil {
+		t.Fatalf("diskA.Add: %v", err)
+	}
+	diskA.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0)
+	mm.SetRecordedOfKind(diskA.RangeKind)
+	mm.SetAppStartRecordingSource(diskA.RangeKeys)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	// Reset for set B (simulating MockOutgoing -> StoreMocks(close set A) -> stage set B).
+	mm.ResetForReplaySession()
+
+	// Before diskA.Close(): must NOT answer from set A via ofKind.staged fallback.
+	if hit, herr := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+		Kind:       models.HTTP,
+		Keys:       models.RequestKeys(mA),
+		RequestKey: "GET http://app.local/poll",
+		IsRead:     true,
+		Equal:      httpPathEquals("/poll"),
+	}); herr != nil || hit != nil {
+		t.Fatalf("between reset and close: got (%v, %v), want (nil, nil)", hit, herr)
+	}
+
+	// After diskA.Close(): must return (nil, nil), NEVER "disk mocks: store closed".
+	_ = diskA.Close()
+	if hit, herr := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+		Kind:       models.HTTP,
+		Keys:       models.RequestKeys(mA),
+		RequestKey: "GET http://app.local/poll",
+		IsRead:     true,
+		Equal:      httpPathEquals("/poll"),
+	}); herr != nil || hit != nil {
+		t.Fatalf("after reset and close: got (%v, %v), want (nil, nil)", hit, herr)
+	}
+
+	// Also verify a closed store during an active set yields (nil, nil), not an error.
+	diskClosed, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget closed: %v", err)
+	}
+	diskClosed.SetSortByReqTime()
+	if err := diskClosed.Add(mA); err != nil {
+		t.Fatalf("diskClosed.Add: %v", err)
+	}
+	diskClosed.Finalize()
+	mm2 := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm2.Close)
+	mm2.ResetForReplaySession()
+	mm2.ArmSetFence()
+	mm2.SeedStartupCutoff(t0)
+	mm2.SetRecordedOfKind(diskClosed.RangeKind)
+	mm2.SetAppStartRecordingSource(diskClosed.RangeKeys)
+	mm2.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+	mm2.ServeExactPool(models.PoolKeyNone, nil)
+	_ = diskClosed.Close()
+
+	if hit, herr := integrations.FindExactAppStartDiskMock(mm2, integrations.AppStartDiskLookup{
+		Kind:       models.HTTP,
+		Keys:       models.RequestKeys(mA),
+		RequestKey: "GET http://app.local/poll",
+		IsRead:     true,
+		Equal:      httpPathEquals("/poll"),
+	}); herr != nil || hit != nil {
+		t.Fatalf("closed backing store: got (%v, %v), want (nil, nil)", hit, herr)
+	}
+}
+
+// TestFindExactAppStartDiskMock_D2_ActiveUnfilteredWindowAdmitsDiskRecording
+// proves that when a bounded UnfilteredWindow is active and a session-tier
+// recording sits off-heap on unfilteredDisk (not resident in memory),
+// FindExactAppStartDiskMock finds, admits, consumes, and repeats it cleanly.
+func TestFindExactAppStartDiskMock_D2_ActiveUnfilteredWindowAdmitsDiskRecording(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+	disk.SetSortByReqTime()
+
+	const total = 200
+	pad := strings.Repeat("x", 2048)
+	var target *models.Mock
+	for i := 0; i < total; i++ {
+		m := makeHTTPAppStartMock(
+			fmt.Sprintf("win-rec-%04d", i),
+			fmt.Sprintf("/resource/%04d", i),
+			fmt.Sprintf("body-%04d-%s", i, pad),
+			t0.Add(time.Duration(i)*time.Millisecond),
+			models.LifetimeSession,
+			false, // old recording without explicit lifetime metadata
+		)
+		if i == total-1 {
+			target = m
+		}
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add(%d): %v", i, err)
+		}
+	}
+	disk.Finalize()
+
+	// Tight 64 KiB budget so only early recordings fit in the active window;
+	// target (#199) is strictly off-heap on disk.
+	win, err := NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+
+	core, logs := observer.New(zap.WarnLevel)
+	logger := zap.New(core)
+	mm := NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SetUnfilteredWindow(win)
+	mm.SeedStartupCutoff(t0)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetAppStartRecordingSource(disk.RangeKeys)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	if mm.activeUnfilteredWindow() == nil {
+		t.Fatal("expected active UnfilteredWindow on MockManager")
+	}
+	// Confirm target is not already resident in memory.
+	pool, _, ok := integrations.OutsideTestPool(mm, models.HTTP)
+	if !ok {
+		t.Fatal("OutsideTestPool returned ok=false")
+	}
+	for _, m := range pool {
+		if m != nil && m.Name == target.Name {
+			t.Fatalf("test setup invalid: %s should be off-heap outside the 64 KiB window", target.Name)
+		}
+	}
+
+	wantPath := fmt.Sprintf("/resource/%04d", total-1)
+	hit1, err1 := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+		Kind:       models.HTTP,
+		Keys:       models.RequestKeys(target),
+		RequestKey: "GET http://app.local" + wantPath,
+		IsRead:     true,
+		Equal:      httpPathEquals(wantPath),
+		Logger:     logger,
+	})
+	if err1 != nil || hit1 == nil || hit1.Name != target.Name {
+		t.Fatalf("active window disk lookup call 1: got (%v, %v), want %s", hit1, err1, target.Name)
+	}
+	// Second read repeats the admitted hit cleanly.
+	hit2, err2 := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+		Kind:       models.HTTP,
+		Keys:       models.RequestKeys(target),
+		RequestKey: "GET http://app.local" + wantPath,
+		IsRead:     true,
+		Equal:      httpPathEquals(wantPath),
+		Logger:     logger,
+	})
+	if err2 != nil || hit2 == nil || hit2.Name != target.Name {
+		t.Fatalf("active window disk lookup call 2: got (%v, %v), want %s", hit2, err2, target.Name)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("active window lookup emitted %d warnings, want 0: %v", logs.Len(), logs.All())
+	}
+}
+
+// TestFindExactAppStartDiskMock_E1_TwoLoginsSameQueryIsolated proves caller
+// isolation when two logins/databases ask the same endpoint at app start and
+// share coarse index keys: Equal and RequestKey keep answers and misses scoped
+// per login/database.
+func TestFindExactAppStartDiskMock_E1_TwoLoginsSameQueryIsolated(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+	disk.SetSortByReqTime()
+
+	mkTenantRec := func(name, user, db, body string, at time.Time) *models.Mock {
+		m := makeHTTPAppStartMock(name, "/whoami", body, at, models.LifetimeSession, true)
+		m.Spec.Metadata["user"] = user
+		m.Spec.Metadata["database"] = db
+		return m
+	}
+	aliceRec := mkTenantRec("rec-alice", "alice", "db_a", "alice-row", t0)
+	bobRec := mkTenantRec("rec-bob", "bob", "db_b", "bob-row", t0.Add(time.Millisecond))
+	for _, m := range []*models.Mock{aliceRec, bobRec} {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add(%s): %v", m.Name, err)
+		}
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetAppStartRecordingSource(disk.RangeKeys)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	keys := models.RequestKeys(aliceRec)
+	equalFor := func(user, db string) func(*models.Mock) bool {
+		return func(cand *models.Mock) bool {
+			return httpPathEquals("/whoami")(cand) &&
+				cand.Spec.Metadata["user"] == user &&
+				cand.Spec.Metadata["database"] == db
+		}
+	}
+
+	// Unrecorded tenant misses and memoizes ONLY for carol|db_c.
+	if hit, err := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+		Kind:       models.HTTP,
+		Keys:       keys,
+		RequestKey: "carol|db_c|GET http://app.local/whoami",
+		IsRead:     true,
+		Equal:      equalFor("carol", "db_c"),
+	}); err != nil || hit != nil {
+		t.Fatalf("unrecorded login carol: got (%v, %v), want (nil, nil)", hit, err)
+	}
+
+	// Alice and Bob each receive strictly their own recording.
+	hitAlice, errA := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+		Kind:       models.HTTP,
+		Keys:       keys,
+		RequestKey: "alice|db_a|GET http://app.local/whoami",
+		IsRead:     true,
+		Equal:      equalFor("alice", "db_a"),
+	})
+	if errA != nil || hitAlice == nil || hitAlice.Name != "rec-alice" {
+		t.Fatalf("alice lookup: got (%v, %v), want rec-alice", hitAlice, errA)
+	}
+	hitBob, errB := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+		Kind:       models.HTTP,
+		Keys:       keys,
+		RequestKey: "bob|db_b|GET http://app.local/whoami",
+		IsRead:     true,
+		Equal:      equalFor("bob", "db_b"),
+	})
+	if errB != nil || hitBob == nil || hitBob.Name != "rec-bob" {
+		t.Fatalf("bob lookup: got (%v, %v), want rec-bob", hitBob, errB)
+	}
+}
+
+// TestFindExactAppStartDiskMock_D1_SingleDecodeOnFirstDiskHit proves that
+// admitting a first-time disk-only hit decodes the recording exactly ONCE
+// (never re-walking SetRecordedOfKind or re-decoding under the round lock).
+func TestFindExactAppStartDiskMock_D1_SingleDecodeOnFirstDiskHit(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+	disk.SetSortByReqTime()
+
+	var target *models.Mock
+	for i := 0; i < 64; i++ {
+		m := makeDiskGenericMock(
+			fmt.Sprintf("d1-rec-%03d", i),
+			fmt.Sprintf("GET d1-key-%03d", i),
+			fmt.Sprintf("val-%03d", i),
+			t0.Add(time.Duration(i)*time.Millisecond),
+		)
+		if i == 63 {
+			target = m
+		}
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+	}
+	disk.Finalize()
+
+	var keyDecodes int
+	countingKeys := func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return disk.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+			return visit(name, func() (*models.Mock, error) {
+				keyDecodes++
+				return load()
+			})
+		})
+	}
+	var ofKindWalks int
+	countingKind := func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		ofKindWalks++
+		return disk.RangeKind(kind, visit)
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0)
+	mm.SetRecordedOfKind(countingKind)
+	mm.SetAppStartRecordingSource(countingKeys)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	wantReq := "GET d1-key-063"
+	hit, herr := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+		Kind:       models.GENERIC,
+		Keys:       models.RequestKeys(target),
+		RequestKey: wantReq,
+		IsRead:     true,
+		Equal:      genericReqEquals(wantReq),
+	})
+	if herr != nil || hit == nil || hit.Name != target.Name {
+		t.Fatalf("first disk hit: got (%v, %v), want %s", hit, herr, target.Name)
+	}
+	if keyDecodes != 1 {
+		t.Fatalf("expected exactly 1 disk decode for first hit, got %d", keyDecodes)
+	}
+	if ofKindWalks != 0 {
+		t.Fatalf("expected 0 unkeyed SetRecordedOfKind walks during admission, got %d", ofKindWalks)
+	}
+}
