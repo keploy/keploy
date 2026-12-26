@@ -204,7 +204,106 @@ func genericColdCacheKeysFromRaw(raw []byte) []string {
 			keys = append(keys, sha256HexKey("g:ldap:", norm))
 		}
 	}
+	// ClickHouse Native read Query / Hello / Ping with per-run client metadata
+	// (query_id, addr:port, OS user, hostname) stripped.
+	if norm, ok := normalizeClickHouseQueryForColdCache(raw); ok {
+		keys = append(keys, sha256HexKey("g:ch:", norm))
+	}
+	// Neo4j Bolt PackStream RUN/BEGIN with driver bookmarks stripped.
+	if norm, ok := normalizeBoltBookmarksForColdCache(raw); ok {
+		keys = append(keys, sha256HexKey("g:bolt:", norm))
+	}
+	// SQL Server MS-TDS Login7 (0x10) with ClientPID, ClientID (MAC), and
+	// HostName blanked while keeping UserName, Password, ServerName, Database
+	// byte-exact.
+	if norm, ok := normalizeTDSLogin7ForColdCache(raw); ok {
+		keys = append(keys, sha256HexKey("g:tds:", norm))
+	}
 	return keys
+}
+
+// normalizeTDSLogin7ForColdCache produces a canonical byte representation of
+// an MS-TDS Login7 (0x10) packet with per-run ClientPID, ClientID (MAC), and
+// HostName blanked while preserving UserName, Password, AppName, ServerName,
+// CltIntName, Language, Database, SSPI, AtchDBFile, and ChangePassword
+// byte-for-byte.
+func normalizeTDSLogin7ForColdCache(raw []byte) ([]byte, bool) {
+	if len(raw) < 8+86 || raw[0] != 0x10 || raw[4] != 0x00 || raw[5] != 0x00 || raw[7] != 0x00 || (raw[1]&^0x1b) != 0 {
+		return nil, false
+	}
+	pktLen := int(binary.BigEndian.Uint16(raw[2:4]))
+	if pktLen < 8+86 || pktLen > len(raw) || (raw[1]&0x01 != 0 && pktLen != len(raw)) {
+		return nil, false
+	}
+	body := raw[8:pktLen]
+	loginLen := int(binary.LittleEndian.Uint32(body[0:4]))
+	if loginLen < 86 || loginLen > len(body) {
+		return nil, false
+	}
+	var buf bytes.Buffer
+	buf.Grow(loginLen + 32)
+	buf.WriteString("TDS7\x00")
+	// Fixed header fields except Length (0..4), ClientPID (16..20), ClientID MAC (72..78).
+	buf.Write(body[4:16])  // TDSVersion, PacketSize, ClientProgVer
+	buf.Write(body[20:36]) // ConnectionID, OptionFlags1..3, ClientTimeZone, ClientLCID
+
+	var tmp [binary.MaxVarintLen64]byte
+	minNonZeroOff := loginLen
+	appendSlot := func(tag byte, offPos int, byteUnits bool) bool {
+		off := int(binary.LittleEndian.Uint16(body[offPos : offPos+2]))
+		cnt := int(binary.LittleEndian.Uint16(body[offPos+2 : offPos+4]))
+		nBytes := cnt
+		if !byteUnits {
+			nBytes = cnt * 2
+		}
+		if nBytes == 0 {
+			buf.WriteByte(tag)
+			buf.WriteByte(0)
+			return true
+		}
+		if off < 86 || off+nBytes > loginLen {
+			return false
+		}
+		if off < minNonZeroOff {
+			minNonZeroOff = off
+		}
+		buf.WriteByte(tag)
+		n := binary.PutUvarint(tmp[:], uint64(nBytes))
+		buf.Write(tmp[:n])
+		buf.Write(body[off : off+nBytes])
+		return true
+	}
+	// Validate HostName offset/length (slot 36) without writing its contents.
+	{
+		hOff := int(binary.LittleEndian.Uint16(body[36:38]))
+		hCnt := int(binary.LittleEndian.Uint16(body[38:40])) * 2
+		if hCnt > 0 {
+			if hOff < 86 || hOff+hCnt > loginLen {
+				return nil, false
+			}
+			if hOff < minNonZeroOff {
+				minNonZeroOff = hOff
+			}
+		}
+	}
+	if !appendSlot('U', 40, false) || // UserName
+		!appendSlot('P', 44, false) || // Password
+		!appendSlot('A', 48, false) || // AppName
+		!appendSlot('S', 52, false) || // ServerName
+		!appendSlot('E', 56, true) || // Extension/Unused
+		!appendSlot('C', 60, false) || // CltIntName
+		!appendSlot('L', 64, false) || // Language
+		!appendSlot('D', 68, false) || // Database
+		!appendSlot('I', 78, true) || // SSPI
+		!appendSlot('F', 82, false) { // AtchDBFile
+		return nil, false
+	}
+	if loginLen >= 94 && minNonZeroOff >= 94 {
+		if !appendSlot('X', 86, false) { // ChangePassword
+			return nil, false
+		}
+	}
+	return buf.Bytes(), true
 }
 
 func normalizeLDAPMessageID(raw []byte) ([]byte, bool) {
@@ -308,6 +407,9 @@ func tryMatchColdCacheRead(
 	if op, okOp := parseLDAPBERRequestOp(liveRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
 		liveLDAPNorm, hasLiveLDAPNorm = normalizeLDAPMessageID(liveRaw)
 	}
+	liveCHNorm, hasLiveCHNorm := normalizeClickHouseQueryForColdCache(liveRaw)
+	liveBoltNorm, hasLiveBoltNorm := normalizeBoltBookmarksForColdCache(liveRaw)
+	liveTDSNorm, hasLiveTDSNorm := normalizeTDSLogin7ForColdCache(liveRaw)
 
 	var matchedResp []models.Payload
 	var matchedName, matchedOwner string
@@ -360,6 +462,21 @@ func tryMatchColdCacheRead(
 		if !matched && hasLiveLDAPNorm {
 			if recLDAPNorm, okL := normalizeLDAPMessageID(recRaw); okL {
 				matched = bytes.Equal(recLDAPNorm, liveLDAPNorm)
+			}
+		}
+		if !matched && hasLiveCHNorm && !baseOpts.MockReplay {
+			if recCHNorm, okCH := normalizeClickHouseQueryForColdCache(recRaw); okCH {
+				matched = bytes.Equal(recCHNorm, liveCHNorm)
+			}
+		}
+		if !matched && hasLiveBoltNorm {
+			if recBoltNorm, okB := normalizeBoltBookmarksForColdCache(recRaw); okB {
+				matched = bytes.Equal(recBoltNorm, liveBoltNorm)
+			}
+		}
+		if !matched && hasLiveTDSNorm {
+			if recTDSNorm, okT := normalizeTDSLogin7ForColdCache(recRaw); okT {
+				matched = bytes.Equal(recTDSNorm, liveTDSNorm)
 			}
 		}
 		if !matched {
@@ -1528,28 +1645,13 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 	}
 	if allLiveNoReply && mockDb != nil && !hasUnusedOwnPublish("") {
 		root := unwrapGenericRootDB(mockDb)
-		usedWhole := false
-		if whole, err := integrations.RangeAllRecordedSet(root, func(_ string, load func() (*models.Mock, error)) bool {
-			m, lerr := load()
-			if lerr != nil || m == nil || m.Kind != models.GENERIC {
-				return true
-			}
-			if m.Name != "" && echo.isWholeOwnConsumed(echoEpoch, m.Name) {
-				return true
+		for _, m := range echo.getCrossTestNoReplyPublishes(echoEpoch, root) {
+			if m == nil || (m.Name != "" && echo.isWholeOwnConsumed(echoEpoch, m.Name)) {
+				continue
 			}
 			addCand(m, false, true)
-			return len(cands) < 128
-		}); err == nil && whole {
-			usedWhole = true
-		}
-		if !usedWhole {
-			if rbr, okRBR := root.(integrations.RecordedBeforeReader); okRBR {
-				_ = rbr.RangeRecordedBefore(time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), func(m *models.Mock) bool {
-					if m != nil && m.Kind == models.GENERIC && (m.Name == "" || !echo.isWholeOwnConsumed(echoEpoch, m.Name)) {
-						addCand(m, false, true)
-					}
-					return len(cands) < 128
-				})
+			if len(cands) >= 128 {
+				break
 			}
 		}
 	}
@@ -2846,6 +2948,8 @@ type normalizedLiveReadProbe struct {
 	hasBoltNorm bool
 	chNorm      []byte
 	hasCHNorm   bool
+	tdsNorm     []byte
+	hasTDSNorm  bool
 }
 
 func prepareNormalizedLiveReadProbe(reqBuff [][]byte) (normalizedLiveReadProbe, bool) {
@@ -2862,6 +2966,7 @@ func prepareNormalizedLiveReadProbe(reqBuff [][]byte) (normalizedLiveReadProbe, 
 	}
 	p.boltNorm, p.hasBoltNorm = normalizeBoltBookmarksForColdCache(liveRaw)
 	p.chNorm, p.hasCHNorm = normalizeClickHouseQueryForColdCache(liveRaw)
+	p.tdsNorm, p.hasTDSNorm = normalizeTDSLogin7ForColdCache(liveRaw)
 	return p, true
 }
 
@@ -2904,6 +3009,11 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 			return true
 		}
 	}
+	if p.hasTDSNorm {
+		if recTDSNorm, okT := normalizeTDSLogin7ForColdCache(recRaw); okT && bytes.Equal(recTDSNorm, p.tdsNorm) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -2925,7 +3035,7 @@ func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dy
 	}
 	// Only needed when protocol framing normalization applies (exact byte
 	// equality was already checked in Pass 1).
-	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm {
+	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm && !probe.hasTDSNorm {
 		return nil, false
 	}
 	var firstMatch *models.Mock
@@ -2978,9 +3088,6 @@ func findExactSpentBackgroundRead(mockDb integrations.MockMemDb, reqBuff [][]byt
 			continue
 		}
 		if models.IsMessageDelivery(m) || hasGenericMorePagesMark(m.Spec.GenericResponses) {
-			continue
-		}
-		if m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest {
 			continue
 		}
 		if isRefusedMock(refused, m) || len(m.Noise) > 0 {

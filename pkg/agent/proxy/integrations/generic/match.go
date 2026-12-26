@@ -264,6 +264,21 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						return true, responseMock, nil
 					}
+					if !mockReplay {
+						if !dynBaseOptsReady {
+							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+						}
+						ruleAFilt := orderOutsideGenericCandidates(snap.filtered, nil, cache, 1)
+						ruleAUnf := orderOutsideGenericCandidates(snap.unfiltered, nil, cache, 0)
+						if len(snap.filtered) > 0 {
+							if promoted := orderOutsideGenericCandidates(snap.filtered, nil, cache, 2); len(promoted) > 0 {
+								ruleAUnf = append(ruleAUnf, promoted...)
+							}
+						}
+						if respA, okA := outsideRuleASecondLook(ctx, logger, mockDb, reqBuff, ruleAFilt, ruleAUnf, dynBaseOpts, false); okA {
+							return true, respA, nil
+						}
+					}
 					return false, nil, nil
 				}
 				if outsideClockDate && len(snap.filtered) > 0 {
@@ -286,7 +301,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
 						matched = pickOutsideGenericExact(snap.unkeyedFiltered, sentReq, refused, cache, 1)
 					}
-					if matched == nil && len(snap.filtered) > 0 {
+					if matched == nil && len(snap.filtered) > 0 && !genericExactMatching(mockDb) {
 						ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1)
 						if idx := findBinaryMatch(ordered, reqBuff, 0.9); idx != -1 {
 							matched = ordered[idx]
@@ -352,7 +367,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
 						matched = pickOutsideGenericExact(snap.unkeyedFiltered, sentReq, refused, cache, 2)
 					}
-					if matched == nil && (len(snap.unfiltered) > 0 || len(snap.filtered) > 0) {
+					if matched == nil && (len(snap.unfiltered) > 0 || len(snap.filtered) > 0) && !genericExactMatching(mockDb) {
 						ordered := orderOutsideGenericCandidates(snap.unfiltered, refused, cache, 0)
 						if len(snap.filtered) > 0 {
 							promoted := orderOutsideGenericCandidates(snap.filtered, refused, cache, 2)
@@ -388,6 +403,21 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 					logger.Debug("Unfiltered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 					return true, responseMock, nil
+				}
+				if genericExactMatching(mockDb) && !mockReplay {
+					if !dynBaseOptsReady {
+						dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+					}
+					ruleAFilt := orderOutsideGenericCandidates(snap.filtered, nil, cache, 1)
+					ruleAUnf := orderOutsideGenericCandidates(snap.unfiltered, nil, cache, 0)
+					if len(snap.filtered) > 0 {
+						if promoted := orderOutsideGenericCandidates(snap.filtered, nil, cache, 2); len(promoted) > 0 {
+							ruleAUnf = append(ruleAUnf, promoted...)
+						}
+					}
+					if respA, okA := outsideRuleASecondLook(ctx, logger, mockDb, reqBuff, ruleAFilt, ruleAUnf, dynBaseOpts, isReadReq()); okA {
+						return true, respA, nil
+					}
 				}
 				return false, nil, nil
 			}
@@ -1393,6 +1423,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								return true, responseMock, nil
 							}
 						}
+						if outside && !mockReplay {
+							if !dynBaseOptsReady {
+								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+							}
+							if respA, okA := outsideRuleASecondLook(ctx, logger, mockDb, reqBuff, filteredMocks, unfilteredMocks, dynBaseOpts, false); okA {
+								return true, respA, nil
+							}
+						}
 						return false, nil, nil
 					}
 					if len(bgUnfiltered) > 0 && poolHasClockShiftedDate(bgUnfiltered, reqBuff, nowClock) {
@@ -1421,6 +1459,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							stateServed(ctx, matched, reqBuff)
 							noteGenericBgServed(logger, mockDb, matched)
 							return true, responseMock, nil
+						}
+					}
+					if outside && !mockReplay {
+						if !dynBaseOptsReady {
+							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+						}
+						if respA, okA := outsideRuleASecondLook(ctx, logger, mockDb, reqBuff, filteredMocks, unfilteredMocks, dynBaseOpts, isReadReq()); okA {
+							return true, respA, nil
 						}
 					}
 					return false, nil, nil
@@ -1698,7 +1744,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						if m == nil || models.IsMessageDelivery(m) || hasGenericMorePagesMark(m.Spec.GenericResponses) {
 							continue
 						}
-						if m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest {
+						if m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest && !isReadReq() {
 							continue
 						}
 						if isRefusedMock(refused, m) {
@@ -1899,6 +1945,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), updatedMock.Name)
 					}
 					return true, responseMock, nil
+				}
+				if outside && !mockReplay {
+					if !dynBaseOptsReady {
+						dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+					}
+					if respA, okA := outsideRuleASecondLook(ctx, logger, mockDb, reqBuff, filteredMocks, unfilteredMocks, dynBaseOpts, false); okA {
+						return true, respA, nil
+					}
 				}
 				return false, nil, nil
 			}
@@ -2668,6 +2722,10 @@ func isGenericReadRequest(reqBuff [][]byte) bool {
 	trimmed := bytes.TrimSpace(trimIncompleteUTF8Tail(buf, total))
 	if len(trimmed) == 0 || !utf8.Valid(trimmed) {
 		return false
+	}
+	// Bare text PING keep-alive (e.g. NATS "PING\r\n") with no arguments.
+	if bytes.EqualFold(trimmed, []byte("PING")) {
+		return true
 	}
 	isReadVerb := func(v string, allowTextAuth bool) bool {
 		switch strings.ToLower(strings.TrimSpace(v)) {

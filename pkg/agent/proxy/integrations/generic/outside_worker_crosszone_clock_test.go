@@ -222,17 +222,27 @@ func TestGeneric_OutsideWorkerStartupAndCrossZoneClock(t *testing.T) {
 				mm.ServeExactWorkerSkipped(workerWithSkipped, []string{skippedMock.Name})
 				mm.ServeExactPool(models.PoolKeyNone, poolNames)
 
-				// 1. Business change (PAID -> REFUNDED) MUST refuse 0/10 without
-				// consuming any startup worker mock.
+				// 1. Business change (PAID -> REFUNDED) outside a test:
+				//    - stomp_send (longer header, v3.13.23 Jaccard > 0.4): Rule A
+				//      answers non-consumingly WITHOUT consuming startup mocks.
+				//    - mqtt_qos1 (compact frame, v3.13.23 Jaccard < 0.4): Guard (0)
+				//      refuses without consuming startup mocks.
+				wantRuleAServe := proto == "stomp_send"
 				for i := 0; i < 10; i++ {
 					bizID := fmt.Sprintf("aaaaaaaa-2222-4222-8222-2222222222%02d", i+1)
 					live := mkWrite(bizID, liveNow.Add(time.Duration(i)*time.Second).Format(time.RFC3339), "REFUNDED")
-					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err == nil && ok {
-						t.Fatalf("%s biz_chg call %d/10 MUST refuse, got resp=%v", proto, i+1, resp)
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm)
+					if wantRuleAServe {
+						if err != nil || !ok {
+							t.Fatalf("%s biz_chg call %d/10 outside test MUST serve via Rule A non-consumingly: ok=%v err=%v", proto, i+1, ok, err)
+						}
+					} else if err == nil && ok {
+						t.Fatalf("%s biz_chg call %d/10 below 0.4 bar MUST refuse (Guard 0), got resp=%v", proto, i+1, resp)
 					}
 				}
 
-				// 2. Dynamic-only startup writes 1..10 MUST serve 10/10.
+				// 2. Dynamic-only startup writes 1..10 MUST still serve 10/10 unused
+				// startup worker mocks (proving step 1 consumed zero mocks).
 				for i := 0; i < 10; i++ {
 					liveID := fmt.Sprintf("bbbbbbbb-2222-4222-8222-2222222222%02d", i+1)
 					live := mkWrite(liveID, liveNow.Add(time.Duration(i)*time.Second).Format(time.RFC3339), "PAID")
@@ -241,13 +251,19 @@ func TestGeneric_OutsideWorkerStartupAndCrossZoneClock(t *testing.T) {
 					}
 				}
 
-				// 3. Calls 11..25 MUST refuse 0/15 (all 10 startup mocks spent;
-				// neither test-1's mocks nor skipped-in-window may be stolen).
+				// 3. Calls 11..25 (extra repeat writes outside a test): stomp_send
+				// serves via Rule A non-consumingly; mqtt_qos1 refuses under Guard 0;
+				// neither steals test-1's mocks or skipped-in-window.
 				for i := 10; i < 25; i++ {
 					liveID := fmt.Sprintf("cccccccc-2222-4222-8222-2222222222%02d", i+1)
 					live := mkWrite(liveID, liveNow.Add(time.Duration(i)*time.Second).Format(time.RFC3339), "PAID")
-					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err == nil && ok {
-						t.Fatalf("%s outside_11_25 call %d/25 MUST refuse, got resp=%v", proto, i+1, resp)
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm)
+					if wantRuleAServe {
+						if err != nil || !ok {
+							t.Fatalf("%s outside_11_25 call %d/25 MUST serve via Rule A non-consumingly: ok=%v err=%v", proto, i+1, ok, err)
+						}
+					} else if err == nil && ok {
+						t.Fatalf("%s outside_11_25 call %d/25 below 0.4 bar MUST refuse (Guard 0), got resp=%v", proto, i+1, resp)
 					}
 				}
 
@@ -1724,34 +1740,127 @@ func TestGeneric_ClickHouseNativeReadsAndClientMetadata(t *testing.T) {
 			t.Fatalf("LDAP bind with wrong password from open test inbound request MUST refuse")
 		}
 
-		// (c) Same inbound-request password refusal applies uniformly to Bolt LOGON, STOMP CONNECT,
-		//     MQTT CONNECT, AMQP start-ok, and ClickHouse Hello.
-		for _, tc := range []struct {
-			name string
-			rec  []byte
-			live []byte
-			pass string
+		// (c) Real inbound request builder path across ALL 6 logins (ClickHouse, Neo4j,
+		//     RabbitMQ, STOMP, MQTT, LDAP):
+		//     1. 40 KB request body + changed CI password -> SERVED with notice.
+		//     2. JSON body with key "password" + live CI password literally "password" -> SERVED with notice.
+		//     3. Real sign-in JSON {"password":"<live>"} -> REFUSED.
+		buildRealInbound := func(body string) *dynamicval.KnownSet {
+			ks := dynamicval.NewKnownSet()
+			ks.AddInbound(body)
+			ks.AddInboundTokensFromText(body)
+			ks.Freeze()
+			return ks
+		}
+		bigBody40KB := fmt.Sprintf(`{"action":"bulk_import","blob":"%s"}`, strings.Repeat("a", 40960))
+		keyNamedPasswordBody := `{"email":"a@b.com","password":"unrelated_user_pass"}`
+
+		allSixLogins := []struct {
+			name     string
+			rec      []byte
+			liveCI   []byte
+			liveWord []byte
+			liveSign []byte
+			signPass string
 		}{
-			{"bolt_logon", boltLogonRec, mkBoltAuth(0x6a, [][2]string{{"scheme", "basic"}, {"principal", "neo4j"}, {"credentials", "userpass1"}}), "userpass1"},
-			{"stomp_connect", stompRec, mkSTOMPConnect("localhost", "admin", "userpass2"), "userpass2"},
-			{"mqtt_connect", mqttRec, mkMQTTConnect("paho-local-01", "admin", "userpass3"), "userpass3"},
-			{"amqp_start_ok", amqpRec, mkAMQPStartOK("PLAIN", "\x00guest\x00userpass4"), "userpass4"},
-			{"clickhouse_hello", helloRecAnalytics, mkClickHouseHello("clickhouse-go-linux", "analytics", "default", "userpass5"), "userpass5"},
-		} {
-			mInb := mkBin("inb-pw-"+tc.name, tc.rec, "LOGIN_OK", recAt)
-			mmInb := proxy.NewMockManager(nil, nil, zap.NewNop())
-			installRecordedAll(mmInb, []*models.Mock{mInb})
-			mmInb.SetMocksWithWindow([]*models.Mock{mInb}, nil, recAt.Add(-time.Minute), recAt.Add(time.Minute))
-			mmInb.SetExactMatching(true)
-			mmInb.ServeExactTest("T-inb-pw-"+tc.name, []*models.Mock{mInb})
-			ksInb := dynamicval.NewKnownSet()
-			ksInb.AddInboundFieldValue("password", tc.pass)
-			ksInb.Freeze()
-			mmInb.SetInboundOrigin(ksInb, false)
-			ok, _, _ := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{tc.live}, mmInb)
-			mmInb.Close()
-			if ok {
-				t.Fatalf("%s login with changed password standing in open test inbound request MUST refuse", tc.name)
+			{
+				name:     "clickhouse_hello",
+				rec:      helloRecAnalytics,
+				liveCI:   mkClickHouseHello("clickhouse-go-linux", "analytics", "default", "cienvpass1"),
+				liveWord: mkClickHouseHello("clickhouse-go-linux", "analytics", "default", "password"),
+				liveSign: mkClickHouseHello("clickhouse-go-linux", "analytics", "default", "userpass5"),
+				signPass: "userpass5",
+			},
+			{
+				name:     "bolt_logon",
+				rec:      mkBoltAuth(0x6a, [][2]string{{"scheme", "basic"}, {"principal", "neo4j"}, {"credentials", "recsecret"}}),
+				liveCI:   mkBoltAuth(0x6a, [][2]string{{"scheme", "basic"}, {"principal", "neo4j"}, {"credentials", "cienvpass2"}}),
+				liveWord: mkBoltAuth(0x6a, [][2]string{{"scheme", "basic"}, {"principal", "neo4j"}, {"credentials", "password"}}),
+				liveSign: mkBoltAuth(0x6a, [][2]string{{"scheme", "basic"}, {"principal", "neo4j"}, {"credentials", "userpass1"}}),
+				signPass: "userpass1",
+			},
+			{
+				name:     "amqp_start_ok",
+				rec:      amqpRec,
+				liveCI:   mkAMQPStartOK("PLAIN", "\x00guest\x00cienvpass3"),
+				liveWord: mkAMQPStartOK("PLAIN", "\x00guest\x00password"),
+				liveSign: mkAMQPStartOK("PLAIN", "\x00guest\x00userpass4"),
+				signPass: "userpass4",
+			},
+			{
+				name:     "stomp_connect",
+				rec:      stompRec,
+				liveCI:   mkSTOMPConnect("localhost", "admin", "cienvpass4"),
+				liveWord: mkSTOMPConnect("localhost", "admin", "password"),
+				liveSign: mkSTOMPConnect("localhost", "admin", "userpass2"),
+				signPass: "userpass2",
+			},
+			{
+				name:     "mqtt_connect",
+				rec:      mkMQTTConnect("paho-local-01", "admin", "recsecret"),
+				liveCI:   mkMQTTConnect("paho-local-01", "admin", "cienvpass5"),
+				liveWord: mkMQTTConnect("paho-local-01", "admin", "password"),
+				liveSign: mkMQTTConnect("paho-local-01", "admin", "userpass3"),
+				signPass: "userpass3",
+			},
+			{
+				name:     "ldap_bind",
+				rec:      ldapRec,
+				liveCI:   mkLDAPSimpleBind(2, "cn=admin,dc=example,dc=com", "cienvpass6"),
+				liveWord: mkLDAPSimpleBind(2, "cn=admin,dc=example,dc=com", "password"),
+				liveSign: mkLDAPSimpleBind(2, "cn=admin,dc=example,dc=com", "userpass6"),
+				signPass: "userpass6",
+			},
+		}
+		for _, tc := range allSixLogins {
+			// Row 1: 40 KB request body + changed CI password -> SERVED with notice.
+			m40 := mkBin("inb40-"+tc.name, tc.rec, "LOGIN_OK", recAt)
+			mm40 := proxy.NewMockManager(nil, nil, zap.NewNop())
+			installRecordedAll(mm40, []*models.Mock{m40})
+			mm40.SetMocksWithWindow([]*models.Mock{m40}, nil, recAt.Add(-time.Minute), recAt.Add(time.Minute))
+			mm40.SetExactMatching(true)
+			mm40.ServeExactTest("T-inb40-"+tc.name, []*models.Mock{m40})
+			mm40.SetInboundOrigin(buildRealInbound(bigBody40KB), false)
+			core40, logs40 := observer.New(zapcore.InfoLevel)
+			ok40, resp40, err40 := generic.FuzzyMatchForTest(ctx, zap.New(core40), [][]byte{tc.liveCI}, mm40)
+			mm40.Close()
+			if err40 != nil || !ok40 || len(resp40) == 0 || resp40[0].Message[0].Data != "LOGIN_OK" {
+				t.Fatalf("%s with 40 KB inbound body must serve CI password: ok=%v resp=%+v err=%v", tc.name, ok40, resp40, err40)
+			}
+			if logs40.Len() == 0 {
+				t.Fatalf("%s with 40 KB inbound body expected Info notice", tc.name)
+			}
+
+			// Row 2: JSON body with key "password" + live CI password literally "password" -> SERVED with notice.
+			mKey := mkBin("inbkey-"+tc.name, tc.rec, "LOGIN_OK", recAt)
+			mmKey := proxy.NewMockManager(nil, nil, zap.NewNop())
+			installRecordedAll(mmKey, []*models.Mock{mKey})
+			mmKey.SetMocksWithWindow([]*models.Mock{mKey}, nil, recAt.Add(-time.Minute), recAt.Add(time.Minute))
+			mmKey.SetExactMatching(true)
+			mmKey.ServeExactTest("T-inbkey-"+tc.name, []*models.Mock{mKey})
+			mmKey.SetInboundOrigin(buildRealInbound(keyNamedPasswordBody), false)
+			coreKey, logsKey := observer.New(zapcore.InfoLevel)
+			okKey, respKey, errKey := generic.FuzzyMatchForTest(ctx, zap.New(coreKey), [][]byte{tc.liveWord}, mmKey)
+			mmKey.Close()
+			if errKey != nil || !okKey || len(respKey) == 0 || respKey[0].Message[0].Data != "LOGIN_OK" {
+				t.Fatalf("%s with JSON key 'password' must serve CI password 'password': ok=%v resp=%+v err=%v", tc.name, okKey, respKey, errKey)
+			}
+			if logsKey.Len() == 0 {
+				t.Fatalf("%s with JSON key 'password' expected Info notice", tc.name)
+			}
+
+			// Row 3: Real sign-in JSON {"password":"<live>"} -> REFUSED.
+			mSign := mkBin("inbsign-"+tc.name, tc.rec, "LOGIN_OK", recAt)
+			mmSign := proxy.NewMockManager(nil, nil, zap.NewNop())
+			installRecordedAll(mmSign, []*models.Mock{mSign})
+			mmSign.SetMocksWithWindow([]*models.Mock{mSign}, nil, recAt.Add(-time.Minute), recAt.Add(time.Minute))
+			mmSign.SetExactMatching(true)
+			mmSign.ServeExactTest("T-inbsign-"+tc.name, []*models.Mock{mSign})
+			mmSign.SetInboundOrigin(buildRealInbound(fmt.Sprintf(`{"email":"alice@example.com","password":"%s"}`, tc.signPass)), false)
+			okSign, _, _ := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{tc.liveSign}, mmSign)
+			mmSign.Close()
+			if okSign {
+				t.Fatalf("%s login with changed password standing in sign-in JSON MUST refuse", tc.name)
 			}
 		}
 	})

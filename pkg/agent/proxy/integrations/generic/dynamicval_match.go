@@ -493,6 +493,9 @@ type genericAnsweredOwnEntry struct {
 	chNormDigest   [32]byte
 	chNormLen      int
 	hasCHNorm      bool
+	tdsNormDigest  [32]byte
+	tdsNormLen     int
+	hasTDSNorm     bool
 }
 
 type genericDynamicScopeBindings struct {
@@ -983,10 +986,17 @@ type genericDynamicEchoState struct {
 	wholeConsumedOwn      map[string]struct{}
 	claimedOutsideWrites  map[any]struct{}
 	outsideWriteNoticed   map[string]struct{}
+	secondLookSeq         uint64
+	secondLookAnswered    map[any]uint64
 
-	bgLeafMu       sync.Mutex
-	writeCodeMu    sync.Mutex
-	writeCodeCache map[string][]string
+	bgLeafMu            sync.Mutex
+	writeCodeMu         sync.Mutex
+	writeCodeCache      map[string][]string
+	crossPublishMu      sync.Mutex
+	crossPublishScanned bool
+	crossPublishGen     uint64
+	crossPublishHasGen  bool
+	crossPublishMocks   []*models.Mock
 }
 
 func (s *genericDynamicEchoState) bgLeafHint(bg []*models.Mock, baseOffset int, echoEpoch uint64, scopeKey genericDynamicScopeKey, hasScope bool) *genericLeafIndexHint {
@@ -1172,6 +1182,154 @@ func (s *genericDynamicEchoState) claimOutsideWriteNotice(epoch uint64, shapeKey
 	return true
 }
 
+func (s *genericDynamicEchoState) secondLookOrder(epoch uint64, cands []*models.Mock) []*models.Mock {
+	if s == nil || len(cands) <= 1 {
+		return cands
+	}
+	s.mu.Lock()
+	if s.epoch != epoch || len(s.secondLookAnswered) == 0 {
+		s.mu.Unlock()
+		return cands
+	}
+	unanswered := make([]*models.Mock, 0, len(cands))
+	type answeredItem struct {
+		mock *models.Mock
+		seq  uint64
+	}
+	answered := make([]answeredItem, 0, len(cands))
+	for _, m := range cands {
+		if m == nil {
+			continue
+		}
+		if seq := s.secondLookAnswered[genericRefusedKey(m)]; seq > 0 {
+			answered = append(answered, answeredItem{mock: m, seq: seq})
+		} else {
+			unanswered = append(unanswered, m)
+		}
+	}
+	s.mu.Unlock()
+	if len(answered) == 0 {
+		return cands
+	}
+	// Repeat the most recently answered candidate first once all unanswered
+	// recordings in the tier have been served (1, 2, 3, 3).
+	slices.SortStableFunc(answered, func(a, b answeredItem) int {
+		if a.seq > b.seq {
+			return -1
+		}
+		if a.seq < b.seq {
+			return 1
+		}
+		return 0
+	})
+	out := make([]*models.Mock, 0, len(unanswered)+len(answered))
+	out = append(out, unanswered...)
+	for _, a := range answered {
+		out = append(out, a.mock)
+	}
+	return out
+}
+
+func (s *genericDynamicEchoState) markSecondLookAnswered(epoch uint64, m *models.Mock) {
+	if s == nil || m == nil {
+		return
+	}
+	key := genericRefusedKey(m)
+	s.mu.Lock()
+	if s.epoch == epoch {
+		if s.secondLookAnswered == nil {
+			s.secondLookAnswered = make(map[any]uint64, 16)
+		}
+		if _, exists := s.secondLookAnswered[key]; exists || len(s.secondLookAnswered) < 8192 {
+			s.secondLookSeq++
+			s.secondLookAnswered[key] = s.secondLookSeq
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *genericDynamicEchoState) getCrossTestNoReplyPublishes(epoch uint64, root integrations.MockMemDb) []*models.Mock {
+	if root == nil {
+		return nil
+	}
+	curGen, hasGen := integrations.RecordedSetGenOf(root)
+	if s != nil {
+		s.crossPublishMu.Lock()
+		defer s.crossPublishMu.Unlock()
+		if s.crossPublishScanned {
+			if (hasGen && s.crossPublishHasGen && s.crossPublishGen == curGen) ||
+				(!hasGen && !s.crossPublishHasGen && s.crossPublishGen == epoch) {
+				return s.crossPublishMocks
+			}
+		}
+	}
+	const maxCrossPublishCache = 512
+	var found []*models.Mock
+	consider := func(m *models.Mock) bool {
+		if m == nil || m.Kind != models.GENERIC || len(m.Spec.GenericRequests) == 0 {
+			return true
+		}
+		if !isMQTTResponsePingRespOrEmpty(m.Spec.GenericResponses) {
+			return true
+		}
+		raw, okRaw := recordedPayloadsBytes(m.Spec.GenericRequests, maxGenericDynamicValBytes)
+		if !okRaw || len(raw) < 5 {
+			return true
+		}
+		isJoined := false
+		if u, _, ok := splitMQTTPublishUnits(raw); ok && len(u) >= 2 {
+			isJoined = true
+		} else if len(m.Spec.GenericResponses) == 0 {
+			if u, ok := splitSTOMPSendUnits(raw); ok && len(u) >= 2 {
+				isJoined = true
+			}
+		}
+		if isJoined {
+			found = append(found, m)
+		}
+		return len(found) < maxCrossPublishCache
+	}
+	usedWhole := false
+	if whole, err := integrations.RangeRecordedSet(root, models.GENERIC, func(_ string, load func() (*models.Mock, error)) bool {
+		m, lerr := load()
+		if lerr != nil {
+			return true
+		}
+		return consider(m)
+	}); err == nil && whole {
+		usedWhole = true
+	}
+	if !usedWhole {
+		if whole, err := integrations.RangeAllRecordedSet(root, func(_ string, load func() (*models.Mock, error)) bool {
+			m, lerr := load()
+			if lerr != nil {
+				return true
+			}
+			return consider(m)
+		}); err == nil && whole {
+			usedWhole = true
+		}
+	}
+	if !usedWhole {
+		if rbr, okRBR := root.(integrations.RecordedBeforeReader); okRBR {
+			_ = rbr.RangeRecordedBefore(time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), func(m *models.Mock) bool {
+				return consider(m)
+			})
+		}
+	}
+	if s != nil {
+		s.crossPublishScanned = true
+		s.crossPublishHasGen = hasGen
+		if hasGen {
+			s.crossPublishGen = curGen
+		} else {
+			s.crossPublishGen = epoch
+		}
+		s.crossPublishMocks = found
+	}
+	return found
+}
+
 func (s *genericDynamicEchoState) getNoiseChecker(patterns []string) *util.NoiseChecker {
 	if len(patterns) == 0 {
 		return nil
@@ -1289,9 +1447,22 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.wholeConsumedOwn = nil
 		s.claimedOutsideWrites = nil
 		s.outsideWriteNoticed = nil
+		curGen, hasGen := integrations.RecordedSetGenOf(db)
+		if !hasGen || curGen != s.epoch {
+			s.secondLookSeq = 0
+			s.secondLookAnswered = nil
+		}
 		s.writeCodeMu.Lock()
 		s.writeCodeCache = nil
 		s.writeCodeMu.Unlock()
+		s.crossPublishMu.Lock()
+		if !hasGen || !s.crossPublishHasGen || curGen != s.crossPublishGen {
+			s.crossPublishScanned = false
+			s.crossPublishGen = 0
+			s.crossPublishHasGen = false
+			s.crossPublishMocks = nil
+		}
+		s.crossPublishMu.Unlock()
 	}
 	if !hasEpoch || curEpoch == 0 || !integrations.KeptGeneration(curEpoch) || (s.epoch != 0 && (curEpoch != s.epoch || curFromGen != s.epochFromGen)) {
 		s.epoch = 0
@@ -1317,9 +1488,17 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.wholeConsumedOwn = nil
 		s.claimedOutsideWrites = nil
 		s.outsideWriteNoticed = nil
+		s.secondLookSeq = 0
+		s.secondLookAnswered = nil
 		s.writeCodeMu.Lock()
 		s.writeCodeCache = nil
 		s.writeCodeMu.Unlock()
+		s.crossPublishMu.Lock()
+		s.crossPublishScanned = false
+		s.crossPublishGen = 0
+		s.crossPublishHasGen = false
+		s.crossPublishMocks = nil
+		s.crossPublishMu.Unlock()
 		return true
 	}
 	return false
@@ -1387,9 +1566,17 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.wholeConsumedOwn = nil
 		st.claimedOutsideWrites = nil
 		st.outsideWriteNoticed = nil
+		st.secondLookSeq = 0
+		st.secondLookAnswered = nil
 		st.writeCodeMu.Lock()
 		st.writeCodeCache = nil
 		st.writeCodeMu.Unlock()
+		st.crossPublishMu.Lock()
+		st.crossPublishScanned = false
+		st.crossPublishGen = 0
+		st.crossPublishHasGen = false
+		st.crossPublishMocks = nil
+		st.crossPublishMu.Unlock()
 		needArm = true
 	}
 	if hasScope {
@@ -2281,6 +2468,9 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 	var chNormDigest [32]byte
 	var chNormLen int
 	hasCHNorm := false
+	var tdsNormDigest [32]byte
+	var tdsNormLen int
+	hasTDSNorm := false
 	if total <= 4096 {
 		liveRawCopy := make([]byte, 0, total)
 		for _, c := range reqBuff {
@@ -2337,6 +2527,10 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 			chNormDigest = sha256.Sum256(norm)
 			chNormLen = len(norm)
 			hasCHNorm = true
+		} else if norm, okTDS := normalizeTDSLogin7ForColdCache(liveRaw); okTDS && len(norm) > 0 {
+			tdsNormDigest = sha256.Sum256(norm)
+			tdsNormLen = len(norm)
+			hasTDSNorm = true
 		}
 	}
 	prepID, hasPrepID := extractCQLPreparedSelectResponseID(reqBuff, matched.Spec.GenericResponses)
@@ -2381,6 +2575,9 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 				chNormDigest:   chNormDigest,
 				chNormLen:      chNormLen,
 				hasCHNorm:      hasCHNorm,
+				tdsNormDigest:  tdsNormDigest,
+				tdsNormLen:     tdsNormLen,
+				hasTDSNorm:     hasTDSNorm,
 			})
 			sc.answeredOwnCount++
 		}
@@ -2707,7 +2904,7 @@ func findNormalizedAnsweredOwnReadAfter(db integrations.MockMemDb, reqBuff [][]b
 		return nil, false
 	}
 	probe, ok := prepareNormalizedLiveReadProbe(reqBuff)
-	if !ok || (!probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm) {
+	if !ok || (!probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm && !probe.hasTDSNorm) {
 		return nil, false
 	}
 	st, _, scopeKey, hasScope := getGenericDynamicEcho(db)
@@ -2741,6 +2938,10 @@ func findNormalizedAnsweredOwnReadAfter(db integrations.MockMemDb, reqBuff [][]b
 	if probe.hasCHNorm && len(probe.chNorm) > 0 {
 		liveCHDigest = sha256.Sum256(probe.chNorm)
 	}
+	var liveTDSDigest [32]byte
+	if probe.hasTDSNorm && len(probe.tdsNorm) > 0 {
+		liveTDSDigest = sha256.Sum256(probe.tdsNorm)
+	}
 	for i := len(entries) - 1; i >= 0; i-- {
 		entry := entries[i]
 		m := entry.mock
@@ -2772,6 +2973,8 @@ func findNormalizedAnsweredOwnReadAfter(db integrations.MockMemDb, reqBuff [][]b
 		} else if entry.hasBoltNorm && probe.hasBoltNorm && entry.boltNormLen == len(probe.boltNorm) && entry.boltNormDigest == liveBoltDigest {
 			return m, true
 		} else if entry.hasCHNorm && probe.hasCHNorm && entry.chNormLen == len(probe.chNorm) && entry.chNormDigest == liveCHDigest {
+			return m, true
+		} else if entry.hasTDSNorm && probe.hasTDSNorm && entry.tdsNormLen == len(probe.tdsNorm) && entry.tdsNormDigest == liveTDSDigest {
 			return m, true
 		}
 	}
@@ -3402,11 +3605,6 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 	}
 	if len(tcsMocks) == 0 || len(reqBuffs) == 0 || (!allowOutside && integrations.OutsideTestView(db)) {
 		return none
-	}
-	if baseOpts.PhraseScopeOwner == nil && db != nil {
-		if inb, unread := integrations.InboundOriginOf(db); inb != nil && !unread {
-			baseOpts.PhraseScopeOwner = inb
-		}
 	}
 	total := totalBytes(reqBuffs)
 	if total == 0 {
@@ -4539,11 +4737,6 @@ func judgeMockRefusedByClosedList(ctx context.Context, mockDb integrations.MockM
 	}
 	echo, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
 	opts := baseOpts
-	if opts.PhraseScopeOwner == nil && mockDb != nil {
-		if inb, unread := integrations.InboundOriginOf(mockDb); inb != nil && !unread {
-			opts.PhraseScopeOwner = inb
-		}
-	}
 	opts.RecordedAt = mock.Spec.ReqTimestampMock
 	total := totalBytes(reqBuff)
 	var nc *util.NoiseChecker
@@ -4602,11 +4795,6 @@ func judgeGenericPairWithScopeAndDB(ctx context.Context, db integrations.MockMem
 	}
 	if bytes.Equal(recRaw, liveRaw) {
 		return sameVerdict()
-	}
-	if opts.PhraseScopeOwner == nil && db != nil {
-		if inb, unread := integrations.InboundOriginOf(db); inb != nil && !unread {
-			opts.PhraseScopeOwner = inb
-		}
 	}
 	if len(recRaw) > maxGenericDynamicValBytes || len(liveRaw) > maxGenericDynamicValBytes {
 		rp := recRaw
@@ -8661,19 +8849,15 @@ func isGenericFreeTextPayload(b []byte) bool {
 // configuration. When it stands in the open test's inbound request, a changed
 // password stays refused; otherwise it is served with one notice.
 func isLoginSecretFromOpenTestRequest(sess *dynamicMatchSession, liveSecret string) bool {
-	if sess == nil || liveSecret == "" {
+	if sess == nil || liveSecret == "" || sess.opts.IsInboundFieldValue == nil {
 		return false
 	}
-	if inb := sess.opts.PhraseScopeOwner; inb != nil {
-		if inb.HasAnyInboundFieldValue(liveSecret) || inb.FromOutside(liveSecret) {
+	for _, field := range []string{
+		"password", "passcode", "credentials", "secret", "passwd", "pwd",
+		"pass", "new_password", "user_password", "pin", "bind_dn",
+	} {
+		if sess.opts.IsInboundFieldValue(field, liveSecret) {
 			return true
-		}
-	}
-	if sess.opts.IsInboundFieldValue != nil {
-		for _, field := range []string{"password", "passcode", "credentials", "secret", "passwd", "pwd"} {
-			if sess.opts.IsInboundFieldValue(field, liveSecret) {
-				return true
-			}
 		}
 	}
 	return false

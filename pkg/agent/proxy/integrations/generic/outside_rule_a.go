@@ -1,0 +1,1461 @@
+package generic
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+var (
+	ruleADateRe    = regexp.MustCompile(`(^|[^0-9])(?:19|20)\d{2}[-_/]?(?:0[1-9]|1[0-2])[-_/]?(?:0[1-9]|[12]\d|3[01])($|[^0-9])`)
+	ruleAUUIDRe    = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	ruleALongHexRe = regexp.MustCompile(`(?i)(?:^|[:/_-])([0-9a-f]{8,})\b`)
+)
+
+// outsideRuleASecondLook implements the outside-every-test fallback: when
+// strict outside selection finds nothing, select a candidate with v3.13.23's
+// own similarity rules (exact/masked -> 0.9 filtered -> 0.4 unfiltered)
+// WITHOUT consuming the recording, refusing only when:
+//
+//	(0) v3.13.23 finds nothing either;
+//	(b) a differing live customer/user/tenant/filter value is known from
+//	    another recording (IsKnownRecordedValue); or
+//	(c) the candidate is a recording of another thing (different key, path,
+//	    table, collection, topic/queue, or statement, apart from dates and
+//	    app-made parts in the name) or a read whose filter value differs when
+//	    the pool holds more than one distinct filter value for that statement.
+//
+// Callers MUST only invoke this outside every test and NEVER under
+// mockReplayExactOnly. Callers MUST NOT consume the returned mock.
+func outsideRuleASecondLook(
+	ctx context.Context,
+	logger *zap.Logger,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	filtered []*models.Mock,
+	unfiltered []*models.Mock,
+	baseOpts dynamicval.Options,
+	isRead bool,
+) ([]models.Payload, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false
+	}
+	if len(reqBuff) == 0 || (len(filtered) == 0 && len(unfiltered) == 0) {
+		return nil, false
+	}
+	if integrations.MockReplaySession(mockDb) && integrations.ExactServing(mockDb) {
+		return nil, false
+	}
+	total := totalBytes(reqBuff)
+	if total == 0 {
+		return nil, false
+	}
+	var liveRaw []byte
+	if total <= maxGenericDynamicValBytes {
+		liveRaw = joinChunksBounded(reqBuff, total)
+	} else {
+		liveRaw = joinChunksPrefix(reqBuff, oversizedPrefixBytes)
+	}
+	if baseOpts.Now.IsZero() {
+		baseOpts.Now = integrations.AppClockNow(mockDb, time.Now())
+	}
+	allCands := make([]*models.Mock, 0, len(filtered)+len(unfiltered))
+	allCands = append(allCands, filtered...)
+	allCands = append(allCands, unfiltered...)
+	echo, echoEp, _, _ := getGenericDynamicEcho(mockDb)
+	orderedFilt := echo.secondLookOrder(echoEp, filtered)
+	orderedUnf := echo.secondLookOrder(echoEp, unfiltered)
+	var poolCache *outsideRuleAPoolMetaCache
+	accept := func(cand *models.Mock) bool {
+		candOpts := baseOpts
+		if cand != nil {
+			candOpts.RecordedAt = cand.Spec.ReqTimestampMock
+		}
+		return outsideRuleACandidateAllowed(cand, liveRaw, allCands, &poolCache, candOpts, isRead)
+	}
+
+	var matched *models.Mock
+	if len(orderedFilt) > 0 {
+		if idx := findExactMatchOutcomeFiltered(orderedFilt, reqBuff, accept); idx != -1 {
+			matched = orderedFilt[idx]
+		} else if idx := findBinaryMatchFiltered(orderedFilt, reqBuff, liveRaw, 0.9, accept); idx != -1 {
+			matched = orderedFilt[idx]
+		}
+	}
+	if matched == nil && len(orderedUnf) > 0 {
+		if idx := findExactMatchOutcomeFiltered(orderedUnf, reqBuff, accept); idx != -1 {
+			matched = orderedUnf[idx]
+		} else if idx := findBinaryMatchFiltered(orderedUnf, reqBuff, liveRaw, 0.4, accept); idx != -1 {
+			matched = orderedUnf[idx]
+		}
+	}
+	if matched == nil {
+		return nil, false
+	}
+
+	echo.markSecondLookAnswered(echoEp, matched)
+	responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+	copy(responseMock, matched.Spec.GenericResponses)
+	responseMock = rewriteAMQP091ResponseChannel(matched.Spec.GenericRequests, reqBuff, responseMock)
+	if t := learn.TrackerFrom(ctx); t != nil {
+		if in := integrations.InFlightOf(ctx); in != nil {
+			t.ServedMockIn(matched, in)
+		} else {
+			t.ServedMock(matched)
+		}
+	}
+	stateServed(ctx, matched, reqBuff)
+	noteGenericOutsideSecondLookServe(logger, mockDb, outsideRuleANoticeShape(liveRaw, reqBuff), matched.Name)
+	return responseMock, true
+}
+
+func outsideRuleANoticeShape(liveRaw []byte, reqBuff [][]byte) string {
+	if s := genericOutsideWriteShape(reqBuff); s != "" && s != "generic_write" {
+		return s
+	}
+	if t, ok := extractOutsideTarget(liveRaw); ok && t.kind != "" {
+		var b strings.Builder
+		b.WriteString(t.kind)
+		if t.verb != "" {
+			b.WriteByte(':')
+			b.WriteString(t.verb)
+		}
+		if len(t.targets) > 0 {
+			b.WriteByte(':')
+			for i, tgt := range t.targets {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(maskOutsideTargetName(tgt))
+			}
+		}
+		return b.String()
+	}
+	return genericOutsideWriteShape(reqBuff)
+}
+
+func findExactMatchOutcomeFiltered(tcsMocks []*models.Mock, reqBuffs [][]byte, accept func(*models.Mock) bool) int {
+	req := newSentRequest(reqBuffs)
+	for idx, mock := range tcsMocks {
+		if mock == nil {
+			continue
+		}
+		nc := util.NewNoiseChecker(mock.Noise)
+		if req.isRecorded(mock.Spec.GenericRequests, nc, false) {
+			if accept == nil || accept(mock) {
+				return idx
+			}
+		}
+	}
+	return -1
+}
+
+func findBinaryMatchFiltered(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw []byte, mxSim float64, accept func(*models.Mock) bool) int {
+	baseThreshold := mxSim
+	mxIdx := -1
+	mxSlotScore := -1 << 30
+	req := newSentRequest(reqBuffs)
+	scratch := make([]byte, streamScratchSize)
+	var old [][][]byte
+	liveCHQ, liveIsCHQ := parseClickHouseNativeQuery(liveRaw)
+	liveLoginKind := genericOutsideLoginKind(liveRaw)
+	liveAMQPTgt, liveIsAMQPTgt := extractAMQPOutsideTarget(liveRaw)
+	liveSlots := extractOutsideReadFilterSlots(liveRaw)
+	for idx, mock := range tcsMocks {
+		if mock == nil {
+			continue
+		}
+		recorded := mock.Spec.GenericRequests
+		nc := util.NewNoiseChecker(mock.Noise)
+		// Pass baseThreshold (not mxSim) when liveSlots is non-empty so tied
+		// candidates (e.g. ClickHouse queries differing only in a numeric
+		// parameter) are never early-pruned before slot tie-breaking.
+		minForRaw := mxSim
+		if len(liveSlots) > 0 {
+			minForRaw = baseThreshold
+		}
+		sim, noisy := bytesSimilarityWithThreshold(recorded, nc, req, minForRaw, scratch)
+		if sim == 0 && !noisy && hasStringGenericPiece(recorded) {
+			if recLen, recStream, ok := typedPiecesStream(recorded, scratch); ok && recLen > 0 {
+				sim = exactJaccardStreams(recLen, recStream, req.total, chunksByteStream(req.pieces), minForRaw)
+			}
+		}
+		if noisy {
+			if pieces := similarPieceSpans(recorded, reqBuffs, &old); pieces != nil {
+				if s := pieceSimilaritySpans(recorded, nc, pieces, scratch); s > sim {
+					sim = s
+				}
+			}
+		}
+		var recRaw []byte
+		var hasRecRaw bool
+		getRecRaw := func() ([]byte, bool) {
+			if !hasRecRaw {
+				recRaw, hasRecRaw = mockRecordedRawBounded(mock)
+			}
+			return recRaw, hasRecRaw
+		}
+		// ClickHouse native Query packets wrap SQL inside ~60 bytes of varying
+		// client metadata (query_id, addr:port, os_user, hostname). Always
+		// compare SQL on the same scale across every ClickHouse candidate so
+		// tied recordings preserve parameter matching and ordered selection.
+		if liveIsCHQ && liveCHQ.sql != "" {
+			if rr, okR := getRecRaw(); okR {
+				if recQ, okQ := parseClickHouseNativeQuery(rr); okQ && recQ.sql != "" {
+					var s float64
+					if recQ.sql == liveCHQ.sql {
+						s = 1.0
+					} else {
+						recSQL := []byte(recQ.sql)
+						liveSQL := []byte(liveCHQ.sql)
+						s = exactJaccardStreams(len(recSQL), chunksByteStream([][]byte{recSQL}), len(liveSQL), chunksByteStream([][]byte{liveSQL}), minForRaw)
+					}
+					if s > sim {
+						sim = s
+					}
+				}
+			}
+		}
+		// Same-protocol login/handshake frames outside a test (e.g. CI renamed
+		// ClickHouse Hello, STOMP CONNECT, MQTT CONNECT, Bolt HELLO/LOGON,
+		// LDAP Bind, AMQP start-ok): score every same-protocol login candidate
+		// on the same unfiltered scale so higher byte similarity and ordered
+		// ties stay consistent.
+		if baseThreshold < 0.9 && liveLoginKind != "" {
+			if rr, okR := getRecRaw(); okR && genericOutsideLoginKind(rr) == liveLoginKind {
+				rawSim := exactJaccardStreams(len(rr), chunksByteStream([][]byte{rr}), len(liveRaw), chunksByteStream([][]byte{liveRaw}), 0)
+				boosted := 0.41 + 0.58*rawSim
+				if boosted > sim {
+					sim = boosted
+				}
+			}
+		}
+		// AMQP queue.declare / basic.consume / basic.get frames with a short
+		// queue prefix + varying Spring anonymous or K8s pod suffix (8..10-char
+		// RS hash) can shift frame length bytes and dip just under raw 0.40;
+		// score matching same-verb app-made AMQP targets consistently on the
+		// unfiltered bar while keeping distinct plain queue names unboosted.
+		if baseThreshold < 0.9 && liveIsAMQPTgt && liveAMQPTgt.verb != "publish" && len(liveAMQPTgt.targets) == 1 {
+			if rr, okR := getRecRaw(); okR {
+				if recT, okT := extractAMQPOutsideTarget(rr); okT && recT.verb == liveAMQPTgt.verb && len(recT.targets) == 1 &&
+					recT.targets[0] != liveAMQPTgt.targets[0] && matchAMQPAppMadeName(recT.targets[0], liveAMQPTgt.targets[0]) {
+					rawSim := exactJaccardStreams(len(rr), chunksByteStream([][]byte{rr}), len(liveRaw), chunksByteStream([][]byte{liveRaw}), 0)
+					boosted := 0.41 + 0.58*rawSim
+					if boosted > sim {
+						sim = boosted
+					}
+				}
+			}
+		}
+		if sim <= baseThreshold {
+			continue
+		}
+		betterSim := sim > mxSim+1e-12
+		tiedSim := !betterSim && sim >= mxSim-1e-12 && mxIdx != -1 && len(liveSlots) > 0
+		if !betterSim && !tiedSim {
+			continue
+		}
+		slotScore := 0
+		if len(liveSlots) > 0 {
+			if rr, okR := getRecRaw(); okR {
+				slotScore = outsideReadFilterSlotMatchScore(extractOutsideReadFilterSlots(rr), liveSlots)
+			}
+		}
+		if tiedSim && slotScore <= mxSlotScore {
+			continue
+		}
+		if accept != nil && !accept(mock) {
+			continue
+		}
+		mxSim = sim
+		mxSlotScore = slotScore
+		mxIdx = idx
+	}
+	return mxIdx
+}
+
+// outsideReadFilterSlotMatchScore ranks candidates when similarity scores tie:
+// more exact-equal parameter/setting/filter slots (and fewer differing slots)
+// strictly win before falling back to the not-yet-answered poll order.
+func outsideReadFilterSlotMatchScore(recSlots, liveSlots []outsideReadFilterSlot) int {
+	if len(recSlots) == 0 || len(liveSlots) == 0 {
+		return 0
+	}
+	recByKey := make(map[string]string, len(recSlots))
+	for _, s := range recSlots {
+		recByKey[s.key] = s.val
+	}
+	score := 0
+	for _, ls := range liveSlots {
+		if rv, ok := recByKey[ls.key]; ok {
+			if rv == ls.val {
+				score += 2
+			} else {
+				score--
+			}
+		}
+	}
+	return score
+}
+
+func genericOutsideLoginKind(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if isClickHouseNativeHello(raw) {
+		return "ch_hello"
+	}
+	if _, ok := parseLDAPBindRequest(raw); ok {
+		return "ldap_bind"
+	}
+	if _, ok := parseSTOMPConnectFrame(raw); ok {
+		return "stomp_connect"
+	}
+	if _, ok := parseMQTTConnectPacket(raw); ok {
+		return "mqtt_connect"
+	}
+	if msgs, ok := parseBoltPackStreamMessages(raw); ok && len(msgs) > 0 {
+		for _, m := range msgs {
+			if m.tag == 0x01 {
+				return "bolt_hello"
+			}
+			if m.tag == 0x6a {
+				return "bolt_logon"
+			}
+		}
+	}
+	if frames := parseLeadingAMQP091Frames(raw); len(frames) > 0 && frames[0].frameType == 1 && len(frames[0].payload) >= 4 {
+		cls := binary.BigEndian.Uint16(frames[0].payload[0:2])
+		meth := binary.BigEndian.Uint16(frames[0].payload[2:4])
+		if cls == 10 && meth == 11 { // connection.start-ok
+			return "amqp_start_ok"
+		}
+	}
+	return ""
+}
+
+func hasStringGenericPiece(recorded []models.Payload) bool {
+	for _, p := range recorded {
+		if len(p.Message) > 0 && p.Message[0].Type == models.String {
+			return true
+		}
+	}
+	return false
+}
+
+func mockRecordedRawBounded(cand *models.Mock) ([]byte, bool) {
+	if cand == nil || len(cand.Spec.GenericRequests) == 0 {
+		return nil, false
+	}
+	if recRaw, ok := recordedPayloadsBytes(cand.Spec.GenericRequests, maxGenericDynamicValBytes); ok {
+		return recRaw, true
+	}
+	recPrefix, _, okP := recordedPayloadsPrefix(cand.Spec.GenericRequests, oversizedPrefixBytes)
+	if !okP || len(recPrefix) == 0 {
+		return nil, false
+	}
+	return recPrefix, true
+}
+
+func outsideRuleACandidateAllowed(cand *models.Mock, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, isRead bool) bool {
+	if len(liveRaw) == 0 {
+		return false
+	}
+	recRaw, ok := mockRecordedRawBounded(cand)
+	if !ok {
+		return false
+	}
+	if bytes.Equal(recRaw, liveRaw) {
+		return true
+	}
+	if outsideRuleAViolatesSameThingGuard(recRaw, liveRaw, baseOpts, isRead) {
+		return false
+	}
+	if outsideRuleAViolatesKnownCustomerGuard(recRaw, liveRaw, baseOpts) {
+		return false
+	}
+	if isRead && outsideRuleAViolatesReadFilterOnlyOneGuard(recRaw, liveRaw, allCands, poolCache, baseOpts) {
+		return false
+	}
+	return true
+}
+
+func isGenericOutsideHandshakeOrLogin(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if stripped := stripClickHouseLeadingAddendum(raw); len(stripped) == 1 && stripped[0] == 0x04 {
+		return true
+	}
+	if isClickHouseNativeHello(raw) {
+		return true
+	}
+	if _, ok := parseLDAPBindRequest(raw); ok {
+		return true
+	}
+	if _, ok := parseSTOMPConnectFrame(raw); ok {
+		return true
+	}
+	if _, ok := parseMQTTConnectPacket(raw); ok {
+		return true
+	}
+	if len(raw) >= 4 && raw[0] == 0x60 && raw[1] == 0x60 && raw[2] == 0xb0 && raw[3] == 0x17 {
+		return true
+	}
+	if msgs, ok := parseBoltPackStreamMessages(raw); ok && len(msgs) > 0 {
+		allAuth := true
+		for _, m := range msgs {
+			if m.tag != 0x01 && m.tag != 0x6a && m.tag != 0x0f {
+				allAuth = false
+				break
+			}
+		}
+		if allAuth {
+			return true
+		}
+	}
+	if len(raw) == 8 && bytes.Equal(raw, []byte{'A', 'M', 'Q', 'P', 0, 0, 9, 1}) {
+		return true
+	}
+	if frames := parseLeadingAMQP091Frames(raw); len(frames) > 0 && frames[0].frameType == 1 && len(frames[0].payload) >= 4 {
+		cls := binary.BigEndian.Uint16(frames[0].payload[0:2])
+		if cls == 10 || cls == 20 { // AMQP connection (start-ok/tune-ok/open) and channel.open
+			return true
+		}
+	}
+	if op, ok := parseCassandraRequestOpcode(raw); ok && (op == 0x01 || op == 0x05 || op == 0x0f) {
+		return true
+	}
+	if len(raw) >= 8 && (raw[0] == 0x12 || raw[0] == 0x10) {
+		return true
+	}
+	if len(raw) == 2 && raw[0] == 0xc0 && raw[1] == 0x00 {
+		return true
+	}
+	if utf8.Valid(raw) {
+		fields := strings.Fields(strings.ToLower(string(raw)))
+		if len(fields) > 0 {
+			switch fields[0] {
+			case "helo", "ehlo", "noop", "quit", "ping", "auth", "connect", "info":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// outsideRuleAViolatesKnownCustomerGuard implements Guard (b): refuse when a
+// differing live customer/user/tenant value in the call is known from another
+// recording (IsKnownRecordedValue), excluding login frames, dates, UUIDs, and
+// pure numbers.
+func outsideRuleAViolatesKnownCustomerGuard(recRaw, liveRaw []byte, baseOpts dynamicval.Options) bool {
+	if baseOpts.IsKnownRecordedValue == nil {
+		return false
+	}
+	if isGenericOutsideHandshakeOrLogin(liveRaw) {
+		return false
+	}
+	recVals := extractOutsideGuardValues(recRaw)
+	liveVals := extractOutsideGuardValues(liveRaw)
+	if len(liveVals) == 0 {
+		return false
+	}
+	recMasked := make(map[string]struct{}, len(recVals))
+	for v := range recVals {
+		recMasked[maskOutsideTargetName(v)] = struct{}{}
+	}
+	for lv := range liveVals {
+		if _, same := recVals[lv]; same {
+			continue
+		}
+		if _, sameMasked := recMasked[maskOutsideTargetName(lv)]; sameMasked {
+			continue
+		}
+		if isOutsideGuardIgnorableToken(lv) {
+			continue
+		}
+		if baseOpts.IsKnownRecordedValue(lv) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOutsideGuardIgnorableToken(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 {
+		return true
+	}
+	if ruleADateRe.MatchString(s) || ruleAUUIDRe.MatchString(s) {
+		return true
+	}
+	if isPlainNumericWord(s) {
+		return true
+	}
+	switch strings.ToLower(s) {
+	case "true", "false", "null", "none", "select", "insert", "update", "delete",
+		"from", "where", "into", "values", "limit", "offset", "order", "group",
+		"and", "not", "set", "get", "put", "post", "head", "send", "publish",
+		"application/json", "text/plain", "utf-8", "default", "localhost":
+		return true
+	}
+	return false
+}
+
+func extractOutsideGuardValues(raw []byte) map[string]struct{} {
+	out := make(map[string]struct{}, 16)
+	addVal := func(v string) {
+		v = strings.TrimSpace(v)
+		if len(v) < 2 || len(v) > 256 {
+			return
+		}
+		out[v] = struct{}{}
+	}
+	var walkJSON func(v any, depth int)
+	walkJSON = func(v any, depth int) {
+		if depth > 12 {
+			return
+		}
+		switch x := v.(type) {
+		case map[string]any:
+			for _, mv := range x {
+				walkJSON(mv, depth+1)
+			}
+		case []any:
+			for _, elem := range x {
+				walkJSON(elem, depth+1)
+			}
+		case string:
+			addVal(x)
+		}
+	}
+	extractText := func(text string) {
+		trimmed := strings.TrimSpace(text)
+		if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+			var doc any
+			if json.Unmarshal([]byte(trimmed), &doc) == nil {
+				walkJSON(doc, 0)
+				return
+			}
+		}
+		// Extract single-quoted SQL/text literals.
+		for i := 0; i < len(text); i++ {
+			if text[i] == '\'' {
+				j := i + 1
+				for j < len(text) && text[j] != '\'' {
+					if text[j] == '\\' && j+1 < len(text) {
+						j += 2
+						continue
+					}
+					j++
+				}
+				if j < len(text) && j > i+1 {
+					addVal(text[i+1 : j])
+					i = j
+				}
+			}
+		}
+		// Extract key=value / key:value scalar tokens and slash-delimited topic/path segments.
+		for _, tok := range strings.Fields(text) {
+			tok = strings.Trim(tok, ",;()[]{}'\"")
+			if eq := strings.IndexAny(tok, "=:"); eq > 0 && eq+1 < len(tok) {
+				rhs := strings.Trim(tok[eq+1:], "'\",;()")
+				addVal(rhs)
+			}
+			if strings.Contains(tok, "/") {
+				for _, seg := range strings.Split(tok, "/") {
+					seg = strings.Trim(seg, "'\",;()")
+					addVal(seg)
+				}
+			}
+		}
+	}
+
+	if q, ok := parseClickHouseNativeQuery(raw); ok {
+		extractText(q.sql)
+		for k, v := range q.settings {
+			if !isClickHouseOrderOnlySetting(k) && !isClickHouseDiagnosticSetting(k) {
+				addVal(strings.Trim(v, "'"))
+			}
+		}
+		for _, v := range q.params {
+			addVal(strings.Trim(v, "'"))
+		}
+		if q.quotaKey != "" {
+			addVal(q.quotaKey)
+		}
+		return out
+	}
+	if cql, ok := extractCQLQueryString(raw); ok {
+		extractText(cql)
+		return out
+	}
+	if pkt, ok := parseMQTTPublishPacket(raw); ok {
+		for _, seg := range strings.Split(pkt.topic, "/") {
+			addVal(seg)
+		}
+		if utf8.Valid(pkt.payload) {
+			extractText(string(pkt.payload))
+		}
+		return out
+	}
+	if sf, ok := parseSTOMPSendFrame(raw); ok {
+		for _, seg := range strings.Split(sf.destination, "/") {
+			addVal(seg)
+		}
+		for _, h := range sf.headers {
+			if !strings.EqualFold(h.name, "receipt") && !strings.EqualFold(h.name, "content-type") {
+				addVal(h.val)
+			}
+		}
+		if utf8.Valid(sf.body) {
+			extractText(string(sf.body))
+		}
+		return out
+	}
+	if utf8.Valid(raw) {
+		extractText(string(raw))
+		return out
+	}
+	for _, run := range extractBinaryTextRuns(raw) {
+		extractText(string(run.data))
+	}
+	return out
+}
+
+type outsideTarget struct {
+	kind    string
+	verb    string
+	targets []string
+}
+
+func maskOutsideTargetName(s string) string {
+	s = strings.ToLower(strings.TrimSpace(strings.Trim(s, "`\"'[];,()")))
+	s = ruleAUUIDRe.ReplaceAllString(s, "<id>")
+	s = ruleADateRe.ReplaceAllString(s, "${1}<date>${2}")
+	s = ruleALongHexRe.ReplaceAllStringFunc(s, func(m string) string {
+		if !strings.ContainsAny(m, "abcdefABCDEF") {
+			return m
+		}
+		if m[0] == ':' || m[0] == '/' || m[0] == '_' || m[0] == '-' {
+			return m[:1] + "<id>"
+		}
+		return "<id>"
+	})
+	return s
+}
+
+func stripSQLCommentsPreserveQuotedIdents(sql string, stripSingleQuoted bool) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	for i := 0; i < len(sql); i++ {
+		ch := sql[i]
+		if ch == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+			b.WriteByte(' ')
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			b.WriteByte(' ')
+			i += 2
+			for i+1 < len(sql) && (sql[i] != '*' || sql[i+1] != '/') {
+				i++
+			}
+			if i+1 < len(sql) {
+				i++
+			}
+			continue
+		}
+		if ch == '\'' {
+			if !stripSingleQuoted {
+				b.WriteByte(ch)
+				continue
+			}
+			b.WriteByte(' ')
+			i++
+			for i < len(sql) {
+				if sql[i] == '\\' && i+1 < len(sql) {
+					i += 2
+					continue
+				}
+				if sql[i] == '\'' {
+					if i+1 < len(sql) && sql[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if ch == '`' || ch == '"' {
+			// Strip identifier quote delimiters while keeping the quoted name.
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func extractCQLQueryString(raw []byte) (string, bool) {
+	if len(raw) < 13 {
+		return "", false
+	}
+	if inner, ok := unwrapCassandraV5Frames(raw); ok {
+		raw = inner
+	}
+	op, ok := parseCassandraRequestOpcode(raw)
+	if !ok || (op != 0x07 && op != 0x09) || len(raw) < 13 {
+		return "", false
+	}
+	qLen := int(binary.BigEndian.Uint32(raw[9:13]))
+	if qLen <= 0 || 13+qLen > len(raw) {
+		return "", false
+	}
+	return string(raw[13 : 13+qLen]), true
+}
+
+func isClickHouseDiagnosticSetting(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "log_comment", "http_user_agent", "client_name", "query_id":
+		return true
+	}
+	return false
+}
+
+func cleanRawOutsideTargetName(s string) string {
+	return strings.ToLower(strings.TrimSpace(strings.Trim(s, "`\"'[];,()")))
+}
+
+func cleanCasePreservingTargetName(s string) string {
+	return strings.TrimSpace(strings.Trim(s, "`\"'[];,()"))
+}
+
+func extractSQLTarget(sql string) (outsideTarget, bool) {
+	cleaned := strings.TrimSpace(stripSQLCommentsPreserveQuotedIdents(sql, true))
+	if cleaned == "" {
+		return outsideTarget{}, false
+	}
+	rawToks := strings.FieldsFunc(cleaned, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '.' && r != '-'
+	})
+	if len(rawToks) == 0 {
+		return outsideTarget{}, false
+	}
+	verb := strings.ToUpper(rawToks[0])
+	switch verb {
+	case "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXISTS", "EXPLAIN",
+		"INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE", "ALTER", "TRUNCATE":
+	default:
+		return outsideTarget{}, false
+	}
+	var tables []string
+	for i := 0; i < len(rawToks); i++ {
+		u := strings.ToUpper(rawToks[i])
+		if (u == "FROM" || u == "JOIN" || u == "INTO" || u == "UPDATE" || u == "DESCRIBE" || u == "DESC" || u == "EXISTS" || u == "TRUNCATE") && i+1 < len(rawToks) {
+			next := rawToks[i+1]
+			nextU := strings.ToUpper(next)
+			if nextU == "TABLE" && i+2 < len(rawToks) {
+				next = rawToks[i+2]
+				nextU = strings.ToUpper(next)
+			}
+			if nextU != "SELECT" && nextU != "LATERAL" && nextU != "VALUES" && nextU != "SET" {
+				tables = append(tables, cleanRawOutsideTargetName(next))
+			}
+		}
+	}
+	if verb == "SHOW" && len(tables) == 0 && len(rawToks) >= 2 {
+		tables = append(tables, cleanRawOutsideTargetName(rawToks[1]))
+	}
+	return outsideTarget{
+		kind:    "sql",
+		verb:    verb,
+		targets: tables,
+	}, true
+}
+
+func extractRESPTarget(raw []byte) (outsideTarget, bool) {
+	if len(raw) < 4 || raw[0] != '*' {
+		return outsideTarget{}, false
+	}
+	lines := bytes.Split(raw, []byte("\r\n"))
+	var args []string
+	for i := 1; i+1 < len(lines); i++ {
+		if len(lines[i]) > 0 && lines[i][0] == '$' {
+			args = append(args, string(lines[i+1]))
+			i++
+		}
+	}
+	if len(args) < 2 {
+		return outsideTarget{}, false
+	}
+	verb := strings.ToLower(strings.TrimSpace(args[0]))
+	switch verb {
+	case "get", "mget", "hget", "hgetall", "hmget", "lrange", "lindex", "llen",
+		"smembers", "sismember", "scard", "zrange", "zscore", "zcard", "exists", "ttl", "pttl",
+		"set", "setex", "psetex", "setnx", "hset", "lpush", "rpush", "sadd", "zadd", "del", "incr", "decr", "publish":
+		return outsideTarget{
+			kind:    "kv",
+			verb:    verb,
+			targets: []string{cleanRawOutsideTargetName(args[1])},
+		}, true
+	}
+	return outsideTarget{}, false
+}
+
+func extractAMQPOutsideTarget(raw []byte) (outsideTarget, bool) {
+	frames := parseLeadingAMQP091Frames(raw)
+	for _, f := range frames {
+		if f.frameType != 1 || len(f.payload) < 7 {
+			continue
+		}
+		cls := binary.BigEndian.Uint16(f.payload[0:2])
+		meth := binary.BigEndian.Uint16(f.payload[2:4])
+		readShortStr := func(pos int) (string, int, bool) {
+			if pos >= len(f.payload) {
+				return "", pos, false
+			}
+			n := int(f.payload[pos])
+			pos++
+			if pos+n > len(f.payload) {
+				return "", pos, false
+			}
+			return string(f.payload[pos : pos+n]), pos + n, true
+		}
+		if cls == 60 && meth == 40 { // basic.publish
+			exch, pos, ok1 := readShortStr(6) // skip 2-byte reserved1
+			if !ok1 {
+				continue
+			}
+			rk, _, ok2 := readShortStr(pos)
+			if !ok2 || (exch == "" && rk == "") {
+				continue
+			}
+			return outsideTarget{
+				kind:    "amqp",
+				verb:    "publish",
+				targets: []string{cleanCasePreservingTargetName(exch + "/" + rk)},
+			}, true
+		}
+		if cls == 60 && (meth == 20 || meth == 70) { // basic.consume / basic.get
+			q, _, ok1 := readShortStr(6)
+			if !ok1 || q == "" {
+				continue
+			}
+			verb := "consume"
+			if meth == 70 {
+				verb = "get"
+			}
+			return outsideTarget{
+				kind:    "amqp",
+				verb:    verb,
+				targets: []string{cleanCasePreservingTargetName(q)},
+			}, true
+		}
+		if cls == 50 && meth == 10 { // queue.declare
+			q, _, ok1 := readShortStr(6)
+			if !ok1 || q == "" {
+				continue
+			}
+			return outsideTarget{
+				kind:    "amqp",
+				verb:    "queue.declare",
+				targets: []string{cleanCasePreservingTargetName(q)},
+			}, true
+		}
+	}
+	return outsideTarget{}, false
+}
+
+func extractLDAPSearchBaseDN(raw []byte) (string, bool) {
+	if len(raw) < 10 || raw[0] != 0x30 {
+		return "", false
+	}
+	seqLen, pos, ok := parseBERLength(raw, 1)
+	if !ok || pos+seqLen != len(raw) {
+		return "", false
+	}
+	if pos >= len(raw) || raw[pos] != 0x02 {
+		return "", false
+	}
+	idLen, idStart, ok := parseBERLength(raw, pos+1)
+	if !ok || idLen < 1 || idLen > 4 || idStart+idLen >= len(raw) {
+		return "", false
+	}
+	opPos := idStart + idLen
+	if opPos >= len(raw) || raw[opPos] != 0x63 { // SearchRequest
+		return "", false
+	}
+	opLen, p, ok := parseBERLength(raw, opPos+1)
+	if !ok || p+opLen > len(raw) || p >= p+opLen || raw[p] != 0x04 {
+		return "", false
+	}
+	dnLen, dnStart, ok := parseBERLength(raw, p+1)
+	if !ok || dnStart+dnLen > p+opLen {
+		return "", false
+	}
+	return string(raw[dnStart : dnStart+dnLen]), true
+}
+
+func extractOutsideTarget(raw []byte) (outsideTarget, bool) {
+	if q, ok := parseClickHouseNativeQuery(raw); ok {
+		return extractSQLTarget(q.sql)
+	}
+	if cql, ok := extractCQLQueryString(raw); ok {
+		return extractSQLTarget(cql)
+	}
+	if t, ok := extractAMQPOutsideTarget(raw); ok {
+		return t, true
+	}
+	if baseDN, ok := extractLDAPSearchBaseDN(raw); ok {
+		return outsideTarget{
+			kind:    "ldap",
+			verb:    "search",
+			targets: []string{cleanRawOutsideTargetName(baseDN)},
+		}, true
+	}
+	if pkt, ok := parseMQTTPublishPacket(raw); ok {
+		return outsideTarget{
+			kind:    "mqtt_pub",
+			verb:    "publish",
+			targets: []string{cleanRawOutsideTargetName(pkt.topic)},
+		}, true
+	}
+	if sf, ok := parseSTOMPSendFrame(raw); ok {
+		return outsideTarget{
+			kind:    "stomp_send",
+			verb:    "send",
+			targets: []string{cleanRawOutsideTargetName(sf.destination)},
+		}, true
+	}
+	if msgs, ok := parseBoltPackStreamMessages(raw); ok && len(msgs) > 0 {
+		for _, m := range msgs {
+			if m.tag == 0x10 && len(m.fields) > 0 {
+				if cypher, okStr := m.fields[0].(string); okStr {
+					var labels []string
+					verb := "CYPHER"
+					if fs := strings.Fields(cypher); len(fs) > 0 {
+						verb = strings.ToUpper(fs[0])
+					}
+					for _, tok := range strings.Fields(cypher) {
+						if idx := strings.IndexByte(tok, ':'); idx >= 0 && idx+1 < len(tok) {
+							lbl := strings.Trim(tok[idx+1:], "()[]{};,")
+							if lbl != "" {
+								labels = append(labels, cleanRawOutsideTargetName(lbl))
+							}
+						}
+					}
+					return outsideTarget{kind: "cypher", verb: verb, targets: labels}, true
+				}
+			}
+		}
+	}
+	// Memcached binary GET/SET opcodes.
+	if len(raw) >= 24 && raw[0] == 0x80 {
+		op := raw[1]
+		var verb string
+		switch op {
+		case 0x00, 0x09, 0x0c, 0x0d:
+			verb = "get"
+		case 0x01, 0x02, 0x03, 0x04, 0x11, 0x12, 0x13, 0x14:
+			verb = "write"
+		}
+		if verb != "" {
+			kLen := int(binary.BigEndian.Uint16(raw[2:4]))
+			extLen := int(raw[4])
+			start := 24 + extLen
+			if kLen > 0 && start+kLen <= len(raw) {
+				return outsideTarget{
+					kind:    "mc",
+					verb:    verb,
+					targets: []string{cleanRawOutsideTargetName(string(raw[start : start+kLen]))},
+				}, true
+			}
+		}
+	}
+	if t, ok := extractRESPTarget(raw); ok {
+		return t, true
+	}
+	if utf8.Valid(raw) {
+		trimmed := strings.TrimSpace(string(raw))
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var obj map[string]any
+			if json.Unmarshal([]byte(trimmed), &obj) == nil {
+				verb := ""
+				for _, k := range []string{"op", "action", "method", "cmd"} {
+					if s, ok := obj[k].(string); ok && s != "" {
+						verb = strings.ToLower(s)
+						break
+					}
+				}
+				var targets []string
+				for _, k := range []string{"table", "collection", "key", "path", "topic", "index", "entity", "resource"} {
+					if s, ok := obj[k].(string); ok && s != "" {
+						targets = append(targets, k+"="+cleanRawOutsideTargetName(s))
+					}
+				}
+				if len(targets) > 0 {
+					return outsideTarget{kind: "json", verb: verb, targets: targets}, true
+				}
+			}
+		}
+		if t, ok := extractSQLTarget(trimmed); ok {
+			return t, true
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) >= 2 {
+			v := strings.ToLower(fields[0])
+			switch v {
+			case "get", "gets", "gat", "gats", "mget", "mg", "hget", "hgetall", "hmget",
+				"lrange", "lindex", "llen", "smembers", "sismember", "scard",
+				"zrange", "zscore", "zcard", "exists", "ttl", "pttl",
+				"fetch", "read", "lookup", "find", "search", "query", "list", "head", "count",
+				"set", "put", "post", "del", "delete":
+				return outsideTarget{
+					kind:    "kv",
+					verb:    v,
+					targets: []string{cleanRawOutsideTargetName(fields[1])},
+				}, true
+			}
+		}
+	}
+	return outsideTarget{}, false
+}
+
+func outsideTargetsMatch(recTargets, liveTargets []string, kind string, opts dynamicval.Options) bool {
+	if len(recTargets) != len(liveTargets) {
+		return false
+	}
+	tOpts := opts
+	tOpts.SQLName = kind == "sql"
+	// Do not let IsKnownRecordedValue refuse a valid date/month/hour bucket
+	// rename whose recorded table name is naturally in the recorded set.
+	tOpts.IsKnownRecordedValue = nil
+	for i := range liveTargets {
+		rName, lName := recTargets[i], liveTargets[i]
+		if rName == lName {
+			continue
+		}
+		if kind == "json" {
+			rEq, lEq := strings.IndexByte(rName, '='), strings.IndexByte(lName, '=')
+			if rEq < 0 || lEq < 0 || rName[:rEq] != lName[:lEq] {
+				return false
+			}
+			rName, lName = rName[rEq+1:], lName[lEq+1:]
+			if rName == lName {
+				continue
+			}
+		}
+		if kind == "amqp" && matchAMQPAppMadeName(rName, lName) {
+			continue
+		}
+		v, _ := dynamicval.MatchTableNameVerdict(rName, lName, tOpts)
+		if v == dynamicval.VerdictDifferent {
+			return false
+		}
+	}
+	return true
+}
+
+func matchAMQPAppMadeName(rec, live string) bool {
+	if rec == live {
+		return true
+	}
+	rSlash := strings.IndexByte(rec, '/')
+	lSlash := strings.IndexByte(live, '/')
+	if rSlash >= 0 && lSlash >= 0 {
+		return matchAMQPAppMadeSegment(rec[:rSlash], live[:lSlash]) &&
+			matchAMQPAppMadeSegment(rec[rSlash+1:], live[lSlash+1:])
+	}
+	if rSlash >= 0 || lSlash >= 0 {
+		return false
+	}
+	return matchAMQPAppMadeSegment(rec, live)
+}
+
+func matchAMQPAppMadeSegment(a, b string) bool {
+	if a == b {
+		return true
+	}
+	// Spring Cloud Stream / RabbitMQ anonymous queue suffix:
+	// <prefix>.anonymous.<22 base64url chars>
+	const anonMark = ".anonymous."
+	if ia, ib := strings.LastIndex(a, anonMark), strings.LastIndex(b, anonMark); ia >= 0 && ia == ib && a[:ia] == b[:ib] {
+		sa, sb := a[ia+len(anonMark):], b[ib+len(anonMark):]
+		if isBase64URLTokenLen(sa, 22) && isBase64URLTokenLen(sb, 22) {
+			return true
+		}
+	}
+	// Kubernetes pod name suffix: <prefix>-<7..10 lower alnum rs-hash>-<5 lower alnum pod>
+	if pa, rsa, poda, okA := splitK8sPodQueueName(a); okA {
+		if pb, rsb, podb, okB := splitK8sPodQueueName(b); okB && pa == pb {
+			if isLowerAlnumLen(rsa, 7, 10) && isLowerAlnumLen(rsb, 7, 10) &&
+				isLowerAlnumLen(poda, 5, 5) && isLowerAlnumLen(podb, 5, 5) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isBase64URLTokenLen(s string, wantLen int) bool {
+	if len(s) != wantLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func splitK8sPodQueueName(s string) (prefix, rsHash, podHash string, ok bool) {
+	last := strings.LastIndexByte(s, '-')
+	if last <= 0 || last+1 >= len(s) {
+		return "", "", "", false
+	}
+	podHash = s[last+1:]
+	rem := s[:last]
+	prev := strings.LastIndexByte(rem, '-')
+	if prev <= 0 || prev+1 >= len(rem) {
+		return "", "", "", false
+	}
+	rsHash = rem[prev+1:]
+	prefix = rem[:prev]
+	return prefix, rsHash, podHash, true
+}
+
+func isLowerAlnumLen(s string, minLen, maxLen int) bool {
+	if len(s) < minLen || len(s) > maxLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// outsideRuleAViolatesSameThingGuard implements Guard (c) for BOTH reads and
+// writes: only answer with a recording of the same thing (same key, path,
+// table, collection, topic/queue, or statement), apart from dates and app-made
+// parts in the name (checked with shared dynamicval.MatchTableNameVerdict).
+func outsideRuleAViolatesSameThingGuard(recRaw, liveRaw []byte, opts dynamicval.Options, isRead bool) bool {
+	liveLogin := isGenericOutsideHandshakeOrLogin(liveRaw)
+	recLogin := isGenericOutsideHandshakeOrLogin(recRaw)
+	if liveLogin || recLogin {
+		return liveLogin != recLogin
+	}
+	if isRead && !isGenericReadRequest([][]byte{recRaw}) {
+		return true
+	}
+	liveT, okL := extractOutsideTarget(liveRaw)
+	if !okL {
+		return false
+	}
+	recT, okR := extractOutsideTarget(recRaw)
+	if !okR {
+		return true
+	}
+	if recT.kind != liveT.kind || recT.verb != liveT.verb {
+		return true
+	}
+	if len(liveT.targets) > 0 || len(recT.targets) > 0 {
+		if !outsideTargetsMatch(recT.targets, liveT.targets, liveT.kind, opts) {
+			return true
+		}
+	}
+	return false
+}
+
+type outsideReadFilterSlot struct {
+	key   string
+	field string
+	val   string
+}
+
+func extractOutsideReadFilterSlots(raw []byte) []outsideReadFilterSlot {
+	var slots []outsideReadFilterSlot
+	extractSQLQuotes := func(sql string) {
+		noComments := stripSQLCommentsPreserveQuotedIdents(sql, false)
+		pos := 0
+		for i := 0; i < len(noComments); i++ {
+			if noComments[i] == '\'' {
+				j := i + 1
+				for j < len(noComments) && noComments[j] != '\'' {
+					if noComments[j] == '\\' && j+1 < len(noComments) {
+						j += 2
+						continue
+					}
+					j++
+				}
+				if j < len(noComments) && j > i+1 {
+					slots = append(slots, outsideReadFilterSlot{
+						key: "sql#" + strconv.Itoa(pos),
+						val: strings.TrimSpace(noComments[i+1 : j]),
+					})
+					pos++
+					i = j
+				}
+			}
+		}
+	}
+	if q, ok := parseClickHouseNativeQuery(raw); ok {
+		extractSQLQuotes(q.sql)
+		if len(q.settings) > 0 {
+			keys := make([]string, 0, len(q.settings))
+			for k := range q.settings {
+				if !isClickHouseOrderOnlySetting(k) && !isClickHouseDiagnosticSetting(k) {
+					keys = append(keys, k)
+				}
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				slots = append(slots, outsideReadFilterSlot{
+					key:   "setting:" + k,
+					field: k,
+					val:   strings.TrimSpace(strings.Trim(q.settings[k], "'")),
+				})
+			}
+		}
+		if len(q.params) > 0 {
+			keys := make([]string, 0, len(q.params))
+			for k := range q.params {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				slots = append(slots, outsideReadFilterSlot{
+					key:   "param:" + k,
+					field: k,
+					val:   strings.TrimSpace(strings.Trim(q.params[k], "'")),
+				})
+			}
+		}
+	} else if cql, ok := extractCQLQueryString(raw); ok {
+		extractSQLQuotes(cql)
+	} else if utf8.Valid(raw) {
+		s := strings.TrimSpace(string(raw))
+		if len(s) > 0 && s[0] == '{' {
+			var obj map[string]any
+			if json.Unmarshal([]byte(s), &obj) == nil {
+				keys := make([]string, 0, len(obj))
+				for k := range obj {
+					switch k {
+					case "op", "action", "method", "cmd", "table", "collection", "key", "path", "topic", "index", "entity", "resource":
+						continue
+					}
+					if _, ok := obj[k].(string); ok {
+						keys = append(keys, k)
+					}
+				}
+				slices.Sort(keys)
+				for _, k := range keys {
+					sv, _ := obj[k].(string)
+					slots = append(slots, outsideReadFilterSlot{
+						key:   "json:" + k,
+						field: k,
+						val:   strings.TrimSpace(sv),
+					})
+				}
+			}
+		} else {
+			extractSQLQuotes(s)
+		}
+	}
+	return slots
+}
+
+type outsideRuleAPoolMetaEntry struct {
+	target outsideTarget
+	hasTgt bool
+	tmpl   string
+	slots  []outsideReadFilterSlot
+	recAt  time.Time
+}
+
+type outsideRuleAPoolMetaCache struct {
+	entries []outsideRuleAPoolMetaEntry
+}
+
+func getOutsideRuleAPoolMeta(allCands []*models.Mock, cachePtr **outsideRuleAPoolMetaCache) *outsideRuleAPoolMetaCache {
+	if cachePtr != nil && *cachePtr != nil {
+		return *cachePtr
+	}
+	c := &outsideRuleAPoolMetaCache{
+		entries: make([]outsideRuleAPoolMetaEntry, 0, len(allCands)),
+	}
+	for _, m := range allCands {
+		mRaw, ok := mockRecordedRawBounded(m)
+		if !ok {
+			continue
+		}
+		mT, okT := extractOutsideTarget(mRaw)
+		var recAt time.Time
+		if m != nil {
+			recAt = m.Spec.ReqTimestampMock
+		}
+		c.entries = append(c.entries, outsideRuleAPoolMetaEntry{
+			target: mT,
+			hasTgt: okT,
+			tmpl:   extractOutsideReadSQLTemplate(mRaw),
+			slots:  extractOutsideReadFilterSlots(mRaw),
+			recAt:  recAt,
+		})
+	}
+	if cachePtr != nil {
+		*cachePtr = c
+	}
+	return c
+}
+
+// outsideRuleAViolatesReadFilterOnlyOneGuard checks read filter/parameter
+// values by position after Guard (c) confirms the same statement/table/key:
+//   - If all differing places are app-made/dynamic per dynamicval
+//     (timestamps, epochs, UUIDs, NanoIDs, durations), allowed.
+//   - Otherwise, for every differing place i that dynamicval calls different:
+//     the live value must NOT be known from another recording
+//     (IsKnownRecordedValue), AND the pool must hold just ONE distinct
+//     recorded value at place i across recordings of this statement template.
+func outsideRuleAViolatesReadFilterOnlyOneGuard(recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options) bool {
+	if isGenericOutsideHandshakeOrLogin(liveRaw) {
+		return false
+	}
+	liveT, okL := extractOutsideTarget(liveRaw)
+	if !okL {
+		return false
+	}
+	recSlots := extractOutsideReadFilterSlots(recRaw)
+	liveSlots := extractOutsideReadFilterSlots(liveRaw)
+	if len(recSlots) != len(liveSlots) {
+		return true
+	}
+	if len(recSlots) == 0 {
+		return false
+	}
+	var diffIdxs []int
+	for i := range liveSlots {
+		if recSlots[i].key != liveSlots[i].key {
+			return true
+		}
+		if recSlots[i].val == liveSlots[i].val {
+			continue
+		}
+		// Skip pure numbers (e.g. epoch parameters, offsets) and values
+		// dynamicval recognizes as app-made/dynamic rather than different.
+		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
+			continue
+		}
+		v, _, _ := dynamicval.MatchFieldValueVerdict(liveSlots[i].field, recSlots[i].val, liveSlots[i].val, baseOpts)
+		if v != dynamicval.VerdictDifferent {
+			continue
+		}
+		diffIdxs = append(diffIdxs, i)
+	}
+	if len(diffIdxs) == 0 {
+		return false
+	}
+	// Never apply "only one value" when any differing live value is known from
+	// another recording.
+	if baseOpts.IsKnownRecordedValue != nil {
+		for _, di := range diffIdxs {
+			lv := liveSlots[di].val
+			if lv != "" && baseOpts.IsKnownRecordedValue(lv) {
+				return true
+			}
+		}
+	}
+	// Check per-place distinct recorded values at each differing place di
+	// across pre-parsed pool recordings for this statement/table/key template.
+	liveTmpl := extractOutsideReadSQLTemplate(liveRaw)
+	perPlace := make([]map[string]struct{}, len(diffIdxs))
+	for k, di := range diffIdxs {
+		perPlace[k] = map[string]struct{}{recSlots[di].val: {}}
+	}
+	meta := getOutsideRuleAPoolMeta(allCands, poolCache)
+	for _, entry := range meta.entries {
+		if !entry.hasTgt || entry.target.kind != liveT.kind || entry.target.verb != liveT.verb {
+			continue
+		}
+		mOpts := baseOpts
+		mOpts.RecordedAt = entry.recAt
+		if !outsideTargetsMatch(entry.target.targets, liveT.targets, liveT.kind, mOpts) {
+			continue
+		}
+		if liveTmpl != "" && entry.tmpl != liveTmpl {
+			continue
+		}
+		if len(entry.slots) != len(liveSlots) {
+			continue
+		}
+		keysMatch := true
+		for i := range liveSlots {
+			if entry.slots[i].key != liveSlots[i].key {
+				keysMatch = false
+				break
+			}
+		}
+		if !keysMatch {
+			continue
+		}
+		for k, di := range diffIdxs {
+			perPlace[k][entry.slots[di].val] = struct{}{}
+			if len(perPlace[k]) > 1 {
+				return true
+			}
+		}
+	}
+	for k := range diffIdxs {
+		if len(perPlace[k]) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+var ruleAYearMonthRe = regexp.MustCompile(`(^|[^0-9])(?:19|20)\d{2}[-_/](?:0[1-9]|1[0-2])($|[^0-9])`)
+
+func extractOutsideReadSQLTemplate(raw []byte) string {
+	var sql string
+	if q, ok := parseClickHouseNativeQuery(raw); ok {
+		sql = q.sql
+	} else if cql, ok := extractCQLQueryString(raw); ok {
+		sql = cql
+	} else if utf8.Valid(raw) {
+		s := strings.TrimSpace(string(raw))
+		if len(s) > 0 && s[0] != '{' {
+			sql = s
+		}
+	}
+	if sql == "" {
+		return ""
+	}
+	cleaned := stripSQLCommentsPreserveQuotedIdents(sql, true)
+	masked := maskOutsideTargetName(strings.Join(strings.Fields(cleaned), " "))
+	return ruleAYearMonthRe.ReplaceAllString(masked, "${1}<ym>${2}")
+}
