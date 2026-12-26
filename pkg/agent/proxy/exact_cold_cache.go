@@ -1361,12 +1361,23 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 		openTest = overrideOpenTest
 		skipNames = overrideSkip
 		explicitProcessKey = overrideProcessKey
-		if _, inOrder := cfg.orderSlot[openTest]; !inOrder && len(overrideSkip) > 0 {
+		if _, inOrder := cfg.orderSlot[openTest]; !inOrder {
+			if len(overrideSkip) == 0 {
+				// Live mock replay for a test absent from the recorded test
+				// order and owning no recordings must not borrow another
+				// test's recording from cold-cache.
+				return integrations.ColdCacheSet{}, false
+			}
+			resolved := false
 			for name := range overrideSkip {
 				if owner, _, ok := cfg.ownerOf(name); ok && owner != "" {
 					openTest = owner
+					resolved = true
 					break
 				}
+			}
+			if !resolved {
+				return integrations.ColdCacheSet{}, false
 			}
 		}
 	case v != nil:
