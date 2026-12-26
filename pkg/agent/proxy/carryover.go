@@ -83,10 +83,12 @@ type carryOverPool struct {
 const maxEvictedCarryMeta = 16384
 
 // carryEntry keeps the size charged at insert, so the release credits exactly
-// what was charged.
+// what was charged, and the test that originally owned the mock when filed
+// from a closing exact view (empty for non-exact window staging).
 type carryEntry struct {
-	mk   *models.Mock
-	size int
+	mk    *models.Mock
+	size  int
+	owner string
 }
 
 func newCarryOverPool() *carryOverPool {
@@ -139,6 +141,14 @@ type fileResult struct {
 // candidates in recorded order until the cap. Candidates already held, or held
 // by the per-test tree, are skipped.
 func (p *carryOverPool) file(candidates []*models.Mock, inTree map[carryKey]struct{}) fileResult {
+	return p.fileWithOwner(candidates, inTree, "")
+}
+
+// fileWithOwner is file recording owner as the originating test for each newly
+// filed candidate so later exact-serving consumes can attribute the claim to
+// the originating test (allowing that test's retry to release its own claim
+// while preventing overlapping siblings from double-serving the mock).
+func (p *carryOverPool) fileWithOwner(candidates []*models.Mock, inTree map[carryKey]struct{}, owner string) fileResult {
 	res := fileResult{kinds: map[models.Kind]struct{}{}}
 	sort.SliceStable(candidates, func(i, j int) bool { return recordedBefore(candidates[i], candidates[j]) })
 
@@ -179,7 +189,7 @@ func (p *carryOverPool) file(candidates []*models.Mock, inTree map[carryKey]stru
 		// candidate today comes from a staging's own slices, which marked it
 		// already; this keeps a future caller's mock from being stamped.
 		mk.MarkPooled()
-		p.byKey[k] = carryEntry{mk: mk, size: size}
+		p.byKey[k] = carryEntry{mk: mk, size: size, owner: owner}
 		if p.byName == nil {
 			p.byName = make(map[string][]*models.Mock)
 		}
@@ -203,16 +213,20 @@ func (p *carryOverPool) file(candidates []*models.Mock, inTree map[carryKey]stru
 	return res
 }
 
-// contains reports whether want is currently held in the carry-over tier.
-func (p *carryOverPool) contains(want *models.Mock) bool {
+// lookupHeld reports whether want is currently held in the carry-over tier
+// and returns the originating test name stored when it was filed.
+func (p *carryOverPool) lookupHeld(want *models.Mock) (string, bool) {
 	if p == nil || want == nil || want.Name == "" {
-		return false
+		return "", false
 	}
 	k := carryKeyOf(want)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byKey[k]
-	return ok && e.mk.Kind == want.Kind
+	if !ok || e.mk.Kind != want.Kind {
+		return "", false
+	}
+	return e.owner, true
 }
 
 // take removes the entry for want when it is the mock the caller means, and

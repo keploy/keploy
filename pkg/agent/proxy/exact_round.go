@@ -80,8 +80,11 @@ type roundState struct {
 	stagedSet uint64
 	// onceClaims holds the keys claimed in the current pass over the set
 	// (MockManager.ClaimOnce), reset under mu as each pass starts
-	// (MockManager.startPassLocked).
+	// (MockManager.startPassLocked). pass increments on each pass start so
+	// a closing test view from an earlier pass never re-files mocks into
+	// m.carry after a pass rewind.
 	onceClaims map[string]struct{}
+	pass       uint64
 	// seededRewinds is the count of consumed-history rewinds last handed to
 	// the manager (MockManager.SeedConsumedRewinds), and passRewinds the
 	// highest one handed since the last staging, set to seededRewinds by
@@ -512,7 +515,8 @@ func (m *MockManager) bumpStagingEpoch() {
 // last, once each, so what the pass claimed stays claimed.
 func (m *MockManager) startPassLocked() {
 	m.exact.round.onceClaims = nil
-	if m.carry != nil {
+	m.exact.round.pass++
+	if m.exact.view.Load() != nil && m.carry != nil {
 		m.carry.reset()
 	}
 }

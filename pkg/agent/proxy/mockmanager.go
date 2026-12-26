@@ -1247,6 +1247,10 @@ func (m *MockManager) ResetForReplaySession() {
 	if m.exact.view.Load() != nil {
 		m.installExact(&exactView{poolKey: models.PoolKeyNone, pool: map[string]struct{}{}})
 	}
+	if m.carry != nil {
+		m.carry.reset()
+	}
+	m.exact.piiMaskedCarry.Store(nil)
 
 	// The never-drained per-name consumption history belongs to ONE test set.
 	//
@@ -10563,24 +10567,21 @@ func (m *MockManager) getCarryOverMocksByKindIn(v *exactView, kind models.Kind) 
 }
 
 // filterCarryOverForView keeps carried-over mocks visible to v: entries v
-// shows directly (e.g. worker-scope carry-over mocks) plus unconsumed
-// models.IsCarryOver mocks carried forward from earlier closed exact tests,
-// excluding mocks owned by v itself, replaced, claimed, or already spent.
+// shows directly (ordered through v.keep for background/gap ordering) plus
+// unconsumed models.IsCarryOver mocks carried forward from earlier closed
+// exact tests, excluding mocks owned by v itself, replaced, claimed, or
+// already spent.
 func (m *MockManager) filterCarryOverForView(v *exactView, in []*models.Mock) []*models.Mock {
 	if v == nil || len(in) == 0 {
 		return in
 	}
-	out := make([]*models.Mock, 0, len(in))
+	out := v.keep(in)
+	if v.staging {
+		return out
+	}
 	windowed := v.test != ""
 	for _, mk := range in {
-		if mk == nil {
-			continue
-		}
-		if v.shows(mk) {
-			out = append(out, v.learned(mk))
-			continue
-		}
-		if v.staging || !models.IsCarryOver(mk) {
+		if mk == nil || v.shows(mk) || !models.IsCarryOver(mk) {
 			continue
 		}
 		if _, own := v.index[mk.Name]; own {
