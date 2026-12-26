@@ -177,6 +177,28 @@ var readsAhead = map[IntegrationType]bool{
 // request it read.
 func ReadsAhead(t IntegrationType) bool { return readsAhead[t] }
 
+// answersEveryRequest is the closed list of parsers whose replay answers every
+// request before reading the next (or explicitly clears the arrival stamp via
+// ResetCallArrival on one-way commands such as MySQL COM_STMT_CLOSE /
+// COM_STMT_SEND_LONG_DATA). Only connections served by a parser in this set
+// keep connection-level accept/first-read arrival timestamps; every other
+// parser (such as memcached noreply, quiet Couchbase commands, Pulsar ACK or
+// FLOW, or multiplexed/read-ahead parsers) can leave a prior request's Read
+// timestamp standing without a Write and therefore keeps MarkCallRound's time.
+var answersEveryRequest = map[IntegrationType]bool{
+	HTTP:        true,
+	MYSQL:       true,
+	POSTGRES_V1: true,
+	POSTGRES_V2: true,
+	POSTGRES_V3: true,
+	"redis":     true,
+}
+
+// AnswersEveryRequest reports whether parser t's replay answers every request
+// before reading the next (or resets the arrival stamp on one-way commands),
+// so connection-level arrival timestamps are safe across requests.
+func AnswersEveryRequest(t IntegrationType) bool { return answersEveryRequest[t] }
+
 // HoldsUnknown reports whether the requests a connection served by parser p,
 // of type t, holds cannot be told: t reads ahead and p does not mark them
 // (RequestHolding).
