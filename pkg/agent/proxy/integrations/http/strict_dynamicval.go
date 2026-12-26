@@ -84,6 +84,7 @@ type dynamicMatchCandidate struct {
 	equalClockDateWrongDist bool
 	hasNonDateOrTimeDiff    bool
 	hasMarkedNoiseExcuse    bool
+	workloadClaimDiffs      int
 	unclearField            string
 	unclearReason           string
 }
@@ -2355,7 +2356,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			if sourceELB != nil {
 				claimedELB = sourceELB
 			}
-			if cand.hasClockMismatch || cand.equalClockDateWrongDist || (cand.hasTimeDiff && !cand.allTimeDiffsExactTZ) {
+			if cand.hasClockMismatch || cand.equalClockDateWrongDist || (cand.hasTimeDiff && !cand.allTimeDiffsExactTZ) || cand.workloadClaimDiffs > 0 {
 				return false, nil
 			}
 			if canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount, sourceELB) {
@@ -2459,7 +2460,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			}
 			hasRightDistApp := func() bool {
 				for _, c := range appCands {
-					if !c.equalClockDateWrongDist {
+					if !c.equalClockDateWrongDist && c.workloadClaimDiffs == 0 {
 						return true
 					}
 				}
@@ -2965,6 +2966,30 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	normalizeMixedEqualLeaves(appCands)
 	normalizeMixedEqualLeaves(unclearCands)
 
+	narrowWorkloadClaimDiffs := func(cands []dynamicMatchCandidate) []dynamicMatchCandidate {
+		if len(cands) <= 1 {
+			return cands
+		}
+		minDiffs := cands[0].workloadClaimDiffs
+		for _, c := range cands[1:] {
+			if c.workloadClaimDiffs < minDiffs {
+				minDiffs = c.workloadClaimDiffs
+			}
+		}
+		var best []dynamicMatchCandidate
+		for _, c := range cands {
+			if c.workloadClaimDiffs == minDiffs {
+				best = append(best, c)
+			}
+		}
+		if len(best) > 0 && len(best) < len(cands) {
+			return best
+		}
+		return cands
+	}
+	appCands = narrowWorkloadClaimDiffs(appCands)
+	unclearCands = narrowWorkloadClaimDiffs(unclearCands)
+
 	if !n.noiseStrict && len(appCands)+len(unclearCands) > 1 && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
 		appCands, unclearCands = narrowDynamicCandsByWordSkeleton(ctx, mockDb, input, live, n, appCands, unclearCands, getLiveWordSkel(), wordScoreCache)
 	}
@@ -2994,6 +3019,23 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			if len(best) > 0 {
 				chosen = best
 			}
+		}
+	}
+	if len(chosen) > 1 {
+		minWorkloadDiffs := chosen[0].workloadClaimDiffs
+		for _, c := range chosen[1:] {
+			if c.workloadClaimDiffs < minWorkloadDiffs {
+				minWorkloadDiffs = c.workloadClaimDiffs
+			}
+		}
+		var bestWorkload []dynamicMatchCandidate
+		for _, c := range chosen {
+			if c.workloadClaimDiffs == minWorkloadDiffs {
+				bestWorkload = append(bestWorkload, c)
+			}
+		}
+		if len(bestWorkload) > 0 {
+			chosen = bestWorkload
 		}
 	}
 	// Look-alike clock recovery (newfirst): when a read call has no exact
@@ -3511,6 +3553,13 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					zap.String("mock", served.Name),
 					zap.String("field", cand.unclearField),
 					zap.String("reason", cand.unclearReason),
+					zap.Strings("fields", cand.fields))
+			}
+		} else if cand.workloadClaimDiffs > 0 {
+			if pairsTracker.EmitNoticeOnce("dynamicval_workload_token:" + route) {
+				h.Logger.Info("HTTP replay notice: served recording for another workload service-account token (reported once per set; values omitted)",
+					zap.String("route", route),
+					zap.String("mock", served.Name),
 					zap.Strings("fields", cand.fields))
 			}
 		} else if pairsTracker.EmitNoticeOnce("dynamicval_app_minted:" + route) {
@@ -4529,6 +4578,7 @@ type dynamicEvalState struct {
 	marks                   markedFieldChecker
 	colMatch                *httpWriteColMatcher
 	hasMarkedNoiseExcuse    bool
+	workloadClaimDiffs      int
 	unclearField            string
 	unclearReason           string
 	refusalReason           dynRefusalReason
@@ -5645,6 +5695,17 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	if isKeyEqualsPlainNumberPair(recVal, liveVal) {
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
+	if isWorkloadRoleSessionNameLongDigitPair(fieldPath, recVal, liveVal, opts) {
+		s.addField(fieldPath, recVal)
+		return true
+	}
+	if !opts.MockReplay &&
+		(fieldPath == "body" || strings.HasPrefix(fieldPath, "body.") || strings.HasPrefix(fieldPath, "header.")) &&
+		models.BothWorkloadTokens(recVal, liveVal) {
+		s.workloadClaimDiffs += countWorkloadTokenClaimDiffs(recVal, liveVal)
+		s.addField(fieldPath, recVal)
+		return true
+	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
 	case dynamicval.VerdictAppMinted:
@@ -5740,6 +5801,12 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 				}
 			}
 			return s.noteMarkedNoiseExcuse(fieldPath)
+		}
+		if leaf, ok := outsideLoginLeafKey(fieldPath); ok {
+			if leaf == "rolearn" || leaf == "role_arn" ||
+				(leaf == "role" && kind != dynamicval.KindMeasured && !strings.ContainsAny(recVal, " \t\r\n") && !strings.ContainsAny(liveVal, " \t\r\n")) {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
 		}
 		pathAppMinted := !movedTime && (fieldPath == "path" || strings.HasPrefix(fieldPath, "path.")) &&
 			isPathUUIDOrAppMintedPair(fieldPath, recVal, liveVal, opts)
@@ -5856,6 +5923,149 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	}
 }
 
+func decodeWorkloadJWTPayloadMap(rawToken string) (map[string]any, bool) {
+	v := strings.TrimSpace(rawToken)
+	if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
+		v = strings.TrimSpace(v[7:])
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return nil, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		payload, err = base64.URLEncoding.DecodeString(parts[1])
+	}
+	if err != nil || len(payload) < 2 || payload[0] != '{' {
+		return nil, false
+	}
+	var claims map[string]any
+	if json.Unmarshal(payload, &claims) != nil || claims == nil {
+		return nil, false
+	}
+	return claims, true
+}
+
+// countWorkloadTokenClaimDiffs returns the count (0..3) of differing ordering
+// claims (sub, iss, aud) between two Kubernetes workload tokens so candidates
+// with equal sub/iss/aud always rank ahead of differing workload tokens.
+func countWorkloadTokenClaimDiffs(recRaw, liveRaw string) int {
+	recClaims, ok1 := decodeWorkloadJWTPayloadMap(recRaw)
+	liveClaims, ok2 := decodeWorkloadJWTPayloadMap(liveRaw)
+	if !ok1 || !ok2 {
+		return 1
+	}
+	diffs := 0
+	for _, key := range []string{"sub", "iss", "aud"} {
+		rv, rOK := recClaims[key]
+		lv, lOK := liveClaims[key]
+		if !rOK && !lOK {
+			continue
+		}
+		if rOK != lOK {
+			diffs++
+			continue
+		}
+		rb, err1 := json.Marshal(rv)
+		lb, err2 := json.Marshal(lv)
+		if err1 != nil || err2 != nil || string(rb) != string(lb) {
+			diffs++
+		}
+	}
+	return diffs
+}
+
+// equalApartFromLongDigitRuns reports whether a and b differ exclusively in
+// contiguous ASCII digit runs of length >= minDigits while every non-digit byte
+// matches identically (e.g. aws-go-sdk-1735190001000000000 vs
+// aws-go-sdk-1735190009000000000).
+func equalApartFromLongDigitRuns(a, b string, minDigits int) bool {
+	if a == "" || b == "" || a == b {
+		return false
+	}
+	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
+	i, j := 0, 0
+	anyLongDiff := false
+	for i < len(a) && j < len(b) {
+		if isDigit(a[i]) && isDigit(b[j]) {
+			ai := i
+			for i < len(a) && isDigit(a[i]) {
+				i++
+			}
+			bj := j
+			for j < len(b) && isDigit(b[j]) {
+				j++
+			}
+			ra, lb := a[ai:i], b[bj:j]
+			if ra == lb {
+				continue
+			}
+			if len(ra) < minDigits || len(lb) < minDigits {
+				return false
+			}
+			anyLongDiff = true
+			continue
+		}
+		if a[i] != b[j] {
+			return false
+		}
+		i++
+		j++
+	}
+	return i == len(a) && j == len(b) && anyLongDiff
+}
+
+// isWorkloadRoleSessionNameLongDigitPair reports whether fieldPath is a body
+// RoleSessionName field whose recorded and live values differ solely in ASCII
+// digit runs of 10 or more digits (timestamp/nanosecond session suffixes) or
+// structured UUIDs with identical prefix, and the live value is not known from
+// the inbound request.
+func isWorkloadRoleSessionNameLongDigitPair(fieldPath, recVal, liveVal string, opts dynamicval.Options) bool {
+	if opts.MockReplay {
+		return false
+	}
+	if opts.IsKnownValue != nil && opts.IsKnownValue(liveVal) {
+		return false
+	}
+	leaf, ok := outsideLoginLeafKey(fieldPath)
+	if !ok || (leaf != "rolesessionname" && leaf != "role_session_name") {
+		return false
+	}
+	if dynamicval.IsUUID(recVal) && dynamicval.IsUUID(liveVal) {
+		return true
+	}
+	if len(recVal) > 36 && len(recVal) == len(liveVal) {
+		pre := len(recVal) - 36
+		if recVal[:pre] == liveVal[:pre] && (recVal[pre-1] == '-' || recVal[pre-1] == '_' || recVal[pre-1] == ':') &&
+			dynamicval.IsUUID(recVal[pre:]) && dynamicval.IsUUID(liveVal[pre:]) {
+			return true
+		}
+	}
+	return equalApartFromLongDigitRuns(recVal, liveVal, 10)
+}
+
+func isWorkloadTokenClaimsDiff(m *models.Mock, input *req, f strictField) bool {
+	if f.pattern != nil || f.clock || f.why == "" || !strings.HasPrefix(f.diff.Path, "body.") {
+		return false
+	}
+	rv := unquoteStrictDiffVal(f.diff.Expected)
+	lv := unquoteStrictDiffVal(f.diff.Actual)
+	if rv == "" && lv == "" && m != nil && m.Spec.HTTPReq != nil && input != nil {
+		key := strings.TrimPrefix(f.diff.Path, "body.")
+		if rf, err := url.ParseQuery(string(recordedBody(m.Spec.HTTPReq))); err == nil {
+			if vs := rf[key]; len(vs) == 1 {
+				rv = vs[0]
+			}
+		}
+		if lf, err := url.ParseQuery(string(input.body)); err == nil {
+			if vs := lf[key]; len(vs) == 1 {
+				lv = vs[0]
+			}
+		}
+	}
+	return models.BothWorkloadTokens(rv, lv)
+}
+
 func evalCandidateDynamicDiffs(
 	ctx context.Context,
 	input *req,
@@ -5938,6 +6148,10 @@ func evalCandidateDynamicDiffsWithMarksResult(
 	for _, f := range diffs {
 		path := f.diff.Path
 		if f.pattern != nil || f.clock || f.why != "" {
+			if !opts.MockReplay && isWorkloadTokenClaimsDiff(m, input, f) {
+				needRawBodyEval = true
+				continue
+			}
 			if st.marks.strictKnownActive && st.marks.allowsDiff(path, f.diff.Expected, f.diff.Actual) {
 				st.noteMarkedNoiseExcuse(path)
 				continue
@@ -6113,6 +6327,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		hasClockMismatch:        st.hasClockMismatch,
 		hasNonDateOrTimeDiff:    st.hasNonDateOrTimeDiff,
 		hasMarkedNoiseExcuse:    st.hasMarkedNoiseExcuse,
+		workloadClaimDiffs:      st.workloadClaimDiffs,
 		unclearField:            st.unclearField,
 		unclearReason:           st.unclearReason,
 	}, dynJudgeResult{kind: kind}

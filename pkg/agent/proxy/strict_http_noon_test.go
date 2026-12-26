@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -2080,6 +2081,261 @@ func TestStrictHTTP_Row97AndRow96_TwoUsersExtraBackgroundWriteNoPanicNoSwap(t *t
 				st2, b2, _ := sendDynamicRawHTTP(t, h, mm, rAnn)
 				if strings.Contains(b2, `"who":"bob"`) {
 					t.Fatalf("outside ann extra write stole bob's recording: %d %q", st2, b2)
+				}
+			})
+		})
+	}
+}
+
+func TestStrictHTTP_Row99_InTestLazyWorkloadTokenSignInAndUserRefusal(t *testing.T) {
+	makeJWT := func(claims map[string]any) string {
+		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+		raw, err := json.Marshal(claims)
+		if err != nil {
+			t.Fatalf("marshal claims: %v", err)
+		}
+		pay := base64.RawURLEncoding.EncodeToString(raw)
+		sig := base64.RawURLEncoding.EncodeToString([]byte("sig-" + pay[:8]))
+		return hdr + "." + pay + "." + sig
+	}
+
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := t0.Add(48 * time.Hour)
+
+	tokAPI1 := makeJWT(map[string]any{
+		"sub": "system:serviceaccount:shop:api",
+		"iss": "https://oidc.cluster-a.example",
+		"aud": []string{"sts.amazonaws.com"},
+		"iat": t0.Unix(),
+		"exp": t0.Add(time.Hour).Unix(),
+		"jti": "jti-api-1",
+	})
+	tokAPI2 := makeJWT(map[string]any{
+		"sub": "system:serviceaccount:shop:api",
+		"iss": "https://oidc.cluster-a.example",
+		"aud": []string{"sts.amazonaws.com"},
+		"iat": now.Unix(),
+		"exp": now.Add(time.Hour).Unix(),
+		"jti": "jti-api-2",
+	})
+	tokOther := makeJWT(map[string]any{
+		"sub": "system:serviceaccount:shop:other",
+		"iss": "https://oidc.cluster-a.example",
+		"aud": []string{"sts.amazonaws.com"},
+		"iat": now.Unix(),
+		"exp": now.Add(time.Hour).Unix(),
+		"jti": "jti-other-2",
+	})
+	tokCluster := makeJWT(map[string]any{
+		"sub": "system:serviceaccount:shop:api",
+		"iss": "https://oidc.cluster-b.example",
+		"aud": []string{"sts.alt.amazonaws.com"},
+		"iat": now.Unix(),
+		"exp": now.Add(time.Hour).Unix(),
+		"jti": "jti-cluster-2",
+		"kubernetes.io": map[string]any{
+			"namespace":      "shop",
+			"serviceaccount": map[string]any{"name": "api", "uid": "uid-cluster-b"},
+		},
+	})
+	tokUserAlice := makeJWT(map[string]any{
+		"sub": "alice",
+		"iss": "https://idp.example",
+		"aud": "shop-web",
+		"iat": t0.Unix(),
+		"exp": t0.Add(time.Hour).Unix(),
+	})
+	tokUserBob := makeJWT(map[string]any{
+		"sub": "bob",
+		"iss": "https://idp.example",
+		"aud": "shop-web",
+		"iat": now.Unix(),
+		"exp": now.Add(time.Hour).Unix(),
+	})
+
+	stageLazyTest := func(t *testing.T, tc string, mocks []*models.Mock, mockReplay bool) *MockManager {
+		t.Helper()
+		for _, m := range mocks {
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		if mockReplay {
+			mm.SetMockReplaySession(true)
+		}
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.SetMocksWithWindow(mocks, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: tc, Start: t0, End: t0.Add(5 * time.Minute)}})
+		mm.ServeExactTest(tc, mocks)
+		return mm
+	}
+
+	for _, mode := range []string{"0", "1"} {
+		t.Run("KEPLOY_PROVEN="+mode, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", mode)
+			h := httpint.New(zap.NewNop())
+
+			t.Run("awssts_lazy_api_other_cluster", func(t *testing.T) {
+				form := func(roleArn, sessionName, tok string) string {
+					v := url.Values{}
+					v.Set("Action", "AssumeRoleWithWebIdentity")
+					v.Set("Version", "2011-06-15")
+					v.Set("RoleArn", roleArn)
+					v.Set("RoleSessionName", sessionName)
+					v.Set("WebIdentityToken", tok)
+					return v.Encode()
+				}
+				const roleAPI = "arn:aws:iam::123456789012:role/shop-api"
+
+				for _, tc := range []struct {
+					name        string
+					recSession  string
+					tok         string
+					sessionName string
+					roleArn     string
+					mockReplay  bool
+					wantStatus  int
+				}{
+					{"api_fresh", "aws-go-sdk-1735190001000000000", tokAPI2, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusOK},
+					{"other_sa", "aws-go-sdk-1735190001000000000", tokOther, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusOK},
+					{"other_cluster", "aws-go-sdk-1735190001000000000", tokCluster, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusOK},
+					{"pod_name_session_unclear_served", "shop-api-7d9f8b6c5d-x2x4z", tokOther, "shop-api-7d9f8b6c5d-k8m2p", roleAPI, false, http.StatusOK},
+					{"base64_uuid_session_unclear_served", "MTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTEx", tokOther, "MjIyMjIyMjItMjIyMi00MjIyLTgyMjItMjIyMjIyMjIyMjIy", roleAPI, false, http.StatusOK},
+					{"short_hex_session_unclear_served", "session-a1b2c3d4", tokOther, "session-f9e8d7c6", roleAPI, false, http.StatusOK},
+					{"date_session_served", "etl-2026-12-24", tokOther, "etl-2026-12-26", roleAPI, false, http.StatusOK},
+					{"diff_role_arn_refused", "aws-go-sdk-1735190001000000000", tokOther, "aws-go-sdk-1735190009000000000", "arn:aws:iam::123456789012:role/shop-admin", false, http.StatusBadGateway},
+					{"workload_vs_human_refused", "aws-go-sdk-1735190001000000000", tokUserBob, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusBadGateway},
+					{"mock_replay_refused", "aws-go-sdk-1735190001000000000", tokOther, "aws-go-sdk-1735190009000000000", roleAPI, true, http.StatusBadGateway},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						m := makeDynHTTPMock("aws-lazy-"+tc.name, http.MethodPost, "sts.amazonaws.com", "/",
+							"application/x-www-form-urlencoded", form(roleAPI, tc.recSession, tokAPI1), `<AssumeRoleWithWebIdentityResponse/>`, t0.Add(time.Second))
+						m.Spec.HTTPReq.Header["Amz-Sdk-Invocation-Id"] = "11111111-1111-4111-8111-111111111111"
+						mm := stageLazyTest(t, "tc-aws-"+tc.name, []*models.Mock{m}, tc.mockReplay)
+						raw := makeRawReq(http.MethodPost, "sts.amazonaws.com", "/", "application/x-www-form-urlencoded",
+							form(tc.roleArn, tc.sessionName, tc.tok),
+							map[string]string{"Amz-Sdk-Invocation-Id": "22222222-2222-4222-8222-222222222222"})
+						st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+						if st != tc.wantStatus {
+							t.Fatalf("%s: got %d %q, want %d", tc.name, st, b, tc.wantStatus)
+						}
+					})
+				}
+			})
+
+			t.Run("azurewi_lazy_api_other_cluster", func(t *testing.T) {
+				form := func(clientID, tok string) string {
+					v := url.Values{}
+					v.Set("grant_type", "client_credentials")
+					v.Set("client_id", clientID)
+					v.Set("scope", "https://management.azure.com/.default")
+					v.Set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+					v.Set("client_assertion", tok)
+					return v.Encode()
+				}
+				recBody := form("app-client-1", tokAPI1)
+				for _, tc := range []struct {
+					name       string
+					clientID   string
+					tok        string
+					wantStatus int
+				}{
+					{"api_fresh", "app-client-1", tokAPI2, http.StatusOK},
+					{"other_sa", "app-client-1", tokOther, http.StatusOK},
+					{"other_cluster", "app-client-1", tokCluster, http.StatusOK},
+					{"diff_client_id_refused", "app-client-admin", tokOther, http.StatusBadGateway},
+					{"human_user_refused", "app-client-1", tokUserBob, http.StatusBadGateway},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						m := makeDynHTTPMock("az-lazy-"+tc.name, http.MethodPost, "login.microsoftonline.com", "/tenant/oauth2/v2.0/token",
+							"application/x-www-form-urlencoded", recBody, `{"access_token":"az-ok"}`, t0.Add(time.Second))
+						m.Spec.HTTPReq.Header["X-Ms-Client-Request-Id"] = "11111111-1111-4111-8111-111111111111"
+						mm := stageLazyTest(t, "tc-az-"+tc.name, []*models.Mock{m}, false)
+						raw := makeRawReq(http.MethodPost, "login.microsoftonline.com", "/tenant/oauth2/v2.0/token", "application/x-www-form-urlencoded",
+							form(tc.clientID, tc.tok),
+							map[string]string{"X-Ms-Client-Request-Id": "22222222-2222-4222-8222-222222222222"})
+						st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+						if st != tc.wantStatus {
+							t.Fatalf("%s: got %d %q, want %d", tc.name, st, b, tc.wantStatus)
+						}
+					})
+				}
+			})
+
+			t.Run("googlests_and_vaultk8s_lazy_and_user_jwt_refused", func(t *testing.T) {
+				// Google STS JSON body.
+				for _, tc := range []struct {
+					name       string
+					tok        string
+					wantStatus int
+				}{
+					{"gcp_api", tokAPI2, http.StatusOK},
+					{"gcp_other", tokOther, http.StatusOK},
+					{"gcp_cluster", tokCluster, http.StatusOK},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						recBody := fmt.Sprintf(`{"grant_type":"urn:ietf:params:oauth:grant-type:token-exchange","audience":"//iam.googleapis.com/projects/1/pools/p","subject_token":%q}`, tokAPI1)
+						liveBody := fmt.Sprintf(`{"grant_type":"urn:ietf:params:oauth:grant-type:token-exchange","audience":"//iam.googleapis.com/projects/1/pools/p","subject_token":%q}`, tc.tok)
+						m := makeDynHTTPMock("gcp-lazy-"+tc.name, http.MethodPost, "sts.googleapis.com", "/v1/token",
+							"application/json", recBody, `{"access_token":"gcp-ok"}`, t0.Add(time.Second))
+						mm := stageLazyTest(t, "tc-"+tc.name, []*models.Mock{m}, false)
+						raw := makeRawReq(http.MethodPost, "sts.googleapis.com", "/v1/token", "application/json", liveBody, nil)
+						if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != tc.wantStatus {
+							t.Fatalf("%s: got %d %q, want %d", tc.name, st, b, tc.wantStatus)
+						}
+					})
+				}
+
+				// Vault K8s JSON body: role change MUST stay refused; human JWT alice->bob MUST stay refused.
+				mVault := makeDynHTTPMock("vault-lazy", http.MethodPost, "vault.local", "/v1/auth/kubernetes/login",
+					"application/json", fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, tokAPI1), `{"auth":{"client_token":"v-ok"}}`, t0.Add(time.Second))
+				mmVault := stageLazyTest(t, "tc-vault-role", []*models.Mock{mVault}, false)
+				rawWrongRole := makeRawReq(http.MethodPost, "vault.local", "/v1/auth/kubernetes/login", "application/json",
+					fmt.Sprintf(`{"jwt":%q,"role":"shop-admin"}`, tokOther), nil)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mmVault, rawWrongRole); st != http.StatusBadGateway {
+					t.Fatalf("vault role change must refuse (502), got %d %q", st, b)
+				}
+				rawOtherSA := makeRawReq(http.MethodPost, "vault.local", "/v1/auth/kubernetes/login", "application/json",
+					fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, tokOther), nil)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mmVault, rawOtherSA); st != http.StatusOK {
+					t.Fatalf("vault other workload SA must serve 200, got %d %q", st, b)
+				}
+
+				// Real human user JWT (alice recorded vs bob live) MUST stay refused.
+				mUser := makeDynHTTPMock("user-jwt", http.MethodPost, "auth.local", "/v1/exchange",
+					"application/json", fmt.Sprintf(`{"assertion":%q,"scope":"orders"}`, tokUserAlice), `{"user":"alice"}`, t0.Add(time.Second))
+				mmUser := stageLazyTest(t, "tc-user-jwt", []*models.Mock{mUser}, false)
+				rawBob := makeRawReq(http.MethodPost, "auth.local", "/v1/exchange", "application/json",
+					fmt.Sprintf(`{"assertion":%q,"scope":"orders"}`, tokUserBob), nil)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mmUser, rawBob); st != http.StatusBadGateway {
+					t.Fatalf("human user JWT alice->bob must refuse (502), got %d %q", st, b)
+				}
+			})
+
+			t.Run("ordering_equal_sub_iss_aud_beats_differing_workload_token", func(t *testing.T) {
+				form := func(sessionName, tok string) string {
+					v := url.Values{}
+					v.Set("Action", "AssumeRoleWithWebIdentity")
+					v.Set("Version", "2011-06-15")
+					v.Set("RoleArn", "arn:aws:iam::123456789012:role/shop-api")
+					v.Set("RoleSessionName", sessionName)
+					v.Set("WebIdentityToken", tok)
+					return v.Encode()
+				}
+				// Record "other" FIRST and "api" SECOND so recorded order would pick "other"
+				// unless workloadClaimDiffs ranks equal sub/iss/aud ahead of differing sub.
+				mOther := makeDynHTTPMock("ord-other", http.MethodPost, "sts.amazonaws.com", "/",
+					"application/x-www-form-urlencoded", form("aws-go-sdk-1735190001000000000", tokOther), `{"picked":"other"}`, t0.Add(1*time.Second))
+				mAPI := makeDynHTTPMock("ord-api", http.MethodPost, "sts.amazonaws.com", "/",
+					"application/x-www-form-urlencoded", form("aws-go-sdk-1735190002000000000", tokAPI1), `{"picked":"api"}`, t0.Add(2*time.Second))
+				mm := stageLazyTest(t, "tc-order", []*models.Mock{mOther, mAPI}, false)
+				raw := makeRawReq(http.MethodPost, "sts.amazonaws.com", "/", "application/x-www-form-urlencoded",
+					form("aws-go-sdk-1735190009000000000", tokAPI2), nil)
+				st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+				if st != http.StatusOK || b != `{"picked":"api"}` {
+					t.Fatalf("equal sub/iss/aud must beat earlier differing workload token: got %d %q", st, b)
 				}
 			})
 		})
