@@ -947,6 +947,9 @@ func isKnownDateOrTimeForHTTP(val string, opts dynamicval.Options, inboundIdx *d
 	if isInboundKnownDateOrTime(inboundIdx, val) {
 		return true
 	}
+	if dynamicval.HasInboundLiveDate(val, opts) {
+		return true
+	}
 	if opts.IsKnownDate != nil && val != "" {
 		if opts.IsKnownDate(val) {
 			return true

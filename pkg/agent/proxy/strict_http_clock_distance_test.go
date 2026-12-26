@@ -706,7 +706,10 @@ func TestStrictHTTP_ClockDistanceVersion3NewYorkAndCrossZone(t *testing.T) {
 			h := httpint.New(zap.NewNop())
 			m0 := makeYMMock("ym-in-0", http.MethodGet, "query", "2026-11", `{"m":"n-1"}`, recAt, false)
 			m1 := makeYMMock("ym-in-1", http.MethodGet, "query", "2026-12", `{"m":"n0"}`, recAt.Add(time.Millisecond), false)
-			mm := stageClockYAMLMM(t, "ym-inbound", []*models.Mock{m0, m1}, nil, recAt, now, []string{"2026-12"})
+			mm := stageClockYAMLMM(t, "ym-inbound", []*models.Mock{m0, m1}, nil, recAt, now, &models.TestRequest{
+				Test:  "ym-inbound",
+				Parts: []models.TestRequestPart{{Name: "url", Recorded: "/ask?month=2026-12", Sent: "/ask?month=2026-12"}},
+			})
 			if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeYMReq(http.MethodGet, "query", "2026-12")); st != http.StatusOK || b != `{"m":"n0"}` {
 				t.Fatalf("inbound 2026-12 must keep equal n0, got %d %q", st, b)
 			}

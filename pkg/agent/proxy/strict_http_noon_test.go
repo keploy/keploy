@@ -771,10 +771,16 @@ func TestStrictHTTP_NoonWriteColumnVerdictsAndRedactedQueryGuard(t *testing.T) {
 
 		// Query read: ?day=25 recorded outside test, live asks ?day=26 -> 502.
 		mRead := makeDynHTTPMock("bare-day-read", http.MethodGet, "127.0.0.1:19090", "/g_http_day_other?day="+recDayNum, "", "", `{"row":"n0"}`, recAt)
+		mRead.TestModeInfo.IsFiltered = true
 		mRead.TestModeInfo.Lifetime = models.LifetimePerTest
-		mmRead := newDynamicMockManager(t, nil, []*models.Mock{mRead})
-		mmRead.SetTestOwnership("tc-bare-day-read", nil)
-		mmRead.SetExactTestWindows("tc-bare-day-read", []integrations.TestWindow{{Test: "tc-bare-day-read", Start: recAt.Add(time.Hour), End: recAt.Add(2 * time.Hour)}})
+		mmRead := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmRead.Close)
+		mmRead.SetExactMatching(true)
+		mmRead.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mmRead.SetMocksWithWindow([]*models.Mock{mRead}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mmRead.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-bare-day-read", Start: recAt.Add(10 * time.Minute), End: recAt.Add(20 * time.Minute)}})
+		mmRead.ServeExactTest("tc-bare-day-read", nil)
+		mmRead.ServeExactWorker([]string{mRead.Name})
 		rawRead := makeRawReq(http.MethodGet, "127.0.0.1:19090", "/g_http_day_other?day="+liveDayNum, "", "", nil)
 		if st, b, _ := sendDynamicRawHTTP(t, h, mmRead, rawRead); st != http.StatusBadGateway {
 			t.Fatalf("standalone query ?day=%s vs ?day=%s must refuse (502): got %d %q", recDayNum, liveDayNum, st, b)
@@ -782,10 +788,16 @@ func TestStrictHTTP_NoonWriteColumnVerdictsAndRedactedQueryGuard(t *testing.T) {
 
 		// URL-encoded form write: day=25 recorded outside test, live posts day=26 -> 502.
 		mWrite := makeDynHTTPMock("bare-day-write", http.MethodPost, "127.0.0.1:19090", "/g_http_day_other", "application/x-www-form-urlencoded", "day="+recDayNum, `{"row":"n0"}`, recAt)
+		mWrite.TestModeInfo.IsFiltered = true
 		mWrite.TestModeInfo.Lifetime = models.LifetimePerTest
-		mmWrite := newDynamicMockManager(t, nil, []*models.Mock{mWrite})
-		mmWrite.SetTestOwnership("tc-bare-day-write", nil)
-		mmWrite.SetExactTestWindows("tc-bare-day-write", []integrations.TestWindow{{Test: "tc-bare-day-write", Start: recAt.Add(time.Hour), End: recAt.Add(2 * time.Hour)}})
+		mmWrite := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmWrite.Close)
+		mmWrite.SetExactMatching(true)
+		mmWrite.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mmWrite.SetMocksWithWindow([]*models.Mock{mWrite}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mmWrite.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-bare-day-write", Start: recAt.Add(10 * time.Minute), End: recAt.Add(20 * time.Minute)}})
+		mmWrite.ServeExactTest("tc-bare-day-write", nil)
+		mmWrite.ServeExactWorker([]string{mWrite.Name})
 		rawWrite := makeRawReq(http.MethodPost, "127.0.0.1:19090", "/g_http_day_other", "application/x-www-form-urlencoded", "day="+liveDayNum, nil)
 		if st, b, _ := sendDynamicRawHTTP(t, h, mmWrite, rawWrite); st != http.StatusBadGateway {
 			t.Fatalf("standalone form day=%s vs day=%s must refuse (502): got %d %q", recDayNum, liveDayNum, st, b)
@@ -799,11 +811,19 @@ func TestStrictHTTP_NoonWriteColumnVerdictsAndRedactedQueryGuard(t *testing.T) {
 		h := httpint.New(zap.NewNop())
 
 		m := makeDynHTTPMock("out-inbound-day", http.MethodGet, "127.0.0.1:19090", "/f_http_req?day="+recDay, "", "", `{"row":"n-1"}`, recAt)
+		m.TestModeInfo.IsFiltered = true
 		m.TestModeInfo.Lifetime = models.LifetimePerTest
-		mm := newDynamicMockManager(t, nil, []*models.Mock{m})
-		mm.SetTestOwnership("tc-inbound-day", nil)
-		mm.SetExactTestWindows("tc-inbound-day", []integrations.TestWindow{{Test: "tc-inbound-day", Start: recAt.Add(time.Hour), End: recAt.Add(2 * time.Hour)}})
-		mm.SetInboundTestRequest(&models.TestRequest{
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.SetMocksWithWindow([]*models.Mock{m}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-inbound-day", Start: recAt.Add(10 * time.Minute), End: recAt.Add(20 * time.Minute)}})
+		mm.ServeExactTest("tc-inbound-day", nil)
+		mm.ServeExactWorker([]string{m.Name})
+		p := &Proxy{logger: zap.NewNop()}
+		p.setMockManager(mm)
+		p.SetInboundTestRequest(&models.TestRequest{
 			Test: "tc-inbound-day",
 			Parts: []models.TestRequestPart{{
 				Name:     "url",

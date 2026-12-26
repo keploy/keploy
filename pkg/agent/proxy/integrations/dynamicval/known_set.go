@@ -2273,6 +2273,7 @@ func (s *KnownSet) AddInboundTokensFromText(text string) {
 	}
 	extractKnownTokens(text, false, func(tok string) {
 		s.addBit(tok, originBitOutside|originBitInbound)
+		s.addInboundDaysFromValue(tok)
 	})
 	extractInboundFieldValuesFromText(text, func(fieldName, val string) {
 		s.addInboundFieldValueOnly(fieldName, val)

@@ -635,7 +635,7 @@ func (h *HTTP) strictReclaimWordStolenMock(
 		if !sameDestination(live, recordedDestination(m)) {
 			continue
 		}
-		if !outsideWriteWHOHeadersEqual(input, m, unmaskedN) {
+		if !wordReclaimWHOHeadersEqual(input, m, unmaskedN) {
 			continue
 		}
 		if cls, _, _ := classifyLoginForMock(input, m, unmaskedN); cls == loginOtherKnown {
@@ -732,7 +732,7 @@ func reclaimBodyDiffsAllowed(
 		if !strings.HasPrefix(f.diff.Path, "body.") {
 			if strings.HasPrefix(f.diff.Path, "header.") {
 				hk := strings.ToLower(strings.TrimPrefix(f.diff.Path, "header."))
-				if isOutsideWriteWHOHeader(hk) || mismatch.IsSensitiveKey(hk) {
+				if isWordReclaimWHOHeader(hk) || mismatch.IsSensitiveKey(hk) {
 					return false
 				}
 				continue
@@ -805,6 +805,47 @@ func reclaimBodyDiffsAllowed(
 		// real field name and without clearing opts.IndexIncomplete.
 		v, _, _ := dynamicval.MatchFieldValueVerdict(bare, recVal, liveVal, opts)
 		if v != dynamicval.VerdictAppMinted {
+			return false
+		}
+	}
+	return true
+}
+
+func isWordReclaimWHOHeader(lowerKey string) bool {
+	return isOutsideWriteTenantOrUserHeader(lowerKey) || isOutsideWriteCredentialHeader(lowerKey)
+}
+
+func wordReclaimWHOHeadersEqual(input *req, m *models.Mock, n strictNoise) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	recHdr := make(map[string]string, len(m.Spec.HTTPReq.Header))
+	for k, v := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(k)
+		if !isWordReclaimWHOHeader(lk) {
+			continue
+		}
+		if n.header[lk] && !isOutsideWriteCredentialHeader(lk) {
+			continue
+		}
+		recHdr[lk] = strings.TrimSpace(v)
+	}
+	liveHdr := make(map[string]string, len(input.header))
+	for k, vs := range input.header {
+		lk := strings.ToLower(k)
+		if !isWordReclaimWHOHeader(lk) {
+			continue
+		}
+		if n.header[lk] && !isOutsideWriteCredentialHeader(lk) {
+			continue
+		}
+		liveHdr[lk] = strings.TrimSpace(strings.Join(vs, ","))
+	}
+	if len(recHdr) != len(liveHdr) {
+		return false
+	}
+	for k, rv := range recHdr {
+		if lv, ok := liveHdr[k]; !ok || lv != rv {
 			return false
 		}
 	}
