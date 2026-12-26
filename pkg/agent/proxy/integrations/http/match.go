@@ -2003,6 +2003,41 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				if diag != nil && diag.answered != nil {
 					return false, nil, diag, nil
 				}
+				// Giant cohort (> 4,096 recordings on the route) found no exact
+				// fit: when the open test has resident mocks, run strictServeKnown
+				// on those resident mocks so dynamic matching and --mock-noise-detection
+				// learning still operate instead of silently refusing.
+				if !openOnly && !refusedOnly && !isDryMatch(matchCtx) {
+					var giantOpenPool []*models.Mock
+					if len(unfilteredMocks) > 0 && own != nil {
+						for _, m := range unfilteredMocks {
+							if own(m) {
+								giantOpenPool = append(giantOpenPool, m)
+							}
+						}
+					}
+					if len(giantOpenPool) > 0 {
+						gServed, gDiag, gRetry, gErr := h.strictServeKnown(matchCtx, input, giantOpenPool, comparedPool, mockDb, strict, statefulMocks, false, false, !fallbackOnly && !isDryMatch(matchCtx))
+						if errors.Is(gErr, errClaimPreempted) {
+							return false, nil, nil, nil
+						}
+						if gErr != nil {
+							return false, nil, nil, gErr
+						}
+						if gRetry {
+							continue
+						}
+						if gServed != nil {
+							return true, gServed, nil, nil
+						}
+						if gDiag != nil && gDiag.answered != nil {
+							return false, nil, gDiag, nil
+						}
+					}
+					if strict.noiseEngine != nil && strict.noiseEngine.DetectionEnabled() && !strict.noiseEngine.StrictEnabled() {
+						h.emitGiantCohortLearnNoticeOnce(mockDb, input)
+					}
+				}
 				okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(matchCtx, diag, refusedOrderPool)
 				if retryBg {
 					continue

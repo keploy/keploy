@@ -3955,6 +3955,11 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 		if len(hit.Spec.ReqBodyNoise) == 0 {
 			return nil, nil
 		}
+		if len(group) > 1 {
+			strictN := strictNoise{header: n.headers, url: n.url, noiseStrict: opts.NoiseStrict()}
+			group = preferHigherTextOverlapInTopTier(ctx, mockDb, input, liveDestination(ctx, input), group, owner, strictN)
+			hit = group[0]
+		}
 		// When the learned recording's eligible fixed prose words differ from
 		// the live body, yield to matchServing so word-skeleton ranking (and
 		// Part B reclaim tracking) decides the call across own and worker mocks.
