@@ -2859,7 +2859,7 @@ func pickExcusedMySQLMockWithOpts(
 			}
 			evaluated++
 			var tracker mysqlUnclearTracker
-			eval := wrapMySQLIdentityPrefixGuard(newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fn, attrNames, &tracker, rcLookup))
+			eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fn, attrNames, &tracker, rcLookup)
 			fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, true, &fn, eval, &tracker)
 			if !fit {
 				continue
@@ -3427,7 +3427,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 				continue
 			}
 			var tracker mysqlUnclearTracker
-			eval := wrapMySQLIdentityPrefixGuard(newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fnames, attrNames, &tracker, rcLookup))
+			eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fnames, attrNames, &tracker, rcLookup)
 			tableVerdict := dynamicval.VerdictAppMinted
 			tableUnclearReason := ""
 			tableOK := true

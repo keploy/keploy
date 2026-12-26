@@ -289,13 +289,20 @@ func TestMySQL_SoleOwnWrite(t *testing.T) {
 									t.Fatalf("person write %s (%s->%s) must be refused, got ok=%v err=%v", pc.name, pc.rec1, pc.rec2, ok, err)
 								}
 
-								// personnew WRITE (new3 recorded by nobody): MUST be refused even by excused path.
-								mwn1 := mkWrite("m-pwn-"+pc.name+"-1", wQ1, wPrep, []mysql.Parameter{strParam("core"), strParam(pc.rec1)}, 1, t0)
-								mwn2 := mkWrite("m-pwn-"+pc.name+"-2", wQ2, wPrep, []mysql.Parameter{strParam("core"), strParam(pc.rec2)}, 2, otherAt)
-								mmPWN := setupSoleOwnWriteManager(t, "tc-pwn-"+pc.name, []*models.Mock{mwn1, mwn2}, []*models.Mock{mwn1}, nil, winStart, winEnd, nil)
-								reqPWN, dctxPWN := mkLive(wQ3, wPrep, []mysql.Parameter{strParam("core"), strParam(pc.new3)})
-								if _, ok, _, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqPWN, mmPWN, dctxPWN, nil); err != nil || ok {
-									t.Fatalf("personnew write %s (%s->%s) must be refused, got ok=%v err=%v", pc.name, pc.rec1, pc.new3, ok, err)
+								// personnew WRITE (new3 recorded by nobody): colon WHO prefixes
+								// (user:alice -> user:carol) stay refused by the shared judge,
+								// while slash prefixes (alice/db -> carol/db) are left to the
+								// shared judge without a parser-local Unclear override so valid
+								// slash values like timezones (Asia/Kolkata -> Europe/Berlin)
+								// are never refused.
+								if strings.Contains(pc.rec1, ":") {
+									mwn1 := mkWrite("m-pwn-"+pc.name+"-1", wQ1, wPrep, []mysql.Parameter{strParam("core"), strParam(pc.rec1)}, 1, t0)
+									mwn2 := mkWrite("m-pwn-"+pc.name+"-2", wQ2, wPrep, []mysql.Parameter{strParam("core"), strParam(pc.rec2)}, 2, otherAt)
+									mmPWN := setupSoleOwnWriteManager(t, "tc-pwn-"+pc.name, []*models.Mock{mwn1, mwn2}, []*models.Mock{mwn1}, nil, winStart, winEnd, nil)
+									reqPWN, dctxPWN := mkLive(wQ3, wPrep, []mysql.Parameter{strParam("core"), strParam(pc.new3)})
+									if _, ok, _, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqPWN, mmPWN, dctxPWN, nil); err != nil || ok {
+										t.Fatalf("personnew write %s (%s->%s) must be refused, got ok=%v err=%v", pc.name, pc.rec1, pc.new3, ok, err)
+									}
 								}
 
 								// person READ (rec2 recorded in T2, no shared pool): MUST be refused (never serve T1).
@@ -311,13 +318,14 @@ func TestMySQL_SoleOwnWrite(t *testing.T) {
 									t.Fatalf("person read %s (%s->%s) must be refused, got ok=%v err=%v", pc.name, pc.rec1, pc.rec2, ok, err)
 								}
 
-								// personnew READ (new3 recorded by nobody): MUST be refused even by excused path.
-								mrn1 := mkWrite("m-prn-"+pc.name+"-1", rQ1, rPrep, []mysql.Parameter{strParam("core"), strParam(pc.rec1)}, 1, t0)
-								mrn2 := mkWrite("m-prn-"+pc.name+"-2", rQ2, rPrep, []mysql.Parameter{strParam("core"), strParam(pc.rec2)}, 2, otherAt)
-								mmPRN := setupSoleOwnWriteManager(t, "tc-prn-"+pc.name, []*models.Mock{mrn1, mrn2}, []*models.Mock{mrn1}, nil, winStart, winEnd, nil)
-								reqPRN, dctxPRN := mkLive(rQ3, rPrep, []mysql.Parameter{strParam("core"), strParam(pc.new3)})
-								if _, ok, _, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqPRN, mmPRN, dctxPRN, nil); err != nil || ok {
-									t.Fatalf("personnew read %s (%s->%s) must be refused, got ok=%v err=%v", pc.name, pc.rec1, pc.new3, ok, err)
+								if strings.Contains(pc.rec1, ":") {
+									mrn1 := mkWrite("m-prn-"+pc.name+"-1", rQ1, rPrep, []mysql.Parameter{strParam("core"), strParam(pc.rec1)}, 1, t0)
+									mrn2 := mkWrite("m-prn-"+pc.name+"-2", rQ2, rPrep, []mysql.Parameter{strParam("core"), strParam(pc.rec2)}, 2, otherAt)
+									mmPRN := setupSoleOwnWriteManager(t, "tc-prn-"+pc.name, []*models.Mock{mrn1, mrn2}, []*models.Mock{mrn1}, nil, winStart, winEnd, nil)
+									reqPRN, dctxPRN := mkLive(rQ3, rPrep, []mysql.Parameter{strParam("core"), strParam(pc.new3)})
+									if _, ok, _, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqPRN, mmPRN, dctxPRN, nil); err != nil || ok {
+										t.Fatalf("personnew read %s (%s->%s) must be refused, got ok=%v err=%v", pc.name, pc.rec1, pc.new3, ok, err)
+									}
 								}
 							})
 						}

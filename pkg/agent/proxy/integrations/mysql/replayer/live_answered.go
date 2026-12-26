@@ -16,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	mysqlutils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
+	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -2507,7 +2508,15 @@ func mysqlSQLAllTablesSchemaQualified(sqlStr string) bool {
 		return false
 	}
 	if !strings.Contains(trimmed, ".") {
-		up := strings.ToUpper(trimmed)
+		s := trimmed
+		for strings.HasPrefix(s, "/*") {
+			end := strings.Index(s[2:], "*/")
+			if end < 0 {
+				break
+			}
+			s = strings.TrimSpace(s[end+4:])
+		}
+		up := strings.ToUpper(s)
 		if !strings.HasPrefix(up, "SELECT") && !strings.HasPrefix(up, "(SELECT") {
 			return false
 		}

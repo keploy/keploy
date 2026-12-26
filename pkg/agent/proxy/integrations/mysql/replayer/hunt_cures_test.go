@@ -2,6 +2,7 @@ package replayer_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -183,6 +184,7 @@ func TestMySQL_SchemaQualifiedQueryIgnoresPooledConnectionDB(t *testing.T) {
 
 	const qualSQL = "SELECT db_name FROM platform.tenants WHERE host = 'a.example'"
 	const pingSQL = "SELECT 1"
+	const commentPingSQL = "/* health */ SELECT 1"
 	const unqualSQL = "SELECT db_name FROM tenants WHERE host = 'a.example'"
 
 	qualMock := nbMock("m-qual-platform", 1, models.LifetimePerTest,
@@ -191,10 +193,13 @@ func TestMySQL_SchemaQualifiedQueryIgnoresPooledConnectionDB(t *testing.T) {
 	pingMock := nbMock("m-ping-platform", 2, models.LifetimePerTest,
 		map[string]string{"connID": "c1", "database": "platform", "user": "app"},
 		t0.Add(1500*time.Millisecond), nbQueryReq(pingSQL), nbOKResp("pong", 0))
-	unqualMock := nbMock("m-unqual-platform", 3, models.LifetimePerTest,
+	commentPingMock := nbMock("m-cping-platform", 3, models.LifetimePerTest,
+		map[string]string{"connID": "c1", "database": "platform", "user": "app"},
+		t0.Add(1700*time.Millisecond), nbQueryReq(commentPingSQL), nbOKResp("pong-c", 0))
+	unqualMock := nbMock("m-unqual-platform", 4, models.LifetimePerTest,
 		map[string]string{"connID": "c1", "database": "platform", "user": "app"},
 		t0.Add(2*time.Second), nbQueryReq(unqualSQL), nbOKResp("tenant_a", 0))
-	tenantBMock := nbMock("m-tenant-b", 4, models.LifetimeSession,
+	tenantBMock := nbMock("m-tenant-b", 5, models.LifetimeSession,
 		map[string]string{"connID": "c2", "database": "tenant_b", "user": "app"},
 		t0.Add(3*time.Second), nbQueryReq("SELECT id FROM orders WHERE id = 1"), nbOKResp("order_b", 0))
 
@@ -206,14 +211,14 @@ func TestMySQL_SchemaQualifiedQueryIgnoresPooledConnectionDB(t *testing.T) {
 	})
 	mm.ServeExactPool(models.PoolKeyNone, nil)
 	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
-		for _, m := range []*models.Mock{qualMock, pingMock, unqualMock, tenantBMock} {
+		for _, m := range []*models.Mock{qualMock, pingMock, commentPingMock, unqualMock, tenantBMock} {
 			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
 				return nil
 			}
 		}
 		return nil
 	})
-	own := []*models.Mock{qualMock, pingMock, unqualMock}
+	own := []*models.Mock{qualMock, pingMock, commentPingMock, unqualMock}
 	mm.SetMocksWithWindow(own, []*models.Mock{tenantBMock}, t0, t0.Add(10*time.Second))
 	mm.ServeExactTest("tc-schema-qual", own)
 
@@ -226,10 +231,14 @@ func TestMySQL_SchemaQualifiedQueryIgnoresPooledConnectionDB(t *testing.T) {
 		t.Fatalf("schema-qualified query under USE tenant_b: want served, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
 	}
 
-	// Table-less pool check SELECT 1 MUST also be served despite USE tenant_b.
+	// Table-less pool checks (with or without leading comment) MUST also be served despite USE tenant_b.
 	respPing, okPing, missPing, errPing := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(pingSQL), mm, dc)
 	if errPing != nil || !okPing || respPing == nil {
 		t.Fatalf("table-less SELECT 1 under USE tenant_b: want served, got ok=%v resp=%v err=%v miss=%s", okPing, respPing, errPing, missPing)
+	}
+	respCPing, okCPing, missCPing, errCPing := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(commentPingSQL), mm, dc)
+	if errCPing != nil || !okCPing || respCPing == nil {
+		t.Fatalf("comment-prefixed SELECT 1 under USE tenant_b: want served, got ok=%v resp=%v err=%v miss=%s", okCPing, respCPing, errCPing, missCPing)
 	}
 
 	// Unqualified query on tenant_b MUST still be refused against platform recording.
@@ -297,6 +306,62 @@ func TestMySQL_OutsideBetweenTestsReadPrefersCurrentGapOverStartup(t *testing.T)
 		if err2 != nil || !ok2 || okRowsOf(resp2) != 200 {
 			t.Fatalf("gap-2 prepared read: want r2(200), got ok=%v rows=%d err=%v miss=%s", ok2, okRowsOf(resp2), err2, miss2)
 		}
+
+		// 4. Extra poll in gap 2 after both r0 and r2 are used: must stay on r2 (200), NOT revert to r0 (100).
+		resp3, ok3, miss3, err3 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+		if err3 != nil || !ok3 || okRowsOf(resp3) != 200 {
+			t.Fatalf("extra gap-2 prepared read: want r2(200), got ok=%v rows=%d err=%v miss=%s", ok3, okRowsOf(resp3), err3, miss3)
+		}
+	})
+
+	t.Run("prepared_execute_leftover_startup_does_not_beat_gap2", func(t *testing.T) {
+		const sqlText = "SELECT value FROM settings WHERE name = ?"
+		params := []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "limits"}}
+
+		r0a := mkAutoLearnExecMockWithAuth("r0a-startup", sqlText, params, 100, base.Add(1*time.Second), "shop", "app")
+		r0a.TestModeInfo.Lifetime = models.LifetimeSession
+		r0b := mkAutoLearnExecMockWithAuth("r0b-startup", sqlText, params, 100, base.Add(2*time.Second), "shop", "app")
+		r0b.TestModeInfo.Lifetime = models.LifetimeSession
+		r2 := mkAutoLearnExecMockWithAuth("r2-gap2", sqlText, params, 200, base.Add(28*time.Second), "shop", "app")
+		r2.TestModeInfo.Lifetime = models.LifetimeSession
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "t1", Start: w1Start, End: w1End},
+			{TestCase: "t2", Start: w2Start, End: w2End},
+			{TestCase: "t3", Start: w3Start, End: w3End},
+		})
+		pool := []*models.Mock{r0a, r0b, r2}
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range pool {
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, pool, models.BaseTime, w3End)
+		mm.ServeExactPool("startup", []string{r0a.Name, r0b.Name})
+
+		req, dctx := mkAutoLearnExecLiveWithAuth(1, sqlText, params, "shop", "app")
+		// Only 1 poll at start-up leaves r0b unused.
+		resp0, ok0, miss0, err0 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+		if err0 != nil || !ok0 || okRowsOf(resp0) != 100 {
+			t.Fatalf("startup prepared read: want r0a(100), got ok=%v rows=%d err=%v miss=%s", ok0, okRowsOf(resp0), err0, miss0)
+		}
+
+		mm.ServeExactTest("t1", nil)
+		mm.ServeExactPool("gap1", []string{r0a.Name, r0b.Name})
+		mm.ServeExactTest("t2", nil)
+		mm.ServeExactPool("gap2", []string{r0a.Name, r0b.Name, r2.Name})
+
+		// After t2, unused gap-2 recording r2(200) must beat leftover unused start-up r0b(100).
+		resp2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+		if err2 != nil || !ok2 || okRowsOf(resp2) != 200 {
+			t.Fatalf("gap-2 prepared read with leftover startup: want r2(200), got ok=%v rows=%d err=%v miss=%s", ok2, okRowsOf(resp2), err2, miss2)
+		}
 	})
 
 	t.Run("text_query", func(t *testing.T) {
@@ -344,6 +409,84 @@ func TestMySQL_OutsideBetweenTestsReadPrefersCurrentGapOverStartup(t *testing.T)
 		resp2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
 		if err2 != nil || !ok2 || okRowsOf(resp2) != 200 {
 			t.Fatalf("gap-2 text read: want r2(200), got ok=%v rows=%d err=%v miss=%s", ok2, okRowsOf(resp2), err2, miss2)
+		}
+	})
+
+	t.Run("lagging_poller_keeps_recorded_unused_order_prepared_and_text", func(t *testing.T) {
+		// Recorded: pending(1) and running(2) in gap after t1, done(3) in gap after t2.
+		// Replayed: 1 poll in gap1 -> pending(1), 1 poll in gap2 -> running(2), 1 poll in gap3 -> done(3).
+		for _, isText := range []bool{false, true} {
+			name := "prepared"
+			if isText {
+				name = "text"
+			}
+			t.Run(name, func(t *testing.T) {
+				const prepSQL = "SELECT status FROM export_job WHERE id = ?"
+				const textSQL = "SELECT status FROM export_job WHERE id = 7"
+				params := []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(7)}}
+				mk := func(id string, rows uint64, ts time.Time) *models.Mock {
+					var m *models.Mock
+					if isText {
+						m = mkAutoLearnQueryMock(id, textSQL, rows, ts)
+						m.Spec.Metadata["database"] = "shop"
+					} else {
+						m = mkAutoLearnExecMockWithAuth(id, prepSQL, params, rows, ts, "shop", "app")
+					}
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					return m
+				}
+				mPending := mk("m-poll-pending", 1, base.Add(16*time.Second))
+				mRunning := mk("m-poll-running", 2, base.Add(18*time.Second))
+				mDone := mk("m-poll-done", 3, base.Add(28*time.Second))
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "t1", Start: w1Start, End: w1End},
+					{TestCase: "t2", Start: w2Start, End: w2End},
+					{TestCase: "t3", Start: w3Start, End: w3End},
+				})
+				pool := []*models.Mock{mPending, mRunning, mDone}
+				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, m := range pool {
+						if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+							return nil
+						}
+					}
+					return nil
+				})
+				mm.SetMocksWithWindow(nil, pool, models.BaseTime, w3End)
+				var req mysql.Request
+				var dctx *wire.DecodeContext
+				if isText {
+					req, dctx = mkAutoLearnQueryLive(textSQL)
+					dctx.Database = "shop"
+				} else {
+					req, dctx = mkAutoLearnExecLiveWithAuth(1, prepSQL, params, "shop", "app")
+				}
+
+				mm.ServeExactTest("t1", nil)
+				mm.ServeExactPool("gap1", []string{mPending.Name, mRunning.Name})
+				r1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+				if err1 != nil || !ok1 || okRowsOf(r1) != 1 {
+					t.Fatalf("%s gap1: want pending(1), got ok=%v rows=%d err=%v miss=%s", name, ok1, okRowsOf(r1), err1, miss1)
+				}
+
+				mm.ServeExactTest("t2", nil)
+				mm.ServeExactPool("gap2", []string{mPending.Name, mRunning.Name, mDone.Name})
+				r2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+				if err2 != nil || !ok2 || okRowsOf(r2) != 2 {
+					t.Fatalf("%s gap2: want running(2) before done(3), got ok=%v rows=%d err=%v miss=%s", name, ok2, okRowsOf(r2), err2, miss2)
+				}
+
+				mm.ServeExactTest("t3", nil)
+				mm.ServeExactPool("gap3", []string{mPending.Name, mRunning.Name, mDone.Name})
+				r3, ok3, miss3, err3 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+				if err3 != nil || !ok3 || okRowsOf(r3) != 3 {
+					t.Fatalf("%s gap3: want done(3), got ok=%v rows=%d err=%v miss=%s", name, ok3, okRowsOf(r3), err3, miss3)
+				}
+			})
 		}
 	})
 }
@@ -414,4 +557,177 @@ func TestMySQL_SoleOwnCallRefusesStatusChangeAndAllowsCalendarSlashPrefix(t *tes
 			t.Fatalf("Friday/summary -> Saturday/summary must be served (11), got ok=%v rows=%d err=%v miss=%s", ok, okRowsOf(resp), err, miss)
 		}
 	})
+
+	t.Run("camelCase_orderStatus_lowercase_change_refused", func(t *testing.T) {
+		const prep = "UPDATE orders SET orderStatus = ? WHERE id = ?"
+		m1 := mkAutoLearnExecMockWithAuth("m-cst-1", prep, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "paid"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(7)},
+		}, 1, t0, "shop", "app")
+		m2 := mkAutoLearnExecMockWithAuth("m-cst-2", prep, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "shipped"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(7)},
+		}, 2, otherAt, "shop", "app")
+		mm := setupSoleOwnWriteManager(t, "tc-camel-status", []*models.Mock{m1, m2}, []*models.Mock{m1}, nil, winStart, winEnd, nil)
+		req, dctx := mkAutoLearnExecLiveWithAuth(1, prep, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "failed"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(7)},
+		}, "shop", "app")
+		if _, ok, _, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dctx, nil); err != nil || ok {
+			t.Fatalf("camelCase orderStatus paid->failed must be refused, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("timezone_and_prefixed_nanoid_served_not_refused", func(t *testing.T) {
+		const tzPrep = "INSERT INTO schedules (name, timezone) VALUES (?, ?)"
+		for _, liveTZ := range []string{"Europe/Berlin", "Etc/UTC"} {
+			mTZ := mkAutoLearnExecMockWithAuth("m-tz-1", tzPrep, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "nightly"},
+				{Type: uint16(mysql.FieldTypeString), Value: "Asia/Kolkata"},
+			}, 13, t0, "shop", "app")
+			mm := setupSoleOwnWriteManager(t, "tc-tz-"+liveTZ, []*models.Mock{mTZ}, []*models.Mock{mTZ}, nil, winStart, winEnd, nil)
+			req, dctx := mkAutoLearnExecLiveWithAuth(1, tzPrep, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "nightly"},
+				{Type: uint16(mysql.FieldTypeString), Value: liveTZ},
+			}, "shop", "app")
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dctx, nil)
+			if err != nil || !ok || okRowsOf(resp) != 13 {
+				t.Fatalf("timezone Asia/Kolkata -> %s must be served (13), got ok=%v rows=%d err=%v miss=%s", liveTZ, ok, okRowsOf(resp), err, miss)
+			}
+		}
+
+		const audPrep = "INSERT INTO audits (team, subject) VALUES (?, ?)"
+		for _, pair := range [][2]string{
+			{"user:V1StGXR8_Z5jdHi6B-myT", "user:W2TuHYS9_A6keIj7C-nzU"},
+			{"user:x7k2m9qa", "user:m4p8n2zc"},
+		} {
+			mAud := mkAutoLearnExecMockWithAuth("m-aud-1", audPrep, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "core"},
+				{Type: uint16(mysql.FieldTypeString), Value: pair[0]},
+			}, 15, t0, "shop", "app")
+			mm := setupSoleOwnWriteManager(t, "tc-aud-"+pair[0], []*models.Mock{mAud}, []*models.Mock{mAud}, nil, winStart, winEnd, nil)
+			req, dctx := mkAutoLearnExecLiveWithAuth(1, audPrep, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: "core"},
+				{Type: uint16(mysql.FieldTypeString), Value: pair[1]},
+			}, "shop", "app")
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dctx, nil)
+			if err != nil || !ok || okRowsOf(resp) != 15 {
+				t.Fatalf("prefixed opaque id %s -> %s must be served (15), got ok=%v rows=%d err=%v miss=%s", pair[0], pair[1], ok, okRowsOf(resp), err, miss)
+			}
+		}
+	})
+}
+
+// TestMySQL_OutsideSecondLookProperty200ChangedRequests verifies across 200
+// changed outside-of-test text and prepared requests (unrecorded tables, keys,
+// columns, extra/missing clauses, and shifted literals) that strict matching
+// never serves a request that released matching (ExactMatching=false) misses.
+func TestMySQL_OutsideSecondLookProperty200ChangedRequests(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	recQuery := mkAutoLearnQueryMock("m-prop-q1", "SELECT name FROM customers WHERE id = 101 AND region = 'us'", 1, base.Add(time.Second))
+	recQuery.Spec.Metadata["database"] = "shop"
+	recQuery.TestModeInfo.Lifetime = models.LifetimeSession
+
+	recExec := mkAutoLearnExecMockWithAuth("m-prop-e1", "SELECT balance FROM accounts WHERE id = ? AND currency = ?", []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeLongLong), Value: int64(501)},
+		{Type: uint16(mysql.FieldTypeString), Value: "USD"},
+	}, 2, base.Add(2*time.Second), "shop", "app")
+	recExec.TestModeInfo.Lifetime = models.LifetimeSession
+
+	mkMgr := func(exact bool) *proxy.MockManager {
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(exact)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "t1", Start: base.Add(10 * time.Second), End: base.Add(15 * time.Second)},
+		})
+		pool := []*models.Mock{recQuery.ShallowCopy(), recExec.ShallowCopy()}
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range pool {
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, pool, models.BaseTime, base.Add(15*time.Second))
+		if exact {
+			mm.ServeExactPool("startup", []string{recQuery.Name, recExec.Name})
+		}
+		return mm
+	}
+
+	// 100 changed text queries + 100 changed prepared executes = 200 cases.
+	for i := 0; i < 100; i++ {
+		var sqlText string
+		switch i % 5 {
+		case 0:
+			sqlText = fmt.Sprintf("SELECT name FROM customers WHERE id = %d AND region = 'us'", 1000+i)
+		case 1:
+			sqlText = fmt.Sprintf("SELECT name FROM unrecorded_tbl_%d WHERE id = 101", i)
+		case 2:
+			sqlText = fmt.Sprintf("SELECT name FROM customers WHERE id = 101 AND region = 'eu_%d'", i)
+		case 3:
+			sqlText = fmt.Sprintf("SELECT name FROM customers WHERE id = 101 AND region = 'us' AND tier = %d", i)
+		default:
+			sqlText = fmt.Sprintf("SELECT name FROM customers WHERE id = %d", 200+i)
+		}
+		req, dc := mkAutoLearnQueryLive(sqlText)
+		dc.Database = "shop"
+		_, relOK, _, relErr := replayer.MatchForTest(ctx, zap.NewNop(), req, mkMgr(false), dc)
+		if relErr != nil {
+			t.Fatalf("text case %d released err: %v", i, relErr)
+		}
+		_, strictOK, _, strictErr := replayer.MatchForTest(ctx, zap.NewNop(), req, mkMgr(true), dc)
+		if strictErr != nil {
+			t.Fatalf("text case %d strict err: %v", i, strictErr)
+		}
+		if !relOK && strictOK {
+			t.Fatalf("text case %d (%q): released missed but strict served", i, sqlText)
+		}
+	}
+
+	for i := 0; i < 100; i++ {
+		var stmtSQL string
+		var params []mysql.Parameter
+		switch i % 4 {
+		case 0:
+			stmtSQL = "SELECT balance FROM accounts WHERE id = ? AND currency = ?"
+			params = []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(9000 + i)},
+				{Type: uint16(mysql.FieldTypeString), Value: "USD"},
+			}
+		case 1:
+			stmtSQL = fmt.Sprintf("SELECT balance FROM unrecorded_acc_%d WHERE id = ? AND currency = ?", i)
+			params = []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(501)},
+				{Type: uint16(mysql.FieldTypeString), Value: "USD"},
+			}
+		case 2:
+			stmtSQL = "SELECT balance FROM accounts WHERE id = ? AND currency = ?"
+			params = []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(501)},
+				{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("CUR%d", i)},
+			}
+		default:
+			stmtSQL = "SELECT balance FROM accounts WHERE id = ?"
+			params = []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(501 + i)},
+			}
+		}
+		req, dc := mkAutoLearnExecLiveWithAuth(1, stmtSQL, params, "shop", "app")
+		_, relOK, _, relErr := replayer.MatchForTest(ctx, zap.NewNop(), req, mkMgr(false), dc)
+		if relErr != nil {
+			t.Fatalf("exec case %d released err: %v", i, relErr)
+		}
+		_, strictOK, _, strictErr := replayer.MatchForTest(ctx, zap.NewNop(), req, mkMgr(true), dc)
+		if strictErr != nil {
+			t.Fatalf("exec case %d strict err: %v", i, strictErr)
+		}
+		if !relOK && strictOK {
+			t.Fatalf("exec case %d (%q): released missed but strict served", i, stmtSQL)
+		}
+	}
 }

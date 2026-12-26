@@ -255,25 +255,6 @@ func pickMySQLSoleUnusedOwnCall(
 	return cand
 }
 
-// wrapMySQLIdentityPrefixGuard refuses VerdictUnclear matches when a differing
-// scalar value changes a slash/colon identity prefix (e.g. "alice/db" ->
-// "carol/db", "judy/cache" -> "oscar/cache", "user:alice" -> "user:carol"),
-// while never overriding VerdictAppMinted (UUIDs, timestamps, presigned URLs,
-// inbound pairs, base64 tokens).
-func wrapMySQLIdentityPrefixGuard(eval mysqlLeafEvaluator) mysqlLeafEvaluator {
-	if eval == nil {
-		return nil
-	}
-	return func(fieldPath, recVal, liveVal string) (dynamicval.Verdict, string) {
-		v, reason := eval(fieldPath, recVal, liveVal)
-		if v == dynamicval.VerdictUnclear && fieldPath != "body.query.template" &&
-			mysqlSoleCallHasChangedIdentityPrefix(recVal, liveVal) {
-			return dynamicval.VerdictDifferent, "identity_prefix_diff"
-		}
-		return v, reason
-	}
-}
-
 // mysqlSoleCallHasChangedIdentityPrefix reports whether recVal and liveVal are
 // slash- or colon-scoped values whose leading segment changes a principal or
 // names a WHO/identity noun:
@@ -800,6 +781,9 @@ func mysqlSoleWriteAllowsPlainAlphaDiff(
 	if isMySQLSoleWriteAmountOrNumericCol(colName) || isMySQLSoleWriteEnumOrStatusCol(colName) {
 		return false
 	}
+	if mysqlSoleCallHasChangedIdentityPrefix(recVal, liveVal) {
+		return false
+	}
 	rCmp, lCmp := recVal, liveVal
 	if rColon, lColon := strings.IndexByte(recVal, ':'), strings.IndexByte(liveVal, ':'); rColon > 0 && lColon > 0 {
 		rHead, lHead := recVal[:rColon], liveVal[:lColon]
@@ -955,7 +939,7 @@ func isMySQLSoleWriteEnumOrStatusCol(colName string) bool {
 		"access":
 		return true
 	}
-	for _, suf := range []string{"_status", "_state", "_stage", "_type", "_kind", "_role", "_mode", "_code"} {
+	for _, suf := range []string{"status", "state", "stage", "type", "_kind", "_role", "_mode", "_code"} {
 		if strings.HasSuffix(s, suf) {
 			return true
 		}

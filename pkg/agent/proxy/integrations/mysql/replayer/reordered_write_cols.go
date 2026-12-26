@@ -1366,11 +1366,7 @@ func pickReorderedMySQLWriteMockWithStop(
 							return reordRCLookup(canonSlot, f, lv, callOpts)
 						}
 					}
-					v, r := evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx, fn, rVal, lVal, opts, &tracker, rcCheck)
-					if v == dynamicval.VerdictUnclear && mysqlSoleCallHasChangedIdentityPrefix(rVal, lVal) {
-						return dynamicval.VerdictDifferent, "identity_prefix_diff"
-					}
-					return v, r
+					return evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx, fn, rVal, lVal, opts, &tracker, rcCheck)
 				}
 				var fv dynamicval.Verdict
 				var fr string
@@ -1520,11 +1516,7 @@ func pickReorderedMySQLWriteMockWithStop(
 							return reordRCLookup(canonSlot, f, lv, callOpts)
 						}
 					}
-					v, r := evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx, fn, rVal, lVal, opts, &tracker, rcCheck)
-					if v == dynamicval.VerdictUnclear && mysqlSoleCallHasChangedIdentityPrefix(rVal, lVal) {
-						return dynamicval.VerdictDifferent, "identity_prefix_diff"
-					}
-					return v, r
+					return evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx, fn, rVal, lVal, opts, &tracker, rcCheck)
 				}
 				var fv dynamicval.Verdict
 				var fr string

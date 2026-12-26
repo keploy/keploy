@@ -2597,15 +2597,6 @@ func autoLearnLiveValueKnown(
 		if isMySQLIdentityFieldName(colName) {
 			return true
 		}
-		if recMap != nil {
-			if rv, _, rFound := unwrapAutoLearnTypedEnvelope(recMap, dotted); rFound {
-				recStr := autoLearnDisplayString(autoLearnDecodeWireString(rv))
-				liveStr := autoLearnDisplayString(v)
-				if mysqlSoleCallHasChangedIdentityPrefix(recStr, liveStr) {
-					return true
-				}
-			}
-		}
 		if len(jsonPathParamTargets) > 0 {
 			if rest, ok := strings.CutPrefix(logicalPath, "body.parameters."); ok {
 				if dot := strings.IndexByte(rest, '.'); dot > 0 {

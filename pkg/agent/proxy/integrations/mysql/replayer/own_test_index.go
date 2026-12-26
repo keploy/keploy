@@ -1840,7 +1840,7 @@ func tryMySQLOwnTestIndexFastPath(
 		}
 		var tracker mysqlUnclearTracker
 		rcLookup := ensureRCLookup()
-		eval := wrapMySQLIdentityPrefixGuard(newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fnames, attrNames, &tracker, rcLookup))
+		eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fnames, attrNames, &tracker, rcLookup)
 		fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, true, &fnames, eval, &tracker)
 		if !fit {
 			if checkNoiseAllowed() {

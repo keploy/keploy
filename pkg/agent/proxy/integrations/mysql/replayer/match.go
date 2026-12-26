@@ -1365,23 +1365,6 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		open, gapsKnown = windowIndex.RecordedWindowIndex(opened)
 		if windowActive {
 			ownGap, otherGap = open-1, open
-		} else if outside && gapsKnown {
-			placer, ok := mockDb.(integrations.RunPlacer)
-			if (!ok || placer == nil) && unwrapMySQLRootMockDb(mockDb) != nil {
-				placer, ok = unwrapMySQLRootMockDb(mockDb).(integrations.RunPlacer)
-			}
-			if ok && placer != nil {
-				rp := placer.RunPlace()
-				if rp.Reached > 0 {
-					if rp.Reached%2 == 0 {
-						endedIdx := (rp.Reached - 2) / 2
-						ownGap, otherGap = endedIdx, endedIdx+1
-					} else {
-						openIdx := (rp.Reached - 1) / 2
-						ownGap, otherGap = openIdx, openIdx-1
-					}
-				}
-			}
 		}
 	}
 	outsideGapRank := func(mk *models.Mock) int {
@@ -1399,10 +1382,28 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		}
 		return 2
 	}
+	pastFirstTest := false
+	if outside && !windowActive && gapsKnown {
+		placer, ok := mockDb.(integrations.RunPlacer)
+		if (!ok || placer == nil) && unwrapMySQLRootMockDb(mockDb) != nil {
+			placer, ok = unwrapMySQLRootMockDb(mockDb).(integrations.RunPlacer)
+		}
+		if ok && placer != nil && placer.RunPlace().Reached > 0 {
+			pastFirstTest = true
+		}
+	}
 	outsideGapEffRank := func(mk *models.Mock) int {
-		rank := outsideGapRank(mk)
 		if outside && mk != nil && mk.Name != "" && isMySQLOutsideMockUsed(mockDb, mk.Name) {
-			return rank + 3
+			return 3
+		}
+		rank := outsideGapRank(mk)
+		if pastFirstTest && gapsKnown && mk != nil {
+			if gap, known := windowIndex.RecordedWindowIndex(mk.Spec.ReqTimestampMock); known {
+				if gap >= 0 {
+					return 1
+				}
+				return 2
+			}
 		}
 		return rank
 	}
@@ -2477,7 +2478,6 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		// genuinely reusable single-recording query.
 		queryExactResp *mysql.Response
 		queryExactMock *models.Mock
-		queryExactRank int
 
 		// queryUnowned is set at a COM_QUERY's first exact match the open
 		// test does not own, under exact serving: the walk stops there.
@@ -3139,14 +3139,6 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								queryExactResp, queryExactMock = &mock.Spec.MySQLResponses[0], mock
 							}
 							queryUnowned = true
-						case outside && gapsKnown:
-							rank := outsideGapEffRank(mock)
-							if queryExactMock == nil || rank < queryExactRank {
-								queryExactResp, queryExactMock, queryExactRank = &mock.Spec.MySQLResponses[0], mock, rank
-								if rank == 0 && !isAhead(mock) {
-									matchedResp, matchedMock, queryMatched = queryExactResp, queryExactMock, true
-								}
-							}
 						default:
 							candOnBound := !waitsForBound(mock)
 							candTxOk := txAgrees(mock)
@@ -4031,7 +4023,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		queryReorderedCands = nil
 		prepReorderedCands = nil
 		execReorderedCands = nil
-		queryExactResp, queryExactMock, queryExactRank = nil, nil, 0
+		queryExactResp, queryExactMock = nil, nil
 		unknownStatements = nil
 		mysqlCandidates = 0
 		gate.resetDiagnostics()
