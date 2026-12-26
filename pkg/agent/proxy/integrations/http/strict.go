@@ -580,6 +580,23 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					return dynServed, nil, false, nil
 				}
 			}
+			if len(markedExactFits) > 0 {
+				var nonConflicting []*models.Mock
+				for _, m := range markedExactFits {
+					if !prevRepeatDateConflicts(consumedEq, m) {
+						nonConflicting = append(nonConflicting, m)
+					}
+				}
+				if len(nonConflicting) > 0 {
+					served, answered, retry, err := h.strictServeFits(ctx, input, live, nonConflicting, ownedBy(ctx), mockDb, n, statefulMocks)
+					if answered != nil {
+						return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+					}
+					if served != nil || retry || err != nil {
+						return served, nil, retry, err
+					}
+				}
+			}
 			return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 		}
 		// Door order: an exact background/start-up recording (when not already

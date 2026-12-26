@@ -591,4 +591,27 @@ func TestStrictHTTP_ClockDistanceVersion3NewYorkAndCrossZone(t *testing.T) {
 			t.Fatalf("utc call 2: got %d %q, want 200 D-1", st, b)
 		}
 	})
+
+	// Repeated outside/worker dated write with keploy.yml body noise on seq
+	// must still serve the remaining same-day noise-matched recording (w2)
+	// while refusing a different-day recording.
+	t.Run("outside_dated_write_repeat_preserves_marked_same_day_fit", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 18, 9, 1, 0, nyLoc)
+		now := time.Date(2026, 12, 25, 19, 25, 15, 0, nyLoc)
+		h := httpint.New(zap.NewNop())
+		w1 := makeDynHTTPMock("w-marked-1", http.MethodPut, "127.0.0.1:19090", "/t_sync/2026-12-25", "application/json", `{"date":"2026-12-25","seq":1}`, `{"served":"w1"}`, recAt)
+		w2 := makeDynHTTPMock("w-marked-2", http.MethodPut, "127.0.0.1:19090", "/t_sync/2026-12-25", "application/json", `{"date":"2026-12-25","seq":2}`, `{"served":"w2"}`, recAt.Add(time.Millisecond))
+		w2.Spec.ReqBodyNoise = map[string][]string{"body.seq": {}}
+		mm := stageClockYAMLMM(t, "ny-marked-writeout", nil, []*models.Mock{w1, w2}, recAt, now, nil)
+		raw := makeRawReq(http.MethodPut, "127.0.0.1:19090", "/t_sync/2026-12-25", "application/json", `{"date":"2026-12-25","seq":1}`, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusOK || b != `{"served":"w1"}` {
+			t.Fatalf("call 1: got %d %q, want 200 w1", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusOK || b != `{"served":"w2"}` {
+			t.Fatalf("call 2 (marked same-day w2): got %d %q, want 200 w2", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusBadGateway {
+			t.Fatalf("call 3 (exhausted): got %d %q, want 502 refused", st, b)
+		}
+	})
 }
