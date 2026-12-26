@@ -210,6 +210,9 @@ func (h *HTTPResp) UnmarshalYAML(node *yamlLib.Node) error {
 	}
 	h.Body = body
 	h.StreamBody = streamChunks
+	if h.Marks != nil && len(h.StreamBody) > 0 && detectStreamBodyKind(h.Header) == streamBodyKindSSE {
+		remapLegacyUnspacedSSEMarks(h.Marks, h.StreamBody, len(h.Body))
+	}
 
 	return nil
 }
@@ -510,8 +513,10 @@ func encodeStreamChunksNode(chunks []HTTPStreamChunk) *yamlLib.Node {
 // a recording of it splits it again (MarshalYAML). So the body is written as
 // a wire that splits back into the frames: an SSE value of more than one line
 // (an event's data lines, which a read joins) is one line of its field each,
-// a value that starts with a space gets the one space a read takes off, and a
-// last line that is blank ends in its newline.
+// non-empty SSE field values carry a single space after ':' (so a value that
+// starts with a space gets two spaces after ':', keeping the leading space
+// after the one space a read strips), empty field values omit trailing space,
+// and a last line that is blank ends in its newline.
 func streamChunksToLegacyBody(chunks []HTTPStreamChunk, kind streamBodyKind) string {
 	if len(chunks) == 0 {
 		return ""
@@ -519,7 +524,7 @@ func streamChunksToLegacyBody(chunks []HTTPStreamChunk, kind streamBodyKind) str
 
 	switch kind {
 	case streamBodyKindSSE:
-		// Reconstruct SSE wire format: each frame is a block of "key:value" lines
+		// Reconstruct SSE wire format: each frame is a block of "key: value" lines
 		// separated by \n, and each frame ends in a blank line.
 		frames := make([]string, 0, len(chunks))
 		for _, chunk := range chunks {
@@ -614,14 +619,20 @@ func sseFrame(chunk HTTPStreamChunk) string {
 // appendSSEFieldLines appends an SSE field's lines to lines: prefix (its
 // name and ':', or ':' alone for a comment) and each line of value, so a
 // value of more than one line never reads back as a field of its own, or as
-// the end of its frame (an empty line). A field the parse takes a space off
-// (spaced) keeps a value that starts with one: it is written after one more.
-// Only data lines join when read: a value of more than one line in a field of
-// another name, which no SSE wire carries, reads back as a field per line.
+// the end of its frame (an empty line). For regular fields (spaced == true),
+// every non-empty line is written with the standard single space after ':'
+// (which preserves both client prefix checks like "data: " and values that
+// themselves start with a space, since WHATWG SSE parsing strips one optional
+// leading space after ':'). Empty lines omit trailing whitespace.
 func appendSSEFieldLines(lines []string, prefix, value string, spaced bool) []string {
 	for _, line := range strings.Split(value, "\n") {
-		if spaced && strings.HasPrefix(line, " ") {
-			line = " " + line
+		if spaced {
+			if line == "" {
+				lines = append(lines, prefix)
+			} else {
+				lines = append(lines, prefix+" "+line)
+			}
+			continue
 		}
 		lines = append(lines, prefix+line)
 	}

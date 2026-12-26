@@ -126,10 +126,10 @@ func TestRecordKeepsAMarkPerWriteOfAnSSEStream(t *testing.T) {
 			t.Errorf("frame %d ts = %v, want its write's %v", i, f.TS, markAt(i+1))
 		}
 	}
-	// The frames read back as "data:a" (the parse took the space off): the
-	// marks are on that body, not the recorded one.
-	wantMarks(t, back.Marks, markAt(1), w(8, 1), w(16, 2), w(len(back.Body), 3))
-	for i, piece := range []string{"data:a\n\n", "data:b\n\n", "data:c\n\n"} {
+	// The frames read back with the standard single space after "data:":
+	// the marks index that body (same length as the recorded stream).
+	wantMarks(t, back.Marks, markAt(1), w(9, 1), w(18, 2), w(len(back.Body), 3))
+	for i, piece := range []string{"data: a\n\n", "data: b\n\n", "data: c\n\n"} {
 		start := 0
 		if i > 0 {
 			start = back.Marks.Writes[i-1].Offset

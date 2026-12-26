@@ -79,7 +79,7 @@ func TestReplay_AnSSEAnswerIsServedAsItsClientReadItAtRecord(t *testing.T) {
 		{"cut inside its last event", "data: a\n\ndata: b", []string{"a"}, "data: a\n\ndata: b"},
 		{"cut after its last event's line", "data: a\n\ndata: b\n", []string{"a"}, "data: a\n\ndata: b\n"},
 		{"cut before its [DONE] ended", "data: a\n\ndata: [DONE]", []string{"a"}, "data: a\n\ndata: [DONE]"},
-		{"its last event ended", "data: a\n\ndata: [DONE]\n\n", []string{"a", "[DONE]"}, "data:a\n\ndata:[DONE]\n\n"},
+		{"its last event ended", "data: a\n\ndata: [DONE]\n\n", []string{"a", "[DONE]"}, "data: a\n\ndata: [DONE]\n\n"},
 	} {
 		eitherSwitch(t, c.name, func(t *testing.T) {
 			if got := sseDataDispatched(c.wire); !reflect.DeepEqual(got, c.events) {

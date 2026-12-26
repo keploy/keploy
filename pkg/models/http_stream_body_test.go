@@ -44,8 +44,8 @@ timestamp: 2026-02-23T11:17:07.57090625Z
 	assert.Equal(t, "data", got.StreamBody[1].Data[2].Key)
 	assert.Equal(t, "1", got.StreamBody[1].Data[0].Value)
 	assert.Contains(t, got.Body, ":heartbeat")
-	assert.Contains(t, got.Body, "id:1")
-	assert.Contains(t, got.Body, `data:{"ok":true}`)
+	assert.Contains(t, got.Body, "id: 1")
+	assert.Contains(t, got.Body, `data: {"ok":true}`)
 }
 
 func TestHTTPResp_UnmarshalYAML_StreamingRawBody(t *testing.T) {
@@ -598,11 +598,11 @@ func TestAnSSEStreamsFlatBodySplitsBackIntoItsFrames(t *testing.T) {
 	}
 	carried := carriedAsJSON(t, resp)
 	assert.Equal(t, strings.Join([]string{
-		"id:1\nevent:log\ndata:line one\ndata:line two",
+		"id: 1\nevent: log\ndata: line one\ndata: line two",
 		"data:  indented",
-		"data:before\ndata:\ndata:after",
+		"data: before\ndata:\ndata: after",
 		": keepalive",
-		"event:tick\ndata:",
+		"event: tick\ndata:",
 		"data:   two spaces\ndata:  one",
 	}, "\n\n")+"\n\n", carried.Body, "a data line each, a comment as a comment, the last event ended")
 	assert.Equal(t, framesData(frames), framesData(throughYAML(t, carried).StreamBody), "body: %q", carried.Body)

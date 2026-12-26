@@ -72,7 +72,7 @@ func TestFramesTakeTheTimeOfTheWriteThatCompletedThem(t *testing.T) {
 		}
 	}
 	got := pieces(t, back)
-	want := []string{"data:a\n\n: ping\n\n", "event:x\ndata:b\n\n"}
+	want := []string{"data: a\n\n: ping\n\n", "event: x\ndata: b\n\n"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("pieces = %q, want %q", got, want)
 	}
@@ -232,7 +232,7 @@ func TestAFrameEndsWithItsWholeCRLFBlankLine(t *testing.T) {
 	if len(back.StreamBody) != 2 || !back.StreamBody[0].TS.Equal(sec(2)) || !back.StreamBody[1].TS.Equal(sec(3)) {
 		t.Fatalf("frames = %+v, want frame 1 at write 2 and frame 2 at write 3:\n%s", back.StreamBody, out)
 	}
-	if got := pieces(t, back); strings.Join(got, "|") != "data:a\n\n|data:b\n\n" {
+	if got := pieces(t, back); strings.Join(got, "|") != "data: a\n\n|data: b\n\n" {
 		t.Errorf("pieces = %q", got)
 	}
 	if !back.Marks.Writes[0].TS.Equal(sec(2)) {
@@ -347,7 +347,7 @@ func TestLegacyFramePiecesEndAfterEachFrame(t *testing.T) {
 	chunks := parseSSEBodyToChunks("data: a\n\ndata: b\n\ndata: c\n\n", time.Time{})
 	body := streamChunksToLegacyBody(chunks, streamBodyKindSSE)
 	got, ok := legacyFramePieces(chunks, streamBodyKindSSE)
-	want := []int{strings.Index(body, "data:b"), strings.Index(body, "data:c"), len(body)}
+	want := []int{strings.Index(body, "data: b"), strings.Index(body, "data: c"), len(body)}
 	if !ok || len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("pieces of %q = %v (%v), want %v", body, got, ok, want)
 	}
@@ -406,7 +406,7 @@ func TestLegacyFramePiecesBeforeTheFirstFrameEndAtTheStart(t *testing.T) {
 		parseSSEBodyToChunks("data: a\n\ndata: b\n\n", time.Time{})...)
 	body := streamChunksToLegacyBody(chunks, streamBodyKindSSE)
 	got, ok := legacyFramePieces(chunks, streamBodyKindSSE)
-	want := []int{0, strings.Index(body, "data:b"), len(body)}
+	want := []int{0, strings.Index(body, "data: b"), len(body)}
 	if !ok || len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("pieces of %q = %v (%v), want %v", body, got, ok, want)
 	}

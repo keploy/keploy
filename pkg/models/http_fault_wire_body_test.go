@@ -71,7 +71,7 @@ func TestAFaultsBodyIsKeptAsTheBytesTheUpstreamSent(t *testing.T) {
 					"the events the client dispatches before the fault")
 			} else {
 				assert.NotEmpty(t, got.Response.StreamBody, "a stream's body was not kept as its frames:\n%s", out)
-				assert.Equal(t, "data:a\n\ndata:b\n\n", got.Response.Body)
+				assert.Equal(t, "data: a\n\ndata: b\n\n", got.Response.Body)
 			}
 		})
 	}

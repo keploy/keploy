@@ -81,43 +81,43 @@ func TestAnSSEStreamReadsBackWithItsLastEventEnded(t *testing.T) {
 			name:   "one event",
 			body:   "data: only\n\n",
 			events: []string{"only"},
-			want:   "data:only\n\n",
+			want:   "data: only\n\n",
 		},
 		{
 			name:   "many events",
 			body:   "id: 1\nevent: delta\ndata: {\"t\":\"Hel\"}\n\n: keepalive\n\nid: 2\ndata: {\"t\":\"lo\"}\ndata: second line\n\ndata: [DONE]\n\n",
 			events: []string{`{"t":"Hel"}`, "{\"t\":\"lo\"}\nsecond line", "[DONE]"},
-			want:   "id:1\nevent:delta\ndata:{\"t\":\"Hel\"}\n\n: keepalive\n\nid:2\ndata:{\"t\":\"lo\"}\ndata:second line\n\ndata:[DONE]\n\n",
+			want:   "id: 1\nevent: delta\ndata: {\"t\":\"Hel\"}\n\n: keepalive\n\nid: 2\ndata: {\"t\":\"lo\"}\ndata: second line\n\ndata: [DONE]\n\n",
 		},
 		{
 			name:   "a stream that ended in more than one blank line",
 			body:   "data: a\n\ndata: b\n\n\n\n",
 			events: []string{"a", "b"},
-			want:   "data:a\n\ndata:b\n\n",
+			want:   "data: a\n\ndata: b\n\n",
 		},
 		{
 			name:   "CRLF line ends",
 			body:   "data: a\r\n\r\ndata: b\r\n\r\n",
 			events: []string{"a", "b"},
-			want:   "data:a\n\ndata:b\n\n",
+			want:   "data: a\n\ndata: b\n\n",
 		},
 		{
 			name:   "a blank line of a CR alone",
 			body:   "data: a\r\rdata: b\r\r",
 			events: []string{"a", "b"},
-			want:   "data:a\n\ndata:b\n\n",
+			want:   "data: a\n\ndata: b\n\n",
 		},
 		{
 			name:   "mixed line ends",
 			body:   "data: a\r\n\ndata: b\n\r\n",
 			events: []string{"a", "b"},
-			want:   "data:a\n\ndata:b\n\n",
+			want:   "data: a\n\ndata: b\n\n",
 		},
 		{
 			name:   "a blank line of a CR alone after a CRLF",
 			body:   "data: a\n\ndata: b\r\n\r",
 			events: []string{"a", "b"},
-			want:   "data:a\n\ndata:b\n\n",
+			want:   "data: a\n\ndata: b\n\n",
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -185,7 +185,7 @@ func TestSSEFramesOfNoLineReadBackAsNoBody(t *testing.T) {
 		{Data: []HTTPStreamDataField{{Key: " ", Value: "x"}}},
 		{},
 	}, streamBodyKindSSE))
-	assert.Equal(t, "data:x\n\n", streamChunksToLegacyBody([]HTTPStreamChunk{
+	assert.Equal(t, "data: x\n\n", streamChunksToLegacyBody([]HTTPStreamChunk{
 		{},
 		{Data: []HTTPStreamDataField{{Key: "data", Value: "x"}}},
 		{Data: []HTTPStreamDataField{{Key: "", Value: "y"}}},

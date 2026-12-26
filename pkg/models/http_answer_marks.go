@@ -3,6 +3,7 @@ package models
 import (
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	yamlLib "gopkg.in/yaml.v3"
 )
@@ -206,6 +207,107 @@ func legacyFramePieces(chunks []HTTPStreamChunk, kind streamBodyKind) ([]int, bo
 		}
 	}
 	return pieces, true
+}
+
+// remapLegacyUnspacedSSEMarks translates HTTPAnswerMarks offsets recorded by
+// older keploy versions against the legacy unspaced SSE reconstruction
+// ("data:a\n\n") onto the current spaced SSE reconstruction ("data: a\n\n")
+// when loading a structured SSE response from YAML. Marks that already end at
+// spacedBodyLen or that do not align cleanly with legacy unspaced frame
+// boundaries are left untouched.
+func remapLegacyUnspacedSSEMarks(marks *HTTPAnswerMarks, chunks []HTTPStreamChunk, spacedBodyLen int) {
+	if marks == nil || len(marks.Writes) == 0 || len(chunks) == 0 {
+		return
+	}
+	lastOff := marks.Writes[len(marks.Writes)-1].Offset
+	if lastOff == spacedBodyLen {
+		return
+	}
+	oldPieces, oldLen, okOld := legacyUnspacedSSEPieces(chunks)
+	if !okOld || lastOff != oldLen {
+		return
+	}
+	newPieces, okNew := legacyFramePieces(chunks, streamBodyKindSSE)
+	if !okNew || len(newPieces) != len(oldPieces) {
+		return
+	}
+	remapped := make([]int, len(marks.Writes))
+	idx := 0
+	for i, w := range marks.Writes {
+		found := false
+		for idx < len(oldPieces) {
+			if oldPieces[idx] == w.Offset {
+				remapped[i] = newPieces[idx]
+				found = true
+				break
+			}
+			if oldPieces[idx] > w.Offset {
+				break
+			}
+			idx++
+		}
+		if !found {
+			return
+		}
+	}
+	for i := range marks.Writes {
+		marks.Writes[i].Offset = remapped[i]
+	}
+}
+
+func legacyUnspacedSSEFrame(chunk HTTPStreamChunk) string {
+	lines := make([]string, 0, len(chunk.Data))
+	for _, field := range chunk.Data {
+		key := strings.TrimSpace(field.Key)
+		if strings.EqualFold(key, "comment") {
+			for _, line := range strings.Split(field.Value, "\n") {
+				lines = append(lines, ":"+line)
+			}
+			continue
+		}
+		if key == "" {
+			continue
+		}
+		name := key
+		if utf8.ValidString(name) {
+			name = strings.ToLower(name)
+		}
+		for _, line := range strings.Split(field.Value, "\n") {
+			if strings.HasPrefix(line, " ") {
+				line = " " + line
+			}
+			lines = append(lines, name+":"+line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func legacyUnspacedSSEPieces(chunks []HTTPStreamChunk) ([]int, int, bool) {
+	pieces := make([]int, len(chunks))
+	pos, kept, last := 0, false, -1
+	for i, c := range chunks {
+		if frame := legacyUnspacedSSEFrame(c); frame != "" {
+			if kept {
+				pos += 2
+			}
+			pos += len(frame)
+			kept, last = true, i
+		}
+		pieces[i] = pos
+	}
+	if last < 0 {
+		return nil, 0, false
+	}
+	totalLen := pos + 2
+	for i := range pieces {
+		switch {
+		case i >= last:
+			pieces[i] = totalLen
+		case pieces[i] > 0:
+			pieces[i] += 2
+		}
+	}
+	return pieces, totalLen, true
 }
 
 // legacyFrame is chunk as streamChunksToLegacyBody writes it, without the
