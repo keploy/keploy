@@ -598,8 +598,16 @@ func TestStrictHTTP_DynamicVal_TwoHostsTwoUsersTwoProcessesAndRestage(t *testing
 			v2 := &scopedMockDb{MockMemDb: mm, src: p, chain: []uint32{pid2}}
 			views := map[string]integrations.MockMemDb{"svc1": v1, "svc2": v2}
 			for _, who := range order {
-				st, b, _ := sendDynamicRawHTTP(t, h, views[who], makeRawReq(http.MethodPost, "api.local", "/v1/work", "application/json",
+				// Under `keploy mock replay` (scoped worker view), unlearned
+				// UUID drift must be refused while exact recorded calls stay
+				// isolated per worker in both orders.
+				stDrift, _, _ := sendDynamicRawHTTP(t, h, views[who], makeRawReq(http.MethodPost, "api.local", "/v1/work", "application/json",
 					fmt.Sprintf(`{"request_id":%q,"item":"x"}`, liveUUID), nil))
+				if stDrift == http.StatusOK {
+					t.Fatalf("order=%v caller=%s: unlearned UUID drift in mock replay returned 200, want refusal", order, who)
+				}
+				st, b, _ := sendDynamicRawHTTP(t, h, views[who], makeRawReq(http.MethodPost, "api.local", "/v1/work", "application/json",
+					fmt.Sprintf(`{"request_id":%q,"item":"x"}`, recUUID), nil))
 				want := fmt.Sprintf(`{"svc":%q}`, who)
 				if st != http.StatusOK || b != want {
 					t.Fatalf("order=%v caller=%s: status=%d body=%q, want 200 %q", order, who, st, b, want)
