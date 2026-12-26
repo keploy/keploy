@@ -1031,8 +1031,8 @@ func TestOutsideRecordingGuard_UnfilteredZeroLifetimeAndRedProofBoundaries(t *te
 	if integrations.AllowOutsideRecordingChangedValueWithKind(mm, mkUnf, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 		t.Fatal("used SetUnFilteredMocks Lifetime==0 recording before first test must be refused")
 	}
-	mm.SetWindowActive(true)
-	mm.SetWindowActive(false)
+	mm.SetScopeMocks(nil, nil, true)
+	mm.SetScopeMocks(nil, nil, false)
 	mkUnf2 := &models.Mock{
 		Version: models.GetVersion(),
 		Kind:    models.PostgresV3,
