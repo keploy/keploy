@@ -1284,3 +1284,188 @@ func TestColdCacheReadPool_SetScopeSetsSingleAndTwoProcesses(t *testing.T) {
 		})
 	}
 }
+
+// TestColdCacheReadPool_TwoProcessWorkerIsolation verifies that:
+//  1. A keploy test staging with an ahead between-test worker READ (recorded
+//     between tests 20 and 21, placed in ExactServing.Worker with Place=test-20)
+//     exposes that recording via ColdCacheReadPool while test 5 is open.
+//  2. Per-process between-test worker recordings staged via
+//     pushMockReplayColdCacheOwners stay available to their own process and
+//     never leak across processes.
+func TestColdCacheReadPool_TwoProcessWorkerIsolation(t *testing.T) {
+	t.Cleanup(models.RegisterRequestKeys(models.HTTP, func(m *models.Mock) []string {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return nil
+		}
+		return []string{string(m.Spec.HTTPReq.Method) + " " + m.Spec.HTTPReq.URL}
+	}))
+	starts.Default.Reset()
+	t.Cleanup(starts.Default.Reset)
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 27, 4, 0, 0, 0, time.UTC)
+	key := "GET http://svc.local/cfg"
+
+	stageMock := func(name, url string, at time.Time) *models.Mock {
+		return &models.Mock{
+			Version: "api.keploy.io/v1beta1",
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: url, ProtoMajor: 1, ProtoMinor: 1},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: name},
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+		}
+	}
+
+	t.Run("agent_exact_stage_ahead_between_tests_worker_read_while_test5_open", func(t *testing.T) {
+		mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		p := &coldStageProxy{mm: mm}
+		a := &Agent{
+			logger: zap.NewNop(),
+			Proxy:  p,
+			Hooks:  &uncountedHooks{},
+			config: &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}},
+		}
+
+		windows := make([]models.TestWindow, 0, 25)
+		order := make([]string, 0, 25)
+		for i := 1; i <= 25; i++ {
+			id := "test-" + string(rune('a'+i-1))
+			order = append(order, id)
+			start := base.Add(time.Duration(i*10) * time.Second)
+			windows = append(windows, models.TestWindow{
+				TestCase: id,
+				Start:    start,
+				End:      start.Add(5 * time.Second),
+			})
+		}
+		t5ID := order[4]
+		t20ID := order[19]
+		ownT5 := stageMock("own-t5", "http://svc.local/own/5", base.Add(52*time.Second))
+		aheadURL := "http://svc.local/own/2005890"
+		aheadGap20 := stageMock("gap-20-read", aheadURL, base.Add(207*time.Second))
+
+		if err := a.StoreMocks(ctx, []*models.Mock{ownT5, aheadGap20}, nil); err != nil {
+			t.Fatalf("StoreMocks: %v", err)
+		}
+		if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:       models.BaseTime,
+			BeforeTime:      base.Add(time.Hour),
+			RecordedWindows: windows,
+			Exact: &models.ExactServing{
+				Stage:  true,
+				Order:  order,
+				Owners: map[string]string{ownT5.Name: t5ID},
+				Worker: []models.MockEntry{{Name: aheadGap20.Name, Place: t20ID}},
+			},
+		}); err != nil {
+			t.Fatalf("UpdateMockParams(stage): %v", err)
+		}
+		if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:  models.BaseTime,
+			BeforeTime: base.Add(time.Hour),
+			Exact: &models.ExactServing{
+				Test:  t5ID,
+				Owned: []string{ownT5.Name},
+			},
+		}); err != nil {
+			t.Fatalf("UpdateMockParams(open test-5): %v", err)
+		}
+
+		set, ok := integrations.ColdCacheReadPool(mm, models.HTTP, []string{"GET " + aheadURL})
+		if !ok {
+			t.Fatal("ColdCacheReadPool(test-5, ahead gap-20) = false, want true")
+		}
+		var got []integrations.ColdCacheCandidate
+		set.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+			got = append(got, c)
+			return true
+		})
+		if len(got) != 1 || got[0].Name != aheadGap20.Name || got[0].OwnerTest != integrations.ColdCacheBetweenTests {
+			t.Fatalf("ahead candidates = %+v, want only (%q, owner=%q)", got, aheadGap20.Name, integrations.ColdCacheBetweenTests)
+		}
+	})
+
+	t.Run("two_process_worker_isolation", func(t *testing.T) {
+		mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		p := &coldStageProxy{mm: mm}
+		a := &Agent{
+			logger: zap.NewNop(),
+			Proxy:  p,
+			Hooks:  &uncountedHooks{},
+			config: &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}},
+		}
+		if err := a.StoreMocks(ctx, []*models.Mock{
+			stageMock("svc1-t1", "http://svc.local/cfg", base.Add(10*time.Second)),
+			stageMock("svc1-w-ahead", "http://svc.local/cfg", base.Add(25*time.Second)),
+			stageMock("svc2-t1", "http://svc.local/cfg", base.Add(15*time.Second)),
+			stageMock("svc2-w-ahead", "http://svc.local/cfg", base.Add(35*time.Second)),
+		}, nil); err != nil {
+			t.Fatalf("StoreMocks: %v", err)
+		}
+		if err := a.SetScopeTable(ctx, map[string][]string{
+			"svc1/a_test.go::TestA": {"svc1-t1"},
+			"svc1/b_test.go::TestB": {},
+			"svc2/a_test.go::TestA": {"svc2-t1"},
+			"svc2/b_test.go::TestB": {},
+		}); err != nil {
+			t.Fatalf("SetScopeTable: %v", err)
+		}
+		if err := a.SetScopePool(ctx, map[string][]string{
+			"svc1": {"svc1-boot"},
+			"svc2": {"svc2-boot"},
+		}); err != nil {
+			t.Fatalf("SetScopePool: %v", err)
+		}
+		if err := a.SetRecordedWindows(ctx, []models.TestWindow{
+			{TestCase: "svc1/a_test.go::TestA", Start: base.Add(9 * time.Second), End: base.Add(14 * time.Second)},
+			{TestCase: "svc2/a_test.go::TestA", Start: base.Add(14 * time.Second), End: base.Add(19 * time.Second)},
+		}); err != nil {
+			t.Fatalf("SetRecordedWindows: %v", err)
+		}
+		a.provenMu.Lock()
+		a.proven.worker = map[string][]string{"svc1": {"svc1-w-ahead"}, "svc2": {"svc2-w-ahead"}}
+		a.provenMu.Unlock()
+		a.pushMockReplayColdCacheOwners()
+
+		if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:     models.BaseTime,
+			BeforeTime:    base.Add(time.Hour),
+			ExactMatching: true,
+		}); err != nil {
+			t.Fatalf("UpdateMockParams: %v", err)
+		}
+
+		for i, tc := range []struct {
+			proc   string
+			testID string
+			want   []string
+		}{
+			{"svc1", "svc1/b_test.go::TestB", []string{"svc1-t1", "svc1-w-ahead"}},
+			{"svc2", "svc2/b_test.go::TestB", []string{"svc2-t1", "svc2-w-ahead"}},
+		} {
+			at := base.Add(time.Duration(50+i*10) * time.Second)
+			if err := a.BeginScopeAt(ctx, tc.testID, 0, at); err != nil {
+				t.Fatalf("BeginScopeAt(%s): %v", tc.testID, err)
+			}
+			set, ok := integrations.ColdCacheReadPool(mm, models.HTTP, []string{key})
+			if !ok {
+				t.Fatalf("%s: ColdCacheReadPool = false, want true", tc.proc)
+			}
+			got := coldCandidateNames(set)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("%s: candidates = %v, want %v", tc.proc, got, tc.want)
+			}
+			if err := a.EndScopeAt(ctx, tc.testID, 0, at.Add(time.Second)); err != nil {
+				t.Fatalf("EndScopeAt(%s): %v", tc.testID, err)
+			}
+		}
+	})
+}
