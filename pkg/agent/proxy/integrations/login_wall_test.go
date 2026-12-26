@@ -471,7 +471,7 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 			{"saml_acs", models.Method("POST"), "https://app.example.test/saml/acs", "SAMLResponse=PHNhbWw+", "sid=sa1", "sid=sa2"},
 			{"api_enter_pass", models.Method("POST"), "https://app.example.test/api/enter", `{"username":"bob","pass":"secret"}`, "sid=ep1", "sid=ep2"},
 			{"graphql_login", models.Method("POST"), "https://app.example.test/graphql", `{"query":"mutation { login(user: \"bob\", password: \"secret\") { ok } }"}`, "sid=gq1", "sid=gq2"},
-			{"long_body_password_past_4kb", models.Method("POST"), "https://app.example.test/api/enter", `{"pad":"` + string(longPad) + `","password":"secret"}`, "sid=lb1", "sid=lb2"},
+			{"long_body_password_past_4kb", models.Method("POST"), "https://app.example.test/api/enter", `{"username":"bob","pad":"` + string(longPad) + `","password":"secret"}`, "sid=lb1", "sid=lb2"},
 		}
 		for i, tc := range mustNotLinkHTTP {
 			httpMocks = append(httpMocks, &models.Mock{
