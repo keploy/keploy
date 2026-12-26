@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
@@ -693,6 +694,13 @@ func TestMySQL_OutsideBetweenTestsReadPrefersCurrentGapOverStartup(t *testing.T)
 				if resp4, ok4, _, err4 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx); err4 != nil || !ok4 || okRowsOf(resp4) != 200 {
 					t.Fatalf("%s gap3 poll: want 200 (not startup 100 or gap1 150), got ok=%v rows=%d err=%v", mode, ok4, okRowsOf(resp4), err4)
 				}
+				// Background poll arriving right after the next test's window opens
+				// (test owns no recording for it): MUST still get newest 200, never 100.
+				mm.ServeExactBackground(models.RecordedWithS12Routing, []string{r0.Name, r1.Name, r2.Name}, nil)
+				mm.ServeExactTest("t4", nil)
+				if resp5, ok5, _, err5 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx); err5 != nil || !ok5 || okRowsOf(resp5) != 200 {
+					t.Fatalf("%s poll after t4 window opens: want 200 (not startup 100), got ok=%v rows=%d err=%v", mode, ok5, okRowsOf(resp5), err5)
+				}
 			})
 		}
 	})
@@ -768,6 +776,90 @@ func TestMySQL_OutsideBetweenTestsReadPrefersCurrentGapOverStartup(t *testing.T)
 					t.Fatalf("%s gap after t3: want newest on(20), never leftover t2 off(10), got ok=%v rows=%d err=%v miss=%s", mode, okGap, okRowsOf(rGap), errGap, missGap)
 				}
 			})
+		}
+	})
+
+	t.Run("worker_wait_until_ready_startup_and_in_test_and_sequential_writes", func(t *testing.T) {
+		for _, isText := range []bool{false, true} {
+			mode := "prepared"
+			if isText {
+				mode = "text"
+			}
+			t.Run(mode, func(t *testing.T) {
+				const prepSQL = "SELECT ready FROM status WHERE id = ?"
+				const textSQL = "SELECT ready FROM status WHERE id = 1"
+				params := []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)}}
+				mk := func(id string, rows uint64, ts time.Time) *models.Mock {
+					var m *models.Mock
+					if isText {
+						m = mkAutoLearnQueryMock(id, textSQL, rows, ts)
+						m.Spec.Metadata["database"] = "shop"
+					} else {
+						m = mkAutoLearnExecMockWithAuth(id, prepSQL, params, rows, ts, "shop", "app")
+					}
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					return m
+				}
+				w1 := mk("wk-ready-1", 1, base.Add(1*time.Second))
+				w2 := mk("wk-ready-2", 2, base.Add(2*time.Second))
+				w3 := mk("wk-ready-3", 3, base.Add(3*time.Second))
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "t1", Start: w1Start, End: w1End},
+				})
+				all := []*models.Mock{w1, w2, w3}
+				mm.SetMocksWithWindow(all, nil, models.BaseTime, w1End.Add(10*time.Second))
+				mm.ServeExactWorker([]string{w1.Name, w2.Name, w3.Name})
+				mm.ServeExactPool("", nil)
+
+				var req mysql.Request
+				var dctx *wire.DecodeContext
+				if isText {
+					req, dctx = mkAutoLearnQueryLive(textSQL)
+					dctx.Database = "shop"
+				} else {
+					req, dctx = mkAutoLearnExecLiveWithAuth(1, prepSQL, params, "shop", "app")
+				}
+
+				for i, want := range []uint64{1, 2, 3} {
+					resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+					if err != nil || !ok || okRowsOf(resp) != want {
+						t.Fatalf("%s worker startup %d: want %d, got ok=%v rows=%d err=%v miss=%s", mode, i+1, want, ok, okRowsOf(resp), err, miss)
+					}
+				}
+				// Inside test t1 (which did not record this read): MUST get newest ready(3), never 1.
+				mm.ServeExactBackground(models.RecordedWithS12Routing, nil, []string{w1.Name, w2.Name, w3.Name})
+				mm.ServeExactTest("t1", nil)
+				if respIn, okIn, missIn, errIn := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx); errIn != nil || !okIn || okRowsOf(respIn) != 3 {
+					t.Fatalf("%s worker read inside unrecording t1: want 3, got ok=%v rows=%d err=%v miss=%s", mode, okIn, okRowsOf(respIn), errIn, missIn)
+				}
+			})
+		}
+
+		// Two sequential identical pure-OK worker text writes at app start advance 1 -> 2.
+		const writeSQL = "UPDATE leases SET seen = 1 WHERE worker = 'boot'"
+		ww1 := mkAutoLearnQueryMock("wk-write-1", writeSQL, 1, base.Add(1*time.Second))
+		ww1.Spec.Metadata["database"] = "shop"
+		ww1.TestModeInfo.Lifetime = models.LifetimePerTest
+		ww2 := mkAutoLearnQueryMock("wk-write-2", writeSQL, 2, base.Add(2*time.Second))
+		ww2.Spec.Metadata["database"] = "shop"
+		ww2.TestModeInfo.Lifetime = models.LifetimePerTest
+		mmW := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmW.Close)
+		mmW.SetExactMatching(true)
+		mmW.SetMocksWithWindow([]*models.Mock{ww1, ww2}, nil, models.BaseTime, base.Add(30*time.Second))
+		mmW.ServeExactWorker([]string{ww1.Name, ww2.Name})
+		mmW.ServeExactPool("", nil)
+		reqW, dcW := mkAutoLearnQueryLive(writeSQL)
+		dcW.Database = "shop"
+		for i, want := range []uint64{1, 2} {
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqW, mmW, dcW)
+			if err != nil || !ok || okRowsOf(resp) != want {
+				t.Fatalf("worker text write %d: want %d, got ok=%v rows=%d err=%v miss=%s", i+1, want, ok, okRowsOf(resp), err, miss)
+			}
 		}
 	})
 }
@@ -1192,5 +1284,195 @@ func TestMySQL_OutsidePureOKWriteWithoutDataServedAcrossClockAndKeyDrift(t *test
 	dcWithID.Database, dcWithID.Username = "shop", "app"
 	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqWithID, mkMgr(recWithID, recWithIDUpd1, recWithIDUpd2), dcWithID); err != nil || ok {
 		t.Fatalf("outside write with LastInsertID > 0 and changed small-int WHERE key must stay refused, got ok=%v err=%v", ok, err)
+	}
+}
+
+// TestMySQL_OutsideReadHighWaterBeatsOutsideLastReadAndStrictMode verifies that
+// after Gap 1 serves 150 (updating outsideLastRead) and Test 2 serves 200
+// (advancing readHighWater), a Gap 2 poll with no newer unused recording
+// repeats 200 (never stepping back to 150) under both default and strict
+// schema-noise engines.
+func TestMySQL_OutsideReadHighWaterBeatsOutsideLastReadAndStrictMode(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	w1Start, w1End := base.Add(10*time.Second), base.Add(15*time.Second)
+	w2Start, w2End := base.Add(20*time.Second), base.Add(25*time.Second)
+
+	for _, strictEng := range []bool{false, true} {
+		name := "default"
+		if strictEng {
+			name = "strict_noise_engine"
+		}
+		t.Run(name, func(t *testing.T) {
+			const q = "SELECT val FROM cfg WHERE k = 'limit'"
+			mGap1 := mkAutoLearnQueryMock("hw-gap1-150", q, 150, base.Add(17*time.Second))
+			mGap1.Spec.Metadata["database"] = "shop"
+			mGap1.TestModeInfo.Lifetime = models.LifetimeSession
+			mT2 := mkAutoLearnQueryMock("hw-t2-200", q, 200, w2Start.Add(2*time.Second))
+			mT2.Spec.Metadata["database"] = "shop"
+			mT2.TestModeInfo.Lifetime = models.LifetimePerTest
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "t1", Start: w1Start, End: w1End},
+				{TestCase: "t2", Start: w2Start, End: w2End},
+			})
+			mm.SetMocksWithWindow([]*models.Mock{mT2}, []*models.Mock{mGap1}, models.BaseTime, w2End.Add(10*time.Second))
+
+			req, dctx := mkAutoLearnQueryLive(q)
+			dctx.Database = "shop"
+			eng := replayer.StrictEngineForTest()
+			if !strictEng {
+				eng = nil
+			}
+
+			mm.ServeExactTest("t1", nil)
+			mm.ServeExactPool("gap1", []string{mGap1.Name})
+			if r1, ok1, miss1, err1 := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dctx, eng); err1 != nil || !ok1 || okRowsOf(r1) != 150 {
+				t.Fatalf("%s gap1: want 150, got ok=%v rows=%d err=%v miss=%s", name, ok1, okRowsOf(r1), err1, miss1)
+			}
+			mm.ServeExactTest("t2", []*models.Mock{mT2})
+			if r2, ok2, miss2, err2 := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dctx, eng); err2 != nil || !ok2 || okRowsOf(r2) != 200 {
+				t.Fatalf("%s t2: want 200, got ok=%v rows=%d err=%v miss=%s", name, ok2, okRowsOf(r2), err2, miss2)
+			}
+			mm.ServeExactPool("gap2", []string{mGap1.Name})
+			if r3, ok3, miss3, err3 := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dctx, eng); err3 != nil || !ok3 || okRowsOf(r3) != 200 {
+				t.Fatalf("%s gap2: want newest 200 (never stale 150 or refusal), got ok=%v rows=%d err=%v miss=%s", name, ok3, okRowsOf(r3), err3, miss3)
+			}
+		})
+	}
+}
+
+// TestMySQL_OutsideQueryExactHitSettlesOnFirstPassWithoutFullScan verifies that
+// an exact outside-of-test COM_QUERY settles on the indexed first pass without
+// falling back to an O(N) full-pool scan.
+func TestMySQL_OutsideQueryExactHitSettlesOnFirstPassWithoutFullScan(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	const total = 500
+	pool := make([]*models.Mock, 0, total)
+	names := make([]string, 0, total)
+	for i := 0; i < total; i++ {
+		q := fmt.Sprintf("SELECT id FROM items WHERE sku = 'sku-%04d'", i)
+		m := mkAutoLearnQueryMock(fmt.Sprintf("item-%04d", i), q, uint64(i+1), base.Add(time.Duration(i)*time.Millisecond))
+		m.Spec.Metadata["database"] = "shop"
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		pool = append(pool, m)
+		names = append(names, m.Name)
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetMocksWithWindow(nil, pool, models.BaseTime, base.Add(time.Minute))
+	mm.ServeExactPool("startup", names)
+
+	req, dctx := mkAutoLearnQueryLive("SELECT id FROM items WHERE sku = 'sku-0377'")
+	dctx.Database = "shop"
+	resp, ok, examined, err := replayer.MatchExaminedForTest(ctx, zap.NewNop(), req, mm, dctx)
+	if err != nil || !ok || okRowsOf(resp) != 378 {
+		t.Fatalf("want exact hit rows=378, got ok=%v rows=%d err=%v", ok, okRowsOf(resp), err)
+	}
+	if examined > 5 {
+		t.Fatalf("outside COM_QUERY exact hit fell back to full scan: examined=%d (pool=%d)", examined, total)
+	}
+}
+
+type appStartDiskStubDb struct {
+	integrations.MockMemDb
+	mm        *proxy.MockManager
+	disk      []*models.Mock
+	admitted  map[string]bool
+	updateHit []string
+	reached   int
+}
+
+func (s *appStartDiskStubDb) UpdateUnFilteredMock(old, updated *models.Mock) bool {
+	if old == nil || !s.admitted[old.Name] {
+		return false
+	}
+	s.updateHit = append(s.updateHit, old.Name)
+	return true
+}
+func (s *appStartDiskStubDb) OutsideTestView() bool { return true }
+func (s *appStartDiskStubDb) OutsideTestPool(kind models.Kind) ([]*models.Mock, []*models.Mock, bool) {
+	return s.mm.OutsideTestPool(kind)
+}
+func (s *appStartDiskStubDb) RunPlace() models.RunPlace { return models.RunPlace{Reached: s.reached} }
+func (s *appStartDiskStubDb) RunPlaceChanged() <-chan struct{} {
+	return s.mm.RunPlaceChanged()
+}
+func (s *appStartDiskStubDb) IdleUntilRunPlaceChanges(changed <-chan struct{}, mark func() (release func())) (func(), bool) {
+	return s.mm.IdleUntilRunPlaceChanges(changed, mark)
+}
+func (s *appStartDiskStubDb) OpenTestRecordings() []*models.Mock { return s.mm.OpenTestRecordings() }
+func (s *appStartDiskStubDb) ClaimHold(name string) bool         { return s.mm.ClaimHold(name) }
+func (s *appStartDiskStubDb) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if kind != models.MySQL {
+		return true, nil
+	}
+	for _, m := range s.disk {
+		mc := m
+		if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+			break
+		}
+	}
+	return true, nil
+}
+
+// TestMySQL_AppStartMissStreamsRangeRecordedSetUnsetProven verifies that on an
+// app-start miss (with shipped KEPLOY_PROVEN unset and an unrelated boot mock
+// already staged), MySQL streams RangeRecordedSet one recording at a time and
+// admits only the winning hit via UpdateUnFilteredMock, without running after
+// the first test opens.
+func TestMySQL_AppStartMissStreamsRangeRecordedSetUnsetProven(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	bootOther := mkAutoLearnQueryMock("boot-other", "SELECT 1 FROM health_check", 1, base)
+	bootOther.Spec.Metadata["database"] = "shop"
+	bootOther.TestModeInfo.Lifetime = models.LifetimeSession
+
+	diskHit := mkAutoLearnQueryMock("disk-appstart-hit", "SELECT value FROM boot_cfg WHERE k = 'mode'", 77, base.Add(15*time.Second))
+	diskHit.Spec.Metadata["database"] = "shop"
+	diskHit.TestModeInfo.Lifetime = models.LifetimeSession
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	// Intentionally leave SetExactMatching(false) so shipped default (KEPLOY_PROVEN unset) is exercised.
+	mm.SetMocksWithWindow(nil, []*models.Mock{bootOther}, models.BaseTime, base.Add(time.Minute))
+	mm.ServeExactPool("startup", []string{bootOther.Name})
+
+	stub := &appStartDiskStubDb{
+		MockMemDb: mm,
+		mm:        mm,
+		disk:      []*models.Mock{bootOther, diskHit},
+		admitted:  map[string]bool{diskHit.Name: true},
+		reached:   0,
+	}
+
+	req, dctx := mkAutoLearnQueryLive("SELECT value FROM boot_cfg WHERE k = 'mode'")
+	dctx.Database = "shop"
+	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, stub, dctx)
+	if err != nil || !ok || okRowsOf(resp) != 77 {
+		t.Fatalf("app-start disk miss lookup: want rows=77, got ok=%v rows=%d err=%v miss=%s", ok, okRowsOf(resp), err, miss)
+	}
+	if len(stub.updateHit) != 1 || stub.updateHit[0] != diskHit.Name {
+		t.Fatalf("want UpdateUnFilteredMock called only for %s, got %v", diskHit.Name, stub.updateHit)
+	}
+
+	// Unrecorded app-start call still misses cleanly.
+	reqMiss, dcMiss := mkAutoLearnQueryLive("SELECT value FROM boot_cfg WHERE k = 'unknown'")
+	dcMiss.Database = "shop"
+	if _, okM, _, errM := replayer.MatchForTest(ctx, zap.NewNop(), reqMiss, stub, dcMiss); errM != nil || okM {
+		t.Fatalf("unrecorded app-start call must miss, got ok=%v err=%v", okM, errM)
+	}
+
+	// Once the first test has started (Reached > 0), app-start disk lookup stops.
+	stub.reached = 1
+	stub.updateHit = nil
+	if _, okAfter, _, errAfter := replayer.MatchForTest(ctx, zap.NewNop(), req, stub, dctx); errAfter != nil || okAfter || len(stub.updateHit) != 0 {
+		t.Fatalf("post-startup miss must not invoke app-start disk lookup, got ok=%v err=%v hits=%v", okAfter, errAfter, stub.updateHit)
 	}
 }

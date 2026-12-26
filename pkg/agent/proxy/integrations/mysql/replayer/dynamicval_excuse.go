@@ -918,8 +918,10 @@ type mysqlDynamicNoticeSlot struct{}
 const maxMySQLNoticeKeysPerSet = 64
 
 type mysqlReadHighWater struct {
-	reqAt time.Time
-	resp  *mysql.Response
+	reqAt       time.Time
+	mockName    string
+	fromOutside bool
+	resp        *mysql.Response
 }
 
 type mysqlDynamicNoticeState struct {
@@ -1181,6 +1183,11 @@ func isMySQLOutsideMockUsed(mockDb integrations.MockMemDb, mockName string) bool
 	}
 	if integrations.IsOutsidePoolUsed(mockDb, mockName) || integrations.OutsideUsedBetween(mockDb, mockName) {
 		return true
+	}
+	// For ServeExactWorker recordings, the store's outside-pool markers are
+	// authoritative and are cleared by RestartExactKey without restaging.
+	if integrations.IsWorkerScopeMock(mockDb, mockName) {
+		return false
 	}
 	if isMySQLMockServedInReplay(mockDb, mockName) {
 		return true
@@ -1554,7 +1561,7 @@ func lookupMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request
 // served for an exact repeatable read across the test set (both inside tests
 // and between tests) so later outside-of-test polls never step backwards to
 // an older recording, even an unused leftover from an earlier test or gap.
-func noteMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, mock *models.Mock, resp *mysql.Response) {
+func noteMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, mock *models.Mock, resp *mysql.Response, fromOutside bool) {
 	if mockDb == nil || mock == nil || resp == nil || req.Header == nil || isProbeMockDb(mockDb) {
 		return
 	}
@@ -1600,10 +1607,19 @@ func noteMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, de
 		state.readHighWater = make(map[[32]byte]mysqlReadHighWater, 16)
 	}
 	prev, exists := state.readHighWater[key]
+	entry := mysqlReadHighWater{
+		reqAt:       reqAt,
+		mockName:    mock.Name,
+		fromOutside: fromOutside,
+		resp:        &cp,
+	}
 	if !exists && len(state.readHighWater) < maxMySQLReplayServedTracked {
-		state.readHighWater[key] = mysqlReadHighWater{reqAt: reqAt, resp: &cp}
+		state.readHighWater[key] = entry
 	} else if exists && !reqAt.Before(prev.reqAt) {
-		state.readHighWater[key] = mysqlReadHighWater{reqAt: reqAt, resp: &cp}
+		if reqAt.Equal(prev.reqAt) && prev.fromOutside {
+			entry.fromOutside = true
+		}
+		state.readHighWater[key] = entry
 	}
 	state.mu.Unlock()
 	if needArm {
@@ -1611,48 +1627,58 @@ func noteMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, de
 	}
 }
 
-func lookupMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) (time.Time, *mysql.Response, bool) {
+func lookupMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) (time.Time, *mysql.Response, bool, bool) {
 	if mockDb == nil || req.Header == nil {
-		return time.Time{}, nil, false
+		return time.Time{}, nil, false, false
 	}
 	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
-		return time.Time{}, nil, false
+		return time.Time{}, nil, false, false
 	}
 	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
 	key, keyOK := mysqlCommandKey(req, decodeCtx, liveDB, liveUser)
 	if !keyOK {
-		return time.Time{}, nil, false
+		return time.Time{}, nil, false, false
 	}
 	target := unwrapMySQLRootMockDb(mockDb)
 	if target == nil {
-		return time.Time{}, nil, false
+		return time.Time{}, nil, false, false
 	}
 	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
 		return &mysqlDynamicNoticeState{}
 	})
 	if !ok {
-		return time.Time{}, nil, false
+		return time.Time{}, nil, false, false
 	}
 	state, ok := v.(*mysqlDynamicNoticeState)
 	if !ok || state == nil {
-		return time.Time{}, nil, false
+		return time.Time{}, nil, false, false
 	}
 	curEpoch, curGen := mysqlOutsideKeys(target)
 	state.mu.Lock()
-	defer state.mu.Unlock()
 	if state.outsideStaleLocked(curEpoch, curGen) {
-		return time.Time{}, nil, false
+		state.mu.Unlock()
+		return time.Time{}, nil, false, false
 	}
 	entry, exists := state.readHighWater[key]
 	if !exists || entry.reqAt.IsZero() {
-		return time.Time{}, nil, false
+		state.mu.Unlock()
+		return time.Time{}, nil, false, false
 	}
 	var respCopy *mysql.Response
 	if entry.resp != nil {
 		cp := *entry.resp
 		respCopy = &cp
 	}
-	return entry.reqAt, respCopy, true
+	state.mu.Unlock()
+	// RestartExactKey resets the store's outside-pool usage markers without
+	// restaging the set; drop stale pre-restart outside high-water entries.
+	if entry.fromOutside && entry.mockName != "" &&
+		integrations.OutsideTestView(mockDb) &&
+		!integrations.IsOutsidePoolUsed(mockDb, entry.mockName) &&
+		!integrations.OutsideUsedBetween(mockDb, entry.mockName) {
+		return time.Time{}, nil, false, false
+	}
+	return entry.reqAt, respCopy, entry.fromOutside, true
 }
 
 func servedOutsideWriteMocks(mockDb integrations.MockMemDb) []*models.Mock {
