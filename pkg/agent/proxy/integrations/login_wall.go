@@ -352,7 +352,7 @@ func hasStructuredBodyField(low string, key string) bool {
 		prevOK := abs == 0
 		if !prevOK {
 			pc := low[abs-1]
-			prevOK = !((pc >= 'a' && pc <= 'z') || (pc >= '0' && pc <= '9') || pc == '_' || pc == '-')
+			prevOK = (pc < 'a' || pc > 'z') && (pc < '0' || pc > '9') && pc != '_' && pc != '-'
 		}
 		if prevOK {
 			pos := abs + len(key)
