@@ -620,6 +620,7 @@ func (r *Registry) SetTable(root string, sets map[string]models.SetTable) {
 	r.root = root
 	r.sets = sets
 	r.setOwners = make(map[string]map[string]map[string]struct{}, len(sets))
+	r.anyTestBegun.Store(false)
 	r.universe = map[string]struct{}{}
 	for setKey, st := range sets {
 		for _, names := range st.Boots {

@@ -423,6 +423,12 @@ func TestAllowOutsideRecordingChangedValueWithKind_RealMockManagerAndWrappers(t 
 		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, true) {
 			t.Fatalf("%s: gap status-only write must keep KindUUID allowed", tc.label)
 		}
+		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+			t.Fatalf("%s: gap non-app-minted write against outside recording must refuse VerdictUnclear", tc.label)
+		}
+		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictDifferent, dynamicval.KindNone, false, true) {
+			t.Fatalf("%s: gap non-app-minted write against outside recording must refuse VerdictDifferent", tc.label)
+		}
 		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 			t.Fatalf("%s: gap read against outside recording must refuse VerdictUnclear", tc.label)
 		}

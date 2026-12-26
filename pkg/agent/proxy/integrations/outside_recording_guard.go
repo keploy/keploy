@@ -121,13 +121,13 @@ const (
 
 // outsideRecordingWritePolicyFor returns the default per-protocol write policy
 // for kind when the caller does not pass an explicit override.
-func outsideRecordingWritePolicyFor(kind models.Kind) OutsideRecordingWritePolicy {
-	switch kind {
-	case models.PostgresV3, models.PostgresV2, models.Postgres, models.MySQL, models.REDIS:
-		return OutsideRecordingWriteRefuse
-	default:
-		return OutsideRecordingWriteAllow
-	}
+//
+// All protocols default to OutsideRecordingWriteRefuse for non-app-minted
+// changed writes against outside-every-test recordings inside an open test or
+// in an ordinary gap after the first test (while VerdictAppMinted and
+// markedNoise always stay allowed).
+func outsideRecordingWritePolicyFor(_ models.Kind) OutsideRecordingWritePolicy {
+	return OutsideRecordingWriteRefuse
 }
 
 // AllowOutsideRecordingChangedValue answers whether a call handled on db may
@@ -250,9 +250,12 @@ func IsRecordingUsed(db MockMemDb, mk *models.Mock) bool {
 // For status-only writes (isWrite == true, answer carries no data):
 //   - markedNoise and VerdictAppMinted (e.g. a newly generated event UUID)
 //     stay allowed both inside a test and in a gap.
-//   - VerdictUnclear and VerdictDifferent inside an open test against an
-//     outside-every-test recording follow writePolicy or
-//     outsideRecordingWritePolicyFor(mk.Kind).
+//   - Own recordings of the running test and calls strictly before the first
+//     test (!inOpenTest && BeforeFirstTest) stay allowed.
+//   - VerdictUnclear and VerdictDifferent against an outside-every-test
+//     recording inside an open test OR in an ordinary gap after the first test
+//     follow writePolicy or outsideRecordingWritePolicyFor(mk.Kind) (default
+//     OutsideRecordingWriteRefuse across all protocols).
 //
 // Equal requests never reach this guard. Correlation/request headers (such as
 // X-Request-Id) are not request values and should not be passed through this
@@ -296,7 +299,7 @@ func AllowOutsideRecordingChangedValueWithKind(
 	if !IsOutsideEveryTestRecording(db, mk) {
 		return true
 	}
-	if !inOpenTestForOutsideGuard(db) {
+	if !inOpenTestForOutsideGuard(db) && beforeFirstTestForOutside(db) {
 		return true
 	}
 	policy := outsideRecordingWritePolicyFor(mk.Kind)
