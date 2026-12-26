@@ -7482,6 +7482,13 @@ func (p *Proxy) SetRecordingSource(src func(kind models.Kind, keys []string, vis
 	return p.stageOn("recordingSource", func(m *MockManager) { m.SetRecordingSource(src) })
 }
 
+// SetAppStartRecordingSource implements agent.AppStartRecordingSourceSetter (exact.go).
+func (p *Proxy) SetAppStartRecordingSource(src func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	return p.stageOn("appStartRecordingSource", func(m *MockManager) { m.SetAppStartRecordingSource(src) })
+}
+
+var _ agent.AppStartRecordingSourceSetter = (*Proxy)(nil)
+
 // RestartExactKey implements agent.ExactKeyRestarter (exact.go).
 func (p *Proxy) RestartExactKey(key string, names []string) error {
 	m := p.getMockManager()

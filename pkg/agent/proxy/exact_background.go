@@ -299,6 +299,9 @@ func (m *MockManager) installRecordedOfKindLocked() {
 	m.exact.ofKind.staged = m.exact.ofKind.src
 	m.exact.ofKind.allStaged = m.exact.ofKind.allSrc
 	m.exact.ofKind.mu.Unlock()
+	m.exact.recorded.mu.Lock()
+	m.exact.recorded.staged = m.exact.recorded.pendingStagedLocked()
+	m.exact.recorded.mu.Unlock()
 }
 
 // syncRecordedSources installs any pending recorded-set sources on a newly
@@ -314,6 +317,13 @@ func (m *MockManager) syncRecordedSources() {
 		m.exact.ofKind.allStaged = m.exact.ofKind.allSrc
 	}
 	m.exact.ofKind.mu.Unlock()
+	m.exact.recorded.mu.Lock()
+	if m.exact.recorded.staged == nil {
+		if pending := m.exact.recorded.pendingStagedLocked(); pending != nil {
+			m.exact.recorded.staged = pending
+		}
+	}
+	m.exact.recorded.mu.Unlock()
 	m.swapMu.Unlock()
 }
 
