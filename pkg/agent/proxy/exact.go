@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -139,6 +140,10 @@ type exactView struct {
 	// (TestModeInfo.ServedIn), so a copy read in an earlier view, a previous
 	// attempt of the same test, cannot answer for this one.
 	gen uint64
+	// pass is the round pass counter (roundState.pass) when the view was
+	// installed; a closing view from an earlier pass does not file mocks into
+	// m.carry after startPassLocked reset it.
+	pass uint64
 	// owned are the open test's test mocks, the manager's own copies, in
 	// recorded order; index is each one's position, by name. session marks
 	// those staged in the session tier (their kind derives a reusable
@@ -4255,6 +4260,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	r.boundary("a view was installed")
 	v.atAppStart = v.test == "" && !m.exact.fired.Load()
 	v.round = r.gen
+	v.pass = r.pass
 	v.installed = integrations.RoundAt{Epoch: m.stagingEpoch.Load(), Gen: r.gen, Bounds: r.bounds}
 	m.exact.shared.of(v, w, m.background.Load().at(v.installed.Epoch))
 	if v.test != "" {
@@ -4294,6 +4300,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	var stoodIn []*models.Mock
 	var ends []func()
 	var carryOut []*models.Mock
+	var prevOwner string
 	if prev != nil {
 		prev.mu.Lock()
 		prev.closed = true
@@ -4302,7 +4309,8 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		// in the outcome snapshot.
 		stoodIn = prev.standInsLocked()
 		ends = prev.endLocked()
-		if prev.test != "" && models.CarryOverRegistered() && m.carry != nil {
+		if !v.staging && prev.test != "" && prev.pass == r.pass && models.CarryOverRegistered() && m.carry != nil {
+			prevOwner = prev.test
 			for i, mk := range prev.owned {
 				if prev.consumed[i] || prev.isCand(i) || mk == nil || !models.IsCarryOver(mk) {
 					continue
@@ -4322,10 +4330,10 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		prev.mu.Unlock()
 	}
 	var carryRes fileResult
-	if models.CarryOverRegistered() && m.carry != nil {
+	if !v.staging && models.CarryOverRegistered() && m.carry != nil {
 		var inTree map[carryKey]struct{}
-		for _, mk := range v.owned {
-			if mk != nil && models.IsCarryOver(mk) {
+		for i, mk := range v.owned {
+			if mk != nil && !v.isCand(i) && models.IsCarryOver(mk) {
 				if inTree == nil {
 					inTree = make(map[carryKey]struct{})
 				}
@@ -4333,7 +4341,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 			}
 		}
 		if len(carryOut) > 0 || len(inTree) > 0 {
-			carryRes = m.carry.file(carryOut, inTree)
+			carryRes = m.carry.fileWithOwner(carryOut, inTree, prevOwner)
 		}
 	}
 	r.mu.Unlock()
@@ -6742,26 +6750,45 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		// Unconsumed carry-over mocks (models.RegisterCarryOver, e.g. delayed
 		// Pulsar SEND follow-ups) filed when an earlier exact test closed stay
 		// consumable once across later tests and gaps while held in m.carry.
-		if models.IsCarryOver(mk) && m.carry != nil && m.carry.contains(mk) {
-			v.mu.Lock()
-			if wait := v.closedWait(); wait != nil {
-				v.mu.Unlock()
-				return exactRefused, wait, nil
-			}
-			v.mu.Unlock()
-			if m.exact.claims.isClaimed(m.stagingEpoch.Load(), mk.Name) || m.bootConsumed(mk) {
-				return exactRefused, nil, nil
-			}
-			if !evicts && commitOut != nil {
-				*commitOut = func(bool) bool {
-					m.carry.take(*mk)
-					return false
+		// Settle directly as exactServed under round.mu so both DeleteFilteredMock
+		// and MarkMockAsUsed atomically remove from m.carry, record an exactClaims
+		// entry blocking overlapping siblings, and flag CarryOver: true without
+		// touching m.filtered/m.startup.
+		if !v.staging && !checkView.staging && models.IsCarryOver(mk) && m.carry != nil {
+			if _, replaced := checkView.sourcesReplaced[mk.Name]; !replaced {
+				if carryOwner, inCarry := m.carry.lookupHeld(mk); inCarry {
+					v.mu.Lock()
+					if wait := v.closedWait(); wait != nil {
+						v.mu.Unlock()
+						return exactRefused, wait, nil
+					}
+					v.mu.Unlock()
+					epoch := v.installed.Epoch
+					if epoch == 0 {
+						epoch = m.stagingEpoch.Load()
+					}
+					if m.exact.claims.isClaimed(epoch, mk.Name) || m.bootConsumed(mk) ||
+						checkView.spentIn(mk.Name) || checkView.spentOutsideIn(mk.Name, windowed) {
+						return exactRefused, nil, nil
+					}
+					taken, ok := m.carry.take(*mk)
+					if !ok {
+						return exactRefused, nil, nil
+					}
+					claimOwner := carryOwner
+					if claimOwner == "" {
+						claimOwner = v.test
+					}
+					m.exact.claims.claim(epoch, taken.Name, claimOwner)
+					relaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
+					if relaxed {
+						target.piiMaskedServed.Store(true)
+					}
+					carryTest := piiRelaxedTestName(relaxed, target)
+					return exactServed, nil, func() {
+						m.noteExactCarryOverServed(taken, mk, evicts, relaxed, carryTest)
+					}
 				}
-			}
-			return exactPass, nil, func() {
-				m.refreshCarryPIIMasked()
-				m.bumpRevisionKind(mk.Kind)
-				m.bumpRevisionAll()
 			}
 		}
 		return exactRefused, nil, nil
@@ -7172,6 +7199,32 @@ func (m *MockManager) noteExactServedRelaxed(owned, served *models.Mock, piiRela
 	// answered a call of the set (FindAnsweredEarlier).
 	m.noteAnswered(*owned)
 	m.bumpConsumed(owned.Kind)
+}
+
+func (m *MockManager) noteExactCarryOverServed(taken, served *models.Mock, evicts, piiRelaxed bool, piiTest string) {
+	if !evicts {
+		m.bumpHitCount(taken.Name, taken.Kind)
+	}
+	state := exactUsedState(taken)
+	state.IsFiltered = taken.TestModeInfo.IsFiltered
+	if !evicts {
+		state.Usage = models.Updated
+	}
+	state.CarryOver = true
+	state.ReqBodyNoise = reqBodyNoiseOf(served.Spec)
+	state.Variables = variablesOf(served.Spec)
+	state.Clocks = clocksOf(served.Spec)
+	state.Binds = bindsOf(served.Spec)
+	state.LearnedAfterEnd = m.learnedAfterEnd(m.servedAs(taken), served)
+	state.PIIMaskedRelaxed = piiRelaxed
+	state.PIIMaskedRelaxedTests = piiRelaxedTestsOf(piiTest)
+	if err := m.flagMockAsUsed(state, taken.TestModeInfo.StagedSet); err != nil && !errors.Is(err, errPreviousSet) && m.logger != nil {
+		m.logger.Error("failed to flag carry-over mock as used", zap.Error(err))
+	}
+	m.noteAnswered(*taken)
+	m.refreshCarryPIIMasked()
+	m.bumpRevisionKind(taken.Kind)
+	m.bumpRevisionAll()
 }
 
 // exactUsedState is how a consumed test mock of an exact view, owned, is

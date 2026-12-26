@@ -226,6 +226,205 @@ func TestExactServing_CarryOver_ConcurrentConsumeRace(t *testing.T) {
 	}
 }
 
+func TestExactServing_CarryOver_FilteredAndStartupDoubleStaged_CarryOverFlagOnBothDoors(t *testing.T) {
+	const kind = models.Kind("ExactCarryStagedKind")
+	t.Cleanup(models.RegisterCarryOver(kind, func(m *models.Mock) bool {
+		return m != nil && strings.HasPrefix(m.Name, "carry-")
+	}))
+
+	base := time.Date(2026, 12, 26, 5, 47, 0, 0, time.UTC)
+	carryDel := makeExactCarryMock("carry-del", kind, base)
+	carryMark := makeExactCarryMock("carry-mark", kind, base.Add(10*time.Millisecond))
+	carryStartup := makeExactCarryMock("carry-startup", kind, base.Add(20*time.Millisecond))
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	// Stage carry-del and carry-mark in m.filtered AND carry-startup in m.startup
+	// (via session/unfiltered before BaseTime) to prove DeleteFilteredMock and
+	// MarkMockAsUsed consume from m.carry once and never double-consume via
+	// m.filtered or m.startup.
+	startupCopy := carryStartup.ShallowCopy()
+	startupCopy.TestModeInfo.IsFiltered = false
+	startupCopy.TestModeInfo.Lifetime = models.LifetimeSession
+	mm.SetMocksWithWindow([]*models.Mock{carryDel.ShallowCopy(), carryMark.ShallowCopy()}, []*models.Mock{startupCopy}, base.Add(-time.Second), base.Add(time.Second))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.ServeExactTest("t1", []*models.Mock{carryDel, carryMark, carryStartup})
+	mm.ServeExactTest("t2", nil)
+
+	carried, err := mm.GetCarryOverMocksByKind(kind)
+	if err != nil || len(carried) != 3 {
+		t.Fatalf("GetCarryOverMocksByKind = %v (err=%v), want 3 mocks", carryMockNames(carried), err)
+	}
+
+	if !mm.DeleteFilteredMock(*carried[0]) {
+		t.Fatal("DeleteFilteredMock(carry-del) = false, want true")
+	}
+	if mm.DeleteFilteredMock(*carried[0]) {
+		t.Fatal("second DeleteFilteredMock(carry-del) = true, want false")
+	}
+	if !mm.MarkMockAsUsed(*carried[1]) {
+		t.Fatal("MarkMockAsUsed(carry-mark) = false, want true")
+	}
+	if mm.MarkMockAsUsed(*carried[1]) {
+		t.Fatal("second MarkMockAsUsed(carry-mark) = true, want false")
+	}
+	if !mm.DeleteFilteredMock(*carried[2]) {
+		t.Fatal("DeleteFilteredMock(carry-startup) = false, want true")
+	}
+	if mm.DeleteFilteredMock(*carried[2]) {
+		t.Fatal("second DeleteFilteredMock(carry-startup) = true, want false")
+	}
+
+	drained := mm.GetConsumedMocks()
+	byName := make(map[string]models.MockState, len(drained))
+	for _, st := range drained {
+		byName[st.Name] = st
+	}
+	for _, want := range []struct {
+		name  string
+		usage models.MockUsage
+	}{
+		{"carry-del", models.Deleted},
+		{"carry-mark", models.Updated},
+		{"carry-startup", models.Deleted},
+	} {
+		st, ok := byName[want.name]
+		if !ok {
+			t.Fatalf("consumed mock %q missing from GetConsumedMocks", want.name)
+		}
+		if !st.CarryOver {
+			t.Fatalf("consumed mock %q has CarryOver=false, want true", want.name)
+		}
+		if st.Usage != want.usage {
+			t.Fatalf("consumed mock %q has Usage=%q, want %q", want.name, st.Usage, want.usage)
+		}
+	}
+}
+
+func TestExactServing_CarryOver_OverlappingSharedCandidate_ClaimAndSurvival(t *testing.T) {
+	const kind = models.Kind("ExactCarryOverlapKind")
+	t.Cleanup(models.RegisterCarryOver(kind, func(m *models.Mock) bool {
+		return m != nil && strings.HasPrefix(m.Name, "carry-")
+	}))
+
+	base := time.Date(2026, 12, 26, 5, 48, 0, 0, time.UTC)
+	carryConsumed := makeExactCarryMock("carry-consumed", kind, base)
+	carrySurvives := makeExactCarryMock("carry-survives", kind, base.Add(10*time.Millisecond))
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Second))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	// Test A closes without consuming either carry-over mock -> both enter m.carry.
+	mm.ServeExactTest("test-a", []*models.Mock{carryConsumed, carrySurvives})
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	// Consume carry-consumed in the gap before Test B opens.
+	carried, _ := mm.GetCarryOverMocksByKind(kind)
+	if len(carried) != 2 {
+		t.Fatalf("carry-over after test-a = %v, want 2", carryMockNames(carried))
+	}
+	if !mm.DeleteFilteredMock(*carried[0]) {
+		t.Fatal("gap consume carry-consumed = false, want true")
+	}
+
+	// Test B opens with both mocks as shared candidates (ServeExactTestConcurrent).
+	// carry-consumed MUST NOT be served a second time (exactClaims blocks it).
+	// carry-survives is a shared candidate, so opening and closing Test B without
+	// consuming it MUST NOT evict it from m.carry.
+	mm.ServeExactTestConcurrent("test-b", nil, []*models.Mock{carryConsumed.ShallowCopy(), carrySurvives.ShallowCopy()})
+	if mm.DeleteFilteredMock(*carryConsumed) {
+		t.Fatal("test-b double-served carry-consumed after gap carry-over consume")
+	}
+	// Close Test B without consuming carry-survives, then open Test C.
+	mm.ServeExactTest("test-c", nil)
+	gotC, err := mm.GetCarryOverMocksByKind(kind)
+	if err != nil {
+		t.Fatalf("test-c GetCarryOverMocksByKind: %v", err)
+	}
+	if len(gotC) != 1 || gotC[0].Name != "carry-survives" {
+		t.Fatalf("test-c carry-over = %v, want [carry-survives]", carryMockNames(gotC))
+	}
+	if !mm.DeleteFilteredMock(*gotC[0]) {
+		t.Fatal("test-c consume carry-survives = false, want true")
+	}
+}
+
+func TestExactServing_CarryOver_ResetStagingAndPassRewindIsolation(t *testing.T) {
+	const kind = models.Kind("ExactCarryBoundaryKind")
+	t.Cleanup(models.RegisterCarryOver(kind, func(m *models.Mock) bool {
+		return m != nil && strings.HasPrefix(m.Name, "carry-")
+	}))
+
+	base := time.Date(2026, 12, 26, 5, 49, 0, 0, time.UTC)
+	carryReset := makeExactCarryMock("carry-reset", kind, base)
+	carryStaging := makeExactCarryMock("carry-staging", kind, base.Add(10*time.Millisecond))
+	carryPass1 := makeExactCarryMock("carry-pass1", kind, base.Add(20*time.Millisecond))
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Second))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	// 1. ResetForReplaySession while a test view is open must NOT leave its
+	// unconsumed carry-over mocks in m.carry.
+	mm.ServeExactTest("open-before-reset", []*models.Mock{carryReset})
+	mm.ResetForReplaySession()
+	if got, _ := mm.GetCarryOverMocksByKind(kind); len(got) != 0 {
+		t.Fatalf("carry-over after ResetForReplaySession with open test = %v, want empty", carryMockNames(got))
+	}
+	if mm.DeleteFilteredMock(*carryReset) {
+		t.Fatal("DeleteFilteredMock(carry-reset) after ResetForReplaySession = true, want false")
+	}
+
+	// 2. While staging a replacement set (SetExactStaging(true) + ServeExactPool),
+	// closing a previous-set test must not file mocks and any already-held carry-over
+	// mock must be hidden and refused.
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Second))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.ServeExactTest("t1", []*models.Mock{carryStaging})
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	heldBeforeStaging, _ := mm.GetCarryOverMocksByKind(kind)
+	if len(heldBeforeStaging) != 1 {
+		t.Fatalf("precondition carry-staging missing: %v", carryMockNames(heldBeforeStaging))
+	}
+	mm.exact.staging.Store(true)
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	if got, _ := mm.GetCarryOverMocksByKind(kind); len(got) != 0 {
+		t.Fatalf("carry-over visible during staging = %v, want empty", carryMockNames(got))
+	}
+	if mm.DeleteFilteredMock(*heldBeforeStaging[0]) {
+		t.Fatal("DeleteFilteredMock during staging = true, want false")
+	}
+	if mm.MarkMockAsUsed(*heldBeforeStaging[0]) {
+		t.Fatal("MarkMockAsUsed during staging = true, want false")
+	}
+	mm.exact.staging.Store(false)
+
+	// 3. SeedConsumedRewinds arriving BEFORE closing pass-1's last test must NOT
+	// re-file that test's unconsumed mocks into m.carry when pass-2 closes it.
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Second))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.ServeExactTest("pass1-last", []*models.Mock{carryPass1})
+	mm.SeedConsumedRewinds(1)
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	if got, _ := mm.GetCarryOverMocksByKind(kind); len(got) != 0 {
+		t.Fatalf("pass-1 mocks leaked into pass-2 carry-over = %v, want empty", carryMockNames(got))
+	}
+}
+
+func TestNonExact_SeedConsumedRewinds_PreservesCarryOver(t *testing.T) {
+	registerSends(t)
+	r := newCarryRig(t,
+		brokerMockAt("s1", pulsarKind, "SEND", 2050),
+	)
+	r.window(1)
+	r.wantCarry("W1 before SeedConsumedRewinds", "s1")
+	r.mm.SeedConsumedRewinds(1)
+	r.wantCarry("W1 after SeedConsumedRewinds (same-start non-exact retry)", "s1")
+}
+
 func carryMockNames(ms []*models.Mock) []string {
 	out := make([]string, len(ms))
 	for i, m := range ms {
