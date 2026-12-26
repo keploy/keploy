@@ -657,4 +657,110 @@ func TestLoginWall_ClassifyReadOrderAndInTestRenewal(t *testing.T) {
 			t.Fatalf("body token must take precedence over client_assertion: %q vs %q", pa, pb)
 		}
 	})
+
+	t.Run("background_user_wrapping_non_overlapping_tests_refused_while_sequential_renewals_allowed", func(t *testing.T) {
+		base := time.Date(2026, 12, 26, 4, 31, 48, 0, time.UTC)
+		var wins []TestWindow
+		for i := 0; i < 8; i++ {
+			st := base.Add(time.Duration(4900+i*350) * time.Millisecond)
+			wins = append(wins, TestWindow{
+				TestCase: fmt.Sprintf("get-renew-%d", i+1),
+				Start:    st,
+				End:      st.Add(200 * time.Millisecond),
+			})
+		}
+		idx := NewLoginWallIndex(NewWindowSchedule(wins))
+		annHdr := map[string]string{"authorization": "Bearer tok-49915e0d-ann"}
+		bobHdr := map[string]string{"authorization": "Bearer tok-81b637d8-bob"}
+		// Background user ann before test 1, between tests, and after test 8.
+		idx.AddRecording("login.test:8443", base.Add(490*time.Millisecond), annHdr, nil)
+		idx.AddRecording("login.test:8443", base.Add(5370*time.Millisecond), annHdr, nil)
+		idx.AddRecording("login.test:8443", base.Add(13770*time.Millisecond), annHdr, nil)
+		for i := 0; i < 8; i++ {
+			idx.AddRecording("login.test:8443", wins[i].Start.Add(50*time.Millisecond), bobHdr, nil)
+		}
+		idx.Finalize()
+
+		if refused, hdrs := idx.Evaluate(LoginWallQuery{
+			Host:            "login.test:8443",
+			OpenTest:        "get-renew-1",
+			OwnedByOpenTest: true,
+			LiveLower:       annHdr,
+			RecLower:        bobHdr,
+		}); !refused || len(hdrs) != 1 || hdrs[0] != "authorization" {
+			t.Fatalf("background user ann must be refused on bob owned mock, got refused=%v hdrs=%v", refused, hdrs)
+		}
+
+		// Background user stopping before last test (overlapping timeline, outsideTest mismatch) still refused.
+		idxEarly := NewLoginWallIndex(NewWindowSchedule(wins))
+		idxEarly.AddRecording("login.test:8443", base.Add(490*time.Millisecond), annHdr, nil)
+		idxEarly.AddRecording("login.test:8443", base.Add(5370*time.Millisecond), annHdr, nil)
+		for i := 0; i < 8; i++ {
+			idxEarly.AddRecording("login.test:8443", wins[i].Start.Add(50*time.Millisecond), bobHdr, nil)
+		}
+		idxEarly.Finalize()
+		if refused, _ := idxEarly.Evaluate(LoginWallQuery{
+			Host:            "login.test:8443",
+			OpenTest:        "get-renew-1",
+			OwnedByOpenTest: true,
+			LiveLower:       annHdr,
+			RecLower:        bobHdr,
+		}); !refused {
+			t.Fatal("background user overlapping bob tests must be refused even if stopping before last test")
+		}
+
+		// Alternating users across non-overlapping tests (ann, bob, ann, bob) must be refused.
+		idxAlt := NewLoginWallIndex(NewWindowSchedule(wins[:4]))
+		idxAlt.AddRecording("login.test:8443", wins[0].Start.Add(50*time.Millisecond), annHdr, nil)
+		idxAlt.AddRecording("login.test:8443", wins[1].Start.Add(50*time.Millisecond), bobHdr, nil)
+		idxAlt.AddRecording("login.test:8443", wins[2].Start.Add(50*time.Millisecond), annHdr, nil)
+		idxAlt.AddRecording("login.test:8443", wins[3].Start.Add(50*time.Millisecond), bobHdr, nil)
+		idxAlt.Finalize()
+		if refused, _ := idxAlt.Evaluate(LoginWallQuery{
+			Host:            "login.test:8443",
+			OpenTest:        "get-renew-2",
+			OwnedByOpenTest: true,
+			LiveLower:       annHdr,
+			RecLower:        bobHdr,
+		}); !refused {
+			t.Fatal("alternating non-overlapping users ann/bob must be refused")
+		}
+
+		// Controls: sequential renewal (non-overlapping and overlapping) and startup-to-test renewal stay allowed.
+		idxSeq := NewLoginWallIndex(NewWindowSchedule(wins[:6]))
+		tok1 := map[string]string{"authorization": "Bearer tok-seq-1"}
+		tok2 := map[string]string{"authorization": "Bearer tok-seq-2"}
+		for i := 0; i < 3; i++ {
+			idxSeq.AddRecording("login.test:8443", wins[i].Start.Add(50*time.Millisecond), tok1, nil)
+		}
+		for i := 3; i < 6; i++ {
+			idxSeq.AddRecording("login.test:8443", wins[i].Start.Add(50*time.Millisecond), tok2, nil)
+		}
+		idxSeq.Finalize()
+		if refused, hdrs := idxSeq.Evaluate(LoginWallQuery{
+			Host:            "login.test:8443",
+			OpenTest:        "get-renew-4",
+			OwnedByOpenTest: true,
+			LiveLower:       tok1,
+			RecLower:        tok2,
+		}); refused {
+			t.Fatalf("sequential non-overlapping renewal must stay allowed, got refused hdrs=%v", hdrs)
+		}
+
+		idxBoot := NewLoginWallIndex(NewWindowSchedule(wins[:3]))
+		idxBoot.AddRecording("login.test:8443", base.Add(100*time.Millisecond), tok1, nil)
+		for i := 0; i < 3; i++ {
+			idxBoot.AddRecording("login.test:8443", wins[i].Start.Add(50*time.Millisecond), tok2, nil)
+		}
+		idxBoot.Finalize()
+		if refused, hdrs := idxBoot.Evaluate(LoginWallQuery{
+			Host:            "login.test:8443",
+			OpenTest:        "get-renew-1",
+			OwnedByOpenTest: true,
+			LiveLower:       tok1,
+			RecLower:        tok2,
+		}); refused {
+			t.Fatalf("startup-only token renewing into tests must stay allowed, got refused hdrs=%v", hdrs)
+		}
+	})
 }

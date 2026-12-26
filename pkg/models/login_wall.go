@@ -1389,14 +1389,24 @@ func (idx *LoginWallIndex) Evaluate(q LoginWallQuery) (refused bool, refusedHead
 			continue
 		}
 
+		// Open test's own recording: refuse if live and recorded logins ran
+		// concurrently in time rather than as a sequential renewal (for
+		// example, a background user wrapping or overlapping foreground tests,
+		// or two users alternating across non-overlapping tests).
+		liveHash := sha256.Sum256([]byte(liveNorm))
+		recHash := sha256.Sum256([]byte(recNorm))
+		liveStats := idx.lookupStats(normHost, k, liveHash)
+		recStats := idx.lookupStats(normHost, k, recHash)
+		if concurrentLoginTimelines(liveStats, recStats, openHasOverlap) {
+			refusedHeaders = append(refusedHeaders, k)
+			continue
+		}
+
 		// Open test's own recording: refuse only if (a) open test overlaps
 		// others, (b) live login appears in open or overlapping window, and
 		// (c) live & recorded values are not strictly sequential (>= 3 tests).
 		if openHasOverlap {
-			liveHash := sha256.Sum256([]byte(liveNorm))
-			liveStats := idx.lookupStats(normHost, k, liveHash)
 			if idx.liveInOpenOrOverlappingWindow(openIdx, liveStats) {
-				recHash := sha256.Sum256([]byte(recNorm))
 				if !idx.strictlySequential(normHost, k, liveHash, recHash) {
 					refusedHeaders = append(refusedHeaders, k)
 					continue
@@ -1408,6 +1418,37 @@ func (idx *LoginWallIndex) Evaluate(q LoginWallQuery) (refused bool, refusedHead
 		return false, nil
 	}
 	return true, refusedHeaders
+}
+
+// concurrentLoginTimelines reports whether two recorded login values overlap in
+// time in a way that identifies concurrent sessions rather than a sequential
+// token renewal:
+//  1. Their recorded [minReqTime, maxReqTime] spans strictly overlap AND one
+//     ran outside test windows while the other ran inside tests (background
+//     user alongside foreground tests).
+//  2. One span strictly wraps the other (seen both before and after the other).
+//  3. Tests do not overlap, yet both values span >= 2 distinct test windows
+//     with overlapping timelines (alternating users across sequential tests).
+func concurrentLoginTimelines(a, b *loginWallValueStats, openHasOverlap bool) bool {
+	if a == nil || b == nil ||
+		a.minReqTime.IsZero() || a.maxReqTime.IsZero() ||
+		b.minReqTime.IsZero() || b.maxReqTime.IsZero() {
+		return false
+	}
+	if !a.minReqTime.Before(b.maxReqTime) || !b.minReqTime.Before(a.maxReqTime) {
+		return false
+	}
+	if a.outsideTest != b.outsideTest {
+		return true
+	}
+	if (a.minReqTime.Before(b.minReqTime) && a.maxReqTime.After(b.maxReqTime)) ||
+		(b.minReqTime.Before(a.minReqTime) && b.maxReqTime.After(a.maxReqTime)) {
+		return true
+	}
+	if !openHasOverlap && len(a.windowIndices) >= 2 && len(b.windowIndices) >= 2 {
+		return true
+	}
+	return false
 }
 
 // LoginReadTier ranks a candidate recording for a READ inside an open test:
