@@ -1943,11 +1943,13 @@ func TestOverlapTokenChain_RunTestSet_SameTestEarlierEqualCallsNotReordered(t *t
 }
 
 type countingBatchSource struct {
-	mut          models.PayloadMutator
-	batchMut     models.BatchPayloadMutator
-	payloads     map[string]*models.Mock
-	decodedCount int
-	batchCalls   int
+	mut            models.PayloadMutator
+	batchMut       models.BatchPayloadMutator
+	payloads       map[string]*models.Mock
+	decodedCount   int
+	batchCalls     int
+	batchCounts    []int
+	batchDiskBytes []int
 }
 
 func (s *countingBatchSource) SetPayloadMutator(m models.PayloadMutator)           { s.mut = m }
@@ -1966,6 +1968,12 @@ func (s *countingBatchSource) LoadPayload(_ context.Context, at models.PayloadAt
 
 func (s *countingBatchSource) LoadPayloadBatch(ctx context.Context, ats []models.PayloadAt) ([]*models.Mock, error) {
 	s.batchCalls++
+	s.batchCounts = append(s.batchCounts, len(ats))
+	totalBytes := 0
+	for _, at := range ats {
+		totalBytes += at.Length
+	}
+	s.batchDiskBytes = append(s.batchDiskBytes, totalBytes)
 	out := make([]*models.Mock, len(ats))
 	for i, at := range ats {
 		m, err := s.LoadPayload(ctx, at)
@@ -2274,6 +2282,181 @@ func TestOverlapEvidenceAndTokenSets_AbortIsolation(t *testing.T) {
 		}
 		if src.decodedCount != len(allCalls) {
 			t.Fatalf("decoded %d mocks when tok pre-aborted, want %d (skip non-allCalls)", src.decodedCount, len(allCalls))
+		}
+	})
+}
+
+func TestOverlapPayloadBatch_ByteCap1MiB(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	ms := func(v int) time.Time { return base.Add(time.Duration(v) * time.Millisecond) }
+
+	t0 := makePlaceTestCase("t0", "POST", "http://app/orders", "", `{"orderId":"ord-5000"}`, nil, ms(0), ms(20))
+	t1 := makePlaceTestCase("t1", "POST", "http://app/orders", "", `{"orderId":"ord-5001"}`, nil, ms(40), ms(60))
+	t2 := makePlaceTestCase("t2", "POST", "http://app/orders", "", `{"orderId":"ord-5002"}`, nil, ms(100), ms(200))
+	t3 := makePlaceTestCase("t3", "POST", "http://app/orders", "", `{"orderId":"ord-5003"}`, nil, ms(120), ms(180))
+	tests := []*models.TestCase{t0, t1, t2, t3}
+	winEnds := []int64{ms(20).UnixNano(), ms(60).UnixNano(), ms(200).UnixNano(), ms(180).UnixNano()}
+
+	mkSizedStub := func(src models.PayloadSource, m *models.Mock, diskLen int) *models.Mock {
+		cp := m.ShallowCopy()
+		cp.LeavePayloadOnDiskForOverlap(src, models.PayloadAt{Name: m.Name, Length: diskLen}, true)
+		return cp
+	}
+
+	t.Run("64x1MiB_caps_every_batch_at_1MiB_across_all_three_builders", func(t *testing.T) {
+		const n = 64
+		const oneMiB = 1 * 1024 * 1024
+		payloads := make(map[string]*models.Mock, n)
+		raw := make([]*models.Mock, n)
+		for i := 0; i < n; i++ {
+			name := fmt.Sprintf("m-%02d", i)
+			m := makePlacePGV3InsertMock(name, "INSERT INTO orders VALUES($1) RETURNING id", fmt.Sprintf("ord-%04d", 6000+i), ms(5+i), ms(6+i))
+			payloads[name] = m
+			raw[i] = m
+		}
+
+		// 1. Combined buildOverlapEvidenceAndTokenSets
+		srcCombined := &countingBatchSource{payloads: payloads}
+		stubs := make([]*models.Mock, n)
+		calls := make([]OverlapAnswerEvidenceCallInput, n)
+		for i, m := range raw {
+			stubs[i] = mkSizedStub(srcCombined, m, oneMiB)
+			calls[i] = OverlapAnswerEvidenceCallInput{MockIdx: int32(i), Mock: stubs[i], FitTests: []int{0}, PossibleTests: []int{0}}
+		}
+		ev, tok := buildOverlapEvidenceAndTokenSets(context.Background(), tests, winEnds, calls, stubs, make([]bool, n), nil)
+		if ev == nil || ev.Aborted() || tok == nil || tok.Aborted() {
+			t.Fatalf("combined build unexpectedly aborted: ev=%v tok=%v", ev != nil && ev.Aborted(), tok != nil && tok.Aborted())
+		}
+		if srcCombined.batchCalls != n {
+			t.Fatalf("combined 64x1MiB batchCalls=%d, want %d (1 mock per 1 MiB batch)", srcCombined.batchCalls, n)
+		}
+		for bi, b := range srcCombined.batchDiskBytes {
+			if b > oneMiB {
+				t.Fatalf("combined batch %d hydrated %d bytes > cap %d", bi, b, oneMiB)
+			}
+		}
+
+		// 2. Standalone newOverlapAnswerEvidenceSet
+		srcEv := &countingBatchSource{payloads: payloads}
+		callsEv := make([]OverlapAnswerEvidenceCallInput, n)
+		for i, m := range raw {
+			callsEv[i] = OverlapAnswerEvidenceCallInput{MockIdx: int32(i), Mock: mkSizedStub(srcEv, m, oneMiB), FitTests: []int{0}, PossibleTests: []int{0}}
+		}
+		evOnly := newOverlapAnswerEvidenceSetWithConfig(context.Background(), tests, callsEv, defaultOverlapAnswerPlaceConfig())
+		if evOnly == nil || evOnly.Aborted() {
+			t.Fatalf("standalone ev unexpectedly aborted")
+		}
+		if srcEv.batchCalls != n {
+			t.Fatalf("standalone ev 64x1MiB batchCalls=%d, want %d", srcEv.batchCalls, n)
+		}
+
+		// 3. Standalone newOverlapTokenChainSet
+		srcTok := &countingBatchSource{payloads: payloads}
+		stubsTok := make([]*models.Mock, n)
+		for i, m := range raw {
+			stubsTok[i] = mkSizedStub(srcTok, m, oneMiB)
+		}
+		tokOnly := newOverlapTokenChainSet(tests, winEnds, stubsTok, make([]bool, n), nil)
+		if tokOnly == nil || tokOnly.Aborted() {
+			t.Fatalf("standalone tok unexpectedly aborted")
+		}
+		if srcTok.batchCalls != n {
+			t.Fatalf("standalone tok 64x1MiB batchCalls=%d, want %d", srcTok.batchCalls, n)
+		}
+	})
+
+	t.Run("oversized_mock_over_1MiB_goes_alone_and_halves_pack", func(t *testing.T) {
+		sizes := []int{512 * 1024, 2 * 1024 * 1024, 512 * 1024, 512 * 1024}
+		payloads := make(map[string]*models.Mock, len(sizes))
+		src := &countingBatchSource{payloads: payloads}
+		stubs := make([]*models.Mock, len(sizes))
+		calls := make([]OverlapAnswerEvidenceCallInput, len(sizes))
+		for i, sz := range sizes {
+			name := fmt.Sprintf("mix-%d", i)
+			m := makePlacePGV3InsertMock(name, "INSERT INTO orders VALUES($1)", fmt.Sprintf("ord-%d", 7000+i), ms(5+i), ms(6+i))
+			payloads[name] = m
+			stubs[i] = mkSizedStub(src, m, sz)
+			calls[i] = OverlapAnswerEvidenceCallInput{MockIdx: int32(i), Mock: stubs[i], FitTests: []int{0}, PossibleTests: []int{0}}
+		}
+		ev, tok := buildOverlapEvidenceAndTokenSets(context.Background(), tests, winEnds, calls, stubs, make([]bool, len(stubs)), nil)
+		if ev == nil || ev.Aborted() || tok == nil || tok.Aborted() {
+			t.Fatalf("mixed-size build unexpectedly aborted")
+		}
+		// Expected batches: [512KiB], [2MiB alone], [512KiB + 512KiB = 1MiB].
+		wantCounts := []int{1, 1, 2}
+		if len(src.batchCounts) != len(wantCounts) {
+			t.Fatalf("batchCounts=%v, want %v", src.batchCounts, wantCounts)
+		}
+		for i, want := range wantCounts {
+			if src.batchCounts[i] != want {
+				t.Fatalf("batch %d count=%d, want %d (all=%v)", i, src.batchCounts[i], want, src.batchCounts)
+			}
+		}
+	})
+
+	t.Run("small_mocks_keep_full_128_count_batch", func(t *testing.T) {
+		const n = 200
+		payloads := make(map[string]*models.Mock, n)
+		src := &countingBatchSource{payloads: payloads}
+		stubs := make([]*models.Mock, n)
+		calls := make([]OverlapAnswerEvidenceCallInput, n)
+		for i := 0; i < n; i++ {
+			name := fmt.Sprintf("sm-%03d", i)
+			m := makePlacePGV3InsertMock(name, "INSERT INTO orders VALUES($1)", fmt.Sprintf("ord-%04d", 8000+i), ms(5+i), ms(6+i))
+			payloads[name] = m
+			stubs[i] = mkSizedStub(src, m, 1024)
+			calls[i] = OverlapAnswerEvidenceCallInput{MockIdx: int32(i), Mock: stubs[i], FitTests: []int{0}, PossibleTests: []int{0}}
+		}
+		ev, tok := buildOverlapEvidenceAndTokenSets(context.Background(), tests, winEnds, calls, stubs, make([]bool, n), nil)
+		if ev == nil || ev.Aborted() || tok == nil || tok.Aborted() {
+			t.Fatalf("small-mock build unexpectedly aborted")
+		}
+		wantCounts := []int{128, 72}
+		if len(src.batchCounts) != len(wantCounts) || src.batchCounts[0] != 128 || src.batchCounts[1] != 72 {
+			t.Fatalf("small mocks batchCounts=%v, want %v", src.batchCounts, wantCounts)
+		}
+	})
+
+	t.Run("identical_ev_picks_under_1MiB_split_vs_in_memory", func(t *testing.T) {
+		m0 := makePlacePGV3InsertMock("m0", "INSERT INTO orders VALUES($1) RETURNING id", "ord-5000", ms(5), ms(7))
+		m1 := makePlacePGV3InsertMock("m1", "INSERT INTO orders VALUES($1) RETURNING id", "ord-5001", ms(45), ms(47))
+		m2 := makePlacePGV3InsertMock("m2", "INSERT INTO orders VALUES($1) RETURNING id", "ord-5002", ms(130), ms(132))
+		m3 := makePlacePGV3InsertMock("m3", "INSERT INTO orders VALUES($1) RETURNING id", "ord-5003", ms(150), ms(152))
+		inMem := []*models.Mock{m0, m1, m2, m3}
+		inMemCalls := []OverlapAnswerEvidenceCallInput{
+			{MockIdx: 0, Mock: m0, FitTests: []int{0}, PossibleTests: []int{0}},
+			{MockIdx: 1, Mock: m1, FitTests: []int{1}, PossibleTests: []int{1}},
+			{MockIdx: 2, Mock: m2, FitTests: []int{2, 3}, PossibleTests: []int{2, 3}},
+			{MockIdx: 3, Mock: m3, FitTests: []int{2, 3}, PossibleTests: []int{2, 3}},
+		}
+		evMem, _ := buildOverlapEvidenceAndTokenSets(context.Background(), tests, winEnds, inMemCalls, inMem, make([]bool, 4), nil)
+
+		src := &countingBatchSource{payloads: map[string]*models.Mock{"m0": m0, "m1": m1, "m2": m2, "m3": m3}}
+		disk := []*models.Mock{
+			mkSizedStub(src, m0, 700*1024),
+			mkSizedStub(src, m1, 700*1024),
+			mkSizedStub(src, m2, 700*1024),
+			mkSizedStub(src, m3, 700*1024),
+		}
+		diskCalls := []OverlapAnswerEvidenceCallInput{
+			{MockIdx: 0, Mock: disk[0], FitTests: []int{0}, PossibleTests: []int{0}},
+			{MockIdx: 1, Mock: disk[1], FitTests: []int{1}, PossibleTests: []int{1}},
+			{MockIdx: 2, Mock: disk[2], FitTests: []int{2, 3}, PossibleTests: []int{2, 3}},
+			{MockIdx: 3, Mock: disk[3], FitTests: []int{2, 3}, PossibleTests: []int{2, 3}},
+		}
+		evDisk, _ := buildOverlapEvidenceAndTokenSets(context.Background(), tests, winEnds, diskCalls, disk, make([]bool, 4), nil)
+
+		round := []OverlapAnswerEvidenceRoundCall{
+			{MockIdx: 2, PossibleTests: []int{2, 3}},
+			{MockIdx: 3, PossibleTests: []int{2, 3}},
+		}
+		picksMem := evMem.ResolveRound(round)
+		picksDisk := evDisk.ResolveRound(round)
+		if picksMem[2] != 2 || picksMem[3] != 3 || picksDisk[2] != picksMem[2] || picksDisk[3] != picksMem[3] {
+			t.Fatalf("byte-capped picks mismatch: mem=%v disk=%v", picksMem, picksDisk)
+		}
+		if src.batchCalls != 4 {
+			t.Fatalf("expected 4 single-mock batches for 4x700KiB, got %d", src.batchCalls)
 		}
 	})
 }

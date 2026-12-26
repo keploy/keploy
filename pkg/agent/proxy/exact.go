@@ -1327,9 +1327,17 @@ func (m *MockManager) lookupLiveOutsideMock(mk *models.Mock) *models.Mock {
 //     same epoch still commits ("a test's call that commits after its end is
 //     still the window's"), while a new stagingEpoch replaces st and refuses
 //     recordings from any prior epoch.
-//  3. On a miss while an UnfilteredWindow is active, verifies against the
+//  3. On a miss at app start (v.atAppStart) when no UnfilteredWindow is active,
+//     verifies a single session-tier recording found via RangeRecordedSet on
+//     disk (one by one, no entry cap, warning on read error) and admits only
+//     that hit into st.admitted.
+//  4. On a miss while an UnfilteredWindow is active, verifies against the
 //     window's off-heap DiskMocks index.
 func (m *MockManager) resolveOutsideStaged(st *outsideState, mk *models.Mock) *models.Mock {
+	return m.resolveOutsideStagedIn(m.exact.view.Load(), st, mk)
+}
+
+func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk *models.Mock) *models.Mock {
 	if mk == nil || mk.Name == "" {
 		return nil
 	}
@@ -1341,6 +1349,9 @@ func (m *MockManager) resolveOutsideStaged(st *outsideState, mk *models.Mock) *m
 	}
 	if staged := st.lookupStaged(mk.Name); staged != nil {
 		return staged
+	}
+	if admitted := m.resolveAppStartDiskMock(v, st, mk); admitted != nil {
+		return admitted
 	}
 	w := m.activeUnfilteredWindow()
 	if w == nil || w.store == nil || mk.TestModeInfo.ID < 0 {
@@ -6355,7 +6366,7 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 	if v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, false) || m.bootConsumed(mk) {
 		return false
 	}
-	staged := m.resolveOutsideStaged(m.outsideNow(), mk)
+	staged := m.resolveOutsideStagedIn(v, m.outsideNow(), mk)
 	if staged == nil || staged.Kind != mk.Kind {
 		return false
 	}
@@ -6363,6 +6374,67 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 		return false
 	}
 	return true
+}
+
+// resolveAppStartDiskMock verifies and admits a single session-tier recording
+// left on unfilteredDisk by exact staging when an app-start call misses the
+// staged OutsideTestPool and finds the recording via RangeRecordedSet. It scans
+// metadata names without decoding non-matching entries, has no entry cap, logs
+// a warning on any read error, and admits only the single winning hit into
+// st.admitted.
+func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk *models.Mock) *models.Mock {
+	if v == nil || !v.atAppStart || mk == nil || mk.Name == "" || mk.Kind == "" {
+		return nil
+	}
+	if mk.TestModeInfo.Lifetime == models.LifetimePerTest || m.activeUnfilteredWindow() != nil {
+		return nil
+	}
+	if v.holds(mk.Name) || v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, false) || m.bootConsumed(mk) {
+		return nil
+	}
+	if _, replaced := v.sourcesReplaced[mk.Name]; replaced {
+		return nil
+	}
+	m.exact.ofKind.mu.Lock()
+	src := m.exact.ofKind.staged
+	m.exact.ofKind.mu.Unlock()
+	if src == nil {
+		return nil
+	}
+	var found *models.Mock
+	var loadErr error
+	srcErr := src(mk.Kind, func(name string, load func() (*models.Mock, error)) bool {
+		if name != mk.Name {
+			return true
+		}
+		decoded, err := load()
+		if err != nil {
+			loadErr = err
+			return false
+		}
+		if decoded != nil && decoded.TestModeInfo.Lifetime != models.LifetimePerTest {
+			found = decoded
+		}
+		return false
+	})
+	if (srcErr != nil || loadErr != nil) && m.logger != nil {
+		err := loadErr
+		if err == nil {
+			err = srcErr
+		}
+		m.logger.Warn("app-start disk verification of session recording hit a read error",
+			zap.String("kind", string(mk.Kind)),
+			zap.String("mock", mk.Name),
+			zap.Error(err))
+	}
+	if found == nil {
+		return nil
+	}
+	if st != nil {
+		actual, _ := st.admitted.LoadOrStore(found.Name, found)
+		return actual.(*models.Mock)
+	}
+	return found
 }
 
 // exactVerdict is how exact serving settles a consume a parser reports.
