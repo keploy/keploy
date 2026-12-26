@@ -201,7 +201,7 @@ func promoteTimelessStartupToWorker(
 			}
 			seen[mk.Name] = true
 			wm := models.NewWindowedMock(mk)
-			if !wm.TestMock || !wm.At.IsZero() || !wm.Place.IsZero() || mk.IsAsync() || mk.DeclaredSessionCall() {
+			if !wm.TestMock || !wm.At.IsZero() || !wm.Place.IsZero() || mk.IsAsync() || mk.ServedAsSessionCall() {
 				continue
 			}
 			workerScope = append(workerScope, models.MockEntry{

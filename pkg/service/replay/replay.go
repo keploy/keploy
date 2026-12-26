@@ -6268,6 +6268,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			notePIIMaskedConsumed(answeredInGap)
 			r.exact.notePIIMaskedRelaxedOwned(tc.Name, answeredInGap)
 
+			// Release the pre-send gate right before sending the streaming
+			// test's request so calls arriving before reqSentAt never claim
+			// tc's own recordings, matching the main test loop.
+			r.releaseExactTestBeforeSend(runTestSetCtx, tc.Name)
+
 			// Execute: SimulateRequest returns once response headers arrive;
 			// for streaming cases the body reader is drained later by
 			// CompareHTTPStream below, so in-stream mock consumption can

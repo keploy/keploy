@@ -1489,12 +1489,18 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			reusableWorker[e.Name] = true
 		}
 	}
+	liftSessionCalls := !provenswitch.On() && models.SessionCallsDeclared()
 	mapped := map[string]bool{}
 	for test, entries := range mappings {
 		names := make([]string, 0, len(entries))
 		for _, e := range entries {
 			if e.Name == "" || reusableWorker[e.Name] {
 				continue
+			}
+			if liftSessionCalls {
+				if mk := storedByName[e.Name]; mk != nil && mk.CoveredBySessionCall() && !models.IsMessageDelivery(mk) {
+					continue
+				}
 			}
 			mapped[e.Name] = true
 			dataPlane, ok := held[e.Name]
@@ -1648,7 +1654,7 @@ func (p *exactPlan) promoteSyncStartupPool(cutoff time.Time, testCases []*models
 	keptPool := make([]string, 0, len(p.pool))
 	for _, name := range p.pool {
 		mk := byName[name]
-		if mk == nil || mk.OutsideTestScopes() || excluded[name] || mk.IsAsync() || mk.DeclaredSessionCall() {
+		if mk == nil || mk.OutsideTestScopes() || excluded[name] || mk.IsAsync() || mk.ServedAsSessionCall() {
 			keptPool = append(keptPool, name)
 			continue
 		}

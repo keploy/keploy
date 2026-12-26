@@ -4,6 +4,8 @@ import (
 	"net"
 	"strings"
 	"sync/atomic"
+
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // SessionCallRule declares an HTTP or HTTP/2 call that every test may be
@@ -142,6 +144,25 @@ func (m *Mock) DeclaredSessionCall() bool {
 	}
 	lt, ok := statedLifetime(m)
 	return ok && lt == LifetimePerTest && namedSessionCall(m)
+}
+
+// CoveredBySessionCall reports whether m is an HTTP or HTTP/2 recording that
+// any declared session call covers (SetSessionCalls, keploy.yaml
+// sessionCalls), including rules that match by path prefix or omit the method.
+func (m *Mock) CoveredBySessionCall() bool {
+	return m != nil && declaredSessionCall(m)
+}
+
+// ServedAsSessionCall reports whether m is served to every test as a declared
+// session call under the active mode: under the proven switch (KEPLOY_PROVEN)
+// only a stated per-test recording named exactly by method and whole path
+// (DeclaredSessionCall); by default, any HTTP or HTTP/2 recording covered by
+// a sessionCalls rule (CoveredBySessionCall).
+func (m *Mock) ServedAsSessionCall() bool {
+	if provenswitch.On() {
+		return m.DeclaredSessionCall()
+	}
+	return m.CoveredBySessionCall()
 }
 
 // SessionCallDeclared says how the declared session calls (SetSessionCalls)

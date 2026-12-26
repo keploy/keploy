@@ -5469,7 +5469,7 @@ func (v *exactView) inBackgroundPool(mk *models.Mock) bool {
 // does one a keploy.yaml sessionCalls entry names served to every test
 // (models.Mock.DeclaredSessionCall): spent once, it would answer one test.
 func (v *exactView) spendsAsPool(mk *models.Mock) bool {
-	return v.bg.inPool(mk.Name) && !mk.IsProtocolPhase() && !mk.IsAsync() && !mk.DeclaredSessionCall()
+	return v.bg.inPool(mk.Name) && !mk.IsProtocolPhase() && !mk.IsAsync() && !mk.ServedAsSessionCall()
 }
 
 // isWorker reports whether name is one of the set's worker-scope mocks the
