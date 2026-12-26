@@ -5287,11 +5287,9 @@ func (p *Proxy) Record(ctx context.Context, mocks chan<- *models.Mock, opts mode
 	p.isGracefulShutdown.Store(false)
 	p.stopBegun.Store(false)
 	p.mockReplaySession.Store(false)
-	if mm := p.getMockManager(); mm != nil {
-		p.stage(mm, "mock-replay", func(m *MockManager) {
-			m.SetMockReplaySession(false)
-		})
-	}
+	p.forEachMockManager(func(m *MockManager) {
+		m.SetMockReplaySession(false)
+	})
 	// Reset DNS mock deduplication tracker for fresh recording
 	p.ResetRecordedDNSMocks()
 	// The process's mock manager starts the recording before its first
@@ -5504,7 +5502,7 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	p.getMockManager().SetReadsSetEnds(opts.ReadsSetEnds)
 	isMockReplay := opts.OnMiss != ""
 	p.mockReplaySession.Store(isMockReplay)
-	p.stage(p.getMockManager(), "mock-replay", func(m *MockManager) {
+	p.forEachMockManager(func(m *MockManager) {
 		m.SetMockReplaySession(isMockReplay)
 	})
 	p.wireReplayMockManager(p.getMockManager())
