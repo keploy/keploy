@@ -879,6 +879,10 @@ func TestSameDynamicRoleSessionName(t *testing.T) {
 		{name: "prefixed_static_vs_epoch", rec: "svc-prod", live: "svc-1700000000", want: false},
 		{name: "uuid_vs_timestamp", rec: "550e8400-e29b-41d4-a716-446655440000", live: "2026-12-24T10:00:00Z", want: false},
 		{name: "k8s_pod_vs_plain_word", rec: "shop-api-7d9f8b6c5d-x2x4z", live: "shop-api-7d9f8b6c5d-alpha", want: false},
+		{name: "cross_role_s3_reader_writer", rec: "acme-s3reader-prod1", live: "acme-s3writer-prod2", want: false},
+		{name: "cross_env_v2_billing_payment", rec: "app-v2billing-east1", live: "app-v2payment-west2", want: false},
+		{name: "cross_user_after_rs_hash", rec: "svc-a1b2c3d4-user1", live: "svc-a1b2c3d4-user2", want: false},
+		{name: "unpadded_22char_non_rfc_uuid_words", rec: "Region1-UserAlice-AppA", live: "Region2-UserBob-OtherQ", want: false},
 	}
 
 	for _, tc := range cases {

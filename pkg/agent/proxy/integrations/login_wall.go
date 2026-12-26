@@ -409,8 +409,20 @@ func hasStructuredBodyField(low string, key string, allowGraphQL bool) bool {
 }
 
 func hasGrantTypeClientCredentials(low string) bool {
-	if strings.Contains(low, "grant_type=client_credentials") {
-		return true
+	const needle = "grant_type=client_credentials"
+	for off := 0; off < len(low); {
+		idx := strings.Index(low[off:], needle)
+		if idx < 0 {
+			break
+		}
+		abs := off + idx
+		after := abs + len(needle)
+		beforeOK := abs == 0 || low[abs-1] == '&' || low[abs-1] == '?' || low[abs-1] == ';' || low[abs-1] == '\n'
+		afterOK := after == len(low) || low[after] == '&' || low[after] == ';' || low[after] == '\r' || low[after] == '\n'
+		if beforeOK && afterOK {
+			return true
+		}
+		off = abs + len(needle)
 	}
 	if idx := strings.Index(low, `"grant_type"`); idx >= 0 {
 		rest := strings.TrimSpace(low[idx+len(`"grant_type"`):])
@@ -472,7 +484,7 @@ func hasCredentialSwitchBody(method, last, parent, body string, pathSwitch bool)
 		}
 	}
 	if pathSwitch || isExplicitVerifyPath(last, parent) {
-		for _, wk := range []string{"pass", "passcode", "otp", "pin"} {
+		for _, wk := range []string{"pass", "passcode", "otp", "otp_code", "otpcode", "totp", "twofactorcode", "mfacode", "pin"} {
 			if hasStructuredBodyField(low, wk, allowGQL) {
 				return true
 			}
@@ -603,20 +615,34 @@ func isHashedSecretIdentityField(lowKey string) bool {
 	return leaf == "pin" || leaf == "passcode"
 }
 
-func isSharedAccountLoginField(lowKey string) bool {
-	switch unwrapLoginFieldLeaf(lowKey) {
-	case "account", "account_id", "accountid":
+func isSharedAccountLoginField(fullPath string) bool {
+	leaf := unwrapLoginFieldLeaf(fullPath)
+	switch leaf {
+	case "account", "account_id", "accountid", "client_id", "clientid":
 		return true
+	case "id":
+		var parent string
+		if br := strings.LastIndexByte(fullPath, '['); br > 0 && strings.HasSuffix(fullPath, "]") {
+			parent = fullPath[:br]
+		} else if dot := strings.LastIndexByte(fullPath, '.'); dot > 0 {
+			parent = fullPath[:dot]
+		}
+		if parent != "" {
+			switch unwrapLoginFieldLeaf(parent) {
+			case "account", "client", "tenant", "org", "organization", "store", "workspace", "project", "company":
+				return true
+			}
+		}
 	}
 	return false
 }
 
-func isDeviceOrInfraParent(parent string) bool {
+func isAllowedLoginIDParent(parent string) bool {
 	switch unwrapLoginFieldLeaf(parent) {
-	case "terminal", "device", "pos", "kiosk", "machine", "station",
-		"node", "host", "browser", "hardware", "printer", "scanner",
-		"register", "till", "reader", "gateway", "router", "server",
-		"pod", "container", "instance":
+	case "user", "member", "principal", "subject", "person", "employee",
+		"staff", "operator", "cashier", "agent", "customer",
+		"data", "input", "payload", "credentials", "auth", "login",
+		"params", "variables", "body", "req", "request":
 		return true
 	}
 	return false
@@ -631,10 +657,10 @@ func isRecognizedLoginUserField(fullPath string, isJSONRPC bool) bool {
 	leaf := unwrapLoginFieldLeaf(fullPath)
 	if leaf == "id" {
 		if br := strings.LastIndexByte(fullPath, '['); br > 0 && strings.HasSuffix(fullPath, "]") {
-			return !isDeviceOrInfraParent(fullPath[:br])
+			return isAllowedLoginIDParent(fullPath[:br])
 		}
 		if dot := strings.LastIndexByte(fullPath, '.'); dot > 0 {
-			return !isDeviceOrInfraParent(fullPath[:dot])
+			return isAllowedLoginIDParent(fullPath[:dot])
 		}
 		return !isJSONRPC
 	}
@@ -761,7 +787,7 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, st *l
 			st.fields[path] = s
 			if isRecognizedLoginUserField(path, isJSONRPC) {
 				st.hasBodyUser = true
-				if !isSharedAccountLoginField(low) {
+				if !isSharedAccountLoginField(path) {
 					st.hasNonSharedBodyUser = true
 				}
 			}
@@ -780,7 +806,7 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, st *l
 			st.fields[path] = s
 			if isRecognizedLoginUserField(path, isJSONRPC) {
 				st.hasBodyUser = true
-				if !isSharedAccountLoginField(low) {
+				if !isSharedAccountLoginField(path) {
 					st.hasNonSharedBodyUser = true
 				}
 			}
@@ -796,7 +822,7 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, st *l
 			st.fields[path] = s
 			if isRecognizedLoginUserField(path, isJSONRPC) {
 				st.hasBodyUser = true
-				if !isSharedAccountLoginField(low) {
+				if !isSharedAccountLoginField(path) {
 					st.hasNonSharedBodyUser = true
 				}
 			}
@@ -1097,7 +1123,7 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 	cache := loginWallCacheFor(db)
 	cacheKey := loginWallCacheKey{kind: kind, gen: gen, sched: sched}
 	if cache != nil && hasGen && KeptGeneration(gen) {
-		if cached, ok := cache.get(cacheKey); ok {
+		if cached, ok := cache.get(cacheKey); ok && cached != nil {
 			return cached
 		}
 	}
