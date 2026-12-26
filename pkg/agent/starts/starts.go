@@ -805,14 +805,17 @@ func (r *Registry) MappedToOtherTest(pid uint32, name string) (other, known bool
 	if _, ok := r.sets[setKey]; !ok {
 		return false, false
 	}
+	if a.f == nil {
+		// No test is open for this worker (app start, gap, or late call
+		// after the test closed): outside-test rules decide.
+		return false, true
+	}
 	places := r.setOwners[setKey][name]
 	if len(places) == 0 {
 		return false, true
 	}
-	if a.f != nil {
-		if _, own := places[a.f.place]; own {
-			return false, true
-		}
+	if _, own := places[a.f.place]; own {
+		return false, true
 	}
 	return true, true
 }

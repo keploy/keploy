@@ -474,16 +474,17 @@ func TestRegistry_MappedToOtherTest(t *testing.T) {
 	if other, known := r.MappedToOtherTest(999, "mock-t1"); other || known {
 		t.Fatalf("unknown pid: got (%v, %v), want (false, false)", other, known)
 	}
-	// Register worker (suite level, no test open yet) and a child process.
+	// Register worker (suite level, no test open yet) and a child process:
+	// outside any open test, outside-test rules decide (other=false, known=true).
 	r.Begin(200, "/repo/e2e/orders", "/repo/e2e/orders", true, at(10))
 	f.spawn(201, 200, at(20), "/tmp/orders-app")
 	for _, tc := range []struct {
 		name string
 		want bool
 	}{
-		{"mock-t1", true},
-		{"mock-t2", true},
-		{"mock-shared", true},
+		{"mock-t1", false},
+		{"mock-t2", false},
+		{"mock-shared", false},
 		{"boot-1", false},
 		{"runner-1", false},
 		{"unlisted", false},
@@ -511,9 +512,10 @@ func TestRegistry_MappedToOtherTest(t *testing.T) {
 			t.Errorf("in test-1 MappedToOtherTest(%q) = (%v, %v), want (%v, true)", tc.name, other, known, tc.want)
 		}
 	}
-	// Close test-1 (back to gap): test-1's recordings now map to another test.
+	// Close test-1 (back to gap): no test is open, so outside-test rules
+	// decide and MappedToOtherTest returns (false, true).
 	r.End(200, "test-1", false, at(40))
-	if other, known := r.MappedToOtherTest(201, "mock-t1"); !known || !other {
-		t.Errorf("after test-1 end MappedToOtherTest(mock-t1) = (%v, %v), want (true, true)", other, known)
+	if other, known := r.MappedToOtherTest(201, "mock-t1"); !known || other {
+		t.Errorf("after test-1 end MappedToOtherTest(mock-t1) = (%v, %v), want (false, true)", other, known)
 	}
 }
