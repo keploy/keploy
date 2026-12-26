@@ -4608,8 +4608,12 @@ func TestGenericStrict_DateOrderDecision1225(t *testing.T) {
 				return nil
 			})
 			mm.SetMocksWithWindow(nil, mocks, models.BaseTime, now.Add(time.Hour))
-			// Empty test name puts MockManager in exact OutsideTestView!
-			mm.ServeExactTest("", nil)
+			names := make([]string, 0, len(mocks))
+			for _, m := range mocks {
+				names = append(names, m.Name)
+			}
+			// App-start pool view puts MockManager in exact OutsideTestView before the first test.
+			mm.ServeExactPool(models.PoolKeyNone, names)
 			return mm
 		}
 

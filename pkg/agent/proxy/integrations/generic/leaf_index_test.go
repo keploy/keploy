@@ -66,7 +66,11 @@ func (d *exactGenericTestDB) GetMySQLCounts() (int, int, int) { return 0, 0, 0 }
 func (d *exactGenericTestDB) ExactServing() bool              { return d.serving }
 func (d *exactGenericTestDB) ExactMatching() bool             { return d.serving }
 func (d *exactGenericTestDB) ExactMatchingArmed() bool        { return d.serving }
-func (d *exactGenericTestDB) StagingGeneration() uint64       { return 1 }
+func (d *exactGenericTestDB) InOpenTest() bool                { return d.serving }
+func (d *exactGenericTestDB) IsOutsideEveryTestRecording(m *models.Mock) bool {
+	return d.InBackground(m)
+}
+func (d *exactGenericTestDB) StagingGeneration() uint64 { return 1 }
 func (d *exactGenericTestDB) InBackground(m *models.Mock) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()

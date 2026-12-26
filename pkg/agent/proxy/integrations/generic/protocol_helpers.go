@@ -2581,6 +2581,11 @@ func isGenericBinaryReadRequest(buf []byte, reqBuff [][]byte) bool {
 	if isTDSSelectReadRequest(buf) {
 		return true
 	}
+	if len(buf) >= 16 && (buf[0] == 0x01 || buf[0] == 0x03) && len(reqBuff) > 0 && totalBytes(reqBuff) > len(buf) {
+		if isTDSSelectReadRequest(joinChunksPrefix(reqBuff, 4<<20)) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -3142,13 +3147,80 @@ func extractTDSUTF16ASCIITextAtOffset(body []byte, off int) string {
 	return stripLeadingSQLComments(sb.String())
 }
 
+func stripTDSSQLQuotedIdents(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	for i := 0; i < len(sql); i++ {
+		switch sql[i] {
+		case '[':
+			b.WriteByte(' ')
+			i++
+			for i < len(sql) {
+				if sql[i] == ']' {
+					if i+1 < len(sql) && sql[i+1] == ']' {
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+		case '"':
+			b.WriteByte(' ')
+			i++
+			for i < len(sql) {
+				if sql[i] == '"' {
+					if i+1 < len(sql) && sql[i+1] == '"' {
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+		default:
+			b.WriteByte(sql[i])
+		}
+	}
+	return b.String()
+}
+
+func extractTDSRPCStatementText(payload []byte) (procID uint16, stmt string, ok bool) {
+	rpc, okRPC := parseTDSRPCRequest(payload)
+	if !okRPC {
+		return 0, "", false
+	}
+	switch rpc.procID {
+	case 10: // sp_executesql: @stmt is named or param 0.
+		for _, p := range rpc.params {
+			if !p.isNull && (strings.EqualFold(p.name, "@stmt") || strings.EqualFold(p.name, "@statement")) {
+				return rpc.procID, p.val, true
+			}
+		}
+		if len(rpc.params) > 0 && !rpc.params[0].isNull {
+			return rpc.procID, rpc.params[0].val, true
+		}
+	case 11, 13: // sp_prepare, sp_prepexec: @stmt is named or param 2.
+		for _, p := range rpc.params {
+			if !p.isNull && (strings.EqualFold(p.name, "@stmt") || strings.EqualFold(p.name, "@statement")) {
+				return rpc.procID, p.val, true
+			}
+		}
+		if len(rpc.params) >= 3 && !rpc.params[2].isNull {
+			return rpc.procID, rpc.params[2].val, true
+		}
+	}
+	return rpc.procID, "", false
+}
+
 func tdsSQLTextHasSelectAndNoWrites(text string) (hasSelect, hasWrite bool) {
 	if text == "" {
 		return false, false
 	}
-	// Strip SQL comments and single-quoted string literals before keyword
-	// scanning so SELECT ... WHERE action = 'DELETE' stays a read.
-	cleaned := stripSQLCommentsPreserveQuotedIdents(text, true)
+	// Strip SQL comments, single-quoted string literals, and bracket/double-
+	// quoted identifiers before keyword scanning so SELECT [delete] ... WHERE
+	// action = 'DELETE' stays a read.
+	cleaned := stripTDSSQLQuotedIdents(stripSQLCommentsPreserveQuotedIdents(text, true))
 	upper := strings.ToUpper(cleaned)
 	for _, pat := range []string{"SELECT ", "SELECT\t", "SELECT\n", "SELECT\r"} {
 		if strings.Contains(upper, pat) {
@@ -3168,15 +3240,28 @@ func tdsSQLTextHasSelectAndNoWrites(text string) (hasSelect, hasWrite bool) {
 }
 
 // isTDSRPCPreparedSelectSQL inspects an MS-TDS sp_prepare (11) or sp_prepexec
-// (13) RPC request packet, scanning UTF-16LE text at both offset 0 and offset
-// 1 because the preceding @handle OUTPUT parameter can align SQL on an odd byte.
+// (13) RPC request packet (reassembling multi-packet >4 KiB RPC frames),
+// judging only the parsed SQL statement parameter when available so write words
+// inside bound values never turn a read into a write.
 func isTDSRPCPreparedSelectSQL(raw []byte) (isPrepareOrPrepExec bool, isSelect bool) {
 	procID, _, ok := parseTDSRPCProcAndParams(raw)
 	if !ok || (procID != 11 && procID != 13) {
 		return false, false
 	}
 	pktLen := int(binary.BigEndian.Uint16(raw[2:4]))
-	body := skipTDSAllHeaders(raw[8:pktLen])
+	payload := raw[8:pktLen]
+	if _, fullPayload, okFull := reassembleTDSPacket(raw); okFull && len(fullPayload) > 0 {
+		payload = fullPayload
+	}
+	if pID, stmt, okStmt := extractTDSRPCStatementText(payload); okStmt && (pID == 11 || pID == 13) {
+		if innerSQL, okInner := extractTDSExecSpExecuteSQLInnerSQL(stmt); okInner {
+			sel, wr := tdsSQLTextHasSelectAndNoWrites(innerSQL)
+			return true, sel && !wr
+		}
+		sel, wr := tdsSQLTextHasSelectAndNoWrites(stmt)
+		return true, sel && !wr
+	}
+	body := skipTDSAllHeaders(payload)
 	sel0, wr0 := tdsSQLTextHasSelectAndNoWrites(extractTDSUTF16ASCIITextAtOffset(body, 0))
 	sel1, wr1 := tdsSQLTextHasSelectAndNoWrites(extractTDSUTF16ASCIITextAtOffset(body, 1))
 	return true, (sel0 || sel1) && !wr0 && !wr1
@@ -3194,15 +3279,13 @@ func isTDSSelectReadRequest(buf []byte) bool {
 	if pktLen < 16 || pktLen > len(buf) {
 		return false
 	}
-	body := buf[8:pktLen]
-	if pktType == 0x01 {
-		if _, fullPayload, okFull := reassembleTDSPacket(buf); okFull && len(fullPayload) > 0 {
-			body = fullPayload
-		}
+	payload := buf[8:pktLen]
+	if _, fullPayload, okFull := reassembleTDSPacket(buf); okFull && len(fullPayload) > 0 {
+		payload = fullPayload
 	}
 	// Skip TDS 7.2+ ALL_HEADERS prefix when valid so header bytes never
 	// pollute UTF-16LE SQL extraction.
-	body = skipTDSAllHeaders(body)
+	body := skipTDSAllHeaders(payload)
 	if pktType == 0x03 {
 		if procID, _, okRPC := parseTDSRPCProcAndParams(buf); okRPC {
 			switch procID {
@@ -3212,8 +3295,16 @@ func isTDSSelectReadRequest(buf []byte) bool {
 				return false
 			}
 		}
-		// Scan BOTH offset 0 and offset 1 for RPC (0x03) because a 5- or 9-byte
-		// @handle parameter before @params/@stmt places UTF-16LE text on an odd byte.
+		if pID, stmt, okStmt := extractTDSRPCStatementText(payload); okStmt && (pID == 10 || pID == 13) {
+			if innerSQL, okInner := extractTDSExecSpExecuteSQLInnerSQL(stmt); okInner {
+				hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(innerSQL)
+				return hasSel && !hasWrite
+			}
+			hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(stmt)
+			return hasSel && !hasWrite
+		}
+		// Fallback when RPC param parsing fails: scan BOTH offset 0 and offset 1
+		// because a 5- or 9-byte @handle parameter aligns UTF-16LE on an odd byte.
 		sel0, wr0 := tdsSQLTextHasSelectAndNoWrites(extractTDSUTF16ASCIITextAtOffset(body, 0))
 		sel1, wr1 := tdsSQLTextHasSelectAndNoWrites(extractTDSUTF16ASCIITextAtOffset(body, 1))
 		return (sel0 || sel1) && !wr0 && !wr1
