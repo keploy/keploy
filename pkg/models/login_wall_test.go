@@ -1,0 +1,412 @@
+package models
+
+import (
+	"encoding/base64"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+func makeLoginWallTestJWT(sub, jti string) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	pay := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"iss":"https://auth.example","sub":%q,"jti":%q}`, sub, jti)))
+	return "Bearer " + hdr + "." + pay + ".sig"
+}
+
+func TestLoginWall_CookieNormalizationAndTenantHeaders(t *testing.T) {
+	for _, lb := range LoadBalancerCookieNames {
+		if !IsLoadBalancerCookieName(lb) || !IsLoadBalancerCookieName(strings.ToUpper(lb)) {
+			t.Fatalf("expected %q to be recognized as LB cookie", lb)
+		}
+	}
+	if got := NormalizeLoginWallCookie("AWSALB=abc; AWSALBCORS=def; GCLB=xyz"); got != "" {
+		t.Fatalf("LB-only cookies must normalize empty, got %q", got)
+	}
+	if got := NormalizeLoginWallCookie("AWSALB=abc; sid=userA; ARRAffinity=node1; _ga=GA1.2.111; _gid=GA1.2.222; pref=dark"); got != "pref=dark; sid=userA" {
+		t.Fatalf("unexpected cookie normalization: got %q", got)
+	}
+	if got := NormalizeLoginWallCookie("pref=dark; _ga_XYZ=999; BIGipServerPool1=node2; sid=userA; _fbp=fb.1.2"); got != "pref=dark; sid=userA" {
+		t.Fatalf("cookie reorder + analytics/BIGip strip mismatch: got %q", got)
+	}
+	if !IsAnalyticsCookieName("_ga") || !IsAnalyticsCookieName("_GA_12345") || !IsAnalyticsCookieName("_hjSessionUser_1") || IsAnalyticsCookieName("sid") {
+		t.Fatal("analytics cookie classification mismatch")
+	}
+	if IsLoginWallHeader("x-amz-security-token") {
+		t.Fatal("x-amz-security-token must be excluded from login wall")
+	}
+	if !IsLoginWallHeader("authorization") || !IsLoginWallHeader("cookie") || !IsLoginWallHeader("x-tenant") {
+		t.Fatal("authorization, cookie, and x-tenant must be login wall headers")
+	}
+	if !IsTenantWallHeader("X-Tenant-ID") || IsTenantWallHeader("authorization") {
+		t.Fatal("tenant header classification mismatch")
+	}
+}
+
+func TestLoginWall_RenewalOverlapTwoUsersAndTenantRename(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	t.Run("non_overlapping_renewal_allows_own_refuses_other_test", func(t *testing.T) {
+		var ws []TestWindow
+		for i := 1; i <= 10; i++ {
+			s := t0.Add(time.Duration(i*10) * time.Second)
+			ws = append(ws, TestWindow{TestCase: fmt.Sprintf("test-%d", i), Start: s, End: s.Add(5 * time.Second)})
+		}
+		idx := NewLoginWallIndex(NewWindowSchedule(ws))
+		for i := 1; i <= 10; i++ {
+			tok := "Bearer ya29-token-1"
+			if i >= 6 {
+				tok = "Bearer ya29-token-2"
+			}
+			idx.AddRecording("api.example.com", t0.Add(time.Duration(i*10+2)*time.Second), map[string]string{
+				"authorization": tok,
+			}, nil)
+		}
+		idx.Finalize()
+
+		// Own recording in test-6: non-overlapping -> allowed (served with notice).
+		if refused, _ := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-6",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"authorization": "Bearer ya29-token-1"},
+			RecLower:        map[string]string{"authorization": "Bearer ya29-token-2"},
+		}); refused {
+			t.Fatal("non-overlapping renewal must NOT refuse own recording")
+		}
+		// Another test's recording: always refused.
+		if refused, hdrs := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-6",
+			OwnedByOpenTest: false,
+			LiveLower:       map[string]string{"authorization": "Bearer ya29-token-1"},
+			RecLower:        map[string]string{"authorization": "Bearer ya29-token-2"},
+		}); !refused || len(hdrs) != 1 || hdrs[0] != "authorization" {
+			t.Fatalf("other test recording with different login must be refused, got refused=%v hdrs=%v", refused, hdrs)
+		}
+	})
+
+	t.Run("overlapping_sequential_renewal_3plus_tests_allows_own", func(t *testing.T) {
+		var ws []TestWindow
+		for i := 1; i <= 10; i++ {
+			s := t0.Add(time.Duration(i*2) * time.Second)
+			ws = append(ws, TestWindow{TestCase: fmt.Sprintf("test-%d", i), Start: s, End: s.Add(5 * time.Second)})
+		}
+		idx := NewLoginWallIndex(NewWindowSchedule(ws))
+		for i := 1; i <= 10; i++ {
+			tok := "Bearer ya29-token-1"
+			if i >= 6 {
+				tok = "Bearer ya29-token-2"
+			}
+			idx.AddRecording("api.example.com", t0.Add(time.Duration(i*2+1)*time.Second), map[string]string{
+				"authorization": tok,
+			}, nil)
+		}
+		idx.Finalize()
+
+		// Tests overlap continuously, T1 in 1-5 and T2 in 6-10 strictly sequential (>= 3 each):
+		// own recording stays allowed.
+		if refused, _ := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-6",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"authorization": "Bearer ya29-token-1"},
+			RecLower:        map[string]string{"authorization": "Bearer ya29-token-2"},
+		}); refused {
+			t.Fatal("strictly sequential >=3-test overlapping renewal must NOT refuse own recording")
+		}
+	})
+
+	t.Run("overlapping_two_users_interleaved_refuses_own", func(t *testing.T) {
+		var ws []TestWindow
+		for i := 1; i <= 8; i++ {
+			s := t0.Add(time.Duration(i*2) * time.Second)
+			ws = append(ws, TestWindow{TestCase: fmt.Sprintf("test-%d", i), Start: s, End: s.Add(5 * time.Second)})
+		}
+		idx := NewLoginWallIndex(NewWindowSchedule(ws))
+		for i := 1; i <= 8; i++ {
+			tok := "Bearer user-alice"
+			if i%2 == 0 {
+				tok = "Bearer user-bob"
+			}
+			idx.AddRecording("api.example.com", t0.Add(time.Duration(i*2+1)*time.Second), map[string]string{
+				"authorization": tok,
+			}, nil)
+		}
+		idx.Finalize()
+
+		if refused, hdrs := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-2",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"authorization": "Bearer user-alice"},
+			RecLower:        map[string]string{"authorization": "Bearer user-bob"},
+		}); !refused || len(hdrs) != 1 || hdrs[0] != "authorization" {
+			t.Fatalf("interleaved overlapping two users must refuse own recording, got refused=%v hdrs=%v", refused, hdrs)
+		}
+	})
+
+	t.Run("overlapping_two_users_one_call_each_refuses_own", func(t *testing.T) {
+		ws := []TestWindow{
+			{TestCase: "test-1", Start: t0, End: t0.Add(5 * time.Second)},
+			{TestCase: "test-2", Start: t0.Add(2 * time.Second), End: t0.Add(7 * time.Second)},
+		}
+		idx := NewLoginWallIndex(NewWindowSchedule(ws))
+		idx.AddRecording("api.example.com", t0.Add(1*time.Second), map[string]string{"authorization": "Bearer user-alice"}, nil)
+		idx.AddRecording("api.example.com", t0.Add(4*time.Second), map[string]string{"authorization": "Bearer user-bob"}, nil)
+		idx.Finalize()
+
+		// Fewer than 3 tests per value -> NOT a sequential renewal -> refused.
+		if refused, _ := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-2",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"authorization": "Bearer user-alice"},
+			RecLower:        map[string]string{"authorization": "Bearer user-bob"},
+		}); !refused {
+			t.Fatal("two users with 1 call each overlapping must refuse own recording")
+		}
+	})
+
+	t.Run("live_login_in_open_test_inbound_refuses_even_without_overlap", func(t *testing.T) {
+		ws := []TestWindow{
+			{TestCase: "test-1", Start: t0, End: t0.Add(2 * time.Second)},
+			{TestCase: "test-2", Start: t0.Add(10 * time.Second), End: t0.Add(12 * time.Second)},
+		}
+		idx := NewLoginWallIndex(NewWindowSchedule(ws))
+		idx.AddRecording("api.example.com", t0.Add(1*time.Second), map[string]string{"authorization": "Bearer user-alice"}, nil)
+		idx.AddRecording("api.example.com", t0.Add(11*time.Second), map[string]string{"authorization": "Bearer user-bob"}, nil)
+		idx.Finalize()
+
+		if refused, hdrs := idx.Evaluate(LoginWallQuery{
+			Host:                  "api.example.com",
+			OpenTest:              "test-2",
+			OwnedByOpenTest:       true,
+			LiveLower:             map[string]string{"authorization": "Bearer user-alice"},
+			RecLower:              map[string]string{"authorization": "Bearer user-bob"},
+			LiveInOpenTestInbound: func(raw, norm string) bool { return raw == "Bearer user-alice" },
+		}); !refused || FormatLoginWallRefusalReason(hdrs) != "recording refused: login header authorization differs" {
+			t.Fatalf("inbound-passed live login must refuse own recording with header-only reason, got refused=%v hdrs=%v", refused, hdrs)
+		}
+	})
+
+	t.Run("tenant_wall_and_ci_rename_and_per_host_isolation", func(t *testing.T) {
+		idx := NewLoginWallIndex(nil)
+		idx.AddRecording("api.example.com", t0, map[string]string{"x-tenant": "acme"}, nil)
+		idx.AddRecording("api.example.com", t0.Add(time.Second), map[string]string{"x-tenant": "beta"}, nil)
+		idx.Finalize()
+
+		// Live tenant in set -> hard wall even on own recording.
+		if refused, hdrs := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-2",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"x-tenant": "acme"},
+			RecLower:        map[string]string{"x-tenant": "beta"},
+		}); !refused || len(hdrs) != 1 || hdrs[0] != "x-tenant" {
+			t.Fatalf("known tenant in set must hard-wall, got refused=%v hdrs=%v", refused, hdrs)
+		}
+		// Live tenant NOT in set (CI rename acme-ci) -> allowed.
+		if refused, _ := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-2",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"x-tenant": "acme-ci"},
+			RecLower:        map[string]string{"x-tenant": "beta"},
+		}); refused {
+			t.Fatal("renamed CI tenant absent from set must NOT be refused")
+		}
+		// Different host -> per-host isolation, not walled.
+		if refused, _ := idx.Evaluate(LoginWallQuery{
+			Host:            "other.example.com",
+			OpenTest:        "test-2",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"x-tenant": "acme"},
+			RecLower:        map[string]string{"x-tenant": "beta"},
+		}); refused {
+			t.Fatal("different host must NOT inherit another host's wall")
+		}
+	})
+
+	t.Run("lb_cookie_swap_never_refuses_while_session_cookie_walls", func(t *testing.T) {
+		idx := NewLoginWallIndex(nil)
+		idx.AddRecording("api.example.com", t0, map[string]string{"cookie": "AWSALB=node1; sid=sessA"}, nil)
+		idx.AddRecording("api.example.com", t0.Add(time.Second), map[string]string{"cookie": "AWSALB=node2; sid=sessB"}, nil)
+		idx.Finalize()
+
+		// Same session cookie, swapped AWSALB -> allowed.
+		if refused, _ := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OwnedByOpenTest: false,
+			LiveLower:       map[string]string{"cookie": "AWSALB=node2; sid=sessA"},
+			RecLower:        map[string]string{"cookie": "AWSALB=node1; sid=sessA"},
+		}); refused {
+			t.Fatal("swapped AWSALB with same session cookie must NOT refuse")
+		}
+		// Different session cookie -> refused on non-owned recording.
+		if refused, hdrs := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OwnedByOpenTest: false,
+			LiveLower:       map[string]string{"cookie": "AWSALB=node1; sid=sessA"},
+			RecLower:        map[string]string{"cookie": "AWSALB=node1; sid=sessB"},
+		}); !refused || len(hdrs) != 1 || hdrs[0] != "cookie" {
+			t.Fatalf("different session cookie must refuse, got refused=%v hdrs=%v", refused, hdrs)
+		}
+	})
+}
+
+func TestLoginWall_ClassifyReadOrderAndInTestRenewal(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	t.Run("mid_test_token_and_cookie_renewal_in_single_short_test_beats_repeat", func(t *testing.T) {
+		ws := []TestWindow{{TestCase: "test-1", Start: t0, End: t0.Add(10 * time.Second)}}
+		idx := NewLoginWallIndex(NewWindowSchedule(ws))
+		idx.AddRecording("api.example.com", t0.Add(1*time.Second), map[string]string{"authorization": "Bearer tok-1", "cookie": "sid=s1; _ga=GA1.1"}, nil)
+		idx.AddRecording("api.example.com", t0.Add(3*time.Second), map[string]string{"authorization": "Bearer tok-2", "cookie": "sid=s2; _ga=GA1.2"}, nil)
+		idx.Finalize()
+
+		// Unused own call 2 (tok-2, strictly later, tok-1 never comes back) -> Tier 2 (OwnRenewal),
+		// beating used call 1 (tok-1) at Tier 3 (OwnRepeatSame).
+		tier2, _ := idx.ClassifyLoginReadCandidate(LoginReadQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-1",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"authorization": "Bearer tok-1", "cookie": "sid=s1; _ga=GA1.9"},
+			RecLower:        map[string]string{"authorization": "Bearer tok-2", "cookie": "sid=s2; _ga=GA1.2"},
+		})
+		if tier2 != LoginReadTierOwnRenewal {
+			t.Fatalf("mid-test renewal unused mock tier = %v, want %v", tier2, LoginReadTierOwnRenewal)
+		}
+		tier3, _ := idx.ClassifyLoginReadCandidate(LoginReadQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-1",
+			OwnedByOpenTest: true,
+			Used:            true,
+			LiveLower:       map[string]string{"authorization": "Bearer tok-1", "cookie": "sid=s1; _ga=GA1.9"},
+			RecLower:        map[string]string{"authorization": "Bearer tok-1", "cookie": "sid=s1; _ga=GA1.1"},
+		})
+		if tier3 != LoginReadTierOwnRepeatSame {
+			t.Fatalf("used same-login repeat tier = %v, want %v", tier3, LoginReadTierOwnRepeatSame)
+		}
+		if tier2 >= tier3 {
+			t.Fatalf("renewal tier (%v) must outrank repeat tier (%v)", tier2, tier3)
+		}
+	})
+
+	t.Run("two_jwt_users_in_same_test_never_renewal", func(t *testing.T) {
+		ws := []TestWindow{{TestCase: "test-1", Start: t0, End: t0.Add(10 * time.Second)}}
+		jwtA := makeLoginWallTestJWT("alice", "j1")
+		jwtB := makeLoginWallTestJWT("bob", "j2")
+		idx := NewLoginWallIndex(NewWindowSchedule(ws))
+		idx.AddRecording("api.example.com", t0.Add(1*time.Second), map[string]string{"authorization": jwtA}, nil)
+		idx.AddRecording("api.example.com", t0.Add(3*time.Second), map[string]string{"authorization": jwtB}, nil)
+		idx.Finalize()
+
+		tier, hdrs := idx.ClassifyLoginReadCandidate(LoginReadQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-1",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"authorization": jwtA},
+			RecLower:        map[string]string{"authorization": jwtB},
+		})
+		if tier != LoginReadTierRefused || len(hdrs) != 1 || hdrs[0] != "authorization" {
+			t.Fatalf("different JWT sub in same test must be refused, got tier=%v hdrs=%v", tier, hdrs)
+		}
+	})
+
+	t.Run("overlapping_retry_repeats_own_while_other_user_unused_refused", func(t *testing.T) {
+		ws := []TestWindow{
+			{TestCase: "test-B", Start: t0, End: t0.Add(5 * time.Second)},
+			{TestCase: "test-A", Start: t0.Add(1 * time.Second), End: t0.Add(6 * time.Second)},
+		}
+		for _, tc := range []struct {
+			name string
+			hdr  string
+			valB string
+			valA string
+		}{
+			{"token", "authorization", "Bearer tok-B", "Bearer tok-A"},
+			{"cookie", "cookie", "AWSALB=n1; sid=sess-B; _ga=GA1.1", "AWSALB=n2; sid=sess-A; _ga=GA1.2"},
+			{"tenant", "x-tenant", "tenant-B", "tenant-A"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				idx := NewLoginWallIndex(NewWindowSchedule(ws))
+				idx.AddRecording("api.example.com", t0.Add(1*time.Second), map[string]string{tc.hdr: tc.valB}, nil)
+				idx.AddRecording("api.example.com", t0.Add(3*time.Second), map[string]string{tc.hdr: tc.valA}, nil)
+				idx.Finalize()
+
+				// Unused overlapping A recording -> refused for B's retry.
+				tierA, _ := idx.ClassifyLoginReadCandidate(LoginReadQuery{
+					Host:            "api.example.com",
+					OpenTest:        "test-B",
+					OwnedByOpenTest: true,
+					Concurrent:      true,
+					LiveLower:       map[string]string{tc.hdr: tc.valB},
+					RecLower:        map[string]string{tc.hdr: tc.valA},
+				})
+				if tierA != LoginReadTierRefused {
+					t.Fatalf("%s: unused other-user overlapping recording must be refused, got tier=%v", tc.name, tierA)
+				}
+				// Used B recording previously served to B -> Tier 3 repeat for READ.
+				tierBRead, _ := idx.ClassifyLoginReadCandidate(LoginReadQuery{
+					Host:            "api.example.com",
+					OpenTest:        "test-B",
+					OwnedByOpenTest: true,
+					Concurrent:      true,
+					Used:            true,
+					ServedToLiveKey: true,
+					LiveLower:       map[string]string{tc.hdr: tc.valB},
+					RecLower:        map[string]string{tc.hdr: tc.valB},
+				})
+				if tierBRead != LoginReadTierOwnRepeatSame {
+					t.Fatalf("%s: used own concurrent repeat must get Tier 3, got %v", tc.name, tierBRead)
+				}
+				// WRITE must never repeat through Tier 3.
+				tierBWrite, _ := idx.ClassifyLoginReadCandidate(LoginReadQuery{
+					Host:            "api.example.com",
+					OpenTest:        "test-B",
+					OwnedByOpenTest: true,
+					Concurrent:      true,
+					Used:            true,
+					ServedToLiveKey: true,
+					IsWrite:         true,
+					LiveLower:       map[string]string{tc.hdr: tc.valB},
+					RecLower:        map[string]string{tc.hdr: tc.valB},
+				})
+				if tierBWrite != LoginReadTierRefused {
+					t.Fatalf("%s: write must never repeat through Tier 3, got %v", tc.name, tierBWrite)
+				}
+			})
+		}
+	})
+
+	t.Run("polling_same_login_unused_beats_repeat_and_fresh_token_unchanged", func(t *testing.T) {
+		ws := []TestWindow{{TestCase: "test-1", Start: t0, End: t0.Add(10 * time.Second)}}
+		idx := NewLoginWallIndex(NewWindowSchedule(ws))
+		idx.AddRecording("api.example.com", t0.Add(1*time.Second), map[string]string{"authorization": "Bearer tok-1"}, nil)
+		idx.AddRecording("api.example.com", t0.Add(2*time.Second), map[string]string{"authorization": "Bearer tok-1"}, nil)
+		idx.Finalize()
+
+		tierUnused, _ := idx.ClassifyLoginReadCandidate(LoginReadQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-1",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"authorization": "Bearer tok-1"},
+			RecLower:        map[string]string{"authorization": "Bearer tok-1"},
+		})
+		if tierUnused != LoginReadTierOwnUnusedSame {
+			t.Fatalf("unused same-login polling call tier = %v, want Tier 1", tierUnused)
+		}
+		// Fresh token unseen in recording -> Tier 1 on own unused (unchanged behavior).
+		tierFresh, _ := idx.ClassifyLoginReadCandidate(LoginReadQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-1",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"authorization": "Bearer brand-new-replay-tok"},
+			RecLower:        map[string]string{"authorization": "Bearer tok-1"},
+		})
+		if tierFresh != LoginReadTierOwnUnusedSame {
+			t.Fatalf("fresh replay token not in recording tier = %v, want Tier 1", tierFresh)
+		}
+	})
+}
