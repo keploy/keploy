@@ -3283,12 +3283,22 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 type RecordingSource func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error
 
 // recordingSource is the manager's RecordingSource for the current staging:
-// src as handed by SetRecordingSource, and staged as installed atomically under
-// swapMu by installRecordedOfKindLocked / syncRecordedSources.
+// src as handed by SetRecordingSource (for miss diagnosis), appStartSrc as
+// handed by SetAppStartRecordingSource (for app-start keyed disk lookup on
+// every disk staging path), and staged as installed atomically under swapMu
+// by installRecordedOfKindLocked / syncRecordedSources.
 type recordingSource struct {
-	mu     sync.Mutex
-	src    RecordingSource
-	staged RecordingSource
+	mu          sync.Mutex
+	src         RecordingSource
+	appStartSrc RecordingSource
+	staged      RecordingSource
+}
+
+func (r *recordingSource) pendingStagedLocked() RecordingSource {
+	if r.appStartSrc != nil {
+		return r.appStartSrc
+	}
+	return r.src
 }
 
 // SetRecordingSource sets where a miss's diagnosis reads the staged set's
@@ -3298,6 +3308,15 @@ func (m *MockManager) SetRecordingSource(src RecordingSource) {
 	m.exact.recorded.mu.Lock()
 	defer m.exact.recorded.mu.Unlock()
 	m.exact.recorded.src = src
+}
+
+// SetAppStartRecordingSource sets the keyed on-disk source staged atomically
+// into recorded.staged on the next staging for RangeRecordedSetByKeys /
+// FindExactAppStartDiskMock without modifying miss-diagnosis recorded.src.
+func (m *MockManager) SetAppStartRecordingSource(src RecordingSource) {
+	m.exact.recorded.mu.Lock()
+	defer m.exact.recorded.mu.Unlock()
+	m.exact.recorded.appStartSrc = src
 }
 
 // rangeRecorded visits what the recording source holds of kind under keys

@@ -1339,6 +1339,15 @@ type RecordingSourceSetter interface {
 	SetRecordingSource(src func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error) error
 }
 
+// AppStartRecordingSourceSetter is implemented by a proxy whose exact
+// app-start disk lookup (integrations.FindExactAppStartDiskMock) reads the
+// staged set's on-disk mocks by request key (DiskMocks.RangeKeys) without
+// enabling miss-diagnosis RecordingSource on non-exact replay paths or
+// exposing the next set's source before staging commits.
+type AppStartRecordingSourceSetter interface {
+	SetAppStartRecordingSource(src func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
 // RecordedBeforeSetter is implemented by a proxy whose learn step reads, as
 // the earlier places of a pool recording, every recording of the staged set
 // made before it (integrations.RecordedBeforeReader), the ones the agent keeps

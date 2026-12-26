@@ -1212,6 +1212,10 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.bg.Store(nil)
 	m.exact.poolCursor.Store(nil)
 	m.SetRecordingSource(nil)
+	m.exact.recorded.mu.Lock()
+	m.exact.recorded.appStartSrc = nil
+	m.exact.recorded.staged = nil
+	m.exact.recorded.mu.Unlock()
 	m.SetRecordedBefore(nil)
 	m.SetRecordedOfKind(nil)
 	m.SetRecordedOfKindRequestsOnly(nil)
