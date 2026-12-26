@@ -30,9 +30,9 @@ type realExactHTTPInstr struct {
 	mm              *proxyPkg.MockManager
 	serves          bool
 	enableColdCache bool
-	stored    bool
-	allByName map[string]*models.Mock
-	poolNames []string
+	stored          bool
+	allByName       map[string]*models.Mock
+	poolNames       []string
 
 	mu            sync.Mutex
 	sentConcByTC  map[string][]string
