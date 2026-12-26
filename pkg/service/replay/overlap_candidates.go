@@ -369,22 +369,35 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 	}
 	mocksSorted := true
 	hasWorker := len(r.exact.workerSet) > 0
+	var extraContextMocks []*models.Mock
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk == nil || mk.Name == "" {
 				continue
 			}
 			if mk.OutsideTestScopes() || models.IsIdleAnswer(mk) {
+				if fromWindows {
+					extraContextMocks = append(extraContextMocks, mk)
+				}
 				continue
 			}
 			if excluded != nil && excluded[mk.Name] {
+				if fromWindows {
+					extraContextMocks = append(extraContextMocks, mk)
+				}
 				continue
 			}
 			if hasWorker && r.exact.isWorker(mk.Name) {
+				if fromWindows {
+					extraContextMocks = append(extraContextMocks, mk)
+				}
 				continue
 			}
 			if poolSet != nil {
 				if _, inPool := poolSet[mk.Name]; inPool {
+					if fromWindows {
+						extraContextMocks = append(extraContextMocks, mk)
+					}
 					continue
 				}
 			}
@@ -554,7 +567,7 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 	if r.exact.overlapExactBounds != nil {
 		bounds = *r.exact.overlapExactBounds
 	}
-	exactStats := op.initOverlapExactMatchWithSetFactory(testSetID, tcByName, mockObjs, mappingCounts, setFactory, ansResolver, tokResolver, bounds, r.logger)
+	exactStats := op.initOverlapExactMatchWithContext(testSetID, tcByName, mockObjs, extraContextMocks, mappingCounts, setFactory, ansResolver, overlapTokenChainSetFactory, tokResolver, bounds, r.logger)
 	op.initFileKeepOwned(mappingCounts)
 	r.exact.overlap = op
 	if r.logger != nil {
