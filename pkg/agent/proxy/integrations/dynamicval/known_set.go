@@ -726,35 +726,38 @@ func (s *KnownSet) AddInbound(v string) {
 }
 
 // AddInboundHeader records an inbound HTTP/gRPC header (headerName, val) with
-// the same FromOutside, field-value, any-inbound-value, and phrase indexing as
-// AddInbound + AddInboundTokensFromText + AddInboundFieldValue, while skipping
-// Unix-epoch calendar-day extraction (and volatile claims in decoded base64
-// JSON payloads) for auth and cookie headers.
+// FromOutside (for >=6-char values), field-value, any-inbound-value, and phrase
+// indexing. Unix-epoch inbound days (10/13-digit integers) are never extracted
+// from HTTP headers, and all calendar-day extraction (raw and decoded) is
+// skipped for auth, cookie, signature, tracing, and transport-clock headers.
 func (s *KnownSet) AddInboundHeader(headerName, val string) {
 	if s == nil || s.frozen.Load() || val == "" {
 		return
 	}
-	noEpoch := isNoEpochInboundHeaderName(headerName)
-	allowEpoch := !noEpoch
-	s.addInbound(val, true, allowEpoch)
+	noDay := isNoDayInboundHeaderName(headerName)
+	trimmed := trimASCIIWhitespace(val)
+	if len(trimmed) >= 6 {
+		s.addInboundOpts(val, true, !noDay, false)
+	} else if trimmed != "" && headerName == "" {
+		s.addInboundAnyValue(trimmed)
+	}
 	if len(val) <= MaxJWTLen {
 		s.addPhraseTextOrScalar(val, true, false, false)
 	} else if len(val) > maxPhraseTextScanBytes {
 		s.markPhraseCutReason(true, false, false, phraseCutReasonTextSize)
 	}
-	s.addInboundTokensFromTextOpts(val, noEpoch)
-	if headerName != "" {
-		trimmed := trimASCIIWhitespace(val)
-		if trimmed != "" {
-			if len(trimmed) > MaxJWTLen {
-				s.markInboundAnyTruncated()
+	s.addInboundTokensFromTextOpts(val, noDay, true)
+	if headerName != "" && trimmed != "" {
+		if len(trimmed) > MaxJWTLen {
+			s.markInboundAnyTruncated()
+			s.addPhraseTextOrScalar(trimmed, true, false, false)
+		} else {
+			s.addInboundFieldValueOnly(headerName, trimmed)
+			if !noDay {
+				s.addInboundDaysFromValueOpts(trimmed, false)
+			}
+			if trimmed != val {
 				s.addPhraseTextOrScalar(trimmed, true, false, false)
-			} else {
-				s.addInboundFieldValueOnly(headerName, trimmed)
-				s.addInboundDaysFromValueOpts(trimmed, allowEpoch && !isNoEpochInboundFieldName(headerName))
-				if trimmed != val {
-					s.addPhraseTextOrScalar(trimmed, true, false, false)
-				}
 			}
 		}
 	}
@@ -780,6 +783,10 @@ func (s *KnownSet) addInboundOutsideOnlyNoDays(v string) {
 }
 
 func (s *KnownSet) addInbound(v string, recordAnyValue, allowUnixEpoch bool) {
+	s.addInboundOpts(v, recordAnyValue, true, allowUnixEpoch)
+}
+
+func (s *KnownSet) addInboundOpts(v string, recordAnyValue, extractDays, allowUnixEpoch bool) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
@@ -802,7 +809,9 @@ func (s *KnownSet) addInbound(v string, recordAnyValue, allowUnixEpoch bool) {
 		}
 		s.mu.Unlock()
 	}
-	s.addInboundDaysFromValueOpts(v, allowUnixEpoch)
+	if extractDays {
+		s.addInboundDaysFromValueOpts(v, allowUnixEpoch)
+	}
 }
 
 func (s *KnownSet) markInboundAnyTruncated() {
@@ -927,37 +936,43 @@ func isHTTPHeaderNameChars(s string) bool {
 	return true
 }
 
-func isNoEpochInboundHeaderName(headerName string) bool {
+func isNoDayInboundHeaderName(headerName string) bool {
 	norm := normalizeInboundFieldName(headerName)
 	switch norm {
-	case "authorization", "cookie", "proxyauthorization", "setcookie",
+	case "authorization", "proxyauthorization", "cookie", "setcookie",
 		"xauthtoken", "xaccesstoken", "xidtoken", "xsessiontoken",
-		"xamzsecuritytoken", "xcsrftoken", "xxsrftoken":
+		"xamzsecuritytoken", "xcsrftoken", "xxsrftoken", "xapikey",
+		"stripesignature", "xslackrequesttimestamp", "xhubsignature",
+		"xhubsignature256", "xsignature", "xwebhooktimestamp",
+		"xrequeststart", "xqueuestart",
+		"traceparent", "tracestate", "xb3traceid", "xcloudtracecontext",
+		"xamzntraceid", "date", "xamzdate", "ifmodifiedsince",
+		"ifunmodifiedsince":
 		return true
 	}
 	return false
 }
 
-func isNoEpochInboundHeaderLine(line string) bool {
+func isNoDayInboundHeaderLine(line string) bool {
 	trimmed := trimASCIIWhitespace(line)
-	if len(trimmed) < 7 {
+	if len(trimmed) < 6 {
 		return false
 	}
-	if strings.EqualFold(trimmed[:7], "bearer ") {
+	if len(trimmed) >= 7 && strings.EqualFold(trimmed[:7], "bearer ") {
 		return true
 	}
 	if colon := strings.IndexByte(trimmed, ':'); colon > 0 && colon <= 64 {
 		hdrName := trimmed[:colon]
-		if isHTTPHeaderNameChars(hdrName) && isNoEpochInboundHeaderName(hdrName) {
+		if isHTTPHeaderNameChars(hdrName) && isNoDayInboundHeaderName(hdrName) {
 			return true
 		}
 	}
 	return false
 }
 
-func containsNoEpochInboundHeaderLine(text string) bool {
+func containsNoDayInboundHeaderLine(text string) bool {
 	if strings.IndexByte(text, '\n') < 0 {
-		return isNoEpochInboundHeaderLine(text)
+		return isNoDayInboundHeaderLine(text)
 	}
 	rest := text
 	for rest != "" {
@@ -969,7 +984,7 @@ func containsNoEpochInboundHeaderLine(text string) bool {
 			line = rest
 			rest = ""
 		}
-		if isNoEpochInboundHeaderLine(line) {
+		if isNoDayInboundHeaderLine(line) {
 			return true
 		}
 	}
@@ -977,12 +992,12 @@ func containsNoEpochInboundHeaderLine(text string) bool {
 }
 
 func isNoEpochInboundFieldName(fieldName string) bool {
-	if isNoEpochInboundHeaderName(fieldName) {
-		return true
-	}
 	norm := normalizeInboundFieldName(fieldName)
 	switch norm {
-	case "ga", "gid", "gat", "fbp", "fbc":
+	case "authorization", "proxyauthorization", "cookie", "setcookie",
+		"xauthtoken", "xaccesstoken", "xidtoken", "xsessiontoken",
+		"xamzsecuritytoken", "xcsrftoken", "xxsrftoken", "xapikey",
+		"ga", "gid", "gat", "fbp", "fbc":
 		return true
 	}
 	return false
@@ -997,7 +1012,10 @@ func (s *KnownSet) addInboundDaysFromTextOpts(text string, forceNoEpoch bool) {
 		return
 	}
 	if strings.IndexByte(text, '\n') < 0 {
-		s.addInboundDaysFromValueOpts(text, !isNoEpochInboundHeaderLine(text))
+		if isNoDayInboundHeaderLine(text) {
+			return
+		}
+		s.addInboundDaysFromValueOpts(text, true)
 		return
 	}
 	rest := text
@@ -1010,7 +1028,10 @@ func (s *KnownSet) addInboundDaysFromTextOpts(text string, forceNoEpoch bool) {
 			line = rest
 			rest = ""
 		}
-		s.addInboundDaysFromValueOpts(line, !isNoEpochInboundHeaderLine(line))
+		if isNoDayInboundHeaderLine(line) {
+			continue
+		}
+		s.addInboundDaysFromValueOpts(line, true)
 	}
 }
 
@@ -2768,25 +2789,30 @@ func (s *KnownSet) AddTokensFromText(text string) {
 // from inbound request text (URL, headers, body, gRPC protoscope) and marks
 // them as FromOutside.
 func (s *KnownSet) AddInboundTokensFromText(text string) {
-	s.addInboundTokensFromTextOpts(text, false)
+	s.addInboundTokensFromTextOpts(text, false, false)
 }
 
-func (s *KnownSet) addInboundTokensFromTextOpts(text string, forceNoEpoch bool) {
+func (s *KnownSet) addInboundTokensFromTextOpts(text string, forceNoDays, forceNoEpoch bool) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
 	}
-	hasNoEpochHdr := forceNoEpoch || containsNoEpochInboundHeaderLine(text)
-	s.addInboundDaysFromTextOpts(text, forceNoEpoch)
+	hasNoDayHdr := forceNoDays || containsNoDayInboundHeaderLine(text)
+	if !forceNoDays {
+		s.addInboundDaysFromTextOpts(text, forceNoEpoch)
+	}
 	extractKnownTokensWithDecodedPayloads(text, false, func(tok string) {
 		s.addInboundOutsideOnlyNoDays(tok)
 	}, func(decoded []byte, isJWT bool) {
+		if forceNoDays || (strings.IndexByte(text, '\n') < 0 && isNoDayInboundHeaderLine(text)) {
+			return
+		}
 		if isJWT {
 			if filtered, isObj := stripJWTVolatileClaimsJSON(decoded); isObj && filtered != "" {
 				s.addInboundDaysFromValueOpts(filtered, false)
 			}
 			return
 		}
-		if hasNoEpochHdr {
+		if forceNoEpoch || hasNoDayHdr {
 			if filtered, isObj := stripJWTVolatileClaimsJSON(decoded); isObj {
 				if filtered != "" {
 					s.addInboundDaysFromValueOpts(filtered, false)
@@ -2800,7 +2826,9 @@ func (s *KnownSet) addInboundTokensFromTextOpts(text string, forceNoEpoch bool) 
 	})
 	extractInboundFieldValuesFromText(text, func(fieldName, val string) {
 		s.addInboundFieldValueOnly(fieldName, val)
-		s.addInboundDaysFromValueOpts(val, !hasNoEpochHdr && !isNoEpochInboundFieldName(fieldName))
+		if !forceNoDays && !hasNoDayHdr {
+			s.addInboundDaysFromValueOpts(val, !forceNoEpoch && !isNoEpochInboundFieldName(fieldName))
+		}
 	}, func(val string) {
 		s.addInboundAnyValue(val)
 	}, func() {

@@ -2981,15 +2981,25 @@ func TestOutsideToInsideClockMismatch_InboundJWTAndCookieHeaders(t *testing.T) {
 			})
 		}
 
-		// Non-auth header still extracts Unix epoch inbound days and phrase words.
-		ksNonAuth := NewKnownSet()
-		ksNonAuth.AddInboundHeader("X-Report-Window", "1798228800 cedar")
-		ksNonAuth.Freeze()
-		if !ksNonAuth.HasInboundDay(2026, 12, 25) {
-			t.Fatal("AddInboundHeader(X-Report-Window) must still extract Unix epoch inbound day 2026-12-25")
+		// Non-auth headers never extract Unix-epoch inbound days, while plain
+		// calendar dates and phrase words remain indexed.
+		ksNonAuthEpoch := NewKnownSet()
+		ksNonAuthEpoch.AddInboundHeader("X-Report-Window", "1798228800 cedar")
+		ksNonAuthEpoch.Freeze()
+		if ksNonAuthEpoch.HasInboundDay(2026, 12, 25) {
+			t.Fatal("AddInboundHeader(X-Report-Window) must not extract Unix epoch inbound day 2026-12-25")
 		}
-		if !ksNonAuth.HasOutsideWordOrPhrase("cedar") {
+		if !ksNonAuthEpoch.HasOutsideWordOrPhrase("cedar") {
 			t.Fatal("AddInboundHeader(X-Report-Window) lost phrase word indexing")
+		}
+		ksNonAuthDate := NewKnownSet()
+		ksNonAuthDate.AddInboundHeader("X-Report-Date", "2026-12-25 cedar")
+		ksNonAuthDate.Freeze()
+		if !ksNonAuthDate.HasInboundDay(2026, 12, 25) {
+			t.Fatal("AddInboundHeader(X-Report-Date) must still extract plain ISO inbound day 2026-12-25")
+		}
+		if !ksNonAuthDate.HasOutsideWordOrPhrase("cedar") {
+			t.Fatal("AddInboundHeader(X-Report-Date) lost phrase word indexing")
 		}
 
 		// Cookie header still preserves phrase word indexing alongside epoch suppression.
@@ -3291,6 +3301,411 @@ func TestOutsideToInsideClockMismatch_RollingObjectWindowsAndTimeGridSlots(t *te
 					t.Fatalf("OutsideToInsideClockMismatch(%q, %q) = %v, want %v", tc.rec, tc.live, got, tc.want)
 				}
 			})
+		}
+	})
+}
+
+func TestOutsideToInsideClockMismatch_ProcessStartDeploymentAndLeaseKeys(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	recPast := "2026-12-20T08:00:00Z"
+	livePast10m := "2026-12-26T09:50:00Z"
+	liveFuture := "2026-12-26T10:30:00Z"
+
+	for _, key := range []string{
+		"builtAt",
+		"built_at",
+		"deployedAt",
+		"deployed_at",
+		"acquireTime",
+		"acquire_time",
+		"bootedAt",
+		"booted_at",
+		"startupTime",
+		"startup_time",
+		"startTimeUnixNano",
+	} {
+		t.Run("json_"+key+"_past_allowed", func(t *testing.T) {
+			rec := fmt.Sprintf(`{"service":"orders",%q:%q,"status":"UP"}`, key, recPast)
+			live := fmt.Sprintf(`{"service":"orders",%q:%q,"status":"UP"}`, key, livePast10m)
+			if OutsideToInsideClockMismatch(rec, recAt, live, now) {
+				t.Fatalf("expected deployment/lease/boot field %q to be allowed when live is 10m old", key)
+			}
+		})
+		t.Run("json_"+key+"_future_refused", func(t *testing.T) {
+			rec := fmt.Sprintf(`{"service":"orders",%q:%q,"status":"UP"}`, key, recPast)
+			live := fmt.Sprintf(`{"service":"orders",%q:%q,"status":"UP"}`, key, liveFuture)
+			if !OutsideToInsideClockMismatch(rec, recAt, live, now) {
+				t.Fatalf("expected future timestamp under %q to stay refused", key)
+			}
+		})
+	}
+}
+
+func TestOutsideToInsideClockMismatch_HeaderInboundDayRules(t *testing.T) {
+	day1 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	noDayHeaders := []struct {
+		name    string
+		hdrName string
+		val     string
+	}{
+		{"cookie_optanon_iso", "Cookie", "OptanonAlertBoxClosed=2026-12-25T10:00:00.000Z"},
+		{"cookie_base64_iso_date", "Cookie", "session=eyJkYXRlIjoiMjAyNi0xMi0yNSJ9"},
+		{"auth_aws_sigv4", "Authorization", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261225/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abcdef123456"},
+		{"x_amz_date", "X-Amz-Date", "20261225T090000Z"},
+		{"http_date", "Date", "Fri, 25 Dec 2026 10:00:00 GMT"},
+		{"if_modified_since", "If-Modified-Since", "Fri, 25 Dec 2026 10:00:00 GMT"},
+		{"if_unmodified_since", "If-Unmodified-Since", "Fri, 25 Dec 2026 10:00:00 GMT"},
+		{"x_slack_request_timestamp", "X-Slack-Request-Timestamp", "1798189200"},
+		{"stripe_signature", "Stripe-Signature", "t=1798189200,v1=abc123456"},
+		{"tracestate_new_relic", "tracestate", "33@nr=0-0-1-1-abc-def-1-1-1798189200123"},
+		{"x_request_start", "X-Request-Start", "t=1798189200"},
+		{"x_queue_start", "X-Queue-Start", "t=1798189200"},
+		{"x_api_key_date", "X-Api-Key", "key-2026-12-25-secret"},
+		{"x_webhook_timestamp", "X-Webhook-Timestamp", "2026-12-25T10:00:00Z"},
+		{"arbitrary_header_unix_epoch", "X-Custom-Epoch-Header", "1798228800"},
+	}
+
+	for _, tc := range noDayHeaders {
+		t.Run("header_"+tc.name, func(t *testing.T) {
+			ks := NewKnownSet()
+			ks.AddInboundHeader(tc.hdrName, tc.val)
+			ks.Freeze()
+			if ks.HasInboundDay(2026, 12, 25) || ks.HasInboundDay(2026, 12, 26) {
+				t.Fatalf("AddInboundHeader(%q, %q) must not populate inbound day 2026-12-25 or 2026-12-26", tc.hdrName, tc.val)
+			}
+			if !ks.FromOutside(tc.val) {
+				t.Fatalf("AddInboundHeader(%q, %q) lost FromOutside", tc.hdrName, tc.val)
+			}
+			if !ks.HasInboundFieldValue(tc.hdrName, tc.val) {
+				t.Fatalf("AddInboundHeader(%q, %q) lost HasInboundFieldValue", tc.hdrName, tc.val)
+			}
+			if !ks.HasAnyInboundFieldValue(tc.val) {
+				t.Fatalf("AddInboundHeader(%q, %q) lost HasAnyInboundFieldValue", tc.hdrName, tc.val)
+			}
+			opts := Options{
+				RecordedAt:    day1,
+				Now:           day2,
+				IsKnownValue:  ks.FromOutside,
+				HasInboundDay: ks.HasInboundDay,
+			}
+			if OutsideToInsideClockMismatchWithOptions("2026-12-24", day1, "2026-12-25", day2, opts) {
+				t.Fatalf("expected plain 2026-12-25 yesterday to be allowed when only %s=%q was present", tc.hdrName, tc.val)
+			}
+		})
+	}
+
+	t.Run("short_header_value_does_not_pollute_from_outside", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInboundHeader("DNT", "1")
+		ks.Freeze()
+		if ks.FromOutside("1") {
+			t.Fatal("AddInboundHeader(DNT, 1) must not pollute global FromOutside")
+		}
+		if !ks.HasInboundFieldValue("DNT", "1") {
+			t.Fatal("AddInboundHeader(DNT, 1) must preserve HasInboundFieldValue")
+		}
+		if !ks.HasAnyInboundFieldValue("1") {
+			t.Fatal("AddInboundHeader(DNT, 1) must preserve HasAnyInboundFieldValue")
+		}
+	})
+
+	t.Run("body_query_path_unix_epoch_stays_refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			text string
+		}{
+			{"body_epoch", `{"at":1798228800}`},
+			{"query_epoch", "/orders?at=1798228800"},
+			{"path_epoch", "/at/1798228800"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ks := NewKnownSet()
+				ks.AddInboundTokensFromText(tc.text)
+				ks.Freeze()
+				if !ks.HasInboundDay(2026, 12, 25) {
+					t.Fatalf("expected %q to populate inbound day 2026-12-25", tc.text)
+				}
+				opts := Options{
+					RecordedAt:    day1,
+					Now:           day2,
+					IsKnownValue:  ks.FromOutside,
+					HasInboundDay: ks.HasInboundDay,
+				}
+				if !OutsideToInsideClockMismatchWithOptions("2026-12-24", day1, "2026-12-25", day2, opts) {
+					t.Fatalf("expected plain 2026-12-25 to stay refused for %q", tc.text)
+				}
+			})
+		}
+	})
+}
+
+func TestOutsideToInsideClockMismatch_NaiveLocalDSTTransition(t *testing.T) {
+	oct20 := time.Date(2026, 10, 20, 10, 0, 0, 0, time.UTC)
+	dec26 := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+	oct20US := time.Date(2026, 10, 20, 14, 0, 0, 0, time.UTC)
+	dec26US := time.Date(2026, 12, 26, 14, 0, 5, 0, time.UTC)
+	dec25 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name  string
+		rec   string
+		recAt time.Time
+		live  string
+		now   time.Time
+		want  bool
+	}{
+		{
+			name:  "berlin_sql_naive_across_dst_allowed",
+			rec:   "2026-10-20 12:00:00.123",
+			recAt: oct20,
+			live:  "2026-12-26 11:00:05.456",
+			now:   dec26,
+			want:  false,
+		},
+		{
+			name:  "berlin_json_naive_across_dst_allowed",
+			rec:   `{"last_seen_at":"2026-10-20T12:00:00.123"}`,
+			recAt: oct20,
+			live:  `{"last_seen_at":"2026-12-26T11:00:05.456"}`,
+			now:   dec26,
+			want:  false,
+		},
+		{
+			name:  "us_eastern_naive_across_dst_allowed",
+			rec:   "2026-10-20 10:00:00",
+			recAt: oct20US,
+			live:  "2026-12-26 09:00:05",
+			now:   dec26US,
+			want:  false,
+		},
+		{
+			name:  "non_dst_pair_1h_off_refused",
+			rec:   "2026-12-25 12:00:00",
+			recAt: dec25,
+			live:  "2026-12-26 11:00:05",
+			now:   dec26,
+			want:  true,
+		},
+		{
+			name:  "explicit_utc_z_1h_off_across_dst_refused",
+			rec:   "2026-10-20T12:00:00Z",
+			recAt: oct20,
+			live:  "2026-12-26T11:00:05Z",
+			now:   dec26,
+			want:  true,
+		},
+		{
+			name:  "utc_naive_1h_off_across_dst_refused",
+			rec:   "2026-10-20 10:00:00",
+			recAt: oct20,
+			live:  "2026-12-26 09:00:05",
+			now:   dec26,
+			want:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := OutsideToInsideClockMismatch(tc.rec, tc.recAt, tc.live, tc.now); got != tc.want {
+				t.Fatalf("OutsideToInsideClockMismatch(%q, %q) = %v, want %v", tc.rec, tc.live, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOutsideToInsideClockMismatch_RollingObjectEqualLiteralAndAncientDate(t *testing.T) {
+	day1 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	t.Run("equal_literal_field_does_not_break_rolling_window", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("2026-01-01T00:00:00Z")
+		ks.AddInbound("2026-12-25T10:00:00Z")
+		ks.Freeze()
+		opts := Options{
+			RecordedAt:    day1,
+			Now:           day2,
+			IsKnownValue:  ks.FromOutside,
+			HasInboundDay: ks.HasInboundDay,
+		}
+		rec := `{"contractStart":"2026-01-01T00:00:00Z","from":"2026-12-24T00:00:00Z","to":"2026-12-25T23:59:59Z"}`
+		live := `{"contractStart":"2026-01-01T00:00:00Z","from":"2026-12-25T00:00:00Z","to":"2026-12-26T23:59:59Z"}`
+		if OutsideToInsideClockMismatchWithOptions(rec, day1, live, day2, opts) {
+			t.Fatal("expected equal literal contractStart not to break rolling from/to window")
+		}
+	})
+
+	t.Run("ancient_birth_date_never_counts_as_rolling_window_bound", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("2026-12-26T10:00:00Z")
+		ks.Freeze()
+		opts := Options{
+			RecordedAt:    day1,
+			Now:           day2,
+			IsKnownValue:  ks.FromOutside,
+			HasInboundDay: ks.HasInboundDay,
+		}
+		rec := `{"dob":"1990-05-12T00:00:00Z","visit":"2026-12-25T00:00:00Z"}`
+		live := `{"dob":"1990-05-12T00:00:00Z","visit":"2026-12-26T00:00:00Z"}`
+		if !OutsideToInsideClockMismatchWithOptions(rec, day1, live, day2, opts) {
+			t.Fatal("expected ancient equal dob not to pair with visit as a rolling window")
+		}
+
+		recPlain := `{"dob":"1990-05-12","visit":"2026-12-25"}`
+		livePlain := `{"dob":"1990-05-12","visit":"2026-12-26"}`
+		if !OutsideToInsideClockMismatchWithOptions(recPlain, day1, livePlain, day2, opts) {
+			t.Fatal("expected ancient plain equal dob not to pair with visit as a rolling window")
+		}
+	})
+}
+
+func TestOutsideToInsideClockMismatch_IsNoisedField(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	recJSON := `{"service":"orders","meta":{"snapshotAt":"2026-12-20T08:00:00Z"},"otherAt":"2026-12-25T10:00:00Z"}`
+	liveJSON := `{"service":"orders","meta":{"snapshotAt":"2026-12-26T09:50:00Z"},"otherAt":"2026-12-26T10:00:00Z"}`
+
+	if !OutsideToInsideClockMismatchWithOptions(recJSON, recAt, liveJSON, now, Options{}) {
+		t.Fatal("expected unmarked meta.snapshotAt to be refused")
+	}
+	if OutsideToInsideClockMismatchWithOptions(recJSON, recAt, liveJSON, now, Options{
+		IsNoisedField: func(path string) bool { return path == "body.meta.snapshotAt" },
+	}) {
+		t.Fatal("expected body.meta.snapshotAt noise match to skip outside clock refusal")
+	}
+	if OutsideToInsideClockMismatchWithOptions(recJSON, recAt, liveJSON, now, Options{
+		IsNoisedField: func(path string) bool { return path == "snapshotAt" },
+	}) {
+		t.Fatal("expected bare leaf snapshotAt noise match to skip outside clock refusal")
+	}
+	if !OutsideToInsideClockMismatchWithOptions(recJSON, recAt, liveJSON, now, Options{
+		IsNoisedField: func(path string) bool { return path == "body.otherAt" },
+	}) {
+		t.Fatal("expected noise on unrelated field body.otherAt not to excuse meta.snapshotAt")
+	}
+
+	// Positional FieldName skip (e.g. SQL column or parameter path).
+	if OutsideToInsideClockMismatchWithOptions("2026-12-20 08:00:00", recAt, "2026-12-26 09:50:00", now, Options{
+		FieldName:     "body.parameters.0.value",
+		IsNoisedField: func(path string) bool { return path == "body.parameters.0.value" },
+	}) {
+		t.Fatal("expected positional FieldName noise match to skip outside clock refusal")
+	}
+	// Embedded key=value token skip.
+	if OutsideToInsideClockMismatchWithOptions("snapshotAt=2026-12-20T08:00:00Z", recAt, "snapshotAt=2026-12-26T09:50:00Z", now, Options{
+		IsNoisedField: func(path string) bool { return path == "snapshotAt" },
+	}) {
+		t.Fatal("expected embedded key=value noise match to skip outside clock refusal")
+	}
+}
+
+func TestSharedNaiveLocalDST_MongoStyleUpdateAndTierSelection(t *testing.T) {
+	oct20 := time.Date(2026, 10, 20, 10, 0, 0, 0, time.UTC)
+	dec26 := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+	oct20US := time.Date(2026, 10, 20, 14, 0, 0, 0, time.UTC)
+	dec26US := time.Date(2026, 12, 26, 14, 0, 5, 0, time.UTC)
+	dec25 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	optsBerlin := Options{RecordedAt: oct20, Now: dec26, FieldName: "last_seen_at"}
+	optsUS := Options{RecordedAt: oct20US, Now: dec26US, FieldName: "last_seen_at"}
+	optsNoDST := Options{RecordedAt: dec25, Now: dec26, FieldName: "last_seen_at"}
+
+	t.Run("mongo_updateMany_set_last_seen_at_dst_allowed", func(t *testing.T) {
+		recDoc := `{"update":"sessions","updates":[{"q":{"active":true},"u":{"$set":{"last_seen_at":"2026-10-20 12:00:00.123"}},"multi":true}]}`
+		liveDoc := `{"update":"sessions","updates":[{"q":{"active":true},"u":{"$set":{"last_seen_at":"2026-12-26 11:00:05.456"}},"multi":true}]}`
+		if OutsideToInsideClockMismatchWithOptions(recDoc, oct20, liveDoc, dec26, optsBerlin) {
+			t.Fatal("expected Mongo-style updateMany $set last_seen_at across Europe DST transition to be allowed")
+		}
+		if !MatchTimestamp("2026-10-20 12:00:00.123", "2026-12-26 11:00:05.456", optsBerlin) {
+			t.Fatal("expected MatchTimestamp to accept Berlin CEST->CET naive local time")
+		}
+		if v, kind, _ := MatchValueVerdict("2026-10-20 12:00:00.123", "2026-12-26 11:00:05.456", optsBerlin); v != VerdictAppMinted || kind != KindTimestamp {
+			t.Fatalf("MatchValueVerdict = (%v, %v), want (VerdictAppMinted, KindTimestamp)", v, kind)
+		}
+		if !SameClockDistanceAcrossZones("2026-10-20 12:00:00.123", oct20, "2026-12-26 11:00:05.456", dec26) {
+			t.Fatal("expected SameClockDistanceAcrossZones to accept Berlin CEST->CET naive local time")
+		}
+		if !MatchTimestamp("2026-10-20 10:00:00", "2026-12-26 09:00:05", optsUS) {
+			t.Fatal("expected MatchTimestamp to accept US EDT->EST naive local time")
+		}
+	})
+
+	t.Run("midnight_boundary_across_dst_same_clock_distance_allowed", func(t *testing.T) {
+		// 22:30Z on Oct 20 is 00:30 Oct 21 in Berlin (+2); 22:30Z on Dec 26 is 23:30 Dec 26 (+1).
+		recLate := time.Date(2026, 10, 20, 22, 30, 0, 0, time.UTC)
+		nowLate := time.Date(2026, 12, 26, 22, 30, 5, 0, time.UTC)
+		optsLate := Options{RecordedAt: recLate, Now: nowLate, FieldName: "last_seen_at"}
+		if !SameClockDistance("2026-10-21 00:30:00", "2026-12-26 23:30:05", optsLate) {
+			t.Fatal("expected SameClockDistance to allow Berlin midnight boundary across DST transition")
+		}
+	})
+
+	t.Run("three_hours_off_refused_everywhere", func(t *testing.T) {
+		recDoc := `{"update":"sessions","updates":[{"q":{"active":true},"u":{"$set":{"last_seen_at":"2026-10-20 12:00:00.123"}},"multi":true}]}`
+		live3h := `{"update":"sessions","updates":[{"q":{"active":true},"u":{"$set":{"last_seen_at":"2026-12-26 09:00:05.456"}},"multi":true}]}`
+		if !OutsideToInsideClockMismatchWithOptions(recDoc, oct20, live3h, dec26, optsBerlin) {
+			t.Fatal("expected 3h-off Mongo updateMany to be refused by OutsideToInsideClockMismatch")
+		}
+		if MatchTimestamp("2026-10-20 12:00:00.123", "2026-12-26 09:00:05.456", optsBerlin) {
+			t.Fatal("expected 3h-off naive timestamp to be refused by MatchTimestamp")
+		}
+		if SameClockDistanceAcrossZones("2026-10-20 12:00:00.123", oct20, "2026-12-26 09:00:05.456", dec26) {
+			t.Fatal("expected 3h-off naive timestamp to be refused by SameClockDistanceAcrossZones")
+		}
+		if got := ClassifyClockDistance("2026-10-20 12:00:00.123", "2026-12-26 09:00:05.456", optsBerlin); got != ClockDistanceNone {
+			t.Fatalf("ClassifyClockDistance(3h off) = %v, want ClockDistanceNone", got)
+		}
+	})
+
+	t.Run("no_dst_change_and_explicit_zone_refused_everywhere", func(t *testing.T) {
+		if MatchTimestamp("2026-12-25 12:00:00", "2026-12-26 11:00:05", optsNoDST) {
+			t.Fatal("expected 1h-off naive timestamp without DST transition to be refused by MatchTimestamp")
+		}
+		if SameClockDistanceAcrossZones("2026-12-25 12:00:00", dec25, "2026-12-26 11:00:05", dec26) {
+			t.Fatal("expected 1h-off naive timestamp without DST transition to be refused by SameClockDistanceAcrossZones")
+		}
+		if got := ClassifyClockDistance("2026-12-25 12:00:00", "2026-12-26 11:00:05", optsNoDST); got != ClockDistanceNone {
+			t.Fatalf("ClassifyClockDistance(no DST) = %v, want ClockDistanceNone", got)
+		}
+		if MatchTimestamp("2026-10-20T12:00:00Z", "2026-12-26T11:00:05Z", optsBerlin) {
+			t.Fatal("expected explicit-zone 1h-off timestamp across DST dates to be refused by MatchTimestamp")
+		}
+		if got := ClassifyClockDistance("2026-10-20T12:00:00Z", "2026-12-26T11:00:05Z", optsBerlin); got != ClockDistanceNone {
+			t.Fatalf("ClassifyClockDistance(explicit Z) = %v, want ClockDistanceNone", got)
+		}
+	})
+
+	t.Run("three_tier_selection_prefers_same_distance_and_refuses_ambiguous_dst", func(t *testing.T) {
+		live := "2026-12-26 11:00:05"
+		// Candidate 0: Berlin CEST->CET (DST tier 3).
+		t0 := ClassifyClockDistance("2026-10-20 12:00:00", live, optsBerlin)
+		// Candidate 1: exact same clock distance (+1h fixed, tier 2).
+		t1 := ClassifyClockDistance("2026-10-20 11:00:00", live, optsBerlin)
+		// Candidate 2: exact equal (tier 1).
+		t2 := ClassifyClockDistance(live, live, optsBerlin)
+		if t0 != ClockDistanceNaiveDST || t1 != ClockDistanceSame || t2 != ClockDistanceEqual {
+			t.Fatalf("tiers = (%v, %v, %v), want (NaiveDST, Same, Equal)", t0, t1, t2)
+		}
+
+		// Equal beats Same and NaiveDST.
+		if idx, tier, ok := PickClockDistanceCandidate([]ClockDistanceTier{t0, t1, t2}); !ok || idx != 2 || tier != ClockDistanceEqual {
+			t.Fatalf("Pick(dst,same,equal) = (%d, %v, %v), want (2, Equal, true)", idx, tier, ok)
+		}
+		// Same clock distance beats NaiveDST even when NaiveDST appears earlier.
+		if idx, tier, ok := PickClockDistanceCandidate([]ClockDistanceTier{t0, t1}); !ok || idx != 1 || tier != ClockDistanceSame {
+			t.Fatalf("Pick(dst,same) = (%d, %v, %v), want (1, Same, true)", idx, tier, ok)
+		}
+		// Sole NaiveDST candidate is accepted.
+		if idx, tier, ok := PickClockDistanceCandidate([]ClockDistanceTier{ClockDistanceNone, t0}); !ok || idx != 1 || tier != ClockDistanceNaiveDST {
+			t.Fatalf("Pick(none,dst) = (%d, %v, %v), want (1, NaiveDST, true)", idx, tier, ok)
+		}
+		// Two NaiveDST candidates without Equal/Same are ambiguous -> refused.
+		if idx, tier, ok := PickClockDistanceCandidate([]ClockDistanceTier{t0, t0}); ok || idx != -1 || tier != ClockDistanceNone {
+			t.Fatalf("Pick(dst,dst) = (%d, %v, %v), want (-1, None, false)", idx, tier, ok)
 		}
 	})
 }

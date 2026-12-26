@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -126,6 +127,9 @@ func OutsideToInsideClockMismatchWithOptions(recorded string, recordedAt time.Ti
 	if len(recorded) > maxOutsideClockLen || len(live) > maxOutsideClockLen {
 		return false
 	}
+	if opts.FieldName != "" && isOutsideClockFieldNoised(opts, opts.FieldName, leafFieldName(opts.FieldName)) {
+		return false
+	}
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -151,13 +155,31 @@ func OutsideToInsideClockMismatchWithOptions(recorded string, recordedAt time.Ti
 	}
 
 	// Path 2: standalone clock token or single embedded clock span.
-	if mismatch, parsed := matchOutsideClockLeaf(recNorm, recordedAt, liveNorm, now, false, processStartNone, false, opts); parsed {
+	if mismatch, parsed := matchOutsideClockLeaf(recNorm, recordedAt, liveNorm, now, false, processStartNone, false, opts.FieldName, opts); parsed {
 		return mismatch
 	}
 
 	// Path 3: multi-token SQL / query / compound path / key / range text where
 	// multiple clock spans or sibling dynamic tokens (such as UUIDs) differ.
 	return matchOutsideClockMultiToken(recNorm, recordedAt, liveNorm, now, opts)
+}
+
+func isOutsideClockFieldNoised(opts Options, fieldPath, leafKey string) bool {
+	if opts.IsNoisedField == nil {
+		return false
+	}
+	if fieldPath != "" {
+		if opts.IsNoisedField(fieldPath) {
+			return true
+		}
+		if !strings.HasPrefix(fieldPath, "body.") && opts.IsNoisedField("body."+fieldPath) {
+			return true
+		}
+	}
+	if leafKey != "" && leafKey != fieldPath && opts.IsNoisedField(leafKey) {
+		return true
+	}
+	return false
 }
 
 // OutsideToInsideClockMismatchAny reports whether any aligned positional
@@ -360,12 +382,12 @@ func normalizeQueryPlusDateTime(s string) string {
 	return b.String()
 }
 
-func matchOutsideClockLeaf(rec string, recordedAt time.Time, live string, now time.Time, allowBareHour bool, startKind processStartKind, skipDuration bool, opts Options) (mismatch, parsed bool) {
+func matchOutsideClockLeaf(rec string, recordedAt time.Time, live string, now time.Time, allowBareHour bool, startKind processStartKind, skipDuration bool, fieldKey string, opts Options) (mismatch, parsed bool) {
 	if rec == "" || live == "" || rec == live {
 		return false, false
 	}
 	if len(rec) <= maxCrossZoneEmbeddedSpan && len(live) <= maxCrossZoneEmbeddedSpan {
-		if m, p := checkOutsideClockTokenPair(rec, live, recordedAt, now, allowBareHour, startKind, skipDuration, opts); p {
+		if m, p := checkOutsideClockTokenPair(rec, live, recordedAt, now, allowBareHour, startKind, skipDuration, fieldKey, opts); p {
 			return m, true
 		}
 	}
@@ -431,11 +453,13 @@ func matchEmbeddedOutsideClock(recorded string, recordedAt time.Time, live strin
 			allowBareHour := start > 0 && hasHourLabelPrefix(recorded[:start])
 			startKind := processStartNone
 			skipDuration := false
+			fieldKey := ""
 			if start > 0 {
 				startKind = processStartTimePrefixKind(recorded[:start])
 				skipDuration = hasDurationPrefix(recorded[:start])
+				fieldKey, _ = extractPrefixFieldKey(recorded[:start])
 			}
-			if m, ok := checkOutsideClockTokenPair(rSpan, lSpan, recordedAt, now, allowBareHour, startKind, skipDuration, opts); ok {
+			if m, ok := checkOutsideClockTokenPair(rSpan, lSpan, recordedAt, now, allowBareHour, startKind, skipDuration, fieldKey, opts); ok {
 				return m, true
 			}
 		}
@@ -454,7 +478,10 @@ func isInvalidExtraDateFormHourAt(s string, start int) bool {
 	return isInvalidExtraDateFormHour(s[start:end])
 }
 
-func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, allowBareHour bool, startKind processStartKind, skipDuration bool, opts Options) (mismatch, parsed bool) {
+func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, allowBareHour bool, startKind processStartKind, skipDuration bool, fieldKey string, opts Options) (mismatch, parsed bool) {
+	if fieldKey != "" && isOutsideClockFieldNoised(opts, fieldKey, leafFieldName(fieldKey)) {
+		return false, true
+	}
 	// 1. Minute-precision date-hour-minute.
 	if rt, rSig, ok1 := parseCrossZoneDateHourMinute(rec); ok1 {
 		if lt, lSig, ok2 := parseCrossZoneDateHourMinute(live); ok2 && rSig == lSig {
@@ -877,7 +904,7 @@ func hasMatchingWallClockOffset(rWall, lWall, recordedAt, now time.Time, minuteO
 	if matchOutsideWallGrid(rWall, lWall, recordedAt, now) {
 		return true
 	}
-	return forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
+	if forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 		var rClock, lClock time.Time
 		if minuteOnly {
 			rClock = time.Date(recT.Year(), recT.Month(), recT.Day(), recT.Hour(), recT.Minute(), 0, 0, time.UTC)
@@ -891,7 +918,13 @@ func hasMatchingWallClockOffset(rWall, lWall, recordedAt, now time.Time, minuteO
 		return withinDuration(rOff, MaxRelativeTimeOffset) &&
 			withinDuration(lOff, MaxRelativeTimeOffset) &&
 			withinDuration(lOff-rOff, outsideClockTimeTolerance)
-	})
+	}) {
+		return true
+	}
+	if !minuteOnly {
+		return matchOutsideNaiveDSTTransition(rWall, lWall, recordedAt, now)
+	}
+	return false
 }
 
 func shouldVetoInboundWallTime(live string, rWall, lWall, recordedAt, now time.Time, minuteOnly, hourOnly bool, opts Options) bool {
@@ -1071,7 +1104,7 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 	if matchOutsideWallGrid(rWall, lWall, recordedAt, now) {
 		return true
 	}
-	return forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
+	if forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 		rClock := time.Date(recT.Year(), recT.Month(), recT.Day(), recT.Hour(), recT.Minute(), recT.Second(), recT.Nanosecond(), time.UTC)
 		lClock := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), liveT.Hour(), liveT.Minute(), liveT.Second(), liveT.Nanosecond(), time.UTC)
 		if matchOutsideMonthOffsetTime(rWall, lWall, rClock, lClock) {
@@ -1083,7 +1116,235 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 			return false
 		}
 		return withinDuration(lOff-rOff, outsideClockTimeTolerance)
+	}) {
+		return true
+	}
+	if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
+		return matchOutsideNaiveDSTTransition(rWall, lWall, recordedAt, now)
+	}
+	return false
+}
+
+var (
+	outsideNaiveDSTZonesOnce sync.Once
+	outsideNaiveDSTZones     []*time.Location
+)
+
+var outsideNaiveDSTZoneNames = []string{
+	"Europe/London",
+	"Europe/Berlin",
+	"Europe/Helsinki",
+	"Asia/Jerusalem",
+	"America/St_Johns",
+	"America/Halifax",
+	"America/New_York",
+	"America/Chicago",
+	"America/Denver",
+	"America/Los_Angeles",
+	"America/Anchorage",
+	"America/Santiago",
+	"America/Asuncion",
+	"America/Sao_Paulo",
+	"Australia/Adelaide",
+	"Australia/Sydney",
+	"Pacific/Auckland",
+}
+
+func loadOutsideNaiveDSTZones() []*time.Location {
+	outsideNaiveDSTZonesOnce.Do(func() {
+		locs := make([]*time.Location, 0, len(outsideNaiveDSTZoneNames))
+		for _, name := range outsideNaiveDSTZoneNames {
+			if loc, err := time.LoadLocation(name); err == nil && loc != nil {
+				locs = append(locs, loc)
+			}
+		}
+		outsideNaiveDSTZones = locs
 	})
+	return outsideNaiveDSTZones
+}
+
+// matchOutsideNaiveDSTTransition reports whether zone-less wall datetimes
+// rWall and lWall represent current-clock timestamps in the same real IANA
+// timezone across an actual +/-1h DST transition between recordedAt and now.
+// Requires both a real 1-hour offset change (|offNow - offRec| == 3600s) in
+// that zone and that both timestamps fit their clocks in that zone within tol.
+func matchOutsideNaiveDSTTransition(rWall, lWall, recordedAt, now time.Time) bool {
+	return matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now, outsideClockTimeTolerance)
+}
+
+func matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now time.Time, tol time.Duration) bool {
+	for _, loc := range loadOutsideNaiveDSTZones() {
+		_, offRec := recordedAt.In(loc).Zone()
+		_, offNow := now.In(loc).Zone()
+		diff := offNow - offRec
+		if diff != 3600 && diff != -3600 {
+			continue
+		}
+		rInLoc := time.Date(rWall.Year(), rWall.Month(), rWall.Day(), rWall.Hour(), rWall.Minute(), rWall.Second(), rWall.Nanosecond(), loc)
+		lInLoc := time.Date(lWall.Year(), lWall.Month(), lWall.Day(), lWall.Hour(), lWall.Minute(), lWall.Second(), lWall.Nanosecond(), loc)
+		rOff := rInLoc.Sub(recordedAt)
+		lOff := lInLoc.Sub(now)
+		if withinDuration(rOff, tol) &&
+			withinDuration(lOff, tol) &&
+			withinDuration(lOff-rOff, tol) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClockDistanceTier classifies how a recorded date or timestamp compares
+// against a live value relative to opts.RecordedAt and opts.Now.
+type ClockDistanceTier uint8
+
+const (
+	ClockDistanceNone ClockDistanceTier = iota
+	// ClockDistanceEqual indicates recorded == live.
+	ClockDistanceEqual
+	// ClockDistanceSame indicates recorded and live sit at the exact same
+	// clock distance under a single consistent timezone or UTC offset.
+	ClockDistanceSame
+	// ClockDistanceNaiveDST indicates recorded and live are zone-less local
+	// datetimes whose +/-1h wall-clock difference matches an actual DST
+	// transition between opts.RecordedAt and opts.Now in a real IANA zone
+	// that fits both offsets. Callers selecting among multiple recordings
+	// must prefer ClockDistanceEqual and ClockDistanceSame over this tier,
+	// and accept ClockDistanceNaiveDST only when exactly one recording fits.
+	ClockDistanceNaiveDST
+)
+
+// MatchNaiveDSTTimestamp reports whether zone-less local datetime strings
+// recVal and liveVal parse in the same format and fit the same real IANA
+// timezone across an actual +/-1h DST transition between opts.RecordedAt and
+// opts.Now. Explicit-zone timestamps, non-DST date pairs, values that are
+// more than 1 hour off, and timestamps whose offsets do not fit a real DST
+// zone return false.
+func MatchNaiveDSTTimestamp(recVal, liveVal string, opts Options) bool {
+	if opts.MockReplay || opts.IndexIncomplete || opts.RecordedAt.IsZero() {
+		return false
+	}
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	if len(recVal) > maxTimestampLen || len(liveVal) > maxTimestampLen {
+		return false
+	}
+	if isKnownPair(opts, recVal, liveVal) {
+		return false
+	}
+	if !isNaiveDateTimeCandidate(recVal) || !isNaiveDateTimeCandidate(liveVal) {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tol := DefaultOffsetTolerance
+	if opts.ClockWindow > 0 && opts.ClockWindow < tol {
+		tol = opts.ClockWindow
+	}
+	return matchNaiveDSTParsedTimestamp(recVal, liveVal, opts.RecordedAt, now, tol, opts.FieldName)
+}
+
+func matchNaiveDSTParsedTimestamp(recVal, liveVal string, recAt, now time.Time, tol time.Duration, fieldName string) bool {
+	for _, loc := range loadOutsideNaiveDSTZones() {
+		_, offRec := recAt.In(loc).Zone()
+		_, offNow := now.In(loc).Zone()
+		diff := offNow - offRec
+		if diff != 3600 && diff != -3600 {
+			continue
+		}
+		recTime, recFmt := parseTimestamp(recVal, loc)
+		liveTime, liveFmt := parseTimestamp(liveVal, loc)
+		if recFmt == tsFormatNone || recFmt != liveFmt || hasExplicitDateTimeZone(recFmt) {
+			continue
+		}
+		rOff := recTime.Sub(recAt)
+		lOff := liveTime.Sub(now)
+		if !withinDuration(rOff, outsideClockTimeTolerance) || !withinDuration(lOff, outsideClockTimeTolerance) {
+			continue
+		}
+		if matchParsedTimestamps(recTime, liveTime, recFmt, recAt, now, tol, fieldName) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifyClockDistance returns the ClockDistanceTier for (recorded, live)
+// against opts.RecordedAt and opts.Now:
+//  1. ClockDistanceEqual when recorded == live,
+//  2. ClockDistanceSame when recorded and live match at the exact same clock
+//     distance without a DST shift,
+//  3. ClockDistanceNaiveDST when zone-less local datetimes match across an
+//     actual +/-1h IANA DST transition between opts.RecordedAt and opts.Now,
+//  4. ClockDistanceNone otherwise.
+func ClassifyClockDistance(recorded, live string, opts Options) ClockDistanceTier {
+	if recorded == "" || live == "" {
+		return ClockDistanceNone
+	}
+	if recorded == live {
+		return ClockDistanceEqual
+	}
+	if opts.MockReplay || opts.RecordedAt.IsZero() {
+		return ClockDistanceNone
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if rTime, lTime, rFmt, lFmt, isFull := parseCrossZoneFullDateTimePair(recorded, live); isFull {
+		if matchTimestampFixedOffset(recorded, live, opts) {
+			return ClockDistanceSame
+		}
+		if matchCrossZoneFullDateTimeFixed(rTime, lTime, rFmt, lFmt, opts.RecordedAt, now) {
+			return ClockDistanceSame
+		}
+		if MatchNaiveDSTTimestamp(recorded, live, opts) {
+			return ClockDistanceNaiveDST
+		}
+		return ClockDistanceNone
+	}
+	if matchTimestampFixedOffset(recorded, live, opts) ||
+		SameClockDistance(recorded, live, opts) ||
+		SameClockDistanceAcrossZones(recorded, opts.RecordedAt, live, now) {
+		return ClockDistanceSame
+	}
+	return ClockDistanceNone
+}
+
+// PickClockDistanceCandidate selects the winning candidate index from per-mock
+// ClockDistanceTier classifications:
+//  1. ClockDistanceEqual (first match),
+//  2. ClockDistanceSame (first match),
+//  3. ClockDistanceNaiveDST ONLY when exactly one candidate fits at this tier
+//     (multiple DST-only candidates are treated as ambiguous and refused).
+func PickClockDistanceCandidate(tiers []ClockDistanceTier) (idx int, tier ClockDistanceTier, ok bool) {
+	sameIdx := -1
+	dstIdx := -1
+	dstCount := 0
+	for i, t := range tiers {
+		switch t {
+		case ClockDistanceEqual:
+			return i, ClockDistanceEqual, true
+		case ClockDistanceSame:
+			if sameIdx < 0 {
+				sameIdx = i
+			}
+		case ClockDistanceNaiveDST:
+			if dstIdx < 0 {
+				dstIdx = i
+			}
+			dstCount++
+		}
+	}
+	if sameIdx >= 0 {
+		return sameIdx, ClockDistanceSame, true
+	}
+	if dstCount == 1 {
+		return dstIdx, ClockDistanceNaiveDST, true
+	}
+	return -1, ClockDistanceNone, false
 }
 
 func matchOutsideInstantGridAcrossZones(rTime, lTime, recordedAt, now time.Time) bool {
@@ -1807,7 +2068,7 @@ func matchOutsideClockJSON(recJSON string, recordedAt time.Time, liveJSON string
 	if !ok2 {
 		return false, false
 	}
-	return walkOutsideClockJSON(recVal, liveVal, recordedAt, now, "", 0, opts), true
+	return walkOutsideClockJSON(recVal, liveVal, recordedAt, now, "", "", 0, opts), true
 }
 
 func decodeOutsideClockJSON(s string) (any, bool) {
@@ -1824,8 +2085,11 @@ func decodeOutsideClockJSON(s string) (any, bool) {
 	return v, true
 }
 
-func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key string, depth int, opts Options) bool {
+func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key, jsonPath string, depth int, opts Options) bool {
 	if depth > maxOutsideClockJSONDepth {
+		return false
+	}
+	if isOutsideClockFieldNoised(opts, jsonPath, key) {
 		return false
 	}
 	switch rv := recVal.(type) {
@@ -1836,18 +2100,25 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key st
 		}
 		var rollingBoundKeys map[string]struct{}
 		if opts.HasInboundDay != nil && len(rv) >= 2 && len(lv) >= 2 {
-			rollingBoundKeys = rollingObjectDateBoundKeys(rv, lv, recordedAt, now, depth, opts)
+			rollingBoundKeys = rollingObjectDateBoundKeys(rv, lv, recordedAt, now, jsonPath, depth, opts)
 		}
 		for k, rChild := range rv {
 			lChild, exists := lv[k]
 			if !exists {
 				continue
 			}
+			childPath := k
+			if jsonPath != "" {
+				childPath = jsonPath + "." + k
+			}
+			if isOutsideClockFieldNoised(opts, childPath, k) {
+				continue
+			}
 			childOpts := opts
 			if _, ok := rollingBoundKeys[k]; ok {
 				childOpts.HasInboundDay = nil
 			}
-			if walkOutsideClockJSON(rChild, lChild, recordedAt, now, k, depth+1, childOpts) {
+			if walkOutsideClockJSON(rChild, lChild, recordedAt, now, k, childPath, depth+1, childOpts) {
 				return true
 			}
 		}
@@ -1926,9 +2197,13 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key st
 		// Compare by position first so ordered rolling date windows (such as
 		// [yesterday, today] or last 7 days replayed the next day) pass
 		// without cancelling overlapping elements.
+		elemPath := jsonPath
+		if elemPath != "" {
+			elemPath += "[]"
+		}
 		posMismatch := false
 		for i := 0; i < limit; i++ {
-			if walkOutsideClockJSON(rv[i], lv[i], recordedAt, now, key, depth+1, opts) {
+			if walkOutsideClockJSON(rv[i], lv[i], recordedAt, now, key, elemPath, depth+1, opts) {
 				posMismatch = true
 				break
 			}
@@ -1944,7 +2219,7 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key st
 			return true
 		}
 		for i := 0; i < len(recRem) && i < len(liveRem); i++ {
-			if walkOutsideClockJSON(recRem[i], liveRem[i], recordedAt, now, key, depth+1, opts) {
+			if walkOutsideClockJSON(recRem[i], liveRem[i], recordedAt, now, key, elemPath, depth+1, opts) {
 				return true
 			}
 		}
@@ -1962,7 +2237,11 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key st
 		allowBareHour := isNumericHourFieldKey(key)
 		startKind := processStartKeyKind(key)
 		skipDuration := isDurationFieldKey(key)
-		if m, parsed := matchOutsideClockLeaf(rNorm, recordedAt, lNorm, now, allowBareHour, startKind, skipDuration, opts); parsed {
+		fieldKey := jsonPath
+		if fieldKey == "" {
+			fieldKey = key
+		}
+		if m, parsed := matchOutsideClockLeaf(rNorm, recordedAt, lNorm, now, allowBareHour, startKind, skipDuration, fieldKey, opts); parsed {
 			return m
 		}
 		return matchOutsideClockMultiToken(rNorm, recordedAt, lNorm, now, opts)
@@ -2240,27 +2519,37 @@ func isInboundInstantDay(t, now time.Time, explicitZone bool, opts Options) bool
 
 // parseObjectDateBoundField checks whether (rVal, lVal) is a compatible plain
 // calendar date, day-bound datetime (00:00:00 or 23:59:59), or day-bound Unix
-// epoch pair. It returns the raw live string and whether the live day is NOT
-// in opts.HasInboundDay.
-func parseObjectDateBoundField(rVal, lVal any, recordedAt, now time.Time, opts Options) (liveRaw string, liveNonInbound bool, ok bool) {
+// epoch pair. It returns the raw live string, whether the live day is NOT in
+// opts.HasInboundDay, and whether both sides were equal. Equal bounds are only
+// counted when they lie within 400 days of recordedAt/now so historical dates
+// (such as birth dates) never count as rolling window bounds.
+func parseObjectDateBoundField(rVal, lVal any, recordedAt, now time.Time, opts Options) (liveRaw string, liveNonInbound, equal, ok bool) {
 	switch rv := rVal.(type) {
 	case string:
 		lv, isStr := lVal.(string)
 		if !isStr {
-			return "", false, false
+			return "", false, false, false
 		}
 		rNorm := unescapeOutsideClockPercent(rv)
 		lNorm := unescapeOutsideClockPercent(lv)
-		if rNorm == lNorm {
+		isEqual := rNorm == lNorm
+		if isEqual {
 			// Equal plain date or day-bound value still counts as a member of
-			// a rolling window (e.g. an unchanged start bound).
+			// a rolling window (e.g. an unchanged start bound) only when near
+			// the clock (<= 400 days).
 			if dk := plainDateKind(lNorm); dk != plainDateNone {
 				if dt, err := time.Parse(dk.layout(), lNorm); err == nil {
-					return lv, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), true
+					if !isCalendarDayClockNear(dt, dt, recordedAt, now) {
+						return "", false, false, false
+					}
+					return lv, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), true, true
 				}
 			}
 			if ef, ok := parseExtraDateForm(lNorm); ok && ef.kind != extraDateFormPartitionHour {
-				return lv, !opts.HasInboundDay(ef.t.Year(), int(ef.t.Month()), ef.t.Day()), true
+				if !isCalendarDayClockNear(ef.t, ef.t, recordedAt, now) {
+					return "", false, false, false
+				}
+				return lv, !opts.HasInboundDay(ef.t.Year(), int(ef.t.Month()), ef.t.Day()), true, true
 			}
 		}
 		if rTime, lTime, rFmt, lFmt, parsed := parseCrossZoneFullDateTimePair(rNorm, lNorm); parsed {
@@ -2274,47 +2563,57 @@ func parseObjectDateBoundField(rVal, lVal any, recordedAt, now time.Time, opts O
 				lBound = isLiveWallTimeDayBound(lTime, false)
 			}
 			if rBound && lBound {
-				return lv, !isInboundInstantDay(lTime, now, explicit, opts), true
+				if isEqual && !isFullDateTimeClockNear(rTime, lTime, rFmt, lFmt, recordedAt, now) {
+					return "", false, false, false
+				}
+				return lv, !isInboundInstantDay(lTime, now, explicit, opts), isEqual, true
 			}
-			return "", false, false
+			return "", false, false, false
 		}
 		if rEp, lEp, parsed := parseOutsideClockEpochPair(rNorm, lNorm, recordedAt, now); parsed {
 			if isLiveInstantDayBound(rEp, recordedAt) && isLiveInstantDayBound(lEp, now) {
-				return lv, !isInboundInstantDay(lEp, now, true, opts), true
+				return lv, !isInboundInstantDay(lEp, now, true, opts), isEqual, true
 			}
-			return "", false, false
+			return "", false, false, false
 		}
 		if _, lDates, parsed := parseAllPlainDateKeys([]string{rNorm}, []string{lNorm}); parsed {
 			dt := lDates[0]
-			return lv, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), true
+			if isEqual && !isCalendarDayClockNear(dt, dt, recordedAt, now) {
+				return "", false, false, false
+			}
+			return lv, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), isEqual, true
 		}
-		return "", false, false
+		return "", false, false, false
 	case json.Number:
 		lv, isNum := lVal.(json.Number)
 		if !isNum {
-			return "", false, false
+			return "", false, false, false
 		}
 		rs, ls := rv.String(), lv.String()
+		isEqual := rs == ls
 		if len(rs) == 8 && len(ls) == 8 && plainDateKind(rs) == plainDateCompact && plainDateKind(ls) == plainDateCompact {
 			if dt, err := time.Parse("20060102", ls); err == nil {
-				return ls, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), true
+				if isEqual && !isCalendarDayClockNear(dt, dt, recordedAt, now) {
+					return "", false, false, false
+				}
+				return ls, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), isEqual, true
 			}
 		}
 		if rEp, lEp, parsed := parseOutsideClockEpochPair(rs, ls, recordedAt, now); parsed {
 			if isLiveInstantDayBound(rEp, recordedAt) && isLiveInstantDayBound(lEp, now) {
-				return ls, !isInboundInstantDay(lEp, now, true, opts), true
+				return ls, !isInboundInstantDay(lEp, now, true, opts), isEqual, true
 			}
 		}
-		return "", false, false
+		return "", false, false, false
 	}
-	return "", false, false
+	return "", false, false, false
 }
 
 // rollingObjectDateBoundKeys identifies direct date or day-bound fields in a
 // JSON object that form a >=2-field rolling window shifting consistently with
-// the clock, with at least one non-inbound live day and no live value literally
-// present in the inbound request.
-func rollingObjectDateBoundKeys(rv, lv map[string]any, recordedAt, now time.Time, depth int, opts Options) map[string]struct{} {
+// the clock, with at least one non-inbound live day and no moving live value
+// literally present in the inbound request.
+func rollingObjectDateBoundKeys(rv, lv map[string]any, recordedAt, now time.Time, jsonPath string, depth int, opts Options) map[string]struct{} {
 	if opts.HasInboundDay == nil {
 		return nil
 	}
@@ -2325,11 +2624,21 @@ func rollingObjectDateBoundKeys(rv, lv map[string]any, recordedAt, now time.Time
 		if !exists {
 			continue
 		}
-		liveRaw, nonInbound, ok := parseObjectDateBoundField(rChild, lChild, recordedAt, now, opts)
+		childPath := k
+		if jsonPath != "" {
+			childPath = jsonPath + "." + k
+		}
+		if isOutsideClockFieldNoised(opts, childPath, k) {
+			continue
+		}
+		liveRaw, nonInbound, equal, ok := parseObjectDateBoundField(rChild, lChild, recordedAt, now, opts)
 		if !ok {
 			continue
 		}
 		if opts.IsKnownValue != nil && opts.IsKnownValue(liveRaw) {
+			if equal {
+				continue
+			}
 			return nil
 		}
 		keys = append(keys, k)
@@ -2343,7 +2652,11 @@ func rollingObjectDateBoundKeys(rv, lv map[string]any, recordedAt, now time.Time
 	noInboundOpts := opts
 	noInboundOpts.HasInboundDay = nil
 	for _, k := range keys {
-		if walkOutsideClockJSON(rv[k], lv[k], recordedAt, now, k, depth+1, noInboundOpts) {
+		childPath := k
+		if jsonPath != "" {
+			childPath = jsonPath + "." + k
+		}
+		if walkOutsideClockJSON(rv[k], lv[k], recordedAt, now, k, childPath, depth+1, noInboundOpts) {
 			return nil
 		}
 	}
@@ -2421,7 +2734,10 @@ func processStartKeyKind(key string) processStartKind {
 		return processStartNone
 	}
 	switch norm {
-	case "startup", "boottime", "boottimestamp", "lastdirtytimestamp", "processstarttimeseconds", "upsince":
+	case "startup", "boottime", "boottimestamp", "lastdirtytimestamp",
+		"processstarttimeseconds", "upsince",
+		"builtat", "deployedat", "acquiretime", "bootedat",
+		"startuptime", "starttimeunixnano":
 		return processStartUnambiguous
 	case "startedat", "starttime":
 		return processStartAmbiguous
@@ -2557,7 +2873,11 @@ func matchOutsideClockMultiToken(rec string, recordedAt time.Time, live string, 
 		if len(recToks) > 1 {
 			startKind := multiTokenProcessStartKind(recToks, liveToks, i)
 			skipDuration := multiTokenDurationContext(recToks, liveToks, i)
-			if m, parsed := matchOutsideClockLeaf(rt, recordedAt, lt, now, false, startKind, skipDuration, opts); parsed {
+			fieldKey := ""
+			if i >= 2 && recToks[i-1] == "=" && liveToks[i-1] == "=" && recToks[i-2] == liveToks[i-2] {
+				fieldKey = recToks[i-2]
+			}
+			if m, parsed := matchOutsideClockLeaf(rt, recordedAt, lt, now, false, startKind, skipDuration, fieldKey, opts); parsed {
 				if m {
 					return true
 				}
@@ -2583,7 +2903,7 @@ func matchOutsideClockCompoundToken(rec string, recordedAt time.Time, live strin
 				if rParts[i] == lParts[i] {
 					continue
 				}
-				if m, parsed := matchOutsideClockLeaf(rParts[i], recordedAt, lParts[i], now, false, processStartNone, false, opts); parsed {
+				if m, parsed := matchOutsideClockLeaf(rParts[i], recordedAt, lParts[i], now, false, processStartNone, false, "", opts); parsed {
 					if m {
 						return true
 					}
@@ -2605,7 +2925,7 @@ func matchOutsideClockCompoundToken(rec string, recordedAt time.Time, live strin
 					continue
 				}
 				allowBareHour := i > 0 && rParts[i-1] == lParts[i-1] && hasHourLabelPrefix(rParts[i-1]+"/")
-				if m, parsed := matchOutsideClockLeaf(rParts[i], recordedAt, lParts[i], now, allowBareHour, processStartNone, false, opts); parsed {
+				if m, parsed := matchOutsideClockLeaf(rParts[i], recordedAt, lParts[i], now, allowBareHour, processStartNone, false, "", opts); parsed {
 					if m {
 						return true
 					}
@@ -2629,11 +2949,13 @@ func matchOutsideClockCompoundToken(rec string, recordedAt time.Time, live strin
 				allowBareHour := i > 0 && rParts[i-1] == lParts[i-1] && hasHourLabelPrefix(rParts[i-1]+":")
 				startKind := processStartNone
 				skipDuration := false
+				fieldKey := ""
 				if i > 0 && rParts[i-1] == lParts[i-1] {
 					startKind = processStartKeyKind(rParts[i-1])
 					skipDuration = isDurationFieldKey(rParts[i-1])
+					fieldKey = rParts[i-1]
 				}
-				if m, parsed := matchOutsideClockLeaf(rParts[i], recordedAt, lParts[i], now, allowBareHour, startKind, skipDuration, opts); parsed {
+				if m, parsed := matchOutsideClockLeaf(rParts[i], recordedAt, lParts[i], now, allowBareHour, startKind, skipDuration, fieldKey, opts); parsed {
 					if m {
 						return true
 					}

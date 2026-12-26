@@ -778,7 +778,7 @@ func (h *HTTP) strictServeArrayOrderFits(ctx context.Context, input *req, live d
 	if ambiguousRedactedURLFits(input, fits, n.url, minRedactedSlots) {
 		return nil, nil, false, errAmbiguousRedactedURL
 	}
-	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}

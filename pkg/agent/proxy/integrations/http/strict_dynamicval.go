@@ -2239,7 +2239,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 				outcome.judged[m] = struct{}{}
 			}
-			if outsideToInsideClockMismatch(ctx, input, m, own, mockDb) {
+			if outsideToInsideClockMismatch(ctx, input, m, own, mockDb, n) {
 				return false, nil
 			}
 			judgedSteps++
@@ -3264,7 +3264,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 
 	fits, _ = preferFewerRedactedURLFits(input, fits, n.url)
 	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
-	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
@@ -3655,7 +3655,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 		if onlyClockDiffs {
 			return nil
 		}
-		if outsideToInsideClockMismatch(ctx, input, m, ownedBy(ctx), mockDb) {
+		if outsideToInsideClockMismatch(ctx, input, m, ownedBy(ctx), mockDb, n) {
 			continue
 		}
 		opts := baseOpts

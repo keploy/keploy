@@ -2020,7 +2020,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
 			return nil, false, nil
 		}
-		if outsideToInsideClockMismatch(ctx, input, m, own, db) {
+		if outsideToInsideClockMismatch(ctx, input, m, own, db, n) {
 			return nil, false, nil
 		}
 		exactMovedNonInbound := cand.exactTZTimeDiffs && !cand.hasClockMismatch && !hasAnyKnownDateOrTimeLiveVal(baseOpts, inboundIdx, cand.liveVals)
@@ -2458,7 +2458,7 @@ func (h *HTTP) strictLastDoorServe(
 	if candMock == nil || candMock.Spec.HTTPReq == nil {
 		return nil, false, nil
 	}
-	if outsideToInsideClockMismatch(ctx, input, candMock, own, mockDb) {
+	if outsideToInsideClockMismatch(ctx, input, candMock, own, mockDb, n) {
 		return nil, false, nil
 	}
 	if _, alreadyJudged := judged[candMock]; alreadyJudged {

@@ -495,7 +495,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 	if len(sameHostFits) > 0 {
 		fits = sameHostFits
 	}
-	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}

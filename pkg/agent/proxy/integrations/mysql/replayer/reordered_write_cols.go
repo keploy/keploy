@@ -3000,6 +3000,9 @@ func mysqlValueHasClockDistanceMismatch(
 	if !isWrite || !writeRepeatOrOutside {
 		return false
 	}
+	if opts.IsNoisedField != nil && opts.FieldName != "" && opts.IsNoisedField(opts.FieldName) {
+		return false
+	}
 	if rec == "" || live == "" || rec == live || opts.RecordedAt.IsZero() {
 		return false
 	}
@@ -3024,7 +3027,11 @@ func mysqlValueHasClockDistanceMismatch(
 	}
 	if isJSONContainerString(rec) && isJSONContainerString(live) {
 		mismatch := false
-		_, _ = sameJSONStringValueVerdict(context.Background(), rec, live, true, func(_, rv, lv string) (dynamicval.Verdict, string) {
+		_, _ = sameJSONStringValueVerdict(context.Background(), rec, live, true, func(subPath, rv, lv string) (dynamicval.Verdict, string) {
+			if opts.IsNoisedField != nil && subPath != "" &&
+				(opts.IsNoisedField(subPath) || opts.IsNoisedField("body."+subPath)) {
+				return dynamicval.VerdictAppMinted, ""
+			}
 			if rv != lv && mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, opts, true, true) {
 				mismatch = true
 				return dynamicval.VerdictDifferent, "clock_distance"
@@ -3712,9 +3719,104 @@ func mysqlNoLaterExactInCands(
 	return true
 }
 
+func mysqlHasAnyOutsideNoise(m *models.Mock, gate *strictGate) bool {
+	if m != nil && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) {
+		return true
+	}
+	return gate != nil && (len(gate.userBodyNoise) > 0 || len(gate.shapeNoise()) > 0)
+}
+
+func mysqlNoiseMapMatchesPath(noise map[string][]string, path string) bool {
+	if len(noise) == 0 || path == "" {
+		return false
+	}
+	for cand := path; cand != ""; {
+		if _, ok := noise[cand]; ok {
+			return true
+		}
+		dot := strings.LastIndexByte(cand, '.')
+		if dot <= 0 {
+			break
+		}
+		cand = cand[:dot]
+	}
+	low := strings.ToLower(path)
+	if low != path {
+		for cand := low; cand != ""; {
+			if _, ok := noise[cand]; ok {
+				return true
+			}
+			dot := strings.LastIndexByte(cand, '.')
+			if dot <= 0 {
+				break
+			}
+			cand = cand[:dot]
+		}
+	}
+	return false
+}
+
+func mysqlOutsidePathNoised(m *models.Mock, gate *strictGate, path, recVal, liveVal string) bool {
+	if path == "" {
+		return false
+	}
+	if isMySQLBodyPathNoisy(m, gate, path, recVal, liveVal) {
+		return true
+	}
+	if gate != nil && mysqlNoiseMapMatchesPath(gate.shapeNoise(), path) {
+		return true
+	}
+	if m != nil && len(m.Noise) > 0 {
+		trimmed := strings.TrimPrefix(path, "body.")
+		withBody := "body." + trimmed
+		for _, entry := range m.Noise {
+			if strings.EqualFold(entry, path) || strings.EqualFold(entry, withBody) || strings.EqualFold(entry, trimmed) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mysqlOutsideFieldNoisedFn(m *models.Mock, gate *strictGate, pathPrefix, colName, recVal, liveVal string) func(string) bool {
+	if !mysqlHasAnyOutsideNoise(m, gate) {
+		return nil
+	}
+	return func(fieldPath string) bool {
+		if fieldPath == "" {
+			return false
+		}
+		if mysqlOutsidePathNoised(m, gate, fieldPath, recVal, liveVal) {
+			return true
+		}
+		trimmed := strings.TrimPrefix(fieldPath, "body.")
+		if trimmed != fieldPath && mysqlOutsidePathNoised(m, gate, trimmed, recVal, liveVal) {
+			return true
+		}
+		if pathPrefix != "" {
+			if fieldPath == pathPrefix && mysqlOutsidePathNoised(m, gate, pathPrefix, recVal, liveVal) {
+				return true
+			}
+			if !strings.HasPrefix(fieldPath, pathPrefix) && trimmed != "" {
+				if mysqlOutsidePathNoised(m, gate, pathPrefix+"."+trimmed, recVal, liveVal) {
+					return true
+				}
+			}
+		}
+		if colName != "" && (fieldPath == pathPrefix || fieldPath == colName) {
+			if mysqlOutsidePathNoised(m, gate, colName, recVal, liveVal) ||
+				mysqlOutsidePathNoised(m, gate, "body."+colName, recVal, liveVal) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 // mysqlReorderedCandidateHasClockDistanceMismatch aligns columns by canonical
-// permutation before checking mysqlValueHasClockDistanceMismatch so reordered
-// INSERT/UPDATE/WHERE SQL compares each column against its own recorded column.
+// permutation before checking mysqlValueHasClockDistanceMismatch and the
+// outside-to-inside clock door so reordered INSERT/UPDATE/WHERE SQL compares
+// each column against its own recorded column.
 func mysqlReorderedCandidateHasClockDistanceMismatch(
 	mockDb integrations.MockMemDb,
 	m *models.Mock,
@@ -3729,7 +3831,8 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 	includeOutsideWrites bool,
 	spentMemo *mysqlSpentClockWriteMemo,
 ) bool {
-	if !isWrite {
+	outsideInTest := mysqlIsInOpenTest(mockDb) && includeOutsideWrites
+	if !isWrite && !outsideInTest {
 		return false
 	}
 	if m == nil || m.Spec.ReqTimestampMock.IsZero() || baseOpts.IndexIncomplete {
@@ -3772,8 +3875,17 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = m.Spec.ReqTimestampMock
+	now := baseOpts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	hasNoise := mysqlHasAnyOutsideNoise(m, gate)
+	var fnames sqlFieldNames
+	if hasNoise && liveSQL != "" {
+		fnames = extractSQLValueFieldNames(liveSQL)
+	}
 	isRepeatOrOutside := func() bool {
-		if writeRepeatOrOutside {
+		if writeRepeatOrOutside || outsideInTest {
 			return true
 		}
 		if !includeOutsideWrites && spentMemo != nil {
@@ -3799,8 +3911,27 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 			return false
 		}
 		for k := range liveCanon.literals {
-			if recCanon.literals[k] != liveCanon.literals[k] &&
-				mysqlValueHasClockDistanceMismatch(mockDb, recCanon.literals[k], liveCanon.literals[k], cOpts, true, true) &&
+			if recCanon.literals[k] == liveCanon.literals[k] {
+				continue
+			}
+			litIdx := k
+			if k < len(recCanon.litPerm) && recCanon.litPerm[k] >= 0 {
+				litIdx = recCanon.litPerm[k]
+			}
+			litPath := "body.query.literals." + strconv.Itoa(litIdx)
+			colName := ""
+			if hasNoise && k < len(liveCanon.litPerm) && liveCanon.litPerm[k] >= 0 && liveCanon.litPerm[k] < len(fnames.litCols) {
+				colName = fnames.litCols[liveCanon.litPerm[k]]
+			}
+			recLit := unquoteSQLLiteral(recCanon.literals[k])
+			liveLit := unquoteSQLLiteral(liveCanon.literals[k])
+			litOpts := cOpts
+			litOpts.FieldName = litPath
+			litOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, litPath, colName, recLit, liveLit)
+			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(recLit, m.Spec.ReqTimestampMock, liveLit, now, litOpts) {
+				return true
+			}
+			if isWrite && mysqlValueHasClockDistanceMismatch(mockDb, recCanon.literals[k], liveCanon.literals[k], litOpts, true, true) &&
 				isRepeatOrOutside() {
 				return true
 			}
@@ -3822,8 +3953,21 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 			}
 			rs, rOK := rawMySQLParamScalarText(recParams[ri].Value)
 			ls, lOK := rawMySQLParamScalarText(liveParams[li].Value)
-			if rOK && lOK && rs != ls &&
-				mysqlValueHasClockDistanceMismatch(mockDb, rs, ls, cOpts, true, true) &&
+			if !rOK || !lOK || rs == ls {
+				continue
+			}
+			paramPath := "body.parameters." + strconv.Itoa(ri) + ".value"
+			colName := ""
+			if hasNoise && li < len(fnames.paramCols) {
+				colName = fnames.paramCols[li]
+			}
+			paramOpts := cOpts
+			paramOpts.FieldName = paramPath
+			paramOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, paramPath, colName, rs, ls)
+			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, paramOpts) {
+				return true
+			}
+			if isWrite && mysqlValueHasClockDistanceMismatch(mockDb, rs, ls, paramOpts, true, true) &&
 				isRepeatOrOutside() {
 				return true
 			}
@@ -3857,6 +4001,11 @@ func mysqlCandidateHasClockDistanceMismatch(
 	if now.IsZero() {
 		now = time.Now()
 	}
+	hasNoise := mysqlHasAnyOutsideNoise(m, gate)
+	var fnames sqlFieldNames
+	if hasNoise {
+		fnames = extractSQLValueFieldNames(liveSQL)
+	}
 	isRepeatOrOutside := func() bool {
 		if writeRepeatOrOutside || outsideInTest {
 			return true
@@ -3886,7 +4035,10 @@ func mysqlCandidateHasClockDistanceMismatch(
 		if outsideInTest && recSQL != "" && recSQL != liveSQL {
 			if tps, ok := extractSQLDifferingTablePairs(recSQL, liveSQL); ok {
 				for _, tp := range tps {
-					if dynamicval.OutsideToInsideClockMismatchWithOptions(tp[0], m.Spec.ReqTimestampMock, tp[1], now, cOpts) {
+					tblOpts := cOpts
+					tblOpts.FieldName = "body.query.template"
+					tblOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, "body.query.template", "", tp[0], tp[1])
+					if dynamicval.OutsideToInsideClockMismatchWithOptions(tp[0], m.Spec.ReqTimestampMock, tp[1], now, tblOpts) {
 						return true
 					}
 				}
@@ -3896,7 +4048,10 @@ func mysqlCandidateHasClockDistanceMismatch(
 		recShape := extractQueryShape(recSQL)
 		if liveShape == nil || !liveShape.ok || recShape == nil || !recShape.ok || len(recShape.literals) != len(liveShape.literals) {
 			if outsideInTest && recSQL != "" && recSQL != liveSQL {
-				return dynamicval.OutsideToInsideClockMismatchWithOptions(recSQL, m.Spec.ReqTimestampMock, liveSQL, now, cOpts)
+				sqlOpts := cOpts
+				sqlOpts.FieldName = "body.query"
+				sqlOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, "body.query", "", recSQL, liveSQL)
+				return dynamicval.OutsideToInsideClockMismatchWithOptions(recSQL, m.Spec.ReqTimestampMock, liveSQL, now, sqlOpts)
 			}
 			return false
 		}
@@ -3904,16 +4059,26 @@ func mysqlCandidateHasClockDistanceMismatch(
 			if recShape.literals[k] == liveShape.literals[k] {
 				continue
 			}
+			litPath := "body.query.literals." + strconv.Itoa(k)
+			colName := ""
+			if hasNoise && k < len(fnames.litCols) {
+				colName = fnames.litCols[k]
+			}
+			recLit := unquoteSQLLiteral(recShape.literals[k])
+			liveLit := unquoteSQLLiteral(liveShape.literals[k])
+			litOpts := cOpts
+			litOpts.FieldName = litPath
+			litOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, litPath, colName, recLit, liveLit)
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(
-				unquoteSQLLiteral(recShape.literals[k]),
+				recLit,
 				m.Spec.ReqTimestampMock,
-				unquoteSQLLiteral(liveShape.literals[k]),
+				liveLit,
 				now,
-				cOpts,
+				litOpts,
 			) {
 				return true
 			}
-			if mysqlValueHasClockDistanceMismatch(mockDb, recShape.literals[k], liveShape.literals[k], cOpts, true, true) &&
+			if isWrite && mysqlValueHasClockDistanceMismatch(mockDb, recShape.literals[k], liveShape.literals[k], litOpts, true, true) &&
 				isRepeatOrOutside() {
 				return true
 			}
@@ -3941,7 +4106,10 @@ func mysqlCandidateHasClockDistanceMismatch(
 			if recSQL != "" && recSQL != liveSQL {
 				if tps, ok := extractSQLDifferingTablePairs(recSQL, liveSQL); ok {
 					for _, tp := range tps {
-						if dynamicval.OutsideToInsideClockMismatchWithOptions(tp[0], m.Spec.ReqTimestampMock, tp[1], now, cOpts) {
+						tblOpts := cOpts
+						tblOpts.FieldName = "body.query.template"
+						tblOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, "body.query.template", "", tp[0], tp[1])
+						if dynamicval.OutsideToInsideClockMismatchWithOptions(tp[0], m.Spec.ReqTimestampMock, tp[1], now, tblOpts) {
 							return true
 						}
 					}
@@ -3961,10 +4129,18 @@ func mysqlCandidateHasClockDistanceMismatch(
 			if !rOK || !lOK || rs == ls {
 				continue
 			}
-			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, cOpts) {
+			paramPath := "body.parameters." + strconv.Itoa(k) + ".value"
+			colName := ""
+			if hasNoise && k < len(fnames.paramCols) {
+				colName = fnames.paramCols[k]
+			}
+			paramOpts := cOpts
+			paramOpts.FieldName = paramPath
+			paramOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, paramPath, colName, rs, ls)
+			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, paramOpts) {
 				return true
 			}
-			if mysqlValueHasClockDistanceMismatch(mockDb, rs, ls, cOpts, true, true) &&
+			if isWrite && mysqlValueHasClockDistanceMismatch(mockDb, rs, ls, paramOpts, true, true) &&
 				isRepeatOrOutside() {
 				return true
 			}

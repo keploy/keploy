@@ -755,7 +755,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		return nil, diag, false, nil
 	}
 	origFits := fits
-	fits = filterOutsideToInsideClockFits(ctx, input, fits, ownedBy(ctx), mockDb)
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, ownedBy(ctx), mockDb, n)
 	if len(fits) == 0 {
 		diag := &matchDiag{
 			phase:         models.MatchPhaseStrict,
@@ -848,7 +848,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 			}
 		}
 	}
-	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}

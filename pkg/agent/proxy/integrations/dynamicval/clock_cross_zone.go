@@ -407,6 +407,18 @@ func isEndOfDayTime(t time.Time) bool {
 }
 
 func matchCrossZoneFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recordedAt, now time.Time) bool {
+	if matchCrossZoneFullDateTimeFixed(rTime, lTime, rFmt, lFmt, recordedAt, now) {
+		return true
+	}
+	if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
+		rWall := time.Date(rTime.Year(), rTime.Month(), rTime.Day(), rTime.Hour(), rTime.Minute(), rTime.Second(), rTime.Nanosecond(), time.UTC)
+		lWall := time.Date(lTime.Year(), lTime.Month(), lTime.Day(), lTime.Hour(), lTime.Minute(), lTime.Second(), lTime.Nanosecond(), time.UTC)
+		return matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now, DefaultOffsetTolerance)
+	}
+	return false
+}
+
+func matchCrossZoneFullDateTimeFixed(rTime, lTime time.Time, rFmt, lFmt tsFormat, recordedAt, now time.Time) bool {
 	// Exact start-of-day (00:00:00) or end-of-day (23:59:59) on both sides
 	// represents a calendar day bound rather than a sub-day instant.
 	if (isMidnightTime(rTime) && isMidnightTime(lTime)) || (isEndOfDayTime(rTime) && isEndOfDayTime(lTime)) {

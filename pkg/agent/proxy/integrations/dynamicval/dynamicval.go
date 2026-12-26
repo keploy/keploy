@@ -314,6 +314,12 @@ type Options struct {
 	// outside recordings are refused when the live call asks for a day
 	// originating from the test's own request.
 	HasInboundDay func(year, month, day int) bool
+
+	// IsNoisedField, when non-nil, reports whether the field at fieldPath
+	// (dotted JSON path such as "body.builtAt" or "builtAt", bare leaf key,
+	// or positional/SQL column key) is explicitly marked as noise and must
+	// not be refused by the outside-to-inside clock door.
+	IsNoisedField func(fieldPath string) bool
 }
 
 type inboundPairMatchKind uint8

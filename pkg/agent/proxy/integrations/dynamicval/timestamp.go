@@ -69,6 +69,13 @@ var commonUTCOffsets = func() []*time.Location {
 // when |now - recordedAt| < 1 minute for unnamed/non-time fields, lifted
 // when opts.FieldName names a time/expiry field.
 func MatchTimestamp(recVal, liveVal string, opts Options) bool {
+	if matchTimestampFixedOffset(recVal, liveVal, opts) {
+		return true
+	}
+	return MatchNaiveDSTTimestamp(recVal, liveVal, opts)
+}
+
+func matchTimestampFixedOffset(recVal, liveVal string, opts Options) bool {
 	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
 	}
@@ -2587,7 +2594,13 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 			return sameCalendarDayDistanceInClock(recDate, liveDate, rT, lT, 400)
 		}
 	}
-	return sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400)
+	if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
+		return true
+	}
+	if !hasExplicitDateTimeZone(recFmt) && !hasExplicitDateTimeZone(liveFmt) {
+		return MatchNaiveDSTTimestamp(recorded, live, opts)
+	}
+	return false
 }
 
 // isLiquibaseDeploymentIDPair reports whether recVal and liveVal are 10-digit
