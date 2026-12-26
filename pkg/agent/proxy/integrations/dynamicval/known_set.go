@@ -717,7 +717,7 @@ func (s *KnownSet) Add(v string) {
 // AddInboundTokensFromText (values above maxPhraseTextScanBytes mark the
 // phrase index cut immediately so direct oversized calls still fail closed).
 func (s *KnownSet) AddInbound(v string) {
-	s.addInbound(v, true)
+	s.addInbound(v, true, true)
 	if len(v) <= MaxJWTLen {
 		s.addPhraseTextOrScalar(v, true, false, false)
 	} else if len(v) > maxPhraseTextScanBytes {
@@ -725,8 +725,39 @@ func (s *KnownSet) AddInbound(v string) {
 	}
 }
 
-func (s *KnownSet) addInboundOutsideOnly(v string) {
-	s.addInbound(v, false)
+// AddInboundHeader records an inbound HTTP/gRPC header (headerName, val) with
+// the same FromOutside, field-value, any-inbound-value, and phrase indexing as
+// AddInbound + AddInboundTokensFromText + AddInboundFieldValue, while skipping
+// Unix-epoch calendar-day extraction (and volatile claims in decoded base64
+// JSON payloads) for auth and cookie headers.
+func (s *KnownSet) AddInboundHeader(headerName, val string) {
+	if s == nil || s.frozen.Load() || val == "" {
+		return
+	}
+	noEpoch := isNoEpochInboundHeaderName(headerName)
+	allowEpoch := !noEpoch
+	s.addInbound(val, true, allowEpoch)
+	if len(val) <= MaxJWTLen {
+		s.addPhraseTextOrScalar(val, true, false, false)
+	} else if len(val) > maxPhraseTextScanBytes {
+		s.markPhraseCutReason(true, false, false, phraseCutReasonTextSize)
+	}
+	s.addInboundTokensFromTextOpts(val, noEpoch)
+	if headerName != "" {
+		trimmed := trimASCIIWhitespace(val)
+		if trimmed != "" {
+			if len(trimmed) > MaxJWTLen {
+				s.markInboundAnyTruncated()
+				s.addPhraseTextOrScalar(trimmed, true, false, false)
+			} else {
+				s.addInboundFieldValueOnly(headerName, trimmed)
+				s.addInboundDaysFromValueOpts(trimmed, allowEpoch && !isNoEpochInboundFieldName(headerName))
+				if trimmed != val {
+					s.addPhraseTextOrScalar(trimmed, true, false, false)
+				}
+			}
+		}
+	}
 }
 
 func (s *KnownSet) addInboundOutsideOnlyNoDays(v string) {
@@ -748,7 +779,7 @@ func (s *KnownSet) addInboundOutsideOnlyNoDays(v string) {
 	}
 }
 
-func (s *KnownSet) addInbound(v string, recordAnyValue bool) {
+func (s *KnownSet) addInbound(v string, recordAnyValue, allowUnixEpoch bool) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
@@ -771,7 +802,7 @@ func (s *KnownSet) addInbound(v string, recordAnyValue bool) {
 		}
 		s.mu.Unlock()
 	}
-	s.addInboundDaysFromValue(v)
+	s.addInboundDaysFromValueOpts(v, allowUnixEpoch)
 }
 
 func (s *KnownSet) markInboundAnyTruncated() {
@@ -842,10 +873,6 @@ func (s *KnownSet) HasInboundDay(year, month, day int) bool {
 	return exists
 }
 
-func (s *KnownSet) addInboundDaysFromValue(v string) {
-	s.addInboundDaysFromValueOpts(v, true)
-}
-
 func (s *KnownSet) addInboundDaysFromValueOpts(v string, allowUnixEpoch bool) {
 	if s == nil || s.frozen.Load() || len(v) < 8 || len(v) > maxOutsideClockLen {
 		return
@@ -887,19 +914,43 @@ func (s *KnownSet) addInboundDaysFromValueOpts(v string, allowUnixEpoch bool) {
 	s.mu.Unlock()
 }
 
+func isHTTPHeaderNameChars(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isNoEpochInboundHeaderName(headerName string) bool {
+	norm := normalizeInboundFieldName(headerName)
+	switch norm {
+	case "authorization", "cookie", "proxyauthorization", "setcookie",
+		"xauthtoken", "xaccesstoken", "xidtoken", "xsessiontoken",
+		"xamzsecuritytoken", "xcsrftoken", "xxsrftoken":
+		return true
+	}
+	return false
+}
+
 func isNoEpochInboundHeaderLine(line string) bool {
 	trimmed := trimASCIIWhitespace(line)
 	if len(trimmed) < 7 {
 		return false
 	}
-	if len(trimmed) >= 14 && strings.EqualFold(trimmed[:14], "authorization:") {
+	if strings.EqualFold(trimmed[:7], "bearer ") {
 		return true
 	}
-	if len(trimmed) >= 7 && strings.EqualFold(trimmed[:7], "cookie:") {
-		return true
-	}
-	if len(trimmed) >= 7 && strings.EqualFold(trimmed[:7], "bearer ") {
-		return true
+	if colon := strings.IndexByte(trimmed, ':'); colon > 0 && colon <= 64 {
+		hdrName := trimmed[:colon]
+		if isHTTPHeaderNameChars(hdrName) && isNoEpochInboundHeaderName(hdrName) {
+			return true
+		}
 	}
 	return false
 }
@@ -926,16 +977,23 @@ func containsNoEpochInboundHeaderLine(text string) bool {
 }
 
 func isNoEpochInboundFieldName(fieldName string) bool {
+	if isNoEpochInboundHeaderName(fieldName) {
+		return true
+	}
 	norm := normalizeInboundFieldName(fieldName)
 	switch norm {
-	case "authorization", "cookie", "ga", "gid", "gat", "fbp", "fbc":
+	case "ga", "gid", "gat", "fbp", "fbc":
 		return true
 	}
 	return false
 }
 
-func (s *KnownSet) addInboundDaysFromText(text string) {
+func (s *KnownSet) addInboundDaysFromTextOpts(text string, forceNoEpoch bool) {
 	if s == nil || s.frozen.Load() || len(text) < 8 || len(text) > maxOutsideClockLen {
+		return
+	}
+	if forceNoEpoch {
+		s.addInboundDaysFromValueOpts(text, false)
 		return
 	}
 	if strings.IndexByte(text, '\n') < 0 {
@@ -958,11 +1016,15 @@ func (s *KnownSet) addInboundDaysFromText(text string) {
 
 // stripJWTVolatileClaimsJSON returns a JSON object with top-level keys in
 // jwtVolatileClaims (iat, exp, nbf, auth_time, etc.) removed so temporal JWT
-// claims never pollute inboundDays while non-volatile claims remain scanned.
-func stripJWTVolatileClaimsJSON(dec []byte) string {
+// or session claims never pollute inboundDays while non-volatile claims remain
+// scanned. The second return value reports whether dec was a JSON object.
+func stripJWTVolatileClaimsJSON(dec []byte) (string, bool) {
 	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(dec, &raw); err != nil || len(raw) == 0 {
-		return ""
+	if err := json.Unmarshal(dec, &raw); err != nil {
+		return "", false
+	}
+	if len(raw) == 0 {
+		return "", true
 	}
 	for k := range raw {
 		if jwtVolatileClaims[k] {
@@ -970,13 +1032,13 @@ func stripJWTVolatileClaimsJSON(dec []byte) string {
 		}
 	}
 	if len(raw) == 0 {
-		return ""
+		return "", true
 	}
 	out, err := json.Marshal(raw)
 	if err != nil {
-		return ""
+		return "", true
 	}
-	return string(out)
+	return string(out), true
 }
 
 // extractCalendarDaysFromString extracts wall calendar dates written in plain
@@ -2706,21 +2768,35 @@ func (s *KnownSet) AddTokensFromText(text string) {
 // from inbound request text (URL, headers, body, gRPC protoscope) and marks
 // them as FromOutside.
 func (s *KnownSet) AddInboundTokensFromText(text string) {
+	s.addInboundTokensFromTextOpts(text, false)
+}
+
+func (s *KnownSet) addInboundTokensFromTextOpts(text string, forceNoEpoch bool) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
 	}
-	hasNoEpochHdr := containsNoEpochInboundHeaderLine(text)
-	s.addInboundDaysFromText(text)
+	hasNoEpochHdr := forceNoEpoch || containsNoEpochInboundHeaderLine(text)
+	s.addInboundDaysFromTextOpts(text, forceNoEpoch)
 	extractKnownTokensWithDecodedPayloads(text, false, func(tok string) {
 		s.addInboundOutsideOnlyNoDays(tok)
 	}, func(decoded []byte, isJWT bool) {
 		if isJWT {
-			if filtered := stripJWTVolatileClaimsJSON(decoded); filtered != "" {
+			if filtered, isObj := stripJWTVolatileClaimsJSON(decoded); isObj && filtered != "" {
 				s.addInboundDaysFromValueOpts(filtered, false)
 			}
 			return
 		}
-		s.addInboundDaysFromValue(string(decoded))
+		if hasNoEpochHdr {
+			if filtered, isObj := stripJWTVolatileClaimsJSON(decoded); isObj {
+				if filtered != "" {
+					s.addInboundDaysFromValueOpts(filtered, false)
+				}
+				return
+			}
+			s.addInboundDaysFromValueOpts(string(decoded), false)
+			return
+		}
+		s.addInboundDaysFromValueOpts(string(decoded), true)
 	})
 	extractInboundFieldValuesFromText(text, func(fieldName, val string) {
 		s.addInboundFieldValueOnly(fieldName, val)

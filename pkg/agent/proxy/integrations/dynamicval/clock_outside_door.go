@@ -2262,7 +2262,6 @@ func parseObjectDateBoundField(rVal, lVal any, recordedAt, now time.Time, opts O
 			if ef, ok := parseExtraDateForm(lNorm); ok && ef.kind != extraDateFormPartitionHour {
 				return lv, !opts.HasInboundDay(ef.t.Year(), int(ef.t.Month()), ef.t.Day()), true
 			}
-			return "", false, false
 		}
 		if rTime, lTime, rFmt, lFmt, parsed := parseCrossZoneFullDateTimePair(rNorm, lNorm); parsed {
 			explicit := hasExplicitDateTimeZone(rFmt) && hasExplicitDateTimeZone(lFmt)
