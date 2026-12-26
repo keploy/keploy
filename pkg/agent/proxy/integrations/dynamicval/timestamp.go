@@ -2827,6 +2827,126 @@ func calendarEpochDay(t time.Time) int {
 	return int(time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).Unix() / 86400)
 }
 
+// clockRelativeDaysSign classifies a field name as a calendar-day count
+// computed relative to today:
+//   - +1 (grows as live clock advances): contains "days"/"day" + "overdue"/"since"
+//   - -1 (shrinks as live clock advances): contains "days"/"day" + "left"/"until"/"remaining"
+//   - 0: not a clock-relative day counter (or carries a config/limit disqualifier)
+func clockRelativeDaysSign(fieldName string) int {
+	if fieldName == "" {
+		return 0
+	}
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return 0
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) < 2 {
+		return 0
+	}
+	hasDayWord := false
+	dir := 0
+	for _, w := range words {
+		switch w {
+		case "max", "min", "limit", "threshold", "budget", "quota", "window", "retention", "default", "timeout", "ttl", "interval", "period", "step", "cap", "policy":
+			return 0
+		case "day", "days":
+			hasDayWord = true
+		case "overdue", "since":
+			if dir < 0 {
+				return 0
+			}
+			dir = 1
+		case "left", "until", "remaining":
+			if dir > 0 {
+				return 0
+			}
+			dir = -1
+		}
+	}
+	if !hasDayWord {
+		return 0
+	}
+	return dir
+}
+
+// isExactClockRelativeDaysPair reports whether fieldName names a day count
+// relative to today (days_overdue, days_left, days_until, days_since,
+// days_remaining) whose numeric difference between recVal and liveVal matches
+// the exact calendar-day delta between RecordedAt and Now in a shared zone.
+// Any other delta (including same-day changes or wrong-sign shifts) returns
+// false so plain-number refusal keeps it VerdictDifferent.
+func isExactClockRelativeDaysPair(recVal, liveVal string, opts Options) bool {
+	if opts.RecordedAt.IsZero() || opts.FieldName == "" {
+		return false
+	}
+	sign := clockRelativeDaysSign(opts.FieldName)
+	if sign == 0 {
+		return false
+	}
+	parsePlainInt := func(s string) (int64, bool) {
+		if len(s) == 0 || len(s) > 7 {
+			return 0, false
+		}
+		start := 0
+		if s[0] == '-' {
+			if len(s) == 1 {
+				return 0, false
+			}
+			start = 1
+		}
+		if !isAllDigits(s[start:]) {
+			return 0, false
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || v < -100000 || v > 100000 {
+			return 0, false
+		}
+		return v, true
+	}
+	recN, okR := parsePlainInt(recVal)
+	liveN, okL := parsePlainInt(liveVal)
+	if !okR || !okL || recN == liveN {
+		return false
+	}
+	origNowLoc := time.Local
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		origNowLoc = now.Location()
+	}
+	valDiff := liveN - recN
+	locs := []*time.Location{time.UTC}
+	addLoc := func(loc *time.Location) {
+		if loc == nil {
+			return
+		}
+		for _, existing := range locs {
+			if existing == loc {
+				return
+			}
+		}
+		locs = append(locs, loc)
+	}
+	addLoc(origNowLoc)
+	addLoc(opts.RecordedAt.Location())
+	for _, loc := range locs {
+		recT := opts.RecordedAt.In(loc)
+		liveT := now.In(loc)
+		recDay := time.Date(recT.Year(), recT.Month(), recT.Day(), 0, 0, 0, 0, time.UTC)
+		liveDay := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), 0, 0, 0, 0, time.UTC)
+		dayDelta := int64(liveDay.Sub(recDay) / (24 * time.Hour))
+		if dayDelta != 0 && valDiff == int64(sign)*dayDelta {
+			return true
+		}
+	}
+	return false
+}
+
 // isExactClockShortTimePair matches HHmmss (6 digits), day_of_year (1..3
 // digits, 1..366), epoch day (5 digits, days since 1970-01-01), epoch hour
 // (6 digits under an "hour"/"hours" field name), and epoch minute (8 digits

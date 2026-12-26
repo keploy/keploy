@@ -6246,11 +6246,20 @@ func evalCandidateDynamicDiffsWithMarksResult(
 			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, isWrite: st.isWrite, marks: st.marks, colMatch: st.colMatch}
 			target = &scratch
 		}
+		var jsonRPCChecked, jsonRPCBoth bool
 		for _, f := range bodyDiffs {
 			if f.arrayCount {
 				return dynamicMatchCandidate{}, judgeDifferent(refuseItemCount, f.diff.Path)
 			}
-			if !target.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
+			fieldOpts := opts
+			if f.diff.Path == "body.id" {
+				if !jsonRPCChecked {
+					jsonRPCChecked = true
+					jsonRPCBoth = bodiesAreJSONRPCObjects(m.Spec.HTTPReq, input)
+				}
+				fieldOpts.JSONRPCRootID = jsonRPCBoth
+			}
+			if !target.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, fieldOpts, bindings) {
 				if target.refusalReason != refuseNone {
 					return dynamicMatchCandidate{}, judgeDifferent(target.refusalReason, target.refusalPlace)
 				}
@@ -8397,6 +8406,9 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		if !ok {
 			return s.refuse(refusePathShape, exact)
 		}
+		_, recRPC := rv["jsonrpc"]
+		_, liveRPC := lv["jsonrpc"]
+		isJSONRPC := recRPC && liveRPC
 		keys := make(map[string]bool, len(rv)+len(lv))
 		for key := range rv {
 			keys[key] = true
@@ -8414,7 +8426,9 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 			lc, inLive := lv[key]
 			switch {
 			case inRec && inLive:
-				if !s.evalJSONValues(exact+"."+key, childRisk, learned, rc, lc, k, opts, bindings, matchedAny) {
+				childOpts := opts
+				childOpts.JSONRPCRootID = exact == "body" && isJSONRPC && key == "id"
+				if !s.evalJSONValues(exact+"."+key, childRisk, learned, rc, lc, k, childOpts, bindings, matchedAny) {
 					return false
 				}
 			case k != nil && inRec && (k.n.body.Covers(childRisk, scalarText(rc), false) || (isScalar(rc) && k.redacted(scalarText(rc)) && !k.guards(childRisk))),
@@ -8832,6 +8846,39 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		*matchedAny = true
 		return true
 	}
+}
+
+// bodiesAreJSONRPCObjects reports whether both recorded and live request
+// bodies decode as top-level JSON objects containing a "jsonrpc" key, reusing
+// cached decoded JSON documents so repeated candidates avoid re-decoding.
+func bodiesAreJSONRPCObjects(rec *models.HTTPReq, input *req) bool {
+	if rec == nil || input == nil {
+		return false
+	}
+	if !strings.Contains(rec.Body, "\"jsonrpc\"") || !bytes.Contains(input.body, []byte("\"jsonrpc\"")) {
+		return false
+	}
+	rv, rok := recordedJSONDoc(rec)
+	if !rok {
+		return false
+	}
+	rm, ok := rv.(map[string]interface{})
+	if !ok {
+		return false
+	}
+	if _, has := rm["jsonrpc"]; !has {
+		return false
+	}
+	lv, lok := input.decodedJSON()
+	if !lok {
+		return false
+	}
+	lm, ok := lv.(map[string]interface{})
+	if !ok {
+		return false
+	}
+	_, has := lm["jsonrpc"]
+	return has
 }
 
 // partitionJSONObjectsByAnchorKey pairs JSON object array elements in O(n) by

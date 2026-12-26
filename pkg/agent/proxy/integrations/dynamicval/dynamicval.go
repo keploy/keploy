@@ -176,6 +176,12 @@ type Options struct {
 	// time-field epoch handling, and user-facing refusal diagnostics.
 	FieldName string
 
+	// JSONRPCRootID, when true, marks the top-level "id" field of a JSON-RPC
+	// request object whose recorded and live envelopes both carry a top-level
+	// "jsonrpc" key so differing numeric request IDs return VerdictUnclear
+	// after known-value and mock-replay checks.
+	JSONRPCRootID bool
+
 	// SQLName, when true, tells MatchTableNameVerdict that the two values are
 	// SQL table or schema identifiers rather than Redis/cache keys: equal
 	// leading SQL schema qualifiers ("s.A" vs "s.B") are stripped first and
@@ -6186,11 +6192,13 @@ afterCompactDateCheck:
 	// (after checking Step 2 known status on the original signed values). Clear
 	// IsInboundPair on the unsigned delegation so an unsigned pair ("1","2")
 	// cannot bypass plain-number refusal for signed ("-1","-2"). Skip for
-	// timezone offset fields so signed offsets ("-330", "-0500") keep their sign.
+	// timezone offset fields and clock-relative day counters so signed values
+	// ("-330", "-0500", "-3" -> "-4") keep their sign.
 	if len(recVal) >= 2 && len(liveVal) >= 2 &&
 		(recVal[0] == '-' || recVal[0] == '+') && recVal[0] == liveVal[0] &&
 		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) &&
-		!isTimezoneFieldName(opts.FieldName) {
+		!isTimezoneFieldName(opts.FieldName) &&
+		clockRelativeDaysSign(opts.FieldName) == 0 {
 		subOpts := opts
 		subOpts.IsInboundFieldValue = nil
 		recentEpoch := isRecentEpoch10Or13Pair(recVal[1:], liveVal[1:], opts)
@@ -6437,9 +6445,25 @@ afterCompactDateCheck:
 		}
 		return VerdictUnclear, KindNone, "numeric code value"
 	}
+	if opts.JSONRPCRootID &&
+		len(recVal) >= 1 && len(recVal) <= 19 &&
+		len(liveVal) >= 1 && len(liveVal) <= 19 &&
+		isAllDigits(recVal) && isAllDigits(liveVal) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "json-rpc request id"
+	}
+	if isRemainingLifetimeSecondsPair(opts.FieldName, recVal, liveVal) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindMeasured, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindMeasured, "remaining lifetime in seconds"
+	}
 	if isCompactDateHourMinutePair(recVal, liveVal, opts) ||
 		isDatePrefixedCounterPair(recVal, liveVal, opts) ||
-		isExactClockShortTimePair(recVal, liveVal, opts) {
+		isExactClockShortTimePair(recVal, liveVal, opts) ||
+		isExactClockRelativeDaysPair(recVal, liveVal, opts) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
@@ -6878,6 +6902,61 @@ func isNumericNonceFieldName(fieldName string) bool {
 		}
 	}
 	return true
+}
+
+// isRemainingLifetimeSecondsPair reports whether fieldName names a remaining
+// lifetime in seconds (expires_in, ttl, *_ttl_seconds) whose recorded and live
+// numeric values are both >= 60 and differ by at most 10 seconds (e.g.
+// exp - now falling across a second boundary: 3599 -> 3598), while keeping
+// config/setting jumps (3600 -> 7200) and small counts (< 60) refused.
+func isRemainingLifetimeSecondsPair(fieldName, recVal, liveVal string) bool {
+	if fieldName == "" || !isAllDigits(recVal) || !isAllDigits(liveVal) {
+		return false
+	}
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	words := splitIdentifierWords(leaf)
+	n := len(words)
+	if n == 0 {
+		return false
+	}
+	for _, w := range words {
+		switch w {
+		case "max", "min", "limit", "default", "configured", "config", "policy", "target", "threshold", "budget", "quota", "cap":
+			return false
+		}
+	}
+	matchedName := false
+	switch {
+	case n == 1 && words[0] == "ttl":
+		matchedName = true
+	case n >= 2 && words[n-2] == "expires" && words[n-1] == "in":
+		matchedName = true
+	case n >= 3 && words[n-3] == "expires" && words[n-2] == "in" &&
+		(words[n-1] == "sec" || words[n-1] == "secs" || words[n-1] == "second" || words[n-1] == "seconds"):
+		matchedName = true
+	case n >= 2 && words[n-2] == "ttl" &&
+		(words[n-1] == "sec" || words[n-1] == "secs" || words[n-1] == "second" || words[n-1] == "seconds"):
+		matchedName = true
+	}
+	if !matchedName {
+		return false
+	}
+	recN, errR := strconv.ParseInt(recVal, 10, 64)
+	liveN, errL := strconv.ParseInt(liveVal, 10, 64)
+	if errR != nil || errL != nil || recN < 60 || liveN < 60 {
+		return false
+	}
+	diff := liveN - recN
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff >= 1 && diff <= 10
 }
 
 func isMeasuredDisqualifierWord(w string) bool {
