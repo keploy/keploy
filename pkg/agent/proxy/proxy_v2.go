@@ -81,12 +81,21 @@ func (p *Proxy) recordViaSupervisor(
 	clientConnID, destConnID int64,
 	opts models.OutgoingOptions,
 ) error {
+	var activeRelay atomic.Pointer[relay.Relay]
 	sv := supervisor.New(supervisor.Config{
 		Logger: logger,
 		// Leave HangBudget / MemCap / PanicReporter, and the clock (unless
 		// a test sets one), defaulted by the supervisor package. Tune via
 		// config once we have production telemetry on the fallback rate.
 		Clock: p.supervisorClock,
+		// The relay is constructed below, before r.Run starts forwarding and
+		// firing MarkPendingWork; activeRelay is read only after pending is
+		// set (supervisor.hangExceeded / armed), and atomic.Pointer keeps the
+		// handoff race-free.
+		CaughtUp: func() bool {
+			r := activeRelay.Load()
+			return r != nil && r.CaughtUp()
+		},
 	})
 	defer sv.Close()
 	// No StopDeadline: at the recording's stop the supervisor waits on the
@@ -234,11 +243,43 @@ func (p *Proxy) recordViaSupervisor(
 	// returns, before the stop, and is seen retired once the recording has
 	// stopped. Its span is a loss before the stop, and the session's summary
 	// counts the test cases it leaves out.
+	dstAddr := ""
+	if opts.DstCfg != nil {
+		dstAddr = opts.DstCfg.Addr
+	}
+	if dstAddr == "" && dstConn != nil && dstConn.RemoteAddr() != nil {
+		dstAddr = dstConn.RemoteAddr().String()
+	}
+	var captureDesynced atomic.Bool
+	orphanSource := func() (syncMock.OrphanSource, bool) {
+		if captureDesynced.Load() {
+			return syncMock.OrphanSource{}, false
+		}
+		reason := sv.AbortReason()
+		if reason == "" {
+			return syncMock.OrphanSource{}, false
+		}
+		return syncMock.OrphanSource{
+			Protocol: string(parserType),
+			Dest:     dstAddr,
+			Reason:   reason,
+		}, true
+	}
 	openSpan := func(start time.Time) func() {
 		if svSess.RecordingStopping() {
 			return func() {}
 		}
+		if src, ok := orphanSource(); ok {
+			return svSess.OpenLabeledOrphanWindow(start, src)
+		}
 		return svSess.OpenOrphanWindow(start)
+	}
+	recordLeftOut := func(start, end time.Time) {
+		if src, ok := orphanSource(); ok {
+			svSess.RecordLabeledOrphanWindow(start, end, src)
+			return
+		}
+		svSess.RecordOrphanWindow(start, end)
 	}
 	unrecorded := syncMock.NewUnrecordedConn(openSpan, syncMock.UnrecordedIdleGrace, syncMock.UnrecordedIdleCheck)
 	defer unrecorded.End()
@@ -247,7 +288,7 @@ func (p *Proxy) recordViaSupervisor(
 	// recorded, whenever the relay gets to tell of it, and one it never read
 	// is not, whenever it was told of. Every stop goes through it,
 	// so the return knows whether one came first, and when.
-	reads := newParserReads(unrecorded, svSess.RecordOrphanWindow, svSess.RecordingStopping, syncMock.UnrecordedIdleGrace, logger)
+	reads := newParserReads(unrecorded, recordLeftOut, svSess.RecordingStopping, syncMock.UnrecordedIdleGrace, logger)
 	svSess.OnStop = reads.stop
 	stopRecordingStamp := context.AfterFunc(ctx, func() { reads.recordingStopped(time.Now()) })
 	defer stopRecordingStamp()
@@ -298,6 +339,7 @@ func (p *Proxy) recordViaSupervisor(
 		// then logs no WARN for it.
 		OnCaptureDesync: func(reason string) bool {
 			svSess.MarkCaptureLoss()
+			captureDesynced.Store(true)
 			svSess.StoppedAt()
 			if svSess.RecordingStopping() {
 				return false
@@ -359,13 +401,6 @@ func (p *Proxy) recordViaSupervisor(
 		ReaderLag: p.parserLag,
 	}
 
-	dstAddr := ""
-	if opts.DstCfg != nil {
-		dstAddr = opts.DstCfg.Addr
-	}
-	if dstAddr == "" && dstConn != nil && dstConn.RemoteAddr() != nil {
-		dstAddr = dstConn.RemoteAddr().String()
-	}
 	srcPort := 0
 	if srcConn != nil {
 		if tcpAddr, ok := srcConn.RemoteAddr().(*net.TCPAddr); ok {
@@ -410,6 +445,7 @@ func (p *Proxy) recordViaSupervisor(
 	applyEndAtHole(&relayCfg, svSess, parser)
 
 	r := relay.New(relayCfg, srcConn, dstConn)
+	activeRelay.Store(r)
 
 	svSess.ClientStream = r.ClientStream()
 	svSess.DestStream = r.DestStream()

@@ -72,6 +72,16 @@ type Config struct {
 	// synchronously on the recovery path; reporters that may block
 	// (sentry HTTP, etc.) should forward to a background worker.
 	PanicReporter func(r any, stack []byte)
+
+	// CaughtUp, if non-nil, reports whether the parser has consumed every
+	// byte its connection carried on both directions and is blocked waiting
+	// for more. Before the stop, while CaughtUp returns true, the parser is
+	// waiting on the network (idle between calls or awaiting a slow upstream
+	// answer) rather than hung: the watchdog refreshes lastProgress instead
+	// of retiring it and releases the process clock sampler. Invoked only
+	// after pending.Load() is true in both hangExceeded and armed. nil
+	// preserves the pending-only rule.
+	CaughtUp func() bool
 }
 
 // ParserFunc is the signature of a migrated parser's record entry
@@ -161,6 +171,11 @@ type Supervisor struct {
 
 	// abortOnce guards SessionOnAbort invocation.
 	abortOnce sync.Once
+
+	// abortReason records the first retirement reason (e.g. "parser hung",
+	// "parser panicked", "memory cap exceeded", "parser error") before
+	// SessionOnAbort or Session.StoppedAt opens an orphan span.
+	abortReason atomic.Pointer[string]
 
 	// retired is closed, once (retireOnce), as the run is aborted
 	// (fireOnAbort): the parser is retired from then on. Its session reads it
@@ -258,10 +273,31 @@ func (s *Supervisor) SuspendWatchdog() {
 	s.suspended.Store(true)
 }
 
+// setAbortReason latches the first retirement reason for this supervisor.
+func (s *Supervisor) setAbortReason(reason string) {
+	if s == nil || reason == "" {
+		return
+	}
+	s.abortReason.CompareAndSwap(nil, &reason)
+}
+
+// AbortReason returns the reason the supervisor retired the parser, or "" if
+// the parser has not been retired.
+func (s *Supervisor) AbortReason() string {
+	if s == nil {
+		return ""
+	}
+	if p := s.abortReason.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
 // MarkMemCapExceeded is called by the relay when the per-connection
 // parser-owned byte cap is breached. Run treats it like a hang: the
 // parser is aborted and the caller falls through to passthrough.
 func (s *Supervisor) MarkMemCapExceeded() {
+	s.setAbortReason("memory cap exceeded")
 	s.memCapExceeded.Store(true)
 	// Waking the parser and propagating the abort is enough; we do
 	// not close hungCh here so Run can discriminate mem-cap from
@@ -324,6 +360,11 @@ func (s *Supervisor) Run(ctx context.Context, fn ParserFunc, sess *Session) Resu
 		defer func() {
 			r := recover()
 			if r != nil || ret.err != nil {
+				if r != nil {
+					s.setAbortReason("parser panicked")
+				} else if !errors.Is(ret.err, ErrReported) && !(errors.Is(ret.err, context.Canceled) && ctx.Err() != nil) {
+					s.setAbortReason("parser error")
+				}
 				// The parser is gone, and nothing records what its
 				// connection carries from here on: stamp the session's
 				// stop (Session.StoppedAt) here, where the supervisor
@@ -470,6 +511,7 @@ func (s *Supervisor) hung(sess *Session, runCancel context.CancelFunc) Result {
 	// cancelled below: retire its session first, so that nothing it
 	// hands over from here, cut where its streams were closed, is
 	// recorded (Session.retire).
+	s.setAbortReason("parser hung")
 	sess.retire(leftOutParserHung)
 	s.fireOnAbort()
 	// Debug-level: hang abort is a designed control-flow path —
@@ -478,7 +520,7 @@ func (s *Supervisor) hung(sess *Session, runCancel context.CancelFunc) Result {
 	// to tune behaviour have explicit knobs (see next_step).
 	s.cfg.Logger.Debug("parser hang detected; aborting",
 		zap.Duration("hang_budget", s.cfg.HangBudget),
-		zap.String("next_step", "raise supervisor.Config.HangBudget for slow-but-legitimate workloads (long LLM replies, pg_sleep), or set KEPLOY_DISABLE_PARSING=1 / SIGUSR1 to disable parser dispatch entirely (raw passthrough)"),
+		zap.String("next_step", "the parser stopped consuming captured bytes for HangBudget; inspect parser logs for a stalled decode, raise supervisor.Config.HangBudget for slow-but-legitimate pipelined stalls, or set KEPLOY_DISABLE_PARSING=1 / SIGUSR1 to disable parser dispatch entirely (raw passthrough)"),
 	)
 	runCancel()
 	return Result{
@@ -710,6 +752,15 @@ func (s *Supervisor) hangExceeded() bool {
 	if s.suspended.Load() {
 		return false
 	}
+	// A parser that has consumed every byte carried on both directions and is
+	// blocked waiting for more is waiting on the network (at rest between
+	// calls or awaiting a slow upstream reply), not hung. Refresh
+	// lastProgress so the next chunk starts with a full budget even before
+	// MarkPendingWork runs.
+	if s.cfg.CaughtUp != nil && s.cfg.CaughtUp() {
+		s.BumpActivity()
+		return false
+	}
 	return s.clk.Runnable()-time.Duration(s.lastProgress.Load()) > s.cfg.HangBudget
 }
 
@@ -769,7 +820,14 @@ func (s *Supervisor) armed() bool {
 	if w := s.stop.Load(); w != nil {
 		return w.unread()
 	}
-	return s.pending.Load() && !s.suspended.Load()
+	if !s.pending.Load() || s.suspended.Load() {
+		return false
+	}
+	if s.cfg.CaughtUp != nil && s.cfg.CaughtUp() {
+		s.BumpActivity()
+		return false
+	}
+	return true
 }
 
 // watchTheStop turns the watchdog, as Run's stop wait begins, from the pending

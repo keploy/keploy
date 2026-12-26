@@ -42,3 +42,22 @@ func CutAParserStuckAtTheStop(t *testing.T, logger *zap.Logger) (sent, arrived t
 	}
 	return r.sent, r.arrived
 }
+
+// RetireAParserHungBeforeStop runs, for a row of package proxy_test, a
+// connection whose parser never reads its request while the recording runs (not
+// at the stop). The hang watchdog retires the parser on the process-global
+// syncMock manager and returns the window of the unread request plus the
+// destination address that the retired-recorder summary should report.
+func RetireAParserHungBeforeStop(t *testing.T, logger *zap.Logger) (sent, arrived time.Time, dstAddr string) {
+	t.Helper()
+	parser := behindAtTheStopParser{stuck: stuckUntilTheEnd(t), lost: &atomic.Int64{}, out: make(chan int, 1)}
+	h := newStopHarnessOn(t, parser, logger, newScaledClock(200), nil)
+	r := h.send(t, "GET /hung-before-stop HTTP/1.1\r\n\r\n")
+	waitUntilT(t, 10*time.Second, "hang watchdog retires stuck parser before stop", func() bool {
+		over, _ := h.mgr.WasMockOrphanedInWindow(r.sent, time.Now())
+		return over
+	})
+	dst := h.destSvc.LocalAddr().String()
+	h.end(t)
+	return r.sent, r.arrived, dst
+}

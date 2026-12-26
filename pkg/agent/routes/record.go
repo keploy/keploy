@@ -990,6 +990,10 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	// recording's stop cut it short: named at WARN once, as the session
 	// ends (summarize).
 	var stopCut stopCutLeftOut
+	// The TCs left out because a connection's recorder retired while the
+	// recording ran (excluding those already named as stop cuts): named in
+	// one plain-English WARN at recording end (summarize).
+	var retired retiredLeftOut
 	// A body that is not UTF-8 goes as a body object only to a client that
 	// says it reads one (models.BodyEncodingHeader); to any other client, one
 	// built before it among them, each test case goes as encoding/json writes it.
@@ -1060,9 +1064,14 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			tcsSuppressedSoFar++
 			// A stop cut's span is recorded before its orphan span
 			// (SyncMockManager.RecordStopCutWindow): one this orphan check
-			// saw is read here.
+			// saw is read here. Test cases already named as stop cuts are
+			// excluded from retired-recorder attribution.
 			if hasOrphan && syncmgr.Get().WasStopCutInWindow(spanFrom, spanTo) {
 				stopCut.add(t.Name)
+			} else if hasOrphan {
+				if sources := syncmgr.Get().OrphanSourcesInWindow(spanFrom, spanTo); len(sources) > 0 {
+					retired.add(t.Name, sources)
+				}
 			}
 			a.logger.Debug("agent: TC suppressed — memory pressure or an exchange a connection did not record overlapped TC window, or a mock was capacity-dropped; not sent to CLI",
 				zap.String("tc_name", t.Name),
@@ -1385,6 +1394,9 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		// One line per stop, naming the test cases its cut of a parser
 		// left out; every other suppression stays at Debug, per test case.
 		stopCut.say(a.logger)
+		// One plain-English line when any test case was left out because a
+		// connection's recorder retired (excluding stop cuts).
+		retired.say(a.logger)
 		logRecordingComplete("agent: recording complete",
 			// How the stream ended: "capture" (it closed its channel),
 			// "end" (its client asked the agent to end it, after it was

@@ -823,3 +823,103 @@ func (l *pendingPruneLedger) reset() {
 	l.entries = nil
 	l.total = 0
 }
+
+// OrphanSource labels an orphan span opened or recorded because a connection's
+// recorder retired, so the end-of-recording summary can report protocol,
+// destination, and retirement reason without mislabeling capture holes or
+// left-out exchanges.
+type OrphanSource struct {
+	Protocol string
+	Dest     string
+	Reason   string
+}
+
+const maxLabeledOrphanSources = 64
+
+// labeledSpans tracks orphan spans grouped by OrphanSource, bounded to
+// maxLabeledOrphanSources distinct labels. The zero value is ready to use and
+// allocates nothing until the first labeled span is added.
+type labeledSpans struct {
+	mu      sync.Mutex
+	order   []OrphanSource
+	byLabel map[OrphanSource]*Spans
+}
+
+func (l *labeledSpans) spansFor(src OrphanSource) *Spans {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.byLabel == nil {
+		l.byLabel = make(map[OrphanSource]*Spans)
+	}
+	if sp, ok := l.byLabel[src]; ok {
+		return sp
+	}
+	if len(l.order) >= maxLabeledOrphanSources {
+		return l.byLabel[l.order[len(l.order)-1]]
+	}
+	sp := &Spans{}
+	l.order = append(l.order, src)
+	l.byLabel[src] = sp
+	return sp
+}
+
+func (l *labeledSpans) Open(start time.Time, src OrphanSource) func() {
+	if l == nil || start.IsZero() || src == (OrphanSource{}) {
+		return func() {}
+	}
+	return l.spansFor(src).Open(start)
+}
+
+func (l *labeledSpans) Record(start, end time.Time, src OrphanSource) {
+	if l == nil || start.IsZero() || src == (OrphanSource{}) {
+		return
+	}
+	l.spansFor(src).Record(start, end)
+}
+
+func (l *labeledSpans) Overlapping(start, end time.Time) []OrphanSource {
+	if l == nil || start.IsZero() || end.IsZero() {
+		return nil
+	}
+	l.mu.Lock()
+	if len(l.order) == 0 {
+		l.mu.Unlock()
+		return nil
+	}
+	type entry struct {
+		src OrphanSource
+		sp  *Spans
+	}
+	entries := make([]entry, len(l.order))
+	for i, src := range l.order {
+		entries[i] = entry{src: src, sp: l.byLabel[src]}
+	}
+	l.mu.Unlock()
+
+	var matched []OrphanSource
+	for _, e := range entries {
+		if over, _ := e.sp.Overlaps(start, end); over {
+			matched = append(matched, e.src)
+		}
+	}
+	return matched
+}
+
+func (l *labeledSpans) CheckedBefore(t time.Time) {
+	if l == nil || t.IsZero() {
+		return
+	}
+	l.mu.Lock()
+	if len(l.order) == 0 {
+		l.mu.Unlock()
+		return
+	}
+	spans := make([]*Spans, 0, len(l.order))
+	for _, src := range l.order {
+		spans = append(spans, l.byLabel[src])
+	}
+	l.mu.Unlock()
+	for _, sp := range spans {
+		sp.CheckedBefore(t)
+	}
+}

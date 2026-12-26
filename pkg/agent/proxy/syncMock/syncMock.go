@@ -808,6 +808,14 @@ type SyncMockManager struct {
 	// (WasStopCutInWindow). Spans has its own lock.
 	stopCuts Spans
 
+	// orphanLabels tracks labeled orphan spans opened or recorded because a
+	// connection's recorder retired (OpenLabeledOrphanWindow,
+	// RecordLabeledOrphanWindow). Each labeled span is recorded here before
+	// orphans so a test case suppressed by orphans can be attributed accurately
+	// by OrphanSourcesInWindow without mislabeling capture holes or left-out
+	// exchanges.
+	orphanLabels labeledSpans
+
 	// lostOver is the requests, each an instant, of the calls whose mock, no
 	// test's own and not one any test may need, was dropped on its way out
 	// (leaveOutOver): recorded under sharedLossMu, and checked under it by
@@ -7526,6 +7534,51 @@ func (m *SyncMockManager) OpenOrphanWindow(start time.Time) func() {
 	return m.orphans.Open(start)
 }
 
+// OpenLabeledOrphanWindow opens an orphan span from start and attaches src so
+// the end-of-recording summary can attribute suppressed test cases to the
+// retired recorder (protocol, destination, reason). The labeled span is opened
+// before orphans and closed after orphans so any test case seeing an orphan
+// overlap from this span also sees src via OrphanSourcesInWindow.
+func (m *SyncMockManager) OpenLabeledOrphanWindow(start time.Time, src OrphanSource) func() {
+	if m == nil || start.IsZero() {
+		return func() {}
+	}
+	if src == (OrphanSource{}) {
+		return m.orphans.Open(start)
+	}
+	closeLabel := m.orphanLabels.Open(start, src)
+	closeOrphan := m.orphans.Open(start)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			closeOrphan()
+			closeLabel()
+		})
+	}
+}
+
+// RecordLabeledOrphanWindow records a closed orphan span [start, end] labeled
+// with src (recorded in orphanLabels before orphans).
+func (m *SyncMockManager) RecordLabeledOrphanWindow(start, end time.Time, src OrphanSource) {
+	if m == nil || start.IsZero() {
+		return
+	}
+	if src != (OrphanSource{}) {
+		m.orphanLabels.Record(start, end, src)
+	}
+	m.orphans.Record(start, end)
+}
+
+// OrphanSourcesInWindow returns the distinct OrphanSource labels whose spans
+// overlap [start, end], in deterministic order. Unlabeled orphan spans (capture
+// holes, left-out exchanges, stop cuts) return no labels.
+func (m *SyncMockManager) OrphanSourcesInWindow(start, end time.Time) []OrphanSource {
+	if m == nil {
+		return nil
+	}
+	return m.orphanLabels.Overlapping(start, end)
+}
+
 // RecordOrphanWindow records a [start,end] interval over which a connection
 // carried an exchange that was not recorded as a mock: a hole a parser reports
 // once it knows its width (a mongo/v2 reassembly resync hole), or a mock the
@@ -7591,6 +7644,7 @@ func (m *SyncMockManager) CheckedBefore(t time.Time) {
 	m.pressure.CheckedBefore(t)
 	m.orphans.CheckedBefore(t)
 	m.stopCuts.CheckedBefore(t)
+	m.orphanLabels.CheckedBefore(t)
 	m.lostOver.CheckedBefore(t)
 	m.cutLost.CheckedBefore(t)
 	if !t.IsZero() {

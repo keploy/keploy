@@ -1191,6 +1191,34 @@ func (s *Session) OpenOrphanWindow(start time.Time) func() {
 	return s.manager().OpenOrphanWindow(start)
 }
 
+// OpenLabeledOrphanWindow opens an orphan span from start and attaches src so
+// the end-of-recording summary can report protocol, destination, and
+// retirement reason. When s.Orphans is set (custom per-pod OrphanSpans), it
+// falls back to s.Orphans.Open(start) without altering the OrphanSpans
+// interface.
+func (s *Session) OpenLabeledOrphanWindow(start time.Time, src syncMock.OrphanSource) func() {
+	if s == nil {
+		return func() {}
+	}
+	if s.Orphans != nil {
+		return s.Orphans.Open(start)
+	}
+	return s.manager().OpenLabeledOrphanWindow(start, src)
+}
+
+// RecordLabeledOrphanWindow records a closed orphan span [start, end] labeled
+// with src. Falls back to s.Orphans.Record when s.Orphans is set.
+func (s *Session) RecordLabeledOrphanWindow(start, end time.Time, src syncMock.OrphanSource) {
+	if s == nil {
+		return
+	}
+	if s.Orphans != nil {
+		s.Orphans.Record(start, end)
+		return
+	}
+	s.manager().RecordLabeledOrphanWindow(start, end, src)
+}
+
 // EmitMock sends m to the mocks channel. If the session's active mock
 // is marked incomplete, EmitMock returns nil without sending (the mock
 // is left out and the incomplete flag is cleared, matching the "partial

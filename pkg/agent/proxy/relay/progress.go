@@ -552,6 +552,16 @@ func (r *Relay) heldFrom() int64 {
 // them.
 var afterHoldLook atomic.Pointer[func()]
 
+// CaughtUp reports whether the parser has consumed every byte the connection
+// carried on both directions (with no chunk held in a forwarder's hand) and
+// stayed blocked waiting for more on at least one direction across the look.
+func (r *Relay) CaughtUp() bool {
+	if r == nil {
+		return false
+	}
+	return r.caughtUp(unstampedInAnyWindow)
+}
+
 // caughtUp reports whether the parser has consumed every byte the connection
 // carried and is blocked waiting for more on at least one direction, and
 // stayed so across the look. A chunk in a forwarder's hand not stamped yet is
