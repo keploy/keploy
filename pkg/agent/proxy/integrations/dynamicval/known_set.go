@@ -706,6 +706,9 @@ func (s *KnownSet) addBit(v string, bit uint8) {
 		}
 	}
 	s.mu.Unlock()
+	if bit&originBitInbound != 0 {
+		s.addInboundDaysFromValue(v)
+	}
 }
 
 // Add marks v as a known outside/inbound value (always refused as dynamic).
@@ -720,7 +723,6 @@ func (s *KnownSet) Add(v string) {
 // phrase index cut immediately so direct oversized calls still fail closed).
 func (s *KnownSet) AddInbound(v string) {
 	s.addBit(v, originBitOutside|originBitInbound)
-	s.addInboundDaysFromValue(v)
 	if len(v) <= MaxJWTLen {
 		s.addPhraseTextOrScalar(v, true, false, false)
 	} else if len(v) > maxPhraseTextScanBytes {
