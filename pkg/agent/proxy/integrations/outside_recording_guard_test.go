@@ -38,69 +38,6 @@ func (s stubOutsideGuardDB) IsOutsideEveryTestRecording(m *models.Mock) bool {
 	return m != nil && s.outsideMock[m.Name]
 }
 
-func TestAllowOutsideRecordingChangedValue_Contract(t *testing.T) {
-	outsideHTTP := &models.Mock{Name: "mock-outside-http", Kind: models.HTTP, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
-	outsidePG := &models.Mock{Name: "mock-outside-pg", Kind: models.PostgresV3, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
-	outsideMySQL := &models.Mock{Name: "mock-outside-mysql", Kind: models.MySQL, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
-	outsideRedis := &models.Mock{Name: "mock-outside-redis", Kind: models.REDIS, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
-	ownMk := &models.Mock{Name: "mock-own", Kind: models.PostgresV3, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
-
-	inTestDB := stubOutsideGuardDB{
-		outsideView: false,
-		inTest:      true,
-		outsideMock: map[string]bool{
-			outsideHTTP.Name:  true,
-			outsidePG.Name:    true,
-			outsideMySQL.Name: true,
-			outsideRedis.Name: true,
-		},
-	}
-	outsideDB := stubOutsideGuardDB{
-		outsideView: true,
-		inTest:      false,
-		outsideMock: map[string]bool{outsideHTTP.Name: true, outsidePG.Name: true},
-	}
-
-	cases := []struct {
-		name        string
-		db          MockMemDb
-		mk          *models.Mock
-		verdict     dynamicval.Verdict
-		markedNoise bool
-		isWrite     bool
-		policy      []OutsideRecordingWritePolicy
-		want        bool
-	}{
-		{"in_test_read_outside_unclear_refused", inTestDB, outsideHTTP, dynamicval.VerdictUnclear, false, false, nil, false},
-		{"in_test_read_outside_different_refused", inTestDB, outsideHTTP, dynamicval.VerdictDifferent, false, false, nil, false},
-		{"in_test_read_outside_app_minted_allowed", inTestDB, outsideHTTP, dynamicval.VerdictAppMinted, false, false, nil, true},
-		{"in_test_read_outside_marked_noise_unclear_allowed", inTestDB, outsideHTTP, dynamicval.VerdictUnclear, true, false, nil, true},
-		{"in_test_read_outside_marked_noise_different_allowed", inTestDB, outsideHTTP, dynamicval.VerdictDifferent, true, false, nil, true},
-		{"in_test_read_own_unclear_allowed", inTestDB, ownMk, dynamicval.VerdictUnclear, false, false, nil, true},
-		{"outside_test_read_outside_unclear_allowed", outsideDB, outsideHTTP, dynamicval.VerdictUnclear, false, false, nil, true},
-		{"in_test_write_outside_http_default_refused", inTestDB, outsideHTTP, dynamicval.VerdictUnclear, false, true, nil, false},
-		{"in_test_write_outside_pg_default_refused", inTestDB, outsidePG, dynamicval.VerdictUnclear, false, true, nil, false},
-		{"in_test_write_outside_mysql_default_refused", inTestDB, outsideMySQL, dynamicval.VerdictUnclear, false, true, nil, false},
-		{"in_test_write_outside_redis_default_refused", inTestDB, outsideRedis, dynamicval.VerdictUnclear, false, true, nil, false},
-		{"in_test_write_outside_pg_app_minted_allowed", inTestDB, outsidePG, dynamicval.VerdictAppMinted, false, true, nil, true},
-		{"in_test_write_outside_pg_marked_noise_allowed", inTestDB, outsidePG, dynamicval.VerdictUnclear, true, true, nil, true},
-		{"in_test_write_outside_http_refuse_override", inTestDB, outsideHTTP, dynamicval.VerdictUnclear, false, true, []OutsideRecordingWritePolicy{OutsideRecordingWriteRefuse}, false},
-		{"in_test_write_outside_http_allow_override", inTestDB, outsideHTTP, dynamicval.VerdictUnclear, false, true, []OutsideRecordingWritePolicy{OutsideRecordingWriteAllow}, true},
-		{"in_test_write_outside_pg_allow_override", inTestDB, outsidePG, dynamicval.VerdictUnclear, false, true, []OutsideRecordingWritePolicy{OutsideRecordingWriteAllow}, true},
-		{"in_test_write_own_pg_allowed", inTestDB, ownMk, dynamicval.VerdictUnclear, false, true, nil, true},
-		{"nil_db_allowed", nil, outsideHTTP, dynamicval.VerdictUnclear, false, false, nil, true},
-		{"nil_mock_allowed", inTestDB, nil, dynamicval.VerdictUnclear, false, false, nil, true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := AllowOutsideRecordingChangedValue(tc.db, tc.mk, tc.verdict, tc.markedNoise, tc.isWrite, tc.policy...); got != tc.want {
-				t.Fatalf("AllowOutsideRecordingChangedValue = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestAllowSingleRecordedOutsideValue_Contract(t *testing.T) {
 	mk := &models.Mock{Name: "mock-7", Kind: models.MySQL}
 	bootUnused := stubOutsideGuardDB{outsideView: true, beforeFirst: true}
@@ -233,6 +170,12 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 	}
 	if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true, OutsideRecordingWriteRefuse) {
 		t.Fatal("in-test HTTP write with explicit OutsideRecordingWriteRefuse override must be refused")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(nil, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("nil db must be allowed")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(inTestDB, nil, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("nil mock must be allowed")
 	}
 
 	// Own recording of the running test: allowed while unused; refused once
@@ -383,10 +326,66 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 			t.Fatalf("before-first-test used outside recording %s must preserve v3.13.23 behavior", mk.Kind)
 		}
 	}
+
+	// Strictly before the first test, another test's recording (!own && !outside)
+	// stays refused for changed reads and non-app-minted writes (verified live
+	// against v3.13.23 PostgreSQL 5/5 refusal), while moved KindTimestamp,
+	// markedNoise, and status-only VerdictAppMinted writes stay allowed.
+	testOwnedPG := &models.Mock{Name: "mock-t1-pg", Kind: models.PostgresV3, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
+	if AllowOutsideRecordingChangedValueWithKind(bootDB, testOwnedPG, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatal("before-first-test test-owned PG recording must refuse changed UUID read")
+	}
+	if AllowOutsideRecordingChangedValueWithKind(bootDB, testOwnedPG, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("before-first-test test-owned PG recording must refuse non-app-minted write")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(bootDB, testOwnedPG, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+		t.Fatal("before-first-test test-owned PG recording must keep KindTimestamp allowed")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(bootDB, testOwnedPG, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, true) {
+		t.Fatal("before-first-test test-owned PG recording must keep VerdictAppMinted status-only write allowed")
+	}
 }
 
 type nilEmbeddedMockMemDbStub struct {
 	MockMemDb
+}
+
+func (nilEmbeddedMockMemDbStub) WindowSnapshot() models.WindowSnapshot {
+	return models.WindowSnapshot{}
+}
+
+type windowSnapshotOnlyStubDB struct {
+	MockMemDb
+	ws      models.WindowSnapshot
+	ownMock map[string]bool
+}
+
+func (s windowSnapshotOnlyStubDB) WindowSnapshot() models.WindowSnapshot { return s.ws }
+func (s windowSnapshotOnlyStubDB) OwnedByOpenTest(m *models.Mock) bool {
+	return m != nil && s.ownMock[m.Name]
+}
+
+func TestOutsideRecordingGuard_WindowSnapshotOnlyStubOwnsInOpenTest(t *testing.T) {
+	ownMk := &models.Mock{
+		Name:         "mock-own-pg",
+		Kind:         models.PostgresV3,
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+	}
+	db := windowSnapshotOnlyStubDB{
+		ws:      models.WindowSnapshot{Active: true, FirstTestFired: true},
+		ownMock: map[string]bool{ownMk.Name: true},
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(db, ownMk, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("windowSnapshotOnlyStubDB with WindowSnapshot().Active=true must classify owned mock as own (not another test's)")
+	}
+	otherMk := &models.Mock{
+		Name:         "mock-other-pg",
+		Kind:         models.PostgresV3,
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+	}
+	if AllowOutsideRecordingChangedValueWithKind(db, otherMk, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("windowSnapshotOnlyStubDB must still refuse unowned per-test recording on VerdictUnclear")
+	}
 }
 
 func TestOutsideRecordingGuard_NilEmbeddedMockMemDbNeverPanics(t *testing.T) {
@@ -398,7 +397,6 @@ func TestOutsideRecordingGuard_NilEmbeddedMockMemDbNeverPanics(t *testing.T) {
 	}
 	_ = IsOutsideEveryTestRecording(db, mk)
 	_ = IsRecordingUsed(db, mk)
-	_ = AllowOutsideRecordingChangedValue(db, mk, dynamicval.VerdictUnclear, false, false)
 	_ = AllowOutsideRecordingChangedValueWithKind(db, mk, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false)
 	_ = AllowSingleRecordedOutsideValue(db, mk)
 }

@@ -84,8 +84,8 @@ func RangeRecordedSetByKeys(db MockMemDb, kind models.Kind, keys []string, visit
 //  4. Concurrency: stores implementing AppStartDiskClaimer (MockManager,
 //     heldScope, roundScope, scopedMockDb) claim unused recordings atomically
 //     so concurrent calls receive distinct recordings for both reads and
-//     writes. On custom stores without AppStartDiskClaimer, lookups with a
-//     non-empty RequestKey are serialized per store, kind, and request.
+//     writes. On custom stores without AppStartDiskClaimer, lookups are
+//     serialized per store.
 //  5. Shared read-only result & lazy payloads: treat the returned *models.Mock
 //     as shared and read-only. For HTTP and MongoDB recordings whose response
 //     payload may still be lazy/spilled on disk, materialize the response onto

@@ -1654,6 +1654,7 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 			if _, was := st.usedAfterStart.LoadAndDelete(n); was {
 				st.usedAfterStartN.Add(-1)
 			}
+			st.appStartClaimed.Delete(n)
 		}
 		st.spendMu.Unlock()
 	}
@@ -3393,17 +3394,29 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 // (FindStagedNotOwnedByKeys): what it reads is never served.
 type RecordingSource func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error
 
+// AppStartDiskSource is a residency-aware keyed disk source for exact
+// app-start lookup: isResident reports whether a mock name is already staged
+// in RAM, allowing per-test stores to resolve resident entries by key without
+// decoding non-resident per-test entries or scanning large resident trees.
+type AppStartDiskSource func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error
+
 // recordingSource is the manager's RecordingSource for the current staging:
 // src as handed by SetRecordingSource (for miss diagnosis), appStartSrc as
 // handed by SetAppStartRecordingSource (for app-start keyed disk lookup on
-// every disk staging path), and staged as installed atomically under swapMu
-// by installRecordedOfKindLocked / syncRecordedSources.
+// every disk staging path), appStartDiskSrc / appStartAllOnDisk as handed by
+// SetAppStartDiskSource (for O(1) key-indexed resolution across resident and
+// on-disk stores), and staged / stagedDisk / stagedAllOnDisk as installed
+// atomically under swapMu by installRecordedOfKindLocked / syncRecordedSources.
 type recordingSource struct {
-	mu          sync.Mutex
-	src         RecordingSource
-	appStartSrc RecordingSource
-	staged      RecordingSource
-	resIdx      *appStartResidentCache
+	mu                sync.Mutex
+	src               RecordingSource
+	appStartSrc       RecordingSource
+	appStartDiskSrc   AppStartDiskSource
+	appStartAllOnDisk bool
+	staged            RecordingSource
+	stagedDisk        AppStartDiskSource
+	stagedAllOnDisk   bool
+	resIdx            *appStartResidentCache
 }
 
 func (r *recordingSource) pendingStagedLocked() RecordingSource {
@@ -3429,6 +3442,20 @@ func (m *MockManager) SetAppStartRecordingSource(src RecordingSource) {
 	m.exact.recorded.mu.Lock()
 	defer m.exact.recorded.mu.Unlock()
 	m.exact.recorded.appStartSrc = src
+	m.exact.recorded.appStartDiskSrc = nil
+	m.exact.recorded.appStartAllOnDisk = false
+}
+
+// SetAppStartDiskSource sets a residency-aware keyed disk source staged
+// atomically on the next staging. When allStagedOnDisk is true, every
+// recording in the set is indexed in src so app-start lookup resolves
+// resident copies in O(1) via outsideState.lookupStaged without scanning
+// resident trees.
+func (m *MockManager) SetAppStartDiskSource(src AppStartDiskSource, allStagedOnDisk bool) {
+	m.exact.recorded.mu.Lock()
+	defer m.exact.recorded.mu.Unlock()
+	m.exact.recorded.appStartDiskSrc = src
+	m.exact.recorded.appStartAllOnDisk = src != nil && allStagedOnDisk
 }
 
 // rangeRecorded visits what the recording source holds of kind under keys
@@ -7419,8 +7446,13 @@ func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsi
 		rawTier = func() bool { return tier(relaxed, "") }
 	}
 	if handled, ok := m.consumeUnsetBackground(mk, evicts, g, relaxed, rawTier, observe); handled {
-		if ok && flipManager {
-			m.exact.piiMaskedServed.Store(true)
+		if ok {
+			if flipManager {
+				m.exact.piiMaskedServed.Store(true)
+			}
+			if mk != nil && mk.Name != "" && m.IsTestWindowActive() {
+				m.noteScopeUsed(mk.Name)
+			}
 		}
 		return ok
 	}
@@ -7430,6 +7462,9 @@ func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsi
 	}
 	if !tier(relaxed, "") {
 		return false
+	}
+	if mk != nil && mk.Name != "" && m.IsTestWindowActive() {
+		m.noteScopeUsed(mk.Name)
 	}
 	if flipManager {
 		m.exact.piiMaskedServed.Store(true)
@@ -8156,8 +8191,13 @@ func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door
 		}
 	}
 	if handled, ok := m.consumeUnsetBackground(&mock, evicts, g, relaxed, func() bool { return tier(mock, relaxed, "") }, tell); handled {
-		if ok && flipManager {
-			m.exact.piiMaskedServed.Store(true)
+		if ok {
+			if flipManager {
+				m.exact.piiMaskedServed.Store(true)
+			}
+			if mock.Name != "" && m.IsTestWindowActive() {
+				m.noteScopeUsed(mock.Name)
+			}
 		}
 		return ok
 	}
@@ -8167,6 +8207,9 @@ func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door
 	}
 	if !tier(mock, relaxed, "") {
 		return false
+	}
+	if mock.Name != "" && m.IsTestWindowActive() {
+		m.noteScopeUsed(mock.Name)
 	}
 	if flipManager {
 		m.exact.piiMaskedServed.Store(true)

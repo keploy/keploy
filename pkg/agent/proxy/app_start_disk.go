@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"cmp"
+	"slices"
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -51,6 +53,10 @@ func (m *MockManager) noteAppStartDiskVerified(mk *models.Mock) {
 	if m == nil || mk == nil || mk.Name == "" || mk.TestModeInfo.Lifetime == models.LifetimePerTest {
 		return
 	}
+	v := m.exactView()
+	if v == nil || !v.atAppStart {
+		return
+	}
 	if st := m.outsideNow(); st != nil {
 		st.noteDiskVerified(mk)
 	}
@@ -59,18 +65,32 @@ func (m *MockManager) noteAppStartDiskVerified(mk *models.Mock) {
 // appStartResidentKindIndex indexes a kind's resident staged recordings once
 // per (stagingEpoch, recordedSetGen) so repeated RangeRecordedSetByKeys calls
 // do O(1) key lookups instead of re-computing models.RequestKeys over every
-// resident recording on every call.
+// resident recording on every call. Single-recording keys live in a flat map
+// without per-key slice allocations; only multi-recording keys spill to multi.
 type appStartResidentKindIndex struct {
-	byKey   map[string][]*models.Mock
+	single  map[string]*models.Mock
+	multi   map[string][]*models.Mock
 	keyless []*models.Mock
-	byName  map[string]*models.Mock
 }
 
 type appStartResidentCache struct {
-	mu      sync.Mutex
-	epoch   uint64
-	setGen  uint64
-	byKind  map[models.Kind]*appStartResidentKindIndex
+	mu     sync.Mutex
+	epoch  uint64
+	setGen uint64
+	byKind map[models.Kind]*appStartResidentKindIndex
+}
+
+func (m *MockManager) lookupCachedResidentIndex(kind models.Kind, epoch, setGen uint64) *appStartResidentKindIndex {
+	m.exact.recorded.mu.Lock()
+	cache := m.exact.recorded.resIdx
+	m.exact.recorded.mu.Unlock()
+	if cache == nil || cache.epoch != epoch || cache.setGen != setGen {
+		return nil
+	}
+	cache.mu.Lock()
+	idx := cache.byKind[kind]
+	cache.mu.Unlock()
+	return idx
 }
 
 func (m *MockManager) residentIndexForKind(kind models.Kind, epoch, setGen uint64, staged []*models.Mock) *appStartResidentKindIndex {
@@ -92,29 +112,60 @@ func (m *MockManager) residentIndexForKind(kind models.Kind, epoch, setGen uint6
 		return idx
 	}
 	idx := &appStartResidentKindIndex{
-		byKey:  make(map[string][]*models.Mock, len(staged)),
-		byName: make(map[string]*models.Mock, len(staged)),
+		single: make(map[string]*models.Mock, len(staged)),
 	}
+	seenName := make(map[string]struct{}, len(staged))
 	for _, mk := range staged {
 		if mk == nil || mk.Name == "" {
 			continue
 		}
-		if _, dup := idx.byName[mk.Name]; dup {
+		if _, dup := seenName[mk.Name]; dup {
 			continue
 		}
-		idx.byName[mk.Name] = mk
+		seenName[mk.Name] = struct{}{}
+		ks := models.RequestKeys(mk)
 		hasKey := false
-		seenK := make(map[string]struct{}, 2)
-		for _, k := range models.RequestKeys(mk) {
+		var seenLarge map[string]struct{}
+		if len(ks) > 4 {
+			seenLarge = make(map[string]struct{}, len(ks))
+		}
+		for i, k := range ks {
 			if k == "" {
 				continue
 			}
 			hasKey = true
-			if _, dup := seenK[k]; dup {
-				continue
+			if seenLarge != nil {
+				if _, dup := seenLarge[k]; dup {
+					continue
+				}
+				seenLarge[k] = struct{}{}
+			} else {
+				dup := false
+				for j := 0; j < i; j++ {
+					if ks[j] == k {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
 			}
-			seenK[k] = struct{}{}
-			idx.byKey[k] = append(idx.byKey[k], mk)
+			if idx.multi != nil {
+				if b, isMulti := idx.multi[k]; isMulti {
+					idx.multi[k] = append(b, mk)
+					continue
+				}
+			}
+			if first, exists := idx.single[k]; exists {
+				if idx.multi == nil {
+					idx.multi = make(map[string][]*models.Mock)
+				}
+				delete(idx.single, k)
+				idx.multi[k] = []*models.Mock{first, mk}
+			} else {
+				idx.single[k] = mk
+			}
 		}
 		if !hasKey {
 			idx.keyless = append(idx.keyless, mk)
@@ -124,6 +175,29 @@ func (m *MockManager) residentIndexForKind(kind models.Kind, epoch, setGen uint6
 	return idx
 }
 
+func appStartMockOrderCmp(a, b *models.Mock) int {
+	if a == nil || b == nil {
+		if a == b {
+			return 0
+		}
+		if a != nil {
+			return -1
+		}
+		return 1
+	}
+	ta, tb := a.Spec.ReqTimestampMock, b.Spec.ReqTimestampMock
+	if !ta.Equal(tb) {
+		if ta.Before(tb) {
+			return -1
+		}
+		return 1
+	}
+	if c := cmp.Compare(a.TestModeInfo.SortOrder, b.TestModeInfo.SortOrder); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Name, b.Name)
+}
+
 // RangeRecordedSetByKeys implements integrations.RecordedSetKeyRanger on
 // MockManager: visits recordings of kind matching any of keys
 // (models.RequestKeys) in the store's own recorded order (DiskMocks.RangeKeys
@@ -131,12 +205,12 @@ func (m *MockManager) residentIndexForKind(kind models.Kind, epoch, setGen uint6
 // zero disk decode, followed by any resident-only matching entries not on
 // disk), deduplicated by name.
 //
-// Uses m.exact.recorded.staged installed atomically under swapMu alongside
-// m.exact.ofKind.staged so a concurrent SetRecordingSource for a next set
-// never pairs with the current set's trees. Returns usedIndex=false when self
-// is an embedding wrapper (so its RangeRecordedSet override is never
+// Uses m.exact.recorded.staged / stagedDisk installed atomically under swapMu
+// alongside m.exact.ofKind.staged so a concurrent SetRecordingSource for a next
+// set never pairs with the current set's trees. Returns usedIndex=false when
+// self is an embedding wrapper (so its RangeRecordedSet override is never
 // bypassed), when kind has no registered RequestKeys extractor, when keys is
-// empty, or when no staged key-indexed RecordingSource is installed.
+// empty, or when no staged key-indexed recording source is installed.
 func (m *MockManager) RangeRecordedSetByKeys(self integrations.MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	if self != nil && self != integrations.MockMemDb(m) {
 		return false, nil
@@ -152,15 +226,22 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 	m.swapMu.RLock()
 	m.exact.recorded.mu.Lock()
 	src := m.exact.recorded.staged
+	diskSrc := m.exact.recorded.stagedDisk
+	allOnDisk := m.exact.recorded.stagedAllOnDisk
 	m.exact.recorded.mu.Unlock()
 	epoch := m.stagingEpoch.Load()
 	setGen := m.recordedSetGen.Load()
+	var resIdx *appStartResidentKindIndex
 	var staged []*models.Mock
-	if src != nil {
-		staged = m.stagedOfKind(kind)
+	needResidentTail := (src != nil || diskSrc != nil) && !(diskSrc != nil && allOnDisk)
+	if needResidentTail {
+		resIdx = m.lookupCachedResidentIndex(kind, epoch, setGen)
+		if resIdx == nil {
+			staged = m.stagedOfKind(kind)
+		}
 	}
 	m.swapMu.RUnlock()
-	if src == nil {
+	if src == nil && diskSrc == nil {
 		return false, nil
 	}
 
@@ -185,36 +266,95 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 		return false, nil
 	}
 
-	resIdx := m.residentIndexForKind(kind, epoch, setGen, staged)
+	st := m.outsideNow()
+	lookupResident := func(name string) *models.Mock {
+		if st == nil || name == "" {
+			return nil
+		}
+		if res := st.lookupStaged(name); res != nil && res.Kind == kind {
+			return res
+		}
+		return nil
+	}
+
+	// Fast path: when every recording of the set is indexed in diskSrc
+	// (the common disk-spilled case, including 100k resident between-tests
+	// pools), resolve matching keys directly through diskSrc and serve any
+	// already-resident copy in O(1) via outsideState.lookupStaged -- avoiding
+	// any full-tree stagedOfKind scan or resident key-index rebuild.
+	if diskSrc != nil && allOnDisk {
+		seen := make(map[string]struct{})
+		err := diskSrc(kind, keys, func(name string) bool {
+			return lookupResident(name) != nil
+		}, func(name string, load func() (*models.Mock, error)) bool {
+			if name != "" {
+				if _, dup := seen[name]; dup {
+					return true
+				}
+				seen[name] = struct{}{}
+				if res := lookupResident(name); res != nil {
+					cur := res
+					return visit(cur.Name, func() (*models.Mock, error) { return cur, nil })
+				}
+			}
+			wrappedLoad := func() (*models.Mock, error) {
+				mk, lerr := load()
+				if lerr == nil && mk != nil {
+					m.noteAppStartDiskVerified(mk)
+				}
+				return mk, lerr
+			}
+			return visit(name, wrappedLoad)
+		})
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	if resIdx == nil {
+		resIdx = m.residentIndexForKind(kind, epoch, setGen, staged)
+	}
 	var stagedMatching []*models.Mock
 	var stagedByName map[string]*models.Mock
-	addStaged := func(list []*models.Mock) {
-		for _, mk := range list {
-			if mk == nil || mk.Name == "" {
-				continue
-			}
-			if stagedByName == nil {
-				stagedByName = make(map[string]*models.Mock, len(list))
-			}
-			if _, dup := stagedByName[mk.Name]; dup {
-				continue
-			}
-			stagedByName[mk.Name] = mk
-			stagedMatching = append(stagedMatching, mk)
+	addStagedOne := func(mk *models.Mock) {
+		if mk == nil || mk.Name == "" {
+			return
 		}
+		if stagedByName == nil {
+			stagedByName = make(map[string]*models.Mock, 4)
+		}
+		if _, dup := stagedByName[mk.Name]; dup {
+			return
+		}
+		stagedByName[mk.Name] = mk
+		stagedMatching = append(stagedMatching, mk)
 	}
 	for _, k := range cleanKeys {
-		if list := resIdx.byKey[k]; len(list) > 0 {
-			addStaged(list)
+		if resIdx.multi != nil {
+			if list, ok := resIdx.multi[k]; ok {
+				for _, mk := range list {
+					addStagedOne(mk)
+				}
+				continue
+			}
+		}
+		if mk := resIdx.single[k]; mk != nil {
+			addStagedOne(mk)
 		}
 	}
 	if wantKeyless && len(resIdx.keyless) > 0 {
-		addStaged(resIdx.keyless)
+		for _, mk := range resIdx.keyless {
+			addStagedOne(mk)
+		}
+	}
+	if len(stagedMatching) > 1 {
+		slices.SortFunc(stagedMatching, appStartMockOrderCmp)
 	}
 
 	seen := make(map[string]struct{})
 	stopped := false
-	err := src(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+	visitEntry := func(name string, load func() (*models.Mock, error)) bool {
 		if name != "" {
 			if _, dup := seen[name]; dup {
 				return true
@@ -241,7 +381,15 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 			return false
 		}
 		return true
-	})
+	}
+	var err error
+	if diskSrc != nil {
+		err = diskSrc(kind, keys, func(name string) bool {
+			return stagedByName[name] != nil || lookupResident(name) != nil
+		}, visitEntry)
+	} else {
+		err = src(kind, keys, visitEntry)
+	}
 	if err != nil {
 		return false, err
 	}

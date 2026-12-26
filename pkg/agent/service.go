@@ -1348,6 +1348,15 @@ type AppStartRecordingSourceSetter interface {
 	SetAppStartRecordingSource(src func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error) error
 }
 
+// AppStartDiskSourceSetter is an optional extension of
+// AppStartRecordingSourceSetter that supplies a residency-aware keyed disk
+// source along with whether every recording of the staged set is indexed on
+// disk (so huge resident sets avoid rebuilding a full-tree key index at app
+// start while skipping non-resident per-test entries before decoding).
+type AppStartDiskSourceSetter interface {
+	SetAppStartDiskSource(src func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error, allStagedOnDisk bool) error
+}
+
 // RecordedBeforeSetter is implemented by a proxy whose learn step reads, as
 // the earlier places of a pool recording, every recording of the staged set
 // made before it (integrations.RecordedBeforeReader), the ones the agent keeps

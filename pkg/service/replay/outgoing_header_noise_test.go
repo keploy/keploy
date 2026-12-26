@@ -449,6 +449,55 @@ func TestSendFilter_DropsProtectedExcusedAbsentHeaderNamesWithWarn(t *testing.T)
 	}
 }
 
+func TestServeExactTest_ForwardsTolerateAbsentHeaderKeysOnlyWhenNonProven(t *testing.T) {
+	t.Cleanup(func() { models.RegisterAbsentHeaderNamePolicy(nil) })
+	models.RegisterAbsentHeaderNamePolicy(func(name string, _ []string) bool {
+		return !models.IsProtectedHeader(name)
+	})
+
+	for _, proven := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			instr := &recordingAckInstr{ack: pkg.FilterAck{
+				AbsentPropagatedApplied:  true,
+				AbsentHeaderNames:        true,
+				TolerateAbsentHeaderKeys: true,
+			}}
+			r := &Replayer{
+				logger:          zap.NewNop(),
+				config:          config.New(),
+				hookImpl:        stubTolerateOpeningHook{tolerate: true},
+				instrumentation: instr,
+				instrument:      true,
+			}
+			plan := &exactPlan{
+				owned: map[string][]string{"test-1": {"m1"}},
+				ahead: map[string][]string{"test-2": {"m2"}},
+			}
+			open := testOpening{
+				testID:                   "test-1",
+				tolerateAbsentHeaderKeys: true,
+			}
+			if err := r.serveExactTest(context.Background(), plan, "test-1", open); err != nil {
+				t.Fatalf("serveExactTest: %v", err)
+			}
+			if len(instr.sent) != 1 {
+				t.Fatalf("sent %d filters, want 1", len(instr.sent))
+			}
+			wantTolerate := proven == ""
+			if instr.sent[0].TolerateAbsentHeaderKeys != wantTolerate {
+				t.Fatalf("serveExactTest sent TolerateAbsentHeaderKeys=%v, want %v", instr.sent[0].TolerateAbsentHeaderKeys, wantTolerate)
+			}
+			if err := r.serveExactPool(context.Background(), plan, "test-2"); err != nil {
+				t.Fatalf("serveExactPool: %v", err)
+			}
+			if len(instr.sent) != 2 || instr.sent[1].TolerateAbsentHeaderKeys {
+				t.Fatalf("serveExactPool unexpectedly sent TolerateAbsentHeaderKeys=true: %+v", instr.sent)
+			}
+		})
+	}
+}
+
 // TestFilterExcusedAbsentHeaderNames_NormalizesDropsMalformedAndCaps verifies
 // that provider-supplied names with surrounding whitespace are normalized,
 // malformed token names (e.g. spaces inside) and policy-disallowed names

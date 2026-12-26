@@ -7598,7 +7598,15 @@ func (p *Proxy) SetAppStartRecordingSource(src func(kind models.Kind, keys []str
 	return p.stageOn("appStartRecordingSource", func(m *MockManager) { m.SetAppStartRecordingSource(src) })
 }
 
-var _ agent.AppStartRecordingSourceSetter = (*Proxy)(nil)
+// SetAppStartDiskSource implements agent.AppStartDiskSourceSetter (exact.go).
+func (p *Proxy) SetAppStartDiskSource(src func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error, allStagedOnDisk bool) error {
+	return p.stageOn("appStartDiskSource", func(m *MockManager) { m.SetAppStartDiskSource(src, allStagedOnDisk) })
+}
+
+var (
+	_ agent.AppStartRecordingSourceSetter = (*Proxy)(nil)
+	_ agent.AppStartDiskSourceSetter      = (*Proxy)(nil)
+)
 
 // RestartExactKey implements agent.ExactKeyRestarter (exact.go).
 func (p *Proxy) RestartExactKey(key string, names []string) error {

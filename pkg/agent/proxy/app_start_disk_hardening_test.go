@@ -686,3 +686,301 @@ func TestFindExactAppStartDiskMock_D1_SingleDecodeOnFirstDiskHit(t *testing.T) {
 		t.Fatalf("expected 0 unkeyed SetRecordedOfKind walks during admission, got %d", ofKindWalks)
 	}
 }
+
+// TestFindExactAppStartDiskMock_F1_ZeroDecodesForNonResidentPerTest proves
+// that RangeKeysSessionOnly skips non-resident LifetimePerTest recordings by
+// compact metadata BEFORE decoding them (0 disk decodes across 500 per-test
+// entries on poll #4, while still repeating resident r3).
+func TestFindExactAppStartDiskMock_F1_ZeroDecodesForNonResidentPerTest(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(4 << 20)
+	disk.SetSortByReqTime()
+
+	var startMocks []*models.Mock
+	for i := 1; i <= 3; i++ {
+		m := makeDiskGenericMock(
+			fmt.Sprintf("f1-r%d", i),
+			"GET f1-cfg",
+			fmt.Sprintf("cfg-%d", i),
+			t0.Add(time.Duration(i)*time.Millisecond),
+		)
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		startMocks = append(startMocks, m)
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add start: %v", err)
+		}
+	}
+	for i := 0; i < 500; i++ {
+		m := makeDiskGenericMock(
+			fmt.Sprintf("f1-t%03d", i),
+			"GET f1-cfg",
+			fmt.Sprintf("test-%03d", i),
+			t0.Add(time.Duration(10+i)*time.Second),
+		)
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add per-test: %v", err)
+		}
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetAppStartRecordingSource(disk.RangeKeysSessionOnly)
+	mm.SetMocksWithWindow(nil, startMocks, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{"f1-r1", "f1-r2", "f1-r3"})
+
+	keys := models.RequestKeys(startMocks[0])
+	loadsBefore := disk.DiskLoads()
+	for i, want := range []string{"f1-r1", "f1-r2", "f1-r3", "f1-r3", "f1-r3"} {
+		hit, herr := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+			Kind:       models.GENERIC,
+			Keys:       keys,
+			RequestKey: "GET f1-cfg",
+			IsRead:     true,
+			Equal:      genericReqEquals("GET f1-cfg"),
+		})
+		if herr != nil || hit == nil || hit.Name != want {
+			t.Fatalf("call %d: got (%v, %v), want %s", i+1, hit, herr, want)
+		}
+	}
+	if delta := disk.DiskLoads() - loadsBefore; delta != 0 {
+		t.Fatalf("expected 0 disk decodes of 500 non-resident per-test entries, got %d", delta)
+	}
+}
+
+// TestFindExactAppStartDiskMock_F2_RestartExactKeyClearsClaim proves that
+// RestartExactKey clears appStartClaimed alongside keptBetween/between/spent
+// so retried reads and writes start again from the first recording.
+func TestFindExactAppStartDiskMock_F2_RestartExactKeyClearsClaim(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetSortByReqTime()
+
+	m1 := makeDiskGenericMock("rk-1", "POST rk-w", "w1", t0)
+	m2 := makeDiskGenericMock("rk-2", "POST rk-w", "w2", t0.Add(time.Millisecond))
+	for _, m := range []*models.Mock{m1, m2} {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetAppStartRecordingSource(disk.RangeKeys)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	keys := models.RequestKeys(m1)
+	lookup := integrations.AppStartDiskLookup{
+		Kind:       models.GENERIC,
+		Keys:       keys,
+		RequestKey: "POST rk-w",
+		IsRead:     false,
+		Equal:      genericReqEquals("POST rk-w"),
+	}
+	for i, want := range []string{"rk-1", "rk-2"} {
+		hit, herr := integrations.FindExactAppStartDiskMock(mm, lookup)
+		if herr != nil || hit == nil || hit.Name != want {
+			t.Fatalf("initial write %d: got (%v, %v), want %s", i+1, hit, herr, want)
+		}
+	}
+	if hit, herr := integrations.FindExactAppStartDiskMock(mm, lookup); herr != nil || hit != nil {
+		t.Fatalf("exhausted write before restart: got (%v, %v), want (nil, nil)", hit, herr)
+	}
+
+	// Restart key before first test: both recordings must be claimable again from rk-1.
+	mm.RestartExactKey("pkg-a", []string{"rk-1", "rk-2"})
+	for i, want := range []string{"rk-1", "rk-2"} {
+		hit, herr := integrations.FindExactAppStartDiskMock(mm, lookup)
+		if herr != nil || hit == nil || hit.Name != want {
+			t.Fatalf("post-restart write %d: got (%v, %v), want %s", i+1, hit, herr, want)
+		}
+	}
+}
+
+// TestFindExactAppStartDiskMock_TwoRecordedBootsVisitInRecordedOrder proves
+// that two recorded boots (r1 earlier, r2 later) are always visited in
+// ascending recorded order (r1, r2) and repeat r2 -- both via the resident
+// tail fallback and via SetAppStartDiskSource -- even when the startup tree
+// hands them back in reverse order.
+func TestFindExactAppStartDiskMock_TwoRecordedBootsVisitInRecordedOrder(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	for _, useDiskSrc := range []bool{false, true} {
+		sub := "resident_tail_sorted"
+		if useDiskSrc {
+			sub = "disk_source_sorted"
+		}
+		t.Run(sub, func(t *testing.T) {
+			disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(4 << 20)
+			disk.SetSortByReqTime()
+
+			r1 := makeDiskGenericMock("boot1-cfg", "GET boot-cfg", "v1", t0.Add(1*time.Millisecond))
+			r2 := makeDiskGenericMock("boot2-cfg", "GET boot-cfg", "v2", t0.Add(5*time.Second))
+			r1.TestModeInfo.Lifetime = models.LifetimePerTest
+			r2.TestModeInfo.Lifetime = models.LifetimePerTest
+			r1.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+			r2.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+			if err := disk.Add(r2); err != nil {
+				t.Fatalf("disk.Add r2: %v", err)
+			}
+			if err := disk.Add(r1); err != nil {
+				t.Fatalf("disk.Add r1: %v", err)
+			}
+			disk.Finalize()
+
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			mm.SeedStartupCutoff(t0.Add(10 * time.Second))
+			mm.SetRecordedOfKind(disk.RangeKind)
+			if useDiskSrc {
+				mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+					return disk.RangeKeysAppStartTimed(kind, keys, false, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+						return visit(name, load)
+					})
+				}, true)
+			} else {
+				mm.SetAppStartRecordingSource(disk.RangeKeysSessionOnly)
+			}
+			// Pass r2 before r1 to ensure resident staging order cannot invert recorded order.
+			mm.SetMocksWithWindow([]*models.Mock{r2, r1}, nil, models.BaseTime, t0.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{"boot2-cfg", "boot1-cfg"})
+
+			keys := models.RequestKeys(r1)
+			for i, want := range []string{"boot1-cfg", "boot2-cfg", "boot2-cfg"} {
+				hit, herr := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+					Kind:       models.GENERIC,
+					Keys:       keys,
+					RequestKey: "GET boot-cfg",
+					IsRead:     true,
+					Equal:      genericReqEquals("GET boot-cfg"),
+				})
+				if herr != nil || hit == nil || hit.Name != want {
+					t.Fatalf("call %d: got (%v, %v), want %s", i+1, hit, herr, want)
+				}
+			}
+		})
+	}
+}
+
+// TestFindExactAppStartDiskMock_LargeResidentBetweenTestsAvoidsFullScan proves
+// that when 20,000 between-tests recordings from diskMocks are resident in RAM
+// and all recordings are indexed on disk (SetAppStartDiskSource allOnDisk=true),
+// the first recorded and never-recorded app-start lookups resolve in O(1) via
+// DiskMocks' key index + outsideState.lookupStaged with 0 disk decodes and
+// without building a 20,000-entry resident key index.
+func TestFindExactAppStartDiskMock_LargeResidentBetweenTestsAvoidsFullScan(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(8 << 20)
+	disk.SetSortByReqTime()
+
+	const total = 20000
+	resident := make([]*models.Mock, 0, total)
+	poolNames := make([]string, 0, total)
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("bt-%05d", i)
+		req := fmt.Sprintf("GET bt:%d", i)
+		m := makeDiskGenericMock(name, req, fmt.Sprintf("val:%d", i), t0.Add(time.Duration(i+1)*time.Millisecond))
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add %d: %v", i, err)
+		}
+		resident = append(resident, m)
+		poolNames = append(poolNames, name)
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0.Add(10 * time.Millisecond))
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return disk.RangeKeysAppStartTimed(kind, keys, false, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+			return visit(name, load)
+		})
+	}, true)
+	mm.SetMocksWithWindow(nil, resident, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+	// Warm outsideState once (as OutsideTestPool does before any disk fallback)
+	// so we measure FindExactAppStartDiskMock's own lookup cost cleanly.
+	mm.prepareOutside()
+
+	loadsBefore := disk.DiskLoads()
+	start := time.Now()
+	hit, herr := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+		Kind:       models.GENERIC,
+		Keys:       models.RequestKeys(resident[0]),
+		RequestKey: "GET bt:0",
+		IsRead:     true,
+		Equal:      genericReqEquals("GET bt:0"),
+	})
+	elapsed := time.Since(start)
+	if herr != nil || hit == nil || hit.Name != "bt-00000" {
+		t.Fatalf("first recorded call: got (%v, %v), want bt-00000", hit, herr)
+	}
+	if delta := disk.DiskLoads() - loadsBefore; delta != 0 {
+		t.Fatalf("expected 0 disk decodes for resident hit, got %d", delta)
+	}
+	mm.exact.recorded.mu.Lock()
+	resIdxBuilt := mm.exact.recorded.resIdx != nil
+	mm.exact.recorded.mu.Unlock()
+	if resIdxBuilt {
+		t.Fatalf("expected allOnDisk fast path to skip building 20k resident key index")
+	}
+	// Never-recorded lookup also avoids scanning resident mocks or decoding disk.
+	missStart := time.Now()
+	miss, merr := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
+		Kind:       models.GENERIC,
+		Keys:       []string{"GET never-recorded-key"},
+		RequestKey: "GET never-recorded-key",
+		IsRead:     true,
+		Equal:      genericReqEquals("GET never-recorded-key"),
+	})
+	missElapsed := time.Since(missStart)
+	if merr != nil || miss != nil {
+		t.Fatalf("never-recorded call: got (%v, %v), want (nil, nil)", miss, merr)
+	}
+	if delta := disk.DiskLoads() - loadsBefore; delta != 0 {
+		t.Fatalf("expected 0 disk decodes after miss, got %d", delta)
+	}
+	t.Logf("20k resident between-tests recorded=%v miss=%v (0 decodes, 0 resIdx)", elapsed, missElapsed)
+}
