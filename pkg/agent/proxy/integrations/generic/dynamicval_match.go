@@ -2912,6 +2912,19 @@ func noteGenericDynamicIndexIncomplete(logger *zap.Logger, db integrations.MockM
 }
 
 func noteGenericDynamicValServe(logger *zap.Logger, db integrations.MockMemDb, mockName string, out genericDynamicMatchOutcome) {
+	if out.unclear {
+		field := out.unclearField
+		if field == "" {
+			field = "payload"
+		}
+		integrations.RecordUncertainAnswer(db, models.UncertainAnswerNotice{
+			Protocol: "generic",
+			Kind:     integrations.UncertainKindChangedValue,
+			MockName: mockName,
+			Field:    field,
+			Reason:   integrations.UncertainReasonChangingValue,
+		})
+	}
 	if logger == nil {
 		return
 	}

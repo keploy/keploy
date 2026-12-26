@@ -135,6 +135,19 @@ func (a *Agent) readStopOutcome(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the mocks this replay served: %w", err)
 	}
+	filteredConsumed := consumed
+	for i := range consumed {
+		if consumed[i].NoticeOnly {
+			filteredConsumed = make([]models.MockState, 0, len(consumed)-1)
+			for _, st := range consumed {
+				if !st.NoticeOnly {
+					filteredConsumed = append(filteredConsumed, st)
+				}
+			}
+			break
+		}
+	}
+	consumed = filteredConsumed
 	missCtx := ctx
 	if provenswitch.On() {
 		missCtx = models.WithSetEndRead(ctx)

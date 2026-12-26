@@ -896,7 +896,7 @@ func pickReorderedMySQLWriteMock(
 				noteMySQLMaskedServe(logger, mockDb, firstUnclear.Name)
 			}
 			if !probed {
-				noticeMySQLUnclearOnce(logger, mockDb, unclearPath, unclearReason, shape)
+				noticeMySQLUnclearOnce(logger, mockDb, firstUnclear.Name, unclearPath, unclearReason, shape)
 			}
 			return mysqlExcusedPick{mock: firstUnclear, verdict: dynamicval.VerdictUnclear, unclearPath: unclearPath, unclearReason: unclearReason}
 		}

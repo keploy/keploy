@@ -2026,6 +2026,10 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		lk, hasLK := liveCallRepeatKey(input, live)
 		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, lk, hasLK, picked, served, cand.pairs)
 	}
+	if isUnclear && served != nil {
+		recordHTTPUncertainAnswer(mockDb, served.Name, cand, "", "")
+	}
+	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 
 	if h.Logger != nil && pairsTracker != nil {
 		route := noticeRouteKey(input, served)
@@ -2193,6 +2197,9 @@ func (h *HTTP) strictDynamicRepeatRead(
 			if len(c.pairs) > 0 {
 				served, echoed = applyDynamicEchoes(h.Logger, c.mock, c.pairs)
 			}
+			if c.anyUnclear && served != nil {
+				recordHTTPUncertainAnswer(mockDb, served.Name, c, "", "")
+			}
 			if h.Logger != nil && livePairs != nil {
 				route := noticeRouteKey(input, served)
 				if c.anyUnclear {
@@ -2216,6 +2223,311 @@ func (h *HTTP) strictDynamicRepeatRead(
 		}
 	}
 	return nil
+}
+
+// recordHTTPUncertainAnswer records a redacted uncertain-answer or date-choice
+// notice on mockDb using the candidate's differing field and values, honoring
+// the recording's own redacted places and mock.Noise patterns (same as
+// mismatch_render.go) so no secret or redacted value ever leaks raw.
+func recordHTTPUncertainAnswer(mockDb integrations.MockMemDb, mockName string, cand dynamicMatchCandidate, kindOverride, reasonOverride string) {
+	field := cand.unclearField
+	if field == "" && len(cand.fields) > 0 {
+		field = cand.fields[0]
+	}
+	reason := reasonOverride
+	if reason == "" {
+		reason = cand.unclearReason
+	}
+	kind := kindOverride
+	if kind == "" {
+		kind = httpUncertainKind(reason)
+	}
+	recVal, liveVal := httpUncertainValuePair(cand, field)
+	var extraRedactors []func(string) bool
+	var refTimes []time.Time
+	if cand.mock != nil {
+		if recAt := recordedTimestampOf(cand.mock); !recAt.IsZero() {
+			refTimes = append(refTimes, recAt)
+		}
+		if cand.mock.Spec.HTTPReq != nil {
+			places := placesFor(cand.mock.Spec.HTTPReq, cand.mock.Noise)
+			extraRedactors = append(extraRedactors, places.shouldRedactValue)
+			if places.urlUnread || (field != "" && isRedactedPlaceField(places, field)) {
+				recVal = ""
+				liveVal = ""
+			}
+		}
+	}
+	integrations.RecordUncertainAnswerWithRefTimes(mockDb, models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     kind,
+		MockName: mockName,
+		Field:    field,
+		Recorded: recVal,
+		Live:     liveVal,
+		Reason:   reason,
+	}, refTimes, extraRedactors...)
+}
+
+func isRedactedPlaceField(places redactedPlaces, field string) bool {
+	if places.covers(field) {
+		return true
+	}
+	if strings.HasPrefix(field, "header.") {
+		return places.headers[strings.ToLower(strings.TrimPrefix(field, "header."))]
+	}
+	if field == "path" || strings.HasPrefix(field, "path.") || strings.HasPrefix(field, "path[") {
+		return places.urlUnread || len(places.segments) > 0
+	}
+	return false
+}
+
+func httpUncertainValuePair(cand dynamicMatchCandidate, field string) (recorded, live string) {
+	if field != "" {
+		for i, f := range cand.fields {
+			if f == field {
+				if i < len(cand.recVals) {
+					recorded = cand.recVals[i]
+				}
+				if i < len(cand.liveVals) {
+					live = cand.liveVals[i]
+				}
+				if live == "" && recorded != "" {
+					for _, pair := range cand.pairs {
+						if pair.recorded == recorded {
+							live = pair.live
+							break
+						}
+					}
+				}
+				return recorded, live
+			}
+		}
+	}
+	if len(cand.recVals) > 0 {
+		recorded = cand.recVals[0]
+	}
+	if len(cand.liveVals) > 0 {
+		live = cand.liveVals[0]
+	}
+	if live == "" && recorded != "" {
+		for _, pair := range cand.pairs {
+			if pair.recorded == recorded {
+				live = pair.live
+				break
+			}
+		}
+	}
+	return recorded, live
+}
+
+func httpUncertainKind(_ string) string {
+	// Only strict_clock_distance.go passes explicit UncertainKindDateChoice;
+	// every other date/time or dynamic-value difference maps to changed_value.
+	return integrations.UncertainKindChangedValue
+}
+
+// recordHTTPMarkedBodyFieldDiffs emits AT MOST ONE grouped notice per field
+// per call (after serve) for any user-noise-marked HTTP request body text
+// field (>=5 words) whose value differed between the recorded and live
+// request. Short marked values (UUIDs, IDs, timestamps) stay quiet. Zero work
+// when bodies match or no user body noise is configured.
+func recordHTTPMarkedBodyFieldDiffs(mockDb integrations.MockMemDb, input *req, served *models.Mock, n strictNoise) {
+	if mockDb == nil || input == nil || served == nil || served.Spec.HTTPReq == nil || n.body.Empty() {
+		return
+	}
+	recBody := served.Spec.HTTPReq.Body
+	if len(input.body) == 0 || len(recBody) == 0 || recBody == string(input.body) {
+		return
+	}
+	const maxInspectBytes = 1 << 20
+	if len(input.body) > maxInspectBytes || len(recBody) > maxInspectBytes {
+		return
+	}
+	var extraRedactors []func(string) bool
+	if len(served.Noise) > 0 {
+		places := placesFor(served.Spec.HTTPReq, served.Noise)
+		extraRedactors = append(extraRedactors, places.shouldRedactValue)
+	}
+	// Only an empty root key marks the entire body; a configured key named
+	// "body" matches a JSON/form field literally named "body".
+	wholeBodyMarked := n.body.Covers("", "", false)
+	emitted := make(map[string]struct{})
+	emitOnce := func(field, recVal, liveVal string) {
+		if _, done := emitted[field]; done {
+			return
+		}
+		if integrations.RecordMarkedFieldDiffNotice(mockDb, "http", served.Name, field, recVal, liveVal, 1, 1, extraRedactors...) {
+			emitted[field] = struct{}{}
+		}
+	}
+
+	rv, rok := input.recordedJSONDocFor(served.Spec.HTTPReq)
+	lv, lok := input.decodedJSON()
+	if rok && lok {
+		walkMarkedJSONBodyDiffs("", rv, lv, n, wholeBodyMarked, emitOnce, 0)
+		return
+	}
+	ct := ""
+	for k, v := range served.Spec.HTTPReq.Header {
+		if strings.EqualFold(k, "content-type") {
+			ct = strings.ToLower(v)
+			break
+		}
+	}
+	if strings.Contains(ct, "application/x-www-form-urlencoded") {
+		rf, rErr := url.ParseQuery(recBody)
+		lf, lErr := url.ParseQuery(string(input.body))
+		if rErr == nil && lErr == nil {
+			keySet := make(map[string]struct{}, len(rf)+len(lf))
+			for k := range rf {
+				keySet[k] = struct{}{}
+			}
+			for k := range lf {
+				keySet[k] = struct{}{}
+			}
+			keys := make([]string, 0, len(keySet))
+			for k := range keySet {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				rSlice, inRec := rf[k]
+				lSlice, inLive := lf[k]
+				rSorted := append([]string(nil), rSlice...)
+				lSorted := append([]string(nil), lSlice...)
+				sort.Strings(rSorted)
+				sort.Strings(lSorted)
+				if slices.Equal(rSorted, lSorted) {
+					continue
+				}
+				rVal := strings.Join(rSorted, " ")
+				lVal := strings.Join(lSorted, " ")
+				covered := wholeBodyMarked
+				if !covered {
+					switch {
+					case inRec && inLive:
+						covered = n.body.Covers(k, rVal, true) && n.body.Covers(k, lVal, true)
+					case inRec:
+						covered = n.body.Covers(k, rVal, false)
+					default:
+						covered = n.body.CoversAdded(k)
+					}
+				}
+				if covered {
+					emitOnce("body."+k, rVal, lVal)
+				}
+			}
+			return
+		}
+	}
+	if wholeBodyMarked || (n.body.Covers("", recBody, true) && n.body.Covers("", string(input.body), true)) {
+		emitOnce("body", recBody, string(input.body))
+	}
+}
+
+func walkMarkedJSONBodyDiffs(path string, rv, lv any, n strictNoise, parentMarked bool, emitOnce func(field, recVal, liveVal string), depth int) {
+	if depth > 16 {
+		return
+	}
+	fieldName := "body"
+	if path != "" {
+		fieldName = "body." + path
+	}
+	switch r := rv.(type) {
+	case string:
+		if l, ok := lv.(string); ok {
+			if r == l {
+				return
+			}
+			covered := parentMarked || (path != "" && n.body.Covers(path, r, true) && n.body.Covers(path, l, true))
+			if covered {
+				emitOnce(fieldName, r, l)
+			}
+			return
+		}
+		// Type change (e.g. string -> null/object) on a marked field.
+		covered := parentMarked || (path != "" && n.body.Covers(path, r, false))
+		if covered {
+			emitOnce(fieldName, r, "")
+		}
+	case map[string]any:
+		l, ok := lv.(map[string]any)
+		if !ok {
+			if ls, isStr := lv.(string); isStr && (parentMarked || (path != "" && n.body.Covers(path, ls, false))) {
+				emitOnce(fieldName, "", ls)
+			}
+			return
+		}
+		if !parentMarked && path != "" && n.body.Covers(path, "", false) {
+			parentMarked = true
+		}
+		keySet := make(map[string]struct{}, len(r)+len(l))
+		for k := range r {
+			keySet[k] = struct{}{}
+		}
+		for k := range l {
+			keySet[k] = struct{}{}
+		}
+		keys := make([]string, 0, len(keySet))
+		for k := range keySet {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			childPath := k
+			if path != "" {
+				childPath = path + "." + k
+			}
+			rChild, inR := r[k]
+			lChild, inL := l[k]
+			switch {
+			case inR && inL:
+				walkMarkedJSONBodyDiffs(childPath, rChild, lChild, n, parentMarked, emitOnce, depth+1)
+			case inR:
+				if rs, ok := rChild.(string); ok && (parentMarked || n.body.Covers(childPath, rs, false)) {
+					emitOnce("body."+childPath, rs, "")
+				}
+			default:
+				if ls, ok := lChild.(string); ok && (parentMarked || n.body.CoversAdded(childPath)) {
+					emitOnce("body."+childPath, "", ls)
+				}
+			}
+		}
+	case []any:
+		l, ok := lv.([]any)
+		if !ok {
+			if ls, isStr := lv.(string); isStr && (parentMarked || (path != "" && n.body.Covers(path, ls, false))) {
+				emitOnce(fieldName, "", ls)
+			}
+			return
+		}
+		if !parentMarked && path != "" && n.body.Covers(path, "", false) {
+			parentMarked = true
+		}
+		childPath := path + "[]"
+		limit := len(r)
+		if len(l) > limit {
+			limit = len(l)
+		}
+		if limit > 256 {
+			limit = 256
+		}
+		for i := 0; i < limit; i++ {
+			var rc, lc any
+			if i < len(r) {
+				rc = r[i]
+			}
+			if i < len(l) {
+				lc = l[i]
+			}
+			walkMarkedJSONBodyDiffs(childPath, rc, lc, n, parentMarked, emitOnce, depth+1)
+		}
+	default:
+		if ls, ok := lv.(string); ok && (parentMarked || (path != "" && n.body.Covers(path, ls, false))) {
+			emitOnce(fieldName, "", ls)
+		}
+	}
 }
 
 // filterDynamicRouteCandidates narrows cands to recordings whose HTTP method
@@ -2766,12 +3078,14 @@ func (s *dynamicEvalState) addField(path, recVal string) {
 	s.hasNonDateOrTimeDiff = true
 	s.fields = append(s.fields, path)
 	s.recVals = append(s.recVals, recVal)
+	s.liveVals = append(s.liveVals, "")
 }
 
 func (s *dynamicEvalState) addDateOrTimeNonMovedField(path, recVal string) {
 	s.hasNonTimeDiff = true
 	s.fields = append(s.fields, path)
 	s.recVals = append(s.recVals, recVal)
+	s.liveVals = append(s.liveVals, "")
 }
 
 func (s *dynamicEvalState) addTimeField(path, recVal, liveVal string, exactTZ bool) {

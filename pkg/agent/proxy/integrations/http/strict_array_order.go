@@ -832,6 +832,7 @@ func (h *HTTP) strictServeArrayOrderFits(ctx context.Context, input *req, live d
 	if commit != nil {
 		commit()
 	}
+	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
 	}

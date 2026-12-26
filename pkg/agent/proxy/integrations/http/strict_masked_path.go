@@ -267,10 +267,22 @@ func (h *HTTP) strictServeMaskedPathFits(ctx context.Context, input *req, live d
 		emitHeaderNotice(served)
 	}
 	h.emitMaskedPathNoticeOnce(mockDb, input, served)
+	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 	return served, nil, false, nil
 }
 
 func (h *HTTP) emitMaskedPathNoticeOnce(mockDb integrations.MockMemDb, input *req, served *models.Mock) {
+	mockName := ""
+	if served != nil {
+		mockName = served.Name
+	}
+	integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     integrations.UncertainKindUncomparedPayload,
+		MockName: mockName,
+		Field:    "url",
+		Reason:   integrations.UncertainReasonUncomparedPayload,
+	})
 	if h.Logger == nil {
 		return
 	}

@@ -813,6 +813,30 @@ func noteGenericMaskedServe(logger *zap.Logger, db integrations.MockMemDb, mockN
 		zap.String("mock", mockName))
 }
 
+// noteGenericMarkedFieldDiff emits a shared marked-field diff notice (field
+// name only; non-date values are never stored) when a Generic call is served
+// through a noise-marked recording under partial marking or >=5-word text.
+func noteGenericMarkedFieldDiff(db integrations.MockMemDb, served *models.Mock, reqBuff [][]byte, markedCount, totalOfKind int) {
+	if db == nil || served == nil {
+		return
+	}
+	var recText string
+	for _, p := range served.Spec.GenericRequests {
+		if len(p.Message) > 0 && len(p.Message[0].Data) > 0 {
+			recText = p.Message[0].Data
+			break
+		}
+	}
+	var liveText string
+	for _, chunk := range reqBuff {
+		if len(chunk) > 0 {
+			liveText = string(chunk)
+			break
+		}
+	}
+	integrations.RecordMarkedFieldDiffNotice(db, "generic", served.Name, "payload", recText, liveText, markedCount, totalOfKind)
+}
+
 // noteGenericOutsideServe emits ONE Info notice per test set the first time an
 // outside-of-test call is answered by the released selection under exact
 // matching, and logs every subsequent serve at Debug with the recording name.
