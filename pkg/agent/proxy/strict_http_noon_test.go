@@ -1875,4 +1875,77 @@ func TestStrictHTTP_Row94_RestartBodyTokenSignInAndBusinessCounterRows(t *testin
 			t.Fatalf("vaultrole changed role on restart must refuse (502): got %d %q", st, b)
 		}
 	})
+
+	t.Run("obfuscated_noise_reqbodynoise_and_sibling_client_restart_answered", func(t *testing.T) {
+		// 1) Vault with ReqBodyNoise excusing body.jwt still re-authenticates on restart.
+		mn := makeDynHTTPMock("vault-noise-1", http.MethodPut, "vault.local", "/v1/auth/kubernetes/login",
+			"application/json", fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, jwt1),
+			`{"auth":{"client_token":"hvs.noised123456","lease_duration":3600}}`, recAt)
+		mn.Spec.ReqBodyNoise = map[string][]string{"body.jwt": {""}}
+		mmn, hn := newOutsideMM(t, mn)
+		for idx, tok := range []string{jwt2, jwt3} {
+			raw := makeRawReq(http.MethodPut, "vault.local", "/v1/auth/kubernetes/login", "application/json",
+				fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, tok), nil)
+			if st, b, _ := sendDynamicRawHTTP(t, hn, mmn, raw); st != http.StatusOK || !strings.Contains(b, "hvs.noised123456") {
+				t.Fatalf("vault with ReqBodyNoise start #%d failed: %d %q", idx+1, st, b)
+			}
+		}
+
+		// 2) AWS STS with obfuscated WebIdentityToken in m.Noise + non-epoch RoleSessionName.
+		mo := makeDynHTTPMock("sts-obf-1", http.MethodPost, "sts.local", "/",
+			"application/x-www-form-urlencoded",
+			"Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A000000000000%3Arole%2Fshop-api&RoleSessionName=app-session-11111111&Version=2011-06-15&WebIdentityToken="+jwt1,
+			`<AssumeRoleWithWebIdentityResponse><Credentials><SessionToken>sts-obf-tok</SessionToken></Credentials></AssumeRoleWithWebIdentityResponse>`, recAt)
+		mo.Noise = []string{"^WebIdentityToken=[^&]+$"}
+		mmo, ho := newOutsideMM(t, mo)
+		for idx, pair := range [][2]string{{jwt2, "app-session-22222222"}, {jwt3, "app-session-33333333"}} {
+			raw := makeRawReq(http.MethodPost, "sts.local", "/", "application/x-www-form-urlencoded",
+				"Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A000000000000%3Arole%2Fshop-api&RoleSessionName="+pair[1]+"&Version=2011-06-15&WebIdentityToken="+pair[0], nil)
+			if st, b, _ := sendDynamicRawHTTP(t, ho, mmo, raw); st != http.StatusOK || !strings.Contains(b, "sts-obf-tok") {
+				t.Fatalf("obfuscated awssts start #%d failed: %d %q", idx+1, st, b)
+			}
+		}
+
+		// 3) Two sibling Azure clients on same token endpoint do not poison loginOnly restart.
+		m1 := makeDynHTTPMock("az-app1", http.MethodPost, "login.azure.local", "/tenant-1/oauth2/v2.0/token",
+			"application/x-www-form-urlencoded",
+			"client_assertion="+jwt1+"&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_id=app-1&grant_type=client_credentials",
+			`{"access_token":"az-tok-app1","token_type":"Bearer"}`, recAt)
+		m2 := makeDynHTTPMock("az-app2", http.MethodPost, "login.azure.local", "/tenant-1/oauth2/v2.0/token",
+			"application/x-www-form-urlencoded",
+			"client_assertion="+jwt1+"&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_id=app-2&grant_type=client_credentials",
+			`{"access_token":"az-tok-app2","token_type":"Bearer"}`, recAt.Add(time.Second))
+		for _, m := range []*models.Mock{m1, m2} {
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.LifetimeDerived = true
+		}
+		mms := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mms.Close)
+		mms.SetExactMatching(true)
+		mms.ResetForReplaySession()
+		mms.ArmSetFence()
+		mms.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-1", Start: recAt.Add(10 * time.Second), End: recAt.Add(15 * time.Second)},
+		})
+		mms.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, models.BaseTime, recAt.Add(time.Hour))
+		mms.ServeExactPool("startup", []string{m1.Name, m2.Name})
+		hs := httpint.New(zap.NewNop())
+
+		// Boot #1 consumes both mocks; Boot #2 re-authenticates app-1 cleanly.
+		for idx, tok := range []string{jwt2, jwt3} {
+			r1 := makeRawReq(http.MethodPost, "login.azure.local", "/tenant-1/oauth2/v2.0/token", "application/x-www-form-urlencoded",
+				"client_assertion="+tok+"&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_id=app-1&grant_type=client_credentials", nil)
+			if st, b, _ := sendDynamicRawHTTP(t, hs, mms, r1); st != http.StatusOK || !strings.Contains(b, "az-tok-app1") {
+				t.Fatalf("sibling azure app-1 start #%d failed: %d %q", idx+1, st, b)
+			}
+			if idx == 0 {
+				r2 := makeRawReq(http.MethodPost, "login.azure.local", "/tenant-1/oauth2/v2.0/token", "application/x-www-form-urlencoded",
+					"client_assertion="+tok+"&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_id=app-2&grant_type=client_credentials", nil)
+				if st, b, _ := sendDynamicRawHTTP(t, hs, mms, r2); st != http.StatusOK || !strings.Contains(b, "az-tok-app2") {
+					t.Fatalf("sibling azure app-2 start #1 failed: %d %q", st, b)
+				}
+			}
+		}
+	})
 }

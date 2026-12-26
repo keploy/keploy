@@ -8492,11 +8492,23 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			continue
 		}
 		diffs := strictDiff(ctx, input, live, m, n)
-		if len(diffs) == 0 {
+		loginOnly := outsideWriteIsLoginOnlyRepeat(input, m, diffs)
+		if !loginOnly && (len(diffs) == 0 || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || !n.body.Empty()) {
+			rawMock := m.ShallowCopy()
+			rawMock.Noise = nil
+			rawMock.Spec.ReqBodyNoise = nil
+			rawMock.Spec.Clocks = nil
+			rawDiffs := strictDiff(ctx, input, live, rawMock, strictNoise{})
+			if outsideWriteIsLoginOnlyRepeat(input, rawMock, rawDiffs) {
+				loginOnly = true
+				diffs = rawDiffs
+			}
+		}
+		if loginOnly {
+			fitting = append(fitting, fitEntry{mock: m, diffs: diffs, hostTier: ht, loginRank: lr, loginOnly: true})
 			continue
 		}
-		if outsideWriteIsLoginOnlyRepeat(input, m, diffs) {
-			fitting = append(fitting, fitEntry{mock: m, diffs: diffs, hostTier: ht, loginRank: lr, loginOnly: true})
+		if len(diffs) == 0 {
 			continue
 		}
 		pureReceipt := isHTTPPureReceiptResponse(m.Spec.HTTPResp)
@@ -8540,14 +8552,15 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	if len(fitting) == 0 {
 		return nil
 	}
-	allLoginOnly := true
+	loginFitting := make([]fitEntry, 0, len(fitting))
 	for _, fe := range fitting {
-		if !fe.loginOnly {
-			allLoginOnly = false
-			break
+		if fe.loginOnly {
+			loginFitting = append(loginFitting, fe)
 		}
 	}
-	if !allLoginOnly {
+	if len(loginFitting) > 0 {
+		fitting = loginFitting
+	} else {
 		if len(fitting) == 1 {
 			if !isHTTPPureReceiptResponse(fitting[0].mock.Spec.HTTPResp) {
 				return nil
