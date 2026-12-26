@@ -1,6 +1,7 @@
 package models
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -259,17 +260,34 @@ func ReadableLoginUser(lowerHeader, rawVal string) string {
 			}
 			if err == nil && len(payload) > 2 && payload[0] == '{' {
 				var claims map[string]any
-				if json.Unmarshal(payload, &claims) == nil {
+				dec := json.NewDecoder(bytes.NewReader(payload))
+				dec.UseNumber()
+				if dec.Decode(&claims) == nil && claims != nil {
+					claimStr := func(ck string) string {
+						switch cv := claims[ck].(type) {
+						case string:
+							return strings.TrimSpace(cv)
+						case json.Number:
+							return strings.TrimSpace(cv.String())
+						}
+						return ""
+					}
 					var user string
-					for _, ck := range []string{"sub", "client_id", "azp", "email", "preferred_username", "upn"} {
-						if s, ok := claims[ck].(string); ok && strings.TrimSpace(s) != "" {
-							user = strings.TrimSpace(s)
+					for _, ck := range []string{"sub", "uid", "user_id", "userId", "client_id", "azp", "email", "preferred_username", "upn"} {
+						if s := claimStr(ck); s != "" {
+							user = s
 							break
 						}
 					}
+					// Firebase custom tokens put the service account in "sub"
+					// and the actual end-user in "uid". Include "uid" whenever
+					// it differs from "sub" so two users never collide.
+					if uid := claimStr("uid"); uid != "" && user != "" && uid != user {
+						user = user + "|" + uid
+					}
 					if user != "" {
-						iss, _ := claims["iss"].(string)
-						return "jwt:" + strings.TrimSpace(iss) + ":" + user
+						iss := claimStr("iss")
+						return "jwt:" + iss + ":" + user
 					}
 				}
 			}
@@ -354,37 +372,39 @@ func isCompactThreePartJWT(s string) bool {
 }
 
 // ExtractBodyTokenJWT extracts a compact 3-part JWS JWT carried in a known
-// JSON or form-urlencoded sign-in body field (id_token, assertion,
-// subject_token, client_assertion, WebIdentityToken, jwt, token, access_token).
+// JSON (including nested objects up to depth 4) or form-urlencoded sign-in
+// body field (id_token, credential, assertion, subject_token,
+// client_assertion, WebIdentityToken, jwt, token, access_token).
 func ExtractBodyTokenJWT(body string) (string, bool) {
 	trimmed := strings.TrimSpace(body)
-	if trimmed == "" {
+	if trimmed == "" || strings.Count(trimmed, ".") < 2 {
 		return "", false
 	}
 	const maxScan = 64 * 1024
 	if len(trimmed) > maxScan {
 		trimmed = trimmed[:maxScan]
 	}
+	lowBody := strings.ToLower(trimmed)
 	tokenKeys := []string{
-		"id_token", "assertion", "subject_token",
-		"client_assertion", "webidentitytoken", "jwt", "token", "access_token",
+		"id_token", "idtoken", "credential", "assertion", "subject_token",
+		"client_assertion", "webidentitytoken", "jwt", "token", "access_token", "accesstoken",
+	}
+	hasHint := false
+	for _, want := range tokenKeys {
+		if strings.Contains(lowBody, want) {
+			hasHint = true
+			break
+		}
+	}
+	if !hasHint {
+		return "", false
 	}
 	if trimmed[0] == '{' {
 		var obj map[string]any
 		if json.Unmarshal([]byte(trimmed), &obj) != nil || len(obj) == 0 {
 			return "", false
 		}
-		for _, want := range tokenKeys {
-			for k, v := range obj {
-				if !strings.EqualFold(strings.TrimSpace(k), want) {
-					continue
-				}
-				if s, ok := v.(string); ok && isCompactThreePartJWT(s) {
-					return strings.TrimSpace(s), true
-				}
-			}
-		}
-		return "", false
+		return extractBodyTokenJWTFromJSON(obj, tokenKeys, 0)
 	}
 	vals, err := url.ParseQuery(trimmed)
 	if err != nil || len(vals) == 0 {
@@ -395,8 +415,39 @@ func ExtractBodyTokenJWT(body string) (string, bool) {
 			if len(vs) == 0 || !strings.EqualFold(strings.TrimSpace(k), want) {
 				continue
 			}
-			if isCompactThreePartJWT(vs[0]) {
+			if isCompactThreePartJWT(vs[0]) && ReadableLoginUser("authorization", vs[0]) != "" {
 				return strings.TrimSpace(vs[0]), true
+			}
+		}
+	}
+	return "", false
+}
+
+func extractBodyTokenJWTFromJSON(obj map[string]any, tokenKeys []string, depth int) (string, bool) {
+	if depth > 4 || len(obj) == 0 {
+		return "", false
+	}
+	for _, want := range tokenKeys {
+		for k, v := range obj {
+			if !strings.EqualFold(strings.TrimSpace(k), want) {
+				continue
+			}
+			if s, ok := v.(string); ok && isCompactThreePartJWT(s) && ReadableLoginUser("authorization", s) != "" {
+				return strings.TrimSpace(s), true
+			}
+		}
+	}
+	if depth < 4 {
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if child, ok := obj[k].(map[string]any); ok {
+				if tok, found := extractBodyTokenJWTFromJSON(child, tokenKeys, depth+1); found {
+					return tok, true
+				}
 			}
 		}
 	}
@@ -419,33 +470,26 @@ func ReadableTokenPerson(raw string) string {
 }
 
 // RequestPersonIdentity extracts the readable non-workload person identity
-// from a request's headers (authorization / :authorization) and/or sign-in
-// body token (id_token, assertion, subject_token, etc.). When both a body
-// person token and an Authorization header person exist (for example client
-// Basic auth plus an on-behalf-of user assertion), both are combined so
-// distinct end-users never collide.
+// from a request's sign-in body token (id_token, credential, assertion,
+// subject_token, nested JSON, etc.) or headers (authorization /
+// :authorization). Body person takes precedence over header person so a
+// request carrying an end-user body token alongside a shared (or masked)
+// client Authorization: Basic header resolves consistently to the end-user.
 func RequestPersonIdentity(headers map[string]string, body string) string {
-	var bodyPerson string
 	if tok, ok := ExtractBodyTokenJWT(body); ok {
-		bodyPerson = ReadableTokenPerson(tok)
+		if bodyPerson := ReadableTokenPerson(tok); bodyPerson != "" {
+			return bodyPerson
+		}
 	}
-	var hdrPerson string
 	for k, v := range headers {
 		low := strings.ToLower(strings.TrimSpace(k))
 		if low == "authorization" || low == ":authorization" {
 			if p := ReadableTokenPerson(v); p != "" {
-				hdrPerson = p
-				break
+				return p
 			}
 		}
 	}
-	if bodyPerson != "" && hdrPerson != "" {
-		return bodyPerson + "\x00" + hdrPerson
-	}
-	if bodyPerson != "" {
-		return bodyPerson
-	}
-	return hdrPerson
+	return ""
 }
 
 // FilterPersonCandidates applies the shared person-identity selection rule

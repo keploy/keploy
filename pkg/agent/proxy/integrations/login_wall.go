@@ -1,6 +1,8 @@
 package integrations
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -520,15 +522,16 @@ func unwrapLoginFieldLeaf(lowKey string) string {
 	return lowKey
 }
 
-func isVolatileOrSecretLoginKey(lowKey string, isJSONRPC bool) bool {
+func isVolatileOrSecretLoginKey(lowKey string, isJSONRPC bool, depth int) bool {
 	leaf := unwrapLoginFieldLeaf(lowKey)
 	if leaf == "id" {
-		return isJSONRPC
+		return isJSONRPC && depth == 0
 	}
 	switch leaf {
-	case "password", "passwd", "pwd", "pass", "passcode", "_password", "j_password",
-		"secret", "client_secret", "otp", "pin", "samlresponse",
-		"_token", "authenticity_token", "nonce", "state", "timestamp", "ts",
+	case "password", "passwd", "pwd", "pass", "_password", "j_password",
+		"secret", "client_secret", "otp", "totp", "twofactorcode", "mfacode", "samlresponse",
+		"_token", "authenticity_token", "logintoken", "requesttoken",
+		"nonce", "state", "timestamp", "ts",
 		"iat", "exp", "jti", "jsonrpc", "form_build_id", "form_token",
 		"execution", "lt", "crumb", "sign", "signature", "captcha":
 		return true
@@ -548,14 +551,44 @@ func isVolatileOrSecretLoginKey(lowKey string, isJSONRPC bool) bool {
 	return false
 }
 
-func isRecognizedLoginUserField(lowKey string, isJSONRPC bool) bool {
+func isHashedSecretIdentityField(lowKey string) bool {
 	leaf := unwrapLoginFieldLeaf(lowKey)
+	return leaf == "pin" || leaf == "passcode"
+}
+
+func isOneTimeSecretField(lowKey string) bool {
+	leaf := unwrapLoginFieldLeaf(lowKey)
+	return leaf == "otp" || leaf == "samlresponse"
+}
+
+func hashLoginSecretValue(v string) string {
+	sum := sha256.Sum256([]byte(v))
+	return "sha256:" + hex.EncodeToString(sum[:8])
+}
+
+func isRecognizedLoginUserField(fullPath string, isJSONRPC bool) bool {
+	leaf := unwrapLoginFieldLeaf(fullPath)
 	if leaf == "id" {
-		return !isJSONRPC
+		if isJSONRPC {
+			return false
+		}
+		// Only top-level "id" or user-object "<user|account|member|auth|login>.id"
+		// counts as a user field; nested "terminal.id" stays non-user.
+		if !strings.Contains(fullPath, ".") {
+			return true
+		}
+		parent := fullPath[:strings.LastIndexByte(fullPath, '.')]
+		switch unwrapLoginFieldLeaf(parent) {
+		case "user", "account", "member", "auth", "login", "principal", "credentials", "params":
+			return true
+		}
+		return false
 	}
 	switch leaf {
-	case "username", "user", "usr", "userid", "user_id",
-		"email", "mail", "login", "login_id", "loginid",
+	case "username", "user", "usr", "userid", "user_id", "user_name",
+		"email", "mail", "email_address", "emailaddress",
+		"login", "login_id", "loginid", "loginname", "log",
+		"identifier", "os_username",
 		"account", "account_id", "accountid", "principal",
 		"subject", "sub", "uid", "handle", "member",
 		"member_id", "memberid", "name", "j_username", "_username",
@@ -574,7 +607,7 @@ func isTenantLoginBodyField(lowKey string) bool {
 		leaf == "domain" || leaf == "realm" || leaf == "company" || leaf == "db" || leaf == "database"
 }
 
-func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out map[string]string, hasUser, maskedIdentity *bool, depth int) {
+func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out map[string]string, hasBodyUser, hasOneTimeSecret, maskedIdentity *bool, depth int) {
 	if depth > 6 || *maskedIdentity {
 		return
 	}
@@ -584,13 +617,20 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out m
 	}
 	for k, child := range obj {
 		low := strings.ToLower(strings.TrimSpace(k))
-		if low == "" || isVolatileOrSecretLoginKey(low, isJSONRPC) {
+		if low == "" {
+			continue
+		}
+		if isOneTimeSecretField(low) {
+			*hasOneTimeSecret = true
+		}
+		if isVolatileOrSecretLoginKey(low, isJSONRPC, depth) {
 			continue
 		}
 		path := low
 		if prefix != "" {
 			path = prefix + "." + low
 		}
+		hashedPin := isHashedSecretIdentityField(low)
 		switch tv := child.(type) {
 		case string:
 			s := strings.TrimSpace(tv)
@@ -598,29 +638,42 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out m
 				continue
 			}
 			if models.LooksMaskedLoginValue(s) {
-				if isRecognizedLoginUserField(low, isJSONRPC) || isTenantLoginBodyField(low) {
+				if hashedPin || isRecognizedLoginUserField(path, isJSONRPC) || isTenantLoginBodyField(low) {
 					*maskedIdentity = true
 					return
 				}
 				continue
 			}
+			if hashedPin {
+				out[path] = hashLoginSecretValue(s)
+				continue
+			}
 			out[path] = s
-			if isRecognizedLoginUserField(low, isJSONRPC) {
-				*hasUser = true
+			if isRecognizedLoginUserField(path, isJSONRPC) {
+				*hasBodyUser = true
 			}
 		case json.Number:
 			s := strings.TrimSpace(tv.String())
 			if s == "" {
 				continue
 			}
+			if hashedPin {
+				out[path] = hashLoginSecretValue(s)
+				continue
+			}
 			out[path] = s
-			if isRecognizedLoginUserField(low, isJSONRPC) {
-				*hasUser = true
+			if isRecognizedLoginUserField(path, isJSONRPC) {
+				*hasBodyUser = true
 			}
 		case float64:
-			out[path] = fmt.Sprintf("%g", tv)
-			if isRecognizedLoginUserField(low, isJSONRPC) {
-				*hasUser = true
+			s := fmt.Sprintf("%g", tv)
+			if hashedPin {
+				out[path] = hashLoginSecretValue(s)
+				continue
+			}
+			out[path] = s
+			if isRecognizedLoginUserField(path, isJSONRPC) {
+				*hasBodyUser = true
 			}
 		case bool:
 			if tv {
@@ -629,7 +682,7 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out m
 				out[path] = "false"
 			}
 		case map[string]any:
-			collectJSONLoginIdentityScalars(path, tv, isJSONRPC, out, hasUser, maskedIdentity, depth+1)
+			collectJSONLoginIdentityScalars(path, tv, isJSONRPC, out, hasBodyUser, hasOneTimeSecret, maskedIdentity, depth+1)
 		}
 	}
 }
@@ -637,13 +690,15 @@ func collectJSONLoginIdentityScalars(prefix string, v any, isJSONRPC bool, out m
 func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 	normHost := models.NormalizeLoginWallHost(host)
 	fields := make(map[string]string, 4)
-	hasUser := false
+	hasAuthUser := false
+	hasBodyUser := false
+	hasOneTimeSecret := false
 	maskedIdentity := false
 	for k, v := range hdrs {
 		if strings.EqualFold(strings.TrimSpace(k), "authorization") {
 			if u := models.ReadableLoginUser("authorization", v); u != "" {
 				fields["\x01auth"] = u
-				hasUser = true
+				hasAuthUser = true
 			}
 		}
 	}
@@ -658,34 +713,48 @@ func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 			dec := json.NewDecoder(strings.NewReader(trimmed))
 			dec.UseNumber()
 			if err := dec.Decode(&obj); err == nil && obj != nil {
-				_, isJSONRPC := obj["jsonrpc"]
-				collectJSONLoginIdentityScalars("", obj, isJSONRPC, fields, &hasUser, &maskedIdentity, 0)
+				_, hasJRPC := obj["jsonrpc"]
+				_, hasMethod := obj["method"]
+				_, hasParams := obj["params"]
+				isJSONRPC := hasJRPC || (hasMethod && hasParams)
+				collectJSONLoginIdentityScalars("", obj, isJSONRPC, fields, &hasBodyUser, &hasOneTimeSecret, &maskedIdentity, 0)
 			}
 		} else if vals, err := url.ParseQuery(trimmed); err == nil {
 			for k, vs := range vals {
 				low := strings.ToLower(strings.TrimSpace(k))
-				if low == "" || len(vs) == 0 || isVolatileOrSecretLoginKey(low, false) {
+				if low == "" || len(vs) == 0 {
+					continue
+				}
+				if isOneTimeSecretField(low) {
+					hasOneTimeSecret = true
+				}
+				if isVolatileOrSecretLoginKey(low, false, 0) {
 					continue
 				}
 				v := strings.TrimSpace(vs[0])
 				if v == "" {
 					continue
 				}
+				hashedPin := isHashedSecretIdentityField(low)
 				if models.LooksMaskedLoginValue(v) {
-					if isRecognizedLoginUserField(low, false) || isTenantLoginBodyField(low) {
+					if hashedPin || isRecognizedLoginUserField(low, false) || isTenantLoginBodyField(low) {
 						maskedIdentity = true
 						break
 					}
 					continue
 				}
+				if hashedPin {
+					fields[low] = hashLoginSecretValue(v)
+					continue
+				}
 				fields[low] = v
 				if isRecognizedLoginUserField(low, false) {
-					hasUser = true
+					hasBodyUser = true
 				}
 			}
 		}
 	}
-	if maskedIdentity || !hasUser || len(fields) == 0 {
+	if maskedIdentity || (hasOneTimeSecret && !hasBodyUser) || (!hasBodyUser && !hasAuthUser) || len(fields) == 0 {
 		return ""
 	}
 	keys := make([]string, 0, len(fields))

@@ -596,5 +596,53 @@ func TestLoginWall_ClassifyReadOrderAndInTestRenewal(t *testing.T) {
 		if p := RequestPersonIdentity(map[string]string{"Authorization": "Bearer " + saA}, "WebIdentityToken="+saB); p != "" {
 			t.Fatalf("workload SA tokens must return empty person identity, got %q", p)
 		}
+
+		// 6. Masked Authorization: Basic header + readable JSON id_token MUST match live unmasked Basic + id_token.
+		pBobMaskedHdr := RequestPersonIdentity(map[string]string{"Authorization": "[KEPLOY-REDACTED:auth]"}, `{"id_token":"`+bobRec+`"}`)
+		pBobLiveBasic := RequestPersonIdentity(basicClient, `{"id_token":"`+bobFresh+`"}`)
+		if pBobMaskedHdr == "" || pBobMaskedHdr != pBobLiveBasic {
+			t.Fatalf("masked Basic + id_token must match live Basic + id_token: rec=%q live=%q", pBobMaskedHdr, pBobLiveBasic)
+		}
+
+		// 7. Google sign-in credential=<jwt> form field and nested JSON {"auth":{"id_token":...}}
+		pAliceCred := RequestPersonIdentity(nil, "credential="+aliceRec+"&g_csrf_token=1")
+		pBobCred := RequestPersonIdentity(nil, "credential="+bobRec+"&g_csrf_token=2")
+		pBobCredFresh := RequestPersonIdentity(nil, "credential="+bobFresh+"&g_csrf_token=3")
+		if pAliceCred == "" || pBobCred == "" || pAliceCred == pBobCred || pBobCred != pBobCredFresh {
+			t.Fatalf("credential form field person mismatch: alice=%q bob=%q fresh=%q", pAliceCred, pBobCred, pBobCredFresh)
+		}
+		pAliceNested := RequestPersonIdentity(nil, `{"auth":{"id_token":"`+aliceRec+`"},"client":"web"}`)
+		pBobNested := RequestPersonIdentity(nil, `{"auth":{"id_token":"`+bobRec+`"},"client":"web"}`)
+		if pAliceNested == "" || pBobNested == "" || pAliceNested == pBobNested || pBobNested != pBobFreshID {
+			t.Fatalf("nested id_token person mismatch: alice=%q bob=%q", pAliceNested, pBobNested)
+		}
+
+		// 8. idToken/accessToken camelCase, Django user_id, Laravel numeric sub, Firebase uid, and non-JWT "token":"v1.2.3"
+		mkRawJWT := func(payloadJSON string) string {
+			h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`))
+			p := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
+			return h + "." + p + ".sig"
+		}
+		djA := mkRawJWT(`{"user_id":7,"jti":"1"}`)
+		djB := mkRawJWT(`{"user_id":8,"jti":"2"}`)
+		laA := mkRawJWT(`{"sub":7,"jti":"1"}`)
+		laB := mkRawJWT(`{"sub":8,"jti":"2"}`)
+		fbA := mkRawJWT(`{"sub":"firebase-sa@proj.iam","uid":"alice-uid"}`)
+		fbB := mkRawJWT(`{"sub":"firebase-sa@proj.iam","uid":"bob-uid"}`)
+		if pa, pb := RequestPersonIdentity(nil, `{"idToken":"`+aliceRec+`"}`), RequestPersonIdentity(nil, `{"idToken":"`+bobRec+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("camelCase idToken must distinguish users: %q vs %q", pa, pb)
+		}
+		if pa, pb := RequestPersonIdentity(nil, `{"token":"v1.2.3","accessToken":"`+aliceRec+`"}`), RequestPersonIdentity(nil, `{"token":"v1.2.3","accessToken":"`+bobRec+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("version-shaped token must not hide real accessToken JWT: %q vs %q", pa, pb)
+		}
+		if pa, pb := RequestPersonIdentity(nil, `{"access_token":"`+djA+`"}`), RequestPersonIdentity(nil, `{"access_token":"`+djB+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("Django numeric user_id JWT must distinguish users: %q vs %q", pa, pb)
+		}
+		if pa, pb := RequestPersonIdentity(nil, `{"access_token":"`+laA+`"}`), RequestPersonIdentity(nil, `{"access_token":"`+laB+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("Laravel numeric sub JWT must distinguish users: %q vs %q", pa, pb)
+		}
+		if pa, pb := RequestPersonIdentity(nil, `{"token":"`+fbA+`"}`), RequestPersonIdentity(nil, `{"token":"`+fbB+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("Firebase custom token uid must distinguish users: %q vs %q", pa, pb)
+		}
 	})
 }
