@@ -9,6 +9,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -51,8 +52,21 @@ func TestMockReplaySession_DynamicValRefusesAllDrift(t *testing.T) {
 	})
 	mm.SetMocksWithWindow(nil, []*models.Mock{recMock}, models.BaseTime, base.Add(time.Hour))
 
-	// Live mock-replay view (scoped_mockdb.go live=true, no env var involved).
+	// Live mock-replay view (scoped_mockdb.go live=true):
+	// Under shipped default (KEPLOY_PROVEN unset), MockReplaySession stays false.
 	liveView := &scopedMockDb{MockMemDb: mm, pid: 55101, live: true}
+	t.Run("shipped_default_disarms_mock_replay_session", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		if integrations.MockReplaySession(liveView) {
+			t.Fatal("shipped default: integrations.MockReplaySession(liveView) = true, want false")
+		}
+		if defOpts := integrations.DynamicValOptions(liveView, base); defOpts.MockReplay {
+			t.Fatal("shipped default: DynamicValOptions(liveView).MockReplay = true, want false")
+		}
+	})
+
+	// Under KEPLOY_PROVEN=1, live mock-replay view arms MockReplaySession and refuses all drift.
+	t.Setenv(provenswitch.Env, "1")
 	if !integrations.MockReplaySession(liveView) {
 		t.Fatal("integrations.MockReplaySession(liveView) = false, want true")
 	}
@@ -148,6 +162,49 @@ func TestMockReplaySession_CommandMatrixAndLifecycle(t *testing.T) {
 			mm.Close()
 		}
 	})
+
+	// 0. Shipped default (KEPLOY_PROVEN unset): keploy mock replay leaves
+	// MockReplaySession disarmed on main, ServeInstance worker, and scoped views
+	// across every kind.
+	t.Run("shipped_default_off_for_all_kinds", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		for i, pol := range []models.MissPolicy{models.MissFail, models.MissPassthrough, models.MissRecord} {
+			if err := p.Mock(ctx, models.OutgoingOptions{Mocking: true, StartsTestSet: true, OnMiss: pol}); err != nil {
+				t.Fatalf("Proxy.Mock(shipped %s) failed: %v", pol, err)
+			}
+			mm0 := p.getMockManager()
+			if integrations.MockReplaySession(mm0) {
+				t.Fatalf("shipped default (%s): MockReplaySession(mm) = true, want false", pol)
+			}
+			instID := uint32(99 + i)
+			if _, err := p.ServeInstance(instID); err != nil {
+				t.Fatalf("ServeInstance(%d) failed: %v", instID, err)
+			}
+			p.instances.mu.RLock()
+			wm0 := p.instances.mgrs[instID]
+			p.instances.mu.RUnlock()
+			if wm0 != nil && integrations.MockReplaySession(wm0) {
+				t.Fatalf("shipped default (%s): ServeInstance worker MockReplaySession = true, want false", pol)
+			}
+			live0 := &scopedMockDb{MockMemDb: mm0, pid: 99, live: true}
+			worker0 := &scopedMockDb{MockMemDb: mm0, src: p, pid: 99}
+			for _, kind := range []models.Kind{
+				models.HTTP, models.HTTP2, models.GRPC_EXPORT, models.MySQL,
+				models.Postgres, models.PostgresV2, models.Mongo, models.REDIS,
+				models.KAFKA, models.GENERIC, models.Kind("Memcached"), models.Kind("Couchbase"),
+			} {
+				if integrations.MockReplaySession(live0) || integrations.MockReplaySession(worker0) {
+					t.Fatalf("shipped default (%s, kind=%s): scoped MockReplaySession = true, want false", pol, kind)
+				}
+				if integrations.DynamicValOptions(live0, time.Now()).MockReplay {
+					t.Fatalf("shipped default (%s, kind=%s): DynamicValOptions.MockReplay = true, want false", pol, kind)
+				}
+			}
+		}
+	})
+
+	// Under KEPLOY_PROVEN=1, mock replay arms MockReplaySession across all policies and wrappers.
+	t.Setenv(provenswitch.Env, "1")
 
 	// 1. keploy test / cluster replay / VM replay (OnMiss == "") -> false.
 	if err := p.Mock(ctx, models.OutgoingOptions{Mocking: true, StartsTestSet: true}); err != nil {
@@ -303,5 +360,76 @@ func TestMockReplaySession_ColdCacheReadPoolRefused(t *testing.T) {
 	scoped := &scopedMockDb{MockMemDb: mm, pid: 7777, live: true}
 	if s3, ok3 := integrations.ColdCacheReadPool(scoped, models.HTTP, []string{key}); ok3 || len(s3.Candidates) != 0 {
 		t.Fatalf("mock replay scoped ColdCacheReadPool = (%d, %v), want (0, false)", len(s3.Candidates), ok3)
+	}
+}
+
+// TestMockReplaySession_PerKindDualMode verifies that Proxy.Mock(OnMiss != "")
+// and scopedMockDb arm MockReplaySession only when KEPLOY_PROVEN=1, and keep
+// it false under the shipped default (KEPLOY_PROVEN unset) for every protocol
+// kind that reads MockReplaySession.
+func TestMockReplaySession_PerKindDualMode(t *testing.T) {
+	ctx := context.Background()
+	kinds := []models.Kind{
+		models.HTTP,
+		models.HTTP2,
+		models.GRPC_EXPORT,
+		models.MySQL,
+		models.Postgres,
+		models.PostgresV2,
+		models.Mongo,
+		models.REDIS,
+		models.KAFKA,
+		models.GENERIC,
+		models.Kind("SQS"),
+		models.Kind("Pulsar"),
+		models.Kind("Memcached"),
+		models.Kind("Couchbase"),
+		models.Kind("ZooKeeper"),
+		models.Kind("Aerospike"),
+	}
+	for _, tc := range []struct {
+		name     string
+		proven   string
+		wantMock bool
+	}{
+		{name: "shipped_default_off", proven: "", wantMock: false},
+		{name: "proven_switch_on", proven: "1", wantMock: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, tc.proven)
+			p := New(zap.NewNop(), fakeDestInfo{}, config.New())
+			p.nsswitchData = []byte("preseeded-by-test")
+			t.Cleanup(func() {
+				if mm := p.getMockManager(); mm != nil {
+					mm.Close()
+				}
+			})
+			if err := p.Mock(ctx, models.OutgoingOptions{Mocking: true, StartsTestSet: true, OnMiss: models.MissFail}); err != nil {
+				t.Fatalf("Proxy.Mock(OnMiss=fail): %v", err)
+			}
+			mm := p.getMockManager()
+			views := []struct {
+				label string
+				db    integrations.MockMemDb
+			}{
+				{label: "mock_manager", db: mm},
+				{label: "round_scope", db: &roundScope{MockManager: mm}},
+				{label: "held_scope", db: &heldScope{MockManager: mm}},
+				{label: "scoped_live", db: &scopedMockDb{MockMemDb: mm, pid: 101, live: true}},
+				{label: "scoped_worker", db: &scopedMockDb{MockMemDb: mm, src: p, pid: 101}},
+			}
+			for _, kind := range kinds {
+				t.Run(string(kind), func(t *testing.T) {
+					for _, v := range views {
+						if got := integrations.MockReplaySession(v.db); got != tc.wantMock {
+							t.Fatalf("kind=%s view=%s MockReplaySession=%v, want %v", kind, v.label, got, tc.wantMock)
+						}
+						if got := integrations.DynamicValOptions(v.db, time.Now()).MockReplay; got != tc.wantMock {
+							t.Fatalf("kind=%s view=%s DynamicValOptions.MockReplay=%v, want %v", kind, v.label, got, tc.wantMock)
+						}
+					}
+				})
+			}
+		})
 	}
 }

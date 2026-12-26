@@ -5505,7 +5505,7 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// Whether this session's client reads its sets' ends, on the run's
 	// manager alone: no set's end read asks a test worker's (AtSetEnd).
 	p.getMockManager().SetReadsSetEnds(opts.ReadsSetEnds)
-	isMockReplay := opts.OnMiss != ""
+	isMockReplay := provenswitch.On() && opts.OnMiss != ""
 	p.mockReplaySession.Store(isMockReplay)
 	p.forEachMockManager(func(m *MockManager) {
 		m.SetMockReplaySession(isMockReplay)
