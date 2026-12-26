@@ -966,7 +966,7 @@ func TestOverlapKeys_EpochNearRecordingTime_ShapeNormalizedExactPreserved(t *tes
 				wantCls:  OutsideCallCursor,
 			},
 			{
-				name: "pg_portal_suspended_cursor",
+				name: "pg_portal_suspended_multi_row_cursor",
 				mk: &Mock{
 					Name: "m-portal",
 					Kind: PostgresV3,
@@ -977,13 +977,62 @@ func TestOverlapKeys_EpochNearRecordingTime_ShapeNormalizedExactPreserved(t *tes
 							Query: &PostgresV3QuerySpec{
 								Class:         "read",
 								SQLNormalized: "SELECT id FROM big_table",
-								Response:      &PostgresV3Response{CommandComplete: "PORTAL_SUSPENDED"},
+								Response: &PostgresV3Response{
+									CommandComplete: "PORTAL_SUSPENDED",
+									Rows:            []PostgresV3Cells{{{Value: "1"}}, {{Value: "2"}}},
+								},
 							},
 						},
 					},
 				},
 				wantRead: false,
 				wantCls:  OutsideCallCursor,
+			},
+			{
+				name: "pg_portal_suspended_single_row_stays_read",
+				mk: &Mock{
+					Name: "m-portal-one-row",
+					Kind: PostgresV3,
+					Spec: MockSpec{
+						ReqTimestampMock: t1,
+						PostgresV3: &PostgresV3Spec{
+							Type: PostgresV3TypeQuery,
+							Query: &PostgresV3QuerySpec{
+								Class:         "read",
+								SQLNormalized: "SELECT val FROM flags WHERE k = $1",
+								Response: &PostgresV3Response{
+									CommandComplete: "PORTAL_SUSPENDED",
+									Rows:            []PostgresV3Cells{{{Value: "on"}}},
+								},
+							},
+						},
+					},
+				},
+				wantRead: true,
+				wantCls:  OutsideCallRead,
+			},
+			{
+				name: "pg_portal_suspended_insert_returning_stays_write",
+				mk: &Mock{
+					Name: "m-portal-insert-returning",
+					Kind: PostgresV3,
+					Spec: MockSpec{
+						ReqTimestampMock: t1,
+						PostgresV3: &PostgresV3Spec{
+							Type: PostgresV3TypeQuery,
+							Query: &PostgresV3QuerySpec{
+								Class:         "write",
+								SQLNormalized: "INSERT INTO items(name) VALUES($1) RETURNING id",
+								Response: &PostgresV3Response{
+									CommandComplete: "PORTAL_SUSPENDED",
+									Rows:            []PostgresV3Cells{{{Value: "1"}}, {{Value: "2"}}},
+								},
+							},
+						},
+					},
+				},
+				wantRead: false,
+				wantCls:  OutsideCallWrite,
 			},
 			{
 				name: "pg_nextval_unknown",

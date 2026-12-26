@@ -620,4 +620,48 @@ func TestRunTestSet_OmittedTestCandidateGuardsAndOverlap(t *testing.T) {
 		assertStatus(t, h, "omitted-b", models.TestStatusFailed, "second overlapping omitted test cannot double-consume same candidate")
 		assertStatus(t, h, "mapped-c", models.TestStatusPassed, "mapped test stays green")
 	})
+
+	t.Run("renamed_test_receives_orphan_owner_candidate_without_stealing_active_owner", func(t *testing.T) {
+		for _, proven := range []string{"", "1"} {
+			t.Run("proven="+proven, func(t *testing.T) {
+				// mappings.yaml lists mock-0 under old test name "test-1" which
+				// was renamed to "get-http-item-by-id-1" in the test file only.
+				// mock-2 stays owned by surviving "get-http-order-by-id-1".
+				mappingWithRenamedOwner := []models.MappedTestCase{
+					{
+						ID:    "test-1",
+						Mocks: []models.MockEntry{{Name: "mock-0", Kind: string(models.HTTP)}},
+					},
+					{
+						ID:    "get-http-order-by-id-1",
+						Mocks: []models.MockEntry{{Name: "mock-2", Kind: string(models.HTTP)}},
+					},
+				}
+				h, instr := runOmittedCandidateScenario(t, omittedRunOpts{
+					provenEnv:     proven,
+					servesConc:    true,
+					mappingTests:  mappingWithRenamedOwner,
+					itemUpstream:  "/upstream/item/1",
+					orderUpstream: "/upstream/order/2",
+				})
+				assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusPassed,
+					"renamed test must receive orphan-owned in-window candidate mock-0")
+				assertStatus(t, h, "get-http-order-by-id-1", models.TestStatusPassed,
+					"surviving mapped test must keep its own mock-2")
+				if got := instr.sentConcByTC["get-http-item-by-id-1"]; len(got) != 1 || got[0] != "mock-0" {
+					t.Fatalf("renamed test Concurrent candidates = %v, want [mock-0]", got)
+				}
+				// Divergent live request on the renamed test must still be refused.
+				hBad, _ := runOmittedCandidateScenario(t, omittedRunOpts{
+					provenEnv:     proven,
+					servesConc:    true,
+					mappingTests:  mappingWithRenamedOwner,
+					itemUpstream:  "/upstream/item/999",
+					orderUpstream: "/upstream/order/2",
+				})
+				assertStatus(t, hBad, "get-http-item-by-id-1", models.TestStatusFailed,
+					"renamed test making a divergent call must still be refused")
+			})
+		}
+	})
 }

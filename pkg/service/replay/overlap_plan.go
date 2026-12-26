@@ -604,6 +604,7 @@ type overlapShapeGroup struct {
 	comp              int32
 	isRead            bool
 	isWrite           bool
+	isHTTP            bool
 	singleExact       bool
 	useExactRoute     bool
 	unplanned         bool            // true when a partly eligible group leaves a recording uncovered
@@ -822,6 +823,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			continue
 		}
 		isWrite := cls == models.OutsideCallWrite
+		isHTTP := mockObjs[mIdx].Kind == models.HTTP || mockObjs[mIdx].Kind == models.HTTP2
 		fineHashes[mIdx] = shapeHash
 		exactHashes[mIdx] = exactHash
 		coarseHashes[mIdx] = coarseHash
@@ -836,6 +838,9 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			if !isWrite {
 				groups[gID].isWrite = false
 			}
+			if !isHTTP {
+				groups[gID].isHTTP = false
+			}
 		} else {
 			gID = int32(len(groups))
 			groupByKey[key] = gID
@@ -843,6 +848,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 				comp:     int32(cPtr),
 				isRead:   isRead,
 				isWrite:  isWrite,
+				isHTTP:   isHTTP,
 				mockIdxs: []int32{int32(mIdx)},
 			})
 		}
@@ -918,6 +924,9 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 				if !sg.isWrite {
 					fineGroups[fgID].isWrite = false
 				}
+				if !sg.isHTTP {
+					fineGroups[fgID].isHTTP = false
+				}
 				if fineMerged == nil {
 					fineMerged = make([]bool, len(fineGroups))
 				}
@@ -936,6 +945,9 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			if !sg.isWrite {
 				coarseGroups[cgID].isWrite = false
 			}
+			if !sg.isHTTP {
+				coarseGroups[cgID].isHTTP = false
+			}
 		} else {
 			cgID = int32(len(coarseGroups))
 			coarseByKey[ck] = cgID
@@ -943,6 +955,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 				comp:     sg.comp,
 				isRead:   sg.isRead,
 				isWrite:  sg.isWrite,
+				isHTTP:   sg.isHTTP,
 				mockIdxs: []int32{mIdx},
 			})
 		}
@@ -2374,6 +2387,14 @@ func (op *overlapPlan) inPass1Locked(gID, wIdx, mIdx int32, repeatedExact bool, 
 	}
 	g := &op.groups[gID]
 	if g.unplanned {
+		// Released HTTP matching never ranked in-window reads by inner
+		// OwnerOfSpan/OwnerOf; keep unplanned HTTP read recordings in Tier 1
+		// in recorded order so an outer test's read-write-read sequence is
+		// never reversed by a nested window, while keeping HTTP POST writes
+		// and message deliveries on OwnerOfSpan/OwnerOf.
+		if g.isHTTP && g.isRead && !op.mocks[mIdx].noLend {
+			return true
+		}
 		if op.releasedOwner == nil {
 			return false
 		}
@@ -2804,10 +2825,10 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 						relOwner = op.releasedOwner[i]
 					}
 					ownedBySelectedUnfinishedOther := !op.exactGroups[egID].isRead &&
-						op.exactGroups[egID].isWrite &&
 						relOwner >= 0 && relOwner != wIdx &&
 						!op.finished[relOwner] && op.winIsSelected(relOwner) &&
-						op.innerRouteHasGroupSignLocked(gID, wIdx, relOwner)
+						op.innerRouteHasGroupSignLocked(gID, wIdx, relOwner) &&
+						(op.exactGroups[egID].isWrite || !op.winHasForcedInGroupLocked(gID, relOwner))
 					if !ownedBySelectedUnfinishedOther {
 						if groupSawEarlierOwnOpen2a == nil {
 							groupSawEarlierOwnOpen2a = make(map[int32]bool)
@@ -3762,6 +3783,28 @@ func (op *overlapPlan) innerRouteHasGroupSignLocked(gID, wIdx, relOwner int32) b
 			if w := op.shapePlanned[mIdx]; w >= 0 && op.winNormRouteOf(w) == relRt {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// winHasForcedInGroupLocked reports whether window w already has at least one
+// recording in shape group gID forced to w (by Step 1 or Step 2).
+// Caller must hold op.mu.
+func (op *overlapPlan) winHasForcedInGroupLocked(gID, w int32) bool {
+	if !op.hasForced || w < 0 || int(w) >= len(op.wins) || gID < 0 || int(gID) >= len(op.groups) {
+		return false
+	}
+	rw := op.wins[w]
+	idxs := op.groups[gID].mockIdxs
+	pos := sort.Search(len(idxs), func(p int) bool { return op.mocks[idxs[p]].at >= rw.start })
+	for ; pos < len(idxs); pos++ {
+		mIdx := idxs[pos]
+		if op.mocks[mIdx].at > rw.end {
+			break
+		}
+		if op.forcedOwnerOf(int(mIdx)) == w {
+			return true
 		}
 	}
 	return false
