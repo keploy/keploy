@@ -1236,20 +1236,30 @@ func TestStrictHTTP_MockReplay_FourCasesAndMarkedNoise(t *testing.T) {
 				}
 			}
 
-			// Case 2: another token on unmarked Authorization -> REFUSED (502).
+			// Case 2: rotated login header on own recording (e.g. AWS SigV4 or renewed
+			// JWT/session token) is answered as on 3.13.23 when no exact-header own
+			// recording exists, while an exact-header own recording is preferred when present.
 			rawOtherTok := makeRawReq(http.MethodPost, "api.local", "/orders", "application/json",
 				`{"item":"book1","id":"550e8400-e29b-41d4-a716-446655440000","day":"2026-12-25","tags":["a","b"]}`,
 				map[string]string{"Authorization": "Bearer token-bob-2222222222"})
-			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawOtherTok); st != http.StatusBadGateway {
-				t.Fatalf("case 2 (another token): mock replay must refuse (502), got %d %q", st, b)
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawOtherTok); st != http.StatusOK || b != `{"from":"t1-exact"}` {
+				t.Fatalf("case 2 (rotated login header on own recording): got %d %q, want 200 t1-exact", st, b)
 			}
 
 			// Positive control: exact byte-for-byte call on own recording -> SERVED (200).
+			mT1Exact2 := makeDynHTTPMock("mr-t1-exact-2", http.MethodPost, "api.local", "/orders", "application/json",
+				`{"item":"book1","id":"550e8400-e29b-41d4-a716-446655440000","day":"2026-12-25","tags":["a","b"]}`,
+				`{"from":"t1-exact-2"}`, recAt.Add(500*time.Microsecond))
+			mT1Exact2.Spec.HTTPReq.Header["Authorization"] = "Bearer token-alice-1111111111"
+			mT1Exact2.Spec.Metadata = map[string]string{"keploy_test_id": "test-1"}
+			mT1Exact2.TestModeInfo.IsFiltered = true
+			mT1Exact2.TestModeInfo.Lifetime = models.LifetimePerTest
+			mm.ServeExactTest("test-1", []*models.Mock{mT1Exact2, mT1Only, mT1Marked})
 			rawExact := makeRawReq(http.MethodPost, "api.local", "/orders", "application/json",
 				`{"item":"book1","id":"550e8400-e29b-41d4-a716-446655440000","day":"2026-12-25","tags":["a","b"]}`,
 				map[string]string{"Authorization": "Bearer token-alice-1111111111"})
-			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawExact); st != http.StatusOK || b != `{"from":"t1-exact"}` {
-				t.Fatalf("positive exact own recording: got %d %q, want 200 t1-exact", st, b)
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawExact); st != http.StatusOK || b != `{"from":"t1-exact-2"}` {
+				t.Fatalf("positive exact own recording: got %d %q, want 200 t1-exact-2", st, b)
 			}
 
 			// Positive control: learned/marked noise excused, unmarked field on same mock still refused.
@@ -1283,6 +1293,108 @@ func TestStrictHTTP_MockReplay_FourCasesAndMarkedNoise(t *testing.T) {
 			viewNew := &scopedMockDb{MockMemDb: mm, pid: 70003, live: true}
 			if st, b, _ := sendDynamicRawHTTP(t, h, viewNew, rawT1FromT2); st != http.StatusBadGateway {
 				t.Fatalf("case 4 (new test without recording): must refuse (502), got %d %q", st, b)
+			}
+		})
+	}
+}
+
+func makeRawNoonJWT(headerJSON, payloadJSON, sigB64 string) string {
+	enc := base64.RawURLEncoding.EncodeToString
+	return enc([]byte(headerJSON)) + "." + enc([]byte(payloadJSON)) + "." + sigB64
+}
+
+func TestStrictHTTP_K3_StartupBodyTokenLogin(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	recAt := now.Add(-24 * time.Hour)
+	hdr := `{"alg":"RS256","kid":"k8s-sa-key-1","typ":"JWT"}`
+	recJWT := makeRawNoonJWT(hdr,
+		`{"aud":["https://kubernetes.default.svc"],"exp":1766700000,"iat":1766696400,"iss":"https://kubernetes.default.svc","jti":"rec-jti-1111","kubernetes.io":{"namespace":"gotls-app","pod":{"name":"bao-app-old-1111","uid":"11111111-1111-4111-8111-111111111111"},"serviceaccount":{"name":"bao-app","uid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}},"nbf":1766696400,"sub":"system:serviceaccount:gotls-app:bao-app"}`,
+		"c2lnbmF0dXJlLXJlY29yZGVkLTAxMjM0NTY3ODlhYmNkZWY")
+	liveJWT := makeRawNoonJWT(hdr,
+		`{"aud":["https://kubernetes.default.svc"],"exp":1766790000,"iat":1766786400,"iss":"https://kubernetes.default.svc","jti":"live-jti-2222","kubernetes.io":{"namespace":"gotls-app","pod":{"name":"bao-app-rpl-2222","uid":"22222222-2222-4222-8222-222222222222"},"serviceaccount":{"name":"bao-app","uid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}},"nbf":1766786400,"sub":"system:serviceaccount:gotls-app:bao-app"}`,
+		"c2lnbmF0dXJlLWxpdmUtOTg3NjU0MzIxMGZlZGNiYTk4NzY")
+
+	for _, proven := range []string{"0", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+			h := httpint.New(zap.NewNop())
+
+			// Startup (before test 1, outside every test window) PUT /v1/auth/kubernetes/login
+			// with a fresh Kubernetes SA JWT in the JSON body (both old recording style without
+			// TestWindows and new recording style with a later test window).
+			for _, layout := range []string{"old_recording_session_only", "outside_before_test_1"} {
+				t.Run(layout, func(t *testing.T) {
+					m := makeDynHTTPMock("k3-vault-login", http.MethodPut, "bao.gotls-app.svc.cluster.local:8200",
+						"/v1/auth/kubernetes/login", "application/json",
+						fmt.Sprintf(`{"jwt":%q,"role":"bao-app"}`, recJWT),
+						`{"auth":{"client_token":"hvs.synthetic-token-123"}}`, recAt)
+					m.Spec.HTTPReq.URL = "https://bao.gotls-app.svc.cluster.local:8200/v1/auth/kubernetes/login"
+					if layout == "old_recording_session_only" {
+						m.TestModeInfo.IsFiltered = false
+						m.TestModeInfo.Lifetime = models.LifetimeSession
+					} else {
+						m.TestModeInfo.IsFiltered = true
+						m.TestModeInfo.Lifetime = models.LifetimePerTest
+					}
+					mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+					wireRecordedAllForTest(mm, []*models.Mock{m})
+					if layout == "old_recording_session_only" {
+						mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, recAt.Add(time.Hour))
+					} else {
+						mm.SetMocksWithWindow([]*models.Mock{m}, nil, models.BaseTime, recAt.Add(time.Hour))
+						mm.SeedRecordedWindows([]models.TestWindow{
+							{TestCase: "test-1", Start: recAt.Add(30 * time.Second), End: recAt.Add(40 * time.Second)},
+						})
+					}
+					rawLive := makeRawReq(http.MethodPut, "bao.gotls-app.svc.cluster.local:8200",
+						"/v1/auth/kubernetes/login", "application/json",
+						fmt.Sprintf(`{"jwt":%q,"role":"bao-app"}`, liveJWT), nil)
+					st, b, _ := sendDynamicRawHTTP(t, h, mm, rawLive)
+					if st != http.StatusOK || !strings.Contains(b, "hvs.synthetic-token-123") {
+						t.Fatalf("K3 HTTP/1.1 startup login (%s, proven=%s): got %d %q, want 200 vault token", layout, proven, st, b)
+					}
+				})
+			}
+
+			// Also verify AWS STS AssumeRoleWithWebIdentity (form body WebIdentityToken)
+			// and Google/Azure OAuth token exchange (form body subject_token / client_assertion).
+			for _, tc := range []struct {
+				name, method, host, path, ct, recBody, liveBody, resp string
+			}{
+				{
+					name: "aws_sts_web_identity_form", method: http.MethodPost, host: "sts.amazonaws.com", path: "/",
+					ct:       "application/x-www-form-urlencoded",
+					recBody:  "Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fapp&RoleSessionName=app&Version=2011-06-15&WebIdentityToken=" + recJWT,
+					liveBody: "Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fapp&RoleSessionName=app&Version=2011-06-15&WebIdentityToken=" + liveJWT,
+					resp:     `<AssumeRoleWithWebIdentityResponse/>`,
+				},
+				{
+					name: "azure_workload_identity_form", method: http.MethodPost, host: "login.microsoftonline.com", path: "/tenant-1/oauth2/v2.0/token",
+					ct:       "application/x-www-form-urlencoded",
+					recBody:  "client_assertion=" + recJWT + "&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_id=cid-1&grant_type=client_credentials&scope=api%3A%2F%2Fapp%2F.default",
+					liveBody: "client_assertion=" + liveJWT + "&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_id=cid-1&grant_type=client_credentials&scope=api%3A%2F%2Fapp%2F.default",
+					resp:     `{"access_token":"az.tok"}`,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					m := makeDynHTTPMock("k3-"+tc.name, tc.method, tc.host, tc.path, tc.ct, tc.recBody, tc.resp, recAt)
+					m.TestModeInfo.IsFiltered = false
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+					wireRecordedAllForTest(mm, []*models.Mock{m})
+					mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, recAt.Add(time.Hour))
+					raw := makeRawReq(tc.method, tc.host, tc.path, tc.ct, tc.liveBody, nil)
+					st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+					if st != http.StatusOK || b != tc.resp {
+						t.Fatalf("K3 HTTP/1.1 %s (proven=%s): got %d %q, want 200 %s", tc.name, proven, st, b, tc.resp)
+					}
+				})
 			}
 		})
 	}

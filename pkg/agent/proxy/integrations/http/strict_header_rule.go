@@ -3,7 +3,6 @@ package http
 import (
 	"context"
 	nethttp "net/http"
-	"sort"
 	"strings"
 	"time"
 
@@ -544,33 +543,7 @@ func (h *HTTP) filterLoginWallFits(
 	mockDb integrations.MockMemDb,
 	n strictNoise,
 ) ([]*models.Mock, []string, models.LoginReadTier) {
-	if len(fits) == 0 || input == nil || mockDb == nil || isDryMatch(ctx) {
-		return fits, nil, models.LoginReadTierRefused
-	}
-	if integrations.MockReplaySession(mockDb) {
-		var kept []*models.Mock
-		var refusedHeaders []string
-		seenRef := make(map[string]struct{}, 2)
-		for _, m := range fits {
-			diffs := loginHeaderDiffsFor(input, m, n)
-			if len(diffs) == 0 {
-				kept = append(kept, m)
-				continue
-			}
-			for _, d := range diffs {
-				if _, dup := seenRef[d.Header]; !dup {
-					seenRef[d.Header] = struct{}{}
-					refusedHeaders = append(refusedHeaders, d.Header)
-				}
-			}
-		}
-		if len(kept) == 0 {
-			sort.Strings(refusedHeaders)
-			return nil, refusedHeaders, models.LoginReadTierRefused
-		}
-		return kept, nil, models.LoginReadTierRefused
-	}
-	if provenswitch.On() {
+	if len(fits) == 0 || input == nil || mockDb == nil || isDryMatch(ctx) || provenswitch.On() || integrations.MockReplaySession(mockDb) {
 		return fits, nil, models.LoginReadTierRefused
 	}
 	if outsideCall, ok := outsideTestPinned(ctx); ok && outsideCall {
