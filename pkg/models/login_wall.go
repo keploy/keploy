@@ -2,6 +2,8 @@ package models
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"sort"
 	"strings"
 	"time"
@@ -51,8 +53,7 @@ func IsLoginWallHeader(name string) bool {
 }
 
 // LoadBalancerCookieNames is the closed list of lowercased load-balancer
-// stickiness cookies excluded from login-wall cookie comparisons. Any cookie
-// name outside this list counts as a login cookie.
+// stickiness cookies excluded from login-wall cookie comparisons.
 var LoadBalancerCookieNames = []string{
 	"awsalb",
 	"awsalbcors",
@@ -61,6 +62,12 @@ var LoadBalancerCookieNames = []string{
 	"gclb",
 	"arraffinity",
 	"arraffinitysamesite",
+	"serverid",
+	"routeid",
+	"ingresscookie",
+	"jsessionid_lb",
+	"cf_clearance",
+	"__cf_bm",
 }
 
 var loadBalancerCookieSet = func() map[string]struct{} {
@@ -74,20 +81,100 @@ var loadBalancerCookieSet = func() map[string]struct{} {
 // IsLoadBalancerCookieName reports whether cookieName (case-insensitive,
 // trimmed) is on the closed load-balancer cookie exclusion list.
 func IsLoadBalancerCookieName(cookieName string) bool {
-	_, ok := loadBalancerCookieSet[strings.ToLower(strings.TrimSpace(cookieName))]
-	return ok
+	n := strings.ToLower(strings.TrimSpace(cookieName))
+	if _, ok := loadBalancerCookieSet[n]; ok {
+		return true
+	}
+	return strings.HasPrefix(n, "bigipserver")
 }
 
-// NormalizeLoginWallCookie strips closed-list load-balancer stickiness cookies
-// from a Cookie header value while keeping every other cookie intact.
-// Returns "" if no non-LB cookie remains.
+// AnalyticsCookieNames is the closed list of well-known analytics, telemetry,
+// and consent cookies excluded from login-wall cookie comparisons so a changed
+// analytics cookie never makes a request look like another user.
+var AnalyticsCookieNames = []string{
+	"_ga",
+	"_gid",
+	"_gat",
+	"_gcl_au",
+	"_gcl_aw",
+	"_fbp",
+	"_fbc",
+	"ajs_anonymous_id",
+	"ajs_user_id",
+	"optimizelyenduserid",
+	"_clck",
+	"_clsk",
+	"hubspotutk",
+	"__hstc",
+	"__hssc",
+	"__hsfp",
+	"optanonconsent",
+	"cookieconsent",
+	"_pin_unauth",
+	"_tt_enable_cookie",
+	"_ttp",
+	"_mkto_trk",
+	"mbox",
+	"s_cc",
+	"s_sq",
+}
+
+var analyticsCookieSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(AnalyticsCookieNames))
+	for _, c := range AnalyticsCookieNames {
+		m[c] = struct{}{}
+	}
+	return m
+}()
+
+var analyticsCookiePrefixes = []string{
+	"_ga_",
+	"_gat_",
+	"_hj",
+	"amplitude_id",
+	"mp_",
+	"intercom-",
+	"_uet",
+	"ph_",
+	"amcv_",
+	"amcvs_",
+	"analytics_",
+}
+
+// IsAnalyticsCookieName reports whether cookieName (case-insensitive, trimmed)
+// is a well-known analytics, telemetry, or consent cookie excluded from
+// login-wall identity comparisons.
+func IsAnalyticsCookieName(cookieName string) bool {
+	n := strings.ToLower(strings.TrimSpace(cookieName))
+	if n == "" {
+		return false
+	}
+	if _, ok := analyticsCookieSet[n]; ok {
+		return true
+	}
+	for _, pfx := range analyticsCookiePrefixes {
+		if strings.HasPrefix(n, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeLoginWallCookie strips closed-list load-balancer stickiness and
+// analytics/consent cookies from a Cookie header value while keeping every
+// session/auth cookie intact in canonical sorted order.
+// Returns "" if no non-LB, non-analytics cookie remains.
 func NormalizeLoginWallCookie(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
 	parts := strings.Split(raw, ";")
-	kept := make([]string, 0, len(parts))
+	type kv struct {
+		key string
+		raw string
+	}
+	kept := make([]kv, 0, len(parts))
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		if p == "" {
@@ -97,15 +184,183 @@ func NormalizeLoginWallCookie(raw string) string {
 		if eq := strings.IndexByte(p, '='); eq >= 0 {
 			name = strings.TrimSpace(p[:eq])
 		}
-		if IsLoadBalancerCookieName(name) {
+		if IsLoadBalancerCookieName(name) || IsAnalyticsCookieName(name) {
 			continue
 		}
-		kept = append(kept, p)
+		kept = append(kept, kv{key: strings.ToLower(name), raw: p})
 	}
 	if len(kept) == 0 {
 		return ""
 	}
-	return strings.Join(kept, "; ")
+	if len(kept) > 1 {
+		sort.Slice(kept, func(i, j int) bool {
+			if kept[i].key != kept[j].key {
+				return kept[i].key < kept[j].key
+			}
+			return kept[i].raw < kept[j].raw
+		})
+	}
+	out := make([]string, len(kept))
+	for i, k := range kept {
+		out[i] = k.raw
+	}
+	return strings.Join(out, "; ")
+}
+
+// ReadableLoginUser extracts a readable user/principal name from a structured
+// login header (JWT sub/client_id/email, HTTP Basic username, or static AWS
+// SigV4 access key ID). Returns "" for opaque tokens, cookies, masked values,
+// or temporary STS keys (ASIA*).
+func ReadableLoginUser(lowerHeader, rawVal string) string {
+	v := strings.TrimSpace(rawVal)
+	if v == "" || LooksMaskedLoginValue(v) {
+		return ""
+	}
+	if lowerHeader == "cookie" || IsTenantWallHeader(lowerHeader) {
+		return ""
+	}
+	low := strings.ToLower(v)
+	if strings.HasPrefix(low, "basic ") {
+		enc := strings.TrimSpace(v[6:])
+		dec, err := base64.StdEncoding.DecodeString(enc)
+		if err != nil {
+			dec, err = base64.RawStdEncoding.DecodeString(enc)
+		}
+		if err == nil {
+			if user, _, ok := strings.Cut(string(dec), ":"); ok && strings.TrimSpace(user) != "" {
+				return "basic:" + strings.TrimSpace(user)
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(low, "aws4-hmac-sha256 ") {
+		if idx := strings.Index(v, "Credential="); idx >= 0 {
+			rest := v[idx+len("Credential="):]
+			if slash := strings.IndexByte(rest, '/'); slash > 0 {
+				akid := strings.TrimSpace(rest[:slash])
+				if akid != "" && !strings.HasPrefix(akid, "ASIA") {
+					return "sigv4:" + akid
+				}
+			}
+		}
+		return ""
+	}
+	tok := v
+	if strings.HasPrefix(low, "bearer ") {
+		tok = strings.TrimSpace(v[7:])
+	}
+	if strings.Count(tok, ".") == 2 {
+		parts := strings.Split(tok, ".")
+		if len(parts) == 3 && len(parts[0]) > 0 && len(parts[1]) > 0 && len(parts[2]) > 0 {
+			payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+			if err != nil {
+				payload, err = base64.URLEncoding.DecodeString(parts[1])
+			}
+			if err == nil && len(payload) > 2 && payload[0] == '{' {
+				var claims map[string]any
+				if json.Unmarshal(payload, &claims) == nil {
+					var user string
+					for _, ck := range []string{"sub", "client_id", "azp", "email", "preferred_username", "upn"} {
+						if s, ok := claims[ck].(string); ok && strings.TrimSpace(s) != "" {
+							user = strings.TrimSpace(s)
+							break
+						}
+					}
+					if user != "" {
+						iss, _ := claims["iss"].(string)
+						return "jwt:" + strings.TrimSpace(iss) + ":" + user
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// SameReadableLoginUser reports whether recRaw and liveRaw both carry readable
+// user identities and name the same user.
+func SameReadableLoginUser(lowerHeader, recRaw, liveRaw string) bool {
+	lu := ReadableLoginUser(lowerHeader, liveRaw)
+	if lu == "" {
+		return false
+	}
+	ru := ReadableLoginUser(lowerHeader, recRaw)
+	return ru != "" && lu == ru
+}
+
+// HasDifferentReadableLoginUser reports whether recRaw and liveRaw both carry
+// readable user identities (e.g. JWT sub, HTTP Basic user, static SigV4 key)
+// and name DIFFERENT users.
+func HasDifferentReadableLoginUser(lowerHeader, recRaw, liveRaw string) bool {
+	lu := ReadableLoginUser(lowerHeader, liveRaw)
+	if lu == "" {
+		return false
+	}
+	ru := ReadableLoginUser(lowerHeader, recRaw)
+	return ru != "" && lu != ru
+}
+
+// SameLoginHeaders reports whether liveLower and recLower carry the same
+// normalized login, session-cookie, API-key, and tenant header values (outside
+// noise headers, LB/analytics cookies, masked credentials, and same-user
+// refreshed identities).
+func SameLoginHeaders(liveLower, recLower map[string]string, isNoise func(lowerHeader string) bool, isMaskedOrSameUser func(lowerHeader, recRaw, liveRaw string) bool) bool {
+	for k, liveRaw := range liveLower {
+		if !IsLoginWallHeader(k) {
+			continue
+		}
+		if isNoise != nil && isNoise(k) {
+			continue
+		}
+		liveNorm := NormalizeLoginWallValue(k, liveRaw)
+		if liveNorm == "" {
+			continue
+		}
+		recRaw, ok := recLower[k]
+		if !ok {
+			if isMaskedOrSameUser != nil && isMaskedOrSameUser(k, "", liveRaw) {
+				continue
+			}
+			return false
+		}
+		recNorm := NormalizeLoginWallValue(k, recRaw)
+		if recNorm == "" {
+			if isMaskedOrSameUser != nil && isMaskedOrSameUser(k, recRaw, liveRaw) {
+				continue
+			}
+			return false
+		}
+		if liveNorm == recNorm {
+			continue
+		}
+		if isMaskedOrSameUser != nil && isMaskedOrSameUser(k, recRaw, liveRaw) {
+			continue
+		}
+		if SameReadableLoginUser(k, recRaw, liveRaw) {
+			continue
+		}
+		return false
+	}
+	for k, recRaw := range recLower {
+		if !IsLoginWallHeader(k) {
+			continue
+		}
+		if isNoise != nil && isNoise(k) {
+			continue
+		}
+		if _, present := liveLower[k]; present {
+			continue
+		}
+		recNorm := NormalizeLoginWallValue(k, recRaw)
+		if recNorm == "" {
+			continue
+		}
+		if isMaskedOrSameUser != nil && isMaskedOrSameUser(k, recRaw, "") {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // LooksMaskedLoginValue reports whether rawVal carries a conventional
@@ -494,6 +749,16 @@ func (idx *LoginWallIndex) Evaluate(q LoginWallQuery) (refused bool, refusedHead
 		if q.IsMaskedOrSameUser != nil && q.IsMaskedOrSameUser(k, recRaw, liveRaw) {
 			continue
 		}
+		if SameReadableLoginUser(k, recRaw, liveRaw) {
+			continue
+		}
+
+		// Readable user identities that name different users (JWT sub, HTTP
+		// Basic username, static SigV4 key) are never a renewal.
+		if HasDifferentReadableLoginUser(k, recRaw, liveRaw) {
+			refusedHeaders = append(refusedHeaders, k)
+			continue
+		}
 
 		// Tenant headers with live present in the set stay a hard wall.
 		if IsTenantWallHeader(k) {
@@ -534,6 +799,224 @@ func (idx *LoginWallIndex) Evaluate(q LoginWallQuery) (refused bool, refusedHead
 		return false, nil
 	}
 	return true, refusedHeaders
+}
+
+// LoginReadTier ranks a candidate recording for a READ inside an open test:
+//
+//	1 = unused, own window, same login
+//	2 = unused, own window, other login qualifying as a renewal (with notice)
+//	3 = used, own window (or previously served to this live call), same login
+//	4 = other candidate permitted by the cross-test login wall
+//	0 = refused / ineligible
+type LoginReadTier int
+
+const (
+	LoginReadTierRefused       LoginReadTier = 0
+	LoginReadTierOwnUnusedSame LoginReadTier = 1
+	LoginReadTierOwnRenewal    LoginReadTier = 2
+	LoginReadTierOwnRepeatSame LoginReadTier = 3
+	LoginReadTierFallbackWall  LoginReadTier = 4
+)
+
+// LoginReadQuery carries the per-candidate inputs to ClassifyLoginReadCandidate
+// and IsInTestRenewal.
+type LoginReadQuery struct {
+	Host                     string
+	OpenTest                 string
+	OwnedByOpenTest          bool
+	Concurrent               bool
+	Used                     bool
+	ServedToLiveKey          bool
+	IsWrite                  bool
+	LiveLower                map[string]string
+	RecLower                 map[string]string
+	MatchedKeys              []string
+	IsNoise                  func(lowerHeader string) bool
+	IsMaskedOrSameUser       func(lowerHeader, recRaw, liveRaw string) bool
+	HasDifferentReadableUser func(lowerHeader, recRaw, liveRaw string) bool
+	LiveInOpenTestInbound    func(rawVal, normVal string) bool
+}
+
+// IsInTestRenewal reports whether an unused, own-window recording carrying a
+// different login qualifies as a renewal of q.LiveLower:
+//   - never for tenant headers;
+//   - never when both logins carry readable user identities that differ (e.g.
+//     JWT sub, HTTP Basic user, static SigV4 key);
+//   - never when the live login came straight from the open test's inbound
+//     request;
+//   - the candidate's login starts strictly later than the live login's last
+//     recorded use (the old value never comes back in the whole recording),
+//     AND either both values appeared in the open test's own window (mid-test
+//     renewal in a short or long recording) or both values satisfy the
+//     strictly-sequential >=3-test renewal rule.
+func (idx *LoginWallIndex) IsInTestRenewal(q LoginReadQuery) bool {
+	if idx == nil || !q.OwnedByOpenTest || q.Concurrent || q.Used {
+		return false
+	}
+	if len(q.LiveLower) == 0 || len(q.RecLower) == 0 {
+		return false
+	}
+	normHost := NormalizeLoginWallHost(q.Host)
+	openIdx := -1
+	if q.OpenTest != "" && idx.sched != nil {
+		if wi, ok := idx.sched.IndexOfTest(q.OpenTest); ok {
+			openIdx = wi
+		}
+	}
+	keys := q.MatchedKeys
+	if keys == nil {
+		keys = idx.MatchingLiveHeaders(q.Host, q.LiveLower, q.IsNoise)
+	}
+	matchedSet := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		matchedSet[k] = struct{}{}
+	}
+	anyDiffering := false
+	for k, liveRaw := range q.LiveLower {
+		if !IsLoginWallHeader(k) {
+			continue
+		}
+		if q.IsNoise != nil && q.IsNoise(k) {
+			continue
+		}
+		liveNorm := NormalizeLoginWallValue(k, liveRaw)
+		if liveNorm == "" {
+			continue
+		}
+		recRaw, ok := q.RecLower[k]
+		if !ok {
+			return false
+		}
+		recNorm := NormalizeLoginWallValue(k, recRaw)
+		if recNorm == "" || liveNorm == recNorm {
+			continue
+		}
+		if q.IsMaskedOrSameUser != nil && q.IsMaskedOrSameUser(k, recRaw, liveRaw) {
+			continue
+		}
+		if SameReadableLoginUser(k, recRaw, liveRaw) {
+			continue
+		}
+		if HasDifferentReadableLoginUser(k, recRaw, liveRaw) ||
+			(q.HasDifferentReadableUser != nil && q.HasDifferentReadableUser(k, recRaw, liveRaw)) {
+			return false
+		}
+		if IsTenantWallHeader(k) {
+			return false
+		}
+		anyDiffering = true
+		if _, inSet := matchedSet[k]; !inSet {
+			// Live login stands nowhere in the recording: fresh token at replay.
+			continue
+		}
+		if q.LiveInOpenTestInbound != nil && q.LiveInOpenTestInbound(strings.TrimSpace(liveRaw), liveNorm) {
+			return false
+		}
+		liveHash := sha256.Sum256([]byte(liveNorm))
+		recHash := sha256.Sum256([]byte(recNorm))
+		liveStats := idx.lookupStats(normHost, k, liveHash)
+		recStats := idx.lookupStats(normHost, k, recHash)
+		if liveStats == nil || recStats == nil {
+			return false
+		}
+		if liveStats.maxReqTime.IsZero() || recStats.minReqTime.IsZero() || !liveStats.maxReqTime.Before(recStats.minReqTime) {
+			return false
+		}
+		inSameOpenWindow := false
+		if openIdx >= 0 {
+			_, liveInOpen := liveStats.windowIndices[openIdx]
+			_, recInOpen := recStats.windowIndices[openIdx]
+			inSameOpenWindow = liveInOpen && recInOpen
+		}
+		if !inSameOpenWindow && !idx.strictlySequential(normHost, k, liveHash, recHash) {
+			return false
+		}
+	}
+	return anyDiffering
+}
+
+// ClassifyLoginReadCandidate implements the shared 4-tier login order for
+// calls inside an open test across HTTP/1.1, HTTP/2, and gRPC:
+//  1. Unused, own non-concurrent window, same login (Tier 1).
+//  2. Unused, own non-concurrent window, other login qualifying as a renewal
+//     (Tier 2, caller emits one notice).
+//  3. Used, own window or previously served to this live call, same login
+//     (Tier 3, reads only; writes never repeat through Tier 3).
+//  4. Everything else evaluated by the cross-test login wall (Tier 4 or 0).
+//
+// When the live login stands nowhere in the recording (every token new at
+// replay), nothing is walled and unused own recordings stay ahead of repeats.
+func (idx *LoginWallIndex) ClassifyLoginReadCandidate(q LoginReadQuery) (LoginReadTier, []string) {
+	sameLogin := SameLoginHeaders(q.LiveLower, q.RecLower, q.IsNoise, q.IsMaskedOrSameUser)
+	ownExclusive := q.OwnedByOpenTest && !q.Concurrent
+
+	// Never treat two different readable users (JWT sub, Basic user, static
+	// SigV4 key) as the same user or a renewal, even when the live token is fresh.
+	for k, liveRaw := range q.LiveLower {
+		if !IsLoginWallHeader(k) || (q.IsNoise != nil && q.IsNoise(k)) {
+			continue
+		}
+		recRaw, ok := q.RecLower[k]
+		if !ok {
+			continue
+		}
+		if q.IsMaskedOrSameUser != nil && q.IsMaskedOrSameUser(k, recRaw, liveRaw) {
+			continue
+		}
+		if HasDifferentReadableLoginUser(k, recRaw, liveRaw) ||
+			(q.HasDifferentReadableUser != nil && q.HasDifferentReadableUser(k, recRaw, liveRaw)) {
+			return LoginReadTierRefused, []string{k}
+		}
+	}
+
+	if !q.Used {
+		if ownExclusive && sameLogin {
+			return LoginReadTierOwnUnusedSame, nil
+		}
+		keys := q.MatchedKeys
+		if keys == nil && idx != nil {
+			keys = idx.MatchingLiveHeaders(q.Host, q.LiveLower, q.IsNoise)
+		}
+		if ownExclusive && len(keys) == 0 {
+			// Live login stands nowhere in the recording: preserve normal
+			// own-unused precedence before any repeat.
+			return LoginReadTierOwnUnusedSame, nil
+		}
+		if ownExclusive && idx != nil {
+			qCopy := q
+			qCopy.MatchedKeys = keys
+			if idx.IsInTestRenewal(qCopy) {
+				return LoginReadTierOwnRenewal, nil
+			}
+		}
+		if idx != nil {
+			refused, hdrs := idx.Evaluate(LoginWallQuery{
+				Host:                  q.Host,
+				OpenTest:              q.OpenTest,
+				OwnedByOpenTest:       ownExclusive,
+				LiveLower:             q.LiveLower,
+				RecLower:              q.RecLower,
+				MatchedKeys:           keys,
+				IsNoise:               q.IsNoise,
+				IsMaskedOrSameUser:    q.IsMaskedOrSameUser,
+				LiveInOpenTestInbound: q.LiveInOpenTestInbound,
+			})
+			if refused {
+				return LoginReadTierRefused, hdrs
+			}
+		}
+		return LoginReadTierFallbackWall, nil
+	}
+
+	// Used candidate: repeat allowed ONLY for reads with the same login on the
+	// open test's own (or previously served to this exact live call) recording.
+	if q.IsWrite {
+		return LoginReadTierRefused, nil
+	}
+	if sameLogin && (ownExclusive || q.ServedToLiveKey) {
+		return LoginReadTierOwnRepeatSame, nil
+	}
+	return LoginReadTierRefused, nil
 }
 
 // FormatLoginWallRefusalReason returns a secret-safe refusal message naming
