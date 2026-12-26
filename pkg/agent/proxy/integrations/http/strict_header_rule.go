@@ -572,6 +572,16 @@ func (h *HTTP) filterLoginWallFits(
 	isNoise := func(lk string) bool {
 		return n.header[lk] || len(n.headerPats[lk]) > 0
 	}
+	hasLoginWallLiveHeader := false
+	for lk := range liveH {
+		if models.IsLoginWallHeader(lk) && !isNoise(lk) {
+			hasLoginWallLiveHeader = true
+			break
+		}
+	}
+	if !hasLoginWallLiveHeader {
+		return fits, nil, models.LoginReadTierRefused
+	}
 	host := live.host
 	if host == "" {
 		host = liveHost(input)
