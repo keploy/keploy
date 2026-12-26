@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"syscall"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -378,6 +379,7 @@ func (p *Proxy) canaryStopped(ctx context.Context) bool {
 // keepEarly keeps a connection the canary accepted before its own, for the
 // accept loop.
 func (p *Proxy) keepEarly(c net.Conn) {
+	p.noteAcceptedArrival(c, time.Now(), p.openExactTestForConn(c))
 	p.earlyMu.Lock()
 	defer p.earlyMu.Unlock()
 	p.early = append(p.early, c)
@@ -405,6 +407,7 @@ func (p *Proxy) closeEarly() {
 	p.earlyMu.Lock()
 	defer p.earlyMu.Unlock()
 	for _, c := range p.early {
+		p.deleteAcceptedArrival(c)
 		_ = c.Close()
 	}
 	p.early = nil
