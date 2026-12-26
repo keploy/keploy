@@ -3513,8 +3513,8 @@ func TestOutsideToInsideClockMismatch_NaiveLocalDSTTransition(t *testing.T) {
 			t.Fatal("expected cross-zone Berlin DST pin (8, 4) to succeed")
 		}
 		opts := Options{RecordedAt: oct20, Now: dec26, ClockZonePin: pin}
-		if !OutsideToInsideClockMismatchWithOptions("2026-10-20 10:00:00", oct20, "2026-12-26 09:00:05", dec26, opts) {
-			t.Fatal("expected conflicting (0, -4) naive timestamp to be refused when (8, 4) is pinned")
+		if !OutsideToInsideClockMismatchWithOptions("2026-10-20 15:30:00", oct20, "2026-12-26 10:00:05", dec26, opts) {
+			t.Fatal("expected conflicting (+22, 0) naive timestamp to be refused when (8, 4) is pinned")
 		}
 	})
 }
