@@ -7,7 +7,7 @@ import "testing"
 // download` copies another service's generated schema verbatim rather than
 // regenerating it. A provider on an older keploy and a consumer on a newer one
 // therefore hold both spellings of the same field, and scoring that as a
-// mismatch reports the mock as MISSED for a single-property schema.
+// mismatch drops a single-property score to 0, which reports the mock as FAILED.
 func TestSameSchemaType(t *testing.T) {
 	tests := []struct {
 		name string

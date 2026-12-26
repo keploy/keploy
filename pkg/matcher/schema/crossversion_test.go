@@ -43,9 +43,10 @@ func docWith(op *models.Operation) models.OpenAPI {
 // where a consumer on a newer keploy generates {"type":"integer"} for the same
 // field. `keploy contract download` copies the provider's schema verbatim rather
 // than regenerating it, so both spellings legitimately coexist. Scoring that as
-// a mismatch reports the mock MISSED - a false failure caused purely by version
-// skew, and it bites request bodies first because compareRequestBodies gates the
-// candidate before scoring ever runs.
+// a mismatch drops a single-property score to 0, which reports the mock as
+// FAILED - a false failure caused purely by version skew, and it bites request
+// bodies first because compareRequestBodies gates the candidate before scoring
+// ever runs.
 func TestMatch_IntegerNumberSkewStillMatches(t *testing.T) {
 	tests := []struct {
 		name      string
