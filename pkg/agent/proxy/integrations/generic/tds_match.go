@@ -14,12 +14,15 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 type tdsRPCParam struct {
 	name   string
 	isNull bool
+	isGUID bool
 	val    string
 }
 
@@ -231,6 +234,10 @@ func formatTDSDecimal(sign byte, magLE []byte, scale byte) string {
 }
 
 func parseTDSRPCRequest(payload []byte) (tdsRPCRequest, bool) {
+	return parseTDSRPCRequestOpts(payload, false)
+}
+
+func parseTDSRPCRequestOpts(payload []byte, stopAtBatchSep bool) (tdsRPCRequest, bool) {
 	rpcBody := skipTDSAllHeaders(payload)
 	if len(rpcBody) < 6 {
 		return tdsRPCRequest{}, false
@@ -270,6 +277,9 @@ func parseTDSRPCRequest(payload []byte) (tdsRPCRequest, bool) {
 	}
 
 	for pos < len(rpcBody) {
+		if stopAtBatchSep && len(req.params) > 0 && (rpcBody[pos] == 0xFF || rpcBody[pos] == 0xFE) {
+			return req, true
+		}
 		pNameLen := int(rpcBody[pos])
 		pos++
 		if pos+pNameLen*2+2 > len(rpcBody) {
@@ -372,6 +382,7 @@ func parseTDSRPCRequest(payload []byte) (tdsRPCRequest, bool) {
 				p.isNull = true
 			} else if actLen == 16 && pos+16 <= len(rpcBody) {
 				p.val = formatTDSGUID(rpcBody[pos : pos+16])
+				p.isGUID = true
 				pos += 16
 			} else {
 				return tdsRPCRequest{}, false
@@ -709,6 +720,9 @@ func parseTDSRPCRequest(payload []byte) (tdsRPCRequest, bool) {
 					return tdsRPCRequest{}, false
 				}
 				p.val = hex.EncodeToString(rawVal)
+				if len(rawVal) == 16 {
+					p.isGUID = true
+				}
 			}
 		default:
 			return tdsRPCRequest{}, false
@@ -1090,8 +1104,12 @@ func extractTDSSQLParamColumnMapDepth(toks []tdsSQLTok, depth int) (paramCols ma
 				}
 				if toks[p].kind == tdsSQLTokPunct && toks[p].text == ")" {
 					if depth == 0 {
-						if p == itemStart+1 && colIdx < len(cols) {
-							recordTarget(cols[colIdx], itemStart)
+						if colIdx < len(cols) {
+							if p == itemStart+1 {
+								recordTarget(cols[colIdx], itemStart)
+							} else if p == itemStart+2 && toks[itemStart].kind == tdsSQLTokPunct && (toks[itemStart].text == "-" || toks[itemStart].text == "+") {
+								recordTarget(cols[colIdx], itemStart+1)
+							}
 						}
 						p++
 						break
@@ -1101,8 +1119,12 @@ func extractTDSSQLParamColumnMapDepth(toks []tdsSQLTok, depth int) (paramCols ma
 					continue
 				}
 				if depth == 0 && toks[p].kind == tdsSQLTokPunct && toks[p].text == "," {
-					if p == itemStart+1 && colIdx < len(cols) {
-						recordTarget(cols[colIdx], itemStart)
+					if colIdx < len(cols) {
+						if p == itemStart+1 {
+							recordTarget(cols[colIdx], itemStart)
+						} else if p == itemStart+2 && toks[itemStart].kind == tdsSQLTokPunct && (toks[itemStart].text == "-" || toks[itemStart].text == "+") {
+							recordTarget(cols[colIdx], itemStart+1)
+						}
 					}
 					colIdx++
 					p++
@@ -1192,8 +1214,12 @@ func extractTDSSQLParamColumnMapDepth(toks []tdsSQLTok, depth int) (paramCols ma
 				}
 				if toks[vp].kind == tdsSQLTokPunct && toks[vp].text == ")" {
 					if tdepth == 0 {
-						if vp == itemStart+1 && colIdx < len(cols) {
-							recordTarget(cols[colIdx], itemStart)
+						if colIdx < len(cols) {
+							if vp == itemStart+1 {
+								recordTarget(cols[colIdx], itemStart)
+							} else if vp == itemStart+2 && toks[itemStart].kind == tdsSQLTokPunct && (toks[itemStart].text == "-" || toks[itemStart].text == "+") {
+								recordTarget(cols[colIdx], itemStart+1)
+							}
 						}
 						vp++
 						break
@@ -1203,8 +1229,12 @@ func extractTDSSQLParamColumnMapDepth(toks []tdsSQLTok, depth int) (paramCols ma
 					continue
 				}
 				if tdepth == 0 && toks[vp].kind == tdsSQLTokPunct && toks[vp].text == "," {
-					if vp == itemStart+1 && colIdx < len(cols) {
-						recordTarget(cols[colIdx], itemStart)
+					if colIdx < len(cols) {
+						if vp == itemStart+1 {
+							recordTarget(cols[colIdx], itemStart)
+						} else if vp == itemStart+2 && toks[itemStart].kind == tdsSQLTokPunct && (toks[itemStart].text == "-" || toks[itemStart].text == "+") {
+							recordTarget(cols[colIdx], itemStart+1)
+						}
 					}
 					colIdx++
 					vp++
@@ -1227,7 +1257,11 @@ func extractTDSSQLParamColumnMapDepth(toks []tdsSQLTok, depth int) (paramCols ma
 			if len(lhs.text) > 1 && toks[i+1].kind == tdsSQLTokPunct && toks[i+1].text == "=" {
 				argName := lhs.text[1:]
 				if !isTDSPositionalParamName(argName) {
-					recordTarget(argName, i+2)
+					valIdx := i + 2
+					if valIdx+1 < n && toks[valIdx].kind == tdsSQLTokPunct && (toks[valIdx].text == "-" || toks[valIdx].text == "+") {
+						valIdx++
+					}
+					recordTarget(argName, valIdx)
 				}
 			}
 			continue
@@ -1254,7 +1288,11 @@ func extractTDSSQLParamColumnMapDepth(toks []tdsSQLTok, depth int) (paramCols ma
 		}
 		if rhsIdx > 0 && rhsIdx < n {
 			lhsCol := cleanTDSSQLIdent(lhs.text)
-			recordTarget(lhsCol, rhsIdx)
+			valIdx := rhsIdx
+			if valIdx+1 < n && toks[valIdx].kind == tdsSQLTokPunct && (toks[valIdx].text == "-" || toks[valIdx].text == "+") {
+				valIdx++
+			}
+			recordTarget(lhsCol, valIdx)
 			if isEq && rhsIdx+2 < n && toks[rhsIdx].kind == tdsSQLTokWord &&
 				strings.EqualFold(cleanTDSSQLIdent(toks[rhsIdx].text), lhsCol) &&
 				toks[rhsIdx+1].kind == tdsSQLTokPunct &&
@@ -1769,12 +1807,16 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 		if innerSQL, okInner := extractTDSExecSpExecuteSQLInnerSQL(lSQL); okInner {
 			if hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(innerSQL); hasWrite || !hasSel {
 				sess.strictWriteCommand = true
+			} else {
+				sess.tdsReadCommand = true
 			}
-		} else if _, hasWrite := tdsSQLTextHasSelectAndNoWrites(lSQL); hasWrite {
+		} else if hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(lSQL); hasWrite {
 			sess.strictWriteCommand = true
 		} else if toks, okT := tokenizeTDSSQL(lSQL); okT && len(toks) > 0 && toks[0].kind == tdsSQLTokWord &&
 			(strings.EqualFold(toks[0].text, "EXEC") || strings.EqualFold(toks[0].text, "EXECUTE")) {
 			sess.strictWriteCommand = true
+		} else if hasSel {
+			sess.tdsReadCommand = true
 		}
 		return true, matchTDSSQLStatement(sess, rSQL, lSQL)
 	}
@@ -1840,6 +1882,11 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 				if recKnown && !recAmb {
 					execParamCols = recCols
 				}
+				if errL == nil {
+					if isSel, knownSel := tdsEcho.lookupTDSPreparedSelect(sess.tdsRecConnID, int32(liveH)); knownSel && isSel {
+						sess.tdsReadCommand = true
+					}
+				}
 			}
 		}
 	}
@@ -1849,8 +1896,10 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 			paramCols, _ = extractTDSSQLParamColumnMap(stmtToks)
 		}
 		if recRPC.procID != 11 {
-			if _, hasWrite := tdsSQLTextHasSelectAndNoWrites(stmtSQL); hasWrite {
+			if hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(stmtSQL); hasWrite {
 				sess.strictWriteCommand = true
+			} else if hasSel {
+				sess.tdsReadCommand = true
 			}
 		}
 	} else if recRPC.procID == 12 || recRPC.procID == 0 {
@@ -1947,6 +1996,39 @@ func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, g
 			sess.noteEqualLeaf(judgeField, lp.val)
 			continue
 		}
+		if sess.tdsReadCommand && (rp.isGUID || lp.isGUID) {
+			switch sess.checkExistingBinding(rp.val, lp.val) {
+			case bindingMatched:
+				continue
+			case bindingConflict:
+				if sess.isTDSInboundPairMatch(rp.val, lp.val, true) {
+					sess.usedDyn = true
+					sess.dynCount++
+					sess.bindLocal(rp.val, lp.val, true)
+					sess.noteNonDateAppMade(lp.val)
+					continue
+				}
+				if sess.noiseChecker != nil && sess.noiseChecker.IsNoisy(rp.val) {
+					sess.maskedInlineCount++
+					sess.markUnclear(judgeField, "masked_inline_value")
+					continue
+				}
+				return true, refuseGeneric(reasonTDSReadUnboundID, judgeField)
+			}
+			if sess.allowTDSReadUnboundUUID(rp.val, lp.val, true) {
+				sess.usedDyn = true
+				sess.dynCount++
+				sess.bindLocal(rp.val, lp.val, true)
+				sess.noteNonDateAppMade(lp.val)
+				continue
+			}
+			if sess.noiseChecker != nil && sess.noiseChecker.IsNoisy(rp.val) {
+				sess.maskedInlineCount++
+				sess.markUnclear(judgeField, "masked_inline_value")
+				continue
+			}
+			return true, refuseGeneric(reasonTDSReadUnboundID, judgeField)
+		}
 		hasSQLText := stmtIdx >= 0 && stmtIdx < len(liveRPC.params) && !liveRPC.params[stmtIdx].isNull
 		if v := matchTDSParamOrNumber(sess, judgeField, rp.val, lp.val, hasRealCol, hasSQLText); v.isRefused() {
 			return true, v
@@ -1986,4 +2068,555 @@ func noteTDSExactEqualLeaves(sess *dynamicMatchSession, raw []byte) bool {
 		sess.noteEqualLeaf(fieldName, p.val)
 	}
 	return true
+}
+
+func isTDSReadUUIDPair(kind dynamicval.Kind, recVal, liveVal string) bool {
+	return kind == dynamicval.KindUUID ||
+		(isCanonicalUUID36(recVal) && isCanonicalUUID36(liveVal)) ||
+		(dynamicval.IsUUID(recVal) && dynamicval.IsUUID(liveVal)) ||
+		(dynamicval.IsUUIDNoDash(recVal) && dynamicval.IsUUIDNoDash(liveVal))
+}
+
+func formatBigEndianUUID(b []byte) string {
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		binary.BigEndian.Uint32(b[0:4]),
+		binary.BigEndian.Uint16(b[4:6]),
+		binary.BigEndian.Uint16(b[6:8]),
+		binary.BigEndian.Uint16(b[8:10]),
+		b[10:16],
+	)
+}
+
+func parseUUID16BigEndian(u string) ([16]byte, bool) {
+	var out [16]byte
+	var hexBuf [32]byte
+	n := 0
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		if c == '-' {
+			continue
+		}
+		if n >= 32 {
+			return out, false
+		}
+		hexBuf[n] = c
+		n++
+	}
+	if n != 32 {
+		return out, false
+	}
+	if _, err := hex.Decode(out[:], hexBuf[:]); err != nil {
+		return out, false
+	}
+	return out, true
+}
+
+func swapUUIDEndian(b [16]byte) [16]byte {
+	var out [16]byte
+	out[0], out[1], out[2], out[3] = b[3], b[2], b[1], b[0]
+	out[4], out[5] = b[5], b[4]
+	out[6], out[7] = b[7], b[6]
+	copy(out[8:], b[8:])
+	return out
+}
+
+func encodeASCIIUTF16LE(s string) []byte {
+	out := make([]byte, len(s)*2)
+	for i := 0; i < len(s); i++ {
+		out[i*2] = s[i]
+	}
+	return out
+}
+
+func (s *dynamicMatchSession) isTDSInboundPairMatch(recVal, liveVal string, isGUID bool) bool {
+	if s == nil || recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	if s.opts.IsInboundPairMatch(recVal, liveVal) {
+		return true
+	}
+	if isCanonicalUUID36(recVal) && isCanonicalUUID36(liveVal) {
+		rLow, lLow := strings.ToLower(recVal), strings.ToLower(liveVal)
+		if (rLow != recVal || lLow != liveVal) && s.opts.IsInboundPairMatch(rLow, lLow) {
+			return true
+		}
+		rUp, lUp := strings.ToUpper(recVal), strings.ToUpper(liveVal)
+		if (rUp != recVal || lUp != liveVal) && s.opts.IsInboundPairMatch(rUp, lUp) {
+			return true
+		}
+	}
+	if isGUID && len(recVal) == 32 && len(liveVal) == 32 {
+		rb, errR := hex.DecodeString(recVal)
+		lb, errL := hex.DecodeString(liveVal)
+		if errR == nil && errL == nil && len(rb) == 16 && len(lb) == 16 {
+			rMixed, lMixed := formatTDSGUID(rb), formatTDSGUID(lb)
+			if s.opts.IsInboundPairMatch(rMixed, lMixed) ||
+				s.opts.IsInboundPairMatch(strings.ToUpper(rMixed), strings.ToUpper(lMixed)) {
+				return true
+			}
+			rBE, lBE := formatBigEndianUUID(rb), formatBigEndianUUID(lb)
+			if s.opts.IsInboundPairMatch(rBE, lBE) ||
+				s.opts.IsInboundPairMatch(strings.ToUpper(rBE), strings.ToUpper(lBE)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *dynamicMatchSession) allowTDSReadUnboundUUID(recVal, liveVal string, isGUID bool) bool {
+	if s == nil {
+		return false
+	}
+	if s.isTDSInboundPairMatch(recVal, liveVal, isGUID) {
+		return true
+	}
+	return s.tdsAllowUnboundReadID != nil && s.tdsAllowUnboundReadID(recVal, isGUID)
+}
+
+type tdsUUIDNeedles struct {
+	rawNeedles   [][]byte
+	knownStrings []string
+}
+
+func buildTDSUUIDNeedles(recVal string, isGUID bool) *tdsUUIDNeedles {
+	if recVal == "" {
+		return nil
+	}
+	n := &tdsUUIDNeedles{}
+	seenRaw := make(map[string]struct{}, 12)
+	addRaw := func(b []byte) {
+		if len(b) == 0 {
+			return
+		}
+		k := string(b)
+		if _, ok := seenRaw[k]; ok {
+			return
+		}
+		seenRaw[k] = struct{}{}
+		n.rawNeedles = append(n.rawNeedles, b)
+	}
+	seenStr := make(map[string]struct{}, 6)
+	addStr := func(s string) {
+		if s == "" {
+			return
+		}
+		if _, ok := seenStr[s]; ok {
+			return
+		}
+		seenStr[s] = struct{}{}
+		n.knownStrings = append(n.knownStrings, s)
+	}
+	addCanonText := func(canon string) {
+		low := strings.ToLower(canon)
+		up := strings.ToUpper(canon)
+		addStr(low)
+		addStr(up)
+		addRaw([]byte(low))
+		addRaw([]byte(up))
+		addRaw(encodeASCIIUTF16LE(low))
+		addRaw(encodeASCIIUTF16LE(up))
+		noDash := strings.ReplaceAll(low, "-", "")
+		addStr(noDash)
+		addRaw([]byte(noDash))
+		addRaw([]byte(strings.ToUpper(noDash)))
+	}
+
+	addStr(recVal)
+	if isGUID && len(recVal) == 32 {
+		if b, err := hex.DecodeString(recVal); err == nil && len(b) == 16 {
+			var arr [16]byte
+			copy(arr[:], b)
+			swapped := swapUUIDEndian(arr)
+			addRaw(arr[:])
+			addRaw(swapped[:])
+			addCanonText(formatTDSGUID(arr[:]))
+			addCanonText(formatBigEndianUUID(arr[:]))
+			return n
+		}
+	}
+	if be, ok := parseUUID16BigEndian(recVal); ok {
+		le := swapUUIDEndian(be)
+		addRaw(be[:])
+		addRaw(le[:])
+		addCanonText(formatBigEndianUUID(be[:]))
+		return n
+	}
+	low := strings.ToLower(recVal)
+	up := strings.ToUpper(recVal)
+	addRaw([]byte(recVal))
+	addRaw([]byte(low))
+	addRaw([]byte(up))
+	addRaw(encodeASCIIUTF16LE(recVal))
+	return n
+}
+
+func tdsBytesContainUUID(raw []byte, needles *tdsUUIDNeedles) bool {
+	if needles == nil || len(raw) == 0 || len(needles.rawNeedles) == 0 {
+		return false
+	}
+	for _, nd := range needles.rawNeedles {
+		if bytes.Contains(raw, nd) {
+			return true
+		}
+	}
+	return false
+}
+
+type tdsOwnMockSummary struct {
+	reqRaw  []byte
+	respRaw []byte
+	isWrite bool
+}
+
+type tdsReadUnboundKey struct {
+	mock   *models.Mock
+	recVal string
+}
+
+func buildTDSOwnMockSummary(m *models.Mock, db integrations.MockMemDb, echo *genericDynamicEchoState, echoEpoch uint64, scannedHandles *bool) *tdsOwnMockSummary {
+	sum := &tdsOwnMockSummary{}
+	if m == nil {
+		return sum
+	}
+	if len(m.Spec.GenericRequests) > 0 {
+		if raw, ok := recordedPayloadsBytes(m.Spec.GenericRequests, maxGenericDynamicValBytes); ok {
+			sum.reqRaw = raw
+		}
+	}
+	if len(m.Spec.GenericResponses) > 0 {
+		if raw, ok := recordedPayloadsBytes(m.Spec.GenericResponses, maxGenericDynamicValBytes); ok {
+			sum.respRaw = raw
+		}
+	}
+	sum.isWrite = isTDSWriteRaw(sum.reqRaw, m, db, echo, echoEpoch, scannedHandles)
+	return sum
+}
+
+func isTDSReadStoredProcName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if idx := strings.LastIndexByte(low, '.'); idx >= 0 {
+		low = low[idx+1:]
+	}
+	low = strings.TrimPrefix(low, "usp_")
+	low = strings.TrimPrefix(low, "sp_")
+	for _, p := range []string{"get", "find", "select", "read", "list", "load", "fetch", "check", "exists", "lookup", "query", "search"} {
+		if strings.HasPrefix(low, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupTDSPreparedIsWrite(m *models.Mock, handle int32, db integrations.MockMemDb, echo *genericDynamicEchoState, echoEpoch uint64, scannedHandles *bool) (isWrite, known bool) {
+	if echo == nil {
+		return false, false
+	}
+	connID := ""
+	if m != nil && m.Spec.Metadata != nil {
+		connID = m.Spec.Metadata["connID"]
+	}
+	isSel, ok := echo.lookupTDSPreparedSelect(connID, handle)
+	if !ok && connID != "" {
+		isSel, ok = echo.lookupTDSPreparedSelect("", handle)
+	}
+	if !ok && db != nil && scannedHandles != nil && !*scannedHandles {
+		*scannedHandles = true
+		ensureTDSPreparedHandlesScanned(db, echo, echoEpoch)
+		isSel, ok = echo.lookupTDSPreparedSelect(connID, handle)
+		if !ok && connID != "" {
+			isSel, ok = echo.lookupTDSPreparedSelect("", handle)
+		}
+	}
+	if !ok {
+		return false, false
+	}
+	return !isSel, true
+}
+
+// isTDSRPCUnparseableNonRead classifies a 0x03 RPC payload whose full parameter
+// list could not be parsed (e.g. TVP/XML/unknown types or multi-statement
+// batches) by inspecting only the RPC header and leading handle/SQL parameter:
+// known reads (sp_prepare, SELECT sp_executesql/sp_prepexec, prepared SELECT
+// sp_execute, read stored procs) return false; all other RPCs count as writes.
+func isTDSRPCUnparseableNonRead(payload []byte, m *models.Mock, db integrations.MockMemDb, echo *genericDynamicEchoState, echoEpoch uint64, scannedHandles *bool) bool {
+	rpcBody := skipTDSAllHeaders(payload)
+	if len(rpcBody) < 4 {
+		return false
+	}
+	nameLen := binary.LittleEndian.Uint16(rpcBody[0:2])
+	var procID uint16
+	var procName string
+	var pos int
+	if nameLen == 0xFFFF {
+		if len(rpcBody) < 6 {
+			return false
+		}
+		procID = binary.LittleEndian.Uint16(rpcBody[2:4])
+		pos = 6
+	} else {
+		if nameLen == 0 || nameLen > 128 {
+			return false
+		}
+		endName := 2 + int(nameLen)*2
+		if endName+2 > len(rpcBody) {
+			return false
+		}
+		name, okName := decodeUTF16LEString(rpcBody[2:endName])
+		if !okName {
+			return false
+		}
+		procName = name
+		switch strings.ToLower(name) {
+		case "sp_executesql":
+			procID = 10
+		case "sp_prepare":
+			procID = 11
+		case "sp_execute":
+			procID = 12
+		case "sp_prepexec":
+			procID = 13
+		case "sp_unprepare":
+			procID = 15
+		}
+		pos = endName + 2
+	}
+	switch procID {
+	case 11, 15: // sp_prepare, sp_unprepare
+		return false
+	case 12: // sp_execute: inspect leading INT4/INTN handle if present
+		if h, okH := parseTDSExecuteHandleFromRequest(append([]byte{0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, payload...)); okH {
+			if isW, known := lookupTDSPreparedIsWrite(m, h, db, echo, echoEpoch, scannedHandles); known {
+				return isW
+			}
+		}
+		return true
+	case 10: // sp_executesql: inspect param 0 NVARCHAR SQL text if present
+		if pos < len(rpcBody) {
+			pNameLen := int(rpcBody[pos])
+			pos++
+			if pos+pNameLen*2+2 <= len(rpcBody) {
+				pos += pNameLen*2 + 1 // name + StatusFlags
+				typeID := rpcBody[pos]
+				pos++
+				if typeID == 0xE7 && pos+7 <= len(rpcBody) {
+					maxLen := binary.LittleEndian.Uint16(rpcBody[pos : pos+2])
+					pos += 2 + 5 // maxLen + collation
+					if maxLen != 0xFFFF && pos+2 <= len(rpcBody) {
+						actLen := int(binary.LittleEndian.Uint16(rpcBody[pos : pos+2]))
+						pos += 2
+						if actLen != 0xFFFF && pos+actLen <= len(rpcBody) {
+							if sql, okS := decodeUTF16LEString(rpcBody[pos : pos+actLen]); okS && isPlausibleTDSSQLText(sql) {
+								hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(sql)
+								if hasSel && !hasWrite {
+									return false
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		return true
+	case 0:
+		if procName != "" {
+			return !isTDSReadStoredProcName(procName)
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func isTDSWriteRaw(raw []byte, m *models.Mock, db integrations.MockMemDb, echo *genericDynamicEchoState, echoEpoch uint64, scannedHandles *bool) bool {
+	if len(raw) < 8 {
+		return false
+	}
+	if raw[0] == 0x07 { // MS-TDS Bulk Load is always a write.
+		return true
+	}
+	if raw[0] != 0x01 && raw[0] != 0x03 {
+		return false
+	}
+	pktType, payload, okP := reassembleTDSPacket(raw)
+	if !okP {
+		return false
+	}
+	if pktType == 0x01 {
+		sql, okS := decodeUTF16LEString(skipTDSAllHeaders(payload))
+		if !okS || !isPlausibleTDSSQLText(sql) {
+			return false
+		}
+		if innerSQL, okInner := extractTDSExecSpExecuteSQLInnerSQL(sql); okInner {
+			_, hasWrite := tdsSQLTextHasSelectAndNoWrites(innerSQL)
+			return hasWrite
+		}
+		_, hasWrite := tdsSQLTextHasSelectAndNoWrites(sql)
+		return hasWrite
+	}
+	rpc, okRPC := parseTDSRPCRequestOpts(payload, true)
+	if !okRPC {
+		return isTDSRPCUnparseableNonRead(payload, m, db, echo, echoEpoch, scannedHandles)
+	}
+	switch rpc.procID {
+	case 10, 13: // sp_executesql, sp_prepexec
+		stmtIdx := 0
+		if rpc.procID == 13 {
+			stmtIdx = 2
+		}
+		if stmtIdx < len(rpc.params) && !rpc.params[stmtIdx].isNull {
+			_, hasWrite := tdsSQLTextHasSelectAndNoWrites(rpc.params[stmtIdx].val)
+			return hasWrite
+		}
+		return false
+	case 11, 15: // sp_prepare, sp_unprepare
+		return false
+	case 12: // sp_execute
+		if len(rpc.params) < 1 || rpc.params[0].isNull {
+			return false
+		}
+		h, err := strconv.ParseInt(rpc.params[0].val, 10, 32)
+		if err != nil {
+			return false
+		}
+		isW, known := lookupTDSPreparedIsWrite(m, int32(h), db, echo, echoEpoch, scannedHandles)
+		return known && isW
+	case 0:
+		if rpc.procName != "" {
+			return !isTDSReadStoredProcName(rpc.procName)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// newTDSReadUnboundIDChecker returns a lazy predicate deciding whether an
+// unbound differing UUID in an MS-TDS SELECT may still match candMock:
+//   - Outside-of-test recordings defer strictly to the shared outside-recording
+//     guard (allows unused/boot startup SELECTs before test 1 while refusing
+//     in-test and between-test gap outside reads).
+//   - Own-test recordings allow ONLY when the recorded UUID was created by the
+//     recorded test itself: carried by a later own write of the same test and
+//     absent from the inbound request, all earlier own requests/answers, and
+//     candMock's own response (e.g. JPA merge SELECT-then-INSERT, including
+//     0xFF-batched JDBC RPCs, unparseable non-read RPCs, and 0x07 bulk loads).
+//
+// Results are memoized per (candMock, recVal) in the active test scope and each
+// mock's decoded request/response and write classification are cached once per
+// test, keeping multi-entity saveAll() batches linear instead of cubic.
+func newTDSReadUnboundIDChecker(
+	db integrations.MockMemDb,
+	candMock *models.Mock,
+	tcsMocks []*models.Mock,
+	echo *genericDynamicEchoState,
+	echoEpoch uint64,
+	scopeKey genericDynamicScopeKey,
+	hasScope bool,
+	opts dynamicval.Options,
+) func(recVal string, isGUID bool) bool {
+	return func(recVal string, isGUID bool) bool {
+		if candMock == nil || recVal == "" {
+			return false
+		}
+		if db != nil && integrations.IsOutsideEveryTestRecording(db, candMock) {
+			return integrations.AllowOutsideRecordingChangedValueWithKind(
+				db, candMock, dynamicval.VerdictAppMinted, dynamicval.KindUUID,
+				false, false, integrations.OutsideRecordingWriteAllow,
+			)
+		}
+		canMemo := len(tcsMocks) > 0
+		memoKey := tdsReadUnboundKey{mock: candMock, recVal: recVal}
+		if canMemo {
+			if cached, ok := echo.lookupTDSReadUnboundMemo(scopeKey, hasScope, memoKey); ok {
+				return cached
+			}
+		}
+		storeAndReturn := func(v bool) bool {
+			if canMemo {
+				echo.storeTDSReadUnboundMemo(scopeKey, hasScope, memoKey, v)
+			}
+			return v
+		}
+		answeredOwn := echo.answeredOwnMocksSnapshot(scopeKey, hasScope)
+		ownMocks := make([]*models.Mock, 0, len(tcsMocks)+len(answeredOwn))
+		seenPtrs := make(map[*models.Mock]struct{}, len(tcsMocks)+len(answeredOwn))
+		seenNames := make(map[string]struct{}, len(tcsMocks)+len(answeredOwn))
+		appendOwn := func(list []*models.Mock) {
+			for _, m := range list {
+				if m == nil || m.Kind != models.GENERIC {
+					continue
+				}
+				if db != nil && m != candMock && integrations.IsOutsideEveryTestRecording(db, m) {
+					continue
+				}
+				if _, dup := seenPtrs[m]; dup {
+					continue
+				}
+				seenPtrs[m] = struct{}{}
+				if m.Name != "" {
+					if _, dup := seenNames[m.Name]; dup {
+						continue
+					}
+					seenNames[m.Name] = struct{}{}
+				}
+				ownMocks = append(ownMocks, m)
+			}
+		}
+		appendOwn(answeredOwn)
+		appendOwn(tcsMocks)
+
+		needles := buildTDSUUIDNeedles(recVal, isGUID)
+		if needles == nil {
+			return storeAndReturn(false)
+		}
+		if opts.IsKnownValue != nil {
+			for _, ks := range needles.knownStrings {
+				if opts.IsKnownValue(ks) {
+					return storeAndReturn(false)
+				}
+			}
+		}
+		scannedHandles := false
+		candSum := echo.getOrBuildTDSOwnSummary(scopeKey, hasScope, candMock, db, echoEpoch, &scannedHandles)
+		if tdsBytesContainUUID(candSum.respRaw, needles) {
+			return storeAndReturn(false)
+		}
+		candIdx := -1
+		for i, m := range ownMocks {
+			if m == candMock || (candMock.Name != "" && m.Name == candMock.Name) {
+				candIdx = i
+				break
+			}
+		}
+		candTime := candMock.Spec.ReqTimestampMock
+		hasLaterOwnWrite := false
+		for i, m := range ownMocks {
+			if i == candIdx || m == candMock {
+				continue
+			}
+			earlier := false
+			mt := m.Spec.ReqTimestampMock
+			if !mt.IsZero() && !candTime.IsZero() {
+				if mt.Before(candTime) {
+					earlier = true
+				} else if mt.Equal(candTime) && candIdx >= 0 && i < candIdx {
+					earlier = true
+				}
+			} else if candIdx >= 0 && i < candIdx {
+				earlier = true
+			}
+			sum := echo.getOrBuildTDSOwnSummary(scopeKey, hasScope, m, db, echoEpoch, &scannedHandles)
+			if earlier {
+				if tdsBytesContainUUID(sum.reqRaw, needles) || tdsBytesContainUUID(sum.respRaw, needles) {
+					return storeAndReturn(false)
+				}
+				continue
+			}
+			if !hasLaterOwnWrite && sum.isWrite && tdsBytesContainUUID(sum.reqRaw, needles) {
+				hasLaterOwnWrite = true
+			}
+		}
+		return storeAndReturn(hasLaterOwnWrite)
+	}
 }

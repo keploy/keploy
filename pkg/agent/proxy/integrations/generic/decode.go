@@ -316,7 +316,7 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			// it for writes/unknown commands; recognized reads (including
 			// binary reads) allow equal start-up copies.
 			held := db
-			isWriteCall := !isGenericReadRequest(genericRequests)
+			isWriteCall := !isGenericReadRequestWithDB(held, genericRequests)
 			db = integrations.OwnRepeatCall(db, call, isWriteCall, func() bool {
 				if findExactMatch(ownExchanges.Of(held, sentKey(genericRequests)), genericRequests, true) != -1 {
 					return true

@@ -286,7 +286,11 @@ func TestAPoolExchangeTheGenericParserServesAnswersOnce(t *testing.T) {
 			perTest := func() map[string]string {
 				return map[string]string{"type": "config", models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
 			}
-			pool := ownRepeatExchange("mock-pool-info", "INFO", "INF0", now)
+			poolReq, poolResp := "WRITE 1", "WRT0"
+			if inTest {
+				poolReq, poolResp = "INFO", "INF0"
+			}
+			pool := ownRepeatExchange("mock-pool-info", poolReq, poolResp, now)
 			pool.Spec.Metadata = perTest()
 			own := ownRepeatExchange("mock-own-ping", "PING", "OWN1", start.Add(100*time.Millisecond))
 			own.Spec.Metadata = perTest()
@@ -303,21 +307,20 @@ func TestAPoolExchangeTheGenericParserServesAnswersOnce(t *testing.T) {
 			if pool.IsProtocolPhase() || !mm.ExactServing() {
 				t.Fatalf("the staging is not a data-plane pool exchange served exactly: protocol-phase %v, exact %v", pool.IsProtocolPhase(), mm.ExactServing())
 			}
-			if got, _ := genericCall(t, mm, "INFO"); got != "INF0" {
-				t.Fatalf("the pool's exchange did not answer the first INFO: %q", got)
+			if got, _ := genericCall(t, mm, poolReq); got != poolResp {
+				t.Fatalf("the pool's exchange did not answer the first %s: %q", poolReq, got)
 			}
 			if inTest {
-				// Generic recordings have unknown read/write class: inside a
-				// test their last recording repeats rather than refusing.
+				// Read exchanges repeat their spent pool recording inside a test.
 				for call := 2; call <= 3; call++ {
-					if got, _ := genericCall(t, mm, "INFO"); got != "INF0" {
-						t.Fatalf("call %d of the unknown-class generic pool exchange inside a test = %q; want INF0", call, got)
+					if got, _ := genericCall(t, mm, poolReq); got != poolResp {
+						t.Fatalf("call %d of the read generic pool exchange inside a test = %q; want %s", call, got, poolResp)
 					}
 				}
 			} else {
 				for call := 2; call <= 3; call++ {
-					if got, _ := genericCall(t, mm, "INFO"); got != "" {
-						t.Fatalf("call %d of the exchange the pool holds once was answered by the pool (%q); want a miss", call, got)
+					if got, _ := genericCall(t, mm, poolReq); got != "" {
+						t.Fatalf("call %d of the write exchange the pool holds once was answered by the pool (%q); want a miss", call, got)
 					}
 				}
 				equalNames(t, "the spent background", mm.SpentBackground(models.GENERIC), pool.Name)

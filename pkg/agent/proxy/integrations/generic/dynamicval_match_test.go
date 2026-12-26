@@ -27,6 +27,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -1749,35 +1750,54 @@ func TestGenericDynamicVal_TwoProcessScopeIsolationCompactDatesNamesAndLookAlike
 		liveByPID := map[uint32]string{101: liveU1, 102: liveU2}
 		wantByPID := map[uint32]string{101: "resp-s1", 102: "resp-s2"}
 		for i, pid := range order {
-			// Under `keploy mock replay` (scoped worker view), unlearned UUID
-			// drift must be refused while exact recorded calls stay isolated
-			// per worker in both orders.
+			// Under KEPLOY_PROVEN=1 (`keploy mock replay` scoped worker view),
+			// unlearned UUID drift must be refused while exact recorded calls
+			// stay isolated per worker in both orders. In default mode
+			// (KEPLOY_PROVEN unset), scopedMockDb does not arm MockReplaySession,
+			// so worker-isolated app-made UUID calls serve without cross-refusal.
 			liveDrift := fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, liveByPID[pid])
-			if ok, resp, _ := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveDrift)}, views[pid]); ok {
-				starts.Default = orig
-				mm.Close()
-				t.Fatalf("order=%v step=%d pid=%d: unlearned UUID drift in mock replay returned ok=true resp=%v, want refusal", order, i, pid, resp)
-			}
-			liveExact := fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, recU)
-			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveExact)}, views[pid])
-			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wantByPID[pid] {
-				starts.Default = orig
-				mm.Close()
-				t.Fatalf("order=%v step=%d pid=%d: ok=%v resp=%v err=%v, want %s", order, i, pid, ok, resp, err, wantByPID[pid])
+			if provenswitch.On() {
+				if ok, resp, _ := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveDrift)}, views[pid]); ok {
+					starts.Default = orig
+					mm.Close()
+					t.Fatalf("order=%v step=%d pid=%d: unlearned UUID drift in mock replay returned ok=true resp=%v, want refusal", order, i, pid, resp)
+				}
+				liveExact := fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, recU)
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveExact)}, views[pid])
+				if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wantByPID[pid] {
+					starts.Default = orig
+					mm.Close()
+					t.Fatalf("order=%v step=%d pid=%d: ok=%v resp=%v err=%v, want %s", order, i, pid, ok, resp, err, wantByPID[pid])
+				}
+			} else {
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveDrift)}, views[pid])
+				if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wantByPID[pid] {
+					starts.Default = orig
+					mm.Close()
+					t.Fatalf("order=%v step=%d pid=%d (default mode): ok=%v resp=%v err=%v, want %s", order, i, pid, ok, resp, err, wantByPID[pid])
+				}
 			}
 		}
 		// Scope rerun (-count=2 via SetScopeMocks open=true, where RecordedSetGen
-		// does NOT advance): unlearned drift remains refused and exact rerun succeeds.
+		// does NOT advance).
 		mm.SetScopeMocks(nil, []*models.Mock{m1.DeepCopy()}, true)
-		if ok, resp, _ := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, liveU3))}, v1); ok {
-			starts.Default = orig
-			mm.Close()
-			t.Fatalf("scope rerun unlearned UUID drift in mock replay must refuse: resp=%v", resp)
-		}
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, recU))}, v1); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "resp-s1" {
-			starts.Default = orig
-			mm.Close()
-			t.Fatalf("scope rerun exact call must succeed: ok=%v resp=%v err=%v", ok, resp, err)
+		if provenswitch.On() {
+			if ok, resp, _ := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, liveU3))}, v1); ok {
+				starts.Default = orig
+				mm.Close()
+				t.Fatalf("scope rerun unlearned UUID drift in mock replay must refuse: resp=%v", resp)
+			}
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, recU))}, v1); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "resp-s1" {
+				starts.Default = orig
+				mm.Close()
+				t.Fatalf("scope rerun exact call must succeed: ok=%v resp=%v err=%v", ok, resp, err)
+			}
+		} else {
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, liveU3))}, v1); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "resp-s1" {
+				starts.Default = orig
+				mm.Close()
+				t.Fatalf("scope rerun with fresh liveU3 (default mode) must succeed: ok=%v resp=%v err=%v", ok, resp, err)
+			}
 		}
 		mm.Close()
 		starts.Default = orig
@@ -2134,53 +2154,80 @@ func TestGenericDynamicVal_MockOutgoingHoldToRoundTwoWorkersAndRerun(t *testing.
 		want1 := map[uint32]string{101: "a1-ok", 102: "b1-ok"}
 		want2 := map[uint32]string{101: "a2-ok", 102: "b2-ok"}
 
-		// Call 1 on each worker: under `keploy mock replay` (scoped worker
-		// view), unlearned UUID drift is refused while exact recorded calls
-		// stay isolated per worker in both orders.
+		// Call 1 on each worker: under KEPLOY_PROVEN=1 (`keploy mock replay`
+		// scoped worker view), unlearned UUID drift is refused while exact
+		// recorded calls stay isolated per worker in both orders. In default
+		// mode (KEPLOY_PROVEN unset), scopedMockDb does not arm MockReplaySession,
+		// so each worker binds its own app-made UUID across fresh connections.
 		for _, pid := range order {
-			if got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveFor[pid])); ok {
-				mm.Close()
-				t.Fatalf("order=%v pid=%d step1 unlearned UUID drift in mock replay returned %q, want refusal", order, pid, got)
-			}
-			got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, recU))
-			if !ok || got != want1[pid] {
-				mm.Close()
-				t.Fatalf("order=%v pid=%d step1: ok=%v got=%q want %q", order, pid, ok, got, want1[pid])
+			if provenswitch.On() {
+				if got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveFor[pid])); ok {
+					mm.Close()
+					t.Fatalf("order=%v pid=%d step1 unlearned UUID drift in mock replay returned %q, want refusal", order, pid, got)
+				}
+				got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, recU))
+				if !ok || got != want1[pid] {
+					mm.Close()
+					t.Fatalf("order=%v pid=%d step1: ok=%v got=%q want %q", order, pid, ok, got, want1[pid])
+				}
+			} else {
+				got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveFor[pid]))
+				if !ok || got != want1[pid] {
+					mm.Close()
+					t.Fatalf("order=%v pid=%d step1 (default mode): ok=%v got=%q want %q", order, pid, ok, got, want1[pid])
+				}
 			}
 		}
-		// Call 2 on a SECOND fresh WorkerViewForTest per worker: exact recorded
-		// call serves each worker's own step2 cleanly with zero drift notices.
+		// Call 2 on a SECOND fresh WorkerViewForTest per worker.
 		for _, pid := range order {
-			got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, recU))
+			callID := liveFor[pid]
+			if provenswitch.On() {
+				callID = recU
+			}
+			got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, callID))
 			if !ok || got != want2[pid] {
 				mm.Close()
-				t.Fatalf("order=%v pid=%d step2 exact: ok=%v got=%q want %q", order, pid, ok, got, want2[pid])
+				t.Fatalf("order=%v pid=%d step2: ok=%v got=%q want %q", order, pid, ok, got, want2[pid])
 			}
 		}
-		if got := logs101.FilterLevelExact(zapcore.InfoLevel).Len(); got != 0 {
-			mm.Close()
-			t.Fatalf("order=%v worker 101 exact Info notice count=%d, want 0", order, got)
+		wantInfo := 1
+		if provenswitch.On() {
+			wantInfo = 0
 		}
-		if got := logs102.FilterLevelExact(zapcore.InfoLevel).Len(); got != 0 {
+		if got := logs101.FilterLevelExact(zapcore.InfoLevel).Len(); got != wantInfo {
 			mm.Close()
-			t.Fatalf("order=%v worker 102 exact Info notice count=%d, want 0", order, got)
+			t.Fatalf("order=%v worker 101 Info notice count=%d, want %d", order, got, wantInfo)
+		}
+		if got := logs102.FilterLevelExact(zapcore.InfoLevel).Len(); got != wantInfo {
+			mm.Close()
+			t.Fatalf("order=%v worker 102 Info notice count=%d, want %d", order, got, wantInfo)
 		}
 
-		// Test A rerun (A, B, A again = a1, a2): unlearned drift stays refused
-		// while exact recorded calls replay cleanly after scope reset.
+		// Test A rerun (A, B, A again = a1, a2).
 		p.ClearWorkerScope(101)
 		p.SetWorkerScope(101, []string{"a-step1", "a-step2"})
-		if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveU3)); ok {
-			mm.Close()
-			t.Fatalf("order=%v rerun step1 unlearned UUID drift in mock replay returned %q, want refusal", order, got)
-		}
-		if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, recU)); !ok || got != "a1-ok" {
-			mm.Close()
-			t.Fatalf("order=%v rerun step1: ok=%v got=%q want a1-ok", order, ok, got)
-		}
-		if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, recU)); !ok || got != "a2-ok" {
-			mm.Close()
-			t.Fatalf("order=%v rerun step2: ok=%v got=%q want a2-ok", order, ok, got)
+		if provenswitch.On() {
+			if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveU3)); ok {
+				mm.Close()
+				t.Fatalf("order=%v rerun step1 unlearned UUID drift in mock replay returned %q, want refusal", order, got)
+			}
+			if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, recU)); !ok || got != "a1-ok" {
+				mm.Close()
+				t.Fatalf("order=%v rerun step1: ok=%v got=%q want a1-ok", order, ok, got)
+			}
+			if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, recU)); !ok || got != "a2-ok" {
+				mm.Close()
+				t.Fatalf("order=%v rerun step2: ok=%v got=%q want a2-ok", order, ok, got)
+			}
+		} else {
+			if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveU3)); !ok || got != "a1-ok" {
+				mm.Close()
+				t.Fatalf("order=%v rerun step1 (default mode): ok=%v got=%q want a1-ok", order, ok, got)
+			}
+			if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, liveU3)); !ok || got != "a2-ok" {
+				mm.Close()
+				t.Fatalf("order=%v rerun step2 (default mode): ok=%v got=%q want a2-ok", order, ok, got)
+			}
 		}
 		_ = wrongFor
 		_ = liveWrong
@@ -2859,18 +2906,20 @@ func TestGenericDynamicVal_EightEverydayShapes(t *testing.T) {
 		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb02","key":"alpha"}`); !ok || got != "own-2" {
 			t.Fatalf("call 2 want own-2: ok=%v got=%q", ok, got)
 		}
-		// Door (d) order: unused own (own-1, own-2) -> unused background
-		// (g-boot) -> spent background repeat with one notice.
-		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb03","key":"alpha"}`); !ok || got != "boot" {
-			t.Fatalf("3rd dynamic-ID call with key=alpha MUST fall through to unused background g-boot: ok=%v got=%q", ok, got)
+		// After own unused recordings (own-1, own-2) are exhausted, a read
+		// inside a test with a changed UUID must NOT receive an outside
+		// background recording (only moved timestamps or marked noise may
+		// differ on reads against outside recordings).
+		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb03","key":"alpha"}`); ok {
+			t.Fatalf("3rd dynamic-UUID read with key=alpha MUST refuse against outside g-boot: got=%q", got)
 		}
-		// 4th call with key="alpha" repeats the last spent background recording.
-		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb06","key":"alpha"}`); !ok || got != "boot" {
-			t.Fatalf("4th dynamic-ID call with key=alpha MUST repeat spent background g-boot: ok=%v got=%q", ok, got)
+		// Control: an exact recorded background call ("boot-only") IS visible to T-g.
+		if got, ok := sendWire(`{"op":"read","req_id":"550e8400-e29b-41d4-a716-446655440088","key":"boot-only"}`); !ok || got != "boot-other" {
+			t.Fatalf("control exact background call boot-only want boot-other: ok=%v got=%q", ok, got)
 		}
-		// Control: a distinct background recording ("boot-only") IS visible to T-g.
-		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb05","key":"boot-only"}`); !ok || got != "boot-other" {
-			t.Fatalf("control background call boot-only want boot-other: ok=%v got=%q", ok, got)
+		// Changed UUID on boot-only background read MUST refuse inside T-g.
+		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb05","key":"boot-only"}`); ok {
+			t.Fatalf("changed-UUID background call boot-only MUST refuse inside test: got=%q", got)
 		}
 		if got, ok := sendWire(`{"op":"read","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb04","key":"beta"}`); ok {
 			t.Fatalf("different key MUST refuse: got=%q", got)
@@ -6722,6 +6771,7 @@ func TestGenericDynamicVal_Point58_OrderOfDoorsRealStore(t *testing.T) {
 		r1 := mkGenericTextMock("p20c-r1", "get date="+dayD, "1", models.LifetimePerTest, true, yesterday)
 		r2 := mkGenericTextMock("p20c-r2", "get date="+dayDMinus1, "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
 		mmR := setupExactGenericMM(t, []*models.Mock{r1, r2})
+		mmR.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
 		if got, ok := sendWire(t, mmR, "get date="+dayDPlus1); !ok || got != "1" {
 			t.Fatalf("Point 20(c) read call 1 (D+1): ok=%v got=%q, want 1", ok, got)
 		}
@@ -6736,6 +6786,7 @@ func TestGenericDynamicVal_Point58_OrderOfDoorsRealStore(t *testing.T) {
 		w1 := mkGenericTextMock("p20c-w1", "set date="+dayD+" val", "1", models.LifetimePerTest, true, yesterday)
 		w2 := mkGenericTextMock("p20c-w2", "set date="+dayDMinus1+" val", "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
 		mmW := setupExactGenericMM(t, []*models.Mock{w1, w2})
+		mmW.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
 		if got, ok := sendWire(t, mmW, "set date="+dayDPlus1+" val"); !ok || got != "1" {
 			t.Fatalf("Point 20(c) write call 1 (D+1): ok=%v got=%q, want 1", ok, got)
 		}

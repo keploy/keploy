@@ -127,8 +127,8 @@ func TestASkippedReadTheWorkerScopeDoesNotHoldStaysHidden(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
-	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
-	own := ownRepeatExchange("mock-own-ping", "PING", "OWN1", start.Add(100*time.Millisecond))
+	pool := ownRepeatExchange("mock-pool-write", "WRITE 1", "POOL", now)
+	own := ownRepeatExchange("mock-own-write", "WRITE 1", "OWN1", start.Add(100*time.Millisecond))
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-0", Start: start, End: start.Add(900 * time.Millisecond)}})
@@ -142,19 +142,19 @@ func TestASkippedReadTheWorkerScopeDoesNotHoldStaysHidden(t *testing.T) {
 		t.Fatal("precondition: test-0 is not served exactly")
 	}
 
-	if got, miss := genericCall(t, mm, "PING"); got != "OWN1" {
-		t.Fatalf("test-0's PING was answered %q (miss %+v); want its own OWN1", got, miss)
+	if got, miss := genericCall(t, mm, "WRITE 1"); got != "OWN1" {
+		t.Fatalf("test-0's WRITE 1 was answered %q (miss %+v); want its own OWN1", got, miss)
 	}
-	got, miss := genericCall(t, mm, "PING")
+	got, miss := genericCall(t, mm, "WRITE 1")
 	if got != "" {
-		t.Fatalf("test-0's second PING, one more than it recorded, was answered %q by a pool recording named as a skipped read", got)
+		t.Fatalf("test-0's second WRITE 1, one more than it recorded, was answered %q by a pool recording named as a skipped read", got)
 	}
 	if miss.MissKind != models.MissExtraCall {
-		t.Fatalf("the second PING missed as %q; want %q", miss.MissKind, models.MissExtraCall)
+		t.Fatalf("the second WRITE 1 missed as %q; want %q", miss.MissKind, models.MissExtraCall)
 	}
 	mm.ServeExactPool(models.PoolKeyNone, poolNames)
-	if got, miss := genericCall(t, mm, "PING"); got != "POOL" {
-		t.Fatalf("the PING between tests was answered %q (miss %+v); want the pool's POOL", got, miss)
+	if got, miss := genericCall(t, mm, "WRITE 1"); got != "POOL" {
+		t.Fatalf("the WRITE 1 between tests was answered %q (miss %+v); want the pool's POOL", got, miss)
 	}
 }
 

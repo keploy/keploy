@@ -2,11 +2,13 @@ package generic
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -60,6 +62,8 @@ func (s servedStore) UpdateUnFilteredMock(old, _ *models.Mock) bool {
 	return true
 }
 
+func (servedStore) WindowSnapshot() models.WindowSnapshot { return models.WindowSnapshot{} }
+
 // switchedStore is a servedStore that serves exactly while *on.
 type switchedStore struct {
 	servedStore
@@ -75,6 +79,10 @@ type consumingSwitchedStore struct {
 	mocks    []*models.Mock
 	consumed *[]string
 	on       *bool
+}
+
+func (*consumingSwitchedStore) WindowSnapshot() models.WindowSnapshot {
+	return models.WindowSnapshot{}
 }
 
 func (s *consumingSwitchedStore) ExactServing() bool { return *s.on }
@@ -621,5 +629,23 @@ func TestUnderExactServingARecordedPieceOfSeveralMessagesDiffers(t *testing.T) {
 	m.Spec.GenericRequests = []models.Payload{text()}
 	if got := findExactMatch([]*models.Mock{m}, [][]byte{[]byte("PI")}, true); got != -1 {
 		t.Errorf("a recorded piece with no message: findExactMatch = %d under exact serving, want -1", got)
+	}
+}
+
+func TestTDSReadUnboundUUID_UsesDedicatedRefusalReason(t *testing.T) {
+	mkBatch := func(sql string) []byte {
+		payload := encodeASCIIUTF16LE(sql)
+		pkt := make([]byte, 8+len(payload))
+		pkt[0] = 0x01 // SQL Batch
+		pkt[1] = 0x01 // EOM
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		copy(pkt[8:], payload)
+		return pkt
+	}
+	rec := mkBatch("SELECT id FROM customers WHERE id = 'f47ac10b-58cc-4372-a567-0e02b2c3d479'")
+	live := mkBatch("SELECT id FROM customers WHERE id = '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d'")
+	v := judgeGenericPair(context.Background(), rec, live, dynamicval.Options{})
+	if !v.isRefused() || v.reason != reasonTDSReadUnboundID {
+		t.Fatalf("unbound TDS SELECT UUID verdict = %+v, want refused with reason %q", v, reasonTDSReadUnboundID)
 	}
 }

@@ -397,10 +397,12 @@ func TestGeneric_OutsideWorkerStartupAndCrossZoneClock(t *testing.T) {
 			t.Fatalf("single bg recording with matching date distance (0d vs 0d) MUST serve, ok=%v resp=%v err=%v", ok, resp, err)
 		}
 
-		// (c) Identical historical date ("since":"2020-01-01") with only a changing
-		// UUID MUST NOT be falsely refused by the outside-to-inside clock guard.
-		mBgFixed := mkGenericStrMock("bg-fixed-date-uuid",
-			`{"op":"poll","since":"2020-01-01","req_id":"11111111-1111-4111-8111-111111111111","tenant":"acme"}`,
+		// (c) Identical historical date ("since":"2020-01-01") with a moved
+		// timestamp MUST NOT be falsely refused by the outside-to-inside clock
+		// guard, while a changed UUID on an outside background read inside a
+		// test MUST be refused.
+		mBgFixed := mkGenericStrMock("bg-fixed-date-ts",
+			`{"op":"poll","since":"2020-01-01","ts":"2026-12-25T10:00:00Z","tenant":"acme"}`,
 			"ans-bg-fixed", models.LifetimeSession, false, recAt, nil)
 		mmFixed := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mmFixed.Close)
@@ -409,8 +411,21 @@ func TestGeneric_OutsideWorkerStartupAndCrossZoneClock(t *testing.T) {
 		mmFixed.SetMocksWithWindow(nil, []*models.Mock{mBgFixed}, models.BaseTime, liveNow.Add(time.Hour))
 		mmFixed.ServeExactBackground(models.RecordedWithS12Routing, []string{mBgFixed.Name}, nil)
 		mmFixed.ServeExactTest("T-bg-fixed", nil)
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"poll","since":"2020-01-01","req_id":"22222222-2222-4222-8222-222222222222","tenant":"acme"}`)}, mmFixed); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ans-bg-fixed" {
-			t.Fatalf("identical historical date + changing UUID MUST serve, ok=%v resp=%v err=%v", ok, resp, err)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"poll","since":"2020-01-01","ts":"2026-12-26T10:00:00Z","tenant":"acme"}`)}, mmFixed); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ans-bg-fixed" {
+			t.Fatalf("identical historical date + moved timestamp MUST serve, ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		mBgFixedUUID := mkGenericStrMock("bg-fixed-date-uuid",
+			`{"op":"poll","since":"2020-01-01","req_id":"f47ac10b-58cc-4372-a567-0e02b2c3d479","tenant":"acme"}`,
+			"ans-bg-uuid", models.LifetimeSession, false, recAt, nil)
+		mmFixedUUID := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmFixedUUID.Close)
+		mmFixedUUID.SetExactMatching(true)
+		mmFixedUUID.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmFixedUUID.SetMocksWithWindow(nil, []*models.Mock{mBgFixedUUID}, models.BaseTime, liveNow.Add(time.Hour))
+		mmFixedUUID.ServeExactBackground(models.RecordedWithS12Routing, []string{mBgFixedUUID.Name}, nil)
+		mmFixedUUID.ServeExactTest("T-bg-fixed-uuid", nil)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"poll","since":"2020-01-01","req_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d","tenant":"acme"}`)}, mmFixedUUID); err == nil && ok {
+			t.Fatalf("outside background read with changed UUID MUST refuse inside test, got resp=%v", resp)
 		}
 
 		// (d) Capture-lagged background poller (25s behind recAt, within the 5m

@@ -78,11 +78,11 @@ func TestTheBackgroundNeverAnswersAGenericExchangeOneMoreThanTheTestRecorded(t *
 	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
-	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
+	pool := ownRepeatExchange("mock-pool-write", "WRITE 1", "POOL", now)
 	// other is the pool's recording of an exchange the test never recorded:
 	// it answers one.
 	other := ownRepeatExchange("mock-pool-info", "INFO", "INF0", now.Add(time.Microsecond))
-	own := ownRepeatExchange("mock-own-ping", "PING", "OWN1", start.Add(100*time.Millisecond))
+	own := ownRepeatExchange("mock-own-write", "WRITE 1", "OWN1", start.Add(100*time.Millisecond))
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-0", Start: start, End: start.Add(900 * time.Millisecond)}})
@@ -95,23 +95,23 @@ func TestTheBackgroundNeverAnswersAGenericExchangeOneMoreThanTheTestRecorded(t *
 		t.Fatal("precondition: test-0 is not served exactly")
 	}
 
-	if got, miss := genericCall(t, mm, "PING"); got != "OWN1" {
-		t.Fatalf("test-0's PING was answered %q (miss %+v); want its own OWN1", got, miss)
+	if got, miss := genericCall(t, mm, "WRITE 1"); got != "OWN1" {
+		t.Fatalf("test-0's WRITE 1 was answered %q (miss %+v); want its own OWN1", got, miss)
 	}
-	got, miss := genericCall(t, mm, "PING")
+	got, miss := genericCall(t, mm, "WRITE 1")
 	if got != "" {
-		t.Fatalf("test-0's second PING, one more than it recorded, was answered %q", got)
+		t.Fatalf("test-0's second WRITE 1, one more than it recorded, was answered %q", got)
 	}
 	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the second PING missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
+		t.Fatalf("the second WRITE 1 missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
 	}
 	if got, miss := genericCall(t, mm, "INFO"); got != "INF0" {
 		t.Fatalf("test-0's INFO, an exchange it never recorded, was answered %q (miss %+v); want the pool's INF0", got, miss)
 	}
 
 	mm.ServeExactPool(models.PoolKeyNone, poolNames)
-	if got, miss := genericCall(t, mm, "PING"); got != "POOL" {
-		t.Fatalf("the PING between tests was answered %q (miss %+v); want the pool's POOL", got, miss)
+	if got, miss := genericCall(t, mm, "WRITE 1"); got != "POOL" {
+		t.Fatalf("the WRITE 1 between tests was answered %q (miss %+v); want the pool's POOL", got, miss)
 	}
 }
 
@@ -126,8 +126,8 @@ func TestAScopedConnectionKeepsTheBackgroundOffAnExchangeOneMoreThanTheTestRecor
 	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
-	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
-	own := ownRepeatExchange("mock-own-ping", "PING", "OWN1", start.Add(100*time.Millisecond))
+	pool := ownRepeatExchange("mock-pool-write", "WRITE 1", "POOL", now)
+	own := ownRepeatExchange("mock-own-write", "WRITE 1", "OWN1", start.Add(100*time.Millisecond))
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-0", Start: start, End: start.Add(900 * time.Millisecond)}})
@@ -141,18 +141,18 @@ func TestAScopedConnectionKeepsTheBackgroundOffAnExchangeOneMoreThanTheTestRecor
 	}
 	scoped := &scopedMockDb{MockMemDb: mm}
 
-	if got, miss := genericCall(t, scoped, "PING"); got != "OWN1" {
-		t.Fatalf("test-0's PING was answered %q (miss %+v); want its own OWN1", got, miss)
+	if got, miss := genericCall(t, scoped, "WRITE 1"); got != "OWN1" {
+		t.Fatalf("test-0's WRITE 1 was answered %q (miss %+v); want its own OWN1", got, miss)
 	}
-	got, miss := genericCall(t, scoped, "PING")
+	got, miss := genericCall(t, scoped, "WRITE 1")
 	if got != "" {
-		t.Fatalf("test-0's second PING on a scoped connection, one more than it recorded, was answered %q", got)
+		t.Fatalf("test-0's second WRITE 1 on a scoped connection, one more than it recorded, was answered %q", got)
 	}
 	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the second PING missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
+		t.Fatalf("the second WRITE 1 missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
 	}
 	if mm.MockSpent(pool.Name) {
-		t.Fatal("the pool's PING was spent by a call it did not answer")
+		t.Fatal("the pool's WRITE 1 was spent by a call it did not answer")
 	}
 }
 
@@ -580,8 +580,8 @@ func TestTwoIdenticalExchangesAtOnceOfAnExchangeTheTestRecordedOnceAnswerOnlyOne
 	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
-	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
-	own := ownRepeatExchange("mock-own-ping", "PING", "OWN1", start.Add(100*time.Millisecond))
+	pool := ownRepeatExchange("mock-pool-write", "WRITE 1", "POOL", now)
+	own := ownRepeatExchange("mock-own-write", "WRITE 1", "OWN1", start.Add(100*time.Millisecond))
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-0", Start: start, End: start.Add(900 * time.Millisecond)}})
@@ -602,26 +602,26 @@ func TestTwoIdenticalExchangesAtOnceOfAnExchangeTheTestRecordedOnceAnswerOnlyOne
 			return
 		}
 		armed = false
-		second, secondMiss = genericCall(t, mm, "PING")
+		second, secondMiss = genericCall(t, mm, "WRITE 1")
 	})
-	first, miss := genericCall(t, mm, "PING")
+	first, miss := genericCall(t, mm, "WRITE 1")
 	mm.OnConsume(nil)
 	if armed {
-		t.Fatalf("precondition: the first PING never came to consume test-0's recording (answered %q, miss %+v)", first, miss)
+		t.Fatalf("precondition: the first WRITE 1 never came to consume test-0's recording (answered %q, miss %+v)", first, miss)
 	}
 	if second != "OWN1" {
-		t.Fatalf("the PING sent while the first was consuming was answered %q (miss %+v); want test-0's own OWN1", second, secondMiss)
+		t.Fatalf("the WRITE 1 sent while the first was consuming was answered %q (miss %+v); want test-0's own OWN1", second, secondMiss)
 	}
 	if first != "" {
-		t.Fatalf("the first PING, whose recording the second took, was answered %q: two exchanges of one recorded once both passed", first)
+		t.Fatalf("the first WRITE 1, whose recording the second took, was answered %q: two exchanges of one recorded once both passed", first)
 	}
 	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the first PING missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
+		t.Fatalf("the first WRITE 1 missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
 	}
 
 	mm.ServeExactPool(models.PoolKeyNone, poolNames)
-	if got, miss := genericCall(t, mm, "PING"); got != "POOL" {
-		t.Fatalf("the PING between tests was answered %q (miss %+v); want the pool's POOL, unspent", got, miss)
+	if got, miss := genericCall(t, mm, "WRITE 1"); got != "POOL" {
+		t.Fatalf("the WRITE 1 between tests was answered %q (miss %+v); want the pool's POOL, unspent", got, miss)
 	}
 }
 
@@ -828,8 +828,8 @@ func TestAnExchangeOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(
 	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
-	near := ownRepeatExchange("mock-pool-pings", "PINGS", "POOL", now)
-	own := ownRepeatExchange("mock-own-ping", "PING", "OWN1", start.Add(100*time.Millisecond))
+	near := ownRepeatExchange("mock-pool-writes", "WRITES 1", "POOL", now)
+	own := ownRepeatExchange("mock-own-write", "WRITE 1", "OWN1", start.Add(100*time.Millisecond))
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-0", Start: start, End: start.Add(900 * time.Millisecond)}})
@@ -842,20 +842,20 @@ func TestAnExchangeOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(
 		t.Fatal("precondition: test-0 is not served exactly")
 	}
 
-	if got, miss := genericCall(t, mm, "PING"); got != "OWN1" {
-		t.Fatalf("test-0's PING was answered %q (miss %+v); want its own OWN1", got, miss)
+	if got, miss := genericCall(t, mm, "WRITE 1"); got != "OWN1" {
+		t.Fatalf("test-0's WRITE 1 was answered %q (miss %+v); want its own OWN1", got, miss)
 	}
-	got, miss := genericCall(t, mm, "PING")
+	got, miss := genericCall(t, mm, "WRITE 1")
 	if got != "" {
-		t.Fatalf("test-0's second PING, one more than it recorded, was answered %q", got)
+		t.Fatalf("test-0's second WRITE 1, one more than it recorded, was answered %q", got)
 	}
 	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the second PING missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
+		t.Fatalf("the second WRITE 1 missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
 	}
 	if miss.ClosestMock == near.Name || miss.CandidateCount != 0 {
-		t.Fatalf("the second PING was compared with the pool (closest %q, %d candidates); want no background recording compared", miss.ClosestMock, miss.CandidateCount)
+		t.Fatalf("the second WRITE 1 was compared with the pool (closest %q, %d candidates); want no background recording compared", miss.ClosestMock, miss.CandidateCount)
 	}
-	if got, miss := genericCall(t, mm, "PINGS"); got != "POOL" {
-		t.Fatalf("test-0's PINGS, an exchange it never recorded, was answered %q (miss %+v); want the pool's POOL, unspent", got, miss)
+	if got, miss := genericCall(t, mm, "WRITES 1"); got != "POOL" {
+		t.Fatalf("test-0's WRITES 1, an exchange it never recorded, was answered %q (miss %+v); want the pool's POOL, unspent", got, miss)
 	}
 }
