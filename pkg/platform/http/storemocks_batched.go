@@ -193,41 +193,66 @@ func nextStoreMocksBatch(remaining []*models.Mock) []*models.Mock {
 	return remaining[:n]
 }
 
+// newStoreMocksBatchZstdWriter allocates one reusable zstd encoder for a
+// batched /storemocks upload so consecutive batches reuse its 16 MiB history
+// buffer via Reset instead of allocating a fresh encoder per batch.
+func newStoreMocksBatchZstdWriter() (*zstd.Encoder, error) {
+	return zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithWindowSize(models.MockStreamZstdWindow),
+		zstd.WithEncoderConcurrency(1))
+}
+
 // encodeStoreMocksBatch encodes MockBatchHeader followed by mocks as a gob
 // stream, optionally zstd-compressed.
 func encodeStoreMocksBatch(seq int, mocks []*models.Mock, encoding string) ([]byte, int64, error) {
-	var wireBuf bytes.Buffer
+	return encodeStoreMocksBatchWith(seq, mocks, encoding, nil, nil)
+}
+
+// encodeStoreMocksBatchWith encodes MockBatchHeader followed by mocks as a gob
+// stream, optionally zstd-compressed. When zw and wireBuf are non-nil, they
+// are reset and reused across batches to avoid allocating a fresh 16 MiB zstd
+// history buffer per batch.
+func encodeStoreMocksBatchWith(seq int, mocks []*models.Mock, encoding string, zw *zstd.Encoder, wireBuf *bytes.Buffer) ([]byte, int64, error) {
+	if wireBuf == nil {
+		wireBuf = &bytes.Buffer{}
+	} else {
+		wireBuf.Reset()
+	}
 	var rawBytes atomic.Int64
-	var out io.Writer = &wireBuf
-	var zw *zstd.Encoder
+	var out io.Writer = wireBuf
+	var activeZW *zstd.Encoder
 	if encoding == models.MockStreamEncodingZstd {
-		var err error
-		zw, err = zstd.NewWriter(&wireBuf,
-			zstd.WithEncoderLevel(zstd.SpeedFastest),
-			zstd.WithWindowSize(models.MockStreamZstdWindow),
-			zstd.WithEncoderConcurrency(1))
-		if err != nil {
-			return nil, 0, fmt.Errorf("start zstd encoder for batch %d: %w", seq, err)
+		if zw != nil {
+			zw.Reset(wireBuf)
+			activeZW = zw
+		} else {
+			var err error
+			activeZW, err = newStoreMocksBatchZstdWriter()
+			if err != nil {
+				return nil, 0, fmt.Errorf("start zstd encoder for batch %d: %w", seq, err)
+			}
+			activeZW.Reset(wireBuf)
 		}
-		out = zw
+		out = activeZW
 	}
 	enc := gob.NewEncoder(countingWriter{w: out, n: &rawBytes})
 	if err := enc.Encode(models.MockBatchHeader{Seq: seq, Count: len(mocks)}); err != nil {
-		if zw != nil {
-			_ = zw.Close()
+		if activeZW != nil {
+			_ = activeZW.Close()
 		}
 		return nil, 0, fmt.Errorf("encode batch %d header: %w", seq, err)
 	}
 	for i, m := range mocks {
 		if err := enc.Encode(m); err != nil {
-			if zw != nil {
-				_ = zw.Close()
+			if activeZW != nil {
+				_ = activeZW.Close()
 			}
 			return nil, 0, fmt.Errorf("encode batch %d mock %d/%d: %w", seq, i+1, len(mocks), err)
 		}
 	}
-	if zw != nil {
-		if err := zw.Close(); err != nil {
+	if activeZW != nil {
+		if err := activeZW.Close(); err != nil {
 			return nil, 0, fmt.Errorf("finish zstd frame for batch %d: %w", seq, err)
 		}
 	}
@@ -298,6 +323,23 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 	all = append(all, filtered...)
 	all = append(all, unFiltered...)
 
+	// Allocate at most ONE zstd encoder (16 MiB history buffer) and ONE wire
+	// buffer for the entire batched upload, resetting both per batch instead of
+	// allocating a fresh 16 MiB compressor on every batch.
+	var batchZW *zstd.Encoder
+	if len(all) > 0 && caps.encoding == models.MockStreamEncodingZstd {
+		var zerr error
+		batchZW, zerr = newStoreMocksBatchZstdWriter()
+		if zerr != nil {
+			return fmt.Errorf("failed to send the mocks to the agent: start zstd encoder: %w", zerr)
+		}
+		defer func() {
+			_ = batchZW.Close()
+			batchZW.Reset(nil)
+		}()
+	}
+	var batchWireBuf bytes.Buffer
+
 	var lastRestartReason string
 	for restart := 0; restart < storeMocksMaxRestarts; restart++ {
 		if err := ctx.Err(); err != nil {
@@ -342,7 +384,7 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 				return fmt.Errorf("failed to send the mocks to the agent: %w", err)
 			}
 
-			wireBytes, rawBytes, err := encodeStoreMocksBatch(seq, hydrated, caps.encoding)
+			wireBytes, rawBytes, err := encodeStoreMocksBatchWith(seq, hydrated, caps.encoding, batchZW, &batchWireBuf)
 			if err != nil {
 				a.abortStoreMocksBestEffort(stagingID)
 				return fmt.Errorf("failed to send the mocks to the agent: %w", err)
