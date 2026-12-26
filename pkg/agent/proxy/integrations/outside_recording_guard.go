@@ -175,12 +175,7 @@ func AllowOutsideRecordingChangedValue(
 	return false
 }
 
-// outsideGuardAllowsOwnUsedRead reports whether kind preserves v3.13.23's
-// behavior of allowing a changed-value read against the running test's own
-// already-used recording.
-func outsideGuardAllowsOwnUsedRead(kind models.Kind) bool {
-	return kind == models.HTTP
-}
+const outsideGuardKindZooKeeper models.Kind = "ZooKeeper"
 
 // outsideGuardAllowsBootUsedRead reports whether kind preserves v3.13.23's
 // behavior of allowing a changed-value read against an already-used recording
@@ -228,34 +223,39 @@ func IsRecordingUsed(db MockMemDb, mk *models.Mock) bool {
 
 // AllowOutsideRecordingChangedValueWithKind is the single shared entrance for
 // changed (non-equal) request value checks across all replay phases (before
-// the first test, inside an open test, and in gaps between tests):
+// the first test, inside an open test, and in gaps between tests) and all
+// three recording classes:
 //
-// For reads (isWrite == false) -- and writes whose answer carries another
-// record's data (a returned id, row, or counter value):
-//  1. A field marked as noise (markedNoise == true), or a moved timestamp
-//     (verdict == dynamicval.VerdictAppMinted && kind == dynamicval.KindTimestamp)
-//     is always allowed.
-//  2. The running test's own recording (!IsOutsideEveryTestRecording):
-//     allowed only while UNUSED (!IsRecordingUsed), except kinds in
-//     outsideGuardAllowsOwnUsedRead (HTTP/1.1, preserved as v3.13.23).
-//  3. A recording from outside every test, strictly BEFORE the first test
-//     (!inOpenTest && BeforeFirstTest): allowed only while UNUSED
-//     (!IsRecordingUsed), except kinds in outsideGuardAllowsBootUsedRead
-//     (Redis, HTTP/1.1, HTTP/2, preserved as v3.13.23). Callers still enforce
-//     their own "only recorded value" check.
-//  4. A recording from outside every test EVERYWHERE ELSE (ordinary gap, mocks
-//     set, or inside an open test): REFUSED, whatever the verdict (app-minted
-//     UUID/ObjectId/token/id, VerdictUnclear, or VerdictDifferent).
+//	A. Recording owned by ANOTHER test (!own && !outside, where
+//	   own = inOpenTest && OwnedByOpenTest and
+//	   outside = IsOutsideEveryTestRecording):
+//	   Only a marked field (markedNoise == true), a moved timestamp
+//	   (verdict == dynamicval.VerdictAppMinted && kind == dynamicval.KindTimestamp),
+//	   or an app-made value in a status-only write (isWrite && VerdictAppMinted)
+//	   is allowed. Every other changed read or write is REFUSED (whether
+//	   reached in a gap, before the first test, or inside a different test).
 //
-// For status-only writes (isWrite == true, answer carries no data):
-//   - markedNoise and VerdictAppMinted (e.g. a newly generated event UUID)
-//     stay allowed both inside a test and in a gap.
-//   - Own recordings of the running test and calls strictly before the first
-//     test (!inOpenTest && BeforeFirstTest) stay allowed.
-//   - VerdictUnclear and VerdictDifferent against an outside-every-test
-//     recording inside an open test OR in an ordinary gap after the first test
-//     follow writePolicy or outsideRecordingWritePolicyFor(mk.Kind) (default
-//     OutsideRecordingWriteRefuse across all protocols).
+//	B. Recording owned by the RUNNING open test (own == true):
+//	   - Reads (isWrite == false): markedNoise and moved KindTimestamp stay
+//	     allowed; ZooKeeper own unused changed reads are refused (matching
+//	     v3.13.23); other kinds are allowed while UNUSED (!IsRecordingUsed);
+//	     once USED, only HTTP/1.1 with VerdictAppMinted stays allowed (non-app-
+//	     minted changed reads on used own HTTP/1.1 recordings are refused).
+//	   - Status-only writes (isWrite == true): markedNoise and VerdictAppMinted
+//	     stay allowed; non-app-minted changed writes are allowed except on
+//	     ZooKeeper.
+//
+//	C. Recording from OUTSIDE every test (outside == true):
+//	   - Reads (isWrite == false): markedNoise and moved KindTimestamp stay
+//	     allowed; strictly before the first test (!inOpenTest && BeforeFirstTest),
+//	     allowed only while UNUSED (!IsRecordingUsed), except Redis, HTTP/1.1,
+//	     and HTTP/2 (preserved as v3.13.23); everywhere else (ordinary gap,
+//	     mocks set, or inside an open test) REFUSED regardless of verdict.
+//	   - Status-only writes (isWrite == true): markedNoise, VerdictAppMinted,
+//	     and calls strictly before the first test stay allowed; VerdictUnclear
+//	     and VerdictDifferent inside an open test or in an ordinary gap after
+//	     the first test follow writePolicy or outsideRecordingWritePolicyFor
+//	     (default OutsideRecordingWriteRefuse across all protocols).
 //
 // Equal requests never reach this guard. Correlation/request headers (such as
 // X-Request-Id) are not request values and should not be passed through this
@@ -275,17 +275,27 @@ func AllowOutsideRecordingChangedValueWithKind(
 	if mk == nil || db == nil {
 		return true
 	}
+	inTest := inOpenTestForOutsideGuard(db)
+	own := inTest && OwnedByOpenTest(db, mk)
+	outside := IsOutsideEveryTestRecording(db, mk)
+	if !own && !outside {
+		return verdict == dynamicval.VerdictAppMinted &&
+			(isWrite || kind == dynamicval.KindTimestamp)
+	}
 	if !isWrite {
 		if verdict == dynamicval.VerdictAppMinted && kind == dynamicval.KindTimestamp {
 			return true
 		}
-		if !IsOutsideEveryTestRecording(db, mk) {
-			if outsideGuardAllowsOwnUsedRead(mk.Kind) {
+		if own {
+			if mk.Kind == outsideGuardKindZooKeeper {
+				return false
+			}
+			if !IsRecordingUsed(db, mk) {
 				return true
 			}
-			return !IsRecordingUsed(db, mk)
+			return mk.Kind == models.HTTP && verdict == dynamicval.VerdictAppMinted
 		}
-		if !inOpenTestForOutsideGuard(db) && beforeFirstTestForOutside(db) {
+		if !inTest && beforeFirstTestForOutside(db) {
 			if outsideGuardAllowsBootUsedRead(mk.Kind) {
 				return true
 			}
@@ -296,10 +306,10 @@ func AllowOutsideRecordingChangedValueWithKind(
 	if verdict == dynamicval.VerdictAppMinted {
 		return true
 	}
-	if !IsOutsideEveryTestRecording(db, mk) {
-		return true
+	if own {
+		return mk.Kind != outsideGuardKindZooKeeper
 	}
-	if !inOpenTestForOutsideGuard(db) && beforeFirstTestForOutside(db) {
+	if !inTest && beforeFirstTestForOutside(db) {
 		return true
 	}
 	policy := outsideRecordingWritePolicyFor(mk.Kind)

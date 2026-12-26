@@ -13,6 +13,7 @@ type stubOutsideGuardDB struct {
 	inTest      bool
 	beforeFirst bool
 	outsideMock map[string]bool
+	ownMock     map[string]bool
 	usedMock    map[string]bool
 	tracker     bool
 }
@@ -21,6 +22,15 @@ func (s stubOutsideGuardDB) TrackerAhead() bool            { return s.tracker }
 func (s stubOutsideGuardDB) OutsideTestView() (bool, bool) { return s.outsideView, true }
 func (s stubOutsideGuardDB) InOpenTest() bool              { return s.inTest }
 func (s stubOutsideGuardDB) BeforeFirstTest() bool         { return s.beforeFirst }
+func (s stubOutsideGuardDB) OwnedByOpenTest(m *models.Mock) bool {
+	if m == nil || !s.inTest {
+		return false
+	}
+	if s.ownMock != nil {
+		return s.ownMock[m.Name]
+	}
+	return !s.outsideMock[m.Name]
+}
 func (s stubOutsideGuardDB) IsOutsidePoolUsed(name string) bool {
 	return s.usedMock[name]
 }
@@ -260,8 +270,73 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 			t.Fatalf("used own recording %s must still allow markedNoise", mk.Kind)
 		}
 	}
-	if !AllowOutsideRecordingChangedValueWithKind(usedInTestDB, ownHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
-		t.Fatal("used own HTTP/1.1 recording must stay allowed as v3.13.23")
+	if AllowOutsideRecordingChangedValueWithKind(usedInTestDB, ownHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("used own HTTP/1.1 recording must refuse non-app-minted changed read (e.g. U7 -> U11)")
+	}
+	if AllowOutsideRecordingChangedValueWithKind(usedInTestDB, ownHTTP, dynamicval.VerdictDifferent, dynamicval.KindNone, false, false) {
+		t.Fatal("used own HTTP/1.1 recording must refuse VerdictDifferent read")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(usedInTestDB, ownHTTP, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatal("used own HTTP/1.1 recording must allow app-minted value (e.g. own new UUID)")
+	}
+
+	// ZooKeeper own unused recording with a changed value is refused (except
+	// markedNoise, moved KindTimestamp, or status-only app-minted write).
+	ownZK := &models.Mock{Name: "mock-own-zk", Kind: models.Kind("ZooKeeper"), TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
+	if AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("ZooKeeper own unused recording must refuse VerdictUnclear read")
+	}
+	if AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatal("ZooKeeper own unused recording must refuse app-minted UUID read")
+	}
+	if AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("ZooKeeper own unused recording must refuse non-app-minted write")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+		t.Fatal("ZooKeeper own unused recording must keep moved KindTimestamp read allowed")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictUnclear, dynamicval.KindNone, true, false) {
+		t.Fatal("ZooKeeper own unused recording must keep markedNoise allowed")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, true) {
+		t.Fatal("ZooKeeper own unused status-only write with VerdictAppMinted must stay allowed")
+	}
+
+	// Recording owned by ANOTHER test (!own && !outside): refused in a gap AND
+	// inside a different open test for both reads and writes, except marked
+	// noise, moved KindTimestamp, or status-only VerdictAppMinted write.
+	otherTestOwn := &models.Mock{Name: "mock-t2-own", Kind: models.PostgresV3, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
+	inT1WithOwnMap := stubOutsideGuardDB{
+		outsideView: false,
+		inTest:      true,
+		ownMock:     map[string]bool{ownPG.Name: true},
+		outsideMock: map[string]bool{outsidePG.Name: true},
+	}
+	for _, tc := range []struct {
+		label string
+		db    MockMemDb
+	}{
+		{"gap_after_t1_other_test_mock", gapDB},
+		{"inside_t1_other_test_mock", inT1WithOwnMap},
+	} {
+		if AllowOutsideRecordingChangedValueWithKind(tc.db, otherTestOwn, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+			t.Fatalf("%s: read with VerdictUnclear against another test's recording must be refused", tc.label)
+		}
+		if AllowOutsideRecordingChangedValueWithKind(tc.db, otherTestOwn, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("%s: read with app-minted UUID against another test's recording must be refused", tc.label)
+		}
+		if AllowOutsideRecordingChangedValueWithKind(tc.db, otherTestOwn, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+			t.Fatalf("%s: non-app-minted write against another test's recording must be refused", tc.label)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(tc.db, otherTestOwn, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+			t.Fatalf("%s: moved KindTimestamp read must stay allowed", tc.label)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(tc.db, otherTestOwn, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, true) {
+			t.Fatalf("%s: status-only write with VerdictAppMinted must stay allowed", tc.label)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(tc.db, otherTestOwn, dynamicval.VerdictUnclear, dynamicval.KindNone, true, false) {
+			t.Fatalf("%s: markedNoise must stay allowed", tc.label)
+		}
 	}
 
 	// Before first test: unused outside recordings stay allowed; used outside
