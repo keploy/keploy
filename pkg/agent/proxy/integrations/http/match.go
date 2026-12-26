@@ -8267,12 +8267,21 @@ func destHostnameOnly(d destination) string {
 	return strings.Trim(h, "[]")
 }
 
-func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock, targetHost string) bool {
-	if targetHost == "" {
+func sameOutsideHostPort(a, b destination) bool {
+	if sameDestination(a, b) {
+		return true
+	}
+	ah := strings.ToLower(strings.TrimSpace(a.host))
+	bh := strings.ToLower(strings.TrimSpace(b.host))
+	return ah != "" && bh != "" && ah == bh
+}
+
+func recordedSetHasDestination(mockDb integrations.MockMemDb, cands []*models.Mock, target destination) bool {
+	if strings.TrimSpace(target.host) == "" {
 		return false
 	}
 	for _, m := range cands {
-		if m != nil && destHostnameOnly(recordedDestination(m)) == targetHost {
+		if m != nil && sameOutsideHostPort(target, recordedDestination(m)) {
 			return true
 		}
 	}
@@ -8285,7 +8294,7 @@ func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock,
 		if err != nil || m == nil || m.Kind != models.HTTP {
 			return true
 		}
-		if destHostnameOnly(recordedDestination(m)) == targetHost {
+		if sameOutsideHostPort(target, recordedDestination(m)) {
 			found = true
 			return false
 		}
@@ -8299,7 +8308,7 @@ func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock,
 		if err != nil || m == nil {
 			return true
 		}
-		if destHostnameOnly(recordedDestination(m)) == targetHost {
+		if sameOutsideHostPort(target, recordedDestination(m)) {
 			found = true
 			return false
 		}
@@ -8310,7 +8319,7 @@ func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock,
 	}
 	if sess, err := mockDb.GetSessionMocks(); err == nil {
 		for _, m := range sess {
-			if m != nil && m.Kind == models.HTTP && destHostnameOnly(recordedDestination(m)) == targetHost {
+			if m != nil && m.Kind == models.HTTP && sameOutsideHostPort(target, recordedDestination(m)) {
 				return true
 			}
 		}
@@ -8318,14 +8327,14 @@ func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock,
 	return false
 }
 
-// outsideWriteHostTier checks hostname compatibility for outside-of-test
+// outsideWriteHostTier checks destination compatibility for outside-of-test
 // changed writes while remaining port-tolerant for ephemeral/testcontainer
-// ports:
+// ports on the same hostname:
 //
 //	 0 = exact same destination (host:port)
 //	 1 = same hostname, different port (ephemeral/container port)
-//	 2 = different hostname where live hostname occurs nowhere in recording (CI host rename)
-//	-1 = different hostname where live hostname exists elsewhere in recording (refused)
+//	 2 = different hostname where live host:port occurs nowhere in recording (CI host rename)
+//	-1 = different hostname where live host:port exists elsewhere in recording (refused)
 func outsideWriteHostTier(live destination, m *models.Mock, liveHostKnownInSet bool) int {
 	recDest := recordedDestination(m)
 	if sameDestination(live, recDest) {
@@ -8389,8 +8398,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
 	servedTracker := servedInReplayFor(mockDb)
-	liveHostOnly := destHostnameOnly(live)
-	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
+	liveHostKnown := recordedSetHasDestination(mockDb, cands, live)
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
@@ -9075,8 +9083,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	windows, _ := mockDb.(integrations.TestWindows)
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
-	liveHostOnly := destHostnameOnly(live)
-	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
+	liveHostKnown := recordedSetHasDestination(mockDb, cands, live)
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
