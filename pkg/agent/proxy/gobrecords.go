@@ -57,14 +57,14 @@ type gobRecords struct {
 	lessons   []lesson
 	seenTypes map[reflect.Type]struct{}
 	// freshFrom is the offset from which every record is a gob stream of its
-	// own: math.MaxInt64 until an encode fails.
+	// own: math.MaxInt64 until an encode fails or Finalize releases the writer.
 	freshFrom int64
 
 	// Reader side.
 	mu      sync.Mutex
 	free    []*keptDecoder
 	built   atomic.Int64 // gob decoders made (DecodersBuilt)
-	encodes atomic.Int64 // encodeOnce calls made (Encodes)
+	encodes atomic.Int64 // gob record encodes performed (Encodes)
 }
 
 // lesson locates a record as first written: the type definitions it sent
@@ -281,7 +281,10 @@ func gobReadUint(b []byte) (uint64, []byte, bool) {
 // encodeLocked returns v encoded for the store with no type definition in
 // it, or, once the stream cannot go on (freshFrom), as a gob stream of its
 // own. offset is where the store writes next, and store keeps a lesson's
-// bytes there. Caller holds the store's mu.
+// bytes there. When freshFrom == math.MaxInt64, the returned slice may alias
+// g.encBuf until the next encodeLocked or releaseWriterLocked call; callers
+// must write or copy it before encoding another value. Caller holds the
+// store's mu.
 func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]byte) (int64, int, error)) ([]byte, error) {
 	if g.freshFrom == math.MaxInt64 {
 		if g.enc == nil {
@@ -291,13 +294,14 @@ func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]b
 		var pending []reflect.Type
 		walkInterfaces(reflect.ValueOf(v), g.seenTypes, &pending)
 
-		first, err := g.encodeOnce(v)
+		raw, err := g.encodeOnceRaw(v)
 		if err == nil {
-			if len(pending) == 0 && !hasTopLevelTypeDef(first) {
-				return first, nil
+			if len(pending) == 0 && !hasTopLevelTypeDef(raw) {
+				return raw, nil
 			}
+			first := bytes.Clone(raw)
 			var second []byte
-			second, err = g.encodeOnce(v)
+			second, err = g.encodeOnceRaw(v)
 			if err == nil {
 				for _, pt := range pending {
 					g.seenTypes[pt] = struct{}{}
@@ -307,7 +311,7 @@ func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]b
 				}
 				off, n, storeErr := store(first)
 				if storeErr != nil {
-					g.freshFrom, g.enc, g.seenTypes = offset, nil, nil
+					g.freshFrom, g.enc, g.encBuf, g.seenTypes = offset, nil, bytes.Buffer{}, nil
 					return nil, storeErr
 				}
 				g.lessons = append(g.lessons, lesson{off: off, n: n, resp: resp})
@@ -315,13 +319,33 @@ func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]b
 			}
 		}
 		// The encoder may have sent a definition no lesson holds.
-		g.freshFrom, g.enc, g.seenTypes = offset, nil, nil
+		g.freshFrom, g.enc, g.encBuf, g.seenTypes = offset, nil, bytes.Buffer{}, nil
 	}
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(v); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// releaseWriterLocked drops the gob encoder, its scratch buffer, and its
+// seen-type table once loading finishes. Records already written before
+// offset keep decoding via lessons and kept decoders; any later Add writes
+// standalone gob streams from offset onward. Caller holds the store's mu.
+func (g *gobRecords) releaseWriterLocked(offset int64) {
+	if g.enc != nil && g.freshFrom == math.MaxInt64 {
+		g.freshFrom = offset
+	}
+	g.enc = nil
+	g.encBuf = bytes.Buffer{}
+	g.seenTypes = nil
+}
+
+// clearDecoders drops all idle pooled decoders.
+func (g *gobRecords) clearDecoders() {
+	g.mu.Lock()
+	g.free = nil
+	g.mu.Unlock()
 }
 
 // encodeStandalone encodes v as a self-contained gob stream using a throwaway
@@ -336,18 +360,21 @@ func (g *gobRecords) encodeStandalone(v any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// encodeOnce returns v as the store's encoder writes it next.
-func (g *gobRecords) encodeOnce(v any) ([]byte, error) {
+// encodeOnceRaw returns v as the store's encoder writes it next. The returned
+// slice aliases g.encBuf unless g.encBuf grew past maxPooledGobBufBytes, in
+// which case it is detached and g.encBuf is dropped so a single oversized
+// record cannot pin a multi-megabyte buffer.
+func (g *gobRecords) encodeOnceRaw(v any) ([]byte, error) {
 	g.encodes.Add(1)
 	g.encBuf.Reset()
 	if err := g.enc.Encode(v); err != nil {
 		return nil, err
 	}
-	out := bytes.Clone(g.encBuf.Bytes())
+	b := g.encBuf.Bytes()
 	if g.encBuf.Cap() > maxPooledGobBufBytes {
 		g.encBuf = bytes.Buffer{}
 	}
-	return out, nil
+	return b, nil
 }
 
 // decodeRecord decodes the record rec stored at off into a new T.
@@ -421,8 +448,11 @@ func (k *keptDecoder) learn(d *DiskMocks, lessons []lesson) error {
 }
 
 // decode decodes b, read whole, into v. On an error the caller drops k.
+// k.in is reset to nil before returning so an idle keptDecoder never pins
+// the last decoded record slice.
 func (k *keptDecoder) decode(b []byte, v any) error {
 	k.in.Reset(b)
+	defer k.in.Reset(nil)
 	if err := k.dec.Decode(v); err != nil {
 		return err
 	}

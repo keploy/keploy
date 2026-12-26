@@ -122,14 +122,18 @@ type DiskMocks struct {
 	clocks  []string
 
 	// budget is how many bytes of records the store keeps in memory
-	// (residentBudgetBytes); the first records up to it stay there, in mem by
-	// offset, and once one does not fit, it and every record after it go to
-	// the file, at their offset less memEnd.
-	budget     int64
-	mem        map[int64][]byte
-	memEnd     int64
-	fileBuf    []byte // buffered disk writes flushed in chunks or before read-back
-	fileBufOff int64  // file offset corresponding to fileBuf[0]
+	// (residentBudgetBytes); the first records up to it stay there, packed
+	// contiguously in mem [0..memEnd), and once one does not fit, it and every
+	// record after it go to the file, at their offset less memEnd. If a temp
+	// file write fails (e.g. full /tmp), the store fails open into memory
+	// (tailInMem=true) inside fileBuf up to fallbackCap total resident bytes.
+	budget      int64
+	fallbackCap int64
+	mem         []byte
+	memEnd      int64
+	fileBuf     []byte // buffered disk writes [fileBufOff..offset-memEnd); holds in-mem tail when tailInMem is true
+	fileBufOff  int64  // file offset corresponding to fileBuf[0]
+	tailInMem   bool   // latched true on first disk write error within fallbackCap
 
 	// records decodes what the store reads, with decoders that live as long
 	// as it does (gobRecords).
@@ -264,8 +268,32 @@ type diskEntry struct {
 const responseSpillMinBytes = 8 * 1024
 
 // residentBudgetBytes is how many bytes of encoded records a store keeps in
-// memory before it writes the rest to its file.
-const residentBudgetBytes = 64 << 20
+// memory before streaming the rest to its unlinked temp file (which stays hot
+// in the OS page cache without pinning Go heap or inflating GC targets).
+const residentBudgetBytes = 512 << 10
+
+// defaultDiskFallbackCapBytes bounds how many total resident encoded bytes
+// (mem + in-memory tail) a store may hold when the temp file cannot accept
+// writes (e.g. a full /tmp), preserving prior in-memory replay behavior.
+const defaultDiskFallbackCapBytes = 64 << 20
+
+// diskWriteFilterFn is a test-only seam (nil in production) allowing cross-
+// package upload tests to simulate temp-file write failures cleanly under -race.
+var diskWriteFilterFn atomic.Pointer[func(off int64, n int) error]
+
+// SetDiskMocksWriteFilterForTesting installs a temporary filter invoked before
+// DiskMocks temp-file WriteAt calls and returns a restore function.
+func SetDiskMocksWriteFilterForTesting(fn func(off int64, n int) error) func() {
+	var ptr *func(off int64, n int) error
+	if fn != nil {
+		f := fn
+		ptr = &f
+	}
+	prev := diskWriteFilterFn.Swap(ptr)
+	return func() {
+		diskWriteFilterFn.Store(prev)
+	}
+}
 
 // spilledResponse is the elided response payload, stored apart from the mock so
 // scans and the resident window hold only matchers. Exactly one field is set.
@@ -448,6 +476,10 @@ func newDiskMocks(logger *zap.Logger, budget int64) (*DiskMocks, error) {
 	if os.Remove(path) == nil {
 		path = ""
 	}
+	fallbackCap := int64(defaultDiskFallbackCapBytes)
+	if budget > fallbackCap {
+		fallbackCap = budget
+	}
 	return &DiskMocks{
 		id:                 diskStores.Add(1),
 		f:                  f,
@@ -455,9 +487,24 @@ func newDiskMocks(logger *zap.Logger, budget int64) (*DiskMocks, error) {
 		byName:             make(map[string]diskEntry),
 		logger:             logger,
 		budget:             budget,
+		fallbackCap:        fallbackCap,
 		records:            newGobRecords(),
 		startupCacheBudget: defaultStartupBandCacheBytes,
 	}, nil
+}
+
+// SetDiskFallbackBudget sets the maximum total resident encoded bytes (mem +
+// fail-open in-memory tail) this store may retain if temp-file writes fail.
+func (d *DiskMocks) SetDiskFallbackBudget(capBytes int64) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if capBytes < d.budget {
+		capBytes = d.budget
+	}
+	d.fallbackCap = capBytes
+	d.mu.Unlock()
 }
 
 // EligibleForDisk reports whether a mock goes to disk: only per-test mocks with
@@ -541,11 +588,12 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 		var b []byte
 		var err error
+		standaloneSpill := spillMeta != nil && spillMeta.bytes >= standaloneSpillGobMinBytes
 		// Large spilled responses (>= 256 KiB) encode as standalone gob
 		// streams so they never grow the shared gob.Encoder buffer, never
 		// pin a multi-megabyte type lesson in d.mem/lessons, and never grow
 		// pooled keptDecoder read buffers on load.
-		if spillMeta != nil && spillMeta.bytes >= standaloneSpillGobMinBytes {
+		if standaloneSpill {
 			b, err = d.records.encodeStandalone(&sr)
 		} else {
 			b, err = d.records.encodeLocked(&sr, true, d.offset, d.writeLocked)
@@ -553,9 +601,13 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		if err != nil {
 			return fmt.Errorf("disk mocks: encode response %q: %w", m.Name, err)
 		}
-		respBlob = b
-		if (m.Kind == models.Mongo || m.Kind == models.MySQL) && len(respBlob) < responseSpillMinBytes {
+		if (m.Kind == models.Mongo || m.Kind == models.MySQL) && len(b) < responseSpillMinBytes {
 			spill, respBlob, spillMeta = false, nil, nil
+		} else if standaloneSpill {
+			respBlob = b
+		} else {
+			// Detach from d.records.encBuf before encoding m below.
+			respBlob = bytes.Clone(b)
 		}
 	}
 
@@ -775,55 +827,115 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 // to minimize per-mock write syscalls while keeping buffering bounded.
 const diskWriteBufSize = 256 << 10
 
+// writeFileAtLocked writes b to d.f at fileOff (honoring any test write filter).
+// Caller holds d.mu.
+func (d *DiskMocks) writeFileAtLocked(b []byte, fileOff int64) (int, error) {
+	if fp := diskWriteFilterFn.Load(); fp != nil {
+		if err := (*fp)(fileOff, len(b)); err != nil {
+			return 0, err
+		}
+	}
+	return d.f.WriteAt(b, fileOff)
+}
+
+// enterTailInMemLocked latches fail-open in-memory tail mode after a temp-file
+// write error so the set keeps replaying up to d.fallbackCap total resident bytes.
+// Caller holds d.mu.
+func (d *DiskMocks) enterTailInMemLocked(err error) {
+	if d.tailInMem {
+		return
+	}
+	d.tailInMem = true
+	if d.logger != nil {
+		d.logger.Warn("disk mocks: temp file write failed; keeping tail in memory up to fallback budget",
+			zap.Error(err),
+			zap.Int64("fileWrittenBytes", d.fileBufOff),
+			zap.Int64("fallbackCapBytes", d.fallbackCap))
+	}
+}
+
 // flushFileBufLocked writes any buffered disk bytes to d.f. Caller holds d.mu.
 func (d *DiskMocks) flushFileBufLocked() error {
-	if len(d.fileBuf) == 0 {
+	if len(d.fileBuf) == 0 || d.tailInMem {
 		return nil
 	}
-	if _, err := d.f.WriteAt(d.fileBuf, d.fileBufOff); err != nil {
+	if _, err := d.writeFileAtLocked(d.fileBuf, d.fileBufOff); err != nil {
 		return err
 	}
 	d.fileBuf = d.fileBuf[:0]
 	return nil
 }
 
-// Flush flushes any buffered disk writes to the backing file.
+// Flush flushes any buffered disk writes to the backing file. If the temp file
+// cannot accept the final buffer and the total resident size fits fallbackCap,
+// Flush fails open into in-memory tail mode instead of aborting the test set.
 func (d *DiskMocks) Flush() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
 		return fmt.Errorf("disk mocks: store closed")
 	}
-	return d.flushFileBufLocked()
+	if d.tailInMem || len(d.fileBuf) == 0 {
+		return nil
+	}
+	if err := d.flushFileBufLocked(); err != nil {
+		if d.memEnd+int64(len(d.fileBuf)) <= d.fallbackCap {
+			d.enterTailInMemLocked(err)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // writeLocked appends b at the running offset and advances it: in memory
 // while the records so far and b fit the budget, else to the file (buffered
 // in up to diskWriteBufSize chunks), and so is every record after it, as the
-// offset only grows. The store keeps b, which nothing may change after.
+// offset only grows. If a file write fails (e.g. full /tmp), writeLocked fails
+// open into memory (tailInMem) inside d.fileBuf up to d.fallbackCap total
+// resident bytes. writeLocked copies b into d.mem or d.fileBuf (or writes it
+// directly to d.f), so callers may reuse b after writeLocked returns.
 // Caller holds mu.
 func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
 	off := d.offset
 	if off+int64(len(b)) <= d.budget {
-		if d.mem == nil {
-			d.mem = make(map[int64][]byte)
-		}
-		d.mem[off] = b
+		d.mem = append(d.mem, b...)
 		d.offset += int64(len(b))
 		d.memEnd = d.offset
 		return off, len(b), nil
 	}
 	fileOff := off - d.memEnd
+	if d.tailInMem {
+		if d.memEnd+int64(len(d.fileBuf))+int64(len(b)) > d.fallbackCap {
+			return 0, 0, fmt.Errorf("disk mocks: temp file full and in-memory fallback budget (%d B) exceeded", d.fallbackCap)
+		}
+		d.fileBuf = append(d.fileBuf, b...)
+		d.offset += int64(len(b))
+		return off, len(b), nil
+	}
 	if len(d.fileBuf) == 0 {
 		d.fileBufOff = fileOff
 	}
 	if len(d.fileBuf)+len(b) > diskWriteBufSize {
 		if err := d.flushFileBufLocked(); err != nil {
+			if d.memEnd+int64(len(d.fileBuf))+int64(len(b)) <= d.fallbackCap {
+				d.enterTailInMemLocked(err)
+				d.fileBuf = append(d.fileBuf, b...)
+				d.offset += int64(len(b))
+				return off, len(b), nil
+			}
 			return 0, 0, err
 		}
 		if len(b) >= diskWriteBufSize {
-			n, err := d.f.WriteAt(b, fileOff)
+			n, err := d.writeFileAtLocked(b, fileOff)
 			if err != nil {
+				if d.memEnd+int64(len(b)) <= d.fallbackCap {
+					d.fileBufOff = fileOff
+					d.enterTailInMemLocked(err)
+					d.fileBuf = append(d.fileBuf, b...)
+					d.offset += int64(len(b))
+					return off, len(b), nil
+				}
 				return 0, 0, err
 			}
 			d.offset += int64(n)
@@ -838,7 +950,8 @@ func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
 
 // bytesAt returns the n bytes stored at off: the record itself while it is
 // kept in memory (never changed, so it is read without a copy), else read
-// from the file, which nothing writes again once written.
+// from the in-memory fail-open tail or the file, which nothing writes again
+// once written.
 func (d *DiskMocks) bytesAt(off int64, n int) ([]byte, error) {
 	d.mu.Lock()
 	if d.closed {
@@ -846,20 +959,36 @@ func (d *DiskMocks) bytesAt(off int64, n int) ([]byte, error) {
 		return nil, fmt.Errorf("disk mocks: store closed")
 	}
 	if off < d.memEnd {
-		b, ok := d.mem[off]
-		d.mu.Unlock()
-		if !ok || len(b) != n {
+		if off < 0 || n < 0 || off+int64(n) > int64(len(d.mem)) {
+			d.mu.Unlock()
 			return nil, fmt.Errorf("disk mocks: no record of %d bytes at %d", n, off)
 		}
+		b := d.mem[off : off+int64(n)]
+		d.mu.Unlock()
 		return b, nil
 	}
-	if len(d.fileBuf) > 0 {
+	fileOff := off - d.memEnd
+	if !d.tailInMem && len(d.fileBuf) > 0 {
 		if err := d.flushFileBufLocked(); err != nil {
-			d.mu.Unlock()
-			return nil, err
+			if d.memEnd+int64(len(d.fileBuf)) <= d.fallbackCap {
+				d.enterTailInMemLocked(err)
+			} else {
+				d.mu.Unlock()
+				return nil, err
+			}
 		}
 	}
-	f, fileOff := d.f, off-d.memEnd
+	if d.tailInMem && fileOff >= d.fileBufOff {
+		rel := fileOff - d.fileBufOff
+		if rel < 0 || n < 0 || rel+int64(n) > int64(len(d.fileBuf)) {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("disk mocks: no fallback record of %d bytes at %d", n, off)
+		}
+		b := d.fileBuf[rel : rel+int64(n)]
+		d.mu.Unlock()
+		return b, nil
+	}
+	f := d.f
 	d.mu.Unlock()
 	buf := make([]byte, n)
 	if _, err := f.ReadAt(buf, fileOff); err != nil {
@@ -891,13 +1020,34 @@ func (d *DiskMocks) finalizeLocked() error {
 	if d.closed {
 		return fmt.Errorf("disk mocks: store closed")
 	}
-	if len(d.fileBuf) > 0 {
+	if !d.tailInMem && len(d.fileBuf) > 0 {
 		if err := d.flushFileBufLocked(); err != nil {
-			if d.logger != nil {
-				d.logger.Warn("disk mocks: flush buffered writes during finalize failed", zap.Error(err))
+			if d.memEnd+int64(len(d.fileBuf)) <= d.fallbackCap {
+				d.enterTailInMemLocked(err)
+			} else {
+				if d.logger != nil {
+					d.logger.Warn("disk mocks: flush buffered writes during finalize failed", zap.Error(err))
+				}
+				return err
 			}
-			return err
 		}
+	}
+	// Release write-only buffers once loading is done so the store does not
+	// retain gob encoder scratch buffers, type tables, or the 256 KiB disk
+	// write buffer across the rest of replay (preserving d.fileBuf only when
+	// tailInMem holds fail-open records from a full temp disk).
+	if !d.tailInMem {
+		d.fileBuf = nil
+	} else if cap(d.fileBuf)-len(d.fileBuf) > 64<<10 {
+		tight := make([]byte, len(d.fileBuf))
+		copy(tight, d.fileBuf)
+		d.fileBuf = tight
+	}
+	d.records.releaseWriterLocked(d.offset)
+	if cap(d.mem)-len(d.mem) > 64<<10 {
+		tight := make([]byte, len(d.mem))
+		copy(tight, d.mem)
+		d.mem = tight
 	}
 	if d.finalize {
 		return nil
@@ -3393,14 +3543,21 @@ func (d *DiskMocks) findByNameLocked(name string) (diskEntry, bool, error) {
 func (d *DiskMocks) DiskBytes() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.tailInMem {
+		return d.fileBufOff
+	}
 	return d.offset - d.memEnd
 }
 
 // ResidentBytes returns the bytes of records kept in memory, at most the
-// store's budget (diagnostics/tests).
+// store's budget (or fallback cap when temp-file writes failed open into
+// memory; diagnostics/tests).
 func (d *DiskMocks) ResidentBytes() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.tailInMem {
+		return d.memEnd + int64(len(d.fileBuf))
+	}
 	return d.memEnd
 }
 
@@ -3414,6 +3571,9 @@ func (d *DiskMocks) Close() error {
 	d.closed = true
 	d.mem = nil
 	d.fileBuf = nil
+	d.tailInMem = false
+	d.records.releaseWriterLocked(d.offset)
+	d.records.clearDecoders()
 	d.beforeCache = beforeBandCache{}
 	d.kindCache = nil
 	d.kindCacheBytes = 0

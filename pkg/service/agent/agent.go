@@ -1741,6 +1741,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
+			d.SetDiskFallbackBudget(diskStoreFallbackMemBudgetBytes(resBudget))
 			d.SetIndexBudget(resBudget.IndexBudgetBytes)
 			if capBytes := resBudget.BudgetBytes / 4; capBytes > 0 && capBytes < (128<<20) {
 				d.SetStartupCacheBudget(capBytes)
@@ -1755,13 +1756,14 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	var unfilteredDisk *proxyPkg.DiskMocks
 	if header.UnfilteredCount > 0 && (disk != nil || header.UnfilteredCount > unfilteredResidentLimit || int64(header.UnfilteredCount)*3072 > resBudget.BudgetBytes) {
 		unfMemCap := int64(unfilteredDiskBudgetBytes)
-		if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < unfMemCap {
+		if scaled := resBudget.BudgetBytes / 1024; scaled > 0 && scaled < unfMemCap {
 			unfMemCap = scaled
 		}
 		ud, udErr := proxyPkg.NewDiskMocksWithBudget(a.logger, unfMemCap)
 		if udErr != nil {
 			a.logger.Warn("on-disk unfiltered mock store unavailable; keeping unfiltered mocks resident", zap.Error(udErr))
 		} else {
+			ud.SetDiskFallbackBudget(unfilteredDiskFallbackMemBudgetBytes(resBudget))
 			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
 			ud.SetSortByReqTime()
 			ud.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
@@ -2035,7 +2037,7 @@ const unfilteredResidentLimit = 1024
 
 // unfilteredDiskBudgetBytes caps the in-memory encoded gob buffer of
 // unfilteredDisk so large unfiltered corpora spill promptly to the temp file.
-const unfilteredDiskBudgetBytes = 8 << 20
+const unfilteredDiskBudgetBytes = 256 << 10
 
 type stagedUnfilteredState struct {
 	valid           bool
