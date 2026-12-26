@@ -449,6 +449,7 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = recMock.Spec.ReqTimestampMock
+	cOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 	for k := range liveVals {
 		if recVals[k] == liveVals[k] {
 			continue
@@ -653,6 +654,7 @@ func (b *mysqlOwnShapeBucket) noLaterExactReorderedLocked(
 	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = recMock.Spec.ReqTimestampMock
+	cOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 	for k := range liveVals {
 		if recVals[k] == liveVals[k] {
 			continue
@@ -1584,6 +1586,7 @@ func tryMySQLOwnTestIndexFastPath(
 	ensureBaseOpts := func() {
 		if !baseOptsReady {
 			baseOpts = newMySQLDynamicValBaseOpts(logger, mockDb)
+			baseOpts.AppZone = mysqlAppZoneOf(ctx)
 			attrNames = extractLiveAttrNames(req)
 			baseOptsReady = true
 		}
@@ -1648,6 +1651,7 @@ func tryMySQLOwnTestIndexFastPath(
 	}
 
 	var bestFallback *models.Mock
+	var bestFallbackPin *dynamicval.ClockZonePin
 	bestFallbackRank := 18
 	bestFallbackMask := false
 	bestFallbackNoiseRule := false
@@ -1757,6 +1761,7 @@ func tryMySQLOwnTestIndexFastPath(
 						}, true
 					}
 					bestFallback, bestFallbackRank, bestFallbackMask, bestFallbackNoiseRule = m, authRank, true, false
+					bestFallbackPin = nil
 					bestFallbackPos = pos
 					bestFallbackVerdict = dynamicval.VerdictAppMinted
 					return mysqlFastPathResult{}, false
@@ -1818,10 +1823,12 @@ func tryMySQLOwnTestIndexFastPath(
 			}
 		}
 		ensureBaseOpts()
-		if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, sqlText, req, baseOpts, isWriteCmd, writeRepeatRefused, false, &spentMemo) {
+		candOpts := baseOpts
+		candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+		if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, sqlText, req, candOpts, isWriteCmd, writeRepeatRefused, false, &spentMemo) {
 			return mysqlFastPathResult{}, false
 		}
-		if !isWriteCmd && mysqlReqHasClockDateOrTime(req, sqlText) && !mysqlCandidateHasStrictClockDistance(mockDb, m, sqlText, req, baseOpts) {
+		if !isWriteCmd && mysqlReqHasClockDateOrTime(req, sqlText) && !mysqlCandidateHasStrictClockDistance(mockDb, m, sqlText, req, candOpts) {
 			if !checkNoiseAllowed() {
 				return mysqlFastPathResult{}, true
 			}
@@ -1831,7 +1838,7 @@ func tryMySQLOwnTestIndexFastPath(
 		}
 		var tracker mysqlUnclearTracker
 		rcLookup := ensureRCLookup()
-		eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fnames, attrNames, &tracker, rcLookup)
+		eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, candOpts, m, fnames, attrNames, &tracker, rcLookup)
 		fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, true, &fnames, eval, &tracker)
 		if !fit {
 			if checkNoiseAllowed() {
@@ -1843,6 +1850,7 @@ func tryMySQLOwnTestIndexFastPath(
 				if bestFallback == nil || authRank < bestFallbackRank ||
 					(authRank == bestFallbackRank && noiseRank.betterThan(bestFallbackCandRank)) {
 					bestFallback, bestFallbackRank, bestFallbackMask, bestFallbackNoiseRule = m, authRank, false, true
+					bestFallbackPin = candOpts.ClockZonePin
 					bestFallbackPos = pos
 					bestFallbackVerdict = dynamicval.VerdictUnclear
 					bestFallbackUPath, bestFallbackUReason = "", "noise_mark"
@@ -1890,13 +1898,16 @@ func tryMySQLOwnTestIndexFastPath(
 				noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 			} else if !hasMySQLDynamicNotice(mockDb, "lookalike:"+shape) && pos >= 0 {
 				if nextMockAlsoFits(pos, func(nm *models.Mock) bool {
-					ne := newMySQLDynamicValVerdictEvaluator(ctx, baseOpts, nm, fnames, attrNames)
+					probeOpts := baseOpts
+					probeOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+					ne := newMySQLDynamicValVerdictEvaluator(ctx, probeOpts, nm, fnames, attrNames)
 					nfit, nv, _, _ := gate.allowsExcusedDriftVerdict(ctx, nm, verdicts, leftOut, true, true, &fnames, ne, nil)
 					return nfit && nv == dynamicval.VerdictAppMinted
 				}) {
 					noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 				}
 			}
+			baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 			return mysqlFastPathResult{
 				matched: true,
 				mock:    m,
@@ -1905,6 +1916,7 @@ func tryMySQLOwnTestIndexFastPath(
 		}
 		if betterCand {
 			bestFallback, bestFallbackRank, bestFallbackMask, bestFallbackNoiseRule = m, authRank, false, false
+			bestFallbackPin = candOpts.ClockZonePin
 			bestFallbackPos = pos
 			bestFallbackVerdict, bestFallbackUPath, bestFallbackUReason = v, uPath, uReason
 			bestFallbackCandRank = candRank
@@ -1983,13 +1995,18 @@ func tryMySQLOwnTestIndexFastPath(
 				noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 			} else if !hasMySQLDynamicNotice(mockDb, "lookalike:"+shape) && bestFallbackPos >= 0 {
 				if nextMockAlsoFits(bestFallbackPos, func(nm *models.Mock) bool {
-					ne := newMySQLDynamicValVerdictEvaluator(ctx, baseOpts, nm, fnames, attrNames)
+					probeOpts := baseOpts
+					probeOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+					ne := newMySQLDynamicValVerdictEvaluator(ctx, probeOpts, nm, fnames, attrNames)
 					nfit, nv, _, _ := gate.allowsExcusedDriftVerdict(ctx, nm, verdicts, leftOut, true, true, &fnames, ne, nil)
 					return nfit && nv == dynamicval.VerdictAppMinted
 				}) {
 					noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 				}
 			}
+		}
+		if bestFallbackPin != nil {
+			baseOpts.ClockZonePin.CommitFrom(bestFallbackPin)
 		}
 		return mysqlFastPathResult{
 			matched:  true,
@@ -2174,6 +2191,7 @@ func tryMySQLOwnTestReorderedFastPath(
 			idx.mu.Unlock()
 			if len(earlier) > 0 {
 				baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+				baseOpts.AppZone = mysqlAppZoneOf(ctx)
 				for _, m := range earlier {
 					if isAhead(m) || !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
 						continue
@@ -2182,7 +2200,12 @@ func tryMySQLOwnTestReorderedFastPath(
 						continue
 					}
 					if len(m.Spec.MySQLResponses) > 0 {
-						if matched, clockShifted := reorderedMockMatchesExactOrClockDetail(mockDb, m, gate, req.Header.Type, sqlText, liveCanon, actQuery, actExec, baseOpts, true); matched && clockShifted {
+						candOpts := baseOpts
+						candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+						if matched, clockShifted := reorderedMockMatchesExactOrClockDetail(mockDb, m, gate, req.Header.Type, sqlText, liveCanon, actQuery, actExec, candOpts, true); matched && clockShifted {
+							if !isProbeMockDb(mockDb) {
+								baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+							}
 							return mysqlFastPathResult{
 								matched: true,
 								exact:   true,
@@ -2239,6 +2262,7 @@ func tryMySQLOwnTestReorderedFastPath(
 	}
 
 	reordBaseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+	reordBaseOpts.AppZone = mysqlAppZoneOf(ctx)
 	canStopUnclear := func(m *models.Mock) bool {
 		idx.mu.Lock()
 		defer idx.mu.Unlock()
@@ -2250,6 +2274,9 @@ func tryMySQLOwnTestReorderedFastPath(
 	}
 	if pick.verdict == dynamicval.VerdictUnclear && hasMoreReordered && !reordBaseOpts.IndexIncomplete && !canStopUnclear(pick.mock) {
 		return mysqlFastPathResult{}
+	}
+	if pick.clockZonePin != nil && !isProbeMockDb(mockDb) {
+		reordBaseOpts.ClockZonePin.CommitFrom(pick.clockZonePin)
 	}
 	usedMask := pick.masked
 	shape := sqlLogShape(sqlText)

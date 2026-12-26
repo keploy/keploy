@@ -26,6 +26,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -3433,6 +3434,7 @@ func findNormalizedAnsweredOwnReadAfter(db integrations.MockMemDb, reqBuff [][]b
 			if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, probe.cqlTS) {
 				tsOpts := baseOpts
 				tsOpts.RecordedAt = entry.cqlAnsweredAt
+				tsOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 				tsOpts = normalizeGenericClockOpts(tsOpts)
 				_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, probe.cqlTS, true, tsOpts)
 			}
@@ -3502,6 +3504,7 @@ func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, 
 						if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, liveTS) {
 							tsOpts := baseOpts
 							tsOpts.RecordedAt = entry.cqlAnsweredAt
+							tsOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 							tsOpts = normalizeGenericClockOpts(tsOpts)
 							_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, liveTS, true, tsOpts)
 						}
@@ -3826,6 +3829,7 @@ type genericDynamicFit struct {
 	oversizedBinary           bool
 	wholeBinaryMasked         bool
 	idMatchScore              int
+	clockZonePin              *dynamicval.ClockZonePin
 }
 
 func (f genericDynamicFit) isOpaqueBinaryDiff() bool {
@@ -4082,6 +4086,11 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 	if len(tcsMocks) == 0 || len(reqBuffs) == 0 || (!allowOutside && integrations.OutsideTestView(db)) {
 		return none
 	}
+	if baseOpts.AppZone == nil && ctx != nil {
+		if pz := learn.ProcZoneOf(ctx); pz.Loc != nil {
+			baseOpts.AppZone = pz.Loc
+		}
+	}
 	total := totalBytes(reqBuffs)
 	if total == 0 {
 		return none
@@ -4267,6 +4276,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			}
 			opts := baseOpts
 			opts.RecordedAt = mock.Spec.ReqTimestampMock
+			opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 			ovSess := newDynamicMatchSession(ctx, opts, matchEcho, scopeKey, matchHasScope)
 			v := matchOversizedPayloadsWithLive(ovSess, recPrefix, recTotal, liveOversizedPrep)
 			if ovSess.aborted {
@@ -4301,6 +4311,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 				unclearReason:   "size_limit_exceeded",
 				oversizedBinary: isOversizedBin,
 				idMatchScore:    idScore,
+				clockZonePin:    opts.ClockZonePin,
 			})
 			return false, false
 		}
@@ -4410,6 +4421,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		}
 		opts := baseOpts
 		opts.RecordedAt = mock.Spec.ReqTimestampMock
+		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, candLivePrep, opts, matchEcho, scopeKey, matchHasScope, true, candNoise, writeRandomCodeLookup, &totalWork)
 		if res.aborted {
 			return false, true
@@ -4499,6 +4511,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			opaqueBinaryDiff:          res.opaqueBinaryDiff,
 			cassExecDiff:              res.cassExecDiff,
 			framedTextDiff:            res.framedTextDiff,
+			clockZonePin:              opts.ClockZonePin,
 			wholeBinaryMasked:         wholeBinMasked,
 			idMatchScore:              idScore,
 		}
@@ -4659,6 +4672,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 	}
 	if len(pickAppFits) == 1 {
 		f := pickAppFits[0]
+		baseOpts.ClockZonePin.CommitFrom(f.clockZonePin)
 		return genericDynamicMatchOutcome{
 			index:             f.idx,
 			bindings:          f.bindings,
@@ -4689,6 +4703,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		if !ok {
 			return none
 		}
+		baseOpts.ClockZonePin.CommitFrom(f.clockZonePin)
 		return genericDynamicMatchOutcome{
 			index:             f.idx,
 			bindings:          f.bindings,
@@ -4738,6 +4753,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		if !ok {
 			return none
 		}
+		baseOpts.ClockZonePin.CommitFrom(f.clockZonePin)
 		return genericDynamicMatchOutcome{
 			index:         f.idx,
 			bindings:      f.bindings,

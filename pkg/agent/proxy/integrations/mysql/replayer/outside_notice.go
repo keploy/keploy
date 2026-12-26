@@ -747,6 +747,10 @@ func sldAllowsExact(ctx context.Context, mock *models.Mock, live *mysql.PacketBu
 	if baseOpts != nil {
 		opts := *baseOpts
 		opts.RecordedAt = mock.Spec.ReqTimestampMock
+		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+		if opts.AppZone == nil {
+			opts.AppZone = mysqlAppZoneOf(ctx)
+		}
 		v, r := evaluateMySQLCompoundOrIdentPair(ctx, "data", string(expSLD.Data), string(actSLD.Data), opts, false)
 		if v == dynamicval.VerdictAppMinted {
 			return true, false, ""

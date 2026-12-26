@@ -217,7 +217,7 @@ func exactlyOneQueryValueDiffers(recQ, liveQ url.Values) bool {
 }
 
 func (h *HTTP) strictServeMaskedPathFits(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
-	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	fits, outsidePins := filterOutsideToInsideClockFitsWithPins(ctx, input, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
@@ -277,6 +277,7 @@ func (h *HTTP) strictServeMaskedPathFits(ctx context.Context, input *req, live d
 	if commit != nil {
 		commit()
 	}
+	commitOutsideClockPinForServed(mockDb, outsidePins, picked)
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
 	}

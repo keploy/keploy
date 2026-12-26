@@ -87,6 +87,7 @@ type dynamicMatchCandidate struct {
 	workloadClaimDiffs      int
 	unclearField            string
 	unclearReason           string
+	clockZonePin            *dynamicval.ClockZonePin
 }
 
 type dynamicEchoPair struct {
@@ -1508,6 +1509,7 @@ func diffsAreAppMadeOnlyForLiveRepeat(
 	}
 	opts := baseOpts
 	opts.RecordedAt = recordedTimestampOf(targetMock)
+	opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 	livePath := input.url.Path
 	liveRawQuery := input.url.RawQuery
 	liveQuery := input.url.Query()
@@ -1876,6 +1878,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	}
 	hasEnvRewrites := envrewrite.Active(ctx)
 	baseOpts, _, inboundIdx := httpDynamicValOptions(mockDb)
+	baseOpts.AppZone = httpAppZoneOf(ctx)
 	pairsTracker := h.headerPreferencePairsFor(mockDb)
 	if (baseOpts.IndexIncomplete || len(baseOpts.SkippedBodies) > 0) && pairsTracker != nil &&
 		pairsTracker.EmitNoticeOnce("dynamicval_index_incomplete") && h.Logger != nil {
@@ -2239,17 +2242,20 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 				outcome.judged[m] = struct{}{}
 			}
-			if outsideToInsideClockMismatch(ctx, input, m, own, mockDb) {
+			candPin := baseOpts.ClockZonePin.Clone()
+			if outsideToInsideClockMismatchWithPin(ctx, input, m, own, mockDb, n, candPin) {
 				return false, nil
 			}
 			judgedSteps++
 			opts := baseOpts
 			opts.RecordedAt = recordedTimestampOf(m)
+			opts.ClockZonePin = candPin
 			strictDynamicJudged.Add(1)
 			cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, candMarks)
 			if !ok {
 				return false, nil
 			}
+			cand.clockZonePin = candPin
 			// A GET/HEAD recording already spent in this replay on another fixed
 			// date must not be reused for a second, different date. An exact-served
 			// own recording never answers a
@@ -3137,6 +3143,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			}
 			opts := baseOpts
 			opts.RecordedAt = recordedTimestampOf(cm)
+			opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 			cmCand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, cm, n, diffs, opts, bindings, marks)
 			if !ok || cmCand.hasClockMismatch || !cmCand.exactTZTimeDiffs || len(cmCand.timePairs) == 0 || cmCand.hasNonDateOrTimeDiff {
 				continue
@@ -3153,6 +3160,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				return nil, nil, false, nil
 			}
 			out := recoveredMock.ShallowCopy()
+			baseOpts.ClockZonePin.CommitFrom(recoveredCand.clockZonePin)
 			if len(recoveredCand.pairs) > 0 {
 				out, _ = applyDynamicEchoes(h.Logger, out, recoveredCand.pairs)
 			}
@@ -3264,7 +3272,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 
 	fits, _ = preferFewerRedactedURLFits(input, fits, n.url)
 	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
-	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	fits, outsidePins := filterOutsideToInsideClockFitsWithPins(ctx, input, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
@@ -3357,6 +3365,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
+		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		c, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
 		return ok && c.anyUnclear == isUnclear
 	}
@@ -3493,6 +3502,8 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		commit()
 	}
 	cand := candByMock[picked]
+	baseOpts.ClockZonePin.CommitFrom(cand.clockZonePin)
+	commitOutsideClockPinForServed(mockDb, outsidePins, picked)
 	isExactMarkedNoiseFit := cand.hasMarkedNoiseExcuse && strictFitsMock(ctx, input, live, picked, n)
 	if servedTracker != nil {
 		if isExactMarkedNoiseFit {
@@ -3655,15 +3666,18 @@ func (h *HTTP) strictDynamicRepeatRead(
 		if onlyClockDiffs {
 			return nil
 		}
-		if outsideToInsideClockMismatch(ctx, input, m, ownedBy(ctx), mockDb) {
+		candPin := baseOpts.ClockZonePin.Clone()
+		if outsideToInsideClockMismatchWithPin(ctx, input, m, ownedBy(ctx), mockDb, n, candPin) {
 			continue
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
+		opts.ClockZonePin = candPin
 		cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
 		if !ok {
 			continue
 		}
+		cand.clockZonePin = candPin
 		if liveDateSig != "" {
 			if servedTracker != nil {
 				if prevSig, okSig := servedTracker.servedDateSigOf(m.Name); okSig && prevSig != "" && prevSig != liveDateSig {
@@ -3767,6 +3781,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 						zap.Int("echoedValues", echoed))
 				}
 			}
+			baseOpts.ClockZonePin.CommitFrom(c.clockZonePin)
 			return served
 		}
 	}
@@ -4986,6 +5001,13 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 				if sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, now) {
 					return true, true
 				}
+				if isNaiveHTTPInstant(recVal) && isNaiveHTTPInstant(liveVal) {
+					pinOpts := clockOpts
+					pinOpts.IndexIncomplete = false
+					if dynamicval.MatchTimestamp(recVal, liveVal, pinOpts) {
+						return true, true
+					}
+				}
 				return false, false
 			}
 			if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
@@ -5108,6 +5130,23 @@ func sameClockDistanceStrict(fieldPath, recVal, liveVal string, opts dynamicval.
 
 func isHTTPMidnight(t time.Time) bool {
 	return t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0
+}
+
+func isNaiveHTTPInstant(s string) bool {
+	if len(s) < 19 || len(s) > 32 {
+		return false
+	}
+	for _, layout := range []string{
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	} {
+		if _, err := time.Parse(layout, s); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func parseHTTPInstant(s string) (time.Time, bool) {
@@ -7689,11 +7728,15 @@ func urlHostLabelsDifferentByDynamicVal(fieldPath, rh, lh string, opts dynamicva
 	if len(rl) != len(ll) {
 		return false
 	}
+	labelField := fieldPath
+	if len(rl) >= 2 {
+		labelField = ""
+	}
 	for i := range rl {
 		if rl[i] == ll[i] {
 			continue
 		}
-		if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, rl[i], ll[i], opts); v == dynamicval.VerdictDifferent {
+		if v, _, _ := dynamicval.MatchFieldValueVerdict(labelField, rl[i], ll[i], opts); v == dynamicval.VerdictDifferent {
 			return true
 		}
 	}
