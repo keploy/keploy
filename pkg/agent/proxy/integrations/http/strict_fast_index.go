@@ -1839,6 +1839,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	if _, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
 		return nil, false, nil
 	}
+	if input.method != http.MethodGet && input.method != http.MethodHead && hasLiveKey && requestHasClockDateOrTime(input) && bindingStore.lookupExactWrite(testStamp, liveKey, hasLiveKey) != nil {
+		return nil, false, nil
+	}
 	// Door (b2): check ConsumedInCallView so an exact repeat (read or write)
 	// never steals an unused look-alike or binary recording.
 	if h.hasConsumedExactMatch(ctx, input, live, db, sieve, n, nil) {
@@ -2780,6 +2783,9 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 	liveKey, hasLiveKey := liveCallRepeatKey(input, live)
 	if _, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
+		return nil, false, nil
+	}
+	if input.method != http.MethodGet && input.method != http.MethodHead && hasLiveKey && requestHasClockDateOrTime(input) && bindingStore.lookupExactWrite(testStamp, liveKey, hasLiveKey) != nil {
 		return nil, false, nil
 	}
 	var own func(*models.Mock) bool

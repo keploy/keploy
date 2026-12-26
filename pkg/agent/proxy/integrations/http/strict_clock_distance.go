@@ -977,14 +977,14 @@ func sameCalendarDayInAllExactZones(recAt, now time.Time) bool {
 		u := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 		return int(u.Unix() / 86400)
 	}
-	// When recording and replay run in different time zones whose own local
-	// calendar days match (for example recorded in IST +05:30 on Dec 25 02:33
-	// and replayed in UTC on Dec 25 21:03), an equal literal date stands at
-	// the exact same cross-zone day distance (0d == 0d).
-	_, recOff := recAt.Zone()
-	_, nowOff := now.Zone()
-	if recOff != nowOff && dayNum(recAt) == dayNum(now) {
-		return true
+	// If the recording and replay host calendar days differ (for example
+	// recorded in UTC on Dec 26 and replayed in a zone ahead of UTC on Dec 27),
+	// or if any anchor zone crossed midnight between recAt and now (for example
+	// recorded in New York at 18:09 on UTC Dec 25 and replayed at 19:25 on UTC
+	// Dec 26), an equal literal date stands at another clock distance in at
+	// least one zone.
+	if dayNum(recAt) != dayNum(now) {
+		return false
 	}
 	for _, loc := range []*time.Location{time.UTC, time.Local, now.Location(), recAt.Location()} {
 		if loc == nil {
@@ -1035,14 +1035,19 @@ func equalValueAtSameClockDistance(val string, recAt, now time.Time) bool {
 	return true
 }
 
-// strictClockDistanceOverrideFits enforces the clock-distance precedence rule
-// when an equal recording exists for a live request carrying a date or time:
+// strictClockDistanceOverrideFits enforces Date Rule Version 3 when an equal
+// recording exists for a live request carrying a date or time:
 //  1. If the live value came from the open test's own inbound request, the
 //     equal recording wins and the clock is never asked.
-//  2. Otherwise, if the equal recording stands at another distance from its
-//     recording clock and another recording of the same call in pool stands at
-//     the exact same clock distance, the clock decides and one notice per set
-//     naming the clock is logged.
+//  2. Otherwise, an equal-date recording and a same-clock-distance recording
+//     both fit, and the earliest unused recording that fits wins:
+//     - when the equal recording is still unused, only an unused
+//       same-clock-distance recording standing earlier in recorded order
+//       (servedBefore(m, eq)) can win ahead of it;
+//     - when every equal recording was already served only by a look-alike
+//       claim for another day, any unused same-clock-distance recording wins.
+//     When a same-clock-distance recording wins, one notice per set naming the
+//     clock is logged.
 //  3. Otherwise, nil is returned so the caller serves the equal recording.
 func (h *HTTP) strictClockDistanceOverrideFits(
 	ctx context.Context,
@@ -1147,6 +1152,12 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 		// A recording already served in this replay never overrides an equal
 		// recording by clock distance.
 		if servedTracker.wasServedInReplay(m.Name) {
+			continue
+		}
+		// Date Rule Version 3: when the equal recording is still unused, equal
+		// date and same clock distance both fit, so only an unused recording
+		// standing earlier in recorded order can beat eq.
+		if !eqServedInReplay && !servedBefore(m, eq) {
 			continue
 		}
 		if eqOwn && own != nil && !own(m) {
