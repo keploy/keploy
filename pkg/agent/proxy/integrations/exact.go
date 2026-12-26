@@ -1,6 +1,9 @@
 package integrations
 
-import "go.keploy.io/server/v3/pkg/models"
+import (
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/models"
+)
 
 // ExactServingReader is an optional MockMemDb capability: a store that can
 // serve each test exactly its own mocks (the proven switch, design v14
@@ -78,14 +81,18 @@ func ExactMatching(db MockMemDb) bool {
 
 // MappedOwnerReader is an optional MockMemDb capability answering whether the
 // active test set's mapping file (mappings.yaml, NOT window-derived ownership)
-// explicitly assigns mockName to a test other than the currently open test.
+// explicitly assigns mockName to another active test in this set besides the
+// currently open test.
 //
-// Returns false when the set has no mapping file (window-derived ownership or
-// source: keploy test), when mockName belongs to the open test (including a
-// shared recording listed under both the open test and another test), or when
-// mockName is in worker scope (ServeExactWorker / ServeExactWorkerSkipped /
-// worker rules) or pool scope. Returns true when a mapping file assigns
-// mockName only to one or more other tests (including when no test is open).
+// Returns false when no test is open (app start, between tests, pre-send, or
+// after a test closes -- outside-test rules decide there), when the set has no
+// mapping file (window-derived ownership or source: keploy test), when
+// mockName belongs to the open test (including a shared recording listed under
+// both the open test and another test), when the recorded owner is not a test
+// in this set (renamed or omitted test), or when mockName is in worker scope
+// (ServeExactWorker / ServeExactWorkerSkipped / worker rules) or pool scope.
+// Returns true when a test is open and a mapping file assigns mockName only to
+// one or more other tests in this set.
 //
 // Every MockMemDb wrapper that forwards exact or matching queries to its
 // underlying store (heldScope, scopedMockDb) must forward this interface using
@@ -95,17 +102,51 @@ type MappedOwnerReader interface {
 }
 
 // MappedToOtherTest reports whether the active test set's mapping file
-// explicitly assigns mockName to a test other than the currently open test,
-// so a changed call never borrows a recording assigned to a neighbour test.
+// explicitly assigns mockName to another active test in this set besides the
+// currently open test. Parsers must NOT call MappedToOtherTest directly; call
+// BorrowedByChangedCall instead so equal and app-made calls never skip shared
+// candidates.
+//
 // Returns false when db is nil, mockName is empty, db does not implement
-// MappedOwnerReader, no mapping file is in force, or mockName belongs to the
-// open test, worker scope, or pool.
+// MappedOwnerReader, no test is open, no mapping file is in force, the owner
+// is not in this set's test order, or mockName belongs to the open test,
+// worker scope, or pool.
 func MappedToOtherTest(db MockMemDb, mockName string) bool {
 	if db == nil || mockName == "" {
 		return false
 	}
 	r, ok := db.(MappedOwnerReader)
 	return ok && r.MappedToOtherTest(mockName)
+}
+
+// BorrowedByChangedCall reports whether a call whose value-judge verdict is
+// changed (dynamicval.VerdictDifferent or dynamicval.VerdictUnclear) would
+// borrow mockName from another active test in this set according to the set's
+// mapping file.
+//
+// Rules for parsers (call ONLY this helper, never raw MappedToOtherTest):
+//   - Compare first, ask last. Equal calls and calls differing only by
+//     app-made values (own ID, now(), clock-shifted dates), order, or
+//     noise-marked fields are NOT changed and must never ask (or pass
+//     dynamicval.VerdictAppMinted, which always returns false), including for
+//     shared TestModeInfo.Concurrent candidates offered across overlapping
+//     tests.
+//   - true means "skip this recording and try the next candidate"; it never
+//     means "refuse the call".
+//   - false only means no mapping file gives mockName to another test in this
+//     set; it does not prove mockName belongs to the open test.
+//   - Ask with the store the call was held on (heldScope or scopedMockDb),
+//     never the bare MockManager, and forward MappedOwnerReader in any wrapper.
+//   - Returns false when no test is open (outside-test rules decide there) and
+//     when the recorded owner is not a test of this set (renamed or omitted).
+//   - Ask once, for the recording you are about to serve, never inside a
+//     per-candidate scan loop: live mock replay resolves process ownership
+//     through /proc under the registry lock.
+func BorrowedByChangedCall(db MockMemDb, mockName string, verdict dynamicval.Verdict) bool {
+	if verdict != dynamicval.VerdictDifferent && verdict != dynamicval.VerdictUnclear {
+		return false
+	}
+	return MappedToOtherTest(db, mockName)
 }
 
 // ConsumeRefused reports whether MarkMockAsUsed's false for the mock named

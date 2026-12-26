@@ -2604,30 +2604,46 @@ func (m *MockManager) mappedToOtherTestInView(v *exactView, mockName string) boo
 			return false
 		}
 	}
+	// Outside any open test (app start, between tests, pre-send, or after a
+	// test closed): outside-test rules decide, never mapping ownership.
+	if openTest == "" {
+		return false
+	}
 	// When the active staging explicitly marked ownership as window-derived
 	// (no mappings.yaml), do not treat recordings as file-mapped.
 	if cfg != nil && cfg.ownersPresent && !cfg.fromMappingFile {
 		return false
+	}
+	ownerInSet := func(owner string) bool {
+		if cfg != nil && len(cfg.orderSlot) > 0 {
+			_, ok := cfg.orderSlot[owner]
+			return ok
+		}
+		return true
 	}
 	// Multi-owner mapping table (keploy mock replay SetPoolTests) takes
 	// precedence over single-owner coldCache.cfg so recordings shared by
 	// multiple tests in the file remain owned by each listed test.
 	if pt := m.exact.poolTests.Load(); pt != nil && len(pt.of) > 0 {
 		if owners := pt.of[mockName]; len(owners) > 0 {
-			if openTest == "" {
-				return true
-			}
+			otherInSet := false
 			for _, owner := range owners {
 				if owner == openTest {
 					return false
 				}
+				if ownerInSet(owner) {
+					otherInSet = true
+				}
 			}
-			return true
+			return otherInSet
 		}
 	}
 	if cfg != nil && cfg.ownersPresent && cfg.fromMappingFile {
 		if owner, _, ok := cfg.ownerOf(mockName); ok && owner != "" {
-			return owner != openTest
+			if owner == openTest {
+				return false
+			}
+			return ownerInSet(owner)
 		}
 	}
 	return false

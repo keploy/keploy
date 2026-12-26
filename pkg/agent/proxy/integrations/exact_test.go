@@ -1,6 +1,10 @@
 package integrations
 
-import "testing"
+import (
+	"testing"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+)
 
 // exactStore is a MockMemDb that says whether it serves exactly.
 type exactStore struct {
@@ -82,4 +86,59 @@ func TestMappedToOtherTestHelper(t *testing.T) {
 			}
 		})
 	}
+}
+
+type countingMappedOwnerStore struct {
+	MockMemDb
+	other map[string]bool
+	calls int
+}
+
+func (s *countingMappedOwnerStore) MappedToOtherTest(name string) bool {
+	s.calls++
+	return s.other[name]
+}
+
+func TestBorrowedByChangedCallHelper(t *testing.T) {
+	t.Run("app_minted_never_asks_store", func(t *testing.T) {
+		store := &countingMappedOwnerStore{other: map[string]bool{"r2": true}}
+		if got := BorrowedByChangedCall(store, "r2", dynamicval.VerdictAppMinted); got {
+			t.Fatalf("BorrowedByChangedCall(VerdictAppMinted) = true, want false")
+		}
+		if store.calls != 0 {
+			t.Fatalf("VerdictAppMinted called store %d times, want 0", store.calls)
+		}
+	})
+
+	t.Run("different_and_unclear_ask_store", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			mock    string
+			verdict dynamicval.Verdict
+			want    bool
+		}{
+			{"different_other_test", "r2", dynamicval.VerdictDifferent, true},
+			{"unclear_other_test", "r2", dynamicval.VerdictUnclear, true},
+			{"different_own_test", "r1", dynamicval.VerdictDifferent, false},
+			{"unclear_own_test", "r1", dynamicval.VerdictUnclear, false},
+			{"unknown_verdict_safe_false", "r2", dynamicval.Verdict(99), false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store := &countingMappedOwnerStore{other: map[string]bool{"r2": true}}
+				if got := BorrowedByChangedCall(store, tc.mock, tc.verdict); got != tc.want {
+					t.Fatalf("BorrowedByChangedCall(%q, %v) = %v, want %v", tc.mock, tc.verdict, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("nil_db_and_empty_name", func(t *testing.T) {
+		store := &countingMappedOwnerStore{other: map[string]bool{"r2": true}}
+		if BorrowedByChangedCall(nil, "r2", dynamicval.VerdictDifferent) {
+			t.Fatalf("nil db must return false")
+		}
+		if BorrowedByChangedCall(store, "", dynamicval.VerdictDifferent) {
+			t.Fatalf("empty mock name must return false")
+		}
+	})
 }

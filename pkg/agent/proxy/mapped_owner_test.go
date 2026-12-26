@@ -59,16 +59,16 @@ func TestMappedToOtherTest_RealMockManagerWithWorkerNames(t *testing.T) {
 		[]string{wRule.Name},
 	)
 
-	// 1. Outside every test (ServeExactPool, boot/gap): every file-mapped
-	// test recording is mapped to another test; worker & pool mocks are not.
+	// 1. Outside every test (ServeExactPool, boot/gap): no test is open so
+	// outside-test rules decide and MappedToOtherTest always returns false.
 	mm.ServeExactPool(models.PoolKeyNone, []string{pGap.Name})
 	for _, tc := range []struct {
 		name string
 		want bool
 	}{
-		{m1.Name, true},
-		{m2.Name, true},
-		{mShared.Name, true},
+		{m1.Name, false},
+		{m2.Name, false},
+		{mShared.Name, false},
 		{wBoot.Name, false},
 		{wSkip.Name, false},
 		{wReuse.Name, false},
@@ -124,14 +124,14 @@ func TestMappedToOtherTest_RealMockManagerWithWorkerNames(t *testing.T) {
 		t.Errorf("heldScope(test-1) across pool edge unexpectedly refused: %q", integrations.UnheldWhy(held))
 	}
 
-	// Pre-send gap for test-2: live bare MockManager must read preSendPool
-	// (openTest="") so mock-t2 is still mapped to another test until release.
+	// Pre-send gap for test-2: live bare MockManager reads preSendPool
+	// (openTest=""), so no test is open and MappedToOtherTest returns false.
 	mm.ServeExactTestPreSend("test-2", []*models.Mock{m2, mShared}, []*models.Mock{m1}, true, nil, []string{pGap.Name})
-	if !integrations.MappedToOtherTest(mm, m2.Name) {
-		t.Errorf("live mm in pre-send(test-2): MappedToOtherTest(%q) = false, want true", m2.Name)
+	if integrations.MappedToOtherTest(mm, m2.Name) {
+		t.Errorf("live mm in pre-send(test-2): MappedToOtherTest(%q) = true, want false", m2.Name)
 	}
-	if !integrations.MappedToOtherTest(mm, m1.Name) {
-		t.Errorf("live mm in pre-send(test-2): MappedToOtherTest(%q) = false, want true", m1.Name)
+	if integrations.MappedToOtherTest(mm, m1.Name) {
+		t.Errorf("live mm in pre-send(test-2): MappedToOtherTest(%q) = true, want false", m1.Name)
 	}
 	if integrations.MappedToOtherTest(mm, pGap.Name) {
 		t.Errorf("live mm in pre-send(test-2): MappedToOtherTest(%q) = true, want false", pGap.Name)
@@ -221,12 +221,12 @@ func TestMappedToOtherTest_MockReplayPoolTestsAndScopedWorker(t *testing.T) {
 	})
 	mm.ServeExactWorker([]string{"worker-1"})
 
-	// Outside any open test: every test-mapped mock returns true; worker returns false.
-	if !integrations.MappedToOtherTest(mm, "mock-t1") {
-		t.Errorf("mock-replay outside test: MappedToOtherTest(mock-t1) = false, want true")
+	// Outside any open test: outside-test rules decide, so always false.
+	if integrations.MappedToOtherTest(mm, "mock-t1") {
+		t.Errorf("mock-replay outside test: MappedToOtherTest(mock-t1) = true, want false")
 	}
-	if !integrations.MappedToOtherTest(mm, "mock-shared") {
-		t.Errorf("mock-replay outside test: MappedToOtherTest(mock-shared) = false, want true")
+	if integrations.MappedToOtherTest(mm, "mock-shared") {
+		t.Errorf("mock-replay outside test: MappedToOtherTest(mock-shared) = true, want false")
 	}
 	if integrations.MappedToOtherTest(mm, "worker-1") {
 		t.Errorf("mock-replay outside test: MappedToOtherTest(worker-1) = true, want false")
@@ -307,14 +307,14 @@ func TestMappedToOtherTest_MockReplayPoolTestsAndScopedWorker(t *testing.T) {
 	if integrations.MappedToOtherTest(mmScope, "worker-1") {
 		t.Errorf("SetScopeMocks(test-1): MappedToOtherTest(worker-1) = true, want false")
 	}
-	// Closing the scope returns to outside-test: test-1's recordings now
-	// belong to another test again.
+	// Closing the scope returns to outside-test: no test is open, so
+	// outside-test rules decide and MappedToOtherTest returns false.
 	mmScope.SetScopeOpenTest("")
 	mmScope.SetScopeMocks(nil, nil, false)
-	if !integrations.MappedToOtherTest(mmScope, "mock-t1") {
-		t.Errorf("SetScopeMocks(closed): MappedToOtherTest(mock-t1) = false, want true")
+	if integrations.MappedToOtherTest(mmScope, "mock-t1") {
+		t.Errorf("SetScopeMocks(closed): MappedToOtherTest(mock-t1) = true, want false")
 	}
-	if !integrations.MappedToOtherTest(mmScope, "mock-t2") {
-		t.Errorf("SetScopeMocks(closed): MappedToOtherTest(mock-t2) = false, want true")
+	if integrations.MappedToOtherTest(mmScope, "mock-t2") {
+		t.Errorf("SetScopeMocks(closed): MappedToOtherTest(mock-t2) = true, want false")
 	}
 }

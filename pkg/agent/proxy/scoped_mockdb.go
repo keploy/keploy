@@ -2213,10 +2213,12 @@ func (s *scopedMockDb) MappedToOtherTest(mockName string) bool {
 	}
 	v := s.current()
 	if v.universe != nil {
-		if v.allow != nil {
-			if _, mine := v.allow[mockName]; mine {
-				return false
-			}
+		if v.allow == nil {
+			// No test is open for this worker: outside-test rules decide.
+			return false
+		}
+		if _, mine := v.allow[mockName]; mine {
+			return false
 		}
 		_, inUniverse := v.universe[mockName]
 		return inUniverse
