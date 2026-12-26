@@ -1695,7 +1695,7 @@ func TestAppendIndentedJSONMatchesStdlibIndent(t *testing.T) {
 func TestSyncTestCaseVerdictsAndCallUnmatchedPreserveSpilledBodies(t *testing.T) {
 	ctx := context.Background()
 	reportsDir := t.TempDir()
-	db := New(zap.NewNop(), reportsDir, "", yaml.FormatYAML)
+	db := New(zap.NewNop(), reportsDir)
 	db.SpillThresholdBytes = 1024
 	defer func() { _ = db.Close() }()
 
