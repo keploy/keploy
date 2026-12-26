@@ -141,6 +141,7 @@ type overlapPlan struct {
 	hasForced                bool
 	forcedOwner              []int32
 	forcedSoft               []bool
+	forcedToken              []bool
 	fileOwnedByTest          map[string]map[string]bool
 	fileListedMock           map[string]bool
 	fileKeepOwned            map[string][]string

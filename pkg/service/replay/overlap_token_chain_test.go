@@ -2,6 +2,7 @@ package replay
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,7 +21,7 @@ import (
 // TestOverlapTokenChain_RunTestSet_EndToEnd proves Step (2b) through shipped
 // RunTestSet when the app NEVER echoes the returned token in its own HTTP
 // response (so Step 2a cannot solve the first call), both WITH mappings.yaml
-// and WITHOUT mappings.yaml (Row 51), in KEPLOY_PROVEN=0 and 1.
+// and WITHOUT mappings.yaml, in KEPLOY_PROVEN=0 and 1.
 func TestOverlapTokenChain_RunTestSet_EndToEnd(t *testing.T) {
 	const host = "auth.overlap-step2b.example"
 	for _, proven := range []string{"0", "1"} {
@@ -113,8 +114,8 @@ func TestOverlapTokenChain_RunTestSet_EndToEnd(t *testing.T) {
 
 // TestOverlapTokenChain_RunTestSet_SingleSelectedOnly replays ONLY test-2
 // (whose /oauth/token mock-2 was recorded AFTER test-1's mock-1) of an
-// overlapping pair, both with mappings.yaml and without mappings.yaml (Row 51),
-// never echoing the token in the app response (SELF-REVIEW 127, 132).
+// overlapping pair, both with mappings.yaml and without mappings.yaml,
+// never echoing the token in the app response.
 func TestOverlapTokenChain_RunTestSet_SingleSelectedOnly(t *testing.T) {
 	const host = "auth.overlap-single.example"
 	for _, proven := range []string{"0", "1"} {
@@ -213,7 +214,7 @@ func TestOverlapTokenChain_RunTestSet_SingleSelectedOnly(t *testing.T) {
 }
 
 // TestOverlapTokenChain_RunTestSet_OschainOuterOnlyNoMappings proves the exact
-// Row 51 oschain shape without mappings.yaml: outer [0,120] wraps neighbour
+// Overlapping token-chain shape without mappings.yaml: outer [0,120] wraps neighbour
 // [10,50]; neighbour's first call was recorded BEFORE outer's first call;
 // neighbour makes no second call; outer makes its second call at [60,70]
 // carrying outer's token after neighbour ended. Covers:
@@ -221,7 +222,7 @@ func TestOverlapTokenChain_RunTestSet_SingleSelectedOnly(t *testing.T) {
 //     only outer is selected without mappings.yaml and gets its own token.
 //  2. full_set_proven_on (KEPLOY_PROVEN=1): both outer and neighbour run
 //     without mappings.yaml and both pass with zero unconsumed mocks.
-//  3. only_other_one_present (SELF-REVIEW 137): only neighbour's token and
+//  3. only_other_one_present: only neighbour's token and
 //     /me are recorded; outer sends a different token to /me and must NOT
 //     receive neighbour's /me answer.
 func TestOverlapTokenChain_RunTestSet_OschainOuterOnlyNoMappings(t *testing.T) {
@@ -290,7 +291,7 @@ func TestOverlapTokenChain_RunTestSet_OschainOuterOnlyNoMappings(t *testing.T) {
 
 		res := h.result(t, tOuter.Name)
 		if res.Status != models.TestStatusPassed || gotBody != `{"result":"outer-ok"}` {
-			t.Fatalf("oschain Row 51 outer_only_selected failed: status=%s body=%q gotBody=%q", res.Status, res.Res.Body, gotBody)
+			t.Fatalf("token-chain outer_only_selected failed: status=%s body=%q gotBody=%q", res.Status, res.Res.Body, gotBody)
 		}
 	})
 
@@ -320,10 +321,10 @@ func TestOverlapTokenChain_RunTestSet_OschainOuterOnlyNoMappings(t *testing.T) {
 		m1 := int(op.mockIdxByName["mock-1"])
 		m2 := int(op.mockIdxByName["mock-2"])
 		if got := op.forcedOwnerOf(m2); got != wOuter || !op.isForcedSoft(m2) {
-			t.Fatalf("Row 51 no-mappings: mock-2 forcedOwner=%d soft=%v, want %d soft=true", got, op.isForcedSoft(m2), wOuter)
+			t.Fatalf("no-mappings token chain: mock-2 forcedOwner=%d soft=%v, want %d soft=true", got, op.isForcedSoft(m2), wOuter)
 		}
 		if got := op.forcedOwnerOf(m1); got != -1 {
-			t.Fatalf("Row 51 no-mappings: mock-1 must remain open (-1), got %d", got)
+			t.Fatalf("no-mappings token chain: mock-1 must remain open (-1), got %d", got)
 		}
 	})
 
@@ -385,7 +386,7 @@ func TestOverlapTokenChain_RunTestSet_OschainOuterOnlyNoMappings(t *testing.T) {
 	})
 }
 
-// TestOverlapTokenChain_RunTestSet_SharedCookieNotProof verifies cc strict N1:
+// TestOverlapTokenChain_RunTestSet_SharedCookieNotProof verifies shared cookies:
 // a load-balancer Set-Cookie passed on by a shared HTTP client jar MUST NOT
 // cause Step (2b) to swap two overlapping tests' /rate answers.
 func TestOverlapTokenChain_RunTestSet_SharedCookieNotProof(t *testing.T) {
@@ -510,7 +511,7 @@ func TestOverlapTokenChain_RunTestSet_SharedCookieNotProof(t *testing.T) {
 }
 
 // TestOverlapTokenChain_RunTestSet_PostResponseAsyncAuditNotSwapped verifies
-// cc walk B1 (all 3 variants: two-route with charge id in response, same-route
+// Post-response/shared-response guards (all 3 variants: two-route with charge id in response, same-route
 // with short remaining field + outside-window B_t, and only T selected).
 func TestOverlapTokenChain_RunTestSet_PostResponseAsyncAuditNotSwapped(t *testing.T) {
 	const host = "charges.async-audit.example"
@@ -651,7 +652,7 @@ func TestOverlapTokenChain_RunTestSet_PostResponseAsyncAuditNotSwapped(t *testin
 }
 
 // TestOverlapTokenChain_EverydayWordsHostsTablesExcluded proves INBOX 04:53 #3
-// and R1 B3: everyday words, hostnames, SQL table/column identifiers, status
+// everyday words, hostnames, SQL table/column identifiers, status
 // words, structural headers, and startup/session-cached tokens NEVER act as
 // Step (2b) proof.
 func TestOverlapTokenChain_EverydayWordsHostsTablesExcluded(t *testing.T) {
@@ -768,7 +769,7 @@ func TestOverlapTokenChain_EverydayWordsHostsTablesExcluded(t *testing.T) {
 	})
 }
 
-// TestOverlapTokenChain_IncompleteKnowledgeAndProtocols verifies R1 B2, B6,
+// TestOverlapTokenChain_IncompleteKnowledgeAndProtocols verifies incomplete payloads,
 // and cc walk F1-F5: BodyRef/BodySkipped/BodyUndecoded/BodyRaw/PostgresV2/
 // cut JSON/NDJSON/outliving calls, real Mongo OP_MSG minus $clusterTime,
 // PostgresV3 {a,b} arrays + BindValues, MySQL value+pointer, base64 Generic.
@@ -1033,8 +1034,8 @@ func TestOverlapTokenChain_IncompleteKnowledgeAndProtocols(t *testing.T) {
 	})
 }
 
-// TestOverlapTokenChain_AtomicRoundAndNoLend proves R1 B4 (atomic per-round
-// capacity check under hasCounts) and SELF-REVIEW 128 (IsMessageDelivery and
+// TestOverlapTokenChain_AtomicRoundAndNoLend proves atomic per-round
+// capacity check under hasCounts and delivery guards (IsMessageDelivery and
 // IsAnswerPlaced never picked or cascaded).
 func TestOverlapTokenChain_AtomicRoundAndNoLend(t *testing.T) {
 	base := time.Date(2026, 12, 26, 10, 40, 0, 0, time.UTC)
@@ -1131,9 +1132,9 @@ func TestOverlapTokenChain_AtomicRoundAndNoLend(t *testing.T) {
 	})
 }
 
-// TestOverlapTokenChain_DatesNegativeOffsetsAndUnicode verifies R1 B5
+// TestOverlapTokenChain_DatesNegativeOffsetsAndUnicode verifies date/offset exclusions
 // (New York negative UTC offset fractional tails, SQL space timestamps,
-// YYYY_MM_DD / DD-MM-YYYY) and FA3 / FA5.
+// YYYY_MM_DD / DD-MM-YYYY), Unicode boundaries, and inverted clocks.
 func TestOverlapTokenChain_DatesNegativeOffsetsAndUnicode(t *testing.T) {
 	badDates := []string{
 		"2026-12-26",
@@ -1164,7 +1165,7 @@ func TestOverlapTokenChain_DatesNegativeOffsetsAndUnicode(t *testing.T) {
 		t.Fatalf("negative-offset timestamp leaked tokens: %v", out)
 	}
 
-	// FA5: Unicode letter adjacent to ASCII digits must not yield substring token.
+	// Unicode letter adjacent to ASCII digits must not yield substring token.
 	clear(out)
 	if reason := scanWholeTokens("\u00e9abcd12345678", out); reason != "" {
 		t.Fatalf("scanWholeTokens unicode err: %s", reason)
@@ -1173,7 +1174,7 @@ func TestOverlapTokenChain_DatesNegativeOffsetsAndUnicode(t *testing.T) {
 		t.Fatalf("non-ASCII word boundary leaked substring token: %v", out)
 	}
 
-	// FA3: inverted clocks rejected cleanly.
+	// Inverted clocks rejected cleanly.
 	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 	inv := recordedHTTPPostMock("inv", "api.local", "/a", "", `{"tok":"tok-inv-11111111"}`, base)
 	inv.Spec.ReqTimestampMock = base.Add(20 * time.Millisecond)
@@ -1183,7 +1184,7 @@ func TestOverlapTokenChain_DatesNegativeOffsetsAndUnicode(t *testing.T) {
 	}
 }
 
-// BenchmarkOverlapTokenChain_50PageChain proves R1 B1: a 50-page cursor chain
+// BenchmarkOverlapTokenChain_50PageChain proves a 50-page cursor chain
 // builds OverlapTokenChainSet ONCE and resolves all 49 hops purely in memory.
 func BenchmarkOverlapTokenChain_50PageChain(b *testing.B) {
 	const pages = 50
@@ -1305,4 +1306,168 @@ func BenchmarkOverlapTokenChain_2000Tests(b *testing.B) {
 			b.Fatalf("aborted: %s", set.FallbackReason())
 		}
 	}
+}
+
+// TestOverlapTokenChain_RunTestSet_EarlierNeighbourNoMappings verifies that a
+// token-proven recording stays ahead of earlier unproven open recordings of the
+// same exact group when mappings.yaml is absent (even when an unselected
+// neighbour started earlier on the same endpoint), is never promoted into
+// another endpoint's Tier 1, and rejects colon/slash non-token labels.
+func TestOverlapTokenChain_RunTestSet_EarlierNeighbourNoMappings(t *testing.T) {
+	const host = "127.0.0.1:8097"
+	base := time.Date(2026, 12, 25, 23, 2, 37, 900_000_000, time.UTC)
+	ms := func(v float64) time.Time { return base.Add(time.Duration(v * float64(time.Millisecond))) }
+
+	mk := func(name, path, reqBody, respBody string, at, res time.Time) *models.Mock {
+		m := recordedHTTPPostMock(name, host, path, reqBody, respBody, at)
+		m.Spec.ReqTimestampMock = at
+		m.Spec.ResTimestampMock = res
+		return m
+	}
+
+	tokNbr := "tok9e3779b1q00001"
+	tokOut := "tok3c6ef362q00002"
+
+	for _, mode := range []string{"", "1"} {
+		label := "default_proven_off"
+		if mode == "1" {
+			label = "proven_on"
+		}
+		t.Run("earlier_neighbour_outer_only_"+label, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, mode)
+			var instr *realExactHTTPInstr
+			var gotSecond string
+			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+				mux.HandleFunc("/ask/oschain_w", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					status1, body1, err1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/oschain_w", `{"ref":"","sku":"sku-1"}`)
+					if err1 != nil || status1 != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, fmt.Sprintf("step1_err:%d:%v", status1, err1))
+						return
+					}
+					var resp1 struct {
+						Answer string `json:"answer"`
+					}
+					if err := json.Unmarshal([]byte(body1), &resp1); err != nil || resp1.Answer == "" {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, "bad_step1:"+body1)
+						return
+					}
+					req2 := fmt.Sprintf(`{"ref":%q,"sku":"sku-1"}`, resp1.Answer)
+					status2, body2, err2 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/oschain_w", req2)
+					if err2 != nil || status2 != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, fmt.Sprintf("step2_err:%d:%v:tok=%s", status2, err2, resp1.Answer))
+						return
+					}
+					gotSecond = body2
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, body2)
+				})
+			})
+
+			tNbr := tmplCase(1, app.addr, http.MethodGet, "/ask/oschain_w?k=1", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"done":"nbr"}`, nil))
+			tOut := tmplCase(2, app.addr, http.MethodGet, "/ask/oschain_w?k=2", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"done":"outer"}`, nil))
+			tNbr.HTTPReq.Timestamp, tNbr.HTTPResp.Timestamp = ms(1), ms(313)
+			tOut.HTTPReq.Timestamp, tOut.HTTPResp.Timestamp = ms(11), ms(421)
+
+			mocks := []*models.Mock{
+				mk("mock-0", "/oschain_w", `{"ref":"","sku":"sku-1"}`, `{"answer":"`+tokNbr+`"}`, ms(291), ms(292)),
+				mk("mock-1", "/oschain_w", `{"ref":"","sku":"sku-1"}`, `{"answer":"`+tokOut+`"}`, ms(300), ms(301)),
+				mk("mock-2", "/oschain_w", `{"ref":"`+tokOut+`","sku":"sku-1"}`, `{"done":"outer"}`, ms(340), ms(342)),
+			}
+
+			cases := []*models.TestCase{tNbr, tOut}
+			h := newTmplHarness(t, &tmplConf{}, cases, nil)
+			h.r.config.Test.SelectedTests = map[string][]string{"test-set-0": {tOut.Name}}
+			h.r.mockDB = &prMockDB{filtered: mocks}
+			instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+			t.Cleanup(func() { instr.mm.Close() })
+			instr.cases = cases
+			h.r.instrumentation = instr
+			h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+			h.run(t)
+
+			res := h.result(t, tOut.Name)
+			if res.Status != models.TestStatusPassed || gotSecond != `{"done":"outer"}` {
+				t.Fatalf("mode=%q: outer test failed (deferred token-proven mock behind earlier open neighbour): status=%s body=%q gotSecond=%q",
+					mode, res.Status, res.Res.Body, gotSecond)
+			}
+		})
+	}
+
+	t.Run("cross_endpoint_does_not_promote_other_token_proven_mock", func(t *testing.T) {
+		t1 := &models.TestCase{
+			Name:     "test-1",
+			Kind:     models.HTTP,
+			HTTPReq:  models.HTTPReq{Method: models.Method("POST"), URL: "http://app.local/checkout", Timestamp: ms(0)},
+			HTTPResp: models.HTTPResp{StatusCode: 200, Body: `{"done":"t1-ans-88z9y7x6"}`, Timestamp: ms(200)},
+		}
+		t2 := &models.TestCase{
+			Name:     "test-2",
+			Kind:     models.HTTP,
+			HTTPReq:  models.HTTPReq{Method: models.Method("GET"), URL: "http://app.local/status", Timestamp: ms(10)},
+			HTTPResp: models.HTTPResp{StatusCode: 200, Body: `{"done":"t2-ans-99a1b2c3"}`, Timestamp: ms(120)},
+		}
+		t3 := &models.TestCase{
+			Name:     "test-3",
+			Kind:     models.HTTP,
+			HTTPReq:  models.HTTPReq{Method: models.Method("GET"), URL: "http://app.local/status", Timestamp: ms(300)},
+			HTTPResp: models.HTTPResp{StatusCode: 200, Body: `{"done":"t3-ans-77a6b5c4"}`, Timestamp: ms(350)},
+		}
+		mocks := []*models.Mock{
+			mk("mock-t2-tok", "/oschain_w", `{"ref":"","sku":"sku-1"}`, `{"answer":"`+tokOut+`"}`, ms(20), ms(25)),
+			mk("mock-t2-use", "/use", `{"ref":"`+tokOut+`","sku":"sku-1"}`, `{"done":"t2-ans-99a1b2c3"}`, ms(40), ms(45)),
+			mk("mock-t1-late", "/oschain_w", `{"ref":"","sku":"sku-1"}`, `{"answer":"`+tokNbr+`"}`, ms(150), ms(155)),
+			mk("mock-t1-use", "/use", `{"ref":"`+tokNbr+`","sku":"sku-1"}`, `{"done":"t1-ans-88z9y7x6"}`, ms(160), ms(165)),
+			mk("mock-t3-use", "/use", `{"ref":"tok-t3-00112233","sku":"sku-1"}`, `{"done":"t3-ans-77a6b5c4"}`, ms(310), ms(315)),
+		}
+		cases := []*models.TestCase{t1, t2, t3}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidatesWithCounts("test-set-0", cases, nil, true, nil, mocks)
+
+		if gotOwner := p.overlap.forcedOwnerOf(0); gotOwner != 1 || !p.overlap.isForcedToken(0) {
+			t.Fatalf("expected mock-t2-tok (idx 0) to be token-forced to t2 (idx 1), got owner=%d isForcedToken=%v",
+				gotOwner, p.overlap.isForcedToken(0))
+		}
+		p.noteOverlapBegin(t1.Name)
+		cands := p.overlapCandidatesFor(t1.Name)
+		if len(cands) == 0 || cands[0] != "mock-t1-late" {
+			t.Fatalf("t1 promoted t2's token-proven mock ahead of own mock-t1-late: got %v", cands)
+		}
+	})
+
+	t.Run("colon_and_slash_non_token_segments_rejected", func(t *testing.T) {
+		for _, nonTok := range []string{
+			"orders-svc-02",
+			"us-east-1a",
+			"orders_2016",
+			"gold-tier-3",
+			"host1:svc2",
+			"v1/node-02",
+			"zone:us-east-1a",
+			"prod/gold-tier-3",
+		} {
+			if !isOverlapTokenExcluded(nonTok) {
+				t.Fatalf("non-token %q was NOT excluded", nonTok)
+			}
+		}
+		for _, realTok := range []string{
+			"tok9e3779b1q00001",
+			"tok3c6ef362q00002",
+			"tok0663ead7cbbc5b",
+			"550e8400-e29b-41d4-a716-446655440000",
+			"sk_live_7f8e9d0c1b2a3f4e",
+		} {
+			if isOverlapTokenExcluded(realTok) {
+				t.Fatalf("real token %q was wrongly excluded", realTok)
+			}
+		}
+	})
 }

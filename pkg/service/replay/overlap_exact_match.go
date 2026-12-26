@@ -567,6 +567,7 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 
 	var forcedOwner []int32
 	var forcedSoft []bool
+	var forcedToken []bool
 	var forcedComp []bool
 	var winHasOpen []bool
 	loggedAnswerWorkBound := false
@@ -586,6 +587,7 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 		fitTests := cs.fitTests
 		remCap := cs.remCap
 		localForced := cs.localForced
+		var localForcedToken []bool
 		possible := cs.possible
 		hasCounts := cs.hasCounts
 		workBudget := cs.workBudget
@@ -775,7 +777,7 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 				return progressedAny
 			}
 
-			applyAtomicPickBatch := func(picks map[int32]int, globalTestIdxs bool) bool {
+			applyAtomicPickBatch := func(picks map[int32]int, globalTestIdxs bool, isTokenStep bool) bool {
 				if len(picks) == 0 {
 					return false
 				}
@@ -822,11 +824,17 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 					for _, vp := range batch {
 						localForced[vp.lm] = vp.tIdx
 						possible[vp.lm] = []int{vp.tIdx}
+						if isTokenStep {
+							if localForcedToken == nil {
+								localForcedToken = make([]bool, kM)
+							}
+							localForcedToken[vp.lm] = true
+						}
 					}
 					return true
 				}
 
-				// Atomic round application under exact mappings.yaml counts (B4):
+				// Atomic round application under exact mappings.yaml counts:
 				// validate all picks together against remCap and run Step (1)
 				// ONCE for the whole round, rolling back on any conflict,
 				// infeasibility, work-step bound, or noLend cascade.
@@ -878,6 +886,12 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 				}
 				for _, vp := range batch {
 					possible[vp.lm] = []int{vp.tIdx}
+					if isTokenStep {
+						if localForcedToken == nil {
+							localForcedToken = make([]bool, kM)
+						}
+						localForcedToken[vp.lm] = true
+					}
 				}
 				return true
 			}
@@ -907,8 +921,8 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 							hasFixed = true
 							continue
 						}
-						// Row 51 (without mappings.yaml): a non-delivery call
-						// whose [reqAt, resAt] fits ONLY ONE test window is an
+						// Without mappings.yaml, a non-delivery call whose
+						// [reqAt, resAt] fits ONLY ONE test window is an
 						// unambiguous fixed anchor for Step (2b) even when
 						// !hasCounts (without mutating localForced).
 						if !op.mocks[mIdx].noLend && len(fitTests[lm]) == 1 {
@@ -953,7 +967,7 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 						}
 						return progressedAny
 					}
-					if !applyAtomicPickBatch(picks, true) {
+					if !applyAtomicPickBatch(picks, true, true) {
 						break
 					}
 					progressedAny = true
@@ -1018,7 +1032,7 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 						break
 					}
 					picks := resolver(openCalls, fixedCalls, compTests)
-					if !applyAtomicPickBatch(picks, false) {
+					if !applyAtomicPickBatch(picks, false, allowSingleWindowAnchor) {
 						break
 					}
 					progressedAny = true
@@ -1076,6 +1090,12 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 				}
 				forcedSoft[mIdxs[lm]] = true
 			}
+			if localForcedToken != nil && localForcedToken[lm] {
+				if forcedToken == nil {
+					forcedToken = make([]bool, nM)
+				}
+				forcedToken[mIdxs[lm]] = true
+			}
 			st.forcedCount++
 			compHadForced = true
 		}
@@ -1113,6 +1133,7 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 
 	op.forcedOwner = forcedOwner
 	op.forcedSoft = forcedSoft
+	op.forcedToken = forcedToken
 	op.hasForced = true
 	op.winHasOpen = winHasOpen
 	if op.consumedBy == nil {
@@ -1447,11 +1468,20 @@ func (op *overlapPlan) forcedOwnerOf(mIdx int) int32 {
 }
 
 // isForcedSoft reports whether mIdx's forced owner was inferred via Step (2a)
-// recorded-answer evidence (or cascaded from it) rather than proven by Step (1)
-// counts alone. Soft owners order candidates first for their inferred owner but
-// remain available dead last to every other in-window test.
+// recorded-answer evidence or Step (2b) token-chain evidence (or cascaded from
+// it) rather than proven by Step (1) counts alone. Soft owners order
+// candidates first for their inferred owner but remain available dead last to
+// every other in-window test.
 func (op *overlapPlan) isForcedSoft(mIdx int) bool {
 	return op != nil && mIdx >= 0 && mIdx < len(op.forcedSoft) && op.forcedSoft[mIdx]
+}
+
+// isForcedToken reports whether mIdx's forced owner was directly proven by
+// Step (2b) token-chain evidence. Token-proven recordings stay in Tier 1 ahead
+// of earlier unproven open recordings and are never promoted into another
+// endpoint's Tier 1.
+func (op *overlapPlan) isForcedToken(mIdx int) bool {
+	return op != nil && mIdx >= 0 && mIdx < len(op.forcedToken) && op.forcedToken[mIdx]
 }
 
 func (op *overlapPlan) hasOpenForWin(wIdx int32) bool {

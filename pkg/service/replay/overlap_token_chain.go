@@ -139,7 +139,7 @@ func newOverlapTokenChainSet(
 	respScratch := make(map[string]struct{}, 64)
 
 	// 1. Index every test's inbound request (excluded values) AND recorded
-	// response (for cc walk B1: never attribute token v to T if v stands in
+	// response (never attribute token v to T if v stands in
 	// another test's recorded response).
 	for wIdx, tc := range allTests {
 		s.workLeft--
@@ -274,10 +274,10 @@ func newOverlapTokenChainSet(
 //     strictly after A was answered (B.reqAt > A.resAt), and has the SAME
 //     owner targetW;
 //   - targetW is in A.FitTestIdxs;
-//   - v does NOT stand in any OTHER test's recorded response (cc walk B1);
+//   - v does NOT stand in any OTHER test's recorded response;
 //   - if any carrier B began strictly after another fitting test S's recorded
 //     end (B.reqAt > winEnds[S]) AND B's call kind also appears outside all
-//     test windows (async post-response endpoint, cc walk B1 variant 2), v must
+//     test windows (async post-response endpoint), v must
 //     also stand in targetW's own recorded response;
 //   - two eligible tokens on A pointing to different tests cancel out.
 func (s *OverlapTokenChainSet) ResolveRound(roundCalls []OverlapTokenChainRoundCall) map[int32]int {
@@ -367,7 +367,7 @@ func (s *OverlapTokenChainSet) ResolveRound(roundCalls []OverlapTokenChainRoundC
 					valid = false
 					break
 				}
-				// Check cc walk B1 variant 2: if B's endpoint also runs outside
+				// Check async post-response guard: if B's endpoint also runs outside
 				// all test windows (async post-response hook) and B began after
 				// another fitting test ended, require token in targetW's response.
 				if !afterOtherEndOutsideKind && b.callKind != "" && s.outsideCallKinds[b.callKind] {
@@ -388,14 +388,14 @@ func (s *OverlapTokenChainSet) ResolveRound(roundCalls []OverlapTokenChainRoundC
 			if !intSliceContains(rc.FitTestIdxs, targetW) {
 				continue
 			}
-			// Guard 2a (cc walk B1): never assign A to targetW if tok stands
+			// Guard 2a: never assign A to targetW if tok stands
 			// in another test's recorded response.
 			if respOwner, inResp := s.testRespOwner[tok]; inResp {
 				if respOwner != targetW {
 					continue
 				}
 			} else if afterOtherEndOutsideKind {
-				// Guard 2b (cc walk B1 variant 2): async post-response endpoint
+				// Guard 2b: async post-response endpoint
 				// after another fitting test ended, and tok is not in targetW's
 				// own recorded response.
 				continue
@@ -421,7 +421,7 @@ func (s *OverlapTokenChainSet) ResolveRound(roundCalls []OverlapTokenChainRoundC
 
 // overlapMockStrictReqResNano returns strict request and response timestamps
 // without letting PlaceOf shift reqAt to resAt on answer-placed pops or
-// masking inverted clocks (FA3).
+// masking inverted clocks.
 func overlapMockStrictReqResNano(mk *models.Mock) (reqAt, resAt int64, valid bool) {
 	if mk == nil {
 		return 0, 0, false
@@ -663,7 +663,7 @@ func extractInboundTestRequestTokens(tc *models.TestCase, out map[string]struct{
 }
 
 // extractTestResponseTokens collects eligible tokens from a test case's own
-// recorded HTTP/gRPC response body (used by cc walk B1 Guards 2a and 2b).
+// recorded HTTP/gRPC response body (used by response-attribution Guards 2a and 2b).
 func extractTestResponseTokens(tc *models.TestCase, out map[string]struct{}, bytesLeft *int) string {
 	if tc == nil {
 		return "token_chain_incomplete_payload"
@@ -699,7 +699,7 @@ func extractTestResponseTokens(tc *models.TestCase, out map[string]struct{}, byt
 //   - allOut receives tokens from BOTH headers/trailers AND body/rows (for
 //     global uniqueness count).
 //   - proofOut receives tokens from body/rows ONLY (NEVER answer headers or
-//     trailers, closing cc strict N1 Set-Cookie and p1rel B3).
+//     trailers, excluding Set-Cookie and structural headers).
 func extractMockAnswerTokens(mk *models.Mock, allOut, proofOut map[string]struct{}, bytesLeft *int) string {
 	if mk == nil {
 		return "token_chain_incomplete_payload"
@@ -1199,7 +1199,7 @@ func extractMongoReqScalars(reqs []models.MongoRequest, out *[]string, limit int
 
 // extractSQLQuotedAndNumericLiterals extracts single-quoted SQL string literals
 // ('...') and standalone >=8-digit numeric literals from a SQL query without
-// ever scanning SQL keywords, table names, or column identifiers (B3).
+// ever scanning SQL keywords, table names, or column identifiers.
 func extractSQLQuotedAndNumericLiterals(sql string, out *[]string, limit int, truncated *bool) {
 	n := len(sql)
 	for i := 0; i < n; {
@@ -1445,9 +1445,9 @@ func scanTextForTokens(s string, forceJSON bool, out map[string]struct{}, bytesL
 }
 
 // scanWholeTokens extracts whole eligible tokens (>= 8 chars) using Unicode
-// rune boundaries (FA5: "e-acute + abcd1234" is one non-ASCII word and never
+// rune boundaries (e.g. "e-acute + abcd1234" is one non-ASCII word and never
 // yields the substring "abcd1234"), and stores strings.Clone(tok) so hydrated
-// payload backing arrays can be GC'd immediately (B1).
+// payload backing arrays can be GC'd immediately.
 func scanWholeTokens(s string, out map[string]struct{}) string {
 	n := len(s)
 	for i := 0; i < n; {
@@ -1499,8 +1499,8 @@ func isOverlapTokenRune(r rune) bool {
 
 // isOverlapTokenExcluded rejects short strings, repeated characters, dates and
 // timestamps (including negative UTC offset fractional tails and SQL space
-// timestamps, B5), everyday words, hostnames, SQL table/column identifiers,
-// cloud regions, versions, and status words (B3).
+// timestamps), everyday words, hostnames, SQL table/column identifiers,
+// cloud regions, versions, and status words.
 func isOverlapTokenExcluded(tok string) bool {
 	if len(tok) < overlapTokenMinLen || len(tok) > overlapTokenMaxLen {
 		return true
@@ -1585,11 +1585,11 @@ func looksLikeOverlapGeneratedToken(low string) bool {
 	i := 0
 	n := len(low)
 	for i < n {
-		for i < n && (low[i] == '-' || low[i] == '_' || low[i] == '.') {
+		for i < n && (low[i] == '-' || low[i] == '_' || low[i] == '.' || low[i] == ':' || low[i] == '/') {
 			i++
 		}
 		start := i
-		for i < n && low[i] != '-' && low[i] != '_' && low[i] != '.' {
+		for i < n && low[i] != '-' && low[i] != '_' && low[i] != '.' && low[i] != ':' && low[i] != '/' {
 			i++
 		}
 		seg := low[start:i]
@@ -1770,7 +1770,7 @@ var overlapDomainTLDs = map[string]bool{
 }
 
 // isOverlapDateOrTimestamp rejects ISO-8601 dates/timestamps, SQL space
-// timestamps, negative/positive UTC offset fractional tails (B5),
+// timestamps, negative/positive UTC offset fractional tails,
 // YYYY_MM_DD / DD-MM-YYYY / MM-DD-YYYY, compact YYYYMMDD[HHMMSS], and Unix
 // epoch seconds/ms/us/ns (2000..2100).
 func isOverlapDateOrTimestamp(s string) bool {
