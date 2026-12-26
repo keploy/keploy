@@ -89,7 +89,17 @@ func (m *MockManager) rangeRecordedSet(kind models.Kind, visit func(name string,
 			return true
 		}
 		seen[name] = true
-		return visit(name, load)
+		wrappedLoad := load
+		if !requestsOnly {
+			wrappedLoad = func() (*models.Mock, error) {
+				mk, lerr := load()
+				if lerr == nil && mk != nil {
+					m.noteAppStartDiskVerified(mk)
+				}
+				return mk, lerr
+			}
+		}
+		return visit(name, wrappedLoad)
 	})
 	return err == nil, err
 }

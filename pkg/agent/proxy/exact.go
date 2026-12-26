@@ -1229,6 +1229,15 @@ type outsideState struct {
 	// before anything resolved it is refused, matching the epoch-snapshot rule).
 	staged   map[string]*models.Mock
 	admitted sync.Map
+	// verifiedDisk caches lightweight immutable metadata (no payload pointers)
+	// for non-LifetimePerTest recordings decoded by MockManager's own on-disk
+	// rangers during this staging epoch, so app-start admission verifies in
+	// O(1) RAM without re-walking or re-decoding under round.mu.
+	verifiedDisk sync.Map
+	// appStartClaimed serializes atomic first-use claims by
+	// ClaimAppStartDiskMock under spendMu so concurrent app-start calls never
+	// claim the same unused recording twice.
+	appStartClaimed sync.Map
 	// spendMu serializes check-then-commit in consumeOutside, consumeBetween,
 	// and RestartExactKey so a refused consume never leaves a partial store in
 	// trailUsed or deliveryUsed. Readers inspect the sync.Maps lock-free.
@@ -1519,15 +1528,30 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 		return admitted
 	}
 	w := m.activeUnfilteredWindow()
-	if w == nil || w.store == nil || mk.TestModeInfo.ID < 0 {
+	if w == nil || w.store == nil {
 		return nil
 	}
-	meta, ok, err := w.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
-	if err != nil || !ok || meta.Name != mk.Name || meta.Kind != mk.Kind {
+	var meta OffHeapEntryMeta
+	var ok bool
+	var err error
+	if mk.TestModeInfo.ID >= 0 {
+		meta, ok, err = w.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
+	}
+	if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
+		meta, ok, err = w.store.LookupEntryMetaByName(mk.Name)
+	}
+	if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
+		return nil
+	}
+	if v != nil && v.atAppStart && (meta.OrigLifetime == models.LifetimePerTest && meta.GlobalIdx >= 0 || mk.TestModeInfo.Lifetime == models.LifetimePerTest) {
 		return nil
 	}
 	if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
 		return nil
+	}
+	if st != nil && st.matchDiskVerified(mk) {
+		actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
+		return actual.(*models.Mock)
 	}
 	decoded, err := w.store.DecodeOffHeapMeta(meta)
 	if err != nil || decoded == nil {
@@ -1630,6 +1654,7 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 			if _, was := st.usedAfterStart.LoadAndDelete(n); was {
 				st.usedAfterStartN.Add(-1)
 			}
+			st.appStartClaimed.Delete(n)
 		}
 		st.spendMu.Unlock()
 	}
@@ -3369,16 +3394,29 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 // (FindStagedNotOwnedByKeys): what it reads is never served.
 type RecordingSource func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error
 
+// AppStartDiskSource is a residency-aware keyed disk source for exact
+// app-start lookup: isResident reports whether a mock name is already staged
+// in RAM, allowing per-test stores to resolve resident entries by key without
+// decoding non-resident per-test entries or scanning large resident trees.
+type AppStartDiskSource func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error
+
 // recordingSource is the manager's RecordingSource for the current staging:
 // src as handed by SetRecordingSource (for miss diagnosis), appStartSrc as
 // handed by SetAppStartRecordingSource (for app-start keyed disk lookup on
-// every disk staging path), and staged as installed atomically under swapMu
-// by installRecordedOfKindLocked / syncRecordedSources.
+// every disk staging path), appStartDiskSrc / appStartAllOnDisk as handed by
+// SetAppStartDiskSource (for O(1) key-indexed resolution across resident and
+// on-disk stores), and staged / stagedDisk / stagedAllOnDisk as installed
+// atomically under swapMu by installRecordedOfKindLocked / syncRecordedSources.
 type recordingSource struct {
-	mu          sync.Mutex
-	src         RecordingSource
-	appStartSrc RecordingSource
-	staged      RecordingSource
+	mu                sync.Mutex
+	src               RecordingSource
+	appStartSrc       RecordingSource
+	appStartDiskSrc   AppStartDiskSource
+	appStartAllOnDisk bool
+	staged            RecordingSource
+	stagedDisk        AppStartDiskSource
+	stagedAllOnDisk   bool
+	resIdx            *appStartResidentCache
 }
 
 func (r *recordingSource) pendingStagedLocked() RecordingSource {
@@ -3397,13 +3435,30 @@ func (m *MockManager) SetRecordingSource(src RecordingSource) {
 	m.exact.recorded.src = src
 }
 
-// SetAppStartRecordingSource sets the keyed on-disk source staged atomically
-// into recorded.staged on the next staging for RangeRecordedSetByKeys /
-// FindExactAppStartDiskMock without modifying miss-diagnosis recorded.src.
+// SetAppStartRecordingSource sets the complete keyed source staged atomically
+// into recorded.staged on the next staging for RangeRecordedSetByKeys (all
+// on-disk stores plus any agent-memory-only recordings, skipping nothing)
+// without modifying miss-diagnosis recorded.src.
 func (m *MockManager) SetAppStartRecordingSource(src RecordingSource) {
 	m.exact.recorded.mu.Lock()
 	defer m.exact.recorded.mu.Unlock()
 	m.exact.recorded.appStartSrc = src
+	m.exact.recorded.appStartDiskSrc = nil
+	m.exact.recorded.appStartAllOnDisk = false
+}
+
+// SetAppStartDiskSource sets an app-start-only residency-aware keyed disk
+// source staged atomically on the next staging for RangeAppStartByKeys
+// (FindExactAppStartDiskMock only; never used by RangeRecordedSetByKeys). When
+// allStagedOnDisk is true, every recording in the set is indexed in src so
+// app-start lookup resolves resident copies in O(1) via
+// outsideState.lookupStaged without scanning resident trees. Must be called
+// after SetAppStartRecordingSource for the same staging.
+func (m *MockManager) SetAppStartDiskSource(src AppStartDiskSource, allStagedOnDisk bool) {
+	m.exact.recorded.mu.Lock()
+	defer m.exact.recorded.mu.Unlock()
+	m.exact.recorded.appStartDiskSrc = src
+	m.exact.recorded.appStartAllOnDisk = src != nil && allStagedOnDisk
 }
 
 // rangeRecorded visits what the recording source holds of kind under keys
@@ -7275,6 +7330,10 @@ func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk
 	}
 	if _, replaced := v.sourcesReplaced[mk.Name]; replaced {
 		return nil
+	}
+	if st != nil && st.matchDiskVerified(mk) {
+		actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
+		return actual.(*models.Mock)
 	}
 	m.exact.ofKind.mu.Lock()
 	src := m.exact.ofKind.staged

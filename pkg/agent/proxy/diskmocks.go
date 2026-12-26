@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -1714,6 +1715,10 @@ func (d *DiskMocks) LoadByNames(names []string) ([]*models.Mock, error) {
 	return d.decodeAll(sel)
 }
 
+// ErrDiskMocksClosed is returned when an operation runs against a closed
+// DiskMocks store.
+var ErrDiskMocksClosed = errors.New("disk mocks: store closed")
+
 // RangeKeys calls visit, in recorded order (request time), with each on-disk
 // mock of kind indexed under any of keys (models.RequestKeys), once each, until
 // visit returns false: its name, and load, which decodes it. Only what visit
@@ -1722,8 +1727,48 @@ func (d *DiskMocks) LoadByNames(names []string) ([]*models.Mock, error) {
 // recording of a test not begun yet (MockManager.FindStagedNotOwnedByKeys's
 // recording source).
 func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+		return visit(name, load)
+	})
+}
+
+// RangeKeysTimed visits EVERY on-disk entry of kind indexed under any of keys
+// in ascending recorded request-time order (skipping no per-test entries),
+// passing each entry's reqTsNano so multi-store callers can merge stores in
+// recorded order without decoding.
+func (d *DiskMocks) RangeKeysTimed(kind models.Kind, keys []string, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, visit)
+}
+
+// RangeKeysSessionOnly is RangeKeys restricted to entries whose indexed
+// lifetime is not models.LifetimePerTest (used by app-start disk lookup so
+// non-resident per-test recordings belonging to tests are skipped before
+// decoding).
+func (d *DiskMocks) RangeKeysSessionOnly(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, true, true, nil, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+		return visit(name, load)
+	})
+}
+
+// RangeKeysAppStartTimed visits on-disk entries matching keys in ascending
+// recorded request-time order, passing each entry's reqTsNano so multi-store
+// callers can merge stores in recorded order without decoding:
+//   - when includeNonResidentSession is true (unfilteredDisk), non-per-test
+//     entries are always visited and per-test entries are visited only when
+//     isResident(name) is true;
+//   - when includeNonResidentSession is false (per-test diskMocks), only
+//     entries for which isResident(name) is true are visited.
+//
+// Non-resident per-test entries are skipped by compact metadata before any
+// disk decode.
+func (d *DiskMocks) RangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession bool, isResident func(string) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, includeNonResidentSession, true, isResident, visit)
+}
+
+func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession, skipNonResidentPerTest bool, isResident func(string) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
 	type candidate struct {
 		name string
+		gIdx int
 		e    diskEntry
 	}
 	var cs []candidate
@@ -1731,7 +1776,7 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
-		return fmt.Errorf("disk mocks: store closed")
+		return ErrDiskMocksClosed
 	}
 	if d.compact != nil && !d.finalize {
 		if err := d.finalizeLocked(); err != nil {
@@ -1766,8 +1811,10 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 						continue
 					}
 					seen[name] = true
+					idxOut := int(gIdx)
+					entryCE := ce
 					if hasDup {
-						latest, ok, err := d.findByNameLocked(name)
+						latIdx, latCE, latest, ok, err := d.compact.findMetaByName(name)
 						if err != nil {
 							d.mu.Unlock()
 							return err
@@ -1776,8 +1823,18 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 							continue
 						}
 						de = latest
+						idxOut = latIdx
+						entryCE = latCE
 					}
-					cs = append(cs, candidate{name: name, e: de})
+					resident := isResident != nil && isResident(name)
+					if !includeNonResidentSession {
+						if !resident {
+							continue
+						}
+					} else if skipNonResidentPerTest && entryCE.origLifetime() == models.LifetimePerTest && !resident {
+						continue
+					}
+					cs = append(cs, candidate{name: name, gIdx: idxOut, e: de})
 				}
 			}
 		}
@@ -1795,13 +1852,16 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 					continue
 				}
 				seen[name] = true
+				if !includeNonResidentSession && (isResident == nil || !isResident(name)) {
+					continue
+				}
 				e, ok, err := d.findByNameLocked(name)
 				if err != nil {
 					d.mu.Unlock()
 					return err
 				}
 				if ok {
-					cs = append(cs, candidate{name: name, e: e})
+					cs = append(cs, candidate{name: name, gIdx: -1, e: e})
 				}
 			}
 		}
@@ -1811,7 +1871,14 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 	keep := d.keeper.Load()
 	for _, c := range cs {
 		e := c.e
-		if !visit(c.name, func() (*models.Mock, error) { return d.recordedAt(e, keep) }) {
+		gIdx := c.gIdx
+		if !visit(c.name, e.reqTsNano, func() (*models.Mock, error) {
+			mk, err := d.recordedAt(e, keep)
+			if err == nil && mk != nil && gIdx >= 0 {
+				mk.TestModeInfo.ID = gIdx
+			}
+			return mk, err
+		}) {
 			return nil
 		}
 	}
@@ -2816,7 +2883,7 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
-		return OffHeapEntryMeta{}, false, fmt.Errorf("disk mocks: store closed")
+		return OffHeapEntryMeta{}, false, ErrDiskMocksClosed
 	}
 	if d.compact == nil {
 		return OffHeapEntryMeta{}, false, nil
@@ -2839,6 +2906,53 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 	}
 	return OffHeapEntryMeta{
 		GlobalIdx:       globalIdx,
+		Name:            name,
+		Kind:            kind,
+		ReqTsNano:       ce.reqTsNano,
+		PreSetSortOrder: d.compact.preSetSortOrders[de.off],
+		OrigLifetime:    ce.origLifetime(),
+		de:              de,
+	}, true, nil
+}
+
+// LookupEntryMetaByName returns off-heap metadata for name in O(log N)/O(1)
+// without decoding the mock body.
+func (d *DiskMocks) LookupEntryMetaByName(name string) (OffHeapEntryMeta, bool, error) {
+	if name == "" {
+		return OffHeapEntryMeta{}, false, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return OffHeapEntryMeta{}, false, ErrDiskMocksClosed
+	}
+	if d.compact == nil {
+		e, ok := d.byName[name]
+		if !ok {
+			return OffHeapEntryMeta{}, false, nil
+		}
+		return OffHeapEntryMeta{
+			GlobalIdx: -1,
+			Name:      name,
+			ReqTsNano: e.reqTsNano,
+			de:        e,
+		}, true, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			return OffHeapEntryMeta{}, false, err
+		}
+	}
+	gIdx, ce, de, ok, err := d.compact.findMetaByName(name)
+	if err != nil || !ok {
+		return OffHeapEntryMeta{}, false, err
+	}
+	var kind models.Kind
+	if int(ce.kindID) < len(d.compact.kinds) {
+		kind = d.compact.kinds[ce.kindID]
+	}
+	return OffHeapEntryMeta{
+		GlobalIdx:       gIdx,
 		Name:            name,
 		Kind:            kind,
 		ReqTsNano:       ce.reqTsNano,
