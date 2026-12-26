@@ -997,7 +997,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// agent-header sets with nil before pool/ahead mocks go live so
 		// the previous test's values never leak into between-test calls.
 		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
-		if err := a.servePoolAhead(es, pool, ex.Ahead); err != nil {
+		if err := a.servePoolAheadAndTrailing(es, pool, ex.Ahead, ex.Trailing); err != nil {
 			return err
 		}
 		return unknown
@@ -1120,6 +1120,57 @@ func (a *Agent) servePoolAhead(es coreAgent.ExactServer, pool, ahead []string) e
 		return es.ServeExactPool(models.PoolKeyNone, pool)
 	}
 	return as.ServeExactPoolAhead(models.PoolKeyNone, pool, testMocks(ahead, mocks))
+}
+
+// servePoolAheadAndTrailing serves the pool along with ahead and ended-test
+// trailing recordings kept strictly separate when the proxy implements
+// ExactTrailingPoolServer, falling back to servePoolAhead otherwise.
+func (a *Agent) servePoolAheadAndTrailing(es coreAgent.ExactServer, pool, ahead, trailing []string) error {
+	if len(trailing) == 0 {
+		return a.servePoolAhead(es, pool, ahead)
+	}
+	ts, ok := es.(coreAgent.ExactTrailingPoolServer)
+	if !ok {
+		return a.servePoolAhead(es, pool, ahead)
+	}
+	// Skip names already consumed by the ended test before loading from disk
+	// so answered recordings are never decoded again on pool transitions.
+	if _, consumed, _, ok := es.ExactTestOutcome(); ok && len(consumed) > 0 {
+		consumedSet := make(map[string]struct{}, len(consumed))
+		for _, n := range consumed {
+			consumedSet[n] = struct{}{}
+		}
+		unconsumed := make([]string, 0, len(trailing))
+		for _, n := range trailing {
+			if _, used := consumedSet[n]; !used {
+				unconsumed = append(unconsumed, n)
+			}
+		}
+		trailing = unconsumed
+		if len(trailing) == 0 {
+			return a.servePoolAhead(es, pool, ahead)
+		}
+	}
+	var aheadMocks []*models.Mock
+	if len(ahead) > 0 {
+		mocks, err := a.mocksByName(ahead)
+		if err != nil {
+			utils.LogError(a.logger, err, "could not read the next test case's calls in flight when it begins; they answer only once it opens")
+		} else {
+			aheadMocks = testMocks(ahead, mocks)
+		}
+	}
+	trailingMap, err := a.mocksByName(trailing)
+	if err != nil {
+		utils.LogError(a.logger, err, "could not read the ended test case's trailing recordings; serving pool and ahead without trailing")
+		if len(aheadMocks) > 0 {
+			if as, ok := es.(coreAgent.ExactAheadServer); ok {
+				return as.ServeExactPoolAhead(models.PoolKeyNone, pool, aheadMocks)
+			}
+		}
+		return es.ServeExactPool(models.PoolKeyNone, pool)
+	}
+	return ts.ServeExactPoolWithTrailing(models.PoolKeyNone, pool, aheadMocks, testMocks(trailing, trailingMap))
 }
 
 // diskRecordingSource visits, of the set staged, the on-disk mocks of a kind

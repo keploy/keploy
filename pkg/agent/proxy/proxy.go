@@ -7253,6 +7253,18 @@ func (p *Proxy) ServeExactPoolAhead(key string, names []string, ahead []*models.
 	return nil
 }
 
+// ServeExactPoolWithTrailing implements agent.ExactTrailingPoolServer (exact.go).
+func (p *Proxy) ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ServeExactPoolWithTrailing(key, names, ahead, trailing)
+	return nil
+}
+
+var _ agent.ExactTrailingPoolServer = (*Proxy)(nil)
+
 // ServeExactWorker implements agent.ExactWorkerServer (exact.go).
 func (p *Proxy) ServeExactWorker(names []string) error {
 	m := p.getMockManager()

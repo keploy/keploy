@@ -169,6 +169,10 @@ type exactPlan struct {
 	// (omitted_test_candidates.go). Served via models.ExactServing.Concurrent
 	// without removing them from pool or making them required.
 	omittedCands map[string][]string
+	// legacyUntaggedCands holds pre-lifetime-tag recordings (no metadata.lifetime
+	// key, deriving LifetimeSession) owned only by deleted or unselected tests
+	// so surviving tests keep released session-pool parity under strict matching.
+	legacyUntaggedCands []string
 	// timelessCands holds unowned data-plane recordings without timestamps in
 	// recorded order when all data-plane recordings of the set lack timestamps
 	// (timeless_mappings.go). Served via models.ExactServing.Concurrent to
@@ -183,10 +187,12 @@ type exactPlan struct {
 	// every recorded test window and ended inside or after a later test
 	// (inflight_background.go).
 	inFlightBg *inFlightBgPlan
-	// trailingEligible holds each test's eligible non-delivery, non-answer-placed,
-	// non-carry-over owned recordings so any left unused when the test ends stay
-	// answerable in the gap until the next test opens.
+	// trailingEligible holds each test's eligible non-Generic trailing
+	// recordings served via ExactServing.Trailing (separate from Ahead).
+	// trailingAhead holds each test's eligible Generic trailing recordings
+	// kept in ExactServing.Ahead for Generic's literal-exact ahead door.
 	trailingEligible map[string][]string
+	trailingAhead    map[string][]string
 	lastEndedTest    string
 	// overlapAnswerEvidenceSetFactory overrides the package-level Step (2a)
 	// whole-recording place-evidence factory for this plan (nil uses default).
@@ -1953,7 +1959,8 @@ func (r *Replayer) serveExactPoolPassed(ctx context.Context, plan *exactPlan, ne
 	if plan.testView != "" {
 		plan.lastEndedTest = plan.testView
 	}
-	err := r.instrumentation.UpdateMockParams(ctx, models.MockFilterParams{Exact: &models.ExactServing{Ahead: plan.poolAheadFor(next), Passed: passed}, LearnEnded: plan.learnEnded, Learned: learned, ConsumedRewinds: plan.rewinds})
+	ahead, trailing := plan.poolAheadAndTrailingFor(next)
+	err := r.instrumentation.UpdateMockParams(ctx, models.MockFilterParams{Exact: &models.ExactServing{Ahead: ahead, Trailing: trailing, Passed: passed}, LearnEnded: plan.learnEnded, Learned: learned, ConsumedRewinds: plan.rewinds})
 	if err != nil {
 		return err
 	}

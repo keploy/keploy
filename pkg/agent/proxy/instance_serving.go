@@ -477,6 +477,17 @@ func (s instanceExact) ServeExactPoolAhead(key string, names []string, ahead []*
 	return nil
 }
 
+func (s instanceExact) ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.ServeExactPoolWithTrailing(key, names, ahead, trailing)
+	return nil
+}
+
+var _ agent.ExactTrailingPoolServer = instanceExact{}
+
 func (s instanceExact) ServeExactWorker(names []string) error {
 	m, err := s.mgr()
 	if err != nil {

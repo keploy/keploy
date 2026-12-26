@@ -3,6 +3,7 @@ package replay
 import (
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
@@ -35,9 +36,13 @@ func (r *Replayer) planOmittedTestCandidates(
 	recordedWith []string,
 	stored ...[]*models.Mock,
 ) {
-	if r.exact == nil || fromWindows || len(expected) == 0 ||
+	if r.exact == nil ||
 		slices.Contains(recordedWith, models.RecordedWithS12Routing) ||
 		!r.agentServesConcurrent() {
+		return
+	}
+	r.planLegacyUntaggedOrphanCandidates(testSetID, testCases, excluded, stored...)
+	if fromWindows || len(expected) == 0 {
 		return
 	}
 
@@ -48,7 +53,7 @@ func (r *Replayer) planOmittedTestCandidates(
 			continue
 		}
 		inSet[tc.Name] = true
-		if _, present := expected[tc.Name]; present {
+		if entries, present := expected[tc.Name]; present && len(entries) > 0 {
 			continue
 		}
 		w := models.RecordedWindow(tc)
@@ -184,4 +189,100 @@ func (r *Replayer) planOmittedTestCandidates(
 			zap.Int("omittedTestsWithCandidates", len(assigned)),
 			zap.Int("candidateLinks", totalLinks))
 	}
+}
+
+// planLegacyUntaggedOrphanCandidates attaches pre-lifetime-tag recordings
+// (no metadata.lifetime key, deriving LifetimeSession in released keploy)
+// owned solely by deleted or unselected tests as non-required Concurrent
+// candidates for surviving tests under strict matching. Recordings with a
+// stated metadata.lifetime or owned by any test running in this pass are
+// untouched.
+func (r *Replayer) planLegacyUntaggedOrphanCandidates(
+	testSetID string,
+	testCases []*models.TestCase,
+	excluded map[string]bool,
+	stored ...[]*models.Mock,
+) {
+	if r == nil || r.exact == nil || len(r.exact.owned) == 0 || len(testCases) == 0 {
+		return
+	}
+	var selectedSet map[string]bool
+	if r.config != nil {
+		if sel := r.config.Test.SelectedTests[testSetID]; len(sel) > 0 {
+			selectedSet = make(map[string]bool, len(sel))
+			for _, n := range sel {
+				selectedSet[n] = true
+			}
+		}
+	}
+	willRun := make(map[string]bool, len(testCases))
+	for _, tc := range testCases {
+		if tc == nil || tc.Name == "" {
+			continue
+		}
+		if len(selectedSet) > 0 && !selectedSet[tc.Name] {
+			continue
+		}
+		willRun[tc.Name] = true
+	}
+	activeOwned := make(map[string]bool)
+	for tcID, names := range r.exact.owned {
+		if !willRun[tcID] {
+			continue
+		}
+		for _, n := range names {
+			if n != "" {
+				activeOwned[n] = true
+			}
+		}
+	}
+	orphanOwned := make(map[string]bool)
+	for tcID, names := range r.exact.owned {
+		if willRun[tcID] {
+			continue
+		}
+		for _, n := range names {
+			if n != "" && !activeOwned[n] {
+				orphanOwned[n] = true
+			}
+		}
+	}
+	if len(orphanOwned) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(orphanOwned))
+	var cands []string
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk == nil || mk.Name == "" || !orphanOwned[mk.Name] || seen[mk.Name] {
+				continue
+			}
+			seen[mk.Name] = true
+			if excluded[mk.Name] || r.exact.isWorker(mk.Name) || r.exact.answerPlaced[mk.Name] {
+				continue
+			}
+			if strings.TrimSpace(mk.Spec.Metadata[models.MetadataLifetimeKey]) != "" {
+				continue
+			}
+			if mk.OutsideTestScopes() || mk.IsAsync() || models.WindowBound(mk.Kind) ||
+				models.IsMessageDelivery(mk) || models.IsCarryOver(mk) || models.IsAnswerPlaced(mk) {
+				continue
+			}
+			lt := mk.TestModeInfo.Lifetime
+			if !mk.TestModeInfo.LifetimeDerived {
+				cp := *mk
+				cp.DeriveLifetime()
+				lt = cp.TestModeInfo.Lifetime
+			}
+			if lt != models.LifetimeSession {
+				continue
+			}
+			cands = append(cands, mk.Name)
+		}
+	}
+	if len(cands) == 0 {
+		return
+	}
+	r.exact.legacyUntaggedCands = cands
+	r.exact.ownsTestMocks = true
 }

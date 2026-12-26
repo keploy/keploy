@@ -93,9 +93,11 @@ func (r *Replayer) planInFlightBackgroundCandidates(
 	}
 	sort.Strings(owners)
 	trailing := make(map[string][]string, len(owners))
+	trailingAhead := make(map[string][]string)
 	var msgDeliveryTests map[string]bool
 	for _, tc := range owners {
 		var elig []string
+		var genElig []string
 		for _, name := range r.exact.owned[tc] {
 			if name == "" {
 				continue
@@ -114,14 +116,24 @@ func (r *Replayer) planInFlightBackgroundCandidates(
 			if !trailingGapEligible(mk) {
 				continue
 			}
+			if mk != nil && mk.Kind == models.GENERIC {
+				genElig = append(genElig, name)
+				continue
+			}
 			elig = append(elig, name)
 		}
 		if len(elig) > 0 {
 			trailing[tc] = elig
 		}
+		if len(genElig) > 0 {
+			trailingAhead[tc] = genElig
+		}
 	}
 	if len(trailing) > 0 {
 		r.exact.trailingEligible = trailing
+	}
+	if len(trailingAhead) > 0 {
+		r.exact.trailingAhead = trailingAhead
 	}
 
 	type tcWin struct {
@@ -351,58 +363,102 @@ func (p *exactPlan) startupInFlightAhead() []string {
 	return out
 }
 
-// poolAheadFor returns the ahead recording names for the pool view before next.
-// When in-flight background recordings are planned, any such recording whose
-// preceding test has already begun (or that started at app startup, or whose
-// primary overlapped test is next) is included in earliest-request-time order
-// alongside next's own ahead recordings so calls crossing a test boundary into
-// the worker pool are served once and never dropped as tail contamination.
-func (p *exactPlan) poolAheadFor(next string) []string {
+// poolAheadAndTrailingFor computes the ahead and trailing recording lists for
+// the pool view before next in a single pass. Ahead contains next's own ahead
+// recordings, active in-flight background recordings (earliest request time
+// first), and ended-test Generic trailing recordings (Generic's ahead door
+// performs literal byte-for-byte matching with zero noise-mark fallback).
+// Trailing contains ended-test non-Generic eligible recordings deduped against
+// Ahead so parsers never mix them into ahead or mark-based fallback.
+func (p *exactPlan) poolAheadAndTrailingFor(next string) (ahead, trailing []string) {
 	if p == nil {
-		return nil
+		return nil, nil
 	}
 	base := p.ahead[next]
 	hasBg := p.inFlightBg != nil && len(p.inFlightBg.ordered) > 0
-	var trailing []string
-	if p.lastEndedTest != "" && len(p.trailingEligible) > 0 {
-		trailing = p.trailingEligible[p.lastEndedTest]
-	}
-	if !hasBg && len(trailing) == 0 {
-		return append([]string(nil), base...)
-	}
-	capHint := len(base) + len(trailing)
-	if hasBg {
-		capHint += len(p.inFlightBg.ordered)
-	}
-	out := make([]string, 0, capHint)
-	seen := make(map[string]bool, capHint)
-	for _, n := range base {
-		if n == "" || seen[n] || (hasBg && p.inFlightBg.bgNames[n]) {
-			continue
+	var genTrailing []string
+	var sepTrailing []string
+	if p.lastEndedTest != "" {
+		if len(p.trailingAhead) > 0 {
+			genTrailing = p.trailingAhead[p.lastEndedTest]
 		}
-		seen[n] = true
-		out = append(out, n)
+		if len(p.trailingEligible) > 0 {
+			sepTrailing = p.trailingEligible[p.lastEndedTest]
+		}
 	}
-	if hasBg {
-		for _, e := range p.inFlightBg.ordered {
-			if seen[e.name] {
+	var seenAhead map[string]bool
+	if !hasBg && len(genTrailing) == 0 {
+		if len(base) > 0 {
+			ahead = append([]string(nil), base...)
+			if len(sepTrailing) > 0 {
+				seenAhead = make(map[string]bool, len(ahead))
+				for _, n := range ahead {
+					seenAhead[n] = true
+				}
+			}
+		}
+	} else {
+		capHint := len(base) + len(genTrailing)
+		if hasBg {
+			capHint += len(p.inFlightBg.ordered)
+		}
+		ahead = make([]string, 0, capHint)
+		seenAhead = make(map[string]bool, capHint)
+		for _, n := range base {
+			if n == "" || seenAhead[n] || (hasBg && p.inFlightBg.bgNames[n]) {
 				continue
 			}
-			if e.prevTC == "" || e.ownerTC == next || p.begun[e.prevTC] {
-				seen[e.name] = true
-				out = append(out, e.name)
+			seenAhead[n] = true
+			ahead = append(ahead, n)
+		}
+		if hasBg {
+			for _, e := range p.inFlightBg.ordered {
+				if seenAhead[e.name] {
+					continue
+				}
+				if e.prevTC == "" || e.ownerTC == next || p.begun[e.prevTC] {
+					seenAhead[e.name] = true
+					ahead = append(ahead, e.name)
+				}
 			}
 		}
-	}
-	for _, n := range trailing {
-		if n == "" || seen[n] {
-			continue
+		for _, n := range genTrailing {
+			if n == "" || seenAhead[n] {
+				continue
+			}
+			seenAhead[n] = true
+			ahead = append(ahead, n)
 		}
-		seen[n] = true
-		out = append(out, n)
+		if len(ahead) == 0 {
+			ahead = nil
+		}
 	}
-	if len(out) == 0 {
-		return nil
+	if len(sepTrailing) > 0 {
+		trailing = make([]string, 0, len(sepTrailing))
+		seenTrail := make(map[string]bool, len(sepTrailing))
+		for _, n := range sepTrailing {
+			if n == "" || seenTrail[n] || seenAhead[n] {
+				continue
+			}
+			seenTrail[n] = true
+			trailing = append(trailing, n)
+		}
+		if len(trailing) == 0 {
+			trailing = nil
+		}
 	}
-	return out
+	return ahead, trailing
+}
+
+// poolAheadFor returns the ahead recording names for the pool view before next.
+func (p *exactPlan) poolAheadFor(next string) []string {
+	ahead, _ := p.poolAheadAndTrailingFor(next)
+	return ahead
+}
+
+// poolTrailingFor returns the ended test's non-Generic trailing recording names
+// for the pool view before next, strictly separate from Ahead.
+func (p *exactPlan) poolTrailingFor(next string) []string {
+	_, trailing := p.poolAheadAndTrailingFor(next)
+	return trailing
 }

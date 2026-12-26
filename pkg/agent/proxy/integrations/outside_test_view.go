@@ -151,6 +151,34 @@ func OutsideTestPool(db MockMemDb, kind models.Kind) (pool, ahead []*models.Mock
 	return r.OutsideTestPool(kind)
 }
 
+// OutsideTrailingPoolReader is implemented by MockMemDb stores that expose the
+// ended test's unused eligible recordings ("trailing") in a separate list next
+// to OutsideTestPool's ahead recordings while no test is open. Parsers must
+// treat trailing recordings as candidates ONLY on strict exact equality
+// including marked/noise fields, never through noise marks or single-slot
+// fallback.
+type OutsideTrailingPoolReader interface {
+	OutsideTrailingPool(kind models.Kind) ([]*models.Mock, bool)
+}
+
+// OutsideTrailingPool returns the ended test's unconsumed trailing recordings
+// of kind while db is outside any open test (separate from OutsideTestPool's
+// pool and ahead lists). Passing kind == "" returns trailing recordings of
+// every kind.
+func OutsideTrailingPool(db MockMemDb, kind models.Kind) ([]*models.Mock, bool) {
+	if db == nil {
+		return nil, false
+	}
+	if t, has := db.(TrackerAheadTeller); has && t.TrackerAhead() {
+		return nil, false
+	}
+	r, has := db.(OutsideTrailingPoolReader)
+	if !has {
+		return nil, false
+	}
+	return r.OutsideTrailingPool(kind)
+}
+
 // OutsidePoolRevisionReader reports a monotonic revision for the store's
 // outside-of-test candidate pool that advances ONLY when recordings are
 // staged/added, when the outside-test phase changes (app start -> between

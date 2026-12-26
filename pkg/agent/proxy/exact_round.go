@@ -1931,6 +1931,29 @@ func (h *heldScope) outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) 
 
 var _ integrations.OutsideTestPoolReader = (*heldScope)(nil)
 
+// OutsideTrailingPool implements integrations.OutsideTrailingPoolReader on the
+// view h's call was read in (readView), keeping ended-test trailing recordings
+// strictly separate from OutsideTestPool's pool and ahead slices.
+func (h *heldScope) OutsideTrailingPool(kind models.Kind) ([]*models.Mock, bool) {
+	v := h.readView()
+	if v == nil || v.test != "" {
+		return nil, false
+	}
+	if h.moved() || h.viewGone() {
+		return nil, true
+	}
+	trailing, ok := h.outsideTrailingPoolIn(v, kind)
+	if !ok {
+		return nil, false
+	}
+	if h.moved() || h.viewGone() {
+		return nil, true
+	}
+	return h.unhidden(trailing), true
+}
+
+var _ integrations.OutsideTrailingPoolReader = (*heldScope)(nil)
+
 // IsOutsideTest implements integrations.IsOutsideTestReader on the view h's
 // call was read in (readView), matching heldScope.OutsideTestPool's ok result
 // with zero allocations. For v != nil with v.test == "", OutsideTestPool

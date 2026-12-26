@@ -3,6 +3,7 @@ package replay
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	genericInt "go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	httpInt "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -45,7 +48,8 @@ func (a *inFlightExactInstr) UpdateMockParams(ctx context.Context, p models.Mock
 		gapIdx := a.gapCount
 		a.mu.Unlock()
 		ahead := a.lookupMocks(ex.Ahead)
-		a.mm.ServeExactPool(models.PoolKeyNone, pool, ahead...)
+		trailing := a.lookupMocks(ex.Trailing)
+		a.mm.ServeExactPoolWithTrailing(models.PoolKeyNone, pool, ahead, trailing)
 		if err := a.prInstr.UpdateMockParams(ctx, p); err != nil {
 			return err
 		}
@@ -630,8 +634,9 @@ func TestInFlightBackgroundCalls_PrecedingAndOverlappedTests(t *testing.T) {
 				mOwn2 := makeTimedPOSTMock("own-2", upHost, "/audit", `{"id":2}`, `{"audit":2}`, at(230), at(250))
 
 				var mu sync.Mutex
-				var gap1Got, t2DupGot, gap2DupGot string
-				var gap1Err, t2DupErr, gap2DupErr error
+				var sawInPoolOrAhead, sawInTrailing, gap1Consumed, gap1SecondConsumed, gap2Consumed bool
+				var t2DupGot string
+				var t2DupErr error
 				var t1Done, t2Done bool
 				_, _, _ = runInFlightScenario(
 					t, proven,
@@ -659,19 +664,43 @@ func TestInFlightBackgroundCalls_PrecedingAndOverlappedTests(t *testing.T) {
 						afterT2 := t2Done
 						mu.Unlock()
 						if afterT1 {
-							_, gap1Got, gap1Err = instr.callPOSTThroughStrictHTTP(ctx, upHost, "/audit", `{"id":1}`)
+							pool, ah, _ := integrations.OutsideTestPool(instr.mm, models.HTTP)
+							for _, mk := range append(pool, ah...) {
+								if mk != nil && mk.Name == mAfter1.Name {
+									sawInPoolOrAhead = true
+								}
+							}
+							tr, ok := integrations.OutsideTrailingPool(instr.mm, models.HTTP)
+							if ok {
+								for _, mk := range tr {
+									if mk != nil && mk.Name == mAfter1.Name {
+										sawInTrailing = true
+									}
+								}
+							}
+							gap1Consumed = instr.mm.DeleteFilteredMock(*mAfter1)
+							gap1SecondConsumed = instr.mm.DeleteFilteredMock(*mAfter1)
 						} else if afterT2 {
-							_, gap2DupGot, gap2DupErr = instr.callPOSTThroughStrictHTTP(ctx, upHost, "/audit", `{"id":1}`)
+							gap2Consumed = instr.mm.DeleteFilteredMock(*mAfter1)
 						}
 					},
 				)
-				if gap1Err != nil || gap1Got != `{"audit":1}` {
-					t.Fatalf("gap after test-1 must serve unused after-1: got (%q, %v)", gap1Got, gap1Err)
+				if sawInPoolOrAhead {
+					t.Fatalf("ended-test trailing %s must NOT appear in OutsideTestPool pool or ahead", mAfter1.Name)
+				}
+				if !sawInTrailing {
+					t.Fatalf("gap after test-1 must expose unused %s via OutsideTrailingPool", mAfter1.Name)
+				}
+				if !gap1Consumed {
+					t.Fatalf("gap after test-1 must allow consuming unused %s once", mAfter1.Name)
+				}
+				if gap1SecondConsumed {
+					t.Fatalf("gap after test-1 must NOT double-consume %s", mAfter1.Name)
 				}
 				if t2DupErr == nil && t2DupGot == `{"audit":1}` {
 					t.Fatalf("test-2 must NOT serve after-1 after gap after test-1 claimed it")
 				}
-				if gap2DupErr == nil && gap2DupGot == `{"audit":1}` {
+				if gap2Consumed {
 					t.Fatalf("gap after test-2 must NOT double-serve after-1 after gap after test-1 claimed it")
 				}
 			})
@@ -871,14 +900,194 @@ func TestTrailingGapEligibleIncludesGenericAndUntaggedHTTP(t *testing.T) {
 	}
 	r.planInFlightBackgroundCandidates(tcs, mappings, stored)
 
-	got := r.exact.trailingEligible["test-1"]
-	if !slices.Contains(got, genericMock.Name) {
-		t.Fatalf("trailingEligible[test-1] = %v; want %s included for Generic late call", got, genericMock.Name)
+	gotAhead := r.exact.trailingAhead["test-1"]
+	if !slices.Contains(gotAhead, genericMock.Name) {
+		t.Fatalf("trailingAhead[test-1] = %v; want %s included for Generic literal-exact late call", gotAhead, genericMock.Name)
 	}
-	if !slices.Contains(got, untaggedHTTP.Name) {
-		t.Fatalf("trailingEligible[test-1] = %v; want %s included for untagged HTTP late call", got, untaggedHTTP.Name)
+	gotTrail := r.exact.trailingEligible["test-1"]
+	if !slices.Contains(gotTrail, untaggedHTTP.Name) {
+		t.Fatalf("trailingEligible[test-1] = %v; want %s included for untagged HTTP late call", gotTrail, untaggedHTTP.Name)
 	}
-	if slices.Contains(got, dnsMock.Name) {
-		t.Fatalf("trailingEligible[test-1] = %v; protocol-phase DNS must not be included", got)
+	if slices.Contains(gotTrail, genericMock.Name) {
+		t.Fatalf("trailingEligible[test-1] = %v; Generic %s belongs in trailingAhead", gotTrail, genericMock.Name)
+	}
+	if slices.Contains(gotAhead, dnsMock.Name) || slices.Contains(gotTrail, dnsMock.Name) {
+		t.Fatalf("protocol-phase DNS must not be in trailingAhead (%v) or trailingEligible (%v)", gotAhead, gotTrail)
+	}
+}
+
+func TestPoolAheadForExcludesTrailingAndKeepsInFlightBg(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+	t1Own := makeTimedPOSTMock("t1-own-marked", "db.local", "/audit", `{"id":1}`, `{"ok":1}`, at(20), at(40))
+	bg1 := makeTimedPOSTMock("bg-1", "db.local", "/bg", `{"id":1}`, `{"bg":1}`, at(110), at(250))
+	t2Own := makeTimedPOSTMock("t2-own", "db.local", "/audit", `{"id":2}`, `{"ok":2}`, at(220), at(240))
+
+	tcs := []*models.TestCase{
+		{Name: "test-1", Kind: models.HTTP, HTTPReq: models.HTTPReq{Timestamp: at(0)}, HTTPResp: models.HTTPResp{Timestamp: at(100)}},
+		{Name: "test-2", Kind: models.HTTP, HTTPReq: models.HTTPReq{Timestamp: at(200)}, HTTPResp: models.HTTPResp{Timestamp: at(300)}},
+	}
+	mappings := map[string][]models.MockEntry{
+		"test-1": {{Name: t1Own.Name, Kind: string(models.HTTP)}},
+		"test-2": {
+			{Name: bg1.Name, Kind: string(models.HTTP)},
+			{Name: t2Own.Name, Kind: string(models.HTTP)},
+		},
+	}
+	stored := []*models.Mock{t1Own, bg1, t2Own}
+	r := &Replayer{
+		exact:           newExactPlan(mappings, nil, stored),
+		instrumentation: servesConcurrentInstr{serves: true},
+	}
+	r.planInFlightBackgroundCandidates(tcs, mappings, stored)
+	r.exact.begun = map[string]bool{"test-1": true}
+	r.exact.lastEndedTest = "test-1"
+
+	ahead := r.exact.poolAheadFor("test-2")
+	if !slices.Contains(ahead, bg1.Name) {
+		t.Fatalf("poolAheadFor(test-2) = %v; want in-flight background %s preserved", ahead, bg1.Name)
+	}
+	if slices.Contains(ahead, t1Own.Name) {
+		t.Fatalf("poolAheadFor(test-2) = %v; must NOT mix ended-test trailing %s into Ahead", ahead, t1Own.Name)
+	}
+	trailing := r.exact.poolTrailingFor("test-2")
+	if !slices.Contains(trailing, t1Own.Name) {
+		t.Fatalf("poolTrailingFor(test-2) = %v; want ended-test trailing %s", trailing, t1Own.Name)
+	}
+	if slices.Contains(trailing, bg1.Name) {
+		t.Fatalf("poolTrailingFor(test-2) = %v; must NOT duplicate in-flight %s from Ahead", trailing, bg1.Name)
+	}
+}
+
+func callGenericThroughRealParser(ctx context.Context, mm integrations.MockMemDb, payload string) (string, error) {
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+
+	callCtx := context.WithValue(ctx, models.ClientConnectionIDKey, "1")
+	callCtx = context.WithValue(callCtx, models.DestConnectionIDKey, "1")
+	dst := &models.ConditionalDstCfg{Addr: "127.0.0.1", Port: 11211}
+	errCh := make(chan error, 1)
+	go func() {
+		defer func() { _ = serverConn.Close() }()
+		errCh <- genericInt.New(zap.NewNop()).MockOutgoing(callCtx, serverConn, dst, mm, models.OutgoingOptions{})
+	}()
+
+	_ = clientConn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(clientConn, payload); err != nil {
+		return "", err
+	}
+	buf := make([]byte, 256)
+	n, readErr := clientConn.Read(buf)
+	_ = clientConn.Close()
+	<-errCh
+	if readErr != nil && n == 0 {
+		return "", readErr
+	}
+	return string(buf[:n]), nil
+}
+
+func makeGenericSetMock(name, reqPayload, respPayload string, reqAt, resAt time.Time) *models.Mock {
+	m := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    models.GENERIC,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":                     "mocks",
+				models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+			},
+			GenericRequests: []models.Payload{
+				{
+					Origin: models.FromClient,
+					Message: []models.OutputBinary{
+						{Type: "binary", Data: base64.StdEncoding.EncodeToString([]byte(reqPayload))},
+					},
+				},
+			},
+			GenericResponses: []models.Payload{
+				{
+					Origin: models.FromServer,
+					Message: []models.OutputBinary{
+						{Type: models.String, Data: respPayload},
+					},
+				},
+			},
+			ReqTimestampMock: reqAt,
+			ResTimestampMock: resAt,
+		},
+		TestModeInfo: models.TestModeInfo{
+			IsFiltered: true,
+		},
+	}
+	m.DeriveLifetime()
+	return m
+}
+
+func TestGenericLateSetAnsweredInGapOnceAndMutatedRefused(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+	exactReq := "set user:42:profile 0 60 11\r\nhello-world\r\n"
+	mutatedReq := "set user:42:profile 0 60 11\r\nhello-worlD\r\n"
+	wantResp := "STORED\r\n"
+
+	for _, proven := range []string{"", "1"} {
+		modeName := "proven_default"
+		if proven == "1" {
+			modeName = "proven_1"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			t1 := recordedHTTPTestCase("test-1", "app.local", "/do-1", `{"ok":1}`, at(0), at(100))
+			t2 := recordedHTTPTestCase("test-2", "app.local", "/do-2", `{"ok":2}`, at(200), at(300))
+			mLateSet := makeGenericSetMock("gen-late-set-1", exactReq, wantResp, at(30), at(50))
+			mOwn2 := makeGenericSetMock("gen-own-2", "set user:99:profile 0 60 3\r\nbye\r\n", wantResp, at(230), at(250))
+
+			var mu sync.Mutex
+			var mutatedGot, exactGot, repeatGot string
+			var mutatedErr, exactErr, repeatErr error
+			var t1Done, t2Done bool
+			_, _, _ = runInFlightScenario(
+				t, proven,
+				[]*models.TestCase{t1, t2},
+				[]*models.Mock{mLateSet, mOwn2},
+				nil, "", nil,
+				func(ctx context.Context, instr *inFlightExactInstr, path string) (int, string) {
+					if path == "/do-1" {
+						mu.Lock()
+						t1Done = true
+						mu.Unlock()
+						return 200, `{"ok":1}`
+					}
+					mu.Lock()
+					t2Done = true
+					mu.Unlock()
+					return 200, `{"ok":2}`
+				},
+				func(ctx context.Context, instr *inFlightExactInstr, gapIdx int, ahead []string) {
+					mu.Lock()
+					afterT1 := t1Done && !t2Done
+					mu.Unlock()
+					if !afterT1 {
+						return
+					}
+					// 1-byte mutated late Generic Set must be refused (literal exact only).
+					mutatedGot, mutatedErr = callGenericThroughRealParser(ctx, instr.mm, mutatedReq)
+					// Byte-for-byte identical late Generic Set must be answered once.
+					exactGot, exactErr = callGenericThroughRealParser(ctx, instr.mm, exactReq)
+					// Second identical call must NOT double-serve.
+					repeatGot, repeatErr = callGenericThroughRealParser(ctx, instr.mm, exactReq)
+				},
+			)
+			if mutatedErr == nil && mutatedGot == wantResp {
+				t.Fatalf("1-byte mutated late Generic Set must be refused, got %q", mutatedGot)
+			}
+			if exactErr != nil || exactGot != wantResp {
+				t.Fatalf("identical late Generic Set in gap after test-1: got (%q, %v), want (%q, nil)", exactGot, exactErr, wantResp)
+			}
+			if repeatErr == nil && repeatGot == wantResp {
+				t.Fatalf("second identical late Generic Set must NOT double-serve")
+			}
+		})
 	}
 }

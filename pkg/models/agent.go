@@ -1205,6 +1205,13 @@ type ExactServing struct {
 	// each at most once, as that test case's own: one answered then counts
 	// as answered when it opens. An agent that predates it ignores it.
 	Ahead []string `json:"ahead,omitempty"`
+	// Trailing is, on a call that serves the pool (no Test), the eligible
+	// unused recording names of the test case that just ended, kept strictly
+	// separate from Ahead so parsers never expose ended-test recordings to
+	// mark-based or single-slot fallback. Each answers at most once in the
+	// gap (or pre-send pool) via exactClaims and is never carried into the
+	// next test.
+	Trailing []string `json:"trailing,omitempty"`
 	// Worker is, on the staging call, the set's worker scope
 	// (Mapping.Worker): the mocks no test case owns, each with its place
 	// (MockEntry.Place). The agent stages them with the pool, and each

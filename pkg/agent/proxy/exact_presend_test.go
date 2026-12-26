@@ -255,3 +255,126 @@ func TestPreSendReleaseCapsStaleFutureNotBeforeAtAgentNow(t *testing.T) {
 		t.Fatalf("post-release call with stale future notBefore could not consume test-2's own mock")
 	}
 }
+
+func TestOutsideTrailingPoolSeparateFromAheadAndSingleUseAcrossPreSend(t *testing.T) {
+	base := time.Now().UTC().Add(-time.Minute)
+	t1Used := testPreSendMock("mock-t1-used", models.MySQL, base)
+	t1TrailA := testPreSendMock("mock-t1-trail-a", models.MySQL, base.Add(time.Second))
+	t1TrailB := testPreSendMock("mock-t1-trail-b", models.MySQL, base.Add(2*time.Second))
+	bgAhead := testPreSendMock("mock-bg-ahead", models.MySQL, base.Add(3*time.Second))
+	t2Own := testPreSendMock("mock-t2-own", models.MySQL, base.Add(10*time.Second))
+	poolMock := testPreSendMock("mock-pool", models.MySQL, base.Add(-10*time.Second))
+	poolMock.TestModeInfo.Lifetime = models.LifetimeSession
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetFilteredMocks([]*models.Mock{t1Used, t1TrailA, t1TrailB, bgAhead, t2Own})
+	mm.SetUnFilteredMocks([]*models.Mock{poolMock})
+
+	// Run test-1 and consume only t1Used, leaving t1TrailA and t1TrailB unused.
+	mm.ServeExactTest("test-1", []*models.Mock{t1Used, t1TrailA, t1TrailB})
+	if !mm.DeleteFilteredMock(*t1Used) {
+		t.Fatal("setup: test-1 failed to consume t1Used")
+	}
+
+	// Gap after test-1: bgAhead is in ahead, test-1's eligible list is in trailing.
+	mm.ServeExactPoolWithTrailing(models.PoolKeyNone, []string{poolMock.Name}, []*models.Mock{bgAhead}, []*models.Mock{t1Used, t1TrailA, t1TrailB})
+
+	// 1. OutsideTestPool must expose bgAhead in ahead and poolMock in pool,
+	// and NEVER expose any trailing recording in pool or ahead.
+	pool, ahead, ok := integrations.OutsideTestPool(mm, models.MySQL)
+	if !ok {
+		t.Fatal("gap OutsideTestPool returned ok=false")
+	}
+	for _, mk := range append(pool, ahead...) {
+		if mk.Name == t1Used.Name || mk.Name == t1TrailA.Name || mk.Name == t1TrailB.Name {
+			t.Fatalf("gap OutsideTestPool leaked trailing mock %s into pool/ahead", mk.Name)
+		}
+	}
+	if len(ahead) != 1 || ahead[0].Name != bgAhead.Name {
+		t.Fatalf("gap OutsideTestPool ahead = %v, want [%s]", ahead, bgAhead.Name)
+	}
+	if filt, err := mm.GetFilteredMocks(); err != nil {
+		t.Fatalf("GetFilteredMocks error: %v", err)
+	} else {
+		for _, mk := range filt {
+			if mk.Name == t1TrailA.Name || mk.Name == t1TrailB.Name {
+				t.Fatalf("gap GetFilteredMocks leaked trailing mock %s", mk.Name)
+			}
+		}
+	}
+
+	// 2. OutsideTrailingPool on MockManager and heldScope exposes ONLY
+	// unconsumed trailing recordings (skipping already-consumed t1Used).
+	call := mm.MarkCallRound()
+	held, _ := mm.HoldToRound(call)
+	trailing, ok := integrations.OutsideTrailingPool(held, models.MySQL)
+	if !ok {
+		t.Fatal("gap held.OutsideTrailingPool returned ok=false")
+	}
+	if len(trailing) != 2 || trailing[0].Name != t1TrailA.Name || trailing[1].Name != t1TrailB.Name {
+		t.Fatalf("gap OutsideTrailingPool = %v, want [%s %s]", trailing, t1TrailA.Name, t1TrailB.Name)
+	}
+
+	// 3. Consuming t1TrailA (even via a raw copy with ServedIn == 0, matching
+	// whole-set exact lookup) succeeds ONCE, marks MockSpent, and refuses repeat.
+	rawTrailA := *t1TrailA
+	rawTrailA.TestModeInfo.ServedIn = 0
+	if !held.DeleteFilteredMock(rawTrailA) {
+		t.Fatalf("first consume of trailing %s was refused", t1TrailA.Name)
+	}
+	if !mm.MockSpent(t1TrailA.Name) {
+		t.Fatalf("MockSpent(%s) = false after trailing consume", t1TrailA.Name)
+	}
+	if held.DeleteFilteredMock(rawTrailA) {
+		t.Fatalf("second consume of trailing %s must be refused", t1TrailA.Name)
+	}
+	if held.DeleteFilteredMock(*t1Used) {
+		t.Fatalf("already-consumed test-1 mock %s must be refused in gap", t1Used.Name)
+	}
+
+	// 4. Open test-2 in PreSend mode: unconsumed t1TrailB survives ONLY in
+	// preSendPool's OutsideTrailingPool (never in OutsideTestPool's ahead or
+	// GetFilteredMocks), while bgAhead stays in ahead via PreSendKeep.
+	mm.ServeExactTestPreSend("test-2", []*models.Mock{t2Own, bgAhead}, nil, false, nil, []string{bgAhead.Name})
+	preCall := mm.MarkCallRound()
+	preHeld, _ := mm.HoldToRound(preCall)
+	prePool, preAhead, preOK := integrations.OutsideTestPool(preHeld, models.MySQL)
+	if !preOK {
+		t.Fatal("preSend OutsideTestPool returned ok=false")
+	}
+	for _, mk := range append(prePool, preAhead...) {
+		if mk.Name == t1TrailA.Name || mk.Name == t1TrailB.Name || mk.Name == t2Own.Name {
+			t.Fatalf("preSend OutsideTestPool leaked %s into pool/ahead", mk.Name)
+		}
+	}
+	if len(preAhead) != 1 || preAhead[0].Name != bgAhead.Name {
+		t.Fatalf("preSend OutsideTestPool ahead = %v, want [%s]", preAhead, bgAhead.Name)
+	}
+	preTrail, preTrailOK := integrations.OutsideTrailingPool(preHeld, models.MySQL)
+	if !preTrailOK || len(preTrail) != 1 || preTrail[0].Name != t1TrailB.Name {
+		t.Fatalf("preSend OutsideTrailingPool = (%v, %v), want ([%s], true)", preTrail, preTrailOK, t1TrailB.Name)
+	}
+	if !preHeld.DeleteFilteredMock(*preTrail[0]) {
+		t.Fatalf("preSend call failed to consume trailing %s once", t1TrailB.Name)
+	}
+	if preHeld.DeleteFilteredMock(*preTrail[0]) {
+		t.Fatalf("preSend call double-consumed trailing %s", t1TrailB.Name)
+	}
+
+	// 5. After ReleaseExactTest, test-2 is open: OutsideTrailingPool returns
+	// ok=false, test-2 consumes its own recording cleanly, and trailing
+	// recordings were never carried or charged to test-2.
+	notBefore := time.Now()
+	mm.ReleaseExactTest("test-2", notBefore)
+	for time.Now().Before(notBefore.Add(time.Microsecond)) {
+		time.Sleep(time.Microsecond)
+	}
+	if tr, ok := integrations.OutsideTrailingPool(mm, models.MySQL); ok || len(tr) != 0 {
+		t.Fatalf("open test-2 OutsideTrailingPool = (%v, %v), want (nil, false)", tr, ok)
+	}
+	openCall := mm.MarkCallRound()
+	openHeld, _ := mm.HoldToRound(openCall)
+	if !openHeld.DeleteFilteredMock(*t2Own) {
+		t.Fatalf("open test-2 could not consume its own mock %s", t2Own.Name)
+	}
+}

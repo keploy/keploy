@@ -446,9 +446,11 @@ func TestRunTestSet_OmittedTest1DifferentValueFailsStrict(t *testing.T) {
 	}
 }
 
-// Row 3: Recording without omitted tests (including an explicit empty entry
-// for test 1 in mappings.yaml) is completely unchanged: zero Concurrent
-// candidates are attached, so an unexpected call in test 1 is still refused.
+// Row 3: Recording where test 1 has an explicit empty entry (`mocks: []`) in
+// mappings.yaml degrades gracefully to unmapped in-window candidates (matching
+// released agent.go fallback when len(MockMapping) == 0), while a test with a
+// non-empty mapping entry stays strictly unchanged and receives zero unmapped
+// candidates.
 func TestRunTestSet_NoOmittedTestsExplicitEmptyStaysStrictlyUnchanged(t *testing.T) {
 	for _, proven := range []string{"", "1"} {
 		t.Run("proven="+proven, func(t *testing.T) {
@@ -463,10 +465,13 @@ func TestRunTestSet_NoOmittedTestsExplicitEmptyStaysStrictlyUnchanged(t *testing
 				itemUpstream:  "/upstream/item/1",
 				orderUpstream: "/upstream/order/2",
 			})
-			assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusFailed,
-				"explicit empty mapping entry must NOT receive unmapped candidates")
-			if got := instr.sentConcByTC["get-http-item-by-id-1"]; len(got) != 0 {
-				t.Fatalf("explicit empty test received Concurrent candidates %v, want none", got)
+			assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusPassed,
+				"explicit empty mapping entry must degrade gracefully to unmapped in-window candidates")
+			if got := instr.sentConcByTC["get-http-item-by-id-1"]; len(got) != 1 || got[0] != "mock-0" {
+				t.Fatalf("explicit empty test Concurrent candidates = %v, want [mock-0]", got)
+			}
+			if got := instr.sentConcByTC["get-http-order-by-id-1"]; len(got) != 0 {
+				t.Fatalf("non-empty mapped test 2 received unexpected Concurrent candidates %v", got)
 			}
 			assertStatus(t, h, "get-http-order-by-id-1", models.TestStatusPassed,
 				"mapped test 2 must stay green")
@@ -662,6 +667,127 @@ func TestRunTestSet_OmittedTestCandidateGuardsAndOverlap(t *testing.T) {
 				assertStatus(t, hBad, "get-http-item-by-id-1", models.TestStatusFailed,
 					"renamed test making a divergent call must still be refused")
 			})
+		}
+	})
+}
+
+func TestLegacyUntaggedDeletedOwnerAndEmptyMappingEntry(t *testing.T) {
+	base := time.Date(2026, 9, 15, 10, 0, 0, 0, time.UTC)
+	at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+	const upHost = "auth.local"
+
+	t.Run("untagged_post_from_deleted_test_answers_surviving_test", func(t *testing.T) {
+		for _, proven := range []string{"", "1"} {
+			t.Run("proven="+proven, func(t *testing.T) {
+				// Pre-2026-10-15 recording: no metadata.lifetime key -> LifetimeSession in v3.13.23.
+				tokMock := makeTimedPOSTMock("mock-tok-1", upHost, "/oauth/token", `{"grant":"client_credentials"}`, `{"access_token":"tok1"}`, at(20), at(40))
+				delete(tokMock.Spec.Metadata, models.MetadataLifetimeKey)
+				tokMock.TestModeInfo.LifetimeDerived = false
+				tokMock.TestModeInfo.Lifetime = 0
+				tokMock.DeriveLifetime()
+
+				ownB := makeTimedPOSTMock("mock-b", upHost, "/b", `{"k":"b"}`, `{"b":1}`, at(220), at(240))
+				delete(ownB.Spec.Metadata, models.MetadataLifetimeKey)
+				ownB.TestModeInfo.LifetimeDerived = false
+				ownB.TestModeInfo.Lifetime = 0
+				ownB.DeriveLifetime()
+
+				// test-1 was deleted from test cases, only test-2 survives; mappings.yaml still lists test-1.
+				t2 := recordedHTTPTestCase("test-2", "app.local", "/b", `{"ok":2}`, at(200), at(300))
+				fileMap := []models.MappedTestCase{
+					{ID: "test-1", Mocks: []models.MockEntry{{Name: "mock-tok-1", Kind: "Http"}}},
+					{ID: "test-2", Mocks: []models.MockEntry{{Name: "mock-b", Kind: "Http"}}},
+				}
+
+				var tokGot string
+				var tokErr error
+				results, _, _ := runInFlightScenario(
+					t, proven,
+					[]*models.TestCase{t2},
+					[]*models.Mock{tokMock, ownB},
+					fileMap, "", nil,
+					func(ctx context.Context, instr *inFlightExactInstr, path string) (int, string) {
+						_, tokGot, tokErr = instr.callPOSTThroughStrictHTTP(ctx, upHost, "/oauth/token", `{"grant":"client_credentials"}`)
+						_, _, _ = instr.callPOSTThroughStrictHTTP(ctx, upHost, "/b", `{"k":"b"}`)
+						return 200, `{"ok":2}`
+					},
+					nil,
+				)
+				if tokErr != nil || tokGot != `{"access_token":"tok1"}` {
+					t.Fatalf("legacy untagged token POST from deleted test-1: got (%q, %v), want token", tokGot, tokErr)
+				}
+				if len(results) != 1 || results[0].Status != models.TestStatusPassed {
+					t.Fatalf("test-2 status = %+v, want PASSED", results)
+				}
+			})
+		}
+	})
+
+	t.Run("empty_mapping_entry_falls_back_to_own_window_writes", func(t *testing.T) {
+		for _, proven := range []string{"", "1"} {
+			t.Run("proven="+proven, func(t *testing.T) {
+				t1 := recordedHTTPTestCase("test-1", "app.local", "/do-1", `{"ok":1}`, at(0), at(100))
+				t2 := recordedHTTPTestCase("test-2", "app.local", "/do-2", `{"ok":2}`, at(200), at(300))
+				m1 := makeTimedPOSTMock("mock-1", upHost, "/items", `{"id":1}`, `{"item":1}`, at(20), at(40))
+				m2 := makeTimedPOSTMock("mock-2", upHost, "/orders", `{"id":2}`, `{"order":2}`, at(220), at(240))
+				fileMap := []models.MappedTestCase{
+					{ID: "test-1", Mocks: []models.MockEntry{{Name: "mock-1", Kind: "Http"}}},
+					{ID: "test-2", Mocks: []models.MockEntry{}},
+				}
+
+				var orderGot string
+				var orderErr error
+				results, _, _ := runInFlightScenario(
+					t, proven,
+					[]*models.TestCase{t1, t2},
+					[]*models.Mock{m1, m2},
+					fileMap, "", nil,
+					func(ctx context.Context, instr *inFlightExactInstr, path string) (int, string) {
+						if path == "/do-1" {
+							_, _, _ = instr.callPOSTThroughStrictHTTP(ctx, upHost, "/items", `{"id":1}`)
+							return 200, `{"ok":1}`
+						}
+						_, orderGot, orderErr = instr.callPOSTThroughStrictHTTP(ctx, upHost, "/orders", `{"id":2}`)
+						return 200, `{"ok":2}`
+					},
+					nil,
+				)
+				if orderErr != nil || orderGot != `{"order":2}` {
+					t.Fatalf("empty-mapped test-2 in-window write: got (%q, %v), want order", orderGot, orderErr)
+				}
+				for _, res := range results {
+					if res.Status != models.TestStatusPassed {
+						t.Fatalf("test %s status = %v, want PASSED", res.TestCaseID, res.Status)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("tagged_per_test_post_from_deleted_test_stays_refused", func(t *testing.T) {
+		tokTagged := makeTimedPOSTMock("mock-tok-tagged", upHost, "/oauth/token", `{"grant":"client_credentials"}`, `{"access_token":"tok1"}`, at(20), at(40))
+		ownB := makeTimedPOSTMock("mock-b-tagged", upHost, "/b", `{"k":"b"}`, `{"b":1}`, at(220), at(240))
+		t2 := recordedHTTPTestCase("test-2", "app.local", "/b", `{"ok":2}`, at(200), at(300))
+		fileMap := []models.MappedTestCase{
+			{ID: "test-1", Mocks: []models.MockEntry{{Name: "mock-tok-tagged", Kind: "Http"}}},
+			{ID: "test-2", Mocks: []models.MockEntry{{Name: "mock-b-tagged", Kind: "Http"}}},
+		}
+		var tokGot string
+		var tokErr error
+		_, _, _ = runInFlightScenario(
+			t, "",
+			[]*models.TestCase{t2},
+			[]*models.Mock{tokTagged, ownB},
+			fileMap, "", nil,
+			func(ctx context.Context, instr *inFlightExactInstr, path string) (int, string) {
+				_, tokGot, tokErr = instr.callPOSTThroughStrictHTTP(ctx, upHost, "/oauth/token", `{"grant":"client_credentials"}`)
+				_, _, _ = instr.callPOSTThroughStrictHTTP(ctx, upHost, "/b", `{"k":"b"}`)
+				return 200, `{"ok":2}`
+			},
+			nil,
+		)
+		if tokErr == nil && tokGot == `{"access_token":"tok1"}` {
+			t.Fatalf("modern perTest-tagged POST from deleted test-1 must stay refused, got %q", tokGot)
 		}
 	})
 }

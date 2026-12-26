@@ -1645,6 +1645,14 @@ type ExactAheadServer interface {
 	ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error
 }
 
+// ExactTrailingPoolServer is an optional ExactServer capability:
+// ServeExactPoolWithTrailing serves the pool, ahead, and the ended test's
+// trailing recordings in a separate list next to ahead so parsers never mix
+// ended-test recordings into ahead or mark-based fallback.
+type ExactTrailingPoolServer interface {
+	ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) error
+}
+
 // ExactConcurrentServer is an optional ExactServer capability: it opens a test
 // that shares recordings with the tests whose requests were open beside its
 // own at record time (models.ExactServing.Concurrent, keploy record's full
