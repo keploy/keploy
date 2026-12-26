@@ -21,6 +21,14 @@ type OpenTestChecker interface {
 	InOpenTest() bool
 }
 
+// BeforeFirstTestChecker is an optional MockMemDb capability reporting whether
+// the call's view is strictly before the first test (or test scope) has begun
+// in the current test set (app-start phase only -- never inside a test and
+// never in a gap after any test has started).
+type BeforeFirstTestChecker interface {
+	BeforeFirstTest() bool
+}
+
 // IsOutsideEveryTestRecording reports whether mk is a recording from outside
 // every test on db (startup, pool, worker scope, between-test gap, or mapped
 // to no test). When db implements OutsideEveryTestRecordingChecker (such as
@@ -108,10 +116,14 @@ const (
 )
 
 // outsideRecordingWritePolicyFor returns the default per-protocol write policy
-// for kind when the caller does not pass an explicit override. Defaults to
-// OutsideRecordingWriteAllow until per-protocol write parity is settled.
-func outsideRecordingWritePolicyFor(_ models.Kind) OutsideRecordingWritePolicy {
-	return OutsideRecordingWriteAllow
+// for kind when the caller does not pass an explicit override.
+func outsideRecordingWritePolicyFor(kind models.Kind) OutsideRecordingWritePolicy {
+	switch kind {
+	case models.PostgresV3, models.PostgresV2, models.Postgres, models.MySQL, models.REDIS:
+		return OutsideRecordingWriteRefuse
+	default:
+		return OutsideRecordingWriteAllow
+	}
 }
 
 // AllowOutsideRecordingChangedValue answers whether a call handled on db may
@@ -156,4 +168,62 @@ func AllowOutsideRecordingChangedValue(
 		return policy != OutsideRecordingWriteRefuse
 	}
 	return false
+}
+
+func beforeFirstTestForOutside(db MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	if t, ok := db.(TrackerAheadTeller); ok && t.TrackerAhead() {
+		return false
+	}
+	if b, ok := db.(BeforeFirstTestChecker); ok {
+		return b.BeforeFirstTest()
+	}
+	if inOpenTestForOutsideGuard(db) {
+		return false
+	}
+	if tw, ok := db.(interface{ HasFirstTestFired() bool }); ok {
+		return !tw.HasFirstTestFired()
+	}
+	return false
+}
+
+func isOutsideRecordingUsed(db MockMemDb, mk *models.Mock) bool {
+	if db == nil || mk == nil || mk.Name == "" {
+		return false
+	}
+	if sg, ok := db.(StagingGenerations); ok && sg.MockSpent(mk.Name) {
+		return true
+	}
+	if IsOutsidePoolUsed(db, mk.Name) {
+		return true
+	}
+	if OutsideUsedBetween(db, mk.Name) {
+		return true
+	}
+	return false
+}
+
+// AllowSingleRecordedOutsideValue answers whether an outside-of-test "only one
+// recorded value" fallback may serve candidate recording mk for a changed live
+// value on db:
+//
+// Allowed ONLY when BOTH conditions hold:
+//  1. The call is strictly before the first test (or test scope) has started
+//     in the current test set (never inside a test and never in an ordinary
+//     gap after a test has started); AND
+//  2. Candidate recording mk is still unused (neither spent through a delete
+//     door nor marked used through an outside-pool keeping door).
+//
+// Fails closed (false) when db or mk is nil, when the staging moved, once any
+// test has started, or once mk has been used.
+func AllowSingleRecordedOutsideValue(db MockMemDb, mk *models.Mock) bool {
+	if db == nil || mk == nil {
+		return false
+	}
+	if !beforeFirstTestForOutside(db) {
+		return false
+	}
+	return !isOutsideRecordingUsed(db, mk)
 }
