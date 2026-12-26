@@ -371,7 +371,16 @@ func TestDurationText_CounterRow2_SettingColumnsAndPrefixes(t *testing.T) {
 		{"text_prefix_limit_empty", "", "limit 10 ms", "limit 20 ms"},
 		{"text_prefix_threshold", "note", "threshold 10 ms", "threshold 20 ms"},
 		{"text_prefix_parenthesized_limit_changed", "log", "query ran in 10 ms (limit 50 ms)", "query ran in 10 ms (limit 100 ms)"},
+		{"text_prefix_fractional_runtime_and_changed_limit", "log", "query ran in 10.2 ms (limit 50 ms)", "query ran in 12.4 ms (limit 100 ms)"},
+		{"col_max_wait", "max_wait", "100 ms", "200 ms"},
+		{"col_min_wait", "min_wait", "10 ms", "20 ms"},
+		{"col_max_backoff", "max_backoff", "500 ms", "1000 ms"},
+		{"col_default_ttl_s", "default_ttl", "30 s", "60 s"},
+		{"col_default_ttl_seconds", "default_ttl", "30 seconds", "60 seconds"},
 		{"json_limit_key", "payload", `{"limit":"10 ms"}`, `{"limit":"20 ms"}`},
+		{"text_prefix_timeout_eq", "rule", "timeout=100ms", "timeout=300ms"},
+		{"text_prefix_timeout_colon", "rule", "timeout: 100 ms", "timeout: 300 ms"},
+		{"text_prefix_query_timeout_eq", "cfg", "query_timeout=100ms", "query_timeout=300ms"},
 	}
 
 	for _, tc := range refusedCases {
@@ -417,7 +426,22 @@ func TestDurationText_CounterRow2_SettingColumnsAndPrefixes(t *testing.T) {
 		{"col_backoff", "backoff", "312.4ms", "287.1ms"},
 		{"col_retry_backoff", "retry_backoff", "50 ms", "100 ms"},
 		{"col_rate_limit_wait", "rate_limit_wait", "1.2ms", "1.9ms"},
+		{"col_rate_limit_wait_short", "rate_limit_wait", "1.2ms", "1.5ms"},
+		{"col_lock_wait_bare_s", "lock_wait", "5s", "6s"},
+		{"col_session_ttl", "session_ttl", "3598s", "3597s"},
+		{"col_lock_ttl", "lock_ttl", "29s", "28s"},
+		{"col_session_expires_in", "session_expires_in", "3598s", "3597s"},
 		{"text_prefix_ttl_computed", "note", "ttl 3598 s", "ttl 3597 s"},
+		{"col_retry_delay_fractional_jitter", "retry_delay", "312.4ms", "287.1ms"},
+		{"col_timings_policy_fractional", "timings.policy", "0.42ms", "0.51ms"},
+		{"col_policy_check_fractional", "policy_check", "0.42ms", "0.51ms"},
+		{"col_timeout_message_sentence", "timeout_message", "timeout after 5003 ms", "timeout after 5001 ms"},
+		{"text_fractional_runtime_unchanged_limit", "log", "query ran in 10.2 ms (limit 50 ms)", "query ran in 12.4 ms (limit 50 ms)"},
+		{"text_over_limit_alert", "note", "Response time over limit: 812 ms", "Response time over limit: 790 ms"},
+		{"text_exceeded_threshold_alert", "note", "exceeded threshold (812 ms)", "exceeded threshold (790 ms)"},
+		{"text_over_limit_snake_alert", "note", "over_limit: 812 ms", "over_limit: 790 ms"},
+		{"text_exceeded_threshold_hyphen_alert", "note", "exceeded-threshold: 812 ms", "exceeded-threshold: 790 ms"},
+		{"text_exceeded_timeout_alert", "note", "Request exceeded timeout: 5003 ms", "Request exceeded timeout: 5001 ms"},
 	}
 
 	for _, tc := range telemetryMeasured {

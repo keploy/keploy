@@ -247,6 +247,11 @@ type Proxy struct {
 	// (instanceServing.misses).
 	missWindow
 
+	// mockReplaySession tracks whether the active proxy session is
+	// `keploy mock replay` (set from OutgoingOptions.OnMiss in Proxy.Mock,
+	// cleared in Proxy.Record; never read from an environment variable).
+	mockReplaySession atomic.Bool
+
 	// testWindows counts each test window's opening and closing (the
 	// misses windows above): each value names a window or the gap after
 	// it, never another (a read with no window open starts a new gap), for
@@ -2633,6 +2638,7 @@ func (p *Proxy) setMockManager(m *MockManager) {
 		if clk := p.appClockWithZone(); clk != nil {
 			m.SetAppClock(clk)
 		}
+		m.SetMockReplaySession(p.mockReplaySession.Load())
 	}
 	p.mockManager = m
 	p.sessionMu.Unlock()
@@ -5280,6 +5286,12 @@ func (p *Proxy) Record(ctx context.Context, mocks chan<- *models.Mock, opts mode
 	// Reset graceful shutdown flag for a new recording session.
 	p.isGracefulShutdown.Store(false)
 	p.stopBegun.Store(false)
+	p.mockReplaySession.Store(false)
+	if mm := p.getMockManager(); mm != nil {
+		p.stage(mm, "mock-replay", func(m *MockManager) {
+			m.SetMockReplaySession(false)
+		})
+	}
 	// Reset DNS mock deduplication tracker for fresh recording
 	p.ResetRecordedDNSMocks()
 	// The process's mock manager starts the recording before its first
@@ -5490,6 +5502,11 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// Whether this session's client reads its sets' ends, on the run's
 	// manager alone: no set's end read asks a test worker's (AtSetEnd).
 	p.getMockManager().SetReadsSetEnds(opts.ReadsSetEnds)
+	isMockReplay := opts.OnMiss != ""
+	p.mockReplaySession.Store(isMockReplay)
+	p.stage(p.getMockManager(), "mock-replay", func(m *MockManager) {
+		m.SetMockReplaySession(isMockReplay)
+	})
 	p.wireReplayMockManager(p.getMockManager())
 	if provenswitch.ExactMatching() {
 		// A new test set, as for the learn step above: its variables begin

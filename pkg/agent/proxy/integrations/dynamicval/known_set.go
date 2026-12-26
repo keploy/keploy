@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -114,29 +115,43 @@ type KnownSet struct {
 	// Mutable build-time tables (guarded by mu; cleared on Freeze to release
 	// map overhead). Once frozen is stored true, all read methods take the
 	// lock-free fast path over the immutable sorted []uint64 slices.
-	mu                sync.RWMutex
-	flags             map[uint64]uint8
-	firstMockHash     map[uint64]uint64
-	tokenEndpoints    map[uint64]uint64
-	firstReqOrder     map[uint64]int64
-	firstRespOrder    map[uint64]respTimeSpan
-	compactCal        map[uint64]compactCalToken
-	answerDates       map[uint64]struct{}
-	reqDates          map[uint64]struct{}
-	inboundPairs      map[[32]byte]struct{}
-	inboundFieldPairs map[[32]byte]struct{}
-	inboundFields     map[[32]byte]struct{}
-	inboundByRec      map[[32]byte][][32]byte
-	inboundByLive     map[[32]byte][][32]byte
-	recordedAt        time.Time
-	mergeSeq          int64
+	mu                  sync.RWMutex
+	flags               map[uint64]uint8
+	firstMockHash       map[uint64]uint64
+	tokenEndpoints      map[uint64]uint64
+	firstReqOrder       map[uint64]int64
+	firstRespOrder      map[uint64]respTimeSpan
+	compactCal          map[uint64]compactCalToken
+	answerDates         map[uint64]struct{}
+	reqDates            map[uint64]struct{}
+	inboundPairs        map[[32]byte]struct{}
+	inboundFieldPairs   map[[32]byte]struct{}
+	inboundFields       map[[32]byte]struct{}
+	inboundByRec        map[[32]byte][][32]byte
+	inboundByLive       map[[32]byte][][32]byte
+	phraseWordFlags     map[uint64]uint8
+	phraseWordFirstResp map[uint64]int64
+	recordedPhrases     map[uint64]struct{}
+	phraseIndexCut      bool
+	recordedPhraseCut   bool
+	phraseCutReason     string
+	inboundDays         map[uint32]struct{}
+	recordedAt          time.Time
+	mergeSeq            int64
 
 	// Immutable post-Freeze tables: sorted []uint64 (8 bytes/entry, noscan).
 	frozen                  atomic.Bool
+	frozenPhraseCut         bool
+	frozenRecPhraseCut      bool
+	frozenPhraseCutReason   string
 	outsideHashes           []uint64
 	recordHashes            []uint64
 	sharedHashes            []uint64
 	answerDateHashes        []uint64
+	outsidePhraseWordHashes []uint64
+	phraseRespKeys          []uint64
+	phraseRespStartNanos    []int64
+	recordedPhraseHashes    []uint64
 	tokenKeys               []uint64
 	tokenVals               []uint64
 	respStartKeys           []uint64
@@ -146,6 +161,7 @@ type KnownSet struct {
 	frozenInboundFields     [][32]byte
 	frozenInboundByRec      []inboundPairEdge
 	frozenInboundByLive     []inboundPairEdge
+	frozenInboundDays       []uint32
 }
 
 // NewKnownSet returns an empty mutable KnownSet.
@@ -218,6 +234,13 @@ func (s *KnownSet) Reset() {
 	clear(s.inboundFields)
 	clear(s.inboundByRec)
 	clear(s.inboundByLive)
+	clear(s.phraseWordFlags)
+	clear(s.phraseWordFirstResp)
+	clear(s.recordedPhrases)
+	s.phraseIndexCut = false
+	s.recordedPhraseCut = false
+	s.phraseCutReason = ""
+	clear(s.inboundDays)
 	s.recordedAt = time.Time{}
 	s.mergeSeq = 0
 	s.mu.Unlock()
@@ -434,6 +457,7 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 			}
 		}
 	}
+	s.mergePhraseWordsLocked(reqSet, respSet, reqOrder, respOrder, isStream)
 }
 
 func (s *KnownSet) isHashOutsideMutableLocked(h uint64) bool {
@@ -595,6 +619,15 @@ func (s *KnownSet) Freeze() {
 		frozenByLive = dedupSortedInboundPairEdges(frozenByLive)
 	}
 
+	var frozenDays []uint32
+	if len(s.inboundDays) > 0 {
+		frozenDays = make([]uint32, 0, len(s.inboundDays))
+		for d := range s.inboundDays {
+			frozenDays = append(frozenDays, d)
+		}
+		slices.Sort(frozenDays)
+	}
+
 	// Release mutable build maps before sorting so peak memory stays lean.
 	s.flags = nil
 	s.firstMockHash = nil
@@ -609,6 +642,7 @@ func (s *KnownSet) Freeze() {
 	s.inboundFields = nil
 	s.inboundByRec = nil
 	s.inboundByLive = nil
+	s.inboundDays = nil
 	s.recordedAt = time.Time{}
 
 	slices.Sort(outside)
@@ -624,6 +658,8 @@ func (s *KnownSet) Freeze() {
 	s.frozenInboundFields = frozenFields
 	s.frozenInboundByRec = frozenByRec
 	s.frozenInboundByLive = frozenByLive
+	s.freezePhraseWordsLocked()
+	s.frozenInboundDays = frozenDays
 	s.frozen.Store(true)
 }
 
@@ -671,6 +707,9 @@ func (s *KnownSet) addBit(v string, bit uint8) {
 		}
 	}
 	s.mu.Unlock()
+	if bit&originBitInbound != 0 {
+		s.addInboundDaysFromValue(v)
+	}
 }
 
 // Add marks v as a known outside/inbound value (always refused as dynamic).
@@ -679,8 +718,361 @@ func (s *KnownSet) Add(v string) {
 }
 
 // AddInbound marks v as originating from the open test's inbound request.
+// Single-token values up to MaxJWTLen are also indexed into the phrase-word
+// table; callers passing full bodies larger than MaxJWTLen must also call
+// AddInboundTokensFromText (values above maxPhraseTextScanBytes mark the
+// phrase index cut immediately so direct oversized calls still fail closed).
 func (s *KnownSet) AddInbound(v string) {
 	s.addBit(v, originBitOutside|originBitInbound)
+	if len(v) <= MaxJWTLen {
+		s.addPhraseTextOrScalar(v, true, false, false)
+	} else if len(v) > maxPhraseTextScanBytes {
+		s.markPhraseCutReason(true, false, false, phraseCutReasonTextSize)
+	}
+}
+
+func packInboundCalendarDay(year, month, day int) uint32 {
+	if year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31 {
+		return 0
+	}
+	return uint32(year*10000 + month*100 + day)
+}
+
+// HasInboundDays reports whether s holds at least one calendar day extracted
+// from the open test's own inbound request.
+func (s *KnownSet) HasInboundDays() bool {
+	if s == nil {
+		return false
+	}
+	if s.frozen.Load() {
+		return len(s.frozenInboundDays) > 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return len(s.frozenInboundDays) > 0
+	}
+	return len(s.inboundDays) > 0
+}
+
+// HasInboundDay reports whether the calendar date (year, month, day) appeared
+// in the open test's own inbound request.
+func (s *KnownSet) HasInboundDay(year, month, day int) bool {
+	if s == nil {
+		return false
+	}
+	packed := packInboundCalendarDay(year, month, day)
+	if packed == 0 {
+		return false
+	}
+	if s.frozen.Load() {
+		if len(s.frozenInboundDays) == 0 {
+			return false
+		}
+		_, found := slices.BinarySearch(s.frozenInboundDays, packed)
+		return found
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if len(s.frozenInboundDays) == 0 {
+			return false
+		}
+		_, found := slices.BinarySearch(s.frozenInboundDays, packed)
+		return found
+	}
+	if len(s.inboundDays) == 0 {
+		return false
+	}
+	_, exists := s.inboundDays[packed]
+	return exists
+}
+
+func (s *KnownSet) addInboundDaysFromValue(v string) {
+	if s == nil || s.frozen.Load() || len(v) < 8 || len(v) > maxOutsideClockLen {
+		return
+	}
+	var daysBuf [8]uint32
+	n := 0
+	var overflow []uint32
+	extractCalendarDaysFromString(v, func(packed uint32) {
+		if packed == 0 {
+			return
+		}
+		for i := 0; i < n; i++ {
+			if daysBuf[i] == packed {
+				return
+			}
+		}
+		if n < len(daysBuf) {
+			daysBuf[n] = packed
+			n++
+			return
+		}
+		overflow = append(overflow, packed)
+	})
+	if n == 0 {
+		return
+	}
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if s.inboundDays == nil {
+			s.inboundDays = make(map[uint32]struct{}, n+len(overflow))
+		}
+		for i := 0; i < n; i++ {
+			s.inboundDays[daysBuf[i]] = struct{}{}
+		}
+		for _, d := range overflow {
+			s.inboundDays[d] = struct{}{}
+		}
+	}
+	s.mu.Unlock()
+}
+
+// extractCalendarDaysFromString extracts wall calendar dates written in plain
+// ISO, compact, slash, dot, named dates, date-hours, date-hour-minutes,
+// RFC3339, SQL datetimes, naive ISO-T, AmzDate, or embedded dates inside
+// URLs, keys, or payloads, emitting each packed YYYYMMDD uint32 to emit.
+func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
+	if len(v) < 8 || len(v) > maxOutsideClockLen || emit == nil {
+		return
+	}
+	digits := 0
+	for i := 0; i < len(v); i++ {
+		if v[i] >= '0' && v[i] <= '9' {
+			digits++
+			if digits >= 6 {
+				break
+			}
+		}
+	}
+	if digits < 6 {
+		return
+	}
+	emitTime := func(t time.Time) {
+		if p := packInboundCalendarDay(t.Year(), int(t.Month()), t.Day()); p != 0 {
+			emit(p)
+		}
+	}
+	emitStandalone := func(s string) {
+		if len(s) < 8 || len(s) > maxCrossZoneEmbeddedSpan {
+			return
+		}
+		if dk := plainDateKind(s); dk != plainDateNone {
+			if dt, err := time.Parse(dk.layout(), s); err == nil {
+				emitTime(dt)
+			}
+		}
+		if isAdditionalNumericDate(s) {
+			for _, layout := range additionalNumericDateLayouts {
+				if dt, err := time.Parse(layout, s); err == nil && dt.Format(layout) == s {
+					emitTime(dt)
+				}
+			}
+		}
+		if len(s) >= 10 && len(s) <= 12 {
+			for _, layout := range crossZoneNamedDateLayouts {
+				if dt, err := time.Parse(layout, s); err == nil && dt.Format(layout) == s {
+					emitTime(dt)
+				}
+			}
+		}
+		if dt, _, ok := parseCrossZoneDateHourMinute(s); ok {
+			emitTime(dt)
+		}
+		if dt, _, ok := parseCrossZoneDateHour(s); ok {
+			emitTime(dt)
+		}
+		if dt, fmtKind := parseTimestamp(s, time.UTC); isISODateTimeFormat(fmtKind) {
+			emitTime(dt)
+			if hasExplicitDateTimeZone(fmtKind) {
+				emitTime(dt.UTC())
+			}
+		}
+	}
+	emitEmbeddedOffsetDateTime := func(s string, i int) {
+		n := len(s)
+		if i+16 > n || s[i+4] != '-' || s[i+7] != '-' ||
+			(s[i+10] != 'T' && s[i+10] != 't' && s[i+10] != ' ') || s[i+13] != ':' {
+			return
+		}
+		j := i + 16
+		if j+3 <= n && s[j] == ':' && isASCIIDigitByte(s[j+1]) && isASCIIDigitByte(s[j+2]) {
+			j += 3
+		}
+		if j < n && s[j] == '.' {
+			k := j + 1
+			for k < n && isASCIIDigitByte(s[k]) {
+				k++
+			}
+			if k > j+1 {
+				j = k
+			}
+		}
+		if j+1 < n && s[j] == ' ' && (s[j+1] == '+' || s[j+1] == '-') {
+			j++
+		}
+		end := -1
+		if j < n && (s[j] == 'Z' || s[j] == 'z') {
+			end = j + 1
+		} else if j+3 <= n && (s[j] == '+' || s[j] == '-') && isASCIIDigitByte(s[j+1]) && isASCIIDigitByte(s[j+2]) {
+			end = j + 3
+			if end+3 <= n && s[end] == ':' && isASCIIDigitByte(s[end+1]) && isASCIIDigitByte(s[end+2]) {
+				end += 3
+			} else if end+2 <= n && isASCIIDigitByte(s[end]) && isASCIIDigitByte(s[end+1]) {
+				end += 2
+			}
+		}
+		if end <= i || end-i > maxCrossZoneEmbeddedSpan || (end < n && isASCIIAlnumByte(s[end])) {
+			return
+		}
+		if dt, fk := parseTimestamp(s[i:end], time.UTC); isISODateTimeFormat(fk) && hasExplicitDateTimeZone(fk) {
+			emitTime(dt)
+			emitTime(dt.UTC())
+		}
+	}
+	scanStr := func(s string) {
+		s = trimASCIIWhitespace(s)
+		if len(s) < 8 {
+			return
+		}
+		emitStandalone(s)
+		n := len(s)
+		for i := 0; i+8 <= n; i++ {
+			if !isASCIIDigitByte(s[i]) {
+				continue
+			}
+			if i > 0 && isASCIIAlnumByte(s[i-1]) {
+				continue
+			}
+			// 10-char YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD (including prefix of
+			// RFC3339, SQL datetime, naive ISO-T, date-hour, date-hour-minute).
+			if i+10 <= n && (s[i+4] == '-' || s[i+4] == '/' || s[i+4] == '.') && s[i+7] == s[i+4] {
+				rightOK := i+10 == n || !isASCIIAlnumByte(s[i+10]) ||
+					((s[i+10] == 'T' || s[i+10] == 't') && i+12 <= n && isASCIIDigitByte(s[i+11]))
+				if rightOK {
+					if y, mo, d, ok := parseDelimitedYMD(s[i : i+10]); ok {
+						if p := packInboundCalendarDay(y, mo, d); p != 0 {
+							emit(p)
+						}
+					}
+					if s[i+4] == '-' {
+						emitEmbeddedOffsetDateTime(s, i)
+					}
+				}
+			}
+			// 10-char DD/MM/YYYY, MM/DD/YYYY, DD.MM.YYYY, DD-MM-YYYY.
+			if i+10 <= n && (s[i+2] == '/' || s[i+2] == '.' || s[i+2] == '-') && s[i+5] == s[i+2] {
+				if i+10 == n || !isASCIIAlnumByte(s[i+10]) {
+					sub := s[i : i+10]
+					if dk := plainDateKind(sub); dk != plainDateNone {
+						if dt, err := time.Parse(dk.layout(), sub); err == nil {
+							emitTime(dt)
+						}
+					}
+					if isAdditionalNumericDate(sub) {
+						for _, layout := range additionalNumericDateLayouts {
+							if dt, err := time.Parse(layout, sub); err == nil && dt.Format(layout) == sub {
+								emitTime(dt)
+							}
+						}
+					}
+				}
+			}
+			// 11-char 02-Jan-2006 / 2006-Jan-02.
+			if i+11 <= n && (i+11 == n || !isASCIIAlnumByte(s[i+11])) {
+				sub := s[i : i+11]
+				if dk := plainDateKind(sub); dk == plainDateNamedDMY || dk == plainDateNamedYMD {
+					if dt, err := time.Parse(dk.layout(), sub); err == nil {
+						emitTime(dt)
+					}
+				}
+			}
+			// 8-digit compact YYYYMMDD, AmzDate, compact date-hour/min/sec, or
+			// standalone 10-digit/13-digit Unix epochs.
+			if isAllOutsideClockDigits(s[i : i+8]) {
+				if i+8 == n || !isASCIIAlnumByte(s[i+8]) {
+					sub := s[i : i+8]
+					if plainDateKind(sub) == plainDateCompact {
+						if dt, err := time.Parse("20060102", sub); err == nil {
+							emitTime(dt)
+						}
+					}
+				} else if i+16 <= n && s[i+8] == 'T' && s[i+15] == 'Z' && (i+16 == n || !isASCIIAlnumByte(s[i+16])) {
+					if dt, fk := parseTimestamp(s[i:i+16], time.UTC); fk == tsFormatAmzDate {
+						emitTime(dt)
+					}
+				} else if i+14 <= n && isAllOutsideClockDigits(s[i+8:i+14]) && (i+14 == n || !isASCIIAlnumByte(s[i+14])) {
+					if dt, fk := parseTimestamp(s[i:i+14], time.UTC); fk == tsFormatCompactDateTime {
+						emitTime(dt)
+					}
+				} else if i+13 <= n && isAllOutsideClockDigits(s[i+8:i+13]) && (i+13 == n || !isASCIIAlnumByte(s[i+13])) {
+					if ms, err := strconv.ParseInt(s[i:i+13], 10, 64); err == nil && ms >= 946684800000 && ms <= 4102444800000 {
+						emitTime(time.UnixMilli(ms).UTC())
+					}
+				} else if i+12 <= n && isAllOutsideClockDigits(s[i+8:i+12]) && (i+12 == n || !isASCIIAlnumByte(s[i+12])) {
+					if dt, _, ok := parseCrossZoneDateHourMinute(s[i : i+12]); ok {
+						emitTime(dt)
+					}
+				} else if i+10 <= n && isAllOutsideClockDigits(s[i+8:i+10]) && (i+10 == n || !isASCIIAlnumByte(s[i+10])) {
+					if dt, _, ok := parseCrossZoneDateHour(s[i : i+10]); ok {
+						emitTime(dt)
+					} else if sec, err := strconv.ParseInt(s[i:i+10], 10, 64); err == nil && sec >= 946684800 && sec <= 4102444800 {
+						emitTime(time.Unix(sec, 0).UTC())
+					}
+				}
+			}
+		}
+	}
+	scanStr(v)
+	if strings.IndexByte(v, '%') >= 0 {
+		uPath := unescapeOutsideClockPercent(v)
+		if uPath != v {
+			scanStr(uPath)
+		}
+		if uQuery, err := url.QueryUnescape(v); err == nil && uQuery != v && uQuery != uPath {
+			scanStr(uQuery)
+		} else if uPath == v {
+			if uPartial := decodePartialDateTimePercent(v); uPartial != v {
+				scanStr(uPartial)
+			}
+		}
+	}
+}
+
+func decodePartialDateTimePercent(s string) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i+2 < len(s); i++ {
+		if s[i] != '%' {
+			continue
+		}
+		var rep byte
+		switch {
+		case s[i+1] == '2' && (s[i+2] == 'B' || s[i+2] == 'b'):
+			rep = '+'
+		case s[i+1] == '3' && (s[i+2] == 'A' || s[i+2] == 'a'):
+			rep = ':'
+		case s[i+1] == '2' && (s[i+2] == 'F' || s[i+2] == 'f'):
+			rep = '/'
+		case s[i+1] == '2' && s[i+2] == '0':
+			rep = ' '
+		default:
+			continue
+		}
+		if b.Len() == 0 {
+			b.Grow(len(s))
+		}
+		b.WriteString(s[last:i])
+		b.WriteByte(rep)
+		last = i + 3
+		i += 2
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 func compareInboundPairEdge(a, b inboundPairEdge) int {
@@ -932,8 +1324,27 @@ func hashInboundFieldValue(normField, val string) (primary [32]byte, canon [32]b
 // value) from the open test's own inbound request (zero plaintext kept).
 // Short values (< 6 chars) are never added to the global FromOutside token
 // set so unrelated fields are not poisoned by common request scalars like "1",
-// "10", "true", or "US".
+// "10", "true", or "US". It also indexes >=3-letter words and phrases into the
+// isolated phrase-word index so generated-phrase checks cover direct
+// AddInboundFieldValue callers without hashing per-field SHA-256 pairs at
+// ForTest / MatchLive time.
 func (s *KnownSet) AddInboundFieldValue(fieldName, val string) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	trimmed := trimASCIIWhitespace(val)
+	if trimmed == "" {
+		return
+	}
+	if len(trimmed) > MaxJWTLen {
+		s.addPhraseTextOrScalar(trimmed, true, false, false)
+		return
+	}
+	s.addInboundFieldValueOnly(fieldName, trimmed)
+	s.addPhraseTextOrScalar(trimmed, true, false, false)
+}
+
+func (s *KnownSet) addInboundFieldValueOnly(fieldName, val string) {
 	if s == nil || s.frozen.Load() || len(val) > MaxJWTLen {
 		return
 	}
@@ -1510,18 +1921,30 @@ func (s *KnownSet) addRecordedBit(v string, bit uint8) {
 // body, header, DB row, broker message, etc.). Sets both FromOutside and
 // InRecordedSet even on a single occurrence. Calendar dates, year-month
 // strings, month names, bare years, timestamps, and near-clock compact
-// dates/months/weeks are never indexed.
+// dates/months/weeks are never indexed. Callers passing full bodies larger
+// than MaxJWTLen must also call AddAnswerTokensFromText.
 func (s *KnownSet) AddAnswer(v string) {
 	s.addRecordedBit(v, originBitOutside|originBitRecorded)
+	if len(v) <= MaxJWTLen {
+		s.addPhraseTextOrScalar(v, false, true, false)
+	} else if len(v) > maxPhraseTextScanBytes {
+		s.markPhraseCutReason(false, true, false, phraseCutReasonTextSize)
+	}
 }
 
 // AddRequest marks v as appearing in a recorded outgoing request. Sets
 // InRecordedSet ONLY (never FromOutside), so app-minted values sent in two or
 // more outgoing calls are not misclassified as coming from outside. Calendar
 // dates, year-month strings, month names, bare years, timestamps, and
-// near-clock compact dates/months/weeks are never indexed.
+// near-clock compact dates/months/weeks are never indexed. Callers passing
+// full bodies larger than MaxJWTLen must also call AddRequestTokensFromText.
 func (s *KnownSet) AddRequest(v string) {
 	s.addRecordedBit(v, originBitRecorded)
+	if len(v) <= MaxJWTLen {
+		s.addPhraseTextOrScalar(v, false, false, true)
+	} else if len(v) > maxPhraseTextScanBytes {
+		s.markPhraseCutReason(false, false, true, phraseCutReasonTextSize)
+	}
 }
 
 // AddOutgoingRequest is an alias of AddRequest marking v as appearing in a
@@ -1535,29 +1958,84 @@ func (s *KnownSet) AddOutgoingRequest(v string) {
 // scalars (< 6 bytes), over-long values, and recording timestamps/dates so
 // response Date headers and SQL date columns never poison timestamp matching.
 // Skipped dates are recorded in answerDates for SameClockDistance, and skipped
-// pod hostnames record their Deployment prefix marker.
+// pod hostnames record their Deployment prefix marker. Phrase indexing is
+// bounded to <= MaxGeneratedPhraseLen here so large DB cells paired with
+// AddAnswerTokensFromText are not scanned twice.
 func (s *KnownSet) AddAnswerScalar(v string) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
+	if len(trimmed) > 0 {
+		if len(trimmed) <= MaxGeneratedPhraseLen {
+			s.addPhraseTextOrScalar(trimmed, false, true, false)
+		} else if len(trimmed) > maxPhraseTextScanBytes {
+			s.markPhraseCutReason(false, true, false, phraseCutReasonTextSize)
+		}
+	}
 	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen {
 		return
 	}
-	s.AddAnswer(trimmed)
+	s.addRecordedBit(trimmed, originBitOutside|originBitRecorded)
 }
 
 // AddRequestScalar marks a standalone outgoing request scalar in InRecordedSet
 // only, skipping short scalars (< 6 bytes), over-long values, and timestamps.
+// Phrase indexing is bounded to <= MaxGeneratedPhraseLen here so large DB
+// cells paired with AddRequestTokensFromText are not scanned twice.
 func (s *KnownSet) AddRequestScalar(v string) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
+	if len(trimmed) > 0 {
+		if len(trimmed) <= MaxGeneratedPhraseLen {
+			s.addPhraseTextOrScalar(trimmed, false, false, true)
+		} else if len(trimmed) > maxPhraseTextScanBytes {
+			s.markPhraseCutReason(false, false, true, phraseCutReasonTextSize)
+		}
+	}
 	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen {
 		return
 	}
-	s.AddRequest(trimmed)
+	s.addRecordedBit(trimmed, originBitRecorded)
+}
+
+// AddAnswerScalarAndTokens combines AddAnswerScalar and AddAnswerTokensFromText
+// for decoded DB cells and headers while running phrase indexing only once.
+func (s *KnownSet) AddAnswerScalarAndTokens(v string) {
+	if s == nil || s.frozen.Load() || v == "" {
+		return
+	}
+	trimmed := trimASCIIWhitespace(v)
+	if len(trimmed) >= 6 && len(trimmed) <= MaxJWTLen {
+		s.addRecordedBit(trimmed, originBitOutside|originBitRecorded)
+	}
+	extractKnownTokensWithSkippedDates(v, true, func(tok string) {
+		s.addRecordedBit(tok, originBitOutside|originBitRecorded)
+	}, func(dateTok string) {
+		s.addAnswerDate(dateTok)
+	})
+	s.addPhraseTextOrScalar(v, false, true, false)
+}
+
+// AddRequestScalarAndTokens combines AddRequestScalar and
+// AddRequestTokensFromText for decoded DB cells and headers while running
+// phrase indexing only once.
+func (s *KnownSet) AddRequestScalarAndTokens(v string) {
+	if s == nil || s.frozen.Load() || v == "" {
+		return
+	}
+	trimmed := trimASCIIWhitespace(v)
+	if len(trimmed) >= 6 && len(trimmed) <= MaxJWTLen {
+		s.addRecordedBit(trimmed, originBitRecorded)
+	}
+	extractKnownTokensWithSkippedDates(v, true, func(tok string) {
+		s.addRecordedBit(tok, originBitRecorded)
+	}, func(dateTok string) {
+		s.addRequestDate(dateTok)
+	})
+	s.addPhraseTextOrScalar(v, false, false, true)
 }
 
 // MergeOutsideFrom merges all FromOutside hashes and directed inbound pairs
@@ -1567,32 +2045,63 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 		return
 	}
 	var src []uint64
+	var srcPhraseWords []uint64
+	var srcPhraseResp []uint64
+	var srcPhraseCut bool
+	var srcPhraseCutReason string
 	var srcPairs [][32]byte
 	var srcFieldPairs [][32]byte
 	var srcFields [][32]byte
 	var srcByRec []inboundPairEdge
 	var srcByLive []inboundPairEdge
+	var srcDays []uint32
 	if other.frozen.Load() {
 		src = other.outsideHashes
+		srcPhraseWords = other.outsidePhraseWordHashes
+		srcPhraseResp = other.phraseRespKeys
+		srcPhraseCut = other.frozenPhraseCut
+		srcPhraseCutReason = other.frozenPhraseCutReason
 		srcPairs = other.frozenInboundPairs
 		srcFieldPairs = other.frozenInboundFieldPairs
 		srcFields = other.frozenInboundFields
 		srcByRec = other.frozenInboundByRec
 		srcByLive = other.frozenInboundByLive
+		srcDays = other.frozenInboundDays
 	} else {
 		other.mu.RLock()
 		if other.frozen.Load() {
 			src = other.outsideHashes
+			srcPhraseWords = other.outsidePhraseWordHashes
+			srcPhraseResp = other.phraseRespKeys
+			srcPhraseCut = other.frozenPhraseCut
+			srcPhraseCutReason = other.frozenPhraseCutReason
 			srcPairs = other.frozenInboundPairs
 			srcFieldPairs = other.frozenInboundFieldPairs
 			srcFields = other.frozenInboundFields
 			srcByRec = other.frozenInboundByRec
 			srcByLive = other.frozenInboundByLive
+			srcDays = other.frozenInboundDays
 		} else {
+			srcPhraseCut = other.phraseIndexCut
+			srcPhraseCutReason = other.phraseCutReason
 			src = make([]uint64, 0, len(other.flags))
 			for h := range other.flags {
 				if other.isHashOutsideMutableLocked(h) {
 					src = append(src, h)
+				}
+			}
+			if len(other.phraseWordFlags) > 0 {
+				srcPhraseWords = make([]uint64, 0, len(other.phraseWordFlags))
+				for h, f := range other.phraseWordFlags {
+					if f&originBitOutside != 0 {
+						srcPhraseWords = append(srcPhraseWords, h)
+					}
+				}
+			}
+			if len(other.phraseWordFirstResp) > 0 {
+				srcPhraseResp = make([]uint64, 0, len(other.phraseWordFirstResp))
+				for h := range other.phraseWordFirstResp {
+					srcPhraseResp = append(srcPhraseResp, h)
 				}
 			}
 			if len(other.inboundPairs) > 0 {
@@ -1625,6 +2134,12 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 					for _, v := range vals {
 						srcByLive = append(srcByLive, inboundPairEdge{from: k, to: v})
 					}
+				}
+			}
+			if len(other.inboundDays) > 0 {
+				srcDays = make([]uint32, 0, len(other.inboundDays))
+				for d := range other.inboundDays {
+					srcDays = append(srcDays, d)
 				}
 			}
 		}
@@ -1678,6 +2193,31 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 				s.inboundByLive[e.from] = appendUniqueSHA256(s.inboundByLive[e.from], e.to)
 			}
 		}
+		if len(srcPhraseWords) > 0 || len(srcPhraseResp) > 0 {
+			if s.phraseWordFlags == nil {
+				s.phraseWordFlags = make(map[uint64]uint8, len(srcPhraseWords)+len(srcPhraseResp))
+			}
+			for _, h := range srcPhraseWords {
+				s.phraseWordFlags[h] |= originBitOutside | originBitInbound
+			}
+			for _, h := range srcPhraseResp {
+				s.phraseWordFlags[h] |= originBitOutside | originBitInbound
+			}
+		}
+		if srcPhraseCut {
+			s.phraseIndexCut = true
+			if s.phraseCutReason == "" && srcPhraseCutReason != "" {
+				s.phraseCutReason = srcPhraseCutReason
+			}
+		}
+		if len(srcDays) > 0 {
+			if s.inboundDays == nil {
+				s.inboundDays = make(map[uint32]struct{}, len(srcDays))
+			}
+			for _, d := range srcDays {
+				s.inboundDays[d] = struct{}{}
+			}
+		}
 	}
 	s.mu.Unlock()
 }
@@ -1695,8 +2235,8 @@ func (s *KnownSet) AddTokenAnswer(endpointKey, token string) {
 	}
 	eh, _, _, okE := hashKnownValue(endpointKey)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.frozen.Load() {
+		s.mu.Unlock()
 		return
 	}
 	if s.flags == nil {
@@ -1706,20 +2246,21 @@ func (s *KnownSet) AddTokenAnswer(endpointKey, token string) {
 	if hasCanon {
 		s.flags[canonical] |= originBitOutside | originBitRecorded
 	}
-	if !okE {
-		return
+	if okE {
+		// Reserve 0 exclusively as the "multiple/ambiguous endpoints" sentinel.
+		if eh == 0 {
+			eh = 1
+		}
+		if s.tokenEndpoints == nil {
+			s.tokenEndpoints = make(map[uint64]uint64)
+		}
+		s.tokenEndpoints[h] = eh
+		if hasCanon {
+			s.tokenEndpoints[canonical] = eh
+		}
 	}
-	// Reserve 0 exclusively as the "multiple/ambiguous endpoints" sentinel.
-	if eh == 0 {
-		eh = 1
-	}
-	if s.tokenEndpoints == nil {
-		s.tokenEndpoints = make(map[uint64]uint64)
-	}
-	s.tokenEndpoints[h] = eh
-	if hasCanon {
-		s.tokenEndpoints[canonical] = eh
-	}
+	s.mu.Unlock()
+	s.addPhraseTextOrScalar(token, false, true, false)
 }
 
 // AddRecorded records that value v appeared in recorded mock mockName.
@@ -1830,12 +2371,15 @@ func (s *KnownSet) AddInboundTokensFromText(text string) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
 	}
+	s.addInboundDaysFromValue(text)
 	extractKnownTokens(text, false, func(tok string) {
-		s.AddInbound(tok)
+		s.addBit(tok, originBitOutside|originBitInbound)
 	})
 	extractInboundFieldValuesFromText(text, func(fieldName, val string) {
-		s.AddInboundFieldValue(fieldName, val)
+		s.addInboundFieldValueOnly(fieldName, val)
+		s.addInboundDaysFromValue(val)
 	})
+	s.addPhraseLeavesFromText(text, true, false, false)
 }
 
 const (
@@ -2095,10 +2639,11 @@ func (s *KnownSet) AddAnswerTokensFromText(text string) {
 		return
 	}
 	extractKnownTokensWithSkippedDates(text, true, func(tok string) {
-		s.AddAnswer(tok)
+		s.addRecordedBit(tok, originBitOutside|originBitRecorded)
 	}, func(dateTok string) {
 		s.addAnswerDate(dateTok)
 	})
+	s.addPhraseLeavesFromText(text, false, true, false)
 }
 
 // AddRequestTokensFromText extracts tokens from recorded outgoing request text
@@ -2108,10 +2653,11 @@ func (s *KnownSet) AddRequestTokensFromText(text string) {
 		return
 	}
 	extractKnownTokensWithSkippedDates(text, true, func(tok string) {
-		s.AddRequest(tok)
+		s.addRecordedBit(tok, originBitRecorded)
 	}, func(dateTok string) {
 		s.addRequestDate(dateTok)
 	})
+	s.addPhraseLeavesFromText(text, false, false, true)
 }
 
 // AddOutgoingRequestTokensFromText is an alias of AddRequestTokensFromText.
@@ -2450,6 +2996,23 @@ func (s *KnownSet) Len() int {
 		return mergeCount()
 	}
 	return len(s.flags)
+}
+
+// PhraseLen returns the number of mutable phrase-index entries currently held
+// in s (used to bound scratch map retention between mocks).
+func (s *KnownSet) PhraseLen() int {
+	if s == nil {
+		return 0
+	}
+	if s.frozen.Load() {
+		return len(s.outsidePhraseWordHashes) + len(s.phraseRespKeys) + len(s.recordedPhraseHashes)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return len(s.outsidePhraseWordHashes) + len(s.phraseRespKeys) + len(s.recordedPhraseHashes)
+	}
+	return len(s.phraseWordFlags) + len(s.phraseWordFirstResp) + len(s.recordedPhrases)
 }
 
 func containsSortedUint64(sorted []uint64, target uint64) bool {
@@ -2977,7 +3540,9 @@ func isTemplateExcludedDateScalar(s string) bool {
 		}
 	}
 	// Standard HTTP date headers (RFC1123 / RFC1123Z / RFC850 / ANSIC).
-	if len(s) >= 24 && len(s) <= 40 {
+	// Every layout contains spaces, so skip space-less tokens (e.g. 36-byte UUIDs)
+	// before invoking time.Parse.
+	if len(s) >= 24 && len(s) <= 40 && strings.IndexByte(s, ' ') >= 0 {
 		for _, layout := range [4]string{time.RFC1123, time.RFC1123Z, time.RFC850, time.ANSIC} {
 			if _, err := time.Parse(layout, s); err == nil {
 				return true

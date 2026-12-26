@@ -1326,7 +1326,7 @@ func (m *MockManager) ColdCacheReadPool(kind models.Kind, keys []string) (integr
 }
 
 func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys []string, indexRev, returnRev uint64, overrideOpenTest, overrideProcessKey string, overrideSkip map[string]struct{}, hasOverride bool) (integrations.ColdCacheSet, bool) {
-	if m == nil || m.closed.Load() || len(keys) == 0 || integrations.IsColdCacheDisallowedKind(kind) {
+	if m == nil || m.closed.Load() || m.MockReplaySession() || len(keys) == 0 || integrations.IsColdCacheDisallowedKind(kind) {
 		return integrations.ColdCacheSet{}, false
 	}
 	// Capture the shared cache handle and dropSeq BEFORE reading cfg or

@@ -184,6 +184,14 @@ type Options struct {
 	// "room.K7P2QX" or "otp_xkqd42" keep B1 short-code matching.
 	SQLName bool
 
+	// MockReplay, when true, marks a `keploy mock replay` session (set from
+	// the session via integrations.MockReplaySession, never from an env var).
+	// Under MockReplay every differing value is refused (no app-minted
+	// acceptance, no unclear verdict, no rotated credential/header, no
+	// clock-distance or table-name relaxation), leaving exact equality plus
+	// learned/marked noise handled by callers.
+	MockReplay bool
+
 	// IsKnownValue, when non-nil, reports whether v came "from outside" (the
 	// open test's own inbound request or any recorded answer). Checked in ONE
 	// place for EVERY kind on both recVal and liveVal (and inner wrapped IDs).
@@ -271,6 +279,40 @@ type Options struct {
 	// O(R+L) paired-token search inside long texts.
 	LookupInboundLiveHashes func(rec string) [][32]byte
 	LookupInboundRecHashes  func(live string) [][32]byte
+
+	// IsKnownWordOrPhrase, when non-nil, reports whether a whole phrase or a
+	// word of 3+ Unicode letters came from the open test's inbound request or
+	// an earlier non-echoed answer (including short 3..5-char and non-ASCII
+	// words skipped by IsKnownValue). Required by generated-phrase matching
+	// (fails closed when nil).
+	IsKnownWordOrPhrase func(v string) bool
+
+	// IsKnownRecordedPhrase, when non-nil, reports whether a whole phrase
+	// appeared anywhere in the recorded set (including token-indexed protocols
+	// such as MongoDB).
+	IsKnownRecordedPhrase func(v string) bool
+
+	// AnyKnownWordOrPhraseIn, when non-nil, reports whether any sorted
+	// Unicode-lowercased phrase/word digest in sortedHashes belongs to the
+	// open test's inbound request or an earlier non-echoed answer.
+	AnyKnownWordOrPhraseIn func(sortedHashes []uint64) bool
+
+	// SetWidePhraseOnly marks options built exclusively for set-wide
+	// PrepareGeneratedPhraseColumn (e.g. DynamicValSetPhraseOptions, which
+	// carries no open test's inbound request). MatchGeneratedPhraseColumnVerdict,
+	// ForTest, and MatchLive always fail closed when SetWidePhraseOnly is true.
+	SetWidePhraseOnly bool
+
+	// PhraseScopeOwner identifies the open test's inbound origin index (set by
+	// DynamicValOptions when an inbound index is present) so MatchLive detects
+	// a column specialized for another test and re-checks recorded phrases.
+	PhraseScopeOwner *KnownSet
+	// HasInboundDay, when non-nil, reports whether the calendar date
+	// (year, month, day) appeared in the open test's own inbound request
+	// (typically KnownSet.HasInboundDay). Consulted only on live values so
+	// outside recordings are refused when the live call asks for a day
+	// originating from the test's own request.
+	HasInboundDay func(year, month, day int) bool
 }
 
 type inboundPairMatchKind uint8
@@ -370,7 +412,7 @@ func (o Options) IsInboundPairMatch(rec, live string) bool {
 }
 
 func (o Options) classifyInboundPairMatch(rec, live string) inboundPairMatchKind {
-	if o.IsInboundPair == nil || rec == "" || live == "" || rec == live {
+	if o.MockReplay || o.IsInboundPair == nil || rec == "" || live == "" || rec == live {
 		return inboundPairNone
 	}
 	// Size guard BEFORE hashing so multi-MB values never reach SHA-256.
@@ -823,6 +865,9 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
+	if opts.MockReplay {
+		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
 	// Constant-time size guard at the very top: no dynamic class accepts values
 	// over MaxJWTLen (16 KiB), so multi-MB fields never trigger lower-casing,
 	// KnownSet lookups, or time.Parse error-string copies.
@@ -879,7 +924,7 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 // tokens, long hex tokens, JWTs, Snowflakes), and Rule 4 (exact IBANs, MD5s,
 // digests, SHAs, counting/v3/v5 UUIDs, old entity IDs, words, versions).
 func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
-	if recVal == "" || liveVal == "" || recVal == liveVal {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
 		return KindNone, false
 	}
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
@@ -1094,7 +1139,7 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 // - ANY OTHER HEADER (X-Amz-Target, Host, X-Tenant-Id, X-Amz-Content-Sha256,
 // X-Goog-Request-Params, etc.) is exact and returns (KindNone, false).
 func MatchHeader(headerName, recVal, liveVal string, opts Options) (Kind, bool) {
-	if recVal == "" || liveVal == "" || recVal == liveVal {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
 		return KindNone, false
 	}
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
@@ -1183,7 +1228,7 @@ func MatchHeader(headerName, recVal, liveVal string, opts Options) (Kind, bool) 
 // - Other credential headers (x-api-key, x-auth-token, etc.): require token
 // shape (refusing viewer vs admin) or valid matching JWT.
 func MatchCredentialHeader(headerName, recVal, liveVal string, opts Options) bool {
-	if recVal == "" || liveVal == "" || recVal == liveVal {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
 	}
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
@@ -5944,6 +5989,9 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return VerdictDifferent, KindNone, ""
 	}
+	if opts.MockReplay {
+		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
 	// (1a) Templatized inbound request pair (whole or composite): strong pairs
 	// (UUIDs, tokens, long IDs >= 6 chars) stay VerdictAppMinted / KindID;
 	// weak pairs (plain number < 6 digits, plain word, or < 6 chars) return
@@ -6079,7 +6127,7 @@ afterCompactDateCheck:
 		durTextClass = classifyDurationTextDiff(opts.FieldName, recVal, liveVal)
 	}
 	isMeasuredDurationText := false
-	if durTextClass == durationTextMeasured {
+	if durTextClass == durationTextMeasured || durTextClass == durationTextMeasuredUnit {
 		inboundFieldLive := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
 			len(liveVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, liveVal)
 		isKnownOutside := len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
@@ -6292,7 +6340,8 @@ afterCompactDateCheck:
 	// whole-string embedded refusal and let Step (9) judge every JSON leaf
 	// field-by-field (including known values and near-clock timestamps).
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && !isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bothJSONText &&
+		durOnlyBypassEmbedded := durTextCanBypassKnown && durTextClass == durationTextMeasured
+		if !rotated && !isMeasuredPair && !durOnlyBypassEmbedded && !bypassProcessIDKnown && !isClientPortPair && !bothJSONText &&
 			(hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
@@ -6351,6 +6400,9 @@ afterCompactDateCheck:
 	if isMeasuredDurationText {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindMeasured, "origin index is incomplete"
+		}
+		if durTextClass == durationTextMeasuredUnit {
+			return VerdictUnclear, KindMeasured, "measured count or size in text"
 		}
 		return VerdictUnclear, KindMeasured, "measured duration in text"
 	}
@@ -7509,6 +7561,9 @@ func FormatDateArray(arr []any) (string, bool) {
 // length >= 4) and judged once via MatchFieldValueVerdict. Returns
 // matched=false when either side is not a valid date array.
 func MatchDateArrayVerdict(rec, live []any, opts Options) (Verdict, Kind, string, bool) {
+	if opts.MockReplay {
+		return VerdictDifferent, KindNone, "", false
+	}
 	ry, rmo, rd, rh, rmi, rsec, rnsec, rn, ok1 := parseDateArrayParts(rec)
 	if !ok1 {
 		return VerdictDifferent, KindNone, "", false
@@ -9272,11 +9327,13 @@ func parseEphemeralContainerHostPort(s string, inURL bool) (kind ephemeralAddrKi
 	if !valid {
 		return ephemeralAddrNone, "", false, false
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		if isPrivateContainerAddr(addr) {
-			return ephemeralAddrIP, "", hp, true
+	if len(host) <= 45 && (strings.IndexByte(host, '.') >= 0 || strings.IndexByte(host, ':') >= 0) {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if isPrivateContainerAddr(addr) {
+				return ephemeralAddrIP, "", hp, true
+			}
+			return ephemeralAddrNone, "", false, false
 		}
-		return ephemeralAddrNone, "", false, false
 	}
 	h := strings.ToLower(host)
 	// Form A: *.pod.cluster.local (e.g. 10-244-1-15.default.pod.cluster.local).

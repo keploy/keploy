@@ -183,6 +183,9 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	if !policy.Valid() {
 		return fmt.Errorf("invalid --on-miss value %q: allowed values are fail, passthrough, record", m.config.Mock.OnMiss)
 	}
+	if policy == "" {
+		policy = models.MissFail
+	}
 	if provenswitch.On() && policy != models.MissFail {
 		// A call served live is not a miss, so it would reach no test's
 		// evidence and no verdict: a test that called real infra would pass.

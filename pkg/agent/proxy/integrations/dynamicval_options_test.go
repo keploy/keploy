@@ -2659,3 +2659,73 @@ func TestOriginIndex_SameOAuthEndpointTwoTenantJWTSwapRefused(t *testing.T) {
 		t.Fatalf("same-tenant JWT rotation from same /oauth/token got (%s, %s), want (app_minted, jwt)", v, k)
 	}
 }
+
+func TestDynamicValOptions_HasInboundDay(t *testing.T) {
+	day1 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	ksWithDate := dynamicval.NewKnownSet()
+	ksWithDate.AddInbound("2026-12-25T10:00:00Z")
+	ksWithDate.Freeze()
+
+	// Complete origin index + inbound request carrying a date wires HasInboundDay.
+	dbComplete := newExactOriginDB(&models.Mock{
+		Name: "m-1", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/items"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+		},
+	})
+	dbComplete.inbound = ksWithDate
+
+	opts := DynamicValOptions(dbComplete, day1)
+	if opts.IndexIncomplete {
+		t.Fatal("expected complete origin index")
+	}
+	if opts.HasInboundDay == nil {
+		t.Fatal("expected HasInboundDay to be wired when inbound KnownSet has days")
+	}
+	if !opts.HasInboundDay(2026, 12, 25) || opts.HasInboundDay(2026, 12, 26) {
+		t.Fatal("HasInboundDay did not match indexed inbound day 2026-12-25")
+	}
+	if !dynamicval.OutsideToInsideClockMismatchWithOptions("2026-12-24", day1, "2026-12-25", day2, opts) {
+		t.Fatal("expected live inbound calendar day to be refused via wired HasInboundDay")
+	}
+	if dynamicval.OutsideToInsideClockMismatchWithOptions("2026-12-25", day1, "2026-12-26", day2, opts) {
+		t.Fatal("expected non-inbound next-day live date to be allowed via wired HasInboundDay")
+	}
+
+	// Incomplete set index still wires HasInboundDay when inbound was readable.
+	dbIncomplete := newExactOriginDB()
+	dbIncomplete.whole = false
+	dbIncomplete.inbound = ksWithDate
+
+	optsInc := DynamicValOptions(dbIncomplete, day1)
+	if !optsInc.IndexIncomplete {
+		t.Fatal("expected IndexIncomplete=true when set index is incomplete")
+	}
+	if optsInc.HasInboundDay == nil || !optsInc.HasInboundDay(2026, 12, 25) || optsInc.HasInboundDay(2026, 12, 26) {
+		t.Fatal("expected HasInboundDay to remain wired when set index is incomplete but inbound is readable")
+	}
+
+	// Unread inbound leaves HasInboundDay nil.
+	dbUnread := newExactOriginDB()
+	dbUnread.inbound = ksWithDate
+	dbUnread.inboundUnread = true
+	optsUnread := DynamicValOptions(dbUnread, day1)
+	if !optsUnread.IndexIncomplete || optsUnread.HasInboundDay != nil {
+		t.Fatalf("expected IndexIncomplete=true and nil HasInboundDay for unread inbound, got incomplete=%v hasFn=%v",
+			optsUnread.IndexIncomplete, optsUnread.HasInboundDay != nil)
+	}
+
+	// Inbound without any dates leaves HasInboundDay nil.
+	ksNoDates := dynamicval.NewKnownSet()
+	ksNoDates.AddInbound("tenant-alpha")
+	ksNoDates.Freeze()
+	dbNoDates := newExactOriginDB()
+	dbNoDates.inbound = ksNoDates
+	optsNoDates := DynamicValOptions(dbNoDates, day1)
+	if optsNoDates.HasInboundDay != nil {
+		t.Fatal("expected nil HasInboundDay when inbound KnownSet has no extracted calendar days")
+	}
+}

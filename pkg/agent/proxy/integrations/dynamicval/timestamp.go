@@ -69,7 +69,7 @@ var commonUTCOffsets = func() []*time.Location {
 // when |now - recordedAt| < 1 minute for unnamed/non-time fields, lifted
 // when opts.FieldName names a time/expiry field.
 func MatchTimestamp(recVal, liveVal string, opts Options) bool {
-	if recVal == "" || liveVal == "" || recVal == liveVal {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
 	}
 	if len(recVal) > maxTimestampLen || len(liveVal) > maxTimestampLen {
@@ -2464,7 +2464,7 @@ func isISODateTimeFormat(f tsFormat) bool {
 // compact YYYYMMDD forms, never to ISO/slash/dot/named dates or ISO/SQL
 // date-times.
 func SameClockDistance(recorded, live string, opts Options) bool {
-	if recorded == "" || live == "" || recorded == live {
+	if opts.MockReplay || recorded == "" || live == "" || recorded == live {
 		return false
 	}
 	if len(recorded) > maxTimestampLen || len(live) > maxTimestampLen {
@@ -3095,6 +3095,54 @@ func isASCIIAlpha(c byte) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
+// hasWeekdayDatePrefix reports whether s begins with a case-insensitive English
+// weekday prefix followed by ',' or ' ' (3-letter abbreviation) or a full
+// weekday name followed by ',' (RFC850). Every alpha-starting layout in
+// parseTimestamp section 4 requires such a prefix and a ':' time separator.
+func hasWeekdayDatePrefix(s string) bool {
+	if len(s) < 5 {
+		return false
+	}
+	c0 := s[0] | 0x20
+	c1 := s[1] | 0x20
+	c2 := s[2] | 0x20
+	var rest string
+	switch {
+	case c0 == 'm' && c1 == 'o' && c2 == 'n':
+		rest = "day,"
+	case c0 == 't' && c1 == 'u' && c2 == 'e':
+		rest = "sday,"
+	case c0 == 'w' && c1 == 'e' && c2 == 'd':
+		rest = "nesday,"
+	case c0 == 't' && c1 == 'h' && c2 == 'u':
+		rest = "rsday,"
+	case c0 == 'f' && c1 == 'r' && c2 == 'i':
+		rest = "day,"
+	case c0 == 's' && c1 == 'a' && c2 == 't':
+		rest = "urday,"
+	case c0 == 's' && c1 == 'u' && c2 == 'n':
+		rest = "day,"
+	default:
+		return false
+	}
+	if s[3] == ',' || s[3] == ' ' {
+		return true
+	}
+	if len(s) < 3+len(rest) {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		b := s[3+i]
+		if b >= 'A' && b <= 'Z' {
+			b |= 0x20
+		}
+		if b != rest[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func parseTimestamp(s string, loc *time.Location) (time.Time, tsFormat) {
 	if s == "" || len(s) > maxTimestampLen {
 		return time.Time{}, tsFormatNone
@@ -3169,6 +3217,30 @@ func parseTimestamp(s string, loc *time.Location) (time.Time, tsFormat) {
 
 	// 3. SQL / PostgreSQL timestamptz / Ruby Time#to_s / BigQuery / Go time.String().
 	if len(s) >= 19 && s[4] == '-' && s[7] == '-' && s[10] == ' ' && s[13] == ':' && s[16] == ':' {
+		// Fast path for naive SQL timestamps ("2006-01-02 15:04:05" or
+		// "2006-01-02 15:04:05.999999999") with no trailing timezone: avoids
+		// allocating 17 *time.ParseError structs before reaching the naive
+		// layouts below.
+		isNaiveSQLTail := len(s) == 19
+		if !isNaiveSQLTail && s[19] == '.' && len(s) > 20 && len(s) <= 29 {
+			isNaiveSQLTail = true
+			for i := 20; i < len(s); i++ {
+				if s[i] < '0' || s[i] > '9' {
+					isNaiveSQLTail = false
+					break
+				}
+			}
+		}
+		if isNaiveSQLTail {
+			layout := "2006-01-02 15:04:05"
+			if len(s) > 19 {
+				layout = "2006-01-02 15:04:05.999999999"
+			}
+			if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+				return t, tsFormatNaiveDateTime
+			}
+			return time.Time{}, tsFormatNone
+		}
 		clean := s
 		if mIdx := strings.Index(clean, " m="); mIdx > 19 {
 			clean = clean[:mIdx]
@@ -3205,7 +3277,10 @@ func parseTimestamp(s string, loc *time.Location) (time.Time, tsFormat) {
 
 	// 4. Alpha-starting dates: HTTP-date / RFC1123 / RFC2822 / RFC850 / JS /
 	// Java Date.toString() (UnixDate) / RubyDate / ANSIC.
-	if len(s) >= 20 && isASCIIAlpha(s[0]) {
+	// Every reachable layout here starts with an English weekday and contains
+	// a ':' time separator; guard before invoking time.Parse so plain English
+	// sentences do not allocate 13 ParseErrors per call.
+	if len(s) >= 20 && isASCIIAlpha(s[0]) && hasWeekdayDatePrefix(s) && strings.IndexByte(s, ':') >= 0 {
 		clean := s
 		if paren := strings.Index(clean, " ("); paren > 20 && strings.HasSuffix(clean, ")") {
 			clean = clean[:paren]

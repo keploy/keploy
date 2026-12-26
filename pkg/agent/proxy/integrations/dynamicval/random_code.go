@@ -246,15 +246,20 @@ func extractNumericCodeLeaf(s string) (string, bool) {
 		return strings.TrimSpace(unq), true
 	}
 
-	// Handle trailing bracket segments: strip numeric array indices such as
-	// order_no[0], or unwrap bracketed form keys such as order[order_no] /
-	// items[0][order_no].
+	// Handle trailing bracket segments: strip numeric or empty array indices
+	// such as order_no[0] / order_no[], or unwrap bracketed form keys such as
+	// order[order_no] / items[0][order_no].
 	for len(leaf) > 0 && leaf[len(leaf)-1] == ']' {
 		openIdx := strings.LastIndexByte(leaf, '[')
 		if openIdx <= 0 {
 			return "", false
 		}
-		inner := strings.TrimSpace(leaf[openIdx+1 : len(leaf)-1])
+		rawInner := leaf[openIdx+1 : len(leaf)-1]
+		if rawInner == "" {
+			leaf = strings.TrimSpace(leaf[:openIdx])
+			continue
+		}
+		inner := strings.TrimSpace(rawInner)
 		if inner == "" || strings.ContainsAny(inner, "./:[]") {
 			return "", false
 		}
@@ -415,7 +420,7 @@ func (f *foldDistinctCounter) add(v string) {
 // test, prefer PrepareRandomCodeColumn once per (test, call shape, column) and
 // RandomCodeColumn.MatchLive per live write.
 func MatchRandomCodeColumnVerdict(isWrite bool, recordedValues []string, live string, opts Options) (Verdict, string) {
-	if !isWrite || opts.IndexIncomplete || isDeniedRandomCodeFieldName(opts.FieldName) {
+	if !isWrite || opts.MockReplay || opts.IndexIncomplete || isDeniedRandomCodeFieldName(opts.FieldName) {
 		return VerdictDifferent, ""
 	}
 	if len(recordedValues) < MinRandomCodeColumnRecordings {
@@ -545,7 +550,7 @@ type RandomCodeColumn struct {
 // per (open test, call shape, column) and do not reuse a column prepared for
 // one test across another test with a different inbound request.
 func PrepareRandomCodeColumn(recordedValues []string, opts Options) RandomCodeColumn {
-	if opts.IndexIncomplete || isDeniedRandomCodeFieldName(opts.FieldName) {
+	if opts.MockReplay || opts.IndexIncomplete || isDeniedRandomCodeFieldName(opts.FieldName) {
 		return RandomCodeColumn{}
 	}
 	if len(recordedValues) < MinRandomCodeColumnRecordings {
@@ -642,7 +647,7 @@ func (c RandomCodeColumn) Valid() bool {
 // test opts it was prepared with, and is safe for concurrent use from multiple
 // goroutines.
 func (c RandomCodeColumn) MatchLive(isWrite bool, live string, opts Options) (Verdict, string) {
-	if !c.valid || !isWrite || opts.IndexIncomplete {
+	if !c.valid || !isWrite || opts.MockReplay || opts.IndexIncomplete {
 		return VerdictDifferent, ""
 	}
 	if opts.FieldName != c.prepFieldName {
