@@ -69,6 +69,9 @@ func (a *Agent) prebuiltOriginIndex() func() (*integrations.OriginIndexSnapshot,
 	}
 	return func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState) {
 		if !snap.Ready() || snap.Incomplete() {
+			if snap != nil && snap.BudgetExceeded() {
+				return snap, integrations.PrebuiltOriginIndexIncomplete
+			}
 			return nil, integrations.PrebuiltOriginIndexIncomplete
 		}
 		return snap, integrations.PrebuiltOriginIndexReady

@@ -687,6 +687,50 @@ func (s *KnownSet) Frozen() bool {
 	return s != nil && s.frozen.Load()
 }
 
+// EstimatedBuildBytes returns a conservative O(1) estimate of the heap bytes
+// held by a mutable KnownSet's build-time maps and slices (0 when nil or
+// already frozen). Used by OriginIndexBuilder to enforce MaxOriginIndexBuildBytes.
+func (s *KnownSet) EstimatedBuildBytes() int64 {
+	if s == nil || s.frozen.Load() {
+		return 0
+	}
+	s.mu.RLock()
+	n := s.estimatedBuildBytesLocked()
+	s.mu.RUnlock()
+	return n
+}
+
+func (s *KnownSet) estimatedBuildBytesLocked() int64 {
+	if s.frozen.Load() {
+		return 0
+	}
+	// Map bucket + load-factor + growth headroom (~2x slot size per live entry):
+	//   map[uint64]uint8 / map[uint64]uint64 / map[uint64]int64 -> 32 B/entry
+	//   map[uint64]respTimeSpan / map[uint64]compactCalToken    -> 48 B/entry
+	//   map[uint64]struct{}                                     -> 16 B/entry
+	//   map[[32]byte]struct{}                                   -> 64 B/entry
+	//   map[[32]byte][][32]byte                                 -> 128 B/entry
+	//   map[uint32]struct{}                                     -> 8 B/entry
+	return int64(len(s.flags))*32 +
+		int64(len(s.firstMockHash))*32 +
+		int64(len(s.tokenEndpoints))*32 +
+		int64(len(s.firstReqOrder))*32 +
+		int64(len(s.firstRespOrder))*48 +
+		int64(len(s.compactCal))*48 +
+		int64(len(s.answerDates))*16 +
+		int64(len(s.reqDates))*16 +
+		int64(len(s.phraseWordFlags))*32 +
+		int64(len(s.phraseWordFirstResp))*32 +
+		int64(len(s.recordedPhrases))*16 +
+		int64(len(s.inboundPairs))*64 +
+		int64(len(s.inboundFieldPairs))*64 +
+		int64(len(s.inboundFields))*64 +
+		int64(cap(s.inboundAnyValues))*8 +
+		int64(len(s.inboundByRec))*128 +
+		int64(len(s.inboundByLive))*128 +
+		int64(len(s.inboundDays))*8
+}
+
 // FrozenBytes returns the exact backing-slice byte footprint of a frozen
 // KnownSet's sorted fingerprint tables (0 if nil or not yet frozen).
 func (s *KnownSet) FrozenBytes() int64 {

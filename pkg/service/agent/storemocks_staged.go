@@ -605,7 +605,7 @@ func (a *Agent) StoreMocksBatch(ctx context.Context, stagingID string, seq int, 
 	// OriginIndexBuilder.AddBatch so large documents (e.g. 60 x 550 KB)
 	// extract tokens across multiple CPUs in parallel while merging in strict
 	// sequential order before DiskMocks.Add spills responses.
-	if st.originBuilder != nil && len(batch) > 1 && len(batchSpills) == 0 {
+	if st.originBuilder != nil && !st.originBuilder.Failed() && len(batch) > 1 && len(batchSpills) == 0 {
 		admitted := make([]*models.Mock, 0, len(batch))
 		admittedIdx := make([]int, 0, len(batch))
 		names := make([]string, 0, len(batch))
@@ -648,7 +648,7 @@ func (a *Agent) StoreMocksBatch(ctx context.Context, stagingID string, seq int, 
 			}
 			idx := baseIdx + j
 			if a.prepareStagedMockLocked(st, mock, idx) {
-				if st.originBuilder != nil {
+				if st.originBuilder != nil && !st.originBuilder.Failed() {
 					st.originBuilder.AddMock(mock, fmt.Sprintf("__staged_%d", idx+1))
 				}
 				a.routeStagedMockLocked(st, mock, idx)

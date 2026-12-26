@@ -1582,16 +1582,20 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 	}
 	if provenswitch.ExactMatching() {
 		originBuilder := integrations.NewOriginIndexBuilder()
-		filtNames := make([]string, len(storage.filtered))
-		for i := range storage.filtered {
-			filtNames[i] = fmt.Sprintf("__resident_%d", i+1)
+		if !originBuilder.Failed() && len(storage.filtered) > 0 {
+			filtNames := make([]string, len(storage.filtered))
+			for i := range storage.filtered {
+				filtNames[i] = fmt.Sprintf("__resident_%d", i+1)
+			}
+			originBuilder.AddBatch(storage.filtered, filtNames)
 		}
-		originBuilder.AddBatch(storage.filtered, filtNames)
-		unfNames := make([]string, len(storage.unfiltered))
-		for i := range storage.unfiltered {
-			unfNames[i] = fmt.Sprintf("__resident_%d", len(storage.filtered)+i+1)
+		if !originBuilder.Failed() && len(storage.unfiltered) > 0 {
+			unfNames := make([]string, len(storage.unfiltered))
+			for i := range storage.unfiltered {
+				unfNames[i] = fmt.Sprintf("__resident_%d", len(storage.filtered)+i+1)
+			}
+			originBuilder.AddBatch(storage.unfiltered, unfNames)
 		}
-		originBuilder.AddBatch(storage.unfiltered, unfNames)
 		storage.originIdx = originBuilder.Freeze()
 	}
 
@@ -1862,7 +1866,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 			storage.noteRefused(mock)
 			continue
 		}
-		if originBuilder != nil {
+		if originBuilder != nil && !originBuilder.Failed() {
 			originBuilder.AddMock(mock, fmt.Sprintf("__stream_%d", i+1))
 		}
 		if wantAsync && mock.IsAsync() {

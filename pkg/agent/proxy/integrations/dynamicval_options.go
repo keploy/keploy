@@ -555,6 +555,14 @@ type PrebuiltOriginIndexProvider interface {
 	PrebuiltOriginIndex() (*OriginIndexSnapshot, PrebuiltOriginIndexState)
 }
 
+// MaxOriginIndexBuildBytes caps the mutable build-time tables held by
+// OriginIndexBuilder (both during mock ingest and on-demand full-set scans) at
+// 64 MiB. When exceeded, the builder immediately stops indexing, releases all
+// mutable build tables, and reports an incomplete (budget-exceeded) snapshot so
+// callers fail closed with VerdictUnclear ("I don't know") instead of claiming
+// a value was not recorded or exhausting heap.
+const MaxOriginIndexBuildBytes int64 = 64 << 20
+
 // OriginIndexSnapshot is an immutable, frozen set-wide origin index produced
 // by OriginIndexBuilder.Freeze. Once created, it holds only frozen sorted
 // fingerprint tables (no raw strings) and is safe for concurrent lock-free
@@ -563,9 +571,12 @@ type OriginIndexSnapshot struct {
 	known                *dynamicval.KnownSet
 	skippedBodies        []string
 	incomplete           bool
+	budgetExceeded       bool
+	buildLimitBytes      int64
 	firstPhraseCutMock   string
 	firstPhraseCutReason string
 	phraseNoticeLogged   atomic.Bool
+	budgetNoticeLogged   atomic.Bool
 }
 
 // Ready reports whether s holds a usable frozen snapshot (either complete with
@@ -583,6 +594,13 @@ func (s *OriginIndexSnapshot) Ready() bool {
 // Incomplete reports whether the snapshot could not be built completely.
 func (s *OriginIndexSnapshot) Incomplete() bool {
 	return s == nil || s.incomplete || s.known == nil || !s.known.Frozen()
+}
+
+// BudgetExceeded reports whether index construction stopped early because its
+// mutable build tables reached MaxOriginIndexBuildBytes (or the builder's
+// configured limit).
+func (s *OriginIndexSnapshot) BudgetExceeded() bool {
+	return s != nil && s.budgetExceeded
 }
 
 // KnownSet returns the frozen KnownSet when complete, or nil when incomplete.
@@ -627,21 +645,66 @@ type OriginIndexBuilder struct {
 	skippedOverflow      int
 	firstPhraseCutMock   string
 	firstPhraseCutReason string
+	maxBuildBytes        int64
+	budgetExceeded       bool
 	failed               bool
 	frozen               bool
 	done                 chan struct{}
 	snap                 atomic.Pointer[OriginIndexSnapshot]
 }
 
-// NewOriginIndexBuilder creates a fresh mutable OriginIndexBuilder ready to
-// accept decoded mocks via AddMock and finalize via Freeze.
+// NewOriginIndexBuilder creates a fresh mutable OriginIndexBuilder bounded by
+// MaxOriginIndexBuildBytes (64 MiB) ready to accept decoded mocks via AddMock
+// or AddBatch and finalize via Freeze.
 func NewOriginIndexBuilder() *OriginIndexBuilder {
-	return &OriginIndexBuilder{
-		ks:          dynamicval.NewKnownSet(),
-		reqScratch:  dynamicval.NewKnownSet(),
-		respScratch: dynamicval.NewKnownSet(),
-		done:        make(chan struct{}),
+	return NewOriginIndexBuilderWithLimit(MaxOriginIndexBuildBytes)
+}
+
+// NewOriginIndexBuilderWithLimit creates a fresh mutable OriginIndexBuilder
+// with the given build-table byte cap (non-positive values fall back to
+// MaxOriginIndexBuildBytes).
+func NewOriginIndexBuilderWithLimit(maxBuildBytes int64) *OriginIndexBuilder {
+	if maxBuildBytes <= 0 {
+		maxBuildBytes = MaxOriginIndexBuildBytes
 	}
+	return &OriginIndexBuilder{
+		ks:            dynamicval.NewKnownSet(),
+		reqScratch:    dynamicval.NewKnownSet(),
+		respScratch:   dynamicval.NewKnownSet(),
+		maxBuildBytes: maxBuildBytes,
+		done:          make(chan struct{}),
+	}
+}
+
+func (b *OriginIndexBuilder) limitLocked() int64 {
+	if b.maxBuildBytes > 0 {
+		return b.maxBuildBytes
+	}
+	return MaxOriginIndexBuildBytes
+}
+
+func (b *OriginIndexBuilder) estimatedBuildBytesLocked() int64 {
+	var n int64
+	if b.ks != nil {
+		n += b.ks.EstimatedBuildBytes()
+	}
+	n += int64(len(b.seenNames)) * 32
+	n += int64(cap(b.skippedBodies)) * 16
+	return n
+}
+
+func (b *OriginIndexBuilder) exceedsBuildBudgetLocked() bool {
+	return b.estimatedBuildBytesLocked() > b.limitLocked()
+}
+
+func (b *OriginIndexBuilder) tripBudgetExceededLocked() {
+	b.failed = true
+	b.budgetExceeded = true
+	b.ks = nil
+	b.reqScratch = nil
+	b.respScratch = nil
+	b.seenNames = nil
+	b.skippedBodies = nil
 }
 
 func originMockNameKey(name string) [16]byte {
@@ -710,6 +773,10 @@ func (b *OriginIndexBuilder) addMockLocked(m *models.Mock, visitName string) {
 	}
 	bodySkipped := indexMockOriginSplit(b.reqScratch, b.respScratch, m)
 	b.mergeScratchLocked(m, name, reqOrd, respOrd, bodySkipped, b.reqScratch, b.respScratch)
+	if b.exceedsBuildBudgetLocked() {
+		b.tripBudgetExceededLocked()
+		return
+	}
 	if b.reqScratch.Len()+b.reqScratch.PhraseLen() > maxScratchKnownSetLen {
 		b.reqScratch = dynamicval.NewKnownSet()
 	} else {
@@ -862,6 +929,10 @@ func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string)
 		}
 		items = append(items, batchItem{m: m, name: name, reqOrd: reqOrd, respOrd: respOrd})
 	}
+	if b.exceedsBuildBudgetLocked() {
+		b.tripBudgetExceededLocked()
+		return
+	}
 	if len(items) == 0 {
 		return
 	}
@@ -911,6 +982,10 @@ func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string)
 				return
 			}
 			b.mergeScratchLocked(it.m, it.name, it.reqOrd, it.respOrd, results[j].bodySkipped, results[j].reqKS, results[j].respKS)
+			if b.exceedsBuildBudgetLocked() {
+				b.tripBudgetExceededLocked()
+				return
+			}
 			if results[j].reqKS.Len()+results[j].reqKS.PhraseLen() > maxScratchKnownSetLen {
 				results[j].reqKS = dynamicval.NewKnownSet()
 			} else {
@@ -925,7 +1000,8 @@ func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string)
 	}
 }
 
-// Failed reports whether an error marked the builder incomplete.
+// Failed reports whether an error or the build-table memory limit marked the
+// builder incomplete.
 func (b *OriginIndexBuilder) Failed() bool {
 	if b == nil {
 		return true
@@ -934,6 +1010,41 @@ func (b *OriginIndexBuilder) Failed() bool {
 	failed := b.failed
 	b.mu.Unlock()
 	return failed
+}
+
+// BudgetExceeded reports whether the builder stopped early because its mutable
+// build tables exceeded MaxOriginIndexBuildBytes (or its configured limit).
+func (b *OriginIndexBuilder) BudgetExceeded() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	exceeded := b.budgetExceeded
+	b.mu.Unlock()
+	return exceeded
+}
+
+// MaxBuildBytes returns the build-table byte limit enforced by b.
+func (b *OriginIndexBuilder) MaxBuildBytes() int64 {
+	if b == nil {
+		return MaxOriginIndexBuildBytes
+	}
+	b.mu.Lock()
+	lim := b.limitLocked()
+	b.mu.Unlock()
+	return lim
+}
+
+// EstimatedBuildBytes returns the current estimated mutable build-table size
+// in bytes (0 once frozen, aborted, or budget-exceeded).
+func (b *OriginIndexBuilder) EstimatedBuildBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	n := b.estimatedBuildBytesLocked()
+	b.mu.Unlock()
+	return n
 }
 
 // MarkIncomplete marks the builder incomplete so Freeze returns an incomplete
@@ -994,7 +1105,11 @@ func (b *OriginIndexBuilder) Freeze() *OriginIndexSnapshot {
 	if b.failed || b.ks == nil {
 		b.ks = nil
 		b.skippedBodies = nil
-		snap := &OriginIndexSnapshot{incomplete: true}
+		snap := &OriginIndexSnapshot{
+			incomplete:      true,
+			budgetExceeded:  b.budgetExceeded,
+			buildLimitBytes: b.limitLocked(),
+		}
 		b.snap.Store(snap)
 		close(b.done)
 		return snap
@@ -1073,6 +1188,11 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 				incomplete:    false,
 			}
 		case PrebuiltOriginIndexIncomplete:
+			if snap != nil && snap.budgetExceeded && snap.budgetNoticeLogged.CompareAndSwap(false, true) {
+				resolveOriginLogger(db).Info("origin index build stopped at memory limit; treating unknown values as unclear",
+					zap.Int64("limit_bytes", snap.buildLimitBytes),
+				)
+			}
 			return originBuildResult{incomplete: true}
 		}
 	}
@@ -1088,6 +1208,11 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 		return !b.Failed()
 	})
 	if err != nil || loadErr != nil || !whole || b.Failed() {
+		if b.BudgetExceeded() {
+			resolveOriginLogger(db).Info("origin index build stopped at memory limit; treating unknown values as unclear",
+				zap.Int64("limit_bytes", b.MaxBuildBytes()),
+			)
+		}
 		b.Abort()
 		return originBuildResult{incomplete: true}
 	}
