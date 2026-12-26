@@ -944,17 +944,27 @@ func TestClockZone_ChangedWindowRefusedAndRealZonesPass(t *testing.T) {
 			t.Fatalf("IST->UTC pin = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
 		}
 
-		// Lone unpinned since must not create a new pin (indistinguishable from changed look-back).
+		// Lone unpinned IST->UTC since (positive real-world offset + live now)
+		// is answered without creating a pin; US->UTC stays refused.
 		pinSince := NewClockZonePin()
 		optsSince := Options{RecordedAt: recAt, Now: now, FieldName: "since", AppZone: time.UTC, ClockZonePin: pinSince}
-		if !OutsideToInsideClockMismatchWithOptions(
+		if OutsideToInsideClockMismatchWithOptions(
 			`{"since":"2026-12-24T15:30:03"}`, recAt,
 			`{"since":"2026-12-26T10:00:05"}`, now, optsSince,
 		) {
-			t.Fatal("expected unpinned lone since not to create a new cross-zone pin")
+			t.Fatal("expected unpinned lone IST->UTC since=now to be answered")
 		}
 		if z1, z2, pinned := pinSince.Pair(); pinned {
 			t.Fatalf("unpinned lone since must not pin ClockZonePin, got (%d, %d)", z1, z2)
+		}
+		if !OutsideToInsideClockMismatchWithOptions(
+			`{"since":"2026-12-24T05:00:03"}`, recAt,
+			`{"since":"2026-12-26T10:00:05"}`, now, optsSince,
+		) {
+			t.Fatal("expected unpinned lone US->UTC since to stay refused")
+		}
+		if z1, z2, pinned := pinSince.Pair(); pinned {
+			t.Fatalf("refused US->UTC since must not pin ClockZonePin, got (%d, %d)", z1, z2)
 		}
 
 		pinNY := NewClockZonePin()

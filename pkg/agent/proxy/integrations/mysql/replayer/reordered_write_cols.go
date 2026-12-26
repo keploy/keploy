@@ -222,8 +222,10 @@ type canonicalWriteSQL struct {
 	litIsStr      []bool
 	litPerm       []int
 	litCols       []string
+	litWriteCol   []bool
 	paramPerm     []int
 	paramCols     []string
+	paramWriteCol []bool
 }
 
 func updateExprSortKey(name *sqlparser.ColName) string {
@@ -429,6 +431,7 @@ func canonSQLCacheEntryBytes(sql string, res canonicalWriteSQL) int {
 	for _, s := range res.paramCols {
 		n += len(s)
 	}
+	n += len(res.litWriteCol) + len(res.paramWriteCol)
 	return n
 }
 
@@ -683,8 +686,10 @@ func computeCanonicalReorderedWriteSQL(sql string) (res canonicalWriteSQL, ok bo
 		litIsStr:      litIsStr,
 		litPerm:       litPerm,
 		litCols:       fnames.litCols,
+		litWriteCol:   fnames.litWriteCol,
 		paramPerm:     paramPerm,
 		paramCols:     fnames.paramCols,
+		paramWriteCol: fnames.paramWriteCol,
 	}, true
 }
 
@@ -1360,6 +1365,7 @@ func pickReorderedMySQLWriteMockWithStop(
 				if k < len(liveCanon.litCols) {
 					colName = liveCanon.litCols[k]
 				}
+				isWriteCol := k < len(liveCanon.litWriteCol) && liveCanon.litWriteCol[k]
 				litPath := "body.query.literals." + strconv.Itoa(k)
 				canonSlot := k
 				leafEval := func(fp, rVal, lVal string) (dynamicval.Verdict, string) {
@@ -1378,7 +1384,11 @@ func pickReorderedMySQLWriteMockWithStop(
 							return reordRCLookup(canonSlot, f, lv, callOpts)
 						}
 					}
-					return evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx, fn, rVal, lVal, opts, &tracker, rcCheck)
+					callOpts := opts
+					if !isWriteCol {
+						callOpts.ClockZonePinReadOnly = true
+					}
+					return evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx, fn, rVal, lVal, callOpts, &tracker, rcCheck)
 				}
 				var fv dynamicval.Verdict
 				var fr string
@@ -1510,6 +1520,7 @@ func pickReorderedMySQLWriteMockWithStop(
 				if k < len(liveCanon.paramCols) {
 					colName = liveCanon.paramCols[k]
 				}
+				isWriteCol := k < len(liveCanon.paramWriteCol) && liveCanon.paramWriteCol[k]
 				paramPath := "body.parameters." + strconv.Itoa(k) + ".value"
 				canonSlot := k
 				leafEval := func(fp, rVal, lVal string) (dynamicval.Verdict, string) {
@@ -1528,7 +1539,11 @@ func pickReorderedMySQLWriteMockWithStop(
 							return reordRCLookup(canonSlot, f, lv, callOpts)
 						}
 					}
-					return evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx, fn, rVal, lVal, opts, &tracker, rcCheck)
+					callOpts := opts
+					if !isWriteCol {
+						callOpts.ClockZonePinReadOnly = true
+					}
+					return evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx, fn, rVal, lVal, callOpts, &tracker, rcCheck)
 				}
 				var fv dynamicval.Verdict
 				var fr string
@@ -1987,6 +2002,7 @@ func pickMySQLOutsideChangedWriteMockWithEval(
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
 	baseOpts.AppZone = mysqlAppZoneOf(ctx)
 
+	fnames := extractSQLValueFieldNames(liveSQL)
 	var liveShape *queryShape
 	var actQuery *mysql.QueryPacket
 	var actExec *mysql.StmtExecutePacket
@@ -2011,16 +2027,28 @@ func pickMySQLOutsideChangedWriteMockWithEval(
 		return nil
 	}
 
-	countLeafDiffs := func(recVal, liveVal string, opts dynamicval.Options) (int, int) {
+	countLeafDiffs := func(recVal, liveVal, colName string, isWriteCol bool, opts dynamicval.Options) (int, int) {
 		if recVal == liveVal {
 			return 0, 0
 		}
+		leafBaseOpts := opts
+		if !isWriteCol {
+			leafBaseOpts.ClockZonePinReadOnly = true
+		}
 		if isJSONContainerString(recVal) && isJSONContainerString(liveVal) {
 			var jDiffs, jClock int
-			leafEval := func(_, rv, lv string) (dynamicval.Verdict, string) {
+			leafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
 				if rv != lv {
 					jDiffs++
-					if !opts.Now.IsZero() && mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv) && mysqlNearClockExactDistance(rv, lv, opts) {
+					jOpts := leafBaseOpts
+					if key, cut := strings.CutPrefix(fp, "json:"); cut {
+						jOpts.FieldName = key
+					} else if strings.HasPrefix(fp, "json_key:") {
+						jOpts.FieldName = ""
+					} else {
+						jOpts.FieldName = colName
+					}
+					if !jOpts.Now.IsZero() && mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv) && mysqlNearClockExactDistance(rv, lv, jOpts) {
 						jClock++
 					}
 				}
@@ -2032,7 +2060,8 @@ func pickMySQLOutsideChangedWriteMockWithEval(
 			}
 		}
 		clockHit := 0
-		if !opts.Now.IsZero() && mysqlValueLooksLikeClockDateOrTime(recVal) && mysqlValueLooksLikeClockDateOrTime(liveVal) && mysqlNearClockExactDistance(recVal, liveVal, opts) {
+		leafBaseOpts.FieldName = colName
+		if !leafBaseOpts.Now.IsZero() && mysqlValueLooksLikeClockDateOrTime(recVal) && mysqlValueLooksLikeClockDateOrTime(liveVal) && mysqlNearClockExactDistance(recVal, liveVal, leafBaseOpts) {
 			clockHit = 1
 		}
 		return 1, clockHit
@@ -2144,7 +2173,12 @@ func pickMySQLOutsideChangedWriteMockWithEval(
 										break
 									}
 								}
-								d, ch := countLeafDiffs(recShape.literals[k], liveShape.literals[k], cOpts)
+								colName := ""
+								if k < len(fnames.litCols) {
+									colName = fnames.litCols[k]
+								}
+								isWriteCol := k < len(fnames.litWriteCol) && fnames.litWriteCol[k]
+								d, ch := countLeafDiffs(recShape.literals[k], liveShape.literals[k], colName, isWriteCol, cOpts)
 								diffs += d
 								clockHits += ch
 							}
@@ -2160,7 +2194,12 @@ func pickMySQLOutsideChangedWriteMockWithEval(
 						recCanon.canonTemplate == liveCanon.canonTemplate && recCanon.canonComments == liveCanon.canonComments &&
 						len(recCanon.literals) == len(liveCanon.literals) {
 						for k := range liveCanon.literals {
-							d, ch := countLeafDiffs(recCanon.literals[k], liveCanon.literals[k], cOpts)
+							colName := ""
+							if k < len(liveCanon.litCols) {
+								colName = liveCanon.litCols[k]
+							}
+							isWriteCol := k < len(liveCanon.litWriteCol) && liveCanon.litWriteCol[k]
+							d, ch := countLeafDiffs(recCanon.literals[k], liveCanon.literals[k], colName, isWriteCol, cOpts)
 							diffs += d
 							clockHits += ch
 						}
@@ -2218,7 +2257,12 @@ func pickMySQLOutsideChangedWriteMockWithEval(
 					rs, rOK := rawMySQLParamScalarText(rp.Value)
 					ls, lOK := rawMySQLParamScalarText(lp.Value)
 					if rOK && lOK {
-						d, ch := countLeafDiffs(rs, ls, cOpts)
+						colName := ""
+						if k < len(fnames.paramCols) {
+							colName = fnames.paramCols[k]
+						}
+						isWriteCol := k < len(fnames.paramWriteCol) && fnames.paramWriteCol[k]
+						d, ch := countLeafDiffs(rs, ls, colName, isWriteCol, cOpts)
 						diffs += d
 						clockHits += ch
 					} else {
@@ -2252,7 +2296,9 @@ func pickMySQLOutsideChangedWriteMockWithEval(
 			return nil
 		}
 		if claimMySQLOutsideChangedMock(mockDb, best.Name) {
-			baseOpts.ClockZonePin.CommitFrom(bestPin)
+			if !isProbeMockDb(mockDb) {
+				baseOpts.ClockZonePin.CommitFrom(bestPin)
+			}
 			return best
 		}
 	}
@@ -6586,6 +6632,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 				if k < len(fnames.litCols) {
 					cOpts.FieldName = fnames.litCols[k]
 				}
+				cOpts.ClockZonePinReadOnly = k >= len(fnames.litWriteCol) || !fnames.litWriteCol[k]
 				if delta, isFull, _, _, _, okFull := mysqlClockOffsetDelta(recShape.literals[k], liveShape.literals[k], cOpts.RecordedAt, baseOpts.Now); okFull && isFull && delta <= 10*time.Second {
 					anyFullTime = true
 				}
@@ -6605,7 +6652,9 @@ func pickMySQLUnusedOwnMovedDateMock(
 			}
 			if allOK && anyDiff && (!requirePeriod || anyPeriod || (allExact && anyFullTime)) {
 				if allExact {
-					baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+					if !isProbeMockDb(mockDb) {
+						baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+					}
 					return m
 				}
 				if firstPeriod == nil {
@@ -6668,6 +6717,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 				if k < len(fnames.paramCols) {
 					cOpts.FieldName = fnames.paramCols[k]
 				}
+				cOpts.ClockZonePinReadOnly = k >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[k]
 				if delta, isFull, _, _, _, okFull := mysqlClockOffsetDelta(rs, ls, cOpts.RecordedAt, baseOpts.Now); okFull && isFull && delta <= 10*time.Second {
 					anyFullTime = true
 				}
@@ -6687,7 +6737,9 @@ func pickMySQLUnusedOwnMovedDateMock(
 			}
 			if allOK && anyDiff && (!requirePeriod || anyPeriod || (allExact && anyFullTime)) {
 				if allExact {
-					baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+					if !isProbeMockDb(mockDb) {
+						baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+					}
 					return m
 				}
 				if firstPeriod == nil {
@@ -6697,7 +6749,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 			}
 		}
 	}
-	if firstPeriod != nil {
+	if firstPeriod != nil && !isProbeMockDb(mockDb) {
 		baseOpts.ClockZonePin.CommitFrom(firstPeriodPin)
 	}
 	return firstPeriod

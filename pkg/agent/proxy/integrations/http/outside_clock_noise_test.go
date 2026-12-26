@@ -790,15 +790,17 @@ func TestHTTPOutsideClockDoor_HuntZonesAppZonePlainDateDSTAndQueryPin(t *testing
 		}
 	})
 
-	t.Run("hunt3_query_timestamp_ist_to_utc_pins_and_since_uses_pin_while_lone_since_refused", func(t *testing.T) {
+	t.Run("hunt3_query_timestamp_ist_to_utc_pins_and_lone_ist_since_served_without_pinning", func(t *testing.T) {
 		recAt := time.Date(2026, 12, 24, 14, 0, 7, 0, time.UTC)
 		now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
 		recTSURL := "http://svc.internal:8080/changes?timestamp=2026-12-24T19:30:07"
 		liveTSURL := "http://svc.internal:8080/changes?timestamp=2026-12-26T10:00:05"
 		recSinceURL := "http://svc.internal:8080/changes?since=2026-12-24T19:30:07"
+		recSinceUSURL := "http://svc.internal:8080/changes?since=2026-12-24T09:00:07"
 		liveSinceURL := "http://svc.internal:8080/changes?since=2026-12-26T10:00:05"
 
-		// Unpinned lone ?since= must NOT create a pin (refused as potential changed look-back).
+		// Unpinned lone IST->UTC ?since= (positive real-world offset + live now)
+		// is answered without creating a pin.
 		mSinceOnly := mkOutside("changes-since-only", "GET", recSinceURL, "", recAt)
 		dbUnpinned := &outsideClockNoiseTestDb{
 			hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
@@ -812,11 +814,28 @@ func TestHTTPOutsideClockDoor_HuntZonesAppZonePlainDateDSTAndQueryPin(t *testing
 		inSince := mkHourlyPerfReq("GET", liveSinceURL, map[string]string{
 			"Host": "svc.internal:8080",
 		}, "")
-		if ok, matched, _, err := h.matchOf(context.Background(), inSince, dbUnpinned, dbUnpinned, nil, nil, nil, false, false, false, false, false); err != nil || (ok && matched != nil) {
-			t.Fatalf("expected unpinned lone GET /changes?since= to be refused, got ok=%v matched=%v err=%v", ok, matched, err)
+		if ok, matched, _, err := h.matchOf(context.Background(), inSince, dbUnpinned, dbUnpinned, nil, nil, nil, false, false, false, false, false); err != nil || !ok || matched == nil {
+			t.Fatalf("expected unpinned lone GET /changes?since= IST->UTC to be served, got ok=%v matched=%v err=%v", ok, matched, err)
 		}
 		if z1, z2, pinned := integrations.DynamicValOptions(dbUnpinned, time.Time{}).ClockZonePin.Pair(); pinned {
-			t.Fatalf("refused lone ?since= must not pin ClockZonePin, got (%d, %d)", z1, z2)
+			t.Fatalf("lone GET /changes?since= IST->UTC must not pin ClockZonePin, got (%d, %d)", z1, z2)
+		}
+
+		// Unpinned lone US->UTC ?since= (negative offset) stays refused and never pins.
+		mSinceUS := mkOutside("changes-since-us", "GET", recSinceUSURL, "", recAt)
+		dbUnpinnedUS := &outsideClockNoiseTestDb{
+			hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+				bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
+				appClock:                now,
+			},
+			sessionMocks: []*models.Mock{mSinceUS},
+			openTest:     "test-1",
+		}
+		if ok, matched, _, err := h.matchOf(context.Background(), inSince, dbUnpinnedUS, dbUnpinnedUS, nil, nil, nil, false, false, false, false, false); err != nil || (ok && matched != nil) {
+			t.Fatalf("expected unpinned lone GET /changes?since= US->UTC to be refused, got ok=%v matched=%v err=%v", ok, matched, err)
+		}
+		if z1, z2, pinned := integrations.DynamicValOptions(dbUnpinnedUS, time.Time{}).ClockZonePin.Pair(); pinned {
+			t.Fatalf("refused US->UTC ?since= must not pin ClockZonePin, got (%d, %d)", z1, z2)
 		}
 
 		// ?timestamp= IST->UTC pins (22, 0), and subsequent ?since= uses that pin and passes.
