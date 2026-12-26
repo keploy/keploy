@@ -327,39 +327,22 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 		}
 	}
 
-	// Strictly before the first test, a test-owned recording (not outside)
-	// follows the start-up rules: unused read and write allowed; once used at
-	// start-up, refused for PG/MySQL/MongoDB/gRPC and preserved for Redis/HTTP/H2.
+	// Strictly before the first test, another test's recording (!own && !outside)
+	// stays refused for changed reads and non-app-minted writes (verified live
+	// against v3.13.23 PostgreSQL 5/5 refusal), while moved KindTimestamp,
+	// markedNoise, and status-only VerdictAppMinted writes stay allowed.
 	testOwnedPG := &models.Mock{Name: "mock-t1-pg", Kind: models.PostgresV3, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
-	testOwnedMySQL := &models.Mock{Name: "mock-t1-mysql", Kind: models.MySQL, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
-	testOwnedMongo := &models.Mock{Name: "mock-t1-mongo", Kind: models.Mongo, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
-	testOwnedGRPC := &models.Mock{Name: "mock-t1-grpc", Kind: models.GRPC_EXPORT, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
-	testOwnedRedis := &models.Mock{Name: "mock-t1-redis", Kind: models.REDIS, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
-	bootUsedTestOwnedDB := stubOutsideGuardDB{
-		outsideView: true,
-		inTest:      false,
-		beforeFirst: true,
-		usedMock: map[string]bool{
-			testOwnedPG.Name:    true,
-			testOwnedMySQL.Name: true,
-			testOwnedMongo.Name: true,
-			testOwnedGRPC.Name:  true,
-			testOwnedRedis.Name: true,
-		},
+	if AllowOutsideRecordingChangedValueWithKind(bootDB, testOwnedPG, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatal("before-first-test test-owned PG recording must refuse changed UUID read")
 	}
-	for _, mk := range []*models.Mock{testOwnedPG, testOwnedMySQL, testOwnedMongo, testOwnedGRPC} {
-		if !AllowOutsideRecordingChangedValueWithKind(bootDB, mk, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
-			t.Fatalf("before-first-test unused test-owned %s must be allowed for changed UUID read", mk.Kind)
-		}
-		if !AllowOutsideRecordingChangedValueWithKind(bootDB, mk, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
-			t.Fatalf("before-first-test test-owned %s must allow status-only write", mk.Kind)
-		}
-		if AllowOutsideRecordingChangedValueWithKind(bootUsedTestOwnedDB, mk, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
-			t.Fatalf("before-first-test used test-owned %s must refuse changed UUID read", mk.Kind)
-		}
+	if AllowOutsideRecordingChangedValueWithKind(bootDB, testOwnedPG, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("before-first-test test-owned PG recording must refuse non-app-minted write")
 	}
-	if !AllowOutsideRecordingChangedValueWithKind(bootUsedTestOwnedDB, testOwnedRedis, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
-		t.Fatal("before-first-test used test-owned Redis must preserve v3.13.23 behavior")
+	if !AllowOutsideRecordingChangedValueWithKind(bootDB, testOwnedPG, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+		t.Fatal("before-first-test test-owned PG recording must keep KindTimestamp allowed")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(bootDB, testOwnedPG, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, true) {
+		t.Fatal("before-first-test test-owned PG recording must keep VerdictAppMinted status-only write allowed")
 	}
 }
 

@@ -185,16 +185,11 @@ func IsRecordingUsed(db MockMemDb, mk *models.Mock) bool {
 //	A. Recording owned by ANOTHER test (!own && !outside, where
 //	   own = inOpenTest && OwnedByOpenTest and
 //	   outside = IsOutsideEveryTestRecording):
-//	   - Strictly before the first test (!inOpenTest && BeforeFirstTest):
-//	     follows Class C's start-up rules (reads allowed while UNUSED, with
-//	     Redis/HTTP/HTTP2 preserved as v3.13.23; status-only writes allowed)
-//	     because an app start running earlier in replay can precede a call
-//	     recorded inside test 1's window.
-//	   - Inside an open test or in an ordinary gap after the first test:
-//	     only a marked field (markedNoise == true), a moved timestamp
-//	     (verdict == dynamicval.VerdictAppMinted && kind == dynamicval.KindTimestamp),
-//	     or an app-made value in a status-only write (isWrite && VerdictAppMinted)
-//	     is allowed. Every other changed read or write is REFUSED.
+//	   Only a marked field (markedNoise == true), a moved timestamp
+//	   (verdict == dynamicval.VerdictAppMinted && kind == dynamicval.KindTimestamp),
+//	   or an app-made value in a status-only write (isWrite && VerdictAppMinted)
+//	   is allowed. Every other changed read or write is REFUSED (whether
+//	   reached in a gap, before the first test, or inside a different test).
 //
 //	B. Recording owned by the RUNNING open test (own == true):
 //	   - Reads (isWrite == false): markedNoise and moved KindTimestamp stay
@@ -239,7 +234,7 @@ func AllowOutsideRecordingChangedValueWithKind(
 	inTest := inOpenTestForOutsideGuard(db)
 	own := inTest && OwnedByOpenTest(db, mk)
 	outside := IsOutsideEveryTestRecording(db, mk)
-	if !own && !outside && (inTest || !beforeFirstTestForOutside(db)) {
+	if !own && !outside {
 		return verdict == dynamicval.VerdictAppMinted &&
 			(isWrite || kind == dynamicval.KindTimestamp)
 	}
