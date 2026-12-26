@@ -3,6 +3,7 @@ package models
 import (
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -801,6 +802,369 @@ func TestEvaluateColdCacheNoiseGuard(t *testing.T) {
 		})
 		if got != nil || called {
 			t.Fatalf("expected nil with zero resolver calls on normal set, got=%v called=%v", got, called)
+		}
+	})
+
+	t.Run("equal_answers_across_protocols_excuse_finding_while_different_answers_stay_blocked", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 26, 10, 0, 10, 0, time.UTC)
+		t1 := t0.Add(15 * time.Second)
+		clockStub := func(_ string, askedVal string, askedAt time.Time, ownVal string, ownAt time.Time) bool {
+			ta, errA := time.Parse(time.RFC3339Nano, askedVal)
+			tb, errB := time.Parse(time.RFC3339Nano, ownVal)
+			if errA != nil || errB != nil {
+				return false
+			}
+			da := ta.Sub(askedAt)
+			db := tb.Sub(ownAt)
+			if da < 0 {
+				da = -da
+			}
+			if db < 0 {
+				db = -db
+			}
+			return da <= 5*time.Second && db <= 5*time.Second
+		}
+
+		// HTTP equal JSON body with clock-moving timestamp + Date header -> no finding.
+		httpA := &Mock{
+			Name: "http-a", Kind: HTTP,
+			Spec: MockSpec{
+				ReqTimestampMock: t0, ResTimestampMock: t0,
+				HTTPReq:  &HTTPReq{Method: Method("GET"), URL: "http://svc.local/roles?user=alice"},
+				HTTPResp: &HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/json", "Date": t0.Format(time.RFC3339)}, Body: `{"role":"viewer","ts":"2026-12-26T10:00:10Z"}`},
+			},
+		}
+		httpB := &Mock{
+			Name: "http-b", Kind: HTTP,
+			Spec: MockSpec{
+				ReqTimestampMock: t1, ResTimestampMock: t1,
+				HTTPReq:  &HTTPReq{Method: Method("GET"), URL: "http://svc.local/roles?user=bob"},
+				HTTPResp: &HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/json", "Date": t1.Format(time.RFC3339)}, Body: `{"role":"viewer","ts":"2026-12-26T10:00:25Z"}`},
+			},
+		}
+		// HTTP BodySkipped must fail closed (keep finding).
+		httpSkipped := &Mock{
+			Name: "http-skip", Kind: HTTP,
+			Spec: MockSpec{
+				ReqTimestampMock: t1, ResTimestampMock: t1,
+				HTTPReq:  &HTTPReq{Method: Method("GET"), URL: "http://svc.local/roles?user=carol"},
+				HTTPResp: &HTTPResp{StatusCode: 200, BodySkipped: true},
+			},
+		}
+		// HTTP different historical timestamp must keep finding.
+		httpOldTS := &Mock{
+			Name: "http-oldts", Kind: HTTP,
+			Spec: MockSpec{
+				ReqTimestampMock: t1, ResTimestampMock: t1,
+				HTTPReq:  &HTTPReq{Method: Method("GET"), URL: "http://svc.local/roles?user=dave"},
+				HTTPResp: &HTTPResp{StatusCode: 200, Header: map[string]string{"Content-Type": "application/json", "Date": t1.Format(time.RFC3339)}, Body: `{"role":"viewer","ts":"2020-01-01T00:00:00Z"}`},
+			},
+		}
+		// Redis equal nil response -> no finding.
+		rdA := &Mock{Name: "rd-a", Kind: REDIS, Spec: MockSpec{GenericRequests: []Payload{{Message: []OutputBinary{{Data: "*2\r\n$3\r\nGET\r\n$5\r\njob:a\r\n"}}}}, GenericResponses: []Payload{{Message: []OutputBinary{{Data: "$-1\r\n"}}}}}}
+		rdB := &Mock{Name: "rd-b", Kind: REDIS, Spec: MockSpec{GenericRequests: []Payload{{Message: []OutputBinary{{Data: "*2\r\n$3\r\nGET\r\n$5\r\njob:b\r\n"}}}}, GenericResponses: []Payload{{Message: []OutputBinary{{Data: "$-1\r\n"}}}}}}
+		// MySQL equal empty TextResultSet -> no finding.
+		myCols := []*mysql.ColumnDefinition41{{Name: "id", Type: 3}}
+		myA := &Mock{
+			Name: "my-a", Kind: MySQL,
+			Spec: MockSpec{
+				MySQLRequests:  []mysql.Request{{PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "SELECT id FROM jobs WHERE queue = 'email'"}}}},
+				MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{Message: &mysql.TextResultSet{ColumnCount: 1, Columns: myCols}}}},
+			},
+		}
+		myB := &Mock{
+			Name: "my-b", Kind: MySQL,
+			Spec: MockSpec{
+				MySQLRequests:  []mysql.Request{{PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "SELECT id FROM jobs WHERE queue = 'reports'"}}}},
+				MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{Message: &mysql.TextResultSet{ColumnCount: 1, Columns: myCols}}}},
+			},
+		}
+		// MongoDB equal JSON response with clock-moving field -> no finding.
+		mgA := &Mock{
+			Name: "mg-a", Kind: Mongo,
+			Spec: MockSpec{
+				ReqTimestampMock: t0, ResTimestampMock: t0,
+				MongoRequests:  []MongoRequest{{Message: &MongoOpMessage{Sections: []string{`{"find":"jobs","filter":{"queue":"email"}}`}}}},
+				MongoResponses: []MongoResponse{{Message: &MongoOpMessage{Sections: []string{`{"cursor":{"firstBatch":[]},"ok":1,"checked_at":"2026-12-26T10:00:10Z"}`}}}},
+			},
+		}
+		mgB := &Mock{
+			Name: "mg-b", Kind: Mongo,
+			Spec: MockSpec{
+				ReqTimestampMock: t1, ResTimestampMock: t1,
+				MongoRequests:  []MongoRequest{{Message: &MongoOpMessage{Sections: []string{`{"find":"jobs","filter":{"queue":"reports"}}`}}}},
+				MongoResponses: []MongoResponse{{Message: &MongoOpMessage{Sections: []string{`{"cursor":{"firstBatch":[]},"ok":1,"checked_at":"2026-12-26T10:00:25Z"}`}}}},
+			},
+		}
+		byName := map[string]*Mock{
+			"http-a": httpA, "http-b": httpB, "http-skip": httpSkipped, "http-oldts": httpOldTS,
+			"rd-a": rdA, "rd-b": rdB, "my-a": myA, "my-b": myB, "mg-a": mgA, "mg-b": mgB,
+		}
+		resolve := func(name string) (ColdCacheMockInfo, bool) {
+			m := byName[name]
+			if m == nil {
+				return ColdCacheMockInfo{}, false
+			}
+			return ColdCacheMockInfo{Kind: m.Kind, CallKey: MockCallKey(m), Mock: m}, true
+		}
+
+		got := EvaluateColdCacheNoiseGuard(ColdCacheNoiseGuardInput{
+			ClockEqual: clockStub,
+			MockStats: MockStats{
+				ColdCacheCounted: true,
+				ColdCacheCrossTest: []ColdCacheNotice{
+					{Kind: HTTP, OwnerTest: "T1", ServingTest: "T2", MockName: "http-a"},
+					{Kind: REDIS, OwnerTest: "T1", ServingTest: "T2", MockName: "rd-a"},
+					{Kind: MySQL, OwnerTest: "T1", ServingTest: "T2", MockName: "my-a"},
+					{Kind: Mongo, OwnerTest: "T1", ServingTest: "T2", MockName: "mg-a"},
+					{Kind: HTTP, OwnerTest: "T1", ServingTest: "T3", MockName: "http-a"},
+					{Kind: HTTP, OwnerTest: "T1", ServingTest: "T4", MockName: "http-a"},
+				},
+			},
+			TestOwnedMocks: map[string][]string{
+				"T1": {"http-a", "rd-a", "my-a", "mg-a"},
+				"T2": {"http-b", "rd-b", "my-b", "mg-b"},
+				"T3": {"http-skip"},
+				"T4": {"http-oldts"},
+			},
+			ResolveMock: resolve,
+		})
+		if len(got["T2"]) != 0 {
+			t.Fatalf("T2 equal answers across HTTP/Redis/MySQL/Mongo must emit 0 findings, got %+v", got["T2"])
+		}
+		if len(got["T3"]) != 1 {
+			t.Fatalf("T3 BodySkipped must fail closed and emit 1 finding, got %+v", got["T3"])
+		}
+		if len(got["T4"]) != 1 {
+			t.Fatalf("T4 non-clock historical timestamp must emit 1 finding, got %+v", got["T4"])
+		}
+	})
+
+	t.Run("raw_request_comparison_catches_binary_and_long_tail_diffs", func(t *testing.T) {
+		pgSQL := "select data from items where id = $1"
+		mkPG := func(name string, bind any, data string) *Mock {
+			return &Mock{
+				Name: name, Kind: PostgresV3,
+				Spec: MockSpec{
+					PostgresV3: &PostgresV3Spec{
+						Query: &PostgresV3QuerySpec{
+							SQLNormalized: pgSQL,
+							BindValues:    PostgresV3Cells{{Value: bind}},
+							Response: &PostgresV3Response{
+								RowDescription:  []PostgresV3ColumnDescriptor{{Name: "data", TypeOID: 25}},
+								Rows:            []PostgresV3Cells{{{Value: data}}},
+								CommandComplete: "SELECT 1",
+							},
+						},
+					},
+				},
+			}
+		}
+		// 1. PG binary bigint 521 vs 522 ([]byte AND PostgresV3CellRaw).
+		pg521 := mkPG("pg-521", []byte{0, 0, 0, 0, 0, 0, 2, 9}, "answer-521")
+		pg522 := mkPG("pg-522", []byte{0, 0, 0, 0, 0, 0, 2, 10}, "answer-522")
+		pgRaw521 := mkPG("pg-raw-521", PostgresV3CellRaw{Format: 1, Bytes: []byte{0, 0, 0, 0, 0, 0, 2, 9}}, "answer-521")
+		pgRaw522 := mkPG("pg-raw-522", PostgresV3CellRaw{Format: 1, Bytes: []byte{0, 0, 0, 0, 0, 0, 2, 10}}, "answer-522")
+		// 2. PG binary UUID (16 bytes).
+		uuidA := []byte{0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+		uuidB := []byte{0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}
+		pgUUIDA := mkPG("pg-uuid-a", uuidA, "user-a")
+		pgUUIDB := mkPG("pg-uuid-b", uuidB, "user-b")
+		// 3. MySQL BINARY(16) prepared statement parameter.
+		mkMyBin := func(name string, param []byte, answer string) *Mock {
+			return &Mock{
+				Name: name, Kind: MySQL,
+				Spec: MockSpec{
+					Metadata: map[string]string{"query": "SELECT val FROM tokens WHERE id = ?"},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.StmtExecutePacket{
+								StatementID: 1,
+								Parameters:  []mysql.Parameter{{Type: 0xfe, Value: param}},
+							},
+						},
+					}},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.TextResultSet{
+								ColumnCount: 1,
+								Columns:     []*mysql.ColumnDefinition41{{Name: "val", Type: 0xfd}},
+								Rows:        []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "val", Value: answer}}}},
+							},
+						},
+					}},
+				},
+			}
+		}
+		myBinA := mkMyBin("my-bin-a", uuidA, "row-a")
+		myBinB := mkMyBin("my-bin-b", uuidB, "row-b")
+		// 4. Long texts that differ only at the end (beyond the 96-rune display truncation).
+		longPrefix := strings.Repeat("a", 180)
+		pgLongA := mkPG("pg-long-a", longPrefix+"1", "long-a")
+		pgLongB := mkPG("pg-long-b", longPrefix+"2", "long-b")
+		// 5. Same numeric value with different Go types (int64 vs string) must NOT match.
+		pgInt521 := mkPG("pg-int-521", int64(521), "int-521")
+		pgStr521 := mkPG("pg-str-521", "521", "str-521")
+
+		byName := map[string]*Mock{
+			"pg-521": pg521, "pg-522": pg522,
+			"pg-raw-521": pgRaw521, "pg-raw-522": pgRaw522,
+			"pg-uuid-a": pgUUIDA, "pg-uuid-b": pgUUIDB,
+			"my-bin-a": myBinA, "my-bin-b": myBinB,
+			"pg-long-a": pgLongA, "pg-long-b": pgLongB,
+			"pg-int-521": pgInt521, "pg-str-521": pgStr521,
+		}
+		resolve := func(name string) (ColdCacheMockInfo, bool) {
+			m := byName[name]
+			if m == nil {
+				return ColdCacheMockInfo{}, false
+			}
+			return ColdCacheMockInfo{Kind: m.Kind, CallKey: MockCallKey(m), Mock: m}, true
+		}
+
+		got := EvaluateColdCacheNoiseGuard(ColdCacheNoiseGuardInput{
+			MockStats: MockStats{
+				ColdCacheCounted: true,
+				ColdCacheCrossTest: []ColdCacheNotice{
+					{Kind: PostgresV3, OwnerTest: "T2", ServingTest: "T1-pg-bigint", MockName: "pg-522"},
+					{Kind: PostgresV3, OwnerTest: "T2", ServingTest: "T1-pg-raw", MockName: "pg-raw-522"},
+					{Kind: PostgresV3, OwnerTest: "T2", ServingTest: "T1-pg-uuid", MockName: "pg-uuid-b"},
+					{Kind: MySQL, OwnerTest: "T2", ServingTest: "T1-my-bin16", MockName: "my-bin-b"},
+					{Kind: PostgresV3, OwnerTest: "T2", ServingTest: "T1-long-tail", MockName: "pg-long-b"},
+					{Kind: PostgresV3, OwnerTest: "T2", ServingTest: "T1-type-diff", MockName: "pg-str-521"},
+				},
+			},
+			TestOwnedMocks: map[string][]string{
+				"T1-pg-bigint": {"pg-521"},
+				"T1-pg-raw":    {"pg-raw-521"},
+				"T1-pg-uuid":   {"pg-uuid-a"},
+				"T1-my-bin16":  {"my-bin-a"},
+				"T1-long-tail": {"pg-long-a"},
+				"T1-type-diff": {"pg-int-521"},
+				"T2":           {"pg-522", "pg-raw-522", "pg-uuid-b", "my-bin-b", "pg-long-b", "pg-str-521"},
+			},
+			ResolveMock: resolve,
+		})
+		for _, tc := range []string{"T1-pg-bigint", "T1-pg-raw", "T1-pg-uuid", "T1-my-bin16", "T1-long-tail", "T1-type-diff"} {
+			if len(got[tc]) != 1 {
+				t.Fatalf("%s must emit 1 finding (raw type/bytes differ), got %+v", tc, got[tc])
+			}
+		}
+	})
+
+	t.Run("mysql_stmt_sql_identity_fault_bodyref_and_json_trailing_bytes_fail_closed", func(t *testing.T) {
+		mkMyStmt := func(name, sql, answer string, param []byte) *Mock {
+			return &Mock{
+				Name: name, Kind: MySQL,
+				Spec: MockSpec{
+					Metadata: map[string]string{"query": sql},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.StmtExecutePacket{
+								StatementID: 1,
+								Parameters:  []mysql.Parameter{{Type: 0xfe, Value: param}},
+							},
+						},
+					}},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.TextResultSet{
+								ColumnCount: 1,
+								Columns:     []*mysql.ColumnDefinition41{{Name: "role", Type: 0xfd}},
+								Rows:        []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "role", Value: answer}}}},
+							},
+						},
+					}},
+				},
+			}
+		}
+		sameParam := []byte{0, 0, 0, 1}
+		myTenantA := mkMyStmt("my-ta", "SELECT role FROM tenant_a.users WHERE id = ?", "admin", sameParam)
+		myTenantB := mkMyStmt("my-tb", "SELECT role FROM tenant_b.users WHERE id = ?", "viewer", sameParam)
+
+		httpClean := &Mock{
+			Name: "http-clean", Kind: HTTP,
+			Spec: MockSpec{
+				HTTPReq:  &HTTPReq{Method: Method("GET"), URL: "http://svc.local/items/a"},
+				HTTPResp: &HTTPResp{StatusCode: 200, Body: `{"ok":1}`},
+			},
+		}
+		httpFault := &Mock{
+			Name: "http-fault", Kind: HTTP,
+			Spec: MockSpec{
+				Fault:    &Fault{Kind: FaultReset, AfterHead: true},
+				HTTPReq:  &HTTPReq{Method: Method("GET"), URL: "http://svc.local/items/b"},
+				HTTPResp: &HTTPResp{StatusCode: 200, Body: `{"ok":1}`},
+			},
+		}
+
+		httpRefA := &Mock{
+			Name: "http-ref-a", Kind: HTTP,
+			Spec: MockSpec{
+				HTTPReq:  &HTTPReq{Method: Method("POST"), URL: "http://svc.local/upload", BodyRef: BodyRef{Path: "assets/a.bin", Size: 2000000}},
+				HTTPResp: &HTTPResp{StatusCode: 200, Body: `{"id":"a"}`},
+			},
+		}
+		httpRefB := &Mock{
+			Name: "http-ref-b", Kind: HTTP,
+			Spec: MockSpec{
+				HTTPReq:  &HTTPReq{Method: Method("POST"), URL: "http://svc.local/upload", BodyRef: BodyRef{Path: "assets/b.bin", Size: 2000000}},
+				HTTPResp: &HTTPResp{StatusCode: 200, Body: `{"id":"b"}`},
+			},
+		}
+
+		httpTrailA := &Mock{
+			Name: "http-trail-a", Kind: HTTP,
+			Spec: MockSpec{
+				HTTPReq:  &HTTPReq{Method: Method("GET"), URL: "http://svc.local/raw/a"},
+				HTTPResp: &HTTPResp{StatusCode: 200, Body: `{"ok":1} tailA`},
+			},
+		}
+		httpTrailB := &Mock{
+			Name: "http-trail-b", Kind: HTTP,
+			Spec: MockSpec{
+				HTTPReq:  &HTTPReq{Method: Method("GET"), URL: "http://svc.local/raw/b"},
+				HTTPResp: &HTTPResp{StatusCode: 200, Body: `{"ok":1} tailB`},
+			},
+		}
+
+		byName := map[string]*Mock{
+			"my-ta": myTenantA, "my-tb": myTenantB,
+			"http-clean": httpClean, "http-fault": httpFault,
+			"http-ref-a": httpRefA, "http-ref-b": httpRefB,
+			"http-trail-a": httpTrailA, "http-trail-b": httpTrailB,
+		}
+		resolve := func(name string) (ColdCacheMockInfo, bool) {
+			m := byName[name]
+			if m == nil {
+				return ColdCacheMockInfo{}, false
+			}
+			return ColdCacheMockInfo{Kind: m.Kind, CallKey: MockCallKey(m), Mock: m}, true
+		}
+
+		got := EvaluateColdCacheNoiseGuard(ColdCacheNoiseGuardInput{
+			MockStats: MockStats{
+				ColdCacheCounted: true,
+				ColdCacheCrossTest: []ColdCacheNotice{
+					{Kind: MySQL, OwnerTest: "T2", ServingTest: "T1-my-tenant", MockName: "my-tb"},
+					{Kind: HTTP, OwnerTest: "T2", ServingTest: "T1-fault", MockName: "http-fault"},
+					{Kind: HTTP, OwnerTest: "T2", ServingTest: "T1-bodyref", MockName: "http-ref-b"},
+					{Kind: HTTP, OwnerTest: "T2", ServingTest: "T1-trailing", MockName: "http-trail-b"},
+				},
+			},
+			TestOwnedMocks: map[string][]string{
+				"T1-my-tenant": {"my-ta"},
+				"T1-fault":     {"http-clean"},
+				"T1-bodyref":   {"http-ref-a"},
+				"T1-trailing":  {"http-trail-a"},
+				"T2":           {"my-tb", "http-fault", "http-ref-b", "http-trail-b"},
+			},
+			ResolveMock: resolve,
+		})
+		for _, tc := range []string{"T1-my-tenant", "T1-fault", "T1-bodyref", "T1-trailing"} {
+			if len(got[tc]) != 1 {
+				t.Fatalf("%s must fail closed and emit 1 finding, got %+v", tc, got[tc])
+			}
 		}
 	})
 }

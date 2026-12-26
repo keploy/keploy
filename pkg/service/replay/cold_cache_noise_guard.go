@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -383,6 +384,7 @@ func (r *Replayer) applyColdCacheNoiseGuard(
 		TestCaseResults: testCaseResults,
 		TestOwnedMocks:  ownedByTest,
 		ConsumedByTest:  consumedByTest,
+		ClockEqual:      dynamicval.MatchColdCacheClockValue,
 		ResolveMock: func(name string) (models.ColdCacheMockInfo, bool) {
 			info, hasLookup := mockLookup[name]
 			m := decodedByName[name]

@@ -710,3 +710,179 @@ func TestRunPreHookColdCacheNoiseGuard_UnknownStatsAndConsumedErr(t *testing.T) 
 		}
 	})
 }
+
+func TestApplyColdCacheNoiseGuard_EqualAnswersAllowNoiseLearning(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 10, 0, time.UTC)
+	t1 := t0.Add(10 * time.Second)
+	pollNorm := "select id, payload from jobs where queue = $1"
+
+	mkPoll := func(name, queue string, at time.Time, resp *models.PostgresV3Response) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at.Add(-5 * time.Millisecond),
+				ResTimestampMock: at,
+				PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: pollNorm,
+						BindValues:    models.PostgresV3Cells{{Value: queue}},
+						Response:      resp,
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("two_pollers_equal_empty_answers_allow_timestamp_learning", func(t *testing.T) {
+		emptyResp := &models.PostgresV3Response{
+			RowDescription: []models.PostgresV3ColumnDescriptor{
+				{Name: "id", TypeOID: 23, Format: 0},
+				{Name: "payload", TypeOID: 25, Format: 0},
+			},
+			CommandComplete: "SELECT 0",
+		}
+		mEmail := mkPoll("pg-poll-email", "email", t0, emptyResp)
+		mReports := mkPoll("pg-poll-reports", "reports", t1, emptyResp)
+		r := &Replayer{
+			logger:   zap.NewNop(),
+			mockDB:   &stubMockDBForGuard{filtered: []*models.Mock{mEmail, mReports}},
+			reportDB: &stubReportDBForGuard{},
+			exact: &exactPlan{
+				owned: map[string][]string{
+					"test-4": {"pg-poll-email"},
+					"test-5": {"pg-poll-reports"},
+				},
+			},
+		}
+		// test-5 failed only on a timestamp field in its own response while
+		// borrowing test-4's equal empty-poll recording; noise learning must
+		// NOT be blocked (matches v3.13.23 behavior).
+		results := []models.TestResult{
+			{TestCaseID: "test-4", Status: models.TestStatusPassed},
+			{
+				TestCaseID: "test-5",
+				Status:     models.TestStatusFailed,
+				Result: models.Result{
+					BodyResult: []models.BodyResult{{
+						Normal:   false,
+						Expected: `{"status":"idle","ts":"2026-12-26T10:00:20Z"}`,
+						Actual:   `{"status":"idle","ts":"2026-12-26T10:05:20Z"}`,
+					}},
+				},
+			},
+		}
+		status := models.TestSetStatusFailed
+		changed := r.applyColdCacheNoiseGuard(
+			context.Background(), "run-b1-poll", "ts-b1-poll",
+			models.MockStats{
+				ColdCacheCounted: true,
+				ColdCacheCrossTest: []models.ColdCacheNotice{
+					{Kind: models.PostgresV3, CallShape: "postgres|" + pollNorm, OwnerTest: "test-4", ServingTest: "test-5", MockName: "pg-poll-email"},
+				},
+			},
+			results,
+			map[string][]string{"pg-poll-email": {"test-4", "test-5"}},
+			nil, nil, nil, nil, &status,
+		)
+		if changed || len(models.ColdCacheNoiseBlocked(results[1])) != 0 {
+			t.Fatalf("equal empty poll answers must allow noise learning, got changed=%v blocked=%+v", changed, models.ColdCacheNoiseBlocked(results[1]))
+		}
+	})
+
+	t.Run("same_role_lookup_with_clock_moving_timestamp_allows_learning", func(t *testing.T) {
+		cols := []models.PostgresV3ColumnDescriptor{
+			{Name: "role", TypeOID: 25, Format: 0},
+			{Name: "checked_at", TypeOID: 1184, Format: 0},
+		}
+		mT4 := mkPoll("pg-role-t4", "acct-a", t0, &models.PostgresV3Response{
+			RowDescription:  cols,
+			Rows:            []models.PostgresV3Cells{{{Value: "viewer"}, {Value: t0}}},
+			CommandComplete: "SELECT 1",
+		})
+		mT5 := mkPoll("pg-role-t5", "acct-b", t1, &models.PostgresV3Response{
+			RowDescription:  cols,
+			Rows:            []models.PostgresV3Cells{{{Value: "viewer"}, {Value: t1}}},
+			CommandComplete: "SELECT 1",
+		})
+		r := &Replayer{
+			logger:   zap.NewNop(),
+			mockDB:   &stubMockDBForGuard{filtered: []*models.Mock{mT4, mT5}},
+			reportDB: &stubReportDBForGuard{},
+			exact: &exactPlan{
+				owned: map[string][]string{
+					"test-4": {"pg-role-t4"},
+					"test-5": {"pg-role-t5"},
+				},
+			},
+		}
+		results := []models.TestResult{
+			{TestCaseID: "test-4", Status: models.TestStatusPassed},
+			{TestCaseID: "test-5", Status: models.TestStatusFailed},
+		}
+		status := models.TestSetStatusFailed
+		changed := r.applyColdCacheNoiseGuard(
+			context.Background(), "run-b1-role", "ts-b1-role",
+			models.MockStats{
+				ColdCacheCounted: true,
+				ColdCacheCrossTest: []models.ColdCacheNotice{
+					{Kind: models.PostgresV3, CallShape: "postgres|" + pollNorm, OwnerTest: "test-4", ServingTest: "test-5", MockName: "pg-role-t4"},
+				},
+			},
+			results,
+			map[string][]string{"pg-role-t4": {"test-4", "test-5"}},
+			nil, nil, nil, nil, &status,
+		)
+		if changed || len(models.ColdCacheNoiseBlocked(results[1])) != 0 {
+			t.Fatalf("same-role answer differing only by clock timestamp must allow noise learning, got changed=%v blocked=%+v", changed, models.ColdCacheNoiseBlocked(results[1]))
+		}
+	})
+
+	t.Run("different_answers_stay_blocked", func(t *testing.T) {
+		cols := []models.PostgresV3ColumnDescriptor{
+			{Name: "role", TypeOID: 25, Format: 0},
+			{Name: "checked_at", TypeOID: 1184, Format: 0},
+		}
+		mT4 := mkPoll("pg-role-admin", "acct-admin", t0, &models.PostgresV3Response{
+			RowDescription:  cols,
+			Rows:            []models.PostgresV3Cells{{{Value: "admin"}, {Value: t0}}},
+			CommandComplete: "SELECT 1",
+		})
+		mT5 := mkPoll("pg-role-viewer", "acct-viewer", t1, &models.PostgresV3Response{
+			RowDescription:  cols,
+			Rows:            []models.PostgresV3Cells{{{Value: "viewer"}, {Value: t1}}},
+			CommandComplete: "SELECT 1",
+		})
+		r := &Replayer{
+			logger:   zap.NewNop(),
+			mockDB:   &stubMockDBForGuard{filtered: []*models.Mock{mT4, mT5}},
+			reportDB: &stubReportDBForGuard{},
+			exact: &exactPlan{
+				owned: map[string][]string{
+					"test-4": {"pg-role-admin"},
+					"test-5": {"pg-role-viewer"},
+				},
+			},
+		}
+		results := []models.TestResult{
+			{TestCaseID: "test-4", Status: models.TestStatusPassed},
+			{TestCaseID: "test-5", Status: models.TestStatusFailed},
+		}
+		status := models.TestSetStatusFailed
+		changed := r.applyColdCacheNoiseGuard(
+			context.Background(), "run-b1-diff", "ts-b1-diff",
+			models.MockStats{
+				ColdCacheCounted: true,
+				ColdCacheCrossTest: []models.ColdCacheNotice{
+					{Kind: models.PostgresV3, CallShape: "postgres|" + pollNorm, OwnerTest: "test-4", ServingTest: "test-5", MockName: "pg-role-admin"},
+				},
+			},
+			results,
+			map[string][]string{"pg-role-admin": {"test-4", "test-5"}},
+			nil, nil, nil, nil, &status,
+		)
+		if !changed || len(models.ColdCacheNoiseBlocked(results[1])) != 1 {
+			t.Fatalf("different answers (admin vs viewer) must stay blocked, got changed=%v blocked=%+v", changed, models.ColdCacheNoiseBlocked(results[1]))
+		}
+	})
+}

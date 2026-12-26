@@ -1,16 +1,38 @@
 package models
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
+
+// ColdCacheClockEqualFunc reports whether two differing scalar values move
+// with the clock between askedAt and ownAt under the shared clock rule.
+type ColdCacheClockEqualFunc func(fieldName, askedVal string, askedAt time.Time, ownVal string, ownAt time.Time) bool
+
+var defaultColdCacheClockEqual atomic.Pointer[ColdCacheClockEqualFunc]
+
+// RegisterColdCacheClockEqual installs the process-wide shared clock-value
+// comparator (backed by dynamicval.MatchTimestamp) used by
+// EvaluateColdCacheNoiseGuard when ColdCacheNoiseGuardInput.ClockEqual is nil.
+func RegisterColdCacheClockEqual(fn ColdCacheClockEqualFunc) {
+	if fn == nil {
+		defaultColdCacheClockEqual.Store(nil)
+		return
+	}
+	f := fn
+	defaultColdCacheClockEqual.Store(&f)
+}
 
 // ColdCacheMockInfo describes a recording looked up by name when evaluating
 // whether a cross-test cold-cache READ hit left an own recording of the same
@@ -29,6 +51,7 @@ type ColdCacheNoiseGuardInput struct {
 	TestOwnedMocks  map[string][]string
 	ConsumedByTest  map[string]map[string]struct{}
 	ResolveMock     func(name string) (ColdCacheMockInfo, bool)
+	ClockEqual      ColdCacheClockEqualFunc
 }
 
 // ColdCacheNoiseFinding records one case where a call during TestCaseID was
@@ -138,6 +161,12 @@ func EvaluateColdCacheNoiseGuard(in ColdCacheNoiseGuardInput) map[string][]ColdC
 	resolve := in.ResolveMock
 	if resolve == nil {
 		resolve = func(string) (ColdCacheMockInfo, bool) { return ColdCacheMockInfo{}, false }
+	}
+	clockEqual := in.ClockEqual
+	if clockEqual == nil {
+		if fn := defaultColdCacheClockEqual.Load(); fn != nil {
+			clockEqual = *fn
+		}
 	}
 
 	unusedOwnCache := make(map[string][]string, len(in.TestOwnedMocks))
@@ -304,7 +333,10 @@ func EvaluateColdCacheNoiseGuard(in ColdCacheNoiseGuardInput) map[string][]ColdC
 				}
 
 				askedVal, recordedVal := MockRequestDiffLabels(askedInfo.Mock, ownInfo.Mock)
-				if askedVal == "" && recordedVal == "" && askedInfo.Mock != nil && ownInfo.Mock != nil && coldCacheRequestsEqual(askedInfo.Mock, ownInfo.Mock) {
+				if askedInfo.Mock != nil && ownInfo.Mock != nil && coldCacheRequestsEqual(askedInfo.Mock, ownInfo.Mock) {
+					continue
+				}
+				if askedInfo.Mock != nil && ownInfo.Mock != nil && coldCacheAnswersEqual(askedInfo.Mock, ownInfo.Mock, clockEqual) {
 					continue
 				}
 				seenFindings[fk] = struct{}{}
@@ -415,9 +447,15 @@ func coldCacheRequestsEqual(asked, own *Mock) bool {
 		return false
 	}
 	if asked.Spec.HTTPReq != nil && own.Spec.HTTPReq != nil {
+		if asked.Spec.HTTPReq.BodyRef != (BodyRef{}) || own.Spec.HTTPReq.BodyRef != (BodyRef{}) ||
+			asked.Spec.HTTPReq.BodyUndecoded || own.Spec.HTTPReq.BodyUndecoded ||
+			asked.Spec.HTTPReq.Binary != "" || own.Spec.HTTPReq.Binary != "" {
+			return false
+		}
 		if !strings.EqualFold(string(asked.Spec.HTTPReq.Method), string(own.Spec.HTTPReq.Method)) ||
 			asked.Spec.HTTPReq.URL != own.Spec.HTTPReq.URL ||
-			asked.Spec.HTTPReq.EffectiveBody() != own.Spec.HTTPReq.EffectiveBody() {
+			asked.Spec.HTTPReq.Body != own.Spec.HTTPReq.Body ||
+			!bytes.Equal(asked.Spec.HTTPReq.BodyRaw, own.Spec.HTTPReq.BodyRaw) {
 			return false
 		}
 		return equalColdCacheHTTPHeaders(asked.Spec.HTTPReq.Header, own.Spec.HTTPReq.Header)
@@ -426,14 +464,125 @@ func coldCacheRequestsEqual(asked, own *Mock) bool {
 		if aq.SQLNormalized != oq.SQLNormalized {
 			return false
 		}
-		av, ov := pgV3CellStrings(aq.BindValues), pgV3CellStrings(oq.BindValues)
-		al, ol := pgV3CellStrings(aq.Literals), pgV3CellStrings(oq.Literals)
-		return equalStringSlices(av, ov) && equalStringSlices(al, ol)
+		return rawPostgresV3CellsEqual(aq.BindValues, oq.BindValues) && rawPostgresV3CellsEqual(aq.Literals, oq.Literals)
 	}
-	if aq, oq := mysqlQueryText(asked), mysqlQueryText(own); aq != "" && oq != "" {
-		return aq == oq
+	if len(asked.Spec.MySQLRequests) > 0 && len(own.Spec.MySQLRequests) > 0 {
+		aq, oq := mysqlSQLIdentity(asked), mysqlSQLIdentity(own)
+		if aq == "" || oq == "" || aq != oq {
+			return false
+		}
+		ap, aHasP := mysqlRawParams(asked)
+		op, oHasP := mysqlRawParams(own)
+		if aHasP != oHasP {
+			return false
+		}
+		return rawMySQLParamsEqual(ap, op)
 	}
 	return false
+}
+
+// mysqlSQLIdentity returns the SQL text identifying a MySQL QueryPacket or
+// StmtExecutePacket (from packet SQL or recorded query metadata), or "" when
+// SQL identity cannot be verified (fail-closed).
+func mysqlSQLIdentity(m *Mock) string {
+	if q := mysqlQueryText(m); q != "" {
+		return q
+	}
+	if m == nil {
+		return ""
+	}
+	for _, req := range m.Spec.MySQLRequests {
+		switch req.PacketBundle.Message.(type) {
+		case *mysql.StmtExecutePacket, mysql.StmtExecutePacket:
+			if q := strings.TrimSpace(mysqlMetaSQL(req.Meta, m.Spec.Metadata)); q != "" {
+				return q
+			}
+		}
+	}
+	return ""
+}
+
+func rawPostgresV3CellsEqual(a, b PostgresV3Cells) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !rawColdCacheValueEqual(a[i].Value, b[i].Value) {
+			return false
+		}
+	}
+	return true
+}
+
+func mysqlRawParams(m *Mock) ([]mysql.Parameter, bool) {
+	if m == nil {
+		return nil, false
+	}
+	for _, req := range m.Spec.MySQLRequests {
+		switch pkt := req.PacketBundle.Message.(type) {
+		case *mysql.StmtExecutePacket:
+			if pkt != nil {
+				return pkt.Parameters, true
+			}
+		case mysql.StmtExecutePacket:
+			return pkt.Parameters, true
+		case *mysql.QueryPacket:
+			if pkt != nil && len(pkt.Parameters) > 0 {
+				return pkt.Parameters, true
+			}
+		case mysql.QueryPacket:
+			if len(pkt.Parameters) > 0 {
+				return pkt.Parameters, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func rawMySQLParamsEqual(a, b []mysql.Parameter) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Type != b[i].Type || a[i].Name != b[i].Name || a[i].Unsigned != b[i].Unsigned {
+			return false
+		}
+		if !rawColdCacheValueEqual(a[i].Value, b[i].Value) {
+			return false
+		}
+	}
+	return true
+}
+
+// rawColdCacheValueEqual compares two request parameter/cell values strictly
+// by Go type and raw bytes without display formatting or truncation.
+func rawColdCacheValueEqual(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if reflect.TypeOf(a) != reflect.TypeOf(b) {
+		return false
+	}
+	switch av := a.(type) {
+	case []byte:
+		return bytes.Equal(av, b.([]byte))
+	case PostgresV3CellRaw:
+		bv := b.(PostgresV3CellRaw)
+		return av.Format == bv.Format && bytes.Equal(av.Bytes, bv.Bytes)
+	case *PostgresV3CellRaw:
+		bv := b.(*PostgresV3CellRaw)
+		if av == nil || bv == nil {
+			return av == bv
+		}
+		return av.Format == bv.Format && bytes.Equal(av.Bytes, bv.Bytes)
+	case time.Time:
+		return av.Equal(b.(time.Time))
+	default:
+		return reflect.DeepEqual(a, b)
+	}
 }
 
 func equalColdCacheHTTPHeaders(a, b map[string]string) bool {
