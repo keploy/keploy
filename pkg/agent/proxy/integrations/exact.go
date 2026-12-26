@@ -25,6 +25,22 @@ func ExactServing(db MockMemDb) bool {
 	return ok && es.ExactServing()
 }
 
+// MockReplaySessionReader is an optional MockMemDb capability reporting
+// whether the active session is `keploy mock replay`. Set from the session
+// (never from an environment variable). Every MockMemDb wrapper that forwards
+// matching or value-judge calls to its underlying store must forward it.
+type MockReplaySessionReader interface {
+	MockReplaySession() bool
+}
+
+// MockReplaySession reports whether db belongs to a `keploy mock replay`
+// session. Returns false when db is nil or does not implement
+// MockReplaySessionReader.
+func MockReplaySession(db MockMemDb) bool {
+	r, ok := db.(MockReplaySessionReader)
+	return ok && r.MockReplaySession()
+}
+
 // ExactMatchingReader is an optional MockMemDb capability: a store that can
 // enforce exact request matching (refusing fuzzy or similarity fallbacks)
 // even when no per-test exact view is armed (for example during keploy mock

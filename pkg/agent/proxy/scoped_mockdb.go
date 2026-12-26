@@ -2436,10 +2436,26 @@ func (s *scopedMockDb) OutsideUsedBetween(name string) bool {
 	return integrations.OutsideUsedBetween(s.MockMemDb, name)
 }
 
+// MockReplaySession implements integrations.MockReplaySessionReader.
+// A live-starts or worker-scoped view belongs to `keploy mock replay`;
+// pass-through test seams forward to the underlying MockMemDb.
+func (s *scopedMockDb) MockReplaySession() bool {
+	if s == nil {
+		return false
+	}
+	if s.live || s.src != nil {
+		return true
+	}
+	return integrations.MockReplaySession(s.MockMemDb)
+}
+
 // ColdCacheReadPool implements integrations.ColdCacheReadPoolReader on
 // scopedMockDb.
 func (s *scopedMockDb) ColdCacheReadPool(kind models.Kind, keys []string) (integrations.ColdCacheSet, bool) {
 	if s == nil || s.MockMemDb == nil || len(keys) == 0 || integrations.IsColdCacheDisallowedKind(kind) {
+		return integrations.ColdCacheSet{}, false
+	}
+	if integrations.MockReplaySession(s.MockMemDb) {
 		return integrations.ColdCacheSet{}, false
 	}
 	if s.passThrough() {
@@ -2491,4 +2507,5 @@ var (
 	_ integrations.ColdCacheReadPoolReader  = (*scopedMockDb)(nil)
 	_ integrations.ColdCacheReadRecorder    = (*scopedMockDb)(nil)
 	_ integrations.OutsideUsedBetweenReader = (*scopedMockDb)(nil)
+	_ integrations.MockReplaySessionReader  = (*scopedMockDb)(nil)
 )
