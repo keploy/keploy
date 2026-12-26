@@ -173,6 +173,13 @@ type exactPlan struct {
 	// key, deriving LifetimeSession) owned only by deleted or unselected tests
 	// so surviving tests keep released session-pool parity under strict matching.
 	legacyUntaggedCands []string
+	// legacySession holds pre-lifetime-tag implicit-session recordings (no
+	// metadata.lifetime key, deriving LifetimeSession in default mode) staged
+	// once per set in ExactServing.Worker with Place "" and Optional true so
+	// late between-test and cross-window calls match their exact recording as
+	// in released Keploy without per-test disk reloads or mutating p.owned.
+	legacySession    []models.MockEntry
+	legacySessionSet map[string]bool
 	// timelessCands holds unowned data-plane recordings without timestamps in
 	// recorded order when all data-plane recordings of the set lack timestamps
 	// (timeless_mappings.go). Served via models.ExactServing.Concurrent to
@@ -847,13 +854,23 @@ func (p *exactPlan) stagedOwners() map[string]string {
 }
 
 // staged is the worker scope the agent stages: the entries of the mocks it
-// holds, in order.
+// holds, in order, plus any pre-lifetime-tag implicit-session recordings
+// staged once per set in default mode.
 func (p *exactPlan) staged() []models.MockEntry {
 	if p == nil {
 		return nil
 	}
 	var out []models.MockEntry
 	for _, e := range p.worker {
+		if !p.unheld[e.Name] {
+			if p.legacySessionSet[e.Name] {
+				e.Place = ""
+				e.Optional = true
+			}
+			out = append(out, e)
+		}
+	}
+	for _, e := range p.legacySession {
 		if !p.unheld[e.Name] {
 			out = append(out, e)
 		}

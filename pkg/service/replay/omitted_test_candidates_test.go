@@ -117,8 +117,7 @@ func (a *realExactHTTPInstr) StoreMocks(ctx context.Context, filtered, unfiltere
 			return nil
 		})
 	}
-	a.mm.SetFilteredMocks(filtered)
-	a.mm.SetUnFilteredMocks(unfiltered)
+	a.mm.SetMocksWithWindow(filtered, unfiltered, models.BaseTime, time.Now())
 	return nil
 }
 

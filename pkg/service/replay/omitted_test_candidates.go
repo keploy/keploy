@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -25,7 +26,7 @@ import (
 //   - An omitted test that legitimately made no outgoing call stays green even
 //     if a background worker or start-up call landed inside its window, and
 //     the mock stays in the pool for outside-test calls.
-//   - Tests explicitly listed in mappings.yaml (including empty entries) and
+//   - Tests explicitly listed in mappings.yaml with non-empty entries and
 //     sets without omitted tests are completely unchanged.
 func (r *Replayer) planOmittedTestCandidates(
 	testSetID string,
@@ -36,9 +37,11 @@ func (r *Replayer) planOmittedTestCandidates(
 	recordedWith []string,
 	stored ...[]*models.Mock,
 ) {
-	if r.exact == nil ||
-		slices.Contains(recordedWith, models.RecordedWithS12Routing) ||
-		!r.agentServesConcurrent() {
+	if r.exact == nil || slices.Contains(recordedWith, models.RecordedWithS12Routing) {
+		return
+	}
+	r.planLegacyImplicitSessionWorker(excluded, stored...)
+	if !r.agentServesConcurrent() {
 		return
 	}
 	r.planLegacyUntaggedOrphanCandidates(testSetID, testCases, excluded, stored...)
@@ -191,12 +194,94 @@ func (r *Replayer) planOmittedTestCandidates(
 	}
 }
 
+// isLegacyImplicitSessionMock reports whether mk is a pre-lifetime-tag
+// data-plane recording (no metadata.lifetime key, not explicitly tagged config
+// or connection) that DeriveLifetime promotes to LifetimeSession by kind
+// fallback (e.g. pre-15-Oct HTTP, HTTP/2, MySQL, Generic recordings).
+// Recordings with a stated metadata.lifetime or non-session kinds (such as
+// PostgresV3, Redis, MongoDB) return false.
+func isLegacyImplicitSessionMock(mk *models.Mock) bool {
+	if mk == nil || mk.Name == "" || mk.StatesLifetime() || mk.TestModeInfo.IsFiltered {
+		return false
+	}
+	if mk.OutsideTestScopes() || mk.IsAsync() || models.WindowBound(mk.Kind) ||
+		models.IsMessageDelivery(mk) || models.IsCarryOver(mk) || models.IsAnswerPlaced(mk) {
+		return false
+	}
+	if mk.Spec.Metadata != nil {
+		switch mk.Spec.Metadata["type"] {
+		case "config", "connection":
+			return false
+		}
+	}
+	lt := mk.TestModeInfo.Lifetime
+	if !mk.TestModeInfo.LifetimeDerived {
+		cp := *mk
+		cp.DeriveLifetime()
+		lt = cp.TestModeInfo.Lifetime
+	}
+	return lt == models.LifetimeSession
+}
+
+// planLegacyImplicitSessionWorker stages pre-lifetime-tag implicit-session
+// recordings (no metadata.lifetime key, deriving LifetimeSession in default
+// mode) once per set via exactPlan.legacySession (Place "", Optional true)
+// without mutating r.exact.owned or r.exact.worker. In default mode
+// (!provenswitch.On()), released Keploy serves all such recordings from the
+// shared session pool so late post-answer calls whose recorded timestamps
+// landed in a later test window or an unreached gap still match their own
+// exact recording. Recordings that state metadata.lifetime and runs under
+// KEPLOY_PROVEN=1 are completely unchanged.
+func (r *Replayer) planLegacyImplicitSessionWorker(
+	excluded map[string]bool,
+	stored ...[]*models.Mock,
+) {
+	if r == nil || r.exact == nil || provenswitch.On() {
+		return
+	}
+	seen := make(map[string]bool)
+	var entries []models.MockEntry
+	var legacySet map[string]bool
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk == nil || mk.Name == "" || seen[mk.Name] {
+				continue
+			}
+			seen[mk.Name] = true
+			if excluded[mk.Name] || r.exact.answerPlaced[mk.Name] || !isLegacyImplicitSessionMock(mk) {
+				continue
+			}
+			if legacySet == nil {
+				legacySet = make(map[string]bool)
+			}
+			legacySet[mk.Name] = true
+			if r.exact.isWorker(mk.Name) {
+				continue
+			}
+			entries = append(entries, models.MockEntry{
+				Name:     mk.Name,
+				Kind:     string(mk.Kind),
+				Optional: true,
+			})
+		}
+	}
+	if len(legacySet) == 0 {
+		return
+	}
+	r.exact.legacySessionSet = legacySet
+	if len(entries) > 0 {
+		r.exact.legacySession = entries
+	}
+}
+
 // planLegacyUntaggedOrphanCandidates attaches pre-lifetime-tag recordings
 // (no metadata.lifetime key, deriving LifetimeSession in released keploy)
 // owned solely by deleted or unselected tests as non-required Concurrent
 // candidates for surviving tests under strict matching. Recordings with a
 // stated metadata.lifetime or owned by any test running in this pass are
-// untouched.
+// untouched. When planLegacyImplicitSessionWorker already stages a recording
+// once per set in default mode, it is skipped here to avoid per-test disk
+// reloads.
 func (r *Replayer) planLegacyUntaggedOrphanCandidates(
 	testSetID string,
 	testCases []*models.TestCase,
@@ -258,7 +343,7 @@ func (r *Replayer) planLegacyUntaggedOrphanCandidates(
 				continue
 			}
 			seen[mk.Name] = true
-			if excluded[mk.Name] || r.exact.isWorker(mk.Name) || r.exact.answerPlaced[mk.Name] {
+			if excluded[mk.Name] || r.exact.isWorker(mk.Name) || r.exact.answerPlaced[mk.Name] || r.exact.legacySessionSet[mk.Name] {
 				continue
 			}
 			if strings.TrimSpace(mk.Spec.Metadata[models.MetadataLifetimeKey]) != "" {
