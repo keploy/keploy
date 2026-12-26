@@ -169,6 +169,7 @@ func (h *HTTP) decompressLiveRequestBody(
 		}
 		if slack >= n {
 			slack -= n
+			l.MarkProgress()
 			return true
 		}
 		need := n - slack
@@ -559,9 +560,7 @@ func (h *HTTP) serveOneRequest(
 					zap.Int("raw_bytes", len(input.body)))
 			}
 		} else {
-			stopDecKeepAlive := activeLease.KeepAlive(ctx)
 			decoded, decErr := h.decompressLiveRequestBody(ctx, clientConn, budget, &activeLease, enc, input.body)
-			stopDecKeepAlive()
 			if decErr != nil {
 				if errors.Is(decErr, errClientGone) {
 					h.Logger.Debug("the client left while waiting to decode its http request body", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
@@ -833,14 +832,6 @@ func (h *HTTP) serveOneRequest(
 		// matching, excusals, and mismatch reporting.
 		exactForCall = httpStoreExactMatching(mockDb)
 	)
-	// Keep the replay-budget progress timestamp fresh while local CPU-bound
-	// matching runs on a large (>smallBypass) request whose body has already
-	// been completely read from the client. Stopped immediately after matching
-	// (and on any early return) so network reads and response writes retain
-	// their normal deadlock-recovery semantics.
-	stopMatchKeepAlive := activeLease.KeepAlive(reqCtx)
-	defer stopMatchKeepAlive()
-
 	switch {
 	case provenswitch.ExactMatching() && opts.Learn && !integrations.LearnEnded(mockDb):
 		// Record's full round: the learn step decides every request
@@ -1214,8 +1205,6 @@ func (h *HTTP) serveOneRequest(
 		}
 	}
 
-	stopMatchKeepAlive()
-
 	// The recording matched is named, not dumped: its credentials and
 	// body are the application's content too, and the test set holds it.
 	if ce := h.Logger.Check(zap.DebugLevel, "after matching the http request"); ce != nil {
@@ -1521,6 +1510,7 @@ func (h *HTTP) serveOneRequest(
 			reportFieldExcusals(reqCtx, input, stub, hdrExcusals, fieldExcusals, call)
 		}
 	}
+	activeLease.MarkProgress()
 
 	// A once series' first recording begins its chain on this
 	// connection, and the recording the chain named carries it on

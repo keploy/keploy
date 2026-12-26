@@ -873,6 +873,12 @@ func TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod(t *testing.T) {
 	// Use strict 64 MiB byte budget so 2 x 32 MiB fills 100% of the budget,
 	// deterministically regressing the converter->PUT deadlock across 4 workers.
 	budget := integrations.NewReplayBudget(resolved.InFlightBytes, resolved.SpillThresholdBytes)
+	if raceDetectorEnabled {
+		// Under -race, matching two 32 MiB JSON bodies can exceed the 1s
+		// default stall timeout without stalling; keep the 64 MiB byte cap
+		// strict while giving -race headroom.
+		budget.SetStallTimeout(5 * time.Second)
+	}
 	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), budget), 45*time.Second)
 	defer cancel()
 
@@ -1053,4 +1059,315 @@ func TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod(t *testing.T) {
 	if got := budget.InUseBytes(); got != 0 {
 		t.Fatalf("final InUseBytes = %d, want 0", got)
 	}
+}
+
+func TestHTTPReplayBudgetStuckClientAndCompressedSoloNeverDeadlock(t *testing.T) {
+	const (
+		podBytes   = int64(512 << 20)
+		budgetCap  = int64(64 << 20)
+		reqBytes   = 32 << 20
+		smallChunk = 1024
+	)
+
+	t.Run("stuck_client_plus_three_normal_clients_stay_within_64mib", func(t *testing.T) {
+		resolved := resolveReplayBudgetForLimit(config.ReplayBudgetConfig{}, podBytes)
+		if resolved.InFlightBytes != budgetCap {
+			t.Fatalf("resolved InFlightBytes = %d, want %d", resolved.InFlightBytes, budgetCap)
+		}
+
+		const nNormal = 3
+		baseTime := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		normalBody := `{"kind":"normal","pad":"` + strings.Repeat("n", reqBytes-30) + `"}`
+		var mocks []*models.Mock
+		for i := 0; i < nNormal; i++ {
+			mocks = append(mocks, makeHTTPReplayMock(
+				fmt.Sprintf("normal-%d", i),
+				fmt.Sprintf("/normal/%d", i),
+				normalBody,
+				fmt.Sprintf(`{"ok":true,"worker":%d}`, i),
+				"",
+				len(normalBody),
+				baseTime.Add(time.Duration(i)*time.Second),
+			))
+		}
+
+		mm := NewMockManager(nil, zap.NewNop())
+		mm.SetUnFilteredMocks(mocks)
+
+		budget := integrations.NewReplayBudget(resolved.InFlightBytes, resolved.SpillThresholdBytes)
+		if raceDetectorEnabled {
+			budget.SetStallTimeout(5 * time.Second)
+		}
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), budget), 45*time.Second)
+		defer cancel()
+
+		var peakInUse atomic.Int64
+		stopSample := make(chan struct{})
+		sampleDone := make(chan struct{})
+		go func() {
+			defer close(sampleDone)
+			for {
+				select {
+				case <-stopSample:
+					return
+				default:
+					cur := budget.InUseBytes()
+					for {
+						prev := peakInUse.Load()
+						if cur <= prev || peakInUse.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}()
+
+		// Stuck client declares a 32 MiB body, sends only 1 KiB, and stops
+		// sending forever (never closes until the test releases it).
+		stuckC, stuckS := net.Pipe()
+		stuckDone := make(chan error, 1)
+		go func() {
+			stuckDone <- httpint.New(zap.NewNop()).MockOutgoing(ctx, stuckS, &models.ConditionalDstCfg{Addr: "upstream:80"}, mm, models.OutgoingOptions{})
+		}()
+		stuckHead := fmt.Sprintf("POST /stuck HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", reqBytes)
+		if _, err := io.WriteString(stuckC, stuckHead+strings.Repeat("x", smallChunk)); err != nil {
+			t.Fatalf("write stuck prefix: %v", err)
+		}
+
+		// Wait until the stuck client has acquired its 32 MiB lease.
+		waitDeadline := time.Now().Add(5 * time.Second)
+		for budget.InUseBytes() < reqBytes {
+			if time.Now().After(waitDeadline) {
+				_ = stuckC.Close()
+				<-stuckDone
+				close(stopSample)
+				<-sampleDone
+				t.Fatalf("stuck client did not acquire 32 MiB lease (inUse=%d)", budget.InUseBytes())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Three normal 32 MiB clients run concurrently while the stuck client
+		// stays paused mid-body. All three must finish 200 OK within <= 64 MiB.
+		var wg sync.WaitGroup
+		for i := 0; i < nNormal; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				c, s := net.Pipe()
+				done := make(chan error, 1)
+				go func() {
+					done <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s, &models.ConditionalDstCfg{Addr: "upstream:80"}, mm, models.OutgoingOptions{})
+				}()
+				reqHead := fmt.Sprintf("POST /normal/%d HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", idx, len(normalBody))
+				writeErr := make(chan error, 1)
+				go func() {
+					if _, err := io.WriteString(c, reqHead); err != nil {
+						writeErr <- err
+						return
+					}
+					_, err := io.WriteString(c, normalBody)
+					writeErr <- err
+				}()
+				if err := <-writeErr; err != nil {
+					t.Errorf("normal worker %d write: %v", idx, err)
+					_ = c.Close()
+					<-done
+					return
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+				if err != nil {
+					t.Errorf("normal worker %d read resp: %v", idx, err)
+					_ = c.Close()
+					<-done
+					return
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				want := fmt.Sprintf(`{"ok":true,"worker":%d}`, idx)
+				if resp.StatusCode != 200 || string(body) != want {
+					t.Errorf("normal worker %d got %d %q, want 200 %q", idx, resp.StatusCode, string(body), want)
+				}
+				_ = c.Close()
+				<-done
+			}(i)
+		}
+		wg.Wait()
+
+		// Now close the stuck client and verify its lease returns cleanly.
+		_ = stuckC.Close()
+		<-stuckDone
+		close(stopSample)
+		<-sampleDone
+
+		if peak := peakInUse.Load(); peak > budgetCap {
+			t.Fatalf("peak InUseBytes = %d MiB, want <= %d MiB", peak>>20, budgetCap>>20)
+		}
+		if got := budget.InUseBytes(); got != 0 {
+			t.Fatalf("final InUseBytes = %d, want 0", got)
+		}
+	})
+
+	t.Run("stuck_client_plus_compressed_grow_solo_never_deadlocks", func(t *testing.T) {
+		// Regression test: if a compressed request holds >smallBypass and waits
+		// in decompressLiveRequestBody -> GrowOrAcquireSolo while another 32 MiB
+		// client is stuck mid-body, no background timer may keep lastProgress
+		// alive and prevent stall-timeout recovery.
+		const (
+			plainBytes  = 36 << 20
+			tightBudget = int64(34 << 20)
+		)
+		baseTime := time.Date(2026, 12, 26, 12, 10, 0, 0, time.UTC)
+
+		plainJSON := `{"kind":"comp","data":"` + strings.Repeat("a", plainBytes-30) + `"}`
+		var gzBuf bytes.Buffer
+		gzw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
+		if err != nil {
+			t.Fatalf("gzip writer: %v", err)
+		}
+		if _, err := io.WriteString(gzw, plainJSON); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+		if err := gzw.Close(); err != nil {
+			t.Fatalf("gzip close: %v", err)
+		}
+		gzWire := gzBuf.Bytes()
+
+		normalSmall := `{"kind":"ok","pad":"` + strings.Repeat("b", (2<<20)-30) + `"}`
+		mocks := []*models.Mock{
+			makeHTTPReplayMock("comp-0", "/comp", plainJSON, `{"comp":true}`, "gzip", len(gzWire), baseTime),
+			makeHTTPReplayMock("norm-0", "/norm/0", normalSmall, `{"norm":0}`, "", len(normalSmall), baseTime.Add(time.Second)),
+			makeHTTPReplayMock("norm-1", "/norm/1", normalSmall, `{"norm":1}`, "", len(normalSmall), baseTime.Add(2*time.Second)),
+		}
+
+		mm := NewMockManager(nil, zap.NewNop())
+		mm.SetUnFilteredMocks(mocks)
+
+		budget := integrations.NewReplayBudget(tightBudget, 4<<20)
+		budget.SetStallTimeout(150 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), budget), 20*time.Second)
+		defer cancel()
+
+		// Stuck client holds 32 MiB mid-body forever.
+		stuckC, stuckS := net.Pipe()
+		stuckDone := make(chan error, 1)
+		go func() {
+			stuckDone <- httpint.New(zap.NewNop()).MockOutgoing(ctx, stuckS, &models.ConditionalDstCfg{Addr: "upstream:80"}, mm, models.OutgoingOptions{})
+		}()
+		stuckHead := fmt.Sprintf("POST /stuck2 HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", reqBytes)
+		if _, err := io.WriteString(stuckC, stuckHead+strings.Repeat("z", smallChunk)); err != nil {
+			t.Fatalf("write stuck2 prefix: %v", err)
+		}
+		waitDeadline := time.Now().Add(5 * time.Second)
+		for budget.InUseBytes() < reqBytes {
+			if time.Now().After(waitDeadline) {
+				_ = stuckC.Close()
+				<-stuckDone
+				t.Fatalf("stuck2 did not acquire 32 MiB lease (inUse=%d)", budget.InUseBytes())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			c, s := net.Pipe()
+			done := make(chan error, 1)
+			go func() {
+				done <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s, &models.ConditionalDstCfg{Addr: "upstream:80"}, mm, models.OutgoingOptions{})
+			}()
+			head := fmt.Sprintf("POST /comp HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(gzWire))
+			writeErr := make(chan error, 1)
+			go func() {
+				if _, err := io.WriteString(c, head); err != nil {
+					writeErr <- err
+					return
+				}
+				_, err := c.Write(gzWire)
+				writeErr <- err
+			}()
+			if err := <-writeErr; err != nil {
+				t.Errorf("comp write: %v", err)
+				_ = c.Close()
+				<-done
+				return
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+			if err != nil {
+				t.Errorf("comp read resp: %v", err)
+				_ = c.Close()
+				<-done
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != 200 || string(body) != `{"comp":true}` {
+				t.Errorf("comp resp = %d %q, want 200 {\"comp\":true}", resp.StatusCode, string(body))
+			}
+			_ = c.Close()
+			<-done
+		}()
+		for i := 0; i < 2; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				c, s := net.Pipe()
+				done := make(chan error, 1)
+				go func() {
+					done <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s, &models.ConditionalDstCfg{Addr: "upstream:80"}, mm, models.OutgoingOptions{})
+				}()
+				head := fmt.Sprintf("POST /norm/%d HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", idx, len(normalSmall))
+				writeErr := make(chan error, 1)
+				go func() {
+					if _, err := io.WriteString(c, head); err != nil {
+						writeErr <- err
+						return
+					}
+					_, err := io.WriteString(c, normalSmall)
+					writeErr <- err
+				}()
+				if err := <-writeErr; err != nil {
+					t.Errorf("norm %d write: %v", idx, err)
+					_ = c.Close()
+					<-done
+					return
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+				if err != nil {
+					t.Errorf("norm %d read resp: %v", idx, err)
+					_ = c.Close()
+					<-done
+					return
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				want := fmt.Sprintf(`{"norm":%d}`, idx)
+				if resp.StatusCode != 200 || string(body) != want {
+					t.Errorf("norm %d resp = %d %q, want 200 %q", idx, resp.StatusCode, string(body), want)
+				}
+				_ = c.Close()
+				<-done
+			}(i)
+		}
+
+		finished := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(finished)
+		}()
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			_ = stuckC.Close()
+			<-stuckDone
+			t.Fatalf("compressed + normal clients deadlocked behind stuck client: %v", ctx.Err())
+		}
+
+		_ = stuckC.Close()
+		<-stuckDone
+		if got := budget.InUseBytes(); got != 0 {
+			t.Fatalf("final InUseBytes = %d, want 0", got)
+		}
+	})
 }

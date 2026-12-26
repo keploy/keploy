@@ -646,65 +646,15 @@ func (l *ReplayBudgetLease) MarkProgress() {
 	b.mu.Unlock()
 }
 
-func noopKeepAlive() {}
-
-// KeepAlive marks progress periodically while the lease holder executes local
-// CPU-bound work (decompression or mock matching) after the request payload
-// has been completely read from the client. It prevents the stall-timeout
-// fallback from admitting waiters over budget during legitimate heavy matching
-// under CPU contention or -race while preserving deadlock recovery during
-// network reads. Call the returned stop function as soon as the CPU phase
-// ends; safe on nil leases and safe to call multiple times.
-func (l *ReplayBudgetLease) KeepAlive(ctx context.Context) func() {
-	if l == nil || l.budget == nil {
-		return noopKeepAlive
+// SetStallTimeout overrides the deadlock-recovery stall timeout on b.
+// Non-positive durations are ignored and leave DefaultReplayStallTimeout.
+func (b *ReplayBudget) SetStallTimeout(d time.Duration) {
+	if b == nil || d <= 0 {
+		return
 	}
-	b := l.budget
 	b.mu.Lock()
-	if l.released || (l.held == 0 && !l.soloHeld) {
-		b.mu.Unlock()
-		return noopKeepAlive
-	}
-	stall := b.effectiveStallTimeoutLocked()
-	b.lastProgress = time.Now()
+	b.stallTimeout = d
 	b.mu.Unlock()
-
-	interval := stall / 3
-	if interval < 5*time.Millisecond {
-		interval = 5 * time.Millisecond
-	}
-	if interval > 250*time.Millisecond {
-		interval = 250 * time.Millisecond
-	}
-
-	stopCh := make(chan struct{})
-	doneCh := make(chan struct{})
-	var stopOnce sync.Once
-	go func() {
-		defer close(doneCh)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		var ctxDone <-chan struct{}
-		if ctx != nil {
-			ctxDone = ctx.Done()
-		}
-		for {
-			select {
-			case <-stopCh:
-				return
-			case <-ctxDone:
-				return
-			case <-ticker.C:
-				l.MarkProgress()
-			}
-		}
-	}()
-	return func() {
-		stopOnce.Do(func() {
-			close(stopCh)
-			<-doneCh
-		})
-	}
 }
 
 // TryAcquireInitial reserves bytes into a deferred 0-byte lease without
