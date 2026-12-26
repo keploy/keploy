@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -146,6 +147,133 @@ type shownExtra struct {
 	merged       []*models.Mock
 	mergedDelGen uint64
 	hasCursor    bool
+	base         *sharedShownEntry
+}
+
+// sharedShownKey identifies the immutable cross-view inputs to extraLocked and
+// shownOf (everything except a view's per-test holds/sourcesReplaced).
+type sharedShownKey struct {
+	tree      *TreeDb
+	ix        *integrations.MockIndex
+	key       string
+	gen       uint64
+	inTest    bool
+	worker    *reachedWorker
+	bg        *backgroundState
+	startup   *backgroundInstall
+	declared  *poolSlice
+	poolSlice *poolSlice
+}
+
+type sharedShownEntry struct {
+	extra        []keyedEntry
+	merged       []*models.Mock
+	mergedDelGen uint64
+	hasCursor    bool
+}
+
+type bgOrderKey struct {
+	ptr        **models.Mock
+	n          int
+	worker     *reachedWorker
+	cutoffNano int64
+	cutoffZero bool
+}
+
+const maxSharedShownEntries = 64
+
+// sharedShownCache caches view-independent shown slices, reusable unions, and
+// background-ordered slices across exactView installs on a MockManager so test
+// borders do not rebuild O(N) outside-pool slices when the staged trees and
+// pool/worker/background inputs are unchanged.
+type sharedShownCache struct {
+	mu       sync.RWMutex
+	entries  map[sharedShownKey]*sharedShownEntry
+	unions   map[reusableUnionKey]reusableUnionEntry
+	bgOrders map[bgOrderKey][]*models.Mock
+}
+
+func (c *sharedShownCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.entries = nil
+	c.unions = nil
+	c.bgOrders = nil
+	c.mu.Unlock()
+}
+
+func (c *sharedShownCache) getEntry(k sharedShownKey) *sharedShownEntry {
+	c.mu.RLock()
+	e := c.entries[k]
+	c.mu.RUnlock()
+	return e
+}
+
+func (c *sharedShownCache) putEntry(k sharedShownKey, extra []keyedEntry) *sharedShownEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing := c.entries[k]; existing != nil {
+		return existing
+	}
+	if c.entries == nil || len(c.entries) >= maxSharedShownEntries {
+		c.entries = make(map[sharedShownKey]*sharedShownEntry, 8)
+	}
+	e := &sharedShownEntry{extra: extra}
+	c.entries[k] = e
+	return e
+}
+
+func (c *sharedShownCache) getMerged(e *sharedShownEntry, delGen uint64) ([]*models.Mock, bool) {
+	c.mu.RLock()
+	if e.merged != nil && e.mergedDelGen == delGen {
+		m, hc := e.merged, e.hasCursor
+		c.mu.RUnlock()
+		return m, hc
+	}
+	c.mu.RUnlock()
+	return nil, false
+}
+
+func (c *sharedShownCache) setMerged(e *sharedShownEntry, delGen uint64, merged []*models.Mock, hasCursor bool) {
+	c.mu.Lock()
+	e.merged = merged
+	e.mergedDelGen = delGen
+	e.hasCursor = hasCursor
+	c.mu.Unlock()
+}
+
+func (c *sharedShownCache) getUnion(k reusableUnionKey) (reusableUnionEntry, bool) {
+	c.mu.RLock()
+	u, ok := c.unions[k]
+	c.mu.RUnlock()
+	return u, ok
+}
+
+func (c *sharedShownCache) putUnion(k reusableUnionKey, u reusableUnionEntry) {
+	c.mu.Lock()
+	if c.unions == nil || len(c.unions) >= maxSharedShownEntries {
+		c.unions = make(map[reusableUnionKey]reusableUnionEntry, 8)
+	}
+	c.unions[k] = u
+	c.mu.Unlock()
+}
+
+func (c *sharedShownCache) getBgOrder(k bgOrderKey) ([]*models.Mock, bool) {
+	c.mu.RLock()
+	o, ok := c.bgOrders[k]
+	c.mu.RUnlock()
+	return o, ok
+}
+
+func (c *sharedShownCache) putBgOrder(k bgOrderKey, ordered []*models.Mock) {
+	c.mu.Lock()
+	if c.bgOrders == nil || len(c.bgOrders) >= maxSharedShownEntries {
+		c.bgOrders = make(map[bgOrderKey][]*models.Mock, 8)
+	}
+	c.bgOrders[k] = ordered
+	c.mu.Unlock()
 }
 
 // showsStatic is shows less the spends: what the view shows of mk for what mk
@@ -249,20 +377,62 @@ func (v *exactView) spentIn(name string) bool {
 	return spent
 }
 
-// extraLocked returns what v shows of p.rest, the part of db's entries under
-// key that are not protocol-phase, at db's generation gen, built on its first
-// use at that generation. db.mu must be held, for reading at least.
-//
-// The view's names are few beside the set (its worker scope and its pool), so
-// it looks each one up in p.byName rather than examining p.rest, unless rest
-// is the smaller.
-func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key string, p *keyPart, gen uint64) []keyedEntry {
-	at := shownAt{db, ix, key}
-	v.shownMu.Lock()
-	defer v.shownMu.Unlock()
-	if s := v.shown[at]; s != nil && s.gen == gen {
-		return s.extra
+// sharesRestBase is sharesRest excluding v.sourcesReplaced (the part shared
+// identically across views with the same sharedShownKey).
+func (v *exactView) sharesRestBase(mk *models.Mock) bool {
+	if v.isWorker(mk.Name) {
+		return true
 	}
+	if v.test != "" && v.startupOwned(mk.Name) {
+		return false
+	}
+	if v.test != "" {
+		return v.declaredInPool(mk) || v.bg.inPool(mk.Name) && !mk.IsAsync()
+	}
+	if _, ok := v.pool[mk.Name]; ok {
+		return true
+	}
+	return v.bg.inPool(mk.Name) && !mk.IsAsync()
+}
+
+func (v *exactView) excludesFromBase(p *keyPart) bool {
+	for name := range v.index {
+		if len(p.byName[name]) > 0 {
+			return true
+		}
+	}
+	for name := range v.sourcesReplaced {
+		if len(p.byName[name]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *exactView) sharedKey(db *TreeDb, ix *integrations.MockIndex, key string, gen uint64) sharedShownKey {
+	var startup *backgroundInstall
+	if v.bgInstallPtr != nil {
+		startup = v.bgInstallPtr.Load().at(v.installed.Epoch)
+	}
+	var ps *poolSlice
+	if v.test == "" {
+		ps = v.poolSlice
+	}
+	return sharedShownKey{
+		tree:      db,
+		ix:        ix,
+		key:       key,
+		gen:       gen,
+		inTest:    v.test != "",
+		worker:    v.workerPtr,
+		bg:        v.bg,
+		startup:   startup,
+		declared:  v.declared,
+		poolSlice: ps,
+	}
+}
+
+func (v *exactView) buildExtraEntries(p *keyPart, keep func(*models.Mock) bool) []keyedEntry {
 	shownBuilds.Add(1)
 	var pool, bgPool, declared map[string]struct{}
 	if v.test != "" {
@@ -297,18 +467,79 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 		slices.Sort(pos)
 		pos = slices.Compact(pos)
 		for _, i := range pos {
-			if e := p.rest[i]; v.showsStaticRest(e.mk) {
+			if e := p.rest[i]; keep(e.mk) {
 				extra = append(extra, e)
 			}
 		}
 	} else {
 		keyedExamined.Add(uint64(len(p.rest)))
 		for _, e := range p.rest {
-			if v.showsStaticRest(e.mk) {
+			if keep(e.mk) {
 				extra = append(extra, e)
 			}
 		}
 	}
+	return extra
+}
+
+// extraLocked returns what v shows of p.rest, the part of db's entries under
+// key that are not protocol-phase, at db's generation gen, built on its first
+// use at that generation. db.mu must be held, for reading at least.
+//
+// The view's names are few beside the set (its worker scope and its pool), so
+// it looks each one up in p.byName rather than examining p.rest, unless rest
+// is the smaller.
+func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key string, p *keyPart, gen uint64) []keyedEntry {
+	at := shownAt{db, ix, key}
+	v.shownMu.Lock()
+	if s := v.shown[at]; s != nil && s.gen == gen {
+		extra := s.extra
+		v.shownMu.Unlock()
+		return extra
+	}
+	v.shownMu.Unlock()
+
+	if v.sharedShown != nil && (v.test != "" || v.poolSlice != nil || len(v.pool) == 0) {
+		sk := v.sharedKey(db, ix, key, gen)
+		base := v.sharedShown.getEntry(sk)
+		if base == nil {
+			baseExtra := v.buildExtraEntries(p, v.sharesRestBase)
+			base = v.sharedShown.putEntry(sk, baseExtra)
+		}
+		var extra []keyedEntry
+		var baseRef *sharedShownEntry
+		if !v.excludesFromBase(p) {
+			extra = base.extra
+			baseRef = base
+		} else {
+			extra = make([]keyedEntry, 0, len(base.extra))
+			for _, e := range base.extra {
+				if !v.holds(e.mk.Name) {
+					if _, gone := v.sourcesReplaced[e.mk.Name]; !gone {
+						extra = append(extra, e)
+					}
+				}
+			}
+		}
+		v.shownMu.Lock()
+		if v.shown == nil {
+			v.shown = map[shownAt]*shownExtra{}
+		}
+		if cur := v.shown[at]; cur != nil && cur.gen == gen {
+			extra = cur.extra
+		} else {
+			v.shown[at] = &shownExtra{gen: gen, extra: extra, base: baseRef}
+		}
+		v.shownMu.Unlock()
+		return extra
+	}
+
+	v.shownMu.Lock()
+	defer v.shownMu.Unlock()
+	if s := v.shown[at]; s != nil && s.gen == gen {
+		return s.extra
+	}
+	extra := v.buildExtraEntries(p, v.showsStaticRest)
 	if v.shown == nil {
 		v.shown = map[shownAt]*shownExtra{}
 	}
@@ -511,10 +742,27 @@ func (v *exactView) shownOf(db *TreeDb, kind models.Kind) []*models.Mock {
 	v.shownMu.Lock()
 	se := v.shown[at]
 	var out []*models.Mock
-	if se != nil && se.gen == db.gen && se.merged != nil && se.mergedDelGen == db.delGen {
-		out = se.merged
+	var baseRef *sharedShownEntry
+	if se != nil && se.gen == db.gen {
+		baseRef = se.base
+		if se.merged != nil && se.mergedDelGen == db.delGen {
+			out = se.merged
+		}
 	}
 	v.shownMu.Unlock()
+	if out == nil && baseRef != nil && v.sharedShown != nil {
+		if cached, hc := v.sharedShown.getMerged(baseRef, db.delGen); cached != nil {
+			out = cached
+			v.shownMu.Lock()
+			if cur := v.shown[at]; cur != nil && cur.gen == db.gen {
+				cur.merged = out
+				cur.mergedDelGen = db.delGen
+				cur.hasCursor = hc
+				v.reusableUnion = nil
+			}
+			v.shownMu.Unlock()
+		}
+	}
 	if out == nil {
 		out = make([]*models.Mock, 0, len(p.phase)+len(extra))
 		cmp := db.rbt.Comparator
@@ -538,6 +786,9 @@ func (v *exactView) shownOf(db *TreeDb, kind models.Kind) []*models.Mock {
 			}
 		}
 		out = out[:len(out):len(out)]
+		if baseRef != nil && v.sharedShown != nil {
+			v.sharedShown.setMerged(baseRef, db.delGen, out, hasCursor)
+		}
 		v.shownMu.Lock()
 		if cur := v.shown[at]; cur != nil && cur.gen == db.gen {
 			cur.merged = out

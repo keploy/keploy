@@ -1190,6 +1190,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.last.Store(nil)
 	m.exact.ended.Store(nil)
 	m.exact.round.bound = nil
+	m.exact.sharedShown.clear()
 	m.startPassLocked()
 	// Increment loginPairsGen BEFORE installing the fresh HeaderPreferencePairs
 	// table (paired with heldScope.HeaderPreferencePairs loading the table BEFORE

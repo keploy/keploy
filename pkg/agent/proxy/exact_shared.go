@@ -159,7 +159,11 @@ func (m *MockManager) SharedMocks() (perTest, session []*models.Mock, ok bool) {
 	// A test's view reads no teardown (afterTests): its per-test read is its
 	// own then what it shows of the per-test tier and of the worker scope in
 	// the startup tier (exactPerTest, windowWorker).
-	perTest = v.keepWith(append(v.shownOf(filtered, ""), v.windowWorker(v.shownOf(startup, ""))...), v.showsStatic)
+	var startupWorker []*models.Mock
+	if len(v.worker) > 0 {
+		startupWorker = v.windowWorker(v.shownOf(startup, ""))
+	}
+	perTest = v.keepWith(append(v.shownOf(filtered, ""), startupWorker...), v.showsStatic)
 	// GetSessionMocks: GetStartupMocks, what the view shows of the startup
 	// tier then the session tier, then GetSessionScopedMocks, what it shows
 	// of the session tier then the startup tier, each mock once: the second
