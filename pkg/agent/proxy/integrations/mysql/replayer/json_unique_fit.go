@@ -1987,6 +1987,122 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 // strictGate.compare) is a value field excused by JSON equivalence (when
 // allowJSON is true), SQL IN (...) list-order equivalence (when allowUnorderedArrays
 // is true and inGroups != nil), or leafEval (three-way dynamicval.Verdict).
+var mysqlExecParamPathTable = [16]string{
+	"body.parameters.0.value",
+	"body.parameters.1.value",
+	"body.parameters.2.value",
+	"body.parameters.3.value",
+	"body.parameters.4.value",
+	"body.parameters.5.value",
+	"body.parameters.6.value",
+	"body.parameters.7.value",
+	"body.parameters.8.value",
+	"body.parameters.9.value",
+	"body.parameters.10.value",
+	"body.parameters.11.value",
+	"body.parameters.12.value",
+	"body.parameters.13.value",
+	"body.parameters.14.value",
+	"body.parameters.15.value",
+}
+
+func mysqlExecParamPath(idx int) string {
+	if idx >= 0 && idx < len(mysqlExecParamPathTable) {
+		return mysqlExecParamPathTable[idx]
+	}
+	return "body.parameters." + strconv.Itoa(idx) + ".value"
+}
+
+// allowsExcusedExecDirectFastPath evaluates plain UTF-8 string COM_STMT_EXECUTE
+// parameter diffs directly on the decoded *mysql.StmtExecutePacket without
+// marshaling/unmarshaling JSON bodies or building intermediate map[string]any
+// trees. Returns handled=false for any noise mark, IN/row group, query
+// attribute, non-string/JSON/invalid-UTF-8 parameter, or metadata mismatch so
+// the full JSON gate handles those cases identically.
+func (g *strictGate) allowsExcusedExecDirectFastPath(
+	ctx context.Context,
+	mock *models.Mock,
+	inGroups *sqlFieldNames,
+	leafEval mysqlLeafEvaluator,
+	tracker *mysqlUnclearTracker,
+) (handled, fit bool, verdict dynamicval.Verdict, unclearPath, unclearReason string) {
+	if g.live == nil || g.live.Header == nil || g.live.Header.Type != comStmtExecute || leafEval == nil {
+		return false, false, dynamicval.VerdictDifferent, "", ""
+	}
+	if mock == nil || len(mock.Spec.MySQLRequests) != 1 || mock.Spec.MySQLRequests[0].Header == nil || mock.Spec.MySQLRequests[0].Header.Type != comStmtExecute {
+		return false, false, dynamicval.VerdictDifferent, "", ""
+	}
+	if inGroups != nil && (len(inGroups.paramInGroups) > 0 || len(inGroups.paramRowGroups) > 0) {
+		return false, false, dynamicval.VerdictDifferent, "", ""
+	}
+	liveQ := g.live.StoredQuery()
+	recQ := mock.Spec.MySQLRequests[0].StoredQuery()
+	if liveQ == "" || liveQ != recQ {
+		return false, false, dynamicval.VerdictDifferent, "", ""
+	}
+	actExec, okA := g.live.Message.(*mysql.StmtExecutePacket)
+	recExec, okR := mock.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
+	if !okA || !okR || actExec == nil || recExec == nil {
+		return false, false, dynamicval.VerdictDifferent, "", ""
+	}
+	if actExec.Status != recExec.Status || actExec.Flags != recExec.Flags ||
+		actExec.IterationCount != recExec.IterationCount || actExec.ParameterCount != recExec.ParameterCount {
+		return false, false, dynamicval.VerdictDifferent, "", ""
+	}
+	n := len(actExec.Parameters)
+	if n == 0 || n != len(recExec.Parameters) || n != actExec.ParameterCount {
+		return false, false, dynamicval.VerdictDifferent, "", ""
+	}
+	// Pre-validate every parameter is a plain non-JSON UTF-8 string with matching
+	// wire type and no query attributes before invoking leafEval.
+	for k := 0; k < n; k++ {
+		lp := &actExec.Parameters[k]
+		rp := &recExec.Parameters[k]
+		if lp.Name != "" || rp.Name != "" || lp.Type != rp.Type || lp.Unsigned != rp.Unsigned {
+			return false, false, dynamicval.VerdictDifferent, "", ""
+		}
+		ls, lOK := lp.Value.(string)
+		rs, rOK := rp.Value.(string)
+		if !lOK || !rOK {
+			return false, false, dynamicval.VerdictDifferent, "", ""
+		}
+		if ls == rs {
+			continue
+		}
+		if !utf8.ValidString(ls) || !utf8.ValidString(rs) || isJSONContainerString(ls) || isJSONContainerString(rs) {
+			return false, false, dynamicval.VerdictDifferent, "", ""
+		}
+	}
+	overall := dynamicval.VerdictAppMinted
+	uPath, uReason := "", ""
+	for k := 0; k < n; k++ {
+		if ctx != nil && ctx.Err() != nil {
+			return true, false, dynamicval.VerdictDifferent, "", ""
+		}
+		ls := actExec.Parameters[k].Value.(string)
+		rs := recExec.Parameters[k].Value.(string)
+		if ls == rs {
+			continue
+		}
+		path := mysqlExecParamPath(k)
+		fv, fr := leafEval(path, rs, ls)
+		if fv == dynamicval.VerdictDifferent {
+			return true, false, dynamicval.VerdictDifferent, "", ""
+		}
+		if fv == dynamicval.VerdictUnclear {
+			if isMySQLStructuralUnclearReason(fr) {
+				tracker.noteNonMeasured()
+			}
+			if overall != dynamicval.VerdictUnclear {
+				overall = dynamicval.VerdictUnclear
+				uPath = path
+				uReason = fr
+			}
+		}
+	}
+	return true, true, overall, uPath, uReason
+}
+
 // Returns (fit, overallVerdict, unclearPath, unclearReason). Missing fields,
 // extra fields, type changes, or structural template changes are NEVER excused.
 func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models.Mock, verdicts *map[*models.Mock]gateVerdict, leftOut []string, allowJSON, allowUnorderedArrays bool, inGroups *sqlFieldNames, leafEval mysqlLeafEvaluator, tracker *mysqlUnclearTracker) (bool, dynamicval.Verdict, string, string) {
@@ -1999,6 +2115,11 @@ func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models
 	// dynamicval and clock distance. Marks are consulted only to permit a
 	// VerdictDifferent field to fit as VerdictUnclear.
 	hasBodyNoiseMarks := leafEval != nil && (len(mock.Spec.ReqBodyNoise) > 0 || len(g.userBodyNoise) > 0 || len(g.shapeNoise()) > 0)
+	if !hasBodyNoiseMarks && len(leftOut) == 0 && (g.engine == nil || !g.engine.StrictEnabled()) {
+		if handled, fit, v, uPath, uReason := g.allowsExcusedExecDirectFastPath(ctx, mock, inGroups, leafEval, tracker); handled {
+			return fit, v, uPath, uReason
+		}
+	}
 	var drift map[string][]string
 	if hasBodyNoiseMarks {
 		structuralOnly := widenedBodyNoise(nil, executeNoiseParams(mock, g.live), leftOut)
@@ -2501,6 +2622,9 @@ func pickExcusedMySQLMockWithOpts(
 	// each candidate in recorded order in a single pass and stops at the first
 	// fit.
 	learnRound := isMySQLLearnRound(ctx)
+	if !learnRound && integrations.MockReplaySession(mockDb) {
+		return mysqlExcusedPick{}
+	}
 	if learnRound {
 		mayHaveJSON := mysqlRequestMayHaveJSON(req, sqlText)
 		mayHaveInList := hasSQLInKeyword(sqlText)
@@ -2705,9 +2829,13 @@ func pickExcusedMySQLMockWithOpts(
 			if rejectEmptyMaskedQuery(m) {
 				continue
 			}
-			isOutsideCand := integrations.IsOutsideTest(mockDb) || mysqlMockIsOutsideTest(mockDb, m, wantOwn)
+			isOutsideCand := integrations.IsOutsideTest(mockDb) || !wantOwn || mysqlMockIsOutsideTest(mockDb, m, wantOwn)
 			if isOutsideWrite {
 				if isMySQLOutsideMockUsed(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+					continue
+				}
+			} else if isWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
+				if isMySQLOutsideMockUsed(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
 					continue
 				}
 			} else if isWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
@@ -2825,6 +2953,18 @@ func pickExcusedMySQLMockWithOpts(
 						firstLitUnclearRank = candRank
 						firstLitUnclearPath = uPath
 						firstLitUnclearReason = uReason
+						unclearDatesSatisfied := !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
+						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
+							firstLitApp == nil && firstAppMinted == nil && firstUnclear == nil &&
+							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
+							return mysqlExcusedPick{
+								mock:          firstLitUnclear,
+								verdict:       dynamicval.VerdictUnclear,
+								measuredOnly:  measuredOnly,
+								unclearPath:   firstLitUnclearPath,
+								unclearReason: firstLitUnclearReason,
+							}, true
+						}
 					}
 				} else {
 					if kc == 0 && km > bestKnownUnclearMatches {
@@ -2847,9 +2987,10 @@ func pickExcusedMySQLMockWithOpts(
 						firstUnclearRank = candRank
 						unclearPath = uPath
 						unclearReason = uReason
-						if !isOutsideWrite && kc == 0 && datesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
+						unclearDatesSatisfied := !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
+						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
 							firstLitApp == nil && firstAppMinted == nil && firstLitUnclear == nil &&
-							len(evalCands) > 32 && mysqlNoLaterExactInCands(evalCands[candIdx+1:], req, sqlText, m, baseOpts) {
+							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
 							return mysqlExcusedPick{
 								mock:          firstUnclear,
 								verdict:       dynamicval.VerdictUnclear,
@@ -2959,8 +3100,108 @@ func pickExcusedMySQLMockWithOpts(
 	pick, decided := evalTier(true)
 	lent := false
 	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
-		pick, _ = evalTier(false)
-		lent = pick.mock != nil
+		allowOutsideTier := true
+		if isWrite && mysqlIsInOpenTest(mockDb) {
+			outsideNames := make(map[string]struct{}, 4)
+			outsideTotal := 0
+			addOutsideCand := func(m *models.Mock) {
+				if m == nil || testsOwn(m) {
+					return
+				}
+				if m.Name != "" {
+					if _, dup := outsideNames[m.Name]; dup {
+						return
+					}
+					outsideNames[m.Name] = struct{}{}
+				}
+				outsideTotal++
+			}
+			for _, m := range cands {
+				addOutsideCand(m)
+				if outsideTotal >= 2 {
+					break
+				}
+			}
+			if outsideTotal == 1 && mockDb != nil {
+				// Earlier beats of the same outside background write loop may
+				// already have been consumed and filtered out of cands; count
+				// all recorded outside beats of this statement shape so the
+				// final unused beat is still eligible while a single-recording
+				// startup write stays refused.
+				var wantKey mysqlWriteShapeKey
+				wantOK := false
+				if req.Header != nil && sqlText != "" {
+					if id := sqlStatementIdentity(sqlText); id != "" {
+						switch req.Header.Type {
+						case comQuery:
+							wantKey = mysqlWriteShapeKey{reqType: comQuery, shape: maskSQLLiterals(id)}
+							wantOK = true
+						case comStmtExecute:
+							wantKey = mysqlWriteShapeKey{reqType: comStmtExecute, shape: foldKey(id)}
+							wantOK = true
+						}
+					}
+				}
+				mockShapeKey := func(m *models.Mock) (mysqlWriteShapeKey, bool) {
+					r := m.Spec.MySQLRequests[0]
+					if r.Header == nil {
+						return mysqlWriteShapeKey{}, false
+					}
+					switch r.Header.Type {
+					case comQuery:
+						if qp, ok := r.Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {
+							if id := sqlStatementIdentity(qp.Query); id != "" {
+								return mysqlWriteShapeKey{reqType: comQuery, shape: maskSQLLiterals(id)}, true
+							}
+						}
+					case comStmtExecute:
+						if q := r.StoredQuery(); q != "" {
+							if id := sqlStatementIdentity(q); id != "" {
+								return mysqlWriteShapeKey{reqType: comStmtExecute, shape: foldKey(id)}, true
+							}
+						}
+					}
+					return mysqlWriteShapeKey{}, false
+				}
+				checkExtra := func(list []*models.Mock) {
+					for _, m := range list {
+						if outsideTotal >= 2 {
+							return
+						}
+						if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 || testsOwn(m) {
+							continue
+						}
+						if wantOK {
+							if k, ok := mockShapeKey(m); !ok || k != wantKey {
+								continue
+							}
+						}
+						addOutsideCand(m)
+					}
+				}
+				if list, err := mockDb.GetStartupMocks(); err == nil {
+					checkExtra(list)
+				}
+				if outsideTotal < 2 {
+					checkExtra(servedOutsideWriteMocks(mockDb))
+				}
+			}
+			allowOutsideTier = outsideTotal >= 2
+			if !allowOutsideTier && outsideTotal == 1 && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sqlText)), "UPDATE ") {
+				for _, m := range cands {
+					if m != nil && !testsOwn(m) {
+						if _, isPureOK := mysqlPureOKReceipt(m); isPureOK {
+							allowOutsideTier = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if allowOutsideTier {
+			pick, _ = evalTier(false)
+			lent = pick.mock != nil
+		}
 	}
 	if appMadeOrOrderOnly && pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly {
 		return mysqlExcusedPick{}
@@ -3016,7 +3257,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 	appMadeOrOrderOnly bool,
 	probed bool,
 ) mysqlExcusedPick {
-	if len(cands) == 0 || gate == nil || liveSQL == "" || isMySQLLearnRound(ctx) {
+	if len(cands) == 0 || gate == nil || liveSQL == "" || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return mysqlExcusedPick{}
 	}
 	var baseOpts dynamicval.Options
@@ -3406,7 +3647,8 @@ func pickExcusedMySQLExecDynamicTableMock(
 
 	pick, decided := evalTier(true)
 	lent := false
-	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
+	isDynWrite := liveSQL != "" && !sqlIsReadOnly(liveSQL)
+	if !decided && testsOwn != nil && !appMadeOrOrderOnly && (!isDynWrite || !mysqlIsInOpenTest(mockDb)) {
 		pick, _ = evalTier(false)
 		lent = pick.mock != nil
 	}

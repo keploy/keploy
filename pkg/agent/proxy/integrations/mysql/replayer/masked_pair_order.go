@@ -160,8 +160,18 @@ func (s *mysqlMaskedPairState) score(key mysqlMaskedTestKey, pairs []mysqlMasked
 	return knownMatches, knownConflicts
 }
 
+func mysqlStoreViewKept(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil || integrations.MockReplaySession(mockDb) {
+		return false
+	}
+	if rev, ok := integrations.OutsidePoolRevision(mockDb, models.MySQL); ok && !integrations.KeptGeneration(rev) {
+		return false
+	}
+	return true
+}
+
 func activeMaskedPairTestKey(mockDb integrations.MockMemDb) (mysqlMaskedTestKey, bool) {
-	if mockDb == nil || integrations.IsOutsideTest(mockDb) {
+	if mockDb == nil || integrations.IsOutsideTest(mockDb) || !mysqlStoreViewKept(mockDb) {
 		return mysqlMaskedTestKey{}, false
 	}
 	if ol, ok := mockDb.(integrations.OwnedLister); ok {
@@ -281,11 +291,14 @@ func pickMaskedQueryCand(mockDb integrations.MockMemDb, cands []maskedQueryCand,
 		if st := getMySQLMaskedPairState(mockDb); st != nil {
 			bestIdx := -1
 			bestMatches := 0
+			bestConc := true
 			for i, c := range cands {
 				matches, conflicts := st.score(key, extractMaskedQueryPairs(c.recSQL, liveSQL, c.mock.Noise))
-				if matches > 0 && conflicts == 0 && matches > bestMatches {
+				conc := c.mock != nil && c.mock.TestModeInfo.Concurrent
+				if matches > 0 && conflicts == 0 && (bestIdx < 0 || (!conc && bestConc) || (conc == bestConc && matches > bestMatches)) {
 					bestIdx = i
 					bestMatches = matches
+					bestConc = conc
 				}
 			}
 			if bestIdx >= 0 {
@@ -315,11 +328,14 @@ func pickMaskedExecCand(mockDb integrations.MockMemDb, cands []maskedExecCand, a
 		if st := getMySQLMaskedPairState(mockDb); st != nil {
 			bestIdx := -1
 			bestMatches := 0
+			bestConc := true
 			for i, c := range cands {
 				matches, conflicts := st.score(key, extractMaskedExecPairs(c.expMsg, actMsg, c.expectedQuery, liveExec, liveStatementParams, c.mock.Noise))
-				if matches > 0 && conflicts == 0 && matches > bestMatches {
+				conc := c.mock != nil && c.mock.TestModeInfo.Concurrent
+				if matches > 0 && conflicts == 0 && (bestIdx < 0 || (!conc && bestConc) || (conc == bestConc && matches > bestMatches)) {
 					bestIdx = i
 					bestMatches = matches
+					bestConc = conc
 				}
 			}
 			if bestIdx >= 0 {

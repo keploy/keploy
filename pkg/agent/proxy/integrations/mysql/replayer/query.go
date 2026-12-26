@@ -239,6 +239,9 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 					zap.Int("strict_rejected_candidates", miss.strictRejected),
 					zap.String("next_step", nextSteps),
 				}
+				if miss.why != "" {
+					missFields = append(missFields, zap.String("reason", miss.why))
+				}
 				// The connection serves on after a miss: a statement the
 				// client closed is forgotten whether or not its close matched.
 				forgetClosedStatement(logger, commandPkt, decodeCtx)

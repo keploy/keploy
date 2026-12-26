@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	mysqlUtils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
@@ -414,6 +415,82 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 			selected = bestMasked[4]
 		}
 	}
+	if selected == nil && mysqlExactMatching(mockDb) {
+		// Rename rule (only under exact matching): if the live database or
+		// username occurs nowhere in the recorded set, treat as a rename (e.g.
+		// shop -> shop_ci, dev -> ci) and rank recordings whose name is already
+		// in use live LAST (order only, no refusal). Emit one per-set notice
+		// naming field and both names (never a password).
+		liveDB := strings.ToLower(printable(strings.TrimSpace(hr41.Database)))
+		liveUser := strings.TrimSpace(hr41.Username)
+		dbRenamed := liveDB != "" && !mysqlSetHasRecordedDB(mockDb, liveDB)
+		userRenamed := liveUser != "" && !isMaskedLoginUser(liveUser, nil) && !mysqlSetHasRecordedUser(mockDb, liveUser)
+		if dbRenamed || userRenamed {
+			var bestRename [10]*pick
+			for i, m := range candidates {
+				if !isHandshakeMock(m) {
+					continue
+				}
+				for idx := 0; idx < 2; idx++ {
+					if !hr41At(m, idx) {
+						continue
+					}
+					exp, ok := m.Spec.MySQLRequests[idx].Message.(*mysql.HandshakeResponse41Packet)
+					if !ok || exp == nil {
+						continue
+					}
+					if exp.MaxPacketSize != hr41.MaxPacketSize ||
+						exp.CharacterSet != hr41.CharacterSet ||
+						exp.Filler != hr41.Filler ||
+						!pluginEqualCompat(exp.AuthPluginName, hr41.AuthPluginName) ||
+						exp.ZstdCompressionLevel != hr41.ZstdCompressionLevel {
+						continue
+					}
+					userDiff := exp.Username != "" && exp.Username != hr41.Username && !isMaskedLoginUser(exp.Username, m.Noise)
+					dbDiff := !dbEqualCompat(exp.Database, hr41.Database)
+					if userDiff && !userRenamed {
+						continue
+					}
+					if dbDiff && !dbRenamed {
+						continue
+					}
+					rank := 4
+					if servable, refuses := servableVerdict(m, decodeCtx.UseSSL); servable {
+						rank = 0
+						if refuses {
+							rank = 1
+						}
+						if !forDest(m) {
+							rank += 2
+						}
+					}
+					// Rank recordings whose recorded DB/user is already in use live LAST.
+					recInUseLive := (dbDiff && mysqlSetIsLiveDB(mockDb, printable(exp.Database))) ||
+						(userDiff && mysqlSetIsLiveUser(mockDb, exp.Username))
+					if recInUseLive {
+						rank += 5
+					}
+					if bestRename[rank] == nil {
+						bestRename[rank] = &pick{i, idx}
+					}
+					break
+				}
+			}
+			for r := 0; r < 10; r++ {
+				if bestRename[r] != nil && r != 4 && r != 9 {
+					selected = bestRename[r]
+					break
+				}
+			}
+			if selected == nil {
+				if bestRename[4] != nil {
+					selected = bestRename[4]
+				} else if bestRename[9] != nil {
+					selected = bestRename[9]
+				}
+			}
+		}
+	}
 	selectedIdx, hrIdx := -1, -1
 	if selected != nil {
 		selectedIdx, hrIdx = selected.idx, selected.hrIdx
@@ -473,6 +550,13 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 		return res, matchedHandshakeMiss(dst, stepHandshakeResponse, "the matched handshake mock's HandshakeResponse41 cannot be read")
 	}
 	decodeCtx.RecordedClientCaps = hrec.CapabilityFlags
+	noteMySQLLiveAuth(mockDb, printable(hr41.Database), hr41.Username)
+	if recDB, liveDB := strings.ToLower(printable(strings.TrimSpace(hrec.Database))), strings.ToLower(printable(strings.TrimSpace(hr41.Database))); recDB != "" && liveDB != "" && recDB != liveDB && !mysqlSetHasRecordedDB(mockDb, liveDB) {
+		noticeMySQLAuthRenameOnce(logger, mockDb, "database", recDB, liveDB)
+	}
+	if recUser, liveUser := strings.TrimSpace(hrec.Username), strings.TrimSpace(hr41.Username); recUser != "" && liveUser != "" && recUser != liveUser && !isMaskedLoginUser(recUser, handshakeMock.Noise) && !mysqlSetHasRecordedUser(mockDb, liveUser) {
+		noticeMySQLAuthRenameOnce(logger, mockDb, "user", recUser, liveUser)
+	}
 
 	// Get the next response in order to find the auth mechanism
 	if len(resp) < respIdx+1 {

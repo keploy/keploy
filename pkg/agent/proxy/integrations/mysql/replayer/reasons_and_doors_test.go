@@ -1464,15 +1464,17 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 				okInfo(k1), okk1, okInfo(k2), okk2, okInfo(k3), okk3, okInfo(k4), okk4)
 		}
 
-		// 8) Own recording with different login (app_user) MUST still beat an unowned startup recording with root.
+		// 8) Own recording with another known login (app_user) when live user (root)
+		//    also appears in the recording MUST NOT answer root with app_user's data;
+		//    root gets root's own startup recording instead.
 		mOwnApp := mkTestMySQLQueryMock(t, "p21e-own-app", "SELECT role FROM users WHERE id = 7", "own-app-ans", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
 		mStartRoot := mkTestMySQLStartupQueryMock(t, "p21e-start-root", "SELECT role FROM users WHERE id = 7", "startup-root-ans", base.Add(-1*time.Minute))
 		mStartRoot.Spec.Metadata["database"] = "shop"
 		mStartRoot.Spec.Metadata["user"] = "root"
 		mmOwnBeatsStartup := makeExactTestMySQLManager(t, "p21e-own-vs-startup", []*models.Mock{mOwnApp}, []*models.Mock{mStartRoot}, []*models.Mock{mOwnApp}, winStart, winEnd, base.Add(time.Minute))
 		robs, okobs, _, errobs := replayer.MatchForTest(ctx, zap.NewNop(), liveQ, mmOwnBeatsStartup, rootCtx)
-		if errobs != nil || !okobs || okInfo(robs) != "own-app-ans" {
-			t.Fatalf("own [app_user] vs startup [root] = (%q, %v, %v), want (own-app-ans, true, nil)", okInfo(robs), okobs, errobs)
+		if errobs != nil || !okobs || okInfo(robs) != "startup-root-ans" {
+			t.Fatalf("own [app_user] vs startup [root] = (%q, %v, %v), want (startup-root-ans, true, nil)", okInfo(robs), okobs, errobs)
 		}
 
 		// 9) COM_STMT_PREPARE: recorded [app_user, root], live root -> root wins first (stmt_id=22).

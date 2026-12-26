@@ -642,22 +642,14 @@ func TestMySQLStrictMatching_ReadRepeatAuth_TwoRecordedLoginsOneLiveLogin(t *tes
 			t.Fatalf("write call 1 as postgres = (%q, %v, %v), want w-pg", okInfo(r1), ok1, err1)
 		}
 		r2, ok2, _, err2 := replayer.MatchForTest(ctx, logger, liveQueryReq(q), mm, pgCtx)
-		if err2 != nil || !ok2 || okInfo(r2) != "w-app" {
-			t.Fatalf("write call 2 as postgres = (%q, %v, %v), want w-app (other login served before refusal)", okInfo(r2), ok2, err2)
+		if err2 != nil || ok2 {
+			t.Fatalf("write call 2 as postgres = (%q, %v, %v), want REFUSED (never serve another known user's recording)", okInfo(r2), ok2, err2)
 		}
 		r3, ok3, _, err3 := replayer.MatchForTest(ctx, logger, liveQueryReq(q), mm, pgCtx)
 		if err3 != nil || ok3 {
 			t.Fatalf("write call 3 as postgres = (%q, %v, %v), want REFUSED", okInfo(r3), ok3, err3)
 		}
-		foundUserNotice := false
-		for _, e := range logs.All() {
-			if strings.Contains(e.Message, "login user differs") {
-				foundUserNotice = true
-			}
-		}
-		if !foundUserNotice {
-			t.Fatalf("expected one user-diff notice when write call 2 served app_user for postgres")
-		}
+		_ = logs
 	})
 
 	t.Run("read_twice_as_postgres_with_app_user_unused_returns_own_repeat", func(t *testing.T) {
@@ -798,7 +790,8 @@ func TestMySQLStrictMatching_AuthRankAndExtractHints(t *testing.T) {
 
 		// Case B: 2 known logins ("app_user", "postgres") + Unknown recorded as
 		// [Unknown, app_user, postgres], live write as "postgres" 3 times ->
-		// order MUST be postgres (0), Unknown (1), app_user (2).
+		// order MUST be postgres (0), Unknown (1), and call 3 REFUSED (never
+		// serve another known user's recording when postgres is in the recording).
 		wq := "INSERT INTO jobs (k) VALUES ('a')"
 		mUnkB := mkTestMySQLQueryMock(t, "p31-b1", wq, "b-unk", base.Add(1*time.Second), map[string]string{"database": "shop"}, nil)
 		mAppB := mkTestMySQLQueryMock(t, "p31-b2", wq, "b-app", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
@@ -808,8 +801,8 @@ func TestMySQLStrictMatching_AuthRankAndExtractHints(t *testing.T) {
 		b1, bok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(wq), mmB, pgCtx)
 		b2, bok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(wq), mmB, pgCtx)
 		b3, bok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(wq), mmB, pgCtx)
-		if !bok1 || okInfo(b1) != "b-pg" || !bok2 || okInfo(b2) != "b-unk" || !bok3 || okInfo(b3) != "b-app" {
-			t.Fatalf("rule (2 known logins): got (%q,%v), (%q,%v), (%q,%v); want b-pg, b-unk, b-app",
+		if !bok1 || okInfo(b1) != "b-pg" || !bok2 || okInfo(b2) != "b-unk" || bok3 {
+			t.Fatalf("rule (2 known logins): got (%q,%v), (%q,%v), (%q,%v); want b-pg, b-unk, refused",
 				okInfo(b1), bok1, okInfo(b2), bok2, okInfo(b3), bok3)
 		}
 	})

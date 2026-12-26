@@ -1196,6 +1196,9 @@ func pickReorderedMySQLWriteMockWithStop(
 		return mysqlExcusedPick{}
 	}
 	learnRound := isMySQLLearnRound(ctx)
+	if !learnRound && integrations.MockReplaySession(mockDb) {
+		return mysqlExcusedPick{}
+	}
 	var baseOpts dynamicval.Options
 	if !learnRound {
 		if probed {
@@ -1757,7 +1760,28 @@ func pickReorderedMySQLWriteMockWithStop(
 	if appMadeOrOrderOnly {
 		return mysqlExcusedPick{}
 	}
+	if isWrite && mysqlIsInOpenTest(mockDb) {
+		outsidePureOK := 0
+		for _, m := range cands {
+			if m != nil && (testsOwn == nil || !testsOwn(m)) {
+				if _, ok := mysqlPureOKReceipt(m); ok {
+					outsidePureOK++
+					if outsidePureOK >= 2 {
+						break
+					}
+				}
+			}
+		}
+		if outsidePureOK < 2 {
+			return mysqlExcusedPick{}
+		}
+	}
 	pick := evalTier(false)
+	if pick.mock != nil && isWrite && mysqlIsInOpenTest(mockDb) {
+		if _, ok := mysqlPureOKReceipt(pick.mock); !ok {
+			return mysqlExcusedPick{}
+		}
+	}
 	if pick.mock != nil && !probed && pick.verdict == dynamicval.VerdictAppMinted {
 		noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 		pick.lookAlike = true
@@ -1785,9 +1809,104 @@ func mysqlMockIsOutsideTest(mockDb integrations.MockMemDb, m *models.Mock, wantO
 	return false
 }
 
+// mysqlIsInOpenTest reports whether mockDb currently has an open test
+// (either an exact test view or an active recorded test window).
+func mysqlIsInOpenTest(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil || integrations.IsOutsideTest(mockDb) {
+		return false
+	}
+	if integrations.ExactServing(mockDb) {
+		return true
+	}
+	ws, we := mockDb.CurrentTestWindow()
+	return !ws.IsZero() && !we.IsZero()
+}
+
+// mysqlMockExplicitlyOutsideTest reports whether m is proven to belong to no
+// test (by explicit background/startup/worker scope, by pool membership table,
+// or by seeded recorded test windows placing it strictly outside all windows).
+func mysqlMockExplicitlyOutsideTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
+	if mockDb == nil || m == nil {
+		return false
+	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	if scope := m.Spec.Metadata["scope"]; scope == "startup" || scope == "worker" {
+		return true
+	}
+	if m.Name != "" && (integrations.InBackground(rootDb, m.Name) || integrations.IsWorkerScopeMock(rootDb, m.Name)) {
+		return true
+	}
+	if inPool, known := integrations.InPool(rootDb, m); known {
+		return inPool
+	}
+	if tw, ok := rootDb.(integrations.TestWindows); ok && tw != nil && !m.Spec.ReqTimestampMock.IsZero() {
+		if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known {
+			return !inside
+		}
+	}
+	return false
+}
+
+// mysqlOutsideWriteBelongsToAnyTestSetWide reports whether m belongs to any
+// test in the staged set without consulting transient open-test ownership.
+func mysqlOutsideWriteBelongsToAnyTestSetWide(mockDb integrations.MockMemDb, m *models.Mock) bool {
+	if mockDb == nil || m == nil {
+		return false
+	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	if scope := m.Spec.Metadata["scope"]; scope == "startup" || scope == "worker" {
+		return false
+	}
+	if m.Name != "" && (integrations.InBackground(rootDb, m.Name) || integrations.IsWorkerScopeMock(rootDb, m.Name)) {
+		return false
+	}
+	if inPool, known := integrations.InPool(rootDb, m); known {
+		return !inPool
+	}
+	if tw, ok := rootDb.(integrations.TestWindows); ok && tw != nil {
+		checkedAny := false
+		if !m.Spec.ReqTimestampMock.IsZero() {
+			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known {
+				if inside {
+					return true
+				}
+				checkedAny = true
+			}
+		}
+		if !m.Spec.ResTimestampMock.IsZero() {
+			if inside, known := tw.InRecordedTestWindow(m.Spec.ResTimestampMock); known {
+				if inside {
+					return true
+				}
+				checkedAny = true
+			}
+		}
+		if checkedAny {
+			return false
+		}
+	}
+	if m.Spec.Metadata != nil && m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest {
+		return true
+	}
+	if m.TestModeInfo.LifetimeDerived && m.TestModeInfo.Lifetime == models.LifetimePerTest {
+		return true
+	}
+	if m.TestModeInfo.IsFiltered && len(integrations.BackgroundRecordingsOf(rootDb, models.MySQL)) > 0 {
+		return true
+	}
+	return false
+}
+
 // mysqlOutsideWriteBelongsToAnyTest reports whether m belongs to any recorded
-// test (by open-test ownership or by any seeded recorded test window), so a
-// changed WRITE outside a test refuses to steal a test's recording.
+// test (by open-test ownership, scope/pool membership, per-test lifetime, or
+// seeded recorded test windows), so a changed WRITE outside a test refuses to
+// steal a test's recording.
 func mysqlOutsideWriteBelongsToAnyTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
 	if mockDb == nil || m == nil {
 		return false
@@ -1795,25 +1914,7 @@ func mysqlOutsideWriteBelongsToAnyTest(mockDb integrations.MockMemDb, m *models.
 	if integrations.OwnedByOpenTest(mockDb, m) {
 		return true
 	}
-	tw, ok := mockDb.(integrations.TestWindows)
-	if !ok {
-		if rootDb := unwrapMySQLRootMockDb(mockDb); rootDb != nil {
-			tw, ok = rootDb.(integrations.TestWindows)
-		}
-	}
-	if ok && tw != nil {
-		if !m.Spec.ReqTimestampMock.IsZero() {
-			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known && inside {
-				return true
-			}
-		}
-		if !m.Spec.ResTimestampMock.IsZero() {
-			if inside, known := tw.InRecordedTestWindow(m.Spec.ResTimestampMock); known && inside {
-				return true
-			}
-		}
-	}
-	return false
+	return mysqlOutsideWriteBelongsToAnyTestSetWide(mockDb, m)
 }
 
 // pickMySQLOutsideChangedWriteMock selects a recording for a changed WRITE
@@ -1833,7 +1934,7 @@ func pickMySQLOutsideChangedWriteMock(
 	liveStatementParams int,
 	decodeCtx *wire.DecodeContext,
 ) *models.Mock {
-	if len(cands) == 0 || liveSQL == "" || req.Header == nil {
+	if len(cands) == 0 || liveSQL == "" || req.Header == nil || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
 	reqType := req.Header.Type
@@ -1890,147 +1991,153 @@ func pickMySQLOutsideChangedWriteMock(
 		return 1, clockHit
 	}
 
-	seenPtr := make(map[*models.Mock]struct{}, min(len(cands), 32))
-	seenName := make(map[string]struct{}, min(len(cands), 32))
-	var best *models.Mock
-	bestDiffs := 1 << 30
-	bestClock := -1
+	for attempt := 0; attempt < len(cands); attempt++ {
+		seenPtr := make(map[*models.Mock]struct{}, min(len(cands), 32))
+		seenName := make(map[string]struct{}, min(len(cands), 32))
+		var best *models.Mock
+		bestAuthRank := 1 << 30
+		bestDiffs := 1 << 30
+		bestClock := -1
 
-	for i, m := range cands {
-		if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
+		for i, m := range cands {
+			if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			if m == nil || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 {
+				continue
+			}
+			if _, dup := seenPtr[m]; dup {
+				continue
+			}
+			seenPtr[m] = struct{}{}
+			if m.Name != "" {
+				if _, dup := seenName[m.Name]; dup {
+					continue
+				}
+				seenName[m.Name] = struct{}{}
+			}
+			if isMySQLOutsideMockUsed(mockDb, m.Name) {
+				continue
+			}
+			if mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+				continue
+			}
+			if mysqlOwnAuthIsOtherKnown(mockDb, m, decodeCtx) {
+				continue
+			}
+			authRank := mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, true, true)
+			cOpts := baseOpts
+			cOpts.RecordedAt = m.Spec.ReqTimestampMock
+
+			diffs := 0
+			clockHits := 0
+			matchedStmt := false
+
+			switch reqType {
+			case comQuery:
+				recSQL := queryMockSQL(m)
+				if recSQL == "" {
+					continue
+				}
+				if liveShape != nil && liveShape.ok {
+					if recShape := extractQueryShape(recSQL); recShape != nil && recShape.ok &&
+						recShape.template == liveShape.template && recShape.comments == liveShape.comments &&
+						len(recShape.literals) == len(liveShape.literals) {
+						if len(m.Noise) > 0 {
+							if fit, _ := queryMaskedLiteralsFit(recSQL, liveSQL, util.NewNoiseChecker(m.Noise)); !fit {
+								continue
+							}
+						}
+						for k := range liveShape.literals {
+							d, ch := countLeafDiffs(recShape.literals[k], liveShape.literals[k], cOpts)
+							diffs += d
+							clockHits += ch
+						}
+						matchedStmt = diffs > 0
+					}
+				}
+				if !matchedStmt && liveCanonOK {
+					if recCanon, ok := canonicalizeReorderedWriteSQL(recSQL); ok &&
+						recCanon.canonTemplate == liveCanon.canonTemplate && recCanon.canonComments == liveCanon.canonComments &&
+						len(recCanon.literals) == len(liveCanon.literals) {
+						for k := range liveCanon.literals {
+							d, ch := countLeafDiffs(recCanon.literals[k], liveCanon.literals[k], cOpts)
+							diffs += d
+							clockHits += ch
+						}
+						matchedStmt = diffs > 0
+					}
+				}
+
+			case comStmtExecute:
+				var expExec *mysql.StmtExecutePacket
+				recSQL := ""
+				if gate != nil {
+					recSQL = gate.queries[m]
+				}
+				for j := range m.Spec.MySQLRequests {
+					if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+						expExec = ep
+						if recSQL == "" {
+							if stored := m.Spec.MySQLRequests[j].StoredQuery(); stored != "" {
+								recSQL = sqlStatementIdentity(stored)
+							}
+						}
+						break
+					}
+				}
+				if expExec == nil || (recSQL != "" && !strings.EqualFold(recSQL, liveSQL)) {
+					continue
+				}
+				recParams := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, len(liveParams))]
+				if len(recParams) != len(liveParams) {
+					continue
+				}
+				checkTypes := typesSentByBoth(expExec, actExec)
+				for k := range liveParams {
+					rp, lp := recParams[k], liveParams[k]
+					if sameMySQLParamExact(rp, lp, checkTypes) {
+						continue
+					}
+					if mysqlParamBroadKind(rp.Value) != mysqlParamBroadKind(lp.Value) {
+						diffs++
+						continue
+					}
+					rs, rOK := rawMySQLParamScalarText(rp.Value)
+					ls, lOK := rawMySQLParamScalarText(lp.Value)
+					if rOK && lOK {
+						d, ch := countLeafDiffs(rs, ls, cOpts)
+						diffs += d
+						clockHits += ch
+					} else {
+						diffs++
+					}
+				}
+				matchedStmt = diffs > 0
+			}
+
+			if !matchedStmt {
+				continue
+			}
+			if best == nil ||
+				authRank < bestAuthRank ||
+				(authRank == bestAuthRank && diffs < bestDiffs) ||
+				(authRank == bestAuthRank && diffs == bestDiffs && clockHits > bestClock) {
+				best = m
+				bestAuthRank = authRank
+				bestDiffs = diffs
+				bestClock = clockHits
+			}
+		}
+
+		if best == nil {
 			return nil
 		}
-		if m == nil || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 {
-			continue
-		}
-		if _, dup := seenPtr[m]; dup {
-			continue
-		}
-		seenPtr[m] = struct{}{}
-		if m.Name != "" {
-			if _, dup := seenName[m.Name]; dup {
-				continue
-			}
-			seenName[m.Name] = struct{}{}
-		}
-		if isMySQLOutsideMockUsed(mockDb, m.Name) {
-			continue
-		}
-		if mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
-			continue
-		}
-		if mysqlOwnAuthIsOtherKnown(mockDb, m, decodeCtx) {
-			continue
-		}
-		cOpts := baseOpts
-		cOpts.RecordedAt = m.Spec.ReqTimestampMock
-
-		diffs := 0
-		clockHits := 0
-		matchedStmt := false
-
-		switch reqType {
-		case comQuery:
-			recSQL := queryMockSQL(m)
-			if recSQL == "" {
-				continue
-			}
-			if liveShape != nil && liveShape.ok {
-				if recShape := extractQueryShape(recSQL); recShape != nil && recShape.ok &&
-					recShape.template == liveShape.template && recShape.comments == liveShape.comments &&
-					len(recShape.literals) == len(liveShape.literals) {
-					if len(m.Noise) > 0 {
-						if fit, _ := queryMaskedLiteralsFit(recSQL, liveSQL, util.NewNoiseChecker(m.Noise)); !fit {
-							continue
-						}
-					}
-					for k := range liveShape.literals {
-						d, ch := countLeafDiffs(recShape.literals[k], liveShape.literals[k], cOpts)
-						diffs += d
-						clockHits += ch
-					}
-					matchedStmt = diffs > 0
-				}
-			}
-			if !matchedStmt && liveCanonOK {
-				if recCanon, ok := canonicalizeReorderedWriteSQL(recSQL); ok &&
-					recCanon.canonTemplate == liveCanon.canonTemplate && recCanon.canonComments == liveCanon.canonComments &&
-					len(recCanon.literals) == len(liveCanon.literals) {
-					for k := range liveCanon.literals {
-						d, ch := countLeafDiffs(recCanon.literals[k], liveCanon.literals[k], cOpts)
-						diffs += d
-						clockHits += ch
-					}
-					matchedStmt = diffs > 0
-				}
-			}
-
-		case comStmtExecute:
-			var expExec *mysql.StmtExecutePacket
-			recSQL := ""
-			if gate != nil {
-				recSQL = gate.queries[m]
-			}
-			for j := range m.Spec.MySQLRequests {
-				if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
-					expExec = ep
-					if recSQL == "" {
-						if stored := m.Spec.MySQLRequests[j].StoredQuery(); stored != "" {
-							recSQL = sqlStatementIdentity(stored)
-						}
-					}
-					break
-				}
-			}
-			if expExec == nil || (recSQL != "" && !strings.EqualFold(recSQL, liveSQL)) {
-				continue
-			}
-			recParams := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, len(liveParams))]
-			if len(recParams) != len(liveParams) {
-				continue
-			}
-			checkTypes := typesSentByBoth(expExec, actExec)
-			for k := range liveParams {
-				rp, lp := recParams[k], liveParams[k]
-				if sameMySQLParamExact(rp, lp, checkTypes) {
-					continue
-				}
-				if mysqlParamBroadKind(rp.Value) != mysqlParamBroadKind(lp.Value) {
-					diffs++
-					continue
-				}
-				rs, rOK := rawMySQLParamScalarText(rp.Value)
-				ls, lOK := rawMySQLParamScalarText(lp.Value)
-				if rOK && lOK {
-					d, ch := countLeafDiffs(rs, ls, cOpts)
-					diffs += d
-					clockHits += ch
-				} else {
-					diffs++
-				}
-			}
-			matchedStmt = diffs > 0
-		}
-
-		if !matchedStmt {
-			continue
-		}
-		if best == nil ||
-			diffs < bestDiffs ||
-			(diffs == bestDiffs && clockHits > bestClock) {
-			best = m
-			bestDiffs = diffs
-			bestClock = clockHits
+		if claimMySQLOutsideMock(mockDb, best.Name) {
+			return best
 		}
 	}
-
-	if best == nil {
-		return nil
-	}
-	if !claimMySQLOutsideMock(mockDb, best.Name) {
-		return pickMySQLOutsideChangedWriteMock(ctx, mockDb, gate, cands, liveSQL, req, liveStatementParams, decodeCtx)
-	}
-	return best
+	return nil
 }
 
 // parseMySQLCalendarDate parses a whole YYYY-MM-DD, YYYY/MM/DD, YYYYMMDD, or
@@ -2080,23 +2187,126 @@ func parseMySQLCalendarDate(s string) (time.Time, bool) {
 	}
 }
 
+// parseMySQLFastISODateTime parses standard ISO/SQL timestamps of the form
+// YYYY-MM-DD[ T]HH:MM[:SS[.f...]][Z|(+|-)HH[:MM]|(+|-)HHMM] directly from
+// ASCII bytes without invoking time.Parse (avoiding *time.ParseError heap
+// allocations across multi-layout probes on hot bulk writes).
+func parseMySQLFastISODateTime(s string) (t time.Time, hasTZ bool, hasSec bool, ok bool) {
+	n := len(s)
+	if n < 16 || n > 40 {
+		return time.Time{}, false, false, false
+	}
+	if s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' {
+		return time.Time{}, false, false, false
+	}
+	parse2 := func(i int) (int, bool) {
+		a, b := s[i], s[i+1]
+		if a < '0' || a > '9' || b < '0' || b > '9' {
+			return 0, false
+		}
+		return int(a-'0')*10 + int(b-'0'), true
+	}
+	y1, ok1 := parse2(0)
+	y2, ok2 := parse2(2)
+	mo, ok3 := parse2(5)
+	d, ok4 := parse2(8)
+	hh, ok5 := parse2(11)
+	mm, ok6 := parse2(14)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+		return time.Time{}, false, false, false
+	}
+	year := y1*100 + y2
+	if mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 {
+		return time.Time{}, false, false, false
+	}
+	// Validate calendar day (handles Feb 29 leap years, 30-day months).
+	if d > mysqlDaysInMonth(year, time.Month(mo)) {
+		return time.Time{}, false, false, false
+	}
+	pos := 16
+	ss := 0
+	ns := 0
+	if pos < n && s[pos] == ':' {
+		if pos+3 > n {
+			return time.Time{}, false, false, false
+		}
+		var okS bool
+		ss, okS = parse2(pos + 1)
+		if !okS || ss > 59 {
+			return time.Time{}, false, false, false
+		}
+		hasSec = true
+		pos += 3
+		if pos < n && s[pos] == '.' {
+			pos++
+			fracStart := pos
+			scale := 100_000_000
+			for pos < n && s[pos] >= '0' && s[pos] <= '9' {
+				if pos-fracStart >= 9 {
+					return time.Time{}, false, false, false
+				}
+				ns += int(s[pos]-'0') * scale
+				scale /= 10
+				pos++
+			}
+			if pos == fracStart {
+				return time.Time{}, false, false, false
+			}
+		}
+	}
+	loc := time.UTC
+	if pos < n {
+		switch s[pos] {
+		case 'Z':
+			if pos+1 != n {
+				return time.Time{}, false, false, false
+			}
+			hasTZ = true
+		case '+', '-':
+			sign := 1
+			if s[pos] == '-' {
+				sign = -1
+			}
+			tz := s[pos+1:]
+			var tzh, tzm int
+			var okH, okM bool
+			switch len(tz) {
+			case 2:
+				tzh, okH = parse2(pos + 1)
+				okM = true
+			case 4:
+				tzh, okH = parse2(pos + 1)
+				tzm, okM = parse2(pos + 3)
+			case 5:
+				if tz[2] != ':' {
+					return time.Time{}, false, false, false
+				}
+				tzh, okH = parse2(pos + 1)
+				tzm, okM = parse2(pos + 4)
+			default:
+				return time.Time{}, false, false, false
+			}
+			if !okH || !okM || tzh > 23 || tzm > 59 {
+				return time.Time{}, false, false, false
+			}
+			off := sign * (tzh*3600 + tzm*60)
+			if off != 0 {
+				loc = time.FixedZone("", off)
+			}
+			hasTZ = true
+		default:
+			return time.Time{}, false, false, false
+		}
+	}
+	return time.Date(year, time.Month(mo), d, hh, mm, ss, ns, loc), hasTZ, hasSec, true
+}
+
 func parseMySQLCalendarTimestamp(s string) (time.Time, bool) {
 	if len(s) < 16 || len(s) > 35 {
 		return time.Time{}, false
 	}
-	for _, layout := range []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05.999999999",
-		"2006-01-02T15:04:05",
-		"2006-01-02 15:04",
-		"2006-01-02T15:04",
-	} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t, true
-		}
+	if t, _, _, ok := parseMySQLFastISODateTime(s); ok {
+		return t, true
 	}
 	return time.Time{}, false
 }
@@ -2263,39 +2473,14 @@ func parseMySQLTimeOfDay(s string) (t time.Time, hasTZ bool, isTopOfHour bool, o
 	if len(s) < 19 || len(s) > 64 {
 		return time.Time{}, false, false, false
 	}
-	if s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':' {
+	parsed, tz, hasSec, fastOK := parseMySQLFastISODateTime(s)
+	if !fastOK || !hasSec {
 		return time.Time{}, false, false, false
 	}
-	for _, layout := range []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02 15:04:05.999999999Z07:00",
-		"2006-01-02 15:04:05Z07:00",
-		"2006-01-02 15:04:05.999999999-0700",
-		"2006-01-02 15:04:05-0700",
-		"2006-01-02 15:04:05-07",
-	} {
-		if parsed, err := time.Parse(layout, s); err == nil {
-			if parsed.Hour() == 0 && parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0 {
-				return time.Time{}, false, false, false
-			}
-			return parsed, true, parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0, true
-		}
+	if parsed.Hour() == 0 && parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0 {
+		return time.Time{}, false, false, false
 	}
-	for _, layout := range []string{
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05.999999999",
-		"2006-01-02T15:04:05",
-	} {
-		if parsed, err := time.Parse(layout, s); err == nil {
-			if parsed.Hour() == 0 && parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0 {
-				return time.Time{}, false, false, false
-			}
-			return parsed, false, parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0, true
-		}
-	}
-	return time.Time{}, false, false, false
+	return parsed, tz, parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0, true
 }
 
 func mysqlClockOffsetDelta(rec, live string, recAt, now time.Time) (delta time.Duration, isFullTime bool, topOfHour bool, bothFuture bool, ok bool) {
@@ -2356,6 +2541,9 @@ func mysqlClockOffsetDelta(rec, live string, recAt, now time.Time) (delta time.D
 // scanning unrelated world timezones where a 06:50 UTC recording and an 08:39
 // UTC replay could straddle a distant midnight and alias yesterday with today).
 func mysqlPlainDateSameClockDistance(rec, live string, opts dynamicval.Options) bool {
+	if opts.MockReplay {
+		return false
+	}
 	rDate, rOK := parseMySQLCalendarDate(rec)
 	lDate, lOK := parseMySQLCalendarDate(live)
 	if !rOK || !lOK || opts.RecordedAt.IsZero() {
@@ -2408,41 +2596,15 @@ func parseMySQLRoundedBucketTime(s string) (t time.Time, hasTZ bool, isMidnight 
 	if len(s) < 19 || len(s) > 64 {
 		return time.Time{}, false, false, false
 	}
-	if s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':' {
+	parsed, tz, hasSec, fastOK := parseMySQLFastISODateTime(s)
+	if !fastOK || !hasSec {
 		return time.Time{}, false, false, false
 	}
-	for _, layout := range []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02 15:04:05.999999999Z07:00",
-		"2006-01-02 15:04:05Z07:00",
-		"2006-01-02 15:04:05.999999999-0700",
-		"2006-01-02 15:04:05-0700",
-		"2006-01-02 15:04:05-07",
-	} {
-		if parsed, err := time.Parse(layout, s); err == nil {
-			if parsed.Second() != 0 || parsed.Nanosecond() != 0 || (parsed.Minute() != 0 && parsed.Minute() != 30) {
-				return time.Time{}, false, false, false
-			}
-			mid := parsed.Hour() == 0 && parsed.Minute() == 0
-			return parsed, true, mid, true
-		}
+	if parsed.Second() != 0 || parsed.Nanosecond() != 0 || (parsed.Minute() != 0 && parsed.Minute() != 30) {
+		return time.Time{}, false, false, false
 	}
-	for _, layout := range []string{
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05.999999999",
-		"2006-01-02T15:04:05",
-	} {
-		if parsed, err := time.Parse(layout, s); err == nil {
-			if parsed.Second() != 0 || parsed.Nanosecond() != 0 || (parsed.Minute() != 0 && parsed.Minute() != 30) {
-				return time.Time{}, false, false, false
-			}
-			mid := parsed.Hour() == 0 && parsed.Minute() == 0
-			return parsed, false, mid, true
-		}
-	}
-	return time.Time{}, false, false, false
+	mid := parsed.Hour() == 0 && parsed.Minute() == 0
+	return parsed, tz, mid, true
 }
 
 // mysqlRoundedSlotOffsetWithinStep reports whether rec and live are both whole
@@ -2453,7 +2615,7 @@ func parseMySQLRoundedBucketTime(s string) (t time.Time, hasTZ bool, isMidnight 
 // holds identically for UTC and non-UTC apps (e.g. IST UTC+05:30).
 // Midnight-to-midnight pairs are left to calendar-day distance.
 func mysqlRoundedSlotOffsetWithinStep(rec, live string, opts dynamicval.Options) (time.Duration, bool) {
-	if rec == "" || live == "" || rec == live || opts.RecordedAt.IsZero() {
+	if opts.MockReplay || rec == "" || live == "" || rec == live || opts.RecordedAt.IsZero() {
 		return 0, false
 	}
 	if (opts.IsKnownValue != nil && opts.IsKnownValue(live)) ||
@@ -2517,7 +2679,7 @@ func mysqlValueExactClockDistance(rec, live string, opts dynamicval.Options) boo
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, now) &&
+	if (mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, now) || mysqlCanUseYearMonthClockHelper(rec, live, opts.RecordedAt, now)) &&
 		mysqlCanUseCrossZoneClockHelper(rec, live, opts.FieldName) &&
 		dynamicval.SameClockDistanceAcrossZones(rec, opts.RecordedAt, live, now) {
 		return true
@@ -2587,19 +2749,17 @@ func mysqlParsePeriodBoundaryDate(raw string) (year int, month time.Month, day i
 	if d, okD := parseMySQLCalendarDate(s); okD {
 		return d.Year(), d.Month(), d.Day(), "date", true
 	}
-	for _, layout := range mysqlInstantLayouts {
-		if t, err := time.Parse(layout, s); err == nil {
-			u := t.UTC()
-			h, m, sec := u.Clock()
-			ns := u.Nanosecond()
-			if h == 0 && m == 0 && sec == 0 && ns == 0 {
-				return u.Year(), u.Month(), u.Day(), "bod", true
-			}
-			if h == 23 && m == 59 && sec == 59 && (ns == 0 || ns == 999_000_000 || ns == 999_999_000 || ns == 999_999_999) {
-				return u.Year(), u.Month(), u.Day(), "eod", true
-			}
-			return 0, 0, 0, "", false
+	if t, _, hasSec, fastOK := parseMySQLFastISODateTime(s); fastOK && hasSec {
+		u := t.UTC()
+		h, m, sec := u.Clock()
+		ns := u.Nanosecond()
+		if h == 0 && m == 0 && sec == 0 && ns == 0 {
+			return u.Year(), u.Month(), u.Day(), "bod", true
 		}
+		if h == 23 && m == 59 && sec == 59 && (ns == 0 || ns == 999_000_000 || ns == 999_999_000 || ns == 999_999_999) {
+			return u.Year(), u.Month(), u.Day(), "eod", true
+		}
+		return 0, 0, 0, "", false
 	}
 	return 0, 0, 0, "", false
 }
@@ -2840,7 +3000,7 @@ func mysqlValueHasClockDistanceMismatch(
 	if !isWrite || !writeRepeatOrOutside {
 		return false
 	}
-	if rec == "" || live == "" || rec == live || opts.RecordedAt.IsZero() || opts.IndexIncomplete {
+	if rec == "" || live == "" || rec == live || opts.RecordedAt.IsZero() {
 		return false
 	}
 	if strings.HasSuffix(rec, "%") && strings.HasSuffix(live, "%") {
@@ -2850,6 +3010,30 @@ func mysqlValueHasClockDistanceMismatch(
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now()
+	}
+	if (mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, now) || mysqlCanUseYearMonthClockHelper(rec, live, opts.RecordedAt, now)) &&
+		dynamicval.SameClockDistanceAcrossZones(rec, opts.RecordedAt, live, now) {
+		return false
+	}
+	if _, _, rSep, rYM := parseMySQLYearMonthToken(rec); rYM {
+		if _, _, lSep, lYM := parseMySQLYearMonthToken(live); lYM && rSep == lSep {
+			if !mysqlLiveValueKnownFromInbound(mockDb, opts, live) && !dynamicval.SameClockDistanceAcrossZones(rec, opts.RecordedAt, live, now) {
+				return true
+			}
+		}
+	}
+	if isJSONContainerString(rec) && isJSONContainerString(live) {
+		mismatch := false
+		_, _ = sameJSONStringValueVerdict(context.Background(), rec, live, true, func(_, rv, lv string) (dynamicval.Verdict, string) {
+			if rv != lv && mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, opts, true, true) {
+				mismatch = true
+				return dynamicval.VerdictDifferent, "clock_distance"
+			}
+			return dynamicval.VerdictAppMinted, ""
+		})
+		if mismatch {
+			return true
+		}
 	}
 	delta, isFullTime, topOfHour, bothFuture, ok := mysqlClockOffsetDelta(rec, live, opts.RecordedAt, now)
 	if ok && isFullTime {
@@ -3439,11 +3623,13 @@ func mysqlCandidateWithinSlowClockWindow(
 // allowing the full walk to stop early on an Unclear ID fit without running
 // hundreds of dynamicval judge calls.
 func mysqlNoLaterExactInCands(
+	allCands []*models.Mock,
 	rest []*models.Mock,
 	req mysql.Request,
 	liveSQL string,
 	recMock *models.Mock,
 	baseOpts dynamicval.Options,
+	isInTestWrite bool,
 ) bool {
 	if len(rest) == 0 {
 		return true
@@ -3473,6 +3659,17 @@ func mysqlNoLaterExactInCands(
 				return false
 			}
 			continue
+		}
+		if isInTestWrite {
+			liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
+			if !mysqlLooksLikeJSONContainerText(liveClean) && dynamicval.IsMeasuredEqualValue("", liveClean) {
+				recClean := unquoteSQLLiteral(strings.TrimPrefix(recVals[k], mysqlSlotBytesPrefix))
+				if !mysqlLooksLikeJSONContainerText(recClean) {
+					if _, knd, _ := dynamicval.MatchFieldValueVerdict("", recClean, liveClean, cOpts); knd == dynamicval.KindMeasured {
+						continue
+					}
+				}
+			}
 		}
 		sum, hOK := mysqlSlotValueHash(liveVals[k])
 		if !hOK {
@@ -3647,16 +3844,21 @@ func mysqlCandidateHasClockDistanceMismatch(
 	includeOutsideWrites bool,
 	spentMemo *mysqlSpentClockWriteMemo,
 ) bool {
-	if !isWrite {
+	outsideInTest := mysqlIsInOpenTest(mockDb) && includeOutsideWrites
+	if !isWrite && !outsideInTest {
 		return false
 	}
-	if m == nil || liveSQL == "" || req.Header == nil || m.Spec.ReqTimestampMock.IsZero() || baseOpts.IndexIncomplete {
+	if m == nil || liveSQL == "" || req.Header == nil || m.Spec.ReqTimestampMock.IsZero() {
 		return false
 	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = m.Spec.ReqTimestampMock
+	now := baseOpts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
 	isRepeatOrOutside := func() bool {
-		if writeRepeatOrOutside {
+		if writeRepeatOrOutside || outsideInTest {
 			return true
 		}
 		if !includeOutsideWrites && spentMemo != nil {
@@ -3670,10 +3872,6 @@ func mysqlCandidateHasClockDistanceMismatch(
 	}
 	switch req.Header.Type {
 	case comQuery:
-		liveShape := extractQueryShape(liveSQL)
-		if liveShape == nil || !liveShape.ok || len(liveShape.literals) == 0 {
-			return false
-		}
 		var expQuery *mysql.QueryPacket
 		for j := range m.Spec.MySQLRequests {
 			if qp, ok := m.Spec.MySQLRequests[j].Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {
@@ -3684,13 +3882,38 @@ func mysqlCandidateHasClockDistanceMismatch(
 		if expQuery == nil {
 			return false
 		}
-		recShape := extractQueryShape(sqlStatementIdentity(expQuery.Query))
-		if recShape == nil || !recShape.ok || len(recShape.literals) != len(liveShape.literals) {
+		recSQL := sqlStatementIdentity(expQuery.Query)
+		if outsideInTest && recSQL != "" && recSQL != liveSQL {
+			if tps, ok := extractSQLDifferingTablePairs(recSQL, liveSQL); ok {
+				for _, tp := range tps {
+					if dynamicval.OutsideToInsideClockMismatchWithOptions(tp[0], m.Spec.ReqTimestampMock, tp[1], now, cOpts) {
+						return true
+					}
+				}
+			}
+		}
+		liveShape := extractQueryShape(liveSQL)
+		recShape := extractQueryShape(recSQL)
+		if liveShape == nil || !liveShape.ok || recShape == nil || !recShape.ok || len(recShape.literals) != len(liveShape.literals) {
+			if outsideInTest && recSQL != "" && recSQL != liveSQL {
+				return dynamicval.OutsideToInsideClockMismatchWithOptions(recSQL, m.Spec.ReqTimestampMock, liveSQL, now, cOpts)
+			}
 			return false
 		}
 		for k := range liveShape.literals {
-			if recShape.literals[k] != liveShape.literals[k] &&
-				mysqlValueHasClockDistanceMismatch(mockDb, recShape.literals[k], liveShape.literals[k], cOpts, true, true) &&
+			if recShape.literals[k] == liveShape.literals[k] {
+				continue
+			}
+			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(
+				unquoteSQLLiteral(recShape.literals[k]),
+				m.Spec.ReqTimestampMock,
+				unquoteSQLLiteral(liveShape.literals[k]),
+				now,
+				cOpts,
+			) {
+				return true
+			}
+			if mysqlValueHasClockDistanceMismatch(mockDb, recShape.literals[k], liveShape.literals[k], cOpts, true, true) &&
 				isRepeatOrOutside() {
 				return true
 			}
@@ -3701,17 +3924,31 @@ func mysqlCandidateHasClockDistanceMismatch(
 			return false
 		}
 		liveParams := executeOwnParameters(actExec, -1)
-		if len(liveParams) == 0 {
-			return false
-		}
 		var expExec *mysql.StmtExecutePacket
+		var expStoredSQL string
 		for j := range m.Spec.MySQLRequests {
 			if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
 				expExec = ep
+				expStoredSQL = m.Spec.MySQLRequests[j].StoredQuery()
 				break
 			}
 		}
 		if expExec == nil {
+			return false
+		}
+		if outsideInTest && expStoredSQL != "" {
+			recSQL := sqlStatementIdentity(expStoredSQL)
+			if recSQL != "" && recSQL != liveSQL {
+				if tps, ok := extractSQLDifferingTablePairs(recSQL, liveSQL); ok {
+					for _, tp := range tps {
+						if dynamicval.OutsideToInsideClockMismatchWithOptions(tp[0], m.Spec.ReqTimestampMock, tp[1], now, cOpts) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		if len(liveParams) == 0 {
 			return false
 		}
 		recParams := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, len(liveParams))]
@@ -3721,8 +3958,13 @@ func mysqlCandidateHasClockDistanceMismatch(
 		for k := range liveParams {
 			rs, rOK := rawMySQLParamScalarText(recParams[k].Value)
 			ls, lOK := rawMySQLParamScalarText(liveParams[k].Value)
-			if rOK && lOK && rs != ls &&
-				mysqlValueHasClockDistanceMismatch(mockDb, rs, ls, cOpts, true, true) &&
+			if !rOK || !lOK || rs == ls {
+				continue
+			}
+			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, cOpts) {
+				return true
+			}
+			if mysqlValueHasClockDistanceMismatch(mockDb, rs, ls, cOpts, true, true) &&
 				isRepeatOrOutside() {
 				return true
 			}
@@ -3850,6 +4092,49 @@ func mysqlLongTextValueBytes(v any) ([]byte, bool) {
 	return nil, false
 }
 
+func mysqlStringContainCalendarDate(s string) bool {
+	if len(s) < 10 {
+		return false
+	}
+	for i := 0; i <= len(s)-10; i++ {
+		if (s[i] != '1' && s[i] != '2') || (s[i] == '1' && s[i+1] != '9') || (s[i] == '2' && s[i+1] != '0') {
+			continue
+		}
+		if s[i+2] < '0' || s[i+2] > '9' || s[i+3] < '0' || s[i+3] > '9' {
+			continue
+		}
+		sep := s[i+4]
+		if sep != '-' && sep != '/' {
+			continue
+		}
+		if s[i+5] < '0' || s[i+5] > '1' || s[i+6] < '0' || s[i+6] > '9' {
+			continue
+		}
+		month := (s[i+5]-'0')*10 + (s[i+6] - '0')
+		if month < 1 || month > 12 {
+			continue
+		}
+		if s[i+7] != sep {
+			continue
+		}
+		if s[i+8] < '0' || s[i+8] > '3' || s[i+9] < '0' || s[i+9] > '9' {
+			continue
+		}
+		day := (s[i+8]-'0')*10 + (s[i+9] - '0')
+		if day < 1 || day > 31 {
+			continue
+		}
+		if i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+			continue
+		}
+		if i+10 < len(s) && s[i+10] >= '0' && s[i+10] <= '9' {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func extractMySQLLongTextKeys(req mysql.Request, liveSQL string, liveStatementParams int) []mysqlLongTextKey {
 	if req.Header == nil {
 		return nil
@@ -3866,12 +4151,11 @@ func extractMySQLLongTextKeys(req mysql.Request, liveSQL string, liveStatementPa
 		var out []mysqlLongTextKey
 		for k, lit := range shape.literals {
 			if len(lit) >= mysqlLongTextIndexMinBytes {
-				b := []byte(lit)
 				out = append(out, mysqlLongTextKey{
 					slot:    k,
-					n:       len(b),
-					sum:     sha256.Sum256(b),
-					hasDate: mysqlBytesContainCalendarDate(b),
+					n:       len(lit),
+					sum:     mysqlSHA256String(lit),
+					hasDate: mysqlStringContainCalendarDate(lit),
 				})
 			}
 		}
@@ -3887,6 +4171,17 @@ func extractMySQLLongTextKeys(req mysql.Request, liveSQL string, liveStatementPa
 		}
 		var out []mysqlLongTextKey
 		for k, p := range params {
+			if s, isStr := p.Value.(string); isStr {
+				if len(s) >= mysqlLongTextIndexMinBytes {
+					out = append(out, mysqlLongTextKey{
+						slot:    k,
+						n:       len(s),
+						sum:     mysqlSHA256String(s),
+						hasDate: mysqlStringContainCalendarDate(s),
+					})
+				}
+				continue
+			}
 			if raw, ok := mysqlLongTextValueBytes(p.Value); ok {
 				out = append(out, mysqlLongTextKey{
 					slot:    k,
@@ -3987,6 +4282,12 @@ func mysqlMockLongTextMatchMask(m *models.Mock, want []mysqlLongTextKey, ignoreS
 			for i := 0; i < limit; i++ {
 				wk := want[i]
 				if wk.slot < 0 || wk.slot >= len(params) {
+					continue
+				}
+				if s, isStr := params[wk.slot].Value.(string); isStr {
+					if len(s) == wk.n && mysqlSHA256String(s) == wk.sum {
+						mask |= 1 << uint(i)
+					}
 					continue
 				}
 				if raw, ok := mysqlLongTextValueBytes(params[wk.slot].Value); ok && len(raw) == wk.n && sha256.Sum256(raw) == wk.sum {
@@ -4439,6 +4740,64 @@ func mysqlLooksLikeDateHourOrMinute(s string) bool {
 	return false
 }
 
+func parseMySQLYearMonthToken(val string) (year, month int, sep byte, ok bool) {
+	s := strings.TrimSuffix(val, "%")
+	if len(s) == 8 && s[7] == '*' {
+		s = s[:7]
+	}
+	return dynamicval.ParseYearMonthToken(s)
+}
+
+func mysqlStringContainsYearMonth(s string) bool {
+	if _, _, _, ok := parseMySQLYearMonthToken(s); ok {
+		return true
+	}
+	n := len(s)
+	if n == 6 {
+		if y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0'); s[0] >= '1' && s[0] <= '2' && y >= 1970 && y <= 2100 && s[4] >= '0' && s[4] <= '1' && s[5] >= '0' && s[5] <= '9' {
+			mo := int(s[4]-'0')*10 + int(s[5]-'0')
+			if mo >= 1 && mo <= 12 {
+				return true
+			}
+		}
+		return false
+	}
+	if n < 7 || n > 256 {
+		return false
+	}
+	for i := 0; i <= n-7; i++ {
+		if (s[i] != '1' && s[i] != '2') || (s[i] == '1' && s[i+1] != '9') || (s[i] == '2' && s[i+1] != '0') {
+			continue
+		}
+		if i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+			continue
+		}
+		sep := s[i+4]
+		if sep != '-' && sep != '/' && sep != '.' && sep != '_' {
+			continue
+		}
+		if _, _, _, ok := dynamicval.ParseYearMonthToken(s[i : i+7]); !ok {
+			continue
+		}
+		if i+7 < n && s[i+7] >= '0' && s[i+7] <= '9' {
+			continue
+		}
+		// Never mistake a full YYYY-MM-DD date for a year-month token.
+		if i+9 < n && s[i+7] == sep && s[i+8] >= '0' && s[i+8] <= '9' && s[i+9] >= '0' && s[i+9] <= '9' {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func mysqlCanUseYearMonthClockHelper(rec, live string, recAt, now time.Time) bool {
+	if !dynamicval.ClockMonthMoved(recAt, now) {
+		return false
+	}
+	return mysqlStringContainsYearMonth(rec) && mysqlStringContainsYearMonth(live)
+}
+
 func mysqlValueLooksLikeClockDateOrTime(val string) bool {
 	if len(val) < 5 || len(val) > 128 {
 		return false
@@ -4448,6 +4807,9 @@ func mysqlValueLooksLikeClockDateOrTime(val string) bool {
 		return false
 	}
 	if mysqlLooksLikeDateHourOrMinute(s) {
+		return true
+	}
+	if _, _, _, ok := parseMySQLYearMonthToken(s); ok {
 		return true
 	}
 	if len(s) < 8 {
@@ -4494,29 +4856,85 @@ func mysqlReqHasClockDateOrTime(req mysql.Request, liveSQL string) bool {
 	return false
 }
 
+func mysqlValueOrEmbeddedDateKnown(opts dynamicval.Options, val string) bool {
+	if opts.IsKnownValue == nil && opts.IsKnownDate == nil && opts.WasAnsweredBefore == nil {
+		return false
+	}
+	check := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		if opts.IsKnownValue != nil && opts.IsKnownValue(s) {
+			return true
+		}
+		if opts.IsKnownDate != nil && opts.IsKnownDate(s) {
+			return true
+		}
+		if opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() && opts.WasAnsweredBefore(s, opts.RecordedAt) {
+			return true
+		}
+		return false
+	}
+	if check(val) {
+		return true
+	}
+	for _, sp := range findMySQLEmbeddedDateSpans(strings.TrimSuffix(val, "%")) {
+		sub := val[sp.start:sp.end]
+		if check(sub) {
+			return true
+		}
+		if len(sub) == 8 {
+			if check(sub[0:4] + "-" + sub[4:6] + "-" + sub[6:8]) {
+				return true
+			}
+		} else if len(sub) == 10 && (sub[4] == '-' || sub[4] == '/') && (sub[7] == '-' || sub[7] == '/') {
+			if check(sub[0:4] + sub[5:7] + sub[8:10]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func mysqlLiveValueKnownFromInbound(mockDb integrations.MockMemDb, baseOpts dynamicval.Options, val string) bool {
+	if baseOpts.HasInboundDay != nil && dynamicval.HasInboundLiveDate(val, baseOpts) {
+		return true
+	}
 	var loc *time.Location
 	if !baseOpts.Now.IsZero() {
 		loc = baseOpts.Now.Location()
 	}
 	spellings := mysqlDateInstantSpellings(val, loc)
-	if mockDb != nil {
-		if inbound, unread := integrations.InboundOriginOf(mockDb); !unread && inbound != nil {
-			for _, sp := range spellings {
-				if inbound.Contains(sp) {
-					return true
-				}
-			}
+	checkInbound := func(s string) bool {
+		if s == "" {
+			return false
 		}
-	}
-	if baseOpts.IsKnownDate != nil {
-		for _, sp := range spellings {
-			if baseOpts.IsKnownDate(sp) {
+		if mockDb != nil {
+			if inbound, unread := integrations.InboundOriginOf(mockDb); !unread && inbound != nil && inbound.Contains(s) {
 				return true
 			}
 		}
+		return baseOpts.IsKnownDate != nil && baseOpts.IsKnownDate(s)
 	}
-	if spans := findMySQLDelimitedEmbeddedDateSpans(strings.TrimSuffix(val, "%")); len(spans) > 0 {
+	for _, sp := range spellings {
+		if checkInbound(sp) {
+			return true
+		}
+	}
+	trimmed := strings.TrimSuffix(val, "%")
+	for _, sp := range findMySQLEmbeddedDateSpans(trimmed) {
+		sub := trimmed[sp.start:sp.end]
+		if checkInbound(sub) {
+			return true
+		}
+		if len(sub) == 8 && checkInbound(sub[0:4]+"-"+sub[4:6]+"-"+sub[6:8]) {
+			return true
+		}
+		if len(sub) == 10 && (sub[4] == '-' || sub[4] == '/') && (sub[7] == '-' || sub[7] == '/') && checkInbound(sub[0:4]+sub[5:7]+sub[8:10]) {
+			return true
+		}
+	}
+	if spans := findMySQLDelimitedEmbeddedDateSpans(trimmed); len(spans) > 0 {
 		s := strings.TrimSuffix(val, "%")
 		allKnown := true
 		for _, sp := range spans {
@@ -4552,6 +4970,9 @@ func mysqlEqualValueAtDifferentClockDistance(val string, recAt, now time.Time) b
 			d = -d
 		}
 		return d > 10*time.Second || recOff != nowOff
+	}
+	if _, _, _, ok := parseMySQLYearMonthToken(s); ok {
+		return dynamicval.ClockMonthMoved(recAt, now)
 	}
 	_, isPlain := parseMySQLCalendarDate(s)
 	if !isPlain {
@@ -4972,11 +5393,11 @@ func pickMySQLClockDistanceMockWithOutside(
 	reordered bool,
 	allowOutside bool,
 ) *models.Mock {
-	if len(cands) == 0 || liveSQL == "" || req.Header == nil || isMySQLLearnRound(ctx) {
+	if len(cands) == 0 || liveSQL == "" || req.Header == nil || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
-	if baseOpts.Now.IsZero() || baseOpts.IndexIncomplete {
+	if baseOpts.MockReplay || baseOpts.Now.IsZero() || baseOpts.IndexIncomplete {
 		return nil
 	}
 	if mockDb != nil {
@@ -4987,6 +5408,30 @@ func pickMySQLClockDistanceMockWithOutside(
 	isWrite := liveSQL != "" && !sqlIsReadOnly(liveSQL)
 	if isWrite && mysqlHasSpentOwnClockWrite(mockDb, gate, req, liveSQL, baseOpts, allowOutside || integrations.IsOutsideTest(mockDb)) {
 		return nil
+	}
+	if isWrite && !integrations.IsOutsideTest(mockDb) && len(cands) >= 5 {
+		if liveVals, ok := extractMySQLLiveSlotScalars(req, liveSQL, -1); ok {
+			if rec0Vals, rOK := extractMySQLMockSlotScalars(cands[0], req.Header.Type, len(liveVals)); rOK && len(rec0Vals) == len(liveVals) {
+				c0Opts := baseOpts
+				c0Opts.RecordedAt = cands[0].Spec.ReqTimestampMock
+				for k := range liveVals {
+					liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
+					if mysqlLooksLikeJSONContainerText(liveClean) || !dynamicval.IsMeasuredEqualValue("", liveClean) {
+						continue
+					}
+					rec0Clean := unquoteSQLLiteral(strings.TrimPrefix(rec0Vals[k], mysqlSlotBytesPrefix))
+					if mysqlLooksLikeJSONContainerText(rec0Clean) {
+						continue
+					}
+					if rec0Clean == liveClean {
+						return nil
+					}
+					if _, knd, _ := dynamicval.MatchFieldValueVerdict("", rec0Clean, liveClean, c0Opts); knd == dynamicval.KindMeasured {
+						return nil
+					}
+				}
+			}
+		}
 	}
 	reqType := req.Header.Type
 	var actQuery *mysql.QueryPacket
@@ -5069,6 +5514,14 @@ func pickMySQLClockDistanceMockWithOutside(
 			}
 			if isOutsideWrite && (isMySQLOutsideMockUsed(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m)) {
 				continue
+			}
+			if isWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
+				if isMySQLOutsideMockUsed(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
+					continue
+				}
+				if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, liveSQL, req, baseOpts, true, true, true, nil) {
+					continue
+				}
 			}
 			if m.Spec.ReqTimestampMock.IsZero() {
 				continue
@@ -5349,7 +5802,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 		return nil
 	}
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
-	if baseOpts.Now.IsZero() || baseOpts.IndexIncomplete {
+	if baseOpts.Now.IsZero() {
 		return nil
 	}
 	if mockDb != nil {
@@ -5425,7 +5878,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 			if recShape == nil || !recShape.ok || recShape.template != liveShape.template || recShape.comments != liveShape.comments || len(recShape.literals) != len(liveShape.literals) {
 				continue
 			}
-			allOK, allExact, anyDiff, anyPeriod := true, true, false, false
+			allOK, allExact, anyDiff, anyPeriod, anyFullTime := true, true, false, false, false
 			for k := range liveShape.literals {
 				if recShape.literals[k] == liveShape.literals[k] {
 					continue
@@ -5439,6 +5892,9 @@ func pickMySQLUnusedOwnMovedDateMock(
 				}
 				if k < len(fnames.litCols) {
 					cOpts.FieldName = fnames.litCols[k]
+				}
+				if delta, isFull, _, _, okFull := mysqlClockOffsetDelta(recShape.literals[k], liveShape.literals[k], cOpts.RecordedAt, baseOpts.Now); okFull && isFull && delta <= 10*time.Second {
+					anyFullTime = true
 				}
 				pk := mysqlSamePeriodKind(recShape.literals[k], liveShape.literals[k], cOpts.RecordedAt, baseOpts.Now)
 				if pk != mysqlPeriodNone {
@@ -5454,7 +5910,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 					}
 				}
 			}
-			if allOK && anyDiff && (!requirePeriod || anyPeriod) {
+			if allOK && anyDiff && (!requirePeriod || anyPeriod || (allExact && anyFullTime)) {
 				if allExact {
 					return m
 				}
@@ -5487,7 +5943,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 				continue
 			}
 			checkTypes := typesSentByBoth(expExec, actExec)
-			allOK, allExact, anyDiff, anyPeriod := true, true, false, false
+			allOK, allExact, anyDiff, anyPeriod, anyFullTime := true, true, false, false, false
 			for k := range liveParams {
 				rp, lp := recParams[k], liveParams[k]
 				if checkTypes && (rp.Type != lp.Type || rp.Unsigned != lp.Unsigned || rp.Name != lp.Name) {
@@ -5517,6 +5973,9 @@ func pickMySQLUnusedOwnMovedDateMock(
 				if k < len(fnames.paramCols) {
 					cOpts.FieldName = fnames.paramCols[k]
 				}
+				if delta, isFull, _, _, okFull := mysqlClockOffsetDelta(rs, ls, cOpts.RecordedAt, baseOpts.Now); okFull && isFull && delta <= 10*time.Second {
+					anyFullTime = true
+				}
 				pk := mysqlSamePeriodKind(rs, ls, cOpts.RecordedAt, baseOpts.Now)
 				if pk != mysqlPeriodNone {
 					anyPeriod = true
@@ -5531,7 +5990,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 					}
 				}
 			}
-			if allOK && anyDiff && (!requirePeriod || anyPeriod) {
+			if allOK && anyDiff && (!requirePeriod || anyPeriod || (allExact && anyFullTime)) {
 				if allExact {
 					return m
 				}

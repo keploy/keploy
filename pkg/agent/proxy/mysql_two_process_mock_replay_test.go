@@ -537,3 +537,109 @@ func (v *mysqlOrderedScopedView) HoldToRound(call integrations.CallRound) (integ
 func (v *mysqlOrderedScopedView) MarkCallRound() integrations.CallRound {
 	return integrations.MarkCallRound(v.MockMemDb)
 }
+
+// TestMySQL_LiveScopedMockDb_TwoTestsOneConnection_NoCrossTestLeak proves that
+// when two tests run sequentially on ONE persistent MySQL connection through a
+// real live *scopedMockDb (starts.Default.Begin/End, non-kept generation),
+// per-test caches never leak test 1's answer into test 2, and a test-2-only
+// query is answered cleanly on the same connection.
+func TestMySQL_LiveScopedMockDb_TwoTestsOneConnection_NoCrossTestLeak(t *testing.T) {
+	const (
+		sharedSQL = "SELECT val FROM items WHERE k = 'same'"
+		onlyBSQL  = "SELECT val FROM items WHERE k = 'only-b'"
+	)
+	base := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+
+	fake := &mysqlTwoProcFake{
+		parent:  map[uint32]uint32{},
+		birth:   map[uint32]time.Time{},
+		program: map[uint32]string{},
+	}
+	prevDefault := starts.Default
+	starts.Default = starts.New(fake, 0)
+	t.Cleanup(func() { starts.Default = prevDefault })
+
+	const workerPID uint32 = 201
+	fake.spawn(workerPID, 1, base, "worker.test")
+	starts.Default.SetTable("/suite", map[string]models.SetTable{
+		"pkg/testA": {Runner: []string{"m-testA-shared"}},
+		"pkg/testB": {Runner: []string{"m-testB-shared", "m-testB-only"}},
+	})
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	hs := mysqlWireHandshakeMock("hs-scoped-conn", base)
+	mA := mysqlWireQueryMock("m-testA-shared", sharedSQL, "ans-testA", base.Add(1*time.Millisecond))
+	mB := mysqlWireQueryMock("m-testB-shared", sharedSQL, "ans-testB", base.Add(2*time.Millisecond))
+	mBOnly := mysqlWireQueryMock("m-testB-only", onlyBSQL, "ans-onlyB", base.Add(3*time.Millisecond))
+	mm.SetMocksWithWindow(nil, []*models.Mock{hs, mA, mB, mBOnly}, models.BaseTime, base.Add(time.Hour))
+	mm.SetExactMatching(true)
+	mm.SetMockReplaySession(true)
+
+	liveDB := &scopedMockDb{MockMemDb: mm, pid: workerPID, live: true}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx = context.WithValue(ctx, models.ClientConnectionIDKey, "one-conn-two-tests")
+
+	app, agentEnd := net.Pipe()
+	defer func() { _ = app.Close(); _ = agentEnd.Close() }()
+	done := make(chan error, 1)
+	go func() {
+		done <- replayer.Replay(ctx, zap.NewNop(), agentEnd, &models.ConditionalDstCfg{Addr: "127.0.0.1:3306"}, liveDB, models.OutgoingOptions{})
+		_ = agentEnd.Close()
+	}()
+
+	// Handshake once on the persistent connection.
+	if g := mysqlWireReadPacket(t, app); len(g) == 0 || g[0] != mysql.HandshakeV10 {
+		t.Fatalf("expected HandshakeV10, got %x", g)
+	}
+	caps := uint32(mysql.CLIENT_PROTOCOL_41 | mysql.CLIENT_SECURE_CONNECTION | mysql.CLIENT_PLUGIN_AUTH)
+	hr41 := &mysql.HandshakeResponse41Packet{
+		CapabilityFlags: caps,
+		MaxPacketSize:   16777216,
+		CharacterSet:    0x21,
+		Username:        "app",
+		AuthResponse:    []byte{0x01, 0x02},
+		AuthPluginName:  "mysql_native_password",
+	}
+	payload, err := connphase.EncodeHandshakeResponse41(ctx, zap.NewNop(), hr41)
+	if err != nil {
+		t.Fatalf("encode hr41: %v", err)
+	}
+	mysqlWireSendPacket(t, app, 1, payload)
+	if okPkt := mysqlWireReadPacket(t, app); len(okPkt) == 0 || okPkt[0] != 0x00 {
+		t.Fatalf("expected handshake OK, got %x", okPkt)
+	}
+
+	sendQuery := func(q string) string {
+		t.Helper()
+		mysqlWireSendPacket(t, app, 0, append([]byte{mysql.COM_QUERY}, []byte(q)...))
+		pkt := mysqlWireReadPacket(t, app)
+		if len(pkt) < 7 || pkt[0] != 0x00 {
+			t.Fatalf("expected OK packet for %q, got %x", q, pkt)
+		}
+		return string(pkt[7:])
+	}
+
+	// Test A on the persistent connection.
+	starts.Default.Begin(workerPID, "pkg/testA", "/suite/pkg/testA", true, base.Add(10*time.Millisecond))
+	if got := sendQuery(sharedSQL); !strings.Contains(got, "ans-testA") {
+		t.Fatalf("testA shared query got %q, want ans-testA", got)
+	}
+	starts.Default.End(workerPID, "pkg/testA", true, base.Add(15*time.Millisecond))
+
+	// Test B on the SAME persistent connection: must get ans-testB (never cached ans-testA) + ans-onlyB.
+	starts.Default.Begin(workerPID, "pkg/testB", "/suite/pkg/testB", true, base.Add(20*time.Millisecond))
+	if got := sendQuery(sharedSQL); !strings.Contains(got, "ans-testB") {
+		t.Fatalf("testB shared query got %q, want ans-testB (cross-test leak!)", got)
+	}
+	if got := sendQuery(onlyBSQL); !strings.Contains(got, "ans-onlyB") {
+		t.Fatalf("testB only-B query got %q, want ans-onlyB", got)
+	}
+	starts.Default.End(workerPID, "pkg/testB", true, base.Add(25*time.Millisecond))
+
+	mysqlWireSendPacket(t, app, 0, []byte{mysql.COM_QUIT})
+	_ = app.Close()
+	<-done
+}
