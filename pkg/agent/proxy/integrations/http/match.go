@@ -2480,10 +2480,53 @@ func (h *HTTP) matchGiantStrict(
 			}
 		}
 		if len(pool) > 0 {
+			origPoolFirst := pool[0]
+			var wallHeaders []string
+			pool, wallHeaders = h.filterLoginWallFits(ctx, input, live, pool, own, mockDb, strict)
+			if len(pool) == 0 && len(wallHeaders) > 0 {
+				reason := models.FormatLoginWallRefusalReason(wallHeaders)
+				wallDiffs := make([]strictField, 0, len(wallHeaders))
+				for _, hdr := range wallHeaders {
+					wallDiffs = append(wallDiffs, strictField{
+						diff: models.MockFieldDiff{Path: "header." + hdr, Kind: models.DiffKindValueChanged},
+						why:  reason,
+					})
+				}
+				return false, nil, &matchDiag{
+					phase:         models.MatchPhaseStrict,
+					candidates:    len(comparedPool),
+					pool:          comparedPool,
+					live:          &live,
+					closest:       origPoolFirst,
+					differs:       wallDiffs,
+					schemaMatched: []*models.Mock{origPoolFirst},
+				}, false, nil
+			}
 			pool, rollbackLogin, emitLoginNotice = h.rankLoginHeaderFits(input, live, pool, mockDb, strict)
 			firstFit = pool[0]
 		}
 	} else if firstFit != nil {
+		origFirst := firstFit
+		kept, wallHeaders := h.filterLoginWallFits(ctx, input, live, []*models.Mock{firstFit}, own, mockDb, strict)
+		if len(kept) == 0 && len(wallHeaders) > 0 {
+			reason := models.FormatLoginWallRefusalReason(wallHeaders)
+			wallDiffs := make([]strictField, 0, len(wallHeaders))
+			for _, hdr := range wallHeaders {
+				wallDiffs = append(wallDiffs, strictField{
+					diff: models.MockFieldDiff{Path: "header." + hdr, Kind: models.DiffKindValueChanged},
+					why:  reason,
+				})
+			}
+			return false, nil, &matchDiag{
+				phase:         models.MatchPhaseStrict,
+				candidates:    len(comparedPool),
+				pool:          comparedPool,
+				live:          &live,
+				closest:       origFirst,
+				differs:       wallDiffs,
+				schemaMatched: []*models.Mock{origFirst},
+			}, false, nil
+		}
 		// Even on exact-value giant fit, reserve the exact login header and
 		// keep the changed-header notice emitter for non-login/host changes.
 		_, rollbackLogin, emitLoginNotice = h.rankLoginHeaderFits(input, live, []*models.Mock{firstFit}, mockDb, strict)
@@ -2526,7 +2569,7 @@ func (h *HTTP) matchGiantStrict(
 		}
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) && !mockHasDifferingLoginHeader(input, picked, strict) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	sv, claimed, cErr := h.claim(claimCtx, picked, mockDb, nil, nil)
@@ -3476,7 +3519,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if len(schemaMatched) == 0 {
 			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, rawOutsideCands); receipt != nil {
 				noteServedAs(how, false, false)
-				return true, receipt, nil, false, nil
+				return true, receipt.ShallowCopy(), nil, false, nil
 			}
 			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
 		}
@@ -7565,16 +7608,14 @@ func outsideMockBelongsToNoTest(
 	return true
 }
 
-// outsideWriteWHOHeaderNames lists identity, tenant, and credential headers
-// that must never differ on an outside-of-test changed HTTP write.
-func isOutsideWriteWHOHeader(lowerKey string) bool {
+// isOutsideWriteTenantOrUserHeader lists tenant and user identity headers that
+// keep distinct tenants/users apart on an outside-of-test changed HTTP write
+// (respecting the unseen-CI-rename rule for tenant headers).
+func isOutsideWriteTenantOrUserHeader(lowerKey string) bool {
 	switch lowerKey {
-	case "authorization", "proxy-authorization", "cookie",
-		"x-api-key", "api-key", "x-auth-token", "x-access-token",
-		"x-tenant", "x-tenant-id", "tenant-id",
+	case "x-tenant", "x-tenant-id", "tenant-id",
 		"x-org-id", "x-organization-id", "x-account-id",
-		"x-user-id", "x-customer-id", "x-forwarded-user", "x-remote-user",
-		"x-amz-security-token", "x-amz-credential":
+		"x-user-id", "x-customer-id", "x-forwarded-user", "x-remote-user":
 		return true
 	}
 	return false
@@ -7590,17 +7631,25 @@ func isOutsideWriteCredentialHeader(lowerKey string) bool {
 	return false
 }
 
-func outsideWriteWHOHeadersEqual(input *req, m *models.Mock, n strictNoise) bool {
+// outsideWriteTenantHeadersMatch checks tenant and user headers on an
+// outside-of-test changed HTTP write. Login/credential headers are NEVER
+// refused outside a test (they only order candidates via
+// outsideWriteLoginRank). Tenant headers whose live value occurs nowhere in
+// the recorded set count as a CI tenant rename and pass with a notice.
+func outsideWriteTenantHeadersMatch(
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+	loginWallIdx *models.LoginWallIndex,
+) (ok bool, renamedHeaders []string) {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
-		return false
+		return false, nil
 	}
 	recHdr := make(map[string]string, len(m.Spec.HTTPReq.Header))
 	for k, v := range m.Spec.HTTPReq.Header {
 		lk := strings.ToLower(k)
-		if !isOutsideWriteWHOHeader(lk) {
-			continue
-		}
-		if n.header[lk] && !isOutsideWriteCredentialHeader(lk) {
+		if !isOutsideWriteTenantOrUserHeader(lk) || n.header[lk] {
 			continue
 		}
 		recHdr[lk] = strings.TrimSpace(v)
@@ -7608,46 +7657,177 @@ func outsideWriteWHOHeadersEqual(input *req, m *models.Mock, n strictNoise) bool
 	liveHdr := make(map[string]string, len(input.header))
 	for k, vs := range input.header {
 		lk := strings.ToLower(k)
-		if !isOutsideWriteWHOHeader(lk) {
-			continue
-		}
-		if n.header[lk] && !isOutsideWriteCredentialHeader(lk) {
+		if !isOutsideWriteTenantOrUserHeader(lk) || n.header[lk] {
 			continue
 		}
 		liveHdr[lk] = strings.TrimSpace(strings.Join(vs, ","))
 	}
 	if len(recHdr) != len(liveHdr) {
-		return false
+		return false, nil
+	}
+	host := live.host
+	if host == "" {
+		host = liveHost(input)
 	}
 	for k, rv := range recHdr {
-		lv := liveHdr[k]
+		lv, exists := liveHdr[k]
+		if !exists {
+			return false, nil
+		}
 		if lv == rv {
 			continue
 		}
-		if n.headerValueOnly[k] || isOutsideWriteCredentialHeader(k) {
-			if authid.IsMasked(rv) {
+		if models.IsTenantWallHeader(k) && loginWallIdx != nil {
+			normLive := models.NormalizeLoginWallValue(k, lv)
+			if normLive != "" && !loginWallIdx.HasValue(host, k, normLive) {
+				renamedHeaders = append(renamedHeaders, k)
 				continue
 			}
-			rid, rk := authid.IdentityRecorded(rv, nil)
-			lid, lk := authid.Identity(lv)
-			if rk != authid.KindUnknown && lk != authid.KindUnknown &&
-				rk != authid.KindOpaque && lk != authid.KindOpaque &&
-				(rk != lk || rid != lid) {
-				return false
+		}
+		return false, nil
+	}
+	return true, renamedHeaders
+}
+
+// outsideWriteLoginRank orders outside-of-test changed-write candidates by
+// login/credential header identity without ever refusing a login header:
+//
+//	0 = same credential identity (or no credential headers)
+//	1 = masked, opaque, or unknown credential identity
+//	2 = different known structured identity (e.g. different JWT sub or AWS key)
+func outsideWriteLoginRank(input *req, m *models.Mock, n strictNoise) (rank int, changedHeaders []string) {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return 1, nil
+	}
+	recHdr := make(map[string]string, 4)
+	for k, v := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(k)
+		if !isOutsideWriteCredentialHeader(lk) || n.header[lk] {
+			continue
+		}
+		recHdr[lk] = strings.TrimSpace(v)
+	}
+	liveHdr := make(map[string]string, 4)
+	for k, vs := range input.header {
+		lk := strings.ToLower(k)
+		if !isOutsideWriteCredentialHeader(lk) || n.header[lk] {
+			continue
+		}
+		liveHdr[lk] = strings.TrimSpace(strings.Join(vs, ","))
+	}
+	for k, rv := range recHdr {
+		lv, ok := liveHdr[k]
+		if !ok {
+			if rank < 1 {
+				rank = 1
+			}
+			changedHeaders = append(changedHeaders, k)
+			continue
+		}
+		if lv == rv {
+			continue
+		}
+		changedHeaders = append(changedHeaders, k)
+		if authid.IsMasked(rv) {
+			if rank < 1 {
+				rank = 1
 			}
 			continue
 		}
+		rid, rk := authid.IdentityRecorded(rv, nil)
+		lid, lk := authid.Identity(lv)
+		if rk != authid.KindUnknown && lk != authid.KindUnknown &&
+			rk != authid.KindOpaque && lk != authid.KindOpaque {
+			if rk == lk && rid == lid {
+				continue
+			}
+			rank = 2
+			continue
+		}
+		if rank < 1 {
+			rank = 1
+		}
+	}
+	for k := range liveHdr {
+		if _, ok := recHdr[k]; !ok {
+			if rank < 1 {
+				rank = 1
+			}
+			changedHeaders = append(changedHeaders, k)
+		}
+	}
+	return rank, changedHeaders
+}
+
+func destHostnameOnly(d destination) string {
+	h := strings.ToLower(strings.TrimSpace(d.host))
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(h, "[]")
+}
+
+func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock, targetHost string) bool {
+	if targetHost == "" {
 		return false
 	}
-	return true
+	for _, m := range cands {
+		if m != nil && destHostnameOnly(recordedDestination(m)) == targetHost {
+			return true
+		}
+	}
+	if mockDb == nil {
+		return false
+	}
+	found := false
+	_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
+		m, err := load()
+		if err != nil || m == nil {
+			return true
+		}
+		if destHostnameOnly(recordedDestination(m)) == targetHost {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// outsideWriteHostTier checks hostname compatibility for outside-of-test
+// changed writes while remaining port-tolerant for ephemeral/testcontainer
+// ports:
+//
+//	 0 = exact same destination (host:port)
+//	 1 = same hostname, different port (ephemeral/container port)
+//	 2 = different hostname where live hostname occurs nowhere in recording (CI host rename)
+//	-1 = different hostname where live hostname exists elsewhere in recording (refused)
+func outsideWriteHostTier(live destination, m *models.Mock, liveHostKnownInSet bool) int {
+	recDest := recordedDestination(m)
+	if sameDestination(live, recDest) {
+		return 0
+	}
+	lh := destHostnameOnly(live)
+	rh := destHostnameOnly(recDest)
+	if lh == "" || rh == "" || lh == rh {
+		return 1
+	}
+	if liveHostKnownInSet {
+		return -1
+	}
+	return 2
 }
 
 // filterOutsideChangedWriteCandidates enforces the outside-of-test changed-write
 // rule: a changed HTTP write outside every open test may only be answered by an
 // UNUSED recording that belongs to NO test (neither by mappings/pool scope nor
-// by its recorded test window); among several eligible recordings, the fewest
-// differing values wins, and on a tie the earliest unused recording in recorded
-// order wins with one notice per call shape.
+// by its recorded test window); candidates are ordered by host match (same
+// host:port -> same hostname ignoring port -> CI-renamed host), login identity
+// (same -> unknown/masked -> other), fewest differing values, and earliest
+// unused recording in recorded order on ties with one notice per call shape.
 func (h *HTTP) filterOutsideChangedWriteCandidates(
 	ctx context.Context,
 	input *req,
@@ -7663,8 +7843,18 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
 	servedTracker := servedInReplayFor(mockDb)
+	loginWallIdx := integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
+	liveHostOnly := destHostnameOnly(live)
+	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
 
-	eligible := make([]*models.Mock, 0, len(cands))
+	type candRank struct {
+		mock         *models.Mock
+		hostTier     int
+		loginRank    int
+		diffCount    int
+		noticeFields []string
+	}
+	eligible := make([]candRank, 0, len(cands))
 	for _, m := range cands {
 		if m == nil {
 			continue
@@ -7678,45 +7868,75 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
 			continue
 		}
-		if !outsideWriteWHOHeadersEqual(input, m, n) {
+		ht := outsideWriteHostTier(live, m, liveHostKnown)
+		if ht < 0 {
 			continue
 		}
-		eligible = append(eligible, m)
-	}
-	if len(eligible) <= 1 {
-		return eligible
-	}
-	bestDiffs := math.MaxInt
-	var best []*models.Mock
-	for _, m := range eligible {
-		d := len(strictDiff(ctx, input, live, m, n))
-		if d < bestDiffs {
-			bestDiffs = d
-			best = best[:0]
-			best = append(best, m)
-		} else if d == bestDiffs {
-			best = append(best, m)
+		tenantOK, renamedTenants := outsideWriteTenantHeadersMatch(input, live, m, n, loginWallIdx)
+		if !tenantOK {
+			continue
 		}
+		lr, changedLogins := outsideWriteLoginRank(input, m, n)
+		var notices []string
+		if ht == 2 {
+			notices = append(notices, "host")
+		}
+		notices = append(notices, renamedTenants...)
+		if lr > 0 || len(changedLogins) > 0 {
+			notices = append(notices, changedLogins...)
+		}
+		eligible = append(eligible, candRank{
+			mock:         m,
+			hostTier:     ht,
+			loginRank:    lr,
+			diffCount:    len(strictDiff(ctx, input, live, m, n)),
+			noticeFields: notices,
+		})
 	}
-	if len(best) == 0 {
+	if len(eligible) == 0 {
 		return nil
 	}
-	if len(best) == 1 {
-		return best
-	}
-	sort.SliceStable(best, func(i, j int) bool {
-		return recordedBefore(best[i], best[j])
+	sort.SliceStable(eligible, func(i, j int) bool {
+		if eligible[i].hostTier != eligible[j].hostTier {
+			return eligible[i].hostTier < eligible[j].hostTier
+		}
+		if eligible[i].loginRank != eligible[j].loginRank {
+			return eligible[i].loginRank < eligible[j].loginRank
+		}
+		if eligible[i].diffCount != eligible[j].diffCount {
+			return eligible[i].diffCount < eligible[j].diffCount
+		}
+		return recordedBefore(eligible[i].mock, eligible[j].mock)
 	})
-	picked := best[0]
-	if pairsTracker := h.headerPreferencePairsFor(mockDb); pairsTracker != nil && h.Logger != nil {
-		shapeKey := "outside_write_tie:" + noticeRouteKey(input, picked)
-		if pairsTracker.EmitNoticeOnce(shapeKey) {
-			h.Logger.Info("HTTP replay notice: tied outside-of-test changed write answered with earliest unused unowned recording (reported once per call shape; values omitted)",
-				zap.String("route", noticeRouteKey(input, picked)),
-				zap.Int("tiedUnused", len(best)))
+	bestHT, bestLR, bestDiffs := eligible[0].hostTier, eligible[0].loginRank, eligible[0].diffCount
+	var best []candRank
+	for _, e := range eligible {
+		if e.hostTier == bestHT && e.loginRank == bestLR && e.diffCount == bestDiffs {
+			best = append(best, e)
 		}
 	}
-	return []*models.Mock{picked}
+	picked := best[0]
+	if pairsTracker := h.headerPreferencePairsFor(mockDb); pairsTracker != nil && h.Logger != nil {
+		if len(best) > 1 {
+			shapeKey := "outside_write_tie:" + noticeRouteKey(input, picked.mock)
+			if pairsTracker.EmitNoticeOnce(shapeKey) {
+				h.Logger.Info("HTTP replay notice: tied outside-of-test changed write answered with earliest unused unowned recording (reported once per call shape; values omitted)",
+					zap.String("route", noticeRouteKey(input, picked.mock)),
+					zap.Int("tiedUnused", len(best)))
+			}
+		}
+		if len(picked.noticeFields) > 0 {
+			sort.Strings(picked.noticeFields)
+			uniq := slices.Compact(picked.noticeFields)
+			shapeKey := "outside_write_hdr:" + noticeRouteKey(input, picked.mock) + ":" + strings.Join(uniq, ",")
+			if pairsTracker.EmitNoticeOnce(shapeKey) {
+				h.Logger.Info("HTTP replay notice: outside-of-test changed write answered with changed login, tenant, or host header (reported once per call shape; values omitted)",
+					zap.String("route", noticeRouteKey(input, picked.mock)),
+					zap.Strings("headers", uniq))
+			}
+		}
+	}
+	return []*models.Mock{picked.mock}
 }
 
 // isHTTPOutsideReceiptIgnoredHeader is the closed list of HTTP response
@@ -7881,6 +8101,36 @@ func isOutsideWriteProtectedBodyKey(diffPath string) bool {
 //	    receipt (empty body or "{}").
 //
 // Otherwise it returns nil (refuse).
+func outsideWriteDynamicPathSegmentsOK(recPath, livePath string) bool {
+	rs := strings.Split(strings.Trim(recPath, "/"), "/")
+	ls := strings.Split(strings.Trim(livePath, "/"), "/")
+	if len(rs) != len(ls) || len(rs) == 0 {
+		return false
+	}
+	changed := false
+	for i := range rs {
+		if rs[i] == ls[i] {
+			continue
+		}
+		changed = true
+		if isClockDateOrTimeToken(rs[i]) && isClockDateOrTimeToken(ls[i]) {
+			continue
+		}
+		rc := urlSegmentTypeClass(rs[i])
+		lc := urlSegmentTypeClass(ls[i])
+		if rc != "" && rc == lc {
+			continue
+		}
+		return false
+	}
+	return changed
+}
+
+func looksLikeJSONBytes(b []byte) bool {
+	trimmed := bytes.TrimSpace(b)
+	return len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
+}
+
 func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	ctx context.Context,
 	input *req,
@@ -7895,10 +8145,15 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	windows, _ := mockDb.(integrations.TestWindows)
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
+	loginWallIdx := integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
+	liveHostOnly := destHostnameOnly(live)
+	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
 
 	type fitEntry struct {
-		mock  *models.Mock
-		diffs []strictField
+		mock      *models.Mock
+		diffs     []strictField
+		hostTier  int
+		loginRank int
 	}
 	fitting := make([]fitEntry, 0, len(cands))
 	for _, m := range cands {
@@ -7908,13 +8163,20 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
 			continue
 		}
-		if !outsideWriteWHOHeadersEqual(input, m, n) {
+		ht := outsideWriteHostTier(live, m, liveHostKnown)
+		if ht < 0 {
 			continue
 		}
+		tenantOK, _ := outsideWriteTenantHeadersMatch(input, live, m, n, loginWallIdx)
+		if !tenantOK {
+			continue
+		}
+		lr, _ := outsideWriteLoginRank(input, m, n)
 		diffs := strictDiff(ctx, input, live, m, n)
 		if len(diffs) == 0 {
 			continue
 		}
+		pureReceipt := isHTTPPureReceiptResponse(m.Spec.HTTPResp)
 		allAllowedValueChanges := true
 		for _, d := range diffs {
 			if d.diff.Kind != models.DiffKindValueChanged || isOutsideWriteProtectedBodyKey(d.diff.Path) {
@@ -7924,7 +8186,19 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			if strings.HasPrefix(d.diff.Path, "body.") {
 				continue
 			}
-			if (strings.HasPrefix(d.diff.Path, "query.") || strings.HasPrefix(d.diff.Path, "path.")) && isHTTPPureReceiptResponse(m.Spec.HTTPResp) {
+			if d.diff.Path == "body" && pureReceipt {
+				recBody := recordedBody(m.Spec.HTTPReq)
+				if !looksLikeJSONBytes(recBody) && !looksLikeJSONBytes(input.body) {
+					continue
+				}
+			}
+			if d.diff.Path == "path" && pureReceipt && input.url != nil {
+				recPath, _ := recordedStrictURL(m)
+				if outsideWriteDynamicPathSegmentsOK(recPath, input.url.Path) {
+					continue
+				}
+			}
+			if strings.HasPrefix(d.diff.Path, "query.") && pureReceipt {
 				recVal := strings.TrimSpace(d.diff.Expected)
 				liveVal := strings.TrimSpace(d.diff.Actual)
 				if unq, err := strconv.Unquote(recVal); err == nil {
@@ -7944,7 +8218,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if !allAllowedValueChanges {
 			continue
 		}
-		fitting = append(fitting, fitEntry{mock: m, diffs: diffs})
+		fitting = append(fitting, fitEntry{mock: m, diffs: diffs, hostTier: ht, loginRank: lr})
 	}
 	if len(fitting) == 0 {
 		return nil
@@ -7967,6 +8241,12 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		}
 	}
 	sort.SliceStable(fitting, func(i, j int) bool {
+		if fitting[i].hostTier != fitting[j].hostTier {
+			return fitting[i].hostTier < fitting[j].hostTier
+		}
+		if fitting[i].loginRank != fitting[j].loginRank {
+			return fitting[i].loginRank < fitting[j].loginRank
+		}
 		return recordedBefore(fitting[i].mock, fitting[j].mock)
 	})
 	picked := fitting[0].mock

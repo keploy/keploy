@@ -1,12 +1,14 @@
 package http
 
 import (
+	"context"
 	nethttp "net/http"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -51,7 +53,7 @@ func singleFitNoHeaderRankWork(live nethttp.Header, rec map[string]string, n str
 		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
 			continue
 		}
-		if models.IsRequestLoginHeader(lk) {
+		if models.IsRequestLoginHeader(lk) || models.IsTenantWallHeader(lk) {
 			return false
 		}
 		lvs := live.Values(hk)
@@ -64,7 +66,7 @@ func singleFitNoHeaderRankWork(live nethttp.Header, rec map[string]string, n str
 		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
 			continue
 		}
-		if models.IsRequestLoginHeader(lk) {
+		if models.IsRequestLoginHeader(lk) || models.IsTenantWallHeader(lk) {
 			return false
 		}
 		if _, exact := rec[hk]; exact {
@@ -396,6 +398,137 @@ func anyFitHasExactLogin(fits []*models.Mock, liveH map[string]string) bool {
 			if lv, ok := liveH[lk]; ok && rv == lv {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// filterLoginWallFits applies the shared per-host LoginWallIndex (pkg/models)
+// to candidate recordings inside an open test (Rows 48, 54, 58). Outside every
+// test, login headers only order candidates and never refuse.
+func (h *HTTP) filterLoginWallFits(
+	ctx context.Context,
+	input *req,
+	live destination,
+	fits []*models.Mock,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+) ([]*models.Mock, []string) {
+	if len(fits) == 0 || input == nil || mockDb == nil || isDryMatch(ctx) || provenswitch.On() {
+		return fits, nil
+	}
+	if outsideCall, ok := outsideTestPinned(ctx); ok && outsideCall {
+		return fits, nil
+	}
+	sv, _ := integrations.SequenceViewOf(mockDb)
+	openTest := sv.Test
+	if openTest == "" {
+		if ot, ok := mockDb.(interface{ OpenTestCase() string }); ok {
+			openTest = ot.OpenTestCase()
+		}
+	}
+	if openTest == "" && own == nil {
+		return fits, nil
+	}
+	liveH := buildLiveHeaderLower(input.header)
+	if len(liveH) == 0 {
+		return fits, nil
+	}
+	isNoise := func(lk string) bool {
+		return n.header[lk] || len(n.headerPats[lk]) > 0
+	}
+	host := live.host
+	if host == "" {
+		host = liveHost(input)
+	}
+	idx := integrations.LoginWallIndexFor(mockDb, models.HTTP, fits)
+	if idx == nil {
+		return fits, nil
+	}
+	matchedKeys := idx.MatchingLiveHeaders(host, liveH, isNoise)
+	if len(matchedKeys) == 0 {
+		return fits, nil
+	}
+	isMaskedOrSame := func(lk, recRaw, liveRaw string) bool {
+		if authid.IsMasked(recRaw) || strings.Contains(recRaw, "[REDACTED]") {
+			return true
+		}
+		rid, rk := authid.IdentityRecorded(recRaw, nil)
+		lid, lkKind := authid.Identity(liveRaw)
+		if rk != authid.KindUnknown && lkKind != authid.KindUnknown &&
+			rk != authid.KindOpaque && lkKind != authid.KindOpaque &&
+			rk == lkKind && rid == lid {
+			return true
+		}
+		return false
+	}
+	liveInInbound := func(rawVal, normVal string) bool {
+		return integrations.LiveValueInInboundOrigin(mockDb, rawVal, normVal)
+	}
+
+	kept := make([]*models.Mock, 0, len(fits))
+	var refusedHeaders []string
+	seenRef := make(map[string]struct{}, 2)
+	for _, m := range fits {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		recLower := make(map[string]string, len(m.Spec.HTTPReq.Header))
+		for hk, rv := range m.Spec.HTTPReq.Header {
+			recLower[strings.ToLower(hk)] = rv
+		}
+		isOwnMock := own != nil && own(m)
+		refused, hdrs := idx.Evaluate(models.LoginWallQuery{
+			Host:                  host,
+			OpenTest:              openTest,
+			OwnedByOpenTest:       isOwnMock,
+			LiveLower:             liveH,
+			RecLower:              recLower,
+			MatchedKeys:           matchedKeys,
+			IsNoise:               isNoise,
+			IsMaskedOrSameUser:    isMaskedOrSame,
+			LiveInOpenTestInbound: liveInInbound,
+		})
+		if refused {
+			for _, hdr := range hdrs {
+				if _, dup := seenRef[hdr]; !dup {
+					seenRef[hdr] = struct{}{}
+					refusedHeaders = append(refusedHeaders, hdr)
+				}
+			}
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if len(kept) == 0 && len(refusedHeaders) > 0 && h.Logger != nil {
+		h.Logger.Warn("http: "+models.FormatLoginWallRefusalReason(refusedHeaders),
+			zap.Strings("headers", refusedHeaders))
+	}
+	return kept, refusedHeaders
+}
+
+// mockHasDifferingLoginHeader reports whether m carries a login header whose
+// normalized value differs from input so renewed-token reads are consumed on
+// serve rather than kept for infinite repeats.
+func mockHasDifferingLoginHeader(input *req, m *models.Mock, n strictNoise) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	liveH := buildLiveHeaderLower(input.header)
+	for hk, rv := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) || n.header[lk] || len(n.headerPats[lk]) > 0 {
+			continue
+		}
+		lv, ok := liveH[lk]
+		if !ok {
+			continue
+		}
+		rn := models.NormalizeLoginWallValue(lk, rv)
+		ln := models.NormalizeLoginWallValue(lk, lv)
+		if rn != "" && ln != "" && rn != ln {
+			return true
 		}
 	}
 	return false

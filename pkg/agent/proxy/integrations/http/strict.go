@@ -728,6 +728,31 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		}
 		return nil, diag, false, nil
 	}
+	origFits := fits
+	fits, wallHeaders := h.filterLoginWallFits(ctx, input, live, fits, ownedBy(ctx), mockDb, n)
+	if len(fits) == 0 && len(wallHeaders) > 0 {
+		reason := models.FormatLoginWallRefusalReason(wallHeaders)
+		wallDiffs := make([]strictField, 0, len(wallHeaders))
+		for _, hdr := range wallHeaders {
+			wallDiffs = append(wallDiffs, strictField{
+				diff: models.MockFieldDiff{
+					Path: "header." + hdr,
+					Kind: models.DiffKindValueChanged,
+				},
+				why: reason,
+			})
+		}
+		diag := &matchDiag{
+			phase:         models.MatchPhaseStrict,
+			candidates:    len(comparedPool),
+			pool:          comparedPool,
+			live:          &live,
+			closest:       origFits[0],
+			differs:       wallDiffs,
+			schemaMatched: []*models.Mock{origFits[0]},
+		}
+		return nil, diag, false, nil
+	}
 	if allowDynamic && !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, mockDb) {
 		clkServed, clkAnswered, clkRetry, clkErr := h.strictClockDistanceOverrideFits(ctx, input, live, fits, pool, ownedBy(ctx), mockDb, n, statefulMocks, cachedDiffs)
 		if clkErr != nil {
@@ -781,6 +806,10 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 				}
 			}
 		}
+	}
+	fits, wallHeaders := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	if len(fits) == 0 && len(wallHeaders) > 0 {
+		return nil, nil, false, nil
 	}
 	var rollbackHeader func()
 	var emitHeaderNotice func(*models.Mock)
@@ -974,7 +1003,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) && !mockHasDifferingLoginHeader(input, picked, n) {
 		// Restore exact-only repeat for per-test stateful READ recordings
 		// (ConsumeCursorSaturate && StatesLifetime && !IsMessageDelivery),
 		// never for writes (POST/PUT/PATCH/DELETE) or message deliveries,

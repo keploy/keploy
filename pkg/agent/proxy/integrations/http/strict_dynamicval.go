@@ -3133,6 +3133,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 
 	fits, _ = preferFewerRedactedURLFits(input, fits, n.url)
 	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
+	fits, _ = h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
@@ -3231,7 +3232,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	}
 
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") && !mockHasDifferingLoginHeader(input, picked, n) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	var genBefore uint64
@@ -5041,6 +5042,50 @@ func isDateOrTimestampLikePair(recVal, liveVal string) bool {
 	return false
 }
 
+func isUnorderedCSVQueryParam(fieldPath string) bool {
+	if !strings.HasPrefix(fieldPath, "query.") {
+		return false
+	}
+	param := strings.ToLower(strings.TrimPrefix(fieldPath, "query."))
+	switch param {
+	case "fields", "include", "expand", "columns", "select", "attributes", "tags", "ids":
+		return true
+	}
+	return false
+}
+
+func isRandomCodePairForMultiQuery(rec, live string) bool {
+	if rec == "" || live == "" || rec == live {
+		return false
+	}
+	if isPlainWordForListPairing(rec) && isPlainWordForListPairing(live) {
+		return false
+	}
+	// Reject shared-prefix codes with trailing digits (e.g. user-42 -> user-43,
+	// cust-8001 -> cust-8002, order-1001 -> order-1002): Row 30 must refuse
+	// those even in repeated query parameters.
+	stripTrailingDigits := func(s string) (prefix string, hadDigits bool) {
+		end := len(s)
+		for end > 0 && s[end-1] >= '0' && s[end-1] <= '9' {
+			end--
+		}
+		if end == len(s) {
+			return "", false
+		}
+		p := strings.TrimRight(s[:end], "-_:")
+		if p == "" {
+			return "", true
+		}
+		return strings.ToLower(p), true
+	}
+	rp, rDig := stripTrailingDigits(rec)
+	lp, lDig := stripTrailingDigits(live)
+	if rDig && lDig && rp != "" && rp == lp {
+		return false
+	}
+	return true
+}
+
 func isSameCommaSeparatedSet(a, b string) bool {
 	if !strings.Contains(a, ",") || !strings.Contains(b, ",") {
 		return false
@@ -5205,7 +5250,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			s.pathLongIDExempt = true
 		}
 		queryAllowed := strings.HasPrefix(fieldPath, "query.") &&
-			(movedTime || isDateOrTimestampLikePair(recVal, liveVal) || kind == dynamicval.KindMeasured || isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal, opts) || isSameCommaSeparatedSet(recVal, liveVal))
+			(movedTime || isDateOrTimestampLikePair(recVal, liveVal) || kind == dynamicval.KindMeasured || isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal, opts) || (isUnorderedCSVQueryParam(fieldPath) && isSameCommaSeparatedSet(recVal, liveVal)))
 		s.noteUnclearKindMovedPath(fieldPath, reason, kind, movedTime, pathAppMinted || queryAllowed)
 		if kind != dynamicval.KindMeasured &&
 			len(recVal) >= 12 &&
@@ -5999,7 +6044,7 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 			s.addField(fieldPath, recRem[0])
 			return true
 		}
-		if len(recVals) > 1 && (!isPlainWordForListPairing(recRem[0]) || !isPlainWordForListPairing(liveRem[0])) {
+		if len(recVals) > 1 && isRandomCodePairForMultiQuery(recRem[0], liveRem[0]) {
 			prevUQ := s.unclearInQuery
 			ok := s.evalValuePair(fieldPath, recRem[0], liveRem[0], opts, bindings)
 			if ok && !prevUQ {
