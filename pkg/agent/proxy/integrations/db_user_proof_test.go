@@ -254,6 +254,155 @@ func TestDBUserViewProofFor_SingleKindPerSetCacheAndRestage(t *testing.T) {
 		}
 	})
 
+	t.Run("held_store_caches_incomplete_and_shares_flight", func(t *testing.T) {
+		// (a) 100 calls on a held store with one unreadable recording = 1 scan;
+		// root is not poisoned and restaging clears the cached incomplete result.
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+
+		set := makePGAlt4(t0, sqlItems, 1, 2)
+		var scans atomic.Int32
+		broken := true
+		mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			if kind != models.PostgresV3 {
+				return nil
+			}
+			scans.Add(1)
+			if broken {
+				if !visit(set[0].Name, func() (*models.Mock, error) { return set[0], nil }) {
+					return nil
+				}
+				visit("unreadable-rec", func() (*models.Mock, error) { return nil, errors.New("corrupt recording") })
+				return nil
+			}
+			for _, mk := range set {
+				m := mk
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetFilteredMocks(set[:1])
+
+		held := &stubHeldWrapper{MockManager: mm, gen: mm.RecordedSetGen()}
+		for i := 0; i < 100; i++ {
+			p := integrations.DBUserViewProofFor(held, models.PostgresV3)
+			if !p.Incomplete() || p.UsersSeeDifferentDataOn(qItems, "tenant_a", "tenant_b") {
+				t.Fatalf("call %d: expected incomplete proof on unreadable recording", i)
+			}
+		}
+		if got := scans.Load(); got != 1 {
+			t.Fatalf("100 calls on held store with unreadable recording: want 1 scan, got %d", got)
+		}
+
+		// Restaging clears the cached held incomplete result so the next held call recovers.
+		broken = false
+		mm.SetFilteredMocks(set)
+		held2 := &stubHeldWrapper{MockManager: mm, gen: mm.RecordedSetGen()}
+		pRec := integrations.DBUserViewProofFor(held2, models.PostgresV3)
+		if pRec.Incomplete() || !pRec.UsersSeeDifferentDataOn(qItems, "tenant_a", "tenant_b") {
+			t.Fatal("restaged clean set must invalidate cached held incomplete proof")
+		}
+		if got := scans.Load(); got != 2 {
+			t.Fatalf("after restage: want 2 total scans, got %d", got)
+		}
+
+		// (b) 32 concurrent held-store callers at once = 1 scan (own flight, not shared with root).
+		mm32 := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm32.Close()
+		var scans32 atomic.Int32
+		firstEntered := make(chan struct{})
+		gate := make(chan struct{})
+		var entered32 atomic.Int32
+		mm32.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			if kind != models.PostgresV3 {
+				return nil
+			}
+			scans32.Add(1)
+			if entered32.Add(1) == 1 {
+				close(firstEntered)
+				<-gate
+			}
+			for _, mk := range set {
+				m := mk
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm32.SetFilteredMocks(set)
+
+		const workers = 32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h := &stubHeldWrapper{MockManager: mm32, gen: mm32.RecordedSetGen()}
+				<-start
+				p := integrations.DBUserViewProofFor(h, models.PostgresV3)
+				if p.Incomplete() || !p.UsersSeeDifferentDataOn(qItems, "tenant_a", "tenant_b") {
+					t.Errorf("concurrent held caller missed proven question")
+				}
+			}()
+		}
+		close(start)
+		<-firstEntered
+		time.Sleep(40 * time.Millisecond)
+		close(gate)
+		wg.Wait()
+		if got := scans32.Load(); got != 1 {
+			t.Fatalf("32 concurrent held-store calls: want 1 scan, got %d", got)
+		}
+
+		// Also verify 32 concurrent held-store callers on an unreadable recording = 1 scan.
+		mm32Err := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm32Err.Close()
+		var scans32Err atomic.Int32
+		firstErrEntered := make(chan struct{})
+		gateErr := make(chan struct{})
+		var entered32Err atomic.Int32
+		mm32Err.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			if kind != models.PostgresV3 {
+				return nil
+			}
+			scans32Err.Add(1)
+			if entered32Err.Add(1) == 1 {
+				close(firstErrEntered)
+				<-gateErr
+			}
+			visit("broken-rec", func() (*models.Mock, error) { return nil, errors.New("corrupt") })
+			return nil
+		})
+		mm32Err.SetFilteredMocks(set[:1])
+
+		startErr := make(chan struct{})
+		var wgErr sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wgErr.Add(1)
+			go func() {
+				defer wgErr.Done()
+				h := &stubHeldWrapper{MockManager: mm32Err, gen: mm32Err.RecordedSetGen()}
+				<-startErr
+				p := integrations.DBUserViewProofFor(h, models.PostgresV3)
+				if !p.Incomplete() {
+					t.Errorf("concurrent held caller on unreadable recording must be incomplete")
+				}
+			}()
+		}
+		close(startErr)
+		<-firstErrEntered
+		time.Sleep(40 * time.Millisecond)
+		close(gateErr)
+		wgErr.Wait()
+		if got := scans32Err.Load(); got != 1 {
+			t.Fatalf("32 concurrent held-store calls on unreadable recording: want 1 scan, got %d", got)
+		}
+	})
+
 	t.Run("resident_set_with_SetRecordedAll_only_proves_without_incomplete", func(t *testing.T) {
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		defer mm.Close()
@@ -392,6 +541,15 @@ func (s *stubKeySrcStore) RangeRecordedSet(kind models.Kind, visit func(name str
 	}
 	return true, nil
 }
+
+type stubHeldWrapper struct {
+	*proxy.MockManager
+	gen uint64
+}
+
+func (s *stubHeldWrapper) RootMockMemDb() integrations.MockMemDb { return s.MockManager }
+func (s *stubHeldWrapper) RecordedSetGen() uint64                { return s.gen }
+func (s *stubHeldWrapper) StagingEpoch() uint64                  { return s.gen }
 
 type stubMovedScope struct {
 	*proxy.MockManager

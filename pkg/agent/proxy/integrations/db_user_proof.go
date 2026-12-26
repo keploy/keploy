@@ -15,6 +15,7 @@ type dbUserProofGenKey struct {
 type dbUserProofFlightKey struct {
 	kind models.Kind
 	key  dbUserProofGenKey
+	held bool
 }
 type dbUserProofEntry struct {
 	key   dbUserProofGenKey
@@ -26,9 +27,26 @@ type dbUserProofFlight struct {
 	proof *models.DBUserViewProof
 }
 type dbUserProofCache struct {
-	mu       sync.Mutex
-	entries  map[models.Kind]*dbUserProofEntry
-	inFlight map[dbUserProofFlightKey]*dbUserProofFlight
+	mu          sync.Mutex
+	entries     map[models.Kind]*dbUserProofEntry
+	heldEntries map[models.Kind]*dbUserProofEntry
+	inFlight    map[dbUserProofFlightKey]*dbUserProofFlight
+}
+
+func storeProofEntryLocked(m *map[models.Kind]*dbUserProofEntry, kind models.Kind, key dbUserProofGenKey, p *models.DBUserViewProof) bool {
+	if *m == nil {
+		*m = map[models.Kind]*dbUserProofEntry{}
+	}
+	e := (*m)[kind]
+	if e == nil {
+		e = &dbUserProofEntry{}
+		(*m)[kind] = e
+	}
+	if e.key.src != key.src || key.gen >= e.key.gen {
+		e.key, e.built, e.proof = key, true, p
+		return true
+	}
+	return false
 }
 
 func dbUserProofKey(db MockMemDb) (dbUserProofGenKey, bool) {
@@ -46,17 +64,19 @@ func (c *dbUserProofCache) invalidate(target MockMemDb) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	kept := false
-	for _, e := range c.entries {
-		if !e.built {
-			continue
-		}
-		if !ok || cur.gen == 0 || !KeptGeneration(cur.gen) || cur != e.key {
-			if ok && cur.src != e.key.src {
-				e.key = dbUserProofGenKey{}
+	for _, entries := range []map[models.Kind]*dbUserProofEntry{c.entries, c.heldEntries} {
+		for _, e := range entries {
+			if !e.built {
+				continue
 			}
-			e.built, e.proof = false, nil
-		} else {
-			kept = true
+			if !ok || cur.gen == 0 || !KeptGeneration(cur.gen) || cur != e.key {
+				if ok && cur.src != e.key.src {
+					e.key = dbUserProofGenKey{}
+				}
+				e.built, e.proof = false, nil
+			} else {
+				kept = true
+			}
 		}
 	}
 	return !kept
@@ -191,50 +211,28 @@ func DBUserViewProofFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*mode
 		}
 		return p
 	}
-	if db != root {
-		if rk, rok := dbUserProofKey(root); rok && rk == key {
-			cache.mu.Lock()
+	isHeld := db != root
+	fk := dbUserProofFlightKey{kind: kind, key: key, held: isHeld}
+	for {
+		rootMatches := !isHeld
+		if isHeld {
+			rk, rok := dbUserProofKey(root)
+			rootMatches = rok && rk == key
+		}
+		cache.mu.Lock()
+		if rootMatches {
 			if e := cache.entries[kind]; e != nil && e.built && e.key == key {
 				p := e.proof
 				cache.mu.Unlock()
 				return p
 			}
-			cache.mu.Unlock()
-		}
-		p, fromStore := buildProofFromStore(db, kind, fallbackPools...)
-		if ka, oka := dbUserProofKey(db); !oka || ka != key || !KeptGeneration(ka.gen) {
-			return incompleteProof(kind)
-		}
-		if fromStore && !p.Incomplete() {
-			if rk, rok := dbUserProofKey(root); rok && rk == key {
-				cache.mu.Lock()
-				if cache.entries == nil {
-					cache.entries = map[models.Kind]*dbUserProofEntry{}
-				}
-				e := cache.entries[kind]
-				if e == nil {
-					e = &dbUserProofEntry{}
-					cache.entries[kind] = e
-				}
-				stored := e.key.src != key.src || key.gen >= e.key.gen
-				if stored {
-					e.key, e.built, e.proof = key, true, p
-				}
-				cache.mu.Unlock()
-				if stored {
-					cache.arm(root)
+			if isHeld {
+				if e := cache.heldEntries[kind]; e != nil && e.built && e.key == key {
+					p := e.proof
+					cache.mu.Unlock()
+					return p
 				}
 			}
-		}
-		return p
-	}
-	fk := dbUserProofFlightKey{kind, key}
-	for {
-		cache.mu.Lock()
-		if e := cache.entries[kind]; e != nil && e.built && e.key == key {
-			p := e.proof
-			cache.mu.Unlock()
-			return p
 		}
 		if fl := cache.inFlight[fk]; fl != nil {
 			cache.mu.Unlock()
@@ -267,22 +265,29 @@ func DBUserViewProofFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*mode
 			}
 			p = built
 			if fromStore {
-				cache.mu.Lock()
-				if cache.entries == nil {
-					cache.entries = map[models.Kind]*dbUserProofEntry{}
+				storeOK := !isHeld
+				if isHeld {
+					rk, rok := dbUserProofKey(root)
+					storeOK = rok && rk == key
 				}
-				e := cache.entries[kind]
-				if e == nil {
-					e = &dbUserProofEntry{}
-					cache.entries[kind] = e
-				}
-				stored := e.key.src != key.src || key.gen >= e.key.gen
-				if stored {
-					e.key, e.built, e.proof = key, true, p
-				}
-				cache.mu.Unlock()
-				if stored {
-					cache.arm(root)
+				if storeOK {
+					cache.mu.Lock()
+					var stored bool
+					if !isHeld {
+						stored = storeProofEntryLocked(&cache.entries, kind, key, p)
+						if stored && cache.heldEntries != nil {
+							delete(cache.heldEntries, kind)
+						}
+					} else {
+						stored = storeProofEntryLocked(&cache.heldEntries, kind, key, p)
+						if !p.Incomplete() && storeProofEntryLocked(&cache.entries, kind, key, p) {
+							stored = true
+						}
+					}
+					cache.mu.Unlock()
+					if stored {
+						cache.arm(root)
+					}
 				}
 			}
 		}()
