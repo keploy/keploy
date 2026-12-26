@@ -4876,6 +4876,9 @@ func mysqlValueOrEmbeddedDateKnown(opts dynamicval.Options, val string) bool {
 }
 
 func mysqlLiveValueKnownFromInbound(mockDb integrations.MockMemDb, baseOpts dynamicval.Options, val string) bool {
+	if baseOpts.HasInboundDay != nil && dynamicval.HasInboundLiveDate(val, baseOpts) {
+		return true
+	}
 	var loc *time.Location
 	if !baseOpts.Now.IsZero() {
 		loc = baseOpts.Now.Location()

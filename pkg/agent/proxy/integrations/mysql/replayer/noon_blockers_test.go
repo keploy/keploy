@@ -552,8 +552,8 @@ func TestMySQL_InTestBackgroundWriteRequiresTwoPureOKAndFixedTenant(t *testing.T
 func TestMySQL_CrossZoneKnownDateRefusal(t *testing.T) {
 	ctx := context.Background()
 	ist := time.FixedZone("IST", 5*3600+30*60)
-	recUTC := time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC)  // 2026-12-25 in UTC
-	nowIST := time.Date(2026, 12, 26, 1, 30, 0, 0, ist)       // exact same instant, 2026-12-26 in IST
+	recUTC := time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC) // 2026-12-25 in UTC
+	nowIST := time.Date(2026, 12, 26, 1, 30, 0, 0, ist)      // exact same instant, 2026-12-26 in IST
 
 	m := nbMock("m-rep", 1, models.LifetimePerTest, map[string]string{"connID": "c1"}, recUTC, nbQueryReq("SELECT id FROM reports WHERE tag = 'report:2026-12-25'"), nbRowResp("row-25", "25"))
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -840,7 +840,7 @@ func TestMySQL_BulkPhrase40GeneratedPhraseColumn(t *testing.T) {
 		meta := map[string]string{"connID": "c1", "statementQuery": prepSQL}
 		recMocks[i] = nbMock(
 			fmt.Sprintf("phrase-%02d", i),
-			i + 1,
+			i+1,
 			models.LifetimePerTest,
 			meta,
 			ts,
@@ -934,7 +934,7 @@ func TestMySQL_BulkFewLines200RecordedOrder(t *testing.T) {
 			meta := map[string]string{"connID": "c1", "statementQuery": prepSQL}
 			recMocks[i] = nbMock(
 				fmt.Sprintf("few-%03d", i),
-				i + 1,
+				i+1,
 				models.LifetimePerTest,
 				meta,
 				ts,
@@ -1099,4 +1099,274 @@ func TestMySQL_BulkProseAndCode200Speed(t *testing.T) {
 		}
 	}
 	t.Logf("200x5KB bulkprose total=%s max_call=%s", time.Since(t0), maxCall)
+}
+
+func TestMySQL_YearMonthMovedClock(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	nowJan := time.Date(2027, 1, 25, 10, 0, 0, 0, time.UTC)
+	prepSQL := "SELECT total FROM monthly_sales WHERE period = ?"
+
+	mRec := nbMock(
+		"ym-dec",
+		1,
+		models.LifetimePerTest,
+		map[string]string{"connID": "c1", "database": "shop", "statementQuery": prepSQL},
+		recAt,
+		nbExecReq(prepSQL, "2026-12"),
+		nbOKResp("ok-dec", 1),
+	)
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowJan, true })
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return func() error {
+			visit(mRec.Name, func() (*models.Mock, error) { return mRec, nil })
+			return nil
+		}()
+	})
+	mm.SetMocksWithWindow([]*models.Mock{mRec}, nil, models.BaseTime, recAt.Add(time.Minute))
+	mm.SetMocksWithWindow([]*models.Mock{mRec}, nil, recAt.Add(-time.Minute), recAt.Add(time.Minute))
+	mm.ServeExactTest("T-ym", []*models.Mock{mRec})
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	dc := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{1: prepSQL}}
+	// Wrong month (2027-03 instead of 2027-01) must be REFUSED.
+	if _, okBad, _, errBad := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, "2027-03"), mm, dc); errBad != nil || okBad {
+		t.Fatalf("wrong month 2027-03: want REFUSED, got ok=%v err=%v", okBad, errBad)
+	}
+	// Moved month (2026-12 -> 2027-01, same offset +0 months) must be SERVED.
+	r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, "2027-01"), mm, dc)
+	if err != nil || !ok || r == nil || r.Payload != "ok-dec" {
+		t.Fatalf("moved month 2027-01: want ok-dec, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
+	}
+}
+
+func TestMySQL_TwoAuthHalfRefusesOtherKnownUserPreservesRenameUser(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	prepSQL := "SELECT secret FROM vault WHERE id = ?"
+
+	// Recording contains calls from both central (test 1) and tenant (test 2).
+	mCentral := nbMock(
+		"auth-central",
+		1,
+		models.LifetimePerTest,
+		map[string]string{"connID": "c1", "database": "shop", "user": "central", "statementQuery": prepSQL},
+		base,
+		nbExecReq(prepSQL, "1"),
+		nbOKResp("central-secret", 1),
+	)
+	mTenant := nbMock(
+		"auth-tenant",
+		2,
+		models.LifetimePerTest,
+		map[string]string{"connID": "c2", "database": "shop", "user": "tenant", "statementQuery": prepSQL},
+		base.Add(2*time.Second),
+		nbExecReq(prepSQL, "1"),
+		nbOKResp("tenant-secret", 2),
+	)
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(time.Minute), true })
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, mk := range []*models.Mock{mCentral, mTenant} {
+			m := mk
+			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+				return nil
+			}
+		}
+		return nil
+	})
+	mm.SetMocksWithWindow([]*models.Mock{mTenant}, nil, models.BaseTime, base.Add(time.Minute))
+	mm.SetMocksWithWindow([]*models.Mock{mTenant}, nil, base.Add(time.Second), base.Add(time.Minute))
+	// Only test 2 (tenant's recording) is open, while live asks as central.
+	mm.ServeExactTest("T-half-2", []*models.Mock{mTenant})
+
+	centralDC := &wire.DecodeContext{Database: "shop", Username: "central", StmtIDToQuery: map[uint32]string{1: prepSQL}}
+	_, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, "1"), mm, centralDC)
+	if err != nil || ok {
+		t.Fatalf("twoauth.c.half (central asking with only tenant own mock): want REFUSED, got ok=%v err=%v", ok, err)
+	}
+	if miss == "" || !strings.Contains(miss, "tenant") || !strings.Contains(miss, "central") {
+		t.Fatalf("twoauth.c.half miss reason must name both users (tenant and central), got %q", miss)
+	}
+
+	// Tenant asking for its own recording still succeeds.
+	tenantDC := &wire.DecodeContext{Database: "shop", Username: "tenant", StmtIDToQuery: map[uint32]string{1: prepSQL}}
+	rt, okt, misst, errt := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, "1"), mm, tenantDC)
+	if errt != nil || !okt || rt == nil || rt.Payload != "tenant-secret" {
+		t.Fatalf("tenant own call: want tenant-secret, got ok=%v resp=%v err=%v miss=%s", okt, rt, errt, misst)
+	}
+
+	// Rename case (rename.user): recording only knows "dev", live asks as "ci" -> SERVED with 1 notice.
+	mDev := nbMock(
+		"rename-dev",
+		3,
+		models.LifetimePerTest,
+		map[string]string{"connID": "c3", "database": "shop", "user": "dev", "statementQuery": prepSQL},
+		base,
+		nbExecReq(prepSQL, "1"),
+		nbOKResp("dev-ok", 3),
+	)
+	mmRen := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mmRen.Close() })
+	mmRen.SetExactMatching(true)
+	mmRen.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(time.Minute), true })
+	mmRen.ServeExactPool(models.PoolKeyNone, nil)
+	mmRen.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		visit(mDev.Name, func() (*models.Mock, error) { return mDev, nil })
+		return nil
+	})
+	mmRen.SetMocksWithWindow([]*models.Mock{mDev}, nil, models.BaseTime, base.Add(time.Minute))
+	mmRen.SetMocksWithWindow([]*models.Mock{mDev}, nil, base.Add(-time.Minute), base.Add(time.Minute))
+	mmRen.ServeExactTest("T-ren", []*models.Mock{mDev})
+	ciDC := &wire.DecodeContext{Database: "shop", Username: "ci", StmtIDToQuery: map[uint32]string{1: prepSQL}}
+	rr, okr, missr, errr := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, "1"), mmRen, ciDC)
+	if errr != nil || !okr || rr == nil || rr.Payload != "dev-ok" {
+		t.Fatalf("rename.user (dev -> ci): want dev-ok, got ok=%v resp=%v err=%v miss=%s", okr, rr, errr, missr)
+	}
+}
+
+func TestMySQL_Row45AuditTxIsolationAndWordSkeletonReclaim(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 25, 22, 0, 0, 0, time.UTC)
+	now := base.Add(24 * time.Hour)
+	auditSQL := "INSERT INTO audit_log (at, note) VALUES (?, ?)"
+
+	// Part 1 (Go audit.tx / audit.txrandom): autocommit scheduler (InTx=false)
+	// must NEVER steal an open test's own in-tx (status_flags=3) write recording,
+	// and a second in-tx write (audit.tx.again) must NEVER steal an outside
+	// autocommit (status_flags=2) scheduler recording.
+	t.Run("non_tx_scheduler_never_steals_in_tx_own_write", func(t *testing.T) {
+		mkStatusOK := func(payload string, id uint64, flags uint16) mysql.Response {
+			r := nbOKResp(payload, id)
+			r.Message.(*mysql.OKPacket).StatusFlags = flags
+			return r
+		}
+		mSched := nbMock("sched-1", 1, models.LifetimeSession,
+			map[string]string{"connID": "c0", "database": "shop", "statementQuery": auditSQL},
+			base.Add(-2*time.Second),
+			nbExecReq(auditSQL, "2026-12-25 21:59:58.000", "heartbeat 1, trace 9527b75645835cff"),
+			mkStatusOK("sched-ok", 90001, 2),
+		)
+		mOwnTx := nbMock("own-tx-1", 2, models.LifetimePerTest,
+			map[string]string{"connID": "c1", "database": "shop", "statementQuery": auditSQL},
+			base.Add(1*time.Second),
+			nbExecReq(auditSQL, "2026-12-25 22:00:01.000", "tywtpae rqpfjgm yeakyxp"),
+			mkStatusOK("own-tx-ok", 90003, 3),
+		)
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.ServeExactPool(models.PoolKeyNone, []string{mSched.Name})
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, mk := range []*models.Mock{mSched, mOwnTx} {
+				m := mk
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow([]*models.Mock{mOwnTx}, []*models.Mock{mSched}, models.BaseTime, base.Add(time.Minute))
+		mm.SetMocksWithWindow([]*models.Mock{mOwnTx}, []*models.Mock{mSched}, base, base.Add(time.Minute))
+		mm.ServeExactTest("T-audit-tx", []*models.Mock{mOwnTx})
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		schedDC := &wire.DecodeContext{Database: "shop", InTx: false, StmtIDToQuery: map[uint32]string{1: auditSQL}}
+		// Scheduler fires twice while test is open: call 1 gets mSched (NOT mOwnTx),
+		// call 2 is refused (still never steals mOwnTx).
+		rs1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(auditSQL, "2026-12-26 22:00:01.000", "heartbeat 99, trace a1b2c3d4e5f60718"), mm, schedDC)
+		if err1 != nil || !ok1 || rs1 == nil || rs1.Payload != "sched-ok" {
+			t.Fatalf("scheduler call 1: want sched-ok, got ok=%v resp=%v err=%v miss=%s", ok1, rs1, err1, miss1)
+		}
+		if rs2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(auditSQL, "2026-12-26 22:00:02.000", "heartbeat 100, trace b1c2d3e4f5a60718"), mm, schedDC); err2 != nil || ok2 {
+			t.Fatalf("scheduler call 2 must not steal in-tx own mock: got ok=%v resp=%v err=%v", ok2, rs2, err2)
+		}
+
+		// Request runs inside tx (InTx=true) with random words -> gets its untouched own mock!
+		reqDC := &wire.DecodeContext{Database: "shop", InTx: true, StmtIDToQuery: map[uint32]string{1: auditSQL}}
+		rr1, okr1, missr1, errr1 := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(auditSQL, "2026-12-26 22:00:02.100", "zzxqwer plmokni bvgfcdr"), mm, reqDC)
+		if errr1 != nil || !okr1 || rr1 == nil || rr1.Payload != "own-tx-ok" {
+			t.Fatalf("in-tx request call 1: want own-tx-ok, got ok=%v resp=%v err=%v miss=%s", okr1, rr1, errr1, missr1)
+		}
+		// Second identical in-tx write (audit.tx.again) must be REFUSED.
+		if rr2, okr2, _, errr2 := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(auditSQL, "2026-12-26 22:00:02.200", "zzxqwer plmokni bvgfcdr"), mm, reqDC); errr2 != nil || okr2 {
+			t.Fatalf("in-tx request call 2 (audit.tx.again): want REFUSED, got ok=%v resp=%v err=%v", okr2, rr2, errr2)
+		}
+	})
+
+	// Part 2 (Spring audit.tx.map): both scheduler and request run with InTx=true,
+	// so scheduler steals own write with different fixed words ("heartbeat trace"),
+	// and request reclaims its own write ("order placed trace") ONCE, while a
+	// second identical request write (audit.tx.again) is REFUSED.
+	t.Run("same_tx_word_skeleton_reclaims_stolen_own_write_once", func(t *testing.T) {
+		mkStatusOK := func(payload string, id uint64, flags uint16) mysql.Response {
+			r := nbOKResp(payload, id)
+			r.Message.(*mysql.OKPacket).StatusFlags = flags
+			return r
+		}
+		mOwn := nbMock("spring-own-1", 10, models.LifetimePerTest,
+			map[string]string{"connID": "c0", "database": "shop"},
+			base.Add(1*time.Second),
+			nbQueryReq("insert into audit_log (at,note) values ('2026-12-25 22:00:01.000','order q000001q placed, trace b6241c3b-e77e-4022-8ccd-8a3dd3a4f699')"),
+			mkStatusOK("spring-order-ok", 90004, 1),
+		)
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			visit(mOwn.Name, func() (*models.Mock, error) { return mOwn, nil })
+			return nil
+		})
+		mm.SetMocksWithWindow([]*models.Mock{mOwn}, nil, models.BaseTime, base.Add(time.Minute))
+		mm.SetMocksWithWindow([]*models.Mock{mOwn}, nil, base, base.Add(time.Minute))
+		mm.ServeExactTest("T-spring-audit", []*models.Mock{mOwn})
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		txDC := &wire.DecodeContext{Database: "shop", InTx: true}
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
+		// 1) Scheduler runs in same tx mode with different words ("heartbeat trace") and steals mOwn.
+		_, okS, missS, errS := replayer.MatchForTest(ctx, logger, nbQueryReq("insert into audit_log (at,note) values ('2026-12-26 22:00:01.000','heartbeat 42, trace eca8f0de-e3ac-4502-ab29-c62bce18f544')"), mm, txDC)
+		if errS != nil || !okS {
+			t.Fatalf("scheduler steal setup failed: ok=%v err=%v miss=%s", okS, errS, missS)
+		}
+		// 2) Scheduler runs a second time: MUST NOT reclaim mOwn because words still differ.
+		if _, okS2, _, errS2 := replayer.MatchForTest(ctx, logger, nbQueryReq("insert into audit_log (at,note) values ('2026-12-26 22:00:01.500','heartbeat 43, trace ffa8f0de-e3ac-4502-ab29-c62bce18f544')"), mm, txDC); errS2 != nil || okS2 {
+			t.Fatalf("scheduler 2nd call must not reclaim order mock: ok=%v err=%v", okS2, errS2)
+		}
+		// 3) Request runs with matching fixed words ("order placed trace"): reclaims mOwn ONCE!
+		rr, okR, missR, errR := replayer.MatchForTest(ctx, logger, nbQueryReq("insert into audit_log (at,note) values ('2026-12-26 22:00:01.800','order q000001q placed, trace 11111111-2222-4333-8444-555555555555')"), mm, txDC)
+		if errR != nil || !okR || rr == nil || rr.Payload != "spring-order-ok" {
+			t.Fatalf("request reclaim: want spring-order-ok, got ok=%v resp=%v err=%v miss=%s", okR, rr, errR, missR)
+		}
+		// 4) Second identical request write (audit.tx.again): MUST be REFUSED!
+		if _, okR2, _, errR2 := replayer.MatchForTest(ctx, logger, nbQueryReq("insert into audit_log (at,note) values ('2026-12-26 22:00:01.900','order q000001q placed, trace 99999999-2222-4333-8444-555555555555')"), mm, txDC); errR2 != nil || okR2 {
+			t.Fatalf("second identical request write must be REFUSED: ok=%v err=%v", okR2, errR2)
+		}
+		foundNotice := false
+		for _, ent := range logs.All() {
+			if strings.Contains(ent.Message, "reclaimed own write recording") {
+				foundNotice = true
+			}
+		}
+		if !foundNotice {
+			t.Fatalf("expected one reclaim Info notice, got %v", logs.All())
+		}
+	})
 }

@@ -93,14 +93,6 @@ func mysqlWordSkeletonFromSlots(vals []string) string {
 	return sb.String()
 }
 
-func mysqlWriteWordSkeletonLive(req mysql.Request, liveSQL string, liveStatementParams int) string {
-	vals, ok := extractMySQLLiveSlotScalars(req, liveSQL, liveStatementParams)
-	if !ok {
-		return ""
-	}
-	return mysqlWordSkeletonFromSlots(vals)
-}
-
 func mysqlWriteWordSkeletonMock(m *models.Mock, reqType string, expectedLen int) string {
 	vals, ok := extractMySQLMockSlotScalars(m, reqType, expectedLen)
 	if !ok {
@@ -138,7 +130,7 @@ func noteMySQLOwnWriteServedWords(
 	if mockDb == nil || servedMock == nil || servedMock.Name == "" || servedMock.TestModeInfo.Concurrent {
 		return
 	}
-	if req.Header == nil || (req.Header.Type != sCOM_QUERY && req.Header.Type != sCOM_STMT_EXEC) {
+	if req.Header == nil || (req.Header.Type != comQuery && req.Header.Type != comStmtExecute) {
 		return
 	}
 	if liveSQL == "" || sqlIsReadOnly(liveSQL) {
@@ -205,7 +197,7 @@ func tryReclaimMySQLStolenOwnWrite(
 	if mockDb == nil || gate == nil || req.Header == nil || liveSQL == "" || sqlIsReadOnly(liveSQL) {
 		return nil
 	}
-	if req.Header.Type != sCOM_QUERY && req.Header.Type != sCOM_STMT_EXEC {
+	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
 		return nil
 	}
 	testKey, hasKey := activeMaskedPairTestKey(mockDb)
@@ -259,7 +251,7 @@ func tryReclaimMySQLStolenOwnWrite(
 		if mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, m) {
 			continue
 		}
-		recShape, rOK := mysqlWriteShapeOfMock(m)
+		recShape, rOK := mysqlWriteShapeOfMock(m, gate)
 		if !rOK || recShape != liveShape {
 			continue
 		}

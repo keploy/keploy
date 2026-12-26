@@ -860,9 +860,9 @@ func buildMySQLOwnTestIndex(ownMocks []*models.Mock) *mysqlOwnTestIndex {
 		}
 		for i := range m.Spec.MySQLRequests {
 			if h := m.Spec.MySQLRequests[i].Header; h != nil {
-				if h.Type == sCOM_STMT_PREP {
+				if h.Type == "COM_STMT_PREPARE" {
 					idx.hasPrep = true
-				} else if h.Type == sCOM_STMT_CLOSE {
+				} else if h.Type == "COM_STMT_CLOSE" {
 					idx.hasClose = true
 				}
 			}

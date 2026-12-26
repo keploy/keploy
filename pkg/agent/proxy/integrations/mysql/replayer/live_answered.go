@@ -1096,22 +1096,6 @@ func mysqlSetHasRecordedUser(mockDb integrations.MockMemDb, user string) bool {
 	return ok
 }
 
-func mysqlSetHasRecordedPort(mockDb integrations.MockMemDb, port string) bool {
-	port = strings.TrimSpace(port)
-	if port == "" || mockDb == nil {
-		return false
-	}
-	idx := getMySQLSetAuthIndex(mockDb)
-	if idx == nil {
-		return false
-	}
-	idx.ensureBuilt(mockDb)
-	idx.mu.Lock()
-	_, ok := idx.recordedPorts[port]
-	idx.mu.Unlock()
-	return ok
-}
-
 func mysqlSetIsLiveDB(mockDb integrations.MockMemDb, db string) bool {
 	db = strings.ToLower(strings.TrimSpace(db))
 	if db == "" || mockDb == nil {
@@ -1208,9 +1192,9 @@ func mysqlOwnAuthIsOtherKnown(mockDb integrations.MockMemDb, m *models.Mock, dec
 //   - Same known value (rec == live): 0
 //   - Unknown recorded value (rec == ""): 1 when multi, else 0
 //   - Different known value (rec != live):
-//     * If live appears in the recorded set (not a rename): 2
-//     * If live is renamed (absent from recording) and rec is in use live: 2 (last)
-//     * If live is renamed and rec is NOT in use live: 1 (ahead of live-seen, behind unknown)
+//   - If live appears in the recorded set (not a rename): 2
+//   - If live is renamed (absent from recording) and rec is in use live: 2 (last)
+//   - If live is renamed and rec is NOT in use live: 1 (ahead of live-seen, behind unknown)
 func mysqlAuthFieldRank(recVal, liveVal string, multi, liveInSet, recIsLive bool) int {
 	if liveVal == "" || recVal == liveVal {
 		return 0
