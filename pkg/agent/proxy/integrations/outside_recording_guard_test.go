@@ -68,13 +68,14 @@ func TestAllowOutsideRecordingChangedValue_Contract(t *testing.T) {
 		{"in_test_read_outside_marked_noise_different_allowed", inTestDB, outsideHTTP, dynamicval.VerdictDifferent, true, false, nil, true},
 		{"in_test_read_own_unclear_allowed", inTestDB, ownMk, dynamicval.VerdictUnclear, false, false, nil, true},
 		{"outside_test_read_outside_unclear_allowed", outsideDB, outsideHTTP, dynamicval.VerdictUnclear, false, false, nil, true},
-		{"in_test_write_outside_http_default_allowed", inTestDB, outsideHTTP, dynamicval.VerdictUnclear, false, true, nil, true},
+		{"in_test_write_outside_http_default_refused", inTestDB, outsideHTTP, dynamicval.VerdictUnclear, false, true, nil, false},
 		{"in_test_write_outside_pg_default_refused", inTestDB, outsidePG, dynamicval.VerdictUnclear, false, true, nil, false},
 		{"in_test_write_outside_mysql_default_refused", inTestDB, outsideMySQL, dynamicval.VerdictUnclear, false, true, nil, false},
 		{"in_test_write_outside_redis_default_refused", inTestDB, outsideRedis, dynamicval.VerdictUnclear, false, true, nil, false},
 		{"in_test_write_outside_pg_app_minted_allowed", inTestDB, outsidePG, dynamicval.VerdictAppMinted, false, true, nil, true},
 		{"in_test_write_outside_pg_marked_noise_allowed", inTestDB, outsidePG, dynamicval.VerdictUnclear, true, true, nil, true},
 		{"in_test_write_outside_http_refuse_override", inTestDB, outsideHTTP, dynamicval.VerdictUnclear, false, true, []OutsideRecordingWritePolicy{OutsideRecordingWriteRefuse}, false},
+		{"in_test_write_outside_http_allow_override", inTestDB, outsideHTTP, dynamicval.VerdictUnclear, false, true, []OutsideRecordingWritePolicy{OutsideRecordingWriteAllow}, true},
 		{"in_test_write_outside_pg_allow_override", inTestDB, outsidePG, dynamicval.VerdictUnclear, false, true, []OutsideRecordingWritePolicy{OutsideRecordingWriteAllow}, true},
 		{"in_test_write_own_pg_allowed", inTestDB, ownMk, dynamicval.VerdictUnclear, false, true, nil, true},
 		{"nil_db_allowed", nil, outsideHTTP, dynamicval.VerdictUnclear, false, false, nil, true},
@@ -205,8 +206,20 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 	if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsidePG, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
 		t.Fatal("in-test PG write with VerdictUnclear must still be refused by default policy")
 	}
-	if !AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
-		t.Fatal("in-test HTTP status-only write with VerdictUnclear must follow HTTP default policy")
+	if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("in-test HTTP status-only write with VerdictUnclear must be refused by default policy")
+	}
+	if AllowOutsideRecordingChangedValueWithKind(gapDB, outsidePG, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("gap PG write with VerdictUnclear must be refused by default policy")
+	}
+	if AllowOutsideRecordingChangedValueWithKind(gapDB, outsideHTTP, dynamicval.VerdictDifferent, dynamicval.KindNone, false, true) {
+		t.Fatal("gap HTTP write with VerdictDifferent must be refused by default policy")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(bootDB, outsidePG, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("before-first-test write must stay allowed")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(gapDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true, OutsideRecordingWriteAllow) {
+		t.Fatal("gap HTTP write with explicit OutsideRecordingWriteAllow override must be allowed")
 	}
 	if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true, OutsideRecordingWriteRefuse) {
 		t.Fatal("in-test HTTP write with explicit OutsideRecordingWriteRefuse override must be refused")

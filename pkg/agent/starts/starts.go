@@ -617,6 +617,7 @@ func (r *Registry) SetTable(root string, sets map[string]models.SetTable) {
 	defer r.mu.Unlock()
 	r.root = root
 	r.sets = sets
+	r.anyTestBegun.Store(false)
 	r.universe = map[string]struct{}{}
 	for _, st := range sets {
 		for _, names := range st.Boots {
