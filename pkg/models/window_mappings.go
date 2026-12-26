@@ -257,6 +257,9 @@ func DeriveWindowMappings(windows []TestWindow, mocks []WindowedMock) WindowMapp
 type WindowClassifier struct {
 	ws    []TestWindow
 	sched *WindowSchedule
+	// leftOut, when set (NewWindowClassifierLeftOut), holds the spans of the
+	// requests the recording captured but left out.
+	leftOut *WindowSchedule
 }
 
 // NewWindowClassifier prepares a streaming worker-scope classifier for windows.
@@ -265,8 +268,26 @@ func NewWindowClassifier(windows []TestWindow) *WindowClassifier {
 	return &WindowClassifier{ws: sched.windows, sched: sched}
 }
 
+// NewWindowClassifierLeftOut is NewWindowClassifier that also knows the spans
+// of the requests the recording captured but did not save as test cases
+// (MockFilterParams.LeftOutWindows). A call IsWorker would place in the worker
+// scope only because it fell in a gap between the test windows is no worker
+// call when one of those spans holds it: it was most likely that request's,
+// not the application's own background work. An idle answer and a consumer
+// loop's bookkeeping call stay the worker scope's wherever they were recorded,
+// as DeriveWindowMappings has them.
+func NewWindowClassifierLeftOut(windows, leftOut []TestWindow) *WindowClassifier {
+	c := NewWindowClassifier(windows)
+	if lo := NewWindowSchedule(leftOut); lo.Len() > 0 {
+		c.leftOut = lo
+	}
+	return c
+}
+
 // IsWorker reports whether DeriveWindowMappings(windows, ...) would place m in
-// WindowMappings.Worker.
+// WindowMappings.Worker. With left-out spans (NewWindowClassifierLeftOut) it
+// departs from DeriveWindowMappings in one case: a call the gap rule would
+// place there is not a worker call when one of those spans holds it.
 func (c *WindowClassifier) IsWorker(m *Mock) bool {
 	if c == nil || m == nil {
 		return false
@@ -284,6 +305,11 @@ func (c *WindowClassifier) IsWorker(m *Mock) bool {
 		return false
 	}
 	if w.InFlight && next < len(c.ws) && c.sched.InFlightInto(w.At, w.Res, c.ws[next].Start) {
+		return false
+	}
+	// A gap call made while a request the recording left out was open: that
+	// request's (NewWindowClassifierLeftOut).
+	if c.leftOut != nil && w.ConsumerLoop != ConsumerLoopBookkeeping && c.leftOut.Contains(at) {
 		return false
 	}
 	return true

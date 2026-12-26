@@ -100,3 +100,69 @@ func TestWindowClassifierMatchesDeriveWindowMappings(t *testing.T) {
 		}
 	}
 }
+
+// A request the recording left out (MockFilterParams.LeftOutWindows) leaves
+// its calls in the gaps between the test windows, owned by no test. They are
+// that request's, not the application's own background work: a gap call a
+// left-out span holds (ends included) is no worker call. Only the gap rule
+// changes: a call a test window holds stays that test's, and an idle answer or
+// a consumer loop's bookkeeping stays the worker scope's wherever it was
+// recorded. With no left-out spans the classifier is NewWindowClassifier's.
+// Mutation: drop the left-out check, apply it before the idle or bookkeeping
+// rule, or read the span's ends as excluded, and a row fails.
+func TestWindowClassifierLeftOutLeavesOutOnlyGapCalls(t *testing.T) {
+	t0 := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
+
+	defer RegisterIdleAnswer(HTTP, func(m *Mock) bool { return m.Name == "idle-in-left-out" })()
+	defer RegisterConsumerLoop(HTTP, func(m *Mock) ConsumerLoopInfo {
+		if m.Name == "bookkeeping-in-left-out" {
+			return ConsumerLoopInfo{Role: ConsumerLoopBookkeeping, ClientID: "c1"}
+		}
+		return ConsumerLoopInfo{}
+	})()
+
+	mk := func(name string, req int) *Mock {
+		m := &Mock{Name: name, Kind: HTTP, Spec: MockSpec{
+			Metadata:         map[string]string{"type": "mocks", MetadataLifetimeKey: MetadataLifetimePerTest},
+			ReqTimestampMock: at(req),
+			ResTimestampMock: at(req),
+		}}
+		m.DeriveLifetime()
+		return m
+	}
+	windows := []TestWindow{
+		{TestCase: "tc-1", Start: at(10), End: at(20)},
+		{TestCase: "tc-2", Start: at(40), End: at(50)},
+	}
+	leftOut := []TestWindow{
+		{Start: at(25), End: at(30)},
+		{Start: at(12), End: at(14)}, // inside tc-1's window
+		{},                           // no start: dropped
+	}
+
+	for _, row := range []struct {
+		mock       *Mock
+		worker     bool // NewWindowClassifierLeftOut
+		workerNone bool // NewWindowClassifier
+	}{
+		{mk("gap-in-left-out", 27), false, true},
+		{mk("gap-on-left-out-start", 25), false, true},
+		{mk("gap-on-left-out-end", 30), false, true},
+		{mk("gap-outside-left-out", 33), true, true},
+		{mk("before-every-window", 5), true, true},
+		{mk("in-window-and-left-out", 13), false, false},
+		{mk("idle-in-left-out", 27), true, true},
+		{mk("bookkeeping-in-left-out", 28), true, true},
+	} {
+		if got := NewWindowClassifierLeftOut(windows, leftOut).IsWorker(row.mock); got != row.worker {
+			t.Errorf("with left-out spans, IsWorker(%q) = %v; want %v", row.mock.Name, got, row.worker)
+		}
+		if got := NewWindowClassifier(windows).IsWorker(row.mock); got != row.workerNone {
+			t.Errorf("precondition: without left-out spans, IsWorker(%q) = %v; want %v", row.mock.Name, got, row.workerNone)
+		}
+		if got := NewWindowClassifierLeftOut(windows, nil).IsWorker(row.mock); got != row.workerNone {
+			t.Errorf("no left-out spans: IsWorker(%q) = %v; want NewWindowClassifier's %v", row.mock.Name, got, row.workerNone)
+		}
+	}
+}

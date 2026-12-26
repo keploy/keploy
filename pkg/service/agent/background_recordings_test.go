@@ -10,6 +10,7 @@ import (
 	"time"
 
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -273,6 +274,111 @@ func TestStagingWithoutBackgroundMocksDerivesOutsideWindowBackgroundRecordings(t
 	a.seedBackgroundRecordings(derivedStaging, [][]*models.Mock{{inTest1, pollBetween}}, closedDisk)
 	if len(p.bgSeen) != 5 || p.bgSeen[4] != nil {
 		t.Fatalf("disk error during derivation must fall back to nil; got %+v", p.bgSeen[4])
+	}
+}
+
+// A request the recording left out (MockFilterParams.LeftOutWindows, a
+// connection of its pod lost bytes while it ran) is no test, so its calls sit in
+// the gap between the test windows. Derived as background, its key lookup
+// excused a later test's identical miss on a fresh replay pod, and that test's
+// 500 read as a Bug. The staging call's left-out spans leave those calls out of
+// the derived background; the app's own gap call stays. Mutation: derive with
+// the windows alone and left-out-call comes back.
+func TestStagingLeavesALeftOutRequestsCallsOutOfTheDerivedBackground(t *testing.T) {
+	perTest := func(m *models.Mock) *models.Mock {
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		return m
+	}
+	inTest1 := perTest(bgMock("in-test-1", models.HTTP2, 2, 2))
+	pollBetween := perTest(bgMock("poll-between", models.HTTP2, 6, 6))
+	leftOutCall := perTest(bgMock("left-out-call", models.HTTP2, 8, 8))
+	inTest2 := perTest(bgMock("in-test-2", models.HTTP2, 11, 11))
+
+	p := &backgroundProxy{}
+	a := &Agent{logger: zap.NewNop(), Proxy: p}
+	a.clientMocks.Store(uint64(0), &ClientMockStorage{
+		filtered: []*models.Mock{inTest1, pollBetween, leftOutCall, inTest2},
+	})
+	staging := models.MockFilterParams{
+		AfterTime:              models.BaseTime,
+		BeforeTime:             time.Now(),
+		FirstRecordedTestStart: bgT0.Add(1 * time.Second),
+		RecordedWindows: []models.TestWindow{
+			{TestCase: "tc-1", Start: bgT0.Add(1 * time.Second), End: bgT0.Add(4 * time.Second)},
+			{TestCase: "tc-2", Start: bgT0.Add(10 * time.Second), End: bgT0.Add(13 * time.Second)},
+		},
+		DeriveBackgroundFromWindows: true,
+	}
+	if err := a.UpdateMockParams(context.Background(), staging); err != nil {
+		t.Fatal(err)
+	}
+	staging.LeftOutWindows = []models.TestWindow{{Start: bgT0.Add(7500 * time.Millisecond), End: bgT0.Add(8500 * time.Millisecond)}}
+	if err := a.UpdateMockParams(context.Background(), staging); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.bgSeen) != 2 {
+		t.Fatalf("seeded %d times, want 2", len(p.bgSeen))
+	}
+	if got, want := bgFroms(p.bgSeen[0]), map[string]int{"poll-between": 2, "left-out-call": 6}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("precondition: with no left-out spans the derived background is %v; want %v", got, want)
+	}
+	if got, want := bgFroms(p.bgSeen[1]), map[string]int{"poll-between": 2}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("with the left-out request's span, the derived background is %v; want %v", got, want)
+	}
+}
+
+// The accepted trade of leaving a left-out request's calls out of the derived
+// background: a call inside a left-out span that really was the application's
+// own timer poll is left out with them. The store then holds no background
+// recording of it (integrations.BackgroundRecordingsAt), a parser marks no
+// miss of it background (a parser's backgroundCall is false where the store
+// holds none), and the miss counts against the test it lands in
+// (UnmatchedCall.CountsAgainstTest): it can hold back that test's noise
+// learning and, under the proven switch, fail it. Outside a left-out span the
+// same poll is a background recording, and its miss counts against no test.
+func TestAPollInsideALeftOutSpanIsNoBackgroundAndItsMissCountsAgainstTheTest(t *testing.T) {
+	perTest := func(m *models.Mock) *models.Mock {
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		return m
+	}
+	inTest1 := perTest(bgMock("in-test-1", models.HTTP2, 2, 2))
+	poll := perTest(bgMock("timer-poll", models.HTTP2, 8, 8))
+	inTest2 := perTest(bgMock("in-test-2", models.HTTP2, 11, 11))
+	windows := []models.TestWindow{
+		{TestCase: "tc-1", Start: bgT0.Add(1 * time.Second), End: bgT0.Add(4 * time.Second)},
+		{TestCase: "tc-2", Start: bgT0.Add(10 * time.Second), End: bgT0.Add(13 * time.Second)},
+	}
+	for _, row := range []struct {
+		name       string
+		leftOut    []models.TestWindow
+		background bool
+	}{
+		{"no left-out span", nil, true},
+		{"inside a left-out span", []models.TestWindow{{Start: bgT0.Add(7500 * time.Millisecond), End: bgT0.Add(8500 * time.Millisecond)}}, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			recs, err := derivedBackgroundRecordingsLeavingOut(windows, row.leftOut, [][]*models.Mock{{inTest1, poll, inTest2}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+			mm.SeedBackgroundRecordings(recs)
+			held := false
+			for _, r := range integrations.BackgroundRecordingsAt(mm, integrations.CallRound{}, models.HTTP2) {
+				if r.Mock != nil && r.Mock.Name == poll.Name {
+					held = true
+				}
+			}
+			if held != row.background {
+				t.Fatalf("the store holds the poll as a background recording: %v; want %v", held, row.background)
+			}
+			// A parser marks a miss background only when the store holds a
+			// recording of the same request.
+			miss := models.UnmatchedCall{Protocol: "HTTP2", Background: held}
+			if got := miss.CountsAgainstTest(); got == row.background {
+				t.Fatalf("the poll's miss counts against the test: %v; want %v", got, !row.background)
+			}
+		})
 	}
 }
 

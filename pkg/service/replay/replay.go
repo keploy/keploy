@@ -8919,7 +8919,10 @@ type recordedSetShape struct {
 	startup          []string
 	workerRuleMocks  []string
 	deriveBackground bool
-	sessionCalls     *models.DeclaredSessionCalls
+	// leftOut is, beside deriveBackground, the spans of the requests the
+	// recording left out (LeftOutWindowsReader).
+	leftOut      []models.TestWindow
+	sessionCalls *models.DeclaredSessionCalls
 }
 
 func recordedSetShapeOf(testCases []*models.TestCase) recordedSetShape {
@@ -8961,7 +8964,30 @@ func (r *Replayer) recordedSetShape(ctx context.Context, testSetID string, testC
 	if recorded := r.recordedFirstTestStart(ctx, testSetID); !recorded.IsZero() && (shape.firstTestStart.IsZero() || recorded.Before(shape.firstTestStart)) {
 		shape.firstTestStart = recorded
 	}
+	if shape.deriveBackground {
+		shape.leftOut = r.leftOutWindows(ctx, testSetID)
+	}
 	return shape
+}
+
+// leftOutWindows returns the spans of the requests testSetID's recording left
+// out, as the TestDB keeps them (LeftOutWindowsReader): nil when it does not
+// implement it, keeps none, or fails to read them, which leaves the derived
+// background recordings as they were.
+func (r *Replayer) leftOutWindows(ctx context.Context, testSetID string) []models.TestWindow {
+	reader, ok := r.testDB.(LeftOutWindowsReader)
+	if !ok {
+		return nil
+	}
+	ws, err := reader.LeftOutWindows(ctx, testSetID)
+	if err != nil {
+		if r.logger != nil {
+			r.logger.Warn("could not read the requests the test set's recording left out; a call one of them made may be taken as the application's background work",
+				zap.String("testSetID", testSetID), zap.Error(err))
+		}
+		return nil
+	}
+	return ws
 }
 
 // recordedTestWindows returns the window each recorded test opens on the agent
@@ -9204,6 +9230,7 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 		RecordedWindows:             shape.windows,
 		BackgroundMocks:             shape.background,
 		DeriveBackgroundFromWindows: shape.deriveBackground,
+		LeftOutWindows:              shape.leftOut,
 		StartupMocks:                shape.startup,
 		WorkerRuleMocks:             shape.workerRuleMocks,
 		SessionCalls:                shape.sessionCalls,

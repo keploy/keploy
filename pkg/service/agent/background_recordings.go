@@ -58,7 +58,7 @@ func (a *Agent) seedBackgroundRecordings(params models.MockFilterParams, residen
 	if len(params.BackgroundMocks) > 0 {
 		recs, err = backgroundRecordingsOf(params.BackgroundMocks, params.StartupMocks, resident, disks...)
 	} else if params.DeriveBackgroundFromWindows && len(params.RecordedWindows) > 0 && !params.ExactStaging {
-		recs, err = derivedBackgroundRecordingsOf(params.RecordedWindows, resident, disks...)
+		recs, err = derivedBackgroundRecordingsLeavingOut(params.RecordedWindows, params.LeftOutWindows, resident, disks...)
 	}
 	if err != nil {
 		a.logger.Warn("could not read the test set's background recordings; every call that misses stays its test's miss",
@@ -83,10 +83,20 @@ func (a *Agent) seedBackgroundRecordings(params models.MockFilterParams, residen
 // Derived recordings are returned with Startup=false because
 // DeriveWindowMappings places all outside-window recordings in Worker.
 func derivedBackgroundRecordingsOf(windows []models.TestWindow, resident [][]*models.Mock, disks ...*proxyPkg.DiskMocks) ([]models.BackgroundRecording, error) {
+	return derivedBackgroundRecordingsLeavingOut(windows, nil, resident, disks...)
+}
+
+// derivedBackgroundRecordingsLeavingOut is derivedBackgroundRecordingsOf that
+// leaves out a gap recording made while a request the recording left out was
+// open (leftOut, MockFilterParams.LeftOutWindows): that request's call, not
+// the application's own background work
+// (models.NewWindowClassifierLeftOut). Taken as background, it excused a
+// later test's identical miss, and that test's failure read as a Bug.
+func derivedBackgroundRecordingsLeavingOut(windows, leftOut []models.TestWindow, resident [][]*models.Mock, disks ...*proxyPkg.DiskMocks) ([]models.BackgroundRecording, error) {
 	if len(windows) == 0 {
 		return nil, nil
 	}
-	classifier := models.NewWindowClassifier(windows)
+	classifier := models.NewWindowClassifierLeftOut(windows, leftOut)
 	tracker := newPrevCallTracker()
 	seenName := make(map[nameHash]struct{})
 	collector := newDerivedBgCollector(
