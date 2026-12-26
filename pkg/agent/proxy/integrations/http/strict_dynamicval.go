@@ -1176,6 +1176,10 @@ func liveReadDateSignature(input *req) string {
 			parts = append(parts, prefix+"="+v)
 			return
 		}
+		if _, _, _, ok := parseHTTPYearMonth(v); ok {
+			parts = append(parts, prefix+"="+v)
+			return
+		}
 		if _, dateISO, _, ok := parseDelimitedEmbeddedDateKey(v); ok {
 			parts = append(parts, prefix+"="+dateISO)
 		}
@@ -5153,7 +5157,11 @@ func isDateOrTimestampLikePair(recVal, liveVal string) bool {
 	}
 	if _, _, rSep, ok1 := parseHTTPYearMonth(recVal); ok1 {
 		if _, _, lSep, ok2 := parseHTTPYearMonth(liveVal); ok2 && rSep == lSep {
-			return true
+			rHasWild := len(recVal) == 8 && (recVal[7] == '%' || recVal[7] == '*')
+			lHasWild := len(liveVal) == 8 && (liveVal[7] == '%' || liveVal[7] == '*')
+			if rHasWild == lHasWild && (!rHasWild || recVal[7] == liveVal[7]) {
+				return true
+			}
 		}
 	}
 	if rPre, _, rSuf, ok1 := parseDelimitedEmbeddedDateKey(recVal); ok1 {
