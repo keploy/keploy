@@ -3859,7 +3859,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 			orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, queryLiteralCands, decodeCtx), bound)
 			if isKnownRecordedRead() {
-				if m := pickMySQLClockDistanceMockWithOutside(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, false, true); m != nil {
+				if m := pickMySQLClockDistanceMockWithOutsideProbed(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, false, true, opts.probed != nil); m != nil {
 					if opts.probed == nil {
 						noticeMySQLClockDistanceOnce(logger, mockDb, sqlLogShape(liveStatement))
 					}
@@ -3878,7 +3878,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			} else {
 				knownWrite := isKnownRecordedWrite()
 				if !writeRepeatRefused {
-					if m := pickMySQLClockDistanceMockWithOutside(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, false, !knownWrite); m != nil {
+					if m := pickMySQLClockDistanceMockWithOutsideProbed(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, false, !knownWrite, opts.probed != nil); m != nil {
 						if knownWrite && opts.probed == nil {
 							noticeMySQLClockDistanceOnce(logger, mockDb, sqlLogShape(liveStatement))
 						}
@@ -3995,7 +3995,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if matchedMock == nil {
 			orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, queryReorderedCands, decodeCtx), bound)
 			if isKnownRecordedRead() {
-				if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, true); m != nil {
+				if m := pickMySQLClockDistanceMockProbed(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, true, opts.probed != nil); m != nil {
 					matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
 				} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStatement, req, true, false); len(calCands) > 0 {
 					if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, calCands, testsOwn, liveStatement, req, false, opts.probed != nil); pick.mock != nil {
@@ -4005,7 +4005,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			} else {
 				knownWrite := isKnownRecordedWrite()
 				if !writeRepeatRefused && knownWrite {
-					if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, true); m != nil {
+					if m := pickMySQLClockDistanceMockProbed(ctx, mockDb, gate, orderedCands, testsOwn, liveStatement, req, true, opts.probed != nil); m != nil {
 						matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
 					} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStatement, req, true, false); len(calCands) > 0 {
 						if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, calCands, testsOwn, liveStatement, req, false, opts.probed != nil); pick.mock != nil {
@@ -4209,7 +4209,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				return fb
 			}
 			ordered := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, cands, decodeCtx), bound)
-			if m := pickMySQLClockDistanceMockWithOutside(ctx, mockDb, gate, ordered, testsOwn, liveStmtQuery, req, false, !ownOnly); m != nil {
+			if m := pickMySQLClockDistanceMockWithOutsideProbed(ctx, mockDb, gate, ordered, testsOwn, liveStmtQuery, req, false, !ownOnly, opts.probed != nil); m != nil {
 				return m
 			}
 			if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, ordered, testsOwn, liveStmtQuery, req, false, opts.probed != nil); pick.mock != nil && (!ownOnly || testsOwn(pick.mock)) {
@@ -4439,7 +4439,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					if matchedMock == nil && len(execDriftCands) > 0 {
 						orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, execDriftCands, decodeCtx), bound)
 						if isKnownRecordedRead() {
-							if m := pickMySQLClockDistanceMockWithOutside(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, false, true); m != nil {
+							if m := pickMySQLClockDistanceMockWithOutsideProbed(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, false, true, opts.probed != nil); m != nil {
 								if opts.probed == nil {
 									noticeMySQLClockDistanceOnce(logger, mockDb, sqlLogShape(liveStmtQuery))
 								}
@@ -4454,7 +4454,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						} else {
 							knownWrite := isKnownRecordedWrite()
 							if !writeRepeatRefused {
-								if m := pickMySQLClockDistanceMockWithOutside(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, false, !knownWrite); m != nil {
+								if m := pickMySQLClockDistanceMockWithOutsideProbed(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, false, !knownWrite, opts.probed != nil); m != nil {
 									if knownWrite && opts.probed == nil {
 										noticeMySQLClockDistanceOnce(logger, mockDb, sqlLogShape(liveStmtQuery))
 									}
@@ -4511,7 +4511,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					if matchedMock == nil && len(execReorderedCands) > 0 {
 						orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, execReorderedCands, decodeCtx), bound)
 						if isKnownRecordedRead() {
-							if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, true); m != nil {
+							if m := pickMySQLClockDistanceMockProbed(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, true, opts.probed != nil); m != nil {
 								matchedResp, matchedMock = recordedResponse(m), m
 							} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStmtQuery, req, true, false); len(calCands) > 0 {
 								if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, calCands, testsOwn, liveStmtQuery, req, false, opts.probed != nil); pick.mock != nil {
@@ -4521,7 +4521,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						} else {
 							knownWrite := isKnownRecordedWrite()
 							if !writeRepeatRefused && knownWrite {
-								if m := pickMySQLClockDistanceMock(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, true); m != nil {
+								if m := pickMySQLClockDistanceMockProbed(ctx, mockDb, gate, orderedCands, testsOwn, liveStmtQuery, req, true, opts.probed != nil); m != nil {
 									matchedResp, matchedMock = recordedResponse(m), m
 								} else if calCands := filterOwnCalendarDateCands(ctx, gate, orderedCands, testsOwn, liveStmtQuery, req, true, false); len(calCands) > 0 {
 									if pick := pickReorderedMySQLWriteMock(ctx, logger, mockDb, gate, calCands, testsOwn, liveStmtQuery, req, false, opts.probed != nil); pick.mock != nil {

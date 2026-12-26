@@ -5784,7 +5784,21 @@ func pickMySQLClockDistanceMock(
 	req mysql.Request,
 	reordered bool,
 ) *models.Mock {
-	return pickMySQLClockDistanceMockWithOutside(ctx, mockDb, gate, cands, testsOwn, liveSQL, req, reordered, false)
+	return pickMySQLClockDistanceMockWithOutsideProbed(ctx, mockDb, gate, cands, testsOwn, liveSQL, req, reordered, false, false)
+}
+
+func pickMySQLClockDistanceMockProbed(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	cands []*models.Mock,
+	testsOwn func(*models.Mock) bool,
+	liveSQL string,
+	req mysql.Request,
+	reordered bool,
+	probed bool,
+) *models.Mock {
+	return pickMySQLClockDistanceMockWithOutsideProbed(ctx, mockDb, gate, cands, testsOwn, liveSQL, req, reordered, false, probed)
 }
 
 func pickMySQLClockDistanceMockWithOutside(
@@ -5798,10 +5812,27 @@ func pickMySQLClockDistanceMockWithOutside(
 	reordered bool,
 	allowOutside bool,
 ) *models.Mock {
+	return pickMySQLClockDistanceMockWithOutsideProbed(ctx, mockDb, gate, cands, testsOwn, liveSQL, req, reordered, allowOutside, false)
+}
+
+func pickMySQLClockDistanceMockWithOutsideProbed(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	cands []*models.Mock,
+	testsOwn func(*models.Mock) bool,
+	liveSQL string,
+	req mysql.Request,
+	reordered bool,
+	allowOutside bool,
+	probed bool,
+) *models.Mock {
 	if len(cands) == 0 || liveSQL == "" || req.Header == nil || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
+	dryProbe := probed || isProbeMockDb(mockDb)
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+	baseOpts.AppZone = mysqlAppZoneOf(ctx)
 	if baseOpts.MockReplay || baseOpts.Now.IsZero() || baseOpts.IndexIncomplete {
 		return nil
 	}
@@ -5819,6 +5850,7 @@ func pickMySQLClockDistanceMockWithOutside(
 			if rec0Vals, rOK := extractMySQLMockSlotScalars(cands[0], req.Header.Type, len(liveVals)); rOK && len(rec0Vals) == len(liveVals) {
 				c0Opts := baseOpts
 				c0Opts.RecordedAt = cands[0].Spec.ReqTimestampMock
+				c0Opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 				for k := range liveVals {
 					liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
 					if mysqlLooksLikeJSONContainerText(liveClean) || !dynamicval.IsMeasuredEqualValue("", liveClean) {
@@ -5864,6 +5896,7 @@ func pickMySQLClockDistanceMockWithOutside(
 				return nil
 			}
 			var firstServed *models.Mock
+			var firstServedPin *dynamicval.ClockZonePin
 			for i, m := range cands {
 				if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
 					return nil
@@ -5877,14 +5910,23 @@ func pickMySQLClockDistanceMockWithOutside(
 				if isOutsideWrite && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 					continue
 				}
-				if reorderedMockMatchesExactOrClock(mockDb, m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, baseOpts, true) {
+				candOpts := baseOpts
+				candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+				if reorderedMockMatchesExactOrClock(mockDb, m, gate, reqType, liveSQL, liveCanon, actQuery, actExec, candOpts, true) {
 					if !isMySQLMockServedInReplay(mockDb, m.Name) {
+						if !dryProbe {
+							baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+						}
 						return m
 					}
 					if !isWrite && firstServed == nil {
 						firstServed = m
+						firstServedPin = candOpts.ClockZonePin
 					}
 				}
+			}
+			if firstServed != nil && !dryProbe {
+				baseOpts.ClockZonePin.CommitFrom(firstServedPin)
 			}
 			return firstServed
 		}
@@ -5987,7 +6029,9 @@ func pickMySQLClockDistanceMockWithOutside(
 				if allOK && anyDiff {
 					if allExact {
 						if !isMySQLMockServedInReplay(mockDb, m.Name) {
-							baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+							if !dryProbe {
+								baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+							}
 							return m
 						}
 						if !isWrite && firstServedExact == nil {
@@ -6077,7 +6121,9 @@ func pickMySQLClockDistanceMockWithOutside(
 				if allOK && anyDiff {
 					if allExact {
 						if !isMySQLMockServedInReplay(mockDb, m.Name) {
-							baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+							if !dryProbe {
+								baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+							}
 							return m
 						}
 						if !isWrite && firstServedExact == nil {
@@ -6099,14 +6145,18 @@ func pickMySQLClockDistanceMockWithOutside(
 			}
 		}
 		if firstUnservedPeriod != nil {
-			baseOpts.ClockZonePin.CommitFrom(firstUnservedPeriodPin)
+			if !dryProbe {
+				baseOpts.ClockZonePin.CommitFrom(firstUnservedPeriodPin)
+			}
 			return firstUnservedPeriod
 		}
 		if firstServedExact != nil {
-			baseOpts.ClockZonePin.CommitFrom(firstServedExactPin)
+			if !dryProbe {
+				baseOpts.ClockZonePin.CommitFrom(firstServedExactPin)
+			}
 			return firstServedExact
 		}
-		if firstServedPeriod != nil {
+		if firstServedPeriod != nil && !dryProbe {
 			baseOpts.ClockZonePin.CommitFrom(firstServedPeriodPin)
 		}
 		return firstServedPeriod

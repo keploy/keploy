@@ -267,3 +267,103 @@ func TestMySQLPlainDate_AppZoneLosAngelesUnderUTCAgent(t *testing.T) {
 		t.Fatalf("expected reordered LA plain-date write under UTC agent to match rates-la, got %v", pick.mock)
 	}
 }
+
+func TestMySQLClockZonePin_ClockDistanceReorderedAndOwnTestStep0NeverPoisonPin(t *testing.T) {
+	laLoc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatalf("LoadLocation(America/Los_Angeles): %v", err)
+	}
+	recAtPlus1h := time.Date(2026, 12, 24, 23, 1, 3, 0, time.UTC)
+	recAtIST := time.Date(2026, 12, 24, 20, 1, 3, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 23, 31, 5, 0, time.UTC)
+	ctx := context.Background()
+
+	t.Run("pick_clock_distance_reordered_rejected_candidate_and_probe_never_poison_pin", func(t *testing.T) {
+		// Canonical column order is (at, code, day): `at` is evaluated first.
+		m1 := mkQueryMockForPinProbe("cd-reord-bad", "INSERT INTO job_runs (at, code, day) VALUES ('20261225000103', 'ab12', '2026-12-24')", recAtPlus1h, models.LifetimePerTest)
+		m2 := mkQueryMockForPinProbe("cd-reord-ist", "INSERT INTO job_runs (at, code, day) VALUES ('20261225013103', 'xy99', '2026-12-24')", recAtIST, models.LifetimePerTest)
+		liveSQL := "INSERT INTO job_runs (code, at, day) VALUES ('xy99', '20261226233105', '2026-12-26')"
+		liveReq := mkLiveQueryReqForPinProbe(liveSQL)
+		cands := []*models.Mock{m1, m2}
+
+		// Dry-probe store (isProbeMockDb == true) must never commit shared pin.
+		dbProbeBase := newClockPinProbeDb(cands, nil, now)
+		probeStore := answeredOnly{MockMemDb: dbProbeBase, mocks: cands}
+		gotProbe := pickMySQLClockDistanceMockWithOutside(ctx, probeStore, nil, cands, func(*models.Mock) bool { return true }, liveSQL, liveReq, true, false)
+		if gotProbe == nil || gotProbe.Name != "cd-reord-ist" {
+			t.Fatalf("probe pick = %v, want cd-reord-ist", gotProbe)
+		}
+		if z1, z2, pinned := integrations.DynamicValOptions(dbProbeBase, time.Time{}).ClockZonePin.Pair(); pinned {
+			t.Fatalf("dry-probe pickMySQLClockDistanceMockWithOutside must not commit ClockZonePin, got (%d, %d)", z1, z2)
+		}
+
+		// Non-probe must skip rejected m1 (+4, 0) without poisoning and commit m2's (+22, 0).
+		db := newClockPinProbeDb(cands, nil, now)
+		got := pickMySQLClockDistanceMockWithOutside(ctx, db, nil, cands, func(*models.Mock) bool { return true }, liveSQL, liveReq, true, false)
+		if got == nil || got.Name != "cd-reord-ist" {
+			t.Fatalf("non-probe pick = %v, want cd-reord-ist", got)
+		}
+		if z1, z2, pinned := integrations.DynamicValOptions(db, time.Time{}).ClockZonePin.Pair(); !pinned || z1 != 22 || z2 != 0 {
+			t.Fatalf("ClockZonePin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+		}
+
+		// Reordered path must honor mysqlAppZoneOf(ctx) for LA plain dates under UTC agent.
+		laRecAt := time.Date(2026, 12, 23, 0, 30, 0, 0, time.UTC)
+		laNow := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+		mLA := mkQueryMockForPinProbe("cd-reord-la", "INSERT INTO daily_rates (business_date, rate) VALUES ('2026-12-22', 100)", laRecAt, models.LifetimePerTest)
+		laLiveSQL := "INSERT INTO daily_rates (rate, business_date) VALUES (100, '2026-12-24')"
+		laLiveReq := mkLiveQueryReqForPinProbe(laLiveSQL)
+		dbLA := newClockPinProbeDb([]*models.Mock{mLA}, nil, laNow)
+		laCtx := learn.WithProcZone(ctx, learn.ProcZone{Loc: laLoc, Name: "America/Los_Angeles"})
+		gotLA := pickMySQLClockDistanceMockWithOutside(laCtx, dbLA, nil, []*models.Mock{mLA}, func(*models.Mock) bool { return true }, laLiveSQL, laLiveReq, true, false)
+		if gotLA == nil || gotLA.Name != "cd-reord-la" {
+			t.Fatalf("expected LA reordered plain date in pickMySQLClockDistanceMockWithOutside to match cd-reord-la, got %v", gotLA)
+		}
+	})
+
+	t.Run("own_test_reordered_step0_rejected_earlier_never_poisons_pin_and_wires_app_zone", func(t *testing.T) {
+		m1 := mkQueryMockForPinProbe("step0-bad", "INSERT INTO job_runs (at, code, day) VALUES ('20261225000103', 'ab12', '2026-12-24')", recAtPlus1h, models.LifetimePerTest)
+		m2 := mkQueryMockForPinProbe("step0-ist", "INSERT INTO job_runs (at, code, day) VALUES ('20261225013103', 'xy99', '2026-12-24')", recAtIST, models.LifetimePerTest)
+		mExact := mkQueryMockForPinProbe("step0-exact-stale", "INSERT INTO job_runs (at, code, day) VALUES ('20261226233105', 'xy99', '2026-12-26')", recAtPlus1h, models.LifetimePerTest)
+		liveSQL := "INSERT INTO job_runs (code, at, day) VALUES ('xy99', '20261226233105', '2026-12-26')"
+		liveReq := mkLiveQueryReqForPinProbe(liveSQL)
+		own := []*models.Mock{m1, m2, mExact}
+
+		db := newClockPinProbeDb(own, nil, now)
+		idx := buildMySQLOwnTestIndex(own)
+		res := tryMySQLOwnTestReorderedFastPath(
+			ctx, zap.NewNop(), db, idx, liveReq, nil, nil, liveSQL, false,
+			func(*models.Mock) bool { return false },
+			func(*models.Mock) bool { return true },
+			nil, nil,
+		)
+		if !res.matched || res.mock == nil || res.mock.Name != "step0-ist" {
+			t.Fatalf("Step 0 res = (matched=%v, mock=%v), want step0-ist", res.matched, res.mock)
+		}
+		if z1, z2, pinned := integrations.DynamicValOptions(db, time.Time{}).ClockZonePin.Pair(); !pinned || z1 != 22 || z2 != 0 {
+			t.Fatalf("Step 0 ClockZonePin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+		}
+
+		// Step 0 must also honor mysqlAppZoneOf(ctx) for LA plain date ahead of stale exact hit.
+		laRecAt := time.Date(2026, 12, 23, 0, 30, 0, 0, time.UTC)
+		laNow := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+		mLA := mkQueryMockForPinProbe("step0-la-date", "INSERT INTO daily_rates (business_date, rate) VALUES ('2026-12-22', 100)", laRecAt, models.LifetimePerTest)
+		mExactLA := mkQueryMockForPinProbe("step0-la-stale-exact", "INSERT INTO daily_rates (business_date, rate) VALUES ('2026-12-24', 100)", laRecAt, models.LifetimePerTest)
+		laLiveSQL := "INSERT INTO daily_rates (rate, business_date) VALUES (100, '2026-12-24')"
+		laLiveReq := mkLiveQueryReqForPinProbe(laLiveSQL)
+		ownLA := []*models.Mock{mLA, mExactLA}
+
+		dbLA := newClockPinProbeDb(ownLA, nil, laNow)
+		idxLA := buildMySQLOwnTestIndex(ownLA)
+		laCtx := learn.WithProcZone(ctx, learn.ProcZone{Loc: laLoc, Name: "America/Los_Angeles"})
+		resLA := tryMySQLOwnTestReorderedFastPath(
+			laCtx, zap.NewNop(), dbLA, idxLA, laLiveReq, nil, nil, laLiveSQL, false,
+			func(*models.Mock) bool { return false },
+			func(*models.Mock) bool { return true },
+			nil, nil,
+		)
+		if !resLA.matched || resLA.mock == nil || resLA.mock.Name != "step0-la-date" {
+			t.Fatalf("Step 0 LA res = (matched=%v, mock=%v), want step0-la-date", resLA.matched, resLA.mock)
+		}
+	})
+}

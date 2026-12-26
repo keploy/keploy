@@ -973,3 +973,29 @@ func TestClockZone_ChangedWindowRefusedAndRealZonesPass(t *testing.T) {
 		}
 	})
 }
+
+func TestClockZone_CompoundFilterNowNamesRefusedWhenAppZoneNil(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 3, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+
+	for _, field := range []string{"updated_since", "created_before", "modified_after", "created_gte"} {
+		t.Run(field, func(t *testing.T) {
+			pin := NewClockZonePin()
+			opts := Options{RecordedAt: recAt, Now: now, FieldName: field, ClockZonePin: pin}
+			rec := "2026-12-24T09:00:02"
+			live := "2026-12-26T08:00:04"
+			if !OutsideToInsideClockMismatchWithOptions(
+				`{"`+field+`":"`+rec+`"}`, recAt,
+				`{"`+field+`":"`+live+`"}`, now, opts,
+			) {
+				t.Fatalf("%s: compound filter window (%s -> %s) must be refused by outside clock door when AppZone is nil", field, rec, live)
+			}
+			if MatchTimestamp(rec, live, opts) {
+				t.Fatalf("%s: compound filter window (%s -> %s) must be refused by MatchTimestamp when AppZone is nil", field, rec, live)
+			}
+			if z1, z2, pinned := pin.Pair(); pinned {
+				t.Fatalf("%s: refused compound filter must not pin ClockZonePin, got (%d, %d)", field, z1, z2)
+			}
+		})
+	}
+}

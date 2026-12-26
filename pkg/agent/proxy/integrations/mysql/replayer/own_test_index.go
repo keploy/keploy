@@ -2191,6 +2191,7 @@ func tryMySQLOwnTestReorderedFastPath(
 			idx.mu.Unlock()
 			if len(earlier) > 0 {
 				baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+				baseOpts.AppZone = mysqlAppZoneOf(ctx)
 				for _, m := range earlier {
 					if isAhead(m) || !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
 						continue
@@ -2199,7 +2200,12 @@ func tryMySQLOwnTestReorderedFastPath(
 						continue
 					}
 					if len(m.Spec.MySQLResponses) > 0 {
-						if matched, clockShifted := reorderedMockMatchesExactOrClockDetail(mockDb, m, gate, req.Header.Type, sqlText, liveCanon, actQuery, actExec, baseOpts, true); matched && clockShifted {
+						candOpts := baseOpts
+						candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+						if matched, clockShifted := reorderedMockMatchesExactOrClockDetail(mockDb, m, gate, req.Header.Type, sqlText, liveCanon, actQuery, actExec, candOpts, true); matched && clockShifted {
+							if !isProbeMockDb(mockDb) {
+								baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+							}
 							return mysqlFastPathResult{
 								matched: true,
 								exact:   true,

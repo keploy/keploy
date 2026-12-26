@@ -302,6 +302,15 @@ func isNowClockFieldName(fieldName string) bool {
 		}
 	}
 	words := splitIdentifierWords(leaf)
+	for _, w := range words {
+		switch w {
+		case "since", "before", "after", "until", "from", "to",
+			"start", "end", "min", "max", "gt", "gte", "lt", "lte",
+			"cutoff", "deadline", "expire", "expires", "expiry",
+			"remind", "due", "schedule", "window":
+			return false
+		}
+	}
 	for i, w := range words {
 		switch w {
 		case "created", "updated", "modified", "heartbeat", "logged",
