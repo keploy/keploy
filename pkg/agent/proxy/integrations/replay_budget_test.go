@@ -1290,3 +1290,72 @@ func TestReplayBudgetTimerRechecksPressureHeadroomWhileActiveProgress(t *testing
 		t.Fatal("holder unexpectedly lost solo token")
 	}
 }
+
+func TestReplayBudgetLeaseKeepAlivePreventsSpuriousStallFallback(t *testing.T) {
+	// Nil lease KeepAlive must be safe and idempotent.
+	var nilLease *ReplayBudgetLease
+	stopNil := nilLease.KeepAlive(context.Background())
+	stopNil()
+	stopNil()
+
+	const limit = int64(64 << 20)
+	b := NewReplayBudget(limit, 4<<20)
+	b.stallTimeout = 30 * time.Millisecond
+
+	l1, err := b.Acquire(context.Background(), 32<<20)
+	if err != nil {
+		t.Fatalf("l1 Acquire: %v", err)
+	}
+	defer l1.Release()
+	l2, err := b.Acquire(context.Background(), 32<<20)
+	if err != nil {
+		t.Fatalf("l2 Acquire: %v", err)
+	}
+	defer l2.Release()
+
+	// Start KeepAlive while l1 performs local CPU-bound matching longer than
+	// stallTimeout; a queued waiter must NOT be admitted over budget.
+	stopKA := l1.KeepAlive(context.Background())
+	defer stopKA()
+
+	waiterCh := make(chan *ReplayBudgetLease, 1)
+	waiterErr := make(chan error, 1)
+	go func() {
+		l, wErr := b.Acquire(context.Background(), 32<<20)
+		if wErr != nil {
+			waiterErr <- wErr
+			return
+		}
+		waiterCh <- l
+	}()
+
+	// Wait >3x stallTimeout: waiter must stay blocked within the 64 MiB limit.
+	select {
+	case l := <-waiterCh:
+		l.Release()
+		t.Fatalf("waiter admitted over budget while KeepAlive was active (inUse=%d)", b.InUseBytes())
+	case wErr := <-waiterErr:
+		t.Fatalf("waiter Acquire failed: %v", wErr)
+	case <-time.After(110 * time.Millisecond):
+	}
+	if got := b.InUseBytes(); got != limit {
+		t.Fatalf("InUseBytes while KeepAlive active = %d, want %d", got, limit)
+	}
+
+	// Stopping KeepAlive restores stall-timeout deadlock recovery if holders
+	// stop making progress without releasing.
+	stopKA()
+	stopKA() // idempotent
+	select {
+	case l := <-waiterCh:
+		if got := b.InUseBytes(); got != 96<<20 {
+			l.Release()
+			t.Fatalf("InUseBytes after stall fallback = %d, want 96 MiB", got)
+		}
+		l.Release()
+	case wErr := <-waiterErr:
+		t.Fatalf("waiter Acquire failed after KeepAlive stopped: %v", wErr)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("waiter did not recover via stall fallback after KeepAlive stopped")
+	}
+}
