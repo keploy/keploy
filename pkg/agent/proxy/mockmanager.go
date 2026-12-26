@@ -5236,6 +5236,54 @@ func (m *MockManager) noteStatedKindsMap(kinds map[models.Kind]bool) {
 	}
 }
 
+// NoteStatedKinds merges kinds whose mocks state metadata.lifetime into
+// m.statedKinds so StatesLifetimes(kind) stays accurate even when those mocks
+// remain off-heap on DiskMocks without an UnfilteredWindow.
+func (m *MockManager) NoteStatedKinds(kinds map[models.Kind]bool) {
+	if len(kinds) == 0 {
+		return
+	}
+	cur := m.statedKinds.Load()
+	missing := false
+	for k, ok := range kinds {
+		if ok && (cur == nil || !(*cur)[k]) {
+			missing = true
+			break
+		}
+	}
+	if !missing {
+		return
+	}
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+	m.noteStatedKindsMap(kinds)
+}
+
+// noteStatedLifetimesIfMissing records stated-lifetime kinds from slices into
+// m.statedKinds, avoiding swapMu on the fast path when every stated kind in
+// slices is already present.
+func (m *MockManager) noteStatedLifetimesIfMissing(slices ...[]*models.Mock) {
+	cur := m.statedKinds.Load()
+	missing := false
+	for _, ms := range slices {
+		for _, mk := range ms {
+			if mk != nil && mk.StatesLifetime() && (cur == nil || !(*cur)[mk.Kind]) {
+				missing = true
+				break
+			}
+		}
+		if missing {
+			break
+		}
+	}
+	if !missing {
+		return
+	}
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+	m.noteStatedLifetimes(slices...)
+}
+
 // SetUnfilteredWindow installs (or clears when w == nil) the Pass-2 bounded
 // unfiltered window on this manager.
 func (m *MockManager) SetUnfilteredWindow(w *UnfilteredWindow) {

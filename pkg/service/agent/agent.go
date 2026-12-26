@@ -3210,6 +3210,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 				utils.LogError(a.logger, err, "failed to stage the test case's window on the proxy and begin its variables")
 				return err
 			}
+			a.propagateStatedKinds()
 			a.setStagedUnfiltered(plan.stagedUnf)
 			a.setStagedStartup(plan.stagedStartup)
 			return nil
@@ -3218,6 +3219,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 			utils.LogError(a.logger, err, "failed to set mocks and test window on proxy; verify the proxy implements WindowedProxy and the agent/proxy versions are in sync, or retry via the plain SetMocks fallback path")
 			return err
 		}
+		a.propagateStatedKinds()
 		a.setStagedUnfiltered(plan.stagedUnf)
 		a.setStagedStartup(plan.stagedStartup)
 	} else {
@@ -3226,6 +3228,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 			utils.LogError(a.logger, err, "failed to set mocks on proxy")
 			return err
 		}
+		a.propagateStatedKinds()
 	}
 	return nil
 }

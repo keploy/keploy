@@ -1308,6 +1308,13 @@ type RecordedAllRequestsOnlySetter interface {
 	SetRecordedAllRequestsOnly(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error
 }
 
+// StatedKindsSetter is implemented by a proxy whose mock manager tracks which
+// mock kinds in the current test set state metadata.lifetime, even when those
+// mocks stay off-heap on DiskMocks during exact-staging subsetting.
+type StatedKindsSetter interface {
+	NoteStatedKinds(kinds map[models.Kind]bool) error
+}
+
 // InboundTestRequestSetter is implemented by a proxy that records the open
 // test case's inbound request for exact-mode origin indexing (clearing it when
 // req is nil).

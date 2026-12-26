@@ -70,6 +70,10 @@ func (p *servingProxy) ServeExactPool(key string, names []string) error {
 	return nil
 }
 func (p *servingProxy) SetExactMatching(on bool) bool { return p.mm.SetExactMatching(on) }
+func (p *servingProxy) NoteStatedKinds(kinds map[models.Kind]bool) error {
+	p.mm.NoteStatedKinds(kinds)
+	return nil
+}
 func (p *servingProxy) Mock(_ context.Context, _ models.OutgoingOptions) error {
 	p.mm.ResetForReplaySession()
 	return nil

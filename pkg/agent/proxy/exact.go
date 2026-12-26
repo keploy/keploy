@@ -4123,6 +4123,7 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 	// whether the source is staged for every test or shared with test.
 	replaced := models.ReplacedBy(owned)
 	owned, cands = models.WithoutReplaced(owned, replaced), models.WithoutReplaced(cands, replaced)
+	m.noteStatedLifetimesIfMissing(owned, cands)
 	poolKey := m.resolveTestPoolKey(test)
 	v := &exactView{test: test, poolKey: poolKey, gen: m.exact.gen.Add(1), index: make(map[string]int, len(owned)+len(cands)), sourcesReplaced: replaced}
 	if w, ok := m.testWindows.Load().Of(test); ok {

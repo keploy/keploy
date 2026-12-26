@@ -7408,6 +7408,16 @@ func (p *Proxy) SetRecordedOfKindRequestsOnly(src func(kind models.Kind, visit f
 
 var _ agent.RecordedOfKindRequestsOnlySetter = (*Proxy)(nil)
 
+// NoteStatedKinds implements agent.StatedKindsSetter.
+func (p *Proxy) NoteStatedKinds(kinds map[models.Kind]bool) error {
+	if len(kinds) == 0 {
+		return nil
+	}
+	return p.stageOn("statedKinds", func(m *MockManager) { m.NoteStatedKinds(kinds) })
+}
+
+var _ agent.StatedKindsSetter = (*Proxy)(nil)
+
 // SetRecordedAll implements agent.RecordedAllSetter (exact_background.go).
 func (p *Proxy) SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error {
 	return p.stageOn("recordedAll", func(m *MockManager) { m.SetRecordedAll(src) })
