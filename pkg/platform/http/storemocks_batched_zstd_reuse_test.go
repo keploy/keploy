@@ -6,10 +6,14 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,5 +171,192 @@ func TestStoreMocksBatched_ReusesSingleZstdEncoder(t *testing.T) {
 	if totalAllocMB > 100.0 {
 		t.Fatalf("StoreMocks TotalAlloc = %.2f MB across %d zstd batches; want <= 100 MB (reusing single zstd encoder)",
 			totalAllocMB, gotBatches)
+	}
+}
+
+// TestStoreMocksBatched_EarlyReplyDoesNotRaceNextBatchBuffer verifies that
+// reusing the zstd encoder while giving each batch a fresh send buffer is
+// race-free under -race even when the server sends 200 OK before finishing
+// reading batch 0's request body while the client encodes and sends batch 1.
+func TestStoreMocksBatched_EarlyReplyDoesNotRaceNextBatchBuffer(t *testing.T) {
+	// 2 batches (500 + 100 = 600 mocks) with high-entropy payloads so batch 0's
+	// wire body stays in flight in net/http's writeLoop after the server replies
+	// early before reading the body.
+	const totalMocks = 600
+	base := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+	mocks := make([]*models.Mock, totalMocks)
+	for i := 0; i < totalMocks; i++ {
+		var sb strings.Builder
+		sb.Grow(4096)
+		for j := 0; j < 256; j++ {
+			fmt.Fprintf(&sb, "%08x%08x", uint32(i*2654435761+j*40503), uint32(j*2246822519^i))
+		}
+		ts := base.Add(time.Duration(i) * time.Millisecond)
+		mocks[i] = &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    fmt.Sprintf("mock-early-%04d", i),
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "Http"},
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://127.0.0.1/e/%d", i)},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: sb.String()},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		}
+	}
+
+	var (
+		batchCalls atomic.Int32
+		wg         sync.WaitGroup
+		mu         sync.Mutex
+		decoded    int
+		decodeErr  error
+	)
+	batch1Seen := make(chan struct{})
+	var closeBatch1Once sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/agent/health":
+			w.Header().Set("Accept-Encoding", models.MockStreamEncodingZstd)
+			w.Header().Set(models.StoreMocksProtocolHeader, models.StoreMocksProtocolBatchedV1)
+			w.Header().Set(models.AgentInstanceHeader, "inst-early-reply")
+			w.WriteHeader(http.StatusOK)
+		case "/agent/storemocks/begin":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(models.AgentInstanceHeader, "inst-early-reply")
+			_ = json.NewEncoder(w).Encode(models.StoreMocksBeginResp{IsSuccess: true, StagingID: "stg-early-1"})
+		case "/agent/storemocks/batch":
+			callNum := batchCalls.Add(1)
+			if callNum == 1 {
+				// Reply 200 OK BEFORE reading the body on a hijacked conn so
+				// the client immediately proceeds to encode and send batch 1
+				// while batch 0's body bytes are still being transmitted.
+				contentLen, _ := strconv.Atoi(r.Header.Get("Content-Length"))
+				isZstd := r.Header.Get("Content-Encoding") == models.MockStreamEncodingZstd
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+					return
+				}
+				conn, brw, err := hj.Hijack()
+				if err != nil {
+					return
+				}
+				const replyBody = `{"isSuccess":true}`
+				rawResp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%s: inst-early-reply\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s",
+					models.AgentInstanceHeader, len(replyBody), replyBody)
+				_, _ = brw.WriteString(rawResp)
+				_ = brw.Flush()
+
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					defer conn.Close()
+					select {
+					case <-batch1Seen:
+					case <-time.After(100 * time.Millisecond):
+					}
+					buf := make([]byte, contentLen)
+					if _, rerr := io.ReadFull(brw, buf); rerr != nil {
+						return
+					}
+					var reader io.Reader = bytes.NewReader(buf)
+					if isZstd {
+						zr, zerr := zstd.NewReader(reader)
+						if zerr != nil {
+							mu.Lock()
+							decodeErr = zerr
+							mu.Unlock()
+							return
+						}
+						defer zr.Close()
+						reader = zr
+					}
+					dec := gob.NewDecoder(reader)
+					var hdr models.MockBatchHeader
+					if herr := dec.Decode(&hdr); herr != nil {
+						mu.Lock()
+						decodeErr = herr
+						mu.Unlock()
+						return
+					}
+					for i := 0; i < hdr.Count; i++ {
+						var m models.Mock
+						if merr := dec.Decode(&m); merr != nil {
+							mu.Lock()
+							decodeErr = merr
+							mu.Unlock()
+							return
+						}
+					}
+					mu.Lock()
+					decoded += hdr.Count
+					mu.Unlock()
+				}()
+				return
+			}
+
+			closeBatch1Once.Do(func() { close(batch1Seen) })
+			var reader io.Reader = r.Body
+			if r.Header.Get("Content-Encoding") == models.MockStreamEncodingZstd {
+				zr, zerr := zstd.NewReader(r.Body)
+				if zerr != nil {
+					http.Error(w, zerr.Error(), http.StatusBadRequest)
+					return
+				}
+				defer zr.Close()
+				reader = zr
+			}
+			dec := gob.NewDecoder(reader)
+			var hdr models.MockBatchHeader
+			if herr := dec.Decode(&hdr); herr != nil {
+				http.Error(w, herr.Error(), http.StatusBadRequest)
+				return
+			}
+			for i := 0; i < hdr.Count; i++ {
+				var m models.Mock
+				if merr := dec.Decode(&m); merr != nil {
+					http.Error(w, merr.Error(), http.StatusBadRequest)
+					return
+				}
+			}
+			mu.Lock()
+			decoded += hdr.Count
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(models.AgentInstanceHeader, "inst-early-reply")
+			_ = json.NewEncoder(w).Encode(models.StoreMocksBatchResp{IsSuccess: true})
+		case "/agent/storemocks/commit":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(models.AgentInstanceHeader, "inst-early-reply")
+			_ = json.NewEncoder(w).Encode(models.AgentResp{IsSuccess: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := newClient(t, srv.URL+"/agent")
+	if err := client.StoreMocks(context.Background(), mocks, nil); err != nil {
+		t.Fatalf("StoreMocks: %v", err)
+	}
+	wg.Wait()
+
+	mu.Lock()
+	gotErr := decodeErr
+	gotDecoded := decoded
+	mu.Unlock()
+	if gotErr != nil {
+		t.Fatalf("batch 0 decode after early reply: %v", gotErr)
+	}
+	if gotBatches := batchCalls.Load(); gotBatches != 2 {
+		t.Fatalf("batchCalls = %d; want 2", gotBatches)
+	}
+	if gotDecoded < 100 {
+		t.Fatalf("decoded = %d; want at least batch 1 (100 mocks)", gotDecoded)
 	}
 }

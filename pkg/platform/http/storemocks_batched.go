@@ -204,27 +204,18 @@ func newStoreMocksBatchZstdWriter() (*zstd.Encoder, error) {
 }
 
 // encodeStoreMocksBatch encodes MockBatchHeader followed by mocks as a gob
-// stream, optionally zstd-compressed.
-func encodeStoreMocksBatch(seq int, mocks []*models.Mock, encoding string) ([]byte, int64, error) {
-	return encodeStoreMocksBatchWith(seq, mocks, encoding, nil, nil)
-}
-
-// encodeStoreMocksBatchWith encodes MockBatchHeader followed by mocks as a gob
-// stream, optionally zstd-compressed. When zw and wireBuf are non-nil, they
-// are reset and reused across batches to avoid allocating a fresh 16 MiB zstd
-// history buffer per batch.
-func encodeStoreMocksBatchWith(seq int, mocks []*models.Mock, encoding string, zw *zstd.Encoder, wireBuf *bytes.Buffer) ([]byte, int64, error) {
-	if wireBuf == nil {
-		wireBuf = &bytes.Buffer{}
-	} else {
-		wireBuf.Reset()
-	}
+// stream, optionally zstd-compressed. When zw is non-nil it is reset and
+// reused across batches to avoid allocating a fresh 16 MiB zstd history buffer
+// per batch, while each batch gets its own fresh send buffer so an early HTTP
+// reply, retry, or timeout can never race a later batch's encoding.
+func encodeStoreMocksBatch(seq int, mocks []*models.Mock, encoding string, zw *zstd.Encoder) ([]byte, int64, error) {
+	var wireBuf bytes.Buffer
 	var rawBytes atomic.Int64
-	var out io.Writer = wireBuf
+	var out io.Writer = &wireBuf
 	var activeZW *zstd.Encoder
 	if encoding == models.MockStreamEncodingZstd {
 		if zw != nil {
-			zw.Reset(wireBuf)
+			zw.Reset(&wireBuf)
 			activeZW = zw
 		} else {
 			var err error
@@ -232,7 +223,7 @@ func encodeStoreMocksBatchWith(seq int, mocks []*models.Mock, encoding string, z
 			if err != nil {
 				return nil, 0, fmt.Errorf("start zstd encoder for batch %d: %w", seq, err)
 			}
-			activeZW.Reset(wireBuf)
+			activeZW.Reset(&wireBuf)
 		}
 		out = activeZW
 	}
@@ -323,9 +314,10 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 	all = append(all, filtered...)
 	all = append(all, unFiltered...)
 
-	// Allocate at most ONE zstd encoder (16 MiB history buffer) and ONE wire
-	// buffer for the entire batched upload, resetting both per batch instead of
-	// allocating a fresh 16 MiB compressor on every batch.
+	// Allocate at most ONE zstd encoder (8 MiB window / 16 MiB history buffer)
+	// for the entire batched upload, resetting it onto a fresh per-batch send
+	// buffer so consecutive batches reuse the compressor without sharing body
+	// bytes across HTTP requests.
 	var batchZW *zstd.Encoder
 	if len(all) > 0 && caps.encoding == models.MockStreamEncodingZstd {
 		var zerr error
@@ -338,7 +330,6 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 			batchZW.Reset(nil)
 		}()
 	}
-	var batchWireBuf bytes.Buffer
 
 	var lastRestartReason string
 	for restart := 0; restart < storeMocksMaxRestarts; restart++ {
@@ -384,7 +375,7 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 				return fmt.Errorf("failed to send the mocks to the agent: %w", err)
 			}
 
-			wireBytes, rawBytes, err := encodeStoreMocksBatchWith(seq, hydrated, caps.encoding, batchZW, &batchWireBuf)
+			wireBytes, rawBytes, err := encodeStoreMocksBatch(seq, hydrated, caps.encoding, batchZW)
 			if err != nil {
 				a.abortStoreMocksBestEffort(stagingID)
 				return fmt.Errorf("failed to send the mocks to the agent: %w", err)
