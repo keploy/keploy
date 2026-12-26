@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"encoding/json"
 	nethttp "net/http"
 	"strings"
 	"time"
@@ -425,8 +426,61 @@ func anyFitHasExactLogin(fits []*models.Mock, liveH map[string]string) bool {
 // captured outside every test window is considered for a live call inside an
 // open test. Returns true to veto/refuse m (reads and writes alike, even as
 // the sole recording).
+// stripClockBodyFields removes JSON body leaf paths governed by learned or
+// user-declared clock rules so outsideToInsideClockMismatch still checks every
+// remaining undeclared field in the payload without overriding explicit rules.
+func stripClockBodyFields(raw string, clocks map[string]models.ClockOffset) string {
+	if raw == "" || len(clocks) == 0 {
+		return raw
+	}
+	hasBodyPath := false
+	for p := range clocks {
+		if p == "body" {
+			return ""
+		}
+		if strings.HasPrefix(p, "body.") {
+			hasBodyPath = true
+		}
+	}
+	if !hasBodyPath {
+		return raw
+	}
+	var doc any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return raw
+	}
+	for p := range clocks {
+		if !strings.HasPrefix(p, "body.") {
+			continue
+		}
+		deleteJSONDotPath(doc, strings.Split(strings.TrimPrefix(p, "body."), "."))
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw
+	}
+	return string(out)
+}
+
+func deleteJSONDotPath(node any, parts []string) {
+	if len(parts) == 0 {
+		return
+	}
+	m, ok := node.(map[string]any)
+	if !ok {
+		return
+	}
+	if len(parts) == 1 {
+		delete(m, parts[0])
+		return
+	}
+	if next, exists := m[parts[0]]; exists {
+		deleteJSONDotPath(next, parts[1:])
+	}
+}
+
 func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb) bool {
-	if input == nil || m == nil || m.Spec.HTTPReq == nil || mockDb == nil {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || mockDb == nil || isDryMatch(ctx) || provenswitch.On() {
 		return false
 	}
 	if outsideCall, ok := outsideTestPinned(ctx); ok && outsideCall {
@@ -468,6 +522,11 @@ func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Moc
 	}
 	now := integrations.AppClockNow(mockDb, time.Now())
 
+	var clocks map[string]models.ClockOffset
+	if len(m.Spec.Clocks) > 0 || len(declaredClockFields(m, declaredIn(mockDb))) > 0 {
+		clocks = clocksWith(m, declaredIn(mockDb))
+	}
+
 	recPath, recQuery := recordedStrictURL(m)
 	livePath := ""
 	if input.url != nil {
@@ -475,14 +534,30 @@ func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Moc
 	}
 	var recVals, liveVals []string
 	if recPath != livePath {
-		recVals = append(recVals, recPath)
-		liveVals = append(liveVals, livePath)
+		if _, pathClock := clocks["url.path"]; !pathClock {
+			if _, pathClock2 := clocks["path"]; !pathClock2 {
+				recVals = append(recVals, recPath)
+				liveVals = append(liveVals, livePath)
+			}
+		}
 	}
 	if len(recQuery) > 0 && input.url != nil && input.url.RawQuery != "" {
 		liveQuery := input.url.Query()
+		if recPart, rKeys, rOK := extractPartitionedDateTuple(recQuery); rOK {
+			if livePart, lKeys, lOK := extractPartitionedDateTuple(liveQuery); lOK && sameStringBoolSet(rKeys, lKeys) && recPart != livePart {
+				recVals = append(recVals, recPart)
+				liveVals = append(liveVals, livePart)
+			}
+		}
 		for k, rvs := range recQuery {
 			lvs := liveQuery[k]
 			if len(rvs) == 1 && len(lvs) == 1 && rvs[0] != lvs[0] {
+				if _, qClock := clocks["query."+k]; qClock {
+					continue
+				}
+				if _, qClock2 := clocks["url.query."+k]; qClock2 {
+					continue
+				}
 				recVals = append(recVals, k+"="+rvs[0])
 				liveVals = append(liveVals, k+"="+lvs[0])
 			}
@@ -491,8 +566,14 @@ func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Moc
 	recBody := m.Spec.HTTPReq.Body
 	liveBody := string(input.body)
 	if recBody != "" && liveBody != "" && recBody != liveBody && len(recBody) <= 65536 && len(liveBody) <= 65536 {
-		recVals = append(recVals, recBody)
-		liveVals = append(liveVals, liveBody)
+		if len(clocks) > 0 {
+			recBody = stripClockBodyFields(recBody, clocks)
+			liveBody = stripClockBodyFields(liveBody, clocks)
+		}
+		if recBody != "" && liveBody != "" && recBody != liveBody {
+			recVals = append(recVals, recBody)
+			liveVals = append(liveVals, liveBody)
+		}
 	}
 	if len(recVals) == 0 {
 		return false
@@ -537,7 +618,7 @@ func (h *HTTP) filterLoginWallFits(
 	mockDb integrations.MockMemDb,
 	n strictNoise,
 ) ([]*models.Mock, []string, models.LoginReadTier) {
-	if len(fits) == 0 || input == nil || mockDb == nil || isDryMatch(ctx) || provenswitch.On() {
+	if len(fits) == 0 || input == nil || mockDb == nil || isDryMatch(ctx) || provenswitch.On() || integrations.MockReplaySession(mockDb) {
 		return fits, nil, models.LoginReadTierRefused
 	}
 	if outsideCall, ok := outsideTestPinned(ctx); ok && outsideCall {
@@ -623,6 +704,27 @@ func (h *HTTP) filterLoginWallFits(
 	liveInInbound := func(rawVal, normVal string) bool {
 		return integrations.LiveValueInInboundOrigin(mockDb, rawVal, normVal)
 	}
+	isMaskedOrSameWithCookie := func(lk, recRaw, liveRaw string) bool {
+		if isMaskedOrSame(lk, recRaw, liveRaw) {
+			return true
+		}
+		return lk == "cookie" && idx.SameCookieLogin(host, liveRaw, recRaw)
+	}
+	anyDiffReadable := func(recLower map[string]string) bool {
+		for lk, liveRaw := range liveH {
+			if !models.IsLoginWallHeader(lk) || isNoise(lk) {
+				continue
+			}
+			recRaw, ok := recLower[lk]
+			if !ok || isMaskedOrSame(lk, recRaw, liveRaw) {
+				continue
+			}
+			if models.HasDifferentReadableLoginUser(lk, recRaw, liveRaw) || hasDiffReadable(lk, recRaw, liveRaw) {
+				return true
+			}
+		}
+		return false
+	}
 
 	isRead := input.method == nethttp.MethodGet || input.method == nethttp.MethodHead
 	cs, hasCursor := mockDb.(integrations.MockCursor)
@@ -664,6 +766,50 @@ func (h *HTTP) filterLoginWallFits(
 			HasDifferentReadableUser: hasDiffReadable,
 			LiveInOpenTestInbound:    liveInInbound,
 		})
+		// Overlapping tests share their window's recordings with
+		// Concurrent=true, which disables ownExclusive inside
+		// ClassifyLoginReadCandidate. Preserve Tier 1 for unused same-login
+		// own-view candidates and admit strictly-sequential overlapping
+		// renewals (Tier 2) ONLY when both Evaluate(OwnedByOpenTest: true)
+		// passes AND IsInTestRenewal confirms strict non-interleaving renewal
+		// (fail-closed on missing windows, <3 tests, interleaved users,
+		// multi-user overlap, tenant, inbound, and readable-user walls).
+		if isOwnMock && m.TestModeInfo.Concurrent && !used {
+			if tier == models.LoginReadTierFallbackWall &&
+				models.SameLoginHeaders(liveH, recLower, isNoise, isMaskedOrSameWithCookie) {
+				tier = models.LoginReadTierOwnUnusedSame
+			} else if tier == models.LoginReadTierRefused && !anyDiffReadable(recLower) {
+				refused, _ := idx.Evaluate(models.LoginWallQuery{
+					Host:                  host,
+					OpenTest:              openTest,
+					OwnedByOpenTest:       true,
+					LiveLower:             liveH,
+					RecLower:              recLower,
+					MatchedKeys:           matchedKeys,
+					IsNoise:               isNoise,
+					IsMaskedOrSameUser:    isMaskedOrSame,
+					LiveInOpenTestInbound: liveInInbound,
+				})
+				if !refused && idx.IsInTestRenewal(models.LoginReadQuery{
+					Host:                     host,
+					OpenTest:                 openTest,
+					OwnedByOpenTest:          true,
+					Concurrent:               false,
+					Used:                     false,
+					IsWrite:                  !isRead,
+					LiveLower:                liveH,
+					RecLower:                 recLower,
+					MatchedKeys:              matchedKeys,
+					IsNoise:                  isNoise,
+					IsMaskedOrSameUser:       isMaskedOrSame,
+					HasDifferentReadableUser: hasDiffReadable,
+					LiveInOpenTestInbound:    liveInInbound,
+				}) {
+					tier = models.LoginReadTierOwnRenewal
+					hdrs = nil
+				}
+			}
+		}
 		switch tier {
 		case models.LoginReadTierOwnUnusedSame:
 			tier1 = append(tier1, m)

@@ -1081,6 +1081,28 @@ func (lc *leafCollector) emitDateTimeLeaf(kind byte, path string, rawVal string,
 		lc.emitRawDateLeaf(kind, path, rawVal)
 		return
 	}
+	if dt.isHourOnly {
+		valHour := time.Date(dt.t.Year(), dt.t.Month(), dt.t.Day(), dt.t.Hour(), 0, 0, 0, time.UTC)
+		clkHour := time.Date(clkUTC.Year(), clkUTC.Month(), clkUTC.Day(), clkUTC.Hour(), 0, 0, 0, time.UTC)
+		hourDelta := int64(valHour.Sub(clkHour) / time.Hour)
+		maxHours := int64(equalLeafMaxDateDays) * 24
+		if hourDelta > maxHours || hourDelta < -maxHours {
+			lc.emitRawDateLeaf(kind, path, rawVal)
+			return
+		}
+		if lc.isRecorded {
+			lc.emitDateDistLeaf(kind, path, 'h', dt.fmtCode, hourDelta, 0)
+			lc.emitRawDateLeaf(kind, path, rawVal)
+			return
+		}
+		if lc.knownFromInbound != nil && lc.knownFromInbound(rawVal) {
+			lc.emitRawDateLeaf(kind, path, rawVal)
+			return
+		}
+		lc.emitDateDistLeaf(kind, path, 'h', dt.fmtCode, hourDelta, 0)
+		lc.emitRawDateLeaf(kind, path, rawVal)
+		return
+	}
 	var dayDelta int64
 	if dt.isDateOnly || dt.isMidnight {
 		valDay := time.Date(dt.t.Year(), dt.t.Month(), dt.t.Day(), 0, 0, 0, 0, time.UTC)
@@ -1152,6 +1174,7 @@ type parsedDateTimeLeaf struct {
 	fmtCode     uint8
 	isDateOnly  bool
 	isYearMonth bool
+	isHourOnly  bool
 	isMidnight  bool
 	isDateTime  bool
 }
@@ -1164,6 +1187,8 @@ const (
 	dtFmtDateDotDMY
 	dtFmtDateNamedDMY
 	dtFmtDateNamedYMD
+	dtFmtExtraDateDay
+	dtFmtExtraDateHour
 	dtFmtYearMonthDash
 	dtFmtYearMonthSlash
 	dtFmtYearMonthDot
@@ -1293,6 +1318,15 @@ func classifyDateTimeLeaf(s string, isNumeric bool) (parsedDateTimeLeaf, bool) {
 		return parsedDateTimeLeaf{}, false
 	}
 
+	if n >= 11 && n <= 40 {
+		if dt, hasHour, ok := dynamicval.ParseExtraDateForm(s); ok {
+			if hasHour {
+				return parsedDateTimeLeaf{t: dt.UTC(), fmtCode: dtFmtExtraDateHour, isHourOnly: true}, true
+			}
+			return parsedDateTimeLeaf{t: dt.UTC(), fmtCode: dtFmtExtraDateDay, isDateOnly: true}, true
+		}
+	}
+
 	// ISO / RFC3339 / SQL date-times (fast prefix check: YYYY-MM-DD[T ]).
 	if n >= 19 && s[4] == '-' && s[7] == '-' && (s[10] == 'T' || s[10] == 't' || s[10] == ' ') && s[13] == ':' && s[16] == ':' {
 		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
@@ -1373,6 +1407,20 @@ func collectPathEqualLeaves(lc *leafCollector, path string, n strictNoise) {
 			continue
 		}
 		segKey := strconv.Itoa(i)
+		// Recognize partitioned calendar path runs (year=/month=/day=[/hour=],
+		// y=/m=/d=[/h=]) so moving date/hour segments emit clock-distance date
+		// leaves rather than inflating non-date equal-leaf counts.
+		if runLen := partitionedDatePathRunLen(segs, i); runLen > 0 {
+			joined := strings.Join(segs[i:i+runLen], "/")
+			if runLen == 2 {
+				if y, mo, okYM := parsePartitionedYearMonthPair(segs, i); okYM {
+					joined = fmt.Sprintf("%04d-%02d", y, mo)
+				}
+			}
+			lc.emitScalarLeaf('P', segKey, joined, false)
+			i += runLen - 1
+			continue
+		}
 		// Recognize dated folder runs (YYYY/MM/DD/HH, YYYY/MM/DD, YYYY-MM-DD/HH)
 		// so moving date/hour folder segments emit clock-distance date leaves
 		// rather than inflating non-date equal-leaf counts.
@@ -1532,7 +1580,26 @@ func collectQueryEqualLeaves(lc *leafCollector, vals url.Values, n strictNoise) 
 	if len(vals) == 0 {
 		return
 	}
+	var partKeys map[string]bool
+	if joined, keys, ok := extractPartitionedDateTuple(vals); ok {
+		noiseTouchesTuple := false
+		if len(n.url) > 0 {
+			for k := range keys {
+				if maskURLNoise(k, n.url) != k || (len(vals[k]) == 1 && maskURLNoise(vals[k][0], n.url) != vals[k][0]) {
+					noiseTouchesTuple = true
+					break
+				}
+			}
+		}
+		if !noiseTouchesTuple {
+			lc.emitScalarLeaf('Q', "_partdate", joined, false)
+			partKeys = keys
+		}
+	}
 	for k, vs := range vals {
+		if partKeys[k] {
+			continue
+		}
 		if strings.HasPrefix(strings.ToLower(k), "keploy") {
 			continue
 		}
@@ -1701,7 +1768,26 @@ func collectFormEqualLeaves(lc *leafCollector, body []byte, nl matcher.NoiseLook
 	if len(vals) == 0 {
 		return false
 	}
+	var partKeys map[string]bool
+	if joined, keys, ok := extractPartitionedDateTuple(vals); ok {
+		noiseTouchesTuple := false
+		if !nl.Empty() {
+			for k := range keys {
+				if _, _, noisy := nl.Entry(k); noisy {
+					noiseTouchesTuple = true
+					break
+				}
+			}
+		}
+		if !noiseTouchesTuple {
+			lc.emitScalarLeaf('F', "_partdate", joined, false)
+			partKeys = keys
+		}
+	}
 	for k, vs := range vals {
+		if partKeys[k] {
+			continue
+		}
 		if !nl.Empty() {
 			if _, pats, noisy := nl.Entry(k); noisy {
 				if len(pats) == 0 {

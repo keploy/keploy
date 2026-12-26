@@ -2038,7 +2038,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !claimed {
 			return nil, true, nil
 		}
-		if st := servedInReplayFor(db); st != nil {
+		if st := servedInReplayFor(db); st != nil && (elb == nil || len(elb.eligibleWordSkelKeys()) > 0) {
 			st.recordWordClaim(m, input.body)
 		}
 		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
@@ -2785,7 +2785,7 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 	if input == nil || input.url == nil {
 		return nil, false, nil
 	}
-	if n.noiseStrict || (n.noiseEngine != nil && n.noiseEngine.DetectionEnabled()) || integrations.ExactServing(mockDb) || integrations.S12Background(mockDb) {
+	if n.noiseStrict || (n.noiseEngine != nil && n.noiseEngine.DetectionEnabled()) || integrations.ExactServing(mockDb) || integrations.S12Background(mockDb) || integrations.MockReplaySession(mockDb) {
 		return nil, false, nil
 	}
 	if (input.method == http.MethodGet || input.method == http.MethodHead) && requestHasClockDateOrTime(input) {
@@ -2826,7 +2826,7 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 	matchCtx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
 	pk, bucket := entry.dynIx.exactPathBucket(input.method, input.url.Path, n)
 	if len(bucket) > 0 {
-		if len(input.body) > 0 && input.method != http.MethodGet && input.method != http.MethodHead {
+		if !integrations.MockReplaySession(mockDb) && len(input.body) > 0 && input.method != http.MethodGet && input.method != http.MethodHead {
 			if tail, skippedCursor, tailOK := entry.tailFor(pk, bucket, own, mockDb, statefulMocks, mockSpentOf(mockDb), spentReaderOf(mockDb)); tailOK && len(tail) > 0 {
 				skipCross := false
 				if skippedCursor {

@@ -258,17 +258,31 @@ func TestStrictHTTP_LocalNewDaySameUTCDayClockBeforeEqual(t *testing.T) {
 	recAt := time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC).In(ist)
 	replayNow := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC).In(ist)
 
-	t.Run("today_first_yesterday_asked_first_picks_yesterday", func(t *testing.T) {
+	t.Run("yday_first_yesterday_asked_first_picks_yesterday", func(t *testing.T) {
+		mYday := makeDynHTTPMock("m-yday", http.MethodGet, "kv.local", "/kv/visits:2026-12-24", "", "", `{"slot":"yday"}`, recAt)
+		mToday := makeDynHTTPMock("m-today", http.MethodGet, "kv.local", "/kv/visits:2026-12-25", "", "", `{"slot":"today"}`, recAt.Add(time.Millisecond))
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{mYday, mToday}, replayNow, "")
+
+		// In IST on 26 Dec (same UTC day 25 Dec), yesterday is 2026-12-25.
+		// Both mYday (same clock distance -1d) and mToday (equal date) fit;
+		// mYday stands earlier in recorded order, so earliest unused fit picks mYday.
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:2026-12-25", "", "", nil); st != http.StatusOK || b != `{"slot":"yday"}` {
+			t.Fatalf("yesterday (2026-12-25) asked first with yday recorded first: status=%d body=%q, want 200 yday", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:2026-12-26", "", "", nil); st != http.StatusOK || b != `{"slot":"today"}` {
+			t.Fatalf("today (2026-12-26) asked second: status=%d body=%q, want 200 today", st, b)
+		}
+	})
+
+	t.Run("today_first_yesterday_asked_first_picks_earliest_unused_fit", func(t *testing.T) {
 		mToday := makeDynHTTPMock("m-today", http.MethodGet, "kv.local", "/kv/visits:2026-12-25", "", "", `{"slot":"today"}`, recAt)
 		mYday := makeDynHTTPMock("m-yday", http.MethodGet, "kv.local", "/kv/visits:2026-12-24", "", "", `{"slot":"yday"}`, recAt.Add(time.Millisecond))
 		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{mToday, mYday}, replayNow, "")
 
-		// In IST on 26 Dec, yesterday is 2026-12-25 (equal to mToday, but at -1d matching mYday).
-		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:2026-12-25", "", "", nil); st != http.StatusOK || b != `{"slot":"yday"}` {
-			t.Fatalf("yesterday (2026-12-25) asked first: status=%d body=%q, want 200 yday", st, b)
-		}
-		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:2026-12-26", "", "", nil); st != http.StatusOK || b != `{"slot":"today"}` {
-			t.Fatalf("today (2026-12-26) asked second: status=%d body=%q, want 200 today", st, b)
+		// Equal date and same clock distance both fit, so the earliest unused
+		// recording that fits wins (mToday stands before mYday).
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:2026-12-25", "", "", nil); st != http.StatusOK || b != `{"slot":"today"}` {
+			t.Fatalf("yesterday (2026-12-25) asked first with today recorded first: status=%d body=%q, want 200 today", st, b)
 		}
 	})
 
