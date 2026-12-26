@@ -1861,7 +1861,8 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 		if v == dynamicval.VerdictDifferent && (strings.Contains(reason, "known") || strings.Contains(reason, "answered") || strings.Contains(reason, "inbound")) {
 			return false
 		}
-		if !mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, opts.Now) {
+		if !mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, opts.Now) &&
+			!mysqlCanUseYearMonthClockHelper(recVal, liveVal, opts.RecordedAt, opts.Now) {
 			return false
 		}
 		if mysqlValueOrEmbeddedDateKnown(opts, liveVal) || mysqlValueOrEmbeddedDateKnown(opts, recVal) {

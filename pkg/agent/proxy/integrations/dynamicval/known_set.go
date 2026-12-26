@@ -134,25 +134,9 @@ type KnownSet struct {
 	phraseIndexCut      bool
 	recordedPhraseCut   bool
 	phraseCutReason     string
+	inboundDays         map[uint32]struct{}
 	recordedAt          time.Time
 	mergeSeq            int64
-	mu                sync.RWMutex
-	flags             map[uint64]uint8
-	firstMockHash     map[uint64]uint64
-	tokenEndpoints    map[uint64]uint64
-	firstReqOrder     map[uint64]int64
-	firstRespOrder    map[uint64]respTimeSpan
-	compactCal        map[uint64]compactCalToken
-	answerDates       map[uint64]struct{}
-	reqDates          map[uint64]struct{}
-	inboundPairs      map[[32]byte]struct{}
-	inboundFieldPairs map[[32]byte]struct{}
-	inboundFields     map[[32]byte]struct{}
-	inboundByRec      map[[32]byte][][32]byte
-	inboundByLive     map[[32]byte][][32]byte
-	inboundDays       map[uint32]struct{}
-	recordedAt        time.Time
-	mergeSeq          int64
 
 	// Immutable post-Freeze tables: sorted []uint64 (8 bytes/entry, noscan).
 	frozen                  atomic.Bool
@@ -740,6 +724,7 @@ func (s *KnownSet) AddInbound(v string) {
 		s.addPhraseTextOrScalar(v, true, false, false)
 	} else if len(v) > maxPhraseTextScanBytes {
 		s.markPhraseCutReason(true, false, false, phraseCutReasonTextSize)
+	}
 	s.addInboundDaysFromValue(v)
 }
 
@@ -2123,6 +2108,8 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			s.phraseIndexCut = true
 			if s.phraseCutReason == "" && srcPhraseCutReason != "" {
 				s.phraseCutReason = srcPhraseCutReason
+			}
+		}
 		if len(srcDays) > 0 {
 			if s.inboundDays == nil {
 				s.inboundDays = make(map[uint32]struct{}, len(srcDays))
@@ -2286,6 +2273,7 @@ func (s *KnownSet) AddInboundTokensFromText(text string) {
 	}
 	extractKnownTokens(text, false, func(tok string) {
 		s.addBit(tok, originBitOutside|originBitInbound)
+		s.addInboundDaysFromValue(tok)
 	})
 	extractInboundFieldValuesFromText(text, func(fieldName, val string) {
 		s.addInboundFieldValueOnly(fieldName, val)

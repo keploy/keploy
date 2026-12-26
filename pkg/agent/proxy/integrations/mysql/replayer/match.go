@@ -2638,12 +2638,12 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			if exactServing && !testsOwn(mock) && mysqlResponseHasIncompleteExchange(mock) {
 				continue
 			}
-			// Never let an outside or background recording from another known
-			// database or user answer when the live database/user also appears
-			// in the recorded set. When the live name occurs nowhere in the
-			// recording (a rename), mysqlOtherAuthDiff returns empty so renames
-			// continue to serve with one notice.
-			if mysqlExactMatching(mockDb) && (outside || !testsOwn(mock)) &&
+			// Never let a recording from another known database or user answer
+			// when the live database/user also appears in the recorded set.
+			// When the live name occurs nowhere in the recording (a rename),
+			// mysqlOtherAuthDiff returns empty so renames continue to serve
+			// with one notice.
+			if mysqlExactMatching(mockDb) &&
 				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) {
 				if f, rv, lv := mysqlOtherAuthDiff(mockDb, mock, decodeCtx); f != "" {
 					if skippedOtherAuthField == "" {

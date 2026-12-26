@@ -1341,6 +1341,9 @@ func tryMySQLOwnTestIndexFastPath(
 				hasTxMismatchExact = true
 				continue
 			}
+			if f, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx); f != "" {
+				continue
+			}
 			r := mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, multiUser, multiDB)
 			if m.TestModeInfo.Concurrent {
 				r += 9
@@ -1721,6 +1724,9 @@ func tryMySQLOwnTestIndexFastPath(
 
 	evalBucketMock := func(m *models.Mock, pos int, fromLongText bool) (mysqlFastPathResult, bool) {
 		if isAhead(m) || !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
+			return mysqlFastPathResult{}, false
+		}
+		if f, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx); f != "" {
 			return mysqlFastPathResult{}, false
 		}
 

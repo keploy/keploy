@@ -2663,7 +2663,7 @@ func mysqlValueExactClockDistance(rec, live string, opts dynamicval.Options) boo
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, now) &&
+	if (mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, now) || mysqlCanUseYearMonthClockHelper(rec, live, opts.RecordedAt, now)) &&
 		mysqlCanUseCrossZoneClockHelper(rec, live, opts.FieldName) &&
 		dynamicval.SameClockDistanceAcrossZones(rec, opts.RecordedAt, live, now) {
 		return true
@@ -2995,8 +2995,16 @@ func mysqlValueHasClockDistanceMismatch(
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, now) && dynamicval.SameClockDistanceAcrossZones(rec, opts.RecordedAt, live, now) {
+	if (mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, now) || mysqlCanUseYearMonthClockHelper(rec, live, opts.RecordedAt, now)) &&
+		dynamicval.SameClockDistanceAcrossZones(rec, opts.RecordedAt, live, now) {
 		return false
+	}
+	if _, _, rSep, rYM := parseMySQLYearMonthToken(rec); rYM {
+		if _, _, lSep, lYM := parseMySQLYearMonthToken(live); lYM && rSep == lSep {
+			if !mysqlLiveValueKnownFromInbound(mockDb, opts, live) && !dynamicval.SameClockDistanceAcrossZones(rec, opts.RecordedAt, live, now) {
+				return true
+			}
+		}
 	}
 	if isJSONContainerString(rec) && isJSONContainerString(live) {
 		mismatch := false
@@ -4018,7 +4026,7 @@ func mysqlCandidateHasClockDistanceMismatch(
 		if outsideInTest && recSQL != "" && recSQL != liveSQL {
 			if tps, ok := extractSQLDifferingTablePairs(recSQL, liveSQL); ok {
 				for _, tp := range tps {
-					if dynamicval.OutsideToInsideClockMismatch(tp[0], m.Spec.ReqTimestampMock, tp[1], now) {
+					if dynamicval.OutsideToInsideClockMismatchWithOptions(tp[0], m.Spec.ReqTimestampMock, tp[1], now, cOpts) {
 						return true
 					}
 				}
@@ -4028,7 +4036,7 @@ func mysqlCandidateHasClockDistanceMismatch(
 		recShape := extractQueryShape(recSQL)
 		if liveShape == nil || !liveShape.ok || recShape == nil || !recShape.ok || len(recShape.literals) != len(liveShape.literals) {
 			if outsideInTest && recSQL != "" && recSQL != liveSQL {
-				return dynamicval.OutsideToInsideClockMismatch(recSQL, m.Spec.ReqTimestampMock, liveSQL, now)
+				return dynamicval.OutsideToInsideClockMismatchWithOptions(recSQL, m.Spec.ReqTimestampMock, liveSQL, now, cOpts)
 			}
 			return false
 		}
@@ -4036,11 +4044,12 @@ func mysqlCandidateHasClockDistanceMismatch(
 			if recShape.literals[k] == liveShape.literals[k] {
 				continue
 			}
-			if outsideInTest && dynamicval.OutsideToInsideClockMismatch(
+			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(
 				unquoteSQLLiteral(recShape.literals[k]),
 				m.Spec.ReqTimestampMock,
 				unquoteSQLLiteral(liveShape.literals[k]),
 				now,
+				cOpts,
 			) {
 				return true
 			}
@@ -4072,7 +4081,7 @@ func mysqlCandidateHasClockDistanceMismatch(
 			if recSQL != "" && recSQL != liveSQL {
 				if tps, ok := extractSQLDifferingTablePairs(recSQL, liveSQL); ok {
 					for _, tp := range tps {
-						if dynamicval.OutsideToInsideClockMismatch(tp[0], m.Spec.ReqTimestampMock, tp[1], now) {
+						if dynamicval.OutsideToInsideClockMismatchWithOptions(tp[0], m.Spec.ReqTimestampMock, tp[1], now, cOpts) {
 							return true
 						}
 					}
@@ -4092,7 +4101,7 @@ func mysqlCandidateHasClockDistanceMismatch(
 			if !rOK || !lOK || rs == ls {
 				continue
 			}
-			if outsideInTest && dynamicval.OutsideToInsideClockMismatch(rs, m.Spec.ReqTimestampMock, ls, now) {
+			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, cOpts) {
 				return true
 			}
 			if mysqlValueHasClockDistanceMismatch(mockDb, rs, ls, cOpts, true, true) &&
@@ -4871,6 +4880,64 @@ func mysqlLooksLikeDateHourOrMinute(s string) bool {
 	return false
 }
 
+func parseMySQLYearMonthToken(val string) (year, month int, sep byte, ok bool) {
+	s := strings.TrimSuffix(val, "%")
+	if len(s) == 8 && s[7] == '*' {
+		s = s[:7]
+	}
+	return dynamicval.ParseYearMonthToken(s)
+}
+
+func mysqlStringContainsYearMonth(s string) bool {
+	if _, _, _, ok := parseMySQLYearMonthToken(s); ok {
+		return true
+	}
+	n := len(s)
+	if n == 6 {
+		if y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0'); s[0] >= '1' && s[0] <= '2' && y >= 1970 && y <= 2100 && s[4] >= '0' && s[4] <= '1' && s[5] >= '0' && s[5] <= '9' {
+			mo := int(s[4]-'0')*10 + int(s[5]-'0')
+			if mo >= 1 && mo <= 12 {
+				return true
+			}
+		}
+		return false
+	}
+	if n < 7 || n > 256 {
+		return false
+	}
+	for i := 0; i <= n-7; i++ {
+		if (s[i] != '1' && s[i] != '2') || (s[i] == '1' && s[i+1] != '9') || (s[i] == '2' && s[i+1] != '0') {
+			continue
+		}
+		if i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+			continue
+		}
+		sep := s[i+4]
+		if sep != '-' && sep != '/' && sep != '.' && sep != '_' {
+			continue
+		}
+		if _, _, _, ok := dynamicval.ParseYearMonthToken(s[i : i+7]); !ok {
+			continue
+		}
+		if i+7 < n && s[i+7] >= '0' && s[i+7] <= '9' {
+			continue
+		}
+		// Never mistake a full YYYY-MM-DD date for a year-month token.
+		if i+9 < n && s[i+7] == sep && s[i+8] >= '0' && s[i+8] <= '9' && s[i+9] >= '0' && s[i+9] <= '9' {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func mysqlCanUseYearMonthClockHelper(rec, live string, recAt, now time.Time) bool {
+	if !dynamicval.ClockMonthMoved(recAt, now) {
+		return false
+	}
+	return mysqlStringContainsYearMonth(rec) && mysqlStringContainsYearMonth(live)
+}
+
 func mysqlValueLooksLikeClockDateOrTime(val string) bool {
 	if len(val) < 5 || len(val) > 128 {
 		return false
@@ -4880,6 +4947,9 @@ func mysqlValueLooksLikeClockDateOrTime(val string) bool {
 		return false
 	}
 	if mysqlLooksLikeDateHourOrMinute(s) {
+		return true
+	}
+	if _, _, _, ok := parseMySQLYearMonthToken(s); ok {
 		return true
 	}
 	if len(s) < 8 {
@@ -5037,6 +5107,9 @@ func mysqlEqualValueAtDifferentClockDistance(val string, recAt, now time.Time) b
 			d = -d
 		}
 		return d > 10*time.Second || recOff != nowOff
+	}
+	if _, _, _, ok := parseMySQLYearMonthToken(s); ok {
+		return dynamicval.ClockMonthMoved(recAt, now)
 	}
 	_, isPlain := parseMySQLCalendarDate(s)
 	if !isPlain {
