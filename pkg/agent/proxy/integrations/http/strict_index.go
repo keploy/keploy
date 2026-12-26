@@ -839,11 +839,14 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	var fits []*models.Mock
 	const largeStreamPruneBytes = 64 << 10
 	var (
-		firstFit     *models.Mock
-		firstFitOwn  bool
-		firstFitSame bool
-		firstFitCan  bool
-		uniformHit   bool
+		firstFit        *models.Mock
+		firstFitOwn     bool
+		firstFitSame    bool
+		firstFitCan     bool
+		uniformHit      bool
+		markExcusedSeen int
+		unmaskedNReady  bool
+		unmaskedNCache  strictNoise
 	)
 	if !verifying && !envActive && n.absent == nil && n.absentNames == nil && (own == nil || look.shared) &&
 		len(cands) > 16 && len(look.owned) == 0 && look.singleOwned == nil && len(look.ix.wild[sieve.method]) == 0 &&
@@ -914,8 +917,28 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				}
 			}
 		}
+		if !verifying && mayAdmit && !isDryMatch(ctx) && !n.noiseStrict && !envActive && len(cands) > 16 &&
+			markExcusedSeen >= 2 && hasAnyNoiseMarks(m, n) &&
+			len(input.body) > 0 && m != nil && m.Spec.HTTPReq != nil &&
+			!bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
+			if bSum, ok := livePrintFn(); ok {
+				if rSum, rOK := streamBodyPrint(recordedBody(m.Spec.HTTPReq), nil, false); rOK && rSum != bSum {
+					continue
+				}
+			}
+		}
 		if strictFitsMock(ctx, input, live, m, n) {
 			fits = append(fits, m)
+			if !verifying && mayAdmit && !isDryMatch(ctx) && !n.noiseStrict && !envActive && len(cands) > 16 &&
+				markExcusedSeen < 2 && hasAnyNoiseMarks(m, n) {
+				if !unmaskedNReady {
+					unmaskedNCache = unmaskedStrictNoise(n)
+					unmaskedNReady = true
+				}
+				if !strictFitsMock(ctx, input, live, m, unmaskedNCache) {
+					markExcusedSeen++
+				}
+			}
 			if !verifying && firstFit == nil && m != nil && m.Spec.HTTPReq != nil {
 				firstFit = m
 				firstFitOwn = own != nil && own(m)
@@ -939,7 +962,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		}
 	}
 	if len(fits) == 0 {
-		if !verifying && !isDryMatch(ctx) && !envActive && !n.noiseStrict && (n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled()) && len(withVars) == 0 {
+		if !verifying && !isDryMatch(ctx) && !envActive && !n.noiseStrict && !hasGlobalNoiseMarkings(n) && (n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled()) && len(withVars) == 0 {
 			if dynServed, dynRetry, dynErr := h.strictIndexedDynamicOrBinaryFast(ctx, input, live, db, look, sieve, own, n, statefulMocks, mockSpent, spent); dynErr != nil {
 				return outCtx, nil, false, 0, 0, dynErr
 			} else if dynRetry {
@@ -956,6 +979,55 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		}
 		return outCtx, nil, false, noFitsGen, noConsumedGen, nil
 	}
+	singleMarkedFast := false
+	if !isDryMatch(ctx) && !n.noiseStrict && !envActive {
+		hasMarkedFit := false
+		for _, fm := range fits {
+			if hasAnyNoiseMarks(fm, n) {
+				hasMarkedFit = true
+				break
+			}
+		}
+		if hasMarkedFit {
+			unmaskedN := unmaskedStrictNoise(n)
+			trueExact := make([]*models.Mock, 0, len(fits))
+			for _, fm := range fits {
+				if !hasAnyNoiseMarks(fm, n) || strictFitsMock(ctx, input, live, fm, unmaskedN) {
+					trueExact = append(trueExact, fm)
+				}
+			}
+			if len(trueExact) == 0 {
+				// Fast O(1) preservation for large buckets (>16) where the
+				// masked-body index already found a single distinct non-concurrent
+				// recording differing on a single learned body field with zero
+				// exact matches in the bucket.
+				uniqueFit := fits[0] != nil
+				for _, fm := range fits[1:] {
+					if fm != fits[0] && (fm == nil || fm.Name == "" || fm.Name != fits[0].Name) {
+						uniqueFit = false
+						break
+					}
+				}
+				pk := sieve.method + " " + sieve.masked
+				singleMarkedFast = uniqueFit &&
+					!fits[0].TestModeInfo.Concurrent &&
+					len(fits[0].Spec.ReqBodyNoise) == 1 &&
+					len(fits[0].Noise) == 0 &&
+					!hasGlobalNoiseMarkings(n) &&
+					((look.ownedIx != nil && len(look.ownedIx.byKey[pk]) > 16) ||
+						len(look.owned) > 16 ||
+						(look.ix != nil && len(look.ix.byPath[pk]) > 16))
+				if mayAdmit && !singleMarkedFast {
+					// All fits relied on noise marks; fall through to ONE-DOOR
+					// ranking in strictServeKnown -> strictDynamicValServe so
+					// marked and unmarked recordings compete by fewest diffs.
+					return outCtx, nil, false, 0, 0, nil
+				}
+			} else {
+				fits = trueExact
+			}
+		}
+	}
 	if n.noiseEngine != nil && !hasExactHostAndLoginFit(fits, input, live, n) {
 		// Under --mock-noise-detection, a previously learned reusable session mock
 		// for another user or host can satisfy strictFitsMock while the live
@@ -967,8 +1039,11 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		// When fits[0] is still unserved and stands ahead of every other
 		// unserved recording on this route, no earlier unserved same-distance
 		// recording can beat it, so serve it in O(1) without leaving the index.
+		// Skip this shortcut whenever the URL path itself carries a date (e.g.
+		// GET /v1/2026-12-23 or /v1/2026/12/24), because an earlier unserved
+		// same-distance recording lives in another exact-path bucket.
 		earliestUnserved := false
-		if eq := fits[0]; eq != nil {
+		if eq := fits[0]; eq != nil && (input.url == nil || !urlPathHasClockDateOrTime(input.url.Path)) {
 			servedTracker := servedInReplayFor(db)
 			if servedTracker == nil || !servedTracker.wasServedInReplay(eq.Name) {
 				pk := sieve.method + " " + sieve.masked

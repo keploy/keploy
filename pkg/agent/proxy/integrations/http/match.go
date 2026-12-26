@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ import (
 	"github.com/agnivade/levenshtein"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
@@ -1275,6 +1277,11 @@ func outsideHasHeaderKeyCI(hdr map[string]string, lowerKey string) bool {
 }
 
 func (h *HTTP) noteOutsideTestServe(ctx context.Context, input *req, mockDb integrations.MockMemDb, served *models.Mock, headerNoise, userBodyNoise map[string][]string, urlNoise []string) {
+	if served != nil && isNarrowOutsideHTTPWrite(input) {
+		if st := servedInReplayFor(mockDb); st != nil {
+			st.recordServedWithDateSig(served.Name, "")
+		}
+	}
 	if h.Logger == nil || served == nil {
 		return
 	}
@@ -1692,6 +1699,12 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					continue
 				}
 				if served != nil {
+					if sk, okSK := shrinkingStrictKeyFor(base, strict); okSK {
+						if skE := h.shrinkingStrict.lookup(sk); skE != nil && input.url != nil {
+							pk, _ := skE.dynIx.exactPathBucket(input.method, input.url.Path, strict)
+							skE.markConsumedForMethod(pk, served, nil, input.method, mockSpentOf(mockDb))
+						}
+					}
 					return true, served, nil, nil
 				}
 				if !envActive && !outsideTest && !hasOTPool && !h.verifying() && !isDryMatch(ctx) && !reread {
@@ -2035,9 +2048,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 			}
 			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits, knownNoConsumed, !fallbackOnly && !isDryMatch(matchCtx))
-			if served != nil && skEntry != nil && input.url != nil && input.method != http.MethodGet && input.method != http.MethodHead {
-				pk, _ := skEntry.dynIx.exactPathBucket(input.method, input.url.Path, strict)
-				skEntry.markConsumed(pk, served, own, mockSpentOf(mockDb))
+			if served != nil && skEntry != nil && input.url != nil {
+				pk := ""
+				if served.Spec.HTTPReq != nil {
+					rp, _ := recordedStrictURL(served)
+					pk, _ = skEntry.dynIx.exactPathBucket(string(served.Spec.HTTPReq.Method), rp, strict)
+				}
+				skEntry.markConsumedForMethod(pk, served, own, input.method, mockSpentOf(mockDb))
 			}
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
@@ -3449,6 +3466,21 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			laxExact = exactMatchingFor(s)
 		}
 	}
+
+	outsideCall, _ := outsideTestPinned(ctx)
+	if outsideCall && isNarrowOutsideHTTPWrite(input) && idVaried && !laxExact {
+		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+		liveDest := liveDestination(ctx, input)
+		rawOutsideCands := schemaMatched
+		schemaMatched = h.filterOutsideChangedWriteCandidates(ctx, input, liveDest, mockDb, strictN, rawOutsideCands)
+		if len(schemaMatched) == 0 {
+			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, rawOutsideCands); receipt != nil {
+				noteServedAs(how, false, false)
+				return true, receipt, nil, false, nil
+			}
+			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
+		}
+	}
 	// Exact body match
 	// A value the obfuscator redacted is excused there, but one that
 	// keploy.yml's request-body patterns guard holds the live value.
@@ -3551,6 +3583,18 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	schemaMatched = integrations.WithoutKept(mockDb, schemaMatched)
 	if len(schemaMatched) == 0 {
 		return rd.miss(&matchDiag{phase: models.MatchPhaseSchema, keptOnly: true})
+	}
+	if outsideCall && isNarrowOutsideHTTPWrite(input) && !laxExact {
+		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+		liveDest := liveDestination(ctx, input)
+		rawOutsideCands := schemaMatched
+		schemaMatched = h.filterOutsideChangedWriteCandidates(ctx, input, liveDest, mockDb, strictN, rawOutsideCands)
+		if len(schemaMatched) == 0 {
+			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, rawOutsideCands); receipt != nil {
+				return true, receipt.ShallowCopy(), nil, false, nil
+			}
+			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
+		}
 	}
 
 	// App-random → dependency-echo correlation: a mock whose request carries
@@ -4747,6 +4791,22 @@ func sameCursorRequest(m, want *models.Mock) bool {
 		m.Spec.HTTPReq.Method == want.Spec.HTTPReq.Method &&
 		m.Spec.HTTPReq.URL == want.Spec.HTTPReq.URL &&
 		m.Spec.HTTPReq.EffectiveBody() == want.Spec.HTTPReq.EffectiveBody()
+}
+
+// servedBefore orders two recordings the open test may be answered with. When
+// either is shared with a test whose request was open beside it
+// (TestModeInfo.Concurrent), the place each has in the open test's view decides:
+// its own first, then the shared ones in the order the overlap plan offers them.
+// Recorded order would hand a test its neighbour's recording whenever the test
+// that opened first made its call second. With no shared one it is
+// recordedBefore.
+func servedBefore(a, b *models.Mock) bool {
+	if a.TestModeInfo.Concurrent || b.TestModeInfo.Concurrent {
+		if a.TestModeInfo.ID != b.TestModeInfo.ID {
+			return a.TestModeInfo.ID < b.TestModeInfo.ID
+		}
+	}
+	return recordedBefore(a, b)
 }
 
 // recordedBefore orders recordings as they were recorded: the request
@@ -7250,7 +7310,11 @@ func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.
 	if r == nil || !statesHTTPLifetimes(mockDb, httpMocks) {
 		return r, ""
 	}
-	return r, sessionCallHint(request, places, exactMatchingForCtx(ctx, mockDb))
+	var closest *models.Mock
+	if diag != nil {
+		closest = diag.closest
+	}
+	return r, sessionCallHint(request, places, exactMatchingForCtx(ctx, mockDb), r, closest)
 }
 
 // viewless makes r the miss of a call whose view a test's begin or end
@@ -7286,7 +7350,7 @@ func viewless(r *models.MockMismatchReport) {
 // no method the exact entry to declare. places are the report's
 // (poolPlaces): a path the hint names stops before the first segment a
 // recording of the pool redacted (redactedPlaces.pathPrefix).
-func sessionCallHint(request *http.Request, places redactedPlaces, proven bool) string {
+func sessionCallHint(request *http.Request, places redactedPlaces, proven bool, report *models.MockMismatchReport, closest *models.Mock) string {
 	host := request.Host
 	if host == "" && request.URL != nil {
 		host = request.URL.Host
@@ -7295,6 +7359,9 @@ func sessionCallHint(request *http.Request, places redactedPlaces, proven bool) 
 	path := "/"
 	if prefix := places.pathPrefix(request.URL.EscapedPath()); prefix != "" {
 		path = prefix
+	}
+	if trimmed := changedPathPrefix(report, closest, request.Method, path); trimmed != "" && len(trimmed) < len(path) {
+		path = trimmed
 	}
 	record := mismatch.RecordCommand()
 	if !proven {
@@ -7326,6 +7393,592 @@ func exactSessionCall(host, method, path string, cut bool) string {
 		return fmt.Sprintf("sessionCalls: [{host: %q, method: %q, pathPrefix: the call's whole path}], a path that begins %q and goes on with segments a recording redacted, which keploy does not show", host, method, path)
 	}
 	return fmt.Sprintf("sessionCalls: [{host: %q, method: %q, pathPrefix: %q}]", host, method, path)
+}
+
+// segLooksDynamicOrID reports whether a URL path segment looks like a per-run
+// dynamic ID or numbered object (contains a digit or is >= 16 bytes), as
+// opposed to a short static route word like "rates" or "quote".
+func segLooksDynamicOrID(seg string) bool {
+	if len(seg) >= 16 {
+		return true
+	}
+	for i := 0; i < len(seg); i++ {
+		if seg[i] >= '0' && seg[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// changedPathPrefix stops a sessionCalls pathPrefix before the first path
+// segment that differs from the closest recording on the same route, so the
+// hint never suggests a per-run dynamic ID segment.
+func changedPathPrefix(report *models.MockMismatchReport, closest *models.Mock, method, livePath string) string {
+	if livePath == "" || livePath == "/" {
+		return livePath
+	}
+	if report != nil && report.Repeat != nil {
+		return livePath
+	}
+	stopBeforeDiff := func(recPath string) string {
+		if recPath == "" || recPath == livePath {
+			return ""
+		}
+		recSegs := strings.Split(strings.TrimPrefix(recPath, "/"), "/")
+		liveSegs := strings.Split(strings.TrimPrefix(livePath, "/"), "/")
+		if len(recSegs) != len(liveSegs) {
+			return ""
+		}
+		for i := range liveSegs {
+			if recSegs[i] != liveSegs[i] {
+				if i == 0 {
+					return ""
+				}
+				if !segLooksDynamicOrID(recSegs[i]) && !segLooksDynamicOrID(liveSegs[i]) {
+					return ""
+				}
+				return "/" + strings.Join(liveSegs[:i], "/") + "/"
+			}
+		}
+		return ""
+	}
+	if report != nil {
+		for _, fd := range report.FieldDiffs {
+			if fd.Path == "path" && fd.Expected != "" {
+				if p := stopBeforeDiff(fd.Expected); p != "" {
+					return p
+				}
+			}
+		}
+	}
+	if closest != nil && closest.Spec.HTTPReq != nil && strings.EqualFold(string(closest.Spec.HTTPReq.Method), method) {
+		if rp, _ := recordedStrictURL(closest); rp != "" {
+			if p := stopBeforeDiff(rp); p != "" {
+				return p
+			}
+		}
+	}
+	return livePath
+}
+
+func isHTTPOutsideReadOrPollPath(rawPath string) bool {
+	if rawPath == "" {
+		return false
+	}
+	for _, seg := range strings.Split(strings.ToLower(rawPath), "/") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		switch seg {
+		case "poll", "search", "_search", "_msearch", "_count", "query",
+			"find", "list", "get", "fetch", "read", "lookup", "check",
+			"verify", "validate", "status", "health", "healthz", "ready",
+			"readyz", "ping", "heartbeat", "token", "auth", "login", "signin", "refresh",
+			"oauth", "introspect", "userinfo", "jwks", "graphql", "scroll",
+			"cursor", "next":
+			return true
+		}
+	}
+	return false
+}
+
+// isNarrowOutsideHTTPWrite reports whether input is a mutating HTTP write
+// outside a test (PUT/DELETE/PATCH, or a POST that is not classified as a
+// read, cursor, poll, search, query, or auth/token call).
+func isNarrowOutsideHTTPWrite(input *req) bool {
+	if input == nil {
+		return false
+	}
+	switch input.method {
+	case http.MethodPut, http.MethodDelete, http.MethodPatch:
+		return true
+	case http.MethodPost:
+		rawURL := ""
+		rawPath := ""
+		if input.url != nil {
+			rawURL = input.url.String()
+			rawPath = input.url.Path
+		}
+		hdrs := make(map[string]string, len(input.header))
+		for k, vs := range input.header {
+			if len(vs) > 0 {
+				hdrs[k] = vs[0]
+			}
+		}
+		probe := models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method(input.method),
+					URL:    rawURL,
+					Header: hdrs,
+					Body:   string(input.body),
+				},
+			},
+		}
+		cls := models.ClassifyOutsideCall(&probe)
+		if cls == models.OutsideCallWrite {
+			return true
+		}
+		if cls == models.OutsideCallRead || cls == models.OutsideCallCursor {
+			return false
+		}
+		return !isHTTPOutsideReadOrPollPath(rawPath)
+	default:
+		return false
+	}
+}
+
+// outsideMockBelongsToNoTest reports whether m belongs to no test (neither by
+// ownership/mappings/pool scope nor by its recorded test window).
+func outsideMockBelongsToNoTest(
+	m *models.Mock,
+	owner integrations.TestOwnership,
+	pools integrations.PoolMembership,
+	windows integrations.TestWindows,
+) bool {
+	if m == nil {
+		return false
+	}
+	if owner != nil {
+		if owned, known := owner.OwnedByTest(m); known && owned {
+			return false
+		}
+	}
+	if pools != nil {
+		if inPool, known := pools.InPool(m); known {
+			if !inPool {
+				return false
+			}
+		}
+	}
+	if windows != nil {
+		if at := recordedTimestampOf(m); !at.IsZero() {
+			if inside, known := windows.InRecordedTestWindow(at); known {
+				if inside {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// outsideWriteWHOHeaderNames lists identity, tenant, and credential headers
+// that must never differ on an outside-of-test changed HTTP write.
+func isOutsideWriteWHOHeader(lowerKey string) bool {
+	switch lowerKey {
+	case "authorization", "proxy-authorization", "cookie",
+		"x-api-key", "api-key", "x-auth-token", "x-access-token",
+		"x-tenant", "x-tenant-id", "tenant-id",
+		"x-org-id", "x-organization-id", "x-account-id",
+		"x-user-id", "x-customer-id", "x-forwarded-user", "x-remote-user",
+		"x-amz-security-token", "x-amz-credential":
+		return true
+	}
+	return false
+}
+
+func isOutsideWriteCredentialHeader(lowerKey string) bool {
+	switch lowerKey {
+	case "authorization", "proxy-authorization", "cookie",
+		"x-api-key", "api-key", "x-auth-token", "x-access-token",
+		"x-amz-security-token", "x-amz-credential":
+		return true
+	}
+	return false
+}
+
+func outsideWriteWHOHeadersEqual(input *req, m *models.Mock, n strictNoise) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	recHdr := make(map[string]string, len(m.Spec.HTTPReq.Header))
+	for k, v := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(k)
+		if !isOutsideWriteWHOHeader(lk) {
+			continue
+		}
+		if n.header[lk] && !isOutsideWriteCredentialHeader(lk) {
+			continue
+		}
+		recHdr[lk] = strings.TrimSpace(v)
+	}
+	liveHdr := make(map[string]string, len(input.header))
+	for k, vs := range input.header {
+		lk := strings.ToLower(k)
+		if !isOutsideWriteWHOHeader(lk) {
+			continue
+		}
+		if n.header[lk] && !isOutsideWriteCredentialHeader(lk) {
+			continue
+		}
+		liveHdr[lk] = strings.TrimSpace(strings.Join(vs, ","))
+	}
+	if len(recHdr) != len(liveHdr) {
+		return false
+	}
+	for k, rv := range recHdr {
+		lv := liveHdr[k]
+		if lv == rv {
+			continue
+		}
+		if n.headerValueOnly[k] || isOutsideWriteCredentialHeader(k) {
+			if authid.IsMasked(rv) {
+				continue
+			}
+			rid, rk := authid.IdentityRecorded(rv, nil)
+			lid, lk := authid.Identity(lv)
+			if rk != authid.KindUnknown && lk != authid.KindUnknown &&
+				rk != authid.KindOpaque && lk != authid.KindOpaque &&
+				(rk != lk || rid != lid) {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// filterOutsideChangedWriteCandidates enforces the outside-of-test changed-write
+// rule: a changed HTTP write outside every open test may only be answered by an
+// UNUSED recording that belongs to NO test (neither by mappings/pool scope nor
+// by its recorded test window); among several eligible recordings, the fewest
+// differing values wins, and on a tie the earliest unused recording in recorded
+// order wins with one notice per call shape.
+func (h *HTTP) filterOutsideChangedWriteCandidates(
+	ctx context.Context,
+	input *req,
+	live destination,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	cands []*models.Mock,
+) []*models.Mock {
+	if len(cands) == 0 {
+		return nil
+	}
+	windows, _ := mockDb.(integrations.TestWindows)
+	pools, _ := mockDb.(integrations.PoolMembership)
+	owner, _ := mockDb.(integrations.TestOwnership)
+	servedTracker := servedInReplayFor(mockDb)
+
+	eligible := make([]*models.Mock, 0, len(cands))
+	for _, m := range cands {
+		if m == nil {
+			continue
+		}
+		if integrations.OutsideUsedBetween(mockDb, m.Name) {
+			continue
+		}
+		if servedTracker != nil && servedTracker.wasServedInReplay(m.Name) {
+			continue
+		}
+		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
+			continue
+		}
+		if !outsideWriteWHOHeadersEqual(input, m, n) {
+			continue
+		}
+		eligible = append(eligible, m)
+	}
+	if len(eligible) <= 1 {
+		return eligible
+	}
+	bestDiffs := math.MaxInt
+	var best []*models.Mock
+	for _, m := range eligible {
+		d := len(strictDiff(ctx, input, live, m, n))
+		if d < bestDiffs {
+			bestDiffs = d
+			best = best[:0]
+			best = append(best, m)
+		} else if d == bestDiffs {
+			best = append(best, m)
+		}
+	}
+	if len(best) == 0 {
+		return nil
+	}
+	if len(best) == 1 {
+		return best
+	}
+	sort.SliceStable(best, func(i, j int) bool {
+		return recordedBefore(best[i], best[j])
+	})
+	picked := best[0]
+	if pairsTracker := h.headerPreferencePairsFor(mockDb); pairsTracker != nil && h.Logger != nil {
+		shapeKey := "outside_write_tie:" + noticeRouteKey(input, picked)
+		if pairsTracker.EmitNoticeOnce(shapeKey) {
+			h.Logger.Info("HTTP replay notice: tied outside-of-test changed write answered with earliest unused unowned recording (reported once per call shape; values omitted)",
+				zap.String("route", noticeRouteKey(input, picked)),
+				zap.Int("tiedUnused", len(best)))
+		}
+	}
+	return []*models.Mock{picked}
+}
+
+// isHTTPOutsideReceiptIgnoredHeader is the closed list of HTTP response
+// headers ignored when checking whether multiple outside-of-test write
+// recordings returned identical answers (Date and request/trace id headers).
+func isHTTPOutsideReceiptIgnoredHeader(lowerKey string) bool {
+	switch lowerKey {
+	case "date", "request-id", "x-request-id", "x-trace-id",
+		"traceparent", "tracestate", "x-correlation-id",
+		"x-amzn-requestid", "x-amz-request-id", "x-amz-id-2",
+		"x-b3-traceid", "x-b3-spanid":
+		return true
+	}
+	return false
+}
+
+func httpOutsideResponsesEqualIgnoringReceiptHeaders(a, b *models.HTTPResp) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.StatusCode != b.StatusCode {
+		return false
+	}
+	if a.EffectiveBody() != b.EffectiveBody() {
+		return false
+	}
+	norm := func(hdr map[string]string) map[string]string {
+		out := make(map[string]string, len(hdr))
+		for k, v := range hdr {
+			lk := strings.ToLower(k)
+			if isHTTPOutsideReceiptIgnoredHeader(lk) {
+				continue
+			}
+			out[lk] = strings.TrimSpace(v)
+		}
+		return out
+	}
+	na, nb := norm(a.Header), norm(b.Header)
+	if len(na) != len(nb) {
+		return false
+	}
+	for k, va := range na {
+		if nb[k] != va {
+			return false
+		}
+	}
+	return true
+}
+
+func isHTTPPureReceiptResponse(resp *models.HTTPResp) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false
+	}
+	body := strings.TrimSpace(resp.EffectiveBody())
+	return body == "" || body == "{}"
+}
+
+func collectJSONScalarLeafStrings(v any, out map[string]struct{}) {
+	switch x := v.(type) {
+	case map[string]any:
+		for _, child := range x {
+			collectJSONScalarLeafStrings(child, out)
+		}
+	case []any:
+		for _, child := range x {
+			collectJSONScalarLeafStrings(child, out)
+		}
+	case string:
+		if s := strings.TrimSpace(x); s != "" {
+			out[s] = struct{}{}
+		}
+	case json.Number:
+		if s := strings.TrimSpace(x.String()); s != "" {
+			out[s] = struct{}{}
+		}
+	case float64:
+		out[strconv.FormatFloat(x, 'f', -1, 64)] = struct{}{}
+	}
+}
+
+func responseEchoesUnmatchedRequestDiff(resp *models.HTTPResp, diffs []strictField) bool {
+	if resp == nil || len(diffs) == 0 {
+		return false
+	}
+	body := strings.TrimSpace(resp.EffectiveBody())
+	if body == "" || body == "{}" {
+		return false
+	}
+	leaves := make(map[string]struct{}, 8)
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err == nil {
+		collectJSONScalarLeafStrings(parsed, leaves)
+	}
+	if len(leaves) == 0 {
+		leaves[body] = struct{}{}
+	}
+	for _, d := range diffs {
+		rec := strings.TrimSpace(d.diff.Expected)
+		act := strings.TrimSpace(d.diff.Actual)
+		if unq, err := strconv.Unquote(rec); err == nil {
+			rec = strings.TrimSpace(unq)
+		}
+		if unq, err := strconv.Unquote(act); err == nil {
+			act = strings.TrimSpace(unq)
+		}
+		if rec == "" || rec == act {
+			continue
+		}
+		if _, found := leaves[rec]; found {
+			return true
+		}
+	}
+	return false
+}
+
+// isOutsideWriteProtectedBodyKey reports whether any segment of a body.*
+// diff path names an identity, tenant, routing, or operation field that must
+// never differ on a used-receipt outside-of-test write fallback.
+func isOutsideWriteProtectedBodyKey(diffPath string) bool {
+	trimmed := strings.TrimPrefix(strings.ToLower(diffPath), "body.")
+	for _, part := range strings.Split(trimmed, ".") {
+		if br := strings.IndexByte(part, '['); br >= 0 {
+			part = part[:br]
+		}
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if mismatch.IsSensitiveKey(part) {
+			return true
+		}
+		switch part {
+		case "tenant", "tenant_id", "tenantid",
+			"org", "org_id", "orgid", "organization", "organization_id",
+			"account", "account_id", "accountid",
+			"user", "user_id", "userid", "username", "owner",
+			"customer", "customer_id", "customerid",
+			"namespace", "service", "service_name", "servicename",
+			"table", "topic", "queue", "operation", "action", "kind",
+			"role", "scope", "env", "environment":
+			return true
+		}
+	}
+	return false
+}
+
+// selectOutsideChangedWriteReceiptFallback is the isolated fallback condition
+// for a changed HTTP write outside every open test when NO unused unowned
+// recording remains. It serves a used unowned recording (with one Info notice
+// per call shape) ONLY when every immutable request property matches (WHO,
+// method, host, path, query, headers, body structure) AND either:
+//
+//	(a) at least two fitting unowned recordings exist with identical HTTP
+//	    answers ignoring Date and request/trace id headers (and no echoed
+//	    differing request value that fails to match the live request); or
+//	(b) a single fitting unowned recording exists whose answer is a pure 2xx
+//	    receipt (empty body or "{}").
+//
+// Otherwise it returns nil (refuse).
+func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
+	ctx context.Context,
+	input *req,
+	live destination,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	cands []*models.Mock,
+) *models.Mock {
+	if len(cands) == 0 || input == nil {
+		return nil
+	}
+	windows, _ := mockDb.(integrations.TestWindows)
+	pools, _ := mockDb.(integrations.PoolMembership)
+	owner, _ := mockDb.(integrations.TestOwnership)
+
+	type fitEntry struct {
+		mock  *models.Mock
+		diffs []strictField
+	}
+	fitting := make([]fitEntry, 0, len(cands))
+	for _, m := range cands {
+		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
+			continue
+		}
+		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
+			continue
+		}
+		if !outsideWriteWHOHeadersEqual(input, m, n) {
+			continue
+		}
+		diffs := strictDiff(ctx, input, live, m, n)
+		if len(diffs) == 0 {
+			continue
+		}
+		allAllowedValueChanges := true
+		for _, d := range diffs {
+			if d.diff.Kind != models.DiffKindValueChanged || isOutsideWriteProtectedBodyKey(d.diff.Path) {
+				allAllowedValueChanges = false
+				break
+			}
+			if strings.HasPrefix(d.diff.Path, "body.") {
+				continue
+			}
+			if (strings.HasPrefix(d.diff.Path, "query.") || strings.HasPrefix(d.diff.Path, "path.")) && isHTTPPureReceiptResponse(m.Spec.HTTPResp) {
+				recVal := strings.TrimSpace(d.diff.Expected)
+				liveVal := strings.TrimSpace(d.diff.Actual)
+				if unq, err := strconv.Unquote(recVal); err == nil {
+					recVal = strings.TrimSpace(unq)
+				}
+				if unq, err := strconv.Unquote(liveVal); err == nil {
+					liveVal = strings.TrimSpace(unq)
+				}
+				if (isClockDateOrTimeToken(recVal) && isClockDateOrTimeToken(liveVal)) ||
+					(queryValueTypeClass(recVal) != "" && queryValueTypeClass(recVal) == queryValueTypeClass(liveVal)) {
+					continue
+				}
+			}
+			allAllowedValueChanges = false
+			break
+		}
+		if !allAllowedValueChanges {
+			continue
+		}
+		fitting = append(fitting, fitEntry{mock: m, diffs: diffs})
+	}
+	if len(fitting) == 0 {
+		return nil
+	}
+	if len(fitting) == 1 {
+		if !isHTTPPureReceiptResponse(fitting[0].mock.Spec.HTTPResp) {
+			return nil
+		}
+	} else {
+		refResp := fitting[0].mock.Spec.HTTPResp
+		for _, fe := range fitting[1:] {
+			if !httpOutsideResponsesEqualIgnoringReceiptHeaders(refResp, fe.mock.Spec.HTTPResp) {
+				return nil
+			}
+		}
+		for _, fe := range fitting {
+			if responseEchoesUnmatchedRequestDiff(refResp, fe.diffs) {
+				return nil
+			}
+		}
+	}
+	sort.SliceStable(fitting, func(i, j int) bool {
+		return recordedBefore(fitting[i].mock, fitting[j].mock)
+	})
+	picked := fitting[0].mock
+	if pairsTracker := h.headerPreferencePairsFor(mockDb); pairsTracker != nil && h.Logger != nil {
+		shapeKey := "outside_write_receipt:" + noticeRouteKey(input, picked)
+		if pairsTracker.EmitNoticeOnce(shapeKey) {
+			h.Logger.Info("HTTP replay notice: outside-of-test changed write answered from used receipt recording (reported once per call shape; values omitted)",
+				zap.String("route", noticeRouteKey(input, picked)),
+				zap.Int("fittingRecordings", len(fitting)))
+		}
+	}
+	return picked
 }
 
 // statesHTTPLifetimes reports whether the recording being replayed states its

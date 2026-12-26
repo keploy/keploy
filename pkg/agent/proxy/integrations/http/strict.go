@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -276,6 +277,47 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			return served, nil, retry, err
 		}
 	}
+	var markedExactFits []*models.Mock
+	if len(fits) > 0 && !isDryMatch(ctx) && !n.noiseStrict && !envrewrite.Active(ctx) {
+		hasMarkedFit := false
+		for _, fm := range fits {
+			if hasAnyNoiseMarks(fm, n) {
+				hasMarkedFit = true
+				break
+			}
+		}
+		if hasMarkedFit {
+			unmaskedN := unmaskedStrictNoise(n)
+			trueExact := make([]*models.Mock, 0, len(fits))
+			for _, fm := range fits {
+				if !hasAnyNoiseMarks(fm, n) || strictFitsMock(ctx, input, live, fm, unmaskedN) {
+					trueExact = append(trueExact, fm)
+				}
+			}
+			if len(trueExact) == 0 {
+				if allowDynamic {
+					// All Exact Door fits relied on noise marks; send the pool
+					// through ONE-DOOR ranking in strictDynamicValServe. Preserve
+					// non-own ExactServing fits (background/worker recordings
+					// matched via kept learned noise) as a fallback if dynamicval
+					// does not handle them.
+					if integrations.ExactServing(mockDb) {
+						own := ownedBy(ctx)
+						for _, fm := range fits {
+							if own == nil || !own(fm) {
+								markedExactFits = append(markedExactFits, fm)
+							}
+						}
+					}
+					fits = nil
+					uniformPlain = false
+					cachedDiffs = make(map[*models.Mock][]strictField)
+				}
+			} else {
+				fits = trueExact
+			}
+		}
+	}
 	if len(fits) == 0 {
 		// Dry matches on answeredOnly (ownCall / extraCallOf) test exact
 		// equality only: an exactly equal background/start-up recording always
@@ -295,17 +337,41 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		var deferredAOField string
 		exactElsewhereChecked := false
 		exactElsewhere := false
+		exactN := n
+		if !n.noiseStrict {
+			exactN = unmaskedStrictNoise(n)
+		}
 		isKnownElsewhere := func() bool {
 			if !exactElsewhereChecked {
 				exactElsewhereChecked = true
-				exactElsewhere = h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n)
+				exactElsewhere = h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN)
 			}
 			return exactElsewhere
 		}
 		if dynIx == nil || dynIx.hasArrayBody {
-			if aoFits, aoField, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); aoErr != nil {
+			aoFits, aoField, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), exactN)
+			if aoErr != nil {
 				return nil, nil, false, aoErr
-			} else if aoOK && !isKnownElsewhere() {
+			}
+			if !aoOK && !n.noiseStrict {
+				hasPoolNoiseMarks := hasGlobalNoiseMarkings(n)
+				if !hasPoolNoiseMarks {
+					for _, pm := range pool {
+						if pm != nil && (len(pm.Spec.ReqBodyNoise) > 0 || len(pm.Noise) > 0) {
+							hasPoolNoiseMarks = true
+							break
+						}
+					}
+				}
+				if hasPoolNoiseMarks {
+					if markedAO, markedField, markedOK, markedErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); markedErr != nil {
+						return nil, nil, false, markedErr
+					} else if markedOK && len(markedAO) == 1 {
+						aoFits, aoField, aoOK = markedAO, markedField, true
+					}
+				}
+			}
+			if aoOK && !isKnownElsewhere() {
 				own := ownedBy(ctx)
 				if own == nil || own(aoFits[0]) {
 					served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, aoFits, aoField, own, mockDb, n, statefulMocks)
@@ -333,11 +399,30 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 		liveKey, hasLiveKey := liveCallRepeatKey(input, live)
 		if prevEntry, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
-			// When the same live call arrives again, first look for the next
-			// unused own recording whose recorded request equals the recording
-			// that answered it last time (in recorded order). Only if none is
-			// left is the call a repeat.
 			own := ownedBy(ctx)
+			// For a repeated dynamic write, prefer an unused own recording in
+			// planned/recorded order (e.g. a second call recorded in the next
+			// second) ahead of jumping to a later concurrent neighbour whose
+			// stale recorded timestamp happened to equal prevEntry.rec.
+			if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
+				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true, prevEntry.rec, nil)
+				if dynErr != nil {
+					return nil, nil, false, dynErr
+				}
+				if dynRetry {
+					return nil, nil, true, nil
+				}
+				if dynAnswered != nil {
+					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
+				}
+				if dynServed != nil {
+					return dynServed, nil, false, nil
+				}
+			}
+			// When the same live call arrives again, look for the next unused
+			// own recording whose recorded request equals the recording that
+			// answered it last time (in recorded order). Only if none is left
+			// is the call a repeat.
 			nextUnused := selectNextUnusedLiveRepeatMock(prevEntry.rec, pool, own, mockDb)
 			if nextUnused != nil {
 				claimCtx := ctx
@@ -399,8 +484,75 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 			return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 		}
+		if allowDynamic && !n.noiseStrict && (input.method == "GET" || input.method == "HEAD") {
+			if prevRead, hit := h.lookupAppMadeLiveReadRepeat(ctx, input, live, mockDb, n); hit {
+				own := ownedBy(ctx)
+				nextUnused := h.selectNextUnusedAppMadeRepeatMock(ctx, prevRead.rec, pool, own, mockDb, n)
+				if nextUnused != nil {
+					baseOpts, _, _ := httpDynamicValOptions(mockDb)
+					evalOpts := baseOpts
+					evalOpts.RecordedAt = recordedTimestampOf(nextUnused)
+					bindings := bindingStore.snapshot(testStamp)
+					var livePath, liveRawQuery string
+					var liveQuery url.Values
+					if input.url != nil {
+						livePath = input.url.Path
+						liveRawQuery = input.url.RawQuery
+						liveQuery = input.url.Query()
+					}
+					nextDiffs := strictDiff(ctx, input, live, nextUnused, n)
+					nextCand, nextOK := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, nextUnused, n, nextDiffs, evalOpts, bindings)
+					if nextOK {
+						claimCtx := ctx
+						if !provenswitch.On() && !integrations.ExactServing(mockDb) {
+							claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+						}
+						servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
+						if claimErr != nil {
+							return nil, nil, false, claimErr
+						}
+						if !claimed {
+							return nil, nil, true, nil
+						}
+						if servedNext != nil {
+							if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
+								if prevRead.rec != nil && (prevRead.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate || prevRead.rec.TestModeInfo.Consume == models.ConsumeReuse) {
+									pk := servedKeyFor(prevRead.rec, own != nil && own(prevRead.rec))
+									if cs.MockCursorIndex(pk, 2) == 0 {
+										cs.AdvanceMockCursor(pk, 0, 2)
+									}
+								}
+								if nextUnused.TestModeInfo.Consume == models.ConsumeCursorSaturate || nextUnused.TestModeInfo.Consume == models.ConsumeReuse {
+									nk := servedKeyFor(nextUnused, own != nil && own(nextUnused))
+									if cs.MockCursorIndex(nk, 2) == 0 {
+										cs.AdvanceMockCursor(nk, 0, 2)
+									}
+								}
+							}
+							if st := servedInReplayFor(mockDb); st != nil {
+								st.recordServedWithDateSig(nextUnused.Name, liveReadDateSignature(input))
+							}
+							if bindingStore != nil && len(nextCand.pairs) > 0 {
+								bindingStore.record(testStamp, nextCand.pairs)
+							}
+							if len(nextCand.pairs) > 0 {
+								servedNext, _ = applyDynamicEchoes(h.Logger, servedNext, nextCand.pairs)
+							}
+							bindingStore.recordLookalikeAnswer(testStamp, nextUnused.Name, liveKey, hasLiveKey, nextUnused, servedNext, nextCand.pairs)
+							bindingStore.recordLiveServedRead(testStamp, input, live, nextUnused, servedNext, nextCand.pairs, false, integrations.AppClockNow(mockDb, time.Now().UTC()))
+						}
+						return servedNext, nil, false, nil
+					}
+					// nextUnused exists in pool but failed dynamicval/binding
+					// evaluation (e.g. a binding conflict on its recorded ID):
+					// never bypass the conflict by returning prevRead.answered.
+				} else {
+					return prevRead.answered, nil, false, nil
+				}
+			}
+		}
 		if !knownNoConsumed {
-			if h.hasConsumedExactMatch(ctx, input, live, mockDb, sieve, n, func(cm *models.Mock) bool {
+			if h.hasConsumedExactMatch(ctx, input, live, mockDb, sieve, exactN, func(cm *models.Mock) bool {
 				return cm.Spec.HTTPResp != nil && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
 			}) {
 				// For a repeated equal write, before refusing check whether
@@ -502,6 +654,15 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				} else if ldServed != nil {
 					return ldServed, nil, false, nil
 				}
+			}
+		}
+		if len(markedExactFits) > 0 {
+			served, answered, retry, err := h.strictServeFits(ctx, input, live, markedExactFits, ownedBy(ctx), mockDb, n, statefulMocks)
+			if answered != nil {
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+			}
+			if served != nil || retry || err != nil {
+				return served, nil, retry, err
 			}
 		}
 		// A miss: if strictFitsAndNear already found a route-matching nearest
@@ -762,6 +923,22 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 			return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
 		}
 		picked, commit, answered = h.strictCursorPickExactPathURL(fits, own, mockDb, statefulMocks, n.url, exactPathStaged, false, member)
+		if answered == nil && picked != nil && len(fits) > 1 &&
+			picked.TestModeInfo.Consume == models.ConsumeReuse && requestHasClockDateOrTime(input) {
+			if st := servedInReplayFor(mockDb); st != nil && st.wasServedInReplay(picked.Name) {
+				pickedDest := recordedDestination(picked)
+				for _, f := range fits {
+					if f == nil || f == picked || st.wasServedInReplay(f.Name) {
+						continue
+					}
+					if sameDestination(recordedDestination(f), pickedDest) && sameLoginHeaderValues(f, picked, n) {
+						picked = f
+						commit = nil
+						break
+					}
+				}
+			}
+		}
 	}
 	if answered != nil {
 		if rollbackHeader != nil {
@@ -806,7 +983,13 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		commit()
 	}
 	if st := servedInReplayFor(mockDb); st != nil {
-		st.recordServedInReplay(picked.Name)
+		st.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
+	}
+	if !uniformPlain && served != nil && (input.method == http.MethodGet || input.method == http.MethodHead) &&
+		input.url != nil && (input.url.RawQuery != "" || len(input.body) > 0) {
+		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {
+			bindingStore.recordLiveServedRead(testStamp, input, live, picked, served, nil, true, integrations.AppClockNow(mockDb, time.Now().UTC()))
+		}
 	}
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
@@ -1899,8 +2082,72 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 	if r != nil {
 		r.Differs = differs
 		r.FieldReasons = reasonsOf(diag.differs)
+		if hint := strictQueryMarkHint(r, phase, request, closest, diffs); hint != "" && !strings.Contains(r.NextSteps, "url.query.") {
+			r.NextSteps = strings.TrimSpace(r.NextSteps + " " + hint)
+		}
 	}
 	return r
+}
+
+const maxQueryHintPaths = 5
+
+func isSensitiveQueryHintParam(param string) bool {
+	lp := strings.ToLower(strings.TrimSpace(param))
+	if lp == "" {
+		return true
+	}
+	if strings.HasPrefix(lp, "x-amz-") || strings.HasPrefix(lp, "x-goog-") {
+		return true
+	}
+	switch lp {
+	case "sig", "signature", "skoid", "sktid", "token", "access_token", "refresh_token",
+		"id_token", "auth", "authorization", "api_key", "apikey", "secret", "client_secret",
+		"password", "passwd", "pwd", "key", "session", "session_id", "sessionid", "jwt":
+		return true
+	}
+	return mismatch.IsSensitiveKey(lp) || strings.Contains(lp, "secret") || strings.Contains(lp, "password") || strings.Contains(lp, "passwd") || strings.Contains(lp, "api_key") || strings.Contains(lp, "apikey")
+}
+
+func strictQueryMarkHint(r *models.MockMismatchReport, phase string, request *http.Request, closest *models.Mock, diffs []models.MockFieldDiff) string {
+	if r == nil || r.DestinationScope == models.DestinationScopeNotInComparedSet || phase == models.MatchPhaseSchema || len(diffs) == 0 {
+		return ""
+	}
+	var liveQ, recQ url.Values
+	if request != nil && request.URL != nil {
+		liveQ = request.URL.Query()
+	}
+	if closest != nil && closest.Spec.HTTPReq != nil {
+		if _, rq := recordedStrictURL(closest); rq != nil {
+			recQ = rq
+		}
+	}
+	var qPaths []string
+	seen := make(map[string]struct{}, len(diffs))
+	for _, d := range diffs {
+		if d.Kind != models.DiffKindValueChanged || !strings.HasPrefix(d.Path, "query.") {
+			return ""
+		}
+		param := strings.TrimPrefix(d.Path, "query.")
+		if isSensitiveQueryHintParam(param) {
+			return ""
+		}
+		if len(liveQ[param]) > 1 || len(recQ[param]) > 1 {
+			return ""
+		}
+		markPath := "url." + d.Path
+		if _, dup := seen[markPath]; !dup {
+			seen[markPath] = struct{}{}
+			qPaths = append(qPaths, markPath)
+		}
+	}
+	if len(qPaths) == 0 {
+		return ""
+	}
+	sort.Strings(qPaths)
+	if len(qPaths) > maxQueryHintPaths {
+		qPaths = append(qPaths[:maxQueryHintPaths], "...")
+	}
+	return "To mark dynamic query fields as noise on this recording, add them under noise.req in mocks.yaml (e.g. noise: {req: [" + strings.Join(qPaths, ", ") + "]}) or re-run with --mock-noise-detection if the value varies on every run."
 }
 
 // patternMisses are, of fields, those keploy.yml's noise guards with
