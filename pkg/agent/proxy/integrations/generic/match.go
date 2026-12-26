@@ -2350,18 +2350,18 @@ func earlierRecordedGeneric(a, b *models.Mock) bool {
 }
 
 // genericOutsideMockBelongsToNoTest reports whether m belongs to no test,
-// neither by mapping/filter/worker scope nor by its recorded test window.
+// neither by mapping/filter/test-ownership nor by its recorded test window.
 // Real app-startup Generic writes (MQTT PUBLISH / STOMP SEND on exchange n>=1)
-// carry IsFiltered=true and MetadataLifetimePerTest from exchangeLifetime(n)
-// inside OutsideTestPool's startup tree: they are allowed ONLY when recorded
-// test windows or the replay scope pool table affirmatively prove m lies
-// outside every test (with both checks acting as strict vetoes); otherwise
-// IsFiltered / perTest metadata / LifetimePerTest fail closed.
+// carry MetadataLifetimePerTest from exchangeLifetime(n) and are placed in the
+// worker scope (ServeExactWorker) by replay's newExactPlan because no test's
+// mapping lists them: they are allowed when recorded test windows, pool
+// membership, or worker scope proves m lies outside every test (with
+// OwnedByTest and InRecordedTestWindow always acting as strict vetoes so
+// test-owned mocks and skipped-test reads in ServeExactWorkerSkipped stay
+// refused); otherwise IsFiltered / perTest metadata / LifetimePerTest fail
+// closed.
 func genericOutsideMockBelongsToNoTest(mockDb integrations.MockMemDb, m *models.Mock) bool {
 	if m == nil {
-		return false
-	}
-	if integrations.IsWorkerScopeMock(mockDb, m.Name) {
 		return false
 	}
 	root := unwrapGenericRootDB(mockDb)
@@ -2373,18 +2373,6 @@ func genericOutsideMockBelongsToNoTest(mockDb integrations.MockMemDb, m *models.
 		if owned, known := to.OwnedByTest(m); known && owned {
 			return false
 		}
-	}
-	provenByPool := false
-	if pool, known := integrations.InPool(mockDb, m); known {
-		if !pool {
-			return false
-		}
-		provenByPool = true
-	} else if pool, known := integrations.InPool(root, m); known {
-		if !pool {
-			return false
-		}
-		provenByPool = true
 	}
 	provenOutsideWindow := false
 	checkTW := func(tw integrations.TestWindows) (inside, known bool) {
@@ -2408,7 +2396,20 @@ func genericOutsideMockBelongsToNoTest(mockDb integrations.MockMemDb, m *models.
 			provenOutsideWindow = true
 		}
 	}
-	if provenOutsideWindow || provenByPool {
+	provenWorker := integrations.IsWorkerScopeMock(mockDb, m.Name) || integrations.IsWorkerScopeMock(root, m.Name)
+	provenByPool := false
+	if pool, known := integrations.InPool(mockDb, m); known {
+		if !pool && !provenWorker {
+			return false
+		}
+		provenByPool = pool
+	} else if pool, known := integrations.InPool(root, m); known {
+		if !pool && !provenWorker {
+			return false
+		}
+		provenByPool = pool
+	}
+	if provenOutsideWindow || provenByPool || provenWorker {
 		return true
 	}
 	if m.TestModeInfo.IsFiltered {

@@ -1,0 +1,534 @@
+package generic_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+func mkMQTTQoS1Publish(topic, payload string, pktID uint16) []byte {
+	remLen := 2 + len(topic) + 2 + len(payload)
+	out := make([]byte, 0, 1+4+remLen)
+	out = append(out, 0x32) // PUBLISH QoS 1
+	x := remLen
+	for {
+		b := byte(x % 128)
+		x /= 128
+		if x > 0 {
+			b |= 0x80
+		}
+		out = append(out, b)
+		if x == 0 {
+			break
+		}
+	}
+	var tl [2]byte
+	binary.BigEndian.PutUint16(tl[:], uint16(len(topic)))
+	out = append(out, tl[:]...)
+	out = append(out, topic...)
+	var pid [2]byte
+	binary.BigEndian.PutUint16(pid[:], pktID)
+	out = append(out, pid[:]...)
+	out = append(out, payload...)
+	return out
+}
+
+func mkMQTTConnect(clientID string) []byte {
+	var body []byte
+	body = append(body, 0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04, 0x02, 0x00, 0x3c)
+	var cl [2]byte
+	binary.BigEndian.PutUint16(cl[:], uint16(len(clientID)))
+	body = append(body, cl[:]...)
+	body = append(body, clientID...)
+	out := []byte{0x10, byte(len(body))}
+	return append(out, body...)
+}
+
+func mkGenericBinMock(name string, req, resp []byte, life models.Lifetime, filtered bool, ts time.Time, meta map[string]string) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.GENERIC,
+		Name:    name,
+		Spec: models.MockSpec{
+			Metadata:         meta,
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(time.Millisecond),
+			GenericRequests: []models.Payload{{
+				Origin: models.FromClient,
+				Message: []models.OutputBinary{{
+					Type: "binary",
+					Data: base64.StdEncoding.EncodeToString(req),
+				}},
+			}},
+			GenericResponses: []models.Payload{{
+				Origin: models.FromServer,
+				Message: []models.OutputBinary{{
+					Type: "binary",
+					Data: base64.StdEncoding.EncodeToString(resp),
+				}},
+			}},
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime:   life,
+			IsFiltered: filtered,
+		},
+	}
+}
+
+func mkGenericStrMock(name, req, resp string, life models.Lifetime, filtered bool, ts time.Time, meta map[string]string) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.GENERIC,
+		Name:    name,
+		Spec: models.MockSpec{
+			Metadata:         meta,
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(time.Millisecond),
+			GenericRequests: []models.Payload{{
+				Origin:  models.FromClient,
+				Message: []models.OutputBinary{{Type: models.String, Data: req}},
+			}},
+			GenericResponses: []models.Payload{{
+				Origin:  models.FromServer,
+				Message: []models.OutputBinary{{Type: models.String, Data: resp}},
+			}},
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime:   life,
+			IsFiltered: filtered,
+		},
+	}
+}
+
+// TestGeneric_OutsideWorkerStartupAndCrossZoneClock pins:
+//  1. App-startup outside writes staged by replay's newExactPlan into
+//     ServeExactWorker (while ServeExactPool holds only protocol-phase CONNECT
+//     mocks): 10 outside MQTT QoS1 PUBLISH and STOMP SEND writes with changing
+//     UUID+timestamp serve 10/10, calls 11..25 refuse 0/15, business-value
+//     changes refuse 0/10, skipped-test in-window worker mocks stay refused,
+//     and in-test mocks serve untouched once test-1 opens.
+//  2. Cross-zone replay: BST (+01:00) -> GMT (+00:00) and IST (+05:30)
+//     -> UTC (+00:00) keep recorded offsets intact without .UTC()/.In()
+//     stripping so SameClockDistanceAcrossZones picks the right hour/day.
+//  3. Outside-to-inside clock mismatch guard: single background recording with
+//     mismatched timestamp or date refuses inside a test while matching or
+//     identical historical dates still serve.
+//  4. Bulk similar writes (200 and 1,000) stay fast via cached payload prep
+//     and O(1) staged snapshots.
+func TestGeneric_OutsideWorkerStartupAndCrossZoneClock(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("worker_scope_startup_writes_mqtt_qos1_and_stomp", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 23, 30, 0, 0, time.UTC)
+		liveNow := recAt.Add(30 * time.Minute)
+		test1Start := recAt.Add(5 * time.Minute)
+		test1End := recAt.Add(6 * time.Minute)
+		skippedStart := recAt.Add(7 * time.Minute)
+		skippedEnd := recAt.Add(8 * time.Minute)
+
+		for _, proto := range []string{"mqtt_qos1", "stomp_send"} {
+			t.Run(proto, func(t *testing.T) {
+				var allMocks []*models.Mock
+				var workerNames []string
+				var poolNames []string
+				var test1Mocks []*models.Mock
+
+				mkWrite := func(id, tsStr, status string) []byte {
+					body := fmt.Sprintf(`{"id":"%s","ts":"%s","status":"%s","tenant":"acme"}`, id, tsStr, status)
+					if proto == "mqtt_qos1" {
+						return mkMQTTQoS1Publish("events/startup", body, 1)
+					}
+					return []byte(fmt.Sprintf("SEND\ndestination:/queue/startup\nreceipt:r-1\ncontent-type:application/json\n\n%s\x00", body))
+				}
+
+				// 10 outside startup exchanges recorded BEFORE test-1:
+				// CONNECT goes to pool (protocol phase); PUBLISH/SEND goes to
+				// worker (newExactPlan puts non-test data-plane mocks in
+				// derived.Worker, NOT in pool).
+				for i := 0; i < 10; i++ {
+					ts := recAt.Add(time.Duration(i) * time.Second)
+					connMock := mkGenericBinMock(
+						fmt.Sprintf("%s-conn-%02d", proto, i+1),
+						mkMQTTConnect("boot-client"),
+						[]byte{0x20, 0x02, 0x00, 0x00},
+						models.LifetimeSession, false, ts,
+						map[string]string{"type": "config"},
+					)
+					allMocks = append(allMocks, connMock)
+					poolNames = append(poolNames, connMock.Name)
+
+					id := fmt.Sprintf("%08d-1111-4111-8111-1111111111%02d", i+1, i+1)
+					wReq := mkWrite(id, ts.Format(time.RFC3339), "PAID")
+					wMock := mkGenericBinMock(
+						fmt.Sprintf("%s-out-write-%02d", proto, i+1),
+						wReq, []byte{0x40, 0x02, 0x00, 0x01},
+						models.LifetimePerTest, false, ts.Add(10*time.Millisecond),
+						map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+					)
+					allMocks = append(allMocks, wMock)
+					workerNames = append(workerNames, wMock.Name)
+				}
+
+				// 2 in-test writes owned by test-1 (inside test1Start..test1End).
+				for i := 0; i < 2; i++ {
+					ts := test1Start.Add(time.Duration(i+1) * time.Second)
+					id := fmt.Sprintf("9999990%d-1111-4111-8111-111111111199", i+1)
+					m := mkGenericBinMock(
+						fmt.Sprintf("%s-test1-write-%02d", proto, i+1),
+						mkWrite(id, ts.Format(time.RFC3339), "PAID"),
+						[]byte{0x40, 0x02, 0x00, 0x01},
+						models.LifetimePerTest, true, ts,
+						map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+					)
+					allMocks = append(allMocks, m)
+					test1Mocks = append(test1Mocks, m)
+				}
+
+				// 1 skipped-test mock staged via ServeExactWorkerSkipped inside
+				// skippedStart..skippedEnd: MUST remain refused outside a test.
+				skippedTS := skippedStart.Add(5 * time.Second)
+				skippedMock := mkGenericBinMock(
+					proto+"-skipped-in-window",
+					mkWrite("88888888-1111-4111-8111-111111111188", skippedTS.Format(time.RFC3339), "PAID"),
+					[]byte{0x40, 0x02, 0x00, 0x01},
+					models.LifetimePerTest, false, skippedTS,
+					map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+				)
+				allMocks = append(allMocks, skippedMock)
+				workerWithSkipped := append(append([]string(nil), workerNames...), skippedMock.Name)
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "test-1", Start: test1Start, End: test1End},
+					{TestCase: "test-skipped", Start: skippedStart, End: skippedEnd},
+				})
+				mm.SetMocksWithWindow(nil, allMocks, models.BaseTime, skippedEnd.Add(time.Minute))
+				mm.ServeExactWorkerSkipped(workerWithSkipped, []string{skippedMock.Name})
+				mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+				// 1. Business change (PAID -> REFUNDED) MUST refuse 0/10 without
+				// consuming any startup worker mock.
+				for i := 0; i < 10; i++ {
+					bizID := fmt.Sprintf("aaaaaaaa-2222-4222-8222-2222222222%02d", i+1)
+					live := mkWrite(bizID, liveNow.Add(time.Duration(i)*time.Second).Format(time.RFC3339), "REFUNDED")
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err == nil && ok {
+						t.Fatalf("%s biz_chg call %d/10 MUST refuse, got resp=%v", proto, i+1, resp)
+					}
+				}
+
+				// 2. Dynamic-only startup writes 1..10 MUST serve 10/10.
+				for i := 0; i < 10; i++ {
+					liveID := fmt.Sprintf("bbbbbbbb-2222-4222-8222-2222222222%02d", i+1)
+					live := mkWrite(liveID, liveNow.Add(time.Duration(i)*time.Second).Format(time.RFC3339), "PAID")
+					if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err != nil || !ok {
+						t.Fatalf("%s outside_1_10 call %d/10 MUST serve unused startup worker mock: ok=%v err=%v", proto, i+1, ok, err)
+					}
+				}
+
+				// 3. Calls 11..25 MUST refuse 0/15 (all 10 startup mocks spent;
+				// neither test-1's mocks nor skipped-in-window may be stolen).
+				for i := 10; i < 25; i++ {
+					liveID := fmt.Sprintf("cccccccc-2222-4222-8222-2222222222%02d", i+1)
+					live := mkWrite(liveID, liveNow.Add(time.Duration(i)*time.Second).Format(time.RFC3339), "PAID")
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err == nil && ok {
+						t.Fatalf("%s outside_11_25 call %d/25 MUST refuse, got resp=%v", proto, i+1, resp)
+					}
+				}
+
+				// 4. Open test-1: both in-test mocks must still be untouched and serve 2/2.
+				mm.SetMocksWithWindow(test1Mocks, nil, test1Start, test1End)
+				mm.ServeExactTest("test-1", test1Mocks)
+				for i := 0; i < 2; i++ {
+					liveID := fmt.Sprintf("dddddddd-3333-4333-8333-3333333333%02d", i+1)
+					live := mkWrite(liveID, liveNow.Add(time.Duration(i)*time.Second).Format(time.RFC3339), "PAID")
+					if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err != nil || !ok {
+						t.Fatalf("%s test-1 call %d/2 MUST serve untouched own mock: ok=%v err=%v", proto, i+1, ok, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("cross_zone_bst_to_gmt_preserves_recorded_offset", func(t *testing.T) {
+		bst := time.FixedZone("BST", 1*3600)
+		gmt := time.FixedZone("GMT", 0)
+		recAt := time.Date(2026, 7, 15, 15, 20, 0, 0, bst)    // 15:20+01:00 (14:20Z)
+		liveNow := time.Date(2026, 12, 26, 12, 50, 0, 0, gmt) // 12:50+00:00
+
+		// mWrongHour has hour=14 (1h behind BST 15:20, though equal to UTC 14:20);
+		// mRightHour has hour=15 (0h from BST 15:20 local clock!).
+		// Wait: live asks hour=12 at 12:50+00:00 (0h from GMT local clock AND UTC).
+		// To isolate BST (+01:00) local->local pairing from UTC->UTC, record two
+		// mocks where ONLY the +01:00 local hour matches live local hour:
+		//   recAt   = 2026-07-15 15:20+01:00 (UTC=14:20)
+		//   liveNow = 2026-12-26 12:50+00:00 (GMT=12:50)
+		//   recVal  = "metrics/hour=15" (15 in BST = current local hour; +1h in UTC!)
+		//   liveVal = "metrics/hour=12" (12 in GMT = current local hour; 0h in UTC!)
+		// Without preserving recAt's +01:00 offset, normalizing recAt to GMT
+		// turns 15:20+01:00 into 14:20+00:00 so hour=15 looks +1h away and loses!
+		mWrong := mkGenericStrMock("bst-wrong", "GET metrics/hour=13", "ans-wrong", models.LifetimePerTest, true, recAt, nil)
+		mRight := mkGenericStrMock("bst-right", "GET metrics/hour=15", "ans-right", models.LifetimePerTest, true, recAt.Add(time.Second), nil)
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow([]*models.Mock{mWrong, mRight}, nil, recAt.Add(-time.Minute), recAt.Add(time.Minute))
+		mm.ServeExactTest("T-bst-gmt", []*models.Mock{mWrong, mRight})
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("GET metrics/hour=12")}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ans-right" {
+			got := ""
+			if len(resp) > 0 && len(resp[0].Message) > 0 {
+				got = resp[0].Message[0].Data
+			}
+			t.Fatalf("BST(+01:00)->GMT(+00:00) hour=15->hour=12: ok=%v got=%q err=%v, want ans-right", ok, got, err)
+		}
+	})
+
+	t.Run("cross_zone_ist_to_utc_preserves_recorded_offset", func(t *testing.T) {
+		ist := time.FixedZone("IST", 5*3600+30*60)
+		// Recorded in IST at 2026-12-25 02:00+05:30 (= 2026-12-24 20:30Z):
+		//   IST local date is 2026-12-25 (0d), while UTC date is 2026-12-24!
+		// Replayed in UTC at 2026-12-26 10:00Z:
+		//   UTC date is 2026-12-26 (0d).
+		// With recAt's +05:30 offset preserved, 2026-12-25 -> 2026-12-26 is 0d->0d
+		// (SameClockDistanceAcrossZones Pair 4: rec local -> live UTC) and MUST
+		// beat the UTC-date recording 2026-12-24 -> 2026-12-26 (+1d in UTC, +1d in IST?
+		// No: 2026-12-24 in IST is -1d, so for live=2026-12-26 (0d), 2026-12-25 (0d in IST)
+		// MUST match when rec=2026-12-23 (-2d in IST, -1d in UTC) is the alternative!).
+		recAt := time.Date(2026, 12, 25, 2, 0, 0, 0, ist) // 2026-12-24T20:30:00Z
+		liveNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+		mPrev := mkGenericStrMock("ist-minus1", "GET report-2026-12-23", "ans-prev", models.LifetimePerTest, true, recAt, nil)
+		mTodayIST := mkGenericStrMock("ist-today", "GET report-2026-12-25", "ans-today-ist", models.LifetimePerTest, true, recAt.Add(time.Second), nil)
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow([]*models.Mock{mPrev, mTodayIST}, nil, recAt.Add(-time.Minute), recAt.Add(time.Minute))
+		mm.ServeExactTest("T-ist-utc", []*models.Mock{mPrev, mTodayIST})
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("GET report-2026-12-26")}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ans-today-ist" {
+			got := ""
+			if len(resp) > 0 && len(resp[0].Message) > 0 {
+				got = resp[0].Message[0].Data
+			}
+			t.Fatalf("IST(+05:30)->UTC report-2026-12-25->2026-12-26: ok=%v got=%q err=%v, want ans-today-ist", ok, got, err)
+		}
+	})
+
+	t.Run("outside_to_inside_single_bg_clock_mismatch_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		liveNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+		// (a) Single outside/background recording with full ISO timestamp (0h from recAt):
+		// inside a test, asking -1h (2026-12-26T09:00:00Z) MUST REFUSE even when
+		// VerdictAppMinted and only 1 outside recording exists; asking 0h MUST SERVE.
+		mBgTS := mkGenericStrMock("bg-single-ts",
+			`{"op":"poll","since":"2026-12-25T10:00:00Z","tenant":"acme"}`,
+			"ans-bg-ts", models.LifetimeSession, false, recAt, nil)
+		mmTS := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmTS.Close)
+		mmTS.SetExactMatching(true)
+		mmTS.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmTS.SetMocksWithWindow(nil, []*models.Mock{mBgTS}, models.BaseTime, liveNow.Add(time.Hour))
+		mmTS.ServeExactBackground(models.RecordedWithS12Routing, []string{mBgTS.Name}, nil)
+		mmTS.ServeExactTest("T-bg-ts", nil)
+
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"poll","since":"2026-12-26T09:00:00Z","tenant":"acme"}`)}, mmTS); err == nil && ok {
+			t.Fatalf("single bg recording with mismatched timestamp distance (-1h vs 0h) MUST refuse inside test, got=%v", resp)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"poll","since":"2026-12-26T10:00:00Z","tenant":"acme"}`)}, mmTS); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ans-bg-ts" {
+			t.Fatalf("single bg recording with matching timestamp distance (0h vs 0h) MUST serve, ok=%v resp=%v err=%v", ok, resp, err)
+		}
+
+		// (b) Single outside/background recording with bare calendar date (0d from recAt):
+		// inside a test, asking tomorrow (+1d: 2026-12-27) MUST REFUSE; asking today (2026-12-26) MUST SERVE.
+		mBgDate := mkGenericStrMock("bg-single-date",
+			"GET ledger:2026-12-25",
+			"ans-bg-date", models.LifetimeSession, false, recAt, nil)
+		mmDate := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmDate.Close)
+		mmDate.SetExactMatching(true)
+		mmDate.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmDate.SetMocksWithWindow(nil, []*models.Mock{mBgDate}, models.BaseTime, liveNow.Add(time.Hour))
+		mmDate.ServeExactBackground(models.RecordedWithS12Routing, []string{mBgDate.Name}, nil)
+		mmDate.ServeExactTest("T-bg-date", nil)
+
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("GET ledger:2026-12-27")}, mmDate); err == nil && ok {
+			t.Fatalf("single bg recording with mismatched date distance (+1d vs 0d) MUST refuse inside test, got=%v", resp)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("GET ledger:2026-12-26")}, mmDate); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ans-bg-date" {
+			t.Fatalf("single bg recording with matching date distance (0d vs 0d) MUST serve, ok=%v resp=%v err=%v", ok, resp, err)
+		}
+
+		// (c) Identical historical date ("since":"2020-01-01") with only a changing
+		// UUID MUST NOT be falsely refused by the outside-to-inside clock guard.
+		mBgFixed := mkGenericStrMock("bg-fixed-date-uuid",
+			`{"op":"poll","since":"2020-01-01","req_id":"11111111-1111-4111-8111-111111111111","tenant":"acme"}`,
+			"ans-bg-fixed", models.LifetimeSession, false, recAt, nil)
+		mmFixed := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmFixed.Close)
+		mmFixed.SetExactMatching(true)
+		mmFixed.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmFixed.SetMocksWithWindow(nil, []*models.Mock{mBgFixed}, models.BaseTime, liveNow.Add(time.Hour))
+		mmFixed.ServeExactBackground(models.RecordedWithS12Routing, []string{mBgFixed.Name}, nil)
+		mmFixed.ServeExactTest("T-bg-fixed", nil)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"poll","since":"2020-01-01","req_id":"22222222-2222-4222-8222-222222222222","tenant":"acme"}`)}, mmFixed); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ans-bg-fixed" {
+			t.Fatalf("identical historical date + changing UUID MUST serve, ok=%v resp=%v err=%v", ok, resp, err)
+		}
+
+		// (d) Capture-lagged background poller (25s behind recAt, within the 5m
+		// OutsideToInsideClockMismatch tolerance) MUST still serve.
+		recAtLag := time.Date(2026, 12, 25, 10, 0, 45, 0, time.UTC)
+		mBgLag := mkGenericStrMock("bg-lag-ts",
+			`{"op":"poll","since":"2026-12-25T10:00:20Z","tenant":"acme"}`,
+			"ans-bg-lag", models.LifetimeSession, false, recAtLag, nil)
+		mmLag := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmLag.Close)
+		mmLag.SetExactMatching(true)
+		mmLag.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmLag.SetMocksWithWindow(nil, []*models.Mock{mBgLag}, models.BaseTime, liveNow.Add(time.Hour))
+		mmLag.ServeExactBackground(models.RecordedWithS12Routing, []string{mBgLag.Name}, nil)
+		mmLag.ServeExactTest("T-bg-lag", nil)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"poll","since":"2026-12-26T10:00:00Z","tenant":"acme"}`)}, mmLag); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ans-bg-lag" {
+			t.Fatalf("25s capture-lag background poller MUST stay served, ok=%v resp=%v err=%v", ok, resp, err)
+		}
+
+		// (e) Inbound test request naming today's date (2026-12-26) when only
+		// yesterday (2026-12-25) was recorded outside a test MUST stay refused
+		// via OutsideToInsideClockMismatchWithOptions (inbound-day guard).
+		mBgInb := mkGenericStrMock("bg-other-day-inb",
+			"GET ledger:2026-12-25",
+			"ans-bg-other-day", models.LifetimeSession, false, recAt, nil)
+		mmInb := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmInb.Close)
+		mmInb.SetExactMatching(true)
+		mmInb.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmInb.SetMocksWithWindow(nil, []*models.Mock{mBgInb}, models.BaseTime, liveNow.Add(time.Hour))
+		mmInb.ServeExactBackground(models.RecordedWithS12Routing, []string{mBgInb.Name}, nil)
+		mmInb.ServeExactTest("T-bg-inb-day", nil)
+		ksInbDay := dynamicval.NewKnownSet()
+		ksInbDay.AddInbound("2026-12-26")
+		ksInbDay.Freeze()
+		mmInb.SetInboundOrigin(ksInbDay, false)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("GET ledger:2026-12-26")}, mmInb); err == nil && ok {
+			t.Fatalf("outside recording from another day when test inbound names 2026-12-26 MUST stay refused, got=%v", resp)
+		}
+
+		// (f) Cross-zone business date known from the open test's inbound
+		// request MUST NOT be overridden by sameCrossZoneClock.
+		bst := time.FixedZone("BST", 3600)
+		gmt := time.FixedZone("GMT", 0)
+		recBST := time.Date(2026, 7, 15, 15, 0, 0, 0, bst)
+		liveGMT := time.Date(2026, 12, 26, 12, 0, 0, 0, gmt)
+		mKnownDate := mkGenericStrMock("own-known-date",
+			`{"op":"report","date":"2026-07-14"}`,
+			"ans-known-date", models.LifetimePerTest, true, recBST, nil)
+		mmKnown := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmKnown.Close)
+		mmKnown.SetExactMatching(true)
+		mmKnown.SetAppClock(func(time.Time) (time.Time, bool) { return liveGMT, true })
+		mmKnown.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			cp := mKnownDate.DeepCopy()
+			visit(cp.Name, func() (*models.Mock, error) { return cp, nil })
+			return nil
+		})
+		mmKnown.SetMocksWithWindow([]*models.Mock{mKnownDate}, nil, recBST.Add(-time.Minute), recBST.Add(time.Minute))
+		mmKnown.ServeExactTest("T-known-date", []*models.Mock{mKnownDate})
+		ksKnown := dynamicval.NewKnownSet()
+		ksKnown.AddInboundFieldValue("date", "2026-07-14")
+		ksKnown.Freeze()
+		mmKnown.SetInboundOrigin(ksKnown, false)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"report","date":"2026-12-25"}`)}, mmKnown); err == nil && ok {
+			t.Fatalf("inbound-known cross-zone date shifted by app MUST stay refused, got=%v", resp)
+		}
+	})
+
+	t.Run("bulk_200_and_1000_similar_writes_stay_fast", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		liveNow := recAt.Add(time.Hour)
+		for _, tc := range []struct {
+			name        string
+			n           int
+			changeProse bool
+		}{
+			{"dyn_only_n200", 200, false},
+			{"dyn_only_n1000", 1000, false},
+			{"logline_prose_n200", 200, true},
+			{"logline_prose_n1000", 1000, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mocks := make([]*models.Mock, tc.n)
+				for i := 0; i < tc.n; i++ {
+					id := fmt.Sprintf("%08d-1111-4111-8111-11111111%04d", i+1, i+1)
+					note := fmt.Sprintf("bulk log line for item %d processed cleanly during recorded run", i+1)
+					body := fmt.Sprintf(`{"id":"%s","ts":"%s","seq":%d,"note":"%s"}`,
+						id, recAt.Add(time.Duration(i)*time.Millisecond).Format(time.RFC3339Nano), i+1, note)
+					mocks[i] = mkGenericBinMock(fmt.Sprintf("bulk-%04d", i+1),
+						mkMQTTQoS1Publish("events/bulk", body, uint16(i+1)),
+						[]byte{0x40, 0x02, byte((i + 1) >> 8), byte(i + 1)},
+						models.LifetimePerTest, true, recAt.Add(time.Duration(i)*time.Millisecond), nil)
+				}
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, m := range mocks {
+						cp := m.DeepCopy()
+						if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+							break
+						}
+					}
+					return nil
+				})
+				mm.SetMocksWithWindow(mocks, nil, recAt.Add(-time.Minute), recAt.Add(time.Minute))
+				mm.ServeExactTest("T-bulk-"+tc.name, mocks)
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+
+				start := time.Now()
+				for i := 0; i < tc.n; i++ {
+					liveID := fmt.Sprintf("%08d-2222-4222-8222-22222222%04d", i+1, i+1)
+					note := fmt.Sprintf("bulk log line for item %d processed cleanly during recorded run", i+1)
+					if tc.changeProse {
+						note = fmt.Sprintf("fresh replay narrative entry number %d written after worker restart", i+1)
+					}
+					body := fmt.Sprintf(`{"id":"%s","ts":"%s","seq":%d,"note":"%s"}`,
+						liveID, liveNow.Add(time.Duration(i)*time.Millisecond).Format(time.RFC3339Nano), i+1, note)
+					live := mkMQTTQoS1Publish("events/bulk", body, uint16(i+1))
+					if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err != nil || !ok {
+						t.Fatalf("bulk %s call %d/%d failed: ok=%v err=%v", tc.name, i+1, tc.n, ok, err)
+					}
+				}
+				elapsed := time.Since(start)
+				stgGen, hasStgGen := integrations.StagingGenerationOf(mm, models.GENERIC)
+				stgEp, hasStgEp := integrations.StagingEpochOf(mm)
+				t.Logf("bulk similar writes %s elapsed=%v (%.3f ms/call) stgGen=%d(%v) stgEp=%d(%v)", tc.name, elapsed, float64(elapsed.Microseconds())/float64(tc.n)/1000.0, stgGen, hasStgGen, stgEp, hasStgEp)
+				// Allow 30s ceiling to accommodate Go -race instrumentation on
+				// busy runners while still catching O(N^2) regressions cleanly.
+				if elapsed > 30*time.Second {
+					t.Fatalf("bulk similar writes %s took %v (>30s budget)", tc.name, elapsed)
+				}
+			})
+		}
+	})
+}

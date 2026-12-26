@@ -153,6 +153,14 @@ type preparedGenericPayload struct {
 	boltOK        bool
 	boltMemBytes  int
 	boltCharged   atomic.Bool
+	mqttOnce      sync.Once
+	mqttPkt       mqttPublishPacket
+	mqttOK        bool
+	mqttBodyPrep  *preparedGenericPayload
+	stompOnce     sync.Once
+	stompFrame    stompSendFrame
+	stompOK       bool
+	stompBodyPrep *preparedGenericPayload
 	owner         *genericDynamicEchoState
 	approxBytes   int
 }
@@ -245,6 +253,43 @@ func (p *preparedGenericPayload) getAMQPBodyPrep(frameIdx int, body []byte, coun
 	p.amqpBodyPreps[frameIdx] = prep
 	p.amqpBodyMu.Unlock()
 	return prep
+}
+
+func (p *preparedGenericPayload) getMQTTPayload(countLive bool) (mqttPublishPacket, *preparedGenericPayload, bool) {
+	if p == nil {
+		return mqttPublishPacket{}, nil, false
+	}
+	p.mqttOnce.Do(func() {
+		raw := stripMQTTPingReqEdges(p.raw)
+		pkt, ok := parseMQTTPublishPacket(raw)
+		if !ok {
+			return
+		}
+		p.mqttPkt = pkt
+		p.mqttOK = true
+		if len(pkt.payload) > 0 {
+			p.mqttBodyPrep = prepareGenericPayload(pkt.payload, countLive)
+		}
+	})
+	return p.mqttPkt, p.mqttBodyPrep, p.mqttOK
+}
+
+func (p *preparedGenericPayload) getSTOMPBody(countLive bool) (stompSendFrame, *preparedGenericPayload, bool) {
+	if p == nil {
+		return stompSendFrame{}, nil, false
+	}
+	p.stompOnce.Do(func() {
+		f, ok := parseSTOMPSendFrame(p.raw)
+		if !ok {
+			return
+		}
+		p.stompFrame = f
+		p.stompOK = true
+		if len(f.body) > 0 {
+			p.stompBodyPrep = prepareGenericPayload(f.body, countLive)
+		}
+	})
+	return p.stompFrame, p.stompBodyPrep, p.stompOK
 }
 
 func (p *preparedGenericPayload) getLines() []textLinePart {
@@ -904,6 +949,7 @@ func (snap *genericStagedSnapshot) pickMasked(byPiece map[uint64][]genericMasked
 type genericDynamicEchoState struct {
 	mu                    sync.Mutex
 	epoch                 uint64
+	epochFromGen          bool
 	parsed                map[*models.Mock]*preparedGenericPayload
 	parsedBytes           int
 	noiseCheckers         map[string]*util.NoiseChecker
@@ -1170,19 +1216,24 @@ func unwrapGenericRootDB(db integrations.MockMemDb) integrations.MockMemDb {
 	return cur
 }
 
-func genericDynamicSetEpoch(db integrations.MockMemDb) (uint64, bool) {
+func genericDynamicSetEpoch(db integrations.MockMemDb) (uint64, bool, bool) {
 	if gen, ok := integrations.RecordedSetGenOf(db); ok && gen != 0 {
-		return gen, true
+		return gen, false, true
 	}
 	if ep, ok := integrations.StagingEpochOf(db); ok && ep != 0 {
-		return ep, true
+		return ep, false, true
 	}
 	if call := integrations.MarkCallRound(db); call.Read() {
 		if ep := call.Epoch(); ep != 0 {
-			return ep, true
+			return ep, false, true
 		}
 	}
-	return 0, false
+	if integrations.ExactServing(db) {
+		if gen, ok := integrations.StagingGenerationOf(db, models.GENERIC); ok && gen != 0 && integrations.KeptGeneration(gen) {
+			return gen, true, true
+		}
+	}
+	return 0, false, false
 }
 
 func genericDynamicScopeKeyOf(db integrations.MockMemDb) (genericDynamicScopeKey, bool) {
@@ -1200,7 +1251,7 @@ func genericDynamicScopeKeyOf(db integrations.MockMemDb) (genericDynamicScopeKey
 }
 
 func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restageEvent bool) bool {
-	curEpoch, hasEpoch := genericDynamicSetEpoch(db)
+	curEpoch, curFromGen, hasEpoch := genericDynamicSetEpoch(db)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// On an actual WhenRestaged callback (e.g. SetScopeMocks -count=2 rerun
@@ -1231,8 +1282,9 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.writeCodeCache = nil
 		s.writeCodeMu.Unlock()
 	}
-	if !hasEpoch || curEpoch == 0 || !integrations.KeptGeneration(curEpoch) || (s.epoch != 0 && curEpoch != s.epoch) {
+	if !hasEpoch || curEpoch == 0 || !integrations.KeptGeneration(curEpoch) || (s.epoch != 0 && (curEpoch != s.epoch || curFromGen != s.epochFromGen)) {
 		s.epoch = 0
+		s.epochFromGen = false
 		s.parsed = nil
 		s.parsedBytes = 0
 		s.noiseCheckers = nil
@@ -1282,7 +1334,7 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 	if t := reflect.TypeOf(db); t != nil && !t.Comparable() {
 		return nil, 0, genericDynamicScopeKey{}, false
 	}
-	epoch, hasEpoch := genericDynamicSetEpoch(db)
+	epoch, fromGen, hasEpoch := genericDynamicSetEpoch(db)
 	if !hasEpoch || epoch == 0 || !integrations.KeptGeneration(epoch) {
 		return nil, 0, genericDynamicScopeKey{}, false
 	}
@@ -1296,12 +1348,13 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 	st := kept.(*genericDynamicEchoState)
 	needArm := false
 	st.mu.Lock()
-	if st.epoch != 0 && epoch < st.epoch {
+	if st.epoch != 0 && st.epochFromGen == fromGen && epoch < st.epoch {
 		st.mu.Unlock()
 		return nil, 0, genericDynamicScopeKey{}, false
 	}
-	if st.parsed == nil || epoch > st.epoch {
+	if st.parsed == nil || st.epochFromGen != fromGen || epoch > st.epoch {
 		st.epoch = epoch
+		st.epochFromGen = fromGen
 		st.parsed = make(map[*models.Mock]*preparedGenericPayload)
 		st.parsedBytes = 0
 		st.noiseCheckers = nil
@@ -3024,7 +3077,6 @@ type genericDynamicFit struct {
 	softBoltBookmarks         bool
 	exactLiteral              bool
 	unclearCount              int
-	dynCount                  int
 	mostlyDiffTextCount       int
 	sameTemplateDiffDateCount int
 	sameDistDateCount         int
@@ -3633,6 +3685,17 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, candLivePrep, opts, matchEcho, scopeKey, matchHasScope, true, candNoise, writeRandomCodeLookup, &totalWork)
 		if res.aborted {
 			return false, true
+		}
+		// Outside-to-inside clock mismatch guard: when an outside/background
+		// recording is considered for an in-test live call (!allowOutside &&
+		// servedFn != nil), veto any clock-distance mismatch via the shared
+		// dynamicval.OutsideToInsideClockMismatch guard (preserving 5m capture
+		// lag and grid-rounded timestamps while vetoing wrong-day/wrong-hour
+		// outside recordings).
+		if !allowOutside && servedFn != nil && res.matched {
+			if genericOutsideToInsideClockMismatch(recPrep, candLivePrep, mock.Spec.ReqTimestampMock, opts.Now, opts) {
+				return false, false
+			}
 		}
 		if !res.matched {
 			if wholeMaskedFallback && newSentRequest(reqBuffs).isRecordedMasked(mock.Spec.GenericRequests, mockNC) {
@@ -4443,10 +4506,6 @@ func judgeGenericPair(ctx context.Context, recRaw, liveRaw []byte, opts dynamicv
 	return judgeGenericPairWithScopeAndDB(ctx, nil, recRaw, liveRaw, opts, nil, 0, genericDynamicScopeKey{}, false, nil)
 }
 
-func judgeGenericPairWithScope(ctx context.Context, recRaw, liveRaw []byte, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, nc *util.NoiseChecker) genericMatchVerdict {
-	return judgeGenericPairWithScopeAndDB(ctx, nil, recRaw, liveRaw, opts, echo, 0, scopeKey, hasScope, nc)
-}
-
 func judgeGenericPairWithScopeAndDB(ctx context.Context, db integrations.MockMemDb, recRaw, liveRaw []byte, opts dynamicval.Options, echo *genericDynamicEchoState, echoEpoch uint64, scopeKey genericDynamicScopeKey, hasScope bool, nc *util.NoiseChecker) genericMatchVerdict {
 	if ctx != nil && ctx.Err() != nil {
 		return genericMatchVerdict{}
@@ -4622,13 +4681,75 @@ type dynamicMatchSession struct {
 }
 
 func normalizeGenericClockOpts(opts dynamicval.Options) dynamicval.Options {
-	if !opts.RecordedAt.IsZero() {
-		if opts.Now.IsZero() {
-			opts.Now = time.Now().UTC()
-		}
-		opts.RecordedAt = opts.RecordedAt.In(opts.Now.Location())
+	if !opts.RecordedAt.IsZero() && opts.Now.IsZero() {
+		opts.Now = time.Now()
 	}
 	return opts
+}
+
+func sameCrossZoneClock(fieldName, recVal, liveVal string, opts dynamicval.Options) bool {
+	if opts.RecordedAt.IsZero() || recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	if isKnownDateForClockOrder(fieldName, liveVal, opts) || isKnownDateForClockOrder(fieldName, recVal, opts) {
+		return false
+	}
+	if opts.IsKnownDate != nil && (opts.IsKnownDate(liveVal) || opts.IsKnownDate(recVal)) {
+		return false
+	}
+	if opts.WasAnsweredBefore != nil && (opts.WasAnsweredBefore(liveVal, opts.RecordedAt) || opts.WasAnsweredBefore(recVal, opts.RecordedAt)) {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, now) {
+		return true
+	}
+	if fieldName != "" && len(recVal) <= 2 && len(liveVal) <= 2 && isAllASCIIDigits(recVal) && isAllASCIIDigits(liveVal) {
+		if dynamicval.SameClockDistanceAcrossZones(fieldName+"="+recVal, opts.RecordedAt, fieldName+"="+liveVal, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func genericOutsideToInsideClockMismatch(recPrep, livePrep *preparedGenericPayload, recAt, now time.Time, opts dynamicval.Options) bool {
+	if recPrep == nil || livePrep == nil || recAt.IsZero() {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	rRaw := recPrep.raw
+	lRaw := livePrep.raw
+	if rPkt, okR := parseMQTTPublishPacket(stripMQTTPingReqEdges(rRaw)); okR {
+		if lPkt, okL := parseMQTTPublishPacket(stripMQTTPingReqEdges(lRaw)); okL {
+			if rPkt.topic != lPkt.topic && dynamicval.OutsideToInsideClockMismatchWithOptions(rPkt.topic, recAt, lPkt.topic, now, opts) {
+				return true
+			}
+			if len(rPkt.payload) > 0 && len(lPkt.payload) > 0 && utf8.Valid(rPkt.payload) && utf8.Valid(lPkt.payload) {
+				return dynamicval.OutsideToInsideClockMismatchWithOptions(string(rPkt.payload), recAt, string(lPkt.payload), now, opts)
+			}
+			return false
+		}
+	}
+	if rStomp, okR := parseSTOMPSendFrame(rRaw); okR {
+		if lStomp, okL := parseSTOMPSendFrame(lRaw); okL {
+			if rStomp.destination != lStomp.destination && dynamicval.OutsideToInsideClockMismatchWithOptions(rStomp.destination, recAt, lStomp.destination, now, opts) {
+				return true
+			}
+			if len(rStomp.body) > 0 && len(lStomp.body) > 0 && utf8.Valid(rStomp.body) && utf8.Valid(lStomp.body) {
+				return dynamicval.OutsideToInsideClockMismatchWithOptions(string(rStomp.body), recAt, string(lStomp.body), now, opts)
+			}
+			return false
+		}
+	}
+	if len(rRaw) > 0 && len(lRaw) > 0 && utf8.Valid(rRaw) && utf8.Valid(lRaw) {
+		return dynamicval.OutsideToInsideClockMismatchWithOptions(string(rRaw), recAt, string(lRaw), now, opts)
+	}
+	return false
 }
 
 func newDynamicMatchSession(ctx context.Context, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool) *dynamicMatchSession {
@@ -4836,18 +4957,24 @@ func sameExactClockDistance(recVal, liveVal string, opts dynamicval.Options) boo
 				if !isMidnightTimestamp(rt) || !isMidnightTimestamp(lt) {
 					now := opts.Now
 					if now.IsZero() {
-						now = time.Now().UTC()
+						now = time.Now()
 					}
 					diff := lt.Sub(now) - rt.Sub(opts.RecordedAt)
 					if diff < 0 {
 						diff = -diff
 					}
-					return diff <= dynamicval.DefaultOffsetTolerance
+					if diff <= dynamicval.DefaultOffsetTolerance {
+						return true
+					}
+					return sameCrossZoneClock(opts.FieldName, recVal, liveVal, opts)
 				}
 			}
 		}
 	}
-	return dynamicval.SameClockDistance(recVal, liveVal, opts)
+	if dynamicval.SameClockDistance(recVal, liveVal, opts) {
+		return true
+	}
+	return sameCrossZoneClock(opts.FieldName, recVal, liveVal, opts)
 }
 
 func (s *dynamicMatchSession) markUnclearLeaf(field, reason, liveVal string) genericMatchVerdict {
@@ -5013,17 +5140,19 @@ func isSameCalendarDayUTC(recAt, now time.Time) bool {
 		return true
 	}
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = time.Now()
 	}
-	ru, nu := recAt.UTC(), now.UTC()
-	if ru.Year() == nu.Year() && ru.YearDay() == nu.YearDay() {
+	sameDay := func(a, b time.Time) bool {
+		return a.Year() == b.Year() && a.Month() == b.Month() && a.Day() == b.Day()
+	}
+	if sameDay(recAt.UTC(), now.UTC()) {
 		return true
 	}
-	if loc := now.Location(); loc != nil && loc != time.UTC {
-		rl, nl := recAt.In(loc), now.In(loc)
-		if rl.Year() == nl.Year() && rl.YearDay() == nl.YearDay() {
-			return true
-		}
+	if loc := now.Location(); loc != nil && loc != time.UTC && sameDay(recAt.In(loc), now.In(loc)) {
+		return true
+	}
+	if loc := recAt.Location(); loc != nil && loc != time.UTC && sameDay(recAt.In(loc), now.In(loc)) {
+		return true
 	}
 	return false
 }
@@ -5370,13 +5499,13 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		}
 		return appMadeVerdict()
 	case dynamicval.VerdictUnclear:
-		// Calendar/time leaves accepted by dynamicval.SameClockDistance do NOT
-		// count as unclear leaves, while retaining unclear notice metadata for
-		// noteGenericDynamicValServe.
-		if dynamicval.SameClockDistance(recVal, liveVal, s.opts) {
+		// Calendar/time leaves accepted by dynamicval.SameClockDistance or
+		// SameClockDistanceAcrossZones do NOT count as unclear leaves, while
+		// retaining unclear notice metadata for noteGenericDynamicValServe.
+		if dynamicval.SameClockDistance(recVal, liveVal, s.opts) || sameCrossZoneClock(fieldName, recVal, liveVal, s.opts) {
 			s.usedDyn = true
 			s.dynCount++
-			if sameExactClockDistance(recVal, liveVal, s.opts) {
+			if sameExactClockDistance(recVal, liveVal, s.opts) || sameCrossZoneClock(fieldName, recVal, liveVal, s.opts) {
 				s.sameDistDateCount++
 			} else {
 				s.missedSameClockDist = true
@@ -5449,6 +5578,24 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		// Never bind VerdictUnclear values in local echo maps.
 		return s.markUnclearLeaf(fieldName, reason, liveVal)
 	default:
+		if sameCrossZoneClock(fieldName, recVal, liveVal, s.opts) {
+			s.usedDyn = true
+			s.dynCount++
+			s.sameDistDateCount++
+			if isBareCalendarDate(liveVal) {
+				s.diffBareDateCount++
+			}
+			s.softDateUnclear = true
+			if s.unclearReason == "" {
+				if fieldName == "" {
+					s.unclearField = "payload"
+				} else {
+					s.unclearField = fieldName
+				}
+				s.unclearReason = "cross_zone_clock"
+			}
+			return appMadeVerdict()
+		}
 		if s.noiseChecker != nil && s.noiseChecker.IsNoisy(recVal) {
 			return s.markUnclear(fieldName, "masked_inline_value")
 		}
@@ -8107,7 +8254,7 @@ func isAllASCIILetterStr(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
 			return false
 		}
 	}
@@ -8120,7 +8267,7 @@ func isSimpleCodeChars(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':') {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' && c != ':' {
 			return false
 		}
 	}
@@ -8145,7 +8292,7 @@ func isPrefixPlusShortDigits(s string) bool {
 		c := prefix[i]
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
 			hasAlpha = true
-		} else if !((c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':') {
+		} else if (c < '0' || c > '9') && c != '-' && c != '_' && c != ':' {
 			return false
 		}
 	}
@@ -8596,8 +8743,8 @@ func matchSTOMPSendPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep
 	if recPrep == nil || livePrep == nil {
 		return false, genericMatchVerdict{}
 	}
-	recF, okR := parseSTOMPSendFrame(recPrep.raw)
-	liveF, okL := parseSTOMPSendFrame(livePrep.raw)
+	recF, recBodyPrep, okR := recPrep.getSTOMPBody(false)
+	liveF, liveBodyPrep, okL := livePrep.getSTOMPBody(true)
 	if !okR && !okL {
 		if startsWithSTOMPSendFrame(recPrep.raw) || startsWithSTOMPSendFrame(livePrep.raw) {
 			if rUnits, okUR := splitSTOMPSendUnits(recPrep.raw); okUR {
@@ -8667,7 +8814,10 @@ func matchSTOMPSendPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep
 			if !reqBytesContainDateCandidate(liveF.body) {
 				sess.equalLeafCount++
 			} else {
-				pp := prepareGenericPayload(liveF.body, true)
+				pp := liveBodyPrep
+				if pp == nil {
+					pp = prepareGenericPayload(liveF.body, true)
+				}
 				if pp.isJSON {
 					_ = matchJSONNodes(sess, "stomp_body", pp.jsonVal, pp.jsonVal, 0)
 				} else if pp.isUTF8 {
@@ -8686,8 +8836,14 @@ func matchSTOMPSendPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep
 	if len(recF.body) == 0 || len(liveF.body) == 0 {
 		return true, refuseGeneric(reasonKeyMismatch, "stomp_body")
 	}
-	rp := prepareGenericPayload(recF.body, false)
-	lp := prepareGenericPayload(liveF.body, true)
+	rp := recBodyPrep
+	if rp == nil {
+		rp = prepareGenericPayload(recF.body, false)
+	}
+	lp := liveBodyPrep
+	if lp == nil {
+		lp = prepareGenericPayload(liveF.body, true)
+	}
 	if rp.isJSON && lp.isJSON {
 		return true, matchJSONNodes(sess, "stomp_body", rp.jsonVal, lp.jsonVal, 0)
 	}
@@ -9012,8 +9168,8 @@ func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePr
 	}
 	rRaw := stripMQTTPingReqEdges(recPrep.raw)
 	lRaw := stripMQTTPingReqEdges(livePrep.raw)
-	recPkt, okR := parseMQTTPublishPacket(rRaw)
-	livePkt, okL := parseMQTTPublishPacket(lRaw)
+	recPkt, recBodyPrep, okR := recPrep.getMQTTPayload(false)
+	livePkt, liveBodyPrep, okL := livePrep.getMQTTPayload(true)
 	if !okR && !okL {
 		if startsWithMQTTPublishPacket(rRaw) || startsWithMQTTPublishPacket(lRaw) {
 			if rUnits, _, okUR := splitMQTTPublishUnits(rRaw); okUR {
@@ -9095,7 +9251,10 @@ func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePr
 			if !reqBytesContainDateCandidate(livePkt.payload) {
 				sess.equalLeafCount++
 			} else {
-				pp := prepareGenericPayload(livePkt.payload, true)
+				pp := liveBodyPrep
+				if pp == nil {
+					pp = prepareGenericPayload(livePkt.payload, true)
+				}
 				if pp.isJSON {
 					_ = matchJSONNodes(sess, "mqtt_payload", pp.jsonVal, pp.jsonVal, 0)
 				} else if pp.isUTF8 {
@@ -9114,8 +9273,14 @@ func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePr
 	if len(recPkt.payload) == 0 || len(livePkt.payload) == 0 {
 		return true, refuseGeneric(reasonKeyMismatch, "mqtt_payload")
 	}
-	rp := prepareGenericPayload(recPkt.payload, false)
-	lp := prepareGenericPayload(livePkt.payload, true)
+	rp := recBodyPrep
+	if rp == nil {
+		rp = prepareGenericPayload(recPkt.payload, false)
+	}
+	lp := liveBodyPrep
+	if lp == nil {
+		lp = prepareGenericPayload(livePkt.payload, true)
+	}
 	if rp.isJSON && lp.isJSON {
 		return true, matchJSONNodes(sess, "mqtt_payload", rp.jsonVal, lp.jsonVal, 0)
 	}
@@ -11605,10 +11770,10 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 		}
 		return appMadeVerdict()
 	case dynamicval.VerdictUnclear:
-		if dynamicval.SameClockDistance(wholeRec, wholeLive, sess.opts) {
+		if dynamicval.SameClockDistance(wholeRec, wholeLive, sess.opts) || sameCrossZoneClock(fieldName, wholeRec, wholeLive, sess.opts) {
 			sess.usedDyn = true
 			sess.dynCount++
-			if sameExactClockDistance(wholeRec, wholeLive, sess.opts) {
+			if sameExactClockDistance(wholeRec, wholeLive, sess.opts) || sameCrossZoneClock(fieldName, wholeRec, wholeLive, sess.opts) {
 				sess.sameDistDateCount++
 			} else {
 				sess.missedSameClockDist = true
@@ -11652,6 +11817,24 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 		}
 		return sess.markUnclear(fieldName, wholeReason)
 	default:
+		if sameCrossZoneClock(fieldName, wholeRec, wholeLive, sess.opts) {
+			sess.usedDyn = true
+			sess.dynCount++
+			sess.sameDistDateCount++
+			if isBareCalendarDate(wholeLive) {
+				sess.diffBareDateCount++
+			}
+			sess.softDateUnclear = true
+			if sess.unclearReason == "" {
+				if fieldName == "" {
+					sess.unclearField = "payload"
+				} else {
+					sess.unclearField = fieldName
+				}
+				sess.unclearReason = "cross_zone_clock"
+			}
+			return appMadeVerdict()
+		}
 		return cutV
 	}
 }

@@ -3052,17 +3052,17 @@ func isOwnSameClockDistanceDateFit(matched *models.Mock, reqBuff [][]byte, baseO
 	if bytes.Equal(recRaw, liveRaw) {
 		return false
 	}
-	liveNow := time.Now().UTC()
+	liveNow := time.Now()
 	if !baseOpts.Now.IsZero() {
-		liveNow = baseOpts.Now.UTC()
+		liveNow = baseOpts.Now
 	}
-	recAt := matched.Spec.ReqTimestampMock.UTC()
-	recDay := time.Date(recAt.Year(), recAt.Month(), recAt.Day(), 0, 0, 0, 0, time.UTC)
-	liveDay := time.Date(liveNow.Year(), liveNow.Month(), liveNow.Day(), 0, 0, 0, 0, time.UTC)
-	clockDiffDays := int(liveDay.Sub(recDay) / (24 * time.Hour))
-	if clockDiffDays == 0 {
+	recAt := matched.Spec.ReqTimestampMock
+	if !dynamicval.ClockDayMoved(recAt, liveNow) {
 		return false
 	}
+	checkOpts := baseOpts
+	checkOpts.RecordedAt = recAt
+	checkOpts.Now = liveNow
 	sawDateShift := false
 	i := 0
 	for i < total {
@@ -3085,14 +3085,15 @@ func isOwnSameClockDistanceDateFit(matched *models.Mock, reqBuff [][]byte, baseO
 			if recRaw[s+4] != '-' || recRaw[s+7] != '-' || liveRaw[s+4] != '-' || liveRaw[s+7] != '-' {
 				continue
 			}
-			rt, rSep, rOK := parseCalendarDateToken(string(recRaw[s : s+10]))
-			lt, lSep, lOK := parseCalendarDateToken(string(liveRaw[s : s+10]))
+			recTok := string(recRaw[s : s+10])
+			liveTok := string(liveRaw[s : s+10])
+			_, rSep, rOK := parseCalendarDateToken(recTok)
+			_, lSep, lOK := parseCalendarDateToken(liveTok)
 			if !rOK || !lOK || rSep != '-' || lSep != '-' {
 				continue
 			}
-			dateDiffDays := int(lt.Sub(rt) / (24 * time.Hour))
-			delta := dateDiffDays - clockDiffDays
-			if delta < -1 || delta > 1 {
+			if !dynamicval.SameClockDistance(recTok, liveTok, checkOpts) &&
+				!dynamicval.SameClockDistanceAcrossZones(recTok, recAt, liveTok, liveNow) {
 				continue
 			}
 			foundDateEnd = s + 10

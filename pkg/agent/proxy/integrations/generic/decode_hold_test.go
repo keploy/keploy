@@ -76,7 +76,7 @@ func TestTheGenericParserHoldsWhatItReadUntilItAnswers(t *testing.T) {
 	ctx, cancel := context.WithCancel(integrations.WithRequestHolder(context.Background(), h))
 	defer cancel()
 	app, proxySide := net.Pipe()
-	defer app.Close()
+	defer func() { _ = app.Close() }()
 	done := make(chan error, 1)
 	go func() {
 		done <- decodeGeneric(ctx, zap.NewNop(), []byte("PING"), proxySide, nil, pingStore{mocks: []*models.Mock{pingPong()}}, models.OutgoingOptions{})
@@ -127,7 +127,7 @@ func TestTheGenericParserHoldsWhatItReadUntilItAnswers(t *testing.T) {
 func TestTheGenericParserKeepsAMissHeldForTheProxyToFile(t *testing.T) {
 	h := newHolds()
 	app, proxySide := net.Pipe()
-	defer app.Close()
+	defer func() { _ = app.Close() }()
 	err := decodeGeneric(integrations.WithRequestHolder(context.Background(), h), zap.NewNop(), []byte("PING"), proxySide, nil, pingStore{}, models.OutgoingOptions{})
 	if err == nil {
 		t.Fatal("a request no exchange answers returned no miss")

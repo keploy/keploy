@@ -67,7 +67,7 @@ func (s answeredStore) ConsumedTestMocks() []*models.Mock { return s.answered }
 func missReport(t *testing.T, store integrations.MockMemDb, req string) *models.MockMismatchReport {
 	t.Helper()
 	app, proxySide := net.Pipe()
-	defer app.Close()
+	defer func() { _ = app.Close() }()
 	go func() {
 		if _, err := app.Read(make([]byte, 1)); err == nil {
 			_ = app.Close()
