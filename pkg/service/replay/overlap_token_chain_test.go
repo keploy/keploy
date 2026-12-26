@@ -651,7 +651,7 @@ func TestOverlapTokenChain_RunTestSet_PostResponseAsyncAuditNotSwapped(t *testin
 	}
 }
 
-// TestOverlapTokenChain_EverydayWordsHostsTablesExcluded proves INBOX 04:53 #3
+// TestOverlapTokenChain_EverydayWordsHostsTablesExcluded proves that
 // everyday words, hostnames, SQL table/column identifiers, status
 // words, structural headers, and startup/session-cached tokens NEVER act as
 // Step (2b) proof.
@@ -1469,10 +1469,143 @@ func TestOverlapTokenChain_RunTestSet_EarlierNeighbourNoMappings(t *testing.T) {
 			"tok0663ead7cbbc5b",
 			"550e8400-e29b-41d4-a716-446655440000",
 			"sk_live_7f8e9d0c1b2a3f4e",
+			"ab12cdef",
+			"12abc345",
+			"12xyz345",
+			"ord-8f3a9c1d",
 		} {
 			if isOverlapTokenExcluded(realTok) {
 				t.Fatalf("real token %q was wrongly excluded", realTok)
 			}
+		}
+	})
+
+	// An exclusive pre-overlap recording (!mockUncertain) in the same
+	// exact group MUST NOT be reordered behind a later overlapping
+	// token-proven recording.
+	t.Run("exclusive_pre_overlap_not_reordered_behind_token_proven", func(t *testing.T) {
+		tOut := &models.TestCase{
+			Name:     "test-1",
+			Kind:     models.HTTP,
+			HTTPReq:  models.HTTPReq{Method: models.Method("GET"), URL: "http://app.local/ask?k=1", Timestamp: ms(0)},
+			HTTPResp: models.HTTPResp{StatusCode: 200, Body: `{"done":"outer"}`, Timestamp: ms(400)},
+		}
+		tNbr := &models.TestCase{
+			Name:     "test-2",
+			Kind:     models.HTTP,
+			HTTPReq:  models.HTTPReq{Method: models.Method("GET"), URL: "http://app.local/ask?k=2", Timestamp: ms(80)},
+			HTTPResp: models.HTTPResp{StatusCode: 200, Body: `{"done":"nbr"}`, Timestamp: ms(200)},
+		}
+		mocks := []*models.Mock{
+			// Exclusive pre-overlap call of tOut (outside tNbr [80,200]): !mockUncertain.
+			mk("mock-1-excl", "/oschain_w", `{"ref":"","sku":"sku-1"}`, `{"answer":"tok1111aaaa2222"}`, ms(20), ms(25)),
+			// Overlapping call of tNbr.
+			mk("mock-nbr", "/oschain_w", `{"ref":"","sku":"sku-1"}`, `{"answer":"`+tokNbr+`"}`, ms(90), ms(95)),
+			// Overlapping call of tOut, token-proven via mock-3-anchor at [350,355].
+			mk("mock-2-tok", "/oschain_w", `{"ref":"","sku":"sku-1"}`, `{"answer":"`+tokOut+`"}`, ms(100), ms(105)),
+			mk("mock-3-anchor", "/oschain_w", `{"ref":"`+tokOut+`","sku":"sku-1"}`, `{"done":"outer"}`, ms(350), ms(355)),
+		}
+		cases := []*models.TestCase{tOut, tNbr}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidatesWithCounts("test-set-0", cases, nil, true, nil, mocks)
+
+		if gotOwner := p.overlap.forcedOwnerOf(2); gotOwner != 0 || !p.overlap.isForcedToken(2) {
+			t.Fatalf("expected mock-2-tok (idx 2) token-forced to tOut (0), got owner=%d isForcedToken=%v",
+				gotOwner, p.overlap.isForcedToken(2))
+		}
+		p.noteOverlapBegin(tOut.Name)
+		cands := p.overlapCandidatesFor(tOut.Name)
+		if len(cands) < 3 || cands[0] != "mock-1-excl" || cands[1] != "mock-2-tok" || cands[2] != "mock-3-anchor" {
+			t.Fatalf("exclusive pre-overlap mock-1-excl reordered behind token-proven mock-2-tok: got %v", cands)
+		}
+	})
+
+	// If an exact group has a non-unplanned second recording planned to
+	// wIdx (who == wIdx) alongside a token-proven recording for wIdx, the
+	// planned recording MUST NOT be dropped from out.
+	t.Run("planned_second_call_not_dropped_when_token_proven_in_same_exact_group", func(t *testing.T) {
+		tOut := &models.TestCase{
+			Name:     "test-1",
+			Kind:     models.HTTP,
+			HTTPReq:  models.HTTPReq{Method: models.Method("GET"), URL: "http://app.local/ask?k=1", Timestamp: ms(0)},
+			HTTPResp: models.HTTPResp{StatusCode: 200, Body: `{"done":"outer"}`, Timestamp: ms(400)},
+		}
+		tNbr := &models.TestCase{
+			Name:     "test-2",
+			Kind:     models.HTTP,
+			HTTPReq:  models.HTTPReq{Method: models.Method("GET"), URL: "http://app.local/ask?k=2", Timestamp: ms(80)},
+			HTTPResp: models.HTTPResp{StatusCode: 200, Body: `{"done":"nbr"}`, Timestamp: ms(200)},
+		}
+		mocks := []*models.Mock{
+			mk("mock-1-planned", "/oschain_w", `{"ref":"","sku":"sku-1"}`, `{"answer":"tok1111aaaa2222"}`, ms(90), ms(95)),
+			mk("mock-2-tok", "/oschain_w", `{"ref":"","sku":"sku-1"}`, `{"answer":"`+tokOut+`"}`, ms(100), ms(105)),
+			mk("mock-3-anchor", "/oschain_w", `{"ref":"`+tokOut+`","sku":"sku-1"}`, `{"done":"outer"}`, ms(350), ms(355)),
+		}
+		cases := []*models.TestCase{tOut, tNbr}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidatesWithCounts("test-set-0", cases, nil, true, nil, mocks)
+
+		// Simulate a planned (non-unplanned) exact group where mock-1-planned
+		// has exactPlanned[0] == 0 (wIdx == tOut) while mock-2-tok is token-forced.
+		op := p.overlap
+		eg0 := op.mockExactGroup[0]
+		op.exactGroups[eg0].unplanned = false
+		op.exactDirty[eg0] = false
+		op.exactPlanned[0] = 0
+
+		p.noteOverlapBegin(tOut.Name)
+		cands := p.overlapCandidatesFor(tOut.Name)
+		foundPlanned := false
+		for _, c := range cands {
+			if c == "mock-1-planned" {
+				foundPlanned = true
+				break
+			}
+		}
+		if !foundPlanned {
+			t.Fatalf("planned mock-1-planned (who == wIdx) was silently dropped from candidates: got %v", cands)
+		}
+	})
+
+	// Set-wide inbound token collection must use per-test scratch maps so
+	// > 2048 distinct inbound tokens across many tests never abort the index.
+	t.Run("inbound_tokens_across_many_tests_not_capped_at_2048", func(t *testing.T) {
+		const nTests = 300
+		allTests := make([]*models.TestCase, 0, nTests)
+		winEnds := make([]int64, 0, nTests)
+		for i := 0; i < nTests; i++ {
+			var sb strings.Builder
+			sb.WriteString(`{"ids":[`)
+			for k := 0; k < 10; k++ {
+				if k > 0 {
+					sb.WriteByte(',')
+				}
+				fmt.Fprintf(&sb, `"id%04d%02da1b2c3d4"`, i, k)
+			}
+			sb.WriteString(`]}`)
+			st := ms(float64(i * 100))
+			en := ms(float64(i*100 + 50))
+			allTests = append(allTests, &models.TestCase{
+				Name:     fmt.Sprintf("test-%d", i+1),
+				Kind:     models.HTTP,
+				HTTPReq:  models.HTTPReq{Method: models.Method("POST"), URL: "/batch", Body: sb.String(), Timestamp: st},
+				HTTPResp: models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`, Timestamp: en},
+			})
+			winEnds = append(winEnds, en.UnixNano())
+		}
+		dummy := mk("mock-dummy", "/oschain_w", `{"ref":"","sku":"sku-1"}`, `{"answer":"`+tokOut+`"}`, ms(10), ms(15))
+		set := newOverlapTokenChainSet(allTests, winEnds, []*models.Mock{dummy}, []bool{false}, nil)
+		if set.Aborted() {
+			t.Fatalf("3000 inbound tokens across 300 tests wrongly aborted set: reason=%q", set.FallbackReason())
+		}
+		if len(set.inboundTokens) < 3000 {
+			t.Fatalf("inboundTokens len=%d, want >= 3000", len(set.inboundTokens))
 		}
 	})
 }

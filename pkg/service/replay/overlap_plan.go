@@ -2570,6 +2570,9 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			}
 		}
 	}
+	deferUnforcedTo2a := func(i int, egID, who int32) bool {
+		return egHasTokenForWin[egID] && who < 0 && i < len(op.mockUncertain) && op.mockUncertain[i]
+	}
 
 	var n1, n2a, n2b, n2bForcedSoft, n2bForcedHard int
 	for i := startIdx; i < endIdx; i++ {
@@ -2640,7 +2643,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if repeatedExact {
 				who = op.exactPlanned[i]
 			}
-			inPass1 := !egHasTokenForWin[egID] && op.inPass1Locked(gID, wIdx, int32(i), repeatedExact, who)
+			inPass1 := !deferUnforcedTo2a(i, egID, who) && op.inPass1Locked(gID, wIdx, int32(i), repeatedExact, who)
 			switch {
 			case inPass1:
 				n1++
@@ -2753,7 +2756,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if repeatedExact {
 				who = op.exactPlanned[i]
 			}
-			if !egHasTokenForWin[egID] && op.inPass1Locked(gID, wIdx, int32(i), repeatedExact, who) {
+			if !deferUnforcedTo2a(i, egID, who) && op.inPass1Locked(gID, wIdx, int32(i), repeatedExact, who) {
 				out = append(out, op.mocks[i].name)
 			}
 		}
@@ -2787,7 +2790,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				if repeatedExact {
 					who = op.exactPlanned[i]
 				}
-				if (egHasTokenForWin[egID] || !op.inPass1Locked(gID, wIdx, int32(i), repeatedExact, who)) && (who < 0 || op.finished[who]) {
+				if (deferUnforcedTo2a(i, egID, who) || !op.inPass1Locked(gID, wIdx, int32(i), repeatedExact, who)) && (who < 0 || op.finished[who]) {
 					out = append(out, op.mocks[i].name)
 				}
 				continue

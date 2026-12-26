@@ -136,6 +136,7 @@ func newOverlapTokenChainSet(
 		workLeft:         overlapTokenMaxWorkSteps,
 	}
 	bytesLeft := overlapTokenMaxSetBytes
+	inbScratch := make(map[string]struct{}, 32)
 	respScratch := make(map[string]struct{}, 64)
 
 	// 1. Index every test's inbound request (excluded values) AND recorded
@@ -149,8 +150,16 @@ func newOverlapTokenChainSet(
 		if tc == nil {
 			return abortedTokenChainSet("token_chain_incomplete_payload")
 		}
-		if reason := extractInboundTestRequestTokens(tc, s.inboundTokens, &bytesLeft); reason != "" {
+		clear(inbScratch)
+		if reason := extractInboundTestRequestTokens(tc, inbScratch, &bytesLeft); reason != "" {
 			return abortedTokenChainSet(reason)
+		}
+		s.workLeft -= len(inbScratch)
+		if s.workLeft <= 0 {
+			return abortedTokenChainSet("token_chain_work_bound")
+		}
+		for tok := range inbScratch {
+			s.inboundTokens[tok] = struct{}{}
 		}
 		clear(respScratch)
 		if reason := extractTestResponseTokens(tc, respScratch, &bytesLeft); reason != "" {
@@ -375,7 +384,7 @@ func (s *OverlapTokenChainSet) ResolveRound(roundCalls []OverlapTokenChainRoundC
 						if fitW == owner {
 							continue
 						}
-						if fitW >= 0 && fitW < len(s.winEnds) && b.reqAt > s.winEnds[fitW] {
+						if fitW >= 0 && fitW < len(s.winEnds) && (b.reqAt > s.winEnds[fitW] || b.resAt > s.winEnds[fitW]) {
 							afterOtherEndOutsideKind = true
 							break
 						}
@@ -1639,11 +1648,17 @@ func looksLikeOverlapGeneratedToken(low string) bool {
 			return true
 		}
 		// Single high-entropy alphanumeric segment (e.g. ObjectId, ULID, hex,
-		// base64url/nanoid token): require >= 3 letter/digit transitions (so
-		// numbered machine names like "server01a" or "region12east" with 2
-		// transitions are rejected) or a >= 12-char mixed hex string with >= 3 digits.
+		// base64url/nanoid token): accept >= 3 letter/digit transitions,
+		// mixed hex with >= 2 transitions (e.g. 8-char UUID prefix "ab12cdef"),
+		// digit-leading or >= 16-char segments with >= 2 transitions, or
+		// >= 12-char mixed hex with >= 3 digits (rejecting letter-leading
+		// non-hex machine names like "server01a" or "region12east").
+		startsWithDigit := seg[0] >= '0' && seg[0] <= '9'
 		if len(seg) >= 8 && letters >= 2 && digits >= 2 {
-			if transitions >= 3 || (allHex && len(seg) >= 12 && digits >= 3) {
+			if transitions >= 3 ||
+				(allHex && transitions >= 2) ||
+				(transitions >= 2 && (startsWithDigit || len(seg) >= 16)) ||
+				(allHex && len(seg) >= 12 && digits >= 3) {
 				return true
 			}
 		}
@@ -1652,7 +1667,7 @@ func looksLikeOverlapGeneratedToken(low string) bool {
 			mixedSegDigits += digits
 		}
 	}
-	// Multi-segment mixed hex code such as "tok-a1b2-c3d4" or "ab12-cd34-ef56"
+	// Multi-segment mixed hex code such as "tok-a1b2-c3d4" or "a1b2-c3d4"
 	// (rejecting machine names like "rack12-node03", "k8s-node12", "db01-web02").
 	return mixedSegs >= 2 && mixedSegDigits >= 3
 }
