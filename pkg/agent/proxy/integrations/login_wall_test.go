@@ -518,7 +518,11 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 		idx := integrations.LoginWallIndexFor(mm, models.HTTP)
 
 		for _, tc := range mustLinkHTTP {
-			if !idx.SameCookieLogin(host, tc.c1, tc.c2) {
+			checkHost := host
+			if tc.name == "host_named_login_no_path" {
+				checkHost = "login.example.com"
+			}
+			if !idx.SameCookieLogin(checkHost, tc.c1, tc.c2) {
 				t.Errorf("HTTP %s (%s %s) MUST keep cookie renewal link (%s <-> %s)", tc.name, tc.method, tc.url, tc.c1, tc.c2)
 			}
 		}
