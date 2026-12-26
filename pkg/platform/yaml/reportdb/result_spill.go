@@ -498,9 +498,14 @@ func hydrateRowBodiesReader(sr *spillSeqReader, ref bodyRef, dst *models.TestRes
 }
 
 type verdictEntry struct {
-	testCaseID string
-	status     models.TestStatus
-	unsent     bool
+	testCaseID    string
+	status        models.TestStatus
+	unsent        bool
+	callUnmatched bool
+}
+
+func isCallUnmatchedFailure(r *models.TestResult) bool {
+	return r != nil && r.Status == models.TestStatusFailed && slices.Contains(r.FailureInfo.Category, models.CallUnmatched)
 }
 
 // isUnsentTestResult reports whether r was never sent to the application
@@ -845,9 +850,10 @@ func (b *resultBucket) append(r *models.TestResult, threshold int64, allowStartS
 	b.refs = append(b.refs, ref)
 	if b.verdictsSynced {
 		b.verdicts = append(b.verdicts, verdictEntry{
-			testCaseID: row.TestCaseID,
-			status:     row.Status,
-			unsent:     isUnsentTestResult(&row),
+			testCaseID:    row.TestCaseID,
+			status:        row.Status,
+			unsent:        isUnsentTestResult(&row),
+			callUnmatched: isCallUnmatchedFailure(&row),
 		})
 	}
 
@@ -913,9 +919,10 @@ func (b *resultBucket) takeStaged(testCaseID string) {
 	b.refs = append(b.refs, entry.ref)
 	if b.verdictsSynced {
 		b.verdicts = append(b.verdicts, verdictEntry{
-			testCaseID: entry.row.TestCaseID,
-			status:     entry.row.Status,
-			unsent:     isUnsentTestResult(&entry.row),
+			testCaseID:    entry.row.TestCaseID,
+			status:        entry.row.Status,
+			unsent:        isUnsentTestResult(&entry.row),
+			callUnmatched: isCallUnmatchedFailure(&entry.row),
 		})
 	}
 }
@@ -1045,13 +1052,31 @@ func (b *resultBucket) mustPassVerdicts() (failedIDs, passedIDs, deletableIDs, u
 	return failedIDs, passedIDs, deletableIDs, unsentIDs
 }
 
+func (b *resultBucket) hasCallUnmatchedFailure() bool {
+	if !b.verdictsSynced {
+		for i := range b.mem {
+			if isCallUnmatchedFailure(&b.mem[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, v := range b.verdicts {
+		if v.callUnmatched {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *resultBucket) updateVerdictsFromResults(results []models.TestResult) {
 	verdicts := make([]verdictEntry, len(results))
 	for i := range results {
 		verdicts[i] = verdictEntry{
-			testCaseID: results[i].TestCaseID,
-			status:     results[i].Status,
-			unsent:     isUnsentTestResult(&results[i]),
+			testCaseID:    results[i].TestCaseID,
+			status:        results[i].Status,
+			unsent:        isUnsentTestResult(&results[i]),
+			callUnmatched: isCallUnmatchedFailure(&results[i]),
 		}
 	}
 	b.verdicts = verdicts
@@ -1456,6 +1481,30 @@ func (fe *TestReport) snapshotNonEmptyBucket(testRunID, testSetID string) (*buck
 		return nil, false
 	}
 	return bucket.snapshot(fe.Logger), true
+}
+
+// HasCallUnmatchedFailure reports whether any failed test case in
+// (testRunID, testSetID) carries models.CallUnmatched without hydrating
+// spilled payloads.
+func (fe *TestReport) HasCallUnmatchedFailure(_ context.Context, testRunID, testSetID string) (bool, error) {
+	fe.m.Lock()
+	defer fe.m.Unlock()
+
+	testRun, ok := fe.tests[testRunID]
+	if !ok {
+		return false, fmt.Errorf("%s found no test results for test report with id: %s", utils.Emoji, testRunID)
+	}
+	bucket, ok := testRun[testSetID]
+	if !ok {
+		return false, fmt.Errorf("%s found no test results for test set with id: %s", utils.Emoji, testSetID)
+	}
+	return bucket.hasCallUnmatchedFailure(), nil
+}
+
+// SyncTestCaseVerdicts updates the bucket's in-memory verdicts from shallow or
+// post-reconciliation TestResult rows without clearing spilled payloads.
+func (fe *TestReport) SyncTestCaseVerdicts(testRunID, testSetID string, results []models.TestResult) {
+	fe.syncBucketVerdicts(testRunID, testSetID, results)
 }
 
 func (fe *TestReport) syncBucketVerdicts(testRunID, testSetID string, results []models.TestResult) {

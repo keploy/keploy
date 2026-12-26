@@ -1691,3 +1691,101 @@ func TestAppendIndentedJSONMatchesStdlibIndent(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncTestCaseVerdictsAndCallUnmatchedPreserveSpilledBodies(t *testing.T) {
+	ctx := context.Background()
+	reportsDir := t.TempDir()
+	db := New(zap.NewNop(), reportsDir, "", yaml.FormatYAML)
+	db.SpillThresholdBytes = 1024
+	defer func() { _ = db.Close() }()
+
+	const runID, setID = "run-strict-sync", "set-overlap"
+	db.EnableResultSpill(runID, setID)
+
+	bigBodyA := strings.Repeat("A", 4096)
+	bigBodyB := strings.Repeat("B", 4096)
+	row1 := models.TestResult{
+		Kind:       models.HTTP,
+		Name:       setID,
+		TestCaseID: "test-1",
+		Status:     models.TestStatusPassed,
+		Res:        models.HTTPResp{StatusCode: 200, Body: bigBodyA},
+	}
+	row2 := models.TestResult{
+		Kind:       models.HTTP,
+		Name:       setID,
+		TestCaseID: "test-2",
+		Status:     models.TestStatusPassed,
+		Res:        models.HTTPResp{StatusCode: 200, Body: bigBodyB},
+	}
+	if err := db.InsertTestCaseResult(ctx, runID, setID, &row1); err != nil {
+		t.Fatalf("InsertTestCaseResult(1): %v", err)
+	}
+	if err := db.InsertTestCaseResult(ctx, runID, setID, &row2); err != nil {
+		t.Fatalf("InsertTestCaseResult(2): %v", err)
+	}
+
+	hasUnmatched, err := db.HasCallUnmatchedFailure(ctx, runID, setID)
+	if err != nil || hasUnmatched {
+		t.Fatalf("initial HasCallUnmatchedFailure = (%v, %v), want (false, nil)", hasUnmatched, err)
+	}
+
+	shallow, attach, release, err := db.GetTestCaseResultsShallow(ctx, runID, setID)
+	if err != nil {
+		t.Fatalf("GetTestCaseResultsShallow: %v", err)
+	}
+	defer release()
+	if len(shallow) != 2 {
+		t.Fatalf("shallow len = %d, want 2", len(shallow))
+	}
+
+	// Simulate post-loop verdict flip (overlap / unmatched call) on shallow rows.
+	shallow[1].Status = models.TestStatusFailed
+	shallow[1].FailureInfo.Category = []models.FailureCategory{models.CallUnmatched}
+	db.SyncTestCaseVerdicts(runID, setID, shallow)
+
+	failedIDs, passedIDs, err := db.GetTestCaseVerdictIDs(ctx, runID, setID)
+	if err != nil {
+		t.Fatalf("GetTestCaseVerdictIDs: %v", err)
+	}
+	if len(failedIDs) != 1 || failedIDs[0] != "test-2" || len(passedIDs) != 1 || passedIDs[0] != "test-1" {
+		t.Fatalf("verdicts = failed %v passed %v, want [test-2] [test-1]", failedIDs, passedIDs)
+	}
+	hasUnmatched, err = db.HasCallUnmatchedFailure(ctx, runID, setID)
+	if err != nil || !hasUnmatched {
+		t.Fatalf("post-sync HasCallUnmatchedFailure = (%v, %v), want (true, nil)", hasUnmatched, err)
+	}
+
+	// Spilled bodies must remain intact in both GetTestCaseResults and streamed InsertReport.
+	full, err := db.GetTestCaseResults(ctx, runID, setID)
+	if err != nil {
+		t.Fatalf("GetTestCaseResults: %v", err)
+	}
+	if len(full) != 2 || full[0].Res.Body != bigBodyA || full[1].Res.Body != bigBodyB {
+		t.Fatalf("spilled bodies lost after SyncTestCaseVerdicts")
+	}
+	if full[1].Status != models.TestStatusFailed {
+		t.Fatalf("full[1].Status = %v, want FAILED", full[1].Status)
+	}
+
+	rep := &models.TestReport{
+		Version: models.GetVersion(),
+		Name:    setID + "-report",
+		Status:  string(models.TestSetStatusFailed),
+		Success: 1,
+		Failure: 1,
+		Total:   2,
+		TestSet: setID,
+		Tests:   shallow,
+	}
+	if err := db.InsertReport(attach(ctx), runID, setID, rep); err != nil {
+		t.Fatalf("InsertReport: %v", err)
+	}
+	readBack, err := db.GetReport(ctx, runID, setID)
+	if err != nil {
+		t.Fatalf("GetReport: %v", err)
+	}
+	if len(readBack.Tests) != 2 || readBack.Tests[0].Res.Body != bigBodyA || readBack.Tests[1].Res.Body != bigBodyB {
+		t.Fatalf("streamed report lost spilled bodies after SyncTestCaseVerdicts")
+	}
+}

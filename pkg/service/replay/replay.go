@@ -7261,10 +7261,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		depMissingTests,
 	)
 	if overlapMutated && r.reportDB != nil {
-		r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
-		for i := range testCaseResults {
-			if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
-				utils.LogError(r.logger, insErr, "failed to sync updated test result after overlap unconsumed reconciliation")
+		if usedShallow {
+			if syncer, ok := r.reportDB.(interface {
+				SyncTestCaseVerdicts(string, string, []models.TestResult)
+			}); ok {
+				syncer.SyncTestCaseVerdicts(testRunID, testSetID, testCaseResults)
+			}
+		} else {
+			r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
+			for i := range testCaseResults {
+				if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
+					utils.LogError(r.logger, insErr, "failed to sync updated test result after overlap unconsumed reconciliation")
+				}
 			}
 		}
 	}
@@ -7371,10 +7379,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// read, failedTCsBySetID/passedTCsBySetID, flakiness checks, and
 			// --must-pass all observe the post-loop FAILED verdicts.
 			if r.reportDB != nil {
-				r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
-				for i := range testCaseResults {
-					if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
-						utils.LogError(r.logger, insErr, "failed to sync updated test result after mock mismatch verdict")
+				if usedShallow {
+					if syncer, ok := r.reportDB.(interface {
+						SyncTestCaseVerdicts(string, string, []models.TestResult)
+					}); ok {
+						syncer.SyncTestCaseVerdicts(testRunID, testSetID, testCaseResults)
+					}
+				} else {
+					r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
+					for i := range testCaseResults {
+						if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
+							utils.LogError(r.logger, insErr, "failed to sync updated test result after mock mismatch verdict")
+						}
 					}
 				}
 			}

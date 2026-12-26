@@ -201,7 +201,7 @@ func TestFailureStoreDNSMissesDoNotUseBudgetOrPrintOnPassingRun(t *testing.T) {
 		passedTCsBySetID:     map[string][]string{"test-set-0": {"test-0"}},
 		failedTCsBySetID:     map[string][]string{},
 	}
-	r.emitRunMismatches(true, 0)
+	r.emitRunMismatches(true, 0, false)
 
 	if console.Len() != 0 {
 		t.Fatalf("passing run with DNS misses printed console output:\n%s", console.String())
@@ -446,7 +446,7 @@ func TestUnmadeCalls_3000PassingTestsLateKafkaProduceNoFalseWarning(t *testing.T
 		passedTCsBySetID:     map[string][]string{"test-set-0": passedIDs},
 		failedTCsBySetID:     map[string][]string{},
 	}
-	r.emitRunMismatches(true, 0)
+	r.emitRunMismatches(true, 0, false)
 
 	if logs.Len() != 0 {
 		t.Fatalf("passing run with 3000 late-consumed Kafka produces logged %d warning(s): %v", logs.Len(), logs.All())
