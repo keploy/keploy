@@ -158,6 +158,9 @@ func MatchTableNameVerdict(recName, liveName string, opts Options) (Verdict, str
 	if recName == liveName {
 		return VerdictAppMinted, ""
 	}
+	if opts.MockReplay {
+		return VerdictDifferent, "mock_replay_exact"
+	}
 	if recName == "" || liveName == "" {
 		return VerdictDifferent, "table_name_diff"
 	}
@@ -2543,6 +2546,9 @@ func equalByteSlice(a, b []byte) bool {
 // delimiter-bounded prefix and/or suffix whose remaining differing middle is a
 // valid current rounded date/hour/minute/month/year bucket matching (RecordedAt, Now).
 func MatchDelimitedRoundedTimeBucket(a, b string, opts Options, isIdent bool) bool {
+	if opts.MockReplay {
+		return false
+	}
 	v, _ := matchDelimitedRoundedTimeBucketVerdict(a, b, opts, isIdent)
 	return v == VerdictAppMinted
 }

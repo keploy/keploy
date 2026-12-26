@@ -184,6 +184,14 @@ type Options struct {
 	// "room.K7P2QX" or "otp_xkqd42" keep B1 short-code matching.
 	SQLName bool
 
+	// MockReplay, when true, marks a `keploy mock replay` session (set from
+	// the session via integrations.MockReplaySession, never from an env var).
+	// Under MockReplay every differing value is refused (no app-minted
+	// acceptance, no unclear verdict, no rotated credential/header, no
+	// clock-distance or table-name relaxation), leaving exact equality plus
+	// learned/marked noise handled by callers.
+	MockReplay bool
+
 	// IsKnownValue, when non-nil, reports whether v came "from outside" (the
 	// open test's own inbound request or any recorded answer). Checked in ONE
 	// place for EVERY kind on both recVal and liveVal (and inner wrapped IDs).
@@ -398,7 +406,7 @@ func (o Options) IsInboundPairMatch(rec, live string) bool {
 }
 
 func (o Options) classifyInboundPairMatch(rec, live string) inboundPairMatchKind {
-	if o.IsInboundPair == nil || rec == "" || live == "" || rec == live {
+	if o.MockReplay || o.IsInboundPair == nil || rec == "" || live == "" || rec == live {
 		return inboundPairNone
 	}
 	// Size guard BEFORE hashing so multi-MB values never reach SHA-256.
@@ -851,6 +859,9 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
+	if opts.MockReplay {
+		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
 	// Constant-time size guard at the very top: no dynamic class accepts values
 	// over MaxJWTLen (16 KiB), so multi-MB fields never trigger lower-casing,
 	// KnownSet lookups, or time.Parse error-string copies.
@@ -907,7 +918,7 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 // tokens, long hex tokens, JWTs, Snowflakes), and Rule 4 (exact IBANs, MD5s,
 // digests, SHAs, counting/v3/v5 UUIDs, old entity IDs, words, versions).
 func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
-	if recVal == "" || liveVal == "" || recVal == liveVal {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
 		return KindNone, false
 	}
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
@@ -1122,7 +1133,7 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 // - ANY OTHER HEADER (X-Amz-Target, Host, X-Tenant-Id, X-Amz-Content-Sha256,
 // X-Goog-Request-Params, etc.) is exact and returns (KindNone, false).
 func MatchHeader(headerName, recVal, liveVal string, opts Options) (Kind, bool) {
-	if recVal == "" || liveVal == "" || recVal == liveVal {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
 		return KindNone, false
 	}
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
@@ -1211,7 +1222,7 @@ func MatchHeader(headerName, recVal, liveVal string, opts Options) (Kind, bool) 
 // - Other credential headers (x-api-key, x-auth-token, etc.): require token
 // shape (refusing viewer vs admin) or valid matching JWT.
 func MatchCredentialHeader(headerName, recVal, liveVal string, opts Options) bool {
-	if recVal == "" || liveVal == "" || recVal == liveVal {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
 	}
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
@@ -5972,6 +5983,9 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return VerdictDifferent, KindNone, ""
 	}
+	if opts.MockReplay {
+		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
 	// (1a) Templatized inbound request pair (whole or composite): strong pairs
 	// (UUIDs, tokens, long IDs >= 6 chars) stay VerdictAppMinted / KindID;
 	// weak pairs (plain number < 6 digits, plain word, or < 6 chars) return
@@ -7537,6 +7551,9 @@ func FormatDateArray(arr []any) (string, bool) {
 // length >= 4) and judged once via MatchFieldValueVerdict. Returns
 // matched=false when either side is not a valid date array.
 func MatchDateArrayVerdict(rec, live []any, opts Options) (Verdict, Kind, string, bool) {
+	if opts.MockReplay {
+		return VerdictDifferent, KindNone, "", false
+	}
 	ry, rmo, rd, rh, rmi, rsec, rnsec, rn, ok1 := parseDateArrayParts(rec)
 	if !ok1 {
 		return VerdictDifferent, KindNone, "", false
