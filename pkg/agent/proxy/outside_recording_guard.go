@@ -1,10 +1,23 @@
 package proxy
 
 import (
+	"time"
+
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
 )
+
+func (m *MockManager) firstWindowStartLockFree() time.Time {
+	if m == nil {
+		return time.Time{}
+	}
+	if p := m.firstWindowStartAtomic.Load(); p != nil {
+		return *p
+	}
+	return time.Time{}
+}
 
 // IsOutsideEveryTestRecording implements
 // integrations.OutsideEveryTestRecordingChecker on MockManager using its
@@ -20,6 +33,14 @@ func (m *MockManager) IsOutsideEveryTestRecording(mk *models.Mock) bool {
 func (m *MockManager) isOutsideEveryTestRecordingIn(v *exactView, mk *models.Mock) bool {
 	if m == nil || mk == nil {
 		return false
+	}
+	// Stale recording from an earlier staging set (e.g. a parser index still
+	// holding a mock from set A after set B was staged): never classify it as
+	// an outside recording of the current set.
+	if mk.TestModeInfo.StagedSet != 0 {
+		if curGen := m.setGen.Load(); curGen != 0 && mk.TestModeInfo.StagedSet != curGen {
+			return false
+		}
 	}
 	name := mk.Name
 	// 1. Owned by the open test's view (including a recording moved in from
@@ -95,7 +116,7 @@ func (m *MockManager) isOutsideEveryTestRecordingIn(v *exactView, mk *models.Moc
 			return true
 		}
 	}
-	firstStart := m.FirstTestWindowStart()
+	firstStart := m.firstWindowStartLockFree()
 	if !firstStart.IsZero() {
 		if place := models.PlaceOf(mk); !place.IsZero() && place.Before(firstStart) {
 			return true
@@ -115,16 +136,25 @@ func (m *MockManager) isOutsideEveryTestRecordingIn(v *exactView, mk *models.Moc
 	if lt == models.LifetimeSession || lt == models.LifetimeConnection {
 		return true
 	}
-	// Legacy SetUnFilteredMocks path with unset Lifetime (0) when no exact view,
-	// owner table, or test windows are installed: treat recordings staged in the
-	// unfiltered tree as outside-every-test (allowed while unused before the
-	// first test, refused afterward).
-	if v == nil && !hasWindows && firstStart.IsZero() && lt == 0 && !mk.TestModeInfo.IsFiltered {
-		m.treesMu.RLock()
-		unfiltered := m.unfiltered
-		m.treesMu.RUnlock()
-		if unfiltered != nil && unfiltered.findByKeyOrID(mk) != nil {
-			return true
+	// Mock replay without the SDK (no exact view, no owner table, no recorded
+	// test windows, no startup cutoff, and no test or scope has begun): no test
+	// exists in this run, so staged per-test-lifetime recordings belong to the
+	// outside phase rather than "another test". Legacy SetUnFilteredMocks with
+	// unset Lifetime (0) also classifies as outside while SetFilteredMocks with
+	// unset Lifetime (0) stays non-outside.
+	if v == nil && !hasWindows && firstStart.IsZero() && !m.HasAnyTestOrScopeFired() && !m.IsTestWindowActive() {
+		if lt == models.LifetimePerTest {
+			if startup := m.startupTree(); startup != nil && startup.findByKeyOrID(mk) != nil {
+				return true
+			}
+		}
+		if lt == 0 && !mk.TestModeInfo.IsFiltered {
+			m.treesMu.RLock()
+			unfiltered := m.unfiltered
+			m.treesMu.RUnlock()
+			if unfiltered != nil && unfiltered.findByKeyOrID(mk) != nil {
+				return true
+			}
 		}
 	}
 	return false
@@ -178,8 +208,11 @@ func (v *exactView) ownUsedInView(name string) bool {
 
 // IsRecordingUsed implements integrations.RecordingUsedChecker on MockManager.
 func (m *MockManager) IsRecordingUsed(mk *models.Mock) bool {
-	if m == nil || mk == nil || mk.Name == "" {
+	if m == nil || mk == nil {
 		return false
+	}
+	if mk.Name == "" {
+		return true
 	}
 	if v := m.activeReadView(); v != nil {
 		if v.test != "" && v.holds(mk.Name) {
@@ -206,11 +239,31 @@ func (m *MockManager) IsRecordingUsed(mk *models.Mock) bool {
 	return used
 }
 
+// SetStrictMockWindowOptedOut records whether the active test set opted out of
+// strict mock-window containment so the shared outside-recording guard leaves
+// legacy matching completely untouched.
+func (m *MockManager) SetStrictMockWindowOptedOut(optedOut bool) {
+	if m == nil {
+		return
+	}
+	m.strictMockWindowOptedOut.Store(optedOut)
+}
+
+// StrictMockWindowOptedOut implements
+// integrations.StrictMockWindowOptOutChecker on MockManager.
+func (m *MockManager) StrictMockWindowOptedOut() bool {
+	if m == nil {
+		return false
+	}
+	return m.strictMockWindowOptedOut.Load() || !pkg.IsStrictMockWindow(true)
+}
+
 var (
 	_ integrations.OpenTestChecker                  = (*MockManager)(nil)
 	_ integrations.OutsideEveryTestRecordingChecker = (*MockManager)(nil)
 	_ integrations.BeforeFirstTestChecker           = (*MockManager)(nil)
 	_ integrations.RecordingUsedChecker             = (*MockManager)(nil)
+	_ integrations.StrictMockWindowOptOutChecker    = (*MockManager)(nil)
 )
 
 // InOpenTest implements integrations.OpenTestChecker on heldScope pinned to
@@ -276,8 +329,11 @@ func (h *heldScope) BeforeFirstTest() bool {
 // IsRecordingUsed implements integrations.RecordingUsedChecker on heldScope
 // pinned to the call's held readView.
 func (h *heldScope) IsRecordingUsed(mk *models.Mock) bool {
-	if h == nil || h.MockManager == nil || mk == nil || mk.Name == "" {
+	if h == nil || h.MockManager == nil || mk == nil {
 		return false
+	}
+	if mk.Name == "" {
+		return true
 	}
 	if h.hidesName(mk.Name) {
 		return true
@@ -297,6 +353,8 @@ var (
 	_ integrations.OutsideEveryTestRecordingChecker = (*heldScope)(nil)
 	_ integrations.BeforeFirstTestChecker           = (*heldScope)(nil)
 	_ integrations.RecordingUsedChecker             = (*heldScope)(nil)
+	_ integrations.StrictMockWindowOptOutChecker    = (*heldScope)(nil)
+	_ integrations.StrictMockWindowOptOutChecker    = (*roundScope)(nil)
 )
 
 // InOpenTest implements integrations.OpenTestChecker on scopedMockDb so
@@ -391,8 +449,11 @@ func (s *scopedMockDb) BeforeFirstTest() bool {
 
 // IsRecordingUsed implements integrations.RecordingUsedChecker on scopedMockDb.
 func (s *scopedMockDb) IsRecordingUsed(mk *models.Mock) bool {
-	if s == nil || mk == nil || mk.Name == "" {
+	if s == nil || mk == nil {
 		return false
+	}
+	if mk.Name == "" {
+		return true
 	}
 	if s.passThrough() {
 		return integrations.IsRecordingUsed(s.MockMemDb, mk)
@@ -428,9 +489,25 @@ func (s *scopedMockDb) IsRecordingUsed(mk *models.Mock) bool {
 	return integrations.IsRecordingUsed(s.MockMemDb, mk)
 }
 
+// StrictMockWindowOptedOut implements
+// integrations.StrictMockWindowOptOutChecker on scopedMockDb.
+func (s *scopedMockDb) StrictMockWindowOptedOut() bool {
+	if s == nil {
+		return false
+	}
+	if !pkg.IsStrictMockWindow(true) {
+		return true
+	}
+	if c, ok := s.MockMemDb.(integrations.StrictMockWindowOptOutChecker); ok {
+		return c.StrictMockWindowOptedOut()
+	}
+	return false
+}
+
 var (
 	_ integrations.OpenTestChecker                  = (*scopedMockDb)(nil)
 	_ integrations.OutsideEveryTestRecordingChecker = (*scopedMockDb)(nil)
 	_ integrations.BeforeFirstTestChecker           = (*scopedMockDb)(nil)
 	_ integrations.RecordingUsedChecker             = (*scopedMockDb)(nil)
+	_ integrations.StrictMockWindowOptOutChecker    = (*scopedMockDb)(nil)
 )

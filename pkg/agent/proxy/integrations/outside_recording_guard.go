@@ -36,6 +36,27 @@ type RecordingUsedChecker interface {
 	IsRecordingUsed(mk *models.Mock) bool
 }
 
+// StrictMockWindowOptOutChecker is an optional MockMemDb capability reporting
+// whether the current test set opted out of strict mock-window containment
+// (test.strictMockWindow: false or KEPLOY_STRICT_MOCK_WINDOW=0). Such a set
+// keeps the legacy matching completely and bypasses this guard entrance.
+type StrictMockWindowOptOutChecker interface {
+	StrictMockWindowOptedOut() bool
+}
+
+func outsideGuardBypassed(db MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	if c, ok := db.(StrictMockWindowOptOutChecker); ok && c.StrictMockWindowOptedOut() {
+		return true
+	}
+	if sup, ok := db.(ExactMatchingSuppressedReader); ok && sup.ExactMatchingSuppressed() {
+		return true
+	}
+	return false
+}
+
 // IsOutsideEveryTestRecording reports whether mk is a recording from outside
 // every test on db (startup, pool, worker scope, between-test gap, or mapped
 // to no test). When db implements OutsideEveryTestRecordingChecker (such as
@@ -71,6 +92,19 @@ func outsideRecordingByLifetime(mk *models.Mock) bool {
 	}
 	lt := mk.TestModeInfo.Lifetime
 	return lt == models.LifetimeSession || lt == models.LifetimeConnection
+}
+
+func ownedByOpenTestForOutsideGuard(db MockMemDb, mk *models.Mock) bool {
+	if db == nil || mk == nil {
+		return false
+	}
+	if o, ok := db.(TestOwner); ok {
+		return o.OwnedByOpenTest(mk)
+	}
+	if r, ok := db.(OutsideEveryTestRecordingChecker); ok {
+		return !r.IsOutsideEveryTestRecording(mk)
+	}
+	return false
 }
 
 func inOpenTestForOutsideGuard(db MockMemDb) bool {
@@ -138,7 +172,7 @@ const outsideGuardKindZooKeeper models.Kind = "ZooKeeper"
 // strictly before the first test begins.
 func outsideGuardAllowsBootUsedRead(kind models.Kind) bool {
 	switch kind {
-	case models.REDIS, models.HTTP, models.HTTP2:
+	case models.REDIS, models.HTTP, models.HTTP2, models.GENERIC:
 		return true
 	default:
 		return false
@@ -149,10 +183,14 @@ func outsideGuardAllowsBootUsedRead(kind models.Kind) bool {
 // on db (spent through a delete door, kept for repeats, marked used through a
 // keeping door, or consumed in the outside-of-test pool). Safe on nil-embedded
 // MockMemDb test stubs: invokes only optional capability interfaces that are
-// not part of MockMemDb.
+// not part of MockMemDb. An unnamed recording (mk.Name == "") cannot be
+// tracked safely and is treated as used (fail closed).
 func IsRecordingUsed(db MockMemDb, mk *models.Mock) bool {
-	if db == nil || mk == nil || mk.Name == "" {
+	if db == nil || mk == nil {
 		return false
+	}
+	if mk.Name == "" {
+		return true
 	}
 	if r, ok := db.(RecordingUsedChecker); ok {
 		return r.IsRecordingUsed(mk)
@@ -197,16 +235,17 @@ func IsRecordingUsed(db MockMemDb, mk *models.Mock) bool {
 //	     v3.13.23); other kinds are allowed while UNUSED (!IsRecordingUsed);
 //	     once USED, only HTTP/1.1 with VerdictAppMinted stays allowed (non-app-
 //	     minted changed reads on used own HTTP/1.1 recordings are refused).
-//	   - Status-only writes (isWrite == true): markedNoise and VerdictAppMinted
-//	     stay allowed; non-app-minted changed writes are allowed except on
-//	     ZooKeeper.
+//	   - Status-only writes (isWrite == true): markedNoise, VerdictAppMinted,
+//	     and own changed writes stay allowed across all protocols (including
+//	     ZooKeeper content changes; path/key mismatches are passed as reads or
+//	     refused by the protocol parser).
 //
 //	C. Recording from OUTSIDE every test (outside == true):
 //	   - Reads (isWrite == false): markedNoise and moved KindTimestamp stay
 //	     allowed; strictly before the first test (!inOpenTest && BeforeFirstTest),
 //	     allowed only while UNUSED (!IsRecordingUsed), except Redis, HTTP/1.1,
-//	     and HTTP/2 (preserved as v3.13.23); everywhere else (ordinary gap,
-//	     mocks set, or inside an open test) REFUSED regardless of verdict.
+//	     HTTP/2, and Generic (preserved as v3.13.23); everywhere else (ordinary
+//	     gap, mocks set, or inside an open test) REFUSED regardless of verdict.
 //	   - Status-only writes (isWrite == true): markedNoise, VerdictAppMinted,
 //	     and calls strictly before the first test stay allowed; VerdictUnclear
 //	     and VerdictDifferent inside an open test or in an ordinary gap after
@@ -215,7 +254,14 @@ func IsRecordingUsed(db MockMemDb, mk *models.Mock) bool {
 //
 // Equal requests never reach this guard. Correlation/request headers (such as
 // X-Request-Id) are not request values and should not be passed through this
-// guard.
+// guard. Call holding no parser lock and not from inside a store walk.
+//
+// When db or mk is nil, returns true as a nil-safe fallback for minimal test
+// stubs; production callers must pass the held store and candidate mock.
+// When the active test set opted out of strict mock-window containment
+// (StrictMockWindowOptOutChecker) or relaxed exact matching after a PII-masked
+// answer (ExactMatchingSuppressedReader), returns true so legacy matching runs
+// untouched.
 func AllowOutsideRecordingChangedValueWithKind(
 	db MockMemDb,
 	mk *models.Mock,
@@ -231,8 +277,11 @@ func AllowOutsideRecordingChangedValueWithKind(
 	if mk == nil || db == nil {
 		return true
 	}
+	if outsideGuardBypassed(db) {
+		return true
+	}
 	inTest := inOpenTestForOutsideGuard(db)
-	own := inTest && OwnedByOpenTest(db, mk)
+	own := inTest && ownedByOpenTestForOutsideGuard(db, mk)
 	outside := IsOutsideEveryTestRecording(db, mk)
 	if !own && !outside {
 		return verdict == dynamicval.VerdictAppMinted &&
@@ -263,7 +312,7 @@ func AllowOutsideRecordingChangedValueWithKind(
 		return true
 	}
 	if own {
-		return mk.Kind != outsideGuardKindZooKeeper
+		return true
 	}
 	if !inTest && beforeFirstTestForOutside(db) {
 		return true
@@ -292,20 +341,32 @@ func beforeFirstTestForOutside(db MockMemDb) bool {
 // recorded value" fallback may serve candidate recording mk for a changed live
 // value on db:
 //
-// Allowed ONLY when BOTH conditions hold:
+// Allowed ONLY when ALL THREE conditions hold:
 //  1. The call is strictly before the first test (or test scope) has started
 //     in the current test set (never inside a test and never in an ordinary
-//     gap after a test has started); AND
-//  2. Candidate recording mk is still unused (neither spent through a delete
+//     gap after a test has started);
+//  2. Candidate recording mk is from outside every test on db
+//     (IsOutsideEveryTestRecording(db, mk) == true -- never another test's
+//     recording); AND
+//  3. Candidate recording mk is still unused (neither spent through a delete
 //     door nor marked used through an outside-pool keeping door).
 //
-// Fails closed (false) when db or mk is nil, when the staging moved, once any
-// test has started, or once mk has been used.
+// Call holding no parser lock and not from inside a store walk. Fails closed
+// (false) when db or mk is nil, when the staging moved, once any test has
+// started, when mk belongs to a test, or once mk has been used (unless the set
+// opted out of strict mock-window containment or relaxed exact matching after
+// a PII-masked answer).
 func AllowSingleRecordedOutsideValue(db MockMemDb, mk *models.Mock) bool {
 	if db == nil || mk == nil {
 		return false
 	}
+	if outsideGuardBypassed(db) {
+		return true
+	}
 	if !beforeFirstTestForOutside(db) {
+		return false
+	}
+	if !IsOutsideEveryTestRecording(db, mk) {
 		return false
 	}
 	return !IsRecordingUsed(db, mk)
