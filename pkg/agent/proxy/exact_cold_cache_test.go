@@ -216,10 +216,9 @@ func TestColdCacheReadPool_AbsentOwnersFailsClosed(t *testing.T) {
 }
 
 // TestColdCacheReadPool_ExclusionsAndDisallowedKinds verifies that the store
-// drops IsUndelivered, IsMessageDelivery, IsAsync, IsAsyncLane, and
-// IsProtocolPhase recordings, keeps non-excluded worker-scope READ recordings
-// eligible in ColdCacheReadPool, and returns ok=false for gRPC, Kafka, and
-// Pulsar kinds.
+// drops IsUndelivered, IsMessageDelivery, IsAsync, IsAsyncLane,
+// IsProtocolPhase, and worker-scope recordings, and returns ok=false for gRPC,
+// Kafka, and Pulsar kinds.
 func TestColdCacheReadPool_ExclusionsAndDisallowedKinds(t *testing.T) {
 	registerTestColdHTTPKeys(t)
 
@@ -244,7 +243,7 @@ func TestColdCacheReadPool_ExclusionsAndDisallowedKinds(t *testing.T) {
 	protoPhase := makeColdHTTPMock("mock-proto", url, "bad", base.Add(6*time.Second))
 	protoPhase.Spec.Metadata["type"] = "config"
 
-	workerMock := makeColdHTTPMock("mock-worker", url, "ok-worker", base.Add(7*time.Second))
+	workerMock := makeColdHTTPMock("mock-worker", url, "bad", base.Add(7*time.Second))
 
 	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
 	if err != nil {
@@ -282,12 +281,12 @@ func TestColdCacheReadPool_ExclusionsAndDisallowedKinds(t *testing.T) {
 	if !ok {
 		t.Fatal("ColdCacheReadPool(HTTP) = false, want true")
 	}
-	names := make([]string, len(set.Candidates))
-	for i, c := range set.Candidates {
-		names[i] = c.Name
-	}
-	if !slices.Equal(names, []string{"mock-worker", "mock-eligible"}) {
-		t.Fatalf("offered candidates = %v, want [mock-worker mock-eligible] (excluding undelivered/delivery/async/proto)", names)
+	if len(set.Candidates) != 1 || set.Candidates[0].Name != "mock-eligible" {
+		names := make([]string, len(set.Candidates))
+		for i, c := range set.Candidates {
+			names[i] = c.Name
+		}
+		t.Fatalf("offered candidates = %v, want only [mock-eligible]", names)
 	}
 	if disk.DiskLoads() != 0 {
 		t.Fatalf("DiskLoads = %d before Load(), want 0 (metadata-only filter)", disk.DiskLoads())
@@ -2474,225 +2473,4 @@ func TestColdCachePoolScoped_UnrecordedTestRefused(t *testing.T) {
 			t.Fatalf("recorded TestWarmCacheHit must keep cold-cache lookup: got ok=%v candidates=%v", got, set.Candidates)
 		}
 	})
-}
-
-// TestColdCacheReadPool_BetweenTestsAheadWorkerReadWhileTestOpen verifies at
-// the store layer (with a test open in MockManager) that an equal READ recorded
-// once between later tests (e.g. between tests 20 and 21) and staged in the
-// worker scope (SetColdCacheOwnersWithSource workers, ServeExactWorker, and
-// ServeExactBackground) is returned by ColdCacheReadPool while an earlier test
-// (test 5) is open, for both HTTP and MySQL kinds and across both the primary
-// ColdCacheSource and fallback RecordingSource paths, without consuming the
-// recording, while keeping Pivot priority ordering, MappedToOtherTest, and
-// ColdExcluded filtering intact.
-func TestColdCacheReadPool_BetweenTestsAheadWorkerReadWhileTestOpen(t *testing.T) {
-	registerTestColdHTTPKeys(t)
-	t.Cleanup(models.RegisterRequestKeys(models.MySQL, func(m *models.Mock) []string {
-		if m == nil || m.Kind != models.MySQL || m.Spec.Metadata == nil {
-			return nil
-		}
-		if q := m.Spec.Metadata["sql_key"]; q != "" {
-			return []string{"Q:" + q}
-		}
-		return nil
-	}))
-
-	makeColdMySQLMock := func(name, sqlKey string, at time.Time) *models.Mock {
-		return &models.Mock{
-			Version: "api.keploy.io/v1beta1",
-			Name:    name,
-			Kind:    models.MySQL,
-			Spec: models.MockSpec{
-				Metadata: map[string]string{
-					"type":    "mocks",
-					"sql_key": sqlKey,
-				},
-				ReqTimestampMock: at,
-				ResTimestampMock: at.Add(time.Millisecond),
-			},
-			TestModeInfo: models.TestModeInfo{
-				Lifetime:        models.LifetimePerTest,
-				LifetimeDerived: true,
-			},
-		}
-	}
-
-	base := time.Date(2026, 12, 27, 3, 0, 0, 0, time.UTC)
-	windows := make([]models.TestWindow, 0, 25)
-	order := make([]string, 0, 25)
-	for i := 1; i <= 25; i++ {
-		id := fmt.Sprintf("test-%d", i)
-		order = append(order, id)
-		start := base.Add(time.Duration(i*10) * time.Second)
-		windows = append(windows, models.TestWindow{
-			TestCase: id,
-			Start:    start,
-			End:      start.Add(5 * time.Second),
-		})
-	}
-	// Gap between test-2 [20s,25s] and test-3 [30s,35s] -> 27s.
-	gap2At := base.Add(27 * time.Second)
-	// Test-5 window is [50s,55s].
-	t5At := base.Add(52 * time.Second)
-	// Gap between test-20 [200s,205s] and test-21 [210s,215s] -> 207s.
-	gap20At := base.Add(207 * time.Second)
-
-	for _, tc := range []struct {
-		name           string
-		kind           models.Kind
-		useRecFallback bool
-		fromMapping    bool
-		withBackground bool
-	}{
-		{"http_primary_window_derived", models.HTTP, false, false, false},
-		{"http_primary_proven_bg_mapping", models.HTTP, false, true, true},
-		{"http_recording_source_fallback", models.HTTP, true, false, true},
-		{"mysql_primary_window_derived", models.MySQL, false, false, false},
-		{"mysql_primary_proven_bg", models.MySQL, false, true, true},
-		{"mysql_recording_source_fallback", models.MySQL, true, false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var ownT5, aheadGap20, sharedGap2, sharedGap20, excludedGap20 *models.Mock
-			var aheadKey, sharedKey string
-
-			if tc.kind == models.HTTP {
-				ownT5 = makeColdHTTPMock("mock-t5-own", "http://127.0.0.1:8097/own/1000005", "own-5", t5At)
-				aheadURL := "http://127.0.0.1:8097/own/2005890"
-				aheadKey = "GET " + aheadURL
-				aheadGap20 = makeColdHTTPMock("mock-gap20-ahead", aheadURL, "own-2005890", gap20At)
-
-				sharedURL := "http://127.0.0.1:8097/own/shared"
-				sharedKey = "GET " + sharedURL
-				sharedGap2 = makeColdHTTPMock("mock-gap2-shared", sharedURL, "v-gap2", gap2At)
-				sharedGap20 = makeColdHTTPMock("mock-gap20-shared", sharedURL, "v-gap20", gap20At.Add(time.Second))
-
-				excludedGap20 = makeColdHTTPMock("mock-gap20-undelivered", aheadURL, "bad", gap20At.Add(2*time.Second))
-				excludedGap20.MarkUndelivered()
-			} else {
-				ownT5 = makeColdMySQLMock("mock-t5-own", "SELECT value FROM own WHERE id=1000005", t5At)
-				aheadSQL := "SELECT value FROM own WHERE id=2005890"
-				aheadKey = "Q:" + aheadSQL
-				aheadGap20 = makeColdMySQLMock("mock-gap20-ahead", aheadSQL, gap20At)
-
-				sharedSQL := "SELECT value FROM own WHERE id=999999"
-				sharedKey = "Q:" + sharedSQL
-				sharedGap2 = makeColdMySQLMock("mock-gap2-shared", sharedSQL, gap2At)
-				sharedGap20 = makeColdMySQLMock("mock-gap20-shared", sharedSQL, gap20At.Add(time.Second))
-
-				excludedGap20 = makeColdMySQLMock("mock-gap20-undelivered", aheadSQL, gap20At.Add(2*time.Second))
-				excludedGap20.MarkUndelivered()
-			}
-
-			disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
-			if err != nil {
-				t.Fatalf("NewDiskMocksWithBudget: %v", err)
-			}
-			t.Cleanup(func() { _ = disk.Close() })
-			disk.SetIndexBudget(1 << 20)
-			for _, mk := range []*models.Mock{ownT5, aheadGap20, sharedGap2, sharedGap20, excludedGap20} {
-				if err := disk.Add(mk); err != nil {
-					t.Fatalf("disk.Add(%s): %v", mk.Name, err)
-				}
-			}
-			disk.Finalize()
-
-			mm := NewMockManager(nil, nil, zap.NewNop())
-			t.Cleanup(mm.Close)
-			mm.SeedRecordedWindows(windows)
-			mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
-			if tc.useRecFallback {
-				mm.SetRecordingSource(disk.RangeKeys)
-			} else {
-				mm.SetColdCacheSource(disk.RangeKeysMeta)
-			}
-
-			allWorkers := []string{aheadGap20.Name, sharedGap2.Name, sharedGap20.Name, excludedGap20.Name}
-			mm.SetColdCacheOwnersWithSource(
-				map[string]string{ownT5.Name: "test-5"},
-				order,
-				allWorkers,
-				false,
-				tc.fromMapping,
-			)
-			if tc.withBackground {
-				mm.ServeExactBackground(models.RecordedWithS12Routing, nil, allWorkers)
-			}
-			// Stage reached worker mocks at test-5 (gap-2 reached; gap-20 lies ahead).
-			mm.ServeExactWorker([]string{sharedGap2.Name})
-			mm.ServeExactTest("test-5", []*models.Mock{ownT5})
-
-			// 1. Ahead between-tests read recorded between test-20 and test-21
-			//    MUST be returned while test-5 is open, classified as between tests,
-			//    and excluded undelivered mocks must still be omitted.
-			setAhead, ok := integrations.ColdCacheReadPool(mm, tc.kind, []string{aheadKey})
-			if !ok {
-				t.Fatalf("ColdCacheReadPool(test-5, %s) = false, want true", aheadKey)
-			}
-			var gotAhead []integrations.ColdCacheCandidate
-			setAhead.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
-				gotAhead = append(gotAhead, c)
-				return true
-			})
-			if len(gotAhead) != 1 || gotAhead[0].Name != aheadGap20.Name || gotAhead[0].OwnerTest != integrations.ColdCacheBetweenTests {
-				t.Fatalf("ahead candidates = %+v, want only (%q, owner=%q)", gotAhead, aheadGap20.Name, integrations.ColdCacheBetweenTests)
-			}
-			loaded, err := gotAhead[0].Load()
-			if err != nil || loaded == nil || loaded.Name != aheadGap20.Name {
-				t.Fatalf("ahead Load() = (%+v, %v), want %q", loaded, err, aheadGap20.Name)
-			}
-
-			// Non-consuming keep & zero cross-test noise charge for between-tests hit.
-			if first := integrations.RecordColdCacheRead(mm, tc.kind, aheadKey, gotAhead[0].OwnerTest, gotAhead[0].Name); !first {
-				t.Fatal("RecordColdCacheRead first = false, want true")
-			}
-			if consumed := mm.GetConsumedMocks(); len(consumed) != 0 {
-				t.Fatalf("cold-cache ahead read must not consume recording; consumed = %+v", consumed)
-			}
-			if xhits := mm.ColdCacheCrossTestHits(); len(xhits) != 0 {
-				t.Fatalf("between-tests cold-cache read must not charge cross-test hits; got = %+v", xhits)
-			}
-			served, _ := mm.ColdCacheStats()
-			if !slices.Contains(served, aheadGap20.Name) {
-				t.Fatalf("ColdCacheStats served = %v, want to contain %q", served, aheadGap20.Name)
-			}
-
-			// 2. Priority ordering (Pivot): earlier gap-2 MUST precede ahead gap-20
-			//    while test-5 is open, and advancing ServeExactWorker for test-21
-			//    must keep both available with gap-20 now nearest-before test-21.
-			setShared, ok := integrations.ColdCacheReadPool(mm, tc.kind, []string{sharedKey})
-			if !ok {
-				t.Fatalf("ColdCacheReadPool(test-5, %s) = false, want true", sharedKey)
-			}
-			var orderT5 []string
-			setShared.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
-				orderT5 = append(orderT5, c.Name)
-				return true
-			})
-			if !slices.Equal(orderT5, []string{sharedGap2.Name, sharedGap20.Name}) {
-				t.Fatalf("test-5 shared priority order = %v, want [%s %s]", orderT5, sharedGap2.Name, sharedGap20.Name)
-			}
-
-			// Worker-scope MappedToOtherTest invariant must still report false.
-			if integrations.MappedToOtherTest(mm, aheadGap20.Name) {
-				t.Fatalf("MappedToOtherTest(%q) = true, want false for worker-scope recording", aheadGap20.Name)
-			}
-
-			// Advance to test-21 with gap-20 now in ServeExactWorker: gap-20 must
-			// now precede gap-2 (nearest-before test-21).
-			mm.ServeExactWorker([]string{sharedGap2.Name, aheadGap20.Name, sharedGap20.Name})
-			mm.ServeExactTest("test-21", nil)
-			setShared21, ok := integrations.ColdCacheReadPool(mm, tc.kind, []string{sharedKey})
-			if !ok {
-				t.Fatalf("ColdCacheReadPool(test-21, %s) = false, want true", sharedKey)
-			}
-			var orderT21 []string
-			setShared21.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
-				orderT21 = append(orderT21, c.Name)
-				return true
-			})
-			if !slices.Equal(orderT21, []string{sharedGap20.Name, sharedGap2.Name}) {
-				t.Fatalf("test-21 shared priority order = %v, want [%s %s]", orderT21, sharedGap20.Name, sharedGap2.Name)
-			}
-		})
-	}
 }
