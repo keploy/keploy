@@ -1439,7 +1439,9 @@ func concurrentLoginTimelines(a, b *loginWallValueStats, openHasOverlap bool) bo
 	if !a.minReqTime.Before(b.maxReqTime) || !b.minReqTime.Before(a.maxReqTime) {
 		return false
 	}
-	if a.outsideTest != b.outsideTest {
+	aPureBG := a.outsideTest && len(a.windowIndices) == 0
+	bPureBG := b.outsideTest && len(b.windowIndices) == 0
+	if aPureBG != bPureBG || a.outsideTest != b.outsideTest {
 		return true
 	}
 	if (a.minReqTime.Before(b.minReqTime) && a.maxReqTime.After(b.maxReqTime)) ||
@@ -1907,19 +1909,13 @@ func isK8sReplicaSetHash(s string) bool {
 	hasLetter := false
 	hasVowel := false
 	allHex := true
-	digitBeforeLetter := false
-	seenDigit := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case c >= '0' && c <= '9':
 			hasDigit = true
-			seenDigit = true
 		case c >= 'a' && c <= 'z':
 			hasLetter = true
-			if seenDigit {
-				digitBeforeLetter = true
-			}
 			if c > 'f' {
 				allHex = false
 			}
@@ -1933,7 +1929,7 @@ func isK8sReplicaSetHash(s string) bool {
 	if !hasDigit || !hasLetter {
 		return false
 	}
-	return allHex || digitBeforeLetter || !hasVowel
+	return allHex || !hasVowel
 }
 
 func isK8sPodSuffix(s string, afterRSHash bool) bool {
@@ -1964,11 +1960,10 @@ func isK8sPodSuffix(s string, afterRSHash bool) bool {
 		}
 	}
 	if afterRSHash {
-		if digits > 0 && letters > 0 {
-			return true
-		}
-		// K8s SimpleNameGenerator alphabet has no vowels; allow 5 consonants.
-		return letters == 5 && !hasVowel
+		// K8s SimpleNameGenerator alphabet (bcdfghjklmnpqrstvwxz2456789)
+		// has no vowels, so vowel-bearing tokens like user1/user2 are never
+		// treated as pod suffixes.
+		return !hasVowel && (letters == 5 || (digits > 0 && letters > 0))
 	}
 	return digits >= 2 && letters >= 2 && digitBeforeLetter && !hasVowel
 }
@@ -2165,9 +2160,12 @@ func isBase64UUID(s string) bool {
 			return false
 		}
 		if isRFCUUID {
+			if !hasPad && digit < 2 {
+				return false
+			}
 			return upper >= 2 && lower >= 2
 		}
-		return upper >= 2 && lower >= 2 && digit >= 1
+		return hasPad && upper >= 2 && lower >= 2 && digit >= 1
 	}
 	if hasPad || hasStdSym {
 		if isRFCUUID {

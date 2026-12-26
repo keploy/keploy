@@ -916,14 +916,26 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 			mkHTTP("pina-2", "POST", "https://"+host+"/pos/login", "", `{"account":"store-12","pin":"5678"}`, "sid=pina2; Path=/"),
 			mkHTTPAuth("otpb-1", "https://"+host+"/mfa/verify", "Basic dGlsbDpwdw==", `{"otp":"111111","trustDevice":true}`, "sid=otpb1; Path=/"),
 			mkHTTPAuth("otpb-2", "https://"+host+"/mfa/verify", "Basic dGlsbDpwdw==", `{"otp":"222222","trustDevice":true}`, "sid=otpb2; Path=/"),
-			// Walk B1: totp/mfaCode with Basic, service JWT, or shared store account MUST NOT merge
+			// One-time MFA codes (totp/mfaCode) with Basic, service JWT, or shared store account MUST NOT merge
 			mkHTTPAuth("totpb-1", "https://"+host+"/mfa/verify", "Basic dGlsbDpwdw==", `{"totp":"111111","trustDevice":true}`, "sid=totpb1; Path=/"),
 			mkHTTPAuth("totpb-2", "https://"+host+"/mfa/verify", "Basic dGlsbDpwdw==", `{"totp":"222222","trustDevice":true}`, "sid=totpb2; Path=/"),
 			mkHTTPAuth("mfaj-1", "https://"+host+"/mfa/verify", "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzdmMtYXBwIn0.sig", `{"mfaCode":"111111"}`, "sid=mfaj1; Path=/"),
 			mkHTTPAuth("mfaj-2", "https://"+host+"/mfa/verify", "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzdmMtYXBwIn0.sig", `{"mfaCode":"222222"}`, "sid=mfaj2; Path=/"),
 			mkHTTP("totpa-1", "POST", "https://"+host+"/mfa/verify", "", `{"account":"store-12","totp":"111111"}`, "sid=totpa1; Path=/"),
 			mkHTTP("totpa-2", "POST", "https://"+host+"/mfa/verify", "", `{"account":"store-12","totp":"222222"}`, "sid=totpa2; Path=/"),
-			// Strict B1 / Walk B2: clientId+clientSecret, apiKey, inline GraphQL login, XML Login.asmx, nested data.id,
+			// Shared client_id / nested account.id / tenant.id with OTP/TOTP/SAML MUST NOT merge;
+			// inline GraphQL login with variables.tenant.id keeps distinct query hashes;
+			// POST /2fa/verify with Cookie + totp MUST NOT link as cookie renewal
+			mkHTTP("cidotp-1", "POST", "https://"+host+"/mfa/verify", "", `{"client_id":"web-app","otp":"111111"}`, "sid=cidotp1; Path=/"),
+			mkHTTP("cidotp-2", "POST", "https://"+host+"/mfa/verify", "", `{"client_id":"web-app","otp":"222222"}`, "sid=cidotp2; Path=/"),
+			mkHTTP("accid-1", "POST", "https://"+host+"/mfa/verify", "", `{"account":{"id":"store-12"},"totp":"111111"}`, "sid=accid1; Path=/"),
+			mkHTTP("accid-2", "POST", "https://"+host+"/mfa/verify", "", `{"account":{"id":"store-12"},"totp":"222222"}`, "sid=accid2; Path=/"),
+			mkHTTP("tenid-1", "POST", "https://"+host+"/mfa/verify", "", `{"tenant":{"id":"acme"},"otp":"111111"}`, "sid=tenid1; Path=/"),
+			mkHTTP("tenid-2", "POST", "https://"+host+"/mfa/verify", "", `{"tenant":{"id":"acme"},"otp":"222222"}`, "sid=tenid2; Path=/"),
+			mkHTTP("gqlt-1", "POST", "https://"+host+"/graphql", "", `{"query":"mutation { login(user: \"alice\", pass: \"p1\") { ok } }","variables":{"tenant":{"id":"acme"}}}`, "sid=gqlt1; Path=/"),
+			mkHTTP("gqlt-2", "POST", "https://"+host+"/graphql", "", `{"query":"mutation { login(user: \"bob\", pass: \"p2\") { ok } }","variables":{"tenant":{"id":"acme"}}}`, "sid=gqlt2; Path=/"),
+			mkHTTP("2fa-totp", "POST", "https://"+host+"/2fa/verify", "sid=totpalice", `{"totp":"222222"}`, "sid=totpbob; Path=/"),
+			// Static secret logins (clientId+clientSecret, apiKey, inline GraphQL, XML Login.asmx), nested data.id,
 			// password+rotating passcode, empty otp+Basic, JSON-RPC params.id, form terminal[id]+pin
 			mkHTTP("cid-1", "POST", "https://"+host+"/api/login", "", `{"clientId":"svc","clientSecret":"x"}`, "sid=cid1; Path=/"),
 			mkHTTP("cid-2", "POST", "https://"+host+"/api/login", "", `{"clientId":"svc","clientSecret":"x"}`, "sid=cid2; Path=/"),
@@ -1002,6 +1014,11 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 			{"mfa_basic_totp", "sid=totpb1", "sid=totpb2"},
 			{"mfa_jwt_mfacode", "sid=mfaj1", "sid=mfaj2"},
 			{"mfa_account_totp", "sid=totpa1", "sid=totpa2"},
+			{"mfa_client_id_otp", "sid=cidotp1", "sid=cidotp2"},
+			{"mfa_nested_account_id_totp", "sid=accid1", "sid=accid2"},
+			{"mfa_nested_tenant_id_otp", "sid=tenid1", "sid=tenid2"},
+			{"graphql_inline_variables_tenant_id_diff", "sid=gqlt1", "sid=gqlt2"},
+			{"2fa_verify_totp_cookie_switch", "sid=totpalice", "sid=totpbob"},
 			{"mfa_otp_trust", "sid=mfa1", "sid=mfa2"},
 			{"client_id_diff", "sid=cid1", "sid=cidb"},
 			{"api_key_diff", "sid=ak1", "sid=akb"},
