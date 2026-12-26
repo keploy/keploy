@@ -3364,6 +3364,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			r.planOmittedTestCandidates(testSetID, testCases, servingMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
 			r.planTimelessPoolCandidates(testSetID, passThroughMockNames, fromWindows, recordedWith, servingMappings, keployTestMappings, skipped.windowed, filtered, unfiltered)
 			r.planOverlapCandidatesWithCounts(testSetID, testCases, passThroughMockNames, fromWindows, keployTestMappings, filtered, unfiltered)
+			r.planInFlightBackgroundCandidates(testCases, servingMappings, filtered, unfiltered)
 			if len(conf.Template) == 0 && len(conf.Secret) == 0 {
 				r.exact.order, r.exact.mainPass = passOrder(r.exact.orderOverlapTests(testCases))
 			}
@@ -4919,13 +4920,21 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// Host and Port replacements are now handled inside SimulateHTTP/SimulateGRPC via config parameters.
 			// This ensures that replaceWith configuration takes precedence over global host/port overrides.
 
-			started := time.Now().UTC()
-			replayStarts[testCase.Name] = started
-			r.setCalls.clearResponseReceived(testCase.Name)
-
 			// What is sent: the request with this run's template values, on a
 			// copy. testCase stays as written.
 			sent := toSend(tmplRun, testCase)
+
+			// Release the pre-send gate right before sending testCase's request
+			// so calls arriving before reqSentAt never see or claim testCase's
+			// own recordings.
+			r.releaseExactTestBeforeSend(runTestSetCtx, testCase.Name)
+
+			started := time.Now().UTC()
+			replayStarts[testCase.Name] = started
+			r.setCalls.clearResponseReceived(testCase.Name)
+			reqSentAt, reqSentUnc := r.agentTime(started)
+			r.setCalls.noteRequestSent(testCase.Name, reqSentAt, reqSentUnc)
+
 			resp, loopErr := r.simulate(runTestSetCtx, &sent, testSetID)
 
 			// A "connection reset by peer" / unexpected EOF while exchanging
@@ -6261,6 +6270,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			notePIIMaskedConsumed(answeredInGap)
 			r.exact.notePIIMaskedRelaxedOwned(tc.Name, answeredInGap)
 
+			// Release the pre-send gate right before sending the streaming
+			// test's request so calls arriving before reqSentAt never claim
+			// tc's own recordings, matching the main test loop.
+			r.releaseExactTestBeforeSend(runTestSetCtx, tc.Name)
+
 			// Execute: SimulateRequest returns once response headers arrive;
 			// for streaming cases the body reader is drained later by
 			// CompareHTTPStream below, so in-stream mock consumption can
@@ -6268,6 +6282,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			started := time.Now().UTC()
 			replayStarts[tc.Name] = started
 			r.setCalls.clearResponseReceived(tc.Name)
+			reqSentAt, reqSentUnc := r.agentTime(started)
+			r.setCalls.noteRequestSent(tc.Name, reqSentAt, reqSentUnc)
 			// Sent with this run's template values, on a copy; what it is
 			// expected to stream, likewise (a streamed response never
 			// captures).
@@ -10385,6 +10401,7 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 		params.Exact = &models.ExactServing{
 			Stage:      true,
 			Pool:       append([]string(nil), r.exact.pool...),
+			Ahead:      r.exact.startupInFlightAhead(),
 			Worker:     r.exact.staged(),
 			Order:      r.exact.stagedOrder(),
 			Owners:     r.exact.stagedOwners(),

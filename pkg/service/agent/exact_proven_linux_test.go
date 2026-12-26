@@ -78,6 +78,10 @@ func (p *servingProxy) ServeExactPoolAhead(key string, names []string, ahead []*
 	p.mm.ServeExactPool(key, names, ahead...)
 	return nil
 }
+func (p *servingProxy) ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) error {
+	p.mm.ServeExactPoolWithTrailing(key, names, ahead, trailing)
+	return nil
+}
 func (p *servingProxy) ServeExactWorker(names []string) error {
 	p.mm.ServeExactWorker(names)
 	return nil
@@ -1997,4 +2001,67 @@ func (a *Agent) storage() *ClientMockStorage {
 	v, _ := a.clientMocks.Load(uint64(0))
 	s, _ := v.(*ClientMockStorage)
 	return s
+}
+
+func TestServePoolAheadAndTrailingSeparatesEndedTestTrailingFromAhead(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	p := newServingProxy()
+	a, _ := wireAgent(t, models.MODE_TEST)
+	a.Proxy = p
+
+	mUsed := pingMock("mock-t1-used", "/used", "used-ok", t0.Add(10*time.Millisecond))
+	mTrail := pingMock("mock-t1-trail", "/trail", "trail-ok", t0.Add(20*time.Millisecond))
+	mAhead := pingMock("mock-bg-ahead", "/bg", "bg-ok", t0.Add(30*time.Millisecond))
+	mPool := pingMock("mock-pool", "/pool", "pool-ok", t0.Add(-10*time.Millisecond))
+	mPool.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimeSession}
+	mPool.DeriveLifetime()
+
+	require.NoError(t, a.StoreMocks(ctx, []*models.Mock{mUsed, mTrail, mAhead}, []*models.Mock{mPool}))
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime:              models.BaseTime,
+		BeforeTime:             t0.Add(2 * time.Hour),
+		FirstRecordedTestStart: t0,
+		StrictMockWindow:       true,
+		Exact:                  &models.ExactServing{Stage: true, Pool: []string{mPool.Name}},
+	}))
+
+	// Open test-1 and consume only mUsed, leaving mTrail unconsumed.
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		Exact: &models.ExactServing{Test: "test-1", Owned: []string{mUsed.Name, mTrail.Name}},
+	}))
+	require.True(t, p.mm.DeleteFilteredMock(*mUsed), "test-1 must consume mUsed")
+
+	// End test-1 into pool with mAhead in Ahead and [mUsed, mTrail] in Trailing.
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		Exact: &models.ExactServing{
+			Ahead:    []string{mAhead.Name},
+			Trailing: []string{mUsed.Name, mTrail.Name},
+		},
+	}))
+
+	// OutsideTestPool exposes mAhead in ahead and NEVER exposes mTrail or mUsed.
+	pool, ahead, ok := integrations.OutsideTestPool(p.mm, models.HTTP)
+	require.True(t, ok)
+	for _, mk := range append(pool, ahead...) {
+		require.NotEqual(t, mTrail.Name, mk.Name, "OutsideTestPool must not leak trailing mock")
+		require.NotEqual(t, mUsed.Name, mk.Name, "OutsideTestPool must not leak consumed mock")
+	}
+	require.Len(t, ahead, 1)
+	require.Equal(t, mAhead.Name, ahead[0].Name)
+
+	// OutsideTrailingPool exposes ONLY unconsumed mTrail (mUsed was skipped
+	// before loading via ExactTestOutcome).
+	trailing, trailOK := integrations.OutsideTrailingPool(p.mm, models.HTTP)
+	require.True(t, trailOK)
+	require.Len(t, trailing, 1)
+	require.Equal(t, mTrail.Name, trailing[0].Name)
+
+	// Trailing recording is consumable once (including with ServedIn == 0),
+	// then refused on repeat.
+	rawTrail := *mTrail
+	rawTrail.TestModeInfo.ServedIn = 0
+	require.True(t, p.mm.DeleteFilteredMock(rawTrail), "first trailing consume must succeed")
+	require.False(t, p.mm.DeleteFilteredMock(rawTrail), "second trailing consume must be refused")
 }

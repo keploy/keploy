@@ -612,6 +612,30 @@ func (s *scopedMockDb) OutsideTestPool(kind models.Kind) (pool, ahead []*models.
 
 var _ integrations.OutsideTestPoolReader = (*scopedMockDb)(nil)
 
+// OutsideTrailingPool forwards the wrapped store's ended-test trailing list
+// (integrations.OutsideTrailingPoolReader), strictly separate from
+// OutsideTestPool's pool and ahead slices.
+func (s *scopedMockDb) OutsideTrailingPool(kind models.Kind) ([]*models.Mock, bool) {
+	if s.passThrough() {
+		return integrations.OutsideTrailingPool(s.MockMemDb, kind)
+	}
+	outside, _ := s.outsideUnscopedStatus()
+	if !outside {
+		return nil, false
+	}
+	trailing, ok := integrations.OutsideTrailingPool(s.MockMemDb, kind)
+	if !ok {
+		return nil, false
+	}
+	kept, err := s.keep(trailing, nil)
+	if err != nil {
+		return nil, false
+	}
+	return kept, true
+}
+
+var _ integrations.OutsideTrailingPoolReader = (*scopedMockDb)(nil)
+
 func nextElsewhereGen() uint64 {
 	return integrations.ElsewhereGeneration + elsewhereGens.Add(1)*elsewhereStride
 }
@@ -774,6 +798,14 @@ func (s *scopedMockDb) FindStagedNotOwnedByKeys(kind models.Kind, call integrati
 }
 
 var _ integrations.StagedKeyFinder = (*scopedMockDb)(nil)
+
+// FindOutsideOwnExact forwards the store's lookup of an exact counterpart
+// outside the open test's own recordings (integrations.OutsideOwnExactFinder).
+func (s *scopedMockDb) FindOutsideOwnExact(kind models.Kind, call integrations.CallRound, match func(*models.Mock) bool) (string, bool) {
+	return integrations.FindOutsideOwnExact(s.MockMemDb, kind, call, match)
+}
+
+var _ integrations.OutsideOwnExactFinder = (*scopedMockDb)(nil)
 
 // StagedOwnerBegun forwards the store's (integrations.BegunOwnerReader);
 // false from a store that cannot tell.

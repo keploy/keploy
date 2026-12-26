@@ -113,3 +113,63 @@ func TestAgentClockOffsetTracksRemoteAgentSkew(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentClockOffsetSameHostBootIDZeroOffsetAndUncertainty(t *testing.T) {
+	cfg := config.New()
+	now := time.Now()
+
+	t.Run("matching_boot_id_yields_zero_offset_and_zero_uncertainty", func(t *testing.T) {
+		cli := New(zap.NewNop(), nil, cfg)
+		cli.localBootID = func() string { return "boot-uuid-host-a" }
+		hdr := http.Header{
+			models.AgentBootIDHeader: {"boot-uuid-host-a"},
+			models.AgentClockHeader: {
+				strconv.FormatInt(now.Add(15*time.Millisecond).UnixNano(), 10) + "," +
+					strconv.FormatInt(now.Add(15*time.Millisecond).UnixNano(), 10),
+			},
+		}
+		cli.noteAgentClock(hdr, now, now.Add(80*time.Millisecond))
+		off, unc, synced := cli.AgentClockOffset()
+		if !synced || off != 0 || unc != 0 {
+			t.Fatalf("same-host boot ID: got (off=%v, unc=%v, synced=%v), want (0, 0, true)", off, unc, synced)
+		}
+	})
+
+	t.Run("different_boot_id_keeps_measured_offset_and_uncertainty", func(t *testing.T) {
+		cli := New(zap.NewNop(), nil, cfg)
+		cli.localBootID = func() string { return "boot-uuid-host-a" }
+		hdr := http.Header{
+			models.AgentBootIDHeader: {"boot-uuid-host-b"},
+			models.AgentClockHeader: {
+				strconv.FormatInt(now.Add(15*time.Millisecond).UnixNano(), 10) + "," +
+					strconv.FormatInt(now.Add(15*time.Millisecond).UnixNano(), 10),
+			},
+		}
+		cli.noteAgentClock(hdr, now, now.Add(80*time.Millisecond))
+		off, unc, synced := cli.AgentClockOffset()
+		if !synced || off != -25*time.Millisecond || unc != 40*time.Millisecond {
+			t.Fatalf("different-host boot ID: got (off=%v, unc=%v, synced=%v), want (-25ms, 40ms, true)", off, unc, synced)
+		}
+	})
+
+	t.Run("switching_from_same_host_to_different_host_recalibrates", func(t *testing.T) {
+		cli := New(zap.NewNop(), nil, cfg)
+		cli.localBootID = func() string { return "boot-uuid-host-a" }
+		cli.noteAgentClock(http.Header{models.AgentBootIDHeader: {"boot-uuid-host-a"}}, now, now.Add(2*time.Millisecond))
+		if off, unc, synced := cli.AgentClockOffset(); !synced || off != 0 || unc != 0 {
+			t.Fatalf("initial same-host: got (%v, %v, %v), want (0, 0, true)", off, unc, synced)
+		}
+		remoteHdr := http.Header{
+			models.AgentBootIDHeader: {"boot-uuid-host-b"},
+			models.AgentClockHeader: {
+				strconv.FormatInt(now.Add(15*time.Millisecond).UnixNano(), 10) + "," +
+					strconv.FormatInt(now.Add(15*time.Millisecond).UnixNano(), 10),
+			},
+		}
+		cli.noteAgentClock(remoteHdr, now, now.Add(80*time.Millisecond))
+		off, unc, synced := cli.AgentClockOffset()
+		if !synced || off != -25*time.Millisecond || unc != 40*time.Millisecond {
+			t.Fatalf("after switch to remote host: got (%v, %v, %v), want (-25ms, 40ms, true)", off, unc, synced)
+		}
+	})
+}
