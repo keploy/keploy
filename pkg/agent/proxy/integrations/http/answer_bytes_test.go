@@ -3,6 +3,7 @@ package http
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"weak"
@@ -293,35 +295,32 @@ func TestAnswersAreMainsOnRecordedSets(t *testing.T) {
 	}
 }
 
-// TestAnswersServedRewrittenAreBuiltEachServe: an answer read back per serve
-// (kept apart from its mock, and the copy it is read back into), one the
-// variable pass or the correlation pass rewrites, and one served from a mock
-// that reads its response otherwise (a HEAD's) are built on every serve, and
-// keep main's bytes.
+// TestAnswersServedRewrittenAreBuiltEachServe: an answer the variable pass or
+// the correlation pass rewrites, a large parked answer (> 256 KiB), and one
+// served from a mock that reads its response otherwise (a HEAD's) are built on
+// every serve, while a small parked answer (<= 256 KiB) keeps its encoded wire
+// bytes from the second serve on without re-hydrating from disk.
 func TestAnswersServedRewrittenAreBuiltEachServe(t *testing.T) {
 	h := newHTTP()
 	resp := func() *models.HTTPResp {
 		return &models.HTTPResp{StatusCode: 200, Body: `{"id":"r-1"}`, Header: map[string]string{"Content-Length": "12", "Content-Type": "application/json"}}
 	}
-	spilled := &models.Mock{Kind: models.HTTP, Name: "spilled", Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", ProtoMajor: 1, ProtoMinor: 1}}}
-	spilled.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) { return resp(), nil, nil })
-	hydrated, err := withResponse(spilled)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hydrated.Name = "hydrated"
+	bigBody := strings.Repeat("B", spilledAnswerKeepMaxEntry+1024)
+	largeSpilled := &models.Mock{Kind: models.HTTP, Name: "large-spilled", Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", ProtoMajor: 1, ProtoMinor: 1}}}
+	largeSpilled.SetSpilledSize(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		return &models.HTTPResp{StatusCode: 200, Body: bigBody, Header: map[string]string{"Content-Type": "text/plain"}}, nil, nil
+	}, int64(len(bigBody)))
 	withVars := &models.Mock{Kind: models.HTTP, Name: "vars", Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", ProtoMajor: 1, ProtoMinor: 1}, HTTPResp: resp(),
 		Variables: models.MockVariables{"id": {Recorded: "r-1"}}}}
 	correlated := &models.Mock{Kind: models.HTTP, Name: "corr", Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", ProtoMajor: 1, ProtoMinor: 1}, HTTPResp: resp(),
 		Correlations: []models.FieldCorrelation{{RequestPath: "body.id", RecordedValue: "r-1"}}}}
-	for _, m := range []*models.Mock{spilled, hydrated, withVars, correlated} {
+	for _, m := range []*models.Mock{largeSpilled, withVars, correlated} {
 		m.MarkPooled()
-		if m == hydrated {
-			// withResponse's copy, which no pool holds.
-			m = m.ShallowCopy()
-		}
 		if keepsAnswer(m) {
 			t.Fatalf("%s: keepsAnswer = true", m.Name)
+		}
+		if keepsSpilledAnswer(m) {
+			t.Fatalf("%s: keepsSpilledAnswer = true", m.Name)
 		}
 		before := keptAnswers.builds.Load()
 		for range 3 {
@@ -338,6 +337,118 @@ func TestAnswersServedRewrittenAreBuiltEachServe(t *testing.T) {
 		if n := keptAnswers.builds.Load() - before; n != 0 {
 			t.Fatalf("%s: %d builds went through the kept answers", m.Name, n)
 		}
+	}
+
+	// Small parked answer (<= 256 KiB, gzipped): serves 1 and 2 hydrate and
+	// encode; serves 3..5 reuse the kept wire bytes without re-hydrating.
+	var hydrations atomic.Int64
+	smallBody := strings.Repeat(`{"cfg":"v1","enabled":true}`, 4096) // ~110 KiB
+	smallSpilled := &models.Mock{Kind: models.HTTP, Name: "small-spilled-gzip", Spec: models.MockSpec{
+		HTTPReq: &models.HTTPReq{Method: "GET", ProtoMajor: 1, ProtoMinor: 1},
+	}}
+	smallSpilled.SetSpilledSize(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		hydrations.Add(1)
+		return &models.HTTPResp{
+			StatusCode: 200,
+			Body:       smallBody,
+			Header:     map[string]string{"Content-Type": "application/json", "Content-Encoding": "gzip"},
+		}, nil, nil
+	}, int64(len(smallBody)))
+	smallSpilled.MarkPooled()
+	if !keepsSpilledAnswer(smallSpilled) {
+		t.Fatal("small-spilled-gzip: keepsSpilledAnswer = false, want true")
+	}
+	wantSmall, err := mainBuildMockResponseBytes(h, smallSpilled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hydrations.Store(0)
+	beforeSmall := keptAnswers.builds.Load()
+	for i := range 5 {
+		got, err := h.buildMockResponseBytes(smallSpilled)
+		if err != nil {
+			t.Fatalf("serve %d: %v", i+1, err)
+		}
+		sameAnswer(t, "small-spilled-gzip", wantSmall, got)
+	}
+	if n := keptAnswers.builds.Load() - beforeSmall; n != 2 {
+		t.Fatalf("small-spilled-gzip: %d builds across 5 serves, want 2 (1st marks seen, 2nd keeps, 3rd..5th reuse)", n)
+	}
+	if n := hydrations.Load(); n != 2 {
+		t.Fatalf("small-spilled-gzip: %d disk hydrations across 5 serves, want 2", n)
+	}
+
+	// Live claim() + writeMockResponseBefore() loop on a small parked reusable
+	// mock MUST also skip disk hydration on serves 3..5 (only 2 total disk
+	// hydrations across 5 claims + writes, not 5).
+	var claimHydrations atomic.Int64
+	claimSpilled := &models.Mock{
+		Kind: models.HTTP,
+		Name: "small-spilled-claim-reuse",
+		Spec: models.MockSpec{
+			HTTPReq: &models.HTTPReq{Method: "GET", ProtoMajor: 1, ProtoMinor: 1},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+	claimSpilled.SetSpilledSize(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		claimHydrations.Add(1)
+		return &models.HTTPResp{
+			StatusCode: 200,
+			Body:       smallBody,
+			Header:     map[string]string{"Content-Type": "application/json", "Content-Encoding": "gzip"},
+		}, nil, nil
+	}, int64(len(smallBody)))
+	claimSpilled.MarkPooled()
+	claimDb := &mockMemDb{mocks: []*models.Mock{claimSpilled}, updateUnFilteredReturn: true}
+	for i := range 5 {
+		served, claimed, err := h.claim(context.Background(), claimSpilled, claimDb, nil, nil)
+		if err != nil || !claimed {
+			t.Fatalf("claim serve %d: claimed=%v err=%v", i+1, claimed, err)
+		}
+		var out bytes.Buffer
+		if _, _, err := h.writeMockResponseBefore(context.Background(), &out, served, nil); err != nil {
+			t.Fatalf("write serve %d: %v", i+1, err)
+		}
+		sameAnswer(t, fmt.Sprintf("claim-reuse-%d", i+1), wantSmall, out.Bytes())
+	}
+	if n := claimHydrations.Load(); n != 2 {
+		t.Fatalf("small-spilled-claim-reuse: %d disk hydrations across 5 claim+write serves, want 2", n)
+	}
+	// Callers needing hydrated HTTPResp (e.g. learn/servedExchange, LearnMatch)
+	// MUST still receive a hydrated response even when keptAnswers has a hit.
+	needCtx := context.WithValue(context.Background(), needHydratedResponseKey{}, true)
+	hydratedOut, claimed, err := h.claim(needCtx, claimSpilled, claimDb, nil, nil)
+	if err != nil || !claimed || hydratedOut == nil || hydratedOut.Spec.HTTPResp == nil {
+		t.Fatalf("needHydratedResponseKey claim: claimed=%v err=%v respNil=%v", claimed, err, hydratedOut == nil || hydratedOut.Spec.HTTPResp == nil)
+	}
+	if n := claimHydrations.Load(); n != 3 {
+		t.Fatalf("needHydratedResponseKey claim: hydrations=%d, want 3", n)
+	}
+
+	// A small parked mock rewritten by renderCorrelations MUST detach its
+	// spilled origin so distinct live bindings never collide in keptAnswers.
+	corrSpilled := &models.Mock{
+		Kind: models.HTTP,
+		Name: "small-spilled-corr",
+		Spec: models.MockSpec{
+			HTTPReq:      &models.HTTPReq{Method: "GET", ProtoMajor: 1, ProtoMinor: 1},
+			Correlations: []models.FieldCorrelation{{RequestPath: "body.id", RecordedValue: "r-1"}},
+		},
+	}
+	corrSpilled.SetSpilledSize(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		return resp(), nil, nil
+	}, int64(len(resp().Body)))
+	corrSpilled.MarkPooled()
+	hydratedCorr, err := withResponse(corrSpilled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := renderCorrelations(hydratedCorr, map[string]string{"body.id": "live-99"})
+	if rewritten.SpilledResponseKey() != nil {
+		t.Fatal("renderCorrelations must detach SpilledResponseKey on rewritten copy")
+	}
+	if keepsSpilledAnswer(rewritten) {
+		t.Fatal("keepsSpilledAnswer must be false for rewritten correlation copy")
 	}
 	// One response, served from two mocks that read it otherwise: a GET's
 	// and a HEAD's (a HEAD's answer keeps its recorded Content-Length, a

@@ -145,6 +145,43 @@ func TestResponsePayloadDigest(t *testing.T) {
 			t.Fatalf("ResponsePayloadDigest on hydrated copy = (%d, %x), want (%d, %x)", n, sum, len(raw), wantSum)
 		}
 	})
+
+	t.Run("http BodyRaw follows BodyUndecoded like EffectiveBody", func(t *testing.T) {
+		// When BodyUndecoded=false, EffectiveBody() uses Body (ignoring stray BodyRaw).
+		decoded := &Mock{
+			Name: "decoded-empty",
+			Kind: HTTP,
+			Spec: MockSpec{HTTPResp: &HTTPResp{StatusCode: 200, BodyUndecoded: false, Body: "", BodyRaw: BinaryBytes("stray")}},
+		}
+		if n, sum := ResponsePayloadDigest(decoded); n != 0 || sum != sha256.Sum256(nil) {
+			t.Fatalf("decoded empty body with stray BodyRaw: got (%d, %x), want (0, empty)", n, sum)
+		}
+		if n, ok := RecordedResponseBytes(decoded); !ok || n != 0 {
+			t.Fatalf("RecordedResponseBytes(decoded) = (%d, %v), want (0, true)", n, ok)
+		}
+
+		// When BodyUndecoded=true, EffectiveBody() uses BodyRaw (ignoring stray Body).
+		undecodedEmpty := &Mock{
+			Name: "undecoded-empty",
+			Kind: HTTP,
+			Spec: MockSpec{HTTPResp: &HTTPResp{StatusCode: 200, BodyUndecoded: true, Body: "stray", BodyRaw: nil}},
+		}
+		if n, sum := ResponsePayloadDigest(undecodedEmpty); n != 0 || sum != sha256.Sum256(nil) {
+			t.Fatalf("undecoded empty BodyRaw with stray Body: got (%d, %x), want (0, empty)", n, sum)
+		}
+		if n, ok := RecordedResponseBytes(undecodedEmpty); !ok || n != 0 {
+			t.Fatalf("RecordedResponseBytes(undecodedEmpty) = (%d, %v), want (0, true)", n, ok)
+		}
+
+		undecodedBin := &Mock{
+			Name: "undecoded-bin",
+			Kind: HTTP,
+			Spec: MockSpec{HTTPResp: &HTTPResp{StatusCode: 200, BodyUndecoded: true, Body: "ignored", BodyRaw: BinaryBytes([]byte{0x00, 0xff})}},
+		}
+		if n, sum := ResponsePayloadDigest(undecodedBin); n != 2 || sum != sha256.Sum256([]byte{0x00, 0xff}) {
+			t.Fatalf("undecoded binary BodyRaw: got (%d, %x), want (2, %x)", n, sum, sha256.Sum256([]byte{0x00, 0xff}))
+		}
+	})
 }
 
 func TestRecordedResponseBytes(t *testing.T) {
@@ -191,6 +228,40 @@ func TestRecordedResponseBytes(t *testing.T) {
 		spilled.SetResponseDigest(4096, sha256.Sum256([]byte("mongo")))
 		if n, ok := RecordedResponseBytes(spilled); !ok || n != 4096 {
 			t.Fatalf("spilled Mongo RecordedResponseBytes = (%d, %v), want (4096, true)", n, ok)
+		}
+	})
+
+	t.Run("SetSpilledSize records O(1) size with hasDigest=false and unknown size for negative", func(t *testing.T) {
+		m := &Mock{Kind: HTTP}
+		m.SetSpilledSize(func() (*HTTPResp, []MongoResponse, error) {
+			return &HTTPResp{StatusCode: 200, Body: "hello world"}, nil, nil
+		}, 11)
+		if !m.HasSpilledResponse() {
+			t.Fatal("expected HasSpilledResponse=true")
+		}
+		if n, ok := RecordedResponseBytes(m); !ok || n != 11 {
+			t.Fatalf("RecordedResponseBytes = (%d, %v), want (11, true)", n, ok)
+		}
+		if _, _, ok := m.ResponseDigest(); ok {
+			t.Fatal("SetSpilledSize must leave ResponseDigest ok=false")
+		}
+		cp := m.ShallowCopy()
+		if err := cp.HydrateResponse(); err != nil {
+			t.Fatalf("HydrateResponse: %v", err)
+		}
+		if n, ok := RecordedResponseBytes(cp); !ok || n != 11 {
+			t.Fatalf("post-hydrate RecordedResponseBytes = (%d, %v), want (11, true)", n, ok)
+		}
+
+		mongoSpilled := &Mock{Kind: Mongo}
+		mongoSpilled.SetSpilledSize(func() (*HTTPResp, []MongoResponse, error) {
+			return nil, []MongoResponse{{}}, nil
+		}, -1)
+		if _, ok := RecordedResponseBytes(mongoSpilled); ok {
+			t.Fatal("SetSpilledSize with size < 0 must report RecordedResponseBytes known=false")
+		}
+		if _, _, ok := mongoSpilled.ResponseDigest(); ok {
+			t.Fatal("SetSpilledSize with size < 0 must report ResponseDigest ok=false")
 		}
 	})
 }

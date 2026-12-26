@@ -6,30 +6,33 @@ import (
 	"encoding/json"
 )
 
-// spilledResp holds the lazy loader and pre-computed response body metadata
+// SpilledResp holds the lazy loader and pre-computed response body metadata
 // for a mock whose response payload was elided/spilled to disk. Instances are
 // immutable once installed on a Mock so ShallowCopy/DeepCopy can share the
 // pointer safely without races, while keeping Mock within its 640-byte size
 // class (replacing the 8-byte hydrator func field with an 8-byte pointer).
-type spilledResp struct {
-	hydrate func() (*HTTPResp, []MongoResponse, error)
-	bytes   int64
-	digest  [32]byte
-	hasMeta bool
+type SpilledResp struct {
+	hydrate   func() (*HTTPResp, []MongoResponse, error)
+	origin    *SpilledResp
+	bytes     int64
+	digest    [32]byte
+	hasSize   bool
+	hasDigest bool
 }
 
 // SetSpilled installs the lazy response hydrator together with the
 // pre-computed recorded response body byte length and SHA-256 digest in a
-// single immutable spilledResp allocation.
+// single immutable SpilledResp allocation.
 func (m *Mock) SetSpilled(fn func() (*HTTPResp, []MongoResponse, error), size int64, digest [32]byte) {
 	if m == nil {
 		return
 	}
-	m.spilled = &spilledResp{
-		hydrate: fn,
-		bytes:   size,
-		digest:  digest,
-		hasMeta: true,
+	m.spilled = &SpilledResp{
+		hydrate:   fn,
+		bytes:     size,
+		digest:    digest,
+		hasSize:   true,
+		hasDigest: true,
 	}
 }
 
@@ -40,13 +43,15 @@ func (m *Mock) SetResponseDigest(size int64, digest [32]byte) {
 	if m == nil {
 		return
 	}
-	next := &spilledResp{
-		bytes:   size,
-		digest:  digest,
-		hasMeta: true,
+	next := &SpilledResp{
+		bytes:     size,
+		digest:    digest,
+		hasSize:   true,
+		hasDigest: true,
 	}
 	if m.spilled != nil {
 		next.hydrate = m.spilled.hydrate
+		next.origin = m.spilled.origin
 	}
 	m.spilled = next
 }
@@ -55,7 +60,7 @@ func (m *Mock) SetResponseDigest(size int64, digest [32]byte) {
 // and SHA-256 digest attached before disk spill, if present, without hydrating
 // or hashing on the serve path. Pre-computed metadata survives HydrateResponse.
 func (m *Mock) ResponseDigest() (int64, [32]byte, bool) {
-	if m == nil || m.spilled == nil || !m.spilled.hasMeta {
+	if m == nil || m.spilled == nil || !m.spilled.hasDigest {
 		return 0, [32]byte{}, false
 	}
 	return m.spilled.bytes, m.spilled.digest, true
@@ -70,12 +75,30 @@ func RecordedResponseBytes(m *Mock) (int64, bool) {
 	if m == nil {
 		return 0, false
 	}
-	if m.spilled != nil && m.spilled.hasMeta {
+	if m.spilled != nil && m.spilled.hasSize {
 		return m.spilled.bytes, true
+	}
+	if m.spilled != nil && m.spilled.hydrate != nil {
+		return 0, false
 	}
 	switch {
 	case m.Spec.HTTPResp != nil:
-		return int64(len(m.Spec.HTTPResp.Body)), true
+		var bodyLen int
+		if m.Spec.HTTPResp.BodyUndecoded {
+			bodyLen = len(m.Spec.HTTPResp.BodyRaw)
+		} else {
+			bodyLen = len(m.Spec.HTTPResp.Body)
+		}
+		if bodyLen == 0 && (len(m.Spec.HTTPResp.Binary) > 0 || len(m.Spec.HTTPResp.StreamBody) > 0) {
+			n := len(m.Spec.HTTPResp.Binary)
+			for i := range m.Spec.HTTPResp.StreamBody {
+				for j := range m.Spec.HTTPResp.StreamBody[i].Data {
+					n += len(m.Spec.HTTPResp.StreamBody[i].Data[j].Key) + len(m.Spec.HTTPResp.StreamBody[i].Data[j].Value)
+				}
+			}
+			return int64(n), true
+		}
+		return int64(bodyLen), true
 	case m.Spec.HTTP2Resp != nil:
 		return int64(len(m.Spec.HTTP2Resp.Body)), true
 	case m.Spec.GRPCResp != nil:
@@ -157,7 +180,7 @@ func ResponsePayloadDigest(m *Mock) (int64, [32]byte) {
 	if m == nil {
 		return 0, sha256.Sum256(nil)
 	}
-	if m.spilled != nil && m.spilled.hasMeta {
+	if m.spilled != nil && m.spilled.hasDigest {
 		return m.spilled.bytes, m.spilled.digest
 	}
 
@@ -185,7 +208,20 @@ func ResponsePayloadDigest(m *Mock) (int64, [32]byte) {
 
 	switch {
 	case m.Spec.HTTPResp != nil:
-		writeString(m.Spec.HTTPResp.Body)
+		if m.Spec.HTTPResp.BodyUndecoded {
+			writeBytes(m.Spec.HTTPResp.BodyRaw)
+		} else {
+			writeString(m.Spec.HTTPResp.Body)
+		}
+		if len(m.Spec.HTTPResp.Binary) > 0 {
+			writeString(m.Spec.HTTPResp.Binary)
+		}
+		for i := range m.Spec.HTTPResp.StreamBody {
+			for j := range m.Spec.HTTPResp.StreamBody[i].Data {
+				writeString(m.Spec.HTTPResp.StreamBody[i].Data[j].Key)
+				writeString(m.Spec.HTTPResp.StreamBody[i].Data[j].Value)
+			}
+		}
 	case m.Spec.HTTP2Resp != nil:
 		writeString(m.Spec.HTTP2Resp.Body)
 	case m.Spec.GRPCResp != nil:

@@ -270,34 +270,69 @@ func gobReadUint(b []byte) (uint64, []byte, bool) {
 	return x, b[1+n:], true
 }
 
+// maxRetainedEncBufCap caps the backing capacity retained by gobRecords.encBuf
+// between encodes so a single multi-MB record never pins a large buffer forever.
+const maxRetainedEncBufCap = 2 << 20
+
+// releaseOversizedEncBufLocked drops encBuf's backing array whenever its
+// capacity exceeds maxRetainedEncBufCap. Safe because gob.Encoder holds a
+// pointer to &g.encBuf (whose address does not change when reset to a zero
+// bytes.Buffer{}). Caller holds the store's mu and must not retain any slice
+// returned by encodeBorrowedLocked past this call.
+func (g *gobRecords) releaseOversizedEncBufLocked() {
+	if g.encBuf.Cap() > maxRetainedEncBufCap {
+		g.encBuf = bytes.Buffer{}
+	}
+}
+
 // encodeLocked returns v encoded for the store with no type definition in
 // it, or, once the stream cannot go on (freshFrom), as a gob stream of its
 // own. offset is where the store writes next, and store keeps a lesson's
-// bytes there. Caller holds the store's mu.
+// bytes there. Returns an owned slice safe to retain in d.mem or across
+// subsequent encodes. Caller holds the store's mu.
 func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]byte) (int64, int, error)) ([]byte, error) {
+	defer g.releaseOversizedEncBufLocked()
+	b, err := g.encodeBorrowedLocked(v, resp, offset, store)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(b), nil
+}
+
+// encodeBorrowedLocked returns v encoded for the store with no type definition
+// in it, avoiding bytes.Clone on the steady-state path by returning a slice
+// backed by g.encBuf. The returned slice is only valid until the caller copies
+// or writes it and calls releaseOversizedEncBufLocked (or invokes another
+// encode) under the store's mu.
+func (g *gobRecords) encodeBorrowedLocked(v any, resp bool, offset int64, store func([]byte) (int64, int, error)) ([]byte, error) {
 	if g.freshFrom == math.MaxInt64 {
 		if g.enc == nil {
 			g.enc = gob.NewEncoder(&g.encBuf)
 			g.seenTypes = make(map[reflect.Type]struct{})
 		}
+		// Short-circuit reflection walk for HTTP-only spilledResponse values,
+		// which carry no interface fields (only Mongo responses hold any).
 		var pending []reflect.Type
-		walkInterfaces(reflect.ValueOf(v), g.seenTypes, &pending)
+		if sr, ok := v.(*spilledResponse); !ok || len(sr.Mongo) > 0 {
+			walkInterfaces(reflect.ValueOf(v), g.seenTypes, &pending)
+		}
 
-		first, err := g.encodeOnce(v)
+		first, err := g.encodeOnceBorrowed(v)
 		if err == nil {
 			if len(pending) == 0 && !hasTopLevelTypeDef(first) {
 				return first, nil
 			}
+			firstOwned := bytes.Clone(first)
 			var second []byte
-			second, err = g.encodeOnce(v)
+			second, err = g.encodeOnceBorrowed(v)
 			if err == nil {
 				for _, pt := range pending {
 					g.seenTypes[pt] = struct{}{}
 				}
-				if len(first) == len(second) {
+				if len(firstOwned) == len(second) {
 					return second, nil
 				}
-				off, n, storeErr := store(first)
+				off, n, storeErr := store(firstOwned)
 				if storeErr != nil {
 					g.freshFrom, g.enc, g.seenTypes = offset, nil, nil
 					return nil, storeErr
@@ -316,14 +351,15 @@ func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]b
 	return buf.Bytes(), nil
 }
 
-// encodeOnce returns v as the store's encoder writes it next.
-func (g *gobRecords) encodeOnce(v any) ([]byte, error) {
+// encodeOnceBorrowed returns v as the store's encoder writes it next into
+// g.encBuf without cloning.
+func (g *gobRecords) encodeOnceBorrowed(v any) ([]byte, error) {
 	g.encodes.Add(1)
 	g.encBuf.Reset()
 	if err := g.enc.Encode(v); err != nil {
 		return nil, err
 	}
-	return bytes.Clone(g.encBuf.Bytes()), nil
+	return g.encBuf.Bytes(), nil
 }
 
 // decodeRecord decodes the record rec stored at off into a new T.
