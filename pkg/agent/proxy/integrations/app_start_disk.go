@@ -37,6 +37,12 @@ type RecordedSetKeyRanger interface {
 	RangeRecordedSetByKeys(self MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (usedIndex bool, err error)
 }
 
+// ErrNotAtAppStart is returned by RangeAppStartByKeys when the staging has
+// already left app start (a test view is live). FindExactAppStartDiskMock
+// returns (nil, nil) directly without falling back to an unkeyed
+// RangeRecordedSet walk or logging an unkeyed-fallback warning.
+var ErrNotAtAppStart = errors.New("app-start disk lookup: staging is no longer at app start")
+
 // AppStartKeyRanger is an optional MockMemDb capability used exclusively by
 // FindExactAppStartDiskMock during app start (before the first test). Unlike
 // RecordedSetKeyRanger (which always enumerates the complete set including
@@ -562,6 +568,9 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 	if len(lookupKeys) > 0 {
 		var err error
 		usedIndex, err = RangeAppStartByKeys(db, opts.Kind, lookupKeys, visit)
+		if errors.Is(err, ErrNotAtAppStart) {
+			return nil, nil
+		}
 		if storeClosed || isAppStartStoreClosedErr(err) {
 			return nil, nil
 		}
@@ -578,7 +587,7 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 		}
 		whole = usedIndex
 	}
-	if !usedIndex {
+	if !usedIndex && claimedHit == nil {
 		// Apply the 1,024 decode bound strictly when the store itself does
 		// not support key-indexed lookup for a keyed kind. Kinds without
 		// registered RequestKeys altogether have no key index and walk
