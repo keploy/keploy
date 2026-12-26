@@ -141,9 +141,6 @@ func TestExactBorderCache_TenThousandOutsideReusesAcrossBordersAndRespectsSpends
 			t.Fatalf("pool[%d] = %s, want %s (between=%s spent=%s)", i, gotPool[i].Name, wantPool[i].Name, betweenUsedName, spentName)
 		}
 	}
-	if gotPool[len(gotPool)-1].Name != betweenUsedName {
-		t.Fatalf("expected between-used recording %s to move last in GetUnFilteredMocksByKind, got %s", betweenUsedName, gotPool[len(gotPool)-1].Name)
-	}
 	for _, mk := range gotPool {
 		if mk.Name == spentName {
 			t.Fatalf("spent recording %s still returned in pool", spentName)
@@ -153,12 +150,23 @@ func TestExactBorderCache_TenThousandOutsideReusesAcrossBordersAndRespectsSpends
 	if !ok || len(outPool) != len(wantPool) {
 		t.Fatalf("OutsideTestPool: ok=%v len=%d want %d", ok, len(outPool), len(wantPool))
 	}
+	tierReadsWalk.Store(true)
+	wantOutPool, _, ok2 := mm.OutsideTestPool(models.HTTP2)
+	tierReadsWalk.Store(false)
+	if !ok2 || len(wantOutPool) != len(outPool) {
+		t.Fatalf("tierReadsWalk OutsideTestPool: ok=%v len=%d want %d", ok2, len(wantOutPool), len(outPool))
+	}
+	for i := range wantOutPool {
+		if outPool[i].Name != wantOutPool[i].Name {
+			t.Fatalf("OutsideTestPool[%d] = %s, want %s", i, outPool[i].Name, wantOutPool[i].Name)
+		}
+	}
 	lastTwo := map[string]bool{
 		outPool[len(outPool)-1].Name: true,
 		outPool[len(outPool)-2].Name: true,
 	}
 	if !lastTwo[keptUsedName] || !lastTwo[betweenUsedName] {
-		t.Fatalf("expected kept-used %s and between-used %s at tail of OutsideTestPool, got %s, %s",
+		t.Fatalf("expected kept-used %s and mark-used %s at tail of OutsideTestPool, got %s, %s",
 			keptUsedName, betweenUsedName, outPool[len(outPool)-2].Name, outPool[len(outPool)-1].Name)
 	}
 }
