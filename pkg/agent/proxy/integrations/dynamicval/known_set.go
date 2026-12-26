@@ -882,6 +882,12 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 		}
 		if dt, fmtKind := parseTimestamp(s, time.UTC); isISODateTimeFormat(fmtKind) {
 			emitTime(dt)
+			emitTime(dt.UTC())
+		}
+		if (len(s) == 10 || len(s) == 13) && isAllOutsideClockDigits(s) {
+			if ep, ok := parseInboundEpochUTC(s); ok {
+				emitTime(ep)
+			}
 		}
 	}
 	scanStr := func(s string) {
@@ -907,6 +913,24 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 					if y, mo, d, ok := parseDelimitedYMD(s[i : i+10]); ok {
 						if p := packInboundCalendarDay(y, mo, d); p != 0 {
 							emit(p)
+						}
+					}
+					if i+11 < n && (s[i+10] == 'T' || s[i+10] == 't' || s[i+10] == ' ') && isASCIIDigitByte(s[i+11]) {
+						end := i + 11
+						maxEnd := i + 35
+						if maxEnd > n {
+							maxEnd = n
+						}
+						for end < maxEnd {
+							c := s[end]
+							if isASCIIDigitByte(c) || c == ':' || c == '.' || c == '+' || c == '-' || c == 'Z' || c == 'z' {
+								end++
+								continue
+							}
+							break
+						}
+						if dt, fk := parseTimestamp(s[i:end], time.UTC); isISODateTimeFormat(fk) {
+							emitTime(dt.UTC())
 						}
 					}
 				}
@@ -963,6 +987,13 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 					if dt, _, ok := parseCrossZoneDateHour(s[i : i+10]); ok {
 						emitTime(dt)
 					}
+					if ep, ok := parseInboundEpochUTC(s[i : i+10]); ok {
+						emitTime(ep)
+					}
+				} else if i+13 <= n && isAllOutsideClockDigits(s[i+8:i+13]) && (i+13 == n || !isASCIIAlnumByte(s[i+13])) {
+					if ep, ok := parseInboundEpochUTC(s[i : i+13]); ok {
+						emitTime(ep)
+					}
 				}
 			}
 		}
@@ -973,6 +1004,28 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 			scanStr(u)
 		}
 	}
+}
+
+func parseInboundEpochUTC(s string) (time.Time, bool) {
+	if len(s) != 10 && len(s) != 13 {
+		return time.Time{}, false
+	}
+	var v int64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return time.Time{}, false
+		}
+		v = v*10 + int64(c-'0')
+	}
+	if len(s) == 13 {
+		v /= 1000
+	}
+	// Accept plausible Unix timestamps between 2000-01-01 and 2100-01-01 UTC.
+	if v < 946684800 || v > 4102444800 {
+		return time.Time{}, false
+	}
+	return time.Unix(v, 0).UTC(), true
 }
 
 func compareInboundPairEdge(a, b inboundPairEdge) int {
@@ -1241,6 +1294,7 @@ func (s *KnownSet) AddInboundFieldValue(fieldName, val string) {
 		return
 	}
 	s.addInboundFieldValueOnly(fieldName, trimmed)
+	s.addInboundDaysFromValue(trimmed)
 	s.addPhraseTextOrScalar(trimmed, true, false, false)
 }
 
@@ -2271,6 +2325,7 @@ func (s *KnownSet) AddInboundTokensFromText(text string) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
 	}
+	s.addInboundDaysFromValue(text)
 	extractKnownTokens(text, false, func(tok string) {
 		s.addBit(tok, originBitOutside|originBitInbound)
 		s.addInboundDaysFromValue(tok)

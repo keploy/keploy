@@ -63,6 +63,7 @@ type dynamicMatchCandidate struct {
 	unclearCount            int
 	diffCount               int
 	equalLeaves             int
+	equalLeavesScored       bool
 	anyEarlierAnswerUnclear bool
 	allUnclearIndexIncomp   bool
 	unclearAllPlainOpaque   bool
@@ -2253,6 +2254,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 			}
 			cand.equalLeaves = nonDateEqualLeaves
+			cand.equalLeavesScored = sourceELB != nil
 			if !cand.hasClockMismatch && requestHasClockDateOrTime(input) &&
 				hasEqualNearClockDateAtWrongDistance(input, m, opts.RecordedAt, now, baseOpts, inboundIdx) {
 				cand.equalClockDateWrongDist = true
@@ -2927,6 +2929,32 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			}
 		}
 	}
+
+	normalizeMixedEqualLeaves := func(cands []dynamicMatchCandidate) {
+		if len(cands) <= 1 {
+			return
+		}
+		hasScored, hasUnscored := false, false
+		for i := range cands {
+			if cands[i].equalLeavesScored {
+				hasScored = true
+			} else {
+				hasUnscored = true
+			}
+		}
+		if !hasScored || !hasUnscored {
+			return
+		}
+		leaves := getLiveLeaves()
+		for i := range cands {
+			if !cands[i].equalLeavesScored {
+				cands[i].equalLeaves = countNonDateEqualLeaves(leaves, extractRecordedEqualLeafHashes(cands[i].mock, elbNoise))
+				cands[i].equalLeavesScored = true
+			}
+		}
+	}
+	normalizeMixedEqualLeaves(appCands)
+	normalizeMixedEqualLeaves(unclearCands)
 
 	if !n.noiseStrict && len(appCands)+len(unclearCands) > 1 && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
 		appCands, unclearCands = narrowDynamicCandsByWordSkeleton(ctx, input, live, n, appCands, unclearCands, getLiveWordSkel(), wordScoreCache)

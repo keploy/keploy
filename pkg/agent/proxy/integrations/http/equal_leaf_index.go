@@ -944,6 +944,30 @@ func (lc *leafCollector) finish() []uint64 {
 	return lc.hashes[:n]
 }
 
+// countNonDateEqualLeaves counts non-date equal leaves shared between two
+// sorted deduplicated leaf hash slices (as returned by leafCollector.finish).
+func countNonDateEqualLeaves(liveLeaves, recLeaves []uint64) int {
+	if len(liveLeaves) == 0 || len(recLeaves) == 0 {
+		return 0
+	}
+	i, j, eq := 0, 0, 0
+	for i < len(liveLeaves) && j < len(recLeaves) {
+		lv, rv := liveLeaves[i], recLeaves[j]
+		if lv == rv {
+			if lv&equalLeafDateBit == 0 {
+				eq++
+			}
+			i++
+			j++
+		} else if lv < rv {
+			i++
+		} else {
+			j++
+		}
+	}
+	return eq
+}
+
 // emitScalarLeaf hashes a scalar (path, value) leaf. If value parses as a
 // date/time/epoch within +/-400 days of lc.clock, clock-distance rules apply:
 //   - Recorded side: emits DATE_DIST (clock-distance bucket) AND RAW_DATE.

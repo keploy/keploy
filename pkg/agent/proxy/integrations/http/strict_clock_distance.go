@@ -874,7 +874,13 @@ func sameClockDistanceAcrossZonesHTTP(recVal string, recAt time.Time, liveVal st
 }
 
 func liveClockTokenKnownFromOutside(liveVal string, opts dynamicval.Options) bool {
-	if opts.IsKnownValue == nil || liveVal == "" {
+	if liveVal == "" {
+		return false
+	}
+	if dynamicval.HasInboundLiveDate(liveVal, opts) {
+		return true
+	}
+	if opts.IsKnownValue == nil {
 		return false
 	}
 	if opts.IsKnownValue(liveVal) {
