@@ -7922,12 +7922,6 @@ func matchBinaryFramedTextRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte
 	if len(recRaw) < 4 || len(liveRaw) < 4 || len(recRaw) > maxGenericDynamicValBytes || len(liveRaw) > maxGenericDynamicValBytes {
 		return false, genericMatchVerdict{}
 	}
-	// ClickHouse Native TCP Query packets: compare SQL and stage/compression
-	// strictly while treating client metadata (user, address, OS user, host,
-	// client name, query ID) as ordering-only (Unclear with notice).
-	if handled, v := matchClickHouseNativeQueryPayload(sess, recRaw, liveRaw); handled {
-		return true, v
-	}
 	// Go protobuf wire-encoded map<string,string> sequences (unordered keys).
 	if handled, v := matchProtobufStringMapPayload(sess, recRaw, liveRaw); handled {
 		return true, v
@@ -13491,4 +13485,29 @@ func hasRedactedRequestNoiseWithNC(mock *models.Mock, nc *util.NoiseChecker) boo
 		}
 	}
 	return false
+}
+
+func mockRequestBytesEqual(reqs []models.Payload, live []byte) bool {
+	if len(reqs) == 0 || len(live) == 0 {
+		return false
+	}
+	pos := 0
+	for i := range reqs {
+		for j := range reqs[i].Message {
+			m := reqs[i].Message[j]
+			if m.Type == models.String {
+				if pos+len(m.Data) > len(live) || string(live[pos:pos+len(m.Data)]) != m.Data {
+					return false
+				}
+				pos += len(m.Data)
+			} else {
+				dec, err := base64.StdEncoding.DecodeString(m.Data)
+				if err != nil || pos+len(dec) > len(live) || !bytes.Equal(live[pos:pos+len(dec)], dec) {
+					return false
+				}
+				pos += len(dec)
+			}
+		}
+	}
+	return pos == len(live)
 }
