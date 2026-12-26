@@ -17,6 +17,22 @@ func NewPrefixReader(prefix []byte, reader io.Reader) *PrefixReader {
 	}
 }
 
+// Buffered returns the number of unread bytes currently buffered in userspace
+// by this PrefixReader, including any buffered bytes reported by the
+// underlying reader when it implements Buffered() int.
+func (r *PrefixReader) Buffered() int {
+	if r == nil {
+		return 0
+	}
+	n := len(r.prefix)
+	if b, ok := r.reader.(interface{ Buffered() int }); ok {
+		if m := b.Buffered(); m > 0 {
+			n += m
+		}
+	}
+	return n
+}
+
 func (r *PrefixReader) Read(p []byte) (int, error) {
 	if len(r.prefix) > 0 {
 		n := copy(p, r.prefix)

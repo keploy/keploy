@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"math"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"github.com/agnivade/levenshtein"
 	"go.uber.org/zap"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
@@ -60,20 +62,37 @@ var heavyTurns = sync.OnceValue(func() chan struct{} {
 // and must be called once the match is over. A lighter call takes no turn and
 // is not watched: it runs to its end, past its client if that one left.
 func admit(ctx context.Context, client net.Conn, weight int64) (_ context.Context, end func(), err error) {
+	return admitMatch(ctx, client, weight, weight)
+}
+
+func admitMatch(ctx context.Context, client net.Conn, reqBodyBytes, weight int64) (_ context.Context, end func(), err error) {
 	if weight <= heavyCallBytes {
 		return ctx, func() {}, nil
 	}
 	ctx, stop := watchClient(ctx, client)
+	var lease *integrations.ReplayBudgetLease
+	if b := integrations.ReplayBudgetFrom(ctx); b != nil && reqBodyBytes > b.SmallBypassBytes() {
+		if active := integrations.ActiveReplayLeaseFrom(ctx); active == nil || active.Held() == 0 {
+			var aErr error
+			lease, aErr = b.Acquire(ctx, reqBodyBytes)
+			if aErr != nil {
+				stop()
+				return ctx, nil, aErr
+			}
+		}
+	}
 	select {
 	case heavyTurns() <- struct{}{}:
 		var once sync.Once
 		return ctx, func() {
 			once.Do(func() {
 				<-heavyTurns()
+				lease.Release()
 				stop()
 			})
 		}, nil
 	case <-ctx.Done():
+		lease.Release()
 		stop()
 		return ctx, nil, ctx.Err()
 	}
@@ -88,6 +107,9 @@ func admit(ctx context.Context, client net.Conn, weight int64) (_ context.Contex
 // such state) the call is matched to its end.
 func watchClient(ctx context.Context, client net.Conn) (_ context.Context, stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
+	if hc, ok := client.(*heldErrConn); ok && hc != nil {
+		client = hc.Conn
+	}
 	if client == nil {
 		return ctx, cancel
 	}
@@ -107,6 +129,122 @@ func watchClient(ctx context.Context, client net.Conn) (_ context.Context, stop 
 		}
 	}()
 	return ctx, cancel
+}
+
+// userspaceBufferedBytes inspects conn's wrapper chain for unread bytes
+// already buffered in userspace (e.g. *pUtil.PrefixReader or *bufio.Reader
+// inside *pUtil.Conn). When any layer holds opaque userspace buffering
+// (*tls.Conn record buffer or a non-nil Conn.Reader that does not expose
+// Buffered() int, such as io.MultiReader), opaque is true so callers treat
+// the unread byte count conservatively and never falsely abort a half-closed
+// request.
+func userspaceBufferedBytes(conn net.Conn) (buffered int64, opaque bool) {
+	for i := 0; i < 8; i++ {
+		if conn == nil {
+			return buffered, false
+		}
+		switch c := conn.(type) {
+		case *heldErrConn:
+			if c == nil {
+				return buffered, false
+			}
+			conn = c.Conn
+			continue
+		case *tls.Conn:
+			if c == nil {
+				return buffered, false
+			}
+			return 0, true
+		case *pUtil.Conn:
+			if c == nil {
+				return buffered, false
+			}
+			if c.Reader != nil && c.Reader != c.Conn {
+				b, ok := c.Reader.(interface{ Buffered() int })
+				if !ok {
+					return 0, true
+				}
+				if n := b.Buffered(); n > 0 {
+					buffered += int64(n)
+				}
+			}
+			conn = c.Conn
+			continue
+		}
+		u, ok := conn.(interface{ NetConn() net.Conn })
+		if !ok {
+			return buffered, false
+		}
+		conn = u.NetConn()
+	}
+	if conn != nil {
+		return 0, true
+	}
+	return buffered, false
+}
+
+// watchClientForBudget cancels the returned context when client has aborted or
+// disconnected without finishing its request while waiting on the replay byte
+// budget, without aborting a legitimate half-closed client (TCP CloseWrite /
+// CLOSE_WAIT) that has already transmitted its request and is waiting to read
+// our HTTP response:
+//   - A peer reset or full close past CLOSE_WAIT (CLOSE, LAST_ACK, CLOSING)
+//     always cancels immediately.
+//   - In CLOSE_WAIT (peer sent FIN on its write half), TCP guarantees every
+//     data byte sent before CloseWrite is already either buffered in userspace
+//     readers (*pUtil.PrefixReader / *bufio.Reader on *pUtil.Conn) or sitting
+//     in the kernel receive buffer (UnreadBytes). On a plain TCP socket with
+//     inspectable readers, if minRemainingBodyBytes > 0 and
+//     userBuffered + UnreadBytes < minRemainingBodyBytes, the client closed
+//     before sending the rest of its request body, so we cancel immediately.
+//     Otherwise (complete request already buffered/read, or opaque userspace
+//     buffering such as TLS or io.MultiReader), we keep waiting and only cancel
+//     if the peer subsequently resets the connection.
+func watchClientForBudget(ctx context.Context, client net.Conn, minRemainingBodyBytes int64) (_ context.Context, stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	if hc, ok := client.(*heldErrConn); ok && hc != nil {
+		client = hc.Conn
+	}
+	if client == nil {
+		return ctx, cancel
+	}
+	// Snapshot userspace-buffered bytes and poll interval synchronously before
+	// starting the watcher goroutine: nothing reads client while waiting on the
+	// budget, and waiting on done inside stop ensures the watcher goroutine has
+	// exited before the caller resumes reading or test cleanup runs.
+	userBuffered, opaqueBuffered := userspaceBufferedBytes(client)
+	pollEvery := clientPollEvery
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(pollEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				gone, halfClosed, known := pUtil.PeerClosedState(client)
+				if !known || !gone {
+					continue
+				}
+				if !halfClosed {
+					cancel()
+					return
+				}
+				if !opaqueBuffered && minRemainingBodyBytes > 0 &&
+					userBuffered < minRemainingBodyBytes &&
+					pUtil.UnreadBytes(client) < minRemainingBodyBytes-userBuffered {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() {
+		cancel()
+		<-done
+	}
 }
 
 // recordedBytes sums the body lengths of mocks of method, or of every mock
@@ -276,7 +414,8 @@ func (b *shingleBag) similarity(body string) float64 {
 // the call is heavy (admit), for a caller with no client to watch.
 func (h *HTTP) PerformFuzzyMatch(tcsMocks []*models.Mock, reqBuff []byte) (bool, *models.Mock) {
 	// A context that never ends takes a turn with no error.
-	ctx, end, _ := admit(context.Background(), nil, int64(len(reqBuff))+recordedBytes(tcsMocks, ""))
+	reqBytes := int64(len(reqBuff))
+	ctx, end, _ := admitMatch(context.Background(), nil, reqBytes, reqBytes+recordedBytes(tcsMocks, ""))
 	defer end()
 	ok, m, _ := h.performFuzzyMatch(ctx, tcsMocks, reqBuff)
 	return ok, m

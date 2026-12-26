@@ -5916,6 +5916,15 @@ func giveBack(reserve func(int64) bool, n int64) {
 // on any error (reserve refused, ErrDecodeRefused; the stream was too large,
 // or failed) nothing does: it gives back the buffer it drops.
 func readAllReserved(r io.Reader, limit int64, reserve func(int64) bool) ([]byte, error) {
+	return readAllReservedHint(r, limit, 0, reserve)
+}
+
+// readAllReservedHint is readAllReserved with an optional declared output size
+// hint (e.g. gzip ISIZE or zstd frame content size). When sizeHint > 0, the
+// initial buffer is sized to wholePages(min(sizeHint, limit)+1) so exact-size
+// streams decode in a single allocation without doubling past the declared
+// size on the final EOF read.
+func readAllReservedHint(r io.Reader, limit, sizeHint int64, reserve func(int64) bool) ([]byte, error) {
 	// The error is made only when it is returned, so a decode that fits
 	// allocates none (fmt would take its printer from its pool, and keep
 	// that pool's per-P array).
@@ -5925,8 +5934,15 @@ func readAllReserved(r io.Reader, limit int64, reserve func(int64) bool) ([]byte
 	// Each buffer's capacity is whole pages, the last one's too (it holds
 	// limit+1 bytes), so what it reserves for a buffer is what the
 	// allocator gives the buffer. The min keeps limit+1 in an int64.
-	lastCap := wholePages(min(limit, maxWholePages) + 1)
+	cappedLimit := min(limit, maxWholePages)
+	lastCap := wholePages(cappedLimit + 1)
 	startCap := min(int64(64*1024), lastCap)
+	if sizeHint > 0 {
+		hinted := wholePages(min(sizeHint, cappedLimit) + 1)
+		if hinted > startCap {
+			startCap = min(hinted, lastCap)
+		}
+	}
 	if !reserveFor(reserve, startCap) {
 		return nil, ErrDecodeRefused
 	}
@@ -6031,6 +6047,111 @@ func DecompressQuiet(logger *zap.Logger, encoding string, data []byte, limit int
 	return decompressReserving(logger, encoding, data, limit, nil, false)
 }
 
+// maxDecompressHintWireRatio bounds initial output buffer pre-allocation from
+// an untrusted declared size (such as a gzip RFC 1952 ISIZE trailer or zstd
+// frame content size) relative to the compressed wire length, and
+// maxDecompressInitialHintBytes caps the absolute initial pre-allocation.
+// Genuine HTTP payloads within these bounds still decode in a single
+// allocation, while a small payload with a false huge ISIZE cannot force a
+// multi-megabyte upfront slice allocation before the decoder reads a byte.
+const (
+	maxDecompressHintWireRatio    int64 = 8
+	maxDecompressInitialHintBytes int64 = 32 << 20
+)
+
+func initialDecompressSizeHint(encoding string, data []byte, limit int64) int64 {
+	hint := DeclaredDecompressedSize(encoding, data, limit)
+	if hint <= 0 {
+		return 0
+	}
+	maxByWire := maxDecompressInitialHintBytes
+	if n := int64(len(data)); n < maxDecompressInitialHintBytes/maxDecompressHintWireRatio {
+		maxByWire = n * maxDecompressHintWireRatio
+	}
+	if hint > maxByWire {
+		hint = maxByWire
+	}
+	return hint
+}
+
+// DecompressQuietReserving is DecompressQuiet with DecompressReserving's memory
+// reservation hook, accounting for decoder state and output buffer growth while
+// letting callers classify and log decode errors themselves. When the framing
+// header/trailer declares the uncompressed size (gzip ISIZE or zstd frame
+// content size), it pre-sizes the output buffer (bounded against false huge
+// headers) to avoid repeated doubling and transient 2x peak memory spikes.
+func DecompressQuietReserving(logger *zap.Logger, encoding string, data []byte, limit int64, reserve func(n int64) bool) ([]byte, error) {
+	return decompressReservingHint(logger, encoding, data, limit, initialDecompressSizeHint(encoding, data, limit), reserve, false)
+}
+
+// EstimatedDecompressReserveBytes returns the exact byte reservation that
+// DecompressQuietReserving will request up front (output buffer rounded to
+// whole heap pages plus decoder state) when the format declares its
+// uncompressed size, or 0 when no uncompressed size is declared.
+func EstimatedDecompressReserveBytes(encoding string, data []byte, limit int64) int64 {
+	hint := initialDecompressSizeHint(encoding, data, limit)
+	if hint <= 0 {
+		return 0
+	}
+	cappedLimit := int64(maxWholePages)
+	if limit > 0 {
+		cappedLimit = min(limit, maxWholePages)
+	}
+	lastCap := wholePages(cappedLimit + 1)
+	bufCap := min(int64(64*1024), lastCap)
+	if hinted := wholePages(min(hint, cappedLimit) + 1); hinted > bufCap {
+		bufCap = min(hinted, lastCap)
+	}
+	var state int64
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "gzip":
+		state = gzipDecoderStateBytes
+	case "zstd":
+		state = zstdDecoderBaseBytes + zstdWindowForReserve(data)
+	}
+	if bufCap > math.MaxInt64-state {
+		return math.MaxInt64
+	}
+	return bufCap + state
+}
+
+// DeclaredDecompressedSize inspects compression framing headers/trailers to
+// estimate the uncompressed payload size when the format declares one (gzip
+// ISIZE trailer, zstd frame content size), clamped to limit when limit > 0.
+// Returns 0 when the format does not declare an uncompressed size (e.g. brotli
+// or streaming zstd) or when the header is incomplete.
+func DeclaredDecompressedSize(encoding string, data []byte, limit int64) int64 {
+	var declared uint64
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "gzip":
+		// RFC 1952: 10-byte header + 8-byte trailer; last 4 bytes are ISIZE
+		// (uncompressed length mod 2^32, little-endian).
+		n := len(data)
+		if n < 18 || data[0] != 0x1f || data[1] != 0x8b {
+			return 0
+		}
+		declared = uint64(data[n-4]) | uint64(data[n-3])<<8 | uint64(data[n-2])<<16 | uint64(data[n-1])<<24
+	case "zstd":
+		var hdr zstd.Header
+		if err := hdr.Decode(data); err != nil || !hdr.HasFCS {
+			return 0
+		}
+		declared = hdr.FrameContentSize
+	default:
+		return 0
+	}
+	if declared == 0 {
+		return 0
+	}
+	if limit > 0 && declared > uint64(limit) {
+		return limit
+	}
+	if declared > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(declared)
+}
+
 // IsSupportedContentEncoding reports whether keploy decodes (or passes through
 // uncompressed as empty/identity) the given Content-Encoding value.
 func IsSupportedContentEncoding(encoding string) bool {
@@ -6128,6 +6249,10 @@ func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 }
 
 func decompressReserving(logger *zap.Logger, encoding string, data []byte, limit int64, reserve func(n int64) bool, logDecodeErr bool) ([]byte, error) {
+	return decompressReservingHint(logger, encoding, data, limit, 0, reserve, logDecodeErr)
+}
+
+func decompressReservingHint(logger *zap.Logger, encoding string, data []byte, limit, sizeHint int64, reserve func(n int64) bool, logDecodeErr bool) ([]byte, error) {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "br":
 		logger.Debug("decompressing brotli compressed data")
@@ -6143,7 +6268,7 @@ func decompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 			}
 		}
 		reader := brotli.NewReader(bytes.NewReader(data))
-		decodedData, err := readAllReserved(reader, limit, reserve)
+		decodedData, err := readAllReservedHint(reader, limit, sizeHint, reserve)
 		giveBack(reserve, state) // the reader, and its ring buffer, are dropped here
 		if err != nil {
 			// Over-limit is reported by the caller (e.g. Capture logs it as
@@ -6174,7 +6299,7 @@ func decompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 			return nil, err
 		}
 		defer reader.Close()
-		decodedData, err := readAllReserved(reader, limit, reserve)
+		decodedData, err := readAllReservedHint(reader, limit, sizeHint, reserve)
 		if err != nil {
 			// See the brotli branch: over-limit and a refusal are the
 			// caller's to report.
@@ -6202,7 +6327,7 @@ func decompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 			return nil, err
 		}
 		defer reader.Close()
-		decodedData, err := readAllReserved(reader, limit, reserve)
+		decodedData, err := readAllReservedHint(reader, limit, sizeHint, reserve)
 		if err != nil {
 			if logDecodeErr && !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
 				utils.LogError(logger, err, "failed to read the zstd compressed data")
