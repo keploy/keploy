@@ -1043,8 +1043,9 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 	}
 
 	// Refuse snake_case/kebab-case dictionary word phrases (e.g.
-	// "awaiting_payment_step2" vs "refund_blocked_by_risk1") in every field.
-	if isWordPhrase(recVal) || isWordPhrase(liveVal) {
+	// "awaiting_payment_step2" vs "refund_blocked_by_risk1", even with trailing
+	// Base64-like '=' padding) in every field.
+	if isWordPhrase(strings.TrimRight(recVal, "=")) || isWordPhrase(strings.TrimRight(liveVal, "=")) {
 		return KindNone, false
 	}
 
@@ -2948,6 +2949,13 @@ func allowsHexIDByContext(opts Options) bool {
 	return IsOpaqueTokenFieldName(opts.FieldName) || IsCredentialFieldName(opts.FieldName)
 }
 
+// IsDeniedDigestFieldName reports whether fieldName denotes a deterministic
+// content hash, checksum, commit, ETag, or financial-account identifier that
+// must always stay exact.
+func IsDeniedDigestFieldName(fieldName string) bool {
+	return isDeniedDigestFieldName(fieldName)
+}
+
 // isDeniedDigestFieldName refuses content-hash, checksum, commit, ETag, and
 // financial-account field names from ever matching dynamically.
 func isDeniedDigestFieldName(fieldName string) bool {
@@ -3047,8 +3055,8 @@ func IsOpaqueTokenFieldName(fieldName string) bool {
 		return isAuthParentPath(fieldName)
 	}
 	switch low {
-	case "token", "nonce", "signature", "sig", "csrf", "xsrf",
-		"jti", "jwt", "hmac", "snowflake", "snowflake_id",
+	case "token", "nonce", "signature", "sign", "sig", "csrf", "xsrf",
+		"jti", "jwt", "hmac", "mac", "snowflake", "snowflake_id",
 		"api_key", "apikey",
 		"idempotency_key", "idempotency-key", "idempotencykey",
 		"request_id", "request-id", "requestid", "req_id", "reqid",
@@ -4052,12 +4060,22 @@ func isAnyStructuredOrDigest(s string) bool {
 	if containsDeniedDigestLabel(s) {
 		return true
 	}
+	// Pure standard Base64 signatures (no '_', '-', ':', '.') containing '/'
+	// can occasionally have a 27-char random slice before '/' that matches
+	// IsKSUID; never reject verified binary Base64 bytes on '/' slices.
+	if _, hasStd, ok := isStrictStdBase64BinaryCandidate(s); ok && hasStd {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
 		if !isWrapperDelim(s[i]) {
 			continue
 		}
 		nonB64 := isNonB64URLDelim(s[i])
 		checkSeg := func(sub string) bool {
+			sub = strings.TrimRight(sub, "=")
+			if sub == "" {
+				return false
+			}
 			if isRejectedDigestOrUUIDSegment(sub) {
 				return true
 			}
@@ -4535,6 +4553,9 @@ func matchBase64OrURLTokenRaw(recVal, liveVal string, opts Options, rotated bool
 		}
 		return KindNone, true, false
 	}
+	if looksLikeSlashPathPair(recVal, liveVal) {
+		return KindNone, false, false
+	}
 	rDec, rStd, rOk := tryDecodeBase64Candidate(recVal)
 	lDec, lStd, lOk := tryDecodeBase64Candidate(liveVal)
 	if !rOk && !lOk {
@@ -4559,6 +4580,10 @@ func matchBase64OrURLTokenRaw(recVal, liveVal string, opts Options, rotated bool
 	// Both decoded to >= 15 non-text random bytes (standard Base64 or unpadded
 	// Base64URL): accept cleanly with 0% random refusal!
 	if rOk && lOk && len(rDec) >= 15 && len(lDec) >= 15 {
+		if (strings.ContainsRune(recVal, '+') && !hasRandomBase64SlashTransitions(recVal)) ||
+			(strings.ContainsRune(liveVal, '+') && !hasRandomBase64SlashTransitions(liveVal)) {
+			return KindNone, true, false
+		}
 		// Require mixed case or digits/symbols on unpadded URL-safe strings so
 		// pure-lowercase English words never decode as "random bytes".
 		if (!rStd && !hasMixedTokenCharset(recVal)) || (!lStd && !hasMixedTokenCharset(liveVal)) {
@@ -4589,6 +4614,742 @@ func matchBase64OrURLTokenRaw(recVal, liveVal string, opts Options, rotated bool
 		return KindNone, true, false
 	}
 	return KindNone, false, false
+}
+
+// isPlainSlashPathWordSeg reports whether seg looks like a plain human path
+// segment (lowercase word, TitleCase word, short version tag vN, or digits).
+func isPlainSlashPathWordSeg(seg string, minAlphaLen int) bool {
+	if seg == "" {
+		return false
+	}
+	if isAllDigits(seg) {
+		return true
+	}
+	// Short version tag such as v1, v2, v10.
+	if len(seg) >= 2 && len(seg) <= 4 && (seg[0] == 'v' || seg[0] == 'V') && isAllDigits(seg[1:]) {
+		return true
+	}
+	if len(seg) < minAlphaLen {
+		return false
+	}
+	// Pure lowercase ASCII word (e.g. users, alice, bobby, admin, guest) or
+	// TitleCase word (e.g. Users, Alice, Admin).
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if i == 0 {
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				continue
+			}
+			return false
+		}
+		if c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+// isPlainAlphaPathWord reports whether seg is a plain lowercase or TitleCase
+// alphabetic word of at least minLen characters (never digits).
+func isPlainAlphaPathWord(seg string, minLen int) bool {
+	if len(seg) < minLen {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if i == 0 {
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				continue
+			}
+			return false
+		}
+		if c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+// isAllUpperAlpha reports whether seg is a pure uppercase ASCII word of at
+// least minLen characters, excluding long repeated-letter sequences such as
+// zero-padded Base64 ("AAAAAAAAAAAA") while still matching short codes ("AAA").
+func isAllUpperAlpha(seg string, minLen int) bool {
+	if len(seg) < minLen {
+		return false
+	}
+	first := seg[0]
+	distinct := false
+	for i := 0; i < len(seg); i++ {
+		if seg[i] < 'A' || seg[i] > 'Z' {
+			return false
+		}
+		if seg[i] != first {
+			distinct = true
+		}
+	}
+	return len(seg) <= 4 || distinct
+}
+
+// isShortAlphaDigitTag reports whether seg is a prefix tag of 1-2 ASCII
+// letters followed by digits (e.g. "v1", "v2", "u1", "u10000", "id20000").
+func isShortAlphaDigitTag(seg string) bool {
+	if len(seg) < 2 || len(seg) > 16 {
+		return false
+	}
+	letters := 0
+	for letters < len(seg) && ((seg[letters] >= 'a' && seg[letters] <= 'z') || (seg[letters] >= 'A' && seg[letters] <= 'Z')) {
+		letters++
+	}
+	digits := len(seg) - letters
+	if letters < 1 || letters > 2 || digits < 1 {
+		return false
+	}
+	return isAllDigits(seg[letters:])
+}
+
+// isHumanWordWithSuffix reports whether seg is a CamelCase/PascalCase word or
+// a plain word with a human suffix such as a single uppercase variant letter
+// ("TenantA", "RegionB", "UserX") or trailing digits ("user1", "order12",
+// "org10000", "OrderV20"), excluding degenerate repeated-letter prefixes such
+// as zero-padded Base64 ("AAAAAAAAAAAA1234567").
+func isHumanWordWithSuffix(seg string) bool {
+	if len(seg) < 3 || strings.ContainsAny(seg, "-_./+=") {
+		return false
+	}
+	// "<PlainWord><SingleUpper>" (e.g. "TenantA", "RegionB", "UserX", "teamX").
+	last := seg[len(seg)-1]
+	if last >= 'A' && last <= 'Z' && isPlainAlphaPathWord(seg[:len(seg)-1], 3) {
+		return true
+	}
+	end := len(seg)
+	trailingDigits := 0
+	for end > 0 && seg[end-1] >= '0' && seg[end-1] <= '9' {
+		end--
+		trailingDigits++
+	}
+	if end < 3 {
+		return false
+	}
+	stem := seg[:end]
+	if trailingDigits == 0 {
+		return isPascalOrCamelWord(stem)
+	}
+	if isPlainAlphaPathWord(stem, 3) || isAllUpperAlpha(stem, 3) || isPascalOrCamelWord(stem) {
+		return true
+	}
+	if len(stem) >= 4 && (stem[len(stem)-1] == 'V' || stem[len(stem)-1] == 'v') {
+		base := stem[:len(stem)-1]
+		return isPlainAlphaPathWord(base, 3) || isAllUpperAlpha(base, 3) || isPascalOrCamelWord(base)
+	}
+	return false
+}
+
+// isHumanPathSeg reports whether seg looks like a human path segment (plain
+// word, ALL-CAPS label, digits, short alpha+digit tag, word phrase, or
+// CamelCase/word+suffix identifier) rather than a random Base64 slice.
+func isHumanPathSeg(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	return isAllDigits(seg) ||
+		isShortAlphaDigitTag(seg) ||
+		isPlainAlphaPathWord(seg, 2) ||
+		isAllUpperAlpha(seg, 2) ||
+		isWordPhrase(seg) ||
+		isHumanWordWithSuffix(seg)
+}
+
+// slashOnlyHasHumanPathPrefix reports whether a slash-only string (no '+', no
+// '=') looks like a slash-delimited path containing human word segments
+// (e.g. "users/alice/<token>", "/v1/admin/<token>", "billing/invoices/<tok>").
+func slashOnlyHasHumanPathPrefix(s string) bool {
+	if !strings.Contains(s, "/") || strings.ContainsAny(s, "+=") {
+		return false
+	}
+	segs := strings.Split(s, "/")
+	humanSegs := 0
+	for i := 0; i < len(segs)-1; i++ {
+		seg := segs[i]
+		if seg == "" {
+			continue
+		}
+		if isPlainAlphaPathWord(seg, 4) || isAllUpperAlpha(seg, 4) || isWordPhrase(seg) || isPascalOrCamelWordWithTrailingDigits(seg) {
+			return true
+		}
+		if isPlainSlashPathWordSeg(seg, 2) || isAllUpperAlpha(seg, 2) || isShortAlphaDigitTag(seg) {
+			humanSegs++
+			if humanSegs >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasASCIIVowel reports whether s contains an ASCII vowel (a, e, i, o, u, y).
+func hasASCIIVowel(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case 'a', 'e', 'i', 'o', 'u', 'y', 'A', 'E', 'I', 'O', 'U', 'Y':
+			return true
+		}
+	}
+	return false
+}
+
+// hasLeadingHumanPathPrefix reports whether s (after trimming leading '/')
+// starts with at least two consecutive human path segments before a trailing
+// segment, where at least one of those leading segments is a >=3-letter plain
+// alphabetic word containing an ASCII vowel (e.g. "users/alice/<sig>").
+func hasLeadingHumanPathPrefix(s string) bool {
+	trimmed := strings.TrimLeft(s, "/")
+	if !strings.Contains(trimmed, "/") {
+		return false
+	}
+	segs := strings.Split(trimmed, "/")
+	if len(segs) < 3 {
+		return false
+	}
+	s0, s1 := segs[0], segs[1]
+	if !isHumanPathSeg(s0) || !isHumanPathSeg(s1) {
+		return false
+	}
+	isVowelWord := func(seg string) bool {
+		return (isPlainAlphaPathWord(seg, 3) || isAllUpperAlpha(seg, 3)) && hasASCIIVowel(seg)
+	}
+	return isVowelWord(s0) || isVowelWord(s1)
+}
+
+// looksLikeSlashPathPair reports whether two slash-bearing strings behave like
+// slash-delimited paths (a multi-segment human path prefix on either side,
+// paired human path segments at a shared prefix or trailing index after
+// trimming leading '/' and trailing '=', or slash-only paths with human word
+// prefixes) that must be compared segment-by-segment rather than treated as
+// one Base64 token.
+func looksLikeSlashPathPair(uRec, uLive string) bool {
+	if hasLeadingHumanPathPrefix(uRec) || hasLeadingHumanPathPrefix(uLive) {
+		return true
+	}
+	rTrim := strings.TrimLeft(uRec, "/")
+	lTrim := strings.TrimLeft(uLive, "/")
+	if !strings.Contains(rTrim, "/") || !strings.Contains(lTrim, "/") {
+		return false
+	}
+	rSegs := strings.Split(rTrim, "/")
+	lSegs := strings.Split(lTrim, "/")
+	minPrefix := len(rSegs) - 1
+	if len(lSegs)-1 < minPrefix {
+		minPrefix = len(lSegs) - 1
+	}
+	for i := 0; i < minPrefix; i++ {
+		rs, ls := rSegs[i], lSegs[i]
+		if rs == "" || ls == "" {
+			continue
+		}
+		if isHumanPathSeg(rs) && isHumanPathSeg(ls) {
+			return true
+		}
+	}
+	// Check trailing segment regardless of slash count (e.g. "<sig>/users=" vs
+	// "<sig>/items=", even when the signatures have different slash counts).
+	// Require a >=3-letter vowel-bearing word or word phrase so short random
+	// Base64 tail chunks (e.g. ".../XY=" vs ".../12=") never falsely collide.
+	rLast := strings.TrimRight(rSegs[len(rSegs)-1], "=")
+	lLast := strings.TrimRight(lSegs[len(lSegs)-1], "=")
+	isTrailingHumanWord := func(seg string) bool {
+		if seg == "" {
+			return false
+		}
+		if isWordPhrase(seg) {
+			return true
+		}
+		return (isPlainAlphaPathWord(seg, 3) || isAllUpperAlpha(seg, 3) || isHumanWordWithSuffix(seg)) && hasASCIIVowel(seg)
+	}
+	if isTrailingHumanWord(rLast) && isTrailingHumanWord(lLast) {
+		return true
+	}
+	// Even with unequal slash counts, if both sides are slash-only (no '+', no '=')
+	// and both have human path word prefixes, treat as paths, not Base64 tokens.
+	if !strings.ContainsAny(uRec, "+=") && !strings.ContainsAny(uLive, "+=") {
+		if slashOnlyHasHumanPathPrefix(uRec) && slashOnlyHasHumanPathPrefix(uLive) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasRandomBase64SlashTransitions reports whether s has the rapid mixed-class
+// character transitions of random Base64 bytes rather than human slash paths,
+// plus-joined words, or PascalCase/word+digit identifiers (e.g.
+// "/v1/TenantA/orders12", "alice+Bob+Carol/item", "UserA+UserB/orders/1").
+func hasRandomBase64SlashTransitions(s string) bool {
+	return hasRandomBase64SlashTransitionsWithPad(s, strings.HasSuffix(s, "="))
+}
+
+func hasRandomBase64SlashTransitionsWithPad(s string, hasPad bool) bool {
+	payload := strings.TrimRight(s, "=")
+	totalTrans := 0
+	hasRandomSeg := false
+	nonHumanMixedSegs := 0
+	charClass := func(c byte) int {
+		switch {
+		case c >= 'A' && c <= 'Z':
+			return 1
+		case c >= 'a' && c <= 'z':
+			return 2
+		case c >= '0' && c <= '9':
+			return 3
+		default:
+			return 0
+		}
+	}
+	for start := 0; start <= len(payload); {
+		end := start
+		for end < len(payload) && payload[end] != '/' && payload[end] != '+' {
+			end++
+		}
+		seg := payload[start:end]
+		if len(seg) > 0 {
+			segTrans := 0
+			upperToUpper := 0
+			hasUpper := false
+			hasLower := false
+			hasDigit := false
+			prev := 0
+			for j := 0; j < len(seg); j++ {
+				cls := charClass(seg[j])
+				if cls == 1 {
+					hasUpper = true
+					if prev == 1 {
+						upperToUpper++
+					}
+				} else if cls == 2 {
+					hasLower = true
+				} else if cls == 3 {
+					hasDigit = true
+				}
+				if prev != 0 && cls != prev {
+					segTrans++
+				}
+				prev = cls
+			}
+			totalTrans += segTrans
+			humanLike := isAllDigits(seg) || isPlainAlphaPathWord(seg, 1) ||
+				isAllUpperAlpha(seg, 2) ||
+				isWordPhrase(seg) || isPascalOrCamelWordWithTrailingDigits(seg) ||
+				(upperToUpper == 0 && segTrans <= 3 && (!hasUpper || !hasLower || !hasDigit))
+			if !humanLike {
+				if segTrans >= 6 ||
+					(segTrans >= 4 && (upperToUpper > 0 || (hasUpper && hasLower && hasDigit))) ||
+					(hasPad && ((upperToUpper > 0 && (hasLower || hasDigit)) || segTrans >= 3)) {
+					hasRandomSeg = true
+				}
+				if segTrans >= 3 && hasUpper && (hasLower || hasDigit) {
+					nonHumanMixedSegs++
+				}
+			}
+		}
+		if end == len(payload) {
+			break
+		}
+		start = end + 1
+	}
+	if totalTrans < 5 {
+		return false
+	}
+	return hasRandomSeg || (totalTrans >= 7 && nonHumanMixedSegs >= 2)
+}
+
+// isStrictStdBase64BinaryCandidate checks whether s is a strictly canonical
+// standard Base64 value (alphabet [A-Za-z0-9+/] with optional trailing '=' or
+// '==', no '-'/'_' URL-safe chars) with mixed upper+lower case, random
+// transition density (rejecting human slash paths and plus-joined word
+// expressions), and strict decoding to >= 15 non-JSON, non-printable-UTF8
+// random bytes. hasStdMarker reports whether s contains '+', '/', or '='.
+func isStrictStdBase64BinaryCandidate(s string) (dec []byte, hasStdMarker bool, ok bool) {
+	return isStrictStdBase64BinaryCandidateWithPad(s, strings.HasSuffix(s, "="))
+}
+
+func isStrictStdBase64BinaryCandidateWithPad(s string, treatPadded bool) (dec []byte, hasStdMarker bool, ok bool) {
+	if len(s) < 16 || len(s) > MaxJWTLen || len(s)%4 == 1 {
+		return nil, false, false
+	}
+	var hasPlus, hasSlash, hasUpper, hasLower bool
+	eqCount := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if eqCount > 0 {
+			if c != '=' {
+				return nil, false, false
+			}
+			eqCount++
+			continue
+		}
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+		case c == '+':
+			hasPlus = true
+		case c == '/':
+			hasSlash = true
+		case c == '=':
+			eqCount = 1
+		default:
+			return nil, false, false
+		}
+	}
+	if eqCount > 2 || !hasUpper || !hasLower {
+		return nil, false, false
+	}
+	if isNonRandomWordOrBusinessValue(s) || !hasRandomBase64SlashTransitionsWithPad(s, treatPadded || eqCount > 0) {
+		return nil, false, false
+	}
+	if hasSlash {
+		slashOnly := !hasPlus && eqCount == 0
+		if slashOnly && slashOnlyHasHumanPathPrefix(s) {
+			return nil, false, false
+		}
+		if !base64SlashSegmentsAllowed(s, slashOnly) {
+			return nil, false, false
+		}
+	}
+	var err error
+	if eqCount > 0 {
+		if len(s)%4 != 0 {
+			return nil, false, false
+		}
+		dec, err = base64.StdEncoding.Strict().DecodeString(s)
+	} else {
+		dec, err = base64.RawStdEncoding.Strict().DecodeString(s)
+	}
+	if err != nil || len(dec) < 15 {
+		return nil, false, false
+	}
+	if isJSONPayload(dec) || isPrintableUTF8Text(dec) || !hasDistinctBytes(dec, 4) {
+		return nil, false, false
+	}
+	return dec, hasPlus || hasSlash || eqCount > 0, true
+}
+
+// stripEqualHumanPathEdge strips matching leading '/' and equal leading or
+// trailing human path segments (e.g. "bobby/" == "bobby/", "/bobby/" ==
+// "/bobby/", "users/alice/" == "users/alice/", "/items=" == "/items=",
+// "/staging==" == "/staging==") from uRec and uLive. If only one side begins
+// with '/', no edge is stripped so asymmetric paths are never collapsed.
+func stripEqualHumanPathEdge(uRec, uLive string) (recRem, liveRem string, stripped bool) {
+	if strings.HasPrefix(uRec, "/") != strings.HasPrefix(uLive, "/") {
+		return uRec, uLive, false
+	}
+	r, l := uRec, uLive
+	for strings.HasPrefix(r, "/") && strings.HasPrefix(l, "/") {
+		r = r[1:]
+		l = l[1:]
+	}
+	for {
+		ri := strings.IndexByte(r, '/')
+		li := strings.IndexByte(l, '/')
+		if ri <= 0 || li <= 0 {
+			break
+		}
+		rSeg, lSeg := r[:ri], l[:li]
+		if rSeg != lSeg || !isHumanPathSeg(rSeg) {
+			break
+		}
+		r = r[ri+1:]
+		l = l[li+1:]
+		stripped = true
+	}
+	for {
+		ri := strings.LastIndexByte(r, '/')
+		li := strings.LastIndexByte(l, '/')
+		if ri < 0 || li < 0 {
+			break
+		}
+		rSeg, lSeg := r[ri+1:], l[li+1:]
+		rTrim := strings.TrimRight(rSeg, "=")
+		if rSeg == "" || rSeg != lSeg || !isHumanPathSeg(rTrim) {
+			break
+		}
+		r = r[:ri]
+		l = l[:li]
+		stripped = true
+	}
+	return r, l, stripped
+}
+
+// hasResidualHumanEdgeSeg reports whether a stripped signature remainder still
+// begins or ends with a readable human path segment separated by '/' (for
+// example "bob/<sig>", "TenantB/<sig>", "org10000/<sig>", "1001/<sig>", or
+// "v1/<sig>" after stripping an equal "users/alice/" prefix).
+func hasResidualHumanEdgeSeg(s string) bool {
+	isResidualHuman := func(seg string, leading bool) bool {
+		if (isPlainAlphaPathWord(seg, 3) || isAllUpperAlpha(seg, 3)) && hasASCIIVowel(seg) {
+			return true
+		}
+		if isWordPhrase(seg) || (isHumanWordWithSuffix(seg) && hasASCIIVowel(seg)) {
+			return true
+		}
+		if len(seg) >= 3 && isAllDigits(seg) {
+			return true
+		}
+		if leading && len(seg) >= 2 && len(seg) <= 16 &&
+			((seg[0] == 'v' || seg[0] == 'V' || seg[0] == 'u' || seg[0] == 'U') && isAllDigits(seg[1:]) ||
+				(len(seg) >= 3 && strings.EqualFold(seg[:2], "id") && isAllDigits(seg[2:]))) {
+			return true
+		}
+		return false
+	}
+	if i := strings.IndexByte(s, '/'); i > 0 && isResidualHuman(s[:i], true) {
+		return true
+	}
+	if i := strings.LastIndexByte(s, '/'); i >= 0 && i+1 < len(s) {
+		if isResidualHuman(strings.TrimRight(s[i+1:], "="), false) {
+			return true
+		}
+	}
+	return false
+}
+
+// isStrippedBase64SigRemainder reports whether rem (obtained by stripping an
+// equal human path prefix/suffix from full) is a canonical standard Base64
+// signature remainder: either rem itself decodes strictly as >= 15 random
+// bytes, or full decodes strictly as >= 15 random bytes and rem is a >=16-char
+// random Base64 payload slice carrying '+', '/', or '='.
+func isStrippedBase64SigRemainder(full, rem string) (hasStd bool, ok bool) {
+	if len(rem) < 16 || len(rem) > MaxJWTLen {
+		return false, false
+	}
+	fullPadded := strings.HasSuffix(full, "=")
+	if _, rStd, rOk := isStrictStdBase64BinaryCandidateWithPad(rem, fullPadded); rOk {
+		return rStd, true
+	}
+	// Fail closed if the stripped remainder itself decodes as Base64 JSON,
+	// printable UTF-8/ASCII text (e.g. Basic credentials), or low-entropy bytes
+	// so decoding the surrounding equal path prefix can never mask them.
+	if len(rem)%4 != 1 {
+		if dec, ok := decodeBase64Flexible(rem); ok {
+			if isJSONPayload(dec) || (len(dec) >= 8 && isPrintableUTF8Text(dec)) || isPrintableASCIIText(dec) || !hasDistinctBytes(dec, 4) {
+				return false, false
+			}
+		}
+	}
+	if _, fullStd, fullOk := isStrictStdBase64BinaryCandidate(full); !fullOk || !fullStd {
+		return false, false
+	}
+	var hasPlus, hasSlash, hasUpper, hasLower bool
+	eqCount := 0
+	for i := 0; i < len(rem); i++ {
+		c := rem[i]
+		if eqCount > 0 {
+			if c != '=' {
+				return false, false
+			}
+			eqCount++
+			continue
+		}
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+		case c == '+':
+			hasPlus = true
+		case c == '/':
+			hasSlash = true
+		case c == '=':
+			eqCount = 1
+		default:
+			return false, false
+		}
+	}
+	if eqCount > 2 || !hasUpper || !hasLower || (!hasPlus && !hasSlash && eqCount == 0) {
+		return false, false
+	}
+	if isNonRandomWordOrBusinessValue(rem) || isAnyStructuredOrDigest(rem) {
+		return false, false
+	}
+	if !hasRandomBase64SlashTransitionsWithPad(rem, fullPadded || eqCount > 0) {
+		return false, false
+	}
+	if hasSlash {
+		slashOnly := !hasPlus && eqCount == 0
+		if slashOnly && slashOnlyHasHumanPathPrefix(rem) {
+			return false, false
+		}
+		if !base64SlashSegmentsAllowed(rem, slashOnly) {
+			return false, false
+		}
+	}
+	return true, true
+}
+
+// matchBase64BinaryTokenCore evaluates whether uRec and uLive are either whole
+// standard Base64 binary tokens or share an identical human path prefix/suffix
+// whose remaining signature parts are distinct standard Base64 binary tokens.
+// Returns the core signature slices to check for pairwise independence.
+func matchBase64BinaryTokenCore(uRec, uLive string) (recCore, liveCore string, ok bool) {
+	if recRem, liveRem, stripped := stripEqualHumanPathEdge(uRec, uLive); stripped {
+		if recRem == "" || liveRem == "" || recRem == liveRem {
+			return "", "", false
+		}
+		if looksLikeSlashPathPair(recRem, liveRem) || hasResidualHumanEdgeSeg(recRem) || hasResidualHumanEdgeSeg(liveRem) {
+			return "", "", false
+		}
+		rStd, rOk := isStrippedBase64SigRemainder(uRec, recRem)
+		if !rOk {
+			return "", "", false
+		}
+		lStd, lOk := isStrippedBase64SigRemainder(uLive, liveRem)
+		if !lOk || (!rStd && !lStd) {
+			return "", "", false
+		}
+		return recRem, liveRem, true
+	}
+	if looksLikeSlashPathPair(uRec, uLive) {
+		return "", "", false
+	}
+	_, rStd, rOk := isStrictStdBase64BinaryCandidate(uRec)
+	if !rOk {
+		return "", "", false
+	}
+	_, lStd, lOk := isStrictStdBase64BinaryCandidate(uLive)
+	if !lOk || (!rStd && !lStd) {
+		return "", "", false
+	}
+	return uRec, uLive, true
+}
+
+// IsBase64BinaryTokenShape reports whether recVal and liveVal are structurally
+// distinct canonical standard Base64 binary tokens (whole or after stripping an
+// identical leading/trailing human path edge, with at least one signature part
+// carrying '+', '/', or '='), independent of field name or policy guards.
+func IsBase64BinaryTokenShape(recVal, liveVal string) bool {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return false
+	}
+	uRec := unescapeIfPercentEncoded(recVal)
+	uLive := unescapeIfPercentEncoded(liveVal)
+	if uRec == uLive {
+		return false
+	}
+	_, _, ok := matchBase64BinaryTokenCore(uRec, uLive)
+	return ok
+}
+
+// IsBase64BinaryTokenPair reports whether recVal and liveVal are distinct
+// standard Base64 values (whole or after stripping an equal human path edge,
+// with at least one signature part carrying '+', '/', or '=') decoding to
+// >= 15 non-JSON, non-printable-UTF8 random bytes, independent of field name.
+// It fails closed on MockReplay, denied digest field names, known values,
+// earlier answers, repeated clear-count values, shared-prefix/correlated
+// values, IBANs, JWTs, structured IDs, and wrapped known segments.
+func IsBase64BinaryTokenPair(recVal, liveVal string, opts Options) bool {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return false
+	}
+	if isDeniedDigestFieldName(opts.FieldName) {
+		return false
+	}
+	uRec := unescapeIfPercentEncoded(recVal)
+	uLive := unescapeIfPercentEncoded(liveVal)
+	if uRec == uLive {
+		return false
+	}
+	recCore, liveCore, ok := matchBase64BinaryTokenCore(uRec, uLive)
+	if !ok {
+		return false
+	}
+	if !tokensPairwiseIndependent(recCore, liveCore) {
+		return false
+	}
+	if isKnownPair(opts, recVal, liveVal) || isAnsweredBeforeRec(opts, recVal) {
+		return false
+	}
+	if (uRec != recVal || uLive != liveVal) && (isKnownPair(opts, uRec, uLive) || isAnsweredBeforeRec(opts, uRec)) {
+		return false
+	}
+	if (recCore != uRec || liveCore != uLive) && (isKnownPair(opts, recCore, liveCore) || isAnsweredBeforeRec(opts, recCore)) {
+		return false
+	}
+	if (opts.RecClearCount != nil && (opts.RecClearCount(recVal) > 1 || (uRec != recVal && opts.RecClearCount(uRec) > 1) || (recCore != uRec && opts.RecClearCount(recCore) > 1))) ||
+		(opts.LiveClearCount != nil && (opts.LiveClearCount(liveVal) > 1 || (uLive != liveVal && opts.LiveClearCount(uLive) > 1) || (liveCore != uLive && opts.LiveClearCount(liveCore) > 1))) {
+		return false
+	}
+	if isValidIBAN(uRec) || isValidIBAN(uLive) ||
+		looksLikeJWT(uRec) || looksLikeJWT(uLive) ||
+		hasLeadingDeniedDigestPrefix(uRec) || hasLeadingDeniedDigestPrefix(uLive) ||
+		containsDeniedDigestLabel(uRec) || containsDeniedDigestLabel(uLive) ||
+		isAnyStructuredOrDigest(recCore) || isAnyStructuredOrDigest(liveCore) {
+		return false
+	}
+	if hasKnownWrappedSegment(opts, uRec, uLive) {
+		return false
+	}
+	if (recCore != uRec || liveCore != uLive) && hasKnownWrappedSegment(opts, recCore, liveCore) {
+		return false
+	}
+	if i := strings.IndexByte(recCore, '/'); i > 0 && i <= 4 {
+		if j := strings.IndexByte(liveCore, '/'); j > 0 && j <= 4 && recCore[:i] != liveCore[:j] {
+			if isKnownPair(opts, recCore[:i], liveCore[:j]) {
+				return false
+			}
+		}
+	}
+	if recCore != uRec || liveCore != uLive {
+		return true
+	}
+	kind, handled, ok := matchBase64OrURLTokenRaw(uRec, uLive, opts, false)
+	return handled && ok && kind == KindBase64Token
+}
+
+// IsBase64JSONOrTextPair reports whether either recVal or liveVal (whole or
+// after stripping an equal leading/trailing human path edge) decodes as Base64
+// to JSON or printable ASCII/UTF-8 text so callers judge it whole and refuse
+// it instead of splitting on '/' or accepting it as an opaque token.
+func IsBase64JSONOrTextPair(recVal, liveVal string) bool {
+	check := func(raw string) bool {
+		if raw == "" || len(raw) > MaxJWTLen {
+			return false
+		}
+		u := unescapeIfPercentEncoded(raw)
+		if dec, _, ok := tryDecodeBase64Candidate(u); ok {
+			return isJSONPayload(dec) || (len(dec) >= 8 && isPrintableUTF8Text(dec))
+		}
+		if dec, ok := tryDecodeShortBase64(u); ok {
+			return isJSONPayload(dec) || isPrintableASCIIText(dec)
+		}
+		return false
+	}
+	if check(recVal) || check(liveVal) {
+		return true
+	}
+	uRec := unescapeIfPercentEncoded(recVal)
+	uLive := unescapeIfPercentEncoded(liveVal)
+	if recRem, liveRem, stripped := stripEqualHumanPathEdge(uRec, uLive); stripped {
+		checkStripped := func(rem string) bool {
+			if check(rem) {
+				return true
+			}
+			if len(rem) >= 8 && len(rem) <= MaxJWTLen && len(rem)%4 != 1 {
+				if dec, ok := decodeBase64Flexible(rem); ok {
+					return isJSONPayload(dec) || (len(dec) >= 8 && isPrintableUTF8Text(dec)) || isPrintableASCIIText(dec)
+				}
+			}
+			return false
+		}
+		return checkStripped(recRem) || checkStripped(liveRem)
+	}
+	return false
 }
 
 // tryDecodeBase64Candidate checks whether s is a syntactically valid standard
@@ -4626,7 +5387,7 @@ func tryDecodeBase64Candidate(s string) (decoded []byte, hasStdMarker bool, ok b
 	}
 	if hasSlash {
 		slashOnly := !hasPlus && !hasEq
-		if slashOnly && (!hasUpper || !hasLower || !hasDigit) {
+		if slashOnly && (slashOnlyHasHumanPathPrefix(s) || !hasUpper || !hasLower || (!hasDigit && !hasRandomBase64SlashTransitions(s))) {
 			return nil, false, false
 		}
 		if !base64SlashSegmentsAllowed(s, slashOnly) {
@@ -4991,6 +5752,7 @@ func matchDecodedJSONBytes(recBytes, liveBytes []byte, opts Options, rotated boo
 }
 
 func base64SlashSegmentsAllowed(s string, slashOnly bool) bool {
+	s = strings.TrimRight(s, "=")
 	hasMixedAlphaDigitSeg := false
 	hasInternalUpper := false
 	for start := 0; start <= len(s); {
@@ -5000,7 +5762,7 @@ func base64SlashSegmentsAllowed(s string, slashOnly bool) bool {
 		}
 		seg := s[start:end]
 		if len(seg) > 0 {
-			if isHexDigestLen(seg) || isAnyUUIDSyntax(seg) {
+			if isHexDigestLen(seg) || isAnyUUIDSyntax(seg) || isHexToken(seg, 32, 32) || IsObjectID(seg) || isValidIBAN(seg) {
 				return false
 			}
 			if slashOnly {
@@ -5034,7 +5796,7 @@ func base64SlashSegmentsAllowed(s string, slashOnly bool) bool {
 		}
 		start = end + 1
 	}
-	if slashOnly && (!hasMixedAlphaDigitSeg || !hasInternalUpper) {
+	if slashOnly && (!hasInternalUpper || (!hasMixedAlphaDigitSeg && !hasRandomBase64SlashTransitions(s))) {
 		return false
 	}
 	return true
