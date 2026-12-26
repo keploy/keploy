@@ -156,15 +156,15 @@ type mockMiss struct {
 	// call is the command's first read of the round (matchCommand), for its
 	// report to say whether that read found a staging (integrations.StampMark).
 	call integrations.CallRound
-	// extraCall is, for a command one more than the open test recorded (its
-	// own recordings of it answered, ownRepeats), how many times the test
-	// recorded it (models.MissExtraCall); 0 for every other miss.
-	extraCall int
 	// ownAuthRefused is set when an open test's own recording matched this
 	// command and differed only in login user or database while the live name
 	// also appears in the recorded set. When set, post-miss fallbacks (such as
 	// cross-test cold-cache reads) must not serve another test's recording.
 	ownAuthRefused bool
+	// extraCall is, for a command one more than the open test recorded (its
+	// own recordings of it answered, ownRepeats), how many times the test
+	// recorded it (models.MissExtraCall); 0 for every other miss.
+	extraCall int
 }
 
 // liveCommand is the live command msg as the miss's report shows it, by
