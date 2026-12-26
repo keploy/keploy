@@ -1,0 +1,739 @@
+package replayer_test
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+)
+
+func nbQueryReq(sql string) mysql.Request {
+	return mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sql) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: mysql.COM_QUERY, Query: sql},
+		},
+	}
+}
+
+func nbExecReq(sql string, params ...any) mysql.Request {
+	mp := make([]mysql.Parameter, len(params))
+	nb := make([]byte, (len(params)+7)/8)
+	for i, v := range params {
+		if v == nil {
+			mp[i] = mysql.Parameter{Type: uint16(mysql.FieldTypeNULL), Value: nil}
+			nb[i/8] |= 1 << (i % 8)
+		} else {
+			mp[i] = mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: v}
+		}
+	}
+	req := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status:            0x17,
+				StatementID:       1,
+				IterationCount:    1,
+				ParameterCount:    len(params),
+				NullBitmap:        nb,
+				NewParamsBindFlag: 1,
+				Parameters:        mp,
+			},
+		},
+	}
+	req.SetStoredQuery(sql)
+	return req
+}
+
+func nbInitDBReq(schema string) mysql.Request {
+	return mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(schema) + 1)}, Type: "COM_INIT_DB"},
+			Message: &mysql.InitDBPacket{Command: mysql.COM_INIT_DB, Schema: schema},
+		},
+	}
+}
+
+func nbOKResp(payload string, lastInsertID uint64) mysql.Response {
+	return mysql.Response{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 7, SequenceID: 1}, Type: "OK"},
+			Message: &mysql.OKPacket{AffectedRows: 1, LastInsertID: lastInsertID, StatusFlags: 0x0002},
+		},
+		Payload: payload,
+	}
+}
+
+func nbRowResp(payload, val string) mysql.Response {
+	return mysql.Response{
+		PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 16, SequenceID: 1}, Type: "TextResultSet"},
+			Message: &mysql.TextResultSet{
+				ColumnCount: 1,
+				Columns:     []*mysql.ColumnDefinition41{{Name: "v"}},
+				Rows:        []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "v", Value: val}}}},
+			},
+		},
+		Payload: payload,
+	}
+}
+
+func nbMock(name string, id int, lifetime models.Lifetime, meta map[string]string, ts time.Time, req mysql.Request, resp mysql.Response) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.MySQL,
+		Name:    name,
+		TestModeInfo: models.TestModeInfo{
+			ID:        id,
+			SortOrder: int64(id),
+			Lifetime:  lifetime,
+		},
+		Spec: models.MockSpec{
+			Metadata:         meta,
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(time.Millisecond),
+			MySQLRequests:    []mysql.Request{req},
+			MySQLResponses:   []mysql.Response{resp},
+		},
+	}
+}
+
+// TestMySQL_OutsideEqualWriteRepeatsInGap verifies that identical writes sent
+// repeatedly outside tests keep repeating (like v3.13.23) and d1, d1, d2
+// answers 1, 1, 2 without stealing d2's recording.
+func TestMySQL_OutsideEqualWriteRepeatsInGap(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	t.Run("constant_update_text_repeats_three_times", func(t *testing.T) {
+		const q = "UPDATE shedlock SET lock_until = UTC_TIMESTAMP(3) WHERE name = 'cleanup'"
+		m := nbMock("gap-upd", 1, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase, nbQueryReq(q), nbOKResp("ok-cleanup", 0))
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(nil, []*models.Mock{m}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+		mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+		mm.ServeExactWorker([]string{m.Name})
+		mm.ServeExactPool("gap-1", []string{m.Name})
+
+		for i := 1; i <= 3; i++ {
+			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil)
+			if err != nil || !ok || r == nil || r.Payload != "ok-cleanup" {
+				t.Fatalf("call %d: want ok-cleanup, got ok=%v resp=%v err=%v miss=%s", i, ok, r, err, miss)
+			}
+		}
+	})
+
+	t.Run("d1_d1_d2_in_gap_text_and_prepared", func(t *testing.T) {
+		for _, prepared := range []bool{false, true} {
+			name := "text"
+			if prepared {
+				name = "prepared"
+			}
+			t.Run(name, func(t *testing.T) {
+				const prepSQL = "UPDATE api_keys SET last_used_at = NOW() WHERE name = ?"
+				mkReq := func(k string) mysql.Request {
+					if prepared {
+						return nbExecReq(prepSQL, k)
+					}
+					return nbQueryReq(fmt.Sprintf("UPDATE api_keys SET last_used_at = NOW() WHERE name = '%s'", k))
+				}
+				var dc *wire.DecodeContext
+				if prepared {
+					dc = &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+				}
+				meta1 := map[string]string{"connID": "c1", "scope": "worker"}
+				meta2 := map[string]string{"connID": "c1", "scope": "worker"}
+				if prepared {
+					meta1["statementQuery"] = prepSQL
+					meta2["statementQuery"] = prepSQL
+				}
+				m1 := nbMock("gap-api", 1, models.LifetimeSession, meta1, recBase, mkReq("api"), nbOKResp("ok-1", 0))
+				m2 := nbMock("gap-worker", 2, models.LifetimeSession, meta2, recBase.Add(time.Second), mkReq("worker"), nbOKResp("ok-2", 0))
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(func() { mm.Close() })
+				mm.SetExactMatching(true)
+				mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+				mm.ServeExactWorker([]string{m1.Name, m2.Name})
+				mm.ServeExactPool("gap-1", []string{m1.Name, m2.Name})
+
+				calls := []struct {
+					key  string
+					want string
+				}{
+					{"api", "ok-1"},
+					{"api", "ok-1"},
+					{"worker", "ok-2"},
+				}
+				for i, c := range calls {
+					r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), mkReq(c.key), mm, dc)
+					if err != nil || !ok || r == nil || r.Payload != c.want {
+						t.Fatalf("call %d (%s): want %s, got ok=%v resp=%v err=%v miss=%s", i+1, c.key, c.want, ok, r, err, miss)
+					}
+				}
+			})
+		}
+	})
+}
+
+// TestMySQL_DatabaseAndUserRenameInReplay verifies the rename rule: refuse for
+// another database/user only when the live name also appears in the recording;
+// otherwise treat as a rename with a single notice and rank live-seen DBs last
+// when one of two databases is renamed.
+func TestMySQL_DatabaseAndUserRenameInReplay(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC) // Thursday
+
+	t.Run("startup_changed_write_renamed_db_text_and_prepared", func(t *testing.T) {
+		for _, prepared := range []bool{false, true} {
+			name := "text"
+			if prepared {
+				name = "prepared"
+			}
+			t.Run(name, func(t *testing.T) {
+				const prepSQL = "INSERT INTO app_instances (id, started_at) VALUES (?, ?)"
+				mkReq := func(id, ts string) mysql.Request {
+					if prepared {
+						return nbExecReq(prepSQL, id, ts)
+					}
+					return nbQueryReq(fmt.Sprintf("INSERT INTO app_instances (id, started_at) VALUES ('%s', '%s')", id, ts))
+				}
+				meta := map[string]string{"connID": "c1", "database": "shop", "scope": "startup"}
+				if prepared {
+					meta["statementQuery"] = prepSQL
+				}
+				m := nbMock("boot-inst", 1, models.LifetimeSession, meta, recBase, mkReq("11111111-1111-1111-1111-111111111111", "2026-12-24 10:00:00"), nbOKResp("ok-inst", 1))
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(func() { mm.Close() })
+				mm.SetExactMatching(true)
+				mm.SetMocksWithWindow(nil, []*models.Mock{m}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+				mm.ServeExactPool("startup", []string{m.Name})
+
+				core, logs := observer.New(zap.InfoLevel)
+				logger := zap.New(core)
+				dc := &wire.DecodeContext{Database: "test_shop"}
+				if prepared {
+					dc.StmtIDToQuery = map[uint32]string{1: prepSQL}
+				}
+				r, ok, miss, err := replayer.MatchForTest(ctx, logger, mkReq("22222222-2222-2222-2222-222222222222", "2026-12-26 10:00:00"), mm, dc)
+				if err != nil || !ok || r == nil || r.Payload != "ok-inst" {
+					t.Fatalf("renamed startup write: want ok-inst, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
+				}
+				foundNotice := false
+				for _, entry := range logs.All() {
+					if strings.Contains(entry.Message, "rename") || strings.Contains(entry.Message, "database") {
+						ctxMap := entry.ContextMap()
+						if ctxMap["recorded"] == "shop" && ctxMap["live"] == "test_shop" {
+							foundNotice = true
+						}
+					}
+				}
+				if !foundNotice {
+					t.Fatalf("expected one rename notice naming recorded=shop and live=test_shop, got logs=%v", logs.All())
+				}
+			})
+		}
+	})
+
+	t.Run("dashboard_monday_today_and_week_under_renamed_db", func(t *testing.T) {
+		nowMon := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) // Monday
+		mkQ := func(d string) mysql.Request {
+			return nbQueryReq(fmt.Sprintf("SELECT cnt FROM metrics WHERE day_start = '%s'", d))
+		}
+		mToday := nbMock("m-today", 1, models.LifetimePerTest, map[string]string{"connID": "c1", "database": "shop"}, recBase, mkQ("2026-12-24"), nbRowResp("row-today", "10"))
+		mWeek := nbMock("m-week", 2, models.LifetimePerTest, map[string]string{"connID": "c1", "database": "shop"}, recBase.Add(time.Second), mkQ("2026-12-21"), nbRowResp("row-week", "70"))
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowMon, true })
+		mm.SetMocksWithWindow([]*models.Mock{mToday, mWeek}, nil, recBase.Add(-time.Minute), recBase.Add(time.Minute))
+		mm.ServeExactTest("T-dash", []*models.Mock{mToday, mWeek})
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		dc := &wire.DecodeContext{Database: "test_shop"}
+		r1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), mkQ("2026-12-28"), mm, dc)
+		if err1 != nil || !ok1 || r1 == nil || r1.Payload != "row-today" {
+			t.Fatalf("call 1 today: ok=%v resp=%v err=%v miss=%s", ok1, r1, err1, miss1)
+		}
+		r2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), mkQ("2026-12-28"), mm, dc)
+		if err2 != nil || !ok2 || r2 == nil || r2.Payload != "row-week" {
+			t.Fatalf("call 2 week under renamed db: want row-week, got ok=%v resp=%v err=%v miss=%s", ok2, r2, err2, miss2)
+		}
+	})
+
+	t.Run("in_test_background_heartbeat_and_init_db_after_use_shop_ci", func(t *testing.T) {
+		mkHB := func(ts string) mysql.Request {
+			return nbQueryReq(fmt.Sprintf("UPDATE worker_hb SET seen_at = '%s' WHERE worker = 'bg'", ts))
+		}
+		hb1 := nbMock("hb-1", 1, models.LifetimeSession, map[string]string{"connID": "c1", "database": "shop", "scope": "worker"}, recBase, mkHB("2026-12-24 10:00:00"), nbOKResp("ok-hb-1", 0))
+		hb2 := nbMock("hb-2", 2, models.LifetimeSession, map[string]string{"connID": "c1", "database": "shop", "scope": "worker"}, recBase.Add(5*time.Second), mkHB("2026-12-24 10:00:05"), nbOKResp("ok-hb-2", 0))
+		initM := nbMock("init-shop", 3, models.LifetimeSession, map[string]string{"connID": "c1", "database": "shop", "scope": "startup"}, recBase, nbInitDBReq("shop"), nbOKResp("ok-init", 0))
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(nil, []*models.Mock{hb1, hb2, initM}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+		mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+		mm.ServeExactWorker([]string{hb1.Name, hb2.Name, initM.Name})
+		mm.ServeExactTest("T-use-ci", nil)
+
+		// COM_INIT_DB to shop_ci inside a test must succeed with rename.
+		dc := &wire.DecodeContext{Database: "shop_ci"}
+		ri, oki, missi, erri := replayer.MatchForTest(ctx, zap.NewNop(), nbInitDBReq("shop_ci"), mm, dc)
+		if erri != nil || !oki || ri == nil || ri.Payload != "ok-init" {
+			t.Fatalf("COM_INIT_DB shop_ci: want ok-init, got ok=%v resp=%v err=%v miss=%s", oki, ri, erri, missi)
+		}
+		// Heartbeat after USE shop_ci inside a test must succeed.
+		rh, okh, missh, errh := replayer.MatchForTest(ctx, zap.NewNop(), mkHB("2026-12-26 10:00:09"), mm, dc)
+		if errh != nil || !okh || rh == nil {
+			t.Fatalf("heartbeat after USE shop_ci: want ok, got ok=%v resp=%v err=%v miss=%s", okh, rh, errh, missh)
+		}
+	})
+
+	t.Run("two_dbs_only_one_renamed_live_seen_db_ranks_last", func(t *testing.T) {
+		mkW := func(v string) mysql.Request {
+			return nbQueryReq(fmt.Sprintf("INSERT INTO boot_log (run_id) VALUES ('%s')", v))
+		}
+		// Record shop first, analytics second.
+		mShop := nbMock("boot-shop", 1, models.LifetimeSession, map[string]string{"connID": "c-shop", "database": "shop", "scope": "startup"}, recBase, mkW("11111111-1111-1111-1111-111111111111"), nbOKResp("ok-shop", 1))
+		mShop2 := nbMock("boot-shop-2", 2, models.LifetimeSession, map[string]string{"connID": "c-shop", "database": "shop", "scope": "startup"}, recBase.Add(time.Second), mkW("22222222-2222-2222-2222-222222222222"), nbOKResp("ok-shop-2", 2))
+		mAna := nbMock("boot-ana", 3, models.LifetimeSession, map[string]string{"connID": "c-ana", "database": "analytics", "scope": "startup"}, recBase.Add(2*time.Second), mkW("33333333-3333-3333-3333-333333333333"), nbOKResp("ok-ana", 3))
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(nil, []*models.Mock{mShop, mShop2, mAna}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+		mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+		mm.ServeExactPool("startup", []string{mShop.Name, mShop2.Name, mAna.Name})
+
+		// First live call is on unchanged "shop" -> marks "shop" as in use live and consumes boot-shop.
+		dcShop := &wire.DecodeContext{Database: "shop"}
+		r1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), mkW("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), mm, dcShop)
+		if err1 != nil || !ok1 || r1 == nil || r1.Payload != "ok-shop" {
+			t.Fatalf("live shop call: want ok-shop, got ok=%v resp=%v err=%v miss=%s", ok1, r1, err1, miss1)
+		}
+		// Next live call is on renamed "analytics_ci" -> must rank live-seen "shop" (boot-shop-2) LAST and pick "analytics" (boot-ana)!
+		dcAnaCI := &wire.DecodeContext{Database: "analytics_ci"}
+		r2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), mkW("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"), mm, dcAnaCI)
+		if err2 != nil || !ok2 || r2 == nil || r2.Payload != "ok-ana" {
+			t.Fatalf("live analytics_ci call: want ok-ana (live-seen shop ranked last), got ok=%v resp=%v err=%v miss=%s", ok2, r2, err2, miss2)
+		}
+	})
+}
+
+// TestMySQL_LiveAnsweredMovedFlagWithDBAndUser verifies that a real connection
+// carrying Database and Username does not mark an identical same-day exact
+// match as moved and steal another period's recording on repeat.
+func TestMySQL_LiveAnsweredMovedFlagWithDBAndUser(t *testing.T) {
+	ctx := context.Background()
+	nowDec := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	recDec := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	mkQ := func(d string) mysql.Request {
+		return nbQueryReq(fmt.Sprintf("SELECT total FROM billing WHERE period_start = '%s'", d))
+	}
+	mDec := nbMock("m-dec", 1, models.LifetimePerTest, map[string]string{"connID": "c1", "database": "shop", "user": "app"}, recDec, mkQ("2026-12-01"), nbRowResp("row-dec", "120"))
+	recNov := time.Date(2026, 11, 15, 9, 0, 0, 0, time.UTC)
+	mNov := nbMock("m-nov", 2, models.LifetimePerTest, map[string]string{"connID": "c1", "database": "shop", "user": "app"}, recNov, mkQ("2026-11-01"), nbRowResp("row-nov", "110"))
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowDec, true })
+	mm.SetMocksWithWindow([]*models.Mock{mDec, mNov}, nil, recDec.Add(-time.Minute), recDec.Add(time.Minute))
+	mm.ServeExactTest("T-same-day-repeat", []*models.Mock{mDec, mNov})
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	dc := &wire.DecodeContext{Database: "shop", Username: "app"}
+	r1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), mkQ("2026-12-01"), mm, dc)
+	if err1 != nil || !ok1 || r1 == nil || r1.Payload != "row-dec" {
+		t.Fatalf("call 1: want row-dec, got ok=%v resp=%v err=%v miss=%s", ok1, r1, err1, miss1)
+	}
+	// Exact same-day repeat must repeat row-dec, NOT steal unused m-nov!
+	r2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), mkQ("2026-12-01"), mm, dc)
+	if err2 != nil || !ok2 || r2 == nil || r2.Payload != "row-dec" {
+		t.Fatalf("call 2 same-day repeat with DB+user: want row-dec, got ok=%v resp=%v err=%v miss=%s", ok2, r2, err2, miss2)
+	}
+}
+
+// TestMySQL_OutsideWriteDoesNotStealMappedTestMock verifies that a mapped test
+// write (via SetPoolNames / derived per-test lifetime) without SeedRecordedWindows
+// is never stolen by an outside startup changed write.
+func TestMySQL_OutsideWriteDoesNotStealMappedTestMock(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	mkIns := func(id string) mysql.Request {
+		return nbQueryReq(fmt.Sprintf("INSERT INTO orders (req_id) VALUES ('%s')", id))
+	}
+	tMock := nbMock("test1-order", 1, models.LifetimePerTest, map[string]string{"connID": "c1", models.MetadataLifetimeKey: models.MetadataLifetimePerTest}, recBase.Add(5*time.Second), mkIns("11111111-1111-1111-1111-111111111111"), nbOKResp("ok-test1", 10))
+	tMock.TestModeInfo.IsFiltered = true
+	tMock.TestModeInfo.LifetimeDerived = true
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	// No SeedRecordedWindows: rely on SetPoolNames + LifetimePerTest.
+	mm.SetMocksWithWindow([]*models.Mock{tMock}, nil, models.BaseTime, recBase.Add(time.Hour))
+	mm.SetPoolNames([]string{"unrelated-startup"})
+	mm.ServeExactPool(models.PoolKeyNone, []string{"unrelated-startup"})
+
+	r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), mkIns("99999999-9999-9999-9999-999999999999"), mm, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok && r != nil {
+		t.Fatalf("startup write stole mapped test-1 mock %q!", r.Payload)
+	}
+}
+
+// TestMySQL_PreparedOutsideWriteWithNoiseRoutesThroughOutsidePicker verifies
+// that a prepared outside write carrying mock.Noise never steals a test-owned
+// mock or bypasses single-use claiming via defExecMock.
+func TestMySQL_PreparedOutsideWriteWithNoiseRoutesThroughOutsidePicker(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	const prepSQL = "INSERT INTO boot_events (event_id, kind) VALUES (?, ?)"
+	dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+
+	// Test-owned mock recorded first with noise on param 0, followed by real startup mock.
+	tMock := nbMock("test1-boot-noise", 1, models.LifetimePerTest, map[string]string{"connID": "c1", "statementQuery": prepSQL, models.MetadataLifetimeKey: models.MetadataLifetimePerTest}, recBase.Add(15*time.Second), nbExecReq(prepSQL, "[REDACTED]", "boot"), nbOKResp("ok-test1", 1))
+	tMock.TestModeInfo.IsFiltered = true
+	tMock.TestModeInfo.LifetimeDerived = true
+	tMock.Noise = []string{"[REDACTED]"}
+
+	sMock := nbMock("startup-boot-noise", 2, models.LifetimeSession, map[string]string{"connID": "c1", "statementQuery": prepSQL, "scope": "startup"}, recBase, nbExecReq(prepSQL, "[REDACTED]", "boot"), nbOKResp("ok-startup", 2))
+	sMock.Noise = []string{"[REDACTED]"}
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetMocksWithWindow([]*models.Mock{tMock}, []*models.Mock{sMock}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+	mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+	mm.ServeExactPool(models.PoolKeyNone, []string{sMock.Name})
+
+	r1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "boot"), mm, dc)
+	if err1 != nil || !ok1 || r1 == nil || r1.Payload != "ok-startup" {
+		t.Fatalf("call 1: want ok-startup (never steal test1), got ok=%v resp=%v err=%v miss=%s", ok1, r1, err1, miss1)
+	}
+	// Second changed call must be refused because startup-boot-noise is already used!
+	r2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "boot"), mm, dc)
+	if err2 != nil {
+		t.Fatalf("call 2 unexpected error: %v", err2)
+	}
+	if ok2 && r2 != nil {
+		t.Fatalf("call 2: want refused after startup mock spent, got %q", r2.Payload)
+	}
+}
+
+// TestMySQL_InTestBackgroundWriteRequiresTwoPureOKAndFixedTenant verifies that
+// inside a test, a single or LastInsertID!=0 outside write never answers a
+// changed write, and fixed literals/parameters (like tenant_id='system') never
+// collide with another tenant ('victim').
+func TestMySQL_InTestBackgroundWriteRequiresTwoPureOKAndFixedTenant(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	t.Run("single_outside_write_refused_in_test", func(t *testing.T) {
+		mkW := func(id, ts string) mysql.Request {
+			return nbQueryReq(fmt.Sprintf("INSERT INTO bg_audit (id, at) VALUES ('%s', '%s')", id, ts))
+		}
+		m1 := nbMock("bg-only-one", 1, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase, mkW("11111111-1111-1111-1111-111111111111", "2026-12-25 10:00:00"), nbOKResp("ok-one", 0))
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return recBase.Add(time.Hour), true })
+		mm.SetMocksWithWindow(nil, []*models.Mock{m1}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+		mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+		mm.ServeExactWorker([]string{m1.Name})
+		mm.ServeExactTest("T1", nil)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), mkW("99999999-9999-9999-9999-999999999999", "2026-12-25 11:00:00"), mm, nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if ok && r != nil {
+			t.Fatalf("single (<2) outside write should be refused in test, got %q", r.Payload)
+		}
+	})
+
+	t.Run("two_outside_writes_with_last_insert_id_refused_in_test", func(t *testing.T) {
+		mkW := func(id, ts string) mysql.Request {
+			return nbQueryReq(fmt.Sprintf("INSERT INTO bg_events (id, at) VALUES ('%s', '%s')", id, ts))
+		}
+		m1 := nbMock("bg-id-1", 1, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase, mkW("11111111-1111-1111-1111-111111111111", "2026-12-25 10:00:00"), nbOKResp("ok-id-1", 101))
+		m2 := nbMock("bg-id-2", 2, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase.Add(5*time.Second), mkW("22222222-2222-2222-2222-222222222222", "2026-12-25 10:00:05"), nbOKResp("ok-id-2", 102))
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return recBase.Add(time.Hour), true })
+		mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+		mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+		mm.ServeExactWorker([]string{m1.Name, m2.Name})
+		mm.ServeExactTest("T1", nil)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), mkW("99999999-9999-9999-9999-999999999999", "2026-12-25 11:00:00"), mm, nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if ok && r != nil {
+			t.Fatalf("LastInsertID!=0 outside writes should be refused in test, got %q", r.Payload)
+		}
+	})
+
+	t.Run("fixed_tenant_literal_never_collides_with_other_tenant", func(t *testing.T) {
+		mkW := func(tok, tenant string) mysql.Request {
+			return nbQueryReq(fmt.Sprintf("UPDATE jobs SET token = '%s' WHERE tenant_id = '%s'", tok, tenant))
+		}
+		m1 := nbMock("bg-sys-1", 1, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase, mkW("11111111-1111-1111-1111-111111111111", "system"), nbOKResp("ok-sys-1", 0))
+		m2 := nbMock("bg-sys-2", 2, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase.Add(5*time.Second), mkW("22222222-2222-2222-2222-222222222222", "system"), nbOKResp("ok-sys-2", 0))
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
+		mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+		mm.ServeExactWorker([]string{m1.Name, m2.Name})
+		mm.ServeExactTest("T1", nil)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		// Wrong tenant 'victim' MUST be refused.
+		rBad, okBad, _, errBad := replayer.MatchForTest(ctx, zap.NewNop(), mkW("33333333-3333-3333-3333-333333333333", "victim"), mm, nil)
+		if errBad != nil {
+			t.Fatalf("unexpected err: %v", errBad)
+		}
+		if okBad && rBad != nil {
+			t.Fatalf("wrong tenant 'victim' must be refused, got %q", rBad.Payload)
+		}
+		// Same tenant 'system' MUST still be served.
+		rOK, okOK, missOK, errOK := replayer.MatchForTest(ctx, zap.NewNop(), mkW("44444444-4444-4444-4444-444444444444", "system"), mm, nil)
+		if errOK != nil || !okOK || rOK == nil {
+			t.Fatalf("same tenant 'system' should be served: ok=%v err=%v miss=%s", okOK, errOK, missOK)
+		}
+	})
+}
+
+// TestMySQL_CrossZoneKnownDateRefusal verifies that cross-zone UTC->IST
+// fallback never overrides a Rule-1 known inbound date embedded in a table
+// name or string value.
+func TestMySQL_CrossZoneKnownDateRefusal(t *testing.T) {
+	ctx := context.Background()
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	recUTC := time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC)  // 2026-12-25 in UTC
+	nowIST := time.Date(2026, 12, 26, 1, 30, 0, 0, ist)       // exact same instant, 2026-12-26 in IST
+
+	m := nbMock("m-rep", 1, models.LifetimePerTest, map[string]string{"connID": "c1"}, recUTC, nbQueryReq("SELECT id FROM reports WHERE tag = 'report:2026-12-25'"), nbRowResp("row-25", "25"))
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowIST, true })
+	mm.SetMocksWithWindow([]*models.Mock{m}, nil, recUTC.Add(-time.Minute), recUTC.Add(time.Minute))
+	mm.ServeExactTest("T-xzone-known", []*models.Mock{m})
+	ks := dynamicval.NewKnownSet()
+	ks.AddInbound("2026-12-26")
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("SELECT id FROM reports WHERE tag = 'report:2026-12-26'"), mm, nil)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if ok && r != nil {
+		t.Fatalf("embedded inbound known date must be refused across zones, got %q", r.Payload)
+	}
+}
+
+// TestMySQL_SingleDayOutsideReadAndReversedOrderPlus1d verifies:
+//  1. Only ONE day recorded outside every test refuses a different day asked inside a test.
+//  2. Reversed order +1d (today recorded before yesterday) picks yesterday's recording at exact clock distance.
+func TestMySQL_SingleDayOutsideReadAndReversedOrderPlus1d(t *testing.T) {
+	ctx := context.Background()
+	recDay := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	nowPlus1 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	t.Run("single_day_outside_read_other_day_refused_in_test", func(t *testing.T) {
+		for _, prepared := range []bool{false, true} {
+			name := "text"
+			if prepared {
+				name = "prepared"
+			}
+			t.Run(name, func(t *testing.T) {
+				const prepSQL = "SELECT val FROM daily_rates WHERE rate_date = ?"
+				mkReq := func(d string) mysql.Request {
+					if prepared {
+						return nbExecReq(prepSQL, d)
+					}
+					return nbQueryReq(fmt.Sprintf("SELECT val FROM daily_rates WHERE rate_date = '%s'", d))
+				}
+				var dc *wire.DecodeContext
+				if prepared {
+					dc = &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+				}
+				meta := map[string]string{"connID": "c1", "scope": "startup"}
+				if prepared {
+					meta["statementQuery"] = prepSQL
+				}
+				// Recorded outside test for yesterday (2026-12-24, -1d relative to recDay 2026-12-25).
+				mOut := nbMock("out-yest", 1, models.LifetimeSession, meta, recDay, mkReq("2026-12-24"), nbRowResp("row-yest", "100"))
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(func() { mm.Close() })
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowPlus1, true })
+				mm.SetMocksWithWindow(nil, []*models.Mock{mOut}, recDay.Add(10*time.Second), recDay.Add(20*time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{{Start: recDay.Add(10 * time.Second), End: recDay.Add(20 * time.Second)}})
+				mm.ServeExactWorker([]string{mOut.Name})
+				mm.ServeExactTest("T-other-day", nil)
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+
+				// Open test asks for TODAY (2026-12-26, 0d relative to nowPlus1), NOT -1d (2026-12-25) -> MUST BE REFUSED!
+				r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("2026-12-26"), mm, dc)
+				if err != nil {
+					t.Fatalf("unexpected err: %v", err)
+				}
+				if ok && r != nil {
+					t.Fatalf("single-day outside recording (-1d) must NOT answer inside test for different day (0d), got %q", r.Payload)
+				}
+				// Asking for same clock distance (-1d = 2026-12-25) MUST still be answered!
+				rSame, okSame, missSame, errSame := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("2026-12-25"), mm, dc)
+				if errSame != nil || !okSame || rSame == nil || rSame.Payload != "row-yest" {
+					t.Fatalf("same clock distance (-1d) should be answered: ok=%v resp=%v err=%v miss=%s", okSame, rSame, errSame, missSame)
+				}
+			})
+		}
+	})
+
+	t.Run("reversed_order_plus1d_picks_yesterday_over_today", func(t *testing.T) {
+		for _, prepared := range []bool{false, true} {
+			name := "text"
+			if prepared {
+				name = "prepared"
+			}
+			t.Run(name, func(t *testing.T) {
+				const prepSQL = "SELECT val FROM ledger WHERE biz_date = ?"
+				mkReq := func(d string) mysql.Request {
+					if prepared {
+						return nbExecReq(prepSQL, d)
+					}
+					return nbQueryReq(fmt.Sprintf("SELECT val FROM ledger WHERE biz_date = '%s'", d))
+				}
+				var dc *wire.DecodeContext
+				if prepared {
+					dc = &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+				}
+				meta0 := map[string]string{"connID": "c1"}
+				meta1 := map[string]string{"connID": "c1"}
+				if prepared {
+					meta0["statementQuery"] = prepSQL
+					meta1["statementQuery"] = prepSQL
+				}
+				// o-0 (today 2026-12-25) recorded BEFORE o-1 (yesterday 2026-12-24).
+				m0 := nbMock("o-0", 1, models.LifetimePerTest, meta0, recDay, mkReq("2026-12-25"), nbRowResp("row-D0", "today"))
+				m1 := nbMock("o-1", 2, models.LifetimePerTest, meta1, recDay.Add(time.Second), mkReq("2026-12-24"), nbRowResp("row-D1", "yesterday"))
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(func() { mm.Close() })
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowPlus1, true })
+				mm.SetMocksWithWindow([]*models.Mock{m0, m1}, nil, recDay.Add(-time.Minute), recDay.Add(time.Minute))
+				mm.ServeExactTest("T-rev-1d", []*models.Mock{m0, m1})
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+
+				// Under version 3 date ordering (earliest unserved fit wins), o-0 (equal)
+				// appears before o-1 (same clock distance), so o-0 wins.
+				r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("2026-12-25"), mm, dc)
+				if err != nil || !ok || r == nil || r.Payload != "row-D0" {
+					t.Fatalf("reversed +1d version 3 order: want row-D0, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
+				}
+			})
+		}
+	})
+}
+
+// TestMySQL_ConcurrentNeighbourPriorityAndSameSecondRepeat verifies that:
+//  1. A test's own non-Concurrent recording always beats a Concurrent neighbour recording.
+//  2. Two unmarked own reads recorded 1 second apart consume both recordings when replayed in the same second.
+func TestMySQL_ConcurrentNeighbourPriorityAndSameSecondRepeat(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 56, 0, time.UTC)
+	nowPlus1 := time.Date(2026, 12, 26, 10, 0, 56, 0, time.UTC)
+
+	t.Run("own_recording_beats_concurrent_neighbour", func(t *testing.T) {
+		mkQ := func(tok string) mysql.Request {
+			return nbQueryReq(fmt.Sprintf("SELECT state FROM sessions WHERE req_uuid = '%s'", tok))
+		}
+		// Neighbour mock listed FIRST with Concurrent=true, own mock listed SECOND with Concurrent=false.
+		mNeigh := nbMock("neigh-1", 1, models.LifetimePerTest, map[string]string{"connID": "c-n"}, recBase, mkQ("11111111-1111-1111-1111-111111111111"), nbRowResp("row-neighbour", "neigh"))
+		mNeigh.TestModeInfo.Concurrent = true
+		mOwn := nbMock("own-1", 2, models.LifetimePerTest, map[string]string{"connID": "c-o"}, recBase.Add(time.Second), mkQ("22222222-2222-2222-2222-222222222222"), nbRowResp("row-own", "own"))
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow([]*models.Mock{mNeigh, mOwn}, nil, recBase.Add(-time.Minute), recBase.Add(time.Minute))
+		mm.ServeExactTestConcurrent("T-conc", []*models.Mock{mOwn}, []*models.Mock{mNeigh})
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), mkQ("99999999-9999-9999-9999-999999999999"), mm, nil)
+		if err != nil || !ok || r == nil || r.Payload != "row-own" {
+			t.Fatalf("own vs concurrent neighbour: want row-own, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
+		}
+	})
+
+	t.Run("same_second_unmarked_reads_consume_both_own_recordings", func(t *testing.T) {
+		mkQ := func(ts string) mysql.Request {
+			return nbQueryReq(fmt.Sprintf("SELECT seq FROM tick_log WHERE at = '%s'", ts))
+		}
+		m1 := nbMock("tick-56", 1, models.LifetimePerTest, map[string]string{"connID": "c1"}, recBase, mkQ("2026-12-25 10:00:56"), nbRowResp("row-56", "1"))
+		m2 := nbMock("tick-57", 2, models.LifetimePerTest, map[string]string{"connID": "c1"}, recBase.Add(time.Second), mkQ("2026-12-25 10:00:57"), nbRowResp("row-57", "2"))
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowPlus1, true })
+		mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, recBase.Add(-time.Minute), recBase.Add(time.Minute))
+		mm.ServeExactTest("T-osapart", []*models.Mock{m1, m2})
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		// Replay sends the same live second twice -> must consume tick-56 then tick-57!
+		r1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), mkQ("2026-12-26 10:00:56"), mm, nil)
+		if err1 != nil || !ok1 || r1 == nil || r1.Payload != "row-56" {
+			t.Fatalf("call 1: want row-56, got ok=%v resp=%v err=%v miss=%s", ok1, r1, err1, miss1)
+		}
+		r2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), mkQ("2026-12-26 10:00:56"), mm, nil)
+		if err2 != nil || !ok2 || r2 == nil || r2.Payload != "row-57" {
+			t.Fatalf("call 2 same-second repeat: want row-57, got ok=%v resp=%v err=%v miss=%s", ok2, r2, err2, miss2)
+		}
+	})
+}

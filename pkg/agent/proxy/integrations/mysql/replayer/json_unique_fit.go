@@ -2705,9 +2705,16 @@ func pickExcusedMySQLMockWithOpts(
 			if rejectEmptyMaskedQuery(m) {
 				continue
 			}
-			isOutsideCand := integrations.IsOutsideTest(mockDb) || mysqlMockIsOutsideTest(mockDb, m, wantOwn)
+			isOutsideCand := integrations.IsOutsideTest(mockDb) || !wantOwn || mysqlMockIsOutsideTest(mockDb, m, wantOwn)
 			if isOutsideWrite {
 				if isMySQLOutsideMockUsed(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+					continue
+				}
+			} else if isWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
+				if _, isPureOK := mysqlPureOKReceipt(m); !isPureOK {
+					continue
+				}
+				if mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
 					continue
 				}
 			} else if isWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
@@ -2959,8 +2966,25 @@ func pickExcusedMySQLMockWithOpts(
 	pick, decided := evalTier(true)
 	lent := false
 	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
-		pick, _ = evalTier(false)
-		lent = pick.mock != nil
+		allowOutsideTier := true
+		if isWrite && mysqlIsInOpenTest(mockDb) {
+			outsidePureOK := 0
+			for _, m := range cands {
+				if m != nil && !testsOwn(m) {
+					if _, ok := mysqlPureOKReceipt(m); ok {
+						outsidePureOK++
+						if outsidePureOK >= 2 {
+							break
+						}
+					}
+				}
+			}
+			allowOutsideTier = outsidePureOK >= 2
+		}
+		if allowOutsideTier {
+			pick, _ = evalTier(false)
+			lent = pick.mock != nil
+		}
 	}
 	if appMadeOrOrderOnly && pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly {
 		return mysqlExcusedPick{}
@@ -3406,7 +3430,8 @@ func pickExcusedMySQLExecDynamicTableMock(
 
 	pick, decided := evalTier(true)
 	lent := false
-	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
+	isDynWrite := liveSQL != "" && !sqlIsReadOnly(liveSQL)
+	if !decided && testsOwn != nil && !appMadeOrOrderOnly && !(isDynWrite && mysqlIsInOpenTest(mockDb)) {
 		pick, _ = evalTier(false)
 		lent = pick.mock != nil
 	}

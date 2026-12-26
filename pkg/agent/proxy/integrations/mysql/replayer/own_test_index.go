@@ -1188,7 +1188,7 @@ func tryMySQLOwnTestIndexFastPath(
 	// and stop immediately at the first rank-0 hit.
 	if liveRecKey, ok := mysqlCommandKey(req, decodeCtx, "", ""); ok {
 		var bestExact *models.Mock
-		bestRank := 9
+		bestRank := 18
 		hasTxMismatchExact := false
 		liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
 		idx.mu.Lock()
@@ -1253,6 +1253,9 @@ func tryMySQLOwnTestIndexFastPath(
 				continue
 			}
 			r := mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, multiUser, multiDB)
+			if m.TestModeInfo.Concurrent {
+				r += 9
+			}
 			if r == 0 {
 				bestExact = m
 				break
@@ -1590,7 +1593,7 @@ func tryMySQLOwnTestIndexFastPath(
 	}
 
 	var bestFallback *models.Mock
-	bestFallbackRank := 9
+	bestFallbackRank := 18
 	bestFallbackMask := false
 	bestFallbackNoiseRule := false
 	bestFallbackPos := -1
@@ -1624,6 +1627,9 @@ func tryMySQLOwnTestIndexFastPath(
 		// the test's minimum, remember the best fallback and keep scanning for
 		// a rank <= minAuthRank match in the bucket.
 		authRank := mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, bucketMultiUser, bucketMultiDB)
+		if m.TestModeInfo.Concurrent {
+			authRank += 9
+		}
 		if authRank > minAuthRank && bestFallbackVerdict == dynamicval.VerdictAppMinted && authRank >= bestFallbackRank {
 			return mysqlFastPathResult{}, false
 		}

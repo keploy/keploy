@@ -1060,6 +1060,8 @@ func (s *mysqlDynamicNoticeState) armWhenRestaged(mockDb integrations.MockMemDb,
 			s.servedWrites = nil
 			s.setKey = 0
 			s.scopeViewKey = 0
+			s.outsideServed = nil
+			s.outsideSetGen = 0
 		}
 		if curGen != 0 && s.outsideSetGen != 0 && curGen != s.outsideSetGen {
 			s.outsideServed = nil
@@ -1769,6 +1771,50 @@ func evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx context.Context, fieldNa
 	return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, opts, false, false, tracker, rcCheck)
 }
 
+func mysqlDifferingEmbeddedDateIsKnown(opts dynamicval.Options, recVal, liveVal string) bool {
+	if recVal == liveVal || (opts.IsKnownValue == nil && opts.WasAnsweredBefore == nil) {
+		return false
+	}
+	trimmed := strings.TrimSuffix(liveVal, "%")
+	spans := findMySQLEmbeddedDateSpans(trimmed)
+	if len(spans) == 0 {
+		return false
+	}
+	check := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		if opts.IsKnownValue != nil && opts.IsKnownValue(s) {
+			return true
+		}
+		if opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() && opts.WasAnsweredBefore(s, opts.RecordedAt) {
+			return true
+		}
+		return false
+	}
+	for _, sp := range spans {
+		// Bare dates are handled directly by dynamicval; only guard embedded
+		// dates inside compound values or table names (e.g. report:2026-12-26, events_20261226).
+		if sp.start == 0 && sp.end == len(trimmed) {
+			continue
+		}
+		sub := trimmed[sp.start:sp.end]
+		if strings.Contains(recVal, sub) {
+			continue
+		}
+		if check(sub) {
+			return true
+		}
+		if len(sub) == 8 && check(sub[0:4]+"-"+sub[4:6]+"-"+sub[6:8]) {
+			return true
+		}
+		if len(sub) == 10 && (sub[4] == '-' || sub[4] == '/') && (sub[7] == '-' || sub[7] == '/') && check(sub[0:4]+sub[5:7]+sub[8:10]) {
+			return true
+		}
+	}
+	return false
+}
+
 func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
@@ -1808,14 +1854,30 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 	if tracker != nil {
 		tracker.diffLeaves++
 	}
+	allowCrossZone := func(v dynamicval.Verdict, reason string) bool {
+		if v == dynamicval.VerdictAppMinted || opts.RecordedAt.IsZero() || opts.IndexIncomplete {
+			return false
+		}
+		if v == dynamicval.VerdictDifferent && (strings.Contains(reason, "known") || strings.Contains(reason, "answered") || strings.Contains(reason, "inbound")) {
+			return false
+		}
+		if !mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, opts.Now) {
+			return false
+		}
+		if mysqlValueOrEmbeddedDateKnown(opts, liveVal) || mysqlValueOrEmbeddedDateKnown(opts, recVal) {
+			return false
+		}
+		return true
+	}
 	if isIdent {
 		sqlOpts := opts
 		sqlOpts.SQLName = true
 		v, reason := dynamicval.MatchTableNameVerdict(recVal, liveVal, sqlOpts)
-		if v != dynamicval.VerdictAppMinted && !opts.RecordedAt.IsZero() &&
-			mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, opts.Now) &&
-			!(opts.IsKnownValue != nil && opts.IsKnownValue(liveVal)) &&
-			!(opts.IsKnownDate != nil && opts.IsKnownDate(liveVal)) &&
+		if v != dynamicval.VerdictDifferent && mysqlDifferingEmbeddedDateIsKnown(opts, recVal, liveVal) {
+			tracker.note(dynamicval.VerdictDifferent, dynamicval.KindNone)
+			return dynamicval.VerdictDifferent, "known_value"
+		}
+		if allowCrossZone(v, reason) &&
 			dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, opts.Now) {
 			tracker.noteSameClockDate()
 			return dynamicval.VerdictAppMinted, ""
@@ -1825,11 +1887,11 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 	}
 
 	v, kind, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, opts)
-	if v != dynamicval.VerdictAppMinted && !opts.RecordedAt.IsZero() &&
-		mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, opts.Now) &&
-		!(opts.IsKnownValue != nil && opts.IsKnownValue(liveVal)) &&
-		!(opts.IsKnownDate != nil && opts.IsKnownDate(liveVal)) &&
-		!(opts.WasAnsweredBefore != nil && opts.WasAnsweredBefore(liveVal, opts.RecordedAt)) &&
+	if v != dynamicval.VerdictDifferent && mysqlDifferingEmbeddedDateIsKnown(opts, recVal, liveVal) {
+		tracker.note(dynamicval.VerdictDifferent, dynamicval.KindNone)
+		return dynamicval.VerdictDifferent, "known_value"
+	}
+	if allowCrossZone(v, reason) &&
 		mysqlCanUseCrossZoneClockHelper(recVal, liveVal, fieldName) &&
 		dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, opts.Now) {
 		tracker.noteSameClockDate()
