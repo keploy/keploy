@@ -215,7 +215,7 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	// Do not hide a background/worker recording whose real fixed words match
 	// the live request strictly better than every noise-marked own recording
 	// (e.g., scheduler "heartbeat" vs open test's noise-marked "order placed").
-	if !schemaNoiseStrict && len(input.body) > 0 && !envrewrite.Active(ctx) {
+	if !schemaNoiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && !envrewrite.Active(ctx) {
 		live := liveDestination(ctx, input)
 		unmaskedN := unmaskedStrictNoise(n)
 		minWordDiffs := func(pool []*models.Mock, requireMarkedDiff bool) int {
