@@ -196,7 +196,9 @@ func (m *MockManager) ServeExactBackground(rules string, pool, worker []string) 
 // full round's, OutgoingOptions.Learn under the proven switch. Proxy.Mock
 // sets it for each session.
 func (m *MockManager) SetPairing(on bool) {
-	m.exact.pairs.Store(on && provenswitch.ExactMatching())
+	exact := provenswitch.ExactMatching()
+	m.exact.pairs.Store(on && exact)
+	m.exact.replayNoLearn.Store(!on && exact)
 }
 
 // SetLearnEnded says whether the test set's learn step has ended

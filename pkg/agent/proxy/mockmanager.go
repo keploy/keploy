@@ -1214,6 +1214,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.scopedSuite.Store(false)
 	m.testBegunThisSet.Store(false)
 	m.anyTestOrScopeFired.Store(false)
+	m.exact.replayNoLearn.Store(false)
 	m.exact.last.Store(nil)
 	m.exact.ended.Store(nil)
 	m.exact.round.bound = nil
@@ -8756,6 +8757,23 @@ func (m *MockManager) SetTrackerSetAt(f func() uint64) {
 	m.trackerSetAt.Store(&f)
 }
 
+// servedObserverMock returns the *models.Mock passed to the served observer
+// (learn.Tracker) and exactView.hear. During a non-learning replay session
+// (SetPairing(false)) or after the learn step has ended (SetLearnEnded(true)),
+// HTTP serves only need identity, timestamps, and classification metadata for
+// serve ordering, clock spans, and ServedInOpenTest; returning a payload-free
+// stub prevents learn.Tracker and exactView.heard from pinning every served
+// HTTP request and response payload for the entire test set.
+func (m *MockManager) servedObserverMock(mk *models.Mock) *models.Mock {
+	if mk == nil || mk.Kind != models.HTTP {
+		return mk
+	}
+	if !m.exact.replayNoLearn.Load() && !m.exact.learnEnded.Load() {
+		return mk
+	}
+	return lightweightServedStub(mk)
+}
+
 // observeServed tells the served observer of mock, a consume that went
 // through: its consume door calls it only once the consume succeeded
 // (consumeAt), never for one the view or the tier refused, since nothing
@@ -8785,16 +8803,18 @@ func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 	m.noteServe(mock)
 	if in != nil {
 		if f := m.servedInObserver.Load(); f != nil {
+			obs := m.servedObserverMock(mock)
 			v := m.exactView()
-			(*f)(mock, in)
-			v.hear(mock)
+			(*f)(obs, in)
+			v.hear(obs)
 			return
 		}
 	}
 	if f := m.servedObserver.Load(); f != nil {
+		obs := m.servedObserverMock(mock)
 		v := m.exactView()
-		(*f)(mock)
-		v.hear(mock)
+		(*f)(obs)
+		v.hear(obs)
 	}
 }
 
@@ -9334,18 +9354,30 @@ func (m *MockManager) observeServedCopy(mock models.Mock, in *learn.Flight) {
 	}
 	if in != nil {
 		if f := m.servedInObserver.Load(); f != nil {
-			c := mock
+			var obs *models.Mock
+			if mock.Kind == models.HTTP && (m.exact.replayNoLearn.Load() || m.exact.learnEnded.Load()) {
+				obs = lightweightServedStub(&mock)
+			} else {
+				c := mock
+				obs = &c
+			}
 			v := m.exactView()
-			(*f)(&c, in)
-			v.hear(&c)
+			(*f)(obs, in)
+			v.hear(obs)
 			return
 		}
 	}
 	if f := m.servedObserver.Load(); f != nil {
-		c := mock
+		var obs *models.Mock
+		if mock.Kind == models.HTTP && (m.exact.replayNoLearn.Load() || m.exact.learnEnded.Load()) {
+			obs = lightweightServedStub(&mock)
+		} else {
+			c := mock
+			obs = &c
+		}
 		v := m.exactView()
-		(*f)(&c)
-		v.hear(&c)
+		(*f)(obs)
+		v.hear(obs)
 	}
 }
 
