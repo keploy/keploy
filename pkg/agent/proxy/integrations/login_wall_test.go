@@ -723,13 +723,13 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 				Kind: models.HTTP,
 				Spec: models.MockSpec{
 					ReqTimestampMock: t0.Add(time.Second),
-					HTTPReq: &models.HttpReq{
+					HTTPReq: &models.HTTPReq{
 						Method: models.Method(method),
 						URL:    rawURL,
 						Header: reqHdr,
 						Body:   body,
 					},
-					HTTPResp: &models.HttpResp{
+					HTTPResp: &models.HTTPResp{
 						StatusCode: 200,
 						Header:     respHdr,
 					},
