@@ -1111,13 +1111,13 @@ func TestOutsideToInsideClockMismatchWithOptions_InboundCalendarDay(t *testing.T
 		t.Fatal("AddInbound(timestamp) must NOT insert extracted day into FromOutside")
 	}
 
-	// Direct addBit with originBitInbound must also index inboundDays without
+	// Direct addInboundOutsideOnly must also index inboundDays without
 	// adding the extracted day string to FromOutside.
-	t.Run("direct_addBit_populates_inbound_days", func(t *testing.T) {
+	t.Run("direct_addInboundOutsideOnly_populates_inbound_days", func(t *testing.T) {
 		ksDirect := NewKnownSet()
-		ksDirect.addBit("2026-12-25T10:00:00Z", originBitOutside|originBitInbound)
+		ksDirect.addInboundOutsideOnly("2026-12-25T10:00:00Z")
 		if !ksDirect.HasInboundDay(2026, 12, 25) || ksDirect.FromOutside("2026-12-25") {
-			t.Fatal("direct addBit(originBitInbound) must populate inboundDays without altering FromOutside")
+			t.Fatal("direct addInboundOutsideOnly must populate inboundDays without altering FromOutside")
 		}
 	})
 
