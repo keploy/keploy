@@ -16,6 +16,8 @@ import (
 	"go.uber.org/zap"
 )
 
+const maxWordSkeletonBodyBytes = 64 << 10 // 64 KiB cap (matches clock-distance JSON body scan)
+
 var (
 	// Mask RFC3339/ISO timestamps, dates, times, UUIDs, long hex/mixed codes
 	// containing digits, and plain numbers so fixed prose words remain intact.
@@ -85,7 +87,7 @@ func hasRealWordSkeleton(s string) bool {
 // one real word (letters only, length >= 4, not all hex), so random codes in
 // bulktext200 never count as word differences.
 func bodyWordSkeletonDiffs(liveBody, recBody []byte) (int, int) {
-	if len(liveBody) == 0 || len(recBody) == 0 || len(liveBody) > maxDynamicBodyBytes || len(recBody) > maxDynamicBodyBytes {
+	if len(liveBody) == 0 || len(recBody) == 0 || len(liveBody) > maxWordSkeletonBodyBytes || len(recBody) > maxWordSkeletonBodyBytes {
 		return 0, 0
 	}
 	if pkg.IsJSON(liveBody) && pkg.IsJSON(recBody) {
@@ -210,7 +212,7 @@ func wordLoginTier(input *req, m *models.Mock, n strictNoise) int {
 // host/login tiers remain untouched behind the narrowed leading tier so host
 // and login policy never lose to word skeleton.
 func narrowFitsByWordSkeleton(input *req, live destination, n strictNoise, fits []*models.Mock) []*models.Mock {
-	if input == nil || len(fits) <= 1 || len(input.body) == 0 || len(input.body) > maxDynamicBodyBytes {
+	if input == nil || len(fits) <= 1 || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
 		return fits
 	}
 	if fits[0] == nil || fits[0].Spec.HTTPReq == nil {
@@ -273,7 +275,7 @@ func narrowFitsByWordSkeleton(input *req, live destination, n strictNoise, fits 
 // Ranking only: host, login, clock distance, and bindings never lose to word
 // skeleton.
 func narrowDynamicCandsByWordSkeleton(input *req, live destination, n strictNoise, appCands, unclearCands []dynamicMatchCandidate) ([]dynamicMatchCandidate, []dynamicMatchCandidate) {
-	if input == nil || len(appCands)+len(unclearCands) <= 1 || len(input.body) == 0 || len(input.body) > maxDynamicBodyBytes {
+	if input == nil || len(appCands)+len(unclearCands) <= 1 || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
 		return appCands, unclearCands
 	}
 	type candMeta struct {
