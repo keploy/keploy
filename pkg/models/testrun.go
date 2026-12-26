@@ -1154,6 +1154,12 @@ const (
 	// non-discriminator recorded header keys. ClosestMock names the recording
 	// and Differs names "header.<key>" for each tolerated absent header key.
 	AnswerHeaderAbsentTolerated = "header_absent_tolerated"
+	// AnswerColdCacheOtherTest: a call during this test was answered from
+	// another test's recording via the cold-cache read pool while an own
+	// recording of the same kind and call shape stayed unused. Downstream
+	// noise learners must not learn noise from this test, and Diff names both
+	// the asked and recorded values.
+	AnswerColdCacheOtherTest = "cold_cache_other_test"
 )
 
 // AnsweredAsAnother reports whether answer says the call was answered with

@@ -94,13 +94,15 @@ func originIndexKey(db MockMemDb) (uint64, bool) {
 // rescans, and per-build WhenRestaged invalidation so every restaging drops
 // the previous index cleanly.
 type dynamicValSetCache struct {
-	mu            sync.Mutex
-	epoch         uint64
-	built         bool
-	known         *dynamicval.KnownSet
-	skippedBodies []string
-	incomplete    bool
-	inFlight      map[uint64]*originBuildFlight
+	mu             sync.Mutex
+	epoch          uint64
+	built          bool
+	known          *dynamicval.KnownSet
+	skippedBodies  []string
+	incomplete     bool
+	clockZoneEpoch uint64
+	clockZonePin   *dynamicval.ClockZonePin
+	inFlight       map[uint64]*originBuildFlight
 }
 
 // invalidateIfStale clears the cached KnownSet whenever db's live set key has
@@ -120,6 +122,8 @@ func (c *dynamicValSetCache) invalidateIfStale(db MockMemDb) bool {
 		c.known = nil
 		c.skippedBodies = nil
 		c.incomplete = false
+		c.clockZoneEpoch = 0
+		c.clockZonePin = nil
 		c.mu.Unlock()
 		return true
 	}
@@ -278,6 +282,41 @@ func DynamicValOriginIndex(db MockMemDb) (setIdx *dynamicval.KnownSet, inboundId
 	return res.known, inbound, len(res.skippedBodies) == 0
 }
 
+// dynamicValClockZonePin returns the per-test-set ClockZonePin cached on db,
+// resetting whenever the origin-index epoch advances.
+func dynamicValClockZonePin(db MockMemDb) *dynamicval.ClockZonePin {
+	if db == nil {
+		return nil
+	}
+	v, ok := Keep(db, dynamicValCacheSlot{}, func() any { return &dynamicValSetCache{} })
+	if !ok {
+		return nil
+	}
+	cache, ok := v.(*dynamicValSetCache)
+	if !ok || cache == nil {
+		return nil
+	}
+	epoch, hasEpoch := originIndexKey(db)
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if hasEpoch {
+		if epoch == 0 || !KeptGeneration(epoch) {
+			cache.clockZonePin = nil
+			cache.clockZoneEpoch = 0
+			return nil
+		}
+		if cache.clockZonePin == nil || cache.clockZoneEpoch != epoch {
+			cache.clockZonePin = dynamicval.NewClockZonePin()
+			cache.clockZoneEpoch = epoch
+		}
+		return cache.clockZonePin
+	}
+	if cache.clockZonePin == nil {
+		cache.clockZonePin = dynamicval.NewClockZonePin()
+	}
+	return cache.clockZonePin
+}
+
 // DynamicValOptions builds dynamicval.Options for a single parser match call
 // from db and the candidate recording's recordedAt timestamp.
 //
@@ -285,7 +324,7 @@ func DynamicValOriginIndex(db MockMemDb) (setIdx *dynamicval.KnownSet, inboundId
 // were skipped and reported in opts.SkippedBodies):
 //   - IsKnownValue(v) returns true iff v came from outside (an earlier
 //     recorded ANSWER or the open test's INBOUND request). Values seen only in
-//     outgoing requests — or only listed by a LATER answer — return false
+//     outgoing requests -- or only listed by a LATER answer -- return false
 //     ("made by the app").
 //   - IsKnownRecordedValue(v) returns true iff v appeared anywhere in the
 //     recorded set (any recorded request or answer, count >= 1).
@@ -310,6 +349,7 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		opts.IndexIncomplete = true
 		return opts
 	}
+	opts.ClockZonePin = dynamicValClockZonePin(db)
 
 	if ocp, ok := db.(DynamicValObservedChangingProvider); ok {
 		opts.IsObservedChanging = ocp.DynamicValObservedChanging

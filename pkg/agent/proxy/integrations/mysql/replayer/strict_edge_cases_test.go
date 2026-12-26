@@ -33,7 +33,25 @@ func okInfo(resp *mysql.Response) string {
 
 func makeExactTestMySQLManager(t *testing.T, testName string, filtered, unfiltered, own []*models.Mock, winStart, winEnd time.Time, appNow time.Time) *proxy.MockManager {
 	t.Helper()
-	mm := makeFilledExactMySQLManager(t, testName, unfiltered, own, winStart, winEnd)
+	all := make([]*models.Mock, 0, len(filtered)+len(unfiltered))
+	seen := make(map[*models.Mock]struct{}, len(filtered)+len(unfiltered))
+	for _, m := range filtered {
+		if m != nil {
+			if _, ok := seen[m]; !ok {
+				seen[m] = struct{}{}
+				all = append(all, m)
+			}
+		}
+	}
+	for _, m := range unfiltered {
+		if m != nil {
+			if _, ok := seen[m]; !ok {
+				seen[m] = struct{}{}
+				all = append(all, m)
+			}
+		}
+	}
+	mm := makeFilledExactMySQLManager(t, testName, all, own, winStart, winEnd)
 	if len(filtered) > 0 {
 		mm.SetMocksWithWindow(filtered, unfiltered, winStart, winEnd)
 		mm.ServeExactTest(testName, own)
@@ -576,6 +594,10 @@ func (v *multiProcScopedView) GetSessionMocks() ([]*models.Mock, error) {
 	return v.unfiltered, nil
 }
 
+func (v *multiProcScopedView) GetSessionScopedMocks() ([]*models.Mock, error) {
+	return v.unfiltered, nil
+}
+
 func (v *multiProcScopedView) OutsidePoolRevision(models.Kind) (uint64, bool) {
 	return 0, true
 }
@@ -624,6 +646,7 @@ func TestMySQL_RealColdCacheStoreTwoUsersTwoDBs(t *testing.T) {
 
 	hsAliceA := mkHandshake("hs-alice-dba", "conn-alice-a", "alice", "db_a", base.Add(time.Second))
 	hsBobA := mkHandshake("hs-bob-dba", "conn-bob-a", "bob", "db_a", base.Add(2*time.Second))
+	hsAliceB := mkHandshake("hs-alice-dbb", "conn-alice-b", "alice", "db_b", base.Add(3*time.Second))
 
 	// Recorded in test-1 on conn-alice-a (NO Metadata["user"], matching real recorder).
 	mReadAliceA := mkTestMySQLQueryMock(t, "t1-read-alice-dba", readSQL, "rate-alice-dba", base.Add(12*time.Second),
@@ -651,7 +674,7 @@ func TestMySQL_RealColdCacheStoreTwoUsersTwoDBs(t *testing.T) {
 		{TestCase: "test-1", Start: base.Add(10 * time.Second), End: base.Add(18 * time.Second)},
 		{TestCase: "test-2", Start: base.Add(20 * time.Second), End: base.Add(28 * time.Second)},
 	})
-	mm.SetMocksWithWindow([]*models.Mock{mT2Other}, []*models.Mock{hsAliceA, hsBobA}, models.BaseTime, base.Add(time.Hour))
+	mm.SetMocksWithWindow([]*models.Mock{mT2Other}, []*models.Mock{hsAliceA, hsBobA, hsAliceB}, models.BaseTime, base.Add(time.Hour))
 	mm.SetColdCacheSource(disk.RangeKeysMeta)
 	mm.SetColdCacheOwners(map[string]string{
 		mReadAliceA.Name:  "test-1",
@@ -659,6 +682,12 @@ func TestMySQL_RealColdCacheStoreTwoUsersTwoDBs(t *testing.T) {
 		mT2Other.Name:     "test-2",
 	}, []string{"test-1", "test-2"}, nil, false)
 	mm.ServeExactTest("test-2", []*models.Mock{mT2Other})
+	restoreProof := replayer.SetMySQLUserViewProofForTest(func(_ integrations.MockMemDb, _, u1, u2 string) bool {
+		return (u1 == "alice" && u2 == "bob") || (u1 == "bob" && u2 == "alice")
+	})
+	defer restoreProof()
+	// Seed alice as a seen live login so alice/bob are proven two active users.
+	_, _, _, _ = replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq("SELECT 1"), mm, &wire.DecodeContext{Database: "db_a", Username: "alice"})
 
 	// 1. Different user (bob on db_a) must NOT get alice's cold-cache read.
 	if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq(readSQL), mm, &wire.DecodeContext{Database: "db_a", Username: "bob"}); err != nil || ok {
@@ -757,6 +786,10 @@ func TestMySQL_RealColdCacheStoreTwoUsersTwoDBs(t *testing.T) {
 			sharedMM.SetColdCacheSource(diskMP.RangeKeysMeta)
 			sharedMM.SetColdCacheOwners(map[string]string{mReadShared.Name: "test-1", mT2Other.Name: "test-2"}, []string{"test-1", "test-2"}, nil, false)
 			sharedMM.ServeExactTest("test-2", []*models.Mock{mT2Other})
+			// Seed both alice and bob as live-seen logins on sharedMM so per-process
+			// connID->user isolation is enforced under DBUserViewProof.
+			_, _, _, _ = replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq("SELECT 1"), sharedMM, &wire.DecodeContext{Database: "db_a", Username: "alice"})
+			_, _, _, _ = replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq("SELECT 1"), sharedMM, &wire.DecodeContext{Database: "db_a", Username: "bob"})
 
 			// Process 1 has connID "1" -> alice; Process 2 has connID "1" -> bob.
 			p1 := &multiProcScopedView{
@@ -772,6 +805,7 @@ func TestMySQL_RealColdCacheStoreTwoUsersTwoDBs(t *testing.T) {
 				unfiltered:  []*models.Mock{mkHandshake("p2-hs", "1", "bob", "db_a", base.Add(time.Second))},
 			}
 			checkP1 := func() {
+				_, _, _, _ = replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq("SELECT 1"), p1, &wire.DecodeContext{Database: "db_a", Username: "alice"})
 				if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq(readSQL), p1, &wire.DecodeContext{Database: "db_a", Username: "bob"}); err != nil || ok {
 					t.Fatalf("p2First=%v: p1 (connID=1 alice) leaked to bob", p2First)
 				}
@@ -780,6 +814,7 @@ func TestMySQL_RealColdCacheStoreTwoUsersTwoDBs(t *testing.T) {
 				}
 			}
 			checkP2 := func() {
+				_, _, _, _ = replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq("SELECT 1"), p2, &wire.DecodeContext{Database: "db_a", Username: "bob"})
 				if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq(readSQL), p2, &wire.DecodeContext{Database: "db_a", Username: "alice"}); err != nil || ok {
 					t.Fatalf("p2First=%v: p2 (connID=1 bob) leaked to alice", p2First)
 				}

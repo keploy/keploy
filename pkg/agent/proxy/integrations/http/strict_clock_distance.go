@@ -1298,6 +1298,7 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 		return nil, nil, false, nil
 	}
 	baseOpts, _, inboundIdx := httpDynamicValOptions(mockDb)
+	baseOpts.AppZone = httpAppZoneOf(ctx)
 	now := baseOpts.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -1419,6 +1420,7 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
+		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		// Clear IsKnownRecordedValue here because the live date/time literally
 		// equals the earlier-day recording in fits[0]; keep IsKnownValue intact
 		// so inbound request values and earlier answers stay strictly protected.
@@ -1601,6 +1603,7 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 	}
 
 	cand := candByMock[picked]
+	baseOpts.ClockZonePin.CommitFrom(cand.clockZonePin)
 	if bindingStore != nil && len(cand.pairs) > 0 {
 		bindingStore.record(testStamp, cand.pairs)
 	}

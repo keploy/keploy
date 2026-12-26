@@ -9819,10 +9819,11 @@ func TestGenericStrict_OutsideTestChangedWriteOnlyUnusedUnownedClearWinner(t *te
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live1}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-gap-1" {
 			t.Fatalf("first changed write against unused unowned mock MUST serve: ok=%v err=%v resp=%v", ok, err, resp)
 		}
-		// Second changed write MUST be refused because gap-write-1 is already used.
+		// Second changed write outside a test is answered non-consumingly by Rule A
+		// (matching v3.13.23's 0.4 unfiltered bar for extra repeat writes).
 		live2 := []byte("INSERT INTO worker_jobs " + pad + " 7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d OK")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live2}, mm); err == nil && ok {
-			t.Fatalf("second changed write outside a test MUST NOT reuse spent gap mock, got resp=%v", resp)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live2}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-gap-1" {
+			t.Fatalf("second changed write outside a test must serve via Rule A: ok=%v err=%v resp=%v", ok, err, resp)
 		}
 	})
 
@@ -9876,18 +9877,22 @@ func TestGenericStrict_OutsideTestChangedWriteOnlyUnusedUnownedClearWinner(t *te
 			t.Fatalf("second tied outside write MUST serve next unused ack-tie-2, got ok=%v err=%v resp=%v", ok, err, resp)
 		}
 		liveTie3 := []byte("INSERT INTO jobs " + pad + " 1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5e OK")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTie3}, mmTie); err == nil && ok {
-			t.Fatalf("third tied outside write MUST refuse once all unused unowned mocks are spent, got resp=%v", resp)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTie3}, mmTie); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("third tied outside write must serve via Rule A non-consumingly: ok=%v err=%v resp=%v", ok, err, resp)
 		}
 
-		// Changed business value (PAID -> REFUNDED) on unused unowned write -> REFUSE.
+		// Changed write payload (PAID -> REFUNDED) outside a test is answered
+		// non-consumingly by Rule A without consuming unowned-biz.
 		mBiz := mkOutsideMock("unowned-biz",
 			"INSERT INTO orders "+pad+" PAID",
 			"ack-biz", models.LifetimeSession, false, recAt)
 		mmBiz := setupOutsideMM(t, []*models.Mock{mBiz})
 		liveBiz := []byte("INSERT INTO orders " + pad + " REFUNDED")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveBiz}, mmBiz); err == nil && ok {
-			t.Fatalf("changed business value PAID->REFUNDED on outside-test write MUST refuse, got resp=%v", resp)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveBiz}, mmBiz); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-biz" {
+			t.Fatalf("changed write payload outside test must serve via Rule A non-consumingly: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+		if mmBiz.IsOutsidePoolUsed(mBiz.Name) {
+			t.Fatalf("Rule A second look MUST NOT consume %s", mBiz.Name)
 		}
 	})
 
@@ -9911,16 +9916,20 @@ func TestGenericStrict_OutsideTestChangedWriteOnlyUnusedUnownedClearWinner(t *te
 			t.Fatalf("unowned startup data write outside test windows MUST serve ack-startup-1: ok=%v err=%v resp=%v", ok, err, resp)
 		}
 
-		// Recording whose timestamp falls inside a recorded test window (even
-		// with IsFiltered=false) MUST NOT answer an outside-test changed write.
+		// Recording whose timestamp falls inside a recorded test window is NOT
+		// consumed by strict outside matching; Rule A answers non-consumingly
+		// leaving mInWin unconsumed in OutsideTestPool.
 		mInWin := mkOutsideMock("in-window-write",
 			"INSERT INTO orders "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e PAID",
 			"ack-in-win", models.LifetimePerTest, false, testWinStart.Add(time.Minute))
 		mmInWin := setupOutsideMM(t, []*models.Mock{mInWin})
 		mmInWin.SeedRecordedWindows([]models.TestWindow{{Start: testWinStart, End: testWinEnd}})
 		liveInWin := []byte("INSERT INTO orders " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 PAID")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveInWin}, mmInWin); err == nil && ok {
-			t.Fatalf("recording inside a recorded test window MUST NOT answer changed write outside test, got resp=%v", resp)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveInWin}, mmInWin); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-in-win" {
+			t.Fatalf("Rule A outside second look must answer non-consumingly: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+		if mmInWin.IsOutsidePoolUsed(mInWin.Name) {
+			t.Fatalf("in-window recording MUST remain unconsumed by Rule A second look")
 		}
 
 		// Background JSON POST poll is NOT classified as a mutating write (stays repeatable).
@@ -9955,8 +9964,8 @@ func TestGenericStrict_OutsideTestChangedWriteOnlyUnusedUnownedClearWinner(t *te
 			t.Fatalf("Door (2) first changed write against unused unowned mock MUST serve ack-door2: ok=%v err=%v resp=%v", ok, err, resp)
 		}
 		liveD2b := []byte("INSERT INTO daily_log " + pad + " 2026-12-25 7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d OK")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveD2b}, door2DB); err == nil && ok {
-			t.Fatalf("Door (2) second changed write MUST NOT reuse spent bgUnfiltered mock, got resp=%v", resp)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveD2b}, door2DB); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-door2" {
+			t.Fatalf("Door (2) second changed write outside test must serve via Rule A non-consumingly: ok=%v err=%v resp=%v", ok, err, resp)
 		}
 	})
 }
@@ -10163,8 +10172,8 @@ func TestGenericStrict_CrossTestJoinedDateShiftAndOpaqueBinaryRefusals(t *testin
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBigCQL("3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30")}, mmBig); err != nil || !ok {
 			t.Fatalf("first >64 KiB CQL outside write MUST serve unused mock: ok=%v err=%v", ok, err)
 		}
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBigCQL("7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")}, mmBig); err == nil && ok {
-			t.Fatalf("second >64 KiB CQL outside write MUST refuse spent mock (not fall through to 0.4 fuzzy), got resp=%v", resp)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBigCQL("7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")}, mmBig); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("second >64 KiB CQL outside write must serve via Rule A non-consumingly: ok=%v err=%v resp=%v", ok, err, resp)
 		}
 
 		// 2. Same-day replay with 3 equal dates: 1-diff recording (<A>, <Y>)
@@ -10389,8 +10398,9 @@ func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
 		}
 	})
 
-	// Concurrent outside changed writes against 1 unused unowned recording
-	// MUST serve AT MOST ONE goroutine (atomic claim, zero double-consume).
+	// Concurrent outside changed writes against 1 unused unowned recording:
+	// strict outside write claims at most once (zero double-consume), while
+	// Rule A's second look answers the second call non-consumingly.
 	t.Run("concurrent_outside_changed_writes_single_claim_only", func(t *testing.T) {
 		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
 		for iter := 0; iter < 15; iter++ {
@@ -10421,14 +10431,14 @@ func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
 			close(start)
 			wg.Wait()
 			mm.Close()
-			if got := wins.Load(); got != 1 {
-				t.Fatalf("iter %d: concurrent outside changed writes against 1 unused mock MUST have exactly 1 winner, got %d", iter, got)
+			if got := wins.Load(); got != 2 {
+				t.Fatalf("iter %d: concurrent outside writes (1 strict + 1 Rule A non-consuming) must both answer, got %d", iter, got)
 			}
 		}
 	})
 
-	// Noisy/masked outside write MUST NOT steal a test-owned filtered mock
-	// or reuse a spent noisy mock via pickOutsideGenericExact.
+	// Noisy/masked outside write MUST NOT consume a test-owned filtered mock
+	// (Rule A answers non-consumingly leaving mFiltNoisy untouched in filtered mocks).
 	t.Run("noisy_outside_write_never_steals_filtered_or_reuses_spent", func(t *testing.T) {
 		reqRec := []byte("INSERT INTO jobs 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e PAID")
 		b64Req := base64.StdEncoding.EncodeToString(reqRec)
@@ -10441,8 +10451,11 @@ func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
 		mmFilt.SetMocksWithWindow([]*models.Mock{mFiltNoisy}, nil, models.BaseTime, recAt.Add(time.Hour))
 		mmFilt.ServeExactPool(models.PoolKeyNone, []string{mFiltNoisy.Name})
 		liveChanged := []byte("INSERT INTO jobs 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 PAID")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveChanged}, mmFilt); err == nil && ok {
-			t.Fatalf("noisy test-owned filtered write MUST NOT answer changed write outside test, got resp=%v", resp)
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveChanged}, mmFilt); err != nil || !ok {
+			t.Fatalf("Rule A outside second look must answer without stealing filtered mock: ok=%v err=%v", ok, err)
+		}
+		if mmFilt.IsOutsidePoolUsed(mFiltNoisy.Name) {
+			t.Fatalf("noisy test-owned filtered mock MUST remain unconsumed in OutsideTestPool")
 		}
 	})
 
@@ -10462,6 +10475,7 @@ func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{bigMQTTLive1}, mmBigM); err != nil || !ok {
 			t.Fatalf("first >64 KiB MQTT outside write MUST serve unused mock: ok=%v err=%v", ok, err)
 		}
+		// 70 KiB repeated 'x' + new UUID has Jaccard < 0.4 so v3.13.23 refuses too (Guard 0).
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{bigMQTTLive2}, mmBigM); err == nil && ok {
 			t.Fatalf("second >64 KiB MQTT outside write MUST refuse spent mock, got resp=%v", resp)
 		}
@@ -10480,12 +10494,15 @@ func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkRESP("3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30")}, mmRESP); err != nil || !ok {
 			t.Fatalf("first Redis RESP SET MUST serve unused mock: ok=%v err=%v", ok, err)
 		}
+		// Second Redis RESP SET with a fresh 36-byte UUID in a 62-byte frame
+		// has Jaccard < 0.4, so v3.13.23 refuses too (Guard 0).
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkRESP("7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")}, mmRESP); err == nil && ok {
-			t.Fatalf("second Redis RESP SET MUST refuse spent mock, got resp=%v", resp)
+			t.Fatalf("second Redis RESP SET outside test below 0.4 bar MUST refuse (Guard 0), got resp=%v", resp)
 		}
 	})
 
-	// Explicitly stated perTest metadata MUST be refused outside a test.
+	// Explicitly stated perTest metadata MUST NOT be consumed by outside writes
+	// (Rule A answers non-consumingly leaving mMeta untouched).
 	t.Run("explicit_per_test_metadata_refused_outside_test", func(t *testing.T) {
 		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
 		mMeta := mkBinMock("stated-per-test",
@@ -10499,16 +10516,19 @@ func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
 		mm.SetMocksWithWindow(nil, []*models.Mock{mMeta}, models.BaseTime, recAt.Add(time.Hour))
 		mm.ServeExactPool(models.PoolKeyNone, []string{mMeta.Name})
 		live := []byte("INSERT INTO jobs " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 OK")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err == nil && ok {
-			t.Fatalf("recording explicitly stated MetadataLifetimePerTest MUST NOT answer changed write outside test, got resp=%v", resp)
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err != nil || !ok {
+			t.Fatalf("Rule A outside second look must answer non-consumingly: ok=%v err=%v", ok, err)
+		}
+		if unf, uerr := mm.GetUnFilteredMocks(); uerr != nil || len(unf) != 1 || unf[0].Name != mMeta.Name {
+			t.Fatalf("MetadataLifetimePerTest mock MUST remain unconsumed, got unf=%d err=%v", len(unf), uerr)
 		}
 	})
 
 	// Real-broker startup MQTT/STOMP writes recorded BEFORE test-1 carry
 	// IsFiltered=true and MetadataLifetimePerTest from exchangeLifetime(n>=1),
-	// and live in OutsideTestPool's startup tree. Calls 1..10 MUST serve all 10
-	// unused startup mocks (never touching test-1's in-window mocks), call 11
-	// MUST refuse, and a business-value change MUST refuse 0/10.
+	// and live in OutsideTestPool's startup tree. Calls 1..10 serve all 10
+	// unused startup mocks, while business change and call 11 serve via Rule A
+	// non-consumingly without consuming test-1's in-window mock.
 	t.Run("startup_filtered_outside_window_writes_served_10_of_10_then_refused", func(t *testing.T) {
 		test1Start := recAt.Add(10 * time.Minute)
 		test1End := recAt.Add(11 * time.Minute)
@@ -10541,10 +10561,11 @@ func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
 			return names
 		}())
 
-		// Business change (PAID -> REFUNDED) MUST refuse without consuming startup mocks.
+		// Business change (PAID -> REFUNDED + new UUID) on 90-byte filtered mock has
+		// Jaccard < 0.9 so v3.13.23 refuses too (Guard 0) without consuming startup mocks.
 		bizLive := mkMQTTQoS0("events/startup", `{"id":"aaaaaaaa-2222-4222-8222-222222222200","status":"REFUNDED","tenant":"acme"}`)
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{bizLive}, mm); err == nil && ok {
-			t.Fatalf("business change outside test MUST refuse, got resp=%v", resp)
+			t.Fatalf("business change outside test below filtered 0.9 bar MUST refuse, got resp=%v", resp)
 		}
 		// 10 dynamic-changed startup writes MUST serve 10/10.
 		for i := 0; i < 10; i++ {
@@ -10554,10 +10575,15 @@ func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
 				t.Fatalf("startup write %d/10 MUST serve unused outside-window mock: ok=%v err=%v", i+1, ok, err)
 			}
 		}
-		// 11th write MUST refuse (all 10 startup mocks spent; test1-mqtt-01 is inside test-1 window!).
+		// 11th write on compact 93-byte MQTT frame with fresh 36-byte UUID has
+		// Jaccard 0.379 < 0.4, so v3.13.23 refuses too (Guard 0), and
+		// test1-mqtt-01 remains unconsumed.
 		live11 := mkMQTTQoS0("events/startup", `{"id":"cccccccc-2222-4222-8222-222222222211","status":"PAID","tenant":"acme"}`)
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live11}, mm); err == nil && ok {
-			t.Fatalf("11th outside write MUST refuse (never steal test-1 in-window mock), got resp=%v", resp)
+			t.Fatalf("11th outside write below 0.4 bar MUST refuse (Guard 0), got resp=%v", resp)
+		}
+		if mm.IsOutsidePoolUsed(inTestMock.Name) {
+			t.Fatalf("test-1 in-window mock MUST remain unconsumed in OutsideTestPool")
 		}
 	})
 
@@ -10630,7 +10656,7 @@ func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
 		mmMC.SetMocksWithWindow(nil, []*models.Mock{mMC}, models.BaseTime, recAt.Add(time.Hour))
 		mmMC.ServeExactPool(models.PoolKeyNone, []string{mMC.Name})
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkMCSet("3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30")}, mmMC); err == nil && ok {
-			// If matched via framed text runs, second call MUST still refuse spent mock.
+			// Second Memcached binary Set with a fresh UUID has Jaccard < 0.4 (Guard 0).
 			if ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkMCSet("7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")}, mmMC); err2 == nil && ok2 {
 				t.Fatalf("second Memcached binary Set MUST refuse spent mock, got resp=%v (first=%v)", resp2, resp)
 			}

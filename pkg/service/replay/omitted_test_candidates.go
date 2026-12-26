@@ -41,11 +41,13 @@ func (r *Replayer) planOmittedTestCandidates(
 		return
 	}
 
+	inSet := make(map[string]bool, len(testCases))
 	omitted := make([]models.TestWindow, 0)
 	for _, tc := range testCases {
 		if tc == nil || tc.Name == "" {
 			continue
 		}
+		inSet[tc.Name] = true
 		if _, present := expected[tc.Name]; present {
 			continue
 		}
@@ -59,11 +61,38 @@ func (r *Replayer) planOmittedTestCandidates(
 		return
 	}
 
-	poolSet := make(map[string]bool, len(r.exact.pool))
+	// Candidate pool for omitted tests: unowned pool recordings plus
+	// orphan-owner recordings listed in mappings.yaml only under test names
+	// absent from testCases (e.g. a renamed test whose test file name changed
+	// without updating mappings.yaml, or a deleted test whose mapping held an
+	// overlapping omitted test's call). Recordings owned by any surviving test
+	// in testCases are never included.
+	candSet := make(map[string]bool, len(r.exact.pool))
 	for _, n := range r.exact.pool {
-		poolSet[n] = true
+		candSet[n] = true
 	}
-	if len(poolSet) == 0 {
+	activeOwned := make(map[string]bool)
+	for tcID, names := range r.exact.owned {
+		if !inSet[tcID] {
+			continue
+		}
+		for _, n := range names {
+			if n != "" {
+				activeOwned[n] = true
+			}
+		}
+	}
+	for tcID, names := range r.exact.owned {
+		if inSet[tcID] {
+			continue
+		}
+		for _, n := range names {
+			if n != "" && !activeOwned[n] {
+				candSet[n] = true
+			}
+		}
+	}
+	if len(candSet) == 0 {
 		return
 	}
 
@@ -71,11 +100,11 @@ func (r *Replayer) planOmittedTestCandidates(
 		name string
 		at   time.Time
 	}
-	seen := make(map[string]bool, len(poolSet))
+	seen := make(map[string]bool, len(candSet))
 	cands := make([]timedMock, 0)
 	for _, list := range stored {
 		for _, mk := range list {
-			if mk == nil || mk.Name == "" || !poolSet[mk.Name] || seen[mk.Name] {
+			if mk == nil || mk.Name == "" || !candSet[mk.Name] || seen[mk.Name] {
 				continue
 			}
 			seen[mk.Name] = true

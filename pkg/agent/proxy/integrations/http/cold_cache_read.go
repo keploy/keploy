@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
@@ -57,6 +58,10 @@ func (h *HTTP) tryColdCacheRead(
 	if !coldCacheMissAllowsLookup(lmiss) {
 		return nil, false
 	}
+	liveDest := liveDestination(ctx, input)
+	if coldCacheOwnCallDiffersOnPerson(input, liveDest, db, diag) {
+		return nil, false
+	}
 	n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 	target := strings.Join(input.header.Values(amzTargetHeader), ",")
 	keys := RequestKeysOf(method, input.url.Path, target, n.loose())
@@ -64,7 +69,6 @@ func (h *HTTP) tryColdCacheRead(
 	if !ok || len(set.Candidates) == 0 {
 		return nil, false
 	}
-	liveDest := liveDestination(ctx, input)
 	var winner *models.Mock
 	var winnerCand integrations.ColdCacheCandidate
 	var maskedWinner *models.Mock
@@ -157,6 +161,160 @@ func coldCacheMissAllowsLookup(lmiss *learnMiss) bool {
 		return true
 	}
 	return !lmiss.moved && lmiss.answered == nil && lmiss.closest == nil && lmiss.res.Reason == models.MissUnmockedCall
+}
+
+// coldCacheOwnCallDiffersOnPerson reports whether the open test already holds
+// an unused recording on the same route/destination that differs from the live
+// read on a person/user identity (for example "alice/db" vs "bob/db",
+// "user:alice" vs "user:bob", or a person-bearing query/path parameter). In
+// that case, cold-cache read must refuse rather than serve another test's
+// recording, while keeping same-person cold-cache misses (e.g. "alice/5" vs
+// "alice/7") and non-person value reads eligible.
+func coldCacheOwnCallDiffersOnPerson(input *req, liveDest destination, db integrations.MockMemDb, diag *matchDiag) bool {
+	if input == nil || input.url == nil {
+		return false
+	}
+	owner, hasOwner := db.(integrations.TestOwner)
+	if diag != nil && diag.closest != nil && (!hasOwner || owner.OwnedByOpenTest(diag.closest)) {
+		if coldCacheMockDiffersOnPerson(input, liveDest, diag.closest) {
+			return true
+		}
+	}
+	if hasOwner {
+		if ptm, okP := db.(interface {
+			GetPerTestMocksInWindow() ([]*models.Mock, error)
+		}); okP {
+			if perTest, err := ptm.GetPerTestMocksInWindow(); err == nil {
+				for _, m := range perTest {
+					if m == nil || m.Kind != models.HTTP || !owner.OwnedByOpenTest(m) {
+						continue
+					}
+					if coldCacheMockDiffersOnPerson(input, liveDest, m) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func coldCacheMockDiffersOnPerson(input *req, liveDest destination, m *models.Mock) bool {
+	if input == nil || input.url == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(string(m.Spec.HTTPReq.Method)), strings.TrimSpace(input.method)) {
+		return false
+	}
+	if !sameDestination(liveDest, recordedDestination(m)) {
+		return false
+	}
+	recPath, recQ := recordedStrictURL(m)
+	livePath := normalizeExactPath(input.url.Path)
+	if normalizeExactPath(recPath) == livePath {
+		liveQ := input.url.Query()
+		for k, rvs := range recQ {
+			lvs := liveQ[k]
+			if len(rvs) != 1 || len(lvs) != 1 || rvs[0] == lvs[0] {
+				continue
+			}
+			if coldCacheQueryDiffIsPerson(k, rvs[0], lvs[0]) {
+				return true
+			}
+		}
+		return false
+	}
+	recSegs := strings.Split(strings.Trim(normalizeExactPath(recPath), "/"), "/")
+	liveSegs := strings.Split(strings.Trim(livePath, "/"), "/")
+	if len(recSegs) != len(liveSegs) || len(recSegs) < 2 {
+		return false
+	}
+	diffIdx := -1
+	for i := range recSegs {
+		if recSegs[i] != liveSegs[i] {
+			if diffIdx >= 0 {
+				return false
+			}
+			diffIdx = i
+		}
+	}
+	if diffIdx <= 0 {
+		return false
+	}
+	return isColdCachePersonCollectionSegment(recSegs[diffIdx-1]) &&
+		coldCacheValueDiffIsPerson(recSegs[diffIdx], liveSegs[diffIdx], false)
+}
+
+func coldCacheQueryDiffIsPerson(key, recVal, liveVal string) bool {
+	_ = key
+	return coldCacheValueDiffIsPerson(recVal, liveVal, false)
+}
+
+func coldCacheValueDiffIsPerson(recVal, liveVal string, allowBareName bool) bool {
+	if recVal == "" || liveVal == "" || strings.EqualFold(recVal, liveVal) {
+		return false
+	}
+	if allowBareName && isColdCacheAlphaPersonName(recVal) && isColdCacheAlphaPersonName(liveVal) {
+		return true
+	}
+	// Colon-prefixed identity token: "user:alice" vs "user:bob".
+	if rPre, rRest, okR := strings.Cut(recVal, ":"); okR {
+		if lPre, lRest, okL := strings.Cut(liveVal, ":"); okL &&
+			strings.EqualFold(rPre, lPre) &&
+			rRest != "" && lRest != "" && !strings.EqualFold(rRest, lRest) &&
+			isColdCachePersonPrefix(rPre) {
+			return true
+		}
+	}
+	// Slash-scoped owner/person prefix with identical resource tail:
+	// "alice/db" vs "bob/db", "judy/cache" vs "mallory/cache" (while
+	// "alice/5" vs "alice/7" and "alice/db" vs "alice/cache" keep identical
+	// head and stay allowed).
+	if rHead, rTail, okR := strings.Cut(recVal, "/"); okR {
+		if lHead, lTail, okL := strings.Cut(liveVal, "/"); okL &&
+			rTail != "" && rTail == lTail &&
+			!strings.EqualFold(rHead, lHead) &&
+			isColdCacheAlphaPersonName(rHead) && isColdCacheAlphaPersonName(lHead) {
+			return true
+		}
+	}
+	return false
+}
+
+func isColdCacheAlphaPersonName(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsLetter(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isColdCachePersonPrefix(prefix string) bool {
+	switch strings.ToLower(strings.TrimSpace(prefix)) {
+	case "user", "usr", "acct", "account", "cust", "customer",
+		"owner", "member", "person", "tenant", "org",
+		"actor", "profile", "principal", "subject":
+		return true
+	default:
+		return false
+	}
+}
+
+func isColdCachePersonCollectionSegment(seg string) bool {
+	switch strings.ToLower(strings.TrimSpace(seg)) {
+	case "user", "users", "customer", "customers",
+		"account", "accounts", "owner", "owners",
+		"member", "members", "person", "persons", "people",
+		"tenant", "tenants", "org", "orgs",
+		"profile", "profiles", "actor", "actors":
+		return true
+	default:
+		return false
+	}
 }
 
 func coldCacheCandidateAllowed(m *models.Mock) bool {
@@ -377,18 +535,20 @@ type exactSetIndexSlot struct{}
 const maxExactDiskPathCache = 1024
 
 type exactSetSnapshot struct {
-	gen              uint64
-	stageGen         uint64
-	coversDisk       bool
-	byFP             map[[32]byte][]string
-	byRoutePath      map[string]struct{}
-	residentNames    map[string]struct{}
-	rawFallbackPaths map[string]struct{}
-	diskChecked      map[string]bool
-	diskByFP         map[[32]byte][]string
-	diskFallback     map[string]struct{}
-	readErr          error
-	allRangeErr      error
+	gen                      uint64
+	stageGen                 uint64
+	coversDisk               bool
+	byFP                     map[[32]byte][]string
+	byExactWithMarks         map[[32]byte][]string
+	fallbackWithMarksByRoute map[string][]string
+	byRoutePath              map[string]struct{}
+	residentNames            map[string]struct{}
+	rawFallbackPaths         map[string]struct{}
+	diskChecked              map[string]bool
+	diskByFP                 map[[32]byte][]string
+	diskFallback             map[string]struct{}
+	readErr                  error
+	allRangeErr              error
 }
 
 type exactSetHolder struct {
@@ -599,10 +759,12 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 	}
 
 	built := &exactSetSnapshot{
-		gen:           recGen,
-		byFP:          make(map[[32]byte][]string),
-		residentNames: make(map[string]struct{}),
+		gen:              recGen,
+		byFP:             make(map[[32]byte][]string),
+		byExactWithMarks: make(map[[32]byte][]string),
+		residentNames:    make(map[string]struct{}),
 	}
+	litN := literalStrictNoiseForRow139(n)
 	seen := make(map[string]struct{})
 	addMock := func(visitName string, m *models.Mock, trackResident bool) {
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
@@ -624,6 +786,16 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 			}
 			built.byRoutePath[string(m.Spec.HTTPReq.Method)+"\x00"+normalizeExactPath(rp)] = struct{}{}
 		}
+		if isRow139LiteralRecording(m) && m.Name != "" && !nameMismatch {
+			if lfp, lRouteKey, lOK := recordedExactRequestFingerprintWithNoise(m, litN); lOK {
+				built.byExactWithMarks[lfp] = append(built.byExactWithMarks[lfp], m.Name)
+			} else if lRouteKey != "" {
+				if built.fallbackWithMarksByRoute == nil {
+					built.fallbackWithMarksByRoute = make(map[string][]string)
+				}
+				built.fallbackWithMarksByRoute[lRouteKey] = append(built.fallbackWithMarksByRoute[lRouteKey], m.Name)
+			}
+		}
 		if !isExactLiteralRecording(m) {
 			return
 		}
@@ -640,41 +812,41 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 		built.byFP[fp] = append(built.byFP[fp], m.Name)
 	}
 
-	// Prefer RangeAllRecordedSet first because it covers the complete staged
-	// test set across resident filtered/unfiltered and on-disk stores (including
-	// hybrid lax mode where filtered is resident and unfiltered is on disk).
-	wholeAll, allErr := integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+	// Prefer RangeRecordedSet(models.HTTP) first so non-HTTP protocols
+	// (Postgres, MySQL, Redis, Mongo, Kafka, gRPC) are never decoded from disk
+	// to build the HTTP exact index; fall back to RangeAllRecordedSet only when
+	// the store has no per-kind ranger (e.g. legacy stores or test stubs).
+	whole, rangeErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
 		m, err := load()
 		if err != nil {
 			built.readErr = err
 			return false
 		}
-		if m != nil && m.Kind == models.HTTP {
-			addMock(name, m, false)
-		}
+		addMock(name, m, false)
 		return true
 	})
-	if allErr != nil && built.readErr == nil {
-		built.allRangeErr = allErr
+	if rangeErr != nil && built.readErr == nil {
+		built.readErr = rangeErr
 	}
-	if wholeAll && built.readErr == nil && built.allRangeErr == nil {
+	if whole && built.readErr == nil {
 		built.coversDisk = true
 	} else if built.readErr == nil {
-		whole, rangeErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+		wholeAll, allErr := integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
 			m, err := load()
 			if err != nil {
 				built.readErr = err
 				return false
 			}
-			addMock(name, m, false)
+			if m != nil && m.Kind == models.HTTP {
+				addMock(name, m, false)
+			}
 			return true
 		})
-		if rangeErr != nil {
-			built.readErr = rangeErr
+		if allErr != nil && built.readErr == nil {
+			built.allRangeErr = allErr
 		}
-		if whole && built.readErr == nil {
+		if wholeAll && built.readErr == nil && built.allRangeErr == nil {
 			built.coversDisk = true
-			built.allRangeErr = nil
 		} else if built.readErr == nil {
 			if sg, okSG := integrations.StagingGenerationOf(base, models.HTTP); okSG {
 				built.stageGen = sg
@@ -939,6 +1111,22 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 						}
 					}
 				}
+			} else if len(n.url) == 0 {
+				// Even when the live request could not be fingerprinted, exit
+				// O(1) when the complete HTTP snapshot has no recording on this
+				// method+path at all.
+				if _, snap, ok := h.getOrBuildExactSetSnapshotForNoise(mockDb, n, noiseKey); ok && snap != nil {
+					isRead := input.method == http.MethodGet || input.method == http.MethodHead
+					if snap.readErr != nil || (isRead && snap.allRangeErr != nil) {
+						return true
+					}
+					if snap.coversDisk {
+						normKey := input.method + "\x00" + normalizeExactPath(input.url.Path)
+						if _, exists := snap.byRoutePath[normKey]; !exists {
+							return false
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1083,6 +1271,25 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 	}
 
 	if len(wantNames) == 0 || len(remaining) > 0 {
+		// Prefer RangeRecordedSet(models.HTTP) first so non-HTTP protocols are
+		// never decoded from disk; fall back to RangeAllRecordedSet only when
+		// the store has no per-kind ranger.
+		found, whole, failClosed := verifyViaRange(func(visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
+			return integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
+		}, "RangeRecordedSet")
+		if ctx.Err() != nil {
+			return false
+		}
+		if found || failClosed {
+			return true
+		}
+		if len(wantNames) > 0 && len(remaining) == 0 {
+			return false
+		}
+		if whole {
+			return false
+		}
+
 		isRead := input.method == http.MethodGet || input.method == http.MethodHead
 		var allLoadFailed bool
 		foundAll, wholeAll, allRangeFailed := func() (found, whole, rangeErr bool) {
@@ -1135,23 +1342,7 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 		if len(wantNames) > 0 && len(remaining) == 0 {
 			return false
 		}
-		if !wholeAll || allRangeFailed || len(remaining) > 0 {
-			found, whole, failClosed := verifyViaRange(func(visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
-				return integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
-			}, "RangeRecordedSet")
-			if ctx.Err() != nil {
-				return false
-			}
-			if found || failClosed {
-				return true
-			}
-			if len(wantNames) > 0 && len(remaining) == 0 {
-				return false
-			}
-			if whole {
-				return false
-			}
-		} else {
+		if wholeAll && !allRangeFailed {
 			return false
 		}
 	}

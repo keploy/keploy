@@ -601,14 +601,17 @@ type overlapShapeKey struct {
 }
 
 type overlapShapeGroup struct {
-	comp           int32
-	isRead         bool
-	singleExact    bool
-	useExactRoute  bool
-	unplanned      bool            // true when a partly eligible group leaves a recording uncovered
-	eligibleRoutes map[string]bool // nil => all windows in comp are eligible (fast path)
-	mockIdxs       []int32         // indices into op.mocks, strictly ascending (recorded order)
-	unconsumedBits []uint64        // 1 bit per position in mockIdxs: 1 => consumedBy == -1
+	comp              int32
+	isRead            bool
+	isWrite           bool
+	isHTTP            bool
+	singleExact       bool
+	useExactRoute     bool
+	unplanned         bool            // true when a partly eligible group leaves a recording uncovered
+	eligibleRoutes    map[string]bool // nil => all windows in comp are eligible (fast path)
+	aloneProvenRoutes map[string]bool // normalized routes whose alone windows showed this group's shape
+	mockIdxs          []int32         // indices into op.mocks, strictly ascending (recorded order)
+	unconsumedBits    []uint64        // 1 bit per position in mockIdxs: 1 => consumedBy == -1
 }
 
 func (g *overlapShapeGroup) initUnconsumedBits() {
@@ -690,6 +693,7 @@ type overlapExactGroup struct {
 	shapeGroup     int32
 	comp           int32
 	isRead         bool
+	isWrite        bool
 	useExactRoute  bool
 	unplanned      bool            // true when len(mockIdxs) > eligible covering windows in a singleExact burst
 	eligibleRoutes map[string]bool // nil => all windows in comp are eligible
@@ -784,12 +788,14 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 	exactHashes := make([]uint64, nM)
 	coarseHashes := make([]uint64, nM)
 	hasCoarse := make([]bool, nM)
+	mockIsWrite := make([]bool, nM)
 	for i := range mockComp {
 		mockComp[i] = -1
 	}
 
 	var groups []overlapShapeGroup
 	groupByKey := make(map[overlapShapeKey]int32)
+	var cursorShape map[overlapShapeKey]bool
 	cPtr := 0
 	for mIdx, m := range op.mocks {
 		for cPtr < nC && compMaxEnd[cPtr] < m.at {
@@ -804,20 +810,36 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 		st.overlapCount++
 		mockComp[mIdx] = int32(cPtr)
 		mockUncertain[mIdx] = op.atHasStrictOverlap(m.at)
-		shapeHash, exactHash, coarseHash, isRead, ok := mockObjs[mIdx].OverlapKeysWithCoarse()
+		shapeHash, exactHash, coarseHash, isRead, cls, ok := mockObjs[mIdx].OverlapKeysWithClass()
 		if !ok {
 			st.noKeyCount++
 			continue
 		}
+		if cls == models.OutsideCallCursor {
+			if cursorShape == nil {
+				cursorShape = make(map[overlapShapeKey]bool)
+			}
+			cursorShape[overlapShapeKey{comp: int32(cPtr), hash: shapeHash}] = true
+			continue
+		}
+		isWrite := cls == models.OutsideCallWrite
+		isHTTP := mockObjs[mIdx].Kind == models.HTTP || mockObjs[mIdx].Kind == models.HTTP2
 		fineHashes[mIdx] = shapeHash
 		exactHashes[mIdx] = exactHash
 		coarseHashes[mIdx] = coarseHash
 		hasCoarse[mIdx] = true
+		mockIsWrite[mIdx] = isWrite
 		key := overlapShapeKey{comp: int32(cPtr), hash: shapeHash}
 		if gID, exists := groupByKey[key]; exists {
 			groups[gID].mockIdxs = append(groups[gID].mockIdxs, int32(mIdx))
 			if !isRead {
 				groups[gID].isRead = false
+			}
+			if !isWrite {
+				groups[gID].isWrite = false
+			}
+			if !isHTTP {
+				groups[gID].isHTTP = false
 			}
 		} else {
 			gID = int32(len(groups))
@@ -825,6 +847,8 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			groups = append(groups, overlapShapeGroup{
 				comp:     int32(cPtr),
 				isRead:   isRead,
+				isWrite:  isWrite,
+				isHTTP:   isHTTP,
 				mockIdxs: []int32{int32(mIdx)},
 			})
 		}
@@ -832,6 +856,20 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 
 	op.mockComp = mockComp
 	op.mockUncertain = mockUncertain
+
+	// Leave any group whose shape carried a cursor continuation call (e.g. the
+	// terminal SELECT page of a PORTAL_SUSPENDED cursor) ungrouped so every
+	// page of the cursor stays in recorded order via winUngroupedToConcurrent.
+	if len(cursorShape) > 0 {
+		kept := groups[:0]
+		for _, g := range groups {
+			if cursorShape[overlapShapeKey{comp: g.comp, hash: fineHashes[g.mockIdxs[0]]}] {
+				continue
+			}
+			kept = append(kept, g)
+		}
+		groups = kept
+	}
 
 	// Pass 1: collect multi-recording fine-shape groups (len >= 2) and
 	// singletons (len == 1). Map each fine group's coarse key so Pass-2
@@ -883,6 +921,12 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 				if !sg.isRead {
 					fineGroups[fgID].isRead = false
 				}
+				if !sg.isWrite {
+					fineGroups[fgID].isWrite = false
+				}
+				if !sg.isHTTP {
+					fineGroups[fgID].isHTTP = false
+				}
 				if fineMerged == nil {
 					fineMerged = make([]bool, len(fineGroups))
 				}
@@ -898,12 +942,20 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			if !sg.isRead {
 				coarseGroups[cgID].isRead = false
 			}
+			if !sg.isWrite {
+				coarseGroups[cgID].isWrite = false
+			}
+			if !sg.isHTTP {
+				coarseGroups[cgID].isHTTP = false
+			}
 		} else {
 			cgID = int32(len(coarseGroups))
 			coarseByKey[ck] = cgID
 			coarseGroups = append(coarseGroups, overlapShapeGroup{
 				comp:     sg.comp,
 				isRead:   sg.isRead,
+				isWrite:  sg.isWrite,
+				isHTTP:   sg.isHTTP,
 				mockIdxs: []int32{mIdx},
 			})
 		}
@@ -999,6 +1051,12 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 		return compSched[c]
 	}
 
+	winNormRt := make([]string, nW)
+	for i := 0; i < nW; i++ {
+		winNormRt[i] = normalizeOverlapPathIDs(op.winRoute(int32(i), false))
+	}
+	op.winNormRoute = winNormRt
+
 	routeHasAlone, routeAloneFine, routeAloneCoarse := op.computeAloneRouteShapes(mockObjs, compWinStart, compWinEnd, compSize)
 
 	// Partition each shape group into exact-request subgroups by exactHash
@@ -1030,6 +1088,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 				shapeGroup: int32(gID),
 				comp:       g.comp,
 				isRead:     g.isRead,
+				isWrite:    g.isWrite,
 				unplanned:  true,
 				mockIdxs:   g.mockIdxs,
 			})
@@ -1046,6 +1105,9 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 				eh := exactHashes[mIdx]
 				if egID, exists := exactIdxByHash[eh]; exists {
 					exactGroups[egID].mockIdxs = append(exactGroups[egID].mockIdxs, mIdx)
+					if !mockIsWrite[mIdx] {
+						exactGroups[egID].isWrite = false
+					}
 					mockExactGroup[mIdx] = egID
 				} else {
 					egID = int32(len(exactGroups))
@@ -1054,6 +1116,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 						shapeGroup: int32(gID),
 						comp:       g.comp,
 						isRead:     g.isRead,
+						isWrite:    mockIsWrite[mIdx],
 						unplanned:  true,
 						mockIdxs:   []int32{mIdx},
 					})
@@ -1070,21 +1133,14 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 
 		var filtSched *models.WindowSchedule
 		var filtOrig []int32
+		routeFiltered := false
 		if len(routeHasAlone) > 0 {
-			firstFine := fineHashes[g.mockIdxs[0]]
-			useCoarseMatch := false
-			for _, mIdx := range g.mockIdxs[1:] {
-				if fineHashes[mIdx] != firstFine {
-					useCoarseMatch = true
-					break
-				}
-			}
 			routeHasShape := func(rt string) bool {
 				for _, mIdx := range g.mockIdxs {
 					if routeAloneFine[overlapRouteHashKey{route: rt, hash: fineHashes[mIdx]}] {
 						return true
 					}
-					if useCoarseMatch && hasCoarse[mIdx] && routeAloneCoarse[overlapRouteHashKey{route: rt, hash: coarseHashes[mIdx]}] {
+					if hasCoarse[mIdx] && routeAloneCoarse[overlapRouteHashKey{route: rt, hash: coarseHashes[mIdx]}] {
 						return true
 					}
 				}
@@ -1092,25 +1148,34 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			}
 			var excludedRoutes map[string]bool
 			for i := int(ws); i < int(we); i++ {
-				rt := normalizeOverlapPathIDs(op.winRoute(int32(i), false))
+				rt := winNormRt[i]
 				if rt == "" || !routeHasAlone[rt] {
 					continue
 				}
 				if excludedRoutes != nil && excludedRoutes[rt] {
 					continue
 				}
-				if !routeHasShape(rt) {
-					if excludedRoutes == nil {
-						excludedRoutes = make(map[string]bool)
-					}
-					excludedRoutes[rt] = true
+				if g.aloneProvenRoutes != nil && g.aloneProvenRoutes[rt] {
+					continue
 				}
+				if routeHasShape(rt) {
+					if g.aloneProvenRoutes == nil {
+						g.aloneProvenRoutes = make(map[string]bool)
+					}
+					g.aloneProvenRoutes[rt] = true
+					continue
+				}
+				if excludedRoutes == nil {
+					excludedRoutes = make(map[string]bool)
+				}
+				excludedRoutes[rt] = true
 			}
 			if len(excludedRoutes) > 0 {
+				routeFiltered = true
 				tws := make([]models.TestWindow, 0, int(we-ws))
 				filtOrig = make([]int32, 0, int(we-ws))
 				for i := int(ws); i < int(we); i++ {
-					if excludedRoutes[normalizeOverlapPathIDs(op.winRoute(int32(i), false))] {
+					if excludedRoutes[winNormRt[i]] {
 						continue
 					}
 					w := op.wins[i]
@@ -1121,7 +1186,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 					})
 					filtOrig = append(filtOrig, int32(i))
 				}
-				if len(tws) > 0 && len(tws) < int(we-ws) {
+				if len(tws) > 0 {
 					filtSched = models.NewWindowSchedule(tws)
 				}
 			}
@@ -1134,15 +1199,15 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			if m.resAt > m.at {
 				resT = time.Unix(0, m.resAt).UTC()
 			}
-			if filtSched != nil {
-				if idx, ok := filtSched.OwnerOfSpan(atT, resT); ok {
-					releasedOwner[mIdx] = filtOrig[idx]
-					continue
+			if routeFiltered {
+				if filtSched != nil {
+					if idx, ok := filtSched.OwnerOfSpan(atT, resT); ok {
+						releasedOwner[mIdx] = filtOrig[idx]
+					} else if idx, _, ok := filtSched.OwnerOf(atT, 0); ok {
+						releasedOwner[mIdx] = filtOrig[idx]
+					}
 				}
-				if idx, _, ok := filtSched.OwnerOf(atT, 0); ok {
-					releasedOwner[mIdx] = filtOrig[idx]
-					continue
-				}
+				continue
 			}
 			if idx, ok := sched.OwnerOfSpan(atT, resT); ok {
 				releasedOwner[mIdx] = ws + int32(idx)
@@ -2322,6 +2387,14 @@ func (op *overlapPlan) inPass1Locked(gID, wIdx, mIdx int32, repeatedExact bool, 
 	}
 	g := &op.groups[gID]
 	if g.unplanned {
+		// Released HTTP matching never ranked in-window reads by inner
+		// OwnerOfSpan/OwnerOf; keep unplanned HTTP read recordings in Tier 1
+		// in recorded order so an outer test's read-write-read sequence is
+		// never reversed by a nested window, while keeping HTTP POST writes
+		// and message deliveries on OwnerOfSpan/OwnerOf.
+		if g.isHTTP && g.isRead && !op.mocks[mIdx].noLend {
+			return true
+		}
 		if op.releasedOwner == nil {
 			return false
 		}
@@ -2751,7 +2824,11 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 					if op.releasedOwner != nil {
 						relOwner = op.releasedOwner[i]
 					}
-					ownedBySelectedUnfinishedOther := !op.exactGroups[egID].isRead && relOwner >= 0 && relOwner != wIdx && !op.finished[relOwner] && op.winIsSelected(relOwner)
+					ownedBySelectedUnfinishedOther := !op.exactGroups[egID].isRead &&
+						relOwner >= 0 && relOwner != wIdx &&
+						!op.finished[relOwner] && op.winIsSelected(relOwner) &&
+						op.innerRouteHasGroupSignLocked(gID, wIdx, relOwner) &&
+						(op.exactGroups[egID].isWrite || !op.winHasForcedInGroupLocked(gID, relOwner))
 					if !ownedBySelectedUnfinishedOther {
 						if groupSawEarlierOwnOpen2a == nil {
 							groupSawEarlierOwnOpen2a = make(map[int32]bool)
@@ -3470,9 +3547,12 @@ func (op *overlapPlan) computeAloneRouteShapes(
 		return nil, nil, nil
 	}
 
-	winNormRt := make([]string, nW)
-	for i := 0; i < nW; i++ {
-		winNormRt[i] = normalizeOverlapPathIDs(op.winRoute(int32(i), false))
+	winNormRt := op.winNormRoute
+	if len(winNormRt) != nW {
+		winNormRt = make([]string, nW)
+		for i := 0; i < nW; i++ {
+			winNormRt[i] = normalizeOverlapPathIDs(op.winRoute(int32(i), false))
+		}
 	}
 
 	// Collect routes that appear inside a multi-route overlap component.
@@ -3656,6 +3736,78 @@ func (op *overlapPlan) computeAloneRouteShapes(
 		routeAloneCoarse[overlapRouteHashKey{route: matchedRoute, hash: coarseH}] = true
 	}
 	return routeHasAlone, routeAloneFine, routeAloneCoarse
+}
+
+// winNormRouteOf returns the normalized base route for window wIdx using the
+// precomputed table when available.
+func (op *overlapPlan) winNormRouteOf(wIdx int32) string {
+	if wIdx < 0 || int(wIdx) >= len(op.wins) {
+		return ""
+	}
+	if int(wIdx) < len(op.winNormRoute) {
+		return op.winNormRoute[wIdx]
+	}
+	return normalizeOverlapPathIDs(op.winRoute(wIdx, false))
+}
+
+// innerRouteHasGroupSignLocked reports whether relOwner's route has a positive
+// sign of making calls in shape group gID:
+//   - same normalized route as wIdx, OR
+//   - a standalone alone window of relOwner's route showed this group's shape, OR
+//   - at least one call in gID is already proven (forced or planned) for a test
+//     on relOwner's route.
+//
+// Caller must hold op.mu.
+func (op *overlapPlan) innerRouteHasGroupSignLocked(gID, wIdx, relOwner int32) bool {
+	relRt := op.winNormRouteOf(relOwner)
+	if relRt == "" {
+		return false
+	}
+	if relRt == op.winNormRouteOf(wIdx) {
+		return true
+	}
+	g := &op.groups[gID]
+	if g.aloneProvenRoutes[relRt] {
+		return true
+	}
+	for _, mIdx := range g.mockIdxs {
+		if f := op.forcedOwnerOf(int(mIdx)); f >= 0 && op.winNormRouteOf(f) == relRt {
+			return true
+		}
+		if op.exactPlanned != nil && int(mIdx) < len(op.exactPlanned) {
+			if w := op.exactPlanned[mIdx]; w >= 0 && op.winNormRouteOf(w) == relRt {
+				return true
+			}
+		}
+		if op.shapePlanned != nil && int(mIdx) < len(op.shapePlanned) {
+			if w := op.shapePlanned[mIdx]; w >= 0 && op.winNormRouteOf(w) == relRt {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// winHasForcedInGroupLocked reports whether window w already has at least one
+// recording in shape group gID forced to w (by Step 1 or Step 2).
+// Caller must hold op.mu.
+func (op *overlapPlan) winHasForcedInGroupLocked(gID, w int32) bool {
+	if !op.hasForced || w < 0 || int(w) >= len(op.wins) || gID < 0 || int(gID) >= len(op.groups) {
+		return false
+	}
+	rw := op.wins[w]
+	idxs := op.groups[gID].mockIdxs
+	pos := sort.Search(len(idxs), func(p int) bool { return op.mocks[idxs[p]].at >= rw.start })
+	for ; pos < len(idxs); pos++ {
+		mIdx := idxs[pos]
+		if op.mocks[mIdx].at > rw.end {
+			break
+		}
+		if op.forcedOwnerOf(int(mIdx)) == w {
+			return true
+		}
+	}
+	return false
 }
 
 // hasUnfinishedSameRouteCoverLocked reports whether another unfinished window

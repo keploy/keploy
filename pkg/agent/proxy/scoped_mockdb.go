@@ -612,6 +612,30 @@ func (s *scopedMockDb) OutsideTestPool(kind models.Kind) (pool, ahead []*models.
 
 var _ integrations.OutsideTestPoolReader = (*scopedMockDb)(nil)
 
+// OutsideTrailingPool forwards the wrapped store's ended-test trailing list
+// (integrations.OutsideTrailingPoolReader), strictly separate from
+// OutsideTestPool's pool and ahead slices.
+func (s *scopedMockDb) OutsideTrailingPool(kind models.Kind) ([]*models.Mock, bool) {
+	if s.passThrough() {
+		return integrations.OutsideTrailingPool(s.MockMemDb, kind)
+	}
+	outside, _ := s.outsideUnscopedStatus()
+	if !outside {
+		return nil, false
+	}
+	trailing, ok := integrations.OutsideTrailingPool(s.MockMemDb, kind)
+	if !ok {
+		return nil, false
+	}
+	kept, err := s.keep(trailing, nil)
+	if err != nil {
+		return nil, false
+	}
+	return kept, true
+}
+
+var _ integrations.OutsideTrailingPoolReader = (*scopedMockDb)(nil)
+
 func nextElsewhereGen() uint64 {
 	return integrations.ElsewhereGeneration + elsewhereGens.Add(1)*elsewhereStride
 }
@@ -2496,9 +2520,27 @@ func (s *scopedMockDb) RecordColdCacheRead(kind models.Kind, callShape, ownerTes
 	if s == nil || s.MockMemDb == nil {
 		return false
 	}
-	if !s.passThrough() && !s.live && s.src != nil {
-		if v := s.current(); v.refused != "" {
-			return false
+	if !s.passThrough() {
+		if s.live {
+			openTest, _, _, ok := starts.Default.ColdCacheScope(s.pid)
+			if !ok {
+				return false
+			}
+			if openTest != "" {
+				if sr, ok := s.MockMemDb.(scopedColdCacheRecorder); ok {
+					return sr.recordColdCacheReadScoped(openTest, kind, callShape, ownerTest, mockName)
+				}
+			}
+		} else if s.src != nil {
+			v := s.current()
+			if v.refused != "" {
+				return false
+			}
+			if v.scope != "" {
+				if sr, ok := s.MockMemDb.(scopedColdCacheRecorder); ok {
+					return sr.recordColdCacheReadScoped(v.scope, kind, callShape, ownerTest, mockName)
+				}
+			}
 		}
 	}
 	return integrations.RecordColdCacheRead(s.MockMemDb, kind, callShape, ownerTest, mockName)

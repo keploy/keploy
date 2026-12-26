@@ -422,7 +422,9 @@ func (a *Agent) stageForExactServing(ctx context.Context) (bool, error) {
 		BackgroundMocks:        background,
 		StartupMocks:           startup,
 	}
-	if err := a.stageMocks(ctx, params, names, nil); err != nil {
+	a.clearConcurrentMocks()
+	pinnedNames := exactStagePinnedNames(nil, params.WorkerRuleMocks, params.BackgroundMocks, params.StartupMocks)
+	if err := a.stageMocksWithMode(ctx, params, names, nil, true, pinnedNames); err != nil {
 		return false, fmt.Errorf("stage the recording's mocks: %w", err)
 	}
 	if err := a.readUnstagedFromDisk(); err != nil {
@@ -842,7 +844,10 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		//
 		// The set's worker scope (models.Mapping.Worker) is staged by name
 		// with the pool: its mocks answer from their places on.
-		if err := a.stageMocks(ctx, staging, append(append([]string(nil), ex.Pool...), entryNames(ex.Worker)...), nil); err != nil {
+		a.clearConcurrentMocks()
+		workerNames := entryNames(ex.Worker)
+		pinnedNames := exactStagePinnedNames(workerNames, params.WorkerRuleMocks, params.BackgroundMocks, params.StartupMocks)
+		if err := a.stageMocksWithMode(ctx, staging, append(append([]string(nil), ex.Pool...), workerNames...), nil, true, pinnedNames); err != nil {
 			return fmt.Errorf("stage the test set's mocks: %w", err)
 		}
 		// A test's own are staged only as it opens: what reads them before
@@ -908,15 +913,31 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.serveWorkerExactly(es); err != nil {
 			return err
 		}
+		if len(ex.Ahead) > 0 {
+			return a.servePoolAhead(es, append([]string(nil), ex.Pool...), ex.Ahead)
+		}
 		return es.ServeExactPool(models.PoolKeyNone, append([]string(nil), ex.Pool...))
 	case ex.Test != "":
 		var owned []*models.Mock
-		if len(ex.Owned) > 0 {
-			mocks, err := a.mocksByName(ex.Owned)
-			if err != nil {
-				return fmt.Errorf("serve %s its own mocks: %w", ex.Test, err)
+		var concurrentCands []*models.Mock
+		if len(ex.Concurrent) > 0 {
+			if _, ok := es.(coreAgent.ExactConcurrentServer); !ok {
+				return fmt.Errorf("this keploy agent's proxy cannot serve %s the recordings it shares with the tests that ran beside it", ex.Test)
 			}
-			owned = testMocks(ex.Owned, mocks)
+			var err error
+			owned, concurrentCands, err = a.loadConcurrentTestMocks(ex.Test, ex.Owned, ex.Concurrent)
+			if err != nil {
+				return err
+			}
+		} else {
+			a.clearConcurrentMocks()
+			if len(ex.Owned) > 0 {
+				mocks, err := a.mocksByName(ex.Owned)
+				if err != nil {
+					return fmt.Errorf("serve %s its own mocks: %w", ex.Test, err)
+				}
+				owned = testMocks(ex.Owned, mocks)
+			}
 		}
 		a.scopeMu.Lock()
 		a.reachTest(ex.Test)
@@ -939,8 +960,23 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 			inbSetter.SetInboundTestRequest(nil)
 		}
 		var err error
-		if len(ex.Concurrent) > 0 {
-			err = a.serveTestConcurrently(es, ex, owned, open)
+		if ex.PreSend {
+			if pr, ok := es.(coreAgent.ExactTestPreSendReleaser); ok {
+				var given []models.VariableBinding
+				begin := open != nil
+				if begin {
+					given = open.given
+				}
+				err = pr.ServeExactTestPreSend(ex.Test, owned, concurrentCands, begin, given, ex.PreSendKeep)
+			} else if len(ex.Concurrent) > 0 {
+				err = a.serveTestConcurrentlyPreloaded(es, ex, owned, concurrentCands, open)
+			} else if open != nil {
+				err = a.openExactTest(es, ex.Test, owned, open.given)
+			} else {
+				err = es.ServeExactTest(ex.Test, owned)
+			}
+		} else if len(ex.Concurrent) > 0 {
+			err = a.serveTestConcurrentlyPreloaded(es, ex, owned, concurrentCands, open)
 		} else if open != nil {
 			err = a.openExactTest(es, ex.Test, owned, open.given)
 		} else {
@@ -971,11 +1007,25 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// agent-header sets with nil before pool/ahead mocks go live so
 		// the previous test's values never leak into between-test calls.
 		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
-		if err := a.servePoolAhead(es, pool, ex.Ahead); err != nil {
+		if err := a.servePoolAheadAndTrailing(es, pool, ex.Ahead, ex.Trailing); err != nil {
 			return err
 		}
 		return unknown
 	}
+}
+
+// ReleaseExactTest releases test's pre-send gate on the proxy with the
+// request-send cutoff notBefore and reclaims any owned recording of test
+// claimed strictly before notBefore.
+func (a *Agent) ReleaseExactTest(ctx context.Context, test string, notBefore time.Time) error {
+	es, err := a.exactServer()
+	if err != nil {
+		return nil
+	}
+	if pr, ok := es.(coreAgent.ExactTestPreSendReleaser); ok {
+		return pr.ReleaseExactTest(test, notBefore)
+	}
+	return nil
 }
 
 // loadKeptLearning puts what the replay keeps of the set's first-cycle
@@ -1025,7 +1075,282 @@ func (a *Agent) loadKeptLearning(states []models.MockState) error {
 		unfDisk.SetOnLoad(kept.Into)
 	}
 	a.invalidateStagedUnfiltered()
+	a.clearConcurrentMocks()
 	return nil
+}
+
+func (a *Agent) clearConcurrentMocks() {
+	a.concurrentMocksMu.Lock()
+	a.concurrentMocks = nil
+	a.concurrentMocksStorageID = 0
+	a.concurrentMocksKeptGen = 0
+	a.concurrentMocksMu.Unlock()
+}
+
+func exactStagePinnedNames(nameLists ...[]string) []string {
+	total := 0
+	for _, list := range nameLists {
+		total += len(list)
+	}
+	if total == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, total)
+	out := make([]string, 0, total)
+	for _, list := range nameLists {
+		for _, n := range list {
+			if n == "" {
+				continue
+			}
+			if _, dup := seen[n]; dup {
+				continue
+			}
+			seen[n] = struct{}{}
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// exactStageWindowPinnedNames expands the base exact-stage pinned names
+// (worker, worker-rule, background, startup) with pre-first-test startup
+// mocks, protocol-phase mocks, and declared staged-at-staging mocks from
+// unfDisk using metadata-only RangeTimes (no full body decode), so none of
+// them can fall outside or be evicted from a bounded UnfilteredWindow.
+func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.MockFilterParams, basePinned []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(basePinned))
+	out := make([]string, 0, len(basePinned))
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, n := range basePinned {
+		add(n)
+	}
+	cutoff, hasCutoff := stagingStartupCutoff(params)
+	if unfDisk != nil {
+		if err := unfDisk.RangeTimes(func(name string, place time.Time, protocolPhase bool, _ string) bool {
+			if protocolPhase || (hasCutoff && place.Before(cutoff)) {
+				add(name)
+			}
+			return true
+		}); err != nil {
+			return nil, err
+		}
+		if hasCutoff && models.StagedAtStagingRegistered() {
+			staged, err := unfDisk.LoadStaged(cutoff, params.BeforeTime)
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range staged {
+				if m != nil {
+					add(m.Name)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// loadExactStageUnfiltered reads from unfDisk only what exact serving's stage
+// view can show from the staged tiers: pre-first-test startup mocks, declared
+// staged-at-staging mocks, every protocol-phase mock, and the set's pool,
+// worker-scope, and background names. Test-owned session mocks stay on disk
+// until their owning test opens (mocksByName), while unstaged readers still
+// see them through readUnstagedFromDisk (stagedDisks).
+func (a *Agent) loadExactStageUnfiltered(unfDisk *proxyPkg.DiskMocks, resident []*models.Mock, params models.MockFilterParams, alsoLoad []string) ([]*models.Mock, error) {
+	var loaded []*models.Mock
+	if cutoff, ok := stagingStartupCutoff(params); ok {
+		startup, err := unfDisk.LoadBefore(cutoff)
+		if err != nil {
+			return nil, err
+		}
+		loaded = append(loaded, startup...)
+		if models.StagedAtStagingRegistered() {
+			staged, err := unfDisk.LoadStaged(cutoff, params.BeforeTime)
+			if err != nil {
+				return nil, err
+			}
+			loaded = append(loaded, staged...)
+		}
+	}
+	have := make(map[string]struct{}, len(resident)+len(loaded))
+	for _, list := range [][]*models.Mock{resident, loaded} {
+		for _, m := range list {
+			if m != nil && m.Name != "" {
+				have[m.Name] = struct{}{}
+			}
+		}
+	}
+	var want []string
+	seenWant := make(map[string]struct{})
+	addWant := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := have[name]; ok {
+			return
+		}
+		if _, ok := seenWant[name]; ok {
+			return
+		}
+		seenWant[name] = struct{}{}
+		want = append(want, name)
+	}
+	if err := unfDisk.RangeTimes(func(name string, _ time.Time, protocolPhase bool, _ string) bool {
+		if protocolPhase {
+			addWant(name)
+		}
+		return true
+	}); err != nil {
+		return nil, err
+	}
+	for _, list := range [][]string{alsoLoad, params.WorkerRuleMocks, params.BackgroundMocks, params.StartupMocks} {
+		for _, n := range list {
+			addWant(n)
+		}
+	}
+	if len(want) > 0 {
+		named, err := unfDisk.LoadByNames(want)
+		if err != nil {
+			return nil, err
+		}
+		loaded = append(loaded, named...)
+	}
+	return loaded, nil
+}
+
+// loadConcurrentTestMocks loads owned and shared concurrent recordings for a
+// concurrent test, reusing decoded mocks from the previous concurrent test in
+// the same staging epoch (storageID + keptGen) via ShallowCopy so overlapping
+// large payloads are not repeatedly gob-decoded on every test open.
+func (a *Agent) loadConcurrentTestMocks(testName string, ownedNames, concNames []string) (owned, cands []*models.Mock, err error) {
+	v, ok := a.clientMocks.Load(uint64(0))
+	s, _ := v.(*ClientMockStorage)
+	if !ok || s == nil {
+		return nil, nil, fmt.Errorf("serve %s its own mocks: no mocks are loaded", testName)
+	}
+	s.mu.RLock()
+	storageID := s.id
+	keptGen := s.keptGen
+	refused := make(map[string]struct{}, len(s.refused))
+	for n := range s.refused {
+		refused[n] = struct{}{}
+	}
+	s.mu.RUnlock()
+
+	a.concurrentMocksMu.Lock()
+	var prev map[string]*models.Mock
+	if a.concurrentMocksStorageID == storageID && a.concurrentMocksKeptGen == keptGen {
+		prev = a.concurrentMocks
+	}
+	a.concurrentMocksMu.Unlock()
+
+	resolve := func(names []string, extra map[string]*models.Mock, errPrefix string) (map[string]*models.Mock, map[string]*models.Mock, error) {
+		if len(names) == 0 {
+			return nil, nil, nil
+		}
+		base := make(map[string]*models.Mock, len(names))
+		var misses []string
+		seenMiss := make(map[string]struct{})
+		for _, n := range names {
+			if _, isRef := refused[n]; isRef {
+				continue
+			}
+			if _, ok := base[n]; ok {
+				continue
+			}
+			if extra != nil {
+				if mk := extra[n]; mk != nil {
+					base[n] = mk
+					continue
+				}
+			}
+			if prev != nil {
+				if mk := prev[n]; mk != nil {
+					base[n] = mk
+					continue
+				}
+			}
+			if _, dup := seenMiss[n]; !dup {
+				seenMiss[n] = struct{}{}
+				misses = append(misses, n)
+			}
+		}
+		if len(misses) > 0 {
+			loaded, loadErr := a.mocksByName(misses)
+			if loadErr != nil {
+				return nil, nil, fmt.Errorf("%s: %w", errPrefix, loadErr)
+			}
+			for n, mk := range loaded {
+				if mk != nil {
+					base[n] = mk
+				}
+			}
+		}
+		copies := make(map[string]*models.Mock, len(base))
+		for n, mk := range base {
+			copies[n] = mk.ShallowCopy()
+		}
+		return base, copies, nil
+	}
+
+	ownedBase, ownedCopies, err := resolve(ownedNames, nil, fmt.Sprintf("serve %s its own mocks", testName))
+	if err != nil {
+		return nil, nil, err
+	}
+	concBase, concCopies, err := resolve(concNames, ownedBase, fmt.Sprintf("serve %s the recordings it shares", testName))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	next := make(map[string]*models.Mock, len(ownedBase)+len(concBase))
+	for n, mk := range ownedBase {
+		next[n] = mk
+	}
+	for n, mk := range concBase {
+		next[n] = mk
+	}
+	a.concurrentMocksMu.Lock()
+	// Only publish if storage was not replaced underneath us.
+	if cur, ok := a.clientMocks.Load(uint64(0)); ok {
+		if cs, _ := cur.(*ClientMockStorage); cs == s {
+			s.mu.RLock()
+			sameGen := s.keptGen == keptGen
+			s.mu.RUnlock()
+			if sameGen {
+				a.concurrentMocksStorageID = storageID
+				a.concurrentMocksKeptGen = keptGen
+				a.concurrentMocks = next
+			}
+		}
+	}
+	a.concurrentMocksMu.Unlock()
+
+	if len(ownedNames) > 0 {
+		owned = testMocks(ownedNames, ownedCopies)
+	}
+	if len(concNames) > 0 {
+		cands = testMocksInOrder(concNames, concCopies)
+	}
+	return owned, cands, nil
+}
+
+func (a *Agent) serveTestConcurrentlyPreloaded(es coreAgent.ExactServer, ex *models.ExactServing, owned, cands []*models.Mock, open *opening) error {
+	cs, ok := es.(coreAgent.ExactConcurrentServer)
+	if !ok {
+		return fmt.Errorf("this keploy agent's proxy cannot serve %s the recordings it shares with the tests that ran beside it", ex.Test)
+	}
+	if open != nil {
+		return cs.OpenExactTestConcurrent(ex.Test, owned, cands, open.given)
+	}
+	return cs.ServeExactTestConcurrent(ex.Test, owned, cands)
 }
 
 // serveTestConcurrently opens ex.Test with owned and the recordings it shares
@@ -1080,6 +1405,39 @@ func (a *Agent) servePoolAhead(es coreAgent.ExactServer, pool, ahead []string) e
 		return es.ServeExactPool(models.PoolKeyNone, pool)
 	}
 	return as.ServeExactPoolAhead(models.PoolKeyNone, pool, testMocks(ahead, mocks))
+}
+
+// servePoolAheadAndTrailing serves the pool along with ahead and ended-test
+// trailing recordings kept strictly separate when the proxy implements
+// ExactTrailingPoolServer, falling back to servePoolAhead otherwise.
+func (a *Agent) servePoolAheadAndTrailing(es coreAgent.ExactServer, pool, ahead, trailing []string) error {
+	if len(trailing) == 0 {
+		return a.servePoolAhead(es, pool, ahead)
+	}
+	ts, ok := es.(coreAgent.ExactTrailingPoolServer)
+	if !ok {
+		return a.servePoolAhead(es, pool, ahead)
+	}
+	var aheadMocks []*models.Mock
+	if len(ahead) > 0 {
+		mocks, err := a.mocksByName(ahead)
+		if err != nil {
+			utils.LogError(a.logger, err, "could not read the next test case's calls in flight when it begins; they answer only once it opens")
+		} else {
+			aheadMocks = testMocks(ahead, mocks)
+		}
+	}
+	trailingMap, err := a.mocksByName(trailing)
+	if err != nil {
+		utils.LogError(a.logger, err, "could not read the ended test case's trailing recordings; serving pool and ahead without trailing")
+		if len(aheadMocks) > 0 {
+			if as, ok := es.(coreAgent.ExactAheadServer); ok {
+				return as.ServeExactPoolAhead(models.PoolKeyNone, pool, aheadMocks)
+			}
+		}
+		return es.ServeExactPool(models.PoolKeyNone, pool)
+	}
+	return ts.ServeExactPoolWithTrailing(models.PoolKeyNone, pool, aheadMocks, testMocks(trailing, trailingMap))
 }
 
 // diskRecordingSource visits, of the set staged, the on-disk mocks of a kind

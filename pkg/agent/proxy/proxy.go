@@ -6156,6 +6156,23 @@ func (p *Proxy) OpenExactTest(test string, owned []*models.Mock, given []models.
 	return p.openExact(func(m *MockManager) { m.OpenExactTest(test, owned, given) })
 }
 
+// ServeExactTestPreSend implements agent.ExactTestPreSendReleaser.
+func (p *Proxy) ServeExactTestPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSendKeep []string) error {
+	return p.openExact(func(m *MockManager) { m.ServeExactTestPreSend(test, owned, cands, begin, given, preSendKeep) })
+}
+
+// ReleaseExactTest implements agent.ExactTestPreSendReleaser.
+func (p *Proxy) ReleaseExactTest(test string, notBefore time.Time) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ReleaseExactTest(test, notBefore)
+	return nil
+}
+
+var _ agent.ExactTestPreSendReleaser = (*Proxy)(nil)
+
 // AnswerAsRecordedAtOpen implements agent.ExactTestAnswerer
 // (MockManager.AnswerAsRecordedAtOpen) on the run's manager.
 func (p *Proxy) AnswerAsRecordedAtOpen(test string, names []string) error {
@@ -6334,11 +6351,21 @@ func (p *Proxy) ColdCacheStats() ([]string, []models.ColdCacheNotice, error) {
 	return served, notices, nil
 }
 
+// ColdCacheCrossTestHits implements agent.ColdCacheCrossTestReader.
+func (p *Proxy) ColdCacheCrossTestHits() ([]models.ColdCacheNotice, error) {
+	m := p.getMockManager()
+	if m == nil {
+		return nil, errNoMockManager
+	}
+	return m.ColdCacheCrossTestHits(), nil
+}
+
 var (
 	_ agent.ColdCacheSourceSetter        = (*Proxy)(nil)
 	_ agent.ColdCacheOwnersSetter        = (*Proxy)(nil)
 	_ agent.ColdCacheProcessOwnersSetter = (*Proxy)(nil)
 	_ agent.ColdCacheStatsReader         = (*Proxy)(nil)
+	_ agent.ColdCacheCrossTestReader     = (*Proxy)(nil)
 )
 
 // learnBoundary runs step (the learn tracker's Begin, End or NewSet) on the
@@ -7281,6 +7308,18 @@ func (p *Proxy) ServeExactPoolAhead(key string, names []string, ahead []*models.
 	m.ServeExactPool(key, names, ahead...)
 	return nil
 }
+
+// ServeExactPoolWithTrailing implements agent.ExactTrailingPoolServer (exact.go).
+func (p *Proxy) ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ServeExactPoolWithTrailing(key, names, ahead, trailing)
+	return nil
+}
+
+var _ agent.ExactTrailingPoolServer = (*Proxy)(nil)
 
 // ServeExactWorker implements agent.ExactWorkerServer (exact.go).
 func (p *Proxy) ServeExactWorker(names []string) error {

@@ -282,7 +282,7 @@ func looksLikeSQLStatement(s string) bool {
 		first = first[:sp]
 	}
 	switch strings.ToUpper(first) {
-	case "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "FETCH",
+	case "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "FETCH", "MOVE",
 		"INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP",
 		"TRUNCATE", "MERGE", "LOAD", "RENAME", "COPY", "GRANT", "REVOKE", "CALL", "DO":
 		return true
@@ -380,7 +380,9 @@ func MayBeOutsideCursor(mk *Mock) bool {
 		if mk.Spec.PostgresV3 == nil || mk.Spec.PostgresV3.Type != PostgresV3TypeQuery || mk.Spec.PostgresV3.Query == nil {
 			return false
 		}
-		return containsASCIIFold(mk.Spec.PostgresV3.Query.SQLNormalized, "fetch")
+		q := mk.Spec.PostgresV3.Query
+		return (containsASCIIFold(q.SQLNormalized, "fetch") || containsASCIIFold(q.SQLNormalized, "move")) &&
+			classifySQLOutside(q.SQLNormalized) == OutsideCallCursor
 	case MySQL:
 		if len(mk.Spec.MySQLRequests) != 1 {
 			return false
@@ -397,7 +399,8 @@ func MayBeOutsideCursor(mk *Mock) bool {
 		default:
 			return false
 		}
-		return containsASCIIFold(query, "fetch")
+		return (containsASCIIFold(query, "fetch") || containsASCIIFold(query, "move")) &&
+			classifySQLOutside(query) == OutsideCallCursor
 	default:
 		return false
 	}
@@ -407,11 +410,16 @@ func mayBeHTTPPostCursor(method, rawURL, body string) bool {
 	if !strings.EqualFold(strings.TrimSpace(method), "POST") {
 		return false
 	}
-	if containsASCIIFold(body, "fetch") || containsASCIIFold(rawURL, "fetch") {
+	if containsASCIIFold(body, "fetch") || containsASCIIFold(rawURL, "fetch") ||
+		(len(body) > 0 && body[0] != '{' && body[0] != '[' && body[0] != '<' &&
+			containsASCIIFold(body, "move") && classifySQLOutside(body) == OutsideCallCursor) {
 		return true
 	}
-	if q := strings.IndexByte(rawURL, '?'); q >= 0 && strings.IndexByte(rawURL[q+1:], '%') >= 0 {
-		return true
+	if q := strings.IndexByte(rawURL, '?'); q >= 0 {
+		qs := rawURL[q+1:]
+		if strings.IndexByte(qs, '%') >= 0 || containsASCIIFold(qs, "move") {
+			return true
+		}
 	}
 	return false
 }
@@ -488,6 +496,9 @@ func classifyPostgresV3Outside(mk *Mock) OutsideCallClass {
 		return OutsideCallUnknown
 	}
 	q := mk.Spec.PostgresV3.Query
+	if classifySQLOutside(q.SQLNormalized) == OutsideCallCursor {
+		return OutsideCallCursor
+	}
 	switch strings.ToLower(strings.TrimSpace(q.Class)) {
 	case "read", "catalog", "validation":
 		return OutsideCallRead
@@ -606,7 +617,7 @@ func classifySQLOutside(query string) OutsideCallClass {
 		first = first[:sp]
 	}
 	switch strings.ToUpper(first) {
-	case "FETCH":
+	case "FETCH", "MOVE":
 		return OutsideCallCursor
 	case "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP", "TRUNCATE", "MERGE", "LOAD", "RENAME", "COPY", "GRANT", "REVOKE":
 		return OutsideCallWrite

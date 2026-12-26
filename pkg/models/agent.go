@@ -724,11 +724,12 @@ var ErrScopeGateUnsupported = errors.New("agent cannot gate which tests run")
 // ColdCacheNotice describes one once-per-set cold-cache READ fallback
 // answered from a start-up, between-test, or other-test recording.
 type ColdCacheNotice struct {
-	Kind      Kind   `json:"kind"`
-	CallShape string `json:"callShape"`
-	OwnerTest string `json:"ownerTest,omitempty"`
-	MockName  string `json:"mockName,omitempty"`
-	Message   string `json:"message"`
+	Kind        Kind   `json:"kind"`
+	CallShape   string `json:"callShape"`
+	OwnerTest   string `json:"ownerTest,omitempty"`
+	ServingTest string `json:"servingTest,omitempty"`
+	MockName    string `json:"mockName,omitempty"`
+	Message     string `json:"message"`
 }
 
 // MockStats is the body of GET /agent/mock/stats — a non-draining snapshot of
@@ -773,6 +774,11 @@ type MockStats struct {
 	// ColdCacheNotices lists the deduplicated cold-cache READ notices for the
 	// current set's report and console output.
 	ColdCacheNotices []ColdCacheNotice `json:"coldCacheNotices,omitempty"`
+	// ColdCacheCrossTest lists per-test cross-test cold-cache READ hits
+	// (ServingTest != OwnerTest, excluding startup and between-tests
+	// recordings) so replay hooks can refuse noise learning when an own
+	// recording of the same kind and call shape stayed unused.
+	ColdCacheCrossTest []ColdCacheNotice `json:"coldCacheCrossTest,omitempty"`
 }
 
 type SetMocksReq struct {
@@ -1188,6 +1194,16 @@ type ExactServing struct {
 	// (its mapping). Without Stage, an empty Test serves the pool again.
 	Test  string   `json:"test,omitempty"`
 	Owned []string `json:"owned,omitempty"`
+	// PreSend, when set on a test-opening call (Test != ""), installs Test's
+	// view in a pre-send state until keploy test calls ReleaseExactTest right
+	// before sending Test's request. While held (or for any call whose arrival
+	// is proven before ReleaseExactTest's NotBefore), calls are served from
+	// the ended test's leftovers and the pool rather than Test's own
+	// recordings, and unmatched calls are reported as between-tests.
+	// PreSendKeep lists optional in-flight background recording names that may
+	// remain answerable in the pre-send pool. An older agent ignores both.
+	PreSend     bool     `json:"pre_send,omitempty"`
+	PreSendKeep []string `json:"pre_send_keep,omitempty"`
 	// Ahead is, on a call that serves the pool (no Test), the mocks of the
 	// next test case's mapping that were in flight when it began: recorded
 	// in the gap before its window, answered once it had begun
@@ -1195,6 +1211,13 @@ type ExactServing struct {
 	// each at most once, as that test case's own: one answered then counts
 	// as answered when it opens. An agent that predates it ignores it.
 	Ahead []string `json:"ahead,omitempty"`
+	// Trailing is, on a call that serves the pool (no Test), the eligible
+	// unused recording names of the test case that just ended, kept strictly
+	// separate from Ahead so parsers never expose ended-test recordings to
+	// mark-based or single-slot fallback. Each answers at most once in the
+	// gap (or pre-send pool) via exactClaims and is never carried into the
+	// next test.
+	Trailing []string `json:"trailing,omitempty"`
 	// Worker is, on the staging call, the set's worker scope
 	// (Mapping.Worker): the mocks no test case owns, each with its place
 	// (MockEntry.Place). The agent stages them with the pool, and each

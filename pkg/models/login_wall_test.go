@@ -644,5 +644,256 @@ func TestLoginWall_ClassifyReadOrderAndInTestRenewal(t *testing.T) {
 		if pa, pb := RequestPersonIdentity(nil, `{"token":"`+fbA+`"}`), RequestPersonIdentity(nil, `{"token":"`+fbB+`"}`); pa == "" || pb == "" || pa == pb {
 			t.Fatalf("Firebase custom token uid must distinguish users: %q vs %q", pa, pb)
 		}
+
+		// 9. Unmasked Bearer <alice> + shared body JWT must keep Alice and Bob distinct;
+		// token must take precedence over client_assertion in form/JSON body.
+		sharedApp := mkJWT("https://idp.example", "app-client-1", "a1")
+		if pa, pb := RequestPersonIdentity(map[string]string{"Authorization": "Bearer " + aliceRec}, `{"client_assertion":"`+sharedApp+`"}`),
+			RequestPersonIdentity(map[string]string{"Authorization": "Bearer " + bobRec}, `{"client_assertion":"`+sharedApp+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("Bearer header person must not be hidden by shared body JWT: %q vs %q", pa, pb)
+		}
+		if pa, pb := RequestPersonIdentity(nil, "client_assertion="+sharedApp+"&token="+aliceRec),
+			RequestPersonIdentity(nil, "client_assertion="+sharedApp+"&token="+bobRec); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("body token must take precedence over client_assertion: %q vs %q", pa, pb)
+		}
 	})
+
+	t.Run("background_user_wrapping_non_overlapping_tests_refused_while_sequential_renewals_allowed", func(t *testing.T) {
+		base := time.Date(2026, 12, 26, 4, 31, 48, 0, time.UTC)
+		var wins []TestWindow
+		for i := 0; i < 8; i++ {
+			st := base.Add(time.Duration(4900+i*350) * time.Millisecond)
+			wins = append(wins, TestWindow{
+				TestCase: fmt.Sprintf("get-renew-%d", i+1),
+				Start:    st,
+				End:      st.Add(200 * time.Millisecond),
+			})
+		}
+		idx := NewLoginWallIndex(NewWindowSchedule(wins))
+		annHdr := map[string]string{"authorization": "Bearer tok-49915e0d-ann"}
+		bobHdr := map[string]string{"authorization": "Bearer tok-81b637d8-bob"}
+		// Background user ann before test 1, between tests, and after test 8.
+		idx.AddRecording("login.test:8443", base.Add(490*time.Millisecond), annHdr, nil)
+		idx.AddRecording("login.test:8443", base.Add(5370*time.Millisecond), annHdr, nil)
+		idx.AddRecording("login.test:8443", base.Add(13770*time.Millisecond), annHdr, nil)
+		for i := 0; i < 8; i++ {
+			idx.AddRecording("login.test:8443", wins[i].Start.Add(50*time.Millisecond), bobHdr, nil)
+		}
+		idx.Finalize()
+
+		if refused, hdrs := idx.Evaluate(LoginWallQuery{
+			Host:            "login.test:8443",
+			OpenTest:        "get-renew-1",
+			OwnedByOpenTest: true,
+			LiveLower:       annHdr,
+			RecLower:        bobHdr,
+		}); !refused || len(hdrs) != 1 || hdrs[0] != "authorization" {
+			t.Fatalf("background user ann must be refused on bob owned mock, got refused=%v hdrs=%v", refused, hdrs)
+		}
+
+		// Background user stopping before last test (overlapping timeline, outsideTest mismatch) still refused.
+		idxEarly := NewLoginWallIndex(NewWindowSchedule(wins))
+		idxEarly.AddRecording("login.test:8443", base.Add(490*time.Millisecond), annHdr, nil)
+		idxEarly.AddRecording("login.test:8443", base.Add(5370*time.Millisecond), annHdr, nil)
+		for i := 0; i < 8; i++ {
+			idxEarly.AddRecording("login.test:8443", wins[i].Start.Add(50*time.Millisecond), bobHdr, nil)
+		}
+		idxEarly.Finalize()
+		if refused, _ := idxEarly.Evaluate(LoginWallQuery{
+			Host:            "login.test:8443",
+			OpenTest:        "get-renew-1",
+			OwnedByOpenTest: true,
+			LiveLower:       annHdr,
+			RecLower:        bobHdr,
+		}); !refused {
+			t.Fatal("background user overlapping bob tests must be refused even if stopping before last test")
+		}
+
+		// Alternating users across non-overlapping tests (ann, bob, ann, bob) must be refused.
+		idxAlt := NewLoginWallIndex(NewWindowSchedule(wins[:4]))
+		idxAlt.AddRecording("login.test:8443", wins[0].Start.Add(50*time.Millisecond), annHdr, nil)
+		idxAlt.AddRecording("login.test:8443", wins[1].Start.Add(50*time.Millisecond), bobHdr, nil)
+		idxAlt.AddRecording("login.test:8443", wins[2].Start.Add(50*time.Millisecond), annHdr, nil)
+		idxAlt.AddRecording("login.test:8443", wins[3].Start.Add(50*time.Millisecond), bobHdr, nil)
+		idxAlt.Finalize()
+		if refused, _ := idxAlt.Evaluate(LoginWallQuery{
+			Host:            "login.test:8443",
+			OpenTest:        "get-renew-2",
+			OwnedByOpenTest: true,
+			LiveLower:       annHdr,
+			RecLower:        bobHdr,
+		}); !refused {
+			t.Fatal("alternating non-overlapping users ann/bob must be refused")
+		}
+
+		// Controls: sequential renewal (non-overlapping and overlapping) and startup-to-test renewal stay allowed.
+		idxSeq := NewLoginWallIndex(NewWindowSchedule(wins[:6]))
+		tok1 := map[string]string{"authorization": "Bearer tok-seq-1"}
+		tok2 := map[string]string{"authorization": "Bearer tok-seq-2"}
+		for i := 0; i < 3; i++ {
+			idxSeq.AddRecording("login.test:8443", wins[i].Start.Add(50*time.Millisecond), tok1, nil)
+		}
+		for i := 3; i < 6; i++ {
+			idxSeq.AddRecording("login.test:8443", wins[i].Start.Add(50*time.Millisecond), tok2, nil)
+		}
+		idxSeq.Finalize()
+		if refused, hdrs := idxSeq.Evaluate(LoginWallQuery{
+			Host:            "login.test:8443",
+			OpenTest:        "get-renew-4",
+			OwnedByOpenTest: true,
+			LiveLower:       tok1,
+			RecLower:        tok2,
+		}); refused {
+			t.Fatalf("sequential non-overlapping renewal must stay allowed, got refused hdrs=%v", hdrs)
+		}
+
+		idxBoot := NewLoginWallIndex(NewWindowSchedule(wins[:3]))
+		idxBoot.AddRecording("login.test:8443", base.Add(100*time.Millisecond), tok1, nil)
+		for i := 0; i < 3; i++ {
+			idxBoot.AddRecording("login.test:8443", wins[i].Start.Add(50*time.Millisecond), tok2, nil)
+		}
+		idxBoot.Finalize()
+		if refused, hdrs := idxBoot.Evaluate(LoginWallQuery{
+			Host:            "login.test:8443",
+			OpenTest:        "get-renew-1",
+			OwnedByOpenTest: true,
+			LiveLower:       tok1,
+			RecLower:        tok2,
+		}); refused {
+			t.Fatalf("startup-only token renewing into tests must stay allowed, got refused hdrs=%v", hdrs)
+		}
+	})
+}
+
+func TestSameDynamicRoleSessionName(t *testing.T) {
+	uuidBytesA := []byte{0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00}
+	uuidBytesB := []byte{0x66, 0x1f, 0x95, 0x11, 0xf3, 0xac, 0x42, 0xe5, 0xb8, 0x27, 0x55, 0x77, 0x66, 0x55, 0x11, 0x11}
+	uuidBytesSynA := []byte{0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x41, 0x11, 0x81, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}
+	uuidBytesSynB := []byte{0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x42, 0x22, 0x82, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02}
+
+	b64StdA := base64.StdEncoding.EncodeToString(uuidBytesA)
+	b64StdB := base64.StdEncoding.EncodeToString(uuidBytesB)
+	b64RawStdA := base64.RawStdEncoding.EncodeToString(uuidBytesA)
+	b64RawStdB := base64.RawStdEncoding.EncodeToString(uuidBytesB)
+	b64URLA := base64.URLEncoding.EncodeToString(uuidBytesA)
+	b64URLB := base64.URLEncoding.EncodeToString(uuidBytesB)
+	b64RawURLA := base64.RawURLEncoding.EncodeToString(uuidBytesA)
+	b64RawURLB := base64.RawURLEncoding.EncodeToString(uuidBytesB)
+	b64SynA := base64.RawURLEncoding.EncodeToString(uuidBytesSynA)
+	b64SynB := base64.RawURLEncoding.EncodeToString(uuidBytesSynB)
+
+	cases := []struct {
+		name string
+		rec  string
+		live string
+		want bool
+	}{
+		// Positive: exact matches.
+		{name: "exact_static", rec: "billing-svc", live: "billing-svc", want: true},
+		{name: "exact_sdk", rec: "botocore-session-1700000000", live: "botocore-session-1700000000", want: true},
+
+		// Positive: AWS Go / Java / Rust / JS / botocore SDK session names.
+		{name: "aws_sdk_go_epoch_sec", rec: "aws-sdk-go-1700000000", live: "aws-sdk-go-1700000999", want: true},
+		{name: "aws_go_sdk_epoch_ns", rec: "aws-go-sdk-1700000000123456789", live: "aws-go-sdk-1700000999987654321", want: true},
+		{name: "aws_go_sdk_epoch_ns_h2", rec: "aws-go-sdk-1798258291360126694", live: "aws-go-sdk-1798258879123456789", want: true},
+		{name: "botocore_epoch_sec", rec: "botocore-session-1700000000", live: "botocore-session-1778513766", want: true},
+		{name: "aws_sdk_java_epoch_ms", rec: "aws-sdk-java-1700000000123", live: "aws-sdk-java-1700000999456", want: true},
+		{name: "aws_sdk_rust_epoch_ms", rec: "aws-sdk-rust-1700000000123", live: "aws-sdk-rust-1700000999456", want: true},
+		{name: "aws_sdk_js_epoch_ms", rec: "aws-sdk-js-1700000000123", live: "aws-sdk-js-1700000999456", want: true},
+		{name: "short_prefix_epoch_sec", rec: "s-1700000000", live: "s-1700000999", want: true},
+		{name: "epoch_microseconds", rec: "svc-1700000000123456", live: "svc-1700000999654321", want: true},
+
+		// Positive: ISO / RFC3339 / compact timestamps & dates.
+		{name: "prefixed_compact_utc", rec: "svc-20261224T100000Z", live: "svc-20261225T113000Z", want: true},
+		{name: "infix_compact_utc", rec: "app-20260324T101500Z-web", live: "app-20260325T112000Z-web", want: true},
+		{name: "prefixed_iso_date", rec: "billing-svc-2026-12-24", live: "billing-svc-2026-12-25", want: true},
+		{name: "prefixed_rfc3339_z", rec: "billing-svc-2026-12-24T10:00:00Z", live: "billing-svc-2026-12-25T11:30:00Z", want: true},
+		{name: "prefixed_rfc3339_frac_offset", rec: "billing-svc-2026-12-24T10:00:00.123456+05:30", live: "billing-svc-2026-12-25T11:30:00.654321-07:00", want: true},
+		{name: "prefixed_compact_14digits", rec: "job-20261224100000", live: "job-20261225113000", want: true},
+
+		// Positive: prefixed UUID, base64-UUID, and short hex (>= 6 chars).
+		{name: "prefixed_uuid_dash", rec: "svc-550e8400-e29b-41d4-a716-446655440000", live: "svc-661f9511-f3ac-42e5-b827-557766551111", want: true},
+		{name: "prefixed_uuid_underscore", rec: "svc_550e8400-e29b-41d4-a716-446655440000", live: "svc_661f9511-f3ac-42e5-b827-557766551111", want: true},
+		{name: "prefixed_uuid_colon", rec: "svc:550e8400-e29b-41d4-a716-446655440000", live: "svc:661f9511-f3ac-42e5-b827-557766551111", want: true},
+		{name: "prefixed_hex32_uuid", rec: "svc-550e8400e29b41d4a716446655440000", live: "svc-661f9511f3ac42e5b827557766551111", want: true},
+		{name: "prefixed_b64_std_uuid", rec: "svc-" + b64StdA, live: "svc-" + b64StdB, want: true},
+		{name: "prefixed_b64_rawurl_uuid", rec: "svc-" + b64RawURLA, live: "svc-" + b64RawURLB, want: true},
+		{name: "prefixed_short_hex_8", rec: "session-a1b2c3d4", live: "session-e5f60718", want: true},
+		{name: "prefixed_short_hex_6", rec: "session-a1b2c3", live: "session-d4e5f6", want: true},
+		{name: "prefixed_long_hex_16", rec: "session-a1b2c3d4e5f60718", live: "session-9f8e7d6c5b4a3210", want: true},
+
+		// Positive: Kubernetes pod suffixes.
+		{name: "k8s_same_rs_diff_pod", rec: "shop-api-7d9f8b6c5d-x2x4z", live: "shop-api-7d9f8b6c5d-9k3m1", want: true},
+		{name: "k8s_diff_rs_diff_pod", rec: "shop-api-7d9f8b6c5d-x2x4z", live: "shop-api-6f4c9d8b7e-p9q2r", want: true},
+		{name: "k8s_non_hex_rs_hash", rec: "shop-api-5d8b9g7f4k-x2x4z", live: "shop-api-6c9m4p8r2t-kxmzp", want: true},
+		{name: "k8s_single_pod_suffix", rec: "worker-x2x4z", live: "worker-9k3m1", want: true},
+
+		// Positive: standalone dynamic tokens.
+		{name: "standalone_uuid", rec: "550e8400-e29b-41d4-a716-446655440000", live: "661f9511-f3ac-42e5-b827-557766551111", want: true},
+		{name: "standalone_uuid_http1_syn", rec: "11111111-1111-4111-8111-000000000001", live: "22222222-2222-4222-8222-000000000002", want: true},
+		{name: "standalone_b64_std_uuid", rec: b64StdA, live: b64StdB, want: true},
+		{name: "standalone_b64_rawstd_uuid", rec: b64RawStdA, live: b64RawStdB, want: true},
+		{name: "standalone_b64_url_uuid", rec: b64URLA, live: b64URLB, want: true},
+		{name: "standalone_b64_rawurl_uuid", rec: b64RawURLA, live: b64RawURLB, want: true},
+		{name: "standalone_b64_syn_uuid", rec: b64SynA, live: b64SynB, want: true},
+		{name: "standalone_epoch_sec", rec: "1700000000", live: "1700000999", want: true},
+		{name: "standalone_epoch_ms", rec: "1700000000123", live: "1700000999456", want: true},
+		{name: "standalone_compact_utc", rec: "20261224T100000Z", live: "20261225T113000Z", want: true},
+		{name: "standalone_rfc3339", rec: "2026-12-24T10:00:00Z", live: "2026-12-25T11:30:00Z", want: true},
+		{name: "standalone_iso_date", rec: "2026-12-24", live: "2026-12-25", want: true},
+
+		// Negative: empty / whitespace / masked values.
+		{name: "both_empty", rec: "", live: "", want: false},
+		{name: "rec_empty", rec: "", live: "aws-sdk-go-1700000000", want: false},
+		{name: "live_empty", rec: "aws-sdk-go-1700000000", live: "", want: false},
+		{name: "whitespace_only", rec: "   ", live: "   ", want: false},
+		{name: "masked_redacted_same", rec: "[KEPLOY-REDACTED:session]", live: "[KEPLOY-REDACTED:session]", want: false},
+		{name: "masked_stars_same", rec: "svc-***", live: "svc-***", want: false},
+		{name: "masked_angle_live", rec: "aws-sdk-go-1700000000", live: "<masked>", want: false},
+		{name: "masked_bracket_rec", rec: "[masked]", live: "aws-sdk-go-1700000000", want: false},
+
+		// Negative: different static prefixes.
+		{name: "diff_prefix_epoch", rec: "tenant-acme-1700000000", live: "tenant-globex-1700000000", want: false},
+		{name: "diff_prefix_epoch_ns", rec: "tenant-a-1798258291360126694", live: "tenant-b-1798258879123456789", want: false},
+		{name: "diff_prefix_iso_date", rec: "billing-svc-2026-12-24", live: "orders-svc-2026-12-24", want: false},
+		{name: "diff_prefix_short_hex", rec: "alice-a1b2c3d4", live: "bob-e5f60718", want: false},
+		{name: "diff_prefix_k8s_pod", rec: "shop-api-7d9f8b6c5d-x2x4z", live: "orders-api-6f4c9d8b7e-p9q2r", want: false},
+		{name: "diff_suffix_around_ts", rec: "app-20260324T101500Z-web", live: "app-20260325T112000Z-admin", want: false},
+
+		// Negative: plain word changes, short numeric IDs, account IDs.
+		{name: "plain_word_tenant", rec: "tenant-acme", live: "tenant-globex", want: false},
+		{name: "plain_word_alpha_beta", rec: "alpha", live: "beta", want: false},
+		{name: "plain_word_prod_staging", rec: "prod", live: "staging", want: false},
+		{name: "plain_word_hex_letters", rec: "session-facade", live: "session-decade", want: false},
+		{name: "plain_word_5char_suffix", rec: "svc-alpha", live: "svc-gamma", want: false},
+		{name: "plain_word_node_counter", rec: "svc-node1", live: "svc-node2", want: false},
+		{name: "plain_word_region_counter", rec: "svc-east1", live: "svc-west2", want: false},
+		{name: "short_tenant_digit", rec: "tenant-7", live: "tenant-8", want: false},
+		{name: "short_6_digits", rec: "shop-123456", live: "shop-654321", want: false},
+		{name: "account_12_digits", rec: "acct-123456789012", live: "acct-999999999999", want: false},
+		{name: "short_hex_under_6", rec: "session-a1b2c", live: "session-d3e4f", want: false},
+
+		// Negative: mixed static vs dynamic and mismatched dynamic types.
+		{name: "static_vs_uuid", rec: "admin", live: "550e8400-e29b-41d4-a716-446655440000", want: false},
+		{name: "prefixed_static_vs_uuid", rec: "svc-admin", live: "svc-550e8400-e29b-41d4-a716-446655440000", want: false},
+		{name: "prefixed_static_vs_epoch", rec: "svc-prod", live: "svc-1700000000", want: false},
+		{name: "uuid_vs_timestamp", rec: "550e8400-e29b-41d4-a716-446655440000", live: "2026-12-24T10:00:00Z", want: false},
+		{name: "k8s_pod_vs_plain_word", rec: "shop-api-7d9f8b6c5d-x2x4z", live: "shop-api-7d9f8b6c5d-alpha", want: false},
+		{name: "cross_role_s3_reader_writer", rec: "acme-s3reader-prod1", live: "acme-s3writer-prod2", want: false},
+		{name: "cross_env_v2_billing_payment", rec: "app-v2billing-east1", live: "app-v2payment-west2", want: false},
+		{name: "cross_user_after_rs_hash", rec: "svc-a1b2c3d4-user1", live: "svc-a1b2c3d4-user2", want: false},
+		{name: "unpadded_22char_non_rfc_uuid_words", rec: "Region1-UserAlice-AppA", live: "Region2-UserBob-OtherQ", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SameDynamicRoleSessionName(tc.rec, tc.live); got != tc.want {
+				t.Fatalf("SameDynamicRoleSessionName(%q, %q) = %v, want %v", tc.rec, tc.live, got, tc.want)
+			}
+			// Symmetric check for all cases.
+			if gotRev := SameDynamicRoleSessionName(tc.live, tc.rec); gotRev != tc.want {
+				t.Fatalf("SameDynamicRoleSessionName(%q, %q) [reversed] = %v, want %v", tc.live, tc.rec, gotRev, tc.want)
+			}
+		})
+	}
 }

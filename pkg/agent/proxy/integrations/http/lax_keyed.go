@@ -80,6 +80,10 @@ func idKey(method, path string) string {
 		if i > 0 {
 			b.WriteByte('/')
 		}
+		if norm := normalizeDatedPathSegment(seg); norm != "" {
+			b.WriteString(norm)
+			continue
+		}
 		if c := urlSegmentTypeClass(seg); c != "" {
 			b.WriteByte(0)
 			b.WriteString(c)

@@ -1401,6 +1401,16 @@ type ExactServer interface {
 	ExactTestOutcome() (test string, consumed, unconsumed []string, ok bool)
 }
 
+// ExactTestPreSendReleaser is an optional ExactServer capability: it installs
+// a test's view in a pre-send state (serving the ended test's leftovers and
+// the pool until the test's request is about to be sent) and releases it with
+// the request-send cutoff timestamp (reclaiming any owned recording taken
+// before that cutoff).
+type ExactTestPreSendReleaser interface {
+	ServeExactTestPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSendKeep []string) error
+	ReleaseExactTest(test string, notBefore time.Time) error
+}
+
 // ExactMatchingSetter is an optional Proxy capability: it arms or clears
 // exact request matching on the proxy's mock manager without installing an
 // exact view (used by keploy mock replay so parsers enforce exact matching
@@ -1628,6 +1638,13 @@ type ColdCacheStatsReader interface {
 	ColdCacheStats() (served []string, notices []models.ColdCacheNotice, err error)
 }
 
+// ColdCacheCrossTestReader is an optional capability on a proxy reporting
+// per-test cross-test cold-cache READ hits (ServingTest != OwnerTest) for the
+// current set.
+type ColdCacheCrossTestReader interface {
+	ColdCacheCrossTestHits() ([]models.ColdCacheNotice, error)
+}
+
 // MockActivityReader is implemented by a proxy that reports a non-draining
 // live snapshot of outbound mock activity for /agent/mock/stats: total mocks
 // served (consumed), total mock misses observed (missed), and outbound calls
@@ -1643,6 +1660,14 @@ type MockActivityReader interface {
 // that test opens (ServeExactTest).
 type ExactAheadServer interface {
 	ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error
+}
+
+// ExactTrailingPoolServer is an optional ExactServer capability:
+// ServeExactPoolWithTrailing serves the pool, ahead, and the ended test's
+// trailing recordings in a separate list next to ahead so parsers never mix
+// ended-test recordings into ahead or mark-based fallback.
+type ExactTrailingPoolServer interface {
+	ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) error
 }
 
 // ExactConcurrentServer is an optional ExactServer capability: it opens a test

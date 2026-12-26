@@ -1504,12 +1504,6 @@ func (h *HTTP) rankFitsWithLoginPolicy(input *req, live destination, fits []*mod
 	if len(fits) <= 1 {
 		return h.rankHeaderFits(input, live, fits, own, mockDb, n)
 	}
-	if personFits, matched := filterMocksByRequestPerson(input, fits); matched && len(personFits) > 0 {
-		fits = personFits
-		if len(fits) == 1 {
-			return h.rankHeaderFits(input, live, fits, own, mockDb, n)
-		}
-	}
 	var sameHost, otherHost []*models.Mock
 	for _, m := range fits {
 		if sameDestination(live, recordedDestination(m)) {
@@ -1548,6 +1542,16 @@ func (h *HTTP) rankSingleHostFitsWithLoginPolicy(input *req, live destination, f
 			dbForRank = nil
 		}
 		return h.rankHeaderFits(input, live, fits, own, dbForRank, n)
+	}
+	if personFits, matched := h.filterMocksByRequestPerson(input, fits); matched && len(personFits) > 0 {
+		fits = personFits
+		if len(fits) == 1 {
+			dbForRank := mockDb
+			if !allowPairBind {
+				dbForRank = nil
+			}
+			return h.rankHeaderFits(input, live, fits, own, dbForRank, n)
+		}
 	}
 	multiKnown := hasMultipleKnownLogins(fits, n)
 	var sameKnown, unknown, otherKnown []*models.Mock
@@ -2000,6 +2004,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	}
 
 	baseOpts, _, inboundIdx := httpDynamicValOptions(db)
+	baseOpts.AppZone = httpAppZoneOf(ctx)
 	pairsTracker := h.headerPreferencePairsFor(db)
 	if (baseOpts.IndexIncomplete || len(baseOpts.SkippedBodies) > 0) && pairsTracker != nil &&
 		pairsTracker.EmitNoticeOnce("dynamicval_index_incomplete") && h.Logger != nil {
@@ -2020,7 +2025,11 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
 			return nil, false, nil
 		}
-		if outsideToInsideClockMismatch(ctx, input, m, own, db) {
+		candPin := cand.clockZonePin
+		if candPin == nil {
+			candPin = baseOpts.ClockZonePin.Clone()
+		}
+		if outsideToInsideClockMismatchWithPin(ctx, input, m, own, db, n, candPin) {
 			return nil, false, nil
 		}
 		exactMovedNonInbound := cand.exactTZTimeDiffs && !cand.hasClockMismatch && !hasAnyKnownDateOrTimeLiveVal(baseOpts, inboundIdx, cand.liveVals)
@@ -2044,6 +2053,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !claimed {
 			return nil, true, nil
 		}
+		baseOpts.ClockZonePin.CommitFrom(candPin)
 		if st := servedInReplayFor(db); st != nil {
 			st.recordWordClaim(ctx, db, input, m)
 		}
@@ -2205,13 +2215,16 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if onlyClockDiffs {
 			return nil, false, nil
 		}
+		candPin := baseOpts.ClockZonePin.Clone()
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
+		opts.ClockZonePin = candPin
 		strictDynamicJudged.Add(1)
 		cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
 		if !ok {
 			continue
 		}
+		cand.clockZonePin = candPin
 		cand.equalLeaves = prop.nonDateEqualLeaves
 		if !cand.hasClockMismatch && requestHasClockDateOrTime(input) &&
 			hasEqualNearClockDateAtWrongDistance(input, m, opts.RecordedAt, now, baseOpts, inboundIdx) {
@@ -2458,7 +2471,9 @@ func (h *HTTP) strictLastDoorServe(
 	if candMock == nil || candMock.Spec.HTTPReq == nil {
 		return nil, false, nil
 	}
-	if outsideToInsideClockMismatch(ctx, input, candMock, own, mockDb) {
+	basePin := integrations.DynamicValOptions(mockDb, recordedTimestampOf(candMock)).ClockZonePin
+	candPin := basePin.Clone()
+	if outsideToInsideClockMismatchWithPin(ctx, input, candMock, own, mockDb, n, candPin) {
 		return nil, false, nil
 	}
 	if _, alreadyJudged := judged[candMock]; alreadyJudged {
@@ -2484,6 +2499,7 @@ func (h *HTTP) strictLastDoorServe(
 	bindings := bindingStore.snapshot(testStamp)
 	ctx = withHTTPWriteColMatcher(ctx, mockDb, pool, input.method, livePath, testStamp)
 	opts := integrations.DynamicValOptions(mockDb, recordedTimestampOf(candMock))
+	opts.ClockZonePin = candPin
 	var cand dynamicMatchCandidate
 	if len(diffs) > 0 {
 		var ok bool
@@ -2519,6 +2535,7 @@ func (h *HTTP) strictLastDoorServe(
 	if !claimed {
 		return nil, true, nil
 	}
+	basePin.CommitFrom(candPin)
 	if st := servedInReplayFor(mockDb); st != nil {
 		st.recordWordClaim(ctx, mockDb, input, picked)
 	}
@@ -2672,10 +2689,10 @@ func (c *shrinkingStrictCache) store(base integrations.MockMemDb, k shrinkingStr
 
 // willDeletePerTestOnClaimForMethod mirrors consumeWith's DeleteFilteredMock
 // branch, returning true only when claiming m actually deletes it from the
-// filtered tier (accounting for keepForRepeatsKey on GET/HEAD when provenswitch
-// is off).
+// filtered tier (accounting for keepForRepeatsKey on GET/HEAD and read-only
+// POSTs when provenswitch is off).
 func willDeletePerTestOnClaimForMethod(m *models.Mock, own func(*models.Mock) bool, method string) bool {
-	if !provenswitch.On() && (method == http.MethodGet || method == http.MethodHead) {
+	if !provenswitch.On() && (method == http.MethodGet || method == http.MethodHead || isReadOnlyHTTPMock(m)) {
 		return false
 	}
 	return willDeletePerTestOnClaim(m, own)

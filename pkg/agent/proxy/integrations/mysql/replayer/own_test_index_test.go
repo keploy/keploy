@@ -34,7 +34,10 @@ func TestMySQLOwnTestIndex_Point25AndAuthRegressions(t *testing.T) {
 		noise := []string{"^\\[REDACTED\\]$"}
 		mqApp := mkTestMySQLQueryMock(t, "m-q-app", "SELECT id FROM sessions WHERE tok = '[REDACTED]'", "mq-app", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "app_user"}, noise)
 		mqRoot := mkTestMySQLQueryMock(t, "m-q-root", "SELECT id FROM sessions WHERE tok = '[REDACTED]'", "mq-root", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "root"}, noise)
-		mmQ := makeExactTestMySQLManager(t, "r1r21-mq", []*models.Mock{mqApp, mqRoot}, nil, []*models.Mock{mqApp, mqRoot}, winStart, winEnd, base.Add(time.Minute))
+		mSeedQ := mkTestMySQLQueryMock(t, "m-q-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		mmQ := makeExactTestMySQLManager(t, "r1r21-mq", []*models.Mock{mSeedQ, mqApp, mqRoot}, nil, []*models.Mock{mSeedQ, mqApp, mqRoot}, winStart, winEnd, base.Add(time.Minute))
+		// Seed a second live login so multi-login ranking is active.
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mmQ, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		rootCtx := &wire.DecodeContext{Database: "shop", Username: "root"}
 		rq, okq, _, errq := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT id FROM sessions WHERE tok = 'live-tok-1'"), mmQ, rootCtx)
 		if errq != nil || !okq || okInfo(rq) != "mq-root" {
@@ -48,7 +51,9 @@ func TestMySQLOwnTestIndex_Point25AndAuthRegressions(t *testing.T) {
 		meRoot := mkTestMySQLExecMock(t, "m-e-root", prepSQL, []mysql.Parameter{{Type: 0xfe, Value: "[REDACTED]"}}, "me-root", base.Add(2*time.Second), noise)
 		meRoot.Spec.Metadata["database"] = "shop"
 		meRoot.Spec.Metadata["user"] = "root"
-		mmE := makeExactTestMySQLManager(t, "r1r21-me", []*models.Mock{meApp, meRoot}, nil, []*models.Mock{meApp, meRoot}, winStart, winEnd, base.Add(time.Minute))
+		mSeedE := mkTestMySQLQueryMock(t, "m-e-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		mmE := makeExactTestMySQLManager(t, "r1r21-me", []*models.Mock{mSeedE, meApp, meRoot}, nil, []*models.Mock{mSeedE, meApp, meRoot}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mmE, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		execCtx := &wire.DecodeContext{
 			Database:           "shop",
 			Username:           "root",
@@ -72,10 +77,12 @@ func TestMySQLOwnTestIndex_Point25AndAuthRegressions(t *testing.T) {
 			t.Fatalf("CI diff-login multi-DB = (%q, %v, %v), want ans-dbb", okInfo(r1), ok1, err1)
 		}
 
-		// CI different DB + multi-user: [shop/alice (rank 3), shop/bob (rank 1)], live shop_ci/bob -> bob wins.
+		// CI different DB + multi-user (with 2 live logins seen): [shop/alice, shop/bob], live shop_ci/bob -> bob wins.
 		mAlice := mkTestMySQLQueryMock(t, "mr-alice", q, "ans-alice", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "alice"}, nil)
 		mBob := mkTestMySQLQueryMock(t, "mr-bob", q, "ans-bob", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "bob"}, nil)
-		mm2 := makeExactTestMySQLManager(t, "r1r21-minrank-user", []*models.Mock{mAlice, mBob}, nil, []*models.Mock{mAlice, mBob}, winStart, winEnd, base.Add(time.Minute))
+		mSeedU := mkTestMySQLQueryMock(t, "mr-seed-u", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "alice"}, nil)
+		mm2 := makeExactTestMySQLManager(t, "r1r21-minrank-user", []*models.Mock{mSeedU, mAlice, mBob}, nil, []*models.Mock{mSeedU, mAlice, mBob}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mm2, &wire.DecodeContext{Database: "shop_ci", Username: "alice"})
 		r2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q), mm2, &wire.DecodeContext{Database: "shop_ci", Username: "bob"})
 		if err2 != nil || !ok2 || okInfo(r2) != "ans-bob" {
 			t.Fatalf("CI diff-DB multi-user = (%q, %v, %v), want ans-bob", okInfo(r2), ok2, err2)
@@ -88,10 +95,12 @@ func TestMySQLOwnTestIndex_Point25AndAuthRegressions(t *testing.T) {
 		tUnk := mkTestMySQLQueryMock(t, "p-u-1", fmt.Sprintf("SELECT v FROM t WHERE id = '%s'", u), "unk-1", base.Add(1*time.Second), map[string]string{"database": "shop"}, nil)
 		tBob := mkTestMySQLQueryMock(t, "p-u-2", fmt.Sprintf("SELECT v FROM t WHERE id = '%s'", u), "bob-2", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "bob"}, nil)
 		tAlice := mkTestMySQLQueryMock(t, "p-u-3", fmt.Sprintf("SELECT v FROM t WHERE id = '%s'", u), "alice-3", base.Add(3*time.Second), map[string]string{"database": "shop", "user": "alice"}, nil)
-		mm := makeExactTestMySQLManager(t, "r1r21-uka", []*models.Mock{tUnk, tBob, tAlice}, nil, []*models.Mock{tUnk, tBob, tAlice}, winStart, winEnd, base.Add(time.Minute))
+		tSeed := mkTestMySQLQueryMock(t, "p-u-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "bob"}, nil)
+		mm := makeExactTestMySQLManager(t, "r1r21-uka", []*models.Mock{tSeed, tUnk, tBob, tAlice}, nil, []*models.Mock{tSeed, tUnk, tBob, tAlice}, winStart, winEnd, base.Add(time.Minute))
 		live := liveQueryReq(fmt.Sprintf("SELECT v FROM t WHERE id = '%s'", v))
 		aliceCtx := &wire.DecodeContext{Database: "shop", Username: "alice"}
 		bobCtx := &wire.DecodeContext{Database: "shop", Username: "bob"}
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mm, bobCtx)
 		r1, ok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), live, mm, aliceCtx)
 		r2, ok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), live, mm, aliceCtx)
 		r3, ok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), live, mm, bobCtx)

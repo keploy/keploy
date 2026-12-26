@@ -996,7 +996,26 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 					trueExact = append(trueExact, fm)
 				}
 			}
-			if len(trueExact) == 0 {
+			var ownMarkedFits []*models.Mock
+			if len(trueExact) > 0 && own != nil {
+				hasOwnExact := false
+				for _, te := range trueExact {
+					if own(te) {
+						hasOwnExact = true
+						break
+					}
+				}
+				if !hasOwnExact {
+					for _, fm := range fits {
+						if own(fm) && !fm.TestModeInfo.Concurrent {
+							ownMarkedFits = append(ownMarkedFits, fm)
+						}
+					}
+				}
+			}
+			if len(ownMarkedFits) > 0 {
+				fits = ownMarkedFits
+			} else if len(trueExact) == 0 {
 				// Fast O(1) preservation for large buckets (>16) where the
 				// masked-body index already found a single distinct non-concurrent
 				// recording differing on a single learned body field with zero

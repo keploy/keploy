@@ -10,7 +10,7 @@ func (m *MockManager) IsWorkerScopeMock(name string) bool {
 		return false
 	}
 	v := m.exactView()
-	return v != nil && v.isWorker(name) && !v.isSkippedRead(name)
+	return v != nil && v.isWorker(name)
 }
 
 func (h *heldScope) IsWorkerScopeMock(name string) bool {
@@ -18,7 +18,7 @@ func (h *heldScope) IsWorkerScopeMock(name string) bool {
 		return false
 	}
 	v := h.readView()
-	return v != nil && v.isWorker(name) && !v.isSkippedRead(name)
+	return v != nil && v.isWorker(name)
 }
 
 func (s *scopedMockDb) IsWorkerScopeMock(name string) bool {

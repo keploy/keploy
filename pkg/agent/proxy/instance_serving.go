@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
@@ -447,6 +448,26 @@ func (s instanceExact) ServeExactPool(key string, names []string) error {
 	return nil
 }
 
+func (s instanceExact) ServeExactTestPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSendKeep []string) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.ServeExactTestPreSend(test, owned, cands, begin, given, preSendKeep)
+	return nil
+}
+
+func (s instanceExact) ReleaseExactTest(test string, notBefore time.Time) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.ReleaseExactTest(test, notBefore)
+	return nil
+}
+
+var _ agent.ExactTestPreSendReleaser = instanceExact{}
+
 func (s instanceExact) ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error {
 	m, err := s.mgr()
 	if err != nil {
@@ -455,6 +476,17 @@ func (s instanceExact) ServeExactPoolAhead(key string, names []string, ahead []*
 	m.ServeExactPool(key, names, ahead...)
 	return nil
 }
+
+func (s instanceExact) ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.ServeExactPoolWithTrailing(key, names, ahead, trailing)
+	return nil
+}
+
+var _ agent.ExactTrailingPoolServer = instanceExact{}
 
 func (s instanceExact) ServeExactWorker(names []string) error {
 	m, err := s.mgr()

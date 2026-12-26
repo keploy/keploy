@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"maps"
 	"math"
 	"mime"
@@ -27,6 +28,7 @@ import (
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
@@ -301,6 +303,10 @@ func (h *HTTP) matchOf(ctx context.Context, input *req, mockDb, base integration
 func (h *HTTP) matchServing(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
 	ctx = context.WithValue(ctx, statefulMocksKey{}, statefulMocks)
 	ok, stub, diag, err := h.matchCascade(ctx, how, input, mockDb, base, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
+	if err == nil && ok && stub != nil && !isDryMatch(ctx) {
+		h.recordLiveLoginForCI(ctx, input, liveDestination(ctx, input), mockDb, headerNoise)
+		h.recordServedLoginResponseCookies(ctx, input, liveDestination(ctx, input), mockDb, stub, headerNoise)
+	}
 	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		// Only its client's end (admit) cancels a match its caller's
 		// context still runs.
@@ -2001,6 +2007,41 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				if diag != nil && diag.answered != nil {
 					return false, nil, diag, nil
 				}
+				// Giant cohort (> 4,096 recordings on the route) found no exact
+				// fit: when the open test has resident mocks, run strictServeKnown
+				// on those resident mocks so dynamic matching and --mock-noise-detection
+				// learning still operate instead of silently refusing.
+				if !openOnly && !refusedOnly && !isDryMatch(matchCtx) {
+					var giantOpenPool []*models.Mock
+					if len(unfilteredMocks) > 0 && own != nil {
+						for _, m := range unfilteredMocks {
+							if own(m) {
+								giantOpenPool = append(giantOpenPool, m)
+							}
+						}
+					}
+					if len(giantOpenPool) > 0 {
+						gServed, gDiag, gRetry, gErr := h.strictServeKnown(matchCtx, input, giantOpenPool, comparedPool, mockDb, strict, statefulMocks, false, false, !fallbackOnly && !isDryMatch(matchCtx))
+						if errors.Is(gErr, errClaimPreempted) {
+							return false, nil, nil, nil
+						}
+						if gErr != nil {
+							return false, nil, nil, gErr
+						}
+						if gRetry {
+							continue
+						}
+						if gServed != nil {
+							return true, gServed, nil, nil
+						}
+						if gDiag != nil && gDiag.answered != nil {
+							return false, nil, gDiag, nil
+						}
+					}
+					if strict.noiseEngine != nil && strict.noiseEngine.DetectionEnabled() && !strict.noiseEngine.StrictEnabled() {
+						h.emitGiantCohortLearnNoticeOnce(mockDb, input)
+					}
+				}
 				okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(matchCtx, diag, refusedOrderPool)
 				if retryBg {
 					continue
@@ -2555,6 +2596,67 @@ func (h *HTTP) matchGiantStrict(
 		}
 	}
 	if firstFit == nil {
+		// On a giant route (>4096 recordings), an exact strict miss must still
+		// run changed-value matching (dynamicval) chunk-by-chunk in bounded
+		// memory (bypassing resident-only indexes and admitting only the single
+		// winning mock via claim), rather than silently dropping dynamicval.
+		if !isDryMatch(ctx) && !strict.noiseStrict && !openOnly && ctx.Err() == nil {
+			var (
+				dynServed   *models.Mock
+				dynAnswered *answeredSequence
+				dynRetry    bool
+				dynErr      error
+			)
+			streamErr := mergeHTTPGiantChunks(mockDb, perTestMocks, []string{exactWinKey}, 2048, func(rawChunk []*models.Mock) bool {
+				if err := ctx.Err(); err != nil {
+					dynErr = err
+					return false
+				}
+				ch := filterStrictChunk(rawChunk)
+				if len(ch) == 0 {
+					return true
+				}
+				sv, ans, rty, err := h.strictDynamicValServeTransient(ctx, input, live, ch, own, mockDb, strict, statefulMocks)
+				if err != nil {
+					dynErr = err
+					return false
+				}
+				if rty {
+					dynRetry = true
+					return false
+				}
+				if ans != nil {
+					dynAnswered = ans
+					return false
+				}
+				if sv != nil {
+					dynServed = sv
+					return false
+				}
+				return true
+			})
+			if dynErr != nil {
+				return false, nil, nil, false, dynErr
+			}
+			if streamErr != nil {
+				return false, nil, nil, false, streamErr
+			}
+			if dynRetry {
+				return false, nil, nil, true, nil
+			}
+			if dynServed != nil {
+				return true, dynServed, nil, false, nil
+			}
+			if dynAnswered != nil {
+				return false, nil, &matchDiag{
+					phase:      models.MatchPhaseExhausted,
+					candidates: len(comparedPool),
+					pool:       comparedPool,
+					live:       &live,
+					answered:   dynAnswered,
+				}, false, nil
+			}
+		}
 		phase := models.MatchPhaseStrict
 		if !bestNear.route {
 			phase = models.MatchPhaseSchema
@@ -2592,7 +2694,7 @@ func (h *HTTP) matchGiantStrict(
 		}
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) && !mockHasDifferingLoginHeader(input, picked, strict) {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && isReadOnlyHTTPMock(picked) && !mockHasDifferingLoginHeader(input, picked, strict) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	sv, claimed, cErr := h.claim(claimCtx, picked, mockDb, nil, nil)
@@ -3420,6 +3522,26 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				return false, nil, nil, false, err
 			}
 			if len(schemaMatched) > 0 {
+				if outsideCall, _ := outsideTestPinned(ctx); outsideCall && !exactMatchingForCtx(ctx, mockDb) {
+					liveDest := liveDestination(ctx, input)
+					if exactInSet, exactMock := findExactHTTPMatchInRecordedSet(mockDb, input, liveDest); exactInSet {
+						if exactMock != nil && isHTTPOutsideSafeExactMock(mockDb, exactMock) {
+							// Serve exactMock as a non-consuming copy directly:
+							// it may be an already-served per-test recording
+							// outside the between-tests view, so passing it
+							// through h.claim would retry in a tight loop.
+							served, respErr := withResponse(exactMock)
+							if respErr != nil {
+								return false, nil, nil, false, respErr
+							}
+							noteServedAs(how, false, false)
+							return true, served, nil, false, nil
+						}
+						schemaMatched = nil
+					}
+				}
+			}
+			if len(schemaMatched) > 0 {
 				idVaried = true
 				if ce := h.Logger.Check(zap.DebugLevel, "http url: matched via auto-detected dynamic path segment(s) after no exact/url-noise match"); ce != nil {
 					ce.Write(zap.Int("candidates", len(schemaMatched)))
@@ -3462,6 +3584,10 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, fallbackPool); receipt != nil {
 				noteServedAs(how, false, false)
 				return true, receipt.ShallowCopy(), nil, false, nil
+			}
+			if ruleAPicked := h.selectOutsideRuleASecondLook(ctx, input, liveDest, mockDb, strictN, fallbackPool, userBodyNoise); ruleAPicked != nil {
+				noteServedAs(how, false, false)
+				return true, ruleAPicked.ShallowCopy(), nil, false, nil
 			}
 		}
 		return rd.miss(&matchDiag{phase: models.MatchPhaseSchema})
@@ -3559,6 +3685,10 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				noteServedAs(how, false, false)
 				return true, receipt.ShallowCopy(), nil, false, nil
 			}
+			if ruleAPicked := h.selectOutsideRuleASecondLook(ctx, input, liveDest, mockDb, strictN, rawOutsideCands, userBodyNoise); ruleAPicked != nil {
+				noteServedAs(how, false, false)
+				return true, ruleAPicked.ShallowCopy(), nil, false, nil
+			}
 			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
 		}
 	}
@@ -3569,8 +3699,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
 	}
 	var (
-		ok        bool
-		bestMatch *models.Mock
+		ok                    bool
+		bestMatch             *models.Mock
+		maskedExactBodySignIn bool
 	)
 	if hasURLRedaction() {
 		matchedBodies := h.exactBodyMatchesForRedactionCtx(ctx, input, urlRes, schemaMatched, heldFn)
@@ -3603,38 +3734,118 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					return false, nil, nil, false, errAmbiguousRedactedURL
 				}
 				bestTier = preferLatestStartupBoot(bestTier, own, integrations.StartupCutoffOf(mockDb))
+				if httpStoreExactMatching(mockDb) && len(bestTier) > 1 {
+					if personCands, personMatched := h.filterMocksByRequestPerson(input, bestTier); personMatched && len(personCands) > 0 {
+						bestTier = personCands
+					}
+					liveH := buildLiveHeaderLower(input.header)
+					if len(bestTier) > 1 && anyFitHasExactLogin(bestTier, liveH) {
+						sameLoginCands := make([]*models.Mock, 0, len(bestTier))
+						for _, m := range bestTier {
+							if anyFitHasExactLogin([]*models.Mock{m}, liveH) {
+								sameLoginCands = append(sameLoginCands, m)
+							}
+						}
+						if len(sameLoginCands) > 0 {
+							bestTier = sameLoginCands
+						}
+					}
+				}
+				if h.isMaskedBodySignInIndistinguishable(input, bestTier) {
+					ordered := earliestRecordedSameDest(liveDestination(ctx, input), bestTier)
+					sameBody := filterSameRecordedBody(ordered, ordered[0])
+					if len(sameBody) > 1 {
+						bestTier = sameBody
+					} else {
+						maskedExactBodySignIn = true
+						bestTier = ordered
+					}
+				}
 				bestMatch = bestTier[0]
 				schemaMatched = bestTier
 				ok = true
 			}
 		}
 	} else {
-		bodyCands := schemaMatched
-		if len(schemaMatched) > 1 {
-			if personCands, personMatched := filterMocksByRequestPerson(input, bodyCands); personMatched && len(personCands) > 0 {
-				bodyCands = personCands
-			}
-			liveH := buildLiveHeaderLower(input.header)
-			if len(bodyCands) > 1 && anyFitHasExactLogin(bodyCands, liveH) {
-				sameLoginCands := make([]*models.Mock, 0, len(bodyCands))
-				for _, m := range bodyCands {
-					if anyFitHasExactLogin([]*models.Mock{m}, liveH) {
-						sameLoginCands = append(sameLoginCands, m)
+		// Collect all byte-equal-body matches first before applying person or
+		// login tie-breaking so a byte-equal recording under another login is
+		// never dropped in favor of a different body that shares the login.
+		byteEq := h.byteEqualBodyMatches(input.body, schemaMatched)
+		if len(byteEq) > 0 {
+			if httpStoreExactMatching(mockDb) && len(byteEq) > 1 {
+				if personCands, personMatched := h.filterMocksByRequestPerson(input, byteEq); personMatched && len(personCands) > 0 {
+					byteEq = personCands
+				}
+				liveH := buildLiveHeaderLower(input.header)
+				if len(byteEq) > 1 && anyFitHasExactLogin(byteEq, liveH) {
+					sameLoginCands := make([]*models.Mock, 0, len(byteEq))
+					for _, m := range byteEq {
+						if anyFitHasExactLogin([]*models.Mock{m}, liveH) {
+							sameLoginCands = append(sameLoginCands, m)
+						}
+					}
+					if len(sameLoginCands) > 0 {
+						byteEq = sameLoginCands
 					}
 				}
-				if len(sameLoginCands) > 0 {
-					bodyCands = sameLoginCands
+			}
+			if h.isMaskedBodySignInIndistinguishable(input, byteEq) {
+				ordered := earliestRecordedSameDest(liveDestination(ctx, input), byteEq)
+				sameBody := filterSameRecordedBody(ordered, ordered[0])
+				if len(sameBody) > 1 {
+					byteEq = sameBody
+				} else {
+					maskedExactBodySignIn = true
+					byteEq = ordered
 				}
 			}
-		}
-		ok, bestMatch = h.exactBodyMatchCtx(ctx, input.body, bodyCands, heldFn)
-		if ok && len(bodyCands) < len(schemaMatched) {
-			schemaMatched = bodyCands
+			bestMatch = byteEq[0]
+			if len(byteEq) < len(schemaMatched) {
+				schemaMatched = byteEq
+			}
+			ok = true
+		} else {
+			bodyCands := schemaMatched
+			if httpStoreExactMatching(mockDb) && len(bodyCands) > 1 {
+				if personCands, personMatched := h.filterMocksByRequestPerson(input, bodyCands); personMatched && len(personCands) > 0 {
+					bodyCands = personCands
+				}
+				liveH := buildLiveHeaderLower(input.header)
+				if len(bodyCands) > 1 && anyFitHasExactLogin(bodyCands, liveH) {
+					sameLoginCands := make([]*models.Mock, 0, len(bodyCands))
+					for _, m := range bodyCands {
+						if anyFitHasExactLogin([]*models.Mock{m}, liveH) {
+							sameLoginCands = append(sameLoginCands, m)
+						}
+					}
+					if len(sameLoginCands) > 0 {
+						bodyCands = sameLoginCands
+					}
+				}
+			}
+			if h.isMaskedBodySignInIndistinguishable(input, bodyCands) {
+				ordered := earliestRecordedSameDest(liveDestination(ctx, input), bodyCands)
+				sameBody := filterSameRecordedBody(ordered, ordered[0])
+				if len(sameBody) > 1 {
+					bodyCands = sameBody
+				} else {
+					maskedExactBodySignIn = true
+					bodyCands = ordered
+				}
+			}
+			ok, bestMatch = h.exactBodyMatchCtx(ctx, input.body, bodyCands, heldFn)
+			if ok && len(bodyCands) < len(schemaMatched) {
+				schemaMatched = bodyCands
+			}
 		}
 	}
 	if ok {
 		var commitCursor func()
-		if !headerTolerated {
+		if maskedExactBodySignIn {
+			// Indistinguishable masked body-token sign-in: keep earliest
+			// recording in recorded order (matching 3.13.23) instead of
+			// advancing or saturating a stateful cursor onto another user.
+		} else if !headerTolerated {
 			// Stateful dependency: when several recorded responses share this
 			// exact request (a counter, a created-then-read row), serve them in
 			// record order via a per-request cursor instead of always the first,
@@ -3695,7 +3906,21 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, rawOutsideCands); receipt != nil {
 				return true, receipt.ShallowCopy(), nil, false, nil
 			}
+			if ruleAPicked := h.selectOutsideRuleASecondLook(ctx, input, liveDest, mockDb, strictN, rawOutsideCands, userBodyNoise); ruleAPicked != nil {
+				return true, ruleAPicked.ShallowCopy(), nil, false, nil
+			}
 			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
+		}
+	} else if len(schemaMatched) > 1 {
+		// Auth/login/token routes (where isNarrowOutsideHTTPWrite is false)
+		// and multi-user calls must narrow by readable person identity and
+		// workload service account before correlation, body-schema, or fuzzy
+		// matching so swapped replay order never cross-serves users.
+		if personCands, personMatched := h.filterMocksByRequestPerson(input, schemaMatched); personMatched && len(personCands) > 0 {
+			schemaMatched = personCands
+		}
+		if len(schemaMatched) > 1 {
+			schemaMatched = narrowMocksByWorkloadSA(input, schemaMatched)
 		}
 	}
 
@@ -3842,6 +4067,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	// recordings is a guess between calls.
 	sameCall := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise)
 	isMatched := len(sameCall) > 0
+	maskedBodySignIn := false
 	if isMatched {
 		if hasURLRedaction() && len(sameCall) > 1 {
 			bestTier, minSlots := preferFewerRedactedURLFits(input, sameCall, urlRes)
@@ -3849,6 +4075,24 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				return false, nil, nil, false, errAmbiguousRedactedURL
 			}
 			sameCall = bestTier
+		}
+		if h.isMaskedBodySignInIndistinguishable(input, sameCall) {
+			maskedBodySignIn = true
+			sameCall = earliestRecordedSameDest(liveDestination(ctx, input), sameCall)
+		}
+		if len(sameCall) > 1 && input.url != nil && input.url.RawQuery != "" && (len(urlNoise) > 0 || anyMockHasQueryReqBodyNoise(sameCall)) {
+			if own != nil {
+				var ownSame []*models.Mock
+				for _, m := range sameCall {
+					if own(m) {
+						ownSame = append(ownSame, m)
+					}
+				}
+				if len(ownSame) > 0 {
+					sameCall = ownSame
+				}
+			}
+			sameCall = preferFewestRawQueryDiffsAndOverlap(input, sameCall)
 		}
 		bestMatch = sameCall[0]
 	} else {
@@ -3881,7 +4125,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				detected = nil
 			}
 		}
-		served, claimed, err := h.claim(ctx, bestMatch, mockDb, detected, nil)
+		claimCtx := ctx
+		if maskedBodySignIn && !provenswitch.On() && !integrations.ExactServing(mockDb) {
+			claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+		}
+		served, claimed, err := h.claim(claimCtx, bestMatch, mockDb, detected, nil)
 		if err != nil {
 			return false, nil, nil, false, err
 		}
@@ -3952,7 +4200,8 @@ func (h *HTTP) cursorPickForOutside(bestMatch *models.Mock, schemaMatched []*mod
 	if !ok && !exact {
 		return bestMatch, nil, nil
 	}
-	group, key, inBand := cursorGroup(bestMatch, schemaMatched, own, integrations.StartupCutoffOf(mockDb))
+	bestPerson := h.cachedMockPerson(bestMatch)
+	group, key, inBand := h.cursorGroup(bestMatch, bestPerson, schemaMatched, own, integrations.StartupCutoffOf(mockDb))
 	if exact {
 		// Under exact serving each recording carries its served mark in
 		// the view's cursor, and the test's sequence is fixed by every
@@ -3972,6 +4221,9 @@ func (h *HTTP) cursorPickForOutside(bestMatch *models.Mock, schemaMatched []*mod
 			}
 		}
 		i, commit, answered := bandWalkStaged(band, bcs, bg, sv, mockDb, stagedOverride, func(m *models.Mock) bool {
+			if bestPerson != "" && h.cachedMockPerson(m) != bestPerson {
+				return false
+			}
 			return sameCursorRequest(m, bestMatch) && inBand(m) && ofBand(m) && (!variables || !hasVariables(m))
 		})
 		if answered != nil {
@@ -4002,7 +4254,8 @@ func (h *HTTP) cursorPickSessionOnly(bestMatch *models.Mock, schemaMatched []*mo
 	if !ok {
 		return bestMatch, nil
 	}
-	group, key, _ := cursorGroup(bestMatch, schemaMatched, own, integrations.StartupCutoffOf(mockDb))
+	bestPerson := h.cachedMockPerson(bestMatch)
+	group, key, _ := h.cursorGroup(bestMatch, bestPerson, schemaMatched, own, integrations.StartupCutoffOf(mockDb))
 	if len(group) <= 1 {
 		return bestMatch, nil
 	}
@@ -4835,7 +5088,7 @@ func startupBootEpochFilter(first *models.Mock, group []*models.Mock, own func(*
 // with no test open, every test's: their cursor runs across stagings. A
 // test's call is never answered with the startup band's recording ahead of
 // its own.
-func cursorGroup(bestMatch *models.Mock, schemaMatched []*models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) ([]*models.Mock, string, func(*models.Mock) bool) {
+func (h *HTTP) cursorGroup(bestMatch *models.Mock, bestPerson string, schemaMatched []*models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) ([]*models.Mock, string, func(*models.Mock) bool) {
 	epochOK := startupBootEpochFilter(bestMatch, schemaMatched, own, startupCutoff)
 	inBand := func(m *models.Mock) bool { return (own != nil && own(m)) || epochOK(m) }
 	ownBand := true
@@ -4849,6 +5102,9 @@ func cursorGroup(bestMatch *models.Mock, schemaMatched []*models.Mock, own func(
 	}
 	group := make([]*models.Mock, 0, 4)
 	for _, m := range schemaMatched {
+		if bestPerson != "" && h.cachedMockPerson(m) != bestPerson {
+			continue
+		}
 		if sameCursorRequest(m, bestMatch) && inBand(m) {
 			group = append(group, m)
 		}
@@ -4860,6 +5116,9 @@ func cursorGroup(bestMatch *models.Mock, schemaMatched []*models.Mock, own func(
 	key, ok := models.StatefulSequenceKey(bestMatch)
 	if !ok {
 		key = cursorKey(string(bestMatch.Spec.HTTPReq.Method), bestMatch.Spec.HTTPReq.URL, bestMatch.Spec.HTTPReq.EffectiveBody())
+	}
+	if bestPerson != "" {
+		key += "\x00p:" + bestPerson
 	}
 	if !ownBand {
 		// No open test's own: a sequence of its own, which a staging does
@@ -5057,6 +5316,10 @@ func (h *HTTP) matchURLPathWithNoise(ctx context.Context, mockURL, reqPath strin
 }
 
 func (h *HTTP) matchURLPathWithRawNoise(ctx context.Context, mockURL, reqPath, liveRawPath string, urlNoise, mockNoise []string, autoDynamic bool) bool {
+	return h.matchURLPathWithRawNoiseOpts(ctx, mockURL, reqPath, liveRawPath, urlNoise, mockNoise, autoDynamic, dynamicval.Options{})
+}
+
+func (h *HTTP) matchURLPathWithRawNoiseOpts(ctx context.Context, mockURL, reqPath, liveRawPath string, urlNoise, mockNoise []string, autoDynamic bool, dynOpts dynamicval.Options) bool {
 	mockPath, ok := recordedURLPath(mockURL)
 	if !ok {
 		return false
@@ -5119,7 +5382,7 @@ func (h *HTTP) matchURLPathWithRawNoise(ctx context.Context, mockURL, reqPath, l
 	// Disable via OutgoingOptions.DisableAutoURLDynamic. The url-noise config above
 	// covers corner cases the heuristic intentionally leaves alone (e.g. a
 	// word-like variable slug).
-	if autoDynamic && pathMatchesModuloDynamicSegments(mockPath, reqPath) {
+	if autoDynamic && pathMatchesModuloDynamicSegmentsWithOpts(mockPath, reqPath, dynOpts) {
 		return true
 	}
 	return false
@@ -5130,6 +5393,10 @@ func (h *HTTP) matchURLPathWithRawNoise(ctx context.Context, mockURL, reqPath, l
 // on both sides. Same segment count is required, and every non-id segment must be
 // exactly equal, so it relaxes only the id-shaped positions.
 func pathMatchesModuloDynamicSegments(mockPath, reqPath string) bool {
+	return pathMatchesModuloDynamicSegmentsWithOpts(mockPath, reqPath, dynamicval.Options{})
+}
+
+func pathMatchesModuloDynamicSegmentsWithOpts(mockPath, reqPath string, dynOpts dynamicval.Options) bool {
 	ms := strings.Split(mockPath, "/")
 	rs := strings.Split(reqPath, "/")
 	if len(ms) != len(rs) {
@@ -5139,6 +5406,20 @@ func pathMatchesModuloDynamicSegments(mockPath, reqPath string) bool {
 	for i := range ms {
 		if ms[i] == rs[i] {
 			continue
+		}
+		if norm := normalizeDatedPathSegment(ms[i]); norm != "" && norm == normalizeDatedPathSegment(rs[i]) {
+			if !dynOpts.RecordedAt.IsZero() && !dynOpts.Now.IsZero() {
+				if v, isCal := matchHTTPDatedPathSegment(ms[i], rs[i], dynOpts); isCal {
+					if v == dynamicval.VerdictDifferent {
+						return false
+					}
+					differed = true
+					continue
+				}
+			} else {
+				differed = true
+				continue
+			}
 		}
 		// Relax a differing segment only when BOTH sides are the SAME dynamic
 		// type-class — so /users/123 matches /users/456 (digits) but NOT
@@ -5698,7 +5979,7 @@ func (h *HTTP) schemaMatchTolerateAbsentHeadersWithBody(ctx context.Context, inp
 				continue
 			}
 		}
-		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, false) {
+		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, false) {
 			matchedViaURLQuery := false
 			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
 				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
@@ -5707,7 +5988,7 @@ func (h *HTTP) schemaMatchTolerateAbsentHeadersWithBody(ctx context.Context, inp
 						for k, vs := range recURLQuery {
 							joined[k] = strings.Join(vs, ", ")
 						}
-						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, false)
+						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, false)
 					}
 				}
 			}
@@ -6009,10 +6290,10 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 }
 
 func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
-	return h.queryParamsMatchWithNoise(ctx, mockParams, reqQuery, urlNoise, nil, autoDynamic)
+	return h.queryParamsMatchWithNoise(ctx, mockParams, reqQuery, urlNoise, nil, nil, autoDynamic)
 }
 
-func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, autoDynamic bool) bool {
+func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, mockReqNoise map[string][]string, autoDynamic bool) bool {
 	shouldIgnore := func(key string) bool {
 		return strings.HasPrefix(strings.ToLower(key), "keploy")
 	}
@@ -6072,10 +6353,16 @@ func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[str
 		if _, matched := envrewrite.MatchValue(ctx, recorded, actual); matched {
 			continue
 		}
+		if len(liveVals) == 1 && mockQueryParamMarkedNoise(mockReqNoise, key) {
+			continue
+		}
 		// Something drifted on this key: compile the noise patterns now (once
 		// per call, memoized process-wide) rather than on every candidate mock.
 		if !noiseCompiled {
 			noiseRes, noiseCompiled = compileURLNoise(h.Logger, urlNoise), true
+		}
+		if len(liveVals) == 1 && len(noiseRes) > 0 && maskURLNoise(recorded, noiseRes) == maskURLNoise(actual, noiseRes) {
+			continue
 		}
 		// Values differ as-joined. If the recorded value is a single redacted
 		// stand-in for the whole joined parameter text, verify it directly.
@@ -6191,7 +6478,14 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// URL path match
-		if !h.matchURLPathWithRawNoise(ctx, mock.Spec.HTTPReq.URL, input.url.Path, input.url.EscapedPath(), urlNoise, mock.Noise, autoDynamic) {
+		var pathDynOpts dynamicval.Options
+		if autoDynamic {
+			pathDynOpts = dynamicval.Options{
+				RecordedAt: recordedTimestampOf(mock),
+				Now:        integrations.AppClockNow(db, time.Now()),
+			}
+		}
+		if !h.matchURLPathWithRawNoiseOpts(ctx, mock.Spec.HTTPReq.URL, input.url.Path, input.url.EscapedPath(), urlNoise, mock.Noise, autoDynamic, pathDynOpts) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The url path of mock and request aren't the same"); ce != nil {
 				// Both paths in their shape: a segment of either can hold
 				// a token, whatever a recording redacted.
@@ -6261,7 +6555,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		// When URLParams recorded a repeated key as a single redacted joined
 		// string while URL holds the individual redacted values, fall back to
 		// the parsed URL query parameters.
-		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, autoDynamic) {
+		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic) {
 			matchedViaURLQuery := false
 			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
 				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
@@ -6270,7 +6564,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 						for k, vs := range recURLQuery {
 							joined[k] = strings.Join(vs, ", ")
 						}
-						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, autoDynamic)
+						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic)
 					}
 				}
 			}
@@ -7775,6 +8069,10 @@ func outsideWriteLoginRank(input *req, m *models.Mock, n strictNoise) (rank int,
 		}
 		liveHdr[lk] = strings.TrimSpace(strings.Join(vs, ","))
 	}
+	var mockNC *util.NoiseChecker
+	if len(m.Noise) > 0 {
+		mockNC = util.NewNoiseChecker(m.Noise)
+	}
 	for k, rv := range recHdr {
 		lv, ok := liveHdr[k]
 		if !ok {
@@ -7788,13 +8086,13 @@ func outsideWriteLoginRank(input *req, m *models.Mock, n strictNoise) (rank int,
 			continue
 		}
 		changedHeaders = append(changedHeaders, k)
-		if authid.IsMasked(rv) {
+		if authid.IsMasked(rv) || models.BothWorkloadTokens(rv, lv) {
 			if rank < 1 {
 				rank = 1
 			}
 			continue
 		}
-		rid, rk := authid.IdentityRecorded(rv, nil)
+		rid, rk := authid.IdentityRecorded(rv, mockNC)
 		lid, lk := authid.Identity(lv)
 		if rk != authid.KindUnknown && lk != authid.KindUnknown &&
 			rk != authid.KindOpaque && lk != authid.KindOpaque {
@@ -7829,6 +8127,135 @@ func outsideWriteLoginRank(input *req, m *models.Mock, n strictNoise) (rank int,
 	return rank, changedHeaders
 }
 
+type outsideWriteReadableLoginGuard struct {
+	loginHost         string
+	liveH             map[string]string
+	liveHasOwnInCands bool
+	multiUserCands    bool
+	loginWallIdx      *models.LoginWallIndex
+	oneLoginTr        *oneLoginCITracker
+	isNoise           func(string) bool
+}
+
+func (h *HTTP) newOutsideWriteReadableLoginGuard(
+	input *req,
+	live destination,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	cands []*models.Mock,
+	liveH map[string]string,
+	loginWallIdx *models.LoginWallIndex,
+	oneLoginTr *oneLoginCITracker,
+) *outsideWriteReadableLoginGuard {
+	loginHost := live.host
+	if loginHost == "" {
+		loginHost = liveHost(input)
+	}
+	isNoise := func(lk string) bool {
+		return n.header[lk] || len(n.headerPats[lk]) > 0
+	}
+	if loginWallIdx == nil {
+		loginWallIdx = integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
+	}
+	if oneLoginTr == nil {
+		oneLoginTr = h.oneLoginCITrackerFor(mockDb)
+	}
+	g := &outsideWriteReadableLoginGuard{
+		loginHost:    loginHost,
+		liveH:        liveH,
+		loginWallIdx: loginWallIdx,
+		oneLoginTr:   oneLoginTr,
+		isNoise:      isNoise,
+	}
+	// Inspect route candidates once to detect whether the live login already
+	// has a matching recording here or whether multiple distinct readable
+	// logins were recorded on this route.
+	seenByHdr := make(map[string]map[string]struct{}, 2)
+	for _, cm := range cands {
+		if cm == nil || cm.Spec.HTTPReq == nil {
+			continue
+		}
+		if string(cm.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		if lr, _ := outsideWriteLoginRank(input, cm, n); lr == 0 {
+			g.liveHasOwnInCands = true
+		}
+		var mockNC *util.NoiseChecker
+		if len(cm.Noise) > 0 {
+			mockNC = util.NewNoiseChecker(cm.Noise)
+		}
+		for hk, rv := range cm.Spec.HTTPReq.Header {
+			lk := strings.ToLower(hk)
+			if !isOutsideWriteCredentialHeader(lk) || isNoise(lk) {
+				continue
+			}
+			rv = strings.TrimSpace(rv)
+			if rv == "" || authid.IsMasked(rv) {
+				continue
+			}
+			ident := ""
+			if rid, rk := authid.IdentityRecorded(rv, mockNC); rk != authid.KindUnknown && rk != authid.KindOpaque && rid != "" {
+				ident = string(rk) + ":" + rid
+			} else if ru := models.ReadableLoginUser(lk, rv); ru != "" {
+				ident = ru
+			}
+			if ident == "" {
+				continue
+			}
+			if seenByHdr[lk] == nil {
+				seenByHdr[lk] = make(map[string]struct{}, 2)
+			}
+			seenByHdr[lk][ident] = struct{}{}
+			if len(seenByHdr[lk]) >= 2 {
+				g.multiUserCands = true
+			}
+		}
+	}
+	return g
+}
+
+// blocksDiffReadable reports whether an outside-of-test changed write whose
+// readable login differs from candidate m (outsideWriteLoginRank >= 2) must be
+// refused. An unseen CI login on a single-login route is permitted (ranked
+// below same-login candidates with a notice); any login that has a recording
+// of its own on this host, any multi-user route, or any call after the
+// recorded login was already seen live in this replay stays refused.
+func (g *outsideWriteReadableLoginGuard) blocksDiffReadable(m *models.Mock) bool {
+	if g == nil || m == nil || m.Spec.HTTPReq == nil {
+		return true
+	}
+	if g.liveHasOwnInCands || g.multiUserCands {
+		return true
+	}
+	recHost := recordedDestination(m).host
+	if g.loginWallIdx != nil {
+		for lk, lv := range g.liveH {
+			if !isOutsideWriteCredentialHeader(lk) || g.isNoise(lk) {
+				continue
+			}
+			if g.loginWallIdx.HasReadableUser(g.loginHost, lk, lv) {
+				return true
+			}
+			if recHost != "" && recHost != g.loginHost && g.loginWallIdx.HasReadableUser(recHost, lk, lv) {
+				return true
+			}
+			if norm := models.NormalizeLoginWallValue(lk, lv); norm != "" {
+				if g.loginWallIdx.HasValue(g.loginHost, lk, norm) {
+					return true
+				}
+				if recHost != "" && recHost != g.loginHost && g.loginWallIdx.HasValue(recHost, lk, norm) {
+					return true
+				}
+			}
+		}
+	}
+	if g.oneLoginTr != nil && g.oneLoginTr.hasSeenRecordedLoginLive(g.loginHost, g.liveH, m, g.loginWallIdx, g.isNoise) {
+		return true
+	}
+	return false
+}
+
 func destHostnameOnly(d destination) string {
 	h := strings.ToLower(strings.TrimSpace(d.host))
 	if h == "" {
@@ -7840,12 +8267,21 @@ func destHostnameOnly(d destination) string {
 	return strings.Trim(h, "[]")
 }
 
-func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock, targetHost string) bool {
-	if targetHost == "" {
+func sameOutsideHostPort(a, b destination) bool {
+	if sameDestination(a, b) {
+		return true
+	}
+	ah := strings.ToLower(strings.TrimSpace(a.host))
+	bh := strings.ToLower(strings.TrimSpace(b.host))
+	return ah != "" && bh != "" && ah == bh
+}
+
+func recordedSetHasDestination(mockDb integrations.MockMemDb, cands []*models.Mock, target destination) bool {
+	if strings.TrimSpace(target.host) == "" {
 		return false
 	}
 	for _, m := range cands {
-		if m != nil && destHostnameOnly(recordedDestination(m)) == targetHost {
+		if m != nil && sameOutsideHostPort(target, recordedDestination(m)) {
 			return true
 		}
 	}
@@ -7858,7 +8294,7 @@ func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock,
 		if err != nil || m == nil || m.Kind != models.HTTP {
 			return true
 		}
-		if destHostnameOnly(recordedDestination(m)) == targetHost {
+		if sameOutsideHostPort(target, recordedDestination(m)) {
 			found = true
 			return false
 		}
@@ -7872,7 +8308,7 @@ func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock,
 		if err != nil || m == nil {
 			return true
 		}
-		if destHostnameOnly(recordedDestination(m)) == targetHost {
+		if sameOutsideHostPort(target, recordedDestination(m)) {
 			found = true
 			return false
 		}
@@ -7883,7 +8319,7 @@ func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock,
 	}
 	if sess, err := mockDb.GetSessionMocks(); err == nil {
 		for _, m := range sess {
-			if m != nil && m.Kind == models.HTTP && destHostnameOnly(recordedDestination(m)) == targetHost {
+			if m != nil && m.Kind == models.HTTP && sameOutsideHostPort(target, recordedDestination(m)) {
 				return true
 			}
 		}
@@ -7891,14 +8327,14 @@ func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock,
 	return false
 }
 
-// outsideWriteHostTier checks hostname compatibility for outside-of-test
+// outsideWriteHostTier checks destination compatibility for outside-of-test
 // changed writes while remaining port-tolerant for ephemeral/testcontainer
-// ports:
+// ports on the same hostname:
 //
 //	 0 = exact same destination (host:port)
 //	 1 = same hostname, different port (ephemeral/container port)
-//	 2 = different hostname where live hostname occurs nowhere in recording (CI host rename)
-//	-1 = different hostname where live hostname exists elsewhere in recording (refused)
+//	 2 = different hostname where live host:port occurs nowhere in recording (CI host rename)
+//	-1 = different hostname where live host:port exists elsewhere in recording (refused)
 func outsideWriteHostTier(live destination, m *models.Mock, liveHostKnownInSet bool) int {
 	recDest := recordedDestination(m)
 	if sameDestination(live, recDest) {
@@ -7934,16 +8370,88 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	if len(cands) == 0 {
 		return nil
 	}
+	// Row 118: if an exact byte-equal recording exists anywhere in the full
+	// recorded set while none of the current changed-write candidates is
+	// byte-equal, refuse to serve an unrelated outside recording.
+	if len(h.byteEqualBodyMatches(input.body, cands)) == 0 || len(input.body) == 0 {
+		if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
+			hasExactInCands := false
+			livePath := normalizeExactPath(input.url.Path)
+			liveQuery := input.url.Query()
+			for _, m := range cands {
+				if m == nil || m.Spec.HTTPReq == nil {
+					continue
+				}
+				if mp, okP := recordedURLPath(m.Spec.HTTPReq.URL); okP && normalizeExactPath(mp) == livePath &&
+					bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) &&
+					recordedQueryEqual(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams, liveQuery) {
+					hasExactInCands = true
+					break
+				}
+			}
+			if !hasExactInCands {
+				return nil
+			}
+		}
+	}
 	windows, _ := mockDb.(integrations.TestWindows)
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
 	servedTracker := servedInReplayFor(mockDb)
-	liveHostOnly := destHostnameOnly(live)
-	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
+	liveHostKnown := recordedSetHasDestination(mockDb, cands, live)
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
-	livePersonKnownInCands := mockSliceHasPerson(cands, livePerson)
+	livePersonKnownInCands := false
+	var structEligible []*models.Mock
+	for _, m := range cands {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
+			continue
+		}
+		if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
+			continue
+		}
+		if !outsideWriteTenantHeadersMatch(input, m, n) {
+			continue
+		}
+		structEligible = append(structEligible, m)
+		if livePerson != "" && h.cachedMockPerson(m) == livePerson {
+			livePersonKnownInCands = true
+		}
+	}
+	if len(structEligible) > 0 && h.isMaskedBodySignInIndistinguishable(input, structEligible) {
+		// When an obfuscated recording masks every candidate's body sign-in
+		// token so the recording cannot distinguish who is who, compare
+		// non-token fields via strictDiff first so distinct request kinds
+		// never collapse onto an earlier unrelated recording; break equal-diff
+		// ties by host compatibility and earliest recorded order.
+		type maskedRank struct {
+			mock      *models.Mock
+			hostTier  int
+			diffCount int
+		}
+		ranked := make([]maskedRank, 0, len(structEligible))
+		for _, m := range structEligible {
+			ranked = append(ranked, maskedRank{
+				mock:      m,
+				hostTier:  outsideWriteHostTier(live, m, liveHostKnown),
+				diffCount: len(strictDiff(ctx, input, live, m, n)),
+			})
+		}
+		sort.SliceStable(ranked, func(i, j int) bool {
+			if ranked[i].hostTier != ranked[j].hostTier {
+				return ranked[i].hostTier < ranked[j].hostTier
+			}
+			if ranked[i].diffCount != ranked[j].diffCount {
+				return ranked[i].diffCount < ranked[j].diffCount
+			}
+			return recordedBefore(ranked[i].mock, ranked[j].mock)
+		})
+		return []*models.Mock{ranked[0].mock}
+	}
 
 	type candRank struct {
 		mock         *models.Mock
@@ -7954,6 +8462,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		diffCount    int
 		noticeFields []string
 	}
+	var readableLoginGuard *outsideWriteReadableLoginGuard
 	eligible := make([]candRank, 0, len(cands))
 	for _, m := range cands {
 		if m == nil {
@@ -7977,14 +8486,19 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		}
 		lr, changedLogins := outsideWriteLoginRank(input, m, n)
 		if lr >= 2 {
-			continue
+			if readableLoginGuard == nil {
+				readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, nil, nil)
+			}
+			if readableLoginGuard.blocksDiffReadable(m) {
+				continue
+			}
 		}
 		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
 			continue
 		}
 		pr := 0
 		if livePerson != "" && m.Spec.HTTPReq != nil {
-			cp := models.RequestPersonIdentity(m.Spec.HTTPReq.Header, string(recordedBody(m.Spec.HTTPReq)))
+			cp := h.cachedMockPerson(m)
 			if livePersonKnownInCands && cp != "" && cp != livePerson {
 				continue
 			}
@@ -8013,14 +8527,14 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		return nil
 	}
 	sort.SliceStable(eligible, func(i, j int) bool {
+		if eligible[i].hostTier != eligible[j].hostTier {
+			return eligible[i].hostTier < eligible[j].hostTier
+		}
 		if eligible[i].personRank != eligible[j].personRank {
 			return eligible[i].personRank < eligible[j].personRank
 		}
 		if eligible[i].workloadRank != eligible[j].workloadRank {
 			return eligible[i].workloadRank < eligible[j].workloadRank
-		}
-		if eligible[i].hostTier != eligible[j].hostTier {
-			return eligible[i].hostTier < eligible[j].hostTier
 		}
 		if eligible[i].loginRank != eligible[j].loginRank {
 			return eligible[i].loginRank < eligible[j].loginRank
@@ -8246,7 +8760,7 @@ func isOutsideWriteProtectedBodyKey(diffPath string) bool {
 //	    receipt (empty body or "{}").
 //
 // Otherwise it returns nil (refuse).
-func outsideWriteDynamicPathSegmentsOK(recPath, livePath string) bool {
+func outsideWriteDynamicPathSegmentsOK(recPath, livePath string, opts dynamicval.Options) bool {
 	rs := strings.Split(strings.Trim(recPath, "/"), "/")
 	ls := strings.Split(strings.Trim(livePath, "/"), "/")
 	if len(rs) != len(ls) || len(rs) == 0 {
@@ -8258,6 +8772,12 @@ func outsideWriteDynamicPathSegmentsOK(recPath, livePath string) bool {
 			continue
 		}
 		changed = true
+		if v, isCal := matchHTTPDatedPathSegment(rs[i], ls[i], opts); isCal {
+			if v == dynamicval.VerdictDifferent {
+				return false
+			}
+			continue
+		}
 		if isClockDateOrTimeToken(rs[i]) && isClockDateOrTimeToken(ls[i]) {
 			continue
 		}
@@ -8539,15 +9059,58 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	if len(cands) == 0 || input == nil || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
+	if len(h.byteEqualBodyMatches(input.body, cands)) == 0 || len(input.body) == 0 {
+		if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
+			hasExactInCands := false
+			livePath := normalizeExactPath(input.url.Path)
+			liveQuery := input.url.Query()
+			for _, m := range cands {
+				if m == nil || m.Spec.HTTPReq == nil {
+					continue
+				}
+				if mp, okP := recordedURLPath(m.Spec.HTTPReq.URL); okP && normalizeExactPath(mp) == livePath &&
+					bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) &&
+					recordedQueryEqual(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams, liveQuery) {
+					hasExactInCands = true
+					break
+				}
+			}
+			if !hasExactInCands {
+				return nil
+			}
+		}
+	}
 	windows, _ := mockDb.(integrations.TestWindows)
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
-	liveHostOnly := destHostnameOnly(live)
-	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
+	liveHostKnown := recordedSetHasDestination(mockDb, cands, live)
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
-	livePersonKnownInCands := mockSliceHasPerson(cands, livePerson)
+	livePersonKnownInCands := false
+	if livePerson != "" {
+		for _, m := range cands {
+			if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
+				continue
+			}
+			if string(m.Spec.HTTPReq.Method) != input.method {
+				continue
+			}
+			if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
+				continue
+			}
+			if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
+				continue
+			}
+			if !outsideWriteTenantHeadersMatch(input, m, n) {
+				continue
+			}
+			if h.cachedMockPerson(m) == livePerson {
+				livePersonKnownInCands = true
+				break
+			}
+		}
+	}
 
 	type fitEntry struct {
 		mock         *models.Mock
@@ -8558,6 +9121,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		workloadRank int
 		loginOnly    bool
 	}
+	var readableLoginGuard *outsideWriteReadableLoginGuard
 	fitting := make([]fitEntry, 0, len(cands))
 	for _, m := range cands {
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
@@ -8578,14 +9142,19 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		}
 		lr, _ := outsideWriteLoginRank(input, m, n)
 		if lr >= 2 {
-			continue
+			if readableLoginGuard == nil {
+				readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, nil, nil)
+			}
+			if readableLoginGuard.blocksDiffReadable(m) {
+				continue
+			}
 		}
 		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
 			continue
 		}
 		pr := 0
 		if livePerson != "" {
-			cp := models.RequestPersonIdentity(m.Spec.HTTPReq.Header, string(recordedBody(m.Spec.HTTPReq)))
+			cp := h.cachedMockPerson(m)
 			if livePersonKnownInCands && cp != "" && cp != livePerson {
 				continue
 			}
@@ -8601,7 +9170,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			rawMock.Noise = nil
 			rawMock.Spec.ReqBodyNoise = nil
 			rawMock.Spec.Clocks = nil
-			rawDiffs := strictDiff(ctx, input, live, rawMock, strictNoise{})
+			rawDiffs := strictDiff(ctx, input, live, rawMock, strictNoise{header: n.header, headerPats: n.headerPats})
 			if outsideWriteIsLoginOnlyRepeat(input, rawMock, rawDiffs) {
 				loginOnly = true
 				diffs = rawDiffs
@@ -8632,7 +9201,11 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			}
 			if d.diff.Path == "path" && pureReceipt && input.url != nil {
 				recPath, _ := recordedStrictURL(m)
-				if outsideWriteDynamicPathSegmentsOK(recPath, input.url.Path) {
+				pathOpts := dynamicval.Options{
+					RecordedAt: recordedTimestampOf(m),
+					Now:        integrations.AppClockNow(mockDb, time.Now()),
+				}
+				if outsideWriteDynamicPathSegmentsOK(recPath, input.url.Path, pathOpts) {
 					continue
 				}
 			}
@@ -8685,7 +9258,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	if livePerson != "" && len(fitting) > 1 {
 		candPersons := make([]string, len(fitting))
 		for i, fe := range fitting {
-			candPersons[i] = models.RequestPersonIdentity(fe.mock.Spec.HTTPReq.Header, string(recordedBody(fe.mock.Spec.HTTPReq)))
+			candPersons[i] = h.cachedMockPerson(fe.mock)
 		}
 		if idxs, matched := models.FilterPersonCandidates(livePerson, candPersons); matched && len(idxs) > 0 {
 			filtered := make([]fitEntry, 0, len(idxs))
@@ -8699,14 +9272,14 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if fitting[i].loginOnly != fitting[j].loginOnly {
 			return fitting[i].loginOnly
 		}
+		if fitting[i].hostTier != fitting[j].hostTier {
+			return fitting[i].hostTier < fitting[j].hostTier
+		}
 		if fitting[i].personRank != fitting[j].personRank {
 			return fitting[i].personRank < fitting[j].personRank
 		}
 		if fitting[i].workloadRank != fitting[j].workloadRank {
 			return fitting[i].workloadRank < fitting[j].workloadRank
-		}
-		if fitting[i].hostTier != fitting[j].hostTier {
-			return fitting[i].hostTier < fitting[j].hostTier
 		}
 		if fitting[i].loginRank != fitting[j].loginRank {
 			return fitting[i].loginRank < fitting[j].loginRank
@@ -8734,22 +9307,73 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	return picked
 }
 
-func mockSliceHasPerson(cands []*models.Mock, livePerson string) bool {
-	if livePerson == "" {
-		return false
-	}
-	for _, m := range cands {
-		if m == nil || m.Spec.HTTPReq == nil {
-			continue
-		}
-		if models.RequestPersonIdentity(m.Spec.HTTPReq.Header, string(recordedBody(m.Spec.HTTPReq))) == livePerson {
-			return true
-		}
-	}
-	return false
+var mockPersonHashSeed = maphash.MakeSeed()
+
+type mockPersonCacheEntry struct {
+	bodyLen  int
+	bodyHash uint64
+	authHash uint64
+	person   string
 }
 
-func filterMocksByRequestPerson(input *req, fits []*models.Mock) ([]*models.Mock, bool) {
+type mockPersonCache struct {
+	mu sync.RWMutex
+	m  map[string]mockPersonCacheEntry
+}
+
+func mockAuthHeaderValue(headers map[string]string) string {
+	for k, v := range headers {
+		if strings.EqualFold(k, "authorization") || strings.EqualFold(k, ":authorization") {
+			return v
+		}
+	}
+	return ""
+}
+
+func hashPersonString(s string) uint64 {
+	var hh maphash.Hash
+	hh.SetSeed(mockPersonHashSeed)
+	_, _ = hh.WriteString(s)
+	return hh.Sum64()
+}
+
+func (h *HTTP) cachedMockPerson(m *models.Mock) string {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return ""
+	}
+	req := m.Spec.HTTPReq
+	if req.BodyUndecoded || h == nil || m.Name == "" {
+		return models.RequestPersonIdentity(req.Header, string(recordedBody(req)))
+	}
+	bodyLen := len(req.Body)
+	bodyHash := hashPersonString(req.Body)
+	authHash := hashPersonString(mockAuthHeaderValue(req.Header))
+	h.personCache.mu.RLock()
+	if e, ok := h.personCache.m[m.Name]; ok && e.bodyLen == bodyLen && e.bodyHash == bodyHash && e.authHash == authHash {
+		h.personCache.mu.RUnlock()
+		return e.person
+	}
+	h.personCache.mu.RUnlock()
+
+	person := models.RequestPersonIdentity(req.Header, req.Body)
+
+	h.personCache.mu.Lock()
+	if h.personCache.m == nil {
+		h.personCache.m = make(map[string]mockPersonCacheEntry, 64)
+	} else if len(h.personCache.m) >= 8192 {
+		clear(h.personCache.m)
+	}
+	h.personCache.m[m.Name] = mockPersonCacheEntry{
+		bodyLen:  bodyLen,
+		bodyHash: bodyHash,
+		authHash: authHash,
+		person:   person,
+	}
+	h.personCache.mu.Unlock()
+	return person
+}
+
+func (h *HTTP) filterMocksByRequestPerson(input *req, fits []*models.Mock) ([]*models.Mock, bool) {
 	if input == nil || len(fits) <= 1 {
 		return fits, false
 	}
@@ -8759,9 +9383,7 @@ func filterMocksByRequestPerson(input *req, fits []*models.Mock) ([]*models.Mock
 	}
 	candPersons := make([]string, len(fits))
 	for i, m := range fits {
-		if m != nil && m.Spec.HTTPReq != nil {
-			candPersons[i] = models.RequestPersonIdentity(m.Spec.HTTPReq.Header, string(recordedBody(m.Spec.HTTPReq)))
-		}
+		candPersons[i] = h.cachedMockPerson(m)
 	}
 	idxs, matched := models.FilterPersonCandidates(livePerson, candPersons)
 	if !matched || len(idxs) == 0 {
@@ -8774,22 +9396,118 @@ func filterMocksByRequestPerson(input *req, fits []*models.Mock) ([]*models.Mock
 	return out, true
 }
 
-func outsideWorkloadBodyClaimDiffs(input *req, m *models.Mock) int {
-	if input == nil || m == nil || m.Spec.HTTPReq == nil {
-		return 0
+// isMaskedBodySignInIndistinguishable reports whether input carries a readable
+// non-workload sign-in body token (for example OBO assertion or Google
+// credential) while every matching recording in fits had its token masked by
+// obfuscation noise so the recording cannot distinguish who is who.
+func (h *HTTP) isMaskedBodySignInIndistinguishable(input *req, fits []*models.Mock) bool {
+	if input == nil || len(input.body) == 0 || len(fits) == 0 {
+		return false
 	}
-	liveTok, okL := models.ExtractBodyTokenJWT(string(input.body))
+	tok, ok := models.ExtractBodyTokenJWT(string(input.body))
+	if !ok || models.ReadableTokenPerson(tok) == "" {
+		return false
+	}
+	for _, m := range fits {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return false
+		}
+		if len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 {
+			return false
+		}
+		if h.cachedMockPerson(m) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func earliestRecordedSameDest(live destination, fits []*models.Mock) []*models.Mock {
+	var sameDest []*models.Mock
+	for _, m := range fits {
+		if m != nil && sameDestination(live, recordedDestination(m)) {
+			sameDest = append(sameDest, m)
+		}
+	}
+	pool := fits
+	if len(sameDest) > 0 {
+		pool = sameDest
+	}
+	out := append(make([]*models.Mock, 0, len(pool)), pool...)
+	sort.SliceStable(out, func(i, j int) bool { return recordedBefore(out[i], out[j]) })
+	return out
+}
+
+func extractLiveWorkloadToken(input *req) (string, bool) {
+	if input == nil {
+		return "", false
+	}
+	if tok, ok := models.ExtractBodyTokenJWT(string(input.body)); ok {
+		if _, isWL := models.WorkloadTokenSubject(tok); isWL {
+			return tok, true
+		}
+	}
+	for k, vs := range input.header {
+		if strings.EqualFold(k, "authorization") && len(vs) > 0 {
+			if _, isWL := models.WorkloadTokenSubject(vs[0]); isWL {
+				return vs[0], true
+			}
+		}
+	}
+	return "", false
+}
+
+func extractRecordedWorkloadToken(m *models.Mock) (string, bool) {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return "", false
+	}
+	if tok, ok := models.ExtractBodyTokenJWT(string(recordedBody(m.Spec.HTTPReq))); ok {
+		if _, isWL := models.WorkloadTokenSubject(tok); isWL {
+			return tok, true
+		}
+	}
+	if auth := mockAuthHeaderValue(m.Spec.HTTPReq.Header); auth != "" {
+		if _, isWL := models.WorkloadTokenSubject(auth); isWL {
+			return auth, true
+		}
+	}
+	return "", false
+}
+
+func outsideWorkloadBodyClaimDiffs(input *req, m *models.Mock) int {
+	liveTok, okL := extractLiveWorkloadToken(input)
 	if !okL {
 		return 0
 	}
-	if _, isWL := models.WorkloadTokenSubject(liveTok); !isWL {
-		return 0
-	}
-	recTok, okR := models.ExtractBodyTokenJWT(string(recordedBody(m.Spec.HTTPReq)))
+	recTok, okR := extractRecordedWorkloadToken(m)
 	if !okR || !models.BothWorkloadTokens(recTok, liveTok) {
 		return 4
 	}
 	return countWorkloadTokenClaimDiffs(recTok, liveTok)
+}
+
+func narrowMocksByWorkloadSA(input *req, cands []*models.Mock) []*models.Mock {
+	if len(cands) <= 1 {
+		return cands
+	}
+	if _, ok := extractLiveWorkloadToken(input); !ok {
+		return cands
+	}
+	bestDiff := -1
+	var best []*models.Mock
+	for _, m := range cands {
+		d := outsideWorkloadBodyClaimDiffs(input, m)
+		if bestDiff < 0 || d < bestDiff {
+			bestDiff = d
+			best = []*models.Mock{m}
+		} else if d == bestDiff {
+			best = append(best, m)
+		}
+	}
+	if len(best) > 0 {
+		return best
+	}
+	return cands
 }
 
 // statesHTTPLifetimes reports whether the recording being replayed states its

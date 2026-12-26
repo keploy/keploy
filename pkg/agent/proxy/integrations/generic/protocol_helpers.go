@@ -204,7 +204,187 @@ func genericColdCacheKeysFromRaw(raw []byte) []string {
 			keys = append(keys, sha256HexKey("g:ldap:", norm))
 		}
 	}
+	// ClickHouse Native read Query / Hello / Ping with per-run client metadata
+	// (query_id, addr:port, OS user, hostname) stripped.
+	if norm, ok := normalizeClickHouseQueryForColdCache(raw); ok {
+		keys = append(keys, sha256HexKey("g:ch:", norm))
+	}
+	// Neo4j Bolt PackStream RUN/BEGIN with driver bookmarks stripped.
+	if norm, ok := normalizeBoltBookmarksForColdCache(raw); ok {
+		keys = append(keys, sha256HexKey("g:bolt:", norm))
+	}
+	// SQL Server MS-TDS Login7 (0x10) with per-run client metadata blanked or
+	// read-only SQL_BATCH (0x01) with connection-reset status bits cleared.
+	if norm, ok := normalizeTDSForColdCache(raw); ok {
+		keys = append(keys, sha256HexKey("g:tds:", norm))
+	}
+	// Binary memcached GET/GetQ/GetK/GetKQ (0x80) with 4-byte opaque counter
+	// bytes 12..15 zeroed while keeping opcode, key, extras, and vbucket exact.
+	if norm, ok := normalizeMemcachedBinaryReadForColdCache(raw); ok {
+		keys = append(keys, sha256HexKey("g:mcbin:", norm))
+	}
 	return keys
+}
+
+// normalizeMemcachedBinaryReadForColdCache produces a canonical copy of a
+// binary memcached Get (0x00), GetQ (0x09), GetK (0x0c), or GetKQ (0x0d)
+// request packet with the 4-byte opaque counter (bytes 12..15) zeroed so
+// cross-test and repeated reads with new opaque values match deterministically
+// while different keys stay refused.
+func normalizeMemcachedBinaryReadForColdCache(raw []byte) ([]byte, bool) {
+	if len(raw) < 24 || raw[0] != 0x80 {
+		return nil, false
+	}
+	switch raw[1] {
+	case 0x00, 0x09, 0x0c, 0x0d:
+	default:
+		return nil, false
+	}
+	bodyLen := int(binary.BigEndian.Uint32(raw[8:12]))
+	if bodyLen < 0 || 24+bodyLen != len(raw) {
+		return nil, false
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	clear(out[12:16])
+	return out, true
+}
+
+// normalizeTDSForColdCache produces a canonical byte representation for:
+//   - MS-TDS Login7 (0x10): ClientPID, ClientTimeZone, ClientID (MAC),
+//     HostName, and Extension offset blanked, or
+//   - read-only MS-TDS SQL_BATCH (0x01) / RPC (0x03) / Transaction Manager
+//     Request (0x0e): header status reset bits 0x08 (RESETCONNECTION) and
+//     0x10 (RESETCONNECTIONSKIPTRAN) cleared while preserving packet type
+//     raw[0] so reused-connection calls (0x09) match fresh ones (0x01).
+func normalizeTDSForColdCache(raw []byte) ([]byte, bool) {
+	if len(raw) < 16 {
+		return nil, false
+	}
+	if raw[0] == 0x10 {
+		return normalizeTDSLogin7ForColdCache(raw)
+	}
+	if raw[0] == 0x01 || raw[0] == 0x03 || raw[0] == 0x0e {
+		return normalizeTDSBatchReadForColdCache(raw)
+	}
+	return nil, false
+}
+
+func normalizeTDSBatchReadForColdCache(raw []byte) ([]byte, bool) {
+	if len(raw) < 16 || (raw[0] != 0x01 && raw[0] != 0x03 && raw[0] != 0x0e) ||
+		raw[4] != 0x00 || raw[5] != 0x00 || raw[7] != 0x00 || (raw[1]&^0x1b) != 0 {
+		return nil, false
+	}
+	pktLen := int(binary.BigEndian.Uint16(raw[2:4]))
+	if pktLen < 16 || pktLen != len(raw) {
+		return nil, false
+	}
+	if raw[0] != 0x0e && !isTDSSelectReadRequest(raw) {
+		// Also normalize reset bits on sp_execute (ProcID 12) so cross-test
+		// cold-cache lookups work when isKnownPreparedSelectExecute proves the
+		// handle was prepared from a SELECT on the same recorded connection.
+		if _, okExec := parseTDSExecuteHandleFromRequest(raw); !okExec {
+			return nil, false
+		}
+	}
+	out := make([]byte, 5+len(raw))
+	copy(out[0:5], "TDS1\x00")
+	copy(out[5:], raw)
+	out[5+1] &^= 0x18 // clear RESETCONNECTION (0x08) and RESETCONNECTIONSKIPTRAN (0x10)
+	return out, true
+}
+
+// normalizeTDSLogin7ForColdCache produces a canonical byte representation of
+// an MS-TDS Login7 (0x10) packet with per-run ClientPID, ClientTimeZone,
+// ClientID (MAC), HostName, and the absolute Extension offset blanked while
+// preserving UserName, Password, AppName, ServerName, CltIntName, Language,
+// Database, SSPI, AtchDBFile, and ChangePassword byte-for-byte.
+func normalizeTDSLogin7ForColdCache(raw []byte) ([]byte, bool) {
+	if len(raw) < 8+86 || raw[0] != 0x10 || raw[4] != 0x00 || raw[5] != 0x00 || raw[7] != 0x00 || (raw[1]&^0x1b) != 0 {
+		return nil, false
+	}
+	pktLen := int(binary.BigEndian.Uint16(raw[2:4]))
+	if pktLen < 8+86 || pktLen > len(raw) || (raw[1]&0x01 != 0 && pktLen != len(raw)) {
+		return nil, false
+	}
+	body := raw[8:pktLen]
+	loginLen := int(binary.LittleEndian.Uint32(body[0:4]))
+	if loginLen < 86 || loginLen > len(body) {
+		return nil, false
+	}
+	var buf bytes.Buffer
+	buf.Grow(loginLen + 32)
+	buf.WriteString("TDS7\x00")
+	// Fixed header fields except Length (0..4), ClientPID (16..20),
+	// ClientTimeZone (28..32), and ClientID MAC (72..78).
+	buf.Write(body[4:16])  // TDSVersion, PacketSize, ClientProgVer
+	buf.Write(body[20:28]) // ConnectionID, OptionFlags1..3
+	buf.Write(body[32:36]) // ClientLCID
+
+	var tmp [binary.MaxVarintLen64]byte
+	minNonZeroOff := loginLen
+	appendSlot := func(tag byte, offPos int, byteUnits bool) bool {
+		off := int(binary.LittleEndian.Uint16(body[offPos : offPos+2]))
+		cnt := int(binary.LittleEndian.Uint16(body[offPos+2 : offPos+4]))
+		nBytes := cnt
+		if !byteUnits {
+			nBytes = cnt * 2
+		}
+		if nBytes == 0 {
+			buf.WriteByte(tag)
+			buf.WriteByte(0)
+			return true
+		}
+		if off < 86 || off+nBytes > loginLen {
+			return false
+		}
+		if off < minNonZeroOff {
+			minNonZeroOff = off
+		}
+		buf.WriteByte(tag)
+		n := binary.PutUvarint(tmp[:], uint64(nBytes))
+		buf.Write(tmp[:n])
+		buf.Write(body[off : off+nBytes])
+		return true
+	}
+	// Validate HostName (slot 36) and Extension pointer (slot 56) bounds
+	// without writing them: HostName varies per container and the 4-byte
+	// Extension slot holds an absolute offset that shifts with HostName length.
+	for _, skip := range []struct {
+		pos       int
+		byteUnits bool
+	}{{36, false}, {56, true}} {
+		sOff := int(binary.LittleEndian.Uint16(body[skip.pos : skip.pos+2]))
+		sCnt := int(binary.LittleEndian.Uint16(body[skip.pos+2 : skip.pos+4]))
+		if !skip.byteUnits {
+			sCnt *= 2
+		}
+		if sCnt > 0 {
+			if sOff < 86 || sOff+sCnt > loginLen {
+				return nil, false
+			}
+			if sOff < minNonZeroOff {
+				minNonZeroOff = sOff
+			}
+		}
+	}
+	if !appendSlot('U', 40, false) || // UserName
+		!appendSlot('P', 44, false) || // Password
+		!appendSlot('A', 48, false) || // AppName
+		!appendSlot('S', 52, false) || // ServerName
+		!appendSlot('C', 60, false) || // CltIntName
+		!appendSlot('L', 64, false) || // Language
+		!appendSlot('D', 68, false) || // Database
+		!appendSlot('I', 78, true) || // SSPI
+		!appendSlot('F', 82, false) { // AtchDBFile
+		return nil, false
+	}
+	if loginLen >= 94 && minNonZeroOff >= 94 {
+		if !appendSlot('X', 86, false) { // ChangePassword
+			return nil, false
+		}
+	}
+	return buf.Bytes(), true
 }
 
 func normalizeLDAPMessageID(raw []byte) ([]byte, bool) {
@@ -308,6 +488,10 @@ func tryMatchColdCacheRead(
 	if op, okOp := parseLDAPBERRequestOp(liveRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
 		liveLDAPNorm, hasLiveLDAPNorm = normalizeLDAPMessageID(liveRaw)
 	}
+	liveCHNorm, hasLiveCHNorm := normalizeClickHouseQueryForColdCache(liveRaw)
+	liveBoltNorm, hasLiveBoltNorm := normalizeBoltBookmarksForColdCache(liveRaw)
+	liveTDSNorm, hasLiveTDSNorm := normalizeTDSForColdCache(liveRaw)
+	liveMCBinNorm, hasLiveMCBinNorm := normalizeMemcachedBinaryReadForColdCache(liveRaw)
 
 	var matchedResp []models.Payload
 	var matchedName, matchedOwner string
@@ -360,6 +544,26 @@ func tryMatchColdCacheRead(
 		if !matched && hasLiveLDAPNorm {
 			if recLDAPNorm, okL := normalizeLDAPMessageID(recRaw); okL {
 				matched = bytes.Equal(recLDAPNorm, liveLDAPNorm)
+			}
+		}
+		if !matched && hasLiveCHNorm && !baseOpts.MockReplay {
+			if recCHNorm, okCH := normalizeClickHouseQueryForColdCache(recRaw); okCH {
+				matched = bytes.Equal(recCHNorm, liveCHNorm)
+			}
+		}
+		if !matched && hasLiveBoltNorm {
+			if recBoltNorm, okB := normalizeBoltBookmarksForColdCache(recRaw); okB {
+				matched = bytes.Equal(recBoltNorm, liveBoltNorm)
+			}
+		}
+		if !matched && hasLiveTDSNorm {
+			if recTDSNorm, okT := normalizeTDSForColdCache(recRaw); okT {
+				matched = bytes.Equal(recTDSNorm, liveTDSNorm)
+			}
+		}
+		if !matched && hasLiveMCBinNorm {
+			if recMCBinNorm, okM := normalizeMemcachedBinaryReadForColdCache(recRaw); okM {
+				matched = bytes.Equal(recMCBinNorm, liveMCBinNorm)
 			}
 		}
 		if !matched {
@@ -1528,28 +1732,13 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 	}
 	if allLiveNoReply && mockDb != nil && !hasUnusedOwnPublish("") {
 		root := unwrapGenericRootDB(mockDb)
-		usedWhole := false
-		if whole, err := integrations.RangeAllRecordedSet(root, func(_ string, load func() (*models.Mock, error)) bool {
-			m, lerr := load()
-			if lerr != nil || m == nil || m.Kind != models.GENERIC {
-				return true
-			}
-			if m.Name != "" && echo.isWholeOwnConsumed(echoEpoch, m.Name) {
-				return true
+		for _, m := range echo.getCrossTestNoReplyPublishes(echoEpoch, root) {
+			if m == nil || (m.Name != "" && echo.isWholeOwnConsumed(echoEpoch, m.Name)) {
+				continue
 			}
 			addCand(m, false, true)
-			return len(cands) < 128
-		}); err == nil && whole {
-			usedWhole = true
-		}
-		if !usedWhole {
-			if rbr, okRBR := root.(integrations.RecordedBeforeReader); okRBR {
-				_ = rbr.RangeRecordedBefore(time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), func(m *models.Mock) bool {
-					if m != nil && m.Kind == models.GENERIC && (m.Name == "" || !echo.isWholeOwnConsumed(echoEpoch, m.Name)) {
-						addCand(m, false, true)
-					}
-					return len(cands) < 128
-				})
+			if len(cands) >= 128 {
+				break
 			}
 		}
 	}
@@ -2253,12 +2442,27 @@ func fitIDMatchScore(recRaw, liveRaw []byte) int {
 //     SQL_BATCH/RPC UTF-16LE SELECT
 //   - AMQP 0-9-1 protocol header and connection/channel/queue setup
 func isGenericBinaryReadRequest(buf []byte, reqBuff [][]byte) bool {
+	// ClickHouse Native TCP Client::Ping is a single 0x04 byte (optionally
+	// preceded by a coalesced 0x00 Addendum byte after Hello).
+	chBuf := stripClickHouseLeadingAddendum(buf)
+	if len(chBuf) == 1 && chBuf[0] == 0x04 {
+		return true
+	}
 	// MQTT PINGREQ (2-byte fixed header 0xC0 0x00) is an idempotent keep-alive.
 	if len(buf) == 2 && buf[0] == 0xc0 && buf[1] == 0x00 {
 		return true
 	}
 	if len(buf) < 4 {
 		return false
+	}
+	// ClickHouse Native TCP Client::Hello (0x00) and read-only Client::Query (0x01).
+	if buf[0] == 0x00 && isClickHouseNativeHello(buf) {
+		return true
+	}
+	if len(chBuf) >= 20 && chBuf[0] == 0x01 {
+		if isClickHouseReadQueryPrefix(chBuf) {
+			return true
+		}
 	}
 	// 0. Neo4j Bolt handshake magic preamble (0x60 0x60 0xb0 0x17).
 	if bytes.HasPrefix(buf, []byte{0x60, 0x60, 0xb0, 0x17}) {
@@ -2361,12 +2565,13 @@ func isGenericBinaryReadRequest(buf []byte, reqBuff [][]byte) bool {
 		}
 	}
 	// 5. SQL Server TDS PreLogin (0x12), Login7 (0x10), Attention (0x06),
-	//    and SQL_BATCH (0x01) / RPC (0x03) with UTF-16LE SELECT.
+	//    Transaction Manager Request (0x0e: begin/commit/rollback tx), and
+	//    SQL_BATCH (0x01) / RPC (0x03) with UTF-16LE SELECT or SET/USE/tx-control.
 	//    Require MS-TDS header invariants (client SPID=0x0000, Window=0x00,
 	//    valid status flags, and exact length when EOM is set) so unrelated
-	//    binary/protobuf writes starting with 0x10/0x12/0x06 are never
+	//    binary/protobuf writes starting with 0x10/0x12/0x06/0x0e are never
 	//    misclassified as repeatable TDS handshakes.
-	if len(buf) >= 8 && (buf[0] == 0x12 || buf[0] == 0x10 || buf[0] == 0x06) &&
+	if len(buf) >= 8 && (buf[0] == 0x12 || buf[0] == 0x10 || buf[0] == 0x06 || buf[0] == 0x0e) &&
 		buf[4] == 0x00 && buf[5] == 0x00 && buf[7] == 0x00 && (buf[1]&^0x1b) == 0 {
 		pktLen := int(binary.BigEndian.Uint16(buf[2:4]))
 		if pktLen >= 8 && pktLen <= len(buf) && (buf[1]&0x01 == 0 || pktLen == len(buf)) {
@@ -2755,6 +2960,203 @@ func matchCypherStatement(sess *dynamicMatchSession, rCypher, lCypher string) ge
 	return appMadeVerdict()
 }
 
+func skipTDSAllHeaders(body []byte) []byte {
+	if len(body) >= 22 {
+		totalLen := int(binary.LittleEndian.Uint32(body[0:4]))
+		hdrLen := int(binary.LittleEndian.Uint32(body[4:8]))
+		hdrType := binary.LittleEndian.Uint16(body[8:10])
+		if totalLen >= 22 && totalLen < len(body) && hdrLen >= 4 && 4+hdrLen <= totalLen && hdrType >= 1 && hdrType <= 3 {
+			return body[totalLen:]
+		}
+	}
+	return body
+}
+
+// parseTDSRPCProcAndParams parses an MS-TDS RPC Request (0x03) packet header
+// and returns the well-known procedure ID (10=sp_executesql, 11=sp_prepare,
+// 12=sp_execute, 13=sp_prepexec) and the parameter stream slice following
+// OptionFlags.
+func parseTDSRPCProcAndParams(raw []byte) (procID uint16, params []byte, ok bool) {
+	if len(raw) < 16 || raw[0] != 0x03 || raw[4] != 0x00 || raw[5] != 0x00 || raw[7] != 0x00 || (raw[1]&^0x1b) != 0 {
+		return 0, nil, false
+	}
+	pktLen := int(binary.BigEndian.Uint16(raw[2:4]))
+	if pktLen < 16 || pktLen > len(raw) || (raw[1]&0x01 != 0 && pktLen != len(raw)) {
+		return 0, nil, false
+	}
+	rpcBody := skipTDSAllHeaders(raw[8:pktLen])
+	if len(rpcBody) < 6 {
+		return 0, nil, false
+	}
+	nameLen := binary.LittleEndian.Uint16(rpcBody[0:2])
+	if nameLen == 0xffff {
+		return binary.LittleEndian.Uint16(rpcBody[2:4]), rpcBody[6:], true
+	}
+	if nameLen == 0 || nameLen > 64 {
+		return 0, nil, false
+	}
+	endName := 2 + int(nameLen)*2
+	if endName+2 > len(rpcBody) {
+		return 0, nil, false
+	}
+	var sb strings.Builder
+	sb.Grow(int(nameLen))
+	for i := 2; i < endName; i += 2 {
+		if rpcBody[i+1] != 0 || rpcBody[i] < 0x20 || rpcBody[i] > 0x7e {
+			return 0, nil, false
+		}
+		sb.WriteByte(rpcBody[i])
+	}
+	switch strings.ToLower(sb.String()) {
+	case "sp_executesql":
+		return 10, rpcBody[endName+2:], true
+	case "sp_prepare":
+		return 11, rpcBody[endName+2:], true
+	case "sp_execute":
+		return 12, rpcBody[endName+2:], true
+	case "sp_prepexec":
+		return 13, rpcBody[endName+2:], true
+	case "sp_unprepare":
+		return 15, rpcBody[endName+2:], true
+	}
+	return 0, rpcBody[endName+2:], true
+}
+
+func parseTDSExecuteHandleFromRequest(raw []byte) (int32, bool) {
+	procID, params, ok := parseTDSRPCProcAndParams(raw)
+	if !ok || procID != 12 || len(params) < 6 {
+		return 0, false
+	}
+	pNameLen := int(params[0])
+	pos := 1 + pNameLen*2
+	if pos+2 >= len(params) {
+		return 0, false
+	}
+	pos++ // StatusFlags
+	typeID := params[pos]
+	pos++
+	switch typeID {
+	case 0x38: // INT4TYPE
+		if pos+4 > len(params) {
+			return 0, false
+		}
+		return int32(binary.LittleEndian.Uint32(params[pos : pos+4])), true
+	case 0x26: // INTNTYPE
+		if pos+2 > len(params) {
+			return 0, false
+		}
+		actLen := int(params[pos+1])
+		if actLen != 4 || pos+2+4 > len(params) {
+			return 0, false
+		}
+		return int32(binary.LittleEndian.Uint32(params[pos+2 : pos+6])), true
+	}
+	return 0, false
+}
+
+// parseTDSPreparedHandleFromResponse extracts the output integer statement
+// handle from the RETURNVALUE (0xAC) token of a TDS Tabular Result (0x04)
+// response to sp_prepare or sp_prepexec.
+func parseTDSPreparedHandleFromResponse(resps []models.Payload) (int32, bool) {
+	raw, ok := recordedPayloadsBytes(resps, 64*1024)
+	if !ok || len(raw) < 20 || raw[0] != 0x04 {
+		return 0, false
+	}
+	pktLen := int(binary.BigEndian.Uint16(raw[2:4]))
+	if pktLen < 20 || pktLen > len(raw) {
+		pktLen = len(raw)
+	}
+	body := raw[8:pktLen]
+	for i := 0; i+12 <= len(body); i++ {
+		if body[i] != 0xac || body[i+1] != 0x00 || body[i+2] != 0x00 {
+			continue
+		}
+		nameLen := int(body[i+3])
+		if nameLen > 32 {
+			continue
+		}
+		base := i + 4 + nameLen*2
+		if base+1 >= len(body) {
+			continue
+		}
+		// Status byte: 0x01 = OUTPUT parameter.
+		if body[base] != 0x01 && body[base] != 0x02 {
+			continue
+		}
+		// Try TDS 7.2+ 4-byte UserType + 2-byte Flags first, then TDS 7.1 2-byte UserType + 2-byte Flags.
+		for _, metaLen := range []int{7, 5} {
+			tPos := base + metaLen
+			if tPos >= len(body) {
+				continue
+			}
+			switch body[tPos] {
+			case 0x38: // INT4TYPE
+				if tPos+5 <= len(body) {
+					return int32(binary.LittleEndian.Uint32(body[tPos+1 : tPos+5])), true
+				}
+			case 0x26: // INTNTYPE
+				if tPos+7 <= len(body) && body[tPos+1] == 0x04 && body[tPos+2] == 0x04 {
+					return int32(binary.LittleEndian.Uint32(body[tPos+3 : tPos+7])), true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func extractTDSUTF16ASCIITextAtOffset(body []byte, off int) string {
+	var sb strings.Builder
+	for i := off; i+1 < len(body); i += 2 {
+		lo, hi := body[i], body[i+1]
+		if hi == 0 && (lo == '\t' || lo == '\r' || lo == '\n' || (lo >= 0x20 && lo <= 0x7e)) {
+			sb.WriteByte(lo)
+		} else if sb.Len() > 0 {
+			sb.WriteByte(' ')
+		}
+	}
+	return stripLeadingSQLComments(sb.String())
+}
+
+func tdsSQLTextHasSelectAndNoWrites(text string) (hasSelect, hasWrite bool) {
+	if text == "" {
+		return false, false
+	}
+	// Strip SQL comments and single-quoted string literals before keyword
+	// scanning so SELECT ... WHERE action = 'DELETE' stays a read.
+	cleaned := stripSQLCommentsPreserveQuotedIdents(text, true)
+	upper := strings.ToUpper(cleaned)
+	for _, pat := range []string{"SELECT ", "SELECT\t", "SELECT\n", "SELECT\r"} {
+		if strings.Contains(upper, pat) {
+			hasSelect = true
+			break
+		}
+	}
+	for _, tok := range strings.FieldsFunc(upper, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+	}) {
+		switch tok {
+		case "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "CREATE", "TRUNCATE", "INTO", "UPDLOCK", "READPAST":
+			hasWrite = true
+		}
+	}
+	return hasSelect, hasWrite
+}
+
+// isTDSRPCPreparedSelectSQL inspects an MS-TDS sp_prepare (11) or sp_prepexec
+// (13) RPC request packet, scanning UTF-16LE text at both offset 0 and offset
+// 1 because the preceding @handle OUTPUT parameter can align SQL on an odd byte.
+func isTDSRPCPreparedSelectSQL(raw []byte) (isPrepareOrPrepExec bool, isSelect bool) {
+	procID, _, ok := parseTDSRPCProcAndParams(raw)
+	if !ok || (procID != 11 && procID != 13) {
+		return false, false
+	}
+	pktLen := int(binary.BigEndian.Uint16(raw[2:4]))
+	body := skipTDSAllHeaders(raw[8:pktLen])
+	sel0, wr0 := tdsSQLTextHasSelectAndNoWrites(extractTDSUTF16ASCIITextAtOffset(body, 0))
+	sel1, wr1 := tdsSQLTextHasSelectAndNoWrites(extractTDSUTF16ASCIITextAtOffset(body, 1))
+	return true, (sel0 || sel1) && !wr0 && !wr1
+}
+
 func isTDSSelectReadRequest(buf []byte) bool {
 	if len(buf) < 16 {
 		return false
@@ -2767,43 +3169,96 @@ func isTDSSelectReadRequest(buf []byte) bool {
 	if pktLen < 16 || pktLen > len(buf) {
 		return false
 	}
-	// Extract UTF-16LE ASCII text runs from the TDS packet body (after 8-byte header).
 	body := buf[8:pktLen]
-	var sb strings.Builder
-	for i := 0; i+1 < len(body); i += 2 {
-		lo, hi := body[i], body[i+1]
-		if hi == 0 && (lo == '\t' || lo == '\r' || lo == '\n' || (lo >= 0x20 && lo <= 0x7e)) {
-			sb.WriteByte(lo)
-		} else if sb.Len() > 0 {
-			sb.WriteByte(' ')
+	// Skip TDS 7.2+ ALL_HEADERS prefix when valid so header bytes never
+	// pollute UTF-16LE SQL extraction.
+	body = skipTDSAllHeaders(body)
+	if pktType == 0x03 {
+		if procID, _, okRPC := parseTDSRPCProcAndParams(buf); okRPC {
+			switch procID {
+			case 11, 15: // sp_prepare, sp_unprepare: preparing/releasing a handle changes nothing.
+				return true
+			case 12: // sp_execute: handle-only; judged connection-scoped in isKnownPreparedSelectExecute / isGenericReadForRepeat.
+				return false
+			}
 		}
+		// Scan BOTH offset 0 and offset 1 for RPC (0x03) because a 5- or 9-byte
+		// @handle parameter before @params/@stmt places UTF-16LE text on an odd byte.
+		sel0, wr0 := tdsSQLTextHasSelectAndNoWrites(extractTDSUTF16ASCIITextAtOffset(body, 0))
+		sel1, wr1 := tdsSQLTextHasSelectAndNoWrites(extractTDSUTF16ASCIITextAtOffset(body, 1))
+		return (sel0 || sel1) && !wr0 && !wr1
 	}
-	text := stripLeadingSQLComments(sb.String())
+	text := extractTDSUTF16ASCIITextAtOffset(body, 0)
 	if text == "" {
 		return false
 	}
-	upper := strings.ToUpper(text)
-	// Locate SELECT (either at start of SQL_BATCH or inside sp_executesql N'SELECT ...').
-	selIdx := -1
-	for _, pat := range []string{"SELECT ", "SELECT\t", "SELECT\n", "SELECT\r"} {
-		if idx := strings.Index(upper, pat); idx >= 0 {
-			selIdx = idx
-			break
-		}
+	hasSel, hasWrite := tdsSQLTextHasSelectAndNoWrites(text)
+	if hasSel {
+		return !hasWrite
 	}
-	if selIdx < 0 {
-		return false
+	// Connection settings and pure transaction-control SQL_BATCH (e.g.
+	// tedious/mssql/pymssql/jTDS "set textsize ...", "USE db", "BEGIN TRAN",
+	// "COMMIT TRAN", "ROLLBACK TRAN", "IF @@TRANCOUNT > 0 COMMIT TRAN") with
+	// valid MS-TDS client header invariants: allow ONLY when every statement
+	// is SET/USE/tx-control and zero write, DDL, or EXEC keywords appear.
+	if buf[4] == 0x00 && buf[5] == 0x00 && buf[7] == 0x00 &&
+		(buf[1]&^0x1b) == 0 && (buf[1]&0x01 == 0 || pktLen == len(buf)) {
+		return isTDSSetOrUseOnlyBatch(text)
 	}
-	// Reject if any SQL write keyword appears in the batch.
+	return false
+}
+
+func isTDSSetOrUseOnlyBatch(text string) bool {
+	cleaned := stripSQLCommentsPreserveQuotedIdents(text, true)
+	upper := strings.ToUpper(cleaned)
 	for _, tok := range strings.FieldsFunc(upper, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
 	}) {
 		switch tok {
-		case "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "CREATE", "TRUNCATE", "INTO", "UPDLOCK", "READPAST":
+		case "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "CREATE", "TRUNCATE", "INTO",
+			"EXEC", "EXECUTE", "SAVE",
+			"GRANT", "REVOKE", "DENY", "BACKUP", "RESTORE", "BULK", "KILL", "SHUTDOWN", "DBCC",
+			"WAITFOR", "RAISERROR", "THROW", "CALL", "DECLARE", "PRINT", "OUTPUT",
+			"WRITETEXT", "UPDATETEXT", "READTEXT", "OPEN", "FETCH", "DEALLOCATE",
+			"ENABLE", "DISABLE", "RECONFIGURE", "CHECKPOINT", "UPDLOCK", "READPAST", "GO":
 			return false
 		}
 	}
-	return true
+	seenStmt := false
+	for _, stmt := range strings.Split(upper, ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		toks := strings.FieldsFunc(stmt, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+		})
+		if len(toks) == 0 {
+			continue
+		}
+		switch toks[0] {
+		case "SET", "USE":
+		case "BEGIN":
+			if len(toks) < 2 || (toks[1] != "TRAN" && toks[1] != "TRANSACTION") {
+				return false
+			}
+		case "COMMIT", "ROLLBACK":
+			if len(toks) > 1 && toks[1] != "TRAN" && toks[1] != "TRANSACTION" && toks[1] != "WORK" {
+				return false
+			}
+		case "IF":
+			if !strings.Contains(stmt, "@@TRANCOUNT") || len(toks) < 4 ||
+				toks[1] != "TRANCOUNT" || toks[2] != "0" ||
+				(toks[3] != "COMMIT" && toks[3] != "ROLLBACK") ||
+				(len(toks) > 4 && toks[4] != "TRAN" && toks[4] != "TRANSACTION" && toks[4] != "WORK") {
+				return false
+			}
+		default:
+			return false
+		}
+		seenStmt = true
+	}
+	return seenStmt
 }
 
 func isCQLSelectQuery(q string) bool {
@@ -2819,16 +3274,22 @@ func isCQLSelectOrUseQuery(q string) bool {
 }
 
 type normalizedLiveReadProbe struct {
-	raw         []byte
-	amqpNorm    []byte
-	hasAMQPNorm bool
-	cqlNorm     []byte
-	cqlTS       []byte
-	hasCQLNorm  bool
-	ldapNorm    []byte
-	hasLDAPNorm bool
-	boltNorm    []byte
-	hasBoltNorm bool
+	raw          []byte
+	amqpNorm     []byte
+	hasAMQPNorm  bool
+	cqlNorm      []byte
+	cqlTS        []byte
+	hasCQLNorm   bool
+	ldapNorm     []byte
+	hasLDAPNorm  bool
+	boltNorm     []byte
+	hasBoltNorm  bool
+	chNorm       []byte
+	hasCHNorm    bool
+	tdsNorm      []byte
+	hasTDSNorm   bool
+	mcBinNorm    []byte
+	hasMCBinNorm bool
 }
 
 func prepareNormalizedLiveReadProbe(reqBuff [][]byte) (normalizedLiveReadProbe, bool) {
@@ -2844,6 +3305,9 @@ func prepareNormalizedLiveReadProbe(reqBuff [][]byte) (normalizedLiveReadProbe, 
 		p.ldapNorm, p.hasLDAPNorm = normalizeLDAPMessageID(liveRaw)
 	}
 	p.boltNorm, p.hasBoltNorm = normalizeBoltBookmarksForColdCache(liveRaw)
+	p.chNorm, p.hasCHNorm = normalizeClickHouseQueryForColdCache(liveRaw)
+	p.tdsNorm, p.hasTDSNorm = normalizeTDSForColdCache(liveRaw)
+	p.mcBinNorm, p.hasMCBinNorm = normalizeMemcachedBinaryReadForColdCache(liveRaw)
 	return p, true
 }
 
@@ -2881,6 +3345,21 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 			return true
 		}
 	}
+	if p.hasCHNorm && !baseOpts.MockReplay {
+		if recCHNorm, okCH := normalizeClickHouseQueryForColdCache(recRaw); okCH && bytes.Equal(recCHNorm, p.chNorm) {
+			return true
+		}
+	}
+	if p.hasTDSNorm {
+		if recTDSNorm, okT := normalizeTDSForColdCache(recRaw); okT && bytes.Equal(recTDSNorm, p.tdsNorm) {
+			return true
+		}
+	}
+	if p.hasMCBinNorm {
+		if recMCBinNorm, okM := normalizeMemcachedBinaryReadForColdCache(recRaw); okM && bytes.Equal(recMCBinNorm, p.mcBinNorm) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -2888,9 +3367,10 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 // unconsumed recording equal to reqBuff under protocol framing normalization
 // (exact bytes, AMQP setup without channel/connection_name, CQL without stream
 // ID & verified client timestamp, LDAP without message ID, Bolt without
-// RUN/BEGIN extra-map bookmarks). Used for Door (a)
-// own reads and Door (c) background reads BEFORE spent-background or cross-test
-// lookups so a test's own unused recording always wins.
+// RUN/BEGIN extra-map bookmarks, ClickHouse read Query without client metadata).
+// Used for Door (a) own reads and Door (c) background reads BEFORE
+// spent-background or cross-test lookups so a test's own unused recording
+// always wins.
 func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dynamicval.Options, skipFn func(*models.Mock) bool) (*models.Mock, bool) {
 	if len(cands) == 0 {
 		return nil, false
@@ -2901,7 +3381,7 @@ func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dy
 	}
 	// Only needed when protocol framing normalization applies (exact byte
 	// equality was already checked in Pass 1).
-	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm {
+	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm && !probe.hasTDSNorm && !probe.hasMCBinNorm {
 		return nil, false
 	}
 	var firstMatch *models.Mock
@@ -2956,9 +3436,6 @@ func findExactSpentBackgroundRead(mockDb integrations.MockMemDb, reqBuff [][]byt
 		if models.IsMessageDelivery(m) || hasGenericMorePagesMark(m.Spec.GenericResponses) {
 			continue
 		}
-		if m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest {
-			continue
-		}
 		if isRefusedMock(refused, m) || len(m.Noise) > 0 {
 			continue
 		}
@@ -2994,6 +3471,10 @@ func findNextUnusedSameRecordedCall(answered *models.Mock, unusedOwn []*models.M
 	if op, okOp := parseLDAPBERRequestOp(ansRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
 		ansLDAPNorm, hasAnsLDAP = normalizeLDAPMessageID(ansRaw)
 	}
+	ansCHNorm, hasAnsCH := normalizeClickHouseQueryForColdCache(ansRaw)
+	ansBoltNorm, hasAnsBolt := normalizeBoltBookmarksForColdCache(ansRaw)
+	ansTDSNorm, hasAnsTDS := normalizeTDSForColdCache(ansRaw)
+	ansMCBinNorm, hasAnsMCBin := normalizeMemcachedBinaryReadForColdCache(ansRaw)
 	for _, cand := range unusedOwn {
 		if cand == nil || cand == answered || len(cand.Spec.GenericRequests) == 0 || len(cand.Spec.GenericResponses) == 0 {
 			continue
@@ -3024,6 +3505,26 @@ func findNextUnusedSameRecordedCall(answered *models.Mock, unusedOwn []*models.M
 		}
 		if hasAnsLDAP {
 			if candLDAPNorm, okL := normalizeLDAPMessageID(candRaw); okL && bytes.Equal(ansLDAPNorm, candLDAPNorm) {
+				return cand
+			}
+		}
+		if hasAnsCH {
+			if candCHNorm, okCH := normalizeClickHouseQueryForColdCache(candRaw); okCH && bytes.Equal(ansCHNorm, candCHNorm) {
+				return cand
+			}
+		}
+		if hasAnsBolt {
+			if candBoltNorm, okB := normalizeBoltBookmarksForColdCache(candRaw); okB && bytes.Equal(ansBoltNorm, candBoltNorm) {
+				return cand
+			}
+		}
+		if hasAnsTDS {
+			if candTDSNorm, okT := normalizeTDSForColdCache(candRaw); okT && bytes.Equal(ansTDSNorm, candTDSNorm) {
+				return cand
+			}
+		}
+		if hasAnsMCBin {
+			if candMCBinNorm, okM := normalizeMemcachedBinaryReadForColdCache(candRaw); okM && bytes.Equal(ansMCBinNorm, candMCBinNorm) {
 				return cand
 			}
 		}
@@ -3225,7 +3726,8 @@ func isBoltReadOnlyMatch(cypher string) bool {
 	var words []string
 	var cur strings.Builder
 	inSingle, inDouble, inBacktick := false, false, false
-	hasProcCall := false
+	hasUnknownProcCall := false
+	hasReadOnlyProcCall := false
 	flushAt := func(endIdx int) {
 		if cur.Len() == 0 {
 			return
@@ -3238,7 +3740,20 @@ func isBoltReadOnlyMatch(cypher string) bool {
 				j++
 			}
 			if j >= len(cypher) || (cypher[j] != '{' && cypher[j] != '(') {
-				hasProcCall = true
+				k := j
+				for k < len(cypher) && (unicode.IsLetter(rune(cypher[k])) || unicode.IsDigit(rune(cypher[k])) || cypher[k] == '_' || cypher[k] == '.') {
+					k++
+				}
+				proc := strings.ToLower(cypher[j:k])
+				switch proc {
+				case "db.index.fulltext.querynodes", "db.index.fulltext.queryrelationships",
+					"db.labels", "db.relationshiptypes", "db.propertykeys",
+					"dbms.components", "db.schema.visualization",
+					"db.schema.nodetypeproperties", "db.schema.reltypeproperties":
+					hasReadOnlyProcCall = true
+				default:
+					hasUnknownProcCall = true
+				}
 			}
 		}
 		words = append(words, w)
@@ -3286,10 +3801,12 @@ func isBoltReadOnlyMatch(cypher string) bool {
 		}
 	}
 	flushAt(len(cypher))
-	if len(words) == 0 || hasProcCall {
+	if len(words) == 0 || hasUnknownProcCall {
 		return false
 	}
 	startsRead := words[0] == "MATCH" || words[0] == "RETURN" ||
+		words[0] == "UNWIND" || words[0] == "WITH" ||
+		(words[0] == "CALL" && hasReadOnlyProcCall) ||
 		(len(words) >= 2 && words[0] == "OPTIONAL" && words[1] == "MATCH")
 	if !startsRead {
 		return false
@@ -4753,8 +5270,10 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 				}
 			}
 			childField := fieldName
-			if (r.tag == 0x10 && i == 2) || (r.tag == 0x11 && i == 0) {
+			if (r.tag == 0x10 && i == 2) || (r.tag == 0x11 && i == 0) || (r.tag == 0x66 && i == 2) {
 				childField = "bolt_extra"
+			} else if (r.tag == 0x01 || r.tag == 0x6a) && i == 0 {
+				childField = "bolt_auth"
 			}
 			v := matchPackStreamValues(sess, childField, r.fields[i], l.fields[i], depth+1)
 			if sess.aborted {
@@ -4777,6 +5296,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 		// without incrementing unclearCount so repeated reads and leaf-index
 		// early-stop still succeed.
 		isBoltExtra := fieldName == "bolt_extra"
+		isBoltAuth := fieldName == "bolt_auth"
 		rBM, rHasBM := r.entries["bookmarks"]
 		lBM, lHasBM := l.entries["bookmarks"]
 		skipBM := false
@@ -4818,6 +5338,43 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			lVal, exists := l.entries[k]
 			if !exists {
 				recOnly = append(recOnly, k)
+				continue
+			}
+			// Neo4j Bolt RUN/BEGIN/ROUTE options map "db" may be renamed in CI
+			// (e.g. orders -> orderstest); equal db records an equal leaf so
+			// exact db wins first when multiple DBs are recorded, while a
+			// renamed db serves with one notice.
+			if isBoltExtra && k == "db" {
+				if canonicalPackStreamKey(r.entries[k], 0) == canonicalPackStreamKey(lVal, 0) {
+					if rs, rOK := packStreamScalarText(r.entries[k]); rOK {
+						sess.noteEqualLeaf(k, rs)
+					} else {
+						sess.equalLeafCount++
+					}
+				} else {
+					sess.markUnclear(k, "bolt_database_rename")
+				}
+				continue
+			}
+			// Neo4j Bolt HELLO (v3/v4) and LOGON (v5+) principal/credentials
+			// may differ in CI (e.g. password -> testpassword, neo4j -> appuser);
+			// equal values record equal leaves so exact logins win first, while
+			// changed credentials serve with a notice rather than refusing.
+			if isBoltAuth && (k == "principal" || k == "credentials") {
+				if canonicalPackStreamKey(r.entries[k], 0) == canonicalPackStreamKey(lVal, 0) {
+					if rs, rOK := packStreamScalarText(r.entries[k]); rOK {
+						sess.noteEqualLeaf(k, rs)
+					} else {
+						sess.equalLeafCount++
+					}
+				} else {
+					if k == "credentials" {
+						if ls, lOK := packStreamScalarText(lVal); lOK && isLoginSecretFromOpenTestRequest(sess, ls) {
+							return refuseGeneric(reasonDynamicVal, "credentials")
+						}
+					}
+					sess.markUnclear(k, "bolt_auth_credentials")
+				}
 				continue
 			}
 			v := matchPackStreamValues(sess, k, r.entries[k], lVal, depth+1)

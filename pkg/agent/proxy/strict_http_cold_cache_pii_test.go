@@ -92,3 +92,70 @@ func TestStrictHTTP_RealColdCacheTwoUsersAndPIIRelaxation(t *testing.T) {
 		t.Fatalf("follow-up call after PII-masked answer must relax to released selection: status=%d body=%q", st, b)
 	}
 }
+
+func TestStrictHTTP_ColdCacheRefusesPersonDiffAndAllowsColdCacheRead(t *testing.T) {
+	t0 := time.Now().UTC().Truncate(time.Second)
+	recAt := t0.Add(-5 * time.Minute)
+	h := httpint.New(zap.NewNop())
+
+	// Row 126 four-kinds.sh shape:
+	// - person read: test-1 recorded alice/db & user:alice, test-2 recorded bob/db & user:bob.
+	//   Sending bob/db or user:bob inside test-1 must refuse (502), never serve test-2.
+	// - coldcache read: test-1 recorded alice/5, test-2 recorded alice/7.
+	//   Sending alice/7 inside test-1 must serve test-2's equal recording (200).
+	mPersonSlashT1 := makeDynHTTPMock("p-slash-t1", http.MethodGet, "slot.local", "/person_read_1?team=core&slot=alice%2Fdb", "", "", `{"name":"N-alice/db"}`, recAt.Add(1*time.Second))
+	mPersonSlashT2 := makeDynHTTPMock("p-slash-t2", http.MethodGet, "slot.local", "/person_read_1?team=core&slot=bob%2Fdb", "", "", `{"name":"N-bob/db"}`, recAt.Add(11*time.Second))
+	mPersonColonT1 := makeDynHTTPMock("p-colon-t1", http.MethodGet, "slot.local", "/person_read_2?team=core&slot=user%3Aalice", "", "", `{"name":"N-user:alice"}`, recAt.Add(2*time.Second))
+	mPersonColonT2 := makeDynHTTPMock("p-colon-t2", http.MethodGet, "slot.local", "/person_read_2?team=core&slot=user%3Abob", "", "", `{"name":"N-user:bob"}`, recAt.Add(12*time.Second))
+	mColdT1 := makeDynHTTPMock("cc-t1", http.MethodGet, "slot.local", "/coldcache_read_1?team=core&slot=alice%2F5", "", "", `{"name":"N-alice/5"}`, recAt.Add(3*time.Second))
+	mColdT2 := makeDynHTTPMock("cc-t2", http.MethodGet, "slot.local", "/coldcache_read_1?team=core&slot=alice%2F7", "", "", `{"name":"N-alice/7"}`, recAt.Add(13*time.Second))
+
+	allMocks := []*models.Mock{mPersonSlashT1, mPersonSlashT2, mPersonColonT1, mPersonColonT2, mColdT1, mColdT2}
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	for _, m := range allMocks {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add(%s): %v", m.Name, err)
+		}
+	}
+	disk.Finalize()
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "test-1", Start: recAt, End: recAt.Add(8 * time.Second)},
+		{TestCase: "test-2", Start: recAt.Add(10 * time.Second), End: recAt.Add(20 * time.Second)},
+	})
+	mm.SetColdCacheSource(disk.RangeKeysMeta)
+	mm.SetColdCacheOwners(map[string]string{
+		mPersonSlashT1.Name: "test-1",
+		mPersonSlashT2.Name: "test-2",
+		mPersonColonT1.Name: "test-1",
+		mPersonColonT2.Name: "test-2",
+		mColdT1.Name:        "test-1",
+		mColdT2.Name:        "test-2",
+	}, []string{"test-1", "test-2"}, nil, false)
+	wireRecordedAllForTest(mm, allMocks)
+	t1Mocks := []*models.Mock{mPersonSlashT1, mPersonColonT1, mColdT1}
+	mm.SetMocksWithWindow(t1Mocks, nil, models.BaseTime, recAt.Add(time.Hour))
+	mm.ServeExactTest("test-1", t1Mocks)
+
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "slot.local", "/person_read_1?team=core&slot=bob%2Fdb", "", "", nil)); st != http.StatusBadGateway {
+		t.Fatalf("person read alice/db -> bob/db must refuse 502 (never serve test-2), got %d %q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "slot.local", "/person_read_2?team=core&slot=user%3Abob", "", "", nil)); st != http.StatusBadGateway {
+		t.Fatalf("person read user:alice -> user:bob must refuse 502 (never serve test-2), got %d %q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "slot.local", "/coldcache_read_1?team=core&slot=alice%2F7", "", "", nil)); st != http.StatusOK || b != `{"name":"N-alice/7"}` {
+		t.Fatalf("coldcache read alice/5 -> alice/7 must serve test-2 (200), got %d %q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "slot.local", "/coldcache_read_1?team=core&slot=alice%2F5", "", "", nil)); st != http.StatusOK || b != `{"name":"N-alice/5"}` {
+		t.Fatalf("coldcache read own alice/5 must serve test-1 (200), got %d %q", st, b)
+	}
+}

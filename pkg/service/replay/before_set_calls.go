@@ -58,6 +58,12 @@ type setCalls struct {
 	// are before-response; calls after or inside the uncertainty window are
 	// notice-only.
 	respAt map[string]respTiming
+	// reqSentAt records the instant keploy started sending each test's request
+	// to the application (in agent clock) along with clock-offset uncertainty.
+	// A miss arriving strictly before reqSentAt - unc occurred before the test
+	// request reached the app and belongs to the preceding gap, never turning
+	// the newly opened test red.
+	reqSentAt map[string]respTiming
 	// claimedIdx records indices in calls that RunTestSet claimed as
 	// before-response Late recorded-value mismatches into TestReport.UnclaimedCalls
 	// under default exact matching (!provenswitch.On()), so outside(false) omits
@@ -155,7 +161,58 @@ func (s *setCalls) clearResponseReceived(test string) {
 	}
 	s.mu.Lock()
 	delete(s.respAt, test)
+	delete(s.reqSentAt, test)
 	s.mu.Unlock()
+}
+
+// noteRequestSent records the instant keploy began sending test's request (and
+// optional clock uncertainty) so calls proven to arrive before the request was
+// handed to the application are classified as between-tests calls rather than
+// blamed on test.
+func (s *setCalls) noteRequestSent(test string, at time.Time, unc ...time.Duration) {
+	if test == "" || at.IsZero() {
+		return
+	}
+	var u time.Duration
+	if len(unc) > 0 && unc[0] > 0 {
+		u = unc[0]
+	}
+	s.mu.Lock()
+	if s.reqSentAt == nil {
+		s.reqSentAt = make(map[string]respTiming)
+	}
+	s.reqSentAt[test] = respTiming{at: at, uncertainty: u}
+	s.mu.Unlock()
+}
+
+// provenBeforeRequestSentLocked reports whether call c has a proven arrival
+// timestamp (c.ArrivalAt) strictly before test's request was sent minus clock
+// uncertainty and after the previously ended test's response (when a previous
+// test has ended). Such a call arrived in the gap after the previous test
+// finished and before the application could have received test's request.
+func (s *setCalls) provenBeforeRequestSentLocked(c models.UnmatchedCall, test string) bool {
+	if !c.ArrivalAt || test == "" || s.last == "" || c.At.IsZero() || s.reqSentAt == nil {
+		return false
+	}
+	prevResp, ok := s.respAt[s.last]
+	if !ok || prevResp.at.IsZero() {
+		return false
+	}
+	if prevResp.uncertainty > 0 {
+		if c.At.Before(prevResp.at.Add(-prevResp.uncertainty)) {
+			return false
+		}
+	} else if c.At.Before(prevResp.at) {
+		return false
+	}
+	rt, ok := s.reqSentAt[test]
+	if !ok || rt.at.IsZero() {
+		return false
+	}
+	if rt.uncertainty > 0 {
+		return c.At.Before(rt.at.Add(-rt.uncertainty))
+	}
+	return c.At.Before(rt.at)
 }
 
 // noteResponseReceived records the instant keploy received test's response (and
@@ -401,6 +458,20 @@ func (s *setCalls) takeOfSplitAt(read []models.UnmatchedCall, test string, answe
 				c.TrailsOf = ""
 				c.Kind = models.MissOutsideTest
 				c.MadeAfter = test
+				s.calls = append(s.calls, c)
+				taken = append(taken, c)
+				continue
+			}
+			if s.provenBeforeRequestSentLocked(c, test) {
+				c.Late = false
+				c.TrailsOf = ""
+				c.Kind = models.MissOutsideTest
+				if s.last != "" {
+					c.Between = true
+					c.MadeAfter, c.MadeBefore = s.last, test
+				} else {
+					c.BeforeSet = true
+				}
 				s.calls = append(s.calls, c)
 				taken = append(taken, c)
 				continue

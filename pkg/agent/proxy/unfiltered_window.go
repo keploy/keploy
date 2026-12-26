@@ -107,6 +107,7 @@ type UnfilteredWindow struct {
 	bootEpochs       *bootEpochIndex
 	pinnedIdxs       map[uint32]struct{}
 	pinnedKinds      map[models.Kind]bool
+	pinnedNames      map[string]bool
 	replacedNames    map[string]bool
 
 	applyMapping     bool
@@ -238,6 +239,25 @@ func (w *UnfilteredWindow) noteMidTestHeapPressure() {
 			w.shrinkPending.Store(true)
 		}
 	}
+}
+
+// SetPinnedNames registers mock names that buildInitialResident must always
+// load and pin in the resident window (e.g. exact-serving worker, background,
+// and startup mocks when a large unowned pool engages UnfilteredWindow).
+func (w *UnfilteredWindow) SetPinnedNames(names []string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(names) == 0 {
+		w.pinnedNames = nil
+		return
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n != "" {
+			m[n] = true
+		}
+	}
+	w.pinnedNames = m
 }
 
 // SetReplaced updates the derived-mock replacement set for the next test
@@ -478,6 +498,13 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 			dynPinnedKinds = append(dynPinnedKinds, k)
 		}
 	}
+	var pinNames map[string]bool
+	if len(w.pinnedNames) > 0 {
+		pinNames = make(map[string]bool, len(w.pinnedNames))
+		for k, v := range w.pinnedNames {
+			pinNames[k] = v
+		}
+	}
 	w.mu.Unlock()
 
 	var dynPinnedMocks []IndexedMock
@@ -487,6 +514,13 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 			return nil, kErr
 		}
 		dynPinnedMocks = append(dynPinnedMocks, km...)
+	}
+	if len(pinNames) > 0 {
+		namedPinned, pErr := w.store.LoadNamesWithIdx(pinNames)
+		if pErr != nil {
+			return nil, pErr
+		}
+		dynPinnedMocks = append(dynPinnedMocks, namedPinned...)
 	}
 
 	var newMapping map[string]bool

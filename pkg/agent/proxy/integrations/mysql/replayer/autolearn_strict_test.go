@@ -1555,7 +1555,7 @@ func TestMySQLAutoLearn_RedactedPlaceholderAndSkippedBodyRefused(t *testing.T) {
 		}
 	})
 
-	t.Run("cross_statement_short_values_refused", func(t *testing.T) {
+	t.Run("cross_statement_short_values_not_vetoed_same_statement_vetoed", func(t *testing.T) {
 		type tcCase struct {
 			name    string
 			q1      string
@@ -1592,6 +1592,7 @@ func TestMySQLAutoLearn_RedactedPlaceholderAndSkippedBodyRefused(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				// 1) Value appearing ONLY in a different statement does not veto learning.
 				m1 := mkAutoLearnExecMockWithAuth("m-"+tc.name+"-1", tc.q1, []mysql.Parameter{
 					tc.rec1,
 					{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
@@ -1605,12 +1606,31 @@ func TestMySQLAutoLearn_RedactedPlaceholderAndSkippedBodyRefused(t *testing.T) {
 					tc.liveVal,
 					{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
 				}, "shop", "root")
-				_, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, detectEng)
-				if err != nil {
-					t.Fatalf("%s returned unexpected err: %v", tc.name, err)
+				_, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, detectEng)
+				if err != nil || !ok {
+					t.Fatalf("%s: short value only in a different statement must be learned (ok=%v err=%v miss=%s)", tc.name, ok, err, miss)
 				}
-				if ok || len(m1.Noise) > 0 {
-					t.Fatalf("%s: short value recorded in another statement must be REFUSED (ok=%v noise=%v)", tc.name, ok, m1.Noise)
+
+				// 2) Same short value recorded in another mock of the SAME statement must be REFUSED.
+				mSame1 := mkAutoLearnExecMockWithAuth("m-"+tc.name+"-same-1", tc.q1, []mysql.Parameter{
+					tc.rec1,
+					{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+				}, 1, t0, "shop", "root")
+				mSame2 := mkAutoLearnExecMockWithAuth("m-"+tc.name+"-same-2", tc.q1, []mysql.Parameter{
+					tc.rec2,
+					{Type: uint16(mysql.FieldTypeString), Value: "Delhi"},
+				}, 1, t0.Add(5*time.Second), "shop", "root")
+				mmSame := makeFilledExactMySQLManager(t, "tc-"+tc.name+"-same", []*models.Mock{mSame1, mSame2}, []*models.Mock{mSame1}, t0.Add(-time.Second), t0.Add(time.Second))
+				reqSame, dctxSame := mkAutoLearnExecLiveWithAuth(1, tc.q1, []mysql.Parameter{
+					tc.liveVal,
+					{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+				}, "shop", "root")
+				_, okSame, _, errSame := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), reqSame, mmSame, dctxSame, detectEng)
+				if errSame != nil {
+					t.Fatalf("%s same-stmt returned unexpected err: %v", tc.name, errSame)
+				}
+				if okSame || len(mSame1.Noise) > 0 {
+					t.Fatalf("%s: short value recorded in same statement must be REFUSED (ok=%v noise=%v)", tc.name, okSame, mSame1.Noise)
 				}
 			})
 		}
@@ -2194,11 +2214,11 @@ func TestMySQLAutoLearn_JSONParamWithIdentityRefusedAndFixAlongs(t *testing.T) {
 	detectEng := replayer.NoiseEngineForTest(true, false)
 	strictEng := replayer.NoiseEngineForTest(false, false)
 
-	// Whole-parameter JSON identity guard (INBOX 09:54 #2): because a MySQL
-	// noise mark covers the entire parameter string, any JSON parameter holding
-	// a tenant/user/account/seller identity key (at top level, deeply nested,
-	// or inside a list) must never be learned as a whole even when only a
-	// non-identity sibling field like order.amount drifts.
+	// Whole-parameter JSON identity guard: because a MySQL noise mark covers
+	// the entire parameter string, any JSON parameter holding a tenant/user/
+	// account/seller identity key (at top level, deeply nested, or inside a
+	// list) must never be learned as a whole even when only a non-identity
+	// sibling field like order.amount drifts.
 	refusedWholeJSON := []struct {
 		name string
 		rec  string
@@ -2364,6 +2384,1137 @@ func TestMySQLAutoLearn_OrdinaryDoorUUIDWithTenantDoesNotWriteBlanketMark(t *tes
 			}, "shop", "root")
 			if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, detectEng); err != nil || ok {
 				t.Fatalf("%s: JSON with identity spelling must be REFUSED (ok=%v err=%v)", tc.name, ok, err)
+			}
+		}
+	})
+}
+
+func TestMySQLAutoLearn_CamelCaseColumnInlineAndStrictOutside(t *testing.T) {
+	t0 := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	winStart := t0.Add(-time.Second)
+	winEnd := t0.Add(time.Minute)
+
+	detectEng := replayer.NoiseEngineForTest(true, false)
+	plainEng := replayer.NoiseEngineForTest(false, false)
+	strictEng := replayer.NoiseEngineForTest(false, true)
+
+	t.Run("camelCase_userEmail_accessToken_tenantCode_no_blanket_mark_and_refuses_other_user", func(t *testing.T) {
+		const q = "INSERT INTO outbox(payload) VALUES (?)"
+		cases := []struct {
+			name  string
+			rec   string
+			learn string
+			other string
+		}{
+			{
+				name:  "userEmail",
+				rec:   `{"eventId":"11111111-2222-4333-8444-555555555555","userEmail":"alice@shop.com","action":"login"}`,
+				learn: `{"eventId":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","userEmail":"alice@shop.com","action":"login"}`,
+				other: `{"eventId":"cccccccc-dddd-4eee-8fff-999999999999","userEmail":"bob@shop.com","action":"login"}`,
+			},
+			{
+				name:  "accessToken",
+				rec:   `{"eventId":"11111111-2222-4333-8444-555555555555","accessToken":"tok_alice_live","action":"audit"}`,
+				learn: `{"eventId":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","accessToken":"tok_alice_live","action":"audit"}`,
+				other: `{"eventId":"cccccccc-dddd-4eee-8fff-999999999999","accessToken":"tok_bob_live","action":"audit"}`,
+			},
+			{
+				name:  "customerEmail_tenantCode",
+				rec:   `{"eventId":"11111111-2222-4333-8444-555555555555","customerEmail":"alice@co.io","tenantCode":"acme"}`,
+				learn: `{"eventId":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","customerEmail":"alice@co.io","tenantCode":"acme"}`,
+				other: `{"eventId":"cccccccc-dddd-4eee-8fff-999999999999","customerEmail":"bob@co.io","tenantCode":"beta"}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m1 := mkAutoLearnExecMockWithAuth("m-id-"+tc.name, q, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: tc.rec},
+				}, 1, t0, "shop", "root")
+				mm := makeFilledExactMySQLManager(t, "tc-id-"+tc.name, []*models.Mock{m1}, []*models.Mock{m1}, winStart, winEnd)
+				req1, dctx1 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: tc.learn},
+				}, "shop", "root")
+				if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm, dctx1, detectEng); err != nil || !ok {
+					t.Fatalf("%s: learn run with new UUID must be served (ok=%v err=%v miss=%s)", tc.name, ok, err, miss)
+				}
+				reloaded := persistAndReloadMySQLMocks(t, []*models.Mock{m1}, mm.GetConsumedMocks())
+				if len(reloaded[0].Spec.ReqBodyNoise) > 0 {
+					t.Fatalf("%s: ordinary detection must NOT write blanket mark for camelCase identity JSON, got %v", tc.name, reloaded[0].Spec.ReqBodyNoise)
+				}
+				mm2 := makeFilledExactMySQLManager(t, "tc-id-"+tc.name, reloaded, reloaded, winStart, winEnd)
+				req2, dctx2 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: tc.other},
+				}, "shop", "root")
+				if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, plainEng); err != nil || ok {
+					t.Fatalf("%s: replay-2 with different user/tenant must be REFUSED (ok=%v err=%v)", tc.name, ok, err)
+				}
+			})
+		}
+	})
+
+	t.Run("column_name_profile_with_nested_id_no_blanket_mark", func(t *testing.T) {
+		const q = "UPDATE sessions SET profile = ? WHERE kind = ?"
+		m1 := mkAutoLearnExecMockWithAuth("m-id-profile", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"id":7,"event_id":"11111111-2222-4333-8444-555555555555"}`},
+			{Type: uint16(mysql.FieldTypeString), Value: "web"},
+		}, 1, t0, "shop", "root")
+		mm := makeFilledExactMySQLManager(t, "tc-id-profile", []*models.Mock{m1}, []*models.Mock{m1}, winStart, winEnd)
+		req1, dctx1 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"id":7,"event_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}`},
+			{Type: uint16(mysql.FieldTypeString), Value: "web"},
+		}, "shop", "root")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm, dctx1, detectEng); err != nil || !ok {
+			t.Fatalf("learn run on profile column with fresh UUID must be served (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+		reloaded := persistAndReloadMySQLMocks(t, []*models.Mock{m1}, mm.GetConsumedMocks())
+		if len(reloaded[0].Spec.ReqBodyNoise) > 0 {
+			t.Fatalf("ordinary detection must pass column name 'profile' so {'id':7} is NOT blanket-marked: got %v", reloaded[0].Spec.ReqBodyNoise)
+		}
+		mm2 := makeFilledExactMySQLManager(t, "tc-id-profile", reloaded, reloaded, winStart, winEnd)
+		req2, dctx2 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"id":8,"event_id":"cccccccc-dddd-4eee-8fff-999999999999"}`},
+			{Type: uint16(mysql.FieldTypeString), Value: "web"},
+		}, "shop", "root")
+		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, plainEng); err != nil || ok {
+			t.Fatalf("replay-2 with profile id=8 must be REFUSED (ok=%v err=%v)", ok, err)
+		}
+	})
+
+	t.Run("inline_com_query_outbox_uuid_drifts_with_tenant_no_blanket_mark", func(t *testing.T) {
+		m1 := mkAutoLearnQueryMock("m-id-inline", `INSERT INTO outbox(payload) VALUES ('{"tenant":"acme","event_id":"11111111-2222-4333-8444-555555555555"}')`, 1, t0)
+		mm := makeFilledExactMySQLManager(t, "tc-id-inline", []*models.Mock{m1}, []*models.Mock{m1}, winStart, winEnd)
+		req1, dctx1 := mkAutoLearnQueryLive(`INSERT INTO outbox(payload) VALUES ('{"tenant":"acme","event_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}')`)
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm, dctx1, detectEng); err != nil || !ok {
+			t.Fatalf("inline learn run with fresh UUID must be served (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+		reloaded := persistAndReloadMySQLMocks(t, []*models.Mock{m1}, mm.GetConsumedMocks())
+		if len(reloaded[0].Spec.ReqBodyNoise) > 0 {
+			t.Fatalf("inline COM_QUERY ordinary detection must NOT blanket-mark JSON holding tenant: got %v", reloaded[0].Spec.ReqBodyNoise)
+		}
+		mm2 := makeFilledExactMySQLManager(t, "tc-id-inline", reloaded, reloaded, winStart, winEnd)
+		req2, dctx2 := mkAutoLearnQueryLive(`INSERT INTO outbox(payload) VALUES ('{"tenant":"beta","event_id":"cccccccc-dddd-4eee-8fff-999999999999"}')`)
+		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, plainEng); err != nil || ok {
+			t.Fatalf("inline replay-2 with changed tenant beta must be REFUSED (ok=%v err=%v)", ok, err)
+		}
+	})
+
+	makeOutsideMgr := func(t *testing.T, m *models.Mock) *proxy.MockManager {
+		t.Helper()
+		mc := *m
+		mc.TestModeInfo.Lifetime = models.LifetimeSession
+		mc.TestModeInfo.IsFiltered = false
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			visit(mc.Name, func() (*models.Mock, error) { return &mc, nil })
+			return nil
+		})
+		// Recorded outside any test window (no open test, in outside/unfiltered pool).
+		mm.SetMocksWithWindow(nil, []*models.Mock{&mc}, models.BaseTime, t0.Add(time.Minute))
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-later", Start: t0.Add(10 * time.Minute), End: t0.Add(11 * time.Minute)}})
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		return mm
+	}
+
+	t.Run("outside_test_exec_outbox_uuid_drift_served_under_mock_noise_strict_and_refuses_other_tenant", func(t *testing.T) {
+		const q = "INSERT INTO outbox(payload) VALUES (?)"
+		m1 := mkAutoLearnExecMockWithAuth("m-id-out-exec", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tenant":"acme","event":"order.created","event_id":"f47ac10b-58cc-4372-a567-0e02b2c3d479"}`},
+		}, 1, t0, "shop", "root")
+		mm1 := makeOutsideMgr(t, m1)
+		req1, dctx1 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tenant":"acme","event":"order.created","event_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"}`},
+		}, "shop", "root")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm1, dctx1, detectEng); err != nil || !ok {
+			t.Fatalf("outside-test learn run must be served (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+		reloaded := persistAndReloadMySQLMocks(t, []*models.Mock{m1}, mm1.GetConsumedMocks())
+		if len(reloaded[0].Spec.ReqBodyNoise) > 0 {
+			t.Fatalf("outside-test learn run must NOT write blanket mark on JSON holding tenant: got %v", reloaded[0].Spec.ReqBodyNoise)
+		}
+		// Replay 2 under --mock-noise-strict ON: same tenant + fresh UUID must be SERVED.
+		mm2 := makeOutsideMgr(t, reloaded[0])
+		req2, dctx2 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tenant":"acme","event":"order.created","event_id":"6ba7b810-9dad-41d1-80b4-00c04fd430c8"}`},
+		}, "shop", "root")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, strictEng); err != nil || !ok {
+			t.Fatalf("outside-test replay under --mock-noise-strict with same tenant + fresh UUID must be SERVED (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+		// Replay 2 under --mock-noise-strict ON: changed tenant must be REFUSED.
+		mm3 := makeOutsideMgr(t, reloaded[0])
+		req3, dctx3 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tenant":"beta","event":"order.created","event_id":"6ba7b810-9dad-41d1-80b4-00c04fd430c8"}`},
+		}, "shop", "root")
+		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req3, mm3, dctx3, strictEng); err != nil || ok {
+			t.Fatalf("outside-test replay under --mock-noise-strict with changed tenant must be REFUSED (ok=%v err=%v)", ok, err)
+		}
+		// Replay 2 under --mock-noise-strict ON: changed non-app-minted field must be REFUSED.
+		mm4 := makeOutsideMgr(t, reloaded[0])
+		req4, dctx4 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tenant":"acme","event":"order.cancelled","event_id":"6ba7b810-9dad-41d1-80b4-00c04fd430c8"}`},
+		}, "shop", "root")
+		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req4, mm4, dctx4, strictEng); err != nil || ok {
+			t.Fatalf("outside-test replay under --mock-noise-strict with changed plain field must be REFUSED (ok=%v err=%v)", ok, err)
+		}
+	})
+
+	t.Run("outside_test_inline_outbox_uuid_drift_served_under_mock_noise_strict_and_refuses_other_tenant", func(t *testing.T) {
+		m1 := mkAutoLearnQueryMock("m-id-out-inline", `INSERT INTO outbox(payload) VALUES ('{"tenant":"acme","event":"order.created","event_id":"f47ac10b-58cc-4372-a567-0e02b2c3d479"}')`, 1, t0)
+		mm1 := makeOutsideMgr(t, m1)
+		req1, dctx1 := mkAutoLearnQueryLive(`INSERT INTO outbox(payload) VALUES ('{"tenant":"acme","event":"order.created","event_id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"}')`)
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm1, dctx1, detectEng); err != nil || !ok {
+			t.Fatalf("outside-test inline learn run must be served (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+		reloaded := persistAndReloadMySQLMocks(t, []*models.Mock{m1}, mm1.GetConsumedMocks())
+		if len(reloaded[0].Spec.ReqBodyNoise) > 0 {
+			t.Fatalf("outside-test inline learn run must NOT write blanket mark on JSON holding tenant: got %v", reloaded[0].Spec.ReqBodyNoise)
+		}
+		mm2 := makeOutsideMgr(t, reloaded[0])
+		req2, dctx2 := mkAutoLearnQueryLive(`INSERT INTO outbox(payload) VALUES ('{"tenant":"acme","event":"order.created","event_id":"6ba7b810-9dad-41d1-80b4-00c04fd430c8"}')`)
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, strictEng); err != nil || !ok {
+			t.Fatalf("outside-test inline replay under --mock-noise-strict with same tenant + fresh UUID must be SERVED (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+		mm3 := makeOutsideMgr(t, reloaded[0])
+		req3, dctx3 := mkAutoLearnQueryLive(`INSERT INTO outbox(payload) VALUES ('{"tenant":"beta","event":"order.created","event_id":"6ba7b810-9dad-41d1-80b4-00c04fd430c8"}')`)
+		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req3, mm3, dctx3, strictEng); err != nil || ok {
+			t.Fatalf("outside-test inline replay under --mock-noise-strict with changed tenant must be REFUSED (ok=%v err=%v)", ok, err)
+		}
+	})
+}
+
+func TestMySQLAutoLearn_TieOverlapOversizedSkipAnd512KiB(t *testing.T) {
+	t0 := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	winStart := t0.Add(-time.Second)
+	winEnd := t0.Add(time.Minute)
+	detectEng := replayer.NoiseEngineForTest(true, false)
+
+	t.Run("a_learn_whotext_plain_text_reversed_order_picks_matching_customer", func(t *testing.T) {
+		const q = "INSERT INTO notes(msg) VALUES (?)"
+		mAlice := mkAutoLearnExecMockWithAuth("m-who-alice", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "region=north team=alpha ticket=old1"},
+		}, 11, t0, "shop", "root")
+		mBob := mkAutoLearnExecMockWithAuth("m-who-bob", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "region=south team=beta ticket=old2"},
+		}, 22, t0.Add(time.Second), "shop", "root")
+		mm := makeFilledExactMySQLManager(t, "tc-who-text", []*models.Mock{mAlice, mBob}, []*models.Mock{mAlice, mBob}, winStart, winEnd)
+
+		// Ask in REVERSED order (beta first, with one word changed): must pick mBob (22), never mAlice (11).
+		req1, dctx1 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "region=south team=beta ticket=new9"},
+		}, "shop", "root")
+		resp1, ok1, miss1, err1 := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm, dctx1, detectEng)
+		if err1 != nil || !ok1 {
+			t.Fatalf("reversed beta call must be served (ok=%v err=%v miss=%s)", ok1, err1, miss1)
+		}
+		if got := okRowsOf(resp1); got != 22 {
+			t.Fatalf("learn.whotext plain text reversed order got AffectedRows=%d, want 22 (mBob, not mAlice 11)", got)
+		}
+		req2, dctx2 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "region=north team=alpha ticket=new8"},
+		}, "shop", "root")
+		resp2, ok2, miss2, err2 := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm, dctx2, detectEng)
+		if err2 != nil || !ok2 {
+			t.Fatalf("second alpha call must be served (ok=%v err=%v miss=%s)", ok2, err2, miss2)
+		}
+		if got := okRowsOf(resp2); got != 11 {
+			t.Fatalf("learn.whotext plain text second call got AffectedRows=%d, want 11 (mAlice)", got)
+		}
+	})
+
+	t.Run("a_afteropt_marked_swap_and_join_reversed_order_picks_matching_customer", func(t *testing.T) {
+		defaultEng := replayer.NoiseEngineForTest(false, false)
+		const q = "INSERT INTO notes(msg) VALUES (?)"
+		mAlice := mkAutoLearnExecMockWithAuth("m-marked-alice", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "invoice_alice_morning_4711"},
+		}, 11, t0, "shop", "root")
+		mAlice.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+		mBob := mkAutoLearnExecMockWithAuth("m-marked-bob", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "invoice_bob_morning_4712"},
+		}, 22, t0.Add(time.Second), "shop", "root")
+		mBob.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-who-marked-prep", []*models.Mock{mAlice, mBob}, []*models.Mock{mAlice, mBob}, winStart, winEnd)
+
+		req1, dctx1 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "invoice_bob_evening_9999"},
+		}, "shop", "root")
+		resp1, ok1, miss1, err1 := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm, dctx1, defaultEng)
+		if err1 != nil || !ok1 {
+			t.Fatalf("marked prepared swapword bob must be served (ok=%v err=%v miss=%s)", ok1, err1, miss1)
+		}
+		if got := okRowsOf(resp1); got != 22 {
+			t.Fatalf("marked prepared swapword bob got AffectedRows=%d, want 22 (mBob, not mAlice 11)", got)
+		}
+		req2, dctx2 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "invoice_alice_evening_9998"},
+		}, "shop", "root")
+		resp2, ok2, miss2, err2 := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm, dctx2, defaultEng)
+		if err2 != nil || !ok2 {
+			t.Fatalf("marked prepared swapword alice must be served (ok=%v err=%v miss=%s)", ok2, err2, miss2)
+		}
+		if got := okRowsOf(resp2); got != 11 {
+			t.Fatalf("marked prepared swapword alice got AffectedRows=%d, want 11 (mAlice)", got)
+		}
+
+		// Text-literal marked recordings in default replay (learnwho join_l / text_l / code_l).
+		mlAlice := mkAutoLearnQueryMock("m-marked-lit-alice", "INSERT INTO notes(msg) VALUES ('invoice_alice_morning_4711')", 11, t0)
+		mlAlice.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mlBob := mkAutoLearnQueryMock("m-marked-lit-bob", "INSERT INTO notes(msg) VALUES ('invoice_bob_morning_4712')", 22, t0.Add(time.Second))
+		mlBob.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mmLit := makeFilledExactMySQLManager(t, "tc-who-marked-lit", []*models.Mock{mlAlice, mlBob}, []*models.Mock{mlAlice, mlBob}, winStart, winEnd)
+
+		lreq1, ldctx1 := mkAutoLearnQueryLive("INSERT INTO notes(msg) VALUES ('invoice_bob_evening_9999')")
+		lresp1, lok1, lmiss1, lerr1 := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), lreq1, mmLit, ldctx1, defaultEng)
+		if lerr1 != nil || !lok1 {
+			t.Fatalf("marked literal swapword bob must be served (ok=%v err=%v miss=%s)", lok1, lerr1, lmiss1)
+		}
+		if got := okRowsOf(lresp1); got != 22 {
+			t.Fatalf("marked literal swapword bob got AffectedRows=%d, want 22 (mlBob, not mlAlice 11)", got)
+		}
+
+		// Also cover learnwho text ("Report for alice, run N") and code ("for alice K7QX-4031")
+		// in both prepared and inline text-literal forms with default engine (marked).
+		for _, tc := range []struct {
+			name  string
+			a, b  string
+			liveB string
+			liveA string
+		}{
+			{
+				name:  "text",
+				a:     "Report for alice, run 4711",
+				b:     "Report for bob, run 4712",
+				liveB: "Summary for bob, run 9999",
+				liveA: "Summary for alice, run 9998",
+			},
+			{
+				name:  "code",
+				a:     "for alice K7QX-4031",
+				b:     "for bob K7QX-4032",
+				liveB: "with bob K7QX-9999",
+				liveA: "with alice K7QX-9998",
+			},
+		} {
+			mpA := mkAutoLearnExecMockWithAuth("m-mp-"+tc.name+"-a", q, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: tc.a}}, 11, t0, "shop", "root")
+			mpA.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+			mpB := mkAutoLearnExecMockWithAuth("m-mp-"+tc.name+"-b", q, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: tc.b}}, 22, t0.Add(time.Second), "shop", "root")
+			mpB.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+			mmp := makeFilledExactMySQLManager(t, "tc-mp-"+tc.name, []*models.Mock{mpA, mpB}, []*models.Mock{mpA, mpB}, winStart, winEnd)
+			pr1, pd1 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: tc.liveB}}, "shop", "root")
+			if r, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), pr1, mmp, pd1, defaultEng); err != nil || !ok || okRowsOf(r) != 22 {
+				t.Fatalf("marked prepared %s bob: want 22, got %d ok=%v err=%v miss=%s", tc.name, okRowsOf(r), ok, err, miss)
+			}
+			pr2, pd2 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: tc.liveA}}, "shop", "root")
+			if r, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), pr2, mmp, pd2, defaultEng); err != nil || !ok || okRowsOf(r) != 11 {
+				t.Fatalf("marked prepared %s alice: want 11, got %d ok=%v err=%v miss=%s", tc.name, okRowsOf(r), ok, err, miss)
+			}
+
+			mtA := mkAutoLearnQueryMock("m-mt-"+tc.name+"-a", fmt.Sprintf("INSERT INTO notes(msg) VALUES ('%s')", tc.a), 11, t0)
+			mtA.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+			mtB := mkAutoLearnQueryMock("m-mt-"+tc.name+"-b", fmt.Sprintf("INSERT INTO notes(msg) VALUES ('%s')", tc.b), 22, t0.Add(time.Second))
+			mtB.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+			mmt := makeFilledExactMySQLManager(t, "tc-mt-"+tc.name, []*models.Mock{mtA, mtB}, []*models.Mock{mtA, mtB}, winStart, winEnd)
+			tr1, td1 := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO notes(msg) VALUES ('%s')", tc.liveB))
+			if r, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), tr1, mmt, td1, defaultEng); err != nil || !ok || okRowsOf(r) != 22 {
+				t.Fatalf("marked literal %s bob: want 22, got %d ok=%v err=%v miss=%s", tc.name, okRowsOf(r), ok, err, miss)
+			}
+		}
+	})
+
+	t.Run("a_learn_whotext_json_reversed_order_picks_matching_members", func(t *testing.T) {
+		const q = "INSERT INTO summaries(doc) VALUES (?)"
+		mA := mkAutoLearnExecMockWithAuth("m-jwho-a", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"region":"emea","tier":"gold","note":"alpha-old"}`},
+		}, 31, t0, "shop", "root")
+		mB := mkAutoLearnExecMockWithAuth("m-jwho-b", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"region":"apac","tier":"silver","note":"beta-old"}`},
+		}, 42, t0.Add(time.Second), "shop", "root")
+		mm := makeFilledExactMySQLManager(t, "tc-who-json", []*models.Mock{mA, mB}, []*models.Mock{mA, mB}, winStart, winEnd)
+
+		req1, dctx1 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"region":"apac","tier":"silver","note":"beta-new"}`},
+		}, "shop", "root")
+		resp1, ok1, miss1, err1 := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm, dctx1, detectEng)
+		if err1 != nil || !ok1 {
+			t.Fatalf("reversed JSON apac call must be served (ok=%v err=%v miss=%s)", ok1, err1, miss1)
+		}
+		if got := okRowsOf(resp1); got != 42 {
+			t.Fatalf("learn.whotext JSON reversed order got AffectedRows=%d, want 42 (mB, not mA 31)", got)
+		}
+	})
+
+	t.Run("b_single_oversized_2mib_response_skipped_without_disabling_set_learning", func(t *testing.T) {
+		const q = "INSERT INTO autoamt_w(amount, city) VALUES (?, ?)"
+		mBig := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    "m-big-resp",
+			Kind:    models.MySQL,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks", "database": "shop", "username": "root"},
+				ReqTimestampMock: t0.Add(-5 * time.Second),
+				ResTimestampMock: t0.Add(-4 * time.Second),
+				MySQLRequests: []mysql.Request{
+					{
+						PacketBundle: mysql.PacketBundle{
+							Header: &mysql.PacketInfo{Type: "COM_QUERY"},
+							Message: &mysql.QueryPacket{
+								Query: "SELECT blob_text FROM exports WHERE id = 1",
+							},
+						},
+					},
+				},
+				MySQLResponses: []mysql.Response{
+					{
+						PacketBundle: mysql.PacketBundle{
+							Header: &mysql.PacketInfo{Type: "MySQLTextResultSet"},
+							Message: &mysql.TextResultSet{
+								Columns: []*mysql.ColumnDefinition41{{Name: "blob_text"}},
+								Rows: []*mysql.TextRow{
+									{Values: []mysql.ColumnEntry{{Name: "blob_text", Value: strings.Repeat("Z", 3<<20)}}},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		mTarget := mkAutoLearnExecMockWithAuth("m-after-big", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(5100)},
+			{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+		}, 1, t0, "shop", "root")
+		mm := makeFilledExactMySQLManager(t, "tc-big-resp", []*models.Mock{mBig, mTarget}, []*models.Mock{mTarget}, winStart, winEnd)
+
+		req, dctx := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(8200)},
+			{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+		}, "shop", "root")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, detectEng); err != nil || !ok {
+			t.Fatalf("single oversized 3 MiB response in set must be skipped, NOT disable learning for mTarget (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+	})
+
+	t.Run("b_5000_recordings_set_learns_unknown_and_refuses_known_value_from_4999th", func(t *testing.T) {
+		const q = "INSERT INTO bulk_items(code, city) VALUES (?, ?)"
+		const total = 5000
+		allMocks := make([]*models.Mock, 0, total)
+		for i := 0; i < total-1; i++ {
+			if i == total-2 {
+				allMocks = append(allMocks, mkAutoLearnExecMockWithAuth(
+					fmt.Sprintf("m-5k-%04d", i),
+					q,
+					[]mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("SKU-BULK-%05d", i)},
+						{Type: uint16(mysql.FieldTypeString), Value: "Mumbai"},
+					},
+					1,
+					t0.Add(-time.Duration(total-i)*time.Millisecond),
+					"shop", "root",
+				))
+				continue
+			}
+			allMocks = append(allMocks, mkAutoLearnExecMockWithAuth(
+				fmt.Sprintf("m-5k-%04d", i),
+				"SELECT id FROM catalog WHERE sku = ?",
+				[]mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("SKU-BULK-%05d", i)}},
+				1,
+				t0.Add(-time.Duration(total-i)*time.Millisecond),
+				"shop", "root",
+			))
+		}
+		mTarget := mkAutoLearnExecMockWithAuth("m-5k-target", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "CODE-OLD-0001"},
+			{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+		}, 1, t0, "shop", "root")
+		allMocks = append(allMocks, mTarget)
+
+		// 1) Unknown new value in a 5,000-recording set must learn and serve.
+		mm1 := makeFilledExactMySQLManager(t, "tc-5k-learn", allMocks, []*models.Mock{mTarget}, winStart, winEnd)
+		req1, dctx1 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "CODE-BRAND-NEW-9999"},
+			{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+		}, "shop", "root")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm1, dctx1, detectEng); err != nil || !ok {
+			t.Fatalf("5,000-recording set must learn unknown value without silent cap (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+
+		// 2) Value known on the same statement at recording #4998 (past 4,096!) must still be REFUSED.
+		mTarget2 := mkAutoLearnExecMockWithAuth("m-5k-target-2", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "CODE-OLD-0001"},
+			{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+		}, 1, t0, "shop", "root")
+		allMocks[total-1] = mTarget2
+		mm2 := makeFilledExactMySQLManager(t, "tc-5k-known", allMocks, []*models.Mock{mTarget2}, winStart, winEnd)
+		req2, dctx2 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "SKU-BULK-04998"},
+			{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+		}, "shop", "root")
+		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, detectEng); err != nil || ok {
+			t.Fatalf("value from same-statement recording #4998 (past 4,096) in 5,000-recording set must be REFUSED (ok=%v err=%v)", ok, err)
+		}
+	})
+
+	t.Run("c_decoded_request_body_over_512kib_not_learned", func(t *testing.T) {
+		const q = "INSERT INTO blobs(note, city) VALUES (?, ?)"
+		bigBlob := strings.Repeat("a", 520<<10)
+		// C1: >512 KiB request with plain-word drift (Pune -> Surat) must NOT be auto-learned or served.
+		mBigReq := mkAutoLearnExecMockWithAuth("m-over-512k-autolearn", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: bigBlob},
+			{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+		}, 1, t0, "shop", "root")
+		mm := makeFilledExactMySQLManager(t, "tc-over-512k-c1", []*models.Mock{mBigReq}, []*models.Mock{mBigReq}, winStart, winEnd)
+
+		req, dctx := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: bigBlob},
+			{Type: uint16(mysql.FieldTypeString), Value: "Surat"},
+		}, "shop", "root")
+		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, detectEng); err != nil || ok {
+			t.Fatalf("decoded request body > 512 KiB must NOT be auto-learned (ok=%v err=%v)", ok, err)
+		}
+
+		// C2: >512 KiB request served via normal door must NOT write any learned noise mark onto ReqBodyNoise.
+		mBigNorm := mkAutoLearnExecMockWithAuth("m-over-512k-norm", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: bigBlob + "-rec"},
+			{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+		}, 1, t0, "shop", "root")
+		mm2 := makeFilledExactMySQLManager(t, "tc-over-512k-c2", []*models.Mock{mBigNorm}, []*models.Mock{mBigNorm}, winStart, winEnd)
+		req2, dctx2 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: bigBlob + "-live"},
+			{Type: uint16(mysql.FieldTypeString), Value: "Pune"},
+		}, "shop", "root")
+		_, ok2, _, err2 := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, detectEng)
+		if err2 != nil {
+			t.Fatalf("unexpected error on C2: %v", err2)
+		}
+		if ok2 {
+			reloaded := persistAndReloadMySQLMocks(t, []*models.Mock{mBigNorm}, mm2.GetConsumedMocks())
+			if len(reloaded[0].Spec.ReqBodyNoise) > 0 {
+				t.Fatalf("decoded request body > 512 KiB served via normal door must NOT learn any ReqBodyNoise mark, got %v", reloaded[0].Spec.ReqBodyNoise)
+			}
+		}
+	})
+
+	t.Run("d_unrelated_word_and_small_number_in_other_stmt_learned_and_cross_index_json_list_vetoed", func(t *testing.T) {
+		const qOtherWord = "SELECT id FROM shift_slots WHERE label = ?"
+		const qOtherNum = "SELECT id FROM priority_tiers WHERE level = ?"
+		const qTarget = "INSERT INTO delivery_notes(note_word, seq_rank) VALUES (?, ?)"
+
+		mOtherWord := mkAutoLearnExecMockWithAuth("m-other-word", qOtherWord, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "evening"},
+		}, 1, t0.Add(-2*time.Second), "shop", "root")
+		mOtherNum := mkAutoLearnExecMockWithAuth("m-other-num", qOtherNum, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(3)},
+		}, 2, t0.Add(-time.Second), "shop", "root")
+		mTargetWord := mkAutoLearnExecMockWithAuth("m-target-word", qTarget, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "morning"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+		}, 3, t0, "shop", "root")
+
+		// 1) An unrelated word ("evening") in a DIFFERENT statement must NOT veto learning on qTarget.
+		mm1 := makeFilledExactMySQLManager(t, "tc-other-stmt-word", []*models.Mock{mOtherWord, mOtherNum, mTargetWord}, []*models.Mock{mTargetWord}, winStart, winEnd)
+		req1, dctx1 := mkAutoLearnExecLiveWithAuth(3, qTarget, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "evening"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+		}, "shop", "root")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm1, dctx1, detectEng); err != nil || !ok {
+			t.Fatalf("unrelated word in another statement must be learned, not vetoed (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+
+		// 2) A small number (3) in a DIFFERENT statement must NOT veto learning on qTarget.
+		mTargetNum := mkAutoLearnExecMockWithAuth("m-target-num", qTarget, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "morning"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(7)},
+		}, 3, t0, "shop", "root")
+		mm2 := makeFilledExactMySQLManager(t, "tc-other-stmt-num", []*models.Mock{mOtherWord, mOtherNum, mTargetNum}, []*models.Mock{mTargetNum}, winStart, winEnd)
+		req2, dctx2 := mkAutoLearnExecLiveWithAuth(3, qTarget, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "morning"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(3)},
+		}, "shop", "root")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, detectEng); err != nil || !ok {
+			t.Fatalf("small number in another statement must be learned, not vetoed (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+
+		// 3) Cross-index JSON list element on the SAME statement must stay VETOED via collapsed ".*" path.
+		const qJSON = "INSERT INTO tag_batches(payload) VALUES (?)"
+		mJSONOther := mkAutoLearnExecMockWithAuth("m-json-other", qJSON, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tags":["alpha","beta"]}`},
+		}, 4, t0.Add(-time.Second), "shop", "root")
+		mJSONTarget := mkAutoLearnExecMockWithAuth("m-json-target", qJSON, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tags":["gamma","delta"]}`},
+		}, 4, t0, "shop", "root")
+		mm3 := makeFilledExactMySQLManager(t, "tc-json-list-cross-index", []*models.Mock{mJSONOther, mJSONTarget}, []*models.Mock{mJSONTarget}, winStart, winEnd)
+		req3, dctx3 := mkAutoLearnExecLiveWithAuth(4, qJSON, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tags":["beta","delta"]}`},
+		}, "shop", "root")
+		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req3, mm3, dctx3, detectEng); err != nil || ok {
+			t.Fatalf("cross-index JSON list element recorded in another mock of same statement must be VETOED (ok=%v err=%v)", ok, err)
+		}
+	})
+}
+
+// TestMySQL_MeasuredJSONMemberPreservesRecordedOrder verifies that ordinary
+// in-test strict matching (without --mock-noise-detection) preserves recorded
+// order even when a later recording happens to share a measured JSON member
+// (such as duration_ms) alongside a long text column and a timestamp.
+func TestMySQL_MeasuredJSONMemberPreservesRecordedOrder(t *testing.T) {
+	recBase := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	winStart := recBase.Add(-time.Second)
+	winEnd := recBase.Add(time.Minute)
+	const ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	const recTS = "2026-12-20 10:00:00"
+	const liveTS = "2026-12-26 14:45:00"
+
+	for _, count := range []int{2, 3} {
+		t.Run(fmt.Sprintf("prepared_%d_recordings", count), func(t *testing.T) {
+			const q = "INSERT INTO api_logs (user_agent, meta, created_at) VALUES (?, ?, ?)"
+			durations := []int{12, 1, 1}
+			mocks := make([]*models.Mock, 0, count)
+			for i := 0; i < count; i++ {
+				meta := fmt.Sprintf(`{"request_id":"11111111-1111-4111-8111-00000000000%d","duration_ms":%d}`, i+1, durations[i])
+				mocks = append(mocks, mkAutoLearnExecMockWithAuth(
+					fmt.Sprintf("api-log-prep-%d", i+1),
+					q,
+					[]mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: ua},
+						{Type: uint16(mysql.FieldTypeString), Value: meta},
+						{Type: uint16(mysql.FieldTypeString), Value: recTS},
+					},
+					uint64(101+i),
+					recBase.Add(time.Duration(i)*time.Second),
+					"shop", "root",
+				))
+			}
+			mm := makeFilledExactMySQLManager(t, fmt.Sprintf("tc-api-log-prep-%d", count), mocks, mocks, winStart, winEnd)
+			for i := 0; i < count; i++ {
+				liveMeta := fmt.Sprintf(`{"request_id":"99999999-9999-4999-8999-00000000000%d","duration_ms":1}`, i+1)
+				req, dctx := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: ua},
+					{Type: uint16(mysql.FieldTypeString), Value: liveMeta},
+					{Type: uint16(mysql.FieldTypeString), Value: liveTS},
+				}, "shop", "root")
+				resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), req, mm, dctx)
+				if err != nil || !ok {
+					t.Fatalf("prepared call %d/%d: want match, got ok=%v err=%v miss=%s", i+1, count, ok, err, miss)
+				}
+				if got, want := okRowsOf(resp), uint64(101+i); got != want {
+					t.Fatalf("prepared call %d/%d: got id=%d, want %d (recorded order must beat measured duration_ms)", i+1, count, got, want)
+				}
+			}
+		})
+
+		t.Run(fmt.Sprintf("text_%d_recordings", count), func(t *testing.T) {
+			durations := []int{12, 1, 1}
+			mocks := make([]*models.Mock, 0, count)
+			for i := 0; i < count; i++ {
+				meta := fmt.Sprintf(`{"request_id":"11111111-1111-4111-8111-00000000000%d","duration_ms":%d}`, i+1, durations[i])
+				q := fmt.Sprintf("INSERT INTO api_logs (user_agent, meta, created_at) VALUES ('%s', '%s', '%s')", ua, meta, recTS)
+				mocks = append(mocks, mkAutoLearnQueryMock(
+					fmt.Sprintf("api-log-text-%d", i+1),
+					q,
+					uint64(101+i),
+					recBase.Add(time.Duration(i)*time.Second),
+				))
+			}
+			mm := makeFilledExactMySQLManager(t, fmt.Sprintf("tc-api-log-text-%d", count), mocks, mocks, winStart, winEnd)
+			for i := 0; i < count; i++ {
+				liveMeta := fmt.Sprintf(`{"request_id":"99999999-9999-4999-8999-00000000000%d","duration_ms":1}`, i+1)
+				q := fmt.Sprintf("INSERT INTO api_logs (user_agent, meta, created_at) VALUES ('%s', '%s', '%s')", ua, liveMeta, liveTS)
+				req, dctx := mkAutoLearnQueryLive(q)
+				resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), req, mm, dctx)
+				if err != nil || !ok {
+					t.Fatalf("text call %d/%d: want match, got ok=%v err=%v miss=%s", i+1, count, ok, err, miss)
+				}
+				if got, want := okRowsOf(resp), uint64(101+i); got != want {
+					t.Fatalf("text call %d/%d: got id=%d, want %d (recorded order must beat measured duration_ms)", i+1, count, got, want)
+				}
+			}
+		})
+	}
+
+	// Run A: fresh UUID + measured log text (2, 6, and 40 recordings, prepared and text).
+	for _, count := range []int{2, 6, 40} {
+		t.Run(fmt.Sprintf("runA_import_log_prepared_%d", count), func(t *testing.T) {
+			const q = "INSERT INTO import_log (run_id, message) VALUES (?, ?)"
+			mocks := make([]*models.Mock, 0, count)
+			for i := 0; i < count; i++ {
+				rowsWritten := 3 + 2*i
+				if i == 1 {
+					rowsWritten = 5
+				}
+				mocks = append(mocks, mkAutoLearnExecMockWithAuth(
+					fmt.Sprintf("imp-prep-%d-%d", count, i+1),
+					q,
+					[]mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("11111111-1111-4111-8111-%012d", i+1)},
+						{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("Import finished, %d rows written to the archive", rowsWritten)},
+					},
+					uint64(101+i),
+					recBase.Add(time.Duration(i)*time.Second),
+					"shop", "root",
+				))
+			}
+			mm := makeFilledExactMySQLManager(t, fmt.Sprintf("tc-imp-prep-%d", count), mocks, mocks, winStart, winEnd)
+			for i := 0; i < count; i++ {
+				rowsWritten := 3 + 2*i
+				if i == 1 {
+					rowsWritten = 5
+				}
+				req, dctx := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("99999999-9999-4999-8999-%012d", i+1)},
+					{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("Import finished, %d rows written to the archive", rowsWritten)},
+				}, "shop", "root")
+				resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), req, mm, dctx)
+				if err != nil || !ok {
+					t.Fatalf("runA prepared %d call %d: want match, got ok=%v err=%v miss=%s", count, i+1, ok, err, miss)
+				}
+				if got, want := okRowsOf(resp), uint64(101+i); got != want {
+					t.Fatalf("runA prepared %d call %d: got id=%d, want %d (recorded order)", count, i+1, got, want)
+				}
+			}
+		})
+
+		t.Run(fmt.Sprintf("runA_import_log_text_%d", count), func(t *testing.T) {
+			mocks := make([]*models.Mock, 0, count)
+			for i := 0; i < count; i++ {
+				rowsWritten := 3 + 2*i
+				q := fmt.Sprintf("INSERT INTO import_log (run_id, message) VALUES ('11111111-1111-4111-8111-%012d', 'Import finished, %d rows written to the archive')", i+1, rowsWritten)
+				mocks = append(mocks, mkAutoLearnQueryMock(
+					fmt.Sprintf("imp-text-%d-%d", count, i+1),
+					q,
+					uint64(101+i),
+					recBase.Add(time.Duration(i)*time.Second),
+				))
+			}
+			mm := makeFilledExactMySQLManager(t, fmt.Sprintf("tc-imp-text-%d", count), mocks, mocks, winStart, winEnd)
+			for i := 0; i < count; i++ {
+				rowsWritten := 3 + 2*i
+				q := fmt.Sprintf("INSERT INTO import_log (run_id, message) VALUES ('99999999-9999-4999-8999-%012d', 'Import finished, %d rows written to the archive')", i+1, rowsWritten)
+				req, dctx := mkAutoLearnQueryLive(q)
+				resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), req, mm, dctx)
+				if err != nil || !ok {
+					t.Fatalf("runA text %d call %d: want match, got ok=%v err=%v miss=%s", count, i+1, ok, err, miss)
+				}
+				if got, want := okRowsOf(resp), uint64(101+i); got != want {
+					t.Fatalf("runA text %d call %d: got id=%d, want %d (recorded order)", count, i+1, got, want)
+				}
+			}
+		})
+	}
+
+	// Run B: message + created_at (5 recordings, prepared and text).
+	t.Run("runB_job_log_message_created_at_5_prepared", func(t *testing.T) {
+		const q = "INSERT INTO job_log (message, created_at) VALUES (?, ?)"
+		const count = 5
+		mocks := make([]*models.Mock, 0, count)
+		for i := 0; i < count; i++ {
+			mocks = append(mocks, mkAutoLearnExecMockWithAuth(
+				fmt.Sprintf("job-prep-%d", i+1),
+				q,
+				[]mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("Job finished, %d rows archived cleanly", 3+2*i)},
+					{Type: uint16(mysql.FieldTypeString), Value: recTS},
+				},
+				uint64(201+i),
+				recBase.Add(time.Duration(i)*time.Second),
+				"shop", "root",
+			))
+		}
+		mm := makeFilledExactMySQLManager(t, "tc-job-prep-5", mocks, mocks, winStart, winEnd)
+		for i := 0; i < count; i++ {
+			req, dctx := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("Job finished, %d rows archived cleanly", 3+2*i)},
+				{Type: uint16(mysql.FieldTypeString), Value: liveTS},
+			}, "shop", "root")
+			resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), req, mm, dctx)
+			if err != nil || !ok {
+				t.Fatalf("runB prepared call %d: want match, got ok=%v err=%v miss=%s", i+1, ok, err, miss)
+			}
+			if got, want := okRowsOf(resp), uint64(201+i); got != want {
+				t.Fatalf("runB prepared call %d: got id=%d, want %d (recorded order)", i+1, got, want)
+			}
+		}
+	})
+
+	t.Run("runB_job_log_message_created_at_5_text", func(t *testing.T) {
+		const count = 5
+		mocks := make([]*models.Mock, 0, count)
+		for i := 0; i < count; i++ {
+			q := fmt.Sprintf("INSERT INTO job_log (message, created_at) VALUES ('Job finished, %d rows archived cleanly', '%s')", 3+2*i, recTS)
+			mocks = append(mocks, mkAutoLearnQueryMock(
+				fmt.Sprintf("job-text-%d", i+1),
+				q,
+				uint64(201+i),
+				recBase.Add(time.Duration(i)*time.Second),
+			))
+		}
+		mm := makeFilledExactMySQLManager(t, "tc-job-text-5", mocks, mocks, winStart, winEnd)
+		for i := 0; i < count; i++ {
+			q := fmt.Sprintf("INSERT INTO job_log (message, created_at) VALUES ('Job finished, %d rows archived cleanly', '%s')", 3+2*i, liveTS)
+			req, dctx := mkAutoLearnQueryLive(q)
+			resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), req, mm, dctx)
+			if err != nil || !ok {
+				t.Fatalf("runB text call %d: want match, got ok=%v err=%v miss=%s", i+1, ok, err, miss)
+			}
+			if got, want := okRowsOf(resp), uint64(201+i); got != want {
+				t.Fatalf("runB text call %d: got id=%d, want %d (recorded order)", i+1, got, want)
+			}
+		}
+	})
+
+	// Runs A & B on marked recordings (afteropt default replay: computeOverlap=true,
+	// measured leaves still excluded so recorded order is preserved).
+	t.Run("runA_and_runB_marked_afteropt_preserves_recorded_order", func(t *testing.T) {
+		defaultEng := replayer.NoiseEngineForTest(false, false)
+		const qA = "INSERT INTO import_log (run_id, message) VALUES (?, ?)"
+		mA1 := mkAutoLearnExecMockWithAuth("imp-marked-1", qA, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "11111111-1111-4111-8111-000000000001"},
+			{Type: uint16(mysql.FieldTypeString), Value: "Import finished, 3 rows written to the archive"},
+		}, 301, recBase, "shop", "root")
+		mA1.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}, "body.parameters.1.value": {}}
+		mA2 := mkAutoLearnExecMockWithAuth("imp-marked-2", qA, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "11111111-1111-4111-8111-000000000002"},
+			{Type: uint16(mysql.FieldTypeString), Value: "Import finished, 5 rows written to the archive"},
+		}, 302, recBase.Add(time.Second), "shop", "root")
+		mA2.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}, "body.parameters.1.value": {}}
+		mmA := makeFilledExactMySQLManager(t, "tc-imp-marked", []*models.Mock{mA1, mA2}, []*models.Mock{mA1, mA2}, winStart, winEnd)
+
+		reqA, dctxA := mkAutoLearnExecLiveWithAuth(1, qA, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "99999999-9999-4999-8999-000000000001"},
+			{Type: uint16(mysql.FieldTypeString), Value: "Import finished, 5 rows written to the archive"},
+		}, "shop", "root")
+		respA, okA, missA, errA := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), reqA, mmA, dctxA, defaultEng)
+		if errA != nil || !okA || okRowsOf(respA) != 301 {
+			t.Fatalf("runA marked afteropt: want id=301, got id=%d ok=%v err=%v miss=%s", okRowsOf(respA), okA, errA, missA)
+		}
+
+		// Run B text-literal marked.
+		mB1 := mkAutoLearnQueryMock("job-marked-1", fmt.Sprintf("INSERT INTO job_log (message, created_at) VALUES ('Job finished, 3 rows archived cleanly', '%s')", recTS), 401, recBase)
+		mB1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}, "body.query.literals.1": {}}
+		mB2 := mkAutoLearnQueryMock("job-marked-2", fmt.Sprintf("INSERT INTO job_log (message, created_at) VALUES ('Job finished, 5 rows archived cleanly', '%s')", recTS), 402, recBase.Add(time.Second))
+		mB2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}, "body.query.literals.1": {}}
+		mmB := makeFilledExactMySQLManager(t, "tc-job-marked", []*models.Mock{mB1, mB2}, []*models.Mock{mB1, mB2}, winStart, winEnd)
+
+		reqB, dctxB := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO job_log (message, created_at) VALUES ('Job finished, 5 rows archived cleanly', '%s')", liveTS))
+		respB, okB, missB, errB := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), reqB, mmB, dctxB, defaultEng)
+		if errB != nil || !okB || okRowsOf(respB) != 401 {
+			t.Fatalf("runB marked afteropt text: want id=401, got id=%d ok=%v err=%v miss=%s", okRowsOf(respB), okB, errB, missB)
+		}
+	})
+
+	// Run C: JSON latencyMs across plain replay, learning mode (--mock-noise-detection),
+	// and marked afteropt replay (prepared and text).
+	for _, mode := range []struct {
+		name   string
+		detect bool
+		marked bool
+	}{
+		{name: "plain_unmarked", detect: false, marked: false},
+		{name: "learning_detect", detect: true, marked: false},
+		{name: "marked_afteropt", detect: false, marked: true},
+	} {
+		t.Run("runC_latencyMs_prepared_"+mode.name, func(t *testing.T) {
+			eng := replayer.NoiseEngineForTest(mode.detect, false)
+			const q = "INSERT INTO api_logs (user_agent, meta, created_at) VALUES (?, ?, ?)"
+			m1 := mkAutoLearnExecMockWithAuth("lat-prep-1", q, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: ua},
+				{Type: uint16(mysql.FieldTypeString), Value: `{"request_id":"11111111-1111-4111-8111-000000000001","latencyMs":12}`},
+				{Type: uint16(mysql.FieldTypeString), Value: recTS},
+			}, 501, recBase, "shop", "root")
+			m2 := mkAutoLearnExecMockWithAuth("lat-prep-2", q, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: ua},
+				{Type: uint16(mysql.FieldTypeString), Value: `{"request_id":"11111111-1111-4111-8111-000000000002","latencyMs":1}`},
+				{Type: uint16(mysql.FieldTypeString), Value: recTS},
+			}, 502, recBase.Add(time.Second), "shop", "root")
+			if mode.marked {
+				m1.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}, "body.parameters.2.value": {}}
+				m2.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}, "body.parameters.2.value": {}}
+			}
+			mm := makeFilledExactMySQLManager(t, "tc-lat-prep-"+mode.name, []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, winStart, winEnd)
+			req, dctx := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: ua},
+				{Type: uint16(mysql.FieldTypeString), Value: `{"request_id":"99999999-9999-4999-8999-000000000001","latencyMs":1}`},
+				{Type: uint16(mysql.FieldTypeString), Value: liveTS},
+			}, "shop", "root")
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, eng)
+			if err != nil || !ok || okRowsOf(resp) != 501 {
+				t.Fatalf("runC prepared %s: want id=501, got id=%d ok=%v err=%v miss=%s", mode.name, okRowsOf(resp), ok, err, miss)
+			}
+		})
+
+		t.Run("runC_latencyMs_text_"+mode.name, func(t *testing.T) {
+			eng := replayer.NoiseEngineForTest(mode.detect, false)
+			m1 := mkAutoLearnQueryMock("lat-text-1", fmt.Sprintf("INSERT INTO api_logs (user_agent, meta, created_at) VALUES ('%s', '{\"request_id\":\"11111111-1111-4111-8111-000000000001\",\"latencyMs\":12}', '%s')", ua, recTS), 601, recBase)
+			m2 := mkAutoLearnQueryMock("lat-text-2", fmt.Sprintf("INSERT INTO api_logs (user_agent, meta, created_at) VALUES ('%s', '{\"request_id\":\"11111111-1111-4111-8111-000000000002\",\"latencyMs\":1}', '%s')", ua, recTS), 602, recBase.Add(time.Second))
+			if mode.marked {
+				m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.1": {}, "body.query.literals.2": {}}
+				m2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.1": {}, "body.query.literals.2": {}}
+			}
+			mm := makeFilledExactMySQLManager(t, "tc-lat-text-"+mode.name, []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, winStart, winEnd)
+			req, dctx := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO api_logs (user_agent, meta, created_at) VALUES ('%s', '{\"request_id\":\"99999999-9999-4999-8999-000000000001\",\"latencyMs\":1}', '%s')", ua, liveTS))
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, eng)
+			if err != nil || !ok || okRowsOf(resp) != 601 {
+				t.Fatalf("runC text %s: want id=601, got id=%d ok=%v err=%v miss=%s", mode.name, okRowsOf(resp), ok, err, miss)
+			}
+		})
+	}
+}
+
+func TestMySQLAutoLearn_MarkedOverlapNoEarlyReturnOnWarmIndexOrFiveCands(t *testing.T) {
+	t0 := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	winStart := t0.Add(-time.Second)
+	winEnd := t0.Add(time.Minute)
+	defaultEng := replayer.NoiseEngineForTest(false, false)
+
+	t.Run("five_marked_customers_bob_first_inline", func(t *testing.T) {
+		names := []string{"alice", "bob", "carol", "david", "frank"}
+		mocks := make([]*models.Mock, 0, len(names))
+		for i, name := range names {
+			q := fmt.Sprintf("INSERT INTO notes(msg) VALUES ('Report for %s, run %d')", name, 4711+i)
+			m := mkAutoLearnQueryMock(fmt.Sprintf("m-5cust-%s", name), q, uint64(101+i), t0.Add(time.Duration(i)*time.Second))
+			m.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+			mocks = append(mocks, m)
+		}
+		mm := makeFilledExactMySQLManager(t, "tc-5cust-marked", mocks, mocks, winStart, winEnd)
+
+		// Bob asks first with a new run number: must get bob (102), never alice (101).
+		reqBob, dctxBob := mkAutoLearnQueryLive("INSERT INTO notes(msg) VALUES ('Report for bob, run 9999')")
+		respBob, okBob, missBob, errBob := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), reqBob, mm, dctxBob, defaultEng)
+		if errBob != nil || !okBob {
+			t.Fatalf("5-customer bob call must be served (ok=%v err=%v miss=%s)", okBob, errBob, missBob)
+		}
+		if got := okRowsOf(respBob); got != 102 {
+			t.Fatalf("5-customer marked bob-first got id=%d, want 102 (bob, not alice 101)", got)
+		}
+	})
+
+	t.Run("two_marked_customers_warm_index_32_other_calls_bob_first_inline", func(t *testing.T) {
+		mocks := make([]*models.Mock, 0, 35)
+		// Seed 32 other recordings in the same test so the own-test index threshold (>=32) is met.
+		for i := 0; i < 32; i++ {
+			q := fmt.Sprintf("INSERT INTO audit_pad(req_id) VALUES ('11111111-1111-4111-8111-%012d')", i+1)
+			mocks = append(mocks, mkAutoLearnQueryMock(fmt.Sprintf("m-pad-%d", i+1), q, uint64(1000+i), t0.Add(time.Duration(i)*time.Millisecond)))
+		}
+		mAlice := mkAutoLearnQueryMock("m-warm-alice", "INSERT INTO notes(msg) VALUES ('Report for alice, run 4711')", 11, t0.Add(time.Second))
+		mAlice.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mBob := mkAutoLearnQueryMock("m-warm-bob", "INSERT INTO notes(msg) VALUES ('Report for bob, run 4712')", 22, t0.Add(2*time.Second))
+		mBob.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mocks = append(mocks, mAlice, mBob)
+
+		mm := makeFilledExactMySQLManager(t, "tc-warm-idx-marked", mocks, mocks, winStart, winEnd)
+
+		// Trigger index build via a drifted UUID call first.
+		warmReq, warmDctx := mkAutoLearnQueryLive("INSERT INTO audit_pad(req_id) VALUES ('99999999-9999-4999-8999-000000000001')")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), warmReq, mm, warmDctx, defaultEng); err != nil || !ok {
+			t.Fatalf("warm-up drifted call must be served (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+
+		// Now bob asks first on the warm index: must get bob (22), never alice (11).
+		reqBob, dctxBob := mkAutoLearnQueryLive("INSERT INTO notes(msg) VALUES ('Report for bob, run 9999')")
+		respBob, okBob, missBob, errBob := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), reqBob, mm, dctxBob, defaultEng)
+		if errBob != nil || !okBob {
+			t.Fatalf("warm-index bob call must be served (ok=%v err=%v miss=%s)", okBob, errBob, missBob)
+		}
+		if got := okRowsOf(respBob); got != 22 {
+			t.Fatalf("warm-index marked bob-first got id=%d, want 22 (bob, not alice 11)", got)
+		}
+	})
+
+	t.Run("asymmetric_unmarked_earlier_vs_marked_later_symmetric_overlap", func(t *testing.T) {
+		mEarlier := mkAutoLearnQueryMock("m-asym-unmarked", "INSERT INTO audit_text(msg) VALUES ('Daily report for Saturday')", 31, t0)
+		mLater := mkAutoLearnQueryMock("m-asym-marked", "INSERT INTO audit_text(msg) VALUES ('Export 8f3a91c2 for Acme ready')", 42, t0.Add(time.Second))
+		mLater.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-asym-overlap", []*models.Mock{mEarlier, mLater}, []*models.Mock{mEarlier, mLater}, winStart, winEnd)
+
+		req, dctx := mkAutoLearnQueryLive("INSERT INTO audit_text(msg) VALUES ('Daily report for Monday')")
+		resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+		if err != nil || !ok {
+			t.Fatalf("asymmetric overlap call must be served (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+		if got := okRowsOf(resp); got != 31 {
+			t.Fatalf("asymmetric unmarked vs marked got id=%d, want 31 (Daily report for Saturday, not marked Export 42)", got)
+		}
+	})
+}
+
+func TestMySQLAutoLearn_LongMarkedPayloadClockShiftNoSwap(t *testing.T) {
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+	recAt := now.Add(-24 * time.Hour)
+	winStart := recAt.Add(-time.Second)
+	winEnd := recAt.Add(time.Minute)
+	defaultEng := replayer.NoiseEngineForTest(false, false)
+
+	mkJobJSON := func(uuidSuffix int, day string) string {
+		return fmt.Sprintf(
+			`{"jobId":"11111111-1111-4111-8111-%012d","day":"%s","kind":"daily","region":"us-east-1","source":"scheduler","pipeline":"nightly-summary-report","format":"parquet"}`,
+			uuidSuffix, day,
+		)
+	}
+	mkLiveJobJSON := func(uuidSuffix int, day string) string {
+		return fmt.Sprintf(
+			`{"jobId":"99999999-9999-4999-8999-%012d","day":"%s","kind":"daily","region":"us-east-1","source":"scheduler","pipeline":"nightly-summary-report","format":"parquet"}`,
+			uuidSuffix, day,
+		)
+	}
+
+	t.Run("prepared_2day_long_json_payload_clock_plus1", func(t *testing.T) {
+		sqlText := "INSERT INTO report_jobs (payload) VALUES (?)"
+		day0 := recAt.Add(-24 * time.Hour).Format("2006-01-02")
+		day1 := recAt.Format("2006-01-02")
+		day2 := now.Format("2006-01-02")
+
+		m1 := mkAutoLearnExecMockWithAuth("m-job-1", sqlText, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: mkJobJSON(1, day0)}}, 101, recAt, "shop", "root")
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.stmt.params.0": {}}
+		m2 := mkAutoLearnExecMockWithAuth("m-job-2", sqlText, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: mkJobJSON(2, day1)}}, 102, recAt.Add(time.Second), "shop", "root")
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.stmt.params.0": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-job-prep-2d", []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, winStart, winEnd)
+
+		for i, want := range []struct {
+			day string
+			id  uint64
+		}{{day1, 101}, {day2, 102}} {
+			req, dctx := mkAutoLearnExecLiveWithAuth(1, sqlText, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: mkLiveJobJSON(i+1, want.day)}}, "shop", "root")
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok {
+				t.Fatalf("call %d (%s): must be served (ok=%v err=%v miss=%s)", i+1, want.day, ok, err, miss)
+			}
+			if got := okRowsOf(resp); got != want.id {
+				t.Fatalf("call %d (%s): got id=%d, want %d (recorded order)", i+1, want.day, got, want.id)
+			}
+		}
+	})
+
+	t.Run("prepared_7day_long_json_payload_clock_plus1", func(t *testing.T) {
+		sqlText := "INSERT INTO report_jobs (payload) VALUES (?)"
+		mocks := make([]*models.Mock, 0, 7)
+		for i := 0; i < 7; i++ {
+			day := recAt.AddDate(0, 0, i-6).Format("2006-01-02")
+			m := mkAutoLearnExecMockWithAuth(fmt.Sprintf("m-job7-%d", i+1), sqlText, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: mkJobJSON(i+1, day)}}, uint64(101+i), recAt.Add(time.Duration(i)*time.Second), "shop", "root")
+			m.Spec.ReqBodyNoise = map[string][]string{"body.stmt.params.0": {}}
+			mocks = append(mocks, m)
+		}
+		mm := makeFilledExactMySQLManager(t, "tc-job-prep-7d", mocks, mocks, winStart, winEnd)
+
+		for i := 0; i < 7; i++ {
+			liveDay := recAt.AddDate(0, 0, i-5).Format("2006-01-02")
+			req, dctx := mkAutoLearnExecLiveWithAuth(1, sqlText, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: mkLiveJobJSON(i+1, liveDay)}}, "shop", "root")
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok {
+				t.Fatalf("7day call %d (%s): must be served (ok=%v err=%v miss=%s)", i+1, liveDay, ok, err, miss)
+			}
+			if got := okRowsOf(resp); got != uint64(101+i) {
+				t.Fatalf("7day call %d (%s): got id=%d, want %d (recorded order)", i+1, liveDay, got, 101+i)
+			}
+		}
+	})
+
+	t.Run("inline_2day_long_json_payload_clock_plus1", func(t *testing.T) {
+		day0 := recAt.Add(-24 * time.Hour).Format("2006-01-02")
+		day1 := recAt.Format("2006-01-02")
+		day2 := now.Format("2006-01-02")
+
+		m1 := mkAutoLearnQueryMock("m-ijob-1", fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkJobJSON(1, day0)), 101, recAt)
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		m2 := mkAutoLearnQueryMock("m-ijob-2", fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkJobJSON(2, day1)), 102, recAt.Add(time.Second))
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-job-inline-2d", []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, winStart, winEnd)
+
+		for i, want := range []struct {
+			day string
+			id  uint64
+		}{{day1, 101}, {day2, 102}} {
+			req, dctx := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkLiveJobJSON(i+1, want.day)))
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok {
+				t.Fatalf("inline call %d (%s): must be served (ok=%v err=%v miss=%s)", i+1, want.day, ok, err, miss)
+			}
+			if got := okRowsOf(resp); got != want.id {
+				t.Fatalf("inline call %d (%s): got id=%d, want %d (recorded order)", i+1, want.day, got, want.id)
+			}
+		}
+	})
+
+	t.Run("inline_warm_index_32_long_json_payload_clock_plus1", func(t *testing.T) {
+		day0 := recAt.Add(-24 * time.Hour).Format("2006-01-02")
+		day1 := recAt.Format("2006-01-02")
+		day2 := now.Format("2006-01-02")
+
+		mocks := make([]*models.Mock, 0, 35)
+		for i := 0; i < 32; i++ {
+			q := fmt.Sprintf("INSERT INTO audit_pad(req_id) VALUES ('11111111-1111-4111-8111-%012d')", i+1)
+			mocks = append(mocks, mkAutoLearnQueryMock(fmt.Sprintf("m-wpad-%d", i+1), q, uint64(1000+i), recAt.Add(time.Duration(i)*time.Millisecond)))
+		}
+		m1 := mkAutoLearnQueryMock("m-wjob-1", fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkJobJSON(1, day0)), 101, recAt.Add(time.Second))
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		m2 := mkAutoLearnQueryMock("m-wjob-2", fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkJobJSON(2, day1)), 102, recAt.Add(2*time.Second))
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mocks = append(mocks, m1, m2)
+		mm := makeFilledExactMySQLManager(t, "tc-job-warm-2d", mocks, mocks, winStart, winEnd)
+
+		warmReq, warmDctx := mkAutoLearnQueryLive("INSERT INTO audit_pad(req_id) VALUES ('99999999-9999-4999-8999-000000000001')")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), warmReq, mm, warmDctx, defaultEng); err != nil || !ok {
+			t.Fatalf("warm-up call must be served (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+
+		for i, want := range []struct {
+			day string
+			id  uint64
+		}{{day1, 101}, {day2, 102}} {
+			req, dctx := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkLiveJobJSON(i+1, want.day)))
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok {
+				t.Fatalf("warm inline call %d (%s): must be served (ok=%v err=%v miss=%s)", i+1, want.day, ok, err, miss)
+			}
+			if got := okRowsOf(resp); got != want.id {
+				t.Fatalf("warm inline call %d (%s): got id=%d, want %d (recorded order)", i+1, want.day, got, want.id)
+			}
+		}
+	})
+
+	t.Run("inline_long_prose_with_date_and_time_clock_plus1", func(t *testing.T) {
+		day0 := recAt.Add(-24 * time.Hour).Format("2006-01-02")
+		day1 := recAt.Format("2006-01-02")
+		day2 := now.Format("2006-01-02")
+
+		mkProse := func(prefix string, idx int, day, hhmmss string) string {
+			return fmt.Sprintf(
+				"Daily summary report for %s at %s region=us-east-1 source=scheduler pipeline=nightly-summary-report format=parquet trace=%s-%012d",
+				day, hhmmss, prefix, idx,
+			)
+		}
+		m1 := mkAutoLearnQueryMock("m-prose-1", fmt.Sprintf("INSERT INTO report_notes (msg) VALUES ('%s')", mkProse("11111111-1111-4111-8111", 1, day0, "10:31:05")), 201, recAt)
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		m2 := mkAutoLearnQueryMock("m-prose-2", fmt.Sprintf("INSERT INTO report_notes (msg) VALUES ('%s')", mkProse("11111111-1111-4111-8111", 2, day1, "10:31:06")), 202, recAt.Add(time.Second))
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-prose-clock-2d", []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, winStart, winEnd)
+
+		for i, want := range []struct {
+			day    string
+			hhmmss string
+			id     uint64
+		}{{day1, "10:31:06", 201}, {day2, "10:31:07", 202}} {
+			req, dctx := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO report_notes (msg) VALUES ('%s')", mkProse("99999999-9999-4999-8999", i+1, want.day, want.hhmmss)))
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok {
+				t.Fatalf("prose call %d (%s): must be served (ok=%v err=%v miss=%s)", i+1, want.day, ok, err, miss)
+			}
+			if got := okRowsOf(resp); got != want.id {
+				t.Fatalf("prose call %d (%s): got id=%d, want %d (recorded order)", i+1, want.day, got, want.id)
+			}
+		}
+	})
+
+	t.Run("inline_marked_uuid_plus_date_stays_in_order", func(t *testing.T) {
+		day0 := recAt.Format("2006-01-02")
+		day1 := now.Format("2006-01-02")
+		m1 := mkAutoLearnQueryMock("m-iuuid-1", fmt.Sprintf("INSERT INTO orders(req_id, order_date) VALUES ('11111111-1111-4111-8111-000000000001', '%s')", day0), 301, recAt)
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}, "body.query.literals.1": {}}
+		m2 := mkAutoLearnQueryMock("m-iuuid-2", fmt.Sprintf("INSERT INTO orders(req_id, order_date) VALUES ('11111111-1111-4111-8111-000000000002', '%s')", day0), 302, recAt.Add(time.Second))
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}, "body.query.literals.1": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-inline-uuid-date", []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, winStart, winEnd)
+
+		for i, wantID := range []uint64{301, 302} {
+			req, dctx := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO orders(req_id, order_date) VALUES ('99999999-9999-4999-8999-%012d', '%s')", i+1, day1))
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok || okRowsOf(resp) != wantID {
+				t.Fatalf("inline uuid+date call %d: got id=%d ok=%v err=%v miss=%s, want %d", i+1, okRowsOf(resp), ok, err, miss, wantID)
 			}
 		}
 	})
