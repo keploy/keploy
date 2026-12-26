@@ -2275,7 +2275,7 @@ func tryMySQLOwnTestReorderedFastPath(
 	if pick.verdict == dynamicval.VerdictUnclear && hasMoreReordered && !reordBaseOpts.IndexIncomplete && !canStopUnclear(pick.mock) {
 		return mysqlFastPathResult{}
 	}
-	if pick.clockZonePin != nil {
+	if pick.clockZonePin != nil && !isProbeMockDb(mockDb) {
 		reordBaseOpts.ClockZonePin.CommitFrom(pick.clockZonePin)
 	}
 	usedMask := pick.masked

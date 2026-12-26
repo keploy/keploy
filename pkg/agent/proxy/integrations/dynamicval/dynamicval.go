@@ -337,6 +337,12 @@ type Options struct {
 	// quarter-hour zone pair (z1, z2) shared across all protocols for a test
 	// set (wired automatically by integrations.DynamicValOptions).
 	ClockZonePin *ClockZonePin
+
+	// ClockZonePinReadOnly allows a call to use an already-pinned
+	// ClockZonePin pair (and same-zone or DST fallback) without creating a new
+	// cross-zone pin (e.g. SQL WHERE / BETWEEN filter predicates whose column
+	// name is created_at).
+	ClockZonePinReadOnly bool
 }
 
 type inboundPairMatchKind uint8

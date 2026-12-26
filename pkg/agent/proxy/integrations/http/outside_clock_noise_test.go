@@ -790,34 +790,65 @@ func TestHTTPOutsideClockDoor_HuntZonesAppZonePlainDateDSTAndQueryPin(t *testing
 		}
 	})
 
-	t.Run("hunt3_query_since_local_time_ist_to_utc_served_and_pins", func(t *testing.T) {
+	t.Run("hunt3_query_timestamp_ist_to_utc_pins_and_since_uses_pin_while_lone_since_refused", func(t *testing.T) {
 		recAt := time.Date(2026, 12, 24, 14, 0, 7, 0, time.UTC)
 		now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
-		recURL := "http://svc.internal:8080/changes?since=2026-12-24T19:30:07"
-		liveURL := "http://svc.internal:8080/changes?since=2026-12-26T10:00:05"
+		recTSURL := "http://svc.internal:8080/changes?timestamp=2026-12-24T19:30:07"
+		liveTSURL := "http://svc.internal:8080/changes?timestamp=2026-12-26T10:00:05"
+		recSinceURL := "http://svc.internal:8080/changes?since=2026-12-24T19:30:07"
+		liveSinceURL := "http://svc.internal:8080/changes?since=2026-12-26T10:00:05"
 
-		m := mkOutside("changes-ist", "GET", recURL, "", recAt)
+		// Unpinned lone ?since= must NOT create a pin (refused as potential changed look-back).
+		mSinceOnly := mkOutside("changes-since-only", "GET", recSinceURL, "", recAt)
+		dbUnpinned := &outsideClockNoiseTestDb{
+			hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+				bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
+				appClock:                now,
+			},
+			sessionMocks: []*models.Mock{mSinceOnly},
+			openTest:     "test-1",
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		inSince := mkHourlyPerfReq("GET", liveSinceURL, map[string]string{
+			"Host": "svc.internal:8080",
+		}, "")
+		if ok, matched, _, err := h.matchOf(context.Background(), inSince, dbUnpinned, dbUnpinned, nil, nil, nil, false, false, false, false, false); err != nil || (ok && matched != nil) {
+			t.Fatalf("expected unpinned lone GET /changes?since= to be refused, got ok=%v matched=%v err=%v", ok, matched, err)
+		}
+		if z1, z2, pinned := integrations.DynamicValOptions(dbUnpinned, time.Time{}).ClockZonePin.Pair(); pinned {
+			t.Fatalf("refused lone ?since= must not pin ClockZonePin, got (%d, %d)", z1, z2)
+		}
+
+		// ?timestamp= IST->UTC pins (22, 0), and subsequent ?since= uses that pin and passes.
+		mTS := mkOutside("changes-ts-ist", "GET", recTSURL, "", recAt)
+		mSince := mkOutside("changes-since-ist", "GET", recSinceURL, "", recAt)
 		db := &outsideClockNoiseTestDb{
 			hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
 				bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
 				appClock:                now,
 			},
-			sessionMocks: []*models.Mock{m},
+			sessionMocks: []*models.Mock{mTS, mSince},
 			openTest:     "test-1",
 		}
-		h := &HTTP{Logger: zap.NewNop()}
-		in := mkHourlyPerfReq("GET", liveURL, map[string]string{
+		inTS := mkHourlyPerfReq("GET", liveTSURL, map[string]string{
 			"Host": "svc.internal:8080",
 		}, "")
-		ok, matched, _, err := h.matchOf(context.Background(), in, db, db, nil, nil, nil, false, false, false, false, false)
+		ok, matched, _, err := h.matchOf(context.Background(), inTS, db, db, nil, nil, nil, false, false, false, false, false)
 		if err != nil {
 			t.Fatalf("matchOf returned error: %v", err)
 		}
 		if !ok || matched == nil {
-			t.Fatal("expected GET /changes?since= IST->UTC to be served")
+			t.Fatal("expected GET /changes?timestamp= IST->UTC to be served")
 		}
 		if z1, z2, pinned := integrations.DynamicValOptions(db, time.Time{}).ClockZonePin.Pair(); !pinned || z1 != 22 || z2 != 0 {
 			t.Fatalf("ClockZonePin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+		}
+		ok2, matched2, _, err := h.matchOf(context.Background(), inSince, db, db, nil, nil, nil, false, false, false, false, false)
+		if err != nil {
+			t.Fatalf("matchOf (?since= under pin) returned error: %v", err)
+		}
+		if !ok2 || matched2 == nil {
+			t.Fatal("expected GET /changes?since= IST->UTC under existing pin to be served")
 		}
 	})
 
@@ -1196,6 +1227,145 @@ func TestHTTPOutsideClockDoor_LookBackAndLookAheadWindowsRefused(t *testing.T) {
 				got = matched2.Name
 			}
 			t.Fatalf("call 2 (1h): want own-1h, got ok=%v matched=%s", ok2, got)
+		}
+	})
+}
+
+func TestHTTPOutsideClockDoor_WindowEndingNowAndQuerySinceRefused(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 17, 3, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 17, 5, 0, time.UTC)
+	const metricsURL = "http://svc.internal:8080/metrics"
+	const leaseURL = "http://svc.internal:8080/lease"
+	const eventsURL = "http://svc.internal:8080/events"
+
+	mkOutside := func(name, method, targetURL, body string) *models.Mock {
+		hdr := map[string]string{"Host": "svc.internal:8080"}
+		if body != "" {
+			hdr["Content-Type"] = "application/json"
+		}
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method(method),
+					URL:    targetURL,
+					Header: hdr,
+					Body:   body,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       `{"ok":true}`,
+				},
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+		}
+	}
+
+	utcCtx := learn.WithProcZone(context.Background(), learn.ProcZone{Loc: time.UTC, Name: "UTC"})
+
+	t.Run("json_start_end_ending_now_refused_and_followon_expiry_refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+		}{
+			{"utc_proc_zone", utcCtx},
+			{"nil_proc_zone", context.Background()},
+		} {
+			mWin := mkOutside("win-prev-hour", "POST", metricsURL, `{"start":"2026-12-24T08:17:02","end":"2026-12-24T09:17:02"}`)
+			mExp := mkOutside("lease-1h", "POST", leaseURL, `{"owner":"orders","expiresAt":"2026-12-24T11:17:03"}`)
+			db := &outsideClockNoiseTestDb{
+				hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+					bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
+					appClock:                now,
+				},
+				sessionMocks: []*models.Mock{mWin, mExp},
+				openTest:     "test-1",
+			}
+			h := &HTTP{Logger: zap.NewNop()}
+			inWin := mkHourlyPerfReq("POST", metricsURL, map[string]string{
+				"Host":         "svc.internal:8080",
+				"Content-Type": "application/json",
+			}, `{"start":"2026-12-26T09:17:04","end":"2026-12-26T10:17:04"}`)
+			ok, matched, _, err := h.matchOf(tc.ctx, inWin, db, db, nil, nil, nil, false, false, false, false, false)
+			if err != nil {
+				t.Fatalf("%s: matchOf error: %v", tc.name, err)
+			}
+			if ok && matched != nil {
+				t.Fatalf("%s: expected previous-hour -> last-hour JSON window to be refused, got %s", tc.name, matched.Name)
+			}
+			if z1, z2, pinned := integrations.DynamicValOptions(db, time.Time{}).ClockZonePin.Pair(); pinned {
+				t.Fatalf("%s: refused JSON window must not pin ClockZonePin, got (%d, %d)", tc.name, z1, z2)
+			}
+
+			// Follow-on expiresAt (+1h -> +2h) must stay refused on the same db.
+			inExp := mkHourlyPerfReq("POST", leaseURL, map[string]string{
+				"Host":         "svc.internal:8080",
+				"Content-Type": "application/json",
+			}, `{"owner":"orders","expiresAt":"2026-12-26T12:17:05"}`)
+			okExp, matchedExp, _, err := h.matchOf(tc.ctx, inExp, db, db, nil, nil, nil, false, false, false, false, false)
+			if err != nil {
+				t.Fatalf("%s: follow-on expiry matchOf error: %v", tc.name, err)
+			}
+			if okExp && matchedExp != nil {
+				t.Fatalf("%s: follow-on expiresAt +1h->+2h must stay refused, got %s", tc.name, matchedExp.Name)
+			}
+		}
+	})
+
+	t.Run("query_from_to_and_lone_since_1h_to_now_refused", func(t *testing.T) {
+		mRange := mkOutside("q-range", "GET", "http://svc.internal:8080/metrics?from=2026-12-24T08:17:02&to=2026-12-24T09:17:02", "")
+		mSince := mkOutside("q-since", "GET", "http://svc.internal:8080/changes?since=2026-12-24T09:17:02", "")
+		db := &outsideClockNoiseTestDb{
+			hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+				bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
+				appClock:                now,
+			},
+			sessionMocks: []*models.Mock{mRange, mSince},
+			openTest:     "test-1",
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		inRange := mkHourlyPerfReq("GET", "http://svc.internal:8080/metrics?from=2026-12-26T09:17:04&to=2026-12-26T10:17:04", map[string]string{"Host": "svc.internal:8080"}, "")
+		if ok, m, _, err := h.matchOf(utcCtx, inRange, db, db, nil, nil, nil, false, false, false, false, false); err != nil || (ok && m != nil) {
+			t.Fatalf("expected GET ?from=&to= previous-hour -> last-hour to be refused, got ok=%v m=%v err=%v", ok, m, err)
+		}
+		inSince := mkHourlyPerfReq("GET", "http://svc.internal:8080/changes?since=2026-12-26T10:17:04", map[string]string{"Host": "svc.internal:8080"}, "")
+		if ok, m, _, err := h.matchOf(utcCtx, inSince, db, db, nil, nil, nil, false, false, false, false, false); err != nil || (ok && m != nil) {
+			t.Fatalf("expected GET ?since= 1h->now to be refused, got ok=%v m=%v err=%v", ok, m, err)
+		}
+		if z1, z2, pinned := integrations.DynamicValOptions(db, time.Time{}).ClockZonePin.Pair(); pinned {
+			t.Fatalf("refused query windows must not pin ClockZonePin, got (%d, %d)", z1, z2)
+		}
+	})
+
+	t.Run("positive_control_existing_pin_allows_query_since_and_window", func(t *testing.T) {
+		mCreate := mkOutside("evt-ist", "POST", eventsURL, `{"created_at":"2026-12-24T15:47:03"}`)
+		mSince := mkOutside("q-since-ist", "GET", "http://svc.internal:8080/changes?since=2026-12-24T15:47:03", "")
+		db := &outsideClockNoiseTestDb{
+			hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+				bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
+				appClock:                now,
+			},
+			sessionMocks: []*models.Mock{mCreate, mSince},
+			openTest:     "test-1",
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		inCreate := mkHourlyPerfReq("POST", eventsURL, map[string]string{
+			"Host":         "svc.internal:8080",
+			"Content-Type": "application/json",
+		}, `{"created_at":"2026-12-26T10:17:05"}`)
+		if ok, m, _, err := h.matchOf(utcCtx, inCreate, db, db, nil, nil, nil, false, false, false, false, false); err != nil || !ok || m == nil {
+			t.Fatalf("expected POST /events created_at IST->UTC to serve and pin, got ok=%v m=%v err=%v", ok, m, err)
+		}
+		if z1, z2, pinned := integrations.DynamicValOptions(db, time.Time{}).ClockZonePin.Pair(); !pinned || z1 != 22 || z2 != 0 {
+			t.Fatalf("pin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+		}
+		inSince := mkHourlyPerfReq("GET", "http://svc.internal:8080/changes?since=2026-12-26T10:17:05", map[string]string{"Host": "svc.internal:8080"}, "")
+		if ok, m, _, err := h.matchOf(utcCtx, inSince, db, db, nil, nil, nil, false, false, false, false, false); err != nil || !ok || m == nil {
+			t.Fatalf("expected GET ?since= under existing IST->UTC pin to be served, got ok=%v m=%v err=%v", ok, m, err)
 		}
 	})
 }

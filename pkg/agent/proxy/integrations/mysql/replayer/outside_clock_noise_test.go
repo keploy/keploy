@@ -359,18 +359,19 @@ func TestMySQLOutsideClockDoor_ExpiryColumnRefusedAndDoesNotPin(t *testing.T) {
 		now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
 		mExp1 := mkTestMySQLQueryMock(t, "sess-exp-1", "INSERT INTO sessions (expires_at) VALUES ('2026-12-25 11:00:00')", "ok-1", recAt, nil, nil)
 		mExp2 := mkTestMySQLQueryMock(t, "sess-exp-2", "INSERT INTO sessions (expires_at) VALUES ('2026-12-25 11:00:01')", "ok-2", recAt.Add(time.Second), nil, nil)
-		mIst := mkTestMySQLQueryMock(t, "heartbeat-ist", "SELECT id FROM heartbeats WHERE updated_at = '2026-12-25 15:30:00'", "ok-ist", recAt, nil, nil)
-		mm := setupManager(t, []*models.Mock{mExp1, mExp2, mIst}, recAt, now)
+		mIst1 := mkTestMySQLQueryMock(t, "heartbeat-ist-1", "UPDATE heartbeats SET updated_at = '2026-12-25 15:30:00' WHERE service = 'orders'", "ok-ist-1", recAt, nil, nil)
+		mIst2 := mkTestMySQLQueryMock(t, "heartbeat-ist-2", "UPDATE heartbeats SET updated_at = '2026-12-25 15:30:01' WHERE service = 'orders'", "ok-ist-2", recAt.Add(time.Second), nil, nil)
+		mm := setupManager(t, []*models.Mock{mExp1, mExp2, mIst1, mIst2}, recAt, now)
 
 		liveExp := liveTestQueryReq("INSERT INTO sessions (expires_at) VALUES ('2026-12-26 10:00:05')")
 		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExp, mm, nil); err != nil || ok {
 			t.Fatalf("expected outside INSERT with shortened expires_at (+1h -> +0h) to be refused, got ok=%v err=%v", ok, err)
 		}
 
-		// Pin must remain unpoisoned so a genuine Kolkata->UTC query still matches.
-		liveIst := liveTestQueryReq("SELECT id FROM heartbeats WHERE updated_at = '2026-12-26 10:00:05'")
+		// Pin must remain unpoisoned so a genuine Kolkata->UTC write still matches.
+		liveIst := liveTestQueryReq("UPDATE heartbeats SET updated_at = '2026-12-26 10:00:05' WHERE service = 'orders'")
 		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveIst, mm, nil); err != nil || !ok {
-			t.Fatalf("expected subsequent Kolkata->UTC SELECT to still match after refused expires_at, got ok=%v err=%v miss=%s", ok, err, miss)
+			t.Fatalf("expected subsequent Kolkata->UTC UPDATE to still match after refused expires_at, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
 	})
 
@@ -649,4 +650,123 @@ func TestMySQLClockZonePin_RejectedShortCodeOutsideWriteNeverPoisonsRealMatch(t 
 	if z1, z2, pinned := integrations.DynamicValOptions(mm, time.Time{}).ClockZonePin.Pair(); !pinned || z1 != 22 || z2 != 0 {
 		t.Fatalf("ClockZonePin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
 	}
+}
+
+func TestMySQLOutsideClockDoor_WhereCreatedAtBetweenWindowRefusedAndExistingPinUsed(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 10, 17, 3, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 17, 5, 0, time.UTC)
+	winStart := recAt.Add(time.Minute)
+	winEnd := recAt.Add(time.Hour)
+
+	setupSessionMgr := func(t *testing.T, mocks []*models.Mock) *proxy.MockManager {
+		t.Helper()
+		names := make([]string, 0, len(mocks))
+		for _, m := range mocks {
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			names = append(names, m.Name)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, mc := range mocks {
+				m := mc
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, winEnd)
+		mm.ServeExactBackground(models.RecordedWithS12Routing, names, nil)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: winStart, End: winEnd}})
+		mm.ServeExactTest("test-1", nil)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	t.Run("where_created_at_between_prev_hour_to_last_hour_refused_and_followon_expiry_refused", func(t *testing.T) {
+		const sqlText = "SELECT id FROM events WHERE created_at BETWEEN ? AND ?"
+		mBetween := mkTestMySQLExecMock(t, "between-prev-hour", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 08:17:02"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 09:17:02"},
+		}, "ok-between", recAt, nil)
+		mLease := mkTestMySQLQueryMock(t, "lease-1h", "INSERT INTO leases (owner, expires_at) VALUES ('orders', '2026-12-24 11:17:03')", "ok-1", recAt.Add(time.Second), nil, nil)
+		mm := setupSessionMgr(t, []*models.Mock{mBetween, mLease})
+
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: sqlText}}
+		liveBetween := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_STMT_EXECUTE"},
+				Message: &mysql.StmtExecutePacket{
+					Status:            0x17,
+					StatementID:       1,
+					IterationCount:    1,
+					ParameterCount:    2,
+					NullBitmap:        []byte{0},
+					NewParamsBindFlag: 1,
+					Parameters: []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 09:17:04"},
+						{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:17:04"},
+					},
+				},
+			},
+		}
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveBetween, mm, dc); err != nil || ok {
+			t.Fatalf("WHERE created_at BETWEEN previous-hour -> last-hour must be refused, got ok=%v err=%v", ok, err)
+		}
+		if z1, z2, pinned := integrations.DynamicValOptions(mm, time.Time{}).ClockZonePin.Pair(); pinned {
+			t.Fatalf("refused WHERE created_at BETWEEN must not pin ClockZonePin, got (%d, %d)", z1, z2)
+		}
+
+		// Follow-on expires_at (+1h -> +2h) must stay refused.
+		liveLease := liveTestQueryReq("INSERT INTO leases (owner, expires_at) VALUES ('orders', '2026-12-26 12:17:05')")
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveLease, mm, nil); err != nil || ok {
+			t.Fatalf("follow-on expires_at +1h->+2h after refused BETWEEN must stay refused, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("positive_control_insert_pins_ist_to_utc_then_where_between_uses_pin", func(t *testing.T) {
+		const sqlText = "SELECT id FROM events WHERE created_at BETWEEN ? AND ?"
+		mInsert1 := mkTestMySQLQueryMock(t, "ins-ist-1", "INSERT INTO events (name, created_at) VALUES ('ready', '2026-12-24 15:47:03')", "ok-1", recAt, nil, nil)
+		mInsert2 := mkTestMySQLQueryMock(t, "ins-ist-2", "INSERT INTO events (name, created_at) VALUES ('ready', '2026-12-24 15:47:04')", "ok-2", recAt.Add(time.Second), nil, nil)
+		mBetween := mkTestMySQLExecMock(t, "between-ist", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 14:47:03"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 15:47:03"},
+		}, "ok-between", recAt.Add(2*time.Second), nil)
+		mm := setupSessionMgr(t, []*models.Mock{mInsert1, mInsert2, mBetween})
+
+		liveInsert := liveTestQueryReq("INSERT INTO events (name, created_at) VALUES ('ready', '2026-12-26 10:17:05')")
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveInsert, mm, nil); err != nil || !ok {
+			t.Fatalf("INSERT created_at IST->UTC expected match and pin, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if z1, z2, pinned := integrations.DynamicValOptions(mm, time.Time{}).ClockZonePin.Pair(); !pinned || z1 != 22 || z2 != 0 {
+			t.Fatalf("ClockZonePin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+		}
+
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: sqlText}}
+		liveBetween := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_STMT_EXECUTE"},
+				Message: &mysql.StmtExecutePacket{
+					Status:            0x17,
+					StatementID:       1,
+					IterationCount:    1,
+					ParameterCount:    2,
+					NullBitmap:        []byte{0},
+					NewParamsBindFlag: 1,
+					Parameters: []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 09:17:05"},
+						{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:17:05"},
+					},
+				},
+			},
+		}
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveBetween, mm, dc); err != nil || !ok {
+			t.Fatalf("WHERE created_at BETWEEN under existing IST->UTC pin must pass, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
 }

@@ -173,10 +173,10 @@ func TestMySQLClockZonePin_ProbeAndLookAheadNeverMutateSharedPin(t *testing.T) {
 	})
 
 	t.Run("prefer_clock_distance_rejected_candidate_and_probed_never_poison_pin", func(t *testing.T) {
-		eqMock := mkQueryMockForPinProbe("eq-old", "SELECT id FROM events WHERE day = '2026-12-26' AND at = '20261226233105' AND tag = 'ok'", recAtPlus1h, models.LifetimePerTest)
-		mBad := mkQueryMockForPinProbe("bad-plus1h", "SELECT id FROM events WHERE day = '2026-12-24' AND at = '20261225000103' AND tag = 'wrong'", recAtPlus1h, models.LifetimePerTest)
-		mIST := mkQueryMockForPinProbe("good-ist", "SELECT id FROM events WHERE day = '2026-12-24' AND at = '20261225013103' AND tag = 'ok'", recAtIST, models.LifetimePerTest)
-		liveSQL := "SELECT id FROM events WHERE day = '2026-12-26' AND at = '20261226233105' AND tag = 'ok'"
+		eqMock := mkQueryMockForPinProbe("eq-old", "UPDATE events SET day = '2026-12-26', at = '20261226233105' WHERE tag = 'ok'", recAtPlus1h, models.LifetimePerTest)
+		mBad := mkQueryMockForPinProbe("bad-plus1h", "UPDATE events SET day = '2026-12-24', at = '20261225000103' WHERE tag = 'wrong'", recAtPlus1h, models.LifetimePerTest)
+		mIST := mkQueryMockForPinProbe("good-ist", "UPDATE events SET day = '2026-12-24', at = '20261225013103' WHERE tag = 'ok'", recAtIST, models.LifetimePerTest)
+		liveSQL := "UPDATE events SET day = '2026-12-26', at = '20261226233105' WHERE tag = 'ok'"
 		liveReq := mkLiveQueryReqForPinProbe(liveSQL)
 		cands := []*models.Mock{mBad, mIST, eqMock}
 

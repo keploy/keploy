@@ -1084,6 +1084,7 @@ func reorderedMockMatchesExactOrClockDetail(
 		if recCanon.canonTemplate != liveCanon.canonTemplate || len(recCanon.literals) != len(liveCanon.literals) {
 			return false, false
 		}
+		fnames := extractSQLValueFieldNames(liveSQL)
 		for k := range liveCanon.literals {
 			if recCanon.litIsStr[k] != liveCanon.litIsStr[k] {
 				return false, false
@@ -1102,6 +1103,8 @@ func reorderedMockMatchesExactOrClockDetail(
 			if k < len(liveCanon.litCols) {
 				cOpts.FieldName = liveCanon.litCols[k]
 			}
+			isWriteCol := k < len(liveCanon.litPerm) && liveCanon.litPerm[k] >= 0 && liveCanon.litPerm[k] < len(fnames.litWriteCol) && fnames.litWriteCol[liveCanon.litPerm[k]]
+			cOpts.ClockZonePinReadOnly = !isWriteCol
 			if !mysqlValueStrictClockDistance(recCanon.literals[k], liveCanon.literals[k], cOpts) {
 				return false, false
 			}
@@ -1117,6 +1120,7 @@ func reorderedMockMatchesExactOrClockDetail(
 				return false, false
 			}
 		}
+		fnames := extractSQLValueFieldNames(liveSQL)
 		checkTypes := typesSentByBoth(expExec, actExec)
 		for k := range liveCanon.paramPerm {
 			rp := expExec.Parameters[recCanon.paramPerm[k]]
@@ -1143,6 +1147,9 @@ func reorderedMockMatchesExactOrClockDetail(
 			if k < len(liveCanon.paramCols) {
 				cOpts.FieldName = liveCanon.paramCols[k]
 			}
+			li := liveCanon.paramPerm[k]
+			isWriteCol := li >= 0 && li < len(fnames.paramWriteCol) && fnames.paramWriteCol[li]
+			cOpts.ClockZonePinReadOnly = !isWriteCol
 			if !mysqlValueStrictClockDistance(rs, ls, cOpts) {
 				return false, false
 			}
@@ -4018,6 +4025,8 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 					} else {
 						litOpts.FieldName = litPath
 					}
+					isWriteCol := k < len(liveCanon.litPerm) && liveCanon.litPerm[k] >= 0 && liveCanon.litPerm[k] < len(fnames.litWriteCol) && fnames.litWriteCol[liveCanon.litPerm[k]]
+					litOpts.ClockZonePinReadOnly = !isWriteCol
 					litOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, litPath, colName, recLit, liveLit)
 					if dynamicval.TryPreScanNaiveClockZonePin(recLit, m.Spec.ReqTimestampMock, liveLit, now, litOpts) {
 						break
@@ -4046,6 +4055,8 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 			} else {
 				litOpts.FieldName = litPath
 			}
+			isWriteCol := k < len(liveCanon.litPerm) && liveCanon.litPerm[k] >= 0 && liveCanon.litPerm[k] < len(fnames.litWriteCol) && fnames.litWriteCol[liveCanon.litPerm[k]]
+			litOpts.ClockZonePinReadOnly = !isWriteCol
 			litOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, litPath, colName, recLit, liveLit)
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(recLit, m.Spec.ReqTimestampMock, liveLit, now, litOpts) {
 				return true
@@ -4088,6 +4099,7 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 					} else {
 						paramOpts.FieldName = paramPath
 					}
+					paramOpts.ClockZonePinReadOnly = li >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[li]
 					paramOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, paramPath, colName, rs, ls)
 					if dynamicval.TryPreScanNaiveClockZonePin(rs, m.Spec.ReqTimestampMock, ls, now, paramOpts) {
 						break
@@ -4116,6 +4128,7 @@ func mysqlReorderedCandidateHasClockDistanceMismatch(
 			} else {
 				paramOpts.FieldName = paramPath
 			}
+			paramOpts.ClockZonePinReadOnly = li >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[li]
 			paramOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, paramPath, colName, rs, ls)
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, paramOpts) {
 				return true
@@ -4234,6 +4247,7 @@ func mysqlCandidateHasClockDistanceMismatch(
 					} else {
 						litOpts.FieldName = litPath
 					}
+					litOpts.ClockZonePinReadOnly = k >= len(fnames.litWriteCol) || !fnames.litWriteCol[k]
 					litOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, litPath, colName, recLit, liveLit)
 					if dynamicval.TryPreScanNaiveClockZonePin(recLit, m.Spec.ReqTimestampMock, liveLit, now, litOpts) {
 						break
@@ -4258,6 +4272,7 @@ func mysqlCandidateHasClockDistanceMismatch(
 			} else {
 				litOpts.FieldName = litPath
 			}
+			litOpts.ClockZonePinReadOnly = k >= len(fnames.litWriteCol) || !fnames.litWriteCol[k]
 			litOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, litPath, colName, recLit, liveLit)
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(
 				recLit,
@@ -4332,6 +4347,7 @@ func mysqlCandidateHasClockDistanceMismatch(
 					} else {
 						paramOpts.FieldName = paramPath
 					}
+					paramOpts.ClockZonePinReadOnly = k >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[k]
 					paramOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, paramPath, colName, rs, ls)
 					if dynamicval.TryPreScanNaiveClockZonePin(rs, m.Spec.ReqTimestampMock, ls, now, paramOpts) {
 						break
@@ -4356,6 +4372,7 @@ func mysqlCandidateHasClockDistanceMismatch(
 			} else {
 				paramOpts.FieldName = paramPath
 			}
+			paramOpts.ClockZonePinReadOnly = k >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[k]
 			paramOpts.IsNoisedField = mysqlOutsideFieldNoisedFn(m, gate, paramPath, colName, rs, ls)
 			if outsideInTest && dynamicval.OutsideToInsideClockMismatchWithOptions(rs, m.Spec.ReqTimestampMock, ls, now, paramOpts) {
 				return true
@@ -5626,6 +5643,7 @@ func preferMySQLClockDistanceOverEqual(
 				if k < len(fnames.litCols) {
 					cOpts.FieldName = fnames.litCols[k]
 				}
+				cOpts.ClockZonePinReadOnly = k >= len(fnames.litWriteCol) || !fnames.litWriteCol[k]
 				if passedEq && !eqServed {
 					allOK = false
 					break
@@ -5707,6 +5725,7 @@ func preferMySQLClockDistanceOverEqual(
 				if k < len(fnames.paramCols) {
 					cOpts.FieldName = fnames.paramCols[k]
 				}
+				cOpts.ClockZonePinReadOnly = k >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[k]
 				if passedEq && !eqServed {
 					allOK = false
 					break
@@ -6015,6 +6034,7 @@ func pickMySQLClockDistanceMockWithOutsideProbed(
 					if k < len(fnames.litCols) {
 						cOpts.FieldName = fnames.litCols[k]
 					}
+					cOpts.ClockZonePinReadOnly = k >= len(fnames.litWriteCol) || !fnames.litWriteCol[k]
 					if !mysqlValueExactClockDistance(recShape.literals[k], liveShape.literals[k], cOpts) {
 						pk := mysqlSamePeriodKind(recShape.literals[k], liveShape.literals[k], cOpts.RecordedAt, baseOpts.Now)
 						if pk == mysqlPeriodNone {
@@ -6107,6 +6127,7 @@ func pickMySQLClockDistanceMockWithOutsideProbed(
 					if k < len(fnames.paramCols) {
 						cOpts.FieldName = fnames.paramCols[k]
 					}
+					cOpts.ClockZonePinReadOnly = k >= len(fnames.paramWriteCol) || !fnames.paramWriteCol[k]
 					if !mysqlValueExactClockDistance(rs, ls, cOpts) {
 						pk := mysqlSamePeriodKind(rs, ls, cOpts.RecordedAt, baseOpts.Now)
 						if pk == mysqlPeriodNone {

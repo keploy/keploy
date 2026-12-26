@@ -1228,7 +1228,7 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 			return matchOutsideNaiveClockZonePinned(rWall, lWall, recordedAt, now, pz1, pz2, outsideClockTimeTolerance)
 		}
 		if allowUnpinnedZonePin && opts.ClockZonePin != nil {
-			return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, opts.AppZone, outsideClockTimeTolerance)
+			return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, opts.AppZone, outsideClockTimeTolerance, opts.ClockZonePinReadOnly)
 		}
 		if appZoneOffsetUnchanged(opts.AppZone, recordedAt, now) {
 			return matchNaiveDSTTransitionRelative(rWall, lWall, recordedAt, now, outsideClockTimeTolerance, fieldKey)
@@ -2242,7 +2242,7 @@ func matchOutsideClockJSON(recJSON string, recordedAt time.Time, liveJSON string
 }
 
 func preScanOutsideClockJSONZonePin(recVal, liveVal any, recordedAt, now time.Time, key, jsonPath string, depth int, opts Options) bool {
-	if depth > maxOutsideClockJSONDepth || opts.ClockZonePin == nil {
+	if depth > maxOutsideClockJSONDepth || opts.ClockZonePin == nil || opts.ClockZonePinReadOnly {
 		return false
 	}
 	if _, _, pinned := opts.ClockZonePin.Pair(); pinned {
@@ -2265,7 +2265,7 @@ func preScanOutsideClockJSONZonePin(recVal, liveVal any, recordedAt, now time.Ti
 		}
 		slices.Sort(sharedKeys)
 		for _, k := range sharedKeys {
-			if isExpiryOrFutureClockFieldName(k) {
+			if isWindowOrFilterClockFieldName(k) {
 				continue
 			}
 			childPath := k
@@ -2314,7 +2314,7 @@ func preScanOutsideClockJSONZonePin(recVal, liveVal any, recordedAt, now time.Ti
 		if rNorm == lNorm {
 			return false
 		}
-		return tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm, recordedAt, now, fieldKey, opts.ClockZonePin, opts.AppZone)
+		return tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm, recordedAt, now, fieldKey, opts.ClockZonePin, opts.AppZone, opts.ClockZonePinReadOnly)
 	}
 	return false
 }

@@ -933,15 +933,28 @@ func TestClockZone_ChangedWindowRefusedAndRealZonesPass(t *testing.T) {
 
 	t.Run("real_cross_zone_ist_to_utc_and_ist_to_nyc_with_app_zone_pass", func(t *testing.T) {
 		pinUTC := NewClockZonePin()
-		optsUTC := Options{RecordedAt: recAt, Now: now, FieldName: "since", AppZone: time.UTC, ClockZonePin: pinUTC}
+		optsUTC := Options{RecordedAt: recAt, Now: now, FieldName: "created_at", AppZone: time.UTC, ClockZonePin: pinUTC}
 		if OutsideToInsideClockMismatchWithOptions(
-			`{"since":"2026-12-24T15:30:03"}`, recAt,
-			`{"since":"2026-12-26T10:00:05"}`, now, optsUTC,
+			`{"created_at":"2026-12-24T15:30:03"}`, recAt,
+			`{"created_at":"2026-12-26T10:00:05"}`, now, optsUTC,
 		) {
-			t.Fatal("expected IST->UTC since with UTC AppZone to pass")
+			t.Fatal("expected IST->UTC created_at with UTC AppZone to pass")
 		}
 		if z1, z2, pinned := pinUTC.Pair(); !pinned || z1 != 22 || z2 != 0 {
 			t.Fatalf("IST->UTC pin = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+		}
+
+		// Lone unpinned since must not create a new pin (indistinguishable from changed look-back).
+		pinSince := NewClockZonePin()
+		optsSince := Options{RecordedAt: recAt, Now: now, FieldName: "since", AppZone: time.UTC, ClockZonePin: pinSince}
+		if !OutsideToInsideClockMismatchWithOptions(
+			`{"since":"2026-12-24T15:30:03"}`, recAt,
+			`{"since":"2026-12-26T10:00:05"}`, now, optsSince,
+		) {
+			t.Fatal("expected unpinned lone since not to create a new cross-zone pin")
+		}
+		if z1, z2, pinned := pinSince.Pair(); pinned {
+			t.Fatalf("unpinned lone since must not pin ClockZonePin, got (%d, %d)", z1, z2)
 		}
 
 		pinNY := NewClockZonePin()
@@ -998,4 +1011,66 @@ func TestClockZone_CompoundFilterNowNamesRefusedWhenAppZoneNil(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClockZone_WindowEndingNowRefusedAndNeverPins(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 17, 3, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 17, 5, 0, time.UTC)
+	recWin := `{"start":"2026-12-24T08:17:02","end":"2026-12-24T09:17:02"}`
+	liveWin := `{"start":"2026-12-26T09:17:04","end":"2026-12-26T10:17:04"}`
+
+	for _, zc := range []struct {
+		name string
+		loc  *time.Location
+	}{
+		{"utc_app_zone", time.UTC},
+		{"nil_app_zone", nil},
+	} {
+		t.Run(zc.name, func(t *testing.T) {
+			pin := NewClockZonePin()
+			opts := Options{RecordedAt: recAt, Now: now, AppZone: zc.loc, ClockZonePin: pin}
+			if !OutsideToInsideClockMismatchWithOptions(recWin, recAt, liveWin, now, opts) {
+				t.Fatalf("%s: previous-hour -> last-hour start/end window must be refused", zc.name)
+			}
+			if z1, z2, pinned := pin.Pair(); pinned {
+				t.Fatalf("%s: refused start/end window must not pin ClockZonePin, got (%d, %d)", zc.name, z1, z2)
+			}
+
+			// Follow-on expiresAt (+1h -> +2h) on the same pin must stay refused.
+			expRec := `{"owner":"orders","expiresAt":"2026-12-24T11:17:03"}`
+			expLive := `{"owner":"orders","expiresAt":"2026-12-26T12:17:05"}`
+			if !OutsideToInsideClockMismatchWithOptions(expRec, recAt, expLive, now, opts) {
+				t.Fatalf("%s: follow-on expiresAt +1h->+2h after refused window must stay refused", zc.name)
+			}
+		})
+	}
+
+	t.Run("existing_pin_from_created_at_still_allows_window_fields", func(t *testing.T) {
+		pin := NewClockZonePin()
+		opts := Options{RecordedAt: recAt, Now: now, AppZone: time.UTC, ClockZonePin: pin}
+		// Step 1: created_at establishes IST->UTC pin (22, 0).
+		if OutsideToInsideClockMismatchWithOptions(
+			`{"created_at":"2026-12-24T15:47:03"}`, recAt,
+			`{"created_at":"2026-12-26T10:17:05"}`, now, opts,
+		) {
+			t.Fatal("expected IST->UTC created_at to pass and establish pin")
+		}
+		if z1, z2, pinned := pin.Pair(); !pinned || z1 != 22 || z2 != 0 {
+			t.Fatalf("pin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+		}
+		// Step 2: subsequent start/end window in IST->UTC uses the existing pin and passes.
+		if OutsideToInsideClockMismatchWithOptions(
+			`{"start":"2026-12-24T14:47:03","end":"2026-12-24T15:47:03"}`, recAt,
+			`{"start":"2026-12-26T09:17:05","end":"2026-12-26T10:17:05"}`, now, opts,
+		) {
+			t.Fatal("expected start/end window under existing IST->UTC pin to pass")
+		}
+		// Step 3: lone since under existing pin also passes.
+		if OutsideToInsideClockMismatchWithOptions(
+			`{"since":"2026-12-24T15:47:03"}`, recAt,
+			`{"since":"2026-12-26T10:17:05"}`, now, opts,
+		) {
+			t.Fatal("expected since under existing IST->UTC pin to pass")
+		}
+	})
 }

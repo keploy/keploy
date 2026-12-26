@@ -93,7 +93,7 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 		if opts.ClockWindow > 0 && opts.ClockWindow < tol {
 			tol = opts.ClockWindow
 		}
-		return matchNaiveTimestampWithZonePin(recVal, liveVal, opts.RecordedAt, now, origNowLoc, opts.AppZone, tol, opts.FieldName, opts.ClockZonePin)
+		return matchNaiveTimestampWithZonePin(recVal, liveVal, opts.RecordedAt, now, origNowLoc, opts.AppZone, tol, opts.FieldName, opts.ClockZonePin, opts.ClockZonePinReadOnly)
 	}
 	return matchTimestampFixedOffset(recVal, liveVal, opts)
 }
@@ -2643,7 +2643,7 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 		if opts.ClockWindow > 0 && opts.ClockWindow < tol {
 			tol = opts.ClockWindow
 		}
-		if matchNaiveTimestampWithZonePin(recorded, live, opts.RecordedAt, now, origNowLoc, opts.AppZone, tol, opts.FieldName, opts.ClockZonePin) {
+		if matchNaiveTimestampWithZonePin(recorded, live, opts.RecordedAt, now, origNowLoc, opts.AppZone, tol, opts.FieldName, opts.ClockZonePin, opts.ClockZonePinReadOnly) {
 			return true
 		}
 		if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {
