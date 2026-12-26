@@ -275,6 +275,12 @@ func NewCmdConfigurator(logger *zap.Logger, config *config.Config) *CmdConfigura
 	}
 }
 
+// KeployFolder is the keploy folder the flags and keploy.yml resolved to, "" before
+// Validate has run.
+func (c *CmdConfigurator) KeployFolder() string {
+	return c.cfg.Path
+}
+
 func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 	//sets the displayment of flag-related errors
 	cmd.SilenceErrors = true
