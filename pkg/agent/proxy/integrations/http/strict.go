@@ -642,7 +642,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		var consumedEq *models.Mock
 		if !knownNoConsumed {
 			consumedEq = h.findConsumedExactMatch(ctx, input, live, mockDb, sieve, exactN, func(cm *models.Mock) bool {
-				return cm.Spec.HTTPResp != nil && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
+				return hasHTTPResponseOrSpilled(cm) && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
 			})
 		}
 		if consumedEq == nil && input.method != "GET" && input.method != "HEAD" && hasLiveKey && requestHasClockDateOrTime(input) {
@@ -992,7 +992,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		fitsOtherLogin := fitsLoginCls == loginOtherKnown && loginTier != models.LoginReadTierOwnRenewal
 		if !fitsSameHost || fitsOtherLogin || ((!provenswitch.On() || integrations.MockReplaySession(mockDb)) && !fitsOwned) {
 			if h.hasConsumedExactMatch(ctx, input, live, mockDb, newStrictSieve(input, n), n, func(cm *models.Mock) bool {
-				if cm.Spec.HTTPResp == nil || models.IsMessageDelivery(cm) {
+				if !hasHTTPResponseOrSpilled(cm) || models.IsMessageDelivery(cm) {
 					return false
 				}
 				cmSameHost := sameDestination(live, recordedDestination(cm))

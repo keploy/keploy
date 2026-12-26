@@ -804,7 +804,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					for _, requireSameHost := range []bool{true, false} {
 						for i := len(extraMatched) - 1; i >= 0; i-- {
 							cand := extraMatched[i]
-							if cand == nil || cand.Spec.HTTPResp == nil || models.IsMessageDelivery(cand) {
+							if !hasHTTPResponseOrSpilled(cand) || models.IsMessageDelivery(cand) {
 								continue
 							}
 							sameHost := sameDestination(liveDest, recordedDestination(cand))
@@ -817,7 +817,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 							if !hasVariables(cand) && len(strictDiff(reqCtx, input, liveDest, cand, repeatNoise)) != 0 {
 								continue
 							}
-							stub, ok, diag, lmiss, repeat = cand, true, nil, nil, true
+							hydrated, loadErr := withResponse(cand)
+							if loadErr != nil || hydrated == nil || hydrated.Spec.HTTPResp == nil {
+								continue
+							}
+							stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
 							break
 						}
 						if ok {

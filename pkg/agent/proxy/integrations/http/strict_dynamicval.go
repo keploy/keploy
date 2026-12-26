@@ -3195,7 +3195,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		var recoveredCand dynamicMatchCandidate
 		var seenRec map[*models.Mock]struct{}
 		for _, cm := range recPool {
-			if cm == nil || cm.Spec.HTTPReq == nil || cm.Spec.HTTPResp == nil || hasVariables(cm) || models.IsMessageDelivery(cm) {
+			if cm == nil || cm.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(cm) || hasVariables(cm) || models.IsMessageDelivery(cm) {
 				continue
 			}
 			if seenRec != nil {
@@ -3249,7 +3249,13 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				// fall through to a wrong-clock-distance recording (refuse).
 				return nil, nil, false, nil
 			}
-			out := recoveredMock.ShallowCopy()
+			out, loadErr := withResponse(recoveredMock)
+			if loadErr != nil || out == nil || out.Spec.HTTPResp == nil {
+				return nil, nil, false, nil
+			}
+			if out == recoveredMock {
+				out = recoveredMock.ShallowCopy()
+			}
 			if len(recoveredCand.pairs) > 0 {
 				out, _ = applyDynamicEchoes(h.Logger, out, recoveredCand.pairs)
 			}
@@ -3308,7 +3314,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	if allOwnDateOnly && !allOwnMovedTime && bindingStore != nil && testStamp != 0 {
 		sieve := newStrictSieve(input, n)
 		ownDatePeriodRollover = h.hasConsumedExactMatch(ctx, input, live, mockDb, sieve, n, func(cm *models.Mock) bool {
-			return cm.Spec.HTTPResp != nil && bindingStore.wasLookalikeClaim(testStamp, cm.Name)
+			return hasHTTPResponseOrSpilled(cm) && bindingStore.wasLookalikeClaim(testStamp, cm.Name)
 		})
 	}
 	exactN := n
@@ -3837,7 +3843,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 		if ctx.Err() != nil {
 			return nil
 		}
-		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil ||
+		if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) ||
 			hasVariables(m) || models.IsMessageDelivery(m) ||
 			(integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name)) {
 			continue
@@ -3954,10 +3960,13 @@ func (h *HTTP) strictDynamicRepeatRead(
 			if !c.mock.StatesLifetime() && !sameHost {
 				continue
 			}
-			served := c.mock
+			served, loadErr := withResponse(c.mock)
+			if loadErr != nil || served == nil || served.Spec.HTTPResp == nil {
+				continue
+			}
 			echoed := 0
 			if len(c.pairs) > 0 {
-				served, echoed = applyDynamicEchoes(h.Logger, c.mock, c.pairs)
+				served, echoed = applyDynamicEchoes(h.Logger, served, c.pairs)
 			}
 			if c.anyUnclear && served != nil {
 				recordHTTPUncertainAnswer(mockDb, served.Name, c, "", "")
