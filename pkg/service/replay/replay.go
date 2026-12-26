@@ -2606,10 +2606,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				zap.String("next_step", "check the AfterTestCaseRun implementation and anything it writes to (e.g. a progress file on a full disk)"))
 		}
 	}
+	// callsBeforeOf is, for the test case each loop is running, the
+	// summaries of what the application consumed just before its request was
+	// sent (readBeforeRequest). Every row filed for it from then on carries
+	// them (TestResult.CallsBeforeRequest); each loop clears a test case's
+	// entry as it begins it, so a row never carries an earlier run's.
+	callsBeforeOf := map[string][]string{}
 	recordVerdict := func(tc *models.TestCase, res *models.TestResult) {
 		if tc == nil || res == nil || tc.Name == "" {
 			return
 		}
+		// The calls consumed before the request, then those no mock
+		// answered between the tests (attachReadMockErrors put them on the
+		// row as its misses were read).
+		res.CallsBeforeRequest = joinCallTypes(callsBeforeOf[tc.Name], res.CallsBeforeRequest)
 		settledVerdicts[tc.Name] = settledVerdict{tc: tc, result: res}
 		// REPORTED AS IT SETTLES, in test order, on a live context.
 		//
@@ -4326,10 +4336,23 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// answeredInGap and gapReadErr are what the gap before it answered of its
 	// calls in flight, read as it opened under exact serving
 	// (drainAnsweredInGap), and that read's failure: they are its own too.
+	//
+	// pendingBefore is what the application consumed between test cases that
+	// no test case's consumption has taken yet (readBeforeRequest): read just
+	// before a request is sent, and merged into that test case's consumption
+	// as it is read (mergeConsumed), so every reader of it (the mapping, the
+	// prune, MockMismatches, noise) sees what it saw when nothing was read
+	// before the request. A test case that ends before its consumption is
+	// read leaves it to the next read, as the agent's list did.
+	var pendingBefore []models.MockState
 	drainBeforeFiling := func(ctx context.Context, name string, answeredInGap []models.MockState, gapReadErr error) {
 		if !provenswitch.On() || !r.instrument {
 			return
 		}
+		// What was read before its request is its own too; counted as it was
+		// read, it is lost by neither way below.
+		before := pendingBefore
+		pendingBefore = nil
 		early, err := r.hookImpl.GetConsumedMocks(ctx)
 		if err == nil {
 			err = gapReadErr
@@ -4343,12 +4366,46 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			return
 		}
 		early = append(answeredInGap, early...)
+		early, _ = mergeConsumed(before, early)
 		for _, m := range early {
 			totalConsumedMocks.Set(m)
 		}
 		noteConsumers(consumers, name, early)
 		noteLearnedAfterEnd(learnedLate, name, early)
 		r.exact.noteShares(name, early, nil)
+	}
+	// readBeforeRequest reads, as test case name is about to send its
+	// request, what the application consumed since the last read: calls it
+	// made between test cases (a poller, a timer, the previous request's late
+	// calls), none of which can be this request's. They join pendingBefore,
+	// to be merged into this test case's consumption as it is read, which
+	// then holds what it held before they were read here, and are named on
+	// its rows (callsBeforeOf, TestResult.CallsBeforeRequest). It returns
+	// them, and whether this read was made: when it failed, the test case's
+	// consumption still takes what an earlier test case left unread, but
+	// names nothing as consumed before its request. In instrument mode they
+	// are counted at once, so a test case that ends without its consumption
+	// read cannot lose them from the prune. Exact serving reads its own gap
+	// (drainAnsweredInGap), and a base path has no agent to read: neither
+	// reads here. A failed read fails nothing.
+	readBeforeRequest := func(ctx context.Context, name string) ([]models.MockState, bool) {
+		if r.exact != nil || r.noAgent {
+			return nil, false
+		}
+		read, err := r.hookImpl.GetConsumedMocks(models.WithBeforeRequestRead(ctx))
+		if err != nil {
+			r.logger.Debug("could not read what the application consumed before the test case's request; its calls before the request are not told apart from its own",
+				zap.String("testSetID", testSetID), zap.String("testCaseID", name), zap.Error(err))
+			return slices.Clone(pendingBefore), false
+		}
+		if r.instrument {
+			for _, m := range read {
+				totalConsumedMocks.Set(m)
+			}
+		}
+		pendingBefore, _ = mergeConsumed(pendingBefore, read)
+		callsBeforeOf[name] = callsBeforeRequest(pendingBefore, mockLookup)
+		return slices.Clone(pendingBefore), true
 	}
 	// finalTestCaseResults is each test's last judged row, in the order the
 	// loop first judged the tests: ranging a map of them wrote a report's tests
@@ -4418,6 +4475,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						zap.String("testSetID", testSetID), zap.Error(err),
 						zap.String("next_step", "run keploy record again"))
 				}
+				// What a test case that ended unread left from before its
+				// request is the gap's too, as the agent's list had it.
+				gap, _ = mergeConsumed(pendingBefore, gap)
+				pendingBefore = nil
 				for _, m := range gap {
 					totalConsumedMocks.Set(m)
 				}
@@ -4485,6 +4546,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	testLoop:
 		for idx, testCase := range testsToRun {
 			tmplPass.reach(testCase)
+			delete(callsBeforeOf, testCase.Name)
 
 			// The run's last test case, the pass's last sent of the last
 			// set that runs (lastInPass), carries KEPLOY-LAST-TESTCASE.
@@ -4672,6 +4734,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// transport-reset re-send gate, retryResetOnce) holds the request's
 			// consumption alone; it is the test case's, read with the rest.
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, testCase.Name)
+			// Outside exact serving, what the application consumed between
+			// test cases is read now too (readBeforeRequest), and merged into
+			// this test case's consumption as that is read; beforeOnly then
+			// names the mocks consumed before its request and not during it
+			// (MatchedCall.BeforeRequest).
+			beforeRequest, beforeKnown := readBeforeRequest(runTestSetCtx, testCase.Name)
+			var beforeOnly map[string]bool
 
 			// Host and Port replacements are now handled inside SimulateHTTP/SimulateGRPC via config parameters.
 			// This ensures that replaceWith configuration takes precedence over global host/port overrides.
@@ -4820,6 +4889,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 				if err == nil && len(answeredInGap) > 0 {
 					consumedMocks = append(answeredInGap, consumedMocks...)
+				}
+				if err == nil {
+					consumedMocks, beforeOnly = mergeConsumed(beforeRequest, consumedMocks)
+					pendingBefore = nil
 				}
 				instrumentConsumedFetchErr = err
 				if err != nil {
@@ -5394,7 +5467,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					perTestConsumedKnown := r.instrument && instrumentConsumedFetchErr == nil
 					if !r.instrument && !r.noAgent {
 						if fetched, fetchErr := r.hookImpl.GetConsumedMocks(runTestSetCtx); fetchErr == nil {
-							perTestConsumed = fetched
+							// What was read before the request is this
+							// test case's too.
+							perTestConsumed, beforeOnly = mergeConsumed(beforeRequest, fetched)
+							pendingBefore = nil
 							perTestConsumedKnown = true
 						} else {
 							// Mirror the instrument-mode skip: leaves
@@ -5424,9 +5500,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 										protocol = string(m.Kind)
 									}
 									testCaseResult.FailureInfo.MatchedCalls = append(testCaseResult.FailureInfo.MatchedCalls, models.MatchedCall{
-										MockName: m.Name,
-										Protocol: protocol,
-										Summary:  info.summaryOf(),
+										MockName:    m.Name,
+										Protocol:    protocol,
+										Summary:     info.summaryOf(),
+										CallType:    info.callTypeOf(),
+										Lifetime:    m.Lifetime,
+										ReadThrough: m.ReadThrough,
+										// Consumed before the request was
+										// sent, and not during it.
+										BeforeRequest: beforeKnown && beforeOnly[m.Name],
 									})
 								}
 							}
@@ -5710,6 +5792,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					zap.String("testSetID", testSetID), zap.Error(err),
 					zap.String("next_step", "run keploy record again"))
 			}
+			gap, _ = mergeConsumed(pendingBefore, gap)
+			pendingBefore = nil
 			for _, m := range gap {
 				totalConsumedMocks.Set(m)
 			}
@@ -5737,6 +5821,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 		for i, deferred := range streamingTests {
 			tc := deferred.testCase
+			delete(callsBeforeOf, tc.Name)
 
 			// The last deferred streaming test case the pass sends
 			// (lastStream) is the run's last test case, of the last set
@@ -5900,6 +5985,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 			// Exact serving: as the main loop reads what the gap answered.
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, tc.Name)
+			// And outside it, as the main loop reads what the application
+			// consumed between test cases (readBeforeRequest). Without the
+			// instrument path nothing reads a streamed test case's
+			// consumption, so nothing would take them later: they are only
+			// named.
+			beforeRequest, _ := readBeforeRequest(runTestSetCtx, tc.Name)
+			if !r.instrument {
+				pendingBefore = nil
+			}
 
 			// Execute: SimulateRequest returns once response headers arrive;
 			// for streaming cases the body reader is drained later by
@@ -5988,6 +6082,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 				if err == nil && len(answeredInGap) > 0 {
 					consumedMocks = append(answeredInGap, consumedMocks...)
+				}
+				if err == nil {
+					consumedMocks, _ = mergeConsumed(beforeRequest, consumedMocks)
+					pendingBefore = nil
 				}
 				if err != nil {
 					streamConsumedErr = err
@@ -7188,6 +7286,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// the set; under the switch unclaimedCalls makes that read.
 		late, lateErr := r.hookImpl.GetConsumedMocks(models.WithSetEndRead(drainCtx))
 		cancelDrain()
+		if lateErr == nil {
+			// What the set's last test case left from before its request,
+			// unread as it ended early, is the set's tail too, as the
+			// agent's list had it (pendingBefore).
+			late, _ = mergeConsumed(pendingBefore, late)
+			pendingBefore = nil
+		}
 		if lateErr != nil {
 			if unreadDrain == "" {
 				unreadDrain = "what the application consumed after the set's last read"
@@ -8856,6 +8961,7 @@ func addMockDisplayInfo(lookup map[string]mockDisplayInfo, mocks []*models.Mock)
 				request:    mock.RequestFingerprint(),
 				recordedAt: mock.Spec.ReqTimestampMock,
 				lifetime:   mock.TestModeInfo.Lifetime,
+				callType:   models.MockCallType(mock),
 			}
 		}
 		info.destination = mockDestinationHost(mock)
@@ -11232,6 +11338,12 @@ type testMisses struct {
 	answers []models.UnmatchedCall
 	err     error
 	asked   bool
+	// betweenTypes are the types (models.MissCallType) of the read's calls
+	// the application made between the previous test and this one that no
+	// mock answered (models.UnmatchedCall.Between), outside exact serving:
+	// the set's, not the test's, but named on its row
+	// (TestResult.CallsBeforeRequest).
+	betweenTypes []string
 	// lost and lostErr are, under the proven switch, what the agent could not
 	// capture that the test is charged (testCaptureLosses: a taint since the
 	// test set began, a failed TLS handshake since the previous test), and
@@ -11323,11 +11435,18 @@ func (r *Replayer) readMockErrors(ctx context.Context, test string) testMisses {
 	var takenOutside []models.UnmatchedCall
 	calls, takenOutside = r.setCalls.takeOfSplit(calls, test)
 	r.keptInside.addOutsideTest(takenOutside)
+	// The types of the calls the application made between the previous test
+	// and this one that no mock answered (TestResult.CallsBeforeRequest),
+	// read off them as they go to the set, where they went before.
+	var between []string
+	if r.exact == nil {
+		between = betweenCallTypes(takenOutside)
+	}
 	r.keptInside.add(calls)
 	// An answered call is no miss: it is the test's answer (TestResult.Answers).
 	calls, answers := splitAnswers(calls)
 	r.wholeSetIdx.enrichCalls(calls, test) //nolint:contextcheck // models.OnDiskView.Summary does not take a context
-	read := testMisses{calls: calls, answers: answers, err: err, asked: true}
+	read := testMisses{calls: calls, answers: answers, err: err, asked: true, betweenTypes: between}
 	if provenswitch.On() {
 		read.lost, read.lostErr = r.testCaptureLosses(ctx)
 		r.takeOwnedLosses(ctx)
@@ -11387,6 +11506,9 @@ func (r *Replayer) attachReadMockErrors(read testMisses, testSetID, testCaseName
 	}
 	if result != nil && len(read.answers) > 0 {
 		result.Answers = append(result.Answers, read.answers...)
+	}
+	if result != nil && len(read.betweenTypes) > 0 {
+		result.CallsBeforeRequest = joinCallTypes(result.CallsBeforeRequest, read.betweenTypes)
 	}
 	switch {
 	case read.lostErr != nil:

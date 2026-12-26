@@ -45,6 +45,11 @@ type endReadHooks struct {
 }
 
 func (h endReadHooks) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	if models.SetEndRead(ctx) {
 		h.reads.note("consumed set end")
 	}

@@ -303,7 +303,12 @@ func TestRunTestSet_StreamingTestFailsOnAnUnconsumedTestMock(t *testing.T) {
 // consumedReadFails stands in for an agent whose consumed-mock read fails.
 type consumedReadFails struct{ prHooks }
 
-func (consumedReadFails) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+func (consumedReadFails) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	return nil, errors.New("get consumed mocks returned status 500")
 }
 
@@ -352,6 +357,11 @@ type failsNthConsumedRead struct {
 }
 
 func (h failsNthConsumedRead) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	if h.calls.Add(1) == h.n {
 		return nil, errors.New("get consumed mocks returned status 500")
 	}

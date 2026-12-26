@@ -153,7 +153,12 @@ func (a *aheadInstr) SendTestCaseFilter(ctx context.Context, p models.MockFilter
 	return read, a.UpdateMockParams(ctx, p)
 }
 
-func (a *aheadInstr) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+func (a *aheadInstr) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.events = append(a.events, "consumed")

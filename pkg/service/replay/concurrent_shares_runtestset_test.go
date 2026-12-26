@@ -74,7 +74,12 @@ func (s *shareInstr) UpdateMockParams(ctx context.Context, p models.MockFilterPa
 	return s.prInstr.UpdateMockParams(ctx, p)
 }
 
-func (s *shareInstr) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+func (s *shareInstr) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := s.pending

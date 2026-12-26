@@ -39,7 +39,12 @@ func (h *bgStreamConsumingHooks) SimulateRequest(ctx context.Context, tc *models
 	return h.TestHooks.SimulateRequest(ctx, tc, testSetID)
 }
 
-func (h *bgStreamConsumingHooks) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+func (h *bgStreamConsumingHooks) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.sent {
@@ -55,7 +60,12 @@ type bgConsumedErrHooks struct {
 	err error
 }
 
-func (h bgConsumedErrHooks) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+func (h bgConsumedErrHooks) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	return nil, h.err
 }
 

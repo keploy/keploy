@@ -50,7 +50,12 @@ func (h *realMockManagerHook) SimulateRequest(_ context.Context, _ *models.TestC
 
 // GetConsumedMocks hits the real MockManager, so the gate sees true per-call
 // draining: only what was consumed since the last drain, then the list clears.
-func (h *realMockManagerHook) GetConsumedMocks(_ context.Context) ([]models.MockState, error) {
+func (h *realMockManagerHook) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	return h.mm.GetConsumedMocks(), nil
 }
 
@@ -66,7 +71,12 @@ func (h *errConsumedHook) SimulateRequest(_ context.Context, _ *models.TestCase,
 	return nil, connResetURLErr()
 }
 
-func (h *errConsumedHook) GetConsumedMocks(_ context.Context) ([]models.MockState, error) {
+func (h *errConsumedHook) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	return nil, errors.New("agent unreachable")
 }
 
@@ -245,7 +255,12 @@ func (h *perAttemptConsumerHook) SimulateRequest(_ context.Context, _ *models.Te
 	return nil, connResetURLErr()
 }
 
-func (h *perAttemptConsumerHook) GetConsumedMocks(_ context.Context) ([]models.MockState, error) {
+func (h *perAttemptConsumerHook) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	return h.mm.GetConsumedMocks(), nil
 }
 

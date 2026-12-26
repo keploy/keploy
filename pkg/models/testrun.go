@@ -223,6 +223,22 @@ type TestResult struct {
 	// reason; SkipThisRunOnly for a test skipped for that run only, and
 	// SkipUntilRerecorded for one skipped until it is recorded again.
 	SkipKind SkipKind `json:"skip_kind,omitempty" yaml:"skip_kind,omitempty"`
+	// CallsBeforeRequest names, by their types (CallType: MockCallType,
+	// MissCallType, the same string for a served call and a missed one), the
+	// calls the application made between test cases, just before this
+	// test's request was sent (a poller, a timer, the previous request's late
+	// calls): what it consumed after the previous test's consumption was
+	// read and before this request went out, then the calls no mock answered
+	// that its agent filed while no test's window was open, between the
+	// previous test's end and this test's capture window
+	// (UnmatchedCall.Between). None of them can be this request's own. Each
+	// once, DNS lookups left out, at most MaxCallsBeforeRequest. Set on every
+	// result, passing or failing, so a reader can take, across a set, what
+	// the application does between its tests. Without exact serving and with
+	// an agent only; the consumed calls only when their read succeeded, the
+	// missed ones only where the agent marks them Between (keploy starts the
+	// application: it closes each test's window as the request returns).
+	CallsBeforeRequest []string `json:"calls_before_request,omitempty" yaml:"calls_before_request,omitempty" bson:"callsbeforerequest,omitempty"`
 	// MockMismatches captures expected vs actually-consumed mocks for THIS test.
 	// Distinct from FailureInfo.MockMismatch (which only fires when the mock
 	// pool diverged AND the test case is OBSOLETE) — this field is set for
@@ -615,7 +631,25 @@ type MatchedCall struct {
 	MockName string `json:"mock_name" yaml:"mock_name"`                   // internal mock reference for View Mock
 	Protocol string `json:"protocol,omitempty" yaml:"protocol,omitempty"` // Http, Mongo, Postgres, etc.
 	Summary  string `json:"summary,omitempty" yaml:"summary,omitempty"`   // e.g. "GET /posts?id=1", "DNS dep-service", "MongoDB find"
+	// Lifetime is the consumed mock's tier (MockState.Lifetime): per-test
+	// (0, omitted), session (1) or connection (2).
+	Lifetime Lifetime `json:"lifetime,omitempty" yaml:"lifetime,omitempty" bson:"lifetime,omitempty"`
+	// ReadThrough is MockState.ReadThrough: the mock was served from the
+	// deduplicated read-through cache.
+	ReadThrough bool `json:"read_through,omitempty" yaml:"read_through,omitempty" bson:"readthrough,omitempty"`
+	// BeforeRequest says the mock was consumed before this test's request
+	// was sent, between test cases (TestResult.CallsBeforeRequest): the
+	// application's own work, never this request's.
+	BeforeRequest bool `json:"before_request,omitempty" yaml:"before_request,omitempty" bson:"beforerequest,omitempty"`
+	// CallType is the type of the call the mock recorded (MockCallType),
+	// as TestResult.CallsBeforeRequest names calls: a reader tells a call of
+	// a type the application makes between tests by it. "" for a mock keploy
+	// reads no type of (a DNS lookup).
+	CallType string `json:"call_type,omitempty" yaml:"call_type,omitempty" bson:"calltype,omitempty"`
 }
+
+// MaxCallsBeforeRequest caps TestResult.CallsBeforeRequest.
+const MaxCallsBeforeRequest = 64
 
 // FieldReason is a field a replay refused a call in, as a reason names it
 // (no part that may be a value: FieldShape), and why it refused it, which

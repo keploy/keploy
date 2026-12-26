@@ -578,6 +578,11 @@ type readFailsInTheWait struct {
 }
 
 func (h readFailsInTheWait) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	if h.inWait.Load() && (!h.once || !h.failed.Load()) {
 		h.failed.Store(true)
 		return nil, errors.New(agentUnreachable)

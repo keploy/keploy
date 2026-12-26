@@ -393,6 +393,11 @@ func (h consumesByTest) SimulateRequest(ctx context.Context, tc *models.TestCase
 }
 
 func (h consumesByTest) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	if name, _ := h.last.Load().(string); h.byTest[name] != nil {
 		return h.byTest[name], nil
 	}

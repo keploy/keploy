@@ -936,6 +936,11 @@ type failingWorkerReads struct {
 }
 
 func (f failingWorkerReads) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	if f.failing.Load() {
 		return nil, errors.New("the agent did not answer")
 	}
