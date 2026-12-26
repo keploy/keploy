@@ -1081,10 +1081,12 @@ func exactStagePinnedNames(nameLists ...[]string) []string {
 }
 
 // exactStageWindowPinnedNames expands the base exact-stage pinned names
-// (worker, worker-rule, background, startup) with pre-first-test startup
-// mocks, protocol-phase mocks, and declared staged-at-staging mocks from
-// unfDisk using metadata-only RangeTimes (no full body decode), so none of
-// them can fall outside or be evicted from a bounded UnfilteredWindow.
+// (worker, worker-rule, background, startup) with protocol-phase, declared
+// staged-at-staging, and bounded pre-first-test startup mocks from unfDisk
+// using metadata-only RangeTimes (no full body decode), so none of them can
+// fall outside or be evicted from a bounded UnfilteredWindow while large
+// pre-cutoff stress pools (> unfilteredResidentLimit) stay bounded by the
+// 32 MiB window.
 func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.MockFilterParams, basePinned []string) ([]string, error) {
 	seen := make(map[string]struct{}, len(basePinned))
 	out := make([]string, 0, len(basePinned))
@@ -1103,13 +1105,32 @@ func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.Mock
 	}
 	cutoff, hasCutoff := stagingStartupCutoff(params)
 	if unfDisk != nil {
+		// Bound both protocolPhase (which models.IsProtocolPhase sets true for
+		// every stated lifetime:session HTTP mock) and non-zero pre-cutoff
+		// startup names by unfilteredResidentLimit (1024). Non-windowed kinds
+		// (DNS, DBs, Redis, gRPC, Generic) and undated/read-through mocks are
+		// already pinned unconditionally by integrations.ExtractWindowKeys,
+		// while huge lifetime:session HTTP stress pools (>1024) stay bounded by
+		// the 32 MiB UnfilteredWindow instead of pinning the entire corpus.
+		var extra []string
+		extraOverflow := false
 		if err := unfDisk.RangeTimes(func(name string, place time.Time, protocolPhase bool, _ string) bool {
-			if protocolPhase || (hasCutoff && place.Before(cutoff)) {
-				add(name)
+			if protocolPhase || (hasCutoff && !place.IsZero() && place.Before(cutoff)) {
+				if !extraOverflow {
+					if len(extra) >= unfilteredResidentLimit {
+						extra = nil
+						extraOverflow = true
+					} else {
+						extra = append(extra, name)
+					}
+				}
 			}
 			return true
 		}); err != nil {
 			return nil, err
+		}
+		for _, n := range extra {
+			add(n)
 		}
 		if hasCutoff && models.StagedAtStagingRegistered() {
 			staged, err := unfDisk.LoadStaged(cutoff, params.BeforeTime)
@@ -1126,12 +1147,19 @@ func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.Mock
 	return out, nil
 }
 
-// loadExactStageUnfiltered reads from unfDisk only what exact serving's stage
-// view can show from the staged tiers: pre-first-test startup mocks, declared
+// loadExactStageUnfiltered reads from unfDisk only what exact serving stages
+// eagerly into memory: pre-first-test startup mocks, declared
 // staged-at-staging mocks, every protocol-phase mock, and the set's pool,
-// worker-scope, and background names. Test-owned session mocks stay on disk
-// until their owning test opens (mocksByName), while unstaged readers still
-// see them through readUnstagedFromDisk (stagedDisks).
+// worker-scope, and background names. Test-owned session mocks stay on
+// unfDisk until their owning test opens (mocksByName); if an app start-up
+// call misses the staged OutsideTestPool before test-1 opens and no
+// UnfilteredWindow is active, the caller streams RangeRecordedSet(kind, visit)
+// one recording at a time (no entry cap, warning on read error) and
+// resolveOutsideStagedIn admits only the single winning hit into st.admitted.
+// When a huge pool engages the 32 MiB UnfilteredWindow,
+// exactStageWindowPinnedNames caps protocol-phase and pre-first-test pins at
+// 1,024 while non-windowed kinds remain pinned via ExtractWindowKeys and
+// windowed kinds admit on demand via EnsureWindowCohort.
 func (a *Agent) loadExactStageUnfiltered(unfDisk *proxyPkg.DiskMocks, resident []*models.Mock, params models.MockFilterParams, alsoLoad []string) ([]*models.Mock, error) {
 	var loaded []*models.Mock
 	if cutoff, ok := stagingStartupCutoff(params); ok {

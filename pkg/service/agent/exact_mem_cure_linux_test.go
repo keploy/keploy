@@ -14,7 +14,10 @@ import (
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
 )
 
@@ -52,6 +55,11 @@ func (p *captureExactProxy) OpenTestFilteredWithWindow(_ context.Context, filter
 }
 
 func (p *captureExactProxy) CanRetainUnfiltered() bool { return true }
+
+func (p *captureExactProxy) SetRecordedOfKind(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	p.mm.SetRecordedOfKind(src)
+	return nil
+}
 
 func (p *captureExactProxy) ServeExactTest(test string, owned []*models.Mock) error {
 	p.lastOwned = owned
@@ -146,6 +154,38 @@ func TestExactStagingLeavesTestOwnedUnfilteredMocksOnDisk(t *testing.T) {
 	slices.Sort(gotStaged)
 	require.Equal(t, []string{"boot-unf", "pool-unf", "proto-dns", "worker-unf"}, gotStaged)
 
+	// OutsideTestPool(HTTP) returns only staged mocks with ZERO disk reads on
+	// hit; when an app-start call misses the staged pool, streaming
+	// RangeRecordedSet(HTTP) finds tc1-sess-00 one by one and UpdateUnFilteredMock
+	// admits and consumes only that hit.
+	loadsBeforePool := unfDisk.DiskLoads()
+	bootPool, _, ok := integrations.OutsideTestPool(p.mm, models.HTTP)
+	require.True(t, ok)
+	require.Equal(t, loadsBeforePool, unfDisk.DiskLoads(), "OutsideTestPool must not eagerly scan unfilteredDisk")
+	var sawBootUnf bool
+	for _, m := range bootPool {
+		if m.Name == "boot-unf" {
+			sawBootUnf = true
+		}
+		require.NotEqual(t, "tc1-sess-00", m.Name, "OutsideTestPool must not eagerly load test-owned tc1-sess-00 off disk")
+	}
+	require.True(t, sawBootUnf, "app-start pool must include staged boot-unf")
+
+	var missHit *models.Mock
+	whole, rangeErr := integrations.RangeRecordedSet(p.mm, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+		if name != "tc1-sess-00" {
+			return true
+		}
+		mk, err := load()
+		require.NoError(t, err)
+		missHit = mk
+		return false
+	})
+	require.NoError(t, rangeErr)
+	require.True(t, whole)
+	require.NotNil(t, missHit)
+	require.True(t, p.mm.UpdateUnFilteredMock(missHit, missHit), "app-start miss hit found via RangeRecordedSet must consume cleanly")
+
 	// Opening test-1 loads its owned session mocks on demand from unfilteredDisk.
 	err = a.UpdateMockParams(ctx, models.MockFilterParams{
 		StrictMockWindow: true,
@@ -157,6 +197,29 @@ func TestExactStagingLeavesTestOwnedUnfilteredMocksOnDisk(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, p.lastOwned, 5)
 	require.Equal(t, int64(0), unfDisk.LoadAllCalls())
+
+	// Between tests after test-1 opens, test-owned session mocks are neither
+	// in OutsideTestPool nor accepted by UpdateUnFilteredMock.
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		StrictMockWindow: true,
+		Exact:            &models.ExactServing{},
+	}))
+	betweenPool, _, ok := integrations.OutsideTestPool(p.mm, models.HTTP)
+	require.True(t, ok)
+	for _, m := range betweenPool {
+		require.NotEqual(t, "tc1-sess-00", m.Name, "between-test pool after test-1 must not expose test-owned tc1-sess-00")
+	}
+	var lateMiss *models.Mock
+	_, _ = integrations.RangeRecordedSet(p.mm, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+		if name != "tc1-sess-01" {
+			return true
+		}
+		mk, _ := load()
+		lateMiss = mk
+		return false
+	})
+	require.NotNil(t, lateMiss)
+	require.False(t, p.mm.UpdateUnFilteredMock(lateMiss, lateMiss), "between-test consume of un-staged test-owned mock must be refused")
 }
 
 func TestConcurrentTestMocksReuseDecodedPayloadsAcrossOverlapGroup(t *testing.T) {
@@ -488,4 +551,527 @@ func TestExactStagingHugePoolPinsPreFirstTestAndIsolatesWindow(t *testing.T) {
 	}, nil, nil))
 	require.NotNil(t, p.unfWin)
 	require.NotSame(t, exactWin, p.unfWin, "non-exact Pass-2 staging must not reuse exact-stage window")
+}
+
+// TestExactStagingAppStartServesTestOwnedSessionMocksFromDisk proves that even
+// though exact staging leaves test-owned session mocks (e.g. Generic exchanges
+// after connection handshake or legacy HTTP recordings without lifetime) on
+// unfilteredDisk, an app start-up call arriving before the first test opens
+// still finds and consumes them via OutsideTestPool, and opening test-1 drops
+// the temporary boot-disk cache.
+func TestExactStagingAppStartServesTestOwnedSessionMocksFromDisk(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "1")
+	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
+
+	ctx := context.Background()
+	a, _ := wireAgent(t, models.MODE_TEST)
+	p := &captureExactProxy{servingProxy: newServingProxy()}
+	a.Proxy = p
+
+	unfDisk, err := proxyPkg.NewDiskMocks(zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unfDisk.Close() })
+
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	// Staged protocol-phase / startup recordings of the same kinds:
+	// - Generic connection first exchange (protocol-phase, always staged)
+	// - HTTP pre-first-test warmup call (startup, always staged)
+	// - MySQL handshake (type:config protocol-phase, always staged)
+	// Even with these staged in the startup pool, app-start calls must still
+	// find later test-owned session recordings left on unfilteredDisk.
+	genFirstExchange := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "gen-first-exchange",
+		Kind:    models.GENERIC,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":                     "config",
+				models.MetadataLifetimeKey: models.MetadataLifetimeSession,
+			},
+			ReqTimestampMock: t0.Add(4 * time.Second),
+			ResTimestampMock: t0.Add(4*time.Second + time.Millisecond),
+			GenericRequests: []models.Payload{
+				{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: "AMQP-header"}}},
+			},
+			GenericResponses: []models.Payload{
+				{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "connection-start"}}},
+			},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+	httpBootWarmup := stageMock("http-boot-warmup", "/healthz", t0.Add(-5*time.Second))
+	httpBootWarmup.TestModeInfo.Lifetime = models.LifetimeSession
+
+	mysqlHandshake := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "mysql-handshake",
+		Kind:    models.MySQL,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "config"},
+			ReqTimestampMock: t0.Add(4 * time.Second),
+			ResTimestampMock: t0.Add(4*time.Second + time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeConnection},
+	}
+
+	genOwned := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "gen-tc1-session",
+		Kind:    models.GENERIC,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":                     "config",
+				models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+			},
+			ReqTimestampMock: t0.Add(5 * time.Second),
+			ResTimestampMock: t0.Add(5*time.Second + time.Millisecond),
+			GenericRequests: []models.Payload{
+				{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: "start-ok"}}},
+			},
+			GenericResponses: []models.Payload{
+				{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "tune"}}},
+			},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+	httpLegacyOwned := stageMock("http-tc1-legacy-session", "/warmup", t0.Add(6*time.Second))
+	httpLegacyOwned.TestModeInfo.Lifetime = models.LifetimeSession
+
+	mysqlLegacyOwned := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "mysql-tc1-legacy-session",
+		Kind:    models.MySQL,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks"},
+			ReqTimestampMock: t0.Add(7 * time.Second),
+			ResTimestampMock: t0.Add(7*time.Second + time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+
+	require.NoError(t, unfDisk.Add(genFirstExchange))
+	require.NoError(t, unfDisk.Add(httpBootWarmup))
+	require.NoError(t, unfDisk.Add(mysqlHandshake))
+	require.NoError(t, unfDisk.Add(genOwned))
+	require.NoError(t, unfDisk.Add(httpLegacyOwned))
+	require.NoError(t, unfDisk.Add(mysqlLegacyOwned))
+	unfDisk.Finalize()
+
+	st := &ClientMockStorage{unfilteredDisk: unfDisk}
+	a.finalizeClientMocks(ctx, st)
+
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime:              models.BaseTime,
+		BeforeTime:             t0.Add(time.Hour),
+		FirstRecordedTestStart: t0,
+		StrictMockWindow:       true,
+		Exact:                  &models.ExactServing{Stage: true},
+	}))
+
+	// Exact staging eagerly staged only the 3 protocol-phase/startup mocks and
+	// left the 3 test-owned session mocks on unfilteredDisk.
+	stagedNames := make([]string, 0, len(p.stagedUnf))
+	for _, m := range p.stagedUnf {
+		stagedNames = append(stagedNames, m.Name)
+	}
+	slices.Sort(stagedNames)
+	require.Equal(t, []string{"gen-first-exchange", "http-boot-warmup", "mysql-handshake"}, stagedNames)
+
+	// Add >1,024 extra disk-resident session mocks in a second subtest below to
+	// prove there is no 1,024 cap; first verify the 3 real-form protocols here.
+	// OutsideTestPool performs zero disk reads when staged mocks are present.
+	loadsBefore := unfDisk.DiskLoads()
+	genPool, _, ok := integrations.OutsideTestPool(p.mm, models.GENERIC)
+	require.True(t, ok)
+	require.Len(t, genPool, 1)
+	require.Equal(t, "gen-first-exchange", genPool[0].Name)
+	httpPool, _, ok := integrations.OutsideTestPool(p.mm, models.HTTP)
+	require.True(t, ok)
+	require.Len(t, httpPool, 1)
+	require.Equal(t, "http-boot-warmup", httpPool[0].Name)
+	mysqlPool, _, ok := integrations.OutsideTestPool(p.mm, models.MySQL)
+	require.True(t, ok)
+	require.Len(t, mysqlPool, 1)
+	require.Equal(t, "mysql-handshake", mysqlPool[0].Name)
+	require.Equal(t, loadsBefore, unfDisk.DiskLoads(), "OutsideTestPool must not decode unfilteredDisk before a call misses")
+
+	// When a call misses OutsideTestPool at app start, streaming RangeRecordedSet
+	// one by one finds only the matching recording on disk and UpdateUnFilteredMock
+	// admits and consumes only that single hit across Generic, HTTP, and MySQL.
+	findOneOnMiss := func(kind models.Kind, wantName string) *models.Mock {
+		var hit *models.Mock
+		whole, rErr := integrations.RangeRecordedSet(p.mm, kind, func(name string, load func() (*models.Mock, error)) bool {
+			if name != wantName {
+				return true
+			}
+			mk, lErr := load()
+			require.NoError(t, lErr)
+			hit = mk
+			return false
+		})
+		require.NoError(t, rErr)
+		require.True(t, whole)
+		return hit
+	}
+
+	gotGen := findOneOnMiss(models.GENERIC, "gen-tc1-session")
+	require.NotNil(t, gotGen, "app-start RangeRecordedSet(GENERIC) must find test-owned start-ok on unfilteredDisk even with first exchange staged")
+	require.True(t, p.mm.UpdateUnFilteredMock(gotGen, gotGen), "app-start consume of disk-loaded Generic session mock must succeed")
+
+	gotHTTP := findOneOnMiss(models.HTTP, "http-tc1-legacy-session")
+	require.NotNil(t, gotHTTP, "app-start RangeRecordedSet(HTTP) must find test-owned legacy session mock even with boot warmup staged")
+	require.True(t, p.mm.UpdateUnFilteredMock(gotHTTP, gotHTTP), "app-start consume of disk-loaded HTTP session mock must succeed")
+
+	gotMySQL := findOneOnMiss(models.MySQL, "mysql-tc1-legacy-session")
+	require.NotNil(t, gotMySQL, "app-start RangeRecordedSet(MySQL) must find test-owned legacy session mock even with handshake staged")
+	require.True(t, p.mm.UpdateUnFilteredMock(gotMySQL, gotMySQL), "app-start consume of disk-loaded MySQL session mock must succeed")
+
+	// Once test-1 opens, app-start ends and un-staged disk recordings are refused.
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		Exact: &models.ExactServing{
+			Test:  "tc-1",
+			Owned: []string{"gen-tc1-session", "http-tc1-legacy-session", "mysql-tc1-legacy-session"},
+		},
+	}))
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		Exact: &models.ExactServing{},
+	}))
+	betweenPool, _, ok := integrations.OutsideTestPool(p.mm, models.GENERIC)
+	require.True(t, ok)
+	for _, m := range betweenPool {
+		require.NotEqual(t, "gen-tc1-session", m.Name, "after test-1 opens, test-owned session mocks must not stay in outside pool")
+	}
+
+	// Prove no 1,024 limit on app-start call-miss RangeRecordedSet lookup:
+	// with 1,300 test-owned Generic session mocks on unfilteredDisk alongside a
+	// staged first exchange, recording #1,300 is still found and consumed one-by-one.
+	t.Run("No1024CapOnAppStartMiss", func(t *testing.T) {
+		a2, _ := wireAgent(t, models.MODE_TEST)
+		p2 := &captureExactProxy{servingProxy: newServingProxy()}
+		a2.Proxy = p2
+
+		d2, err := proxyPkg.NewDiskMocks(zap.NewNop())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = d2.Close() })
+
+		require.NoError(t, d2.Add(genFirstExchange))
+		const totalOwned = 1300
+		for i := 0; i < totalOwned; i++ {
+			m := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    fmt.Sprintf("gen-late-%04d", i),
+				Kind:    models.GENERIC,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						"type":                     "config",
+						models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+					},
+					ReqTimestampMock: t0.Add(time.Duration(i+1) * time.Millisecond),
+					ResTimestampMock: t0.Add(time.Duration(i+2) * time.Millisecond),
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("call-%04d", i)}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("resp-%04d", i)}}}},
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+			}
+			require.NoError(t, d2.Add(m))
+		}
+		d2.Finalize()
+
+		a2.finalizeClientMocks(ctx, &ClientMockStorage{unfilteredDisk: d2})
+		require.NoError(t, a2.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:              models.BaseTime,
+			BeforeTime:             t0.Add(time.Hour),
+			FirstRecordedTestStart: t0,
+			StrictMockWindow:       true,
+			Exact:                  &models.ExactServing{Stage: true},
+		}))
+		require.Len(t, p2.stagedUnf, 1)
+		require.Equal(t, "gen-first-exchange", p2.stagedUnf[0].Name)
+
+		loadsBefore2 := d2.DiskLoads()
+		pool2, _, ok2 := integrations.OutsideTestPool(p2.mm, models.GENERIC)
+		require.True(t, ok2)
+		require.Len(t, pool2, 1)
+		require.Equal(t, loadsBefore2, d2.DiskLoads())
+
+		wantLast := fmt.Sprintf("gen-late-%04d", totalOwned-1)
+		var lastHit *models.Mock
+		whole2, rErr2 := integrations.RangeRecordedSet(p2.mm, models.GENERIC, func(name string, load func() (*models.Mock, error)) bool {
+			if name != wantLast {
+				return true
+			}
+			mk, lErr := load()
+			require.NoError(t, lErr)
+			lastHit = mk
+			return false
+		})
+		require.NoError(t, rErr2)
+		require.True(t, whole2)
+		require.NotNil(t, lastHit, "app-start miss past 1,024 must still find recording #1,300")
+		require.True(t, p2.mm.UpdateUnFilteredMock(lastHit, lastHit), "recording #1,300 found on app-start miss must consume cleanly")
+		// Only the single hit was decoded (once by RangeRecordedSet + once by verification).
+		require.LessOrEqual(t, d2.DiskLoads()-loadsBefore2, int64(2), "streaming miss lookup must decode only the matching hit, not all 1,300 recordings")
+	})
+}
+
+// TestExactStagingHugePreCutoffPoolStaysBoundedInWindow proves that when a
+// stress corpus places > unfilteredResidentLimit session mocks before
+// FirstRecordedTestStart, exactStageWindowPinnedNames does not pin the entire
+// corpus into RAM (keeping the 32 MiB UnfilteredWindow bounded).
+func TestExactStagingHugePreCutoffPoolStaysBoundedInWindow(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "1")
+	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
+
+	ctx := context.Background()
+	a, _ := wireAgent(t, models.MODE_TEST)
+	p := &captureExactProxy{servingProxy: newServingProxy()}
+	a.Proxy = p
+
+	unfDisk, err := proxyPkg.NewDiskMocks(zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unfDisk.Close() })
+	unfDisk.SetIndexBudget(16 << 20)
+	unfDisk.SetSortByReqTime()
+	unfDisk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	const poolN = 2000
+	poolNames := make([]string, 0, poolN)
+	padBody := strings.Repeat("a", 6000)
+	for i := 0; i < poolN; i++ {
+		name := fmt.Sprintf("pre-pool-%04d", i)
+		// Every mock precedes FirstRecordedTestStart (t0) AND carries stated
+		// lifetime:session (protocolPhase=true in DiskMocks.RangeTimes).
+		m := stageMock(name, fmt.Sprintf("/pre/%d", i%20), t0.Add(-time.Duration(poolN-i)*time.Millisecond))
+		m.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimeSession}
+		m.Spec.HTTPResp.Body = padBody
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		require.NoError(t, unfDisk.Add(m))
+		poolNames = append(poolNames, name)
+	}
+	unfDisk.Finalize()
+	require.Greater(t, unfDisk.EstimatedDecodedBytes(), int64(32<<20))
+
+	st := &ClientMockStorage{unfilteredDisk: unfDisk}
+	a.finalizeClientMocks(ctx, st)
+
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime:              models.BaseTime,
+		BeforeTime:             t0.Add(time.Hour),
+		FirstRecordedTestStart: t0,
+		StrictMockWindow:       true,
+		Exact: &models.ExactServing{
+			Stage: true,
+			Pool:  poolNames,
+		},
+	}))
+	require.NotNil(t, p.unfWin)
+	uniqueStaged := make(map[string]struct{})
+	for _, m := range p.mm.StagedMocks() {
+		if m != nil && m.Name != "" {
+			uniqueStaged[m.Name] = struct{}{}
+		}
+	}
+	require.Less(t, len(uniqueStaged), poolN, "huge pre-cutoff pool must stay bounded by 32 MiB window, not all pinned")
+}
+
+// TestExactStaging2000StartupRecordingsFindLastOne proves through the real
+// exact-stage UpdateMockParams call that with 2,000 start-up recordings
+// (preceding FirstRecordedTestStart) under an active 32 MiB UnfilteredWindow,
+// an app asking for recording #2,000 finds and consumes it across Generic,
+// Redis, HTTP, and MySQL.
+func TestExactStaging2000StartupRecordingsFindLastOne(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "1")
+	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
+
+	const totalStartup = 2000
+	const lastIdx = totalStartup - 1
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	pad := strings.Repeat("x", 6000)
+
+	cases := []struct {
+		name           string
+		kind           models.Kind
+		windowEvictabl bool
+		buildMock      func(i int, ts time.Time) *models.Mock
+	}{
+		{
+			name:           "Generic",
+			kind:           models.GENERIC,
+			windowEvictabl: false,
+			buildMock: func(i int, ts time.Time) *models.Mock {
+				return &models.Mock{
+					Version: models.GetVersion(),
+					Name:    fmt.Sprintf("boot-gen-%04d", i),
+					Kind:    models.GENERIC,
+					Spec: models.MockSpec{
+						Metadata: map[string]string{
+							"type":                     "config",
+							models.MetadataLifetimeKey: models.MetadataLifetimeSession,
+						},
+						ReqTimestampMock: ts,
+						ResTimestampMock: ts.Add(time.Millisecond),
+						GenericRequests: []models.Payload{
+							{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("req-%04d", i)}}},
+						},
+						GenericResponses: []models.Payload{
+							{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("resp-%04d-%s", i, pad)}}},
+						},
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+				}
+			},
+		},
+		{
+			name:           "Redis",
+			kind:           models.REDIS,
+			windowEvictabl: false,
+			buildMock: func(i int, ts time.Time) *models.Mock {
+				return &models.Mock{
+					Version: models.GetVersion(),
+					Name:    fmt.Sprintf("boot-redis-%04d", i),
+					Kind:    models.REDIS,
+					Spec: models.MockSpec{
+						Metadata: map[string]string{
+							"type":                     "config",
+							models.MetadataLifetimeKey: models.MetadataLifetimeSession,
+						},
+						ReqTimestampMock: ts,
+						ResTimestampMock: ts.Add(time.Millisecond),
+						GenericRequests: []models.Payload{
+							{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("*2\r\n$3\r\nGET\r\n$9\r\nboot-%04d\r\n", i)}}},
+						},
+						GenericResponses: []models.Payload{
+							{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("$%d\r\n%s\r\n", len(pad), pad)}}},
+						},
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+				}
+			},
+		},
+		{
+			name:           "HTTP",
+			kind:           models.HTTP,
+			windowEvictabl: true,
+			buildMock: func(i int, ts time.Time) *models.Mock {
+				m := stageMock(fmt.Sprintf("boot-http-%04d", i), fmt.Sprintf("/boot-http-%04d", i), ts)
+				m.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimeSession}
+				m.Spec.HTTPResp.Body = pad
+				m.TestModeInfo.Lifetime = models.LifetimeSession
+				return m
+			},
+		},
+		{
+			name:           "MySQL",
+			kind:           models.MySQL,
+			windowEvictabl: true,
+			buildMock: func(i int, ts time.Time) *models.Mock {
+				sql := fmt.Sprintf("SELECT id FROM boot_tbl_%04d", i)
+				return &models.Mock{
+					Version: models.GetVersion(),
+					Name:    fmt.Sprintf("boot-mysql-%04d", i),
+					Kind:    models.MySQL,
+					Spec: models.MockSpec{
+						Metadata: map[string]string{
+							"type":                     "mocks",
+							"connID":                   "c1",
+							"pad":                      pad,
+							models.MetadataLifetimeKey: models.MetadataLifetimeSession,
+						},
+						MySQLRequests: []mysql.Request{{
+							PacketBundle: mysql.PacketBundle{
+								Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sql) + 1)}, Type: "COM_QUERY"},
+								Message: &mysql.QueryPacket{Query: sql},
+							},
+						}},
+						MySQLResponses: []mysql.Response{{
+							PacketBundle: mysql.PacketBundle{
+								Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 16, SequenceID: 1}, Type: mysql.StatusToString(mysql.OK)},
+								Message: &mysql.OKPacket{Header: mysql.OK, AffectedRows: 1, StatusFlags: 2, Info: fmt.Sprintf("boot-mysql-%04d", i)},
+							},
+							Payload: fmt.Sprintf("boot-mysql-%04d", i),
+						}},
+						ReqTimestampMock: ts,
+						ResTimestampMock: ts.Add(time.Millisecond),
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			a, _ := wireAgent(t, models.MODE_TEST)
+			p := &captureExactProxy{servingProxy: newServingProxy()}
+			a.Proxy = p
+
+			unfDisk, err := proxyPkg.NewDiskMocks(zap.NewNop())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = unfDisk.Close() })
+			unfDisk.SetIndexBudget(16 << 20)
+			unfDisk.SetSortByReqTime()
+			unfDisk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			poolNames := make([]string, 0, totalStartup)
+			var lastMock *models.Mock
+			for i := 0; i < totalStartup; i++ {
+				ts := t0.Add(-time.Duration(totalStartup-i) * time.Millisecond)
+				m := tc.buildMock(i, ts)
+				require.NoError(t, unfDisk.Add(m))
+				poolNames = append(poolNames, m.Name)
+				if i == lastIdx {
+					lastMock = m
+				}
+			}
+			unfDisk.Finalize()
+			require.Greater(t, unfDisk.EstimatedDecodedBytes(), int64(32<<20), "corpus must engage exact-stage 32 MiB UnfilteredWindow")
+
+			st := &ClientMockStorage{unfilteredDisk: unfDisk}
+			a.finalizeClientMocks(ctx, st)
+
+			require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+				AfterTime:              models.BaseTime,
+				BeforeTime:             t0.Add(time.Hour),
+				FirstRecordedTestStart: t0,
+				StrictMockWindow:       true,
+				Exact: &models.ExactServing{
+					Stage: true,
+					Pool:  poolNames,
+				},
+			}))
+			require.NotNil(t, p.unfWin, "real stage call must engage bounded UnfilteredWindow")
+			require.Equal(t, int64(0), unfDisk.LoadAllCalls(), "exact staging must not call LoadAll")
+
+			keys, pinned, _ := integrations.ExtractWindowKeys(lastMock)
+			if tc.windowEvictabl {
+				require.False(t, pinned, "%s recording #2000 must be window-indexed rather than unconditionally pinned", tc.name)
+				require.NotEmpty(t, keys, "%s recording #2000 must carry window keys", tc.name)
+				uniqueStaged := make(map[string]struct{})
+				for _, m := range p.mm.StagedMocks() {
+					if m != nil && m.Name != "" {
+						uniqueStaged[m.Name] = struct{}{}
+					}
+				}
+				require.Less(t, len(uniqueStaged), totalStartup, "%s initial resident set must stay bounded under 32 MiB window", tc.name)
+				require.NoError(t, integrations.EnsureWindowCohort(p.mm, tc.kind, keys...))
+			} else {
+				require.True(t, pinned, "%s has no evictable window extractor and must remain pinned resident", tc.name)
+			}
+
+			pool, _, ok := integrations.OutsideTestPool(p.mm, tc.kind)
+			require.True(t, ok, "app-start OutsideTestPool(%s) must be active", tc.name)
+			var found *models.Mock
+			for _, m := range pool {
+				if m != nil && m.Name == lastMock.Name {
+					found = m
+					break
+				}
+			}
+			require.NotNil(t, found, "app-start %s recording #2000 (%s) must be found through real stage call", tc.name, lastMock.Name)
+			require.True(t, p.mm.UpdateUnFilteredMock(found, found), "app-start %s recording #2000 must consume cleanly", tc.name)
+		})
+	}
 }
