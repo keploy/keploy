@@ -474,4 +474,29 @@ func TestLoginWall_ClassifyReadOrderAndInTestRenewal(t *testing.T) {
 			t.Fatalf("unrelated user B cookie must remain hard-walled, got refused=%v hdrs=%v", refused, hdrs)
 		}
 	})
+
+	t.Run("workload_serviceaccount_tokens_never_refused_while_user_tokens_stay_walled", func(t *testing.T) {
+		mkJWT := func(sub, iss, aud string) string {
+			h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
+			p := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"` + sub + `","iss":"` + iss + `","aud":"` + aud + `"}`))
+			return h + "." + p + ".sig"
+		}
+		saA := mkJWT("system:serviceaccount:prod:api", "https://cluster-a.k8s", "sts.amazonaws.com")
+		saB := mkJWT("system:serviceaccount:ci:runner", "https://cluster-b.k8s", "https://vault.local")
+		userAlice := mkJWT("alice@corp", "https://idp.test", "api")
+		userBob := mkJWT("bob@corp", "https://idp.test", "api")
+
+		if !BothWorkloadTokens(saA, saB) || !BothWorkloadTokens("Bearer "+saA, "Bearer "+saB) {
+			t.Fatal("two system:serviceaccount: tokens must return true for BothWorkloadTokens")
+		}
+		if BothWorkloadTokens(saA, userBob) || BothWorkloadTokens(userAlice, userBob) {
+			t.Fatal("non-serviceaccount user tokens must return false for BothWorkloadTokens")
+		}
+		if HasDifferentReadableLoginUser("authorization", "Bearer "+saA, "Bearer "+saB) {
+			t.Fatal("two workload tokens must NOT trigger HasDifferentReadableLoginUser")
+		}
+		if !HasDifferentReadableLoginUser("authorization", "Bearer "+userAlice, "Bearer "+userBob) {
+			t.Fatal("two different human user JWTs MUST still trigger HasDifferentReadableLoginUser")
+		}
+	})
 }
