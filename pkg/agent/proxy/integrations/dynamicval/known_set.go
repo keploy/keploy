@@ -706,6 +706,9 @@ func (s *KnownSet) addBit(v string, bit uint8) {
 		}
 	}
 	s.mu.Unlock()
+	if bit&originBitInbound != 0 {
+		s.addInboundDaysFromValue(v)
+	}
 }
 
 // Add marks v as a known outside/inbound value (always refused as dynamic).
@@ -725,7 +728,6 @@ func (s *KnownSet) AddInbound(v string) {
 	} else if len(v) > maxPhraseTextScanBytes {
 		s.markPhraseCutReason(true, false, false, phraseCutReasonTextSize)
 	}
-	s.addInboundDaysFromValue(v)
 }
 
 func packInboundCalendarDay(year, month, day int) uint32 {
