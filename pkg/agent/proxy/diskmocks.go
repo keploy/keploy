@@ -1607,6 +1607,10 @@ func (d *DiskMocks) LoadByNames(names []string) ([]*models.Mock, error) {
 	return d.decodeAll(sel)
 }
 
+// ErrDiskMocksClosed is returned when an operation runs against a closed
+// DiskMocks store.
+var ErrDiskMocksClosed = errors.New("disk mocks: store closed")
+
 // RangeKeys calls visit, in recorded order (request time), with each on-disk
 // mock of kind indexed under any of keys (models.RequestKeys), once each, until
 // visit returns false: its name, and load, which decodes it. Only what visit
@@ -1614,11 +1618,19 @@ func (d *DiskMocks) LoadByNames(names []string) ([]*models.Mock, error) {
 // passes over: what a miss's diagnosis under exact serving reads for a
 // recording of a test not begun yet (MockManager.FindStagedNotOwnedByKeys's
 // recording source).
-// ErrDiskMocksClosed is returned when an operation runs against a closed
-// DiskMocks store.
-var ErrDiskMocksClosed = errors.New("disk mocks: store closed")
-
 func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysFiltered(kind, keys, false, visit)
+}
+
+// RangeKeysSessionOnly is RangeKeys restricted to entries whose indexed
+// lifetime is not models.LifetimePerTest (used by app-start disk lookup so
+// non-resident per-test recordings belonging to tests are skipped before
+// decoding).
+func (d *DiskMocks) RangeKeysSessionOnly(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysFiltered(kind, keys, true, visit)
+}
+
+func (d *DiskMocks) rangeKeysFiltered(kind models.Kind, keys []string, skipPerTest bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
 	type candidate struct {
 		name string
 		gIdx int
@@ -1665,8 +1677,9 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 					}
 					seen[name] = true
 					idxOut := int(gIdx)
+					entryCE := ce
 					if hasDup {
-						latIdx, _, latest, ok, err := d.compact.findMetaByName(name)
+						latIdx, latCE, latest, ok, err := d.compact.findMetaByName(name)
 						if err != nil {
 							d.mu.Unlock()
 							return err
@@ -1676,6 +1689,10 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 						}
 						de = latest
 						idxOut = latIdx
+						entryCE = latCE
+					}
+					if skipPerTest && entryCE.origLifetime() == models.LifetimePerTest {
+						continue
 					}
 					cs = append(cs, candidate{name: name, gIdx: idxOut, e: de})
 				}

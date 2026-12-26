@@ -1542,6 +1542,33 @@ func (a *Agent) diskRecordingSource() func(kind models.Kind, keys []string, visi
 	}
 }
 
+// appStartRecordingSource visits only on-disk session-tier recordings
+// (unfilteredDisk, skipping LifetimePerTest entries before decoding) so
+// app-start keyed lookup never decodes non-resident per-test recordings stored
+// in diskMocks. When only per-test recordings spilled to disk (unfilteredDisk
+// is nil), it returns an empty keyed source so resident startup recordings are
+// still served without falling back to an unkeyed walk.
+func (a *Agent) appStartRecordingSource() func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	v, ok := a.clientMocks.Load(uint64(0))
+	s, _ := v.(*ClientMockStorage)
+	if !ok || s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	unf := s.unfilteredDisk
+	hasPerTestDisk := s.diskMocks != nil
+	s.mu.RUnlock()
+	if unf != nil {
+		return unf.RangeKeysSessionOnly
+	}
+	if hasPerTestDisk {
+		return func(models.Kind, []string, func(name string, load func() (*models.Mock, error)) bool) error {
+			return nil
+		}
+	}
+	return nil
+}
+
 // stagedDisks returns every non-nil on-disk store of the staged set (per-test
 // diskMocks and/or unfilteredDisk), empty when all mocks are resident.
 func (a *Agent) stagedDisks() []*proxyPkg.DiskMocks {

@@ -1654,6 +1654,7 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 			if _, was := st.usedAfterStart.LoadAndDelete(n); was {
 				st.usedAfterStartN.Add(-1)
 			}
+			st.appStartClaimed.Delete(n)
 		}
 		st.spendMu.Unlock()
 	}

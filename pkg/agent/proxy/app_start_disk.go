@@ -51,6 +51,10 @@ func (m *MockManager) noteAppStartDiskVerified(mk *models.Mock) {
 	if m == nil || mk == nil || mk.Name == "" || mk.TestModeInfo.Lifetime == models.LifetimePerTest {
 		return
 	}
+	v := m.exactView()
+	if v == nil || !v.atAppStart {
+		return
+	}
 	if st := m.outsideNow(); st != nil {
 		st.noteDiskVerified(mk)
 	}
@@ -67,10 +71,10 @@ type appStartResidentKindIndex struct {
 }
 
 type appStartResidentCache struct {
-	mu      sync.Mutex
-	epoch   uint64
-	setGen  uint64
-	byKind  map[models.Kind]*appStartResidentKindIndex
+	mu     sync.Mutex
+	epoch  uint64
+	setGen uint64
+	byKind map[models.Kind]*appStartResidentKindIndex
 }
 
 func (m *MockManager) residentIndexForKind(kind models.Kind, epoch, setGen uint64, staged []*models.Mock) *appStartResidentKindIndex {
