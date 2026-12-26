@@ -463,3 +463,18 @@ func MySQLOutsideCacheRetainedForTest(db integrations.MockMemDb) int {
 func MySQLZeroNoiseQuickLiteralMismatchForTest(recSQL, liveSQL string) bool {
 	return mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL)
 }
+
+// AutoLearnIndexBuildCountForTest returns the cumulative number of per-set
+// MySQL auto-learn known-value index builds performed across the process.
+func AutoLearnIndexBuildCountForTest() int64 {
+	return mysqlAutoLearnIndexBuildCount.Load()
+}
+
+// SetAutoLearnIndexMaxMocksForTest overrides the per-set mock cap for tests
+// verifying fail-closed caching on incomplete sets, returning a restore func.
+func SetAutoLearnIndexMaxMocksForTest(limit int) func() {
+	prev := autoLearnIndexMaxMocks.Swap(int64(limit))
+	return func() {
+		autoLearnIndexMaxMocks.Store(prev)
+	}
+}

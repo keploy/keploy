@@ -3805,6 +3805,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// Excused-drift matching for COM_QUERY inline literals & read attributes:
 	// answered exact own recording runs BEFORE look-alikes so d1,d1,d2 returns
 	// 1,1,2 for reads and 1,refused,2 for writes without stealing a look-alike.
+	queryLiteralWriteRepeatRefused := false
 	if req.Header.Type == sCOM_QUERY && !queryMatched && (matchedMock == nil || (matchedQueryUsedMask && noiseQueryFallbackMock != nil)) && sameStatementOnly && !opts.exactOnly && len(queryLiteralCands) > 0 {
 		prevMaskedMock, prevMaskedResp := matchedMock, matchedResp
 		matchedMock, matchedResp = nil, nil
@@ -3951,6 +3952,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		} else if prevMaskedMock != nil {
 			matchedMock, matchedResp = prevMaskedMock, prevMaskedResp
 		}
+		queryLiteralWriteRepeatRefused = writeRepeatRefused
 		if matchedMock == nil && deferredQuerySpentResp != nil {
 			return deferredQuerySpentResp, true, nil, nil
 		}
@@ -4008,6 +4010,16 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				matchedResp, matchedMock, queryMatched = &bgMock.Spec.MySQLResponses[0], bgMock, true
 			} else {
 				return &bgMock.Spec.MySQLResponses[0], true, nil, nil
+			}
+		}
+	}
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !queryLiteralWriteRepeatRefused && sameStatementOnly && !opts.exactOnly && len(queryLiteralCands) > 0 && opts.probed == nil &&
+		noiseEngine != nil && noiseEngine.DetectionEnabled() && !noiseEngine.StrictEnabled() {
+		hasOpenTest := !outside && !integrations.OutsideTestView(mockDb) && (exactServing || windowActive)
+		if hasOpenTest && !integrations.LearnEnded(mockDb) {
+			orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, queryLiteralCands, decodeCtx), bound)
+			if learnedMock := pickAutoLearnMySQLMock(ctx, logger, mockDb, gate, hasOpenTest, literalsLeftOut, orderedCands, testsOwn, recordedInATestsWindow, liveStatement, req, decodeCtx, statementQuery, isKnownRecordedCall()); learnedMock != nil {
+				matchedResp, matchedMock, queryMatched = &learnedMock.Spec.MySQLResponses[0], learnedMock, true
 			}
 		}
 	}
@@ -4520,6 +4532,15 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							} else {
 								return bindPreparedStmtResponse(logger, debugOn, req, &bgMock.Spec.MySQLResponses[0], decodeCtx), true, nil, nil
 							}
+						}
+					}
+					hasOpenTest := !outside && !integrations.OutsideTestView(mockDb) && (exactServing || windowActive)
+					if hasOpenTest && !integrations.LearnEnded(mockDb) && matchedMock == nil && !writeRepeatRefused && opts.probed == nil &&
+						noiseEngine != nil && noiseEngine.DetectionEnabled() && !noiseEngine.StrictEnabled() &&
+						len(execDriftCands) > 0 {
+						orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, execDriftCands, decodeCtx), bound)
+						if learnedMock := pickAutoLearnMySQLMock(ctx, logger, mockDb, gate, hasOpenTest, nil, orderedCands, testsOwn, recordedInATestsWindow, liveStmtQuery, req, decodeCtx, statementQuery, isKnownRecordedCall()); learnedMock != nil {
+							matchedResp, matchedMock = recordedResponse(learnedMock), learnedMock
 						}
 					}
 				}
@@ -5066,10 +5087,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 		}
 		if miss.nextSteps == "" && gate.exactRejected > 0 {
-			miss.nextSteps = exactDriftNextSteps
-			if req.Header.Type == sCOM_QUERY {
-				miss.nextSteps = exactLiteralNextSteps
-			}
+			miss.nextSteps = formatExactDriftNextSteps(req.Header.Type == sCOM_QUERY, noiseEngine.DetectionEnabled(), miss.fieldDiffs)
 		}
 		winAnn := integrations.WindowMissAnnotation(mockDb, models.MySQL)
 		if winAnn != "" {
@@ -5097,12 +5115,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// (utility commands). The learn is carried out on fresh copies inside
 	// updateMock, never on the shared pooled mock.
 	var detectedNoise map[string][]string
-	if noiseEngine.DetectionEnabled() && gate.hasLiveBody() {
+	if noiseEngine.DetectionEnabled() && gate.hasLiveBody() && !integrations.LearnEnded(mockDb) {
 		if body, ok := gate.bodyFor(matchedMock); ok {
 			// The recording as strict compares it (strictGate.recordedBody),
 			// so what is learned is what a strict replay then excuses.
 			recorded, recordedOK := gate.recordedBody(matchedMock)
-			detectedNoise, _ = noiseEngine.DetectRecorded(matchedMock, recorded, recordedOK, body, executeBodyNoise(userBodyNoise, matchedMock, &req.PacketBundle))
+			execNoise := executeBodyNoise(userBodyNoise, matchedMock, &req.PacketBundle)
+			detectedNoise, _ = noiseEngine.DetectRecorded(matchedMock, recorded, recordedOK, body, execNoise)
+			for p := range detectedNoise {
+				if autoLearnPathHasRegexGuard(execNoise, p) || autoLearnPathHasRegexGuard(matchedMock.Spec.ReqBodyNoise, p) {
+					delete(detectedNoise, p)
+				}
+			}
 		}
 		if len(detectedNoise) > 0 {
 			paths := make([]string, 0, len(detectedNoise))

@@ -180,7 +180,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				case miss.nextSteps != "":
 					nextSteps = miss.nextSteps
 				case miss.strictRejected > 0:
-					nextSteps = fmt.Sprintf("schema-noise strict rejected %d candidate mock(s): the listed request fields drifted outside configured/learned noise. Mark them under test.globalNoise.requestBody, run once with --schema-noise-detection to learn them, or re-record.", miss.strictRejected)
+					nextSteps = formatStrictRejectedNextSteps(req.Header != nil && req.Header.Type == comQuery, miss.strictRejected, miss.fieldDiffs)
 				}
 				report := &models.MockMismatchReport{
 					At:            time.Now(),
