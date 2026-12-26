@@ -798,6 +798,14 @@ func (s *scopedMockDb) FindStagedNotOwnedByKeys(kind models.Kind, call integrati
 
 var _ integrations.StagedKeyFinder = (*scopedMockDb)(nil)
 
+// FindOutsideOwnExact forwards the store's lookup of an exact counterpart
+// outside the open test's own recordings (integrations.OutsideOwnExactFinder).
+func (s *scopedMockDb) FindOutsideOwnExact(kind models.Kind, call integrations.CallRound, match func(*models.Mock) bool) (string, bool) {
+	return integrations.FindOutsideOwnExact(s.MockMemDb, kind, call, match)
+}
+
+var _ integrations.OutsideOwnExactFinder = (*scopedMockDb)(nil)
+
 // StagedOwnerBegun forwards the store's (integrations.BegunOwnerReader);
 // false from a store that cannot tell.
 func (s *scopedMockDb) StagedOwnerBegun(name string) bool {

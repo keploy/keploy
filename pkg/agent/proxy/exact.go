@@ -2925,6 +2925,136 @@ func (m *MockManager) FindStagedNotOwnedByKeys(kind models.Kind, call integratio
 
 var _ integrations.StagedKeyFinder = (*MockManager)(nil)
 
+// FindOutsideOwnExact searches the staged test set (resident trees and
+// streaming on-disk recordings) for an exact or clock-moved counterpart of a
+// refused in-test call outside the open test's own recordings, restricted
+// strictly to recordings belonging to NO test (pool/unowned/background) or to
+// a test that has already begun (StagedOwnerBegun) -- never an unstarted test
+// and never an owned recording of the open test. Read-only: consumes nothing
+// and mutates no staging state.
+func (m *MockManager) FindOutsideOwnExact(kind models.Kind, call integrations.CallRound, match func(*models.Mock) bool) (string, bool) {
+	v := m.exactView()
+	if v == nil || match == nil {
+		return "", false
+	}
+	epoch := m.stagingEpoch.Load()
+	if call.Read() {
+		epoch = call.Epoch()
+	}
+	moved := func() bool { return m.stagingEpoch.Load() != epoch }
+	if moved() {
+		return "", true
+	}
+	poolSet := m.exact.poolNames.Load()
+	nameAllowed := func(name string) bool {
+		if name == "" {
+			return false
+		}
+		if _, own := v.index[name]; own || (call.Read() && call.Held(name)) {
+			return false
+		}
+		if m.exact.begun.has(epoch, name) {
+			return true
+		}
+		if poolSet != nil {
+			if _, inPool := (*poolSet)[name]; inPool {
+				return true
+			}
+			return m.InBackground(name)
+		}
+		return true
+	}
+	mockAllowed := func(mk *models.Mock) bool {
+		if mk == nil || mk.Kind != kind || mk.Name == "" {
+			return false
+		}
+		if _, own := v.index[mk.Name]; own || (call.Read() && call.Held(mk.Name)) {
+			return false
+		}
+		if m.exact.begun.has(epoch, mk.Name) {
+			return true
+		}
+		if poolSet != nil {
+			if _, inPool := (*poolSet)[mk.Name]; inPool {
+				return true
+			}
+			return m.InBackground(mk.Name)
+		}
+		if m.InBackground(mk.Name) {
+			return true
+		}
+		if mk.TestModeInfo.Lifetime == models.LifetimePerTest || mk.TestModeInfo.IsFiltered {
+			return false
+		}
+		return true
+	}
+
+	m.treesMu.RLock()
+	unfTree := m.unfiltered
+	trees := []*TreeDb{m.filtered, unfTree, m.startup}
+	m.treesMu.RUnlock()
+
+	found := ""
+	seen := map[string]bool{}
+	try := func(mk *models.Mock) bool {
+		if mk == nil || mk.Kind != kind || mk.Name == "" || seen[mk.Name] {
+			return false
+		}
+		seen[mk.Name] = true
+		if !mockAllowed(mk) || !match(mk) {
+			return false
+		}
+		found = mk.Name
+		return true
+	}
+
+	unfWin := m.activeUnfilteredWindow()
+	for _, t := range trees {
+		if found != "" || moved() {
+			break
+		}
+		if t == unfTree && unfWin != nil {
+			_ = unfWin.walkMergedUnfiltered(m, t, kind, nil, func(name string) bool {
+				return seen[name] || !nameAllowed(name)
+			}, func(mk *models.Mock) bool {
+				if found != "" || moved() {
+					return false
+				}
+				try(mk)
+				return found == "" && !moved()
+			})
+			continue
+		}
+		for _, mk := range m.treeValues(t, kind) {
+			if found != "" || moved() {
+				break
+			}
+			try(mk)
+		}
+	}
+	if found == "" && !moved() {
+		_, _ = m.RangeRecordedSet(kind, func(name string, load func() (*models.Mock, error)) bool {
+			if found != "" || moved() {
+				return false
+			}
+			if seen[name] || !nameAllowed(name) {
+				return true
+			}
+			mk, err := load()
+			if err != nil || mk == nil {
+				return true
+			}
+			return !try(mk)
+		})
+	}
+	if moved() {
+		return "", true
+	}
+	return found, false
+}
+
+var _ integrations.OutsideOwnExactFinder = (*MockManager)(nil)
+
 // requestKeyIndex files staged mocks under their request keys
 // (models.RequestKeys), for a miss's diagnosis by keys (findNotOwned). A
 // recording's keys are its parser's, of what it recorded.

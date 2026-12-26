@@ -838,6 +838,28 @@ type StagedKeyFinder interface {
 	FindStagedNotOwnedByKeys(kind models.Kind, call CallRound, keys []string, match func(*models.Mock) bool) (name string, restaged bool)
 }
 
+// OutsideOwnExactFinder searches the staged test set (resident trees and
+// streaming on-disk recordings) for an exact or clock-moved counterpart of a
+// refused in-test call outside the open test's own recordings, restricted
+// strictly to recordings belonging to NO test (pool/unowned/background) or to
+// a test that has already begun (BegunOwnerReader) -- never an unstarted test
+// and never an owned recording of the open test. Read-only: consumes nothing.
+type OutsideOwnExactFinder interface {
+	FindOutsideOwnExact(kind models.Kind, call CallRound, match func(*models.Mock) bool) (name string, restaged bool)
+}
+
+// FindOutsideOwnExact forwards to db's OutsideOwnExactFinder when supported;
+// returns ("", false) when db does not implement it.
+func FindOutsideOwnExact(db MockMemDb, kind models.Kind, call CallRound, match func(*models.Mock) bool) (name string, restaged bool) {
+	if db == nil || match == nil {
+		return "", false
+	}
+	if f, ok := db.(OutsideOwnExactFinder); ok {
+		return f.FindOutsideOwnExact(kind, call, match)
+	}
+	return "", false
+}
+
 // CallRound is where a call's first read of the store found it made: the
 // staging it was in (WindowPacer.StagingEpoch) and the recordings, by name,
 // that read's view held as its own (the open test's, in flight into it,
