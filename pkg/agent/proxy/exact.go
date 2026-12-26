@@ -3282,10 +3282,13 @@ func (m *MockManager) findNotOwned(kind models.Kind, call integrations.CallRound
 // (FindStagedNotOwnedByKeys): what it reads is never served.
 type RecordingSource func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error
 
-// recordingSource is the manager's RecordingSource for the current staging.
+// recordingSource is the manager's RecordingSource for the current staging:
+// src as handed by SetRecordingSource, and staged as installed atomically under
+// swapMu by installRecordedOfKindLocked / syncRecordedSources.
 type recordingSource struct {
-	mu  sync.Mutex
-	src RecordingSource
+	mu     sync.Mutex
+	src    RecordingSource
+	staged RecordingSource
 }
 
 // SetRecordingSource sets where a miss's diagnosis reads the staged set's

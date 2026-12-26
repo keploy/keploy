@@ -518,6 +518,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 				}
 			}
 		}
+		if len(meta.requestKeys) == 0 && models.HasRequestKeys(m.Kind) {
+			meta.requestKeys = []string{diskKeyless(m.Kind)}
+		}
 		if d.windowKeyExtractor != nil {
 			meta.windowKeys, meta.pinned, meta.protoFlags = d.windowKeyExtractor(m)
 			bootWindowKeys = meta.windowKeys
@@ -557,11 +560,27 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 			}
 			d.noteClockLocked(m.Name, mockClock(m))
 		}
+		hasReqKey := false
 		for _, k := range models.RequestKeys(m) {
+			if k == "" {
+				continue
+			}
+			hasReqKey = true
 			if d.byKey == nil {
 				d.byKey = make(map[string][]string)
 			}
 			dk := diskKey(m.Kind, k)
+			if _, exists := d.byKey[dk]; !exists {
+				d.byKeyBytes += int64(len(dk)) + 48
+			}
+			d.byKey[dk] = append(d.byKey[dk], m.Name)
+			d.byKeyBytes += int64(len(m.Name)) + 16
+		}
+		if !hasReqKey && models.HasRequestKeys(m.Kind) {
+			if d.byKey == nil {
+				d.byKey = make(map[string][]string)
+			}
+			dk := diskKeyless(m.Kind)
 			if _, exists := d.byKey[dk]; !exists {
 				d.byKeyBytes += int64(len(dk)) + 48
 			}
@@ -1620,7 +1639,11 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 				if k == "" {
 					continue
 				}
-				idxs, err := d.compact.keyIndex.lookupGlobalIdxs(diskKey(kind, k), false)
+				lookupKey := diskKey(kind, k)
+				if k == integrations.KeylessRequestKey {
+					lookupKey = diskKeyless(kind)
+				}
+				idxs, err := d.compact.keyIndex.lookupGlobalIdxs(lookupKey, false)
 				if err != nil {
 					d.mu.Unlock()
 					return err
@@ -1652,7 +1675,14 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 		}
 	} else {
 		for _, k := range keys {
-			for _, name := range d.byKey[diskKey(kind, k)] {
+			if k == "" {
+				continue
+			}
+			lookupKey := diskKey(kind, k)
+			if k == integrations.KeylessRequestKey {
+				lookupKey = diskKeyless(kind)
+			}
+			for _, name := range d.byKey[lookupKey] {
 				if seen[name] {
 					continue
 				}
@@ -1717,7 +1747,11 @@ func (d *DiskMocks) RangeKeysMeta(kind models.Kind, keys []string, visit func(ag
 				if k == "" {
 					continue
 				}
-				idxs, err := d.compact.keyIndex.lookupGlobalIdxs(diskKey(kind, k), false)
+				lookupKey := diskKey(kind, k)
+				if k == integrations.KeylessRequestKey {
+					lookupKey = diskKeyless(kind)
+				}
+				idxs, err := d.compact.keyIndex.lookupGlobalIdxs(lookupKey, false)
 				if err != nil {
 					d.mu.Unlock()
 					return err
@@ -2148,6 +2182,12 @@ func (d *DiskMocks) noteClockLocked(name, clock string) {
 
 // diskKey is the byKey index of kind and request key.
 func diskKey(kind models.Kind, key string) string { return string(kind) + "\x00" + key }
+
+// diskKeyless namespaces the per-kind keyless recordings list separately from
+// diskKey(kind, key) so recordings of a keyed kind with no non-empty
+// models.RequestKeys can be walked without scanning keyed recordings or
+// colliding with any parser key.
+func diskKeyless(kind models.Kind) string { return "\x00keyless\x00" + string(kind) }
 
 // LoadAll returns every on-disk mock (lax mode needs the full per-test set).
 func (d *DiskMocks) LoadAll() ([]*models.Mock, error) {
