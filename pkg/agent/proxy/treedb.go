@@ -47,8 +47,10 @@ type TreeDb struct {
 	// key index's lists an exact view's keyed walk reads (keyParts). gen,
 	// parts, trackByName, hasDeletes, byName, and byNameDup are guarded by
 	// mu (bootBuilt and held below document their own publication rules).
-	gen   uint64
-	parts map[*integrations.MockIndex]*keyParts
+	gen               uint64
+	parts             map[*integrations.MockIndex]*keyParts
+	sharedShown       map[treeShownKey]*treeShownEntry
+	sharedShownDelGen uint64
 	// trackByName opts this tree into incremental O(1) lookup by mock name
 	// via byName (with lazy byNameDup for duplicate names). Auxiliary per-kind
 	// and connection trees stay unindexed; tier root trees enable it once
