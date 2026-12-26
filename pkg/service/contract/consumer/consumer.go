@@ -3,7 +3,9 @@ package consumer
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 
 	"github.com/fatih/color"
 	"github.com/olekukonko/tablewriter"
@@ -130,7 +132,8 @@ func (s *consumer) ValidateMockAgainstTests(scores map[string]map[string]map[str
 
 	// Loop through the services in the scores map
 	// Each "service" represents a consumer service being validated
-	for service, mockSetIDs := range scores {
+	for _, service := range slices.Sorted(maps.Keys(scores)) {
+		mockSetIDs := scores[service]
 		// Create a new service summary for each service
 		var serviceSummary models.ServiceSummary
 		serviceSummary.TestSets = make(map[string]models.Status)
@@ -144,14 +147,16 @@ func (s *consumer) ValidateMockAgainstTests(scores map[string]map[string]map[str
 		fmt.Println("==========================================")
 
 		// Iterate over the mockSetIDs for each service (mock set contains multiple mocks)
-		for mockSetID, mockTest := range mockSetIDs {
+		for _, mockSetID := range slices.Sorted(maps.Keys(mockSetIDs)) {
+			mockTest := mockSetIDs[mockSetID]
 			if _, ok := serviceSummary.TestSets[mockSetID]; !ok {
 				// Initialize the Status struct if it doesn't already exist for the mockSetID
 				serviceSummary.TestSets[mockSetID] = models.Status{}
 			}
 
 			// Iterate over each mock in the mockTest map
-			for _, mockInfo := range mockTest {
+			for _, mockName := range slices.Sorted(maps.Keys(mockTest)) {
+				mockInfo := mockTest[mockName]
 
 				// Print validation information only if the score is not zero
 				if mockInfo.Score != 0.0 {
@@ -262,7 +267,8 @@ func generateSummaryTable(summary models.Summary) {
 			successColor(passedCount),
 			missedColor(missedCount),
 		})
-		for testSet, status := range serviceSummary.TestSets {
+		for _, testSet := range slices.Sorted(maps.Keys(serviceSummary.TestSets)) {
+			status := serviceSummary.TestSets[testSet]
 			for _, mock := range status.Failed {
 				// Add rows for failed mocks
 				table.Append([]string{
