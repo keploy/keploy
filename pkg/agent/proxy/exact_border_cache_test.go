@@ -111,13 +111,9 @@ func TestExactBorderCache_TenThousandOutsideReusesAcrossBordersAndRespectsSpends
 		t.Fatalf("borders 2..20 triggered %d shown builds; want 0 (cross-view reuse)", delta)
 	}
 
-	// Oracle parity with tierReadsWalk after marking a recording used (both via
-	// UpdateUnFilteredMock -> keptBetween for OutsideTestPool and MarkMockAsUsed
-	// -> between for GetUnFilteredMocksByKind) and spending another recording:
-	// used order and spends must still take effect immediately.
-	keptUsedName := poolNames[0]
+	// Oracle parity with tierReadsWalk after spending and marking outside
+	// recordings used: spends and order changes must take effect immediately.
 	spentName := poolNames[1]
-	betweenUsedName := poolNames[2]
 	mm.ServeExactPool("p0", poolNames)
 	mm.UpdateUnFilteredMock(unfiltered[0], unfiltered[0])
 	mm.DeleteUnFilteredMock(*unfiltered[1])
@@ -138,7 +134,7 @@ func TestExactBorderCache_TenThousandOutsideReusesAcrossBordersAndRespectsSpends
 	}
 	for i := range wantPool {
 		if gotPool[i].Name != wantPool[i].Name {
-			t.Fatalf("pool[%d] = %s, want %s (between=%s spent=%s)", i, gotPool[i].Name, wantPool[i].Name, betweenUsedName, spentName)
+			t.Fatalf("pool[%d] = %s, want %s (spent=%s)", i, gotPool[i].Name, wantPool[i].Name, spentName)
 		}
 	}
 	for _, mk := range gotPool {
@@ -161,13 +157,59 @@ func TestExactBorderCache_TenThousandOutsideReusesAcrossBordersAndRespectsSpends
 			t.Fatalf("OutsideTestPool[%d] = %s, want %s", i, outPool[i].Name, wantOutPool[i].Name)
 		}
 	}
-	lastTwo := map[string]bool{
-		outPool[len(outPool)-1].Name: true,
-		outPool[len(outPool)-2].Name: true,
+
+	// Verify list-ordered kind (MySQL) moves used outside recording to the tail
+	// immediately even after cross-view caching warmed the pool.
+	sqlMocks := make([]*models.Mock, 3)
+	sqlNames := make([]string, 3)
+	for i := range sqlMocks {
+		ts := base.Add(time.Duration(i+1) * time.Second)
+		sqlNames[i] = fmt.Sprintf("sql-pool-%d", i)
+		sqlMocks[i] = &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    sqlNames[i],
+			Spec: models.MockSpec{
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:  models.LifetimeSession,
+				SortOrder: int64(i + 1),
+			},
+		}
+		sqlMocks[i].MarkPooled()
 	}
-	if !lastTwo[keptUsedName] || !lastTwo[betweenUsedName] {
-		t.Fatalf("expected kept-used %s and mark-used %s at tail of OutsideTestPool, got %s, %s",
-			keptUsedName, betweenUsedName, outPool[len(outPool)-2].Name, outPool[len(outPool)-1].Name)
+	mmSQL := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mmSQL.Close)
+	mmSQL.SetMocksWithWindow(nil, sqlMocks, models.BaseTime, base.Add(time.Hour))
+	mmSQL.ServeExactBackground(models.RecordedWithS12Routing, sqlNames, nil)
+	mmSQL.ServeExactPool("sql-p0", sqlNames)
+	// Warm the cross-view cache before marking sql-pool-0 used.
+	warmSQL, err := mmSQL.GetUnFilteredMocksByKind(models.MySQL)
+	if err != nil || len(warmSQL) != 3 || warmSQL[0].Name != "sql-pool-0" {
+		t.Fatalf("warm MySQL pool: len=%d err=%v", len(warmSQL), err)
+	}
+	if !mmSQL.MarkMockAsUsed(*sqlMocks[0]) {
+		t.Fatal("MarkMockAsUsed(sql-pool-0) failed")
+	}
+	afterSQL, err := mmSQL.GetUnFilteredMocksByKind(models.MySQL)
+	if err != nil || len(afterSQL) != 3 {
+		t.Fatalf("after-used MySQL pool: len=%d err=%v", len(afterSQL), err)
+	}
+	tierReadsWalk.Store(true)
+	wantSQL, err := mmSQL.GetUnFilteredMocksByKind(models.MySQL)
+	tierReadsWalk.Store(false)
+	if err != nil || len(wantSQL) != 3 {
+		t.Fatalf("oracle MySQL pool: len=%d err=%v", len(wantSQL), err)
+	}
+	for i := range wantSQL {
+		if afterSQL[i].Name != wantSQL[i].Name {
+			t.Fatalf("MySQL pool[%d] = %s, want %s", i, afterSQL[i].Name, wantSQL[i].Name)
+		}
+	}
+	if afterSQL[2].Name != "sql-pool-0" {
+		t.Fatalf("expected used MySQL recording sql-pool-0 to move last, got %v", verifyNames(afterSQL))
 	}
 }
 
