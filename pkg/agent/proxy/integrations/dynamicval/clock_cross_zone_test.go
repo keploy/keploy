@@ -886,6 +886,10 @@ func TestCrossZoneLondonDSTAndWalkFixAlongs(t *testing.T) {
 		t.Logf("ROW %-52s got %-5v want %-5v same=%v", r.name, got, r.want, got == r.want)
 		if got != r.want {
 			t.Errorf("%s: got %v, want %v", r.name, got, r.want)
+		}
+	}
+}
+
 func TestSameClockDistanceAcrossZones_YearMonthAndClockMonthMoved(t *testing.T) {
 	ist := time.FixedZone("IST", 5*3600+30*60)
 	recDec := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)

@@ -543,6 +543,11 @@ func pickMySQLInTestBackgroundWrite(
 		if m == nil || !mysqlMockMatchesLiveWHO(mockDb, m, decodeCtx) {
 			continue
 		}
+		if decodeCtx != nil && decodeCtx.InTx {
+			if status, known := answeredStatus(m); known && status != 0 && status&serverStatusInTrans == 0 {
+				continue
+			}
+		}
 		if testsOwn != nil && testsOwn(m) {
 			continue
 		}

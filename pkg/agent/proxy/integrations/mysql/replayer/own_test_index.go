@@ -726,6 +726,8 @@ type mysqlOwnTestIndex struct {
 	recJSONCache          *mysqlRecJSONCache
 	multiCmdMocks         []*models.Mock
 	hasUnnamedExec        bool
+	hasPrep               bool
+	hasClose              bool
 }
 
 type mysqlExactBucketAuth struct {
@@ -853,7 +855,19 @@ func buildMySQLOwnTestIndex(ownMocks []*models.Mock) *mysqlOwnTestIndex {
 		recJSONCache:   newMySQLRecJSONCache(),
 	}
 	for _, m := range ownMocks {
-		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLResponses) == 0 {
+		if m == nil || m.Kind != models.MySQL {
+			continue
+		}
+		for i := range m.Spec.MySQLRequests {
+			if h := m.Spec.MySQLRequests[i].Header; h != nil {
+				if h.Type == sCOM_STMT_PREP {
+					idx.hasPrep = true
+				} else if h.Type == sCOM_STMT_CLOSE {
+					idx.hasClose = true
+				}
+			}
+		}
+		if len(m.Spec.MySQLResponses) == 0 {
 			continue
 		}
 		if len(m.Spec.MySQLRequests) != 1 {
@@ -1278,6 +1292,9 @@ func tryMySQLOwnTestIndexFastPath(
 			if f, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx); f != "" {
 				continue
 			}
+			if mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, m) {
+				continue
+			}
 			r := mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, multiUser, multiDB)
 			if m.TestModeInfo.Concurrent {
 				r += 9
@@ -1661,6 +1678,9 @@ func tryMySQLOwnTestIndexFastPath(
 			return mysqlFastPathResult{}, false
 		}
 		if f, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx); f != "" {
+			return mysqlFastPathResult{}, false
+		}
+		if mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, m) {
 			return mysqlFastPathResult{}, false
 		}
 

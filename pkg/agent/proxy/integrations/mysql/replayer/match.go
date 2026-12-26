@@ -2460,6 +2460,55 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		dmlWindowMatches   []*models.Mock
 	)
 	if exactServing && sameStatementOnly && !opts.fullScan && !opts.wholeWalk && opts.probed == nil && !opts.exactOnly &&
+		(noiseEngine == nil || !noiseEngine.DetectionEnabled()) && len(userBodyNoise) == 0 && len(opts.refused) == 0 && decodeCtx != nil {
+		if req.Header.Type == sCOM_STMT_PREP && !readsQueryAttributes(liveStatement) {
+			if sp, ok := req.Message.(*mysql.StmtPreparePacket); ok && sp != nil && sp.Query != "" {
+				liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+				if ent, hit := lookupMySQLPrepCache(mockDb, liveDB, liveUser, sp.Query); hit {
+					if ctx != nil && ctx.Err() != nil {
+						return nil, false, nil, ctx.Err()
+					}
+					responseCopy := &mysql.Response{
+						PacketBundle: ent.resp.PacketBundle,
+						Payload:      ent.resp.Payload,
+					}
+					responseCopy = bindPreparedStmtResponse(logger, debugOn, req, responseCopy, decodeCtx)
+					stateServed(ctx, ent.mock, &req.PacketBundle, &responseCopy.PacketBundle)
+					if opts.served != nil {
+						*opts.served = servedRecording{mock: ent.mock, own: false, window: winStart}
+					}
+					integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+						Kind:     models.MySQL,
+						Matched:  true,
+						MockName: ent.mock.Name,
+					})
+					return responseCopy, true, nil, nil
+				}
+			}
+		} else if req.Header.Type == sCOM_STMT_CLOSE {
+			if ac, ok := req.Message.(*mysql.StmtClosePacket); ok && ac != nil && decodeCtx.StmtIDToQuery != nil {
+				if cq := strings.TrimSpace(decodeCtx.StmtIDToQuery[ac.StatementID]); cq != "" {
+					liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+					if cm, hit := lookupMySQLCloseCache(mockDb, liveDB, liveUser, cq); hit {
+						if ctx != nil && ctx.Err() != nil {
+							return nil, false, nil, ctx.Err()
+						}
+						stateServed(ctx, cm, &req.PacketBundle, nil)
+						if opts.served != nil {
+							*opts.served = servedRecording{mock: cm, own: false, window: winStart}
+						}
+						integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+							Kind:     models.MySQL,
+							Matched:  true,
+							MockName: cm.Name,
+						})
+						return &mysql.Response{}, true, nil, nil
+					}
+				}
+			}
+		}
+	}
+	if exactServing && sameStatementOnly && !opts.fullScan && !opts.wholeWalk && opts.probed == nil && !opts.exactOnly &&
 		(noiseEngine == nil || !noiseEngine.DetectionEnabled()) &&
 		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
 		hasMySQLOwnTestIndex(mockDb) {
@@ -2503,6 +2552,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				liveGuard = nil
 			}
 			markMySQLMockServedInReplay(mockDb, fast.mock, fastSQL != "" && !sqlIsReadOnly(fastSQL), false, false)
+			noteMySQLOwnWriteServedWords(mockDb, req, fastSQL, liveStatementParams, fast.mock)
 			if fast.usedMask {
 				noteMySQLMaskedServe(logger, mockDb, fast.mock.Name)
 			}
@@ -2651,6 +2701,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					}
 					continue
 				}
+			}
+			if exactServing && !outside && testsOwn(mock) &&
+				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
+				mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, mock) {
+				continue
 			}
 			// Never re-serve a used outside DML write carrying a non-zero
 			// LastInsertID / non-OK answer during a test (preventing duplicate
@@ -4519,6 +4574,21 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		return nil, false, nil, nil
 	}
 
+	if matchedResp == nil && exactServing && !outside && !opts.exactOnly &&
+		(noiseEngine == nil || !noiseEngine.StrictEnabled()) &&
+		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
+		mysqlCommandIsWrite(req, decodeCtx) {
+		reclaimSQL := liveStatement
+		if req.Header.Type == sCOM_STMT_EXEC {
+			reclaimSQL = liveStmtQuery
+		}
+		if rm := tryReclaimMySQLStolenOwnWrite(ctx, logger, mockDb, gate, req, reclaimSQL, liveStatementParams, decodeCtx); rm != nil {
+			matchedMock = rm
+			matchedResp = &rm.Spec.MySQLResponses[0]
+			reclaimed = true
+		}
+	}
+
 	if matchedResp == nil {
 		// System-variable read (SELECT @@[session.|global.]<var>) with no exact
 		// mock. Connector/J issues these LIVE during connection setup
@@ -5100,6 +5170,29 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				servedSQL = liveStmtQuery
 			}
 			markMySQLMockServedInReplay(mockDb, matchedMock, servedSQL != "" && !sqlIsReadOnly(servedSQL), outside || !testsOwn(matchedMock), outside)
+			if exactServing && !outside && testsOwn(matchedMock) {
+				noteMySQLOwnWriteServedWords(mockDb, req, servedSQL, liveStatementParams, matchedMock)
+			}
+		}
+		if opts.probed == nil && exactServing && sameStatementOnly && !opts.fullScan && !opts.wholeWalk && !opts.exactOnly &&
+			(noiseEngine == nil || !noiseEngine.DetectionEnabled()) && len(userBodyNoise) == 0 && decodeCtx != nil &&
+			matchedMock != nil && !testsOwn(matchedMock) &&
+			(matchedMock.TestModeInfo.Lifetime == models.LifetimeConnection || matchedMock.TestModeInfo.Lifetime == models.LifetimeSession) &&
+			len(matchedMock.Noise) == 0 && len(matchedMock.Spec.ReqBodyNoise) == 0 {
+			liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+			if req.Header.Type == sCOM_STMT_PREP && queryMatched && !readsQueryAttributes(liveStatement) && matchedResp != nil {
+				if sp, ok := req.Message.(*mysql.StmtPreparePacket); ok && sp != nil && sp.Query != "" {
+					if _, okResp := matchedResp.Message.(*mysql.StmtPrepareOkPacket); okResp {
+						storeMySQLPrepCache(mockDb, liveDB, liveUser, sp.Query, matchedMock, matchedResp)
+					}
+				}
+			} else if req.Header.Type == sCOM_STMT_CLOSE && closeExactMatch {
+				if ac, ok := req.Message.(*mysql.StmtClosePacket); ok && ac != nil && decodeCtx.StmtIDToQuery != nil {
+					if cq := strings.TrimSpace(decodeCtx.StmtIDToQuery[ac.StatementID]); cq != "" {
+						storeMySQLCloseCache(mockDb, liveDB, liveUser, cq, matchedMock)
+					}
+				}
+			}
 		}
 		if opts.probed == nil && sameStatementOnly && mysqlMockAllRecordedParamsNull(matchedMock) {
 			noticeMySQLAllNullParamsOnce(logger, mockDb, sqlLogShape(liveStmtQuery))

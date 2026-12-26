@@ -164,6 +164,19 @@ type mysqlAuthCheckInfo struct {
 	multiDB   bool
 }
 
+type mysqlPrepCacheKey struct {
+	db    string
+	user  string
+	query string
+}
+
+type mysqlPrepCacheEntry struct {
+	mock *models.Mock
+	resp *mysql.Response
+}
+
+const maxMySQLPrepCachePerTest = 128
+
 // mysqlLiveAnsweredState tracks, for the currently active open test on one
 // store, the last answer given to each exact LIVE request by one of the test's
 // own recordings (along with the recorded request key it paired with), which
@@ -182,6 +195,10 @@ type mysqlLiveAnsweredState struct {
 	authByRecKeyBuilt bool
 	ownIdx            *mysqlOwnTestIndex
 	ownIdxBuilt       bool
+	prepCache         map[mysqlPrepCacheKey]mysqlPrepCacheEntry
+	closeCache        map[mysqlPrepCacheKey]*models.Mock
+	takenByOtherWords []*models.Mock
+	reclaimedOnce     map[string]struct{}
 	inFlight          map[liveInFlightKey]map[*liveConsumeEntry]struct{}
 	inFlightByLive    map[liveKeyWaitKey]map[*liveConsumeEntry]struct{}
 }
@@ -196,6 +213,10 @@ func (s *mysqlLiveAnsweredState) clear() {
 	s.authByRecKeyBuilt = false
 	s.ownIdx = nil
 	s.ownIdxBuilt = false
+	s.prepCache = nil
+	s.closeCache = nil
+	s.takenByOtherWords = nil
+	s.reclaimedOnce = nil
 	s.mu.Unlock()
 }
 
@@ -210,6 +231,10 @@ func (s *mysqlLiveAnsweredState) clearIf(key mysqlMaskedTestKey) {
 		s.authByRecKeyBuilt = false
 		s.ownIdx = nil
 		s.ownIdxBuilt = false
+		s.prepCache = nil
+		s.closeCache = nil
+		s.takenByOtherWords = nil
+		s.reclaimedOnce = nil
 	}
 	s.mu.Unlock()
 }
@@ -233,7 +258,121 @@ func (s *mysqlLiveAnsweredState) resetIfTestChangedLocked(key mysqlMaskedTestKey
 	s.authByRecKeyBuilt = false
 	s.ownIdx = nil
 	s.ownIdxBuilt = false
+	s.prepCache = nil
+	s.closeCache = nil
+	s.takenByOtherWords = nil
+	s.reclaimedOnce = nil
 	return true, false
+}
+
+func lookupMySQLPrepCache(mockDb integrations.MockMemDb, db, user, rawQuery string) (mysqlPrepCacheEntry, bool) {
+	if mockDb == nil || rawQuery == "" {
+		return mysqlPrepCacheEntry{}, false
+	}
+	testKey, ok := activeMaskedPairTestKey(mockDb)
+	if !ok {
+		return mysqlPrepCacheEntry{}, false
+	}
+	st := getMySQLLiveAnsweredState(mockDb)
+	if st == nil {
+		return mysqlPrepCacheEntry{}, false
+	}
+	k := mysqlPrepCacheKey{db: db, user: user, query: rawQuery}
+	st.mu.Lock()
+	if st.activeKey != testKey || !st.ownIdxBuilt || st.ownIdx == nil || st.ownIdx.hasPrep {
+		st.mu.Unlock()
+		return mysqlPrepCacheEntry{}, false
+	}
+	ent, hit := st.prepCache[k]
+	st.mu.Unlock()
+	return ent, hit && ent.mock != nil && ent.resp != nil
+}
+
+func storeMySQLPrepCache(mockDb integrations.MockMemDb, db, user, rawQuery string, m *models.Mock, resp *mysql.Response) {
+	if mockDb == nil || rawQuery == "" || m == nil || resp == nil {
+		return
+	}
+	testKey, ok := activeMaskedPairTestKey(mockDb)
+	if !ok {
+		return
+	}
+	st := getMySQLLiveAnsweredState(mockDb)
+	if st == nil {
+		return
+	}
+	k := mysqlPrepCacheKey{db: db, user: user, query: rawQuery}
+	st.mu.Lock()
+	armRestage, stale := st.resetIfTestChangedLocked(testKey)
+	if !stale && len(st.prepCache) < maxMySQLPrepCachePerTest {
+		if st.prepCache == nil {
+			st.prepCache = make(map[mysqlPrepCacheKey]mysqlPrepCacheEntry, 4)
+		}
+		st.prepCache[k] = mysqlPrepCacheEntry{mock: m, resp: resp}
+	}
+	st.mu.Unlock()
+	if armRestage {
+		integrations.WhenRestaged(mockDb, mysqlLiveAnsweredSlot{}, func() {
+			st.clear()
+		})
+		if curKey, curOK := activeMaskedPairTestKey(mockDb); !curOK || curKey != testKey {
+			st.clearIf(testKey)
+		}
+	}
+}
+
+func lookupMySQLCloseCache(mockDb integrations.MockMemDb, db, user, closeQuery string) (*models.Mock, bool) {
+	if mockDb == nil || closeQuery == "" {
+		return nil, false
+	}
+	testKey, ok := activeMaskedPairTestKey(mockDb)
+	if !ok {
+		return nil, false
+	}
+	st := getMySQLLiveAnsweredState(mockDb)
+	if st == nil {
+		return nil, false
+	}
+	k := mysqlPrepCacheKey{db: db, user: user, query: closeQuery}
+	st.mu.Lock()
+	if st.activeKey != testKey || !st.ownIdxBuilt || st.ownIdx == nil || st.ownIdx.hasClose {
+		st.mu.Unlock()
+		return nil, false
+	}
+	m, hit := st.closeCache[k]
+	st.mu.Unlock()
+	return m, hit && m != nil
+}
+
+func storeMySQLCloseCache(mockDb integrations.MockMemDb, db, user, closeQuery string, m *models.Mock) {
+	if mockDb == nil || closeQuery == "" || m == nil {
+		return
+	}
+	testKey, ok := activeMaskedPairTestKey(mockDb)
+	if !ok {
+		return
+	}
+	st := getMySQLLiveAnsweredState(mockDb)
+	if st == nil {
+		return
+	}
+	k := mysqlPrepCacheKey{db: db, user: user, query: closeQuery}
+	st.mu.Lock()
+	armRestage, stale := st.resetIfTestChangedLocked(testKey)
+	if !stale && len(st.closeCache) < maxMySQLPrepCachePerTest {
+		if st.closeCache == nil {
+			st.closeCache = make(map[mysqlPrepCacheKey]*models.Mock, 4)
+		}
+		st.closeCache[k] = m
+	}
+	st.mu.Unlock()
+	if armRestage {
+		integrations.WhenRestaged(mockDb, mysqlLiveAnsweredSlot{}, func() {
+			st.clear()
+		})
+		if curKey, curOK := activeMaskedPairTestKey(mockDb); !curOK || curKey != testKey {
+			st.clearIf(testKey)
+		}
+	}
 }
 
 func getMySQLLiveAnsweredState(mockDb integrations.MockMemDb) *mysqlLiveAnsweredState {
