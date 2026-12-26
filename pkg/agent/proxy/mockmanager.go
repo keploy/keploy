@@ -1671,7 +1671,10 @@ func (m *MockManager) OutsidePoolRevision(kind models.Kind) uint64 {
 var _ integrations.OutsidePoolRevisionReader = (*MockManager)(nil)
 
 func (m *MockManager) RevisionByKind(kind models.Kind) uint64 {
-	if v := m.exact.view.Load(); v != nil && v.isBeforeReqSent(time.Now()) {
+	if m.outsidePoolSwapping.Load() > 0 {
+		return integrations.RestagedGeneration
+	}
+	if v := m.exact.view.Load(); v != nil && !v.preSend.Load() && v.isBeforeReqSent(time.Now()) {
 		return v.preSendGen
 	}
 	m.revMu.RLock()
@@ -1725,6 +1728,20 @@ func (m *MockManager) bumpViewKind(kind models.Kind) {
 	rev, staged, _ := m.kindRevisions(kind)
 	atomic.AddUint64(staged, 1)
 	atomic.AddUint64(rev, 1)
+}
+
+// bumpExistingViewKinds advances every initialized per-kind view and staged
+// revision counter under revMu.RLock without taking treesMu, matching
+// bumpOutsidePoolRevision's lock order during view/pre-send swaps.
+func (m *MockManager) bumpExistingViewKinds() {
+	m.revMu.RLock()
+	for _, ptr := range m.revByKind {
+		atomic.AddUint64(ptr, 1)
+	}
+	for _, ptr := range m.stagedByKind {
+		atomic.AddUint64(ptr, 1)
+	}
+	m.revMu.RUnlock()
 }
 
 // kindRevisions returns kind's revision, staging generation and stored

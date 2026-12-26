@@ -1778,12 +1778,27 @@ func (h *heldScope) generation(g uint64) uint64 {
 // elsewhere reports whether h reads in a view other than the one in force:
 // the view its call was read in (readIn), or the round snapshot's its call
 // was marked from (viewGone), which a test's begin or end has since
-// replaced.
+// replaced. While the live view is held in pre-send mode (v.preSend is true),
+// v.preSendPool IS the active live gap view, so calls reading v.preSendPool
+// keep their real OutsidePoolRevision / RevisionByKind instead of falling back
+// to ElsewhereGeneration; once ReleaseExactTest clears v.preSend, stragglers
+// reading v.preSendPool become elsewhere so they never poison the open test's
+// caches.
 func (h *heldScope) elsewhere() bool {
+	v := h.exactView()
 	if h.g.readIn != nil {
-		return h.g.readIn != h.exactView() || h.viewGone()
+		if h.g.readIn == v {
+			return h.viewGone()
+		}
+		if v != nil && v.preSend.Load() && h.g.readIn == v.preSendPool {
+			return h.viewGone()
+		}
+		return true
 	}
-	if v := h.exactView(); v != nil && v.isBeforeReqSent(h.callAtOrNow()) {
+	if v != nil && v.isBeforeReqSent(h.callAtOrNow()) {
+		if v.preSend.Load() {
+			return h.viewGone()
+		}
 		return true
 	}
 	return h.viewGone()
@@ -1797,7 +1812,17 @@ func (h *heldScope) elsewhere() bool {
 // step read. Views are installed new and never again, so one still in force
 // after a read was in force for all of it.
 func (h *heldScope) viewGone() bool {
-	return h.diagnosing && h.exactView() != h.heldIn
+	if !h.diagnosing {
+		return false
+	}
+	v := h.exactView()
+	if v == h.heldIn {
+		return false
+	}
+	if v != nil && v.preSend.Load() && h.heldIn == v.preSendPool {
+		return false
+	}
+	return true
 }
 
 // elsewhereStride parts the generations held stores report while they read
@@ -2162,7 +2187,17 @@ func (h *heldScope) AnswerRepeatRead(matched []*models.Mock) (integrations.Repea
 // held), so two of its reads may have been made in two views. A call that
 // still reads the view it was read in (readIn) makes every read there: false.
 func (h *heldScope) CallViewMoved() bool {
-	return h.g.readIn == nil && h.exactView() != h.heldIn
+	if h.g.readIn != nil {
+		return false
+	}
+	v := h.exactView()
+	if v == h.heldIn {
+		return false
+	}
+	if v != nil && v.preSend.Load() && h.heldIn == v.preSendPool {
+		return false
+	}
+	return true
 }
 
 var _ integrations.CallViewTeller = (*heldScope)(nil)

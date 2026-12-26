@@ -378,3 +378,123 @@ func TestOutsideTrailingPoolSeparateFromAheadAndSingleUseAcrossPreSend(t *testin
 		t.Fatalf("open test-2 could not consume its own mock %s", t2Own.Name)
 	}
 }
+
+func TestPreSendKeepsOutsidePoolAndKindRevisionsUntilRelease(t *testing.T) {
+	base := time.Now().UTC().Add(-time.Minute)
+	poolMock := testPreSendMock("mock-pool", models.Mongo, base.Add(-10*time.Second))
+	poolMock.TestModeInfo.Lifetime = models.LifetimeSession
+	t1Own := testPreSendMock("mock-t1-own", models.Mongo, base)
+	t2Own := testPreSendMock("mock-t2-own", models.Mongo, base.Add(10*time.Second))
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetFilteredMocks([]*models.Mock{t1Own, t2Own})
+	mm.SetUnFilteredMocks([]*models.Mock{poolMock})
+
+	// 1. Before test-1: ServeExactTestPreSend for test-1 must keep preSendPool
+	// atAppStart == true (the run has not sent test-1 yet) and expose a kept
+	// OutsidePoolRevision & RevisionByKind.
+	mm.ServeExactPool(models.PoolKeyNone, []string{poolMock.Name})
+	revBeforeT1 := mm.OutsidePoolRevision(models.Mongo)
+	if !integrations.KeptGeneration(revBeforeT1) {
+		t.Fatalf("boot OutsidePoolRevision = %d, want kept generation", revBeforeT1)
+	}
+	mm.ServeExactTestPreSend("test-1", []*models.Mock{t1Own}, nil, false, nil, nil)
+	if v := mm.exactView(); v == nil || v.preSendPool == nil || !v.preSendPool.atAppStart {
+		t.Fatalf("test-1 preSendPool.atAppStart = false, want true before first test request is sent")
+	}
+	t1PreCall := mm.MarkCallRound()
+	t1PreHeld, _ := mm.HoldToRound(t1PreCall)
+	if rev, ok := integrations.OutsidePoolRevision(t1PreHeld, models.Mongo); !ok || !integrations.KeptGeneration(rev) || rev <= revBeforeT1 {
+		t.Fatalf("test-1 preSend held OutsidePoolRevision = (%d, %v), want kept > %d", rev, ok, revBeforeT1)
+	}
+	mm.ReleaseExactTest("test-1", time.Now())
+
+	// 2. Gap after test-1 -> ServeExactTestPreSend("test-2") (runner held
+	// between UpdateMockParams and sending test-2's request):
+	// OutsidePoolRevision, RevisionByKind, and StagingGeneration on BOTH
+	// MockManager and heldScope MUST stay kept (KeptGeneration == true) and
+	// advance strictly across the pre-send install, with RestagedGeneration
+	// during the atomic swap bracket.
+	mm.ServeExactPool(models.PoolKeyNone, []string{poolMock.Name})
+	revGap1 := mm.OutsidePoolRevision(models.Mongo)
+	revKindGap1 := mm.RevisionByKind(models.Mongo)
+
+	var revMidSwap uint64
+	mm.exact.onMidOutsideSwap = func() {
+		revMidSwap = mm.OutsidePoolRevision(models.Mongo)
+	}
+	mm.ServeExactTestPreSend("test-2", []*models.Mock{t2Own}, nil, false, nil, nil)
+	mm.exact.onMidOutsideSwap = nil
+
+	if revMidSwap != integrations.RestagedGeneration || integrations.KeptGeneration(revMidSwap) {
+		t.Fatalf("mid-swap OutsidePoolRevision = %d, want non-keepable RestagedGeneration", revMidSwap)
+	}
+	if v := mm.exactView(); v == nil || v.preSendPool == nil || v.preSendPool.atAppStart {
+		t.Fatalf("test-2 preSendPool.atAppStart = true, want false after test-1 fired")
+	}
+
+	preCall := mm.MarkCallRound()
+	preHeld, _ := mm.HoldToRound(preCall)
+	preScope := preHeld.(*heldScope)
+	if !integrations.OutsideTestView(preHeld) {
+		t.Fatalf("test-2 preSend OutsideTestView = false, want true")
+	}
+	if !integrations.IsOutsideTest(preHeld) {
+		t.Fatalf("test-2 preSend IsOutsideTest = false, want true")
+	}
+	preOutRev, preOutOK := integrations.OutsidePoolRevision(preHeld, models.Mongo)
+	if !preOutOK || !integrations.KeptGeneration(preOutRev) || preOutRev <= revGap1 {
+		t.Fatalf("test-2 preSend held OutsidePoolRevision = (%d, %v), want kept > %d", preOutRev, preOutOK, revGap1)
+	}
+	preKindRev := preScope.RevisionByKind(models.Mongo)
+	if !integrations.KeptGeneration(preKindRev) || preKindRev <= revKindGap1 {
+		t.Fatalf("test-2 preSend held RevisionByKind = %d, want kept > %d", preKindRev, revKindGap1)
+	}
+	if mmKindRev := mm.RevisionByKind(models.Mongo); !integrations.KeptGeneration(mmKindRev) || mmKindRev != preKindRev {
+		t.Fatalf("test-2 preSend direct MockManager.RevisionByKind = %d, want kept == %d", mmKindRev, preKindRev)
+	}
+	if stgGen := preScope.StagingGeneration(); !integrations.KeptGeneration(stgGen) {
+		t.Fatalf("test-2 preSend held StagingGeneration = %d, want kept", stgGen)
+	}
+	if preScope.CallViewMoved() {
+		t.Fatalf("test-2 preSend held CallViewMoved() = true, want false")
+	}
+
+	// Verify scopedMockDb wrapping heldScope preserves the kept revision too.
+	scopedPre := &scopedMockDb{MockMemDb: preHeld}
+	if sRev, sOK := integrations.OutsidePoolRevision(scopedPre, models.Mongo); !sOK || !integrations.KeptGeneration(sRev) || sRev != preOutRev {
+		t.Fatalf("test-2 preSend scoped OutsidePoolRevision = (%d, %v), want kept == %d", sRev, sOK, preOutRev)
+	}
+
+	// 3. ReleaseExactTest("test-2"): pre-send held scope MUST immediately flip
+	// to non-kept ElsewhereGeneration (never poisoning test-2's cache), and
+	// test-2's own post-release call MUST see a strictly newer kept revision.
+	notBefore := time.Now()
+	mm.ReleaseExactTest("test-2", notBefore)
+	for time.Now().Before(notBefore.Add(time.Microsecond)) {
+		time.Sleep(time.Microsecond)
+	}
+
+	stragglerOutRev, _ := integrations.OutsidePoolRevision(preHeld, models.Mongo)
+	if integrations.KeptGeneration(stragglerOutRev) {
+		t.Fatalf("post-release preSend straggler OutsidePoolRevision = %d, want non-kept ElsewhereGeneration", stragglerOutRev)
+	}
+	if stragglerKindRev := preScope.RevisionByKind(models.Mongo); integrations.KeptGeneration(stragglerKindRev) {
+		t.Fatalf("post-release preSend straggler RevisionByKind = %d, want non-kept ElsewhereGeneration", stragglerKindRev)
+	}
+
+	openCall := mm.MarkCallRound()
+	openHeld, _ := mm.HoldToRound(openCall)
+	openScope := openHeld.(*heldScope)
+	if integrations.OutsideTestView(openHeld) {
+		t.Fatalf("post-release open test-2 OutsideTestView = true, want false")
+	}
+	openKindRev := openScope.RevisionByKind(models.Mongo)
+	if !integrations.KeptGeneration(openKindRev) || openKindRev <= preKindRev {
+		t.Fatalf("post-release open test-2 RevisionByKind = %d, want kept > %d", openKindRev, preKindRev)
+	}
+	if openOutRev, ok := integrations.OutsidePoolRevision(openHeld, models.Mongo); !ok || !integrations.KeptGeneration(openOutRev) || openOutRev <= preOutRev {
+		t.Fatalf("post-release open test-2 OutsidePoolRevision = (%d, %v), want kept > %d", openOutRev, ok, preOutRev)
+	}
+}
