@@ -7683,7 +7683,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		}
 	}
 	if !n.noiseStrict && len(best) > 1 && len(input.body) > 0 {
-		best = narrowFitsByWordSkeleton(ctx, input, live, n, best, nil, nil)
+		best = narrowFitsByWordSkeleton(ctx, input, live, n, best, nil, nil, nil)
 	}
 	if len(best) == 0 {
 		return nil

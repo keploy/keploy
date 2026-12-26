@@ -2869,7 +2869,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	}
 
 	if !n.noiseStrict && len(appCands)+len(unclearCands) > 1 && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
-		appCands, unclearCands = narrowDynamicCandsByWordSkeleton(ctx, input, live, n, appCands, unclearCands, getLiveWordSkel(), wordScoreCache)
+		appCands, unclearCands = narrowDynamicCandsByWordSkeleton(ctx, input, live, n, appCands, unclearCands, getLiveWordSkel(), wordScoreCache, claimedELB)
 	}
 
 	var chosen []dynamicMatchCandidate
@@ -3137,7 +3137,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		return nil, nil, false, nil
 	}
 	if !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
-		fits = narrowFitsByWordSkeleton(ctx, input, live, n, fits, getLiveWordSkel(), wordScoreCache)
+		fits = narrowFitsByWordSkeleton(ctx, input, live, n, fits, getLiveWordSkel(), wordScoreCache, claimedELB)
 	}
 	if !isUnclear && len(fits) > 1 {
 		// Among fits that passed login/host ranking, an unserved recording
@@ -3270,7 +3270,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		} else {
 			servedTracker.recordServedByLookalikeWithDateSig(picked.Name, liveDateSig)
 		}
-		servedTracker.recordWordClaim(picked, input.body)
+		if claimedELB == nil || len(claimedELB.eligibleWordSkelKeys()) > 0 {
+			servedTracker.recordWordClaim(picked, input.body)
+		}
 	}
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)

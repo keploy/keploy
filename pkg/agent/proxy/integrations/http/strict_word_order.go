@@ -22,6 +22,19 @@ const (
 	maxWordSkeletonBodyBytes = 64 << 10 // 64 KiB cap (matches clock-distance JSON body scan)
 	maxWordSkeletonScanBytes = 2048     // cap per-field scan so large prose blobs stay O(1)
 	maxWordSkeletonTokens    = 64       // cap kept words per field
+
+	// Cardinality thresholds for deciding whether a route field's word skeleton
+	// represents fixed templates (eligible to override recorded order) or
+	// high-cardinality generated text (where accidental name/month/phrase
+	// collisions must never overtake recorded order):
+	//   - total < 8: small candidate pools always allow word-skeleton tie-break.
+	//   - distinct <= 8: fixed-template routes (e.g. heartbeat vs order placed).
+	//   - count >= 3 && count*10 >= total: a dominant repeated template (>= 10%
+	//     of the pool, e.g. repeated heartbeats alongside random request lines).
+	wordSkelMinPoolForHighCard = 8
+	wordSkelMaxFixedTemplates  = 8
+	wordSkelDominantMinCount   = 3
+	wordSkelDominantPctDenom   = 10
 )
 
 var (
@@ -270,24 +283,103 @@ func wordScoreForMock(live *preparedWordSkeleton, m *models.Mock, cache map[*mod
 	return sc
 }
 
-func (b *equalLeafBucket) ensureWordSkelKeys() {
-	b.wordSkelOnce.Do(func() {
-		keys := make(map[uint64]struct{}, len(b.recs))
-		for _, m := range b.recs {
-			if m == nil || m.Spec.HTTPReq == nil {
-				continue
+func wordSkelHashEligible(total, distinct, count int) bool {
+	if total < wordSkelMinPoolForHighCard || distinct <= wordSkelMaxFixedTemplates {
+		return true
+	}
+	return count >= wordSkelDominantMinCount && count*wordSkelDominantPctDenom >= total
+}
+
+func buildWordSkelEligibleKeys(recs []*models.Mock) map[uint64]struct{} {
+	if len(recs) == 0 {
+		return nil
+	}
+	type pathKey struct {
+		kind uint8
+		path string
+	}
+	type fieldStat struct {
+		total  int
+		counts map[uint64]int
+	}
+	stats := make(map[pathKey]*fieldStat, 2)
+	for _, m := range recs {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		recBody := recordedBody(m.Spec.HTTPReq)
+		if len(recBody) == 0 || len(recBody) > maxWordSkeletonBodyBytes {
+			continue
+		}
+		ps := prepareWordSkeleton(recBody)
+		for _, f := range ps.fields {
+			pk := pathKey{kind: ps.kind, path: f.path}
+			fs := stats[pk]
+			if fs == nil {
+				fs = &fieldStat{counts: make(map[uint64]int, 4)}
+				stats[pk] = fs
 			}
-			recBody := recordedBody(m.Spec.HTTPReq)
-			if len(recBody) == 0 || len(recBody) > maxWordSkeletonBodyBytes {
-				continue
-			}
-			ps := prepareWordSkeleton(recBody)
-			for _, f := range ps.fields {
-				keys[f.hash] = struct{}{}
+			fs.total++
+			fs.counts[f.hash]++
+		}
+	}
+	var eligible map[uint64]struct{}
+	for _, fs := range stats {
+		distinct := len(fs.counts)
+		for h, cnt := range fs.counts {
+			if wordSkelHashEligible(fs.total, distinct, cnt) {
+				if eligible == nil {
+					eligible = make(map[uint64]struct{}, 4)
+				}
+				eligible[h] = struct{}{}
 			}
 		}
-		b.wordSkelKeys = keys
+	}
+	return eligible
+}
+
+func filterLiveWordSkeletonEligible(live *preparedWordSkeleton, eligible map[uint64]struct{}) (*preparedWordSkeleton, bool) {
+	if live == nil || live.kind == wordSkelKindNone || len(live.fields) == 0 || len(eligible) == 0 {
+		return nil, false
+	}
+	keptCount := 0
+	for _, lf := range live.fields {
+		if _, ok := eligible[lf.hash]; ok {
+			keptCount++
+		}
+	}
+	if keptCount == 0 {
+		return nil, false
+	}
+	if keptCount == len(live.fields) {
+		return live, true
+	}
+	out := &preparedWordSkeleton{
+		kind:   live.kind,
+		fields: make([]wordSkeletonField, 0, keptCount),
+		byPath: make(map[string]string, keptCount),
+	}
+	for _, lf := range live.fields {
+		if _, ok := eligible[lf.hash]; ok {
+			out.fields = append(out.fields, lf)
+			out.byPath[lf.path] = lf.skel
+		}
+	}
+	return out, false
+}
+
+func (b *equalLeafBucket) ensureWordSkelKeys() {
+	b.wordSkelOnce.Do(func() {
+		b.wordSkelKeys = buildWordSkelEligibleKeys(b.recs)
 	})
+}
+
+func (b *equalLeafBucket) eligibleWordSkelKeys() map[uint64]struct{} {
+	if b == nil {
+		return nil
+	}
+	b.ensureWordSkelKeys()
+	return b.wordSkelKeys
 }
 
 // hasBetterWordSkeletonCandidate reports whether any recording in b shares at
@@ -342,7 +434,7 @@ func wordLoginTier(input *req, m *models.Mock, n strictNoise) int {
 // Lower host/login tiers remain untouched behind the narrowed leading tier so
 // host and login policy never lose to word skeleton, and short/uncomparable
 // values (compared == 0 or equal match count) never overtake earlier fits.
-func narrowFitsByWordSkeleton(ctx context.Context, input *req, live destination, n strictNoise, fits []*models.Mock, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore) []*models.Mock {
+func narrowFitsByWordSkeleton(ctx context.Context, input *req, live destination, n strictNoise, fits []*models.Mock, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore, elb *equalLeafBucket) []*models.Mock {
 	if input == nil || len(fits) <= 1 || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
 		return fits
 	}
@@ -376,13 +468,27 @@ func narrowFitsByWordSkeleton(ctx context.Context, input *req, live destination,
 	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
 		return fits
 	}
+	var eligible map[uint64]struct{}
+	if elb != nil {
+		eligible = elb.eligibleWordSkelKeys()
+	} else {
+		eligible = buildWordSkelEligibleKeys(fits[:tierEnd])
+	}
+	effSkel, reuseCache := filterLiveWordSkeletonEligible(liveSkel, eligible)
+	if effSkel == nil {
+		return fits
+	}
+	effCache := scoreCache
+	if !reuseCache {
+		effCache = nil
+	}
 	scores := make([]wordSkeletonScore, tierEnd)
 	anyDiff := false
 	for i := 0; i < tierEnd; i++ {
 		if i&15 == 0 && ctx != nil && ctx.Err() != nil {
 			return fits
 		}
-		sc := wordScoreForMock(liveSkel, fits[i], scoreCache)
+		sc := wordScoreForMock(effSkel, fits[i], effCache)
 		scores[i] = sc
 		if sc.compared > 0 && sc.diffs > 0 {
 			anyDiff = true
@@ -424,7 +530,7 @@ func narrowFitsByWordSkeleton(ctx context.Context, input *req, live destination,
 // differences AND is at least as good on host, login tier (sameKnown > unknown
 // > otherKnown), clock match, and binding hits. Ranking only: host, login,
 // clock distance, and bindings never lose to word skeleton.
-func narrowDynamicCandsByWordSkeleton(ctx context.Context, input *req, live destination, n strictNoise, appCands, unclearCands []dynamicMatchCandidate, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore) ([]dynamicMatchCandidate, []dynamicMatchCandidate) {
+func narrowDynamicCandsByWordSkeleton(ctx context.Context, input *req, live destination, n strictNoise, appCands, unclearCands []dynamicMatchCandidate, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore, elb *equalLeafBucket) ([]dynamicMatchCandidate, []dynamicMatchCandidate) {
 	if input == nil || len(appCands)+len(unclearCands) <= 1 || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
 		return appCands, unclearCands
 	}
@@ -439,6 +545,27 @@ func narrowDynamicCandsByWordSkeleton(ctx context.Context, input *req, live dest
 	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
 		return appCands, unclearCands
 	}
+	var eligible map[uint64]struct{}
+	if elb != nil {
+		eligible = elb.eligibleWordSkelKeys()
+	} else {
+		pool := make([]*models.Mock, 0, len(appCands)+len(unclearCands))
+		for _, c := range appCands {
+			pool = append(pool, c.mock)
+		}
+		for _, c := range unclearCands {
+			pool = append(pool, c.mock)
+		}
+		eligible = buildWordSkelEligibleKeys(pool)
+	}
+	effSkel, reuseCache := filterLiveWordSkeletonEligible(liveSkel, eligible)
+	if effSkel == nil {
+		return appCands, unclearCands
+	}
+	effCache := scoreCache
+	if !reuseCache {
+		effCache = nil
+	}
 	type candMeta struct {
 		diffs     int
 		compared  int
@@ -452,7 +579,7 @@ func narrowDynamicCandsByWordSkeleton(ctx context.Context, input *req, live dest
 		if c.mock == nil || c.mock.Spec.HTTPReq == nil {
 			return candMeta{diffs: 1 << 20}
 		}
-		sc := wordScoreForMock(liveSkel, c.mock, scoreCache)
+		sc := wordScoreForMock(effSkel, c.mock, effCache)
 		return candMeta{
 			diffs:     sc.diffs,
 			compared:  sc.compared,
