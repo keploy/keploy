@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"sort"
+	"strings"
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -969,7 +970,17 @@ func (c windowsCursor) slot(key string) cursorSlot {
 }
 
 func (c windowsCursor) MockCursorIndex(key string, n int) int {
-	return c.m.cursorIndexAt(c.slot(key), n)
+	if idx := c.m.cursorIndexAt(c.slot(key), n); idx > 0 {
+		return idx
+	}
+	if c.v != nil && n == 2 && c.v.claims != nil && c.v.epoch != nil {
+		if name, ok := strings.CutPrefix(key, servedCursorPrefix); ok && name != "" {
+			if c.v.claims.isUndatedClaimed(c.v.epoch.Load(), name) {
+				return 1
+			}
+		}
+	}
+	return 0
 }
 
 func (c windowsCursor) AdvanceMockCursor(key string, servedIdx, n int) {

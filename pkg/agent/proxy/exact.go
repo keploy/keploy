@@ -7393,7 +7393,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 					v.mu.Unlock()
 					return exactRefused, nil, nil
 				}
-				if v.owned[i].Spec.ReqTimestampMock.IsZero() {
+				if v.owned[i].Spec.ReqTimestampMock.IsZero() || v.isWorker(mk.Name) {
 					m.exact.claims.markUndated(epoch, mk.Name)
 				}
 			} else if v.test != "" {
@@ -7401,7 +7401,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 					v.mu.Unlock()
 					return exactRefused, nil, nil
 				}
-				if v.owned[i].Spec.ReqTimestampMock.IsZero() {
+				if v.owned[i].Spec.ReqTimestampMock.IsZero() || v.isWorker(mk.Name) {
 					m.exact.claims.markUndated(epoch, mk.Name)
 				}
 			} else if v.isPreSendPool {
@@ -7409,7 +7409,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 					v.mu.Unlock()
 					return exactRefused, nil, nil
 				}
-				if v.owned[i].Spec.ReqTimestampMock.IsZero() {
+				if v.owned[i].Spec.ReqTimestampMock.IsZero() || v.isWorker(mk.Name) {
 					m.exact.claims.markUndated(epoch, mk.Name)
 				}
 			} else if m.exact.claims.isClaimed(epoch, mk.Name) {
@@ -7473,7 +7473,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				v.mu.Unlock()
 				return exactRefused, nil, nil
 			}
-			if v.trailing[i].Spec.ReqTimestampMock.IsZero() {
+			if v.trailing[i].Spec.ReqTimestampMock.IsZero() || v.isWorker(mk.Name) {
 				m.exact.claims.markUndated(epoch, mk.Name)
 			}
 			v.trailingConsumed[i] = true

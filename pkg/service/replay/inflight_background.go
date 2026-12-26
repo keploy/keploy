@@ -110,7 +110,7 @@ func (r *Replayer) planInFlightBackgroundCandidates(
 				msgDeliveryTests[tc] = true
 				continue
 			}
-			if r.exact.isWorker(name) || r.exact.answerPlaced[name] || r.exact.legacySessionSet[name] {
+			if r.exact.isWorker(name) || r.exact.answerPlaced[name] || (mk != nil && mk.Kind != models.GENERIC && r.exact.legacySessionSet[name]) {
 				continue
 			}
 			if !trailingGapEligible(mk) {

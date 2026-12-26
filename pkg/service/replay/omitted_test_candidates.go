@@ -197,13 +197,18 @@ func (r *Replayer) planOmittedTestCandidates(
 }
 
 // isLegacyImplicitSessionMock reports whether mk is a pre-lifetime-tag
-// data-plane recording (no metadata.lifetime key, not explicitly tagged config
-// or connection) that DeriveLifetime promotes to LifetimeSession by kind
-// fallback (e.g. pre-15-Oct HTTP, HTTP/2, MySQL, Generic recordings).
-// Recordings with a stated metadata.lifetime or non-session kinds (such as
-// PostgresV3, Redis, MongoDB) return false.
+// HTTP/1.1, HTTP/2, or MySQL data-plane recording (no metadata.lifetime key,
+// not explicitly tagged config or connection) that DeriveLifetime promotes to
+// LifetimeSession by kind fallback. Recordings with a stated
+// metadata.lifetime, Generic/DNS/Postgres/Redis/MongoDB recordings, and
+// undated mocks return false.
 func isLegacyImplicitSessionMock(mk *models.Mock) bool {
 	if mk == nil || mk.Name == "" || mk.StatesLifetime() || mk.TestModeInfo.IsFiltered {
+		return false
+	}
+	switch mk.Kind {
+	case models.HTTP, models.HTTP2, models.MySQL:
+	default:
 		return false
 	}
 	if models.PlaceOf(mk).IsZero() {

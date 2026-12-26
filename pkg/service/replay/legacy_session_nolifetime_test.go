@@ -546,4 +546,180 @@ func TestLegacyNoLifetimeLateHTTPAndMySQLCallsGetExactOwnAnswer(t *testing.T) {
 			t.Fatalf("staged worker = %v; want deleted-owner %s staged once", stagedNames, tok.Name)
 		}
 	})
+
+	t.Run("generic_dated_recording_keeps_trailing_ahead_door", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		gen := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.GENERIC,
+			Name:    "mock-gen-1",
+			Spec: models.MockSpec{
+				ReqTimestampMock: at(105),
+				ResTimestampMock: at(110),
+				Metadata:         map[string]string{"type": "mocks"},
+			},
+		}
+		gen.DeriveLifetime()
+		if isLegacyImplicitSessionMock(gen) {
+			t.Fatal("GENERIC mock must not be classified as legacy implicit-session")
+		}
+		t1 := recordedHTTPTestCase("test-1", "app.local", "/a", `{"ok":1}`, at(100), at(120))
+		mappings := map[string][]models.MockEntry{
+			"test-1": {{Name: gen.Name, Kind: string(models.GENERIC)}},
+		}
+		r := &Replayer{
+			exact:           newExactPlan(mappings, nil, []*models.Mock{gen}),
+			instrumentation: servesConcurrentInstr{serves: true},
+		}
+		r.planLegacyImplicitSessionWorker(nil, []*models.Mock{gen})
+		r.planInFlightBackgroundCandidates([]*models.TestCase{t1}, mappings, []*models.Mock{gen})
+		if len(r.exact.legacySession) != 0 {
+			t.Fatalf("GENERIC mock must not enter legacySession: got %+v", r.exact.legacySession)
+		}
+		if !slices.Contains(r.exact.trailingAhead["test-1"], gen.Name) {
+			t.Fatalf("GENERIC mock lost trailingAhead door: got %+v", r.exact.trailingAhead)
+		}
+	})
+}
+
+// TestLegacyNoLifetimeRepeatedEqualHTTPCallsAdvancePastOwnUsed verifies that
+// when the same HTTP GET is recorded in multiple tests with different answers
+// (e.g. a cache refresh recorded in test-1 = 1.10, test-2 = 1.12, test-3 =
+// 1.15) on a pre-lifetime-tag recording:
+//   - test-1 calling in its window gets 1.10 and marks mock-1 used for
+//     subsequent worker/gap cursor walks;
+//   - a late refresh arriving in the gap after test-2 advances past mock-1 and
+//     gets 1.12 (never stale 1.10);
+//   - a late call arriving inside test-3 (when test-3 owns no copy of its own)
+//     also advances past mock-1 via windowsCursor and gets 1.12 (never 1.10).
+func TestLegacyNoLifetimeRepeatedEqualHTTPCallsAdvancePastOwnUsed(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+	m1 := makeUntaggedLegacyHTTPGetMock("mock-rate-1", "rates.local", "/rates", `{"rate":"1.10"}`, at(105), at(110))
+	m2 := makeUntaggedLegacyHTTPGetMock("mock-rate-2", "rates.local", "/rates", `{"rate":"1.12"}`, at(205), at(210))
+	m3 := makeUntaggedLegacyHTTPGetMock("mock-rate-3", "rates.local", "/rates", `{"rate":"1.15"}`, at(305), at(310))
+
+	t.Run("t1_in_window_t2_late_in_gap_t3_late_inside_window_no_own", func(t *testing.T) {
+		var t1Ans, gapAns, t3Ans string
+		var t1Err, gapErr, t3Err error
+		cases := []*models.TestCase{
+			recordedHTTPTestCase("test-1", "app.local", "/t1", `{"rate":"1.10"}`, at(100), at(120)),
+			recordedHTTPTestCase("test-2", "app.local", "/t2", `{"ok":2}`, at(200), at(220)),
+			recordedHTTPTestCase("test-3", "app.local", "/t3", `{"rate":"1.12"}`, at(300), at(320)),
+		}
+		mappedTests := []models.MappedTestCase{
+			{ID: "test-1", Mocks: []models.MockEntry{{Name: m1.Name, Kind: string(models.HTTP)}}},
+			{ID: "test-2", Mocks: []models.MockEntry{{Name: m2.Name, Kind: string(models.HTTP)}}},
+			{ID: "test-3", Mocks: nil},
+		}
+		results, _, _ := runLegacySessionScenario(
+			t, "",
+			cases,
+			[]*models.Mock{m1, m2},
+			mappedTests,
+			"keploy test",
+			func(ctx context.Context, instr *inFlightExactInstr, path string) (int, string) {
+				switch path {
+				case "/t1":
+					_, t1Ans, t1Err = instr.callUpstreamThroughStrictHTTP(ctx, "rates.local", "/rates")
+					if t1Err != nil {
+						return 502, t1Err.Error()
+					}
+					return 200, t1Ans
+				case "/t2":
+					return 200, `{"ok":2}`
+				case "/t3":
+					_, t3Ans, t3Err = instr.callUpstreamThroughStrictHTTP(ctx, "rates.local", "/rates")
+					if t3Err != nil {
+						return 502, t3Err.Error()
+					}
+					return 200, t3Ans
+				default:
+					return 404, "not found"
+				}
+			},
+			func(ctx context.Context, instr *inFlightExactInstr, gapIdx int) {
+				if gapIdx == 2 {
+					_, gapAns, gapErr = instr.callUpstreamThroughStrictHTTP(ctx, "rates.local", "/rates")
+				}
+			},
+		)
+		if t1Err != nil || t1Ans != `{"rate":"1.10"}` {
+			t.Fatalf("test-1 in-window call = (%q, %v); want 1.10", t1Ans, t1Err)
+		}
+		if gapErr != nil || gapAns != `{"rate":"1.12"}` {
+			t.Fatalf("late refresh in gap after test-2 = (%q, %v); want 1.12 (must advance past mock-rate-1 used by test-1)", gapAns, gapErr)
+		}
+		if t3Err != nil || t3Ans != `{"rate":"1.12"}` {
+			t.Fatalf("late refresh inside test-3 = (%q, %v); want 1.12 (windowsCursor must advance past mock-rate-1)", t3Ans, t3Err)
+		}
+		for _, res := range results {
+			if res.Status != models.TestStatusPassed {
+				t.Fatalf("test %s status=%s body=%q", res.TestCaseID, res.Status, res.Res.Body)
+			}
+		}
+	})
+
+	t.Run("t1_t2_in_window_t3_late_inside_window_gets_r3", func(t *testing.T) {
+		var t1Ans, t2Ans, t3Ans string
+		var t1Err, t2Err, t3Err error
+		cases := []*models.TestCase{
+			recordedHTTPTestCase("test-1", "app.local", "/t1", `{"rate":"1.10"}`, at(100), at(120)),
+			recordedHTTPTestCase("test-2", "app.local", "/t2", `{"rate":"1.12"}`, at(200), at(220)),
+			recordedHTTPTestCase("test-3", "app.local", "/t3", `{"rate":"1.15"}`, at(300), at(320)),
+		}
+		mappedTests := []models.MappedTestCase{
+			{ID: "test-1", Mocks: []models.MockEntry{{Name: m1.Name, Kind: string(models.HTTP)}}},
+			{ID: "test-2", Mocks: []models.MockEntry{{Name: m2.Name, Kind: string(models.HTTP)}}},
+			{ID: "test-3", Mocks: nil},
+			{ID: "test-4", Mocks: []models.MockEntry{{Name: m3.Name, Kind: string(models.HTTP)}}},
+		}
+		results, _, _ := runLegacySessionScenario(
+			t, "",
+			cases,
+			[]*models.Mock{m1, m2, m3},
+			mappedTests,
+			"keploy test",
+			func(ctx context.Context, instr *inFlightExactInstr, path string) (int, string) {
+				switch path {
+				case "/t1":
+					_, t1Ans, t1Err = instr.callUpstreamThroughStrictHTTP(ctx, "rates.local", "/rates")
+					if t1Err != nil {
+						return 502, t1Err.Error()
+					}
+					return 200, t1Ans
+				case "/t2":
+					_, t2Ans, t2Err = instr.callUpstreamThroughStrictHTTP(ctx, "rates.local", "/rates")
+					if t2Err != nil {
+						return 502, t2Err.Error()
+					}
+					return 200, t2Ans
+				case "/t3":
+					_, t3Ans, t3Err = instr.callUpstreamThroughStrictHTTP(ctx, "rates.local", "/rates")
+					if t3Err != nil {
+						return 502, t3Err.Error()
+					}
+					return 200, t3Ans
+				default:
+					return 404, "not found"
+				}
+			},
+			nil,
+		)
+		if t1Err != nil || t1Ans != `{"rate":"1.10"}` {
+			t.Fatalf("test-1 = (%q, %v); want 1.10", t1Ans, t1Err)
+		}
+		if t2Err != nil || t2Ans != `{"rate":"1.12"}` {
+			t.Fatalf("test-2 = (%q, %v); want 1.12", t2Ans, t2Err)
+		}
+		if t3Err != nil || t3Ans != `{"rate":"1.15"}` {
+			t.Fatalf("test-3 (no own copy) = (%q, %v); want 1.15 (windowsCursor must advance past mock-rate-1 and mock-rate-2)", t3Ans, t3Err)
+		}
+		for _, res := range results {
+			if res.Status != models.TestStatusPassed {
+				t.Fatalf("test %s status=%s body=%q", res.TestCaseID, res.Status, res.Res.Body)
+			}
+		}
+	})
 }
