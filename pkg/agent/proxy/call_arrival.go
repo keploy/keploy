@@ -5,11 +5,14 @@ import (
 	"crypto/tls"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent"
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
+	"go.keploy.io/server/v3/pkg/agent/proxy/util"
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 // arrivalTracker tracks per-connection and per-request arrival timestamps from
@@ -27,15 +30,16 @@ type arrivalTracker struct {
 	firstReadDone     bool
 	firstBytesWaiting bool
 	rawSuperseded     bool
-	multiplexed       bool
+	disabled          atomic.Bool
 }
 
-func (a *arrivalTracker) setMultiplexed() {
+func (a *arrivalTracker) disable() {
 	if a == nil {
 		return
 	}
+	a.disabled.Store(true)
 	a.mu.Lock()
-	a.multiplexed = true
+	a.reqAt = time.Time{}
 	a.mu.Unlock()
 }
 
@@ -120,10 +124,11 @@ func (a *arrivalTracker) isRawSuperseded() bool {
 // call's timestamp.
 //
 // Rules:
-//  1. Multiplexed parsers (HTTP/2, gRPC, MongoDB, etc. implementing
-//     RequestHolding) after their first server Write (handshake/preface) carry
-//     concurrent streams; return zero so MarkCallRound's per-call timestamp is
-//     preserved without bleeding stream 1 into stream 2.
+//  1. Disabled parsers (anything outside integrations.AnswersEveryRequest,
+//     plus ReadsAhead / RequestHolding parsers) always return zero so
+//     MarkCallRound's per-call timestamp is preserved without a one-way
+//     message (memcached noreply, quiet Couchbase, Pulsar ACK/FLOW) or an
+//     earlier multiplexed stream bleeding into a later post-response call.
 //  2. The very first call on a freshly accepted plaintext connection (no Write
 //     yet, not yet consumed, and first request bytes already queued in the
 //     socket before the first Read) whose connection was accepted while
@@ -135,12 +140,12 @@ func (a *arrivalTracker) isRawSuperseded() bool {
 //     no-response commands, gap-started calls reaching into a later test) use
 //     reqAt captured on the first Read that returned bytes for that request.
 func (a *arrivalTracker) takeCallAt(markedTest string) time.Time {
-	if a == nil {
+	if a == nil || a.disabled.Load() {
 		return time.Time{}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.multiplexed && a.wroteOnce {
+	if a.disabled.Load() {
 		return time.Time{}
 	}
 	if !a.wroteOnce && !a.firstCallDone && a.firstBytesWaiting && !a.acceptAt.IsZero() && markedTest != "" && a.acceptTest == markedTest {
@@ -197,21 +202,21 @@ func newOuterArrivalConn(c net.Conn, a *arrivalTracker) net.Conn {
 }
 
 func (c *arrivalConn) Read(b []byte) (int, error) {
-	if !c.outer && c.a.isRawSuperseded() {
+	if c.a.disabled.Load() || (!c.outer && c.a.isRawSuperseded()) {
 		return c.Conn.Read(b)
 	}
 	if !c.outer && c.a.needFirstReadCheck() {
 		c.a.recordFirstReadWaiting(connHasBufferedBytes(c.Conn))
 	}
 	n, err := c.Conn.Read(b)
-	if n > 0 {
+	if n > 0 && !c.a.disabled.Load() {
 		c.a.onRead(time.Now())
 	}
 	return n, err
 }
 
 func (c *arrivalConn) Write(b []byte) (int, error) {
-	if !c.outer && c.a.isRawSuperseded() {
+	if c.a.disabled.Load() || (!c.outer && c.a.isRawSuperseded()) {
 		return c.Conn.Write(b)
 	}
 	c.a.onWrite()
@@ -236,10 +241,7 @@ func (c *arrivalConn) SyscallConn() (syscall.RawConn, error) {
 }
 
 func (c *arrivalConn) CloseWrite() error {
-	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return cw.CloseWrite()
-	}
-	return nil
+	return util.CloseWriteIfPossible(c.Conn)
 }
 
 func (c *arrivalConn) CloseRead() error {
@@ -273,6 +275,9 @@ func (p *Proxy) openExactTestForConn(conn net.Conn) string {
 
 func (p *Proxy) noteAcceptedArrival(conn net.Conn, acceptAt time.Time, acceptTest string) {
 	if conn == nil {
+		return
+	}
+	if rule := p.getSession(); rule != nil && rule.Mode != models.MODE_TEST {
 		return
 	}
 	if acceptAt.IsZero() {

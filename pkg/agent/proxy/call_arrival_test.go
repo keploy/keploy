@@ -5,9 +5,14 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +24,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	mysqlreplayer "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
 	mysqlmodels "go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -38,12 +44,19 @@ func (d arrivalTestDestInfo) Delete(context.Context, uint16) error { return nil 
 // connections so tests can control exactly when MarkCallRound runs relative to
 // connection accept, Read, Write, and test response receipt.
 type arrivalScriptParser struct {
-	mu      sync.Mutex
-	handler func(ctx context.Context, src net.Conn, mockDb integrations.MockMemDb) error
+	mu            sync.Mutex
+	handler       func(ctx context.Context, src net.Conn, mockDb integrations.MockMemDb) error
+	recordHandler func(ctx context.Context, session *integrations.RecordSession) error
 }
 
 func (*arrivalScriptParser) MatchType(context.Context, []byte) bool { return true }
-func (*arrivalScriptParser) RecordOutgoing(context.Context, *integrations.RecordSession) error {
+func (p *arrivalScriptParser) RecordOutgoing(ctx context.Context, session *integrations.RecordSession) error {
+	p.mu.Lock()
+	h := p.recordHandler
+	p.mu.Unlock()
+	if h != nil {
+		return h(ctx, session)
+	}
 	return nil
 }
 func (*arrivalScriptParser) MockNoise() mocknoise.Adapter { return nil }
@@ -834,6 +847,271 @@ func TestCallArrivalTimestampAttribution(t *testing.T) {
 		}
 		if !got[0].ArrivalAt || !got[0].At.After(respAt) {
 			t.Fatalf("post-response MySQL miss after COM_STMT_CLOSE: ArrivalAt=%v At=%v, want ArrivalAt=true and At > respAt=%v", got[0].ArrivalAt, got[0].At, respAt)
+		}
+	})
+
+	t.Run("memcached noreply inside test does not backdate post-response unrecorded get", func(t *testing.T) {
+		noreplyRead := make(chan struct{}, 1)
+		parser := &arrivalScriptParser{
+			handler: func(ctx context.Context, src net.Conn, mockDb integrations.MockMemDb) error {
+				br := bufio.NewReader(src)
+				// 1. Memcached set ... noreply (no server Write).
+				if _, err := br.ReadString('\n'); err != nil {
+					return err
+				}
+				if _, err := br.ReadString('\n'); err != nil {
+					return err
+				}
+				noreplyRead <- struct{}{}
+				// 2. Subsequent unrecorded get on the same connection after respAt.
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return err
+				}
+				reportLineMiss(ctx, mockDb, strings.TrimSpace(line))
+				return nil
+			},
+		}
+		p, mm, addr := startArrivalTestProxy(t, parser, integrations.IntegrationType("memcached"))
+		mm.ServeExactTest("test-1", nil)
+		p.BeginTestErrorCapture()
+
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("dial memcached: %v", err)
+		}
+		defer func() { _ = c.Close() }()
+		if _, err := io.WriteString(c, "set k 0 0 1 noreply\r\n1\r\n"); err != nil {
+			t.Fatalf("write noreply: %v", err)
+		}
+		select {
+		case <-noreplyRead:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for memcached noreply read")
+		}
+
+		// Test answer completes; 50 ms later an unrecorded background get
+		// arrives on the same connection.
+		respAt := time.Now()
+		time.Sleep(50 * time.Millisecond)
+		if _, err := io.WriteString(c, "get missing\r\n"); err != nil {
+			t.Fatalf("write post-response get: %v", err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, _ = c.Read(make([]byte, 1))
+
+		got, err := p.GetMockErrors(models.WithTestEndRead(context.Background(), "test-1"))
+		if err != nil {
+			t.Fatalf("GetMockErrors: %v", err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("got %d misses, want 1 (%+v)", len(got), got)
+		}
+		if !got[0].ArrivalAt || !got[0].At.After(respAt) {
+			t.Fatalf("post-response memcached get after noreply: ArrivalAt=%v At=%v, want ArrivalAt=true and At > respAt=%v", got[0].ArrivalAt, got[0].At, respAt)
+		}
+	})
+
+	t.Run("recording mode passes bare connection without arrivalConn wrapper", func(t *testing.T) {
+		hasArrivalWrapper := func(conn net.Conn) bool {
+			for c := conn; c != nil; {
+				if _, ok := c.(*arrivalConn); ok {
+					return true
+				}
+				switch u := c.(type) {
+				case interface{ Unwrap() net.Conn }:
+					c = u.Unwrap()
+				case interface{ NetConn() net.Conn }:
+					c = u.NetConn()
+				default:
+					return false
+				}
+			}
+			return false
+		}
+
+		for _, useTLS := range []bool{false, true} {
+			name := "plaintext"
+			if useTLS {
+				name = "tls"
+			}
+			t.Run(name, func(t *testing.T) {
+				prevSkip := SkipNsswitchForTest
+				SkipNsswitchForTest = true
+				t.Cleanup(func() { SkipNsswitchForTest = prevSkip })
+
+				var upPort uint32
+				if useTLS {
+					ts := httptest.NewTLSServer(http.NotFoundHandler())
+					defer ts.Close()
+					u, uerr := url.Parse(ts.URL)
+					if uerr != nil {
+						t.Fatalf("parse tls server url: %v", uerr)
+					}
+					portNum, perr := strconv.Atoi(u.Port())
+					if perr != nil {
+						t.Fatalf("parse tls server port: %v", perr)
+					}
+					upPort = uint32(portNum)
+				} else {
+					upstream, err := net.Listen("tcp", "127.0.0.1:0")
+					if err != nil {
+						t.Fatalf("listen upstream: %v", err)
+					}
+					defer func() { _ = upstream.Close() }()
+					go func() {
+						for {
+							uc, uerr := upstream.Accept()
+							if uerr != nil {
+								return
+							}
+							_ = uc.Close()
+						}
+					}()
+					upPort = uint32(upstream.Addr().(*net.TCPAddr).Port)
+				}
+
+				type recordObs struct {
+					wrapped    bool
+					hasArrival bool
+					connType   string
+				}
+				obsCh := make(chan recordObs, 1)
+				parser := &arrivalScriptParser{
+					recordHandler: func(ctx context.Context, session *integrations.RecordSession) error {
+						obsCh <- recordObs{
+							wrapped:    hasArrivalWrapper(session.Ingress),
+							hasArrival: connArrivalFrom(ctx) != nil,
+							connType:   fmt.Sprintf("%T", session.Ingress),
+						}
+						return nil
+					},
+				}
+
+				cfg := config.New()
+				cfg.Agent.Mode = models.MODE_RECORD
+				cfg.ProxyPort = 0
+				dst := &agent.NetworkAddress{
+					Version:  4,
+					IPv4Addr: 0x7f000001,
+					Port:     upPort,
+				}
+				p := New(zap.NewNop(), arrivalTestDestInfo{dest: dst}, cfg)
+				p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.HTTP: parser}
+				p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: integrations.HTTP}}
+				if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{
+					DisableMysqlAutoDetect: true,
+				}); err != nil {
+					t.Fatalf("p.Record: %v", err)
+				}
+
+				ctx, cancel := context.WithCancel(context.Background())
+				ready := make(chan error, 1)
+				done := make(chan error, 1)
+				go func() { done <- p.Serve(ctx, ready) }()
+				if err := <-ready; err != nil {
+					cancel()
+					t.Fatalf("p.Serve ready: %v", err)
+				}
+				t.Cleanup(func() {
+					cancel()
+					<-done
+				})
+
+				raw, err := net.Dial("tcp", p.Listener.Addr().String())
+				if err != nil {
+					t.Fatalf("dial record proxy: %v", err)
+				}
+				defer func() { _ = raw.Close() }()
+				var clientConn net.Conn = raw
+				if useTLS {
+					tc := tls.Client(raw, &tls.Config{
+						InsecureSkipVerify: true, //nolint:gosec // local test proxy CA
+					})
+					if err := tc.Handshake(); err != nil {
+						t.Fatalf("tls handshake: %v", err)
+					}
+					clientConn = tc
+				}
+				if _, err := io.WriteString(clientConn, "GET /rec HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"); err != nil {
+					t.Fatalf("write record request: %v", err)
+				}
+
+				select {
+				case obs := <-obsCh:
+					if obs.wrapped {
+						t.Fatalf("MODE_RECORD (%s) wrapped srcConn in *arrivalConn (type=%s)", name, obs.connType)
+					}
+					if obs.hasArrival {
+						t.Fatalf("MODE_RECORD (%s) attached arrivalTracker to parserCtx", name)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for RecordOutgoing (%s)", name)
+				}
+			})
+		}
+	})
+
+	t.Run("arrivalConn.CloseWrite delegates to util.CloseWriteIfPossible", func(t *testing.T) {
+		a, b := net.Pipe()
+		defer func() { _ = a.Close(); _ = b.Close() }()
+		wrappedPipe := newArrivalConn(a, &arrivalTracker{}).(*arrivalConn)
+		if err := wrappedPipe.CloseWrite(); !errors.Is(err, util.ErrCannotHalfClose) {
+			t.Fatalf("arrivalConn(net.Pipe).CloseWrite() = %v, want ErrCannotHalfClose", err)
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen tcp: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			c, aerr := ln.Accept()
+			if aerr == nil {
+				accepted <- c
+			}
+		}()
+		tc, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("dial tcp: %v", err)
+		}
+		defer func() { _ = tc.Close() }()
+		sc := <-accepted
+		defer func() { _ = sc.Close() }()
+		wrappedTCP := newArrivalConn(tc, &arrivalTracker{}).(*arrivalConn)
+		if err := wrappedTCP.CloseWrite(); err != nil {
+			t.Fatalf("arrivalConn(*net.TCPConn).CloseWrite() = %v, want nil", err)
+		}
+	})
+
+	t.Run("AnswersEveryRequest closed allowlist", func(t *testing.T) {
+		for _, typ := range []integrations.IntegrationType{
+			integrations.HTTP,
+			integrations.MYSQL,
+			integrations.POSTGRES_V1,
+			integrations.POSTGRES_V2,
+			integrations.POSTGRES_V3,
+			integrations.IntegrationType("redis"),
+		} {
+			if !integrations.AnswersEveryRequest(typ) {
+				t.Errorf("AnswersEveryRequest(%q) = false, want true", typ)
+			}
+		}
+		for _, typ := range []integrations.IntegrationType{
+			integrations.IntegrationType("memcached"),
+			integrations.IntegrationType("couchbase"),
+			integrations.IntegrationType("pulsar"),
+			integrations.IntegrationType("kafka"),
+			integrations.GENERIC,
+			integrations.GRPC,
+			integrations.HTTP2,
+			integrations.MONGO_V2,
+			integrations.AEROSPIKE,
+		} {
+			if integrations.AnswersEveryRequest(typ) {
+				t.Errorf("AnswersEveryRequest(%q) = true, want false", typ)
+			}
 		}
 	})
 }

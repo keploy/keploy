@@ -3539,6 +3539,10 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// connection says goodbye before its socket goes; this close then finds
 	// the socket already closed and does nothing.
 	defer func() { _ = appConn.Close() }()
+	// Drop any accepted-arrival entry on early returns (unpaired refusal,
+	// no-session passthrough, or MODE_RECORD); MODE_TEST takes it below.
+	rawArrivalConn := srcConn
+	defer p.deleteAcceptedArrival(rawArrivalConn)
 
 	probeProxy(p.logger, "accept", clientConnID, zap.Int("srcPort", sourcePort))
 
@@ -3761,14 +3765,19 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// (models.HostLogName). The app chose that name.
 	dstLog := func() string { return models.HostLogName(parserCtx, dstAddr) }
 
-	// Track per-connection accept and per-request first-read timestamps before
-	// any read/write or TLS wrapping occurs on srcConn.
-	arrival := p.takeAcceptedArrival(srcConn)
-	if arrival == nil {
-		arrival = &arrivalTracker{}
+	// Track per-connection accept and per-request first-read timestamps only in
+	// MODE_TEST; record mode never reads the stamp and keeps the bare srcConn.
+	var arrival *arrivalTracker
+	if rule.Mode == models.MODE_TEST {
+		arrival = p.takeAcceptedArrival(srcConn)
+		if arrival == nil {
+			arrival = &arrivalTracker{}
+		}
+		srcConn = newArrivalConn(srcConn, arrival)
+		parserCtx = withConnArrival(parserCtx, arrival)
+	} else {
+		p.deleteAcceptedArrival(srcConn)
 	}
-	srcConn = newArrivalConn(srcConn, arrival)
-	parserCtx = withConnArrival(parserCtx, arrival)
 
 	// Capture the initial srcConn before it gets reassigned (TLS upgrade, wrapping).
 	initialSrcConn := srcConn
@@ -4422,8 +4431,10 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 				}
 			}
 		}
-		arrival.onTLSHandshakeDone()
-		srcConn = newOuterArrivalConn(srcConn, arrival)
+		if arrival != nil {
+			arrival.onTLSHandshakeDone()
+			srcConn = newOuterArrivalConn(srcConn, arrival)
+		}
 	}
 
 	clientID, ok := parserCtx.Value(models.ClientConnectionIDKey).(string)
@@ -4919,10 +4930,10 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			if tracked != nil {
 				tracked.servedBy(parserType, matchedParser)
 			}
-			if integrations.ReadsAhead(parserType) {
-				arrival.setMultiplexed()
+			if !integrations.AnswersEveryRequest(parserType) || integrations.ReadsAhead(parserType) {
+				arrival.disable()
 			} else if rh, ok := matchedParser.(integrations.RequestHolding); ok && rh.HoldsRequests() {
-				arrival.setMultiplexed()
+				arrival.disable()
 			}
 			testCtx = withNoiseEngine(testCtx, matchedParser, outgoingOpts)
 			if rw := p.envRewrites.Load(); rw != nil && len(*rw) > 0 {
@@ -4943,7 +4954,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			return p.recordGenericOutgoing(parserCtx, srcConn, dstConn, rule.MC,
 				parserErrGrp, logger, clientConnID, destConnID, outgoingOpts)
 		}
-		arrival.setMultiplexed()
+		arrival.disable()
 		return p.mockGenericOutgoing(parserCtx, srcConn, dstCfg, m, outgoingOpts, logger)
 	}
 	return nil
