@@ -4904,6 +4904,25 @@ func isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal string, opts dyn
 		(opts.IsKnownRecordedValue != nil && opts.IsKnownRecordedValue(liveVal)) {
 		return false
 	}
+	if dynamicval.IsDeniedDigestFieldName(fieldPath) {
+		return false
+	}
+	if opts.IndexIncomplete {
+		completeOpts := opts
+		completeOpts.IndexIncomplete = false
+		vComplete, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, completeOpts)
+		if vComplete == dynamicval.VerdictAppMinted {
+			return true
+		}
+	}
+	if dynamicval.IsBase64JSONOrTextPair(recVal, liveVal) {
+		return false
+	}
+	if dynamicval.IsBase64BinaryTokenShape(recVal, liveVal) {
+		fieldOpts := opts
+		fieldOpts.FieldName = fieldPath
+		return dynamicval.IsBase64BinaryTokenPair(recVal, liveVal, fieldOpts)
+	}
 	if isUUID36(recVal) && isUUID36(liveVal) {
 		return true
 	}
@@ -4914,22 +4933,14 @@ func isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal string, opts dyn
 		return true
 	}
 	if cls := queryValueTypeClass(recVal); cls != "" && cls == queryValueTypeClass(liveVal) &&
-		!strings.ContainsAny(recVal, "@:./\\ \t\r\n") && !strings.ContainsAny(liveVal, "@:./\\ \t\r\n") {
+		!strings.ContainsAny(recVal, "@:./\\+= \t\r\n") && !strings.ContainsAny(liveVal, "@:./\\+= \t\r\n") {
 		return true
-	}
-	if opts.IndexIncomplete {
-		completeOpts := opts
-		completeOpts.IndexIncomplete = false
-		vComplete, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, completeOpts)
-		if vComplete == dynamicval.VerdictAppMinted {
-			return true
-		}
 	}
 	return false
 }
 
 func isHighEntropyOpaqueToken(s string) bool {
-	if len(s) < 16 || strings.ContainsAny(s, " \t\r\n") {
+	if len(s) < 16 || strings.ContainsAny(s, "/+= \t\r\n") {
 		return false
 	}
 	if urlSegmentTypeClass(s) != "token" {
@@ -6844,7 +6855,7 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
 		if strings.Contains(f.diff.Expected, "/") && strings.Contains(f.diff.Actual, "/") &&
-			!looksLikeSlashDate(f.diff.Expected) && !looksLikeSlashDate(f.diff.Actual) {
+			!s.shouldEvalSlashValueWhole(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
 			if !s.evalPathSegmentsAt(s.ctx, f.diff.Path, f.diff.Expected, f.diff.Actual, nil, opts, bindings) {
 				return false
 			}
@@ -7723,7 +7734,8 @@ func (s *dynamicEvalState) evalURLFragment(fieldPath, recFrag, liveFrag string, 
 	}
 	rPath, rRawQ, rHasQ := splitFrag(recFrag)
 	lPath, lRawQ, lHasQ := splitFrag(liveFrag)
-	if rHasQ || lHasQ || (strings.Contains(recFrag, "/") && strings.Contains(liveFrag, "/")) {
+	if rHasQ || lHasQ || (strings.Contains(recFrag, "/") && strings.Contains(liveFrag, "/") &&
+		!s.shouldEvalSlashValueWhole(fieldPath, recFrag, liveFrag, opts, bindings)) {
 		if rHasQ != lHasQ {
 			return s.refuse(refuseMissingOrExtraKey, fieldPath)
 		}
@@ -7745,6 +7757,40 @@ func (s *dynamicEvalState) evalURLFragment(fieldPath, recFrag, liveFrag string, 
 		return true
 	}
 	return s.evalValuePair(fieldPath, recFrag, liveFrag, opts, bindings)
+}
+
+// shouldEvalSlashValueWhole reports whether a pair of differing values that
+// both contain '/' must be evaluated whole rather than split into slash path
+// segments (for example Base64 signatures, slash-formatted dates, embedded
+// URLs, whole-value per-test bindings, or Base64-encoded JSON/text payloads).
+// Base64 binary shape is checked structurally (independent of policy guards)
+// so known, earlier-answered, repeated, or denied-digest signatures are still
+// evaluated whole and refused rather than split into shorter chunks.
+func (s *dynamicEvalState) shouldEvalSlashValueWhole(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if looksLikeSlashDate(recVal) || looksLikeSlashDate(liveVal) {
+		return true
+	}
+	if strings.HasPrefix(recVal, "http://") || strings.HasPrefix(recVal, "https://") ||
+		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {
+		return true
+	}
+	if !opts.MockReplay && recVal != "" && liveVal != "" {
+		if bound, conflict := bindings.lookup(recVal, liveVal); bound || conflict {
+			return true
+		}
+	}
+	if dynamicval.IsBase64BinaryTokenShape(recVal, liveVal) {
+		return true
+	}
+	if dynamicval.IsBase64JSONOrTextPair(recVal, liveVal) {
+		return true
+	}
+	checkOpts := opts
+	checkOpts.IndexIncomplete = false
+	if v, kind, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, checkOpts); v == dynamicval.VerdictAppMinted && kind != dynamicval.KindPrefixedID {
+		return true
+	}
+	return false
 }
 
 func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
