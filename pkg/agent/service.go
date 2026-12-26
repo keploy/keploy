@@ -1260,6 +1260,13 @@ type ExactWorkerRuleReusableServer interface {
 	ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable []string) error
 }
 
+// ExactWorkerAdder is implemented by a proxy that can append newly reached
+// worker-scope mocks onto the current staging's cumulative worker list without
+// rebuilding the previously reached entries.
+type ExactWorkerAdder interface {
+	AddExactWorker(names, curatedReusable, ruleReusable []string) error
+}
+
 // ExactBackgroundServer is implemented by a proxy that serves a test set's
 // background (its worker scope and its pool) by the background rules under
 // exact serving (models.RecordedWithS12Routing, replay.RegisterS12Serving):

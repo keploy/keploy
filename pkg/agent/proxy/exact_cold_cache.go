@@ -726,7 +726,7 @@ func (m *MockManager) isColdCacheWorkerName(cfg *coldCacheOwnersConfig, name str
 		}
 	}
 	if rw := m.exact.worker.Load(); rw != nil {
-		if _, ok := rw.set[name]; ok {
+		if rw.has(name) {
 			return true
 		}
 	}
