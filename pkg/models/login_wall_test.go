@@ -409,4 +409,69 @@ func TestLoginWall_ClassifyReadOrderAndInTestRenewal(t *testing.T) {
 			t.Fatalf("fresh replay token not in recording tier = %v, want Tier 1", tierFresh)
 		}
 	})
+
+	t.Run("sliding_session_cookie_set_cookie_chain_links_transitively_without_leaking_other_users", func(t *testing.T) {
+		var ws []TestWindow
+		for i := 1; i <= 10; i++ {
+			s := t0.Add(time.Duration(i*5) * time.Second)
+			ws = append(ws, TestWindow{TestCase: fmt.Sprintf("test-%d", i), Start: s, End: s.Add(2 * time.Second)})
+		}
+		idx := NewLoginWallIndex(NewWindowSchedule(ws))
+		// Custom non-LB sliding cookie rotated on every background /status response: v1 -> v2 -> ... -> v10.
+		for i := 1; i <= 9; i++ {
+			reqH := map[string]string{"authorization": "Bearer app-tok", "cookie": fmt.Sprintf("x_slide_sid=v%d", i)}
+			respH := map[string]string{"set-cookie": fmt.Sprintf("x_slide_sid=v%d; Path=/; Expires=Sat, 26 Dec 2026 12:00:00 GMT; HttpOnly", i+1)}
+			idx.AddRecording("api.example.com", t0.Add(time.Duration(i*5-1)*time.Second), reqH, nil)
+			idx.AddCookieRenewalResponse("api.example.com", reqH, respH, nil)
+		}
+		// Tests 1..10 recorded /me with v1..v10; another unrelated user B has x_slide_sid=otherUserB.
+		for i := 1; i <= 10; i++ {
+			idx.AddRecording("api.example.com", t0.Add(time.Duration(i*5+1)*time.Second), map[string]string{
+				"authorization": "Bearer app-tok",
+				"cookie":        fmt.Sprintf("x_slide_sid=v%d", i),
+			}, nil)
+		}
+		idx.AddRecording("api.example.com", t0.Add(60*time.Second), map[string]string{
+			"authorization": "Bearer app-tok",
+			"cookie":        "x_slide_sid=otherUserB",
+		}, nil)
+		idx.Finalize()
+
+		// Replay: background polling already advanced live cookie to v10 when test-1 runs (recorded v1).
+		if !idx.SameCookieLogin("api.example.com", "x_slide_sid=v10", "x_slide_sid=v1") {
+			t.Fatal("v10 and v1 linked by Set-Cookie chain must count as same login")
+		}
+		if refused, _ := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-1",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"authorization": "Bearer app-tok", "cookie": "x_slide_sid=v10"},
+			RecLower:        map[string]string{"authorization": "Bearer app-tok", "cookie": "x_slide_sid=v1"},
+		}); refused {
+			t.Fatal("sliding cookie v10 linked via Set-Cookie chain to v1 must NOT refuse test-1")
+		}
+		tier1, _ := idx.ClassifyLoginReadCandidate(LoginReadQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-1",
+			OwnedByOpenTest: true,
+			LiveLower:       map[string]string{"authorization": "Bearer app-tok", "cookie": "x_slide_sid=v10"},
+			RecLower:        map[string]string{"authorization": "Bearer app-tok", "cookie": "x_slide_sid=v1"},
+		})
+		if tier1 != LoginReadTierOwnUnusedSame {
+			t.Fatalf("sliding cookie v10 -> v1 tier = %v, want Tier 1", tier1)
+		}
+		// Unrelated user B with SAME app Authorization token MUST stay hard-walled!
+		if idx.SameCookieLogin("api.example.com", "x_slide_sid=v10", "x_slide_sid=otherUserB") {
+			t.Fatal("unrelated user cookie MUST NOT link to v1..v10 chain")
+		}
+		if refused, hdrs := idx.Evaluate(LoginWallQuery{
+			Host:            "api.example.com",
+			OpenTest:        "test-1",
+			OwnedByOpenTest: false,
+			LiveLower:       map[string]string{"authorization": "Bearer app-tok", "cookie": "x_slide_sid=v10"},
+			RecLower:        map[string]string{"authorization": "Bearer app-tok", "cookie": "x_slide_sid=otherUserB"},
+		}); !refused || len(hdrs) != 1 || hdrs[0] != "cookie" {
+			t.Fatalf("unrelated user B cookie must remain hard-walled, got refused=%v hdrs=%v", refused, hdrs)
+		}
+	})
 }
