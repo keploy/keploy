@@ -1584,6 +1584,7 @@ func tryMySQLOwnTestIndexFastPath(
 	ensureBaseOpts := func() {
 		if !baseOptsReady {
 			baseOpts = newMySQLDynamicValBaseOpts(logger, mockDb)
+			baseOpts.AppZone = mysqlAppZoneOf(ctx)
 			attrNames = extractLiveAttrNames(req)
 			baseOptsReady = true
 		}
@@ -1648,6 +1649,7 @@ func tryMySQLOwnTestIndexFastPath(
 	}
 
 	var bestFallback *models.Mock
+	var bestFallbackPin *dynamicval.ClockZonePin
 	bestFallbackRank := 18
 	bestFallbackMask := false
 	bestFallbackNoiseRule := false
@@ -1757,6 +1759,7 @@ func tryMySQLOwnTestIndexFastPath(
 						}, true
 					}
 					bestFallback, bestFallbackRank, bestFallbackMask, bestFallbackNoiseRule = m, authRank, true, false
+					bestFallbackPin = nil
 					bestFallbackPos = pos
 					bestFallbackVerdict = dynamicval.VerdictAppMinted
 					return mysqlFastPathResult{}, false
@@ -1835,9 +1838,6 @@ func tryMySQLOwnTestIndexFastPath(
 		rcLookup := ensureRCLookup()
 		eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, candOpts, m, fnames, attrNames, &tracker, rcLookup)
 		fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, true, &fnames, eval, &tracker)
-		if fit {
-			baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
-		}
 		if !fit {
 			if checkNoiseAllowed() {
 				orderPos := pos
@@ -1848,6 +1848,7 @@ func tryMySQLOwnTestIndexFastPath(
 				if bestFallback == nil || authRank < bestFallbackRank ||
 					(authRank == bestFallbackRank && noiseRank.betterThan(bestFallbackCandRank)) {
 					bestFallback, bestFallbackRank, bestFallbackMask, bestFallbackNoiseRule = m, authRank, false, true
+					bestFallbackPin = candOpts.ClockZonePin
 					bestFallbackPos = pos
 					bestFallbackVerdict = dynamicval.VerdictUnclear
 					bestFallbackUPath, bestFallbackUReason = "", "noise_mark"
@@ -1895,13 +1896,16 @@ func tryMySQLOwnTestIndexFastPath(
 				noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 			} else if !hasMySQLDynamicNotice(mockDb, "lookalike:"+shape) && pos >= 0 {
 				if nextMockAlsoFits(pos, func(nm *models.Mock) bool {
-					ne := newMySQLDynamicValVerdictEvaluator(ctx, baseOpts, nm, fnames, attrNames)
+					probeOpts := baseOpts
+					probeOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+					ne := newMySQLDynamicValVerdictEvaluator(ctx, probeOpts, nm, fnames, attrNames)
 					nfit, nv, _, _ := gate.allowsExcusedDriftVerdict(ctx, nm, verdicts, leftOut, true, true, &fnames, ne, nil)
 					return nfit && nv == dynamicval.VerdictAppMinted
 				}) {
 					noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 				}
 			}
+			baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 			return mysqlFastPathResult{
 				matched: true,
 				mock:    m,
@@ -1910,6 +1914,7 @@ func tryMySQLOwnTestIndexFastPath(
 		}
 		if betterCand {
 			bestFallback, bestFallbackRank, bestFallbackMask, bestFallbackNoiseRule = m, authRank, false, false
+			bestFallbackPin = candOpts.ClockZonePin
 			bestFallbackPos = pos
 			bestFallbackVerdict, bestFallbackUPath, bestFallbackUReason = v, uPath, uReason
 			bestFallbackCandRank = candRank
@@ -1988,13 +1993,18 @@ func tryMySQLOwnTestIndexFastPath(
 				noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 			} else if !hasMySQLDynamicNotice(mockDb, "lookalike:"+shape) && bestFallbackPos >= 0 {
 				if nextMockAlsoFits(bestFallbackPos, func(nm *models.Mock) bool {
-					ne := newMySQLDynamicValVerdictEvaluator(ctx, baseOpts, nm, fnames, attrNames)
+					probeOpts := baseOpts
+					probeOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+					ne := newMySQLDynamicValVerdictEvaluator(ctx, probeOpts, nm, fnames, attrNames)
 					nfit, nv, _, _ := gate.allowsExcusedDriftVerdict(ctx, nm, verdicts, leftOut, true, true, &fnames, ne, nil)
 					return nfit && nv == dynamicval.VerdictAppMinted
 				}) {
 					noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 				}
 			}
+		}
+		if bestFallbackPin != nil {
+			baseOpts.ClockZonePin.CommitFrom(bestFallbackPin)
 		}
 		return mysqlFastPathResult{
 			matched:  true,

@@ -2000,6 +2000,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	}
 
 	baseOpts, _, inboundIdx := httpDynamicValOptions(db)
+	baseOpts.AppZone = httpAppZoneOf(ctx)
 	pairsTracker := h.headerPreferencePairsFor(db)
 	if (baseOpts.IndexIncomplete || len(baseOpts.SkippedBodies) > 0) && pairsTracker != nil &&
 		pairsTracker.EmitNoticeOnce("dynamicval_index_incomplete") && h.Logger != nil {

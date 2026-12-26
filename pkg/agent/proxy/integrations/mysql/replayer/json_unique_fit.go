@@ -2677,6 +2677,7 @@ func pickExcusedMySQLMockWithOpts(
 	} else {
 		baseOpts = newMySQLDynamicValBaseOpts(logger, mockDb)
 	}
+	baseOpts.AppZone = mysqlAppZoneOf(ctx)
 	fn := getFNames()
 	attrNames := extractLiveAttrNames(req)
 	shape := sqlLogShape(sqlText)
@@ -2692,31 +2693,45 @@ func pickExcusedMySQLMockWithOpts(
 	var spentMemo mysqlSpentClockWriteMemo
 	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
 		var bestLitKnownApp *models.Mock
+		var bestLitKnownAppPin *dynamicval.ClockZonePin
 		bestLitKnownAppScore := 0
 		var firstLitApp *models.Mock
+		var firstLitAppPin *dynamicval.ClockZonePin
 		firstLitAppConflict := false
 		firstLitAppRank := mysqlCandRank{unclear: 1 << 30, diffLeaves: 1 << 30}
 		var bestKnownAppMinted *models.Mock
+		var bestKnownAppMintedPin *dynamicval.ClockZonePin
 		bestKnownAppMatches := 0
 		var firstAppMinted *models.Mock
+		var firstAppMintedPin *dynamicval.ClockZonePin
 		firstAppConflict := false
 		firstAppRank := mysqlCandRank{unclear: 1 << 30, diffLeaves: 1 << 30}
 		appMintedCount := 0
 
 		var bestLitKnownUnclear *models.Mock
+		var bestLitKnownUnclearPin *dynamicval.ClockZonePin
 		bestLitKnownUnclearScore := 0
 		bestLitKnownUnclearPath, bestLitKnownUnclearReason := "", ""
 		var firstLitUnclear *models.Mock
+		var firstLitUnclearPin *dynamicval.ClockZonePin
 		firstLitUnclearConflict := false
 		firstLitUnclearRank := mysqlCandRank{unclear: 1 << 30, diffLeaves: 1 << 30}
 		firstLitUnclearPath, firstLitUnclearReason := "", ""
 		var bestKnownUnclear *models.Mock
+		var bestKnownUnclearPin *dynamicval.ClockZonePin
 		bestKnownUnclearMatches := 0
 		bestKnownUnclearPath, bestKnownUnclearReason := "", ""
 		var firstUnclear *models.Mock
+		var firstUnclearPin *dynamicval.ClockZonePin
 		firstUnclearConflict := false
 		firstUnclearRank := mysqlCandRank{unclear: 1 << 30, diffLeaves: 1 << 30}
 		unclearPath, unclearReason := "", ""
+		commitReturn := func(p mysqlExcusedPick, pin *dynamicval.ClockZonePin) (mysqlExcusedPick, bool) {
+			if !probed && pin != nil {
+				baseOpts.ClockZonePin.CommitFrom(pin)
+			}
+			return p, true
+		}
 
 		hitCap := false
 		evaluated := 0
@@ -2853,7 +2868,6 @@ func pickExcusedMySQLMockWithOpts(
 			if !fit {
 				continue
 			}
-			baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 			litMatch := isLiteralMaskedCandidate(req, m, sqlText, gate)
 			km, kc, diffTbl := scoreKnownPair(m)
 			candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, -1, baseOpts, v, &tracker, evaluated)
@@ -2865,6 +2879,7 @@ func pickExcusedMySQLMockWithOpts(
 				if litMatch {
 					if kc == 0 && km > bestLitKnownAppScore {
 						bestLitKnownApp = m
+						bestLitKnownAppPin = candOpts.ClockZonePin
 						bestLitKnownAppScore = km
 					}
 					betterLitApp := firstLitApp == nil || (firstLitAppConflict && kc == 0)
@@ -2878,28 +2893,30 @@ func pickExcusedMySQLMockWithOpts(
 					}
 					if betterLitApp {
 						firstLitApp = m
+						firstLitAppPin = candOpts.ClockZonePin
 						firstLitAppConflict = kc > 0
 						firstLitAppRank = candRank
 						if !isOutsideWrite && kc == 0 && datesSatisfied && firstLitUnclear == nil && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) && (lookAlikeAlreadyNotified || appMadeOrOrderOnly) {
-							return mysqlExcusedPick{
+							return commitReturn(mysqlExcusedPick{
 								mock:      firstLitApp,
 								verdict:   dynamicval.VerdictAppMinted,
 								lookAlike: appMadeOrOrderOnly,
-							}, true
+							}, firstLitAppPin)
 						}
 					} else if !isOutsideWrite && kc == 0 && !firstLitAppRank.served && firstLitAppRank.unclear == 0 && firstLitAppRank.knownReqDateEqual >= liveReqDateSlots && (liveDateSlots == 0 || len(evalCands) > 32 || firstLitAppRank.strictClockDates > 0 || firstLitAppRank.sameMonthDates > 0 || (liveReqDateSlots > 0 && firstLitAppRank.knownReqDateEqual >= liveReqDateSlots)) && firstLitUnclear == nil && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) {
 						// Found >= 2 literal VerdictAppMinted fits (including
 						// masked or noise-rule look-alikes): stop scanning in
 						// O(1) and serve the earliest unused recording in order.
-						return mysqlExcusedPick{
+						return commitReturn(mysqlExcusedPick{
 							mock:      firstLitApp,
 							verdict:   dynamicval.VerdictAppMinted,
 							lookAlike: true,
-						}, true
+						}, firstLitAppPin)
 					}
 				} else {
 					if kc == 0 && km > bestKnownAppMatches {
 						bestKnownAppMinted = m
+						bestKnownAppMintedPin = candOpts.ClockZonePin
 						bestKnownAppMatches = km
 					}
 					betterApp := firstAppMinted == nil || (firstAppConflict && kc == 0)
@@ -2913,21 +2930,22 @@ func pickExcusedMySQLMockWithOpts(
 					}
 					if betterApp {
 						firstAppMinted = m
+						firstAppMintedPin = candOpts.ClockZonePin
 						firstAppConflict = kc > 0
 						firstAppRank = candRank
 						if !isOutsideWrite && kc == 0 && datesSatisfied && firstUnclear == nil && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) && (lookAlikeAlreadyNotified || appMadeOrOrderOnly) {
-							return mysqlExcusedPick{
+							return commitReturn(mysqlExcusedPick{
 								mock:      firstAppMinted,
 								verdict:   dynamicval.VerdictAppMinted,
 								lookAlike: appMadeOrOrderOnly,
-							}, true
+							}, firstAppMintedPin)
 						}
 					} else if !isOutsideWrite && kc == 0 && !firstAppRank.served && firstAppRank.unclear == 0 && firstAppRank.knownReqDateEqual >= liveReqDateSlots && (liveDateSlots == 0 || len(evalCands) > 32 || firstAppRank.strictClockDates > 0 || firstAppRank.sameMonthDates > 0 || (liveReqDateSlots > 0 && firstAppRank.knownReqDateEqual >= liveReqDateSlots)) && firstUnclear == nil && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) {
-						return mysqlExcusedPick{
+						return commitReturn(mysqlExcusedPick{
 							mock:      firstAppMinted,
 							verdict:   dynamicval.VerdictAppMinted,
 							lookAlike: true,
-						}, true
+						}, firstAppMintedPin)
 					}
 				}
 			case dynamicval.VerdictUnclear:
@@ -2938,6 +2956,7 @@ func pickExcusedMySQLMockWithOpts(
 				if litMatch {
 					if kc == 0 && km > bestLitKnownUnclearScore {
 						bestLitKnownUnclear = m
+						bestLitKnownUnclearPin = candOpts.ClockZonePin
 						bestLitKnownUnclearScore = km
 						bestLitKnownUnclearPath = uPath
 						bestLitKnownUnclearReason = uReason
@@ -2952,6 +2971,7 @@ func pickExcusedMySQLMockWithOpts(
 					}
 					if betterLitUnclear {
 						firstLitUnclear = m
+						firstLitUnclearPin = candOpts.ClockZonePin
 						firstLitUnclearConflict = kc > 0
 						firstLitUnclearRank = candRank
 						firstLitUnclearPath = uPath
@@ -2960,18 +2980,19 @@ func pickExcusedMySQLMockWithOpts(
 						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
 							firstLitApp == nil && firstAppMinted == nil && firstUnclear == nil &&
 							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
-							return mysqlExcusedPick{
+							return commitReturn(mysqlExcusedPick{
 								mock:          firstLitUnclear,
 								verdict:       dynamicval.VerdictUnclear,
 								measuredOnly:  measuredOnly,
 								unclearPath:   firstLitUnclearPath,
 								unclearReason: firstLitUnclearReason,
-							}, true
+							}, firstLitUnclearPin)
 						}
 					}
 				} else {
 					if kc == 0 && km > bestKnownUnclearMatches {
 						bestKnownUnclear = m
+						bestKnownUnclearPin = candOpts.ClockZonePin
 						bestKnownUnclearMatches = km
 						bestKnownUnclearPath = uPath
 						bestKnownUnclearReason = uReason
@@ -2986,6 +3007,7 @@ func pickExcusedMySQLMockWithOpts(
 					}
 					if betterUnclear {
 						firstUnclear = m
+						firstUnclearPin = candOpts.ClockZonePin
 						firstUnclearConflict = kc > 0
 						firstUnclearRank = candRank
 						unclearPath = uPath
@@ -2994,13 +3016,13 @@ func pickExcusedMySQLMockWithOpts(
 						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
 							firstLitApp == nil && firstAppMinted == nil && firstLitUnclear == nil &&
 							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
-							return mysqlExcusedPick{
+							return commitReturn(mysqlExcusedPick{
 								mock:          firstUnclear,
 								verdict:       dynamicval.VerdictUnclear,
 								measuredOnly:  measuredOnly,
 								unclearPath:   unclearPath,
 								unclearReason: unclearReason,
-							}, true
+							}, firstUnclearPin)
 						}
 					}
 				}
@@ -3010,92 +3032,92 @@ func pickExcusedMySQLMockWithOpts(
 		// Priority: literal match first, then known pair, then recorded order.
 		appLookAlike := hitCap || appMintedCount >= 2
 		if bestLitKnownApp != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:      bestLitKnownApp,
 				verdict:   dynamicval.VerdictAppMinted,
 				lookAlike: appLookAlike,
-			}, true
+			}, bestLitKnownAppPin)
 		}
 		if firstLitApp != nil {
 			if firstLitUnclear != nil && !firstLitUnclearConflict && firstLitUnclearRank.betterThan(firstLitAppRank) {
-				return mysqlExcusedPick{
+				return commitReturn(mysqlExcusedPick{
 					mock:          firstLitUnclear,
 					verdict:       dynamicval.VerdictUnclear,
 					lookAlike:     hitCap,
 					measuredOnly:  appMadeOrOrderOnly,
 					unclearPath:   firstLitUnclearPath,
 					unclearReason: firstLitUnclearReason,
-				}, true
+				}, firstLitUnclearPin)
 			}
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:      firstLitApp,
 				verdict:   dynamicval.VerdictAppMinted,
 				lookAlike: appLookAlike,
-			}, true
+			}, firstLitAppPin)
 		}
 		if bestKnownAppMinted != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:      bestKnownAppMinted,
 				verdict:   dynamicval.VerdictAppMinted,
 				lookAlike: appLookAlike,
-			}, true
+			}, bestKnownAppMintedPin)
 		}
 		if firstAppMinted != nil {
 			if firstUnclear != nil && !firstUnclearConflict && firstUnclearRank.betterThan(firstAppRank) {
-				return mysqlExcusedPick{
+				return commitReturn(mysqlExcusedPick{
 					mock:          firstUnclear,
 					verdict:       dynamicval.VerdictUnclear,
 					lookAlike:     hitCap,
 					measuredOnly:  appMadeOrOrderOnly,
 					unclearPath:   unclearPath,
 					unclearReason: unclearReason,
-				}, true
+				}, firstUnclearPin)
 			}
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:      firstAppMinted,
 				verdict:   dynamicval.VerdictAppMinted,
 				lookAlike: appLookAlike,
-			}, true
+			}, firstAppMintedPin)
 		}
 		if bestLitKnownUnclear != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:          bestLitKnownUnclear,
 				verdict:       dynamicval.VerdictUnclear,
 				lookAlike:     hitCap,
 				measuredOnly:  appMadeOrOrderOnly,
 				unclearPath:   bestLitKnownUnclearPath,
 				unclearReason: bestLitKnownUnclearReason,
-			}, true
+			}, bestLitKnownUnclearPin)
 		}
 		if firstLitUnclear != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:          firstLitUnclear,
 				verdict:       dynamicval.VerdictUnclear,
 				lookAlike:     hitCap,
 				measuredOnly:  appMadeOrOrderOnly,
 				unclearPath:   firstLitUnclearPath,
 				unclearReason: firstLitUnclearReason,
-			}, true
+			}, firstLitUnclearPin)
 		}
 		if bestKnownUnclear != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:          bestKnownUnclear,
 				verdict:       dynamicval.VerdictUnclear,
 				lookAlike:     hitCap,
 				measuredOnly:  appMadeOrOrderOnly,
 				unclearPath:   bestKnownUnclearPath,
 				unclearReason: bestKnownUnclearReason,
-			}, true
+			}, bestKnownUnclearPin)
 		}
 		if firstUnclear != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:          firstUnclear,
 				verdict:       dynamicval.VerdictUnclear,
 				lookAlike:     hitCap,
 				measuredOnly:  appMadeOrOrderOnly,
 				unclearPath:   unclearPath,
 				unclearReason: unclearReason,
-			}, true
+			}, firstUnclearPin)
 		}
 		return mysqlExcusedPick{}, false
 	}
@@ -3269,6 +3291,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 	} else {
 		baseOpts = newMySQLDynamicValBaseOpts(logger, mockDb)
 	}
+	baseOpts.AppZone = mysqlAppZoneOf(ctx)
 	fnames := extractSQLValueFieldNames(liveSQL)
 	attrNames := extractLiveAttrNames(req)
 	shape := sqlLogShape(liveSQL)
@@ -3282,31 +3305,45 @@ func pickExcusedMySQLExecDynamicTableMock(
 
 	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
 		var bestLitKnownApp *models.Mock
+		var bestLitKnownAppPin *dynamicval.ClockZonePin
 		bestLitKnownAppScore := 0
 		var firstLitApp *models.Mock
+		var firstLitAppPin *dynamicval.ClockZonePin
 		firstLitAppConflict := false
 		firstLitAppRank := mysqlCandRank{unclear: 1 << 30, diffLeaves: 1 << 30}
 		var bestKnownAppMinted *models.Mock
+		var bestKnownAppMintedPin *dynamicval.ClockZonePin
 		bestKnownAppMatches := 0
 		var firstAppMinted *models.Mock
+		var firstAppMintedPin *dynamicval.ClockZonePin
 		firstAppConflict := false
 		firstAppRank := mysqlCandRank{unclear: 1 << 30, diffLeaves: 1 << 30}
 		appMintedCount := 0
 
 		var bestLitKnownUnclear *models.Mock
+		var bestLitKnownUnclearPin *dynamicval.ClockZonePin
 		bestLitKnownUnclearScore := 0
 		bestLitKnownUnclearPath, bestLitKnownUnclearReason := "", ""
 		var firstLitUnclear *models.Mock
+		var firstLitUnclearPin *dynamicval.ClockZonePin
 		firstLitUnclearConflict := false
 		firstLitUnclearRank := mysqlCandRank{unclear: 1 << 30, diffLeaves: 1 << 30}
 		firstLitUnclearPath, firstLitUnclearReason := "", ""
 		var bestKnownUnclear *models.Mock
+		var bestKnownUnclearPin *dynamicval.ClockZonePin
 		bestKnownUnclearMatches := 0
 		bestKnownUnclearPath, bestKnownUnclearReason := "", ""
 		var firstUnclear *models.Mock
+		var firstUnclearPin *dynamicval.ClockZonePin
 		firstUnclearConflict := false
 		firstUnclearRank := mysqlCandRank{unclear: 1 << 30, diffLeaves: 1 << 30}
 		unclearPath, unclearReason := "", ""
+		commitReturn := func(p mysqlExcusedPick, pin *dynamicval.ClockZonePin) (mysqlExcusedPick, bool) {
+			if !probed && pin != nil {
+				baseOpts.ClockZonePin.CommitFrom(pin)
+			}
+			return p, true
+		}
 
 		hitCap := false
 		evaluated := 0
@@ -3426,7 +3463,6 @@ func pickExcusedMySQLExecDynamicTableMock(
 			if !fit {
 				continue
 			}
-			baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 			overall := pv
 			if tableVerdict == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
 				overall = dynamicval.VerdictUnclear
@@ -3445,6 +3481,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 				if litMatch {
 					if kc == 0 && km > bestLitKnownAppScore {
 						bestLitKnownApp = m
+						bestLitKnownAppPin = candOpts.ClockZonePin
 						bestLitKnownAppScore = km
 					}
 					betterLitApp := firstLitApp == nil || (firstLitAppConflict && kc == 0)
@@ -3458,25 +3495,27 @@ func pickExcusedMySQLExecDynamicTableMock(
 					}
 					if betterLitApp {
 						firstLitApp = m
+						firstLitAppPin = candOpts.ClockZonePin
 						firstLitAppConflict = kc > 0
 						firstLitAppRank = candRank
 						if !isOutsideDynWrite && kc == 0 && datesSatisfied && firstLitUnclear == nil && !needKnownPairScan && (lookAlikeAlreadyNotified || appMadeOrOrderOnly) {
-							return mysqlExcusedPick{
+							return commitReturn(mysqlExcusedPick{
 								mock:      firstLitApp,
 								verdict:   dynamicval.VerdictAppMinted,
 								lookAlike: appMadeOrOrderOnly,
-							}, true
+							}, firstLitAppPin)
 						}
 					} else if !isOutsideDynWrite && kc == 0 && !firstLitAppRank.served && firstLitAppRank.unclear == 0 && firstLitAppRank.knownReqDateEqual >= liveReqDateSlots && (liveDateSlots == 0 || len(evalCands) > 32 || firstLitAppRank.strictClockDates > 0 || firstLitAppRank.sameMonthDates > 0 || (liveReqDateSlots > 0 && firstLitAppRank.knownReqDateEqual >= liveReqDateSlots)) && firstLitUnclear == nil && !needKnownPairScan {
-						return mysqlExcusedPick{
+						return commitReturn(mysqlExcusedPick{
 							mock:      firstLitApp,
 							verdict:   dynamicval.VerdictAppMinted,
 							lookAlike: true,
-						}, true
+						}, firstLitAppPin)
 					}
 				} else {
 					if kc == 0 && km > bestKnownAppMatches {
 						bestKnownAppMinted = m
+						bestKnownAppMintedPin = candOpts.ClockZonePin
 						bestKnownAppMatches = km
 					}
 					betterApp := firstAppMinted == nil || (firstAppConflict && kc == 0)
@@ -3490,21 +3529,22 @@ func pickExcusedMySQLExecDynamicTableMock(
 					}
 					if betterApp {
 						firstAppMinted = m
+						firstAppMintedPin = candOpts.ClockZonePin
 						firstAppConflict = kc > 0
 						firstAppRank = candRank
 						if !isOutsideDynWrite && kc == 0 && datesSatisfied && firstUnclear == nil && !needKnownPairScan && (lookAlikeAlreadyNotified || appMadeOrOrderOnly) {
-							return mysqlExcusedPick{
+							return commitReturn(mysqlExcusedPick{
 								mock:      firstAppMinted,
 								verdict:   dynamicval.VerdictAppMinted,
 								lookAlike: appMadeOrOrderOnly,
-							}, true
+							}, firstAppMintedPin)
 						}
 					} else if !isOutsideDynWrite && kc == 0 && !firstAppRank.served && firstAppRank.unclear == 0 && firstAppRank.knownReqDateEqual >= liveReqDateSlots && (liveDateSlots == 0 || len(evalCands) > 32 || firstAppRank.strictClockDates > 0 || firstAppRank.sameMonthDates > 0 || (liveReqDateSlots > 0 && firstAppRank.knownReqDateEqual >= liveReqDateSlots)) && firstUnclear == nil && !needKnownPairScan {
-						return mysqlExcusedPick{
+						return commitReturn(mysqlExcusedPick{
 							mock:      firstAppMinted,
 							verdict:   dynamicval.VerdictAppMinted,
 							lookAlike: true,
-						}, true
+						}, firstAppMintedPin)
 					}
 				}
 			case dynamicval.VerdictUnclear:
@@ -3514,6 +3554,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 				if litMatch {
 					if kc == 0 && km > bestLitKnownUnclearScore {
 						bestLitKnownUnclear = m
+						bestLitKnownUnclearPin = candOpts.ClockZonePin
 						bestLitKnownUnclearScore = km
 						bestLitKnownUnclearPath = uPath
 						bestLitKnownUnclearReason = uReason
@@ -3528,6 +3569,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 					}
 					if betterLitUnclear {
 						firstLitUnclear = m
+						firstLitUnclearPin = candOpts.ClockZonePin
 						firstLitUnclearConflict = kc > 0
 						firstLitUnclearRank = candRank
 						firstLitUnclearPath = uPath
@@ -3536,6 +3578,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 				} else {
 					if kc == 0 && km > bestKnownUnclearMatches {
 						bestKnownUnclear = m
+						bestKnownUnclearPin = candOpts.ClockZonePin
 						bestKnownUnclearMatches = km
 						bestKnownUnclearPath = uPath
 						bestKnownUnclearReason = uReason
@@ -3550,6 +3593,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 					}
 					if betterUnclear {
 						firstUnclear = m
+						firstUnclearPin = candOpts.ClockZonePin
 						firstUnclearConflict = kc > 0
 						firstUnclearRank = candRank
 						unclearPath = uPath
@@ -3561,92 +3605,92 @@ func pickExcusedMySQLExecDynamicTableMock(
 
 		appLookAlike := hitCap || appMintedCount >= 2
 		if bestLitKnownApp != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:      bestLitKnownApp,
 				verdict:   dynamicval.VerdictAppMinted,
 				lookAlike: appLookAlike,
-			}, true
+			}, bestLitKnownAppPin)
 		}
 		if firstLitApp != nil {
 			if firstLitUnclear != nil && !firstLitUnclearConflict && firstLitUnclearRank.betterThan(firstLitAppRank) {
-				return mysqlExcusedPick{
+				return commitReturn(mysqlExcusedPick{
 					mock:          firstLitUnclear,
 					verdict:       dynamicval.VerdictUnclear,
 					lookAlike:     hitCap,
 					measuredOnly:  appMadeOrOrderOnly,
 					unclearPath:   firstLitUnclearPath,
 					unclearReason: firstLitUnclearReason,
-				}, true
+				}, firstLitUnclearPin)
 			}
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:      firstLitApp,
 				verdict:   dynamicval.VerdictAppMinted,
 				lookAlike: appLookAlike,
-			}, true
+			}, firstLitAppPin)
 		}
 		if bestKnownAppMinted != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:      bestKnownAppMinted,
 				verdict:   dynamicval.VerdictAppMinted,
 				lookAlike: appLookAlike,
-			}, true
+			}, bestKnownAppMintedPin)
 		}
 		if firstAppMinted != nil {
 			if firstUnclear != nil && !firstUnclearConflict && firstUnclearRank.betterThan(firstAppRank) {
-				return mysqlExcusedPick{
+				return commitReturn(mysqlExcusedPick{
 					mock:          firstUnclear,
 					verdict:       dynamicval.VerdictUnclear,
 					lookAlike:     hitCap,
 					measuredOnly:  appMadeOrOrderOnly,
 					unclearPath:   unclearPath,
 					unclearReason: unclearReason,
-				}, true
+				}, firstUnclearPin)
 			}
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:      firstAppMinted,
 				verdict:   dynamicval.VerdictAppMinted,
 				lookAlike: appLookAlike,
-			}, true
+			}, firstAppMintedPin)
 		}
 		if bestLitKnownUnclear != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:          bestLitKnownUnclear,
 				verdict:       dynamicval.VerdictUnclear,
 				lookAlike:     hitCap,
 				measuredOnly:  appMadeOrOrderOnly,
 				unclearPath:   bestLitKnownUnclearPath,
 				unclearReason: bestLitKnownUnclearReason,
-			}, true
+			}, bestLitKnownUnclearPin)
 		}
 		if firstLitUnclear != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:          firstLitUnclear,
 				verdict:       dynamicval.VerdictUnclear,
 				lookAlike:     hitCap,
 				measuredOnly:  appMadeOrOrderOnly,
 				unclearPath:   firstLitUnclearPath,
 				unclearReason: firstLitUnclearReason,
-			}, true
+			}, firstLitUnclearPin)
 		}
 		if bestKnownUnclear != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:          bestKnownUnclear,
 				verdict:       dynamicval.VerdictUnclear,
 				lookAlike:     hitCap,
 				measuredOnly:  appMadeOrOrderOnly,
 				unclearPath:   bestKnownUnclearPath,
 				unclearReason: bestKnownUnclearReason,
-			}, true
+			}, bestKnownUnclearPin)
 		}
 		if firstUnclear != nil {
-			return mysqlExcusedPick{
+			return commitReturn(mysqlExcusedPick{
 				mock:          firstUnclear,
 				verdict:       dynamicval.VerdictUnclear,
 				lookAlike:     hitCap,
 				measuredOnly:  appMadeOrOrderOnly,
 				unclearPath:   unclearPath,
 				unclearReason: unclearReason,
-			}, true
+			}, firstUnclearPin)
 		}
 		return mysqlExcusedPick{}, false
 	}

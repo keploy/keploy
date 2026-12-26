@@ -669,8 +669,122 @@ func TestClockZone_ExactQuarterHourGridBucketNeverPins(t *testing.T) {
 	if OutsideToInsideClockMismatchWithOptions(`{"last_seen_at":"2026-12-25 15:31:00"}`, recAt, `{"last_seen_at":"2026-12-26 10:01:00"}`, now, seenOpts) {
 		t.Fatal("expected subsequent IST->UTC last_seen_at to pass outside door")
 	}
-	z1, z2, pinned := pin.Pair()
-	if !pinned || z1 != 22 || z2 != 0 {
+	if z1, z2, pinned := pin.Pair(); !pinned || z1 != 22 || z2 != 0 {
 		t.Fatalf("pin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+	}
+}
+
+func TestDynamicVal_InboundFieldLiveDoesNotTripMeasuredPIDOrClientPort(t *testing.T) {
+	for _, tc := range []struct {
+		name, field, rec, live string
+		want                   Verdict
+	}{
+		{"measured_duration_ms", "duration_ms", "12", "15", VerdictUnclear},
+		{"short_pid", "pid", "4123", "4125", VerdictUnclear},
+		{"client_port", "client_port", "51234", "51235", VerdictUnclear},
+		{"worker_still_enforces_inbound", "worker", "wrk-1", "wrk-2", VerdictDifferent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{
+				IsInboundFieldValue: func(field, val string) bool {
+					return field == tc.field && val == tc.live
+				},
+			}
+			v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
+			if v != tc.want {
+				t.Fatalf("%s (%s -> %s) = (%v, %q), want %v", tc.field, tc.rec, tc.live, v, msg, tc.want)
+			}
+		})
+	}
+}
+
+func TestClockZone_NewfoundlandNDTMinus10QuarterHourOffsetPins(t *testing.T) {
+	// America/St_Johns summer NDT (UTC-02:30 -> -10 quarter-hours) to
+	// America/New_York summer EDT (UTC-04:00 -> -16 quarter-hours).
+	recAt := time.Date(2026, 7, 15, 14, 0, 3, 0, time.UTC)
+	now := time.Date(2026, 7, 16, 14, 0, 5, 0, time.UTC)
+	rec := "2026-07-15 11:30:03"
+	live := "2026-07-16 10:00:05"
+
+	pin := NewClockZonePin()
+	opts := Options{RecordedAt: recAt, Now: now, FieldName: "created_at", ClockZonePin: pin}
+	if OutsideToInsideClockMismatchWithOptions(`{"created_at":"`+rec+`"}`, recAt, `{"created_at":"`+live+`"}`, now, opts) {
+		t.Fatal("expected NDT(-10)->EDT(-16) created_at to pass outside clock door")
+	}
+	z1, z2, pinned := pin.Pair()
+	if !pinned || z1 != -10 || z2 != -16 {
+		t.Fatalf("pin.Pair() = (%d, %d, %v), want (-10, -16, true)", z1, z2, pinned)
+	}
+}
+
+func TestHuntZones_LoneExpiryAndFromAcrossDST(t *testing.T) {
+	recAt := time.Date(2026, 10, 20, 13, 0, 7, 0, time.UTC) // 09:00:07 EDT (-04:00)
+	now := time.Date(2026, 12, 24, 14, 0, 9, 0, time.UTC)   // 09:00:09 EST (-05:00)
+
+	t.Run("lone_expiresAt_across_ny_dst_served_without_pin", func(t *testing.T) {
+		pin := NewClockZonePin()
+		opts := Options{RecordedAt: recAt, Now: now, ClockZonePin: pin}
+		rec := `{"owner":"orders","expiresAt":"2026-10-20T10:00:07"}`
+		live := `{"owner":"orders","expiresAt":"2026-12-24T10:00:09"}`
+		if OutsideToInsideClockMismatchWithOptions(rec, recAt, live, now, opts) {
+			t.Fatal("expected lone expiresAt across NY EDT->EST DST to pass outside clock door")
+		}
+		if z1, z2, pinned := pin.Pair(); pinned {
+			t.Fatalf("pure same-zone DST expiry must not pin ClockZonePin, got (%d, %d)", z1, z2)
+		}
+	})
+
+	t.Run("lone_from_now_minus_24h_across_ny_dst_served_without_pin", func(t *testing.T) {
+		pin := NewClockZonePin()
+		opts := Options{RecordedAt: recAt, Now: now, ClockZonePin: pin}
+		rec := `{"owner":"orders","from":"2026-10-19T09:00:07"}`
+		live := `{"owner":"orders","from":"2026-12-23T09:00:09"}`
+		if OutsideToInsideClockMismatchWithOptions(rec, recAt, live, now, opts) {
+			t.Fatal("expected lone from=now-24h across NY EDT->EST DST to pass outside clock door")
+		}
+		if z1, z2, pinned := pin.Pair(); pinned {
+			t.Fatalf("pure same-zone DST from=now-24h must not pin ClockZonePin, got (%d, %d)", z1, z2)
+		}
+	})
+
+	t.Run("wrong_expiry_across_dst_still_refused", func(t *testing.T) {
+		pin := NewClockZonePin()
+		opts := Options{RecordedAt: recAt, Now: now, ClockZonePin: pin}
+		rec := `{"owner":"orders","expiresAt":"2026-10-20T10:00:07"}`
+		liveWrong := `{"owner":"orders","expiresAt":"2026-12-24T12:00:09"}`
+		if !OutsideToInsideClockMismatchWithOptions(rec, recAt, liveWrong, now, opts) {
+			t.Fatal("expected wrong expiry (+1h -> +3h) across NY DST to stay refused")
+		}
+		// UTC winter->summer extended expiry (+1h -> +2h) must stay refused.
+		jan := time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC)
+		jul := time.Date(2026, 7, 15, 10, 0, 5, 0, time.UTC)
+		pin2 := NewClockZonePin()
+		opts2 := Options{RecordedAt: jan, Now: jul, ClockZonePin: pin2}
+		if !OutsideToInsideClockMismatchWithOptions(`{"expires_at":"2026-01-15 11:00:00"}`, jan, `{"expires_at":"2026-07-15 12:00:05"}`, jul, opts2) {
+			t.Fatal("expected extended UTC expiry (+1h -> +2h) across Jan->Jul to stay refused")
+		}
+	})
+}
+
+func TestHuntZones_ISTToNYCOrdinaryTimeFields(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 14, 0, 7, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 15, 0, 5, 0, time.UTC)
+	for _, field := range []string{"requestTime", "orderTime", "txnDateTime"} {
+		t.Run(field, func(t *testing.T) {
+			pin := NewClockZonePin()
+			opts := Options{RecordedAt: recAt, Now: now, FieldName: field, ClockZonePin: pin}
+			rec := `{"event":"ready","` + field + `":"2026-12-24T19:30:07"}`
+			live := `{"event":"ready","` + field + `":"2026-12-26T10:00:05"}`
+			if OutsideToInsideClockMismatchWithOptions(rec, recAt, live, now, opts) {
+				t.Fatalf("expected IST->NYC %s to pass outside clock door", field)
+			}
+			z1, z2, pinned := pin.Pair()
+			if !pinned || z1 != 22 || z2 != -20 {
+				t.Fatalf("%s pin.Pair() = (%d, %d, %v), want (22, -20, true)", field, z1, z2, pinned)
+			}
+			if !MatchTimestamp("2026-12-24T19:30:07", "2026-12-26T10:00:05", opts) {
+				t.Fatalf("expected MatchTimestamp to allow IST->NYC %s", field)
+			}
+		})
 	}
 }

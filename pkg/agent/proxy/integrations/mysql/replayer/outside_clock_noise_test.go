@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
@@ -481,4 +482,171 @@ func TestMySQLOutsideClockDoor_ColumnOrderPreScanSessionsAndBookings(t *testing.
 			t.Fatalf("expected INSERT INTO bookings(starts_at, created_at) IST->UTC to match, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
 	})
+}
+
+func TestMySQLInsideTestWriteRepeat_ExplicitZoneAndNaiveStrict60sGuard(t *testing.T) {
+	ctx := context.Background()
+
+	setupOwnWrites := func(t *testing.T, ownMocks []*models.Mock, bgMocks []*models.Mock, recAt, now time.Time) *proxy.MockManager {
+		t.Helper()
+		winStart := recAt.Add(-time.Minute)
+		winEnd := recAt.Add(time.Hour)
+		all := make([]*models.Mock, 0, len(ownMocks)+len(bgMocks))
+		for _, m := range ownMocks {
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			all = append(all, m)
+		}
+		bgNames := make([]string, 0, len(bgMocks))
+		for _, m := range bgMocks {
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			bgNames = append(bgNames, m.Name)
+			all = append(all, m)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, mc := range all {
+				m := mc
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(ownMocks, bgMocks, winStart, winEnd)
+		if len(bgNames) > 0 {
+			mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
+		}
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: winStart, End: winEnd}})
+		mm.ServeExactTest("test-1", ownMocks)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	t.Run("explicit_zone_minus_1h_repeat_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 10, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 24, 13, 0, 7, 0, time.UTC)
+		m1 := mkTestMySQLQueryMock(t, "tz-w1", "INSERT INTO ts_w_q(at, val) VALUES ('2026-12-24T10:00:07Z', 'w')", "nr-1", recAt, nil, nil)
+		m2 := mkTestMySQLQueryMock(t, "tz-w2", "INSERT INTO ts_w_q(at, val) VALUES ('2026-12-24T09:00:07Z', 'w')", "nr-2", recAt.Add(time.Second), nil, nil)
+		mm := setupOwnWrites(t, []*models.Mock{m1, m2}, nil, recAt, now)
+
+		live := liveTestQueryReq("INSERT INTO ts_w_q(at, val) VALUES ('2026-12-24T13:00:07Z', 'w')")
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), live, mm, nil); err != nil || !ok {
+			t.Fatalf("call 1 expected match on m1, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), live, mm, nil); err != nil || ok {
+			t.Fatalf("call 2 explicit-zone -1h repeat must be refused, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("naive_minus_3m_repeat_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 10, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 24, 13, 0, 7, 0, time.UTC)
+		m1 := mkTestMySQLQueryMock(t, "naive-w1", "INSERT INTO ts_w_q(at, val) VALUES ('2026-12-24 10:00:07', 'w')", "nr-1", recAt, nil, nil)
+		m2 := mkTestMySQLQueryMock(t, "naive-w2", "INSERT INTO ts_w_q(at, val) VALUES ('2026-12-24 09:57:07', 'w')", "nr-2", recAt.Add(time.Second), nil, nil)
+		mm := setupOwnWrites(t, []*models.Mock{m1, m2}, nil, recAt, now)
+
+		live := liveTestQueryReq("INSERT INTO ts_w_q(at, val) VALUES ('2026-12-24 13:00:07', 'w')")
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), live, mm, nil); err != nil || !ok {
+			t.Fatalf("call 1 expected match on m1, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), live, mm, nil); err != nil || ok {
+			t.Fatalf("call 2 naive -3m repeat must be refused, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("pinned_cross_zone_inside_write_60s_allowed_minus_3m_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 10, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 26, 10, 0, 7, 0, time.UTC)
+		mBg := mkTestMySQLQueryMock(t, "bg-pin-ist", "SELECT id FROM heartbeats WHERE updated_at = '2026-12-25 15:30:07'", "ok-bg", recAt.Add(-2*time.Minute), nil, nil)
+		m1 := mkTestMySQLQueryMock(t, "ist-w1", "INSERT INTO ts_w_q(at, val) VALUES ('2026-12-25 15:30:07', 'w')", "nr-1", recAt, nil, nil)
+		m2 := mkTestMySQLQueryMock(t, "ist-w2", "INSERT INTO ts_w_q(at, val) VALUES ('2026-12-25 15:30:37', 'w')", "nr-2", recAt.Add(time.Second), nil, nil)
+		m3 := mkTestMySQLQueryMock(t, "ist-w3", "INSERT INTO ts_w_q(at, val) VALUES ('2026-12-25 15:27:07', 'w')", "nr-3", recAt.Add(2*time.Second), nil, nil)
+		mm := setupOwnWrites(t, []*models.Mock{m1, m2, m3}, []*models.Mock{mBg}, recAt, now)
+
+		// Pin (22, 0) via genuine Kolkata->UTC read first.
+		if !integrations.DynamicValOptions(mm, time.Time{}).ClockZonePin.TryPin(22, 0) {
+			t.Fatal("failed to pin (22, 0)")
+		}
+		live0 := liveTestQueryReq("INSERT INTO ts_w_q(at, val) VALUES ('2026-12-26 10:00:07', 'w')")
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), live0, mm, nil); err != nil || !ok {
+			t.Fatalf("call 1 pinned IST->UTC expected match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		live30 := liveTestQueryReq("INSERT INTO ts_w_q(at, val) VALUES ('2026-12-26 10:00:37', 'w')")
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), live30, mm, nil); err != nil || !ok {
+			t.Fatalf("call 2 pinned IST->UTC <=60s expected match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), live0, mm, nil); err != nil || ok {
+			t.Fatalf("call 3 pinned IST->UTC -3m repeat must be refused, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("real_dst_inside_write_60s_allowed_minus_3m_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 10, 20, 14, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 26, 14, 0, 7, 0, time.UTC)
+		m1 := mkTestMySQLQueryMock(t, "dst-w1", "INSERT INTO ts_w_q(at, val) VALUES ('2026-10-20 10:00:07', 'w')", "nr-1", recAt, nil, nil)
+		m2 := mkTestMySQLQueryMock(t, "dst-w2", "INSERT INTO ts_w_q(at, val) VALUES ('2026-10-20 10:00:37', 'w')", "nr-2", recAt.Add(time.Second), nil, nil)
+		m3 := mkTestMySQLQueryMock(t, "dst-w3", "INSERT INTO ts_w_q(at, val) VALUES ('2026-10-20 09:57:07', 'w')", "nr-3", recAt.Add(2*time.Second), nil, nil)
+		mm := setupOwnWrites(t, []*models.Mock{m1, m2, m3}, nil, recAt, now)
+
+		live0 := liveTestQueryReq("INSERT INTO ts_w_q(at, val) VALUES ('2026-12-26 09:00:07', 'w')")
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), live0, mm, nil); err != nil || !ok {
+			t.Fatalf("call 1 NY Oct->Dec DST expected match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		live30 := liveTestQueryReq("INSERT INTO ts_w_q(at, val) VALUES ('2026-12-26 09:00:37', 'w')")
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), live30, mm, nil); err != nil || !ok {
+			t.Fatalf("call 2 NY Oct->Dec DST <=60s expected match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), live0, mm, nil); err != nil || ok {
+			t.Fatalf("call 3 NY Oct->Dec DST -3m repeat must be refused, got ok=%v err=%v", ok, err)
+		}
+	})
+}
+
+func TestMySQLClockZonePin_RejectedShortCodeOutsideWriteNeverPoisonsRealMatch(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+	winStart := recAt.Add(time.Minute)
+	winEnd := recAt.Add(time.Hour)
+
+	// m1 has a short unrecognized code 'ab12' and a +1h timestamp (+4, 0).
+	// m2 has the exact code 'xy99' and a genuine Kolkata->UTC timestamp (+22, 0).
+	// Rejecting m1 on sawShortUnrecognizedCode must never poison ClockZonePin.
+	m1 := mkTestMySQLQueryMock(t, "job-bad-short-code", "INSERT INTO job_runs (code, created_at) VALUES ('ab12', '2026-12-25 11:00:00')", "ok-1", recAt, nil, nil)
+	m2 := mkTestMySQLQueryMock(t, "job-real-kolkata", "INSERT INTO job_runs (code, created_at) VALUES ('xy99', '2026-12-25 15:30:00')", "ok-2", recAt.Add(time.Second), nil, nil)
+	m1.TestModeInfo.Lifetime = models.LifetimeSession
+	m2.TestModeInfo.Lifetime = models.LifetimeSession
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mocks := []*models.Mock{m1, m2}
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, mc := range mocks {
+			m := mc
+			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+				return nil
+			}
+		}
+		return nil
+	})
+	mm.SetMocksWithWindow(nil, mocks, models.BaseTime, winEnd)
+	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{m1.Name, m2.Name}, nil)
+	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: winStart, End: winEnd}})
+	mm.ServeExactTest("test-1", nil)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	liveReq := liveTestQueryReq("INSERT INTO job_runs (code, created_at) VALUES ('xy99', '2026-12-26 10:00:05')")
+	if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, nil); err != nil || !ok {
+		t.Fatalf("expected real Kolkata->UTC outside write m2 to match without pin poisoning from rejected m1, got ok=%v err=%v miss=%s", ok, err, miss)
+	}
+	if z1, z2, pinned := integrations.DynamicValOptions(mm, time.Time{}).ClockZonePin.Pair(); !pinned || z1 != 22 || z2 != 0 {
+		t.Fatalf("ClockZonePin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+	}
 }

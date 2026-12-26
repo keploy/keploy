@@ -18,6 +18,7 @@ import (
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -2495,14 +2496,21 @@ func parseMySQLTimeOfDay(s string) (t time.Time, hasTZ bool, isTopOfHour bool, o
 	return parsed, tz, parsed.Minute() == 0 && parsed.Second() == 0 && parsed.Nanosecond() == 0, true
 }
 
-func mysqlClockOffsetDelta(rec, live string, recAt, now time.Time) (delta time.Duration, isFullTime bool, topOfHour bool, bothFuture bool, ok bool) {
+func mysqlAppZoneOf(ctx context.Context) *time.Location {
+	if pz := learn.ProcZoneOf(ctx); pz.Loc != nil {
+		return pz.Loc
+	}
+	return nil
+}
+
+func mysqlClockOffsetDelta(rec, live string, recAt, now time.Time) (delta time.Duration, isFullTime bool, topOfHour bool, bothFuture bool, hasTZ bool, ok bool) {
 	if recAt.IsZero() || now.IsZero() {
-		return 0, false, false, false, false
+		return 0, false, false, false, false, false
 	}
 	rt, rTZ, rTop, rOK := parseMySQLTimeOfDay(rec)
 	lt, lTZ, lTop, lOK := parseMySQLTimeOfDay(live)
 	if !rOK || !lOK || rTZ != lTZ {
-		return 0, false, false, false, false
+		return 0, false, false, false, false, false
 	}
 	const maxOff = 400 * 24 * time.Hour
 	absDur := func(d time.Duration) time.Duration {
@@ -2515,9 +2523,9 @@ func mysqlClockOffsetDelta(rec, live string, recAt, now time.Time) (delta time.D
 		rOff := rt.Sub(recAt)
 		lOff := lt.Sub(now)
 		if absDur(rOff) > maxOff || absDur(lOff) > maxOff {
-			return 0, false, false, false, false
+			return 0, false, false, false, false, false
 		}
-		return absDur(lOff - rOff), true, rTop && lTop, rOff > 2*time.Hour && lOff > 2*time.Hour, true
+		return absDur(lOff - rOff), true, rTop && lTop, rOff > 2*time.Hour && lOff > 2*time.Hour, true, true
 	}
 	best := time.Duration(-1)
 	bestFuture := false
@@ -2543,9 +2551,9 @@ func mysqlClockOffsetDelta(rec, live string, recAt, now time.Time) (delta time.D
 		checkLoc(loc)
 	}
 	if best < 0 {
-		return 0, false, false, false, false
+		return 0, false, false, false, false, false
 	}
-	return best, true, rTop && lTop, bestFuture, true
+	return best, true, rTop && lTop, bestFuture, false, true
 }
 
 // mysqlPlainDateSameClockDistance compares two whole calendar dates against
@@ -2696,7 +2704,7 @@ func mysqlValueExactClockDistance(rec, live string, opts dynamicval.Options) boo
 		dynamicval.SameClockDistanceAcrossZones(rec, opts.RecordedAt, live, now) {
 		return true
 	}
-	if delta, isFullTime, _, _, ok := mysqlClockOffsetDelta(rec, live, opts.RecordedAt, now); ok && isFullTime {
+	if delta, isFullTime, _, _, _, ok := mysqlClockOffsetDelta(rec, live, opts.RecordedAt, now); ok && isFullTime {
 		return delta <= 10*time.Second
 	}
 	if _, rOK := parseMySQLCalendarDate(rec); rOK {
@@ -3056,7 +3064,7 @@ func mysqlValueHasClockDistanceMismatch(
 		}
 	}
 	if !skipFullDateTime {
-		delta, isFullTime, topOfHour, bothFuture, ok := mysqlClockOffsetDelta(rec, live, opts.RecordedAt, now)
+		delta, isFullTime, topOfHour, bothFuture, hasTZ, ok := mysqlClockOffsetDelta(rec, live, opts.RecordedAt, now)
 		if ok && isFullTime {
 			if topOfHour {
 				if bothFuture {
@@ -3068,12 +3076,10 @@ func mysqlValueHasClockDistanceMismatch(
 			} else if delta <= 60*time.Second {
 				return false
 			}
-			matchOpts := opts
-			matchOpts.IndexIncomplete = false
-			if _, _, pinned := opts.ClockZonePin.Pair(); !pinned {
-				matchOpts.ClockZonePin = nil
+			if hasTZ {
+				return true
 			}
-			if dynamicval.MatchTimestamp(unquoteSQLLiteral(rec), unquoteSQLLiteral(live), matchOpts) {
+			if dynamicval.MatchNaivePinnedOrDSTClockDistance(unquoteSQLLiteral(rec), unquoteSQLLiteral(live), opts.RecordedAt, now, opts.ClockZonePin, 60*time.Second) {
 				return false
 			}
 			return true
@@ -5847,8 +5853,11 @@ func pickMySQLClockDistanceMockWithOutside(
 		}
 
 		var firstUnservedPeriod *models.Mock
+		var firstUnservedPeriodPin *dynamicval.ClockZonePin
 		var firstServedExact *models.Mock
+		var firstServedExactPin *dynamicval.ClockZonePin
 		var firstServedPeriod *models.Mock
+		var firstServedPeriodPin *dynamicval.ClockZonePin
 		for i, m := range cands {
 			if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
 				return nil
@@ -5862,12 +5871,13 @@ func pickMySQLClockDistanceMockWithOutside(
 			if isOutsideWrite && (isMySQLOutsideMockUsed(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m)) {
 				continue
 			}
+			candOpts := baseOpts
+			candOpts.AppZone = mysqlAppZoneOf(ctx)
+			candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 			if isWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
 				if isMySQLOutsideMockUsed(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
 					continue
 				}
-				candOpts := baseOpts
-				candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 				if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, liveSQL, req, candOpts, true, true, true, nil) {
 					continue
 				}
@@ -5902,7 +5912,7 @@ func pickMySQLClockDistanceMockWithOutside(
 						continue
 					}
 					anyDiff = true
-					cOpts := baseOpts
+					cOpts := candOpts
 					cOpts.RecordedAt = m.Spec.ReqTimestampMock
 					if mysqlLiveValueKnownFromInbound(mockDb, cOpts, liveShape.literals[k]) {
 						allOK = false
@@ -5925,18 +5935,22 @@ func pickMySQLClockDistanceMockWithOutside(
 				if allOK && anyDiff {
 					if allExact {
 						if !isMySQLMockServedInReplay(mockDb, m.Name) {
+							baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 							return m
 						}
 						if !isWrite && firstServedExact == nil {
 							firstServedExact = m
+							firstServedExactPin = candOpts.ClockZonePin
 						}
 					} else {
 						if !isMySQLMockServedInReplay(mockDb, m.Name) {
 							if firstUnservedPeriod == nil {
 								firstUnservedPeriod = m
+								firstUnservedPeriodPin = candOpts.ClockZonePin
 							}
 						} else if !isWrite && firstServedPeriod == nil {
 							firstServedPeriod = m
+							firstServedPeriodPin = candOpts.ClockZonePin
 						}
 					}
 				}
@@ -5988,7 +6002,7 @@ func pickMySQLClockDistanceMockWithOutside(
 						allOK = false
 						break
 					}
-					cOpts := baseOpts
+					cOpts := candOpts
 					cOpts.RecordedAt = m.Spec.ReqTimestampMock
 					if mysqlLiveValueKnownFromInbound(mockDb, cOpts, ls) {
 						allOK = false
@@ -6011,28 +6025,37 @@ func pickMySQLClockDistanceMockWithOutside(
 				if allOK && anyDiff {
 					if allExact {
 						if !isMySQLMockServedInReplay(mockDb, m.Name) {
+							baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 							return m
 						}
 						if !isWrite && firstServedExact == nil {
 							firstServedExact = m
+							firstServedExactPin = candOpts.ClockZonePin
 						}
 					} else {
 						if !isMySQLMockServedInReplay(mockDb, m.Name) {
 							if firstUnservedPeriod == nil {
 								firstUnservedPeriod = m
+								firstUnservedPeriodPin = candOpts.ClockZonePin
 							}
 						} else if !isWrite && firstServedPeriod == nil {
 							firstServedPeriod = m
+							firstServedPeriodPin = candOpts.ClockZonePin
 						}
 					}
 				}
 			}
 		}
 		if firstUnservedPeriod != nil {
+			baseOpts.ClockZonePin.CommitFrom(firstUnservedPeriodPin)
 			return firstUnservedPeriod
 		}
 		if firstServedExact != nil {
+			baseOpts.ClockZonePin.CommitFrom(firstServedExactPin)
 			return firstServedExact
+		}
+		if firstServedPeriod != nil {
+			baseOpts.ClockZonePin.CommitFrom(firstServedPeriodPin)
 		}
 		return firstServedPeriod
 	}
@@ -6204,10 +6227,14 @@ func pickMySQLUnusedOwnMovedDateMock(
 		return nil
 	}
 	var firstPeriod *models.Mock
+	var firstPeriodPin *dynamicval.ClockZonePin
 	for i, m := range unusedOwn {
 		if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
 			return nil
 		}
+		candOpts := baseOpts
+		candOpts.AppZone = mysqlAppZoneOf(ctx)
+		candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		switch reqType {
 		case comQuery:
 			var expQuery *mysql.QueryPacket
@@ -6233,7 +6260,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 					continue
 				}
 				anyDiff = true
-				cOpts := baseOpts
+				cOpts := candOpts
 				cOpts.RecordedAt = m.Spec.ReqTimestampMock
 				if mysqlLiveValueKnownFromInbound(mockDb, cOpts, liveShape.literals[k]) {
 					allOK = false
@@ -6242,7 +6269,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 				if k < len(fnames.litCols) {
 					cOpts.FieldName = fnames.litCols[k]
 				}
-				if delta, isFull, _, _, okFull := mysqlClockOffsetDelta(recShape.literals[k], liveShape.literals[k], cOpts.RecordedAt, baseOpts.Now); okFull && isFull && delta <= 10*time.Second {
+				if delta, isFull, _, _, _, okFull := mysqlClockOffsetDelta(recShape.literals[k], liveShape.literals[k], cOpts.RecordedAt, baseOpts.Now); okFull && isFull && delta <= 10*time.Second {
 					anyFullTime = true
 				}
 				pk := mysqlSamePeriodKind(recShape.literals[k], liveShape.literals[k], cOpts.RecordedAt, baseOpts.Now)
@@ -6261,10 +6288,12 @@ func pickMySQLUnusedOwnMovedDateMock(
 			}
 			if allOK && anyDiff && (!requirePeriod || anyPeriod || (allExact && anyFullTime)) {
 				if allExact {
+					baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 					return m
 				}
 				if firstPeriod == nil {
 					firstPeriod = m
+					firstPeriodPin = candOpts.ClockZonePin
 				}
 			}
 		case comStmtExecute:
@@ -6313,7 +6342,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 					allOK = false
 					break
 				}
-				cOpts := baseOpts
+				cOpts := candOpts
 				cOpts.RecordedAt = m.Spec.ReqTimestampMock
 				if mysqlLiveValueKnownFromInbound(mockDb, cOpts, ls) {
 					allOK = false
@@ -6322,7 +6351,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 				if k < len(fnames.paramCols) {
 					cOpts.FieldName = fnames.paramCols[k]
 				}
-				if delta, isFull, _, _, okFull := mysqlClockOffsetDelta(rs, ls, cOpts.RecordedAt, baseOpts.Now); okFull && isFull && delta <= 10*time.Second {
+				if delta, isFull, _, _, _, okFull := mysqlClockOffsetDelta(rs, ls, cOpts.RecordedAt, baseOpts.Now); okFull && isFull && delta <= 10*time.Second {
 					anyFullTime = true
 				}
 				pk := mysqlSamePeriodKind(rs, ls, cOpts.RecordedAt, baseOpts.Now)
@@ -6341,13 +6370,18 @@ func pickMySQLUnusedOwnMovedDateMock(
 			}
 			if allOK && anyDiff && (!requirePeriod || anyPeriod || (allExact && anyFullTime)) {
 				if allExact {
+					baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 					return m
 				}
 				if firstPeriod == nil {
 					firstPeriod = m
+					firstPeriodPin = candOpts.ClockZonePin
 				}
 			}
 		}
+	}
+	if firstPeriod != nil {
+		baseOpts.ClockZonePin.CommitFrom(firstPeriodPin)
 	}
 	return firstPeriod
 }

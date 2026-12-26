@@ -321,6 +321,18 @@ type Options struct {
 	// not be refused by the outside-to-inside clock door.
 	IsNoisedField func(fieldPath string) bool
 
+	// IsNoisedFieldPair, when non-nil, reports whether the field at fieldPath
+	// with recorded/live values (recVal, liveVal) is covered by an explicit
+	// noise rule (including patterned keploy.yml entries where both values
+	// match) and must not be refused by the outside-to-inside clock door.
+	IsNoisedFieldPair func(fieldPath, recVal, liveVal string) bool
+
+	// AppZone, when non-nil, holds the application process's timezone location
+	// (e.g. from learn.ProcZoneOf(ctx)) so plain calendar dates and same-zone
+	// local timestamps are compared in the application's zone even when the
+	// proxy agent runs in UTC.
+	AppZone *time.Location
+
 	// ClockZonePin, when non-nil, holds the per-test-set pinned naive-datetime
 	// quarter-hour zone pair (z1, z2) shared across all protocols for a test
 	// set (wired automatically by integrations.DynamicValOptions).
@@ -6176,8 +6188,9 @@ afterCompactDateCheck:
 	// and multi-word (>= 5 words) free texts (never known as a whole; only
 	// their pieces are checked in Step 4).
 	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
+	inboundFieldLiveBlock := inboundFieldLive && !isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && (inboundFieldRec || inboundFieldLive || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bypassThreadPoolRecordedOnly && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
+		if !rotated && (inboundFieldRec || inboundFieldLiveBlock || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bypassThreadPoolRecordedOnly && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"

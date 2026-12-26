@@ -140,6 +140,7 @@ func isExpiryOrFutureClockFieldName(fieldName string) bool {
 		switch norm {
 		case "exp", "ttl", "until", "validuntil", "notafter",
 			"dueat", "duedate", "runat", "endat", "endsat",
+			"startat", "startsat", "beginat", "beginsat",
 			"expiresat", "expireat", "expiry", "deadline":
 			return true
 		}
@@ -174,7 +175,7 @@ func isExpiryOrFutureClockFieldName(fieldName string) bool {
 				if next == "run" {
 					return true
 				}
-			case "run", "end", "ends":
+			case "run", "end", "ends", "start", "starts", "begin", "begins":
 				if next == "at" {
 					return true
 				}
@@ -217,61 +218,10 @@ func nearestQuarterHourOffset(d, maxResidual time.Duration) (int, bool) {
 
 func isRealWorldQuarterHourOffset(qh int) bool {
 	switch qh {
-	case -48, -44, -40, -38, -36, -32, -28, -24, -20, -16, -14, -12, -8, -4,
+	case -48, -44, -40, -38, -36, -32, -28, -24, -20, -16, -14, -12, -10, -8, -4,
 		0, 4, 8, 12, 14, 16, 18, 20, 22, 23, 24, 26, 28, 32, 35, 36, 38,
 		40, 42, 44, 48, 51, 52, 55, 56:
 		return true
-	}
-	return false
-}
-
-// isNowClockFieldName reports whether fieldName denotes a "current event"
-// timestamp (such as created_at, updated_at, last_seen_at, heartbeat_at)
-// rather than a scheduled/future or generic timestamp, allowing two non-zero
-// real-world IANA zones (e.g. Asia/Kolkata -> America/New_York) to pin when
-// both values sit within 2 minutes of their shifted clocks.
-func isNowClockFieldName(fieldName string) bool {
-	if fieldName == "" || isExpiryOrFutureClockFieldName(fieldName) {
-		return false
-	}
-	leaf := leafFieldName(fieldName)
-	if leaf == "" {
-		return false
-	}
-	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
-		leaf = leaf[idx+1:]
-	}
-	if norm, ok := normalizeOutsideClockFieldKey(leaf); ok {
-		switch norm {
-		case "created", "createdat", "createdtime", "createdon", "createtime", "creationtime",
-			"updated", "updatedat", "updatedtime", "updatedon", "updatetime",
-			"modified", "modifiedat", "modifiedtime", "lastmodified", "lastmodifiedat",
-			"lastseen", "lastseenat", "seenat",
-			"heartbeat", "heartbeatat", "pingedat",
-			"loggedat", "recordedat", "capturedat", "emittedat", "sentat", "receivedat",
-			"checkedat", "syncedat", "lastsyncat", "lastsyncedat", "fetchedat", "polledat",
-			"refreshedat", "processedat", "observedat", "auditedat", "lockedat",
-			"finishedat", "completedat", "occurredat", "eventtime", "timestamp", "ts":
-			return true
-		}
-	}
-	words := splitIdentifierWords(leaf)
-	for i, w := range words {
-		switch w {
-		case "created", "updated", "modified", "heartbeat", "logged",
-			"recorded", "observed", "synced", "checked", "sent", "received",
-			"captured", "emitted", "audited", "locked", "finished", "completed",
-			"occurred", "timestamp":
-			return true
-		case "last":
-			if i+1 < len(words) && (words[i+1] == "seen" || words[i+1] == "sync" || words[i+1] == "synced" || words[i+1] == "modified") {
-				return true
-			}
-		case "seen":
-			if i+1 < len(words) && words[i+1] == "at" {
-				return true
-			}
-		}
 	}
 	return false
 }
@@ -308,7 +258,7 @@ func naiveClockZoneCandidateAllowedUnpinned(z1, z2 int, rWall, lWall, recAt, now
 	if matchNaiveDSTTransitionWithTol(rWall, lWall, recAt, now, dstTol) {
 		return true
 	}
-	if isRealWorldQuarterHourOffset(z1) && isRealWorldQuarterHourOffset(z2) && isNowClockFieldName(fieldName) {
+	if fieldName != "" && isRealWorldQuarterHourOffset(z1) && isRealWorldQuarterHourOffset(z2) && !isExpiryOrFutureClockFieldName(fieldName) {
 		rIn := time.Date(rWall.Year(), rWall.Month(), rWall.Day(), rWall.Hour(), rWall.Minute(), rWall.Second(), rWall.Nanosecond(), fixedQuarterHourZone(z1))
 		lIn := time.Date(lWall.Year(), lWall.Month(), lWall.Day(), lWall.Hour(), lWall.Minute(), lWall.Second(), lWall.Nanosecond(), fixedQuarterHourZone(z2))
 		if withinDuration(rIn.Sub(recAt), clockZoneSnapTol) && withinDuration(lIn.Sub(now), clockZoneSnapTol) {
@@ -375,11 +325,29 @@ func matchNaiveTimestampInZonePair(recVal, liveVal string, recAt, now time.Time,
 // (z1 == z2) always stay allowed without pinning or being blocked by a
 // cross-zone pin; when a cross-zone pair (pz1 != pz2) is pinned, any other
 // cross-zone pair is refused.
-func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time, origNowLoc *time.Location, tol time.Duration, fieldName string, pin *ClockZonePin) bool {
+func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time, origNowLoc, appZone *time.Location, tol time.Duration, fieldName string, pin *ClockZonePin) bool {
 	rWall, rFmt := parseTimestamp(recVal, time.UTC)
 	lWall, lFmt := parseTimestamp(liveVal, time.UTC)
 	if rFmt == tsFormatNone || rFmt != lFmt || hasExplicitDateTimeZone(rFmt) {
 		return false
+	}
+
+	blockNegativeUTCFallback := false
+	if appZone != nil {
+		recTime, rf := parseTimestamp(recVal, appZone)
+		liveTime, lf := parseTimestamp(liveVal, appZone)
+		if rf != tsFormatNone && rf == lf {
+			if rf == tsFormatCompactDateTime {
+				if matchParsedTimestamps(recTime, liveTime, rf, recAt, now, tol, fieldName) {
+					return true
+				}
+			} else if matchParsedTimestampsInZonePair(recTime, liveTime, rf, recAt, now, tol, fieldName) {
+				return true
+			}
+			if isExpiryOrFutureClockFieldName(fieldName) && recTime.Sub(recAt) > 0 && liveTime.Sub(now) > 0 {
+				blockNegativeUTCFallback = true
+			}
+		}
 	}
 
 	// Same-zone on both sides (z1 == z2) always stays allowed and never pins.
@@ -387,6 +355,9 @@ func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time
 		recTime, rf := parseTimestamp(recVal, loc)
 		liveTime, lf := parseTimestamp(liveVal, loc)
 		if rf == tsFormatNone || rf != lf {
+			continue
+		}
+		if blockNegativeUTCFallback && (recTime.Sub(recAt) < -tol || liveTime.Sub(now) < -tol) {
 			continue
 		}
 		if rf == tsFormatCompactDateTime {
@@ -409,14 +380,24 @@ func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time
 		return matchNaiveTimestampInZonePair(recVal, liveVal, recAt, now, tol, fieldName, pz1, pz2)
 	}
 
-	// Unpinned cross-zone or DST transition: expiry/future fields and
-	// off-clock exact grid buckets never pin.
-	if isExpiryOrFutureClockFieldName(fieldName) || isExactQuarterHourGridBucketOffClock(rWall, lWall, recAt, now) {
+	// Unpinned cross-zone or DST transition: expiry/future fields never pin,
+	// but a lone expiry or relative-offset timestamp (e.g. from=now-24h)
+	// across a real IANA DST shift stays allowed without pinning.
+	if isExpiryOrFutureClockFieldName(fieldName) {
+		if appZone == nil {
+			return matchNaiveDSTTransitionRelative(rWall, lWall, recAt, now, tol, fieldName)
+		}
+		return false
+	}
+	if isExactQuarterHourGridBucketOffClock(rWall, lWall, recAt, now) {
 		return false
 	}
 	z1, ok1 := nearestQuarterHourOffset(rWall.Sub(wallUTCClockWithNano(recAt.UTC())), clockZoneSnapTol)
 	z2, ok2 := nearestQuarterHourOffset(lWall.Sub(wallUTCClockWithNano(now.UTC())), clockZoneSnapTol)
 	if !ok1 || !ok2 || z1 == z2 {
+		if appZone == nil {
+			return matchNaiveDSTTransitionRelative(rWall, lWall, recAt, now, tol, fieldName)
+		}
 		return false
 	}
 	if !naiveClockZoneCandidateAllowedUnpinned(z1, z2, rWall, lWall, recAt, now, outsideClockTimeTolerance, fieldName) {
@@ -432,6 +413,28 @@ func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time
 	return true
 }
 
+// MatchNaivePinnedOrDSTClockDistance reports whether two naive (zoneless)
+// full date-time strings rec and live sit at the same clock distance within
+// strict symmetric tolerance tol under either an already-pinned cross-zone
+// pair on pin or a real IANA DST transition. Explicit-zone timestamps return
+// false, unpinned cross-zone shifts return false, and slow-call lag is never
+// applied.
+func MatchNaivePinnedOrDSTClockDistance(rec, live string, recAt, now time.Time, pin *ClockZonePin, tol time.Duration) bool {
+	if rec == "" || live == "" || recAt.IsZero() || now.IsZero() || tol < 0 {
+		return false
+	}
+	rTime, lTime, rFmt, lFmt, ok := parseCrossZoneFullDateTimePair(rec, live)
+	if !ok || hasExplicitDateTimeZone(rFmt) || hasExplicitDateTimeZone(lFmt) {
+		return false
+	}
+	rWall := time.Date(rTime.Year(), rTime.Month(), rTime.Day(), rTime.Hour(), rTime.Minute(), rTime.Second(), rTime.Nanosecond(), time.UTC)
+	lWall := time.Date(lTime.Year(), lTime.Month(), lTime.Day(), lTime.Hour(), lTime.Minute(), lTime.Second(), lTime.Nanosecond(), time.UTC)
+	if pz1, pz2, pinned := pin.Pair(); pinned {
+		return matchOutsideNaiveClockZonePinned(rWall, lWall, recAt, now, pz1, pz2, tol)
+	}
+	return matchNaiveDSTTransitionWithTol(rWall, lWall, recAt, now, tol)
+}
+
 func matchOutsideNaiveClockZonePinned(rWall, lWall, recAt, now time.Time, z1, z2 int, tol time.Duration) bool {
 	rLoc := fixedQuarterHourZone(z1)
 	lLoc := fixedQuarterHourZone(z2)
@@ -445,13 +448,22 @@ func matchOutsideNaiveClockZonePinned(rWall, lWall, recAt, now time.Time, z1, z2
 	return withinDuration(lOff-rOff, tol)
 }
 
-func matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recAt, now time.Time, fieldKey string, pin *ClockZonePin, tol time.Duration) bool {
-	if isExpiryOrFutureClockFieldName(fieldKey) || isExactQuarterHourGridBucketOffClock(rWall, lWall, recAt, now) {
+func matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recAt, now time.Time, fieldKey string, pin *ClockZonePin, appZone *time.Location, tol time.Duration) bool {
+	if isExpiryOrFutureClockFieldName(fieldKey) {
+		if appZone == nil {
+			return matchNaiveDSTTransitionRelative(rWall, lWall, recAt, now, tol, fieldKey)
+		}
+		return false
+	}
+	if isExactQuarterHourGridBucketOffClock(rWall, lWall, recAt, now) {
 		return false
 	}
 	z1, ok1 := nearestQuarterHourOffset(rWall.Sub(wallUTCClockWithNano(recAt.UTC())), clockZoneSnapTol)
 	z2, ok2 := nearestQuarterHourOffset(lWall.Sub(wallUTCClockWithNano(now.UTC())), clockZoneSnapTol)
 	if !ok1 || !ok2 || z1 == z2 {
+		if appZone == nil {
+			return matchNaiveDSTTransitionRelative(rWall, lWall, recAt, now, tol, fieldKey)
+		}
 		return false
 	}
 	if !naiveClockZoneCandidateAllowedUnpinned(z1, z2, rWall, lWall, recAt, now, tol, fieldKey) {
@@ -481,7 +493,7 @@ func TryPreScanNaiveClockZonePin(recorded string, recordedAt time.Time, live str
 	if len(recorded) > maxCrossZoneEmbeddedSpan || len(live) > maxCrossZoneEmbeddedSpan {
 		return false
 	}
-	if opts.FieldName != "" && isOutsideClockFieldNoised(opts, opts.FieldName, leafFieldName(opts.FieldName)) {
+	if opts.FieldName != "" && isOutsideClockFieldPairNoised(opts, opts.FieldName, leafFieldName(opts.FieldName), recorded, live) {
 		return false
 	}
 	if now.IsZero() {
@@ -492,10 +504,10 @@ func TryPreScanNaiveClockZonePin(recorded string, recordedAt time.Time, live str
 	if rNorm == lNorm {
 		return false
 	}
-	return tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm, recordedAt, now, opts.FieldName, opts.ClockZonePin)
+	return tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm, recordedAt, now, opts.FieldName, opts.ClockZonePin, opts.AppZone)
 }
 
-func tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm string, recordedAt, now time.Time, fieldKey string, pin *ClockZonePin) bool {
+func tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm string, recordedAt, now time.Time, fieldKey string, pin *ClockZonePin, appZone *time.Location) bool {
 	if pin == nil || rNorm == "" || lNorm == "" || rNorm == lNorm ||
 		len(rNorm) > maxCrossZoneEmbeddedSpan || len(lNorm) > maxCrossZoneEmbeddedSpan {
 		return false
@@ -512,6 +524,17 @@ func tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm string, recordedAt, now tim
 	if matchOutsideWallGrid(rWall, lWall, recordedAt, now) {
 		return false
 	}
+	if appZone != nil {
+		rIn := time.Date(rWall.Year(), rWall.Month(), rWall.Day(), rWall.Hour(), rWall.Minute(), rWall.Second(), rWall.Nanosecond(), appZone)
+		lIn := time.Date(lWall.Year(), lWall.Month(), lWall.Day(), lWall.Hour(), lWall.Minute(), lWall.Second(), lWall.Nanosecond(), appZone)
+		rOff := rIn.Sub(recordedAt)
+		lOff := lIn.Sub(now)
+		if withinDuration(rOff, MaxRelativeTimeOffset) &&
+			withinDuration(lOff, MaxRelativeTimeOffset) &&
+			withinDuration(lOff-rOff, outsideClockTimeTolerance) {
+			return false
+		}
+	}
 	if forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 		rClock := time.Date(recT.Year(), recT.Month(), recT.Day(), recT.Hour(), recT.Minute(), recT.Second(), recT.Nanosecond(), time.UTC)
 		lClock := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), liveT.Hour(), liveT.Minute(), liveT.Second(), liveT.Nanosecond(), time.UTC)
@@ -523,7 +546,7 @@ func tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm string, recordedAt, now tim
 	}) {
 		return false
 	}
-	if matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, pin, outsideClockTimeTolerance) {
+	if matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, pin, appZone, outsideClockTimeTolerance) {
 		_, _, pinned := pin.Pair()
 		return pinned
 	}

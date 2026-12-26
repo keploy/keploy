@@ -127,7 +127,7 @@ func OutsideToInsideClockMismatchWithOptions(recorded string, recordedAt time.Ti
 	if len(recorded) > maxOutsideClockLen || len(live) > maxOutsideClockLen {
 		return false
 	}
-	if opts.FieldName != "" && isOutsideClockFieldNoised(opts, opts.FieldName, leafFieldName(opts.FieldName)) {
+	if opts.FieldName != "" && isOutsideClockFieldPairNoised(opts, opts.FieldName, leafFieldName(opts.FieldName), recorded, live) {
 		return false
 	}
 	if now.IsZero() {
@@ -156,7 +156,7 @@ func outsideToInsideClockMismatchOne(recorded string, recordedAt time.Time, live
 	if len(recorded) > maxOutsideClockLen || len(live) > maxOutsideClockLen {
 		return false
 	}
-	if opts.FieldName != "" && isOutsideClockFieldNoised(opts, opts.FieldName, leafFieldName(opts.FieldName)) {
+	if opts.FieldName != "" && isOutsideClockFieldPairNoised(opts, opts.FieldName, leafFieldName(opts.FieldName), recorded, live) {
 		return false
 	}
 	if now.IsZero() {
@@ -210,6 +210,43 @@ func isOutsideClockFieldNoised(opts Options, fieldPath, leafKey string) bool {
 		return true
 	}
 	return false
+}
+
+func isOutsideClockFieldPairNoised(opts Options, fieldPath, leafKey, recVal, liveVal string) bool {
+	if isOutsideClockFieldNoised(opts, fieldPath, leafKey) {
+		return true
+	}
+	if opts.IsNoisedFieldPair == nil || (recVal == "" && liveVal == "") {
+		return false
+	}
+	if fieldPath != "" {
+		if opts.IsNoisedFieldPair(fieldPath, recVal, liveVal) {
+			return true
+		}
+		if !strings.HasPrefix(fieldPath, "body.") && opts.IsNoisedFieldPair("body."+fieldPath, recVal, liveVal) {
+			return true
+		}
+		return false
+	}
+	if leafKey != "" && opts.IsNoisedFieldPair(leafKey, recVal, liveVal) {
+		return true
+	}
+	return false
+}
+
+func outsideClockJSONScalarPair(rChild, lChild any) (string, string, bool) {
+	switch rv := rChild.(type) {
+	case string:
+		lv, ok := lChild.(string)
+		return rv, lv, ok
+	case json.Number:
+		lv, ok := lChild.(json.Number)
+		if !ok {
+			return "", "", false
+		}
+		return rv.String(), lv.String(), true
+	}
+	return "", "", false
 }
 
 // OutsideToInsideClockMismatchAny reports whether any aligned positional
@@ -496,7 +533,8 @@ func matchEmbeddedOutsideClock(recorded string, recordedAt time.Time, live strin
 				skipDuration = hasDurationPrefix(recorded[:start])
 				fieldKey, _ = extractPrefixFieldKey(recorded[:start])
 			}
-			if m, ok := checkOutsideClockTokenPair(rSpan, lSpan, recordedAt, now, allowBareHour, startKind, skipDuration, fieldKey, opts, false); ok {
+			allowUnpinned := sufLen == 0 && start > 0 && recorded[start-1] == '=' && fieldKey != "" && start == len(fieldKey)+1
+			if m, ok := checkOutsideClockTokenPair(rSpan, lSpan, recordedAt, now, allowBareHour, startKind, skipDuration, fieldKey, opts, allowUnpinned); ok {
 				return m, true
 			}
 		}
@@ -516,7 +554,7 @@ func isInvalidExtraDateFormHourAt(s string, start int) bool {
 }
 
 func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, allowBareHour bool, startKind processStartKind, skipDuration bool, fieldKey string, opts Options, allowUnpinnedZonePin bool) (mismatch, parsed bool) {
-	if fieldKey != "" && isOutsideClockFieldNoised(opts, fieldKey, leafFieldName(fieldKey)) {
+	if fieldKey != "" && isOutsideClockFieldPairNoised(opts, fieldKey, leafFieldName(fieldKey), rec, live) {
 		return false, true
 	}
 	// 1. Minute-precision date-hour-minute.
@@ -1148,6 +1186,21 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 	if matchOutsideWallGrid(rWall, lWall, recordedAt, now) {
 		return true
 	}
+	blockNegativeUTCFallback := false
+	if opts.AppZone != nil && !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
+		rInApp := time.Date(rWall.Year(), rWall.Month(), rWall.Day(), rWall.Hour(), rWall.Minute(), rWall.Second(), rWall.Nanosecond(), opts.AppZone)
+		lInApp := time.Date(lWall.Year(), lWall.Month(), lWall.Day(), lWall.Hour(), lWall.Minute(), lWall.Second(), lWall.Nanosecond(), opts.AppZone)
+		rOffApp := rInApp.Sub(recordedAt)
+		lOffApp := lInApp.Sub(now)
+		if withinDuration(rOffApp, MaxRelativeTimeOffset) &&
+			withinDuration(lOffApp, MaxRelativeTimeOffset) &&
+			withinDuration(lOffApp-rOffApp, outsideClockTimeTolerance) {
+			return true
+		}
+		if isExpiryOrFutureClockFieldName(fieldKey) && rOffApp > 0 && lOffApp > 0 {
+			blockNegativeUTCFallback = true
+		}
+	}
 	if forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 		rClock := time.Date(recT.Year(), recT.Month(), recT.Day(), recT.Hour(), recT.Minute(), recT.Second(), recT.Nanosecond(), time.UTC)
 		lClock := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), liveT.Hour(), liveT.Minute(), liveT.Second(), liveT.Nanosecond(), time.UTC)
@@ -1156,6 +1209,9 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 		}
 		rOff := rWall.Sub(rClock)
 		lOff := lWall.Sub(lClock)
+		if blockNegativeUTCFallback && (rOff < -outsideClockTimeTolerance || lOff < -outsideClockTimeTolerance) {
+			return false
+		}
 		if !withinDuration(rOff, MaxRelativeTimeOffset) || !withinDuration(lOff, MaxRelativeTimeOffset) {
 			return false
 		}
@@ -1168,9 +1224,11 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 			return matchOutsideNaiveClockZonePinned(rWall, lWall, recordedAt, now, pz1, pz2, outsideClockTimeTolerance)
 		}
 		if allowUnpinnedZonePin && opts.ClockZonePin != nil {
-			return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, outsideClockTimeTolerance)
+			return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, opts.AppZone, outsideClockTimeTolerance)
 		}
-		return matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now, outsideClockTimeTolerance)
+		if opts.AppZone == nil {
+			return matchNaiveDSTTransitionRelative(rWall, lWall, recordedAt, now, outsideClockTimeTolerance, fieldKey)
+		}
 	}
 	return false
 }
@@ -1233,6 +1291,46 @@ func matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now time.Time, tol
 		if withinDuration(rOff, tol) &&
 			withinDuration(lOff, tol) &&
 			withinDuration(lOff-rOff, tol) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchNaiveDSTTransitionRelative reports whether zone-less wall datetimes
+// rWall and lWall sit at the same relative clock offset (within tol, up to
+// MaxRelativeTimeOffset) in a real IANA timezone across an actual +/-1h DST
+// transition between recordedAt and now (e.g. lone expiresAt=+1h or
+// from=now-24h across EDT->EST). For expiry/future fields, pairs that already
+// look like a positive future UTC expiry with a changed TTL (rOffUTC > 0 &&
+// lOffUTC > 0) stay refused so UTC expiry extensions across winter->summer
+// never alias a European DST zone.
+func matchNaiveDSTTransitionRelative(rWall, lWall, recordedAt, now time.Time, tol time.Duration, fieldKey string) bool {
+	if isExpiryOrFutureClockFieldName(fieldKey) {
+		rOffUTC := rWall.Sub(wallUTCClockWithNano(recordedAt.UTC()))
+		lOffUTC := lWall.Sub(wallUTCClockWithNano(now.UTC()))
+		if rOffUTC > 0 && lOffUTC > 0 {
+			return false
+		}
+	}
+	for _, loc := range loadOutsideNaiveDSTZones() {
+		_, offRec := recordedAt.In(loc).Zone()
+		_, offNow := now.In(loc).Zone()
+		diff := offNow - offRec
+		if diff != 3600 && diff != -3600 {
+			continue
+		}
+		rInLoc := time.Date(rWall.Year(), rWall.Month(), rWall.Day(), rWall.Hour(), rWall.Minute(), rWall.Second(), rWall.Nanosecond(), loc)
+		lInLoc := time.Date(lWall.Year(), lWall.Month(), lWall.Day(), lWall.Hour(), lWall.Minute(), lWall.Second(), lWall.Nanosecond(), loc)
+		rOff := rInLoc.Sub(recordedAt)
+		lOff := lInLoc.Sub(now)
+		if !withinDuration(rOff, MaxRelativeTimeOffset) || !withinDuration(lOff, MaxRelativeTimeOffset) {
+			continue
+		}
+		if isExpiryOrFutureClockFieldName(fieldKey) && (rOff <= 0 || lOff <= 0) {
+			continue
+		}
+		if withinDuration(lOff-rOff, tol) {
 			return true
 		}
 	}
@@ -2021,6 +2119,23 @@ func matchOutsideClockEpoch(rTime, lTime, recordedAt, now time.Time) bool {
 	return withinDuration(lOff-rOff, outsideClockTimeTolerance)
 }
 
+func matchOutsideCalendarDayWithOpts(rDate, lDate, recordedAt, now time.Time, opts Options) bool {
+	if matchOutsideCalendarDay(rDate, lDate, recordedAt, now) {
+		return true
+	}
+	if opts.AppZone != nil {
+		if matchOutsideCalendarDay(rDate, lDate, recordedAt.In(opts.AppZone), now.In(opts.AppZone)) {
+			return true
+		}
+	}
+	if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {
+		if matchOutsideCalendarDay(rDate, lDate, recordedAt.In(fixedQuarterHourZone(pz1)), now.In(fixedQuarterHourZone(pz2))) {
+			return true
+		}
+	}
+	return false
+}
+
 func checkOutsideCalendarDatePair(rec, live string, recordedAt, now time.Time, opts Options) (mismatch, parsed bool) {
 	anyClockNear := false
 
@@ -2034,7 +2149,7 @@ func checkOutsideCalendarDatePair(rec, live string, recordedAt, now time.Time, o
 				if opts.HasInboundDay != nil && opts.HasInboundDay(lDate.Year(), int(lDate.Month()), lDate.Day()) {
 					return true, true
 				}
-				if matchOutsideCalendarDay(rDate, lDate, recordedAt, now) {
+				if matchOutsideCalendarDayWithOpts(rDate, lDate, recordedAt, now, opts) {
 					return false, true
 				}
 				if isCalendarDayClockNear(rDate, lDate, recordedAt, now) {
@@ -2054,7 +2169,7 @@ func checkOutsideCalendarDatePair(rec, live string, recordedAt, now time.Time, o
 				if opts.HasInboundDay != nil && opts.HasInboundDay(lDate.Year(), int(lDate.Month()), lDate.Day()) {
 					return true, true
 				}
-				if matchOutsideCalendarDay(rDate, lDate, recordedAt, now) {
+				if matchOutsideCalendarDayWithOpts(rDate, lDate, recordedAt, now, opts) {
 					return false, true
 				}
 				if isCalendarDayClockNear(rDate, lDate, recordedAt, now) {
@@ -2074,7 +2189,7 @@ func checkOutsideCalendarDatePair(rec, live string, recordedAt, now time.Time, o
 				if opts.HasInboundDay != nil && opts.HasInboundDay(lDate.Year(), int(lDate.Month()), lDate.Day()) {
 					return true, true
 				}
-				if matchOutsideCalendarDay(rDate, lDate, recordedAt, now) {
+				if matchOutsideCalendarDayWithOpts(rDate, lDate, recordedAt, now, opts) {
 					return false, true
 				}
 				if isCalendarDayClockNear(rDate, lDate, recordedAt, now) {
@@ -2090,7 +2205,7 @@ func checkOutsideCalendarDatePair(rec, live string, recordedAt, now time.Time, o
 			if opts.HasInboundDay != nil && opts.HasInboundDay(lDate.Year(), int(lDate.Month()), lDate.Day()) {
 				return true, true
 			}
-			if matchOutsideCalendarDay(rDate, lDate, recordedAt, now) {
+			if matchOutsideCalendarDayWithOpts(rDate, lDate, recordedAt, now, opts) {
 				return false, true
 			}
 			if isCalendarDayClockNear(rDate, lDate, recordedAt, now) {
@@ -2183,16 +2298,19 @@ func preScanOutsideClockJSONZonePin(recVal, liveVal any, recordedAt, now time.Ti
 		if !ok || rv == lv {
 			return false
 		}
+		fieldKey := jsonPath
+		if fieldKey == "" {
+			fieldKey = key
+		}
+		if isOutsideClockFieldPairNoised(opts, fieldKey, key, rv, lv) {
+			return false
+		}
 		rNorm := unescapeOutsideClockPercent(rv)
 		lNorm := unescapeOutsideClockPercent(lv)
 		if rNorm == lNorm {
 			return false
 		}
-		fieldKey := jsonPath
-		if fieldKey == "" {
-			fieldKey = key
-		}
-		return tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm, recordedAt, now, fieldKey, opts.ClockZonePin)
+		return tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm, recordedAt, now, fieldKey, opts.ClockZonePin, opts.AppZone)
 	}
 	return false
 }
@@ -2360,6 +2478,13 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key, j
 		if !ok || rv == lv {
 			return false
 		}
+		fieldKey := jsonPath
+		if fieldKey == "" {
+			fieldKey = key
+		}
+		if isOutsideClockFieldPairNoised(opts, fieldKey, key, rv, lv) {
+			return false
+		}
 		rNorm := unescapeOutsideClockPercent(rv)
 		lNorm := unescapeOutsideClockPercent(lv)
 		if rNorm == lNorm {
@@ -2368,10 +2493,6 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key, j
 		allowBareHour := isNumericHourFieldKey(key)
 		startKind := processStartKeyKind(key)
 		skipDuration := isDurationFieldKey(key)
-		fieldKey := jsonPath
-		if fieldKey == "" {
-			fieldKey = key
-		}
 		if m, parsed := matchOutsideClockLeaf(rNorm, recordedAt, lNorm, now, allowBareHour, startKind, skipDuration, fieldKey, opts); parsed {
 			return m
 		}
@@ -2383,6 +2504,13 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key, j
 		}
 		rs, ls := rv.String(), lv.String()
 		if rs == ls {
+			return false
+		}
+		fieldKey := jsonPath
+		if fieldKey == "" {
+			fieldKey = key
+		}
+		if isOutsideClockFieldPairNoised(opts, fieldKey, key, rs, ls) {
 			return false
 		}
 		if isNumericHourFieldKey(key) {
@@ -2762,6 +2890,9 @@ func rollingObjectDateBoundKeys(rv, lv map[string]any, recordedAt, now time.Time
 			childPath = jsonPath + "." + k
 		}
 		if isOutsideClockFieldNoised(opts, childPath, k) {
+			continue
+		}
+		if rStr, lStr, ok := outsideClockJSONScalarPair(rChild, lChild); ok && isOutsideClockFieldPairNoised(opts, childPath, k, rStr, lStr) {
 			continue
 		}
 		liveRaw, nonInbound, equal, ok := parseObjectDateBoundField(rChild, lChild, recordedAt, now, opts)

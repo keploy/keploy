@@ -491,8 +491,10 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				nextUnused := h.selectNextUnusedAppMadeRepeatMock(ctx, prevRead.rec, pool, own, mockDb, n)
 				if nextUnused != nil {
 					baseOpts, _, _ := httpDynamicValOptions(mockDb)
+					baseOpts.AppZone = httpAppZoneOf(ctx)
 					evalOpts := baseOpts
 					evalOpts.RecordedAt = recordedTimestampOf(nextUnused)
+					evalOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 					bindings := bindingStore.snapshot(testStamp)
 					var livePath, liveRawQuery string
 					var liveQuery url.Values
@@ -516,6 +518,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 							return nil, nil, true, nil
 						}
 						if servedNext != nil {
+							baseOpts.ClockZonePin.CommitFrom(evalOpts.ClockZonePin)
 							if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
 								if prevRead.rec != nil && (prevRead.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate || prevRead.rec.TestModeInfo.Consume == models.ConsumeReuse) {
 									pk := servedKeyFor(prevRead.rec, own != nil && own(prevRead.rec))
@@ -848,7 +851,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 			}
 		}
 	}
-	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb, n)
+	fits, outsidePins := filterOutsideToInsideClockFitsWithPins(ctx, input, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
@@ -1101,6 +1104,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	if commit != nil {
 		commit()
 	}
+	commitOutsideClockPinForServed(mockDb, outsidePins, picked)
 	if picked != nil && picked.TestModeInfo.Lifetime == models.LifetimePerTest && picked.TestModeInfo.Consume == models.ConsumeCursorSaturate {
 		if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
 			mk := "http-login-served:" + picked.Name

@@ -93,7 +93,7 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 		if opts.ClockWindow > 0 && opts.ClockWindow < tol {
 			tol = opts.ClockWindow
 		}
-		return matchNaiveTimestampWithZonePin(recVal, liveVal, opts.RecordedAt, now, origNowLoc, tol, opts.FieldName, opts.ClockZonePin)
+		return matchNaiveTimestampWithZonePin(recVal, liveVal, opts.RecordedAt, now, origNowLoc, opts.AppZone, tol, opts.FieldName, opts.ClockZonePin)
 	}
 	return matchTimestampFixedOffset(recVal, liveVal, opts)
 }
@@ -132,7 +132,13 @@ func matchTimestampFixedOffset(recVal, liveVal string, opts Options) bool {
 		if recDK != liveDK {
 			return false
 		}
-		return isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, origNowLoc)
+		if isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, origNowLoc) {
+			return true
+		}
+		if opts.AppZone != nil {
+			return isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, opts.AppZone)
+		}
+		return false
 	}
 	if matched, handled := matchExtraDateFormTimestamp(recVal, liveVal, opts.RecordedAt, now, origNowLoc); handled {
 		return matched
@@ -2578,6 +2584,9 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 				if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
 					return true
 				}
+				if opts.AppZone != nil && sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, opts.AppZone, 400) {
+					return true
+				}
 			}
 		}
 	}
@@ -2626,12 +2635,15 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 	if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
 		return true
 	}
+	if opts.AppZone != nil && sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, opts.AppZone, 400) {
+		return true
+	}
 	if !hasExplicitDateTimeZone(recFmt) && !hasExplicitDateTimeZone(liveFmt) {
 		tol := DefaultOffsetTolerance
 		if opts.ClockWindow > 0 && opts.ClockWindow < tol {
 			tol = opts.ClockWindow
 		}
-		if matchNaiveTimestampWithZonePin(recorded, live, opts.RecordedAt, now, origNowLoc, tol, opts.FieldName, opts.ClockZonePin) {
+		if matchNaiveTimestampWithZonePin(recorded, live, opts.RecordedAt, now, origNowLoc, opts.AppZone, tol, opts.FieldName, opts.ClockZonePin) {
 			return true
 		}
 		if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {

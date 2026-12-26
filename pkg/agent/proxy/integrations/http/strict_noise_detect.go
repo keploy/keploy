@@ -84,6 +84,7 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
+		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		detected, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts)
 		if !ok {
 			continue
@@ -495,7 +496,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 	if len(sameHostFits) > 0 {
 		fits = sameHostFits
 	}
-	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb, n)
+	fits, outsidePins := filterOutsideToInsideClockFitsWithPins(ctx, input, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
@@ -556,6 +557,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
+		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		_, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts)
 		return ok
 	}
@@ -695,6 +697,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 	if commit != nil {
 		commit()
 	}
+	commitOutsideClockPinForServed(mockDb, outsidePins, picked)
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
 	}
