@@ -378,6 +378,9 @@ func TestDurationText_CounterRow2_SettingColumnsAndPrefixes(t *testing.T) {
 		{"col_default_ttl_s", "default_ttl", "30 s", "60 s"},
 		{"col_default_ttl_seconds", "default_ttl", "30 seconds", "60 seconds"},
 		{"json_limit_key", "payload", `{"limit":"10 ms"}`, `{"limit":"20 ms"}`},
+		{"text_prefix_timeout_eq", "rule", "timeout=100ms", "timeout=300ms"},
+		{"text_prefix_timeout_colon", "rule", "timeout: 100 ms", "timeout: 300 ms"},
+		{"text_prefix_query_timeout_eq", "cfg", "query_timeout=100ms", "query_timeout=300ms"},
 	}
 
 	for _, tc := range refusedCases {
@@ -438,6 +441,7 @@ func TestDurationText_CounterRow2_SettingColumnsAndPrefixes(t *testing.T) {
 		{"text_exceeded_threshold_alert", "note", "exceeded threshold (812 ms)", "exceeded threshold (790 ms)"},
 		{"text_over_limit_snake_alert", "note", "over_limit: 812 ms", "over_limit: 790 ms"},
 		{"text_exceeded_threshold_hyphen_alert", "note", "exceeded-threshold: 812 ms", "exceeded-threshold: 790 ms"},
+		{"text_exceeded_timeout_alert", "note", "Request exceeded timeout: 5003 ms", "Request exceeded timeout: 5001 ms"},
 	}
 
 	for _, tc := range telemetryMeasured {
