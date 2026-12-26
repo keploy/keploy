@@ -3849,7 +3849,21 @@ func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
 		}
 		v.notBefore.Store(notBefore.UnixNano())
 	}
-	wasPreSend := v.preSend.Swap(false)
+	wasPreSend := v.preSend.Load()
+	if wasPreSend {
+		// Bracket the pre-send -> open-test flip with the outside-pool seqlock
+		// and pre/post revision bumps so no concurrent reader can cache a torn
+		// (preSendPool, open-test rev) or (open-test view, preSend rev) pair.
+		m.outsidePoolSwapping.Add(1)
+		m.bumpOutsidePoolRevision()
+		m.bumpViewAll()
+		m.bumpExistingViewKinds()
+		v.preSend.Store(false)
+		m.bumpOutsidePoolRevision()
+		m.bumpViewAll()
+		m.bumpExistingViewKinds()
+		m.outsidePoolSwapping.Add(-1)
+	}
 	var reclaimed []string
 	if !notBefore.IsZero() && len(v.consumedAt) == len(v.owned) {
 		epoch := v.installed.Epoch
@@ -4936,7 +4950,8 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	m.lockRound()
 	r := &m.exact.round
 	r.boundary("a view was installed")
-	v.atAppStart = v.test == "" && !m.exact.fired.Load()
+	wasFired := m.exact.fired.Load()
+	v.atAppStart = v.test == "" && !wasFired
 	v.round = r.gen
 	v.installed = integrations.RoundAt{Epoch: m.stagingEpoch.Load(), Gen: r.gen, Bounds: r.bounds}
 	m.exact.shared.of(v, w, m.background.Load().at(v.installed.Epoch))
@@ -4954,7 +4969,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		psp.bg, psp.workerOrder = v.bg, v.workerOrder
 		psp.round, psp.installed = v.round, v.installed
 		psp.scope, psp.scoped = v.scope, v.scoped
-		psp.atAppStart = !m.exact.fired.Load()
+		psp.atAppStart = !wasFired
 		if len(psp.owned) > 0 {
 			psp.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", psp.owned, nil)
 		}
@@ -4972,20 +4987,29 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		m.openTestCursors(v.gen)
 	}
 	m.exact.piiMaskedServed.Store(false)
-	if v.test == "" {
+	swapOutside := v.test == "" || v.preSendPool != nil
+	if swapOutside {
 		// Bracket the view swap with a non-cacheable seqlock
 		// (outsidePoolSwapping -> RestagedGeneration) and pre/post bumps so no
 		// concurrent reader can cache a torn view/revision pair in the swap
 		// window or reuse the previous gap's revision once v is visible.
 		m.outsidePoolSwapping.Add(1)
 		m.bumpOutsidePoolRevision()
+		if v.preSendPool != nil {
+			m.bumpViewAll()
+			m.bumpExistingViewKinds()
+		}
 		if m.exact.onMidOutsideSwap != nil {
 			m.exact.onMidOutsideSwap()
 		}
 	}
 	prev := m.exact.view.Swap(v)
-	if v.test == "" {
+	if swapOutside {
 		m.bumpOutsidePoolRevision()
+		if v.preSendPool != nil {
+			m.bumpViewAll()
+			m.bumpExistingViewKinds()
+		}
 		m.outsidePoolSwapping.Add(-1)
 	}
 	var stoodIn []*models.Mock
