@@ -309,8 +309,11 @@ func (g *strictGate) shapeNoise() map[string][]string {
 }
 
 func (g *strictGate) mockWithShapeNoise(mock *models.Mock) *models.Mock {
+	if mock == nil {
+		return nil
+	}
 	shapeNoise := g.shapeNoise()
-	if mock == nil || len(shapeNoise) == 0 {
+	if len(shapeNoise) == 0 {
 		return mock
 	}
 	if len(mock.Spec.ReqBodyNoise) == 0 {

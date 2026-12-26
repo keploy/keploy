@@ -5,8 +5,10 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -44,7 +46,7 @@ func mysqlPureOKReceipt(m *models.Mock) (*mysql.OKPacket, bool) {
 }
 
 func mysqlMockMatchesLiveWHO(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext) bool {
-	return !mysqlOwnAuthIsOtherKnown(mockDb, m, decodeCtx)
+	return !mysqlOwnAuthRefusalKnown(mockDb, m, decodeCtx)
 }
 
 type mysqlBgWriteShapeKey struct {
@@ -55,10 +57,15 @@ type mysqlBgWriteShapeKey struct {
 
 type mysqlBgWriteIndexSlot struct{}
 
+type mysqlBgWriteBuildFlight struct {
+	done chan struct{}
+}
+
 type mysqlBgWriteIndex struct {
 	mu          sync.Mutex
 	setKey      uint64
 	built       bool
+	inFlight    map[uint64]*mysqlBgWriteBuildFlight
 	byShape     map[mysqlBgWriteShapeKey][]*models.Mock
 	bgWordSkels map[mysqlBgWriteShapeKey]map[string]struct{}
 	usedSeq     map[string]uint64
@@ -74,18 +81,36 @@ func (idx *mysqlBgWriteIndex) resetLocked() {
 	idx.setKey = 0
 }
 
-func (idx *mysqlBgWriteIndex) armWhenRestaged(mockDb integrations.MockMemDb, armedKey uint64) {
+func (idx *mysqlBgWriteIndex) invalidateIfStale(target integrations.MockMemDb) bool {
+	curKey := mysqlNoticeSetKey(target)
+	idx.mu.Lock()
+	if !idx.built {
+		idx.mu.Unlock()
+		return true
+	}
+	if curKey == 0 || !integrations.KeptGeneration(curKey) || curKey != idx.setKey {
+		idx.resetLocked()
+		idx.mu.Unlock()
+		return true
+	}
+	idx.mu.Unlock()
+	return false
+}
+
+func (idx *mysqlBgWriteIndex) armWhenRestaged(mockDb integrations.MockMemDb, _ uint64) {
 	target := unwrapMySQLRootMockDb(mockDb)
 	if target == nil {
 		return
 	}
+	var inArm atomic.Bool
+	inArm.Store(true)
 	integrations.WhenRestaged(target, mysqlBgWriteIndexSlot{}, func() {
-		idx.mu.Lock()
-		if idx.setKey == armedKey {
-			idx.resetLocked()
+		if !idx.invalidateIfStale(target) && !inArm.Load() {
+			idx.armWhenRestaged(target, 0)
 		}
-		idx.mu.Unlock()
 	})
+	inArm.Store(false)
+	idx.invalidateIfStale(target)
 }
 
 func getMySQLBgWriteIndex(mockDb integrations.MockMemDb) *mysqlBgWriteIndex {
@@ -253,18 +278,51 @@ func noticeMySQLBgWriteShapeOnce(logger *zap.Logger, mockDb integrations.MockMem
 }
 
 func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integrations.MockMemDb, gate *strictGate) map[mysqlBgWriteShapeKey][]*models.Mock {
-	setKey := mysqlNoticeSetKey(mockDb)
-	idx.mu.Lock()
-	if idx.built && (setKey == 0 || idx.setKey == setKey) {
-		byShape := idx.byShape
-		idx.mu.Unlock()
-		return byShape
-	}
-	idx.mu.Unlock()
-
 	rootDb := unwrapMySQLRootMockDb(mockDb)
 	if rootDb == nil {
 		rootDb = mockDb
+	}
+	setKey := mysqlNoticeSetKey(rootDb)
+	cacheable := setKey != 0 && integrations.KeptGeneration(setKey)
+	for {
+		idx.mu.Lock()
+		if idx.built && ((setKey == 0 && idx.setKey == 0) || (cacheable && idx.setKey == setKey)) {
+			byShape := idx.byShape
+			idx.mu.Unlock()
+			return byShape
+		}
+		if cacheable {
+			if f, waiting := idx.inFlight[setKey]; waiting {
+				idx.mu.Unlock()
+				if ctx == nil {
+					<-f.done
+				} else {
+					select {
+					case <-f.done:
+					case <-ctx.Done():
+						return nil
+					}
+				}
+				continue
+			}
+			if idx.inFlight == nil {
+				idx.inFlight = make(map[uint64]*mysqlBgWriteBuildFlight, 2)
+			}
+			f := &mysqlBgWriteBuildFlight{done: make(chan struct{})}
+			idx.inFlight[setKey] = f
+			idx.mu.Unlock()
+			defer func(key uint64, fl *mysqlBgWriteBuildFlight) {
+				idx.mu.Lock()
+				if cur, ok := idx.inFlight[key]; ok && cur == fl {
+					delete(idx.inFlight, key)
+				}
+				close(fl.done)
+				idx.mu.Unlock()
+			}(setKey, f)
+			break
+		}
+		idx.mu.Unlock()
+		break
 	}
 	seenName := make(map[string]struct{}, 32)
 	seenPtr := make(map[*models.Mock]struct{}, 32)
@@ -345,6 +403,10 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 		})
 	}
 
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+
 	bgWordSkels := make(map[mysqlBgWriteShapeKey]map[string]struct{}, len(byShape))
 	for k := range byShape {
 		list := byShape[k]
@@ -402,16 +464,16 @@ func (idx *mysqlBgWriteIndex) wordSkeletonsFor(
 	return skels
 }
 
-// pickMySQLInTestBackgroundWrite handles background writes arriving during an
-// open test when at least two recordings of the same shape belong to no test
-// and all their answers are equal apart from MySQL receipt fields (Warnings,
-// StatusFlags) with LastInsertID == 0. Selection order:
-//  1. open test's own unused recording of this shape (consume=true),
-//  2. unused recording of no test in recorded order (consume=true if shown in
-//     cands, else consume=false),
-//  3. used recording of no test that was used longest ago (LRU, consume=false).
-//
-// Never serves a recording of another test.
+func (idx *mysqlBgWriteIndex) hasShape(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	key mysqlBgWriteShapeKey,
+) bool {
+	byShape := idx.ensureBuilt(ctx, mockDb, gate)
+	return len(byShape[key]) > 0
+}
+
 // mysqlBgWriteFixedSlotsFit verifies that:
 //  1. Every literal/parameter slot that is constant across ALL outside
 //     recordings of this shape either equals the live value OR is a dynamic
@@ -714,4 +776,117 @@ func pickMySQLInTestBackgroundWrite(
 	}
 	emitNotice(chosen)
 	return chosen, shouldConsume
+}
+
+// tryMySQLInTestExactGapWrite resolves the race where an overlapping gap write
+// runs slightly late into the next open test's window and consumes that test's
+// own exact write mock, leaving the test's own identical write facing an empty
+// per-test pool while the gap's unused exact outside-of-test write recording
+// remains free on Ledger 1. It requires:
+//   - exact serving inside an open test (never mock replay or learn round);
+//   - an exact own write mock for this exact command was already spent in this
+//     open test (len(spentOwn) > 0);
+//   - an unused outside-of-test recording belonging to NO test matches the
+//     exact command fingerprint (SQL + parameters) and live DB/user;
+//   - one-shot atomic Ledger-1 claim via claimMySQLOutsideMock so the gap
+//     recording can never be served a second time (neither in-test nor outside).
+func tryMySQLInTestExactGapWrite(
+	ctx context.Context,
+	logger *zap.Logger,
+	req mysql.Request,
+	mockDb integrations.MockMemDb,
+	decodeCtx *wire.DecodeContext,
+	noiseEngine *mocknoise.Engine,
+	userBodyNoise map[string][]string,
+	own []*models.Mock,
+) (*mysql.Response, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false
+	}
+	if mockDb == nil || req.Header == nil || !integrations.ExactServing(mockDb) || !mysqlExactMatching(mockDb) ||
+		integrations.IsOutsideTest(mockDb) || integrations.OutsideTestView(mockDb) ||
+		integrations.MockReplaySession(mockDb) || isMySQLLearnRound(ctx) ||
+		(noiseEngine != nil && noiseEngine.StrictEnabled()) {
+		return nil, false
+	}
+	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
+		return nil, false
+	}
+	if !mysqlCommandIsWrite(req, decodeCtx) {
+		return nil, false
+	}
+	repeats := ownRepeats(ctx, req, mockDb, own, decodeCtx, noiseEngine, userBodyNoise, 0)
+	if len(repeats) == 0 {
+		return nil, false
+	}
+	ownConsumedByOtherConn := false
+	for _, r := range repeats {
+		if r != nil && wasMySQLMockServedByOtherConn(mockDb, r.Name, decodeCtx) {
+			ownConsumedByOtherConn = true
+			break
+		}
+	}
+	liveKey, keyOK := mysqlCommandKey(req, decodeCtx, "", "")
+	if !keyOK {
+		return nil, false
+	}
+	var liveSQL string
+	liveStatementParams := -1
+	switch req.Header.Type {
+	case comQuery:
+		if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+			liveSQL = sqlStatementIdentity(qp.Query)
+		}
+	case comStmtExecute:
+		if ep, _ := req.Message.(*mysql.StmtExecutePacket); ep != nil && decodeCtx != nil {
+			if q := decodeCtx.StmtIDToQuery[ep.StatementID]; q != "" {
+				liveSQL = sqlStatementIdentity(q)
+			}
+			if ps := decodeCtx.PreparedStatements[ep.StatementID]; ps != nil {
+				liveStatementParams = int(ps.NumParams)
+			}
+		}
+	}
+	shapeKey, shapeOK := mysqlWriteShapeOfLive(req, liveSQL, liveStatementParams)
+	if !shapeOK {
+		return nil, false
+	}
+	idx := getMySQLBgWriteIndex(mockDb)
+	if idx == nil {
+		return nil, false
+	}
+	byShape := idx.ensureBuilt(ctx, mockDb, nil)
+	cands := orderMySQLCandsByOwnAuth(mockDb, byShape[shapeKey], decodeCtx)
+	for _, m := range cands {
+		if m == nil || len(m.Spec.MySQLResponses) == 0 || m.Name == "" {
+			continue
+		}
+		if !isConsumablePerTestMock(m) {
+			continue
+		}
+		if !isMySQLOutsideChangedUsed(mockDb, m.Name) && !ownConsumedByOtherConn {
+			continue
+		}
+		if mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+			continue
+		}
+		if isMySQLOutsideMockUsed(mockDb, m.Name) {
+			continue
+		}
+		if !mysqlMockMatchesLiveWHO(mockDb, m, decodeCtx) {
+			continue
+		}
+		if authField, _, _ := mysqlOwnAuthRefusalDiffForCall(mockDb, m, decodeCtx, &req, liveSQL); authField != "" {
+			continue
+		}
+		rk, rOK := mysqlRecordedCallKey(m)
+		if !rOK || rk != liveKey {
+			continue
+		}
+		if !claimMySQLOutsideMock(mockDb, m.Name) {
+			continue
+		}
+		return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &m.Spec.MySQLResponses[0], decodeCtx), true
+	}
+	return nil, false
 }

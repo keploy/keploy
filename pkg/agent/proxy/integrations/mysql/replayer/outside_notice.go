@@ -64,6 +64,7 @@ type mysqlOutsideSnapshot struct {
 
 	execOnce    sync.Once
 	byExec      mysqlBucketIndex
+	execStmts   []string
 	unnamedExec bool
 }
 
@@ -289,8 +290,47 @@ func (s *mysqlOutsideSnapshot) ensureExecute() {
 		}
 		if !s.unnamedExec {
 			s.byExec = s.buildBuckets(executeIndex.Keys)
+			stmts := make([]string, 0, len(s.byExec.single)+len(s.byExec.multi))
+			for k := range s.byExec.single {
+				if st := strings.TrimPrefix(k, keyExecute); st != "" {
+					stmts = append(stmts, st)
+				}
+			}
+			for k := range s.byExec.multi {
+				if st := strings.TrimPrefix(k, keyExecute); st != "" {
+					stmts = append(stmts, st)
+				}
+			}
+			s.execStmts = stmts
 		}
 	})
+}
+
+func (s *mysqlOutsideSnapshot) hasOtherMatchingExecStmt(liveStmt string, allowReorder bool) bool {
+	if s == nil || liveStmt == "" {
+		return true
+	}
+	s.ensureExecute()
+	if s.unnamedExec {
+		return true
+	}
+	liveFold := foldKey(liveStmt)
+	liveVerb := ""
+	if allowReorder {
+		liveVerb = firstASCIIWordUpper(liveStmt)
+	}
+	for _, st := range s.execStmts {
+		if st == liveFold {
+			continue
+		}
+		if sqlCouldDifferInDynamicTable(st, liveFold) {
+			return true
+		}
+		if allowReorder && liveVerb != "" && firstASCIIWordUpper(st) == liveVerb {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *mysqlOutsideSnapshot) hasUnnamedExec(_ *mysqlOutsideCache) bool {

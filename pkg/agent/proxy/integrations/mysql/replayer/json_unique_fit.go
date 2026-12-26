@@ -2072,6 +2072,18 @@ func (g *strictGate) allowsExcusedExecDirectFastPath(
 		if !utf8.ValidString(ls) || !utf8.ValidString(rs) || isJSONContainerString(ls) || isJSONContainerString(rs) {
 			return false, false, dynamicval.VerdictDifferent, "", ""
 		}
+		if _, ok := decodeStoredNonASCIIUTF8Base64(ls); ok {
+			return false, false, dynamicval.VerdictDifferent, "", ""
+		}
+		if _, ok := decodeStoredNonASCIIUTF8Base64(rs); ok {
+			return false, false, dynamicval.VerdictDifferent, "", ""
+		}
+		if _, ok := decodeBase64Exact16(ls); ok {
+			return false, false, dynamicval.VerdictDifferent, "", ""
+		}
+		if _, ok := decodeBase64Exact16(rs); ok {
+			return false, false, dynamicval.VerdictDifferent, "", ""
+		}
 	}
 	overall := dynamicval.VerdictAppMinted
 	uPath, uReason := "", ""
@@ -2807,6 +2819,7 @@ func pickExcusedMySQLMockWithOpts(
 		needKnownPairScan := hasLiveMaskedPair || tablePairMem.HasAny()
 
 		evalCands := promoteMySQLLongTextCandsWithOpts(cands, req, sqlText, -1, baseOpts, false)
+		callComputeOverlap := mysqlCallShouldComputeFieldOverlap(gate, mysqlCandsHaveReqBodyNoise(evalCands))
 		var rcLookup mysqlRandomCodeLookup
 		if isWrite {
 			rcLookup = newMySQLWriteRandomCodeLookup(mockDb, req, sqlText, evalCands)
@@ -2871,7 +2884,7 @@ func pickExcusedMySQLMockWithOpts(
 			}
 			litMatch := isLiteralMaskedCandidate(req, m, sqlText, gate)
 			km, kc, diffTbl := scoreKnownPair(m)
-			candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, -1, baseOpts, v, &tracker, evaluated)
+			candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, -1, baseOpts, v, &tracker, evaluated, callComputeOverlap)
 			clockRankDone := liveDateSlots == 0 || tracker.strictClockDates > 0 || tracker.sameMonthDates > 0 || len(evalCands) > 32 || (liveReqDateSlots > 0 && candRank.knownReqDateEqual >= liveReqDateSlots)
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch v {
@@ -2978,7 +2991,7 @@ func pickExcusedMySQLMockWithOpts(
 						firstLitUnclearPath = uPath
 						firstLitUnclearReason = uReason
 						unclearDatesSatisfied := !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
-						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
+						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !candRank.overlapScorable && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
 							firstLitApp == nil && firstAppMinted == nil && firstUnclear == nil &&
 							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
 							return commitReturn(mysqlExcusedPick{
@@ -3014,7 +3027,7 @@ func pickExcusedMySQLMockWithOpts(
 						unclearPath = uPath
 						unclearReason = uReason
 						unclearDatesSatisfied := !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
-						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
+						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !candRank.overlapScorable && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
 							firstLitApp == nil && firstAppMinted == nil && firstLitUnclear == nil &&
 							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
 							return commitReturn(mysqlExcusedPick{
@@ -3198,8 +3211,18 @@ func pickExcusedMySQLMockWithOpts(
 							continue
 						}
 						if wantOK {
-							if k, ok := mockShapeKey(m); !ok || k != wantKey {
+							k, ok := mockShapeKey(m)
+							if !ok {
 								continue
+							}
+							if k != wantKey {
+								recSQL := queryOrPrepareSQL(m)
+								if recSQL == "" && len(m.Spec.MySQLRequests) == 1 {
+									recSQL = m.Spec.MySQLRequests[0].StoredQuery()
+								}
+								if recSQL == "" || !sqlCouldDifferInDynamicTable(sqlStatementIdentity(recSQL), sqlStatementIdentity(sqlText)) {
+									continue
+								}
 							}
 						}
 						addOutsideCand(m)
@@ -3388,6 +3411,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 		needKnownPairScan := hasLiveMaskedPair || tablePairMem.HasAny()
 
 		evalCands := promoteMySQLLongTextCandsWithOpts(cands, req, liveSQL, -1, baseOpts, false)
+		callComputeOverlap := mysqlCallShouldComputeFieldOverlap(gate, mysqlCandsHaveReqBodyNoise(evalCands))
 		var rcLookup mysqlRandomCodeLookup
 		if liveSQL != "" && !sqlIsReadOnly(liveSQL) {
 			rcLookup = newMySQLWriteRandomCodeLookup(mockDb, req, liveSQL, evalCands)
@@ -3424,7 +3448,11 @@ func pickExcusedMySQLExecDynamicTableMock(
 			isOutsideDynWrite := isDynWrite && integrations.IsOutsideTest(mockDb)
 			isOutsideDyn := integrations.IsOutsideTest(mockDb) || mysqlMockIsOutsideTest(mockDb, m, wantOwn)
 			if isOutsideDynWrite {
-				if isMySQLOutsideMockUsed(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+				if isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+					continue
+				}
+			} else if isDynWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
+				if isMySQLOutsideMockUsed(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) || isMySQLMockServedInReplay(mockDb, m.Name) {
 					continue
 				}
 			} else if isDynWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
@@ -3473,7 +3501,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 			measuredOnly := overall == dynamicval.VerdictUnclear && tracker.onlyMeasured()
 			litMatch := isLiteralMaskedCandidate(req, m, liveSQL, gate)
 			km, kc := scoreKnownPair(m, tablePairs)
-			candRank := mysqlBuildCandRank(mockDb, req, m, liveSQL, -1, baseOpts, overall, &tracker, evaluated)
+			candRank := mysqlBuildCandRank(mockDb, req, m, liveSQL, -1, baseOpts, overall, &tracker, evaluated, callComputeOverlap)
 			clockRankDone := liveDateSlots == 0 || tracker.strictClockDates > 0 || tracker.sameMonthDates > 0 || len(evalCands) > 32 || (liveReqDateSlots > 0 && candRank.knownReqDateEqual >= liveReqDateSlots)
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch overall {
@@ -3699,9 +3727,73 @@ func pickExcusedMySQLExecDynamicTableMock(
 	pick, decided := evalTier(true)
 	lent := false
 	isDynWrite := liveSQL != "" && !sqlIsReadOnly(liveSQL)
-	if !decided && testsOwn != nil && !appMadeOrOrderOnly && (!isDynWrite || !mysqlIsInOpenTest(mockDb)) {
-		pick, _ = evalTier(false)
-		lent = pick.mock != nil
+	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
+		allowOutsideTier := true
+		if isDynWrite && mysqlIsInOpenTest(mockDb) {
+			outsideNames := make(map[string]struct{}, 4)
+			outsideTotal := 0
+			addOutsideCand := func(m *models.Mock) {
+				if m == nil || testsOwn(m) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+					return
+				}
+				if m.Name != "" {
+					if _, dup := outsideNames[m.Name]; dup {
+						return
+					}
+					outsideNames[m.Name] = struct{}{}
+				}
+				outsideTotal++
+			}
+			for _, m := range cands {
+				addOutsideCand(m)
+			}
+			if outsideTotal == 1 && mockDb != nil {
+				liveID := sqlStatementIdentity(liveSQL)
+				checkExtra := func(list []*models.Mock) {
+					for _, m := range list {
+						if outsideTotal >= 2 {
+							return
+						}
+						if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 || testsOwn(m) {
+							continue
+						}
+						r := m.Spec.MySQLRequests[0]
+						if r.Header == nil || r.Header.Type != comStmtExecute {
+							continue
+						}
+						recQ := gate.queries[m]
+						if recQ == "" {
+							recQ = sqlStatementIdentity(r.StoredQuery())
+						}
+						if recQ == "" || (!strings.EqualFold(recQ, liveID) && !sqlCouldDifferInDynamicTable(recQ, liveID)) {
+							continue
+						}
+						addOutsideCand(m)
+					}
+				}
+				if list, err := mockDb.GetStartupMocks(); err == nil {
+					checkExtra(list)
+				}
+				if outsideTotal < 2 {
+					checkExtra(servedOutsideWriteMocks(mockDb))
+				}
+			}
+			allowOutsideTier = outsideTotal >= 2
+			if !allowOutsideTier && outsideTotal == 1 && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(liveSQL)), "UPDATE ") {
+				for _, m := range cands {
+					if m != nil && !testsOwn(m) {
+						if _, isPureOK := mysqlPureOKReceipt(m); isPureOK {
+							allowOutsideTier = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if allowOutsideTier {
+			pick, _ = evalTier(false)
+			lent = pick.mock != nil
+		}
 	}
 	if appMadeOrOrderOnly && pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly {
 		return mysqlExcusedPick{}
