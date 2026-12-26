@@ -8598,10 +8598,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 	var coldStats models.MockStats
 	var coldStatsErr error
-	var coldStatsRead bool
 	if r.instrument && !r.noAgent && r.instrumentation != nil {
 		coldStats, coldStatsErr = r.probeMockStats(runTestSetCtx)
-		coldStatsRead = true
 		if coldStatsErr == nil {
 			for _, n := range coldStats.ColdCacheNotices {
 				r.logger.Info("cold-cache read answered from another recording",
@@ -8624,31 +8622,145 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				zap.Error(preserveErr))
 		}
 	}
-	if prune && coldStatsRead {
-		switch {
-		case coldStatsErr != nil:
+	var pruneKeep models.PruneKeepDecision
+	if prune {
+		outsideRefused := r.setCalls.outside(provenswitch.On())
+		lastTestID := ""
+		needOwned := make(map[string]bool)
+		needUnconsumed := false
+		for _, tr := range testCaseResults {
+			if tr.TestCaseID == "" {
+				continue
+			}
+			lastTestID = tr.TestCaseID
+			for _, c := range tr.FailureInfo.UnmatchedCalls {
+				if c.NotOwned {
+					if c.ClosestMock == "" && c.CountsAgainstTest() {
+						needUnconsumed = true
+					}
+					continue
+				}
+				if c.CountsAgainstTest() {
+					needUnconsumed = true
+				}
+				if tr.Status == models.TestStatusPassed && c.CountsAgainstTest() {
+					needOwned[tr.TestCaseID] = true
+				}
+			}
+		}
+		hasOutsideCounted := false
+		for _, c := range outsideRefused {
+			if !c.CountsAgainstTest() {
+				continue
+			}
+			hasOutsideCounted = true
+			needUnconsumed = true
+			if owner := models.OutsideRefusedOwner(c, lastTestID); owner != "" {
+				needOwned[owner] = true
+			}
+		}
+		ownedByTest := make(map[string][]string, len(needOwned))
+		for tcID := range needOwned {
+			var owned []string
+			if r.exact != nil {
+				owned = append(owned, r.exact.owned[tcID]...)
+				owned = append(owned, r.exact.concurrentServing(tcID)...)
+			}
+			for _, entry := range expectedTestMockMappings[tcID] {
+				if entry.Name != "" {
+					owned = append(owned, entry.Name)
+				}
+			}
+			for _, entry := range recordedWindowExpected[tcID] {
+				if entry.Name != "" {
+					owned = append(owned, entry.Name)
+				}
+			}
+			if len(owned) > 0 {
+				ownedByTest[tcID] = owned
+			}
+		}
+		var workerMocks []string
+		if hasOutsideCounted {
+			if r.exact != nil {
+				for _, e := range r.exact.worker {
+					if e.Name != "" {
+						workerMocks = append(workerMocks, e.Name)
+					}
+				}
+			} else {
+				// Without an exact plan (no mappings.yaml / legacy mode), any
+				// mock in mockLookup not owned by any test's expected window is
+				// an outside-window recording that a late call may target.
+				inAnyWindow := make(map[string]bool)
+				for _, entries := range expectedTestMockMappings {
+					for _, e := range entries {
+						if e.Name != "" {
+							inAnyWindow[e.Name] = true
+						}
+					}
+				}
+				for _, entries := range recordedWindowExpected {
+					for _, e := range entries {
+						if e.Name != "" {
+							inAnyWindow[e.Name] = true
+						}
+					}
+				}
+				for name := range mockLookup {
+					if name != "" && !inAnyWindow[name] {
+						workerMocks = append(workerMocks, name)
+					}
+				}
+			}
+		}
+		var unconsumedMocks []models.PruneMockRef
+		if needUnconsumed {
+			for name, info := range mockLookup {
+				if name == "" {
+					continue
+				}
+				if _, used := passingTotalConsumedMocks[name]; used {
+					continue
+				}
+				unconsumedMocks = append(unconsumedMocks, models.PruneMockRef{
+					Name:     name,
+					Protocol: info.protocol,
+				})
+			}
+		}
+		pruneKeep = models.EvaluatePruneKeep(models.PruneKeepInput{
+			StatsReadErr:    coldStatsErr,
+			ExactServing:    r.exactServing(),
+			MockStats:       coldStats,
+			OutsideRefused:  outsideRefused,
+			TestCaseResults: testCaseResults,
+			TestOwnedMocks:  ownedByTest,
+			LastTestID:      lastTestID,
+			WorkerMocks:     workerMocks,
+			UnconsumedMocks: unconsumedMocks,
+		})
+		if !pruneKeep.AllowPrune {
 			prune = false
-			r.logger.Warn("skipping --remove-unused-mocks: could not read cold-cache served recording names from the agent",
+			fields := []zap.Field{
 				zap.String("testSetID", testSetID),
-				zap.Error(coldStatsErr))
-		case coldStats.ColdCacheError != "":
-			prune = false
-			r.logger.Warn("skipping --remove-unused-mocks: agent could not read cold-cache served recording names from its proxy",
-				zap.String("testSetID", testSetID),
-				zap.String("coldCacheError", coldStats.ColdCacheError))
-		case !coldStats.ColdCacheCounted && r.exactMatchingForSet():
-			prune = false
-			r.logger.Warn("skipping --remove-unused-mocks: agent did not report cold-cache served recording names",
-				zap.String("testSetID", testSetID))
+				zap.String("reason", pruneKeep.RefusalReason),
+			}
+			if coldStatsErr != nil {
+				fields = append(fields, zap.Error(coldStatsErr))
+			}
+			if coldStats.ColdCacheError != "" {
+				fields = append(fields, zap.String("coldCacheError", coldStats.ColdCacheError))
+			}
+			r.logger.Warn("skipping --remove-unused-mocks: "+pruneKeep.RefusalReason, fields...)
 		}
 	}
 	if prune {
-		// Keep every recording that answered a cold-cache READ in this set
-		// (unbounded by any notice cap, never counted as consumed).
-		for _, name := range coldStats.ColdCacheServed {
-			if name == "" {
-				continue
-			}
+		// Keep every recording required by the shared fail-closed prune rule:
+		// cold-cache served recordings, closest/earlier counterparts of
+		// refused outside/late/NotOwned calls, and all recordings owned by or
+		// served to any passing test that had a counted own refused call.
+		for name := range pruneKeep.KeepNames {
 			if _, exists := passingTotalConsumedMocks[name]; !exists {
 				passingTotalConsumedMocks[name] = models.MockState{Name: name}
 			}
@@ -8677,34 +8789,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		for _, name := range r.workerRuleMockNames(runTestSetCtx, testSetID) {
 			if _, exists := passingTotalConsumedMocks[name]; !exists {
 				passingTotalConsumedMocks[name] = models.MockState{Name: name}
-			}
-		}
-
-		// Keep the closest recorded counterpart of every refused outside/late
-		// call (and any earlier-test late call listed in a later test's report)
-		// so pruning never deletes a recording whose changed value made a
-		// post-response call miss.
-		for _, c := range r.setCalls.outside(provenswitch.On()) {
-			for _, name := range []string{c.ClosestMock, c.Earlier} {
-				if name != "" {
-					if _, exists := passingTotalConsumedMocks[name]; !exists {
-						passingTotalConsumedMocks[name] = models.MockState{Name: name}
-					}
-				}
-			}
-		}
-		for _, tr := range testCaseResults {
-			for _, c := range tr.FailureInfo.UnmatchedCalls {
-				if !c.NotOwned && c.Earlier == "" {
-					continue
-				}
-				for _, name := range []string{c.ClosestMock, c.Earlier} {
-					if name != "" {
-						if _, exists := passingTotalConsumedMocks[name]; !exists {
-							passingTotalConsumedMocks[name] = models.MockState{Name: name}
-						}
-					}
-				}
 			}
 		}
 
@@ -12829,7 +12913,7 @@ func isMockSubset(actual []string, expected []string) bool {
 func buildExpectedMockInfos(expectedMocks []models.MockEntry, mockKindByName map[string]models.Kind, undelivered map[string]bool) []models.MockMismatchMock {
 	out := make([]models.MockMismatchMock, 0, len(expectedMocks))
 	for _, m := range expectedMocks {
-		if isUnassertedMockEntry(m, mockKindByName) || undelivered[m.Name] {
+		if m.Optional || isUnassertedMockEntry(m, mockKindByName) || undelivered[m.Name] {
 			continue
 		}
 		resolvedKind := m.Kind
