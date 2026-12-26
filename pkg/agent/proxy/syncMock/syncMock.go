@@ -5494,7 +5494,9 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		if mock != nil {
 			sendID = m.noteSendingAt(mock.Spec.ReqTimestampMock) // under mu: leaves no gap for PendingIn and does not pin mock on heap
 			if m.windowsOpenLate && !attributedReusable(mock) && !isOpenAtStopMock(mock) && !isAsyncPreserved(mock) && mapsTo(mock) && m.startupClaimedLocked(mock, nil, nil) {
-				mock.Name = "mock-" + generateRandomString(8)
+				if mock.Name == "" || mock.Name == "mocks" || mock.Name == "config" {
+					mock.Name = "mock-" + generateRandomString(8)
+				}
 				noted = m.noteSentClaimedLocked(mock, nil, nil)
 				name, at = mock.Name, mock.Spec.ReqTimestampMock
 			}

@@ -737,4 +737,43 @@ func TestPreFirstRequestSignaled_Guardrails(t *testing.T) {
 			t.Fatalf("dropped pre-firstReqSeen mock %q must not appear in mappings", mDropped.Name)
 		}
 	})
+
+	t.Run("preserves_caller_supplied_name_while_still_tracking_sentClaimed", func(t *testing.T) {
+		out := make(chan *models.Mock, 16)
+		maps := make(chan models.TestMockMapping, 16)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+
+		base := time.Now().Add(-200 * time.Millisecond)
+		at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+		mNoise := httpMockAt(at(10))
+		mNoise.Name = "noise-done"
+		mBoot := httpMockAt(at(110))
+		mBoot.Name = "boot"
+		mgr.AddMock(mNoise)
+		mgr.AddMock(mBoot)
+		sent := sentMocks(out)
+		if len(sent) != 2 {
+			t.Fatalf("expected 2 sent mocks, got %d", len(sent))
+		}
+		if mNoise.Name != "noise-done" || mBoot.Name != "boot" {
+			t.Fatalf("caller-supplied pre-firstReqSeen names overwritten: got %q and %q, want noise-done and boot", mNoise.Name, mBoot.Name)
+		}
+
+		// Preserved caller-supplied name must still correlate in Test #1's mapping.
+		mgr.SetFirstRequestSignaled()
+		w1 := mgr.OpenWindow(at(100), nil)
+		w1.Keep()
+		mgr.ResolveKept(w1, at(100), at(130), "get-count-a-1", true)
+		w1.Close()
+
+		got := allMapped(maps)
+		if !got["get-count-a-1"]["boot"] {
+			t.Fatalf("get-count-a-1 missing pre-firstReqSeen mock %q in mappings: %v", "boot", got)
+		}
+		if got["get-count-a-1"]["noise-done"] {
+			t.Fatalf("get-count-a-1 mapped pre-request mock %q: %v", "noise-done", got)
+		}
+	})
 }
