@@ -74,20 +74,16 @@ func (h *HTTP) isHTTPOutsideTestAnyMode(db, base integrations.MockMemDb) bool {
 	return false
 }
 
-// findExactHTTPMatchInRecordedSet scans the full immutable recorded set for an
-// exact byte-equal HTTP recording (same method, path, query, compatible host,
-// and byte-equal body). Used by so a post-answer call whose own exact
-// recording exists in the recorded set never receives an unrelated outside mock.
-func findExactHTTPMatchInRecordedSet(mockDb integrations.MockMemDb, input *req, live destination) (bool, *models.Mock) {
+// findAllExactHTTPMatchesInRecordedSet scans the full immutable recorded set
+// for every exact byte-equal HTTP recording (same method, path, query,
+// compatible host, and byte-equal body, including marked fields).
+func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *req, live destination) []*models.Mock {
 	if mockDb == nil || input == nil || input.url == nil {
-		return false, nil
+		return nil
 	}
 	livePath := normalizeExactPath(input.url.Path)
 	liveQuery := input.url.Query()
-	var (
-		found   bool
-		matched *models.Mock
-	)
+	var matches []*models.Mock
 	check := func(_ string, load func() (*models.Mock, error)) bool {
 		rm, err := load()
 		if err != nil || rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || rm.Spec.HTTPResp == nil {
@@ -109,16 +105,89 @@ func findExactHTTPMatchInRecordedSet(mockDb integrations.MockMemDb, input *req, 
 		if !recordedQueryEqual(rm.Spec.HTTPReq.URL, rm.Spec.HTTPReq.URLParams, liveQuery) {
 			return true
 		}
-		found = true
-		if matched == nil || recordedBefore(rm, matched) {
-			matched = rm
-		}
-		return false
+		matches = append(matches, rm)
+		return true
 	}
 	if okRec, errRec := integrations.RangeRecordedSet(mockDb, models.HTTP, check); errRec != nil || !okRec {
 		_, _ = integrations.RangeAllRecordedSet(mockDb, check)
 	}
-	return found, matched
+	if len(matches) > 1 {
+		sort.SliceStable(matches, func(i, j int) bool {
+			return recordedBefore(matches[i], matches[j])
+		})
+	}
+	return matches
+}
+
+// findExactHTTPMatchInRecordedSet scans the full immutable recorded set for an
+// exact byte-equal HTTP recording (same method, path, query, compatible host,
+// and byte-equal body).
+func findExactHTTPMatchInRecordedSet(mockDb integrations.MockMemDb, input *req, live destination) (bool, *models.Mock) {
+	matches := findAllExactHTTPMatchesInRecordedSet(mockDb, input, live)
+	if len(matches) == 0 {
+		return false, nil
+	}
+	return true, matches[0]
+}
+
+// exactHTTPHeadersMatch reports whether every non-ephemeral recorded header on
+// m matches input.header verbatim (including any noise-marked header).
+func exactHTTPHeadersMatch(input *req, m *models.Mock) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	for hk, rv := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || lk == "user-agent" || lk == "accept-encoding" || lk == "connection" || isOutsideLoginEphemeralHeader(lk) {
+			continue
+		}
+		lvs := input.header.Values(hk)
+		if len(lvs) == 0 {
+			for lkIn, vs := range input.header {
+				if strings.EqualFold(lkIn, hk) {
+					lvs = vs
+					break
+				}
+			}
+		}
+		if strings.Join(lvs, ", ") != rv {
+			return false
+		}
+	}
+	return true
+}
+
+func exactPathQueryBodyMatches(input *req, pool []*models.Mock) []*models.Mock {
+	if input == nil || input.url == nil || len(pool) == 0 {
+		return nil
+	}
+	livePath := normalizeExactPath(input.url.Path)
+	liveQuery := input.url.Query()
+	var exactAll []*models.Mock
+	var exactHdr []*models.Mock
+	for _, m := range pool {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		mp, okP := recordedURLPath(m.Spec.HTTPReq.URL)
+		if !okP || normalizeExactPath(mp) != livePath {
+			continue
+		}
+		if !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
+			continue
+		}
+		if !recordedQueryEqual(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams, liveQuery) {
+			continue
+		}
+		exactAll = append(exactAll, m)
+		if exactHTTPHeadersMatch(input, m) {
+			exactHdr = append(exactHdr, m)
+		}
+	}
+	if len(exactHdr) > 0 {
+		return exactHdr
+	}
+	return exactAll
 }
 
 func recordedQueryEqual(rawURL string, urlParams map[string]string, liveQuery url.Values) bool {
@@ -357,7 +426,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		loginHost = liveHost(input)
 	}
 
-	passesWall := func(m *models.Mock) bool {
+	passesRouteAndAuthWall := func(m *models.Mock) bool {
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
 			return false
 		}
@@ -402,10 +471,17 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			oneLoginTr.hasSeenRecordedLoginLive(loginHost, liveH, m, loginWallIdx, isLoginHeaderNoise) {
 			return false
 		}
-		if outsideRuleAProtectedBodyDiff(ctx, input, live, m, n) {
+		if hasAnyHeaderURLUserinfoMismatch(input, m, n) {
 			return false
 		}
-		if hasAnyHeaderURLUserinfoMismatch(input, m, n) {
+		return true
+	}
+
+	passesWall := func(m *models.Mock) bool {
+		if !passesRouteAndAuthWall(m) {
+			return false
+		}
+		if outsideRuleAProtectedBodyDiff(ctx, input, live, m, n) {
 			return false
 		}
 		return true
@@ -432,20 +508,72 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		}
 	}
 
-	// if an exact recording exists anywhere in the full recorded set
-	// (reads and writes alike, e.g. a call arriving in the gap right after its
-	// test closed), serve that exact recording non-consumingly ONLY if nobody
-	// else needs it and wall permits; otherwise refuse rather than serving
-	// another ID's recording.
-	if exactInSet, exactMock := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
-		if exactMock != nil && passesWall(exactMock) && isHTTPOutsideSafeExactMock(mockDb, exactMock) {
+	// Equal in everything including marked fields first, from the whole
+	// recorded set, never from a test that has not begun (except when all
+	// wall-passing visible route candidates share the same plain receipt
+	// answer, in which case serve non-consumingly without touching the future
+	// test's recording).
+	if exactAll := findAllExactHTTPMatchesInRecordedSet(mockDb, input, live); len(exactAll) > 0 {
+		var exactWall []*models.Mock
+		var safeExact []*models.Mock
+		for _, em := range exactAll {
+			if em == nil || !passesWall(em) {
+				continue
+			}
 			if livePerson != "" && livePersonKnownInCands {
-				if cp := h.cachedMockPerson(exactMock); cp != "" && cp != livePerson {
-					return nil
+				if cp := h.cachedMockPerson(em); cp != "" && cp != livePerson {
+					continue
 				}
 			}
-			h.emitRuleAOutsideNotice(mockDb, input, exactMock)
-			return exactMock
+			exactWall = append(exactWall, em)
+			if isHTTPOutsideSafeExactMock(mockDb, em) {
+				safeExact = append(safeExact, em)
+			}
+		}
+		if len(safeExact) > 0 {
+			var exactHdr []*models.Mock
+			for _, em := range safeExact {
+				if exactHTTPHeadersMatch(input, em) {
+					exactHdr = append(exactHdr, em)
+				}
+			}
+			chosenExact := safeExact
+			if len(exactHdr) > 0 {
+				chosenExact = exactHdr
+			}
+			sort.SliceStable(chosenExact, func(i, j int) bool {
+				hi := outsideWriteHostTier(live, chosenExact[i], liveHostKnown)
+				hj := outsideWriteHostTier(live, chosenExact[j], liveHostKnown)
+				if hi != hj {
+					return hi < hj
+				}
+				li, _ := outsideWriteLoginRank(input, chosenExact[i], n)
+				lj, _ := outsideWriteLoginRank(input, chosenExact[j], n)
+				if li != lj {
+					return li < lj
+				}
+				return recordedBefore(chosenExact[i], chosenExact[j])
+			})
+			isReadOnlyExact := input.method == "GET" || input.method == "HEAD" ||
+				isReadOnlyHTTPMock(chosenExact[0])
+			if pickedExact := h.ruleAPickForCall(mockDb, chosenExact, isReadOnlyExact, servedTracker); pickedExact != nil {
+				h.emitRuleAOutsideNotice(mockDb, input, pickedExact)
+				return pickedExact
+			}
+			return nil
+		}
+		if len(exactWall) > 0 && len(cands) > 0 {
+			receiptPool := make([]*models.Mock, 0, len(cands)+1)
+			receiptPool = append(receiptPool, exactWall[0])
+			for _, cm := range cands {
+				if cm != nil && passesRouteAndAuthWall(cm) {
+					receiptPool = append(receiptPool, cm)
+				}
+			}
+			if len(receiptPool) >= 2 && outsideWritePoolHasPlainReceiptAnswer(receiptPool) {
+				h.emitRuleAOutsideNotice(mockDb, input, exactWall[0])
+				return exactWall[0]
+			}
 		}
 		return nil
 	}
@@ -502,7 +630,9 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	isReadOnlyCall := input.method == "GET" || input.method == "HEAD" ||
 		(len(chosenTier) > 0 && isReadOnlyHTTPMock(chosenTier[0]))
 	var picked *models.Mock
-	if byteEq := h.byteEqualBodyMatches(input.body, chosenTier); len(byteEq) > 0 {
+	if exactAllFields := exactPathQueryBodyMatches(input, chosenTier); len(exactAllFields) > 0 {
+		picked = h.ruleAPickForCall(mockDb, exactAllFields, isReadOnlyCall, servedTracker)
+	} else if byteEq := h.byteEqualBodyMatches(input.body, chosenTier); len(byteEq) > 0 {
 		picked = h.ruleAPickForCall(mockDb, byteEq, isReadOnlyCall, servedTracker)
 	} else {
 		callBody := callBodyRead{raw: input.body}

@@ -526,17 +526,17 @@ func TestStrictHTTP_OutsideGapRead_ExactInSetNotStolenByNeighbor(t *testing.T) {
 
 func TestStrictHTTP_OutsideSecondLook_PollReadyAdvancesNonConsuming(t *testing.T) {
 	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
-	m1 := makeHTTPUnitMock("poll-1", nethttp.MethodPost, "http://api.local/ready",
-		map[string]string{"Host": "api.local", "Content-Type": "application/json"},
-		`{"pod":"pod-rec"}`, models.LifetimeSession, t0)
+	m1 := makeHTTPUnitMock("poll-1", nethttp.MethodGet, "http://api.local/ready",
+		map[string]string{"Host": "api.local"},
+		"", models.LifetimeSession, t0)
 	m1.Spec.HTTPResp.Body = `{"status":"loading-1"}`
-	m2 := makeHTTPUnitMock("poll-2", nethttp.MethodPost, "http://api.local/ready",
-		map[string]string{"Host": "api.local", "Content-Type": "application/json"},
-		`{"pod":"pod-rec"}`, models.LifetimeSession, t0.Add(time.Second))
+	m2 := makeHTTPUnitMock("poll-2", nethttp.MethodGet, "http://api.local/ready",
+		map[string]string{"Host": "api.local"},
+		"", models.LifetimeSession, t0.Add(time.Second))
 	m2.Spec.HTTPResp.Body = `{"status":"loading-2"}`
-	m3 := makeHTTPUnitMock("poll-3", nethttp.MethodPost, "http://api.local/ready",
-		map[string]string{"Host": "api.local", "Content-Type": "application/json"},
-		`{"pod":"pod-rec"}`, models.LifetimeSession, t0.Add(2*time.Second))
+	m3 := makeHTTPUnitMock("poll-3", nethttp.MethodGet, "http://api.local/ready",
+		map[string]string{"Host": "api.local"},
+		"", models.LifetimeSession, t0.Add(2*time.Second))
 	m3.Spec.HTTPResp.Body = `{"status":"ready-3"}`
 
 	db := &oneLoginCITestDB{
@@ -550,10 +550,9 @@ func TestStrictHTTP_OutsideSecondLook_PollReadyAdvancesNonConsuming(t *testing.T
 	h := &HTTP{Logger: zap.NewNop()}
 	u, _ := url.Parse("http://api.local/ready")
 	in := &req{
-		method: nethttp.MethodPost,
+		method: nethttp.MethodGet,
 		url:    u,
-		header: nethttp.Header{"Host": {"api.local"}, "Content-Type": {"application/json"}},
-		body:   []byte(`{"pod":"pod-ci-new"}`),
+		header: nethttp.Header{"Host": {"api.local"}},
 	}
 	n := h.newStrictNoiseFor(context.Background(), in, nil, nil, nil)
 	live := liveDestination(context.Background(), in)

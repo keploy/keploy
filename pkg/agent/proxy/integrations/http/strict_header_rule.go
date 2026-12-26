@@ -686,6 +686,35 @@ func (h *HTTP) filterLoginWallFits(
 	}
 	idx := integrations.LoginWallIndexFor(mockDb, models.HTTP, fits)
 	if idx == nil {
+		if oneLoginTr != nil {
+			var keptNoIdx []*models.Mock
+			var wallRefused []string
+			seenR := make(map[string]struct{}, 2)
+			for _, m := range fits {
+				if m == nil || m.Spec.HTTPReq == nil {
+					continue
+				}
+				if oneLoginTr.hasSeenRecordedLoginLive(host, liveH, m, nil, isNoise) {
+					for hk := range m.Spec.HTTPReq.Header {
+						lk := strings.ToLower(hk)
+						if models.IsLoginWallHeader(lk) && !isNoise(lk) {
+							if _, dup := seenR[lk]; !dup {
+								seenR[lk] = struct{}{}
+								wallRefused = append(wallRefused, lk)
+							}
+						}
+					}
+					continue
+				}
+				keptNoIdx = append(keptNoIdx, m)
+			}
+			if len(wallRefused) > 0 {
+				return keptNoIdx, wallRefused, models.LoginReadTierRefused
+			}
+			if !provenswitch.On() && own != nil && len(keptNoIdx) > 0 && own(keptNoIdx[0]) && !keptNoIdx[0].TestModeInfo.Concurrent {
+				return keptNoIdx, nil, models.LoginReadTierOwnRenewal
+			}
+		}
 		return fits, nil, models.LoginReadTierRefused
 	}
 	matchedKeys := idx.MatchingLiveHeaders(host, liveH, isNoise)
@@ -719,6 +748,9 @@ func (h *HTTP) filterLoginWallFits(
 		}
 		if len(wallRefused) > 0 {
 			return keptNoMatch, wallRefused, models.LoginReadTierRefused
+		}
+		if !provenswitch.On() && own != nil && len(keptNoMatch) > 0 && own(keptNoMatch[0]) && !keptNoMatch[0].TestModeInfo.Concurrent {
+			return keptNoMatch, nil, models.LoginReadTierOwnRenewal
 		}
 		return fits, nil, models.LoginReadTierRefused
 	}
@@ -969,21 +1001,11 @@ func (h *HTTP) filterOwnUnusedUnseenLoginCI(
 			return nil
 		}
 	}
-	// For reads, if the open test already consumed an exact recording under
-	// the live login on this host, repeat that own login rather than stealing
-	// another login's unused recording.
-	if isRead && h.hasConsumedExactMatch(ctx, input, live, mockDb, newStrictSieve(input, n), n, func(cm *models.Mock) bool {
-		if cm == nil || cm.Spec.HTTPResp == nil || models.IsMessageDelivery(cm) {
-			return false
-		}
-		if !sameDestination(live, recordedDestination(cm)) {
-			return false
-		}
-		cmCls, _, _ := classifyLoginForMock(input, cm, n)
-		return cmCls != loginOtherKnown
-	}) {
-		return nil
-	}
+	// For reads under one CI login, if an unused own recording's recorded
+	// login has NOT been seen live in this replay, serve that next unused
+	// recording before repeating a consumed exact match. The seen-live check
+	// below still prevents stealing another user's recording once two users
+	// have been seen live.
 	tr := h.oneLoginCITrackerFor(mockDb)
 	liveKey := liveLoginLedgerKey(host, liveH, isNoise)
 	var out []*models.Mock
