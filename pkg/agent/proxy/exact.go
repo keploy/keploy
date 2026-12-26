@@ -1229,6 +1229,15 @@ type outsideState struct {
 	// before anything resolved it is refused, matching the epoch-snapshot rule).
 	staged   map[string]*models.Mock
 	admitted sync.Map
+	// verifiedDisk caches lightweight immutable metadata (no payload pointers)
+	// for non-LifetimePerTest recordings decoded by MockManager's own on-disk
+	// rangers during this staging epoch, so app-start admission verifies in
+	// O(1) RAM without re-walking or re-decoding under round.mu.
+	verifiedDisk sync.Map
+	// appStartClaimed serializes atomic first-use claims by
+	// ClaimAppStartDiskMock under spendMu so concurrent app-start calls never
+	// claim the same unused recording twice.
+	appStartClaimed sync.Map
 	// spendMu serializes check-then-commit in consumeOutside, consumeBetween,
 	// and RestartExactKey so a refused consume never leaves a partial store in
 	// trailUsed or deliveryUsed. Readers inspect the sync.Maps lock-free.
@@ -1519,15 +1528,30 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 		return admitted
 	}
 	w := m.activeUnfilteredWindow()
-	if w == nil || w.store == nil || mk.TestModeInfo.ID < 0 {
+	if w == nil || w.store == nil {
 		return nil
 	}
-	meta, ok, err := w.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
-	if err != nil || !ok || meta.Name != mk.Name || meta.Kind != mk.Kind {
+	var meta OffHeapEntryMeta
+	var ok bool
+	var err error
+	if mk.TestModeInfo.ID >= 0 {
+		meta, ok, err = w.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
+	}
+	if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
+		meta, ok, err = w.store.LookupEntryMetaByName(mk.Name)
+	}
+	if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
+		return nil
+	}
+	if v != nil && v.atAppStart && (meta.OrigLifetime == models.LifetimePerTest && meta.GlobalIdx >= 0 || mk.TestModeInfo.Lifetime == models.LifetimePerTest) {
 		return nil
 	}
 	if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
 		return nil
+	}
+	if st != nil && st.matchDiskVerified(mk) {
+		actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
+		return actual.(*models.Mock)
 	}
 	decoded, err := w.store.DecodeOffHeapMeta(meta)
 	if err != nil || decoded == nil {
@@ -3363,6 +3387,7 @@ type recordingSource struct {
 	src         RecordingSource
 	appStartSrc RecordingSource
 	staged      RecordingSource
+	resIdx      *appStartResidentCache
 }
 
 func (r *recordingSource) pendingStagedLocked() RecordingSource {
@@ -7259,6 +7284,10 @@ func (m *MockManager) resolveAppStartDiskMock(v *exactView, st *outsideState, mk
 	}
 	if _, replaced := v.sourcesReplaced[mk.Name]; replaced {
 		return nil
+	}
+	if st != nil && st.matchDiskVerified(mk) {
+		actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
+		return actual.(*models.Mock)
 	}
 	m.exact.ofKind.mu.Lock()
 	src := m.exact.ofKind.staged

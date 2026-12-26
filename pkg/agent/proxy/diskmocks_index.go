@@ -1078,6 +1078,72 @@ func (c *compactDiskIndex) findByName(name string) (diskEntry, bool, error) {
 	return diskEntry{}, false, nil
 }
 
+// findMetaByName looks up name in O(log N) (flat) or O(1) hash-bucket
+// (segmented) and returns its global index, compact entry, and disk entry.
+func (c *compactDiskIndex) findMetaByName(name string) (int, compactEntry, diskEntry, bool, error) {
+	if c.totalCount == 0 {
+		return -1, compactEntry{}, diskEntry{}, false, nil
+	}
+	h := fnv1a64(name)
+	if !c.segmented {
+		if len(c.flatNameHashes) == len(c.entries) && len(c.entries) > 0 {
+			pos := sort.Search(len(c.flatNameHashes), func(i int) bool { return c.flatNameHashes[i] >= h })
+			for ; pos < len(c.flatNameHashes) && c.flatNameHashes[pos] == h; pos++ {
+				idx := int(c.flatNameIdx[pos])
+				ce := c.entries[idx]
+				if int(ce.nameLen) == len(name) {
+					off := c.nameOffs[idx]
+					if string(c.nameSlab[off:off+uint32(len(name))]) == name {
+						return idx, ce, c.toDiskEntry(ce), true, nil
+					}
+				}
+			}
+			return -1, compactEntry{}, diskEntry{}, false, nil
+		}
+		for i := len(c.entries) - 1; i >= 0; i-- {
+			ce := c.entries[i]
+			if ce.nameHash == h && int(ce.nameLen) == len(name) {
+				off := c.nameOffs[i]
+				if string(c.nameSlab[off:off+uint32(len(name))]) == name {
+					return i, ce, c.toDiskEntry(ce), true, nil
+				}
+			}
+		}
+		return -1, compactEntry{}, diskEntry{}, false, nil
+	}
+
+	bh := c.nameBuckets[h&(nameBucketCount-1)]
+	if bh.count == 0 {
+		return -1, compactEntry{}, diskEntry{}, false, nil
+	}
+	buf := make([]byte, int(bh.count)*nameSlotDiskBytes)
+	if _, err := c.idxFile.ReadAt(buf, bh.fileOff); err != nil {
+		return -1, compactEntry{}, diskEntry{}, false, fmt.Errorf("disk index: read name bucket: %w", err)
+	}
+	cnt := int(bh.count)
+	pos := sort.Search(cnt, func(i int) bool {
+		return binary.LittleEndian.Uint64(buf[i*nameSlotDiskBytes:i*nameSlotDiskBytes+8]) >= h
+	})
+	for ; pos < cnt; pos++ {
+		base := pos * nameSlotDiskBytes
+		if binary.LittleEndian.Uint64(buf[base:base+8]) != h {
+			break
+		}
+		segIdx := int(binary.LittleEndian.Uint32(buf[base+8 : base+12]))
+		localIdx := int(binary.LittleEndian.Uint16(buf[base+12 : base+14]))
+		seg, err := c.loadSegment(segIdx)
+		if err != nil {
+			return -1, compactEntry{}, diskEntry{}, false, err
+		}
+		if localIdx < len(seg.entries) && seg.nameEquals(localIdx, name) {
+			ce := seg.entries[localIdx]
+			gIdx := int(c.segments[segIdx].startIdx) + localIdx
+			return gIdx, ce, c.toDiskEntry(ce), true, nil
+		}
+	}
+	return -1, compactEntry{}, diskEntry{}, false, nil
+}
+
 func (c *compactDiskIndex) entriesInPlaceRange(lo, hi int64) ([]diskEntry, error) {
 	var sel []diskEntry
 	if !c.segmented {

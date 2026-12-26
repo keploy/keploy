@@ -672,10 +672,10 @@ func TestFindExactAppStartDiskMock_StoreOrderEarlyExitAndRoundScope(t *testing.T
 	if err != nil || got1 == nil || got1.Name != "mock-2" {
 		t.Fatalf("equal-timestamp read 1 = (%v, %v), want mock-2 (store order, not lexicographical mock-10)", got1, err)
 	}
-	// Disk loads: 1 for mock-2 during scan + 1 for mock-2 inside resolveAppStartDiskMock = 2.
-	// Early exit must NOT decode mock-10 during read 1.
-	if delta := disk.DiskLoads() - loadsBefore; delta != 2 {
-		t.Fatalf("read 1 decoded %d disk entries, want 2 (mock-2 scan + resolveAppStartDiskMock; early exit skips mock-10)", delta)
+	// Disk loads: 1 for mock-2 during scan (admitted from verified metadata
+	// without re-decoding under the round lock). Early exit skips mock-10.
+	if delta := disk.DiskLoads() - loadsBefore; delta != 1 {
+		t.Fatalf("read 1 decoded %d disk entries, want 1 (single decode for mock-2; early exit skips mock-10)", delta)
 	}
 
 	got2, err := integrations.FindExactAppStartDiskMock(mm, integrations.AppStartDiskLookup{
