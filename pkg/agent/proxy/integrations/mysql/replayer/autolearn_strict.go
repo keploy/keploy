@@ -312,6 +312,7 @@ func isMySQLIdentityFieldName(name string) bool {
 		s = s[dot+1:]
 	}
 	s = strings.Trim(s, "`\"[]")
+	s = strings.ReplaceAll(s, "-", "_")
 	switch s {
 	case "user", "username", "user_name", "userid", "user_id", "useruuid", "user_uuid",
 		"owner", "ownerid", "owner_id",
@@ -324,6 +325,7 @@ func isMySQLIdentityFieldName(name string) bool {
 		"shop", "shop_id", "shopid",
 		"branch", "branch_id", "branchid",
 		"account", "accountid", "account_id", "accountuuid", "account_uuid",
+		"account_number", "accountnumber", "account_no", "accountno",
 		"customer", "customerid", "customer_id", "customeruuid", "customer_uuid",
 		"client", "client_id", "clientid",
 		"member", "member_id", "memberid",
@@ -338,6 +340,7 @@ func isMySQLIdentityFieldName(name string) bool {
 		"sender", "sender_id", "senderid",
 		"author", "author_id", "authorid",
 		"creator", "creator_id", "creatorid",
+		"created_by", "createdby", "updated_by", "updatedby",
 		"assignee", "assignee_id", "assigneeid",
 		"email", "user_email", "role", "roles", "scope", "scopes",
 		"principal", "subject", "sub", "actor", "actor_id",
@@ -366,6 +369,7 @@ func isMySQLIdentityEntityName(entityKey string) bool {
 	if dot := strings.LastIndexByte(parent, '.'); dot >= 0 && dot+1 < len(parent) {
 		parent = parent[dot+1:]
 	}
+	parent = strings.ReplaceAll(parent, "-", "_")
 	switch parent {
 	case "tenant", "tenants",
 		"user", "users",
@@ -442,6 +446,51 @@ func jsonContainsMySQLIdentityKey(v any, ancestorIdentity bool, parentKey string
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// autoLearnDetectedPathHoldsIdentityJSON reports whether a field path that
+// noiseEngine.DetectRecorded proposes to mark as whole-parameter/whole-literal
+// noise holds a JSON string payload (on either the recorded or live side) that
+// contains any identity or credential key. Dropping that blanket mark prevents
+// an ordinary-door drift (e.g. a fresh UUID/event_id beside an unchanged
+// tenant) from disabling tenant/user checking on subsequent plain replays.
+func autoLearnDetectedPathHoldsIdentityJSON(gate *strictGate, matchedMock *models.Mock, path string) bool {
+	if gate == nil || matchedMock == nil || path == "" {
+		return false
+	}
+	dotted := strings.TrimPrefix(path, "body.")
+	checkMap := func(m map[string]any) bool {
+		if m == nil {
+			return false
+		}
+		v, _, ok := unwrapAutoLearnTypedEnvelope(m, dotted)
+		if !ok {
+			return false
+		}
+		v = autoLearnDecodeWireString(v)
+		raw, isStr := v.(string)
+		if !isStr {
+			return false
+		}
+		trimmed := strings.TrimSpace(raw)
+		if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+			return false
+		}
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var parsed any
+		if err := dec.Decode(&parsed); err != nil {
+			return false
+		}
+		return jsonContainsMySQLIdentityKey(parsed, false, "", 0)
+	}
+	if liveMap, ok := gate.liveBodyMapFor(matchedMock); ok && checkMap(liveMap) {
+		return true
+	}
+	if recMap, ok := gate.recBodyMapFor(matchedMock); ok && checkMap(recMap) {
+		return true
 	}
 	return false
 }

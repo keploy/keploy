@@ -5179,7 +5179,8 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			execNoise := executeBodyNoise(userBodyNoise, matchedMock, &req.PacketBundle)
 			detectedNoise, _ = noiseEngine.DetectRecorded(matchedMock, recorded, recordedOK, body, execNoise)
 			for p := range detectedNoise {
-				if autoLearnPathHasRegexGuard(execNoise, p) || autoLearnPathHasRegexGuard(matchedMock.Spec.ReqBodyNoise, p) {
+				if autoLearnPathHasRegexGuard(execNoise, p) || autoLearnPathHasRegexGuard(matchedMock.Spec.ReqBodyNoise, p) ||
+					autoLearnDetectedPathHoldsIdentityJSON(gate, matchedMock, p) {
 					delete(detectedNoise, p)
 				}
 			}

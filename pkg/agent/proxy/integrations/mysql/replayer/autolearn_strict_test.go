@@ -2300,3 +2300,71 @@ func TestMySQLAutoLearn_JSONParamWithIdentityRefusedAndFixAlongs(t *testing.T) {
 		}
 	})
 }
+
+func TestMySQLAutoLearn_OrdinaryDoorUUIDWithTenantDoesNotWriteBlanketMark(t *testing.T) {
+	t0 := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	winStart := t0.Add(-time.Second)
+	winEnd := t0.Add(time.Minute)
+
+	detectEng := replayer.NoiseEngineForTest(true, false)
+	strictEng := replayer.NoiseEngineForTest(false, false)
+
+	t.Run("exec_outbox_uuid_drifts_with_tenant_no_blanket_mark_and_replay2_refuses_other_tenant", func(t *testing.T) {
+		const q = "INSERT INTO outbox(payload) VALUES (?)"
+		m1 := mkAutoLearnExecMockWithAuth("m-outbox-uuid", q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tenant":"acme","event":"order.created","event_id":"11111111-2222-4333-8444-555555555555"}`},
+		}, 1, t0, "shop", "root")
+		mm := makeFilledExactMySQLManager(t, "tc-outbox-uuid", []*models.Mock{m1}, []*models.Mock{m1}, winStart, winEnd)
+		req1, dctx1 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tenant":"acme","event":"order.created","event_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}`},
+		}, "shop", "root")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req1, mm, dctx1, detectEng); err != nil || !ok {
+			t.Fatalf("learn run with new UUID and same tenant must be served by normal door (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+		reloaded := persistAndReloadMySQLMocks(t, []*models.Mock{m1}, mm.GetConsumedMocks())
+		if len(reloaded[0].Spec.ReqBodyNoise) > 0 {
+			t.Fatalf("ordinary detection must NOT write a blanket parameter mark when JSON holds tenant: got %v", reloaded[0].Spec.ReqBodyNoise)
+		}
+		// Replay 2 (plain keploy test, detection off): another tenant must be REFUSED.
+		mm2 := makeFilledExactMySQLManager(t, "tc-outbox-uuid", reloaded, reloaded, winStart, winEnd)
+		req2, dctx2 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tenant":"beta","event":"order.created","event_id":"cccccccc-dddd-4eee-8fff-999999999999"}`},
+		}, "shop", "root")
+		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, strictEng); err != nil || ok {
+			t.Fatalf("replay-2 with changed tenant beta must be REFUSED (ok=%v err=%v)", ok, err)
+		}
+		// Replay 2 with same tenant and another fresh UUID must still pass via normal door without any mark.
+		mm3 := makeFilledExactMySQLManager(t, "tc-outbox-uuid", reloaded, reloaded, winStart, winEnd)
+		req3, dctx3 := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tenant":"acme","event":"order.created","event_id":"12345678-1234-4123-8123-123456789abc"}`},
+		}, "shop", "root")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req3, mm3, dctx3, strictEng); err != nil || !ok {
+			t.Fatalf("replay-2 with same tenant acme and fresh UUID must still pass (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+	})
+
+	t.Run("extra_identity_spellings_account_number_created_by_user_hyphen_id_refused", func(t *testing.T) {
+		cases := []struct {
+			name string
+			rec  string
+			live string
+		}{
+			{"account_number", `{"account_number":"A1","order":{"amount":100}}`, `{"account_number":"A1","order":{"amount":250}}`},
+			{"created_by", `{"created_by":"u1","order":{"amount":100}}`, `{"created_by":"u1","order":{"amount":250}}`},
+			{"user-id", `{"user-id":"u1","order":{"amount":100}}`, `{"user-id":"u1","order":{"amount":250}}`},
+		}
+		for _, tc := range cases {
+			const q = "INSERT INTO outbox(payload) VALUES (?)"
+			m1 := mkAutoLearnExecMockWithAuth("m-"+tc.name, q, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: tc.rec},
+			}, 1, t0, "shop", "root")
+			mm := makeFilledExactMySQLManager(t, "tc-"+tc.name, []*models.Mock{m1}, []*models.Mock{m1}, winStart, winEnd)
+			req, dctx := mkAutoLearnExecLiveWithAuth(1, q, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: tc.live},
+			}, "shop", "root")
+			if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, detectEng); err != nil || ok {
+				t.Fatalf("%s: JSON with identity spelling must be REFUSED (ok=%v err=%v)", tc.name, ok, err)
+			}
+		}
+	})
+}
