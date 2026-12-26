@@ -1733,3 +1733,146 @@ func TestStrictHTTP_Row87_RenewOverlapAndConcurrentTwoUsers(t *testing.T) {
 		}
 	})
 }
+
+func TestStrictHTTP_Row94_RestartBodyTokenSignInAndBusinessCounterRows(t *testing.T) {
+	recAt := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	jwt1 := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6c2hvcDphcGkiLCJqdGkiOiIxMTExIn0.sig1111111111111111111111"
+	jwt2 := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6c2hvcDphcGkiLCJqdGkiOiIyMjIyIn0.sig2222222222222222222222"
+	jwt3 := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6c2hvcDpvdGhlciIsImp0aSI6IjMzMzMifQ.sig3333333333333333333333"
+
+	newOutsideMM := func(t *testing.T, m *models.Mock) (*MockManager, integrations.Integrations) {
+		t.Helper()
+		m.TestModeInfo.IsFiltered = false
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		m.TestModeInfo.LifetimeDerived = true
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-1", Start: recAt.Add(10 * time.Second), End: recAt.Add(15 * time.Second)},
+		})
+		mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactPool("startup", []string{m.Name})
+		return mm, httpint.New(zap.NewNop())
+	}
+
+	t.Run("vaultk8s_restart_and_other_sa_answered", func(t *testing.T) {
+		m := makeDynHTTPMock("vault-login-1", http.MethodPut, "vault.local", "/v1/auth/kubernetes/login",
+			"application/json", fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, jwt1),
+			`{"auth":{"client_token":"hvs.recorded123456","lease_duration":3600}}`, recAt)
+		mm, h := newOutsideMM(t, m)
+
+		// First start consumes the single outside recording.
+		raw1 := makeRawReq(http.MethodPut, "vault.local", "/v1/auth/kubernetes/login", "application/json",
+			fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, jwt2), map[string]string{"X-Vault-Request": "true"})
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw1); st != http.StatusOK || !strings.Contains(b, "hvs.recorded123456") {
+			t.Fatalf("first start vault login failed: %d %q", st, b)
+		}
+		// Restart (second start) with fresh token (and another SA) must also succeed.
+		raw2 := makeRawReq(http.MethodPut, "vault.local", "/v1/auth/kubernetes/login", "application/json",
+			fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, jwt3), map[string]string{"X-Vault-Request": "true"})
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw2); st != http.StatusOK || !strings.Contains(b, "hvs.recorded123456") {
+			t.Fatalf("restart vault login refused: %d %q", st, b)
+		}
+	})
+
+	t.Run("awssts_restart_fresh_token_and_session_name_answered", func(t *testing.T) {
+		m := makeDynHTTPMock("sts-login-1", http.MethodPost, "sts.local", "/",
+			"application/x-www-form-urlencoded",
+			"Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A000000000000%3Arole%2Fshop-api&RoleSessionName=aws-go-sdk-1735190001&Version=2011-06-15&WebIdentityToken="+jwt1,
+			`<AssumeRoleWithWebIdentityResponse><Credentials><SessionToken>sts-tok-1</SessionToken></Credentials></AssumeRoleWithWebIdentityResponse>`, recAt)
+		m.Spec.HTTPReq.Header["Amz-Sdk-Invocation-Id"] = "11111111-1111-4111-8111-111111111111"
+		mm, h := newOutsideMM(t, m)
+
+		raw1 := makeRawReq(http.MethodPost, "sts.local", "/", "application/x-www-form-urlencoded",
+			"Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A000000000000%3Arole%2Fshop-api&RoleSessionName=aws-go-sdk-1735190002&Version=2011-06-15&WebIdentityToken="+jwt2,
+			map[string]string{"Amz-Sdk-Invocation-Id": "22222222-2222-4222-8222-222222222222"})
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw1); st != http.StatusOK || !strings.Contains(b, "sts-tok-1") {
+			t.Fatalf("first start awssts failed: %d %q", st, b)
+		}
+		raw2 := makeRawReq(http.MethodPost, "sts.local", "/", "application/x-www-form-urlencoded",
+			"Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A000000000000%3Arole%2Fshop-api&RoleSessionName=aws-go-sdk-1735190009&Version=2011-06-15&WebIdentityToken="+jwt3,
+			map[string]string{"Amz-Sdk-Invocation-Id": "33333333-3333-4333-8333-333333333333"})
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw2); st != http.StatusOK || !strings.Contains(b, "sts-tok-1") {
+			t.Fatalf("restart awssts refused: %d %q", st, b)
+		}
+	})
+
+	t.Run("googlests_and_azurewi_restart_answered", func(t *testing.T) {
+		mg := makeDynHTTPMock("gsts-1", http.MethodPost, "sts.googleapis.local", "/v1/token",
+			"application/x-www-form-urlencoded",
+			"grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token="+jwt1+"&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt",
+			`{"access_token":"goog-tok-1","token_type":"Bearer"}`, recAt)
+		mmg, hg := newOutsideMM(t, mg)
+		for idx, tok := range []string{jwt2, jwt3} {
+			raw := makeRawReq(http.MethodPost, "sts.googleapis.local", "/v1/token", "application/x-www-form-urlencoded",
+				"grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token="+tok+"&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt", nil)
+			if st, b, _ := sendDynamicRawHTTP(t, hg, mmg, raw); st != http.StatusOK || !strings.Contains(b, "goog-tok-1") {
+				t.Fatalf("googlests start #%d failed: %d %q", idx+1, st, b)
+			}
+		}
+
+		ma := makeDynHTTPMock("azwi-1", http.MethodPost, "login.azure.local", "/tenant-1/oauth2/v2.0/token",
+			"application/x-www-form-urlencoded",
+			"client_assertion="+jwt1+"&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_id=app-1&grant_type=client_credentials",
+			`{"access_token":"az-tok-1","token_type":"Bearer"}`, recAt)
+		ma.Spec.HTTPReq.Header["Client-Request-Id"] = "44444444-4444-4444-8444-444444444444"
+		mma, ha := newOutsideMM(t, ma)
+		for idx, pair := range [][2]string{{jwt2, "55555555-5555-4555-8555-555555555555"}, {jwt3, "66666666-6666-4666-8666-666666666666"}} {
+			raw := makeRawReq(http.MethodPost, "login.azure.local", "/tenant-1/oauth2/v2.0/token", "application/x-www-form-urlencoded",
+				"client_assertion="+pair[0]+"&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_id=app-1&grant_type=client_credentials",
+				map[string]string{"Client-Request-Id": pair[1]})
+			if st, b, _ := sendDynamicRawHTTP(t, ha, mma, raw); st != http.StatusOK || !strings.Contains(b, "az-tok-1") {
+				t.Fatalf("azurewi start #%d failed: %d %q", idx+1, st, b)
+			}
+		}
+	})
+
+	t.Run("counter_rows_business_bizjwt_vaultrole_refused_on_restart", func(t *testing.T) {
+		// 1) business: order amount changed from 100 to 250 after restart -> refused.
+		mb := makeDynHTTPMock("order-1", http.MethodPost, "shop.local", "/v1/orders",
+			"application/json", `{"customer":"c-17","amount":100}`, `{"order":"ord-1","amount":100}`, recAt)
+		mmb, hb := newOutsideMM(t, mb)
+		rawB1 := makeRawReq(http.MethodPost, "shop.local", "/v1/orders", "application/json", `{"customer":"c-17","amount":100}`, nil)
+		if st, _, _ := sendDynamicRawHTTP(t, hb, mmb, rawB1); st != http.StatusOK {
+			t.Fatalf("business first start failed: %d", st)
+		}
+		rawB2 := makeRawReq(http.MethodPost, "shop.local", "/v1/orders", "application/json", `{"customer":"c-17","amount":250}`, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, hb, mmb, rawB2); st != http.StatusBadGateway {
+			t.Fatalf("business amount changed on restart must refuse (502): got %d %q", st, b)
+		}
+
+		// 2) bizjwt: order amount changed + fresh JWT beside it -> refused.
+		mj := makeDynHTTPMock("bizjwt-1", http.MethodPost, "shop.local", "/v1/orders",
+			"application/json", fmt.Sprintf(`{"customer":"c-17","amount":100,"approval":%q}`, jwt1), `{"order":"ord-2","amount":100}`, recAt)
+		mmj, hj := newOutsideMM(t, mj)
+		rawJ1 := makeRawReq(http.MethodPost, "shop.local", "/v1/orders", "application/json",
+			fmt.Sprintf(`{"customer":"c-17","amount":100,"approval":%q}`, jwt2), nil)
+		if st, _, _ := sendDynamicRawHTTP(t, hj, mmj, rawJ1); st != http.StatusOK {
+			t.Fatalf("bizjwt first start failed: %d", st)
+		}
+		rawJ2 := makeRawReq(http.MethodPost, "shop.local", "/v1/orders", "application/json",
+			fmt.Sprintf(`{"customer":"c-17","amount":250,"approval":%q}`, jwt3), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, hj, mmj, rawJ2); st != http.StatusBadGateway {
+			t.Fatalf("bizjwt amount+jwt changed on restart must refuse (502): got %d %q", st, b)
+		}
+
+		// 3) vaultrole: role changed from shop-api to shop-admin + fresh jwt -> refused.
+		mv := makeDynHTTPMock("vaultrole-1", http.MethodPut, "vault.local", "/v1/auth/kubernetes/login",
+			"application/json", fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, jwt1),
+			`{"auth":{"client_token":"hvs.recorded999999","lease_duration":3600}}`, recAt)
+		mmv, hv := newOutsideMM(t, mv)
+		rawV1 := makeRawReq(http.MethodPut, "vault.local", "/v1/auth/kubernetes/login", "application/json",
+			fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, jwt2), nil)
+		if st, _, _ := sendDynamicRawHTTP(t, hv, mmv, rawV1); st != http.StatusOK {
+			t.Fatalf("vaultrole first start failed: %d", st)
+		}
+		rawV2 := makeRawReq(http.MethodPut, "vault.local", "/v1/auth/kubernetes/login", "application/json",
+			fmt.Sprintf(`{"jwt":%q,"role":"shop-admin"}`, jwt3), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, hv, mmv, rawV2); st != http.StatusBadGateway {
+			t.Fatalf("vaultrole changed role on restart must refuse (502): got %d %q", st, b)
+		}
+	})
+}

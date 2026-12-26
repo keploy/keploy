@@ -8234,6 +8234,217 @@ func looksLikeJSONBytes(b []byte) bool {
 	return len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
 }
 
+func unquoteStrictDiffVal(s string) string {
+	s = strings.TrimSpace(s)
+	if unq, err := strconv.Unquote(s); err == nil {
+		return strings.TrimSpace(unq)
+	}
+	return s
+}
+
+func isOutsideLoginTokenKey(lowerLeaf string) bool {
+	switch lowerLeaf {
+	case "jwt", "webidentitytoken", "web_identity_token",
+		"subject_token", "subjecttoken",
+		"client_assertion", "clientassertion",
+		"id_token", "idtoken", "assertion",
+		"token", "access_token", "accesstoken",
+		"refresh_token", "refreshtoken",
+		"session_token", "sessiontoken",
+		"auth_token", "authtoken",
+		"client_secret", "clientsecret":
+		return true
+	}
+	return false
+}
+
+func isOutsideLoginEphemeralSessionKey(lowerLeaf string) bool {
+	switch lowerLeaf {
+	case "rolesessionname", "role_session_name",
+		"session_name", "sessionname",
+		"nonce", "state", "jti", "request_id", "requestid":
+		return true
+	}
+	return false
+}
+
+func isOutsideLoginEphemeralHeader(lowerHdr string) bool {
+	switch lowerHdr {
+	case "amz-sdk-invocation-id", "client-request-id",
+		"x-request-id", "x-correlation-id", "x-amzn-trace-id",
+		"traceparent", "tracestate", "x-amz-date", "date", "content-length":
+		return true
+	}
+	return false
+}
+
+func outsideLoginLeafKey(diffPath string) (string, bool) {
+	if !strings.HasPrefix(diffPath, "body.") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(diffPath, "body.")
+	if dot := strings.LastIndexByte(rest, '.'); dot >= 0 {
+		rest = rest[dot+1:]
+	}
+	if br := strings.IndexByte(rest, '['); br >= 0 {
+		rest = rest[:br]
+	}
+	rest = strings.ToLower(strings.TrimSpace(rest))
+	return rest, rest != ""
+}
+
+func isOutsideLoginTokenValue(recVal, liveVal string) bool {
+	if liveVal == "" {
+		return false
+	}
+	if strings.Contains(recVal, "[REDACTED]") || authid.IsMasked(recVal) {
+		return true
+	}
+	if strings.Count(liveVal, ".") == 2 && len(liveVal) >= 24 {
+		return true
+	}
+	return len(liveVal) >= 16 && (len(recVal) >= 16 || recVal == "")
+}
+
+func isOutsideLoginEphemeralSessionPair(recVal, liveVal string) bool {
+	if recVal == "" || liveVal == "" {
+		return false
+	}
+	if isClockDateOrTimeToken(recVal) && isClockDateOrTimeToken(liveVal) {
+		return true
+	}
+	if queryValueTypeClass(recVal) != "" && queryValueTypeClass(recVal) == queryValueTypeClass(liveVal) {
+		return true
+	}
+	// Prefix-plus-timestamp or prefix-plus-random session names such as
+	// aws-go-sdk-1735190001 -> aws-go-sdk-1735190009.
+	if ri := strings.LastIndexAny(recVal, "-_"); ri > 0 {
+		if li := strings.LastIndexAny(liveVal, "-_"); li == ri && recVal[:ri] == liveVal[:li] {
+			rs, ls := recVal[ri+1:], liveVal[li+1:]
+			if len(rs) >= 6 && len(ls) >= 6 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func outsideFormBodyLoginOnlyDiffs(recBody, liveBody []byte) (hasLogin, ok bool) {
+	rs, ls := string(recBody), string(liveBody)
+	if !looksLikeFormEncoded(rs) || !looksLikeFormEncoded(ls) {
+		return false, false
+	}
+	rf, rerr := url.ParseQuery(rs)
+	lf, lerr := url.ParseQuery(ls)
+	if rerr != nil || lerr != nil || len(rf) != len(lf) || len(rf) == 0 {
+		return false, false
+	}
+	for k, rvs := range rf {
+		lvs, exists := lf[k]
+		if !exists || len(rvs) != 1 || len(lvs) != 1 {
+			return false, false
+		}
+		if rvs[0] == lvs[0] {
+			continue
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if isOutsideLoginTokenKey(lk) && isOutsideLoginTokenValue(rvs[0], lvs[0]) {
+			hasLogin = true
+			continue
+		}
+		if isOutsideLoginEphemeralSessionKey(lk) && isOutsideLoginEphemeralSessionPair(rvs[0], lvs[0]) {
+			continue
+		}
+		return false, false
+	}
+	return hasLogin, hasLogin
+}
+
+// outsideWriteIsLoginOnlyRepeat reports whether every request difference on an
+// outside-of-test changed write is confined to a login/credential token
+// renewal (such as Vault Kubernetes login jwt, AWS STS WebIdentityToken,
+// Google subject_token, Azure client_assertion, or a login header, including
+// masked recorded tokens) plus optional per-attempt SDK request-id or session
+// name tokens, with all non-login fields (role, action, amount, customer, etc.)
+// equal. This allows an app restarted during replay to re-authenticate against
+// its single recorded sign-in while keeping business writes strictly refused.
+func outsideWriteIsLoginOnlyRepeat(input *req, m *models.Mock, diffs []strictField) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || len(diffs) == 0 {
+		return false
+	}
+	var (
+		formParsed bool
+		recForm    url.Values
+		liveForm   url.Values
+	)
+	lookupFormVal := func(diffPath string) (string, string) {
+		if !formParsed {
+			formParsed = true
+			if rf, err := url.ParseQuery(string(recordedBody(m.Spec.HTTPReq))); err == nil {
+				recForm = rf
+			}
+			if lf, err := url.ParseQuery(string(input.body)); err == nil {
+				liveForm = lf
+			}
+		}
+		key := strings.TrimPrefix(diffPath, "body.")
+		var rv, lv string
+		if vs := recForm[key]; len(vs) == 1 {
+			rv = vs[0]
+		}
+		if vs := liveForm[key]; len(vs) == 1 {
+			lv = vs[0]
+		}
+		return rv, lv
+	}
+
+	hasLoginDiff := false
+	for _, d := range diffs {
+		if d.diff.Kind != models.DiffKindValueChanged {
+			return false
+		}
+		p := d.diff.Path
+		if strings.HasPrefix(p, "header.") {
+			hk := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(p, "header.")))
+			if models.IsLoginWallHeader(hk) || isOutsideWriteCredentialHeader(hk) {
+				hasLoginDiff = true
+				continue
+			}
+			if isOutsideLoginEphemeralHeader(hk) {
+				continue
+			}
+			return false
+		}
+		if p == "body" {
+			hl, ok := outsideFormBodyLoginOnlyDiffs(recordedBody(m.Spec.HTTPReq), input.body)
+			if !ok {
+				return false
+			}
+			if hl {
+				hasLoginDiff = true
+			}
+			continue
+		}
+		if leaf, ok := outsideLoginLeafKey(p); ok {
+			rv := unquoteStrictDiffVal(d.diff.Expected)
+			lv := unquoteStrictDiffVal(d.diff.Actual)
+			if rv == "" && lv == "" {
+				rv, lv = lookupFormVal(p)
+			}
+			if isOutsideLoginTokenKey(leaf) && isOutsideLoginTokenValue(rv, lv) {
+				hasLoginDiff = true
+				continue
+			}
+			if isOutsideLoginEphemeralSessionKey(leaf) && isOutsideLoginEphemeralSessionPair(rv, lv) {
+				continue
+			}
+			return false
+		}
+		return false
+	}
+	return hasLoginDiff
+}
+
 func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	ctx context.Context,
 	input *req,
@@ -8242,7 +8453,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	n strictNoise,
 	cands []*models.Mock,
 ) *models.Mock {
-	if len(cands) == 0 || input == nil {
+	if len(cands) == 0 || input == nil || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
 	windows, _ := mockDb.(integrations.TestWindows)
@@ -8256,6 +8467,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		diffs     []strictField
 		hostTier  int
 		loginRank int
+		loginOnly bool
 	}
 	fitting := make([]fitEntry, 0, len(cands))
 	for _, m := range cands {
@@ -8283,6 +8495,10 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if len(diffs) == 0 {
 			continue
 		}
+		if outsideWriteIsLoginOnlyRepeat(input, m, diffs) {
+			fitting = append(fitting, fitEntry{mock: m, diffs: diffs, hostTier: ht, loginRank: lr, loginOnly: true})
+			continue
+		}
 		pureReceipt := isHTTPPureReceiptResponse(m.Spec.HTTPResp)
 		allAllowedValueChanges := true
 		for _, d := range diffs {
@@ -8306,14 +8522,8 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 				}
 			}
 			if strings.HasPrefix(d.diff.Path, "query.") && pureReceipt {
-				recVal := strings.TrimSpace(d.diff.Expected)
-				liveVal := strings.TrimSpace(d.diff.Actual)
-				if unq, err := strconv.Unquote(recVal); err == nil {
-					recVal = strings.TrimSpace(unq)
-				}
-				if unq, err := strconv.Unquote(liveVal); err == nil {
-					liveVal = strings.TrimSpace(unq)
-				}
+				recVal := unquoteStrictDiffVal(d.diff.Expected)
+				liveVal := unquoteStrictDiffVal(d.diff.Actual)
 				if (isClockDateOrTimeToken(recVal) && isClockDateOrTimeToken(liveVal)) ||
 					(queryValueTypeClass(recVal) != "" && queryValueTypeClass(recVal) == queryValueTypeClass(liveVal)) {
 					continue
@@ -8330,24 +8540,36 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	if len(fitting) == 0 {
 		return nil
 	}
-	if len(fitting) == 1 {
-		if !isHTTPPureReceiptResponse(fitting[0].mock.Spec.HTTPResp) {
-			return nil
+	allLoginOnly := true
+	for _, fe := range fitting {
+		if !fe.loginOnly {
+			allLoginOnly = false
+			break
 		}
-	} else {
-		refResp := fitting[0].mock.Spec.HTTPResp
-		for _, fe := range fitting[1:] {
-			if !httpOutsideResponsesEqualIgnoringReceiptHeaders(refResp, fe.mock.Spec.HTTPResp) {
+	}
+	if !allLoginOnly {
+		if len(fitting) == 1 {
+			if !isHTTPPureReceiptResponse(fitting[0].mock.Spec.HTTPResp) {
 				return nil
 			}
-		}
-		for _, fe := range fitting {
-			if responseEchoesUnmatchedRequestDiff(refResp, fe.diffs) {
-				return nil
+		} else {
+			refResp := fitting[0].mock.Spec.HTTPResp
+			for _, fe := range fitting[1:] {
+				if !httpOutsideResponsesEqualIgnoringReceiptHeaders(refResp, fe.mock.Spec.HTTPResp) {
+					return nil
+				}
+			}
+			for _, fe := range fitting {
+				if responseEchoesUnmatchedRequestDiff(refResp, fe.diffs) {
+					return nil
+				}
 			}
 		}
 	}
 	sort.SliceStable(fitting, func(i, j int) bool {
+		if fitting[i].loginOnly != fitting[j].loginOnly {
+			return fitting[i].loginOnly
+		}
 		if fitting[i].hostTier != fitting[j].hostTier {
 			return fitting[i].hostTier < fitting[j].hostTier
 		}
@@ -8358,11 +8580,20 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	})
 	picked := fitting[0].mock
 	if pairsTracker := h.headerPreferencePairsFor(mockDb); pairsTracker != nil && h.Logger != nil {
-		shapeKey := "outside_write_receipt:" + noticeRouteKey(input, picked)
-		if pairsTracker.EmitNoticeOnce(shapeKey) {
-			h.Logger.Info("HTTP replay notice: outside-of-test changed write answered from used receipt recording (reported once per call shape; values omitted)",
-				zap.String("route", noticeRouteKey(input, picked)),
-				zap.Int("fittingRecordings", len(fitting)))
+		if fitting[0].loginOnly {
+			shapeKey := "outside_write_signin_repeat:" + noticeRouteKey(input, picked)
+			if pairsTracker.EmitNoticeOnce(shapeKey) {
+				h.Logger.Info("HTTP replay notice: outside-of-test sign-in answered from used recording after token renewal (reported once per call shape; values omitted)",
+					zap.String("route", noticeRouteKey(input, picked)),
+					zap.Int("fittingRecordings", len(fitting)))
+			}
+		} else {
+			shapeKey := "outside_write_receipt:" + noticeRouteKey(input, picked)
+			if pairsTracker.EmitNoticeOnce(shapeKey) {
+				h.Logger.Info("HTTP replay notice: outside-of-test changed write answered from used receipt recording (reported once per call shape; values omitted)",
+					zap.String("route", noticeRouteKey(input, picked)),
+					zap.Int("fittingRecordings", len(fitting)))
+			}
 		}
 	}
 	return picked
