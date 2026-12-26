@@ -14,6 +14,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -2437,13 +2438,14 @@ func (s *scopedMockDb) OutsideUsedBetween(name string) bool {
 }
 
 // MockReplaySession implements integrations.MockReplaySessionReader.
-// A live-starts or worker-scoped view belongs to `keploy mock replay`;
-// pass-through test seams forward to the underlying MockMemDb.
+// A live-starts or worker-scoped view belongs to `keploy mock replay` under
+// the proven switch (KEPLOY_PROVEN=1); otherwise pass-through / shipped-default
+// sessions forward to the underlying MockMemDb.
 func (s *scopedMockDb) MockReplaySession() bool {
 	if s == nil {
 		return false
 	}
-	if s.live || s.src != nil {
+	if (s.live || s.src != nil) && provenswitch.On() {
 		return true
 	}
 	return integrations.MockReplaySession(s.MockMemDb)
