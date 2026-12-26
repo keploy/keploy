@@ -97,8 +97,9 @@ func inOpenTestForOutsideGuard(db MockMemDb) bool {
 	return false
 }
 
-// OutsideRecordingWritePolicy controls how AllowOutsideRecordingChangedValue
-// handles a status-only write call (isWrite == true) inside an open test
+// OutsideRecordingWritePolicy controls how
+// AllowOutsideRecordingChangedValueWithKind handles a status-only write call
+// (isWrite == true) inside an open test or ordinary gap after the first test
 // against a recording from outside every test when the changed value is
 // neither markedNoise nor dynamicval.VerdictAppMinted.
 //
@@ -128,51 +129,6 @@ const (
 // markedNoise always stay allowed).
 func outsideRecordingWritePolicyFor(_ models.Kind) OutsideRecordingWritePolicy {
 	return OutsideRecordingWriteRefuse
-}
-
-// AllowOutsideRecordingChangedValue answers whether a call handled on db may
-// accept a changed (non-equal) request value against candidate recording mk
-// when the caller does not supply a dynamicval.Kind.
-//
-// Callers that obtain a dynamicval.Verdict and dynamicval.Kind from
-// dynamicval.MatchValueVerdict (or MatchFieldValueVerdict) should call
-// AllowOutsideRecordingChangedValueWithKind so reads (isWrite == false, and
-// writes whose answer carries data) never excuse a changed UUID, ObjectId,
-// token, or other identifier as app-minted against an outside-every-test
-// recording inside a test or in a gap between two tests.
-//
-// Pass isWrite == false for reads and for writes whose answer carries data
-// (a returned id, row, or counter value). Pass isWrite == true for status-only
-// writes (such as +OK / 1 / 201), which follow the optional writePolicy
-// override or the protocol's default policy from outsideRecordingWritePolicyFor.
-//
-// Returns true when this rule does not forbid candidate mk; returns false when
-// the parser must refuse candidate mk.
-func AllowOutsideRecordingChangedValue(
-	db MockMemDb,
-	mk *models.Mock,
-	verdict dynamicval.Verdict,
-	markedNoise bool,
-	isWrite bool,
-	writePolicy ...OutsideRecordingWritePolicy,
-) bool {
-	if markedNoise || verdict == dynamicval.VerdictAppMinted {
-		return true
-	}
-	if mk == nil || !inOpenTestForOutsideGuard(db) {
-		return true
-	}
-	if !IsOutsideEveryTestRecording(db, mk) {
-		return true
-	}
-	if isWrite {
-		policy := outsideRecordingWritePolicyFor(mk.Kind)
-		if len(writePolicy) > 0 {
-			policy = writePolicy[0]
-		}
-		return policy != OutsideRecordingWriteRefuse
-	}
-	return false
 }
 
 const outsideGuardKindZooKeeper models.Kind = "ZooKeeper"

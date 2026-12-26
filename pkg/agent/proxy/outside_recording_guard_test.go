@@ -59,13 +59,13 @@ func TestAllowOutsideRecordingChangedValue_RealMockManagerAndWrappers(t *testing
 	}, []string{"test-1", "test-2"}, []string{mWorker.Name}, false)
 	mm.ServeExactWorker([]string{mWorker.Name})
 
-	// 1. Outside any test (app start): outside-recording guard does NOT block
-	// unclear changed values.
+	// 1. Outside any test (app start, before first test): outside-recording
+	// guard allows unclear changed values on unused outside recordings.
 	mm.ServeExactPool(models.PoolKeyNone, []string{mBootSession.Name, mBootPerTest.Name, mGapAfterFirst.Name})
 	bootCall := mm.MarkCallRound()
 	bootHeld, _ := mm.HoldToRound(bootCall)
 	for _, cand := range []*models.Mock{mBootSession, mBootPerTest, mGapAfterFirst, mWorker} {
-		if !integrations.AllowOutsideRecordingChangedValue(bootHeld, cand, dynamicval.VerdictUnclear, false, false) {
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(bootHeld, cand, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 			t.Fatalf("outside-test call blocked on %s", cand.Name)
 		}
 	}
@@ -75,19 +75,17 @@ func TestAllowOutsideRecordingChangedValue_RealMockManagerAndWrappers(t *testing
 	mm.ServeExactTestPreSend("test-1", []*models.Mock{mT1Own}, nil, false, nil, nil)
 	preCall := mm.MarkCallRound()
 	preHeld, _ := mm.HoldToRound(preCall)
-	if !integrations.AllowOutsideRecordingChangedValue(preHeld, mBootSession, dynamicval.VerdictUnclear, false, false) {
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(preHeld, mBootSession, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 		t.Fatalf("pre-send call (outside test) blocked on %s", mBootSession.Name)
 	}
 
 	// 3. Release test-1 (call INSIDE test-1):
 	// - Every recording from outside every test (before first test, after first
 	//   test, session, per-test gap, worker scope) MUST be refused on
-	//   VerdictUnclear and VerdictDifferent when unmarked.
-	// - VerdictAppMinted (proven clock/app-made) and markedNoise=true MUST be
-	//   allowed even on outside recordings.
-	// - test-1's own recording and test-2's owned recording are NOT outside-
-	//   every-test recordings (guard returns true; mapped-owner guard handles
-	//   neighbour-owned recordings).
+	//   VerdictUnclear, VerdictDifferent, and non-timestamp VerdictAppMinted
+	//   reads when unmarked; KindTimestamp and markedNoise=true stay allowed.
+	// - test-1's own unused recording is allowed; test-2's recording is another
+	//   test's recording and is refused on VerdictUnclear.
 	notBefore := time.Now()
 	mm.ReleaseExactTest("test-1", notBefore)
 	for time.Now().Before(notBefore.Add(time.Microsecond)) {
@@ -107,29 +105,33 @@ func TestAllowOutsideRecordingChangedValue_RealMockManagerAndWrappers(t *testing
 	} {
 		t.Run(dbCase.label, func(t *testing.T) {
 			for _, outsideCand := range []*models.Mock{mBootSession, mBootPerTest, mGapAfterFirst, mWorker} {
-				if integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictUnclear, false, false) {
+				if integrations.AllowOutsideRecordingChangedValueWithKind(dbCase.db, outsideCand, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 					t.Fatalf("%s: in-test read unclear changed value allowed on outside recording %s", dbCase.label, outsideCand.Name)
 				}
-				if integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictDifferent, false, false) {
+				if integrations.AllowOutsideRecordingChangedValueWithKind(dbCase.db, outsideCand, dynamicval.VerdictDifferent, dynamicval.KindNone, false, false) {
 					t.Fatalf("%s: in-test read different value allowed on outside recording %s", dbCase.label, outsideCand.Name)
 				}
-				if !integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictAppMinted, false, false) {
-					t.Fatalf("%s: in-test read VerdictAppMinted refused on outside recording %s", dbCase.label, outsideCand.Name)
+				if integrations.AllowOutsideRecordingChangedValueWithKind(dbCase.db, outsideCand, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+					t.Fatalf("%s: in-test read app-minted UUID allowed on outside recording %s", dbCase.label, outsideCand.Name)
 				}
-				if !integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictUnclear, true, false) {
+				if !integrations.AllowOutsideRecordingChangedValueWithKind(dbCase.db, outsideCand, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+					t.Fatalf("%s: in-test read KindTimestamp refused on outside recording %s", dbCase.label, outsideCand.Name)
+				}
+				if !integrations.AllowOutsideRecordingChangedValueWithKind(dbCase.db, outsideCand, dynamicval.VerdictUnclear, dynamicval.KindNone, true, false) {
 					t.Fatalf("%s: in-test read markedNoise refused on outside recording %s", dbCase.label, outsideCand.Name)
 				}
-				if integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictUnclear, false, true) {
+				if integrations.AllowOutsideRecordingChangedValueWithKind(dbCase.db, outsideCand, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
 					t.Fatalf("%s: in-test PG write default policy allowed on outside recording %s", dbCase.label, outsideCand.Name)
 				}
-				if !integrations.AllowOutsideRecordingChangedValue(dbCase.db, outsideCand, dynamicval.VerdictUnclear, false, true, integrations.OutsideRecordingWriteAllow) {
+				if !integrations.AllowOutsideRecordingChangedValueWithKind(dbCase.db, outsideCand, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true, integrations.OutsideRecordingWriteAllow) {
 					t.Fatalf("%s: in-test write with explicit allow override refused on outside recording %s", dbCase.label, outsideCand.Name)
 				}
 			}
-			for _, testOwned := range []*models.Mock{mT1Own, mT2Own} {
-				if !integrations.AllowOutsideRecordingChangedValue(dbCase.db, testOwned, dynamicval.VerdictUnclear, false, false) {
-					t.Fatalf("%s: outside-recording guard wrongly blocked test-owned recording %s", dbCase.label, testOwned.Name)
-				}
+			if !integrations.AllowOutsideRecordingChangedValueWithKind(dbCase.db, mT1Own, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+				t.Fatalf("%s: guard wrongly blocked open test's own unused recording %s", dbCase.label, mT1Own.Name)
+			}
+			if integrations.AllowOutsideRecordingChangedValueWithKind(dbCase.db, mT2Own, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+				t.Fatalf("%s: guard allowed another test's recording %s on VerdictUnclear", dbCase.label, mT2Own.Name)
 			}
 		})
 	}
@@ -167,13 +169,13 @@ func TestAllowOutsideRecordingChangedValue_WindowScheduleFallbackAndWorkerScope(
 
 	call := mm.MarkCallRound()
 	held, _ := mm.HoldToRound(call)
-	if integrations.AllowOutsideRecordingChangedValue(held, mBefore, dynamicval.VerdictUnclear, false, false) {
+	if integrations.AllowOutsideRecordingChangedValueWithKind(held, mBefore, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 		t.Fatalf("window fallback allowed unclear value on pre-first-test recording")
 	}
-	if integrations.AllowOutsideRecordingChangedValue(held, mGapAfter, dynamicval.VerdictUnclear, false, false) {
+	if integrations.AllowOutsideRecordingChangedValueWithKind(held, mGapAfter, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 		t.Fatalf("window fallback allowed unclear value on post-test gap recording")
 	}
-	if !integrations.AllowOutsideRecordingChangedValue(held, mOwn, dynamicval.VerdictUnclear, false, false) {
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(held, mOwn, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 		t.Fatalf("window fallback blocked open test's own recording")
 	}
 
@@ -192,17 +194,23 @@ func TestAllowOutsideRecordingChangedValue_WindowScheduleFallbackAndWorkerScope(
 	inWorkerScope := &scopedMockDb{MockMemDb: mm2, src: p, chain: []uint32{pidOpen}}
 	outsideWorkerScope := &scopedMockDb{MockMemDb: mm2, src: p, chain: []uint32{pidOutside}}
 
-	if integrations.AllowOutsideRecordingChangedValue(inWorkerScope, mBefore, dynamicval.VerdictUnclear, false, false) {
+	if integrations.AllowOutsideRecordingChangedValueWithKind(inWorkerScope, mBefore, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 		t.Fatalf("worker open scope allowed unclear changed value on outside pool recording")
 	}
-	if !integrations.AllowOutsideRecordingChangedValue(inWorkerScope, mBefore, dynamicval.VerdictAppMinted, false, false) {
-		t.Fatalf("worker open scope refused VerdictAppMinted on outside pool recording")
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(inWorkerScope, mBefore, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+		t.Fatalf("worker open scope refused KindTimestamp on outside pool recording")
 	}
-	if !integrations.AllowOutsideRecordingChangedValue(inWorkerScope, mOwn, dynamicval.VerdictUnclear, false, false) {
+	if integrations.AllowOutsideRecordingChangedValueWithKind(inWorkerScope, mBefore, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatalf("worker open scope allowed app-minted UUID on outside pool recording")
+	}
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(inWorkerScope, mOwn, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 		t.Fatalf("worker open scope blocked own recording")
 	}
-	if !integrations.AllowOutsideRecordingChangedValue(outsideWorkerScope, mBefore, dynamicval.VerdictUnclear, false, false) {
-		t.Fatalf("worker outside scope blocked outside pool recording")
+	// Once any worker test has begun (SetWorkerScope), an outside worker PID
+	// is in the post-first-test phase (BeforeFirstTest() == false) and must
+	// refuse changed reads against outside pool recordings.
+	if integrations.AllowOutsideRecordingChangedValueWithKind(outsideWorkerScope, mBefore, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatalf("worker outside scope after first test allowed unclear changed read on outside pool recording")
 	}
 }
 
@@ -506,7 +514,7 @@ func TestOutsideRecordingGuard_LiveScopedViewAndPidScopes(t *testing.T) {
 		if tc.db.BeforeFirstTest() {
 			t.Fatalf("%s: BeforeFirstTest = true while test-1 is open", tc.label)
 		}
-		if integrations.AllowOutsideRecordingChangedValue(tc.db, mBoot, dynamicval.VerdictDifferent, false, false) {
+		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mBoot, dynamicval.VerdictDifferent, dynamicval.KindNone, false, false) {
 			t.Fatalf("%s: allowed VerdictDifferent on outside recording inside open test", tc.label)
 		}
 		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mBoot, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
@@ -523,7 +531,7 @@ func TestOutsideRecordingGuard_LiveScopedViewAndPidScopes(t *testing.T) {
 	if !liveUnattr.InOpenTest() || liveUnattr.BeforeFirstTest() {
 		t.Fatal("two concurrent open tests: unattributed live view must report InOpenTest=true, BeforeFirstTest=false")
 	}
-	if integrations.AllowOutsideRecordingChangedValue(liveUnattr, mBoot, dynamicval.VerdictUnclear, false, false) {
+	if integrations.AllowOutsideRecordingChangedValueWithKind(liveUnattr, mBoot, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 		t.Fatal("two concurrent open tests: unattributed live view must refuse outside changed value")
 	}
 
@@ -550,7 +558,7 @@ func TestOutsideRecordingGuard_LiveScopedViewAndPidScopes(t *testing.T) {
 	if !liveWorker.InOpenTest() || !livePID0.InOpenTest() {
 		t.Fatal("begin without PID (SetScopeMocks open=true) must report InOpenTest=true on live view")
 	}
-	if integrations.AllowOutsideRecordingChangedValue(liveWorker, mBoot, dynamicval.VerdictDifferent, false, false) {
+	if integrations.AllowOutsideRecordingChangedValueWithKind(liveWorker, mBoot, dynamicval.VerdictDifferent, dynamicval.KindNone, false, false) {
 		t.Fatal("begin without PID (SetScopeMocks open=true) must refuse outside changed value on live view")
 	}
 	mm.SetScopeMocks([]*models.Mock{mT1}, []*models.Mock{mBoot}, false)
