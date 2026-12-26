@@ -1749,8 +1749,17 @@ func TestGenericDynamicVal_TwoProcessScopeIsolationCompactDatesNamesAndLookAlike
 		liveByPID := map[uint32]string{101: liveU1, 102: liveU2}
 		wantByPID := map[uint32]string{101: "resp-s1", 102: "resp-s2"}
 		for i, pid := range order {
-			live := fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, liveByPID[pid])
-			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(live)}, views[pid])
+			// Under `keploy mock replay` (scoped worker view), unlearned UUID
+			// drift must be refused while exact recorded calls stay isolated
+			// per worker in both orders.
+			liveDrift := fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, liveByPID[pid])
+			if ok, resp, _ := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveDrift)}, views[pid]); ok {
+				starts.Default = orig
+				mm.Close()
+				t.Fatalf("order=%v step=%d pid=%d: unlearned UUID drift in mock replay returned ok=true resp=%v, want refusal", order, i, pid, resp)
+			}
+			liveExact := fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, recU)
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveExact)}, views[pid])
 			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wantByPID[pid] {
 				starts.Default = orig
 				mm.Close()
@@ -1758,13 +1767,17 @@ func TestGenericDynamicVal_TwoProcessScopeIsolationCompactDatesNamesAndLookAlike
 			}
 		}
 		// Scope rerun (-count=2 via SetScopeMocks open=true, where RecordedSetGen
-		// does NOT advance) with fresh liveU3 for the same recorded recU must NOT
-		// be blocked by prior run's echo binding.
+		// does NOT advance): unlearned drift remains refused and exact rerun succeeds.
 		mm.SetScopeMocks(nil, []*models.Mock{m1.DeepCopy()}, true)
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, liveU3))}, v1); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "resp-s1" {
+		if ok, resp, _ := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, liveU3))}, v1); ok {
 			starts.Default = orig
 			mm.Close()
-			t.Fatalf("scope rerun with fresh liveU3 must succeed: ok=%v resp=%v err=%v", ok, resp, err)
+			t.Fatalf("scope rerun unlearned UUID drift in mock replay must refuse: resp=%v", resp)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"sync","trace_id":"%s"}`, recU))}, v1); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "resp-s1" {
+			starts.Default = orig
+			mm.Close()
+			t.Fatalf("scope rerun exact call must succeed: ok=%v resp=%v err=%v", ok, resp, err)
 		}
 		mm.Close()
 		starts.Default = orig
@@ -2121,43 +2134,51 @@ func TestGenericDynamicVal_MockOutgoingHoldToRoundTwoWorkersAndRerun(t *testing.
 		want1 := map[uint32]string{101: "a1-ok", 102: "b1-ok"}
 		want2 := map[uint32]string{101: "a2-ok", 102: "b2-ok"}
 
-		// Call 1 on each worker (binds recU -> liveFor[pid] on fresh WorkerViewForTest + HoldToRound).
+		// Call 1 on each worker: under `keploy mock replay` (scoped worker
+		// view), unlearned UUID drift is refused while exact recorded calls
+		// stay isolated per worker in both orders.
 		for _, pid := range order {
-			got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveFor[pid]))
+			if got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveFor[pid])); ok {
+				mm.Close()
+				t.Fatalf("order=%v pid=%d step1 unlearned UUID drift in mock replay returned %q, want refusal", order, pid, got)
+			}
+			got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, recU))
 			if !ok || got != want1[pid] {
 				mm.Close()
 				t.Fatalf("order=%v pid=%d step1: ok=%v got=%q want %q", order, pid, ok, got, want1[pid])
 			}
 		}
-		// Call 2 on a SECOND fresh WorkerViewForTest per worker: own bound UUID
-		// succeeds cleanly as app-made with 1 Info notice per worker (under Rule 4,
-		// single-candidate echo conflicts serve as Unclear rather than hard refusing).
+		// Call 2 on a SECOND fresh WorkerViewForTest per worker: exact recorded
+		// call serves each worker's own step2 cleanly with zero drift notices.
 		for _, pid := range order {
-			got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, liveFor[pid]))
+			got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, recU))
 			if !ok || got != want2[pid] {
 				mm.Close()
-				t.Fatalf("order=%v pid=%d step2 bound UUID: ok=%v got=%q want %q", order, pid, ok, got, want2[pid])
+				t.Fatalf("order=%v pid=%d step2 exact: ok=%v got=%q want %q", order, pid, ok, got, want2[pid])
 			}
 		}
-		if got := logs101.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		if got := logs101.FilterLevelExact(zapcore.InfoLevel).Len(); got != 0 {
 			mm.Close()
-			t.Fatalf("order=%v worker 101 Info notice count=%d, want 1", order, got)
+			t.Fatalf("order=%v worker 101 exact Info notice count=%d, want 0", order, got)
 		}
-		if got := logs102.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		if got := logs102.FilterLevelExact(zapcore.InfoLevel).Len(); got != 0 {
 			mm.Close()
-			t.Fatalf("order=%v worker 102 Info notice count=%d, want 1", order, got)
+			t.Fatalf("order=%v worker 102 exact Info notice count=%d, want 0", order, got)
 		}
 
-		// Test A rerun (A, B, A again = a1, a2) with fresh UUID liveU3:
-		// SetWorkerScope issues a fresh worker scope key, so prior Run 1 binding
-		// recU -> liveU1 never blocks Run 2's fresh recU -> liveU3.
+		// Test A rerun (A, B, A again = a1, a2): unlearned drift stays refused
+		// while exact recorded calls replay cleanly after scope reset.
 		p.ClearWorkerScope(101)
 		p.SetWorkerScope(101, []string{"a-step1", "a-step2"})
-		if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveU3)); !ok || got != "a1-ok" {
+		if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveU3)); ok {
+			mm.Close()
+			t.Fatalf("order=%v rerun step1 unlearned UUID drift in mock replay returned %q, want refusal", order, got)
+		}
+		if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step1","id":"%s"}`, recU)); !ok || got != "a1-ok" {
 			mm.Close()
 			t.Fatalf("order=%v rerun step1: ok=%v got=%q want a1-ok", order, ok, got)
 		}
-		if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, liveU3)); !ok || got != "a2-ok" {
+		if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, recU)); !ok || got != "a2-ok" {
 			mm.Close()
 			t.Fatalf("order=%v rerun step2: ok=%v got=%q want a2-ok", order, ok, got)
 		}

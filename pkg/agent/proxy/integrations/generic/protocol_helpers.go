@@ -2253,12 +2253,25 @@ func fitIDMatchScore(recRaw, liveRaw []byte) int {
 //     SQL_BATCH/RPC UTF-16LE SELECT
 //   - AMQP 0-9-1 protocol header and connection/channel/queue setup
 func isGenericBinaryReadRequest(buf []byte, reqBuff [][]byte) bool {
+	// ClickHouse Native TCP Client::Ping is a single 0x04 byte.
+	if len(buf) == 1 && buf[0] == 0x04 {
+		return true
+	}
 	// MQTT PINGREQ (2-byte fixed header 0xC0 0x00) is an idempotent keep-alive.
 	if len(buf) == 2 && buf[0] == 0xc0 && buf[1] == 0x00 {
 		return true
 	}
 	if len(buf) < 4 {
 		return false
+	}
+	// ClickHouse Native TCP Client::Hello (0x00) and read-only Client::Query (0x01).
+	if buf[0] == 0x00 && isClickHouseNativeHello(buf) {
+		return true
+	}
+	if buf[0] == 0x01 {
+		if q, ok := parseClickHouseNativeQuery(buf); ok && isClickHouseReadSQL(q.sql) {
+			return true
+		}
 	}
 	// 0. Neo4j Bolt handshake magic preamble (0x60 0x60 0xb0 0x17).
 	if bytes.HasPrefix(buf, []byte{0x60, 0x60, 0xb0, 0x17}) {

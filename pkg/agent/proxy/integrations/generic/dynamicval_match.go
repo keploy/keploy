@@ -45,7 +45,14 @@ const (
 	maxGenericDynamicParsedEntries = 4096
 	maxGenericDynamicParsedBytes   = 32 * 1024 * 1024
 	maxGenericDynamicTotalNodes    = 8 * 1024 * 1024
-	maxGenericDynamicScopes        = 64
+)
+
+// genericDynamicTotalNodesLimit defaults to maxGenericDynamicTotalNodes and is
+// only lowered by unit tests exercising work-limit fail-closed handling.
+var genericDynamicTotalNodesLimit = maxGenericDynamicTotalNodes
+
+const (
+	maxGenericDynamicScopes = 64
 )
 
 type genericVerdictKind uint8
@@ -2023,12 +2030,22 @@ func insertLiteralSlot(single map[uint64]genericStagedSlot, multi *map[uint64][]
 	}
 }
 
+func genericStoreViewKept(db integrations.MockMemDb) bool {
+	if db == nil || integrations.MockReplaySession(db) {
+		return false
+	}
+	if rev, ok := integrations.OutsidePoolRevision(db, models.GENERIC); ok && !integrations.KeptGeneration(rev) {
+		return false
+	}
+	return true
+}
+
 // getOrBuildStagedSnapshot returns the (scopeKey, StagingGeneration)-cached
 // generic snapshot (partitioned into filtered / ownUnf / ownAll / bgUnf + O(1)
 // literal and masked indexes) for db, building it ONCE per (scopeKey,
 // StagingGeneration) outside locks.
 func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockMemDb, scopeKey genericDynamicScopeKey, gen uint64) (*genericStagedSnapshot, error) {
-	if s == nil || gen == 0 || !integrations.KeptGeneration(gen) {
+	if s == nil || gen == 0 || !integrations.KeptGeneration(gen) || !genericStoreViewKept(db) {
 		return nil, nil
 	}
 	sKey := genericStagedSnapKey{scope: scopeKey, gen: gen}
@@ -2667,7 +2684,7 @@ func noteGenericBgServed(logger *zap.Logger, mockDb integrations.MockMemDb, m *m
 // stream ID & verified client timestamp, LDAP without message ID) BEFORE
 // checking background or cross-test pools.
 func findNormalizedAnsweredOwnRead(db integrations.MockMemDb, reqBuff [][]byte, baseOpts dynamicval.Options) (*models.Mock, bool) {
-	if db == nil || len(reqBuff) == 0 || integrations.OutsideTestView(db) {
+	if db == nil || len(reqBuff) == 0 || integrations.OutsideTestView(db) || baseOpts.MockReplay || integrations.MockReplaySession(db) {
 		return nil, false
 	}
 	probe, ok := prepareNormalizedLiveReadProbe(reqBuff)
@@ -2734,7 +2751,7 @@ func findNormalizedAnsweredOwnRead(db integrations.MockMemDb, reqBuff [][]byte, 
 }
 
 func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, reqBuff [][]byte, baseOpts dynamicval.Options, logger *zap.Logger, allowUnclear bool) (*models.Mock, genericDynamicMatchOutcome, bool) {
-	if db == nil || len(reqBuff) == 0 || integrations.OutsideTestView(db) {
+	if db == nil || len(reqBuff) == 0 || integrations.OutsideTestView(db) || baseOpts.MockReplay || integrations.MockReplaySession(db) {
 		return nil, genericDynamicMatchOutcome{}, false
 	}
 	st, _, scopeKey, hasScope := getGenericDynamicEcho(db)
@@ -3458,6 +3475,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		writeRandomCodeLookup = newGenericWriteRandomCodeLookup(db, tcsMocks, echo, echoEpoch, livePrep)
 	}
 
+	workLimitHit := false
 	evalCand := func(idx int, mock *models.Mock, allowOrderedStop, allowUnclearStop bool) (stop bool, aborted bool) {
 		if ctx != nil && ctx.Err() != nil {
 			return false, true
@@ -3468,18 +3486,8 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		if skipFn != nil && skipFn(mock) {
 			return false, false
 		}
-		if totalWork > maxGenericDynamicTotalNodes {
-			if len(orderedAppFits) == 0 && len(reorderedAppFits) == 0 && len(unclearFits) == 0 {
-				unclearFits = append(unclearFits, genericDynamicFit{
-					idx:           idx,
-					recordedAt:    mock.Spec.ReqTimestampMock,
-					usedDyn:       true,
-					anyUnclear:    true,
-					unclearCount:  1,
-					unclearField:  "payload",
-					unclearReason: "work_limit_exceeded",
-				})
-			}
+		if totalWork > genericDynamicTotalNodesLimit {
+			workLimitHit = true
 			return true, false
 		}
 		scannedCount++
@@ -3876,6 +3884,36 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 					}
 				}
 			}
+		}
+	}
+
+	if workLimitHit {
+		// Fail closed on incomplete dynamic scan: never fabricate a match on an
+		// unexamined recording or serve a partial-prefix winner. Still honor an
+		// exact byte-for-byte equal recording anywhere in tcsMocks (O(N), zero
+		// dynamic node work) so equal calls never regress past the limit.
+		if len(liveBytes) > 0 {
+			for idx, mock := range tcsMocks {
+				if mock == nil || len(mock.Spec.GenericRequests) == 0 {
+					continue
+				}
+				if skipFn != nil && skipFn(mock) {
+					continue
+				}
+				if mockRequestBytesEqual(mock.Spec.GenericRequests, liveBytes) {
+					return genericDynamicMatchOutcome{
+						index:        idx,
+						echoEpoch:    echoEpoch,
+						scopeKey:     scopeKey,
+						hasScope:     hasScope,
+						exactLiteral: true,
+					}
+				}
+			}
+		}
+		return genericDynamicMatchOutcome{
+			index:         -1,
+			unclearReason: "work_limit_exceeded",
 		}
 	}
 
@@ -4688,7 +4726,7 @@ func normalizeGenericClockOpts(opts dynamicval.Options) dynamicval.Options {
 }
 
 func sameCrossZoneClock(fieldName, recVal, liveVal string, opts dynamicval.Options) bool {
-	if opts.RecordedAt.IsZero() || recVal == "" || liveVal == "" || recVal == liveVal {
+	if opts.MockReplay || opts.RecordedAt.IsZero() || recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
 	}
 	if isKnownDateForClockOrder(fieldName, liveVal, opts) || isKnownDateForClockOrder(fieldName, recVal, opts) {
@@ -4951,6 +4989,9 @@ func isMidnightTimestamp(t time.Time) bool {
 // from 0s while keeping <=10s polling jitter tied), and via
 // dynamicval.SameClockDistance for calendar dates, periods, and midnight dates.
 func sameExactClockDistance(recVal, liveVal string, opts dynamicval.Options) bool {
+	if opts.MockReplay {
+		return false
+	}
 	if !opts.RecordedAt.IsZero() {
 		if rt, ok1 := parseGenericTimestampForClockDist(recVal); ok1 {
 			if lt, ok2 := parseGenericTimestampForClockDist(liveVal); ok2 {
@@ -5011,6 +5052,12 @@ func (s *dynamicMatchSession) markUnclear(field, reason string) genericMatchVerd
 }
 
 func (s *dynamicMatchSession) markUnclearCore(field, reason string) genericMatchVerdict {
+	if s.opts.MockReplay {
+		if field == "" {
+			field = "payload"
+		}
+		return refuseGeneric(reasonDynamicVal, field)
+	}
 	s.usedDyn = true
 	s.anyUnclear = true
 	s.unclearCount++
@@ -5757,7 +5804,7 @@ func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, li
 			res.exactLiteral = isExactBytes
 			return res
 		}
-		if !sess.aborted && matchBinaryObjectPayload(recPrep.raw, livePrep.raw, true) {
+		if !sess.aborted && !sess.opts.MockReplay && matchBinaryObjectPayload(recPrep.raw, livePrep.raw, true) {
 			uv := sess.markUnclear("binary_body", "binary_object_diff")
 			return makeDynamicMatchResult(sess, uv, false)
 		}
@@ -5783,7 +5830,7 @@ func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, li
 		if handled, v := matchBinaryObjectWithPrefix(binSess, recPrep.raw, livePrep.raw); handled {
 			return makeDynamicMatchResult(binSess, v, false)
 		}
-		if matchBinaryObjectPayload(recPrep.raw, livePrep.raw, false) {
+		if !binSess.opts.MockReplay && matchBinaryObjectPayload(recPrep.raw, livePrep.raw, false) {
 			uv := binSess.markUnclear("binary_body", "binary_object_diff")
 			return makeDynamicMatchResult(binSess, uv, false)
 		}
@@ -5915,7 +5962,7 @@ func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, li
 		}
 		return makeDynamicMatchResult(binSess, v, false)
 	}
-	if matchBinaryObjectPayload(recPrep.raw, livePrep.raw, false) {
+	if !binSess.opts.MockReplay && matchBinaryObjectPayload(recPrep.raw, livePrep.raw, false) {
 		uv := binSess.markUnclear("binary_body", "binary_object_diff")
 		return makeDynamicMatchResult(binSess, uv, false)
 	}
@@ -7036,7 +7083,7 @@ func matchAMQP091BodyWithPrep(sess *dynamicMatchSession, recOwner, liveOwner *pr
 		if !v.isRefused() || sess.aborted {
 			return v
 		}
-		if matchBinaryObjectPayload(recBody, liveBody, true) {
+		if !sess.opts.MockReplay && matchBinaryObjectPayload(recBody, liveBody, true) {
 			return sess.markUnclear("binary_body", "binary_object_diff")
 		}
 		return v
@@ -7057,7 +7104,7 @@ func matchAMQP091BodyWithPrep(sess *dynamicMatchSession, recOwner, liveOwner *pr
 		}
 		return v
 	}
-	if matchBinaryObjectPayload(recBody, liveBody, false) {
+	if !sess.opts.MockReplay && matchBinaryObjectPayload(recBody, liveBody, false) {
 		return sess.markUnclear("binary_body", "binary_object_diff")
 	}
 	// Binary AMQP body (e.g. protobuf/msgpack without text runs): treat
@@ -7698,6 +7745,9 @@ func isInsidePrintableUTF8Run(b []byte, pos int) bool {
 // each side must also lie within 2 hours of its own clock so past business
 // values inside the 400-day window are never treated as timestamps.
 func isBinaryEpochWindowValid(recBytes, liveBytes []byte, bigEndian bool, opts dynamicval.Options) (string, string, bool) {
+	if opts.MockReplay {
+		return "", "", false
+	}
 	var rb, lb uint64
 	if bigEndian {
 		rb = binary.BigEndian.Uint64(recBytes)
@@ -7871,6 +7921,12 @@ func dropPairedEpochPhantomRuns(sess *dynamicMatchSession, recRaw, liveRaw []byt
 func matchBinaryFramedTextRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, genericMatchVerdict) {
 	if len(recRaw) < 4 || len(liveRaw) < 4 || len(recRaw) > maxGenericDynamicValBytes || len(liveRaw) > maxGenericDynamicValBytes {
 		return false, genericMatchVerdict{}
+	}
+	// ClickHouse Native TCP Query packets: compare SQL and stage/compression
+	// strictly while treating client metadata (user, address, OS user, host,
+	// client name, query ID) as ordering-only (Unclear with notice).
+	if handled, v := matchClickHouseNativeQueryPayload(sess, recRaw, liveRaw); handled {
+		return true, v
 	}
 	// Go protobuf wire-encoded map<string,string> sequences (unordered keys).
 	if handled, v := matchProtobufStringMapPayload(sess, recRaw, liveRaw); handled {

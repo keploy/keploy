@@ -104,3 +104,18 @@ func JudgeGenericPairForTest(ctx context.Context, recRaw, liveRaw []byte, opts d
 	v := judgeGenericPair(ctx, recRaw, liveRaw, opts)
 	return v.kind.String(), string(v.reason), v.place
 }
+
+// GenericOutsideWriteShapeForTest exposes genericOutsideWriteShape so unit
+// tests verify that no raw payload bytes, topics, or destinations leak into
+// Info-level outside-write notices.
+func GenericOutsideWriteShapeForTest(reqBuff [][]byte) string {
+	return genericOutsideWriteShape(reqBuff)
+}
+
+// SetGenericDynamicTotalNodesLimitForTest overrides genericDynamicTotalNodesLimit
+// for unit tests verifying fail-closed behavior at the work-limit cap.
+func SetGenericDynamicTotalNodesLimitForTest(limit int) func() {
+	prev := genericDynamicTotalNodesLimit
+	genericDynamicTotalNodesLimit = limit
+	return func() { genericDynamicTotalNodesLimit = prev }
+}
