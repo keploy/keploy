@@ -4671,8 +4671,8 @@ func isPlainAlphaPathWord(seg string, minLen int) bool {
 }
 
 // isAllUpperAlpha reports whether seg is a pure uppercase ASCII word of at
-// least minLen characters with at least two distinct letters when len >= 3
-// (e.g. "US", "EU", "ALICE", "ACMECORP", never "AAAAAAAAAAAA").
+// least minLen characters, excluding long repeated-letter sequences such as
+// zero-padded Base64 ("AAAAAAAAAAAA") while still matching short codes ("AAA").
 func isAllUpperAlpha(seg string, minLen int) bool {
 	if len(seg) < minLen {
 		return false
@@ -4687,13 +4687,13 @@ func isAllUpperAlpha(seg string, minLen int) bool {
 			distinct = true
 		}
 	}
-	return len(seg) < 3 || distinct
+	return len(seg) <= 4 || distinct
 }
 
-// isShortAlphaDigitTag reports whether seg is a short prefix tag of 1-2 ASCII
-// letters followed by 1-4 digits (e.g. "v1", "v2", "u1", "u2", "t10").
+// isShortAlphaDigitTag reports whether seg is a prefix tag of 1-2 ASCII
+// letters followed by digits (e.g. "v1", "v2", "u1", "u10000", "id20000").
 func isShortAlphaDigitTag(seg string) bool {
-	if len(seg) < 2 || len(seg) > 6 {
+	if len(seg) < 2 || len(seg) > 16 {
 		return false
 	}
 	letters := 0
@@ -4701,17 +4701,17 @@ func isShortAlphaDigitTag(seg string) bool {
 		letters++
 	}
 	digits := len(seg) - letters
-	if letters < 1 || letters > 2 || digits < 1 || digits > 4 {
+	if letters < 1 || letters > 2 || digits < 1 {
 		return false
 	}
 	return isAllDigits(seg[letters:])
 }
 
 // isHumanWordWithSuffix reports whether seg is a CamelCase/PascalCase word or
-// a plain word with a short human suffix such as a single uppercase variant
-// letter ("TenantA", "RegionB", "UserX") or 1-4 trailing digits ("user1",
-// "order12", "OrderV20"), excluding degenerate repeated-letter prefixes such as
-// zero-padded Base64 ("AAAAAAAAAAAA1234567").
+// a plain word with a human suffix such as a single uppercase variant letter
+// ("TenantA", "RegionB", "UserX") or trailing digits ("user1", "order12",
+// "org10000", "OrderV20"), excluding degenerate repeated-letter prefixes such
+// as zero-padded Base64 ("AAAAAAAAAAAA1234567").
 func isHumanWordWithSuffix(seg string) bool {
 	if len(seg) < 3 || strings.ContainsAny(seg, "-_./+=") {
 		return false
@@ -5095,7 +5095,9 @@ func hasResidualHumanEdgeSeg(s string) bool {
 		if len(seg) >= 3 && isAllDigits(seg) {
 			return true
 		}
-		if leading && len(seg) >= 2 && len(seg) <= 4 && (seg[0] == 'v' || seg[0] == 'V' || seg[0] == 'u' || seg[0] == 'U') && isAllDigits(seg[1:]) {
+		if leading && len(seg) >= 2 && len(seg) <= 16 &&
+			((seg[0] == 'v' || seg[0] == 'V' || seg[0] == 'u' || seg[0] == 'U') && isAllDigits(seg[1:]) ||
+				(len(seg) >= 3 && strings.EqualFold(seg[:2], "id") && isAllDigits(seg[2:]))) {
 			return true
 		}
 		return false
@@ -5123,6 +5125,16 @@ func isStrippedBase64SigRemainder(full, rem string) (hasStd bool, ok bool) {
 	fullPadded := strings.HasSuffix(full, "=")
 	if _, rStd, rOk := isStrictStdBase64BinaryCandidateWithPad(rem, fullPadded); rOk {
 		return rStd, true
+	}
+	// Fail closed if the stripped remainder itself decodes as Base64 JSON,
+	// printable UTF-8/ASCII text (e.g. Basic credentials), or low-entropy bytes
+	// so decoding the surrounding equal path prefix can never mask them.
+	if len(rem)%4 != 1 {
+		if dec, ok := decodeBase64Flexible(rem); ok {
+			if isJSONPayload(dec) || (len(dec) >= 8 && isPrintableUTF8Text(dec)) || isPrintableASCIIText(dec) || !hasDistinctBytes(dec, 4) {
+				return false, false
+			}
+		}
 	}
 	if _, fullStd, fullOk := isStrictStdBase64BinaryCandidate(full); !fullOk || !fullStd {
 		return false, false
@@ -5286,6 +5298,13 @@ func IsBase64BinaryTokenPair(recVal, liveVal string, opts Options) bool {
 	if (recCore != uRec || liveCore != uLive) && hasKnownWrappedSegment(opts, recCore, liveCore) {
 		return false
 	}
+	if i := strings.IndexByte(recCore, '/'); i > 0 && i <= 4 {
+		if j := strings.IndexByte(liveCore, '/'); j > 0 && j <= 4 && recCore[:i] != liveCore[:j] {
+			if isKnownPair(opts, recCore[:i], liveCore[:j]) {
+				return false
+			}
+		}
+	}
 	if recCore != uRec || liveCore != uLive {
 		return true
 	}
@@ -5293,9 +5312,10 @@ func IsBase64BinaryTokenPair(recVal, liveVal string, opts Options) bool {
 	return handled && ok && kind == KindBase64Token
 }
 
-// IsBase64JSONOrTextPair reports whether either recVal or liveVal decodes as
-// Base64 to JSON or printable ASCII/UTF-8 text so callers judge it as a whole
-// value instead of splitting on '/' or accepting it as an opaque token.
+// IsBase64JSONOrTextPair reports whether either recVal or liveVal (whole or
+// after stripping an equal leading/trailing human path edge) decodes as Base64
+// to JSON or printable ASCII/UTF-8 text so callers judge it whole and refuse
+// it instead of splitting on '/' or accepting it as an opaque token.
 func IsBase64JSONOrTextPair(recVal, liveVal string) bool {
 	check := func(raw string) bool {
 		if raw == "" || len(raw) > MaxJWTLen {
@@ -5310,7 +5330,26 @@ func IsBase64JSONOrTextPair(recVal, liveVal string) bool {
 		}
 		return false
 	}
-	return check(recVal) || check(liveVal)
+	if check(recVal) || check(liveVal) {
+		return true
+	}
+	uRec := unescapeIfPercentEncoded(recVal)
+	uLive := unescapeIfPercentEncoded(liveVal)
+	if recRem, liveRem, stripped := stripEqualHumanPathEdge(uRec, uLive); stripped {
+		checkStripped := func(rem string) bool {
+			if check(rem) {
+				return true
+			}
+			if len(rem) >= 8 && len(rem) <= MaxJWTLen && len(rem)%4 != 1 {
+				if dec, ok := decodeBase64Flexible(rem); ok {
+					return isJSONPayload(dec) || (len(dec) >= 8 && isPrintableUTF8Text(dec)) || isPrintableASCIIText(dec)
+				}
+			}
+			return false
+		}
+		return checkStripped(recRem) || checkStripped(liveRem)
+	}
+	return false
 }
 
 // tryDecodeBase64Candidate checks whether s is a syntactically valid standard
@@ -5723,7 +5762,7 @@ func base64SlashSegmentsAllowed(s string, slashOnly bool) bool {
 		}
 		seg := s[start:end]
 		if len(seg) > 0 {
-			if isHexDigestLen(seg) || isAnyUUIDSyntax(seg) || isHexToken(seg, 32, 32) || IsObjectID(seg) {
+			if isHexDigestLen(seg) || isAnyUUIDSyntax(seg) || isHexToken(seg, 32, 32) || IsObjectID(seg) || isValidIBAN(seg) {
 				return false
 			}
 			if slashOnly {
