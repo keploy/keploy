@@ -8611,7 +8611,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		candDiffs := strictDiff(ctx, input, live, m, n)
 		envBlocked := false
 		for _, d := range candDiffs {
-			if isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(cands, d) {
+			if isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(mockDb, m, cands, d) {
 				envBlocked = true
 				break
 			}
@@ -8621,7 +8621,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		}
 		diffs := len(candDiffs)
 		if alreadyUsed {
-			if minUsedDiffs < 0 || diffs < minUsedDiffs {
+			if outsideWriteRepeatSafeForCall(ctx, input, live, n, []*models.Mock{m}) && (minUsedDiffs < 0 || diffs < minUsedDiffs) {
 				minUsedDiffs = diffs
 			}
 			continue
@@ -8878,22 +8878,23 @@ func isOutsideWriteProtectedBodyKey(diffPath string) bool {
 	return false
 }
 
-// isOutsideWriteEnvOrServiceBodyKey reports whether a body.* diff path names an
-// environment/service/namespace field. Inside an open test these fields remain
-// strictly guarded; outside every test a single recorded value may be renamed
-// in CI while routes with multiple recorded values (or where the live value is
-// recorded on another candidate) stay refused.
+// isOutsideWriteEnvOrServiceBodyKey reports whether the leaf segment of a
+// body.* diff path names an environment/service/namespace field. Matching only
+// the final segment ensures nested fields such as body.Service.ID or
+// body.service.started_at are not mistaken for service names.
 func isOutsideWriteEnvOrServiceBodyKey(diffPath string) bool {
 	trimmed := strings.TrimPrefix(strings.ToLower(diffPath), "body.")
-	for _, part := range strings.Split(trimmed, ".") {
-		if br := strings.IndexByte(part, '['); br >= 0 {
-			part = part[:br]
-		}
-		part = strings.TrimSpace(part)
-		switch part {
-		case "namespace", "service", "service_name", "servicename", "env", "environment":
-			return true
-		}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) == 0 {
+		return false
+	}
+	last := parts[len(parts)-1]
+	if br := strings.IndexByte(last, '['); br >= 0 {
+		last = last[:br]
+	}
+	switch strings.TrimSpace(last) {
+	case "namespace", "service", "service_name", "servicename", "env", "environment":
+		return true
 	}
 	return false
 }
@@ -8940,8 +8941,21 @@ func jsonBodyFieldScalar(body []byte, bodyDotPath string) (string, bool) {
 	}
 }
 
-func outsideEnvOrServiceDiffBlocked(cands []*models.Mock, d strictField) bool {
+func outsideEnvOrServiceDiffBlocked(mockDb integrations.MockMemDb, m *models.Mock, cands []*models.Mock, d strictField) bool {
+	recVal := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Expected))
 	liveVal := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual))
+	// Ask dynamicval first: never block app-made values (UUIDs, timestamps,
+	// dates, tokens) or Unclear pairs; only block plain differing words.
+	if recVal != "" && liveVal != "" {
+		opts := dynamicval.Options{
+			FieldName:  d.diff.Path,
+			RecordedAt: recordedTimestampOf(m),
+			Now:        integrations.AppClockNow(mockDb, time.Now()),
+		}
+		if v, _, _ := dynamicval.MatchFieldValueVerdict(d.diff.Path, recVal, liveVal, opts); v != dynamicval.VerdictDifferent {
+			return false
+		}
+	}
 	seen := make(map[string]struct{}, 2)
 	for _, cm := range cands {
 		if cm == nil || cm.Spec.HTTPReq == nil {
@@ -9405,7 +9419,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		pureReceipt := !m.HasSpilledResponse() && isHTTPPureReceiptResponse(m.Spec.HTTPResp)
 		allAllowedValueChanges := true
 		for _, d := range diffs {
-			if d.diff.Kind != models.DiffKindValueChanged || isOutsideWriteProtectedBodyKey(d.diff.Path) || (isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(cands, d)) {
+			if d.diff.Kind != models.DiffKindValueChanged || isOutsideWriteProtectedBodyKey(d.diff.Path) || (isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(mockDb, m, cands, d)) {
 				allAllowedValueChanges = false
 				break
 			}

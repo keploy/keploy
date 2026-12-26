@@ -339,6 +339,61 @@ func TestStrictHTTP_OutsideRepeatEnvScopeDiskStreamAndSpilledPerson(t *testing.T
 					}
 				}
 			})
+
+			t.Run("service_nested_uuids_and_timestamps_answered_in_both_modes", func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+
+				// Consul Catalog().Register style: two start-up PUTs with fresh UUIDs
+				// nested inside a "Service" object.
+				mReg1 := makeDynHTTPMock("consul-reg-1", http.MethodPut, "consul.local", "/v1/catalog/register",
+					"application/json", `{"Node":"n1","Service":{"ID":"11111111-1111-4111-8111-111111111111","Service":"orders","Port":8080}}`,
+					`true`, t0.Add(time.Second))
+				mReg2 := makeDynHTTPMock("consul-reg-2", http.MethodPut, "consul.local", "/v1/catalog/register",
+					"application/json", `{"Node":"n1","Service":{"ID":"22222222-2222-4222-8222-222222222222","Service":"orders","Port":9090}}`,
+					`true`, t0.Add(2*time.Second))
+				mmReg := newOutsideMM(t, []*models.Mock{mReg1, mReg2})
+
+				for i, liveBody := range []string{
+					`{"Node":"n1","Service":{"ID":"33333333-3333-4333-8333-333333333333","Service":"orders","Port":8080}}`,
+					`{"Node":"n1","Service":{"ID":"44444444-4444-4444-8444-444444444444","Service":"orders","Port":9090}}`,
+				} {
+					if st, b := sendRawHTTPWithHeaders(t, h, mmReg, http.MethodPut, "consul.local", "/v1/catalog/register",
+						"application/json", liveBody, nil); st != http.StatusOK || b != `true` {
+						t.Fatalf("consul register %d with fresh nested Service.ID UUID must be answered (200): status=%d body=%q", i+1, st, b)
+					}
+				}
+
+				// Heartbeat with fresh timestamps nested inside a "service" object,
+				// plus dynamic UUIDs directly at a leaf "service" field.
+				mHb1 := makeDynHTTPMock("hb-1", http.MethodPost, "hb.local", "/v1/heartbeat",
+					"application/json", `{"service":{"name":"orders","started_at":"2026-12-26T10:00:01Z"}}`,
+					`{"ok":true}`, t0.Add(time.Second))
+				mHb2 := makeDynHTTPMock("hb-2", http.MethodPost, "hb.local", "/v1/heartbeat",
+					"application/json", `{"service":{"name":"orders","started_at":"2026-12-26T10:00:02Z"}}`,
+					`{"ok":true}`, t0.Add(2*time.Second))
+				mmHb := newOutsideMM(t, []*models.Mock{mHb1, mHb2})
+				for i, liveBody := range []string{
+					`{"service":{"name":"orders","started_at":"2026-12-26T10:00:31Z"}}`,
+					`{"service":{"name":"orders","started_at":"2026-12-26T10:00:32Z"}}`,
+				} {
+					if st, b := sendRawHTTPWithHeaders(t, h, mmHb, http.MethodPost, "hb.local", "/v1/heartbeat",
+						"application/json", liveBody, nil); st != http.StatusOK || b != `{"ok":true}` {
+						t.Fatalf("heartbeat %d with fresh nested service.started_at must be answered (200): status=%d body=%q", i+1, st, b)
+					}
+				}
+
+				mLeaf1 := makeDynHTTPMock("leaf-svc-1", http.MethodPost, "hb.local", "/v1/instance",
+					"application/json", `{"service":"11111111-1111-4111-8111-111111111111","kind":"boot"}`,
+					`{"ok":true}`, t0.Add(time.Second))
+				mLeaf2 := makeDynHTTPMock("leaf-svc-2", http.MethodPost, "hb.local", "/v1/instance",
+					"application/json", `{"service":"22222222-2222-4222-8222-222222222222","kind":"boot"}`,
+					`{"ok":true}`, t0.Add(2*time.Second))
+				mmLeaf := newOutsideMM(t, []*models.Mock{mLeaf1, mLeaf2})
+				if st, b := sendRawHTTPWithHeaders(t, h, mmLeaf, http.MethodPost, "hb.local", "/v1/instance",
+					"application/json", `{"service":"55555555-5555-4555-8555-555555555555","kind":"boot"}`, nil); st != http.StatusOK || b != `{"ok":true}` {
+					t.Fatalf("leaf service field with app-made UUID must be answered (200): status=%d body=%q", st, b)
+				}
+			})
 		})
 	}
 }
