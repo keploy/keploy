@@ -34,7 +34,9 @@ func TestStoreMocks_SpillThresholdAndContainerCeiling(t *testing.T) {
 	// is deterministic even inside a larger host cgroup.
 	const containerLimit = 4 << 20
 	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(containerLimit))
-	prevLimit := debug.SetMemoryLimit(containerLimit)
+	// Use 75% of containerLimit (<= 90% effective GOMEMLIMIT cap) so the
+	// effective-GOMEMLIMIT subtests exercise the 50% lazy spill trigger.
+	prevLimit := debug.SetMemoryLimit(3 << 20)
 	t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
 
 	ctx := context.Background()
