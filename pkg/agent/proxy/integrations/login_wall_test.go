@@ -709,6 +709,33 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 		// 8. Same-user re-login across two workers (empty cookie jar), Odoo random
 		// JSON-RPC id, Django CSRF token, vCenter Basic empty body, and logout +
 		// re-login MUST all link, while different users remain separated.
+		mkHTTP := func(name, method, rawURL, reqCookie, body, setCookie string) *models.Mock {
+			reqHdr := map[string]string{"Host": host}
+			if reqCookie != "" {
+				reqHdr["Cookie"] = reqCookie
+			}
+			respHdr := map[string]string{}
+			if setCookie != "" {
+				respHdr["Set-Cookie"] = setCookie
+			}
+			return &models.Mock{
+				Name: name,
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0.Add(time.Second),
+					HTTPReq: &models.HttpReq{
+						Method: models.Method(method),
+						URL:    rawURL,
+						Header: reqHdr,
+						Body:   body,
+					},
+					HTTPResp: &models.HttpResp{
+						StatusCode: 200,
+						Header:     respHdr,
+					},
+				},
+			}
+		}
 		reloginMocks := []*models.Mock{
 			// Two workers signing in with empty jar for the same SAP account.
 			mkHTTP("w1-login", "POST", "https://"+host+"/b1s/v1/Login", "", `{"CompanyDB":"SBODemo","UserName":"svc","Password":"secret"}`, "B1SESSION=w1s; Path=/"),
