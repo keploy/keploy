@@ -1505,6 +1505,7 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 			}
 		}
 	}
+	a.releaseServedSet()
 
 	storage := &ClientMockStorage{
 		filtered:   make([]*models.Mock, len(filtered)),
@@ -1571,6 +1572,38 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 	}
 	a.logger.Debug("Successfully stored mocks for client")
 	return nil
+}
+
+// releaseServedSet releases, as the next set's mocks begin to arrive, what
+// the agent built of the test set it last served that answers no call once
+// the set is over: the proxy's per-test tier and parser state
+// (coreAgent.SetMocksReleaser), what its stored mocks cache decoded
+// (proxyPkg.DiskMocks.ShrinkCaches) and the decoded snapshot of its
+// unfiltered mocks (decodedUnf); each is built again on demand. By then the
+// set is over: the replay reads its end before it uploads the next set's
+// mocks. Kept until the next set's first staging, a replay that keeps the
+// agent alive across test sets held them together with the next set's mocks
+// for the whole of every upload after its first.
+//
+// What can answer the application's calls stays until that staging, and the
+// stored mocks stay published until the upload commits (finalizeClientMocks):
+// an upload refused part way leaves the set served as before.
+func (a *Agent) releaseServedSet() {
+	if prev, ok := a.clientMocks.Load(uint64(0)); ok {
+		if ps, _ := prev.(*ClientMockStorage); ps != nil {
+			for _, d := range []*proxyPkg.DiskMocks{ps.diskMocks, ps.unfilteredDisk} {
+				if d != nil {
+					d.ShrinkCaches()
+				}
+			}
+			ps.decodedUnfMu.Lock()
+			ps.decodedUnf = nil
+			ps.decodedUnfMu.Unlock()
+		}
+	}
+	if r, ok := a.Proxy.(coreAgent.SetMocksReleaser); ok {
+		r.ReleaseSetMocks()
+	}
 }
 
 // finalizeClientMocks publishes a fully-built storage as the active client mock
@@ -1720,6 +1753,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	if uint64(total) > math.MaxUint32 {
 		return fmt.Errorf("storemocks stream: a set of %d mocks: a mock's place in the set counts at most %d", total, uint64(math.MaxUint32))
 	}
+	a.releaseServedSet()
 	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
 	var disk *proxyPkg.DiskMocks
 	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {

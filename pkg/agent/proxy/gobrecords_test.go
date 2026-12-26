@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -156,5 +158,102 @@ func TestASecondDecoderReadsANestedInterfaceMock(t *testing.T) {
 		}
 		d.records.put(held)
 		_ = d.Close()
+	}
+}
+
+// encodedSequence is what the store encodes in a set: mocks whose first and
+// nested interface values teach definitions (lessons), answers kept apart,
+// one 16 MiB record, and small ones after it.
+func encodedSequence() []any {
+	base := time.Unix(1_700_000_000, 0).UTC()
+	var vs []any
+	for _, m := range nestedMocks() {
+		vs = append(vs, m)
+	}
+	vs = append(vs,
+		&spilledResponse{HTTP: &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("r", 3*responseSpillMinBytes)}},
+		bigMockAt("big", base, 16<<20),
+		&spilledResponse{Mongo: mongoAnswerMock("mongo", 2, 2*responseSpillMinBytes).Spec.MongoResponses},
+		perTestMockAt("small-after-big", 3),
+		mysqlExecMock("d-json", 4, map[string]interface{}{"k": 1.5}),
+	)
+	return vs
+}
+
+// TestAStoreWritesEachRecordAsOneEncoderIntoOneBufferDid: every record and
+// lesson the store keeps is byte for byte what one gob.Encoder writing into
+// one reused buffer, copied out after each encode, wrote for the same values
+// encoded as many times: what the store kept before it wrote each record into
+// a slice of its own.
+func TestAStoreWritesEachRecordAsOneEncoderIntoOneBufferDid(t *testing.T) {
+	g := newGobRecords()
+	var refBuf bytes.Buffer
+	ref := gob.NewEncoder(&refBuf)
+	var lessons [][]byte
+	store := func(b []byte) (int64, int, error) {
+		lessons = append(lessons, b)
+		return int64(len(lessons)), len(b), nil
+	}
+	for i, v := range encodedSequence() {
+		encodes, kept := g.encodes.Load(), len(lessons)
+		rec, err := g.encodeLocked(v, false, 0, store)
+		if err != nil {
+			t.Fatalf("value %d: %v", i, err)
+		}
+		var want [][]byte
+		for range g.encodes.Load() - encodes {
+			refBuf.Reset()
+			if err := ref.Encode(v); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, bytes.Clone(refBuf.Bytes()))
+		}
+		if len(want) == 0 || !bytes.Equal(rec, want[len(want)-1]) {
+			t.Fatalf("value %d: record of %d bytes differs from the one encoder's last write (%d encodes)", i, len(rec), len(want))
+		}
+		if len(lessons) > kept && !bytes.Equal(lessons[kept], want[0]) {
+			t.Fatalf("value %d: lesson of %d bytes differs from the one encoder's first write", i, len(lessons[kept]))
+		}
+	}
+	if len(lessons) < 2 {
+		t.Fatalf("precondition: %d lessons kept, want the first mock's and a nested interface's", len(lessons))
+	}
+}
+
+// TestARecordIsKeptInASliceOfItsOwnSize: after a 16 MiB record and a small
+// one, the store holds no encode buffer of the big one's size: the small
+// record's slice is its own size, and nothing is left behind.
+func TestARecordIsKeptInASliceOfItsOwnSize(t *testing.T) {
+	g := newGobRecords()
+	store := func(b []byte) (int64, int, error) { return 0, len(b), nil }
+	big, err := g.encodeLocked(bigMockAt("big", time.Unix(1, 0), 16<<20), false, 0, store)
+	if err != nil || len(big) < 16<<20 {
+		t.Fatalf("precondition: big record of %d bytes, %v", len(big), err)
+	}
+	small, err := g.encodeLocked(perTestMockAt("small", 2), false, 0, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cap(small) > 2*len(small) {
+		t.Fatalf("a %d-byte record is kept in %d bytes, want its own size", len(small), cap(small))
+	}
+}
+
+// TestReleaseKeepsWhereALostLessonStartedStreamsOfTheirOwn: after an encode
+// lost a lesson, the records from its offset are streams of their own; a
+// later release (Finalize) must not move that start, or records written
+// between the two would be read with a decoder that never saw their types.
+func TestReleaseKeepsWhereALostLessonStartedStreamsOfTheirOwn(t *testing.T) {
+	g := newGobRecords()
+	failing := func([]byte) (int64, int, error) { return 0, 0, errors.New("disk full") }
+	if _, err := g.encodeLocked(perTestMockAt("first", 1), false, 5, failing); err == nil {
+		t.Fatal("a lesson the store failed to keep was not an error")
+	}
+	if g.freshFrom != 5 || g.enc != nil {
+		t.Fatalf("after the lost lesson: freshFrom=%d enc=%v, want 5 and no encoder", g.freshFrom, g.enc != nil)
+	}
+	g.release(100)
+	if g.freshFrom != 5 {
+		t.Fatalf("release moved the start of streams of their own to %d, want 5", g.freshFrom)
 	}
 }
