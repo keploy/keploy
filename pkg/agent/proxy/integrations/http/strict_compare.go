@@ -167,7 +167,7 @@ func unmaskedStrictNoise(n strictNoise) strictNoise {
 }
 
 func hasAnyNoiseMarks(m *models.Mock, n strictNoise) bool {
-	return (m != nil && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0)) || hasGlobalNoiseMarkings(n)
+	return (m != nil && (len(m.Spec.ReqBodyNoise) > 0 || (len(m.Noise) > 0 && !hasURLRedaction()))) || hasGlobalNoiseMarkings(n)
 }
 
 func (n strictNoise) withValueOnly(m map[string]bool) strictNoise {
@@ -710,6 +710,9 @@ func newStrictKnown(m *models.Mock, n strictNoise, but map[string]bool) strictKn
 	var mockNoise []string
 	if n.unmaskMarks && !n.noiseStrict {
 		diffNoise = strictNoiseWithoutUserMarks(n)
+		if hasURLRedaction() {
+			mockNoise = m.Noise
+		}
 	} else {
 		learnedNoise = m.Spec.ReqBodyNoise
 		mockNoise = m.Noise
@@ -963,6 +966,9 @@ func strictDiffOffRoute(ctx context.Context, input *req, live destination, liveP
 	var mockNoise []string
 	if n.unmaskMarks && !n.noiseStrict {
 		diffNoise = strictNoiseWithoutUserMarks(n)
+		if hasURLRedaction() {
+			mockNoise = m.Noise
+		}
 	} else {
 		learnedNoise = m.Spec.ReqBodyNoise
 		mockNoise = m.Noise
@@ -1783,6 +1789,10 @@ func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]s
 			continue
 		}
 		if len(rv) == len(lv) && len(k.mockNoise) > 0 && queryValuesMatchModuloRedacted(name, rv, lv, k.n.url, k.mockNoise) {
+			continue
+		}
+		if len(rv) != len(lv) && len(k.mockNoise) > 0 && hasURLRedaction() &&
+			redactedURLValueMatches(k.mockNoise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: name}, strings.Join(rv, ", "), strings.Join(lv, ", ")) {
 			continue
 		}
 		out = append(out, shaped(path, shape, models.DiffKindValueChanged, strings.Join(rv, ", "), strings.Join(lv, ", ")))

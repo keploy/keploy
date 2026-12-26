@@ -51,7 +51,7 @@ func (h *HTTP) byteEqualBodyMatches(body []byte, schemaMatched []*models.Mock) [
 }
 
 // isHTTPOutsideTestAnyMode reports whether db is outside every open test
-// regardless of KEPLOY_PROVEN so Rule A's non-consuming second look applies in
+// regardless of KEPLOY_PROVEN so outside second look's non-consuming second look applies in
 // both shipped-default and KEPLOY_PROVEN=1 modes.
 func (h *HTTP) isHTTPOutsideTestAnyMode(db, base integrations.MockMemDb) bool {
 	if db == nil {
@@ -76,7 +76,7 @@ func (h *HTTP) isHTTPOutsideTestAnyMode(db, base integrations.MockMemDb) bool {
 
 // findExactHTTPMatchInRecordedSet scans the full immutable recorded set for an
 // exact byte-equal HTTP recording (same method, path, query, compatible host,
-// and byte-equal body). Used by Row 118 so a post-answer call whose own exact
+// and byte-equal body). Used by so a post-answer call whose own exact
 // recording exists in the recorded set never receives an unrelated outside mock.
 func findExactHTTPMatchInRecordedSet(mockDb integrations.MockMemDb, input *req, live destination) (bool, *models.Mock) {
 	if mockDb == nil || input == nil || input.url == nil {
@@ -115,8 +115,8 @@ func findExactHTTPMatchInRecordedSet(mockDb integrations.MockMemDb, input *req, 
 		}
 		return false
 	}
-	if okAll, errAll := integrations.RangeAllRecordedSet(mockDb, check); errAll != nil || !okAll {
-		_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, check)
+	if okRec, errRec := integrations.RangeRecordedSet(mockDb, models.HTTP, check); errRec != nil || !okRec {
+		_, _ = integrations.RangeAllRecordedSet(mockDb, check)
 	}
 	return found, matched
 }
@@ -162,7 +162,7 @@ func recordedQueryEqual(rawURL string, urlParams map[string]string, liveQuery ur
 	return true
 }
 
-// outsideRuleAQueryValuesOK enforces Rule A on outside-of-test second-look
+// outsideRuleAQueryValuesOK enforces outside second look on outside-of-test second-look
 // candidates: query parameter keys must match, and each differing query value
 // is accepted only when it is a date/time token or same-class dynamic/app-made
 // value (matching v3.13.23, which refuses changed query words like ?env=ci
@@ -288,9 +288,9 @@ func outsideRuleAProtectedBodyDiff(ctx context.Context, input *req, live destina
 	return false
 }
 
-// selectOutsideRuleASecondLook implements Rule A outside every open test:
+// selectOutsideRuleASecondLook implements outside second look outside every open test:
 // after the strict outside choice finds nothing, take a second look using
-// 3.13.23's own selection over visible recordings, enforcing only Rule A's
+// 3.13.23's own selection over visible recordings, enforcing only outside second look's
 // known-other-host/tenant/user wall and Row 118's exact-in-set guard.
 // Candidates already used or belonging to no test are preferred ahead of
 // unspent recordings belonging to a test still to come, and the caller MUST
@@ -321,6 +321,15 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
 	livePersonKnownInCands := false
+	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
+	loginWallIdx := integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
+	isLoginHeaderNoise := func(lk string) bool {
+		return n.header[lk] || len(n.headerPats[lk]) > 0
+	}
+	loginHost := live.host
+	if loginHost == "" {
+		loginHost = liveHost(input)
+	}
 
 	passesWall := func(m *models.Mock) bool {
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
@@ -329,7 +338,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if string(m.Spec.HTTPReq.Method) != input.method {
 			return false
 		}
-		// Rule A guard (c) + INBOX 12:59 (1): same path (modulo dated or
+		// outside second look guard (c) + INBOX 12:59 (1): same path (modulo dated or
 		// dynamic ID segments; never another static word in the path), and
 		// query values equal apart from dates, app-made tokens, or "ONLY ONE
 		// VALUE" exception (1 distinct recorded value at that query key and
@@ -363,6 +372,10 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
 			return false
 		}
+		if oneLoginTr != nil && !anyFitHasExactLogin([]*models.Mock{m}, liveH) &&
+			oneLoginTr.hasSeenRecordedLoginLive(loginHost, liveH, m, loginWallIdx, isLoginHeaderNoise) {
+			return false
+		}
 		if outsideRuleAProtectedBodyDiff(ctx, input, live, m, n) {
 			return false
 		}
@@ -393,23 +406,22 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		}
 	}
 
-	// Row 118: if an exact byte-equal recording exists anywhere in the full
-	// recorded set (e.g. a call arriving in the gap just after its test closed),
-	// serve that exact recording non-consumingly (if wall permits) rather than
-	// guessing an unrelated outside recording.
-	if len(input.body) > 0 {
-		if exactInSet, exactMock := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
-			if exactMock != nil && passesWall(exactMock) {
-				if livePerson != "" && livePersonKnownInCands {
-					if cp := h.cachedMockPerson(exactMock); cp != "" && cp != livePerson {
-						return nil
-					}
+	// if an exact recording exists anywhere in the full recorded set
+	// (reads and writes alike, e.g. a call arriving in the gap right after its
+	// test closed), serve that exact recording non-consumingly ONLY if nobody
+	// else needs it and wall permits; otherwise refuse rather than serving
+	// another ID's recording.
+	if exactInSet, exactMock := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
+		if exactMock != nil && passesWall(exactMock) && isHTTPOutsideSafeExactMock(mockDb, exactMock) {
+			if livePerson != "" && livePersonKnownInCands {
+				if cp := h.cachedMockPerson(exactMock); cp != "" && cp != livePerson {
+					return nil
 				}
-				h.emitRuleAOutsideNotice(mockDb, input, exactMock)
-				return exactMock
 			}
-			return nil
+			h.emitRuleAOutsideNotice(mockDb, input, exactMock)
+			return exactMock
 		}
+		return nil
 	}
 
 	var safeTier []*models.Mock
@@ -456,16 +468,17 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		return recordedBefore(chosenTier[i], chosenTier[j])
 	})
 
-	// 3.13.23 selection within the winning tier.
+	// 3.13.23 selection within the winning tier, advancing through equally-good
+	// candidates via outside second look's non-consuming per-set mark (polling: 1,2,3,3,3).
 	var picked *models.Mock
 	if byteEq := h.byteEqualBodyMatches(input.body, chosenTier); len(byteEq) > 0 {
-		picked = byteEq[0]
+		picked = h.ruleAPickWithNonConsumingMark(mockDb, byteEq)
 	} else {
 		callBody := callBodyRead{raw: input.body}
 		if sameCall := h.sameCallBodies(chosenTier, callBody.get(), userBodyNoise); len(sameCall) > 0 {
-			picked = sameCall[0]
+			picked = h.ruleAPickWithNonConsumingMark(mockDb, sameCall)
 		} else if len(chosenTier) == 1 {
-			picked = chosenTier[0]
+			picked = h.ruleAPickWithNonConsumingMark(mockDb, chosenTier)
 		} else {
 			pool := chosenTier
 			if pkg.IsJSON(input.body) {
@@ -474,11 +487,35 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				}
 			}
 			if len(pool) == 1 {
-				picked = pool[0]
-			} else if okF, fuzzyBest, errF := h.performFuzzyMatch(ctx, pool, input.body); errF == nil && okF && fuzzyBest != nil {
-				picked = fuzzyBest
+				picked = h.ruleAPickWithNonConsumingMark(mockDb, pool)
 			} else {
-				picked = pool[0]
+				// Filter to candidates not yet served by outside second look's non-consuming
+				// mark first so polling sequences (loading, loading, ready)
+				// advance 1, 2, 3, 3, 3 even when bodies are identical.
+				candPool := pool
+				if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+					var unserved []*models.Mock
+					for _, m := range pool {
+						if m != nil && !tr.wasRuleAServed(m.Name) {
+							unserved = append(unserved, m)
+						}
+					}
+					if len(unserved) > 0 {
+						candPool = unserved
+					} else {
+						candPool = pool[len(pool)-1:]
+					}
+				}
+				if len(candPool) == 1 {
+					picked = h.ruleAPickWithNonConsumingMark(mockDb, candPool)
+				} else if okF, fuzzyBest, errF := h.performFuzzyMatch(ctx, candPool, input.body); errF == nil && okF && fuzzyBest != nil {
+					picked = fuzzyBest
+					if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+						tr.markRuleAServed(picked.Name)
+					}
+				} else {
+					picked = h.ruleAPickWithNonConsumingMark(mockDb, candPool)
+				}
 			}
 		}
 	}
@@ -572,10 +609,10 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 		}
 	}
 	// If SchemaMatch found no dated/id match (e.g. a dated path with empty clock
-	// or extra query param drift), still allow Row 118 exact check via empty cands.
+	// or extra query param drift), still allow exact check via empty cands.
 	if len(cands) == 0 {
 		// Include same-path (exact or dated/id-normalized) candidates so
-		// Rule A's "ONLY ONE VALUE" query exception (e.g. GET /settings?env=ci
+		// outside second look's "ONLY ONE VALUE" query exception (e.g. GET /settings?env=ci
 		// when only env=prod was recorded) and dated paths are evaluated by
 		// selectOutsideRuleASecondLook's strict path/query/wall checks.
 		liveNorm := idKey(input.method, input.url.Path)

@@ -296,6 +296,13 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				}
 			}
 			if len(trueExact) == 0 {
+				if hasURLRedaction() {
+					rFits, minSlots := preferFewerRedactedURLFits(input, fits, n.url)
+					rFits = preferLatestStartupBoot(rFits, ownedBy(ctx), integrations.StartupCutoffOf(mockDb))
+					if minSlots > 0 && ambiguousRedactedURLFits(input, rFits, n.url, minSlots) {
+						return nil, nil, false, errAmbiguousRedactedURL
+					}
+				}
 				if allowDynamic {
 					// All Exact Door fits relied on noise marks; send the pool
 					// through ONE-DOOR ranking in strictDynamicValServe. Preserve
@@ -827,6 +834,7 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 }
 
 func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool, uniformPlain bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	var allFitsBeforeOwn []*models.Mock
 	if !uniformPlain {
 		var minRedactedSlots int
 		fits, minRedactedSlots = preferFewerRedactedURLFits(input, fits, n.url)
@@ -843,6 +851,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 					}
 				}
 				if len(ownFits) > 0 {
+					allFitsBeforeOwn = fits
 					fits = ownFits
 				}
 			}
@@ -853,6 +862,14 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		return nil, nil, false, nil
 	}
 	fits, _, loginTier := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	if len(fits) == 0 && len(allFitsBeforeOwn) > 0 {
+		if nonOwnSame := h.filterSameLoginNonOwnFits(ctx, input, live, allFitsBeforeOwn, own, mockDb, n); len(nonOwnSame) > 0 {
+			nonOwnSame = filterOutsideToInsideClockFits(ctx, input, nonOwnSame, own, mockDb)
+			if len(nonOwnSame) > 0 {
+				fits, _, loginTier = h.filterLoginWallFits(ctx, input, live, nonOwnSame, own, mockDb, n)
+			}
+		}
+	}
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
@@ -1114,6 +1131,17 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		}
 		return nil, answered, false, nil
 	}
+	if ledgerKey, isCrossUnseen := h.oneLoginCICrossServeKey(ctx, input, live, picked, own, mockDb, n); isCrossUnseen {
+		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+			tr.markServedForLiveLogin(ledgerKey, picked.Name)
+		}
+		if emitHeaderNotice != nil {
+			emitHeaderNotice(picked)
+		} else {
+			emitOneLoginCINoticeOnce(h.Logger, h.headerPreferencePairsFor(mockDb), input, picked, n)
+		}
+		return picked.ShallowCopy(), nil, false, nil
+	}
 	claimCtx := ctx
 	if !provenswitch.On() && !integrations.ExactServing(mockDb) &&
 		(maskedBodySignIn || (isReadOnlyHTTPMock(picked) && !mockHasDifferingLoginHeader(input, picked, n))) {
@@ -1165,6 +1193,15 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	if st := servedInReplayFor(mockDb); st != nil {
 		st.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
 		st.recordWordClaim(ctx, mockDb, input, picked)
+	}
+	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil && !mockHasDifferingLoginHeader(input, picked, n) {
+		host := live.host
+		if host == "" {
+			host = liveHost(input)
+		}
+		tr.recordServedOwnLogin(host, picked, func(lk string) bool {
+			return n.header[lk] || len(n.headerPats[lk]) > 0
+		})
 	}
 	if served != nil && input.method != http.MethodGet && input.method != http.MethodHead && requestHasClockDateOrTime(input) {
 		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {

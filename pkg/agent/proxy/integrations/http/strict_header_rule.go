@@ -667,12 +667,72 @@ func (h *HTTP) filterLoginWallFits(
 	if host == "" {
 		host = liveHost(input)
 	}
+	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
+	liveLedgerKey := liveLoginLedgerKey(host, liveH, isNoise)
+	if oneLoginTr != nil && liveLedgerKey != "" {
+		var unservedForLogin []*models.Mock
+		for _, m := range fits {
+			if m != nil && !oneLoginTr.wasServedForLiveLogin(liveLedgerKey, m.Name) {
+				unservedForLogin = append(unservedForLogin, m)
+			}
+		}
+		fits = unservedForLogin
+		if len(fits) == 0 {
+			return nil, nil, models.LoginReadTierRefused
+		}
+	}
 	idx := integrations.LoginWallIndexFor(mockDb, models.HTTP, fits)
 	if idx == nil {
 		return fits, nil, models.LoginReadTierRefused
 	}
 	matchedKeys := idx.MatchingLiveHeaders(host, liveH, isNoise)
 	if len(matchedKeys) == 0 {
+		// Tenant wall headers and recorded logins already seen live in this
+		// replay always refuse a differing live login even when the live
+		// value itself was not in idx.
+		var keptNoMatch []*models.Mock
+		var wallRefused []string
+		seenR := make(map[string]struct{}, 2)
+		for _, m := range fits {
+			if m == nil || m.Spec.HTTPReq == nil {
+				continue
+			}
+			refused := false
+			for hk, rv := range m.Spec.HTTPReq.Header {
+				lk := strings.ToLower(hk)
+				if !models.IsTenantWallHeader(lk) || isNoise(lk) {
+					continue
+				}
+				if authid.IsMasked(rv) || strings.Contains(rv, "[REDACTED]") {
+					continue
+				}
+				if lv, okL := liveH[lk]; okL && models.NormalizeLoginWallValue(lk, lv) != models.NormalizeLoginWallValue(lk, rv) {
+					refused = true
+					if _, dup := seenR[lk]; !dup {
+						seenR[lk] = struct{}{}
+						wallRefused = append(wallRefused, lk)
+					}
+				}
+			}
+			if !refused && oneLoginTr != nil && oneLoginTr.hasSeenRecordedLoginLive(host, liveH, m, idx, isNoise) {
+				refused = true
+				for hk := range m.Spec.HTTPReq.Header {
+					lk := strings.ToLower(hk)
+					if models.IsLoginWallHeader(lk) && !models.IsTenantWallHeader(lk) && !isNoise(lk) {
+						if _, dup := seenR[lk]; !dup {
+							seenR[lk] = struct{}{}
+							wallRefused = append(wallRefused, lk)
+						}
+					}
+				}
+			}
+			if !refused {
+				keptNoMatch = append(keptNoMatch, m)
+			}
+		}
+		if len(wallRefused) > 0 {
+			return keptNoMatch, wallRefused, models.LoginReadTierRefused
+		}
 		return fits, nil, models.LoginReadTierRefused
 	}
 	isMaskedOrSame := func(lk, recRaw, liveRaw string) bool {
@@ -818,7 +878,16 @@ func (h *HTTP) filterLoginWallFits(
 		case models.LoginReadTierOwnRepeatSame:
 			tier3 = append(tier3, m)
 		case models.LoginReadTierFallbackWall:
-			tier4 = append(tier4, m)
+			if oneLoginTr != nil && oneLoginTr.hasSeenRecordedLoginLive(host, liveH, m, idx, isNoise) {
+				for _, lk := range matchedKeys {
+					if _, dup := seenRef[lk]; !dup {
+						seenRef[lk] = struct{}{}
+						refusedHeaders = append(refusedHeaders, lk)
+					}
+				}
+			} else {
+				tier4 = append(tier4, m)
+			}
 		default:
 			for _, hdr := range hdrs {
 				if _, dup := seenRef[hdr]; !dup {
@@ -844,16 +913,11 @@ func (h *HTTP) filterLoginWallFits(
 		kept = tier4
 		selectedTier = models.LoginReadTierFallbackWall
 	}
-	if len(kept) == 0 && len(refusedHeaders) > 0 && openTest != "" && !provenswitch.On() &&
-		h.canServeOwnUnusedUnderSingleLogin(input, host, liveH, fits, refusedHeaders, own, mockDb, isNoise, liveInInbound, servedTracker, cs, hasCursor) {
-		kept = fits
-		selectedTier = models.LoginReadTierOwnRenewal
-		refusedHeaders = nil
-		if pairsTracker := h.headerPreferencePairsFor(mockDb); pairsTracker != nil && h.Logger != nil {
-			if pairsTracker.EmitNoticeOnce("own_single_login:" + noticeRouteKey(input, fits[0])) {
-				h.Logger.Info("http: serving open test's own recording under changed login header (no differing answers recorded for both logins on this call; values omitted)",
-					zap.String("route", noticeRouteKey(input, fits[0])))
-			}
+	if len(kept) == 0 && len(refusedHeaders) > 0 && openTest != "" && !provenswitch.On() {
+		if oneLoginKept := h.filterOwnUnusedUnseenLoginCI(ctx, input, live, host, liveH, fits, refusedHeaders, own, mockDb, idx, n, isRead, isNoise, liveInInbound, servedTracker, cs, hasCursor); len(oneLoginKept) > 0 {
+			kept = oneLoginKept
+			selectedTier = models.LoginReadTierOwnRenewal
+			refusedHeaders = nil
 		}
 	}
 	if len(kept) == 0 && len(refusedHeaders) > 0 && h.Logger != nil {
@@ -863,26 +927,37 @@ func (h *HTTP) filterLoginWallFits(
 	return kept, refusedHeaders, selectedTier
 }
 
-func (h *HTTP) canServeOwnUnusedUnderSingleLogin(
+// filterOwnUnusedUnseenLoginCI implements the "one login in CI" rule inside an
+// open test: when live login X arrives and the open test's unused own
+// recording carries recorded login Y (non-tenant), allow serving on X's own
+// ledger if and only if Y has NOT yet been seen live in this replay (and has
+// not already been served on X's ledger). Once Y is seen live, X never gets
+// Y's recording.
+func (h *HTTP) filterOwnUnusedUnseenLoginCI(
+	ctx context.Context,
 	input *req,
+	live destination,
 	host string,
 	liveH map[string]string,
 	fits []*models.Mock,
 	refusedHeaders []string,
 	own func(*models.Mock) bool,
 	mockDb integrations.MockMemDb,
+	idx *models.LoginWallIndex,
+	n strictNoise,
+	isRead bool,
 	isNoise func(string) bool,
 	liveInInbound func(rawVal, normVal string) bool,
 	servedTracker *servedInReplayTracker,
 	cs integrations.MockCursor,
 	hasCursor bool,
-) bool {
+) []*models.Mock {
 	if input == nil || input.url == nil || len(fits) == 0 || own == nil {
-		return false
+		return nil
 	}
 	for _, rh := range refusedHeaders {
 		if models.IsTenantWallHeader(rh) {
-			return false
+			return nil
 		}
 	}
 	for lk, lv := range liveH {
@@ -890,13 +965,30 @@ func (h *HTTP) canServeOwnUnusedUnderSingleLogin(
 			continue
 		}
 		if liveInInbound(lv, models.NormalizeLoginWallValue(lk, lv)) {
-			return false
+			return nil
 		}
 	}
-	var firstLogin map[string]string
+	// For reads, if the open test already consumed an exact recording under
+	// the live login on this host, repeat that own login rather than stealing
+	// another login's unused recording.
+	if isRead && h.hasConsumedExactMatch(ctx, input, live, mockDb, newStrictSieve(input, n), n, func(cm *models.Mock) bool {
+		if cm == nil || cm.Spec.HTTPResp == nil || models.IsMessageDelivery(cm) {
+			return false
+		}
+		if !sameDestination(live, recordedDestination(cm)) {
+			return false
+		}
+		cmCls, _, _ := classifyLoginForMock(input, cm, n)
+		return cmCls != loginOtherKnown
+	}) {
+		return nil
+	}
+	tr := h.oneLoginCITrackerFor(mockDb)
+	liveKey := liveLoginLedgerKey(host, liveH, isNoise)
+	var out []*models.Mock
 	for _, m := range fits {
 		if m == nil || m.Spec.HTTPReq == nil || !own(m) || m.TestModeInfo.Concurrent {
-			return false
+			continue
 		}
 		if m.TestModeInfo.Lifetime == models.LifetimePerTest {
 			used := servedTracker != nil && servedTracker.wasServedInReplay(m.Name)
@@ -904,66 +996,37 @@ func (h *HTTP) canServeOwnUnusedUnderSingleLogin(
 				used = cs.MockCursorIndex("http-login-served:"+m.Name, 2) > 0
 			}
 			if used {
-				return false
-			}
-		}
-		recLogins := make(map[string]string, 2)
-		for hk, rv := range m.Spec.HTTPReq.Header {
-			lk := strings.ToLower(hk)
-			if !models.IsLoginWallHeader(lk) || isNoise(lk) {
 				continue
 			}
-			recLogins[lk] = models.NormalizeLoginWallValue(lk, rv)
 		}
-		if firstLogin == nil {
-			firstLogin = recLogins
-		} else {
-			if len(recLogins) != len(firstLogin) {
-				return false
+		// Never cross a tenant wall header on the candidate itself.
+		hasTenantMismatch := false
+		for hk, rv := range m.Spec.HTTPReq.Header {
+			lk := strings.ToLower(hk)
+			if !models.IsTenantWallHeader(lk) || isNoise(lk) {
+				continue
 			}
-			for lk, v := range firstLogin {
-				if recLogins[lk] != v {
-					return false
-				}
+			if lv, ok := liveH[lk]; !ok || models.NormalizeLoginWallValue(lk, lv) != models.NormalizeLoginWallValue(lk, rv) {
+				hasTenantMismatch = true
+				break
 			}
 		}
+		if hasTenantMismatch {
+			continue
+		}
+		// When: if recorded login Y has already been seen live in this
+		// replay, two users are proven; X must never receive Y's recording.
+		if tr != nil && tr.hasSeenRecordedLoginLive(host, liveH, m, idx, isNoise) {
+			continue
+		}
+		// When: on X's own ledger, skip recordings X already received
+		// so X's next call advances to the next recording and extra calls stop.
+		if tr != nil && liveKey != "" && tr.wasServedForLiveLogin(liveKey, m.Name) {
+			continue
+		}
+		out = append(out, m)
 	}
-	// Check whether the recorded set proves both the recorded login and live
-	// login see differing answers for this same (host, method, path).
-	if mockDb == nil || fits[0].Spec.HTTPResp == nil {
-		return true
-	}
-	livePath := normalizeExactPath(input.url.Path)
-	refResp := fits[0].Spec.HTTPResp
-	provenDiff := false
-	checkMock := func(_ string, load func() (*models.Mock, error)) bool {
-		rm, err := load()
-		if err != nil || rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || rm.Spec.HTTPResp == nil {
-			return true
-		}
-		if string(rm.Spec.HTTPReq.Method) != input.method {
-			return true
-		}
-		rmPath, okP := recordedURLPath(rm.Spec.HTTPReq.URL)
-		if !okP || normalizeExactPath(rmPath) != livePath {
-			return true
-		}
-		if destHostnameOnly(recordedDestination(rm)) != strings.ToLower(strings.TrimSpace(host)) {
-			return true
-		}
-		if !anyFitHasExactLogin([]*models.Mock{rm}, liveH) {
-			return true
-		}
-		if !httpOutsideResponsesEqualIgnoringReceiptHeaders(refResp, rm.Spec.HTTPResp) {
-			provenDiff = true
-			return false
-		}
-		return true
-	}
-	if okAll, errAll := integrations.RangeAllRecordedSet(mockDb, checkMock); errAll != nil || !okAll {
-		_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, checkMock)
-	}
-	return !provenDiff
+	return out
 }
 
 // mockHasDifferingLoginHeader reports whether m carries a login header whose
