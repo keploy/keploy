@@ -2948,6 +2948,13 @@ func allowsHexIDByContext(opts Options) bool {
 	return IsOpaqueTokenFieldName(opts.FieldName) || IsCredentialFieldName(opts.FieldName)
 }
 
+// IsDeniedDigestFieldName reports whether fieldName denotes a deterministic
+// content hash, checksum, commit, ETag, or financial-account identifier that
+// must always stay exact.
+func IsDeniedDigestFieldName(fieldName string) bool {
+	return isDeniedDigestFieldName(fieldName)
+}
+
 // isDeniedDigestFieldName refuses content-hash, checksum, commit, ETag, and
 // financial-account field names from ever matching dynamically.
 func isDeniedDigestFieldName(fieldName string) bool {
@@ -3047,8 +3054,8 @@ func IsOpaqueTokenFieldName(fieldName string) bool {
 		return isAuthParentPath(fieldName)
 	}
 	switch low {
-	case "token", "nonce", "signature", "sig", "csrf", "xsrf",
-		"jti", "jwt", "hmac", "snowflake", "snowflake_id",
+	case "token", "nonce", "signature", "sign", "sig", "csrf", "xsrf",
+		"jti", "jwt", "hmac", "mac", "snowflake", "snowflake_id",
 		"api_key", "apikey",
 		"idempotency_key", "idempotency-key", "idempotencykey",
 		"request_id", "request-id", "requestid", "req_id", "reqid",
@@ -4052,6 +4059,12 @@ func isAnyStructuredOrDigest(s string) bool {
 	if containsDeniedDigestLabel(s) {
 		return true
 	}
+	// Pure standard Base64 signatures (no '_', '-', ':', '.') containing '/'
+	// can occasionally have a 27-char random slice before '/' that matches
+	// IsKSUID; never reject verified binary Base64 bytes on '/' slices.
+	if _, hasStd, ok := isStrictStdBase64BinaryCandidate(s); ok && hasStd {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
 		if !isWrapperDelim(s[i]) {
 			continue
@@ -4591,6 +4604,238 @@ func matchBase64OrURLTokenRaw(recVal, liveVal string, opts Options, rotated bool
 	return KindNone, false, false
 }
 
+// hasRandomBase64SlashTransitions reports whether s has the rapid mixed-class
+// character transitions of random Base64 bytes rather than human slash paths,
+// plus-joined words, or PascalCase/word+digit identifiers (e.g.
+// "/v1/TenantA/orders12", "alice+Bob+Carol/item", "UserA+UserB/orders/1").
+func hasRandomBase64SlashTransitions(s string) bool {
+	payload := strings.TrimRight(s, "=")
+	totalTrans := 0
+	hasRandomSeg := false
+	nonHumanMixedSegs := 0
+	charClass := func(c byte) int {
+		switch {
+		case c >= 'A' && c <= 'Z':
+			return 1
+		case c >= 'a' && c <= 'z':
+			return 2
+		case c >= '0' && c <= '9':
+			return 3
+		default:
+			return 0
+		}
+	}
+	for start := 0; start <= len(payload); {
+		end := start
+		for end < len(payload) && payload[end] != '/' && payload[end] != '+' {
+			end++
+		}
+		seg := payload[start:end]
+		if len(seg) > 0 {
+			segTrans := 0
+			upperToUpper := 0
+			hasUpper := false
+			hasLower := false
+			hasDigit := false
+			prev := 0
+			for j := 0; j < len(seg); j++ {
+				cls := charClass(seg[j])
+				if cls == 1 {
+					hasUpper = true
+					if prev == 1 {
+						upperToUpper++
+					}
+				} else if cls == 2 {
+					hasLower = true
+				} else if cls == 3 {
+					hasDigit = true
+				}
+				if prev != 0 && cls != prev {
+					segTrans++
+				}
+				prev = cls
+			}
+			totalTrans += segTrans
+			humanLike := isAllDigits(seg) || isWordPhrase(seg) || isPascalOrCamelWordWithTrailingDigits(seg) ||
+				(upperToUpper == 0 && segTrans <= 3 && (!hasUpper || !hasLower || !hasDigit))
+			if !humanLike {
+				if segTrans >= 6 || (segTrans >= 4 && (upperToUpper > 0 || (hasUpper && hasLower && hasDigit))) {
+					hasRandomSeg = true
+				}
+				if segTrans >= 3 && hasUpper && (hasLower || hasDigit) {
+					nonHumanMixedSegs++
+				}
+			}
+		}
+		if end == len(payload) {
+			break
+		}
+		start = end + 1
+	}
+	if totalTrans < 5 {
+		return false
+	}
+	return hasRandomSeg || (totalTrans >= 10 && nonHumanMixedSegs >= 2)
+}
+
+// isStrictStdBase64BinaryCandidate checks whether s is a strictly canonical
+// standard Base64 value (alphabet [A-Za-z0-9+/] with optional trailing '=' or
+// '==', no '-'/'_' URL-safe chars) with mixed upper+lower case, random
+// transition density (rejecting human slash paths and plus-joined word
+// expressions), and strict decoding to >= 15 non-JSON, non-printable-UTF8
+// random bytes. hasStdMarker reports whether s contains '+', '/', or '='.
+func isStrictStdBase64BinaryCandidate(s string) (dec []byte, hasStdMarker bool, ok bool) {
+	if len(s) < 16 || len(s) > MaxJWTLen || len(s)%4 == 1 {
+		return nil, false, false
+	}
+	var hasPlus, hasSlash, hasUpper, hasLower bool
+	eqCount := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if eqCount > 0 {
+			if c != '=' {
+				return nil, false, false
+			}
+			eqCount++
+			continue
+		}
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+		case c == '+':
+			hasPlus = true
+		case c == '/':
+			hasSlash = true
+		case c == '=':
+			eqCount = 1
+		default:
+			return nil, false, false
+		}
+	}
+	if eqCount > 2 || !hasUpper || !hasLower {
+		return nil, false, false
+	}
+	if isNonRandomWordOrBusinessValue(s) || !hasRandomBase64SlashTransitions(s) {
+		return nil, false, false
+	}
+	if hasSlash {
+		slashOnly := !hasPlus && eqCount == 0
+		if !base64SlashSegmentsAllowed(s, slashOnly) {
+			return nil, false, false
+		}
+	}
+	var err error
+	if eqCount > 0 {
+		if len(s)%4 != 0 {
+			return nil, false, false
+		}
+		dec, err = base64.StdEncoding.Strict().DecodeString(s)
+	} else {
+		dec, err = base64.RawStdEncoding.Strict().DecodeString(s)
+	}
+	if err != nil || len(dec) < 15 {
+		return nil, false, false
+	}
+	if isJSONPayload(dec) || isPrintableUTF8Text(dec) || !hasDistinctBytes(dec, 4) {
+		return nil, false, false
+	}
+	return dec, hasPlus || hasSlash || eqCount > 0, true
+}
+
+// IsBase64BinaryTokenShape reports whether recVal and liveVal are structurally
+// distinct canonical standard Base64 binary tokens (at least one carrying '+',
+// '/', or '=', both decoding strictly to >= 15 non-JSON, non-text random
+// bytes), independent of field name or policy guards. Callers use this to
+// decide whether to evaluate a slash-bearing value whole before falling back
+// to path splitting, so policy-refused signatures (known, earlier-answered,
+// shared-prefix, repeated, or denied-digest) are still evaluated whole and
+// refused rather than split into segments.
+func IsBase64BinaryTokenShape(recVal, liveVal string) bool {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return false
+	}
+	uRec := unescapeIfPercentEncoded(recVal)
+	uLive := unescapeIfPercentEncoded(liveVal)
+	if uRec == uLive {
+		return false
+	}
+	_, rStd, rOk := isStrictStdBase64BinaryCandidate(uRec)
+	if !rOk {
+		return false
+	}
+	_, lStd, lOk := isStrictStdBase64BinaryCandidate(uLive)
+	if !lOk || (!rStd && !lStd) {
+		return false
+	}
+	return true
+}
+
+// IsBase64BinaryTokenPair reports whether recVal and liveVal are distinct
+// standard Base64 values (at least one carrying '+', '/', or '=') decoding to
+// >= 15 non-JSON, non-printable-UTF8 random bytes, independent of field name.
+// It fails closed on MockReplay, denied digest field names, known values,
+// earlier answers, repeated clear-count values, shared-prefix/correlated
+// values, IBANs, JWTs, structured IDs, and wrapped known segments.
+func IsBase64BinaryTokenPair(recVal, liveVal string, opts Options) bool {
+	if opts.MockReplay || !IsBase64BinaryTokenShape(recVal, liveVal) {
+		return false
+	}
+	if isDeniedDigestFieldName(opts.FieldName) {
+		return false
+	}
+	uRec := unescapeIfPercentEncoded(recVal)
+	uLive := unescapeIfPercentEncoded(liveVal)
+	if !tokensPairwiseIndependent(uRec, uLive) {
+		return false
+	}
+	if isKnownPair(opts, recVal, liveVal) || isAnsweredBeforeRec(opts, recVal) {
+		return false
+	}
+	if (uRec != recVal || uLive != liveVal) && (isKnownPair(opts, uRec, uLive) || isAnsweredBeforeRec(opts, uRec)) {
+		return false
+	}
+	if (opts.RecClearCount != nil && (opts.RecClearCount(recVal) > 1 || (uRec != recVal && opts.RecClearCount(uRec) > 1))) ||
+		(opts.LiveClearCount != nil && (opts.LiveClearCount(liveVal) > 1 || (uLive != liveVal && opts.LiveClearCount(uLive) > 1))) {
+		return false
+	}
+	if isValidIBAN(uRec) || isValidIBAN(uLive) ||
+		looksLikeJWT(uRec) || looksLikeJWT(uLive) ||
+		isAnyStructuredOrDigest(uRec) || isAnyStructuredOrDigest(uLive) {
+		return false
+	}
+	if hasKnownWrappedSegment(opts, uRec, uLive) {
+		return false
+	}
+	kind, handled, ok := matchBase64OrURLTokenRaw(uRec, uLive, opts, false)
+	return handled && ok && kind == KindBase64Token
+}
+
+// IsBase64JSONOrTextPair reports whether either recVal or liveVal decodes as
+// Base64 to JSON or printable ASCII/UTF-8 text so callers judge it as a whole
+// value instead of splitting on '/' or accepting it as an opaque token.
+func IsBase64JSONOrTextPair(recVal, liveVal string) bool {
+	check := func(raw string) bool {
+		if raw == "" || len(raw) > MaxJWTLen {
+			return false
+		}
+		u := unescapeIfPercentEncoded(raw)
+		if dec, _, ok := tryDecodeBase64Candidate(u); ok {
+			return isJSONPayload(dec) || (len(dec) >= 8 && isPrintableUTF8Text(dec))
+		}
+		if dec, ok := tryDecodeShortBase64(u); ok {
+			return isJSONPayload(dec) || isPrintableASCIIText(dec)
+		}
+		return false
+	}
+	return check(recVal) || check(liveVal)
+}
+
 // tryDecodeBase64Candidate checks whether s is a syntactically valid standard
 // or URL-safe Base64 string (len >= 16, valid alphabet, not a slash-only URL
 // path) and returns its decoded bytes and whether it used standard markers.
@@ -4626,7 +4871,7 @@ func tryDecodeBase64Candidate(s string) (decoded []byte, hasStdMarker bool, ok b
 	}
 	if hasSlash {
 		slashOnly := !hasPlus && !hasEq
-		if slashOnly && (!hasUpper || !hasLower || !hasDigit) {
+		if slashOnly && (!hasUpper || !hasLower || (!hasDigit && !hasRandomBase64SlashTransitions(s))) {
 			return nil, false, false
 		}
 		if !base64SlashSegmentsAllowed(s, slashOnly) {
@@ -5034,7 +5279,7 @@ func base64SlashSegmentsAllowed(s string, slashOnly bool) bool {
 		}
 		start = end + 1
 	}
-	if slashOnly && (!hasMixedAlphaDigitSeg || !hasInternalUpper) {
+	if slashOnly && (!hasInternalUpper || (!hasMixedAlphaDigitSeg && !hasRandomBase64SlashTransitions(s))) {
 		return false
 	}
 	return true
