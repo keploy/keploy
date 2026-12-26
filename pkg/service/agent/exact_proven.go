@@ -964,7 +964,11 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.serveWorkerExactly(es); err != nil {
 			return err
 		}
-		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, false)
+		// Clear any previous test's absent-header rules and Pass-1 tolerance
+		// BEFORE swapping the exact view so no in-flight call on the outgoing
+		// view observes the incoming test's rules; install the incoming rules
+		// only after the swap succeeds (mirroring stageMocks).
+		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
 		// Clear any prior test's inbound origin BEFORE swapping the view, then
 		// install the incoming test's request (TestRequest or OpenTestRequest)
 		// AFTER the swap so in-flight pool-view calls never observe the incoming
@@ -1004,6 +1008,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err != nil {
 			return err
 		}
+		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, params.TolerateAbsentHeaderKeys && !provenswitch.On())
 		inbReq := params.TestRequest
 		if inbReq == nil {
 			inbReq = params.OpenTestRequest
