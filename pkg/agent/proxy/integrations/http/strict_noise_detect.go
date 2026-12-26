@@ -1727,7 +1727,7 @@ func strictNoiseDetectServedDynamicBody(
 	if n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled() || n.noiseEngine.StrictEnabled() {
 		return nil
 	}
-	if cand.hasClockMismatch || hasDifferentLoginOrIdentityHeaderForServed(input, m, n) {
+	if cand.bodyReordered || cand.hasClockMismatch || hasDifferentLoginOrIdentityHeaderForServed(input, m, n) {
 		return nil
 	}
 	r := m.Spec.HTTPReq
@@ -2049,7 +2049,7 @@ func learnedNoiseForDynamicUnclearPick(
 		return nil
 	}
 	if baseOpts.IndexIncomplete || len(baseOpts.SkippedBodies) > 0 ||
-		cand.hasClockMismatch ||
+		cand.hasClockMismatch || cand.bodyReordered ||
 		cand.unclearInURL || cand.unclearInPath ||
 		len(cand.fields) == 0 {
 		return nil
