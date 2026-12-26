@@ -5431,11 +5431,35 @@ func sameStringBoolSet(a, b map[string]bool) bool {
 	return true
 }
 
-// partitionedDatePathRunLen returns the length (3 or 4 segments) of a
+// parsePartitionedYearMonthPair parses a 2-segment Hive monthly partition
+// ("year=YYYY", "month=M(M)") without a following "day=" segment.
+func parsePartitionedYearMonthPair(segs []string, idx int) (y, mo int, ok bool) {
+	if idx+1 >= len(segs) {
+		return 0, 0, false
+	}
+	if !strings.HasPrefix(segs[idx], "year=") || !strings.HasPrefix(segs[idx+1], "month=") {
+		return 0, 0, false
+	}
+	if idx+2 < len(segs) && strings.HasPrefix(segs[idx+2], "day=") {
+		return 0, 0, false
+	}
+	y, okY := parseDateFolderUint(segs[idx][len("year="):], 4, 4, 1970, 2100)
+	if !okY {
+		return 0, 0, false
+	}
+	mo, okM := parseDateFolderUint(segs[idx+1][len("month="):], 1, 2, 1, 12)
+	if !okM {
+		return 0, 0, false
+	}
+	return y, mo, true
+}
+
+// partitionedDatePathRunLen returns the length (2, 3, or 4 segments) of a
 // single-side partitioned calendar date run starting at segs[idx]
-// (year=YYYY/month=M(M)/day=D(D)[/hour=H(H)] or y=YYYY/m=M(M)/d=D(D)[/h=H(H)]).
+// (year=YYYY/month=M(M)/day=D(D)[/hour=H(H)], y=YYYY/m=M(M)/d=D(D)[/h=H(H)],
+// or 2-segment Hive monthly year=YYYY/month=M(M)).
 func partitionedDatePathRunLen(segs []string, idx int) int {
-	if idx+2 >= len(segs) {
+	if idx+1 >= len(segs) {
 		return 0
 	}
 	s0 := segs[idx]
@@ -5453,16 +5477,22 @@ func partitionedDatePathRunLen(segs []string, idx int) int {
 			return 0
 		}
 	}
-	joined3 := s0 + "/" + segs[idx+1] + "/" + segs[idx+2]
-	if _, _, ok := dynamicval.ParseExtraDateForm(joined3); ok {
-		return 3
+	if idx+2 < len(segs) {
+		joined3 := s0 + "/" + segs[idx+1] + "/" + segs[idx+2]
+		if _, _, ok := dynamicval.ParseExtraDateForm(joined3); ok {
+			return 3
+		}
+	}
+	if _, _, ok := parsePartitionedYearMonthPair(segs, idx); ok {
+		return 2
 	}
 	return 0
 }
 
 // matchPartitionedDatePathRun joins adjacent partitioned date path segments
-// (year=/month=/day=[/hour=] or y=/m=/d=[/h=]) when both sides form a valid
-// partitioned date of the same length and at least one segment differs.
+// (year=/month=/day=[/hour=], y=/m=/d=[/h=], or Hive monthly year=/month=) when
+// both sides form a valid partitioned date of the same length and at least one
+// segment differs.
 func matchPartitionedDatePathRun(recSegs, liveSegs []string, idx int) (int, string, string, bool) {
 	rLen := partitionedDatePathRunLen(recSegs, idx)
 	if rLen == 0 {
@@ -5481,6 +5511,14 @@ func matchPartitionedDatePathRun(recSegs, liveSegs []string, idx int) (int, stri
 	}
 	if !differs {
 		return 0, "", "", false
+	}
+	if rLen == 2 {
+		ry, rmo, okR := parsePartitionedYearMonthPair(recSegs, idx)
+		ly, lmo, okL := parsePartitionedYearMonthPair(liveSegs, idx)
+		if !okR || !okL {
+			return 0, "", "", false
+		}
+		return 2, fmt.Sprintf("%04d-%02d", ry, rmo), fmt.Sprintf("%04d-%02d", ly, lmo), true
 	}
 	return rLen, strings.Join(recSegs[idx:idx+rLen], "/"), strings.Join(liveSegs[idx:idx+rLen], "/"), true
 }

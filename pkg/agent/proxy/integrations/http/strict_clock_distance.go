@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -523,8 +524,16 @@ func hasEqualNearClockDateAtWrongDistance(
 								break
 							}
 						}
-						if sameRun && checkEqualVal(strings.Join(lSegs[i:i+runLen], "/")) {
-							return true
+						if sameRun {
+							joined := strings.Join(lSegs[i:i+runLen], "/")
+							if runLen == 2 {
+								if y, mo, okYM := parsePartitionedYearMonthPair(lSegs, i); okYM {
+									joined = fmt.Sprintf("%04d-%02d", y, mo)
+								}
+							}
+							if checkEqualVal(joined) {
+								return true
+							}
 						}
 						i += runLen - 1
 						continue

@@ -1412,6 +1412,11 @@ func collectPathEqualLeaves(lc *leafCollector, path string, n strictNoise) {
 		// leaves rather than inflating non-date equal-leaf counts.
 		if runLen := partitionedDatePathRunLen(segs, i); runLen > 0 {
 			joined := strings.Join(segs[i:i+runLen], "/")
+			if runLen == 2 {
+				if y, mo, okYM := parsePartitionedYearMonthPair(segs, i); okYM {
+					joined = fmt.Sprintf("%04d-%02d", y, mo)
+				}
+			}
 			lc.emitScalarLeaf('P', segKey, joined, false)
 			i += runLen - 1
 			continue
