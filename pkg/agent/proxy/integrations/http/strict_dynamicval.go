@@ -3268,7 +3268,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			bindingStore.recordLiveServedRead(testStamp, input, live, picked, served, cand.pairs, false, now)
 		}
 	}
-	if isUnclear && served != nil {
+	if (isUnclear || (integrations.MockReplaySession(mockDb) && !isExactMarkedNoiseFit)) && served != nil {
 		recordHTTPUncertainAnswer(mockDb, served.Name, cand, "", "")
 	}
 	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
@@ -3464,7 +3464,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 			if len(c.pairs) > 0 {
 				served, echoed = applyDynamicEchoes(h.Logger, c.mock, c.pairs)
 			}
-			if c.anyUnclear && served != nil {
+			if (c.anyUnclear || integrations.MockReplaySession(mockDb)) && served != nil {
 				recordHTTPUncertainAnswer(mockDb, served.Name, c, "", "")
 			}
 			if h.Logger != nil && livePairs != nil {

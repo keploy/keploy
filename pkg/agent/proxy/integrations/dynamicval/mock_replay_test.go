@@ -6,10 +6,19 @@ import (
 )
 
 // TestMockReplay_EveryJudgeEntrypointRefuses verifies that when Options.MockReplay
-// is true, every exported dynamicval judge refuses differing values (no
-// app-minted acceptance, no unclear verdict, no rotated credential/header, no
-// clock-distance or table-name relaxation), while leaving Options.MockReplay ==
-// false unchanged.
+// is true:
+//   - MatchValueVerdict / MatchFieldValueVerdict / MatchValue / MatchFieldValue /
+//     MatchValueWithReason / MatchDateArrayVerdict allow ONLY same-kind
+//     app-minted structured IDs (UUID v1/v4/v6/v7, ULID, ObjectID, KSUID) and
+//     same-kind app-minted timestamps (returning VerdictAppMinted), while
+//     refusing changed ordinary values, mismatched kinds, deterministic UUIDs,
+//     credential/login fields, known/earlier-answered values, IndexIncomplete,
+//     and every VerdictUnclear case;
+//   - all non-value relaxations (IsInboundPairMatch, direct MatchIDOrToken,
+//     MatchHeader, MatchCredentialHeader, MatchURL, MatchQuery, RandomCode,
+//     MatchTableNameVerdict, MatchDelimitedRoundedTimeBucket, direct
+//     MatchTimestamp, SameClockDistance) remain refused;
+//   - Options.MockReplay == false stays unchanged.
 func TestMockReplay_EveryJudgeEntrypointRefuses(t *testing.T) {
 	recAt := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 	now := recAt.Add(24 * time.Hour)
@@ -40,29 +49,81 @@ func TestMockReplay_EveryJudgeEntrypointRefuses(t *testing.T) {
 		t.Fatal("MockReplay IsInboundPairMatch = true, want false")
 	}
 
-	// 2. MatchValue / MatchFieldValue / MatchValueWithReason
+	// 2. MatchValue / MatchFieldValue / MatchValueWithReason:
+	//    same-kind app-minted UUID & timestamp pass; ordinary values, mismatched
+	//    kinds, deterministic UUID v5, credential fields, known values, and
+	//    IndexIncomplete are refused.
+	ts1 := "2026-12-26T10:00:00Z"
+	ts2 := "2026-12-27T10:00:00Z"
+	sqlTs1 := "2026-12-26 10:00:00"
+	sqlTs2 := "2026-12-27 10:00:00"
 	if _, ok := MatchValue(u1, u2, normalOpts); !ok {
 		t.Fatal("normal MatchValue(UUID) = false, want true")
 	}
-	if _, ok := MatchValue(u1, u2, mockOpts); ok {
-		t.Fatal("MockReplay MatchValue(UUID) = true, want false")
+	if k, ok := MatchValue(u1, u2, mockOpts); !ok || k != KindUUID {
+		t.Fatalf("MockReplay MatchValue(UUID) = (%s,%v), want (uuid,true)", k, ok)
 	}
-	if _, ok := MatchFieldValue("id", u1, u2, mockOpts); ok {
-		t.Fatal("MockReplay MatchFieldValue(UUID) = true, want false")
+	if k, ok := MatchFieldValue("id", u1, u2, mockOpts); !ok || k != KindUUID {
+		t.Fatalf("MockReplay MatchFieldValue(UUID) = (%s,%v), want (uuid,true)", k, ok)
 	}
-	if _, ok, _ := MatchValueWithReason(u1, u2, mockOpts); ok {
-		t.Fatal("MockReplay MatchValueWithReason(UUID) = true, want false")
+	if k, ok, _ := MatchValueWithReason(ts1, ts2, mockOpts); !ok || k != KindTimestamp {
+		t.Fatalf("MockReplay MatchValueWithReason(timestamp) = (%s,%v), want (timestamp,true)", k, ok)
+	}
+	if k, ok := MatchFieldValue("created_at", sqlTs1, sqlTs2, mockOpts); !ok || k != KindTimestamp {
+		t.Fatalf("MockReplay MatchFieldValue(SQL timestamp) = (%s,%v), want (timestamp,true)", k, ok)
+	}
+	if k, ok := MatchFieldValue("id", "ord_"+u1, "ord_"+u2, mockOpts); !ok || k != KindPrefixedID {
+		t.Fatalf("MockReplay MatchFieldValue(prefixed UUID) = (%s,%v), want (prefixed_id,true)", k, ok)
+	}
+	if _, ok := MatchFieldValue("item", "book", "pen", mockOpts); ok {
+		t.Fatal("MockReplay MatchFieldValue(ordinary book->pen) = true, want false")
+	}
+	if _, ok := MatchFieldValue("item", "book", u2, mockOpts); ok {
+		t.Fatal("MockReplay MatchFieldValue(mismatched book->UUID) = true, want false")
+	}
+	if _, ok := MatchFieldValue("id", u1, ts2, mockOpts); ok {
+		t.Fatal("MockReplay MatchFieldValue(mismatched UUID->timestamp) = true, want false")
+	}
+	if _, ok := MatchFieldValue("authorization", u1, u2, mockOpts); ok {
+		t.Fatal("MockReplay MatchFieldValue(credential field UUID) = true, want false")
+	}
+	if _, ok := MatchFieldValue("password", u1, u2, mockOpts); ok {
+		t.Fatal("MockReplay MatchFieldValue(password field UUID) = true, want false")
+	}
+	if _, ok := MatchFieldValue("id", "a3bb189e-8bf9-5888-9912-ace4e6543002", "b3bb189e-8bf9-5888-9912-ace4e6543003", mockOpts); ok {
+		t.Fatal("MockReplay MatchFieldValue(deterministic UUID v5) = true, want false")
+	}
+	incompMockOpts := mockOpts
+	incompMockOpts.IndexIncomplete = true
+	if _, ok := MatchValue(u1, u2, incompMockOpts); ok {
+		t.Fatal("MockReplay MatchValue(UUID, IndexIncomplete) = true, want false")
+	}
+	knownMockOpts := mockOpts
+	knownMockOpts.IsKnownValue = func(v string) bool { return v == u1 || v == u2 }
+	if _, ok := MatchValue(u1, u2, knownMockOpts); ok {
+		t.Fatal("MockReplay MatchValue(known UUID) = true, want false")
 	}
 
-	// 3. MatchValueVerdict / MatchFieldValueVerdict (app-minted AND unclear refused)
+	// 3. MatchValueVerdict / MatchFieldValueVerdict:
+	//    same-kind UUID & timestamp return VerdictAppMinted; ordinary values,
+	//    mismatched kinds, credentials, and ALL VerdictUnclear cases return VerdictDifferent.
 	if v, _, _ := MatchValueVerdict(u1, u2, normalOpts); v != VerdictAppMinted {
 		t.Fatalf("normal MatchValueVerdict(UUID) = %s, want app_minted", v)
 	}
-	if v, k, _ := MatchValueVerdict(u1, u2, mockOpts); v != VerdictDifferent || k != KindNone {
-		t.Fatalf("MockReplay MatchValueVerdict(UUID) = (%s,%s), want (different,)", v, k)
+	if v, k, _ := MatchValueVerdict(u1, u2, mockOpts); v != VerdictAppMinted || k != KindUUID {
+		t.Fatalf("MockReplay MatchValueVerdict(UUID) = (%s,%s), want (app_minted,uuid)", v, k)
+	}
+	if v, k, _ := MatchFieldValueVerdict("created_at", sqlTs1, sqlTs2, mockOpts); v != VerdictAppMinted || k != KindTimestamp {
+		t.Fatalf("MockReplay MatchFieldValueVerdict(SQL ts) = (%s,%s), want (app_minted,timestamp)", v, k)
+	}
+	if v, k, _ := MatchFieldValueVerdict("item", "book", "pen", mockOpts); v != VerdictDifferent || k != KindNone {
+		t.Fatalf("MockReplay MatchFieldValueVerdict(book->pen) = (%s,%s), want (different,)", v, k)
 	}
 	if v, k, _ := MatchFieldValueVerdict("ids", "1,2,3", "3,2,1", mockOpts); v != VerdictDifferent || k != KindNone {
 		t.Fatalf("MockReplay MatchFieldValueVerdict(reordered) = (%s,%s), want (different,)", v, k)
+	}
+	if v, k, _ := MatchFieldValueVerdict("token", "a8f3c9d1e4b27056a1c2d3e4f5061728", "9b4e1a7c2d6f8035b2c3d4e5f6071829", mockOpts); v != VerdictDifferent || k != KindNone {
+		t.Fatalf("MockReplay MatchFieldValueVerdict(opaque token) = (%s,%s), want (different,)", v, k)
 	}
 
 	// 4. MatchIDOrToken
@@ -87,14 +148,20 @@ func TestMockReplay_EveryJudgeEntrypointRefuses(t *testing.T) {
 		t.Fatal("MockReplay MatchCredentialHeader = true, want false")
 	}
 
-	// 6. MatchDateArrayVerdict
+	// 6. MatchDateArrayVerdict: today's ISO date array passes as VerdictAppMinted;
+	//    non-today / unclear date array is refused.
 	d1 := []any{float64(2026), float64(12), float64(26)}
 	d2 := []any{float64(2026), float64(12), float64(27)}
 	if v, _, _, matched := MatchDateArrayVerdict(d1, d2, normalOpts); !matched || v != VerdictAppMinted {
 		t.Fatalf("normal MatchDateArrayVerdict = (%s, %v), want (app_minted, true)", v, matched)
 	}
-	if v, _, _, matched := MatchDateArrayVerdict(d1, d2, mockOpts); matched || v != VerdictDifferent {
-		t.Fatalf("MockReplay MatchDateArrayVerdict = (%s, %v), want (different, false)", v, matched)
+	if v, _, _, matched := MatchDateArrayVerdict(d1, d2, mockOpts); !matched || v != VerdictAppMinted {
+		t.Fatalf("MockReplay MatchDateArrayVerdict(today) = (%s, %v), want (app_minted, true)", v, matched)
+	}
+	dOld1 := []any{float64(2026), float64(1), float64(5)}
+	dOld2 := []any{float64(2026), float64(2), float64(6)}
+	if v, _, _, matched := MatchDateArrayVerdict(dOld1, dOld2, mockOpts); !matched || v != VerdictDifferent {
+		t.Fatalf("MockReplay MatchDateArrayVerdict(non-today) = (%s, %v), want (different, true)", v, matched)
 	}
 
 	// 7. MatchURL & MatchQuery

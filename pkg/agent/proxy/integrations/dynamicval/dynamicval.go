@@ -186,10 +186,12 @@ type Options struct {
 
 	// MockReplay, when true, marks a `keploy mock replay` session (set from
 	// the session via integrations.MockReplaySession, never from an env var).
-	// Under MockReplay every differing value is refused (no app-minted
-	// acceptance, no unclear verdict, no rotated credential/header, no
-	// clock-distance or table-name relaxation), leaving exact equality plus
-	// learned/marked noise handled by callers.
+	// Under MockReplay, only same-kind app-minted structured IDs (UUID v1/v4/v6/v7,
+	// ULID, ObjectID, KSUID) and same-kind app-minted timestamps return
+	// VerdictAppMinted; every changed ordinary value, mismatched kind,
+	// login/credential field, known/earlier-answered value, VerdictUnclear, and
+	// every non-value relaxation (headers, URLs, queries, random codes, table
+	// names, clock distance, inbound pairs) is refused.
 	MockReplay bool
 
 	// IsKnownValue, when non-nil, reports whether v came "from outside" (the
@@ -832,6 +834,9 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 	if opts.MockReplay {
+		if kind, ok := matchMockReplayAppMinted(recVal, liveVal, opts); ok {
+			return kind, true, ""
+		}
 		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 	// Constant-time size guard at the very top: no dynamic class accepts values
@@ -5950,12 +5955,81 @@ func isAnsweredBeforeRec(opts Options, v string) bool {
 	return opts.WasAnsweredBefore(v, opts.RecordedAt)
 }
 
+// matchMockReplayAppMinted implements the `keploy mock replay` app-minted
+// exception (same-kind app-minted structured ID or timestamp only):
+//   - refuses empty/equal, oversized, IndexIncomplete, credential/login fields,
+//     digest/IBAN fields, known/inbound/earlier-answered values, and
+//     deterministic UUID v3/v5;
+//   - accepts ONLY same-kind bare or identically wrapped structured IDs
+//     (UUID v1/v4/v6/v7, ULID, ObjectID, KSUID — never plain HexID, opaque
+//     tokens, or JWTs) passing checkEmbeddedIDTimestamps, OR same-kind
+//     app-minted timestamps (MatchTimestamp);
+//   - refuses every changed ordinary value, mismatched kind, login/credential
+//     rotation, and VerdictUnclear case.
+func matchMockReplayAppMinted(recVal, liveVal string, opts Options) (Kind, bool) {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return KindNone, false
+	}
+	if opts.IndexIncomplete || len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return KindNone, false
+	}
+	if IsCredentialFieldName(opts.FieldName) || isDeniedDigestFieldName(opts.FieldName) {
+		return KindNone, false
+	}
+	if isValidIBAN(recVal) || isValidIBAN(liveVal) {
+		return KindNone, false
+	}
+	if opts.FieldName != "" && opts.IsInboundFieldValue != nil && opts.IsInboundFieldValue(opts.FieldName, recVal) {
+		return KindNone, false
+	}
+	baseOpts := opts
+	baseOpts.MockReplay = false
+	baseOpts.IsCredentialRotation = nil
+	baseOpts.IsInboundPair = nil
+	baseOpts.IsInboundFieldPair = nil
+	baseOpts.LookupInboundLiveHashes = nil
+	baseOpts.LookupInboundRecHashes = nil
+	if isKnownPair(baseOpts, recVal, liveVal) || isAnsweredBeforeRec(baseOpts, recVal) {
+		return KindNone, false
+	}
+	if bothDeterministicUUIDNoDash(recVal, liveVal) ||
+		isDeterministicUUIDNoDash(recVal) || isDeterministicUUIDNoDash(liveVal) {
+		return KindNone, false
+	}
+	if (isAnyUUIDSyntax(recVal) && !IsUUID(recVal)) || (isAnyUUIDSyntax(liveVal) && !IsUUID(liveVal)) {
+		return KindNone, false
+	}
+	if kind, ok := matchBareStructuredIDInner(recVal, liveVal, false); ok {
+		if checkEmbeddedIDTimestamps(kind, recVal, liveVal, baseOpts) {
+			return kind, true
+		}
+		return KindNone, false
+	}
+	if recMid, liveMid, innerKind, ok := extractPrefixedStructuredID(recVal, liveVal); ok {
+		if innerKind != KindHexID &&
+			checkEmbeddedIDTimestamps(innerKind, recMid, liveMid, baseOpts) &&
+			!isKnownPair(baseOpts, recMid, liveMid) &&
+			!hasKnownWrappedSegment(baseOpts, recVal, liveVal) &&
+			!isAnsweredBeforeRec(baseOpts, recMid) {
+			return KindPrefixedID, true
+		}
+		return KindNone, false
+	}
+	if MatchTimestamp(recVal, liveVal, baseOpts) {
+		return KindTimestamp, true
+	}
+	return KindNone, false
+}
+
 func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Verdict, Kind, string) {
 	// (1) Equal or empty values always stay VerdictDifferent.
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return VerdictDifferent, KindNone, ""
 	}
 	if opts.MockReplay {
+		if kind, ok := matchMockReplayAppMinted(recVal, liveVal, opts); ok {
+			return VerdictAppMinted, kind, ""
+		}
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 	// (1a) Templatized inbound request pair (whole or composite): strong pairs
@@ -7523,9 +7597,6 @@ func FormatDateArray(arr []any) (string, bool) {
 // length >= 4) and judged once via MatchFieldValueVerdict. Returns
 // matched=false when either side is not a valid date array.
 func MatchDateArrayVerdict(rec, live []any, opts Options) (Verdict, Kind, string, bool) {
-	if opts.MockReplay {
-		return VerdictDifferent, KindNone, "", false
-	}
 	ry, rmo, rd, rh, rmi, rsec, rnsec, rn, ok1 := parseDateArrayParts(rec)
 	if !ok1 {
 		return VerdictDifferent, KindNone, "", false

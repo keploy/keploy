@@ -2,12 +2,15 @@ package proxy
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -15,10 +18,11 @@ import (
 // TestMockReplaySession_DynamicValRefusesAllDrift proves that during a
 // `keploy mock replay` session (both via scoped live-start view at
 // scoped_mockdb.go and via MockManager.SetMockReplaySession), DynamicValOptions
-// causes the shared value judge to refuse every differing value (no app-minted
-// UUID/token/timestamp, no unclear verdict, no rotated credential/header, no
-// clock-distance or table-name relaxation), while a normal `keploy test`
-// session on the same MockManager continues to judge dynamic values normally.
+// allows ONLY same-kind app-minted structured IDs (UUID, ULID, ObjectID, KSUID)
+// and timestamps through the shared value judge, while refusing changed ordinary
+// values, mismatched kinds, another login/credential, VerdictUnclear, and all
+// non-value relaxations (headers, URLs, queries, table names, clock distance),
+// and leaving normal `keploy test` unchanged.
 func TestMockReplaySession_DynamicValRefusesAllDrift(t *testing.T) {
 	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 	now := base.Add(24 * time.Hour)
@@ -61,21 +65,32 @@ func TestMockReplaySession_DynamicValRefusesAllDrift(t *testing.T) {
 		t.Fatal("DynamicValOptions(liveView).MockReplay = false, want true")
 	}
 
-	t.Run("uuid_app_minted_refused", func(t *testing.T) {
-		v, k, _ := dynamicval.MatchValueVerdict(
+	t.Run("same_kind_uuid_and_time_app_minted_ordinary_value_refused", func(t *testing.T) {
+		v, k, _ := dynamicval.MatchFieldValueVerdict(
+			"id",
 			"550e8400-e29b-41d4-a716-446655440000",
 			"660e8400-e29b-41d4-a716-446655440001",
 			opts,
 		)
-		if v != dynamicval.VerdictDifferent || k != dynamicval.KindNone {
-			t.Fatalf("mock replay UUID verdict=(%s,%s), want (different,)", v, k)
+		if v != dynamicval.VerdictAppMinted || k != dynamicval.KindUUID {
+			t.Fatalf("mock replay UUID verdict=(%s,%s), want (app_minted,uuid)", v, k)
 		}
-		if _, ok := dynamicval.MatchValue(
-			"550e8400-e29b-41d4-a716-446655440000",
-			"660e8400-e29b-41d4-a716-446655440001",
+		if k2, ok := dynamicval.MatchFieldValue(
+			"created_at",
+			"2026-12-26 10:00:00",
+			"2026-12-27 10:00:00",
 			opts,
-		); ok {
-			t.Fatal("mock replay MatchValue(UUID) = true, want false")
+		); !ok || k2 != dynamicval.KindTimestamp {
+			t.Fatalf("mock replay MatchFieldValue(timestamp) = (%s,%v), want (timestamp,true)", k2, ok)
+		}
+		if vOrd, _, _ := dynamicval.MatchFieldValueVerdict("item", "book", "pen", opts); vOrd != dynamicval.VerdictDifferent {
+			t.Fatalf("mock replay ordinary value book->pen verdict=%s, want different", vOrd)
+		}
+		if vKind, _, _ := dynamicval.MatchFieldValueVerdict("item", "book", "660e8400-e29b-41d4-a716-446655440001", opts); vKind != dynamicval.VerdictDifferent {
+			t.Fatalf("mock replay mismatched kind book->UUID verdict=%s, want different", vKind)
+		}
+		if vCred, _, _ := dynamicval.MatchFieldValueVerdict("authorization", "550e8400-e29b-41d4-a716-446655440000", "660e8400-e29b-41d4-a716-446655440001", opts); vCred != dynamicval.VerdictDifferent {
+			t.Fatalf("mock replay credential UUID verdict=%s, want different", vCred)
 		}
 	})
 
@@ -303,5 +318,64 @@ func TestMockReplaySession_ColdCacheReadPoolRefused(t *testing.T) {
 	scoped := &scopedMockDb{MockMemDb: mm, pid: 7777, live: true}
 	if s3, ok3 := integrations.ColdCacheReadPool(scoped, models.HTTP, []string{key}); ok3 || len(s3.Candidates) != 0 {
 		t.Fatalf("mock replay scoped ColdCacheReadPool = (%d, %v), want (0, false)", len(s3.Candidates), ok3)
+	}
+}
+
+// TestMockReplaySession_AppMintedUUIDAndTimeAnsweredWithNotice verifies the
+// B2 (b) contract end-to-end through the HTTP strict matcher under
+// `keploy mock replay`:
+//   - a write whose only new values are same-kind app-minted UUID + timestamp
+//     (`{"id": uuid4(), "created_at": now(), "item": "book"}`) is answered and
+//     records ONE UncertainAnswerNotice on the consumed mock;
+//   - changing the ordinary value ("book" -> "pen") is refused and records ZERO
+//     notices;
+//   - changing a login/credential header or sending an unclear value is refused.
+func TestMockReplaySession_AppMintedUUIDAndTimeAnsweredWithNotice(t *testing.T) {
+	h := httpint.New(zap.NewNop())
+	recAt := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	now := recAt.Add(24 * time.Hour)
+	const recUUID = "550e8400-e29b-41d4-a716-446655440000"
+	const liveUUID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+
+	m1 := makeDynHTTPMock("ord-1", http.MethodPost, "api.local", "/v1/orders", "application/json",
+		fmt.Sprintf(`{"id":%q,"created_at":"2026-12-26T10:00:00Z","item":"book"}`, recUUID),
+		`{"saved":true}`, recAt)
+	m1.Spec.HTTPReq.Header["Authorization"] = "Bearer a8f3c9d1e4b27056a1c2d3e4f5061728"
+
+	mm := stageFilledDynamicMM(t, "tc-orders", []*models.Mock{m1}, recAt)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+	mm.SetMockReplaySession(true)
+
+	// 1. Changed ordinary field ("book" -> "pen") MUST be refused with 0 notices.
+	badBody := fmt.Sprintf(`{"id":%q,"created_at":"2026-12-27T10:00:00Z","item":"pen"}`, liveUUID)
+	stBad, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", badBody,
+		map[string]string{"Authorization": "Bearer a8f3c9d1e4b27056a1c2d3e4f5061728"}))
+	if stBad == http.StatusOK {
+		t.Fatal("changed ordinary value (book->pen) returned 200 in mock replay, want refusal")
+	}
+	if consumed := mm.GetConsumedMocks(); len(consumed) != 0 {
+		t.Fatalf("refused call recorded %d consumed mocks, want 0", len(consumed))
+	}
+
+	// 2. Another login header MUST be refused.
+	okBody := fmt.Sprintf(`{"id":%q,"created_at":"2026-12-27T10:00:00Z","item":"book"}`, liveUUID)
+	stAuth, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", okBody,
+		map[string]string{"Authorization": "Bearer 9b4e1a7c2d6f8035b2c3d4e5f6071829"}))
+	if stAuth == http.StatusOK {
+		t.Fatal("changed login header returned 200 in mock replay, want refusal")
+	}
+
+	// 3. Same-kind new UUID + now() with "item":"book" and same login MUST answer with ONE notice.
+	stOK, bodyOK, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", okBody,
+		map[string]string{"Authorization": "Bearer a8f3c9d1e4b27056a1c2d3e4f5061728"}))
+	if stOK != http.StatusOK || bodyOK != `{"saved":true}` {
+		t.Fatalf("same-kind UUID+now() in mock replay: status=%d body=%q, want 200 saved", stOK, bodyOK)
+	}
+	consumed := mm.GetConsumedMocks()
+	if len(consumed) != 1 {
+		t.Fatalf("expected 1 consumed mock, got %d", len(consumed))
+	}
+	if len(consumed[0].UncertainAnswers) != 1 {
+		t.Fatalf("expected 1 UncertainAnswerNotice on mock-replay app-minted serve, got %d: %+v", len(consumed[0].UncertainAnswers), consumed[0].UncertainAnswers)
 	}
 }
