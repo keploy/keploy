@@ -1212,8 +1212,9 @@ func claimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) bool 
 	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
 		state.outsideServed = nil
 		state.outsideChangedUsed = nil
+		state.outsideLastRead = nil
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}
@@ -1321,8 +1322,9 @@ func claimMySQLOutsideChangedMock(mockDb integrations.MockMemDb, mockName string
 	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
 		state.outsideServed = nil
 		state.outsideChangedUsed = nil
+		state.outsideLastRead = nil
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}
@@ -1383,8 +1385,9 @@ func markMySQLOutsideChangedUsed(mockDb integrations.MockMemDb, mockName string)
 	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
 		state.outsideServed = nil
 		state.outsideChangedUsed = nil
+		state.outsideLastRead = nil
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}
@@ -1592,8 +1595,9 @@ func markMySQLMockServedInReplay(mockDb integrations.MockMemDb, m *models.Mock, 
 	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
 		state.outsideServed = nil
 		state.outsideChangedUsed = nil
+		state.outsideLastRead = nil
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}

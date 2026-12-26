@@ -164,12 +164,12 @@ func (idx *mysqlConnUserIndex) armWhenRestaged(mockDb integrations.MockMemDb) {
 	var inArm atomic.Bool
 	inArm.Store(true)
 	integrations.WhenRestaged(target, mysqlConnUserSlot{}, func() {
-		if !idx.invalidateIfStale(mockDb) && !inArm.Load() {
-			idx.armWhenRestaged(mockDb)
+		if !idx.invalidateIfStale(target) && !inArm.Load() {
+			idx.armWhenRestaged(target)
 		}
 	})
 	inArm.Store(false)
-	idx.invalidateIfStale(mockDb)
+	idx.invalidateIfStale(target)
 }
 
 type mysqlConnScanResult struct {

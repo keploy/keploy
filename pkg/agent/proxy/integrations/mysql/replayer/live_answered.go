@@ -916,6 +916,9 @@ func (idx *mysqlSetAuthIndex) invalidateIfStale(rootDb integrations.MockMemDb) b
 	curKey := mysqlNoticeSetKey(rootDb)
 	idx.mu.Lock()
 	if !idx.built {
+		if curKey == 0 || !integrations.KeptGeneration(curKey) || idx.liveSetKey != curKey {
+			idx.resetLocked()
+		}
 		idx.mu.Unlock()
 		return true
 	}
@@ -1219,9 +1222,17 @@ func mysqlSetIsLiveDB(mockDb integrations.MockMemDb, db string) bool {
 	if idx == nil {
 		return false
 	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	setKey := mysqlNoticeSetKey(rootDb)
 	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.liveSetKey != 0 && (setKey == 0 || !integrations.KeptGeneration(setKey) || idx.liveSetKey != setKey) {
+		return false
+	}
 	_, ok := idx.liveDBs[db]
-	idx.mu.Unlock()
 	return ok
 }
 
@@ -1234,9 +1245,17 @@ func mysqlSetIsLiveUser(mockDb integrations.MockMemDb, user string) bool {
 	if idx == nil {
 		return false
 	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	setKey := mysqlNoticeSetKey(rootDb)
 	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.liveSetKey != 0 && (setKey == 0 || !integrations.KeptGeneration(setKey) || idx.liveSetKey != setKey) {
+		return false
+	}
 	_, ok := idx.liveUsers[user]
-	idx.mu.Unlock()
 	return ok
 }
 
@@ -1265,8 +1284,16 @@ func mysqlSingleLiveLoginInMultiUserSet(mockDb integrations.MockMemDb) bool {
 	if idx == nil {
 		return false
 	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	setKey := mysqlNoticeSetKey(rootDb)
 	idx.mu.Lock()
 	liveCount := len(idx.liveUsers)
+	if idx.liveSetKey != 0 && (setKey == 0 || !integrations.KeptGeneration(setKey) || idx.liveSetKey != setKey) {
+		liveCount = 0
+	}
 	idx.mu.Unlock()
 	if liveCount > 1 {
 		return false
@@ -1275,6 +1302,9 @@ func mysqlSingleLiveLoginInMultiUserSet(mockDb integrations.MockMemDb) bool {
 	idx.mu.Lock()
 	recCount := len(idx.recordedUsers)
 	liveCount = len(idx.liveUsers)
+	if idx.liveSetKey != 0 && (setKey == 0 || !integrations.KeptGeneration(setKey) || idx.liveSetKey != setKey) {
+		liveCount = 0
+	}
 	idx.mu.Unlock()
 	return recCount >= 2 && liveCount <= 1
 }
@@ -1430,15 +1460,21 @@ func looksLikeMySQLUUID36(s string) bool {
 // mysqlOutsideSlotDiffAllowed reports whether slot k differing from rv to lv
 // is safe for the outside-of-test released fallback: row-identifying keys must
 // match identically or be clock/app-made (VerdictAppMinted); write payloads
-// and non-equality filters (when the row key matched) may differ.
+// (unless clock-drifted) and non-equality filters (when the row key matched)
+// may differ.
 func mysqlOutsideSlotDiffAllowed(
 	ctx context.Context,
+	mockDb integrations.MockMemDb,
 	slotRole mysqlOutsideSlotRole,
 	hasRowKey bool,
 	isWrite bool,
+	slotNoise bool,
 	rv, lv string,
 	cOpts dynamicval.Options,
 ) bool {
+	if isWrite && !slotNoise && mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, cOpts, true, true) {
+		return false
+	}
 	if isWrite && slotRole == mysqlSlotRolePayload {
 		return true
 	}
@@ -1455,10 +1491,115 @@ func mysqlOutsideSlotDiffAllowed(
 	return false
 }
 
+const maxMySQLSingleSlotCacheEntries = 4096
+
+type mysqlSingleSlotCacheSlot struct{}
+
+type mysqlSingleSlotKey struct {
+	reqType  string
+	template string
+	db       string
+	slot     int
+	paramLen int
+}
+
+type mysqlSingleSlotFlightKey struct {
+	setKey uint64
+	key    mysqlSingleSlotKey
+}
+
+type mysqlSingleSlotFlight struct {
+	done chan struct{}
+}
+
+type mysqlSingleSlotCache struct {
+	mu       sync.Mutex
+	setKey   uint64
+	entries  map[mysqlSingleSlotKey]bool
+	inFlight map[mysqlSingleSlotFlightKey]*mysqlSingleSlotFlight
+}
+
+func (c *mysqlSingleSlotCache) invalidateIfStale(rootDb integrations.MockMemDb) bool {
+	curKey := mysqlNoticeSetKey(rootDb)
+	c.mu.Lock()
+	if len(c.entries) == 0 && c.setKey == 0 {
+		c.mu.Unlock()
+		return true
+	}
+	if curKey == 0 || !integrations.KeptGeneration(curKey) || curKey != c.setKey {
+		c.setKey = 0
+		c.entries = nil
+		c.mu.Unlock()
+		return true
+	}
+	c.mu.Unlock()
+	return false
+}
+
+func (c *mysqlSingleSlotCache) armWhenRestaged(rootDb integrations.MockMemDb) {
+	var inArm atomic.Bool
+	inArm.Store(true)
+	integrations.WhenRestaged(rootDb, mysqlSingleSlotCacheSlot{}, func() {
+		if !c.invalidateIfStale(rootDb) && !inArm.Load() {
+			c.armWhenRestaged(rootDb)
+		}
+	})
+	inArm.Store(false)
+	c.invalidateIfStale(rootDb)
+}
+
+func getMySQLSingleSlotCache(mockDb integrations.MockMemDb) *mysqlSingleSlotCache {
+	if mockDb == nil {
+		return nil
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		target = mockDb
+	}
+	v, ok := integrations.Keep(target, mysqlSingleSlotCacheSlot{}, func() any {
+		return &mysqlSingleSlotCache{}
+	})
+	if !ok {
+		return nil
+	}
+	c, _ := v.(*mysqlSingleSlotCache)
+	return c
+}
+
+func mysqlMockMatchesRecordedDB(mockDb integrations.MockMemDb, m *models.Mock, wantDB string) (recDB string, matchedWant bool) {
+	recDB, _ = mysqlRecordedDBAndUserWithConn(mockDb, m, false)
+	if wantDB == "" {
+		return recDB, false
+	}
+	if recDB != "" {
+		return recDB, strings.EqualFold(recDB, wantDB)
+	}
+	for i := range m.Spec.MySQLRequests {
+		switch msg := m.Spec.MySQLRequests[i].Message.(type) {
+		case *mysql.HandshakeResponse41Packet:
+			if msg != nil {
+				if db := strings.ToLower(printable(strings.TrimSpace(msg.Database))); db != "" && strings.EqualFold(db, wantDB) {
+					return db, true
+				}
+			}
+		case *mysql.InitDBPacket:
+			if msg != nil {
+				if db := strings.ToLower(strings.TrimSpace(msg.Schema)); db != "" && strings.EqualFold(db, wantDB) {
+					return db, true
+				}
+			}
+		}
+	}
+	return recDB, false
+}
+
 // mysqlSetHasSingleRecordedValueAtSlot reports whether the whole recorded set
 // holds exactly ONE distinct recorded value at slotIdx for this statement
 // template. When true (and the live value is not known from another recording),
 // that slot does not choose between rows (e.g. WHERE env='prod' at startup).
+// When the live database is renamed (absent from the recording), scoping uses
+// the candidate's recorded database instead. Results are cached per set
+// generation so repeated lookups avoid rescanning on-disk recordings.
 func mysqlSetHasSingleRecordedValueAtSlot(
 	mockDb integrations.MockMemDb,
 	req mysql.Request,
@@ -1467,61 +1608,164 @@ func mysqlSetHasSingleRecordedValueAtSlot(
 	decodeCtx *wire.DecodeContext,
 	slotIdx int,
 ) bool {
+	return mysqlSetHasSingleRecordedValueAtSlotForCand(mockDb, req, liveSQL, liveStatementParams, decodeCtx, nil, slotIdx)
+}
+
+func mysqlSetHasSingleRecordedValueAtSlotForCand(
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	liveStatementParams int,
+	decodeCtx *wire.DecodeContext,
+	cand *models.Mock,
+	slotIdx int,
+) bool {
 	if mockDb == nil || req.Header == nil || liveSQL == "" || slotIdx < 0 {
 		return false
 	}
-	liveDB, _ := mysqlLiveDBAndUser(decodeCtx)
 	var liveTpl string
-	if req.Header.Type == comQuery {
+	var actExec *mysql.StmtExecutePacket
+	var liveID string
+	paramLen := 0
+	var tplKey string
+	switch req.Header.Type {
+	case comQuery:
 		sh := extractQueryShape(liveSQL)
 		if sh == nil || !sh.ok || slotIdx >= len(sh.literals) {
 			return false
 		}
 		liveTpl = sh.template
+		tplKey = liveTpl
+	case comStmtExecute:
+		actExec, _ = req.Message.(*mysql.StmtExecutePacket)
+		if actExec == nil {
+			return false
+		}
+		liveID = sqlStatementIdentity(liveSQL)
+		if liveID == "" {
+			return false
+		}
+		paramLen = len(executeOwnParameters(actExec, liveStatementParams))
+		tplKey = strings.ToLower(liveID)
+	default:
+		return false
 	}
-	liveID := sqlStatementIdentity(liveSQL)
-	var firstVal string
-	seenFirst := false
-	multiple := false
+
+	liveDB, _ := mysqlLiveDBAndUser(decodeCtx)
+	candRecDB := ""
+	if liveDB != "" && cand != nil {
+		candRecDB, _ = mysqlRecordedDBAndUserWithConn(mockDb, cand, false)
+	}
+	scopeKey := liveDB
+	if liveDB != "" && candRecDB != "" && !strings.EqualFold(liveDB, candRecDB) {
+		scopeKey = liveDB + "\x00" + candRecDB
+	}
+
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		target = mockDb
+	}
+	cacheKey := mysqlSingleSlotKey{
+		reqType:  req.Header.Type,
+		template: tplKey,
+		db:       scopeKey,
+		slot:     slotIdx,
+		paramLen: paramLen,
+	}
+	cache := getMySQLSingleSlotCache(target)
+	var setKey uint64
+	var cacheable bool
+	if cache != nil {
+		for {
+			setKey = mysqlNoticeSetKey(target)
+			cacheable = setKey != 0 && integrations.KeptGeneration(setKey)
+			if !cacheable {
+				break
+			}
+			fk := mysqlSingleSlotFlightKey{setKey: setKey, key: cacheKey}
+			cache.mu.Lock()
+			if cache.setKey != setKey {
+				cache.setKey = setKey
+				cache.entries = nil
+			}
+			if val, hit := cache.entries[cacheKey]; hit {
+				cache.mu.Unlock()
+				return val
+			}
+			if fl, waiting := cache.inFlight[fk]; waiting {
+				cache.mu.Unlock()
+				<-fl.done
+				continue
+			}
+			if cache.inFlight == nil {
+				cache.inFlight = make(map[mysqlSingleSlotFlightKey]*mysqlSingleSlotFlight, 4)
+			}
+			fl := &mysqlSingleSlotFlight{done: make(chan struct{})}
+			cache.inFlight[fk] = fl
+			cache.mu.Unlock()
+			defer func(k mysqlSingleSlotFlightKey, f *mysqlSingleSlotFlight) {
+				cache.mu.Lock()
+				if cur, ok := cache.inFlight[k]; ok && cur == f {
+					delete(cache.inFlight, k)
+				}
+				close(f.done)
+				cache.mu.Unlock()
+			}(fk, fl)
+			break
+		}
+	}
+
+	// If the set auth index is already built for this generation, resolve
+	// whether liveDB appears in the recording without an extra scan.
+	scopeResolved := liveDB == "" || strings.EqualFold(liveDB, candRecDB)
+	resolvedDB := liveDB
+	if !scopeResolved {
+		if authIdx := getMySQLSetAuthIndex(target); authIdx != nil {
+			authIdx.mu.Lock()
+			if authIdx.built && ((setKey == 0 && authIdx.setKey == 0) || (cacheable && authIdx.setKey == setKey)) {
+				scopeResolved = true
+				if _, hasLive := authIdx.recordedDBs[liveDB]; hasLive {
+					resolvedDB = liveDB
+				} else {
+					resolvedDB = candRecDB
+				}
+			}
+			authIdx.mu.Unlock()
+		}
+	}
+
+	type slotAccum struct {
+		firstVal  string
+		seenFirst bool
+		multiple  bool
+	}
+	recordVal := func(acc *slotAccum, v string) {
+		if !acc.seenFirst {
+			acc.firstVal = v
+			acc.seenFirst = true
+		} else if v != acc.firstVal {
+			acc.multiple = true
+		}
+	}
+	var resolvedAcc slotAccum
+	var liveAcc slotAccum
+	var candAcc slotAccum
+	liveDBSeen := false
 	seenNames := make(map[string]struct{}, 32)
-	visitMock := func(m *models.Mock) bool {
-		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
-			return true
-		}
-		if liveDB != "" {
-			if recDB, _ := mysqlRecordedDBAndUserWithConn(mockDb, m, false); recDB != "" && !strings.EqualFold(recDB, liveDB) {
-				return true
-			}
-		}
-		if m.Name != "" {
-			if _, dup := seenNames[m.Name]; dup {
-				return true
-			}
-			seenNames[m.Name] = struct{}{}
-		}
+
+	extractSlotVal := func(m *models.Mock) (val string, matched bool, nonScalar bool) {
 		switch req.Header.Type {
 		case comQuery:
 			recSQL := queryMockSQL(m)
 			if recSQL == "" {
-				return true
+				return "", false, false
 			}
 			rsh := extractQueryShape(recSQL)
 			if rsh == nil || !rsh.ok || rsh.template != liveTpl || slotIdx >= len(rsh.literals) {
-				return true
+				return "", false, false
 			}
-			v := unquoteSQLLiteral(rsh.literals[slotIdx])
-			if !seenFirst {
-				firstVal = v
-				seenFirst = true
-			} else if v != firstVal {
-				multiple = true
-				return false
-			}
+			return unquoteSQLLiteral(rsh.literals[slotIdx]), true, false
 		case comStmtExecute:
-			actExec, _ := req.Message.(*mysql.StmtExecutePacket)
-			if actExec == nil {
-				return true
-			}
 			for j := range m.Spec.MySQLRequests {
 				ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket)
 				if !ok || ep == nil {
@@ -1531,83 +1775,158 @@ func mysqlSetHasSingleRecordedValueAtSlot(
 				if recSQL == "" || !strings.EqualFold(recSQL, liveID) {
 					break
 				}
-				liveLen := len(executeOwnParameters(actExec, liveStatementParams))
-				nRec := recordedAttributesFrom(ep, actExec, true, liveLen)
+				nRec := recordedAttributesFrom(ep, actExec, true, paramLen)
 				if slotIdx >= nRec || slotIdx >= len(ep.Parameters) {
 					break
 				}
 				v, ok := rawMySQLParamScalarText(ep.Parameters[slotIdx].Value)
 				if !ok {
-					multiple = true
-					return false
+					return "", true, true
 				}
-				if !seenFirst {
-					firstVal = v
-					seenFirst = true
-				} else if v != firstVal {
-					multiple = true
-					return false
-				}
-				break
+				return v, true, false
 			}
+		}
+		return "", false, false
+	}
+
+	visitMock := func(m *models.Mock) bool {
+		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
+			return true
+		}
+		if m.Name != "" {
+			if _, dup := seenNames[m.Name]; dup {
+				return true
+			}
+			seenNames[m.Name] = struct{}{}
+		}
+		if scopeResolved {
+			if resolvedDB != "" {
+				if recDB, _ := mysqlRecordedDBAndUserWithConn(mockDb, m, false); recDB != "" && !strings.EqualFold(recDB, resolvedDB) {
+					return true
+				}
+			}
+			v, matched, nonScalar := extractSlotVal(m)
+			if !matched {
+				return true
+			}
+			if nonScalar {
+				resolvedAcc.multiple = true
+				return false
+			}
+			recordVal(&resolvedAcc, v)
+			return !resolvedAcc.multiple
+		}
+		recDB, isLive := mysqlMockMatchesRecordedDB(mockDb, m, liveDB)
+		if isLive {
+			liveDBSeen = true
+		}
+		matchLive := recDB == "" || strings.EqualFold(recDB, liveDB)
+		matchCand := candRecDB == "" || recDB == "" || strings.EqualFold(recDB, candRecDB)
+		if !matchLive && !matchCand {
+			return true
+		}
+		v, matched, nonScalar := extractSlotVal(m)
+		if !matched {
+			return true
+		}
+		if matchLive {
+			if nonScalar {
+				liveAcc.multiple = true
+			} else {
+				recordVal(&liveAcc, v)
+			}
+		}
+		if matchCand {
+			if nonScalar {
+				candAcc.multiple = true
+			} else {
+				recordVal(&candAcc, v)
+			}
+		}
+		if liveDBSeen && liveAcc.multiple {
+			return false
 		}
 		return true
 	}
-	target := unwrapMySQLRootMockDb(mockDb)
-	if target == nil {
-		target = mockDb
+
+	finishResult := func() bool {
+		var res bool
+		if scopeResolved {
+			res = resolvedAcc.seenFirst && !resolvedAcc.multiple
+		} else if liveDBSeen {
+			res = liveAcc.seenFirst && !liveAcc.multiple
+		} else {
+			res = candAcc.seenFirst && !candAcc.multiple
+		}
+		if cache != nil && cacheable && mysqlNoticeSetKey(target) == setKey {
+			shouldArm := false
+			cache.mu.Lock()
+			if cache.setKey == setKey {
+				needArm := len(cache.entries) == 0
+				if cache.entries == nil {
+					cache.entries = make(map[mysqlSingleSlotKey]bool, 16)
+				}
+				if _, exists := cache.entries[cacheKey]; exists || len(cache.entries) < maxMySQLSingleSlotCacheEntries {
+					cache.entries[cacheKey] = res
+				}
+				shouldArm = needArm
+			}
+			cache.mu.Unlock()
+			if shouldArm {
+				cache.armWhenRestaged(target)
+			}
+		}
+		return res
 	}
-	scannedSet := false
-	if ok, _ := integrations.RangeAllRecordedSet(target, func(_ string, load func() (*models.Mock, error)) bool {
-		scannedSet = true
+
+	if whole, err := integrations.RangeRecordedSet(target, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
 		m, err := load()
 		if err != nil {
 			return true
 		}
 		return visitMock(m)
-	}); ok && scannedSet {
-		return seenFirst && !multiple
+	}); whole && err == nil {
+		return finishResult()
 	}
-	if ok, _ := integrations.RangeRecordedSet(target, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
-		scannedSet = true
+	if whole, err := integrations.RangeAllRecordedSet(target, func(_ string, load func() (*models.Mock, error)) bool {
 		m, err := load()
 		if err != nil {
 			return true
 		}
 		return visitMock(m)
-	}); ok && scannedSet {
-		return seenFirst && !multiple
+	}); whole && err == nil {
+		return finishResult()
 	}
 	if list, err := mockDb.GetStartupMocks(); err == nil {
 		for _, m := range list {
 			if !visitMock(m) {
-				return false
+				return finishResult()
 			}
 		}
 	}
 	if list, err := mockDb.GetSessionScopedMocks(); err == nil {
 		for _, m := range list {
 			if !visitMock(m) {
-				return false
+				return finishResult()
 			}
 		}
 	}
 	if list, err := mockDb.GetPerTestMocksInWindow(); err == nil {
 		for _, m := range list {
 			if !visitMock(m) {
-				return false
+				return finishResult()
 			}
 		}
 	}
-	return seenFirst && !multiple
+	return finishResult()
 }
 
 // mysqlOutsideSecondLookAllowed enforces same-thing isolation for BOTH reads
 // and writes in the outside-of-test released fallback: same statement and table
 // (apart from dated/app-made table names), and every row-identifying value
 // equal (apart from dates, app-made parts, login/DB, non-key filters when key
-// matches, write payload content, or a slot holding only one distinct recorded
-// value across the set).
+// matches, non-clock-drifted write payload content, or a slot holding only one
+// distinct recorded value across the set).
 func mysqlOutsideSecondLookAllowed(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -1628,6 +1947,15 @@ func mysqlOutsideSecondLookAllowed(
 		}
 	}
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+	if isWrite {
+		normLiveSQL := sqlStatementIdentity(liveSQL)
+		if normLiveSQL == "" {
+			normLiveSQL = liveSQL
+		}
+		if mysqlCandidateHasClockDistanceMismatch(mockDb, m, nil, normLiveSQL, req, baseOpts, true, true, true, nil) {
+			return false
+		}
+	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = m.Spec.ReqTimestampMock
 	switch req.Header.Type {
@@ -1670,8 +1998,12 @@ func mysqlOutsideSecondLookAllowed(
 			if rolesOK && k < len(roles) {
 				role = roles[k]
 			}
-			if !mysqlOutsideSlotDiffAllowed(ctx, role, hasRowKey, isWrite, rv, lv, cOpts) &&
-				!mysqlSetHasSingleRecordedValueAtSlot(mockDb, req, liveSQL, liveStatementParams, decodeCtx, k) {
+			slotNoise := mysqlSlotIsExplicitNoise(nil, m, comQuery, k)
+			if isWrite && !slotNoise && mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, cOpts, true, true) {
+				return false
+			}
+			if !mysqlOutsideSlotDiffAllowed(ctx, mockDb, role, hasRowKey, isWrite, slotNoise, rv, lv, cOpts) &&
+				!mysqlSetHasSingleRecordedValueAtSlotForCand(mockDb, req, liveSQL, liveStatementParams, decodeCtx, m, k) {
 				return false
 			}
 		}
@@ -1730,8 +2062,12 @@ func mysqlOutsideSecondLookAllowed(
 				}
 				return false
 			}
-			if !mysqlOutsideSlotDiffAllowed(ctx, role, hasRowKey, isWrite, rs, ls, cOpts) &&
-				!mysqlSetHasSingleRecordedValueAtSlot(mockDb, req, liveSQL, liveStatementParams, decodeCtx, k) {
+			slotNoise := mysqlSlotIsExplicitNoise(nil, m, comStmtExecute, k)
+			if isWrite && !slotNoise && mysqlValueHasClockDistanceMismatch(mockDb, rs, ls, cOpts, true, true) {
+				return false
+			}
+			if !mysqlOutsideSlotDiffAllowed(ctx, mockDb, role, hasRowKey, isWrite, slotNoise, rs, ls, cOpts) &&
+				!mysqlSetHasSingleRecordedValueAtSlotForCand(mockDb, req, liveSQL, liveStatementParams, decodeCtx, m, k) {
 				return false
 			}
 		}
@@ -1756,8 +2092,17 @@ func mysqlOutsideSecondLookLiveValueKnown(
 		return false
 	}
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
-	if baseOpts.IsKnownValue == nil {
+	if baseOpts.IsKnownValue == nil && baseOpts.IsKnownDate == nil && baseOpts.HasInboundDay == nil {
 		return false
+	}
+	liveValKnown := func(v string) bool {
+		if v == "" {
+			return false
+		}
+		if baseOpts.IsKnownValue != nil && baseOpts.IsKnownValue(v) {
+			return true
+		}
+		return mysqlLiveValueKnownFromInbound(mockDb, baseOpts, v)
 	}
 	switch req.Header.Type {
 	case comQuery:
@@ -1778,7 +2123,7 @@ func mysqlOutsideSecondLookLiveValueKnown(
 				continue
 			}
 			lv := unquoteSQLLiteral(liveShape.literals[k])
-			if lv != "" && mysqlLiveValueKnownFromInbound(mockDb, baseOpts, lv) {
+			if liveValKnown(lv) {
 				return true
 			}
 		}
@@ -1810,10 +2155,8 @@ func mysqlOutsideSecondLookLiveValueKnown(
 			if sameMySQLParamExact(recParams[k], liveParams[k], checkTypes) {
 				continue
 			}
-			if ls, ok := rawMySQLParamScalarText(liveParams[k].Value); ok && ls != "" {
-				if mysqlLiveValueKnownFromInbound(mockDb, baseOpts, ls) {
-					return true
-				}
+			if ls, ok := rawMySQLParamScalarText(liveParams[k].Value); ok && liveValKnown(ls) {
+				return true
 			}
 		}
 	}
