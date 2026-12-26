@@ -646,8 +646,10 @@ func TestGenericOutsideTestPool_ScopedMockReplayAndAhead(t *testing.T) {
 	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "boot-ok" {
 		t.Fatalf("scoped mock replay startup: ok=%v resp=%v err=%v, want boot-ok", ok, resp, err)
 	}
-	if len(consumed) != 1 || consumed[0] != "boot-pool" {
-		t.Fatalf("scoped mock replay consumed=%v, want [boot-pool]", consumed)
+	// Rule A second look answers non-consumingly so boot-pool remains unconsumed
+	// for its own exact call while ahead stays untouched.
+	if len(consumed) != 0 {
+		t.Fatalf("scoped mock replay second look must be non-consuming: consumed=%v, want []", consumed)
 	}
 	// Exact call to ahead IS answered by next-ahead.
 	ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{aheadReq}, stOut)
