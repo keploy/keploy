@@ -29,6 +29,13 @@ type BeforeFirstTestChecker interface {
 	BeforeFirstTest() bool
 }
 
+// RecordingUsedChecker is an optional MockMemDb capability reporting whether
+// candidate recording mk has already been used in the current view/scope
+// (through a delete door, a keeping door, or an outside-pool consume).
+type RecordingUsedChecker interface {
+	IsRecordingUsed(mk *models.Mock) bool
+}
+
 // IsOutsideEveryTestRecording reports whether mk is a recording from outside
 // every test on db (startup, pool, worker scope, between-test gap, or mapped
 // to no test). When db implements OutsideEveryTestRecordingChecker (such as
@@ -86,9 +93,6 @@ func inOpenTestForOutsideGuard(db MockMemDb) bool {
 	}
 	if sv, exact := SequenceViewOf(db); exact {
 		return sv.Test != ""
-	}
-	if tw, ok := db.(interface{ IsTestWindowActive() bool }); ok {
-		return tw.IsTestWindowActive()
 	}
 	return false
 }
@@ -171,30 +175,88 @@ func AllowOutsideRecordingChangedValue(
 	return false
 }
 
-// AllowOutsideRecordingChangedValueWithKind extends
-// AllowOutsideRecordingChangedValue with the dynamicval.Kind returned by
-// dynamicval.MatchValueVerdict:
+// outsideGuardAllowsOwnUsedRead reports whether kind preserves v3.13.23's
+// behavior of allowing a changed-value read against the running test's own
+// already-used recording.
+func outsideGuardAllowsOwnUsedRead(kind models.Kind) bool {
+	return kind == models.HTTP
+}
+
+// outsideGuardAllowsBootUsedRead reports whether kind preserves v3.13.23's
+// behavior of allowing a changed-value read against an already-used recording
+// strictly before the first test begins.
+func outsideGuardAllowsBootUsedRead(kind models.Kind) bool {
+	switch kind {
+	case models.REDIS, models.HTTP, models.HTTP2:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsRecordingUsed reports whether candidate recording mk has already been used
+// on db (spent through a delete door, kept for repeats, marked used through a
+// keeping door, or consumed in the outside-of-test pool). Safe on nil-embedded
+// MockMemDb test stubs: invokes only optional capability interfaces that are
+// not part of MockMemDb.
+func IsRecordingUsed(db MockMemDb, mk *models.Mock) bool {
+	if db == nil || mk == nil || mk.Name == "" {
+		return false
+	}
+	if r, ok := db.(RecordingUsedChecker); ok {
+		return r.IsRecordingUsed(mk)
+	}
+	if sg, ok := db.(StagingGenerations); ok && sg.MockSpent(mk.Name) {
+		return true
+	}
+	if sr, ok := db.(SpentReader); ok && sr.Spent(mk) {
+		return true
+	}
+	if rk, ok := db.(RepeatKeeper); ok {
+		if kept := rk.KeptForRepeats(); kept != nil && kept(mk.Name) {
+			return true
+		}
+	}
+	if IsOutsidePoolUsed(db, mk.Name) {
+		return true
+	}
+	if OutsideUsedBetween(db, mk.Name) {
+		return true
+	}
+	return false
+}
+
+// AllowOutsideRecordingChangedValueWithKind is the single shared entrance for
+// changed (non-equal) request value checks across all replay phases (before
+// the first test, inside an open test, and in gaps between tests):
 //
-//   - A field marked as noise (markedNoise == true) always stays allowed.
-//   - An own recording of the running test (!IsOutsideEveryTestRecording) is
-//     never touched by this guard.
-//   - Calls strictly before the first test begins (app-start phase) are
-//     untouched here.
-//   - For reads (isWrite == false) -- and writes whose answer carries another
-//     record's data (a returned id, row, or counter value) -- against a
-//     recording from outside every test, both inside an open test and in a gap
-//     between two tests: a changed UUID, ObjectId, token, or other identifier
-//     is NEVER excused as app-minted. Only a moved timestamp
-//     (dynamicval.KindTimestamp) stays allowed on dynamicval.VerdictAppMinted;
-//     VerdictUnclear and VerdictDifferent remain refused inside an open test.
-//   - For status-only writes (isWrite == true, answer carries no data):
-//     dynamicval.VerdictAppMinted (e.g. a newly generated event UUID) stays
-//     allowed both inside a test and in a gap; VerdictUnclear and
-//     VerdictDifferent inside an open test follow writePolicy or
+// For reads (isWrite == false) -- and writes whose answer carries another
+// record's data (a returned id, row, or counter value):
+//  1. A field marked as noise (markedNoise == true), or a moved timestamp
+//     (verdict == dynamicval.VerdictAppMinted && kind == dynamicval.KindTimestamp)
+//     is always allowed.
+//  2. The running test's own recording (!IsOutsideEveryTestRecording):
+//     allowed only while UNUSED (!IsRecordingUsed), except kinds in
+//     outsideGuardAllowsOwnUsedRead (HTTP/1.1, preserved as v3.13.23).
+//  3. A recording from outside every test, strictly BEFORE the first test
+//     (!inOpenTest && BeforeFirstTest): allowed only while UNUSED
+//     (!IsRecordingUsed), except kinds in outsideGuardAllowsBootUsedRead
+//     (Redis, HTTP/1.1, HTTP/2, preserved as v3.13.23). Callers still enforce
+//     their own "only recorded value" check.
+//  4. A recording from outside every test EVERYWHERE ELSE (ordinary gap, mocks
+//     set, or inside an open test): REFUSED, whatever the verdict (app-minted
+//     UUID/ObjectId/token/id, VerdictUnclear, or VerdictDifferent).
+//
+// For status-only writes (isWrite == true, answer carries no data):
+//   - markedNoise and VerdictAppMinted (e.g. a newly generated event UUID)
+//     stay allowed both inside a test and in a gap.
+//   - VerdictUnclear and VerdictDifferent inside an open test against an
+//     outside-every-test recording follow writePolicy or
 //     outsideRecordingWritePolicyFor(mk.Kind).
 //
-// Correlation/request headers (such as X-Request-Id) are not request values
-// and should not be passed through this guard.
+// Equal requests never reach this guard. Correlation/request headers (such as
+// X-Request-Id) are not request values and should not be passed through this
+// guard.
 func AllowOutsideRecordingChangedValueWithKind(
 	db MockMemDb,
 	mk *models.Mock,
@@ -210,26 +272,31 @@ func AllowOutsideRecordingChangedValueWithKind(
 	if mk == nil || db == nil {
 		return true
 	}
-	if !IsOutsideEveryTestRecording(db, mk) {
-		return true
-	}
-	inTest := inOpenTestForOutsideGuard(db)
-	if !inTest && beforeFirstTestForOutside(db) {
-		return true
-	}
 	if !isWrite {
-		if verdict == dynamicval.VerdictAppMinted {
-			return kind == dynamicval.KindTimestamp
+		if verdict == dynamicval.VerdictAppMinted && kind == dynamicval.KindTimestamp {
+			return true
 		}
-		if inTest {
-			return false
+		if !IsOutsideEveryTestRecording(db, mk) {
+			if outsideGuardAllowsOwnUsedRead(mk.Kind) {
+				return true
+			}
+			return !IsRecordingUsed(db, mk)
 		}
-		return true
+		if !inOpenTestForOutsideGuard(db) && beforeFirstTestForOutside(db) {
+			if outsideGuardAllowsBootUsedRead(mk.Kind) {
+				return true
+			}
+			return !IsRecordingUsed(db, mk)
+		}
+		return false
 	}
 	if verdict == dynamicval.VerdictAppMinted {
 		return true
 	}
-	if !inTest {
+	if !IsOutsideEveryTestRecording(db, mk) {
+		return true
+	}
+	if !inOpenTestForOutsideGuard(db) {
 		return true
 	}
 	policy := outsideRecordingWritePolicyFor(mk.Kind)
@@ -248,28 +315,6 @@ func beforeFirstTestForOutside(db MockMemDb) bool {
 	}
 	if b, ok := db.(BeforeFirstTestChecker); ok {
 		return b.BeforeFirstTest()
-	}
-	if inOpenTestForOutsideGuard(db) {
-		return false
-	}
-	if tw, ok := db.(interface{ HasFirstTestFired() bool }); ok {
-		return !tw.HasFirstTestFired()
-	}
-	return false
-}
-
-func isOutsideRecordingUsed(db MockMemDb, mk *models.Mock) bool {
-	if db == nil || mk == nil || mk.Name == "" {
-		return false
-	}
-	if sg, ok := db.(StagingGenerations); ok && sg.MockSpent(mk.Name) {
-		return true
-	}
-	if IsOutsidePoolUsed(db, mk.Name) {
-		return true
-	}
-	if OutsideUsedBetween(db, mk.Name) {
-		return true
 	}
 	return false
 }
@@ -294,5 +339,5 @@ func AllowSingleRecordedOutsideValue(db MockMemDb, mk *models.Mock) bool {
 	if !beforeFirstTestForOutside(db) {
 		return false
 	}
-	return !isOutsideRecordingUsed(db, mk)
+	return !IsRecordingUsed(db, mk)
 }

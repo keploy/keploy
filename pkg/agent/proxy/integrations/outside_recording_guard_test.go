@@ -196,6 +196,12 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 	if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindTimestamp, false, false) {
 		t.Fatal("in-test read with VerdictUnclear must still be refused even if kind is KindTimestamp")
 	}
+	if AllowOutsideRecordingChangedValueWithKind(gapDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("gap read against outside recording must refuse VerdictUnclear")
+	}
+	if AllowOutsideRecordingChangedValueWithKind(gapDB, outsideHTTP, dynamicval.VerdictDifferent, dynamicval.KindNone, false, false) {
+		t.Fatal("gap read against outside recording must refuse VerdictDifferent")
+	}
 	if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsidePG, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
 		t.Fatal("in-test PG write with VerdictUnclear must still be refused by default policy")
 	}
@@ -205,4 +211,106 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 	if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true, OutsideRecordingWriteRefuse) {
 		t.Fatal("in-test HTTP write with explicit OutsideRecordingWriteRefuse override must be refused")
 	}
+
+	// Own recording of the running test: allowed while unused; refused once
+	// used for non-HTTP/1.1 protocols, while HTTP/1.1 stays allowed as v3.13.23.
+	ownPG := &models.Mock{Name: "mock-own-pg", Kind: models.PostgresV3, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
+	ownMySQL := &models.Mock{Name: "mock-own-mysql", Kind: models.MySQL, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
+	ownGRPC := &models.Mock{Name: "mock-own-grpc", Kind: models.GRPC_EXPORT, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
+	ownRedis := &models.Mock{Name: "mock-own-redis", Kind: models.REDIS, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
+	usedInTestDB := stubOutsideGuardDB{
+		outsideView: false,
+		inTest:      true,
+		beforeFirst: false,
+		usedMock: map[string]bool{
+			ownHTTP.Name:  true,
+			ownPG.Name:    true,
+			ownMySQL.Name: true,
+			ownGRPC.Name:  true,
+			ownRedis.Name: true,
+		},
+	}
+	for _, mk := range []*models.Mock{ownPG, ownMySQL, ownGRPC, ownRedis} {
+		if !AllowOutsideRecordingChangedValueWithKind(inTestDB, mk, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+			t.Fatalf("unused own recording %s must stay allowed", mk.Kind)
+		}
+		if AllowOutsideRecordingChangedValueWithKind(usedInTestDB, mk, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+			t.Fatalf("used own recording %s must refuse changed-value read", mk.Kind)
+		}
+		if AllowOutsideRecordingChangedValueWithKind(usedInTestDB, mk, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("used own recording %s must refuse app-minted UUID read", mk.Kind)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(usedInTestDB, mk, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+			t.Fatalf("used own recording %s must still allow moved KindTimestamp", mk.Kind)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(usedInTestDB, mk, dynamicval.VerdictUnclear, dynamicval.KindNone, true, false) {
+			t.Fatalf("used own recording %s must still allow markedNoise", mk.Kind)
+		}
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(usedInTestDB, ownHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("used own HTTP/1.1 recording must stay allowed as v3.13.23")
+	}
+
+	// Before first test: unused outside recordings stay allowed; used outside
+	// recordings are refused for MySQL/gRPC/Postgres/Mongo and stay allowed
+	// for Redis/HTTP/HTTP2 (matching v3.13.23).
+	outsideMySQL := &models.Mock{Name: "mock-outside-mysql", Kind: models.MySQL, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
+	outsideGRPC := &models.Mock{Name: "mock-outside-grpc", Kind: models.GRPC_EXPORT, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
+	outsideMongo := &models.Mock{Name: "mock-outside-mongo", Kind: models.Mongo, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
+	outsideRedis := &models.Mock{Name: "mock-outside-redis", Kind: models.REDIS, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
+	outsideH2 := &models.Mock{Name: "mock-outside-h2", Kind: models.HTTP2, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
+	bootUsedDB := stubOutsideGuardDB{
+		outsideView: true,
+		inTest:      false,
+		beforeFirst: true,
+		outsideMock: map[string]bool{
+			outsidePG.Name:    true,
+			outsideMySQL.Name: true,
+			outsideGRPC.Name:  true,
+			outsideMongo.Name: true,
+			outsideRedis.Name: true,
+			outsideHTTP.Name:  true,
+			outsideH2.Name:    true,
+		},
+		usedMock: map[string]bool{
+			outsidePG.Name:    true,
+			outsideMySQL.Name: true,
+			outsideGRPC.Name:  true,
+			outsideMongo.Name: true,
+			outsideRedis.Name: true,
+			outsideHTTP.Name:  true,
+			outsideH2.Name:    true,
+		},
+	}
+	for _, mk := range []*models.Mock{outsidePG, outsideMySQL, outsideGRPC, outsideMongo} {
+		if AllowOutsideRecordingChangedValueWithKind(bootUsedDB, mk, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("before-first-test used outside recording %s must refuse changed-value read", mk.Kind)
+		}
+		if AllowOutsideRecordingChangedValueWithKind(bootUsedDB, mk, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+			t.Fatalf("before-first-test used outside recording %s must refuse unclear read", mk.Kind)
+		}
+	}
+	for _, mk := range []*models.Mock{outsideRedis, outsideHTTP, outsideH2} {
+		if !AllowOutsideRecordingChangedValueWithKind(bootUsedDB, mk, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("before-first-test used outside recording %s must preserve v3.13.23 behavior", mk.Kind)
+		}
+	}
+}
+
+type nilEmbeddedMockMemDbStub struct {
+	MockMemDb
+}
+
+func TestOutsideRecordingGuard_NilEmbeddedMockMemDbNeverPanics(t *testing.T) {
+	db := nilEmbeddedMockMemDbStub{}
+	mk := &models.Mock{
+		Name:         "mock-nil-stub",
+		Kind:         models.PostgresV3,
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+	_ = IsOutsideEveryTestRecording(db, mk)
+	_ = IsRecordingUsed(db, mk)
+	_ = AllowOutsideRecordingChangedValue(db, mk, dynamicval.VerdictUnclear, false, false)
+	_ = AllowOutsideRecordingChangedValueWithKind(db, mk, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false)
+	_ = AllowSingleRecordedOutsideValue(db, mk)
 }

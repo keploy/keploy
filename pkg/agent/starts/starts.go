@@ -59,24 +59,25 @@ type procKey struct {
 }
 
 type Registry struct {
-	mu        sync.Mutex
-	proc      Proc
-	slack     time.Duration
-	workers   map[uint32]*worker
-	all       []*Start
-	byRoot    map[procKey]*Start
-	byProc    map[procKey]*Start
-	byPID     map[uint32]*Start
-	conns     map[string]uint32
-	child     map[string]bool
-	root      string
-	sets      map[string]models.SetTable
-	setOwners map[string]map[string]map[string]struct{} // setKey -> mockName -> owning test places
-	universe  map[string]struct{}
-	marked    bool
-	onMark    []func()
-	begins    uint64        // Begin calls so far; numbers test frames
-	seq       atomic.Uint64 // monotonic scope-boundary version (Begin, End, SetTable, Reset)
+	mu           sync.Mutex
+	proc         Proc
+	slack        time.Duration
+	workers      map[uint32]*worker
+	all          []*Start
+	byRoot       map[procKey]*Start
+	byProc       map[procKey]*Start
+	byPID        map[uint32]*Start
+	conns        map[string]uint32
+	child        map[string]bool
+	root         string
+	sets         map[string]models.SetTable
+	setOwners    map[string]map[string]map[string]struct{} // setKey -> mockName -> owning test places
+	universe     map[string]struct{}
+	marked       bool
+	onMark       []func()
+	begins       uint64        // Begin calls so far; numbers test frames
+	anyTestBegun atomic.Bool   // true once any non-suite test has begun since Reset
+	seq          atomic.Uint64 // monotonic scope-boundary version (Begin, End, SetTable, Reset)
 	// origin is, under the proven switch, the process each recorded
 	// connection came from (origin.go).
 	origin origins
@@ -113,9 +114,16 @@ func (r *Registry) Reset() {
 	r.setOwners = nil
 	r.universe = nil
 	r.marked = false
+	r.anyTestBegun.Store(false)
 	r.resetOrigins()
 	r.resetDests()
 	r.seq.Add(1)
+}
+
+// AnyTestBegun reports whether any non-suite test has begun on this registry
+// since its last Reset.
+func (r *Registry) AnyTestBegun() bool {
+	return r.anyTestBegun.Load()
 }
 
 // Version returns the registry's monotonic scope-boundary version. It advances
@@ -144,6 +152,7 @@ func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time)
 		w.frames = []*frame{{place: "", opened: at, counts: map[string]int{}}}
 	}
 	r.begins++
+	r.anyTestBegun.Store(true)
 	w.frames = append(w.frames, &frame{place: name, opened: at, counts: map[string]int{}, seq: r.begins})
 	r.seq.Add(1)
 }
