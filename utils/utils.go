@@ -688,7 +688,9 @@ func Recover(logger *zap.Logger) {
 	}
 }
 
-// GenerateGithubActions generates a GitHub Actions workflow file for Keploy
+// GenerateGithubActions generates a GitHub Actions workflow file for Keploy in
+// .github/workflows of the current folder. A workflow already there is kept:
+// every run with the flag set comes through here.
 func GenerateGithubActions(logger *zap.Logger, appCmd string) {
 	// Determine the path based on the alias "keploy"
 	logger.Debug("Generating GitHub Actions workflow file")
@@ -711,19 +713,30 @@ jobs:
         with:
           working-directory: ./
           keploy-path: ./
-          command: ` + appCmd + `
+          command: ` + strconv.Quote(appCmd) + `
 `
 
 	// Define the file path where the GitHub Actions workflow file will be saved
-	filePath := "/githubactions/keploy.yml"
+	filePath := filepath.Join(".github", "workflows", "keploy.yml")
 
 	//create the file path
-	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+	if err := MkdirAllForUser(logger, filepath.Dir(filePath), 0o755); err != nil {
 		logger.Error("Error creating directory for GitHub Actions workflow file", zap.Error(err))
 		return
 	}
+	file, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, fs.ErrExist) {
+		logger.Info("GitHub Actions workflow file already exists, leaving it unchanged", zap.String("path", filePath))
+		return
+	}
+	if err != nil {
+		logger.Error("Error creating GitHub Actions workflow file", zap.Error(err))
+		return
+	}
+	RestoreFileOwnershipOf(logger, file, filePath)
 	// Write the content to the file
-	if err := os.WriteFile(filePath, []byte(actionsFileContent), 0644); err != nil {
+	_, err = file.WriteString(actionsFileContent)
+	if err := errors.Join(err, file.Close()); err != nil {
 		logger.Error("Error writing GitHub Actions workflow file", zap.Error(err))
 		return
 	}
