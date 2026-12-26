@@ -499,3 +499,221 @@ func TestStrictHTTP_WordSkeletonRankingAndReclaimSafetyNet(t *testing.T) {
 		}
 	})
 }
+
+// TestStrictHTTP_BulkSimilarLinesPreservesRecordedOrder verifies that high-
+// cardinality generated-text routes (e.g., 200 log/shipping lines differing in
+// generated names/months/sessions, or 40 random 3-word phrases) stay in exact
+// recorded order even when a live call's generated name or phrase happens to
+// collide with a later recording, while fixed-template routes (audit.tx with
+// 2 templates and audit.txrandom with 21 repeated heartbeats alongside 40
+// random lines) still separate templates by fixed words.
+func TestStrictHTTP_BulkSimilarLinesPreservesRecordedOrder(t *testing.T) {
+	firstNames := []string{
+		"Yasmin", "Igor", "Christian", "Omar", "Sharon", "Miguel", "Eleanor", "Lilian",
+		"Aaron", "Adrian", "Beatrice", "Caleb", "Diana", "Edward", "Fiona", "Gabriel",
+		"Hannah", "Isaac", "Julia", "Kenneth", "Laura", "Marcus", "Nadia", "Oliver",
+		"Patricia", "Quentin", "Rachel", "Samuel", "Tessa", "Ulrich", "Valerie", "Walter",
+		"Xavier", "Yolanda", "Zachary", "Ada", "Amy", "Ian", "Leo", "Eva",
+		"Arthur", "Bianca", "Cedric", "Daphne", "Elias", "Freya", "Gideon", "Helena",
+		"Ivan", "Jasmine", "Kieran", "Lydia", "Martin", "Naomi", "Oscar", "Phoebe",
+		"Ruben", "Simone", "Tobias", "Ursula", "Victor", "Wendy", "Yusuf", "Zara",
+		"Albert", "Brenda", "Carlos", "Denise", "Ernest", "Felicity", "George", "Harriet",
+		"Imran", "Joanna", "Kelvin", "Louise", "Malcolm", "Natalie", "Owen", "Penelope",
+		"Rafael", "Sabrina", "Thomas", "Vanessa", "William", "Yvette", "Amina", "Bruno",
+		"Clara", "Damian", "Esther", "Francis", "Gloria", "Hector", "Ingrid", "Jonas",
+		"Katrina", "Lorenzo", "Miriam", "Nathan", "Ophelia", "Patrick", "Regina", "Stefan",
+		"Tabitha", "Ulysses", "Veronica", "Winston", "Ximena", "Yosef", "Alistair", "Bridget",
+		"Conrad", "Delilah", "Emilio", "Frances", "Gregory", "Heidi", "Ismael", "Jolene",
+		"Konrad", "Lorena", "Matteo", "Noreen", "Orlando", "Priscilla", "Roderick", "Sylvia",
+		"Tristan", "Umar", "Vivian", "Wesley", "Xander", "Yael", "Alfonso", "Beatrix",
+		"Cyprian", "Desiree", "Ezekiel", "Florian", "Giselle", "Horatio", "Isadora", "Joaquin",
+	}
+	months := []string{
+		"January", "February", "March", "April", "May", "June",
+		"July", "August", "September", "October", "November", "December",
+	}
+	baseT := time.Now().UTC().Add(-2 * time.Minute)
+	liveBase := time.Now().UTC()
+
+	newStagedMM := func(t *testing.T, perTest, unfiltered []*models.Mock) *MockManager {
+		t.Helper()
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow(perTest, unfiltered, models.BaseTime, baseT.Add(time.Hour))
+		return mm
+	}
+
+	runBulk := func(t *testing.T, n int, recText func(i int) string, liveText func(i int) string) {
+		t.Helper()
+		h := httpint.New(zap.NewNop())
+		mocks := make([]*models.Mock, 0, n)
+		for i := 0; i < n; i++ {
+			ts := baseT.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, recText(i), ts.Format(time.RFC3339Nano))
+			resp := fmt.Sprintf(`{"id":%d}`, i+1)
+			mocks = append(mocks, makeExactHTTPMock(
+				fmt.Sprintf("mock-%d", i),
+				http.MethodPost, "127.0.0.1:8097", "/events", "application/json",
+				body, resp, ts,
+			))
+		}
+		mm := newStagedMM(t, mocks, nil)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-bulk", Start: baseT.Add(-time.Second), End: baseT.Add(time.Minute)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("tc-bulk", mocks)
+
+		right, wrong, refused := 0, 0, 0
+		for i := 0; i < n; i++ {
+			ts := liveBase.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, liveText(i), ts.Format(time.RFC3339Nano))
+			st, got, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{},
+				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body))
+			want := fmt.Sprintf(`{"id":%d}`, i+1)
+			switch {
+			case st != http.StatusOK:
+				refused++
+			case got == want:
+				right++
+			default:
+				wrong++
+			}
+		}
+		if right != n || wrong != 0 || refused != 0 {
+			t.Fatalf("bulk recorded-order mismatch: right=%d/%d wrong=%d refused=%d", right, n, wrong, refused)
+		}
+	}
+
+	t.Run("bulkloglines200", func(t *testing.T) {
+		runBulk(t, 200,
+			func(i int) string {
+				return fmt.Sprintf("User %s logged in from the mobile app with session r%da%db%d", firstNames[i%len(firstNames)], i, (i*7)%97, (i*13)%89)
+			},
+			func(i int) string {
+				// Shifted name schedule guarantees frequent collisions with later recordings (including index 0 -> index 5).
+				return fmt.Sprintf("User %s logged in from the mobile app with session l%dx%dy%d", firstNames[(i+5)%len(firstNames)], i+1000, (i*11)%97, (i*17)%89)
+			},
+		)
+	})
+
+	t.Run("bulklognumber200", func(t *testing.T) {
+		runBulk(t, 200,
+			func(i int) string {
+				return fmt.Sprintf("Import finished for %s, %d rows written to the archive", firstNames[i%len(firstNames)], 10000+i*137)
+			},
+			func(i int) string {
+				return fmt.Sprintf("Import finished for %s, %d rows written to the archive", firstNames[(i+7)%len(firstNames)], 20000+i*193)
+			},
+		)
+	})
+
+	t.Run("bulklogship200", func(t *testing.T) {
+		runBulk(t, 200,
+			func(i int) string {
+				return fmt.Sprintf("Dear %s, thank you for your order %d with our shop. We packed it today and handed it over to the carrier this afternoon. It should reach you on %d %s at the latest.",
+					firstNames[i%len(firstNames)], 100000+i*313, 1+(i%28), months[i%len(months)])
+			},
+			func(i int) string {
+				return fmt.Sprintf("Dear %s, thank you for your order %d with our shop. We packed it today and handed it over to the carrier this afternoon. It should reach you on %d %s at the latest.",
+					firstNames[(i+9)%len(firstNames)], 500000+i*419, 1+((i+3)%28), months[(i+9)%len(months)])
+			},
+		)
+	})
+
+	t.Run("bulkphrase40", func(t *testing.T) {
+		adjs := []string{"Rustic", "Smooth", "Gentle", "Sturdy", "Bright", "Polished", "Woven", "Brushed"}
+		mats := []string{"Linen", "Copper", "Glass", "Oak", "Bamboo", "Walnut", "Marble", "Cotton"}
+		items := []string{"Shelf", "Blanket", "Bottle", "Clock", "Lantern", "Kettle", "Basket", "Pillow"}
+		runBulk(t, 40,
+			func(i int) string {
+				return fmt.Sprintf("%s %s %s #%d", adjs[i%len(adjs)], mats[(i/len(adjs))%len(mats)], items[(i*3)%len(items)], 100+i)
+			},
+			func(i int) string {
+				// Shifted by 11 so every live phrase collides on its 3-word skeleton
+				// (differing only in the trailing number so equal-leaf exact match does not apply).
+				j := (i + 11) % 40
+				return fmt.Sprintf("%s %s %s #%d", adjs[j%len(adjs)], mats[(j/len(adjs))%len(mats)], items[(j*3)%len(items)], 900+i)
+			},
+		)
+	})
+
+	t.Run("audit_txrandom_61_mocks_heartbeat_still_dominates", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+		mocks := make([]*models.Mock, 0, 61)
+		// Place a random-word recording FIRST (index 0), followed by 39 more
+		// distinct random-word recordings and 21 repeated heartbeat recordings.
+		for i := 0; i < 40; i++ {
+			ts := baseT.Add(time.Duration(i) * time.Millisecond)
+			w1 := fmt.Sprintf("rand%s", firstNames[i%len(firstNames)])
+			w2 := fmt.Sprintf("word%s", firstNames[(i+13)%len(firstNames)])
+			w3 := fmt.Sprintf("tokn%s", firstNames[(i+29)%len(firstNames)])
+			body := fmt.Sprintf(`{"at":%q,"note":"%s %s %s"}`, ts.Format(time.RFC3339Nano), w1, w2, w3)
+			mocks = append(mocks, makeExactHTTPMock(
+				fmt.Sprintf("rand-%d", i),
+				http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json",
+				body, fmt.Sprintf(`{"kind":"rand","id":%d}`, i), ts,
+			))
+		}
+		for i := 0; i < 21; i++ {
+			ts := baseT.Add(time.Duration(40+i) * time.Millisecond)
+			body := fmt.Sprintf(`{"at":%q,"note":"heartbeat %d, trace %016x"}`, ts.Format(time.RFC3339Nano), i+1, uint64(0x1000+i*17))
+			mocks = append(mocks, makeExactHTTPMock(
+				fmt.Sprintf("hb-%d", i),
+				http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json",
+				body, fmt.Sprintf(`{"kind":"hb","id":%d}`, i), ts,
+			))
+		}
+		mm := newStagedMM(t, mocks, nil)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-audit-rand", Start: baseT.Add(-time.Second), End: baseT.Add(time.Minute)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("tc-audit-rand", mocks)
+
+		liveBody := fmt.Sprintf(`{"at":%q,"note":"heartbeat 99, trace deadbeefcafebabe"}`, liveBase.Format(time.RFC3339Nano))
+		st, got, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json", liveBody))
+		if st != http.StatusOK || !strings.Contains(got, `"kind":"hb"`) {
+			t.Fatalf("audit.txrandom live heartbeat must still match heartbeat over earlier random line, got status=%d body=%q", st, got)
+		}
+	})
+
+	t.Run("audit_tx_62_mocks_fixed_templates_still_separate", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+		mocks := make([]*models.Mock, 0, 62)
+		for i := 0; i < 22; i++ {
+			ts := baseT.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"at":%q,"note":"heartbeat %d, trace %016x"}`, ts.Format(time.RFC3339Nano), i+1, uint64(0x2000+i*19))
+			mocks = append(mocks, makeExactHTTPMock(
+				fmt.Sprintf("hb-%d", i),
+				http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json",
+				body, fmt.Sprintf(`{"kind":"hb","id":%d}`, i), ts,
+			))
+		}
+		for i := 0; i < 40; i++ {
+			ts := baseT.Add(time.Duration(22+i) * time.Millisecond)
+			body := fmt.Sprintf(`{"at":%q,"note":"order q%06dq placed, trace %016x"}`, ts.Format(time.RFC3339Nano), i+1, uint64(0x3000+i*23))
+			mocks = append(mocks, makeExactHTTPMock(
+				fmt.Sprintf("ord-%d", i),
+				http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json",
+				body, fmt.Sprintf(`{"kind":"ord","id":%d}`, i), ts,
+			))
+		}
+		mm := newStagedMM(t, mocks, nil)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-audit-tx", Start: baseT.Add(-time.Second), End: baseT.Add(time.Minute)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("tc-audit-tx", mocks)
+
+		liveOrd := fmt.Sprintf(`{"at":%q,"note":"order q000099q placed, trace 9988776655443322"}`, liveBase.Format(time.RFC3339Nano))
+		st, got, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json", liveOrd))
+		if st != http.StatusOK || !strings.Contains(got, `"kind":"ord"`) {
+			t.Fatalf("audit.tx live order must still match order over earlier heartbeat, got status=%d body=%q", st, got)
+		}
+	})
+}

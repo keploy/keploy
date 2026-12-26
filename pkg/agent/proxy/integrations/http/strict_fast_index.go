@@ -2038,7 +2038,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !claimed {
 			return nil, true, nil
 		}
-		if st := servedInReplayFor(db); st != nil {
+		if st := servedInReplayFor(db); st != nil && (elb == nil || len(elb.eligibleWordSkelKeys()) > 0) {
 			st.recordWordClaim(m, input.body)
 		}
 		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
