@@ -141,6 +141,25 @@ func (m *MockManager) rangeAllRecordedSet(visit func(name string, load func() (*
 	return err == nil, err
 }
 
+// PrebuiltOriginIndex implements integrations.PrebuiltOriginIndexProvider,
+// returning the frozen set-wide origin index staged with the current set (if
+// any). Returns PrebuiltOriginIndexIncomplete once closed, or
+// PrebuiltOriginIndexAbsent when no pre-built index was staged.
+func (m *MockManager) PrebuiltOriginIndex() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState) {
+	if m == nil || m.closed.Load() {
+		return nil, integrations.PrebuiltOriginIndexIncomplete
+	}
+	m.swapMu.RLock()
+	m.exact.ofKind.mu.Lock()
+	src := m.exact.ofKind.originStaged
+	m.exact.ofKind.mu.Unlock()
+	m.swapMu.RUnlock()
+	if src == nil {
+		return nil, integrations.PrebuiltOriginIndexAbsent
+	}
+	return src()
+}
+
 // SetInboundOrigin atomically installs the frozen inbound origin index for the
 // currently open test case (or marks the inbound request unread for fail-closed
 // behavior). Passing ks == nil && !unread clears the inbound origin state.
@@ -314,6 +333,19 @@ func (h *heldScope) rangeAllRecordedSet(visit func(name string, load func() (*mo
 	return true, nil
 }
 
+// PrebuiltOriginIndex forwards to MockManager while h's staging epoch has not
+// moved; returns PrebuiltOriginIndexIncomplete (fail-closed) once moved.
+func (h *heldScope) PrebuiltOriginIndex() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState) {
+	if h == nil || h.MockManager == nil || h.moved() {
+		return nil, integrations.PrebuiltOriginIndexIncomplete
+	}
+	snap, state := h.MockManager.PrebuiltOriginIndex()
+	if h.moved() {
+		return nil, integrations.PrebuiltOriginIndexIncomplete
+	}
+	return snap, state
+}
+
 // StagingEpoch returns h's pinned staging epoch while unchanged, 0 once
 // MockManager is closed, ElsewhereGeneration when reading in an earlier view,
 // or RestagedGeneration once the staging has moved.
@@ -409,6 +441,13 @@ func (s *scopedMockDb) RangeAllRecordedSetRequestsOnly(self integrations.MockMem
 	return integrations.RangeAllRecordedSetRequestsOnly(s.MockMemDb, visit)
 }
 
+func (s *scopedMockDb) PrebuiltOriginIndex() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState) {
+	if p, ok := s.MockMemDb.(integrations.PrebuiltOriginIndexProvider); ok {
+		return p.PrebuiltOriginIndex()
+	}
+	return nil, integrations.PrebuiltOriginIndexAbsent
+}
+
 func (s *scopedMockDb) RecordedSetGen() uint64 {
 	if gen, ok := integrations.RecordedSetGenOf(s.MockMemDb); ok {
 		return gen
@@ -438,6 +477,9 @@ var (
 	_ integrations.AllRecordedSetRanger         = (*MockManager)(nil)
 	_ integrations.AllRecordedSetRanger         = (*heldScope)(nil)
 	_ integrations.AllRecordedSetRanger         = (*scopedMockDb)(nil)
+	_ integrations.PrebuiltOriginIndexProvider  = (*MockManager)(nil)
+	_ integrations.PrebuiltOriginIndexProvider  = (*heldScope)(nil)
+	_ integrations.PrebuiltOriginIndexProvider  = (*scopedMockDb)(nil)
 	_ integrations.StagingEpochReader           = (*MockManager)(nil)
 	_ integrations.StagingEpochReader           = (*heldScope)(nil)
 	_ integrations.StagingEpochReader           = (*scopedMockDb)(nil)

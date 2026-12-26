@@ -10457,6 +10457,21 @@ func isKnownPodDeployment(opts Options, recGroup, liveGroup string) bool {
 }
 
 func isEphemeralContainerAddressToken(s string) bool {
+	// Every ephemeral address form (IPv4 '.', IPv6 ':', *.pod.cluster.local '.',
+	// k8s deployment pod <name>-<hash>-<5char> '-', or scheme:// URL ':')
+	// contains at least one of '-', '.', or ':'. Reject plain tokens immediately
+	// without allocating strings.ToLower or running netip.ParseAddr.
+	hasSep := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '-' || c == '.' || c == ':' {
+			hasSep = true
+			break
+		}
+	}
+	if !hasSep {
+		return false
+	}
 	if _, _, _, ok := parseEphemeralContainerHostPort(s, false); ok {
 		return true
 	}

@@ -7417,6 +7417,13 @@ func (p *Proxy) SetRecordedAllRequestsOnly(src func(visit func(name string, load
 
 var _ agent.RecordedAllRequestsOnlySetter = (*Proxy)(nil)
 
+// SetPrebuiltOriginIndex implements agent.PrebuiltOriginIndexSetter.
+func (p *Proxy) SetPrebuiltOriginIndex(src func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState)) error {
+	return p.stageOn("prebuiltOriginIndex", func(m *MockManager) { m.SetPrebuiltOriginIndex(src) })
+}
+
+var _ agent.PrebuiltOriginIndexSetter = (*Proxy)(nil)
+
 // SetRecordingTimes implements agent.RecordingTimesSetter (exact.go).
 func (p *Proxy) SetRecordingTimes(src func(visit func(name string, place time.Time, protocolPhase bool, clock string) bool) error) error {
 	return p.stageOn("recordingTimes", func(m *MockManager) { m.SetRecordingTimes(src) })

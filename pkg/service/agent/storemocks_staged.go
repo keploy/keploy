@@ -221,6 +221,7 @@ type storeMocksStage struct {
 	wantAsync      bool
 	proven         bool
 	tally          containerkey.RecordedTally
+	originBuilder  *integrations.OriginIndexBuilder
 
 	mu         sync.Mutex
 	nextSeq    int
@@ -246,6 +247,10 @@ func (s *storeMocksStage) closeLocked() {
 		s.timer = nil
 	}
 	if !s.committing {
+		if s.originBuilder != nil {
+			s.originBuilder.Abort()
+			s.originBuilder = nil
+		}
 		if s.disk != nil {
 			_ = s.disk.Close()
 			s.disk = nil
@@ -318,8 +323,10 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 		storage.unfiltered = make([]*models.Mock, 0, presizeCap(req.UnfilteredCount))
 	}
 	proven := provenswitch.ExactMatching()
+	var originBuilder *integrations.OriginIndexBuilder
 	if proven {
 		storage.dests = recordedDests{}
+		originBuilder = integrations.NewOriginIndexBuilder()
 	}
 
 	id := rand.Text()
@@ -332,6 +339,7 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 		unfilteredDisk: unfilteredDisk,
 		wantAsync:      a.wantsAsyncMocks(),
 		proven:         proven,
+		originBuilder:  originBuilder,
 	}
 
 	ttl := a.stageTTL()
@@ -382,10 +390,10 @@ func (a *Agent) lookupStage(stagingID string) (*storeMocksStage, bool) {
 	return st, ok
 }
 
-// ingestStagedMockLocked mirrors StoreMocksStream's per-mock processing so
-// batched and legacy streaming produce identical ClientMockStorage state.
-// Caller holds st.mu.
-func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, idx int) {
+// prepareStagedMockLocked runs per-mock metadata derivation, container-key
+// tallying, destination tracking, and followability checks once per mock.
+// Returns false if the mock was refused. Caller holds st.mu.
+func (a *Agent) prepareStagedMockLocked(st *storeMocksStage, mock *models.Mock, idx int) bool {
 	mock.TestModeInfo.LoadSeq = uint32(idx + 1)
 	mock.DeriveLifetime()
 	mocknoise.MaterializeCorrelations(a.logger, mock)
@@ -395,8 +403,14 @@ func (a *Agent) ingestStagedMockLocked(st *storeMocksStage, mock *models.Mock, i
 	}
 	if st.proven && !a.followable(mock) {
 		st.storage.noteRefused(mock)
-		return
+		return false
 	}
+	return true
+}
+
+// routeStagedMockLocked routes an admitted mock into async collection and its
+// target on-disk or resident tier. Caller holds st.mu.
+func (a *Agent) routeStagedMockLocked(st *storeMocksStage, mock *models.Mock, idx int) {
 	if st.wantAsync && mock.IsAsync() {
 		st.asyncMocks = append(st.asyncMocks, mock)
 	}
@@ -586,25 +600,61 @@ func (a *Agent) StoreMocksBatch(ctx context.Context, stagingID string, seq int, 
 	}
 
 	baseIdx := st.ingested
-	for j, mock := range batch {
-		if entry, ok := batchSpills[j]; ok {
-			batchSpillHooksMu.RLock()
-			beforeRestore := testBeforeBatchRestore
-			batchSpillHooksMu.RUnlock()
-			if beforeRestore != nil {
-				beforeRestore(j, spiller)
+	// When no responses in this batch were spilled to the temp batch spiller
+	// and multiple mocks arrived together, prepare metadata once and run
+	// OriginIndexBuilder.AddBatch so large documents (e.g. 60 x 550 KB)
+	// extract tokens across multiple CPUs in parallel while merging in strict
+	// sequential order before DiskMocks.Add spills responses.
+	if st.originBuilder != nil && len(batch) > 1 && len(batchSpills) == 0 {
+		admitted := make([]*models.Mock, 0, len(batch))
+		admittedIdx := make([]int, 0, len(batch))
+		names := make([]string, 0, len(batch))
+		for j, mock := range batch {
+			if mock == nil {
+				continue
 			}
-			if err := spiller.restore(mock, entry); err != nil {
-				// Mocks 0..j-1 may already have been appended to st; close and
-				// remove the stage so retries receive ErrStoreMocksStageNotFound
-				// and restart cleanly instead of duplicating earlier mocks.
-				st.closeLocked()
-				removeStage = true
-				return models.StoreMocksBatchResp{}, fmt.Errorf("storemocks batch %d: restore spilled mock %d/%d: %w", seq, j+1, len(batch), err)
+			idx := baseIdx + j
+			if !a.prepareStagedMockLocked(st, mock, idx) {
+				batch[j] = nil
+				continue
 			}
+			admitted = append(admitted, mock)
+			admittedIdx = append(admittedIdx, idx)
+			names = append(names, fmt.Sprintf("__staged_%d", idx+1))
+			batch[j] = nil
 		}
-		a.ingestStagedMockLocked(st, mock, baseIdx+j)
-		batch[j] = nil
+		st.originBuilder.AddBatch(admitted, names)
+		for k, mock := range admitted {
+			a.routeStagedMockLocked(st, mock, admittedIdx[k])
+			admitted[k] = nil
+		}
+	} else {
+		for j, mock := range batch {
+			if entry, ok := batchSpills[j]; ok {
+				batchSpillHooksMu.RLock()
+				beforeRestore := testBeforeBatchRestore
+				batchSpillHooksMu.RUnlock()
+				if beforeRestore != nil {
+					beforeRestore(j, spiller)
+				}
+				if err := spiller.restore(mock, entry); err != nil {
+					// Mocks 0..j-1 may already have been appended to st; close and
+					// remove the stage so retries receive ErrStoreMocksStageNotFound
+					// and restart cleanly instead of duplicating earlier mocks.
+					st.closeLocked()
+					removeStage = true
+					return models.StoreMocksBatchResp{}, fmt.Errorf("storemocks batch %d: restore spilled mock %d/%d: %w", seq, j+1, len(batch), err)
+				}
+			}
+			idx := baseIdx + j
+			if a.prepareStagedMockLocked(st, mock, idx) {
+				if st.originBuilder != nil {
+					st.originBuilder.AddMock(mock, fmt.Sprintf("__staged_%d", idx+1))
+				}
+				a.routeStagedMockLocked(st, mock, idx)
+			}
+			batch[j] = nil
+		}
 	}
 	st.ingested += len(batch)
 	st.nextSeq++
@@ -670,11 +720,16 @@ func (a *Agent) CommitStoreMocks(ctx context.Context, stagingID string) error {
 	asyncMocks := st.asyncMocks
 	proven := st.proven
 	tally := st.tally
+	originBuilder := st.originBuilder
+	st.originBuilder = nil
 	st.mu.Unlock()
 
 	var commitErr error
 	defer func() {
 		if commitErr != nil {
+			if originBuilder != nil {
+				originBuilder.Abort()
+			}
 			if disk != nil {
 				_ = disk.Close()
 			}
@@ -704,6 +759,12 @@ func (a *Agent) CommitStoreMocks(ctx context.Context, stagingID string) error {
 
 	if proven {
 		containerkey.Default.SetRecorded(&tally)
+	}
+	if originBuilder != nil {
+		// Freeze before flush/statement loads and strictly before
+		// finalizeClientMocks publishes storage.
+		storage.originIdx = originBuilder.Freeze()
+		originBuilder = nil
 	}
 	if unfilteredDisk != nil {
 		if err := unfilteredDisk.Flush(); err != nil {

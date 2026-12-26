@@ -681,6 +681,74 @@ func (s *KnownSet) Freeze() {
 	s.frozen.Store(true)
 }
 
+// Frozen reports whether Freeze has completed and the KnownSet holds only its
+// immutable sorted fingerprint tables.
+func (s *KnownSet) Frozen() bool {
+	return s != nil && s.frozen.Load()
+}
+
+// FrozenBytes returns the exact backing-slice byte footprint of a frozen
+// KnownSet's sorted fingerprint tables (0 if nil or not yet frozen).
+func (s *KnownSet) FrozenBytes() int64 {
+	if s == nil || !s.frozen.Load() {
+		return 0
+	}
+	return int64(cap(s.outsideHashes))*8 +
+		int64(cap(s.recordHashes))*8 +
+		int64(cap(s.sharedHashes))*8 +
+		int64(cap(s.answerDateHashes))*8 +
+		int64(cap(s.outsidePhraseWordHashes))*8 +
+		int64(cap(s.phraseRespKeys))*8 +
+		int64(cap(s.phraseRespStartNanos))*8 +
+		int64(cap(s.recordedPhraseHashes))*8 +
+		int64(cap(s.tokenKeys))*8 +
+		int64(cap(s.tokenVals))*8 +
+		int64(cap(s.respStartKeys))*8 +
+		int64(cap(s.respStartNanos))*8 +
+		int64(cap(s.frozenInboundPairs))*32 +
+		int64(cap(s.frozenInboundFieldPairs))*32 +
+		int64(cap(s.frozenInboundFields))*32 +
+		int64(cap(s.frozenInboundAnyValues))*8 +
+		int64(cap(s.frozenInboundByRec))*64 +
+		int64(cap(s.frozenInboundByLive))*64 +
+		int64(cap(s.frozenInboundDays))*4
+}
+
+// EqualFrozen reports whether s and other are both frozen and hold identical
+// sorted fingerprint tables and cut flags. Used to verify value-for-value
+// equivalence between pre-built and scan-built origin indexes.
+func (s *KnownSet) EqualFrozen(other *KnownSet) bool {
+	if s == other {
+		return true
+	}
+	if s == nil || other == nil || !s.frozen.Load() || !other.frozen.Load() {
+		return false
+	}
+	return s.frozenPhraseCut == other.frozenPhraseCut &&
+		s.frozenRecPhraseCut == other.frozenRecPhraseCut &&
+		s.frozenPhraseCutReason == other.frozenPhraseCutReason &&
+		slices.Equal(s.outsideHashes, other.outsideHashes) &&
+		slices.Equal(s.recordHashes, other.recordHashes) &&
+		slices.Equal(s.sharedHashes, other.sharedHashes) &&
+		slices.Equal(s.answerDateHashes, other.answerDateHashes) &&
+		slices.Equal(s.outsidePhraseWordHashes, other.outsidePhraseWordHashes) &&
+		slices.Equal(s.phraseRespKeys, other.phraseRespKeys) &&
+		slices.Equal(s.phraseRespStartNanos, other.phraseRespStartNanos) &&
+		slices.Equal(s.recordedPhraseHashes, other.recordedPhraseHashes) &&
+		slices.Equal(s.tokenKeys, other.tokenKeys) &&
+		slices.Equal(s.tokenVals, other.tokenVals) &&
+		slices.Equal(s.respStartKeys, other.respStartKeys) &&
+		slices.Equal(s.respStartNanos, other.respStartNanos) &&
+		slices.Equal(s.frozenInboundPairs, other.frozenInboundPairs) &&
+		slices.Equal(s.frozenInboundFieldPairs, other.frozenInboundFieldPairs) &&
+		slices.Equal(s.frozenInboundFields, other.frozenInboundFields) &&
+		slices.Equal(s.frozenInboundAnyValues, other.frozenInboundAnyValues) &&
+		s.frozenInboundAnyTruncated == other.frozenInboundAnyTruncated &&
+		slices.Equal(s.frozenInboundByRec, other.frozenInboundByRec) &&
+		slices.Equal(s.frozenInboundByLive, other.frozenInboundByLive) &&
+		slices.Equal(s.frozenInboundDays, other.frozenInboundDays)
+}
+
 // HashCount returns the number of distinct hashes in the fromOutside and
 // inRecordedSet tables.
 func (s *KnownSet) HashCount() (outside, recorded int) {
@@ -2268,24 +2336,54 @@ func (s *KnownSet) addRawMarkerBit(key string, bit uint8) {
 	s.mu.Unlock()
 }
 
-func (s *KnownSet) addRecordedBit(v string, bit uint8) {
-	if s == nil || s.frozen.Load() {
+func (s *KnownSet) addAnswerDateLocked(v string) {
+	h, _, _, ok := hashKnownValue(v)
+	if !ok {
 		return
 	}
+	if s.answerDates == nil {
+		s.answerDates = make(map[uint64]struct{})
+	}
+	s.answerDates[h] = struct{}{}
+}
+
+func (s *KnownSet) addRequestDateLocked(v string) {
+	h, _, _, ok := hashKnownValue(v)
+	if !ok {
+		return
+	}
+	if s.reqDates == nil {
+		s.reqDates = make(map[uint64]struct{})
+	}
+	s.reqDates[h] = struct{}{}
+}
+
+func (s *KnownSet) addRawMarkerBitLocked(key string, bit uint8) {
+	if key == "" {
+		return
+	}
+	h := hashStringASCIIFold(key)
+	if s.flags == nil {
+		s.flags = make(map[uint64]uint8)
+	}
+	s.flags[h] |= bit
+}
+
+func (s *KnownSet) addRecordedBitLocked(v string, bit uint8) {
 	trimmed := trimASCIIWhitespace(v)
 	if isDateOrTimestampOnlyScalar(trimmed) {
 		if bit&originBitOutside != 0 {
-			s.addAnswerDate(trimmed)
+			s.addAnswerDateLocked(trimmed)
 		} else if bit&originBitRecorded != 0 {
-			s.addRequestDate(trimmed)
+			s.addRequestDateLocked(trimmed)
 		}
 		return
 	}
 	if isEphemeralContainerAddressToken(trimmed) {
 		if pk, bk, ok := ephemeralPodDeploymentKeys(trimmed); ok {
-			s.addRawMarkerBit(pk, bit)
+			s.addRawMarkerBitLocked(pk, bit)
 			if bk != "" {
-				s.addRawMarkerBit(bk, bit)
+				s.addRawMarkerBitLocked(bk, bit)
 			}
 		}
 		return
@@ -2295,36 +2393,42 @@ func (s *KnownSet) addRecordedBit(v string, bit uint8) {
 		return
 	}
 	ct, isCompactCal := parseCompactCalToken(trimmed)
+	if isCompactCal && !s.recordedAt.IsZero() && isCompactCalNearClock(trimmed, s.recordedAt) {
+		if bit&originBitOutside != 0 {
+			if s.answerDates == nil {
+				s.answerDates = make(map[uint64]struct{})
+			}
+			s.answerDates[h] = struct{}{}
+		} else if bit&originBitRecorded != 0 {
+			if s.reqDates == nil {
+				s.reqDates = make(map[uint64]struct{})
+			}
+			s.reqDates[h] = struct{}{}
+		}
+		return
+	}
+	if s.flags == nil {
+		s.flags = make(map[uint64]uint8)
+	}
+	s.flags[h] |= bit
+	if hasCanon {
+		s.flags[canonical] |= bit
+	}
+	if isCompactCal && s.recordedAt.IsZero() {
+		if s.compactCal == nil {
+			s.compactCal = make(map[uint64]compactCalToken)
+		}
+		s.compactCal[h] = ct
+	}
+}
+
+func (s *KnownSet) addRecordedBit(v string, bit uint8) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
 	s.mu.Lock()
 	if !s.frozen.Load() {
-		if isCompactCal && !s.recordedAt.IsZero() && isCompactCalNearClock(trimmed, s.recordedAt) {
-			if bit&originBitOutside != 0 {
-				if s.answerDates == nil {
-					s.answerDates = make(map[uint64]struct{})
-				}
-				s.answerDates[h] = struct{}{}
-			} else if bit&originBitRecorded != 0 {
-				if s.reqDates == nil {
-					s.reqDates = make(map[uint64]struct{})
-				}
-				s.reqDates[h] = struct{}{}
-			}
-			s.mu.Unlock()
-			return
-		}
-		if s.flags == nil {
-			s.flags = make(map[uint64]uint8)
-		}
-		s.flags[h] |= bit
-		if hasCanon {
-			s.flags[canonical] |= bit
-		}
-		if isCompactCal && s.recordedAt.IsZero() {
-			if s.compactCal == nil {
-				s.compactCal = make(map[uint64]compactCalToken)
-			}
-			s.compactCal[h] = ct
-		}
+		s.addRecordedBitLocked(v, bit)
 	}
 	s.mu.Unlock()
 }
@@ -3380,11 +3484,15 @@ func (s *KnownSet) AddAnswerTokensFromText(text string) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
 	}
-	extractKnownTokensWithSkippedDates(text, true, func(tok string) {
-		s.addRecordedBit(tok, originBitOutside|originBitRecorded)
-	}, func(dateTok string) {
-		s.addAnswerDate(dateTok)
-	})
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		extractKnownTokensWithSkippedDates(text, true, func(tok string) {
+			s.addRecordedBitLocked(tok, originBitOutside|originBitRecorded)
+		}, func(dateTok string) {
+			s.addAnswerDateLocked(dateTok)
+		})
+	}
+	s.mu.Unlock()
 	s.addPhraseLeavesFromText(text, false, true, false)
 }
 
@@ -3394,11 +3502,15 @@ func (s *KnownSet) AddRequestTokensFromText(text string) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
 	}
-	extractKnownTokensWithSkippedDates(text, true, func(tok string) {
-		s.addRecordedBit(tok, originBitRecorded)
-	}, func(dateTok string) {
-		s.addRequestDate(dateTok)
-	})
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		extractKnownTokensWithSkippedDates(text, true, func(tok string) {
+			s.addRecordedBitLocked(tok, originBitRecorded)
+		}, func(dateTok string) {
+			s.addRequestDateLocked(dateTok)
+		})
+	}
+	s.mu.Unlock()
 	s.addPhraseLeavesFromText(text, false, false, true)
 }
 
@@ -4184,11 +4296,41 @@ func decodeJWTOrBase64JSON(tok string, skipTimestamps bool, emit func(tok string
 	default:
 		return
 	}
+	// Decode the first byte on the stack before allocating a base64 buffer:
+	// plain ASCII identifiers such as "endpoint", "externalId", or "Identity"
+	// fail this 2-char check with zero allocations.
+	v0, ok0 := base64Sextet(tok[0])
+	v1, ok1 := base64Sextet(tok[1])
+	if !ok0 || !ok1 {
+		return
+	}
+	switch (v0 << 2) | (v1 >> 4) {
+	case '{', '[', ' ', '\t', '\n', '\r':
+	default:
+		return
+	}
 	if dec, ok := decodeBase64SegmentBounded(tok); ok && looksLikeJSONObjectOrArray(dec) && json.Valid(dec) {
 		if onDecoded != nil {
 			onDecoded(dec, false)
 		}
 		extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit, emitSkippedDate, nil)
+	}
+}
+
+func base64Sextet(c byte) (byte, bool) {
+	switch {
+	case c >= 'A' && c <= 'Z':
+		return c - 'A', true
+	case c >= 'a' && c <= 'z':
+		return c - 'a' + 26, true
+	case c >= '0' && c <= '9':
+		return c - '0' + 52, true
+	case c == '+' || c == '-':
+		return 62, true
+	case c == '/' || c == '_':
+		return 63, true
+	default:
+		return 0, false
 	}
 }
 
