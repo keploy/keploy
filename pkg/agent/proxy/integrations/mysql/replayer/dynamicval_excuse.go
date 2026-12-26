@@ -13,6 +13,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -917,15 +918,17 @@ type mysqlDynamicNoticeSlot struct{}
 const maxMySQLNoticeKeysPerSet = 64
 
 type mysqlDynamicNoticeState struct {
-	mu               sync.Mutex
-	setKey           uint64
-	outsideSetGen    uint64
-	scopeViewKey     uint64
-	seen             map[string]struct{}
-	overflowNotified bool
-	served           map[string]struct{}
-	outsideServed    map[string]struct{}
-	servedWrites     []*models.Mock
+	mu                 sync.Mutex
+	setKey             uint64
+	outsideSetGen      uint64
+	scopeViewKey       uint64
+	seen               map[string]struct{}
+	overflowNotified   bool
+	served             map[string]struct{}
+	outsideServed      map[string]struct{}
+	outsideChangedUsed map[string]struct{}
+	outsideLastRead    map[[32]byte]*mysql.Response
+	servedWrites       []*models.Mock
 }
 
 func mysqlCrossZoneOffsetsDiffer(recAt, now time.Time) bool {
@@ -1061,10 +1064,14 @@ func (s *mysqlDynamicNoticeState) armWhenRestaged(mockDb integrations.MockMemDb,
 			s.setKey = 0
 			s.scopeViewKey = 0
 			s.outsideServed = nil
+			s.outsideChangedUsed = nil
+			s.outsideLastRead = nil
 			s.outsideSetGen = 0
 		}
 		if curGen != 0 && s.outsideSetGen != 0 && curGen != s.outsideSetGen {
 			s.outsideServed = nil
+			s.outsideChangedUsed = nil
+			s.outsideLastRead = nil
 			s.outsideSetGen = 0
 		}
 		s.mu.Unlock()
@@ -1089,6 +1096,8 @@ func (s *mysqlDynamicNoticeState) armWhenRestaged(mockDb integrations.MockMemDb,
 		}
 		if curGen != 0 && s.outsideSetGen != 0 && curGen != s.outsideSetGen {
 			s.outsideServed = nil
+			s.outsideChangedUsed = nil
+			s.outsideLastRead = nil
 			s.outsideSetGen = 0
 		}
 		s.mu.Unlock()
@@ -1202,8 +1211,9 @@ func claimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) bool 
 	}
 	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
 		state.outsideServed = nil
+		state.outsideChangedUsed = nil
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}
@@ -1234,7 +1244,166 @@ func claimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) bool 
 	return true
 }
 
-func unclaimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) {
+// isMySQLOutsideChangedUsed reports whether mockName has already been used by
+// a changed call outside a test (second ledger). Equal calls and open tests
+// ignore this ledger so a changed outside call never consumes a recording that
+// belongs to an equal call or to a test.
+func isMySQLOutsideChangedUsed(mockDb integrations.MockMemDb, mockName string) bool {
+	if mockDb == nil || mockName == "" {
+		return false
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return false
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return false
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return false
+	}
+	curGen := mysqlRecordedSetGenOnly(target)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
+		return false
+	}
+	_, used := state.outsideChangedUsed[mockName]
+	return used
+}
+
+// isMySQLOutsideUsedByEitherLedger reports whether mockName is already taken
+// in either the exact/consumed ledger or the changed-outside-call ledger.
+func isMySQLOutsideUsedByEitherLedger(mockDb integrations.MockMemDb, mockName string) bool {
+	return isMySQLOutsideMockUsed(mockDb, mockName) || isMySQLOutsideChangedUsed(mockDb, mockName)
+}
+
+// claimMySQLOutsideChangedMock atomically marks mockName in the second ledger
+// (changed calls outside a test) ONLY when neither ledger holds it.
+func claimMySQLOutsideChangedMock(mockDb integrations.MockMemDb, mockName string) bool {
+	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
+		return true
+	}
+	if integrations.IsOutsidePoolUsed(mockDb, mockName) || integrations.OutsideUsedBetween(mockDb, mockName) {
+		return false
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return true
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return true
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return true
+	}
+	setKey, viewKey := mysqlServedScopeKey(target)
+	curGen := mysqlRecordedSetGenOnly(target)
+	state.mu.Lock()
+	if setKey != 0 && state.setKey != 0 && setKey != state.setKey {
+		state.seen = nil
+		state.overflowNotified = false
+		state.served = nil
+		state.servedWrites = nil
+		state.scopeViewKey = 0
+	} else if viewKey != 0 && state.scopeViewKey != 0 && viewKey != state.scopeViewKey {
+		state.served = nil
+		state.servedWrites = nil
+	}
+	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
+		state.outsideServed = nil
+		state.outsideChangedUsed = nil
+	}
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0
+	if setKey != 0 {
+		state.setKey = setKey
+	}
+	if curGen != 0 {
+		state.outsideSetGen = curGen
+	}
+	if viewKey != 0 {
+		state.scopeViewKey = viewKey
+	}
+	if _, already := state.outsideServed[mockName]; already {
+		state.mu.Unlock()
+		return false
+	}
+	if _, already := state.outsideChangedUsed[mockName]; already {
+		state.mu.Unlock()
+		return false
+	}
+	if _, already := state.served[mockName]; already {
+		state.mu.Unlock()
+		return false
+	}
+	if state.outsideChangedUsed == nil {
+		state.outsideChangedUsed = make(map[string]struct{}, 16)
+	}
+	if len(state.outsideChangedUsed) < maxMySQLReplayServedTracked {
+		state.outsideChangedUsed[mockName] = struct{}{}
+	}
+	state.mu.Unlock()
+	if needArm {
+		state.armWhenRestaged(target, setKey)
+	}
+	return true
+}
+
+// markMySQLOutsideChangedUsed records mockName in the second ledger without
+// touching the store or the exact-call ledger.
+func markMySQLOutsideChangedUsed(mockDb integrations.MockMemDb, mockName string) {
+	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
+		return
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return
+	}
+	setKey, _ := mysqlServedScopeKey(target)
+	curGen := mysqlRecordedSetGenOnly(target)
+	state.mu.Lock()
+	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
+		state.outsideServed = nil
+		state.outsideChangedUsed = nil
+	}
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0
+	if setKey != 0 {
+		state.setKey = setKey
+	}
+	if curGen != 0 {
+		state.outsideSetGen = curGen
+	}
+	if state.outsideChangedUsed == nil {
+		state.outsideChangedUsed = make(map[string]struct{}, 16)
+	}
+	if len(state.outsideChangedUsed) < maxMySQLReplayServedTracked {
+		state.outsideChangedUsed[mockName] = struct{}{}
+	}
+	state.mu.Unlock()
+	if needArm {
+		state.armWhenRestaged(target, setKey)
+	}
+}
+
+func unclaimMySQLOutsideChangedMock(mockDb integrations.MockMemDb, mockName string) {
 	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
 		return
 	}
@@ -1253,8 +1422,105 @@ func unclaimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) {
 		return
 	}
 	state.mu.Lock()
-	delete(state.outsideServed, mockName)
+	delete(state.outsideChangedUsed, mockName)
 	state.mu.Unlock()
+}
+
+// noteMySQLOutsideLastRead remembers the last response served to an exact read
+// outside every test so polling reads whose recordings are all spent repeat
+// the last recorded answer instead of refusing.
+func noteMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, resp *mysql.Response) {
+	if mockDb == nil || resp == nil || req.Header == nil || isProbeMockDb(mockDb) {
+		return
+	}
+	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
+		return
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	key, keyOK := mysqlCommandKey(req, decodeCtx, liveDB, liveUser)
+	if !keyOK {
+		return
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return
+	}
+	cp := *resp
+	setKey, _ := mysqlServedScopeKey(target)
+	curGen := mysqlRecordedSetGenOnly(target)
+	state.mu.Lock()
+	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
+		state.outsideServed = nil
+		state.outsideChangedUsed = nil
+		state.outsideLastRead = nil
+	}
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0
+	if setKey != 0 {
+		state.setKey = setKey
+	}
+	if curGen != 0 {
+		state.outsideSetGen = curGen
+	}
+	if state.outsideLastRead == nil {
+		state.outsideLastRead = make(map[[32]byte]*mysql.Response, 16)
+	}
+	if _, exists := state.outsideLastRead[key]; exists || len(state.outsideLastRead) < maxMySQLReplayServedTracked {
+		state.outsideLastRead[key] = &cp
+	}
+	state.mu.Unlock()
+	if needArm {
+		state.armWhenRestaged(target, setKey)
+	}
+}
+
+func lookupMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) *mysql.Response {
+	if mockDb == nil || req.Header == nil {
+		return nil
+	}
+	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
+		return nil
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	key, keyOK := mysqlCommandKey(req, decodeCtx, liveDB, liveUser)
+	if !keyOK {
+		return nil
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return nil
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return nil
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return nil
+	}
+	curGen := mysqlRecordedSetGenOnly(target)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
+		return nil
+	}
+	resp := state.outsideLastRead[key]
+	if resp == nil {
+		return nil
+	}
+	cp := *resp
+	return &cp
 }
 
 func servedOutsideWriteMocks(mockDb integrations.MockMemDb) []*models.Mock {
@@ -1325,8 +1591,9 @@ func markMySQLMockServedInReplay(mockDb integrations.MockMemDb, m *models.Mock, 
 	}
 	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
 		state.outsideServed = nil
+		state.outsideChangedUsed = nil
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}
@@ -1894,16 +2161,6 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 	if v != dynamicval.VerdictDifferent && mysqlDifferingEmbeddedDateIsKnown(opts, recVal, liveVal) {
 		tracker.note(dynamicval.VerdictDifferent, dynamicval.KindNone)
 		return dynamicval.VerdictDifferent, "known_value"
-	}
-	if v != dynamicval.VerdictDifferent && !opts.RecordedAt.IsZero() && !opts.IndexIncomplete {
-		if _, _, rSep, rYM := parseMySQLYearMonthToken(recVal); rYM {
-			if _, _, lSep, lYM := parseMySQLYearMonthToken(liveVal); lYM && rSep == lSep {
-				if !dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, opts.Now) {
-					tracker.note(dynamicval.VerdictDifferent, dynamicval.KindNone)
-					return dynamicval.VerdictDifferent, "wrong_month"
-				}
-			}
-		}
 	}
 	if allowCrossZone(v, reason) &&
 		mysqlCanUseCrossZoneClockHelper(recVal, liveVal, fieldName) &&

@@ -290,73 +290,232 @@ type strictGate struct {
 	recJSONLocal    map[recJSONCacheKey]cachedJSONVal
 	recJSONCache    *mysqlRecJSONCache
 
-	shapeReqBodyNoise map[string][]string
-	shapeNoiseFn      func() map[string][]string
-	shapeNoiseLoaded  bool
+	shapeReqBodyNoise   map[string][]string
+	shapeBundles        []*mysql.PacketBundle
+	shapeNoiseFn        func() map[string][]string
+	shapeNoiseBundlesFn func() (map[string][]string, []*mysql.PacketBundle)
+	shapeNoiseLoaded    bool
+}
+
+func (g *strictGate) ensureShapeNoiseLoaded() {
+	if g == nil || g.shapeNoiseLoaded {
+		return
+	}
+	g.shapeNoiseLoaded = true
+	if g.shapeNoiseBundlesFn != nil {
+		g.shapeReqBodyNoise, g.shapeBundles = g.shapeNoiseBundlesFn()
+	} else if g.shapeNoiseFn != nil {
+		g.shapeReqBodyNoise = g.shapeNoiseFn()
+	}
 }
 
 func (g *strictGate) shapeNoise() map[string][]string {
 	if g == nil {
 		return nil
 	}
-	if !g.shapeNoiseLoaded {
-		g.shapeNoiseLoaded = true
-		if g.shapeNoiseFn != nil {
-			g.shapeReqBodyNoise = g.shapeNoiseFn()
-		}
-	}
+	g.ensureShapeNoiseLoaded()
 	return g.shapeReqBodyNoise
 }
 
+func (g *strictGate) shapeRecordedBundles() []*mysql.PacketBundle {
+	if g == nil {
+		return nil
+	}
+	g.ensureShapeNoiseLoaded()
+	return g.shapeBundles
+}
+
+func mysqlNoiseValueIsSmallNumber(encoded string) bool {
+	s := encoded
+	if strings.HasPrefix(s, "S:") {
+		s = s[2:]
+	} else if strings.HasPrefix(s, "L:") {
+		s = unquoteSQLLiteral(s[2:])
+	} else {
+		return false
+	}
+	if len(s) == 0 || len(s) > 4 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func mysqlNoisePathIsMarked(effective map[string][]string, normPath string) bool {
+	if _, ok := effective["body."+normPath]; ok {
+		return true
+	}
+	if _, ok := effective[normPath]; ok {
+		return true
+	}
+	return false
+}
+
+func mysqlNoiseBundleAgreesOnUnmarked(live, other *mysql.PacketBundle, effective map[string][]string) bool {
+	if live == nil || other == nil || live.Header == nil || other.Header == nil || live.Header.Type != other.Header.Type {
+		return false
+	}
+	switch live.Header.Type {
+	case comStmtExecute:
+		lep, lOK := live.Message.(*mysql.StmtExecutePacket)
+		oep, oOK := other.Message.(*mysql.StmtExecutePacket)
+		if !lOK || !oOK || lep == nil || oep == nil || len(lep.Parameters) != len(oep.Parameters) {
+			return false
+		}
+		for i := range lep.Parameters {
+			np := "parameters." + strconv.Itoa(i) + ".value"
+			if mysqlNoisePathIsMarked(effective, np) {
+				continue
+			}
+			lv, lok := mysqlNoiseFieldPathValue(live, np)
+			ov, ook := mysqlNoiseFieldPathValue(other, np)
+			if !lok || !ook || lv != ov {
+				return false
+			}
+		}
+		return true
+	case comQuery:
+		lqp, lOK := live.Message.(*mysql.QueryPacket)
+		oqp, oOK := other.Message.(*mysql.QueryPacket)
+		if !lOK || !oOK || lqp == nil || oqp == nil {
+			return false
+		}
+		lsh := extractQueryShape(lqp.Query)
+		osh := extractQueryShape(oqp.Query)
+		if lsh == nil || !lsh.ok || osh == nil || !osh.ok || len(lsh.literals) != len(osh.literals) {
+			return false
+		}
+		for i := range lsh.literals {
+			np := "query.literals." + strconv.Itoa(i)
+			if mysqlNoisePathIsMarked(effective, np) {
+				continue
+			}
+			if lsh.literals[i] != osh.literals[i] {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func (g *strictGate) mockWithShapeNoise(mock *models.Mock) *models.Mock {
+	if mock == nil {
+		return nil
+	}
 	shapeNoise := g.shapeNoise()
-	if mock == nil || len(shapeNoise) == 0 {
-		return mock
-	}
-	if len(mock.Spec.ReqBodyNoise) == 0 {
-		cp := *mock
-		cp.Spec.ReqBodyNoise = shapeNoise
-		return &cp
-	}
-	needsMerge := false
-	for k, pats := range shapeNoise {
-		existing, ok := mock.Spec.ReqBodyNoise[k]
-		if !ok {
-			needsMerge = true
-			break
-		}
-		if len(existing) == 0 {
-			continue
-		}
-		if len(pats) == 0 {
-			needsMerge = true
-			break
-		}
-		for _, p := range pats {
-			found := false
-			for _, ep := range existing {
-				if ep == p {
-					found = true
+	bundles := g.shapeRecordedBundles()
+	effective := mock.Spec.ReqBodyNoise
+	copied := false
+	if len(shapeNoise) > 0 {
+		if len(mock.Spec.ReqBodyNoise) == 0 {
+			effective = shapeNoise
+		} else {
+			needsMerge := false
+			for k, pats := range shapeNoise {
+				existing, ok := mock.Spec.ReqBodyNoise[k]
+				if !ok {
+					needsMerge = true
+					break
+				}
+				if len(existing) == 0 {
+					continue
+				}
+				if len(pats) == 0 {
+					needsMerge = true
+					break
+				}
+				for _, p := range pats {
+					found := false
+					for _, ep := range existing {
+						if ep == p {
+							found = true
+							break
+						}
+					}
+					if !found {
+						needsMerge = true
+						break
+					}
+				}
+				if needsMerge {
 					break
 				}
 			}
-			if !found {
-				needsMerge = true
-				break
+			if needsMerge {
+				merged := make(map[string][]string, len(mock.Spec.ReqBodyNoise)+len(shapeNoise))
+				mergeMySQLReqBodyNoise(merged, mock.Spec.ReqBodyNoise)
+				mergeMySQLReqBodyNoise(merged, shapeNoise)
+				effective = merged
+				copied = true
 			}
 		}
-		if needsMerge {
-			break
-		}
 	}
-	if !needsMerge {
+	if len(effective) == 0 {
 		return mock
 	}
-	merged := make(map[string][]string, len(mock.Spec.ReqBodyNoise)+len(shapeNoise))
-	mergeMySQLReqBodyNoise(merged, mock.Spec.ReqBodyNoise)
-	mergeMySQLReqBodyNoise(merged, shapeNoise)
+	// Narrow noise marks (both unioned and per-recording): a mark on a field
+	// never excuses a candidate whose recorded value differs from a live value
+	// that stands at the same leaf path in another recording of this statement
+	// shape agreeing on all unmarked fields (small plain numbers never veto).
+	if len(bundles) > 0 && g.live != nil {
+		var blocked []string
+		for path := range effective {
+			norm := strings.TrimPrefix(path, "body.")
+			liveVal, lOK := mysqlNoiseFieldPathValue(g.live, norm)
+			if !lOK || mysqlNoiseValueIsSmallNumber(liveVal) {
+				continue
+			}
+			recVal, rOK := mysqlNoiseFieldPathValueFromMock(mock, norm)
+			if rOK && recVal == liveVal {
+				continue
+			}
+			knownInMatchingRow := false
+			for _, other := range bundles {
+				if ov, ok := mysqlNoiseFieldPathValue(other, norm); ok && ov == liveVal &&
+					mysqlNoiseBundleAgreesOnUnmarked(g.live, other, effective) {
+					knownInMatchingRow = true
+					break
+				}
+			}
+			if knownInMatchingRow {
+				blocked = append(blocked, path)
+			}
+		}
+		if len(blocked) > 0 {
+			filtered := make(map[string][]string, len(effective)-len(blocked))
+			for k, v := range effective {
+				skip := false
+				for _, b := range blocked {
+					if b == k {
+						skip = true
+						break
+					}
+				}
+				if !skip {
+					filtered[k] = v
+				}
+			}
+			cp := *mock
+			cp.Spec.ReqBodyNoise = filtered
+			return &cp
+		}
+	}
+	if !copied && len(shapeNoise) > 0 && len(mock.Spec.ReqBodyNoise) == 0 {
+		cp := *mock
+		cp.Spec.ReqBodyNoise = effective
+		return &cp
+	}
+	if !copied {
+		return mock
+	}
 	cp := *mock
-	cp.Spec.ReqBodyNoise = merged
+	cp.Spec.ReqBodyNoise = effective
 	return &cp
 }
 

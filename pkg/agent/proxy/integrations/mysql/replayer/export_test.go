@@ -478,3 +478,13 @@ func SetAutoLearnIndexMaxMocksForTest(limit int) func() {
 		autoLearnIndexMaxMocks.Store(prev)
 	}
 }
+
+// SetMySQLUserViewProofForTest installs a test hook for the per-question user
+// view proof and returns a restore function.
+func SetMySQLUserViewProofForTest(fn func(mockDb integrations.MockMemDb, question, liveUser, recUser string) bool) func() {
+	prev := mysqlUserViewProofFn
+	mysqlUserViewProofFn = fn
+	return func() {
+		mysqlUserViewProofFn = prev
+	}
+}

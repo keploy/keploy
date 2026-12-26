@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,6 +156,102 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 		}, nil, nil, setAlice, readSQL, nil); !ok || resp.Message.(*mysql.OKPacket).Info != "rate-alice" {
 			t.Fatalf("same-user alice cold-cache read failed: ok=%v resp=%+v", ok, resp)
 		}
+		// With a single-DB recorded set, a renamed CI database or renamed login
+		// (with no proven different user view) must NOT refuse cold-cache SELECT.
+		mmSingle := &coldCacheSingleDBStub{mocks: []*models.Mock{mUserAlice}}
+		if resp, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, mmSingle, &wire.DecodeContext{
+			Database: "tenant_ci_renamed",
+			Username: "ci_reader",
+		}, nil, nil, setAlice, readSQL, nil); !ok || resp.Message.(*mysql.OKPacket).Info != "rate-alice" {
+			t.Fatalf("single-DB renamed CI DB/user cold-cache read: want rate-alice, got ok=%v resp=%+v", ok, resp)
+		}
+
+		// Legacy recordings (no database metadata on SELECT, and unnamed
+		// COM_STMT_EXECUTE resolved via COM_STMT_PREPARE on same connID) must
+		// answer cold-cache reads when the set has <=1 database.
+		mLegacyQuery := mkQueryMock("legacy-no-db", readSQL, "", "", "rate-legacy", base.Add(2*time.Second))
+		mLegacyQuery.Spec.Metadata["connID"] = "c-legacy"
+		mLegacyHS := &models.Mock{
+			Kind: models.MySQL,
+			Name: "legacy-hs",
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "config", "connID": "c-legacy"},
+				MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: "HandshakeResponse41"},
+					Message: &mysql.HandshakeResponse41Packet{Username: "app", Database: "shop"},
+				}}},
+			},
+		}
+		mLegacyPrep := &models.Mock{
+			Kind: models.MySQL,
+			Name: "legacy-prep",
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "config", "connID": "c-legacy"},
+				MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: comStmtPrepare},
+					Message: &mysql.StmtPreparePacket{Query: "SELECT rate FROM fx WHERE pair = ?"},
+				}}},
+				MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: "COM_STMT_PREPARE_OK"},
+					Message: &mysql.StmtPrepareOkPacket{StatementID: 7},
+				}}},
+			},
+		}
+		mLegacyExec := &models.Mock{
+			Kind: models.MySQL,
+			Name: "legacy-exec",
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks", "connID": "c-legacy"},
+				ReqTimestampMock: base.Add(3 * time.Second),
+				MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 32}, Type: comStmtExecute},
+					Message: &mysql.StmtExecutePacket{
+						StatementID:    7,
+						ParameterCount: 1,
+						Parameters:     []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "USD/EUR"}},
+					},
+				}}},
+				MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: "OK"},
+					Message: &mysql.OKPacket{Info: "rate-legacy-exec"},
+				}}},
+			},
+		}
+		mmLegacy := &coldCacheSingleDBStub{mocks: []*models.Mock{mLegacyHS, mLegacyPrep, mLegacyQuery, mLegacyExec}}
+		setLegacyQ := integrations.ColdCacheSet{
+			Candidates: []integrations.ColdCacheCandidate{mkCand(mLegacyQuery, "test-3", 0)},
+			OpenTest:   "test-5",
+			Pivot:      1,
+		}
+		if resp, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, mmLegacy, &wire.DecodeContext{
+			Database: "shop",
+			Username: "app",
+		}, nil, nil, setLegacyQ, readSQL, nil); !ok || resp.Message.(*mysql.OKPacket).Info != "rate-legacy" {
+			t.Fatalf("legacy query without database metadata: want rate-legacy, got ok=%v resp=%+v", ok, resp)
+		}
+		if keys := models.RequestKeys(mLegacyExec); len(keys) == 0 || keys[0] != keyExecute+"<unnamed>" {
+			t.Fatalf("legacy unnamed COM_STMT_EXECUTE RequestKeys=%v, want [%s]", keys, keyExecute+"<unnamed>")
+		}
+		liveExec := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 32}, Type: comStmtExecute},
+			Message: &mysql.StmtExecutePacket{
+				StatementID:    1,
+				ParameterCount: 1,
+				Parameters:     []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "USD/EUR"}},
+			},
+		}}
+		setLegacyExec := integrations.ColdCacheSet{
+			Candidates: []integrations.ColdCacheCandidate{mkCand(mLegacyExec, "test-3", 0)},
+			OpenTest:   "test-5",
+			Pivot:      1,
+		}
+		if resp, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveExec, mmLegacy, &wire.DecodeContext{
+			Database:      "shop",
+			Username:      "app",
+			StmtIDToQuery: map[uint32]string{1: "SELECT rate FROM fx WHERE pair = ?"},
+		}, nil, nil, setLegacyExec, "SELECT rate FROM fx WHERE pair = ?", nil); !ok || resp.Message.(*mysql.OKPacket).Info != "rate-legacy-exec" {
+			t.Fatalf("legacy unnamed COM_STMT_EXECUTE resolved via PREPARE: want rate-legacy-exec, got ok=%v resp=%+v", ok, resp)
+		}
 	})
 
 	t.Run("rule4_load_error_fails_closed_without_fallthrough", func(t *testing.T) {
@@ -295,4 +393,99 @@ func TestBinaryUUID16AndUnorderedJSONHelpers(t *testing.T) {
 	if sameJSONStringValueUnordered(`{"tags":["b","a"]}`, `{"tags":["a","c"]}`) {
 		t.Fatal("sameJSONStringValueUnordered must reject differing array elements")
 	}
+}
+
+type coldCacheSingleDBStub struct {
+	integrations.MockMemDb
+	mocks []*models.Mock
+}
+
+func (s *coldCacheSingleDBStub) GetSessionMocks() ([]*models.Mock, error)         { return s.mocks, nil }
+func (s *coldCacheSingleDBStub) GetFilteredMocks() ([]*models.Mock, error)        { return nil, nil }
+func (s *coldCacheSingleDBStub) GetUnFilteredMocks() ([]*models.Mock, error)      { return s.mocks, nil }
+func (s *coldCacheSingleDBStub) GetStartupMocks() ([]*models.Mock, error)         { return nil, nil }
+func (s *coldCacheSingleDBStub) GetPerTestMocksInWindow() ([]*models.Mock, error) { return nil, nil }
+
+type scaleAuthStub struct {
+	integrations.MockMemDb
+	gen    uint64
+	mocks  []*models.Mock
+	scans  atomic.Int64
+	bucket map[any]any
+	mu     sync.Mutex
+}
+
+func (s *scaleAuthStub) RecordedSetGen() uint64 { return s.gen }
+func (s *scaleAuthStub) Keep(slot any, init func() any) (any, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.bucket == nil {
+		s.bucket = make(map[any]any)
+	}
+	if v, ok := s.bucket[slot]; ok {
+		return v, true
+	}
+	v := init()
+	s.bucket[slot] = v
+	return v, true
+}
+func (s *scaleAuthStub) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	s.scans.Add(1)
+	for _, m := range s.mocks {
+		if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+			break
+		}
+	}
+	return true, nil
+}
+func (s *scaleAuthStub) GetSessionMocks() ([]*models.Mock, error)         { return nil, nil }
+func (s *scaleAuthStub) GetFilteredMocks() ([]*models.Mock, error)        { return nil, nil }
+func (s *scaleAuthStub) GetUnFilteredMocks() ([]*models.Mock, error)      { return nil, nil }
+func (s *scaleAuthStub) GetStartupMocks() ([]*models.Mock, error)         { return nil, nil }
+func (s *scaleAuthStub) GetPerTestMocksInWindow() ([]*models.Mock, error) { return nil, nil }
+
+func TestMySQL_ParallelLoginsZeroSetDecodeAndSingleflightBuild(t *testing.T) {
+	const numMocks = 50000
+	mocks := make([]*models.Mock, numMocks)
+	for i := range mocks {
+		mocks[i] = &models.Mock{
+			Kind: models.MySQL,
+			Name: "m",
+			Spec: models.MockSpec{Metadata: map[string]string{"database": "shop", "user": "app"}},
+		}
+	}
+	stub := &scaleAuthStub{gen: 7, mocks: mocks}
+
+	// 1. 32 concurrent logins must trigger ZERO set decodes.
+	startLogin := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			noteMySQLLiveAuth(stub, "shop", "app")
+		}()
+	}
+	wg.Wait()
+	loginDur := time.Since(startLogin)
+	if got := stub.scans.Load(); got != 0 {
+		t.Fatalf("32 parallel logins triggered %d set scans, want 0", got)
+	}
+
+	// 2. 32 concurrent auth index lookups must run exactly ONE singleflight build.
+	startBuild := time.Now()
+	idx := getMySQLSetAuthIndex(stub)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			idx.ensureBuilt(stub)
+		}()
+	}
+	wg.Wait()
+	buildDur := time.Since(startBuild)
+	if got := stub.scans.Load(); got != 1 {
+		t.Fatalf("32 parallel ensureBuilt calls triggered %d set scans, want 1", got)
+	}
+	t.Logf("M=%d: 32 parallel logins=%v (0 scans), 32 parallel ensureBuilt=%v (1 scan)", numMocks, loginDur, buildDur)
 }
