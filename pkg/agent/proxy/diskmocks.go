@@ -87,8 +87,11 @@ type DiskMocks struct {
 	// store reads it now.
 	id      uint64
 	loadGen atomic.Uint64
-	// keeper keeps the recordings RangeRecordedBefore, RangeKeys, and
-	// RangeKind decode (SetRecordingKeeper); nil: each is decoded at each read.
+	// keeper keeps the recordings RangeRecordedBefore (learn step), RangeKeys
+	// (keyed reads), and small whole-kind/whole-set walks (estimated decoded
+	// size <= maxWholeWalkKeeperBytes, all-or-nothing) decode
+	// (SetRecordingKeeper); nil: each is decoded at each read. Larger whole-kind
+	// or whole-set walks bypass keeper so scans never fill the learn tier.
 	keeper atomic.Pointer[RecordingKeeper]
 	// recordedReads counts the records decoded through recordedAt
 	// (RangeRecordedBefore, RangeKeys, RangeKind) and StreamRecorded.
@@ -1466,7 +1469,10 @@ func (d *DiskMocks) RangeRecordedBefore(t time.Time, visit func(m *models.Mock) 
 	if !alreadySorted {
 		sortRecorded(sel, entryRequest)
 	}
-	keep := d.keeper.Load()
+	var keep *RecordingKeeper
+	if !isWholeSetBeforeCutoff(t) || diskEntriesFitKeeper(sel) {
+		keep = d.keeper.Load()
+	}
 	for _, e := range sel {
 		m, err := d.recordedAt(e, keep)
 		if err != nil {
@@ -1580,10 +1586,13 @@ func (d *DiskMocks) streamRecorded(visit func(m *models.Mock) bool, requestsOnly
 // recording of its own, as decode does.
 type RecordingKeeper func(key string, size int64, decode func() (*models.Mock, error)) (*models.Mock, error)
 
-// SetRecordingKeeper has k keep the recordings RangeRecordedBefore, RangeKeys,
-// and RangeKind decode, so repeated learn/pairing/diagnosis reads decode each
-// mock once for the set where k has room, and at each read where it has none,
-// as with no keeper (nil).
+// SetRecordingKeeper has k keep the recordings RangeRecordedBefore (learn
+// step), RangeKeys (keyed reads), and small whole-kind or whole-set walks
+// (estimated decoded size <= maxWholeWalkKeeperBytes, all-or-nothing) decode,
+// so repeated learn, keyed, and small-set scans decode each mock once for the
+// set where k has room, and at each read where it has none, as with no keeper
+// (nil). Whole-kind and whole-set walks above maxWholeWalkKeeperBytes always
+// decode without k so large sets never fill the learn tier.
 func (d *DiskMocks) SetRecordingKeeper(k RecordingKeeper) {
 	if k == nil {
 		d.keeper.Store(nil)
@@ -1603,9 +1612,64 @@ var diskStores atomic.Uint64
 // record's: its struct, its spec's and the maps and slices they hold.
 const decodedOverhead = 1 << 10
 
-// recordedAt is e's recording as RangeRecordedBefore, RangeKeys, and RangeKind
-// hand it: kept by keep where one is set (nil: decoded now). Its key names the
-// store, how its onLoad was set when it was read, and e's record.
+// maxWholeWalkKeeperBytes is the all-or-nothing estimated decoded byte cap
+// (using estDecodedBytes) under which a whole-kind (RangeKind) or whole-set
+// sentinel (RangeRecordedBefore with year >= 2200) walk populates keeper.
+// Above this cap the walk keeps nothing in keeper so large sets avoid filling
+// the learn tier while small sets stay warm across repeated scans.
+const maxWholeWalkKeeperBytes int64 = 8 << 20
+
+func kindHydratesSpilledResp(kind models.Kind) bool {
+	return kind == models.MySQL || kind == models.GRPC_EXPORT
+}
+
+func estDecodedBytes(e diskEntry) int64 {
+	return 2*int64(e.length) + decodedOverhead
+}
+
+// estDecodedBytesFor estimates the decoded heap of e; when includeResp is true
+// (MySQL/gRPC whole-kind walks where readAt hydrates spilled responses, and
+// whole-set sentinel walks), spilled respLen is included using the store's
+// 4.5x encoded-bytes ratio (EstimatedDecodedBytes).
+func estDecodedBytesFor(e diskEntry, includeResp bool) int64 {
+	n := estDecodedBytes(e)
+	if includeResp && e.respLen > 0 {
+		n += (int64(e.respLen) * 9) / 2
+	}
+	return n
+}
+
+func isWholeSetBeforeCutoff(t time.Time) bool {
+	return t.Year() >= 2200
+}
+
+func diskEntriesFitKeeper(es []diskEntry) bool {
+	var total int64
+	for _, e := range es {
+		total += estDecodedBytesFor(e, true)
+		if total > maxWholeWalkKeeperBytes {
+			return false
+		}
+	}
+	return true
+}
+
+func kindCandidatesFitKeeper(cs []kindCandidate, kind models.Kind) bool {
+	includeResp := kindHydratesSpilledResp(kind)
+	var total int64
+	for _, c := range cs {
+		total += estDecodedBytesFor(c.e, includeResp)
+		if total > maxWholeWalkKeeperBytes {
+			return false
+		}
+	}
+	return true
+}
+
+// recordedAt is e's recording as RangeRecordedBefore, RangeKeys, and small
+// RangeKind walks hand it: kept by keep where one is set (nil: decoded now).
+// Its key names the store, how its onLoad was set when it was read, and e's
+// record.
 func (d *DiskMocks) recordedAt(e diskEntry, keep *RecordingKeeper) (*models.Mock, error) {
 	decode := func() (*models.Mock, error) {
 		d.recordedReads.Add(1)
@@ -1615,7 +1679,7 @@ func (d *DiskMocks) recordedAt(e diskEntry, keep *RecordingKeeper) (*models.Mock
 		return decode()
 	}
 	key := strconv.FormatUint(d.id, 10) + ":" + strconv.FormatUint(d.loadGen.Load(), 10) + ":" + strconv.FormatInt(e.off, 10)
-	return (*keep)(key, 2*int64(e.length)+decodedOverhead, decode)
+	return (*keep)(key, estDecodedBytes(e), decode)
 }
 
 // LoadStatements returns the statement catalog: for each statement the mocks
@@ -2073,7 +2137,7 @@ func (d *DiskMocks) rangeKind(kind models.Kind, visit func(name string, load fun
 	if cached, ok := d.kindCache[kind]; ok {
 		d.mu.Unlock()
 		var keep *RecordingKeeper
-		if !requestsOnly {
+		if !requestsOnly && kindCandidatesFitKeeper(cached, kind) {
 			keep = d.keeper.Load()
 		}
 		for _, c := range cached {
@@ -2145,7 +2209,7 @@ func (d *DiskMocks) rangeKind(kind models.Kind, visit func(name string, load fun
 		d.mu.Unlock()
 	}
 	var keep *RecordingKeeper
-	if !requestsOnly {
+	if !requestsOnly && kindCandidatesFitKeeper(cs, kind) {
 		keep = d.keeper.Load()
 	}
 	for _, c := range cs {
