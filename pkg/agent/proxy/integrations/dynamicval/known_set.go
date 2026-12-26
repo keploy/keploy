@@ -2837,6 +2837,16 @@ func extractKnownTokensForMultiWordText(text string, emit func(tok string)) {
 			allASCIIAlpha = false
 			i++
 		}
+		if subStart, spanLen := findExtraDateFormSpanInToken(text, start, i); spanLen > 0 {
+			if subStart > start {
+				if pfx := strings.TrimRight(strings.TrimLeft(text[start:subStart], ":"), ":/"); len(pfx) >= 6 && (!isLettersOnlyTextToken(pfx) || mayBeLettersOnlyBase64JSON(pfx)) {
+					emitSingleTokenDepth(pfx, false, 0, emit, nil)
+				}
+			}
+			emit(text[subStart : subStart+spanLen])
+			i = subStart + spanLen
+			continue
+		}
 		if i-start < 6 {
 			continue
 		}
@@ -2907,6 +2917,21 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 			i++
 		}
 		if i <= start {
+			continue
+		}
+		if subStart, spanLen := findExtraDateFormSpanInToken(text, start, i); spanLen > 0 {
+			if subStart > start {
+				if pfx := strings.TrimRight(strings.TrimLeft(text[start:subStart], ":"), ":/"); pfx != "" {
+					emitSingleTokenDepth(pfx, skipTimestamps, depth, emit, emitSkippedDate)
+				}
+			}
+			full := text[subStart : subStart+spanLen]
+			i = subStart + spanLen
+			if !skipTimestamps {
+				emit(full)
+			} else if emitSkippedDate != nil {
+				emitSkippedDate(full)
+			}
 			continue
 		}
 		tok := strings.TrimLeft(text[start:i], ":")

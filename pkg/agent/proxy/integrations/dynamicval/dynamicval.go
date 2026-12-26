@@ -567,7 +567,8 @@ func isCompositeURLOrPathWeakPair(rec, live string) bool {
 		return false
 	}
 	if plainDateKind(rec) != plainDateNone || plainDateKind(live) != plainDateNone ||
-		isAdditionalNumericDate(rec) || isAdditionalNumericDate(live) {
+		isAdditionalNumericDate(rec) || isAdditionalNumericDate(live) ||
+		isExtraDateForm(rec) || isExtraDateForm(live) {
 		return false
 	}
 	isPathLike := func(s string) bool {
@@ -9501,7 +9502,7 @@ const (
 )
 
 func isPureDateMask(s string) bool {
-	return s == dateMaskPlaceholder || s == compactDateMaskPlaceholder || s == compactDateHourPlaceholder || s == compactYMMaskPlaceholder
+	return s == dateMaskPlaceholder || s == compactDateMaskPlaceholder || s == compactDateHourPlaceholder || s == compactYMMaskPlaceholder || isExtraDateFormMaskPlaceholder(s)
 }
 
 func isASCIIAlnumByte(c byte) bool {
@@ -9914,7 +9915,12 @@ func maskEmbeddedDatesWithHours(s string, clock time.Time, includeTime, allowCom
 				}
 			}
 		} else if (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') {
-			matchedLen = embeddedProseDateLenAt(s, i, includeTime)
+			if ml, ph := embeddedExtraDateFormAt(s, i); ml > 0 {
+				matchedLen = ml
+				placeholder = ph
+			} else {
+				matchedLen = embeddedProseDateLenAt(s, i, includeTime)
+			}
 		}
 		if matchedLen > 0 {
 			if count == 0 {
@@ -10090,7 +10096,11 @@ func hasEmbeddedDateCoveringOffset(s string, offset int, clock time.Time, allowC
 				}
 			}
 		} else if (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') {
-			matchedLen = embeddedProseDateLenAt(s, i, true)
+			if ml, _ := embeddedExtraDateFormAt(s, i); ml > 0 {
+				matchedLen = ml
+			} else {
+				matchedLen = embeddedProseDateLenAt(s, i, true)
+			}
 		}
 		if matchedLen > 0 && i+matchedLen >= offset {
 			return true
@@ -10611,6 +10621,9 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 		return true
 	}
 	if isPlainWordWithUUIDSuffixPair(recVal, liveVal) {
+		return true
+	}
+	if isStaticNonDayFragmentPair(recVal, liveVal) {
 		return true
 	}
 	return isDelimitedWordVsNumberPair(recVal, liveVal)
