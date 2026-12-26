@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -67,4 +68,61 @@ func TestOpenLabeledOrphanWindow_PreservesUnlabeledAndAttributesLabeled(t *testi
 		t.Fatalf("nil manager returned %+v, want nil", srcs)
 	}
 	m.OpenLabeledOrphanWindow(time.Time{}, src1)()
+}
+
+func TestLabeledOrphanWindow_CapDoesNotMisattributePast64(t *testing.T) {
+	m := New(nil)
+	base := time.Now().Add(-5 * time.Hour)
+
+	// Fill all maxLabeledOrphanSources (64) distinct source buckets in disjoint windows.
+	var lastSrc OrphanSource
+	for i := 0; i < maxLabeledOrphanSources; i++ {
+		src := OrphanSource{
+			Protocol: "http2",
+			Dest:     fmt.Sprintf("10.0.0.%d:50051", i+1),
+			Reason:   "parser hung",
+		}
+		lastSrc = src
+		wStart := base.Add(time.Duration(i*10) * time.Second)
+		wEnd := wStart.Add(time.Second)
+		m.RecordLabeledOrphanWindow(wStart, wEnd, src)
+
+		got := m.OrphanSourcesInWindow(wStart, wEnd)
+		if !reflect.DeepEqual(got, []OrphanSource{src}) {
+			t.Fatalf("source %d: OrphanSourcesInWindow = %+v, want [%+v]", i, got, src)
+		}
+	}
+
+	// 65th distinct source (both closed and open): suppression in m.orphans must
+	// remain active, and OrphanSourcesInWindow must return nil rather than
+	// blaming the 64th source.
+	overflowSrc := OrphanSource{Protocol: "redis", Dest: "10.0.1.1:6379", Reason: "parser hung"}
+
+	closedStart := base.Add(time.Duration(maxLabeledOrphanSources*10+10) * time.Second)
+	closedEnd := closedStart.Add(time.Second)
+	m.RecordLabeledOrphanWindow(closedStart, closedEnd, overflowSrc)
+	if over, _ := m.WasMockOrphanedInWindow(closedStart, closedEnd); !over {
+		t.Fatal("65th closed labeled span did not suppress in m.orphans")
+	}
+	if srcs := m.OrphanSourcesInWindow(closedStart, closedEnd); len(srcs) != 0 {
+		t.Fatalf("65th closed labeled span misattributed to %+v, want none", srcs)
+	}
+
+	openStart := time.Now().Add(-500 * time.Millisecond)
+	closeOverflow := m.OpenLabeledOrphanWindow(openStart, overflowSrc)
+	defer closeOverflow()
+	if over, _ := m.WasMockOrphanedInWindow(openStart, time.Now()); !over {
+		t.Fatal("65th open labeled span did not suppress in m.orphans")
+	}
+	if srcs := m.OrphanSourcesInWindow(openStart, time.Now()); len(srcs) != 0 {
+		t.Fatalf("65th open labeled span misattributed to %+v, want none", srcs)
+	}
+
+	// Re-using an already-registered source after hitting the cap still attributes.
+	reuseStart := base.Add(time.Duration(maxLabeledOrphanSources*10+30) * time.Second)
+	reuseEnd := reuseStart.Add(time.Second)
+	m.RecordLabeledOrphanWindow(reuseStart, reuseEnd, lastSrc)
+	if got := m.OrphanSourcesInWindow(reuseStart, reuseEnd); !reflect.DeepEqual(got, []OrphanSource{lastSrc}) {
+		t.Fatalf("reused 64th source = %+v, want [%+v]", got, lastSrc)
+	}
 }

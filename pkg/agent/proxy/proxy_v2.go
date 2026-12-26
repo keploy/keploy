@@ -250,20 +250,33 @@ func (p *Proxy) recordViaSupervisor(
 	if dstAddr == "" && dstConn != nil && dstConn.RemoteAddr() != nil {
 		dstAddr = dstConn.RemoteAddr().String()
 	}
-	var captureDesynced atomic.Bool
+	var (
+		captureDesynced atomic.Bool
+		latchedSource   atomic.Pointer[syncMock.OrphanSource]
+	)
+	// Latch the connection's attribution decision once on the winning stop
+	// (svSess.OnStop) so a connection stopped via ReportStoppedOn or a capture
+	// hole never acquires a later "parser error" label on unread-request or
+	// post-idle spans.
+	latchStopSource := func() {
+		src := syncMock.OrphanSource{}
+		if !captureDesynced.Load() {
+			if reason := sv.AbortReason(); reason != "" {
+				src = syncMock.OrphanSource{
+					Protocol: string(parserType),
+					Dest:     dstAddr,
+					Reason:   reason,
+				}
+			}
+		}
+		latchedSource.CompareAndSwap(nil, &src)
+	}
 	orphanSource := func() (syncMock.OrphanSource, bool) {
-		if captureDesynced.Load() {
+		p := latchedSource.Load()
+		if p == nil || *p == (syncMock.OrphanSource{}) {
 			return syncMock.OrphanSource{}, false
 		}
-		reason := sv.AbortReason()
-		if reason == "" {
-			return syncMock.OrphanSource{}, false
-		}
-		return syncMock.OrphanSource{
-			Protocol: string(parserType),
-			Dest:     dstAddr,
-			Reason:   reason,
-		}, true
+		return *p, true
 	}
 	openSpan := func(start time.Time) func() {
 		if svSess.RecordingStopping() {
@@ -289,7 +302,10 @@ func (p *Proxy) recordViaSupervisor(
 	// is not, whenever it was told of. Every stop goes through it,
 	// so the return knows whether one came first, and when.
 	reads := newParserReads(unrecorded, recordLeftOut, svSess.RecordingStopping, syncMock.UnrecordedIdleGrace, logger)
-	svSess.OnStop = reads.stop
+	svSess.OnStop = func(at time.Time) {
+		latchStopSource()
+		reads.stop(at)
+	}
 	stopRecordingStamp := context.AfterFunc(ctx, func() { reads.recordingStopped(time.Now()) })
 	defer stopRecordingStamp()
 

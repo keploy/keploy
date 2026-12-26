@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -193,10 +194,10 @@ func TestRecordViaSupervisor_RealStallWithUnreadBytesStillRetired(t *testing.T) 
 	h.end(t)
 }
 
-// pipelinedReadParser models Run A (tokio-postgres pipelined second query):
-// it reads query 1 from ClientStream, leaves query 2 unread on ClientStream
-// while reading a long stream of response chunks on DestStream, and only reads
-// query 2 after the server stream ends.
+// pipelinedReadParser models a tokio-postgres pipelined second query: it reads
+// query 1 from ClientStream, leaves query 2 unread on ClientStream while
+// reading a long stream of response chunks on DestStream, and only reads query
+// 2 after the server stream ends.
 type pipelinedReadParser struct {
 	stubParser
 	gotQ1   chan struct{}
@@ -250,11 +251,11 @@ func (p pipelinedReadParser) RecordOutgoing(_ context.Context, s *integrations.R
 	}
 }
 
-// TestRecordViaSupervisor_AlternatingStreamsGuard_RunA_PipelinedRead guards
-// against regressing healthy alternating-stream parsers (Run A: pipelined
-// second query sitting unread on ClientStream for >3 HangBudgets while
-// DestStream keeps streaming rows) using the real Relay.CaughtUp.
-func TestRecordViaSupervisor_AlternatingStreamsGuard_RunA_PipelinedRead(t *testing.T) {
+// TestRecordViaSupervisor_AlternatingStreamsGuard_PipelinedRead guards against
+// regressing healthy alternating-stream parsers (a pipelined second query
+// sitting unread on ClientStream for >3 HangBudgets while DestStream keeps
+// streaming rows) using the real Relay.CaughtUp.
+func TestRecordViaSupervisor_AlternatingStreamsGuard_PipelinedRead(t *testing.T) {
 	core, logs := observer.New(zapcore.DebugLevel)
 	parser := pipelinedReadParser{
 		gotQ1:   make(chan struct{}),
@@ -289,9 +290,9 @@ func TestRecordViaSupervisor_AlternatingStreamsGuard_RunA_PipelinedRead(t *testi
 	noWarns(t, logs)
 }
 
-// expect100UploadParser models Run B (curl Expect: 100-continue upload):
-// it reads client upload chunks for >3 HangBudgets while the server's 100
-// response sits unread on DestStream, and reads DestStream only after END.
+// expect100UploadParser models a curl Expect: 100-continue upload: it reads
+// client upload chunks for >3 HangBudgets while the server's 100 response sits
+// unread on DestStream, and reads DestStream only after END.
 type expect100UploadParser struct {
 	stubParser
 	gotEnd  chan struct{}
@@ -328,11 +329,11 @@ func (p expect100UploadParser) RecordOutgoing(_ context.Context, s *integrations
 	}
 }
 
-// TestRecordViaSupervisor_AlternatingStreamsGuard_RunB_Expect100Upload guards
-// against regressing healthy alternating-stream parsers (Run B: server 100
-// Continue sitting unread on DestStream for >3 HangBudgets while ClientStream
-// keeps uploading body chunks) using the real Relay.CaughtUp.
-func TestRecordViaSupervisor_AlternatingStreamsGuard_RunB_Expect100Upload(t *testing.T) {
+// TestRecordViaSupervisor_AlternatingStreamsGuard_Expect100Upload guards
+// against regressing healthy alternating-stream parsers (a server 100 Continue
+// sitting unread on DestStream for >3 HangBudgets while ClientStream keeps
+// uploading body chunks) using the real Relay.CaughtUp.
+func TestRecordViaSupervisor_AlternatingStreamsGuard_Expect100Upload(t *testing.T) {
 	core, logs := observer.New(zapcore.DebugLevel)
 	parser := expect100UploadParser{
 		gotEnd:  make(chan struct{}),
@@ -362,4 +363,74 @@ func TestRecordViaSupervisor_AlternatingStreamsGuard_RunB_Expect100Upload(t *tes
 	}
 	h.end(t)
 	noWarns(t, logs)
+}
+
+// reportStoppedThenErrParser reads the first client chunk, waits until
+// proceed is closed (so a second client chunk is queued unread before the
+// stop), calls ReportStoppedOn (which stamps StoppedAt), and returns a
+// non-ErrReported error.
+type reportStoppedThenErrParser struct {
+	stubParser
+	firstRead chan struct{}
+	proceed   <-chan struct{}
+	exited    chan struct{}
+}
+
+func (reportStoppedThenErrParser) IsV2() bool { return true }
+
+func (p reportStoppedThenErrParser) RecordOutgoing(_ context.Context, s *integrations.RecordSession) error {
+	defer close(p.exited)
+	ch, err := s.V2.ClientStream.ReadChunk()
+	if err != nil {
+		return err
+	}
+	close(p.firstRead)
+	<-p.proceed
+	s.V2.ReportStoppedOn(models.HTTP, ch.ReadAt, "framing lost")
+	return errors.New("framing lost (not ErrReported)")
+}
+
+// TestRecordViaSupervisor_ReportStoppedOnWithNonErrReportedStaysUnlabeled
+// proves that when a parser stops via ReportStoppedOn and then returns a
+// non-ErrReported error, neither the unread-request spans recorded by
+// parserReturned nor post-idle spans opened by UnrecordedConn.Note acquire a
+// "parser error" label.
+func TestRecordViaSupervisor_ReportStoppedOnWithNonErrReportedStaysUnlabeled(t *testing.T) {
+	proceed := make(chan struct{})
+	parser := reportStoppedThenErrParser{
+		firstRead: make(chan struct{}),
+		proceed:   proceed,
+		exited:    make(chan struct{}),
+	}
+	h := newStopHarnessWithClock(t, parser, zap.NewNop(), nil)
+
+	h.send(t, "REQ1\n")
+	waitFor(t, parser.firstRead, "parser never read REQ1")
+
+	// Queue REQ2 before the stop so parserReturned records a closed span for it.
+	req2 := h.send(t, "REQ2\n")
+	close(proceed)
+	waitFor(t, parser.exited, "parser never returned after ReportStoppedOn")
+
+	// Wait past UnrecordedIdleGrace (1s) + check interval (250ms) so the
+	// initial span closes for idleness, then send REQ3 on the live passthrough
+	// connection to reopen a post-idle span via UnrecordedConn.Note.
+	time.Sleep(1400 * time.Millisecond)
+	req3 := h.send(t, "REQ3\n")
+	h.end(t)
+
+	for _, tc := range []struct {
+		name string
+		req  sentRequest
+	}{
+		{"unread-before-stop", req2},
+		{"post-idle-reopened", req3},
+	} {
+		if over, _ := h.mgr.WasMockOrphanedInWindow(tc.req.sent, tc.req.arrived); !over {
+			t.Errorf("%s: WasMockOrphanedInWindow = false, want true", tc.name)
+		}
+		if srcs := h.mgr.OrphanSourcesInWindow(tc.req.sent, tc.req.arrived); len(srcs) != 0 {
+			t.Errorf("%s: OrphanSourcesInWindow = %+v, want empty (must not leak parser error after ReportStoppedOn)", tc.name, srcs)
+		}
+	}
 }

@@ -855,7 +855,9 @@ func (l *labeledSpans) spansFor(src OrphanSource) *Spans {
 		return sp
 	}
 	if len(l.order) >= maxLabeledOrphanSources {
-		return l.byLabel[l.order[len(l.order)-1]]
+		// Drop label attribution past the cap rather than misattributing to an
+		// unrelated source; m.orphans still suppresses overlapping test cases.
+		return nil
 	}
 	sp := &Spans{}
 	l.order = append(l.order, src)
