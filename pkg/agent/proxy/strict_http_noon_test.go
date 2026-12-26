@@ -2497,13 +2497,19 @@ func TestStrictHTTP_Row105_StartupTwoUsersSwappedOrderAndRestart(t *testing.T) {
 			})
 
 			t.Run("unrecorded_person_and_workload_sa_ranking", func(t *testing.T) {
-				// Single-user recording: unrecorded live person (CI account) drops nothing.
+				// Single-user recording: unrecorded live person (CI account) drops nothing
+				// in default mode (KEPLOY_PROVEN=0); strict proven mode (KEPLOY_PROVEN=1)
+				// refuses differing human user JWTs.
 				mAliceOnly := makeDynHTTPMock("only-alice", http.MethodPost, "auth.local", "/v1/session",
 					"application/json", fmt.Sprintf(`{"id_token":%q}`, alice1), `{"session":"alice-only"}`, t0.Add(1*time.Second))
 				mmOnly := newStartupMM(t, []*models.Mock{mAliceOnly})
 				rCharlie := makeRawReq(http.MethodPost, "auth.local", "/v1/session", "application/json", fmt.Sprintf(`{"id_token":%q}`, charlie), nil)
-				if st, b, _ := sendDynamicRawHTTP(t, h, mmOnly, rCharlie); st != http.StatusOK || b != `{"session":"alice-only"}` {
-					t.Fatalf("unrecorded CI person must not be dropped: got %d %q", st, b)
+				st, b, _ := sendDynamicRawHTTP(t, h, mmOnly, rCharlie)
+				if mode == "0" && (st != http.StatusOK || b != `{"session":"alice-only"}`) {
+					t.Fatalf("unrecorded CI person must not be dropped in mode 0: got %d %q", st, b)
+				}
+				if mode == "1" && st != http.StatusBadGateway {
+					t.Fatalf("strict proven mode must refuse differing human user JWT: got %d %q", st, b)
 				}
 
 				// Workload tokens at startup: equal SA ranks first, unrecorded SA still answered.
