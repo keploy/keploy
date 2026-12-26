@@ -152,14 +152,18 @@ type AgentClient struct {
 	// "" where it named none, and until one is answered.
 	agentVersion atomic.Pointer[string]
 
-	// clockMu guards clockOffset / clockBestRTT / clockSynced, tracking
-	// (agentClock - clientClock) from models.AgentClockHeader so a remote
-	// client can translate local response-receipt timestamps onto the agent's
-	// clock without cross-host skew.
-	clockMu      sync.Mutex
-	clockOffset  time.Duration
-	clockBestRTT time.Duration
-	clockSynced  bool
+	// clockMu guards clockOffset / clockBestRTT / clockSynced / clockSameHost,
+	// tracking (agentClock - clientClock) from models.AgentClockHeader and
+	// same-kernel identity from models.AgentBootIDHeader so a remote client can
+	// translate local timestamps onto the agent's clock without cross-host skew
+	// while a same-machine client uses zero offset and zero uncertainty.
+	clockMu       sync.Mutex
+	clockOffset   time.Duration
+	clockBestRTT  time.Duration
+	clockSynced   bool
+	clockSameHost bool
+	// localBootID overrides models.HostBootID in unit tests when non-nil.
+	localBootID func() string
 
 	// concurrentServing holds what the agent's last /storemocks answer said
 	// of serving a test the recordings it shares with the tests that ran
@@ -478,15 +482,43 @@ func (a *AgentClient) noteAgentVersion(h http.Header) {
 	a.agentVersion.Store(&v)
 }
 
+// hostBootID returns the local kernel boot ID (or a test stub when set).
+func (a *AgentClient) hostBootID() string {
+	if a.localBootID != nil {
+		return strings.TrimSpace(a.localBootID())
+	}
+	return models.HostBootID()
+}
+
 // noteAgentClock updates the client's estimated (agentClock - clientClock)
 // offset from the agent's X-Keploy-Agent-Clock-Ns header. When the agent
-// supplies "<recv_ns>,<send_ns>", it uses the NTP 4-timestamp formula
-// ((t_recv - reqStart) + (t_send - reqEnd)) / 2 so server-side handler work
-// cancels identically to zero. High-RTT samples never overwrite a tighter
-// calibration.
+// supplies a non-empty X-Keploy-Agent-Boot-Id matching this host's kernel boot
+// ID, both processes share the same kernel clock (zero offset, zero
+// uncertainty). Otherwise, when the agent supplies "<recv_ns>,<send_ns>", it
+// uses the NTP 4-timestamp formula ((t_recv - reqStart) + (t_send - reqEnd)) / 2
+// so server-side handler work cancels identically to zero. High-RTT samples
+// never overwrite a tighter calibration.
 func (a *AgentClient) noteAgentClock(h http.Header, reqStart, reqEnd time.Time) {
 	if h == nil {
 		return
+	}
+	agentBootID := strings.TrimSpace(h.Get(models.AgentBootIDHeader))
+	if agentBootID != "" {
+		if localBootID := a.hostBootID(); localBootID != "" && agentBootID == localBootID {
+			a.clockMu.Lock()
+			a.clockSameHost = true
+			a.clockOffset = 0
+			a.clockBestRTT = 0
+			a.clockSynced = true
+			a.clockMu.Unlock()
+			return
+		}
+		a.clockMu.Lock()
+		if a.clockSameHost {
+			a.clockSameHost = false
+			a.clockSynced = false
+		}
+		a.clockMu.Unlock()
 	}
 	raw := strings.TrimSpace(h.Get(models.AgentClockHeader))
 	if raw == "" {
@@ -523,6 +555,9 @@ func (a *AgentClient) noteAgentClock(h http.Header, reqStart, reqEnd time.Time) 
 
 	a.clockMu.Lock()
 	defer a.clockMu.Unlock()
+	if a.clockSameHost {
+		return
+	}
 	diff := sample - a.clockOffset
 	if diff < 0 {
 		diff = -diff
@@ -536,10 +571,14 @@ func (a *AgentClient) noteAgentClock(h http.Header, reqStart, reqEnd time.Time) 
 
 // AgentClockOffset returns the measured (agentClock - clientClock) offset and
 // its uncertainty (half the best round-trip time) derived from the agent's
-// X-Keploy-Agent-Clock-Ns header without rounding small offsets to zero.
+// X-Keploy-Agent-Clock-Ns header without rounding small offsets to zero, or
+// (0, 0, true) when the agent's kernel boot ID matches this host's boot ID.
 func (a *AgentClient) AgentClockOffset() (offset, uncertainty time.Duration, ok bool) {
 	a.clockMu.Lock()
 	defer a.clockMu.Unlock()
+	if a.clockSameHost {
+		return 0, 0, true
+	}
 	if !a.clockSynced {
 		return 0, 0, false
 	}

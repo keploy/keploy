@@ -87,6 +87,9 @@ func respondAgentAt(w http.ResponseWriter, r *http.Request, status int, err erro
 	} else {
 		w.Header().Set(models.AgentClockHeader, strconv.FormatInt(sendNs, 10))
 	}
+	if bootID := models.HostBootID(); bootID != "" {
+		w.Header().Set(models.AgentBootIDHeader, bootID)
+	}
 	resp := models.AgentResp{IsSuccess: err == nil}
 	if err != nil {
 		resp.ErrorMsg = err.Error()
@@ -226,6 +229,9 @@ func (a *Agent) ReleaseExactTest(w http.ResponseWriter, r *http.Request) {
 			respondAgent(w, r, http.StatusInternalServerError, err)
 			return
 		}
+	}
+	if bootID := models.HostBootID(); bootID != "" {
+		w.Header().Set(models.AgentBootIDHeader, bootID)
 	}
 	render.Status(r, http.StatusOK)
 	render.JSON(w, r, map[string]string{"status": "ok"})

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/service/agent"
 )
 
@@ -41,5 +42,28 @@ func TestReleaseExactTestRouteParsesTestAndNotBefore(t *testing.T) {
 	}
 	if svc.calls != 1 || svc.gotTest != "test-9" || !svc.gotNotBefore.Equal(wantAt) {
 		t.Fatalf("got (calls=%d, test=%q, notBefore=%v), want (1, %q, %v)", svc.calls, svc.gotTest, svc.gotNotBefore, "test-9", wantAt)
+	}
+	if wantBoot := models.HostBootID(); wantBoot != "" {
+		if gotBoot := rec.Header().Get(models.AgentBootIDHeader); gotBoot != wantBoot {
+			t.Fatalf("%s = %q, want %q", models.AgentBootIDHeader, gotBoot, wantBoot)
+		}
+	}
+}
+
+func TestRespondAgentAtStampsClockAndBootIDHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/updatemockparams", nil)
+	rec := httptest.NewRecorder()
+	respondAgentAt(rec, req, http.StatusOK, nil, time.Now())
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Header().Get(models.AgentClockHeader) == "" {
+		t.Fatalf("missing %s header", models.AgentClockHeader)
+	}
+	if wantBoot := models.HostBootID(); wantBoot != "" {
+		if gotBoot := rec.Header().Get(models.AgentBootIDHeader); gotBoot != wantBoot {
+			t.Fatalf("%s = %q, want %q", models.AgentBootIDHeader, gotBoot, wantBoot)
+		}
 	}
 }

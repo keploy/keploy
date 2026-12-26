@@ -723,8 +723,19 @@ func TestInFlightBackgroundCalls_PrecedingAndOverlappedTests(t *testing.T) {
 					At:          t0.Add(2690 * time.Microsecond),
 					ArrivalAt:   true,
 				}
+				// A call inside the reqSentAt clock uncertainty window
+				// [3.12ms - 0.2ms, 3.12ms + 0.2ms) is not proven after the request
+				// was sent and becomes a between-tests notice rather than turning
+				// test-2 red.
+				uncertainCall := models.UnmatchedCall{
+					Kind:        models.MissInTest,
+					Protocol:    "Postgres",
+					ClosestMock: "own-2",
+					At:          t0.Add(3050 * time.Microsecond),
+					ArrivalAt:   true,
+				}
 				// An actual in-test call arriving AFTER test-2's request was sent
-				// MUST stay attributed to test-2.
+				// plus uncertainty MUST stay attributed to test-2.
 				inTestCall := models.UnmatchedCall{
 					Kind:        models.MissInTest,
 					Protocol:    "Postgres",
@@ -732,12 +743,50 @@ func TestInFlightBackgroundCalls_PrecedingAndOverlappedTests(t *testing.T) {
 					At:          t0.Add(3400 * time.Microsecond),
 					ArrivalAt:   true,
 				}
-				rest, taken := sc.takeOfSplitAt([]models.UnmatchedCall{preCall, inTestCall}, "test-2", t0.Add(3600*time.Microsecond))
+				rest, taken := sc.takeOfSplitAt([]models.UnmatchedCall{preCall, uncertainCall, inTestCall}, "test-2", t0.Add(3600*time.Microsecond))
 				if len(rest) != 1 || !rest[0].At.Equal(inTestCall.At) {
 					t.Fatalf("rest = %+v, want only in-test call at %v", rest, inTestCall.At)
 				}
-				if len(taken) != 1 || !taken[0].Between || taken[0].MadeAfter != "test-1" || taken[0].MadeBefore != "test-2" || taken[0].Kind != models.MissOutsideTest {
-					t.Fatalf("taken = %+v, want pre-request call reclassified as Between test-1..test-2", taken)
+				if len(taken) != 2 {
+					t.Fatalf("taken = %+v, want both pre-request and inside-uncertainty calls reclassified as Between", taken)
+				}
+				for _, tk := range taken {
+					if !tk.Between || tk.MadeAfter != "test-1" || tk.MadeBefore != "test-2" || tk.Kind != models.MissOutsideTest {
+						t.Fatalf("taken entry = %+v, want Between test-1..test-2 MissOutsideTest", tk)
+					}
+				}
+			})
+
+			t.Run("same_host_zero_uncertainty_exact_reqsent_boundary", func(t *testing.T) {
+				sc := &setCalls{}
+				t0 := at(1000)
+				sc.noteResponseReceived("test-1", t0, 0)
+				_, _ = sc.takeOfSplitAt(nil, "test-1", t0)
+				// Same-host clock: offset=0, uncertainty=0.
+				reqSent := t0.Add(2000 * time.Microsecond)
+				sc.noteRequestSent("test-2", reqSent, 0)
+				// 50 us before reqSent is a gap call -> Between notice.
+				justBefore := models.UnmatchedCall{
+					Kind:        models.MissInTest,
+					Protocol:    "Postgres",
+					ClosestMock: "own-2",
+					At:          reqSent.Add(-50 * time.Microsecond),
+					ArrivalAt:   true,
+				}
+				// At reqSent (or 1 us after) is in-test -> stays charged to test-2.
+				atSend := models.UnmatchedCall{
+					Kind:        models.MissInTest,
+					Protocol:    "Postgres",
+					ClosestMock: "own-2",
+					At:          reqSent,
+					ArrivalAt:   true,
+				}
+				rest, taken := sc.takeOfSplitAt([]models.UnmatchedCall{justBefore, atSend}, "test-2", reqSent.Add(500*time.Microsecond))
+				if len(rest) != 1 || !rest[0].At.Equal(atSend.At) {
+					t.Fatalf("rest = %+v, want only call at reqSent", rest)
+				}
+				if len(taken) != 1 || !taken[0].At.Equal(justBefore.At) || !taken[0].Between || taken[0].Kind != models.MissOutsideTest {
+					t.Fatalf("taken = %+v, want only pre-reqSent call as Between notice", taken)
 				}
 			})
 

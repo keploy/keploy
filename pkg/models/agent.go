@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -1539,6 +1541,31 @@ const AgentVersionHeader = "X-Keploy-Agent-Version"
 // local response-receipt timestamps onto the agent's clock without cross-host
 // clock skew.
 const AgentClockHeader = "X-Keploy-Agent-Clock-Ns"
+
+// AgentBootIDHeader is the response header in which an agent stamps its host
+// kernel boot ID (/proc/sys/kernel/random/boot_id on Linux) so a client on the
+// same host knows both processes read the exact same clock (zero offset, zero
+// uncertainty) without guessing from a small RTT.
+const AgentBootIDHeader = "X-Keploy-Agent-Boot-Id"
+
+var (
+	hostBootIDOnce sync.Once
+	hostBootIDVal  string
+)
+
+// HostBootID returns the host kernel boot identifier from
+// /proc/sys/kernel/random/boot_id when readable, or "" otherwise. Two
+// processes reporting the same non-empty boot ID run on the same kernel and
+// therefore share the exact same clock.
+func HostBootID() string {
+	hostBootIDOnce.Do(func() {
+		b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		if err == nil {
+			hostBootIDVal = strings.TrimSpace(string(b))
+		}
+	})
+	return hostBootIDVal
+}
 
 // UnmatchedCallsUnreadHeader is the /mockerrors response header in which an
 // agent says the list in the body is incomplete (ErrUnmatchedCallsUnread), with

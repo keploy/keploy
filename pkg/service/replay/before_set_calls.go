@@ -186,10 +186,12 @@ func (s *setCalls) noteRequestSent(test string, at time.Time, unc ...time.Durati
 }
 
 // provenBeforeRequestSentLocked reports whether call c has a proven arrival
-// timestamp (c.ArrivalAt) strictly before test's request was sent minus clock
-// uncertainty and after the previously ended test's response (when a previous
-// test has ended). Such a call arrived in the gap after the previous test
-// finished and before the application could have received test's request.
+// timestamp (c.ArrivalAt) after the previously ended test's response and not
+// proven after test's request was sent (before reqSentAt on a shared clock, or
+// before reqSentAt + uncertainty when clock uncertainty is non-zero). A call
+// arriving before reqSentAt or inside the clock uncertainty around reqSentAt
+// becomes a between-tests notice rather than turning test red, matching
+// provenBeforeResponseLocked on the response side.
 func (s *setCalls) provenBeforeRequestSentLocked(c models.UnmatchedCall, test string) bool {
 	if !c.ArrivalAt || test == "" || s.last == "" || c.At.IsZero() || s.reqSentAt == nil {
 		return false
@@ -210,7 +212,7 @@ func (s *setCalls) provenBeforeRequestSentLocked(c models.UnmatchedCall, test st
 		return false
 	}
 	if rt.uncertainty > 0 {
-		return c.At.Before(rt.at.Add(-rt.uncertainty))
+		return c.At.Before(rt.at.Add(rt.uncertainty))
 	}
 	return c.At.Before(rt.at)
 }
