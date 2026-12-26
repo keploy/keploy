@@ -139,7 +139,7 @@ type Agent struct {
 	concurrentMocksStorageID uint64
 	concurrentMocksKeptGen   uint64
 	concurrentMocks          map[string]*models.Mock
-	Ip            string
+	Ip                       string
 
 	// stagingMu guards active staged batched storemocks uploads (storemocks_staged.go).
 	stagingMu              sync.Mutex
@@ -2862,6 +2862,9 @@ func (a *Agent) TestVariables() ([]models.VariableBinding, bool) {
 func (a *Agent) UpdateMockParams(ctx context.Context, params models.MockFilterParams) error {
 	// keploy test's exact serving, under the proven switch (exact_proven.go).
 	if params.Exact != nil && provenswitch.ExactMatching() {
+		if s, ok := a.Proxy.(coreAgent.StrictMockWindowOptOutSetter); ok {
+			s.SetStrictMockWindowOptedOut(!pkg.IsStrictMockWindow(true))
+		}
 		return a.serveKeployTestExactly(ctx, params, nil)
 	}
 	return a.stageMocks(ctx, params, nil, nil)
@@ -3210,6 +3213,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 				utils.LogError(a.logger, err, "failed to stage the test case's window on the proxy and begin its variables")
 				return err
 			}
+			a.propagateStatedKinds()
 			a.setStagedUnfiltered(plan.stagedUnf)
 			a.setStagedStartup(plan.stagedStartup)
 			return nil
@@ -3218,6 +3222,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 			utils.LogError(a.logger, err, "failed to set mocks and test window on proxy; verify the proxy implements WindowedProxy and the agent/proxy versions are in sync, or retry via the plain SetMocks fallback path")
 			return err
 		}
+		a.propagateStatedKinds()
 		a.setStagedUnfiltered(plan.stagedUnf)
 		a.setStagedStartup(plan.stagedStartup)
 	} else {
@@ -3226,6 +3231,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 			utils.LogError(a.logger, err, "failed to set mocks on proxy")
 			return err
 		}
+		a.propagateStatedKinds()
 	}
 	return nil
 }
@@ -3343,7 +3349,13 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 	// keploy mock replay's own staging (params.ExactStaging) is no user's
 	// strict window: neither Debug line, both about keploy test's per-test
 	// windows, is logged for it.
-	if strictEnabled := pkg.IsStrictMockWindow(params.StrictMockWindow); strictEnabled && !params.ExactStaging {
+	strictEnabled := pkg.IsStrictMockWindow(params.StrictMockWindow)
+	if !params.ExactStaging {
+		if s, ok := a.Proxy.(coreAgent.StrictMockWindowOptOutSetter); ok {
+			s.SetStrictMockWindowOptedOut(!strictEnabled)
+		}
+	}
+	if strictEnabled && !params.ExactStaging {
 		// Strict is the default, so this is the normal state of every
 		// keploy test run, not something to act on: it is logged at Debug,
 		// once per agent process (sync.Once). An INFO paragraph here printed

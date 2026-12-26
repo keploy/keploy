@@ -576,6 +576,11 @@ type MockManager struct {
 	// swapMu.
 	testStagedThisSet bool
 
+	// anyTestOrScopeFired mirrors testFiredThisSet || testStagedThisSet ||
+	// scopeFiredThisSet as an atomic so HasAnyTestOrScopeFired and
+	// BeforeFirstTest never acquire swapMu.
+	anyTestOrScopeFired atomic.Bool
+
 	// appStart is the set's start as its staging staged it, while no test of
 	// the set has run (noteAppStartLocked): what RearmAppStart stages again
 	// for a new instance of the application. Written under swapMu.
@@ -679,6 +684,11 @@ type MockManager struct {
 	// unfilteredWin, when non-nil, activates Pass-2 bounded unfiltered windowing
 	// over a finalized DiskMocks store ordered by (reqTsNano, off).
 	unfilteredWin atomic.Pointer[UnfilteredWindow]
+
+	// strictMockWindowOptedOut is true while the active test set explicitly
+	// opted out of strict mock-window containment (test.strictMockWindow: false
+	// or KEPLOY_STRICT_MOCK_WINDOW=0), keeping legacy matching untouched.
+	strictMockWindowOptedOut atomic.Bool
 
 	// callOutcomeSeq and callOutcomeObs record every matcher serve/miss outcome
 	// in exact call order when an observer is installed (differential gates).
@@ -1203,6 +1213,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.fired.Store(false)
 	m.exact.scopedSuite.Store(false)
 	m.testBegunThisSet.Store(false)
+	m.anyTestOrScopeFired.Store(false)
 	m.exact.last.Store(nil)
 	m.exact.ended.Store(nil)
 	m.exact.round.bound = nil
@@ -1252,6 +1263,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.resetColdCache()
 	m.letDerivedGo()
 	m.unfilteredWin.Store(nil)
+	m.strictMockWindowOptedOut.Store(false)
 	// Nor its scope table's pool names (SetPoolNames), owners
 	// (SetPoolOwners) and tests (SetPoolTests): until the next session sends
 	// its own, whose mock is the pool's, and whose tests list each, is not
@@ -2993,6 +3005,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			m.setFirstWindowStartLocked(start)
 		}
 		m.testFiredThisSet = true
+		m.anyTestOrScopeFired.Store(true)
 	}
 	firstStart := m.firstWindowStart
 	// Wave 2: startup-init mocks (req < firstStart) are routed into a
@@ -3035,8 +3048,10 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	}
 	if scope {
 		m.scopeFiredThisSet = true
+		m.anyTestOrScopeFired.Store(true)
 	} else if !isInitialStaging {
 		m.testStagedThisSet = true
+		m.anyTestOrScopeFired.Store(true)
 	}
 	// The set's start, as this staging stages it, while no test of the set
 	// has run: what a new instance of the application is staged again
@@ -3152,6 +3167,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			m.testFiredThisSet = false
 			m.testStagedThisSet = false
 			m.scopeFiredThisSet = false
+			m.anyTestOrScopeFired.Store(false)
 			m.testBegunThisSet.Store(false)
 			// Install this set's seeded cutoff. Zero when nothing was seeded,
 			// which is exactly the historical clear.
@@ -5007,13 +5023,7 @@ func (m *MockManager) HasFirstTestFired() bool {
 // non-HTTP/gRPC cases), so misses inside or after the first test are not
 // attributed to BeforeSet.
 func (m *MockManager) HasAnyTestOrScopeFired() bool {
-	if m.exact.fired.Load() {
-		return true
-	}
-	m.swapMu.RLock()
-	fired := m.testFiredThisSet || m.testStagedThisSet || m.scopeFiredThisSet
-	m.swapMu.RUnlock()
-	return fired
+	return m.exact.fired.Load() || m.anyTestOrScopeFired.Load()
 }
 
 // FirstTestWindowStart returns this set's startup-init cutoff: the earliest
@@ -5234,6 +5244,54 @@ func (m *MockManager) noteStatedKindsMap(kinds map[models.Kind]bool) {
 	if next != nil {
 		m.statedKinds.Store(&next)
 	}
+}
+
+// NoteStatedKinds merges kinds whose mocks state metadata.lifetime into
+// m.statedKinds so StatesLifetimes(kind) stays accurate even when those mocks
+// remain off-heap on DiskMocks without an UnfilteredWindow.
+func (m *MockManager) NoteStatedKinds(kinds map[models.Kind]bool) {
+	if len(kinds) == 0 {
+		return
+	}
+	cur := m.statedKinds.Load()
+	missing := false
+	for k, ok := range kinds {
+		if ok && (cur == nil || !(*cur)[k]) {
+			missing = true
+			break
+		}
+	}
+	if !missing {
+		return
+	}
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+	m.noteStatedKindsMap(kinds)
+}
+
+// noteStatedLifetimesIfMissing records stated-lifetime kinds from slices into
+// m.statedKinds, avoiding swapMu on the fast path when every stated kind in
+// slices is already present.
+func (m *MockManager) noteStatedLifetimesIfMissing(slices ...[]*models.Mock) {
+	cur := m.statedKinds.Load()
+	missing := false
+	for _, ms := range slices {
+		for _, mk := range ms {
+			if mk != nil && mk.StatesLifetime() && (cur == nil || !(*cur)[mk.Kind]) {
+				missing = true
+				break
+			}
+		}
+		if missing {
+			break
+		}
+	}
+	if !missing {
+		return
+	}
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+	m.noteStatedLifetimes(slices...)
 }
 
 // SetUnfilteredWindow installs (or clears when w == nil) the Pass-2 bounded

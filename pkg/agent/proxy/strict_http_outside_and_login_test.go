@@ -1,9 +1,13 @@
 package proxy
 
 import (
+	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -3348,6 +3352,42 @@ func TestMockReplayUnsetSwitch_HTTPLoginOrderMatchesReleased(t *testing.T) {
 	})
 }
 
+func sendDynamicRawHTTPCtx(ctx context.Context, h integrations.Integrations, mm integrations.MockMemDb, raw []byte) (int, string, http.Header, error) {
+	app, agent := net.Pipe()
+	mockDone := make(chan error, 1)
+	writeDone := make(chan struct{})
+	go func() {
+		mockDone <- h.MockOutgoing(ctx, agent, &models.ConditionalDstCfg{}, mm, models.OutgoingOptions{})
+		_ = agent.Close()
+	}()
+	go func() {
+		defer close(writeDone)
+		_, _ = app.Write(raw)
+	}()
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = app.Close()
+		_ = agent.Close()
+	})
+	resp, err := http.ReadResponse(bufio.NewReader(app), nil)
+	stopClose()
+	if err != nil {
+		_ = app.Close()
+		_ = agent.Close()
+		<-writeDone
+		mockErr := <-mockDone
+		if ctx.Err() != nil {
+			return 0, "", nil, ctx.Err()
+		}
+		return 0, "", nil, fmt.Errorf("read response: %w (mockOutgoing: %v)", err, mockErr)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	_ = app.Close()
+	<-writeDone
+	<-mockDone
+	return resp.StatusCode, string(b), resp.Header, nil
+}
+
 func TestHuntHTTP_F1_F2_F4_BetweenTestsNoLoopAndOneLoginCIUsedAndRepeatRead(t *testing.T) {
 	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 
@@ -3388,17 +3428,11 @@ func TestHuntHTTP_F1_F2_F4_BetweenTestsNoLoopAndOneLoginCIUsedAndRepeatRead(t *t
 
 		// Background poller asks /jobs/8123/status between tests: must return
 		// promptly with 200 {"job":8123}, NEVER spin-loop until context cancel.
-		done := make(chan struct{})
-		var gotSt int
-		var gotBody string
-		go func() {
-			defer close(done)
-			gotSt, gotBody, _ = sendDynamicRawHTTP(t, h, mm, raw8123)
-		}()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Fatal("between-tests background read /jobs/8123/status hung in retry loop (>3s)")
+		callCtx, callCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer callCancel()
+		gotSt, gotBody, _, gotErr := sendDynamicRawHTTPCtx(callCtx, h, mm, raw8123)
+		if gotErr != nil {
+			t.Fatalf("between-tests background read /jobs/8123/status failed or hung (>3s): %v", gotErr)
 		}
 		if gotSt != http.StatusOK || gotBody != `{"job":8123}` {
 			t.Fatalf("between-tests background read: got %d %q, want 200 {\"job\":8123}", gotSt, gotBody)

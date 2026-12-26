@@ -1308,6 +1308,13 @@ type RecordedAllRequestsOnlySetter interface {
 	SetRecordedAllRequestsOnly(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error
 }
 
+// StatedKindsSetter is implemented by a proxy whose mock manager tracks which
+// mock kinds in the current test set state metadata.lifetime, even when those
+// mocks stay off-heap on DiskMocks during exact-staging subsetting.
+type StatedKindsSetter interface {
+	NoteStatedKinds(kinds map[models.Kind]bool) error
+}
+
 // InboundTestRequestSetter is implemented by a proxy that records the open
 // test case's inbound request for exact-mode origin indexing (clearing it when
 // req is nil).
@@ -1451,6 +1458,14 @@ type ExactTestPreSendReleaser interface {
 // previous state.
 type ExactMatchingSetter interface {
 	SetExactMatching(on bool) bool
+}
+
+// StrictMockWindowOptOutSetter records whether the active test set opted out
+// of strict mock-window containment (test.strictMockWindow: false or
+// KEPLOY_STRICT_MOCK_WINDOW=0), so the shared outside-recording guard leaves
+// legacy matching completely untouched.
+type StrictMockWindowOptOutSetter interface {
+	SetStrictMockWindowOptedOut(optedOut bool)
 }
 
 // ExactSkippedReadsReader is an optional ExactServer capability:

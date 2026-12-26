@@ -44,6 +44,66 @@ func (a *Agent) readKindFromDisk() {
 	}
 }
 
+// propagateStatedKinds forwards the set's stated-lifetime mock kinds from both
+// on-disk stores (diskMocks, unfilteredDisk) and any resident slices to the
+// proxy after SetMocksWithWindow/SetMocks completes. Exact-staging subsetting
+// can leave stated-lifetime mocks off-heap on DiskMocks without engaging an
+// UnfilteredWindow; propagating StatedKinds keeps MockManager.StatesLifetimes
+// accurate for every test in the set, including unmapped tests that miss before
+// any stated-lifetime owner test opens.
+func (a *Agent) propagateStatedKinds() {
+	sk, ok := a.Proxy.(coreAgent.StatedKindsSetter)
+	if !ok {
+		return
+	}
+	v, ok := a.clientMocks.Load(uint64(0))
+	if !ok {
+		return
+	}
+	storage, _ := v.(*ClientMockStorage)
+	if storage == nil {
+		return
+	}
+	storage.mu.RLock()
+	disk := storage.diskMocks
+	unfDisk := storage.unfilteredDisk
+	resFiltered := storage.filtered
+	resUnfiltered := storage.unfiltered
+	storage.mu.RUnlock()
+
+	var stated map[models.Kind]bool
+	mergeMap := func(m map[models.Kind]bool) {
+		for k, yes := range m {
+			if !yes {
+				continue
+			}
+			if stated == nil {
+				stated = make(map[models.Kind]bool, len(m))
+			}
+			stated[k] = true
+		}
+	}
+	if disk != nil {
+		mergeMap(disk.StatedKinds())
+	}
+	if unfDisk != nil {
+		mergeMap(unfDisk.StatedKinds())
+	}
+	for _, list := range [][]*models.Mock{resFiltered, resUnfiltered} {
+		for _, mk := range list {
+			if mk != nil && mk.StatesLifetime() {
+				if stated == nil {
+					stated = make(map[models.Kind]bool)
+				}
+				stated[mk.Kind] = true
+			}
+		}
+	}
+	if len(stated) > 0 {
+		_ = sk.NoteStatedKinds(stated)
+	}
+}
+
 // coldCacheSource returns a key-indexed metadata reader over the complete
 // staged set (on-disk stores via DiskMocks.RangeKeysMeta with zero body
 // decoding, plus any resident mocks in ClientMockStorage indexed lazily once).
