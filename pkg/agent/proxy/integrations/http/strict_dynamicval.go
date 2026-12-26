@@ -5924,8 +5924,9 @@ func equalApartFromLongDigitRuns(a, b string, minDigits int) bool {
 
 // isWorkloadRoleSessionNameLongDigitPair reports whether fieldPath is a body
 // RoleSessionName field whose recorded and live values differ solely in ASCII
-// digit runs of 10 or more digits (timestamp/nanosecond session suffixes) and
-// the live value is not known from the inbound request.
+// digit runs of 10 or more digits (timestamp/nanosecond session suffixes) or
+// structured UUIDs with identical prefix, and the live value is not known from
+// the inbound request.
 func isWorkloadRoleSessionNameLongDigitPair(fieldPath, recVal, liveVal string, opts dynamicval.Options) bool {
 	if opts.MockReplay {
 		return false
@@ -5936,6 +5937,16 @@ func isWorkloadRoleSessionNameLongDigitPair(fieldPath, recVal, liveVal string, o
 	leaf, ok := outsideLoginLeafKey(fieldPath)
 	if !ok || (leaf != "rolesessionname" && leaf != "role_session_name") {
 		return false
+	}
+	if dynamicval.IsUUID(recVal) && dynamicval.IsUUID(liveVal) {
+		return true
+	}
+	if len(recVal) > 36 && len(recVal) == len(liveVal) {
+		pre := len(recVal) - 36
+		if recVal[:pre] == liveVal[:pre] && (recVal[pre-1] == '-' || recVal[pre-1] == '_' || recVal[pre-1] == ':') &&
+			dynamicval.IsUUID(recVal[pre:]) && dynamicval.IsUUID(liveVal[pre:]) {
+			return true
+		}
 	}
 	return equalApartFromLongDigitRuns(recVal, liveVal, 10)
 }
