@@ -420,6 +420,10 @@ func (p *exactPlan) concurrentServing(name string) []string {
 		overlapOnly = len(sources) == 0
 		sources = append(sources, s)
 	}
+	if s := p.inFlightBackgroundCandidatesFor(name); len(s) > 0 {
+		overlapOnly = false
+		sources = append(sources, s)
+	}
 	if s := p.omittedCands[name]; len(s) > 0 {
 		overlapOnly = false
 		sources = append(sources, s)
@@ -427,6 +431,10 @@ func (p *exactPlan) concurrentServing(name string) []string {
 	if len(p.timelessCands) > 0 && !p.timelessExcludedTests[name] {
 		overlapOnly = false
 		sources = append(sources, p.timelessCands)
+	}
+	if len(p.legacyUntaggedCands) > 0 {
+		overlapOnly = false
+		sources = append(sources, p.legacyUntaggedCands)
 	}
 	if len(sources) == 0 {
 		return nil

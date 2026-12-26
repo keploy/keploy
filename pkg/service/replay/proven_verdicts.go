@@ -317,7 +317,7 @@ func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, tes
 		}
 		// Condition (a): closest recording must be this test's own, not a
 		// worker/background recording, and still free (unconsumed by any test).
-		if !plan.isOwnedByTest(testName, c.ClosestMock) || plan.isWorker(c.ClosestMock) || isConsumed(c.ClosestMock) {
+		if !plan.isOwnedByTest(testName, c.ClosestMock) || plan.isWorker(c.ClosestMock) || plan.isInFlightBackground(c.ClosestMock) || isConsumed(c.ClosestMock) {
 			continue
 		}
 		// Check phase and field differences BEFORE building any call key so

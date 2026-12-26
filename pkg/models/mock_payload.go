@@ -174,6 +174,12 @@ type payloadOnDisk struct {
 	// method, path, and fingerprint headers only) needed to run
 	// AnsweredByPassThrough after Spec.HTTPReq is dropped.
 	httpPassThrough *httpPassThroughMeta
+	// httpMethod, httpHost, httpPath retain httpCallOf(m) for HTTP and HTTP/2
+	// mocks so sessionCalls predicates keep working after Spec is cleared.
+	httpMethod  string
+	httpHost    string
+	httpPath    string
+	hasHTTPCall bool
 	// httpSequence is HTTPSequenceKey of an HTTP mock's request (method,
 	// URL, body hash): the part of StatefulSequenceKey the payload gives. The
 	// rest (whether the mock is a cursor recording, and its lifetime class)
@@ -192,6 +198,7 @@ type payloadOnDisk struct {
 	overlapCoarse  uint64
 	hasOverlapKeys bool
 	overlapIsRead  bool
+	overlapClass   OutsideCallClass
 	// consumerLoop is ConsumerLoopOf's: a registered predicate (Kafka's
 	// Fetch/OffsetCommit) reads the payload's requests.
 	consumerLoop ConsumerLoopInfo
@@ -244,7 +251,7 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
 	}
 	if computeShape {
-		d.overlapShape, d.overlapExact, d.overlapCoarse, d.overlapIsRead, d.hasOverlapKeys = computeOverlapKeysFull(m)
+		d.overlapShape, d.overlapExact, d.overlapCoarse, d.overlapIsRead, d.overlapClass, d.hasOverlapKeys = computeOverlapKeysFull(m)
 	}
 	d.fingerprint = requestFingerprint(m)
 	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))
@@ -253,6 +260,12 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 	d.messageDelivery, _ = isBuiltInMessageDelivery(m)
 	d.replaces = m.Spec.Authored.replaces()
 	d.httpPassThrough = extractHTTPPassThrough(m)
+	if method, host, path, ok := httpCallOf(m); ok {
+		d.httpMethod = strings.Clone(method)
+		d.httpHost = strings.Clone(host)
+		d.httpPath = strings.Clone(path)
+		d.hasHTTPCall = true
+	}
 	d.consumerLoop = consumerLoopHooks.lookup(m)
 	if wk, ok := WriteKindOf(m); ok {
 		d.writeKind = strings.Clone(wk)

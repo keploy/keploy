@@ -408,7 +408,7 @@ func recordedIn(mk *models.Mock, start, end time.Time) bool {
 // GetSessionMocks snapshot narrowed to the mocks recorded in [start, end] or
 // undated, in the same order, found through the session tree's window index.
 func (m *MockManager) GetSessionMocksInWindow(start, end time.Time) ([]*models.Mock, error) {
-	return m.getSessionMocksInWindowIn(m.exactView(), start, end)
+	return m.getSessionMocksInWindowIn(m.activeReadView(), start, end)
 }
 
 // getSessionMocksInWindowIn is GetSessionMocksInWindow read in v: the view in force, or the view a call held to
@@ -460,7 +460,7 @@ func (m *MockManager) getSessionMocksInWindowIn(v *exactView, start, end time.Ti
 // GetSessionMocks snapshot narrowed to the mocks ix files under key, in the
 // same order, found through the startup and session trees' key indexes.
 func (m *MockManager) RangeSessionMocksWithKey(ix *integrations.MockIndex, key string, fn func(*models.Mock) bool) error {
-	return m.rangeSessionMocksWithKeyIn(m.exactView(), ix, key, fn)
+	return m.rangeSessionMocksWithKeyIn(m.activeReadView(), ix, key, fn)
 }
 
 // rangeSessionMocksWithKeyIn is RangeSessionMocksWithKey read in v: the view in force, or the view a call held to

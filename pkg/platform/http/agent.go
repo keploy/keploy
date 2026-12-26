@@ -76,16 +76,17 @@ type AgentClient struct {
 	// keploy's console, which keploy's CLI sets (SetConsole). nil, as New
 	// leaves it, says nothing: a program that embeds the client (a k8s
 	// proxy) writes its own stdout to its log, and a path can hold a token.
-	console      io.Writer
-	logger       *zap.Logger
-	dockerClient kdocker.Client //embedding the docker client to transfer the docker client methods to the core object
-	apps         sync.Map
-	client       http.Client
-	conf         *config.Config
-	agentCmd     *exec.Cmd             // Track the agent process
-	agentPTY     *agentUtils.PTYHandle // Track the PTY handle for interactive commands
-	mu           sync.Mutex
-	agentCancel  context.CancelFunc // Function to cancel the agent context
+	console            io.Writer
+	logger             *zap.Logger
+	dockerClient       kdocker.Client //embedding the docker client to transfer the docker client methods to the core object
+	apps               sync.Map
+	client             http.Client
+	conf               *config.Config
+	agentCmd           *exec.Cmd             // Track the agent process
+	agentPTY           *agentUtils.PTYHandle // Track the PTY handle for interactive commands
+	mu                 sync.Mutex
+	agentCancel        context.CancelFunc // Function to cancel the agent context
+	releaseUnsupported atomic.Bool        // cached true when talking to an older agent without /test-window/release
 
 	// agentContainer is the container Setup set the agent up to run in, in a
 	// docker mode (docker run, or as a service docker compose starts): the
@@ -151,14 +152,18 @@ type AgentClient struct {
 	// "" where it named none, and until one is answered.
 	agentVersion atomic.Pointer[string]
 
-	// clockMu guards clockOffset / clockBestRTT / clockSynced, tracking
-	// (agentClock - clientClock) from models.AgentClockHeader so a remote
-	// client can translate local response-receipt timestamps onto the agent's
-	// clock without cross-host skew.
-	clockMu      sync.Mutex
-	clockOffset  time.Duration
-	clockBestRTT time.Duration
-	clockSynced  bool
+	// clockMu guards clockOffset / clockBestRTT / clockSynced / clockSameHost,
+	// tracking (agentClock - clientClock) from models.AgentClockHeader and
+	// same-kernel identity from models.AgentBootIDHeader so a remote client can
+	// translate local timestamps onto the agent's clock without cross-host skew
+	// while a same-machine client uses zero offset and zero uncertainty.
+	clockMu       sync.Mutex
+	clockOffset   time.Duration
+	clockBestRTT  time.Duration
+	clockSynced   bool
+	clockSameHost bool
+	// localBootID overrides models.HostBootID in unit tests when non-nil.
+	localBootID func() string
 
 	// concurrentServing holds what the agent's last /storemocks answer said
 	// of serving a test the recordings it shares with the tests that ran
@@ -477,15 +482,43 @@ func (a *AgentClient) noteAgentVersion(h http.Header) {
 	a.agentVersion.Store(&v)
 }
 
+// hostBootID returns the local kernel boot ID (or a test stub when set).
+func (a *AgentClient) hostBootID() string {
+	if a.localBootID != nil {
+		return strings.TrimSpace(a.localBootID())
+	}
+	return models.HostBootID()
+}
+
 // noteAgentClock updates the client's estimated (agentClock - clientClock)
 // offset from the agent's X-Keploy-Agent-Clock-Ns header. When the agent
-// supplies "<recv_ns>,<send_ns>", it uses the NTP 4-timestamp formula
-// ((t_recv - reqStart) + (t_send - reqEnd)) / 2 so server-side handler work
-// cancels identically to zero. High-RTT samples never overwrite a tighter
-// calibration.
+// supplies a non-empty X-Keploy-Agent-Boot-Id matching this host's kernel boot
+// ID, both processes share the same kernel clock (zero offset, zero
+// uncertainty). Otherwise, when the agent supplies "<recv_ns>,<send_ns>", it
+// uses the NTP 4-timestamp formula ((t_recv - reqStart) + (t_send - reqEnd)) / 2
+// so server-side handler work cancels identically to zero. High-RTT samples
+// never overwrite a tighter calibration.
 func (a *AgentClient) noteAgentClock(h http.Header, reqStart, reqEnd time.Time) {
 	if h == nil {
 		return
+	}
+	agentBootID := strings.TrimSpace(h.Get(models.AgentBootIDHeader))
+	if agentBootID != "" {
+		if localBootID := a.hostBootID(); localBootID != "" && agentBootID == localBootID {
+			a.clockMu.Lock()
+			a.clockSameHost = true
+			a.clockOffset = 0
+			a.clockBestRTT = 0
+			a.clockSynced = true
+			a.clockMu.Unlock()
+			return
+		}
+		a.clockMu.Lock()
+		if a.clockSameHost {
+			a.clockSameHost = false
+			a.clockSynced = false
+		}
+		a.clockMu.Unlock()
 	}
 	raw := strings.TrimSpace(h.Get(models.AgentClockHeader))
 	if raw == "" {
@@ -522,6 +555,9 @@ func (a *AgentClient) noteAgentClock(h http.Header, reqStart, reqEnd time.Time) 
 
 	a.clockMu.Lock()
 	defer a.clockMu.Unlock()
+	if a.clockSameHost {
+		return
+	}
 	diff := sample - a.clockOffset
 	if diff < 0 {
 		diff = -diff
@@ -535,10 +571,14 @@ func (a *AgentClient) noteAgentClock(h http.Header, reqStart, reqEnd time.Time) 
 
 // AgentClockOffset returns the measured (agentClock - clientClock) offset and
 // its uncertainty (half the best round-trip time) derived from the agent's
-// X-Keploy-Agent-Clock-Ns header without rounding small offsets to zero.
+// X-Keploy-Agent-Clock-Ns header without rounding small offsets to zero, or
+// (0, 0, true) when the agent's kernel boot ID matches this host's boot ID.
 func (a *AgentClient) AgentClockOffset() (offset, uncertainty time.Duration, ok bool) {
 	a.clockMu.Lock()
 	defer a.clockMu.Unlock()
+	if a.clockSameHost {
+		return 0, 0, true
+	}
 	if !a.clockSynced {
 		return 0, 0, false
 	}
@@ -5776,6 +5816,49 @@ func (a *AgentClient) CloseActiveTestWindow(ctx context.Context, testName string
 	if res.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(res.Body)
 		return fmt.Errorf("close active test window returned status %d: %s", res.StatusCode, string(body))
+	}
+	return nil
+}
+
+// ReleaseExactTest releases a test view held in pre-send mode on the agent
+// right before SimulateRequest sends the test's request, reclaiming any owned
+// recording taken strictly before notBefore. An older agent without the route
+// returns 404 and is cached as a no-op.
+func (a *AgentClient) ReleaseExactTest(ctx context.Context, testName string, notBefore time.Time) error {
+	if a.releaseUnsupported.Load() {
+		return nil
+	}
+	endpoint := fmt.Sprintf("%s/test-window/release", a.conf.AgentURI())
+	sep := "?"
+	if testName != "" {
+		endpoint += sep + "test=" + neturl.QueryEscape(testName)
+		sep = "&"
+	}
+	if !notBefore.IsZero() {
+		endpoint += sep + "not_before_ns=" + strconv.FormatInt(notBefore.UTC().UnixNano(), 10)
+	}
+	req, err := newAgentRequest(ctx, "POST", endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %s", err.Error())
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		return fmt.Errorf("failed to release exact test: %s", err.Error())
+	}
+	defer func() {
+		if closeErr := res.Body.Close(); closeErr != nil {
+			utils.LogError(a.logger, closeErr, "failed to close response body for release-exact-test; safe to ignore once")
+		}
+	}()
+	if res.StatusCode == http.StatusNotFound {
+		a.releaseUnsupported.Store(true)
+		return nil // older agent without the endpoint
+	}
+	if res.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(res.Body)
+		return fmt.Errorf("release exact test returned status %d: %s", res.StatusCode, string(body))
 	}
 	return nil
 }

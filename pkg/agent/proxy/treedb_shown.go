@@ -232,7 +232,7 @@ func (v *exactView) sharesRestTo(mk *models.Mock, windowed bool) bool {
 // of the view's own slice, for a stateful walk (sequenceViewOf), never for
 // what the view shows.
 func (v *exactView) declaredInPool(mk *models.Mock) bool {
-	return v.declared.has(mk.Name) && mk.DeclaredSessionCall()
+	return v.declared.has(mk.Name) && mk.ServedAsSessionCall()
 }
 
 // unspentNow reports whether mk is neither spent in the view nor consumed

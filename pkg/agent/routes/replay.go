@@ -87,6 +87,9 @@ func respondAgentAt(w http.ResponseWriter, r *http.Request, status int, err erro
 	} else {
 		w.Header().Set(models.AgentClockHeader, strconv.FormatInt(sendNs, 10))
 	}
+	if bootID := models.HostBootID(); bootID != "" {
+		w.Header().Set(models.AgentBootIDHeader, bootID)
+	}
 	resp := models.AgentResp{IsSuccess: err == nil}
 	if err != nil {
 		resp.ErrorMsg = err.Error()
@@ -203,6 +206,32 @@ func (a *Agent) CloseActiveTestWindow(w http.ResponseWriter, r *http.Request) {
 			respondAgent(w, r, http.StatusInternalServerError, err)
 			return
 		}
+	}
+	render.Status(r, http.StatusOK)
+	render.JSON(w, r, map[string]string{"status": "ok"})
+}
+
+// ReleaseExactTest releases a test view held in pre-send mode once keploy test
+// is ready to send the test's request, reclaiming any owned recording taken
+// strictly before not_before_ns.
+func (a *Agent) ReleaseExactTest(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var notBefore time.Time
+	if raw := strings.TrimSpace(r.URL.Query().Get("not_before_ns")); raw != "" {
+		if ns, err := strconv.ParseInt(raw, 10, 64); err == nil && ns > 0 {
+			notBefore = time.Unix(0, ns).UTC()
+		}
+	}
+	if rel, ok := a.svc.(interface {
+		ReleaseExactTest(context.Context, string, time.Time) error
+	}); ok {
+		if err := rel.ReleaseExactTest(r.Context(), r.URL.Query().Get("test"), notBefore); err != nil {
+			respondAgent(w, r, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if bootID := models.HostBootID(); bootID != "" {
+		w.Header().Set(models.AgentBootIDHeader, bootID)
 	}
 	render.Status(r, http.StatusOK)
 	render.JSON(w, r, map[string]string{"status": "ok"})

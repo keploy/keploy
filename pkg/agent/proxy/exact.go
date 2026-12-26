@@ -151,6 +151,14 @@ type exactView struct {
 	owned   []*models.Mock
 	index   map[string]int
 	session []bool
+	// trailing are, on a pool view (or preSendPool), the ended test's unused
+	// eligible recordings, kept strictly separate from owned (ahead) so
+	// OutsideTestPool's ahead and GetFilteredMocks never expose them to
+	// mark-based or single-slot fallback. Each answers at most once in the
+	// staging via exactClaims and is never carried into the next test.
+	trailing         []*models.Mock
+	trailingIndex    map[string]int
+	trailingConsumed []bool
 	// served is, on a pool view (no test open), the copy each owned mock
 	// answered with, by position: what its consume says (noise, variables)
 	// when it is flagged consumed, as the next test opens (ServeExactTest),
@@ -214,6 +222,12 @@ type exactView struct {
 	// already-claimed entries in O(1) amortized without acquiring claims.mu on
 	// every read.
 	taken []bool
+	// undatedClaimed snapshots undated recordings (ReqTimestampMock.IsZero())
+	// already claimed by a test when a pool view was installed (nil with zero
+	// allocations on all dated sets). Used by orderUsedLastWithCursorHint so
+	// gap-pool ordering never copies claims per call and never alters dated
+	// recordings.
+	undatedClaimed map[string]struct{}
 	// claims is the manager's claims on the shared recordings.
 	claims *exactClaims
 	// follow says which of the view's recordings a parser answered for
@@ -397,6 +411,42 @@ type exactView struct {
 	// tracker (SetOpenTestEpoch), when the tracker had no test open, and in
 	// a tracker test another test's view was installed in too.
 	stamp uint64
+	// Pre-send gate: while preSend is true, or for any call
+	// whose arrival timestamp is strictly before notBefore (UnixNano), reads
+	// and consumes use preSendPool (the ended test's leftovers and the pool,
+	// test == "") rather than this test's own recordings. consumedAt tracks
+	// each owned slot's call arrival timestamp under mu so ReleaseExactTest
+	// can reclaim any recording taken strictly before notBefore.
+	preSend       atomic.Bool
+	notBefore     atomic.Int64
+	preSendPool   *exactView
+	preSendGen    uint64
+	isPreSendPool bool
+	consumedAt    []time.Time
+}
+
+// isBeforeReqSent reports whether a call arriving at instant at is proven
+// before this test view's request was sent (either still held in preSend mode
+// or strictly before notBefore).
+func (v *exactView) isBeforeReqSent(at time.Time) bool {
+	if v == nil || v.preSendPool == nil {
+		return false
+	}
+	if v.preSend.Load() {
+		return true
+	}
+	nb := v.notBefore.Load()
+	return nb > 0 && !at.IsZero() && at.UnixNano() < nb
+}
+
+// activeReadView returns the exactView visible to a call arriving now:
+// v.preSendPool while the open test is in preSend or before notBefore, else v.
+func (m *MockManager) activeReadView() *exactView {
+	v := m.exact.view.Load()
+	if v != nil && v.isBeforeReqSent(time.Now()) {
+		return v.preSendPool
+	}
+	return v
 }
 
 // hear files mk in v's account of what its open test was served (heard),
@@ -794,16 +844,20 @@ type exactClaim struct {
 // overlapping tests answers at most once in the staging, whichever of the
 // tests it belongs to makes its call first. A staging after it starts afresh.
 type exactClaims struct {
-	mu    sync.Mutex
-	epoch uint64
-	by    map[string]exactClaim
+	mu           sync.Mutex
+	epoch        uint64
+	by           map[string]exactClaim
+	undated      map[string]struct{}
+	activeEpoch  atomic.Uint64
+	undatedEpoch atomic.Uint64
 }
 
 // in is the claims of staging epoch, with mu held: emptied when they were
 // another staging's.
 func (c *exactClaims) in(epoch uint64) map[string]exactClaim {
 	if c.by == nil || c.epoch != epoch {
-		c.epoch, c.by = epoch, map[string]exactClaim{}
+		c.epoch, c.by, c.undated = epoch, map[string]exactClaim{}, nil
+		c.undatedEpoch.Store(0)
 	}
 	return c.by
 }
@@ -834,6 +888,7 @@ func (c *exactClaims) claim(epoch uint64, name, test string) bool {
 		return cl.test == test
 	}
 	by[name] = exactClaim{test: test, shared: true}
+	c.activeEpoch.Store(epoch)
 	return true
 }
 
@@ -855,15 +910,16 @@ func (c *exactClaims) claimOwned(epoch uint64, name, test string) bool {
 		}
 	}
 	by[name] = exactClaim{test: test, shared: false}
+	c.activeEpoch.Store(epoch)
 	return true
 }
 
 // isClaimed reports whether name was already consumed by any test (owned or
-// shared) in staging epoch. Used by pool-view Ahead consumes so a recording
-// already served to an earlier overlapping sibling cannot be served again in
-// the gap before the next test opens.
+// shared) in staging epoch. Used by pool-view Ahead consumes and gap-pool
+// ordering so a recording already served to an earlier test is ordered last
+// between tests and never re-served ahead of unclaimed recordings.
 func (c *exactClaims) isClaimed(epoch uint64, name string) bool {
-	if c == nil {
+	if c == nil || c.activeEpoch.Load() != epoch {
 		return false
 	}
 	c.mu.Lock()
@@ -873,6 +929,86 @@ func (c *exactClaims) isClaimed(epoch uint64, name string) bool {
 	}
 	_, ok := c.by[name]
 	return ok
+}
+
+// releaseName removes a single recording claim owned by test in staging epoch
+// when ReleaseExactTest reclaims an owned recording taken before reqSentAt.
+func (c *exactClaims) releaseName(epoch uint64, name, test string) {
+	if c == nil || name == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != epoch || len(c.by) == 0 {
+		return
+	}
+	if cl, ok := c.by[name]; ok && cl.test == test {
+		delete(c.by, name)
+		delete(c.undated, name)
+		if len(c.undated) == 0 && c.undatedEpoch.Load() == epoch {
+			c.undatedEpoch.Store(0)
+		}
+		if len(c.by) == 0 && c.activeEpoch.Load() == epoch {
+			c.activeEpoch.Store(0)
+		}
+	}
+}
+
+// markUndated records that the claimed recording name in staging epoch has no
+// recorded timestamp (ReqTimestampMock.IsZero()). Only undated claims affect
+// between-test pool ordering so dated recordings keep their exact existing
+// ordering with zero per-call overhead.
+func (c *exactClaims) markUndated(epoch uint64, name string) {
+	if c == nil || name == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != epoch {
+		return
+	}
+	if _, ok := c.by[name]; !ok {
+		return
+	}
+	if c.undated == nil {
+		c.undated = map[string]struct{}{}
+	}
+	c.undated[name] = struct{}{}
+	c.undatedEpoch.Store(epoch)
+}
+
+// isUndatedClaimed reports whether an undated recording name was claimed by
+// any test in staging epoch. Lock-free O(1) false on all dated sets.
+func (c *exactClaims) isUndatedClaimed(epoch uint64, name string) bool {
+	if c == nil || c.undatedEpoch.Load() != epoch {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != epoch || len(c.undated) == 0 {
+		return false
+	}
+	_, ok := c.undated[name]
+	return ok
+}
+
+// snapshotUndatedClaimed returns a snapshot of undated recording names claimed
+// by any test in staging epoch, or nil with zero allocations when none are
+// claimed (all normal dated sets). Snapshotted once per pool view at install.
+func (c *exactClaims) snapshotUndatedClaimed(epoch uint64) map[string]struct{} {
+	if c == nil || c.undatedEpoch.Load() != epoch {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != epoch || len(c.undated) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(c.undated))
+	for name := range c.undated {
+		out[name] = struct{}{}
+	}
+	return out
 }
 
 // snapshotTaken returns a per-position slice marking entries of owned already
@@ -918,7 +1054,16 @@ func (c *exactClaims) release(epoch uint64, test string) {
 	for n, cl := range by {
 		if cl.test == test {
 			delete(by, n)
+			if c.undated != nil {
+				delete(c.undated, n)
+			}
 		}
+	}
+	if len(c.undated) == 0 && c.undatedEpoch.Load() == epoch {
+		c.undatedEpoch.Store(0)
+	}
+	if len(by) == 0 && c.activeEpoch.Load() == epoch {
+		c.activeEpoch.Store(0)
 	}
 }
 
@@ -1138,6 +1283,15 @@ type outsideState struct {
 	// so StagingGeneration stays flat across outside-test keeping uses.
 	keptBetween  sync.Map
 	keptBetweenN atomic.Int64
+	// usedAfterStart holds the names of recordings consumed outside any test
+	// after the first test opened (atAppStart == false), and usedAfterStartN
+	// counts them. Pre-first-test (app start / readiness gate) consumes do not
+	// enter usedAfterStart, so orderUndatedCandsUsedOutsideLast can keep
+	// non-delivery LifetimePerTest recordings in recorded order when they were
+	// only touched before the first test while still moving them behind unused
+	// candidates once consumed between tests.
+	usedAfterStart  sync.Map
+	usedAfterStartN atomic.Int64
 	// trailUsed holds the names of answersOnce recordings (a trailing write
 	// with no series, or a once series' member) that answered a call in the
 	// staging, in a test's window or between tests, through any door: such a
@@ -1190,6 +1344,17 @@ func (st *outsideState) unmarkWindowUsed(name string) {
 		delete(st.usedNames, name)
 	}
 	st.usedMu.Unlock()
+}
+
+// markUsedAfterStart records name as consumed outside any test after the first
+// test opened. Caller holds st.spendMu.
+func (st *outsideState) markUsedAfterStart(name string) {
+	if name == "" {
+		return
+	}
+	if _, was := st.usedAfterStart.LoadOrStore(name, true); !was {
+		st.usedAfterStartN.Add(1)
+	}
 }
 
 func syncMapNonEmpty(m *sync.Map) bool {
@@ -1462,6 +1627,9 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 			if _, was := st.keptBetween.LoadAndDelete(n); was {
 				st.keptBetweenN.Add(-1)
 			}
+			if _, was := st.usedAfterStart.LoadAndDelete(n); was {
+				st.usedAfterStartN.Add(-1)
+			}
 		}
 		st.spendMu.Unlock()
 	}
@@ -1561,6 +1729,9 @@ func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, doo
 		}
 	} else {
 		st.spent.Store(mk.Name, true)
+		if !atAppStart {
+			st.markUsedAfterStart(mk.Name)
+		}
 		if !once && !deliv && atAppStart && staged.Kind != models.HTTP && staged.Kind != models.DNS {
 			seq := st.windowUseSeq.Add(1)
 			if st.markWindowUsed(mk.Name, seq, false) {
@@ -1729,6 +1900,9 @@ func (m *MockManager) checkOutsideKeeping(mk *models.Mock, atAppStart bool) (ver
 		if _, was := st.keptBetween.LoadOrStore(name, true); !was {
 			st.keptBetweenN.Add(1)
 		}
+		if !atAppStart {
+			st.markUsedAfterStart(name)
+		}
 		if trackStart {
 			seq := st.windowUseSeq.Add(1)
 			if !st.markWindowUsed(name, seq, false) && st.classifyOutside(staged) == models.OutsideCallCursor {
@@ -1789,6 +1963,9 @@ func (m *MockManager) consumeBetweenIn(mk *models.Mock, atAppStart bool) (verdic
 	_, was := st.between.LoadOrStore(mk.Name, true)
 	if !was {
 		st.betweenN.Add(1)
+	}
+	if !atAppStart {
+		st.markUsedAfterStart(mk.Name)
 	}
 	if atAppStart && staged.Kind != models.HTTP && staged.Kind != models.DNS {
 		seq := st.windowUseSeq.Add(1)
@@ -1871,6 +2048,52 @@ func (o *outsideAnswers) anyOutsidePoolUsed(epoch uint64) bool {
 	return st != nil && st.epoch == epoch && (st.betweenN.Load() > 0 || st.keptBetweenN.Load() > 0)
 }
 
+func (o *outsideAnswers) anyUsedOutsideForOrder(epoch uint64) bool {
+	st := o.cur.Load()
+	if st == nil || st.epoch != epoch {
+		return false
+	}
+	return st.betweenN.Load() > 0 || st.keptBetweenN.Load() > 0 || st.windowUsedN.Load() > 0 || st.usedAfterStartN.Load() > 0 || syncMapNonEmpty(&st.spent)
+}
+
+func (o *outsideAnswers) usedOutsideForOrder(name string, epoch uint64) bool {
+	st := o.cur.Load()
+	if st == nil || st.epoch != epoch || name == "" {
+		return false
+	}
+	if st.keptBetweenN.Load() > 0 {
+		if _, ok := st.keptBetween.Load(name); ok {
+			return true
+		}
+	}
+	if st.betweenN.Load() > 0 {
+		if _, ok := st.between.Load(name); ok {
+			return true
+		}
+	}
+	if st.windowUsedN.Load() > 0 {
+		if _, ok := st.windowUsed.Load(name); ok {
+			return true
+		}
+	}
+	if st.usedAfterStartN.Load() > 0 {
+		if _, ok := st.usedAfterStart.Load(name); ok {
+			return true
+		}
+	}
+	_, spent := st.spent.Load(name)
+	return spent
+}
+
+func (o *outsideAnswers) usedAfterStartForOrder(name string, epoch uint64) bool {
+	st := o.cur.Load()
+	if st == nil || st.epoch != epoch || name == "" || st.usedAfterStartN.Load() == 0 {
+		return false
+	}
+	_, ok := st.usedAfterStart.Load(name)
+	return ok
+}
+
 func (v *exactView) gapOrder(in []*models.Mock) []*models.Mock {
 	return v.orderUsedLastWithCursorHint(in, false, true)
 }
@@ -1917,31 +2140,36 @@ func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models
 }
 
 func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept bool, mayHaveCursor bool) []*models.Mock {
-	if v.outside == nil || len(in) < 2 {
+	if len(in) < 2 || v.epoch == nil {
 		return in
 	}
 	e := v.epoch.Load()
-	st := v.outside.cur.Load()
-	if st == nil || st.epoch != e {
-		return in
+	var st *outsideState
+	if v.outside != nil {
+		if cur := v.outside.cur.Load(); cur != nil && cur.epoch == e {
+			st = cur
+		}
 	}
 	inTest := v.test != ""
 	var hasBetween, hasKept bool
+	var claimed map[string]struct{}
 	if inTest {
-		if st.windowUsedN.Load() == 0 {
-			return in
-		}
-	} else if includeKept {
-		hasBetween = st.betweenN.Load() > 0
-		hasKept = st.keptBetweenN.Load() > 0
-		if !hasBetween && !hasKept {
+		if st == nil || st.windowUsedN.Load() == 0 {
 			return in
 		}
 	} else {
-		if st.betweenN.Load() == 0 {
+		if st != nil {
+			hasBetween = st.betweenN.Load() > 0
+			if includeKept {
+				hasKept = st.keptBetweenN.Load() > 0
+			}
+		}
+		if len(v.undatedClaimed) > 0 && v.installed.Epoch == e {
+			claimed = v.undatedClaimed
+		}
+		if !hasBetween && !hasKept && len(claimed) == 0 {
 			return in
 		}
-		hasBetween = true
 	}
 	earlier := func(a, b *models.Mock) bool {
 		if v.workerOrder != nil {
@@ -1967,11 +2195,12 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 	var usedCursors []cursorEntry
 	var usedNonWrites []*models.Mock
 	var usedNames map[string]struct{}
+	usedCapHint := 0
 	if inTest {
 		st.usedMu.RLock()
 		usedNames = st.usedNames
+		usedCapHint = int(st.windowUsedN.Load())
 	}
-	usedCapHint := int(st.windowUsedN.Load())
 	for idx, mk := range in {
 		used := false
 		unusedCursor := false
@@ -1991,6 +2220,9 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 				}
 				if !used && hasKept {
 					_, used = st.keptBetween.Load(mk.Name)
+				}
+				if !used && len(claimed) > 0 {
+					_, used = claimed[mk.Name]
 				}
 			}
 		}
@@ -2590,12 +2822,16 @@ func (m *MockManager) MarkCallRound() integrations.CallRound {
 	r := &m.exact.round
 	r.mu.Lock()
 	v := m.exact.view.Load()
+	preSend := v != nil && v.isBeforeReqSent(markedAt)
+	if preSend {
+		v = v.preSendPool
+	}
 	fired := m.exact.fired.Load()
 	at := integrations.RoundAt{Epoch: m.stagingEpoch.Load(), Gen: r.gen, Bounds: r.bounds}
 	reads := m.windowReads.Load()
 	var ended *exactView
 	ahead, unstaged := false, false
-	if v != nil && r.learn.routed {
+	if v != nil && r.learn.routed && !preSend {
 		ended = r.endedLocked(v, r.learn.number, r.learn.open)
 		l := integrations.LearnRead{Bound: true, Number: r.learn.number, Open: r.learn.open, SetAhead: r.learn.set != r.stagedSet}
 		phase, _, _ := m.phaseLocked(v, l)
@@ -2660,6 +2896,13 @@ func endedName(v *exactView) string {
 func (v *exactView) holds(name string) bool {
 	_, own := v.index[name]
 	return own
+}
+
+// holdsTrailing reports whether the view holds name in its separate ended-test
+// trailing list. Read only once the view is installed.
+func (v *exactView) holdsTrailing(name string) bool {
+	_, tr := v.trailingIndex[name]
+	return tr
 }
 
 // FindStagedNotOwned is, under exact serving, the name of the first mock of
@@ -3408,15 +3651,91 @@ func (m *MockManager) OpenExactTestConcurrent(test string, owned, cands []*model
 	m.serveExactTest(test, owned, cands, true, given)
 }
 
+// ServeExactTestPreSend installs test's view held in pre-send mode until
+// ReleaseExactTest is called right before sending test's request.
+func (m *MockManager) ServeExactTestPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSendKeep []string) {
+	m.serveExactTestWithPreSend(test, owned, cands, begin, given, true, preSendKeep)
+}
+
+// ReleaseExactTest releases test's pre-send gate with the request-send cutoff
+// notBefore and reclaims any owned recording of test whose call arrival was
+// strictly before notBefore.
+func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
+	m.lockRound()
+	r := &m.exact.round
+	v := m.exact.view.Load()
+	if v == nil || v.test == "" || (test != "" && v.test != test) {
+		r.mu.Unlock()
+		return
+	}
+	if !notBefore.IsZero() {
+		if now := time.Now(); notBefore.After(now) {
+			notBefore = now
+		}
+		v.notBefore.Store(notBefore.UnixNano())
+	}
+	wasPreSend := v.preSend.Swap(false)
+	var reclaimed []string
+	if !notBefore.IsZero() && len(v.consumedAt) == len(v.owned) {
+		epoch := v.installed.Epoch
+		v.mu.Lock()
+		for i, mk := range v.owned {
+			if !v.consumed[i] || mk == nil || mk.Name == "" || v.carried[mk.Name] {
+				continue
+			}
+			at := v.consumedAt[i]
+			if !at.IsZero() && at.Before(notBefore) {
+				v.consumed[i] = false
+				v.consumedAt[i] = time.Time{}
+				m.exact.claims.releaseName(epoch, mk.Name, v.test)
+				delete(r.log.taken, mk.Name)
+				reclaimed = append(reclaimed, mk.Name)
+			}
+		}
+		if len(reclaimed) > 0 {
+			v.order = slices.DeleteFunc(v.order, func(idx int) bool {
+				return !v.consumed[idx]
+			})
+			v.live = nil
+		}
+		v.mu.Unlock()
+	}
+	if wasPreSend || len(reclaimed) > 0 {
+		r.bump("test request released")
+	}
+	r.mu.Unlock()
+	if len(reclaimed) > 0 {
+		m.unflagConsumed(reclaimed)
+	}
+	if wasPreSend || len(reclaimed) > 0 {
+		kinds := m.stagedKinds()
+		for _, mk := range v.owned {
+			if mk != nil {
+				kinds[mk.Kind] = struct{}{}
+			}
+		}
+		for k := range kinds {
+			m.bumpViewKind(k)
+		}
+		m.bumpViewAll()
+		m.signalWindowChange()
+	}
+}
+
 // serveExactTest is ServeExactTest and ServeExactTestConcurrent, and, with
 // begin, OpenExactTest and OpenExactTestConcurrent.
 func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding) {
+	m.serveExactTestWithPreSend(test, owned, cands, begin, given, false, nil)
+}
+
+func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSend bool, preSendKeep []string) {
 	m.enableTierNameIndexes()
 	// No test opens while the set's start is staged again (rearmMu).
 	m.rearmMu.Lock()
 	defer m.rearmMu.Unlock()
 	// The run's place reaches test's window once its view is in force.
 	defer m.reachTest(test, true)
+	prevBeforeClose := m.exact.view.Load()
 	answered, ahead := m.closeAhead()
 	if m.exact.beforeInstall != nil {
 		m.exact.beforeInstall()
@@ -3437,7 +3756,7 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 	}
 	v.addOwned(owned)
 	if n := len(v.owned); len(cands) > 0 {
-		v.addShared(cands)
+		v.addShared(m.orderUndatedCandsUsedOutsideLast(cands))
 		if len(v.owned) > n {
 			v.cand = make([]bool, len(v.owned))
 			for i := n; i < len(v.owned); i++ {
@@ -3448,7 +3767,78 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 	v.claims = &m.exact.claims
 	v.follow = &m.exact.follow
 	v.consumed = make([]bool, len(v.owned))
+	v.consumedAt = make([]time.Time, len(v.owned))
 	v.repeats = v.repeatReads(m.provingNoise())
+	if preSend {
+		var keepSet map[string]bool
+		if len(preSendKeep) > 0 {
+			keepSet = make(map[string]bool, len(preSendKeep))
+			for _, n := range preSendKeep {
+				if n != "" {
+					keepSet[n] = true
+				}
+			}
+		}
+		psp := &exactView{poolKey: poolKey, isPreSendPool: true}
+		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.pool) > 0 {
+			psp.pool = make(map[string]struct{}, len(prevBeforeClose.pool))
+			for n := range prevBeforeClose.pool {
+				psp.pool[n] = struct{}{}
+			}
+		} else if last := m.exact.lastPool.Load(); last != nil && len(last.names) > 0 {
+			psp.pool = make(map[string]struct{}, len(last.names))
+			for n := range last.names {
+				psp.pool[n] = struct{}{}
+			}
+		}
+		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.owned) > 0 {
+			prevBeforeClose.mu.Lock()
+			var leftovers []*models.Mock
+			for i, mk := range prevBeforeClose.owned {
+				if mk == nil || mk.Name == "" || prevBeforeClose.consumed[i] {
+					continue
+				}
+				if _, ownedByNew := v.index[mk.Name]; ownedByNew && !keepSet[mk.Name] {
+					continue
+				}
+				leftovers = append(leftovers, mk)
+			}
+			prevBeforeClose.mu.Unlock()
+			if len(leftovers) > 0 {
+				psp.gen = m.exact.gen.Add(1)
+				psp.index = make(map[string]int, len(leftovers))
+				psp.addOwned(leftovers)
+				psp.consumed = make([]bool, len(psp.owned))
+				psp.served = make([]*models.Mock, len(psp.owned))
+			}
+		}
+		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.trailing) > 0 {
+			prevBeforeClose.mu.Lock()
+			var trailingLeft []*models.Mock
+			for i, mk := range prevBeforeClose.trailing {
+				if mk == nil || mk.Name == "" || prevBeforeClose.trailingConsumed[i] {
+					continue
+				}
+				if _, ownedByNew := v.index[mk.Name]; ownedByNew && !keepSet[mk.Name] {
+					continue
+				}
+				trailingLeft = append(trailingLeft, mk)
+			}
+			prevBeforeClose.mu.Unlock()
+			if len(trailingLeft) > 0 {
+				if psp.gen == 0 {
+					psp.gen = m.exact.gen.Add(1)
+				}
+				psp.addTrailing(trailingLeft)
+				psp.trailingConsumed = make([]bool, len(psp.trailing))
+			}
+		}
+		psp.claims = &m.exact.claims
+		psp.follow = &m.exact.follow
+		v.preSendPool = psp
+		v.preSendGen = integrations.ElsewhereGeneration + elsewhereGens.Add(1)*elsewhereStride
+		v.preSend.Store(true)
+	}
 	for _, name := range ahead {
 		if i, ok := v.index[name]; ok && !v.isCand(i) {
 			if v.inFlight == nil {
@@ -3511,6 +3901,8 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 						delete(v.carried, a.owned.Name)
 						rolledBack = true
 					}
+				} else {
+					m.exact.claims.claimOwned(epoch, a.owned.Name, "")
 				}
 			}
 			if rolledBack {
@@ -3620,6 +4012,51 @@ func (v *exactView) addShared(cands []*models.Mock) {
 	v.add(cands, true)
 }
 
+// orderUndatedCandsUsedOutsideLast places undated candidate recordings already
+// served outside tests (app start or between tests) after unused candidates
+// without removing them, so a test prefers an unused undated recording while a
+// single recording shared across app start and a test still answers both.
+// Non-delivery LifetimePerTest recordings consumed only before the first test
+// (e.g. by a readiness gate or app-start probe) stay in recorded order so the
+// first test receives them first; between-test consumes after the first test
+// opened still move behind unused candidates. Used candidates remain in
+// recorded order.
+func (m *MockManager) orderUndatedCandsUsedOutsideLast(cands []*models.Mock) []*models.Mock {
+	if len(cands) < 2 {
+		return cands
+	}
+	epoch := m.stagingEpoch.Load()
+	if !m.exact.outside.anyUsedOutsideForOrder(epoch) {
+		return cands
+	}
+	var unused, usedOutside []*models.Mock
+	for idx, mk := range cands {
+		if mk != nil && mk.Name != "" && mk.Spec.ReqTimestampMock.IsZero() &&
+			m.shouldMoveUndatedCandUsedOutside(mk, epoch) {
+			if unused == nil {
+				unused = make([]*models.Mock, idx, len(cands))
+				copy(unused, cands[:idx])
+			}
+			usedOutside = append(usedOutside, mk)
+			continue
+		}
+		if unused != nil {
+			unused = append(unused, mk)
+		}
+	}
+	if len(usedOutside) == 0 {
+		return cands
+	}
+	return append(unused, usedOutside...)
+}
+
+func (m *MockManager) shouldMoveUndatedCandUsedOutside(mk *models.Mock, epoch uint64) bool {
+	if mk.TestModeInfo.Lifetime == models.LifetimePerTest && !models.IsMessageDelivery(mk) {
+		return m.exact.outside.usedAfterStartForOrder(mk.Name, epoch)
+	}
+	return m.exact.outside.usedOutsideForOrder(mk.Name, epoch)
+}
+
 // isCand reports whether owned position i is a shared recording.
 func (v *exactView) isCand(i int) bool {
 	return i < len(v.cand) && v.cand[i]
@@ -3667,6 +4104,36 @@ func (v *exactView) add(owned []*models.Mock, shared bool) {
 		c.MarkPooled()
 		v.index[c.Name] = len(v.owned)
 		v.owned = append(v.owned, c)
+	}
+}
+
+// addTrailing files trailing into v's separate ended-test trailing list,
+// skipping nil entries, duplicates, and any name already held in v.owned.
+func (v *exactView) addTrailing(trailing []*models.Mock) {
+	for _, mk := range trailing {
+		if mk == nil || mk.Name == "" {
+			continue
+		}
+		if _, dup := v.index[mk.Name]; dup {
+			continue
+		}
+		if _, dup := v.trailingIndex[mk.Name]; dup {
+			continue
+		}
+		c := mk.ShallowCopy()
+		c.TestModeInfo.Lifetime = models.LifetimePerTest
+		c.TestModeInfo.LifetimeDerived = true
+		c.TestModeInfo.Consume = models.ConsumeReuse
+		c.TestModeInfo.IsFiltered = true
+		c.TestModeInfo.ID = len(v.trailing)
+		c.TestModeInfo.SortOrder = int64(len(v.trailing)) + 1
+		c.TestModeInfo.ServedIn = v.gen
+		c.MarkPooled()
+		if v.trailingIndex == nil {
+			v.trailingIndex = make(map[string]int, len(trailing))
+		}
+		v.trailingIndex[c.Name] = len(v.trailing)
+		v.trailing = append(v.trailing, c)
 	}
 }
 
@@ -4067,6 +4534,16 @@ var _ integrations.PoolMembership = (*MockManager)(nil)
 // (one the replay could not open): it is no consume of the next test's, and is
 // not flagged as one (ServeExactTest).
 func (m *MockManager) ServeExactPool(key string, names []string, ahead ...*models.Mock) {
+	m.ServeExactPoolWithTrailing(key, names, ahead, nil)
+}
+
+// ServeExactPoolWithTrailing is ServeExactPool with trailing carrying the
+// ended test's unused eligible recordings in a list separate from ahead.
+// Trailing recordings are never returned by OutsideTestPool's ahead or
+// GetFilteredMocks; they are exposed only via OutsideTrailingPool and each
+// answers at most once in the staging via exactClaims without being carried
+// into the next test.
+func (m *MockManager) ServeExactPoolWithTrailing(key string, names []string, ahead, trailing []*models.Mock) {
 	m.ClearInboundOrigin()
 	m.enableTierNameIndexes()
 	// The pool served after a test's view: that test has ended, and the
@@ -4083,11 +4560,13 @@ func (m *MockManager) ServeExactPool(key string, names []string, ahead ...*model
 		v.pool[n] = struct{}{}
 	}
 	kept := map[string]bool{}
-	if len(ahead) > 0 {
+	if len(ahead) > 0 || len(trailing) > 0 {
 		v.gen = m.exact.gen.Add(1)
+		v.claims = &m.exact.claims
+	}
+	if len(ahead) > 0 {
 		v.index = make(map[string]int, len(ahead))
 		v.addOwned(ahead)
-		v.claims = &m.exact.claims
 		v.consumed = make([]bool, len(v.owned))
 		v.served = make([]*models.Mock, len(v.owned))
 		for _, a := range answered {
@@ -4097,6 +4576,12 @@ func (m *MockManager) ServeExactPool(key string, names []string, ahead ...*model
 				v.served[i] = a.served
 				kept[a.owned.Name] = true
 			}
+		}
+	}
+	if len(trailing) > 0 {
+		v.addTrailing(trailing)
+		if len(v.trailing) > 0 {
+			v.trailingConsumed = make([]bool, len(v.trailing))
 		}
 	}
 	// The scope the next test's calls in flight bind in (AheadVariables)
@@ -4118,6 +4603,11 @@ func (m *MockManager) ServeExactPool(key string, names []string, ahead ...*model
 	m.vars.InScope(func(scope uint64) {
 		v.scope, v.scoped = scope, true
 		m.installExactWith(v, func(r *roundState) {
+			for _, a := range answered {
+				if !kept[a.owned.Name] {
+					m.exact.claims.claimOwned(v.installed.Epoch, a.owned.Name, "")
+				}
+			}
 			if len(v.owned) > 0 {
 				v.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", v.owned, nil)
 			}
@@ -4228,9 +4718,11 @@ func (m *MockManager) installExact(v *exactView) { m.installExactWith(v, nil) }
 // what it changes is seen by a snapshot with v, never before it.
 func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) {
 	v.outside, v.epoch, v.kept, v.trails = &m.exact.outside, &m.stagingEpoch, &m.exact.kept, &m.exact.poolTrails
+	v.claims = &m.exact.claims
 	v.series = &m.exact.poolSeries
 	v.startupCutoffFn = m.StartupCutoff
 	if v.test == "" {
+		v.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(m.stagingEpoch.Load())
 		key := v.poolKey
 		m.exact.poolCursor.Store(&key)
 		if last := m.exact.lastPool.Load(); last == nil || !maps.Equal(last.names, v.pool) {
@@ -4279,6 +4771,20 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	}
 	if under != nil {
 		under(r)
+	}
+	if psp := v.preSendPool; psp != nil {
+		psp.outside, psp.epoch, psp.kept, psp.trails = v.outside, v.epoch, v.kept, v.trails
+		psp.series, psp.startupCutoffFn = v.series, v.startupCutoffFn
+		psp.declared = v.declared
+		psp.worker, psp.skippedReads, psp.reusableWorker, psp.reusableWorkerRules = v.worker, v.skippedReads, v.reusableWorker, v.reusableWorkerRules
+		psp.bg, psp.workerOrder = v.bg, v.workerOrder
+		psp.round, psp.installed = v.round, v.installed
+		psp.scope, psp.scoped = v.scope, v.scoped
+		psp.atAppStart = !m.exact.fired.Load()
+		if len(psp.owned) > 0 {
+			psp.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", psp.owned, nil)
+		}
+		psp.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(v.installed.Epoch)
 	}
 	if m.exact.beforePublish != nil {
 		m.exact.beforePublish(v)
@@ -4680,7 +5186,7 @@ func (m *MockManager) exactMissKind(r *models.MockMismatchReport) string {
 		}
 		return models.MissOutsideTest
 	}
-	v := m.exactView()
+	v := m.activeReadView()
 	switch {
 	case v == nil:
 		return ""
@@ -4757,6 +5263,34 @@ func (v *exactView) unanswered(kind models.Kind, sessionOnly ...bool) []*models.
 	unansweredVisited.Add(uint64(visited))
 	if exactViewVerify.Load() {
 		verifyExactRead(k.what(), v.unansweredWalkLocked(k, 0, len(v.owned)), out)
+	}
+	return out
+}
+
+// unansweredTrailing returns the view's unconsumed, unclaimed ended-test
+// trailing mocks of kind (every kind for ""), in recorded order.
+func (v *exactView) unansweredTrailing(kind models.Kind) []*models.Mock {
+	if len(v.trailing) == 0 {
+		return nil
+	}
+	var epoch uint64
+	if v.epoch != nil {
+		epoch = v.epoch.Load()
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var out []*models.Mock
+	for i, mk := range v.trailing {
+		if mk == nil || v.trailingConsumed[i] {
+			continue
+		}
+		if kind != "" && mk.Kind != kind {
+			continue
+		}
+		if v.claims != nil && v.epoch != nil && v.claims.isClaimed(epoch, mk.Name) {
+			continue
+		}
+		out = append(out, mk)
 	}
 	return out
 }
@@ -5116,7 +5650,7 @@ func (v *exactView) inBackgroundPool(mk *models.Mock) bool {
 // does one a keploy.yaml sessionCalls entry names served to every test
 // (models.Mock.DeclaredSessionCall): spent once, it would answer one test.
 func (v *exactView) spendsAsPool(mk *models.Mock) bool {
-	return v.bg.inPool(mk.Name) && !mk.IsProtocolPhase() && !mk.IsAsync() && !mk.DeclaredSessionCall()
+	return v.bg.inPool(mk.Name) && !mk.IsProtocolPhase() && !mk.IsAsync() && !mk.ServedAsSessionCall()
 }
 
 // isWorker reports whether name is one of the set's worker-scope mocks the
@@ -5209,6 +5743,9 @@ func (v *exactView) spentNow(name string) bool {
 	v.mu.Lock()
 	if i, own := v.index[name]; own && !gone {
 		gone = v.consumed[i] || v.takenByOther(i)
+	}
+	if i, tr := v.trailingIndex[name]; tr && !gone {
+		gone = v.trailingConsumed[i] || (v.claims != nil && v.epoch != nil && v.claims.isClaimed(v.epoch.Load(), name))
 	}
 	v.mu.Unlock()
 	return gone || v.spentOutside(name)
@@ -6008,15 +6545,31 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 // is open under exact serving, returns the outside-of-test candidate pool
 // separated from the next test's unanswered in-flight ("ahead") recordings.
 func (m *MockManager) OutsideTestPool(kind models.Kind) (pool, ahead []*models.Mock, ok bool) {
-	return m.outsideTestPoolIn(m.exactView(), kind)
+	return m.outsideTestPoolIn(m.activeReadView(), kind)
 }
 
 var _ integrations.OutsideTestPoolReader = (*MockManager)(nil)
 
+// OutsideTrailingPool implements integrations.OutsideTrailingPoolReader: while
+// no test is open under exact serving, returns the ended test's unconsumed
+// trailing recordings of kind in a list strictly separate from OutsideTestPool.
+func (m *MockManager) OutsideTrailingPool(kind models.Kind) ([]*models.Mock, bool) {
+	return m.outsideTrailingPoolIn(m.activeReadView(), kind)
+}
+
+func (m *MockManager) outsideTrailingPoolIn(v *exactView, kind models.Kind) ([]*models.Mock, bool) {
+	if v == nil || v.test != "" {
+		return nil, false
+	}
+	return v.unansweredTrailing(kind), true
+}
+
+var _ integrations.OutsideTrailingPoolReader = (*MockManager)(nil)
+
 // IsOutsideTest implements integrations.IsOutsideTestReader with zero
 // allocations, matching the ok result of OutsideTestPool.
 func (m *MockManager) IsOutsideTest() bool {
-	return m.isOutsideTestIn(m.exactView())
+	return m.isOutsideTestIn(m.activeReadView())
 }
 
 var _ integrations.IsOutsideTestReader = (*MockManager)(nil)
@@ -6177,9 +6730,9 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 
 	// Between tests after the first test has fired: return the pool
 	// recordings v shows across all staged trees, strictly excluding ahead
-	// (v.holds) and deduplicated by recording name.
+	// (v.holds) and trailing (v.holdsTrailing) and deduplicated by recording name.
 	show := func(mk *models.Mock) bool {
-		return mk != nil && !v.holds(mk.Name) && v.shows(mk)
+		return mk != nil && !v.holds(mk.Name) && !v.holdsTrailing(mk.Name) && v.shows(mk)
 	}
 	raw := v.reusableWith(kind, nil, show,
 		v.shownOf(m.startupTree(), kind),
@@ -6332,17 +6885,21 @@ func (v *exactView) isBootOffered(mk *models.Mock) bool {
 }
 
 // OutsideUsedBetween implements integrations.OutsideUsedBetweenReader,
-// reporting whether name was already served outside tests in the current
-// staging epoch (exactView.gapOrder's consumedBetween set).
+// reporting whether name was already served outside tests or claimed by a test
+// in the current staging epoch so gap-pool ordering prefers unused recordings.
 func (m *MockManager) OutsideUsedBetween(name string) bool {
 	if m == nil || name == "" {
 		return false
 	}
 	v := m.exact.view.Load()
-	if v == nil || v.outside == nil {
+	if v == nil || v.epoch == nil {
 		return false
 	}
-	return v.outside.consumedOutsidePool(name, v.epoch.Load())
+	e := v.epoch.Load()
+	if v.outside != nil && v.outside.consumedOutsidePool(name, e) {
+		return true
+	}
+	return v.claims != nil && v.claims.isUndatedClaimed(e, name)
 }
 
 // bootStagedVisible reports whether mk is a staged recording explicitly
@@ -6559,7 +7116,16 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 		(*f)(mk.Name)
 	}
 	attempts := 0
+	callAt := time.Now()
+	if g != nil && !g.callAt.IsZero() {
+		callAt = g.callAt
+	}
 	return settleInForce(m, exactRefused, func(v *exactView) (exactVerdict, <-chan struct{}) {
+		if g != nil && g.readIn != nil && g.readIn.isPreSendPool {
+			v = g.readIn
+		} else if v != nil && v.isBeforeReqSent(callAt) {
+			v = v.preSendPool
+		}
 		retried := attempts > 0
 		attempts++
 		openAtStop := mk != nil && mk.FaultOf() != nil && mk.FaultOf().OpenAtStop
@@ -6571,7 +7137,9 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 			checkView = target
 		}
 		if v != nil && mk != nil && (openAtStop || evicts || sameEpochOutside || (v.atAppStart && v.isBootOffered(mk)) || checkView.spendsInTests(mk, g.windowed(v)) || checkView.spendsBetween(mk, g.windowed(v)) || checkView.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
-			if _, own := v.index[mk.Name]; !own || (openAtStop && provenswitch.ExactMatching() && m.exact.learnEnded.Load()) {
+			_, own := v.index[mk.Name]
+			_, tr := v.trailingIndex[mk.Name]
+			if (!own && !tr) || (openAtStop && provenswitch.ExactMatching() && m.exact.learnEnded.Load()) {
 				// What a spend reads (consumeOutside), and the staged
 				// recording its take names (stagedRecording), before the
 				// round lock: it reads the staging under swapMu.
@@ -6755,21 +7323,43 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			// A recording shared across overlapping tests answers once in the
 			// staging: for whichever test (listed owner, overlapping sibling, or
 			// pool-view Ahead call) makes its call first.
+			epoch := m.stagingEpoch.Load()
 			if v.isCand(i) {
-				if !m.exact.claims.claim(m.stagingEpoch.Load(), mk.Name, v.test) {
+				if !m.exact.claims.claim(epoch, mk.Name, v.test) {
 					v.mu.Unlock()
 					return exactRefused, nil, nil
+				}
+				if v.owned[i].Spec.ReqTimestampMock.IsZero() {
+					m.exact.claims.markUndated(epoch, mk.Name)
 				}
 			} else if v.test != "" {
-				if !m.exact.claims.claimOwned(m.stagingEpoch.Load(), mk.Name, v.test) {
+				if !m.exact.claims.claimOwned(epoch, mk.Name, v.test) {
 					v.mu.Unlock()
 					return exactRefused, nil, nil
 				}
-			} else if m.exact.claims.isClaimed(m.stagingEpoch.Load(), mk.Name) {
+				if v.owned[i].Spec.ReqTimestampMock.IsZero() {
+					m.exact.claims.markUndated(epoch, mk.Name)
+				}
+			} else if v.isPreSendPool {
+				if !m.exact.claims.claimOwned(epoch, mk.Name, "") {
+					v.mu.Unlock()
+					return exactRefused, nil, nil
+				}
+				if v.owned[i].Spec.ReqTimestampMock.IsZero() {
+					m.exact.claims.markUndated(epoch, mk.Name)
+				}
+			} else if m.exact.claims.isClaimed(epoch, mk.Name) {
 				v.mu.Unlock()
 				return exactRefused, nil, nil
 			}
 			v.consumed[i] = true
+			if i < len(v.consumedAt) {
+				if g != nil && !g.callAt.IsZero() {
+					v.consumedAt[i] = g.callAt
+				} else {
+					v.consumedAt[i] = time.Now()
+				}
+			}
 			v.order = append(v.order, i)
 			owned := v.owned[i]
 			if v.test == "" {
@@ -6790,6 +7380,44 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			ownedTest := piiRelaxedTestIf(ownedRelax, v.test)
 			return exactServed, nil, func() {
 				m.noteExactServedRelaxed(owned, mk, ownedRelax, ownedTest)
+			}
+		}
+	}
+	// Ended-test trailing recordings on a pool view (or preSendPool): each
+	// answers at most once in the staging via exactClaims and is never carried
+	// into the next test.
+	if len(v.trailing) > 0 {
+		if i, ok := v.trailingIndex[mk.Name]; ok {
+			if sg := mk.TestModeInfo.ServedIn; sg != 0 && sg != v.gen {
+				return exactRefused, nil, nil
+			}
+			v.mu.Lock()
+			if wait := v.closedWait(); wait != nil {
+				v.mu.Unlock()
+				return exactRefused, wait, nil
+			}
+			if v.trailingConsumed[i] {
+				v.mu.Unlock()
+				return exactRefused, nil, nil
+			}
+			epoch := m.stagingEpoch.Load()
+			if m.exact.claims.isClaimed(epoch, mk.Name) {
+				v.mu.Unlock()
+				return exactRefused, nil, nil
+			}
+			if !m.exact.claims.claimOwned(epoch, mk.Name, "") {
+				v.mu.Unlock()
+				return exactRefused, nil, nil
+			}
+			if v.trailing[i].Spec.ReqTimestampMock.IsZero() {
+				m.exact.claims.markUndated(epoch, mk.Name)
+			}
+			v.trailingConsumed[i] = true
+			owned := v.trailing[i]
+			v.mu.Unlock()
+			m.takeLocked(integrations.Take{Mock: owned, How: integrations.TakeConsumed, Gen: v.round})
+			return exactServed, nil, func() {
+				m.noteExactSpent(owned)
 			}
 		}
 	}
@@ -6948,9 +7576,15 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		if v.test == "" && !windowed && mk.IsProtocolPhase() && mk != nil && mk.Name != "" {
 			if st := m.outsideNow(); st != nil {
 				name := mk.Name
+				atStart := g.readAtAppStart(v)
 				commit := func(_ bool) bool {
 					if _, was := st.keptBetween.LoadOrStore(name, true); !was {
 						st.keptBetweenN.Add(1)
+					}
+					if !atStart {
+						st.spendMu.Lock()
+						st.markUsedAfterStart(name)
+						st.spendMu.Unlock()
 					}
 					return false
 				}
@@ -7387,7 +8021,7 @@ func (m *MockManager) closeTestCursors(gen uint64) {
 // move that view's sequence whichever view is in force when the commit lands.
 // False with exact serving off.
 func (m *MockManager) SequenceView() (integrations.SequenceView, bool) {
-	v := m.exactView()
+	v := m.activeReadView()
 	if v == nil {
 		return integrations.SequenceView{}, false
 	}
@@ -7427,8 +8061,29 @@ type viewCursor struct {
 	v *exactView
 }
 
+const servedCursorPrefix = "served\x00"
+
+// cursorIndexInView reads key's stateful cursor under view v. On a pool view
+// (between tests), a per-recording served mark ("served\x00"+name) for a
+// recording already claimed by a test in the current staging epoch reports
+// served (1) so stateful cursor walks advance to unclaimed recordings first
+// and still fall back to the last recording when all have been used.
+func (m *MockManager) cursorIndexInView(v *exactView, key string, n int) int {
+	if idx := m.cursorIndexAt(cursorSlotIn(v, key), n); idx > 0 {
+		return idx
+	}
+	if v != nil && v.test == "" && n == 2 && v.claims != nil && v.epoch != nil {
+		if name, ok := strings.CutPrefix(key, servedCursorPrefix); ok && name != "" {
+			if v.claims.isUndatedClaimed(v.epoch.Load(), name) {
+				return 1
+			}
+		}
+	}
+	return 0
+}
+
 func (c viewCursor) MockCursorIndex(key string, n int) int {
-	return c.m.cursorIndexAt(cursorSlotIn(c.v, key), n)
+	return c.m.cursorIndexInView(c.v, key, n)
 }
 
 func (c viewCursor) AdvanceMockCursor(key string, servedIdx, n int) {

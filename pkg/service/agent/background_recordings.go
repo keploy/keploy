@@ -200,7 +200,7 @@ func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, 
 			recs = append(recs, models.BackgroundRecording{
 				Mock:    mk,
 				From:    from,
-				Startup: plain[mk.Name] && models.StartupDeclarable(mk) && !mk.DeclaredSessionCall(),
+				Startup: plain[mk.Name] && models.StartupDeclarable(mk) && !mk.ServedAsSessionCall(),
 			})
 		}
 		return true

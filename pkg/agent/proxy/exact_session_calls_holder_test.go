@@ -446,7 +446,9 @@ func TestAStartUpCallNotDeclaredExactlyIsServedAsBeforeWhileAnotherTestHoldsIt(t
 				}
 				mm.ServeExactPool(key, []string{"mock-0"})
 				mm.ServeExactTest("T1", nil)
-				if r := ratesMissed(t, mm, "T1's call it never recorded"); r.MissKind == models.MissExtraCall {
+				if mode == "" && len(c.rules) > 0 {
+					ratesAnswered(t, mm, "R0", "T1's call covered by a sessionCalls rule in default mode")
+				} else if r := ratesMissed(t, mm, "T1's call it never recorded"); r.MissKind == models.MissExtraCall {
 					t.Fatalf("T1's call it never recorded missed as one call more than it recorded: %+v", r)
 				}
 			})

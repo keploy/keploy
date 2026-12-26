@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -1194,6 +1196,16 @@ type ExactServing struct {
 	// (its mapping). Without Stage, an empty Test serves the pool again.
 	Test  string   `json:"test,omitempty"`
 	Owned []string `json:"owned,omitempty"`
+	// PreSend, when set on a test-opening call (Test != ""), installs Test's
+	// view in a pre-send state until keploy test calls ReleaseExactTest right
+	// before sending Test's request. While held (or for any call whose arrival
+	// is proven before ReleaseExactTest's NotBefore), calls are served from
+	// the ended test's leftovers and the pool rather than Test's own
+	// recordings, and unmatched calls are reported as between-tests.
+	// PreSendKeep lists optional in-flight background recording names that may
+	// remain answerable in the pre-send pool. An older agent ignores both.
+	PreSend     bool     `json:"pre_send,omitempty"`
+	PreSendKeep []string `json:"pre_send_keep,omitempty"`
 	// Ahead is, on a call that serves the pool (no Test), the mocks of the
 	// next test case's mapping that were in flight when it began: recorded
 	// in the gap before its window, answered once it had begun
@@ -1201,6 +1213,13 @@ type ExactServing struct {
 	// each at most once, as that test case's own: one answered then counts
 	// as answered when it opens. An agent that predates it ignores it.
 	Ahead []string `json:"ahead,omitempty"`
+	// Trailing is, on a call that serves the pool (no Test), the eligible
+	// unused recording names of the test case that just ended, kept strictly
+	// separate from Ahead so parsers never expose ended-test recordings to
+	// mark-based or single-slot fallback. Each answers at most once in the
+	// gap (or pre-send pool) via exactClaims and is never carried into the
+	// next test.
+	Trailing []string `json:"trailing,omitempty"`
 	// Worker is, on the staging call, the set's worker scope
 	// (Mapping.Worker): the mocks no test case owns, each with its place
 	// (MockEntry.Place). The agent stages them with the pool, and each
@@ -1528,6 +1547,31 @@ const AgentVersionHeader = "X-Keploy-Agent-Version"
 // local response-receipt timestamps onto the agent's clock without cross-host
 // clock skew.
 const AgentClockHeader = "X-Keploy-Agent-Clock-Ns"
+
+// AgentBootIDHeader is the response header in which an agent stamps its host
+// kernel boot ID (/proc/sys/kernel/random/boot_id on Linux) so a client on the
+// same host knows both processes read the exact same clock (zero offset, zero
+// uncertainty) without guessing from a small RTT.
+const AgentBootIDHeader = "X-Keploy-Agent-Boot-Id"
+
+var (
+	hostBootIDOnce sync.Once
+	hostBootIDVal  string
+)
+
+// HostBootID returns the host kernel boot identifier from
+// /proc/sys/kernel/random/boot_id when readable, or "" otherwise. Two
+// processes reporting the same non-empty boot ID run on the same kernel and
+// therefore share the exact same clock.
+func HostBootID() string {
+	hostBootIDOnce.Do(func() {
+		b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		if err == nil {
+			hostBootIDVal = strings.TrimSpace(string(b))
+		}
+	})
+	return hostBootIDVal
+}
 
 // UnmatchedCallsUnreadHeader is the /mockerrors response header in which an
 // agent says the list in the body is incomplete (ErrUnmatchedCallsUnread), with
