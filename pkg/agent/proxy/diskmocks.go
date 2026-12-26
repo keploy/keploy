@@ -126,6 +126,10 @@ type DiskMocks struct {
 	// as it does (gobRecords).
 	records gobRecords
 
+	// decoded counts the bytes of records and answers the store has decoded
+	// (DecodedBytes).
+	decoded atomic.Int64
+
 	// beforeCache holds decoded startup-band mocks for one (loadGen, cut,
 	// entryCount) tuple so repeated strict-mode LoadBefore calls decode the
 	// startup band once per test set (bounded by startupCacheBudget, cleared
@@ -137,6 +141,10 @@ type DiskMocks struct {
 	loadAllCalls       atomic.Int64
 	diskLoads          atomic.Int64
 	totalRecordBytes   atomic.Int64
+	// heldBytes counts kept-apart answers under responseSpillMinBytes: readAt
+	// holds them decoded with their mock and its copies, so residency
+	// estimates must count them beside totalRecordBytes (records only).
+	heldBytes atomic.Int64
 
 	// compact, when non-nil (enabled by SetIndexBudget before Add), replaces
 	// d.entries, d.byName, and the PROVEN auxiliary maps (byKind/kindOf/phase/
@@ -227,10 +235,14 @@ type diskEntry struct {
 	messageDelivery bool
 }
 
-// responseSpillMinBytes: only answers at least this big are kept apart from
-// their mock (an HTTP body, or the Mongo responses as encoded); smaller ones
-// stay inline, decoded with the mock, as reading one apart on each serve costs
-// more than it saves.
+// responseSpillMinBytes: only HTTP answers at least this big are kept apart
+// from their mock; smaller HTTP answers stay inline, decoded with the mock,
+// as reading one apart on each serve costs more than it saves. Mongo answers
+// are kept apart at any size: a test window load gob-decodes every mock it
+// selects in full, and Mongo answers are served from copies, so keeping them
+// inline charged every window open for answers it may never serve (the
+// heldAnswer in readAt decodes a small kept-apart answer once, shared by the
+// mock's copies).
 const responseSpillMinBytes = 8 * 1024
 
 // residentBudgetBytes is how many bytes of encoded records a store keeps in
@@ -297,7 +309,7 @@ func EligibleForDisk(m *models.Mock) bool {
 // EligibleForResponseSpill reports whether a disk-eligible mock's HTTP/Mongo
 // response may be worth eliding from the window (matching never reads it): an
 // HTTP body of responseSpillMinBytes or more, or any Mongo responses, which
-// Add keeps apart only when they encode to responseSpillMinBytes or more.
+// Add keeps apart at any size.
 func EligibleForResponseSpill(m *models.Mock) bool {
 	if !EligibleForDisk(m) {
 		return false
@@ -312,10 +324,10 @@ func EligibleForResponseSpill(m *models.Mock) bool {
 }
 
 // Add stores a mock and indexes it; caller drops its resident ref after.
-// A mock with a big answer (EligibleForResponseSpill, and for Mongo
-// responses that encode to responseSpillMinBytes or more) has its answer
-// written as a separate blob and the record encoded with it elided. Called
-// from the single-threaded ingest loop.
+// A mock with a big HTTP answer, or any Mongo answer
+// (EligibleForResponseSpill), has its answer written as a separate blob and
+// the record encoded with it elided. Called from the single-threaded ingest
+// loop.
 func (d *DiskMocks) Add(m *models.Mock) error {
 	// Per-test HTTP/Mongo mocks spill large answers via EligibleForResponseSpill;
 	// non-read-through HTTP and Mongo session/config mocks stored in an
@@ -349,7 +361,12 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 		respBlob = b
 		if m.Kind == models.Mongo && len(respBlob) < responseSpillMinBytes {
-			spill, respBlob, spillMeta = false, nil, nil
+			// Keep the answer apart at any size (see responseSpillMinBytes),
+			// but drop its pre-computed digest metadata: meta consumers
+			// (startup serve logging, ResponsePayloadDigest) degrade safely
+			// without it, and the compact index's spilledMeta map stays
+			// bounded to responses of responseSpillMinBytes or more.
+			spillMeta = nil
 		}
 	}
 
@@ -381,6 +398,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		placeTsNano: placeNano(models.PlaceOf(m)), off: off, length: n, respOff: respOff, respLen: respLen,
 		respMeta: spillMeta, messageDelivery: isDelivery}
 	d.totalRecordBytes.Add(int64(n))
+	if spill && respLen < responseSpillMinBytes {
+		d.heldBytes.Add(int64(respLen))
+	}
 	if m.TestModeInfo.SortOrder > d.maxPreSetSortOrder {
 		d.maxPreSetSortOrder = m.TestModeInfo.SortOrder
 	}
@@ -700,7 +720,9 @@ func entryRequest(e diskEntry) int64 { return e.reqTsNano }
 
 // readAt decodes the mock at an entry, into a mock of its own (gobRecords).
 // Stored records never change, so reads are concurrency-safe. Elided
-// responses get a lazy serve-time loader.
+// responses get a lazy serve-time loader: an answer under
+// responseSpillMinBytes is held (decoded once, shared by the mock's copies),
+// a larger one is read on each serve and never retained.
 func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 	d.diskLoads.Add(1)
 	buf, err := d.bytesAt(e.off, e.length)
@@ -711,6 +733,7 @@ func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("disk mocks: decode at %d: %w", e.off, err)
 	}
+	d.decoded.Add(int64(e.length))
 	if f := d.onLoad.Load(); f != nil {
 		(*f)(m)
 	}
@@ -720,13 +743,24 @@ func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 	}
 	if e.respOff >= 0 {
 		respOff, respLen := e.respOff, e.respLen
-		hydrate := func() (*models.HTTPResp, []models.MongoResponse, error) {
-			return d.loadResponse(respOff, respLen)
+		var hydrate func() (*models.HTTPResp, []models.MongoResponse, error)
+		if respLen < responseSpillMinBytes {
+			held := &heldAnswer{d: d, off: respOff, n: respLen}
+			hydrate = held.load
+		} else {
+			hydrate = func() (*models.HTTPResp, []models.MongoResponse, error) {
+				return d.loadResponse(respOff, respLen)
+			}
 		}
 		if e.respMeta != nil {
 			m.SetSpilled(hydrate, e.respMeta.bytes, e.respMeta.digest)
 		} else {
 			m.SetResponseHydrator(hydrate)
+		}
+		if respLen < responseSpillMinBytes {
+			// The heldAnswer above retains this answer decoded, shared by
+			// the mock's copies: it is resident, not parked per serve.
+			m.MarkResponseHeld()
 		}
 	}
 	return m, nil
@@ -735,6 +769,11 @@ func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 // DecodersBuilt returns how many gob decoders the store has made to read
 // what it holds (gobRecords; diagnostics/tests).
 func (d *DiskMocks) DecodersBuilt() int64 { return d.records.built.Load() }
+
+// DecodedBytes returns the bytes of records and answers the store has
+// decoded since it was created (diagnostics/tests): what loading a window
+// cost, against totalRecordBytes for what it holds.
+func (d *DiskMocks) DecodedBytes() int64 { return d.decoded.Load() }
 
 // Encodes returns how many gob encode calls the store has performed
 // (gobRecords; diagnostics/tests).
@@ -765,6 +804,38 @@ func (d *DiskMocks) SetOnLoad(f func(*models.Mock)) {
 	d.onLoad.Store(&f)
 }
 
+// heldAnswer loads one kept-apart answer under responseSpillMinBytes at
+// most once, however many copies of its mock hydrate: the copies share this
+// one (through the hydrator closure each readAt installs), so a window's
+// copies of a mock serve its answer from a single decode. A failed load
+// holds nothing, so the next call retries. Guarded by mu.
+type heldAnswer struct {
+	d     *DiskMocks
+	off   int64
+	n     int
+	mu    sync.Mutex
+	held  bool
+	http  *models.HTTPResp
+	mongo []models.MongoResponse
+}
+
+// load returns the held answer, decoding it on the first call. The Mongo
+// slice is cloned per call so a caller reslicing its copy cannot alias
+// another caller's; the wire messages inside stay shared and immutable,
+// like DeepCopy documents for the database protocols.
+func (h *heldAnswer) load() (*models.HTTPResp, []models.MongoResponse, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.held {
+		httpResp, mongoResp, err := h.d.loadResponse(h.off, h.n)
+		if err != nil {
+			return nil, nil, err
+		}
+		h.http, h.mongo, h.held = httpResp, mongoResp, true
+	}
+	return h.http, slices.Clone(h.mongo), nil
+}
+
 // loadResponse reads and decodes an elided response blob on demand at serve.
 func (d *DiskMocks) loadResponse(off int64, length int) (*models.HTTPResp, []models.MongoResponse, error) {
 	buf, err := d.bytesAt(off, length)
@@ -775,6 +846,7 @@ func (d *DiskMocks) loadResponse(off int64, length int) (*models.HTTPResp, []mod
 	if err != nil {
 		return nil, nil, fmt.Errorf("disk mocks: decode response at %d: %w", off, err)
 	}
+	d.decoded.Add(int64(length))
 	return sr.HTTP, sr.Mongo, nil
 }
 
@@ -1060,7 +1132,7 @@ func (d *DiskMocks) LoadBefore(t time.Time) ([]*models.Mock, error) {
 		cached := make([]*models.Mock, len(sel))
 		var used int64
 		for k, e := range sel {
-			est := 2*int64(e.length) + decodedOverhead
+			est := 2*int64(e.length) + heldAnswerBytes(e) + decodedOverhead
 			if used+est <= budget {
 				cached[k] = decoded[k]
 				used += est
@@ -1270,6 +1342,17 @@ var diskStores atomic.Uint64
 // record's: its struct, its spec's and the maps and slices they hold.
 const decodedOverhead = 1 << 10
 
+// heldAnswerBytes is the answer bytes e's decoded mock retains: a kept-apart
+// answer under responseSpillMinBytes is held decoded with the mock (shared
+// by its copies, so counted once), while a larger one is read per serve and
+// released. Residency estimates add it beside the record-based estimates.
+func heldAnswerBytes(e diskEntry) int64 {
+	if e.respOff >= 0 && e.respLen < responseSpillMinBytes {
+		return int64(e.respLen)
+	}
+	return 0
+}
+
 // recordedAt is e's recording as RangeRecordedBefore hands it: kept by
 // keep where one is set (nil: decoded now). Its key names the store, how
 // its onLoad was set when it was read, and e's record.
@@ -1282,7 +1365,7 @@ func (d *DiskMocks) recordedAt(e diskEntry, keep *RecordingKeeper) (*models.Mock
 		return decode()
 	}
 	key := strconv.FormatUint(d.id, 10) + ":" + strconv.FormatUint(d.loadGen.Load(), 10) + ":" + strconv.FormatInt(e.off, 10)
-	return (*keep)(key, 2*int64(e.length)+decodedOverhead, decode)
+	return (*keep)(key, 2*int64(e.length)+heldAnswerBytes(e)+decodedOverhead, decode)
 }
 
 // LoadStatements returns the statement catalog: for each statement the mocks
@@ -2510,7 +2593,9 @@ func (d *DiskMocks) IndexSegmented() bool {
 
 // EstimatedDecodedBytes estimates the Go heap footprint if every stored mock in
 // this store were decoded simultaneously, using the measured ~3 KB/mock and
-// 4.5x encoded-bytes ratio (never encoded bytes alone).
+// 4.5x encoded-bytes ratio (never encoded bytes alone). Held kept-apart
+// answers (heldBytes) are retained decoded beside their records, so they are
+// added on top of the record-based estimate.
 func (d *DiskMocks) EstimatedDecodedBytes() int64 {
 	n := int64(d.Len())
 	if n == 0 {
@@ -2518,10 +2603,11 @@ func (d *DiskMocks) EstimatedDecodedBytes() int64 {
 	}
 	byRatio := (d.totalRecordBytes.Load() * 9) / 2
 	byCount := n * 3072
+	est := byCount
 	if byRatio > byCount {
-		return byRatio
+		est = byRatio
 	}
-	return byCount
+	return est + d.heldBytes.Load()
 }
 
 // DiskLoads returns the cumulative number of individual mock decodes from this
