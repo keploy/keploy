@@ -21,6 +21,19 @@ type extraDateForm struct {
 	t          time.Time
 }
 
+// ParseExtraDateForm parses the closed list of partitioned calendar dates
+// (year=/month=/day=[/hour=], y=/m=/d=[/h=], separated consistently by '/' or
+// '&') and English month-day-year dates ("Dec 26, 2026", "December 26, 2026").
+// It returns the parsed UTC date (or date+hour), whether an hour component is
+// present, and ok.
+func ParseExtraDateForm(s string) (t time.Time, hasHour bool, ok bool) {
+	f, ok := parseExtraDateForm(s)
+	if !ok {
+		return time.Time{}, false, false
+	}
+	return f.t, f.kind == extraDateFormPartitionHour, true
+}
+
 // parseExtraDateForm recognizes the closed list of additional calendar date
 // spellings:
 //  1. Partitioned key-value dates: year=YYYY/month=M(M)/day=D(D) and

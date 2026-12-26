@@ -2128,6 +2128,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			if appMadeOwnOnly && !isOwn {
 				return false, nil
 			}
+			if baseOpts.MockReplay && (!isOwn || len(loginHeaderDiffsFor(input, m, n)) > 0) {
+				return false, nil
+			}
 			if string(m.Spec.HTTPReq.Method) != input.method {
 				return false, nil
 			}
@@ -2147,6 +2150,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			candHasMarks := len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
 				len(marks.callKindNoise) > 0 || !marks.userBody.Empty() ||
 				len(marks.userURL) > 0 || len(marks.userHeader) > 0 || len(marks.userHeaderPats) > 0
+			if baseOpts.MockReplay && !candHasMarks {
+				return false, nil
+			}
 			if !candHasMarks {
 				var hasCached bool
 				diffs, hasCached = cachedDiffs[m]
@@ -3443,7 +3449,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 	mockDb integrations.MockMemDb,
 	n strictNoise,
 ) *models.Mock {
-	if input == nil || mockDb == nil || ctx.Err() != nil {
+	if input == nil || mockDb == nil || ctx.Err() != nil || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
 	consumed, oneView := integrations.ConsumedInCallView(mockDb)
@@ -3987,6 +3993,16 @@ func dynSegBucketKey(method, livePath string, liveQuery url.Values, n strictNois
 			i += runLen - 1
 			continue
 		}
+		if runLen := partitionedDatePathRunLen(segs, i); runLen > 0 {
+			for j := 0; j < runLen; j++ {
+				if j > 0 {
+					sb.WriteByte('/')
+				}
+				sb.WriteByte('*')
+			}
+			i += runLen - 1
+			continue
+		}
 		s := segs[i]
 		if s == "" || isStaticRouteSegment(s) {
 			sb.WriteString(s)
@@ -4038,6 +4054,10 @@ func mayFitDynamicRoute(livePath string, liveQuery url.Values, m *models.Mock, n
 		isWriteRoute := m != nil && m.Spec.HTTPReq != nil && isStrictHTTPWriteMethod(string(m.Spec.HTTPReq.Method))
 		for i := 0; i < len(recSegs); i++ {
 			if runLen, _, _, _, ok := matchDatedFolderRun(recSegs, liveSegs, i); ok {
+				i += runLen - 1
+				continue
+			}
+			if runLen, _, _, ok := matchPartitionedDatePathRun(recSegs, liveSegs, i); ok {
 				i += runLen - 1
 				continue
 			}
@@ -4780,7 +4800,7 @@ func (s *dynamicEvalState) noteUnclearKindMovedPath(field, reason string, kind d
 }
 
 func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicval.Options) (moved, exactTZ bool) {
-	if recVal == "" || liveVal == "" || recVal == liveVal || opts.RecordedAt.IsZero() {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal || opts.RecordedAt.IsZero() {
 		return false, false
 	}
 	now := opts.Now
@@ -5089,7 +5109,7 @@ func parseDelimitedEmbeddedTimestampKey(s string) (prefix, ts, suffix string, ok
 // opts.RecordedAt and opts.Now (same-day seconds apart, next-day, or
 // cross-zone), refusing shifted hours/days on the same clock instant.
 func embeddedTimestampMatchesClock(fieldPath, rTS, lTS string, opts dynamicval.Options) bool {
-	if opts.RecordedAt.IsZero() {
+	if opts.MockReplay || opts.RecordedAt.IsZero() {
 		return false
 	}
 	now := opts.Now
@@ -5178,6 +5198,11 @@ func isDateOrTimestampLikePair(recVal, liveVal string) bool {
 	}
 	if _, ok1 := parseHTTPPlainDate(recVal); ok1 {
 		if _, ok2 := parseHTTPPlainDate(liveVal); ok2 {
+			return true
+		}
+	}
+	if _, rHasHour, ok1 := dynamicval.ParseExtraDateForm(recVal); ok1 {
+		if _, lHasHour, ok2 := dynamicval.ParseExtraDateForm(liveVal); ok2 && rHasHour == lHasHour {
 			return true
 		}
 	}
@@ -5315,25 +5340,29 @@ func isKeyEqualsPlainNumberPair(recVal, liveVal string) bool {
 	return ok1 && ok2 && rk == lk
 }
 
-func hasYearAndMonthSiblings(vals url.Values) bool {
-	hasYear, hasMonth := false, false
+func hasCompleteDateSiblings(vals url.Values) bool {
+	hasYear, hasMonth, hasDay := false, false, false
 	for k := range vals {
 		switch strings.ToLower(strings.TrimSpace(k)) {
 		case "year", "y":
 			hasYear = true
 		case "month", "m":
 			hasMonth = true
+		case "day", "d":
+			hasDay = true
 		}
 	}
-	return hasYear && hasMonth
+	return hasYear && hasMonth && hasDay
 }
 
 // isStandaloneBareDayParam reports whether a query or URL-form diff is a lone
-// "day=<1..2 digits>" parameter without sibling year/month parameters. A bare
-// day=25 vs day=26 parameter by itself is not a calendar date and must not
-// borrow bare SQL column day-of-month clock forgiveness.
+// "day=<1..2 digits>" or "month=<1..2 digits>" parameter without complete
+// year/month/day siblings. A bare day=25 vs day=26 or month=11 vs month=12
+// parameter by itself is not a calendar date and must not borrow bare SQL
+// column calendar-unit clock forgiveness.
 func isStandaloneBareDayParam(key string, recVals, liveVals []string, recMap, liveMap url.Values) bool {
-	if !strings.EqualFold(strings.TrimSpace(key), "day") {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	if lk != "day" && lk != "month" {
 		return false
 	}
 	if len(recVals) != 1 || len(liveVals) != 1 || recVals[0] == liveVals[0] {
@@ -5343,10 +5372,118 @@ func isStandaloneBareDayParam(key string, recVals, liveVals []string, recMap, li
 	if len(rv) == 0 || len(rv) > 2 || len(lv) == 0 || len(lv) > 2 || !isAllASCIIDigits(rv) || !isAllASCIIDigits(lv) {
 		return false
 	}
-	if hasYearAndMonthSiblings(recMap) && hasYearAndMonthSiblings(liveMap) {
+	if hasCompleteDateSiblings(recMap) && hasCompleteDateSiblings(liveMap) {
 		return false
 	}
 	return true
+}
+
+func isPictureDimensionDigits(v string) bool {
+	if len(v) < 3 || len(v) > 4 || v[0] == '0' {
+		return false
+	}
+	return isAllASCIIDigits(v)
+}
+
+// extractPartitionedDateTuple extracts a complete '&'-separated partitioned
+// calendar date (year/month/day[/hour] or y/m/d[/h]) from parsed query or
+// URL-encoded form parameters. Invalid hours (e.g. hour=24) reject the tuple
+// rather than falling back to day-only; picture heights (h=720, h=1080) stay
+// outside the date tuple.
+func extractPartitionedDateTuple(vals url.Values) (string, map[string]bool, bool) {
+	if len(vals) < 3 {
+		return "", nil, false
+	}
+	tryFamily := func(yKey, mKey, dKey, hKey string, allowPictureH bool) (string, map[string]bool, bool) {
+		ys, ms, ds := vals[yKey], vals[mKey], vals[dKey]
+		if len(ys) != 1 || len(ms) != 1 || len(ds) != 1 {
+			return "", nil, false
+		}
+		base := yKey + "=" + ys[0] + "&" + mKey + "=" + ms[0] + "&" + dKey + "=" + ds[0]
+		if hs, hasH := vals[hKey]; hasH && len(hs) == 1 {
+			withH := base + "&" + hKey + "=" + hs[0]
+			if _, hasHour, ok := dynamicval.ParseExtraDateForm(withH); ok && hasHour {
+				return withH, map[string]bool{yKey: true, mKey: true, dKey: true, hKey: true}, true
+			}
+			if !allowPictureH || !isPictureDimensionDigits(hs[0]) {
+				return "", nil, false
+			}
+		}
+		if _, _, ok := dynamicval.ParseExtraDateForm(base); ok {
+			return base, map[string]bool{yKey: true, mKey: true, dKey: true}, true
+		}
+		return "", nil, false
+	}
+	if joined, keys, ok := tryFamily("year", "month", "day", "hour", false); ok {
+		return joined, keys, true
+	}
+	return tryFamily("y", "m", "d", "h", true)
+}
+
+func sameStringBoolSet(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// partitionedDatePathRunLen returns the length (3 or 4 segments) of a
+// single-side partitioned calendar date run starting at segs[idx]
+// (year=YYYY/month=M(M)/day=D(D)[/hour=H(H)] or y=YYYY/m=M(M)/d=D(D)[/h=H(H)]).
+func partitionedDatePathRunLen(segs []string, idx int) int {
+	if idx+2 >= len(segs) {
+		return 0
+	}
+	s0 := segs[idx]
+	if !strings.HasPrefix(s0, "year=") && !strings.HasPrefix(s0, "y=") {
+		return 0
+	}
+	if idx+3 < len(segs) {
+		s3 := segs[idx+3]
+		if strings.HasPrefix(s3, "hour=") || strings.HasPrefix(s3, "h=") {
+			joined4 := s0 + "/" + segs[idx+1] + "/" + segs[idx+2] + "/" + s3
+			if _, hasHour, ok := dynamicval.ParseExtraDateForm(joined4); ok && hasHour {
+				return 4
+			}
+			// Invalid hour= or /h= rejects the partitioned run instead of shrinking.
+			return 0
+		}
+	}
+	joined3 := s0 + "/" + segs[idx+1] + "/" + segs[idx+2]
+	if _, _, ok := dynamicval.ParseExtraDateForm(joined3); ok {
+		return 3
+	}
+	return 0
+}
+
+// matchPartitionedDatePathRun joins adjacent partitioned date path segments
+// (year=/month=/day=[/hour=] or y=/m=/d=[/h=]) when both sides form a valid
+// partitioned date of the same length and at least one segment differs.
+func matchPartitionedDatePathRun(recSegs, liveSegs []string, idx int) (int, string, string, bool) {
+	rLen := partitionedDatePathRunLen(recSegs, idx)
+	if rLen == 0 {
+		return 0, "", "", false
+	}
+	lLen := partitionedDatePathRunLen(liveSegs, idx)
+	if lLen != rLen {
+		return 0, "", "", false
+	}
+	differs := false
+	for j := 0; j < rLen; j++ {
+		if recSegs[idx+j] != liveSegs[idx+j] {
+			differs = true
+			break
+		}
+	}
+	if !differs {
+		return 0, "", "", false
+	}
+	return rLen, strings.Join(recSegs[idx:idx+rLen], "/"), strings.Join(liveSegs[idx:idx+rLen], "/"), true
 }
 
 // evalValuePair evaluates a single (recVal, liveVal) pair against per-test
@@ -5355,7 +5492,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	if recVal == liveVal {
 		return true
 	}
-	if recVal != "" && liveVal != "" {
+	if !opts.MockReplay && recVal != "" && liveVal != "" {
 		bound, conflict := bindings.lookup(recVal, liveVal)
 		if conflict {
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
@@ -5530,7 +5667,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		}
 		// Shared cross-zone clock-distance check (UTC<->local day, hour, minute,
 		// and naive date+time) when the live token is not known from outside.
-		if !liveClockTokenKnownFromOutside(liveVal, opts) &&
+		if !opts.MockReplay && !liveClockTokenKnownFromOutside(liveVal, opts) &&
 			sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, opts.Now) {
 			s.addTimeField(fieldPath, recVal, liveVal, true)
 			return true
@@ -5540,7 +5677,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		// trip IsKnownRecordedValue even though it did not come from this test's
 		// inbound request or an earlier answer. Allow it strictly when it is
 		// not known from outside and stands at the exact same clock distance.
-		if opts.IsKnownRecordedValue != nil &&
+		if !opts.MockReplay && opts.IsKnownRecordedValue != nil &&
 			opts.IsKnownRecordedValue(liveVal) &&
 			(opts.IsKnownValue == nil || !opts.IsKnownValue(liveVal)) &&
 			isDateOrTimestampLikePair(recVal, liveVal) {
@@ -5562,7 +5699,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 				return true
 			}
 		}
-		if s.allowUnclear && (fieldPath == "body" || strings.HasPrefix(fieldPath, "body.")) && authid.IsMasked(recVal) && liveVal != "" {
+		if !opts.MockReplay && s.allowUnclear && (fieldPath == "body" || strings.HasPrefix(fieldPath, "body.")) && authid.IsMasked(recVal) && liveVal != "" {
 			s.noteUnclear(fieldPath, "masked body value differs")
 			s.addField(fieldPath, recVal)
 			return true
@@ -5648,12 +5785,12 @@ func evalCandidateDynamicDiffsWithMarksResult(
 	marks markedFieldChecker,
 ) (dynamicMatchCandidate, dynJudgeResult) {
 	piiSlots := 0
-	if mockMayHaveMaskedURL(m) {
+	if !opts.MockReplay && mockMayHaveMaskedURL(m) {
 		piiSlots = 1
 	}
 	st := dynamicEvalState{
 		ctx:              ctx,
-		allowUnclear:     true,
+		allowUnclear:     !opts.MockReplay,
 		isWrite:          input != nil && isStrictHTTPWriteMethod(input.method),
 		piiMaskSlotsLeft: piiSlots,
 		marks:            marks,
@@ -6149,9 +6286,33 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			return false
 		}
 	}
+	var handledPartDate map[string]bool
+	if recPart, rKeys, rOK := extractPartitionedDateTuple(recQuery); rOK {
+		if livePart, lKeys, lOK := extractPartitionedDateTuple(liveQuery); lOK && sameStringBoolSet(rKeys, lKeys) && recPart != livePart {
+			for _, f := range queryDiffs {
+				qKey := strings.TrimPrefix(f.diff.Path, "query.")
+				if !rKeys[qKey] {
+					continue
+				}
+				if len(m.Noise) > 0 && noiseHasURLLiteral(m.Noise, f.diff.Expected) && !redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: qKey}, f.diff.Expected, f.diff.Actual) {
+					return s.refuse(refuseDynamicValDifferent, f.diff.Path)
+				}
+				if urlNoiseClassMismatch(urlNoise, f.diff.Expected, f.diff.Actual) {
+					return s.refuse(refuseDynamicValDifferent, f.diff.Path)
+				}
+			}
+			if !s.evalValuePair("query.date", recPart, livePart, opts, bindings) {
+				return false
+			}
+			handledPartDate = rKeys
+		}
+	}
 	for _, f := range queryDiffs {
 		lp := strings.ToLower(f.diff.Path)
 		qKey := strings.TrimPrefix(f.diff.Path, "query.")
+		if handledPartDate[qKey] {
+			continue
+		}
 		if len(handledSigning) > 0 && (handledSigning[strings.ToLower(qKey)] ||
 			(handledSigning["x-amz-credential"] && strings.HasPrefix(lp, "query.x-amz-credential.")) ||
 			(handledSigning["x-goog-credential"] && strings.HasPrefix(lp, "query.x-goog-credential."))) {
@@ -6440,6 +6601,33 @@ func (s *dynamicEvalState) evalPathSegmentsAt(ctx context.Context, fieldPath, re
 			i += runLen - 1
 			continue
 		}
+		if runLen, recDate, liveDate, ok := matchPartitionedDatePathRun(recSegs, liveSegs, i); ok {
+			if k != nil {
+				for j := 0; j < runLen; j++ {
+					if recSegs[i+j] == liveSegs[i+j] {
+						continue
+					}
+					if len(k.mockNoise) > 0 && noiseHasURLLiteral(k.mockNoise, recSegs[i+j]) &&
+						!redactedURLValueMatches(k.mockNoise, URLRedactionSite{Kind: URLRedactionPathSegment}, recSegs[i+j], liveSegs[i+j]) {
+						return s.refuse(refuseDynamicValDifferent, fieldPath)
+					}
+					if urlNoiseClassMismatch(k.n.url, recSegs[i+j], liveSegs[i+j]) {
+						return s.refuse(refuseDynamicValDifferent, fieldPath)
+					}
+				}
+			}
+			if !s.evalValuePair(fieldPath+".date", recDate, liveDate, opts, bindings) {
+				return false
+			}
+			matchedAny = true
+			for j := 1; j < runLen; j++ {
+				if recSegs[i+j] != "" {
+					segIdx++
+				}
+			}
+			i += runLen - 1
+			continue
+		}
 		if recSegs[i] == liveSegs[i] {
 			continue
 		}
@@ -6657,7 +6845,7 @@ var hourlyFolderUTCOffsets = func() []*time.Location {
 // ("this hour" = 0, "last hour" = -1) in one consistent time zone, never with
 // a wide minute tolerance.
 func (s *dynamicEvalState) evalHourlyFolderPair(fieldPath, recDate, liveDate string, opts dynamicval.Options) bool {
-	if opts.RecordedAt.IsZero() {
+	if opts.MockReplay || opts.RecordedAt.IsZero() {
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
 	recH, err1 := time.Parse("2006/01/02/15", recDate)
@@ -6779,16 +6967,18 @@ func (s *dynamicEvalState) evalHourlyFolderPair(fieldPath, recDate, liveDate str
 // /logs/2026-12-24.json). Value refusals come solely from dynamicval's
 // VerdictDifferent.
 func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
-	if bound, conflict := bindings.lookup(recSeg, liveSeg); conflict {
-		return s.refuse(refuseDynamicValDifferent, fieldPath)
-	} else if bound {
-		s.boundHits++
-		s.anyLiveBound = true
-		if !dynamicval.IsCredentialFieldName(fieldPath) {
-			s.addPair(recSeg, liveSeg)
+	if !opts.MockReplay {
+		if bound, conflict := bindings.lookup(recSeg, liveSeg); conflict {
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
+		} else if bound {
+			s.boundHits++
+			s.anyLiveBound = true
+			if !dynamicval.IsCredentialFieldName(fieldPath) {
+				s.addPair(recSeg, liveSeg)
+			}
+			s.addField(fieldPath, recSeg)
+			return true
 		}
-		s.addField(fieldPath, recSeg)
-		return true
 	}
 	if strings.HasPrefix(recSeg, "http://") || strings.HasPrefix(recSeg, "https://") ||
 		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
@@ -6818,7 +7008,7 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 				}
 			}
 		}
-		if !liveClockTokenKnownFromOutside(liveSeg, opts) &&
+		if !opts.MockReplay && !liveClockTokenKnownFromOutside(liveSeg, opts) &&
 			sameClockDistanceAcrossZonesHTTP(recSeg, opts.RecordedAt, liveSeg, opts.Now) {
 			s.addTimeField(fieldPath, recSeg, liveSeg, true)
 			return true
@@ -6886,7 +7076,7 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 		matchedAny = true
 	}
 	if ru.Host != lu.Host {
-		if !s.allowUnclear {
+		if !s.allowUnclear || opts.MockReplay {
 			return false
 		}
 		rh, lh := ru.Hostname(), lu.Hostname()
@@ -7632,8 +7822,29 @@ func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *str
 	for key := range lf {
 		names[key] = true
 	}
+	var handledPartDate map[string]bool
+	if recPart, rKeys, rOK := extractPartitionedDateTuple(rf); rOK {
+		if livePart, lKeys, lOK := extractPartitionedDateTuple(lf); lOK && sameStringBoolSet(rKeys, lKeys) && recPart != livePart {
+			skipTuple := false
+			for key := range rKeys {
+				if (k != nil && k.n.body.Covers(key, "", false)) || redacted[key] {
+					skipTuple = true
+					break
+				}
+			}
+			if !skipTuple {
+				if !s.evalValuePair(prefix+".date", recPart, livePart, opts, bindings) {
+					return false
+				}
+				handledPartDate = rKeys
+			}
+		}
+	}
 	var unmatchedRec, unmatchedLive []string
 	for _, key := range sortedNames(names) {
+		if handledPartDate[key] {
+			continue
+		}
 		path := prefix + "." + key
 		rvals, inRec := rf[key]
 		lvals, inLive := lf[key]
@@ -8086,7 +8297,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		*matchedAny = snapMatched
 
 		n := len(rv)
-		if n < 2 {
+		if n < 2 || opts.MockReplay {
 			if inOrderRefusalReason != refuseNone {
 				return s.refuse(inOrderRefusalReason, inOrderRefusalPlace)
 			}

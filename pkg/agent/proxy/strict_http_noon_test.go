@@ -977,3 +977,255 @@ func TestStrictHTTP_NoonWriteColumnVerdictsAndRedactedQueryGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestStrictHTTP_Row75_DateForms(t *testing.T) {
+	now := time.Date(2026, 12, 26, 8, 30, 0, 0, time.UTC)
+	recAt := now.Add(-24 * time.Hour)
+
+	for _, proven := range []string{"0", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+			h := httpint.New(zap.NewNop())
+
+			stageAndRun := func(t *testing.T, name string, mocks []*models.Mock, reqs []struct {
+				method, target, ct, body string
+				wantStatus               int
+				wantBody                 string
+			}) {
+				t.Helper()
+				for _, m := range mocks {
+					m.TestModeInfo.IsFiltered = true
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+				}
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+				wireRecordedAllForTest(mm, mocks)
+				mm.SetMocksWithWindow(mocks, nil, models.BaseTime, recAt.Add(time.Hour))
+				mm.SeedRecordedWindows([]models.TestWindow{{TestCase: name, Start: recAt, End: recAt.Add(10 * time.Second)}})
+				mm.ServeExactTest(name, mocks)
+				for i, r := range reqs {
+					raw := makeRawReq(r.method, "127.0.0.1:19090", r.target, r.ct, r.body, nil)
+					st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+					if st != r.wantStatus || (r.wantBody != "" && b != r.wantBody) {
+						t.Fatalf("%s req[%d] %s %s: got %d %q, want %d %q", name, i, r.method, r.target, st, b, r.wantStatus, r.wantBody)
+					}
+				}
+			}
+
+			t.Run("partitioned_path_day_and_hour", func(t *testing.T) {
+				mocks := []*models.Mock{
+					makeDynHTTPMock("r75-p0", http.MethodGet, "127.0.0.1:19090", "/g_l2s/year=2026/month=12/day=25", "", "", `{"row":"n0"}`, recAt),
+					makeDynHTTPMock("r75-p1", http.MethodGet, "127.0.0.1:19090", "/g_l2s/year=2026/month=12/day=24", "", "", `{"row":"n-1"}`, recAt.Add(time.Millisecond)),
+					makeDynHTTPMock("r75-h0", http.MethodGet, "127.0.0.1:19090", "/g_s1sh/y=2026/m=12/d=25/h=8", "", "", `{"row":"h0"}`, recAt.Add(2*time.Millisecond)),
+					makeDynHTTPMock("r75-h1", http.MethodGet, "127.0.0.1:19090", "/g_s1sh/y=2026/m=12/d=25/h=7", "", "", `{"row":"h-1"}`, recAt.Add(3*time.Millisecond)),
+				}
+				stageAndRun(t, "tc-r75-path", mocks, []struct {
+					method, target, ct, body string
+					wantStatus               int
+					wantBody                 string
+				}{
+					{http.MethodGet, "/g_l2s/year=2026/month=12/day=26", "", "", http.StatusOK, `{"row":"n0"}`},
+					{http.MethodGet, "/g_l2s/year=2026/month=12/day=25", "", "", http.StatusOK, `{"row":"n-1"}`},
+					{http.MethodGet, "/g_s1sh/y=2026/m=12/d=26/h=8", "", "", http.StatusOK, `{"row":"h0"}`},
+					{http.MethodGet, "/g_s1sh/y=2026/m=12/d=26/h=7", "", "", http.StatusOK, `{"row":"h-1"}`},
+				})
+			})
+
+			t.Run("partitioned_query_and_form_day_and_hour", func(t *testing.T) {
+				mocks := []*models.Mock{
+					makeDynHTTPMock("r75-q0", http.MethodGet, "127.0.0.1:19090", "/g_l2a?year=2026&month=12&day=25", "", "", `{"row":"n0"}`, recAt),
+					makeDynHTTPMock("r75-q1", http.MethodGet, "127.0.0.1:19090", "/g_l2a?year=2026&month=12&day=24", "", "", `{"row":"n-1"}`, recAt.Add(time.Millisecond)),
+					makeDynHTTPMock("r75-f0", http.MethodPost, "127.0.0.1:19090", "/g_s1ah", "application/x-www-form-urlencoded", "y=2026&m=12&d=25&h=8", `{"row":"fh0"}`, recAt.Add(2*time.Millisecond)),
+					makeDynHTTPMock("r75-f1", http.MethodPost, "127.0.0.1:19090", "/g_s1ah", "application/x-www-form-urlencoded", "y=2026&m=12&d=25&h=7", `{"row":"fh-1"}`, recAt.Add(3*time.Millisecond)),
+					makeDynHTTPMock("r75-qs0", http.MethodGet, "127.0.0.1:19090", "/g_l2s_q?day=year%3D2026%2Fmonth%3D12%2Fday%3D25", "", "", `{"row":"qs0"}`, recAt.Add(4*time.Millisecond)),
+					makeDynHTTPMock("r75-qs1", http.MethodGet, "127.0.0.1:19090", "/g_l2s_q?day=year%3D2026%2Fmonth%3D12%2Fday%3D24", "", "", `{"row":"qs-1"}`, recAt.Add(5*time.Millisecond)),
+				}
+				stageAndRun(t, "tc-r75-qf", mocks, []struct {
+					method, target, ct, body string
+					wantStatus               int
+					wantBody                 string
+				}{
+					{http.MethodGet, "/g_l2a?year=2026&month=12&day=26", "", "", http.StatusOK, `{"row":"n0"}`},
+					{http.MethodGet, "/g_l2a?year=2026&month=12&day=25", "", "", http.StatusOK, `{"row":"n-1"}`},
+					{http.MethodPost, "/g_s1ah", "application/x-www-form-urlencoded", "y=2026&m=12&d=26&h=8", http.StatusOK, `{"row":"fh0"}`},
+					{http.MethodPost, "/g_s1ah", "application/x-www-form-urlencoded", "y=2026&m=12&d=26&h=7", http.StatusOK, `{"row":"fh-1"}`},
+					{http.MethodGet, "/g_l2s_q?day=year%3D2026%2Fmonth%3D12%2Fday%3D26", "", "", http.StatusOK, `{"row":"qs0"}`},
+					{http.MethodGet, "/g_l2s_q?day=year%3D2026%2Fmonth%3D12%2Fday%3D25", "", "", http.StatusOK, `{"row":"qs-1"}`},
+				})
+			})
+
+			t.Run("english_month_day_year_path_query_json", func(t *testing.T) {
+				mocks := []*models.Mock{
+					makeDynHTTPMock("r75-ns0", http.MethodGet, "127.0.0.1:19090", "/g_ns/Dec%2025%2C%202026", "", "", `{"row":"n0"}`, recAt),
+					makeDynHTTPMock("r75-ns1", http.MethodGet, "127.0.0.1:19090", "/g_ns/Dec%2024%2C%202026", "", "", `{"row":"n-1"}`, recAt.Add(time.Millisecond)),
+					makeDynHTTPMock("r75-nf0", http.MethodPost, "127.0.0.1:19090", "/g_nf", "application/json", `{"day":"December 25, 2026"}`, `{"row":"nf0"}`, recAt.Add(2*time.Millisecond)),
+					makeDynHTTPMock("r75-nf1", http.MethodPost, "127.0.0.1:19090", "/g_nf", "application/json", `{"day":"December 24, 2026"}`, `{"row":"nf-1"}`, recAt.Add(3*time.Millisecond)),
+				}
+				stageAndRun(t, "tc-r75-named", mocks, []struct {
+					method, target, ct, body string
+					wantStatus               int
+					wantBody                 string
+				}{
+					{http.MethodGet, "/g_ns/Dec%2026%2C%202026", "", "", http.StatusOK, `{"row":"n0"}`},
+					{http.MethodGet, "/g_ns/Dec%2025%2C%202026", "", "", http.StatusOK, `{"row":"n-1"}`},
+					{http.MethodPost, "/g_nf", "application/json", `{"day":"December 26, 2026"}`, http.StatusOK, `{"row":"nf0"}`},
+					{http.MethodPost, "/g_nf", "application/json", `{"day":"December 25, 2026"}`, http.StatusOK, `{"row":"nf-1"}`},
+				})
+			})
+
+			t.Run("non_days_refused_in_path_query_and_form", func(t *testing.T) {
+				mocks := []*models.Mock{
+					makeDynHTTPMock("r75-nd-q1", http.MethodGet, "127.0.0.1:19090", "/g_m?month=11", "", "", `{"row":"m11"}`, recAt),
+					makeDynHTTPMock("r75-nd-q2", http.MethodGet, "127.0.0.1:19090", "/g_y?y=1080", "", "", `{"row":"y1080"}`, recAt.Add(time.Millisecond)),
+					makeDynHTTPMock("r75-nd-f1", http.MethodPost, "127.0.0.1:19090", "/g_fm", "application/x-www-form-urlencoded", "month=11", `{"row":"fm11"}`, recAt.Add(2*time.Millisecond)),
+					makeDynHTTPMock("r75-nd-p1", http.MethodGet, "127.0.0.1:19090", "/g_pd/day=25", "", "", `{"row":"d25"}`, recAt.Add(3*time.Millisecond)),
+					makeDynHTTPMock("r75-nd-p2", http.MethodGet, "127.0.0.1:19090", "/g_pm/month=11", "", "", `{"row":"pm11"}`, recAt.Add(4*time.Millisecond)),
+					makeDynHTTPMock("r75-nd-p3", http.MethodGet, "127.0.0.1:19090", "/g_py/y=1080", "", "", `{"row":"py1080"}`, recAt.Add(5*time.Millisecond)),
+				}
+				stageAndRun(t, "tc-r75-nondays", mocks, []struct {
+					method, target, ct, body string
+					wantStatus               int
+					wantBody                 string
+				}{
+					{http.MethodGet, "/g_m?month=12", "", "", http.StatusBadGateway, ""},
+					{http.MethodGet, "/g_y?y=720", "", "", http.StatusBadGateway, ""},
+					{http.MethodPost, "/g_fm", "application/x-www-form-urlencoded", "month=12", http.StatusBadGateway, ""},
+					{http.MethodGet, "/g_pd/day=26", "", "", http.StatusBadGateway, ""},
+					{http.MethodGet, "/g_pm/month=12", "", "", http.StatusBadGateway, ""},
+					{http.MethodGet, "/g_py/y=720", "", "", http.StatusBadGateway, ""},
+				})
+			})
+		})
+	}
+}
+
+func TestStrictHTTP_MockReplay_FourCasesAndMarkedNoise(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	recAt := now.Add(-24 * time.Hour)
+
+	for _, proven := range []string{"0", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+			h := httpint.New(zap.NewNop())
+
+			// Build recordings belonging to test-1 and test-2 in one real MockManager
+			// and replay through real scopedMockDb views (MockReplaySession == true).
+			mT1Exact := makeDynHTTPMock("mr-t1-exact", http.MethodPost, "api.local", "/orders", "application/json",
+				`{"item":"book1","id":"550e8400-e29b-41d4-a716-446655440000","day":"2026-12-25","tags":["a","b"]}`,
+				`{"from":"t1-exact"}`, recAt)
+			mT1Exact.Spec.HTTPReq.Header["Authorization"] = "Bearer token-alice-1111111111"
+			mT1Exact.Spec.Metadata = map[string]string{"keploy_test_id": "test-1"}
+			mT1Exact.TestModeInfo.IsFiltered = true
+			mT1Exact.TestModeInfo.Lifetime = models.LifetimePerTest
+
+			mT1Only := makeDynHTTPMock("mr-t1-only", http.MethodGet, "api.local", "/only-t1", "", "", `{"from":"t1-only"}`, recAt.Add(time.Millisecond))
+			mT1Only.Spec.Metadata = map[string]string{"keploy_test_id": "test-1"}
+			mT1Only.TestModeInfo.IsFiltered = true
+			mT1Only.TestModeInfo.Lifetime = models.LifetimePerTest
+
+			mT1Marked := makeDynHTTPMock("mr-t1-marked", http.MethodPost, "api.local", "/marked", "application/json",
+				`{"item":"steady","req_id":"550e8400-e29b-41d4-a716-446655440000"}`,
+				`{"from":"t1-marked"}`, recAt.Add(2*time.Millisecond))
+			mT1Marked.Spec.HTTPReq.Header["Authorization"] = "Bearer token-alice-1111111111"
+			mT1Marked.Spec.ReqBodyNoise = map[string][]string{
+				"header.authorization": {},
+				"body.req_id":          {},
+			}
+			mT1Marked.Spec.Metadata = map[string]string{"keploy_test_id": "test-1"}
+			mT1Marked.TestModeInfo.IsFiltered = true
+			mT1Marked.TestModeInfo.Lifetime = models.LifetimePerTest
+
+			mT2Only := makeDynHTTPMock("mr-t2-only", http.MethodGet, "api.local", "/only-t2", "", "", `{"from":"t2-only"}`, recAt.Add(10*time.Second))
+			mT2Only.Spec.Metadata = map[string]string{"keploy_test_id": "test-2"}
+			mT2Only.TestModeInfo.IsFiltered = true
+			mT2Only.TestModeInfo.Lifetime = models.LifetimePerTest
+
+			allMocks := []*models.Mock{mT1Exact, mT1Only, mT1Marked, mT2Only}
+			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetMockReplaySession(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+			wireRecordedAllForTest(mm, allMocks)
+			mm.SetMocksWithWindow(allMocks, nil, models.BaseTime, recAt.Add(time.Hour))
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "test-1", Start: recAt, End: recAt.Add(time.Second)},
+				{TestCase: "test-2", Start: recAt.Add(9 * time.Second), End: recAt.Add(11 * time.Second)},
+			})
+
+			// Open test-1 via real scopedMockDb (live=true -> MockReplaySession=true).
+			mm.ServeExactTest("test-1", []*models.Mock{mT1Exact, mT1Only, mT1Marked})
+			viewT1 := &scopedMockDb{MockMemDb: mm, pid: 70001, live: true}
+			if !integrations.MockReplaySession(viewT1) {
+				t.Fatal("scopedMockDb(live=true) must report MockReplaySession=true")
+			}
+
+			// Case 1: 1-byte change, app-made UUID, clock-shifted date, reordered array -> ALL REFUSED (502).
+			for _, tc := range []struct {
+				name string
+				body string
+			}{
+				{"one_byte_diff", `{"item":"book2","id":"550e8400-e29b-41d4-a716-446655440000","day":"2026-12-25","tags":["a","b"]}`},
+				{"app_made_uuid", `{"item":"book1","id":"660e8400-e29b-41d4-a716-446655440001","day":"2026-12-25","tags":["a","b"]}`},
+				{"clock_shifted_day", `{"item":"book1","id":"550e8400-e29b-41d4-a716-446655440000","day":"2026-12-26","tags":["a","b"]}`},
+				{"reordered_array", `{"item":"book1","id":"550e8400-e29b-41d4-a716-446655440000","day":"2026-12-25","tags":["b","a"]}`},
+			} {
+				raw := makeRawReq(http.MethodPost, "api.local", "/orders", "application/json", tc.body, map[string]string{"Authorization": "Bearer token-alice-1111111111"})
+				if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, raw); st != http.StatusBadGateway {
+					t.Fatalf("case 1 (%s): mock replay must refuse (502), got %d %q", tc.name, st, b)
+				}
+			}
+
+			// Case 2: another token on unmarked Authorization -> REFUSED (502).
+			rawOtherTok := makeRawReq(http.MethodPost, "api.local", "/orders", "application/json",
+				`{"item":"book1","id":"550e8400-e29b-41d4-a716-446655440000","day":"2026-12-25","tags":["a","b"]}`,
+				map[string]string{"Authorization": "Bearer token-bob-2222222222"})
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawOtherTok); st != http.StatusBadGateway {
+				t.Fatalf("case 2 (another token): mock replay must refuse (502), got %d %q", st, b)
+			}
+
+			// Positive control: exact byte-for-byte call on own recording -> SERVED (200).
+			rawExact := makeRawReq(http.MethodPost, "api.local", "/orders", "application/json",
+				`{"item":"book1","id":"550e8400-e29b-41d4-a716-446655440000","day":"2026-12-25","tags":["a","b"]}`,
+				map[string]string{"Authorization": "Bearer token-alice-1111111111"})
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawExact); st != http.StatusOK || b != `{"from":"t1-exact"}` {
+				t.Fatalf("positive exact own recording: got %d %q, want 200 t1-exact", st, b)
+			}
+
+			// Positive control: learned/marked noise excused, unmarked field on same mock still refused.
+			rawMarkedBad := makeRawReq(http.MethodPost, "api.local", "/marked", "application/json",
+				`{"item":"changed","req_id":"660e8400-e29b-41d4-a716-446655440001"}`,
+				map[string]string{"Authorization": "Bearer token-rotated-9999999999"})
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawMarkedBad); st != http.StatusBadGateway {
+				t.Fatalf("marked mock with unmarked body diff must refuse (502), got %d %q", st, b)
+			}
+			rawMarkedOK := makeRawReq(http.MethodPost, "api.local", "/marked", "application/json",
+				`{"item":"steady","req_id":"660e8400-e29b-41d4-a716-446655440001"}`,
+				map[string]string{"Authorization": "Bearer token-rotated-9999999999"})
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawMarkedOK); st != http.StatusOK || b != `{"from":"t1-marked"}` {
+				t.Fatalf("marked/learned noise on own recording must serve (200): got %d %q", st, b)
+			}
+
+			// Case 3: call only another test (test-1) recorded, asked from test-2 -> REFUSED (502).
+			mm.ServeExactTest("test-2", []*models.Mock{mT2Only})
+			viewT2 := &scopedMockDb{MockMemDb: mm, pid: 70002, live: true}
+			rawT1FromT2 := makeRawReq(http.MethodGet, "api.local", "/only-t1", "", "", nil)
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewT2, rawT1FromT2); st != http.StatusBadGateway {
+				t.Fatalf("case 3 (call only test-1 recorded, asked by test-2): must refuse (502), got %d %q", st, b)
+			}
+			rawT2Own := makeRawReq(http.MethodGet, "api.local", "/only-t2", "", "", nil)
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewT2, rawT2Own); st != http.StatusOK || b != `{"from":"t2-only"}` {
+				t.Fatalf("test-2 own recording must serve (200): got %d %q", st, b)
+			}
+
+			// Case 4: new test without any recording -> REFUSED (502).
+			mm.ServeExactTest("test-new-empty", nil)
+			viewNew := &scopedMockDb{MockMemDb: mm, pid: 70003, live: true}
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewNew, rawT1FromT2); st != http.StatusBadGateway {
+				t.Fatalf("case 4 (new test without recording): must refuse (502), got %d %q", st, b)
+			}
+		})
+	}
+}

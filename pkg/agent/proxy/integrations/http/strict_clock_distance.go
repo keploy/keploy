@@ -202,6 +202,9 @@ func urlPathHasClockDateOrTime(path string) bool {
 		if isClockDateOrTimeToken(seg) {
 			return true
 		}
+		if partitionedDatePathRunLen(segs, i) > 0 {
+			return true
+		}
 		if i+2 < len(segs) && len(seg) == 4 && isAllASCIIDigits(seg) && len(segs[i+1]) <= 2 && len(segs[i+2]) <= 2 {
 			if _, ok := parseDateFolderUint(seg, 4, 4, 1970, 2100); ok {
 				if _, ok2 := parseDateFolderUint(segs[i+1], 1, 2, 1, 12); ok2 {
@@ -223,7 +226,11 @@ func urlHasClockDateOrTime(input *req) bool {
 		return true
 	}
 	if input.url.RawQuery != "" && (strings.IndexByte(input.url.RawQuery, '2') >= 0 || strings.IndexByte(input.url.RawQuery, '1') >= 0) {
-		for _, vals := range input.url.Query() {
+		q := input.url.Query()
+		if _, _, ok := extractPartitionedDateTuple(q); ok {
+			return true
+		}
+		for _, vals := range q {
 			for _, v := range vals {
 				if isClockDateOrTimeToken(v) {
 					return true
@@ -294,6 +301,9 @@ func isClockDateOrTimeToken(s string) bool {
 		if _, ok := parseHTTPPlainDate(s); ok {
 			return true
 		}
+		if _, _, ok := dynamicval.ParseExtraDateForm(s); ok {
+			return true
+		}
 		if isTimestampLikeString(s) {
 			return true
 		}
@@ -348,6 +358,11 @@ func isNearClockDateOrInstant(val string, recAt, now time.Time, maxDist time.Dur
 	case func() bool {
 		var ok bool
 		t, ok = parseHTTPPlainDate(val)
+		return ok
+	}():
+	case func() bool {
+		var ok bool
+		t, _, ok = dynamicval.ParseExtraDateForm(val)
 		return ok
 	}():
 	default:
@@ -766,6 +781,9 @@ func allTimePairsNearClock(cand dynamicMatchCandidate, recAt, now time.Time, max
 func bodyHasClockDateOrTimeToken(body []byte, mt string) bool {
 	if mt == "application/x-www-form-urlencoded" {
 		if vals, err := url.ParseQuery(string(body)); err == nil {
+			if _, _, ok := extractPartitionedDateTuple(vals); ok {
+				return true
+			}
 			for _, vs := range vals {
 				for _, v := range vs {
 					if isClockDateOrTimeToken(v) {
@@ -840,6 +858,9 @@ func isNearClockCrossZoneValue(val string, recAt, now time.Time, maxDist time.Du
 		return isNearClockYearMonth(y, mo, recAt, now, maxMonths)
 	}
 	if _, ok := parseHTTPPlainDate(val); ok {
+		return isNearClockDateOrInstant(val, recAt, now, maxDist)
+	}
+	if _, _, ok := dynamicval.ParseExtraDateForm(val); ok {
 		return isNearClockDateOrInstant(val, recAt, now, maxDist)
 	}
 	if _, iso, _, ok := parseDelimitedEmbeddedDateKey(val); ok {

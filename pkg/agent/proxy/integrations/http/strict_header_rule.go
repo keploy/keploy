@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	nethttp "net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -480,6 +481,12 @@ func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Moc
 	}
 	if len(recQuery) > 0 && input.url != nil && input.url.RawQuery != "" {
 		liveQuery := input.url.Query()
+		if recPart, rKeys, rOK := extractPartitionedDateTuple(recQuery); rOK {
+			if livePart, lKeys, lOK := extractPartitionedDateTuple(liveQuery); lOK && sameStringBoolSet(rKeys, lKeys) && recPart != livePart {
+				recVals = append(recVals, recPart)
+				liveVals = append(liveVals, livePart)
+			}
+		}
 		for k, rvs := range recQuery {
 			lvs := liveQuery[k]
 			if len(rvs) == 1 && len(lvs) == 1 && rvs[0] != lvs[0] {
@@ -537,7 +544,33 @@ func (h *HTTP) filterLoginWallFits(
 	mockDb integrations.MockMemDb,
 	n strictNoise,
 ) ([]*models.Mock, []string, models.LoginReadTier) {
-	if len(fits) == 0 || input == nil || mockDb == nil || isDryMatch(ctx) || provenswitch.On() {
+	if len(fits) == 0 || input == nil || mockDb == nil || isDryMatch(ctx) {
+		return fits, nil, models.LoginReadTierRefused
+	}
+	if integrations.MockReplaySession(mockDb) {
+		var kept []*models.Mock
+		var refusedHeaders []string
+		seenRef := make(map[string]struct{}, 2)
+		for _, m := range fits {
+			diffs := loginHeaderDiffsFor(input, m, n)
+			if len(diffs) == 0 {
+				kept = append(kept, m)
+				continue
+			}
+			for _, d := range diffs {
+				if _, dup := seenRef[d.Header]; !dup {
+					seenRef[d.Header] = struct{}{}
+					refusedHeaders = append(refusedHeaders, d.Header)
+				}
+			}
+		}
+		if len(kept) == 0 {
+			sort.Strings(refusedHeaders)
+			return nil, refusedHeaders, models.LoginReadTierRefused
+		}
+		return kept, nil, models.LoginReadTierRefused
+	}
+	if provenswitch.On() {
 		return fits, nil, models.LoginReadTierRefused
 	}
 	if outsideCall, ok := outsideTestPinned(ctx); ok && outsideCall {

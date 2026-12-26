@@ -616,7 +616,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// inside a test or while tracker was ahead, and its view did
 				// not move or restage), fall back to the released selection
 				// itself with released flaky header noise.
-				if !provenswitch.On() && !ok && err == nil && (lmiss == nil || !lmiss.moved) && !restaged() && !integrations.CallViewMoved(db) && !call.InTest() && !call.TrackerAhead() && integrations.OutsideTestView(db) {
+				if !provenswitch.On() && !integrations.MockReplaySession(db) && !ok && err == nil && (lmiss == nil || !lmiss.moved) && !restaged() && !integrations.CallViewMoved(db) && !call.InTest() && !call.TrackerAhead() && integrations.OutsideTestView(db) {
 					exactForCall = false
 					reqCtx = withExactMatching(withOutsideTest(reqCtx, true), false)
 					noise = requestNoiseForMode(h.Logger, opts, false)
@@ -777,7 +777,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
 					stub, ok, diag, lmiss, repeat = again.Mock, true, nil, nil, true
 				}
-				if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
+				if !ok && !provenswitch.On() && !integrations.MockReplaySession(db) && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
 					(input.method == http.MethodGet || input.method == http.MethodHead) {
 					// In default strict mode, an identical repeat of a READ
 					// (GET/HEAD) the open test already answered is answered again
@@ -818,7 +818,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					liveDest := liveDestination(reqCtx, input)
 					if exactPrev := lookupExactLiveReadRepeat(input, liveDest, db); exactPrev != nil {
 						stub, ok, diag, lmiss, repeat = exactPrev, true, nil, nil, true
-					} else {
+					} else if !integrations.MockReplaySession(db) {
 						repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 						if appPrev, hit := h.lookupAppMadeLiveReadRepeat(reqCtx, input, liveDest, db, repeatNoise); hit && appPrev.answered != nil {
 							remPool, _ := db.GetPerTestMocksInWindow()
@@ -828,7 +828,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						}
 					}
 				}
-				if !ok && exactForCall && !provenswitch.On() && !opts.NoiseStrict() && reqCtx.Err() == nil &&
+				if !ok && exactForCall && !provenswitch.On() && !integrations.MockReplaySession(db) && !opts.NoiseStrict() && reqCtx.Err() == nil &&
 					(input.method == http.MethodGet || input.method == http.MethodHead) {
 					repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 					if dynStub := h.strictDynamicRepeatRead(reqCtx, input, db, repeatNoise); dynStub != nil {
