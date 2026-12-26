@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 type timelessMappingDB struct {
 	mapping *models.Mapping
+	startup []models.MockEntry
 }
 
 func (d *timelessMappingDB) Insert(_ context.Context, _ *models.Mapping) error {
@@ -21,7 +23,10 @@ func (d *timelessMappingDB) Insert(_ context.Context, _ *models.Mapping) error {
 }
 
 func (d *timelessMappingDB) GetStartup(_ context.Context, _ string) ([]models.MockEntry, error) {
-	return nil, nil
+	if d == nil {
+		return nil, nil
+	}
+	return d.startup, nil
 }
 
 func (d *timelessMappingDB) Exists(_ context.Context, _ string) (bool, error) {
@@ -551,4 +556,344 @@ func TestTimelessMocks_AssignedFromKeployTestMappings(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("keploy_test_source_omitted_and_empty_test_gets_unowned_timeless_mocks", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		var instr *realExactHTTPInstr
+		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+			mux.HandleFunc("/widgets/", func(w http.ResponseWriter, r *http.Request) {
+				a.record(r)
+				status, body, err := instr.callUpstreamThroughStrictHTTP(r.Context(), host, r.URL.Path)
+				if err != nil || status != http.StatusOK {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, fmt.Sprintf("upstream_err:%d:%v", status, err))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, body)
+			})
+		})
+
+		t1 := tmplCase(1, app.addr, http.MethodGet, "/widgets/1", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"widget":"alpha"}`, nil))
+		t2 := tmplCase(2, app.addr, http.MethodGet, "/widgets/2", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"widget":"beta"}`, nil))
+		t3 := tmplCase(3, app.addr, http.MethodGet, "/widgets/3", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"widget":"gamma"}`, nil))
+		t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(10), ms(40)
+		t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(60), ms(90)
+		t3.HTTPReq.Timestamp, t3.HTTPResp.Timestamp = ms(110), ms(140)
+
+		mocks := []*models.Mock{
+			mk("mock-1", "/widgets/1", `{"widget":"alpha"}`, time.Time{}, time.Time{}),
+			mk("mock-2", "/widgets/2", `{"widget":"beta"}`, time.Time{}, time.Time{}),
+			mk("mock-3", "/widgets/3", `{"widget":"gamma"}`, time.Time{}, time.Time{}),
+		}
+		cases := []*models.TestCase{t1, t2, t3}
+		h := newTmplHarness(t, &tmplConf{}, cases, nil)
+		h.r.mockDB = &prMockDB{filtered: mocks}
+		// t1 is listed; t2 is omitted (e.g. failed on run 1); t3 has empty entry.
+		h.r.mappingDB = &timelessMappingDB{
+			mapping: &models.Mapping{
+				TestSetID: "test-set-0",
+				Source:    models.MappingSourceKeployTest,
+				TestCases: []models.MappedTestCase{
+					{ID: t1.Name, Mocks: []models.MockEntry{{Name: "mock-1", Kind: "Http"}}},
+					{ID: t3.Name, Mocks: nil},
+				},
+			},
+		}
+		instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+		t.Cleanup(func() { instr.mm.Close() })
+		instr.cases = cases
+		h.r.instrumentation = instr
+		h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+		h.run(t)
+
+		for _, tc := range cases {
+			res := h.result(t, tc.Name)
+			if res.Status != models.TestStatusPassed {
+				t.Fatalf("%s failed when omitted/empty in keploy test mappings.yaml: status=%s body=%q", tc.Name, res.Status, res.Res.Body)
+			}
+		}
+	})
+
+	t.Run("all_timeless_no_source_and_keploy_record_omitted_test_gets_unowned_mock", func(t *testing.T) {
+		for _, src := range []string{"", "keploy record"} {
+			t.Run("src="+src, func(t *testing.T) {
+				t.Setenv(provenswitch.Env, "")
+				var instr *realExactHTTPInstr
+				app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+					mux.HandleFunc("/widgets/", func(w http.ResponseWriter, r *http.Request) {
+						a.record(r)
+						status, body, err := instr.callUpstreamThroughStrictHTTP(r.Context(), host, r.URL.Path)
+						if err != nil || status != http.StatusOK {
+							w.WriteHeader(http.StatusBadGateway)
+							_, _ = io.WriteString(w, fmt.Sprintf("upstream_err:%d:%v", status, err))
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_, _ = io.WriteString(w, body)
+					})
+				})
+
+				t1 := tmplCase(1, app.addr, http.MethodGet, "/widgets/1", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"widget":"alpha"}`, nil))
+				t2 := tmplCase(2, app.addr, http.MethodGet, "/widgets/2", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"widget":"beta"}`, nil))
+				t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(10), ms(40)
+				t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(60), ms(90)
+
+				mocks := []*models.Mock{
+					mk("mock-1", "/widgets/1", `{"widget":"alpha"}`, time.Time{}, time.Time{}),
+					mk("mock-2", "/widgets/2", `{"widget":"beta"}`, time.Time{}, time.Time{}),
+				}
+				cases := []*models.TestCase{t1, t2}
+				h := newTmplHarness(t, &tmplConf{}, cases, nil)
+				h.r.mockDB = &prMockDB{filtered: mocks}
+				// t1 is mapped; t2 is omitted from mappings.yaml.
+				h.r.mappingDB = &timelessMappingDB{
+					mapping: &models.Mapping{
+						TestSetID: "test-set-0",
+						Source:    src,
+						TestCases: []models.MappedTestCase{
+							{ID: t1.Name, Mocks: []models.MockEntry{{Name: "mock-1", Kind: "Http"}}},
+						},
+					},
+				}
+				instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+				t.Cleanup(func() { instr.mm.Close() })
+				instr.cases = cases
+				h.r.instrumentation = instr
+				h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+				h.run(t)
+
+				for _, tc := range cases {
+					res := h.result(t, tc.Name)
+					if res.Status != models.TestStatusPassed {
+						t.Fatalf("source=%q %s failed when omitted from mappings.yaml: status=%s body=%q", src, tc.Name, res.Status, res.Res.Body)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("nofile_all_timeless_staged_owners_opens_cold_cache", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		var instr *realExactHTTPInstr
+		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+			mux.HandleFunc("/config", func(w http.ResponseWriter, r *http.Request) {
+				a.record(r)
+				status, body, err := instr.callUpstreamThroughStrictHTTP(r.Context(), host, "/config")
+				if err != nil || status != http.StatusOK {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, fmt.Sprintf("upstream_err:%d:%v", status, err))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, body)
+			})
+		})
+
+		t1 := tmplCase(1, app.addr, http.MethodGet, "/config", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"env":"prod"}`, nil))
+		t2 := tmplCase(2, app.addr, http.MethodGet, "/config", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"env":"prod"}`, nil))
+		t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(10), ms(40)
+		t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(60), ms(90)
+
+		// Single timeless GET /config mock: t1 consumes it, t2 repeats it via
+		// real ColdCacheReadPool (which only opens when stagedOwners() is non-empty).
+		mocks := []*models.Mock{
+			mk("mock-1", "/config", `{"env":"prod"}`, time.Time{}, time.Time{}),
+		}
+		cases := []*models.TestCase{t1, t2}
+		h := newTmplHarness(t, &tmplConf{}, cases, nil)
+		h.r.mockDB = &prMockDB{filtered: mocks}
+		h.r.mappingDB = &timelessMappingDB{}
+		instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+		instr.enableColdCache = true
+		t.Cleanup(func() { instr.mm.Close() })
+		instr.cases = cases
+		h.r.instrumentation = instr
+		h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+		h.run(t)
+
+		if owners := h.r.exact.stagedOwners(); len(owners) == 0 || owners["mock-1"] != "" {
+			t.Fatalf("stagedOwners() = %v, want mock-1 mapped to empty owner", owners)
+		}
+		for _, tc := range cases {
+			res := h.result(t, tc.Name)
+			if res.Status != models.TestStatusPassed {
+				t.Fatalf("%s failed (cold-cache repeat on nofile all-timeless): status=%s body=%q", tc.Name, res.Status, res.Res.Body)
+			}
+		}
+	})
+
+	t.Run("timeless_startup_entry_promoted_to_optional_worker_scope", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		var instr *realExactHTTPInstr
+		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+			mux.HandleFunc("/call", func(w http.ResponseWriter, r *http.Request) {
+				a.record(r)
+				s1, b1, e1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/boot-token", `{"client":"app"}`)
+				if e1 != nil || s1 != http.StatusOK {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, fmt.Sprintf("boot_err:%d:%v", s1, e1))
+					return
+				}
+				s2, b2, e2 := instr.callUpstreamThroughStrictHTTP(r.Context(), host, "/other")
+				if e2 != nil || s2 != http.StatusOK {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, fmt.Sprintf("other_err:%d:%v", s2, e2))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"boot":`+b1+`,"other":`+b2+`}`)
+			})
+			mux.HandleFunc("/noboot", func(w http.ResponseWriter, r *http.Request) {
+				a.record(r)
+				s, b, e := instr.callUpstreamThroughStrictHTTP(r.Context(), host, "/other2")
+				if e != nil || s != http.StatusOK {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, fmt.Sprintf("other2_err:%d:%v", s, e))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, b)
+			})
+		})
+		t1 := tmplCase(1, app.addr, http.MethodGet, "/call", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"boot":{"token":"boot-ok"},"other":{"ok":true}}`, nil))
+		t2 := tmplCase(2, app.addr, http.MethodGet, "/noboot", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":2}`, nil))
+		t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(10), ms(40)
+		t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(60), ms(90)
+		bootBody := `{"token":"boot-ok"}`
+		bootMock := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    "mock-boot",
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"name": "Http", "type": "Http"},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("POST"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://" + host + "/boot-token",
+					Header: map[string]string{
+						"Host":           host,
+						"User-Agent":     "Go-http-client/1.1",
+						"Content-Type":   "application/json",
+						"Content-Length": "16",
+					},
+					Body: `{"client":"app"}`,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode:    200,
+					StatusMessage: "OK",
+					ProtoMajor:    1,
+					ProtoMinor:    1,
+					Header: map[string]string{
+						"Content-Type":   "application/json",
+						"Content-Length": fmt.Sprintf("%d", len(bootBody)),
+					},
+					Body: bootBody,
+				},
+			},
+		}
+		testMock1 := mk("mock-t1", "/other", `{"ok":true}`, time.Time{}, time.Time{})
+		testMock2 := mk("mock-t2", "/other2", `{"ok":2}`, time.Time{}, time.Time{})
+		cases := []*models.TestCase{t1, t2}
+		h := newTmplHarness(t, &tmplConf{}, cases, nil)
+		h.r.mockDB = &prMockDB{filtered: []*models.Mock{bootMock, testMock1, testMock2}}
+		h.r.mappingDB = &timelessMappingDB{
+			startup: []models.MockEntry{{Name: "mock-boot", Kind: "Http"}},
+			mapping: &models.Mapping{
+				TestSetID: "test-set-0",
+				Source:    models.MappingSourceKeployTest,
+				TestCases: []models.MappedTestCase{
+					{ID: t1.Name, Mocks: []models.MockEntry{{Name: "mock-t1", Kind: "Http"}}},
+					{ID: t2.Name, Mocks: []models.MockEntry{{Name: "mock-t2", Kind: "Http"}}},
+				},
+			},
+		}
+		instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+		t.Cleanup(func() { instr.mm.Close() })
+		instr.cases = cases
+		h.r.instrumentation = instr
+		h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+		h.run(t)
+
+		for _, tc := range cases {
+			if res := h.result(t, tc.Name); res.Status != models.TestStatusPassed {
+				t.Fatalf("%s failed with timeless POST startup mock: status=%s body=%q", tc.Name, res.Status, res.Res.Body)
+			}
+		}
+	})
+
+	t.Run("timeless_mock_listed_under_two_tests_served_to_both", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		var instr *realExactHTTPInstr
+		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+			mux.HandleFunc("/tenant/", func(w http.ResponseWriter, r *http.Request) {
+				a.record(r)
+				s1, b1, e1 := instr.callUpstreamThroughStrictHTTP(r.Context(), host, "/tenant-info")
+				if e1 != nil || s1 != http.StatusOK {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, fmt.Sprintf("tenant_err:%d:%v", s1, e1))
+					return
+				}
+				s2, b2, e2 := instr.callUpstreamThroughStrictHTTP(r.Context(), host, r.URL.Path)
+				if e2 != nil || s2 != http.StatusOK {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, fmt.Sprintf("item_err:%d:%v", s2, e2))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"tenant":`+b1+`,"item":`+b2+`}`)
+			})
+		})
+
+		t1 := tmplCase(1, app.addr, http.MethodGet, "/tenant/1", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"tenant":{"id":"acme"},"item":{"n":1}}`, nil))
+		t2 := tmplCase(2, app.addr, http.MethodGet, "/tenant/2", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"tenant":{"id":"acme"},"item":{"n":2}}`, nil))
+		t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(10), ms(40)
+		t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(60), ms(90)
+
+		mocks := []*models.Mock{
+			mk("mock-shared", "/tenant-info", `{"id":"acme"}`, time.Time{}, time.Time{}),
+			mk("mock-1", "/tenant/1", `{"n":1}`, time.Time{}, time.Time{}),
+			mk("mock-2", "/tenant/2", `{"n":2}`, time.Time{}, time.Time{}),
+		}
+		cases := []*models.TestCase{t1, t2}
+		h := newTmplHarness(t, &tmplConf{}, cases, nil)
+		h.r.mockDB = &prMockDB{filtered: mocks}
+		h.r.mappingDB = &timelessMappingDB{
+			mapping: &models.Mapping{
+				TestSetID: "test-set-0",
+				Source:    models.MappingSourceKeployTest,
+				TestCases: []models.MappedTestCase{
+					{ID: t1.Name, Mocks: []models.MockEntry{{Name: "mock-shared", Kind: "Http"}, {Name: "mock-1", Kind: "Http"}}},
+					{ID: t2.Name, Mocks: []models.MockEntry{{Name: "mock-shared", Kind: "Http"}, {Name: "mock-2", Kind: "Http"}}},
+				},
+			},
+		}
+		instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+		t.Cleanup(func() { instr.mm.Close() })
+		instr.cases = cases
+		h.r.instrumentation = instr
+		h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+		h.run(t)
+
+		if !slices.Contains(h.r.exact.owned[t1.Name], "mock-shared") || !slices.Contains(h.r.exact.owned[t2.Name], "mock-shared") {
+			t.Fatalf("expected mock-shared assigned to both tests; t1=%v t2=%v", h.r.exact.owned[t1.Name], h.r.exact.owned[t2.Name])
+		}
+		for _, tc := range cases {
+			if res := h.result(t, tc.Name); res.Status != models.TestStatusPassed {
+				t.Fatalf("%s failed with shared timeless mapping: status=%s body=%q", tc.Name, res.Status, res.Res.Body)
+			}
+		}
+	})
 }

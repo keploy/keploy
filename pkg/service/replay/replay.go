@@ -3290,6 +3290,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if len(keployTestMappings) > 0 {
 				servingMappings = r.assignTimelessMocksFromFile(testSetID, testCases, servingMappings, keployTestMappings, workerScope, filtered, unfiltered)
 			}
+			if len(startupMockNames) > 0 {
+				workerScope = promoteTimelessStartupToWorker(servingMappings, workerScope, startupMockNames, filtered, unfiltered)
+			}
 			if !provenswitch.On() && fileUseMappingBased {
 				// Use the file's own tests: lists for dependency assertions
 				// (matching v3.8.9) while serving uses recorded windows.
@@ -3354,7 +3357,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// recorded ownership whole.
 			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
 			r.planOmittedTestCandidates(testSetID, testCases, servingMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
-			r.planTimelessPoolCandidates(testSetID, passThroughMockNames, fromWindows, keployTestMappings, skipped.windowed, filtered, unfiltered)
+			r.planTimelessPoolCandidates(testSetID, passThroughMockNames, fromWindows, recordedWith, servingMappings, keployTestMappings, skipped.windowed, filtered, unfiltered)
 			r.planOverlapCandidatesWithCounts(testSetID, testCases, passThroughMockNames, fromWindows, keployTestMappings, filtered, unfiltered)
 			if len(conf.Template) == 0 && len(conf.Secret) == 0 {
 				r.exact.order, r.exact.mainPass = passOrder(r.exact.orderOverlapTests(testCases))

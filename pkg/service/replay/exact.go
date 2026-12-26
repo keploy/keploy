@@ -164,10 +164,11 @@ type exactPlan struct {
 	// without removing them from pool or making them required.
 	omittedCands map[string][]string
 	// timelessCands holds unowned data-plane recordings without timestamps in
-	// recorded order when no mappings.yaml exists and all data-plane
-	// recordings of the set lack timestamps (timeless_mappings.go). Served via
-	// models.ExactServing.Concurrent without removing them from pool.
-	timelessCands []string
+	// recorded order when all data-plane recordings of the set lack timestamps
+	// (timeless_mappings.go). Served via models.ExactServing.Concurrent to
+	// tests not in timelessExcludedTests without removing them from pool.
+	timelessCands         []string
+	timelessExcludedTests map[string]bool
 	// overlap holds compact sorted window/mock spans for tests whose recorded
 	// windows overlapped (overlap_candidates.go), computing each test's shared
 	// candidates on demand without materializing O(W*M) maps at plan time.
@@ -575,7 +576,7 @@ func (p *exactPlan) stagedOrder() []string {
 // staging call (ExactServing.Owners), iterating tests in p.order first for
 // determinism. Returns nil when no test owns any mock.
 func (p *exactPlan) stagedOwners() map[string]string {
-	if p == nil || len(p.owned) == 0 {
+	if p == nil || (len(p.owned) == 0 && len(p.timelessCands) == 0) {
 		return nil
 	}
 	var owners map[string]string
@@ -607,6 +608,17 @@ func (p *exactPlan) stagedOwners() map[string]string {
 		sort.Strings(extra)
 		for _, t := range extra {
 			addTest(t)
+		}
+	}
+	for _, name := range p.timelessCands {
+		if name == "" {
+			continue
+		}
+		if owners == nil {
+			owners = make(map[string]string, len(p.timelessCands))
+		}
+		if _, exists := owners[name]; !exists {
+			owners[name] = ""
 		}
 	}
 	return owners
