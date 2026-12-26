@@ -8,12 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/config"
 	"go.uber.org/zap"
@@ -253,6 +256,87 @@ func TestNetstatReaderReopenOnErrorEOFAndNamespaceSwitch(t *testing.T) {
 
 func TestNetstatReaderLiveProcNetstatFreshnessAndZeroFDLeaks(t *testing.T) {
 	before := countOpenFDs(t)
+
+	// Prove the kept-open descriptor actually observes live counter changes
+	// between two reads on the SAME descriptor: open a loopback listener with
+	// backlog 0, overfill its accept queue without accepting, and assert the
+	// second read on the same netstatReader reports a strictly higher value.
+	{
+		var r netstatReader
+		v1, err := r.readPath("/proc/self/net/netstat", 1, 1)
+		if err != nil {
+			r.close()
+			t.Fatalf("initial live netstat read: %v", err)
+		}
+		lfd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+		if err != nil {
+			r.close()
+			t.Fatalf("socket: %v", err)
+		}
+		sa := &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}
+		if err := syscall.Bind(lfd, sa); err != nil {
+			_ = syscall.Close(lfd)
+			r.close()
+			t.Fatalf("bind: %v", err)
+		}
+		if err := syscall.Listen(lfd, 0); err != nil {
+			_ = syscall.Close(lfd)
+			r.close()
+			t.Fatalf("listen(backlog=0): %v", err)
+		}
+		boundSA, err := syscall.Getsockname(lfd)
+		if err != nil {
+			_ = syscall.Close(lfd)
+			r.close()
+			t.Fatalf("getsockname: %v", err)
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", boundSA.(*syscall.SockaddrInet4).Port)
+
+		// Dial enough concurrent loopback connections to overflow backlog=0
+		// without calling Accept, forcing kernel TcpExt ListenDrops to increment.
+		var conns []net.Conn
+		var dialMu sync.Mutex
+		var dialWG sync.WaitGroup
+		for i := 0; i < 16; i++ {
+			dialWG.Add(1)
+			go func() {
+				defer dialWG.Done()
+				c, dialErr := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+				if dialErr == nil {
+					dialMu.Lock()
+					conns = append(conns, c)
+					dialMu.Unlock()
+				}
+			}()
+		}
+		dialWG.Wait()
+
+		var v2 uint64
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for {
+			v2, err = r.readPath("/proc/self/net/netstat", 1, 1)
+			if err != nil {
+				for _, c := range conns {
+					_ = c.Close()
+				}
+				_ = syscall.Close(lfd)
+				r.close()
+				t.Fatalf("second live netstat read on same descriptor: %v", err)
+			}
+			if v2 > v1 || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		_ = syscall.Close(lfd)
+		r.close()
+		if v2 <= v1 {
+			t.Fatalf("kept-open netstatReader did not observe live ListenDrops increment on same descriptor: v1=%d v2=%d", v1, v2)
+		}
+	}
 
 	for cycle := 0; cycle < 50; cycle++ {
 		var r netstatReader
