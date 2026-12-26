@@ -1870,15 +1870,25 @@ func mysqlOutsideWriteBelongsToAnyTestSetWide(mockDb integrations.MockMemDb, m *
 		return !inPool
 	}
 	if tw, ok := rootDb.(integrations.TestWindows); ok && tw != nil {
+		checkedAny := false
 		if !m.Spec.ReqTimestampMock.IsZero() {
-			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known && inside {
-				return true
+			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known {
+				if inside {
+					return true
+				}
+				checkedAny = true
 			}
 		}
 		if !m.Spec.ResTimestampMock.IsZero() {
-			if inside, known := tw.InRecordedTestWindow(m.Spec.ResTimestampMock); known && inside {
-				return true
+			if inside, known := tw.InRecordedTestWindow(m.Spec.ResTimestampMock); known {
+				if inside {
+					return true
+				}
+				checkedAny = true
 			}
+		}
+		if checkedAny {
+			return false
 		}
 	}
 	if m.Spec.Metadata != nil && m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest {

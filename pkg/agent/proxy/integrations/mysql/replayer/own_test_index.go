@@ -1873,7 +1873,7 @@ func tryMySQLOwnTestIndexFastPath(
 		}
 		canEarlyReturn := appEarlyOK ||
 			unclearEarlyOK ||
-			(baseOpts.IndexIncomplete && len(longTextCands) == 0 && len(promotedDateCands) == 0)
+			(baseOpts.IndexIncomplete && v != dynamicval.VerdictUnclear && len(longTextCands) == 0 && len(promotedDateCands) == 0)
 		if authRank <= minAuthRank && canEarlyReturn && betterCand {
 			shape := sqlLogShape(sqlText)
 			if v == dynamicval.VerdictUnclear {
