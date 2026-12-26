@@ -85,6 +85,7 @@ type dynamicMatchCandidate struct {
 	hasNonDateOrTimeDiff    bool
 	hasMarkedNoiseExcuse    bool
 	workloadClaimDiffs      int
+	bodyReordered           bool
 	unclearField            string
 	unclearReason           string
 }
@@ -4579,6 +4580,7 @@ type dynamicEvalState struct {
 	colMatch                *httpWriteColMatcher
 	hasMarkedNoiseExcuse    bool
 	workloadClaimDiffs      int
+	bodyReordered           bool
 	unclearField            string
 	unclearReason           string
 	refusalReason           dynRefusalReason
@@ -6328,6 +6330,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		hasNonDateOrTimeDiff:    st.hasNonDateOrTimeDiff,
 		hasMarkedNoiseExcuse:    st.hasMarkedNoiseExcuse,
 		workloadClaimDiffs:      st.workloadClaimDiffs,
+		bodyReordered:           st.bodyReordered,
 		unclearField:            st.unclearField,
 		unclearReason:           st.unclearReason,
 	}, dynJudgeResult{kind: kind}
@@ -8147,6 +8150,9 @@ func (s *dynamicEvalState) evalFormValueSlice(path, key string, rvals, lvals []s
 }
 
 func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return false
+	}
 	rf, rerr := url.ParseQuery(recBody)
 	lf, lerr := url.ParseQuery(liveBody)
 	if rerr != nil || lerr != nil {
@@ -8159,6 +8165,88 @@ func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *str
 	if k != nil {
 		redacted = k.redactedFormKeys(recBody)
 	}
+	if hasNumberedFormGroups(rf, lf) {
+		probe := s.newBulkProbeState()
+		inOrderOK := probe.evalFormBodyInOrderCore(prefix, rf, lf, redacted, k, opts, bindings)
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return false
+		}
+		if inOrderOK {
+			if len(probe.fields) > 0 || len(probe.pairs) > 0 {
+				if rNon, lNon, exactOK := formNumberedGroupsExactEqualReordered(rf, lf); exactOK {
+					nonProbe := s.newBulkProbeState()
+					nonOK := (len(rNon) == 0 && len(lNon) == 0) ||
+						nonProbe.evalFormBodyInOrderCore(prefix, rNon, lNon, redacted, k, opts, bindings)
+					if s.ctx != nil && s.ctx.Err() != nil {
+						return false
+					}
+					if nonOK && (!nonProbe.anyUnclear || probe.anyUnclear) {
+						if len(rNon) > 0 || len(lNon) > 0 {
+							if !s.evalFormBodyInOrderCore(prefix, rNon, lNon, redacted, k, opts, bindings) {
+								return false
+							}
+						}
+						s.bodyReordered = true
+						if len(s.fields) == 0 {
+							s.addField(prefix, "reordered")
+						}
+						return true
+					}
+				}
+			}
+			if !probe.anyUnclear {
+				return s.evalFormBodyInOrder(prefix, rf, lf, redacted, k, opts, bindings)
+			}
+			reProbe := s.newBulkProbeState()
+			if reProbe.evalFormBodyNumberedGroups(prefix, rf, lf, redacted, k, opts, bindings) && !reProbe.anyUnclear {
+				return s.evalFormBodyNumberedGroups(prefix, rf, lf, redacted, k, opts, bindings)
+			}
+			if s.ctx != nil && s.ctx.Err() != nil {
+				return false
+			}
+			return s.evalFormBodyInOrder(prefix, rf, lf, redacted, k, opts, bindings)
+		}
+		if !s.evalFormBodyNumberedGroups(prefix, rf, lf, redacted, k, opts, bindings) {
+			if s.refusalReason == refuseNone {
+				if probe.refusalReason != refuseNone {
+					s.refusalReason = probe.refusalReason
+					s.refusalPlace = probe.refusalPlace
+				} else {
+					s.refuse(refuseDynamicValDifferent, prefix)
+				}
+			}
+			return false
+		}
+		return true
+	}
+	return s.evalFormBodyInOrder(prefix, rf, lf, redacted, k, opts, bindings)
+}
+
+func (s *dynamicEvalState) newBulkProbeState() *dynamicEvalState {
+	return &dynamicEvalState{
+		ctx:              s.ctx,
+		allowUnclear:     s.allowUnclear,
+		isWrite:          s.isWrite,
+		inPairProbe:      true,
+		piiMaskSlotsLeft: s.piiMaskSlotsLeft,
+		inNestedText:     s.inNestedText,
+		nestedJSONDepth:  s.nestedJSONDepth,
+		marks:            s.marks,
+		colMatch:         s.colMatch,
+	}
+}
+
+func (s *dynamicEvalState) evalFormBodyInOrder(prefix string, rf, lf url.Values, redacted map[string]bool, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if !s.evalFormBodyInOrderCore(prefix, rf, lf, redacted, k, opts, bindings) {
+		return false
+	}
+	if len(s.fields) == 0 {
+		s.addField(prefix, "reordered")
+	}
+	return true
+}
+
+func (s *dynamicEvalState) evalFormBodyInOrderCore(prefix string, rf, lf url.Values, redacted map[string]bool, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	names := make(map[string]bool, len(rf)+len(lf))
 	for key := range rf {
 		names[key] = true
@@ -8276,13 +8364,529 @@ func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *str
 			}
 		}
 	}
+	return true
+}
+
+const maxBulkReorderUnmatched = 64
+
+type numberedFormItem struct {
+	slot    int
+	slotKey string
+	fields  map[string][]string
+	rawKeys map[string]string
+}
+
+// parseNumberedFormKey splits a numbered form batch key such as
+// "PublishBatchRequestEntries.member.1.Message",
+// "SendMessageBatchRequestEntry.2.MessageBody", "Tag.1.Key", "Items.1", or
+// "line_items[0][price]" into (groupPrefix, slotNum, slotKey, suffix, ok).
+// The returned groupPrefix is tagged with its delimiter style ("\x00." vs
+// "\x00[") so dot- and bracket-delimited keys never collide in the same group.
+func parseNumberedFormKey(key string) (groupPrefix string, slotNum int, slotKey string, suffix string, ok bool) {
+	// 1) Dot-delimited numbered segment: <prefix>.<digits>[.<suffix>]
+	parts := strings.Split(key, ".")
+	if len(parts) >= 2 {
+		for i := 1; i < len(parts); i++ {
+			seg := parts[i]
+			if len(seg) == 0 || len(seg) > 6 || !isAllDigits(seg) {
+				continue
+			}
+			n, err := strconv.Atoi(seg)
+			if err != nil {
+				continue
+			}
+			grp := strings.Join(parts[:i], ".")
+			if grp == "" {
+				continue
+			}
+			suf := ""
+			if i+1 < len(parts) {
+				suf = strings.Join(parts[i+1:], ".")
+			}
+			return grp + "\x00.", n, seg, suf, true
+		}
+	}
+	// 2) Bracket-delimited numbered segment: <prefix>[<digits>]<suffix>,
+	// scanning across nested brackets such as order[line_items][0][price].
+	for pos := 0; pos < len(key); {
+		relLB := strings.IndexByte(key[pos:], '[')
+		if relLB < 0 {
+			break
+		}
+		lb := pos + relLB
+		relRB := strings.IndexByte(key[lb+1:], ']')
+		if relRB < 0 {
+			break
+		}
+		rb := lb + 1 + relRB
+		seg := key[lb+1 : rb]
+		if lb > 0 && len(seg) > 0 && len(seg) <= 6 && isAllDigits(seg) {
+			if n, err := strconv.Atoi(seg); err == nil {
+				return key[:lb] + "\x00[", n, seg, key[rb+1:], true
+			}
+		}
+		pos = rb + 1
+	}
+	return "", 0, "", "", false
+}
+
+func numberedGroupDisplayName(grp string) string {
+	if idx := strings.IndexByte(grp, 0); idx >= 0 {
+		return grp[:idx]
+	}
+	return grp
+}
+
+func collectNumberedFormGroups(form url.Values) (nonNumbered url.Values, groups map[string][]numberedFormItem, ok bool) {
+	type groupBuild struct {
+		bySlot map[string]*numberedFormItem
+	}
+	builds := make(map[string]*groupBuild)
+	keyParsed := make(map[string]struct {
+		grp     string
+		slotNum int
+		slotKey string
+		suf     string
+	})
+	for key := range form {
+		if grp, slotNum, slotKey, suf, parsed := parseNumberedFormKey(key); parsed {
+			gb := builds[grp]
+			if gb == nil {
+				gb = &groupBuild{bySlot: make(map[string]*numberedFormItem)}
+				builds[grp] = gb
+			}
+			item := gb.bySlot[slotKey]
+			if item == nil {
+				item = &numberedFormItem{
+					slot:    slotNum,
+					slotKey: slotKey,
+					fields:  make(map[string][]string),
+					rawKeys: make(map[string]string),
+				}
+				gb.bySlot[slotKey] = item
+			}
+			if _, dup := item.fields[suf]; dup {
+				return nil, nil, false
+			}
+			item.fields[suf] = form[key]
+			item.rawKeys[suf] = key
+			keyParsed[key] = struct {
+				grp     string
+				slotNum int
+				slotKey string
+				suf     string
+			}{grp, slotNum, slotKey, suf}
+		}
+	}
+	nonNumbered = make(url.Values)
+	groups = make(map[string][]numberedFormItem)
+	for grp, gb := range builds {
+		if len(gb.bySlot) < 2 {
+			continue
+		}
+		items := make([]numberedFormItem, 0, len(gb.bySlot))
+		for _, it := range gb.bySlot {
+			items = append(items, *it)
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].slot != items[j].slot {
+				return items[i].slot < items[j].slot
+			}
+			return items[i].slotKey < items[j].slotKey
+		})
+		groups[grp] = items
+	}
+	for key, vals := range form {
+		if p, parsed := keyParsed[key]; parsed {
+			if _, isGrp := groups[p.grp]; isGrp {
+				continue
+			}
+		}
+		nonNumbered[key] = vals
+	}
+	return nonNumbered, groups, true
+}
+
+func hasNumberedFormGroups(rf, lf url.Values) bool {
+	_, rg, rOK := collectNumberedFormGroups(rf)
+	if !rOK || len(rg) == 0 {
+		return false
+	}
+	_, lg, lOK := collectNumberedFormGroups(lf)
+	return lOK && len(lg) > 0
+}
+
+func formNumberedGroupsExactEqualReordered(rf, lf url.Values) (url.Values, url.Values, bool) {
+	rNon, rGroups, rOK := collectNumberedFormGroups(rf)
+	lNon, lGroups, lOK := collectNumberedFormGroups(lf)
+	if !rOK || !lOK || len(rGroups) == 0 || len(rGroups) != len(lGroups) {
+		return nil, nil, false
+	}
+	reordered := false
+	for grp, rItems := range rGroups {
+		lItems, exists := lGroups[grp]
+		if !exists || len(rItems) != len(lItems) {
+			return nil, nil, false
+		}
+		counts := make(map[string]int, len(lItems))
+		for i, it := range lItems {
+			key := numberedFormItemExactKey(it)
+			counts[key]++
+			if !reordered && (rItems[i].slotKey != it.slotKey || numberedFormItemExactKey(rItems[i]) != key) {
+				reordered = true
+			}
+		}
+		for _, it := range rItems {
+			key := numberedFormItemExactKey(it)
+			if counts[key] == 0 {
+				return nil, nil, false
+			}
+			counts[key]--
+		}
+	}
+	if !reordered {
+		return nil, nil, false
+	}
+	return rNon, lNon, true
+}
+
+func numberedFormItemExactKey(it numberedFormItem) string {
+	sufs := make([]string, 0, len(it.fields))
+	for suf := range it.fields {
+		sufs = append(sufs, suf)
+	}
+	sort.Strings(sufs)
+	var b strings.Builder
+	for _, suf := range sufs {
+		vals := append([]string(nil), it.fields[suf]...)
+		sort.Strings(vals)
+		b.WriteString(strconv.Itoa(len(suf)))
+		b.WriteByte(':')
+		b.WriteString(suf)
+		b.WriteByte('=')
+		b.WriteString(strconv.Itoa(len(vals)))
+		b.WriteByte('[')
+		for _, v := range vals {
+			b.WriteString(strconv.Itoa(len(v)))
+			b.WriteByte(':')
+			b.WriteString(v)
+			b.WriteByte(',')
+		}
+		b.WriteString("];")
+	}
+	return b.String()
+}
+
+func (s *dynamicEvalState) evalNumberedFormItemPair(
+	prefix string,
+	rItem, lItem numberedFormItem,
+	rf, lf url.Values,
+	redacted map[string]bool,
+	k *strictKnown,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+) bool {
+	sufs := make(map[string]bool, len(rItem.fields)+len(lItem.fields))
+	for suf := range rItem.fields {
+		sufs[suf] = true
+	}
+	for suf := range lItem.fields {
+		sufs[suf] = true
+	}
+	for _, suf := range sortedNames(sufs) {
+		rvals, inRec := rItem.fields[suf]
+		lvals, inLive := lItem.fields[suf]
+		rk := rItem.rawKeys[suf]
+		lk := lItem.rawKeys[suf]
+		keyForCheck := rk
+		if keyForCheck == "" {
+			keyForCheck = lk
+		}
+		if k != nil && ((inRec && k.n.body.Covers(rk, "", false)) || (!inRec && k.n.body.CoversAdded(lk))) {
+			continue
+		}
+		if !inLive {
+			if k != nil && len(rvals) == 1 && !k.guards(rk) {
+				if _, ok := envrewrite.MatchEmptied(k.envCtx, rvals[0]); ok {
+					continue
+				}
+			}
+			return s.refuse(refuseMissingOrExtraKey, prefix+"."+keyForCheck)
+		}
+		if !inRec {
+			return s.refuse(refuseMissingOrExtraKey, prefix+"."+keyForCheck)
+		}
+		path := prefix + "." + rk
+		if isStandaloneBareDayParam(rk, rvals, lvals, rf, lf) {
+			return s.refuse(refuseDynamicValDifferent, path)
+		}
+		if !s.evalFormValueSlice(path, rk, rvals, lvals, redacted, k, opts, bindings) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *dynamicEvalState) evalFormBodyNumberedGroups(
+	prefix string,
+	rf, lf url.Values,
+	redacted map[string]bool,
+	k *strictKnown,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+) bool {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return false
+	}
+	rNon, rGroups, rOK := collectNumberedFormGroups(rf)
+	lNon, lGroups, lOK := collectNumberedFormGroups(lf)
+	if !rOK || !lOK || len(rGroups) == 0 || len(rGroups) != len(lGroups) {
+		return false
+	}
+	grpNames := make([]string, 0, len(rGroups))
+	for grp := range rGroups {
+		grpNames = append(grpNames, grp)
+	}
+	sort.Strings(grpNames)
+	for _, grp := range grpNames {
+		if _, ok := lGroups[grp]; !ok {
+			return s.refuse(refuseMissingOrExtraKey, prefix+"."+numberedGroupDisplayName(grp))
+		}
+	}
+	if len(rNon) > 0 || len(lNon) > 0 {
+		if !s.evalFormBodyInOrderCore(prefix, rNon, lNon, redacted, k, opts, bindings) {
+			return false
+		}
+	}
+
+	for _, grp := range grpNames {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return false
+		}
+		dispGrp := numberedGroupDisplayName(grp)
+		rItems := rGroups[grp]
+		lItems := lGroups[grp]
+		if len(rItems) != len(lItems) {
+			return s.refuse(refuseItemCount, prefix+"."+dispGrp)
+		}
+		// Cancel exact-equal items 1-to-1 first.
+		liveByKey := make(map[string][]int, len(lItems))
+		for li, it := range lItems {
+			key := numberedFormItemExactKey(it)
+			liveByKey[key] = append(liveByKey[key], li)
+		}
+		matchedLive := make([]bool, len(lItems))
+		var unRec []int
+		for ri, it := range rItems {
+			key := numberedFormItemExactKey(it)
+			if idxs := liveByKey[key]; len(idxs) > 0 {
+				matchedLive[idxs[0]] = true
+				liveByKey[key] = idxs[1:]
+				continue
+			}
+			unRec = append(unRec, ri)
+		}
+		var unLive []int
+		for li := range lItems {
+			if !matchedLive[li] {
+				unLive = append(unLive, li)
+			}
+		}
+		if len(unRec) == 0 && len(unLive) == 0 {
+			continue
+		}
+		if len(unRec) != len(unLive) {
+			return s.refuse(refuseItemCount, prefix+"."+dispGrp)
+		}
+		if len(unRec) > maxBulkReorderUnmatched {
+			return false
+		}
+		if len(unRec) == 1 {
+			if !s.evalNumberedFormItemPair(prefix, rItems[unRec[0]], lItems[unLive[0]], rf, lf, redacted, k, opts, bindings) {
+				return false
+			}
+			continue
+		}
+		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
+		matchedEdges, status := matchBipartiteOutcomes(len(unRec), len(unLive), func(ri, lj int) dynMatchOutcome {
+			probe := s.newBulkProbeState()
+			if !probe.evalNumberedFormItemPair(prefix, rItems[unRec[ri]], lItems[unLive[lj]], rf, lf, redacted, k, opts, bindings) {
+				return dynMatchOutcome{}
+			}
+			return dynMatchOutcome{
+				matched:        true,
+				liveIdx:        lj,
+				rememberedHits: probe.boundHits,
+				anyUnclear:     probe.anyUnclear,
+				dynDiffs:       len(probe.fields),
+			}
+		}, canceled)
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return false
+		}
+		if status == bipartiteBudget {
+			return false
+		}
+		if status != bipartiteMatched {
+			return s.refuse(refuseDynamicValDifferent, prefix+"."+dispGrp)
+		}
+		for ri, rIdx := range unRec {
+			lIdx := unLive[matchedEdges[ri].liveIdx]
+			if !s.evalNumberedFormItemPair(prefix, rItems[rIdx], lItems[lIdx], rf, lf, redacted, k, opts, bindings) {
+				return false
+			}
+		}
+	}
+	s.bodyReordered = true
 	if len(s.fields) == 0 {
 		s.addField(prefix, "reordered")
 	}
 	return true
 }
 
+func (s *dynamicEvalState) evalNDJSONLine(linePrefix string, rLine, lLine []byte, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot, matchedAny *bool) bool {
+	if bytes.Equal(rLine, lLine) {
+		return true
+	}
+	rv, rok := decodeJSONDoc(rLine)
+	lv, lok := decodeJSONDoc(lLine)
+	if !rok && !lok {
+		if !s.evalPlainTextBody(linePrefix, rLine, lLine, opts, bindings) {
+			return false
+		}
+		*matchedAny = true
+		return true
+	}
+	if rok != lok {
+		return s.refuse(refusePathShape, linePrefix)
+	}
+	lineMatched := false
+	if !s.evalJSONValues(linePrefix, "", false, rv, lv, k, opts, bindings, &lineMatched) {
+		return false
+	}
+	if lineMatched {
+		*matchedAny = true
+	}
+	return true
+}
+
+func isBulkActionHeaderLine(line []byte) (takesDoc bool, ok bool) {
+	v, decOK := decodeJSONDoc(line)
+	if !decOK {
+		return false, false
+	}
+	m, isMap := v.(map[string]interface{})
+	if !isMap || len(m) != 1 {
+		return false, false
+	}
+	for k, val := range m {
+		if _, valIsMap := val.(map[string]interface{}); !valIsMap {
+			return false, false
+		}
+		switch k {
+		case "index", "create", "update":
+			return true, true
+		case "delete":
+			return false, true
+		default:
+			return false, false
+		}
+	}
+	return false, false
+}
+
+// groupNDJSONItems partitions NDJSON lines into logical items. When every line
+// follows Elasticsearch/OpenSearch _bulk framing (index/create/update action
+// line paired with its document line, or standalone delete action line), each
+// operation stays atomic; otherwise each line is a single item.
+func groupNDJSONItems(lines [][]byte) (items [][][]byte, isBulk bool) {
+	var bulkItems [][][]byte
+	validBulk := len(lines) > 0
+	for i := 0; i < len(lines); {
+		takesDoc, ok := isBulkActionHeaderLine(lines[i])
+		if !ok {
+			validBulk = false
+			break
+		}
+		if takesDoc {
+			if i+1 >= len(lines) {
+				validBulk = false
+				break
+			}
+			bulkItems = append(bulkItems, [][]byte{lines[i], lines[i+1]})
+			i += 2
+		} else {
+			bulkItems = append(bulkItems, [][]byte{lines[i]})
+			i++
+		}
+	}
+	if validBulk {
+		return bulkItems, true
+	}
+	single := make([][][]byte, len(lines))
+	for i, line := range lines {
+		single[i] = [][]byte{line}
+	}
+	return single, false
+}
+
+func ndjsonItemExactKey(item [][]byte) string {
+	var b strings.Builder
+	for i, line := range item {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		if v, ok := decodeJSONDoc(line); ok {
+			if canon, err := json.Marshal(v); err == nil {
+				b.Write(canon)
+				continue
+			}
+		}
+		b.Write(line)
+	}
+	return b.String()
+}
+
+func (s *dynamicEvalState) evalNDJSONItemPair(prefix string, itemIdx int, rItem, lItem [][]byte, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot, matchedAny *bool) bool {
+	if len(rItem) != len(lItem) {
+		return s.refuse(refusePathShape, prefix+"["+strconv.Itoa(itemIdx)+"]")
+	}
+	for sub := range rItem {
+		linePrefix := prefix + "[" + strconv.Itoa(itemIdx) + "]"
+		if len(rItem) > 1 {
+			linePrefix += "." + strconv.Itoa(sub)
+		}
+		if !s.evalNDJSONLine(linePrefix, rItem[sub], lItem[sub], k, opts, bindings, matchedAny) {
+			return false
+		}
+	}
+	return true
+}
+
+func ndjsonExactEqualReordered(rLines, lLines [][]byte) bool {
+	rItems, rBulk := groupNDJSONItems(rLines)
+	lItems, lBulk := groupNDJSONItems(lLines)
+	if rBulk != lBulk || len(rItems) != len(lItems) {
+		return false
+	}
+	counts := make(map[string]int, len(lItems))
+	for _, item := range lItems {
+		counts[ndjsonItemExactKey(item)]++
+	}
+	for _, item := range rItems {
+		key := ndjsonItemExactKey(item)
+		if counts[key] == 0 {
+			return false
+		}
+		counts[key]--
+	}
+	return true
+}
+
 func (s *dynamicEvalState) evalNDJSONBody(prefix string, recBytes, liveBytes []byte, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return false
+	}
 	splitNonEmpty := func(b []byte) [][]byte {
 		raw := bytes.Split(b, []byte{'\n'})
 		out := make([][]byte, 0, len(raw))
@@ -8302,33 +8906,174 @@ func (s *dynamicEvalState) evalNDJSONBody(prefix string, recBytes, liveBytes []b
 	if len(rLines) != len(lLines) {
 		return s.refuse(refuseItemCount, prefix)
 	}
-	matchedAny := false
-	for i := range rLines {
-		if bytes.Equal(rLines[i], lLines[i]) {
-			continue
-		}
-		rv, rok := decodeJSONDoc(rLines[i])
-		lv, lok := decodeJSONDoc(lLines[i])
-		linePrefix := prefix + "[" + strconv.Itoa(i) + "]"
-		if !rok && !lok {
-			if !s.evalPlainTextBody(linePrefix, rLines[i], lLines[i], opts, bindings) {
-				return false
+	// Fast in-order pass first.
+	evalInOrder := func(target *dynamicEvalState) (bool, bool) {
+		matchedAny := false
+		for i := range rLines {
+			linePrefix := prefix + "[" + strconv.Itoa(i) + "]"
+			if !target.evalNDJSONLine(linePrefix, rLines[i], lLines[i], k, opts, bindings, &matchedAny) {
+				return false, matchedAny
 			}
-			matchedAny = true
-			continue
 		}
-		if rok != lok {
-			return s.refuse(refusePathShape, linePrefix)
-		}
-		lineMatched := false
-		if !s.evalJSONValues(linePrefix, "", false, rv, lv, k, opts, bindings, &lineMatched) {
+		return true, matchedAny
+	}
+	if len(rLines) == 1 {
+		ok, matchedAny := evalInOrder(s)
+		if !ok {
 			return false
 		}
-		if lineMatched {
-			matchedAny = true
+		if !matchedAny && len(s.fields) == 0 {
+			s.addField(prefix, "reordered")
+		}
+		return true
+	}
+	probe := s.newBulkProbeState()
+	inOrderOK, _ := evalInOrder(probe)
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return false
+	}
+	if inOrderOK {
+		if (len(probe.fields) > 0 || len(probe.pairs) > 0) && ndjsonExactEqualReordered(rLines, lLines) {
+			s.bodyReordered = true
+			if len(s.fields) == 0 {
+				s.addField(prefix, "reordered")
+			}
+			return true
+		}
+		if !probe.anyUnclear {
+			ok, matchedAny := evalInOrder(s)
+			if !ok {
+				return false
+			}
+			if !matchedAny && len(s.fields) == 0 {
+				s.addField(prefix, "reordered")
+			}
+			return true
+		}
+		reProbe := s.newBulkProbeState()
+		if reProbe.evalNDJSONBodyReordered(prefix, rLines, lLines, k, opts, bindings) && !reProbe.anyUnclear {
+			return s.evalNDJSONBodyReordered(prefix, rLines, lLines, k, opts, bindings)
+		}
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return false
+		}
+		ok, matchedAny := evalInOrder(s)
+		if !ok {
+			return false
+		}
+		if !matchedAny && len(s.fields) == 0 {
+			s.addField(prefix, "reordered")
+		}
+		return true
+	}
+	if !s.evalNDJSONBodyReordered(prefix, rLines, lLines, k, opts, bindings) {
+		if s.refusalReason == refuseNone {
+			if probe.refusalReason != refuseNone {
+				s.refusalReason = probe.refusalReason
+				s.refusalPlace = probe.refusalPlace
+			} else {
+				s.refuse(refuseDynamicValDifferent, prefix)
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func (s *dynamicEvalState) evalNDJSONBodyReordered(prefix string, rLines, lLines [][]byte, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return false
+	}
+	// Reordered bulk fallback: group ES/OpenSearch _bulk action+doc pairs
+	// (or single lines for plain NDJSON), cancel exact-equal items first,
+	// and bipartite-match up to 64 remaining unmatched items.
+	rItems, rBulk := groupNDJSONItems(rLines)
+	lItems, lBulk := groupNDJSONItems(lLines)
+	if rBulk != lBulk || len(rItems) != len(lItems) {
+		return s.refuse(refusePathShape, prefix)
+	}
+	liveByKey := make(map[string][]int, len(lItems))
+	for li, item := range lItems {
+		key := ndjsonItemExactKey(item)
+		liveByKey[key] = append(liveByKey[key], li)
+	}
+	matchedLive := make([]bool, len(lItems))
+	var unRec []int
+	for ri, item := range rItems {
+		key := ndjsonItemExactKey(item)
+		if idxs := liveByKey[key]; len(idxs) > 0 {
+			matchedLive[idxs[0]] = true
+			liveByKey[key] = idxs[1:]
+			continue
+		}
+		unRec = append(unRec, ri)
+	}
+	var unLive []int
+	for li := range lItems {
+		if !matchedLive[li] {
+			unLive = append(unLive, li)
 		}
 	}
-	if !matchedAny {
+	if len(unRec) == 0 && len(unLive) == 0 {
+		s.bodyReordered = true
+		if len(s.fields) == 0 {
+			s.addField(prefix, "reordered")
+		}
+		return true
+	}
+	if len(unRec) != len(unLive) {
+		return s.refuse(refuseItemCount, prefix)
+	}
+	if len(unRec) > maxBulkReorderUnmatched {
+		return false
+	}
+	matchedAny := false
+	if len(unRec) == 1 {
+		if !s.evalNDJSONItemPair(prefix, unRec[0], rItems[unRec[0]], lItems[unLive[0]], k, opts, bindings, &matchedAny) {
+			return false
+		}
+		s.bodyReordered = true
+		if len(s.fields) == 0 {
+			s.addField(prefix, "reordered")
+		}
+		return true
+	}
+	canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
+	matchedEdges, status := matchBipartiteOutcomes(len(unRec), len(unLive), func(ri, lj int) dynMatchOutcome {
+		rIdx, lIdx := unRec[ri], unLive[lj]
+		if len(rItems[rIdx]) != len(lItems[lIdx]) {
+			return dynMatchOutcome{}
+		}
+		p := s.newBulkProbeState()
+		pMatched := false
+		if !p.evalNDJSONItemPair(prefix, rIdx, rItems[rIdx], lItems[lIdx], k, opts, bindings, &pMatched) {
+			return dynMatchOutcome{}
+		}
+		return dynMatchOutcome{
+			matched:        true,
+			liveIdx:        lj,
+			rememberedHits: p.boundHits,
+			anyUnclear:     p.anyUnclear,
+			dynDiffs:       len(p.fields),
+		}
+	}, canceled)
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return false
+	}
+	if status == bipartiteBudget {
+		return false
+	}
+	if status != bipartiteMatched {
+		return s.refuse(refuseDynamicValDifferent, prefix)
+	}
+	for ri, rIdx := range unRec {
+		lIdx := unLive[matchedEdges[ri].liveIdx]
+		if !s.evalNDJSONItemPair(prefix, rIdx, rItems[rIdx], lItems[lIdx], k, opts, bindings, &matchedAny) {
+			return false
+		}
+	}
+	s.bodyReordered = true
+	if len(s.fields) == 0 {
 		s.addField(prefix, "reordered")
 	}
 	return true
