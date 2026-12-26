@@ -1,0 +1,285 @@
+package integrations
+
+import (
+	"net/url"
+	"strings"
+	"sync"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/models"
+)
+
+type loginWallSlot struct{}
+
+type loginWallCacheKey struct {
+	kind  models.Kind
+	gen   uint64
+	sched *models.WindowSchedule
+}
+
+type loginWallCache struct {
+	mu      sync.Mutex
+	entries map[loginWallCacheKey]*models.LoginWallIndex
+}
+
+func (c *loginWallCache) reset() {
+	c.mu.Lock()
+	c.entries = nil
+	c.mu.Unlock()
+}
+
+func (c *loginWallCache) get(k loginWallCacheKey) (*models.LoginWallIndex, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return nil, false
+	}
+	idx, ok := c.entries[k]
+	return idx, ok
+}
+
+func (c *loginWallCache) set(k loginWallCacheKey, idx *models.LoginWallIndex) {
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[loginWallCacheKey]*models.LoginWallIndex, 4)
+	}
+	// Keep cache bounded per set (drop older generations/schedules).
+	if len(c.entries) >= 8 {
+		clear(c.entries)
+	}
+	c.entries[k] = idx
+	c.mu.Unlock()
+}
+
+type rootMockMemDbReader interface {
+	RootMockMemDb() MockMemDb
+}
+
+func rootMockDB(db MockMemDb) MockMemDb {
+	cur := db
+	for i := 0; i < 8 && cur != nil; i++ {
+		r, ok := cur.(rootMockMemDbReader)
+		if !ok {
+			break
+		}
+		next := r.RootMockMemDb()
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+func loginWallCacheFor(db MockMemDb) *loginWallCache {
+	if db == nil {
+		return nil
+	}
+	root := rootMockDB(db)
+	v, ok := Keep(root, loginWallSlot{}, func() any {
+		c := &loginWallCache{}
+		WhenRestaged(root, loginWallSlot{}, c.reset)
+		return c
+	})
+	if !ok {
+		return nil
+	}
+	c, _ := v.(*loginWallCache)
+	return c
+}
+
+func extractMockLoginWallFields(m *models.Mock, kind models.Kind) (host string, hdrs map[string]string, ok bool) {
+	if m == nil || m.Kind != kind {
+		return "", nil, false
+	}
+	switch kind {
+	case models.HTTP:
+		if m.Spec.HTTPReq == nil || len(m.Spec.HTTPReq.Header) == 0 {
+			return "", nil, false
+		}
+		if m.Spec.HTTPReq.URL != "" {
+			if u, err := url.Parse(m.Spec.HTTPReq.URL); err == nil && u.Host != "" {
+				host = u.Host
+			}
+		}
+		if host == "" {
+			for k, v := range m.Spec.HTTPReq.Header {
+				if strings.EqualFold(strings.TrimSpace(k), "host") && strings.TrimSpace(v) != "" {
+					host = v
+					break
+				}
+			}
+		}
+		return host, m.Spec.HTTPReq.Header, true
+	case models.HTTP2:
+		if m.Spec.HTTP2Req == nil || len(m.Spec.HTTP2Req.Headers) == 0 {
+			return "", nil, false
+		}
+		host = m.Spec.HTTP2Req.Authority
+		if host == "" {
+			for k, v := range m.Spec.HTTP2Req.Headers {
+				if strings.EqualFold(strings.TrimSpace(k), "host") && strings.TrimSpace(v) != "" {
+					host = v
+					break
+				}
+			}
+		}
+		return host, m.Spec.HTTP2Req.Headers, true
+	case models.GRPC_EXPORT:
+		if m.Spec.GRPCReq == nil || len(m.Spec.GRPCReq.Headers.OrdinaryHeaders) == 0 {
+			return "", nil, false
+		}
+		host = m.Spec.GRPCReq.Headers.PseudoHeaders[":authority"]
+		return host, m.Spec.GRPCReq.Headers.OrdinaryHeaders, true
+	default:
+		return "", nil, false
+	}
+}
+
+func addMockToLoginWallIndex(idx *models.LoginWallIndex, m *models.Mock, kind models.Kind) {
+	host, hdrs, ok := extractMockLoginWallFields(m, kind)
+	if !ok {
+		return
+	}
+	var isRedacted func(lowerHeader, rawVal string) bool
+	if len(m.Noise) > 0 {
+		nc := util.NewNoiseChecker(m.Noise)
+		isRedacted = func(_, rawVal string) bool {
+			return nc.IsNoisy(rawVal)
+		}
+	}
+	idx.AddRecording(host, m.Spec.ReqTimestampMock, hdrs, isRedacted)
+}
+
+// LoginWallIndexFor returns the shared per-set LoginWallIndex for kind
+// (HTTP/1.1, HTTP/2, or gRPC), computed once per staged set using
+// RangeAllRecordedSet (resident and spilled mocks) or RangeRecordedSet plus
+// RecordedWindowScheduleOf.
+//
+// When db implements neither full-set ranger (e.g. an in-memory unit-test
+// stub), LoginWallIndexFor builds an uncached index over fallbackPools so no
+// stale per-test subset is ever cached across tests.
+func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*models.Mock) *models.LoginWallIndex {
+	sched := RecordedWindowScheduleOf(db)
+	root := rootMockDB(db)
+	if sched == nil && root != nil && root != db {
+		sched = RecordedWindowScheduleOf(root)
+	}
+
+	gen, hasGen := RecordedSetGenOf(db)
+	if (!hasGen || gen == 0) && root != nil && root != db {
+		gen, hasGen = RecordedSetGenOf(root)
+	}
+	if !hasGen || gen == 0 {
+		if ep, ok := StagingEpochOf(db); ok && KeptGeneration(ep) {
+			gen = ep
+			hasGen = true
+		}
+	}
+	cache := loginWallCacheFor(db)
+	cacheKey := loginWallCacheKey{kind: kind, gen: gen, sched: sched}
+	if cache != nil && hasGen && KeptGeneration(gen) {
+		if cached, ok := cache.get(cacheKey); ok {
+			return cached
+		}
+	}
+
+	idx := models.NewLoginWallIndex(sched)
+	whole := false
+
+	// Prefer RangeAllRecordedSet (covers both resident and disk-spilled sets).
+	tryAll := func(target MockMemDb) bool {
+		if target == nil {
+			return false
+		}
+		ok, err := RangeAllRecordedSet(target, func(_ string, load func() (*models.Mock, error)) bool {
+			mk, lerr := load()
+			if lerr != nil || mk == nil || mk.Kind != kind {
+				return true
+			}
+			addMockToLoginWallIndex(idx, mk, kind)
+			return true
+		})
+		return err == nil && ok
+	}
+	tryKind := func(target MockMemDb) bool {
+		if target == nil {
+			return false
+		}
+		ok, err := RangeRecordedSet(target, kind, func(_ string, load func() (*models.Mock, error)) bool {
+			mk, lerr := load()
+			if lerr != nil || mk == nil {
+				return true
+			}
+			addMockToLoginWallIndex(idx, mk, kind)
+			return true
+		})
+		return err == nil && ok
+	}
+
+	if tryAll(db) || (root != db && tryAll(root)) {
+		whole = true
+	} else if tryKind(db) || (root != db && tryKind(root)) {
+		whole = true
+	}
+
+	if !whole {
+		for _, pool := range fallbackPools {
+			for _, mk := range pool {
+				addMockToLoginWallIndex(idx, mk, kind)
+			}
+		}
+		if db != nil {
+			if consumed, ok := ConsumedInCallView(db); ok {
+				for _, mk := range consumed {
+					addMockToLoginWallIndex(idx, mk, kind)
+				}
+			}
+		}
+		if root != nil && root != db {
+			if consumed, ok := ConsumedInCallView(root); ok {
+				for _, mk := range consumed {
+					addMockToLoginWallIndex(idx, mk, kind)
+				}
+			}
+		}
+		idx.Finalize()
+		return idx
+	}
+
+	idx.Finalize()
+	if cache != nil && hasGen && KeptGeneration(gen) {
+		cache.set(cacheKey, idx)
+	}
+	return idx
+}
+
+// LiveValueInInboundOrigin reports whether rawVal or normVal (or its bare
+// token after an auth scheme such as "Bearer ") stands in the open test's own
+// inbound request origin set.
+func LiveValueInInboundOrigin(db MockMemDb, rawVal, normVal string) bool {
+	if db == nil {
+		return false
+	}
+	ks, unread := InboundOriginOf(db)
+	if ks == nil || unread {
+		return false
+	}
+	check := func(s string) bool {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return false
+		}
+		if ks.Contains(s) {
+			return true
+		}
+		if sp := strings.IndexByte(s, ' '); sp > 0 && sp+1 < len(s) {
+			tok := strings.TrimSpace(s[sp+1:])
+			if tok != "" && ks.Contains(tok) {
+				return true
+			}
+		}
+		return false
+	}
+	return check(rawVal) || (normVal != rawVal && check(normVal))
+}

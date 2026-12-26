@@ -128,3 +128,19 @@ func AppClockNow(db MockMemDb, real time.Time) time.Time {
 	}
 	return real
 }
+
+// RecordedWindowScheduleReader is an optional MockMemDb capability returning
+// the immutable recorded test-window schedule for the current set (every
+// recorded test, selected or unselected), including under exact serving.
+type RecordedWindowScheduleReader interface {
+	RecordedWindowSchedule() *models.WindowSchedule
+}
+
+// RecordedWindowScheduleOf returns db's recorded test-window schedule when
+// implemented, or nil otherwise.
+func RecordedWindowScheduleOf(db MockMemDb) *models.WindowSchedule {
+	if r, ok := db.(RecordedWindowScheduleReader); ok {
+		return r.RecordedWindowSchedule()
+	}
+	return nil
+}
