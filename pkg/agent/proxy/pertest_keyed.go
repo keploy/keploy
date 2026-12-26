@@ -60,7 +60,18 @@ func (m *MockManager) rangePerTestMocksWithKeyIn(v *exactView, ix *integrations.
 	if !v.rangeUnansweredWithKey(ix, key, fn) {
 		return nil
 	}
-	for _, mk := range v.keepPerTest(v.shownOf(tree, ""), m.exactFromStartup(v, "")) {
+	if ix != nil && !tierReadsWalk.Load() && (v.kept == nil || v.kept.cur.Load() == nil) {
+		staged := v.shownKeyed(tree, ix, key)
+		teardown := m.exactFromStartupKeyed(v, ix, key)
+		for _, mk := range v.keepPerTest(staged, teardown) {
+			if !fn(mk) {
+				return nil
+			}
+		}
+		return nil
+	}
+	teardown, tdCursor, tdBG := m.exactFromStartupForPerTest(v, "")
+	for _, mk := range v.keepPerTestFromShown(v.shownOf(tree, ""), teardown, tdCursor, tdBG, false) {
 		if under(mk) && !fn(mk) {
 			return nil
 		}

@@ -355,7 +355,7 @@ func TestATierReadIsTheWalkOfEveryValueUnderRandomChanges(t *testing.T) {
 // the first read are in no later read, at the same generation.
 func TestATierReadSkipsAnEntryRemovedAtTheSameGeneration(t *testing.T) {
 	db, ms := shownTree(40)
-	v := &exactView{test: "T", worker: nameSet("m005")}
+	v := &exactView{test: "T", workerSrc: testWorkerSet(nameSet("m005"))}
 	if got := v.shownOf(db, ""); len(got) != 5 {
 		t.Fatalf("precondition: the view shows %d of the tree; want its 4 protocol-phase mocks and its worker-scope one", len(got))
 	}

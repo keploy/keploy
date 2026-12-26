@@ -261,27 +261,28 @@ type Agent struct {
 	// per-test boundaries. In record mode it collects the agent-clock window for
 	// each named test; in test (replay) mode it uses the CLI-supplied table to
 	// restrict the served pool to one test's mocks. All fields guarded by scopeMu.
-	scopeMu      sync.Mutex
-	workerOpen   map[scopeKey]time.Time // record: (worker PID, test name) -> begin time (agent clock)
-	scopeWindows []models.ScopeWindow   // record: closed per-test windows
-	scopeMeta    map[scopeKey]scopeMeta
-	givenBytes   int                            // record, proven switch: the bytes of the values the session's tests gave, held with their windows (MaxGivenBytesPerRecord)
-	scopeTable   map[string][]string            // replay: test name -> mock names (from mappings.yaml)
-	testBegins   map[string]time.Time           // replay: test name -> when it began in its recording (SetTestBegins)
-	testReal     map[string][]string            // replay: test name -> the mock.real destinations its recording lists (SetTestBegins)
-	testSeeds    map[string]string              // replay: test name -> the seed its recording kept for its browser (SetTestSeeds)
-	testCases    map[string][]models.ClientCase // replay: test name -> the requests its client test sent in its recording (SetTestCases)
-	testGiven    map[string][]models.GivenValue // replay, proven switch: test ID -> the values it gave when recorded; replaced with the scope table (SetScopeGiven)
-	testRepeats  map[string][]models.RepeatRead // replay, proven switch: test ID -> its repeated reads; replaced with the scope table (SetScopeRepeatReads)
-	testPool     []string                       // keploy test, proven switch: the set's pool, served between test cases (exact_proven.go)
-	testWorker   []models.MockEntry             // keploy test, proven switch: the set's worker scope, each mock with its place (exact_proven.go)
-	testReached  map[string]bool                // keploy test, proven switch: the set's test cases the run has reached since its staging, begun or passed over (exact_proven.go reachTest)
-	testReachAt  map[string]int                 // keploy test, proven switch: each reached test case's place in the order the run reached them (exact_proven.go)
-	testOrder    []string                       // keploy test, proven switch: the set's test cases in the order its run takes them up (models.ExactServing.Order)
-	testOrderAt  map[string]int                 // keploy test, proven switch: each test case's index in testOrder
-	testPassed   int                            // keploy test, proven switch: how many of testOrder, from its start, the run has passed (reachTest)
-	testBg       *testBackground                // keploy test, proven switch: the set's background under the background rules, nil for today's (exact_proven.go)
-	loadedMocks  int                            // replay: count of mocks stored, for /agent/mock/stats
+	scopeMu         sync.Mutex
+	workerOpen      map[scopeKey]time.Time // record: (worker PID, test name) -> begin time (agent clock)
+	scopeWindows    []models.ScopeWindow   // record: closed per-test windows
+	scopeMeta       map[scopeKey]scopeMeta
+	givenBytes      int                            // record, proven switch: the bytes of the values the session's tests gave, held with their windows (MaxGivenBytesPerRecord)
+	scopeTable      map[string][]string            // replay: test name -> mock names (from mappings.yaml)
+	testBegins      map[string]time.Time           // replay: test name -> when it began in its recording (SetTestBegins)
+	testReal        map[string][]string            // replay: test name -> the mock.real destinations its recording lists (SetTestBegins)
+	testSeeds       map[string]string              // replay: test name -> the seed its recording kept for its browser (SetTestSeeds)
+	testCases       map[string][]models.ClientCase // replay: test name -> the requests its client test sent in its recording (SetTestCases)
+	testGiven       map[string][]models.GivenValue // replay, proven switch: test ID -> the values it gave when recorded; replaced with the scope table (SetScopeGiven)
+	testRepeats     map[string][]models.RepeatRead // replay, proven switch: test ID -> its repeated reads; replaced with the scope table (SetScopeRepeatReads)
+	testPool        []string                       // keploy test, proven switch: the set's pool, served between test cases (exact_proven.go)
+	testWorker      []models.MockEntry             // keploy test, proven switch: the set's worker scope, each mock with its place (exact_proven.go)
+	testReached     map[string]bool                // keploy test, proven switch: the set's test cases the run has reached since its staging, begun or passed over (exact_proven.go reachTest)
+	testReachAt     map[string]int                 // keploy test, proven switch: each reached test case's place in the order the run reached them (exact_proven.go)
+	testOrder       []string                       // keploy test, proven switch: the set's test cases in the order its run takes them up (models.ExactServing.Order)
+	testOrderAt     map[string]int                 // keploy test, proven switch: each test case's index in testOrder
+	testPassed      int                            // keploy test, proven switch: how many of testOrder, from its start, the run has passed (reachTest)
+	testBg          *testBackground                // keploy test, proven switch: the set's background under the background rules, nil for today's (exact_proven.go)
+	testWorkerState *exactWorkerTracker            // keploy test, proven switch: incremental cumulative worker state for the current staging (exact_proven.go)
+	loadedMocks     int                            // replay: count of mocks stored, for /agent/mock/stats
 	// replay: the tests allowed to run (SetScopeGate); nil = every test runs.
 	// Cleared by resetScopeState.
 	gateRun    map[string]struct{}

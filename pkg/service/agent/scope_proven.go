@@ -885,7 +885,7 @@ func (a *Agent) SetScopePool(ctx context.Context, pool map[string][]string) erro
 }
 
 // pushMockReplayColdCacheOwners installs recording ownership, test order, and
-// worker-scope exclusions on the proxy for keploy mock replay with
+// worker-scope names on the proxy for keploy mock replay with
 // firstRecordedFirst=true so ColdCacheReadPool matches released ordering and
 // never rebuilds across test scope opens/closes.
 func (a *Agent) pushMockReplayColdCacheOwners() {
@@ -895,14 +895,17 @@ func (a *Agent) pushMockReplayColdCacheOwners() {
 	}
 	a.provenMu.Lock()
 	orderStarts := maps.Clone(a.proven.order.starts)
-	pool := make(map[string][]string, len(a.proven.pool))
+	pool := make(map[string][]string, len(a.proven.pool)+len(a.proven.worker))
 	for k, names := range a.proven.pool {
 		pool[k] = slices.Clone(names)
 	}
 	var workers []string
 	if len(a.proven.worker) > 0 {
 		seenW := make(map[string]struct{})
-		for _, ws := range a.proven.worker {
+		for k, ws := range a.proven.worker {
+			if len(ws) > 0 {
+				pool[k] = append(pool[k], ws...)
+			}
 			for _, w := range ws {
 				if w != "" {
 					if _, dup := seenW[w]; !dup {

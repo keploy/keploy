@@ -530,6 +530,17 @@ func (s instanceExact) ServeExactWorker(names []string) error {
 	return nil
 }
 
+func (s instanceExact) AddExactWorker(names, curatedReusable, ruleReusable []string) error {
+	m, err := s.mgr()
+	if err != nil {
+		return err
+	}
+	m.AddExactWorker(names, curatedReusable, ruleReusable)
+	return nil
+}
+
+var _ agent.ExactWorkerAdder = instanceExact{}
+
 func (s instanceExact) StageExactBackground(rules string) error {
 	m, err := s.mgr()
 	if err != nil {

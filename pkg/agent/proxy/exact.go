@@ -192,10 +192,12 @@ type exactView struct {
 	// derived mocks replace in it (models.ReplacedBy): the view never shows
 	// them, wherever they are staged, and every other view does.
 	sourcesReplaced map[string]struct{}
-	// worker is the set's worker-scope mocks the run has reached the place
-	// of, by name, as ServeExactWorker last said when the view was
+	// workerSrc is the set's worker-scope mocks the run has reached the place
+	// of, as ServeExactWorker / AddExactWorker last said when the view was
 	// installed: shown whether a test is open or not.
-	worker map[string]struct{}
+	workerSrc *reachedWorker
+	poolSrc   *poolSlice
+	bgPtr     *atomic.Pointer[backgroundInstall]
 	// skippedReads is, of worker, the reads keploy mock replay moved there
 	// from a test its gate skips (ServeExactWorkerSkipped): each also
 	// answers a call one more than the open test's own recordings of it.
@@ -245,10 +247,6 @@ type exactView struct {
 	// being staged (StageExactBackground until ServeExactBackground): a miss
 	// it refuses says so (stagingMissNote).
 	staging bool
-	// workerOrder is, under the background rules, each shown worker-scope mock's
-	// position in the order ServeExactWorker gave (its place's order, then
-	// delivering before idle, then recorded order).
-	workerOrder map[string]int
 	// piiMaskedServed is flipped to true once this test's view has served an
 	// answer carrying PII-masked values (models.MockHasPIIMaskedValues).
 	// Subsequent calls in the same test see integrations.ExactMatching(db) ==
@@ -532,8 +530,13 @@ func (v *exactView) cachedReusableUnion(kind models.Kind, s0, s1 []*models.Mock)
 }
 
 func (v *exactView) shownSliceMeta(s []*models.Mock) (matched, hasCursor bool) {
+	matched, hasCursor, _ = v.shownSliceMetaEntry(s)
+	return matched, hasCursor
+}
+
+func (v *exactView) shownSliceMetaEntry(s []*models.Mock) (matched, hasCursor bool, entry *treeShownEntry) {
 	if len(s) == 0 {
-		return false, false
+		return false, false, nil
 	}
 	p0 := &s[0]
 	n := len(s)
@@ -541,12 +544,13 @@ func (v *exactView) shownSliceMeta(s []*models.Mock) (matched, hasCursor bool) {
 	for _, se := range v.shown {
 		if se != nil && len(se.merged) == n && len(se.merged) > 0 && &se.merged[0] == p0 {
 			hc := se.hasCursor
+			ent := se.sharedEntry
 			v.shownMu.Unlock()
-			return true, hc
+			return true, hc, ent
 		}
 	}
 	v.shownMu.Unlock()
-	return false, true
+	return false, true, nil
 }
 
 func (v *exactView) hear(mk *models.Mock) {
@@ -702,10 +706,12 @@ type exactState struct {
 	// outside is what the calls made outside every test consumed in the
 	// current staging (outsideAnswers).
 	outside outsideAnswers
-	// worker is the worker scope's reachable mocks (ServeExactWorker), which
-	// each view installed after it shows, with their order in it: one value,
-	// so a view never pairs one call's set with another's order.
-	worker atomic.Pointer[reachedWorker]
+	// worker is the worker scope's reachable mocks (ServeExactWorker /
+	// AddExactWorker), which each view installed after it shows, with their
+	// order in it: one value, so a view never pairs one call's set with
+	// another's order. workerMu serializes writers updating worker.
+	workerMu sync.Mutex
+	worker   atomic.Pointer[reachedWorker]
 	// bg is the staged set's background under the background rules
 	// (ServeExactBackground), nil for today's (exact_background.go).
 	bg atomic.Pointer[backgroundState]
@@ -1096,16 +1102,57 @@ func (c *exactClaims) takenByOther(epoch uint64, name, test string, asCand bool)
 	return cl.shared
 }
 
-// reachedWorker is what ServeExactWorker last said: the worker-scope mocks
-// the run has reached, and each one's position in the order it gave; and
-// what ServeExactWorkerSkipped said of them: those that are a skipped test's
-// reads.
+// workerStore holds an append-only index of reached worker names shared across
+// cumulative ServeExactWorker / AddExactWorker snapshots. Readers holding an
+// older reachedWorker read under mu.RLock and treat only indices < limit as
+// present, so appending newly reached names never copies earlier entries and
+// never mutates what older views observe.
+type workerStore struct {
+	mu    sync.RWMutex
+	names []string
+	order map[string]int
+}
+
+// reachedWorker is what ServeExactWorker / AddExactWorker last said: the
+// worker-scope mocks the run has reached (names[:limit] in store), each one's
+// position in the order it gave (store.order[name] < limit), and the skipped /
+// reusable subsets.
 type reachedWorker struct {
-	set           map[string]struct{}
-	order         map[string]int
+	store         *workerStore
+	limit         int
 	skippedReads  map[string]struct{}
 	reusable      map[string]struct{}
 	reusableRules map[string]struct{}
+}
+
+func (w *reachedWorker) len() int {
+	if w == nil {
+		return 0
+	}
+	return w.limit
+}
+
+func (w *reachedWorker) has(name string) bool {
+	if w == nil || w.limit == 0 || w.store == nil {
+		return false
+	}
+	w.store.mu.RLock()
+	idx, ok := w.store.order[name]
+	w.store.mu.RUnlock()
+	return ok && idx < w.limit
+}
+
+func (w *reachedWorker) forEach(fn func(name string) bool) {
+	if w == nil || w.limit == 0 || w.store == nil {
+		return
+	}
+	w.store.mu.RLock()
+	for i := 0; i < w.limit; i++ {
+		if !fn(w.store.names[i]) {
+			break
+		}
+	}
+	w.store.mu.RUnlock()
 }
 
 // stagingNames is a set of mock names that belongs to one staging
@@ -1248,7 +1295,8 @@ type outsideState struct {
 	// trailUsed or deliveryUsed. Readers inspect the sync.Maps lock-free.
 	spendMu sync.Mutex
 	// spent holds the names consumed: the first consume of one wins.
-	spent sync.Map
+	spent  sync.Map
+	spentN atomic.Int64
 	// startupRestorable holds the names of reusable startup recordings
 	// consumed through DeleteStartupMock while no test was open, restored at
 	// the next test staging to match the released deleteStartupMockFrom rule.
@@ -1259,7 +1307,8 @@ type outsideState struct {
 	// not hide one there), and a view with no test open does not read it:
 	// outside every test the worker scope is served by the pool slice's
 	// rule (exactView.spentOutside).
-	inTests sync.Map
+	inTests  sync.Map
+	inTestsN atomic.Int64
 	// between holds the names of the worker scope's recordings a call read
 	// with no test open consumed, through any door, and betweenN counts
 	// them. It hides none: outside every window a worker: recording answers
@@ -1280,11 +1329,13 @@ type outsideState struct {
 	// first, then used cursor continuations oldest-last-used first, then used
 	// writes in recorded order (r1..rN), and used reads/unknowns latest-first
 	// so rN repeats.
-	windowUsed   sync.Map
-	windowUsedN  atomic.Int64
-	windowUseSeq atomic.Uint64
-	usedMu       sync.RWMutex
-	usedNames    map[string]struct{}
+	windowUsed       sync.Map
+	windowUsedN      atomic.Int64
+	windowUseSeq     atomic.Uint64
+	usedMu           sync.RWMutex
+	usedNames        map[string]struct{}
+	betweenNames     map[string]struct{}
+	keptBetweenNames map[string]struct{}
 	// unknownNoticed deduplicates the one-time warning emitted per staging
 	// epoch when a start-up/worker recording of unknown read/write class
 	// repeats its last answer inside a test.
@@ -1311,13 +1362,15 @@ type outsideState struct {
 	// staging, in a test's window or between tests, through any door: such a
 	// recording answers once per staging while it remains an answersOnce
 	// recording.
-	trailUsed sync.Map
+	trailUsed  sync.Map
+	trailUsedN atomic.Int64
 	// deliveryUsed holds the names of non-series broker message deliveries
 	// that answered once in the staging. Kept separate from trailUsed so a
 	// non-delivery once-series or trail recording that is later dropped from
 	// its series/trails (SetPoolSeries / SetPoolTrails) is not falsely hidden
 	// or refused, and without consulting staged snapshots on reads.
-	deliveryUsed sync.Map
+	deliveryUsed  sync.Map
+	deliveryUsedN atomic.Int64
 	// seriesRepeats counts, by series (poolSeries), the calls in the
 	// windows its last-placed recording answered again once every recording
 	// of the series had answered there (seriesIndex.againIn): each a
@@ -1360,6 +1413,104 @@ func (st *outsideState) unmarkWindowUsed(name string) {
 	st.usedMu.Unlock()
 }
 
+func (st *outsideState) markBetween(name string) bool {
+	st.usedMu.Lock()
+	_, was := st.between.LoadOrStore(name, true)
+	if !was {
+		st.betweenN.Add(1)
+		if st.betweenNames == nil {
+			st.betweenNames = make(map[string]struct{}, 64)
+		}
+		st.betweenNames[name] = struct{}{}
+	}
+	st.usedMu.Unlock()
+	return !was
+}
+
+func (st *outsideState) unmarkBetween(name string) {
+	st.usedMu.Lock()
+	if _, was := st.between.LoadAndDelete(name); was {
+		st.betweenN.Add(-1)
+		delete(st.betweenNames, name)
+	}
+	st.usedMu.Unlock()
+}
+
+func (st *outsideState) markKeptBetween(name string) bool {
+	st.usedMu.Lock()
+	_, was := st.keptBetween.LoadOrStore(name, true)
+	if !was {
+		st.keptBetweenN.Add(1)
+		if st.keptBetweenNames == nil {
+			st.keptBetweenNames = make(map[string]struct{}, 64)
+		}
+		st.keptBetweenNames[name] = struct{}{}
+	}
+	st.usedMu.Unlock()
+	return !was
+}
+
+func (st *outsideState) unmarkKeptBetween(name string) {
+	st.usedMu.Lock()
+	if _, was := st.keptBetween.LoadAndDelete(name); was {
+		st.keptBetweenN.Add(-1)
+		delete(st.keptBetweenNames, name)
+	}
+	st.usedMu.Unlock()
+}
+
+func (st *outsideState) markSpent(name string) {
+	if _, was := st.spent.LoadOrStore(name, true); !was {
+		st.spentN.Add(1)
+	}
+}
+
+func (st *outsideState) unmarkSpent(name string) bool {
+	if _, was := st.spent.LoadAndDelete(name); was {
+		st.spentN.Add(-1)
+		return true
+	}
+	return false
+}
+
+func (st *outsideState) markInTests(name string) bool {
+	_, already := st.inTests.LoadOrStore(name, true)
+	if !already {
+		st.inTestsN.Add(1)
+	}
+	return already
+}
+
+func (st *outsideState) unmarkInTests(name string) {
+	if _, was := st.inTests.LoadAndDelete(name); was {
+		st.inTestsN.Add(-1)
+	}
+}
+
+func (st *outsideState) markTrailUsed(name string) {
+	if _, was := st.trailUsed.LoadOrStore(name, true); !was {
+		st.trailUsedN.Add(1)
+	}
+}
+
+func (st *outsideState) unmarkTrailUsed(name string) {
+	if _, was := st.trailUsed.LoadAndDelete(name); was {
+		st.trailUsedN.Add(-1)
+	}
+}
+
+func (st *outsideState) markDeliveryUsed(name string) {
+	if _, was := st.deliveryUsed.LoadOrStore(name, true); !was {
+		st.deliveryUsedN.Add(1)
+	}
+}
+
+func (st *outsideState) unmarkDeliveryUsed(name string) {
+	if _, was := st.deliveryUsed.LoadAndDelete(name); was {
+		st.deliveryUsedN.Add(-1)
+	}
+}
+
 // markUsedAfterStart records name as consumed outside any test after the first
 // test opened. Caller holds st.spendMu.
 func (st *outsideState) markUsedAfterStart(name string) {
@@ -1384,22 +1535,22 @@ func (st *outsideState) anySpent() bool {
 	if st == nil {
 		return false
 	}
-	return syncMapNonEmpty(&st.inTests) ||
-		syncMapNonEmpty(&st.spent) ||
-		syncMapNonEmpty(&st.trailUsed) ||
-		syncMapNonEmpty(&st.deliveryUsed)
+	return st.inTestsN.Load() > 0 ||
+		st.spentN.Load() > 0 ||
+		st.trailUsedN.Load() > 0 ||
+		st.deliveryUsedN.Load() > 0
 }
 
 func outsideSpent(st *outsideState, series *seriesIndex, trails *map[string]string, name string, isWorker, windowed bool) bool {
 	if st == nil {
 		return false
 	}
-	if answersOnceIn(trails, series, name) {
+	if st.trailUsedN.Load() > 0 && answersOnceIn(trails, series, name) {
 		if _, used := st.trailUsed.Load(name); used {
 			return true
 		}
 	}
-	if !series.has(name) {
+	if st.deliveryUsedN.Load() > 0 && !series.has(name) {
 		if _, used := st.deliveryUsed.Load(name); used {
 			return true
 		}
@@ -1410,13 +1561,19 @@ func outsideSpent(st *outsideState, series *seriesIndex, trails *map[string]stri
 			// already spent above as answersOnce or a non-series delivery.
 			return false
 		}
-		if _, spent := st.inTests.Load(name); spent {
-			return !series.againIn(st, name)
+		if st.inTestsN.Load() > 0 {
+			if _, spent := st.inTests.Load(name); spent {
+				return !series.againIn(st, name)
+			}
 		}
 		return false
 	}
-	_, spent := st.spent.Load(name)
-	return spent
+	if st.spentN.Load() > 0 {
+		if _, spent := st.spent.Load(name); spent {
+			return true
+		}
+	}
+	return false
 }
 
 func (st *outsideState) lookupStaged(name string) *models.Mock {
@@ -1645,17 +1802,13 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 	if st := m.exact.outside.cur.Load(); st != nil {
 		st.spendMu.Lock()
 		for _, n := range names {
-			st.spent.Delete(n)
-			st.inTests.Delete(n)
-			st.trailUsed.Delete(n)
-			st.deliveryUsed.Delete(n)
-			if _, was := st.between.LoadAndDelete(n); was {
-				st.betweenN.Add(-1)
-			}
+			st.unmarkSpent(n)
+			st.unmarkInTests(n)
+			st.unmarkTrailUsed(n)
+			st.unmarkDeliveryUsed(n)
+			st.unmarkBetween(n)
 			st.unmarkWindowUsed(n)
-			if _, was := st.keptBetween.LoadAndDelete(n); was {
-				st.keptBetweenN.Add(-1)
-			}
+			st.unmarkKeptBetween(n)
 			if _, was := st.usedAfterStart.LoadAndDelete(n); was {
 				st.usedAfterStartN.Add(-1)
 			}
@@ -1747,18 +1900,18 @@ func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, doo
 		return exactRefused, false
 	}
 	if once {
-		st.trailUsed.Store(mk.Name, true)
+		st.markTrailUsed(mk.Name)
 	}
 	if deliv {
-		st.deliveryUsed.Store(mk.Name, true)
+		st.markDeliveryUsed(mk.Name)
 	}
 	firstWindow := false
 	if inTest {
-		if _, already := st.inTests.LoadOrStore(mk.Name, true); already {
+		if st.markInTests(mk.Name) {
 			st.countRepeat(series.of[mk.Name].id)
 		}
 	} else {
-		st.spent.Store(mk.Name, true)
+		st.markSpent(mk.Name)
 		if !atAppStart {
 			st.markUsedAfterStart(mk.Name)
 		}
@@ -1863,7 +2016,7 @@ func (m *MockManager) restoreStartupOutsideLocked() {
 		} else if answersOnceIn(trails, series, name) {
 			return true
 		}
-		if _, loaded := st.spent.LoadAndDelete(name); loaded {
+		if st.unmarkSpent(name) {
 			restored = append(restored, name)
 			if mk != nil && mk.Kind != "" {
 				if kinds == nil {
@@ -1922,14 +2075,12 @@ func (m *MockManager) checkOutsideKeeping(mk *models.Mock, atAppStart bool) (ver
 	return exactServed, func(advanceGapOrder bool) bool {
 		st.spendMu.Lock()
 		if once {
-			st.trailUsed.Store(name, true)
+			st.markTrailUsed(name)
 		}
 		if deliv {
-			st.deliveryUsed.Store(name, true)
+			st.markDeliveryUsed(name)
 		}
-		if _, was := st.keptBetween.LoadOrStore(name, true); !was {
-			st.keptBetweenN.Add(1)
-		}
+		st.markKeptBetween(name)
 		if !atAppStart {
 			st.markUsedAfterStart(name)
 		}
@@ -1941,10 +2092,7 @@ func (m *MockManager) checkOutsideKeeping(mk *models.Mock, atAppStart bool) (ver
 		}
 		firstBetween := false
 		if advanceGapOrder {
-			if _, was := st.between.LoadOrStore(name, true); !was {
-				st.betweenN.Add(1)
-				firstBetween = true
-			}
+			firstBetween = st.markBetween(name)
 		}
 		st.spendMu.Unlock()
 		return firstBetween
@@ -1985,15 +2133,12 @@ func (m *MockManager) consumeBetweenIn(mk *models.Mock, atAppStart bool) (verdic
 		return exactRefused, false, false
 	}
 	if once {
-		st.trailUsed.Store(mk.Name, true)
+		st.markTrailUsed(mk.Name)
 	}
 	if deliv {
-		st.deliveryUsed.Store(mk.Name, true)
+		st.markDeliveryUsed(mk.Name)
 	}
-	_, was := st.between.LoadOrStore(mk.Name, true)
-	if !was {
-		st.betweenN.Add(1)
-	}
+	firstBetween = st.markBetween(mk.Name)
 	if !atAppStart {
 		st.markUsedAfterStart(mk.Name)
 	}
@@ -2007,7 +2152,7 @@ func (m *MockManager) consumeBetweenIn(mk *models.Mock, atAppStart bool) (verdic
 		}
 	}
 	st.spendMu.Unlock()
-	return exactServed, !was, firstWindow
+	return exactServed, firstBetween, firstWindow
 }
 
 // bumpBetween moves the revisions for a consume between tests of one of the
@@ -2083,7 +2228,7 @@ func (o *outsideAnswers) anyUsedOutsideForOrder(epoch uint64) bool {
 	if st == nil || st.epoch != epoch {
 		return false
 	}
-	return st.betweenN.Load() > 0 || st.keptBetweenN.Load() > 0 || st.windowUsedN.Load() > 0 || st.usedAfterStartN.Load() > 0 || syncMapNonEmpty(&st.spent)
+	return st.betweenN.Load() > 0 || st.keptBetweenN.Load() > 0 || st.windowUsedN.Load() > 0 || st.usedAfterStartN.Load() > 0 || st.spentN.Load() > 0
 }
 
 func (o *outsideAnswers) usedOutsideForOrder(name string, epoch uint64) bool {
@@ -2201,11 +2346,19 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 			return in
 		}
 	}
+	var workerOrder map[string]int
+	var workerLimit int
+	if v.bg != nil && v.workerSrc != nil && v.workerSrc.limit > 0 && v.workerSrc.store != nil {
+		v.workerSrc.store.mu.RLock()
+		defer v.workerSrc.store.mu.RUnlock()
+		workerOrder = v.workerSrc.store.order
+		workerLimit = v.workerSrc.limit
+	}
 	earlier := func(a, b *models.Mock) bool {
-		if v.workerOrder != nil {
-			oa, okA := v.workerOrder[a.Name]
-			ob, okB := v.workerOrder[b.Name]
-			if okA && okB && oa != ob {
+		if workerLimit > 0 {
+			oa, okA := workerOrder[a.Name]
+			ob, okB := workerOrder[b.Name]
+			if okA && okB && oa < workerLimit && ob < workerLimit && oa != ob {
 				return oa < ob
 			}
 		}
@@ -2225,11 +2378,24 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 	var usedCursors []cursorEntry
 	var usedNonWrites []*models.Mock
 	var usedNames map[string]struct{}
+	var betweenNames map[string]struct{}
+	var keptBetweenNames map[string]struct{}
 	usedCapHint := 0
+	holdUsedRLock := false
 	if inTest {
 		st.usedMu.RLock()
+		holdUsedRLock = true
 		usedNames = st.usedNames
 		usedCapHint = int(st.windowUsedN.Load())
+	} else if hasBetween || hasKept {
+		st.usedMu.RLock()
+		holdUsedRLock = true
+		if hasBetween {
+			betweenNames = st.betweenNames
+		}
+		if hasKept {
+			keptBetweenNames = st.keptBetweenNames
+		}
 	}
 	for idx, mk := range in {
 		used := false
@@ -2245,11 +2411,11 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 					}
 				}
 			} else {
-				if hasBetween {
-					_, used = st.between.Load(mk.Name)
+				if len(betweenNames) > 0 {
+					_, used = betweenNames[mk.Name]
 				}
-				if !used && hasKept {
-					_, used = st.keptBetween.Load(mk.Name)
+				if !used && len(keptBetweenNames) > 0 {
+					_, used = keptBetweenNames[mk.Name]
 				}
 				if !used && len(claimed) > 0 {
 					_, used = claimed[mk.Name]
@@ -2310,7 +2476,7 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 			rest = append(rest, mk)
 		}
 	}
-	if inTest {
+	if holdUsedRLock {
 		st.usedMu.RUnlock()
 	}
 	if rest == nil {
@@ -2608,7 +2774,7 @@ func (m *MockManager) mappedToOtherTestInView(v *exactView, mockName string) boo
 		return false
 	}
 	if v != nil {
-		if _, isWorker := v.worker[mockName]; isWorker {
+		if v.isWorker(mockName) {
 			return false
 		}
 	}
@@ -5039,38 +5205,274 @@ func (m *MockManager) ServeExactWorkerReusableRules(names, curatedReusable, rule
 	m.setExactWorker(names, nil, curatedReusable, ruleReusable)
 }
 
-func (m *MockManager) setExactWorker(names, skipped, reusable, ruleReusable []string) {
+// ExactWorkerSnapshot returns a copy of the currently active worker-scope
+// names in recorded/background order plus the sorted curated-reusable and
+// rule-reusable subsets. Intended for verification and diagnostics.
+func (m *MockManager) ExactWorkerSnapshot() (names, reusable, ruleReusable []string) {
+	rw := m.exact.worker.Load()
+	if rw == nil || rw.limit == 0 || rw.store == nil {
+		return nil, nil, nil
+	}
+	rw.store.mu.RLock()
+	names = append(make([]string, 0, rw.limit), rw.store.names[:rw.limit]...)
+	rw.store.mu.RUnlock()
+	if len(rw.reusable) > 0 {
+		reusable = slices.Sorted(maps.Keys(rw.reusable))
+	}
+	if len(rw.reusableRules) > 0 {
+		ruleReusable = slices.Sorted(maps.Keys(rw.reusableRules))
+	}
+	return names, reusable, ruleReusable
+}
+
+// AddExactWorker appends newly reached worker-scope mocks onto the current
+// staging's cumulative worker store without re-allocating or copying previously
+// reached names.
+func (m *MockManager) AddExactWorker(names, curatedReusable, ruleReusable []string) {
+	if len(names) == 0 && len(curatedReusable) == 0 && len(ruleReusable) == 0 {
+		return
+	}
 	m.enableTierNameIndexes()
-	set := make(map[string]struct{}, len(names))
-	order := make(map[string]int, len(names))
+	m.exact.workerMu.Lock()
+	defer m.exact.workerMu.Unlock()
+
+	prev := m.exact.worker.Load()
+	var store *workerStore
+	prevLimit := 0
+	if prev != nil && prev.store != nil {
+		store = prev.store
+		prevLimit = prev.limit
+	}
+	if store == nil || prevLimit != len(store.names) {
+		store = &workerStore{
+			names: make([]string, 0, prevLimit+len(names)),
+			order: make(map[string]int, prevLimit+len(names)),
+		}
+		if prev != nil && prev.store != nil && prevLimit > 0 {
+			prev.store.mu.RLock()
+			for i := 0; i < prevLimit; i++ {
+				n := prev.store.names[i]
+				store.order[n] = len(store.names)
+				store.names = append(store.names, n)
+			}
+			prev.store.mu.RUnlock()
+		}
+	}
+
+	store.mu.Lock()
 	for _, n := range names {
 		if n == "" {
 			continue
 		}
-		if _, dup := set[n]; !dup {
-			order[n] = len(order)
-		}
-		set[n] = struct{}{}
-	}
-	reads := make(map[string]struct{}, len(skipped))
-	for _, n := range skipped {
-		if _, ok := set[n]; ok {
-			reads[n] = struct{}{}
+		if _, dup := store.order[n]; !dup {
+			store.order[n] = len(store.names)
+			store.names = append(store.names, n)
 		}
 	}
-	reus := make(map[string]struct{}, len(reusable))
-	for _, n := range reusable {
-		if _, ok := set[n]; ok {
-			reus[n] = struct{}{}
+	newLimit := len(store.names)
+	store.mu.Unlock()
+
+	extendSet := func(base map[string]struct{}, added []string) (map[string]struct{}, bool) {
+		if len(added) == 0 {
+			return base, false
+		}
+		var out map[string]struct{}
+		changed := false
+		store.mu.RLock()
+		for _, n := range added {
+			idx, ok := store.order[n]
+			if !ok || idx >= newLimit {
+				continue
+			}
+			if _, exists := base[n]; exists {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]struct{}, len(base)+len(added))
+				for k := range base {
+					out[k] = struct{}{}
+				}
+			}
+			out[n] = struct{}{}
+			changed = true
+		}
+		store.mu.RUnlock()
+		if !changed {
+			return base, false
+		}
+		return out, true
+	}
+
+	var prevSkipped, prevReus, prevRules map[string]struct{}
+	if prev != nil {
+		prevSkipped, prevReus, prevRules = prev.skippedReads, prev.reusable, prev.reusableRules
+	}
+	reus, reusChanged := extendSet(prevReus, curatedReusable)
+	rules, rulesChanged := extendSet(prevRules, ruleReusable)
+	if prev != nil && newLimit == prevLimit && !reusChanged && !rulesChanged {
+		return
+	}
+	m.exact.worker.Store(&reachedWorker{
+		store:         store,
+		limit:         newLimit,
+		skippedReads:  prevSkipped,
+		reusable:      reus,
+		reusableRules: rules,
+	})
+}
+
+func sameWorkerSetStore(m map[string]struct{}, names []string, order map[string]int, limit int) bool {
+	if len(m) == 0 && len(names) == 0 {
+		return true
+	}
+	var seen map[string]struct{}
+	for _, n := range names {
+		idx, ok := order[n]
+		if !ok || idx >= limit {
+			continue
+		}
+		if _, ok := m[n]; !ok {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, len(m))
+		}
+		seen[n] = struct{}{}
+	}
+	return len(seen) == len(m)
+}
+
+func filterWorkerSubset(names []string, order map[string]int, limit int) map[string]struct{} {
+	if len(names) == 0 || limit == 0 {
+		return nil
+	}
+	var out map[string]struct{}
+	for _, n := range names {
+		if idx, ok := order[n]; ok && idx < limit {
+			if out == nil {
+				out = make(map[string]struct{}, len(names))
+			}
+			out[n] = struct{}{}
 		}
 	}
-	rules := make(map[string]struct{}, len(ruleReusable))
-	for _, n := range ruleReusable {
-		if _, ok := set[n]; ok {
-			rules[n] = struct{}{}
+	return out
+}
+
+func (m *MockManager) setExactWorker(names, skipped, reusable, ruleReusable []string) {
+	m.enableTierNameIndexes()
+	m.exact.workerMu.Lock()
+	defer m.exact.workerMu.Unlock()
+
+	prev := m.exact.worker.Load()
+	if prev != nil && prev.store != nil && len(names) >= prev.limit && prev.limit == len(prev.store.names) {
+		prev.store.mu.RLock()
+		prefixMatch := true
+		for i := 0; i < prev.limit; i++ {
+			if prev.store.names[i] != names[i] {
+				prefixMatch = false
+				break
+			}
+		}
+		if prefixMatch && len(names) == prev.limit &&
+			sameWorkerSetStore(prev.skippedReads, skipped, prev.store.order, prev.limit) &&
+			sameWorkerSetStore(prev.reusable, reusable, prev.store.order, prev.limit) &&
+			sameWorkerSetStore(prev.reusableRules, ruleReusable, prev.store.order, prev.limit) {
+			prev.store.mu.RUnlock()
+			return
+		}
+		prev.store.mu.RUnlock()
+
+		if prefixMatch && prev.limit > 0 {
+			store := prev.store
+			store.mu.Lock()
+			for i := prev.limit; i < len(names); i++ {
+				n := names[i]
+				if n == "" {
+					continue
+				}
+				if _, dup := store.order[n]; !dup {
+					store.order[n] = len(store.names)
+					store.names = append(store.names, n)
+				}
+			}
+			newLimit := len(store.names)
+			var reads, reus, rules map[string]struct{}
+			if sameWorkerSetStore(prev.skippedReads, skipped, store.order, newLimit) {
+				reads = prev.skippedReads
+			} else {
+				reads = filterWorkerSubset(skipped, store.order, newLimit)
+			}
+			if sameWorkerSetStore(prev.reusable, reusable, store.order, newLimit) {
+				reus = prev.reusable
+			} else {
+				reus = filterWorkerSubset(reusable, store.order, newLimit)
+			}
+			if sameWorkerSetStore(prev.reusableRules, ruleReusable, store.order, newLimit) {
+				rules = prev.reusableRules
+			} else {
+				rules = filterWorkerSubset(ruleReusable, store.order, newLimit)
+			}
+			store.mu.Unlock()
+			if newLimit == prev.limit &&
+				maps.Equal(prev.skippedReads, reads) &&
+				maps.Equal(prev.reusable, reus) &&
+				maps.Equal(prev.reusableRules, rules) {
+				return
+			}
+			m.exact.worker.Store(&reachedWorker{
+				store:         store,
+				limit:         newLimit,
+				skippedReads:  reads,
+				reusable:      reus,
+				reusableRules: rules,
+			})
+			return
 		}
 	}
-	m.exact.worker.Store(&reachedWorker{set: set, order: order, skippedReads: reads, reusable: reus, reusableRules: rules})
+
+	if len(names) == 0 {
+		if prev == nil || prev.limit == 0 {
+			return
+		}
+		m.exact.worker.Store(&reachedWorker{})
+		return
+	}
+
+	store := &workerStore{
+		names: make([]string, 0, len(names)),
+		order: make(map[string]int, len(names)),
+	}
+	for _, n := range names {
+		if n == "" {
+			continue
+		}
+		if _, dup := store.order[n]; !dup {
+			store.order[n] = len(store.names)
+			store.names = append(store.names, n)
+		}
+	}
+	limit := len(store.names)
+	reads := filterWorkerSubset(skipped, store.order, limit)
+	reus := filterWorkerSubset(reusable, store.order, limit)
+	rules := filterWorkerSubset(ruleReusable, store.order, limit)
+	if prev != nil && prev.limit == limit && prev.store != nil {
+		prev.store.mu.RLock()
+		sameNames := limit == len(prev.store.names) && slices.Equal(prev.store.names, store.names)
+		prev.store.mu.RUnlock()
+		if sameNames &&
+			maps.Equal(prev.skippedReads, reads) &&
+			maps.Equal(prev.reusable, reus) &&
+			maps.Equal(prev.reusableRules, rules) {
+			return
+		}
+	}
+	m.exact.worker.Store(&reachedWorker{
+		store:         store,
+		limit:         limit,
+		skippedReads:  reads,
+		reusable:      reus,
+		reusableRules: rules,
+	})
 }
 
 // installExact makes v the view, then tells every parser that keeps an index
@@ -5096,13 +5498,17 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	v.claims = &m.exact.claims
 	v.series = &m.exact.poolSeries
 	v.startupCutoffFn = m.StartupCutoff
+	v.bgPtr = &m.background
 	if v.test == "" {
 		v.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(m.stagingEpoch.Load())
 		key := v.poolKey
 		m.exact.poolCursor.Store(&key)
-		if last := m.exact.lastPool.Load(); last == nil || !maps.Equal(last.names, v.pool) {
-			m.exact.lastPool.Store(&poolSlice{names: v.pool})
+		last := m.exact.lastPool.Load()
+		if last == nil || !maps.Equal(last.names, v.pool) {
+			last = &poolSlice{names: v.pool}
+			m.exact.lastPool.Store(last)
 		}
+		v.poolSrc = last
 	} else if v.poolKey == "" {
 		if p := m.exact.poolCursor.Load(); p != nil {
 			v.poolKey = *p
@@ -5116,8 +5522,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		v.declared = m.exact.lastPool.Load()
 	}
 	w := m.exact.worker.Load()
+	v.workerSrc = w
 	if w != nil {
-		v.worker, v.skippedReads, v.reusableWorker, v.reusableWorkerRules = w.set, w.skippedReads, w.reusable, w.reusableRules
+		v.skippedReads, v.reusableWorker, v.reusableWorkerRules = w.skippedReads, w.reusable, w.reusableRules
 	}
 	// A test's view is never a staging's: a test opens once its set is staged.
 	v.staging = v.test == "" && m.exact.staging.Load()
@@ -5126,9 +5533,6 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	// servedBackground decides whether the view serves them.
 	if bg, _ := m.servedBackground(v); bg != nil {
 		v.bg = bg
-		if w != nil {
-			v.workerOrder = w.order
-		}
 	}
 	// The generation moves, and the learn tracker's open test is bound to a
 	// test's view, before the view is visible: holding the round lock, which
@@ -5151,9 +5555,16 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	if psp := v.preSendPool; psp != nil {
 		psp.outside, psp.epoch, psp.kept, psp.trails = v.outside, v.epoch, v.kept, v.trails
 		psp.series, psp.startupCutoffFn = v.series, v.startupCutoffFn
+		psp.bgPtr = v.bgPtr
 		psp.declared = v.declared
-		psp.worker, psp.skippedReads, psp.reusableWorker, psp.reusableWorkerRules = v.worker, v.skippedReads, v.reusableWorker, v.reusableWorkerRules
-		psp.bg, psp.workerOrder = v.bg, v.workerOrder
+		psp.workerSrc = v.workerSrc
+		psp.skippedReads, psp.reusableWorker, psp.reusableWorkerRules = v.skippedReads, v.reusableWorker, v.reusableWorkerRules
+		if len(psp.pool) > 0 {
+			if last := m.exact.lastPool.Load(); last != nil && maps.Equal(last.names, psp.pool) {
+				psp.poolSrc = last
+			}
+		}
+		psp.bg = v.bg
 		psp.round, psp.installed = v.round, v.installed
 		psp.scope, psp.scoped = v.scope, v.scoped
 		psp.atAppStart = !wasFired
@@ -6039,10 +6450,20 @@ func (v *exactView) spendsAsPool(mk *models.Mock) bool {
 }
 
 // isWorker reports whether name is one of the set's worker-scope mocks the
-// view shows (ServeExactWorker).
+// view shows (ServeExactWorker / AddExactWorker).
 func (v *exactView) isWorker(name string) bool {
-	_, ok := v.worker[name]
-	return ok
+	return v.workerSrc.has(name)
+}
+
+func (v *exactView) workerCount() int {
+	return v.workerSrc.len()
+}
+
+func (v *exactView) workerHasFn() func(string) bool {
+	if v == nil || v.workerSrc == nil || v.workerSrc.limit == 0 {
+		return nil
+	}
+	return v.workerSrc.has
 }
 
 // isSkippedRead reports whether name is one of the worker-scope mocks the
@@ -6214,9 +6635,14 @@ func (v *exactView) backgroundOrder(out, in []*models.Mock, show func(*models.Mo
 			pool = append(pool, l)
 		}
 	}
-	sort.SliceStable(worker, func(i, j int) bool {
-		return v.workerOrder[worker[i].Name] < v.workerOrder[worker[j].Name]
-	})
+	if len(worker) > 1 && v.workerSrc != nil && v.workerSrc.limit > 0 && v.workerSrc.store != nil {
+		v.workerSrc.store.mu.RLock()
+		order := v.workerSrc.store.order
+		sort.SliceStable(worker, func(i, j int) bool {
+			return order[worker[i].Name] < order[worker[j].Name]
+		})
+		v.workerSrc.store.mu.RUnlock()
+	}
 	cutoff := v.effectiveStartupCutoff()
 	isPre := func(mk *models.Mock) bool {
 		if cutoff.IsZero() {
@@ -6285,6 +6711,103 @@ func (v *exactView) keepPerTest(staged, teardown []*models.Mock) []*models.Mock 
 	return v.keep(all)
 }
 
+// keepPerTestFromShown is keepPerTest when staged and teardown already come
+// from shownOf / shownWorkerDataOf (so every element already passed
+// showsStatic): it checks only dynamic per-test state (spent, outsideSpent,
+// kept learning, and used-last ordering) without re-evaluating IsProtocolPhase
+// or showsStatic on every element.
+func (v *exactView) keepPerTestFromShown(staged, teardown []*models.Mock, teardownHasCursor, teardownBGOrdered, cloneForCaller bool) []*models.Mock {
+	if len(staged) == 0 && len(teardown) == 0 {
+		return nil
+	}
+	if tierReadsWalk.Load() {
+		return v.keepPerTest(staged, teardown)
+	}
+	// When background rules are active, only the worker-only startup path
+	// (len(staged)==0 && teardownBGOrdered) is pre-ordered in backgroundOrder.
+	if v.bg != nil && (len(staged) != 0 || !teardownBGOrdered) {
+		return v.keepPerTest(staged, teardown)
+	}
+	var all []*models.Mock
+	mayHaveCursor := true
+	switch {
+	case len(staged) == 0:
+		all = teardown
+		mayHaveCursor = teardownHasCursor
+	case len(teardown) == 0:
+		all = staged
+		if ok, hc := v.shownSliceMeta(staged); ok {
+			mayHaveCursor = hc
+		}
+	default:
+		all = append(append(make([]*models.Mock, 0, len(staged)+len(teardown)), staged...), teardown...)
+		if ok, hc := v.shownSliceMeta(staged); ok {
+			mayHaveCursor = hc || teardownHasCursor
+		}
+	}
+	viewNarrowed.Add(uint64(len(all)))
+	spentMapN := v.spentMapN.Load()
+	hasSpent := spentMapN > 0 || syncMapNonEmpty(&v.spent)
+	useSpentMap := spentMapN > 0
+	var st *outsideState
+	if v.outside != nil && v.epoch != nil {
+		if cur := v.outside.cur.Load(); cur != nil && cur.epoch == v.epoch.Load() {
+			st = cur
+		}
+	}
+	hasOutsideSpent := st.anySpent()
+	hasLearned := v.kept != nil && v.kept.cur.Load() != nil
+	if !hasSpent && !hasOutsideSpent && !hasLearned {
+		res := v.orderUsedLastWithCursorHint(all, false, mayHaveCursor)
+		if cloneForCaller && len(res) > 0 && ((len(staged) > 0 && &res[0] == &staged[0]) || (len(teardown) > 0 && &res[0] == &teardown[0])) {
+			cp := make([]*models.Mock, len(res))
+			copy(cp, res)
+			return cp
+		}
+		return res
+	}
+	windowed := v.test != ""
+	var series *seriesIndex
+	var trails *map[string]string
+	if hasOutsideSpent {
+		if v.series != nil {
+			series = v.series.Load()
+		}
+		if v.trails != nil {
+			trails = v.trails.Load()
+		}
+	}
+	out := make([]*models.Mock, 0, len(all))
+	if useSpentMap {
+		v.spentMu.RLock()
+	}
+	for _, mk := range all {
+		if mk == nil {
+			continue
+		}
+		if hasSpent {
+			if useSpentMap {
+				if _, spent := v.spentNames[mk.Name]; spent {
+					continue
+				}
+			} else if v.spentIn(mk.Name) {
+				continue
+			}
+		}
+		if hasOutsideSpent && outsideSpent(st, series, trails, mk.Name, v.isWorker(mk.Name) || (windowed && v.bg.inPool(mk.Name)), windowed) {
+			continue
+		}
+		if hasLearned {
+			mk = v.learned(mk)
+		}
+		out = append(out, mk)
+	}
+	if useSpentMap {
+		v.spentMu.RUnlock()
+	}
+	return v.orderUsedLastWithCursorHint(out, false, mayHaveCursor)
+}
+
 // afterTests reports whether a per-test read in v reads the set's teardown
 // recordings too (perTest): while no test is open, once the first test fired.
 func (v *exactView) afterTests(fired bool) bool { return v.test == "" && fired }
@@ -6305,6 +6828,13 @@ func (m *MockManager) teardown(key string, startup []*models.Mock) []*models.Moc
 	if on == nil {
 		return nil
 	}
+	return m.teardownWithOn(on, startup)
+}
+
+func (m *MockManager) teardownWithOn(on func(clock string) func(time.Time) bool, startup []*models.Mock) []*models.Mock {
+	if on == nil {
+		return nil
+	}
 	viewNarrowed.Add(uint64(len(startup)))
 	var out []*models.Mock
 	for _, mk := range startup {
@@ -6316,6 +6846,23 @@ func (m *MockManager) teardown(key string, startup []*models.Mock) []*models.Moc
 		}
 	}
 	return out
+}
+
+func (m *MockManager) teardownKeyAndOn(key string) (treeAfterTestsKey, func(clock string) func(time.Time) bool) {
+	pool := m.exact.poolNames.Load()
+	proven := provenswitch.ExactMatching()
+	if pool == nil {
+		s := m.testWindows.Load()
+		if s.Len() == 0 {
+			return treeAfterTestsKey{}, nil
+		}
+		return treeAfterTestsKey{windows: s, proven: proven}, func(string) func(time.Time) bool { return s.After }
+	}
+	b := m.teardownBoundFor(key, pool)
+	if b == nil {
+		return treeAfterTestsKey{}, nil
+	}
+	return treeAfterTestsKey{bound: b, proven: proven}, b.on()
 }
 
 // teardownAfter is what tells a request sent after every test of the set's
@@ -6428,6 +6975,14 @@ func (m *MockManager) teardownBy(key string) func(clock string) func(time.Time) 
 		}
 		return nil
 	}
+	b := m.teardownBoundFor(key, pool)
+	if b == nil {
+		return nil
+	}
+	return b.on()
+}
+
+func (m *MockManager) teardownBoundFor(key string, pool *map[string]struct{}) *teardownBound {
 	owners := m.exact.poolOwners.Load()
 	tests := m.exact.poolTests.Load()
 	// The generation first, then the trees (the revision's sample-read-install
@@ -6440,7 +6995,7 @@ func (m *MockManager) teardownBy(key string) func(clock string) func(time.Time) 
 	rev := m.StagingGeneration()
 	times := m.exact.times.Load()
 	if c := m.exact.teardownLast.Load(); c != nil && c.rev == rev && c.pool == pool && c.owners == owners && c.tests == tests && c.times == times && c.key == key {
-		return c.on()
+		return c
 	}
 	b := &teardownBound{rev: rev, pool: pool, owners: owners, tests: tests, times: times, key: key}
 	runs := newRunClocks(tests)
@@ -6490,7 +7045,7 @@ func (m *MockManager) teardownBy(key string) func(clock string) func(time.Time) 
 	}
 	runs.addTo(b)
 	m.exact.teardownLast.Store(b)
-	return b.on()
+	return b
 }
 
 // runClocks tells, under keploy mock replay, the run of a test's recording
@@ -6668,7 +7223,19 @@ func (b *teardownBound) after(clock string) func(time.Time) bool {
 // exactPerTest is v's per-test read of staged, of kind (exactView.perTest),
 // with the startup tree's recordings of kind the read takes (exactFromStartup).
 func (m *MockManager) exactPerTest(v *exactView, kind models.Kind, staged []*models.Mock) []*models.Mock {
-	return v.perTest(kind, staged, m.exactFromStartup(v, kind))
+	if tierReadsWalk.Load() {
+		return v.perTest(kind, staged, m.exactFromStartup(v, kind))
+	}
+	teardown, tdCursor, tdBG := m.exactFromStartupForPerTest(v, kind)
+	own := v.unanswered(kind)
+	rest := v.keepPerTestFromShown(staged, teardown, tdCursor, tdBG, len(own) == 0)
+	if len(rest) == 0 {
+		return own
+	}
+	if len(own) == 0 {
+		return rest
+	}
+	return append(own, rest...)
 }
 
 // exactFromStartup is what v's per-test read of kind takes of the startup
@@ -6678,8 +7245,41 @@ func (m *MockManager) exactFromStartup(v *exactView, kind models.Kind) []*models
 	if v.test == "" && !v.afterTests(fired) {
 		return nil
 	}
+	if v.test != "" && !tierReadsWalk.Load() {
+		w, _, _ := v.shownWorkerDataOf(m.startupTree(), kind, false)
+		return w
+	}
 	// What the view shows of the startup tier: perTest keeps only those.
 	return m.perTestFromStartup(v, v.shownOf(m.startupTree(), kind), fired)
+}
+
+// exactFromStartupForPerTest is exactFromStartup returning cursor and
+// backgroundOrder metadata so keepPerTestFromShown avoids redundant passes.
+func (m *MockManager) exactFromStartupForPerTest(v *exactView, kind models.Kind) (mocks []*models.Mock, hasCursor, bgOrdered bool) {
+	fired := m.exact.fired.Load()
+	if v.test == "" && !v.afterTests(fired) {
+		return nil, false, false
+	}
+	if !tierReadsWalk.Load() {
+		if v.test != "" {
+			return v.shownWorkerDataOf(m.startupTree(), kind, v.bg != nil)
+		}
+		if res, hc, ok := m.shownAfterTestsOf(v, m.startupTree(), kind); ok {
+			return res, hc, false
+		}
+	}
+	return m.perTestFromStartup(v, v.shownOf(m.startupTree(), kind), fired), true, false
+}
+
+func (m *MockManager) exactFromStartupKeyed(v *exactView, ix *integrations.MockIndex, key string) []*models.Mock {
+	fired := m.exact.fired.Load()
+	if v.test == "" && !v.afterTests(fired) {
+		return nil
+	}
+	if v.test != "" {
+		return v.shownWorkerDataKeyed(m.startupTree(), ix, key)
+	}
+	return m.perTestFromStartup(v, v.shownKeyed(m.startupTree(), ix, key), fired)
 }
 
 // perTestFromStartup is what a per-test read in v takes of startup (what v
@@ -6749,7 +7349,8 @@ func (m *MockManager) rangeExactPerTest(v *exactView, kind models.Kind, tree *Tr
 	if !v.rangeUnanswered(kind, false, fn) {
 		return
 	}
-	for _, mk := range v.keepPerTest(v.shownOf(tree, kind), m.exactFromStartup(v, kind)) {
+	teardown, tdCursor, tdBG := m.exactFromStartupForPerTest(v, kind)
+	for _, mk := range v.keepPerTestFromShown(v.shownOf(tree, kind), teardown, tdCursor, tdBG, false) {
 		if !fn(mk) {
 			return
 		}
@@ -6777,7 +7378,7 @@ func (v *exactView) reusableWith(kind models.Kind, out []*models.Mock, show func
 }
 
 func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show func(*models.Mock) bool, fromShownShows bool, staged ...[]*models.Mock) []*models.Mock {
-	if v.bg == nil && len(out) == 0 {
+	if v.bg == nil && (len(out) == 0 || (v.test != "" && fromShownShows && !tierReadsWalk.Load())) {
 		var nonEmptyLists [2][]*models.Mock
 		nonEmpty := 0
 		for _, list := range staged {
@@ -6789,7 +7390,10 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 			}
 		}
 		if nonEmpty == 0 {
-			return nil
+			if len(out) == 0 {
+				return nil
+			}
+			return out
 		}
 		if nonEmpty == 1 || (nonEmpty == 2 && fromShownShows && !tierReadsWalk.Load()) {
 			var only []*models.Mock
@@ -6805,12 +7409,16 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 					viewNarrowed.Add(uint64(len(only)))
 				}
 			} else {
-				ok0, _ := v.shownSliceMeta(nonEmptyLists[0])
-				ok1, _ := v.shownSliceMeta(nonEmptyLists[1])
+				ok0, _, e0 := v.shownSliceMetaEntry(nonEmptyLists[0])
+				ok1, _, e1 := v.shownSliceMetaEntry(nonEmptyLists[1])
 				if ok0 && ok1 {
 					verifiedShown = true
 					viewNarrowed.Add(uint64(len(nonEmptyLists[0]) + len(nonEmptyLists[1])))
-					only, mayHaveCursor = v.cachedReusableUnion(kind, nonEmptyLists[0], nonEmptyLists[1])
+					if e0 != nil && e1 != nil {
+						only, mayHaveCursor = cachedSharedUnion(kind, e0, e1)
+					} else {
+						only, mayHaveCursor = v.cachedReusableUnion(kind, nonEmptyLists[0], nonEmptyLists[1])
+					}
 					kindFiltered = true
 				}
 			}
@@ -6826,8 +7434,36 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 				}
 				hasOutsideSpent := st.anySpent()
 				hasLearned := v.kept != nil && v.kept.cur.Load() != nil
+				var outSeen map[*models.Mock]struct{}
+				if len(out) > 0 {
+					outSeen = make(map[*models.Mock]struct{}, len(out))
+					for _, mk := range out {
+						outSeen[mk] = struct{}{}
+					}
+				}
 				if !hasSpent && !hasOutsideSpent && !hasLearned && (kind == "" || kindFiltered) {
-					res := v.orderUsedLastWithCursorHint(only, false, mayHaveCursor)
+					stagedRes := only
+					if len(outSeen) > 0 {
+						var filtered []*models.Mock
+						for idx, mk := range only {
+							if _, dup := outSeen[mk]; dup {
+								if filtered == nil {
+									filtered = append(make([]*models.Mock, 0, len(only)-1), only[:idx]...)
+								}
+								continue
+							}
+							if filtered != nil {
+								filtered = append(filtered, mk)
+							}
+						}
+						if filtered != nil {
+							stagedRes = filtered
+						}
+					}
+					res := v.orderUsedLastWithCursorHint(stagedRes, false, mayHaveCursor)
+					if len(out) > 0 {
+						return append(out, res...)
+					}
 					if len(res) > 0 && &res[0] == &only[0] {
 						cp := make([]*models.Mock, len(res))
 						copy(cp, res)
@@ -6846,7 +7482,7 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 						trails = v.trails.Load()
 					}
 				}
-				out = make([]*models.Mock, 0, len(only))
+				stagedOut := make([]*models.Mock, 0, len(only))
 				if useSpentMap {
 					v.spentMu.RLock()
 				}
@@ -6869,14 +7505,23 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 					if hasLearned {
 						mk = v.learned(mk)
 					}
-					out = append(out, mk)
+					if len(outSeen) > 0 {
+						if _, dup := outSeen[mk]; dup {
+							continue
+						}
+					}
+					stagedOut = append(stagedOut, mk)
 				}
 				if useSpentMap {
 					v.spentMu.RUnlock()
 				}
-				return v.orderUsedLastWithCursorHint(out, false, mayHaveCursor)
+				res := v.orderUsedLastWithCursorHint(stagedOut, false, mayHaveCursor)
+				if len(out) > 0 {
+					return append(out, res...)
+				}
+				return res
 			}
-			if nonEmpty == 1 {
+			if nonEmpty == 1 && len(out) == 0 {
 				viewNarrowed.Add(uint64(len(only)))
 				out = make([]*models.Mock, 0, len(only))
 				for _, mk := range only {
@@ -7119,7 +7764,7 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 	show := func(mk *models.Mock) bool {
 		return mk != nil && !v.holds(mk.Name) && !v.holdsTrailing(mk.Name) && v.shows(mk)
 	}
-	raw := v.reusableWith(kind, nil, show,
+	raw := v.reusableWithMode(kind, nil, show, len(v.index) == 0 && len(v.trailing) == 0,
 		v.shownOf(m.startupTree(), kind),
 		v.shownOf(m.unfilteredTree(), kind),
 		v.shownOf(m.filteredTree(), kind),
@@ -7975,9 +8620,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				name := mk.Name
 				atStart := g.readAtAppStart(v)
 				commit := func(_ bool) bool {
-					if _, was := st.keptBetween.LoadOrStore(name, true); !was {
-						st.keptBetweenN.Add(1)
-					}
+					st.markKeptBetween(name)
 					if !atStart {
 						st.spendMu.Lock()
 						st.markUsedAfterStart(name)
@@ -8449,7 +9092,7 @@ func (m *MockManager) SequenceView() (integrations.SequenceView, bool) {
 // declaration serves.
 func (m *MockManager) sequenceViewOf(v *exactView) integrations.SequenceView {
 	sv := integrations.SequenceView{Cursor: viewCursor{m: m, v: v}, Test: v.test, Start: v.winStart, End: v.winEnd}
-	if v.test != "" && len(v.worker) > 0 {
+	if v.test != "" && v.workerCount() > 0 {
 		sv.Worker = func(mk *models.Mock) bool { return mk != nil && !mk.IsProtocolPhase() && v.isWorker(mk.Name) }
 		sv.Between = windowsCursor{m: m, v: v}
 	}

@@ -1966,57 +1966,303 @@ func (a *Agent) diskRecordedBefore() func(t time.Time, visit func(*models.Mock) 
 // process, as a start-up job's lease, lands in whichever test it falls in,
 // which need not be the one the recording was placed after. Before its
 // place it comes after every place the run reached (onceMembers).
+// exactWorkerTracker keeps a staging's cumulative reachable worker-scope list
+// across test transitions so serveWorkerExactly adds only what each newly
+// reached test brings instead of scanning, sorting, and allocating the full
+// worker list on every test.
+type exactWorkerTracker struct {
+	workerPtr   *models.MockEntry
+	bg          *testBackground
+	byPlace     map[string][]int
+	curated     map[string]bool
+	rules       map[string]bool
+	included    []bool
+	reachable   []string
+	reusable    []string
+	ruleReus    []string
+	maxIdx      int
+	onceAhead   int
+	pending     []string
+	sentES      coreAgent.ExactServer
+	sentEmpty   bool
+	lastOnce    map[string]bool
+	initialized bool
+}
+
+func newExactWorkerTracker(worker []models.MockEntry, bg *testBackground) *exactWorkerTracker {
+	tr := &exactWorkerTracker{
+		bg:       bg,
+		byPlace:  make(map[string][]int),
+		included: make([]bool, len(worker)),
+		maxIdx:   -1,
+	}
+	if len(worker) > 0 {
+		tr.workerPtr = &worker[0]
+	}
+	for i, e := range worker {
+		tr.byPlace[e.Place] = append(tr.byPlace[e.Place], i)
+		if e.Name == "" {
+			continue
+		}
+		if models.IsWorkerRuleEntry(e) {
+			if tr.rules == nil {
+				tr.rules = make(map[string]bool)
+			}
+			tr.rules[e.Name] = true
+		} else if models.IsCuratedBackgroundEntry(e) {
+			if tr.curated == nil {
+				tr.curated = make(map[string]bool)
+			}
+			tr.curated[e.Name] = true
+		}
+	}
+	return tr
+}
+
+func (tr *exactWorkerTracker) classifyAdded(names []string) (reusable, ruleReusable []string) {
+	if len(names) == 0 || (len(tr.curated) == 0 && len(tr.rules) == 0) {
+		return nil, nil
+	}
+	for _, n := range names {
+		if tr.rules[n] {
+			ruleReusable = append(ruleReusable, n)
+		} else if tr.curated[n] {
+			reusable = append(reusable, n)
+		}
+	}
+	return reusable, ruleReusable
+}
+
 func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 	a.provenMu.Lock()
 	once := onceMembers(a.proven.series, a.proven.once)
 	a.provenMu.Unlock()
+
 	a.scopeMu.Lock()
-	reachable := reachableWorker(a.testWorker, a.testReached, a.testReachAt, a.testBg, once)
 	has := len(a.testWorker) > 0
-	var reusable []string
-	var ruleReusable []string
-	if len(reachable) > 0 {
-		curated := make(map[string]bool)
-		rules := make(map[string]bool)
-		for _, e := range a.testWorker {
-			if e.Name == "" {
-				continue
-			}
-			if models.IsWorkerRuleEntry(e) {
-				rules[e.Name] = true
-			} else if models.IsCuratedBackgroundEntry(e) {
-				curated[e.Name] = true
-			}
+	if !has {
+		if a.testWorkerState != nil && a.testWorkerState.sentES == es && a.testWorkerState.sentEmpty {
+			a.scopeMu.Unlock()
+			return nil
 		}
-		if len(curated) > 0 || len(rules) > 0 {
-			for _, n := range reachable {
-				if rules[n] {
-					ruleReusable = append(ruleReusable, n)
-				} else if curated[n] {
-					reusable = append(reusable, n)
+		a.scopeMu.Unlock()
+		ws, ok := es.(coreAgent.ExactWorkerServer)
+		if !ok {
+			return nil
+		}
+		if err := ws.ServeExactWorker(nil); err != nil {
+			return err
+		}
+		a.scopeMu.Lock()
+		if len(a.testWorker) == 0 {
+			if a.testWorkerState == nil {
+				a.testWorkerState = &exactWorkerTracker{maxIdx: -1}
+			}
+			a.testWorkerState.sentES = es
+			a.testWorkerState.sentEmpty = true
+		}
+		a.scopeMu.Unlock()
+		return nil
+	}
+
+	ws, ok := es.(coreAgent.ExactWorkerServer)
+	if !ok {
+		a.scopeMu.Unlock()
+		return errors.New("this keploy agent's proxy cannot serve a test set's worker scope, the calls no test case owns")
+	}
+
+	tr := a.testWorkerState
+	var curPtr *models.MockEntry
+	if len(a.testWorker) > 0 {
+		curPtr = &a.testWorker[0]
+	}
+	if tr == nil || len(tr.included) != len(a.testWorker) || tr.workerPtr != curPtr || tr.bg != a.testBg {
+		tr = newExactWorkerTracker(a.testWorker, a.testBg)
+		a.testWorkerState = tr
+	}
+
+	var deltaNames, deltaReus, deltaRuleReus []string
+	var fullNames, fullReus, fullRuleReus []string
+	sendDelta := false
+	sendFull := false
+	workerSnap := a.testWorker
+
+	canIncremental := tr.initialized && tr.sentES == es && maps.Equal(tr.lastOnce, once)
+	if canIncremental {
+		if len(tr.pending) == 0 {
+			a.scopeMu.Unlock()
+			return nil
+		}
+		pending := tr.pending
+		tr.pending = tr.pending[:0]
+		if a.testBg == nil {
+			appendOK := true
+			prevIdx := tr.maxIdx
+			var newIdxs []int
+			for _, place := range pending {
+				for _, idx := range tr.byPlace[place] {
+					if tr.included[idx] {
+						continue
+					}
+					if idx <= prevIdx {
+						appendOK = false
+					}
+					prevIdx = idx
+					newIdxs = append(newIdxs, idx)
 				}
 			}
+			if len(newIdxs) == 0 {
+				a.scopeMu.Unlock()
+				return nil
+			}
+			if appendOK {
+				deltaNames = make([]string, 0, len(newIdxs))
+				for _, idx := range newIdxs {
+					tr.included[idx] = true
+					deltaNames = append(deltaNames, a.testWorker[idx].Name)
+				}
+				tr.maxIdx = prevIdx
+				tr.reachable = append(tr.reachable, deltaNames...)
+				deltaReus, deltaRuleReus = tr.classifyAdded(deltaNames)
+				tr.reusable = append(tr.reusable, deltaReus...)
+				tr.ruleReus = append(tr.ruleReus, deltaRuleReus...)
+				sendDelta = true
+			} else {
+				for _, idx := range newIdxs {
+					tr.included[idx] = true
+					if idx > tr.maxIdx {
+						tr.maxIdx = idx
+					}
+				}
+				tr.reachable = tr.reachable[:0]
+				for i, e := range a.testWorker {
+					if tr.included[i] {
+						tr.reachable = append(tr.reachable, e.Name)
+					}
+				}
+				tr.reusable, tr.ruleReus = tr.classifyAdded(tr.reachable)
+				fullNames = append([]string(nil), tr.reachable...)
+				fullReus = append([]string(nil), tr.reusable...)
+				fullRuleReus = append([]string(nil), tr.ruleReus...)
+				sendFull = true
+			}
+		} else if tr.onceAhead == 0 {
+			for _, place := range pending {
+				idxs := tr.byPlace[place]
+				if len(idxs) == 0 {
+					continue
+				}
+				var idleIdxs []int
+				for _, idx := range idxs {
+					if tr.included[idx] {
+						continue
+					}
+					tr.included[idx] = true
+					if idx > tr.maxIdx {
+						tr.maxIdx = idx
+					}
+					if a.testBg.idle[a.testWorker[idx].Name] {
+						idleIdxs = append(idleIdxs, idx)
+						continue
+					}
+					deltaNames = append(deltaNames, a.testWorker[idx].Name)
+				}
+				for _, idx := range idleIdxs {
+					deltaNames = append(deltaNames, a.testWorker[idx].Name)
+				}
+			}
+			if len(deltaNames) == 0 {
+				a.scopeMu.Unlock()
+				return nil
+			}
+			tr.reachable = append(tr.reachable, deltaNames...)
+			deltaReus, deltaRuleReus = tr.classifyAdded(deltaNames)
+			tr.reusable = append(tr.reusable, deltaReus...)
+			tr.ruleReus = append(tr.ruleReus, deltaRuleReus...)
+			sendDelta = true
+		} else {
+			canIncremental = false
+		}
+	}
+
+	if !canIncremental {
+		tr.pending = tr.pending[:0]
+		clear(tr.included)
+		tr.maxIdx = -1
+		tr.onceAhead = 0
+		for i, e := range a.testWorker {
+			early := a.testBg != nil && a.testBg.noSibling[e.Name]
+			ahead := e.Place != "" && !a.testReached[e.Place]
+			if ahead && !early && !once[e.Name] {
+				continue
+			}
+			tr.included[i] = true
+			if i > tr.maxIdx {
+				tr.maxIdx = i
+			}
+			if a.testBg != nil && ahead && !early && once[e.Name] {
+				tr.onceAhead++
+			}
+		}
+		tr.reachable = reachableWorker(a.testWorker, a.testReached, a.testReachAt, a.testBg, once)
+		tr.reusable, tr.ruleReus = tr.classifyAdded(tr.reachable)
+		if len(once) > 0 {
+			tr.lastOnce = maps.Clone(once)
+		} else {
+			tr.lastOnce = nil
+		}
+		tr.initialized = true
+		tr.sentEmpty = false
+		fullNames = append([]string(nil), tr.reachable...)
+		fullReus = append([]string(nil), tr.reusable...)
+		fullRuleReus = append([]string(nil), tr.ruleReus...)
+		sendFull = true
+	}
+
+	if sendDelta {
+		if _, canAdd := es.(coreAgent.ExactWorkerAdder); !canAdd {
+			sendDelta = false
+			sendFull = true
+			fullNames = append([]string(nil), tr.reachable...)
+			fullReus = append([]string(nil), tr.reusable...)
+			fullRuleReus = append([]string(nil), tr.ruleReus...)
 		}
 	}
 	a.scopeMu.Unlock()
-	ws, ok := es.(coreAgent.ExactWorkerServer)
-	if !ok {
-		if has {
-			return errors.New("this keploy agent's proxy cannot serve a test set's worker scope, the calls no test case owns")
+
+	var err error
+	if sendDelta {
+		err = es.(coreAgent.ExactWorkerAdder).AddExactWorker(deltaNames, deltaReus, deltaRuleReus)
+	} else if sendFull {
+		switch {
+		case len(fullRuleReus) > 0:
+			if rrs, ok := es.(coreAgent.ExactWorkerRuleReusableServer); ok {
+				err = rrs.ServeExactWorkerReusableRules(fullNames, fullReus, fullRuleReus)
+			} else if rs, ok := es.(coreAgent.ExactWorkerReusableServer); ok && len(fullReus) > 0 {
+				err = rs.ServeExactWorkerReusable(fullNames, fullReus)
+			} else {
+				err = ws.ServeExactWorker(fullNames)
+			}
+		case len(fullReus) > 0:
+			if rs, ok := es.(coreAgent.ExactWorkerReusableServer); ok {
+				err = rs.ServeExactWorkerReusable(fullNames, fullReus)
+			} else {
+				err = ws.ServeExactWorker(fullNames)
+			}
+		default:
+			err = ws.ServeExactWorker(fullNames)
 		}
-		return nil
 	}
-	if len(ruleReusable) > 0 {
-		if rrs, ok := es.(coreAgent.ExactWorkerRuleReusableServer); ok {
-			return rrs.ServeExactWorkerReusableRules(reachable, reusable, ruleReusable)
+	a.scopeMu.Lock()
+	if a.testWorkerState == tr && len(a.testWorker) == len(workerSnap) {
+		if err == nil {
+			tr.sentES = es
+		} else {
+			tr.sentES = nil
 		}
 	}
-	if len(reusable) > 0 {
-		if rs, ok := es.(coreAgent.ExactWorkerReusableServer); ok {
-			return rs.ServeExactWorkerReusable(reachable, reusable)
-		}
-	}
-	return ws.ServeExactWorker(reachable)
+	a.scopeMu.Unlock()
+	return err
 }
 
 // reachTest notes, as test case name opens, that the set's run has reached
@@ -2061,7 +2307,12 @@ func (a *Agent) reach(test string) {
 	if _, again := a.testReachAt[test]; !again {
 		a.testReachAt[test] = len(a.testReachAt) + 1
 	}
-	a.testReached[test] = true
+	if !a.testReached[test] {
+		a.testReached[test] = true
+		if a.testWorkerState != nil {
+			a.testWorkerState.pending = append(a.testWorkerState.pending, test)
+		}
+	}
 }
 
 // forgetReached forgets the set's run order and the test cases its run
@@ -2069,6 +2320,7 @@ func (a *Agent) reach(test string) {
 func (a *Agent) forgetReached() {
 	a.testReached, a.testReachAt = nil, nil
 	a.testOrder, a.testOrderAt, a.testPassed = nil, nil, 0
+	a.testWorkerState = nil
 }
 
 // entryNames is the names of entries, in order.
@@ -2246,6 +2498,9 @@ func backgroundOf(worker []models.MockEntry, pool []string, byName map[string]*m
 // first in series order, so it is a once member only when that series is
 // once, and an empty name is none.
 func onceMembers(series map[string][]string, once []string) map[string]bool {
+	if len(once) == 0 || len(series) == 0 {
+		return nil
+	}
 	isOnce := make(map[string]bool, len(once))
 	for _, id := range once {
 		isOnce[id] = true

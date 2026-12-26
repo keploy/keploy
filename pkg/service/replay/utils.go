@@ -3409,6 +3409,20 @@ func setStartupMocks(mapping *models.Mapping, consumed []models.MockState) {
 	mapping.Startup = entries
 }
 
+// buildStartupMockNameSet builds a lookup set of test-set-scoped startup,
+// background, and worker-scoped mock names once per test set so per-test
+// filtering does not rebuild and allocate the map on every test case.
+func buildStartupMockNameSet(startupNames []string) map[string]struct{} {
+	if len(startupNames) == 0 {
+		return nil
+	}
+	startup := make(map[string]struct{}, len(startupNames))
+	for _, n := range startupNames {
+		startup[n] = struct{}{}
+	}
+	return startup
+}
+
 // dropStartupMockInfos removes test-set-scoped startup mocks from a
 // MockMismatch side.
 //
@@ -3426,9 +3440,16 @@ func dropStartupMockInfos(infos []models.MockMismatchMock, startupNames []string
 	if len(infos) == 0 || len(startupNames) == 0 {
 		return infos
 	}
-	startup := make(map[string]struct{}, len(startupNames))
-	for _, n := range startupNames {
-		startup[n] = struct{}{}
+	return dropStartupMockInfosSet(infos, buildStartupMockNameSet(startupNames))
+}
+
+// dropStartupMockInfosSet is the pre-indexed counterpart of
+// dropStartupMockInfos: callers inside the per-test loop build the startup name
+// set once per test set via buildStartupMockNameSet and pass it here to avoid
+// O(|startup|) map allocations on every test case.
+func dropStartupMockInfosSet(infos []models.MockMismatchMock, startup map[string]struct{}) []models.MockMismatchMock {
+	if len(infos) == 0 || len(startup) == 0 {
+		return infos
 	}
 	out := make([]models.MockMismatchMock, 0, len(infos))
 	for _, i := range infos {

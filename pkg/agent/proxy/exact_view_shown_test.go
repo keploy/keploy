@@ -73,7 +73,7 @@ func nameSet(set ...string) map[string]struct{} {
 // examined all 300 on every read), and give what main gave.
 func TestAKeyedReadOfATestViewExaminesOnlyWhatItShows(t *testing.T) {
 	db, _ := shownTree(300)
-	v := &exactView{test: "T", worker: nameSet("m005")}
+	v := &exactView{test: "T", workerSrc: testWorkerSet(nameSet("m005"))}
 	want := shownOracle(v, db, "k")
 	if len(want) != 31 {
 		t.Fatalf("precondition: the view shows %d mocks under k; want 30 protocol-phase and one worker-scope", len(want))
@@ -105,7 +105,7 @@ func TestAKeyedReadOfATestViewExaminesOnlyWhatItShows(t *testing.T) {
 func TestANewViewFilesWhatItShowsByItsNames(t *testing.T) {
 	db, _ := shownTree(300)
 	shownWalk(&exactView{test: "T"}, db, "k")
-	v := &exactView{test: "T", worker: nameSet("m005")}
+	v := &exactView{test: "T", workerSrc: testWorkerSet(nameSet("m005"))}
 	examined := keyedExamined.Load()
 	if got := shownWalk(v, db, "k"); len(got) != 31 {
 		t.Fatalf("the read gives %d mocks; want 31", len(got))
@@ -129,7 +129,7 @@ func TestANewViewFilesWhatItShowsByItsNames(t *testing.T) {
 	// A test view's names include the pool slice it shows the declared
 	// session calls of (exactView.declared): with 2,000 of them it examines
 	// the 270 instead, as the pool view does.
-	v = &exactView{test: "T", worker: nameSet("m005"), declared: &poolSlice{names: pool}}
+	v = &exactView{test: "T", workerSrc: testWorkerSet(nameSet("m005")), declared: &poolSlice{names: pool}}
 	examined = keyedExamined.Load()
 	if got := shownWalk(v, db, "k"); len(got) != 31 {
 		t.Fatalf("the test view's read gives %d mocks; want 31", len(got))
@@ -241,7 +241,7 @@ func TestAKeyedReadOfAPoolViewIsTheWalkBeforeTheSplit(t *testing.T) {
 		{pool: nameSet("m001", "m002", "m011")},
 		{pool: many},
 		{test: "T", bg: &backgroundState{pool: nameSet("m003", "m004", "m012")}},
-		{test: "T", bg: &backgroundState{pool: many}, worker: nameSet("m007")},
+		{test: "T", bg: &backgroundState{pool: many}, workerSrc: testWorkerSet(nameSet("m007"))},
 	} {
 		got, want := shownWalk(v, db, "k"), shownOracle(v, db, "k")
 		if !slices.Equal(got, want) || len(want) <= 6 {
@@ -315,7 +315,7 @@ func TestAShownKeyedReadIsTheWalkBeforeTheSplitUnderRandomChanges(t *testing.T) 
 		return out
 	}
 	newView := func() *exactView {
-		v := &exactView{worker: randNames()}
+		v := &exactView{workerSrc: testWorkerSet(randNames())}
 		switch rng.Intn(3) {
 		case 0:
 			v.pool = randNames()
@@ -427,7 +427,7 @@ func TestTheVerifyModeWalksAKeyOncePerViewAndIndexVersion(t *testing.T) {
 		t.Fatal("precondition: the rows run with the verify mode on")
 	}
 	db, ms := shownTree(300)
-	v := &exactView{test: "T", worker: nameSet("m005")}
+	v := &exactView{test: "T", workerSrc: testWorkerSet(nameSet("m005"))}
 	walked := func(what string, reads, want int) []string {
 		t.Helper()
 		before := verifyExamined.Load()
@@ -602,7 +602,7 @@ func TestTheVerifyModeWalksAKindOncePerViewAndIndexVersion(t *testing.T) {
 		t.Fatal("precondition: the rows run with the verify mode on")
 	}
 	db, ms := shownTree(300)
-	v := &exactView{test: "T", worker: nameSet("m005")}
+	v := &exactView{test: "T", workerSrc: testWorkerSet(nameSet("m005"))}
 	walked := func(what string, kind models.Kind, reads, want int) []*models.Mock {
 		t.Helper()
 		before := verifyExamined.Load()

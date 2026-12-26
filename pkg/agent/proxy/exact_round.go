@@ -941,7 +941,7 @@ func (m *MockManager) RoundSnapshot(q integrations.RoundQuery) (integrations.Rou
 	read("candidates")
 
 	parts := integrations.RoundParts{
-		Owners: owners, Claimants: claimants, Worker: v.worker, Pool: v.pool,
+		Owners: owners, Claimants: claimants, WorkerHas: v.workerHasFn(), WorkerLen: v.workerCount(), Pool: v.pool,
 		Windows: m.testWindows.Load(), PoolNames: m.exact.poolNames.Load(),
 		ViewGen: v.round, View: viewCursor{m: m, v: v},
 	}
@@ -1154,7 +1154,8 @@ func (m *MockManager) RoundMeta(tracker *learn.Tracker) (integrations.RoundMeta,
 		Unspent:   v.unspentFrom,
 		Spent:     v.spentNow,
 		Pool:      v.pool,
-		Worker:    v.worker,
+		WorkerHas: v.workerHasFn(),
+		WorkerLen: v.workerCount(),
 		Windows:   m.testWindows.Load(),
 		PoolNames: m.exact.poolNames.Load(),
 		View:      viewCursor{m: m, v: v},

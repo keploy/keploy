@@ -183,21 +183,34 @@ func bootBandOf(consumed []models.MockState, sched *models.WindowSchedule, bootE
 // sides (dropStartupMockInfos). Without that, a wrong answer was demoted to
 // OBSOLETE for it. consumed itself when there is nothing to drop.
 func (a *carryOverAttribution) withoutStartupTraffic(consumed []models.MockState, startupNames []string, running string) []models.MockState {
-	drop := make(map[string]bool, len(startupNames))
-	for _, n := range startupNames {
-		drop[n] = true
-	}
-	for _, st := range a.bootBand(consumed, running) {
-		drop[st.Name] = true
-	}
-	if len(drop) == 0 {
+	return a.withoutStartupTrafficSet(consumed, buildStartupMockNameSet(startupNames), running)
+}
+
+// withoutStartupTrafficSet is the pre-indexed counterpart of
+// withoutStartupTraffic, reusing a test-set-scoped startup name set built once
+// via buildStartupMockNameSet instead of allocating a full startup map on every
+// streaming test case.
+func (a *carryOverAttribution) withoutStartupTrafficSet(consumed []models.MockState, startup map[string]struct{}, running string) []models.MockState {
+	bootBand := a.bootBand(consumed, running)
+	if len(startup) == 0 && len(bootBand) == 0 {
 		return consumed
+	}
+	var bootDrop map[string]struct{}
+	if len(bootBand) > 0 {
+		bootDrop = make(map[string]struct{}, len(bootBand))
+		for _, st := range bootBand {
+			bootDrop[st.Name] = struct{}{}
+		}
 	}
 	out := make([]models.MockState, 0, len(consumed))
 	for _, st := range consumed {
-		if !drop[st.Name] {
-			out = append(out, st)
+		if _, isStartup := startup[st.Name]; isStartup {
+			continue
 		}
+		if _, isBoot := bootDrop[st.Name]; isBoot {
+			continue
+		}
+		out = append(out, st)
 	}
 	return out
 }
