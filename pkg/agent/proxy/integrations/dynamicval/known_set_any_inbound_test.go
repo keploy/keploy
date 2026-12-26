@@ -198,6 +198,171 @@ func TestKnownSet_HasAnyInboundFieldValue(t *testing.T) {
 		if len(ksCap.frozenInboundAnyValues) > maxInboundAnyValuesCap {
 			t.Fatalf("frozenInboundAnyValues len=%d exceeds cap %d", len(ksCap.frozenInboundAnyValues), maxInboundAnyValuesCap)
 		}
+		if !ksCap.HasAnyInboundFieldValue("unseen-after-cap") {
+			t.Fatal("truncated cap set must fail closed (return true)")
+		}
+	})
+}
+
+func TestKnownSet_HasAnyInboundFieldValue_TruncatedFailClosed(t *testing.T) {
+	t.Run("over_4096_values_limit", func(t *testing.T) {
+		var exact strings.Builder
+		exact.WriteByte('{')
+		for i := 0; i < maxInboundFieldValuesBudget; i++ {
+			if i > 0 {
+				exact.WriteByte(',')
+			}
+			fmt.Fprintf(&exact, `"k%d":"v%d"`, i, i)
+		}
+		exact.WriteByte('}')
+		ksExact := NewKnownSet()
+		ksExact.AddInboundTokensFromText(exact.String())
+		ksExact.Freeze()
+		if ksExact.HasAnyInboundFieldValue("never-sent-999") {
+			t.Fatal("exact 4096 values must not mark truncated")
+		}
+
+		var over strings.Builder
+		over.WriteByte('{')
+		for i := 0; i <= maxInboundFieldValuesBudget; i++ {
+			if i > 0 {
+				over.WriteByte(',')
+			}
+			fmt.Fprintf(&over, `"k%d":"v%d"`, i, i)
+		}
+		over.WriteByte('}')
+		ksOver := NewKnownSet()
+		ksOver.AddInboundTokensFromText(over.String())
+		if !ksOver.HasAnyInboundFieldValue("never-sent-999") {
+			t.Fatal("mutable >4096 values must fail closed (return true)")
+		}
+		ksOver.Freeze()
+		if !ksOver.HasAnyInboundFieldValue("never-sent-999") {
+			t.Fatal("frozen >4096 values must fail closed (return true)")
+		}
+	})
+
+	t.Run("over_512kb_text_and_json_limit", func(t *testing.T) {
+		// >512 KiB JSON body
+		var bigJSON strings.Builder
+		bigJSON.WriteString(`{"items":[`)
+		for i := 0; bigJSON.Len() <= maxInboundFieldJSONBytes+64; i++ {
+			if i > 0 {
+				bigJSON.WriteByte(',')
+			}
+			fmt.Fprintf(&bigJSON, `{"a":"v%05d"}`, i)
+		}
+		bigJSON.WriteString(`]}`)
+		ksJSON := NewKnownSet()
+		ksJSON.AddInboundTokensFromText(bigJSON.String())
+		ksJSON.Freeze()
+		if !ksJSON.HasAnyInboundFieldValue("never-sent-json") {
+			t.Fatal(">512 KiB JSON body must fail closed (return true)")
+		}
+
+		// >512 KiB plain KV text
+		bigText := strings.Repeat("k=v&", (maxInboundFieldTextBytes/4)+32)
+		ksText := NewKnownSet()
+		ksText.AddInboundTokensFromText(bigText)
+		ksText.Freeze()
+		if !ksText.HasAnyInboundFieldValue("never-sent-text") {
+			t.Fatal(">512 KiB text must fail closed (return true)")
+		}
+	})
+
+	t.Run("over_max_jwt_len_value", func(t *testing.T) {
+		huge := strings.Repeat("a", MaxJWTLen+1)
+
+		ksDirect := NewKnownSet()
+		ksDirect.AddInbound(huge)
+		ksDirect.Freeze()
+		if !ksDirect.HasAnyInboundFieldValue("never-sent-direct") {
+			t.Fatal("AddInbound(>MaxJWTLen) must fail closed (return true)")
+		}
+
+		ksField := NewKnownSet()
+		ksField.AddInboundFieldValue("note", huge)
+		ksField.Freeze()
+		if !ksField.HasAnyInboundFieldValue("never-sent-field") {
+			t.Fatal("AddInboundFieldValue(>MaxJWTLen) must fail closed (return true)")
+		}
+
+		ksJSON := NewKnownSet()
+		ksJSON.AddInboundTokensFromText(`{"blob":"` + huge + `","to":"Leh"}`)
+		ksJSON.Freeze()
+		if !ksJSON.HasAnyInboundFieldValue("never-sent-json-val") {
+			t.Fatal("JSON value >MaxJWTLen must fail closed (return true)")
+		}
+	})
+
+	t.Run("over_json_depth_limit", func(t *testing.T) {
+		deep := strings.Repeat(`{"a":`, maxInboundFieldJSONDepth+2) + `"Leh"` + strings.Repeat(`}`, maxInboundFieldJSONDepth+2)
+		ksDeep := NewKnownSet()
+		ksDeep.AddInboundTokensFromText(deep)
+		ksDeep.Freeze()
+		if !ksDeep.HasAnyInboundFieldValue("never-sent-deep") {
+			t.Fatal("JSON depth >8 must fail closed (return true)")
+		}
+	})
+
+	t.Run("survives_freeze_merge_and_clears_on_reset", func(t *testing.T) {
+		huge := strings.Repeat("z", MaxJWTLen+1)
+
+		// Mutable source -> MergeOutsideFrom -> Freeze
+		srcMut := NewKnownSet()
+		srcMut.AddInboundFieldValue("blob", huge)
+		dstFromMut := NewKnownSet()
+		dstFromMut.MergeOutsideFrom(srcMut)
+		if !dstFromMut.HasAnyInboundFieldValue("unseen") {
+			t.Fatal("mutable MergeOutsideFrom lost truncated mark")
+		}
+		dstFromMut.Freeze()
+		if !dstFromMut.HasAnyInboundFieldValue("unseen") {
+			t.Fatal("Freeze after mutable MergeOutsideFrom lost truncated mark")
+		}
+
+		// Frozen source -> MergeOutsideFrom -> Freeze
+		srcMut.Freeze()
+		dstFromFrozen := NewKnownSet()
+		dstFromFrozen.MergeOutsideFrom(srcMut)
+		if !dstFromFrozen.HasAnyInboundFieldValue("unseen") {
+			t.Fatal("frozen MergeOutsideFrom lost truncated mark")
+		}
+		dstFromFrozen.Freeze()
+		if !dstFromFrozen.HasAnyInboundFieldValue("unseen") {
+			t.Fatal("Freeze after frozen MergeOutsideFrom lost truncated mark")
+		}
+
+		// Merge that exceeds maxInboundAnyValuesCap marks destination truncated
+		half := NewKnownSet()
+		for i := 0; i < maxInboundFieldValuesBudget+10; i++ {
+			half.AddInbound(fmt.Sprintf("h1-%05d", i))
+		}
+		half.Freeze()
+		dstCap := NewKnownSet()
+		for i := 0; i < maxInboundFieldValuesBudget+10; i++ {
+			dstCap.AddInbound(fmt.Sprintf("h2-%05d", i))
+		}
+		dstCap.MergeOutsideFrom(half)
+		dstCap.Freeze()
+		if !dstCap.HasAnyInboundFieldValue("unseen-merge-cap") {
+			t.Fatal("MergeOutsideFrom exceeding cap must mark destination truncated")
+		}
+
+		// Reset clears truncated mark on a mutable set
+		mut := NewKnownSet()
+		mut.AddInboundFieldValue("blob", huge)
+		if !mut.HasAnyInboundFieldValue("unseen") {
+			t.Fatal("premise: truncated mutable set must return true")
+		}
+		mut.Reset()
+		if mut.HasAnyInboundFieldValue("unseen") {
+			t.Fatal("Reset must clear truncated mark on mutable set")
+		}
+		// Empty/whitespace val stays false even on truncated set
+		if !srcMut.HasAnyInboundFieldValue("x") || srcMut.HasAnyInboundFieldValue("") || srcMut.HasAnyInboundFieldValue("   ") {
+			t.Fatal("empty/whitespace val must stay false on truncated set")
+		}
 	})
 }
 
