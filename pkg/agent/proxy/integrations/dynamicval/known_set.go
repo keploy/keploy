@@ -685,6 +685,9 @@ func (s *KnownSet) addBit(v string, bit uint8) {
 		}
 	}
 	s.mu.Unlock()
+	if bit&originBitInbound != 0 {
+		s.addInboundDaysFromValue(v)
+	}
 }
 
 // Add marks v as a known outside/inbound value (always refused as dynamic).
@@ -695,7 +698,6 @@ func (s *KnownSet) Add(v string) {
 // AddInbound marks v as originating from the open test's inbound request.
 func (s *KnownSet) AddInbound(v string) {
 	s.addBit(v, originBitOutside|originBitInbound)
-	s.addInboundDaysFromValue(v)
 }
 
 func packInboundCalendarDay(year, month, day int) uint32 {

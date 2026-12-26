@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ const (
 	// drifts (e.g. a slow 25s startup call or 30s-95s heartbeat/since drift)
 	// while still refusing >=1h and >=1d clock mismatches.
 	outsideClockTimeTolerance = 5 * time.Minute
+	maxProcessStartLiveAge    = 30 * time.Minute
 	maxOutsideYearMonths      = 13
 	maxOutsideISOWeeks        = 54
 )
@@ -343,7 +345,7 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 	// 1. Minute-precision date-hour-minute.
 	if rt, rSig, ok1 := parseCrossZoneDateHourMinute(rec); ok1 {
 		if lt, lSig, ok2 := parseCrossZoneDateHourMinute(live); ok2 && rSig == lSig {
-			if opts.HasInboundDay != nil && opts.HasInboundDay(lt.Year(), int(lt.Month()), lt.Day()) {
+			if shouldVetoInboundWallTime(live, rt, lt, now, true, opts) {
 				return true, true
 			}
 			if !isWallTimeClockNear(rt, lt, recordedAt, now) {
@@ -356,13 +358,13 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 
 	// 2. Full date+time (RFC3339, naive ISO-T, SQL timestamp, AmzDate, compact).
 	if rTime, lTime, rFmt, lFmt, ok := parseCrossZoneFullDateTimePair(rec, live); ok {
-		if opts.HasInboundDay != nil && opts.HasInboundDay(lTime.Year(), int(lTime.Month()), lTime.Day()) {
+		if allowPastStart && isPastProcessStartFullDateTime(rTime, lTime, rFmt, lFmt, recordedAt, now) {
+			return false, true
+		}
+		if shouldVetoInboundFullDateTime(live, rTime, lTime, rFmt, lFmt, now, opts) {
 			return true, true
 		}
 		if !isFullDateTimeClockNear(rTime, lTime, rFmt, lFmt, recordedAt, now) {
-			return false, true
-		}
-		if allowPastStart && isPastFullDateTime(rTime, lTime, rFmt, lFmt, recordedAt, now) {
 			return false, true
 		}
 		return !matchOutsideFullDateTime(rTime, lTime, rFmt, lFmt, recordedAt, now), true
@@ -394,7 +396,7 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 	//    YYYYMMDDHH is never misclassified as epoch seconds).
 	if rt, rSig, ok1 := parseCrossZoneDateHour(rec); ok1 {
 		if lt, lSig, ok2 := parseCrossZoneDateHour(live); ok2 && rSig == lSig {
-			if opts.HasInboundDay != nil && opts.HasInboundDay(lt.Year(), int(lt.Month()), lt.Day()) {
+			if shouldVetoInboundWallTime(live, rt, lt, now, false, opts) {
 				return true, true
 			}
 			if !isWallTimeClockNear(rt, lt, recordedAt, now) {
@@ -407,11 +409,11 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 
 	// 5. 10-digit (seconds) or 13-digit (milliseconds) clock-near Unix epochs.
 	if rEpoch, lEpoch, ok := parseOutsideClockEpochPair(rec, live, recordedAt, now); ok {
-		if opts.HasInboundDay != nil && isInboundEpochDay(lEpoch, now, opts) {
-			return true, true
-		}
-		if allowPastStart && !rEpoch.After(recordedAt) && !lEpoch.After(now) {
+		if allowPastStart && isPastProcessStartEpoch(rEpoch, lEpoch, recordedAt, now) {
 			return false, true
+		}
+		if shouldVetoInboundEpoch(live, rEpoch, lEpoch, now, opts) {
+			return true, true
 		}
 		return !matchOutsideClockEpoch(rEpoch, lEpoch, recordedAt, now), true
 	}
@@ -469,16 +471,194 @@ func sameTimeOfDay(a, b time.Time) bool {
 		a.Nanosecond() == b.Nanosecond()
 }
 
-func isPastFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recordedAt, now time.Time) bool {
-	if hasExplicitDateTimeZone(rFmt) && hasExplicitDateTimeZone(lFmt) {
-		return !rTime.After(recordedAt) && !lTime.After(now)
+func wallUTCClock(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
+}
+
+func wallUTCClockWithNano(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
 	}
-	rWall := time.Date(rTime.Year(), rTime.Month(), rTime.Day(), rTime.Hour(), rTime.Minute(), rTime.Second(), rTime.Nanosecond(), time.UTC)
-	lWall := time.Date(lTime.Year(), lTime.Month(), lTime.Day(), lTime.Hour(), lTime.Minute(), lTime.Second(), lTime.Nanosecond(), time.UTC)
+	return d
+}
+
+func isWallCloserToLocalThanUTC(rWall, recordedAt time.Time) bool {
+	recLocalClock := wallUTCClock(recordedAt)
+	recUTCClock := wallUTCClock(recordedAt.UTC())
+	return absDuration(rWall.Sub(recLocalClock)) < absDuration(rWall.Sub(recUTCClock))
+}
+
+func isLiveWallTimeDayBound(t time.Time, minuteOnly bool) bool {
+	if minuteOnly {
+		return (t.Hour() == 0 && t.Minute() == 0) || (t.Hour() == 23 && t.Minute() == 59)
+	}
+	return isMidnightTime(t) || isEndOfDayTime(t)
+}
+
+func isLiveInstantDayBound(t, now time.Time) bool {
+	if isMidnightTime(t) || isEndOfDayTime(t) {
+		return true
+	}
+	u := t.UTC()
+	if isMidnightTime(u) || isEndOfDayTime(u) {
+		return true
+	}
+	if loc := now.Location(); loc != nil && loc != time.UTC {
+		l := t.In(loc)
+		if isMidnightTime(l) || isEndOfDayTime(l) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWallTimeOnClockGrid(lWall, clockWall time.Time) bool {
+	if withinDuration(lWall.Sub(clockWall), outsideClockTimeTolerance) {
+		return true
+	}
+	clockSec := wallUTCClock(clockWall)
+	for _, step := range outsideClockGridSteps {
+		if lWall.Equal(clockSec.Truncate(step)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLiveWallNearNowOrGrid(lWall, now time.Time) bool {
+	if isWallTimeOnClockGrid(lWall, wallUTCClockWithNano(now.UTC())) {
+		return true
+	}
+	if loc := now.Location(); loc != nil && loc != time.UTC {
+		if isWallTimeOnClockGrid(lWall, wallUTCClockWithNano(now.In(loc))) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLiveInstantNearNowOrGrid(lTime, now time.Time) bool {
+	if withinDuration(lTime.Sub(now), outsideClockTimeTolerance) {
+		return true
+	}
+	if isWallTimeOnClockGrid(wallUTCClockWithNano(lTime.UTC()), wallUTCClockWithNano(now.UTC())) {
+		return true
+	}
+	if loc := now.Location(); loc != nil && loc != time.UTC {
+		if isWallTimeOnClockGrid(wallUTCClockWithNano(lTime.In(loc)), wallUTCClockWithNano(now.In(loc))) {
+			return true
+		}
+	}
+	if _, lOff := lTime.Zone(); lOff != 0 {
+		if loc := lTime.Location(); loc != nil && loc != now.Location() {
+			if isWallTimeOnClockGrid(wallUTCClockWithNano(lTime), wallUTCClockWithNano(now.In(loc))) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func shouldVetoInboundWallTime(live string, rWall, lWall, now time.Time, minuteOnly bool, opts Options) bool {
+	if opts.HasInboundDay == nil {
+		return false
+	}
+	if rWall.Year() == lWall.Year() && rWall.Month() == lWall.Month() && rWall.Day() == lWall.Day() {
+		return false
+	}
+	if !opts.HasInboundDay(lWall.Year(), int(lWall.Month()), lWall.Day()) {
+		return false
+	}
+	if isLiveWallTimeDayBound(lWall, minuteOnly) {
+		return true
+	}
+	if opts.IsKnownValue != nil && opts.IsKnownValue(live) {
+		return true
+	}
+	return !isLiveWallNearNowOrGrid(lWall, now)
+}
+
+func shouldVetoInboundFullDateTime(live string, rTime, lTime time.Time, rFmt, lFmt tsFormat, now time.Time, opts Options) bool {
+	if opts.HasInboundDay == nil {
+		return false
+	}
+	if !hasExplicitDateTimeZone(rFmt) || !hasExplicitDateTimeZone(lFmt) {
+		return shouldVetoInboundWallTime(live, wallUTCClockWithNano(rTime), wallUTCClockWithNano(lTime), now, false, opts)
+	}
+	if rTime.Year() == lTime.Year() && rTime.Month() == lTime.Month() && rTime.Day() == lTime.Day() {
+		return false
+	}
+	if !opts.HasInboundDay(lTime.Year(), int(lTime.Month()), lTime.Day()) {
+		return false
+	}
+	if isLiveInstantDayBound(lTime, now) {
+		return true
+	}
+	if opts.IsKnownValue != nil && opts.IsKnownValue(live) {
+		return true
+	}
+	return !isLiveInstantNearNowOrGrid(lTime, now)
+}
+
+func shouldVetoInboundEpoch(live string, rEpoch, lEpoch, now time.Time, opts Options) bool {
+	if opts.HasInboundDay == nil {
+		return false
+	}
+	loc := now.Location()
+	if loc == nil {
+		loc = time.UTC
+	}
+	rIn := rEpoch.In(loc)
+	lIn := lEpoch.In(loc)
+	dayDiffInbound := (rIn.Year() != lIn.Year() || rIn.Month() != lIn.Month() || rIn.Day() != lIn.Day()) &&
+		opts.HasInboundDay(lIn.Year(), int(lIn.Month()), lIn.Day())
+	if !dayDiffInbound && loc != time.UTC && (isMidnightTime(lEpoch) || isEndOfDayTime(lEpoch)) {
+		rUTC := rEpoch.UTC()
+		lUTC := lEpoch.UTC()
+		dayDiffInbound = (rUTC.Year() != lUTC.Year() || rUTC.Month() != lUTC.Month() || rUTC.Day() != lUTC.Day()) &&
+			opts.HasInboundDay(lUTC.Year(), int(lUTC.Month()), lUTC.Day())
+	}
+	if !dayDiffInbound {
+		return false
+	}
+	if isLiveInstantDayBound(lEpoch, now) {
+		return true
+	}
+	if opts.IsKnownValue != nil && opts.IsKnownValue(live) {
+		return true
+	}
+	return !isLiveInstantNearNowOrGrid(lEpoch, now)
+}
+
+func isPastProcessStartEpoch(rEpoch, lEpoch, recordedAt, now time.Time) bool {
+	if rEpoch.After(recordedAt) || lEpoch.After(now) {
+		return false
+	}
+	if now.Sub(lEpoch) > maxProcessStartLiveAge {
+		return false
+	}
+	rU := rEpoch.UTC()
+	lU := lEpoch.UTC()
+	return rU.Hour() != lU.Hour() || rU.Minute() != lU.Minute() || rU.Second() != lU.Second()
+}
+
+func isPastProcessStartFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recordedAt, now time.Time) bool {
+	if hasExplicitDateTimeZone(rFmt) && hasExplicitDateTimeZone(lFmt) {
+		return isPastProcessStartEpoch(rTime, lTime, recordedAt, now)
+	}
+	if rTime.Hour() == lTime.Hour() && rTime.Minute() == lTime.Minute() && rTime.Second() == lTime.Second() {
+		return false
+	}
+	rWall := wallUTCClockWithNano(rTime)
+	lWall := wallUTCClockWithNano(lTime)
 	return forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
-		rClock := time.Date(recT.Year(), recT.Month(), recT.Day(), recT.Hour(), recT.Minute(), recT.Second(), recT.Nanosecond(), time.UTC)
-		lClock := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), liveT.Hour(), liveT.Minute(), liveT.Second(), liveT.Nanosecond(), time.UTC)
-		return !rWall.After(rClock) && !lWall.After(lClock)
+		rClock := wallUTCClockWithNano(recT)
+		lClock := wallUTCClockWithNano(liveT)
+		return !rWall.After(rClock) && !lWall.After(lClock) && lClock.Sub(lWall) <= maxProcessStartLiveAge
 	})
 }
 
@@ -545,6 +725,16 @@ func matchOutsideInstantGridAcrossZones(rTime, lTime, recordedAt, now time.Time)
 	if matchOutsideInstantGrid(rTime.UTC(), lTime.UTC(), recordedAt.UTC(), now.UTC()) {
 		return true
 	}
+	_, rZoneOff := rTime.Zone()
+	_, lZoneOff := lTime.Zone()
+	if rZoneOff != 0 && rZoneOff == lZoneOff {
+		valLoc := rTime.Location()
+		recIn := recordedAt.In(valLoc)
+		nowIn := now.In(valLoc)
+		if matchOutsideInstantGrid(wallUTCClockWithNano(rTime), wallUTCClockWithNano(lTime), wallUTCClock(recIn), wallUTCClock(nowIn)) {
+			return true
+		}
+	}
 	return forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 		rIn := rTime.In(recT.Location())
 		lIn := lTime.In(liveT.Location())
@@ -576,12 +766,13 @@ func matchOutsideWallGrid(rWall, lWall, recordedAt, now time.Time) bool {
 	_, recOff := recordedAt.Zone()
 	_, nowOff := now.Zone()
 	sameNonUTC := recOff != 0 && recOff == nowOff
+	closerToLocal := sameNonUTC && isWallCloserToLocalThanUTC(rWall, recordedAt)
 	for _, step := range outsideClockGridSteps {
 		if !rWall.Truncate(step).Equal(rWall) || !lWall.Truncate(step).Equal(lWall) {
 			continue
 		}
 		stepSec := int(step / time.Second)
-		skipUTC := sameNonUTC && stepSec > 0 && recOff%stepSec != 0
+		skipUTC := closerToLocal && stepSec > 0 && recOff%stepSec != 0
 		if forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 			if skipUTC && recT.Location() == time.UTC && liveT.Location() == time.UTC {
 				return false
@@ -608,7 +799,7 @@ func matchOutsideHourInstant(recHour, liveHour, recordedAt, now time.Time) bool 
 	}
 	_, recOff := recordedAt.Zone()
 	_, nowOff := now.Zone()
-	skipUTC := recOff != 0 && recOff == nowOff && recOff%3600 != 0
+	skipUTC := recOff != 0 && recOff == nowOff && recOff%3600 != 0 && isWallCloserToLocalThanUTC(recHour, recordedAt)
 	return forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 		if skipUTC && recT.Location() == time.UTC && liveT.Location() == time.UTC {
 			return false
@@ -1183,30 +1374,47 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key st
 				return true
 			}
 		}
-		if len(rv) == len(lv) {
-			var recOnly, liveOnly string
-			recCount, liveCount := 0, 0
+		if len(rv) == len(lv) && len(rv) <= maxOutsideClockSliceLen {
+			var recOnly []string
 			for k := range rv {
 				if _, exists := lv[k]; !exists {
-					recCount++
-					if recCount > 1 {
-						break
-					}
-					recOnly = k
+					recOnly = append(recOnly, k)
 				}
 			}
-			if recCount == 1 {
+			if len(recOnly) > 0 {
+				liveOnly := make([]string, 0, len(recOnly))
 				for k := range lv {
 					if _, exists := rv[k]; !exists {
-						liveCount++
-						if liveCount > 1 {
-							break
-						}
-						liveOnly = k
+						liveOnly = append(liveOnly, k)
 					}
 				}
-				if liveCount == 1 && OutsideToInsideClockMismatchWithOptions(recOnly, recordedAt, liveOnly, now, opts) {
-					return true
+				if len(liveOnly) == len(recOnly) {
+					recAll := make([]string, 0, len(rv))
+					for k := range rv {
+						recAll = append(recAll, k)
+					}
+					liveAll := make([]string, 0, len(lv))
+					for k := range lv {
+						liveAll = append(liveAll, k)
+					}
+					slices.Sort(recAll)
+					slices.Sort(liveAll)
+					allMismatch := false
+					for i := range recAll {
+						if OutsideToInsideClockMismatchWithOptions(recAll[i], recordedAt, liveAll[i], now, opts) {
+							allMismatch = true
+							break
+						}
+					}
+					if allMismatch {
+						slices.Sort(recOnly)
+						slices.Sort(liveOnly)
+						for i := range recOnly {
+							if OutsideToInsideClockMismatchWithOptions(recOnly[i], recordedAt, liveOnly[i], now, opts) {
+								return true
+							}
+						}
+					}
 				}
 			}
 		}
@@ -1281,11 +1489,11 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key st
 			}
 		}
 		if rEpoch, lEpoch, ok := parseOutsideClockEpochPair(rs, ls, recordedAt, now); ok {
-			if opts.HasInboundDay != nil && isInboundEpochDay(lEpoch, now, opts) {
-				return true
-			}
-			if isProcessStartTimeKey(key) && !rEpoch.After(recordedAt) && !lEpoch.After(now) {
+			if isProcessStartTimeKey(key) && isPastProcessStartEpoch(rEpoch, lEpoch, recordedAt, now) {
 				return false
+			}
+			if shouldVetoInboundEpoch(ls, rEpoch, lEpoch, now, opts) {
+				return true
 			}
 			return !matchOutsideClockEpoch(rEpoch, lEpoch, recordedAt, now)
 		}
@@ -1365,7 +1573,8 @@ func parseJSONHourNumber(s string) (int, bool) {
 
 // isNumericHourFieldKey matches JSON keys whose leaf identifier word is
 // specifically "hour" or "hr" (excluding durations such as "hours",
-// "uptime_hours", "hrs", or single-letter dimensions such as "h").
+// "uptime_hours", "hrs", rates such as "requests_per_hour" or "rate_per_hr",
+// or single-letter dimensions such as "h").
 func isNumericHourFieldKey(key string) bool {
 	if key == "" {
 		return false
@@ -1375,7 +1584,13 @@ func isNumericHourFieldKey(key string) bool {
 		return false
 	}
 	last := words[len(words)-1]
-	return last == "hour" || last == "hr"
+	if last != "hour" && last != "hr" {
+		return false
+	}
+	if len(words) >= 2 && words[len(words)-2] == "per" {
+		return false
+	}
+	return true
 }
 
 func isProcessStartTimeKey(key string) bool {
