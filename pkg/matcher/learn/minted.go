@@ -273,6 +273,16 @@ func (dc *decider) mintedUses(out []Decision, fields []string) ([]Decision, []st
 			continue
 		}
 		var texts []string // copyTexts, read at the first word that asks
+		if m, steps, ok := mintedUUIDCopy(ms, group, at, rec.Value, live.Value); ok {
+			// A minted UUID copied into a longer text, its runs sharing a
+			// hex group: one use of the minted field at the UUID step, not
+			// one per changed word, which leaves the shared group literal.
+			uat := at
+			uat.Steps = append(slices.Clip(at.Steps), steps...)
+			res = append(res, use(path, uat, -1, m.rec, m.live, m, -1))
+			resFields = append(resFields, path)
+			continue
+		}
 		for _, d := range group {
 			if d.Outcome == OutcomeFresh {
 				d = mintedCopy(d, ms, func(m mintedValue) bool {
@@ -334,6 +344,70 @@ func mintedCopy(d Decision, ms []mintedValue, shows func(m mintedValue) bool, de
 		return decided(m, first)
 	}
 	return d
+}
+
+// mintedUUIDCopy is the minted value whose UUID group, a copy field's words
+// learning split, holds whole in a longer text, and the steps to it there, at:
+// the first m in ms that is a UUID whose runs share a hex group
+// (uuidSharedGroup), where the field's recorded text holds m.rec and round F's
+// holds m.live at one uuid or token step, and group is exactly m's changed
+// words, in order, each made anew at at's own text. A copy of such a UUID
+// decided word by word leaves the shared group literal, which a later run's
+// UUID changes: it is one use of the minted field whole instead.
+func mintedUUIDCopy(ms []mintedValue, group []Decision, at variables.Address, rec, live string) (mintedValue, []variables.Step, bool) {
+	base, rok := at.WordOf(rec)
+	baseLive, lok := at.WordOf(live)
+	if !rok || !lok {
+		return mintedValue{}, nil, false
+	}
+	for _, m := range ms {
+		if !uuidSharedGroup(m.rec, m.live) || !mintedWords(m, group, at) {
+			continue
+		}
+		if steps, ok := uuidStepAt(base, baseLive, m.rec, m.live); ok {
+			return m, steps, true
+		}
+		if steps, ok := tokenStepAt(base, baseLive, m.rec, m.live); ok {
+			return m, steps, true
+		}
+	}
+	return mintedValue{}, nil, false
+}
+
+// mintedWords reports whether group is exactly m's changed words, in order,
+// each made anew at a word of at's text.
+func mintedWords(m mintedValue, group []Decision, at variables.Address) bool {
+	var changed []string
+	for i := range m.rw {
+		if i < len(m.lw) && m.rw[i] != m.lw[i] {
+			changed = append(changed, m.rw[i])
+		}
+	}
+	if len(changed) == 0 || len(group) != len(changed) {
+		return false
+	}
+	for i, d := range group {
+		if d.Outcome != OutcomeFresh || d.At.Word < 0 || d.Recorded != changed[i] || !slices.Equal(d.At.Steps, at.Steps) {
+			return false
+		}
+	}
+	return true
+}
+
+// uuidSharedGroup reports whether rec and live are UUIDs that differ, with at
+// least one of their 5 hex groups equal. That group's word has no decision
+// (its text changed in neither run), so bound word by word it stays literal,
+// and a replay of a later run's UUID, where it changed, fails there.
+func uuidSharedGroup(rec, live string) bool {
+	if rec == live || !uuidForm(rec) || !uuidForm(live) {
+		return false
+	}
+	for _, g := range [][2]int{{0, 8}, {9, 13}, {14, 18}, {19, 23}, {24, 36}} {
+		if rec[g[0]:g[1]] == live[g[0]:g[1]] {
+			return true
+		}
+	}
+	return false
 }
 
 // copyTexts are the recorded texts of a field, whose value is leaf, that
