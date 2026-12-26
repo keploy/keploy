@@ -232,6 +232,14 @@ const (
 	mysqlSlotBytesPrefix  = "\x00keploy_mysql_bytes:"
 )
 
+func mysqlSHA256String(s string) [32]byte {
+	h := sha256.New()
+	writeSHA256String(h, s)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
 func mysqlSlotValueHash(s string) ([32]byte, bool) {
 	inner := s
 	isBytes := strings.HasPrefix(s, mysqlSlotBytesPrefix)
@@ -244,7 +252,7 @@ func mysqlSlotValueHash(s string) ([32]byte, bool) {
 		}
 		parsed, ok := decodeStrictJSONContainer(inner)
 		if !ok {
-			return sha256.Sum256([]byte(s)), true
+			return mysqlSHA256String(s), true
 		}
 		nodes := 0
 		canon, ok := canonicalOrderFreeJSONKeyBounded(parsed, 0, &nodes)
@@ -253,15 +261,15 @@ func mysqlSlotValueHash(s string) ([32]byte, bool) {
 		}
 		if isBytes {
 			h := sha256.New()
-			_, _ = h.Write([]byte(mysqlSlotBytesPrefix))
-			_, _ = h.Write([]byte(canon))
+			writeSHA256String(h, mysqlSlotBytesPrefix)
+			writeSHA256String(h, canon)
 			var sum [32]byte
 			h.Sum(sum[:0])
 			return sum, true
 		}
-		return sha256.Sum256([]byte(canon)), true
+		return mysqlSHA256String(canon), true
 	}
-	return sha256.Sum256([]byte(s)), true
+	return mysqlSHA256String(s), true
 }
 
 func extractMySQLMockSlotScalars(m *models.Mock, reqType string, wantCount int) ([]string, bool) {
@@ -372,6 +380,9 @@ func mysqlLooksLikeJSONContainerText(s string) bool {
 // recording can beat it on unclear leaves or non-date equal leaves) or carries
 // a live scalar value that does not appear in that slot in any later recording
 // of this bucket. Built lazily on the first VerdictUnclear fit so inserts with
+// noLaterExactForDifferingSlotsLocked reports whether no unconsumed recording
+// in the bucket beyond maxAllowedPos carries an exact match for any differing
+// non-date scalar slot between recMock and req, so unique-fit matching for
 // unclear IDs (Snowflake, uuid.hex, cuid, duration_ms) stop at first fit in O(1)
 // even with a complete origin index.
 func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
@@ -382,6 +393,7 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 	pos int,
 	startIdx int,
 	baseOpts dynamicval.Options,
+	isWriteCmd bool,
 ) bool {
 	if req.Header == nil || recMock == nil || pos < 0 {
 		return false
@@ -419,8 +431,12 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 				} else if first != v {
 					b.slotValMulti[k] = true
 				}
-				b.slotValRawMaxPos[mysqlSlotValKey{slot: k, sum: sha256.Sum256([]byte(v))}] = p
-				if sum, hOK := mysqlSlotValueHash(v); hOK {
+				rawSum := mysqlSHA256String(v)
+				b.slotValRawMaxPos[mysqlSlotValKey{slot: k, sum: rawSum}] = p
+				inner := strings.TrimPrefix(v, mysqlSlotBytesPrefix)
+				if !mysqlLooksLikeJSONContainerText(inner) {
+					b.slotValMaxPos[mysqlSlotValKey{slot: k, sum: rawSum}] = p
+				} else if sum, hOK := mysqlSlotValueHash(v); hOK {
 					b.slotValMaxPos[mysqlSlotValKey{slot: k, sum: sum}] = p
 				} else {
 					if b.slotValUnhashableMaxPos == nil {
@@ -443,6 +459,15 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 			}
 			continue
 		}
+		if isWriteCmd {
+			liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
+			if dynamicval.IsMeasuredEqualValue("", liveClean) {
+				recClean := unquoteSQLLiteral(strings.TrimPrefix(recVals[k], mysqlSlotBytesPrefix))
+				if _, knd, _ := dynamicval.MatchFieldValueVerdict("", recClean, liveClean, cOpts); knd == dynamicval.KindMeasured {
+					continue
+				}
+			}
+		}
 		if b.slotValUnhashableMaxPos != nil {
 			if uMax, exists := b.slotValUnhashableMaxPos[k]; exists && uMax > maxAllowedPos {
 				return false
@@ -453,7 +478,7 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 			return false
 		}
 		if recSum, rOK := mysqlSlotValueHash(recVals[k]); rOK && recSum == sum {
-			if rawMax, exists := b.slotValRawMaxPos[mysqlSlotValKey{slot: k, sum: sha256.Sum256([]byte(liveVals[k]))}]; exists && rawMax > maxAllowedPos {
+			if rawMax, exists := b.slotValRawMaxPos[mysqlSlotValKey{slot: k, sum: mysqlSHA256String(liveVals[k])}]; exists && rawMax > maxAllowedPos {
 				return false
 			}
 			continue
@@ -704,6 +729,8 @@ type mysqlOwnTestIndex struct {
 	recJSONCache          *mysqlRecJSONCache
 	multiCmdMocks         []*models.Mock
 	hasUnnamedExec        bool
+	hasPrep               bool
+	hasClose              bool
 }
 
 type mysqlExactBucketAuth struct {
@@ -831,7 +858,19 @@ func buildMySQLOwnTestIndex(ownMocks []*models.Mock) *mysqlOwnTestIndex {
 		recJSONCache:   newMySQLRecJSONCache(),
 	}
 	for _, m := range ownMocks {
-		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLResponses) == 0 {
+		if m == nil || m.Kind != models.MySQL {
+			continue
+		}
+		for i := range m.Spec.MySQLRequests {
+			if h := m.Spec.MySQLRequests[i].Header; h != nil {
+				if h.Type == "COM_STMT_PREPARE" {
+					idx.hasPrep = true
+				} else if h.Type == "COM_STMT_CLOSE" {
+					idx.hasClose = true
+				}
+			}
+		}
+		if len(m.Spec.MySQLResponses) == 0 {
 			continue
 		}
 		if len(m.Spec.MySQLRequests) != 1 {
@@ -1186,9 +1225,10 @@ func tryMySQLOwnTestIndexFastPath(
 	// Step 1: O(1) exact own match by recorded fingerprint.
 	// Compute multiUser/multiDB ONLY over this exact key's bucket (cached)
 	// and stop immediately at the first rank-0 hit.
-	if liveRecKey, ok := mysqlCommandKey(req, decodeCtx, "", ""); ok {
+	liveRecKey, liveRecKeyOK := mysqlCommandKey(req, decodeCtx, "", "")
+	if liveRecKeyOK {
 		var bestExact *models.Mock
-		bestRank := 9
+		bestRank := 18
 		hasTxMismatchExact := false
 		liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
 		idx.mu.Lock()
@@ -1252,7 +1292,16 @@ func tryMySQLOwnTestIndexFastPath(
 				hasTxMismatchExact = true
 				continue
 			}
+			if f, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx); f != "" {
+				continue
+			}
+			if mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, m) {
+				continue
+			}
 			r := mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, multiUser, multiDB)
+			if m.TestModeInfo.Concurrent {
+				r += 9
+			}
 			if r == 0 {
 				bestExact = m
 				break
@@ -1476,7 +1525,7 @@ func tryMySQLOwnTestIndexFastPath(
 	//   daily tables) still match while non-date known values stay protected.
 	// - Repeated WRITE already sent by this test: keep writeRepeatRefused so
 	//   same-day repeats are refused.
-	if mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) {
+	if mysqlSetHasExactRecordedCallWithKey(mockDb, req, liveRecKey, liveRecKeyOK) {
 		if !mysqlCommandIsWrite(req, decodeCtx) || !writeRepeatRefused {
 			return mysqlFastPathResult{}
 		}
@@ -1590,7 +1639,7 @@ func tryMySQLOwnTestIndexFastPath(
 	}
 
 	var bestFallback *models.Mock
-	bestFallbackRank := 9
+	bestFallbackRank := 18
 	bestFallbackMask := false
 	bestFallbackNoiseRule := false
 	bestFallbackPos := -1
@@ -1598,6 +1647,18 @@ func tryMySQLOwnTestIndexFastPath(
 	bestFallbackUPath, bestFallbackUReason := "", ""
 	bestFallbackCandRank := mysqlCandRank{unclear: 1 << 30}
 	var spentMemo mysqlSpentClockWriteMemo
+	isWriteCmd := sqlText != "" && !sqlIsReadOnly(sqlText)
+	var cachedRCLookup mysqlRandomCodeLookup
+	rcLookupBuilt := false
+	ensureRCLookup := func() mysqlRandomCodeLookup {
+		if !rcLookupBuilt {
+			rcLookupBuilt = true
+			if isWriteCmd {
+				cachedRCLookup = newMySQLWriteRandomCodeLookup(mockDb, req, sqlText, bucket.mocks)
+			}
+		}
+		return cachedRCLookup
+	}
 
 	nextMockAlsoFits := func(pos int, evalBase func(*models.Mock) bool) bool {
 		idx.mu.Lock()
@@ -1619,11 +1680,20 @@ func tryMySQLOwnTestIndexFastPath(
 		if isAhead(m) || !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
 			return mysqlFastPathResult{}, false
 		}
+		if f, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx); f != "" {
+			return mysqlFastPathResult{}, false
+		}
+		if mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, m) {
+			return mysqlFastPathResult{}, false
+		}
 
 		// Auth rank check: if this mock has a worse auth rank than
 		// the test's minimum, remember the best fallback and keep scanning for
 		// a rank <= minAuthRank match in the bucket.
 		authRank := mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, bucketMultiUser, bucketMultiDB)
+		if m.TestModeInfo.Concurrent {
+			authRank += 9
+		}
 		if authRank > minAuthRank && bestFallbackVerdict == dynamicval.VerdictAppMinted && authRank >= bestFallbackRank {
 			return mysqlFastPathResult{}, false
 		}
@@ -1732,7 +1802,6 @@ func tryMySQLOwnTestIndexFastPath(
 			}
 		}
 		ensureBaseOpts()
-		isWriteCmd := sqlText != "" && !sqlIsReadOnly(sqlText)
 		if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, sqlText, req, baseOpts, isWriteCmd, writeRepeatRefused, false, &spentMemo) {
 			return mysqlFastPathResult{}, false
 		}
@@ -1745,10 +1814,7 @@ func tryMySQLOwnTestIndexFastPath(
 			return mysqlFastPathResult{}, false
 		}
 		var tracker mysqlUnclearTracker
-		var rcLookup mysqlRandomCodeLookup
-		if isWriteCmd {
-			rcLookup = newMySQLWriteRandomCodeLookup(mockDb, req, sqlText, bucket.mocks)
-		}
+		rcLookup := ensureRCLookup()
 		eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fnames, attrNames, &tracker, rcLookup)
 		fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, true, &fnames, eval, &tracker)
 		if !fit {
@@ -1786,7 +1852,7 @@ func tryMySQLOwnTestIndexFastPath(
 		if v == dynamicval.VerdictUnclear && bestFallback == nil && allowPromotedEarly && pos >= 0 && !candRank.served &&
 			candRank.knownReqDateEqual >= liveReqDateSlots {
 			idx.mu.Lock()
-			unclearEarlyOK = bucket.noLaterExactForDifferingSlotsLocked(req, sqlText, liveStatementParams, m, pos, startIdx, baseOpts)
+			unclearEarlyOK = bucket.noLaterExactForDifferingSlotsLocked(req, sqlText, liveStatementParams, m, pos, startIdx, baseOpts, isWriteCmd)
 			idx.mu.Unlock()
 		}
 		canEarlyReturn := (allowPromotedEarly && candRank.unclear == 0 && !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots &&
@@ -2410,8 +2476,17 @@ func mysqlSetHasExactRecordedCall(mockDb integrations.MockMemDb, req mysql.Reque
 		}
 	}
 	liveKey, ok := mysqlCommandKey(req, decodeCtx, "", "")
-	if !ok {
+	return mysqlSetHasExactRecordedCallWithKey(mockDb, req, liveKey, ok)
+}
+
+func mysqlSetHasExactRecordedCallWithKey(mockDb integrations.MockMemDb, req mysql.Request, liveKey [32]byte, ok bool) bool {
+	if mockDb == nil || req.Header == nil || !ok {
 		return false
+	}
+	if req.Header.Type == comStmtExecute {
+		if ep, epOK := req.Message.(*mysql.StmtExecutePacket); epOK && mysqlExecAllRecordedParamsNull(ep) {
+			return false
+		}
 	}
 	keys, _ := loadMySQLSetExactAndShapeNoise(mockDb)
 	_, hit := keys[liveKey]
@@ -2434,13 +2509,17 @@ type mysqlRandomCodePrepKey struct {
 }
 
 type mysqlSetWriteColsState struct {
-	mu           sync.Mutex
-	built        bool
-	builtKey     uint64
-	byShape      map[mysqlWriteShapeKey][][]string
-	reordByCanon map[mysqlWriteShapeKey][][]string
-	prepTestKey  mysqlMaskedTestKey
-	prepared     map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn
+	mu              sync.Mutex
+	built           bool
+	builtKey        uint64
+	byShape         map[mysqlWriteShapeKey][][]string
+	reordByCanon    map[mysqlWriteShapeKey][][]string
+	minReqTime      map[mysqlWriteShapeKey]time.Time
+	reordMinReqTime map[mysqlWriteShapeKey]time.Time
+	phraseSetPrep   map[mysqlRandomCodePrepKey]dynamicval.GeneratedPhraseColumn
+	prepTestKey     mysqlMaskedTestKey
+	prepared        map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn
+	phraseTestPrep  map[mysqlRandomCodePrepKey]dynamicval.GeneratedPhraseColumn
 }
 
 func (s *mysqlSetWriteColsState) invalidateIfStale(db integrations.MockMemDb) bool {
@@ -2455,8 +2534,12 @@ func (s *mysqlSetWriteColsState) invalidateIfStale(db integrations.MockMemDb) bo
 		s.builtKey = 0
 		s.byShape = nil
 		s.reordByCanon = nil
+		s.minReqTime = nil
+		s.reordMinReqTime = nil
+		s.phraseSetPrep = nil
 		s.prepTestKey = mysqlMaskedTestKey{}
 		s.prepared = nil
+		s.phraseTestPrep = nil
 		s.mu.Unlock()
 		return true
 	}
@@ -2548,9 +2631,26 @@ func appendWriteColsValues(dst map[mysqlWriteShapeKey][][]string, key mysqlWrite
 	dst[key] = cols
 }
 
-func collectMySQLSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*models.Mock) (map[mysqlWriteShapeKey][][]string, map[mysqlWriteShapeKey][][]string, bool) {
+func noteWriteShapeMinTime(dst map[mysqlWriteShapeKey]time.Time, key mysqlWriteShapeKey, ts time.Time) {
+	if ts.IsZero() {
+		return
+	}
+	if prev, ok := dst[key]; !ok || ts.Before(prev) {
+		dst[key] = ts
+	}
+}
+
+func collectMySQLSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*models.Mock) (
+	map[mysqlWriteShapeKey][][]string,
+	map[mysqlWriteShapeKey][][]string,
+	map[mysqlWriteShapeKey]time.Time,
+	map[mysqlWriteShapeKey]time.Time,
+	bool,
+) {
 	byShape := make(map[mysqlWriteShapeKey][][]string, 16)
 	reordByCanon := make(map[mysqlWriteShapeKey][][]string, 8)
+	minReqTime := make(map[mysqlWriteShapeKey]time.Time, 16)
+	reordMinReqTime := make(map[mysqlWriteShapeKey]time.Time, 8)
 	seenPtr := make(map[*models.Mock]struct{}, 64)
 	seenName := make(map[string]struct{}, 64)
 
@@ -2583,14 +2683,18 @@ func collectMySQLSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*model
 				return
 			}
 			if vals, vOK := extractMySQLMockRandomCodeScalars(m, comQuery); vOK && len(vals) > 0 {
-				appendWriteColsValues(byShape, mysqlWriteShapeKey{reqType: comQuery, shape: maskSQLLiterals(id)}, vals)
+				sk := mysqlWriteShapeKey{reqType: comQuery, shape: maskSQLLiterals(id)}
+				appendWriteColsValues(byShape, sk, vals)
+				noteWriteShapeMinTime(minReqTime, sk, m.Spec.ReqTimestampMock)
 			}
 			if rc, rOK := canonicalizeReorderedWriteSQL(id); rOK && len(rc.literals) > 0 {
 				reordLits := make([]string, len(rc.literals))
 				for k, lit := range rc.literals {
 					reordLits[k] = unquoteSQLLiteral(lit)
 				}
-				appendWriteColsValues(reordByCanon, mysqlWriteShapeKey{reqType: comQuery, shape: rc.canonSQL}, reordLits)
+				rk := mysqlWriteShapeKey{reqType: comQuery, shape: rc.canonSQL}
+				appendWriteColsValues(reordByCanon, rk, reordLits)
+				noteWriteShapeMinTime(reordMinReqTime, rk, m.Spec.ReqTimestampMock)
 			}
 		case comStmtExecute:
 			ep, ok := req.Message.(*mysql.StmtExecutePacket)
@@ -2609,7 +2713,9 @@ func collectMySQLSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*model
 			if !vOK || len(vals) == 0 {
 				return
 			}
-			appendWriteColsValues(byShape, mysqlWriteShapeKey{reqType: comStmtExecute, shape: foldKey(id)}, vals)
+			sk := mysqlWriteShapeKey{reqType: comStmtExecute, shape: foldKey(id)}
+			appendWriteColsValues(byShape, sk, vals)
+			noteWriteShapeMinTime(minReqTime, sk, m.Spec.ReqTimestampMock)
 			if rc, rOK := canonicalizeReorderedWriteSQL(id); rOK && len(rc.paramPerm) > 0 && len(vals) >= len(rc.paramPerm) {
 				reordVals := make([]string, len(rc.paramPerm))
 				for k, idx := range rc.paramPerm {
@@ -2617,7 +2723,9 @@ func collectMySQLSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*model
 						reordVals[k] = vals[idx]
 					}
 				}
-				appendWriteColsValues(reordByCanon, mysqlWriteShapeKey{reqType: comStmtExecute, shape: rc.canonSQL}, reordVals)
+				rk := mysqlWriteShapeKey{reqType: comStmtExecute, shape: rc.canonSQL}
+				appendWriteColsValues(reordByCanon, rk, reordVals)
+				noteWriteShapeMinTime(reordMinReqTime, rk, m.Spec.ReqTimestampMock)
 			}
 		}
 	}
@@ -2667,7 +2775,110 @@ func collectMySQLSetWriteCols(mockDb integrations.MockMemDb, extraMocks []*model
 	for _, m := range extraMocks {
 		addMock(m)
 	}
-	return byShape, reordByCanon, rangeErr == nil && !loadErr
+	return byShape, reordByCanon, minReqTime, reordMinReqTime, rangeErr == nil && !loadErr
+}
+
+func mysqlSourceDbForDynamicVal(mockDb integrations.MockMemDb) integrations.MockMemDb {
+	if u, ok := mockDb.(interface{ dynamicValSourceDb() integrations.MockMemDb }); ok && u.dynamicValSourceDb() != nil {
+		return u.dynamicValSourceDb()
+	}
+	return mockDb
+}
+
+func mysqlPhraseLiveOpts(mockDb integrations.MockMemDb, colOpts dynamicval.Options) dynamicval.Options {
+	if mockDb == nil || colOpts.RecordedAt.IsZero() {
+		return colOpts
+	}
+	srcDb := mysqlSourceDbForDynamicVal(mockDb)
+	pOpts := integrations.DynamicValOptions(srcDb, colOpts.RecordedAt)
+	pOpts.FieldName = colOpts.FieldName
+	pOpts.RecordedAt = colOpts.RecordedAt
+	if pOpts.Now.IsZero() {
+		pOpts.Now = colOpts.Now
+	}
+	return pOpts
+}
+
+func lookupMySQLGeneratedPhraseColumn(
+	mockDb integrations.MockMemDb,
+	st *mysqlSetWriteColsState,
+	curKey uint64,
+	canCache bool,
+	hasTestKey bool,
+	testKey mysqlMaskedTestKey,
+	prepKey mysqlRandomCodePrepKey,
+	recVals []string,
+	minAt time.Time,
+	liveVal string,
+	colOpts dynamicval.Options,
+) (dynamicval.Verdict, string) {
+	if len(recVals) < dynamicval.MinGeneratedPhraseColumnRecordings || colOpts.IndexIncomplete || len(colOpts.SkippedBodies) > 0 {
+		return dynamicval.VerdictDifferent, ""
+	}
+	if st != nil && canCache && curKey != 0 {
+		st.mu.Lock()
+		if st.built && st.builtKey == curKey && integrations.KeptGeneration(curKey) {
+			if hasTestKey && st.prepTestKey == testKey {
+				if pCol, ok := st.phraseTestPrep[prepKey]; ok {
+					st.mu.Unlock()
+					if !pCol.Valid() {
+						return dynamicval.VerdictDifferent, ""
+					}
+					return pCol.MatchLive(true, liveVal, mysqlPhraseLiveOpts(mockDb, colOpts))
+				}
+			}
+			setCol, hasSet := st.phraseSetPrep[prepKey]
+			st.mu.Unlock()
+			if !hasSet {
+				srcDb := mysqlSourceDbForDynamicVal(mockDb)
+				setAt := minAt
+				if setAt.IsZero() {
+					setAt = colOpts.RecordedAt
+				}
+				setOpts := integrations.DynamicValSetPhraseOptions(srcDb, colOpts.FieldName, setAt)
+				setCol = dynamicval.PrepareGeneratedPhraseColumn(recVals, setOpts)
+				st.mu.Lock()
+				if st.built && st.builtKey == curKey {
+					if st.phraseSetPrep == nil {
+						st.phraseSetPrep = make(map[mysqlRandomCodePrepKey]dynamicval.GeneratedPhraseColumn, 8)
+					}
+					if len(st.phraseSetPrep) < 256 {
+						st.phraseSetPrep[prepKey] = setCol
+					}
+				}
+				st.mu.Unlock()
+			}
+			if !setCol.Valid() {
+				return dynamicval.VerdictDifferent, ""
+			}
+			liveOpts := mysqlPhraseLiveOpts(mockDb, colOpts)
+			testCol := setCol.ForTest(liveOpts)
+			if hasTestKey {
+				st.mu.Lock()
+				if st.built && st.builtKey == curKey {
+					if st.prepTestKey != testKey {
+						st.prepTestKey = testKey
+						st.prepared = make(map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn, 8)
+						st.phraseTestPrep = make(map[mysqlRandomCodePrepKey]dynamicval.GeneratedPhraseColumn, 8)
+					}
+					if st.phraseTestPrep == nil {
+						st.phraseTestPrep = make(map[mysqlRandomCodePrepKey]dynamicval.GeneratedPhraseColumn, 8)
+					}
+					if len(st.phraseTestPrep) < 256 {
+						st.phraseTestPrep[prepKey] = testCol
+					}
+				}
+				st.mu.Unlock()
+			}
+			if !testCol.Valid() {
+				return dynamicval.VerdictDifferent, ""
+			}
+			return testCol.MatchLive(true, liveVal, liveOpts)
+		}
+		st.mu.Unlock()
+	}
+	liveOpts := mysqlPhraseLiveOpts(mockDb, colOpts)
+	return dynamicval.MatchGeneratedPhraseColumnVerdict(true, recVals, liveVal, liveOpts)
 }
 
 func lookupMySQLRandomCodeColumn(
@@ -2711,57 +2922,73 @@ func lookupMySQLRandomCodeColumn(
 	}
 
 	var recVals []string
+	var minAt time.Time
 	if st != nil {
 		curKey, curOK := mysqlKnownSetKey(mockDb)
 		st.mu.Lock()
 		if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
-			if hasTestKey && st.prepTestKey == testKey {
-				if preparedCol, ok := st.prepared[prepKey]; ok {
-					st.mu.Unlock()
-					return preparedCol.MatchLive(true, liveVal, colOpts)
-				}
-			}
 			var cols [][]string
 			if reordered {
 				cols = st.reordByCanon[key]
+				minAt = st.reordMinReqTime[key]
 			} else {
 				cols = st.byShape[key]
+				minAt = st.minReqTime[key]
 			}
 			if slotIdx < len(cols) {
 				recVals = cols[slotIdx]
 			}
-			st.mu.Unlock()
-			if len(recVals) < dynamicval.MinRandomCodeColumnRecordings {
-				return dynamicval.VerdictDifferent, ""
-			}
-			if !hasTestKey {
-				return dynamicval.MatchRandomCodeColumnVerdict(true, recVals, liveVal, colOpts)
-			}
-			preparedCol := dynamicval.PrepareRandomCodeColumn(recVals, colOpts)
-			st.mu.Lock()
-			if st.built && st.builtKey == curKey {
-				if st.prepTestKey != testKey {
-					st.prepTestKey = testKey
-					st.prepared = make(map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn, 8)
-				}
-				if st.prepared == nil {
-					st.prepared = make(map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn, 8)
-				}
-				if len(st.prepared) < 256 {
-					st.prepared[prepKey] = preparedCol
-				}
+			var preparedCol dynamicval.RandomCodeColumn
+			hasPreparedRC := false
+			if hasTestKey && st.prepTestKey == testKey {
+				preparedCol, hasPreparedRC = st.prepared[prepKey]
 			}
 			st.mu.Unlock()
-			return preparedCol.MatchLive(true, liveVal, colOpts)
+			if hasPreparedRC {
+				if v, r := preparedCol.MatchLive(true, liveVal, colOpts); v == dynamicval.VerdictUnclear {
+					return v, r
+				}
+				return lookupMySQLGeneratedPhraseColumn(mockDb, st, curKey, true, hasTestKey, testKey, prepKey, recVals, minAt, liveVal, colOpts)
+			}
+			if len(recVals) >= dynamicval.MinRandomCodeColumnRecordings {
+				if !hasTestKey {
+					if v, r := dynamicval.MatchRandomCodeColumnVerdict(true, recVals, liveVal, colOpts); v == dynamicval.VerdictUnclear {
+						return v, r
+					}
+				} else {
+					preparedCol = dynamicval.PrepareRandomCodeColumn(recVals, colOpts)
+					st.mu.Lock()
+					if st.built && st.builtKey == curKey {
+						if st.prepTestKey != testKey {
+							st.prepTestKey = testKey
+							st.prepared = make(map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn, 8)
+							st.phraseTestPrep = nil
+						}
+						if st.prepared == nil {
+							st.prepared = make(map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn, 8)
+						}
+						if len(st.prepared) < 256 {
+							st.prepared[prepKey] = preparedCol
+						}
+					}
+					st.mu.Unlock()
+					if v, r := preparedCol.MatchLive(true, liveVal, colOpts); v == dynamicval.VerdictUnclear {
+						return v, r
+					}
+				}
+			}
+			return lookupMySQLGeneratedPhraseColumn(mockDb, st, curKey, true, hasTestKey, testKey, prepKey, recVals, minAt, liveVal, colOpts)
 		}
 		st.mu.Unlock()
 
-		byShape, reordByCanon, cleanBuild := collectMySQLSetWriteCols(mockDb, extraMocks)
+		byShape, reordByCanon, minReqTime, reordMinReqTime, cleanBuild := collectMySQLSetWriteCols(mockDb, extraMocks)
 		var cols [][]string
 		if reordered {
 			cols = reordByCanon[key]
+			minAt = reordMinReqTime[key]
 		} else {
 			cols = byShape[key]
+			minAt = minReqTime[key]
 		}
 		if slotIdx < len(cols) {
 			recVals = cols[slotIdx]
@@ -2769,15 +2996,20 @@ func lookupMySQLRandomCodeColumn(
 
 		afterKey, afterOK := mysqlKnownSetKey(mockDb)
 		shouldArm := false
-		if cleanBuild && curOK && afterOK && curKey != 0 && afterKey == curKey && integrations.KeptGeneration(curKey) {
+		canCache := cleanBuild && curOK && afterOK && curKey != 0 && afterKey == curKey && integrations.KeptGeneration(curKey)
+		if canCache {
 			st.mu.Lock()
 			if !st.built || st.builtKey != curKey {
 				st.byShape = byShape
 				st.reordByCanon = reordByCanon
+				st.minReqTime = minReqTime
+				st.reordMinReqTime = reordMinReqTime
+				st.phraseSetPrep = nil
 				st.builtKey = curKey
 				st.built = true
 				st.prepTestKey = mysqlMaskedTestKey{}
 				st.prepared = nil
+				st.phraseTestPrep = nil
 				shouldArm = true
 			}
 			st.mu.Unlock()
@@ -2785,43 +3017,55 @@ func lookupMySQLRandomCodeColumn(
 		if shouldArm {
 			st.armWhenRestaged(mockDb)
 		}
-		if len(recVals) < dynamicval.MinRandomCodeColumnRecordings {
-			return dynamicval.VerdictDifferent, ""
-		}
-		if !hasTestKey {
-			return dynamicval.MatchRandomCodeColumnVerdict(true, recVals, liveVal, colOpts)
-		}
-		preparedCol := dynamicval.PrepareRandomCodeColumn(recVals, colOpts)
-		if cleanBuild && curOK && afterOK && curKey != 0 && afterKey == curKey {
-			st.mu.Lock()
-			if st.built && st.builtKey == curKey {
-				if st.prepTestKey != testKey {
-					st.prepTestKey = testKey
-					st.prepared = make(map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn, 8)
+		if len(recVals) >= dynamicval.MinRandomCodeColumnRecordings {
+			if !hasTestKey {
+				if v, r := dynamicval.MatchRandomCodeColumnVerdict(true, recVals, liveVal, colOpts); v == dynamicval.VerdictUnclear {
+					return v, r
 				}
-				if st.prepared == nil {
-					st.prepared = make(map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn, 8)
+			} else {
+				preparedCol := dynamicval.PrepareRandomCodeColumn(recVals, colOpts)
+				if canCache {
+					st.mu.Lock()
+					if st.built && st.builtKey == curKey {
+						if st.prepTestKey != testKey {
+							st.prepTestKey = testKey
+							st.prepared = make(map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn, 8)
+							st.phraseTestPrep = nil
+						}
+						if st.prepared == nil {
+							st.prepared = make(map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn, 8)
+						}
+						if len(st.prepared) < 256 {
+							st.prepared[prepKey] = preparedCol
+						}
+					}
+					st.mu.Unlock()
 				}
-				if len(st.prepared) < 256 {
-					st.prepared[prepKey] = preparedCol
+				if v, r := preparedCol.MatchLive(true, liveVal, colOpts); v == dynamicval.VerdictUnclear {
+					return v, r
 				}
 			}
-			st.mu.Unlock()
 		}
-		return preparedCol.MatchLive(true, liveVal, colOpts)
+		return lookupMySQLGeneratedPhraseColumn(mockDb, st, curKey, canCache, hasTestKey, testKey, prepKey, recVals, minAt, liveVal, colOpts)
 	}
 
-	byShape, reordByCanon, _ := collectMySQLSetWriteCols(mockDb, extraMocks)
+	byShape, reordByCanon, _, _, _ := collectMySQLSetWriteCols(mockDb, extraMocks)
 	var cols [][]string
 	if reordered {
 		cols = reordByCanon[key]
 	} else {
 		cols = byShape[key]
 	}
-	if slotIdx >= len(cols) || len(cols[slotIdx]) < dynamicval.MinRandomCodeColumnRecordings {
+	if slotIdx >= len(cols) {
 		return dynamicval.VerdictDifferent, ""
 	}
-	return dynamicval.MatchRandomCodeColumnVerdict(true, cols[slotIdx], liveVal, colOpts)
+	recVals = cols[slotIdx]
+	if len(recVals) >= dynamicval.MinRandomCodeColumnRecordings {
+		if v, r := dynamicval.MatchRandomCodeColumnVerdict(true, recVals, liveVal, colOpts); v == dynamicval.VerdictUnclear {
+			return v, r
+		}
+	}
+	return lookupMySQLGeneratedPhraseColumn(mockDb, nil, 0, false, false, mysqlMaskedTestKey{}, prepKey, recVals, time.Time{}, liveVal, colOpts)
 }
 
 func newMySQLWriteRandomCodeLookup(mockDb integrations.MockMemDb, req mysql.Request, liveSQL string, extraMocks []*models.Mock) mysqlRandomCodeLookup {

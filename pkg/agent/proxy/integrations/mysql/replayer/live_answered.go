@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
-	"io"
 	"math"
 	"sort"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
 )
 
 const (
@@ -164,6 +164,19 @@ type mysqlAuthCheckInfo struct {
 	multiDB   bool
 }
 
+type mysqlPrepCacheKey struct {
+	db    string
+	user  string
+	query string
+}
+
+type mysqlPrepCacheEntry struct {
+	mock *models.Mock
+	resp *mysql.Response
+}
+
+const maxMySQLPrepCachePerTest = 128
+
 // mysqlLiveAnsweredState tracks, for the currently active open test on one
 // store, the last answer given to each exact LIVE request by one of the test's
 // own recordings (along with the recorded request key it paired with), which
@@ -182,6 +195,10 @@ type mysqlLiveAnsweredState struct {
 	authByRecKeyBuilt bool
 	ownIdx            *mysqlOwnTestIndex
 	ownIdxBuilt       bool
+	prepCache         map[mysqlPrepCacheKey]mysqlPrepCacheEntry
+	closeCache        map[mysqlPrepCacheKey]*models.Mock
+	takenByOtherWords []*models.Mock
+	reclaimedOnce     map[string]struct{}
 	inFlight          map[liveInFlightKey]map[*liveConsumeEntry]struct{}
 	inFlightByLive    map[liveKeyWaitKey]map[*liveConsumeEntry]struct{}
 }
@@ -196,6 +213,10 @@ func (s *mysqlLiveAnsweredState) clear() {
 	s.authByRecKeyBuilt = false
 	s.ownIdx = nil
 	s.ownIdxBuilt = false
+	s.prepCache = nil
+	s.closeCache = nil
+	s.takenByOtherWords = nil
+	s.reclaimedOnce = nil
 	s.mu.Unlock()
 }
 
@@ -210,6 +231,10 @@ func (s *mysqlLiveAnsweredState) clearIf(key mysqlMaskedTestKey) {
 		s.authByRecKeyBuilt = false
 		s.ownIdx = nil
 		s.ownIdxBuilt = false
+		s.prepCache = nil
+		s.closeCache = nil
+		s.takenByOtherWords = nil
+		s.reclaimedOnce = nil
 	}
 	s.mu.Unlock()
 }
@@ -233,7 +258,121 @@ func (s *mysqlLiveAnsweredState) resetIfTestChangedLocked(key mysqlMaskedTestKey
 	s.authByRecKeyBuilt = false
 	s.ownIdx = nil
 	s.ownIdxBuilt = false
+	s.prepCache = nil
+	s.closeCache = nil
+	s.takenByOtherWords = nil
+	s.reclaimedOnce = nil
 	return true, false
+}
+
+func lookupMySQLPrepCache(mockDb integrations.MockMemDb, db, user, rawQuery string) (mysqlPrepCacheEntry, bool) {
+	if mockDb == nil || rawQuery == "" {
+		return mysqlPrepCacheEntry{}, false
+	}
+	testKey, ok := activeMaskedPairTestKey(mockDb)
+	if !ok {
+		return mysqlPrepCacheEntry{}, false
+	}
+	st := getMySQLLiveAnsweredState(mockDb)
+	if st == nil {
+		return mysqlPrepCacheEntry{}, false
+	}
+	k := mysqlPrepCacheKey{db: db, user: user, query: rawQuery}
+	st.mu.Lock()
+	if st.activeKey != testKey || !st.ownIdxBuilt || st.ownIdx == nil || st.ownIdx.hasPrep {
+		st.mu.Unlock()
+		return mysqlPrepCacheEntry{}, false
+	}
+	ent, hit := st.prepCache[k]
+	st.mu.Unlock()
+	return ent, hit && ent.mock != nil && ent.resp != nil
+}
+
+func storeMySQLPrepCache(mockDb integrations.MockMemDb, db, user, rawQuery string, m *models.Mock, resp *mysql.Response) {
+	if mockDb == nil || rawQuery == "" || m == nil || resp == nil {
+		return
+	}
+	testKey, ok := activeMaskedPairTestKey(mockDb)
+	if !ok {
+		return
+	}
+	st := getMySQLLiveAnsweredState(mockDb)
+	if st == nil {
+		return
+	}
+	k := mysqlPrepCacheKey{db: db, user: user, query: rawQuery}
+	st.mu.Lock()
+	armRestage, stale := st.resetIfTestChangedLocked(testKey)
+	if !stale && len(st.prepCache) < maxMySQLPrepCachePerTest {
+		if st.prepCache == nil {
+			st.prepCache = make(map[mysqlPrepCacheKey]mysqlPrepCacheEntry, 4)
+		}
+		st.prepCache[k] = mysqlPrepCacheEntry{mock: m, resp: resp}
+	}
+	st.mu.Unlock()
+	if armRestage {
+		integrations.WhenRestaged(mockDb, mysqlLiveAnsweredSlot{}, func() {
+			st.clear()
+		})
+		if curKey, curOK := activeMaskedPairTestKey(mockDb); !curOK || curKey != testKey {
+			st.clearIf(testKey)
+		}
+	}
+}
+
+func lookupMySQLCloseCache(mockDb integrations.MockMemDb, db, user, closeQuery string) (*models.Mock, bool) {
+	if mockDb == nil || closeQuery == "" {
+		return nil, false
+	}
+	testKey, ok := activeMaskedPairTestKey(mockDb)
+	if !ok {
+		return nil, false
+	}
+	st := getMySQLLiveAnsweredState(mockDb)
+	if st == nil {
+		return nil, false
+	}
+	k := mysqlPrepCacheKey{db: db, user: user, query: closeQuery}
+	st.mu.Lock()
+	if st.activeKey != testKey || !st.ownIdxBuilt || st.ownIdx == nil || st.ownIdx.hasClose {
+		st.mu.Unlock()
+		return nil, false
+	}
+	m, hit := st.closeCache[k]
+	st.mu.Unlock()
+	return m, hit && m != nil
+}
+
+func storeMySQLCloseCache(mockDb integrations.MockMemDb, db, user, closeQuery string, m *models.Mock) {
+	if mockDb == nil || closeQuery == "" || m == nil {
+		return
+	}
+	testKey, ok := activeMaskedPairTestKey(mockDb)
+	if !ok {
+		return
+	}
+	st := getMySQLLiveAnsweredState(mockDb)
+	if st == nil {
+		return
+	}
+	k := mysqlPrepCacheKey{db: db, user: user, query: closeQuery}
+	st.mu.Lock()
+	armRestage, stale := st.resetIfTestChangedLocked(testKey)
+	if !stale && len(st.closeCache) < maxMySQLPrepCachePerTest {
+		if st.closeCache == nil {
+			st.closeCache = make(map[mysqlPrepCacheKey]*models.Mock, 4)
+		}
+		st.closeCache[k] = m
+	}
+	st.mu.Unlock()
+	if armRestage {
+		integrations.WhenRestaged(mockDb, mysqlLiveAnsweredSlot{}, func() {
+			st.clear()
+		})
+		if curKey, curOK := activeMaskedPairTestKey(mockDb); !curOK || curKey != testKey {
+			st.clearIf(testKey)
+		}
+	}
 }
 
 func getMySQLLiveAnsweredState(mockDb integrations.MockMemDb) *mysqlLiveAnsweredState {
@@ -308,9 +447,11 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 		return nil
 	}
 	recKey, hasRec := mysqlRecordedCallKey(mock)
+	liveRecKey, hasLiveRec := mysqlCommandKey(req, decodeCtx, "", "")
 	recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, mock, decodeCtx != nil && !decodeCtx.UsernameUnknown && strings.TrimSpace(decodeCtx.Username) != "")
 	liveDateKey, hasLiveDate := mysqlLiveDateSlotKey(req, "")
-	movedPeriod := hasRec && recKey != liveKey && hasLiveDate && mysqlMockUsedPeriodBoundary(mockDb, mock, req)
+	moved := hasRec && (!hasLiveRec || recKey != liveRecKey)
+	movedPeriod := moved && hasLiveDate && mysqlMockUsedPeriodBoundary(mockDb, mock, req)
 	mockName := mock.Name
 	entry := &liveConsumeEntry{done: make(chan struct{})}
 	ifKey := liveInFlightKey{testKey: testKey, mockName: mockName}
@@ -381,7 +522,7 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 							recDB:       keepDB,
 							recUser:     keepUser,
 							hasRec:      hasRec,
-							moved:       hasRec && recKey != liveKey,
+							moved:       moved,
 							movedPeriod: movedPeriod,
 						}
 					}
@@ -588,6 +729,7 @@ func findPairedUnusedOwnMock(mockDb integrations.MockMemDb, cands []*models.Mock
 			}
 		}
 	}
+	var concFallback *models.Mock
 	for _, cand := range cands {
 		if cand == nil || len(cand.Spec.MySQLResponses) == 0 {
 			continue
@@ -606,10 +748,15 @@ func findPairedUnusedOwnMock(mockDb integrations.MockMemDb, cands []*models.Mock
 			if entry.recUser != "" && candUser != "" && entry.recUser != candUser {
 				continue
 			}
-			return cand
+			if !cand.TestModeInfo.Concurrent {
+				return cand
+			}
+			if concFallback == nil {
+				concFallback = cand
+			}
 		}
 	}
-	return nil
+	return concFallback
 }
 
 // wasMySQLMockTakenByOtherLive reports whether own mockName was already
@@ -724,32 +871,377 @@ func mysqlLiveDBAndUser(decodeCtx *wire.DecodeContext) (liveDB, liveUser string)
 	return liveDB, liveUser
 }
 
-// mysqlOwnAuthIsOtherKnown reports whether m carries a KNOWN different login
-// user or database than the live connection (never true for Unknown/absent/masked).
-func mysqlOwnAuthIsOtherKnown(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext) bool {
-	if m == nil || decodeCtx == nil {
+// mysqlSetAuthIndex caches the distinct recorded database names, login users,
+// and destination ports across the staged set (computed once per set) along
+// with live database/user names already observed during replay. This enables
+// the rename rule: refuse for another database/user only when the live name
+// also appears in the recording; otherwise treat as a rename (with one notice)
+// and rank recorded names already in use live last.
+type mysqlSetAuthIndexSlot struct{}
+
+type mysqlSetAuthIndex struct {
+	mu            sync.Mutex
+	setKey        uint64
+	built         bool
+	recordedDBs   map[string]struct{}
+	recordedUsers map[string]struct{}
+	recordedPorts map[string]struct{}
+	liveDBs       map[string]struct{}
+	liveUsers     map[string]struct{}
+}
+
+func (idx *mysqlSetAuthIndex) resetLocked() {
+	idx.built = false
+	idx.setKey = 0
+	idx.recordedDBs = nil
+	idx.recordedUsers = nil
+	idx.recordedPorts = nil
+	idx.liveDBs = nil
+	idx.liveUsers = nil
+}
+
+func getMySQLSetAuthIndex(mockDb integrations.MockMemDb) *mysqlSetAuthIndex {
+	if mockDb == nil {
+		return nil
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		target = mockDb
+	}
+	v, ok := integrations.Keep(target, mysqlSetAuthIndexSlot{}, func() any {
+		return &mysqlSetAuthIndex{}
+	})
+	if !ok {
+		return nil
+	}
+	idx, _ := v.(*mysqlSetAuthIndex)
+	return idx
+}
+
+func (idx *mysqlSetAuthIndex) ensureBuilt(mockDb integrations.MockMemDb) {
+	if idx == nil || mockDb == nil {
+		return
+	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	setKey := mysqlNoticeSetKey(rootDb)
+	idx.mu.Lock()
+	if idx.built && (setKey == 0 || idx.setKey == setKey) {
+		idx.mu.Unlock()
+		return
+	}
+	idx.mu.Unlock()
+
+	dbs := make(map[string]struct{}, 4)
+	users := make(map[string]struct{}, 4)
+	ports := make(map[string]struct{}, 4)
+
+	recordMock := func(m *models.Mock) {
+		if m == nil || m.Kind != models.MySQL {
+			return
+		}
+		if m.Spec.Metadata != nil {
+			if !strings.EqualFold(strings.TrimSpace(m.Spec.Metadata["databaseUnknown"]), "true") {
+				if db := strings.ToLower(strings.TrimSpace(m.Spec.Metadata["database"])); db != "" {
+					dbs[db] = struct{}{}
+				}
+			}
+			u := strings.TrimSpace(m.Spec.Metadata["user"])
+			if u == "" {
+				u = strings.TrimSpace(m.Spec.Metadata["username"])
+			}
+			if u != "" && !isMaskedLoginUser(u, m.Noise) {
+				users[u] = struct{}{}
+			}
+			if p := strings.TrimSpace(m.Spec.Metadata["destPort"]); p != "" {
+				ports[p] = struct{}{}
+			}
+		}
+		for i := range m.Spec.MySQLRequests {
+			switch msg := m.Spec.MySQLRequests[i].Message.(type) {
+			case *mysql.HandshakeResponse41Packet:
+				if msg != nil {
+					if db := strings.ToLower(printable(strings.TrimSpace(msg.Database))); db != "" {
+						dbs[db] = struct{}{}
+					}
+					if u := strings.TrimSpace(msg.Username); u != "" && !isMaskedLoginUser(u, m.Noise) {
+						users[u] = struct{}{}
+					}
+				}
+			case *mysql.InitDBPacket:
+				if msg != nil {
+					if db := strings.ToLower(strings.TrimSpace(msg.Schema)); db != "" {
+						dbs[db] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
+	visited := false
+	_, _ = integrations.RangeRecordedSet(rootDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+		visited = true
+		if m, err := load(); err == nil && m != nil {
+			recordMock(m)
+		}
+		return true
+	})
+	if !visited {
+		_, _ = integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
+			visited = true
+			if m, err := load(); err == nil && m != nil && m.Kind == models.MySQL {
+				recordMock(m)
+			}
+			return true
+		})
+	}
+	if !visited {
+		if ms, err := rootDb.GetPerTestMocksInWindow(); err == nil {
+			for _, m := range ms {
+				recordMock(m)
+			}
+		}
+		if ms, err := rootDb.GetSessionMocks(); err == nil { //nolint:staticcheck // fallback scan for stores without RangeRecordedSet
+			for _, m := range ms {
+				recordMock(m)
+			}
+		}
+		if pool, _, ok := integrations.OutsideTestPool(rootDb, models.MySQL); ok {
+			for _, m := range pool {
+				recordMock(m)
+			}
+		}
+	}
+
+	idx.mu.Lock()
+	if setKey != 0 && idx.setKey != 0 && idx.setKey != setKey {
+		idx.liveDBs = nil
+		idx.liveUsers = nil
+	}
+	idx.setKey = setKey
+	idx.recordedDBs = dbs
+	idx.recordedUsers = users
+	idx.recordedPorts = ports
+	idx.built = true
+	idx.mu.Unlock()
+	if setKey != 0 {
+		integrations.WhenRestaged(rootDb, mysqlSetAuthIndexSlot{}, func() {
+			idx.mu.Lock()
+			if idx.setKey == setKey {
+				idx.resetLocked()
+			}
+			idx.mu.Unlock()
+		})
+	}
+}
+
+func noteMySQLLiveAuth(mockDb integrations.MockMemDb, liveDB, liveUser string) {
+	liveDB = strings.ToLower(strings.TrimSpace(liveDB))
+	liveUser = strings.TrimSpace(liveUser)
+	if (liveDB == "" && liveUser == "") || mockDb == nil || isProbeMockDb(mockDb) {
+		return
+	}
+	idx := getMySQLSetAuthIndex(mockDb)
+	if idx == nil {
+		return
+	}
+	idx.ensureBuilt(mockDb)
+	idx.mu.Lock()
+	if liveDB != "" {
+		if idx.liveDBs == nil {
+			idx.liveDBs = make(map[string]struct{}, 4)
+		}
+		idx.liveDBs[liveDB] = struct{}{}
+	}
+	if liveUser != "" && !isMaskedLoginUser(liveUser, nil) {
+		if idx.liveUsers == nil {
+			idx.liveUsers = make(map[string]struct{}, 4)
+		}
+		idx.liveUsers[liveUser] = struct{}{}
+	}
+	idx.mu.Unlock()
+}
+
+func mysqlSetHasRecordedDB(mockDb integrations.MockMemDb, db string) bool {
+	db = strings.ToLower(strings.TrimSpace(db))
+	if db == "" || mockDb == nil {
 		return false
+	}
+	idx := getMySQLSetAuthIndex(mockDb)
+	if idx == nil {
+		return false
+	}
+	idx.ensureBuilt(mockDb)
+	idx.mu.Lock()
+	_, ok := idx.recordedDBs[db]
+	idx.mu.Unlock()
+	return ok
+}
+
+func mysqlSetHasRecordedUser(mockDb integrations.MockMemDb, user string) bool {
+	user = strings.TrimSpace(user)
+	if user == "" || mockDb == nil {
+		return false
+	}
+	idx := getMySQLSetAuthIndex(mockDb)
+	if idx == nil {
+		return false
+	}
+	idx.ensureBuilt(mockDb)
+	idx.mu.Lock()
+	_, ok := idx.recordedUsers[user]
+	idx.mu.Unlock()
+	return ok
+}
+
+func mysqlSetHasMultipleRecordedUsers(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil {
+		return false
+	}
+	idx := getMySQLSetAuthIndex(mockDb)
+	if idx == nil {
+		return false
+	}
+	idx.ensureBuilt(mockDb)
+	idx.mu.Lock()
+	n := len(idx.recordedUsers)
+	idx.mu.Unlock()
+	return n >= 2
+}
+
+func mysqlSetHasMultipleRecordedDBs(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil {
+		return false
+	}
+	idx := getMySQLSetAuthIndex(mockDb)
+	if idx == nil {
+		return false
+	}
+	idx.ensureBuilt(mockDb)
+	idx.mu.Lock()
+	n := len(idx.recordedDBs)
+	idx.mu.Unlock()
+	return n >= 2
+}
+
+func mysqlSetIsLiveDB(mockDb integrations.MockMemDb, db string) bool {
+	db = strings.ToLower(strings.TrimSpace(db))
+	if db == "" || mockDb == nil {
+		return false
+	}
+	idx := getMySQLSetAuthIndex(mockDb)
+	if idx == nil {
+		return false
+	}
+	idx.mu.Lock()
+	_, ok := idx.liveDBs[db]
+	idx.mu.Unlock()
+	return ok
+}
+
+func mysqlSetIsLiveUser(mockDb integrations.MockMemDb, user string) bool {
+	user = strings.TrimSpace(user)
+	if user == "" || mockDb == nil {
+		return false
+	}
+	idx := getMySQLSetAuthIndex(mockDb)
+	if idx == nil {
+		return false
+	}
+	idx.mu.Lock()
+	_, ok := idx.liveUsers[user]
+	idx.mu.Unlock()
+	return ok
+}
+
+func noticeMySQLAuthRenameOnce(logger *zap.Logger, mockDb integrations.MockMemDb, field, recVal, liveVal string) {
+	if logger == nil || mockDb == nil || isProbeMockDb(mockDb) || recVal == "" || liveVal == "" || recVal == liveVal {
+		return
+	}
+	key := "authrename:" + field + ":" + recVal + "->" + liveVal
+	if markMySQLDynamicNoticeOnce(logger, mockDb, key) {
+		logger.Info("mysql replay notice: renamed "+field+" matched against recording",
+			zap.String("field", field),
+			zap.String("recorded", recVal),
+			zap.String("live", liveVal))
+	}
+}
+
+func mysqlNoticeIfRenamedServed(logger *zap.Logger, mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext) {
+	if logger == nil || mockDb == nil || m == nil || decodeCtx == nil || isProbeMockDb(mockDb) {
+		return
 	}
 	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
 	if liveDB == "" && liveUser == "" {
-		return false
+		return
 	}
 	recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, m, liveUser != "")
-	if liveUser != "" && recUser != "" && recUser != liveUser {
-		return true
+	if liveDB != "" && recDB != "" && recDB != liveDB && !mysqlSetHasRecordedDB(mockDb, liveDB) {
+		noticeMySQLAuthRenameOnce(logger, mockDb, "database", recDB, liveDB)
 	}
-	if liveDB != "" && recDB != "" && recDB != liveDB {
-		return true
+	if liveUser != "" && recUser != "" && recUser != liveUser && !mysqlSetHasRecordedUser(mockDb, liveUser) {
+		noticeMySQLAuthRenameOnce(logger, mockDb, "user", recUser, liveUser)
 	}
-	return false
 }
 
-// mysqlOwnAuthRankWithMulti implements Points 21b, 21e, 30, and 31:
-//   - When at most one distinct known login (or database) exists among the
-//     candidates, Unknown counts as that login (rank 0) and recorded order stays.
-//   - When two or more distinct known logins (or databases) exist, rank order is:
-//     same known (0), then Unknown (1), then another known (2).
-//
+// mysqlOtherAuthDiff returns ("database" or "user", recorded, live) when m
+// belongs to another known database or user while the live database/user also
+// appears in the recorded set. Never returns a password.
+func mysqlOtherAuthDiff(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext) (field, recVal, liveVal string) {
+	if m == nil || decodeCtx == nil {
+		return "", "", ""
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	if liveDB == "" && liveUser == "" {
+		return "", "", ""
+	}
+	recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, m, liveUser != "")
+	if liveDB != "" && recDB != "" && recDB != liveDB && mysqlSetHasRecordedDB(mockDb, liveDB) {
+		return "database", recDB, liveDB
+	}
+	if liveUser != "" && recUser != "" && recUser != liveUser && mysqlSetHasRecordedUser(mockDb, liveUser) {
+		return "user", recUser, liveUser
+	}
+	return "", "", ""
+}
+
+// mysqlOwnAuthIsOtherKnown reports whether m carries a KNOWN different login
+// user or database than the live connection AND the live name also appears in
+// the recorded set (never true for Unknown/absent/masked or for a renamed
+// database/user that occurs nowhere in the recording).
+func mysqlOwnAuthIsOtherKnown(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext) bool {
+	field, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx)
+	return field != ""
+}
+
+// mysqlAuthFieldRank computes the 0..2 affinity rank of one auth field
+// (database or user) consistently for both candidate ranking and per-call
+// minimum-rank computation:
+//   - Same known value (rec == live): 0
+//   - Unknown recorded value (rec == ""): 1 when multi, else 0
+//   - Different known value (rec != live):
+//   - If live appears in the recorded set (not a rename): 2
+//   - If live is renamed (absent from recording) and rec is in use live: 2 (last)
+//   - If live is renamed and rec is NOT in use live: 1 (ahead of live-seen, behind unknown)
+func mysqlAuthFieldRank(recVal, liveVal string, multi, liveInSet, recIsLive bool) int {
+	if liveVal == "" || recVal == liveVal {
+		return 0
+	}
+	if recVal == "" {
+		if multi {
+			return 1
+		}
+		return 0
+	}
+	if liveInSet || recIsLive {
+		return 2
+	}
+	return 1
+}
+
+// mysqlOwnAuthRankWithMulti implements login/database candidate ordering.
 // Combined rank is userRank*3 + dbRank in 0..8; it never refuses.
 func mysqlOwnAuthRankWithMulti(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext, multiUser, multiDB bool) int {
 	if m == nil || decodeCtx == nil {
@@ -760,26 +1252,12 @@ func mysqlOwnAuthRankWithMulti(mockDb integrations.MockMemDb, m *models.Mock, de
 		return 0
 	}
 	recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, m, liveUser != "")
-	userRank := 0
-	if liveUser != "" {
-		if recUser == "" {
-			if multiUser {
-				userRank = 1
-			}
-		} else if recUser != liveUser {
-			userRank = 2
-		}
-	}
-	dbRank := 0
-	if liveDB != "" {
-		if recDB == "" {
-			if multiDB {
-				dbRank = 1
-			}
-		} else if recDB != liveDB {
-			dbRank = 2
-		}
-	}
+	userRank := mysqlAuthFieldRank(recUser, liveUser, multiUser,
+		liveUser != "" && mysqlSetHasRecordedUser(mockDb, liveUser),
+		recUser != "" && mysqlSetIsLiveUser(mockDb, recUser))
+	dbRank := mysqlAuthFieldRank(recDB, liveDB, multiDB,
+		liveDB != "" && mysqlSetHasRecordedDB(mockDb, liveDB),
+		recDB != "" && mysqlSetIsLiveDB(mockDb, recDB))
 	return userRank*3 + dbRank
 }
 
@@ -804,32 +1282,16 @@ func mysqlOwnAuthRankForCall(mockDb integrations.MockMemDb, m *models.Mock, req 
 	return mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, info.multiUser, info.multiDB)
 }
 
-func computeAuthInfoFromSummary(summary *mysqlRecKeyAuthSummary, liveDB, liveUser string) mysqlAuthCheckInfo {
+func computeAuthInfoFromSummary(mockDb integrations.MockMemDb, summary *mysqlRecKeyAuthSummary, liveDB, liveUser string) mysqlAuthCheckInfo {
 	if summary == nil || len(summary.pairs) == 0 {
 		return mysqlAuthCheckInfo{}
 	}
+	liveUserInSet := liveUser != "" && mysqlSetHasRecordedUser(mockDb, liveUser)
+	liveDBInSet := liveDB != "" && mysqlSetHasRecordedDB(mockDb, liveDB)
 	minRank := 8
 	for _, p := range summary.pairs {
-		userRank := 0
-		if liveUser != "" {
-			if p.user == "" {
-				if summary.multiUser {
-					userRank = 1
-				}
-			} else if p.user != liveUser {
-				userRank = 2
-			}
-		}
-		dbRank := 0
-		if liveDB != "" {
-			if p.db == "" {
-				if summary.multiDB {
-					dbRank = 1
-				}
-			} else if p.db != liveDB {
-				dbRank = 2
-			}
-		}
+		userRank := mysqlAuthFieldRank(p.user, liveUser, summary.multiUser, liveUserInSet, p.user != "" && mysqlSetIsLiveUser(mockDb, p.user))
+		dbRank := mysqlAuthFieldRank(p.db, liveDB, summary.multiDB, liveDBInSet, p.db != "" && mysqlSetIsLiveDB(mockDb, p.db))
 		if r := userRank*3 + dbRank; r < minRank {
 			minRank = r
 			if minRank == 0 {
@@ -875,7 +1337,7 @@ func mysqlCallAuthInfo(mockDb integrations.MockMemDb, req mysql.Request, decodeC
 	if st.activeKey == testKey && st.authByRecKeyBuilt {
 		summary := st.authByRecKey[recKey]
 		st.mu.Unlock()
-		return computeAuthInfoFromSummary(summary, liveDB, liveUser)
+		return computeAuthInfoFromSummary(mockDb, summary, liveDB, liveUser)
 	}
 	st.mu.Unlock()
 
@@ -951,7 +1413,7 @@ func mysqlCallAuthInfo(mockDb integrations.MockMemDb, req mysql.Request, decodeC
 			st.clearIf(testKey)
 		}
 	}
-	return computeAuthInfoFromSummary(summary, liveDB, liveUser)
+	return computeAuthInfoFromSummary(mockDb, summary, liveDB, liveUser)
 }
 
 // mysqlCallMinAuthRank returns the lowest Point 31 auth rank (0..8) among the
@@ -960,44 +1422,63 @@ func mysqlCallMinAuthRank(mockDb integrations.MockMemDb, req mysql.Request, deco
 	return mysqlCallAuthInfo(mockDb, req, decodeCtx).minRank
 }
 
-// orderSliceByOwnAuth stably orders candidates by Point 31 auth rank: when the
-// candidate set holds at most one known login (or DB), Unknown counts as that
-// login and recorded order stays; when two or more distinct known logins (or
-// DBs) exist, same known comes first, then Unknown, then another known.
+// orderSliceByOwnAuth stably orders candidates with own non-Concurrent
+// recordings strictly ahead of Concurrent neighbour recordings, and within each
+// tier by login/DB affinity rank (putting live-seen DBs/users last on rename).
 func orderSliceByOwnAuth[T any](mockDb integrations.MockMemDb, cands []T, mockOf func(T) *models.Mock, decodeCtx *wire.DecodeContext) []T {
-	if len(cands) <= 1 || decodeCtx == nil {
+	if len(cands) <= 1 {
 		return cands
 	}
 	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
-	if liveDB == "" && liveUser == "" {
+	hasAuth := decodeCtx != nil && (liveDB != "" || liveUser != "")
+	multiUser := liveUser != "" && mysqlSetHasMultipleRecordedUsers(mockDb)
+	multiDB := liveDB != "" && mysqlSetHasMultipleRecordedDBs(mockDb)
+	var firstUser, firstDB string
+	hasConc := false
+	hasNonConc := false
+	for _, c := range cands {
+		m := mockOf(c)
+		if m != nil && m.TestModeInfo.Concurrent {
+			hasConc = true
+		} else {
+			hasNonConc = true
+		}
+		if hasAuth && (!multiUser || !multiDB) {
+			recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, m, liveUser != "")
+			if recUser != "" {
+				if firstUser == "" {
+					firstUser = recUser
+				} else if recUser != firstUser {
+					multiUser = true
+				}
+			}
+			if recDB != "" {
+				if firstDB == "" {
+					firstDB = recDB
+				} else if recDB != firstDB {
+					multiDB = true
+				}
+			}
+		}
+	}
+	if !hasAuth && !(hasConc && hasNonConc) {
 		return cands
 	}
-	var firstUser, firstDB string
-	multiUser, multiDB := false, false
-	for _, c := range cands {
-		recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, mockOf(c), liveUser != "")
-		if recUser != "" {
-			if firstUser == "" {
-				firstUser = recUser
-			} else if recUser != firstUser {
-				multiUser = true
-			}
+	rankOf := func(c T) int {
+		m := mockOf(c)
+		r := 0
+		if hasAuth {
+			r = mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, multiUser, multiDB)
 		}
-		if recDB != "" {
-			if firstDB == "" {
-				firstDB = recDB
-			} else if recDB != firstDB {
-				multiDB = true
-			}
+		if m != nil && m.TestModeInfo.Concurrent {
+			r += 9
 		}
-		if multiUser && multiDB {
-			break
-		}
+		return r
 	}
 	prev := -1
 	inOrder := true
 	for _, c := range cands {
-		r := mysqlOwnAuthRankWithMulti(mockDb, mockOf(c), decodeCtx, multiUser, multiDB)
+		r := rankOf(c)
 		if r < prev {
 			inOrder = false
 			break
@@ -1007,9 +1488,9 @@ func orderSliceByOwnAuth[T any](mockDb integrations.MockMemDb, cands []T, mockOf
 	if inOrder {
 		return cands
 	}
-	var buckets [9][]T
+	var buckets [18][]T
 	for _, c := range cands {
-		r := mysqlOwnAuthRankWithMulti(mockDb, mockOf(c), decodeCtx, multiUser, multiDB)
+		r := rankOf(c)
 		buckets[r] = append(buckets[r], c)
 	}
 	out := make([]T, 0, len(cands))
@@ -1133,15 +1614,34 @@ func mysqlCommandKey(req mysql.Request, decodeCtx *wire.DecodeContext, dbName, u
 	return sum, true
 }
 
+var mysqlSHA256BufPool = sync.Pool{
+	New: func() any {
+		return new([512]byte)
+	},
+}
+
 func writeLiveUint64(h hash.Hash, v uint64) {
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], v)
-	_, _ = h.Write(buf[:])
+	bp := mysqlSHA256BufPool.Get().(*[512]byte)
+	binary.LittleEndian.PutUint64(bp[:8], v)
+	_, _ = h.Write(bp[:8])
+	mysqlSHA256BufPool.Put(bp)
+}
+
+func writeSHA256String(h hash.Hash, s string) {
+	if len(s) == 0 {
+		return
+	}
+	bp := mysqlSHA256BufPool.Get().(*[512]byte)
+	for i := 0; i < len(s); i += len(bp) {
+		n := copy(bp[:], s[i:])
+		_, _ = h.Write(bp[:n])
+	}
+	mysqlSHA256BufPool.Put(bp)
 }
 
 func writeLiveStr(h hash.Hash, s string) {
 	writeLiveUint64(h, uint64(len(s)))
-	_, _ = io.WriteString(h, s)
+	writeSHA256String(h, s)
 }
 
 func writeLiveBytes(h hash.Hash, b []byte) {

@@ -1060,6 +1060,8 @@ func (s *mysqlDynamicNoticeState) armWhenRestaged(mockDb integrations.MockMemDb,
 			s.servedWrites = nil
 			s.setKey = 0
 			s.scopeViewKey = 0
+			s.outsideServed = nil
+			s.outsideSetGen = 0
 		}
 		if curGen != 0 && s.outsideSetGen != 0 && curGen != s.outsideSetGen {
 			s.outsideServed = nil
@@ -1769,6 +1771,50 @@ func evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx context.Context, fieldNa
 	return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, opts, false, false, tracker, rcCheck)
 }
 
+func mysqlDifferingEmbeddedDateIsKnown(opts dynamicval.Options, recVal, liveVal string) bool {
+	if recVal == liveVal || (opts.IsKnownValue == nil && opts.WasAnsweredBefore == nil) {
+		return false
+	}
+	trimmed := strings.TrimSuffix(liveVal, "%")
+	spans := findMySQLEmbeddedDateSpans(trimmed)
+	if len(spans) == 0 {
+		return false
+	}
+	check := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		if opts.IsKnownValue != nil && opts.IsKnownValue(s) {
+			return true
+		}
+		if opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() && opts.WasAnsweredBefore(s, opts.RecordedAt) {
+			return true
+		}
+		return false
+	}
+	for _, sp := range spans {
+		// Bare dates are handled directly by dynamicval; only guard embedded
+		// dates inside compound values or table names (e.g. report:2026-12-26, events_20261226).
+		if sp.start == 0 && sp.end == len(trimmed) {
+			continue
+		}
+		sub := trimmed[sp.start:sp.end]
+		if strings.Contains(recVal, sub) {
+			continue
+		}
+		if check(sub) {
+			return true
+		}
+		if len(sub) == 8 && check(sub[0:4]+"-"+sub[4:6]+"-"+sub[6:8]) {
+			return true
+		}
+		if len(sub) == 10 && (sub[4] == '-' || sub[4] == '/') && (sub[7] == '-' || sub[7] == '/') && check(sub[0:4]+sub[5:7]+sub[8:10]) {
+			return true
+		}
+	}
+	return false
+}
+
 func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
@@ -1808,14 +1854,31 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 	if tracker != nil {
 		tracker.diffLeaves++
 	}
+	allowCrossZone := func(v dynamicval.Verdict, reason string) bool {
+		if v == dynamicval.VerdictAppMinted || opts.RecordedAt.IsZero() || opts.IndexIncomplete {
+			return false
+		}
+		if v == dynamicval.VerdictDifferent && (strings.Contains(reason, "known") || strings.Contains(reason, "answered") || strings.Contains(reason, "inbound")) {
+			return false
+		}
+		if !mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, opts.Now) &&
+			!mysqlCanUseYearMonthClockHelper(recVal, liveVal, opts.RecordedAt, opts.Now) {
+			return false
+		}
+		if mysqlValueOrEmbeddedDateKnown(opts, liveVal) || mysqlValueOrEmbeddedDateKnown(opts, recVal) {
+			return false
+		}
+		return true
+	}
 	if isIdent {
 		sqlOpts := opts
 		sqlOpts.SQLName = true
 		v, reason := dynamicval.MatchTableNameVerdict(recVal, liveVal, sqlOpts)
-		if v != dynamicval.VerdictAppMinted && !opts.RecordedAt.IsZero() &&
-			mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, opts.Now) &&
-			!(opts.IsKnownValue != nil && opts.IsKnownValue(liveVal)) &&
-			!(opts.IsKnownDate != nil && opts.IsKnownDate(liveVal)) &&
+		if v != dynamicval.VerdictDifferent && mysqlDifferingEmbeddedDateIsKnown(opts, recVal, liveVal) {
+			tracker.note(dynamicval.VerdictDifferent, dynamicval.KindNone)
+			return dynamicval.VerdictDifferent, "known_value"
+		}
+		if allowCrossZone(v, reason) &&
 			dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, opts.Now) {
 			tracker.noteSameClockDate()
 			return dynamicval.VerdictAppMinted, ""
@@ -1825,11 +1888,21 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 	}
 
 	v, kind, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, opts)
-	if v != dynamicval.VerdictAppMinted && !opts.RecordedAt.IsZero() &&
-		mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, opts.Now) &&
-		!(opts.IsKnownValue != nil && opts.IsKnownValue(liveVal)) &&
-		!(opts.IsKnownDate != nil && opts.IsKnownDate(liveVal)) &&
-		!(opts.WasAnsweredBefore != nil && opts.WasAnsweredBefore(liveVal, opts.RecordedAt)) &&
+	if v != dynamicval.VerdictDifferent && mysqlDifferingEmbeddedDateIsKnown(opts, recVal, liveVal) {
+		tracker.note(dynamicval.VerdictDifferent, dynamicval.KindNone)
+		return dynamicval.VerdictDifferent, "known_value"
+	}
+	if v != dynamicval.VerdictDifferent && !opts.RecordedAt.IsZero() && !opts.IndexIncomplete {
+		if _, _, rSep, rYM := parseMySQLYearMonthToken(recVal); rYM {
+			if _, _, lSep, lYM := parseMySQLYearMonthToken(liveVal); lYM && rSep == lSep {
+				if !dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, opts.Now) {
+					tracker.note(dynamicval.VerdictDifferent, dynamicval.KindNone)
+					return dynamicval.VerdictDifferent, "wrong_month"
+				}
+			}
+		}
+	}
+	if allowCrossZone(v, reason) &&
 		mysqlCanUseCrossZoneClockHelper(recVal, liveVal, fieldName) &&
 		dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, opts.Now) {
 		tracker.noteSameClockDate()
@@ -2080,22 +2153,6 @@ type mysqlParsedDateInstant struct {
 	isDayOrMidnight bool
 }
 
-var mysqlInstantLayouts = []string{
-	time.RFC3339Nano,
-	time.RFC3339,
-	"2006-01-02 15:04:05.999999999-07:00",
-	"2006-01-02 15:04:05.999999999-0700",
-	"2006-01-02 15:04:05.999999999-07",
-	"2006-01-02 15:04:05.999999999Z07:00",
-	"2006-01-02 15:04:05.999999999",
-	"2006-01-02 15:04:05-07:00",
-	"2006-01-02 15:04:05-0700",
-	"2006-01-02 15:04:05-07",
-	"2006-01-02 15:04:05",
-	"2006-01-02T15:04:05.999999999",
-	"2006-01-02T15:04:05",
-}
-
 func parseMySQLDateInstant(raw string) mysqlParsedDateInstant {
 	s := strings.TrimSpace(strings.TrimSuffix(raw, "%"))
 	if len(s) < 8 || len(s) > 40 {
@@ -2110,20 +2167,18 @@ func parseMySQLDateInstant(raw string) mysqlParsedDateInstant {
 			isDayOrMidnight: true,
 		}
 	}
-	for _, layout := range mysqlInstantLayouts {
-		if t, err := time.Parse(layout, s); err == nil {
-			u := t.UTC()
-			mid := u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0
-			dk := ""
-			if mid {
-				dk = u.Format("2006-01-02")
-			}
-			return mysqlParsedDateInstant{
-				unixSec:         u.Unix(),
-				hasInstant:      true,
-				dayKey:          dk,
-				isDayOrMidnight: mid,
-			}
+	if t, _, hasSec, ok := parseMySQLFastISODateTime(s); ok && hasSec {
+		u := t.UTC()
+		mid := u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0
+		dk := ""
+		if mid {
+			dk = u.Format("2006-01-02")
+		}
+		return mysqlParsedDateInstant{
+			unixSec:         u.Unix(),
+			hasInstant:      true,
+			dayKey:          dk,
+			isDayOrMidnight: mid,
 		}
 	}
 	return mysqlParsedDateInstant{}
@@ -2172,28 +2227,15 @@ func mysqlDateInstantSpellings(val string, loc *time.Location) []string {
 }
 
 // isMySQLMeasuredEqualLeaf reports whether an equal non-date column leaf is a
-// measured runtime value (e.g. duration_ms, latency_ms, elapsed_ns). Measured
-// columns fluctuate from run to run and must not break ranking ties in favor
-// of a later recording whose measurement coincidentally equals the live value.
+// measured runtime value (e.g. duration_ms, latency_ms, elapsed_ns, or
+// measured count/size prose). Measured columns fluctuate from run to run and
+// must not break ranking ties in favor of a later recording whose measurement
+// coincidentally equals the live value.
 func isMySQLMeasuredEqualLeaf(colName, val string) bool {
-	if colName == "" || val == "" {
+	if val == "" {
 		return false
 	}
-	alt := "999"
-	if val == "999" {
-		alt = "998"
-	}
-	if len(val) >= 2 {
-		last := val[len(val)-1]
-		if last == 's' || last == 'm' || last == 'h' {
-			alt = "999ms"
-			if val == "999ms" {
-				alt = "998ms"
-			}
-		}
-	}
-	_, kind, _ := dynamicval.MatchFieldValueVerdict(colName, val, alt, dynamicval.Options{IndexIncomplete: true})
-	return kind == dynamicval.KindMeasured
+	return dynamicval.IsMeasuredEqualValue(colName, val)
 }
 
 func mysqlCandidateEqualAndDateStats(
