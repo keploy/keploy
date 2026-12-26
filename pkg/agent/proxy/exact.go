@@ -305,6 +305,16 @@ type exactView struct {
 	bootOfferedMu    sync.RWMutex
 	bootOfferedKinds map[models.Kind]bool
 	bootHeld         map[string]struct{}
+	// bootDiskByKind lazily caches session-tier recordings read from
+	// unfilteredDisk by kind while v.atAppStart is true, so app start-up calls
+	// whose only recording belongs to a test (e.g. Generic or legacy HTTP/MySQL
+	// without stated lifetime) still match before test-1 opens and are dropped
+	// automatically when the first test replaces v.
+	bootDiskMu      sync.Mutex
+	bootDiskLoaded  map[models.Kind]bool
+	bootDiskLoading map[models.Kind]chan struct{}
+	bootDiskByKind  map[models.Kind][]*models.Mock
+	bootDiskByName  map[string]*models.Mock
 	// outside is the manager's outsideAnswers, and epoch its stagingEpoch.
 	outside *outsideAnswers
 	epoch   *atomic.Uint64
@@ -1329,7 +1339,21 @@ func (m *MockManager) lookupLiveOutsideMock(mk *models.Mock) *models.Mock {
 //     recordings from any prior epoch.
 //  3. On a miss while an UnfilteredWindow is active, verifies against the
 //     window's off-heap DiskMocks index.
+func (v *exactView) lookupBootDisk(name string) *models.Mock {
+	if v == nil || name == "" {
+		return nil
+	}
+	v.bootDiskMu.Lock()
+	mk := v.bootDiskByName[name]
+	v.bootDiskMu.Unlock()
+	return mk
+}
+
 func (m *MockManager) resolveOutsideStaged(st *outsideState, mk *models.Mock) *models.Mock {
+	return m.resolveOutsideStagedIn(m.exact.view.Load(), st, mk)
+}
+
+func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk *models.Mock) *models.Mock {
 	if mk == nil || mk.Name == "" {
 		return nil
 	}
@@ -1341,6 +1365,15 @@ func (m *MockManager) resolveOutsideStaged(st *outsideState, mk *models.Mock) *m
 	}
 	if staged := st.lookupStaged(mk.Name); staged != nil {
 		return staged
+	}
+	if v != nil && v.atAppStart {
+		if bm := v.lookupBootDisk(mk.Name); bm != nil {
+			if st != nil {
+				actual, _ := st.admitted.LoadOrStore(bm.Name, bm)
+				return actual.(*models.Mock)
+			}
+			return bm
+		}
 	}
 	w := m.activeUnfilteredWindow()
 	if w == nil || w.store == nil || mk.TestModeInfo.ID < 0 {
@@ -6085,7 +6118,8 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 		}
 		var held map[string]struct{}
 		var seenName map[string]struct{}
-		if nonEmptyTrees > 1 || (onlyTree != nil && onlyTree.hasDuplicateNames()) {
+		hasBootDisk := kind != "" && m.activeUnfilteredWindow() == nil && m.hasBootUnfilteredDiskSrc()
+		if hasBootDisk || nonEmptyTrees > 1 || (onlyTree != nil && onlyTree.hasDuplicateNames()) {
 			seenName = make(map[string]struct{}, est)
 		}
 		var seenPtr map[*models.Mock]struct{}
@@ -6146,6 +6180,13 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 		}
 		for _, mk := range unfiltVals {
 			appendBoot(mk, false)
+		}
+		// Only when the staged trees hold nothing of kind at app start,
+		// lazily read bounded test-owned session mocks from unfilteredDisk.
+		if hasBootDisk && len(pool) == 0 {
+			for _, mk := range m.loadBootUnfilteredDiskByKind(v, kind, seenName) {
+				appendBoot(mk, false)
+			}
 		}
 		v.bootOfferedMu.Lock()
 		if v.bootOfferedKinds == nil {
@@ -6355,7 +6396,7 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 	if v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, false) || m.bootConsumed(mk) {
 		return false
 	}
-	staged := m.resolveOutsideStaged(m.outsideNow(), mk)
+	staged := m.resolveOutsideStagedIn(v, m.outsideNow(), mk)
 	if staged == nil || staged.Kind != mk.Kind {
 		return false
 	}
@@ -6363,6 +6404,92 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 		return false
 	}
 	return true
+}
+
+func (m *MockManager) hasBootUnfilteredDiskSrc() bool {
+	m.exact.ofKind.mu.Lock()
+	ok := m.exact.ofKind.unfilteredStaged != nil
+	m.exact.ofKind.mu.Unlock()
+	return ok
+}
+
+const (
+	bootDiskMaxEntries = 1024
+	bootDiskMaxBytes   = 32 << 20
+)
+
+func (m *MockManager) loadBootUnfilteredDiskByKind(v *exactView, kind models.Kind, alreadyStaged map[string]struct{}) []*models.Mock {
+	if v == nil || !v.atAppStart || kind == "" || m.activeUnfilteredWindow() != nil {
+		return nil
+	}
+	for {
+		v.bootDiskMu.Lock()
+		if v.bootDiskLoaded[kind] {
+			out := v.bootDiskByKind[kind]
+			v.bootDiskMu.Unlock()
+			return out
+		}
+		if ch, inFlight := v.bootDiskLoading[kind]; inFlight {
+			v.bootDiskMu.Unlock()
+			<-ch
+			continue
+		}
+		if v.bootDiskLoading == nil {
+			v.bootDiskLoading = make(map[models.Kind]chan struct{}, 4)
+		}
+		ch := make(chan struct{})
+		v.bootDiskLoading[kind] = ch
+		v.bootDiskMu.Unlock()
+
+		var loaded []*models.Mock
+		m.exact.ofKind.mu.Lock()
+		src := m.exact.ofKind.unfilteredStaged
+		m.exact.ofKind.mu.Unlock()
+		if src != nil {
+			var decodedBytes int64
+			_ = src(kind, func(name string, load func() (*models.Mock, error)) bool {
+				if len(loaded) >= bootDiskMaxEntries || decodedBytes >= bootDiskMaxBytes {
+					return false
+				}
+				if name != "" && alreadyStaged != nil {
+					if _, ok := alreadyStaged[name]; ok {
+						return true
+					}
+				}
+				mk, err := load()
+				if err != nil || mk == nil {
+					return true
+				}
+				decodedBytes += estimateDecodedMockBytes(mk)
+				loaded = append(loaded, mk)
+				return len(loaded) < bootDiskMaxEntries && decodedBytes < bootDiskMaxBytes
+			})
+		}
+
+		v.bootDiskMu.Lock()
+		if v.bootDiskLoaded == nil {
+			v.bootDiskLoaded = make(map[models.Kind]bool, 4)
+		}
+		if v.bootDiskByKind == nil {
+			v.bootDiskByKind = make(map[models.Kind][]*models.Mock, 4)
+		}
+		v.bootDiskByKind[kind] = loaded
+		if len(loaded) > 0 {
+			if v.bootDiskByName == nil {
+				v.bootDiskByName = make(map[string]*models.Mock, len(loaded))
+			}
+			for _, mk := range loaded {
+				if mk != nil && mk.Name != "" {
+					v.bootDiskByName[mk.Name] = mk
+				}
+			}
+		}
+		v.bootDiskLoaded[kind] = true
+		delete(v.bootDiskLoading, kind)
+		close(ch)
+		v.bootDiskMu.Unlock()
+		return loaded
+	}
 }
 
 // exactVerdict is how exact serving settles a consume a parser reports.

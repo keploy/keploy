@@ -23,6 +23,9 @@ func (a *Agent) readKindFromDisk() {
 	if rk, ok := a.Proxy.(coreAgent.RecordedOfKindSetter); ok {
 		_ = rk.SetRecordedOfKind(a.diskRecordedOfKind())
 	}
+	if ru, ok := a.Proxy.(coreAgent.RecordedUnfilteredOfKindSetter); ok {
+		_ = ru.SetRecordedUnfilteredOfKind(a.diskRecordedUnfilteredOfKind())
+	}
 	if ra, ok := a.Proxy.(coreAgent.RecordedAllSetter); ok {
 		_ = ra.SetRecordedAll(a.allRecordedForOriginIndex())
 	}

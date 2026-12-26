@@ -7304,6 +7304,14 @@ func (p *Proxy) SetRecordedOfKind(src func(kind models.Kind, visit func(name str
 
 var _ agent.RecordedOfKindSetter = (*Proxy)(nil)
 
+// SetRecordedUnfilteredOfKind implements agent.RecordedUnfilteredOfKindSetter
+// (exact_background.go).
+func (p *Proxy) SetRecordedUnfilteredOfKind(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	return p.stageOn("recordedUnfilteredOfKind", func(m *MockManager) { m.SetRecordedUnfilteredOfKind(src) })
+}
+
+var _ agent.RecordedUnfilteredOfKindSetter = (*Proxy)(nil)
+
 // SetRecordedAll implements agent.RecordedAllSetter (exact_background.go).
 func (p *Proxy) SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error {
 	return p.stageOn("recordedAll", func(m *MockManager) { m.SetRecordedAll(src) })

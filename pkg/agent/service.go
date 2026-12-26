@@ -1286,6 +1286,13 @@ type RecordedOfKindSetter interface {
 	SetRecordedOfKind(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error
 }
 
+// RecordedUnfilteredOfKindSetter is implemented by a proxy that lazily reads
+// session-tier recordings left on unfilteredDisk by exact staging while the
+// app is starting up before the first test opens (nil for none).
+type RecordedUnfilteredOfKindSetter interface {
+	SetRecordedUnfilteredOfKind(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
 // RecordedAllSetter is implemented by a proxy whose origin index reads the
 // complete staged test set across all kinds (both resident and on-disk mocks,
 // each once by name, decoding on-disk mocks lazily via load; nil for none).

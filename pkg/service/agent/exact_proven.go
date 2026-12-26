@@ -1081,10 +1081,12 @@ func exactStagePinnedNames(nameLists ...[]string) []string {
 }
 
 // exactStageWindowPinnedNames expands the base exact-stage pinned names
-// (worker, worker-rule, background, startup) with pre-first-test startup
-// mocks, protocol-phase mocks, and declared staged-at-staging mocks from
-// unfDisk using metadata-only RangeTimes (no full body decode), so none of
-// them can fall outside or be evicted from a bounded UnfilteredWindow.
+// (worker, worker-rule, background, startup) with protocol-phase, declared
+// staged-at-staging, and bounded pre-first-test startup mocks from unfDisk
+// using metadata-only RangeTimes (no full body decode), so none of them can
+// fall outside or be evicted from a bounded UnfilteredWindow while large
+// pre-cutoff stress pools (> unfilteredResidentLimit) stay bounded by the
+// 32 MiB window.
 func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.MockFilterParams, basePinned []string) ([]string, error) {
 	seen := make(map[string]struct{}, len(basePinned))
 	out := make([]string, 0, len(basePinned))
@@ -1103,13 +1105,32 @@ func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.Mock
 	}
 	cutoff, hasCutoff := stagingStartupCutoff(params)
 	if unfDisk != nil {
+		// Bound both protocolPhase (which models.IsProtocolPhase sets true for
+		// every stated lifetime:session HTTP mock) and non-zero pre-cutoff
+		// startup names by unfilteredResidentLimit (1024). Non-windowed kinds
+		// (DNS, DBs, Redis, gRPC, Generic) and undated/read-through mocks are
+		// already pinned unconditionally by integrations.ExtractWindowKeys,
+		// while huge lifetime:session HTTP stress pools (>1024) stay bounded by
+		// the 32 MiB UnfilteredWindow instead of pinning the entire corpus.
+		var extra []string
+		extraOverflow := false
 		if err := unfDisk.RangeTimes(func(name string, place time.Time, protocolPhase bool, _ string) bool {
-			if protocolPhase || (hasCutoff && place.Before(cutoff)) {
-				add(name)
+			if protocolPhase || (hasCutoff && !place.IsZero() && place.Before(cutoff)) {
+				if !extraOverflow {
+					if len(extra) >= unfilteredResidentLimit {
+						extra = nil
+						extraOverflow = true
+					} else {
+						extra = append(extra, name)
+					}
+				}
 			}
 			return true
 		}); err != nil {
 			return nil, err
+		}
+		for _, n := range extra {
+			add(n)
 		}
 		if hasCutoff && models.StagedAtStagingRegistered() {
 			staged, err := unfDisk.LoadStaged(cutoff, params.BeforeTime)
@@ -1126,12 +1147,15 @@ func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.Mock
 	return out, nil
 }
 
-// loadExactStageUnfiltered reads from unfDisk only what exact serving's stage
-// view can show from the staged tiers: pre-first-test startup mocks, declared
+// loadExactStageUnfiltered reads from unfDisk only what exact serving stages
+// eagerly into memory: pre-first-test startup mocks, declared
 // staged-at-staging mocks, every protocol-phase mock, and the set's pool,
-// worker-scope, and background names. Test-owned session mocks stay on disk
-// until their owning test opens (mocksByName), while unstaged readers still
-// see them through readUnstagedFromDisk (stagedDisks).
+// worker-scope, and background names. Test-owned session mocks stay on
+// unfDisk until their owning test opens (mocksByName); if an app start-up
+// call arrives before the first test opens, outsideTestPoolIn lazily reads
+// test-owned session mocks of that kind from unfDisk (SetRecordedUnfilteredOfKind)
+// and drops them once test-1 opens, while unstaged readers still see all
+// recordings through readUnstagedFromDisk (stagedDisks).
 func (a *Agent) loadExactStageUnfiltered(unfDisk *proxyPkg.DiskMocks, resident []*models.Mock, params models.MockFilterParams, alsoLoad []string) ([]*models.Mock, error) {
 	var loaded []*models.Mock
 	if cutoff, ok := stagingStartupCutoff(params); ok {
@@ -1972,4 +1996,25 @@ func (a *Agent) diskRecordedOfKind() func(kind models.Kind, visit func(name stri
 		}
 		return nil
 	}
+}
+
+// diskRecordedUnfilteredOfKind returns the session-tier unfilteredDisk
+// reader (DiskMocks.RangeKind) for lazy app-start lookup before the first test
+// opens, or nil when unfiltered mocks are not stored on disk.
+func (a *Agent) diskRecordedUnfilteredOfKind() func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	v, ok := a.clientMocks.Load(uint64(0))
+	if !ok {
+		return nil
+	}
+	s, _ := v.(*ClientMockStorage)
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	unf := s.unfilteredDisk
+	s.mu.RUnlock()
+	if unf == nil {
+		return nil
+	}
+	return unf.RangeKind
 }
