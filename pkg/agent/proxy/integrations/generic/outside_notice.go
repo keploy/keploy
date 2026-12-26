@@ -593,6 +593,46 @@ func orderOutsideGenericCandidates(sorted []*models.Mock, refused map[any]struct
 	return out
 }
 
+// pickOutsideGenericLiteralExact picks the next strictly literal byte-for-byte
+// matching recording from a bucket sorted ascending by (ReqTimestampMock,
+// SortOrder, Name), NEVER running mock.Noise fuzzy/masked matching and NEVER
+// reusing a spent recording for a noisy/masked write: unused recordings first
+// in ascending order; once all literal-identical recordings are used, repeats
+// only for exact literal unchanged non-noisy writes.
+func pickOutsideGenericLiteralExact(bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int) *models.Mock {
+	if len(bucket) == 0 {
+		return nil
+	}
+	var lastUsed *models.Mock
+	for _, m := range bucket {
+		if m == nil {
+			continue
+		}
+		if _, skip := refused[genericRefusedKey(m)]; skip {
+			continue
+		}
+		if cache.isDeleted(m.Name) {
+			continue
+		}
+		if promotedMode != 0 {
+			prom := cache.isPromoted(m.Name)
+			if (promotedMode == 1 && prom) || (promotedMode == 2 && !prom) {
+				continue
+			}
+		}
+		if !req.isRecorded(m.Spec.GenericRequests, nil, true) {
+			continue
+		}
+		if !cache.isUsed(m.Name) {
+			return m
+		}
+		if len(m.Noise) == 0 {
+			lastUsed = m
+		}
+	}
+	return lastUsed
+}
+
 // pickOutsideGenericExact picks the next exact-matching recording (including
 // released mock.Noise skipped pieces) from a bucket sorted ascending by
 // (ReqTimestampMock, SortOrder, Name): unused recordings first in ascending
@@ -796,4 +836,29 @@ func noteGenericOutsideServe(logger *zap.Logger, db integrations.MockMemDb, mock
 	}
 	logger.Debug("generic: call outside every test answered by released selection",
 		zap.String("mock", mockName))
+}
+
+// noteGenericOutsideWriteServe emits ONE Info notice per call shape per set
+// epoch when an outside-of-test changed write is answered by an unused
+// recording belonging to no test, logging subsequent serves at Debug.
+func noteGenericOutsideWriteServe(logger *zap.Logger, db integrations.MockMemDb, shapeKey, mockName string) {
+	if logger == nil {
+		return
+	}
+	if shapeKey == "" {
+		shapeKey = "generic_write"
+	}
+	if echo, epoch, _, _ := getGenericDynamicEcho(db); echo != nil {
+		if echo.claimOutsideWriteNotice(epoch, shapeKey) {
+			logger.Info("generic: changed write outside every test answered by unused unowned recording",
+				zap.String("shape", shapeKey),
+				zap.String("mock", mockName))
+			return
+		}
+		logger.Debug("generic: changed write outside every test answered by unused unowned recording",
+			zap.String("shape", shapeKey),
+			zap.String("mock", mockName))
+		return
+	}
+	noteGenericOutsideServe(logger, db, mockName)
 }
