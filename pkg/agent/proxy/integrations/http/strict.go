@@ -430,6 +430,9 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
 					claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 				}
+				if len(prevEntry.pairs) > 0 {
+					claimCtx = context.WithValue(claimCtx, needHydratedResponseKey{}, true)
+				}
 				servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
 				if claimErr != nil {
 					return nil, nil, false, claimErr
@@ -507,6 +510,9 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 						claimCtx := ctx
 						if !provenswitch.On() && !integrations.ExactServing(mockDb) {
 							claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+						}
+						if len(nextCand.pairs) > 0 {
+							claimCtx = context.WithValue(claimCtx, needHydratedResponseKey{}, true)
 						}
 						servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
 						if claimErr != nil {

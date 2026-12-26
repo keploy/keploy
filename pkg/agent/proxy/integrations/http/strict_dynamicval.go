@@ -3459,6 +3459,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			}
 		}
 	}
+	if len(candByMock[picked].pairs) > 0 {
+		claimCtx = context.WithValue(claimCtx, needHydratedResponseKey{}, true)
+	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, claimNoise, nil)
 	if err != nil {
 		if rollbackHeader != nil {
@@ -9658,6 +9661,7 @@ func applyDynamicEchoes(logger *zap.Logger, served *models.Mock, pairs []dynamic
 		rc.HeaderLineLengths = newLineLengths
 	}
 	out.Spec.HTTPResp = &rc
+	out.ClearSpilledOrigin()
 	if trimmed := bodydigest.Without(note, changedHeaders); trimmed != note {
 		meta := make(map[string]string, len(served.Spec.Metadata))
 		for k, v := range served.Spec.Metadata {

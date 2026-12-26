@@ -1961,6 +1961,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	if proven {
 		containerkey.Default.SetRecorded(&tally)
 	}
+	ingest.logDiskWriteFailureSummary(a.logger)
 	if disk != nil || unfilteredDisk != nil {
 		// diskBytes are the store's records in its file, residentBytes those
 		// it keeps in memory (up to its resident budget): together, every
