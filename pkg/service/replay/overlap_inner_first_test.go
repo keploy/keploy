@@ -544,30 +544,37 @@ func (*prConcurrentInstr) ServesConcurrent() bool { return true }
 
 // TestOverlapInnerFirst_RunTestSet_ExecutesInnerFirstAndReportsRecordedOrder
 // runs the real RunTestSet loop (with real non-nil templates.NewRun) on a
-// probe2-shaped overlapping set and verifies that:
-//  1. RunTestSet executes the enclosed inner test (test-2) before the outer
-//     test (test-1);
-//  2. after test-2 finishes with 0 calls, the agent receives test-1's
-//     ExactServing.Concurrent in recorded order [mock-1, mock-2];
-//  3. the user-visible TestReport.Tests stays in recorded order [test-1, test-2].
+// probe2w-shaped overlapping set (outer /probe2, inner /healthz, plus an alone
+// /healthz window) and verifies that:
+//  1. RunTestSet executes tests in recorded start order [test-1, test-2, test-3];
+//  2. while test-2 is still unfinished, alone-window route evidence keeps
+//     test-1's ExactServing.Concurrent in recorded order [mock-1, mock-2];
+//  3. the user-visible TestReport.Tests stays in recorded order.
 func TestOverlapInnerFirst_RunTestSet_ExecutesInnerFirstAndReportsRecordedOrder(t *testing.T) {
 	setSwitch(t, true)
 	fastWorkerWait(t)
 
-	h := newPartialRunHarness(t, 2, 0)
+	h := newPartialRunHarness(t, 3, 0)
 	ci := &prConcurrentInstr{prInstr: h.instr}
 	h.replayer.instrumentation = ci
 
 	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	ms := func(n int64) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
 
-	// test-1: outer /probe2 [0, 100ms]; test-2: inner /healthz [5, 25ms]
+	// test-1: outer /probe2 [0, 100ms]; test-2: inner /healthz [5, 25ms];
+	// test-3: standalone /healthz [200, 210ms] with 0 calls.
 	h.cases[0].HTTPReq.Method = models.Method("POST")
+	h.cases[0].HTTPReq.URL = "/probe2"
 	h.cases[0].HTTPReq.Timestamp = ms(0)
 	h.cases[0].HTTPResp.Timestamp = ms(100)
 	h.cases[1].HTTPReq.Method = models.Method("GET")
+	h.cases[1].HTTPReq.URL = "/healthz"
 	h.cases[1].HTTPReq.Timestamp = ms(5)
 	h.cases[1].HTTPResp.Timestamp = ms(25)
+	h.cases[2].HTTPReq.Method = models.Method("GET")
+	h.cases[2].HTTPReq.URL = "/healthz"
+	h.cases[2].HTTPReq.Timestamp = ms(200)
+	h.cases[2].HTTPResp.Timestamp = ms(210)
 
 	const insertMark = "INSERT INTO marks (kind, at) VALUES ('m', 0)"
 	mkSQL := func(name string, reqMS, resMS int64) *models.Mock {
@@ -606,17 +613,133 @@ func TestOverlapInnerFirst_RunTestSet_ExecutesInnerFirstAndReportsRecordedOrder(
 			probeCands = append(append([]string(nil), p.Exact.Owned...), p.Exact.Concurrent...)
 		}
 	}
-	if len(openedOrder) != 2 || openedOrder[0] != "test-1" || openedOrder[1] != "test-2" {
-		t.Fatalf("RunTestSet execution order = %v, want recorded start order [test-1 test-2]", openedOrder)
+	if len(openedOrder) != 3 || openedOrder[0] != "test-1" || openedOrder[1] != "test-2" || openedOrder[2] != "test-3" {
+		t.Fatalf("RunTestSet execution order = %v, want recorded start order [test-1 test-2 test-3]", openedOrder)
 	}
-	if len(probeCands) < 2 {
-		t.Fatalf("RunTestSet test-1 candidates = %v, want both mock-1 and mock-2 offered", probeCands)
+	if len(probeCands) < 2 || probeCands[0] != "mock-1" || probeCands[1] != "mock-2" {
+		t.Fatalf("RunTestSet test-1 candidates = %v, want recorded order [mock-1 mock-2]", probeCands)
 	}
-	if h.report.report == nil || len(h.report.report.Tests) != 2 {
-		t.Fatalf("expected 2 tests in TestReport, got %+v", h.report.report)
+	if h.report.report == nil || len(h.report.report.Tests) != 3 {
+		t.Fatalf("expected 3 tests in TestReport, got %+v", h.report.report)
 	}
-	gotReport := []string{h.report.report.Tests[0].TestCaseID, h.report.report.Tests[1].TestCaseID}
-	if gotReport[0] != "test-1" || gotReport[1] != "test-2" {
-		t.Fatalf("user-visible TestReport.Tests order = %v, want recorded order [test-1 test-2]", gotReport)
+	gotReport := []string{h.report.report.Tests[0].TestCaseID, h.report.report.Tests[1].TestCaseID, h.report.report.Tests[2].TestCaseID}
+	if gotReport[0] != "test-1" || gotReport[1] != "test-2" || gotReport[2] != "test-3" {
+		t.Fatalf("user-visible TestReport.Tests order = %v, want recorded order [test-1 test-2 test-3]", gotReport)
 	}
+}
+
+// TestOverlapPlan_Probe2wAloneWindowRouteEvidence proves the alone-window
+// route-evidence rule in real recorded start order (outer test runs BEFORE
+// inner test finishes):
+//   - probe2w: /healthz has a standalone alone window with 0 calls of the
+//     shape -> /healthz does not own m1 -> /orders gets [m1, m2] first.
+//   - probe2u_with_alone: /profile has a standalone alone window with 0 calls
+//     of the shape -> /orders gets [m1, m2] first.
+//   - auditw: /auditimp has a standalone alone window WITH a call of the same
+//     shape -> /auditimp keeps ownership of m1 -> /auditexp gets m2, /auditimp gets m1.
+//   - auditin: /auditimp has NO alone window -> counts as before -> /auditexp gets m2, /auditimp gets m1.
+func TestOverlapPlan_Probe2wAloneWindowRouteEvidence(t *testing.T) {
+	base := time.Date(2026, 12, 26, 7, 30, 0, 0, time.UTC)
+	ms := func(n int64) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+
+	const readStock = "SELECT stock FROM items WHERE code = 'shop:stock:1'"
+	mkSQL := func(name string, reqMS, resMS int64) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.MySQL,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks", "lifetime": "perTest"},
+				ReqTimestampMock: ms(reqMS),
+				ResTimestampMock: ms(resMS),
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Type: "COM_QUERY"},
+						Message: &mysql.QueryPacket{Command: 0x03, Query: readStock},
+					},
+				}},
+			},
+		}
+	}
+
+	plan := func(t *testing.T, cases []*models.TestCase, mocks []*models.Mock) *exactPlan {
+		t.Helper()
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("ts-probe2w", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidatesWithCounts("ts-probe2w", cases, nil, true, nil, mocks)
+		return p
+	}
+
+	t.Run("probe2w_real_start_order", func(t *testing.T) {
+		orders := tmplCase(1, "shop.test", http.MethodPost, "/orders", nil, `{"sku":"1"}`, recorded(200, nil, `{"ok":true}`, nil))
+		healthIn := tmplCase(2, "shop.test", http.MethodGet, "/healthz", nil, "", recorded(200, nil, `{"ok":true}`, nil))
+		healthAlone := tmplCase(3, "shop.test", http.MethodGet, "/healthz", nil, "", recorded(200, nil, `{"ok":true}`, nil))
+		orders.HTTPReq.Timestamp, orders.HTTPResp.Timestamp = ms(0), ms(100)
+		healthIn.HTTPReq.Timestamp, healthIn.HTTPResp.Timestamp = ms(5), ms(25)
+		healthAlone.HTTPReq.Timestamp, healthAlone.HTTPResp.Timestamp = ms(200), ms(210)
+
+		mocks := []*models.Mock{mkSQL("mock-1", 15, 17), mkSQL("mock-2", 80, 82)}
+		p := plan(t, []*models.TestCase{orders, healthIn, healthAlone}, mocks)
+
+		// Real recorded start order: orders runs FIRST while healthIn is still unfinished.
+		p.noteOverlapBegin(orders.Name)
+		cands := append(append([]string(nil), p.ownedServing(orders.Name)...), p.concurrentServing(orders.Name)...)
+		if len(cands) < 2 || cands[0] != "mock-1" || cands[1] != "mock-2" {
+			t.Fatalf("probe2w in real start order offered %v, want [mock-1 mock-2]", cands)
+		}
+	})
+
+	t.Run("probe2u_with_alone_real_start_order", func(t *testing.T) {
+		orders := tmplCase(1, "shop.test", http.MethodPost, "/orders", map[string]string{"Authorization": "Bearer tenant-a"}, `{"sku":"1"}`, recorded(200, nil, `{"ok":true}`, nil))
+		profIn := tmplCase(2, "shop.test", http.MethodGet, "/profile", map[string]string{"Authorization": "Bearer tenant-b"}, "", recorded(200, nil, `{"ok":true}`, nil))
+		profAlone := tmplCase(3, "shop.test", http.MethodGet, "/profile", map[string]string{"Authorization": "Bearer tenant-b"}, "", recorded(200, nil, `{"ok":true}`, nil))
+		orders.HTTPReq.Timestamp, orders.HTTPResp.Timestamp = ms(0), ms(100)
+		profIn.HTTPReq.Timestamp, profIn.HTTPResp.Timestamp = ms(5), ms(25)
+		profAlone.HTTPReq.Timestamp, profAlone.HTTPResp.Timestamp = ms(200), ms(210)
+
+		mocks := []*models.Mock{mkSQL("mock-1", 15, 17), mkSQL("mock-2", 80, 82)}
+		p := plan(t, []*models.TestCase{orders, profIn, profAlone}, mocks)
+
+		p.noteOverlapBegin(orders.Name)
+		cands := append(append([]string(nil), p.ownedServing(orders.Name)...), p.concurrentServing(orders.Name)...)
+		if len(cands) < 2 || cands[0] != "mock-1" || cands[1] != "mock-2" {
+			t.Fatalf("probe2u_with_alone in real start order offered %v, want [mock-1 mock-2]", cands)
+		}
+	})
+
+	t.Run("auditw_keeps_inner_ownership", func(t *testing.T) {
+		exp := tmplCase(1, "shop.test", http.MethodPost, "/auditexp", nil, `{"qty":1}`, recorded(200, nil, `{"ok":true}`, nil))
+		impIn := tmplCase(2, "shop.test", http.MethodPost, "/auditimp", nil, `{"qty":1}`, recorded(200, nil, `{"ok":true}`, nil))
+		impAlone := tmplCase(3, "shop.test", http.MethodPost, "/auditimp", nil, `{"qty":1}`, recorded(200, nil, `{"ok":true}`, nil))
+		exp.HTTPReq.Timestamp, exp.HTTPResp.Timestamp = ms(0), ms(100)
+		impIn.HTTPReq.Timestamp, impIn.HTTPResp.Timestamp = ms(20), ms(60)
+		impAlone.HTTPReq.Timestamp, impAlone.HTTPResp.Timestamp = ms(200), ms(220)
+
+		mocks := []*models.Mock{mkSQL("mock-1", 50, 52), mkSQL("mock-2", 90, 92), mkSQL("mock-3", 210, 212)}
+		p := plan(t, []*models.TestCase{exp, impIn, impAlone}, mocks)
+
+		p.noteOverlapBegin(exp.Name)
+		candsExp := append(append([]string(nil), p.ownedServing(exp.Name)...), p.concurrentServing(exp.Name)...)
+		if len(candsExp) < 1 || candsExp[0] != "mock-2" {
+			t.Fatalf("auditw exp offered %v, want mock-2 first (imp alone window proved imp makes this call)", candsExp)
+		}
+	})
+
+	t.Run("auditin_no_alone_keeps_inner_ownership", func(t *testing.T) {
+		exp := tmplCase(1, "shop.test", http.MethodPost, "/auditexp", nil, `{"qty":1}`, recorded(200, nil, `{"ok":true}`, nil))
+		impIn := tmplCase(2, "shop.test", http.MethodPost, "/auditimp", nil, `{"qty":1}`, recorded(200, nil, `{"ok":true}`, nil))
+		exp.HTTPReq.Timestamp, exp.HTTPResp.Timestamp = ms(0), ms(100)
+		impIn.HTTPReq.Timestamp, impIn.HTTPResp.Timestamp = ms(20), ms(60)
+
+		mocks := []*models.Mock{mkSQL("mock-1", 50, 52), mkSQL("mock-2", 90, 92)}
+		p := plan(t, []*models.TestCase{exp, impIn}, mocks)
+
+		p.noteOverlapBegin(exp.Name)
+		candsExp := append(append([]string(nil), p.ownedServing(exp.Name)...), p.concurrentServing(exp.Name)...)
+		if len(candsExp) < 1 || candsExp[0] != "mock-2" {
+			t.Fatalf("auditin (no alone window) exp offered %v, want mock-2 first", candsExp)
+		}
+	})
 }

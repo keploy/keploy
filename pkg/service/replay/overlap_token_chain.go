@@ -428,6 +428,54 @@ func (s *OverlapTokenChainSet) ResolveRound(roundCalls []OverlapTokenChainRoundC
 	return out
 }
 
+// HasUnreferencedProofTokenForWin reports whether mock mIdx carries a unique
+// non-inbound generated proof token in its recorded answer that shows signs of
+// belonging to another test rather than wIdx: the token does not appear in
+// wIdx's own recorded response, and either (a) it appears solely in another
+// test's recorded response, or (b) no other recorded request after mIdx that
+// fits inside [winStart, winEnd] carries the token.
+func (s *OverlapTokenChainSet) HasUnreferencedProofTokenForWin(mIdx, wIdx int, winStart, winEnd int64) bool {
+	if s == nil || s.aborted || mIdx < 0 || mIdx >= s.numOwnedMocks {
+		return false
+	}
+	a := &s.slots[mIdx]
+	if a.noLend || !a.validTimes || len(a.proofTokens) == 0 {
+		return false
+	}
+	for _, tok := range a.proofTokens {
+		if s.globalRetCount[tok] != 1 {
+			continue
+		}
+		if _, inb := s.inboundTokens[tok]; inb {
+			continue
+		}
+		if respOwner, hasResp := s.testRespOwner[tok]; hasResp {
+			if respOwner == wIdx || respOwner == -2 {
+				continue
+			}
+			return true
+		}
+		usedInWin := false
+		for _, carrierIdx := range s.globalReqCarrier[tok] {
+			if int(carrierIdx) == mIdx {
+				continue
+			}
+			b := &s.slots[carrierIdx]
+			if !b.validTimes || b.reqAt <= a.resAt {
+				continue
+			}
+			if b.reqAt >= winStart && b.reqAt <= winEnd {
+				usedInWin = true
+				break
+			}
+		}
+		if !usedInWin {
+			return true
+		}
+	}
+	return false
+}
+
 // overlapMockStrictReqResNano returns strict request and response timestamps
 // without letting PlaceOf shift reqAt to resAt on answer-placed pops or
 // masking inverted clocks.
@@ -1515,6 +1563,22 @@ func isOverlapTokenExcluded(tok string) bool {
 		return true
 	}
 	if isOverlapRepeatedChar(tok) {
+		return true
+	}
+	// Fast path before Lower/date-layout parsing: a valid 3-segment JWT is
+	// always accepted; any other string without ASCII digits is a plain word,
+	// identifier, or header and cannot be a generated token.
+	if strings.HasPrefix(tok, "eyJ") && strings.Count(tok, ".") == 2 && len(tok) >= 20 {
+		return false
+	}
+	hasDigit := false
+	for i := 0; i < len(tok); i++ {
+		if tok[i] >= '0' && tok[i] <= '9' {
+			hasDigit = true
+			break
+		}
+	}
+	if !hasDigit {
 		return true
 	}
 	low := strings.ToLower(tok)

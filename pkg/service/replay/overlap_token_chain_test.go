@@ -1612,3 +1612,331 @@ func TestOverlapTokenChain_RunTestSet_EarlierNeighbourNoMappings(t *testing.T) {
 		}
 	})
 }
+
+// TestOverlapTokenChain_RunTestSet_SameTestEarlierEqualCallsNotReordered proves
+// that when a test makes repeated equal calls inside an overlap and only a
+// later answer's token is proven by Step (2b), its own earlier equal calls
+// stay in recorded order (both overlapping and nested window layouts):
+//   - empty lookup -> insert -> lookup returning uuid (followed by anchor using uuid)
+//   - polling pending -> pending -> done with file id (followed by fetch of file id)
+//   - two uploads where the first follow-up is inside the overlap and the second is anchored.
+func TestOverlapTokenChain_RunTestSet_SameTestEarlierEqualCallsNotReordered(t *testing.T) {
+	const host = "127.0.0.1:8098"
+	base := time.Date(2026, 12, 26, 7, 30, 0, 0, time.UTC)
+	ms := func(v float64) time.Time { return base.Add(time.Duration(v * float64(time.Millisecond))) }
+
+	mkPost := func(name, path, reqBody, respBody string, at, res time.Time) *models.Mock {
+		m := recordedHTTPPostMock(name, host, path, reqBody, respBody, at)
+		m.Spec.ReqTimestampMock = at
+		m.Spec.ResTimestampMock = res
+		return m
+	}
+
+	type layout struct {
+		name           string
+		t1Start, t1End float64
+		t2Start, t2End float64
+	}
+	layouts := []layout{
+		{name: "overlapping", t1Start: 0, t1End: 313, t2Start: 10, t2End: 421},
+		{name: "nested", t1Start: 10, t1End: 313, t2Start: 0, t2End: 421},
+	}
+
+	for _, lay := range layouts {
+		t.Run("select_empty_insert_select_uuid_"+lay.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, "")
+			var instr *realExactHTTPInstr
+			var seenSteps []string
+			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+				mux.HandleFunc("/customers", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					s1, b1, e1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/db/select", `{"email":"a@example.com"}`)
+					if e1 != nil || s1 != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, "sel1_err")
+						return
+					}
+					seenSteps = append(seenSteps, b1)
+					if b1 != `{"rows":[]}` {
+						w.WriteHeader(http.StatusConflict)
+						_, _ = io.WriteString(w, `{"error":"already_exists"}`)
+						return
+					}
+					s2, _, e2 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/db/insert", `{"email":"a@example.com"}`)
+					if e2 != nil || s2 != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, "ins_err")
+						return
+					}
+					s3, b3, e3 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/db/select", `{"email":"a@example.com"}`)
+					if e3 != nil || s3 != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, "sel2_err")
+						return
+					}
+					seenSteps = append(seenSteps, b3)
+					var row struct {
+						ID string `json:"id"`
+					}
+					if err := json.Unmarshal([]byte(b3), &row); err != nil || row.ID == "" {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, "bad_sel2")
+						return
+					}
+					s4, _, e4 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/db/orders", fmt.Sprintf(`{"customer_id":%q}`, row.ID))
+					if e4 != nil || s4 != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, "ord_err")
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"created":true}`)
+				})
+				mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"ok":true}`)
+				})
+			})
+
+			uuid := "550e8400-e29b-41d4-a716-446655440000"
+			t1 := tmplCase(1, app.addr, http.MethodGet, "/health", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}`, nil))
+			t2 := tmplCase(2, app.addr, http.MethodPost, "/customers", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"created":true}`, nil))
+			t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(lay.t1Start), ms(lay.t1End)
+			t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(lay.t2Start), ms(lay.t2End)
+
+			mocks := []*models.Mock{
+				mkPost("mock-m1", "/db/select", `{"email":"a@example.com"}`, `{"rows":[]}`, ms(100), ms(105)),
+				mkPost("mock-m2", "/db/insert", `{"email":"a@example.com"}`, `{"inserted":1}`, ms(150), ms(155)),
+				mkPost("mock-m3", "/db/select", `{"email":"a@example.com"}`, `{"id":"`+uuid+`"}`, ms(200), ms(205)),
+				mkPost("mock-m4", "/db/orders", `{"customer_id":"`+uuid+`"}`, `{"order_ok":true}`, ms(330), ms(335)),
+			}
+
+			cases := []*models.TestCase{t1, t2}
+			h := newTmplHarness(t, &tmplConf{}, cases, nil)
+			h.r.config.Test.SelectedTests = map[string][]string{"test-set-0": {t2.Name}}
+			h.r.mockDB = &prMockDB{filtered: mocks}
+			instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+			t.Cleanup(func() { instr.mm.Close() })
+			instr.cases = cases
+			h.r.instrumentation = instr
+			h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+			h.run(t)
+
+			res := h.result(t, t2.Name)
+			if res.Status != models.TestStatusPassed {
+				t.Fatalf("layout=%s failed: status=%s body=%q seen=%v", lay.name, res.Status, res.Res.Body, seenSteps)
+			}
+		})
+
+		t.Run("job_poll_pending_pending_done_"+lay.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, "")
+			var instr *realExactHTTPInstr
+			var polls []string
+			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+				mux.HandleFunc("/export", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					var fileID string
+					for i := 0; i < 3; i++ {
+						s, b, e := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/jobs/poll", `{"job":"export"}`)
+						if e != nil || s != http.StatusOK {
+							w.WriteHeader(http.StatusBadGateway)
+							return
+						}
+						polls = append(polls, b)
+						var st struct {
+							Status string `json:"status"`
+							FileID string `json:"file_id"`
+						}
+						_ = json.Unmarshal([]byte(b), &st)
+						if st.Status == "done" {
+							fileID = st.FileID
+							break
+						}
+					}
+					if len(polls) != 3 || fileID == "" {
+						w.WriteHeader(http.StatusInternalServerError)
+						_, _ = io.WriteString(w, fmt.Sprintf("wrong_polls:%d", len(polls)))
+						return
+					}
+					s, b, e := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/files/fetch", fmt.Sprintf(`{"file_id":%q}`, fileID))
+					if e != nil || s != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, b)
+				})
+				mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"ok":true}`)
+				})
+			})
+
+			fileID := "f9a8b7c6d5e4f3a2"
+			t1 := tmplCase(1, app.addr, http.MethodGet, "/health", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}`, nil))
+			t2 := tmplCase(2, app.addr, http.MethodPost, "/export", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"bytes":42}`, nil))
+			t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(lay.t1Start), ms(lay.t1End)
+			t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(lay.t2Start), ms(lay.t2End)
+
+			mocks := []*models.Mock{
+				mkPost("mock-p1", "/jobs/poll", `{"job":"export"}`, `{"status":"pending"}`, ms(80), ms(85)),
+				mkPost("mock-p2", "/jobs/poll", `{"job":"export"}`, `{"status":"pending"}`, ms(140), ms(145)),
+				mkPost("mock-p3", "/jobs/poll", `{"job":"export"}`, `{"status":"done","file_id":"`+fileID+`"}`, ms(200), ms(205)),
+				mkPost("mock-fetch", "/files/fetch", `{"file_id":"`+fileID+`"}`, `{"bytes":42}`, ms(340), ms(345)),
+			}
+
+			cases := []*models.TestCase{t1, t2}
+			h := newTmplHarness(t, &tmplConf{}, cases, nil)
+			h.r.config.Test.SelectedTests = map[string][]string{"test-set-0": {t2.Name}}
+			h.r.mockDB = &prMockDB{filtered: mocks}
+			instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+			t.Cleanup(func() { instr.mm.Close() })
+			instr.cases = cases
+			h.r.instrumentation = instr
+			h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+			h.run(t)
+
+			res := h.result(t, t2.Name)
+			if res.Status != models.TestStatusPassed {
+				t.Fatalf("layout=%s failed: status=%s body=%q polls=%v", lay.name, res.Status, res.Res.Body, polls)
+			}
+		})
+
+		t.Run("two_uploads_first_in_overlap_second_anchored_"+lay.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, "")
+			var instr *realExactHTTPInstr
+			var gotIDs []string
+			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+				mux.HandleFunc("/batch-upload", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					for _, name := range []string{"first.bin", "second.bin"} {
+						s1, b1, e1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/uploads", `{"kind":"blob"}`)
+						if e1 != nil || s1 != http.StatusOK {
+							w.WriteHeader(http.StatusBadGateway)
+							return
+						}
+						var up struct {
+							ID string `json:"id"`
+						}
+						_ = json.Unmarshal([]byte(b1), &up)
+						gotIDs = append(gotIDs, up.ID)
+						s2, _, e2 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/uploads/put", fmt.Sprintf(`{"id":%q,"file":%q}`, up.ID, name))
+						if e2 != nil || s2 != http.StatusOK {
+							w.WriteHeader(http.StatusBadGateway)
+							_, _ = io.WriteString(w, "put_mismatch:"+up.ID+":"+name)
+							return
+						}
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"uploaded":2}`)
+				})
+				mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"ok":true}`)
+				})
+			})
+
+			id1 := "upl9a1b2c3d4e5f1"
+			id2 := "upl8f7e6d5c4b3a2"
+			t1 := tmplCase(1, app.addr, http.MethodGet, "/health", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}`, nil))
+			t2 := tmplCase(2, app.addr, http.MethodPost, "/batch-upload", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"uploaded":2}`, nil))
+			t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(lay.t1Start), ms(lay.t1End)
+			t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(lay.t2Start), ms(lay.t2End)
+
+			mocks := []*models.Mock{
+				mkPost("mock-u1", "/uploads", `{"kind":"blob"}`, `{"id":"`+id1+`"}`, ms(80), ms(85)),
+				mkPost("mock-put1", "/uploads/put", `{"id":"`+id1+`","file":"first.bin"}`, `{"ok":true}`, ms(120), ms(125)),
+				mkPost("mock-u2", "/uploads", `{"kind":"blob"}`, `{"id":"`+id2+`"}`, ms(200), ms(205)),
+				mkPost("mock-put2", "/uploads/put", `{"id":"`+id2+`","file":"second.bin"}`, `{"ok":true}`, ms(340), ms(345)),
+			}
+
+			cases := []*models.TestCase{t1, t2}
+			h := newTmplHarness(t, &tmplConf{}, cases, nil)
+			h.r.config.Test.SelectedTests = map[string][]string{"test-set-0": {t2.Name}}
+			h.r.mockDB = &prMockDB{filtered: mocks}
+			instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+			t.Cleanup(func() { instr.mm.Close() })
+			instr.cases = cases
+			h.r.instrumentation = instr
+			h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+			h.run(t)
+
+			res := h.result(t, t2.Name)
+			if res.Status != models.TestStatusPassed {
+				t.Fatalf("layout=%s failed: status=%s body=%q gotIDs=%v", lay.name, res.Status, res.Res.Body, gotIDs)
+			}
+		})
+
+		t.Run("two_uploads_same_route_neighbour_first_in_overlap_"+lay.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, "")
+			var instr *realExactHTTPInstr
+			var gotIDs []string
+			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+				mux.HandleFunc("/batch-upload", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					for _, name := range []string{"first.bin", "second.bin"} {
+						s1, b1, e1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/uploads", `{"kind":"blob"}`)
+						if e1 != nil || s1 != http.StatusOK {
+							w.WriteHeader(http.StatusBadGateway)
+							return
+						}
+						var up struct {
+							ID string `json:"id"`
+						}
+						_ = json.Unmarshal([]byte(b1), &up)
+						gotIDs = append(gotIDs, up.ID)
+						s2, _, e2 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/uploads/put", fmt.Sprintf(`{"id":%q,"file":%q}`, up.ID, name))
+						if e2 != nil || s2 != http.StatusOK {
+							w.WriteHeader(http.StatusBadGateway)
+							_, _ = io.WriteString(w, "put_mismatch:"+up.ID+":"+name)
+							return
+						}
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"uploaded":2}`)
+				})
+			})
+
+			id1 := "upl9a1b2c3d4e5f1"
+			id2 := "upl8f7e6d5c4b3a2"
+			t1 := tmplCase(1, app.addr, http.MethodPost, "/batch-upload", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"uploaded":0}`, nil))
+			t2 := tmplCase(2, app.addr, http.MethodPost, "/batch-upload", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"uploaded":2}`, nil))
+			t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(lay.t1Start), ms(lay.t1End)
+			t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(lay.t2Start), ms(lay.t2End)
+
+			mocks := []*models.Mock{
+				mkPost("mock-u1", "/uploads", `{"kind":"blob"}`, `{"id":"`+id1+`"}`, ms(80), ms(85)),
+				mkPost("mock-put1", "/uploads/put", `{"id":"`+id1+`","file":"first.bin"}`, `{"ok":true}`, ms(120), ms(125)),
+				mkPost("mock-u2", "/uploads", `{"kind":"blob"}`, `{"id":"`+id2+`"}`, ms(200), ms(205)),
+				mkPost("mock-put2", "/uploads/put", `{"id":"`+id2+`","file":"second.bin"}`, `{"ok":true}`, ms(340), ms(345)),
+			}
+
+			cases := []*models.TestCase{t1, t2}
+			h := newTmplHarness(t, &tmplConf{}, cases, nil)
+			h.r.config.Test.SelectedTests = map[string][]string{"test-set-0": {t2.Name}}
+			h.r.mockDB = &prMockDB{filtered: mocks}
+			instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+			t.Cleanup(func() { instr.mm.Close() })
+			instr.cases = cases
+			h.r.instrumentation = instr
+			h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+			h.run(t)
+
+			res := h.result(t, t2.Name)
+			if res.Status != models.TestStatusPassed {
+				t.Fatalf("same-route layout=%s failed: status=%s body=%q gotIDs=%v", lay.name, res.Status, res.Res.Body, gotIDs)
+			}
+		})
+	}
+}
