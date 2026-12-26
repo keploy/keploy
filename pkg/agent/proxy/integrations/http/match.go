@@ -3592,7 +3592,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				}
 				fallbackPool = headerValid
 			}
-			if len(fallbackPool) > 0 && len(input.body) > 0 && pkg.IsJSON(input.body) && bytes.HasPrefix(bytes.TrimSpace(input.body), []byte("{")) {
+			if len(fallbackPool) > 0 && len(input.body) > 0 && pkg.IsJSON(input.body) {
 				bm, bErr := h.PerformBodyMatch(ctx, fallbackPool, input.body)
 				if bErr != nil {
 					fallbackPool = nil
@@ -3723,6 +3723,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		ok                    bool
 		bestMatch             *models.Mock
 		maskedExactBodySignIn bool
+		exactByteGroup        bool
 	)
 	if hasURLRedaction() {
 		matchedBodies := h.exactBodyMatchesForRedactionCtx(ctx, input, urlRes, schemaMatched, heldFn)
@@ -3784,6 +3785,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				}
 				bestMatch = bestTier[0]
 				schemaMatched = bestTier
+				exactByteGroup = true
 				ok = true
 			}
 		}
@@ -3824,6 +3826,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			if len(byteEq) < len(schemaMatched) {
 				schemaMatched = byteEq
 			}
+			exactByteGroup = true
 			ok = true
 		} else {
 			bodyCands := schemaMatched
@@ -3862,10 +3865,17 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	}
 	if ok {
 		var commitCursor func()
+		isReadOnlyExact := input.method == http.MethodGet || input.method == http.MethodHead || (bestMatch != nil && isReadOnlyHTTPMock(bestMatch))
 		if maskedExactBodySignIn {
 			// Indistinguishable masked body-token sign-in: keep earliest
 			// recording in recorded order (matching 3.13.23) instead of
 			// advancing or saturating a stateful cursor onto another user.
+		} else if outsideCall && isReadOnlyExact && exactByteGroup && !idVaried && !headerTolerated && !laxExact && !integrations.ExactServing(mockDb) && len(schemaMatched) > 1 {
+			// Outside-of-test READ with equal request: never step backward to
+			// an older recording (used or unused leftover from an earlier
+			// test); advance to the next unused newer recording, or repeat the
+			// newest already-given recording.
+			bestMatch, commitCursor = h.pickOutsideReadNoStale(mockDb, schemaMatched, rd.outsidePool)
 		} else if !headerTolerated {
 			// Stateful dependency: when several recorded responses share this
 			// exact request (a counter, a created-then-read row), serve them in
@@ -3899,6 +3909,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			return false, nil, nil, true, nil
 		}
 		recordServedAbsentExcusedForHTTP(ctx, mockDb, bestMatch, input, headerNoise, false)
+		if isReadOnlyExact {
+			if st := servedInReplayFor(mockDb); st != nil {
+				st.recordServedWithDateSig(bestMatch.Name, liveReadDateSignature(input))
+			}
+		}
 		if headerTolerated {
 			recordPass1ToleratedAbsentHeaders(ctx, how, mockDb, bestMatch, input, toleratedKeys)
 		}
@@ -8540,16 +8555,13 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		noticeFields []string
 	}
 	eligible := make([]candRank, 0, len(cands))
+	minUsedDiffs := -1
 	for _, m := range cands {
 		if m == nil {
 			continue
 		}
-		if integrations.OutsideUsedBetween(mockDb, m.Name) {
-			continue
-		}
-		if servedTracker != nil && servedTracker.wasServedInReplay(m.Name) {
-			continue
-		}
+		alreadyUsed := integrations.OutsideUsedBetween(mockDb, m.Name) ||
+			(servedTracker != nil && servedTracker.wasServedInReplay(m.Name))
 		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
 			continue
 		}
@@ -8583,6 +8595,13 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 				pr = 1
 			}
 		}
+		diffs := len(strictDiff(ctx, input, live, m, n))
+		if alreadyUsed {
+			if minUsedDiffs < 0 || diffs < minUsedDiffs {
+				minUsedDiffs = diffs
+			}
+			continue
+		}
 		var notices []string
 		if ht == 2 {
 			notices = append(notices, "host")
@@ -8596,7 +8615,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 			loginRank:    lr,
 			personRank:   pr,
 			workloadRank: outsideWorkloadBodyClaimDiffs(input, m),
-			diffCount:    len(strictDiff(ctx, input, live, m, n)),
+			diffCount:    diffs,
 			noticeFields: notices,
 		})
 	}
@@ -8652,6 +8671,18 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		}
 	}
 	picked := best[0]
+	// If a used wall-passing recording fits strictly closer than every unused
+	// recording, or the unused pick fails released JSON body-key matching,
+	// return nil so the caller falls through to selectOutsideRuleASecondLook
+	// over all candidates (avoiding cross-operation answers or 502s).
+	if minUsedDiffs >= 0 && minUsedDiffs < picked.diffCount {
+		return nil
+	}
+	if len(input.body) > 0 && pkg.IsJSON(input.body) {
+		if bm, bErr := h.PerformBodyMatch(ctx, []*models.Mock{picked.mock}, input.body); bErr != nil || len(bm) == 0 {
+			return nil
+		}
+	}
 	if pairsTracker := h.headerPreferencePairsFor(mockDb); pairsTracker != nil && h.Logger != nil {
 		if len(best) > 1 {
 			shapeKey := "outside_write_tie:" + noticeRouteKey(input, picked.mock)
@@ -8815,9 +8846,8 @@ func isOutsideWriteProtectedBodyKey(diffPath string) bool {
 			"account", "account_id", "accountid",
 			"user", "user_id", "userid", "username", "owner",
 			"customer", "customer_id", "customerid",
-			"namespace", "service", "service_name", "servicename",
 			"table", "topic", "queue", "operation", "action", "kind",
-			"role", "scope", "env", "environment":
+			"role", "scope":
 			return true
 		}
 	}
@@ -9208,7 +9238,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	}
 	fitting := make([]fitEntry, 0, len(cands))
 	for _, m := range cands {
-		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
+		if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) {
 			continue
 		}
 		if string(m.Spec.HTTPReq.Method) != input.method {
@@ -9266,7 +9296,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if len(diffs) == 0 {
 			continue
 		}
-		pureReceipt := isHTTPPureReceiptResponse(m.Spec.HTTPResp)
+		pureReceipt := !m.HasSpilledResponse() && isHTTPPureReceiptResponse(m.Spec.HTTPResp)
 		allAllowedValueChanges := true
 		for _, d := range diffs {
 			if d.diff.Kind != models.DiffKindValueChanged || isOutsideWriteProtectedBodyKey(d.diff.Path) {
@@ -9321,13 +9351,17 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		fitting = loginFitting
 	} else {
 		if len(fitting) == 1 {
-			if !isHTTPPureReceiptResponse(fitting[0].mock.Spec.HTTPResp) {
+			if !isHTTPPureReceiptResponse(httpRespOf(fitting[0].mock)) {
 				return nil
 			}
 		} else {
-			refResp := fitting[0].mock.Spec.HTTPResp
+			refResp := httpRespOf(fitting[0].mock)
+			if refResp == nil {
+				return nil
+			}
 			for _, fe := range fitting[1:] {
-				if !httpOutsideResponsesEqualIgnoringReceiptHeaders(refResp, fe.mock.Spec.HTTPResp) {
+				feResp := httpRespOf(fe.mock)
+				if feResp == nil || !httpOutsideResponsesEqualIgnoringReceiptHeaders(refResp, feResp) {
 					return nil
 				}
 			}

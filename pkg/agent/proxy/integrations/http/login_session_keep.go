@@ -99,6 +99,25 @@ func appendUniqueMocksByName(base, extra []*models.Mock) []*models.Mock {
 	return out
 }
 
+func hasHTTPResponseOrSpilled(m *models.Mock) bool {
+	return m != nil && (m.Spec.HTTPResp != nil || m.HasSpilledResponse())
+}
+
+func httpRespOf(m *models.Mock) *models.HTTPResp {
+	if m == nil {
+		return nil
+	}
+	if m.Spec.HTTPResp != nil {
+		return m.Spec.HTTPResp
+	}
+	if m.HasSpilledResponse() {
+		if loaded, err := withResponse(m); err == nil && loaded != nil {
+			return loaded.Spec.HTTPResp
+		}
+	}
+	return nil
+}
+
 // outsideWritePoolHasPlainReceiptAnswer reports whether all recordings in pool
 // can safely repeat once used up in outside-of-test second look: a single
 // recording on the route (no evidence of distinct per-call answers), or >=2
@@ -109,14 +128,15 @@ func outsideWritePoolHasPlainReceiptAnswer(pool []*models.Mock) bool {
 		return false
 	}
 	if len(pool) == 1 {
-		return pool[0] != nil && pool[0].Spec.HTTPResp != nil
+		return hasHTTPResponseOrSpilled(pool[0])
 	}
-	ref := pool[0].Spec.HTTPResp
+	ref := httpRespOf(pool[0])
 	if ref == nil {
 		return false
 	}
 	for _, m := range pool[1:] {
-		if m == nil || m.Spec.HTTPResp == nil || !httpOutsideResponsesEqualIgnoringReceiptHeaders(ref, m.Spec.HTTPResp) {
+		resp := httpRespOf(m)
+		if resp == nil || !httpOutsideResponsesEqualIgnoringReceiptHeaders(ref, resp) {
 			return false
 		}
 	}

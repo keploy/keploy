@@ -68,17 +68,29 @@ func isExactLiteralMockEligible(mockDb integrations.MockMemDb, m *models.Mock) b
 	windows, _ := mockDb.(integrations.TestWindows)
 	if pools, ok := mockDb.(integrations.PoolMembership); ok {
 		inPool, known := pools.InPool(m)
-		if !known || !inPool {
-			return false
+		if known && inPool {
+			if windows != nil {
+				if at := recordedTimestampOf(m); !at.IsZero() {
+					if inside, wKnown := windows.InRecordedTestWindow(at); wKnown && inside {
+						return false
+					}
+				}
+			}
+			return true
 		}
-		if windows != nil {
+		// An unowned recording whose timestamp lies strictly outside every
+		// recorded test window belongs to no test (startup or gap recording).
+		// Even before its gap stages into ServeExactPool (e.g. a late call
+		// arriving 0.2ms after the preceding test's answer), it is eligible
+		// for exact-literal matching ahead of any marked or second-look fit.
+		if windows != nil && (!integrations.ExactServing(mockDb) || integrations.RecordedWindowScheduleOf(mockDb) != nil) {
 			if at := recordedTimestampOf(m); !at.IsZero() {
-				if inside, wKnown := windows.InRecordedTestWindow(at); wKnown && inside {
-					return false
+				if inside, wKnown := windows.InRecordedTestWindow(at); wKnown && !inside {
+					return true
 				}
 			}
 		}
-		return true
+		return false
 	}
 	if windows != nil {
 		if at := recordedTimestampOf(m); !at.IsZero() {
@@ -119,9 +131,17 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 		return nil, false, nil
 	}
 	outside := isOutsideOpenTestForNoiseLearn(ctx, mockDb)
-	isRead := input.method == "GET" || input.method == "HEAD"
-	if !outside && !hadMarkedNonExactPoolFit {
+	if outside && integrations.ExactServing(mockDb) && integrations.RecordedWindowScheduleOf(mockDb) == nil {
 		return nil, false, nil
+	}
+	isRead := input.method == "GET" || input.method == "HEAD"
+	unownedGapWriteOnly := false
+	if !outside && !hadMarkedNonExactPoolFit {
+		if !isRead && integrations.RecordedWindowScheduleOf(mockDb) != nil {
+			unownedGapWriteOnly = true
+		} else {
+			return nil, false, nil
+		}
 	}
 	if len(n.url) > 0 {
 		return nil, false, nil
@@ -275,10 +295,28 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 	})
 
 	var eligible []*models.Mock
+	windows, _ := mockDb.(integrations.TestWindows)
+	owner, _ := mockDb.(integrations.TestOwnership)
 	for _, m := range matched {
 		if !outside && own != nil && own(m) {
 			// An own recording already left pool because it was consumed in
 			// this open test; do not re-serve it as a cross-test late call.
+			continue
+		}
+		if unownedGapWriteOnly {
+			if owner != nil {
+				if owned, known := owner.OwnedByTest(m); known && owned {
+					continue
+				}
+			}
+			at := recordedTimestampOf(m)
+			if windows == nil || at.IsZero() {
+				continue
+			}
+			if inside, wKnown := windows.InRecordedTestWindow(at); !wKnown || inside {
+				continue
+			}
+			eligible = append(eligible, m)
 			continue
 		}
 		if isExactLiteralMockEligible(mockDb, m) {

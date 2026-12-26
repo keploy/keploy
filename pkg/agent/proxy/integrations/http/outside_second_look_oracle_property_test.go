@@ -308,3 +308,389 @@ func TestOutsideSecondLook_ReleasedOracleProperty200(t *testing.T) {
 		})
 	}
 }
+
+type outsideUsedHuntMockDb struct {
+	*outsideConsumeMockDb
+	used map[string]bool
+	disk []*models.Mock
+}
+
+func (d *outsideUsedHuntMockDb) OutsideUsedBetween(name string) bool {
+	return d.used != nil && d.used[name]
+}
+
+func (d *outsideUsedHuntMockDb) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if kind != models.HTTP {
+		return true, nil
+	}
+	for _, m := range d.disk {
+		mc := m
+		if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+			break
+		}
+	}
+	return true, nil
+}
+
+func TestOutsideSecondLook_UsedCloser_JSONArray_SpilledResponse_And_Ordering(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	h := New(zap.NewNop()).(*HTTP)
+	ctx := context.Background()
+
+	mkRec := func(name, path, reqBody, respBody string, at time.Time) *models.Mock {
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.HTTP,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", "lifetime": models.MetadataLifetimeSession},
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://api.local" + path,
+					Header: map[string]string{"Content-Type": "application/json"},
+					Body:   reqBody,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       respBody,
+				},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+		}
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		m.TestModeInfo.Consume = models.ConsumeReuse
+		return m
+	}
+
+	// JSON-RPC POST / where eth_blockNumber (id=1) is already used and
+	// eth_getBalance (id=2) is unused. Live eth_blockNumber (id=3) must NOT be
+	// forced onto unused eth_getBalance by filterOutsideChangedWriteCandidates;
+	// filter must return nil so second look picks eth_blockNumber.
+	t.Run("used_closer_jsonrpc_falls_back_to_second_look", func(t *testing.T) {
+		mBlock := mkRec("rpc-block", "/", `{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}`, `{"jsonrpc":"2.0","id":1,"result":"0x10"}`, t0)
+		mBal := mkRec("rpc-bal", "/", `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0xabc","latest"],"id":2}`, `{"jsonrpc":"2.0","id":2,"result":"0x99"}`, t0.Add(time.Second))
+		db := &outsideUsedHuntMockDb{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				session:   []*models.Mock{mBlock, mBal},
+			},
+			used: map[string]bool{mBlock.Name: true},
+		}
+		u, _ := url.Parse("http://api.local/")
+		in := &req{
+			method: "POST",
+			url:    u,
+			header: nethttp.Header{"Content-Type": {"application/json"}},
+			body:   []byte(`{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":3}`),
+		}
+		n := h.newStrictNoiseFor(ctx, in, nil, nil, nil).withSources(db)
+		filtered := h.filterOutsideChangedWriteCandidates(ctx, in, liveDestination(ctx, in), db, n, []*models.Mock{mBlock, mBal})
+		if len(filtered) != 0 {
+			t.Fatalf("filterOutsideChangedWriteCandidates must return nil when used eth_blockNumber is closer than unused eth_getBalance, got %s", filtered[0].Name)
+		}
+		picked := h.selectOutsideRuleASecondLook(ctx, in, liveDestination(ctx, in), db, n, []*models.Mock{mBlock, mBal}, nil)
+		if picked == nil || picked.Name != "rpc-block" {
+			t.Fatalf("second look must serve rpc-block, got %v", picked)
+		}
+	})
+
+	// POST /v1/events where "started" is used and unused "ready" requires
+	// extra key "port". Live "started" with new ts must fail PerformBodyMatch on
+	// "ready" inside filterOutsideChangedWriteCandidates and fall through to
+	// second look picking "started".
+	t.Run("unused_missing_key_falls_back_to_used_started", func(t *testing.T) {
+		mStart := mkRec("ev-start", "/v1/events", `{"event":"started","ts":"2026-12-26T10:00:00Z"}`, `{"ok":"started"}`, t0)
+		mReady := mkRec("ev-ready", "/v1/events", `{"event":"ready","ts":"2026-12-26T10:00:01Z","port":8080}`, `{"ok":"ready"}`, t0.Add(time.Second))
+		db := &outsideUsedHuntMockDb{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				session:   []*models.Mock{mStart, mReady},
+			},
+			used: map[string]bool{mStart.Name: true},
+		}
+		u, _ := url.Parse("http://api.local/v1/events")
+		in := &req{
+			method: "POST",
+			url:    u,
+			header: nethttp.Header{"Content-Type": {"application/json"}},
+			body:   []byte(`{"event":"started","ts":"2026-12-26T12:00:00Z"}`),
+		}
+		n := h.newStrictNoiseFor(ctx, in, nil, nil, nil).withSources(db)
+		filtered := h.filterOutsideChangedWriteCandidates(ctx, in, liveDestination(ctx, in), db, n, []*models.Mock{mStart, mReady})
+		if len(filtered) != 0 {
+			t.Fatalf("filter must reject unused ev-ready missing key port, got %s", filtered[0].Name)
+		}
+		picked := h.selectOutsideRuleASecondLook(ctx, in, liveDestination(ctx, in), db, n, []*models.Mock{mStart, mReady}, nil)
+		if picked == nil || picked.Name != "ev-start" {
+			t.Fatalf("second look must serve ev-start, got %v", picked)
+		}
+	})
+
+	// Changed JSON array body must be refused (502) just like released
+	// PerformBodyMatch, never served by single-recording repeat.
+	t.Run("changed_json_array_refused", func(t *testing.T) {
+		mArr := mkRec("batch-1", "/v1/batch", `[{"id":1}]`, `{"batch":"b-1"}`, t0)
+		db := &outsideConsumeMockDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+			session:   []*models.Mock{mArr},
+		}
+		if st := servedInReplayFor(db); st != nil {
+			st.recordServedWithDateSig(mArr.Name, "")
+		}
+		u, _ := url.Parse("http://api.local/v1/batch")
+		in := &req{
+			method: "POST",
+			url:    u,
+			header: nethttp.Header{"Content-Type": {"application/json"}},
+			body:   []byte(`[{"id":2}]`),
+		}
+		n := h.newStrictNoiseFor(ctx, in, nil, nil, nil).withSources(db)
+		picked := h.selectOutsideRuleASecondLook(ctx, in, liveDestination(ctx, in), db, n, []*models.Mock{mArr}, nil)
+		if picked != nil {
+			t.Fatalf("changed JSON array must be refused (nil), got %s", picked.Name)
+		}
+	})
+
+	// Repeated outside write whose response is spilled to disk (>= 8 KB,
+	// Spec.HTTPResp == nil, HasSpilledResponse() == true) must be hydrated and
+	// served cleanly.
+	t.Run("spilled_response_hydrated_and_served", func(t *testing.T) {
+		bigBody := `{"cfg":"` + strings.Repeat("x", 16384) + `"}`
+		mSpill := mkRec("boot-big", "/v1/bootstrap", `{"instance":"a","started_at":"2026-12-26T10:00:00Z"}`, bigBody, t0)
+		fullResp := mSpill.Spec.HTTPResp
+		mSpill.Spec.HTTPResp = nil
+		mSpill.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
+			cp := *fullResp
+			return &cp, nil, nil
+		})
+		if !mSpill.HasSpilledResponse() {
+			t.Fatal("test setup: expected HasSpilledResponse() == true")
+		}
+		db := &outsideConsumeMockDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+			session:   []*models.Mock{mSpill},
+		}
+		if st := servedInReplayFor(db); st != nil {
+			st.recordServedWithDateSig(mSpill.Name, "")
+		}
+		u, _ := url.Parse("http://api.local/v1/bootstrap")
+		in := &req{
+			method: "POST",
+			url:    u,
+			header: nethttp.Header{"Content-Type": {"application/json"}},
+			body:   []byte(`{"instance":"b","started_at":"2026-12-26T12:00:00Z"}`),
+		}
+		n := h.newStrictNoiseFor(ctx, in, nil, nil, nil).withSources(db)
+		picked := h.selectOutsideRuleASecondLookFromStore(ctx, in, liveDestination(ctx, in), db, n, nil, nil, nil, true)
+		if picked == nil || picked.Spec.HTTPResp == nil || picked.Spec.HTTPResp.Body != bigBody {
+			t.Fatalf("spilled >=8KB outside write must hydrate and return full body, got %v", picked)
+		}
+	})
+
+	// App-start disk streaming: when 1 boot HTTP mock is already staged in
+	// session/pool, a second app-start HTTP call recorded inside test 1 on disk
+	// must still be found by streaming RangeRecordedSet(models.HTTP, ...).
+	t.Run("AppStart_streams_disk_set_even_when_boot_mock_staged", func(t *testing.T) {
+		mBoot := mkRec("boot-health", "/v1/health", `{"check":"ok"}`, `{"status":"up"}`, t0)
+		mDisk := mkRec("t1-startup-cfg", "/v1/config", `{"service":"billing"}`, `{"mode":"prod"}`, t0.Add(2*time.Second))
+		db := &outsideUsedHuntMockDb{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				session:   []*models.Mock{mBoot},
+			},
+			disk: []*models.Mock{mBoot, mDisk},
+		}
+		u, _ := url.Parse("http://api.local/v1/config")
+		in := &req{
+			method: "POST",
+			url:    u,
+			header: nethttp.Header{"Content-Type": {"application/json"}},
+			body:   []byte(`{"service":"billing"}`),
+		}
+		n := h.newStrictNoiseFor(ctx, in, nil, nil, nil).withSources(db)
+		picked := h.selectOutsideRuleASecondLookFromStore(ctx, in, liveDestination(ctx, in), db, n, nil, nil, nil, true)
+		if picked == nil || picked.Name != "t1-startup-cfg" || picked.Spec.HTTPResp.Body != `{"mode":"prod"}` {
+			t.Fatalf("app-start disk streaming with boot mock staged: got %v, want t1-startup-cfg", picked)
+		}
+	})
+
+	// Renamed env/service/namespace in body answers N+1 outside writes.
+	t.Run("renamed_env_service_namespace_answers_n_plus_1", func(t *testing.T) {
+		mLog := mkRec("loki-1", "/v1/logs", `{"env":"prod","service":"billing-prod","namespace":"prod-ns","msg":"boot"}`, `{}`, t0)
+		mLog.Spec.HTTPResp.StatusCode = 204
+		mLog.Spec.HTTPResp.Body = ""
+		db := &outsideUsedHuntMockDb{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				session:   []*models.Mock{mLog},
+			},
+			used: map[string]bool{mLog.Name: true},
+		}
+		u, _ := url.Parse("http://api.local/v1/logs")
+		in := &req{
+			method: "POST",
+			url:    u,
+			header: nethttp.Header{"Content-Type": {"application/json"}},
+			body:   []byte(`{"env":"ci","service":"billing-ci","namespace":"ci-ns","msg":"extra"}`),
+		}
+		n := h.newStrictNoiseFor(ctx, in, nil, nil, nil).withSources(db)
+		picked := h.selectOutsideRuleASecondLookFromStore(ctx, in, liveDestination(ctx, in), db, n, nil, nil, nil, true)
+		if picked == nil || picked.Name != "loki-1" {
+			t.Fatalf("renamed env/service/namespace on N+1 write must answer loki-1, got %v", picked)
+		}
+	})
+
+	// Late gap call: m1 ({"id":1}, body.id marked noise) is USED in
+	// gap 1's pool, m2 ({"id":2}, body.id marked noise) is UNUSED in gap 2
+	// (outside every recorded test window, not yet in ServeExactPool). Live
+	// POST /metrics {"id":2} must claim exact-literal m2, NOT used m1.
+	t.Run("unbegun_gap_exact_literal_beats_used_marked_write", func(t *testing.T) {
+		m1 := mkRec("gap1-m1", "/metrics", `{"id":1}`, `{"n":1}`, t0.Add(6*time.Second))
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.id": {""}}
+		m2 := mkRec("gap2-m2", "/metrics", `{"id":2}`, `{"n":2}`, t0.Add(16*time.Second))
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.id": {""}}
+		db := &unbegunGapExactMockDb{
+			outsideUsedHuntMockDb: &outsideUsedHuntMockDb{
+				outsideConsumeMockDb: &outsideConsumeMockDb{
+					mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+					session:   []*models.Mock{m1},
+				},
+				used: map[string]bool{m1.Name: true},
+				disk: []*models.Mock{m1, m2},
+			},
+			inPool: map[string]bool{m1.Name: true},
+			wins: []models.TestWindow{
+				{TestCase: "tc-1", Start: t0, End: t0.Add(5 * time.Second)},
+				{TestCase: "tc-2", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+			},
+		}
+		u, _ := url.Parse("http://api.local/metrics")
+		in := &req{
+			method: "POST",
+			url:    u,
+			header: nethttp.Header{"Content-Type": {"application/json"}},
+			body:   []byte(`{"id":2}`),
+		}
+		n := h.newStrictNoiseFor(ctx, in, nil, map[string][]string{"body.id": {""}}, nil).withSources(db)
+		served, _, err := h.tryServeExactLiteralFromSet(ctx, in, liveDestination(ctx, in), db, n, nil, true, false)
+		if err != nil {
+			t.Fatalf("tryServeExactLiteralFromSet err: %v", err)
+		}
+		if served == nil || served.Name != "gap2-m2" {
+			t.Fatalf("unbegun gap exact literal must serve gap2-m2, got %v", served)
+		}
+	})
+
+	// Outside-of-test READ with equal request: never step backward to an older
+	// recording (used or unused leftover from an earlier test); advance to the
+	// next unused newer recording, or repeat the newest already-given one.
+	t.Run("outside_read_never_steps_back_to_older_leftover_or_used", func(t *testing.T) {
+		mkGet := func(name, resp string, ts time.Time) *models.Mock {
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Name:    name,
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					ReqTimestampMock: ts,
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method("GET"),
+						URL:    "http://api.local/flag",
+						Header: map[string]string{"Host": "api.local"},
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Body:       resp,
+					},
+				},
+			}
+		}
+
+		// Shape A: test 2 recorded off twice (m1 used, m2 unused leftover),
+		// test 3 recorded on (m3 used). Gap poll after test 3 must stay on m3.
+		m1 := mkGet("m1-off-used", `{"flag":"off"}`, t0.Add(1*time.Second))
+		m2 := mkGet("m2-off-leftover", `{"flag":"off"}`, t0.Add(2*time.Second))
+		m3 := mkGet("m3-on-used", `{"flag":"on"}`, t0.Add(3*time.Second))
+		dbA := &outsideUsedHuntMockDb{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				session:   []*models.Mock{m2, m3, m1},
+			},
+			used: map[string]bool{m1.Name: true, m3.Name: true},
+		}
+		for i := 0; i < 3; i++ {
+			got := h.ruleAPickWithNonConsumingMark(dbA, []*models.Mock{m2, m3, m1})
+			if got == nil || got.Name != m3.Name {
+				t.Fatalf("shape A poll %d: got %v, want %s", i+1, got, m3.Name)
+			}
+		}
+
+		// Shape B: 150 used, 200 used -> third poll must return 200, never 150.
+		// If a newer unused 300 exists after 200 -> poll advances to 300, then 300.
+		r150 := mkGet("r1-150", `{"v":150}`, t0.Add(1*time.Second))
+		r200 := mkGet("r2-200", `{"v":200}`, t0.Add(2*time.Second))
+		r300 := mkGet("r3-300", `{"v":300}`, t0.Add(3*time.Second))
+		dbB := &outsideUsedHuntMockDb{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				session:   []*models.Mock{r150, r200},
+			},
+			used: map[string]bool{r150.Name: true, r200.Name: true},
+		}
+		if got := h.ruleAPickWithNonConsumingMark(dbB, []*models.Mock{r150, r200}); got == nil || got.Name != r200.Name {
+			t.Fatalf("shape B (150,200 used): got %v, want %s", got, r200.Name)
+		}
+		if got := h.ruleAPickWithNonConsumingMark(dbB, []*models.Mock{r150, r200, r300}); got == nil || got.Name != r300.Name {
+			t.Fatalf("shape B (advance to 300): got %v, want %s", got, r300.Name)
+		}
+		if got := h.ruleAPickWithNonConsumingMark(dbB, []*models.Mock{r150, r200, r300}); got == nil || got.Name != r300.Name {
+			t.Fatalf("shape B (saturate on 300): got %v, want %s", got, r300.Name)
+		}
+
+		// Shape C: startup polling with none given yet -> 1, 2, 3, 3, 3.
+		s1 := mkGet("s1", `{"s":1}`, t0.Add(1*time.Second))
+		s2 := mkGet("s2", `{"s":2}`, t0.Add(2*time.Second))
+		s3 := mkGet("s3", `{"s":3}`, t0.Add(3*time.Second))
+		dbC := &outsideUsedHuntMockDb{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				session:   []*models.Mock{s1, s2, s3},
+			},
+			used: map[string]bool{},
+		}
+		wantSeq := []string{"s1", "s2", "s3", "s3", "s3"}
+		for i, want := range wantSeq {
+			got := h.ruleAPickWithNonConsumingMark(dbC, []*models.Mock{s1, s2, s3})
+			if got == nil || got.Name != want {
+				t.Fatalf("shape C poll %d: got %v, want %s", i+1, got, want)
+			}
+		}
+	})
+}
+
+type unbegunGapExactMockDb struct {
+	*outsideUsedHuntMockDb
+	inPool map[string]bool
+	wins   []models.TestWindow
+}
+
+func (d *unbegunGapExactMockDb) ExactServing() bool { return true }
+func (d *unbegunGapExactMockDb) RecordedWindowSchedule() []models.TestWindow {
+	return d.wins
+}
+func (d *unbegunGapExactMockDb) InPool(m *models.Mock) (bool, bool) {
+	if m == nil {
+		return false, false
+	}
+	return d.inPool[m.Name], true
+}
+func (d *unbegunGapExactMockDb) OwnedByTest(*models.Mock) (bool, bool) { return false, true }
+func (d *unbegunGapExactMockDb) InRecordedTestWindow(at time.Time) (bool, bool) {
+	for _, w := range d.wins {
+		if !at.Before(w.Start) && !at.After(w.End) {
+			return true, true
+		}
+	}
+	return false, true
+}

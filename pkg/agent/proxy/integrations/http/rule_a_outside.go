@@ -156,7 +156,7 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 	var matches []*models.Mock
 	seenMatch := make(map[string]struct{}, 4)
 	consider := func(rm *models.Mock) {
-		if rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || rm.Spec.HTTPResp == nil {
+		if rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(rm) {
 			return
 		}
 		if rm.Name != "" {
@@ -614,7 +614,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		return readableLoginGuard
 	}
 	passesRouteAndAuthWall := func(m *models.Mock) bool {
-		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
+		if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) {
 			return false
 		}
 		if string(m.Spec.HTTPReq.Method) != input.method {
@@ -678,7 +678,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 
 	if livePerson != "" {
 		for _, m := range cands {
-			if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
+			if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) {
 				continue
 			}
 			if string(m.Spec.HTTPReq.Method) != input.method {
@@ -840,10 +840,10 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		return recordedBefore(chosenTier[i], chosenTier[j])
 	})
 
-	// Enforce released PerformBodyMatch on every JSON-object candidate
-	// (including a single candidate): if the released body-key check finds
+	// Enforce released PerformBodyMatch on every JSON body (objects and arrays,
+	// including a single candidate): if the released body-key check finds
 	// nothing, outside second look must miss too.
-	if len(input.body) > 0 && pkg.IsJSON(input.body) && bytes.HasPrefix(bytes.TrimSpace(input.body), []byte("{")) {
+	if len(input.body) > 0 && pkg.IsJSON(input.body) {
 		bm, bErr := h.PerformBodyMatch(ctx, chosenTier, input.body)
 		if bErr != nil || len(bm) == 0 {
 			return nil
@@ -940,7 +940,16 @@ func (h *HTTP) renderOutsidePickedMock(input *req, picked *models.Mock) *models.
 	if picked == nil {
 		return nil
 	}
-	out := picked.ShallowCopy()
+	out := picked
+	if picked.HasSpilledResponse() {
+		loaded, err := withResponse(picked)
+		if err != nil || loaded == nil {
+			return nil
+		}
+		out = loaded
+	} else {
+		out = picked.ShallowCopy()
+	}
 	if input != nil && len(input.body) > 0 && len(picked.Spec.Correlations) > 0 {
 		if okC, _, bindings := h.correlationMatch(input.body, []*models.Mock{picked}, true); okC && len(bindings) > 0 {
 			out = renderCorrelations(out, bindings)
@@ -1015,7 +1024,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 	var raw []*models.Mock
 	seen := make(map[string]struct{}, 32)
 	addMock := func(m *models.Mock) {
-		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil || hasVariables(m) {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) {
 			return
 		}
 		if string(m.Spec.HTTPReq.Method) != input.method {
@@ -1034,7 +1043,8 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			addMock(m)
 		}
 	}
-	if !integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil {
+	allowDiskStream := !integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil
+	if allowDiskStream {
 		if sess, err := db.GetSessionMocks(); err == nil {
 			for _, m := range sess {
 				addMock(m)
@@ -1049,28 +1059,76 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 				}
 			}
 		}
-		if len(raw) == 0 {
-			_, _ = integrations.RangeRecordedSet(db, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
-				if m, err := load(); err == nil {
-					addMock(m)
+	}
+	laxCtx := withExactMatching(withOutsideTest(context.WithValue(ctx, storeKey{}, db), true), false)
+	var cands []*models.Mock
+	if len(raw) > 0 {
+		var err error
+		cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, false)
+		if err != nil {
+			return nil
+		}
+		if len(cands) == 0 && autoURLDynamic {
+			cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, true)
+			if err != nil {
+				return nil
+			}
+		}
+	}
+	// If resident pool/session candidates yielded no match (including when 1+
+	// other boot HTTP calls are staged while this call was recorded inside a
+	// test on disk), stream the recorded HTTP set one entry at a time, keeping
+	// only path-compatible recordings.
+	if len(cands) == 0 && allowDiskStream {
+		liveNorm := idKey(input.method, input.url.Path)
+		liveExact := normalizeExactPath(input.url.Path)
+		var diskRaw []*models.Mock
+		_, rangeErr := integrations.RangeRecordedSet(db, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+			if name != "" {
+				if _, dup := seen[name]; dup {
+					return true
 				}
+			}
+			m, err := load()
+			if err != nil || m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) {
 				return true
-			})
+			}
+			if string(m.Spec.HTTPReq.Method) != input.method {
+				return true
+			}
+			mp, okP := recordedURLPath(m.Spec.HTTPReq.URL)
+			if !okP || (normalizeExactPath(mp) != liveExact && (!autoURLDynamic || idKey(input.method, mp) != liveNorm)) {
+				return true
+			}
+			if m.Name != "" {
+				if _, dup := seen[m.Name]; dup {
+					return true
+				}
+				seen[m.Name] = struct{}{}
+			}
+			diskRaw = append(diskRaw, m)
+			raw = append(raw, m)
+			return true
+		})
+		if rangeErr != nil && h.Logger != nil {
+			h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(rangeErr))
+		}
+		if len(diskRaw) > 0 {
+			var err error
+			cands, err = h.SchemaMatch(laxCtx, input, diskRaw, headerNoise, urlNoise, false)
+			if err != nil {
+				return nil
+			}
+			if len(cands) == 0 && autoURLDynamic {
+				cands, err = h.SchemaMatch(laxCtx, input, diskRaw, headerNoise, urlNoise, true)
+				if err != nil {
+					return nil
+				}
+			}
 		}
 	}
 	if len(raw) == 0 {
 		return nil
-	}
-	laxCtx := withExactMatching(withOutsideTest(context.WithValue(ctx, storeKey{}, db), true), false)
-	cands, err := h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, false)
-	if err != nil {
-		return nil
-	}
-	if len(cands) == 0 && autoURLDynamic {
-		cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, true)
-		if err != nil {
-			return nil
-		}
 	}
 	// If SchemaMatch found no dated/id match (e.g. a dated path with empty clock
 	// or extra query param drift), still allow exact check via empty cands.

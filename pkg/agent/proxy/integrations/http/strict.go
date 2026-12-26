@@ -355,8 +355,14 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					// does not handle them.
 					if integrations.ExactServing(mockDb) {
 						own := ownedBy(ctx)
+						servedTracker := servedInReplayFor(mockDb)
 						for _, fm := range fits {
 							if own == nil || !own(fm) {
+								// A used write recording never answers a write
+								// with another value through a noise mark.
+								if !isReadOnlyHTTPMock(fm) && (integrations.OutsideUsedBetween(mockDb, fm.Name) || (servedTracker != nil && servedTracker.wasServedInReplay(fm.Name))) {
+									continue
+								}
 								markedExactFits = append(markedExactFits, fm)
 							}
 						}

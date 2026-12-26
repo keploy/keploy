@@ -745,34 +745,101 @@ func anyMockHasQueryReqBodyNoise(mocks []*models.Mock) bool {
 	return false
 }
 
-// ruleAPickWithNonConsumingMark selects among equally-good outside second look candidates
-// using the per-set non-consuming second-look mark: unserved candidates first
-// in recorded order; once all have been served by the second look, repeat the
-// last one so startup polling sequences (e.g. loading, loading, ready) advance
-// without consuming any recording from mockDb.
-func (h *HTTP) ruleAPickWithNonConsumingMark(mockDb integrations.MockMemDb, pool []*models.Mock) *models.Mock {
+// pickOutsideReadNoStale selects an outside-of-test READ candidate for an
+// equal request without ever stepping backward to an older recording (used or
+// unused leftover from an earlier test):
+//  1. Never pick a recording older than the newest recording already given for
+//     this call (by recordedBefore).
+//  2. Prefer the earliest unused recording strictly newer than that newest
+//     already-given recording.
+//  3. If none exists, repeat the newest already-given recording.
+//
+// The returned commit marks the picked recording as served by the outside
+// second look once the caller actually claims/serves it.
+func (h *HTTP) pickOutsideReadNoStale(mockDb integrations.MockMemDb, pool []*models.Mock, outsidePool *outsidePoolEntry) (*models.Mock, func()) {
 	if len(pool) == 0 {
-		return nil
-	}
-	if len(pool) == 1 {
-		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
-			tr.markRuleAServed(pool[0].Name)
-		}
-		return pool[0]
+		return nil, nil
 	}
 	tr := h.oneLoginCITrackerFor(mockDb)
-	if tr == nil {
-		return pool[0]
-	}
-	for _, m := range pool {
-		if m != nil && !tr.wasRuleAServed(m.Name) {
-			tr.markRuleAServed(m.Name)
-			return m
+	makeCommit := func(m *models.Mock) func() {
+		if m == nil || tr == nil {
+			return nil
+		}
+		name := m.Name
+		return func() {
+			tr.markRuleAServed(name)
 		}
 	}
-	last := pool[len(pool)-1]
-	tr.markRuleAServed(last.Name)
-	return last
+	if len(pool) == 1 {
+		return pool[0], makeCommit(pool[0])
+	}
+	servedTracker := servedInReplayFor(mockDb)
+	isGiven := func(m *models.Mock) bool {
+		if m == nil || m.Name == "" {
+			return false
+		}
+		if tr != nil && tr.wasRuleAServed(m.Name) {
+			return true
+		}
+		if integrations.OutsideUsedBetween(mockDb, m.Name) {
+			return true
+		}
+		if servedTracker != nil && servedTracker.wasServedInReplay(m.Name) {
+			return true
+		}
+		if outsidePool != nil && outsidePool.wasKeptServed(m.Name) {
+			return true
+		}
+		return false
+	}
+	var newestGiven *models.Mock
+	for _, m := range pool {
+		if m == nil || !isGiven(m) {
+			continue
+		}
+		if newestGiven == nil || recordedBefore(newestGiven, m) {
+			newestGiven = m
+		}
+	}
+	var picked *models.Mock
+	if newestGiven == nil {
+		for _, m := range pool {
+			if m == nil {
+				continue
+			}
+			if picked == nil || recordedBefore(m, picked) {
+				picked = m
+			}
+		}
+	} else {
+		for _, m := range pool {
+			if m == nil || isGiven(m) {
+				continue
+			}
+			if !recordedBefore(newestGiven, m) {
+				continue
+			}
+			if picked == nil || recordedBefore(m, picked) {
+				picked = m
+			}
+		}
+		if picked == nil {
+			picked = newestGiven
+		}
+	}
+	return picked, makeCommit(picked)
+}
+
+// ruleAPickWithNonConsumingMark selects among equally-good outside second look
+// read candidates using pickOutsideReadNoStale and commits the non-consuming
+// mark immediately (startup polling advances 1, 2, 3, 3, 3; gap polls never
+// step backward to an older leftover recording).
+func (h *HTTP) ruleAPickWithNonConsumingMark(mockDb integrations.MockMemDb, pool []*models.Mock) *models.Mock {
+	picked, commit := h.pickOutsideReadNoStale(mockDb, pool, nil)
+	if commit != nil {
+		commit()
+	}
+	return picked
 }
 
 // filterSameLoginNonOwnFits returns non-own candidates from allFits whose
