@@ -1042,10 +1042,10 @@ func equalValueAtSameClockDistance(val string, recAt, now time.Time) bool {
 //  2. Otherwise, an equal-date recording and a same-clock-distance recording
 //     both fit, and the earliest unused recording that fits wins:
 //     - when the equal recording is still unused, only an unused
-//       same-clock-distance recording standing earlier in recorded order
-//       (servedBefore(m, eq)) can win ahead of it;
+//     same-clock-distance recording standing earlier in recorded order
+//     (servedBefore(m, eq)) can win ahead of it;
 //     - when every equal recording was already served only by a look-alike
-//       claim for another day, any unused same-clock-distance recording wins.
+//     claim for another day, any unused same-clock-distance recording wins.
 //     When a same-clock-distance recording wins, one notice per set naming the
 //     clock is logged.
 //  3. Otherwise, nil is returned so the caller serves the equal recording.
