@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
@@ -738,11 +739,34 @@ func byName(m map[string][]string) map[string]bool {
 	return out
 }
 
+// strictMockWindowEnvMode delegates to config.StrictMockWindowEnvMode so
+// process env and test t.Setenv overrides apply consistently:
+//
+//	+1 = explicitly enabled ("1", "true", "yes", "on") -- overrides keploy.yml false
+//	-1 = explicitly disabled ("0", "false", "no", "off") -- opts out to legacy path
+//	 0 = unset or unrecognized -- fall back to explicit config opt-out
+func strictMockWindowEnvMode() int {
+	return config.StrictMockWindowEnvMode()
+}
+
+// strictMockWindowOptedOut reports whether the user explicitly opted out of
+// exact matching via KEPLOY_STRICT_MOCK_WINDOW=0 or an explicit
+// test.strictMockWindow: false in keploy.yml. A zero-valued config.Config{}
+// built in Go code never opts out.
+// KEPLOY_STRICT_MOCK_WINDOW wins over config in both directions.
+func (r *Replayer) strictMockWindowOptedOut() bool {
+	if r == nil {
+		return config.StrictMockWindowOptedOut(nil)
+	}
+	return config.StrictMockWindowOptedOut(r.config)
+}
+
 // exactMatchingForSet returns the single per-test-set exact-matching decision.
 // Before resolveExactServingForSet runs (e.g. direct unit tests), it falls back
-// to provenswitch.ExactMatching(). Once resolved at RunTestSet start, every
-// replay exact-matching decision reads this value so an older agent (<= v3.13.23)
-// runs the entire set on the released legacy path.
+// to provenswitch.ExactMatching() unless strictMockWindow was explicitly opted
+// out. Once resolved at RunTestSet start, every replay exact-matching decision
+// reads this value so an older agent (<= v3.13.23) or explicit strictMockWindow
+// opt-out runs the entire set on the released legacy path.
 func (r *Replayer) exactMatchingForSet() bool {
 	if r == nil {
 		return provenswitch.ExactMatching()
@@ -756,6 +780,9 @@ func (r *Replayer) exactMatchingForSet() bool {
 	case -1:
 		return false
 	default:
+		if r.strictMockWindowOptedOut() {
+			return false
+		}
 		return provenswitch.ExactMatching()
 	}
 }
@@ -775,14 +802,42 @@ var (
 // without X-Keploy-Exact-Serving).
 const exactLegacyNotice = "The keploy agent is older than this keploy, so calls were matched as in the earlier release. Update the agent to get strict matching."
 
-// resetExactRunNotice clears the once-per-run old-agent notice latch at the
-// start of Replayer.Start so each replay run emits the notice at most once.
+// strictMockWindowOptOutNotice is emitted once per run when the user
+// explicitly opted out via strictMockWindow: false in keploy.yml.
+const strictMockWindowOptOutNotice = "strictMockWindow is off in your keploy.yml, so Keploy matches this set as before. Remove the line to get exact matching."
+
+// strictMockWindowEnvOptOutNotice is emitted once per run when the user
+// explicitly opted out via KEPLOY_STRICT_MOCK_WINDOW=0 without setting
+// strictMockWindow: false in keploy.yml.
+const strictMockWindowEnvOptOutNotice = "KEPLOY_STRICT_MOCK_WINDOW=0 is set, so Keploy matches this set as before. Unset it to get exact matching."
+
+// strictMockWindowBothOptOutNotice is emitted once per run when both
+// strictMockWindow: false in keploy.yml and KEPLOY_STRICT_MOCK_WINDOW=0 are set.
+const strictMockWindowBothOptOutNotice = "strictMockWindow is off in your keploy.yml and KEPLOY_STRICT_MOCK_WINDOW=0 is set, so Keploy matches this set as before. Remove the line and unset the variable to get exact matching."
+
+// exactOptedOutForSet reports whether the current test set is on the legacy
+// path due to an explicit strictMockWindow opt-out (as opposed to an older
+// agent omitting X-Keploy-Exact-Serving on /agent/health).
+func (r *Replayer) exactOptedOutForSet() bool {
+	if r == nil {
+		return false
+	}
+	r.exactForSetMu.Lock()
+	optedOut := r.exactForSetOptedOut
+	r.exactForSetMu.Unlock()
+	return optedOut
+}
+
+// resetExactRunNotice clears the once-per-run legacy and opt-out notice
+// latches at the start of Replayer.Start so each replay run emits each notice
+// at most once.
 func (r *Replayer) resetExactRunNotice() {
 	if r == nil {
 		return
 	}
 	r.exactForSetMu.Lock()
 	r.exactLegacyNoticed = false
+	r.strictWindowOptOutNoticed = false
 	r.exactForSetMu.Unlock()
 }
 
@@ -796,6 +851,7 @@ func (r *Replayer) resetExactForSet() {
 	}
 	r.exactForSetMu.Lock()
 	r.exactForSetState = 0
+	r.exactForSetOptedOut = false
 	r.exactForSetLegacyWarning = ""
 	r.exactForSetMu.Unlock()
 }
@@ -864,8 +920,35 @@ func (r *Replayer) resolveExactServingForSet(ctx context.Context, testSetID stri
 	if !provenswitch.ExactMatching() || r.noAgent {
 		r.exactForSetMu.Lock()
 		r.exactForSetState = -1
+		r.exactForSetOptedOut = false
 		r.exactForSetLegacyWarning = ""
 		r.exactForSetMu.Unlock()
+		return nil
+	}
+	if r.strictMockWindowOptedOut() {
+		envOff := strictMockWindowEnvMode() == -1
+		ymlOff := r.config != nil && r.config.Test.StrictMockWindowExplicitOff
+		notice := strictMockWindowOptOutNotice
+		switch {
+		case envOff && ymlOff:
+			notice = strictMockWindowBothOptOutNotice
+		case envOff:
+			notice = strictMockWindowEnvOptOutNotice
+		}
+		r.exactForSetMu.Lock()
+		r.exactForSetState = -1
+		r.exactForSetOptedOut = true
+		emitNotice := !r.strictWindowOptOutNoticed
+		if emitNotice {
+			r.strictWindowOptOutNoticed = true
+			r.exactForSetLegacyWarning = notice
+		} else {
+			r.exactForSetLegacyWarning = ""
+		}
+		r.exactForSetMu.Unlock()
+		if emitNotice && r.logger != nil {
+			r.logger.Warn(notice, zap.String("test_set", testSetID))
+		}
 		return nil
 	}
 	if healthHdr == nil {
@@ -884,6 +967,7 @@ func (r *Replayer) resolveExactServingForSet(ctx context.Context, testSetID stri
 		if !ok {
 			r.exactForSetMu.Lock()
 			r.exactForSetState = 1
+			r.exactForSetOptedOut = false
 			r.exactForSetLegacyWarning = ""
 			r.exactForSetMu.Unlock()
 			if r.logger != nil {
@@ -915,12 +999,14 @@ func (r *Replayer) resolveExactServingForSet(ctx context.Context, testSetID stri
 	if supported {
 		r.exactForSetMu.Lock()
 		r.exactForSetState = 1
+		r.exactForSetOptedOut = false
 		r.exactForSetLegacyWarning = ""
 		r.exactForSetMu.Unlock()
 		return nil
 	}
 	r.exactForSetMu.Lock()
 	r.exactForSetState = -1
+	r.exactForSetOptedOut = false
 	emitNotice := !r.exactLegacyNoticed
 	if emitNotice {
 		r.exactLegacyNoticed = true

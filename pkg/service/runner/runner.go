@@ -39,8 +39,9 @@ type Runner struct {
 	// tests in a set; replacing the pool between steps invalidates that
 	// progression and produces spurious mock-miss errors on reused
 	// connections (HikariCP, pgBouncer).
-	setupMu    sync.Mutex
-	currentSet *testSetSetup
+	setupMu                      sync.Mutex
+	currentSet                   *testSetSetup
+	strictWindowOptOutNoticeOnce sync.Once
 }
 
 // testSetSetup holds the cached per-test-set state so repeated RunTest
@@ -620,14 +621,33 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 	}, nil
 }
 
-// strictMockWindow resolves the strict-window flag. cfg==nil
-// (embedders) follows the shipped default of true; the agent-side env
-// override KEPLOY_STRICT_MOCK_WINDOW=0 still wins.
+// strictMockWindow resolves the strict-window flag aligned with
+// config.StrictMockWindowOptedOut so explicit keploy.yml false or
+// KEPLOY_STRICT_MOCK_WINDOW=0 sends false while a nil/zero-valued Config{} or
+// KEPLOY_STRICT_MOCK_WINDOW=1 sends true.
 func (r *Runner) strictMockWindow() bool {
-	if r.config == nil {
-		return true
+	if r == nil {
+		return !config.StrictMockWindowOptedOut(nil)
 	}
-	return r.config.Test.StrictMockWindow
+	return !config.StrictMockWindowOptedOut(r.config)
+}
+
+func (r *Runner) warnStrictMockWindowOptOut() {
+	if r == nil || r.logger == nil {
+		return
+	}
+	r.strictWindowOptOutNoticeOnce.Do(func() {
+		envOff := config.StrictMockWindowEnvMode() == -1
+		ymlOff := r.config != nil && r.config.Test.StrictMockWindowExplicitOff
+		notice := "strictMockWindow is off in your keploy.yml, so Keploy matches this set as before. Remove the line to get exact matching."
+		switch {
+		case envOff && ymlOff:
+			notice = "strictMockWindow is off in your keploy.yml and KEPLOY_STRICT_MOCK_WINDOW=0 is set, so Keploy matches this set as before. Remove the line and unset the variable to get exact matching."
+		case envOff:
+			notice = "KEPLOY_STRICT_MOCK_WINDOW=0 is set, so Keploy matches this set as before. Unset it to get exact matching."
+		}
+		r.logger.Warn(notice)
+	})
 }
 
 // loadMocks returns the test set's per-test and session pools over the widest
@@ -820,14 +840,18 @@ func expectedEntriesForTest(setup *testSetSetup, testCaseName string) []MockRef 
 // the set so stateful matchers can advance sortOrder correctly across
 // steps — replay.go:2440-2447 does the same.
 func (r *Runner) sendPerTestParams(ctx context.Context, setup *testSetSetup, expected []string, tcReqTime, tcRespTime time.Time) error {
+	strict := r.strictMockWindow()
+	if !strict {
+		r.warnStrictMockWindowOptOut()
+	}
 	params := models.MockFilterParams{
 		AfterTime:          tcReqTime,
 		BeforeTime:         tcRespTime,
 		UseMappingBased:    setup.useMappingBased,
 		MockMapping:        expected,
 		TotalConsumedMocks: setup.snapshotConsumed(r.agentReadsConsumedPerTestOnly()),
-		StrictMockWindow:   r.strictMockWindow(),
-		ExactMatching:      provenswitch.ExactMatching(),
+		StrictMockWindow:   strict,
+		ExactMatching:      provenswitch.ExactMatching() && strict,
 	}
 	return r.instrumentation.UpdateMockParams(ctx, params)
 }

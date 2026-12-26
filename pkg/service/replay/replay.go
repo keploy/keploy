@@ -705,10 +705,12 @@ type Replayer struct {
 	// 1=exact enabled, -1=legacy released path when the connected agent did not
 	// advertise X-Keploy-Exact-Serving on /agent/health). exactLegacyNoticed
 	// ensures the plain-language older-agent notice is emitted once per run.
-	exactForSetMu            sync.Mutex
-	exactForSetState         int
-	exactForSetLegacyWarning string
-	exactLegacyNoticed       bool
+	exactForSetMu             sync.Mutex
+	exactForSetState          int
+	exactForSetOptedOut       bool
+	exactForSetLegacyWarning  string
+	exactLegacyNoticed        bool
+	strictWindowOptOutNoticed bool
 
 	logger          *zap.Logger
 	testDB          TestDB
@@ -3325,7 +3327,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			utils.LogError(r.logger, err, "failed to store mocks on agent")
 			return nil, nil, err
 		}
-		if !r.exactMatchingForSet() {
+		if !r.exactMatchingForSet() && !r.exactOptedOutForSet() {
 			if ack, ok := r.instrumentation.(pkg.ExactStoreAckReader); ok && ack.AgentStoreMocksExactAck() {
 				err := fmt.Errorf("%w (test_set=%q)", models.ErrExactServingAgentMismatch, testSetID)
 				utils.LogError(r.logger, err, "agent advertised exact serving on StoreMocks after health omitted it; stopping the run")
@@ -10523,7 +10525,7 @@ func (r *Replayer) ensureAgentHoldsStoredMocks(ctx context.Context, testRunID, t
 		}
 		return fmt.Errorf("keploy-agent was replaced during the docker compose bring-up and re-registering test set %q's mocks failed at StoreMocks: %w", testSetID, err)
 	}
-	if !r.exactMatchingForSet() {
+	if !r.exactMatchingForSet() && !r.exactOptedOutForSet() {
 		if ack, ok := r.instrumentation.(pkg.ExactStoreAckReader); ok && ack.AgentStoreMocksExactAck() {
 			return fmt.Errorf("%w (test_set=%q)", models.ErrExactServingAgentMismatch, testSetID)
 		}
@@ -12967,13 +12969,11 @@ type settledVerdict struct {
 }
 
 // strictMockWindow is the user's window mode the replayer sends the agent
-// (MockFilterParams.StrictMockWindow): config.Test.StrictMockWindow, strict
-// when r.config is nil (unit tests, embedders), as the shipped default.
+// (MockFilterParams.StrictMockWindow): aligned with strictMockWindowOptedOut
+// so explicit keploy.yml false / KEPLOY_STRICT_MOCK_WINDOW=0 sends false while
+// a zero-valued config.Config{} or KEPLOY_STRICT_MOCK_WINDOW=1 sends true.
 func (r *Replayer) strictMockWindow() bool {
-	if r.config == nil {
-		return true
-	}
-	return r.config.Test.StrictMockWindow
+	return !r.strictMockWindowOptedOut()
 }
 
 // testSetSummaryConsoleLines builds the per-test console summary lines emitted
