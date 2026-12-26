@@ -111,14 +111,17 @@ func TestExactBorderCache_TenThousandOutsideReusesAcrossBordersAndRespectsSpends
 		t.Fatalf("borders 2..20 triggered %d shown builds; want 0 (cross-view reuse)", delta)
 	}
 
-	// Oracle parity with tierReadsWalk after marking a recording used and
-	// spending another recording in the outside pool: used order and spends must
-	// still take effect immediately.
-	usedName := poolNames[0]
+	// Oracle parity with tierReadsWalk after marking a recording used (both via
+	// UpdateUnFilteredMock -> keptBetween for OutsideTestPool and MarkMockAsUsed
+	// -> between for GetUnFilteredMocksByKind) and spending another recording:
+	// used order and spends must still take effect immediately.
+	keptUsedName := poolNames[0]
 	spentName := poolNames[1]
+	betweenUsedName := poolNames[2]
 	mm.ServeExactPool("p0", poolNames)
 	mm.UpdateUnFilteredMock(unfiltered[0], unfiltered[0])
 	mm.DeleteUnFilteredMock(*unfiltered[1])
+	mm.MarkMockAsUsed(*unfiltered[2])
 
 	gotPool, err := mm.GetUnFilteredMocksByKind(models.HTTP2)
 	if err != nil {
@@ -135,16 +138,28 @@ func TestExactBorderCache_TenThousandOutsideReusesAcrossBordersAndRespectsSpends
 	}
 	for i := range wantPool {
 		if gotPool[i].Name != wantPool[i].Name {
-			t.Fatalf("pool[%d] = %s, want %s (used=%s spent=%s)", i, gotPool[i].Name, wantPool[i].Name, usedName, spentName)
+			t.Fatalf("pool[%d] = %s, want %s (between=%s spent=%s)", i, gotPool[i].Name, wantPool[i].Name, betweenUsedName, spentName)
 		}
 	}
-	if gotPool[len(gotPool)-1].Name != usedName {
-		t.Fatalf("expected used recording %s to move last, got %s", usedName, gotPool[len(gotPool)-1].Name)
+	if gotPool[len(gotPool)-1].Name != betweenUsedName {
+		t.Fatalf("expected between-used recording %s to move last in GetUnFilteredMocksByKind, got %s", betweenUsedName, gotPool[len(gotPool)-1].Name)
 	}
 	for _, mk := range gotPool {
 		if mk.Name == spentName {
 			t.Fatalf("spent recording %s still returned in pool", spentName)
 		}
+	}
+	outPool, _, ok := mm.OutsideTestPool(models.HTTP2)
+	if !ok || len(outPool) != len(wantPool) {
+		t.Fatalf("OutsideTestPool: ok=%v len=%d want %d", ok, len(outPool), len(wantPool))
+	}
+	lastTwo := map[string]bool{
+		outPool[len(outPool)-1].Name: true,
+		outPool[len(outPool)-2].Name: true,
+	}
+	if !lastTwo[keptUsedName] || !lastTwo[betweenUsedName] {
+		t.Fatalf("expected kept-used %s and between-used %s at tail of OutsideTestPool, got %s, %s",
+			keptUsedName, betweenUsedName, outPool[len(outPool)-2].Name, outPool[len(outPool)-1].Name)
 	}
 }
 
