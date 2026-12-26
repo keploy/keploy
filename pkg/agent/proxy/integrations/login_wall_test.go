@@ -683,5 +683,23 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 		if idxG.SameCookieLogin(host, "sid=gc1", "sid=gc2") {
 			t.Error("gRPC /shop.Auth/CreateSession MUST NOT link distinct users")
 		}
+
+		// 7. Real MockManager multi-restaging and Close must never recurse and must drop stale entries.
+		mmClose := proxy.NewMockManager(nil, nil, zap.NewNop())
+		setRecordedAllSlice(mmClose, grpcMocks[:1])
+		mmClose.SetFilteredMocks(grpcMocks[:1])
+		idxBefore := integrations.LoginWallIndexFor(mmClose, models.GRPC_EXPORT)
+		if !idxBefore.SameCookieLogin(host, "sid=gl1", "sid=gl2") {
+			t.Error("first staging must link gl1 and gl2")
+		}
+		setRecordedAllSlice(mmClose, grpcMocks[1:])
+		mmClose.SetFilteredMocks(grpcMocks[1:])
+		idxAfter := integrations.LoginWallIndexFor(mmClose, models.GRPC_EXPORT)
+		if idxAfter.SameCookieLogin(host, "sid=gl1", "sid=gl2") {
+			t.Error("second staging must clear prior login-wall index")
+		}
+		mmClose.Close()
+		// Second call after Close must also be safe and non-recursive.
+		_ = integrations.LoginWallIndexFor(mmClose, models.GRPC_EXPORT)
 	})
 }

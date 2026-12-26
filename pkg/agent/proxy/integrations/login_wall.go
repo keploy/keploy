@@ -77,14 +77,7 @@ func loginWallCacheFor(db MockMemDb) *loginWallCache {
 	}
 	root := rootMockDB(db)
 	v, ok := Keep(root, loginWallSlot{}, func() any {
-		c := &loginWallCache{}
-		var rearm func()
-		rearm = func() {
-			c.reset()
-			WhenRestaged(root, loginWallSlot{}, rearm)
-		}
-		WhenRestaged(root, loginWallSlot{}, rearm)
-		return c
+		return &loginWallCache{}
 	})
 	if !ok {
 		return nil
@@ -666,6 +659,7 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 		}
 		if !curOK || curGen == 0 || curGen == gen {
 			cache.set(cacheKey, idx)
+			WhenRestaged(root, loginWallSlot{}, cache.reset)
 		}
 	}
 	return idx
