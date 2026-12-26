@@ -117,3 +117,92 @@ func TestAllowSingleRecordedOutsideValue_Contract(t *testing.T) {
 		t.Fatal("expected false on nil db or mock")
 	}
 }
+
+func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
+	outsideHTTP := &models.Mock{Name: "mock-outside-http", Kind: models.HTTP, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
+	outsidePG := &models.Mock{Name: "mock-outside-pg", Kind: models.PostgresV3, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
+	ownHTTP := &models.Mock{Name: "mock-own-http", Kind: models.HTTP, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
+
+	inTestDB := stubOutsideGuardDB{
+		outsideView: false,
+		inTest:      true,
+		beforeFirst: false,
+		outsideMock: map[string]bool{outsideHTTP.Name: true, outsidePG.Name: true},
+	}
+	gapDB := stubOutsideGuardDB{
+		outsideView: true,
+		inTest:      false,
+		beforeFirst: false,
+		outsideMock: map[string]bool{outsideHTTP.Name: true, outsidePG.Name: true},
+	}
+	bootDB := stubOutsideGuardDB{
+		outsideView: true,
+		inTest:      false,
+		beforeFirst: true,
+		outsideMock: map[string]bool{outsideHTTP.Name: true, outsidePG.Name: true},
+	}
+
+	refusedReadKinds := []dynamicval.Kind{
+		dynamicval.KindUUID,
+		dynamicval.KindULID,
+		dynamicval.KindObjectID,
+		dynamicval.KindKSUID,
+		dynamicval.KindHexID,
+		dynamicval.KindPrefixedID,
+		dynamicval.KindOpaqueToken,
+		dynamicval.KindBase64Token,
+		dynamicval.KindJWT,
+		dynamicval.KindSnowflake,
+		dynamicval.KindID,
+		dynamicval.KindMeasured,
+		dynamicval.KindNone,
+	}
+	for _, k := range refusedReadKinds {
+		if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictAppMinted, k, false, false) {
+			t.Fatalf("in-test read against outside recording must refuse app-minted kind=%q", k)
+		}
+		if AllowOutsideRecordingChangedValueWithKind(gapDB, outsideHTTP, dynamicval.VerdictAppMinted, k, false, false) {
+			t.Fatalf("between-tests gap read against outside recording must refuse app-minted kind=%q", k)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(bootDB, outsideHTTP, dynamicval.VerdictAppMinted, k, false, false) {
+			t.Fatalf("before-first-test read must remain unchanged for kind=%q", k)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(inTestDB, ownHTTP, dynamicval.VerdictAppMinted, k, false, false) {
+			t.Fatalf("in-test read against own recording must remain untouched for kind=%q", k)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictAppMinted, k, true, false) {
+			t.Fatalf("in-test read with markedNoise must stay allowed for kind=%q", k)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(gapDB, outsideHTTP, dynamicval.VerdictAppMinted, k, true, false) {
+			t.Fatalf("gap read with markedNoise must stay allowed for kind=%q", k)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(inTestDB, outsidePG, dynamicval.VerdictAppMinted, k, false, true) {
+			t.Fatalf("in-test status-only write must keep app-minted kind=%q allowed", k)
+		}
+		if !AllowOutsideRecordingChangedValueWithKind(gapDB, outsidePG, dynamicval.VerdictAppMinted, k, false, true) {
+			t.Fatalf("gap status-only write must keep app-minted kind=%q allowed", k)
+		}
+	}
+
+	// Moved timestamp stays allowed on reads both inside a test and in a gap.
+	if !AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+		t.Fatal("in-test read against outside recording must keep KindTimestamp allowed")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(gapDB, outsideHTTP, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+		t.Fatal("gap read against outside recording must keep KindTimestamp allowed")
+	}
+
+	// Non-app-minted verdicts still follow the outside-recording rules.
+	if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindTimestamp, false, false) {
+		t.Fatal("in-test read with VerdictUnclear must still be refused even if kind is KindTimestamp")
+	}
+	if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsidePG, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("in-test PG write with VerdictUnclear must still be refused by default policy")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("in-test HTTP status-only write with VerdictUnclear must follow HTTP default policy")
+	}
+	if AllowOutsideRecordingChangedValueWithKind(inTestDB, outsideHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true, OutsideRecordingWriteRefuse) {
+		t.Fatal("in-test HTTP write with explicit OutsideRecordingWriteRefuse override must be refused")
+	}
+}

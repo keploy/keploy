@@ -127,14 +127,15 @@ func outsideRecordingWritePolicyFor(kind models.Kind) OutsideRecordingWritePolic
 }
 
 // AllowOutsideRecordingChangedValue answers whether a call handled on db may
-// accept a changed (non-equal) request value against candidate recording mk:
+// accept a changed (non-equal) request value against candidate recording mk
+// when the caller does not supply a dynamicval.Kind.
 //
-// A call INSIDE an open test never gets a recording from OUTSIDE every test
-// with a changed value, unless the difference is proven clock-made or app-made
-// (dynamicval.VerdictAppMinted) or the changed field is marked as noise
-// (markedNoise == true). VerdictUnclear and VerdictDifferent are both refused
-// for recordings from outside every test (only recording or not, used or
-// unused, recorded before or after the first test).
+// Callers that obtain a dynamicval.Verdict and dynamicval.Kind from
+// dynamicval.MatchValueVerdict (or MatchFieldValueVerdict) should call
+// AllowOutsideRecordingChangedValueWithKind so reads (isWrite == false, and
+// writes whose answer carries data) never excuse a changed UUID, ObjectId,
+// token, or other identifier as app-minted against an outside-every-test
+// recording inside a test or in a gap between two tests.
 //
 // Pass isWrite == false for reads and for writes whose answer carries data
 // (a returned id, row, or counter value). Pass isWrite == true for status-only
@@ -168,6 +169,74 @@ func AllowOutsideRecordingChangedValue(
 		return policy != OutsideRecordingWriteRefuse
 	}
 	return false
+}
+
+// AllowOutsideRecordingChangedValueWithKind extends
+// AllowOutsideRecordingChangedValue with the dynamicval.Kind returned by
+// dynamicval.MatchValueVerdict:
+//
+//   - A field marked as noise (markedNoise == true) always stays allowed.
+//   - An own recording of the running test (!IsOutsideEveryTestRecording) is
+//     never touched by this guard.
+//   - Calls strictly before the first test begins (app-start phase) are
+//     untouched here.
+//   - For reads (isWrite == false) -- and writes whose answer carries another
+//     record's data (a returned id, row, or counter value) -- against a
+//     recording from outside every test, both inside an open test and in a gap
+//     between two tests: a changed UUID, ObjectId, token, or other identifier
+//     is NEVER excused as app-minted. Only a moved timestamp
+//     (dynamicval.KindTimestamp) stays allowed on dynamicval.VerdictAppMinted;
+//     VerdictUnclear and VerdictDifferent remain refused inside an open test.
+//   - For status-only writes (isWrite == true, answer carries no data):
+//     dynamicval.VerdictAppMinted (e.g. a newly generated event UUID) stays
+//     allowed both inside a test and in a gap; VerdictUnclear and
+//     VerdictDifferent inside an open test follow writePolicy or
+//     outsideRecordingWritePolicyFor(mk.Kind).
+//
+// Correlation/request headers (such as X-Request-Id) are not request values
+// and should not be passed through this guard.
+func AllowOutsideRecordingChangedValueWithKind(
+	db MockMemDb,
+	mk *models.Mock,
+	verdict dynamicval.Verdict,
+	kind dynamicval.Kind,
+	markedNoise bool,
+	isWrite bool,
+	writePolicy ...OutsideRecordingWritePolicy,
+) bool {
+	if markedNoise {
+		return true
+	}
+	if mk == nil || db == nil {
+		return true
+	}
+	if !IsOutsideEveryTestRecording(db, mk) {
+		return true
+	}
+	inTest := inOpenTestForOutsideGuard(db)
+	if !inTest && beforeFirstTestForOutside(db) {
+		return true
+	}
+	if !isWrite {
+		if verdict == dynamicval.VerdictAppMinted {
+			return kind == dynamicval.KindTimestamp
+		}
+		if inTest {
+			return false
+		}
+		return true
+	}
+	if verdict == dynamicval.VerdictAppMinted {
+		return true
+	}
+	if !inTest {
+		return true
+	}
+	policy := outsideRecordingWritePolicyFor(mk.Kind)
+	if len(writePolicy) > 0 {
+		policy = writePolicy[0]
+	}
+	return policy != OutsideRecordingWriteRefuse
 }
 
 func beforeFirstTestForOutside(db MockMemDb) bool {
