@@ -38,7 +38,7 @@ const (
 )
 
 // coldCacheOwnersConfig is an immutable snapshot of ownership, test order,
-// worker exclusions, and ordering mode for a staged set.
+// worker-scope names, and ordering mode for a staged set.
 // ownerIdx maps each recording name to an index into ownerNames (interned
 // test IDs with order[0..len(order)-1] first) so the map carries zero pointer
 // values and classifyColdCandidate needs only one map lookup.
@@ -579,7 +579,11 @@ func (m *MockManager) SetColdCacheSource(src agent.ColdCacheSource) {
 }
 
 // SetColdCacheOwners installs the recording-to-test ownership map, test order,
-// excluded worker-scope recording names, and ordering mode for the staged set.
+// worker-scope recording names, and ordering mode for the staged set.
+// Worker-scope names are tracked so MappedToOtherTest never treats between-test
+// or worker recordings as owned by another test, while eligible non-excluded
+// between-test READ recordings remain available in ColdCacheReadPool placed
+// chronologically by recorded time.
 // Passing an empty/nil owners map marks ownership absent so ColdCacheReadPool
 // fails closed (ok=false).
 func (m *MockManager) SetColdCacheOwners(owners map[string]string, order []string, workers []string, firstRecordedFirst bool) {
@@ -587,9 +591,9 @@ func (m *MockManager) SetColdCacheOwners(owners map[string]string, order []strin
 }
 
 // SetColdCacheOwnersWithSource atomically installs the recording-to-test
-// ownership map, test order, excluded worker-scope recording names, ordering
-// mode, and whether the owner map came from an explicit mappings.yaml file
-// rather than window-derived ownership.
+// ownership map, test order, worker-scope recording names, ordering mode, and
+// whether the owner map came from an explicit mappings.yaml file rather than
+// window-derived ownership.
 func (m *MockManager) SetColdCacheOwnersWithSource(owners map[string]string, order []string, workers []string, firstRecordedFirst bool, fromMappingFile bool) {
 	if m == nil {
 		return
@@ -1087,13 +1091,6 @@ func (m *MockManager) buildKeyBucket(s *coldCacheShared, rev, startDropSeq uint6
 	}
 	ranked := make([]coldRankedCandidate, 0, 32)
 	procOwners := m.lookupColdProcessOwners()
-	var cfgWorkers map[string]struct{}
-	if cfg != nil {
-		cfgWorkers = cfg.workers
-	}
-	rw := m.exact.worker.Load()
-	bg := m.exact.bg.Load()
-	checkWorker := len(cfgWorkers) > 0 || rw != nil || bg != nil
 	// Fail closed in multi-process sets: whenever any recording has a known
 	// process owner, reject recordings owned by a different process (including
 	// when processKey == "", which only admits unowned/common recordings).
@@ -1105,21 +1102,6 @@ func (m *MockManager) buildKeyBucket(s *coldCacheShared, rev, startDropSeq uint6
 		}
 		if seen != nil {
 			if _, dup := seen[name]; dup {
-				return
-			}
-		}
-		if checkWorker {
-			if len(cfgWorkers) > 0 {
-				if _, ok := cfgWorkers[name]; ok {
-					return
-				}
-			}
-			if rw != nil {
-				if rw.has(name) {
-					return
-				}
-			}
-			if bg != nil && bg.inWorker(name) {
 				return
 			}
 		}
@@ -1172,9 +1154,6 @@ func (m *MockManager) buildKeyBucket(s *coldCacheShared, rev, startDropSeq uint6
 					return true
 				}
 				if _, dup := seen[name]; dup {
-					return true
-				}
-				if m.isColdCacheWorkerName(cfg, name) {
 					return true
 				}
 				if checkProcess {
