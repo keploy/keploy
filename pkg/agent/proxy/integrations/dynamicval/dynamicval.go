@@ -320,6 +320,35 @@ type Options struct {
 	// outside recordings are refused when the live call asks for a day
 	// originating from the test's own request.
 	HasInboundDay func(year, month, day int) bool
+
+	// IsNoisedField, when non-nil, reports whether the field at fieldPath
+	// (dotted JSON path such as "body.builtAt" or "builtAt", bare leaf key,
+	// or positional/SQL column key) is explicitly marked as noise and must
+	// not be refused by the outside-to-inside clock door.
+	IsNoisedField func(fieldPath string) bool
+
+	// IsNoisedFieldPair, when non-nil, reports whether the field at fieldPath
+	// with recorded/live values (recVal, liveVal) is covered by an explicit
+	// noise rule (including patterned keploy.yml entries where both values
+	// match) and must not be refused by the outside-to-inside clock door.
+	IsNoisedFieldPair func(fieldPath, recVal, liveVal string) bool
+
+	// AppZone, when non-nil, holds the application process's timezone location
+	// (e.g. from learn.ProcZoneOf(ctx)) so plain calendar dates and same-zone
+	// local timestamps are compared in the application's zone even when the
+	// proxy agent runs in UTC.
+	AppZone *time.Location
+
+	// ClockZonePin, when non-nil, holds the per-test-set pinned naive-datetime
+	// quarter-hour zone pair (z1, z2) shared across all protocols for a test
+	// set (wired automatically by integrations.DynamicValOptions).
+	ClockZonePin *ClockZonePin
+
+	// ClockZonePinReadOnly allows a call to use an already-pinned
+	// ClockZonePin pair (and same-zone or DST fallback) without creating a new
+	// cross-zone pin (e.g. SQL WHERE / BETWEEN filter predicates whose column
+	// name is created_at).
+	ClockZonePinReadOnly bool
 }
 
 type inboundPairMatchKind uint8
@@ -6033,6 +6062,8 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	// isBothNearOwnClockTimestampPair).
 	inboundFieldRec := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
 		len(recVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, recVal)
+	inboundFieldLive := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
+		len(liveVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, liveVal)
 	// (1c) Ephemeral container/pod addresses (same Deployment/IP -> Unclear;
 	// different Deployment pod prefix -> Different only when the live
 	// Deployment name is known from recorded answers and the index is complete)
@@ -6136,8 +6167,6 @@ afterCompactDateCheck:
 	}
 	isMeasuredDurationText := false
 	if durTextClass == durationTextMeasured || durTextClass == durationTextMeasuredUnit {
-		inboundFieldLive := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
-			len(liveVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, liveVal)
 		isKnownOutside := len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
 			(callKnownFn(opts.IsKnownValue, recVal) || callKnownFn(opts.IsKnownValue, liveVal))
 		isMeasuredDurationText = !inboundFieldLive && !isKnownOutside
@@ -6152,18 +6181,28 @@ afterCompactDateCheck:
 	isClientPortPair := !inboundFieldRec && isValidClientPort(recVal) && isValidClientPort(liveVal) &&
 		isClientPortFieldName(opts.FieldName)
 	bypassProcessIDKnown := isProcessIDPair && len(recVal) < 6
+	isThreadPoolPair := !inboundFieldRec &&
+		isThreadWorkerFieldName(opts.FieldName) &&
+		isThreadWorkerPoolLabelPair(recVal, liveVal)
+	bypassThreadPoolRecordedOnly := isThreadPoolPair &&
+		!inboundFieldLive &&
+		!callKnownFn(opts.IsKnownValue, recVal) &&
+		!callKnownFn(opts.IsKnownValue, liveVal) &&
+		!callKnownFn(opts.SeenClear, liveVal)
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
 	// rotation (passes through recognized matching below), both-today plain
 	// dates (recorded and live are each TODAY of their own clock ->
 	// VerdictUnclear), near-clock own timestamps, measured runtime numbers,
 	// duration-only text diffs (only for recorded-set/clear-count when the
 	// origin index is complete and neither side came from IsKnownValue),
-	// short (< 6 digits) OS process/thread IDs, ephemeral client ports, and
-	// multi-word (>= 5 words) free texts (never known as a whole; only their
-	// pieces are checked in Step 4).
+	// short (< 6 digits) OS process/thread IDs, ephemeral client ports,
+	// thread/worker pool labels seen only in other recorded outgoing calls,
+	// and multi-word (>= 5 words) free texts (never known as a whole; only
+	// their pieces are checked in Step 4).
 	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
+	inboundFieldLiveBlock := inboundFieldLive && !isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && (inboundFieldRec || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
+		if !rotated && (inboundFieldRec || inboundFieldLiveBlock || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bypassThreadPoolRecordedOnly && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -6178,6 +6217,12 @@ afterCompactDateCheck:
 			}
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
+	}
+	if bypassThreadPoolRecordedOnly {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "thread or worker pool label"
 	}
 
 	// (2a) Signed 15 to 19 digit numbers stay VerdictDifferent under financial
@@ -6208,7 +6253,9 @@ afterCompactDateCheck:
 			subOpts.LookupInboundLiveHashes = nil
 			subOpts.LookupInboundRecHashes = nil
 		}
-		if isProcessIDFieldName(opts.FieldName) || isClientPortFieldName(opts.FieldName) || isMeasuredNumberFieldName(opts.FieldName, recVal[1:], liveVal[1:]) {
+		if isProcessIDFieldName(opts.FieldName) || isClientPortFieldName(opts.FieldName) ||
+			isMeasuredNumberFieldName(opts.FieldName, recVal[1:], liveVal[1:]) ||
+			isCountdownSecondsFieldName(opts.FieldName) {
 			subOpts.FieldName = ""
 		}
 		v, k, msg := matchValueVerdictDepth(recVal[1:], liveVal[1:], subOpts, depth)
@@ -6478,6 +6525,13 @@ afterCompactDateCheck:
 		return VerdictUnclear, KindNone, "timezone or utc offset value"
 	}
 
+	if isCountdownSecondsFieldName(opts.FieldName) && isCountdownSecondsPair(recVal, liveVal) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "remaining countdown seconds"
+	}
+
 	// (7) Plain numbers stay VerdictDifferent, except when one side is an
 	// unsigned ASCII digit string paired with an equal-length hex ID/code
 	// containing at least one hex letter (>= 4 chars in any field).
@@ -6516,9 +6570,12 @@ afterCompactDateCheck:
 	// non-app-made values (currency, cloud regions, versions, quarters,
 	// tenantA/B, delimited word-vs-number, short number lists) stay
 	// VerdictDifferent; numbered identifiers stay VerdictUnclear.
+	isSingleTokenHostPair := isHostIdentityFieldName(opts.FieldName) &&
+		!strings.ContainsAny(recVal, " \t\r\n.,!?;:'\"()") &&
+		!strings.ContainsAny(liveVal, " \t\r\n.,!?;:'\"()")
 	if durTextClass == durationTextSetting ||
 		(!bothJSONText && hasDifferingEmbeddedCurrencyAmount(recVal, liveVal)) ||
-		(isStrictPlainWords(recVal) && isStrictPlainWords(liveVal)) ||
+		(isStrictPlainWords(recVal) && isStrictPlainWords(liveVal) && !isSingleTokenHostPair) ||
 		isDottedEventPair(recVal, liveVal) ||
 		isStrictPlainWordEmailPair(recVal, liveVal) ||
 		isStaticEntityOrCodePair(recVal, liveVal) {
@@ -7339,6 +7396,124 @@ func isValidClientPort(s string) bool {
 	}
 	n, err := strconv.Atoi(s)
 	return err == nil && n >= 1024 && n <= 65535
+}
+
+// isHostIdentityFieldName reports whether the leaf field name is an explicit
+// host, node, or instance identity field whose plain-letter machine names
+// (e.g. "devbox" -> "builder") should be judged as VerdictUnclear when neither
+// value is known or inbound.
+func isHostIdentityFieldName(fieldName string) bool {
+	s := exactLeafFieldName(fieldName)
+	if len(s) < 4 || len(s) > 13 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "host", "hostname", "host_name", "host-name",
+		"node", "nodename", "node_name", "node-name",
+		"instance", "instancename", "instance_name", "instance-name":
+		return true
+	}
+	return false
+}
+
+// isThreadWorkerFieldName reports whether the leaf field name is an explicit
+// thread or worker pool label field.
+func isThreadWorkerFieldName(fieldName string) bool {
+	s := exactLeafFieldName(fieldName)
+	if len(s) < 6 || len(s) > 11 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "thread", "threadname", "thread_name", "thread-name",
+		"worker", "workername", "worker_name", "worker-name",
+		"workerid", "worker_id", "worker-id":
+		return true
+	}
+	return false
+}
+
+// isThreadWorkerPoolLabelPair reports whether recVal and liveVal share the
+// exact same non-numeric prefix (>= 3 chars containing at least one ASCII
+// letter and ending in a non-digit) and differ only in a short trailing
+// unsigned integer (1..5 ASCII digits), e.g. "http-nio-8080-exec-1" vs
+// "http-nio-8080-exec-2".
+func isThreadWorkerPoolLabelPair(recVal, liveVal string) bool {
+	if recVal == liveVal || len(recVal) < 4 || len(liveVal) < 4 ||
+		len(recVal) > 128 || len(liveVal) > 128 {
+		return false
+	}
+	rCut := len(recVal)
+	for rCut > 0 && recVal[rCut-1] >= '0' && recVal[rCut-1] <= '9' {
+		rCut--
+	}
+	lCut := len(liveVal)
+	for lCut > 0 && liveVal[lCut-1] >= '0' && liveVal[lCut-1] <= '9' {
+		lCut--
+	}
+	rDigits := len(recVal) - rCut
+	lDigits := len(liveVal) - lCut
+	if rDigits < 1 || rDigits > 5 || lDigits < 1 || lDigits > 5 {
+		return false
+	}
+	if rCut != lCut || rCut < 3 || recVal[:rCut] != liveVal[:lCut] {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < rCut; i++ {
+		c := recVal[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			hasLetter = true
+			break
+		}
+	}
+	return hasLetter
+}
+
+// isCountdownSecondsFieldName reports whether the leaf field name is an
+// explicit remaining-time countdown field in seconds.
+func isCountdownSecondsFieldName(fieldName string) bool {
+	s := exactLeafFieldName(fieldName)
+	if len(s) < 3 || len(s) > 17 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "expires_in", "expiresin", "expires-in",
+		"ttl",
+		"remaining_seconds", "remainingseconds", "remaining-seconds",
+		"remaining_sec", "remainingsec", "remaining-sec",
+		"seconds_left", "secondsleft", "seconds-left",
+		"secs_left", "secsleft", "secs-left":
+		return true
+	}
+	return false
+}
+
+// isCountdownSecondsPair reports whether recVal and liveVal are positive
+// integer countdown values within 60 seconds and at most 20% of the larger
+// value apart, excluding round 15-second / minute configuration multiples
+// (such as 30 -> 60, 30 -> 45, 90 -> 120, 300 -> 360, or 3600 -> 7200).
+func isCountdownSecondsPair(recVal, liveVal string) bool {
+	if len(recVal) < 1 || len(recVal) > 10 || len(liveVal) < 1 || len(liveVal) > 10 {
+		return false
+	}
+	if recVal[0] == '0' || liveVal[0] == '0' || !isAllDigits(recVal) || !isAllDigits(liveVal) {
+		return false
+	}
+	r, err1 := strconv.ParseInt(recVal, 10, 64)
+	l, err2 := strconv.ParseInt(liveVal, 10, 64)
+	if err1 != nil || err2 != nil || r < 1 || l < 1 {
+		return false
+	}
+	if r%15 == 0 && l%15 == 0 {
+		return false
+	}
+	diff := r - l
+	maxVal := r
+	if diff < 0 {
+		diff = -diff
+		maxVal = l
+	}
+	return diff >= 1 && diff <= 60 && diff*5 <= maxVal
 }
 
 // isTimezoneFieldName reports whether fieldName denotes a timezone or UTC
@@ -9538,6 +9713,37 @@ const (
 	ephemeralPairDifferentPodDeployment
 )
 
+func splitOptionalHostAndPort(s string) (host, port string, ok bool) {
+	host, hasPort, valid := splitOptionalHostPort(s)
+	if !valid {
+		return "", "", false
+	}
+	if hasPort {
+		port = s[strings.LastIndexByte(s, ':')+1:]
+	}
+	return host, port, true
+}
+
+func matchesPodDeploymentBareHostPort(podVal, podGroup, bareVal string) bool {
+	if bareVal == "" || bareVal[0] == '[' {
+		return false
+	}
+	podName, podDomain, _ := strings.Cut(podGroup, "|")
+	if podName == "" {
+		return false
+	}
+	_, podPort, ok1 := splitOptionalHostAndPort(podVal)
+	bareHost, barePort, ok2 := splitOptionalHostAndPort(bareVal)
+	if !ok1 || !ok2 || podPort != barePort {
+		return false
+	}
+	expectedHost := podName
+	if podDomain != "" {
+		expectedHost = podName + "." + podDomain
+	}
+	return strings.EqualFold(bareHost, expectedHost)
+}
+
 func classifyEphemeralContainerAddressPair(recVal, liveVal string) (ephemeralPairClass, string, string) {
 	if rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(recVal, false); ok1 {
 		if lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(liveVal, false); ok2 {
@@ -9547,6 +9753,15 @@ func classifyEphemeralContainerAddressPair(recVal, liveVal string) (ephemeralPai
 			if rk == ephemeralAddrPodName && lk == ephemeralAddrPodName && rg != lg {
 				return ephemeralPairDifferentPodDeployment, rg, lg
 			}
+		}
+		if rk == ephemeralAddrPodName && matchesPodDeploymentBareHostPort(recVal, rg, liveVal) {
+			return ephemeralPairSame, rg, rg
+		}
+		return ephemeralPairNone, "", ""
+	}
+	if lk, lg, _, ok2 := parseEphemeralContainerHostPort(liveVal, false); ok2 {
+		if lk == ephemeralAddrPodName && matchesPodDeploymentBareHostPort(liveVal, lg, recVal) {
+			return ephemeralPairSame, lg, lg
 		}
 		return ephemeralPairNone, "", ""
 	}
@@ -9572,14 +9787,20 @@ func classifyEphemeralContainerAddressPair(recVal, liveVal string) (ephemeralPai
 	}
 	rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(ru.Host, true)
 	lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(lu.Host, true)
-	if !ok1 || !ok2 {
+	if ok1 && ok2 {
+		if rk == lk && rg == lg && rPort == lPort {
+			return ephemeralPairSame, rg, lg
+		}
+		if rk == ephemeralAddrPodName && lk == ephemeralAddrPodName && rg != lg {
+			return ephemeralPairDifferentPodDeployment, rg, lg
+		}
 		return ephemeralPairNone, "", ""
 	}
-	if rk == lk && rg == lg && rPort == lPort {
-		return ephemeralPairSame, rg, lg
+	if ok1 && rk == ephemeralAddrPodName && matchesPodDeploymentBareHostPort(ru.Host, rg, lu.Host) {
+		return ephemeralPairSame, rg, rg
 	}
-	if rk == ephemeralAddrPodName && lk == ephemeralAddrPodName && rg != lg {
-		return ephemeralPairDifferentPodDeployment, rg, lg
+	if ok2 && lk == ephemeralAddrPodName && matchesPodDeploymentBareHostPort(lu.Host, lg, ru.Host) {
+		return ephemeralPairSame, lg, lg
 	}
 	return ephemeralPairNone, "", ""
 }

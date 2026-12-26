@@ -973,6 +973,7 @@ func (h *HTTP) strictReclaimWordStolenMock(
 		if len(unmaskedDiffs) > 0 {
 			opts := baseOpts
 			opts.RecordedAt = recordedTimestampOf(m)
+			opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 			livePath := ""
 			liveRawQuery := ""
 			var liveQuery url.Values

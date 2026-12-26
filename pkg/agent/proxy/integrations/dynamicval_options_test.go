@@ -2746,3 +2746,59 @@ func TestDynamicValOptions_HasInboundDay(t *testing.T) {
 		t.Fatal("expected nil HasInboundDay when inbound KnownSet has no extracted calendar days")
 	}
 }
+
+func TestDynamicValOptions_ClockZonePinPerSetIsolation(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+
+	dbA := newExactOriginDB()
+	optsA1 := DynamicValOptions(dbA, recAt)
+	optsA1.Now = now
+	if optsA1.ClockZonePin == nil {
+		t.Fatal("expected DynamicValOptions to wire per-set ClockZonePin")
+	}
+
+	// Pin (+22, 0) (Docker Asia/Kolkata -> CI UTC) via first call on set A.
+	optsA1.FieldName = "last_seen_at"
+	if !dynamicval.MatchTimestamp("2026-12-25 15:30:00", "2026-12-26 10:00:05", optsA1) {
+		t.Fatal("expected Docker->CI naive timestamp to match and pin set A")
+	}
+	optsA2 := DynamicValOptions(dbA, recAt)
+	optsA2.Now = now
+	if optsA2.ClockZonePin != optsA1.ClockZonePin {
+		t.Fatal("expected same test set to share one ClockZonePin across calls")
+	}
+	z1, z2, pinned := optsA2.ClockZonePin.Pair()
+	if !pinned || z1 != 22 || z2 != 0 {
+		t.Fatalf("set A pin = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+	}
+	// Same-zone UTC->UTC (0, 0) stays allowed on the (+22, 0)-pinned set A,
+	// while a conflicting cross-zone (+8, 0) pair is refused.
+	optsA2.FieldName = "created_at"
+	if !dynamicval.MatchTimestamp("2026-12-25 10:00:00", "2026-12-26 10:00:05", optsA2) {
+		t.Fatal("expected same-zone (0, 0) naive timestamp on (+22, 0)-pinned set A to stay allowed")
+	}
+	if dynamicval.MatchTimestamp("2026-12-25 12:00:00", "2026-12-26 10:00:05", optsA2) {
+		t.Fatal("expected conflicting cross-zone (+8, 0) naive timestamp on (+22, 0)-pinned set A to be refused")
+	}
+
+	// Restaging dbA to a new epoch resets ClockZonePin so it never leaks across sets.
+	dbA.epoch++
+	optsA3 := DynamicValOptions(dbA, recAt)
+	if optsA3.ClockZonePin == nil || optsA3.ClockZonePin == optsA1.ClockZonePin {
+		t.Fatal("expected restaging dbA to allocate a fresh ClockZonePin")
+	}
+	if _, _, p := optsA3.ClockZonePin.Pair(); p {
+		t.Fatal("expected new test set epoch to start unpinned")
+	}
+
+	// Independent store dbB starts unpinned and is completely isolated from dbA.
+	dbB := newExactOriginDB()
+	optsB := DynamicValOptions(dbB, recAt)
+	if optsB.ClockZonePin == nil || optsB.ClockZonePin == optsA1.ClockZonePin {
+		t.Fatal("expected separate MockMemDb to have an isolated ClockZonePin")
+	}
+	if _, _, p := optsB.ClockZonePin.Pair(); p {
+		t.Fatal("expected separate MockMemDb to start unpinned")
+	}
+}

@@ -75,6 +75,36 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 	if len(recVal) > maxTimestampLen || len(liveVal) > maxTimestampLen {
 		return false
 	}
+	if opts.IndexIncomplete || opts.RecordedAt.IsZero() {
+		return false
+	}
+	if isKnownPair(opts, recVal, liveVal) {
+		return false
+	}
+	origNowLoc := time.Local
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		origNowLoc = now.Location()
+	}
+	if isNaiveDateTimeCandidate(recVal) && isNaiveDateTimeCandidate(liveVal) {
+		tol := DefaultOffsetTolerance
+		if opts.ClockWindow > 0 && opts.ClockWindow < tol {
+			tol = opts.ClockWindow
+		}
+		return matchNaiveTimestampWithZonePin(recVal, liveVal, opts.RecordedAt, now, origNowLoc, opts.AppZone, tol, opts.FieldName, opts.ClockZonePin, opts.ClockZonePinReadOnly)
+	}
+	return matchTimestampFixedOffset(recVal, liveVal, opts)
+}
+
+func matchTimestampFixedOffset(recVal, liveVal string, opts Options) bool {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	if len(recVal) > maxTimestampLen || len(liveVal) > maxTimestampLen {
+		return false
+	}
 	if opts.IndexIncomplete {
 		return false
 	}
@@ -102,7 +132,13 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 		if recDK != liveDK {
 			return false
 		}
-		return isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, origNowLoc)
+		if isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, origNowLoc) {
+			return true
+		}
+		if opts.AppZone != nil {
+			return isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, opts.AppZone)
+		}
+		return false
 	}
 	if matched, handled := matchExtraDateFormTimestamp(recVal, liveVal, opts.RecordedAt, now, origNowLoc); handled {
 		return matched
@@ -133,7 +169,13 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 			if recFmt == tsFormatNone || recFmt != liveFmt {
 				continue
 			}
-			if matchParsedTimestamps(recTime, liveTime, recFmt, opts.RecordedAt, now, tol, opts.FieldName) {
+			if recFmt == tsFormatCompactDateTime {
+				if matchParsedTimestamps(recTime, liveTime, recFmt, opts.RecordedAt, now, tol, opts.FieldName) {
+					return true
+				}
+				continue
+			}
+			if matchParsedTimestampsInZonePair(recTime, liveTime, recFmt, opts.RecordedAt, now, tol, opts.FieldName) {
 				return true
 			}
 		}
@@ -2542,6 +2584,9 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 				if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
 					return true
 				}
+				if opts.AppZone != nil && sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, opts.AppZone, 400) {
+					return true
+				}
 			}
 		}
 	}
@@ -2587,7 +2632,27 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 			return sameCalendarDayDistanceInClock(recDate, liveDate, rT, lT, 400)
 		}
 	}
-	return sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400)
+	if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
+		return true
+	}
+	if opts.AppZone != nil && sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, opts.AppZone, 400) {
+		return true
+	}
+	if !hasExplicitDateTimeZone(recFmt) && !hasExplicitDateTimeZone(liveFmt) {
+		tol := DefaultOffsetTolerance
+		if opts.ClockWindow > 0 && opts.ClockWindow < tol {
+			tol = opts.ClockWindow
+		}
+		if matchNaiveTimestampWithZonePin(recorded, live, opts.RecordedAt, now, origNowLoc, opts.AppZone, tol, opts.FieldName, opts.ClockZonePin, opts.ClockZonePinReadOnly) {
+			return true
+		}
+		if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {
+			rT := opts.RecordedAt.In(fixedQuarterHourZone(pz1))
+			lT := now.In(fixedQuarterHourZone(pz2))
+			return sameCalendarDayDistanceInClock(recDate, liveDate, rT, lT, 400)
+		}
+	}
+	return false
 }
 
 // isLiquibaseDeploymentIDPair reports whether recVal and liveVal are 10-digit

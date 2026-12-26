@@ -1742,15 +1742,16 @@ func newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx context.Context, baseO
 			return evaluateMySQLCompoundOrIdentPairWithMode(ctx, "table_name", recVal, liveVal, opts, true, false, tracker, nil)
 		}
 		fieldName, allowUnnamedNum := resolveMySQLDynamicField(fieldPath, names, attrNames)
+		slotIdx, isLit, isWriteSlot := resolveMySQLWriteRandomCodeSlot(fieldPath, names)
 		var rcCheck mysqlRandomCodeLeafCheck
-		if rcLookup != nil {
-			if slotIdx, isLit, ok := resolveMySQLWriteRandomCodeSlot(fieldPath, names); ok {
-				rcCheck = func(fn, lv string, callOpts dynamicval.Options) (dynamicval.Verdict, string) {
-					return rcLookup(slotIdx, isLit, fn, lv, callOpts)
-				}
+		if rcLookup != nil && isWriteSlot {
+			rcCheck = func(fn, lv string, callOpts dynamicval.Options) (dynamicval.Verdict, string) {
+				return rcLookup(slotIdx, isLit, fn, lv, callOpts)
 			}
 		}
-		return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, opts, false, allowUnnamedNum, tracker, rcCheck)
+		callOpts := opts
+		callOpts.ClockZonePinReadOnly = !isWriteSlot
+		return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, callOpts, false, allowUnnamedNum, tracker, rcCheck)
 	}
 }
 

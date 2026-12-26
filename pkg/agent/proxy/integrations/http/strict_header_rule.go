@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	nethttp "net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -421,11 +423,175 @@ func anyFitHasExactLogin(fits []*models.Mock, liveH map[string]string) bool {
 	return false
 }
 
-// outsideToInsideClockMismatch applies the shared outside-to-inside clock
-// mismatch veto (pkg/agent/proxy/integrations/dynamicval) when a recording
-// captured outside every test window is considered for a live call inside an
-// open test. Returns true to veto/refuse m (reads and writes alike, even as
-// the sole recording).
+func httpAppZoneOf(ctx context.Context) *time.Location {
+	if pz := learn.ProcZoneOf(ctx); pz.Loc != nil {
+		return pz.Loc
+	}
+	return nil
+}
+
+func httpOutsideURLNoiseCoversPair(recVal, liveVal string, regs []*regexp.Regexp) bool {
+	if len(regs) == 0 {
+		return false
+	}
+	for _, re := range regs {
+		if re != nil && re.MatchString(recVal) && re.MatchString(liveVal) {
+			return true
+		}
+	}
+	return false
+}
+
+func httpOutsideNoisePatternsCoverPair(pats []string, recVal, liveVal string) bool {
+	if len(pats) == 0 {
+		return true
+	}
+	if recVal == "" && liveVal == "" {
+		return false
+	}
+	for _, pat := range pats {
+		re, err := regexp.Compile(pat)
+		if err == nil && re.MatchString(recVal) && re.MatchString(liveVal) {
+			return true
+		}
+	}
+	return false
+}
+
+func httpOutsideReqBodyNoiseMatches(noise map[string][]string, fieldPath string) bool {
+	if len(noise) == 0 || fieldPath == "" {
+		return false
+	}
+	if pats, ok := noise[fieldPath]; ok {
+		return len(pats) == 0
+	}
+	lowPath := strings.ToLower(fieldPath)
+	for k, pats := range noise {
+		if len(pats) > 0 {
+			continue
+		}
+		lk := strings.ToLower(k)
+		if lk == lowPath || strings.HasPrefix(lowPath, lk+".") || strings.HasPrefix(lowPath, lk+"[") {
+			return true
+		}
+	}
+	return false
+}
+
+func httpOutsideReqBodyNoiseMatchesPair(noise map[string][]string, fieldPath, recVal, liveVal string) bool {
+	if len(noise) == 0 || fieldPath == "" {
+		return false
+	}
+	if pats, ok := noise[fieldPath]; ok {
+		return httpOutsideNoisePatternsCoverPair(pats, recVal, liveVal)
+	}
+	lowPath := strings.ToLower(fieldPath)
+	for k, pats := range noise {
+		lk := strings.ToLower(k)
+		if lk == lowPath {
+			if httpOutsideNoisePatternsCoverPair(pats, recVal, liveVal) {
+				return true
+			}
+			continue
+		}
+		if len(pats) == 0 && (strings.HasPrefix(lowPath, lk+".") || strings.HasPrefix(lowPath, lk+"[")) {
+			return true
+		}
+	}
+	return false
+}
+
+func httpOutsideURLFieldNoisedPair(m *models.Mock, path, recVal, liveVal string) bool {
+	if m == nil || path == "" {
+		return false
+	}
+	if httpOutsideReqBodyNoiseMatchesPair(m.Spec.ReqBodyNoise, path, recVal, liveVal) {
+		return true
+	}
+	for _, entry := range m.Noise {
+		if strings.EqualFold(entry, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func httpOutsideBodyNoisedFieldFn(m *models.Mock, n strictNoise) func(string) bool {
+	hasMockReqNoise := m != nil && len(m.Spec.ReqBodyNoise) > 0
+	hasMockNoise := m != nil && len(m.Noise) > 0
+	hasGlobalBody := !n.body.Empty() || len(n.userBodyNoiseRaw) > 0
+	if !hasMockReqNoise && !hasMockNoise && !hasGlobalBody {
+		return nil
+	}
+	return func(fieldPath string) bool {
+		if fieldPath == "" {
+			return false
+		}
+		trimmed := strings.TrimPrefix(fieldPath, "body.")
+		if !n.body.Empty() {
+			if _, pats, ok := n.body.Entry(trimmed); ok && len(pats) == 0 {
+				return true
+			}
+			if fieldPath != trimmed {
+				if _, pats, ok := n.body.Entry(fieldPath); ok && len(pats) == 0 {
+					return true
+				}
+			}
+		}
+		if len(n.userBodyNoiseRaw) > 0 && httpOutsideReqBodyNoiseMatches(n.userBodyNoiseRaw, fieldPath) {
+			return true
+		}
+		if hasMockReqNoise && httpOutsideReqBodyNoiseMatches(m.Spec.ReqBodyNoise, fieldPath) {
+			return true
+		}
+		if hasMockNoise {
+			for _, entry := range m.Noise {
+				if strings.EqualFold(entry, fieldPath) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
+func httpOutsideBodyNoisedFieldPairFn(m *models.Mock, n strictNoise) func(string, string, string) bool {
+	hasMockReqNoise := m != nil && len(m.Spec.ReqBodyNoise) > 0
+	hasMockNoise := m != nil && len(m.Noise) > 0
+	hasGlobalBody := !n.body.Empty() || len(n.userBodyNoiseRaw) > 0
+	if !hasMockReqNoise && !hasMockNoise && !hasGlobalBody {
+		return nil
+	}
+	return func(fieldPath, recVal, liveVal string) bool {
+		if fieldPath == "" {
+			return false
+		}
+		trimmed := strings.TrimPrefix(fieldPath, "body.")
+		if !n.body.Empty() {
+			if n.body.Covers(trimmed, recVal, true) && n.body.Covers(trimmed, liveVal, true) {
+				return true
+			}
+			if fieldPath != trimmed && n.body.Covers(fieldPath, recVal, true) && n.body.Covers(fieldPath, liveVal, true) {
+				return true
+			}
+		}
+		if len(n.userBodyNoiseRaw) > 0 && httpOutsideReqBodyNoiseMatchesPair(n.userBodyNoiseRaw, fieldPath, recVal, liveVal) {
+			return true
+		}
+		if hasMockReqNoise && httpOutsideReqBodyNoiseMatchesPair(m.Spec.ReqBodyNoise, fieldPath, recVal, liveVal) {
+			return true
+		}
+		if hasMockNoise {
+			for _, entry := range m.Noise {
+				if strings.EqualFold(entry, fieldPath) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
 // stripClockBodyFields removes JSON body leaf paths governed by learned or
 // user-declared clock rules so outsideToInsideClockMismatch still checks every
 // remaining undeclared field in the payload without overriding explicit rules.
@@ -479,7 +645,16 @@ func deleteJSONDotPath(node any, parts []string) {
 	}
 }
 
-func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb) bool {
+// outsideToInsideClockMismatch applies the shared outside-to-inside clock
+// mismatch veto (pkg/agent/proxy/integrations/dynamicval) when a recording
+// captured outside every test window is considered for a live call inside an
+// open test. Returns true to veto/refuse m (reads and writes alike, even as
+// the sole recording).
+func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise) bool {
+	return outsideToInsideClockMismatchWithPin(ctx, input, m, own, mockDb, n, nil)
+}
+
+func outsideToInsideClockMismatchWithPin(ctx context.Context, input *req, m *models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, pinOverride *dynamicval.ClockZonePin) bool {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil || mockDb == nil || isDryMatch(ctx) || provenswitch.On() {
 		return false
 	}
@@ -532,21 +707,28 @@ func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Moc
 	if input.url != nil {
 		livePath = input.url.Path
 	}
-	var recVals, liveVals []string
+	type outsideQueryPair struct {
+		key  string
+		rec  string
+		live string
+	}
+	var urlRecVals, urlLiveVals []string
+	var queryPairs []outsideQueryPair
 	if recPath != livePath {
-		if _, pathClock := clocks["url.path"]; !pathClock {
-			if _, pathClock2 := clocks["path"]; !pathClock2 {
-				recVals = append(recVals, recPath)
-				liveVals = append(liveVals, livePath)
-			}
+		_, pathClock := clocks["url.path"]
+		_, pathClock2 := clocks["path"]
+		pathNoised := httpOutsideURLFieldNoisedPair(m, "url.path", recPath, livePath) || httpOutsideURLNoiseCoversPair(recPath, livePath, n.url)
+		if !pathClock && !pathClock2 && !pathNoised {
+			urlRecVals = append(urlRecVals, recPath)
+			urlLiveVals = append(urlLiveVals, livePath)
 		}
 	}
 	if len(recQuery) > 0 && input.url != nil && input.url.RawQuery != "" {
 		liveQuery := input.url.Query()
 		if recPart, rKeys, rOK := extractPartitionedDateTuple(recQuery); rOK {
 			if livePart, lKeys, lOK := extractPartitionedDateTuple(liveQuery); lOK && sameStringBoolSet(rKeys, lKeys) && recPart != livePart {
-				recVals = append(recVals, recPart)
-				liveVals = append(liveVals, livePart)
+				urlRecVals = append(urlRecVals, recPart)
+				urlLiveVals = append(urlLiveVals, livePart)
 			}
 		}
 		for k, rvs := range recQuery {
@@ -558,51 +740,137 @@ func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Moc
 				if _, qClock2 := clocks["url.query."+k]; qClock2 {
 					continue
 				}
-				recVals = append(recVals, k+"="+rvs[0])
-				liveVals = append(liveVals, k+"="+lvs[0])
+				qNoised := httpOutsideURLFieldNoisedPair(m, "url.query."+k, rvs[0], lvs[0]) ||
+					httpOutsideURLFieldNoisedPair(m, "query."+k, rvs[0], lvs[0]) ||
+					httpOutsideURLNoiseCoversPair(rvs[0], lvs[0], n.url)
+				if !qNoised {
+					queryPairs = append(queryPairs, outsideQueryPair{key: k, rec: rvs[0], live: lvs[0]})
+				}
 			}
 		}
 	}
 	recBody := m.Spec.HTTPReq.Body
 	liveBody := string(input.body)
+	hasBodyDiff := false
 	if recBody != "" && liveBody != "" && recBody != liveBody && len(recBody) <= 65536 && len(liveBody) <= 65536 {
 		if len(clocks) > 0 {
 			recBody = stripClockBodyFields(recBody, clocks)
 			liveBody = stripClockBodyFields(liveBody, clocks)
 		}
 		if recBody != "" && liveBody != "" && recBody != liveBody {
-			recVals = append(recVals, recBody)
-			liveVals = append(liveVals, liveBody)
+			hasBodyDiff = true
 		}
 	}
-	if len(recVals) == 0 {
+	if len(urlRecVals) == 0 && len(queryPairs) == 0 && !hasBodyDiff {
 		return false
 	}
 	opts := integrations.DynamicValOptions(mockDb, recAt)
-	return dynamicval.OutsideToInsideClockMismatchAnyWithOptions(recVals, recAt, liveVals, now, opts)
+	opts.AppZone = httpAppZoneOf(ctx)
+	targetPin := opts.ClockZonePin
+	if pinOverride != nil {
+		targetPin = pinOverride
+	}
+	scratchPin := targetPin.Clone()
+	if hasBodyDiff {
+		bodyOpts := opts
+		bodyOpts.ClockZonePin = scratchPin
+		bodyOpts.IsNoisedField = httpOutsideBodyNoisedFieldFn(m, n)
+		bodyOpts.IsNoisedFieldPair = httpOutsideBodyNoisedFieldPairFn(m, n)
+		if dynamicval.OutsideToInsideClockMismatchWithOptions(recBody, recAt, liveBody, now, bodyOpts) {
+			return true
+		}
+	}
+	if len(queryPairs) > 0 {
+		if scratchPin != nil {
+			if _, _, pinned := scratchPin.Pair(); !pinned && len(queryPairs) > 1 {
+				for _, qp := range queryPairs {
+					qOpts := opts
+					qOpts.ClockZonePin = scratchPin
+					qOpts.FieldName = qp.key
+					qOpts.IsNoisedField = nil
+					qOpts.IsNoisedFieldPair = nil
+					if dynamicval.TryPreScanNaiveClockZonePin(qp.rec, recAt, qp.live, now, qOpts) {
+						break
+					}
+				}
+			}
+		}
+		for _, qp := range queryPairs {
+			qOpts := opts
+			qOpts.ClockZonePin = scratchPin
+			qOpts.FieldName = qp.key
+			qOpts.IsNoisedField = nil
+			qOpts.IsNoisedFieldPair = nil
+			if dynamicval.OutsideToInsideClockMismatchWithOptions(qp.rec, recAt, qp.live, now, qOpts) {
+				return true
+			}
+		}
+	}
+	if len(urlRecVals) > 0 {
+		urlOpts := opts
+		urlOpts.ClockZonePin = scratchPin
+		urlOpts.IsNoisedField = nil
+		urlOpts.IsNoisedFieldPair = nil
+		if dynamicval.OutsideToInsideClockMismatchAnyWithOptions(urlRecVals, recAt, urlLiveVals, now, urlOpts) {
+			return true
+		}
+	}
+	if targetPin != nil && !targetPin.CommitFrom(scratchPin) {
+		return true
+	}
+	return false
 }
 
-func filterOutsideToInsideClockFits(ctx context.Context, input *req, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb) []*models.Mock {
+func filterOutsideToInsideClockFits(ctx context.Context, input *req, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise) []*models.Mock {
+	kept, _ := filterOutsideToInsideClockFitsWithPins(ctx, input, fits, own, mockDb, n)
+	return kept
+}
+
+func filterOutsideToInsideClockFitsWithPins(ctx context.Context, input *req, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise) ([]*models.Mock, map[*models.Mock]*dynamicval.ClockZonePin) {
 	if len(fits) == 0 || input == nil || mockDb == nil {
-		return fits
+		return fits, nil
 	}
-	var kept []*models.Mock
+	basePin := integrations.DynamicValOptions(mockDb, time.Time{}).ClockZonePin
+	var (
+		kept         []*models.Mock
+		survivorPins map[*models.Mock]*dynamicval.ClockZonePin
+	)
 	for i, m := range fits {
-		if outsideToInsideClockMismatch(ctx, input, m, own, mockDb) {
+		candPin := basePin.Clone()
+		if outsideToInsideClockMismatchWithPin(ctx, input, m, own, mockDb, n, candPin) {
 			if kept == nil {
 				kept = make([]*models.Mock, 0, len(fits)-1)
 				kept = append(kept, fits[:i]...)
 			}
 			continue
 		}
+		if candPin != nil {
+			if _, _, pinned := candPin.Pair(); pinned {
+				if survivorPins == nil {
+					survivorPins = make(map[*models.Mock]*dynamicval.ClockZonePin, len(fits))
+				}
+				survivorPins[m] = candPin
+			}
+		}
 		if kept != nil {
 			kept = append(kept, m)
 		}
 	}
 	if kept == nil {
-		return fits
+		kept = fits
 	}
-	return kept
+	return kept, survivorPins
+}
+
+func commitOutsideClockPinForServed(mockDb integrations.MockMemDb, pins map[*models.Mock]*dynamicval.ClockZonePin, picked *models.Mock) {
+	if mockDb == nil || len(pins) == 0 || picked == nil {
+		return
+	}
+	if candPin := pins[picked]; candPin != nil {
+		if basePin := integrations.DynamicValOptions(mockDb, time.Time{}).ClockZonePin; basePin != nil {
+			basePin.CommitFrom(candPin)
+		}
+	}
 }
 
 // filterLoginWallFits applies the shared per-host LoginWallIndex and 4-tier

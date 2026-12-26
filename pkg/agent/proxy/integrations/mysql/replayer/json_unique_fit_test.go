@@ -571,3 +571,49 @@ func TestMySQL_JSONUnorderedArray_Dense16And32AndAppMadeKeys(t *testing.T) {
 		t.Fatalf("different business JSON key price vs cost: got %v, want VerdictDifferent", vKeyBizDiff)
 	}
 }
+
+func TestMySQLValueHasClockDistanceMismatch_Strict60sExplicitAndNaive(t *testing.T) {
+	t.Run("explicit_zone_minus_1h_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 10, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 24, 13, 0, 7, 0, time.UTC)
+		opts := dynamicval.Options{RecordedAt: recAt, Now: now, ClockZonePin: dynamicval.NewClockZonePin()}
+		if !mysqlValueHasClockDistanceMismatch(nil, "2026-12-24T09:00:07Z", "2026-12-24T13:00:07Z", opts, true, true, false) {
+			t.Fatal("explicit-zone -1h inside-test write must be flagged as clock distance mismatch")
+		}
+	})
+
+	t.Run("naive_minus_3m_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 10, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 24, 13, 0, 7, 0, time.UTC)
+		opts := dynamicval.Options{RecordedAt: recAt, Now: now, ClockZonePin: dynamicval.NewClockZonePin()}
+		if !mysqlValueHasClockDistanceMismatch(nil, "2026-12-24 09:57:07", "2026-12-24 13:00:07", opts, true, true, false) {
+			t.Fatal("naive -3m inside-test write must be flagged as clock distance mismatch")
+		}
+	})
+
+	t.Run("pinned_cross_zone_60s_allowed_minus_3m_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 10, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 26, 10, 0, 7, 0, time.UTC)
+		pin := dynamicval.NewClockZonePin()
+		pin.TryPin(22, 0)
+		opts := dynamicval.Options{RecordedAt: recAt, Now: now, ClockZonePin: pin}
+		if mysqlValueHasClockDistanceMismatch(nil, "2026-12-25 15:30:37", "2026-12-26 10:00:07", opts, true, true, false) {
+			t.Fatal("pinned Kolkata->UTC within 60s must be allowed")
+		}
+		if !mysqlValueHasClockDistanceMismatch(nil, "2026-12-25 15:27:07", "2026-12-26 10:00:07", opts, true, true, false) {
+			t.Fatal("pinned Kolkata->UTC -3m repeat must be refused")
+		}
+	})
+
+	t.Run("real_dst_60s_allowed_minus_3m_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 10, 20, 14, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 26, 14, 0, 7, 0, time.UTC)
+		opts := dynamicval.Options{RecordedAt: recAt, Now: now, ClockZonePin: dynamicval.NewClockZonePin()}
+		if mysqlValueHasClockDistanceMismatch(nil, "2026-10-20 10:00:37", "2026-12-26 09:00:07", opts, true, true, false) {
+			t.Fatal("NY Oct->Dec DST within 60s must be allowed")
+		}
+		if !mysqlValueHasClockDistanceMismatch(nil, "2026-10-20 09:57:07", "2026-12-26 09:00:07", opts, true, true, false) {
+			t.Fatal("NY Oct->Dec DST -3m repeat must be refused")
+		}
+	})
+}
