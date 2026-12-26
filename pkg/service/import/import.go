@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -165,7 +166,15 @@ func (pi *PostmanImporter) sendRequest(req models.HTTPReq, basePath string) (mod
 		}
 	}
 
-	httpReq, err := http.NewRequest(string(req.Method), req.URL, strings.NewReader(req.Body))
+	body, formContentType := req.Body, ""
+	if len(req.Form) > 0 {
+		body, formContentType, err = pi.multipartBody(req.Form)
+		if err != nil {
+			return models.HTTPResp{}, err
+		}
+	}
+
+	httpReq, err := http.NewRequest(string(req.Method), req.URL, strings.NewReader(body))
 	if err != nil {
 		pi.logger.Error("failed to create HTTP request", zap.Error(utils.WithholdInput(err)))
 		return models.HTTPResp{}, err
@@ -173,6 +182,10 @@ func (pi *PostmanImporter) sendRequest(req models.HTTPReq, basePath string) (mod
 
 	for key, value := range req.Header {
 		httpReq.Header.Set(key, value)
+	}
+	// After the collection's headers: only this one names the body's boundary.
+	if formContentType != "" {
+		httpReq.Header.Set("Content-Type", formContentType)
 	}
 
 	// add timeout to the request
@@ -217,6 +230,30 @@ func (pi *PostmanImporter) sendRequest(req models.HTTPReq, basePath string) (mod
 	pi.logger.Info("Response Body", zap.Int("bytes", len(response.Body)))
 
 	return response, nil
+}
+
+// multipartBody encodes the text fields of a form-data request and returns the
+// body with its Content-Type. File fields are left out: their paths come from
+// the collection and could name any file on this machine.
+func (pi *PostmanImporter) multipartBody(form []models.FormData) (string, string, error) {
+	var body strings.Builder
+	writer := multipart.NewWriter(&body)
+	skippedFiles := 0
+	for _, field := range form {
+		skippedFiles += len(field.Paths)
+		for _, value := range field.Values {
+			if err := writer.WriteField(field.Key, value); err != nil {
+				return "", "", fmt.Errorf("failed to write form field: %w", err)
+			}
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return "", "", fmt.Errorf("failed to close form body: %w", err)
+	}
+	if skippedFiles > 0 {
+		pi.logger.Warn("Files in the form-data body are not sent while capturing the response; check the captured response and record it with keploy if it depends on them", zap.Int("files", skippedFiles))
+	}
+	return body.String(), writer.FormDataContentType(), nil
 }
 
 func (pi *PostmanImporter) importTestSets(collection *PostmanCollectionStruct, globalVariables map[string]string, basePath string) error {
