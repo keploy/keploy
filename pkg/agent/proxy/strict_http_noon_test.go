@@ -1075,6 +1075,29 @@ func TestStrictHTTP_Row75_DateForms(t *testing.T) {
 				})
 			})
 
+			t.Run("far_future_dates_clock_distance_overrides_literal_overlap", func(t *testing.T) {
+				mocks := []*models.Mock{
+					makeDynHTTPMock("r75-far-p10", http.MethodGet, "127.0.0.1:19090", "/g_far_l2s/year=2027/month=01/day=04", "", "", `{"row":"n10"}`, recAt),
+					makeDynHTTPMock("r75-far-p11", http.MethodGet, "127.0.0.1:19090", "/g_far_l2s/year=2027/month=01/day=05", "", "", `{"row":"n11"}`, recAt.Add(time.Millisecond)),
+					makeDynHTTPMock("r75-far-q10", http.MethodGet, "127.0.0.1:19090", "/g_far_l2a?year=2027&month=01&day=04", "", "", `{"row":"q10"}`, recAt.Add(2*time.Millisecond)),
+					makeDynHTTPMock("r75-far-q11", http.MethodGet, "127.0.0.1:19090", "/g_far_l2a?year=2027&month=01&day=05", "", "", `{"row":"q11"}`, recAt.Add(3*time.Millisecond)),
+					makeDynHTTPMock("r75-far-ns10", http.MethodGet, "127.0.0.1:19090", "/g_far_ns?day=Jan+4%2C+2027", "", "", `{"row":"ns10"}`, recAt.Add(4*time.Millisecond)),
+					makeDynHTTPMock("r75-far-ns11", http.MethodGet, "127.0.0.1:19090", "/g_far_ns?day=Jan+5%2C+2027", "", "", `{"row":"ns11"}`, recAt.Add(5*time.Millisecond)),
+				}
+				stageAndRun(t, "tc-r75-far", mocks, []struct {
+					method, target, ct, body string
+					wantStatus               int
+					wantBody                 string
+				}{
+					{http.MethodGet, "/g_far_l2s/year=2027/month=01/day=05", "", "", http.StatusOK, `{"row":"n10"}`},
+					{http.MethodGet, "/g_far_l2s/year=2027/month=01/day=06", "", "", http.StatusOK, `{"row":"n11"}`},
+					{http.MethodGet, "/g_far_l2a?year=2027&month=01&day=05", "", "", http.StatusOK, `{"row":"q10"}`},
+					{http.MethodGet, "/g_far_l2a?year=2027&month=01&day=06", "", "", http.StatusOK, `{"row":"q11"}`},
+					{http.MethodGet, "/g_far_ns?day=Jan+5%2C+2027", "", "", http.StatusOK, `{"row":"ns10"}`},
+					{http.MethodGet, "/g_far_ns?day=Jan+6%2C+2027", "", "", http.StatusOK, `{"row":"ns11"}`},
+				})
+			})
+
 			t.Run("non_days_refused_in_path_query_and_form", func(t *testing.T) {
 				mocks := []*models.Mock{
 					makeDynHTTPMock("r75-nd-q1", http.MethodGet, "127.0.0.1:19090", "/g_m?month=11", "", "", `{"row":"m11"}`, recAt),

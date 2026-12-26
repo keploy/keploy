@@ -511,26 +511,37 @@ func hasEqualNearClockDateAtWrongDistance(
 	recPath, recQuery := recordedStrictURL(m)
 	if input.url != nil {
 		if input.url.Path != "" && recPath != "" && urlPathHasClockDateOrTime(input.url.Path) {
-			if input.url.Path == recPath {
-				for _, seg := range strings.Split(input.url.Path, "/") {
-					if checkEqualVal(seg) {
-						return true
-					}
-				}
-			} else {
-				lSegs := strings.Split(input.url.Path, "/")
-				rSegs := strings.Split(recPath, "/")
-				if len(lSegs) == len(rSegs) {
-					for i := range lSegs {
-						if lSegs[i] == rSegs[i] && checkEqualVal(lSegs[i]) {
+			lSegs := strings.Split(input.url.Path, "/")
+			rSegs := strings.Split(recPath, "/")
+			if len(lSegs) == len(rSegs) {
+				for i := 0; i < len(lSegs); i++ {
+					if runLen := partitionedDatePathRunLen(lSegs, i); runLen > 0 && partitionedDatePathRunLen(rSegs, i) == runLen {
+						sameRun := true
+						for j := 0; j < runLen; j++ {
+							if lSegs[i+j] != rSegs[i+j] {
+								sameRun = false
+								break
+							}
+						}
+						if sameRun && checkEqualVal(strings.Join(lSegs[i:i+runLen], "/")) {
 							return true
 						}
+						i += runLen - 1
+						continue
+					}
+					if lSegs[i] == rSegs[i] && checkEqualVal(lSegs[i]) {
+						return true
 					}
 				}
 			}
 		}
 		if input.url.RawQuery != "" && len(recQuery) > 0 {
 			liveQuery := input.url.Query()
+			if lPart, lKeys, lOK := extractPartitionedDateTuple(liveQuery); lOK {
+				if rPart, rKeys, rOK := extractPartitionedDateTuple(recQuery); rOK && sameStringBoolSet(lKeys, rKeys) && lPart == rPart && checkEqualVal(lPart) {
+					return true
+				}
+			}
 			for k, lvs := range liveQuery {
 				rvs := recQuery[k]
 				if len(lvs) != 1 || len(rvs) != 1 || lvs[0] != rvs[0] {
@@ -548,6 +559,11 @@ func hasEqualNearClockDateAtWrongDistance(
 			lv, lerr := url.ParseQuery(string(input.body))
 			rv, rerr := url.ParseQuery(m.Spec.HTTPReq.Body)
 			if lerr == nil && rerr == nil {
+				if lPart, lKeys, lOK := extractPartitionedDateTuple(lv); lOK {
+					if rPart, rKeys, rOK := extractPartitionedDateTuple(rv); rOK && sameStringBoolSet(lKeys, rKeys) && lPart == rPart && checkEqualVal(lPart) {
+						return true
+					}
+				}
 				for k, lvs := range lv {
 					rvs := rv[k]
 					if len(lvs) != 1 || len(rvs) != 1 || lvs[0] != rvs[0] {
@@ -1159,7 +1175,7 @@ func bodyContainsDownstreamClockVal(body, tok string) bool {
 				return false
 			}
 			end := offset + idx + len(tok)
-			if !(end+1 < len(body) && body[end] == sep && body[end+1] >= '0' && body[end+1] <= '9') {
+			if end+1 >= len(body) || body[end] != sep || body[end+1] < '0' || body[end+1] > '9' {
 				return true
 			}
 			offset = end
@@ -1204,6 +1220,16 @@ func equalValueAtSameClockDistance(val string, recAt, now time.Time) bool {
 		return sameCalendarMonthInAllExactZones(recAt, now)
 	}
 	if _, ok := parseHTTPPlainDate(val); ok {
+		return sameCalendarDayInAllExactZones(recAt, now)
+	}
+	if _, hasHour, ok := dynamicval.ParseExtraDateForm(val); ok {
+		if hasHour {
+			shift := now.Sub(recAt)
+			if shift < 0 {
+				shift = -shift
+			}
+			return shift < time.Hour && recAt.UTC().Hour() == now.UTC().Hour()
+		}
 		return sameCalendarDayInAllExactZones(recAt, now)
 	}
 	if _, _, _, ok := parseDelimitedEmbeddedDateKey(val); ok {

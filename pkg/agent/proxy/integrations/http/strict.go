@@ -789,7 +789,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		}
 		return nil, diag, false, nil
 	}
-	if allowDynamic && !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, mockDb) {
+	if !mockReplay && allowDynamic && !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, mockDb) {
 		clkServed, clkAnswered, clkRetry, clkErr := h.strictClockDistanceOverrideFits(ctx, input, live, fits, pool, ownedBy(ctx), mockDb, n, statefulMocks, cachedDiffs)
 		if clkErr != nil {
 			return nil, nil, false, clkErr
@@ -1144,19 +1144,6 @@ func hasExactLoginMatch(input *req, m *models.Mock) bool {
 	return models.SameLoginHeaders(liveH, recH, nil, nil)
 }
 
-func headerValueCI(h http.Header, key string) string {
-	if v := h.Get(key); v != "" {
-		return v
-	}
-	lk := strings.ToLower(key)
-	for k, vals := range h {
-		if strings.ToLower(k) == lk && len(vals) > 0 {
-			return vals[0]
-		}
-	}
-	return ""
-}
-
 // hasVariableAtHeader reports whether m declares a Spec.Variables bind or use
 // at request header lowerName (including pkg/variables step and word places
 // such as "header.Authorization|jwt.sub", "header.Authorization#1", and
@@ -1346,18 +1333,6 @@ func sortedHeaderKeys(h http.Header) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func recordedLoginHeaderValue(m *models.Mock, lowerName string) (string, bool) {
-	if m == nil || m.Spec.HTTPReq == nil {
-		return "", false
-	}
-	for _, k := range sortedStringKeys(m.Spec.HTTPReq.Header) {
-		if strings.ToLower(k) == lowerName {
-			return m.Spec.HTTPReq.Header[k], true
-		}
-	}
-	return "", false
 }
 
 // sameLoginHeaderValues reports whether a and b recorded identical values for

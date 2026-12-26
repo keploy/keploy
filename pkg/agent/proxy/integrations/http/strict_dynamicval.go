@@ -5329,7 +5329,7 @@ func isKeyEqualsPlainNumberPair(recVal, liveVal string) bool {
 		}
 		for i := 0; i < len(k); i++ {
 			c := k[i]
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '_' {
 				return "", false
 			}
 		}
