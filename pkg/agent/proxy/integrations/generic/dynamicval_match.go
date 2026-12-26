@@ -455,6 +455,7 @@ type genericDynamicMatchOutcome struct {
 	unclear           bool
 	softDateUnclear   bool
 	softBoltBookmarks bool
+	softCHClientMeta  bool
 	exactLiteral      bool
 	hasSameDistDate   bool
 	unclearField      string
@@ -489,6 +490,9 @@ type genericAnsweredOwnEntry struct {
 	boltNormDigest [32]byte
 	boltNormLen    int
 	hasBoltNorm    bool
+	chNormDigest   [32]byte
+	chNormLen      int
+	hasCHNorm      bool
 }
 
 type genericDynamicScopeBindings struct {
@@ -2274,6 +2278,9 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 	var boltNormDigest [32]byte
 	var boltNormLen int
 	hasBoltNorm := false
+	var chNormDigest [32]byte
+	var chNormLen int
+	hasCHNorm := false
 	if total <= 4096 {
 		liveRawCopy := make([]byte, 0, total)
 		for _, c := range reqBuff {
@@ -2326,6 +2333,10 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 			boltNormDigest = sha256.Sum256(norm)
 			boltNormLen = len(norm)
 			hasBoltNorm = true
+		} else if norm, okCH := normalizeClickHouseQueryForColdCache(liveRaw); okCH && len(norm) > 0 {
+			chNormDigest = sha256.Sum256(norm)
+			chNormLen = len(norm)
+			hasCHNorm = true
 		}
 	}
 	prepID, hasPrepID := extractCQLPreparedSelectResponseID(reqBuff, matched.Spec.GenericResponses)
@@ -2367,6 +2378,9 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 				boltNormDigest: boltNormDigest,
 				boltNormLen:    boltNormLen,
 				hasBoltNorm:    hasBoltNorm,
+				chNormDigest:   chNormDigest,
+				chNormLen:      chNormLen,
+				hasCHNorm:      hasCHNorm,
 			})
 			sc.answeredOwnCount++
 		}
@@ -2681,14 +2695,19 @@ func noteGenericBgServed(logger *zap.Logger, mockDb integrations.MockMemDb, m *m
 
 // findNormalizedAnsweredOwnRead checks this test's already-answered own reads
 // (latest first) for a normalized-equal live request (AMQP setup, CQL without
-// stream ID & verified client timestamp, LDAP without message ID) BEFORE
+// stream ID & verified client timestamp, LDAP without message ID, Bolt without
+// bookmarks, ClickHouse read Query/Hello without client metadata) BEFORE
 // checking background or cross-test pools.
 func findNormalizedAnsweredOwnRead(db integrations.MockMemDb, reqBuff [][]byte, baseOpts dynamicval.Options) (*models.Mock, bool) {
+	return findNormalizedAnsweredOwnReadAfter(db, reqBuff, baseOpts, nil)
+}
+
+func findNormalizedAnsweredOwnReadAfter(db integrations.MockMemDb, reqBuff [][]byte, baseOpts dynamicval.Options, stopAt *models.Mock) (*models.Mock, bool) {
 	if db == nil || len(reqBuff) == 0 || integrations.OutsideTestView(db) || baseOpts.MockReplay || integrations.MockReplaySession(db) {
 		return nil, false
 	}
 	probe, ok := prepareNormalizedLiveReadProbe(reqBuff)
-	if !ok || (!probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm) {
+	if !ok || (!probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm) {
 		return nil, false
 	}
 	st, _, scopeKey, hasScope := getGenericDynamicEcho(db)
@@ -2718,9 +2737,16 @@ func findNormalizedAnsweredOwnRead(db integrations.MockMemDb, reqBuff [][]byte, 
 	if probe.hasBoltNorm && len(probe.boltNorm) > 0 {
 		liveBoltDigest = sha256.Sum256(probe.boltNorm)
 	}
+	var liveCHDigest [32]byte
+	if probe.hasCHNorm && len(probe.chNorm) > 0 {
+		liveCHDigest = sha256.Sum256(probe.chNorm)
+	}
 	for i := len(entries) - 1; i >= 0; i-- {
 		entry := entries[i]
 		m := entry.mock
+		if stopAt != nil && m == stopAt {
+			break
+		}
 		if m == nil || models.IsMessageDelivery(m) || hasGenericMorePagesMark(m.Spec.GenericResponses) {
 			continue
 		}
@@ -2744,6 +2770,8 @@ func findNormalizedAnsweredOwnRead(db integrations.MockMemDb, reqBuff [][]byte, 
 		} else if entry.hasLDAPNorm && probe.hasLDAPNorm && entry.ldapNormLen == len(probe.ldapNorm) && entry.ldapNormDigest == liveLDAPDigest {
 			return m, true
 		} else if entry.hasBoltNorm && probe.hasBoltNorm && entry.boltNormLen == len(probe.boltNorm) && entry.boltNormDigest == liveBoltDigest {
+			return m, true
+		} else if entry.hasCHNorm && probe.hasCHNorm && entry.chNormLen == len(probe.chNorm) && entry.chNormDigest == liveCHDigest {
 			return m, true
 		}
 	}
@@ -2778,7 +2806,7 @@ func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, 
 			if entry.liveMock != nil {
 				orig = append(orig, m)
 				liveCands = append(liveCands, entry.liveMock)
-			} else if entry.hasCQLNorm || entry.hasLDAPNorm || entry.hasBoltNorm {
+			} else if entry.hasCQLNorm || entry.hasLDAPNorm || entry.hasBoltNorm || entry.hasCHNorm {
 				largeCQLEntries = append(largeCQLEntries, entry)
 			}
 		}
@@ -2820,6 +2848,13 @@ func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, 
 				for _, entry := range largeCQLEntries {
 					if entry.hasBoltNorm && entry.boltNormLen == len(liveNorm) && entry.boltNormDigest == liveDigest {
 						return entry.mock, genericDynamicMatchOutcome{index: 0, softBoltBookmarks: true}, true
+					}
+				}
+			} else if liveNorm, okCH := normalizeClickHouseQueryForColdCache(liveRaw); okCH && len(liveNorm) > 0 {
+				liveDigest := sha256.Sum256(liveNorm)
+				for _, entry := range largeCQLEntries {
+					if entry.hasCHNorm && entry.chNormLen == len(liveNorm) && entry.chNormDigest == liveDigest {
+						return entry.mock, genericDynamicMatchOutcome{index: 0, softCHClientMeta: true}, true
 					}
 				}
 			}
@@ -3092,6 +3127,7 @@ type genericDynamicFit struct {
 	anyUnclear                bool
 	softDateUnclear           bool
 	softBoltBookmarks         bool
+	softCHClientMeta          bool
 	exactLiteral              bool
 	unclearCount              int
 	mostlyDiffTextCount       int
@@ -3366,6 +3402,11 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 	}
 	if len(tcsMocks) == 0 || len(reqBuffs) == 0 || (!allowOutside && integrations.OutsideTestView(db)) {
 		return none
+	}
+	if baseOpts.PhraseScopeOwner == nil && db != nil {
+		if inb, unread := integrations.InboundOriginOf(db); inb != nil && !unread {
+			baseOpts.PhraseScopeOwner = inb
+		}
 	}
 	total := totalBytes(reqBuffs)
 	if total == 0 {
@@ -3762,6 +3803,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			anyUnclear:                anyUnclear,
 			softDateUnclear:           res.softDateUnclear,
 			softBoltBookmarks:         res.softBoltBookmarks,
+			softCHClientMeta:          res.softCHClientMeta,
 			exactLiteral:              res.exactLiteral,
 			unclearCount:              fitUnclearCount,
 			mostlyDiffTextCount:       res.mostlyDiffTextCount,
@@ -3944,9 +3986,10 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			echoEpoch:         echoEpoch,
 			scopeKey:          scopeKey,
 			hasScope:          hasScope,
-			unclear:           f.softDateUnclear || f.softBoltBookmarks,
+			unclear:           f.softDateUnclear || f.softBoltBookmarks || f.softCHClientMeta,
 			softDateUnclear:   f.softDateUnclear,
 			softBoltBookmarks: f.softBoltBookmarks,
+			softCHClientMeta:  f.softCHClientMeta,
 			exactLiteral:      f.exactLiteral,
 			hasSameDistDate:   f.sameDistDateCount > 0,
 			unclearField:      f.unclearField,
@@ -3973,9 +4016,10 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			echoEpoch:         echoEpoch,
 			scopeKey:          scopeKey,
 			hasScope:          hasScope,
-			unclear:           f.softDateUnclear || f.softBoltBookmarks,
+			unclear:           f.softDateUnclear || f.softBoltBookmarks || f.softCHClientMeta,
 			softDateUnclear:   f.softDateUnclear,
 			softBoltBookmarks: f.softBoltBookmarks,
+			softCHClientMeta:  f.softCHClientMeta,
 			exactLiteral:      f.exactLiteral,
 			hasSameDistDate:   f.sameDistDateCount > 0,
 			unclearField:      f.unclearField,
@@ -4490,8 +4534,16 @@ func judgeMockRefusedByClosedList(ctx context.Context, mockDb integrations.MockM
 	if ctx != nil && ctx.Err() != nil {
 		return true
 	}
+	if integrations.MockReplaySession(mockDb) && integrations.ExactServing(mockDb) {
+		return true
+	}
 	echo, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
 	opts := baseOpts
+	if opts.PhraseScopeOwner == nil && mockDb != nil {
+		if inb, unread := integrations.InboundOriginOf(mockDb); inb != nil && !unread {
+			opts.PhraseScopeOwner = inb
+		}
+	}
 	opts.RecordedAt = mock.Spec.ReqTimestampMock
 	total := totalBytes(reqBuff)
 	var nc *util.NoiseChecker
@@ -4550,6 +4602,11 @@ func judgeGenericPairWithScopeAndDB(ctx context.Context, db integrations.MockMem
 	}
 	if bytes.Equal(recRaw, liveRaw) {
 		return sameVerdict()
+	}
+	if opts.PhraseScopeOwner == nil && db != nil {
+		if inb, unread := integrations.InboundOriginOf(db); inb != nil && !unread {
+			opts.PhraseScopeOwner = inb
+		}
 	}
 	if len(recRaw) > maxGenericDynamicValBytes || len(liveRaw) > maxGenericDynamicValBytes {
 		rp := recRaw
@@ -4651,6 +4708,7 @@ type dynamicMatchResult struct {
 	anyUnclear                bool
 	softDateUnclear           bool
 	softBoltBookmarks         bool
+	softCHClientMeta          bool
 	exactLiteral              bool
 	unclearCount              int
 	dynCount                  int
@@ -4686,6 +4744,7 @@ type dynamicMatchSession struct {
 	anyUnclear                bool
 	softDateUnclear           bool
 	softBoltBookmarks         bool
+	softCHClientMeta          bool
 	unclearCount              int
 	mostlyDiffTextCount       int
 	sameTemplateDiffDateCount int
@@ -4821,6 +4880,7 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		anyUnclear:                s.anyUnclear,
 		softDateUnclear:           s.softDateUnclear,
 		softBoltBookmarks:         s.softBoltBookmarks,
+		softCHClientMeta:          s.softCHClientMeta,
 		unclearCount:              s.unclearCount,
 		mostlyDiffTextCount:       s.mostlyDiffTextCount,
 		sameTemplateDiffDateCount: s.sameTemplateDiffDateCount,
@@ -4866,6 +4926,7 @@ func (s *dynamicMatchSession) adopt(other *dynamicMatchSession) {
 	s.anyUnclear = other.anyUnclear
 	s.softDateUnclear = other.softDateUnclear
 	s.softBoltBookmarks = other.softBoltBookmarks
+	s.softCHClientMeta = other.softCHClientMeta
 	s.unclearCount = other.unclearCount
 	s.mostlyDiffTextCount = other.mostlyDiffTextCount
 	s.sameTemplateDiffDateCount = other.sameTemplateDiffDateCount
@@ -5691,6 +5752,7 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		anyUnclear:                sess.anyUnclear,
 		softDateUnclear:           sess.softDateUnclear,
 		softBoltBookmarks:         sess.softBoltBookmarks,
+		softCHClientMeta:          sess.softCHClientMeta,
 		unclearCount:              sess.unclearCount,
 		dynCount:                  sess.dynCount,
 		mostlyDiffTextCount:       sess.mostlyDiffTextCount,
@@ -5865,7 +5927,13 @@ func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, li
 	if handled, v := matchMQTTPublishPayloadsWithPrep(binSess, recPrep, livePrep); handled {
 		return makeDynamicMatchResult(binSess, v, false)
 	}
+	if handled, v := matchMQTTConnectPayloads(binSess, recPrep.raw, livePrep.raw); handled {
+		return makeDynamicMatchResult(binSess, v, false)
+	}
 	if handled, v := matchSTOMPSendPayloadsWithPrep(binSess, recPrep, livePrep); handled {
+		return makeDynamicMatchResult(binSess, v, false)
+	}
+	if handled, v := matchSTOMPConnectPayloads(binSess, recPrep.raw, livePrep.raw); handled {
 		return makeDynamicMatchResult(binSess, v, false)
 	}
 	// Cassandra v5 segment unwrap + CQL STARTUP unordered string map + CQL opcode check.
@@ -5892,6 +5960,11 @@ func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, li
 		}
 		if rLDAPOp != lLDAPOp {
 			return dynamicMatchResult{verdict: refuseGeneric(reasonCommand, "ldap_opcode")}
+		}
+		if rLDAPOp == 0x60 {
+			if handled, v := matchLDAPBindPayloads(binSess, recPrep.raw, livePrep.raw); handled {
+				return makeDynamicMatchResult(binSess, v, false)
+			}
 		}
 	}
 	if rObj, lObj := detectBinaryObjectMagic(recPrep.raw), detectBinaryObjectMagic(livePrep.raw); (rObj >= 0 || lObj >= 0) && rObj != lObj {
@@ -6677,9 +6750,19 @@ func matchAMQP091BasicProperties(sess *dynamicMatchSession, rProps, lProps []byt
 			return v
 		}
 	}
-	if rFlags&(1<<4) != 0 { // user-id (login name, judged dynamically rather than as a meaning header)
-		if v := matchDynamicShort("user_id"); v.isRefused() {
-			return v
+	if rFlags&(1<<4) != 0 { // user-id (login name, soft-matched like sasl_response)
+		rs, rNext, rOK := readAMQPShortStr(rProps, rPos)
+		ls, lNext, lOK := readAMQPShortStr(lProps, lPos)
+		if !rOK || !lOK {
+			return sess.markUnclear("user_id", "amqp_parse_unclear")
+		}
+		rPos, lPos = rNext, lNext
+		if rs == ls {
+			if ls != "" {
+				sess.noteEqualLeaf("user_id", ls)
+			}
+		} else {
+			sess.markUnclear("user_id", "amqp_user_id")
 		}
 	}
 	if rFlags&(1<<3) != 0 { // app-id
@@ -6783,14 +6866,13 @@ func matchAMQP091Method(sess *dynamicMatchSession, rPay, lPay []byte) genericMat
 			return sess.markUnclear("sasl_response", "amqp_parse_unclear")
 		}
 		rPos, lPos = rNext, lNext
-		if !bytes.Equal(rResp, lResp) {
-			if utf8.Valid(rResp) && utf8.Valid(lResp) {
-				if v := matchTokenOrSegmented(sess, "sasl_response", string(rResp), string(lResp)); v.isRefused() {
-					return v
-				}
-			} else {
-				sess.markUnclear("sasl_response", "amqp_binary_sasl")
+		if bytes.Equal(rResp, lResp) {
+			sess.equalLeafCount++
+		} else {
+			if isAMQPSASLSecretFromOpenTestRequest(sess, lResp) {
+				return refuseGeneric(reasonDynamicVal, "sasl_response")
 			}
+			sess.markUnclear("sasl_response", "amqp_sasl_credentials")
 		}
 		if v := matchShortField("locale"); v.isRefused() {
 			return v
@@ -7922,6 +8004,16 @@ func matchBinaryFramedTextRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte
 	if len(recRaw) < 4 || len(liveRaw) < 4 || len(recRaw) > maxGenericDynamicValBytes || len(liveRaw) > maxGenericDynamicValBytes {
 		return false, genericMatchVerdict{}
 	}
+	// ClickHouse Native TCP Hello & Query packets: compare DB/user, SQL,
+	// settings, quota key, and parameters strictly while treating client
+	// metadata (OS user, host, client name/version, local port, query ID,
+	// max_execution_time) as soft notice-bearing metadata.
+	if handled, v := matchClickHouseNativeHelloPayload(sess, recRaw, liveRaw); handled {
+		return true, v
+	}
+	if handled, v := matchClickHouseNativeQueryPayload(sess, recRaw, liveRaw); handled {
+		return true, v
+	}
 	// Go protobuf wire-encoded map<string,string> sequences (unordered keys).
 	if handled, v := matchProtobufStringMapPayload(sess, recRaw, liveRaw); handled {
 		return true, v
@@ -8561,6 +8653,564 @@ func isGenericFreeTextPayload(b []byte) bool {
 		}
 	}
 	return true
+}
+
+// isLoginSecretFromOpenTestRequest reports whether a changed login secret or
+// password stands in the open test's own inbound request (e.g. a user signing
+// in with a different password) rather than coming from the environment / CI
+// configuration. When it stands in the open test's inbound request, a changed
+// password stays refused; otherwise it is served with one notice.
+func isLoginSecretFromOpenTestRequest(sess *dynamicMatchSession, liveSecret string) bool {
+	if sess == nil || liveSecret == "" {
+		return false
+	}
+	if inb := sess.opts.PhraseScopeOwner; inb != nil {
+		if inb.HasAnyInboundFieldValue(liveSecret) || inb.FromOutside(liveSecret) {
+			return true
+		}
+	}
+	if sess.opts.IsInboundFieldValue != nil {
+		for _, field := range []string{"password", "passcode", "credentials", "secret", "passwd", "pwd"} {
+			if sess.opts.IsInboundFieldValue(field, liveSecret) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isAMQPSASLSecretFromOpenTestRequest checks whether an AMQP SASL response
+// password (PLAIN \x00user\x00pass or raw UTF-8 response) stands in the open
+// test's own inbound request.
+func isAMQPSASLSecretFromOpenTestRequest(sess *dynamicMatchSession, resp []byte) bool {
+	if sess == nil || len(resp) == 0 {
+		return false
+	}
+	if parts := bytes.Split(resp, []byte{0x00}); len(parts) >= 3 {
+		pass := parts[len(parts)-1]
+		if len(pass) > 0 && utf8.Valid(pass) && isLoginSecretFromOpenTestRequest(sess, string(pass)) {
+			return true
+		}
+	}
+	if utf8.Valid(resp) && isLoginSecretFromOpenTestRequest(sess, string(resp)) {
+		return true
+	}
+	return false
+}
+
+type ldapBindRequest struct {
+	version  int
+	dn       string
+	authKind byte
+	secret   []byte
+	controls []byte
+}
+
+func parseLDAPBindRequest(raw []byte) (ldapBindRequest, bool) {
+	if len(raw) < 10 || raw[0] != 0x30 {
+		return ldapBindRequest{}, false
+	}
+	seqLen, pos, ok := parseBERLength(raw, 1)
+	if !ok || pos+seqLen != len(raw) {
+		return ldapBindRequest{}, false
+	}
+	if pos >= len(raw) || raw[pos] != 0x02 {
+		return ldapBindRequest{}, false
+	}
+	idLen, idStart, ok := parseBERLength(raw, pos+1)
+	if !ok || idLen < 1 || idLen > 4 || idStart+idLen >= len(raw) || raw[idStart]&0x80 != 0 {
+		return ldapBindRequest{}, false
+	}
+	opPos := idStart + idLen
+	if opPos >= len(raw) || raw[opPos] != 0x60 {
+		return ldapBindRequest{}, false
+	}
+	opLen, p, ok := parseBERLength(raw, opPos+1)
+	if !ok || p+opLen > len(raw) {
+		return ldapBindRequest{}, false
+	}
+	opEnd := p + opLen
+	controls := raw[opEnd:]
+
+	// BindRequest version: INTEGER (0x02)
+	if p >= opEnd || raw[p] != 0x02 {
+		return ldapBindRequest{}, false
+	}
+	vLen, vStart, ok := parseBERLength(raw, p+1)
+	if !ok || vLen != 1 || vStart+vLen > opEnd {
+		return ldapBindRequest{}, false
+	}
+	ver := int(raw[vStart])
+	if ver < 1 || ver > 3 {
+		return ldapBindRequest{}, false
+	}
+	p = vStart + vLen
+
+	// BindRequest name (LDAPDN): OCTET STRING (0x04)
+	if p >= opEnd || raw[p] != 0x04 {
+		return ldapBindRequest{}, false
+	}
+	dnLen, dnStart, ok := parseBERLength(raw, p+1)
+	if !ok || dnStart+dnLen > opEnd || !utf8.Valid(raw[dnStart:dnStart+dnLen]) {
+		return ldapBindRequest{}, false
+	}
+	dn := string(raw[dnStart : dnStart+dnLen])
+	p = dnStart + dnLen
+
+	// AuthenticationChoice: simple [0] (0x80) or sasl [3] (0xa3)
+	if p >= opEnd {
+		return ldapBindRequest{}, false
+	}
+	authKind := raw[p]
+	if authKind != 0x80 && authKind != 0xa3 {
+		return ldapBindRequest{}, false
+	}
+	aLen, aStart, ok := parseBERLength(raw, p+1)
+	if !ok || aStart+aLen != opEnd {
+		return ldapBindRequest{}, false
+	}
+	return ldapBindRequest{
+		version:  ver,
+		dn:       dn,
+		authKind: authKind,
+		secret:   raw[aStart:opEnd],
+		controls: controls,
+	}, true
+}
+
+func extractLDAPSASLCreds(sasl []byte) []byte {
+	if len(sasl) < 2 || sasl[0] != 0x04 {
+		return sasl
+	}
+	mLen, mStart, ok := parseBERLength(sasl, 1)
+	if !ok || mStart+mLen > len(sasl) {
+		return sasl
+	}
+	p := mStart + mLen
+	if p >= len(sasl) || sasl[p] != 0x04 {
+		return nil
+	}
+	cLen, cStart, ok := parseBERLength(sasl, p+1)
+	if !ok || cStart+cLen != len(sasl) {
+		return sasl
+	}
+	return sasl[cStart : cStart+cLen]
+}
+
+func matchLDAPBindPayloads(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, genericMatchVerdict) {
+	recB, okR := parseLDAPBindRequest(recRaw)
+	liveB, okL := parseLDAPBindRequest(liveRaw)
+	if !okR || !okL {
+		return false, genericMatchVerdict{}
+	}
+	if recB.version != liveB.version || recB.authKind != liveB.authKind {
+		return true, refuseGeneric(reasonMeaningHeader, "ldap_bind_auth")
+	}
+	if !bytes.Equal(recB.controls, liveB.controls) {
+		sess.markUnclear("ldap_controls", "ldap_bind_controls")
+	}
+	if recB.dn == liveB.dn {
+		if liveB.dn != "" {
+			sess.noteEqualLeaf("ldap_bind_dn", liveB.dn)
+		}
+	} else {
+		if isLoginSecretFromOpenTestRequest(sess, liveB.dn) {
+			return true, refuseGeneric(reasonDynamicVal, "ldap_bind_dn")
+		}
+		sess.markUnclear("ldap_bind_dn", "ldap_bind_auth")
+	}
+	if bytes.Equal(recB.secret, liveB.secret) {
+		if len(liveB.secret) > 0 {
+			if utf8.Valid(liveB.secret) {
+				sess.noteEqualLeaf("ldap_bind_password", string(liveB.secret))
+			} else {
+				sess.equalLeafCount++
+			}
+		}
+	} else {
+		liveCred := liveB.secret
+		if liveB.authKind == 0xa3 {
+			liveCred = extractLDAPSASLCreds(liveB.secret)
+		}
+		if len(liveCred) > 0 && utf8.Valid(liveCred) && isLoginSecretFromOpenTestRequest(sess, string(liveCred)) {
+			return true, refuseGeneric(reasonDynamicVal, "ldap_bind_password")
+		}
+		sess.markUnclear("ldap_bind_password", "ldap_bind_auth")
+	}
+	if sess.anyUnclear {
+		return true, unclearVerdict(sess.unclearField)
+	}
+	if sess.usedDyn {
+		return true, appMadeVerdict()
+	}
+	return true, sameVerdict()
+}
+
+type stompConnectFrame struct {
+	headers []stompHeaderPair
+}
+
+func parseSTOMPConnectFrame(raw []byte) (stompConnectFrame, bool) {
+	for len(raw) > 0 && (raw[0] == '\n' || raw[0] == '\r') {
+		raw = raw[1:]
+	}
+	var rest []byte
+	switch {
+	case bytes.HasPrefix(raw, []byte("CONNECT\n")):
+		rest = raw[8:]
+	case bytes.HasPrefix(raw, []byte("CONNECT\r\n")):
+		rest = raw[9:]
+	case bytes.HasPrefix(raw, []byte("STOMP\n")):
+		rest = raw[6:]
+	case bytes.HasPrefix(raw, []byte("STOMP\r\n")):
+		rest = raw[7:]
+	default:
+		return stompConnectFrame{}, false
+	}
+	hdrBytes, afterSep, sepOK := splitSTOMPHeaderBody(rest)
+	if !sepOK {
+		return stompConnectFrame{}, false
+	}
+	var hdrs []stompHeaderPair
+	for len(hdrBytes) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(hdrBytes, '\n'); nl >= 0 {
+			line = hdrBytes[:nl]
+			hdrBytes = hdrBytes[nl+1:]
+		} else {
+			line = hdrBytes
+			hdrBytes = nil
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
+			continue
+		}
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 {
+			return stompConnectFrame{}, false
+		}
+		hdrs = append(hdrs, stompHeaderPair{
+			name: string(line[:colon]),
+			val:  string(line[colon+1:]),
+		})
+	}
+	nul := bytes.IndexByte(afterSep, 0x00)
+	if nul != 0 {
+		return stompConnectFrame{}, false
+	}
+	for _, b := range afterSep[1:] {
+		if b != '\n' && b != '\r' {
+			return stompConnectFrame{}, false
+		}
+	}
+	return stompConnectFrame{headers: hdrs}, true
+}
+
+func isSTOMPConnectSoftHeader(name string) bool {
+	return strings.EqualFold(name, "login") || strings.EqualFold(name, "passcode") || strings.EqualFold(name, "host")
+}
+
+func matchSTOMPConnectPayloads(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, genericMatchVerdict) {
+	recF, okR := parseSTOMPConnectFrame(recRaw)
+	liveF, okL := parseSTOMPConnectFrame(liveRaw)
+	if !okR && !okL {
+		return false, genericMatchVerdict{}
+	}
+	if okR != okL {
+		return true, refuseGeneric(reasonCommand, "stomp_connect")
+	}
+	usedLive := make([]bool, len(liveF.headers))
+	for _, rh := range recF.headers {
+		matchIdx := -1
+		for j, lh := range liveF.headers {
+			if !usedLive[j] && strings.EqualFold(rh.name, lh.name) {
+				matchIdx = j
+				break
+			}
+		}
+		if matchIdx < 0 {
+			if isSTOMPConnectSoftHeader(rh.name) {
+				sess.markUnclear(rh.name, "stomp_connect_auth")
+				continue
+			}
+			return true, refuseGeneric(reasonKeyMismatch, rh.name)
+		}
+		usedLive[matchIdx] = true
+		lh := liveF.headers[matchIdx]
+		if rh.val == lh.val {
+			sess.noteEqualLeaf(rh.name, lh.val)
+			continue
+		}
+		if isSTOMPConnectSoftHeader(rh.name) {
+			if strings.EqualFold(rh.name, "passcode") && isLoginSecretFromOpenTestRequest(sess, lh.val) {
+				return true, refuseGeneric(reasonDynamicVal, "passcode")
+			}
+			sess.markUnclear(rh.name, "stomp_connect_auth")
+			continue
+		}
+		if strings.EqualFold(rh.name, "receipt") {
+			sess.usedDyn = true
+			sess.dynCount++
+			continue
+		}
+		if v := matchTokenOrSegmented(sess, rh.name, rh.val, lh.val); v.isRefused() || sess.aborted {
+			return true, v
+		}
+	}
+	for j, lh := range liveF.headers {
+		if usedLive[j] {
+			continue
+		}
+		if isSTOMPConnectSoftHeader(lh.name) {
+			if strings.EqualFold(lh.name, "passcode") && isLoginSecretFromOpenTestRequest(sess, lh.val) {
+				return true, refuseGeneric(reasonDynamicVal, "passcode")
+			}
+			sess.markUnclear(lh.name, "stomp_connect_auth")
+			continue
+		}
+		return true, refuseGeneric(reasonKeyMismatch, lh.name)
+	}
+	if sess.anyUnclear {
+		return true, unclearVerdict(sess.unclearField)
+	}
+	if sess.usedDyn {
+		return true, appMadeVerdict()
+	}
+	return true, sameVerdict()
+}
+
+type mqttConnectPacket struct {
+	protoName   string
+	protoLevel  byte
+	flags       byte
+	keepAlive   uint16
+	props       []byte
+	clientID    string
+	hasWill     bool
+	willProps   []byte
+	willTopic   string
+	willPayload []byte
+	hasUser     bool
+	username    string
+	hasPass     bool
+	password    []byte
+}
+
+func readMQTTVarint(b []byte, pos int) (int, int, bool) {
+	remLen, mult := 0, 1
+	for i := 0; i < 4; i++ {
+		if pos >= len(b) {
+			return 0, pos, false
+		}
+		enc := b[pos]
+		pos++
+		remLen += int(enc&0x7f) * mult
+		if enc&0x80 == 0 {
+			return remLen, pos, true
+		}
+		mult *= 128
+	}
+	return 0, pos, false
+}
+
+func readMQTTBinString(b []byte, pos int) ([]byte, int, bool) {
+	if len(b)-pos < 2 {
+		return nil, pos, false
+	}
+	n := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+	pos += 2
+	if len(b)-pos < n {
+		return nil, pos, false
+	}
+	return b[pos : pos+n], pos + n, true
+}
+
+func parseMQTTConnectPacket(raw []byte) (mqttConnectPacket, bool) {
+	if len(raw) < 12 || raw[0] != 0x10 {
+		return mqttConnectPacket{}, false
+	}
+	remLen, pos, ok := readMQTTVarint(raw, 1)
+	if !ok || pos+remLen != len(raw) {
+		return mqttConnectPacket{}, false
+	}
+	protoBytes, pos, ok := readMQTTBinString(raw, pos)
+	if !ok {
+		return mqttConnectPacket{}, false
+	}
+	protoName := string(protoBytes)
+	if protoName != "MQTT" && protoName != "MQIsdp" {
+		return mqttConnectPacket{}, false
+	}
+	if len(raw)-pos < 4 {
+		return mqttConnectPacket{}, false
+	}
+	protoLevel := raw[pos]
+	if protoLevel != 3 && protoLevel != 4 && protoLevel != 5 {
+		return mqttConnectPacket{}, false
+	}
+	flags := raw[pos+1]
+	if flags&0x01 != 0 {
+		return mqttConnectPacket{}, false
+	}
+	keepAlive := binary.BigEndian.Uint16(raw[pos+2 : pos+4])
+	pos += 4
+
+	var props []byte
+	if protoLevel == 5 {
+		propLen, next, okP := readMQTTVarint(raw, pos)
+		if !okP || len(raw)-next < propLen {
+			return mqttConnectPacket{}, false
+		}
+		props = raw[next : next+propLen]
+		pos = next + propLen
+	}
+
+	cidBytes, pos, ok := readMQTTBinString(raw, pos)
+	if !ok || !utf8.Valid(cidBytes) {
+		return mqttConnectPacket{}, false
+	}
+	out := mqttConnectPacket{
+		protoName:  protoName,
+		protoLevel: protoLevel,
+		flags:      flags,
+		keepAlive:  keepAlive,
+		props:      props,
+		clientID:   string(cidBytes),
+		hasWill:    flags&0x04 != 0,
+		hasUser:    flags&0x80 != 0,
+		hasPass:    flags&0x40 != 0,
+	}
+	if out.hasWill {
+		if protoLevel == 5 {
+			wPropLen, next, okW := readMQTTVarint(raw, pos)
+			if !okW || len(raw)-next < wPropLen {
+				return mqttConnectPacket{}, false
+			}
+			out.willProps = raw[next : next+wPropLen]
+			pos = next + wPropLen
+		}
+		wtBytes, next, okT := readMQTTBinString(raw, pos)
+		if !okT || !utf8.Valid(wtBytes) {
+			return mqttConnectPacket{}, false
+		}
+		out.willTopic = string(wtBytes)
+		pos = next
+		wpBytes, next, okP := readMQTTBinString(raw, pos)
+		if !okP {
+			return mqttConnectPacket{}, false
+		}
+		out.willPayload = wpBytes
+		pos = next
+	}
+	if out.hasUser {
+		uBytes, next, okU := readMQTTBinString(raw, pos)
+		if !okU || !utf8.Valid(uBytes) {
+			return mqttConnectPacket{}, false
+		}
+		out.username = string(uBytes)
+		pos = next
+	}
+	if out.hasPass {
+		pBytes, next, okP := readMQTTBinString(raw, pos)
+		if !okP {
+			return mqttConnectPacket{}, false
+		}
+		out.password = pBytes
+		pos = next
+	}
+	if pos != len(raw) {
+		return mqttConnectPacket{}, false
+	}
+	return out, true
+}
+
+func matchMQTTConnectPayloads(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, genericMatchVerdict) {
+	recC, okR := parseMQTTConnectPacket(recRaw)
+	liveC, okL := parseMQTTConnectPacket(liveRaw)
+	if !okR && !okL {
+		return false, genericMatchVerdict{}
+	}
+	if okR != okL {
+		return true, refuseGeneric(reasonCommand, "mqtt_connect")
+	}
+	if recC.protoName != liveC.protoName || recC.protoLevel != liveC.protoLevel {
+		return true, refuseGeneric(reasonCommand, "mqtt_protocol")
+	}
+	if (recC.flags & 0x3f) != (liveC.flags & 0x3f) {
+		return true, refuseGeneric(reasonMeaningHeader, "mqtt_connect_flags")
+	}
+	if recC.keepAlive == liveC.keepAlive {
+		sess.equalLeafCount++
+	} else {
+		sess.markUnclear("keep_alive", "mqtt_connect_auth")
+	}
+	if bytes.Equal(recC.props, liveC.props) {
+		if len(recC.props) > 0 {
+			sess.equalLeafCount++
+		}
+	} else {
+		sess.markUnclear("mqtt_properties", "mqtt_connect_auth")
+	}
+	if recC.hasWill {
+		if !bytes.Equal(recC.willProps, liveC.willProps) {
+			sess.markUnclear("will_properties", "mqtt_connect_auth")
+		}
+		if recC.willTopic == liveC.willTopic {
+			if liveC.willTopic != "" {
+				sess.noteEqualLeaf("will_topic", liveC.willTopic)
+			}
+		} else if v := matchTokenOrSegmented(sess, "will_topic", recC.willTopic, liveC.willTopic); v.isRefused() || sess.aborted {
+			return true, v
+		}
+		if bytes.Equal(recC.willPayload, liveC.willPayload) {
+			if len(liveC.willPayload) > 0 {
+				sess.equalLeafCount++
+			}
+		} else if utf8.Valid(recC.willPayload) && utf8.Valid(liveC.willPayload) {
+			if v := matchTokenOrSegmented(sess, "will_payload", string(recC.willPayload), string(liveC.willPayload)); v.isRefused() || sess.aborted {
+				return true, v
+			}
+		} else {
+			sess.markUnclear("will_payload", "binary_frame_diff")
+		}
+	}
+	if recC.clientID == liveC.clientID {
+		if liveC.clientID != "" {
+			sess.noteEqualLeaf("client_id", liveC.clientID)
+		}
+	} else {
+		sess.markUnclear("client_id", "mqtt_connect_auth")
+	}
+	if recC.hasUser && liveC.hasUser && recC.username == liveC.username {
+		if liveC.username != "" {
+			sess.noteEqualLeaf("username", liveC.username)
+		}
+	} else if recC.hasUser || liveC.hasUser {
+		sess.markUnclear("username", "mqtt_connect_auth")
+	}
+	if recC.hasPass && liveC.hasPass && bytes.Equal(recC.password, liveC.password) {
+		if len(liveC.password) > 0 {
+			if utf8.Valid(liveC.password) {
+				sess.noteEqualLeaf("password", string(liveC.password))
+			} else {
+				sess.equalLeafCount++
+			}
+		}
+	} else if recC.hasPass || liveC.hasPass {
+		if liveC.hasPass && len(liveC.password) > 0 && utf8.Valid(liveC.password) && isLoginSecretFromOpenTestRequest(sess, string(liveC.password)) {
+			return true, refuseGeneric(reasonDynamicVal, "password")
+		}
+		sess.markUnclear("password", "mqtt_connect_auth")
+	}
+	if sess.anyUnclear {
+		return true, unclearVerdict(sess.unclearField)
+	}
+	if sess.usedDyn {
+		return true, appMadeVerdict()
+	}
+	return true, sameVerdict()
 }
 
 type stompHeaderPair struct {
@@ -13485,29 +14135,4 @@ func hasRedactedRequestNoiseWithNC(mock *models.Mock, nc *util.NoiseChecker) boo
 		}
 	}
 	return false
-}
-
-func mockRequestBytesEqual(reqs []models.Payload, live []byte) bool {
-	if len(reqs) == 0 || len(live) == 0 {
-		return false
-	}
-	pos := 0
-	for i := range reqs {
-		for j := range reqs[i].Message {
-			m := reqs[i].Message[j]
-			if m.Type == models.String {
-				if pos+len(m.Data) > len(live) || string(live[pos:pos+len(m.Data)]) != m.Data {
-					return false
-				}
-				pos += len(m.Data)
-			} else {
-				dec, err := base64.StdEncoding.DecodeString(m.Data)
-				if err != nil || pos+len(dec) > len(live) || !bytes.Equal(live[pos:pos+len(dec)], dec) {
-					return false
-				}
-				pos += len(dec)
-			}
-		}
-	}
-	return pos == len(live)
 }

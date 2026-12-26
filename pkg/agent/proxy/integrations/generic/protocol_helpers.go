@@ -2253,12 +2253,27 @@ func fitIDMatchScore(recRaw, liveRaw []byte) int {
 //     SQL_BATCH/RPC UTF-16LE SELECT
 //   - AMQP 0-9-1 protocol header and connection/channel/queue setup
 func isGenericBinaryReadRequest(buf []byte, reqBuff [][]byte) bool {
+	// ClickHouse Native TCP Client::Ping is a single 0x04 byte (optionally
+	// preceded by a coalesced 0x00 Addendum byte after Hello).
+	chBuf := stripClickHouseLeadingAddendum(buf)
+	if len(chBuf) == 1 && chBuf[0] == 0x04 {
+		return true
+	}
 	// MQTT PINGREQ (2-byte fixed header 0xC0 0x00) is an idempotent keep-alive.
 	if len(buf) == 2 && buf[0] == 0xc0 && buf[1] == 0x00 {
 		return true
 	}
 	if len(buf) < 4 {
 		return false
+	}
+	// ClickHouse Native TCP Client::Hello (0x00) and read-only Client::Query (0x01).
+	if buf[0] == 0x00 && isClickHouseNativeHello(buf) {
+		return true
+	}
+	if len(chBuf) >= 20 && chBuf[0] == 0x01 {
+		if isClickHouseReadQueryPrefix(chBuf) {
+			return true
+		}
 	}
 	// 0. Neo4j Bolt handshake magic preamble (0x60 0x60 0xb0 0x17).
 	if bytes.HasPrefix(buf, []byte{0x60, 0x60, 0xb0, 0x17}) {
@@ -2829,6 +2844,8 @@ type normalizedLiveReadProbe struct {
 	hasLDAPNorm bool
 	boltNorm    []byte
 	hasBoltNorm bool
+	chNorm      []byte
+	hasCHNorm   bool
 }
 
 func prepareNormalizedLiveReadProbe(reqBuff [][]byte) (normalizedLiveReadProbe, bool) {
@@ -2844,6 +2861,7 @@ func prepareNormalizedLiveReadProbe(reqBuff [][]byte) (normalizedLiveReadProbe, 
 		p.ldapNorm, p.hasLDAPNorm = normalizeLDAPMessageID(liveRaw)
 	}
 	p.boltNorm, p.hasBoltNorm = normalizeBoltBookmarksForColdCache(liveRaw)
+	p.chNorm, p.hasCHNorm = normalizeClickHouseQueryForColdCache(liveRaw)
 	return p, true
 }
 
@@ -2881,6 +2899,11 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 			return true
 		}
 	}
+	if p.hasCHNorm && !baseOpts.MockReplay {
+		if recCHNorm, okCH := normalizeClickHouseQueryForColdCache(recRaw); okCH && bytes.Equal(recCHNorm, p.chNorm) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -2888,9 +2911,10 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 // unconsumed recording equal to reqBuff under protocol framing normalization
 // (exact bytes, AMQP setup without channel/connection_name, CQL without stream
 // ID & verified client timestamp, LDAP without message ID, Bolt without
-// RUN/BEGIN extra-map bookmarks). Used for Door (a)
-// own reads and Door (c) background reads BEFORE spent-background or cross-test
-// lookups so a test's own unused recording always wins.
+// RUN/BEGIN extra-map bookmarks, ClickHouse read Query without client metadata).
+// Used for Door (a) own reads and Door (c) background reads BEFORE
+// spent-background or cross-test lookups so a test's own unused recording
+// always wins.
 func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dynamicval.Options, skipFn func(*models.Mock) bool) (*models.Mock, bool) {
 	if len(cands) == 0 {
 		return nil, false
@@ -2901,7 +2925,7 @@ func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dy
 	}
 	// Only needed when protocol framing normalization applies (exact byte
 	// equality was already checked in Pass 1).
-	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm {
+	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm {
 		return nil, false
 	}
 	var firstMatch *models.Mock
@@ -2994,6 +3018,7 @@ func findNextUnusedSameRecordedCall(answered *models.Mock, unusedOwn []*models.M
 	if op, okOp := parseLDAPBERRequestOp(ansRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
 		ansLDAPNorm, hasAnsLDAP = normalizeLDAPMessageID(ansRaw)
 	}
+	ansCHNorm, hasAnsCH := normalizeClickHouseQueryForColdCache(ansRaw)
 	for _, cand := range unusedOwn {
 		if cand == nil || cand == answered || len(cand.Spec.GenericRequests) == 0 || len(cand.Spec.GenericResponses) == 0 {
 			continue
@@ -3024,6 +3049,11 @@ func findNextUnusedSameRecordedCall(answered *models.Mock, unusedOwn []*models.M
 		}
 		if hasAnsLDAP {
 			if candLDAPNorm, okL := normalizeLDAPMessageID(candRaw); okL && bytes.Equal(ansLDAPNorm, candLDAPNorm) {
+				return cand
+			}
+		}
+		if hasAnsCH {
+			if candCHNorm, okCH := normalizeClickHouseQueryForColdCache(candRaw); okCH && bytes.Equal(ansCHNorm, candCHNorm) {
 				return cand
 			}
 		}
@@ -4755,6 +4785,8 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			childField := fieldName
 			if (r.tag == 0x10 && i == 2) || (r.tag == 0x11 && i == 0) {
 				childField = "bolt_extra"
+			} else if (r.tag == 0x01 || r.tag == 0x6a) && i == 0 {
+				childField = "bolt_auth"
 			}
 			v := matchPackStreamValues(sess, childField, r.fields[i], l.fields[i], depth+1)
 			if sess.aborted {
@@ -4777,6 +4809,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 		// without incrementing unclearCount so repeated reads and leaf-index
 		// early-stop still succeed.
 		isBoltExtra := fieldName == "bolt_extra"
+		isBoltAuth := fieldName == "bolt_auth"
 		rBM, rHasBM := r.entries["bookmarks"]
 		lBM, lHasBM := l.entries["bookmarks"]
 		skipBM := false
@@ -4818,6 +4851,27 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			lVal, exists := l.entries[k]
 			if !exists {
 				recOnly = append(recOnly, k)
+				continue
+			}
+			// Neo4j Bolt HELLO (v3/v4) and LOGON (v5+) principal/credentials
+			// may differ in CI (e.g. password -> testpassword, neo4j -> appuser);
+			// equal values record equal leaves so exact logins win first, while
+			// changed credentials serve with a notice rather than refusing.
+			if isBoltAuth && (k == "principal" || k == "credentials") {
+				if canonicalPackStreamKey(r.entries[k], 0) == canonicalPackStreamKey(lVal, 0) {
+					if rs, rOK := packStreamScalarText(r.entries[k]); rOK {
+						sess.noteEqualLeaf(k, rs)
+					} else {
+						sess.equalLeafCount++
+					}
+				} else {
+					if k == "credentials" {
+						if ls, lOK := packStreamScalarText(lVal); lOK && isLoginSecretFromOpenTestRequest(sess, ls) {
+							return refuseGeneric(reasonDynamicVal, "credentials")
+						}
+					}
+					sess.markUnclear(k, "bolt_auth_credentials")
+				}
 				continue
 			}
 			v := matchPackStreamValues(sess, k, r.entries[k], lVal, depth+1)
