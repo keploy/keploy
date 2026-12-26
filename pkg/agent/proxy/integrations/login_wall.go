@@ -145,6 +145,120 @@ func extractMockLoginWallFields(m *models.Mock, kind models.Kind) (host string, 
 	}
 }
 
+func isAuthCookieSwitchSegment(seg string) bool {
+	s := strings.ToLower(strings.TrimSpace(seg))
+	if s == "" {
+		return false
+	}
+	switch s {
+	case "login", "signin", "sign-in", "sign_in", "log-in", "log_in",
+		"logout", "signout", "sign-out", "sign_out", "log-out", "log_out",
+		"auth", "authenticate", "oauth", "oauth2", "token",
+		"session", "sessions", "switch", "switchuser", "switch-user", "switch_user",
+		"impersonate", "register", "signup", "sign-up", "sign_up":
+		return true
+	}
+	for _, kw := range []string{
+		"login", "logout", "signin", "signout",
+		"sign-in", "sign_in", "sign-out", "sign_out",
+		"log-in", "log_in", "log-out", "log_out",
+		"authenticate", "impersonate", "switchuser", "switch-user", "switch_user",
+	} {
+		if strings.HasPrefix(s, kw) || strings.HasSuffix(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCredentialSwitchBody(method, body string) bool {
+	if body == "" {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "POST", "PUT", "PATCH":
+	default:
+		return false
+	}
+	if len(body) > 4096 {
+		body = body[:4096]
+	}
+	low := strings.ToLower(body)
+	return strings.Contains(low, "password=") ||
+		strings.Contains(low, `"password"`) ||
+		strings.Contains(low, "passwd=") ||
+		strings.Contains(low, `"passwd"`) ||
+		strings.Contains(low, "client_secret=") ||
+		strings.Contains(low, `"client_secret"`)
+}
+
+// isAuthCookieSwitchMock reports whether m is an authentication, sign-in,
+// sign-out, or user-switch call whose Set-Cookie header starts a new login
+// session rather than sliding an existing user's cookie. Such calls must never
+// link the incoming Cookie (e.g. a previous user in a shared cookie jar) with
+// the newly issued Set-Cookie.
+func isAuthCookieSwitchMock(m *models.Mock, kind models.Kind) bool {
+	if m == nil {
+		return false
+	}
+	switch kind {
+	case models.GRPC_EXPORT:
+		if m.Spec.GRPCReq == nil {
+			return false
+		}
+		path := m.Spec.GRPCReq.Headers.PseudoHeaders[":path"]
+		if path == "" {
+			return false
+		}
+		// Inspect only the gRPC method segment (after the last '/') so a
+		// service name like /shop.Login/me still chains sliding cookies on
+		// /me and /status while /shop.Login/login and /shop.Login/logout do
+		// not.
+		if slash := strings.LastIndexByte(path, '/'); slash >= 0 {
+			path = path[slash+1:]
+		}
+		return isAuthCookieSwitchSegment(path)
+	case models.HTTP:
+		if m.Spec.HTTPReq == nil {
+			return false
+		}
+		if hasCredentialSwitchBody(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.Body) {
+			return true
+		}
+		rawURL := m.Spec.HTTPReq.URL
+		if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
+			rawURL = u.Path
+		} else if q := strings.IndexByte(rawURL, '?'); q >= 0 {
+			rawURL = rawURL[:q]
+		}
+		for _, seg := range strings.Split(rawURL, "/") {
+			if isAuthCookieSwitchSegment(seg) {
+				return true
+			}
+		}
+		return false
+	case models.HTTP2:
+		if m.Spec.HTTP2Req == nil {
+			return false
+		}
+		if hasCredentialSwitchBody(string(m.Spec.HTTP2Req.Method), m.Spec.HTTP2Req.Body) {
+			return true
+		}
+		rawURL := m.Spec.HTTP2Req.URL
+		if q := strings.IndexByte(rawURL, '?'); q >= 0 {
+			rawURL = rawURL[:q]
+		}
+		for _, seg := range strings.Split(rawURL, "/") {
+			if isAuthCookieSwitchSegment(seg) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func addMockToLoginWallIndex(idx *models.LoginWallIndex, m *models.Mock, kind models.Kind) {
 	host, hdrs, respHdrs, ok := extractMockLoginWallFields(m, kind)
 	if !ok {
@@ -158,7 +272,7 @@ func addMockToLoginWallIndex(idx *models.LoginWallIndex, m *models.Mock, kind mo
 		}
 	}
 	idx.AddRecording(host, m.Spec.ReqTimestampMock, hdrs, isRedacted)
-	if len(respHdrs) > 0 {
+	if len(respHdrs) > 0 && !isAuthCookieSwitchMock(m, kind) {
 		idx.AddCookieRenewalResponse(host, hdrs, respHdrs, isRedacted)
 	}
 }
