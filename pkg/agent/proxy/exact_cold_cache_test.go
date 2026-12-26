@@ -2419,3 +2419,58 @@ func TestColdCacheReadPool_ScopedStraddlingSetDropAndRestage(t *testing.T) {
 		}
 	})
 }
+
+// TestColdCachePoolScoped_UnrecordedTestRefused proves that in live mock replay
+// (coldCachePoolScoped / scopedMockDb), a brand-new test absent from the
+// recorded test order and owning no recordings never borrows another test's
+// recording from cold-cache, whereas a recorded test that made zero calls at
+// record time (still present in the recorded test order) keeps cold-cache
+// lookup.
+func TestColdCachePoolScoped_UnrecordedTestRefused(t *testing.T) {
+	starts.Default.Reset()
+	t.Cleanup(starts.Default.Reset)
+
+	base := time.Date(2026, 12, 26, 7, 0, 0, 0, time.UTC)
+	url := "http://shop.local/price/book"
+	key := "GET " + url
+	m1 := makeColdHTTPMock("mock-book-1", url, `{"price":10}`, base)
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow(nil, []*models.Mock{m1}, models.BaseTime, base.Add(time.Hour))
+	mm.SetExactMatching(true)
+	mm.SetColdCacheOwners(
+		map[string]string{m1.Name: "TestResponseChanged"},
+		[]string{"TestResponseChanged", "TestWarmCacheHit"},
+		nil,
+		true,
+	)
+	mm.SetColdCacheSource(func(_ models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
+		visit(agent.ColdCacheEntry{
+			Name:       m1.Name,
+			RecordedAt: base,
+			Key:        keys[0],
+			Load:       func() (*models.Mock, error) { return m1, nil },
+		})
+		return nil
+	})
+
+	const pidNew, pidWarm uint32 = 47001, 47002
+	starts.Default.Begin(pidNew, "TestLaneNewCall", "", false, base)
+	starts.Default.Begin(pidWarm, "TestWarmCacheHit", "", false, base)
+
+	t.Run("unrecorded_test_gets_no_other_tests_recording", func(t *testing.T) {
+		view := &scopedMockDb{MockMemDb: mm, pid: pidNew, live: true}
+		if set, got := integrations.ColdCacheReadPool(view, models.HTTP, []string{key}); got || len(set.Candidates) > 0 {
+			t.Fatalf("unrecorded TestLaneNewCall must not borrow cold-cache mocks: got ok=%v candidates=%d", got, len(set.Candidates))
+		}
+	})
+
+	t.Run("recorded_zero_mock_test_keeps_cold_cache_lookup", func(t *testing.T) {
+		view := &scopedMockDb{MockMemDb: mm, pid: pidWarm, live: true}
+		set, got := integrations.ColdCacheReadPool(view, models.HTTP, []string{key})
+		if !got || len(set.Candidates) != 1 || set.Candidates[0].Name != m1.Name {
+			t.Fatalf("recorded TestWarmCacheHit must keep cold-cache lookup: got ok=%v candidates=%v", got, set.Candidates)
+		}
+	})
+}

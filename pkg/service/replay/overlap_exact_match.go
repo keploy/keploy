@@ -67,6 +67,7 @@ var (
 	overlapAnswerEvidenceSetFactory OverlapAnswerEvidenceSetFactory
 	overlapAnswerEvidenceFactory    OverlapAnswerEvidenceFactory
 	overlapAnswerEvidenceResolver   OverlapAnswerEvidenceResolver
+	overlapTokenChainSetFactory     OverlapTokenChainSetFactory
 	overlapTokenChainResolver       OverlapAnswerEvidenceResolver
 )
 
@@ -92,7 +93,7 @@ type overlapExactMatchStats struct {
 	forcedCount       int
 }
 
-// initOverlapExactMatchWithSetFactory runs Step (1) window + exact mappings.yaml
+// initOverlapExactMatchWithContext runs Step (1) window + exact mappings.yaml
 // count forced-owner matching over every connected overlap component (size >= 2),
 // followed by Step (2a)/(2b) evidence resolvers with Step (1) re-runs after each
 // fixed call until fixed point.
@@ -111,13 +112,15 @@ type overlapExactMatchStats struct {
 // Step 3 as today), never refuses, logs ONCE per fallback reason at debug
 // level, and emits ONE concise Info summary line per set when any component
 // fell back (with zero recorded/live values).
-func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
+func (op *overlapPlan) initOverlapExactMatchWithContext(
 	testSetID string,
 	tcByName map[string]*models.TestCase,
 	mockObjs []*models.Mock,
+	extraContextMocks []*models.Mock,
 	mappingEntries map[string][]models.MockEntry,
 	setFactory OverlapAnswerEvidenceSetFactory,
 	answerResolver OverlapAnswerEvidenceResolver,
+	tokenSetFactory OverlapTokenChainSetFactory,
 	tokenResolver OverlapAnswerEvidenceResolver,
 	bounds overlapExactMatchBounds,
 	logger *zap.Logger,
@@ -188,7 +191,8 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 		noteFallbackN(reason, 1)
 	}
 
-	hasAnswerStep := setFactory != nil || answerResolver != nil
+	useTokenSet := tokenResolver == nil && tokenSetFactory != nil
+	hasAnswerStep := setFactory != nil || answerResolver != nil || useTokenSet || tokenResolver != nil
 	hasMappingFile := len(mappingEntries) > 0
 	if !hasMappingFile {
 		noteFallbackN("missing_mappings", ovComps)
@@ -400,17 +404,26 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 		}
 	}
 
-	// Pass 2: build the whole-recording Step (2a) place index ONCE across all
-	// tests (including single-test components and unselected tests) ONLY when
-	// at least one overlap component still has open calls and no component was
-	// skipped by a size/edge bound (which could hide a contradiction).
+	// Pass 2: build whole-recording Step (2a) place index AND Step (2b)
+	// token-chain index ONCE across all tests (including single-test
+	// components, unselected tests, outliving calls, and startup/worker/outside
+	// context mocks) ONLY when at least one overlap component still has open
+	// calls and no component was skipped by a size/edge bound.
 	var evSet *OverlapAnswerEvidenceSet
-	if anyOpenComp && anySkippedComp && setFactory != nil {
-		noteFallback("answer_evidence_skipped_component")
-	} else if anyOpenComp && setFactory != nil && len(mockObjs) == nM {
+	var tokenSet *OverlapTokenChainSet
+	if anyOpenComp && anySkippedComp && (setFactory != nil || useTokenSet) {
+		if setFactory != nil {
+			noteFallback("answer_evidence_skipped_component")
+		}
+		if useTokenSet {
+			noteFallback("token_chain_skipped_component")
+		}
+	} else if anyOpenComp && (setFactory != nil || useTokenSet) && len(mockObjs) == nM {
 		allTests := make([]*models.TestCase, nW)
-		if tcByName != nil {
-			for wIdx := 0; wIdx < nW; wIdx++ {
+		winEnds := make([]int64, nW)
+		for wIdx := 0; wIdx < nW; wIdx++ {
+			winEnds[wIdx] = op.wins[wIdx].end
+			if tcByName != nil {
 				allTests[wIdx] = tcByName[op.wins[wIdx].test]
 			}
 		}
@@ -423,6 +436,7 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 			ws   int
 		}
 		var singleAssigns []singleMockAssign
+		fittedAnyWin := make([]bool, nM)
 		singleCPtr := 0
 		for mIdx, m := range op.mocks {
 			if op.mockComp[mIdx] >= 0 {
@@ -452,6 +466,7 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 				ws := singleMatches[0]
 				singleCompCount[ws]++
 				singleAssigns = append(singleAssigns, singleMockAssign{mIdx: int32(mIdx), ws: ws})
+				fittedAnyWin[mIdx] = true
 			}
 		}
 		singleDoubted := make(map[int]bool)
@@ -498,6 +513,7 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 				if len(cs.fitTests[lm]) == 0 {
 					continue
 				}
+				fittedAnyWin[mIdx] = true
 				gFit := make([]int, len(cs.fitTests[lm]))
 				for i, t := range cs.fitTests[lm] {
 					gFit[i] = cs.ws + t
@@ -523,20 +539,39 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 				})
 			}
 		}
-		if len(allCalls) > 0 {
+		if setFactory != nil && len(allCalls) > 0 {
 			evSet = setFactory(allTests, allCalls)
 			if evSet != nil && evSet.Aborted() {
 				noteFallback("answer_evidence_work_bound")
 				evSet = nil
 			}
 		}
+		if useTokenSet {
+			outsideMask := make([]bool, nM)
+			for i := 0; i < nM; i++ {
+				if !fittedAnyWin[i] {
+					outsideMask[i] = true
+				}
+			}
+			tokenSet = tokenSetFactory(allTests, winEnds, mockObjs, outsideMask, extraContextMocks)
+			if tokenSet != nil && tokenSet.Aborted() {
+				if reason := tokenSet.FallbackReason(); reason != "" {
+					noteFallback(reason)
+				} else {
+					noteFallback("token_chain_work_bound")
+				}
+				tokenSet = nil
+			}
+		}
 	}
 
 	var forcedOwner []int32
 	var forcedSoft []bool
+	var forcedToken []bool
 	var forcedComp []bool
 	var winHasOpen []bool
 	loggedAnswerWorkBound := false
+	loggedTokenFallback := false
 
 	// Pass 3: run Step (2a) recorded-answer evidence and Step (2b) token-chain
 	// evidence until fixed point per open component, then commit results.
@@ -552,13 +587,23 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 		fitTests := cs.fitTests
 		remCap := cs.remCap
 		localForced := cs.localForced
+		var localForcedToken []bool
 		possible := cs.possible
 		hasCounts := cs.hasCounts
 		workBudget := cs.workBudget
 		openCount := cs.openCount
 		loggedWorkBound := false
 
-		needEvidence := openCount > 0 && (evSet != nil || answerResolver != nil || (tokenResolver != nil && openCount < kM))
+		anySingleFit := false
+		for lm, mIdx := range mIdxs {
+			if localForced[lm] < 0 && !op.mocks[mIdx].noLend && len(fitTests[lm]) == 1 {
+				anySingleFit = true
+				break
+			}
+		}
+		needEvidence := openCount > 0 && (evSet != nil || answerResolver != nil ||
+			(tokenSet != nil && (openCount < kM || anySingleFit)) ||
+			(tokenResolver != nil && (openCount < kM || anySingleFit)))
 		if needEvidence && len(mockObjs) == nM {
 			var compTests []*models.TestCase
 			if answerResolver != nil || tokenResolver != nil {
@@ -732,7 +777,208 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 				return progressedAny
 			}
 
-			runEvidenceStep := func(resolver OverlapAnswerEvidenceResolver, singlePass bool) bool {
+			applyAtomicPickBatch := func(picks map[int32]int, globalTestIdxs bool, isTokenStep bool) bool {
+				if len(picks) == 0 {
+					return false
+				}
+				localByMock := make(map[int32]int, kM)
+				for lm, mIdx := range mIdxs {
+					localByMock[mIdx] = lm
+				}
+				pickKeys := make([]int32, 0, len(picks))
+				for mkIdx := range picks {
+					pickKeys = append(pickKeys, mkIdx)
+				}
+				sort.Slice(pickKeys, func(i, j int) bool { return pickKeys[i] < pickKeys[j] })
+
+				type validPick struct {
+					lm   int
+					tIdx int
+				}
+				batch := make([]validPick, 0, len(pickKeys))
+				for _, mkIdx := range pickKeys {
+					lm, isOpen := localByMock[mkIdx]
+					if !isOpen || localForced[lm] >= 0 {
+						continue
+					}
+					// Never apply Step (2) evidence picks to message deliveries
+					// or answer-placed pops (noLend): they remain governed by
+					// the in-window answer-time delivery rule.
+					if op.mocks[mkIdx].noLend {
+						continue
+					}
+					tIdx := picks[mkIdx]
+					if globalTestIdxs {
+						tIdx -= ws
+					}
+					if tIdx < 0 || tIdx >= nT || !intSliceContains(fitTests[lm], tIdx) {
+						return false
+					}
+					batch = append(batch, validPick{lm: lm, tIdx: tIdx})
+				}
+				if len(batch) == 0 {
+					return false
+				}
+
+				if !hasCounts {
+					for _, vp := range batch {
+						localForced[vp.lm] = vp.tIdx
+						possible[vp.lm] = []int{vp.tIdx}
+						if isTokenStep {
+							if localForcedToken == nil {
+								localForcedToken = make([]bool, kM)
+							}
+							localForcedToken[vp.lm] = true
+						}
+					}
+					return true
+				}
+
+				// Atomic round application under exact mappings.yaml counts:
+				// validate all picks together against remCap and run Step (1)
+				// ONCE for the whole round, rolling back on any conflict,
+				// infeasibility, work-step bound, or noLend cascade.
+				savedForced := append([]int(nil), localForced...)
+				savedCap := append([]int(nil), remCap...)
+				for _, vp := range batch {
+					if remCap[vp.tIdx] <= 0 {
+						copy(localForced, savedForced)
+						copy(remCap, savedCap)
+						return false
+					}
+					localForced[vp.lm] = vp.tIdx
+					remCap[vp.tIdx]--
+				}
+				var remOpen []int
+				for j := 0; j < kM; j++ {
+					if localForced[j] < 0 {
+						remOpen = append(remOpen, j)
+					}
+				}
+				if len(remOpen) > 0 {
+					cascaded, possOut, feasible, limitHit := solveOverlapForcedOwnersWithPossible(remOpen, fitTests, remCap, &workBudget)
+					cascadesDelivery := false
+					if !limitHit && feasible {
+						for _, pair := range cascaded {
+							if op.mocks[mIdxs[pair.localM]].noLend {
+								cascadesDelivery = true
+								break
+							}
+						}
+					}
+					if limitHit || !feasible || cascadesDelivery {
+						copy(localForced, savedForced)
+						copy(remCap, savedCap)
+						if limitHit && !loggedWorkBound {
+							noteFallback("work_step_bound")
+							loggedWorkBound = true
+						}
+						return false
+					}
+					for i, rlm := range remOpen {
+						possible[rlm] = possOut[i]
+					}
+					for _, pair := range cascaded {
+						localForced[pair.localM] = pair.localT
+						possible[pair.localM] = []int{pair.localT}
+						remCap[pair.localT]--
+					}
+				}
+				for _, vp := range batch {
+					possible[vp.lm] = []int{vp.tIdx}
+					if isTokenStep {
+						if localForcedToken == nil {
+							localForcedToken = make([]bool, kM)
+						}
+						localForcedToken[vp.lm] = true
+					}
+				}
+				return true
+			}
+
+			runTokenChainSetStep := func(singlePass bool) bool {
+				if tokenSet == nil || tokenSet.Aborted() {
+					return false
+				}
+				progressedAny := false
+				for iter := 0; iter < kM; iter++ {
+					if workBudget <= 0 {
+						if !loggedWorkBound {
+							noteFallback("work_step_bound")
+							loggedWorkBound = true
+						}
+						return progressedAny
+					}
+					roundCalls := make([]OverlapTokenChainRoundCall, 0, kM)
+					hasOpen := false
+					hasFixed := false
+					for lm, mIdx := range mIdxs {
+						if localForced[lm] >= 0 {
+							roundCalls = append(roundCalls, OverlapTokenChainRoundCall{
+								MockIdx:   mIdx,
+								FixedTest: ws + localForced[lm],
+							})
+							hasFixed = true
+							continue
+						}
+						// Without mappings.yaml, a non-delivery call whose
+						// [reqAt, resAt] fits ONLY ONE test window is an
+						// unambiguous fixed anchor for Step (2b) even when
+						// !hasCounts (without mutating localForced).
+						if !op.mocks[mIdx].noLend && len(fitTests[lm]) == 1 {
+							t := fitTests[lm][0]
+							if !hasCounts || remCap[t] > 0 {
+								roundCalls = append(roundCalls, OverlapTokenChainRoundCall{
+									MockIdx:   mIdx,
+									FixedTest: ws + t,
+								})
+								hasFixed = true
+								continue
+							}
+						}
+						var gFits []int
+						for _, t := range fitTests[lm] {
+							if !hasCounts || remCap[t] > 0 {
+								gFits = append(gFits, ws+t)
+							}
+						}
+						if len(gFits) == 0 {
+							continue
+						}
+						hasOpen = true
+						roundCalls = append(roundCalls, OverlapTokenChainRoundCall{
+							MockIdx:     mIdx,
+							FitTestIdxs: gFits,
+							FixedTest:   -1,
+						})
+					}
+					if !hasOpen || !hasFixed {
+						break
+					}
+					picks := tokenSet.ResolveRound(roundCalls)
+					if tokenSet.Aborted() {
+						if !loggedTokenFallback {
+							if reason := tokenSet.FallbackReason(); reason != "" {
+								noteFallback(reason)
+							} else {
+								noteFallback("token_chain_work_bound")
+							}
+							loggedTokenFallback = true
+						}
+						return progressedAny
+					}
+					if !applyAtomicPickBatch(picks, true, true) {
+						break
+					}
+					progressedAny = true
+					if singlePass {
+						break
+					}
+				}
+				return progressedAny
+			}
+
+			runEvidenceStep := func(resolver OverlapAnswerEvidenceResolver, singlePass bool, allowSingleWindowAnchor bool) bool {
 				if resolver == nil {
 					return false
 				}
@@ -747,7 +993,6 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 					}
 					var openCalls []OverlapOpenCall
 					var fixedCalls []OverlapFixedCall
-					localByMock := make(map[int32]int, kM)
 					for lm, mIdx := range mIdxs {
 						if localForced[lm] >= 0 {
 							fixedCalls = append(fixedCalls, OverlapFixedCall{
@@ -756,6 +1001,17 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 								TestIdx: localForced[lm],
 							})
 							continue
+						}
+						if allowSingleWindowAnchor && !op.mocks[mIdx].noLend && len(fitTests[lm]) == 1 {
+							t := fitTests[lm][0]
+							if !hasCounts || remCap[t] > 0 {
+								fixedCalls = append(fixedCalls, OverlapFixedCall{
+									MockIdx: mIdx,
+									Mock:    mockObjs[mIdx],
+									TestIdx: t,
+								})
+								continue
+							}
 						}
 						var fits []int
 						for _, t := range fitTests[lm] {
@@ -766,7 +1022,6 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 						if len(fits) == 0 {
 							continue
 						}
-						localByMock[mIdx] = lm
 						openCalls = append(openCalls, OverlapOpenCall{
 							MockIdx:     mIdx,
 							Mock:        mockObjs[mIdx],
@@ -777,74 +1032,11 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 						break
 					}
 					picks := resolver(openCalls, fixedCalls, compTests)
-					if len(picks) == 0 {
+					if !applyAtomicPickBatch(picks, false, allowSingleWindowAnchor) {
 						break
 					}
-					pickKeys := make([]int32, 0, len(picks))
-					for mkIdx := range picks {
-						pickKeys = append(pickKeys, mkIdx)
-					}
-					sort.Slice(pickKeys, func(i, j int) bool { return pickKeys[i] < pickKeys[j] })
-
-					appliedInPass := false
-					for _, mkIdx := range pickKeys {
-						lm, isOpen := localByMock[mkIdx]
-						if !isOpen || localForced[lm] >= 0 {
-							continue
-						}
-						tIdx := picks[mkIdx]
-						if tIdx < 0 || tIdx >= nT {
-							continue
-						}
-						if !intSliceContains(fitTests[lm], tIdx) {
-							continue
-						}
-						if hasCounts {
-							if remCap[tIdx] <= 0 {
-								continue
-							}
-							localForced[lm] = tIdx
-							remCap[tIdx]--
-							var remOpen []int
-							for j := 0; j < kM; j++ {
-								if localForced[j] < 0 {
-									remOpen = append(remOpen, j)
-								}
-							}
-							if len(remOpen) > 0 {
-								cascaded, possOut, feasible, limitHit := solveOverlapForcedOwnersWithPossible(remOpen, fitTests, remCap, &workBudget)
-								if limitHit || !feasible {
-									localForced[lm] = -1
-									remCap[tIdx]++
-									if limitHit {
-										if !loggedWorkBound {
-											noteFallback("work_step_bound")
-											loggedWorkBound = true
-										}
-										return progressedAny
-									}
-									continue
-								}
-								for i, rlm := range remOpen {
-									possible[rlm] = possOut[i]
-								}
-								for _, pair := range cascaded {
-									localForced[pair.localM] = pair.localT
-									possible[pair.localM] = []int{pair.localT}
-									remCap[pair.localT]--
-								}
-							}
-							possible[lm] = []int{tIdx}
-							appliedInPass = true
-							progressedAny = true
-						} else {
-							localForced[lm] = tIdx
-							possible[lm] = []int{tIdx}
-							appliedInPass = true
-							progressedAny = true
-						}
-					}
-					if !appliedInPass || singlePass {
+					progressedAny = true
+					if singlePass {
 						break
 					}
 				}
@@ -859,12 +1051,17 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 				if evSet != nil {
 					p1 = runSetPlaceStep()
 				} else {
-					p1 = runEvidenceStep(answerResolver, false)
+					p1 = runEvidenceStep(answerResolver, false, false)
 				}
 				if workBudget <= 0 {
 					break
 				}
-				p2 := runEvidenceStep(tokenResolver, evSet != nil || answerResolver != nil)
+				var p2 bool
+				if tokenSet != nil {
+					p2 = runTokenChainSetStep(evSet != nil || answerResolver != nil)
+				} else {
+					p2 = runEvidenceStep(tokenResolver, evSet != nil || answerResolver != nil, true)
+				}
 				if !p1 && !p2 {
 					break
 				}
@@ -892,6 +1089,12 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 					forcedSoft = make([]bool, nM)
 				}
 				forcedSoft[mIdxs[lm]] = true
+			}
+			if localForcedToken != nil && localForcedToken[lm] {
+				if forcedToken == nil {
+					forcedToken = make([]bool, nM)
+				}
+				forcedToken[mIdxs[lm]] = true
 			}
 			st.forcedCount++
 			compHadForced = true
@@ -930,6 +1133,7 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 
 	op.forcedOwner = forcedOwner
 	op.forcedSoft = forcedSoft
+	op.forcedToken = forcedToken
 	op.hasForced = true
 	op.winHasOpen = winHasOpen
 	if op.consumedBy == nil {
@@ -1264,11 +1468,20 @@ func (op *overlapPlan) forcedOwnerOf(mIdx int) int32 {
 }
 
 // isForcedSoft reports whether mIdx's forced owner was inferred via Step (2a)
-// recorded-answer evidence (or cascaded from it) rather than proven by Step (1)
-// counts alone. Soft owners order candidates first for their inferred owner but
-// remain available dead last to every other in-window test.
+// recorded-answer evidence or Step (2b) token-chain evidence (or cascaded from
+// it) rather than proven by Step (1) counts alone. Soft owners order
+// candidates first for their inferred owner but remain available dead last to
+// every other in-window test.
 func (op *overlapPlan) isForcedSoft(mIdx int) bool {
 	return op != nil && mIdx >= 0 && mIdx < len(op.forcedSoft) && op.forcedSoft[mIdx]
+}
+
+// isForcedToken reports whether mIdx's forced owner was directly proven by
+// Step (2b) token-chain evidence. Token-proven recordings stay in Tier 1 ahead
+// of earlier unproven open recordings and are never promoted into another
+// endpoint's Tier 1.
+func (op *overlapPlan) isForcedToken(mIdx int) bool {
+	return op != nil && mIdx >= 0 && mIdx < len(op.forcedToken) && op.forcedToken[mIdx]
 }
 
 func (op *overlapPlan) hasOpenForWin(wIdx int32) bool {
