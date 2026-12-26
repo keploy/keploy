@@ -27,9 +27,11 @@ const (
 // difference is refused rather than treated as a measured runtime value when:
 //   - a single whole-value bare duration span has no decimal fraction and sits
 //     in a setting column (not a duration field), or
-//   - any differing span immediately follows a setting prefix ("limit" or
-//     "threshold", excluding alert phrasing such as "over limit",
-//     "over_limit:", "exceeded threshold", or "exceeded-threshold:").
+//   - any differing span immediately follows a setting prefix ("limit",
+//     "threshold", or "timeout", excluding alert phrasing such as "over limit",
+//     "over_limit:", "exceeded threshold", "exceeded-threshold:", or
+//     "exceeded timeout:").
+//
 // Decimal checks are scoped per span: a fractional duration in one span never
 // suppresses a setting prefix on another span in the same text.
 // Bare integer+single-letter "s" spans (such as "5s" or "1980s") are only
@@ -373,9 +375,10 @@ scanWord:
 }
 
 // hasDurationSettingPrefix reports whether the last identifier word immediately
-// preceding a differing duration span is an explicit setting keyword ("limit"
-// or "threshold"), excluding threshold-exceeded alerts such as "over limit: N",
-// "over_limit: N", "exceeded threshold (N)", or "exceeded-threshold: N".
+// preceding a differing duration span is an explicit setting keyword ("limit",
+// "threshold", or "timeout"), excluding threshold-exceeded alerts such as
+// "over limit: N", "over_limit: N", "exceeded threshold (N)",
+// "exceeded-threshold: N", or "exceeded timeout: N".
 func hasDurationSettingPrefix(s string, pos int) bool {
 	tok, nextPos := readPrevIdentToken(s, pos)
 	if tok == "" {
@@ -386,7 +389,7 @@ func hasDurationSettingPrefix(s string, pos int) bool {
 		return false
 	}
 	last := words[len(words)-1]
-	if last != "limit" && last != "threshold" {
+	if last != "limit" && last != "threshold" && last != "timeout" {
 		return false
 	}
 	if len(words) >= 2 {
