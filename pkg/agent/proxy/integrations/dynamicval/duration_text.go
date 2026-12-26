@@ -37,12 +37,12 @@ const (
 //     short "us"/"ns" which require lowercase). It returns durationTextSetting
 //     so the difference is refused rather than treated as a measured runtime
 //     value when:
-//     - a single whole-value bare duration span has no decimal fraction and
-//       sits in a setting column (not a duration field), or
-//     - any differing duration span immediately follows a setting prefix
-//       ("limit", "threshold", or "timeout", excluding alert phrasing such as
-//       "over limit", "over_limit:", "exceeded threshold",
-//       "exceeded-threshold:", or "exceeded timeout:").
+//   - a single whole-value bare duration span has no decimal fraction and
+//     sits in a setting column (not a duration field), or
+//   - any differing duration span immediately follows a setting prefix
+//     ("limit", "threshold", or "timeout", excluding alert phrasing such as
+//     "over limit", "over_limit:", "exceeded threshold",
+//     "exceeded-threshold:", or "exceeded timeout:").
 //   - non-zero size units (byte(s), KB/KiB/MB/MiB/GB/GiB/TB/TiB, kilobyte(s),
 //     megabyte(s), gigabyte(s)) or data-volume count units (row(s), line(s),
 //     record(s), entry/entries, event(s), message(s), file(s), etc.) in
