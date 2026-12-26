@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 
 	"go.keploy.io/server/v3/pkg/neterr"
 	"go.keploy.io/server/v3/utils"
@@ -45,6 +47,9 @@ func (p *Proxy) bindOrMove(server string, port *uint32, bind func(port uint32) e
 		return nil
 	}
 	if !neterr.IsAddrInUse(err) && !neterr.IsBindExcluded(err) {
+		if errors.Is(err, fs.ErrPermission) {
+			return fmt.Errorf("the %s could not bind port %d: %w; ports below 1024 need root, so run keploy with sudo or choose a higher port with --proxy-port or --dns-port", server, *port, err)
+		}
 		return err
 	}
 	taken := fmt.Sprintf("the %s's %s", server, utils.PortTaken(*port))
