@@ -78,7 +78,12 @@ func loginWallCacheFor(db MockMemDb) *loginWallCache {
 	root := rootMockDB(db)
 	v, ok := Keep(root, loginWallSlot{}, func() any {
 		c := &loginWallCache{}
-		WhenRestaged(root, loginWallSlot{}, c.reset)
+		var rearm func()
+		rearm = func() {
+			c.reset()
+			WhenRestaged(root, loginWallSlot{}, rearm)
+		}
+		WhenRestaged(root, loginWallSlot{}, rearm)
 		return c
 	})
 	if !ok {
@@ -145,121 +150,354 @@ func extractMockLoginWallFields(m *models.Mock, kind models.Kind) (host string, 
 	}
 }
 
-func isAuthCookieSwitchSegment(seg string) bool {
-	s := strings.ToLower(strings.TrimSpace(seg))
-	if s == "" {
-		return false
+func extractPathSegmentsForSwitch(rawURL string, isGRPC bool) (last, parent string) {
+	p := strings.TrimSpace(rawURL)
+	if p == "" {
+		return "", ""
 	}
-	switch s {
-	case "login", "signin", "sign-in", "sign_in", "log-in", "log_in",
-		"logout", "signout", "sign-out", "sign_out", "log-out", "log_out",
-		"auth", "authenticate", "oauth", "oauth2", "token",
-		"session", "sessions", "switch", "switchuser", "switch-user", "switch_user",
-		"impersonate", "register", "signup", "sign-up", "sign_up":
-		return true
+	if !isGRPC {
+		if strings.Contains(p, "://") {
+			u, err := url.Parse(p)
+			if err != nil {
+				return "", ""
+			}
+			p = u.Path
+		} else {
+			if q := strings.IndexAny(p, "?#"); q >= 0 {
+				p = p[:q]
+			}
+		}
+	} else {
+		if q := strings.IndexAny(p, "?#"); q >= 0 {
+			p = p[:q]
+		}
 	}
-	for _, kw := range []string{
-		"login", "logout", "signin", "signout",
-		"sign-in", "sign_in", "sign-out", "sign_out",
-		"log-in", "log_in", "log-out", "log_out",
-		"authenticate", "impersonate", "switchuser", "switch-user", "switch_user",
-	} {
-		if strings.HasPrefix(s, kw) || strings.HasSuffix(s, kw) {
+	var segs []string
+	for _, s := range strings.Split(p, "/") {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
+	if len(segs) == 0 {
+		return "", ""
+	}
+	last = segs[len(segs)-1]
+	if len(segs) >= 2 {
+		parent = segs[len(segs)-2]
+	}
+	return last, parent
+}
+
+// splitIdentWords splits seg into lowercase whole words along '-', '_', '.',
+// and ASCII camelCase boundaries (e.g. "CreateSession" -> ["create", "session"],
+// "wp-login.php" -> ["wp", "login", "php"], "signing" -> ["signing"]).
+func splitIdentWords(seg string) []string {
+	var words []string
+	start := -1
+	flush := func(end int) {
+		if start >= 0 && end > start {
+			words = append(words, strings.ToLower(seg[start:end]))
+		}
+		start = -1
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum {
+			flush(i)
+			continue
+		}
+		if start < 0 {
+			start = i
+			continue
+		}
+		prev := seg[i-1]
+		isUpper := c >= 'A' && c <= 'Z'
+		prevLower := prev >= 'a' && prev <= 'z'
+		prevUpper := prev >= 'A' && prev <= 'Z'
+		nextLower := i+1 < len(seg) && seg[i+1] >= 'a' && seg[i+1] <= 'z'
+		if isUpper && (prevLower || (prevUpper && nextLower)) {
+			flush(i)
+			start = i
+		}
+	}
+	flush(len(seg))
+	return words
+}
+
+func isRefreshOrKeepaliveWords(words []string) bool {
+	for i, w := range words {
+		switch w {
+		case "refresh", "renew", "extend", "keepalive", "heartbeat", "ping":
+			return true
+		case "keep":
+			if i+1 < len(words) && words[i+1] == "alive" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasReadOnlyHistoryWord(words []string) bool {
+	for _, w := range words {
+		switch w {
+		case "get", "list", "read", "show", "view", "check", "status", "info", "me", "history", "audit", "last", "logs":
 			return true
 		}
 	}
 	return false
 }
 
-func hasCredentialSwitchBody(method, body string) bool {
-	if body == "" {
-		return false
+func isAuthCookieSwitchPath(method, last, parent string, isGRPC bool) (isSwitch bool, isLogout bool) {
+	if last == "" {
+		return false, false
 	}
-	switch strings.ToUpper(strings.TrimSpace(method)) {
-	case "POST", "PUT", "PATCH":
-	default:
-		return false
+	words := splitIdentWords(last)
+	if len(words) == 0 {
+		return false, false
 	}
-	if len(body) > 4096 {
-		body = body[:4096]
+	if isRefreshOrKeepaliveWords(words) {
+		return false, false
 	}
-	low := strings.ToLower(body)
-	return strings.Contains(low, "password=") ||
-		strings.Contains(low, `"password"`) ||
-		strings.Contains(low, "passwd=") ||
-		strings.Contains(low, `"passwd"`) ||
-		strings.Contains(low, "client_secret=") ||
-		strings.Contains(low, `"client_secret"`)
+	upperMethod := strings.ToUpper(strings.TrimSpace(method))
+	lowLast := strings.ToLower(last)
+	lowParent := strings.ToLower(parent)
+
+	for i, w := range words {
+		switch w {
+		case "logout", "signout", "logoff":
+			return true, true
+		case "sign", "log":
+			if i+1 < len(words) && (words[i+1] == "out" || words[i+1] == "off") {
+				return true, true
+			}
+		}
+	}
+	if !isGRPC && upperMethod == "DELETE" && (lowLast == "session" || lowLast == "sessions") {
+		return true, true
+	}
+	if hasReadOnlyHistoryWord(words) {
+		return false, false
+	}
+	for i, w := range words {
+		switch w {
+		case "login", "signin", "logon", "authenticate", "impersonate", "switchuser":
+			return true, false
+		case "sign", "log":
+			if i+1 < len(words) && (words[i+1] == "in" || words[i+1] == "on") {
+				return true, false
+			}
+		case "switch":
+			if i+1 < len(words) && (words[i+1] == "user" || words[i+1] == "account") {
+				return true, false
+			}
+		case "create", "start", "new":
+			if i+1 < len(words) && (words[i+1] == "session" || words[i+1] == "sessions") {
+				return true, false
+			}
+		}
+	}
+	if !isGRPC {
+		if lowLast == "acs" && (lowParent == "saml" || lowParent == "sso") {
+			return true, false
+		}
+		if lowLast == "verify" && (lowParent == "otp" || lowParent == "mfa" || lowParent == "totp") {
+			return true, false
+		}
+		if upperMethod == "POST" && (lowLast == "session" || lowLast == "sessions" || lowLast == "auth") {
+			if lowParent == "" || lowParent == "api" || (len(lowParent) == 2 && lowParent[0] == 'v' && lowParent[1] >= '0' && lowParent[1] <= '9') {
+				return true, false
+			}
+		}
+	}
+	return false, false
 }
 
-// isAuthCookieSwitchMock reports whether m is an authentication, sign-in,
-// sign-out, or user-switch call whose Set-Cookie header starts a new login
-// session rather than sliding an existing user's cookie. Such calls must never
-// link the incoming Cookie (e.g. a previous user in a shared cookie jar) with
-// the newly issued Set-Cookie.
-func isAuthCookieSwitchMock(m *models.Mock, kind models.Kind) bool {
-	if m == nil {
+func hasStructuredBodyField(low string, key string) bool {
+	jsonNeedle := `"` + key + `"`
+	for off := 0; off < len(low); {
+		idx := strings.Index(low[off:], jsonNeedle)
+		if idx < 0 {
+			break
+		}
+		pos := off + idx + len(jsonNeedle)
+		for pos < len(low) && (low[pos] == ' ' || low[pos] == '\t' || low[pos] == '\r' || low[pos] == '\n') {
+			pos++
+		}
+		if pos < len(low) && low[pos] == ':' {
+			return true
+		}
+		off += idx + len(jsonNeedle)
+	}
+	formNeedle := key + "="
+	for off := 0; off < len(low); {
+		idx := strings.Index(low[off:], formNeedle)
+		if idx < 0 {
+			break
+		}
+		abs := off + idx
+		if abs == 0 || low[abs-1] == '&' || low[abs-1] == '?' || low[abs-1] == ';' || low[abs-1] == '\n' {
+			return true
+		}
+		off = abs + len(formNeedle)
+	}
+	for off := 0; off < len(low); {
+		idx := strings.Index(low[off:], key)
+		if idx < 0 {
+			break
+		}
+		abs := off + idx
+		prevOK := abs == 0
+		if !prevOK {
+			pc := low[abs-1]
+			prevOK = !((pc >= 'a' && pc <= 'z') || (pc >= '0' && pc <= '9') || pc == '_' || pc == '-')
+		}
+		if prevOK {
+			pos := abs + len(key)
+			for pos < len(low) && (low[pos] == ' ' || low[pos] == '\t') {
+				pos++
+			}
+			if pos < len(low) && low[pos] == ':' {
+				return true
+			}
+		}
+		off = abs + len(key)
+	}
+	return false
+}
+
+func hasCredentialSwitchBody(method, body string) bool {
+	if body == "" || strings.ToUpper(strings.TrimSpace(method)) != "POST" {
 		return false
 	}
+	const maxScanBytes = 64 * 1024
+	if len(body) > maxScanBytes {
+		body = body[:maxScanBytes]
+	}
+	low := strings.ToLower(body)
+	for _, key := range []string{
+		"password", "passwd", "pwd", "pass", "passcode",
+		"client_secret", "otp", "pin", "samlresponse",
+	} {
+		if hasStructuredBodyField(low, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyAuthCookieSwitchMock(m *models.Mock, kind models.Kind, host string) (isSwitch bool, isLogout bool, loginKey string) {
+	if m == nil {
+		return false, false, ""
+	}
+	var method, rawURL, body string
+	isGRPC := false
 	switch kind {
 	case models.GRPC_EXPORT:
 		if m.Spec.GRPCReq == nil {
-			return false
+			return false, false, ""
 		}
-		path := m.Spec.GRPCReq.Headers.PseudoHeaders[":path"]
-		if path == "" {
-			return false
-		}
-		// Inspect only the gRPC method segment (after the last '/') so a
-		// service name like /shop.Login/me still chains sliding cookies on
-		// /me and /status while /shop.Login/login and /shop.Login/logout do
-		// not.
-		if slash := strings.LastIndexByte(path, '/'); slash >= 0 {
-			path = path[slash+1:]
-		}
-		return isAuthCookieSwitchSegment(path)
+		isGRPC = true
+		method = "POST"
+		rawURL = m.Spec.GRPCReq.Headers.PseudoHeaders[":path"]
+		body = m.Spec.GRPCReq.Body.DecodedData
 	case models.HTTP:
 		if m.Spec.HTTPReq == nil {
-			return false
+			return false, false, ""
 		}
-		if hasCredentialSwitchBody(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.Body) {
-			return true
-		}
-		rawURL := m.Spec.HTTPReq.URL
-		if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
-			rawURL = u.Path
-		} else if q := strings.IndexByte(rawURL, '?'); q >= 0 {
-			rawURL = rawURL[:q]
-		}
-		for _, seg := range strings.Split(rawURL, "/") {
-			if isAuthCookieSwitchSegment(seg) {
-				return true
-			}
-		}
-		return false
+		method = string(m.Spec.HTTPReq.Method)
+		rawURL = m.Spec.HTTPReq.URL
+		body = m.Spec.HTTPReq.Body
 	case models.HTTP2:
 		if m.Spec.HTTP2Req == nil {
-			return false
+			return false, false, ""
 		}
-		if hasCredentialSwitchBody(string(m.Spec.HTTP2Req.Method), m.Spec.HTTP2Req.Body) {
-			return true
-		}
-		rawURL := m.Spec.HTTP2Req.URL
-		if q := strings.IndexByte(rawURL, '?'); q >= 0 {
-			rawURL = rawURL[:q]
-		}
-		for _, seg := range strings.Split(rawURL, "/") {
-			if isAuthCookieSwitchSegment(seg) {
-				return true
-			}
-		}
-		return false
+		method = string(m.Spec.HTTP2Req.Method)
+		rawURL = m.Spec.HTTP2Req.URL
+		body = m.Spec.HTTP2Req.Body
 	default:
-		return false
+		return false, false, ""
 	}
+	last, parent := extractPathSegmentsForSwitch(rawURL, isGRPC)
+	pathSwitch, pathLogout := isAuthCookieSwitchPath(method, last, parent, isGRPC)
+	bodySwitch := !isGRPC && hasCredentialSwitchBody(method, body)
+	if !pathSwitch && !bodySwitch {
+		return false, false, ""
+	}
+	if pathLogout {
+		return true, true, ""
+	}
+	trimmedBody := strings.TrimSpace(body)
+	if trimmedBody != "" {
+		loginKey = models.NormalizeLoginWallHost(host) + "\x00" + strings.ToLower(last) + "\x00" + trimmedBody
+	}
+	return true, false, loginKey
 }
 
-func addMockToLoginWallIndex(idx *models.LoginWallIndex, m *models.Mock, kind models.Kind) {
+func extractCookiePairsForIssuer(hdrs map[string]string, isResp bool) map[string]string {
+	var out map[string]string
+	for k, raw := range hdrs {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if (!isResp && lk != "cookie") || (isResp && lk != "set-cookie") {
+			continue
+		}
+		if isResp {
+			for _, line := range strings.Split(raw, "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				first := line
+				cleared := false
+				if sc := strings.IndexByte(first, ';'); sc >= 0 {
+					for _, attr := range strings.Split(first[sc+1:], ";") {
+						a := strings.ToLower(strings.TrimSpace(attr))
+						if strings.HasPrefix(a, "max-age=") {
+							v := strings.TrimSpace(a[len("max-age="):])
+							if v == "0" || strings.HasPrefix(v, "-") {
+								cleared = true
+								break
+							}
+						}
+					}
+					first = first[:sc]
+				}
+				if cleared {
+					continue
+				}
+				if eq := strings.IndexByte(first, '='); eq > 0 {
+					name := strings.ToLower(strings.TrimSpace(first[:eq]))
+					val := strings.TrimSpace(first[eq+1:])
+					if name != "" && val != "" && !models.IsLoadBalancerCookieName(name) && !models.IsAnalyticsCookieName(name) {
+						if out == nil {
+							out = make(map[string]string, 2)
+						}
+						out[name] = val
+					}
+				}
+			}
+		} else {
+			for _, part := range strings.Split(raw, ";") {
+				part = strings.TrimSpace(part)
+				if eq := strings.IndexByte(part, '='); eq > 0 {
+					name := strings.ToLower(strings.TrimSpace(part[:eq]))
+					val := strings.TrimSpace(part[eq+1:])
+					if name != "" && val != "" && !models.IsLoadBalancerCookieName(name) && !models.IsAnalyticsCookieName(name) {
+						if out == nil {
+							out = make(map[string]string, 2)
+						}
+						out[name] = val
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func addMockToLoginWallIndex(idx *models.LoginWallIndex, issuers *map[string]string, m *models.Mock, kind models.Kind) {
 	host, hdrs, respHdrs, ok := extractMockLoginWallFields(m, kind)
 	if !ok {
 		return
@@ -272,8 +510,54 @@ func addMockToLoginWallIndex(idx *models.LoginWallIndex, m *models.Mock, kind mo
 		}
 	}
 	idx.AddRecording(host, m.Spec.ReqTimestampMock, hdrs, isRedacted)
-	if len(respHdrs) > 0 && !isAuthCookieSwitchMock(m, kind) {
+	if len(respHdrs) == 0 {
+		return
+	}
+	normHost := models.NormalizeLoginWallHost(host)
+	isSwitch, isLogout, loginKey := classifyAuthCookieSwitchMock(m, kind, host)
+	if !isSwitch {
 		idx.AddCookieRenewalResponse(host, hdrs, respHdrs, isRedacted)
+		if issuers != nil && len(*issuers) > 0 {
+			reqC := extractCookiePairsForIssuer(hdrs, false)
+			respC := extractCookiePairsForIssuer(respHdrs, true)
+			for name, outVal := range respC {
+				if inVal, ok := reqC[name]; ok {
+					if iss, found := (*issuers)[normHost+"\x00"+name+"\x00"+inVal]; found {
+						(*issuers)[normHost+"\x00"+name+"\x00"+outVal] = iss
+					}
+				}
+			}
+		}
+		return
+	}
+	if isLogout {
+		return
+	}
+	respC := extractCookiePairsForIssuer(respHdrs, true)
+	if loginKey != "" && len(respC) > 0 {
+		sameUser := false
+		if issuers != nil && len(*issuers) > 0 {
+			reqC := extractCookiePairsForIssuer(hdrs, false)
+			for name := range respC {
+				if inVal, ok := reqC[name]; ok {
+					if iss, found := (*issuers)[normHost+"\x00"+name+"\x00"+inVal]; found && iss == loginKey {
+						sameUser = true
+						break
+					}
+				}
+			}
+		}
+		if sameUser {
+			idx.AddCookieRenewalResponse(host, hdrs, respHdrs, isRedacted)
+		}
+		if issuers != nil {
+			if *issuers == nil {
+				*issuers = make(map[string]string, 4)
+			}
+			for name, outVal := range respC {
+				(*issuers)[normHost+"\x00"+name+"\x00"+outVal] = loginKey
+			}
+		}
 	}
 }
 
@@ -311,6 +595,7 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 	}
 
 	idx := models.NewLoginWallIndex(sched)
+	var issuers map[string]string
 	whole := false
 
 	// Prefer RangeAllRecordedSet (covers both resident and disk-spilled sets).
@@ -323,7 +608,7 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 			if lerr != nil || mk == nil || mk.Kind != kind {
 				return true
 			}
-			addMockToLoginWallIndex(idx, mk, kind)
+			addMockToLoginWallIndex(idx, &issuers, mk, kind)
 			return true
 		})
 		return err == nil && ok
@@ -337,7 +622,7 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 			if lerr != nil || mk == nil {
 				return true
 			}
-			addMockToLoginWallIndex(idx, mk, kind)
+			addMockToLoginWallIndex(idx, &issuers, mk, kind)
 			return true
 		})
 		return err == nil && ok
@@ -352,20 +637,20 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 	if !whole {
 		for _, pool := range fallbackPools {
 			for _, mk := range pool {
-				addMockToLoginWallIndex(idx, mk, kind)
+				addMockToLoginWallIndex(idx, &issuers, mk, kind)
 			}
 		}
 		if db != nil {
 			if consumed, ok := ConsumedInCallView(db); ok {
 				for _, mk := range consumed {
-					addMockToLoginWallIndex(idx, mk, kind)
+					addMockToLoginWallIndex(idx, &issuers, mk, kind)
 				}
 			}
 		}
 		if root != nil && root != db {
 			if consumed, ok := ConsumedInCallView(root); ok {
 				for _, mk := range consumed {
-					addMockToLoginWallIndex(idx, mk, kind)
+					addMockToLoginWallIndex(idx, &issuers, mk, kind)
 				}
 			}
 		}
@@ -375,7 +660,13 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 
 	idx.Finalize()
 	if cache != nil && hasGen && KeptGeneration(gen) {
-		cache.set(cacheKey, idx)
+		curGen, curOK := RecordedSetGenOf(db)
+		if (!curOK || curGen == 0) && root != nil && root != db {
+			curGen, curOK = RecordedSetGenOf(root)
+		}
+		if !curOK || curGen == 0 || curGen == gen {
+			cache.set(cacheKey, idx)
+		}
 	}
 	return idx
 }

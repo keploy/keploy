@@ -592,6 +592,15 @@ func parseSetCookiePairs(raw string) map[string]string {
 		}
 		first := entry
 		if sc := strings.IndexByte(first, ';'); sc >= 0 {
+			for _, attr := range strings.Split(first[sc+1:], ";") {
+				a := strings.ToLower(strings.TrimSpace(attr))
+				if strings.HasPrefix(a, "max-age=") {
+					v := strings.TrimSpace(a[len("max-age="):])
+					if v == "0" || strings.HasPrefix(v, "-") {
+						return
+					}
+				}
+			}
 			first = first[:sc]
 		}
 		eq := strings.IndexByte(first, '=')
