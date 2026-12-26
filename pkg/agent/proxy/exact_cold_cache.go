@@ -191,11 +191,23 @@ type coldCacheShared struct {
 
 	indexBuilds atomic.Int64
 
-	statsMu     sync.Mutex
-	servedNames map[string]struct{}
-	noticeSeen  map[coldNoticeKey]struct{}
-	notices     []models.ColdCacheNotice
+	statsMu       sync.Mutex
+	servedNames   map[string]struct{}
+	noticeSeen    map[coldNoticeKey]struct{}
+	notices       []models.ColdCacheNotice
+	crossTestSeen map[coldCrossTestKey]struct{}
+	crossTest     []models.ColdCacheNotice
 }
+
+type coldCrossTestKey struct {
+	servingTest string
+	kind        models.Kind
+	callShape   string
+	ownerTest   string
+	mockName    string
+}
+
+const maxColdCacheCrossTest = 4096
 
 func newColdCacheShared() *coldCacheShared {
 	s := &coldCacheShared{}
@@ -237,6 +249,8 @@ func (s *coldCacheShared) dropStats() {
 	s.servedNames = nil
 	s.noticeSeen = nil
 	s.notices = nil
+	s.crossTestSeen = nil
+	s.crossTest = nil
 	s.statsMu.Unlock()
 }
 
@@ -1495,9 +1509,34 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 
 // RecordColdCacheRead implements integrations.ColdCacheReadRecorder on
 // MockManager. It adds mockName to the unbounded --remove-unused-mocks keep
-// set without counting it as consumed, and records at most one notice per
+// set without counting it as consumed, records per-test cross-test hits when
+// another test's recording answered a call, and records at most one notice per
 // (kind, callShape) up to maxColdCacheNotices.
 func (m *MockManager) RecordColdCacheRead(kind models.Kind, callShape, ownerTest, mockName string) bool {
+	if m == nil {
+		return false
+	}
+	return m.recordColdCacheReadFor(m.exactView(), "", kind, callShape, ownerTest, mockName)
+}
+
+func (m *MockManager) resolveColdCacheServingTest(v *exactView, overrideOpenTest string) string {
+	if overrideOpenTest != "" {
+		return overrideOpenTest
+	}
+	if v != nil && v.test != "" {
+		return v.test
+	}
+	if m.exact.matching.Load() && m.scopeIsOpen() {
+		if cfg := m.coldCache.cfg.Load(); cfg != nil {
+			if openTest, _ := m.scopeColdCacheIdentity(cfg); openTest != "" {
+				return openTest
+			}
+		}
+	}
+	return ""
+}
+
+func (m *MockManager) recordColdCacheReadFor(v *exactView, overrideOpenTest string, kind models.Kind, callShape, ownerTest, mockName string) bool {
 	if m == nil || m.closed.Load() || (callShape == "" && mockName == "") {
 		return false
 	}
@@ -1505,6 +1544,7 @@ func (m *MockManager) RecordColdCacheRead(kind models.Kind, callShape, ownerTest
 	if s == nil {
 		return false
 	}
+	servingTest := m.resolveColdCacheServingTest(v, overrideOpenTest)
 	s.statsMu.Lock()
 	defer s.statsMu.Unlock()
 	if mockName != "" {
@@ -1512,6 +1552,29 @@ func (m *MockManager) RecordColdCacheRead(kind models.Kind, callShape, ownerTest
 			s.servedNames = make(map[string]struct{})
 		}
 		s.servedNames[mockName] = struct{}{}
+	}
+	if servingTest != "" && ownerTest != "" && ownerTest != integrations.ColdCacheBetweenTests && ownerTest != servingTest {
+		ck := coldCrossTestKey{
+			servingTest: servingTest,
+			kind:        kind,
+			callShape:   callShape,
+			ownerTest:   ownerTest,
+			mockName:    mockName,
+		}
+		if _, dup := s.crossTestSeen[ck]; !dup && len(s.crossTest) < maxColdCacheCrossTest {
+			if s.crossTestSeen == nil {
+				s.crossTestSeen = make(map[coldCrossTestKey]struct{})
+			}
+			s.crossTestSeen[ck] = struct{}{}
+			s.crossTest = append(s.crossTest, models.ColdCacheNotice{
+				Kind:        kind,
+				CallShape:   callShape,
+				OwnerTest:   ownerTest,
+				ServingTest: servingTest,
+				MockName:    mockName,
+				Message:     integrations.FormatColdCacheReadMessage(ownerTest),
+			})
+		}
 	}
 	if callShape == "" {
 		return false
@@ -1528,13 +1591,39 @@ func (m *MockManager) RecordColdCacheRead(kind models.Kind, callShape, ownerTest
 	}
 	s.noticeSeen[nk] = struct{}{}
 	s.notices = append(s.notices, models.ColdCacheNotice{
-		Kind:      kind,
-		CallShape: callShape,
-		OwnerTest: ownerTest,
-		MockName:  mockName,
-		Message:   integrations.FormatColdCacheReadMessage(ownerTest),
+		Kind:        kind,
+		CallShape:   callShape,
+		OwnerTest:   ownerTest,
+		ServingTest: servingTest,
+		MockName:    mockName,
+		Message:     integrations.FormatColdCacheReadMessage(ownerTest),
 	})
 	return true
+}
+
+// ColdCacheCrossTestHits returns a snapshot of per-test cross-test cold-cache
+// READ hits recorded in the current set.
+func (m *MockManager) ColdCacheCrossTestHits() []models.ColdCacheNotice {
+	if m == nil {
+		return nil
+	}
+	s := m.coldCache.shared.Load()
+	if s == nil {
+		return nil
+	}
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	if len(s.crossTest) == 0 {
+		return nil
+	}
+	return append([]models.ColdCacheNotice(nil), s.crossTest...)
+}
+
+func (m *MockManager) recordColdCacheReadScoped(openTest string, kind models.Kind, callShape, ownerTest, mockName string) bool {
+	if m == nil {
+		return false
+	}
+	return m.recordColdCacheReadFor(m.exactView(), openTest, kind, callShape, ownerTest, mockName)
 }
 
 // ColdCacheStats returns a deterministic snapshot of all recording names that
@@ -1641,13 +1730,39 @@ func (h *heldScope) ColdCacheReadPool(kind models.Kind, keys []string) (integrat
 	return set, true
 }
 
+// coldCacheView resolves the exact test view for a heldScope cold-cache
+// attribution: prefer the round's active readIn view, then the held test's
+// heldIn view, falling back to the manager's current exactView.
+func (h *heldScope) coldCacheView() *exactView {
+	if h == nil {
+		return nil
+	}
+	if h.g.readIn != nil {
+		return h.g.readIn
+	}
+	if h.heldIn != nil {
+		return h.heldIn
+	}
+	if h.MockManager != nil {
+		return h.MockManager.exactView()
+	}
+	return nil
+}
+
 // RecordColdCacheRead on heldScope returns false immediately when the staging
 // has moved so a late call never attaches a notice or keep-name to the next set.
 func (h *heldScope) RecordColdCacheRead(kind models.Kind, callShape, ownerTest, mockName string) bool {
-	if h == nil || h.MockManager == nil || h.moved() {
+	if h == nil || h.MockManager == nil || h.moved() || h.g.moved != "" {
 		return false
 	}
-	return h.MockManager.RecordColdCacheRead(kind, callShape, ownerTest, mockName)
+	return h.MockManager.recordColdCacheReadFor(h.coldCacheView(), "", kind, callShape, ownerTest, mockName)
+}
+
+func (h *heldScope) recordColdCacheReadScoped(openTest string, kind models.Kind, callShape, ownerTest, mockName string) bool {
+	if h == nil || h.MockManager == nil || h.moved() || h.g.moved != "" {
+		return false
+	}
+	return h.MockManager.recordColdCacheReadFor(h.coldCacheView(), openTest, kind, callShape, ownerTest, mockName)
 }
 
 // ColdCacheReadPool on roundScope guards against lookups after the round moved.
@@ -1662,16 +1777,46 @@ func (s *roundScope) ColdCacheReadPool(kind models.Kind, keys []string) (integra
 	return set, true
 }
 
+func (s *roundScope) coldCacheView() *exactView {
+	if s == nil {
+		return nil
+	}
+	if s.g.readIn != nil {
+		return s.g.readIn
+	}
+	if s.MockManager != nil {
+		return s.MockManager.exactView()
+	}
+	return nil
+}
+
 // RecordColdCacheRead on roundScope guards against recording after the round moved.
 func (s *roundScope) RecordColdCacheRead(kind models.Kind, callShape, ownerTest, mockName string) bool {
 	if s == nil || s.MockManager == nil || s.g.moved != "" {
 		return false
 	}
-	return s.MockManager.RecordColdCacheRead(kind, callShape, ownerTest, mockName)
+	return s.MockManager.recordColdCacheReadFor(s.coldCacheView(), "", kind, callShape, ownerTest, mockName)
 }
+
+func (s *roundScope) recordColdCacheReadScoped(openTest string, kind models.Kind, callShape, ownerTest, mockName string) bool {
+	if s == nil || s.MockManager == nil || s.g.moved != "" {
+		return false
+	}
+	return s.MockManager.recordColdCacheReadFor(s.coldCacheView(), openTest, kind, callShape, ownerTest, mockName)
+}
+
+var (
+	_ scopedColdCacheRecorder = (*MockManager)(nil)
+	_ scopedColdCacheRecorder = (*roundScope)(nil)
+	_ scopedColdCacheRecorder = (*heldScope)(nil)
+)
 
 type scopedColdCacheReader interface {
 	coldCachePoolScoped(kind models.Kind, keys []string, openTest, processKey string, skipNames map[string]struct{}) (integrations.ColdCacheSet, bool)
+}
+
+type scopedColdCacheRecorder interface {
+	recordColdCacheReadScoped(openTest string, kind models.Kind, callShape, ownerTest, mockName string) bool
 }
 
 func (m *MockManager) coldCachePoolScoped(kind models.Kind, keys []string, openTest, processKey string, skipNames map[string]struct{}) (integrations.ColdCacheSet, bool) {

@@ -1239,6 +1239,11 @@ func (a *Agent) withColdCacheStats(stats models.MockStats) models.MockStats {
 	stats.ColdCacheCounted = true
 	stats.ColdCacheServed = served
 	stats.ColdCacheNotices = notices
+	if xr, ok := a.Proxy.(coreAgent.ColdCacheCrossTestReader); ok {
+		if hits, xerr := xr.ColdCacheCrossTestHits(); xerr == nil && len(hits) > 0 {
+			stats.ColdCacheCrossTest = hits
+		}
+	}
 	return stats
 }
 
