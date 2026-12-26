@@ -884,68 +884,96 @@ func TestStrictHTTP_NoonWriteColumnVerdictsAndRedactedQueryGuard(t *testing.T) {
 		dm2 := recDay.Add(-48 * time.Hour).Format("2006-01-02")
 		h := httpint.New(zap.NewNop())
 
-		// 14 outside GET 2-segment path mocks + 3 own GET 2-segment path mocks
-		// puts segCountBucket("GET", 2) at 17 (> 16 equalLeafIndexMinBucket),
-		// while exactBucket for each path has 1 (<= 16). Equal-leaf scoring
-		// must normalize across both buckets so recorded order serves n0, n-1, n-2.
-		var outMocks []*models.Mock
-		outNames := make([]string, 0, 14)
-		for i := 0; i < 14; i++ {
-			d := recDay.Add(time.Duration(i%7) * 24 * time.Hour).Format("2006-01-02")
-			name := fmt.Sprintf("r74-out-%d", i)
-			m := makeDynHTTPMock(name, http.MethodGet, "127.0.0.1:19090",
-				fmt.Sprintf("/f_httppath_iso_r2_same_id_read_out/%s?request_id=00000000-0000-4000-8000-%012d", d, i+1),
-				"", "", fmt.Sprintf(`{"row":"n%d"}`, i%7), recDay.Add(-10*time.Minute+time.Duration(i)*time.Millisecond))
-			m.TestModeInfo.IsFiltered = true
-			m.TestModeInfo.Lifetime = models.LifetimePerTest
-			outMocks = append(outMocks, m)
-			outNames = append(outNames, name)
-		}
-		ownMocks := []*models.Mock{
-			makeDynHTTPMock("r74-own-0", http.MethodGet, "127.0.0.1:19090",
-				"/f_httppath_z_d3_same_id_read_in/"+d0+"?request_id=11111111-1111-4111-8111-111111111111",
-				"", "", `{"row":"n0"}`, recDay.Add(1*time.Millisecond)),
-			makeDynHTTPMock("r74-own-1", http.MethodGet, "127.0.0.1:19090",
-				"/f_httppath_z_d3_same_id_read_in/"+dm1+"?request_id=22222222-2222-4222-8222-222222222222",
-				"", "", `{"row":"n-1"}`, recDay.Add(2*time.Millisecond)),
-			makeDynHTTPMock("r74-own-2", http.MethodGet, "127.0.0.1:19090",
-				"/f_httppath_z_d3_same_id_read_in/"+dm2+"?request_id=33333333-3333-4333-8333-333333333333",
-				"", "", `{"row":"n-2"}`, recDay.Add(3*time.Millisecond)),
-		}
-		allMocks := append(append([]*models.Mock(nil), outMocks...), ownMocks...)
-		mm := NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
-		mm.SetExactMatching(true)
-		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
-		wireRecordedAllForTest(mm, allMocks)
-		mm.SetMocksWithWindow(allMocks, nil, models.BaseTime, recDay.Add(time.Hour))
-		mm.SeedRecordedWindows([]models.TestWindow{
-			{TestCase: "tc-r74", Start: recDay, End: recDay.Add(10 * time.Second)},
-		})
-		mm.ServeExactTest("tc-r74", ownMocks)
-		mm.ServeExactWorker(outNames)
-		p := &Proxy{logger: zap.NewNop()}
-		p.setMockManager(mm)
-		p.SetInboundTestRequest(&models.TestRequest{
-			Test: "tc-r74",
-			Parts: []models.TestRequestPart{{
-				Name:     "url",
-				Recorded: "/ask?row=httppath.z.d3_same_id_read_in&at=" + d0 + "T20:00:00Z",
-				Sent:     "/ask?row=httppath.z.d3_same_id_read_in&at=" + d0 + "T20:00:00Z",
-			}},
-		})
-
-		for _, call := range []struct {
-			day, uuid, want string
+		// Exercise both sides of the equalLeafIndexMinBucket=16 threshold:
+		// 13 vs 14 outside reads (segBucket 16 vs 17), and 16 vs 17 recordings
+		// on the same path (exactBucket 16 vs 17 so the two lists switch sides).
+		for _, tc := range []struct {
+			name        string
+			outsideN    int
+			samePathDup int
 		}{
-			{d0, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1", `{"row":"n0"}`},
-			{dm1, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2", `{"row":"n-1"}`},
-			{dm2, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3", `{"row":"n-2"}`},
+			{"out13_seg16", 13, 1},
+			{"out14_seg17", 14, 1},
+			{"same16_exact16", 0, 16},
+			{"same17_exact17", 0, 17},
 		} {
-			raw := makeRawReq(http.MethodGet, "127.0.0.1:19090", "/f_httppath_z_d3_same_id_read_in/"+call.day+"?request_id="+call.uuid, "", "", nil)
-			if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusOK || b != call.want {
-				t.Fatalf("row74 day %s: got %d %q, want 200 %s", call.day, st, b, call.want)
-			}
+			t.Run(tc.name, func(t *testing.T) {
+				var outMocks []*models.Mock
+				outNames := make([]string, 0, tc.outsideN)
+				for i := 0; i < tc.outsideN; i++ {
+					d := recDay.Add(time.Duration(i%7) * 24 * time.Hour).Format("2006-01-02")
+					name := fmt.Sprintf("r74-%s-out-%d", tc.name, i)
+					m := makeDynHTTPMock(name, http.MethodGet, "127.0.0.1:19090",
+						fmt.Sprintf("/f_httppath_iso_r2_same_id_read_out/%s?request_id=00000000-0000-4000-8000-%012d", d, i+1),
+						"", "", fmt.Sprintf(`{"row":"n%d"}`, i%7), recDay.Add(-10*time.Minute+time.Duration(i)*time.Millisecond))
+					m.TestModeInfo.IsFiltered = true
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					outMocks = append(outMocks, m)
+					outNames = append(outNames, name)
+				}
+				var ownMocks []*models.Mock
+				for i := 0; i < tc.samePathDup; i++ {
+					ownMocks = append(ownMocks, makeDynHTTPMock(fmt.Sprintf("r74-%s-own-0-%d", tc.name, i), http.MethodGet, "127.0.0.1:19090",
+						fmt.Sprintf("/f_httppath_z_d3_same_id_read_in/%s?request_id=%s", d0, deterministicTestUUIDv4("r74-rec0-"+tc.name, i+1)),
+						"", "", fmt.Sprintf(`{"row":"n0","i":%d}`, i), recDay.Add(time.Duration(i+1)*time.Millisecond)))
+				}
+				baseTS := recDay.Add(time.Duration(tc.samePathDup+1) * time.Millisecond)
+				ownMocks = append(ownMocks,
+					makeDynHTTPMock(fmt.Sprintf("r74-%s-own-1", tc.name), http.MethodGet, "127.0.0.1:19090",
+						"/f_httppath_z_d3_same_id_read_in/"+dm1+"?request_id="+deterministicTestUUIDv4("r74-rec1-"+tc.name, 1),
+						"", "", `{"row":"n-1"}`, baseTS),
+					makeDynHTTPMock(fmt.Sprintf("r74-%s-own-2", tc.name), http.MethodGet, "127.0.0.1:19090",
+						"/f_httppath_z_d3_same_id_read_in/"+dm2+"?request_id="+deterministicTestUUIDv4("r74-rec2-"+tc.name, 1),
+						"", "", `{"row":"n-2"}`, baseTS.Add(time.Millisecond)),
+				)
+				allMocks := append(append([]*models.Mock(nil), outMocks...), ownMocks...)
+				for _, m := range allMocks {
+					m.TestModeInfo.IsFiltered = true
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+				}
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+				wireRecordedAllForTest(mm, allMocks)
+				mm.SetMocksWithWindow(allMocks, nil, models.BaseTime, recDay.Add(time.Hour))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-r74-" + tc.name, Start: recDay, End: recDay.Add(10 * time.Second)},
+				})
+				mm.ServeExactTest("tc-r74-"+tc.name, ownMocks)
+				if len(outNames) > 0 {
+					mm.ServeExactWorker(outNames)
+				}
+				p := &Proxy{logger: zap.NewNop()}
+				p.setMockManager(mm)
+				p.SetInboundTestRequest(&models.TestRequest{
+					Test: "tc-r74-" + tc.name,
+					Parts: []models.TestRequestPart{{
+						Name:     "url",
+						Recorded: "/ask?row=httppath.z.d3_same_id_read_in&at=" + d0 + "T20:00:00Z",
+						Sent:     "/ask?row=httppath.z.d3_same_id_read_in&at=" + d0 + "T20:00:00Z",
+					}},
+				})
+
+				for i := 0; i < tc.samePathDup; i++ {
+					raw := makeRawReq(http.MethodGet, "127.0.0.1:19090", fmt.Sprintf("/f_httppath_z_d3_same_id_read_in/%s?request_id=%s", d0, deterministicTestUUIDv4("r74-live0-"+tc.name, i+1)), "", "", nil)
+					st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+					if st != http.StatusOK || !strings.Contains(b, `"row":"n0"`) {
+						t.Fatalf("%s call d0[%d]: got %d %q, want 200 n0", tc.name, i, st, b)
+					}
+				}
+				for _, call := range []struct {
+					day, uuid, want string
+				}{
+					{dm1, deterministicTestUUIDv4("r74-live1-"+tc.name, 1), `{"row":"n-1"}`},
+					{dm2, deterministicTestUUIDv4("r74-live2-"+tc.name, 1), `{"row":"n-2"}`},
+				} {
+					raw := makeRawReq(http.MethodGet, "127.0.0.1:19090", "/f_httppath_z_d3_same_id_read_in/"+call.day+"?request_id="+call.uuid, "", "", nil)
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusOK || b != call.want {
+						t.Fatalf("%s day %s: got %d %q, want 200 %s", tc.name, call.day, st, b, call.want)
+					}
+				}
+			})
 		}
 	})
 }
