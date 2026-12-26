@@ -2316,13 +2316,16 @@ func mysqlCandidateEqualAndDateStats(
 				if k < len(fnames.litCols) {
 					colName = fnames.litCols[k]
 				}
-				if computeOverlap && !jsonEq && !integrations.IsOutsideTest(mockDb) && len(recShape.literals[k]) <= 65536 && len(liveShape.literals[k]) <= 65536 &&
-					!mysqlValueLooksLikeClockDateOrTime(liveShape.literals[k]) && !mysqlValueLooksLikeClockDateOrTime(recShape.literals[k]) &&
-					!isMySQLMeasuredEqualLeaf(colName, liveShape.literals[k]) && !isMySQLMeasuredEqualLeaf(colName, recShape.literals[k]) {
-					if autoLearnHasWordDelimiter(strings.TrimSpace(recShape.literals[k])) || autoLearnHasWordDelimiter(strings.TrimSpace(liveShape.literals[k])) {
+				recLit := unquoteSQLLiteral(recShape.literals[k])
+				liveLit := unquoteSQLLiteral(liveShape.literals[k])
+				if computeOverlap && !jsonEq && !integrations.IsOutsideTest(mockDb) && len(recLit) <= 65536 && len(liveLit) <= 65536 &&
+					(!isAutoLearnUUID36(strings.TrimSpace(recLit)) || !isAutoLearnUUID36(strings.TrimSpace(liveLit))) &&
+					!mysqlValueLooksLikeClockDateOrTime(liveLit) && !mysqlValueLooksLikeClockDateOrTime(recLit) &&
+					!isMySQLMeasuredEqualLeaf(colName, liveLit) && !isMySQLMeasuredEqualLeaf(colName, recLit) {
+					if autoLearnHasWordDelimiter(strings.TrimSpace(recLit)) || autoLearnHasWordDelimiter(strings.TrimSpace(liveLit)) {
 						overlapScorable = true
 					}
-					sameFieldOverlap += autoLearnPairOverlapScore(recShape.literals[k], liveShape.literals[k])
+					sameFieldOverlap += autoLearnPairOverlapScore(recLit, liveLit)
 				}
 			}
 		}

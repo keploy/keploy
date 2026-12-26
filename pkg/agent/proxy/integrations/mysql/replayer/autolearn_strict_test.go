@@ -3333,3 +3333,189 @@ func TestMySQLAutoLearn_MarkedOverlapNoEarlyReturnOnWarmIndexOrFiveCands(t *test
 		}
 	})
 }
+
+func TestMySQLAutoLearn_LongMarkedPayloadClockShiftNoSwap(t *testing.T) {
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+	recAt := now.Add(-24 * time.Hour)
+	winStart := recAt.Add(-time.Second)
+	winEnd := recAt.Add(time.Minute)
+	defaultEng := replayer.NoiseEngineForTest(false, false)
+
+	mkJobJSON := func(uuidSuffix int, day string) string {
+		return fmt.Sprintf(
+			`{"jobId":"11111111-1111-4111-8111-%012d","day":"%s","kind":"daily","region":"us-east-1","source":"scheduler","pipeline":"nightly-summary-report","format":"parquet"}`,
+			uuidSuffix, day,
+		)
+	}
+	mkLiveJobJSON := func(uuidSuffix int, day string) string {
+		return fmt.Sprintf(
+			`{"jobId":"99999999-9999-4999-8999-%012d","day":"%s","kind":"daily","region":"us-east-1","source":"scheduler","pipeline":"nightly-summary-report","format":"parquet"}`,
+			uuidSuffix, day,
+		)
+	}
+
+	t.Run("prepared_2day_long_json_payload_clock_plus1", func(t *testing.T) {
+		sqlText := "INSERT INTO report_jobs (payload) VALUES (?)"
+		day0 := recAt.Add(-24 * time.Hour).Format("2006-01-02")
+		day1 := recAt.Format("2006-01-02")
+		day2 := now.Format("2006-01-02")
+
+		m1 := mkAutoLearnExecMockWithAuth("m-job-1", sqlText, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: mkJobJSON(1, day0)}}, 101, recAt, "shop", "root")
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.stmt.params.0": {}}
+		m2 := mkAutoLearnExecMockWithAuth("m-job-2", sqlText, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: mkJobJSON(2, day1)}}, 102, recAt.Add(time.Second), "shop", "root")
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.stmt.params.0": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-job-prep-2d", []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, winStart, winEnd)
+
+		for i, want := range []struct {
+			day string
+			id  uint64
+		}{{day1, 101}, {day2, 102}} {
+			req, dctx := mkAutoLearnExecLiveWithAuth(1, sqlText, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: mkLiveJobJSON(i+1, want.day)}}, "shop", "root")
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok {
+				t.Fatalf("call %d (%s): must be served (ok=%v err=%v miss=%s)", i+1, want.day, ok, err, miss)
+			}
+			if got := okRowsOf(resp); got != want.id {
+				t.Fatalf("call %d (%s): got id=%d, want %d (recorded order)", i+1, want.day, got, want.id)
+			}
+		}
+	})
+
+	t.Run("prepared_7day_long_json_payload_clock_plus1", func(t *testing.T) {
+		sqlText := "INSERT INTO report_jobs (payload) VALUES (?)"
+		mocks := make([]*models.Mock, 0, 7)
+		for i := 0; i < 7; i++ {
+			day := recAt.AddDate(0, 0, i-6).Format("2006-01-02")
+			m := mkAutoLearnExecMockWithAuth(fmt.Sprintf("m-job7-%d", i+1), sqlText, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: mkJobJSON(i+1, day)}}, uint64(101+i), recAt.Add(time.Duration(i)*time.Second), "shop", "root")
+			m.Spec.ReqBodyNoise = map[string][]string{"body.stmt.params.0": {}}
+			mocks = append(mocks, m)
+		}
+		mm := makeFilledExactMySQLManager(t, "tc-job-prep-7d", mocks, mocks, winStart, winEnd)
+
+		for i := 0; i < 7; i++ {
+			liveDay := recAt.AddDate(0, 0, i-5).Format("2006-01-02")
+			req, dctx := mkAutoLearnExecLiveWithAuth(1, sqlText, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: mkLiveJobJSON(i+1, liveDay)}}, "shop", "root")
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok {
+				t.Fatalf("7day call %d (%s): must be served (ok=%v err=%v miss=%s)", i+1, liveDay, ok, err, miss)
+			}
+			if got := okRowsOf(resp); got != uint64(101+i) {
+				t.Fatalf("7day call %d (%s): got id=%d, want %d (recorded order)", i+1, liveDay, got, 101+i)
+			}
+		}
+	})
+
+	t.Run("inline_2day_long_json_payload_clock_plus1", func(t *testing.T) {
+		day0 := recAt.Add(-24 * time.Hour).Format("2006-01-02")
+		day1 := recAt.Format("2006-01-02")
+		day2 := now.Format("2006-01-02")
+
+		m1 := mkAutoLearnQueryMock("m-ijob-1", fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkJobJSON(1, day0)), 101, recAt)
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		m2 := mkAutoLearnQueryMock("m-ijob-2", fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkJobJSON(2, day1)), 102, recAt.Add(time.Second))
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-job-inline-2d", []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, winStart, winEnd)
+
+		for i, want := range []struct {
+			day string
+			id  uint64
+		}{{day1, 101}, {day2, 102}} {
+			req, dctx := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkLiveJobJSON(i+1, want.day)))
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok {
+				t.Fatalf("inline call %d (%s): must be served (ok=%v err=%v miss=%s)", i+1, want.day, ok, err, miss)
+			}
+			if got := okRowsOf(resp); got != want.id {
+				t.Fatalf("inline call %d (%s): got id=%d, want %d (recorded order)", i+1, want.day, got, want.id)
+			}
+		}
+	})
+
+	t.Run("inline_warm_index_32_long_json_payload_clock_plus1", func(t *testing.T) {
+		day0 := recAt.Add(-24 * time.Hour).Format("2006-01-02")
+		day1 := recAt.Format("2006-01-02")
+		day2 := now.Format("2006-01-02")
+
+		mocks := make([]*models.Mock, 0, 35)
+		for i := 0; i < 32; i++ {
+			q := fmt.Sprintf("INSERT INTO audit_pad(req_id) VALUES ('11111111-1111-4111-8111-%012d')", i+1)
+			mocks = append(mocks, mkAutoLearnQueryMock(fmt.Sprintf("m-wpad-%d", i+1), q, uint64(1000+i), recAt.Add(time.Duration(i)*time.Millisecond)))
+		}
+		m1 := mkAutoLearnQueryMock("m-wjob-1", fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkJobJSON(1, day0)), 101, recAt.Add(time.Second))
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		m2 := mkAutoLearnQueryMock("m-wjob-2", fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkJobJSON(2, day1)), 102, recAt.Add(2*time.Second))
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mocks = append(mocks, m1, m2)
+		mm := makeFilledExactMySQLManager(t, "tc-job-warm-2d", mocks, mocks, winStart, winEnd)
+
+		warmReq, warmDctx := mkAutoLearnQueryLive("INSERT INTO audit_pad(req_id) VALUES ('99999999-9999-4999-8999-000000000001')")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), warmReq, mm, warmDctx, defaultEng); err != nil || !ok {
+			t.Fatalf("warm-up call must be served (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+
+		for i, want := range []struct {
+			day string
+			id  uint64
+		}{{day1, 101}, {day2, 102}} {
+			req, dctx := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO report_jobs (payload) VALUES ('%s')", mkLiveJobJSON(i+1, want.day)))
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok {
+				t.Fatalf("warm inline call %d (%s): must be served (ok=%v err=%v miss=%s)", i+1, want.day, ok, err, miss)
+			}
+			if got := okRowsOf(resp); got != want.id {
+				t.Fatalf("warm inline call %d (%s): got id=%d, want %d (recorded order)", i+1, want.day, got, want.id)
+			}
+		}
+	})
+
+	t.Run("inline_long_prose_with_date_and_time_clock_plus1", func(t *testing.T) {
+		day0 := recAt.Add(-24 * time.Hour).Format("2006-01-02")
+		day1 := recAt.Format("2006-01-02")
+		day2 := now.Format("2006-01-02")
+
+		mkProse := func(prefix string, idx int, day, hhmmss string) string {
+			return fmt.Sprintf(
+				"Daily summary report for %s at %s region=us-east-1 source=scheduler pipeline=nightly-summary-report format=parquet trace=%s-%012d",
+				day, hhmmss, prefix, idx,
+			)
+		}
+		m1 := mkAutoLearnQueryMock("m-prose-1", fmt.Sprintf("INSERT INTO report_notes (msg) VALUES ('%s')", mkProse("11111111-1111-4111-8111", 1, day0, "10:31:05")), 201, recAt)
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		m2 := mkAutoLearnQueryMock("m-prose-2", fmt.Sprintf("INSERT INTO report_notes (msg) VALUES ('%s')", mkProse("11111111-1111-4111-8111", 2, day1, "10:31:06")), 202, recAt.Add(time.Second))
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-prose-clock-2d", []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, winStart, winEnd)
+
+		for i, want := range []struct {
+			day    string
+			hhmmss string
+			id     uint64
+		}{{day1, "10:31:06", 201}, {day2, "10:31:07", 202}} {
+			req, dctx := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO report_notes (msg) VALUES ('%s')", mkProse("99999999-9999-4999-8999", i+1, want.day, want.hhmmss)))
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok {
+				t.Fatalf("prose call %d (%s): must be served (ok=%v err=%v miss=%s)", i+1, want.day, ok, err, miss)
+			}
+			if got := okRowsOf(resp); got != want.id {
+				t.Fatalf("prose call %d (%s): got id=%d, want %d (recorded order)", i+1, want.day, got, want.id)
+			}
+		}
+	})
+
+	t.Run("inline_marked_uuid_plus_date_stays_in_order", func(t *testing.T) {
+		day0 := recAt.Format("2006-01-02")
+		day1 := now.Format("2006-01-02")
+		m1 := mkAutoLearnQueryMock("m-iuuid-1", fmt.Sprintf("INSERT INTO orders(req_id, order_date) VALUES ('11111111-1111-4111-8111-000000000001', '%s')", day0), 301, recAt)
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}, "body.query.literals.1": {}}
+		m2 := mkAutoLearnQueryMock("m-iuuid-2", fmt.Sprintf("INSERT INTO orders(req_id, order_date) VALUES ('11111111-1111-4111-8111-000000000002', '%s')", day0), 302, recAt.Add(time.Second))
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}, "body.query.literals.1": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-inline-uuid-date", []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, winStart, winEnd)
+
+		for i, wantID := range []uint64{301, 302} {
+			req, dctx := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO orders(req_id, order_date) VALUES ('99999999-9999-4999-8999-%012d', '%s')", i+1, day1))
+			resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+			if err != nil || !ok || okRowsOf(resp) != wantID {
+				t.Fatalf("inline uuid+date call %d: got id=%d ok=%v err=%v miss=%s, want %d", i+1, okRowsOf(resp), ok, err, miss, wantID)
+			}
+		}
+	})
+}

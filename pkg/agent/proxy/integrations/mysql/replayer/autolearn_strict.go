@@ -1739,7 +1739,165 @@ type autoLearnCandidate struct {
 	overlapScored bool
 }
 
+func autoLearnIsASCIIAlphaNum(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func autoLearnParseDigits(s string, pos, n int) (int, bool) {
+	if pos < 0 || pos+n > len(s) {
+		return 0, false
+	}
+	v := 0
+	for i := 0; i < n; i++ {
+		c := s[pos+i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int(c-'0')
+	}
+	return v, true
+}
+
+// autoLearnMatchTimeSpan returns the end offset of a clock time starting at
+// pos (HH:MM or HH:MM:SS with optional fractional seconds and Z/+/-HH:MM offset).
+func autoLearnMatchTimeSpan(s string, pos int) (int, bool) {
+	hh, ok := autoLearnParseDigits(s, pos, 2)
+	if !ok || hh > 23 || pos+5 > len(s) || s[pos+2] != ':' {
+		return 0, false
+	}
+	mm, ok := autoLearnParseDigits(s, pos+3, 2)
+	if !ok || mm > 59 {
+		return 0, false
+	}
+	end := pos + 5
+	if end+3 <= len(s) && s[end] == ':' {
+		if ss, ok := autoLearnParseDigits(s, end+1, 2); ok && ss <= 59 {
+			end += 3
+			if end < len(s) && (s[end] == '.' || s[end] == ',') {
+				fracEnd := end + 1
+				for fracEnd < len(s) && s[fracEnd] >= '0' && s[fracEnd] <= '9' {
+					fracEnd++
+				}
+				if fracEnd > end+1 {
+					end = fracEnd
+				}
+			}
+		}
+	}
+	// Optional timezone suffix: Z / z / +HH:MM / -HH:MM / +HHMM / -HHMM
+	if end < len(s) && (s[end] == 'Z' || s[end] == 'z') {
+		if end+1 == len(s) || !autoLearnIsASCIIAlphaNum(s[end+1]) {
+			end++
+		}
+	} else if end+3 <= len(s) && (s[end] == '+' || s[end] == '-') {
+		if tzh, ok := autoLearnParseDigits(s, end+1, 2); ok && tzh <= 23 {
+			if end+6 <= len(s) && s[end+3] == ':' {
+				if tzm, ok := autoLearnParseDigits(s, end+4, 2); ok && tzm <= 59 {
+					end += 6
+				}
+			} else if end+5 <= len(s) {
+				if tzm, ok := autoLearnParseDigits(s, end+3, 2); ok && tzm <= 59 {
+					end += 5
+				}
+			}
+		}
+	}
+	if end < len(s) && autoLearnIsASCIIAlphaNum(s[end]) {
+		return 0, false
+	}
+	return end, true
+}
+
+// autoLearnStripDateTimeSpans replaces embedded calendar dates, year-month
+// tokens, and clock times with spaces so moving-clock values never contribute
+// accidental word or JSON-string overlap when ranking look-alike candidates.
+func autoLearnStripDateTimeSpans(s string) string {
+	hasSep := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '-' || s[i] == '/' || s[i] == ':' {
+			hasSep = true
+			break
+		}
+	}
+	if !hasSep {
+		return s
+	}
+	var b strings.Builder
+	copied := 0
+	n := len(s)
+	for i := 0; i < n; {
+		leftOK := i == 0 || !autoLearnIsASCIIAlphaNum(s[i-1])
+		if leftOK {
+			// YYYY-MM-DD or YYYY/MM/DD (with optional T/space + clock time)
+			if i+10 <= n && (s[i+4] == '-' || s[i+4] == '/') && s[i+7] == s[i+4] {
+				yr, okY := autoLearnParseDigits(s, i, 4)
+				mo, okM := autoLearnParseDigits(s, i+5, 2)
+				dy, okD := autoLearnParseDigits(s, i+8, 2)
+				if okY && okM && okD && yr >= 1900 && yr <= 2199 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 {
+					end := i + 10
+					// Optional time part immediately after 'T', 't', or ' '.
+					if end+6 <= n && (s[end] == 'T' || s[end] == 't' || s[end] == ' ') {
+						if tEnd, ok := autoLearnMatchTimeSpan(s, end+1); ok {
+							end = tEnd
+						}
+					}
+					if end == n || !autoLearnIsASCIIAlphaNum(s[end]) {
+						b.WriteString(s[copied:i])
+						b.WriteByte(' ')
+						i = end
+						copied = i
+						continue
+					}
+				}
+			}
+			// DD-MM-YYYY / MM-DD-YYYY / DD/MM/YYYY / MM/DD/YYYY
+			if i+10 <= n && (s[i+2] == '-' || s[i+2] == '/') && s[i+5] == s[i+2] {
+				p1, ok1 := autoLearnParseDigits(s, i, 2)
+				p2, ok2 := autoLearnParseDigits(s, i+3, 2)
+				yr, okY := autoLearnParseDigits(s, i+6, 4)
+				if ok1 && ok2 && okY && yr >= 1900 && yr <= 2199 &&
+					((p1 >= 1 && p1 <= 12 && p2 >= 1 && p2 <= 31) || (p2 >= 1 && p2 <= 12 && p1 >= 1 && p1 <= 31)) &&
+					(i+10 == n || !autoLearnIsASCIIAlphaNum(s[i+10])) {
+					b.WriteString(s[copied:i])
+					b.WriteByte(' ')
+					i += 10
+					copied = i
+					continue
+				}
+			}
+			// YYYY-MM or YYYY/MM (not followed by another sep+digit)
+			if i+7 <= n && (s[i+4] == '-' || s[i+4] == '/') {
+				yr, okY := autoLearnParseDigits(s, i, 4)
+				mo, okM := autoLearnParseDigits(s, i+5, 2)
+				if okY && okM && yr >= 1900 && yr <= 2199 && mo >= 1 && mo <= 12 &&
+					(i+7 == n || (!autoLearnIsASCIIAlphaNum(s[i+7]) && !(i+8 < n && s[i+7] == s[i+4] && s[i+8] >= '0' && s[i+8] <= '9'))) {
+					b.WriteString(s[copied:i])
+					b.WriteByte(' ')
+					i += 7
+					copied = i
+					continue
+				}
+			}
+			// Standalone clock time HH:MM[:SS[.fff]][Z|+/-HH:MM]
+			if tEnd, ok := autoLearnMatchTimeSpan(s, i); ok {
+				b.WriteString(s[copied:i])
+				b.WriteByte(' ')
+				i = tEnd
+				copied = i
+				continue
+			}
+		}
+		i++
+	}
+	if copied == 0 {
+		return s
+	}
+	b.WriteString(s[copied:])
+	return b.String()
+}
+
 func autoLearnWordCounts(s string) map[string]int {
+	s = autoLearnStripDateTimeSpans(s)
 	counts := make(map[string]int, 16)
 	start := -1
 	for i, r := range s {
@@ -1756,6 +1914,39 @@ func autoLearnWordCounts(s string) map[string]int {
 		counts[s[start:]]++
 	}
 	return counts
+}
+
+func autoLearnJSONScalarEqualForOverlap(key string, av, bv any) bool {
+	if autoLearnScalarEqual(av, bv) {
+		sv := autoLearnDisplayString(av)
+		if sv == "" {
+			return true
+		}
+		if isMySQLMeasuredEqualLeaf(key, sv) || mysqlValueLooksLikeClockDateOrTime(sv) {
+			return false
+		}
+		if as, ok := av.(string); ok {
+			stripped := autoLearnStripDateTimeSpans(as)
+			if stripped != as && len(autoLearnWordCounts(stripped)) == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	as, aOK := av.(string)
+	bs, bOK := bv.(string)
+	if aOK && bOK && as != "" && bs != "" {
+		if isMySQLMeasuredEqualLeaf(key, as) || isMySQLMeasuredEqualLeaf(key, bs) ||
+			mysqlValueLooksLikeClockDateOrTime(as) || mysqlValueLooksLikeClockDateOrTime(bs) {
+			return false
+		}
+		sa := autoLearnStripDateTimeSpans(as)
+		sb := autoLearnStripDateTimeSpans(bs)
+		if (sa != as || sb != bs) && sa == sb && len(autoLearnWordCounts(sa)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func autoLearnCountEqualJSONMembers(a, b any, depth int) int {
@@ -1778,10 +1969,8 @@ func autoLearnCountEqualJSONMembers(a, b any, depth int) int {
 			case map[string]any, []any:
 				score += autoLearnCountEqualJSONMembers(av, bv, depth+1)
 			default:
-				if autoLearnScalarEqual(av, bv) {
-					if sv := autoLearnDisplayString(av); sv == "" || !isMySQLMeasuredEqualLeaf(k, sv) {
-						score++
-					}
+				if autoLearnJSONScalarEqualForOverlap(k, av, bv) {
+					score++
 				}
 			}
 		}
@@ -1801,16 +1990,14 @@ func autoLearnCountEqualJSONMembers(a, b any, depth int) int {
 			case map[string]any, []any:
 				score += autoLearnCountEqualJSONMembers(ax[i], bx[i], depth+1)
 			default:
-				if autoLearnScalarEqual(ax[i], bx[i]) {
-					if sv := autoLearnDisplayString(ax[i]); sv == "" || !isMySQLMeasuredEqualLeaf("", sv) {
-						score++
-					}
+				if autoLearnJSONScalarEqualForOverlap("", ax[i], bx[i]) {
+					score++
 				}
 			}
 		}
 		return score
 	default:
-		if autoLearnScalarEqual(a, b) {
+		if autoLearnJSONScalarEqualForOverlap("", a, b) {
 			return 1
 		}
 		return 0
