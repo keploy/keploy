@@ -232,15 +232,11 @@ func NewOverlapAnswerEvidenceSet(
 	return newOverlapAnswerEvidenceSetWithConfig(ctx, allTests, allCalls, defaultOverlapAnswerPlaceConfig())
 }
 
-func newOverlapAnswerEvidenceSetWithConfig(
-	ctx context.Context,
+func newOverlapAnswerEvidenceSetInit(
 	allTests []*models.TestCase,
 	allCalls []OverlapAnswerEvidenceCallInput,
 	cfg overlapAnswerPlaceConfig,
-) *OverlapAnswerEvidenceSet {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+) (*OverlapAnswerEvidenceSet, [][]int, []bool) {
 	if cfg.minLen <= 0 {
 		cfg.minLen = overlapPlaceMinLenDefault
 	}
@@ -272,15 +268,63 @@ func newOverlapAnswerEvidenceSetWithConfig(
 			s.tests = nil
 			s.calls = nil
 			s.aborted = true
-			return s
+			return s, nil, nil
 		}
 		s.tests[i] = tm
 	}
 
+	return s, make([][]int, len(allCalls)), make([]bool, len(allCalls))
+}
+
+func (s *OverlapAnswerEvidenceSet) ingestHydratedCall(
+	i int,
+	in OverlapAnswerEvidenceCallInput,
+	mk *models.Mock,
+	possible [][]int,
+	doubted []bool,
+) (string, bool) {
+	kind, vals, truncated := extractOverlapPlaceCallKindAndValues(mk)
+	s.totalEntries += len(vals)
+	if s.totalEntries > overlapPlaceMaxTotalEntries {
+		s.tests = nil
+		s.calls = nil
+		s.aborted = true
+		return "", false
+	}
+	valSet := make(map[string]struct{}, len(vals))
+	for _, v := range vals {
+		valSet[v] = struct{}{}
+	}
+	s.calls[i] = overlapPlaceCallMeta{
+		mockIdx:   in.MockIdx,
+		kind:      kind,
+		vals:      vals,
+		valSet:    valSet,
+		fitTests:  in.FitTests,
+		truncated: truncated,
+	}
+	s.callByMk[in.MockIdx] = i
+	possible[i] = in.PossibleTests
+	doubted[i] = in.Doubted
+	return kind, true
+}
+
+func newOverlapAnswerEvidenceSetWithConfig(
+	ctx context.Context,
+	allTests []*models.TestCase,
+	allCalls []OverlapAnswerEvidenceCallInput,
+	cfg overlapAnswerPlaceConfig,
+) *OverlapAnswerEvidenceSet {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s, possible, doubted := newOverlapAnswerEvidenceSetInit(allTests, allCalls, cfg)
+	if s.aborted {
+		return s
+	}
+
 	// Process mocks in bounded chunks so on-disk payloads are never all held
 	// in memory simultaneously.
-	possible := make([][]int, len(allCalls))
-	doubted := make([]bool, len(allCalls))
 	for start := 0; start < len(allCalls); start += overlapPlacePayloadBatchSize {
 		end := start + overlapPlacePayloadBatchSize
 		if end > len(allCalls) {
@@ -298,31 +342,9 @@ func newOverlapAnswerEvidenceSetWithConfig(
 			return s
 		}
 		for i := start; i < end; i++ {
-			in := allCalls[i]
-			mk := resolved[i-start]
-			kind, vals, truncated := extractOverlapPlaceCallKindAndValues(mk)
-			s.totalEntries += len(vals)
-			if s.totalEntries > overlapPlaceMaxTotalEntries {
-				s.tests = nil
-				s.calls = nil
-				s.aborted = true
+			if _, ok := s.ingestHydratedCall(i, allCalls[i], resolved[i-start], possible, doubted); !ok {
 				return s
 			}
-			valSet := make(map[string]struct{}, len(vals))
-			for _, v := range vals {
-				valSet[v] = struct{}{}
-			}
-			s.calls[i] = overlapPlaceCallMeta{
-				mockIdx:   in.MockIdx,
-				kind:      kind,
-				vals:      vals,
-				valSet:    valSet,
-				fitTests:  in.FitTests,
-				truncated: truncated,
-			}
-			s.callByMk[in.MockIdx] = i
-			possible[i] = in.PossibleTests
-			doubted[i] = in.Doubted
 		}
 	}
 

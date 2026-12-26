@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -1938,5 +1939,118 @@ func TestOverlapTokenChain_RunTestSet_SameTestEarlierEqualCallsNotReordered(t *t
 				t.Fatalf("same-route layout=%s failed: status=%s body=%q gotIDs=%v", lay.name, res.Status, res.Res.Body, gotIDs)
 			}
 		})
+	}
+}
+
+type countingBatchSource struct {
+	mut          models.PayloadMutator
+	batchMut     models.BatchPayloadMutator
+	payloads     map[string]*models.Mock
+	decodedCount int
+	batchCalls   int
+}
+
+func (s *countingBatchSource) SetPayloadMutator(m models.PayloadMutator)           { s.mut = m }
+func (s *countingBatchSource) PayloadMutator() models.PayloadMutator               { return s.mut }
+func (s *countingBatchSource) SetBatchPayloadMutator(m models.BatchPayloadMutator) { s.batchMut = m }
+func (s *countingBatchSource) BatchPayloadMutator() models.BatchPayloadMutator     { return s.batchMut }
+
+func (s *countingBatchSource) LoadPayload(_ context.Context, at models.PayloadAt) (*models.Mock, error) {
+	m, ok := s.payloads[at.Name]
+	if !ok {
+		return nil, fmt.Errorf("missing mock %q", at.Name)
+	}
+	s.decodedCount++
+	return m.ShallowCopy(), nil
+}
+
+func (s *countingBatchSource) LoadPayloadBatch(ctx context.Context, ats []models.PayloadAt) ([]*models.Mock, error) {
+	s.batchCalls++
+	out := make([]*models.Mock, len(ats))
+	for i, at := range ats {
+		m, err := s.LoadPayload(ctx, at)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = m
+	}
+	return out, nil
+}
+
+func TestOverlapEvidenceAndTokenSets_SinglePayloadPass(t *testing.T) {
+	base := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	ms := func(v int) time.Time { return base.Add(time.Duration(v) * time.Millisecond) }
+
+	mkHTTP := func(name, url, reqBody, respBody string, reqAt, resAt time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: reqAt,
+				ResTimestampMock: resAt,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    url,
+					Header: map[string]string{"Content-Type": "application/json"},
+					Body:   reqBody,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       respBody,
+				},
+			},
+		}
+	}
+
+	// Two overlapping pairs: exercises both Step (2a) recorded-answer evidence
+	// (orderId echoed in HTTP response) and Step (2b) token-chain evidence
+	// (token returned by /init carried by /use), backed by LeavePayloadOnDisk.
+	t1 := makePlaceTestCase("t1", "POST", "http://app/checkout", "", `{"orderId":"ord-99001"}`, nil, ms(0), ms(120))
+	t2 := makePlaceTestCase("t2", "POST", "http://app/checkout", "", `{"orderId":"ord-99002"}`, nil, ms(20), ms(100))
+	t3 := makePlaceTestCase("t3", "POST", "http://app/checkout", "", `{"orderId":"ord-99003"}`, nil, ms(300), ms(420))
+	t4 := makePlaceTestCase("t4", "POST", "http://app/checkout", "", `{"orderId":"ord-99004"}`, nil, ms(320), ms(400))
+
+	fullMocks := []*models.Mock{
+		mkHTTP("m-tok-1", "http://svc/init", `{"req":"1"}`, `{"token":"tok9a8b7c6d5e4f1"}`, ms(25), ms(27)),
+		mkHTTP("m-use-1", "http://svc/use", `{"token":"tok9a8b7c6d5e4f1"}`, `{"orderId":"ord-99001"}`, ms(105), ms(110)),
+		mkHTTP("m-tok-2", "http://svc/init", `{"req":"2"}`, `{"token":"tok1f2e3d4c5b6a7"}`, ms(30), ms(35)),
+		mkHTTP("m-use-2", "http://svc/use", `{"token":"tok1f2e3d4c5b6a7"}`, `{"orderId":"ord-99002"}`, ms(60), ms(65)),
+		mkHTTP("m-tok-3", "http://svc/init", `{"req":"3"}`, `{"token":"tok3a4b5c6d7e8f9"}`, ms(325), ms(327)),
+		mkHTTP("m-use-3", "http://svc/use", `{"token":"tok3a4b5c6d7e8f9"}`, `{"orderId":"ord-99003"}`, ms(405), ms(410)),
+		mkHTTP("m-tok-4", "http://svc/init", `{"req":"4"}`, `{"token":"tok7c8d9e0f1a2b3"}`, ms(330), ms(335)),
+		mkHTTP("m-use-4", "http://svc/use", `{"token":"tok7c8d9e0f1a2b3"}`, `{"orderId":"ord-99004"}`, ms(360), ms(365)),
+	}
+
+	src := &countingBatchSource{payloads: make(map[string]*models.Mock, len(fullMocks))}
+	onDiskMocks := make([]*models.Mock, len(fullMocks))
+	for i, m := range fullMocks {
+		src.payloads[m.Name] = m.ShallowCopy()
+		stub := m.ShallowCopy()
+		stub.LeavePayloadOnDisk(src, models.PayloadAt{Name: m.Name, Offset: int64(i), Length: 128})
+		onDiskMocks[i] = stub
+	}
+
+	cases := []*models.TestCase{t1, t2, t3, t4}
+	r := &Replayer{
+		logger:          zap.NewNop(),
+		config:          &config.Config{},
+		instrumentation: servesConcurrentInstr{serves: true},
+	}
+	wm, worker, _ := r.windowOwnershipOf("ts-single-pass", cases, "no-mappings", nil, onDiskMocks, nil)
+	r.exact = newExactPlanWithExcluded(wm, worker, nil, onDiskMocks, nil)
+	r.planOverlapCandidatesWithCounts("ts-single-pass", cases, nil, true, nil, onDiskMocks)
+
+	if src.decodedCount != len(fullMocks) {
+		t.Fatalf("decoded %d mock payloads across Step 2a + Step 2b, want %d (single pass)", src.decodedCount, len(fullMocks))
+	}
+	got1 := append(append([]string(nil), r.exact.ownedServing("t1")...), r.exact.concurrentServing("t1")...)
+	if len(got1) < 2 || got1[0] != "m-tok-1" || got1[1] != "m-use-1" {
+		t.Fatalf("t1 candidates = %v, want [m-tok-1 m-use-1] first", got1)
+	}
+	got2 := append(append([]string(nil), r.exact.ownedServing("t2")...), r.exact.concurrentServing("t2")...)
+	if len(got2) < 2 || got2[0] != "m-tok-2" || got2[1] != "m-use-2" {
+		t.Fatalf("t2 candidates = %v, want [m-tok-2 m-use-2] first", got2)
 	}
 }

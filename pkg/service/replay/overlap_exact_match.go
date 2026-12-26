@@ -1,6 +1,8 @@
 package replay
 
 import (
+	"context"
+	"reflect"
 	"sort"
 
 	"go.keploy.io/server/v3/pkg/models"
@@ -539,21 +541,24 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 				})
 			}
 		}
-		if setFactory != nil && len(allCalls) > 0 {
-			evSet = setFactory(allTests, allCalls)
-			if evSet != nil && evSet.Aborted() {
-				noteFallback("answer_evidence_work_bound")
-				evSet = nil
-			}
-		}
+		var outsideMask []bool
 		if useTokenSet {
-			outsideMask := make([]bool, nM)
+			outsideMask = make([]bool, nM)
 			for i := 0; i < nM; i++ {
 				if !fittedAnyWin[i] {
 					outsideMask[i] = true
 				}
 			}
-			tokenSet = tokenSetFactory(allTests, winEnds, mockObjs, outsideMask, extraContextMocks)
+		}
+		useCombined := setFactory != nil && len(allCalls) > 0 && useTokenSet &&
+			reflect.ValueOf(setFactory).Pointer() == reflect.ValueOf(defaultOverlapAnswerEvidenceSetFactory).Pointer() &&
+			reflect.ValueOf(tokenSetFactory).Pointer() == reflect.ValueOf(newOverlapTokenChainSet).Pointer()
+		if useCombined {
+			evSet, tokenSet = buildOverlapEvidenceAndTokenSets(context.Background(), allTests, winEnds, allCalls, mockObjs, outsideMask, extraContextMocks)
+			if evSet != nil && evSet.Aborted() {
+				noteFallback("answer_evidence_work_bound")
+				evSet = nil
+			}
 			if tokenSet != nil && tokenSet.Aborted() {
 				if reason := tokenSet.FallbackReason(); reason != "" {
 					noteFallback(reason)
@@ -561,6 +566,25 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 					noteFallback("token_chain_work_bound")
 				}
 				tokenSet = nil
+			}
+		} else {
+			if setFactory != nil && len(allCalls) > 0 {
+				evSet = setFactory(allTests, allCalls)
+				if evSet != nil && evSet.Aborted() {
+					noteFallback("answer_evidence_work_bound")
+					evSet = nil
+				}
+			}
+			if useTokenSet {
+				tokenSet = tokenSetFactory(allTests, winEnds, mockObjs, outsideMask, extraContextMocks)
+				if tokenSet != nil && tokenSet.Aborted() {
+					if reason := tokenSet.FallbackReason(); reason != "" {
+						noteFallback(reason)
+					} else {
+						noteFallback("token_chain_work_bound")
+					}
+					tokenSet = nil
+				}
 			}
 		}
 	}
