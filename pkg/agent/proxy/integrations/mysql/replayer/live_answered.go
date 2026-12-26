@@ -1526,15 +1526,12 @@ func isMySQLPlainNonYearSmallInt(s string) bool {
 // mysqlOutsideSlotDiffAllowed reports whether slot k differing from rv to lv
 // is safe for the outside-of-test released fallback: row-identifying keys must
 // match identically or be clock/app-made (VerdictAppMinted); write payloads
-// (unless clock-drifted) and non-equality filters (when the row key matched)
-// may differ.
+// and non-equality filters (when the row key matched) may differ.
 func mysqlOutsideSlotDiffAllowed(
 	ctx context.Context,
-	mockDb integrations.MockMemDb,
 	slotRole mysqlOutsideSlotRole,
 	hasRowKey bool,
 	isWrite bool,
-	slotNoise bool,
 	rv, lv string,
 	cOpts dynamicval.Options,
 ) bool {
@@ -2187,8 +2184,7 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 			if ev.rolesOK && k < len(ev.roles) {
 				role = ev.roles[k]
 			}
-			slotNoise := mysqlSlotIsExplicitNoise(nil, m, comQuery, k)
-			if !mysqlOutsideSlotDiffAllowed(ctx, ev.mockDb, role, ev.hasRowKey, ev.isWrite, slotNoise, rv, lv, cOpts) &&
+			if !mysqlOutsideSlotDiffAllowed(ctx, role, ev.hasRowKey, ev.isWrite, rv, lv, cOpts) &&
 				!ev.singleRecordedSlot(m, k) {
 				return false
 			}
@@ -2251,8 +2247,7 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 				}
 				return false
 			}
-			slotNoise := mysqlSlotIsExplicitNoise(nil, m, comStmtExecute, k)
-			if !mysqlOutsideSlotDiffAllowed(ctx, ev.mockDb, role, ev.hasRowKey, ev.isWrite, slotNoise, rs, ls, cOpts) &&
+			if !mysqlOutsideSlotDiffAllowed(ctx, role, ev.hasRowKey, ev.isWrite, rs, ls, cOpts) &&
 				!ev.singleRecordedSlot(m, k) {
 				return false
 			}
@@ -2343,8 +2338,8 @@ func (ev *mysqlOutsideSecondLookEval) liveValueKnown(m *models.Mock) bool {
 // and writes in the outside-of-test released fallback: same statement and table
 // (apart from dated/app-made table names), and every row-identifying value
 // equal (apart from dates, app-made parts, login/DB, non-key filters when key
-// matches, non-clock-drifted write payload content, or a slot holding only one
-// distinct recorded value across the set).
+// matches, write payload content, or a slot holding only one distinct recorded
+// value across the set).
 func mysqlOutsideSecondLookAllowed(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,

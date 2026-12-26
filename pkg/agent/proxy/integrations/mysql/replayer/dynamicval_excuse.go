@@ -917,6 +917,11 @@ type mysqlDynamicNoticeSlot struct{}
 
 const maxMySQLNoticeKeysPerSet = 64
 
+type mysqlReadHighWater struct {
+	reqAt time.Time
+	resp  *mysql.Response
+}
+
 type mysqlDynamicNoticeState struct {
 	mu                 sync.Mutex
 	setKey             uint64
@@ -930,6 +935,7 @@ type mysqlDynamicNoticeState struct {
 	outsideServed      map[string]struct{}
 	outsideChangedUsed map[string]struct{}
 	outsideLastRead    map[[32]byte]*mysql.Response
+	readHighWater      map[[32]byte]mysqlReadHighWater
 	servedWrites       []*models.Mock
 }
 
@@ -1023,6 +1029,7 @@ func (s *mysqlDynamicNoticeState) clearOutsideLocked() {
 	s.outsideServed = nil
 	s.outsideChangedUsed = nil
 	s.outsideLastRead = nil
+	s.readHighWater = nil
 	s.outsideEpoch = 0
 	s.outsideSetGen = 0
 }
@@ -1104,7 +1111,7 @@ func (s *mysqlDynamicNoticeState) armWhenRestaged(mockDb integrations.MockMemDb,
 		if s.outsideStaleLocked(curEpoch, curGen) {
 			s.clearOutsideLocked()
 		}
-		keepArmed := sameSet || len(s.outsideServed) > 0 || len(s.outsideChangedUsed) > 0 || len(s.outsideLastRead) > 0
+		keepArmed := sameSet || len(s.outsideServed) > 0 || len(s.outsideChangedUsed) > 0 || len(s.outsideLastRead) > 0 || len(s.readHighWater) > 0
 		s.mu.Unlock()
 		if keepArmed && !inArm.Load() {
 			s.armWhenRestaged(target, curKey)
@@ -1243,7 +1250,7 @@ func claimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) bool 
 	if state.outsideStaleLocked(curEpoch, curGen) {
 		state.clearOutsideLocked()
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.readHighWater) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}
@@ -1351,7 +1358,7 @@ func claimMySQLOutsideChangedMock(mockDb integrations.MockMemDb, mockName string
 	if state.outsideStaleLocked(curEpoch, curGen) {
 		state.clearOutsideLocked()
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.readHighWater) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}
@@ -1410,7 +1417,7 @@ func markMySQLOutsideChangedUsed(mockDb integrations.MockMemDb, mockName string)
 	if state.outsideStaleLocked(curEpoch, curGen) {
 		state.clearOutsideLocked()
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.readHighWater) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}
@@ -1486,7 +1493,7 @@ func noteMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request, 
 	if state.outsideStaleLocked(curEpoch, curGen) {
 		state.clearOutsideLocked()
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.readHighWater) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}
@@ -1541,6 +1548,111 @@ func lookupMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request
 	}
 	cp := *resp
 	return &cp
+}
+
+// noteMySQLReadHighWater records the newest recorded timestamp and response
+// served for an exact repeatable read across the test set (both inside tests
+// and between tests) so later outside-of-test polls never step backwards to
+// an older recording, even an unused leftover from an earlier test or gap.
+func noteMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, mock *models.Mock, resp *mysql.Response) {
+	if mockDb == nil || mock == nil || resp == nil || req.Header == nil || isProbeMockDb(mockDb) {
+		return
+	}
+	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
+		return
+	}
+	reqAt := mock.Spec.ReqTimestampMock
+	if reqAt.IsZero() {
+		return
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	key, keyOK := mysqlCommandKey(req, decodeCtx, liveDB, liveUser)
+	if !keyOK {
+		return
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return
+	}
+	cp := *resp
+	setKey, _ := mysqlServedScopeKey(target)
+	curEpoch, curGen := mysqlOutsideKeys(target)
+	state.mu.Lock()
+	if state.outsideStaleLocked(curEpoch, curGen) {
+		state.clearOutsideLocked()
+	}
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.readHighWater) == 0
+	if setKey != 0 {
+		state.setKey = setKey
+	}
+	state.recordOutsideKeysLocked(curEpoch, curGen)
+	if state.readHighWater == nil {
+		state.readHighWater = make(map[[32]byte]mysqlReadHighWater, 16)
+	}
+	prev, exists := state.readHighWater[key]
+	if !exists && len(state.readHighWater) < maxMySQLReplayServedTracked {
+		state.readHighWater[key] = mysqlReadHighWater{reqAt: reqAt, resp: &cp}
+	} else if exists && !reqAt.Before(prev.reqAt) {
+		state.readHighWater[key] = mysqlReadHighWater{reqAt: reqAt, resp: &cp}
+	}
+	state.mu.Unlock()
+	if needArm {
+		state.armWhenRestaged(target, setKey)
+	}
+}
+
+func lookupMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) (time.Time, *mysql.Response, bool) {
+	if mockDb == nil || req.Header == nil {
+		return time.Time{}, nil, false
+	}
+	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
+		return time.Time{}, nil, false
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	key, keyOK := mysqlCommandKey(req, decodeCtx, liveDB, liveUser)
+	if !keyOK {
+		return time.Time{}, nil, false
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return time.Time{}, nil, false
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return time.Time{}, nil, false
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return time.Time{}, nil, false
+	}
+	curEpoch, curGen := mysqlOutsideKeys(target)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.outsideStaleLocked(curEpoch, curGen) {
+		return time.Time{}, nil, false
+	}
+	entry, exists := state.readHighWater[key]
+	if !exists || entry.reqAt.IsZero() {
+		return time.Time{}, nil, false
+	}
+	var respCopy *mysql.Response
+	if entry.resp != nil {
+		cp := *entry.resp
+		respCopy = &cp
+	}
+	return entry.reqAt, respCopy, true
 }
 
 func servedOutsideWriteMocks(mockDb integrations.MockMemDb) []*models.Mock {
@@ -1614,7 +1726,7 @@ func markMySQLMockServedInReplay(mockDb integrations.MockMemDb, m *models.Mock, 
 	if state.outsideStaleLocked(curEpoch, curGen) {
 		state.clearOutsideLocked()
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.readHighWater) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}

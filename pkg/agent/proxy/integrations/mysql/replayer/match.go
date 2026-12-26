@@ -897,6 +897,9 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				if lastResp := lookupMySQLOutsideLastRead(held, req, decodeCtx); lastResp != nil {
 					return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, lastResp, decodeCtx), true, nil, nil
 				}
+				if _, hwResp, hasHW := lookupMySQLReadHighWater(held, req, decodeCtx); hasHW && hwResp != nil {
+					return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, hwResp, decodeCtx), true, nil, nil
+				}
 			}
 		}
 	}
@@ -914,9 +917,12 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	// Only a command matchCommandWith answered with a recording wrote served.
 	bindAfter(decodeCtx, req, served)
 	if ok && resp != nil {
-		if outside && mysqlExactMatching(held) && !integrations.MockReplaySession(held) &&
+		if mysqlExactMatching(held) && !integrations.MockReplaySession(held) &&
 			mysqlOutsideMockRepeatableRead(held, req, decodeCtx, served.mock) {
-			noteMySQLOutsideLastRead(held, req, decodeCtx, resp)
+			if outside {
+				noteMySQLOutsideLastRead(held, req, decodeCtx, resp)
+			}
+			noteMySQLReadHighWater(held, req, decodeCtx, served.mock, resp)
 		}
 		decodeCtx.UpdateDatabaseFromCommand(&req.PacketBundle, &resp.PacketBundle)
 	}
@@ -1396,6 +1402,14 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 		}
 	}
+	isOutsideRead := outside && !windowActive &&
+		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
+		!mysqlCommandIsWrite(req, decodeCtx)
+	var outsideReadHWAt time.Time
+	var hasOutsideReadHW bool
+	if isOutsideRead && mysqlExactMatching(mockDb) && !isMockReplay {
+		outsideReadHWAt, _, hasOutsideReadHW = lookupMySQLReadHighWater(mockDb, req, decodeCtx)
+	}
 	outsideGapEffRank := func(mk *models.Mock) int {
 		used := outside && mk != nil && mk.Name != "" && isMySQLOutsideMockUsed(mockDb, mk.Name)
 		if pastFirstTest && gapsKnown && mk != nil {
@@ -1407,17 +1421,38 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				if known && gap == outsideWindowIdx {
 					return 1
 				}
+				if known && gap >= 0 {
+					return 4
+				}
+				return 6
+			}
+			if known && gap == outsideWindowIdx {
+				return 2
+			}
+			if known && outsideWindowIdx > 0 && gap == outsideWindowIdx-1 {
 				return 3
 			}
 			if known && gap >= 0 {
-				return 2
+				return 5
 			}
-			return 4
+			return 7
 		}
 		if used {
 			return 3
 		}
 		return outsideGapRank(mk)
+	}
+	betterOutsideGapPick := func(curBest *models.Mock, curRank int, cand *models.Mock, candRank int) bool {
+		if curBest == nil {
+			return true
+		}
+		if candRank != curRank {
+			return candRank < curRank
+		}
+		if isOutsideRead && isMySQLOutsideMockUsed(mockDb, cand.Name) && isMySQLOutsideMockUsed(mockDb, curBest.Name) {
+			return cand.Spec.ReqTimestampMock.After(curBest.Spec.ReqTimestampMock)
+		}
+		return false
 	}
 
 	// pool is the full merged pool, filled on first need. When the in-window
@@ -2490,6 +2525,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		// genuinely reusable single-recording query.
 		queryExactResp *mysql.Response
 		queryExactMock *models.Mock
+		queryExactRank int
 
 		// queryUnowned is set at a COM_QUERY's first exact match the open
 		// test does not own, under exact serving: the walk stops there.
@@ -3037,6 +3073,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					continue
 				}
 			}
+			if isOutsideRead && hasOutsideReadHW &&
+				!mock.Spec.ReqTimestampMock.IsZero() &&
+				mock.Spec.ReqTimestampMock.Before(outsideReadHWAt) {
+				continue
+			}
 			mysqlCandidates++
 			for reqIdx, mockReq := range mock.Spec.MySQLRequests {
 				select {
@@ -3126,6 +3167,17 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						case windowActive && !mockInCurrentWindow(mock):
 							if queryExactMock == nil {
 								queryExactResp, queryExactMock = &mock.Spec.MySQLResponses[0], mock
+							}
+						case isOutsideRead:
+							if exactServing && queryAuthFallbackMock != nil {
+								if repResp, repOK := readOwnRepeatBeforeOtherAuth(queryAuthFallbackMock); repOK {
+									return repResp, true, nil, nil
+								}
+								matchedResp, matchedMock, queryMatched = queryAuthFallbackResp, queryAuthFallbackMock, true
+								break
+							}
+							if rank := outsideGapEffRank(mock); betterOutsideGapPick(queryExactMock, queryExactRank, mock, rank) {
+								queryExactResp, queryExactMock, queryExactRank = &mock.Spec.MySQLResponses[0], mock, rank
 							}
 						case exactServing && !testsOwn(mock):
 							if queryAuthFallbackMock != nil {
@@ -3695,7 +3747,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							if sameStatementOnly && !outside && mysqlExecAllRecordedParamsNull(expMsg) {
 								continue
 							}
-							if rank := outsideGapEffRank(mock); defExecMock == nil || rank < defExecRank {
+							if rank := outsideGapEffRank(mock); betterOutsideGapPick(defExecMock, defExecRank, mock, rank) {
 								defExecResp, defExecMock, defExecRank = &mock.Spec.MySQLResponses[0], mock, rank
 								execDecided = decidesOnDefinitive && rank <= decidedGapRank
 							}
@@ -4035,7 +4087,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		queryReorderedCands = nil
 		prepReorderedCands = nil
 		execReorderedCands = nil
-		queryExactResp, queryExactMock = nil, nil
+		queryExactResp, queryExactMock, queryExactRank = nil, nil, 0
 		unknownStatements = nil
 		mysqlCandidates = 0
 		gate.resetDiagnostics()
