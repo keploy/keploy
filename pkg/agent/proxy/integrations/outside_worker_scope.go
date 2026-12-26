@@ -19,6 +19,25 @@ func IsWorkerScopeMock(db MockMemDb, name string) bool {
 	return false
 }
 
+// SkippedWorkerMockChecker is an optional MockMemDb capability reporting
+// whether a recording name belongs to a skipped test placed in worker scope
+// (ServeExactWorkerSkipped) so outside-of-test writes never consume it.
+type SkippedWorkerMockChecker interface {
+	IsSkippedWorkerMock(name string) bool
+}
+
+// IsSkippedWorkerMock reports whether name is a skipped-test worker-scope
+// recording on db.
+func IsSkippedWorkerMock(db MockMemDb, name string) bool {
+	if name == "" {
+		return false
+	}
+	if s, ok := db.(SkippedWorkerMockChecker); ok {
+		return s.IsSkippedWorkerMock(name)
+	}
+	return false
+}
+
 // OutsidePoolUsedChecker is an optional MockMemDb capability reporting whether
 // a recording name has already been used outside tests in the current staging.
 type OutsidePoolUsedChecker interface {

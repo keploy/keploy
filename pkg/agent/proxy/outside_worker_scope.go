@@ -10,7 +10,7 @@ func (m *MockManager) IsWorkerScopeMock(name string) bool {
 		return false
 	}
 	v := m.exactView()
-	return v != nil && v.isWorker(name)
+	return v != nil && v.isWorker(name) && !v.isSkippedRead(name)
 }
 
 func (h *heldScope) IsWorkerScopeMock(name string) bool {
@@ -18,7 +18,7 @@ func (h *heldScope) IsWorkerScopeMock(name string) bool {
 		return false
 	}
 	v := h.readView()
-	return v != nil && v.isWorker(name)
+	return v != nil && v.isWorker(name) && !v.isSkippedRead(name)
 }
 
 func (s *scopedMockDb) IsWorkerScopeMock(name string) bool {
@@ -26,6 +26,29 @@ func (s *scopedMockDb) IsWorkerScopeMock(name string) bool {
 		return false
 	}
 	return integrations.IsWorkerScopeMock(s.MockMemDb, name)
+}
+
+func (m *MockManager) IsSkippedWorkerMock(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	v := m.exactView()
+	return v != nil && v.isSkippedRead(name)
+}
+
+func (h *heldScope) IsSkippedWorkerMock(name string) bool {
+	if h == nil || name == "" {
+		return false
+	}
+	v := h.readView()
+	return v != nil && v.isSkippedRead(name)
+}
+
+func (s *scopedMockDb) IsSkippedWorkerMock(name string) bool {
+	if s == nil {
+		return false
+	}
+	return integrations.IsSkippedWorkerMock(s.MockMemDb, name)
 }
 
 func (m *MockManager) IsOutsidePoolUsed(name string) bool {
