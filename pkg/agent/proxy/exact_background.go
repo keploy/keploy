@@ -264,6 +264,14 @@ func (m *MockManager) SetRecordedOfKind(src func(kind models.Kind, visit func(na
 	m.exact.ofKind.src = src
 }
 
+// SetRecordedOfKindRequestsOnly sets the opt-in request-only kind reader
+// (DiskMocks.RangeKindRequestsOnly) used by RangeRecordedSetRequestsOnly.
+func (m *MockManager) SetRecordedOfKindRequestsOnly(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.reqOnlySrc = src
+}
+
 // SetRecordedUnfilteredOfKind sets where the app-start outside pool lazily
 // reads session-tier recordings left on unfilteredDisk by exact staging before
 // the first test opens; nil clears it. Installed atomically with staging in
@@ -274,9 +282,9 @@ func (m *MockManager) SetRecordedUnfilteredOfKind(src func(kind models.Kind, vis
 	m.exact.ofKind.unfilteredSrc = src
 }
 
-// SetRecordedAll sets where set-wide origin indexing (RangeAllRecordedSet)
-// reads the complete staged test set across all kinds (both resident and
-// on-disk mocks); nil clears it. Installed atomically with the staging in
+// SetRecordedAll sets where set-wide scans (RangeAllRecordedSet) read the
+// complete staged test set across all kinds (both resident and on-disk mocks);
+// nil clears it. Installed atomically with the staging in
 // installRecordedOfKindLocked under swapMu.
 func (m *MockManager) SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) {
 	m.exact.ofKind.mu.Lock()
@@ -284,19 +292,33 @@ func (m *MockManager) SetRecordedAll(src func(visit func(name string, load func(
 	m.exact.ofKind.allSrc = src
 }
 
+// SetRecordedAllRequestsOnly sets the opt-in request-only all-kind reader
+// (DiskMocks.RangeAllRequestsOnly) used by RangeAllRecordedSetRequestsOnly.
+func (m *MockManager) SetRecordedAllRequestsOnly(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.allReqOnlySrc = src
+}
+
 // recordedOfKindSource is where the pairing reads recordings of a kind the
 // trees do not hold (SetRecordedOfKind): src as the agent handed it, and
 // staged as the last staging installed it (installRecordedOfKindLocked).
 // allSrc/allStaged hold the complete-set all-kind reader for RangeAllRecordedSet.
+// reqOnly* hold the explicit opt-in request-only readers (leaving spilled
+// answers on disk).
 // mu is a leaf, taken under swapMu by the staging and by RangeRecordedSet.
 type recordedOfKindSource struct {
 	mu               sync.Mutex
 	src              func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
 	staged           func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
+	reqOnlySrc       func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
+	reqOnlyStaged    func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
 	unfilteredSrc    func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
 	unfilteredStaged func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
 	allSrc           func(visit func(name string, load func() (*models.Mock, error)) bool) error
 	allStaged        func(visit func(name string, load func() (*models.Mock, error)) bool) error
+	allReqOnlySrc    func(visit func(name string, load func() (*models.Mock, error)) bool) error
+	allReqOnlyStaged func(visit func(name string, load func() (*models.Mock, error)) bool) error
 }
 
 // installRecordedOfKindLocked makes the source the agent handed last
@@ -310,8 +332,10 @@ type recordedOfKindSource struct {
 func (m *MockManager) installRecordedOfKindLocked() {
 	m.exact.ofKind.mu.Lock()
 	m.exact.ofKind.staged = m.exact.ofKind.src
+	m.exact.ofKind.reqOnlyStaged = m.exact.ofKind.reqOnlySrc
 	m.exact.ofKind.unfilteredStaged = m.exact.ofKind.unfilteredSrc
 	m.exact.ofKind.allStaged = m.exact.ofKind.allSrc
+	m.exact.ofKind.allReqOnlyStaged = m.exact.ofKind.allReqOnlySrc
 	m.exact.ofKind.mu.Unlock()
 }
 
@@ -324,11 +348,17 @@ func (m *MockManager) syncRecordedSources() {
 	if m.exact.ofKind.staged == nil && m.exact.ofKind.src != nil {
 		m.exact.ofKind.staged = m.exact.ofKind.src
 	}
+	if m.exact.ofKind.reqOnlyStaged == nil && m.exact.ofKind.reqOnlySrc != nil {
+		m.exact.ofKind.reqOnlyStaged = m.exact.ofKind.reqOnlySrc
+	}
 	if m.exact.ofKind.unfilteredStaged == nil && m.exact.ofKind.unfilteredSrc != nil {
 		m.exact.ofKind.unfilteredStaged = m.exact.ofKind.unfilteredSrc
 	}
 	if m.exact.ofKind.allStaged == nil && m.exact.ofKind.allSrc != nil {
 		m.exact.ofKind.allStaged = m.exact.ofKind.allSrc
+	}
+	if m.exact.ofKind.allReqOnlyStaged == nil && m.exact.ofKind.allReqOnlySrc != nil {
+		m.exact.ofKind.allReqOnlyStaged = m.exact.ofKind.allReqOnlySrc
 	}
 	m.exact.ofKind.mu.Unlock()
 	m.swapMu.Unlock()

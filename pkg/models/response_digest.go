@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"hash"
 )
 
 // spilledResp holds the lazy loader and pre-computed response body metadata
@@ -12,7 +13,7 @@ import (
 // pointer safely without races, while keeping Mock within its 640-byte size
 // class (replacing the 8-byte hydrator func field with an 8-byte pointer).
 type spilledResp struct {
-	hydrate func() (*HTTPResp, []MongoResponse, error)
+	hydrate func() (SpilledResponse, error)
 	bytes   int64
 	digest  [32]byte
 	hasMeta bool
@@ -22,6 +23,23 @@ type spilledResp struct {
 // pre-computed recorded response body byte length and SHA-256 digest in a
 // single immutable spilledResp allocation.
 func (m *Mock) SetSpilled(fn func() (*HTTPResp, []MongoResponse, error), size int64, digest [32]byte) {
+	if fn == nil {
+		m.SetSpilledPayload(nil, size, digest)
+		return
+	}
+	m.SetSpilledPayload(func() (SpilledResponse, error) {
+		httpResp, mongoResp, err := fn()
+		if err != nil {
+			return SpilledResponse{}, err
+		}
+		return SpilledResponse{HTTP: httpResp, Mongo: mongoResp}, nil
+	}, size, digest)
+}
+
+// SetSpilledPayload installs a protocol-general lazy response hydrator
+// together with pre-computed recorded response byte length and SHA-256 digest
+// in a single immutable spilledResp allocation.
+func (m *Mock) SetSpilledPayload(fn func() (SpilledResponse, error), size int64, digest [32]byte) {
 	if m == nil {
 		return
 	}
@@ -183,6 +201,18 @@ func ResponsePayloadDigest(m *Mock) (int64, [32]byte) {
 		n += int64(len(b))
 	}
 
+	writeJSON := func(v any) {
+		// Encode JSON directly into the SHA-256 hasher via json.Encoder and
+		// strip its single trailing newline so the digest and byte count stay
+		// byte-for-byte identical to json.Marshal (including nil -> "null")
+		// without allocating a separate []byte copy at the call site.
+		tw := &trimTrailingNewlineHashWriter{h: h}
+		if err := json.NewEncoder(tw).Encode(v); err == nil {
+			tw.flush(true)
+			n += tw.written
+		}
+	}
+
 	switch {
 	case m.Spec.HTTPResp != nil:
 		writeString(m.Spec.HTTPResp.Body)
@@ -210,18 +240,14 @@ func ResponsePayloadDigest(m *Mock) (int64, [32]byte) {
 		}
 	case len(m.Spec.MongoResponses) > 0:
 		for _, resp := range m.Spec.MongoResponses {
-			if b, err := json.Marshal(resp.Message); err == nil {
-				writeBytes(b)
-			}
+			writeJSON(resp.Message)
 		}
 	case len(m.Spec.MySQLResponses) > 0:
 		for _, resp := range m.Spec.MySQLResponses {
 			if resp.Payload != "" {
 				writeString(resp.Payload)
 			} else if resp.Message != nil {
-				if b, err := json.Marshal(resp.Message); err == nil {
-					writeBytes(b)
-				}
+				writeJSON(resp.Message)
 			}
 		}
 	case len(m.Spec.PostgresResponsesV2) > 0:
@@ -229,18 +255,53 @@ func ResponsePayloadDigest(m *Mock) (int64, [32]byte) {
 			if resp.Payload != "" {
 				writeString(resp.Payload)
 			} else if len(resp.Packets) > 0 {
-				if b, err := json.Marshal(resp.Packets); err == nil {
-					writeBytes(b)
-				}
+				writeJSON(resp.Packets)
 			}
 		}
 	case m.Spec.PostgresV3 != nil:
-		if b, err := json.Marshal(m.Spec.PostgresV3); err == nil {
-			writeBytes(b)
-		}
+		writeJSON(m.Spec.PostgresV3)
 	}
 
 	var sum [32]byte
 	h.Sum(sum[:0])
 	return n, sum
+}
+
+// trimTrailingNewlineHashWriter streams bytes written by json.Encoder into a
+// hash.Hash while holding back a trailing '\n' so flush(true) drops the single
+// newline json.Encoder.Encode appends, matching json.Marshal byte-for-byte.
+type trimTrailingNewlineHashWriter struct {
+	h         hash.Hash
+	written   int64
+	pendingNL bool
+}
+
+func (w *trimTrailingNewlineHashWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.pendingNL {
+		_, _ = w.h.Write([]byte{'\n'})
+		w.written++
+		w.pendingNL = false
+	}
+	if p[len(p)-1] == '\n' {
+		w.pendingNL = true
+		if len(p) > 1 {
+			_, _ = w.h.Write(p[:len(p)-1])
+			w.written += int64(len(p) - 1)
+		}
+		return len(p), nil
+	}
+	_, _ = w.h.Write(p)
+	w.written += int64(len(p))
+	return len(p), nil
+}
+
+func (w *trimTrailingNewlineHashWriter) flush(dropTrailingNL bool) {
+	if w.pendingNL && !dropTrailingNL {
+		_, _ = w.h.Write([]byte{'\n'})
+		w.written++
+	}
+	w.pendingNL = false
 }

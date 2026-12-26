@@ -7304,6 +7304,13 @@ func (p *Proxy) SetRecordedOfKind(src func(kind models.Kind, visit func(name str
 
 var _ agent.RecordedOfKindSetter = (*Proxy)(nil)
 
+// SetRecordedOfKindRequestsOnly implements agent.RecordedOfKindRequestsOnlySetter.
+func (p *Proxy) SetRecordedOfKindRequestsOnly(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	return p.stageOn("recordedOfKindRequestsOnly", func(m *MockManager) { m.SetRecordedOfKindRequestsOnly(src) })
+}
+
+var _ agent.RecordedOfKindRequestsOnlySetter = (*Proxy)(nil)
+
 // SetRecordedUnfilteredOfKind implements agent.RecordedUnfilteredOfKindSetter
 // (exact_background.go).
 func (p *Proxy) SetRecordedUnfilteredOfKind(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error {
@@ -7318,6 +7325,13 @@ func (p *Proxy) SetRecordedAll(src func(visit func(name string, load func() (*mo
 }
 
 var _ agent.RecordedAllSetter = (*Proxy)(nil)
+
+// SetRecordedAllRequestsOnly implements agent.RecordedAllRequestsOnlySetter.
+func (p *Proxy) SetRecordedAllRequestsOnly(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	return p.stageOn("recordedAllRequestsOnly", func(m *MockManager) { m.SetRecordedAllRequestsOnly(src) })
+}
+
+var _ agent.RecordedAllRequestsOnlySetter = (*Proxy)(nil)
 
 // SetRecordingTimes implements agent.RecordingTimesSetter (exact.go).
 func (p *Proxy) SetRecordingTimes(src func(visit func(name string, place time.Time, protocolPhase bool, clock string) bool) error) error {

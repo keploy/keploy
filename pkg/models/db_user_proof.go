@@ -335,26 +335,62 @@ func (b *DBUserViewProofBuilder) addMySQL(m *Mock, reqTS, endTS time.Time) {
 	if unkDB {
 		mdb = ""
 	}
+	resps, hydrated := m.Spec.MySQLResponses, len(m.Spec.MySQLResponses) > 0
+	ensureMySQLResps := func() bool {
+		if hydrated {
+			return true
+		}
+		hydrated = true
+		if m.spilled != nil && m.spilled.hydrate != nil {
+			sr, err := m.spilled.hydrate()
+			if err != nil {
+				b.incomplete = true
+				return false
+			}
+			resps = sr.MySQL
+		}
+		return true
+	}
 	hsFinalOK := func() bool {
-		if len(m.Spec.MySQLResponses) == 0 {
+		if !ensureMySQLResps() || len(resps) == 0 {
 			return false
 		}
-		for _, r := range m.Spec.MySQLResponses {
+		for _, r := range resps {
 			switch r.Message.(type) {
 			case *mysql.ERRPacket, mysql.ERRPacket:
 				return false
 			}
 		}
-		switch m.Spec.MySQLResponses[len(m.Spec.MySQLResponses)-1].Message.(type) {
+		switch resps[len(resps)-1].Message.(type) {
 		case *mysql.OKPacket, mysql.OKPacket:
 			return true
 		}
 		return false
 	}
 	for i, req := range m.Spec.MySQLRequests {
+		if !hydrated && m.spilled != nil && m.spilled.hydrate != nil {
+			switch r := req.Message.(type) {
+			case *mysql.QueryPacket:
+				if r != nil && !isWithWrite(r.Query) {
+					if !ensureMySQLResps() {
+						return
+					}
+				}
+			case *mysql.StmtExecutePacket:
+				if r != nil && !isWithWrite(req.StoredQuery()) {
+					if !ensureMySQLResps() {
+						return
+					}
+				}
+			case *mysql.InitDBPacket, *mysql.StmtPreparePacket:
+				if !ensureMySQLResps() {
+					return
+				}
+			}
+		}
 		var resp any
-		if i < len(m.Spec.MySQLResponses) {
-			resp = m.Spec.MySQLResponses[i].Message
+		if i < len(resps) {
+			resp = resps[i].Message
 		}
 		b.seq++
 		switch resp.(type) {
@@ -461,12 +497,12 @@ func (b *DBUserViewProofBuilder) addMongo(m *Mock, reqTS, endTS time.Time) {
 		if !hydrated && !aggW && strings.Contains("|hello|isMaster|ismaster|saslStart|saslContinue|authenticate|find|count|distinct|aggregate|", "|"+cmd+"|") {
 			hydrated = true
 			if m.spilled != nil && m.spilled.hydrate != nil {
-				_, h, err := m.spilled.hydrate()
+				sr, err := m.spilled.hydrate()
 				if err != nil {
 					b.incomplete = true
 					return
 				}
-				resps = h
+				resps = sr.Mongo
 			}
 		}
 		var resp any

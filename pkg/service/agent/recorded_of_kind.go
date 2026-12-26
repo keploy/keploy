@@ -23,11 +23,17 @@ func (a *Agent) readKindFromDisk() {
 	if rk, ok := a.Proxy.(coreAgent.RecordedOfKindSetter); ok {
 		_ = rk.SetRecordedOfKind(a.diskRecordedOfKind())
 	}
+	if rkr, ok := a.Proxy.(coreAgent.RecordedOfKindRequestsOnlySetter); ok {
+		_ = rkr.SetRecordedOfKindRequestsOnly(a.diskRecordedOfKindRequestsOnly())
+	}
 	if ru, ok := a.Proxy.(coreAgent.RecordedUnfilteredOfKindSetter); ok {
 		_ = ru.SetRecordedUnfilteredOfKind(a.diskRecordedUnfilteredOfKind())
 	}
 	if ra, ok := a.Proxy.(coreAgent.RecordedAllSetter); ok {
 		_ = ra.SetRecordedAll(a.allRecordedForOriginIndex())
+	}
+	if rar, ok := a.Proxy.(coreAgent.RecordedAllRequestsOnlySetter); ok {
+		_ = rar.SetRecordedAllRequestsOnly(a.allRecordedRequestsOnly())
 	}
 	if cs, ok := a.Proxy.(coreAgent.ColdCacheSourceSetter); ok {
 		_ = cs.SetColdCacheSource(a.coldCacheSource())
@@ -163,6 +169,17 @@ func (a *Agent) coldCacheSource() coreAgent.ColdCacheSource {
 // (filtered + unfiltered) and on-disk (diskMocks + unfilteredDisk) — each once
 // by name. Returns nil if no ClientMockStorage has been stored yet.
 func (a *Agent) allRecordedForOriginIndex() func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return a.allRecorded(false)
+}
+
+// allRecordedRequestsOnly is the explicit opt-in counterpart to
+// allRecordedForOriginIndex that reads on-disk mocks via RangeAllRequestsOnly,
+// leaving spilled response payloads elided on disk.
+func (a *Agent) allRecordedRequestsOnly() func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return a.allRecorded(true)
+}
+
+func (a *Agent) allRecorded(requestsOnly bool) func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 	v, ok := a.clientMocks.Load(uint64(0))
 	if !ok {
 		return nil
@@ -207,7 +224,11 @@ func (a *Agent) allRecordedForOriginIndex() func(visit func(name string, load fu
 		}
 		for diskIdx, d := range disks {
 			stopped := false
-			err := d.RangeAll(func(name string, load func() (*models.Mock, error)) bool {
+			rangeFn := d.RangeAll
+			if requestsOnly {
+				rangeFn = d.RangeAllRequestsOnly
+			}
+			err := rangeFn(func(name string, load func() (*models.Mock, error)) bool {
 				// Namespace synthetic unnamed "__disk_<off>" entries per disk
 				// so unnamed mocks at identical byte offsets across diskMocks
 				// and unfilteredDisk never collide in seen.

@@ -1965,11 +1965,22 @@ func (a *Agent) serveBackgroundExactly(es coreAgent.ExactServer, rules string, p
 // recordings of a kind (DiskMocks.RangeKind), nil when the set keeps none on
 // disk.
 func (a *Agent) diskRecordedOfKind() func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return a.diskRecordedOfKindMode(false)
+}
+
+func (a *Agent) diskRecordedOfKindRequestsOnly() func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return a.diskRecordedOfKindMode(true)
+}
+
+func (a *Agent) diskRecordedOfKindMode(requestsOnly bool) func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
 	disks := a.stagedDisks()
 	if len(disks) == 0 {
 		return nil
 	}
 	if len(disks) == 1 {
+		if requestsOnly {
+			return disks[0].RangeKindRequestsOnly
+		}
 		return disks[0].RangeKind
 	}
 	return func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
@@ -1979,7 +1990,11 @@ func (a *Agent) diskRecordedOfKind() func(kind models.Kind, visit func(name stri
 			if stopped {
 				break
 			}
-			err := d.RangeKind(kind, func(name string, load func() (*models.Mock, error)) bool {
+			rangeFn := d.RangeKind
+			if requestsOnly {
+				rangeFn = d.RangeKindRequestsOnly
+			}
+			err := rangeFn(kind, func(name string, load func() (*models.Mock, error)) bool {
 				if _, dup := seen[name]; dup {
 					return true
 				}

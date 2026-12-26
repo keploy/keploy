@@ -363,8 +363,34 @@ func (m *Mock) MarkPooled() {
 	}
 }
 
+// SpilledResponse carries an elided response payload stored apart from its
+// main record in the agent's disk store. Exactly one protocol field is set.
+type SpilledResponse struct {
+	HTTP  *HTTPResp
+	Mongo []MongoResponse
+	MySQL []mysql.Response
+	GRPC  *GrpcResp
+}
+
 // SetResponseHydrator installs the lazy response loader (agent disk-residency).
 func (m *Mock) SetResponseHydrator(fn func() (*HTTPResp, []MongoResponse, error)) {
+	if fn == nil {
+		m.SetResponsePayloadHydrator(nil)
+		return
+	}
+	m.SetResponsePayloadHydrator(func() (SpilledResponse, error) {
+		httpResp, mongoResp, err := fn()
+		if err != nil {
+			return SpilledResponse{}, err
+		}
+		return SpilledResponse{HTTP: httpResp, Mongo: mongoResp}, nil
+	})
+}
+
+// SetResponsePayloadHydrator installs a protocol-general lazy response loader
+// (agent disk-residency). Passing nil clears the hydrator while preserving
+// pre-computed response metadata.
+func (m *Mock) SetResponsePayloadHydrator(fn func() (SpilledResponse, error)) {
 	if m == nil {
 		return
 	}
@@ -424,15 +450,21 @@ func (m *Mock) HydrateResponse() error {
 	if m == nil || m.spilled == nil || m.spilled.hydrate == nil {
 		return nil
 	}
-	httpResp, mongoResp, err := m.spilled.hydrate()
+	sr, err := m.spilled.hydrate()
 	if err != nil {
 		return err
 	}
-	if httpResp != nil {
-		m.Spec.HTTPResp = httpResp
+	if sr.HTTP != nil {
+		m.Spec.HTTPResp = sr.HTTP
 	}
-	if mongoResp != nil {
-		m.Spec.MongoResponses = mongoResp
+	if sr.Mongo != nil {
+		m.Spec.MongoResponses = sr.Mongo
+	}
+	if sr.MySQL != nil {
+		m.Spec.MySQLResponses = sr.MySQL
+	}
+	if sr.GRPC != nil {
+		m.Spec.GRPCResp = sr.GRPC
 	}
 	if s := m.spilled; s != nil && s.hasMeta {
 		m.spilled = &spilledResp{

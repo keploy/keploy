@@ -1484,7 +1484,7 @@ func buildMySQLAutoLearnIndex(ctx context.Context, db integrations.MockMemDb) (i
 		}
 	}
 
-	whole, err := integrations.RangeAllRecordedSet(db, func(visitName string, load func() (*models.Mock, error)) bool {
+	whole, err := integrations.RangeAllRecordedSetRequestsOnly(db, func(visitName string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
 			cancelled = true
 			return false

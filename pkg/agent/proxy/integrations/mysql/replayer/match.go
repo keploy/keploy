@@ -2709,6 +2709,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			if mock.Kind != models.MySQL {
 				continue
 			}
+			if mock.HasSpilledResponse() {
+				var herr error
+				mock, herr = ensureMySQLMockHydrated(mock)
+				if herr != nil {
+					return nil, false, nil, herr
+				}
+			}
 			// Session-tier handshake/auth mocks were matched at the
 			// command prologue; skip them at command phase. Connection-
 			// scoped (prepared-statement setup) mocks ARE retained —
