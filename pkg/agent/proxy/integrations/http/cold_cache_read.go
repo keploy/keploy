@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
@@ -57,6 +58,10 @@ func (h *HTTP) tryColdCacheRead(
 	if !coldCacheMissAllowsLookup(lmiss) {
 		return nil, false
 	}
+	liveDest := liveDestination(ctx, input)
+	if coldCacheOwnCallDiffersOnPerson(input, liveDest, db, diag) {
+		return nil, false
+	}
 	n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 	target := strings.Join(input.header.Values(amzTargetHeader), ",")
 	keys := RequestKeysOf(method, input.url.Path, target, n.loose())
@@ -64,7 +69,6 @@ func (h *HTTP) tryColdCacheRead(
 	if !ok || len(set.Candidates) == 0 {
 		return nil, false
 	}
-	liveDest := liveDestination(ctx, input)
 	var winner *models.Mock
 	var winnerCand integrations.ColdCacheCandidate
 	var maskedWinner *models.Mock
@@ -157,6 +161,181 @@ func coldCacheMissAllowsLookup(lmiss *learnMiss) bool {
 		return true
 	}
 	return !lmiss.moved && lmiss.answered == nil && lmiss.closest == nil && lmiss.res.Reason == models.MissUnmockedCall
+}
+
+// coldCacheOwnCallDiffersOnPerson reports whether the open test already holds
+// an unused recording on the same route/destination that differs from the live
+// read on a person/user identity (for example "alice/db" vs "bob/db",
+// "user:alice" vs "user:bob", or a person-bearing query/path parameter). In
+// that case, cold-cache read must refuse rather than serve another test's
+// recording, while keeping same-person cold-cache misses (e.g. "alice/5" vs
+// "alice/7") and non-person value reads eligible.
+func coldCacheOwnCallDiffersOnPerson(input *req, liveDest destination, db integrations.MockMemDb, diag *matchDiag) bool {
+	if input == nil || input.url == nil {
+		return false
+	}
+	owner, hasOwner := db.(integrations.TestOwner)
+	if diag != nil && diag.closest != nil && (!hasOwner || owner.OwnedByOpenTest(diag.closest)) {
+		if coldCacheMockDiffersOnPerson(input, liveDest, diag.closest) {
+			return true
+		}
+	}
+	if hasOwner {
+		if ptm, okP := db.(interface {
+			GetPerTestMocksInWindow() ([]*models.Mock, error)
+		}); okP {
+			if perTest, err := ptm.GetPerTestMocksInWindow(); err == nil {
+				for _, m := range perTest {
+					if m == nil || m.Kind != models.HTTP || !owner.OwnedByOpenTest(m) {
+						continue
+					}
+					if coldCacheMockDiffersOnPerson(input, liveDest, m) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func coldCacheMockDiffersOnPerson(input *req, liveDest destination, m *models.Mock) bool {
+	if input == nil || input.url == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(string(m.Spec.HTTPReq.Method)), strings.TrimSpace(input.method)) {
+		return false
+	}
+	if !sameDestination(liveDest, recordedDestination(m)) {
+		return false
+	}
+	recPath, recQ := recordedStrictURL(m)
+	livePath := normalizeExactPath(input.url.Path)
+	if normalizeExactPath(recPath) == livePath {
+		liveQ := input.url.Query()
+		for k, rvs := range recQ {
+			lvs := liveQ[k]
+			if len(rvs) != 1 || len(lvs) != 1 || rvs[0] == lvs[0] {
+				continue
+			}
+			if coldCacheQueryDiffIsPerson(k, rvs[0], lvs[0]) {
+				return true
+			}
+		}
+		return false
+	}
+	recSegs := strings.Split(strings.Trim(normalizeExactPath(recPath), "/"), "/")
+	liveSegs := strings.Split(strings.Trim(livePath, "/"), "/")
+	if len(recSegs) != len(liveSegs) || len(recSegs) < 2 {
+		return false
+	}
+	diffIdx := -1
+	for i := range recSegs {
+		if recSegs[i] != liveSegs[i] {
+			if diffIdx >= 0 {
+				return false
+			}
+			diffIdx = i
+		}
+	}
+	if diffIdx <= 0 {
+		return false
+	}
+	return isColdCachePersonCollectionSegment(recSegs[diffIdx-1]) &&
+		coldCacheValueDiffIsPerson(recSegs[diffIdx], liveSegs[diffIdx], true)
+}
+
+func coldCacheQueryDiffIsPerson(key, recVal, liveVal string) bool {
+	if isColdCachePersonParamName(key) {
+		return true
+	}
+	return coldCacheValueDiffIsPerson(recVal, liveVal, false)
+}
+
+func coldCacheValueDiffIsPerson(recVal, liveVal string, allowBareName bool) bool {
+	if recVal == "" || liveVal == "" || strings.EqualFold(recVal, liveVal) {
+		return false
+	}
+	if allowBareName && isColdCacheAlphaPersonName(recVal) && isColdCacheAlphaPersonName(liveVal) {
+		return true
+	}
+	// Colon-prefixed identity token: "user:alice" vs "user:bob".
+	if rPre, rRest, okR := strings.Cut(recVal, ":"); okR {
+		if lPre, lRest, okL := strings.Cut(liveVal, ":"); okL &&
+			strings.EqualFold(rPre, lPre) &&
+			rRest != "" && lRest != "" && !strings.EqualFold(rRest, lRest) &&
+			isColdCachePersonPrefix(rPre) {
+			return true
+		}
+	}
+	// Slash-scoped owner/person prefix with identical resource tail:
+	// "alice/db" vs "bob/db", "judy/cache" vs "mallory/cache" (while
+	// "alice/5" vs "alice/7" and "alice/db" vs "alice/cache" keep identical
+	// head and stay allowed).
+	if rHead, rTail, okR := strings.Cut(recVal, "/"); okR {
+		if lHead, lTail, okL := strings.Cut(liveVal, "/"); okL &&
+			rTail != "" && rTail == lTail &&
+			!strings.EqualFold(rHead, lHead) &&
+			isColdCacheAlphaPersonName(rHead) && isColdCacheAlphaPersonName(lHead) {
+			return true
+		}
+	}
+	return false
+}
+
+func isColdCacheAlphaPersonName(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsLetter(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isColdCachePersonParamName(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "user", "username", "user_id", "userid",
+		"customer", "customer_id", "customerid",
+		"account", "account_id", "accountid",
+		"owner", "owner_id", "ownerid",
+		"member", "member_id", "memberid",
+		"person", "person_id", "personid",
+		"email", "e_mail",
+		"tenant", "tenant_id", "tenantid",
+		"org", "org_id", "orgid",
+		"actor", "actor_id", "actorid",
+		"principal", "subject", "assignee", "author":
+		return true
+	default:
+		return false
+	}
+}
+
+func isColdCachePersonPrefix(prefix string) bool {
+	switch strings.ToLower(strings.TrimSpace(prefix)) {
+	case "user", "usr", "acct", "account", "cust", "customer",
+		"owner", "member", "person", "tenant", "org",
+		"actor", "profile", "principal", "subject":
+		return true
+	default:
+		return false
+	}
+}
+
+func isColdCachePersonCollectionSegment(seg string) bool {
+	switch strings.ToLower(strings.TrimSpace(seg)) {
+	case "user", "users", "customer", "customers",
+		"account", "accounts", "owner", "owners",
+		"member", "members", "person", "persons", "people",
+		"tenant", "tenants", "org", "orgs",
+		"profile", "profiles", "actor", "actors":
+		return true
+	default:
+		return false
+	}
 }
 
 func coldCacheCandidateAllowed(m *models.Mock) bool {

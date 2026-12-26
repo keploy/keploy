@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -97,10 +98,24 @@ func TestInboundOrigin_HasAnyInboundFieldValue_ShippedProxyPath(t *testing.T) {
 	})
 }
 
+// allowedHasAnyInboundFieldValueCallers names the exact (relative-file, function)
+// pairs under pkg/agent/proxy that are permitted to reference
+// HasAnyInboundFieldValue. Every entry must be reachable strictly under
+// --mock-noise-detection learning, never on ordinary strict matching paths.
+var allowedHasAnyInboundFieldValueCallers = map[string]map[string]bool{
+	"integrations/http/strict_noise_detect.go": {
+		"isBlockedLearnScalar": true,
+	},
+	"integrations/mysql/replayer/autolearn_strict.go": {
+		"autoLearnLiveValueKnown": true,
+	},
+}
+
 // findHasAnyInboundFieldValueCallers scans non-test Go files under rootDir and
-// reports every selector or interface reference to HasAnyInboundFieldValue.
+// reports every selector or interface reference to HasAnyInboundFieldValue
+// outside the explicit (relative-file, enclosing-function) allowlist.
 // The method declaration on KnownSet itself is an ast.FuncDecl and is allowed.
-func findHasAnyInboundFieldValueCallers(rootDir string) ([]string, error) {
+func findHasAnyInboundFieldValueCallers(rootDir string, allowed map[string]map[string]bool) ([]string, error) {
 	fset := token.NewFileSet()
 	var hits []string
 	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
@@ -113,31 +128,51 @@ func findHasAnyInboundFieldValueCallers(rootDir string) ([]string, error) {
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
+		rel, relErr := filepath.Rel(rootDir, path)
+		if relErr != nil {
+			return relErr
+		}
+		relSlash := filepath.ToSlash(rel)
 		file, parseErr := parser.ParseFile(fset, path, nil, 0)
 		if parseErr != nil {
 			return parseErr
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
-			switch node := n.(type) {
-			case *ast.SelectorExpr:
-				if node.Sel != nil && node.Sel.Name == "HasAnyInboundFieldValue" {
-					pos := fset.Position(node.Pos())
-					hits = append(hits, pos.String())
-				}
-			case *ast.InterfaceType:
-				if node.Methods != nil {
-					for _, field := range node.Methods.List {
-						for _, name := range field.Names {
-							if name.Name == "HasAnyInboundFieldValue" {
-								pos := fset.Position(name.Pos())
-								hits = append(hits, pos.String())
+		checkNode := func(root ast.Node, fnName string) {
+			ast.Inspect(root, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.SelectorExpr:
+					if node.Sel != nil && node.Sel.Name == "HasAnyInboundFieldValue" {
+						if fnName != "" && allowed[relSlash][fnName] {
+							return true
+						}
+						pos := fset.Position(node.Pos())
+						hits = append(hits, fmt.Sprintf("%s (%s)", pos.String(), fnName))
+					}
+				case *ast.InterfaceType:
+					if node.Methods != nil {
+						for _, field := range node.Methods.List {
+							for _, name := range field.Names {
+								if name.Name == "HasAnyInboundFieldValue" {
+									if fnName != "" && allowed[relSlash][fnName] {
+										continue
+									}
+									pos := fset.Position(name.Pos())
+									hits = append(hits, fmt.Sprintf("%s (%s)", pos.String(), fnName))
+								}
 							}
 						}
 					}
 				}
+				return true
+			})
+		}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				checkNode(fn, fn.Name.Name)
+			} else {
+				checkNode(decl, "")
 			}
-			return true
-		})
+		}
 		return nil
 	})
 	return hits, err
@@ -145,28 +180,48 @@ func findHasAnyInboundFieldValueCallers(rootDir string) ([]string, error) {
 
 // TestHasAnyInboundFieldValue_NoOrdinaryMatchingCallers enforces the contract
 // that ordinary strict matching never calls HasAnyInboundFieldValue (only the
-// learning paths under --mock-noise-detection may call it).
+// explicitly allowlisted learning functions under --mock-noise-detection may).
 func TestHasAnyInboundFieldValue_NoOrdinaryMatchingCallers(t *testing.T) {
-	hits, err := findHasAnyInboundFieldValueCallers(".")
+	hits, err := findHasAnyInboundFieldValueCallers(".", allowedHasAnyInboundFieldValueCallers)
 	if err != nil {
 		t.Fatalf("scan pkg/agent/proxy: %v", err)
 	}
 	if len(hits) > 0 {
-		t.Fatalf("ordinary matching must not call HasAnyInboundFieldValue; found callers: %v", hits)
+		t.Fatalf("ordinary matching must not call HasAnyInboundFieldValue; found disallowed callers: %v", hits)
 	}
 
-	// Verify the guard catches a caller if one is added to a non-test file.
+	// Counter-check 1: a caller added to an ordinary non-test file is caught.
 	tmp := t.TempDir()
 	badFile := filepath.Join(tmp, "ordinary_matcher.go")
 	badSrc := "package tmp\nfunc f(ks interface{ HasAnyInboundFieldValue(string) bool }) bool { return ks.HasAnyInboundFieldValue(\"Leh\") }\n"
 	if err := os.WriteFile(badFile, []byte(badSrc), 0o600); err != nil {
 		t.Fatalf("write synthetic caller: %v", err)
 	}
-	badHits, err := findHasAnyInboundFieldValueCallers(tmp)
+	badHits, err := findHasAnyInboundFieldValueCallers(tmp, allowedHasAnyInboundFieldValueCallers)
 	if err != nil {
 		t.Fatalf("scan synthetic caller: %v", err)
 	}
 	if len(badHits) == 0 {
 		t.Fatal("guard failed to detect synthetic HasAnyInboundFieldValue caller")
+	}
+
+	// Counter-check 2: a caller in an allowlisted file path but a DIFFERENT
+	// function is still caught (allowlist enforces both file AND function).
+	tmp2 := t.TempDir()
+	sameFileDir := filepath.Join(tmp2, "integrations", "http")
+	if err := os.MkdirAll(sameFileDir, 0o755); err != nil {
+		t.Fatalf("mkdir synthetic allowlisted dir: %v", err)
+	}
+	sameFile := filepath.Join(sameFileDir, "strict_noise_detect.go")
+	sameFileSrc := "package http\nfunc ordinaryMatchHelper(ks interface{ HasAnyInboundFieldValue(string) bool }) bool { return ks.HasAnyInboundFieldValue(\"Leh\") }\n"
+	if err := os.WriteFile(sameFile, []byte(sameFileSrc), 0o600); err != nil {
+		t.Fatalf("write synthetic same-file caller: %v", err)
+	}
+	sameFileHits, err := findHasAnyInboundFieldValueCallers(tmp2, allowedHasAnyInboundFieldValueCallers)
+	if err != nil {
+		t.Fatalf("scan synthetic same-file caller: %v", err)
+	}
+	if len(sameFileHits) == 0 {
+		t.Fatal("guard failed to detect disallowed function inside allowlisted file")
 	}
 }

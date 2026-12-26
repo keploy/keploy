@@ -819,6 +819,95 @@ func isJSONContainerString(s string) bool {
 	return pkg.IsJSON([]byte(trimmed))
 }
 
+func isLongAppMadeIDForOverlap(tok string) bool {
+	return dynamicval.IsUUID(tok) || dynamicval.IsUUIDNoDash(tok) ||
+		dynamicval.IsObjectID(tok) || dynamicval.IsULID(tok) ||
+		dynamicval.IsKSUID(tok) || dynamicval.IsSnowflake(tok)
+}
+
+func isAllASCIIHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func isPlainAlphaWordPart(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsLetter(r) {
+			return false
+		}
+	}
+	if len(s) >= 8 && isAllASCIIHex(s) {
+		return false
+	}
+	return true
+}
+
+// splitJoinedWordParts splits '_'- or '-'-joined multi-word identifiers such as
+// "invoice_alice_morning_4711" or "orders-alice" into component words while
+// keeping UUIDs, ULIDs, ObjectIDs, KSUIDs, snowflakes, dates/timestamps, and
+// single-prefix IDs like "ord-12345" or "req_9f8e7d6c5b4a" whole.
+func splitJoinedWordParts(tok string) ([]string, bool) {
+	if !strings.ContainsAny(tok, "_-") {
+		return nil, false
+	}
+	if isLongAppMadeIDForOverlap(tok) || isTimestampLikeString(tok) {
+		return nil, false
+	}
+	rawParts := strings.FieldsFunc(tok, func(r rune) bool { return r == '_' || r == '-' })
+	if len(rawParts) < 2 {
+		return nil, false
+	}
+	parts := make([]string, 0, len(rawParts))
+	alphaWords := 0
+	for _, p := range rawParts {
+		w := strings.TrimFunc(strings.ToLower(p), func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		})
+		if w == "" {
+			continue
+		}
+		parts = append(parts, w)
+		if isPlainAlphaWordPart(w) {
+			alphaWords++
+		}
+	}
+	if alphaWords < 2 {
+		return nil, false
+	}
+	return parts, true
+}
+
+func hasSplittableJoinedWords(s string) bool {
+	for _, f := range strings.Fields(s) {
+		trimmed := strings.TrimFunc(f, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		})
+		if _, ok := splitJoinedWordParts(trimmed); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOverlapTextValue(s string) bool {
+	return isLearnProseFreeText(s) ||
+		strings.ContainsAny(s, " \t\r\n") ||
+		isJSONContainerString(s) ||
+		hasSplittableJoinedWords(s)
+}
+
 func normalizedProseWords(s string) []string {
 	fields := strings.Fields(s)
 	if len(fields) == 0 {
@@ -826,12 +915,17 @@ func normalizedProseWords(s string) []string {
 	}
 	out := make([]string, 0, len(fields))
 	for _, f := range fields {
-		w := strings.TrimFunc(strings.ToLower(f), func(r rune) bool {
+		raw := strings.TrimFunc(f, func(r rune) bool {
 			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 		})
-		if w != "" {
-			out = append(out, w)
+		if raw == "" {
+			continue
 		}
+		if parts, ok := splitJoinedWordParts(raw); ok {
+			out = append(out, parts...)
+			continue
+		}
+		out = append(out, strings.ToLower(raw))
 	}
 	return out
 }

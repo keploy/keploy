@@ -3092,6 +3092,7 @@ func TestStrictHTTP_RuleA_Row116_Row118_And_Hunt1b(t *testing.T) {
 
 				// v3.13.23 refuses changed query words (?env=prod -> ?env=ci) outside a test.
 				mProd := makeDynHTTPMock("onlyone-prod", http.MethodGet, "api.local", "/v1/settings?env=prod", "", "", `{"cfg":"prod"}`, t0.Add(time.Second))
+				mProd.Spec.HTTPReq.URLParams = map[string]string{"env": "prod"}
 				mmOne := newOutsideMM(t, []*models.Mock{mProd}, nil, nil, t0.Add(30*time.Second))
 				if st, b := sendRawHTTPWithHeaders(t, h, mmOne, http.MethodGet, "api.local", "/v1/settings?env=ci", "", "", nil); st != http.StatusBadGateway {
 					t.Fatalf("ruleA changed query word ?env=ci must stay refused 502 like 3.13.23, got %d %q", st, b)
