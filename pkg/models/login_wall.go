@@ -423,14 +423,22 @@ type loginWallValueStats struct {
 	outsideTest   bool
 }
 
-// LoginWallIndex stores SHA-256 hashes and recorded-window statistics for all
-// non-redacted login, cookie, and tenant header values across a recorded set,
-// scoped per (host, header). Once Finalize is called, all read methods are
-// lock-free and safe for concurrent use across HTTP/1.1, HTTP/2, and gRPC.
+type cookieChainKey struct {
+	host string
+	name string
+	hash [32]byte
+}
+
+// LoginWallIndex stores SHA-256 hashes, recorded-window statistics, and
+// transitive Set-Cookie renewal equivalence chains for all non-redacted login,
+// cookie, and tenant header values across a recorded set, scoped per host.
+// Once Finalize is called, all read methods are lock-free and safe for
+// concurrent use across HTTP/1.1, HTTP/2, and gRPC.
 type LoginWallIndex struct {
 	sched          *WindowSchedule
 	windowOverlaps [][]int
 	byScope        map[loginWallScopeKey]map[[32]byte]*loginWallValueStats
+	cookieChain    map[cookieChainKey]cookieChainKey
 	finalized      bool
 }
 
@@ -518,6 +526,262 @@ func (idx *LoginWallIndex) AddRecordingMulti(host string, reqTime time.Time, hea
 	}
 }
 
+func isClearedCookieValue(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" || v == `""` {
+		return true
+	}
+	low := strings.ToLower(v)
+	return low == "deleted" || low == "none" || low == "null"
+}
+
+func parseLoginWallCookies(raw string) map[string]string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ";")
+	var out map[string]string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		eq := strings.IndexByte(p, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(p[:eq])
+		val := strings.TrimSpace(p[eq+1:])
+		if name == "" || val == "" || LooksMaskedLoginValue(val) {
+			continue
+		}
+		if IsLoadBalancerCookieName(name) || IsAnalyticsCookieName(name) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, 4)
+		}
+		out[strings.ToLower(name)] = val
+	}
+	return out
+}
+
+func isSetCookieAttrName(low string) bool {
+	switch low {
+	case "expires", "max-age", "domain", "path", "secure", "httponly", "samesite", "priority", "partitioned":
+		return true
+	}
+	return false
+}
+
+// parseSetCookiePairs extracts (lowercased cookie name -> value) pairs from a
+// raw Set-Cookie header string (which may contain one Set-Cookie header or
+// multiple headers joined by "\n" or ", "). Commas inside Expires=... dates
+// are never misread as cookie separators.
+func parseSetCookiePairs(raw string) map[string]string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out map[string]string
+	addOne := func(entry string) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			return
+		}
+		first := entry
+		if sc := strings.IndexByte(first, ';'); sc >= 0 {
+			first = first[:sc]
+		}
+		eq := strings.IndexByte(first, '=')
+		if eq <= 0 {
+			return
+		}
+		name := strings.TrimSpace(first[:eq])
+		val := strings.TrimSpace(first[eq+1:])
+		low := strings.ToLower(name)
+		if low == "" || isSetCookieAttrName(low) || isClearedCookieValue(val) || LooksMaskedLoginValue(val) {
+			return
+		}
+		if IsLoadBalancerCookieName(low) || IsAnalyticsCookieName(low) {
+			return
+		}
+		if out == nil {
+			out = make(map[string]string, 2)
+		}
+		out[low] = val
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		start := 0
+		inExpires := false
+		for i := 0; i < len(line); i++ {
+			switch line[i] {
+			case ';':
+				rest := strings.ToLower(strings.TrimSpace(line[i+1:]))
+				inExpires = strings.HasPrefix(rest, "expires=")
+			case ',':
+				if inExpires {
+					inExpires = false
+					continue
+				}
+				after := strings.TrimSpace(line[i+1:])
+				seg := after
+				if sc := strings.IndexByte(seg, ';'); sc >= 0 {
+					seg = seg[:sc]
+				}
+				if eq := strings.IndexByte(seg, '='); eq > 0 && !strings.ContainsAny(seg[:eq], " \t") {
+					addOne(line[start:i])
+					start = i + 1
+				}
+			}
+		}
+		addOne(line[start:])
+	}
+	return out
+}
+
+func (idx *LoginWallIndex) findCookieRootMut(k cookieChainKey) cookieChainKey {
+	p, ok := idx.cookieChain[k]
+	if !ok {
+		idx.cookieChain[k] = k
+		return k
+	}
+	if p == k {
+		return k
+	}
+	root := idx.findCookieRootMut(p)
+	idx.cookieChain[k] = root
+	return root
+}
+
+func (idx *LoginWallIndex) unionCookieChain(normHost, cookieName, v1, v2 string) {
+	if idx == nil || cookieName == "" || v1 == "" || v2 == "" || v1 == v2 {
+		return
+	}
+	if idx.cookieChain == nil {
+		idx.cookieChain = make(map[cookieChainKey]cookieChainKey, 8)
+	}
+	k1 := cookieChainKey{host: normHost, name: cookieName, hash: sha256.Sum256([]byte(v1))}
+	k2 := cookieChainKey{host: normHost, name: cookieName, hash: sha256.Sum256([]byte(v2))}
+	r1 := idx.findCookieRootMut(k1)
+	r2 := idx.findCookieRootMut(k2)
+	if r1 != r2 {
+		idx.cookieChain[r2] = r1
+	}
+}
+
+// AddCookieRenewalResponse records transitive sliding-cookie links from a
+// single recorded exchange: whenever the response issues Set-Cookie for cookie
+// name=v2 to a request that carried name=v1 (same cookie name, non-LB,
+// non-analytics, non-cleared), v1 and v2 are linked as the same login under
+// host (transitively across v1 -> v2 -> ... -> vN, including background calls).
+func (idx *LoginWallIndex) AddCookieRenewalResponse(host string, reqHeaders, respHeaders map[string]string, isRedacted func(lowerHeader, rawVal string) bool) {
+	if idx == nil || len(reqHeaders) == 0 || len(respHeaders) == 0 {
+		return
+	}
+	var reqCookieRaw string
+	for k, v := range reqHeaders {
+		if strings.EqualFold(strings.TrimSpace(k), "cookie") && strings.TrimSpace(v) != "" {
+			if isRedacted != nil && isRedacted("cookie", strings.TrimSpace(v)) {
+				return
+			}
+			reqCookieRaw = v
+			break
+		}
+	}
+	if reqCookieRaw == "" {
+		return
+	}
+	reqCookies := parseLoginWallCookies(reqCookieRaw)
+	if len(reqCookies) == 0 {
+		return
+	}
+	normHost := NormalizeLoginWallHost(host)
+	for k, v := range respHeaders {
+		if !strings.EqualFold(strings.TrimSpace(k), "set-cookie") || strings.TrimSpace(v) == "" {
+			continue
+		}
+		for name, v2 := range parseSetCookiePairs(v) {
+			if v1, ok := reqCookies[name]; ok && v1 != "" && v2 != "" && v1 != v2 {
+				idx.unionCookieChain(normHost, name, v1, v2)
+			}
+		}
+	}
+}
+
+// SameCookieChain reports whether v1 and v2 for cookieName under host belong
+// to the same recorded Set-Cookie renewal chain (lock-free after Finalize).
+func (idx *LoginWallIndex) SameCookieChain(host, cookieName, v1, v2 string) bool {
+	if idx == nil || len(idx.cookieChain) == 0 || cookieName == "" || v1 == "" || v2 == "" {
+		return false
+	}
+	if v1 == v2 {
+		return true
+	}
+	normHost := NormalizeLoginWallHost(host)
+	lowName := strings.ToLower(strings.TrimSpace(cookieName))
+	h1 := sha256.Sum256([]byte(v1))
+	h2 := sha256.Sum256([]byte(v2))
+	findRO := func(hKey string) (cookieChainKey, bool, cookieChainKey, bool) {
+		lookup := func(k cookieChainKey) (cookieChainKey, bool) {
+			p, ok := idx.cookieChain[k]
+			if !ok {
+				return cookieChainKey{}, false
+			}
+			for steps := 0; steps < 64 && p != k; steps++ {
+				k = p
+				next, exists := idx.cookieChain[k]
+				if !exists {
+					break
+				}
+				p = next
+			}
+			return p, true
+		}
+		r1, ok1 := lookup(cookieChainKey{host: hKey, name: lowName, hash: h1})
+		r2, ok2 := lookup(cookieChainKey{host: hKey, name: lowName, hash: h2})
+		return r1, ok1, r2, ok2
+	}
+	if r1, ok1, r2, ok2 := findRO(normHost); ok1 && ok2 && r1 == r2 {
+		return true
+	}
+	if normHost != "" {
+		if r1, ok1, r2, ok2 := findRO(""); ok1 && ok2 && r1 == r2 {
+			return true
+		}
+	}
+	return false
+}
+
+// SameCookieLogin reports whether liveCookieRaw and recCookieRaw carry the
+// same non-LB, non-analytics session cookies, treating any cookie name whose
+// values are linked by a recorded Set-Cookie renewal chain under host as equal.
+func (idx *LoginWallIndex) SameCookieLogin(host, liveCookieRaw, recCookieRaw string) bool {
+	liveMap := parseLoginWallCookies(liveCookieRaw)
+	recMap := parseLoginWallCookies(recCookieRaw)
+	if len(liveMap) == 0 || len(liveMap) != len(recMap) {
+		return false
+	}
+	for name, lv := range liveMap {
+		rv, ok := recMap[name]
+		if !ok {
+			return false
+		}
+		if lv == rv {
+			continue
+		}
+		if idx == nil || !idx.SameCookieChain(host, name, lv, rv) {
+			return false
+		}
+	}
+	return true
+}
+
 func (idx *LoginWallIndex) recordValue(normHost, lowerHeader, normVal string, reqTime time.Time, winIdxs []int) {
 	sk := loginWallScopeKey{host: normHost, header: lowerHeader}
 	bucket := idx.byScope[sk]
@@ -551,13 +815,17 @@ func (idx *LoginWallIndex) recordValue(normHost, lowerHeader, normVal string, re
 	}
 }
 
-// Finalize precomputes window overlap adjacency from sched so subsequent
-// lookups are lock-free and O(1).
+// Finalize precomputes window overlap adjacency from sched and flattens
+// Set-Cookie renewal union-find roots so subsequent lookups are lock-free and
+// O(1).
 func (idx *LoginWallIndex) Finalize() {
 	if idx == nil || idx.finalized {
 		return
 	}
 	idx.finalized = true
+	for k := range idx.cookieChain {
+		idx.cookieChain[k] = idx.findCookieRootMut(k)
+	}
 	if idx.sched == nil || idx.sched.Len() <= 1 {
 		return
 	}
@@ -749,6 +1017,9 @@ func (idx *LoginWallIndex) Evaluate(q LoginWallQuery) (refused bool, refusedHead
 		if q.IsMaskedOrSameUser != nil && q.IsMaskedOrSameUser(k, recRaw, liveRaw) {
 			continue
 		}
+		if k == "cookie" && idx.SameCookieLogin(q.Host, liveRaw, recRaw) {
+			continue
+		}
 		if SameReadableLoginUser(k, recRaw, liveRaw) {
 			continue
 		}
@@ -894,6 +1165,10 @@ func (idx *LoginWallIndex) IsInTestRenewal(q LoginReadQuery) bool {
 		if q.IsMaskedOrSameUser != nil && q.IsMaskedOrSameUser(k, recRaw, liveRaw) {
 			continue
 		}
+		if k == "cookie" && idx.SameCookieLogin(q.Host, liveRaw, recRaw) {
+			anyDiffering = true
+			continue
+		}
 		if SameReadableLoginUser(k, recRaw, liveRaw) {
 			continue
 		}
@@ -947,7 +1222,17 @@ func (idx *LoginWallIndex) IsInTestRenewal(q LoginReadQuery) bool {
 // When the live login stands nowhere in the recording (every token new at
 // replay), nothing is walled and unused own recordings stay ahead of repeats.
 func (idx *LoginWallIndex) ClassifyLoginReadCandidate(q LoginReadQuery) (LoginReadTier, []string) {
-	sameLogin := SameLoginHeaders(q.LiveLower, q.RecLower, q.IsNoise, q.IsMaskedOrSameUser)
+	isMaskedOrSame := q.IsMaskedOrSameUser
+	if idx != nil && len(idx.cookieChain) > 0 {
+		base := isMaskedOrSame
+		isMaskedOrSame = func(lowerHeader, recRaw, liveRaw string) bool {
+			if base != nil && base(lowerHeader, recRaw, liveRaw) {
+				return true
+			}
+			return lowerHeader == "cookie" && idx.SameCookieLogin(q.Host, liveRaw, recRaw)
+		}
+	}
+	sameLogin := SameLoginHeaders(q.LiveLower, q.RecLower, q.IsNoise, isMaskedOrSame)
 	ownExclusive := q.OwnedByOpenTest && !q.Concurrent
 
 	// Never treat two different readable users (JWT sub, Basic user, static
