@@ -31,6 +31,10 @@ import (
 // treat it as a signal to skip that connection, not as a hard error.
 var ErrServerGreetingNotFound = errors.New("server Greetings not found")
 
+// ErrNoLastStatement is returned for a COM_STMT_EXECUTE of LastStatement on a
+// connection with no statement prepared last: the server refuses it (ERR 1243).
+var ErrNoLastStatement = errors.New("no statement was prepared last")
+
 // DecodePayload is used to decode mysql packets that don't consist of multiple packets within them, because we are reading per packet.
 func DecodePayload(ctx context.Context, logger *zap.Logger, data []byte, clientConn net.Conn, decodeCtx *DecodeContext) (*mysql.PacketBundle, error) {
 	//Parse the data into mysql header and payload
@@ -237,6 +241,7 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 			setPacketInfo(ctx, parsedPacket, pkt, "COM_STMT_PREPARE_OK", clientConn, lastOp, decodeCtx)
 			// Store the prepared statement to use it later
 			decodeCtx.PreparedStatements[pkt.StatementID] = pkt
+			decodeCtx.Prepared(pkt.StatementID)
 
 		} else {
 			pkt, err := phase.DecodeOk(ctx, payload, sg.CapabilityFlags)
@@ -330,12 +335,16 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 			Command: payloadType,
 		}
 		logger.Debug("COM_CHANGE_USER packet not supported, further flow can be affected")
+		decodeCtx.ForgetLastStatement()
+		decodeCtx.ForgetAllColumns()
 		setPacketInfo(ctx, parsedPacket, pkt, mysql.CommandStatusToString(mysql.COM_CHANGE_USER), clientConn, mysql.COM_CHANGE_USER, decodeCtx)
 
 	case payloadType == mysql.COM_RESET_CONNECTION:
 		pkt := &mysql.ResetConnectionPacket{
 			Command: payloadType,
 		}
+		decodeCtx.ForgetLastStatement()
+		decodeCtx.ForgetAllColumns()
 
 		setPacketInfo(ctx, parsedPacket, pkt, mysql.CommandStatusToString(mysql.COM_RESET_CONNECTION), clientConn, mysql.COM_RESET_CONNECTION, decodeCtx)
 
@@ -361,6 +370,7 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 		setPacketInfo(ctx, parsedPacket, pkt, mysql.CommandStatusToString(mysql.COM_QUERY), clientConn, mysql.COM_QUERY, decodeCtx)
 
 	case payloadType == mysql.COM_STMT_PREPARE:
+		decodeCtx.ForgetLastStatement()
 
 		pkt, err := preparedstmt.DecodeStmtPrepare(ctx, payload)
 		if err != nil {
@@ -370,7 +380,8 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 		setPacketInfo(ctx, parsedPacket, pkt, mysql.CommandStatusToString(mysql.COM_STMT_PREPARE), clientConn, mysql.COM_STMT_PREPARE, decodeCtx)
 
 	case payloadType == mysql.COM_STMT_EXECUTE:
-		stmtID := stmtIDFromExecute(payload)
+		named := stmtIDFromExecute(payload)
+		stmtID := decodeCtx.StatementID(named)
 		longData := decodeCtx.LongDataParams[stmtID]
 		if len(payload) >= 10 {
 			// Execution consumes any long-data parameters buffered for this
@@ -379,7 +390,11 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 			// recording subsequent commands on the same statement.
 			delete(decodeCtx.LongDataParams, stmtID)
 		}
-		pkt, err := preparedstmt.DecodeStmtExecute(ctx, logger, payload, decodeCtx.PreparedStatements, decodeCtx.ClientCapabilities, longData, decodeCtx.StmtParamTypes[stmtID])
+		prepared := decodeCtx.PreparedStatements
+		if sp := prepared[stmtID]; sp != nil && named != stmtID {
+			prepared = map[uint32]*mysql.StmtPrepareOkPacket{named: sp}
+		}
+		pkt, err := preparedstmt.DecodeStmtExecute(ctx, logger, payload, prepared, decodeCtx.ClientCapabilities, longData, decodeCtx.StmtParamTypes[stmtID])
 		if err != nil {
 			// Decoding failed (for example an unsupported parameter type such
 			// as NEWDECIMAL on new_params_bind_flag=1). The server may have
@@ -389,8 +404,12 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 			if len(payload) >= 10 {
 				delete(decodeCtx.StmtParamTypes, stmtID)
 			}
+			if stmtID == LastStatement {
+				err = fmt.Errorf("%w: %w", ErrNoLastStatement, err)
+			}
 			return parsedPacket, fmt.Errorf("failed to decode COM_STMT_EXECUTE packet: %w", err)
 		}
+		pkt.StatementID = stmtID
 		if pkt.NewParamsBindFlag == 1 {
 			decodeCtx.rememberParamTypes(stmtID, pkt.Parameters)
 		}
@@ -407,7 +426,9 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 		if err != nil {
 			return parsedPacket, fmt.Errorf("failed to decode COM_STMT_CLOSE packet: %w", err)
 		}
+		pkt.StatementID = decodeCtx.StatementID(pkt.StatementID)
 		// The statement is gone, and its ID may name another one later.
+		decodeCtx.closed(pkt.StatementID)
 		delete(decodeCtx.StmtParamTypes, pkt.StatementID)
 		delete(decodeCtx.LongDataParams, pkt.StatementID)
 
@@ -419,6 +440,7 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 			return parsedPacket, fmt.Errorf("failed to decode COM_STMT_RESET packet: %w", err)
 		}
 
+		pkt.StatementID = decodeCtx.StatementID(pkt.StatementID)
 		// COM_STMT_RESET discards any long data buffered on the server, so
 		// drop our record of it too — otherwise the next EXECUTE would skip a
 		// parameter whose value is genuinely in the payload.
@@ -432,6 +454,7 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 			return parsedPacket, fmt.Errorf("failed to decode COM_STMT_SEND_LONG_DATA packet: %w", err)
 		}
 
+		pkt.StatementID = decodeCtx.StatementID(pkt.StatementID)
 		// Remember that this parameter's value travelled out of band, so the
 		// following COM_STMT_EXECUTE knows not to look for it in its payload.
 		if decodeCtx.LongDataParams == nil {

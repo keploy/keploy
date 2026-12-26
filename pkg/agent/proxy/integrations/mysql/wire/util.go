@@ -63,6 +63,12 @@ type DecodeContext struct {
 	// (preparedstmt.DecodeStmtExecute). A COM_STMT_CLOSE forgets them.
 	StmtParamTypes map[uint32][]mysql.Parameter
 
+	// lastStmt is the statement the connection prepared last, nil for none
+	// (StatementID), and stmtColumns the column definitions the server sent
+	// last for each statement, by its ID (RememberColumns).
+	lastStmt    *uint32
+	stmtColumns map[uint32][]*mysql.ColumnDefinition41
+
 	// StmtIDToQuery maps the connection's prepared statements, by ID, to
 	// their queries. Replay sets it when a COM_STMT_PREPARE matches; record
 	// sets it when a COM_STMT_PREPARE_OK answers one, and records the query

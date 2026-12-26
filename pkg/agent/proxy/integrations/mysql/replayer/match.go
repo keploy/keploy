@@ -2968,6 +2968,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				if decodeCtx.PreparedStatements != nil {
 					decodeCtx.PreparedStatements[newStmtID] = prepareOk
 				}
+				decodeCtx.Prepared(newStmtID)
 				if decodeCtx.StmtIDToQuery != nil {
 					decodeCtx.StmtIDToQuery[newStmtID] = sp.Query
 				}
@@ -3219,6 +3220,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			if sp, ok := req.Message.(*mysql.StmtPreparePacket); ok && sp != nil {
 				// Store in the prepared statements map so that it can be used during EXEC/CLOSE
 				decodeCtx.PreparedStatements[prepareOkRespCopy.StatementID] = &prepareOkRespCopy
+				decodeCtx.Prepared(prepareOkRespCopy.StatementID)
 				// maintain a runtime stmtID -> query map so EXEC/CLOSE can be matched by query.
 				decodeCtx.StmtIDToQuery[prepareOkRespCopy.StatementID] = sp.Query
 				if debugOn {

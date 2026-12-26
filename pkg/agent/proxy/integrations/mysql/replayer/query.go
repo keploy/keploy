@@ -2,6 +2,7 @@ package replayer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -111,6 +112,19 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 
 			// Decode the command
 			commandPkt, err := wire.DecodePayload(ctx, logger, command, clientConn, decodeCtx)
+			if errors.Is(err, wire.ErrNoLastStatement) {
+				// What the server answers. A client that sends an EXECUTE
+				// behind its PREPARE reads this after a refused PREPARE, and
+				// goes on using the connection.
+				var seq byte = 1
+				if len(command) >= 4 {
+					seq = command[3] + 1
+				}
+				if err := writeERR(ctx, logger, clientConn, seq, noStatementErrCode, missErrState, noLastStatementMessage, decodeCtx); err != nil {
+					return err
+				}
+				continue
+			}
 			if err != nil {
 				utils.LogError(logger, err, "failed to decode the MySQL packet from the client")
 				return err
@@ -415,23 +429,35 @@ func answerMiss(ctx context.Context, logger *zap.Logger, clientConn net.Conn, re
 	if req.Header != nil && req.Header.Header != nil {
 		seq = req.Header.Header.SequenceID + 1
 	}
-	errPkt := &mysql.PacketBundle{
-		Header: &mysql.PacketInfo{Type: mysql.StatusToString(mysql.ERR), Header: &mysql.Header{SequenceID: seq}},
-		Message: &mysql.ERRPacket{
-			Header:         mysql.ERR,
-			ErrorCode:      missErrCode,
-			SQLStateMarker: "#",
-			SQLState:       missErrState,
-			ErrorMessage:   missErrMessage,
-		},
-	}
-	buf, err := wire.EncodeToBinary(ctx, logger, errPkt, clientConn, decodeCtx)
-	if err == nil {
-		_, err = clientConn.Write(buf)
-	}
-	if err != nil {
+	if err := writeERR(ctx, logger, clientConn, seq, missErrCode, missErrState, missErrMessage, decodeCtx); err != nil {
 		logger.Debug("could not answer a command with no matching mock with an error", zap.Error(err))
 		return false, models.MismatchReported{Err: missErr}
 	}
 	return true, nil
+}
+
+// noStatementErrCode and noLastStatementMessage are a MariaDB server's answer to
+// a COM_STMT_EXECUTE of the statement ID -1 with no statement prepared last
+// (ER_UNKNOWN_STMT_HANDLER).
+const (
+	noStatementErrCode     uint16 = 1243
+	noLastStatementMessage        = "Unknown prepared statement handler (4294967295) given to mysqld_stmt_execute"
+)
+
+// writeERR answers a command with an ERR packet of sequence id seq.
+func writeERR(ctx context.Context, logger *zap.Logger, clientConn net.Conn, seq uint8, code uint16, state, message string, decodeCtx *wire.DecodeContext) error {
+	buf, err := wire.EncodeToBinary(ctx, logger, &mysql.PacketBundle{
+		Header: &mysql.PacketInfo{Type: mysql.StatusToString(mysql.ERR), Header: &mysql.Header{SequenceID: seq}},
+		Message: &mysql.ERRPacket{
+			Header:         mysql.ERR,
+			ErrorCode:      code,
+			SQLStateMarker: "#",
+			SQLState:       state,
+			ErrorMessage:   message,
+		},
+	}, clientConn, decodeCtx)
+	if err == nil {
+		_, err = clientConn.Write(buf)
+	}
+	return err
 }

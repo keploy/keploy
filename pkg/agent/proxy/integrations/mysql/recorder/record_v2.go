@@ -2036,6 +2036,10 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		}
 		decodeCtx.LastOp.Store(clientKey, wire.RESET)
 		decodeCtx.MarkDatabaseUnknown()
+		// A capture that lost a part of this answer may have lost whole
+		// exchanges behind it: a PREPARE, or an answer with new definitions.
+		decodeCtx.ForgetLastStatement()
+		decodeCtx.ForgetAllColumns()
 		leaveOut(sess, reqTs, later(reqTs, sess.DestStream.LastReadTime()), leftOutAlone(err))
 		reportFault(logger, sess, err, true)
 		lastEnd = later(lastEnd, reqTs)
@@ -2611,7 +2615,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				op := cmdBuf[4]
 				decodeCtx.LastOp.Store(clientKey, op)
 				seq := responseSeq(mysql.CommandStatusToString(op), respFirst)
-				_, resTs, rerr := collectResponseV2(ctx, logger, sess, decodeCtx, clientKey, op, &seq, &carry)
+				_, resTs, rerr := collectResponseV2(ctx, logger, sess, decodeCtx, clientKey, op, statementOf(decodeCtx, cmdBuf), &seq, &carry)
 				decodeCtx.LastOp.Store(clientKey, wire.RESET)
 				if rerr != nil && !errors.Is(rerr, errNotRecorded) {
 					if err := fail(reqTs, rerr, &seq); err != nil {
@@ -2705,6 +2709,30 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				}
 				continue
 			}
+			if cmdBuf[4] == comStmtBulkExecute {
+				stmtID := statementOf(decodeCtx, cmdBuf)
+				// It sends the types its values have, which the statement keeps.
+				delete(decodeCtx.StmtParamTypes, stmtID)
+				seq := responseSeq("COM_STMT_BULK_EXECUTE", respFirst)
+				decodeCtx.LastOp.Store(clientKey, mysql.COM_STMT_EXECUTE)
+				_, resTs, rerr := collectResponseV2(ctx, logger, sess, decodeCtx, clientKey, mysql.COM_STMT_EXECUTE, stmtID, &seq, &carry)
+				decodeCtx.LastOp.Store(clientKey, wire.RESET)
+				if rerr != nil && !errors.Is(rerr, errNotRecorded) {
+					if err := fail(reqTs, rerr, &seq); err != nil {
+						return err
+					}
+					continue
+				}
+				lastEnd = later(reqTs, resTs)
+				leaveOut(sess, reqTs, resTs, notRecorded("the replayer cannot serve a COM_STMT_BULK_EXECUTE"))
+				inResp = false
+				if taken == nil {
+					if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, 0, nil); oerr != nil {
+						return oerr
+					}
+				}
+				continue
+			}
 			shape, known := singlePacketReply[cmdBuf[4]]
 			if !known {
 				err := found("V2: unsupported mysql command", framingLost("command %s, whose response it cannot frame", cmdPkt.Header.Type))
@@ -2747,7 +2775,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		respBytesBefore := sess.DestStream.Consumed()
 		carryBytes := int64(len(carry))
 		seq := responseSeq(cmdPkt.Header.Type, respFirst)
-		respBundle, resTs, err := collectResponseV2(ctx, logger, sess, decodeCtx, clientKey, lastOp, &seq, &carry)
+		respBundle, resTs, err := collectResponseV2(ctx, logger, sess, decodeCtx, clientKey, lastOp, statementOf(decodeCtx, cmdBuf), &seq, &carry)
 		if err == nil && (joined || seq.oversized) {
 			// Framed, so the connection's recording goes on; not replayable,
 			// so the exchange is left out.
@@ -2878,11 +2906,27 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 // decode ends the recording with ErrFramingLost: it never returns a nil bundle
 // for the caller to skip, because the rest of a skipped response is still on
 // the stream.
-func collectResponseV2(ctx context.Context, logger *zap.Logger, sess *supervisor.Session, decodeCtx *wire.DecodeContext, clientKey net.Conn, lastOp byte, seq *packetSeq, carry *[]byte) (*mysql.PacketBundle, time.Time, error) {
+//
+// stmtID is the statement an EXECUTE executes. The column definitions its
+// answer carries are kept for the answers that leave them out. When an answer is
+// not read to its end, the caller forgets them (fail).
+func collectResponseV2(ctx context.Context, logger *zap.Logger, sess *supervisor.Session, decodeCtx *wire.DecodeContext, clientKey net.Conn, lastOp byte, stmtID uint32, seq *packetSeq, carry *[]byte) (*mysql.PacketBundle, time.Time, error) {
 	command := seq.what
 	firstBuf, err := firstResponsePacket(ctx, logger, sess, seq, carry)
 	if err != nil {
 		return nil, sess.DestStream.LastReadTime(), err
+	}
+	var known []*mysql.ColumnDefinition41
+	if lastOp == mysql.COM_STMT_EXECUTE {
+		if count, leftOut := columnsLeftOut(decodeCtx, firstBuf); leftOut {
+			cols, ok := decodeCtx.Columns(stmtID)
+			if !ok || uint64(len(cols)) != count {
+				decodeCtx.ForgetColumns(stmtID)
+				err := frameWithoutColumns(ctx, logger, sess, decodeCtx, seq)
+				return nil, sess.DestStream.LastReadTime(), err
+			}
+			known, firstBuf = cols, saysColumnsFollow(firstBuf)
+		}
 	}
 	firstPkt, err := wire.DecodePayload(ctx, logger, firstBuf, clientKey, decodeCtx)
 	if err != nil {
@@ -2924,9 +2968,16 @@ func collectResponseV2(ctx context.Context, logger *zap.Logger, sess *supervisor
 		if !ok {
 			return nil, sess.DestStream.LastReadTime(), notAResponseHead(logger, sess, command, firstPkt)
 		}
-		ts, err := assembleBinaryResultSetV2(ctx, logger, sess, decodeCtx, firstPkt, rs, seq)
+		ts, err := assembleBinaryResultSetV2(ctx, logger, sess, decodeCtx, firstPkt, rs, stmtID, known, seq)
 		if err != nil {
 			return nil, ts, err
+		}
+		if known != nil {
+			var headSeq byte = 1
+			if firstPkt.Header != nil && firstPkt.Header.Header != nil {
+				headSeq = firstPkt.Header.Header.SequenceID
+			}
+			putColumnsBack(rs, headSeq)
 		}
 		decodeCtx.LastOp.Store(clientKey, wire.RESET)
 		if rs.FinalResponse != nil && terminatorMoreResults(rs.FinalResponse.Data) {
@@ -2944,6 +2995,7 @@ func collectResponseV2(ctx context.Context, logger *zap.Logger, sess *supervisor
 			forgetPrepared(decodeCtx, sp)
 			return nil, ts, err
 		}
+		decodeCtx.RememberColumns(sp.StatementID, sp.ColumnDefs)
 		decodeCtx.LastOp.Store(clientKey, mysql.OK)
 		return firstPkt, ts, nil
 
@@ -3163,9 +3215,13 @@ func assembleTextResultSetV2(ctx context.Context, logger *zap.Logger, sess *supe
 	}
 }
 
-func assembleBinaryResultSetV2(ctx context.Context, logger *zap.Logger, sess *supervisor.Session, decodeCtx *wire.DecodeContext, headPkt *mysql.PacketBundle, rs *mysql.BinaryProtocolResultSet, seq *packetSeq) (time.Time, error) {
+// assembleBinaryResultSetV2 reads the rest of the answer to an EXECUTE of
+// stmtID. known are its column definitions when the answer leaves them out
+// (putColumnsBack), nil when it carries them.
+func assembleBinaryResultSetV2(ctx context.Context, logger *zap.Logger, sess *supervisor.Session, decodeCtx *wire.DecodeContext, headPkt *mysql.PacketBundle, rs *mysql.BinaryProtocolResultSet, stmtID uint32, known []*mysql.ColumnDefinition41, seq *packetSeq) (time.Time, error) {
 	ts := sess.DestStream.LastReadTime()
-	for i := uint64(0); i < rs.ColumnCount; i++ {
+	rs.Columns = known
+	for i := uint64(len(known)); i < rs.ColumnCount; i++ {
 		buf, err := readResponsePacket(ctx, logger, sess, seq, "column definition")
 		if err != nil {
 			return ts, err
@@ -3182,6 +3238,9 @@ func assembleBinaryResultSetV2(ctx context.Context, logger *zap.Logger, sess *su
 		return ts, err
 	}
 	ts = sess.DestStream.LastReadTime()
+	if known == nil {
+		decodeCtx.RememberColumns(stmtID, rs.Columns)
+	}
 	rs.EOFAfterColumns = eofBuf
 	if opensCursor(eofBuf) {
 		// The execute opened a cursor: its rows stay on the server until the

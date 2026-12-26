@@ -258,20 +258,25 @@ func clearSkippedCommandState(decodeCtx *wire.DecodeContext, clientKey net.Conn,
 		decodeCtx.LastOp.Store(clientKey, wire.RESET)
 	}
 	decodeCtx.MarkDatabaseUnknown()
+	// The hook that missed bytes may have missed a PREPARE, or an answer with
+	// new column definitions.
+	defer func() {
+		decodeCtx.ForgetLastStatement()
+		decodeCtx.ForgetAllColumns()
+	}()
 	if len(cmdBuf) <= 4 {
 		return
 	}
 	switch cmdBuf[4] {
 	case mysql.COM_STMT_EXECUTE:
 		if len(cmdBuf) >= 9 {
-			stmtID := binary.LittleEndian.Uint32(cmdBuf[5:9])
+			stmtID := statementOf(decodeCtx, cmdBuf)
 			delete(decodeCtx.LongDataParams, stmtID)
 			delete(decodeCtx.StmtParamTypes, stmtID)
 		}
 	case mysql.COM_STMT_RESET:
 		if len(cmdBuf) >= 9 {
-			stmtID := binary.LittleEndian.Uint32(cmdBuf[5:9])
-			delete(decodeCtx.LongDataParams, stmtID)
+			delete(decodeCtx.LongDataParams, statementOf(decodeCtx, cmdBuf))
 		}
 	case mysql.COM_RESET_CONNECTION, mysql.COM_CHANGE_USER:
 		clear(decodeCtx.PreparedStatements)
@@ -891,6 +896,11 @@ func opensCursor(eof []byte) bool {
 // comStmtFetch is COM_STMT_FETCH, which asks a cursor for rows. The decoder
 // has none for it.
 const comStmtFetch = 0x1c
+
+// comStmtBulkExecute is MariaDB's COM_STMT_BULK_EXECUTE: one statement executed
+// for many rows of parameters. The decoder has none for it. It is answered as a
+// COM_STMT_EXECUTE is.
+const comStmtBulkExecute = 0xfa
 
 // frameFetchReply reads the reply to a COM_STMT_FETCH to its end, checking
 // each packet's sequence id: binary rows of the cursor, each starting 0x00,

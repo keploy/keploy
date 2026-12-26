@@ -172,9 +172,11 @@ func TestRecordV2_AMariaDBPreparedStatementIsRecordedWithItsExtendedMetadata(t *
 }
 
 // A MariaDB server leaves out an EXECUTE's column definitions when the client
-// has them cached (metadata-follows 0). Read as if they followed, its rows
-// would be recorded as definitions: the exchange is left out instead, and the
-// commands after it are still recorded.
+// has them cached (metadata-follows 0). These were never seen by keploy: the
+// PREPARE's answer names no columns (as an INSERT ... RETURNING's does), and
+// the EXECUTE that brought them is not in the recording. Read as if they
+// followed, its rows would be recorded as definitions: the exchange is left
+// out instead, and the commands after it are still recorded.
 func TestRecordV2_AMariaDBResultSetWithoutItsDefinitionsIsLeftOut(t *testing.T) {
 	t.Parallel()
 	h, leftOut, at := mariaDBLogin(t)
@@ -182,14 +184,14 @@ func TestRecordV2_AMariaDBResultSetWithoutItsDefinitionsIsLeftOut(t *testing.T) 
 	h.logger = zap.New(core)
 	h.sess.Logger = h.logger
 	param := mariaDBColumn("?", []byte{0x00}, 0x3f, 0, byte(mysql.FieldTypeVarString))
-	data := mariaDBColumn("data", jsonFormat, 0x2d, 0xffffffff, byte(mysql.FieldTypeBLOB))
-	h.pushClient(wrapPacket(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT data FROM t WHERE id = ? AND n = ?"...), 0), at())
-	for _, p := range prepareOK(false, [][]byte{param, param}, [][]byte{data}) {
+	h.pushClient(wrapPacket(append([]byte{mysql.COM_STMT_PREPARE}, "INSERT INTO t (id, n) VALUES (?, ?) RETURNING data"...), 0), at())
+	for _, p := range prepareOK(false, [][]byte{param, param}, nil) {
 		h.pushDest(p, at())
 	}
 	h.pushClient(typedExecuteCommand(undecodableStmtID, true, 1, "a"), at())
 	row := append([]byte{0x00, 0x00}, lenencStr(`{"k":1}`)...)
-	for _, p := range frame([][]byte{{0x01, 0x00}, row, eofPayload}) {
+	// The EOF that ends the definitions comes without them too.
+	for _, p := range frame([][]byte{{0x01, 0x00}, eofPayload, row, eofPayload}) {
 		h.pushDest(p, at())
 	}
 	h.pushClient(cannedCOMQuery(t, 0, "SELECT 1"), at())
@@ -207,10 +209,13 @@ func TestRecordV2_AMariaDBResultSetWithoutItsDefinitionsIsLeftOut(t *testing.T) 
 	}
 	// Left out for what it is, not for rows misread as definitions.
 	// Its reason is said once, at WARN or, past the WARN's rate, at DEBUG.
+	var reasons []string
 	if n := logs.FilterFieldKey("reason").Filter(func(e observer.LoggedEntry) bool {
-		return strings.Contains(e.ContextMap()["reason"].(string), "leaves out its column definitions (MariaDB's metadata cache)")
+		reason := e.ContextMap()["reason"].(string)
+		reasons = append(reasons, reason)
+		return strings.Contains(reason, "leaves out its column definitions (MariaDB's metadata cache)")
 	}).Len(); n != 1 {
-		t.Errorf("%d exchanges left out for leaving out their definitions, want the EXECUTE", n)
+		t.Errorf("%d exchanges left out for leaving out their definitions, want the EXECUTE; left out for %q", n, reasons)
 	}
 	if n := len(mocksOf(got, "COM_QUERY")); n != 2 {
 		t.Errorf("recorded %d COM_QUERYs after it, want 2", n)
