@@ -876,6 +876,35 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if len(pool) == 1 {
 			return h.ruleAPickForCall(mockDb, pool, isReadOnlyCall, servedTracker)
 		}
+		// For writes with multiple route candidates, find the closest request
+		// over the whole tier (used and unused included) BEFORE dropping used
+		// recordings. Otherwise a repeated operation (e.g. a second JSON-RPC
+		// eth_blockNumber or second ops notify) could have its used recording
+		// dropped and fall onto an unrelated unused operation (eth_getBalance
+		// or billing notify).
+		if !isReadOnlyCall {
+			minDiffs := -1
+			var closest []*models.Mock
+			for _, m := range pool {
+				if m == nil {
+					continue
+				}
+				diffs := strictDiff(ctx, input, live, m, n)
+				if minDiffs < 0 || len(diffs) < minDiffs {
+					minDiffs = len(diffs)
+					closest = closest[:0]
+					closest = append(closest, m)
+				} else if len(diffs) == minDiffs {
+					closest = append(closest, m)
+				}
+			}
+			if len(closest) > 0 && len(closest) < len(pool) {
+				pool = closest
+				if len(pool) == 1 {
+					return h.ruleAPickForCall(mockDb, pool, isReadOnlyCall, servedTracker)
+				}
+			}
+		}
 		// Filter to candidates not yet served by outside second look's non-consuming
 		// mark first so polling sequences (loading, loading, ready)
 		// advance 1, 2, 3, 3, 3 even when bodies are identical.

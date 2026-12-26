@@ -365,6 +365,9 @@ func (h *HTTP) tryServeExactLiteralFromSet(
 	if loadErr != nil || loaded == nil || loaded.Spec.HTTPResp == nil {
 		return nil, false, loadErr
 	}
+	if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+		_ = dbUsed.MarkMockAsUsed(*picked)
+	}
 	if tr != nil {
 		tr.markRuleAServed(picked.Name)
 	}

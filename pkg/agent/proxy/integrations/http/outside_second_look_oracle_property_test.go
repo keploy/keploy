@@ -311,8 +311,29 @@ func TestOutsideSecondLook_ReleasedOracleProperty200(t *testing.T) {
 
 type outsideUsedHuntMockDb struct {
 	*outsideConsumeMockDb
-	used map[string]bool
-	disk []*models.Mock
+	used  map[string]bool
+	disk  []*models.Mock
+	kept  map[any]any
+	epoch uint64
+}
+
+func (d *outsideUsedHuntMockDb) StagingEpoch() uint64 {
+	if d.epoch == 0 {
+		return 1
+	}
+	return d.epoch
+}
+
+func (d *outsideUsedHuntMockDb) Keep(slot any, mk func() any) (any, bool) {
+	if d.kept == nil {
+		d.kept = make(map[any]any)
+	}
+	if v, ok := d.kept[slot]; ok {
+		return v, true
+	}
+	v := mk()
+	d.kept[slot] = v
+	return v, true
 }
 
 func (d *outsideUsedHuntMockDb) OutsideUsedBetween(name string) bool {
@@ -378,6 +399,13 @@ func TestOutsideSecondLook_UsedCloser_JSONArray_SpilledResponse_And_Ordering(t *
 			},
 			used: map[string]bool{mBlock.Name: true},
 		}
+		// Mark mBlock as actually served in replay via servedInReplayFor so
+		// pickFromTier's used-write filter executes the real production path.
+		st := servedInReplayFor(db)
+		if st == nil {
+			t.Fatal("test setup: expected non-nil servedInReplayFor tracker")
+		}
+		st.recordServedWithDateSig(mBlock.Name, "")
 		u, _ := url.Parse("http://api.local/")
 		in := &req{
 			method: "POST",
@@ -393,6 +421,41 @@ func TestOutsideSecondLook_UsedCloser_JSONArray_SpilledResponse_And_Ordering(t *
 		picked := h.selectOutsideRuleASecondLook(ctx, in, liveDestination(ctx, in), db, n, []*models.Mock{mBlock, mBal}, nil)
 		if picked == nil || picked.Name != "rpc-block" {
 			t.Fatalf("second look must serve rpc-block, got %v", picked)
+		}
+	})
+
+	// Second notify write on "ops" channel after "ops" was already served must
+	// pick "ops" (1 diff) and never fall onto unused "billing" (2 diffs).
+	t.Run("used_closer_notify_channel_falls_back_to_second_look", func(t *testing.T) {
+		mOps := mkRec("notify-ops", "/v1/notify", `{"channel":"ops","text":"boot-1"}`, `{"sent":"ops"}`, t0)
+		mBill := mkRec("notify-billing", "/v1/notify", `{"channel":"billing","text":"invoice-1"}`, `{"sent":"billing"}`, t0.Add(time.Second))
+		db := &outsideUsedHuntMockDb{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				session:   []*models.Mock{mOps, mBill},
+			},
+			used: map[string]bool{mOps.Name: true},
+		}
+		st := servedInReplayFor(db)
+		if st == nil {
+			t.Fatal("test setup: expected non-nil servedInReplayFor tracker")
+		}
+		st.recordServedWithDateSig(mOps.Name, "")
+		u, _ := url.Parse("http://api.local/v1/notify")
+		in := &req{
+			method: "POST",
+			url:    u,
+			header: nethttp.Header{"Content-Type": {"application/json"}},
+			body:   []byte(`{"channel":"ops","text":"boot-2"}`),
+		}
+		n := h.newStrictNoiseFor(ctx, in, nil, nil, nil).withSources(db)
+		filtered := h.filterOutsideChangedWriteCandidates(ctx, in, liveDestination(ctx, in), db, n, []*models.Mock{mOps, mBill})
+		if len(filtered) != 0 {
+			t.Fatalf("filter must return nil when used ops is closer than unused billing, got %s", filtered[0].Name)
+		}
+		picked := h.selectOutsideRuleASecondLook(ctx, in, liveDestination(ctx, in), db, n, []*models.Mock{mOps, mBill}, nil)
+		if picked == nil || picked.Name != "notify-ops" {
+			t.Fatalf("second look must serve notify-ops, got %v", picked)
 		}
 	})
 
@@ -676,8 +739,8 @@ type unbegunGapExactMockDb struct {
 }
 
 func (d *unbegunGapExactMockDb) ExactServing() bool { return true }
-func (d *unbegunGapExactMockDb) RecordedWindowSchedule() []models.TestWindow {
-	return d.wins
+func (d *unbegunGapExactMockDb) RecordedWindowSchedule() *models.WindowSchedule {
+	return models.NewWindowSchedule(d.wins)
 }
 func (d *unbegunGapExactMockDb) InPool(m *models.Mock) (bool, bool) {
 	if m == nil {
