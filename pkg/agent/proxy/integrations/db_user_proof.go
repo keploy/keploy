@@ -105,10 +105,10 @@ func buildProofFromStore(db MockMemDb, kind models.Kind, fallbackPools ...[]*mod
 		if target == nil {
 			continue
 		}
-		if kindR, ok := target.(RecordedSetRanger); ok {
+		if _, ok := target.(RecordedSetRanger); ok {
 			b := models.NewDBUserViewProofBuilder(kind)
 			visited := 0
-			whole, err := kindR.RangeRecordedSet(kind, func(_ string, load func() (*models.Mock, error)) bool {
+			whole, err := RangeRecordedSetRequestsOnly(target, kind, func(_ string, load func() (*models.Mock, error)) bool {
 				visited++
 				mk, lerr := load()
 				if lerr != nil {
@@ -132,10 +132,10 @@ func buildProofFromStore(db MockMemDb, kind models.Kind, fallbackPools ...[]*mod
 				return b.Finalize(), true
 			}
 		}
-		if allR, ok := target.(AllRecordedSetRanger); ok {
+		if _, ok := target.(AllRecordedSetRanger); ok {
 			b := models.NewDBUserViewProofBuilder(kind)
 			visited := 0
-			whole, err := allR.RangeAllRecordedSet(func(_ string, load func() (*models.Mock, error)) bool {
+			whole, err := RangeAllRecordedSetRequestsOnly(target, func(_ string, load func() (*models.Mock, error)) bool {
 				visited++
 				mk, lerr := load()
 				if lerr != nil {

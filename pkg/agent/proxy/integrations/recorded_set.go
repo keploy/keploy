@@ -35,6 +35,23 @@ func RangeRecordedSet(db MockMemDb, kind models.Kind, visit func(name string, lo
 	return false, nil
 }
 
+// RecordedSetRequestsOnlyRanger is an explicit opt-in counterpart to
+// RecordedSetRanger for multi-recording scan/index/proof callers that inspect
+// requests or hydrate one ShallowCopy at a time, allowing on-disk stores to
+// leave spilled response payloads elided on disk.
+type RecordedSetRequestsOnlyRanger interface {
+	RangeRecordedSetRequestsOnly(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (whole bool, err error)
+}
+
+// RangeRecordedSetRequestsOnly calls db's opt-in request-only kind ranger when
+// implemented, falling back to RangeRecordedSet otherwise.
+func RangeRecordedSetRequestsOnly(db MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (whole bool, err error) {
+	if r, ok := db.(RecordedSetRequestsOnlyRanger); ok {
+		return r.RangeRecordedSetRequestsOnly(kind, visit)
+	}
+	return RangeRecordedSet(db, kind, visit)
+}
+
 // AllRecordedSetRanger is an optional MockMemDb capability that enumerates the
 // COMPLETE staged test set across EVERY kind (both resident and on-disk mocks,
 // each once by name, whatever any test window or consume left in the trees).
@@ -52,6 +69,23 @@ func RangeAllRecordedSet(db MockMemDb, visit func(name string, load func() (*mod
 		return r.RangeAllRecordedSet(visit)
 	}
 	return false, nil
+}
+
+// AllRecordedSetRequestsOnlyRanger is an explicit opt-in counterpart to
+// AllRecordedSetRanger for multi-recording index/proof callers that inspect
+// requests or hydrate one ShallowCopy at a time, allowing on-disk stores to
+// leave spilled response payloads elided on disk.
+type AllRecordedSetRequestsOnlyRanger interface {
+	RangeAllRecordedSetRequestsOnly(visit func(name string, load func() (*models.Mock, error)) bool) (whole bool, err error)
+}
+
+// RangeAllRecordedSetRequestsOnly calls db's opt-in request-only all-kind
+// ranger when implemented, falling back to RangeAllRecordedSet otherwise.
+func RangeAllRecordedSetRequestsOnly(db MockMemDb, visit func(name string, load func() (*models.Mock, error)) bool) (whole bool, err error) {
+	if r, ok := db.(AllRecordedSetRequestsOnlyRanger); ok {
+		return r.RangeAllRecordedSetRequestsOnly(visit)
+	}
+	return RangeAllRecordedSet(db, visit)
 }
 
 // StagingEpochReader is an optional MockMemDb capability returning the current

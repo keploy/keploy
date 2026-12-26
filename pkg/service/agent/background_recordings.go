@@ -248,7 +248,7 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 	if len(active) == 1 {
 		ri := 0
 		stopped := false
-		err := active[0].StreamRecorded(func(dm *models.Mock) bool {
+		err := active[0].StreamRecordedRequestsOnly(func(dm *models.Mock) bool {
 			if dm == nil {
 				return true
 			}
@@ -296,7 +296,7 @@ func streamRecordedMerged(resident [][]*models.Mock, disks []*proxyPkg.DiskMocks
 		var streamErr error
 		diskRef := d
 		next, stop := iter.Pull(func(yield func(*models.Mock) bool) {
-			streamErr = diskRef.StreamRecorded(func(dm *models.Mock) bool {
+			streamErr = diskRef.StreamRecordedRequestsOnly(func(dm *models.Mock) bool {
 				if dm == nil {
 					return true
 				}

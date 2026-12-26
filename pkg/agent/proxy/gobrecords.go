@@ -79,6 +79,14 @@ type lesson struct {
 // enough, and a burst above it builds decoders that are then dropped.
 const maxKeptDecoders = 32
 
+// standaloneSpillGobMinBytes is the response-size floor above which spilled
+// response blobs encode/decode as standalone gob streams so multi-megabyte
+// answers never pin giant type lessons or grow pooled encoder/decoder buffers.
+const standaloneSpillGobMinBytes = 256 * 1024
+
+// maxPooledGobBufBytes caps retained encBuf and pooled keptDecoder buffers.
+const maxPooledGobBufBytes = 1 << 20
+
 // keptDecoder is a gob.Decoder kept across records, with how many of the
 // store's lessons it has read.
 type keptDecoder struct {
@@ -316,6 +324,18 @@ func (g *gobRecords) encodeLocked(v any, resp bool, offset int64, store func([]b
 	return buf.Bytes(), nil
 }
 
+// encodeStandalone encodes v as a self-contained gob stream using a throwaway
+// encoder and buffer so large spilled responses never grow g.enc/g.encBuf or
+// store multi-megabyte type lessons.
+func (g *gobRecords) encodeStandalone(v any) ([]byte, error) {
+	g.encodes.Add(1)
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // encodeOnce returns v as the store's encoder writes it next.
 func (g *gobRecords) encodeOnce(v any) ([]byte, error) {
 	g.encodes.Add(1)
@@ -323,7 +343,11 @@ func (g *gobRecords) encodeOnce(v any) ([]byte, error) {
 	if err := g.enc.Encode(v); err != nil {
 		return nil, err
 	}
-	return bytes.Clone(g.encBuf.Bytes()), nil
+	out := bytes.Clone(g.encBuf.Bytes())
+	if g.encBuf.Cap() > maxPooledGobBufBytes {
+		g.encBuf = bytes.Buffer{}
+	}
+	return out, nil
 }
 
 // decodeRecord decodes the record rec stored at off into a new T.
@@ -347,7 +371,9 @@ func decodeRecord[T any](d *DiskMocks, off int64, rec []byte) (*T, error) {
 	if err := k.decode(rec, v); err != nil {
 		return nil, err
 	}
-	g.put(k)
+	if len(rec) <= maxPooledGobBufBytes {
+		g.put(k)
+	}
 	return v, nil
 }
 
