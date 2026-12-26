@@ -117,3 +117,37 @@ func TestExpectContinueRefused_HydratedSpilledMockClosesConnection(t *testing.T)
 	require.NoError(t, err)
 	require.True(t, mockResponseClosesConn(hydrated), "hydrated spilled mock must preserve Connection: close")
 }
+
+func TestApplyDynamicEchoes_ClearsSpilledOrigin(t *testing.T) {
+	body := `{"requestId":"11111111-2222-4333-8444-555555555555","payload":"` + strings.Repeat("A", 16*1024) + `"}`
+	resp := &models.HTTPResp{
+		StatusCode: 200,
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     map[string]string{"Content-Type": "application/json"},
+		Body:       body,
+	}
+	m := &models.Mock{
+		Name: "m-echo-spilled",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq: &models.HTTPReq{Method: "POST", URL: "http://svc/echo"},
+		},
+	}
+	m.SetSpilled(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		cp := *resp
+		return &cp, nil, nil
+	}, int64(len(body)), sha256.Sum256([]byte(body)))
+
+	hydrated, err := withResponse(m)
+	require.NoError(t, err)
+	require.NotNil(t, hydrated.SpilledOrigin(), "unmodified hydrated copy retains shared SpilledOrigin")
+
+	echoedMock, count := applyDynamicEchoes(nil, hydrated, []dynamicPair{{
+		rec:  "11111111-2222-4333-8444-555555555555",
+		live: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+	}})
+	require.Equal(t, 1, count)
+	require.Contains(t, echoedMock.Spec.HTTPResp.Body, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+	require.Nil(t, echoedMock.SpilledOrigin(), "echo-rewritten copy must clear SpilledOrigin so keptAnswers never caches per-request echoes")
+}

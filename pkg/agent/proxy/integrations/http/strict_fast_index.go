@@ -2031,6 +2031,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !provenswitch.On() && !integrations.ExactServing(db) && isRead {
 			claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 		}
+		if len(cand.pairs) > 0 {
+			claimCtx = context.WithValue(claimCtx, needHydratedResponseKey{}, true)
+		}
 		claimedMock, claimed, claimErr := h.claim(claimCtx, m, db, nil, nil)
 		if claimErr != nil {
 			return nil, false, claimErr
@@ -2505,6 +2508,9 @@ func (h *HTTP) strictLastDoorServe(
 	claimCtx := ctx
 	if !provenswitch.On() && !exactServing && !isWrite {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+	}
+	if len(cand.pairs) > 0 {
+		claimCtx = context.WithValue(claimCtx, needHydratedResponseKey{}, true)
 	}
 	claimedMock, claimed, claimErr := h.claim(claimCtx, picked, mockDb, nil, nil)
 	if claimErr != nil {

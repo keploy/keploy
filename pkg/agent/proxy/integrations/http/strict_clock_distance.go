@@ -1565,6 +1565,9 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
+	if len(candByMock[picked].pairs) > 0 {
+		claimCtx = context.WithValue(claimCtx, needHydratedResponseKey{}, true)
+	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)
 	if err != nil {
 		if rollbackHeader != nil {
