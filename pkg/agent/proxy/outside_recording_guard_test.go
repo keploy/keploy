@@ -920,7 +920,7 @@ func TestOutsideRecordingGuard_SetScopeMocksRerunAndStartupThenOwn(t *testing.T)
 		t.Fatal("setup: startup MarkMockAsUsed(r2) failed")
 	}
 	mm2.SetScopeMocks([]*models.Mock{r2}, []*models.Mock{boot}, true)
-	liveNoPID2 := &scopedMockDb{MockMemDb: mm2, live: true, chain: []uint32{workerPID}}
+	liveNoPID2 := &scopedMockDb{MockMemDb: mm2, live: true, chain: []uint32{88002}}
 	for _, tc := range []struct {
 		label string
 		db    integrations.MockMemDb
