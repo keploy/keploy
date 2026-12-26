@@ -365,7 +365,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					uniformPlain = false
 					cachedDiffs = make(map[*models.Mock][]strictField)
 				} else if !mockReplay && !integrations.LearnEnded(mockDb) {
-					r139Served, r139RefuseUnstarted, r139Err := h.tryServeRow139ExactLiteralFromSet(ctx, input, live, mockDb, n, ownedBy(ctx), hadMarkedNonExactPoolFit, hasOwnMarkedPoolFit)
+					r139Served, r139RefuseUnstarted, r139Err := h.tryServeExactLiteralFromSet(ctx, input, live, mockDb, n, ownedBy(ctx), hadMarkedNonExactPoolFit, hasOwnMarkedPoolFit)
 					if r139Err != nil {
 						return nil, nil, false, r139Err
 					}
@@ -393,7 +393,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		// whole recorded set (never from an unstarted future test) BEFORE any
 		// marked or dynamic/changed fit can shift answers onto another call.
 		if !mockReplay && !n.noiseStrict && !envrewrite.Active(ctx) && !integrations.LearnEnded(mockDb) {
-			r139Served, r139RefuseUnstarted, r139Err := h.tryServeRow139ExactLiteralFromSet(ctx, input, live, mockDb, n, ownedBy(ctx), hadMarkedNonExactPoolFit, hasOwnMarkedPoolFit)
+			r139Served, r139RefuseUnstarted, r139Err := h.tryServeExactLiteralFromSet(ctx, input, live, mockDb, n, ownedBy(ctx), hadMarkedNonExactPoolFit, hasOwnMarkedPoolFit)
 			if r139Err != nil {
 				return nil, nil, false, r139Err
 			}
@@ -798,7 +798,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 		}
 		if !mockReplay && !isDryMatch(ctx) && !n.noiseStrict && !dynClockRefused {
-			served, answered, retry, err := h.tryRow126SoleOwnWrite(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks)
+			served, answered, retry, err := h.trySoleOwnWrite(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks)
 			if err != nil {
 				return nil, nil, false, err
 			}
@@ -1219,7 +1219,12 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	if ledgerKey, isCrossUnseen := h.oneLoginCICrossServeKey(ctx, input, live, picked, own, mockDb, n); isCrossUnseen {
 		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
-			tr.markServedForLiveLogin(ledgerKey, picked.Name)
+			if !tr.tryClaimForLiveLogin(ledgerKey, picked.Name, isReadOnlyHTTPMock(picked)) {
+				if rollbackHeader != nil {
+					rollbackHeader()
+				}
+				return nil, nil, true, nil
+			}
 			tr.keepForOwnLogin(picked)
 		}
 		if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {

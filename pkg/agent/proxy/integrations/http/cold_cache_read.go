@@ -767,7 +767,7 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 		byOutsideExactContent: make(map[[32]byte][]string),
 		residentNames:         make(map[string]struct{}),
 	}
-	litN := literalStrictNoiseForRow139(n)
+	litN := literalStrictNoiseForExact(n)
 	seen := make(map[string]struct{})
 	addMock := func(visitName string, m *models.Mock, trackResident bool) {
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
@@ -803,7 +803,7 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 				}
 			}
 		}
-		if isRow139LiteralRecording(m) && m.Name != "" && !nameMismatch {
+		if isExactLiteralIndexable(m) && m.Name != "" && !nameMismatch {
 			if lfp, lRouteKey, lOK := recordedExactRequestFingerprintWithNoise(m, litN); lOK {
 				built.byExactWithMarks[lfp] = append(built.byExactWithMarks[lfp], m.Name)
 			} else if lRouteKey != "" {
@@ -978,11 +978,22 @@ func (h *HTTP) hasRoutePathInRecordedSet(input *req, livePath string, mockDb int
 }
 
 func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live destination, mockDb integrations.MockMemDb, n strictNoise) bool {
+	return h.hasExactCallElsewhereInSetFiltered(ctx, input, live, mockDb, n, nil)
+}
+
+func (h *HTTP) hasEligibleExactCallElsewhereInSet(ctx context.Context, input *req, live destination, mockDb integrations.MockMemDb, n strictNoise, ownRef *models.Mock) bool {
+	return h.hasExactCallElsewhereInSetFiltered(ctx, input, live, mockDb, n, ownRef)
+}
+
+func (h *HTTP) hasExactCallElsewhereInSetFiltered(ctx context.Context, input *req, live destination, mockDb integrations.MockMemDb, n strictNoise, skipUnstartedAfter *models.Mock) bool {
 	if input == nil || input.url == nil || mockDb == nil || ctx.Err() != nil {
 		return false
 	}
 	matchesExact := func(m *models.Mock) bool {
 		if !isExactLiteralRecording(m) {
+			return false
+		}
+		if skipUnstartedAfter != nil && recordedBefore(skipUnstartedAfter, m) && !isExactLiteralMockEligible(mockDb, m) {
 			return false
 		}
 		if string(m.Spec.HTTPReq.Method) != input.method {

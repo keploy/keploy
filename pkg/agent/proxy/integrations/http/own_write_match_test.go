@@ -14,7 +14,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
-type row126TestMockDb struct {
+type soleOwnWriteTestMockDb struct {
 	mockMemDb
 	filtered      []*models.Mock
 	unfiltered    []*models.Mock
@@ -25,7 +25,7 @@ type row126TestMockDb struct {
 	knownAnswerOf map[string]bool
 }
 
-func (db *row126TestMockDb) GetFilteredMocks() ([]*models.Mock, error) {
+func (db *soleOwnWriteTestMockDb) GetFilteredMocks() ([]*models.Mock, error) {
 	var out []*models.Mock
 	for _, m := range db.filtered {
 		if !db.consumed[m.Name] {
@@ -35,46 +35,46 @@ func (db *row126TestMockDb) GetFilteredMocks() ([]*models.Mock, error) {
 	return out, nil
 }
 
-func (db *row126TestMockDb) GetUnFilteredMocks() ([]*models.Mock, error) {
+func (db *soleOwnWriteTestMockDb) GetUnFilteredMocks() ([]*models.Mock, error) {
 	return db.unfiltered, nil
 }
 
-func (db *row126TestMockDb) UpdateUnFilteredMock(_, _ *models.Mock) bool { return true }
-func (db *row126TestMockDb) DeleteFilteredMock(m models.Mock) bool {
+func (db *soleOwnWriteTestMockDb) UpdateUnFilteredMock(_, _ *models.Mock) bool { return true }
+func (db *soleOwnWriteTestMockDb) DeleteFilteredMock(m models.Mock) bool {
 	if db.consumed == nil {
 		db.consumed = make(map[string]bool)
 	}
 	db.consumed[m.Name] = true
 	return true
 }
-func (db *row126TestMockDb) DeleteUnFilteredMock(_ models.Mock) bool { return true }
-func (db *row126TestMockDb) MarkMockAsUsed(m models.Mock) bool {
+func (db *soleOwnWriteTestMockDb) DeleteUnFilteredMock(_ models.Mock) bool { return true }
+func (db *soleOwnWriteTestMockDb) MarkMockAsUsed(m models.Mock) bool {
 	if db.consumed == nil {
 		db.consumed = make(map[string]bool)
 	}
 	db.consumed[m.Name] = true
 	return true
 }
-func (db *row126TestMockDb) ExactMatching() bool { return true }
-func (db *row126TestMockDb) ClaimOnce(string) bool {
+func (db *soleOwnWriteTestMockDb) ExactMatching() bool { return true }
+func (db *soleOwnWriteTestMockDb) ClaimOnce(string) bool {
 	return true
 }
-func (db *row126TestMockDb) CurrentTestWindow() (time.Time, time.Time) {
+func (db *soleOwnWriteTestMockDb) CurrentTestWindow() (time.Time, time.Time) {
 	return time.Time{}, time.Time{}
 }
-func (db *row126TestMockDb) DynamicValKnownValue(v string) bool {
+func (db *soleOwnWriteTestMockDb) DynamicValKnownValue(v string) bool {
 	return db.knownAnswerOf[v]
 }
-func (db *row126TestMockDb) DynamicValRecordedValue(string) bool {
+func (db *soleOwnWriteTestMockDb) DynamicValRecordedValue(string) bool {
 	return false
 }
-func (db *row126TestMockDb) OwnedByTest(m *models.Mock) (bool, bool) {
+func (db *soleOwnWriteTestMockDb) OwnedByTest(m *models.Mock) (bool, bool) {
 	if m != nil && db.ownNames[m.Name] {
 		return true, true
 	}
 	return false, true
 }
-func (db *row126TestMockDb) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+func (db *soleOwnWriteTestMockDb) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	for _, m := range db.allMocks {
 		mc := m
 		if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
@@ -85,11 +85,11 @@ func (db *row126TestMockDb) RangeAllRecordedSet(visit func(name string, load fun
 }
 
 var (
-	_ integrations.MockMemDb     = (*row126TestMockDb)(nil)
-	_ integrations.TestOwnership = (*row126TestMockDb)(nil)
+	_ integrations.MockMemDb     = (*soleOwnWriteTestMockDb)(nil)
+	_ integrations.TestOwnership = (*soleOwnWriteTestMockDb)(nil)
 )
 
-func makeRow126PostMock(name, path, slot, answer string, ts time.Time) *models.Mock {
+func makeSoleOwnWritePostMock(name, path, slot, answer string, ts time.Time) *models.Mock {
 	return &models.Mock{
 		Version: models.GetVersion(),
 		Kind:    models.HTTP,
@@ -118,7 +118,7 @@ func makeRow126PostMock(name, path, slot, answer string, ts time.Time) *models.M
 	}
 }
 
-func makeRow126PostReq(t *testing.T, path, body string) *req {
+func makeSoleOwnWritePostReq(t *testing.T, path, body string) *req {
 	t.Helper()
 	r, err := nethttp.NewRequest(nethttp.MethodPost, "http://127.0.0.1:8097"+path, bytes.NewReader([]byte(body)))
 	if err != nil {
@@ -135,7 +135,7 @@ func makeRow126PostReq(t *testing.T, path, body string) *req {
 	}
 }
 
-func TestRow126SoleOwnWrite_SlotWordsWordsNewServe_PersonAndGuardsRefuse(t *testing.T) {
+func TestSoleOwnWrite_SlotWordsWordsNewServe_PersonAndGuardsRefuse(t *testing.T) {
 	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 
 	t.Run("serves_slot_words_wordsnew_and_consumes_once", func(t *testing.T) {
@@ -160,20 +160,20 @@ func TestRow126SoleOwnWrite_SlotWordsWordsNewServe_PersonAndGuardsRefuse(t *test
 			t.Run(tc.name, func(t *testing.T) {
 				core, logs := observer.New(zap.InfoLevel)
 				h := New(zap.New(core)).(*HTTP)
-				m1 := makeRow126PostMock("own-1", tc.path, tc.recSlot, "N-"+tc.recSlot, t0)
-				m2 := makeRow126PostMock("other-2", tc.path, tc.t2Slot, "N-"+tc.t2Slot, t0.Add(time.Second))
-				db := &row126TestMockDb{
+				m1 := makeSoleOwnWritePostMock("own-1", tc.path, tc.recSlot, "N-"+tc.recSlot, t0)
+				m2 := makeSoleOwnWritePostMock("other-2", tc.path, tc.t2Slot, "N-"+tc.t2Slot, t0.Add(time.Second))
+				db := &soleOwnWriteTestMockDb{
 					filtered: []*models.Mock{m1},
 					allMocks: []*models.Mock{m1, m2},
 					openTest: "tc-1",
 					ownNames: map[string]bool{"own-1": true},
 				}
-				in := makeRow126PostReq(t, tc.path, `{"team":"core","slot":"`+tc.live+`"}`)
+				in := makeSoleOwnWritePostReq(t, tc.path, `{"team":"core","slot":"`+tc.live+`"}`)
 				liveDest := liveDestination(context.Background(), in)
 				ownFn := func(m *models.Mock) bool { return m != nil && m.Name == "own-1" }
 				n := h.newStrictNoiseFor(context.Background(), in, nil, nil, nil).withSources(db)
 
-				served, answered, retry, err := h.tryRow126SoleOwnWrite(context.Background(), in, liveDest, []*models.Mock{m1}, ownFn, db, n, true)
+				served, answered, retry, err := h.trySoleOwnWrite(context.Background(), in, liveDest, []*models.Mock{m1}, ownFn, db, n, true)
 				if err != nil || retry || answered != nil || served == nil {
 					t.Fatalf("expected sole own write serve, got served=%v answered=%v retry=%v err=%v", served, answered, retry, err)
 				}
@@ -188,7 +188,7 @@ func TestRow126SoleOwnWrite_SlotWordsWordsNewServe_PersonAndGuardsRefuse(t *test
 				}
 				// Extra 2nd call must be refused because own-1 is now consumed.
 				pool2, _ := db.GetFilteredMocks()
-				served2, _, _, err2 := h.tryRow126SoleOwnWrite(context.Background(), in, liveDest, pool2, ownFn, db, n, true)
+				served2, _, _, err2 := h.trySoleOwnWrite(context.Background(), in, liveDest, pool2, ownFn, db, n, true)
 				if err2 != nil || served2 != nil {
 					t.Fatalf("second write call must refuse, got served=%v err=%v", served2, err2)
 				}
@@ -219,20 +219,20 @@ func TestRow126SoleOwnWrite_SlotWordsWordsNewServe_PersonAndGuardsRefuse(t *test
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv(provenswitch.Env, tc.proven)
 				h := New(zap.NewNop()).(*HTTP)
-				m1 := makeRow126PostMock("own-1", "/write_1", "placeholder", "N-1", t0)
+				m1 := makeSoleOwnWritePostMock("own-1", "/write_1", "placeholder", "N-1", t0)
 				m1.Spec.HTTPReq.Body = tc.recBody
-				db := &row126TestMockDb{
+				db := &soleOwnWriteTestMockDb{
 					filtered: []*models.Mock{m1},
 					allMocks: []*models.Mock{m1},
 					openTest: "tc-1",
 					ownNames: map[string]bool{"own-1": true},
 				}
-				in := makeRow126PostReq(t, "/write_1", tc.live)
+				in := makeSoleOwnWritePostReq(t, "/write_1", tc.live)
 				liveDest := liveDestination(context.Background(), in)
 				ownFn := func(m *models.Mock) bool { return m != nil && m.Name == "own-1" }
 				n := h.newStrictNoiseFor(context.Background(), in, nil, nil, nil).withSources(db)
 
-				served, _, _, err := h.tryRow126SoleOwnWrite(context.Background(), in, liveDest, []*models.Mock{m1}, ownFn, db, n, true)
+				served, _, _, err := h.trySoleOwnWrite(context.Background(), in, liveDest, []*models.Mock{m1}, ownFn, db, n, true)
 				if err != nil {
 					t.Fatalf("unexpected err: %v", err)
 				}
@@ -246,20 +246,20 @@ func TestRow126SoleOwnWrite_SlotWordsWordsNewServe_PersonAndGuardsRefuse(t *test
 		t.Run("known_answer_value_refused", func(t *testing.T) {
 			t.Setenv(provenswitch.Env, "")
 			h := New(zap.NewNop()).(*HTTP)
-			m1 := makeRow126PostMock("own-1", "/words_write_1", "weekly", "N-1", t0)
-			db := &row126TestMockDb{
+			m1 := makeSoleOwnWritePostMock("own-1", "/words_write_1", "weekly", "N-1", t0)
+			db := &soleOwnWriteTestMockDb{
 				filtered:      []*models.Mock{m1},
 				allMocks:      []*models.Mock{m1},
 				openTest:      "tc-1",
 				ownNames:      map[string]bool{"own-1": true},
 				knownAnswerOf: map[string]bool{"monthly": true},
 			}
-			in := makeRow126PostReq(t, "/words_write_1", `{"team":"core","slot":"monthly"}`)
+			in := makeSoleOwnWritePostReq(t, "/words_write_1", `{"team":"core","slot":"monthly"}`)
 			liveDest := liveDestination(context.Background(), in)
 			ownFn := func(m *models.Mock) bool { return m != nil && m.Name == "own-1" }
 			n := h.newStrictNoiseFor(context.Background(), in, nil, nil, nil).withSources(db)
 
-			served, _, _, err := h.tryRow126SoleOwnWrite(context.Background(), in, liveDest, []*models.Mock{m1}, ownFn, db, n, true)
+			served, _, _, err := h.trySoleOwnWrite(context.Background(), in, liveDest, []*models.Mock{m1}, ownFn, db, n, true)
 			if err != nil || served != nil {
 				t.Fatalf("known answer value must refuse, got served=%v err=%v", served, err)
 			}
@@ -269,20 +269,20 @@ func TestRow126SoleOwnWrite_SlotWordsWordsNewServe_PersonAndGuardsRefuse(t *test
 		t.Run("multiple_own_recordings_refused", func(t *testing.T) {
 			t.Setenv(provenswitch.Env, "")
 			h := New(zap.NewNop()).(*HTTP)
-			m1 := makeRow126PostMock("own-1", "/words_write_1", "weekly", "N-1", t0)
-			m2 := makeRow126PostMock("own-2", "/words_write_1", "daily", "N-2", t0.Add(time.Second))
-			db := &row126TestMockDb{
+			m1 := makeSoleOwnWritePostMock("own-1", "/words_write_1", "weekly", "N-1", t0)
+			m2 := makeSoleOwnWritePostMock("own-2", "/words_write_1", "daily", "N-2", t0.Add(time.Second))
+			db := &soleOwnWriteTestMockDb{
 				filtered: []*models.Mock{m1, m2},
 				allMocks: []*models.Mock{m1, m2},
 				openTest: "tc-1",
 				ownNames: map[string]bool{"own-1": true, "own-2": true},
 			}
-			in := makeRow126PostReq(t, "/words_write_1", `{"team":"core","slot":"monthly"}`)
+			in := makeSoleOwnWritePostReq(t, "/words_write_1", `{"team":"core","slot":"monthly"}`)
 			liveDest := liveDestination(context.Background(), in)
 			ownFn := func(m *models.Mock) bool { return m != nil && (m.Name == "own-1" || m.Name == "own-2") }
 			n := h.newStrictNoiseFor(context.Background(), in, nil, nil, nil).withSources(db)
 
-			served, _, _, err := h.tryRow126SoleOwnWrite(context.Background(), in, liveDest, []*models.Mock{m1, m2}, ownFn, db, n, true)
+			served, _, _, err := h.trySoleOwnWrite(context.Background(), in, liveDest, []*models.Mock{m1, m2}, ownFn, db, n, true)
 			if err != nil || served != nil {
 				t.Fatalf("multiple own recordings must refuse, got served=%v err=%v", served, err)
 			}

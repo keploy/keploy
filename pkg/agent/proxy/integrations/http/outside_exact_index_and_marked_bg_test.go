@@ -60,7 +60,7 @@ func TestMarkedBackgroundCallNotRefusedByUnstartedTest(t *testing.T) {
 	h := New(zap.NewNop()).(*HTTP)
 
 	makeMetric := func(name, body string, ts time.Time) *models.Mock {
-		m := makeRow126PostMock(name, "/v1/metrics", "x", "x", ts)
+		m := makeSoleOwnWritePostMock(name, "/v1/metrics", "x", "x", ts)
 		m.Spec.HTTPReq.Body = body
 		m.Spec.HTTPResp.Body = `{"ok":true}`
 		m.Spec.ReqBodyNoise = map[string][]string{"body.inflight": nil}
@@ -71,8 +71,8 @@ func TestMarkedBackgroundCallNotRefusedByUnstartedTest(t *testing.T) {
 	mBg1 := makeMetric("bg-1", `{"host":"web-1","inflight":1}`, t0.Add(time.Second))
 	mT2 := makeMetric("t2-3", `{"host":"web-1","inflight":3}`, t0.Add(20*time.Second))
 
-	db := &row139BegunMockDb{
-		row126TestMockDb: row126TestMockDb{
+	db := &exactLiteralBegunMockDb{
+		soleOwnWriteTestMockDb: soleOwnWriteTestMockDb{
 			filtered: []*models.Mock{mBg0, mBg1},
 			allMocks: []*models.Mock{mBg0, mBg1, mT2},
 			openTest: "tc-1",
@@ -109,7 +109,7 @@ func TestUnmarkedContentChangeInsideTestStaysRefused(t *testing.T) {
 	h := New(zap.NewNop()).(*HTTP)
 
 	makeUnmarked := func(name, body, resp string, ts time.Time) *models.Mock {
-		m := makeRow126PostMock(name, "/v1/metrics", "x", "x", ts)
+		m := makeSoleOwnWritePostMock(name, "/v1/metrics", "x", "x", ts)
 		m.Spec.HTTPReq.Body = body
 		m.Spec.HTTPResp.Body = resp
 		m.TestModeInfo.Lifetime = models.LifetimeSession
@@ -123,8 +123,8 @@ func TestUnmarkedContentChangeInsideTestStaysRefused(t *testing.T) {
 	mT2.TestModeInfo.Lifetime = models.LifetimePerTest
 	mT2.TestModeInfo.Consume = models.ConsumeCursorSaturate
 
-	db := &row139BegunMockDb{
-		row126TestMockDb: row126TestMockDb{
+	db := &exactLiteralBegunMockDb{
+		soleOwnWriteTestMockDb: soleOwnWriteTestMockDb{
 			filtered: []*models.Mock{mBg0, mBg1},
 			allMocks: []*models.Mock{mBg0, mBg1, mT2},
 			openTest: "tc-1",

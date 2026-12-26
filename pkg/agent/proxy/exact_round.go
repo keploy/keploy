@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // THE ROUND LOCK (integrations.RoundReader).
@@ -1496,13 +1495,7 @@ func (h *heldScope) ExactMatchingArmed() bool {
 	if h.ExactMatchingSuppressed() {
 		return false
 	}
-	if h.readView() != nil {
-		return true
-	}
-	if h.exact.matchingExplicit.Load() {
-		return h.exact.matching.Load()
-	}
-	return provenswitch.On()
+	return h.readView() != nil || h.exact.matching.Load()
 }
 
 // restaged reports whether a read or a consume door of h found the staging

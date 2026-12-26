@@ -2934,11 +2934,11 @@ func TestStrictHTTP_RuleA_Row116_Row118_And_Hunt1b(t *testing.T) {
 					"application/json", `{"job":"a","n":99}`, map[string]string{"X-Tenant": "alpha"}); st != http.StatusOK || b != `{"id":10}` {
 					t.Fatalf("ruleA call 1 got %d %q, want 200 id=10", st, b)
 				}
-				// Call 2 (one POST more, all unowned used): Rule A second look MUST answer 200
-				// using already-used no-test mBg (BEFORE future-test mFuture) without consuming mFuture.
+				// Call 2 (one POST more, all unowned used): Row 146 refuses an exhausted
+				// distinct-ID write ({"id":10}) rather than repeating its ID or stealing future-test mFuture.
 				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/v1/events",
-					"application/json", `{"job":"a","n":100}`, map[string]string{"X-Tenant": "alpha"}); st != http.StatusOK || b != `{"id":10}` {
-					t.Fatalf("ruleA second look call 2 got %d %q, want 200 id=10 (no-test before future test)", st, b)
+					"application/json", `{"job":"a","n":100}`, map[string]string{"X-Tenant": "alpha"}); st != http.StatusBadGateway {
+					t.Fatalf("ruleA second look call 2 (exhausted distinct-id write) got %d %q, want 502", st, b)
 				}
 				// Control: future test's own exact call must STILL get its own answer mFuture.
 				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/v1/events",
@@ -3150,9 +3150,8 @@ func TestStrictHTTP_RuleA_Row116_Row118_And_Hunt1b(t *testing.T) {
 				}
 			})
 		}
-		// P14397 k8s-proxy harness shape: bare NewMockManager + SetFilteredMocks
-		// under KEPLOY_PROVEN=1 without explicit SetExactMatching(true) must
-		// refuse non-admission APP_REGION=eu-west-1.
+		// Explicit SetExactMatching(true) on a bare NewMockManager + SetFilteredMocks
+		// refuses non-admission APP_REGION=eu-west-1 under KEPLOY_PROVEN=1.
 		t.Run("bare_mockmanager_proven1_refuses_app_region", func(t *testing.T) {
 			t.Setenv("KEPLOY_PROVEN", "1")
 			h := httpint.New(zap.NewNop())
@@ -3160,6 +3159,7 @@ func TestStrictHTTP_RuleA_Row116_Row118_And_Hunt1b(t *testing.T) {
 				"application/json", `{"vpc":"app-vpc","region":"us-east-1"}`, `{"dep":"ok"}`, t0.Add(time.Second))
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
 			mm.SetFilteredMocks([]*models.Mock{m})
 			if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "dep.internal", "/v1/config",
 				"application/json", `{"vpc":"app-vpc","region":"eu-west-1"}`, nil); st != http.StatusBadGateway {

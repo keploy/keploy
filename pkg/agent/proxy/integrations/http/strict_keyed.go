@@ -591,7 +591,26 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, bas
 					trueExact = append(trueExact, fm)
 				}
 			}
-			if len(trueExact) == 0 {
+			var ownMarkedFits []*models.Mock
+			if len(trueExact) > 0 && own != nil {
+				hasOwnExact := false
+				for _, te := range trueExact {
+					if own(te) {
+						hasOwnExact = true
+						break
+					}
+				}
+				if !hasOwnExact {
+					for _, fm := range fits {
+						if own(fm) && !fm.TestModeInfo.Concurrent {
+							ownMarkedFits = append(ownMarkedFits, fm)
+						}
+					}
+				}
+			}
+			if len(ownMarkedFits) > 0 {
+				fits = ownMarkedFits
+			} else if len(trueExact) == 0 {
 				if len(fits) != 1 || fits[0] == nil || fits[0].TestModeInfo.Concurrent || len(fits[0].Spec.ReqBodyNoise) > 0 || len(fits[0].Noise) > 0 {
 					return outCtx, nil, false, nil
 				}

@@ -858,6 +858,22 @@ func selectOneDoorDynamicCandidates(
 	}
 	if len(appOnly) > 0 {
 		all = appOnly
+	} else if len(all) > 1 {
+		minUnclear := all[0].unclearCount
+		for _, c := range all[1:] {
+			if c.unclearCount < minUnclear {
+				minUnclear = c.unclearCount
+			}
+		}
+		var bestUnclear []dynamicMatchCandidate
+		for _, c := range all {
+			if c.unclearCount == minUnclear {
+				bestUnclear = append(bestUnclear, c)
+			}
+		}
+		if len(bestUnclear) > 0 && len(bestUnclear) < len(all) {
+			all = bestUnclear
+		}
 	}
 	if len(all) > 1 && livePath != "" {
 		skipSamePathForClockDate := false

@@ -1026,7 +1026,10 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 		if matchSigV4CredentialParam(recVal, liveVal, opts) || matchGCSCredentialParam(recVal, liveVal, opts) {
 			return KindCredentialHeader, true
 		}
-		return KindNone, false
+		if strings.ContainsRune(recVal, '/') || strings.ContainsRune(liveVal, '/') ||
+			!strings.EqualFold(leafFieldName(opts.FieldName), "credential") {
+			return KindNone, false
+		}
 	}
 
 	// Multi-word (> 128 B) free texts cannot be standalone JWTs, hex tokens,

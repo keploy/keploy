@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	nethttp "net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,12 +22,12 @@ func TestHuntF2_KeptForOwnLogin_PreservesBobWriteAfterAnnCrossServe(t *testing.T
 	const tokAnn = "Bearer ann-token-111111111111"
 	const tokBob = "Bearer bob-token-222222222222"
 
-	mBob := makeRow126PostMock("bob-write-1", "/v1/items", "note", "N-bob", t0)
+	mBob := makeSoleOwnWritePostMock("bob-write-1", "/v1/items", "note", "N-bob", t0)
 	mBob.Spec.HTTPReq.Header["Authorization"] = tokBob
 	mBob.Spec.HTTPReq.Body = `{"item":"note"}`
 	mBob.Spec.HTTPResp.Body = `{"saved":"bob-1"}`
 
-	db := &row126TestMockDb{
+	db := &soleOwnWriteTestMockDb{
 		filtered: []*models.Mock{mBob},
 		allMocks: []*models.Mock{mBob},
 		openTest: "tc-2",
@@ -90,16 +92,16 @@ func TestHuntF2_KeptForOwnLogin_PreservesBobWriteAfterAnnCrossServe(t *testing.T
 	}
 }
 
-func TestRow146_RuleAPickForCall_UsedUpWriteWithOwnIDRefuses_PlainAndReadRepeat(t *testing.T) {
+func TestOutsideRuleAPickForCall_UsedUpWriteWithOwnIDRefuses_PlainAndReadRepeat(t *testing.T) {
 	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 	h := New(zap.NewNop()).(*HTTP)
 
 	t.Run("write_with_distinct_ids_refuses_once_exhausted", func(t *testing.T) {
-		m1 := makeRow126PostMock("pulse-1", "/v1/pulse", "a", "id-1", t0)
+		m1 := makeSoleOwnWritePostMock("pulse-1", "/v1/pulse", "a", "id-1", t0)
 		m1.Spec.HTTPResp.Body = `{"id":"pulse-101"}`
-		m2 := makeRow126PostMock("pulse-2", "/v1/pulse", "b", "id-2", t0.Add(time.Second))
+		m2 := makeSoleOwnWritePostMock("pulse-2", "/v1/pulse", "b", "id-2", t0.Add(time.Second))
 		m2.Spec.HTTPResp.Body = `{"id":"pulse-102"}`
-		db := &row126TestMockDb{allMocks: []*models.Mock{m1, m2}}
+		db := &soleOwnWriteTestMockDb{allMocks: []*models.Mock{m1, m2}}
 		pool := []*models.Mock{m1, m2}
 
 		if got := h.ruleAPickForCall(db, pool, false, nil); got == nil || got.Name != "pulse-1" {
@@ -114,13 +116,13 @@ func TestRow146_RuleAPickForCall_UsedUpWriteWithOwnIDRefuses_PlainAndReadRepeat(
 	})
 
 	t.Run("write_with_plain_identical_receipts_continues_answering", func(t *testing.T) {
-		m1 := makeRow126PostMock("plain-1", "/v1/beat", "a", "ok", t0)
+		m1 := makeSoleOwnWritePostMock("plain-1", "/v1/beat", "a", "ok", t0)
 		m1.Spec.HTTPResp.StatusCode = nethttp.StatusAccepted
 		m1.Spec.HTTPResp.Body = `{}`
-		m2 := makeRow126PostMock("plain-2", "/v1/beat", "b", "ok", t0.Add(time.Second))
+		m2 := makeSoleOwnWritePostMock("plain-2", "/v1/beat", "b", "ok", t0.Add(time.Second))
 		m2.Spec.HTTPResp.StatusCode = nethttp.StatusAccepted
 		m2.Spec.HTTPResp.Body = `{}`
-		db := &row126TestMockDb{allMocks: []*models.Mock{m1, m2}}
+		db := &soleOwnWriteTestMockDb{allMocks: []*models.Mock{m1, m2}}
 		pool := []*models.Mock{m1, m2}
 
 		if got := h.ruleAPickForCall(db, pool, false, nil); got == nil || got.Name != "plain-1" {
@@ -135,13 +137,13 @@ func TestRow146_RuleAPickForCall_UsedUpWriteWithOwnIDRefuses_PlainAndReadRepeat(
 	})
 
 	t.Run("read_polling_repeats_last_1_2_2", func(t *testing.T) {
-		m1 := makeRow126PostMock("poll-1", "/v1/ready", "a", "loading", t0)
+		m1 := makeSoleOwnWritePostMock("poll-1", "/v1/ready", "a", "loading", t0)
 		m1.Spec.HTTPReq.Method = models.Method("GET")
 		m1.Spec.HTTPResp.Body = `{"state":"loading"}`
-		m2 := makeRow126PostMock("poll-2", "/v1/ready", "b", "ready", t0.Add(time.Second))
+		m2 := makeSoleOwnWritePostMock("poll-2", "/v1/ready", "b", "ready", t0.Add(time.Second))
 		m2.Spec.HTTPReq.Method = models.Method("GET")
 		m2.Spec.HTTPResp.Body = `{"state":"ready"}`
-		db := &row126TestMockDb{allMocks: []*models.Mock{m1, m2}}
+		db := &soleOwnWriteTestMockDb{allMocks: []*models.Mock{m1, m2}}
 		pool := []*models.Mock{m1, m2}
 
 		if got := h.ruleAPickForCall(db, pool, true, nil); got == nil || got.Name != "poll-1" {
@@ -154,4 +156,32 @@ func TestRow146_RuleAPickForCall_UsedUpWriteWithOwnIDRefuses_PlainAndReadRepeat(
 			t.Fatalf("read 3 (polling repeat) must return poll-2, got %v", got)
 		}
 	})
+}
+
+func TestOneLoginCITracker_TryClaimForLiveLogin_AtomicWriteAndReadRepeat(t *testing.T) {
+	tr := &oneLoginCITracker{}
+	var wins atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if tr.tryClaimForLiveLogin("ci-key", "ship-1", false) {
+				wins.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := wins.Load(); got != 1 {
+		t.Fatalf("concurrent write claims for same mock: got %d wins, want exactly 1", got)
+	}
+	if !tr.tryClaimForLiveLogin("ci-key", "ship-2", false) {
+		t.Fatal("second distinct write mock must claim cleanly")
+	}
+	if !tr.tryClaimForLiveLogin("ci-key", "read-1", true) || !tr.tryClaimForLiveLogin("ci-key", "read-1", true) {
+		t.Fatal("read-only repeat claim must allow repeated serves")
+	}
 }

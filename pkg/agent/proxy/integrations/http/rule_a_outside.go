@@ -701,8 +701,13 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	// recorded set, never from a test that has not begun (except when all
 	// wall-passing visible route candidates share the same plain receipt
 	// answer, in which case serve non-consumingly without touching the future
-	// test's recording).
-	if exactAll := findAllExactHTTPMatchesInRecordedSet(mockDb, input, live); len(exactAll) > 0 {
+	// test's recording). Under explicit exact-serving pools without recorded
+	// time windows (ServeExactPool), stay strictly within the visible pool.
+	var exactAll []*models.Mock
+	if !integrations.ExactServing(mockDb) || integrations.RecordedWindowScheduleOf(mockDb) != nil {
+		exactAll = findAllExactHTTPMatchesInRecordedSet(mockDb, input, live)
+	}
+	if len(exactAll) > 0 {
 		var exactWall []*models.Mock
 		var safeExact []*models.Mock
 		for _, em := range exactAll {
@@ -867,9 +872,6 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if sameCall := h.sameCallBodies(tier, callBody.get(), userBodyNoise); len(sameCall) > 0 {
 			return h.ruleAPickForCall(mockDb, sameCall, isReadOnlyCall, servedTracker)
 		}
-		if len(tier) == 1 {
-			return h.ruleAPickForCall(mockDb, tier, isReadOnlyCall, servedTracker)
-		}
 		pool := tier
 		if len(pool) == 1 {
 			return h.ruleAPickForCall(mockDb, pool, isReadOnlyCall, servedTracker)
@@ -1032,23 +1034,29 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			addMock(m)
 		}
 	}
-	if sess, err := db.GetSessionMocks(); err == nil {
-		for _, m := range sess {
-			addMock(m)
-		}
-	}
-	if pt, err := db.GetFilteredMocks(); err == nil {
-		for _, m := range pt {
-			addMock(m)
-		}
-	}
-	if len(raw) == 0 {
-		_, _ = integrations.RangeRecordedSet(db, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
-			if m, err := load(); err == nil {
+	if !integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil {
+		if sess, err := db.GetSessionMocks(); err == nil {
+			for _, m := range sess {
 				addMock(m)
 			}
-			return true
-		})
+		}
+		if ptm, ok := db.(interface {
+			GetPerTestMocksInWindow() ([]*models.Mock, error)
+		}); ok {
+			if pt, err := ptm.GetPerTestMocksInWindow(); err == nil {
+				for _, m := range pt {
+					addMock(m)
+				}
+			}
+		}
+		if len(raw) == 0 {
+			_, _ = integrations.RangeRecordedSet(db, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
+				if m, err := load(); err == nil {
+					addMock(m)
+				}
+				return true
+			})
+		}
 	}
 	if len(raw) == 0 {
 		return nil

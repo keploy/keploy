@@ -438,6 +438,31 @@ func (tr *oneLoginCITracker) wasServedForLiveLogin(liveKey, mockName string) boo
 	return ok
 }
 
+func (tr *oneLoginCITracker) tryClaimForLiveLogin(liveKey, mockName string, allowRepeat bool) bool {
+	if tr == nil || liveKey == "" || mockName == "" {
+		return true
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.servedByLiveLogin == nil {
+		tr.servedByLiveLogin = make(map[string]map[string]struct{}, 4)
+	}
+	m := tr.servedByLiveLogin[liveKey]
+	if m == nil {
+		m = make(map[string]struct{}, 8)
+		tr.servedByLiveLogin[liveKey] = m
+	}
+	if _, already := m[mockName]; already {
+		return allowRepeat
+	}
+	m[mockName] = struct{}{}
+	if tr.servedOrderByLiveLogin == nil {
+		tr.servedOrderByLiveLogin = make(map[string][]string, 4)
+	}
+	tr.servedOrderByLiveLogin[liveKey] = append(tr.servedOrderByLiveLogin[liveKey], mockName)
+	return true
+}
+
 func (tr *oneLoginCITracker) markServedForLiveLogin(liveKey, mockName string) {
 	if tr == nil || liveKey == "" || mockName == "" {
 		return

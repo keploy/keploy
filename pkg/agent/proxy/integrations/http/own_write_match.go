@@ -17,7 +17,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// tryRow126SoleOwnWrite serves an open test's sole unused own write recording
+// trySoleOwnWrite serves an open test's sole unused own write recording
 // when the live write differs from that recording only in a single non-WHO,
 // non-business, non-inbound, non-answer string body value (including when
 // another test recorded the live value), under default mode (!provenswitch.On()).
@@ -31,7 +31,7 @@ import (
 //   - Body differs in exactly one string scalar field; protected/WHO/identity/
 //     region/status/date/secret/inbound/known-answer/other-person values stay refused.
 //   - Consumes the recording normally and emits one Info notice per route/field.
-func (h *HTTP) tryRow126SoleOwnWrite(
+func (h *HTTP) trySoleOwnWrite(
 	ctx context.Context,
 	input *req,
 	live destination,
@@ -47,7 +47,7 @@ func (h *HTTP) tryRow126SoleOwnWrite(
 	if input == nil || input.url == nil || own == nil || len(input.body) == 0 || len(input.body) > maxNoiseDetectBodyBytes {
 		return nil, nil, false, nil
 	}
-	if !isRow126SoleOwnWriteMethod(input.method) {
+	if !isSoleOwnWriteMethod(input.method) {
 		return nil, nil, false, nil
 	}
 	if outsideCall, ok := outsideTestPinned(ctx); ok && outsideCall {
@@ -145,15 +145,15 @@ func (h *HTTP) tryRow126SoleOwnWrite(
 		return nil, nil, false, nil
 	}
 	bare := strings.TrimPrefix(f.diff.Path, "body.")
-	if bare == "" || isRow126BlockedWriteKey(bare) {
+	if bare == "" || isSoleOwnWriteBlockedKey(bare) {
 		return nil, nil, false, nil
 	}
 
-	recVal, liveVal, okStr := extractRow126SingleStringDiff(cand.Spec.HTTPReq, input, bare)
+	recVal, liveVal, okStr := extractSoleOwnWriteSingleStringDiff(cand.Spec.HTTPReq, input, bare)
 	if !okStr {
 		return nil, nil, false, nil
 	}
-	if !isRow126AllowedWriteValuePair(bare, recVal, liveVal, baseOpts) {
+	if !isSoleOwnWriteAllowedValuePair(bare, recVal, liveVal, baseOpts) {
 		return nil, nil, false, nil
 	}
 
@@ -183,7 +183,7 @@ func (h *HTTP) tryRow126SoleOwnWrite(
 	if h.Logger != nil {
 		route := noticeRouteKey(input, served)
 		pairs := h.headerPreferencePairsFor(mockDb)
-		if pairs == nil || pairs.EmitNoticeOnce("row126_sole_own_write:"+route+":"+bare) {
+		if pairs == nil || pairs.EmitNoticeOnce("sole_own_write:"+route+":"+bare) {
 			h.Logger.Info("http: served open test's sole unused own write recording with one changed field (values omitted)",
 				zap.String("route", route),
 				zap.String("field", bare),
@@ -193,7 +193,7 @@ func (h *HTTP) tryRow126SoleOwnWrite(
 	return served, nil, false, nil
 }
 
-func isRow126SoleOwnWriteMethod(method string) bool {
+func isSoleOwnWriteMethod(method string) bool {
 	switch strings.ToUpper(strings.TrimSpace(method)) {
 	case nethttp.MethodPost, nethttp.MethodPut, nethttp.MethodPatch, nethttp.MethodDelete:
 		return true
@@ -228,7 +228,7 @@ func sameQueryValuesIgnoringKeploy(a, b url.Values) bool {
 	return true
 }
 
-func extractRow126SingleStringDiff(recReq *models.HTTPReq, liveInput *req, barePath string) (string, string, bool) {
+func extractSoleOwnWriteSingleStringDiff(recReq *models.HTTPReq, liveInput *req, barePath string) (string, string, bool) {
 	if recReq == nil || liveInput == nil {
 		return "", "", false
 	}
@@ -320,7 +320,7 @@ func lookupJSONStringAtPath(doc any, barePath string) (string, bool) {
 	return s, ok
 }
 
-func isRow126BlockedWriteKey(barePath string) bool {
+func isSoleOwnWriteBlockedKey(barePath string) bool {
 	if isOutsideWriteProtectedBodyKey(barePath) || isNoiseLearnBlockedKey(barePath) {
 		return true
 	}
@@ -332,6 +332,9 @@ func isRow126BlockedWriteKey(barePath string) bool {
 		seg = strings.ReplaceAll(seg, "-", "_")
 		if seg == "" {
 			continue
+		}
+		if len(seg) < 2 {
+			return true
 		}
 		if mismatch.IsSensitiveKey(seg) {
 			return true
@@ -345,6 +348,7 @@ func isRow126BlockedWriteKey(barePath string) bool {
 			"day", "date", "at", "time", "timestamp", "created_at", "updated_at",
 			"expires_at", "from", "to", "start", "end", "month", "year", "week",
 			"event", "event_type", "event_name", "type",
+			"op", "operation", "action", "cmd", "command",
 			"method", "endpoint", "url", "uri", "host", "hostname", "path":
 			return true
 		}
@@ -352,7 +356,7 @@ func isRow126BlockedWriteKey(barePath string) bool {
 	return false
 }
 
-func isRow126AllowedWriteValuePair(barePath, recVal, liveVal string, baseOpts dynamicval.Options) bool {
+func isSoleOwnWriteAllowedValuePair(barePath, recVal, liveVal string, baseOpts dynamicval.Options) bool {
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
 	}
@@ -437,7 +441,7 @@ func isRow126AllowedWriteValuePair(barePath, recVal, liveVal string, baseOpts dy
 		if !okR || !okL || rPref == "" || rPref != lPref || rRest == "" || lRest == "" || rRest == lRest {
 			return false
 		}
-		if isRow126IdentityColonPrefix(rPref) {
+		if isSoleOwnWriteIdentityColonPrefix(rPref) {
 			return false
 		}
 		if isPureNumericASCII(rRest) || isPureNumericASCII(lRest) {
@@ -470,7 +474,7 @@ func hasSamePrefixNumericSuffix(a, b string) bool {
 	return okA && okB && pa == pb && isPureNumericASCII(ta) && isPureNumericASCII(tb)
 }
 
-func isRow126IdentityColonPrefix(prefix string) bool {
+func isSoleOwnWriteIdentityColonPrefix(prefix string) bool {
 	switch strings.ToLower(strings.TrimSpace(prefix)) {
 	case "user", "usr", "owner", "account", "acct", "customer", "cust",
 		"tenant", "org", "organization", "member", "actor", "subject", "sub",

@@ -167,7 +167,7 @@ func unmaskedStrictNoise(n strictNoise) strictNoise {
 }
 
 func hasAnyNoiseMarks(m *models.Mock, n strictNoise) bool {
-	return (m != nil && (len(m.Spec.ReqBodyNoise) > 0 || (len(m.Noise) > 0 && !hasURLRedaction()))) || hasGlobalNoiseMarkings(n)
+	return (m != nil && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0)) || hasGlobalNoiseMarkings(n)
 }
 
 func (n strictNoise) withValueOnly(m map[string]bool) strictNoise {
@@ -707,21 +707,23 @@ func fieldDiffs(fields []strictField) []models.MockFieldDiff {
 func newStrictKnown(m *models.Mock, n strictNoise, but map[string]bool) strictKnown {
 	diffNoise := n
 	var learnedNoise map[string][]string
-	var mockNoise []string
+	var valueNoise []string
+	var urlMockNoise []string
 	if n.unmaskMarks && !n.noiseStrict {
 		diffNoise = strictNoiseWithoutUserMarks(n)
 		if hasURLRedaction() {
-			mockNoise = m.Noise
+			urlMockNoise = m.Noise
 		}
 	} else {
 		learnedNoise = m.Spec.ReqBodyNoise
-		mockNoise = m.Noise
+		valueNoise = m.Noise
+		urlMockNoise = m.Noise
 	}
 	return strictKnown{
 		n:         diffNoise,
 		learned:   learnedNoise,
-		values:    util.NewNoiseChecker(mockNoise),
-		mockNoise: mockNoise,
+		values:    util.NewNoiseChecker(valueNoise),
+		mockNoise: urlMockNoise,
 		clocks:    clocksWith(m, n.declaredRules),
 		declared:  declaredClockFields(m, n.declaredRules),
 		mock:      m.Name,
@@ -963,17 +965,19 @@ func strictDiffOffRoute(ctx context.Context, input *req, live destination, liveP
 	}
 	diffNoise := n
 	var learnedNoise map[string][]string
-	var mockNoise []string
+	var valueNoise []string
+	var urlMockNoise []string
 	if n.unmaskMarks && !n.noiseStrict {
 		diffNoise = strictNoiseWithoutUserMarks(n)
 		if hasURLRedaction() {
-			mockNoise = m.Noise
+			urlMockNoise = m.Noise
 		}
 	} else {
 		learnedNoise = m.Spec.ReqBodyNoise
-		mockNoise = m.Noise
+		valueNoise = m.Noise
+		urlMockNoise = m.Noise
 	}
-	k := strictKnown{n: diffNoise, learned: learnedNoise, values: util.NewNoiseChecker(mockNoise), mockNoise: mockNoise, clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules), envCtx: ctx, mockMeta: m.Spec.Metadata}
+	k := strictKnown{n: diffNoise, learned: learnedNoise, values: util.NewNoiseChecker(valueNoise), mockNoise: urlMockNoise, clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules), envCtx: ctx, mockMeta: m.Spec.Metadata}
 	if len(m.Noise) > 0 && hasURLRedaction() && input.url != nil {
 		k.recRawPath = rawURLPathOnly(r.URL)
 		k.liveRawPath = input.url.EscapedPath()

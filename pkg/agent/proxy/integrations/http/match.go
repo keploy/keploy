@@ -3522,7 +3522,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				return false, nil, nil, false, err
 			}
 			if len(schemaMatched) > 0 {
-				if outsideCall, _ := outsideTestPinned(ctx); outsideCall && !exactMatchingForCtx(ctx, mockDb) {
+				if outsideCall, _ := outsideTestPinned(ctx); outsideCall && !exactMatchingForCtx(ctx, mockDb) && !integrations.ExactServing(mockDb) {
 					liveDest := liveDestination(ctx, input)
 					if exactInSet, exactMock := findExactHTTPMatchInRecordedSet(mockDb, input, liveDest); exactInSet {
 						if exactMock != nil && isHTTPOutsideSafeExactMock(mockDb, exactMock) {
@@ -3571,7 +3571,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	}
 
 	if len(schemaMatched) == 0 {
-		if outsideCall, _ := outsideTestPinned(ctx); outsideCall && isNarrowOutsideHTTPWrite(input) && !exactMatchingForCtx(ctx, mockDb) {
+		if outsideCall, _ := outsideTestPinned(ctx); outsideCall && isNarrowOutsideHTTPWrite(input) && !exactMatchingForCtx(ctx, mockDb) && !integrations.ExactServing(mockDb) {
 			strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 			liveDest := liveDestination(ctx, input)
 			fallbackPool := rd.pass1
@@ -3704,11 +3704,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if len(schemaMatched) == 0 {
 			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, rawOutsideCands); receipt != nil {
 				noteServedAs(how, false, false)
-				return true, receipt.ShallowCopy(), nil, false, nil
+				return true, h.renderOutsidePickedMock(input, receipt), nil, false, nil
 			}
 			if ruleAPicked := h.selectOutsideRuleASecondLook(ctx, input, liveDest, mockDb, strictN, rawOutsideCands, userBodyNoise); ruleAPicked != nil {
 				noteServedAs(how, false, false)
-				return true, ruleAPicked.ShallowCopy(), nil, false, nil
+				return true, ruleAPicked, nil, false, nil
 			}
 			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
 		}
@@ -5431,11 +5431,14 @@ func pathMatchesModuloDynamicSegmentsWithOpts(mockPath, reqPath string, dynOpts 
 		if norm := normalizeDatedPathSegment(ms[i]); norm != "" && norm == normalizeDatedPathSegment(rs[i]) {
 			if !dynOpts.RecordedAt.IsZero() && !dynOpts.Now.IsZero() {
 				if v, isCal := matchHTTPDatedPathSegment(ms[i], rs[i], dynOpts); isCal {
-					if v == dynamicval.VerdictDifferent {
-						return false
+					if v != dynamicval.VerdictDifferent {
+						differed = true
+						continue
 					}
-					differed = true
-					continue
+					// Fall through to urlSegmentTypeClass below so long dated
+					// export filenames (>=16-char token) and bare numeric IDs
+					// looking like YYYYMM (digits) still match like released
+					// behavior, while short calendar dates stay refused.
 				}
 			} else {
 				differed = true

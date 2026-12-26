@@ -10,10 +10,10 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// literalStrictNoiseForRow139 returns a strictNoise that compares every
+// literalStrictNoiseForExact returns a strictNoise that compares every
 // request field literally, including fields marked in global noise config or
 // per-mock noise (Mock.Noise / MockSpec.ReqBodyNoise).
-func literalStrictNoiseForRow139(n strictNoise) strictNoise {
+func literalStrictNoiseForExact(n strictNoise) strictNoise {
 	lit := unmaskedStrictNoise(n)
 	lit.body = matcher.NoiseLookup{}
 	lit.url = nil
@@ -22,12 +22,12 @@ func literalStrictNoiseForRow139(n strictNoise) strictNoise {
 	return lit
 }
 
-// isRow139LiteralRecording reports whether m can be indexed and matched by
+// isExactLiteralIndexable reports whether m can be indexed and matched by
 // literal request equality including marked fields. Unlike
 // isExactLiteralRecording, it intentionally includes recordings with per-mock
 // noise marks (m.Noise / m.Spec.ReqBodyNoise) so marked fields are compared
 // literally first before any marked/changed fit can shift answers.
-func isRow139LiteralRecording(m *models.Mock) bool {
+func isExactLiteralIndexable(m *models.Mock) bool {
 	if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
 		return false
 	}
@@ -43,10 +43,10 @@ func isRow139LiteralRecording(m *models.Mock) bool {
 	return true
 }
 
-// isRow139ExactMockEligible reports whether m (an exact literal match found in
+// isExactLiteralMockEligible reports whether m (an exact literal match found in
 // the whole recorded set) may be served on the first pass without ever taking
 // a recording from a test that has not begun yet.
-func isRow139ExactMockEligible(mockDb integrations.MockMemDb, m *models.Mock) bool {
+func isExactLiteralMockEligible(mockDb integrations.MockMemDb, m *models.Mock) bool {
 	if m == nil || m.Name == "" || mockDb == nil {
 		return false
 	}
@@ -90,7 +90,7 @@ func isRow139ExactMockEligible(mockDb integrations.MockMemDb, m *models.Mock) bo
 	return false
 }
 
-// tryServeRow139ExactLiteralFromSet looks up an exact literal recording
+// tryServeExactLiteralFromSet looks up an exact literal recording
 // (equal in every field INCLUDING marked noise fields) in the whole recorded
 // set via exactSetSnapshot.byExactWithMarks (zero extra full-set scans) before
 // any marked or dynamic/changed fit runs.
@@ -104,8 +104,8 @@ func isRow139ExactMockEligible(mockDb integrations.MockMemDb, m *models.Mock) bo
 //     returns refuseUnstarted=true so an earlier non-own marked recording
 //     cannot steal the call with the wrong answer.
 //   - For writes, serves each eligible exact recording at most once unless all
-//     matching recordings share a plain identical receipt answer (Row 146).
-func (h *HTTP) tryServeRow139ExactLiteralFromSet(
+//     matching recordings share a plain identical receipt answer.
+func (h *HTTP) tryServeExactLiteralFromSet(
 	ctx context.Context,
 	input *req,
 	live destination,
@@ -120,17 +120,20 @@ func (h *HTTP) tryServeRow139ExactLiteralFromSet(
 	}
 	outside := isOutsideOpenTestForNoiseLearn(ctx, mockDb)
 	isRead := input.method == "GET" || input.method == "HEAD"
-	if !outside && isRead && !hadMarkedNonExactPoolFit {
+	if !outside && !hadMarkedNonExactPoolFit {
+		return nil, false, nil
+	}
+	if len(n.url) > 0 {
 		return nil, false, nil
 	}
 
-	lit := literalStrictNoiseForRow139(n)
+	lit := literalStrictNoiseForExact(n)
 	routeKey := input.method + "\x00" + normalizeExactPath(input.url.Path)
 
 	var matched []*models.Mock
 	seenMock := make(map[string]struct{}, 4)
 	consider := func(m *models.Mock) {
-		if !isRow139LiteralRecording(m) || m.Name == "" || string(m.Spec.HTTPReq.Method) != input.method {
+		if !isExactLiteralIndexable(m) || m.Name == "" || string(m.Spec.HTTPReq.Method) != input.method {
 			return
 		}
 		if _, dup := seenMock[m.Name]; dup {
@@ -251,7 +254,7 @@ func (h *HTTP) tryServeRow139ExactLiteralFromSet(
 			return true
 		})
 		if rErr == nil && !whole {
-			wholeAll, allErr := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
+			_, _ = integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
 				if ctx.Err() != nil {
 					return false
 				}
@@ -260,11 +263,6 @@ func (h *HTTP) tryServeRow139ExactLiteralFromSet(
 				}
 				return true
 			})
-			if allErr == nil && !wholeAll {
-				for _, m := range stagedOf(mockDb) {
-					consider(m)
-				}
-			}
 		}
 	}
 
@@ -283,7 +281,7 @@ func (h *HTTP) tryServeRow139ExactLiteralFromSet(
 			// this open test; do not re-serve it as a cross-test late call.
 			continue
 		}
-		if isRow139ExactMockEligible(mockDb, m) {
+		if isExactLiteralMockEligible(mockDb, m) {
 			eligible = append(eligible, m)
 		}
 	}

@@ -3323,8 +3323,16 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 	}
 	if isRead {
-		if !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN) {
-			return nil, nil, false, nil
+		if !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover {
+			exactElsewhere := false
+			if allOwnDateOnly && len(chosen) > 0 && chosen[0].mock != nil {
+				exactElsewhere = h.hasEligibleExactCallElsewhereInSet(ctx, input, live, mockDb, exactN, chosen[0].mock)
+			} else {
+				exactElsewhere = h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN)
+			}
+			if exactElsewhere {
+				return nil, nil, false, nil
+			}
 		}
 	} else if isUnclear {
 		if !allMeasured && !allOwnMovedTime && !allExactMovedNonInbound && !allMarkedExcuse && !ownDatePeriodRollover && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactN) {
@@ -3526,7 +3534,12 @@ func (h *HTTP) strictDynamicValServeModeCore(
 
 	if ledgerKey, isCrossUnseen := h.oneLoginCICrossServeKey(ctx, input, live, picked, own, mockDb, n); isCrossUnseen {
 		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
-			tr.markServedForLiveLogin(ledgerKey, picked.Name)
+			if !tr.tryClaimForLiveLogin(ledgerKey, picked.Name, isReadOnlyHTTPMock(picked)) {
+				if rollbackHeader != nil {
+					rollbackHeader()
+				}
+				return nil, nil, true, nil
+			}
 			tr.keepForOwnLogin(picked)
 		}
 		if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {

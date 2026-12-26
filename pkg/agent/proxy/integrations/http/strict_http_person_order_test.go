@@ -54,7 +54,7 @@ func TestStrictHTTP_PersonOrderingAtOutsideDoorsAndInsideCredential(t *testing.T
 	zoeLiveJWE := makePersonOrderTestJWE("live-2")
 
 	// 1. filterMocksByRequestPerson: nameless caller (zoe) prefers nameless
-	// recording over named recording (alice) — covers exact_keyed, match,
+	// recording over named recording (alice) -- covers exact_keyed, match,
 	// strict_fast_index, and inside-test ae_credential/ao_credential (Part 3).
 	t.Run("filterMocksByRequestPerson_nameless_prefers_nameless_and_never_refuses", func(t *testing.T) {
 		h := &HTTP{Logger: zap.NewNop()}

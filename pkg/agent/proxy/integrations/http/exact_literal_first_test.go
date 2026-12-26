@@ -12,17 +12,17 @@ import (
 	"go.uber.org/zap"
 )
 
-type row139BegunMockDb struct {
-	row126TestMockDb
+type exactLiteralBegunMockDb struct {
+	soleOwnWriteTestMockDb
 	begunNames map[string]bool
 	poolNames  map[string]bool
 }
 
-func (db *row139BegunMockDb) StagedOwnerBegun(name string) bool {
+func (db *exactLiteralBegunMockDb) StagedOwnerBegun(name string) bool {
 	return db.begunNames[name]
 }
 
-func (db *row139BegunMockDb) InPool(m *models.Mock) (bool, bool) {
+func (db *exactLiteralBegunMockDb) InPool(m *models.Mock) (bool, bool) {
 	if m == nil || db.poolNames == nil {
 		return false, false
 	}
@@ -35,7 +35,7 @@ func TestRow139ExactLiteralFirst_ServesBegunTestBeforeMarkedPoolAndNeverStealsUn
 	h := New(zap.NewNop()).(*HTTP)
 
 	makeMetricsMock := func(name, body, resp string, marked bool, ts time.Time) *models.Mock {
-		m := makeRow126PostMock(name, "/metrics", "x", "x", ts)
+		m := makeSoleOwnWritePostMock(name, "/metrics", "x", "x", ts)
 		m.Spec.HTTPReq.Body = body
 		m.Spec.HTTPResp.Body = resp
 		if marked {
@@ -68,8 +68,8 @@ func TestRow139ExactLiteralFirst_ServesBegunTestBeforeMarkedPoolAndNeverStealsUn
 		m23Future := makeMetricsMock("mock-23", `{"id":23}`, `{"id":23}`, true, t0.Add(2*time.Second))
 		m24Gap := makeMetricsMock("mock-24", `{"id":24}`, `{"id":24}`, true, t0.Add(3*time.Second))
 
-		db := &row139BegunMockDb{
-			row126TestMockDb: row126TestMockDb{
+		db := &exactLiteralBegunMockDb{
+			soleOwnWriteTestMockDb: soleOwnWriteTestMockDb{
 				filtered: []*models.Mock{m21},
 				allMocks: []*models.Mock{m21, m22, m23Future, m24Gap},
 				openTest: "tc-22",
