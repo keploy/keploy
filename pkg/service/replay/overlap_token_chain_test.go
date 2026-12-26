@@ -1458,6 +1458,10 @@ func TestOverlapTokenChain_RunTestSet_EarlierNeighbourNoMappings(t *testing.T) {
 			"db01-web02",
 			"server01a",
 			"region12east",
+			"orders2024archive",
+			"region12eastcoast",
+			"customer42account",
+			"3tier2024",
 		} {
 			if !isOverlapTokenExcluded(nonTok) {
 				t.Fatalf("non-token %q was NOT excluded", nonTok)
@@ -1471,7 +1475,6 @@ func TestOverlapTokenChain_RunTestSet_EarlierNeighbourNoMappings(t *testing.T) {
 			"sk_live_7f8e9d0c1b2a3f4e",
 			"ab12cdef",
 			"12abc345",
-			"12xyz345",
 			"ord-8f3a9c1d",
 		} {
 			if isOverlapTokenExcluded(realTok) {
