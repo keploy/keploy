@@ -88,14 +88,14 @@ func loginWallCacheFor(db MockMemDb) *loginWallCache {
 	return c
 }
 
-func extractMockLoginWallFields(m *models.Mock, kind models.Kind) (host string, hdrs map[string]string, ok bool) {
+func extractMockLoginWallFields(m *models.Mock, kind models.Kind) (host string, hdrs, respHdrs map[string]string, ok bool) {
 	if m == nil || m.Kind != kind {
-		return "", nil, false
+		return "", nil, nil, false
 	}
 	switch kind {
 	case models.HTTP:
 		if m.Spec.HTTPReq == nil || len(m.Spec.HTTPReq.Header) == 0 {
-			return "", nil, false
+			return "", nil, nil, false
 		}
 		if m.Spec.HTTPReq.URL != "" {
 			if u, err := url.Parse(m.Spec.HTTPReq.URL); err == nil && u.Host != "" {
@@ -110,10 +110,13 @@ func extractMockLoginWallFields(m *models.Mock, kind models.Kind) (host string, 
 				}
 			}
 		}
-		return host, m.Spec.HTTPReq.Header, true
+		if m.Spec.HTTPResp != nil {
+			respHdrs = m.Spec.HTTPResp.Header
+		}
+		return host, m.Spec.HTTPReq.Header, respHdrs, true
 	case models.HTTP2:
 		if m.Spec.HTTP2Req == nil || len(m.Spec.HTTP2Req.Headers) == 0 {
-			return "", nil, false
+			return "", nil, nil, false
 		}
 		host = m.Spec.HTTP2Req.Authority
 		if host == "" {
@@ -124,20 +127,26 @@ func extractMockLoginWallFields(m *models.Mock, kind models.Kind) (host string, 
 				}
 			}
 		}
-		return host, m.Spec.HTTP2Req.Headers, true
+		if m.Spec.HTTP2Resp != nil {
+			respHdrs = m.Spec.HTTP2Resp.Headers
+		}
+		return host, m.Spec.HTTP2Req.Headers, respHdrs, true
 	case models.GRPC_EXPORT:
 		if m.Spec.GRPCReq == nil || len(m.Spec.GRPCReq.Headers.OrdinaryHeaders) == 0 {
-			return "", nil, false
+			return "", nil, nil, false
 		}
 		host = m.Spec.GRPCReq.Headers.PseudoHeaders[":authority"]
-		return host, m.Spec.GRPCReq.Headers.OrdinaryHeaders, true
+		if m.Spec.GRPCResp != nil {
+			respHdrs = m.Spec.GRPCResp.Headers.OrdinaryHeaders
+		}
+		return host, m.Spec.GRPCReq.Headers.OrdinaryHeaders, respHdrs, true
 	default:
-		return "", nil, false
+		return "", nil, nil, false
 	}
 }
 
 func addMockToLoginWallIndex(idx *models.LoginWallIndex, m *models.Mock, kind models.Kind) {
-	host, hdrs, ok := extractMockLoginWallFields(m, kind)
+	host, hdrs, respHdrs, ok := extractMockLoginWallFields(m, kind)
 	if !ok {
 		return
 	}
@@ -149,6 +158,9 @@ func addMockToLoginWallIndex(idx *models.LoginWallIndex, m *models.Mock, kind mo
 		}
 	}
 	idx.AddRecording(host, m.Spec.ReqTimestampMock, hdrs, isRedacted)
+	if len(respHdrs) > 0 {
+		idx.AddCookieRenewalResponse(host, hdrs, respHdrs, isRedacted)
+	}
 }
 
 // LoginWallIndexFor returns the shared per-set LoginWallIndex for kind
