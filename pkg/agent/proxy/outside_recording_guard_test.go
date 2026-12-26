@@ -692,8 +692,11 @@ func TestOutsideRecordingGuard_MovedRecordingOwnUsedAndPostgresPerTestGap(t *tes
 	if integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mOwnPG, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
 		t.Fatal("used own PG recording must refuse changed UUID read")
 	}
-	if !integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mOwnHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
-		t.Fatal("used own HTTP/1.1 recording must stay allowed as v3.13.23")
+	if integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mOwnHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("used own HTTP/1.1 recording must refuse U7 -> U11 (VerdictUnclear) read")
+	}
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mOwnHTTP, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatal("used own HTTP/1.1 recording must allow own new UUID (VerdictAppMinted) read")
 	}
 
 	// Ordinary gap after test-1: PostgreSQL lifetime:perTest gap mock-2 MUST
@@ -710,5 +713,113 @@ func TestOutsideRecordingGuard_MovedRecordingOwnUsedAndPostgresPerTestGap(t *tes
 	}
 	if integrations.AllowOutsideRecordingChangedValueWithKind(gapHeld, mPGGapPerTest, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
 		t.Fatal("in gap after test-1, PG lifetime:perTest mock-2 must refuse KindUUID")
+	}
+}
+
+func TestOutsideRecordingGuard_ThreeClassesOtherTestAndHeldCallInGap(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	mk := func(name string, kind models.Kind, at time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    kind,
+			Name:    name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:   models.LifetimePerTest,
+				IsFiltered: true,
+			},
+		}
+	}
+
+	mT1Own := mk("mock-t1-pg", models.PostgresV3, base.Add(10*time.Second))
+	mT1OwnHTTP := mk("mock-t1-http", models.HTTP, base.Add(10*time.Second))
+	mT1OwnZK := mk("mock-t1-zk", models.Kind("ZooKeeper"), base.Add(10*time.Second))
+	mT2Own := mk("mock-t2-pg", models.PostgresV3, base.Add(20*time.Second))
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow([]*models.Mock{mT1Own, mT1OwnHTTP, mT1OwnZK, mT2Own}, nil, models.BaseTime, base.Add(time.Hour))
+	mm.SetColdCacheOwners(map[string]string{
+		mT1Own.Name:     "test-1",
+		mT1OwnHTTP.Name: "test-1",
+		mT1OwnZK.Name:   "test-1",
+		mT2Own.Name:     "test-2",
+	}, []string{"test-1", "test-2"}, nil, false)
+
+	// Open test-1 and capture a held call that began inside test-1.
+	mm.ServeExactTest("test-1", []*models.Mock{mT1Own, mT1OwnHTTP, mT1OwnZK})
+	t1Call := mm.MarkCallRound()
+	t1Held, _ := mm.HoldToRound(t1Call)
+
+	// (b) Inside test-1, recording owned by test-2: U7 -> U11 read & write refused.
+	if integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mT2Own, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("(b) inside test-1: read against test-2 recording must be refused")
+	}
+	if integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mT2Own, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("(b) inside test-1: non-app-minted write against test-2 recording must be refused")
+	}
+
+	// (f) ZooKeeper own unused changed value refused inside test-1.
+	if integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mT1OwnZK, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("(f) inside test-1: ZooKeeper own unused VerdictUnclear read must be refused")
+	}
+	if integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mT1OwnZK, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatal("(f) inside test-1: ZooKeeper own unused UUID read must be refused")
+	}
+	if integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mT1OwnZK, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("(f) inside test-1: ZooKeeper own unused non-app-minted write must be refused")
+	}
+
+	// (e) HTTP own used: U7 -> U11 refused, own new UUID allowed.
+	if !t1Held.MarkMockAsUsed(*mT1OwnHTTP) {
+		t.Fatal("setup: MarkMockAsUsed(mT1OwnHTTP) failed")
+	}
+	if integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mT1OwnHTTP, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("(e) HTTP own used U7 -> U11 must be refused")
+	}
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mT1OwnHTTP, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatal("(e) HTTP own used own new UUID must be allowed")
+	}
+
+	// Move manager to gap after test-1 while t1Held is still in flight.
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	gapCall := mm.MarkCallRound()
+	gapHeld, _ := mm.HoldToRound(gapCall)
+
+	// (a) Gap after test-1, recording owned by test-2: U7 -> U11 read & write refused.
+	if integrations.AllowOutsideRecordingChangedValueWithKind(gapHeld, mT2Own, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("(a) gap after test-1: read against test-2 recording must be refused")
+	}
+	if integrations.AllowOutsideRecordingChangedValueWithKind(gapHeld, mT2Own, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("(a) gap after test-1: non-app-minted write against test-2 recording must be refused")
+	}
+
+	// (c) Gap after test-1, recording owned by ENDED test-1: U7 -> U11 read & write refused.
+	if integrations.AllowOutsideRecordingChangedValueWithKind(gapHeld, mT1Own, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("(c) gap after test-1: read against ended test-1 recording must be refused")
+	}
+	if integrations.AllowOutsideRecordingChangedValueWithKind(gapHeld, mT1Own, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("(c) gap after test-1: non-app-minted write against ended test-1 recording must be refused")
+	}
+
+	// (d) Counter-rows:
+	// - Call that began in test-1 and arrives after manager moved to gap keeps
+	//   its test-1 view (own) and stays allowed on its unused own recording.
+	// - Moved timestamp stays allowed even on another test's recording in gap.
+	// - Own new UUID in a status-only write stays allowed.
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mT1Own, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("(d) held call from test-1 arriving in gap must keep its own view")
+	}
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(gapHeld, mT2Own, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+		t.Fatal("(d) moved timestamp must stay allowed in gap")
+	}
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(gapHeld, mT2Own, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, true) {
+		t.Fatal("(d) app-made UUID in a status-only write must stay allowed")
+	}
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(t1Held, mT1Own, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, true) {
+		t.Fatal("(d) own new UUID in a status-only write must stay allowed")
 	}
 }

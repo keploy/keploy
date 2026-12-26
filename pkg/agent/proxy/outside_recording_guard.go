@@ -171,6 +171,19 @@ func (h *heldScope) InOpenTest() bool {
 	return h.MockManager.IsTestWindowActive()
 }
 
+// OwnedByOpenTest implements integrations.TestOwner on heldScope pinned to the
+// call's held readView so a call that began inside an open test keeps its own
+// test ownership even after the manager moves to a gap view.
+func (h *heldScope) OwnedByOpenTest(mk *models.Mock) bool {
+	if h == nil || h.MockManager == nil || mk == nil {
+		return false
+	}
+	if v := h.readView(); v != nil {
+		return v.test != "" && mk.Name != "" && v.holds(mk.Name)
+	}
+	return h.MockManager.OwnedByOpenTest(mk)
+}
+
 // IsOutsideEveryTestRecording implements
 // integrations.OutsideEveryTestRecordingChecker on heldScope pinned to the
 // call's held readView.
@@ -220,6 +233,7 @@ func (h *heldScope) IsRecordingUsed(mk *models.Mock) bool {
 
 var (
 	_ integrations.OpenTestChecker                  = (*heldScope)(nil)
+	_ integrations.TestOwner                        = (*heldScope)(nil)
 	_ integrations.OutsideEveryTestRecordingChecker = (*heldScope)(nil)
 	_ integrations.BeforeFirstTestChecker           = (*heldScope)(nil)
 	_ integrations.RecordingUsedChecker             = (*heldScope)(nil)
