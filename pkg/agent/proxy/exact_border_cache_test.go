@@ -183,33 +183,33 @@ func TestExactBorderCache_TenThousandOutsideReusesAcrossBordersAndRespectsSpends
 	mmSQL := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 	t.Cleanup(mmSQL.Close)
 	mmSQL.SetMocksWithWindow(nil, sqlMocks, models.BaseTime, base.Add(time.Hour))
-	mmSQL.ServeExactBackground(models.RecordedWithS12Routing, sqlNames, nil)
-	mmSQL.ServeExactPool("sql-p0", sqlNames)
+	mmSQL.ServeExactWorker(sqlNames)
+	mmSQL.ServeExactPool("sql-p0", nil)
 	// Warm the cross-view cache before marking sql-pool-0 used.
 	warmSQL, err := mmSQL.GetUnFilteredMocksByKind(models.MySQL)
 	if err != nil || len(warmSQL) != 3 || warmSQL[0].Name != "sql-pool-0" {
-		t.Fatalf("warm MySQL pool: len=%d err=%v", len(warmSQL), err)
+		t.Fatalf("warm MySQL worker pool: len=%d err=%v", len(warmSQL), err)
 	}
 	if !mmSQL.MarkMockAsUsed(*sqlMocks[0]) {
 		t.Fatal("MarkMockAsUsed(sql-pool-0) failed")
 	}
 	afterSQL, err := mmSQL.GetUnFilteredMocksByKind(models.MySQL)
 	if err != nil || len(afterSQL) != 3 {
-		t.Fatalf("after-used MySQL pool: len=%d err=%v", len(afterSQL), err)
+		t.Fatalf("after-used MySQL worker pool: len=%d err=%v", len(afterSQL), err)
 	}
 	tierReadsWalk.Store(true)
 	wantSQL, err := mmSQL.GetUnFilteredMocksByKind(models.MySQL)
 	tierReadsWalk.Store(false)
 	if err != nil || len(wantSQL) != 3 {
-		t.Fatalf("oracle MySQL pool: len=%d err=%v", len(wantSQL), err)
+		t.Fatalf("oracle MySQL worker pool: len=%d err=%v", len(wantSQL), err)
 	}
 	for i := range wantSQL {
 		if afterSQL[i].Name != wantSQL[i].Name {
-			t.Fatalf("MySQL pool[%d] = %s, want %s", i, afterSQL[i].Name, wantSQL[i].Name)
+			t.Fatalf("MySQL worker pool[%d] = %s, want %s", i, afterSQL[i].Name, wantSQL[i].Name)
 		}
 	}
 	if afterSQL[2].Name != "sql-pool-0" {
-		t.Fatalf("expected used MySQL recording sql-pool-0 to move last, got %v", verifyNames(afterSQL))
+		t.Fatalf("expected used MySQL worker recording sql-pool-0 to move last, got %v", verifyNames(afterSQL))
 	}
 }
 
