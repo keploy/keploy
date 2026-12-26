@@ -5710,6 +5710,12 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			}
 			return s.noteMarkedNoiseExcuse(fieldPath)
 		}
+		if leaf, ok := outsideLoginLeafKey(fieldPath); ok {
+			if leaf == "rolearn" || leaf == "role_arn" ||
+				(leaf == "role" && kind != dynamicval.KindMeasured && !strings.ContainsAny(recVal, " \t\r\n") && !strings.ContainsAny(liveVal, " \t\r\n")) {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
+		}
 		pathAppMinted := !movedTime && (fieldPath == "path" || strings.HasPrefix(fieldPath, "path.")) &&
 			isPathUUIDOrAppMintedPair(fieldPath, recVal, liveVal, opts)
 		if pathAppMinted {

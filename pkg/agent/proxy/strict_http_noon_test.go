@@ -2204,6 +2204,8 @@ func TestStrictHTTP_Row99_InTestLazyWorkloadTokenSignInAndUserRefusal(t *testing
 					{"pod_name_session_unclear_served", "shop-api-7d9f8b6c5d-x2x4z", tokOther, "shop-api-7d9f8b6c5d-k8m2p", roleAPI, false, http.StatusOK},
 					{"base64_uuid_session_unclear_served", "MTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTEx", tokOther, "MjIyMjIyMjItMjIyMi00MjIyLTgyMjItMjIyMjIyMjIyMjIy", roleAPI, false, http.StatusOK},
 					{"short_hex_session_unclear_served", "session-a1b2c3d4", tokOther, "session-f9e8d7c6", roleAPI, false, http.StatusOK},
+					{"date_session_served", "etl-2026-12-24", tokOther, "etl-2026-12-26", roleAPI, false, http.StatusOK},
+					{"diff_role_arn_refused", "aws-go-sdk-1735190001000000000", tokOther, "aws-go-sdk-1735190009000000000", "arn:aws:iam::123456789012:role/shop-admin", false, http.StatusBadGateway},
 					{"workload_vs_human_refused", "aws-go-sdk-1735190001000000000", tokUserBob, "aws-go-sdk-1735190009000000000", roleAPI, false, http.StatusBadGateway},
 					{"mock_replay_refused", "aws-go-sdk-1735190001000000000", tokOther, "aws-go-sdk-1735190009000000000", roleAPI, true, http.StatusBadGateway},
 				} {
