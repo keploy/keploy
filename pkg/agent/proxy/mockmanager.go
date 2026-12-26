@@ -554,6 +554,12 @@ type MockManager struct {
 	// swapMu.
 	scopeFiredThisSet bool
 
+	// nonSuiteTestBegun records whether any non-suite test scope (including
+	// per-PID worker scopes and unmapped test begins) has begun in the current
+	// set. Cleared at the set boundary alongside scopeFiredThisSet, kept
+	// separate so RearmAppStart's scopeFiredThisSet gate stays unchanged.
+	nonSuiteTestBegun atomic.Bool
+
 	// testStagedThisSet records whether any non-initial per-test staging has
 	// run in the current test set (SetMocksWithWindow / OpenTestWithWindow
 	// with start != models.BaseTime), including zero-start windows for
@@ -3101,6 +3107,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			m.testFiredThisSet = false
 			m.testStagedThisSet = false
 			m.scopeFiredThisSet = false
+			m.nonSuiteTestBegun.Store(false)
 			// Install this set's seeded cutoff. Zero when nothing was seeded,
 			// which is exactly the historical clear.
 			m.setFirstWindowStartLocked(m.cutoffSeeded)
@@ -4914,6 +4921,29 @@ func (m *MockManager) HasAnyTestOrScopeFired() bool {
 	fired := m.testFiredThisSet || m.testStagedThisSet || m.scopeFiredThisSet
 	m.swapMu.RUnlock()
 	return fired
+}
+
+// MarkTestScopeBegun records that a non-suite test scope has begun in the
+// current set without setting scopeFiredThisSet (so RearmAppStart is
+// unaffected). Cleared at the set boundary.
+func (m *MockManager) MarkTestScopeBegun() {
+	if m == nil {
+		return
+	}
+	m.nonSuiteTestBegun.Store(true)
+}
+
+// HasNonSuiteTestBegun reports whether a non-suite test scope has begun in the
+// current set via MarkTestScopeBegun.
+func (m *MockManager) HasNonSuiteTestBegun() bool {
+	return m != nil && m.nonSuiteTestBegun.Load()
+}
+
+func (m *MockManager) setNonSuiteTestBegun(on bool) {
+	if m == nil {
+		return
+	}
+	m.nonSuiteTestBegun.Store(on)
 }
 
 // FirstTestWindowStart returns this set's startup-init cutoff: the earliest

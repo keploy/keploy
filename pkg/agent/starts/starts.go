@@ -59,23 +59,24 @@ type procKey struct {
 }
 
 type Registry struct {
-	mu       sync.Mutex
-	proc     Proc
-	slack    time.Duration
-	workers  map[uint32]*worker
-	all      []*Start
-	byRoot   map[procKey]*Start
-	byProc   map[procKey]*Start
-	byPID    map[uint32]*Start
-	conns    map[string]uint32
-	child    map[string]bool
-	root     string
-	sets     map[string]models.SetTable
-	universe map[string]struct{}
-	marked   bool
-	onMark   []func()
-	begins   uint64        // Begin calls so far; numbers test frames
-	seq      atomic.Uint64 // monotonic scope-boundary version (Begin, End, SetTable, Reset)
+	mu        sync.Mutex
+	proc      Proc
+	slack     time.Duration
+	workers   map[uint32]*worker
+	all       []*Start
+	byRoot    map[procKey]*Start
+	byProc    map[procKey]*Start
+	byPID     map[uint32]*Start
+	conns     map[string]uint32
+	child     map[string]bool
+	root      string
+	sets      map[string]models.SetTable
+	universe  map[string]struct{}
+	marked    bool
+	onMark    []func()
+	begins    uint64        // Begin calls so far; numbers test frames
+	testBegun atomic.Bool   // sticky per-session flag: any non-suite Begin observed
+	seq       atomic.Uint64 // monotonic scope-boundary version (Begin, End, SetTable, Reset)
 	// origin is, under the proven switch, the process each recorded
 	// connection came from (origin.go).
 	origin origins
@@ -111,6 +112,7 @@ func (r *Registry) Reset() {
 	r.sets = nil
 	r.universe = nil
 	r.marked = false
+	r.testBegun.Store(false)
 	r.resetOrigins()
 	r.resetDests()
 	r.seq.Add(1)
@@ -120,6 +122,12 @@ func (r *Registry) Reset() {
 // on Reset, Begin, End, and SetTable, and never changes on mock consumes.
 func (r *Registry) Version() uint64 {
 	return r.seq.Load()
+}
+
+// HasBegunTest reports whether any non-suite test Begin has been recorded in
+// the current session (cleared on Reset and SetTable).
+func (r *Registry) HasBegunTest() bool {
+	return r != nil && r.testBegun.Load()
 }
 
 func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time) {
@@ -142,6 +150,7 @@ func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time)
 		w.frames = []*frame{{place: "", opened: at, counts: map[string]int{}}}
 	}
 	r.begins++
+	r.testBegun.Store(true)
 	w.frames = append(w.frames, &frame{place: name, opened: at, counts: map[string]int{}, seq: r.begins})
 	r.seq.Add(1)
 }
@@ -608,6 +617,7 @@ func (r *Registry) SetTable(root string, sets map[string]models.SetTable) {
 	defer r.mu.Unlock()
 	r.root = root
 	r.sets = sets
+	r.testBegun.Store(false)
 	r.universe = map[string]struct{}{}
 	for _, st := range sets {
 		for _, names := range st.Boots {

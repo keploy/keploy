@@ -902,6 +902,13 @@ type Proxy interface {
 	SetMappedUniverse(names []string)
 }
 
+// TestScopeBeginMarker is an optional Proxy capability recording that a
+// non-suite test scope has begun in the current set without modifying
+// RearmAppStart's scopeFiredThisSet gate.
+type TestScopeBeginMarker interface {
+	MarkTestScopeBegun()
+}
+
 // PcapStreamer is the optional extension implemented by proxies
 // that broadcast captured packets to dynamic subscribers. Callers
 // MUST type-assert from Proxy and gracefully fall back when the

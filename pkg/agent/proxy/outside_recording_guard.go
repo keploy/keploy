@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -110,7 +111,7 @@ func (m *MockManager) BeforeFirstTest() bool {
 	if v := m.activeReadView(); v != nil {
 		return v.test == "" && v.atAppStart && !m.exact.fired.Load()
 	}
-	return !m.IsTestWindowActive() && !m.HasAnyTestOrScopeFired()
+	return !m.IsTestWindowActive() && !m.HasAnyTestOrScopeFired() && !m.nonSuiteTestBegun.Load()
 }
 
 var (
@@ -183,8 +184,20 @@ func (s *scopedMockDb) InOpenTest() bool {
 		}
 		return false
 	}
-	outside, suiteScoped := s.outsideUnscopedStatus()
-	return !outside && suiteScoped
+	outside, _ := s.outsideUnscopedStatus()
+	if !outside {
+		return true
+	}
+	if s.MockMemDb == nil {
+		return false
+	}
+	if c, ok := s.MockMemDb.(integrations.OpenTestChecker); ok {
+		return c.InOpenTest()
+	}
+	if tw, ok := s.MockMemDb.(interface{ IsTestWindowActive() bool }); ok {
+		return tw.IsTestWindowActive()
+	}
+	return false
 }
 
 // IsOutsideEveryTestRecording implements
@@ -220,6 +233,14 @@ func (s *scopedMockDb) BeforeFirstTest() bool {
 	}
 	if s.InOpenTest() {
 		return false
+	}
+	if !s.passThrough() {
+		if s.live && starts.Default.HasBegunTest() {
+			return false
+		}
+		if s.src != nil && s.src.hasWorkerScopeBegun() {
+			return false
+		}
 	}
 	if b, ok := s.MockMemDb.(integrations.BeforeFirstTestChecker); ok {
 		return b.BeforeFirstTest()

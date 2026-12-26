@@ -7,6 +7,7 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -423,4 +424,238 @@ func TestAllowOutsideRecordingChangedValueWithKind_RealMockManagerAndWrappers(t 
 			t.Fatalf("%s: gap status-only write must keep KindUUID allowed", tc.label)
 		}
 	}
+}
+
+func TestOutsideRecordingGuard_LiveSDKViewAndPIDScopeBeforeFirstTest(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	mk := func(name string, at time.Time, lt models.Lifetime) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:   lt,
+				IsFiltered: lt == models.LifetimePerTest,
+			},
+		}
+	}
+
+	mBoot := mk("mock-boot-live", base.Add(time.Second), models.LifetimeSession)
+	mT1 := mk("mock-t1-live", base.Add(10*time.Second), models.LifetimePerTest)
+
+	t.Run("live_worker_pid_open_and_gap", func(t *testing.T) {
+		starts.Default.Reset()
+		t.Cleanup(starts.Default.Reset)
+
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{mBoot}, models.BaseTime, base.Add(time.Hour))
+		mm.SetExactMatching(true)
+		mm.SetPoolTests(map[string][]string{"test-1": {mT1.Name}})
+		mm.SetPoolNames([]string{mBoot.Name})
+
+		const workerPID uint32 = 88001
+		starts.Default.Begin(workerPID, "/app", "/app", true, base)
+		liveView := &scopedMockDb{MockMemDb: mm, pid: workerPID, live: true}
+
+		// Before first test (only suite mark opened): not in open test, before first test.
+		if liveView.InOpenTest() {
+			t.Fatal("before first test: liveView.InOpenTest() = true, want false")
+		}
+		if !liveView.BeforeFirstTest() {
+			t.Fatal("before first test: liveView.BeforeFirstTest() = false, want true")
+		}
+		if !integrations.AllowSingleRecordedOutsideValue(liveView, mBoot) {
+			t.Fatal("before first test: AllowSingleRecordedOutsideValue(liveView, mBoot) = false, want true")
+		}
+
+		// Worker opens test-1 -> InOpenTest must be true, guard must refuse Different & Unclear,
+		// and BeforeFirstTest / AllowSingleRecordedOutsideValue must be false.
+		starts.Default.Begin(workerPID, "test-1", "/app", false, base.Add(time.Second))
+		if !liveView.InOpenTest() {
+			t.Fatal("in open test-1: liveView.InOpenTest() = false, want true")
+		}
+		if integrations.AllowOutsideRecordingChangedValue(liveView, mBoot, dynamicval.VerdictDifferent, false, false) {
+			t.Fatal("in open test-1: liveView allowed VerdictDifferent on outside recording")
+		}
+		if integrations.AllowOutsideRecordingChangedValue(liveView, mBoot, dynamicval.VerdictUnclear, false, false) {
+			t.Fatal("in open test-1: liveView allowed VerdictUnclear on outside recording")
+		}
+		if liveView.BeforeFirstTest() {
+			t.Fatal("in open test-1: liveView.BeforeFirstTest() = true, want false")
+		}
+		if integrations.AllowSingleRecordedOutsideValue(liveView, mBoot) {
+			t.Fatal("in open test-1: AllowSingleRecordedOutsideValue(liveView, mBoot) = true, want false")
+		}
+
+		// Worker ends test-1 -> InOpenTest returns to false, but BeforeFirstTest must stay false in the gap.
+		starts.Default.End(workerPID, "test-1", false, base.Add(2*time.Second))
+		if liveView.InOpenTest() {
+			t.Fatal("gap after test-1: liveView.InOpenTest() = true, want false")
+		}
+		if liveView.BeforeFirstTest() {
+			t.Fatal("gap after test-1: liveView.BeforeFirstTest() = true, want false")
+		}
+		if integrations.AllowSingleRecordedOutsideValue(liveView, mBoot) {
+			t.Fatal("gap after test-1: AllowSingleRecordedOutsideValue(liveView, mBoot) = true, want false")
+		}
+	})
+
+	t.Run("live_pid0_and_two_concurrent_tests", func(t *testing.T) {
+		starts.Default.Reset()
+		t.Cleanup(starts.Default.Reset)
+
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{mBoot}, models.BaseTime, base.Add(time.Hour))
+		mm.SetExactMatching(true)
+		mm.SetPoolTests(map[string][]string{"test-1": {mT1.Name}})
+		mm.SetPoolNames([]string{mBoot.Name})
+
+		starts.Default.SetTable("/app", map[string]models.SetTable{
+			"set-1": {
+				Runner: []string{mBoot.Name},
+				Tests:  map[string][]models.Owned{"test-1": {{Name: mT1.Name}}},
+			},
+		})
+		zeroPIDView := &scopedMockDb{MockMemDb: mm, pid: 0, live: true}
+		extPIDView := &scopedMockDb{MockMemDb: mm, pid: 88999, live: true}
+
+		if zeroPIDView.InOpenTest() || !zeroPIDView.BeforeFirstTest() {
+			t.Fatalf("before first test: pid=0 InOpenTest=%v BeforeFirstTest=%v, want false/true", zeroPIDView.InOpenTest(), zeroPIDView.BeforeFirstTest())
+		}
+
+		// Open test-1 on worker 1 -> pid=0 and external app pid must both see InOpenTest=true, BeforeFirstTest=false.
+		starts.Default.Begin(88011, "test-1", "/app/set-1", false, base.Add(time.Second))
+		for _, tc := range []struct {
+			label string
+			v     *scopedMockDb
+		}{{"pid=0", zeroPIDView}, {"extPID", extPIDView}} {
+			if !tc.v.InOpenTest() {
+				t.Fatalf("1 open test (%s): InOpenTest() = false, want true", tc.label)
+			}
+			if integrations.AllowOutsideRecordingChangedValue(tc.v, mBoot, dynamicval.VerdictDifferent, false, false) {
+				t.Fatalf("1 open test (%s): allowed VerdictDifferent on outside recording", tc.label)
+			}
+			if tc.v.BeforeFirstTest() || integrations.AllowSingleRecordedOutsideValue(tc.v, mBoot) {
+				t.Fatalf("1 open test (%s): BeforeFirstTest/AllowSingleRecordedOutsideValue stayed true", tc.label)
+			}
+		}
+
+		// Open concurrent test-2 on worker 2 -> unattributed pid=0 & extPID must still report InOpenTest=true.
+		starts.Default.Begin(88012, "test-2", "/app/set-1", false, base.Add(2*time.Second))
+		for _, tc := range []struct {
+			label string
+			v     *scopedMockDb
+		}{{"pid=0", zeroPIDView}, {"extPID", extPIDView}} {
+			if !tc.v.InOpenTest() {
+				t.Fatalf("2 open tests (%s): InOpenTest() = false, want true", tc.label)
+			}
+			if integrations.AllowOutsideRecordingChangedValue(tc.v, mBoot, dynamicval.VerdictDifferent, false, false) {
+				t.Fatalf("2 open tests (%s): allowed VerdictDifferent on outside recording", tc.label)
+			}
+		}
+
+		// End both tests -> InOpenTest returns to false, BeforeFirstTest stays false.
+		starts.Default.End(88012, "test-2", false, base.Add(3*time.Second))
+		starts.Default.End(88011, "test-1", false, base.Add(4*time.Second))
+		if zeroPIDView.InOpenTest() || zeroPIDView.BeforeFirstTest() {
+			t.Fatalf("after both tests end: pid=0 InOpenTest=%v BeforeFirstTest=%v, want false/false", zeroPIDView.InOpenTest(), zeroPIDView.BeforeFirstTest())
+		}
+		if integrations.AllowSingleRecordedOutsideValue(zeroPIDView, mBoot) {
+			t.Fatal("after both tests end: AllowSingleRecordedOutsideValue(pid=0) = true, want false")
+		}
+	})
+
+	t.Run("live_global_scope_begin_without_pid", func(t *testing.T) {
+		starts.Default.Reset()
+		t.Cleanup(starts.Default.Reset)
+
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{mBoot}, models.BaseTime, base.Add(time.Hour))
+		mm.SetExactMatching(true)
+		mm.SetPoolTests(map[string][]string{"test-1": {mT1.Name}})
+		mm.SetPoolNames([]string{mBoot.Name})
+
+		starts.Default.Begin(88021, "/app", "/app", true, base)
+		liveView := &scopedMockDb{MockMemDb: mm, pid: 88021, live: true}
+
+		// Begin without a PID opens the store's global scope while worker has no starts.Default test frame.
+		mm.SetScopeMocks([]*models.Mock{mT1}, []*models.Mock{mBoot}, true)
+		if !liveView.InOpenTest() {
+			t.Fatal("global SetScopeMocks(open=true): liveView.InOpenTest() = false, want true")
+		}
+		if integrations.AllowOutsideRecordingChangedValue(liveView, mBoot, dynamicval.VerdictDifferent, false, false) {
+			t.Fatal("global SetScopeMocks(open=true): liveView allowed VerdictDifferent on outside recording")
+		}
+		if liveView.BeforeFirstTest() || integrations.AllowSingleRecordedOutsideValue(liveView, mBoot) {
+			t.Fatal("global SetScopeMocks(open=true): liveView.BeforeFirstTest/AllowSingle stayed true")
+		}
+		mm.SetScopeMocks([]*models.Mock{mT1}, []*models.Mock{mBoot}, false)
+		if liveView.InOpenTest() {
+			t.Fatal("global SetScopeMocks(open=false): liveView.InOpenTest() = true, want false")
+		}
+		if liveView.BeforeFirstTest() {
+			t.Fatal("after global SetScopeMocks closed: liveView.BeforeFirstTest() = true, want false")
+		}
+	})
+
+	t.Run("src_pid_scope_gap_and_set_boundary_reset", func(t *testing.T) {
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{mBoot}, models.BaseTime, base.Add(time.Hour))
+		mm.SetExactMatching(true)
+		mm.SetPoolTests(map[string][]string{"test-1": {mT1.Name}})
+		mm.SetPoolNames([]string{mBoot.Name})
+
+		p := New(zap.NewNop(), nil, &config.Config{})
+		p.mockManager = mm
+		p.SetMappedUniverse([]string{mT1.Name})
+
+		const pid uint32 = 88031
+		srcView := &scopedMockDb{MockMemDb: mm, src: p, chain: []uint32{pid}}
+
+		// Before first SetWorkerScope: BeforeFirstTest is true.
+		if !srcView.BeforeFirstTest() || !integrations.AllowSingleRecordedOutsideValue(srcView, mBoot) {
+			t.Fatal("before first PID scope: BeforeFirstTest/AllowSingle must be true")
+		}
+
+		// Open PID scope -> InOpenTest=true, BeforeFirstTest=false.
+		p.SetWorkerScope(pid, []string{mT1.Name})
+		if !srcView.InOpenTest() || srcView.BeforeFirstTest() {
+			t.Fatalf("inside PID scope: InOpenTest=%v BeforeFirstTest=%v, want true/false", srcView.InOpenTest(), srcView.BeforeFirstTest())
+		}
+		if integrations.AllowSingleRecordedOutsideValue(srcView, mBoot) {
+			t.Fatal("inside PID scope: AllowSingleRecordedOutsideValue = true, want false")
+		}
+
+		// ClearWorkerScope (gap after test 1) -> InOpenTest=false, BeforeFirstTest MUST STAY false
+		// on BOTH srcView and underlying MockManager, without tripping RearmAppStart's scopeFiredThisSet.
+		p.ClearWorkerScope(pid)
+		if srcView.InOpenTest() {
+			t.Fatal("gap after ClearWorkerScope: InOpenTest = true, want false")
+		}
+		if srcView.BeforeFirstTest() || mm.BeforeFirstTest() {
+			t.Fatalf("gap after ClearWorkerScope: BeforeFirstTest stayed true (src=%v mm=%v)", srcView.BeforeFirstTest(), mm.BeforeFirstTest())
+		}
+		if integrations.AllowSingleRecordedOutsideValue(srcView, mBoot) {
+			t.Fatal("gap after ClearWorkerScope: AllowSingleRecordedOutsideValue = true, want false")
+		}
+		if mm.HasAnyTestOrScopeFired() {
+			t.Fatal("PID scope begin must not set scopeFiredThisSet (RearmAppStart guard)")
+		}
+
+		// Set boundary resets the sticky flag so a new test set begins before its first test.
+		p.ClearAllWorkerScopes()
+		mm.ResetForReplaySession()
+		mm.SetMocksWithWindow([]*models.Mock{mT1}, []*models.Mock{mBoot}, models.BaseTime, base.Add(time.Hour))
+		if !srcView.BeforeFirstTest() || !mm.BeforeFirstTest() {
+			t.Fatalf("after set boundary reset: BeforeFirstTest=%v/%v, want true/true", srcView.BeforeFirstTest(), mm.BeforeFirstTest())
+		}
+	})
 }

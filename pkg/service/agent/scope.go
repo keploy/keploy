@@ -131,6 +131,9 @@ func (a *Agent) beginScopeAt(ctx context.Context, name string, pid int, at time.
 		// succeeded, so a call checked against the previous pool binds
 		// nothing in it; a begin that fails narrowed nothing and begins none.
 		beginVariables := func() {
+			if m, ok := a.Proxy.(coreAgent.TestScopeBeginMarker); ok {
+				m.MarkTestScopeBegun()
+			}
 			if provenswitch.On() {
 				a.ResetVariables()
 			}
@@ -144,6 +147,9 @@ func (a *Agent) beginScopeAt(ctx context.Context, name string, pid int, at time.
 			// alone use ServeExactBackground.
 			if err := a.serveTestExactly(ctx, name); err != nil {
 				return a.refuseBegin(ctx, name, pid, at, took, err)
+			}
+			if m, ok := a.Proxy.(coreAgent.TestScopeBeginMarker); ok {
+				m.MarkTestScopeBegun()
 			}
 			return nil
 		}

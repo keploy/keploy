@@ -2040,6 +2040,22 @@ func (p *Proxy) SetWorkerScope(pid uint32, names []string) {
 	p.clearWorkerPIIRelaxedOnManagers(oldScope)
 	consumeRetained(ended)
 	p.setScopedSuiteOnManagers(true)
+	p.MarkTestScopeBegun()
+}
+
+// MarkTestScopeBegun implements agent.TestScopeBeginMarker, recording that a
+// non-suite test scope has begun in the current set on this proxy and all its
+// mock managers.
+func (p *Proxy) MarkTestScopeBegun() {
+	if p == nil {
+		return
+	}
+	p.workerScopeBegun.Store(true)
+	p.setNonSuiteTestBegunOnManagers(true)
+}
+
+func (p *Proxy) hasWorkerScopeBegun() bool {
+	return p != nil && p.workerScopeBegun.Load()
 }
 
 // RefuseWorker refuses every read of a connection worker pid, or a process
@@ -2258,8 +2274,10 @@ func (p *Proxy) ClearAllWorkerScopes() {
 	p.scopeSeq++
 	p.universeAt = p.scopeSeq
 	p.workerScopeMu.Unlock()
+	p.workerScopeBegun.Store(false)
 	p.clearAllWorkerPIIRelaxedOnManagers()
 	p.setScopedSuiteOnManagers(false)
+	p.setNonSuiteTestBegunOnManagers(false)
 }
 
 // SetMappedUniverse records the union of every test's mapped mock names (from

@@ -258,6 +258,9 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	if run.exact.scopedSuite.Load() {
 		wm.SetScopedSuite(true)
 	}
+	if run.HasNonSuiteTestBegun() {
+		wm.MarkTestScopeBegun()
+	}
 	if run.MockReplaySession() {
 		wm.SetMockReplaySession(true)
 	}
@@ -321,6 +324,20 @@ func (p *Proxy) setScopedSuiteOnManagers(on bool) {
 	s.mu.RLock()
 	for _, wm := range s.mgrs {
 		wm.SetScopedSuite(on)
+	}
+	s.mu.RUnlock()
+}
+
+// setNonSuiteTestBegunOnManagers applies setNonSuiteTestBegun(on) to the run
+// manager and every active worker instance manager.
+func (p *Proxy) setNonSuiteTestBegunOnManagers(on bool) {
+	if m := p.getMockManager(); m != nil {
+		m.setNonSuiteTestBegun(on)
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.setNonSuiteTestBegun(on)
 	}
 	s.mu.RUnlock()
 }

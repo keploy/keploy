@@ -333,8 +333,9 @@ type Proxy struct {
 	// is intersected with that worker's set — so concurrent workers never stomp
 	// each other's pool. Empty/absent ⇒ the worker serves the whole pool
 	// (backward compatible with suite-level and single-worker sequential scope).
-	workerScopeMu sync.RWMutex
-	workerScope   map[uint32]workerScopeEntry
+	workerScopeMu    sync.RWMutex
+	workerScope      map[uint32]workerScopeEntry
+	workerScopeBegun atomic.Bool
 	// scopeSeq counts every change to the worker scopes and the mapped
 	// universe, and every scoped view made. workerScopeAt is its value when
 	// each worker's scope last changed (began or ended a test), universeAt
@@ -6294,6 +6295,8 @@ func (p *Proxy) SetColdCacheOwners(owners map[string]string, order []string, wor
 func (p *Proxy) SetColdCacheProcessOwners(owners map[string]string) error {
 	return p.stageOn("coldCacheProcessOwners", func(m *MockManager) { m.SetColdCacheProcessOwners(owners) })
 }
+
+var _ agent.TestScopeBeginMarker = (*Proxy)(nil)
 
 // ColdCacheStats implements agent.ColdCacheStatsReader.
 func (p *Proxy) ColdCacheStats() ([]string, []models.ColdCacheNotice, error) {
