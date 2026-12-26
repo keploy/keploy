@@ -4013,7 +4013,7 @@ func (m *MockManager) getSessionMocksIn(v *exactView) ([]*models.Mock, error) {
 // cursors. Satisfies the matcher's optional cursor
 // interface; parsers that do not type-assert it are unaffected.
 func (m *MockManager) MockCursorIndex(key string, n int) int {
-	return m.cursorIndexAt(cursorSlotIn(m.exactView(), key), n)
+	return m.cursorIndexInView(m.exactView(), key, n)
 }
 
 // cursorIndexAt is MockCursorIndex at a cursor slot already resolved
