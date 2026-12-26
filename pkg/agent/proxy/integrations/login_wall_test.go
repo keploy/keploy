@@ -142,4 +142,192 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 			t.Fatal("non-overlapping renewal in test-6 must keep own recording eligible")
 		}
 	})
+
+	t.Run("cookie_renewal_chain_never_links_login_or_logout_switch_but_links_sliding_and_bg_cookies", func(t *testing.T) {
+		// HTTP/1.1, HTTP/2, and gRPC: POST /login & POST /logout carrying a
+		// prior user's cookie in a shared jar and returning a new Set-Cookie
+		// must NEVER link user A and user B, while GET /me, GET /status, and
+		// gRPC /shop.Login/me & /shop.Login/status MUST chain sliding/route
+		// cookies transitively.
+		h1Mocks := []*models.Mock{
+			{
+				Name: "h1-login-bob",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0.Add(1 * time.Second),
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method("POST"),
+						URL:    "http://shop.test/login",
+						Header: map[string]string{"Host": "shop.test", "Cookie": "sid=ann1"},
+						Body:   "user=bob&password=secret",
+					},
+					HTTPResp: &models.HTTPResp{
+						Header: map[string]string{"Set-Cookie": "sid=bob1; Path=/"},
+					},
+				},
+			},
+			{
+				Name: "h1-logout-bob",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0.Add(2 * time.Second),
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method("POST"),
+						URL:    "http://shop.test/logout",
+						Header: map[string]string{"Host": "shop.test", "Cookie": "sid=bob1"},
+					},
+					HTTPResp: &models.HTTPResp{
+						Header: map[string]string{"Set-Cookie": "sid=anon1; Path=/"},
+					},
+				},
+			},
+			{
+				Name: "h1-slide-1",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0.Add(3 * time.Second),
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method("GET"),
+						URL:    "http://shop.test/me",
+						Header: map[string]string{"Host": "shop.test", "Cookie": "sid=ann1"},
+					},
+					HTTPResp: &models.HTTPResp{
+						Header: map[string]string{"Set-Cookie": "sid=ann2; Path=/"},
+					},
+				},
+			},
+		}
+		mmH1 := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmH1.Close()
+		setRecordedAllSlice(mmH1, h1Mocks)
+		mmH1.SetFilteredMocks(h1Mocks)
+		idxH1 := integrations.LoginWallIndexFor(mmH1, models.HTTP)
+		if idxH1.SameCookieLogin("shop.test", "sid=ann1", "sid=bob1") {
+			t.Fatal("HTTP/1.1 POST /login must NOT link ann1 and bob1")
+		}
+		if idxH1.SameCookieLogin("shop.test", "sid=bob1", "sid=anon1") {
+			t.Fatal("HTTP/1.1 POST /logout must NOT link bob1 and anon1")
+		}
+		if !idxH1.SameCookieLogin("shop.test", "sid=ann1", "sid=ann2") {
+			t.Fatal("HTTP/1.1 GET /me sliding Set-Cookie MUST link ann1 and ann2")
+		}
+
+		h2Mocks := []*models.Mock{
+			{
+				Name: "h2-login-bob",
+				Kind: models.HTTP2,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0.Add(1 * time.Second),
+					HTTP2Req: &models.HTTP2Req{
+						Method:    "POST",
+						Authority: "shop.test:8443",
+						URL:       "/login",
+						Headers:   map[string]string{"cookie": "sid=ann1"},
+						Body:      "user=bob&password=secret",
+					},
+					HTTP2Resp: &models.HTTP2Resp{
+						Headers: map[string]string{"set-cookie": "sid=bob1; Path=/"},
+					},
+				},
+			},
+			{
+				Name: "h2-status-route",
+				Kind: models.HTTP2,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0.Add(2 * time.Second),
+					HTTP2Req: &models.HTTP2Req{
+						Method:    "GET",
+						Authority: "shop.test:8443",
+						URL:       "/status",
+						Headers:   map[string]string{"cookie": "lbroute=r1; sid=ann1"},
+					},
+					HTTP2Resp: &models.HTTP2Resp{
+						Headers: map[string]string{"set-cookie": "lbroute=r2; Path=/"},
+					},
+				},
+			},
+		}
+		mmH2 := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmH2.Close()
+		setRecordedAllSlice(mmH2, h2Mocks)
+		mmH2.SetFilteredMocks(h2Mocks)
+		idxH2 := integrations.LoginWallIndexFor(mmH2, models.HTTP2)
+		if idxH2.SameCookieLogin("shop.test:8443", "sid=ann1", "sid=bob1") {
+			t.Fatal("HTTP/2 POST /login must NOT link ann1 and bob1")
+		}
+		if !idxH2.SameCookieLogin("shop.test:8443", "lbroute=r1; sid=ann1", "lbroute=r2; sid=ann1") {
+			t.Fatal("HTTP/2 GET /status rotating lbroute MUST link r1 and r2")
+		}
+
+		grpcMocks := []*models.Mock{
+			{
+				Name: "grpc-login-bob",
+				Kind: models.GRPC_EXPORT,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0.Add(1 * time.Second),
+					GRPCReq: &models.GrpcReq{
+						Headers: models.GrpcHeaders{
+							PseudoHeaders:   map[string]string{":authority": "shop.test:8443", ":path": "/shop.Login/login"},
+							OrdinaryHeaders: map[string]string{"cookie": "sid=ann1"},
+						},
+					},
+					GRPCResp: &models.GrpcResp{
+						Headers: models.GrpcHeaders{
+							OrdinaryHeaders: map[string]string{"set-cookie": "sid=bob1"},
+						},
+					},
+				},
+			},
+			{
+				Name: "grpc-logout-bob",
+				Kind: models.GRPC_EXPORT,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0.Add(2 * time.Second),
+					GRPCReq: &models.GrpcReq{
+						Headers: models.GrpcHeaders{
+							PseudoHeaders:   map[string]string{":authority": "shop.test:8443", ":path": "/shop.Login/logout"},
+							OrdinaryHeaders: map[string]string{"cookie": "sid=bob1"},
+						},
+					},
+					GRPCResp: &models.GrpcResp{
+						Headers: models.GrpcHeaders{
+							OrdinaryHeaders: map[string]string{"set-cookie": "sid=anon1"},
+						},
+					},
+				},
+			},
+			{
+				Name: "grpc-slide-me",
+				Kind: models.GRPC_EXPORT,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0.Add(3 * time.Second),
+					GRPCReq: &models.GrpcReq{
+						Headers: models.GrpcHeaders{
+							PseudoHeaders:   map[string]string{":authority": "shop.test:8443", ":path": "/shop.Login/me"},
+							OrdinaryHeaders: map[string]string{"cookie": "sid=ann1"},
+						},
+					},
+					GRPCResp: &models.GrpcResp{
+						Headers: models.GrpcHeaders{
+							OrdinaryHeaders: map[string]string{"set-cookie": "sid=ann2"},
+						},
+					},
+				},
+			},
+		}
+		mmG := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmG.Close()
+		setRecordedAllSlice(mmG, grpcMocks)
+		mmG.SetFilteredMocks(grpcMocks)
+		idxG := integrations.LoginWallIndexFor(mmG, models.GRPC_EXPORT)
+		if idxG.SameCookieLogin("shop.test:8443", "sid=ann1", "sid=bob1") {
+			t.Fatal("gRPC /shop.Login/login must NOT link ann1 and bob1")
+		}
+		if idxG.SameCookieLogin("shop.test:8443", "sid=bob1", "sid=anon1") {
+			t.Fatal("gRPC /shop.Login/logout must NOT link bob1 and anon1")
+		}
+		if !idxG.SameCookieLogin("shop.test:8443", "sid=ann1", "sid=ann2") {
+			t.Fatal("gRPC /shop.Login/me sliding Set-Cookie MUST link ann1 and ann2 (service name Login must not block /me)")
+		}
+	})
 }
