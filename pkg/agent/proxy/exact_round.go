@@ -512,6 +512,9 @@ func (m *MockManager) bumpStagingEpoch() {
 // last, once each, so what the pass claimed stays claimed.
 func (m *MockManager) startPassLocked() {
 	m.exact.round.onceClaims = nil
+	if m.carry != nil {
+		m.carry.reset()
+	}
 }
 
 // ClaimOnce atomically records key in this manager's current pass over the

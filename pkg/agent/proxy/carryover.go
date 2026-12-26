@@ -203,6 +203,18 @@ func (p *carryOverPool) file(candidates []*models.Mock, inTree map[carryKey]stru
 	return res
 }
 
+// contains reports whether want is currently held in the carry-over tier.
+func (p *carryOverPool) contains(want *models.Mock) bool {
+	if p == nil || want == nil || want.Name == "" {
+		return false
+	}
+	k := carryKeyOf(want)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byKey[k]
+	return ok && e.mk.Kind == want.Kind
+}
+
 // take removes the entry for want when it is the mock the caller means, and
 // returns the held mock.
 func (p *carryOverPool) take(want models.Mock) (*models.Mock, bool) {
