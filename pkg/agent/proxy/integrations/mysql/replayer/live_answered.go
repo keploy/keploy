@@ -1058,19 +1058,21 @@ func (idx *mysqlSetAuthIndex) ensureBuilt(mockDb integrations.MockMemDb) {
 		}
 		return true
 	}); usedIdx && keyErr == nil {
-		if ms, err := rootDb.GetStartupMocks(); err == nil {
-			for _, m := range ms {
-				recordMock(m)
+		if len(dbs) == 0 && len(users) == 0 {
+			if ms, err := rootDb.GetStartupMocks(); err == nil {
+				for _, m := range ms {
+					recordMock(m)
+				}
 			}
-		}
-		if ms, err := rootDb.GetSessionScopedMocks(); err == nil {
-			for _, m := range ms {
-				recordMock(m)
+			if ms, err := rootDb.GetPerTestMocksInWindow(); err == nil {
+				for _, m := range ms {
+					recordMock(m)
+				}
 			}
-		}
-		if ms, err := rootDb.GetPerTestMocksInWindow(); err == nil {
-			for _, m := range ms {
-				recordMock(m)
+			if ms, err := rootDb.GetSessionScopedMocks(); err == nil {
+				for _, m := range ms {
+					recordMock(m)
+				}
 			}
 		}
 		if len(dbs) > 0 || len(users) > 0 {
@@ -1600,7 +1602,7 @@ func mysqlOutsideSlotDiffAllowed(
 	if !isWrite && slotRole == mysqlSlotRoleFilter && hasRowKey {
 		return true
 	}
-	if cOpts.IsInboundPair == nil && !cOpts.ObservedChanging &&
+	if cOpts.IsInboundPair == nil && !cOpts.ObservedChanging && cOpts.IsObservedChanging == nil &&
 		isMySQLPlainNonDateInt(rv) && isMySQLPlainNonDateInt(lv) {
 		return false
 	}
@@ -2335,8 +2337,68 @@ func (ev *mysqlOutsideSecondLookEval) allowed(ctx context.Context, m *models.Moc
 	return res
 }
 
+// quickRejectPlainIntMismatch reports whether candidate m differs from the
+// live COM_QUERY solely in plain non-date integer literals at slots where
+// plain integer changes are unconditionally refused outside a test, allowing
+// both liveValueKnown and allowedUncached to reject without triggering a
+// set-wide buildOriginIndex scan on the first never-recorded start-up call.
+func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock) bool {
+	if ev == nil || m == nil || ev.req.Header == nil || ev.req.Header.Type != comQuery {
+		return false
+	}
+	if !ev.isWrite && isMySQLAtAppStart(ev.mockDb) &&
+		!isMySQLOutsideUsedByEitherLedger(ev.mockDb, m.Name) &&
+		!isMySQLMockServedInReplay(ev.mockDb, m.Name) {
+		return false
+	}
+	if ev.liveShape == nil || !ev.liveShape.ok || len(ev.liveShape.literals) == 0 {
+		return false
+	}
+	if ev.mockDb != nil {
+		if _, hasOCP := ev.mockDb.(integrations.DynamicValObservedChangingProvider); hasOCP {
+			return false
+		}
+	}
+	recSQL := queryMockSQL(m)
+	if recSQL == "" {
+		return false
+	}
+	recShape := extractQueryShape(recSQL)
+	if recShape == nil || !recShape.ok || len(recShape.literals) != len(ev.liveShape.literals) || recShape.template != ev.liveShape.template {
+		return false
+	}
+	roles, hasRowKey, rolesOK := classifyMySQLOutsideSlotRoles(ev.liveSQL, false)
+	atAppStart := isMySQLAtAppStart(ev.mockDb)
+	sawDiff := false
+	for k := range ev.liveShape.literals {
+		lv := unquoteSQLLiteral(ev.liveShape.literals[k])
+		rv := unquoteSQLLiteral(recShape.literals[k])
+		if lv == rv {
+			continue
+		}
+		sawDiff = true
+		role := mysqlSlotRoleUnknown
+		if rolesOK && k < len(roles) {
+			role = roles[k]
+		}
+		if ev.isWrite && role == mysqlSlotRolePayload && atAppStart {
+			return false
+		}
+		if !ev.isWrite && role == mysqlSlotRoleFilter && hasRowKey {
+			return false
+		}
+		if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
+			return false
+		}
+	}
+	return sawDiff
+}
+
 func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *models.Mock) bool {
 	if !ev.matchesCandidateShape(m) {
+		return false
+	}
+	if ev.quickRejectPlainIntMismatch(m) {
 		return false
 	}
 	ev.ensureHeavyInit()
@@ -2518,6 +2580,9 @@ func (ev *mysqlOutsideSecondLookEval) liveValueKnown(m *models.Mock) bool {
 		return false
 	}
 	if !ev.matchesCandidateShape(m) {
+		return false
+	}
+	if ev.quickRejectPlainIntMismatch(m) {
 		return false
 	}
 	ev.ensureHeavyInit()

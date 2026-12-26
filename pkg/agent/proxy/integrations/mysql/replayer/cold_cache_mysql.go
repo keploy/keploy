@@ -20,11 +20,25 @@ func init() {
 }
 
 const (
-	mysqlConnHSKey     = "conn:hs"
-	mysqlConnInitDBKey = "conn:initdb"
-	mysqlConnChUserKey = "conn:chuser"
-	mysqlConnPrepKey   = "conn:prep"
+	mysqlConnHSKey         = "conn:hs"
+	mysqlConnInitDBKey     = "conn:initdb"
+	mysqlConnChUserKey     = "conn:chuser"
+	mysqlConnPrepKey       = "conn:prep"
+	mysqlReqBodyNoiseKey   = "meta:reqbodynoise"
+	mysqlWholeMockNoiseKey = "meta:mocknoise"
 )
+
+func isMySQLUseDBQuery(q string) bool {
+	s := strings.TrimSpace(q)
+	if len(s) < 4 {
+		return false
+	}
+	if !strings.EqualFold(s[:3], "USE") {
+		return false
+	}
+	c := s[3]
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '`'
+}
 
 var (
 	mysqlConnIndexKeys = []string{mysqlConnHSKey, mysqlConnInitDBKey, mysqlConnChUserKey, mysqlConnPrepKey}
@@ -45,7 +59,7 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 	}
 	var hasHS, hasInitDB, hasChUser, hasPrep bool
 	for i := range m.Spec.MySQLRequests {
-		switch m.Spec.MySQLRequests[i].Message.(type) {
+		switch pkt := m.Spec.MySQLRequests[i].Message.(type) {
 		case *mysql.HandshakeResponse41Packet, mysql.HandshakeResponse41Packet:
 			hasHS = true
 		case *mysql.InitDBPacket, mysql.InitDBPacket:
@@ -54,6 +68,14 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 			hasChUser = true
 		case *mysql.StmtPreparePacket, mysql.StmtPreparePacket:
 			hasPrep = true
+		case *mysql.QueryPacket:
+			if pkt != nil && isMySQLUseDBQuery(pkt.Query) {
+				hasInitDB = true
+			}
+		case mysql.QueryPacket:
+			if isMySQLUseDBQuery(pkt.Query) {
+				hasInitDB = true
+			}
 		}
 	}
 	if hasHS {
@@ -67,6 +89,12 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 	}
 	if hasPrep {
 		keys = append(keys, mysqlConnPrepKey)
+	}
+	if len(m.Spec.ReqBodyNoise) > 0 {
+		keys = append(keys, mysqlReqBodyNoiseKey)
+	}
+	if len(m.Noise) > 0 {
+		keys = append(keys, mysqlWholeMockNoiseKey)
 	}
 	return keys
 }
@@ -112,6 +140,10 @@ func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext)
 			return []string{keyExecute + foldKey(id), keyExecute + "<unnamed>"}, sqlLogShape(q)
 		}
 		return []string{keyExecute + foldKey(id)}, sqlLogShape(q)
+	case mysql.CommandStatusToString(mysql.COM_INIT_DB):
+		return []string{mysqlConnInitDBKey}, "COM_INIT_DB"
+	case comStmtPrepare:
+		return []string{mysqlConnPrepKey}, "COM_STMT_PREPARE"
 	default:
 		return nil, ""
 	}

@@ -397,6 +397,8 @@ type mysqlOutsideQueryShapeBucket struct {
 	sampleSQL  string
 	sampleMock *models.Mock
 	mocks      []*models.Mock
+	sortOnce   sync.Once
+	sorted     []*models.Mock
 	litCount   int
 
 	hasNoise                bool
@@ -408,6 +410,19 @@ type mysqlOutsideQueryShapeBucket struct {
 	allDBsMultiValSlot0     bool
 	multiValSlot0ByDB       map[string]bool
 	dbSlotTracker           map[string]*mysqlOutsideQueryShapeDBSlot
+}
+
+func (b *mysqlOutsideQueryShapeBucket) orderedMocks(sortBucket bool) []*models.Mock {
+	if b == nil {
+		return nil
+	}
+	if !sortBucket || len(b.mocks) <= 1 {
+		return b.mocks
+	}
+	b.sortOnce.Do(func() {
+		b.sorted = sortMySQLOutsideBucket(b.mocks, nil)
+	})
+	return b.sorted
 }
 
 type mysqlOutsideQueryShapeIndex struct {
@@ -715,6 +730,10 @@ func (s *mysqlOutsideSnapshot) ensureQueryShapes() *mysqlOutsideQueryShapeIndex 
 			b := registerBucket(shape.template, recID, m, len(shape.literals), rawMask)
 			firstInBucket := len(b.mocks) == 0
 			b.mocks = append(b.mocks, m)
+			if s.sortBuckets && !firstInBucket && mysqlOutsideOrderLess(m, b.sampleMock) {
+				b.sampleMock = m
+				b.sampleSQL = recID
+			}
 			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
 				b.hasNoise = true
 			}
@@ -755,16 +774,10 @@ func (s *mysqlOutsideSnapshot) ensureQueryShapes() *mysqlOutsideQueryShapeIndex 
 			}
 		}
 
-		// Finalize bucket ordering (ascending recorded order, independent of
-		// live used/login/test state) and per-DB multi-value flags.
+		// Finalize per-DB multi-value flags; bucket slices sort lazily on first
+		// non-fast-rejected read so 10k-recording buckets that fast-reject do
+		// not pay O(N log N) sorting up front.
 		for _, b := range idx.buckets {
-			if s.sortBuckets && len(b.mocks) > 1 {
-				b.mocks = sortMySQLOutsideBucket(b.mocks, nil)
-				b.sampleMock = b.mocks[0]
-				if q := queryMockSQL(b.sampleMock); q != "" {
-					b.sampleSQL = fastSQLStatementIdentity(q)
-				}
-			}
 			if b.litCount == 1 && len(b.dbSlotTracker) > 0 {
 				allMulti := true
 				b.multiValSlot0ByDB = make(map[string]bool, len(b.dbSlotTracker))
@@ -823,17 +836,19 @@ func (b *mysqlOutsideQueryShapeBucket) canFastRejectSameTemplateRead(
 	exactByQueryMissed bool,
 	decodeCtx *wire.DecodeContext,
 	userBodyNoise map[string][]string,
-	strictNoise bool,
 	outsideSecondLook bool,
 	slEval *mysqlOutsideSecondLookEval,
 ) bool {
-	if b == nil || len(b.mocks) < 16 || !exactByQueryMissed || isWrite || liveReadsAttributes {
+	if b == nil || len(b.mocks) < 16 || !exactByQueryMissed || liveReadsAttributes {
+		return false
+	}
+	if isWrite && isMySQLAtAppStart(mockDb) {
 		return false
 	}
 	if b.hasNoise || !b.allNoAttributes || b.litCount != 1 || !b.slot0AllPlainNonDateInt || !b.uniformRawSlot0 {
 		return false
 	}
-	if len(userBodyNoise) > 0 || strictNoise {
+	if len(userBodyNoise) > 0 {
 		return false
 	}
 	if liveShape == nil || !liveShape.ok || len(liveShape.literals) != 1 || liveShape.comments != "" {
@@ -849,25 +864,24 @@ func (b *mysqlOutsideQueryShapeBucket) canFastRejectSameTemplateRead(
 	if len(lookupMySQLShapeReqBodyNoise(mockDb, comQuery, liveMask, nil)) > 0 {
 		return false
 	}
-	var cOpts dynamicval.Options
 	var roles []mysqlOutsideSlotRole
 	var hasRowKey, rolesOK bool
 	var liveDB string
 	var liveDBInSet bool
-	if slEval != nil {
-		cOpts = slEval.baseOpts
-		roles, hasRowKey, rolesOK = slEval.roles, slEval.hasRowKey, slEval.rolesOK
-		liveDB, liveDBInSet = slEval.liveDB, slEval.liveDBInSet
-	} else {
-		cOpts = newMySQLDynamicValBaseOpts(nil, mockDb)
-		roles, hasRowKey, rolesOK = classifyMySQLOutsideSlotRoles(liveID, false)
-		liveDB, _ = mysqlLiveDBAndUser(decodeCtx)
-		if liveDB != "" {
-			liveDBInSet = mysqlSetHasRecordedDB(mockDb, liveDB)
+	if mockDb != nil {
+		if _, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider); hasOCP {
+			return false
+		}
+		if !outsideSecondLook && !integrations.IsOutsideTest(mockDb) {
+			if inbound, unread := integrations.InboundOriginOf(mockDb); unread || (inbound != nil && (inbound.FromOutside(lv) || len(inbound.LookupInboundRecHashes(lv)) > 0)) {
+				return false
+			}
 		}
 	}
-	if cOpts.IsInboundPair != nil || cOpts.ObservedChanging {
-		return false
+	roles, hasRowKey, rolesOK = classifyMySQLOutsideSlotRoles(liveID, false)
+	liveDB, _ = mysqlLiveDBAndUser(decodeCtx)
+	if liveDB != "" {
+		liveDBInSet = mysqlSetHasRecordedDB(mockDb, liveDB)
 	}
 	role := mysqlSlotRoleUnknown
 	if rolesOK && len(roles) > 0 {
@@ -901,7 +915,6 @@ func (s *mysqlOutsideSnapshot) queryShapeCandidates(
 	outsideSecondLook bool,
 	decodeCtx *wire.DecodeContext,
 	userBodyNoise map[string][]string,
-	strictNoise bool,
 	slEval *mysqlOutsideSecondLookEval,
 ) (cands []*models.Mock, useShape bool) {
 	if s == nil || mysqlDisableOutsideShapeIndex.Load() {
@@ -911,7 +924,7 @@ func (s *mysqlOutsideSnapshot) queryShapeCandidates(
 	if idx == nil {
 		return nil, false
 	}
-	if !outsideSecondLook && (idx.hasWholeQueryNoise || len(userBodyNoise) > 0 || strictNoise) {
+	if !outsideSecondLook && (idx.hasWholeQueryNoise || len(userBodyNoise) > 0) {
 		return nil, false
 	}
 	var liveShape *queryShape
@@ -937,10 +950,10 @@ func (s *mysqlOutsideSnapshot) queryShapeCandidates(
 		seenBuckets[b] = struct{}{}
 		if !b.canFastRejectSameTemplateRead(
 			mockDb, liveID, liveMask, liveShape, liveReadsAttributes, isWrite,
-			exactByQueryMissed, decodeCtx, userBodyNoise, strictNoise,
+			exactByQueryMissed, decodeCtx, userBodyNoise,
 			outsideSecondLook, slEval,
 		) {
-			slicesToMerge = append(slicesToMerge, b.mocks)
+			slicesToMerge = append(slicesToMerge, b.orderedMocks(s.sortBuckets))
 		}
 	}
 
@@ -951,7 +964,7 @@ func (s *mysqlOutsideSnapshot) queryShapeCandidates(
 				continue
 			}
 			seenBuckets[b] = struct{}{}
-			slicesToMerge = append(slicesToMerge, b.mocks)
+			slicesToMerge = append(slicesToMerge, b.orderedMocks(s.sortBuckets))
 		}
 	}
 
@@ -966,7 +979,7 @@ func (s *mysqlOutsideSnapshot) queryShapeCandidates(
 			}
 			if sqlCouldDifferInDynamicTable(b.sampleSQL, liveID) {
 				seenBuckets[b] = struct{}{}
-				slicesToMerge = append(slicesToMerge, b.mocks)
+				slicesToMerge = append(slicesToMerge, b.orderedMocks(s.sortBuckets))
 			}
 		}
 	}
@@ -1327,6 +1340,593 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 		}
 	}
 	return snap, ok, nil
+}
+
+type mysqlSessionShapeCacheSlot struct{}
+
+type mysqlSessionShapeCache struct {
+	mu     sync.Mutex
+	armed  bool
+	hasGen bool
+	gen    integrations.SharedGen
+	snap   *mysqlOutsideSnapshot
+}
+
+func (c *mysqlSessionShapeCache) dropAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.hasGen = false
+	c.gen = integrations.SharedGen{}
+	c.snap = nil
+	c.mu.Unlock()
+}
+
+// getMySQLSessionShapeSnapshot caches a query-shape index over the session
+// mock pool for in-test COM_QUERY shape-keyed misses so repeated never-recorded
+// calls inside open tests do not rescan or rescan-redact the entire session
+// pool on every miss. The snapshot invalidates on SharedGen changes (staging,
+// store, or delete) and WhenRestaged.
+func getMySQLSessionShapeSnapshot(db integrations.MockMemDb) *mysqlOutsideSnapshot {
+	if db == nil {
+		return nil
+	}
+	gen, hasGen := integrations.SharedGenerationOf(db, models.MySQL)
+	canCache := hasGen && gen.Store != 0 && integrations.KeptGeneration(gen.Store)
+	var cache *mysqlSessionShapeCache
+	if canCache {
+		if kept, ok := integrations.Keep(db, mysqlSessionShapeCacheSlot{}, func() any {
+			return &mysqlSessionShapeCache{}
+		}); ok {
+			cache = kept.(*mysqlSessionShapeCache)
+			cache.mu.Lock()
+			if cache.snap != nil && cache.hasGen && cache.gen == gen {
+				snap := cache.snap
+				cache.mu.Unlock()
+				return snap
+			}
+			needArm := !cache.armed
+			if needArm {
+				cache.armed = true
+			}
+			cache.mu.Unlock()
+			if needArm {
+				integrations.WhenRestaged(db, mysqlSessionShapeCacheSlot{}, cache.dropAll)
+			}
+		}
+	}
+	startup, err := db.GetStartupMocks()
+	if err != nil {
+		return nil
+	}
+	scoped, err := db.GetSessionScopedMocks()
+	if err != nil {
+		return nil
+	}
+	var sess []*models.Mock
+	if len(startup) == 0 {
+		sess = scoped
+	} else if len(scoped) == 0 {
+		sess = startup
+	} else {
+		seen := make(map[*models.Mock]struct{}, len(startup))
+		sess = make([]*models.Mock, 0, len(startup)+len(scoped))
+		for _, m := range startup {
+			if m == nil {
+				continue
+			}
+			if _, dup := seen[m]; dup {
+				continue
+			}
+			seen[m] = struct{}{}
+			sess = append(sess, m)
+		}
+		for _, m := range scoped {
+			if m == nil {
+				continue
+			}
+			if _, dup := seen[m]; dup {
+				continue
+			}
+			sess = append(sess, m)
+		}
+	}
+	snap := buildMySQLOutsideSnapshot(sess, nil, false, nil)
+	if cache != nil && canCache {
+		if afterGen, afterOK := integrations.SharedGenerationOf(db, models.MySQL); afterOK && afterGen == gen {
+			cache.mu.Lock()
+			if cache.snap == nil || !cache.hasGen || cache.gen != gen {
+				cache.hasGen = true
+				cache.gen = gen
+				cache.snap = snap
+			} else {
+				snap = cache.snap
+			}
+			cache.mu.Unlock()
+		}
+	}
+	return snap
+}
+
+type mysqlWholeNoiseSlot struct{}
+
+type mysqlWholeNoiseState struct {
+	mu       sync.Mutex
+	armed    bool
+	built    bool
+	builtKey uint64
+	hasNoise bool
+}
+
+// mysqlSetHasWholeMockNoise reports whether any MySQL recording in mockDb
+// carries top-level mock.Noise entries, using only the request-keyed
+// mysqlWholeMockNoiseKey bucket when supported (0 decodes when none exist).
+func mysqlSetHasWholeMockNoise(mockDb integrations.MockMemDb) (hasNoise bool, keyedOK bool) {
+	if mockDb == nil {
+		return false, false
+	}
+	v, kept := integrations.Keep(mockDb, mysqlWholeNoiseSlot{}, func() any {
+		return &mysqlWholeNoiseState{}
+	})
+	var st *mysqlWholeNoiseState
+	if kept {
+		st, _ = v.(*mysqlWholeNoiseState)
+	}
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	if st != nil {
+		st.mu.Lock()
+		if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
+			hn := st.hasNoise
+			st.mu.Unlock()
+			return hn, true
+		}
+		st.mu.Unlock()
+	}
+	found := false
+	usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, []string{mysqlWholeMockNoiseKey}, func(_ string, load func() (*models.Mock, error)) bool {
+		m, lerr := load()
+		if lerr != nil || m == nil {
+			return true
+		}
+		if len(m.Noise) > 0 {
+			found = true
+			return false
+		}
+		return true
+	})
+	if !usedIdx || keyErr != nil {
+		return false, false
+	}
+	if st != nil && curOK && curKey != 0 && integrations.KeptGeneration(curKey) {
+		if afterKey, afterOK := mysqlKnownSetKey(mockDb); afterOK && afterKey == curKey {
+			shouldArm := false
+			st.mu.Lock()
+			if !st.built || st.builtKey != curKey {
+				st.hasNoise = found
+				st.builtKey = curKey
+				st.built = true
+				if !st.armed {
+					st.armed = true
+					shouldArm = true
+				}
+			} else {
+				found = st.hasNoise
+			}
+			st.mu.Unlock()
+			if shouldArm {
+				integrations.WhenRestaged(mockDb, mysqlWholeNoiseSlot{}, func() {
+					st.mu.Lock()
+					st.built = false
+					st.builtKey = 0
+					st.hasNoise = false
+					st.mu.Unlock()
+				})
+			}
+		}
+	}
+	return found, true
+}
+
+const maxMySQLGiantMultiValEntries = 512
+
+type mysqlGiantMultiValSlot struct{}
+
+type mysqlGiantMultiValKey struct {
+	template string
+	db       string
+}
+
+type mysqlGiantMultiValState struct {
+	mu       sync.Mutex
+	armed    bool
+	builtKey uint64
+	entries  map[mysqlGiantMultiValKey]bool
+}
+
+// mysqlGiantCohortHasMultiPlainIntSlot0 peeks at most one tiny chunk from a
+// deferred giant off-heap cohort to confirm that at least two distinct plain
+// non-date integer literals exist for liveTpl (in liveDB when scoped), caching
+// the boolean per (setKey, template, db) so repeated misses decode 0 mocks.
+func mysqlGiantCohortHasMultiPlainIntSlot0(
+	mockDb integrations.MockMemDb,
+	mysqlWinKeys []string,
+	liveTpl string,
+	liveDB string,
+	checkDB bool,
+) bool {
+	if mockDb == nil || len(mysqlWinKeys) == 0 || liveTpl == "" {
+		return false
+	}
+	setKey, hasSetKey := mysqlKnownSetKey(mockDb)
+	var st *mysqlGiantMultiValState
+	ck := mysqlGiantMultiValKey{template: liveTpl, db: strings.ToLower(strings.TrimSpace(liveDB))}
+	if !checkDB {
+		ck.db = ""
+	}
+	if hasSetKey && setKey != 0 && integrations.KeptGeneration(setKey) {
+		if v, kept := integrations.Keep(mockDb, mysqlGiantMultiValSlot{}, func() any {
+			return &mysqlGiantMultiValState{}
+		}); kept {
+			st, _ = v.(*mysqlGiantMultiValState)
+			if st != nil {
+				st.mu.Lock()
+				if st.builtKey == setKey && st.entries != nil {
+					if hit, ok := st.entries[ck]; ok {
+						st.mu.Unlock()
+						return hit
+					}
+				}
+				st.mu.Unlock()
+			}
+		}
+	}
+
+	firstVal := ""
+	seenFirst := false
+	multi := false
+	peeked := 0
+	const maxPeek = 16
+	_ = integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, maxPeek, func(chunk []*models.Mock) bool {
+		for _, m := range chunk {
+			peeked++
+			if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 {
+				if peeked >= maxPeek {
+					return false
+				}
+				continue
+			}
+			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+				return false
+			}
+			qp, ok := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
+			if !ok || qp == nil || len(qp.Parameters) > 0 {
+				if peeked >= maxPeek {
+					return false
+				}
+				continue
+			}
+			if checkDB {
+				recDB := strings.ToLower(strings.TrimSpace(m.Spec.Metadata["database"]))
+				if recDB != "" && recDB != ck.db {
+					if peeked >= maxPeek {
+						return false
+					}
+					continue
+				}
+			}
+			rs := extractQueryShape(fastSQLStatementIdentity(qp.Query))
+			if rs == nil || !rs.ok || rs.template != liveTpl || len(rs.literals) != 1 || rs.comments != "" {
+				if peeked >= maxPeek {
+					return false
+				}
+				continue
+			}
+			rv := unquoteSQLLiteral(rs.literals[0])
+			if !isMySQLPlainNonDateInt(rv) {
+				return false
+			}
+			if !seenFirst {
+				firstVal = rv
+				seenFirst = true
+			} else if rv != firstVal {
+				multi = true
+				return false
+			}
+			if peeked >= maxPeek {
+				return false
+			}
+		}
+		return false
+	})
+
+	if st != nil && hasSetKey && setKey != 0 && integrations.KeptGeneration(setKey) {
+		if afterKey, afterOK := mysqlKnownSetKey(mockDb); afterOK && afterKey == setKey {
+			shouldArm := false
+			st.mu.Lock()
+			if st.builtKey != setKey {
+				st.builtKey = setKey
+				st.entries = make(map[mysqlGiantMultiValKey]bool, 8)
+			}
+			if st.entries == nil {
+				st.entries = make(map[mysqlGiantMultiValKey]bool, 8)
+			}
+			if len(st.entries) < maxMySQLGiantMultiValEntries {
+				st.entries[ck] = multi
+			}
+			if !st.armed {
+				st.armed = true
+				shouldArm = true
+			}
+			st.mu.Unlock()
+			if shouldArm {
+				integrations.WhenRestaged(mockDb, mysqlGiantMultiValSlot{}, func() {
+					st.mu.Lock()
+					st.builtKey = 0
+					st.entries = nil
+					st.mu.Unlock()
+				})
+			}
+		}
+	}
+	return multi
+}
+
+// canFastRejectGiantMySQLQuery reports whether a live COM_QUERY with a
+// deferred giant off-heap cohort can be proven non-matching in O(1) via
+// request-keyed checks without streaming tens of thousands of off-heap mocks.
+func canFastRejectGiantMySQLQuery(
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveID string,
+	live *liveQuery,
+	liveReadsAttributes bool,
+	isWrite bool,
+	decodeCtx *wire.DecodeContext,
+	userBodyNoise map[string][]string,
+	outsideSecondLook bool,
+	slEval *mysqlOutsideSecondLookEval,
+	mysqlWinKeys []string,
+) bool {
+	if mockDb == nil || liveID == "" || liveReadsAttributes || len(userBodyNoise) > 0 {
+		return false
+	}
+	atAppStart := isMySQLAtAppStart(mockDb)
+	if isWrite && atAppStart {
+		return false
+	}
+	var liveShape *queryShape
+	if slEval != nil && slEval.liveShape != nil {
+		liveShape = slEval.liveShape
+	} else {
+		liveShape = extractQueryShape(liveID)
+	}
+	if liveShape == nil || !liveShape.ok || len(liveShape.literals) != 1 || liveShape.comments != "" {
+		return false
+	}
+	lv := unquoteSQLLiteral(liveShape.literals[0])
+	if !isMySQLPlainNonDateInt(lv) {
+		return false
+	}
+	// If an exact recording of liveID exists anywhere in the set, do not skip.
+	if anyExact, _ := mysqlSetExactRecordedMatchForDB(mockDb, req, decodeCtx); anyExact {
+		return false
+	}
+	if !live.ready {
+		live.fill(liveID)
+	}
+	if len(lookupMySQLShapeReqBodyNoise(mockDb, comQuery, live.maskedLiterals(), nil)) > 0 {
+		return false
+	}
+	hasWholeNoise, noiseKeyedOK := mysqlSetHasWholeMockNoise(mockDb)
+	if !noiseKeyedOK || hasWholeNoise {
+		return false
+	}
+	var roles []mysqlOutsideSlotRole
+	var hasRowKey, rolesOK bool
+	var liveDB string
+	var liveDBInSet bool
+	if mockDb != nil {
+		if _, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider); hasOCP {
+			return false
+		}
+		if !outsideSecondLook && !integrations.IsOutsideTest(mockDb) {
+			if inbound, unread := integrations.InboundOriginOf(mockDb); unread || (inbound != nil && (inbound.FromOutside(lv) || len(inbound.LookupInboundRecHashes(lv)) > 0)) {
+				return false
+			}
+		}
+	}
+	roles, hasRowKey, rolesOK = classifyMySQLOutsideSlotRoles(liveID, false)
+	liveDB, _ = mysqlLiveDBAndUser(decodeCtx)
+	if liveDB != "" {
+		liveDBInSet = mysqlSetHasRecordedDB(mockDb, liveDB)
+	}
+	role := mysqlSlotRoleUnknown
+	if rolesOK && len(roles) > 0 {
+		role = roles[0]
+	}
+	if role == mysqlSlotRoleFilter && hasRowKey {
+		return false
+	}
+	if outsideSecondLook && atAppStart {
+		checkDB := liveDB != "" && liveDBInSet && !mysqlSQLAllTablesSchemaQualified(liveID)
+		if !mysqlGiantCohortHasMultiPlainIntSlot0(mockDb, mysqlWinKeys, liveShape.template, liveDB, checkDB) {
+			return false
+		}
+	}
+	return true
+}
+
+const maxMySQLOutsideRefusalEntries = 2048
+
+type mysqlOutsideRefusalSlot struct{}
+
+type mysqlOutsideRefusalKey struct {
+	poolRev    uint64
+	setKey     uint64
+	stateEpoch uint64
+	atAppStart bool
+	inTx       bool
+	cmdKey     [32]byte
+	liveDB     string
+	liveUser   string
+	boundName  string
+}
+
+type mysqlOutsideRefusalCache struct {
+	stateEpoch atomic.Uint64
+	mu         sync.Mutex
+	armed      bool
+	entries    map[mysqlOutsideRefusalKey]*mockMiss
+}
+
+func getMySQLOutsideRefusalCache(db integrations.MockMemDb) *mysqlOutsideRefusalCache {
+	if db == nil {
+		return nil
+	}
+	root := unwrapMySQLRootMockDb(db)
+	if root == nil {
+		root = db
+	}
+	v, ok := integrations.Keep(root, mysqlOutsideRefusalSlot{}, func() any {
+		return &mysqlOutsideRefusalCache{}
+	})
+	if !ok {
+		return nil
+	}
+	c, _ := v.(*mysqlOutsideRefusalCache)
+	return c
+}
+
+func bumpMySQLOutsideRefusalEpoch(db integrations.MockMemDb) {
+	if c := getMySQLOutsideRefusalCache(db); c != nil {
+		c.stateEpoch.Add(1)
+	}
+}
+
+func buildMySQLOutsideRefusalKey(
+	db integrations.MockMemDb,
+	req mysql.Request,
+	decodeCtx *wire.DecodeContext,
+	atAppStart bool,
+) (mysqlOutsideRefusalKey, bool) {
+	if db == nil || req.Header == nil {
+		return mysqlOutsideRefusalKey{}, false
+	}
+	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
+		return mysqlOutsideRefusalKey{}, false
+	}
+	rev, hasRev := integrations.OutsidePoolRevision(db, models.MySQL)
+	if !hasRev || rev == 0 || !integrations.KeptGeneration(rev) {
+		return mysqlOutsideRefusalKey{}, false
+	}
+	setKey, hasSet := mysqlKnownSetKey(db)
+	if !hasSet || setKey == 0 || !integrations.KeptGeneration(setKey) {
+		return mysqlOutsideRefusalKey{}, false
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	cmdKey, ok := mysqlCommandKey(req, decodeCtx, liveDB, liveUser)
+	if !ok {
+		return mysqlOutsideRefusalKey{}, false
+	}
+	var inTx bool
+	var boundName string
+	if decodeCtx != nil {
+		inTx = decodeCtx.InTx
+		if decodeCtx.Bound != nil {
+			boundName = decodeCtx.Bound.Name
+		}
+	}
+	c := getMySQLOutsideRefusalCache(db)
+	if c == nil {
+		return mysqlOutsideRefusalKey{}, false
+	}
+	return mysqlOutsideRefusalKey{
+		poolRev:    rev,
+		setKey:     setKey,
+		stateEpoch: c.stateEpoch.Load(),
+		atAppStart: atAppStart,
+		inTx:       inTx,
+		cmdKey:     cmdKey,
+		liveDB:     strings.ToLower(strings.TrimSpace(liveDB)),
+		liveUser:   liveUser,
+		boundName:  boundName,
+	}, true
+}
+
+func lookupMySQLOutsideRefusal(
+	db integrations.MockMemDb,
+	req mysql.Request,
+	decodeCtx *wire.DecodeContext,
+	atAppStart bool,
+) (*mockMiss, bool) {
+	k, ok := buildMySQLOutsideRefusalKey(db, req, decodeCtx, atAppStart)
+	if !ok {
+		return nil, false
+	}
+	c := getMySQLOutsideRefusalCache(db)
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	m, hit := c.entries[k]
+	c.mu.Unlock()
+	if !hit {
+		return nil, false
+	}
+	if m == nil {
+		return nil, true
+	}
+	cp := *m
+	return &cp, true
+}
+
+func storeMySQLOutsideRefusal(
+	db integrations.MockMemDb,
+	req mysql.Request,
+	decodeCtx *wire.DecodeContext,
+	atAppStart bool,
+	miss *mockMiss,
+) {
+	k, ok := buildMySQLOutsideRefusalKey(db, req, decodeCtx, atAppStart)
+	if !ok {
+		return
+	}
+	c := getMySQLOutsideRefusalCache(db)
+	if c == nil {
+		return
+	}
+	var stored *mockMiss
+	if miss != nil {
+		cp := *miss
+		stored = &cp
+	}
+	shouldArm := false
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[mysqlOutsideRefusalKey]*mockMiss, 16)
+	}
+	if len(c.entries) >= maxMySQLOutsideRefusalEntries {
+		clear(c.entries)
+	}
+	c.entries[k] = stored
+	if !c.armed {
+		c.armed = true
+		shouldArm = true
+	}
+	c.mu.Unlock()
+	if shouldArm {
+		root := unwrapMySQLRootMockDb(db)
+		if root == nil {
+			root = db
+		}
+		integrations.WhenRestaged(root, mysqlOutsideRefusalSlot{}, func() {
+			c.stateEpoch.Add(1)
+			c.mu.Lock()
+			c.entries = nil
+			c.mu.Unlock()
+		})
+	}
 }
 
 func mysqlOutsideCacheBuilds(db integrations.MockMemDb) int64 {

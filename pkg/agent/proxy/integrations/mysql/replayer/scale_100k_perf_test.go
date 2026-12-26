@@ -629,3 +629,405 @@ func TestMySQL_KeyedVsWholeSetEquivalence200ChangedRequests(t *testing.T) {
 		t.Fatalf("expected 240 equivalence steps, ran %d", step)
 	}
 }
+
+// TestMySQL_FirstNeverRecordedSameTemplateStartCallNoFullDecode verifies that
+// the first never-recorded app-start call sharing the same SQL template as
+// 10,000 recorded queries (e.g. SELECT value FROM own WHERE id=9000001 beside
+// recorded id=1900001 and 10,000 per-test recordings) uses request-keyed lookup
+// without decoding the full recorded set, and that repeating the same refused
+// start-up call hits the outside refusal cache with zero decodes.
+func TestMySQL_FirstNeverRecordedSameTemplateStartCallNoFullDecode(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	const totalMocks = 10000
+	dm, err := proxy.NewDiskMocks(logger)
+	if err != nil {
+		t.Fatalf("NewDiskMocks: %v", err)
+	}
+	t.Cleanup(func() { _ = dm.Close() })
+
+	hs := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "scale-same-tpl-hs",
+		Kind:    models.MySQL,
+		TestModeInfo: models.TestModeInfo{
+			ID:        1,
+			SortOrder: 1,
+			Lifetime:  models.LifetimeSession,
+		},
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":                     "config",
+				models.MetadataLifetimeKey: models.MetadataLifetimeSession,
+				"connID":                   "1",
+				"database":                 "shop",
+				"user":                     "app",
+			},
+			ReqTimestampMock: base.Add(-20 * time.Second),
+			ResTimestampMock: base.Add(-20*time.Second + time.Millisecond),
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Type: mysql.HandshakeResponse41},
+					Message: &mysql.HandshakeResponse41Packet{
+						Username: "app",
+						Database: "shop",
+					},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: mysql.StatusToString(mysql.OK)},
+					Message: &mysql.OKPacket{Header: mysql.OK, StatusFlags: 2},
+				},
+			}},
+		},
+	}
+	if err := dm.Add(hs); err != nil {
+		t.Fatalf("Add hs: %v", err)
+	}
+
+	bootQ := "SELECT value FROM own WHERE id=1900001"
+	bootMock := mkAutoLearnQueryMock("scale-same-tpl-boot", bootQ, 1, base.Add(-10*time.Second))
+	bootMock.Spec.Metadata["connID"] = "1"
+	bootMock.Spec.Metadata["database"] = "shop"
+	bootMock.TestModeInfo.Lifetime = models.LifetimeSession
+	bootMock.TestModeInfo.SortOrder = 2
+	if err := dm.Add(bootMock); err != nil {
+		t.Fatalf("Add bootMock: %v", err)
+	}
+
+	windows := make([]models.TestWindow, 10)
+	for tc := 0; tc < 10; tc++ {
+		windows[tc] = models.TestWindow{
+			TestCase: fmt.Sprintf("test-%d", tc+1),
+			Start:    base.Add(time.Duration(tc*10) * time.Second),
+			End:      base.Add(time.Duration(tc*10+5) * time.Second),
+		}
+	}
+
+	for i := 0; i < totalMocks; i++ {
+		tc := i % 10
+		ts := windows[tc].Start.Add(time.Duration(i) * time.Microsecond)
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("scale-same-tpl-%d", i+1),
+			Kind:    models.MySQL,
+			TestModeInfo: models.TestModeInfo{
+				ID:         i + 3,
+				SortOrder:  int64(i + 3),
+				Lifetime:   models.LifetimePerTest,
+				IsFiltered: true,
+			},
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":                     "mocks",
+					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+					"connID":                   "1",
+					"database":                 "shop",
+					"user":                     "app",
+				},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_QUERY)},
+						Message: &mysql.QueryPacket{Command: mysql.COM_QUERY, Query: fmt.Sprintf("SELECT value FROM own WHERE id=%d", 1000001+i)},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Type: mysql.StatusToString(mysql.OK)},
+						Message: &mysql.OKPacket{Header: mysql.OK, AffectedRows: uint64(i + 1), StatusFlags: 2},
+					},
+				}},
+			},
+		}
+		if err := dm.Add(m); err != nil {
+			t.Fatalf("Add mock %d: %v", i, err)
+		}
+	}
+	dm.Finalize()
+
+	var fullSetVisits atomic.Int64
+	var keyedLoads atomic.Int64
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		fullSetVisits.Add(1)
+		return dm.RangeKind(kind, visit)
+	})
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		fullSetVisits.Add(1)
+		return dm.RangeAll(visit)
+	})
+	mm.SetRecordingTimes(dm.RangeTimes)
+	mm.SetRecordingSource(func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return dm.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+			return visit(name, func() (*models.Mock, error) {
+				keyedLoads.Add(1)
+				return load()
+			})
+		})
+	})
+	mm.SetAppStartRecordingSource(func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return dm.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+			return visit(name, func() (*models.Mock, error) {
+				keyedLoads.Add(1)
+				return load()
+			})
+		})
+	})
+	mm.SeedRecordedWindows(windows)
+	mm.StageExactBackground("")
+	mm.SetMocksWithWindow(nil, []*models.Mock{hs, bootMock}, models.BaseTime, base.Add(time.Hour))
+	mm.ServeExactPool("startup", []string{hs.Name, bootMock.Name})
+
+	dc := &wire.DecodeContext{Database: "shop", Username: "app"}
+	bootReq, _ := mkAutoLearnQueryLive(bootQ)
+	if resp, ok, miss, err := replayer.MatchForTest(ctx, logger, bootReq, mm, dc); err != nil || !ok || resp == nil {
+		t.Fatalf("recorded startup call failed: ok=%v miss=%s err=%v", ok, miss, err)
+	}
+
+	fullSetVisits.Store(0)
+	keyedLoads.Store(0)
+	start := time.Now()
+	missReq, _ := mkAutoLearnQueryLive("SELECT value FROM own WHERE id=9000001")
+	if resp, ok, _, err := replayer.MatchForTest(ctx, logger, missReq, mm, dc); err != nil || ok || resp != nil {
+		t.Fatalf("never-recorded same-template startup call must miss: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	elapsed := time.Since(start)
+	t.Logf("first never-recorded same-template startup call over %d mocks: elapsed=%v fullSetVisits=%d keyedLoads=%d",
+		totalMocks, elapsed, fullSetVisits.Load(), keyedLoads.Load())
+	if fullSetVisits.Load() != 0 {
+		t.Fatalf("first never-recorded startup call triggered %d full-set visits (want 0)", fullSetVisits.Load())
+	}
+	if keyedLoads.Load() > 32 {
+		t.Fatalf("first never-recorded startup call decoded %d keyed mocks (want <= 32)", keyedLoads.Load())
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("first never-recorded startup call took %v (want <= 100ms)", elapsed)
+	}
+
+	// Repeating the same never-recorded startup call must hit the outside
+	// refusal cache with zero full-set visits and zero keyed loads.
+	fullSetVisits.Store(0)
+	keyedLoads.Store(0)
+	againStart := time.Now()
+	if resp, ok, _, err := replayer.MatchForTest(ctx, logger, missReq, mm, dc); err != nil || ok || resp != nil {
+		t.Fatalf("repeat never-recorded startup call must miss: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	againElapsed := time.Since(againStart)
+	t.Logf("repeat never-recorded startup call over %d mocks: elapsed=%v fullSetVisits=%d keyedLoads=%d",
+		totalMocks, againElapsed, fullSetVisits.Load(), keyedLoads.Load())
+	if fullSetVisits.Load() != 0 || keyedLoads.Load() != 0 {
+		t.Fatalf("repeat never-recorded startup call did uncached work: fullSetVisits=%d keyedLoads=%d",
+			fullSetVisits.Load(), keyedLoads.Load())
+	}
+}
+
+// TestMySQL_PreparedStatementLargeSetExactAndSoleCacheNoO2Walk verifies that
+// repeated COM_STMT_EXECUTE calls with fresh UUIDs against a set containing
+// 1,500 recordings of the same prepared statement cache the per-statement
+// exact-match and sole-peer lookups once per staging generation instead of
+// walking all 1,500 recordings on every call.
+func TestMySQL_PreparedStatementLargeSetExactAndSoleCacheNoO2Walk(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	const totalRecs = 1500
+	const prepSQL = "INSERT INTO orders (id, user_id, amount) VALUES (?, ?, ?)"
+
+	mkPlainOK := func() mysql.Response {
+		return mysql.Response{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{
+					Header: &mysql.Header{PayloadLength: 7, SequenceID: 1},
+					Type:   mysql.CommandStatusToString(mysql.OK),
+				},
+				Message: &mysql.OKPacket{AffectedRows: 1},
+			},
+		}
+	}
+	mkExecReq := func(orderID, userID string, amount int64) (mysql.Request, *wire.DecodeContext) {
+		params := []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: orderID},
+			{Type: uint16(mysql.FieldTypeString), Value: userID},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: amount},
+		}
+		req := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE)},
+				Message: &mysql.StmtExecutePacket{
+					StatementID:       1,
+					ParameterCount:    len(params),
+					NewParamsBindFlag: 1,
+					Parameters:        params,
+				},
+			},
+		}
+		req.SetStoredQuery(prepSQL)
+		dc := &wire.DecodeContext{
+			Database:      "shop",
+			Username:      "app",
+			StmtIDToQuery: map[uint32]string{1: prepSQL},
+			PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{
+				1: {StatementID: 1, NumParams: uint16(len(params))},
+			},
+		}
+		return req, dc
+	}
+
+	dm, err := proxy.NewDiskMocks(logger)
+	if err != nil {
+		t.Fatalf("NewDiskMocks: %v", err)
+	}
+	t.Cleanup(func() { _ = dm.Close() })
+
+	hs := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "ps-scale-hs",
+		Kind:    models.MySQL,
+		TestModeInfo: models.TestModeInfo{
+			ID:        1,
+			SortOrder: 1,
+			Lifetime:  models.LifetimeSession,
+		},
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":                     "config",
+				models.MetadataLifetimeKey: models.MetadataLifetimeSession,
+				"connID":                   "1",
+				"database":                 "shop",
+				"user":                     "app",
+			},
+			ReqTimestampMock: base.Add(-20 * time.Second),
+			ResTimestampMock: base.Add(-20*time.Second + time.Millisecond),
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Type: mysql.HandshakeResponse41},
+					Message: &mysql.HandshakeResponse41Packet{
+						Username: "app",
+						Database: "shop",
+					},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: mysql.StatusToString(mysql.OK)},
+					Message: &mysql.OKPacket{Header: mysql.OK, StatusFlags: 2},
+				},
+			}},
+		},
+	}
+	if err := dm.Add(hs); err != nil {
+		t.Fatalf("Add hs: %v", err)
+	}
+
+	var ownMocks []*models.Mock
+	for i := 0; i < totalRecs; i++ {
+		recReq, _ := mkExecReq(
+			fmt.Sprintf("11111111-2222-4333-8444-%012d", i+1),
+			fmt.Sprintf("user-%d", i+1),
+			int64(100+i),
+		)
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("ps-order-%d", i+1),
+			Kind:    models.MySQL,
+			TestModeInfo: models.TestModeInfo{
+				ID:         i + 2,
+				SortOrder:  int64(i + 2),
+				Lifetime:   models.LifetimePerTest,
+				IsFiltered: true,
+			},
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"database": "shop", "connID": "1"},
+				ReqTimestampMock: base.Add(time.Duration(i+1) * time.Millisecond),
+				ResTimestampMock: base.Add(time.Duration(i+1)*time.Millisecond + 100*time.Microsecond),
+				MySQLRequests:    []mysql.Request{recReq},
+				MySQLResponses:   []mysql.Response{mkPlainOK()},
+			},
+		}
+		if err := dm.Add(m); err != nil {
+			t.Fatalf("Add order %d: %v", i, err)
+		}
+		if i < 50 {
+			ownMocks = append(ownMocks, m)
+		}
+	}
+	dm.Finalize()
+
+	var kindFullVisits atomic.Int64
+	var allFullVisits atomic.Int64
+	var keyedLoads atomic.Int64
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		kindFullVisits.Add(1)
+		return dm.RangeKind(kind, visit)
+	})
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		allFullVisits.Add(1)
+		return dm.RangeAll(visit)
+	})
+	mm.SetRecordingTimes(dm.RangeTimes)
+	mm.SetRecordingSource(func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return dm.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+			return visit(name, func() (*models.Mock, error) {
+				keyedLoads.Add(1)
+				return load()
+			})
+		})
+	})
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "test-1", Start: base, End: base.Add(10 * time.Second)},
+	})
+	mm.SetMocksWithWindow(ownMocks, []*models.Mock{hs}, base, base.Add(10*time.Second))
+	mm.ServeExactTest("test-1", ownMocks)
+
+	// Execute 50 fresh-UUID inserts inside the open test. After the first
+	// per-statement cache build (1x totalRecs for exact + at most 1x totalRecs
+	// for sole-peer), subsequent calls must stay O(1) with zero re-walks.
+	var loadsAfterWarm int64
+	var kindAfterWarm int64
+	start := time.Now()
+	for i := 0; i < 50; i++ {
+		req, dc := mkExecReq(
+			fmt.Sprintf("aaaaaaaa-bbbb-4ccc-8ddd-%012d", i+1),
+			fmt.Sprintf("user-%d", i+1),
+			int64(100+i),
+		)
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, logger, req, mm, dc); err != nil || !ok || resp == nil {
+			t.Fatalf("prepared insert %d failed: ok=%v miss=%s err=%v", i+1, ok, miss, err)
+		}
+		if i == 0 {
+			loadsAfterWarm = keyedLoads.Load()
+			kindAfterWarm = kindFullVisits.Load()
+		}
+	}
+	elapsed := time.Since(start)
+	extraLoads := keyedLoads.Load() - loadsAfterWarm
+	extraKind := kindFullVisits.Load() - kindAfterWarm
+	t.Logf("50 prepared UUID inserts over %d recordings: elapsed=%v kindFullVisits=%d (extra=%d) allFullVisits=%d keyedLoads=%d (extra=%d)",
+		totalRecs, elapsed, kindFullVisits.Load(), extraKind, allFullVisits.Load(), keyedLoads.Load(), extraLoads)
+	if extraKind != 0 {
+		t.Fatalf("subsequent 49 prepared inserts triggered %d extra MySQL full-set visits (want 0)", extraKind)
+	}
+	if allFullVisits.Load() > 1 {
+		t.Fatalf("prepared inserts triggered %d origin-index full-set visits (want <= 1)", allFullVisits.Load())
+	}
+	if extraLoads != 0 {
+		t.Fatalf("subsequent 49 prepared inserts decoded %d extra keyed mocks (want 0; O(N^2) re-walk regression)", extraLoads)
+	}
+	if keyedLoads.Load() > int64(2*totalRecs+32) {
+		t.Fatalf("prepared inserts decoded %d keyed mocks (want <= %d; O(N^2) re-walk regression)",
+			keyedLoads.Load(), 2*totalRecs+32)
+	}
+}

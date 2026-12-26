@@ -6126,6 +6126,20 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 	if len(cands) == 0 || liveSQL == "" || req.Header == nil || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
+	if req.Header.Type == comQuery {
+		if ls := extractQueryShape(liveSQL); ls != nil && ls.ok && len(ls.literals) > 0 {
+			allPlainInt := true
+			for _, lit := range ls.literals {
+				if !isMySQLPlainNonDateInt(unquoteSQLLiteral(lit)) {
+					allPlainInt = false
+					break
+				}
+			}
+			if allPlainInt {
+				return nil
+			}
+		}
+	}
 	dryProbe := probed || isProbeMockDb(mockDb)
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
 	baseOpts.AppZone = mysqlAppZoneOf(ctx)

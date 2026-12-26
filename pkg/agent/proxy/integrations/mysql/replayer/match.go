@@ -575,6 +575,19 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	})
 	var served servedRecording
 	initSnap, initCache, outside, useOutsidePool := mysqlOutsidePool(db)
+	outsideAtAppStart := outside && isMySQLAtAppStart(held)
+	canUseOutsideRefusalCache := outside && integrations.ExactServing(held) && mysqlExactMatching(held) &&
+		!integrations.MockReplaySession(held) && !isMySQLLearnRound(ctx) &&
+		(noiseEngine == nil || !noiseEngine.DetectionEnabled()) && len(userBodyNoise) == 0 &&
+		(restaged == nil || !restaged())
+	if canUseOutsideRefusalCache {
+		if cachedMiss, hit := lookupMySQLOutsideRefusal(held, req, decodeCtx, outsideAtAppStart); hit {
+			if cachedMiss != nil {
+				cachedMiss.call = call
+			}
+			return nil, false, cachedMiss, nil
+		}
+	}
 	var isAheadFn func(string) bool
 	if outside && !useOutsidePool && call.Read() {
 		isAheadFn = call.Held
@@ -679,6 +692,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		ramExactOpts.appStartUnusedOnly = true
 		ramExactOpts.outsideSecondLookEval = nil
 		if ramResp, ramOK, _, ramErr := matchCommandWith(ctx, logger, req, db, decodeCtx, noiseEngine, userBodyNoise, ramExactOpts); ramErr == nil && ramOK && ramResp != nil {
+			bumpMySQLOutsideRefusalEpoch(held)
 			bindAfter(decodeCtx, req, served)
 			isWriteCmd := mysqlCommandIsWrite(req, decodeCtx)
 			if served.mock != nil {
@@ -695,6 +709,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		}
 		served = servedRecording{}
 		if asResp, asOK := tryMySQLAppStartRecordedSetMiss(ctx, logger, req, held, decodeCtx, &served); asOK && asResp != nil {
+			bumpMySQLOutsideRefusalEpoch(held)
 			bindAfter(decodeCtx, req, served)
 			isWriteCmd := mysqlCommandIsWrite(req, decodeCtx)
 			if served.mock != nil {
@@ -961,6 +976,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				slOpts.checkSpentExactOwn = nil
 				slOpts.checkSpentOwnClockRead = nil
 				if slResp, slOK, _, slErr := matchCommandWith(ctx, logger, req, db, decodeCtx, nil, userBodyNoise, slOpts); slErr == nil && slOK {
+					bumpMySQLOutsideRefusalEpoch(held)
 					bindAfter(decodeCtx, req, served)
 					if mysqlCommandIsWrite(req, decodeCtx) {
 						if served.mock != nil && !mysqlOutsideWriteBelongsToAnyTest(held, served.mock) {
@@ -974,6 +990,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				if !mysqlCommandIsWrite(req, decodeCtx) {
 					slOpts.outsideSecondLookRepeatLast = true
 					if slResp, slOK, _, slErr := matchCommandWith(ctx, logger, req, db, decodeCtx, nil, userBodyNoise, slOpts); slErr == nil && slOK {
+						bumpMySQLOutsideRefusalEpoch(held)
 						bindAfter(decodeCtx, req, served)
 						return slResp, true, nil, nil
 					}
@@ -1011,6 +1028,9 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	// Only a command matchCommandWith answered with a recording wrote served.
 	bindAfter(decodeCtx, req, served)
 	if ok && resp != nil {
+		if outside {
+			bumpMySQLOutsideRefusalEpoch(held)
+		}
 		if !outside && served.mock != nil && served.mock.Name != "" &&
 			mysqlStoreIsWorkerScope(held, served.mock.Name) &&
 			models.ClassifyOutsideCall(served.mock) != models.OutsideCallWrite {
@@ -1031,6 +1051,8 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			}
 		}
 		decodeCtx.UpdateDatabaseFromCommand(&req.PacketBundle, &resp.PacketBundle)
+	} else if !ok && err == nil && canUseOutsideRefusalCache && !hidden && (restaged == nil || !restaged()) && (miss == nil || !miss.restaged) {
+		storeMySQLOutsideRefusal(held, req, decodeCtx, outsideAtAppStart, miss)
 	}
 	return resp, ok, miss, err
 }
@@ -1176,6 +1198,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	var giantMySQL bool
 	if integrations.WindowKindActive(mockDb, models.MySQL) {
 		mysqlWinKeys = liveMySQLWindowKeys(req, decodeCtx)
+		if opts.exactOnly && len(mysqlWinKeys) > 1 {
+			mysqlWinKeys = mysqlWinKeys[:1]
+		}
 		if len(mysqlWinKeys) > 0 {
 			if err := integrations.EnsureWindowCohort(mockDb, models.MySQL, mysqlWinKeys...); err != nil {
 				return nil, false, nil, err
@@ -1988,6 +2013,20 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	var candidates iter.Seq[*models.Mock]
 	fullPoolCandidates := func() iter.Seq[*models.Mock] {
 		if giantMySQL {
+			skipGiantStream := false
+			if req.Header.Type == sCOM_QUERY && !opts.fullScan && !opts.wholeWalk &&
+				opts.probed == nil && opts.examined == nil && (strictExact || opts.outsideSecondLook) {
+				var curSLEval *mysqlOutsideSecondLookEval
+				if opts.outsideSecondLookEval != nil {
+					curSLEval = *opts.outsideSecondLookEval
+				}
+				var tmpLive liveQuery
+				skipGiantStream = canFastRejectGiantMySQLQuery(
+					mockDb, req, liveStatement, &tmpLive, liveReadsAttributes,
+					mysqlCommandIsWrite(req, decodeCtx), decodeCtx, userBodyNoise,
+					opts.outsideSecondLook, curSLEval, mysqlWinKeys,
+				)
+			}
 			return func(yield func(*models.Mock) bool) {
 				for _, mk := range perTestTier {
 					if !yield(mk) {
@@ -2006,6 +2045,25 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					if !yield(mk) {
 						return
 					}
+				}
+				if skipGiantStream {
+					for _, rm := range resSessionTier {
+						if rm == nil {
+							continue
+						}
+						if _, dup := seenStartup[rm]; dup {
+							continue
+						}
+						if !yield(rm) {
+							return
+						}
+					}
+					for _, mk := range connectionTier {
+						if !yield(mk) {
+							return
+						}
+					}
+					return
 				}
 				si := 0
 				stopped := false
@@ -2139,6 +2197,8 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	}
 	outsideKeyedExactMissed := false
 	usedOutsideShapePass := false
+	var sessionShapeSnap *mysqlOutsideSnapshot
+	usedSessionShapePass := false
 	switch {
 	case outsideKeyedPass:
 		if !tiersRead {
@@ -2275,6 +2335,28 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			p := outsideSnap.redactedPlaces().or(answered)
 			if len(outsideAheadMocks) > 0 {
 				p = p.or(poolPlaces(outsideAheadMocks))
+			}
+			if len(connectionTier) > 0 {
+				p = p.or(poolPlaces(connectionTier))
+			}
+			if gp, ok := integrations.WindowGlobalPoolMeta(mockDb, models.MySQL).(redactedPlaces); ok {
+				p = p.or(gp)
+			}
+			return p
+		}
+		if usedSessionShapePass && sessionShapeSnap != nil && pool == nil {
+			answered := answeredPlaces(mockDb, winStart)
+			if integrations.UnheldWhy(mockDb) != "" || opts.restaged != nil && opts.restaged() {
+				return everyPlace
+			}
+			p := sessionShapeSnap.redactedPlaces().or(answered)
+			if len(perTestTier) > 0 {
+				p = p.or(poolPlaces(perTestTier))
+			} else if ranges {
+				_ = ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
+					p = p.or(placesOf(mk))
+					return true
+				})
 			}
 			if len(connectionTier) > 0 {
 				p = p.or(poolPlaces(connectionTier))
@@ -4333,8 +4415,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				shapeMocks, useShapeCands = outsideSnap.queryShapeCandidates(
 					mockDb, liveStatement, &live, liveReadsAttributes, isWriteCmd,
 					outsideKeyedExactMissed, sameStatementOnly, outsideWriteStrict,
-					opts.outsideSecondLook, decodeCtx, userBodyNoise,
-					noiseEngine != nil && noiseEngine.StrictEnabled(), slEval,
+					opts.outsideSecondLook, decodeCtx, userBodyNoise, slEval,
 				)
 				if useShapeCands {
 					usedOutsideShapePass = true
@@ -4353,6 +4434,63 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						for _, mk := range connectionTier {
 							if !yield(mk) {
 								return
+							}
+						}
+					}
+				}
+			}
+			if !useShapeCands && exactServing && mysqlExactMatching(mockDb) && windowPass && !outsideKeyedPass && !outside &&
+				req.Header.Type == sCOM_QUERY && !opts.fullScan && !opts.wholeWalk &&
+				opts.probed == nil && opts.examined == nil && strictExact && !opts.exactOnly {
+				if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil && !readsLegacy(qp) {
+					if sessSnap := getMySQLSessionShapeSnapshot(mockDb); sessSnap != nil {
+						isWriteCmd := mysqlCommandIsWrite(req, decodeCtx)
+						if !live.ready {
+							live.fill(liveStatement)
+						}
+						exactFirst, exactSlice := sessSnap.lookup(mysqlOutsideIdxQuery, liveStatement, nil)
+						exactMissed := exactFirst == nil && len(exactSlice) == 0
+						var shapeMocks []*models.Mock
+						shapeMocks, useShapeCands = sessSnap.queryShapeCandidates(
+							mockDb, liveStatement, &live, liveReadsAttributes, isWriteCmd,
+							exactMissed, sameStatementOnly, false, false, decodeCtx, userBodyNoise, nil,
+						)
+						if useShapeCands {
+							sessionShapeSnap = sessSnap
+							usedSessionShapePass = true
+							candidates = func(yield func(*models.Mock) bool) {
+								stopped := false
+								if ranges {
+									if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
+										stopped = !yield(mk)
+										return !stopped
+									}); err != nil {
+										walkErr = err
+										return
+									}
+								} else {
+									for _, mk := range perTestTier {
+										if stopped = !yield(mk); stopped {
+											break
+										}
+									}
+								}
+								if stopped {
+									return
+								}
+								for _, mk := range shapeMocks {
+									if mk == nil {
+										continue
+									}
+									if !yield(mk) {
+										return
+									}
+								}
+								for _, mk := range connectionTier {
+									if !yield(mk) {
+										return
+									}
+								}
 							}
 						}
 					}
@@ -5989,6 +6127,17 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 			if bestPartialMock == nil && nearestMock == nil {
 				if nm, nq, np := outsideSnap.nearestRepresentative(liveStatement); nm != nil && np > 0 {
+					nearestMock, nearestQuery, nearestPrefix = nm, nq, np
+				}
+			}
+		} else if usedSessionShapePass && sessionShapeSnap != nil {
+			if mysqlCandidates == 0 {
+				if n := sessionShapeSnap.commandPhaseMySQLCount(); n > 0 {
+					mysqlCandidates = n
+				}
+			}
+			if bestPartialMock == nil && nearestMock == nil {
+				if nm, nq, np := sessionShapeSnap.nearestRepresentative(liveStatement); nm != nil && np > 0 {
 					nearestMock, nearestQuery, nearestPrefix = nm, nq, np
 				}
 			}

@@ -678,7 +678,31 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 	if req.Header == nil || !haveFirst {
 		return true
 	}
-	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+	var baseOpts dynamicval.Options
+	baseOptsReady := false
+	getBaseOpts := func() dynamicval.Options {
+		if !baseOptsReady {
+			baseOpts = newMySQLDynamicValBaseOpts(nil, mockDb)
+			baseOptsReady = true
+		}
+		return baseOpts
+	}
+	_, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider)
+	quickRejectPlainInt := func(role mysqlOutsideSlotRole, hasEqualFixedAnchor, slotVaries bool, rv, lv string) bool {
+		if hasOCP || !slotVaries || hasEqualFixedAnchor {
+			return false
+		}
+		if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
+			return false
+		}
+		if mockDb != nil {
+			if inbound, unread := integrations.InboundOriginOf(mockDb); unread || (inbound != nil && (inbound.FromOutside(lv) || len(inbound.LookupInboundRecHashes(lv)) > 0)) {
+				return false
+			}
+		}
+		_ = role
+		return true
+	}
 	fnames := extractSQLValueFieldNames(liveSQL)
 	switch req.Header.Type {
 	case comQuery:
@@ -712,7 +736,11 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 			if rolesOK && k < len(roles) {
 				role = roles[k]
 			}
-			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, baseOpts, colName, role, hasEqualFixedAnchor, varies[k], unquoteSQLLiteral(rv), unquoteSQLLiteral(lv)) {
+			urv, ulv := unquoteSQLLiteral(rv), unquoteSQLLiteral(lv)
+			if quickRejectPlainInt(role, hasEqualFixedAnchor, varies[k], urv, ulv) {
+				return false
+			}
+			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], urv, ulv) {
 				return false
 			}
 		}
@@ -753,7 +781,10 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 			if rolesOK && k < len(roles) {
 				role = roles[k]
 			}
-			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, baseOpts, colName, role, hasEqualFixedAnchor, varies[k], rs, ls) {
+			if quickRejectPlainInt(role, hasEqualFixedAnchor, varies[k], rs, ls) {
+				return false
+			}
+			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], rs, ls) {
 				return false
 			}
 		}
@@ -911,15 +942,17 @@ func pickMySQLInTestBackgroundWrite(
 	if len(rawOutside) >= 2 && shapeMeta != nil && shapeMeta.allSameAuth && (decodeCtx == nil || !decodeCtx.InTx) {
 		extraOutside := false
 		for _, m := range cands {
-			if m != nil && (testsOwn == nil || !testsOwn(m)) {
-				if m.Name == "" {
-					extraOutside = true
-					break
+			if m == nil || (testsOwn != nil && testsOwn(m)) {
+				continue
+			}
+			if m.Name != "" {
+				if _, known := shapeMeta.names[m.Name]; known {
+					continue
 				}
-				if _, known := shapeMeta.names[m.Name]; !known {
-					extraOutside = true
-					break
-				}
+			}
+			if candShape, cok := mysqlWriteShapeOfMock(m, gate); cok && candShape == shapeKey {
+				extraOutside = true
+				break
 			}
 		}
 		if !extraOutside {
@@ -1054,31 +1087,25 @@ func pickMySQLInTestBackgroundWrite(
 		}
 	}
 	var chosen *models.Mock
-	var shouldConsume bool
 	if unusedPick != nil {
 		chosen = unusedPick
-		idx.nextSeq++
-		idx.usedSeq[chosen.Name] = idx.nextSeq
-		if cand, ok := inCands[chosen.Name]; ok && cand != nil {
-			chosen = cand
-			shouldConsume = true
-		}
 	} else if lruPick != nil {
 		chosen = lruPick
+	}
+	if chosen != nil {
 		idx.nextSeq++
 		idx.usedSeq[chosen.Name] = idx.nextSeq
-		shouldConsume = false
 	}
 	idx.mu.Unlock()
 
 	if chosen == nil {
 		return nil, false
 	}
-	if !shouldConsume {
-		markMySQLMockServedInReplay(mockDb, chosen, true, true, false)
-	}
+	// Never consume or mark used an outside-every-test recording when an open
+	// test borrows its receipt for a changed background write, so a later exact
+	// between-tests call still finds its recording unspent.
 	emitNotice(chosen)
-	return chosen, shouldConsume
+	return chosen, false
 }
 
 // tryMySQLInTestExactGapWrite resolves the race where an overlapping gap write

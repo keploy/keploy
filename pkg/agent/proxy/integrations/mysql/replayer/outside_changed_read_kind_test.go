@@ -1300,3 +1300,251 @@ func TestMySQL_GapSingleWrite_RefusesChangedPayloadAndAllowsControls(t *testing.
 		})
 	}
 }
+
+// TestMySQL_InTestChangedWritesNeverSpendBetweenTestsRecordings verifies that
+// 100 inserts with fresh app-made UUIDs inside an open test are all confirmed
+// without spending or marking used the between-tests recordings that are still
+// to come in a later gap, so the exact recorded inserts still match in the gap.
+func TestMySQL_InTestChangedWritesNeverSpendBetweenTestsRecordings(t *testing.T) {
+	ctx := context.Background()
+	liveNow := time.Now().UTC().Truncate(time.Microsecond)
+	recAt := liveNow.Add(-24 * time.Hour)
+
+	mkPlainOK := func() mysql.Response {
+		return mysql.Response{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{
+					Header: &mysql.Header{PayloadLength: 7, SequenceID: 1},
+					Type:   mysql.CommandStatusToString(mysql.OK),
+				},
+				Message: &mysql.OKPacket{AffectedRows: 1},
+			},
+		}
+	}
+
+	mkExecReq := func(sqlText string, val string) (mysql.Request, *wire.DecodeContext) {
+		req := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE)},
+				Message: &mysql.StmtExecutePacket{
+					StatementID:       1,
+					ParameterCount:    1,
+					NewParamsBindFlag: 1,
+					Parameters: []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: val},
+					},
+				},
+			},
+		}
+		req.SetStoredQuery(sqlText)
+		dc := &wire.DecodeContext{
+			Database:      "shop",
+			StmtIDToQuery: map[uint32]string{1: sqlText},
+			PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{
+				1: {StatementID: 1, NumParams: 1},
+			},
+		}
+		return req, dc
+	}
+
+	for _, prepared := range []bool{false, true} {
+		mode := "text"
+		if prepared {
+			mode = "bind"
+		}
+		t.Run(mode, func(t *testing.T) {
+			const prepSQL = "INSERT INTO bg_events (event_id) VALUES (?)"
+			mkReq := func(id string) (mysql.Request, *wire.DecodeContext) {
+				if !prepared {
+					req, dc := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO bg_events (event_id) VALUES ('%s')", id))
+					dc.Database = "shop"
+					return req, dc
+				}
+				return mkExecReq(prepSQL, id)
+			}
+
+			for _, recCount := range []int{2, 3} {
+				t.Run(fmt.Sprintf("recs_%d", recCount), func(t *testing.T) {
+					recUUIDs := []string{
+						"11111111-2222-4333-8444-555555555501",
+						"11111111-2222-4333-8444-555555555502",
+						"11111111-2222-4333-8444-555555555503",
+					}[:recCount]
+					t1Own := mkAutoLearnQueryMock("t1-own-read", "SELECT name FROM items WHERE code = 'i1'", 1, recAt.Add(-5*time.Second))
+					t1Own.Spec.Metadata["database"] = "shop"
+					t1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+
+					var bgMocks []*models.Mock
+					var poolNames []string
+					for i, id := range recUUIDs {
+						recReq, _ := mkReq(id)
+						m := &models.Mock{
+							Version: models.GetVersion(),
+							Name:    fmt.Sprintf("gap-bg-uuid-%d", i+1),
+							Kind:    models.MySQL,
+							TestModeInfo: models.TestModeInfo{
+								ID:        i + 1,
+								SortOrder: int64(i + 1),
+								Lifetime:  models.LifetimeSession,
+							},
+							Spec: models.MockSpec{
+								Metadata:         map[string]string{"database": "shop", "connID": "1"},
+								ReqTimestampMock: recAt.Add(time.Duration(i) * time.Second),
+								ResTimestampMock: recAt.Add(time.Duration(i)*time.Second + time.Millisecond),
+								MySQLRequests:    []mysql.Request{recReq},
+								MySQLResponses:   []mysql.Response{mkPlainOK()},
+							},
+						}
+						bgMocks = append(bgMocks, m)
+						poolNames = append(poolNames, m.Name)
+					}
+
+					all := append([]*models.Mock{t1Own}, bgMocks...)
+					mm := seedRowMySQLManager(
+						t,
+						all,
+						poolNames,
+						recAt.Add(-8*time.Second),
+						recAt.Add(-2*time.Second),
+						[]*models.Mock{t1Own},
+						"inside",
+					)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+
+					for i := 0; i < 100; i++ {
+						fresh := fmt.Sprintf("aaaaaaaa-bbbb-4ccc-8ddd-%012d", i+1)
+						req, dc := mkReq(fresh)
+						if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || !ok || resp == nil {
+							t.Fatalf("in-test fresh UUID insert %d must be confirmed, got ok=%v miss=%s err=%v", i+1, ok, miss, err)
+						}
+					}
+
+					for _, m := range bgMocks {
+						if integrations.IsRecordingUsed(mm, m) {
+							t.Fatalf("between-tests recording %s was spent by in-test changed writes", m.Name)
+						}
+					}
+
+					mm.ServeExactPool("gap-after-t1", poolNames)
+					for i, id := range recUUIDs {
+						req, dc := mkReq(id)
+						if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || !ok || resp == nil {
+							t.Fatalf("recorded between-tests insert %d (%s) must still match in gap after 100 in-test UUID writes, got ok=%v miss=%s err=%v", i+1, id, ok, miss, err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestMySQL_InsideTestUnknownCallsKeyedNoFullScan verifies that 20 different
+// never-recorded reads and 20 different never-recorded writes inside an open
+// test with 1,000 session-pool recordings are all refused quickly without
+// scanning the entire session pool on every call.
+func TestMySQL_InsideTestUnknownCallsKeyedNoFullScan(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	mkPlainOK := func() mysql.Response {
+		return mysql.Response{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{
+					Header: &mysql.Header{PayloadLength: 7, SequenceID: 1},
+					Type:   mysql.CommandStatusToString(mysql.OK),
+				},
+				Message: &mysql.OKPacket{AffectedRows: 1},
+			},
+		}
+	}
+
+	t1Own := mkAutoLearnQueryMock("t1-own-sel", "SELECT value FROM own WHERE id=1000001", 1, base.Add(10*time.Second))
+	t1Own.Spec.Metadata["database"] = "shop"
+	t1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+
+	const nPerKind = 500
+	all := make([]*models.Mock, 0, 1+2*nPerKind)
+	all = append(all, t1Own)
+	poolNames := make([]string, 0, 2*nPerKind)
+
+	for i := 0; i < nPerKind; i++ {
+		rName := fmt.Sprintf("sess-read-%d", i+1)
+		rm := mkAutoLearnQueryMock(rName, fmt.Sprintf("SELECT value FROM own WHERE id=%d", 1600001+i), 1, base.Add(time.Duration(i)*time.Millisecond))
+		rm.Spec.Metadata["database"] = "shop"
+		rm.TestModeInfo.Lifetime = models.LifetimeSession
+		all = append(all, rm)
+		poolNames = append(poolNames, rName)
+
+		wName := fmt.Sprintf("sess-write-%d", i+1)
+		wReq, _ := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO log(id) VALUES (%d)", 1600001+i))
+		wm := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    wName,
+			Kind:    models.MySQL,
+			TestModeInfo: models.TestModeInfo{
+				ID:        nPerKind + i + 1,
+				SortOrder: int64(nPerKind + i + 1),
+				Lifetime:  models.LifetimeSession,
+			},
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"database": "shop", "connID": "1"},
+				ReqTimestampMock: base.Add(time.Duration(nPerKind+i) * time.Millisecond),
+				ResTimestampMock: base.Add(time.Duration(nPerKind+i)*time.Millisecond + time.Millisecond),
+				MySQLRequests:    []mysql.Request{wReq},
+				MySQLResponses:   []mysql.Response{mkPlainOK()},
+			},
+		}
+		all = append(all, wm)
+		poolNames = append(poolNames, wName)
+	}
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, mk := range all {
+			m := mk
+			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+				return nil
+			}
+		}
+		return nil
+	})
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "T1", Start: base.Add(8 * time.Second), End: base.Add(12 * time.Second)},
+	})
+	mm.SetMocksWithWindow(nil, all, base.Add(8*time.Second), base.Add(12*time.Second))
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+	mm.ServeExactTest("T1", []*models.Mock{t1Own})
+
+	// Warm once per family, then measure 20 different unknown reads + 20 different unknown writes.
+	warmReq, warmDC := mkAutoLearnQueryLive("SELECT value FROM own WHERE id=7000000")
+	warmDC.Database = "shop"
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), warmReq, mm, warmDC); err != nil || ok {
+		t.Fatalf("warm unknown read must be refused, got ok=%v err=%v", ok, err)
+	}
+	warmWReq, warmWDC := mkAutoLearnQueryLive("INSERT INTO log(id) VALUES (8000000)")
+	warmWDC.Database = "shop"
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), warmWReq, mm, warmWDC); err != nil || ok {
+		t.Fatalf("warm unknown write must be refused, got ok=%v err=%v", ok, err)
+	}
+
+	start := time.Now()
+	for i := 0; i < 20; i++ {
+		rReq, rDC := mkAutoLearnQueryLive(fmt.Sprintf("SELECT value FROM own WHERE id=%d", 7001001+i))
+		rDC.Database = "shop"
+		if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), rReq, mm, rDC); err != nil || ok || r != nil {
+			t.Fatalf("unknown read %d must be refused, got ok=%v resp=%v err=%v", i+1, ok, r, err)
+		}
+		wReq, wDC := mkAutoLearnQueryLive(fmt.Sprintf("INSERT INTO log(id) VALUES (%d)", 8001001+i))
+		wDC.Database = "shop"
+		if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), wReq, mm, wDC); err != nil || ok || r != nil {
+			t.Fatalf("unknown write %d must be refused, got ok=%v resp=%v err=%v", i+1, ok, r, err)
+		}
+	}
+	elapsed := time.Since(start)
+	t.Logf("40 unknown in-test calls (20 reads + 20 writes) across 1000 session mocks took %v", elapsed)
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("40 unknown in-test calls across 1000 session mocks took %v (>100ms, full-pool scan regression)", elapsed)
+	}
+}

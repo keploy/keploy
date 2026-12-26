@@ -1216,10 +1216,8 @@ func isMySQLMockServedInReplay(mockDb integrations.MockMemDb, mockName string) b
 	return served
 }
 
-// isMySQLOutsideMockUsed reports whether mockName has already been served
-// outside a test during the current test set, checking both the store-level
-// outside-pool usage markers (which persist across test/gap transitions) and
-// MySQL's set-scoped outside-served record.
+// mysqlStoreOutsideUsed reports whether name is marked used in the store-level
+// outside-pool usage ledgers (which persist across test/gap transitions).
 func mysqlStoreOutsideUsed(mockDb integrations.MockMemDb, name string) bool {
 	if mockDb == nil || name == "" {
 		return false

@@ -2118,8 +2118,8 @@ func (g *strictGate) allowsExcusedExecDirectFastPath(
 	return true, true, overall, uPath, uReason
 }
 
-// Returns (fit, overallVerdict, unclearPath, unclearReason). Missing fields,
-// extra fields, type changes, or structural template changes are NEVER excused.
+// explicitNoiseAllowsMock reports whether explicit ReqBodyNoise, user body
+// noise, or sibling shape noise admits mock for the live command.
 func (g *strictGate) explicitNoiseAllowsMock(mock *models.Mock) bool {
 	if g == nil || mock == nil {
 		return false
@@ -2705,6 +2705,60 @@ func pickExcusedMySQLMockWithOpts(
 			}
 		}
 		return mysqlExcusedPick{}
+	}
+
+	// Fast outside-of-test plain-integer reject before building the set-wide
+	// origin index: when every candidate is already used and differs from a
+	// live COM_QUERY read solely in plain non-date integers (no dates, UUIDs,
+	// JSON, or observed changing provider), dynamicval cannot return
+	// VerdictAppMinted and Tier 3 cannot serve a unique unused VerdictUnclear.
+	if req.Header != nil && req.Header.Type == comQuery && integrations.IsOutsideTest(mockDb) && sqlIsReadOnly(sqlText) {
+		if _, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider); !hasOCP {
+			if ls := extractQueryShape(sqlText); ls != nil && ls.ok && len(ls.literals) > 0 {
+				allPlainIntOnly := true
+				unusedPlainInt := 0
+				for _, m := range cands {
+					if m == nil || len(m.Spec.MySQLRequests) == 0 {
+						continue
+					}
+					if !mysqlOutsideSnapshotUsed(mockDb, m.Name) {
+						unusedPlainInt++
+						allPlainIntOnly = false
+						break
+					}
+					if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+						allPlainIntOnly = false
+						break
+					}
+					recSQL := queryMockSQL(m)
+					rs := extractQueryShape(recSQL)
+					if rs == nil || !rs.ok || rs.template != ls.template || len(rs.literals) != len(ls.literals) {
+						allPlainIntOnly = false
+						break
+					}
+					sawDiff := false
+					for k := range ls.literals {
+						lv := unquoteSQLLiteral(ls.literals[k])
+						rv := unquoteSQLLiteral(rs.literals[k])
+						if lv == rv {
+							continue
+						}
+						sawDiff = true
+						if !isMySQLPlainNonDateInt(rv) || !isMySQLPlainNonDateInt(lv) {
+							allPlainIntOnly = false
+							break
+						}
+					}
+					if !allPlainIntOnly || !sawDiff {
+						allPlainIntOnly = false
+						break
+					}
+				}
+				if allPlainIntOnly && unusedPlainInt == 0 {
+					return mysqlExcusedPick{}
+				}
+			}
+		}
 	}
 
 	// Tier 3 (dynamicval three-way Verdict): build baseOpts ONCE per call on

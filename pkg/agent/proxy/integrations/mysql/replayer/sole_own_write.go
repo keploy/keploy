@@ -559,11 +559,42 @@ func loadMySQLSolePeerRows(mockDb integrations.MockMemDb) map[mysqlWriteShapeKey
 	return byShape
 }
 
+const maxMySQLSolePeerShapeCacheEntries = 1024
+
+type mysqlSolePeerShapeCacheSlot struct{}
+
+type mysqlSolePeerShapeCache struct {
+	mu       sync.Mutex
+	armed    bool
+	builtKey uint64
+	byShape  map[mysqlWriteShapeKey][]mysqlSoleSlotRow
+}
+
 func loadMySQLSolePeerRowsForShape(mockDb integrations.MockMemDb, shapeKey mysqlWriteShapeKey) ([]mysqlSoleSlotRow, bool) {
 	if mockDb == nil || shapeKey.reqType != comStmtExecute || shapeKey.shape == "" {
 		return nil, false
 	}
-	keys := []string{keyExecute + shapeKey.shape, keyExecute + "<unnamed>"}
+	setKey, hasSet := mysqlKnownSetKey(mockDb)
+	cacheable := hasSet && setKey != 0 && integrations.KeptGeneration(setKey)
+	var st *mysqlSolePeerShapeCache
+	if cacheable {
+		if v, kept := integrations.Keep(mockDb, mysqlSolePeerShapeCacheSlot{}, func() any {
+			return &mysqlSolePeerShapeCache{}
+		}); kept {
+			st, _ = v.(*mysqlSolePeerShapeCache)
+			if st != nil {
+				st.mu.Lock()
+				if st.builtKey == setKey && st.byShape != nil {
+					if cached, hit := st.byShape[shapeKey]; hit {
+						st.mu.Unlock()
+						return cached, true
+					}
+				}
+				st.mu.Unlock()
+			}
+		}
+	}
+	keys := []string{keyExecute + shapeKey.shape, keyExecute + "<unnamed>", integrations.KeylessRequestKey}
 	var rows []mysqlSoleSlotRow
 	seen := make(map[string]struct{}, 16)
 	addMock := func(m *models.Mock) {
@@ -606,8 +637,14 @@ func loadMySQLSolePeerRowsForShape(mockDb integrations.MockMemDb, shapeKey mysql
 		}
 		rows = append(rows, mysqlSoleSlotRow{mockName: m.Name, slots: slots})
 	}
+	loadErr := false
 	usedIdx, err := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, keys, func(_ string, load func() (*models.Mock, error)) bool {
-		if m, lerr := load(); lerr == nil && m != nil {
+		m, lerr := load()
+		if lerr != nil {
+			loadErr = true
+			return true
+		}
+		if m != nil {
 			addMock(m)
 		}
 		return true
@@ -615,14 +652,33 @@ func loadMySQLSolePeerRowsForShape(mockDb integrations.MockMemDb, shapeKey mysql
 	if !usedIdx || err != nil {
 		return nil, false
 	}
-	if sr, ok := mockDb.(integrations.StagedReader); ok {
-		for _, m := range sr.StagedMocks() {
-			addMock(m)
-		}
-	}
-	if cr, ok := mockDb.(integrations.ExactConsumedReader); ok {
-		for _, m := range cr.ConsumedTestMocks() {
-			addMock(m)
+	if st != nil && cacheable && !loadErr {
+		if afterKey, afterOK := mysqlKnownSetKey(mockDb); afterOK && afterKey == setKey {
+			shouldArm := false
+			st.mu.Lock()
+			if st.builtKey != setKey {
+				st.builtKey = setKey
+				st.byShape = make(map[mysqlWriteShapeKey][]mysqlSoleSlotRow, 16)
+			}
+			if st.byShape == nil {
+				st.byShape = make(map[mysqlWriteShapeKey][]mysqlSoleSlotRow, 16)
+			}
+			if len(st.byShape) < maxMySQLSolePeerShapeCacheEntries {
+				st.byShape[shapeKey] = rows
+			}
+			if !st.armed {
+				st.armed = true
+				shouldArm = true
+			}
+			st.mu.Unlock()
+			if shouldArm {
+				integrations.WhenRestaged(mockDb, mysqlSolePeerShapeCacheSlot{}, func() {
+					st.mu.Lock()
+					st.builtKey = 0
+					st.byShape = nil
+					st.mu.Unlock()
+				})
+			}
 		}
 	}
 	return rows, true

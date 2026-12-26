@@ -281,18 +281,19 @@ func TestMySQL_DatabaseAndUserRenameInReplay(t *testing.T) {
 	})
 
 	t.Run("dashboard_monday_today_and_week_under_renamed_db", func(t *testing.T) {
+		recThu := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC) // Thursday; Monday of week = 2026-12-21
 		nowMon := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) // Monday
 		mkQ := func(d string) mysql.Request {
 			return nbQueryReq(fmt.Sprintf("SELECT cnt FROM metrics WHERE day_start = '%s'", d))
 		}
-		mToday := nbMock("m-today", 1, models.LifetimePerTest, map[string]string{"connID": "c1", "database": "shop"}, recBase, mkQ("2026-12-24"), nbRowResp("row-today", "10"))
-		mWeek := nbMock("m-week", 2, models.LifetimePerTest, map[string]string{"connID": "c1", "database": "shop"}, recBase.Add(time.Second), mkQ("2026-12-21"), nbRowResp("row-week", "70"))
+		mToday := nbMock("m-today", 1, models.LifetimePerTest, map[string]string{"connID": "c1", "database": "shop"}, recThu, mkQ("2026-12-24"), nbRowResp("row-today", "10"))
+		mWeek := nbMock("m-week", 2, models.LifetimePerTest, map[string]string{"connID": "c1", "database": "shop"}, recThu.Add(time.Second), mkQ("2026-12-21"), nbRowResp("row-week", "70"))
 
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(func() { mm.Close() })
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowMon, true })
-		mm.SetMocksWithWindow([]*models.Mock{mToday, mWeek}, nil, recBase.Add(-time.Minute), recBase.Add(time.Minute))
+		mm.SetMocksWithWindow([]*models.Mock{mToday, mWeek}, nil, recThu.Add(-time.Minute), recThu.Add(time.Minute))
 		mm.ServeExactTest("T-dash", []*models.Mock{mToday, mWeek})
 		ks := dynamicval.NewKnownSet()
 		ks.Freeze()
@@ -310,18 +311,19 @@ func TestMySQL_DatabaseAndUserRenameInReplay(t *testing.T) {
 	})
 
 	t.Run("in_test_background_heartbeat_and_init_db_after_use_shop_ci", func(t *testing.T) {
+		recThu := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 		mkHB := func(ts string) mysql.Request {
 			return nbQueryReq(fmt.Sprintf("UPDATE worker_hb SET seen_at = '%s' WHERE worker = 'bg'", ts))
 		}
-		hb1 := nbMock("hb-1", 1, models.LifetimeSession, map[string]string{"connID": "c1", "database": "shop", "scope": "worker"}, recBase, mkHB("2026-12-24 10:00:00"), nbOKResp("ok-hb-1", 0))
-		hb2 := nbMock("hb-2", 2, models.LifetimeSession, map[string]string{"connID": "c1", "database": "shop", "scope": "worker"}, recBase.Add(5*time.Second), mkHB("2026-12-24 10:00:05"), nbOKResp("ok-hb-2", 0))
-		initM := nbMock("init-shop", 3, models.LifetimeSession, map[string]string{"connID": "c1", "database": "shop", "scope": "startup"}, recBase, nbInitDBReq("shop"), nbOKResp("ok-init", 0))
+		hb1 := nbMock("hb-1", 1, models.LifetimeSession, map[string]string{"connID": "c1", "database": "shop", "scope": "worker"}, recThu, mkHB("2026-12-24 10:00:00"), nbOKResp("ok-hb-1", 0))
+		hb2 := nbMock("hb-2", 2, models.LifetimeSession, map[string]string{"connID": "c1", "database": "shop", "scope": "worker"}, recThu.Add(5*time.Second), mkHB("2026-12-24 10:00:05"), nbOKResp("ok-hb-2", 0))
+		initM := nbMock("init-shop", 3, models.LifetimeSession, map[string]string{"connID": "c1", "database": "shop", "scope": "startup"}, recThu, nbInitDBReq("shop"), nbOKResp("ok-init", 0))
 
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(func() { mm.Close() })
 		mm.SetExactMatching(true)
-		mm.SetMocksWithWindow(nil, []*models.Mock{hb1, hb2, initM}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
-		mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+		mm.SetMocksWithWindow(nil, []*models.Mock{hb1, hb2, initM}, recThu.Add(10*time.Second), recThu.Add(20*time.Second))
+		mm.SeedRecordedWindows([]models.TestWindow{{Start: recThu.Add(10 * time.Second), End: recThu.Add(20 * time.Second)}})
 		mm.ServeExactWorker([]string{hb1.Name, hb2.Name, initM.Name})
 		mm.ServeExactTest("T-use-ci", nil)
 
