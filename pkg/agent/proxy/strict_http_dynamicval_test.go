@@ -2260,8 +2260,8 @@ func TestStrictHTTP_DynamicVal_EverydayDynamicShapes(t *testing.T) {
 	t.Run("d_fixed_clock_time_tomorrow_noon_and_e_7d_30d_ahead", func(t *testing.T) {
 		core, logs := observer.New(zap.InfoLevel)
 		h := httpint.New(zap.New(core))
-		recNoon := "2026-12-25T12:00:00Z"
-		liveNoon := "2026-12-26T12:00:00Z"
+		recNoon := time.Date(t0.Year(), t0.Month(), t0.Day()+1, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		liveNoon := time.Date(t0.Year(), t0.Month(), t0.Day()+2, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
 		rec7d := recAt.Add(7 * 24 * time.Hour).Format(time.RFC3339)
 		live7d := t0.Add(7 * 24 * time.Hour).Format(time.RFC3339)
 		rec30d := recAt.Add(30 * 24 * time.Hour).Format(time.RFC3339)

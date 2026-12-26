@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
+	"hash"
 	"io"
 	"math"
 	"math/bits"
@@ -22,6 +23,7 @@ import (
 	"unsafe"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
@@ -143,13 +145,16 @@ func canonicalQueryValuesForFP(vals url.Values, urlNoise []*regexp.Regexp) (stri
 	if len(vals) == 0 {
 		return "", true
 	}
-	if _, presigned := parsePresignedSigV4(vals); presigned {
-		return "", false
-	}
+	ps, presigned := parsePresignedSigV4(vals)
 	var copied url.Values
 	for k, vs := range vals {
 		if strings.HasPrefix(strings.ToLower(k), "keploy") {
 			continue
+		}
+		if presigned {
+			if k == sigv4.AmzCredential || k == sigv4.AmzDate || k == sigv4.AmzSignature || k == sigv4.AmzSecurityToken {
+				continue
+			}
 		}
 		if copied == nil {
 			copied = make(url.Values, len(vals))
@@ -170,6 +175,13 @@ func canonicalQueryValuesForFP(vals url.Values, urlNoise []*regexp.Regexp) (stri
 		} else {
 			copied[k] = vs
 		}
+	}
+	if presigned {
+		encoded := ""
+		if len(copied) > 0 {
+			encoded = copied.Encode()
+		}
+		return "sigv4\x00" + ps.Scope.Region + "\x00" + ps.Scope.Service + "\x00" + ps.Scope.Terminator + "\x00" + encoded, true
 	}
 	if len(copied) == 0 {
 		return "", true
@@ -600,11 +612,65 @@ func hashJSONValueWithNoise(v interface{}, risk string, nl matcher.NoiseLookup) 
 	}
 }
 
+// writeMultipartFPField writes a length-prefixed byte string into h so part
+// boundaries can never collide across fields.
+func writeMultipartFPString(h hash.Hash, s string) {
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = io.WriteString(h, s)
+}
+
+// hashMultipartBodyForFP hashes a multipart/* body part-by-part without the
+// random boundary so changed multipart uploads (for example a PDF with a fresh
+// creation timestamp) still resolve in O(1) via the exact fingerprint snapshot
+// while identical parts under a new boundary produce the exact same hash.
+// Returns false for cases where strict_multipart.go allows non-byte-equal
+// matching (body noise rules, Content-ID rewriting, nested multipart, or inner
+// application/http parts) so those fall back safely.
+func hashMultipartBodyForFP(h hash.Hash, mt, contentType string, body []byte, n strictNoise) bool {
+	if len(body) == 0 || !n.body.Empty() || headerContentTypeNoisy(n) {
+		return false
+	}
+	parts, ok := multipartParts(contentType, body)
+	if !ok {
+		return false
+	}
+	if strings.EqualFold(mt, "multipart/form-data") {
+		sort.SliceStable(parts, func(i, j int) bool { return parts[i].name < parts[j].name })
+	}
+	_, _ = h.Write([]byte{'M'})
+	writeMultipartFPString(h, mt)
+	var countBuf [8]byte
+	binary.LittleEndian.PutUint64(countBuf[:], uint64(len(parts)))
+	_, _ = h.Write(countBuf[:])
+	for i := range parts {
+		p := &parts[i]
+		if p.contentID != "" || isMultipartMediaType(p.mediaType) || p.mediaType == "application/http" {
+			return false
+		}
+		writeMultipartFPString(h, p.name)
+		writeMultipartFPString(h, p.file)
+		writeMultipartFPString(h, p.mediaType)
+		if p.mediaType == "application/json" && len(p.data) > 0 {
+			if sum, okJSON := streamBodyPrintWithNoiseLookup(p.data, n.body); okJSON {
+				var jb [9]byte
+				jb[0] = 'J'
+				binary.LittleEndian.PutUint64(jb[1:], sum)
+				_, _ = h.Write(jb[:])
+				continue
+			}
+		}
+		_, _ = h.Write([]byte{'R'})
+		binary.LittleEndian.PutUint64(countBuf[:], uint64(len(p.data)))
+		_, _ = h.Write(countBuf[:])
+		_, _ = h.Write(p.data)
+	}
+	return true
+}
+
 func exactRequestFingerprintBytesWithNoise(method, path, canonicalQuery, contentType string, body []byte, n strictNoise) ([32]byte, bool) {
 	mt := mediaTypeKey(contentType)
-	if isMultipartMediaType(mt) {
-		return [32]byte{}, false
-	}
 	if mt == "application/x-www-form-urlencoded" && headerContentTypeNoisy(n) {
 		return [32]byte{}, false
 	}
@@ -615,6 +681,15 @@ func exactRequestFingerprintBytesWithNoise(method, path, canonicalQuery, content
 	_, _ = h.Write([]byte{0})
 	_, _ = io.WriteString(h, canonicalQuery)
 	_, _ = h.Write([]byte{0})
+
+	if isMultipartMediaType(mt) {
+		if !hashMultipartBodyForFP(h, mt, contentType, body, n) {
+			return [32]byte{}, false
+		}
+		var out [32]byte
+		h.Sum(out[:0])
+		return out, true
+	}
 
 	if len(body) == 0 {
 		_, _ = h.Write([]byte{'E'})
@@ -678,9 +753,6 @@ func exactRequestFingerprintBytesWithNoise(method, path, canonicalQuery, content
 // copying large raw bodies onto the heap.
 func exactRequestFingerprintStringWithNoise(method, path, canonicalQuery, contentType, body string, n strictNoise) ([32]byte, bool) {
 	mt := mediaTypeKey(contentType)
-	if isMultipartMediaType(mt) {
-		return [32]byte{}, false
-	}
 	if mt == "application/x-www-form-urlencoded" && headerContentTypeNoisy(n) {
 		return [32]byte{}, false
 	}
@@ -691,6 +763,16 @@ func exactRequestFingerprintStringWithNoise(method, path, canonicalQuery, conten
 	_, _ = h.Write([]byte{0})
 	_, _ = io.WriteString(h, canonicalQuery)
 	_, _ = h.Write([]byte{0})
+
+	if isMultipartMediaType(mt) {
+		bodyView := unsafe.Slice(unsafe.StringData(body), len(body))
+		if !hashMultipartBodyForFP(h, mt, contentType, bodyView, n) {
+			return [32]byte{}, false
+		}
+		var out [32]byte
+		h.Sum(out[:0])
+		return out, true
+	}
 
 	if len(body) == 0 {
 		_, _ = h.Write([]byte{'E'})

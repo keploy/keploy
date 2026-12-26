@@ -1,11 +1,14 @@
 package http
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 func buildRealInboundKnownSet(queryOrJSON map[string]string) *dynamicval.KnownSet {
@@ -112,6 +115,7 @@ func TestStrictNoiseDetect_AnyInboundFieldValueVeto(t *testing.T) {
 				nil,
 				dynamicval.Options{},
 				ks,
+				nil,
 				changed,
 			)
 			if got != tc.wantOK {
@@ -133,6 +137,7 @@ func TestStrictNoiseDetect_AnyInboundFieldValueVeto(t *testing.T) {
 		sb.WriteByte('}')
 		ks.AddInboundTokensFromText(sb.String())
 		changed := map[string][]changedScalarPair{}
+		var truncVeto bool
 		if got := verifyJSONValueOnly(
 			[]byte(`{"amount":4101,"city":"Pune"}`),
 			[]byte(`{"amount":8307,"city":"Pune"}`),
@@ -142,9 +147,10 @@ func TestStrictNoiseDetect_AnyInboundFieldValueVeto(t *testing.T) {
 			nil,
 			dynamicval.Options{},
 			ks,
+			&truncVeto,
 			changed,
-		); got {
-			t.Fatalf("truncated KnownSet must fail closed for value-only learning, got true")
+		); got || !truncVeto {
+			t.Fatalf("truncated KnownSet must fail closed with truncVeto=true, got=(%v, %v)", got, truncVeto)
 		}
 	})
 
@@ -160,9 +166,111 @@ func TestStrictNoiseDetect_AnyInboundFieldValueVeto(t *testing.T) {
 			nil,
 			dynamicval.Options{},
 			ks,
+			nil,
 			changed,
 		); got {
 			t.Fatalf("form boolean flip active=true -> false must be refused, got true")
+		}
+	})
+}
+
+func TestStrictNoiseDetect_SameLeafPathVetoAndOutsideTestOrder(t *testing.T) {
+	t.Run("same_leaf_path_and_list_index_veto_without_cross_field_word_or_small_number_veto", func(t *testing.T) {
+		mSelf := &models.Mock{
+			Name: "mock-self",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://svc.local/orders",
+					Body:   `{"note":"morning","tries":1,"items":[{"customer":"alice"}]}`,
+				},
+			},
+		}
+		mOther := &models.Mock{
+			Name: "mock-other",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://svc.local/orders",
+					Body:   `{"shift":"evening","qty":3,"items":[{"customer":"charlie"},{"customer":"bob"}]}`,
+				},
+			},
+		}
+		mOversized := &models.Mock{
+			Name: "mock-oversized",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://svc.local/orders",
+					Body:   `{"blob":"` + strings.Repeat("a", maxNoiseDetectBodyBytes+64) + `"}`,
+				},
+			},
+		}
+		idx, complete, err := buildSameRouteFieldIndex(context.Background(), []*models.Mock{mSelf, mOther, mOversized})
+		if err != nil || !complete {
+			t.Fatalf("buildSameRouteFieldIndex failed: complete=%v err=%v", complete, err)
+		}
+		if idx.skippedOversized != 1 {
+			t.Fatalf("skippedOversized = %d, want 1", idx.skippedOversized)
+		}
+		// A word ("evening") or small number (3) standing in ANOTHER field of
+		// another recording must NOT veto learning at note / tries.
+		if idx.hasKnownOtherValue(mSelf, map[string][]changedScalarPair{
+			"note":  {{rec: "morning", live: "evening"}},
+			"tries": {{rec: json.Number("1"), live: json.Number("3")}},
+		}) {
+			t.Fatalf("cross-field word/small-number ('evening', 3) from another recording must never veto")
+		}
+		// A known customer at the SAME leaf path inside a JSON list (different
+		// array index: items[0].customer vs items[1].customer) MUST veto.
+		if !idx.hasKnownOtherValue(mSelf, map[string][]changedScalarPair{
+			"items[0].customer": {{rec: "alice", live: "bob"}},
+		}) {
+			t.Fatalf("known value at same leaf path across JSON list indices must veto")
+		}
+	})
+
+	t.Run("outside_test_skips_closest_text_overlap_and_preserves_recorded_order", func(t *testing.T) {
+		m1 := &models.Mock{
+			Name: "mock-1",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://svc.local/notes",
+					Body:   `{"text":"alpha beta"}`,
+				},
+			},
+		}
+		m2 := &models.Mock{
+			Name: "mock-2",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://svc.local/notes",
+					Body:   `{"text":"gamma delta epsilon"}`,
+				},
+			},
+		}
+		input := &req{
+			method: "POST",
+			body:   []byte(`{"text":"gamma delta zeta"}`),
+		}
+		live := destination{host: "svc.local:80"}
+		// Inside a test: closest-text choice puts m2 (2 shared words) ahead of m1 (0).
+		inside := preferHigherTextOverlapInTopTier(context.Background(), nil, input, live, []*models.Mock{m1, m2}, nil, strictNoise{})
+		if len(inside) != 1 || inside[0] != m2 {
+			t.Fatalf("inside test expected closest-text m2, got %v", inside)
+		}
+		// Outside a test: closest-text choice must not run; recorded order stays [m1, m2].
+		outCtx := withOutsideTest(context.Background(), true)
+		outside := preferHigherTextOverlapInTopTier(outCtx, nil, input, live, []*models.Mock{m1, m2}, nil, strictNoise{})
+		if len(outside) != 2 || outside[0] != m1 || outside[1] != m2 {
+			t.Fatalf("outside test must preserve recorded order [m1, m2], got %v", outside)
 		}
 	})
 }

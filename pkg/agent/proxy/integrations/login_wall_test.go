@@ -916,6 +916,51 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 			mkHTTP("pina-2", "POST", "https://"+host+"/pos/login", "", `{"account":"store-12","pin":"5678"}`, "sid=pina2; Path=/"),
 			mkHTTPAuth("otpb-1", "https://"+host+"/mfa/verify", "Basic dGlsbDpwdw==", `{"otp":"111111","trustDevice":true}`, "sid=otpb1; Path=/"),
 			mkHTTPAuth("otpb-2", "https://"+host+"/mfa/verify", "Basic dGlsbDpwdw==", `{"otp":"222222","trustDevice":true}`, "sid=otpb2; Path=/"),
+			// One-time MFA codes (totp/mfaCode) with Basic, service JWT, or shared store account MUST NOT merge
+			mkHTTPAuth("totpb-1", "https://"+host+"/mfa/verify", "Basic dGlsbDpwdw==", `{"totp":"111111","trustDevice":true}`, "sid=totpb1; Path=/"),
+			mkHTTPAuth("totpb-2", "https://"+host+"/mfa/verify", "Basic dGlsbDpwdw==", `{"totp":"222222","trustDevice":true}`, "sid=totpb2; Path=/"),
+			mkHTTPAuth("mfaj-1", "https://"+host+"/mfa/verify", "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzdmMtYXBwIn0.sig", `{"mfaCode":"111111"}`, "sid=mfaj1; Path=/"),
+			mkHTTPAuth("mfaj-2", "https://"+host+"/mfa/verify", "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzdmMtYXBwIn0.sig", `{"mfaCode":"222222"}`, "sid=mfaj2; Path=/"),
+			mkHTTP("totpa-1", "POST", "https://"+host+"/mfa/verify", "", `{"account":"store-12","totp":"111111"}`, "sid=totpa1; Path=/"),
+			mkHTTP("totpa-2", "POST", "https://"+host+"/mfa/verify", "", `{"account":"store-12","totp":"222222"}`, "sid=totpa2; Path=/"),
+			// Shared client_id / nested account.id / tenant.id with OTP/TOTP/SAML MUST NOT merge;
+			// inline GraphQL login with variables.tenant.id keeps distinct query hashes;
+			// POST /2fa/verify with Cookie + totp MUST NOT link as cookie renewal
+			mkHTTP("cidotp-1", "POST", "https://"+host+"/mfa/verify", "", `{"client_id":"web-app","otp":"111111"}`, "sid=cidotp1; Path=/"),
+			mkHTTP("cidotp-2", "POST", "https://"+host+"/mfa/verify", "", `{"client_id":"web-app","otp":"222222"}`, "sid=cidotp2; Path=/"),
+			mkHTTP("accid-1", "POST", "https://"+host+"/mfa/verify", "", `{"account":{"id":"store-12"},"totp":"111111"}`, "sid=accid1; Path=/"),
+			mkHTTP("accid-2", "POST", "https://"+host+"/mfa/verify", "", `{"account":{"id":"store-12"},"totp":"222222"}`, "sid=accid2; Path=/"),
+			mkHTTP("tenid-1", "POST", "https://"+host+"/mfa/verify", "", `{"tenant":{"id":"acme"},"otp":"111111"}`, "sid=tenid1; Path=/"),
+			mkHTTP("tenid-2", "POST", "https://"+host+"/mfa/verify", "", `{"tenant":{"id":"acme"},"otp":"222222"}`, "sid=tenid2; Path=/"),
+			mkHTTP("gqlt-1", "POST", "https://"+host+"/graphql", "", `{"query":"mutation { login(user: \"alice\", pass: \"p1\") { ok } }","variables":{"tenant":{"id":"acme"}}}`, "sid=gqlt1; Path=/"),
+			mkHTTP("gqlt-2", "POST", "https://"+host+"/graphql", "", `{"query":"mutation { login(user: \"bob\", pass: \"p2\") { ok } }","variables":{"tenant":{"id":"acme"}}}`, "sid=gqlt2; Path=/"),
+			mkHTTP("2fa-totp", "POST", "https://"+host+"/2fa/verify", "sid=totpalice", `{"totp":"222222"}`, "sid=totpbob; Path=/"),
+			// Static secret logins (clientId+clientSecret, apiKey, inline GraphQL, XML Login.asmx), nested data.id,
+			// password+rotating passcode, empty otp+Basic, JSON-RPC params.id, form terminal[id]+pin
+			mkHTTP("cid-1", "POST", "https://"+host+"/api/login", "", `{"clientId":"svc","clientSecret":"x"}`, "sid=cid1; Path=/"),
+			mkHTTP("cid-2", "POST", "https://"+host+"/api/login", "", `{"clientId":"svc","clientSecret":"x"}`, "sid=cid2; Path=/"),
+			mkHTTP("cid-b", "POST", "https://"+host+"/api/login", "", `{"clientId":"other","clientSecret":"y"}`, "sid=cidb; Path=/"),
+			mkHTTP("ak-1", "POST", "https://"+host+"/authenticate", "", `{"apiKey":"svc-key-1"}`, "sid=ak1; Path=/"),
+			mkHTTP("ak-2", "POST", "https://"+host+"/authenticate", "", `{"apiKey":"svc-key-1"}`, "sid=ak2; Path=/"),
+			mkHTTP("ak-b", "POST", "https://"+host+"/authenticate", "", `{"apiKey":"other-key-2"}`, "sid=akb; Path=/"),
+			mkHTTP("gql-1", "POST", "https://"+host+"/graphql", "", `{"query":"mutation { loginWithCookies(input: {login: \"svc\", password: \"pw\"}) { status } }"}`, "sid=gql1; Path=/"),
+			mkHTTP("gql-2", "POST", "https://"+host+"/graphql", "", `{"query":"mutation { loginWithCookies(input: {login: \"svc\", password: \"pw\"}) { status } }"}`, "sid=gql2; Path=/"),
+			mkHTTP("gql-b", "POST", "https://"+host+"/graphql", "", `{"query":"mutation { loginWithCookies(input: {login: \"bob\", password: \"pw2\"}) { status } }"}`, "sid=gqlb; Path=/"),
+			mkHTTP("xml-1", "POST", "https://"+host+"/Login.asmx", "", `<Login><Username>svc</Username><Password>pw</Password></Login>`, "sid=xml1; Path=/"),
+			mkHTTP("xml-2", "POST", "https://"+host+"/Login.asmx", "", `<Login><Username>svc</Username><Password>pw</Password></Login>`, "sid=xml2; Path=/"),
+			mkHTTP("xml-b", "POST", "https://"+host+"/Login.asmx", "", `<Login><Username>bob</Username><Password>pw2</Password></Login>`, "sid=xmlb; Path=/"),
+			mkHTTP("did-1", "POST", "https://"+host+"/login", "", `{"data":{"id":"svc","password":"pw"}}`, "sid=did1; Path=/"),
+			mkHTTP("did-2", "POST", "https://"+host+"/login", "", `{"data":{"id":"svc","password":"pw"}}`, "sid=did2; Path=/"),
+			mkHTTP("pwdpc-1", "POST", "https://"+host+"/login", "", `{"username":"svc","password":"pw","passcode":"111111"}`, "sid=pwdpc1; Path=/"),
+			mkHTTP("pwdpc-2", "POST", "https://"+host+"/login", "", `{"username":"svc","password":"pw","passcode":"222222"}`, "sid=pwdpc2; Path=/"),
+			mkHTTPAuth("eotp-1", "https://"+host+"/login", "Basic c3ZjOnB3", `{"otp":""}`, "sid=eotp1; Path=/"),
+			mkHTTPAuth("eotp-2", "https://"+host+"/login", "Basic c3ZjOnB3", `{"otp":""}`, "sid=eotp2; Path=/"),
+			mkHTTP("jrpc-1", "POST", "https://"+host+"/login", "", `{"jsonrpc":"2.0","id":1,"method":"auth.login","params":{"id":"svc","password":"pw"}}`, "sid=jrpc1; Path=/"),
+			mkHTTP("jrpc-2", "POST", "https://"+host+"/login", "", `{"jsonrpc":"2.0","id":2,"method":"auth.login","params":{"id":"svc","password":"pw"}}`, "sid=jrpc2; Path=/"),
+			mkHTTP("ftid-1", "POST", "https://"+host+"/pos/login", "", "terminal[id]=T1&pin=1234", "sid=ftid1; Path=/"),
+			mkHTTP("ftid-2", "POST", "https://"+host+"/pos/login", "", "terminal[id]=T1&pin=5678", "sid=ftid2; Path=/"),
+			// MSAL grant_type=client_credentials on /oauth2/v2.0/token rolls fpc cookie cleanly as a renewal (not a login switch)
+			mkHTTP("msal-1", "POST", "https://"+host+"/t1/oauth2/v2.0/token", "fpc=fpc1", "grant_type=client_credentials&client_id=svc&client_secret=x&scope=graph", "fpc=fpc2; Path=/"),
 		}
 		mmCL := proxy.NewMockManager(nil, nil, zap.NewNop())
 		defer mmCL.Close()
@@ -944,13 +989,41 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 			t.Error("Ory Kratos identifier same-user login MUST link")
 		}
 		for _, pair := range [][3]string{
+			{"client_id_same", "sid=cid1", "sid=cid2"},
+			{"api_key_same", "sid=ak1", "sid=ak2"},
+			{"graphql_inline_same", "sid=gql1", "sid=gql2"},
+			{"xml_login_same", "sid=xml1", "sid=xml2"},
+			{"nested_data_id_same", "sid=did1", "sid=did2"},
+			{"password_plus_passcode_same", "sid=pwdpc1", "sid=pwdpc2"},
+			{"empty_otp_basic_same", "sid=eotp1", "sid=eotp2"},
+			{"jsonrpc_params_id_same", "sid=jrpc1", "sid=jrpc2"},
+			{"msal_client_credentials_fpc", "fpc=fpc1", "fpc=fpc2"},
+		} {
+			if !idxCL.SameCookieLogin(host, pair[1], pair[2]) {
+				t.Errorf("%s: same service/user login MUST link (%s vs %s)", pair[0], pair[1], pair[2])
+			}
+		}
+		for _, pair := range [][3]string{
 			{"id_ann_bob", "sid=idann", "sid=idbob"},
 			{"pos_terminal_pin", "sid=pos1", "sid=pos2"},
 			{"pos_nested_terminal_id_pin", "sid=tid1", "sid=tid2"},
+			{"pos_form_terminal_id_pin", "sid=ftid1", "sid=ftid2"},
 			{"pos_basic_two_pins", "sid=pinb1", "sid=pinb2"},
 			{"pos_account_two_pins", "sid=pina1", "sid=pina2"},
 			{"mfa_basic_otp", "sid=otpb1", "sid=otpb2"},
+			{"mfa_basic_totp", "sid=totpb1", "sid=totpb2"},
+			{"mfa_jwt_mfacode", "sid=mfaj1", "sid=mfaj2"},
+			{"mfa_account_totp", "sid=totpa1", "sid=totpa2"},
+			{"mfa_client_id_otp", "sid=cidotp1", "sid=cidotp2"},
+			{"mfa_nested_account_id_totp", "sid=accid1", "sid=accid2"},
+			{"mfa_nested_tenant_id_otp", "sid=tenid1", "sid=tenid2"},
+			{"graphql_inline_variables_tenant_id_diff", "sid=gqlt1", "sid=gqlt2"},
+			{"2fa_verify_totp_cookie_switch", "sid=totpalice", "sid=totpbob"},
 			{"mfa_otp_trust", "sid=mfa1", "sid=mfa2"},
+			{"client_id_diff", "sid=cid1", "sid=cidb"},
+			{"api_key_diff", "sid=ak1", "sid=akb"},
+			{"graphql_inline_diff", "sid=gql1", "sid=gqlb"},
+			{"xml_login_diff", "sid=xml1", "sid=xmlb"},
 			{"saml_relaystate", "sid=saml1", "sid=saml2"},
 			{"basic_remember", "sid=bann", "sid=bbob"},
 			{"big_tenant_64bit", "sid=big1", "sid=big2"},

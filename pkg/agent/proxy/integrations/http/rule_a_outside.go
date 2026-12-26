@@ -1,0 +1,1157 @@
+package http
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/envrewrite"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+// filterSameRecordedBody returns the subset of fits whose recorded request body
+// is byte-equal to chosen's recorded request body, preserving slice order.
+func filterSameRecordedBody(fits []*models.Mock, chosen *models.Mock) []*models.Mock {
+	if len(fits) <= 1 || chosen == nil || chosen.Spec.HTTPReq == nil {
+		return fits
+	}
+	want := recordedBody(chosen.Spec.HTTPReq)
+	out := make([]*models.Mock, 0, len(fits))
+	for _, m := range fits {
+		if m != nil && m.Spec.HTTPReq != nil && bytes.Equal(recordedBody(m.Spec.HTTPReq), want) {
+			out = append(out, m)
+		}
+	}
+	if len(out) == 0 {
+		return []*models.Mock{chosen}
+	}
+	return out
+}
+
+// byteEqualBodyMatches returns all mocks in schemaMatched whose recorded body
+// is byte-equal to body, preserving candidate order.
+func (h *HTTP) byteEqualBodyMatches(body []byte, schemaMatched []*models.Mock) []*models.Mock {
+	var out []*models.Mock
+	for _, mock := range schemaMatched {
+		if mock == nil || mock.Spec.HTTPReq == nil {
+			continue
+		}
+		if bytes.Equal(recordedBody(mock.Spec.HTTPReq), body) {
+			out = append(out, mock)
+		}
+	}
+	return out
+}
+
+// isHTTPOutsideTestAnyMode reports whether db is outside every open test
+// regardless of KEPLOY_PROVEN so outside second look's non-consuming second look applies in
+// both shipped-default and KEPLOY_PROVEN=1 modes.
+func (h *HTTP) isHTTPOutsideTestAnyMode(db, base integrations.MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	if t, ok := db.(integrations.TrackerAheadTeller); ok && t.TrackerAhead() {
+		return false
+	}
+	if v, ok := db.(integrations.OutsideTestViewer); ok {
+		if outside, decided := v.OutsideTestView(); decided {
+			return outside
+		}
+	}
+	if sv, exact := integrations.SequenceViewOf(db); exact {
+		return sv.Test == ""
+	}
+	if entry := h.outsidePoolIx.lookup(base, db); entry != nil {
+		return entry.ok
+	}
+	return false
+}
+
+func hashOutsideExactContent(method, normPath string, cleanQ map[string]string, body []byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(method))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(normPath))
+	_, _ = h.Write([]byte{0})
+	if len(cleanQ) > 0 {
+		keys := make([]string, 0, len(cleanQ))
+		for k := range cleanQ {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			_, _ = h.Write([]byte(k))
+			_, _ = h.Write([]byte{'='})
+			_, _ = h.Write([]byte(cleanQ[k]))
+			_, _ = h.Write([]byte{0})
+		}
+	}
+	_, _ = h.Write([]byte{1})
+	_, _ = h.Write(body)
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func outsideExactContentKeyFromMock(m *models.Mock, normPath string) [32]byte {
+	var cleanQ map[string]string
+	r := m.Spec.HTTPReq
+	if len(r.URLParams) > 0 {
+		cleanQ = make(map[string]string, len(r.URLParams))
+		for k, v := range r.URLParams {
+			if strings.HasPrefix(strings.ToLower(k), "keploy") {
+				continue
+			}
+			cleanQ[k] = v
+		}
+	} else if u, err := url.Parse(r.URL); err == nil {
+		uq := u.Query()
+		if len(uq) > 0 {
+			cleanQ = make(map[string]string, len(uq))
+			for k, vs := range uq {
+				if strings.HasPrefix(strings.ToLower(k), "keploy") {
+					continue
+				}
+				cleanQ[k] = strings.Join(vs, ", ")
+			}
+		}
+	}
+	return hashOutsideExactContent(string(r.Method), normPath, cleanQ, recordedBody(r))
+}
+
+func outsideExactContentKey(method, normPath string, liveQuery url.Values, body []byte) [32]byte {
+	var cleanQ map[string]string
+	if len(liveQuery) > 0 {
+		cleanQ = make(map[string]string, len(liveQuery))
+		for k, vs := range liveQuery {
+			if strings.HasPrefix(strings.ToLower(k), "keploy") {
+				continue
+			}
+			cleanQ[k] = strings.Join(vs, ", ")
+		}
+	}
+	return hashOutsideExactContent(method, normPath, cleanQ, body)
+}
+
+// findAllExactHTTPMatchesInRecordedSet looks up every exact byte-equal HTTP
+// recording (same method, path, query, compatible host, and byte-equal body,
+// including marked fields) in the immutable recorded set. When mockDb tracks
+// recorded-set generations, it consults the per-set exactSetSnapshot index
+// (O(1) on miss, targeted loads on hit) so changed outside writes never scan
+// the whole set per call.
+func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *req, live destination) []*models.Mock {
+	if mockDb == nil || input == nil || input.url == nil {
+		return nil
+	}
+	livePath := normalizeExactPath(input.url.Path)
+	liveQuery := input.url.Query()
+	var matches []*models.Mock
+	seenMatch := make(map[string]struct{}, 4)
+	consider := func(rm *models.Mock) {
+		if rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(rm) {
+			return
+		}
+		if rm.Name != "" {
+			if _, dup := seenMatch[rm.Name]; dup {
+				return
+			}
+		}
+		if string(rm.Spec.HTTPReq.Method) != input.method {
+			return
+		}
+		rmPath, okP := recordedURLPath(rm.Spec.HTTPReq.URL)
+		if !okP || normalizeExactPath(rmPath) != livePath {
+			return
+		}
+		if outsideWriteHostTier(live, rm, true) > 1 {
+			return
+		}
+		if !bytes.Equal(recordedBody(rm.Spec.HTTPReq), input.body) {
+			return
+		}
+		if !recordedQueryEqual(rm.Spec.HTTPReq.URL, rm.Spec.HTTPReq.URLParams, liveQuery) {
+			return
+		}
+		if rm.Name != "" {
+			seenMatch[rm.Name] = struct{}{}
+		}
+		matches = append(matches, rm)
+	}
+
+	routeKey := input.method + "\x00" + livePath
+	if _, snap, ok := (&HTTP{}).getOrBuildExactSetSnapshotForNoise(mockDb, strictNoise{}, ""); ok && snap != nil && snap.readErr == nil && (snap.coversDisk || snap.allRangeErr == nil) {
+		if _, needsFallback := snap.outsideExactFallbackRoutes[routeKey]; !needsFallback {
+			ck := outsideExactContentKey(input.method, livePath, liveQuery, input.body)
+			names := snap.byOutsideExactContent[ck]
+			if len(names) == 0 {
+				return nil
+			}
+			remaining := make(map[string]struct{}, len(names))
+			for _, name := range names {
+				if name != "" {
+					remaining[name] = struct{}{}
+				}
+			}
+			target := strings.Join(input.header.Values(amzTargetHeader), ",")
+			reqKeys := RequestKeysOf(input.method, input.url.Path, target, false)
+			if len(remaining) > 0 {
+				if set, okCC := integrations.ColdCacheReadPool(mockDb, models.HTTP, reqKeys); okCC && len(set.Candidates) > 0 {
+					set.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+						if _, want := remaining[c.Name]; !want {
+							return true
+						}
+						delete(remaining, c.Name)
+						if rm, loadErr := c.Load(); loadErr == nil {
+							consider(rm)
+						}
+						return len(remaining) > 0
+					})
+				}
+			}
+			if len(remaining) > 0 {
+				if r, okR := mockDb.(integrations.StagedRecordingReader); okR {
+					_ = r.RangeStagedRecordings(models.HTTP, reqKeys, func(rm *models.Mock) bool {
+						if rm == nil {
+							return true
+						}
+						if _, want := remaining[rm.Name]; !want {
+							return true
+						}
+						delete(remaining, rm.Name)
+						consider(rm)
+						return len(remaining) > 0
+					})
+				}
+			}
+			if len(remaining) > 0 {
+				whole, rErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+					if _, want := remaining[name]; !want {
+						return true
+					}
+					delete(remaining, name)
+					if rm, loadErr := load(); loadErr == nil {
+						consider(rm)
+					}
+					return len(remaining) > 0
+				})
+				if rErr == nil && !whole && len(remaining) > 0 {
+					_, _ = integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+						if _, want := remaining[name]; !want {
+							return true
+						}
+						delete(remaining, name)
+						if rm, loadErr := load(); loadErr == nil {
+							consider(rm)
+						}
+						return len(remaining) > 0
+					})
+				}
+			}
+			if len(matches) > 1 {
+				sort.SliceStable(matches, func(i, j int) bool {
+					return recordedBefore(matches[i], matches[j])
+				})
+			}
+			return matches
+		}
+	}
+
+	check := func(_ string, load func() (*models.Mock, error)) bool {
+		rm, err := load()
+		if err != nil {
+			return true
+		}
+		consider(rm)
+		return true
+	}
+	if okRec, errRec := integrations.RangeRecordedSet(mockDb, models.HTTP, check); errRec != nil || !okRec {
+		_, _ = integrations.RangeAllRecordedSet(mockDb, check)
+	}
+	if len(matches) > 1 {
+		sort.SliceStable(matches, func(i, j int) bool {
+			return recordedBefore(matches[i], matches[j])
+		})
+	}
+	return matches
+}
+
+// findExactHTTPMatchInRecordedSet scans the full immutable recorded set for an
+// exact byte-equal HTTP recording (same method, path, query, compatible host,
+// and byte-equal body).
+func findExactHTTPMatchInRecordedSet(mockDb integrations.MockMemDb, input *req, live destination) (bool, *models.Mock) {
+	matches := findAllExactHTTPMatchesInRecordedSet(mockDb, input, live)
+	if len(matches) == 0 {
+		return false, nil
+	}
+	return true, matches[0]
+}
+
+// exactHTTPHeadersMatch reports whether every non-ephemeral recorded header on
+// m matches input.header verbatim (including any noise-marked header).
+func exactHTTPHeadersMatch(input *req, m *models.Mock) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	for hk, rv := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || lk == "user-agent" || lk == "accept-encoding" || lk == "connection" || isOutsideLoginEphemeralHeader(lk) {
+			continue
+		}
+		lvs := input.header.Values(hk)
+		if len(lvs) == 0 {
+			for lkIn, vs := range input.header {
+				if strings.EqualFold(lkIn, hk) {
+					lvs = vs
+					break
+				}
+			}
+		}
+		if strings.Join(lvs, ", ") != rv {
+			return false
+		}
+	}
+	return true
+}
+
+func exactPathQueryBodyMatches(input *req, pool []*models.Mock) []*models.Mock {
+	if input == nil || input.url == nil || len(pool) == 0 {
+		return nil
+	}
+	livePath := normalizeExactPath(input.url.Path)
+	liveQuery := input.url.Query()
+	var exactAll []*models.Mock
+	var exactHdr []*models.Mock
+	for _, m := range pool {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		mp, okP := recordedURLPath(m.Spec.HTTPReq.URL)
+		if !okP || normalizeExactPath(mp) != livePath {
+			continue
+		}
+		if !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
+			continue
+		}
+		if !recordedQueryEqual(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams, liveQuery) {
+			continue
+		}
+		exactAll = append(exactAll, m)
+		if exactHTTPHeadersMatch(input, m) {
+			exactHdr = append(exactHdr, m)
+		}
+	}
+	if len(exactHdr) > 0 {
+		return exactHdr
+	}
+	return exactAll
+}
+
+func recordedQueryEqual(rawURL string, urlParams map[string]string, liveQuery url.Values) bool {
+	if len(urlParams) == 0 && len(liveQuery) == 0 {
+		if u, err := url.Parse(rawURL); err == nil && len(u.Query()) == 0 {
+			return true
+		}
+	}
+	recQ := url.Values{}
+	if len(urlParams) > 0 {
+		for k, v := range urlParams {
+			if strings.HasPrefix(strings.ToLower(k), "keploy") {
+				continue
+			}
+			recQ.Set(k, v)
+		}
+	} else if u, err := url.Parse(rawURL); err == nil {
+		for k, vs := range u.Query() {
+			if strings.HasPrefix(strings.ToLower(k), "keploy") {
+				continue
+			}
+			recQ[k] = vs
+		}
+	}
+	liveClean := url.Values{}
+	for k, vs := range liveQuery {
+		if strings.HasPrefix(strings.ToLower(k), "keploy") {
+			continue
+		}
+		liveClean[k] = vs
+	}
+	if len(recQ) != len(liveClean) {
+		return false
+	}
+	for k, lv := range liveClean {
+		rv, ok := recQ[k]
+		if !ok || strings.Join(rv, ", ") != strings.Join(lv, ", ") {
+			return false
+		}
+	}
+	return true
+}
+
+// outsideRuleAQueryValuesOK enforces outside second look on outside-of-test second-look
+// candidates: query parameter keys must match, and each differing query value
+// is accepted only when it is a date/time token or same-class dynamic/app-made
+// value (matching v3.13.23, which refuses changed query words like ?env=ci
+// against ?env=prod outside a test).
+func outsideRuleAQueryValuesOK(mockDb integrations.MockMemDb, input *req, m *models.Mock) bool {
+	if input == nil || input.url == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	liveQ := cleanNonKeployQuery(input.url.Query())
+	recQ := recordedCleanQuery(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams)
+	if len(recQ) != len(liveQ) {
+		return false
+	}
+	for k, lvs := range liveQ {
+		rvs, ok := recQ[k]
+		if !ok {
+			return false
+		}
+		rv := strings.Join(rvs, ", ")
+		lv := strings.Join(lvs, ", ")
+		if rv == lv {
+			continue
+		}
+		if isClockDateOrTimeToken(rv) && isClockDateOrTimeToken(lv) {
+			continue
+		}
+		if v, isCal := matchHTTPDatedPathSegment(rv, lv, dynamicval.Options{
+			RecordedAt: recordedTimestampOf(m),
+			Now:        integrations.AppClockNow(mockDb, time.Now()),
+		}); isCal && v != dynamicval.VerdictDifferent {
+			continue
+		}
+		if rc := queryValueTypeClass(rv); rc != "" && rc == queryValueTypeClass(lv) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func cleanNonKeployQuery(q url.Values) url.Values {
+	out := make(url.Values, len(q))
+	for k, vs := range q {
+		if strings.HasPrefix(strings.ToLower(k), "keploy") {
+			continue
+		}
+		out[k] = vs
+	}
+	return out
+}
+
+func recordedCleanQuery(rawURL string, urlParams map[string]string) url.Values {
+	out := url.Values{}
+	if len(urlParams) > 0 {
+		for k, v := range urlParams {
+			if strings.HasPrefix(strings.ToLower(k), "keploy") {
+				continue
+			}
+			out.Set(k, v)
+		}
+		return out
+	}
+	if u, err := url.Parse(rawURL); err == nil {
+		for k, vs := range u.Query() {
+			if strings.HasPrefix(strings.ToLower(k), "keploy") {
+				continue
+			}
+			out[k] = vs
+		}
+	}
+	return out
+}
+
+func hasAnyHeaderURLUserinfoMismatch(input *req, m *models.Mock, n strictNoise) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	var (
+		k     strictKnown
+		kInit bool
+	)
+	for hk, rv := range m.Spec.HTTPReq.Header {
+		if !hasHeaderURLUserinfo(rv) {
+			continue
+		}
+		lvs := input.header.Values(hk)
+		if len(lvs) == 0 {
+			for lk, vs := range input.header {
+				if strings.EqualFold(lk, hk) {
+					lvs = vs
+					break
+				}
+			}
+		}
+		if len(lvs) == 0 {
+			return true
+		}
+		lv := strings.Join(lvs, ",")
+		if rv == lv {
+			continue
+		}
+		if !kInit {
+			k = newStrictKnown(m, n, nil)
+			kInit = true
+		}
+		if k.headerURLUserinfoMismatch(rv, lv) {
+			return true
+		}
+	}
+	return false
+}
+
+func outsideRuleAWorkloadTokenDiff(m *models.Mock, input *req, d strictField) bool {
+	rv := unquoteStrictDiffVal(d.diff.Expected)
+	lv := unquoteStrictDiffVal(d.diff.Actual)
+	if rv == "" && lv == "" && m != nil && m.Spec.HTTPReq != nil && input != nil && strings.HasPrefix(d.diff.Path, "body.") {
+		key := strings.TrimPrefix(d.diff.Path, "body.")
+		if rf, err := url.ParseQuery(string(recordedBody(m.Spec.HTTPReq))); err == nil {
+			if vs := rf[key]; len(vs) == 1 {
+				rv = vs[0]
+			}
+		}
+		if lf, err := url.ParseQuery(string(input.body)); err == nil {
+			if vs := lf[key]; len(vs) == 1 {
+				lv = vs[0]
+			}
+		}
+	}
+	return models.BothWorkloadTokens(rv, lv)
+}
+
+func outsideRuleAProtectedBodyDiff(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise) bool {
+	if input == nil || m == nil || len(input.body) == 0 {
+		return false
+	}
+	diffs := strictDiff(ctx, input, live, m, n)
+	for _, d := range diffs {
+		if leaf, ok := outsideLoginLeafKey(d.diff.Path); ok {
+			if (isOutsideLoginTokenKey(leaf) && outsideRuleAWorkloadTokenDiff(m, input, d)) ||
+				isOutsideLoginEphemeralSessionKey(leaf) ||
+				leaf == "role" || leaf == "rolearn" || leaf == "role_arn" {
+				continue
+			}
+		}
+		if isOutsideWriteProtectedBodyKey(d.diff.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+// selectOutsideRuleASecondLook implements outside second look outside every open test:
+// after the strict outside choice finds nothing, take a second look using
+// 3.13.23's own selection over visible recordings, enforcing only outside second look's
+// known-other-host/tenant/user wall and Row 118's exact-in-set guard.
+// Candidates already used or belonging to no test are preferred ahead of
+// unspent recordings belonging to a test still to come, and the caller MUST
+// serve the returned mock as a ShallowCopy WITHOUT marking it used or moving
+// any cursor.
+func (h *HTTP) selectOutsideRuleASecondLook(
+	ctx context.Context,
+	input *req,
+	live destination,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	cands []*models.Mock,
+	userBodyNoise map[string][]string,
+) *models.Mock {
+	if input == nil || integrations.MockReplaySession(mockDb) {
+		return nil
+	}
+	if len(models.EnvRewritesOf(ctx)) > 0 && !envrewrite.Active(ctx) {
+		return nil
+	}
+	windows, _ := mockDb.(integrations.TestWindows)
+	pools, _ := mockDb.(integrations.PoolMembership)
+	owner, _ := mockDb.(integrations.TestOwnership)
+	servedTracker := servedInReplayFor(mockDb)
+	liveHostKnown := recordedSetHasDestination(mockDb, cands, live)
+	liveH := buildLiveHeaderLower(input.header)
+	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
+	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
+	namelessPersonPref := livePerson == "" && h.namelessPersonPreferred(input, cands)
+	livePersonKnownInCands := false
+	outsidePersonRank := func(m *models.Mock, prefNameless bool) int {
+		cp := h.cachedMockPerson(m)
+		if livePerson != "" {
+			if cp == livePerson {
+				return 0
+			}
+			if cp == "" {
+				return 1
+			}
+			return 2
+		}
+		if prefNameless && cp != "" {
+			return 1
+		}
+		return 0
+	}
+	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
+	loginWallIdx := integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
+	isLoginHeaderNoise := func(lk string) bool {
+		return n.header[lk] || len(n.headerPats[lk]) > 0
+	}
+	loginHost := live.host
+	if loginHost == "" {
+		loginHost = liveHost(input)
+	}
+
+	var readableLoginGuard *outsideWriteReadableLoginGuard
+	ensureLoginGuard := func() *outsideWriteReadableLoginGuard {
+		if readableLoginGuard == nil {
+			readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, loginWallIdx, oneLoginTr)
+		}
+		return readableLoginGuard
+	}
+	passesRouteAndAuthWall := func(m *models.Mock) bool {
+		if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) {
+			return false
+		}
+		if string(m.Spec.HTTPReq.Method) != input.method {
+			return false
+		}
+		// outside second look guard (c) + INBOX 12:59 (1): same path (modulo dated or
+		// dynamic ID segments; never another static word in the path), and
+		// query values equal apart from dates, app-made tokens, or "ONLY ONE
+		// VALUE" exception (1 distinct recorded value at that query key and
+		// live value not known elsewhere).
+		if input.url != nil {
+			mp, okP := recordedURLPath(m.Spec.HTTPReq.URL)
+			if !okP {
+				return false
+			}
+			if normalizeExactPath(mp) != normalizeExactPath(input.url.Path) &&
+				!pathMatchesModuloDynamicSegmentsWithOpts(mp, input.url.Path, dynamicval.Options{
+					RecordedAt: recordedTimestampOf(m),
+					Now:        integrations.AppClockNow(mockDb, time.Now()),
+				}) {
+				return false
+			}
+			if !outsideRuleAQueryValuesOK(mockDb, input, m) {
+				return false
+			}
+		}
+		if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
+			return false
+		}
+		if !outsideWriteTenantHeadersMatch(input, m, n) && ensureLoginGuard().blocksDiffTenant(input, m, n) {
+			return false
+		}
+		lr, _ := outsideWriteLoginRank(input, m, n)
+		if lr >= 2 {
+			if ensureLoginGuard().blocksDiffReadable(m) {
+				return false
+			}
+		}
+		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
+			return false
+		}
+		if oneLoginTr != nil && !anyFitHasExactLogin([]*models.Mock{m}, liveH) &&
+			oneLoginTr.hasSeenRecordedLoginLive(loginHost, liveH, m, loginWallIdx, isLoginHeaderNoise) {
+			return false
+		}
+		if hasAnyHeaderURLUserinfoMismatch(input, m, n) {
+			return false
+		}
+		return true
+	}
+
+	passesWall := func(m *models.Mock) bool {
+		if !passesRouteAndAuthWall(m) {
+			return false
+		}
+		if outsideRuleAProtectedBodyDiff(ctx, input, live, m, n) {
+			return false
+		}
+		return true
+	}
+
+	if livePerson != "" {
+		for _, m := range cands {
+			if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) {
+				continue
+			}
+			if string(m.Spec.HTTPReq.Method) != input.method {
+				continue
+			}
+			if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
+				continue
+			}
+			if !outsideWriteTenantHeadersMatch(input, m, n) && ensureLoginGuard().blocksDiffTenant(input, m, n) {
+				continue
+			}
+			if h.cachedMockPerson(m) == livePerson {
+				livePersonKnownInCands = true
+				break
+			}
+		}
+	}
+
+	// Equal in everything including marked fields first, from the whole
+	// recorded set, never from a test that has not begun (except when all
+	// wall-passing visible route candidates share the same plain receipt
+	// answer, in which case serve non-consumingly without touching the future
+	// test's recording). Under explicit exact-serving pools without recorded
+	// time windows (ServeExactPool), stay strictly within the visible pool.
+	var exactAll []*models.Mock
+	if !integrations.ExactServing(mockDb) || integrations.RecordedWindowScheduleOf(mockDb) != nil {
+		exactAll = findAllExactHTTPMatchesInRecordedSet(mockDb, input, live)
+	}
+	if len(exactAll) > 0 {
+		var exactWall []*models.Mock
+		var safeExact []*models.Mock
+		for _, em := range exactAll {
+			if em == nil || !passesWall(em) {
+				continue
+			}
+			if livePerson != "" && livePersonKnownInCands {
+				if cp := h.cachedMockPerson(em); cp != "" && cp != livePerson {
+					continue
+				}
+			}
+			exactWall = append(exactWall, em)
+			if isHTTPOutsideSafeExactMock(mockDb, em) {
+				safeExact = append(safeExact, em)
+			}
+		}
+		if len(safeExact) > 0 {
+			var exactHdr []*models.Mock
+			for _, em := range safeExact {
+				if exactHTTPHeadersMatch(input, em) {
+					exactHdr = append(exactHdr, em)
+				}
+			}
+			chosenExact := safeExact
+			if len(exactHdr) > 0 {
+				chosenExact = exactHdr
+			}
+			namelessExactPref := livePerson == "" && h.namelessPersonPreferred(input, chosenExact)
+			sort.SliceStable(chosenExact, func(i, j int) bool {
+				hi := outsideWriteHostTier(live, chosenExact[i], liveHostKnown)
+				hj := outsideWriteHostTier(live, chosenExact[j], liveHostKnown)
+				if hi != hj {
+					return hi < hj
+				}
+				pi := outsidePersonRank(chosenExact[i], namelessExactPref)
+				pj := outsidePersonRank(chosenExact[j], namelessExactPref)
+				if pi != pj {
+					return pi < pj
+				}
+				li, _ := outsideWriteLoginRank(input, chosenExact[i], n)
+				lj, _ := outsideWriteLoginRank(input, chosenExact[j], n)
+				if li != lj {
+					return li < lj
+				}
+				return recordedBefore(chosenExact[i], chosenExact[j])
+			})
+			isReadOnlyExact := input.method == "GET" || input.method == "HEAD" ||
+				isReadOnlyHTTPMock(chosenExact[0])
+			topExactEnd := 1
+			topExactHost := outsideWriteHostTier(live, chosenExact[0], liveHostKnown)
+			topExactPerson := outsidePersonRank(chosenExact[0], namelessExactPref)
+			for topExactEnd < len(chosenExact) &&
+				outsideWriteHostTier(live, chosenExact[topExactEnd], liveHostKnown) == topExactHost &&
+				outsidePersonRank(chosenExact[topExactEnd], namelessExactPref) == topExactPerson {
+				topExactEnd++
+			}
+			pickedExact := h.ruleAPickForCall(mockDb, chosenExact[:topExactEnd], isReadOnlyExact, servedTracker)
+			if pickedExact == nil && topExactEnd < len(chosenExact) {
+				pickedExact = h.ruleAPickForCall(mockDb, chosenExact[topExactEnd:], isReadOnlyExact, servedTracker)
+			}
+			if pickedExact != nil {
+				h.emitRuleAOutsideNotice(mockDb, input, pickedExact)
+				return pickedExact
+			}
+			return nil
+		}
+		if len(exactWall) > 0 && len(cands) > 0 {
+			receiptPool := make([]*models.Mock, 0, len(cands)+1)
+			receiptPool = append(receiptPool, exactWall[0])
+			for _, cm := range cands {
+				if cm != nil && passesRouteAndAuthWall(cm) {
+					receiptPool = append(receiptPool, cm)
+				}
+			}
+			if len(receiptPool) >= 2 && outsideWritePoolHasPlainReceiptAnswer(receiptPool) {
+				h.emitRuleAOutsideNotice(mockDb, input, exactWall[0])
+				return exactWall[0]
+			}
+		}
+		return nil
+	}
+
+	var safeTier []*models.Mock
+	var testTier []*models.Mock
+	for _, m := range cands {
+		if !passesWall(m) {
+			continue
+		}
+		if livePerson != "" && livePersonKnownInCands {
+			if cp := h.cachedMockPerson(m); cp != "" && cp != livePerson {
+				continue
+			}
+		}
+		usedOrUnowned := outsideMockBelongsToNoTest(m, owner, pools, windows) ||
+			integrations.OutsideUsedBetween(mockDb, m.Name) ||
+			(servedTracker != nil && servedTracker.wasServedInReplay(m.Name))
+		if usedOrUnowned {
+			safeTier = append(safeTier, m)
+		} else {
+			testTier = append(testTier, m)
+		}
+	}
+
+	chosenTier := safeTier
+	if len(chosenTier) == 0 {
+		chosenTier = testTier
+	}
+	if len(chosenTier) == 0 {
+		return nil
+	}
+
+	// Sort by host compatibility, person/login preference, then recorded order.
+	tierNamelessPref := livePerson == "" && (namelessPersonPref || h.namelessPersonPreferred(input, chosenTier))
+	sort.SliceStable(chosenTier, func(i, j int) bool {
+		hi := outsideWriteHostTier(live, chosenTier[i], liveHostKnown)
+		hj := outsideWriteHostTier(live, chosenTier[j], liveHostKnown)
+		if hi != hj {
+			return hi < hj
+		}
+		pi := outsidePersonRank(chosenTier[i], tierNamelessPref)
+		pj := outsidePersonRank(chosenTier[j], tierNamelessPref)
+		if pi != pj {
+			return pi < pj
+		}
+		li, _ := outsideWriteLoginRank(input, chosenTier[i], n)
+		lj, _ := outsideWriteLoginRank(input, chosenTier[j], n)
+		if li != lj {
+			return li < lj
+		}
+		return recordedBefore(chosenTier[i], chosenTier[j])
+	})
+
+	// Enforce released PerformBodyMatch on every JSON body (objects and arrays,
+	// including a single candidate): if the released body-key check finds
+	// nothing, outside second look must miss too.
+	if len(input.body) > 0 && pkg.IsJSON(input.body) {
+		bm, bErr := h.PerformBodyMatch(ctx, chosenTier, input.body)
+		if bErr != nil || len(bm) == 0 {
+			return nil
+		}
+		chosenTier = bm
+	}
+
+	// 3.13.23 selection within the winning tier, advancing through equally-good
+	// candidates via outside second look's non-consuming per-set mark:
+	// READs repeat the last recording (polling: 1,2,3,3,3); used-up WRITEs
+	// with distinct per-call answers (e.g. an ID already given out) refuse,
+	// while single recordings and identical-receipt writes continue to answer.
+	isReadOnlyCall := input.method == "GET" || input.method == "HEAD" ||
+		(len(chosenTier) > 0 && isReadOnlyHTTPMock(chosenTier[0]))
+	pickFromTier := func(tier []*models.Mock) *models.Mock {
+		if len(tier) == 0 {
+			return nil
+		}
+		if exactAllFields := exactPathQueryBodyMatches(input, tier); len(exactAllFields) > 0 {
+			return h.ruleAPickForCall(mockDb, exactAllFields, isReadOnlyCall, servedTracker)
+		}
+		if byteEq := h.byteEqualBodyMatches(input.body, tier); len(byteEq) > 0 {
+			return h.ruleAPickForCall(mockDb, byteEq, isReadOnlyCall, servedTracker)
+		}
+		callBody := callBodyRead{raw: input.body}
+		if sameCall := h.sameCallBodies(tier, callBody.get(), userBodyNoise); len(sameCall) > 0 {
+			return h.ruleAPickForCall(mockDb, sameCall, isReadOnlyCall, servedTracker)
+		}
+		pool := tier
+		if len(pool) == 1 {
+			return h.ruleAPickForCall(mockDb, pool, isReadOnlyCall, servedTracker)
+		}
+		// Filter to candidates not yet served by outside second look's non-consuming
+		// mark first so polling sequences (loading, loading, ready)
+		// advance 1, 2, 3, 3, 3 even when bodies are identical.
+		candPool := pool
+		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+			var unserved []*models.Mock
+			for _, m := range pool {
+				if m == nil || tr.wasRuleAServed(m.Name) {
+					continue
+				}
+				if !isReadOnlyCall && servedTracker != nil && servedTracker.wasServedInReplay(m.Name) {
+					continue
+				}
+				unserved = append(unserved, m)
+			}
+			if len(unserved) > 0 {
+				candPool = unserved
+			} else if isReadOnlyCall || outsideWritePoolHasPlainReceiptAnswer(pool) {
+				candPool = pool[len(pool)-1:]
+			} else {
+				candPool = nil
+			}
+		}
+		if len(candPool) == 0 {
+			return nil
+		}
+		if len(candPool) == 1 {
+			return h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
+		}
+		if okF, fuzzyBest, errF := h.performFuzzyMatch(ctx, candPool, input.body); errF == nil && okF && fuzzyBest != nil {
+			if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+				tr.markRuleAServed(fuzzyBest.Name)
+			}
+			return fuzzyBest
+		}
+		return h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
+	}
+	topTierEnd := 1
+	topHost := outsideWriteHostTier(live, chosenTier[0], liveHostKnown)
+	topPerson := outsidePersonRank(chosenTier[0], tierNamelessPref)
+	for topTierEnd < len(chosenTier) &&
+		outsideWriteHostTier(live, chosenTier[topTierEnd], liveHostKnown) == topHost &&
+		outsidePersonRank(chosenTier[topTierEnd], tierNamelessPref) == topPerson {
+		topTierEnd++
+	}
+	picked := pickFromTier(chosenTier[:topTierEnd])
+	if picked == nil && topTierEnd < len(chosenTier) {
+		picked = pickFromTier(chosenTier[topTierEnd:])
+	}
+	if picked == nil {
+		return nil
+	}
+	h.emitRuleAOutsideNotice(mockDb, input, picked)
+	return h.renderOutsidePickedMock(input, picked)
+}
+
+// renderOutsidePickedMock returns a shallow copy of picked with any matching
+// released request->response correlation bindings rendered onto the copy so
+// repeated start-up writes echo the live request's ID instead of the stale
+// recorded ID.
+func (h *HTTP) renderOutsidePickedMock(input *req, picked *models.Mock) *models.Mock {
+	if picked == nil {
+		return nil
+	}
+	out := picked
+	if picked.HasSpilledResponse() {
+		loaded, err := withResponse(picked)
+		if err != nil || loaded == nil {
+			return nil
+		}
+		out = loaded
+	} else {
+		out = picked.ShallowCopy()
+	}
+	if input != nil && len(input.body) > 0 && len(picked.Spec.Correlations) > 0 {
+		if okC, _, bindings := h.correlationMatch(input.body, []*models.Mock{picked}, true); okC && len(bindings) > 0 {
+			out = renderCorrelations(out, bindings)
+		}
+	}
+	return out
+}
+
+// outsideCandidateMatchesReleasedHeadersAndType applies the released
+// SchemaMatch content-type, body-type, and header-presence checks to a single
+// candidate without mutating any state.
+func (h *HTTP) outsideCandidateMatchesReleasedHeadersAndType(
+	ctx context.Context,
+	input *req,
+	m *models.Mock,
+	db integrations.MockMemDb,
+	headerNoise map[string][]string,
+) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	inputCTValues := input.header.Values("Content-Type")
+	mockCT := m.Spec.HTTPReq.Header["Content-Type"]
+	if len(inputCTValues) > 0 && mockCT != "" {
+		mockMediaTypes := parseMediaTypes(mockCT)
+		inputMediaTypes := parseMediaTypes(strings.Join(inputCTValues, ","))
+		if mediaTypesRefused(mockMediaTypes, inputMediaTypes) {
+			return false
+		}
+	}
+	var reqBodyType models.BodyType
+	reqBodyTypeRead := false
+	if !h.matchMockBodyType(m, input.body, &reqBodyType, &reqBodyTypeRead) {
+		return false
+	}
+	absentNames := integrations.AbsentNamesFor(db)
+	absentBucket := absentHeaderBucketFrom(ctx)
+	absentVerdict := integrations.AbsentVerdictFor(db, m)
+	host := liveHost(input)
+	ok, _ := h.headersContainKeysWithAbsentCtx(ctx, m.Spec.HTTPReq.Header, input.header, headerNoise, m.Spec.Metadata, absentVerdict, absentNames, absentBucket, host)
+	return ok
+}
+
+func (h *HTTP) emitRuleAOutsideNotice(mockDb integrations.MockMemDb, input *req, picked *models.Mock) {
+	if pairsTracker := h.headerPreferencePairsFor(mockDb); pairsTracker != nil && h.Logger != nil {
+		shapeKey := "outside_rule_a:" + noticeRouteKey(input, picked)
+		if pairsTracker.EmitNoticeOnce(shapeKey) {
+			h.Logger.Info("HTTP replay notice: outside-of-test call answered by non-consuming second look (reported once per call shape; values omitted)",
+				zap.String("route", noticeRouteKey(input, picked)))
+		}
+	}
+}
+
+// selectOutsideRuleASecondLookFromStore gathers 3.13.23-visible HTTP mocks
+// from db after a strict miss outside every open test (e.g. under
+// KEPLOY_PROVEN=1) and runs selectOutsideRuleASecondLook without consuming
+// any recording or moving any cursor.
+func (h *HTTP) selectOutsideRuleASecondLookFromStore(
+	ctx context.Context,
+	input *req,
+	live destination,
+	db integrations.MockMemDb,
+	n strictNoise,
+	headerNoise map[string][]string,
+	userBodyNoise map[string][]string,
+	urlNoise []string,
+	autoURLDynamic bool,
+) *models.Mock {
+	if db == nil || input == nil || input.url == nil || integrations.MockReplaySession(db) {
+		return nil
+	}
+	var raw []*models.Mock
+	seen := make(map[string]struct{}, 32)
+	addMock := func(m *models.Mock) {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) {
+			return
+		}
+		if string(m.Spec.HTTPReq.Method) != input.method {
+			return
+		}
+		if m.Name != "" {
+			if _, dup := seen[m.Name]; dup {
+				return
+			}
+			seen[m.Name] = struct{}{}
+		}
+		raw = append(raw, m)
+	}
+	if pool, _, okOT := integrations.OutsideTestPool(db, models.HTTP); okOT {
+		for _, m := range pool {
+			addMock(m)
+		}
+	}
+	allowDiskStream := !integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil
+	if allowDiskStream {
+		if sess, err := db.GetSessionMocks(); err == nil {
+			for _, m := range sess {
+				addMock(m)
+			}
+		}
+		if ptm, ok := db.(interface {
+			GetPerTestMocksInWindow() ([]*models.Mock, error)
+		}); ok {
+			if pt, err := ptm.GetPerTestMocksInWindow(); err == nil {
+				for _, m := range pt {
+					addMock(m)
+				}
+			}
+		}
+	}
+	laxCtx := withExactMatching(withOutsideTest(context.WithValue(ctx, storeKey{}, db), true), false)
+	var cands []*models.Mock
+	if len(raw) > 0 {
+		var err error
+		cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, false)
+		if err != nil {
+			return nil
+		}
+		if len(cands) == 0 && autoURLDynamic {
+			cands, err = h.SchemaMatch(laxCtx, input, raw, headerNoise, urlNoise, true)
+			if err != nil {
+				return nil
+			}
+		}
+	}
+	// If resident pool/session candidates yielded no match (including when 1+
+	// other boot HTTP calls are staged while this call was recorded inside a
+	// test on disk), stream the recorded HTTP set one entry at a time, keeping
+	// only path-compatible recordings.
+	if len(cands) == 0 && allowDiskStream {
+		liveNorm := idKey(input.method, input.url.Path)
+		liveExact := normalizeExactPath(input.url.Path)
+		var diskRaw []*models.Mock
+		_, rangeErr := integrations.RangeRecordedSet(db, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+			if name != "" {
+				if _, dup := seen[name]; dup {
+					return true
+				}
+			}
+			m, err := load()
+			if err != nil || m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) {
+				return true
+			}
+			if string(m.Spec.HTTPReq.Method) != input.method {
+				return true
+			}
+			mp, okP := recordedURLPath(m.Spec.HTTPReq.URL)
+			if !okP || (normalizeExactPath(mp) != liveExact && (!autoURLDynamic || idKey(input.method, mp) != liveNorm)) {
+				return true
+			}
+			if m.Name != "" {
+				if _, dup := seen[m.Name]; dup {
+					return true
+				}
+				seen[m.Name] = struct{}{}
+			}
+			diskRaw = append(diskRaw, m)
+			raw = append(raw, m)
+			return true
+		})
+		if rangeErr != nil && h.Logger != nil {
+			h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(rangeErr))
+		}
+		if len(diskRaw) > 0 {
+			var err error
+			cands, err = h.SchemaMatch(laxCtx, input, diskRaw, headerNoise, urlNoise, false)
+			if err != nil {
+				return nil
+			}
+			if len(cands) == 0 && autoURLDynamic {
+				cands, err = h.SchemaMatch(laxCtx, input, diskRaw, headerNoise, urlNoise, true)
+				if err != nil {
+					return nil
+				}
+			}
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	// If SchemaMatch found no dated/id match (e.g. a dated path with empty clock
+	// or extra query param drift), still allow exact check via empty cands.
+	if len(cands) == 0 {
+		// Include same-path (exact or dated/id-normalized) candidates ONLY when
+		// they still pass released SchemaMatch content-type, body-type, and
+		// header-presence checks (so query-value drift and dated paths still
+		// reach the second look while missing headers or wrong content-types
+		// always miss just as released SchemaMatch does).
+		liveNorm := idKey(input.method, input.url.Path)
+		liveExact := normalizeExactPath(input.url.Path)
+		for _, m := range raw {
+			if !h.outsideCandidateMatchesReleasedHeadersAndType(laxCtx, input, m, db, headerNoise) {
+				continue
+			}
+			if mp, okP := recordedURLPath(m.Spec.HTTPReq.URL); okP {
+				if normalizeExactPath(mp) == liveExact || (autoURLDynamic && idKey(input.method, mp) == liveNorm) {
+					cands = append(cands, m)
+				}
+			}
+		}
+	}
+	_ = dynamicval.VerdictAppMinted
+	_ = time.Now
+	return h.selectOutsideRuleASecondLook(laxCtx, input, live, db, n, cands, userBodyNoise)
+}

@@ -75,6 +75,9 @@ type HTTP struct {
 	// placeWarned holds the recordings (placeWarning) whose unreadable
 	// variable place the learn step warned of.
 	placeWarned sync.Map
+	// oneLoginFallback holds per-store oneLoginCITracker instances only for
+	// MockMemDb implementations that do not support integrations.Keep.
+	oneLoginFallback sync.Map
 	// learnIx is the learn step's unified index of the last staging generation,
 	// shared part of an open test's reads, and open test's owned recordings
 	// (shared by both replay's learnedMatchOf and record's learnMatchIn).
@@ -100,10 +103,22 @@ type HTTP struct {
 	outsidePoolIx outsidePoolCache
 	// ownBodies is each recording's request body as sameCallBodies read it.
 	ownBodies ownBodies
+	// personCache caches RequestPersonIdentity per recorded mock so repeated
+	// outside-write and strict-ranking scans avoid re-parsing candidate bodies.
+	personCache mockPersonCache
 	// outsideFallbackOnce emits at most one Info notice when mockDb does not
 	// implement integrations.HeaderPreferencePairStore (when it does, the per-set
 	// flag lives on models.HeaderPreferencePairs and resets on ResetForReplaySession).
 	outsideFallbackOnce atomic.Bool
+	// routeFieldIx caches hashed per-route scalar and prose word indexes used
+	// by --mock-noise-detection learning so large routes (5,000+ recordings) do
+	// not rebuild O(N) on every request.
+	routeFieldIx sameRouteFieldIndexCache
+	// Fallback per-handler notice deduplicators when mockDb does not implement
+	// integrations.HeaderPreferencePairStore.
+	skippedBodyLearnOnce  atomic.Bool
+	inboundTruncLearnOnce atomic.Bool
+	giantCohortLearnOnce  atomic.Bool
 	// verify is the exact view's verify mode of this handler's own reads
 	// (verifying): nil follows the process's (integrations.ExactViewVerify),
 	// what every handler the proxy makes does; a row gives a handler its
