@@ -7214,6 +7214,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			zap.String("test-set", testSetID),
 			zap.Strings("tests", tainted))
 	}
+	// Before BeforeTestResult runs, check whether any test had a call answered
+	// from another test's recording via the cold-cache read pool while an own
+	// recording of the same kind and call shape stayed unused. Attach
+	// AnswerColdCacheOtherTest (and promote OBSOLETE -> FAILED) so downstream
+	// noise learners skip noise learning for that test and keep it red with
+	// both values named.
+	if r.instrument && !r.noAgent && r.instrumentation != nil {
+		r.runPreHookColdCacheNoiseGuard(
+			runTestSetCtx, testRunID, testSetID, anyConsumedFetchErr,
+			testCaseResults, consumers, totalConsumedMocks.Map(),
+			mockLookup, expectedTestMockMappings, recordedWindowExpected,
+			&testSetStatus,
+		)
+	}
 	// The evidence against each test, as the loop wrote it, before any hook can
 	// touch it (holdEvidenceFloor reads it back). Also snapshot the pre-hook
 	// result rows so mock pruning can hold failing/obsolete tests even when
@@ -12997,6 +13011,7 @@ func testSetSummaryConsoleLines(testCaseResults []models.TestResult) []string {
 		// yet, named with the write and the recording that answered.
 		lines = append(lines, models.BeforeWriteLines(res.TestCaseID, res.Answers)...)
 		lines = append(lines, models.HeaderExcusedLines(res.TestCaseID, res.Answers)...)
+		lines = append(lines, models.ColdCacheNoiseBlockedLines(res.TestCaseID, res.Answers)...)
 		if line := models.ResponseEnvExcusedLine(res.TestCaseID, res.Result.EnvNoise); line != "" {
 			lines = append(lines, line)
 		}

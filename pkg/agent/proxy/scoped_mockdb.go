@@ -2496,9 +2496,27 @@ func (s *scopedMockDb) RecordColdCacheRead(kind models.Kind, callShape, ownerTes
 	if s == nil || s.MockMemDb == nil {
 		return false
 	}
-	if !s.passThrough() && !s.live && s.src != nil {
-		if v := s.current(); v.refused != "" {
-			return false
+	if !s.passThrough() {
+		if s.live {
+			openTest, _, _, ok := starts.Default.ColdCacheScope(s.pid)
+			if !ok {
+				return false
+			}
+			if openTest != "" {
+				if sr, ok := s.MockMemDb.(scopedColdCacheRecorder); ok {
+					return sr.recordColdCacheReadScoped(openTest, kind, callShape, ownerTest, mockName)
+				}
+			}
+		} else if s.src != nil {
+			v := s.current()
+			if v.refused != "" {
+				return false
+			}
+			if v.scope != "" {
+				if sr, ok := s.MockMemDb.(scopedColdCacheRecorder); ok {
+					return sr.recordColdCacheReadScoped(v.scope, kind, callShape, ownerTest, mockName)
+				}
+			}
 		}
 	}
 	return integrations.RecordColdCacheRead(s.MockMemDb, kind, callShape, ownerTest, mockName)

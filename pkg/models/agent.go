@@ -724,11 +724,12 @@ var ErrScopeGateUnsupported = errors.New("agent cannot gate which tests run")
 // ColdCacheNotice describes one once-per-set cold-cache READ fallback
 // answered from a start-up, between-test, or other-test recording.
 type ColdCacheNotice struct {
-	Kind      Kind   `json:"kind"`
-	CallShape string `json:"callShape"`
-	OwnerTest string `json:"ownerTest,omitempty"`
-	MockName  string `json:"mockName,omitempty"`
-	Message   string `json:"message"`
+	Kind        Kind   `json:"kind"`
+	CallShape   string `json:"callShape"`
+	OwnerTest   string `json:"ownerTest,omitempty"`
+	ServingTest string `json:"servingTest,omitempty"`
+	MockName    string `json:"mockName,omitempty"`
+	Message     string `json:"message"`
 }
 
 // MockStats is the body of GET /agent/mock/stats — a non-draining snapshot of
@@ -773,6 +774,11 @@ type MockStats struct {
 	// ColdCacheNotices lists the deduplicated cold-cache READ notices for the
 	// current set's report and console output.
 	ColdCacheNotices []ColdCacheNotice `json:"coldCacheNotices,omitempty"`
+	// ColdCacheCrossTest lists per-test cross-test cold-cache READ hits
+	// (ServingTest != OwnerTest, excluding startup and between-tests
+	// recordings) so replay hooks can refuse noise learning when an own
+	// recording of the same kind and call shape stayed unused.
+	ColdCacheCrossTest []ColdCacheNotice `json:"coldCacheCrossTest,omitempty"`
 }
 
 type SetMocksReq struct {

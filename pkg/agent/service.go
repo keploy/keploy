@@ -1628,6 +1628,13 @@ type ColdCacheStatsReader interface {
 	ColdCacheStats() (served []string, notices []models.ColdCacheNotice, err error)
 }
 
+// ColdCacheCrossTestReader is an optional capability on a proxy reporting
+// per-test cross-test cold-cache READ hits (ServingTest != OwnerTest) for the
+// current set.
+type ColdCacheCrossTestReader interface {
+	ColdCacheCrossTestHits() ([]models.ColdCacheNotice, error)
+}
+
 // MockActivityReader is implemented by a proxy that reports a non-draining
 // live snapshot of outbound mock activity for /agent/mock/stats: total mocks
 // served (consumed), total mock misses observed (missed), and outbound calls

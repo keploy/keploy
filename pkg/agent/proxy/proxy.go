@@ -6334,11 +6334,21 @@ func (p *Proxy) ColdCacheStats() ([]string, []models.ColdCacheNotice, error) {
 	return served, notices, nil
 }
 
+// ColdCacheCrossTestHits implements agent.ColdCacheCrossTestReader.
+func (p *Proxy) ColdCacheCrossTestHits() ([]models.ColdCacheNotice, error) {
+	m := p.getMockManager()
+	if m == nil {
+		return nil, errNoMockManager
+	}
+	return m.ColdCacheCrossTestHits(), nil
+}
+
 var (
 	_ agent.ColdCacheSourceSetter        = (*Proxy)(nil)
 	_ agent.ColdCacheOwnersSetter        = (*Proxy)(nil)
 	_ agent.ColdCacheProcessOwnersSetter = (*Proxy)(nil)
 	_ agent.ColdCacheStatsReader         = (*Proxy)(nil)
+	_ agent.ColdCacheCrossTestReader     = (*Proxy)(nil)
 )
 
 // learnBoundary runs step (the learn tracker's Begin, End or NewSet) on the
