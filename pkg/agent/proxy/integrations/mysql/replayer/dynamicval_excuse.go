@@ -925,22 +925,60 @@ type mysqlReadHighWater struct {
 }
 
 type mysqlDynamicNoticeState struct {
-	mu                 sync.Mutex
-	setKey             uint64
-	outsideEpoch       uint64
-	outsideSetGen      uint64
-	scopeViewKey       uint64
-	seen               map[string]struct{}
-	overflowNotified   bool
-	served             map[string]struct{}
-	servedByCtx        map[string]*wire.DecodeContext
-	outsideServed      map[string]struct{}
-	outsideChangedUsed map[string]struct{}
-	workerInTestServed map[string]struct{}
-	outsideLastRead    map[[32]byte]*mysql.Response
-	outsideWriteTakers map[[32]byte]*mysql.Response
-	readHighWater      map[[32]byte]mysqlReadHighWater
-	servedWrites       []*models.Mock
+	mu                  sync.Mutex
+	setKey              uint64
+	outsideEpoch        uint64
+	outsideSetGen       uint64
+	scopeViewKey        uint64
+	seen                map[string]struct{}
+	overflowNotified    bool
+	served              map[string]struct{}
+	servedByCtx         map[string]*wire.DecodeContext
+	outsideServed       map[string]struct{}
+	outsideChangedUsed  map[string]struct{}
+	workerInTestServed  map[string]struct{}
+	outsideLastRead     map[[32]byte]*mysql.Response
+	outsideWriteTakers  map[[32]byte]*mysql.Response
+	outsideWriteGapUsed map[[32]byte]mysqlOutsideGapID
+	readHighWater       map[[32]byte]mysqlReadHighWater
+	servedWrites        []*models.Mock
+}
+
+type mysqlOutsideGapID struct {
+	epoch    uint64
+	hasScope bool
+	scope    uint64
+	bounds   uint64
+	reads    uint64
+}
+
+func currentMySQLOutsideGapID(mockDb integrations.MockMemDb) (mysqlOutsideGapID, bool) {
+	if mockDb == nil {
+		return mysqlOutsideGapID{}, false
+	}
+	round := integrations.MarkCallRound(mockDb)
+	if !round.Read() || round.BeforeFirstTest() || round.Test() != "" {
+		return mysqlOutsideGapID{}, false
+	}
+	at, hasRound := round.Round()
+	if scope, hasScope := round.VariableScope(); hasScope && scope != 0 {
+		return mysqlOutsideGapID{
+			epoch:    at.Epoch,
+			hasScope: true,
+			scope:    scope,
+		}, true
+	}
+	if hasRound {
+		return mysqlOutsideGapID{
+			epoch:  at.Epoch,
+			bounds: at.Bounds,
+			reads:  round.Reads(),
+		}, true
+	}
+	return mysqlOutsideGapID{
+		epoch: round.Epoch(),
+		reads: round.Reads(),
+	}, true
 }
 
 func mysqlCrossZoneOffsetsDiffer(recAt, now time.Time) bool {
@@ -1035,6 +1073,7 @@ func (s *mysqlDynamicNoticeState) clearOutsideLocked() {
 	s.workerInTestServed = nil
 	s.outsideLastRead = nil
 	s.outsideWriteTakers = nil
+	s.outsideWriteGapUsed = nil
 	s.readHighWater = nil
 	s.outsideEpoch = 0
 	s.outsideSetGen = 0
@@ -1586,7 +1625,7 @@ func lookupMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request
 // noteMySQLOutsideWriteTaker records the last outside write response served
 // for this live caller (clock-date/time slots normalized, non-clock values
 // verbatim) so the same live caller may repeat its already-taken outside write
-// in gaps between tests while a different caller stays refused.
+// at most once per gap between tests while a different caller stays refused.
 func noteMySQLOutsideWriteTaker(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, resp *mysql.Response) {
 	if mockDb == nil || resp == nil || req.Header == nil || isProbeMockDb(mockDb) {
 		return
@@ -1613,11 +1652,12 @@ func noteMySQLOutsideWriteTaker(mockDb integrations.MockMemDb, req mysql.Request
 	cp := *resp
 	setKey, _ := mysqlServedScopeKey(target)
 	curEpoch, curGen := mysqlOutsideKeys(target)
+	gapID, inGap := currentMySQLOutsideGapID(mockDb)
 	state.mu.Lock()
 	if state.outsideStaleLocked(curEpoch, curGen) {
 		state.clearOutsideLocked()
 	}
-	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.outsideWriteTakers) == 0 && len(state.readHighWater) == 0
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.outsideWriteTakers) == 0 && len(state.outsideWriteGapUsed) == 0 && len(state.readHighWater) == 0
 	if setKey != 0 {
 		state.setKey = setKey
 	}
@@ -1627,6 +1667,12 @@ func noteMySQLOutsideWriteTaker(mockDb integrations.MockMemDb, req mysql.Request
 	}
 	if _, exists := state.outsideWriteTakers[key]; exists || len(state.outsideWriteTakers) < maxMySQLReplayServedTracked {
 		state.outsideWriteTakers[key] = &cp
+		if inGap {
+			if state.outsideWriteGapUsed == nil {
+				state.outsideWriteGapUsed = make(map[[32]byte]mysqlOutsideGapID, 16)
+			}
+			state.outsideWriteGapUsed[key] = gapID
+		}
 	}
 	state.mu.Unlock()
 	if needArm {
@@ -1635,11 +1681,16 @@ func noteMySQLOutsideWriteTaker(mockDb integrations.MockMemDb, req mysql.Request
 }
 
 // lookupMySQLOutsideWriteGapRepeat returns the previously served outside write
-// response for this exact live caller when running in a gap after the first
+// response for this exact live caller at most once per gap after the first
 // test (!isMySQLAtAppStart). It never answers at app start (before the first
-// test) or for a caller that has not previously taken an outside write.
+// test), never answers a second time in the same gap, and never records or
+// consumes gap state for a refused caller that did not take the write.
 func lookupMySQLOutsideWriteGapRepeat(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) *mysql.Response {
 	if mockDb == nil || req.Header == nil || isMySQLAtAppStart(mockDb) || integrations.MockReplaySession(mockDb) {
+		return nil
+	}
+	gapID, inGap := currentMySQLOutsideGapID(mockDb)
+	if !inGap {
 		return nil
 	}
 	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
@@ -1671,6 +1722,13 @@ func lookupMySQLOutsideWriteGapRepeat(mockDb integrations.MockMemDb, req mysql.R
 	if resp == nil {
 		return nil
 	}
+	if prevGap, used := state.outsideWriteGapUsed[key]; used && prevGap == gapID {
+		return nil
+	}
+	if state.outsideWriteGapUsed == nil {
+		state.outsideWriteGapUsed = make(map[[32]byte]mysqlOutsideGapID, 16)
+	}
+	state.outsideWriteGapUsed[key] = gapID
 	cp := *resp
 	return &cp
 }
