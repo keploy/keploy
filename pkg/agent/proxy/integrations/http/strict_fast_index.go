@@ -2020,7 +2020,11 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
 			return nil, false, nil
 		}
-		if outsideToInsideClockMismatch(ctx, input, m, own, db, n) {
+		candPin := cand.clockZonePin
+		if candPin == nil {
+			candPin = baseOpts.ClockZonePin.Clone()
+		}
+		if outsideToInsideClockMismatchWithPin(ctx, input, m, own, db, n, candPin) {
 			return nil, false, nil
 		}
 		exactMovedNonInbound := cand.exactTZTimeDiffs && !cand.hasClockMismatch && !hasAnyKnownDateOrTimeLiveVal(baseOpts, inboundIdx, cand.liveVals)
@@ -2044,6 +2048,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !claimed {
 			return nil, true, nil
 		}
+		baseOpts.ClockZonePin.CommitFrom(candPin)
 		if st := servedInReplayFor(db); st != nil {
 			st.recordWordClaim(ctx, db, input, m)
 		}
@@ -2205,13 +2210,16 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if onlyClockDiffs {
 			return nil, false, nil
 		}
+		candPin := baseOpts.ClockZonePin.Clone()
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
+		opts.ClockZonePin = candPin
 		strictDynamicJudged.Add(1)
 		cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
 		if !ok {
 			continue
 		}
+		cand.clockZonePin = candPin
 		cand.equalLeaves = prop.nonDateEqualLeaves
 		if !cand.hasClockMismatch && requestHasClockDateOrTime(input) &&
 			hasEqualNearClockDateAtWrongDistance(input, m, opts.RecordedAt, now, baseOpts, inboundIdx) {
@@ -2458,7 +2466,9 @@ func (h *HTTP) strictLastDoorServe(
 	if candMock == nil || candMock.Spec.HTTPReq == nil {
 		return nil, false, nil
 	}
-	if outsideToInsideClockMismatch(ctx, input, candMock, own, mockDb, n) {
+	basePin := integrations.DynamicValOptions(mockDb, recordedTimestampOf(candMock)).ClockZonePin
+	candPin := basePin.Clone()
+	if outsideToInsideClockMismatchWithPin(ctx, input, candMock, own, mockDb, n, candPin) {
 		return nil, false, nil
 	}
 	if _, alreadyJudged := judged[candMock]; alreadyJudged {
@@ -2484,6 +2494,7 @@ func (h *HTTP) strictLastDoorServe(
 	bindings := bindingStore.snapshot(testStamp)
 	ctx = withHTTPWriteColMatcher(ctx, mockDb, pool, input.method, livePath, testStamp)
 	opts := integrations.DynamicValOptions(mockDb, recordedTimestampOf(candMock))
+	opts.ClockZonePin = candPin
 	var cand dynamicMatchCandidate
 	if len(diffs) > 0 {
 		var ok bool
@@ -2519,6 +2530,7 @@ func (h *HTTP) strictLastDoorServe(
 	if !claimed {
 		return nil, true, nil
 	}
+	basePin.CommitFrom(candPin)
 	if st := servedInReplayFor(mockDb); st != nil {
 		st.recordWordClaim(ctx, mockDb, input, picked)
 	}

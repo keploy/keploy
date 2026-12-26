@@ -1818,10 +1818,12 @@ func tryMySQLOwnTestIndexFastPath(
 			}
 		}
 		ensureBaseOpts()
-		if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, sqlText, req, baseOpts, isWriteCmd, writeRepeatRefused, false, &spentMemo) {
+		candOpts := baseOpts
+		candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+		if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, sqlText, req, candOpts, isWriteCmd, writeRepeatRefused, false, &spentMemo) {
 			return mysqlFastPathResult{}, false
 		}
-		if !isWriteCmd && mysqlReqHasClockDateOrTime(req, sqlText) && !mysqlCandidateHasStrictClockDistance(mockDb, m, sqlText, req, baseOpts) {
+		if !isWriteCmd && mysqlReqHasClockDateOrTime(req, sqlText) && !mysqlCandidateHasStrictClockDistance(mockDb, m, sqlText, req, candOpts) {
 			if !checkNoiseAllowed() {
 				return mysqlFastPathResult{}, true
 			}
@@ -1831,8 +1833,11 @@ func tryMySQLOwnTestIndexFastPath(
 		}
 		var tracker mysqlUnclearTracker
 		rcLookup := ensureRCLookup()
-		eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fnames, attrNames, &tracker, rcLookup)
+		eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, candOpts, m, fnames, attrNames, &tracker, rcLookup)
 		fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, true, &fnames, eval, &tracker)
+		if fit {
+			baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
+		}
 		if !fit {
 			if checkNoiseAllowed() {
 				orderPos := pos

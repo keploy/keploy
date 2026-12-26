@@ -3581,9 +3581,14 @@ func TestOutsideToInsideClockMismatch_IsNoisedField(t *testing.T) {
 		t.Fatal("expected body.meta.snapshotAt noise match to skip outside clock refusal")
 	}
 	if OutsideToInsideClockMismatchWithOptions(recJSON, recAt, liveJSON, now, Options{
-		IsNoisedField: func(path string) bool { return path == "snapshotAt" },
+		IsNoisedField: func(path string) bool { return leafFieldName(path) == "snapshotAt" },
 	}) {
-		t.Fatal("expected bare leaf snapshotAt noise match to skip outside clock refusal")
+		t.Fatal("expected flat leaf snapshotAt noise match to skip outside clock refusal")
+	}
+	if !OutsideToInsideClockMismatchWithOptions(recJSON, recAt, liveJSON, now, Options{
+		IsNoisedField: func(path string) bool { return path == "body.snapshotAt" },
+	}) {
+		t.Fatal("expected top-level body.snapshotAt noise not to excuse nested meta.snapshotAt")
 	}
 	if !OutsideToInsideClockMismatchWithOptions(recJSON, recAt, liveJSON, now, Options{
 		IsNoisedField: func(path string) bool { return path == "body.otherAt" },

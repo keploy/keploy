@@ -163,6 +163,12 @@ func matchTimestampFixedOffset(recVal, liveVal string, opts Options) bool {
 			if recFmt == tsFormatNone || recFmt != liveFmt {
 				continue
 			}
+			if recFmt == tsFormatCompactDateTime {
+				if matchParsedTimestamps(recTime, liveTime, recFmt, opts.RecordedAt, now, tol, opts.FieldName) {
+					return true
+				}
+				continue
+			}
 			if matchParsedTimestampsInZonePair(recTime, liveTime, recFmt, opts.RecordedAt, now, tol, opts.FieldName) {
 				return true
 			}

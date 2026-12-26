@@ -133,6 +133,35 @@ func OutsideToInsideClockMismatchWithOptions(recorded string, recordedAt time.Ti
 	if now.IsZero() {
 		now = time.Now()
 	}
+	scratchOpts := opts
+	if opts.ClockZonePin != nil {
+		scratchOpts.ClockZonePin = opts.ClockZonePin.Clone()
+	}
+	if outsideToInsideClockMismatchOne(recorded, recordedAt, live, now, scratchOpts) {
+		return true
+	}
+	if opts.ClockZonePin != nil && !opts.ClockZonePin.CommitFrom(scratchOpts.ClockZonePin) {
+		return true
+	}
+	return false
+}
+
+func outsideToInsideClockMismatchOne(recorded string, recordedAt time.Time, live string, now time.Time, opts Options) bool {
+	if recorded == "" || live == "" || recorded == live {
+		return false
+	}
+	if recordedAt.IsZero() {
+		return false
+	}
+	if len(recorded) > maxOutsideClockLen || len(live) > maxOutsideClockLen {
+		return false
+	}
+	if opts.FieldName != "" && isOutsideClockFieldNoised(opts, opts.FieldName, leafFieldName(opts.FieldName)) {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 
 	// Path 1: JSON object or array decoded from raw input (before URL percent
 	// unescaping so literal "%22"/"%0A" inside JSON strings never corrupts
@@ -175,8 +204,9 @@ func isOutsideClockFieldNoised(opts Options, fieldPath, leafKey string) bool {
 		if !strings.HasPrefix(fieldPath, "body.") && opts.IsNoisedField("body."+fieldPath) {
 			return true
 		}
+		return false
 	}
-	if leafKey != "" && leafKey != fieldPath && opts.IsNoisedField(leafKey) {
+	if leafKey != "" && opts.IsNoisedField(leafKey) {
 		return true
 	}
 	return false
@@ -200,14 +230,21 @@ func OutsideToInsideClockMismatchAnyWithOptions(recordedVals []string, recordedA
 	if now.IsZero() {
 		now = time.Now()
 	}
+	scratchOpts := opts
+	if opts.ClockZonePin != nil {
+		scratchOpts.ClockZonePin = opts.ClockZonePin.Clone()
+	}
 	limit := len(recordedVals)
 	if limit > maxOutsideClockSliceLen {
 		limit = maxOutsideClockSliceLen
 	}
 	for i := 0; i < limit; i++ {
-		if OutsideToInsideClockMismatchWithOptions(recordedVals[i], recordedAt, liveVals[i], now, opts) {
+		if outsideToInsideClockMismatchOne(recordedVals[i], recordedAt, liveVals[i], now, scratchOpts) {
 			return true
 		}
+	}
+	if opts.ClockZonePin != nil && !opts.ClockZonePin.CommitFrom(scratchOpts.ClockZonePin) {
+		return true
 	}
 	return false
 }
@@ -2077,7 +2114,87 @@ func matchOutsideClockJSON(recJSON string, recordedAt time.Time, liveJSON string
 	if !ok2 {
 		return false, false
 	}
+	if opts.ClockZonePin != nil {
+		if _, _, pinned := opts.ClockZonePin.Pair(); !pinned {
+			preScanOutsideClockJSONZonePin(recVal, liveVal, recordedAt, now, "", "", 0, opts)
+		}
+	}
 	return walkOutsideClockJSON(recVal, liveVal, recordedAt, now, "", "", 0, opts), true
+}
+
+func preScanOutsideClockJSONZonePin(recVal, liveVal any, recordedAt, now time.Time, key, jsonPath string, depth int, opts Options) bool {
+	if depth > maxOutsideClockJSONDepth || opts.ClockZonePin == nil {
+		return false
+	}
+	if _, _, pinned := opts.ClockZonePin.Pair(); pinned {
+		return true
+	}
+	if isOutsideClockFieldNoised(opts, jsonPath, key) {
+		return false
+	}
+	switch rv := recVal.(type) {
+	case map[string]any:
+		lv, ok := liveVal.(map[string]any)
+		if !ok {
+			return false
+		}
+		sharedKeys := make([]string, 0, len(rv))
+		for k := range rv {
+			if _, exists := lv[k]; exists {
+				sharedKeys = append(sharedKeys, k)
+			}
+		}
+		slices.Sort(sharedKeys)
+		for _, k := range sharedKeys {
+			if isExpiryOrFutureClockFieldName(k) {
+				continue
+			}
+			childPath := k
+			if jsonPath != "" {
+				childPath = jsonPath + "." + k
+			}
+			if isOutsideClockFieldNoised(opts, childPath, k) {
+				continue
+			}
+			if preScanOutsideClockJSONZonePin(rv[k], lv[k], recordedAt, now, k, childPath, depth+1, opts) {
+				return true
+			}
+		}
+	case []any:
+		lv, ok := liveVal.([]any)
+		if !ok || len(rv) != len(lv) {
+			return false
+		}
+		limit := len(rv)
+		if limit > maxOutsideClockSliceLen {
+			limit = maxOutsideClockSliceLen
+		}
+		elemPath := jsonPath
+		if elemPath != "" {
+			elemPath += "[]"
+		}
+		for i := 0; i < limit; i++ {
+			if preScanOutsideClockJSONZonePin(rv[i], lv[i], recordedAt, now, key, elemPath, depth+1, opts) {
+				return true
+			}
+		}
+	case string:
+		lv, ok := liveVal.(string)
+		if !ok || rv == lv {
+			return false
+		}
+		rNorm := unescapeOutsideClockPercent(rv)
+		lNorm := unescapeOutsideClockPercent(lv)
+		if rNorm == lNorm {
+			return false
+		}
+		fieldKey := jsonPath
+		if fieldKey == "" {
+			fieldKey = key
+		}
+		return tryPreScanOutsideNaiveClockZonePin(rNorm, lNorm, recordedAt, now, fieldKey, opts.ClockZonePin)
+	}
+	return false
 }
 
 func decodeOutsideClockJSON(s string) (any, bool) {
@@ -2111,12 +2228,16 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key, j
 		if opts.HasInboundDay != nil && len(rv) >= 2 && len(lv) >= 2 {
 			rollingBoundKeys = rollingObjectDateBoundKeys(rv, lv, recordedAt, now, jsonPath, depth, opts)
 		}
-		var expiryKeys []string
-		for k, rChild := range rv {
-			lChild, exists := lv[k]
-			if !exists {
-				continue
+		sharedKeys := make([]string, 0, len(rv))
+		for k := range rv {
+			if _, exists := lv[k]; exists {
+				sharedKeys = append(sharedKeys, k)
 			}
+		}
+		slices.Sort(sharedKeys)
+		for _, k := range sharedKeys {
+			rChild := rv[k]
+			lChild := lv[k]
 			childPath := k
 			if jsonPath != "" {
 				childPath = jsonPath + "." + k
@@ -2124,28 +2245,11 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key, j
 			if isOutsideClockFieldNoised(opts, childPath, k) {
 				continue
 			}
-			if opts.ClockZonePin != nil && isExpiryOrFutureClockFieldName(k) {
-				expiryKeys = append(expiryKeys, k)
-				continue
-			}
 			childOpts := opts
 			if _, ok := rollingBoundKeys[k]; ok {
 				childOpts.HasInboundDay = nil
 			}
 			if walkOutsideClockJSON(rChild, lChild, recordedAt, now, k, childPath, depth+1, childOpts) {
-				return true
-			}
-		}
-		for _, k := range expiryKeys {
-			childPath := k
-			if jsonPath != "" {
-				childPath = jsonPath + "." + k
-			}
-			childOpts := opts
-			if _, ok := rollingBoundKeys[k]; ok {
-				childOpts.HasInboundDay = nil
-			}
-			if walkOutsideClockJSON(rv[k], lv[k], recordedAt, now, k, childPath, depth+1, childOpts) {
 				return true
 			}
 		}
@@ -2187,7 +2291,7 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key, j
 					}
 					allMismatch := false
 					for i := range recAll {
-						if OutsideToInsideClockMismatchWithOptions(recAll[i], recordedAt, liveAll[i], now, keyOpts) {
+						if outsideToInsideClockMismatchOne(recAll[i], recordedAt, liveAll[i], now, keyOpts) {
 							allMismatch = true
 							break
 						}
@@ -2201,7 +2305,7 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key, j
 							slices.Sort(liveOnly)
 						}
 						for i := range recOnly {
-							if OutsideToInsideClockMismatchWithOptions(recOnly[i], recordedAt, liveOnly[i], now, opts) {
+							if outsideToInsideClockMismatchOne(recOnly[i], recordedAt, liveOnly[i], now, opts) {
 								return true
 							}
 						}
@@ -2590,7 +2694,7 @@ func parseObjectDateBoundField(rVal, lVal any, recordedAt, now time.Time, opts O
 				lBound = isLiveWallTimeDayBound(lTime, false)
 			}
 			if rBound && lBound {
-				if isEqual && !isFullDateTimeClockNear(rTime, lTime, rFmt, lFmt, recordedAt, now) {
+				if !isFullDateTimeClockNear(rTime, lTime, rFmt, lFmt, recordedAt, now) {
 					return "", false, false, false
 				}
 				return lv, !isInboundInstantDay(lTime, now, explicit, opts), isEqual, true
@@ -2603,12 +2707,12 @@ func parseObjectDateBoundField(rVal, lVal any, recordedAt, now time.Time, opts O
 			}
 			return "", false, false, false
 		}
-		if _, lDates, parsed := parseAllPlainDateKeys([]string{rNorm}, []string{lNorm}); parsed {
-			dt := lDates[0]
-			if isEqual && !isCalendarDayClockNear(dt, dt, recordedAt, now) {
+		if rDates, lDates, parsed := parseAllPlainDateKeys([]string{rNorm}, []string{lNorm}); parsed {
+			rDt, lDt := rDates[0], lDates[0]
+			if !isCalendarDayClockNear(rDt, lDt, recordedAt, now) {
 				return "", false, false, false
 			}
-			return lv, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), isEqual, true
+			return lv, !opts.HasInboundDay(lDt.Year(), int(lDt.Month()), lDt.Day()), isEqual, true
 		}
 		return "", false, false, false
 	case json.Number:
@@ -2619,11 +2723,13 @@ func parseObjectDateBoundField(rVal, lVal any, recordedAt, now time.Time, opts O
 		rs, ls := rv.String(), lv.String()
 		isEqual := rs == ls
 		if len(rs) == 8 && len(ls) == 8 && plainDateKind(rs) == plainDateCompact && plainDateKind(ls) == plainDateCompact {
-			if dt, err := time.Parse("20060102", ls); err == nil {
-				if isEqual && !isCalendarDayClockNear(dt, dt, recordedAt, now) {
-					return "", false, false, false
+			if rDt, err1 := time.Parse("20060102", rs); err1 == nil {
+				if lDt, err2 := time.Parse("20060102", ls); err2 == nil {
+					if !isCalendarDayClockNear(rDt, lDt, recordedAt, now) {
+						return "", false, false, false
+					}
+					return ls, !opts.HasInboundDay(lDt.Year(), int(lDt.Month()), lDt.Day()), isEqual, true
 				}
-				return ls, !opts.HasInboundDay(dt.Year(), int(dt.Month()), dt.Day()), isEqual, true
 			}
 		}
 		if rEp, lEp, parsed := parseOutsideClockEpochPair(rs, ls, recordedAt, now); parsed {
@@ -2676,8 +2782,12 @@ func rollingObjectDateBoundKeys(rv, lv map[string]any, recordedAt, now time.Time
 	if len(keys) < 2 || !hasNonInbound {
 		return nil
 	}
+	slices.Sort(keys)
 	noInboundOpts := opts
 	noInboundOpts.HasInboundDay = nil
+	if opts.ClockZonePin != nil {
+		noInboundOpts.ClockZonePin = opts.ClockZonePin.Clone()
+	}
 	for _, k := range keys {
 		childPath := k
 		if jsonPath != "" {

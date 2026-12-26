@@ -2841,16 +2841,19 @@ func pickExcusedMySQLMockWithOpts(
 			} else if isWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
 				continue
 			}
-			if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, sqlText, req, baseOpts, isWrite, appMadeOrOrderOnly, isOutsideCand, &spentMemo) {
+			candOpts := baseOpts
+			candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+			if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, sqlText, req, candOpts, isWrite, appMadeOrOrderOnly, isOutsideCand, &spentMemo) {
 				continue
 			}
 			evaluated++
 			var tracker mysqlUnclearTracker
-			eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fn, attrNames, &tracker, rcLookup)
+			eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, candOpts, m, fn, attrNames, &tracker, rcLookup)
 			fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, true, &fn, eval, &tracker)
 			if !fit {
 				continue
 			}
+			baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 			litMatch := isLiteralMaskedCandidate(req, m, sqlText, gate)
 			km, kc, diffTbl := scoreKnownPair(m)
 			candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, -1, baseOpts, v, &tracker, evaluated)
@@ -3389,7 +3392,9 @@ func pickExcusedMySQLExecDynamicTableMock(
 			} else if isDynWrite && mysqlMockIsOutsideTest(mockDb, m, wantOwn) && isMySQLMockServedInReplay(mockDb, m.Name) {
 				continue
 			}
-			if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, liveSQL, req, baseOpts, isDynWrite, appMadeOrOrderOnly, isOutsideDyn, &spentMemo) {
+			candOpts := baseOpts
+			candOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+			if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, liveSQL, req, candOpts, isDynWrite, appMadeOrOrderOnly, isOutsideDyn, &spentMemo) {
 				continue
 			}
 			evaluated++
@@ -3399,7 +3404,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 				continue
 			}
 			var tracker mysqlUnclearTracker
-			eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, m, fnames, attrNames, &tracker, rcLookup)
+			eval := newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, candOpts, m, fnames, attrNames, &tracker, rcLookup)
 			tableVerdict := dynamicval.VerdictAppMinted
 			tableUnclearReason := ""
 			tableOK := true
@@ -3421,6 +3426,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 			if !fit {
 				continue
 			}
+			baseOpts.ClockZonePin.CommitFrom(candOpts.ClockZonePin)
 			overall := pv
 			if tableVerdict == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
 				overall = dynamicval.VerdictUnclear

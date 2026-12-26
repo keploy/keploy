@@ -6038,6 +6038,8 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	// isBothNearOwnClockTimestampPair).
 	inboundFieldRec := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
 		len(recVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, recVal)
+	inboundFieldLive := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
+		len(liveVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, liveVal)
 	// (1c) Ephemeral container/pod addresses (same Deployment/IP -> Unclear;
 	// different Deployment pod prefix -> Different only when the live
 	// Deployment name is known from recorded answers and the index is complete)
@@ -6141,8 +6143,6 @@ afterCompactDateCheck:
 	}
 	isMeasuredDurationText := false
 	if durTextClass == durationTextMeasured || durTextClass == durationTextMeasuredUnit {
-		inboundFieldLive := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
-			len(liveVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, liveVal)
 		isKnownOutside := len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
 			(callKnownFn(opts.IsKnownValue, recVal) || callKnownFn(opts.IsKnownValue, liveVal))
 		isMeasuredDurationText = !inboundFieldLive && !isKnownOutside
@@ -6161,6 +6161,7 @@ afterCompactDateCheck:
 		isThreadWorkerFieldName(opts.FieldName) &&
 		isThreadWorkerPoolLabelPair(recVal, liveVal)
 	bypassThreadPoolRecordedOnly := isThreadPoolPair &&
+		!inboundFieldLive &&
 		!callKnownFn(opts.IsKnownValue, recVal) &&
 		!callKnownFn(opts.IsKnownValue, liveVal) &&
 		!callKnownFn(opts.SeenClear, liveVal)
@@ -6176,7 +6177,7 @@ afterCompactDateCheck:
 	// their pieces are checked in Step 4).
 	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && (inboundFieldRec || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bypassThreadPoolRecordedOnly && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
+		if !rotated && (inboundFieldRec || inboundFieldLive || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bypassThreadPoolRecordedOnly && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -6225,7 +6226,9 @@ afterCompactDateCheck:
 			subOpts.LookupInboundLiveHashes = nil
 			subOpts.LookupInboundRecHashes = nil
 		}
-		if isProcessIDFieldName(opts.FieldName) || isClientPortFieldName(opts.FieldName) || isMeasuredNumberFieldName(opts.FieldName, recVal[1:], liveVal[1:]) {
+		if isProcessIDFieldName(opts.FieldName) || isClientPortFieldName(opts.FieldName) ||
+			isMeasuredNumberFieldName(opts.FieldName, recVal[1:], liveVal[1:]) ||
+			isCountdownSecondsFieldName(opts.FieldName) {
 			subOpts.FieldName = ""
 		}
 		v, k, msg := matchValueVerdictDepth(recVal[1:], liveVal[1:], subOpts, depth)
@@ -6524,9 +6527,12 @@ afterCompactDateCheck:
 	// non-app-made values (currency, cloud regions, versions, quarters,
 	// tenantA/B, delimited word-vs-number, short number lists) stay
 	// VerdictDifferent; numbered identifiers stay VerdictUnclear.
+	isSingleTokenHostPair := isHostIdentityFieldName(opts.FieldName) &&
+		!strings.ContainsAny(recVal, " \t\r\n.,!?;:'\"()") &&
+		!strings.ContainsAny(liveVal, " \t\r\n.,!?;:'\"()")
 	if durTextClass == durationTextSetting ||
 		(!bothJSONText && hasDifferingEmbeddedCurrencyAmount(recVal, liveVal)) ||
-		(isStrictPlainWords(recVal) && isStrictPlainWords(liveVal) && !isHostIdentityFieldName(opts.FieldName)) ||
+		(isStrictPlainWords(recVal) && isStrictPlainWords(liveVal) && !isSingleTokenHostPair) ||
 		isDottedEventPair(recVal, liveVal) ||
 		isStrictPlainWordEmailPair(recVal, liveVal) ||
 		isStaticEntityOrCodePair(recVal, liveVal) {
@@ -7385,9 +7391,9 @@ func isCountdownSecondsFieldName(fieldName string) bool {
 }
 
 // isCountdownSecondsPair reports whether recVal and liveVal are positive
-// integer countdown values within 60 seconds of each other where at least one
-// value is non-round (not divisible by 60), so round configuration changes
-// like 3600 -> 7200 or 60 -> 120 stay refused.
+// integer countdown values within 60 seconds and at most 20% of the larger
+// value apart, excluding round 15-second / minute configuration multiples
+// (such as 30 -> 60, 30 -> 45, 90 -> 120, 300 -> 360, or 3600 -> 7200).
 func isCountdownSecondsPair(recVal, liveVal string) bool {
 	if len(recVal) < 1 || len(recVal) > 10 || len(liveVal) < 1 || len(liveVal) > 10 {
 		return false
@@ -7400,14 +7406,16 @@ func isCountdownSecondsPair(recVal, liveVal string) bool {
 	if err1 != nil || err2 != nil || r < 1 || l < 1 {
 		return false
 	}
-	if r%60 == 0 && l%60 == 0 {
+	if r%15 == 0 && l%15 == 0 {
 		return false
 	}
 	diff := r - l
+	maxVal := r
 	if diff < 0 {
 		diff = -diff
+		maxVal = l
 	}
-	return diff >= 1 && diff <= 60
+	return diff >= 1 && diff <= 60 && diff*5 <= maxVal
 }
 
 // isTimezoneFieldName reports whether fieldName denotes a timezone or UTC

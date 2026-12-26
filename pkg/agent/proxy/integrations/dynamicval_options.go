@@ -282,28 +282,8 @@ func DynamicValOriginIndex(db MockMemDb) (setIdx *dynamicval.KnownSet, inboundId
 	return res.known, inbound, len(res.skippedBodies) == 0
 }
 
-// DynamicValOptions builds dynamicval.Options for a single parser match call
-// from db and the candidate recording's recordedAt timestamp.
-//
-// In exact mode with a built set index (even if individual unreadable bodies
-// were skipped and reported in opts.SkippedBodies):
-//   - IsKnownValue(v) returns true iff v came from outside (an earlier
-//     recorded ANSWER or the open test's INBOUND request). Values seen only in
-//     outgoing requests — or only listed by a LATER answer — return false
-//     ("made by the app").
-//   - IsKnownRecordedValue(v) returns true iff v appeared anywhere in the
-//     recorded set (any recorded request or answer, count >= 1).
-//   - Now is read from the application's clock (and zone) at call arrival,
-//     falling back to host wall time when unset.
-//   - IsObservedChanging is populated ONLY when db explicitly implements
-//     DynamicValObservedChangingProvider (no cross-call guessing).
-//
-// When no set index can be built (nil db, store not in exact mode, older proxy
-// without SetRecordedAll, moved staging, unread inbound request, or disk load
-// error), opts.IndexIncomplete is set to true (retaining any available partial
-// index rather than replacing with an always-known stub) so MatchValue refuses
-// and MatchValueVerdict returns VerdictUnclear for unknown tokens while still
-// rejecting plain words, plain numbers, and known values.
+// dynamicValClockZonePin returns the per-test-set ClockZonePin cached on db,
+// resetting whenever the origin-index epoch advances.
 func dynamicValClockZonePin(db MockMemDb) *dynamicval.ClockZonePin {
 	if db == nil {
 		return nil
@@ -337,6 +317,28 @@ func dynamicValClockZonePin(db MockMemDb) *dynamicval.ClockZonePin {
 	return cache.clockZonePin
 }
 
+// DynamicValOptions builds dynamicval.Options for a single parser match call
+// from db and the candidate recording's recordedAt timestamp.
+//
+// In exact mode with a built set index (even if individual unreadable bodies
+// were skipped and reported in opts.SkippedBodies):
+//   - IsKnownValue(v) returns true iff v came from outside (an earlier
+//     recorded ANSWER or the open test's INBOUND request). Values seen only in
+//     outgoing requests -- or only listed by a LATER answer -- return false
+//     ("made by the app").
+//   - IsKnownRecordedValue(v) returns true iff v appeared anywhere in the
+//     recorded set (any recorded request or answer, count >= 1).
+//   - Now is read from the application's clock (and zone) at call arrival,
+//     falling back to host wall time when unset.
+//   - IsObservedChanging is populated ONLY when db explicitly implements
+//     DynamicValObservedChangingProvider (no cross-call guessing).
+//
+// When no set index can be built (nil db, store not in exact mode, older proxy
+// without SetRecordedAll, moved staging, unread inbound request, or disk load
+// error), opts.IndexIncomplete is set to true (retaining any available partial
+// index rather than replacing with an always-known stub) so MatchValue refuses
+// and MatchValueVerdict returns VerdictUnclear for unknown tokens while still
+// rejecting plain words, plain numbers, and known values.
 func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 	opts := dynamicval.Options{
 		RecordedAt: recordedAt,

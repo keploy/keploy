@@ -39,16 +39,16 @@ func TestClockZone_DockerToCIAndCIToDocker(t *testing.T) {
 		if !OutsideToInsideClockMismatchWithOptions("ts:2026-12-26 00:05:07", time.Date(2026, 12, 26, 0, 5, 7, 0, time.UTC), "ts:2026-12-25 23:05:12", time.Date(2026, 12, 26, 0, 5, 12, 0, time.UTC), Options{ClockZonePin: NewClockZonePin()}) {
 			t.Fatal("expected embedded ts: 1h mismatch to stay refused with unpinned ClockZonePin")
 		}
-		// Control expiry (+1h -> +1h) under pinned (+22, 0) passes; expmore (+1h -> +2h) fails.
+		// Control expiry (+1h -> +1h) under pinned (+22, 0) passes; extended expiry (+1h -> +2h) fails.
 		expOpts := Options{RecordedAt: recAt, Now: now, FieldName: "expires_at", ClockZonePin: pin}
 		if !MatchTimestamp("2026-12-25 16:30:00", "2026-12-26 11:00:05", expOpts) {
 			t.Fatal("expected +1h -> +1h expiry control under pinned (+22, 0) to pass")
 		}
 		if MatchTimestamp("2026-12-25 16:30:00", "2026-12-26 12:00:05", expOpts) {
-			t.Fatal("expected +1h -> +2h expmore under pinned (+22, 0) to be refused")
+			t.Fatal("expected +1h -> +2h extended expiry under pinned (+22, 0) to be refused")
 		}
 		if !OutsideToInsideClockMismatchWithOptions("2026-12-25 16:30:00", recAt, "2026-12-26 12:00:05", now, expOpts) {
-			t.Fatal("expected +1h -> +2h expmore under pinned (+22, 0) to be refused by outside door")
+			t.Fatal("expected +1h -> +2h extended expiry under pinned (+22, 0) to be refused by outside door")
 		}
 	})
 
@@ -100,7 +100,7 @@ func TestClockZone_DockerToCIAndCIToDocker(t *testing.T) {
 		}
 	})
 
-	t.Run("expmore_utc_plus1h_to_plus2h_refused_and_control_allowed", func(t *testing.T) {
+	t.Run("extended_expiry_utc_plus1h_to_plus2h_refused_and_control_allowed", func(t *testing.T) {
 		recPlus1h := "2026-12-25 11:00:00"
 		livePlus1h := "2026-12-26 11:00:05"
 		livePlus2h := "2026-12-26 12:00:05"
@@ -109,27 +109,27 @@ func TestClockZone_DockerToCIAndCIToDocker(t *testing.T) {
 			pin := NewClockZonePin()
 			opts := Options{RecordedAt: recAt, Now: now, FieldName: field, ClockZonePin: pin}
 			if MatchTimestamp(recPlus1h, livePlus2h, opts) {
-				t.Fatalf("expmore (+1h -> +2h, field=%q) must stay refused by MatchTimestamp", field)
+				t.Fatalf("extended expiry (+1h -> +2h, field=%q) must stay refused by MatchTimestamp", field)
 			}
 			if !OutsideToInsideClockMismatchWithOptions(recPlus1h, recAt, livePlus2h, now, opts) {
-				t.Fatalf("expmore (+1h -> +2h, field=%q) must stay refused by OutsideToInsideClockMismatch", field)
+				t.Fatalf("extended expiry (+1h -> +2h, field=%q) must stay refused by OutsideToInsideClockMismatch", field)
 			}
 			if _, _, pinned := pin.Pair(); pinned {
-				t.Fatalf("refused expmore (field=%q) must not pin ClockZonePin", field)
+				t.Fatalf("refused extended expiry (field=%q) must not pin ClockZonePin", field)
 			}
 			if !MatchTimestamp(recPlus1h, livePlus1h, opts) {
-				t.Fatalf("expmore control (+1h -> +1h, field=%q) must stay allowed by MatchTimestamp", field)
+				t.Fatalf("expiry control (+1h -> +1h, field=%q) must stay allowed by MatchTimestamp", field)
 			}
 			if OutsideToInsideClockMismatchWithOptions(recPlus1h, recAt, livePlus1h, now, opts) {
-				t.Fatalf("expmore control (+1h -> +1h, field=%q) must stay allowed by OutsideToInsideClockMismatch", field)
+				t.Fatalf("expiry control (+1h -> +1h, field=%q) must stay allowed by OutsideToInsideClockMismatch", field)
 			}
 		}
 		if SameClockDistanceAcrossZones(recPlus1h, recAt, livePlus2h, now) {
-			t.Fatal("expmore (+1h -> +2h) must stay refused by SameClockDistanceAcrossZones")
+			t.Fatal("extended expiry (+1h -> +2h) must stay refused by SameClockDistanceAcrossZones")
 		}
 	})
 
-	t.Run("guard_a_expiry_deadline_ttl_future_fields_never_pin", func(t *testing.T) {
+	t.Run("expiry_fields_never_pin", func(t *testing.T) {
 		expiryFields := []string{
 			"expires_at", "expiresAt", "expire_time", "expiry", "expiryDate",
 			"exp", "valid_until", "validUntil", "not_after", "notAfter",
@@ -153,7 +153,7 @@ func TestClockZone_DockerToCIAndCIToDocker(t *testing.T) {
 		}
 	})
 
-	t.Run("guard_c_mixed_json_expmore_and_conflicting_cross_zone_refused", func(t *testing.T) {
+	t.Run("mixed_json_extended_expiry_and_conflicting_cross_zone_refused", func(t *testing.T) {
 		pin := NewClockZonePin()
 		// Step 1: UTC current-time naive timestamp passes without pinning.
 		optsUTC := Options{RecordedAt: recAt, Now: now, FieldName: "created_at", ClockZonePin: pin}
@@ -175,13 +175,13 @@ func TestClockZone_DockerToCIAndCIToDocker(t *testing.T) {
 		}
 
 		// Single JSON object containing BOTH created_at AND expires_at:
-		// UTC expmore (+1h -> +2h) refused; Docker->CI control (+1h -> +1h) allowed deterministically.
+		// UTC extended expiry (+1h -> +2h) refused; Docker->CI control (+1h -> +1h) allowed deterministically.
 		for i := 0; i < 20; i++ {
 			pinExp := NewClockZonePin()
 			recBad := `{"expires_at":"2026-12-25 11:00:00","created_at":"2026-12-25 10:00:00"}`
 			liveBad := `{"expires_at":"2026-12-26 12:00:05","created_at":"2026-12-26 10:00:05"}`
 			if !OutsideToInsideClockMismatchWithOptions(recBad, recAt, liveBad, now, Options{RecordedAt: recAt, Now: now, ClockZonePin: pinExp}) {
-				t.Fatalf("iter %d: expected JSON with created_at + expmore expires_at to be refused", i)
+				t.Fatalf("iter %d: expected JSON with created_at + extended expires_at to be refused", i)
 			}
 
 			pinCtrl := NewClockZonePin()
@@ -373,13 +373,13 @@ func TestClockZone_CrossZonePinAllowsSameZoneAndRefusesConflictingCrossZone(t *t
 		if !OutsideToInsideClockMismatchWithOptions("2026-12-25 12:00:00", recAt, "2026-12-26 10:00:05", now, opts) {
 			t.Fatal("expected outside door to refuse conflicting cross-zone (+8, 0) after (+22, 0) pin")
 		}
-		// expmore (+1h -> +2h) in UTC or Kolkata->UTC must stay REFUSED.
+		// Extended expiry (+1h -> +2h) in UTC or Kolkata->UTC must stay REFUSED.
 		expOpts := Options{RecordedAt: recAt, Now: now, FieldName: "expires_at", ClockZonePin: pin}
 		if MatchTimestamp("2026-12-25 11:00:00", "2026-12-26 12:00:05", expOpts) {
-			t.Fatal("expected UTC expmore (+1h -> +2h) to stay refused")
+			t.Fatal("expected UTC extended expiry (+1h -> +2h) to stay refused")
 		}
 		if MatchTimestamp("2026-12-25 16:30:00", "2026-12-26 12:00:05", expOpts) {
-			t.Fatal("expected Kolkata->UTC expmore (+1h -> +2h) to stay refused")
+			t.Fatal("expected Kolkata->UTC extended expiry (+1h -> +2h) to stay refused")
 		}
 	})
 
@@ -406,4 +406,271 @@ func TestClockZone_CrossZonePinAllowsSameZoneAndRefusesConflictingCrossZone(t *t
 			t.Fatal("expected conflicting cross-zone (+8, 0) to be refused after (+22, 0) pin")
 		}
 	})
+}
+
+func TestCompactDateTimeSameZoneStartupStampAndInvoiceControl(t *testing.T) {
+	t.Run("same_day_startup_stamp_older_than_5m_allowed", func(t *testing.T) {
+		// Service started at 14:12, recorded call at 14:32 (-20m); replayed same day
+		// after starting at 16:00, call at 16:01 (-1m).
+		recAt := time.Date(2026, 12, 25, 14, 32, 0, 0, time.UTC)
+		now := time.Date(2026, 12, 25, 16, 1, 0, 0, time.UTC)
+		opts := Options{RecordedAt: recAt, Now: now, ClockZonePin: NewClockZonePin()}
+		if !MatchTimestamp("20261225141200", "20261225160000", opts) {
+			t.Fatal("expected same-zone 14-digit startup batchNo (-20m -> -1m) to match")
+		}
+		v, k, msg := MatchFieldValueVerdict("batchNo", "20261225141200", "20261225160000", opts)
+		if v != VerdictAppMinted || k != KindTimestamp {
+			t.Fatalf("MatchFieldValueVerdict(batchNo) = (%v, %v, %q), want (VerdictAppMinted, KindTimestamp)", v, k, msg)
+		}
+	})
+
+	t.Run("pod_up_since_yesterday_startup_stamp_allowed", func(t *testing.T) {
+		// Recorded pod started the previous day (14:12 on Dec 24, call on Dec 25 14:32);
+		// replayed next day (started 16:00 on Dec 26, call at 16:01).
+		recAt := time.Date(2026, 12, 25, 14, 32, 0, 0, time.UTC)
+		now := time.Date(2026, 12, 26, 16, 1, 0, 0, time.UTC)
+		opts := Options{RecordedAt: recAt, Now: now, ClockZonePin: NewClockZonePin()}
+		if !MatchTimestamp("20261224141200", "20261226160000", opts) {
+			t.Fatal("expected same-zone 14-digit startup batchNo from previous day to match")
+		}
+		v, k, msg := MatchFieldValueVerdict("batchNo", "20261224141200", "20261226160000", opts)
+		if v != VerdictAppMinted || k != KindTimestamp {
+			t.Fatalf("MatchFieldValueVerdict(batchNo prev day) = (%v, %v, %q), want (VerdictAppMinted, KindTimestamp)", v, k, msg)
+		}
+	})
+
+	t.Run("invoice_no_14_digit_counter_same_date_stays_different", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 10, 15, 0, 0, time.UTC)
+		now := time.Date(2026, 12, 25, 11, 16, 0, 0, time.UTC)
+		opts := Options{RecordedAt: recAt, Now: now, ClockZonePin: NewClockZonePin()}
+		v, _, msg := MatchFieldValueVerdict("invoice_no", "20261224000123", "20261224000124", opts)
+		if v != VerdictDifferent {
+			t.Fatalf("invoice_no counter change = (%v, %q), want VerdictDifferent", v, msg)
+		}
+	})
+}
+
+func TestStatelessMatchTimestampNilPinRefusesUnpinnedShifts(t *testing.T) {
+	recAt := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+	opts := Options{RecordedAt: recAt, Now: now, FieldName: "updated_at"} // ClockZonePin is nil
+
+	for _, tc := range []struct {
+		name string
+		live string
+	}{
+		{"plus_1h", "2026-12-26 11:00:05"},
+		{"plus_5h30m", "2026-12-26 15:30:05"},
+		{"minus_6h", "2026-12-26 04:00:05"},
+	} {
+		if MatchTimestamp("2026-12-26 10:00:00", tc.live, opts) {
+			t.Fatalf("stateless MatchTimestamp (nil ClockZonePin) must refuse %s shift (%q)", tc.name, tc.live)
+		}
+	}
+}
+
+func TestClockZonePin_VetoedJSONNeverPinsAndNestedExpiryDeterministic(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+
+	t.Run("vetoed_multi_field_json_never_pins", func(t *testing.T) {
+		pin := NewClockZonePin()
+		rec := `{"a_ts":"2026-12-25 11:00:00","b_ts":"2026-12-25 18:00:00"}`
+		live := `{"a_ts":"2026-12-26 10:00:05","b_ts":"2026-12-26 10:00:05"}`
+		opts := Options{RecordedAt: recAt, Now: now, ClockZonePin: pin}
+		if !OutsideToInsideClockMismatchWithOptions(rec, recAt, live, now, opts) {
+			t.Fatal("expected conflicting multi-field JSON to be vetoed")
+		}
+		if z1, z2, pinned := pin.Pair(); pinned {
+			t.Fatalf("vetoed multi-field JSON must not pin ClockZonePin, got (%d, %d, true)", z1, z2)
+		}
+	})
+
+	t.Run("nested_expiry_deterministic_across_100_runs", func(t *testing.T) {
+		for _, pair := range []struct {
+			name, rec, live string
+		}{
+			{
+				name: "session_and_created_at",
+				rec:  `{"session":{"expires_at":"2026-12-25 16:30:00"},"created_at":"2026-12-25 15:30:00"}`,
+				live: `{"session":{"expires_at":"2026-12-26 11:00:05"},"created_at":"2026-12-26 10:00:05"}`,
+			},
+			{
+				name: "lexicographically_first_nested_expiry",
+				rec:  `{"a_session":{"expires_at":"2026-12-25 16:30:00"},"z_created_at":"2026-12-25 15:30:00"}`,
+				live: `{"a_session":{"expires_at":"2026-12-26 11:00:05"},"z_created_at":"2026-12-26 10:00:05"}`,
+			},
+		} {
+			for i := 0; i < 100; i++ {
+				pin := NewClockZonePin()
+				opts := Options{RecordedAt: recAt, Now: now, ClockZonePin: pin}
+				if OutsideToInsideClockMismatchWithOptions(pair.rec, recAt, pair.live, now, opts) {
+					t.Fatalf("%s iter %d: expected nested expiry JSON to pass deterministically", pair.name, i)
+				}
+				z1, z2, pinned := pin.Pair()
+				if !pinned || z1 != 22 || z2 != 0 {
+					t.Fatalf("%s iter %d: pin = (%d, %d, %v), want (22, 0, true)", pair.name, i, z1, z2, pinned)
+				}
+			}
+		}
+	})
+}
+
+func TestOutsideClockDoor_DifferingHistoricalDateDoesNotBypassInboundDayVeto(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+	opts := Options{
+		RecordedAt: recAt,
+		Now:        now,
+		HasInboundDay: func(y, m, d int) bool {
+			return y == 2026 && m == 12 && d == 26
+		},
+	}
+	rec := `{"dob":"1990-05-12","visit":"2026-12-25"}`
+	live := `{"dob":"1990-05-13","visit":"2026-12-26"}`
+	if !OutsideToInsideClockMismatchWithOptions(rec, recAt, live, now, opts) {
+		t.Fatal("expected differing historical dob + inbound visit day to be vetoed")
+	}
+}
+
+func TestDynamicVal_ThreadPoolInboundCountdownAndHostPlainWordsGuards(t *testing.T) {
+	t.Run("inbound_short_header_worker_value_stays_different", func(t *testing.T) {
+		opts := Options{
+			IsInboundFieldValue: func(field, val string) bool {
+				return field == "worker" && val == "wrk-2"
+			},
+		}
+		v, _, msg := MatchFieldValueVerdict("worker", "wrk-1", "wrk-2", opts)
+		if v != VerdictDifferent {
+			t.Fatalf("inbound header worker wrk-1 -> wrk-2 = (%v, %q), want VerdictDifferent", v, msg)
+		}
+	})
+
+	t.Run("negative_countdown_and_large_ttl_jumps_stay_different", func(t *testing.T) {
+		for _, tc := range []struct {
+			field, rec, live string
+		}{
+			{"ttl", "-3598", "-3597"},
+			{"expires_in", "-3598", "-3597"},
+			{"ttl", "30", "60"},
+			{"ttl", "90", "120"},
+			{"ttl", "30", "45"},
+		} {
+			if v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, Options{}); v != VerdictDifferent {
+				t.Fatalf("%s (%s -> %s) = (%v, %q), want VerdictDifferent", tc.field, tc.rec, tc.live, v, msg)
+			}
+		}
+		for _, tc := range []struct {
+			field, rec, live string
+		}{
+			{"expires_in", "3598", "3597"},
+			{"ttl", "899", "897"},
+			{"ttl", "42", "38"},
+			{"ttl", "30", "28"},
+		} {
+			if v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, Options{}); v != VerdictUnclear {
+				t.Fatalf("%s (%s -> %s) = (%v, %q), want VerdictUnclear", tc.field, tc.rec, tc.live, v, msg)
+			}
+		}
+	})
+
+	t.Run("multi_word_human_name_in_host_field_stays_different", func(t *testing.T) {
+		if v, _, msg := MatchFieldValueVerdict("host", "Alice Smith", "Bob Jones", Options{}); v != VerdictDifferent {
+			t.Fatalf("host Alice Smith -> Bob Jones = (%v, %q), want VerdictDifferent", v, msg)
+		}
+		if v, _, msg := MatchFieldValueVerdict("host", "devbox", "builder", Options{}); v != VerdictUnclear {
+			t.Fatalf("host devbox -> builder = (%v, %q), want VerdictUnclear", v, msg)
+		}
+	})
+}
+
+func TestClockZone_TwoNonZeroRealWorldZonesISTToNYC(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 3, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+	rec := "2026-12-25 15:30:03"  // Asia/Kolkata (+05:30, z1=+22)
+	live := "2026-12-26 05:00:05" // America/New_York (-05:00, z2=-20)
+
+	pin := NewClockZonePin()
+	opts := Options{RecordedAt: recAt, Now: now, FieldName: "created_at", ClockZonePin: pin}
+	if OutsideToInsideClockMismatchWithOptions(`{"service":"orders","created_at":"`+rec+`"}`, recAt, `{"service":"orders","created_at":"`+live+`"}`, now, opts) {
+		t.Fatal("expected IST->NYC created_at JSON to pass outside clock door")
+	}
+	z1, z2, pinned := pin.Pair()
+	if !pinned || z1 != 22 || z2 != -20 {
+		t.Fatalf("pin.Pair() = (%d, %d, %v), want (22, -20, true)", z1, z2, pinned)
+	}
+	if !MatchTimestamp(rec, live, opts) {
+		t.Fatal("expected MatchTimestamp to allow IST->NYC created_at")
+	}
+	if v, k, msg := MatchFieldValueVerdict("created_at", rec, live, opts); v != VerdictAppMinted || k != KindTimestamp {
+		t.Fatalf("MatchFieldValueVerdict = (%v, %v, %q), want (VerdictAppMinted, KindTimestamp)", v, k, msg)
+	}
+	// Non-now future field must NOT pin two non-zero offsets on an unpinned pin.
+	freshPin := NewClockZonePin()
+	futureOpts := Options{RecordedAt: recAt, Now: now, FieldName: "starts_at", ClockZonePin: freshPin}
+	if MatchTimestamp("2026-12-25 16:30:03", "2026-12-26 11:00:05", futureOpts) {
+		t.Fatal("unpinned non-now starts_at must not pin two non-zero offsets")
+	}
+	if _, _, p := freshPin.Pair(); p {
+		t.Fatal("refused starts_at must not pin ClockZonePin")
+	}
+}
+
+func TestOutsideClockDoor_JSONPreScanNonExpiryFutureFieldsDeterministic(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 3, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name, rec, live string
+	}{
+		{
+			name: "created_at_and_starts_at",
+			rec:  `{"created_at":"2026-12-25 15:30:03","starts_at":"2026-12-25 16:30:03"}`,
+			live: `{"created_at":"2026-12-26 10:00:05","starts_at":"2026-12-26 11:00:05"}`,
+		},
+		{
+			name: "lexicographically_first_future_starts_at",
+			rec:  `{"a_starts_at":"2026-12-25 16:30:03","z_created_at":"2026-12-25 15:30:03"}`,
+			live: `{"a_starts_at":"2026-12-26 11:00:05","z_created_at":"2026-12-26 10:00:05"}`,
+		},
+	} {
+		for i := 0; i < 50; i++ {
+			pin := NewClockZonePin()
+			opts := Options{RecordedAt: recAt, Now: now, ClockZonePin: pin}
+			if OutsideToInsideClockMismatchWithOptions(tc.rec, recAt, tc.live, now, opts) {
+				t.Fatalf("%s iter %d: expected JSON with future field + created_at to pass deterministically", tc.name, i)
+			}
+			z1, z2, pinned := pin.Pair()
+			if !pinned || z1 != 22 || z2 != 0 {
+				t.Fatalf("%s iter %d: pin = (%d, %d, %v), want (22, 0, true)", tc.name, i, z1, z2, pinned)
+			}
+		}
+	}
+}
+
+func TestClockZone_ExactQuarterHourGridBucketNeverPins(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 1, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 1, 0, 0, time.UTC)
+	pin := NewClockZonePin()
+
+	// Hour bucket "15:00:00" vs "10:00:00" at 10:01Z must NOT pin (20, 0).
+	bucketOpts := Options{RecordedAt: recAt, Now: now, FieldName: "bucket_start", ClockZonePin: pin}
+	_ = MatchTimestamp("2026-12-25 15:00:00", "2026-12-26 10:00:00", bucketOpts)
+	_ = OutsideToInsideClockMismatchWithOptions(`{"bucket_start":"2026-12-25 15:00:00"}`, recAt, `{"bucket_start":"2026-12-26 10:00:00"}`, now, bucketOpts)
+	if z1, z2, pinned := pin.Pair(); pinned {
+		t.Fatalf("grid bucket must not pin ClockZonePin, got (%d, %d, true)", z1, z2)
+	}
+
+	// Subsequent genuine IST->UTC last_seen_at must pin (22, 0) and pass.
+	seenOpts := Options{RecordedAt: recAt, Now: now, FieldName: "last_seen_at", ClockZonePin: pin}
+	if !MatchTimestamp("2026-12-25 15:31:00", "2026-12-26 10:01:00", seenOpts) {
+		t.Fatal("expected subsequent IST->UTC last_seen_at to match")
+	}
+	if OutsideToInsideClockMismatchWithOptions(`{"last_seen_at":"2026-12-25 15:31:00"}`, recAt, `{"last_seen_at":"2026-12-26 10:01:00"}`, now, seenOpts) {
+		t.Fatal("expected subsequent IST->UTC last_seen_at to pass outside door")
+	}
+	z1, z2, pinned := pin.Pair()
+	if !pinned || z1 != 22 || z2 != 0 {
+		t.Fatalf("pin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+	}
 }

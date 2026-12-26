@@ -87,6 +87,7 @@ type dynamicMatchCandidate struct {
 	workloadClaimDiffs      int
 	unclearField            string
 	unclearReason           string
+	clockZonePin            *dynamicval.ClockZonePin
 }
 
 type dynamicEchoPair struct {
@@ -2239,17 +2240,20 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 				outcome.judged[m] = struct{}{}
 			}
-			if outsideToInsideClockMismatch(ctx, input, m, own, mockDb, n) {
+			candPin := baseOpts.ClockZonePin.Clone()
+			if outsideToInsideClockMismatchWithPin(ctx, input, m, own, mockDb, n, candPin) {
 				return false, nil
 			}
 			judgedSteps++
 			opts := baseOpts
 			opts.RecordedAt = recordedTimestampOf(m)
+			opts.ClockZonePin = candPin
 			strictDynamicJudged.Add(1)
 			cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, candMarks)
 			if !ok {
 				return false, nil
 			}
+			cand.clockZonePin = candPin
 			// A GET/HEAD recording already spent in this replay on another fixed
 			// date must not be reused for a second, different date. An exact-served
 			// own recording never answers a
@@ -3357,6 +3361,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
+		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		c, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
 		return ok && c.anyUnclear == isUnclear
 	}
@@ -3493,6 +3498,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		commit()
 	}
 	cand := candByMock[picked]
+	baseOpts.ClockZonePin.CommitFrom(cand.clockZonePin)
 	isExactMarkedNoiseFit := cand.hasMarkedNoiseExcuse && strictFitsMock(ctx, input, live, picked, n)
 	if servedTracker != nil {
 		if isExactMarkedNoiseFit {
@@ -3655,15 +3661,18 @@ func (h *HTTP) strictDynamicRepeatRead(
 		if onlyClockDiffs {
 			return nil
 		}
-		if outsideToInsideClockMismatch(ctx, input, m, ownedBy(ctx), mockDb, n) {
+		candPin := baseOpts.ClockZonePin.Clone()
+		if outsideToInsideClockMismatchWithPin(ctx, input, m, ownedBy(ctx), mockDb, n, candPin) {
 			continue
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
+		opts.ClockZonePin = candPin
 		cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
 		if !ok {
 			continue
 		}
+		cand.clockZonePin = candPin
 		if liveDateSig != "" {
 			if servedTracker != nil {
 				if prevSig, okSig := servedTracker.servedDateSigOf(m.Name); okSig && prevSig != "" && prevSig != liveDateSig {
@@ -3767,6 +3776,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 						zap.Int("echoedValues", echoed))
 				}
 			}
+			baseOpts.ClockZonePin.CommitFrom(c.clockZonePin)
 			return served
 		}
 	}
@@ -7438,10 +7448,10 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 			if !samePortPrivateIPv4(ru.Host, lu.Host) &&
 				rh != lh &&
 				(!isPrivateOrLoopbackIPv4(rh) || !isPrivateOrLoopbackIPv4(lh)) {
-				if hv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath+".host", rh, lh, opts); hv == dynamicval.VerdictDifferent {
+				if hv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, rh, lh, opts); hv == dynamicval.VerdictDifferent {
 					return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
 				}
-				if urlHostLabelsDifferentByDynamicVal(fieldPath+".host", rh, lh, opts) {
+				if urlHostLabelsDifferentByDynamicVal(fieldPath, rh, lh, opts) {
 					return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
 				}
 			}
@@ -7680,11 +7690,15 @@ func urlHostLabelsDifferentByDynamicVal(fieldPath, rh, lh string, opts dynamicva
 	if len(rl) != len(ll) {
 		return false
 	}
+	labelField := fieldPath
+	if len(rl) >= 2 {
+		labelField = ""
+	}
 	for i := range rl {
 		if rl[i] == ll[i] {
 			continue
 		}
-		if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, rl[i], ll[i], opts); v == dynamicval.VerdictDifferent {
+		if v, _, _ := dynamicval.MatchFieldValueVerdict(labelField, rl[i], ll[i], opts); v == dynamicval.VerdictDifferent {
 			return true
 		}
 	}

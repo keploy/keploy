@@ -129,3 +129,356 @@ func TestMySQLOutsideClockDoor_NoisedFieldsNeverRefused(t *testing.T) {
 		}
 	})
 }
+
+func TestMySQLOutsideClockDoor_CrossZoneAndDSTWritesMatched(t *testing.T) {
+	ctx := context.Background()
+
+	mkQueryWrite := func(name, sqlText, payload string, recAt time.Time, lastInsertID uint64) *models.Mock {
+		m := mkTestMySQLQueryMock(t, name, sqlText, payload, recAt, nil, nil)
+		if okp, ok := m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket); ok && okp != nil {
+			okp.LastInsertID = lastInsertID
+		}
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		return m
+	}
+	mkExecWrite := func(name, sqlText string, params []mysql.Parameter, payload string, recAt time.Time, lastInsertID uint64) *models.Mock {
+		m := mkTestMySQLExecMock(t, name, sqlText, params, payload, recAt, nil)
+		if okp, ok := m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket); ok && okp != nil {
+			okp.LastInsertID = lastInsertID
+		}
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		return m
+	}
+
+	setupManager := func(t *testing.T, mocks []*models.Mock, recAt, now time.Time) *proxy.MockManager {
+		t.Helper()
+		winStart := recAt.Add(time.Minute)
+		winEnd := recAt.Add(time.Hour)
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, mc := range mocks {
+				m := mc
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		names := make([]string, len(mocks))
+		for i, m := range mocks {
+			names[i] = m.Name
+		}
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, winEnd)
+		mm.ServeExactBackground(models.RecordedWithS12Routing, names, nil)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: winStart, End: winEnd}})
+		mm.ServeExactTest("test-1", nil)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	t.Run("new_york_oct_to_dec_dst_text_insert_with_last_insert_id", func(t *testing.T) {
+		recAt := time.Date(2026, 10, 20, 14, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 26, 14, 0, 7, 0, time.UTC)
+		recSQL1 := "INSERT INTO job_runs (name, created_at) VALUES ('nightly', '2026-10-20 10:00:07')"
+		recSQL2 := "INSERT INTO job_runs (name, created_at) VALUES ('nightly', '2026-10-20 10:00:08')"
+		liveSQL := "INSERT INTO job_runs (name, created_at) VALUES ('nightly', '2026-12-26 09:00:07')"
+		m1 := mkQueryWrite("ny-dst-q1", recSQL1, "ok-1", recAt, 101)
+		m2 := mkQueryWrite("ny-dst-q2", recSQL2, "ok-2", recAt.Add(time.Second), 102)
+		mm := setupManager(t, []*models.Mock{m1, m2}, recAt, now)
+		liveReq := liveTestQueryReq(liveSQL)
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, nil); err != nil || !ok {
+			t.Fatalf("expected NY Oct->Dec DST text INSERT with LastInsertID>0 to match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("new_york_oct_to_dec_dst_prepared_insert_with_last_insert_id", func(t *testing.T) {
+		recAt := time.Date(2026, 10, 20, 14, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 26, 14, 0, 7, 0, time.UTC)
+		const prepSQL = "INSERT INTO job_runs (name, created_at) VALUES (?, ?)"
+		m1 := mkExecWrite("ny-dst-e1", prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "nightly"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-10-20 10:00:07"},
+		}, "ok-1", recAt, 101)
+		m2 := mkExecWrite("ny-dst-e2", prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "nightly"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-10-20 10:00:08"},
+		}, "ok-2", recAt.Add(time.Second), 102)
+		mm := setupManager(t, []*models.Mock{m1, m2}, recAt, now)
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+		liveReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status: 0x17, StatementID: 1, IterationCount: 1, ParameterCount: 2,
+				NullBitmap: []byte{0}, NewParamsBindFlag: 1,
+				Parameters: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "nightly"},
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 09:00:07"},
+				},
+			},
+		}}
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, dc); err != nil || !ok {
+			t.Fatalf("expected NY Oct->Dec DST prepared INSERT with LastInsertID>0 to match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("kolkata_to_utc_text_insert_with_last_insert_id", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 10, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+		recSQL1 := "INSERT INTO job_runs (name, created_at) VALUES ('nightly', '2026-12-25 15:30:07')"
+		recSQL2 := "INSERT INTO job_runs (name, created_at) VALUES ('nightly', '2026-12-25 15:30:08')"
+		liveSQL := "INSERT INTO job_runs (name, created_at) VALUES ('nightly', '2026-12-26 10:00:05')"
+		m1 := mkQueryWrite("ist-utc-q1", recSQL1, "ok-1", recAt, 201)
+		m2 := mkQueryWrite("ist-utc-q2", recSQL2, "ok-2", recAt.Add(time.Second), 202)
+		mm := setupManager(t, []*models.Mock{m1, m2}, recAt, now)
+		liveReq := liveTestQueryReq(liveSQL)
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, nil); err != nil || !ok {
+			t.Fatalf("expected Kolkata->UTC text INSERT with LastInsertID>0 to match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("kolkata_to_utc_prepared_insert_with_last_insert_id", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 10, 0, 7, 0, time.UTC)
+		now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+		const prepSQL = "INSERT INTO job_runs (name, created_at) VALUES (?, ?)"
+		m1 := mkExecWrite("ist-utc-e1", prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "nightly"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 15:30:07"},
+		}, "ok-1", recAt, 201)
+		m2 := mkExecWrite("ist-utc-e2", prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "nightly"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 15:30:08"},
+		}, "ok-2", recAt.Add(time.Second), 202)
+		mm := setupManager(t, []*models.Mock{m1, m2}, recAt, now)
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+		liveReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status: 0x17, StatementID: 1, IterationCount: 1, ParameterCount: 2,
+				NullBitmap: []byte{0}, NewParamsBindFlag: 1,
+				Parameters: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "nightly"},
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:05"},
+				},
+			},
+		}}
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, dc); err != nil || !ok {
+			t.Fatalf("expected Kolkata->UTC prepared INSERT with LastInsertID>0 to match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("once_recorded_shedlock_update_shifted_kolkata_to_utc", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+		now := recAt.Add(24 * time.Hour)
+		const shedSQL = "UPDATE shedlock SET lock_until = ?, locked_at = ?, locked_by = ? WHERE name = ? AND lock_until <= ?"
+		mShed := mkTestMySQLExecMock(t, "shed-ist-1", shedSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 15:35:00"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 15:30:00"},
+			{Type: uint16(mysql.FieldTypeString), Value: "orders-api-7c9d8b6f5-x2k4p"},
+			{Type: uint16(mysql.FieldTypeString), Value: "sync_invoices"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-24 15:30:00"},
+		}, "shed-ok", recAt, nil)
+		mShed.Spec.Metadata["scope"] = "worker"
+		mShed.TestModeInfo.Lifetime = models.LifetimeSession
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			visit(mShed.Name, func() (*models.Mock, error) { return mShed, nil })
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, []*models.Mock{mShed}, models.BaseTime, recAt.Add(time.Hour))
+		mm.SetMocksWithWindow(nil, []*models.Mock{mShed}, recAt.Add(-time.Minute), recAt.Add(time.Minute))
+		mm.OpenExactTestConcurrent("T-shed", nil, []*models.Mock{mShed}, nil)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: shedSQL}}
+		liveShed := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 32}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status: 0x17, StatementID: 1, IterationCount: 1, ParameterCount: 5,
+				NullBitmap: []byte{0}, NewParamsBindFlag: 1,
+				Parameters: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 10:05:00"},
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 10:00:00"},
+					{Type: uint16(mysql.FieldTypeString), Value: "orders-api-9b8c7d6e5-q4m8n"},
+					{Type: uint16(mysql.FieldTypeString), Value: "sync_invoices"},
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 10:00:00"},
+				},
+			},
+		}}
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveShed, mm, dc); err != nil || !ok {
+			t.Fatalf("expected once-recorded ShedLock UPDATE Kolkata->UTC to match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+}
+
+func TestMySQLOutsideClockDoor_ExpiryColumnRefusedAndDoesNotPin(t *testing.T) {
+	ctx := context.Background()
+
+	setupManager := func(t *testing.T, mocks []*models.Mock, recAt, now time.Time) *proxy.MockManager {
+		t.Helper()
+		winStart := recAt.Add(time.Minute)
+		winEnd := recAt.Add(time.Hour)
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, mc := range mocks {
+				m := mc
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		names := make([]string, len(mocks))
+		for i, m := range mocks {
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			names[i] = m.Name
+		}
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, winEnd)
+		mm.ServeExactBackground(models.RecordedWithS12Routing, names, nil)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: winStart, End: winEnd}})
+		mm.ServeExactTest("test-1", nil)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	t.Run("shortened_expires_at_refused_and_never_pins_zone", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+		mExp1 := mkTestMySQLQueryMock(t, "sess-exp-1", "INSERT INTO sessions (expires_at) VALUES ('2026-12-25 11:00:00')", "ok-1", recAt, nil, nil)
+		mExp2 := mkTestMySQLQueryMock(t, "sess-exp-2", "INSERT INTO sessions (expires_at) VALUES ('2026-12-25 11:00:01')", "ok-2", recAt.Add(time.Second), nil, nil)
+		mIst := mkTestMySQLQueryMock(t, "heartbeat-ist", "SELECT id FROM heartbeats WHERE updated_at = '2026-12-25 15:30:00'", "ok-ist", recAt, nil, nil)
+		mm := setupManager(t, []*models.Mock{mExp1, mExp2, mIst}, recAt, now)
+
+		liveExp := liveTestQueryReq("INSERT INTO sessions (expires_at) VALUES ('2026-12-26 10:00:05')")
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExp, mm, nil); err != nil || ok {
+			t.Fatalf("expected outside INSERT with shortened expires_at (+1h -> +0h) to be refused, got ok=%v err=%v", ok, err)
+		}
+
+		// Pin must remain unpoisoned so a genuine Kolkata->UTC query still matches.
+		liveIst := liveTestQueryReq("SELECT id FROM heartbeats WHERE updated_at = '2026-12-26 10:00:05'")
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveIst, mm, nil); err != nil || !ok {
+			t.Fatalf("expected subsequent Kolkata->UTC SELECT to still match after refused expires_at, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("dst_extended_expires_at_refused", func(t *testing.T) {
+		recAt := time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC)
+		now := time.Date(2026, 7, 15, 10, 0, 5, 0, time.UTC)
+		mExp1 := mkTestMySQLQueryMock(t, "sess-dst-1", "INSERT INTO sessions (expires_at) VALUES ('2026-01-15 11:00:00')", "ok-1", recAt, nil, nil)
+		mExp2 := mkTestMySQLQueryMock(t, "sess-dst-2", "INSERT INTO sessions (expires_at) VALUES ('2026-01-15 11:00:01')", "ok-2", recAt.Add(time.Second), nil, nil)
+		mm := setupManager(t, []*models.Mock{mExp1, mExp2}, recAt, now)
+
+		liveExp := liveTestQueryReq("INSERT INTO sessions (expires_at) VALUES ('2026-07-15 12:00:05')")
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExp, mm, nil); err != nil || ok {
+			t.Fatalf("expected outside INSERT with extended expires_at across winter->summer (+1h -> +2h) to be refused, got ok=%v err=%v", ok, err)
+		}
+	})
+}
+
+func TestMySQLOutsideClockDoor_ColumnOrderPreScanSessionsAndBookings(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 25, 10, 0, 3, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+
+	setupManager := func(t *testing.T, mocks []*models.Mock) *proxy.MockManager {
+		t.Helper()
+		winStart := recAt.Add(time.Minute)
+		winEnd := recAt.Add(time.Hour)
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, mc := range mocks {
+				m := mc
+				if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		names := make([]string, len(mocks))
+		for i, m := range mocks {
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			names[i] = m.Name
+		}
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, winEnd)
+		mm.ServeExactBackground(models.RecordedWithS12Routing, names, nil)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: winStart, End: winEnd}})
+		mm.ServeExactTest("test-1", nil)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	t.Run("sessions_expires_at_before_created_at_ist_to_utc", func(t *testing.T) {
+		const prepSQL = "INSERT INTO sessions (token, expires_at, created_at) VALUES (?, ?, ?)"
+		m1 := mkTestMySQLExecMock(t, "sess-col-1", prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "tok-a1b2c3d4e5f6"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 16:00:03"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 15:30:03"},
+		}, "ok-1", recAt, nil)
+		m2 := mkTestMySQLExecMock(t, "sess-col-2", prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "tok-b2c3d4e5f6a1"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 16:00:04"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 15:30:04"},
+		}, "ok-2", recAt.Add(time.Second), nil)
+		mm := setupManager(t, []*models.Mock{m1, m2})
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+		liveReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status: 0x17, StatementID: 1, IterationCount: 1, ParameterCount: 3,
+				NullBitmap: []byte{0}, NewParamsBindFlag: 1,
+				Parameters: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "tok-f9e8d7c6b5a4"},
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:30:05"},
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:05"},
+				},
+			},
+		}}
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, dc); err != nil || !ok {
+			t.Fatalf("expected INSERT INTO sessions(token, expires_at, created_at) IST->UTC to match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("bookings_starts_at_before_created_at_ist_to_utc", func(t *testing.T) {
+		const prepSQL = "INSERT INTO bookings (starts_at, created_at) VALUES (?, ?)"
+		m1 := mkTestMySQLExecMock(t, "book-col-1", prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 16:30:03"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 15:30:03"},
+		}, "ok-1", recAt, nil)
+		m2 := mkTestMySQLExecMock(t, "book-col-2", prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 16:30:04"},
+			{Type: uint16(mysql.FieldTypeString), Value: "2026-12-25 15:30:04"},
+		}, "ok-2", recAt.Add(time.Second), nil)
+		mm := setupManager(t, []*models.Mock{m1, m2})
+		dc := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: prepSQL}}
+		liveReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 64}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status: 0x17, StatementID: 1, IterationCount: 1, ParameterCount: 2,
+				NullBitmap: []byte{0}, NewParamsBindFlag: 1,
+				Parameters: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 11:00:05"},
+					{Type: uint16(mysql.FieldTypeString), Value: "2026-12-26 10:00:05"},
+				},
+			},
+		}}
+		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, dc); err != nil || !ok {
+			t.Fatalf("expected INSERT INTO bookings(starts_at, created_at) IST->UTC to match, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+}
