@@ -2099,6 +2099,17 @@ func newMySQLOutsideSecondLookEval(
 }
 
 func (ev *mysqlOutsideSecondLookEval) singleRecordedSlot(m *models.Mock, slotIdx int) bool {
+	if !isMySQLAtAppStart(ev.mockDb) {
+		return false
+	}
+	if !integrations.AllowSingleRecordedOutsideValue(ev.mockDb, m) {
+		return false
+	}
+	if m == nil ||
+		isMySQLOutsideUsedByEitherLedger(ev.mockDb, m.Name) ||
+		isMySQLMockServedInReplay(ev.mockDb, m.Name) {
+		return false
+	}
 	candRecDB := ""
 	if ev.liveDB != "" && m != nil {
 		candRecDB, _ = mysqlRecordedDBAndUserWithConn(ev.mockDb, m, false)
@@ -3256,6 +3267,85 @@ func mysqlCommandKey(req mysql.Request, decodeCtx *wire.DecodeContext, dbName, u
 		}
 		writeLiveUint64(h, uint64(sp.ParameterID))
 		writeLiveBytes(h, sp.Data)
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, true
+}
+
+// mysqlOutsideWriteCallerKey builds a per-caller identity key for an outside
+// write (COM_QUERY or COM_STMT_EXECUTE) by normalizing only clock-date/time
+// scalar literals and parameters to a canonical placeholder while keeping SQL
+// shape, database, user, and every non-clock value verbatim. Two calls from
+// the same worker with moving timestamps share one key; a different worker or
+// different payload value produces a distinct key.
+func mysqlOutsideWriteCallerKey(req mysql.Request, decodeCtx *wire.DecodeContext, dbName, userName string) ([32]byte, bool) {
+	var zero [32]byte
+	if req.Header == nil {
+		return zero, false
+	}
+	cmdType := req.Header.Type
+	if cmdType != comQuery && cmdType != comStmtExecute {
+		return zero, false
+	}
+	h := sha256.New()
+	writeLiveStr(h, cmdType)
+	writeLiveStr(h, dbName)
+	writeLiveStr(h, userName)
+	switch cmdType {
+	case comQuery:
+		qp, ok := req.Message.(*mysql.QueryPacket)
+		if !ok || qp == nil {
+			return zero, false
+		}
+		norm := sqlStatementIdentity(qp.Query)
+		if norm == "" {
+			return zero, false
+		}
+		if sh := extractQueryShape(norm); sh != nil && sh.ok {
+			writeLiveStr(h, sh.template)
+			writeLiveUint64(h, uint64(len(sh.literals)))
+			for _, lit := range sh.literals {
+				raw := unquoteSQLLiteral(lit)
+				if raw != "" && mysqlValueLooksLikeClockDateOrTime(raw) {
+					writeLiveStr(h, "\x01<clock>")
+				} else {
+					writeLiveStr(h, lit)
+				}
+			}
+		} else {
+			writeLiveStr(h, norm)
+		}
+	case comStmtExecute:
+		ep, ok := req.Message.(*mysql.StmtExecutePacket)
+		if !ok || ep == nil {
+			return zero, false
+		}
+		stmtParams := -1
+		var liveSQL string
+		if decodeCtx != nil {
+			if prep := decodeCtx.PreparedStatements[ep.StatementID]; prep != nil {
+				stmtParams = int(prep.NumParams)
+			}
+			liveSQL = decodeCtx.StmtIDToQuery[ep.StatementID]
+		}
+		if liveSQL == "" {
+			liveSQL = req.StoredQuery()
+		}
+		norm := foldKey(sqlStatementIdentity(liveSQL))
+		if norm == "" {
+			return zero, false
+		}
+		writeLiveStr(h, norm)
+		params := executeOwnParameters(ep, stmtParams)
+		writeLiveUint64(h, uint64(len(params)))
+		for _, p := range params {
+			if s, sOK := rawMySQLParamScalarText(p.Value); sOK && s != "" && mysqlValueLooksLikeClockDateOrTime(s) {
+				writeLiveStr(h, "\x01<clock>")
+			} else {
+				writeLiveParam(h, p)
+			}
+		}
 	}
 	var sum [32]byte
 	h.Sum(sum[:0])

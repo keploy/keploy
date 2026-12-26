@@ -963,7 +963,7 @@ func mysqlSoleWriteValueKnownFromOrigin(
 					return false
 				}
 				if inbound.FromOutside(v) || inbound.HasOutsideWordOrPhrase(v) ||
-					inbound.HasAnyInboundFieldValue(v) || inbound.Contains(v) {
+					inbound.Contains(v) {
 					return true
 				}
 				if colName != "" && inbound.HasInboundFieldValue(colName, v) {
@@ -971,7 +971,7 @@ func mysqlSoleWriteValueKnownFromOrigin(
 				}
 				if low := strings.ToLower(v); low != v {
 					if inbound.FromOutside(low) || inbound.HasOutsideWordOrPhrase(low) ||
-						inbound.HasAnyInboundFieldValue(low) || inbound.Contains(low) {
+						inbound.Contains(low) {
 						return true
 					}
 					if colName != "" && inbound.HasInboundFieldValue(colName, low) {

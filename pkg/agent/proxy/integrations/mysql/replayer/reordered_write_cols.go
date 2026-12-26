@@ -1627,6 +1627,9 @@ func pickReorderedMySQLWriteMockWithStop(
 			if testsOwn != nil && testsOwn(m) != wantOwn {
 				continue
 			}
+			if (!wantOwn || testsOwn == nil) && integrations.MappedToOtherTest(mockDb, m.Name) {
+				continue
+			}
 			if isOutsideWrite && (isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m)) {
 				continue
 			}
@@ -1678,6 +1681,9 @@ func pickReorderedMySQLWriteMockWithStop(
 			if testsOwn != nil && testsOwn(m) != wantOwn {
 				continue
 			}
+			if (!wantOwn || testsOwn == nil) && integrations.MappedToOtherTest(mockDb, m.Name) {
+				continue
+			}
 			if evaluated >= maxUniqueFitCandidates {
 				break
 			}
@@ -1719,6 +1725,14 @@ func pickReorderedMySQLWriteMockWithStop(
 					}
 				}
 			} else if (!appMadeOrOrderOnly || measuredOnly) && (!isWrite || !isOutsideCand || !lastEvalShortUnrecCode) {
+				markedNoise := masked && ur == "noise_mark"
+				effVerdict := v
+				if lastEvalRank.unclear == 0 && (lastEvalRank.strictClockDates > 0 || lastEvalRank.sameMonthDates > 0) {
+					effVerdict = dynamicval.VerdictAppMinted
+				}
+				if !integrations.AllowOutsideRecordingChangedValue(mockDb, m, effVerdict, markedNoise, isWrite) {
+					continue
+				}
 				better := firstUnclear == nil || (firstUnclearMasked && !masked)
 				if !better && firstUnclearMasked == masked {
 					if isOutsideWrite {
@@ -1944,6 +1958,9 @@ func mysqlOutsideWriteBelongsToAnyTest(mockDb integrations.MockMemDb, m *models.
 		return false
 	}
 	if integrations.OwnedByOpenTest(mockDb, m) {
+		return true
+	}
+	if integrations.MappedToOtherTest(mockDb, m.Name) {
 		return true
 	}
 	return mysqlOutsideWriteBelongsToAnyTestSetWide(mockDb, m)
@@ -6174,6 +6191,9 @@ func pickMySQLClockDistanceMockWithOutsideProbed(
 			if testsOwn != nil && testsOwn(m) != wantOwn {
 				continue
 			}
+			if (!wantOwn || testsOwn == nil) && integrations.MappedToOtherTest(mockDb, m.Name) {
+				continue
+			}
 			if isOutsideWrite && (isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m)) {
 				continue
 			}
@@ -6280,7 +6300,7 @@ func pickMySQLClockDistanceMockWithOutsideProbed(
 						break
 					}
 				}
-				if expExec == nil || recSQL == "" || !strings.EqualFold(recSQL, liveSQL) {
+				if expExec == nil || recSQL == "" || !strings.EqualFold(recSQL, sqlStatementIdentity(liveSQL)) {
 					continue
 				}
 				recParams := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, len(liveParams))]

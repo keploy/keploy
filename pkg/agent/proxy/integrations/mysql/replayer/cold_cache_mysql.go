@@ -62,12 +62,10 @@ func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext)
 		id := sqlStatementIdentity(q)
 		if id == "" {
 			// Legacy recordings (v3.6.x) did not persist the prepared query text
-			// on COM_STMT_EXECUTE packets; index them under a dedicated unnamed
-			// bucket so ColdCacheReadPool can resolve them via COM_STMT_PREPARE.
-			if decodeCtx == nil {
-				return []string{keyExecute + "<unnamed>"}, ""
-			}
-			return nil, ""
+			// on COM_STMT_EXECUTE packets; index and look them up under a
+			// dedicated unnamed bucket so keyed lookup never falls back to an
+			// unkeyed walk.
+			return []string{keyExecute + "<unnamed>"}, ""
 		}
 		if decodeCtx != nil {
 			return []string{keyExecute + foldKey(id), keyExecute + "<unnamed>"}, sqlLogShape(q)

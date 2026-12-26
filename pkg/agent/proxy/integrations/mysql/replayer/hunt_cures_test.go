@@ -1380,10 +1380,10 @@ func TestMySQL_OutsideQueryExactHitSettlesOnFirstPassWithoutFullScan(t *testing.
 }
 
 type appStartDiskStubDb struct {
-	integrations.MockMemDb
-	mm        *proxy.MockManager
+	*proxy.MockManager
 	disk      []*models.Mock
 	admitted  map[string]bool
+	used      map[string]bool
 	updateHit []string
 	reached   int
 }
@@ -1395,19 +1395,27 @@ func (s *appStartDiskStubDb) UpdateUnFilteredMock(old, updated *models.Mock) boo
 	s.updateHit = append(s.updateHit, old.Name)
 	return true
 }
-func (s *appStartDiskStubDb) OutsideTestView() bool { return true }
-func (s *appStartDiskStubDb) OutsideTestPool(kind models.Kind) ([]*models.Mock, []*models.Mock, bool) {
-	return s.mm.OutsideTestPool(kind)
+func (s *appStartDiskStubDb) MarkMockAsUsed(mock models.Mock) bool {
+	if !s.admitted[mock.Name] {
+		return false
+	}
+	if s.used == nil {
+		s.used = make(map[string]bool)
+	}
+	s.used[mock.Name] = true
+	s.updateHit = append(s.updateHit, mock.Name)
+	return true
+}
+func (s *appStartDiskStubDb) IsOutsidePoolUsed(name string) bool { return s.used[name] }
+func (s *appStartDiskStubDb) OutsideTestView() (bool, bool)      { return true, true }
+func (s *appStartDiskStubDb) BeforeFirstTest() bool              { return s.reached == 0 }
+func (s *appStartDiskStubDb) MarkCallRound() integrations.CallRound {
+	return integrations.NewCallRound(0, nil).WithBeforeFirstTest(s.reached == 0)
 }
 func (s *appStartDiskStubDb) RunPlace() models.RunPlace { return models.RunPlace{Reached: s.reached} }
-func (s *appStartDiskStubDb) RunPlaceChanged() <-chan struct{} {
-	return s.mm.RunPlaceChanged()
+func (s *appStartDiskStubDb) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
+	return s, func() bool { return false }
 }
-func (s *appStartDiskStubDb) IdleUntilRunPlaceChanges(changed <-chan struct{}, mark func() (release func())) (func(), bool) {
-	return s.mm.IdleUntilRunPlaceChanges(changed, mark)
-}
-func (s *appStartDiskStubDb) OpenTestRecordings() []*models.Mock { return s.mm.OpenTestRecordings() }
-func (s *appStartDiskStubDb) ClaimHold(name string) bool         { return s.mm.ClaimHold(name) }
 func (s *appStartDiskStubDb) RangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	if kind != models.MySQL {
 		return true, nil
@@ -1444,12 +1452,15 @@ func TestMySQL_AppStartMissStreamsRangeRecordedSetUnsetProven(t *testing.T) {
 	mm.SetMocksWithWindow(nil, []*models.Mock{bootOther}, models.BaseTime, base.Add(time.Minute))
 	mm.ServeExactPool("startup", []string{bootOther.Name})
 
+	diskHitAfter := mkAutoLearnQueryMock("disk-appstart-after", "SELECT value FROM boot_cfg WHERE k = 'after'", 88, base.Add(16*time.Second))
+	diskHitAfter.Spec.Metadata["database"] = "shop"
+	diskHitAfter.TestModeInfo.Lifetime = models.LifetimeSession
+
 	stub := &appStartDiskStubDb{
-		MockMemDb: mm,
-		mm:        mm,
-		disk:      []*models.Mock{bootOther, diskHit},
-		admitted:  map[string]bool{diskHit.Name: true},
-		reached:   0,
+		MockManager: mm,
+		disk:        []*models.Mock{bootOther, diskHit, diskHitAfter},
+		admitted:    map[string]bool{diskHit.Name: true, diskHitAfter.Name: true},
+		reached:     0,
 	}
 
 	req, dctx := mkAutoLearnQueryLive("SELECT value FROM boot_cfg WHERE k = 'mode'")
@@ -1459,7 +1470,7 @@ func TestMySQL_AppStartMissStreamsRangeRecordedSetUnsetProven(t *testing.T) {
 		t.Fatalf("app-start disk miss lookup: want rows=77, got ok=%v rows=%d err=%v miss=%s", ok, okRowsOf(resp), err, miss)
 	}
 	if len(stub.updateHit) != 1 || stub.updateHit[0] != diskHit.Name {
-		t.Fatalf("want UpdateUnFilteredMock called only for %s, got %v", diskHit.Name, stub.updateHit)
+		t.Fatalf("want disk hit recorded only for %s, got %v", diskHit.Name, stub.updateHit)
 	}
 
 	// Unrecorded app-start call still misses cleanly.
@@ -1472,7 +1483,9 @@ func TestMySQL_AppStartMissStreamsRangeRecordedSetUnsetProven(t *testing.T) {
 	// Once the first test has started (Reached > 0), app-start disk lookup stops.
 	stub.reached = 1
 	stub.updateHit = nil
-	if _, okAfter, _, errAfter := replayer.MatchForTest(ctx, zap.NewNop(), req, stub, dctx); errAfter != nil || okAfter || len(stub.updateHit) != 0 {
+	reqAfter, dcAfter := mkAutoLearnQueryLive("SELECT value FROM boot_cfg WHERE k = 'after'")
+	dcAfter.Database = "shop"
+	if _, okAfter, _, errAfter := replayer.MatchForTest(ctx, zap.NewNop(), reqAfter, stub, dcAfter); errAfter != nil || okAfter || len(stub.updateHit) != 0 {
 		t.Fatalf("post-startup miss must not invoke app-start disk lookup, got ok=%v err=%v hits=%v", okAfter, errAfter, stub.updateHit)
 	}
 

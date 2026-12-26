@@ -2846,6 +2846,9 @@ func pickExcusedMySQLMockWithOpts(
 			if testsOwn != nil && testsOwn(m) != wantOwn {
 				continue
 			}
+			if (!wantOwn || testsOwn == nil) && integrations.MappedToOtherTest(mockDb, m.Name) {
+				continue
+			}
 			if evaluated >= maxUniqueFitCandidates {
 				if firstLitApp != nil || firstAppMinted != nil || firstLitUnclear != nil || firstUnclear != nil || !wantOwn || evaluated >= maxUniqueFitCandidates*8 {
 					hitCap = true
@@ -2963,6 +2966,14 @@ func pickExcusedMySQLMockWithOpts(
 					}
 				}
 			case dynamicval.VerdictUnclear:
+				markedNoise := uReason == "noise_mark" && tracker.unclearLeaves == 0
+				effVerdict := v
+				if tracker.unclearLeaves == 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+					effVerdict = dynamicval.VerdictAppMinted
+				}
+				if !integrations.AllowOutsideRecordingChangedValue(mockDb, m, effVerdict, markedNoise, isWrite) {
+					continue
+				}
 				measuredOnly := tracker.onlyMeasured()
 				if (isWrite && isOutsideCand && tracker.sawShortUnrecognizedCode) || (appMadeOrOrderOnly && !measuredOnly) {
 					continue
@@ -3438,6 +3449,9 @@ func pickExcusedMySQLExecDynamicTableMock(
 			if testsOwn != nil && testsOwn(m) != wantOwn {
 				continue
 			}
+			if (!wantOwn || testsOwn == nil) && integrations.MappedToOtherTest(mockDb, m.Name) {
+				continue
+			}
 			if evaluated >= maxUniqueFitCandidates {
 				if firstLitApp != nil || firstAppMinted != nil || firstLitUnclear != nil || firstUnclear != nil || !wantOwn || evaluated >= maxUniqueFitCandidates*8 {
 					hitCap = true
@@ -3577,6 +3591,14 @@ func pickExcusedMySQLExecDynamicTableMock(
 					}
 				}
 			case dynamicval.VerdictUnclear:
+				markedNoise := uReason == "noise_mark" && tracker.unclearLeaves == 0
+				effVerdict := overall
+				if tracker.unclearLeaves == 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
+					effVerdict = dynamicval.VerdictAppMinted
+				}
+				if !integrations.AllowOutsideRecordingChangedValue(mockDb, m, effVerdict, markedNoise, isDynWrite) {
+					continue
+				}
 				if (isDynWrite && isOutsideDyn && tracker.sawShortUnrecognizedCode) || (appMadeOrOrderOnly && !measuredOnly) {
 					continue
 				}

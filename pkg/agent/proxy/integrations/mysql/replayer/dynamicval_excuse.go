@@ -938,6 +938,7 @@ type mysqlDynamicNoticeState struct {
 	outsideChangedUsed map[string]struct{}
 	workerInTestServed map[string]struct{}
 	outsideLastRead    map[[32]byte]*mysql.Response
+	outsideWriteTakers map[[32]byte]*mysql.Response
 	readHighWater      map[[32]byte]mysqlReadHighWater
 	servedWrites       []*models.Mock
 }
@@ -1033,6 +1034,7 @@ func (s *mysqlDynamicNoticeState) clearOutsideLocked() {
 	s.outsideChangedUsed = nil
 	s.workerInTestServed = nil
 	s.outsideLastRead = nil
+	s.outsideWriteTakers = nil
 	s.readHighWater = nil
 	s.outsideEpoch = 0
 	s.outsideSetGen = 0
@@ -1115,7 +1117,7 @@ func (s *mysqlDynamicNoticeState) armWhenRestaged(mockDb integrations.MockMemDb,
 		if s.outsideStaleLocked(curEpoch, curGen) {
 			s.clearOutsideLocked()
 		}
-		keepArmed := sameSet || len(s.outsideServed) > 0 || len(s.outsideChangedUsed) > 0 || len(s.outsideLastRead) > 0 || len(s.readHighWater) > 0
+		keepArmed := sameSet || len(s.outsideServed) > 0 || len(s.outsideChangedUsed) > 0 || len(s.outsideLastRead) > 0 || len(s.outsideWriteTakers) > 0 || len(s.readHighWater) > 0
 		s.mu.Unlock()
 		if keepArmed && !inArm.Load() {
 			s.armWhenRestaged(target, curKey)
@@ -1574,6 +1576,98 @@ func lookupMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request
 		return nil
 	}
 	resp := state.outsideLastRead[key]
+	if resp == nil {
+		return nil
+	}
+	cp := *resp
+	return &cp
+}
+
+// noteMySQLOutsideWriteTaker records the last outside write response served
+// for this live caller (clock-date/time slots normalized, non-clock values
+// verbatim) so the same live caller may repeat its already-taken outside write
+// in gaps between tests while a different caller stays refused.
+func noteMySQLOutsideWriteTaker(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, resp *mysql.Response) {
+	if mockDb == nil || resp == nil || req.Header == nil || isProbeMockDb(mockDb) {
+		return
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	key, keyOK := mysqlOutsideWriteCallerKey(req, decodeCtx, liveDB, liveUser)
+	if !keyOK {
+		return
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return
+	}
+	cp := *resp
+	setKey, _ := mysqlServedScopeKey(target)
+	curEpoch, curGen := mysqlOutsideKeys(target)
+	state.mu.Lock()
+	if state.outsideStaleLocked(curEpoch, curGen) {
+		state.clearOutsideLocked()
+	}
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.outsideWriteTakers) == 0 && len(state.readHighWater) == 0
+	if setKey != 0 {
+		state.setKey = setKey
+	}
+	state.recordOutsideKeysLocked(curEpoch, curGen)
+	if state.outsideWriteTakers == nil {
+		state.outsideWriteTakers = make(map[[32]byte]*mysql.Response, 16)
+	}
+	if _, exists := state.outsideWriteTakers[key]; exists || len(state.outsideWriteTakers) < maxMySQLReplayServedTracked {
+		state.outsideWriteTakers[key] = &cp
+	}
+	state.mu.Unlock()
+	if needArm {
+		state.armWhenRestaged(target, setKey)
+	}
+}
+
+// lookupMySQLOutsideWriteGapRepeat returns the previously served outside write
+// response for this exact live caller when running in a gap after the first
+// test (!isMySQLAtAppStart). It never answers at app start (before the first
+// test) or for a caller that has not previously taken an outside write.
+func lookupMySQLOutsideWriteGapRepeat(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) *mysql.Response {
+	if mockDb == nil || req.Header == nil || isMySQLAtAppStart(mockDb) || integrations.MockReplaySession(mockDb) {
+		return nil
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	key, keyOK := mysqlOutsideWriteCallerKey(req, decodeCtx, liveDB, liveUser)
+	if !keyOK {
+		return nil
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return nil
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return nil
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return nil
+	}
+	curEpoch, curGen := mysqlOutsideKeys(target)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.outsideStaleLocked(curEpoch, curGen) {
+		return nil
+	}
+	resp := state.outsideWriteTakers[key]
 	if resp == nil {
 		return nil
 	}
