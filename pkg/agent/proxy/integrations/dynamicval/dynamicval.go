@@ -299,6 +299,12 @@ type Options struct {
 	// DynamicValOptions when an inbound index is present) so MatchLive detects
 	// a column specialized for another test and re-checks recorded phrases.
 	PhraseScopeOwner *KnownSet
+	// HasInboundDay, when non-nil, reports whether the calendar date
+	// (year, month, day) appeared in the open test's own inbound request
+	// (typically KnownSet.HasInboundDay). Consulted only on live values so
+	// outside recordings are refused when the live call asks for a day
+	// originating from the test's own request.
+	HasInboundDay func(year, month, day int) bool
 }
 
 type inboundPairMatchKind uint8
