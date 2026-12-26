@@ -143,6 +143,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			}
 		} else {
 			sess.MarkMockComplete()
+			sess.MockHeld()
 		}
 		if notifyResynced {
 			sess.NotifyResynced()
@@ -452,6 +453,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 		}
 
 		exchanges++
+		h.noteRequestPassThroughState(ctx, sess, finalReq, destPort)
 
 		// If this request routes to a long-poll async lane, disarm the
 		// supervisor's hang watchdog for this connection before we block on
@@ -1074,6 +1076,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				pendingConfirm = nil
 			}
 			sess.MarkMockComplete()
+			sess.MockHeld()
 			exchanges++
 			if upgraded {
 				passUpgradeThrough(sess)
@@ -1302,6 +1305,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// Its read ended, so nothing more of the connection is
 				// read.
 				sess.MarkMockComplete()
+				sess.MockHeld()
 				return nil
 			}
 			// The body ends at the upstream's close, and its read did not
@@ -1462,8 +1466,11 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				}
 			} else {
 				// Nothing recorded for this exchange (a passthrough), so a mark
-				// set during it must not leave out the next exchange's mock.
+				// set during it must not leave out the next exchange's mock,
+				// and pending work must be cleared so an idle connection is not
+				// retired by the hang watchdog.
 				sess.MarkMockComplete()
+				sess.MockHeld()
 			}
 		}
 		if upgraded {
@@ -2080,6 +2087,7 @@ func (h *HTTP) recordFault(ctx context.Context, sess *supervisor.Session, logger
 	}
 	if mock == nil {
 		sess.MarkMockComplete()
+		sess.MockHeld()
 		return false, nil
 	}
 	noteFaultRecorded(logger, mock)
@@ -3109,6 +3117,30 @@ func (h *HTTP) passThrough(ctx context.Context, req *http.Request, destPort uint
 		return true, rule, matched
 	}
 	return false, rule, matched
+}
+
+// noteRequestPassThroughState records on sess whether reqBytes is a
+// pass-through skipped call or a recordable call before waiting on the
+// upstream response, so a pass-through-only connection never suppresses tests
+// if retired while a shared connection that opens a recordable call
+// immediately re-enables suppression.
+func (h *HTTP) noteRequestPassThroughState(ctx context.Context, sess *supervisor.Session, reqBytes []byte, destPort uint) {
+	if sess == nil {
+		return
+	}
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(reqBytes)))
+	if err != nil {
+		sess.NoteRecordableCall()
+		return
+	}
+	req.Header.Set("Host", req.Host)
+	destPort = recordedDestPort(destPort, sess.Opts)
+	skip, _, _ := h.passThrough(ctx, req, destPort, sess.Opts)
+	if skip {
+		sess.NotePassThroughSkipped()
+	} else {
+		sess.NoteRecordableCall()
+	}
 }
 
 // recordsNothing reports whether keploy records nothing of the call whose

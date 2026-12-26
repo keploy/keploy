@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -136,6 +138,9 @@ func (p *Proxy) recordViaSupervisor(
 		// must not touch Ingress/Egress net.Conn values on the V2 path.
 		TLSUpgrader: nil,
 		ErrGroup:    errGrp,
+	}
+	if connIsUnconditionalPassThroughSkip(opts, dstConn) {
+		svSess.NotePassThroughSkipped()
 	}
 
 	// Build the relay. It owns srcConn/dstConn for the duration of its
@@ -1034,6 +1039,48 @@ func applyEndAtHole(cfg *relay.Config, sess *supervisor.Session, parser integrat
 func parserCanEndAtHole(parser integrations.Integrations) bool {
 	ep, ok := parser.(integrations.EndAtHoleCapable)
 	return ok && ep.CanEndAtHole()
+}
+
+// connIsUnconditionalPassThroughSkip reports whether an explicit
+// PassThroughPorts rule unconditionally skips every call to dstConn's
+// destination (empty Path and Method with Mode == PassThroughSkip).
+func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net.Conn) bool {
+	if len(opts.PassThroughPorts) == 0 {
+		return false
+	}
+	var port uint32
+	var host string
+	if opts.DstCfg != nil {
+		port = uint32(opts.DstCfg.Port)
+		host = opts.DstCfg.Addr
+	}
+	if dstConn != nil && dstConn.RemoteAddr() != nil {
+		if h, p, err := net.SplitHostPort(dstConn.RemoteAddr().String()); err == nil {
+			if host == "" {
+				host = h
+			}
+			if port == 0 {
+				if n, err := strconv.Atoi(p); err == nil && n > 0 {
+					port = uint32(n)
+				}
+			}
+		}
+	}
+	for _, r := range opts.PassThroughPorts {
+		if r.Mode != models.PassThroughSkip || r.Path != "" || r.Method != "" {
+			continue
+		}
+		if r.Port != 0 && r.Port != port {
+			continue
+		}
+		if r.Host != "" && !strings.EqualFold(r.Host, host) {
+			continue
+		}
+		if r.Port != 0 || r.Host != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // retiredNextStep is the next step of the "parser retired" warning. It says

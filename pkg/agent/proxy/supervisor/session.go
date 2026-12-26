@@ -291,6 +291,11 @@ type Session struct {
 	// progress can never share a bit.
 	progressed atomic.Bool
 
+	// passThroughFlags packs passThroughSeen (bit 0) and recordableSeen (bit 1)
+	// into the 4 padding bytes after progressed so Session stays in the 640 B
+	// size class.
+	passThroughFlags atomic.Uint32
+
 	// retired is the supervisor's, closed as it retires the parser (Retired);
 	// Supervisor.Run sets it before the parser runs.
 	retired <-chan struct{}
@@ -1002,7 +1007,7 @@ func (s *Session) LeaveOutIfIncomplete(m *models.Mock) bool {
 // that sets a per-app s.Mgr must likewise give its suppressor a per-app reader;
 // there is no global fan-out for orphan windows (unlike memory pressure).
 func (s *Session) RecordOrphanWindow(start, end time.Time) {
-	if s == nil {
+	if s == nil || s.PassThroughOnly() {
 		return
 	}
 	if s.Orphans != nil {
@@ -1010,6 +1015,41 @@ func (s *Session) RecordOrphanWindow(start, end time.Time) {
 		return
 	}
 	s.manager().RecordOrphanWindow(start, end)
+}
+
+const (
+	sessionPassThroughSeenBit uint32 = 1 << 0
+	sessionRecordableSeenBit  uint32 = 1 << 1
+)
+
+// NotePassThroughSkipped records that this connection observed a call skipped
+// by egress pass-through rules. A connection that has only ever carried
+// passed-through calls (PassThroughOnly) never suppresses test cases on
+// retirement or capture loss. Nil-safe.
+func (s *Session) NotePassThroughSkipped() {
+	if s != nil {
+		s.passThroughFlags.Or(sessionPassThroughSeenBit)
+	}
+}
+
+// NoteRecordableCall records that this connection observed a recordable
+// (non-pass-through) call so any later retirement or capture loss suppresses
+// overlapping test cases. Nil-safe.
+func (s *Session) NoteRecordableCall() {
+	if s != nil {
+		s.passThroughFlags.Or(sessionRecordableSeenBit)
+	}
+}
+
+// PassThroughOnly reports whether this connection has only ever carried
+// passed-through calls (at least one pass-through skip and zero recordable
+// calls observed). Nil-safe.
+func (s *Session) PassThroughOnly() bool {
+	if s == nil {
+		return false
+	}
+	f := s.passThroughFlags.Load()
+	return f&sessionPassThroughSeenBit != 0 && f&sessionRecordableSeenBit == 0
 }
 
 // RecordStopCutWindow records [start, end] as a span of requests the
@@ -1022,7 +1062,7 @@ func (s *Session) RecordOrphanWindow(start, end time.Time) {
 // (Orphans: a DaemonSet agent, per pod) gets it as an orphan span alone: it
 // leaves out the same test cases, which are not named by test case there.
 func (s *Session) RecordStopCutWindow(start, end time.Time) {
-	if s == nil {
+	if s == nil || s.PassThroughOnly() {
 		return
 	}
 	if s.Orphans != nil {
@@ -1182,7 +1222,7 @@ type OrphanSpans interface {
 // mock left out: Session.retire), and every test case recorded against it
 // would otherwise ship mock-less and replay as match_phase=no_mocks.
 func (s *Session) OpenOrphanWindow(start time.Time) func() {
-	if s == nil {
+	if s == nil || s.PassThroughOnly() {
 		return func() {}
 	}
 	if s.Orphans != nil {
@@ -1363,6 +1403,7 @@ func (s *Session) emitMockCore(m *models.Mock, shutdown bool) (bool, error) {
 	if s == nil || m == nil {
 		return false, nil
 	}
+	s.NoteRecordableCall()
 	s.handedOver()
 	if s.LeaveOutIfIncomplete(m) {
 		// Left out, and the flag reset, so the next mock in this cycle
