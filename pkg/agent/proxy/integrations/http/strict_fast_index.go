@@ -2471,7 +2471,7 @@ func (h *HTTP) strictLastDoorServe(
 	if candMock == nil || candMock.Spec.HTTPReq == nil {
 		return nil, false, nil
 	}
-	basePin := integrations.DynamicValOptions(mockDb, recordedTimestampOf(candMock)).ClockZonePin
+	basePin := integrations.DynamicValClockZonePin(mockDb)
 	candPin := basePin.Clone()
 	if outsideToInsideClockMismatchWithPin(ctx, input, candMock, own, mockDb, n, candPin) {
 		return nil, false, nil

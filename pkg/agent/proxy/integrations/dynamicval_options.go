@@ -284,6 +284,13 @@ func DynamicValOriginIndex(db MockMemDb) (setIdx *dynamicval.KnownSet, inboundId
 
 // dynamicValClockZonePin returns the per-test-set ClockZonePin cached on db,
 // resetting whenever the origin-index epoch advances.
+// DynamicValClockZonePin returns the per-staging ClockZonePin for db without
+// building the set-wide dynamicval origin index. Callers that only need to
+// clone or commit a clock-zone pin use this instead of DynamicValOptions.
+func DynamicValClockZonePin(db MockMemDb) *dynamicval.ClockZonePin {
+	return dynamicValClockZonePin(db)
+}
+
 func dynamicValClockZonePin(db MockMemDb) *dynamicval.ClockZonePin {
 	if db == nil {
 		return nil
