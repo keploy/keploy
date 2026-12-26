@@ -2772,10 +2772,14 @@ func TestDynamicValOptions_ClockZonePinPerSetIsolation(t *testing.T) {
 	if !pinned || z1 != 22 || z2 != 0 {
 		t.Fatalf("set A pin = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
 	}
-	// Conflicting UTC->UTC pair on the SAME pinned set A must be refused.
+	// Same-zone UTC->UTC (0, 0) stays allowed on the (+22, 0)-pinned set A,
+	// while a conflicting cross-zone (+8, 0) pair is refused.
 	optsA2.FieldName = "created_at"
-	if dynamicval.MatchTimestamp("2026-12-25 10:00:00", "2026-12-26 10:00:05", optsA2) {
-		t.Fatal("expected conflicting (0, 0) naive timestamp on (+22, 0)-pinned set A to be refused")
+	if !dynamicval.MatchTimestamp("2026-12-25 10:00:00", "2026-12-26 10:00:05", optsA2) {
+		t.Fatal("expected same-zone (0, 0) naive timestamp on (+22, 0)-pinned set A to stay allowed")
+	}
+	if dynamicval.MatchTimestamp("2026-12-25 12:00:00", "2026-12-26 10:00:05", optsA2) {
+		t.Fatal("expected conflicting cross-zone (+8, 0) naive timestamp on (+22, 0)-pinned set A to be refused")
 	}
 
 	// Restaging dbA to a new epoch resets ClockZonePin so it never leaks across sets.

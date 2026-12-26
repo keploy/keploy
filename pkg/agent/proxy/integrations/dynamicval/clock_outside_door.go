@@ -901,11 +901,6 @@ func hasMatchingWallClockOffset(rWall, lWall, recordedAt, now time.Time, minuteO
 	if hourOnly {
 		return matchOutsideHourOffset(rWall, lWall, recordedAt, now)
 	}
-	if !minuteOnly {
-		if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {
-			return matchOutsideNaiveClockZonePinned(rWall, lWall, recordedAt, now, pz1, pz2, outsideClockTimeTolerance)
-		}
-	}
 	if matchOutsideWallGrid(rWall, lWall, recordedAt, now) {
 		return true
 	}
@@ -924,12 +919,12 @@ func hasMatchingWallClockOffset(rWall, lWall, recordedAt, now time.Time, minuteO
 			withinDuration(lOff, MaxRelativeTimeOffset) &&
 			withinDuration(lOff-rOff, outsideClockTimeTolerance)
 	}) {
-		if !minuteOnly {
-			maybePinSameZoneNaiveTimestamp(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin)
-		}
 		return true
 	}
 	if !minuteOnly {
+		if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {
+			return matchOutsideNaiveClockZonePinned(rWall, lWall, recordedAt, now, pz1, pz2, outsideClockTimeTolerance)
+		}
 		return matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now, outsideClockTimeTolerance)
 	}
 	return false
@@ -1113,17 +1108,6 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 
 	rWall := time.Date(rTime.Year(), rTime.Month(), rTime.Day(), rTime.Hour(), rTime.Minute(), rTime.Second(), rTime.Nanosecond(), time.UTC)
 	lWall := time.Date(lTime.Year(), lTime.Month(), lTime.Day(), lTime.Hour(), lTime.Minute(), lTime.Second(), lTime.Nanosecond(), time.UTC)
-	if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
-		if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {
-			if matchOutsideNaiveClockZonePinned(rWall, lWall, recordedAt, now, pz1, pz2, outsideClockTimeTolerance) {
-				return true
-			}
-			if pz1 == pz2 && matchOutsideWallGrid(rWall, lWall, recordedAt, now) {
-				return true
-			}
-			return false
-		}
-	}
 	if matchOutsideWallGrid(rWall, lWall, recordedAt, now) {
 		return true
 	}
@@ -1140,12 +1124,12 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 		}
 		return withinDuration(lOff-rOff, outsideClockTimeTolerance)
 	}) {
-		if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
-			maybePinSameZoneNaiveTimestamp(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin)
-		}
 		return true
 	}
 	if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
+		if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {
+			return matchOutsideNaiveClockZonePinned(rWall, lWall, recordedAt, now, pz1, pz2, outsideClockTimeTolerance)
+		}
 		if allowUnpinnedZonePin && opts.ClockZonePin != nil {
 			return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, outsideClockTimeTolerance)
 		}

@@ -3507,12 +3507,14 @@ func TestOutsideToInsideClockMismatch_NaiveLocalDSTTransition(t *testing.T) {
 		})
 	}
 
-	t.Run("utc_naive_1h_off_across_dst_refused_when_utc_pinned", func(t *testing.T) {
+	t.Run("conflicting_cross_zone_shift_refused_when_dst_pair_pinned", func(t *testing.T) {
 		pin := NewClockZonePin()
-		pin.TryPin(0, 0)
+		if !pin.TryPin(8, 4) {
+			t.Fatal("expected cross-zone Berlin DST pin (8, 4) to succeed")
+		}
 		opts := Options{RecordedAt: oct20, Now: dec26, ClockZonePin: pin}
 		if !OutsideToInsideClockMismatchWithOptions("2026-10-20 10:00:00", oct20, "2026-12-26 09:00:05", dec26, opts) {
-			t.Fatal("expected 1h-off naive timestamp to be refused when UTC (0, 0) is pinned")
+			t.Fatal("expected conflicting (0, -4) naive timestamp to be refused when (8, 4) is pinned")
 		}
 	})
 }

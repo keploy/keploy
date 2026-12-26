@@ -87,12 +87,16 @@ func TestClockZone_DockerToCIAndCIToDocker(t *testing.T) {
 		if !pinned || z1 != 8 || z2 != 4 {
 			t.Fatalf("pin.Pair() = (%d, %d, %v), want (8, 4, true)", z1, z2, pinned)
 		}
-		// Conflicting pair (0, 0) or (+22, 0) must be refused once (+8, +4) is pinned.
-		if MatchTimestamp("2026-10-20 10:00:00", "2026-12-26 10:00:05", opts) {
-			t.Fatal("expected conflicting UTC (0, 0) pair to be refused after (+8, +4) pin")
+		// Same-zone UTC (0, 0) stays allowed after (+8, +4) pin; conflicting
+		// cross-zone pair (+22, 0) must be refused.
+		if !MatchTimestamp("2026-10-20 10:00:00", "2026-12-26 10:00:05", opts) {
+			t.Fatal("expected same-zone UTC (0, 0) pair to stay allowed after (+8, +4) pin")
 		}
-		if !OutsideToInsideClockMismatchWithOptions("2026-10-20 10:00:00", oct20, "2026-12-26 10:00:05", dec26, opts) {
-			t.Fatal("expected outside door to refuse conflicting (0, 0) pair after (+8, +4) pin")
+		if MatchTimestamp("2026-10-20 15:30:00", "2026-12-26 10:00:05", opts) {
+			t.Fatal("expected conflicting cross-zone (+22, 0) pair to be refused after (+8, +4) pin")
+		}
+		if !OutsideToInsideClockMismatchWithOptions("2026-10-20 15:30:00", oct20, "2026-12-26 10:00:05", dec26, opts) {
+			t.Fatal("expected outside door to refuse conflicting cross-zone (+22, 0) pair after (+8, +4) pin")
 		}
 	})
 
@@ -149,23 +153,25 @@ func TestClockZone_DockerToCIAndCIToDocker(t *testing.T) {
 		}
 	})
 
-	t.Run("guard_c_utc_pins_zero_zero_and_refuses_later_shift_and_mixed_json_expmore", func(t *testing.T) {
+	t.Run("guard_c_mixed_json_expmore_and_conflicting_cross_zone_refused", func(t *testing.T) {
 		pin := NewClockZonePin()
-		// Step 1: UTC current-time naive timestamp pins (0, 0).
+		// Step 1: UTC current-time naive timestamp passes without pinning.
 		optsUTC := Options{RecordedAt: recAt, Now: now, FieldName: "created_at", ClockZonePin: pin}
 		if !MatchTimestamp("2026-12-25 10:00:00", "2026-12-26 10:00:05", optsUTC) {
 			t.Fatal("expected UTC current-time naive timestamp to match")
 		}
-		z1, z2, pinned := pin.Pair()
-		if !pinned || z1 != 0 || z2 != 0 {
-			t.Fatalf("UTC match pin = (%d, %d, %v), want (0, 0, true)", z1, z2, pinned)
+		if _, _, pinned := pin.Pair(); pinned {
+			t.Fatal("same-zone UTC match must not pin ClockZonePin")
 		}
-		// Step 2: subsequent Kolkata->UTC naive timestamp must now be REFUSED.
-		if MatchTimestamp("2026-12-25 15:30:00", "2026-12-26 10:00:05", optsUTC) {
-			t.Fatal("expected (+22, 0) to be refused once (0, 0) is pinned")
+		// Step 2: Kolkata->UTC pins (+22, 0), and a second different cross-zone (+8, 0) is refused.
+		if !MatchTimestamp("2026-12-25 15:30:00", "2026-12-26 10:00:05", optsUTC) {
+			t.Fatal("expected (+22, 0) to match and pin")
 		}
-		if !OutsideToInsideClockMismatchWithOptions("2026-12-25 15:30:00", recAt, "2026-12-26 10:00:05", now, optsUTC) {
-			t.Fatal("expected outside door to refuse (+22, 0) once (0, 0) is pinned")
+		if MatchTimestamp("2026-12-25 12:00:00", "2026-12-26 10:00:05", optsUTC) {
+			t.Fatal("expected conflicting cross-zone (+8, 0) to be refused once (+22, 0) is pinned")
+		}
+		if !OutsideToInsideClockMismatchWithOptions("2026-12-25 12:00:00", recAt, "2026-12-26 10:00:05", now, optsUTC) {
+			t.Fatal("expected outside door to refuse conflicting cross-zone (+8, 0) once (+22, 0) is pinned")
 		}
 
 		// Single JSON object containing BOTH created_at AND expires_at:
@@ -338,6 +344,66 @@ func TestDynamicVal_HostRenameThreadPoolAndCountdownSeconds(t *testing.T) {
 			IsKnownValue: func(v string) bool { return v == "3597" },
 		}); v != VerdictDifferent {
 			t.Fatalf("known countdown value = %v, want VerdictDifferent", v)
+		}
+	})
+}
+
+func TestClockZone_CrossZonePinAllowsSameZoneAndRefusesConflictingCrossZone(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+
+	t.Run("kolkata_to_utc_pin_still_allows_naive_utc_to_utc", func(t *testing.T) {
+		pin := NewClockZonePin()
+		opts := Options{RecordedAt: recAt, Now: now, FieldName: "last_seen_at", ClockZonePin: pin}
+		// Call 1 pins (+5:30, 0).
+		if !MatchTimestamp("2026-12-25 15:30:00", "2026-12-26 10:00:05", opts) {
+			t.Fatal("expected Kolkata->UTC naive timestamp to match and pin (+22, 0)")
+		}
+		// Call 2 sends naive UTC->UTC (0, 0): must STILL be allowed.
+		if !MatchTimestamp("2026-12-25 10:00:00", "2026-12-26 10:00:05", opts) {
+			t.Fatal("expected naive UTC->UTC to stay allowed after (+22, 0) cross-zone pin")
+		}
+		if OutsideToInsideClockMismatchWithOptions("2026-12-25 10:00:00", recAt, "2026-12-26 10:00:05", now, opts) {
+			t.Fatal("expected outside door to allow naive UTC->UTC after (+22, 0) cross-zone pin")
+		}
+		// Conflicting cross-zone pair (+2:00 -> UTC) must stay REFUSED.
+		if MatchTimestamp("2026-12-25 12:00:00", "2026-12-26 10:00:05", opts) {
+			t.Fatal("expected conflicting cross-zone (+8, 0) to be refused after (+22, 0) pin")
+		}
+		if !OutsideToInsideClockMismatchWithOptions("2026-12-25 12:00:00", recAt, "2026-12-26 10:00:05", now, opts) {
+			t.Fatal("expected outside door to refuse conflicting cross-zone (+8, 0) after (+22, 0) pin")
+		}
+		// expmore (+1h -> +2h) in UTC or Kolkata->UTC must stay REFUSED.
+		expOpts := Options{RecordedAt: recAt, Now: now, FieldName: "expires_at", ClockZonePin: pin}
+		if MatchTimestamp("2026-12-25 11:00:00", "2026-12-26 12:00:05", expOpts) {
+			t.Fatal("expected UTC expmore (+1h -> +2h) to stay refused")
+		}
+		if MatchTimestamp("2026-12-25 16:30:00", "2026-12-26 12:00:05", expOpts) {
+			t.Fatal("expected Kolkata->UTC expmore (+1h -> +2h) to stay refused")
+		}
+	})
+
+	t.Run("naive_utc_to_utc_first_does_not_pin_or_block_kolkata_to_utc", func(t *testing.T) {
+		pin := NewClockZonePin()
+		opts := Options{RecordedAt: recAt, Now: now, FieldName: "created_at", ClockZonePin: pin}
+		// Call 1: naive UTC->UTC must pass WITHOUT pinning.
+		if !MatchTimestamp("2026-12-25 10:00:00", "2026-12-26 10:00:05", opts) {
+			t.Fatal("expected naive UTC->UTC to match")
+		}
+		if _, _, pinned := pin.Pair(); pinned {
+			t.Fatal("same-zone UTC->UTC must not establish a cross-zone pin")
+		}
+		// Call 2: Kolkata->UTC must now match and pin (+22, 0).
+		if !MatchTimestamp("2026-12-25 15:30:00", "2026-12-26 10:00:05", opts) {
+			t.Fatal("expected Kolkata->UTC to match after unpinned same-zone UTC->UTC")
+		}
+		z1, z2, pinned := pin.Pair()
+		if !pinned || z1 != 22 || z2 != 0 {
+			t.Fatalf("pin.Pair() = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+		}
+		// Call 3: conflicting cross-zone (+2:00 -> UTC) must stay REFUSED.
+		if MatchTimestamp("2026-12-25 12:00:00", "2026-12-26 10:00:05", opts) {
+			t.Fatal("expected conflicting cross-zone (+8, 0) to be refused after (+22, 0) pin")
 		}
 	})
 }

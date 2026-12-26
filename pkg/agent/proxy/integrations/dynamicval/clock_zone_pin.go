@@ -33,11 +33,12 @@ func fixedQuarterHourZone(qh int) *time.Location {
 	return fixedQuarterHourZones[qh-minZoneQuarterHours]
 }
 
-// ClockZonePin stores the concurrency-safe per-test-set naive-timestamp zone
-// pair (z1, z2) in quarter-hour UTC offsets (-48..+56, i.e. -12h..+14h).
-// Once the first non-expiry current-time naive datetime pins (z1, z2) --
-// including (0, 0) when UTC->UTC matches first -- every subsequent naive
-// datetime in the same test set must fit that pinned pair.
+// ClockZonePin stores the concurrency-safe per-test-set cross-zone naive
+// timestamp offset pair (z1, z2) in quarter-hour UTC offsets (-48..+56, i.e.
+// -12h..+14h, with z1 != z2). Same-zone naive datetimes (z1 == z2) always
+// stay allowed without pinning or being blocked by a cross-zone pin; once the
+// first non-expiry cross-zone naive datetime pins (z1, z2), any subsequent
+// cross-zone naive datetime in the same test set must fit that pinned pair.
 type ClockZonePin struct {
 	mu     sync.RWMutex
 	pinned bool
@@ -61,13 +62,14 @@ func (p *ClockZonePin) Pair() (z1, z2 int, pinned bool) {
 	return int(p.z1), int(p.z2), p.pinned
 }
 
-// TryPin atomically pins (z1, z2) if unpinned and returns true. If already
+// TryPin atomically pins a cross-zone pair (z1 != z2) if unpinned and returns
+// true. Same-zone pairs (z1 == z2) are rejected and never pin. If already
 // pinned, it returns true iff the existing pin equals (z1, z2).
 func (p *ClockZonePin) TryPin(z1, z2 int) bool {
 	if p == nil {
-		return true
+		return z1 != z2
 	}
-	if z1 < minZoneQuarterHours || z1 > maxZoneQuarterHours || z2 < minZoneQuarterHours || z2 > maxZoneQuarterHours {
+	if z1 == z2 || z1 < minZoneQuarterHours || z1 > maxZoneQuarterHours || z2 < minZoneQuarterHours || z2 > maxZoneQuarterHours {
 		return false
 	}
 	p.mu.Lock()
@@ -233,23 +235,11 @@ func matchNaiveTimestampInZonePair(recVal, liveVal string, recAt, now time.Time,
 	return matchParsedTimestampsInZonePair(recTime, liveTime, recFmt, recAt, now, tol, fieldName)
 }
 
-func maybePinSameZoneNaiveTimestamp(rWall, lWall, recAt, now time.Time, fieldName string, pin *ClockZonePin) {
-	if pin == nil || isExpiryOrFutureClockFieldName(fieldName) {
-		return
-	}
-	if _, _, pinned := pin.Pair(); pinned {
-		return
-	}
-	z1, ok1 := nearestQuarterHourOffset(rWall.Sub(wallUTCClockWithNano(recAt.UTC())), clockZoneSnapTol)
-	z2, ok2 := nearestQuarterHourOffset(lWall.Sub(wallUTCClockWithNano(now.UTC())), clockZoneSnapTol)
-	if ok1 && ok2 && z1 == z2 {
-		pin.TryPin(z1, z2)
-	}
-}
-
 // matchNaiveTimestampWithZonePin evaluates a zone-less full datetime pair
-// against the per-test-set ClockZonePin (or stateless Guard A/B when pin is
-// nil). When pin is already pinned, ONLY the pinned (z1, z2) pair is accepted.
+// against the per-test-set cross-zone ClockZonePin. Same-zone naive pairs
+// (z1 == z2) always stay allowed without pinning or being blocked by a
+// cross-zone pin; when a cross-zone pair (pz1 != pz2) is pinned, any other
+// cross-zone pair is refused.
 func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time, origNowLoc *time.Location, tol time.Duration, fieldName string, pin *ClockZonePin) bool {
 	rWall, rFmt := parseTimestamp(recVal, time.UTC)
 	lWall, lFmt := parseTimestamp(liveVal, time.UTC)
@@ -257,11 +247,7 @@ func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time
 		return false
 	}
 
-	if pz1, pz2, pinned := pin.Pair(); pinned {
-		return matchNaiveTimestampInZonePair(recVal, liveVal, recAt, now, tol, fieldName, pz1, pz2)
-	}
-
-	// Unpinned: try consistent single fixed-offset / local timezone first.
+	// Same-zone on both sides (z1 == z2) always stays allowed and never pins.
 	for _, loc := range candidateTimezonesWithOffsets(recAt.Location(), origNowLoc) {
 		recTime, rf := parseTimestamp(recVal, loc)
 		liveTime, lf := parseTimestamp(liveVal, loc)
@@ -269,9 +255,13 @@ func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time
 			continue
 		}
 		if matchParsedTimestampsInZonePair(recTime, liveTime, rf, recAt, now, tol, fieldName) {
-			maybePinSameZoneNaiveTimestamp(rWall, lWall, recAt, now, fieldName, pin)
 			return true
 		}
+	}
+
+	// Cross-zone: if already pinned, ONLY the pinned (pz1, pz2) pair fits.
+	if pz1, pz2, pinned := pin.Pair(); pinned {
+		return matchNaiveTimestampInZonePair(recVal, liveVal, recAt, now, tol, fieldName, pz1, pz2)
 	}
 
 	// Unpinned cross-zone or DST transition: expiry/future fields never pin.
@@ -280,7 +270,7 @@ func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time
 	}
 	z1, ok1 := nearestQuarterHourOffset(rWall.Sub(wallUTCClockWithNano(recAt.UTC())), clockZoneSnapTol)
 	z2, ok2 := nearestQuarterHourOffset(lWall.Sub(wallUTCClockWithNano(now.UTC())), clockZoneSnapTol)
-	if !ok1 || !ok2 {
+	if !ok1 || !ok2 || z1 == z2 {
 		return false
 	}
 	if !naiveClockZoneCandidateAllowedUnpinned(z1, z2, rWall, lWall, recAt, now, outsideClockTimeTolerance) {
@@ -315,7 +305,7 @@ func matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recAt, now time.Time, fiel
 	}
 	z1, ok1 := nearestQuarterHourOffset(rWall.Sub(wallUTCClockWithNano(recAt.UTC())), clockZoneSnapTol)
 	z2, ok2 := nearestQuarterHourOffset(lWall.Sub(wallUTCClockWithNano(now.UTC())), clockZoneSnapTol)
-	if !ok1 || !ok2 {
+	if !ok1 || !ok2 || z1 == z2 {
 		return false
 	}
 	if !naiveClockZoneCandidateAllowedUnpinned(z1, z2, rWall, lWall, recAt, now, tol) {
