@@ -2022,8 +2022,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !claimed {
 			return nil, true, nil
 		}
-		if st := servedInReplayFor(db); st != nil && (elb == nil || len(elb.eligibleWordSkelKeys()) > 0) {
-			st.recordWordClaim(m, input.body)
+		if st := servedInReplayFor(db); st != nil {
+			st.recordWordClaim(ctx, db, input, m)
 		}
 		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
 			cs.AdvanceMockCursor(servedKeyFor(m, isOwn), 0, 2)
@@ -2240,7 +2240,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 				(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque)) {
 			if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && m.Spec.HTTPReq != nil {
 				liveSkel := prepareWordSkeleton(input.body)
-				if elb.hasBetterWordSkeletonCandidate(&liveSkel, m, nil) {
+				if elb.hasBetterWordSkeletonCandidate(ctx, db, input, &liveSkel, m, nil) {
 					return nil, false, nil
 				}
 			}
@@ -2255,7 +2255,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	if bestUnclear != nil {
 		if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && bestUnclear.m != nil && bestUnclear.m.Spec.HTTPReq != nil {
 			liveSkel := prepareWordSkeleton(input.body)
-			if elb.hasBetterWordSkeletonCandidate(&liveSkel, bestUnclear.m, nil) {
+			if elb.hasBetterWordSkeletonCandidate(ctx, db, input, &liveSkel, bestUnclear.m, nil) {
 				return nil, false, nil
 			}
 		}
@@ -2490,7 +2490,7 @@ func (h *HTTP) strictLastDoorServe(
 		return nil, true, nil
 	}
 	if st := servedInReplayFor(mockDb); st != nil {
-		st.recordWordClaim(picked, input.body)
+		st.recordWordClaim(ctx, mockDb, input, picked)
 	}
 	if commit != nil {
 		commit()

@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -251,21 +253,6 @@ func comparePreparedWordSkeleton(live, rec *preparedWordSkeleton) wordSkeletonSc
 	return sc
 }
 
-// bodyWordSkeletonDiffs compares real-word skeletons of matching string
-// fields between liveBody and recBody (including fields marked as noise).
-// Counts a field as compared/different ONLY when BOTH texts contain at least
-// one real word (letters only, length >= 4, not all hex), so random codes in
-// bulktext200 never count as word differences.
-func bodyWordSkeletonDiffs(liveBody, recBody []byte) (int, int) {
-	ls := prepareWordSkeleton(liveBody)
-	if ls.kind == wordSkelKindNone || len(ls.fields) == 0 {
-		return 0, 0
-	}
-	rs := prepareWordSkeleton(recBody)
-	sc := comparePreparedWordSkeleton(&ls, &rs)
-	return sc.diffs, sc.compared
-}
-
 func wordScoreForMock(live *preparedWordSkeleton, m *models.Mock, cache map[*models.Mock]wordSkeletonScore) wordSkeletonScore {
 	if live == nil || live.kind == wordSkelKindNone || len(live.fields) == 0 || m == nil || m.Spec.HTTPReq == nil {
 		return wordSkeletonScore{}
@@ -290,7 +277,7 @@ func wordSkelHashEligible(total, distinct, count int) bool {
 	return count >= wordSkelDominantMinCount && count*wordSkelDominantPctDenom >= total
 }
 
-func buildWordSkelEligibleKeys(recs []*models.Mock) map[uint64]struct{} {
+func buildWordSkelEligibleKeys(ctx context.Context, recs []*models.Mock) map[uint64]struct{} {
 	if len(recs) == 0 {
 		return nil
 	}
@@ -303,7 +290,10 @@ func buildWordSkelEligibleKeys(recs []*models.Mock) map[uint64]struct{} {
 		counts map[uint64]int
 	}
 	stats := make(map[pathKey]*fieldStat, 2)
-	for _, m := range recs {
+	for i, m := range recs {
+		if i&63 == 0 && ctx != nil && ctx.Err() != nil {
+			return nil
+		}
 		if m == nil || m.Spec.HTTPReq == nil {
 			continue
 		}
@@ -338,6 +328,196 @@ func buildWordSkelEligibleKeys(recs []*models.Mock) map[uint64]struct{} {
 	return eligible
 }
 
+type wordSkelRouteSlot struct{}
+
+type wordSkelRouteSnap struct {
+	gen     uint64
+	byRoute map[string]map[uint64]struct{} // "METHOD\x00/normalized/path" -> eligible skeleton hashes
+}
+
+type wordSkelRouteHolder struct {
+	mu      sync.RWMutex
+	buildMu sync.Mutex
+	snap    *wordSkelRouteSnap
+	hooked  bool
+}
+
+func wordSkelCacheGen(mockDb integrations.MockMemDb) (uint64, bool) {
+	if mockDb == nil {
+		return 0, false
+	}
+	if recGen, ok := integrations.RecordedSetGenOf(mockDb); ok && recGen != 0 && integrations.KeptGeneration(recGen) {
+		return recGen, true
+	}
+	if epoch, ok := integrations.StagingEpochOf(mockDb); ok && epoch != 0 && integrations.KeptGeneration(epoch) {
+		return epoch, true
+	}
+	return 0, false
+}
+
+func (h *wordSkelRouteHolder) invalidateIfStale(base integrations.MockMemDb) bool {
+	gen, ok := wordSkelCacheGen(base)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.snap == nil {
+		h.hooked = false
+		return true
+	}
+	if !ok || h.snap.gen != gen {
+		h.snap = nil
+		h.hooked = false
+		return true
+	}
+	return false
+}
+
+func (h *wordSkelRouteHolder) armWhenRestaged(base integrations.MockMemDb) {
+	for {
+		var state atomic.Int32
+		integrations.WhenRestaged(base, wordSkelRouteSlot{}, func() {
+			if !h.invalidateIfStale(base) {
+				if state.CompareAndSwap(0, 2) {
+					return
+				}
+				h.armWhenRestaged(base)
+			}
+		})
+		if state.CompareAndSwap(0, 1) {
+			h.invalidateIfStale(base)
+			return
+		}
+		if h.invalidateIfStale(base) {
+			return
+		}
+	}
+}
+
+func getOrBuildWordSkelRouteSnap(ctx context.Context, mockDb integrations.MockMemDb) *wordSkelRouteSnap {
+	base, ok := cacheKeyBase(mockDb)
+	if !ok {
+		return nil
+	}
+	gen, okGen := wordSkelCacheGen(mockDb)
+	if !okGen {
+		return nil
+	}
+	rawHolder, kept := integrations.Keep(base, wordSkelRouteSlot{}, func() any {
+		return &wordSkelRouteHolder{}
+	})
+	if !kept {
+		return nil
+	}
+	holder := rawHolder.(*wordSkelRouteHolder)
+
+	holder.mu.RLock()
+	if holder.snap != nil && holder.snap.gen == gen {
+		snap := holder.snap
+		holder.mu.RUnlock()
+		return snap
+	}
+	holder.mu.RUnlock()
+
+	holder.buildMu.Lock()
+	defer holder.buildMu.Unlock()
+
+	holder.mu.RLock()
+	if holder.snap != nil && holder.snap.gen == gen {
+		snap := holder.snap
+		holder.mu.RUnlock()
+		return snap
+	}
+	holder.mu.RUnlock()
+
+	if curGen, okCur := wordSkelCacheGen(mockDb); !okCur || curGen != gen {
+		return nil
+	}
+
+	byRouteMocks := make(map[string][]*models.Mock, 8)
+	seen := make(map[string]struct{}, 64)
+	addMock := func(m *models.Mock) {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+			return
+		}
+		if m.Name != "" {
+			if _, dup := seen[m.Name]; dup {
+				return
+			}
+			seen[m.Name] = struct{}{}
+		}
+		rp, _ := recordedStrictURL(m)
+		if rp == "" {
+			return
+		}
+		rk := string(m.Spec.HTTPReq.Method) + "\x00" + normalizeExactPath(rp)
+		byRouteMocks[rk] = append(byRouteMocks[rk], m)
+	}
+
+	var rangeCount int
+	whole, rangeErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
+		if rangeCount&63 == 0 && ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		rangeCount++
+		m, err := load()
+		if err != nil {
+			return false
+		}
+		addMock(m)
+		return true
+	})
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	if !whole || rangeErr != nil {
+		for _, m := range stagedOf(mockDb) {
+			addMock(m)
+		}
+	}
+	if len(byRouteMocks) == 0 {
+		return nil
+	}
+
+	byRoute := make(map[string]map[uint64]struct{}, len(byRouteMocks))
+	for rk, list := range byRouteMocks {
+		byRoute[rk] = buildWordSkelEligibleKeys(ctx, list)
+		if ctx != nil && ctx.Err() != nil {
+			return nil
+		}
+	}
+
+	if againGen, okAgain := wordSkelCacheGen(mockDb); !okAgain || againGen != gen {
+		return nil
+	}
+	snap := &wordSkelRouteSnap{gen: gen, byRoute: byRoute}
+	holder.mu.Lock()
+	needHook := !holder.hooked
+	holder.snap = snap
+	if needHook {
+		holder.hooked = true
+	}
+	holder.mu.Unlock()
+	if needHook {
+		holder.armWhenRestaged(base)
+	}
+	return snap
+}
+
+// wordSkelEligibleForRoute returns the eligible word-skeleton hashes for
+// input's route, computed once across the full immutable recorded set (spent +
+// unspent, own + worker/session) so shrinking unspent tails and own-only
+// buckets never distort route cardinality.
+func wordSkelEligibleForRoute(ctx context.Context, mockDb integrations.MockMemDb, input *req, fallbackRecs []*models.Mock) map[uint64]struct{} {
+	if mockDb != nil && input != nil && input.url != nil {
+		if snap := getOrBuildWordSkelRouteSnap(ctx, mockDb); snap != nil {
+			rk := input.method + "\x00" + normalizeExactPath(input.url.Path)
+			if elig, found := snap.byRoute[rk]; found {
+				return elig
+			}
+		}
+	}
+	return buildWordSkelEligibleKeys(ctx, fallbackRecs)
+}
+
 func filterLiveWordSkeletonEligible(live *preparedWordSkeleton, eligible map[uint64]struct{}) (*preparedWordSkeleton, bool) {
 	if live == nil || live.kind == wordSkelKindNone || len(live.fields) == 0 || len(eligible) == 0 {
 		return nil, false
@@ -368,49 +548,25 @@ func filterLiveWordSkeletonEligible(live *preparedWordSkeleton, eligible map[uin
 	return out, false
 }
 
-func (b *equalLeafBucket) ensureWordSkelKeys() {
-	b.wordSkelOnce.Do(func() {
-		b.wordSkelKeys = buildWordSkelEligibleKeys(b.recs)
-	})
-}
-
-func (b *equalLeafBucket) eligibleWordSkelKeys() map[uint64]struct{} {
-	if b == nil {
-		return nil
-	}
-	b.ensureWordSkelKeys()
-	return b.wordSkelKeys
-}
-
-// hasBetterWordSkeletonCandidate reports whether any recording in b shares at
-// least one real-word field skeleton with live on a field that cand does not
-// match. If false, no recording in b can strictly beat cand on matched
-// real-word fields, so fast paths can accept cand in O(1).
-func (b *equalLeafBucket) hasBetterWordSkeletonCandidate(live *preparedWordSkeleton, cand *models.Mock, cache map[*models.Mock]wordSkeletonScore) bool {
+// hasBetterWordSkeletonCandidate reports whether any eligible fixed-template
+// recording on input's route shares a word skeleton with live on a field that
+// cand does not match. Returns false in O(1) for high-cardinality generated-text
+// routes so fast paths accept cand in recorded order.
+func (b *equalLeafBucket) hasBetterWordSkeletonCandidate(ctx context.Context, mockDb integrations.MockMemDb, input *req, live *preparedWordSkeleton, cand *models.Mock, cache map[*models.Mock]wordSkeletonScore) bool {
 	if b == nil || len(b.recs) <= 1 || live == nil || live.kind == wordSkelKindNone || len(live.fields) == 0 || cand == nil || cand.Spec.HTTPReq == nil {
 		return false
 	}
+	eligible := wordSkelEligibleForRoute(ctx, mockDb, input, b.recs)
+	effSkel, reuseCache := filterLiveWordSkeletonEligible(live, eligible)
+	if effSkel == nil {
+		return false
+	}
 	rs := prepareWordSkeleton(recordedBody(cand.Spec.HTTPReq))
-	sc := comparePreparedWordSkeleton(live, &rs)
-	if cache != nil {
+	sc := comparePreparedWordSkeleton(effSkel, &rs)
+	if cache != nil && reuseCache {
 		cache[cand] = sc
 	}
-	if sc.compared == 0 || sc.diffs == 0 {
-		return false
-	}
-	b.ensureWordSkelKeys()
-	if len(b.wordSkelKeys) == 0 {
-		return false
-	}
-	for _, lf := range live.fields {
-		if rs.byPath != nil && rs.byPath[lf.path] == lf.skel {
-			continue
-		}
-		if _, ok := b.wordSkelKeys[lf.hash]; ok {
-			return true
-		}
-	}
-	return false
+	return sc.compared > 0 && sc.diffs > 0
 }
 
 // wordLoginTier maps a candidate's login classification into an ordered 3-tier
@@ -434,7 +590,7 @@ func wordLoginTier(input *req, m *models.Mock, n strictNoise) int {
 // Lower host/login tiers remain untouched behind the narrowed leading tier so
 // host and login policy never lose to word skeleton, and short/uncomparable
 // values (compared == 0 or equal match count) never overtake earlier fits.
-func narrowFitsByWordSkeleton(ctx context.Context, input *req, live destination, n strictNoise, fits []*models.Mock, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore, elb *equalLeafBucket) []*models.Mock {
+func narrowFitsByWordSkeleton(ctx context.Context, mockDb integrations.MockMemDb, input *req, live destination, n strictNoise, fits []*models.Mock, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore) []*models.Mock {
 	if input == nil || len(fits) <= 1 || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
 		return fits
 	}
@@ -468,12 +624,7 @@ func narrowFitsByWordSkeleton(ctx context.Context, input *req, live destination,
 	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
 		return fits
 	}
-	var eligible map[uint64]struct{}
-	if elb != nil {
-		eligible = elb.eligibleWordSkelKeys()
-	} else {
-		eligible = buildWordSkelEligibleKeys(fits[:tierEnd])
-	}
+	eligible := wordSkelEligibleForRoute(ctx, mockDb, input, fits[:tierEnd])
 	effSkel, reuseCache := filterLiveWordSkeletonEligible(liveSkel, eligible)
 	if effSkel == nil {
 		return fits
@@ -530,7 +681,7 @@ func narrowFitsByWordSkeleton(ctx context.Context, input *req, live destination,
 // differences AND is at least as good on host, login tier (sameKnown > unknown
 // > otherKnown), clock match, and binding hits. Ranking only: host, login,
 // clock distance, and bindings never lose to word skeleton.
-func narrowDynamicCandsByWordSkeleton(ctx context.Context, input *req, live destination, n strictNoise, appCands, unclearCands []dynamicMatchCandidate, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore, elb *equalLeafBucket) ([]dynamicMatchCandidate, []dynamicMatchCandidate) {
+func narrowDynamicCandsByWordSkeleton(ctx context.Context, mockDb integrations.MockMemDb, input *req, live destination, n strictNoise, appCands, unclearCands []dynamicMatchCandidate, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore) ([]dynamicMatchCandidate, []dynamicMatchCandidate) {
 	if input == nil || len(appCands)+len(unclearCands) <= 1 || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
 		return appCands, unclearCands
 	}
@@ -545,19 +696,17 @@ func narrowDynamicCandsByWordSkeleton(ctx context.Context, input *req, live dest
 	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
 		return appCands, unclearCands
 	}
-	var eligible map[uint64]struct{}
-	if elb != nil {
-		eligible = elb.eligibleWordSkelKeys()
-	} else {
-		pool := make([]*models.Mock, 0, len(appCands)+len(unclearCands))
+	var fallback []*models.Mock
+	if mockDb == nil || input.url == nil {
+		fallback = make([]*models.Mock, 0, len(appCands)+len(unclearCands))
 		for _, c := range appCands {
-			pool = append(pool, c.mock)
+			fallback = append(fallback, c.mock)
 		}
 		for _, c := range unclearCands {
-			pool = append(pool, c.mock)
+			fallback = append(fallback, c.mock)
 		}
-		eligible = buildWordSkelEligibleKeys(pool)
 	}
+	eligible := wordSkelEligibleForRoute(ctx, mockDb, input, fallback)
 	effSkel, reuseCache := filterLiveWordSkeletonEligible(liveSkel, eligible)
 	if effSkel == nil {
 		return appCands, unclearCands
@@ -658,13 +807,57 @@ func narrowDynamicCandsByWordSkeleton(ctx context.Context, input *req, live dest
 	return outApp, outUnc
 }
 
-func (tr *servedInReplayTracker) recordWordClaim(m *models.Mock, liveBody []byte) {
-	if tr == nil || m == nil || m.Name == "" || m.Spec.HTTPReq == nil || len(liveBody) == 0 || len(liveBody) > maxWordSkeletonBodyBytes {
+func (tr *servedInReplayTracker) recordWordClaim(ctx context.Context, mockDb integrations.MockMemDb, input *req, m *models.Mock) {
+	if tr == nil || input == nil || m == nil || m.Name == "" || m.Spec.HTTPReq == nil || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
 		return
 	}
-	recBody := recordedBody(m.Spec.HTTPReq)
-	diffs, compared := bodyWordSkeletonDiffs(liveBody, recBody)
-	if compared == 0 || diffs == 0 {
+	liveSkel := prepareWordSkeleton(input.body)
+	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
+		return
+	}
+	var (
+		hasRouteElig bool
+		routeElig    map[uint64]struct{}
+	)
+	if mockDb != nil && input.url != nil {
+		if snap := getOrBuildWordSkelRouteSnap(ctx, mockDb); snap != nil {
+			rk := input.method + "\x00" + normalizeExactPath(input.url.Path)
+			if elig, found := snap.byRoute[rk]; found {
+				if len(elig) == 0 {
+					return
+				}
+				hasRouteElig = true
+				routeElig = elig
+			}
+		}
+	}
+	recSkel := prepareWordSkeleton(recordedBody(m.Spec.HTTPReq))
+	if recSkel.kind != liveSkel.kind || len(recSkel.fields) == 0 {
+		return
+	}
+	hasDiff := false
+	if hasRouteElig {
+		recHashByPath := make(map[string]uint64, len(recSkel.fields))
+		for _, rf := range recSkel.fields {
+			recHashByPath[rf.path] = rf.hash
+		}
+		for _, lf := range liveSkel.fields {
+			rs, ok := recSkel.byPath[lf.path]
+			if !ok || lf.skel == rs {
+				continue
+			}
+			_, liveOK := routeElig[lf.hash]
+			_, recOK := routeElig[recHashByPath[lf.path]]
+			if liveOK || recOK {
+				hasDiff = true
+				break
+			}
+		}
+	} else {
+		sc := comparePreparedWordSkeleton(&liveSkel, &recSkel)
+		hasDiff = sc.compared > 0 && sc.diffs > 0
+	}
+	if !hasDiff {
 		return
 	}
 	tr.mu.Lock()

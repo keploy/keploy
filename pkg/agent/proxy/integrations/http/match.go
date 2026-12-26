@@ -1258,7 +1258,7 @@ func (h *HTTP) noteOutsideTestServe(ctx context.Context, input *req, mockDb inte
 	if served != nil && isNarrowOutsideHTTPWrite(input) {
 		if st := servedInReplayFor(mockDb); st != nil {
 			st.recordServedWithDateSig(served.Name, "")
-			st.recordWordClaim(served, input.body)
+			st.recordWordClaim(ctx, mockDb, input, served)
 		}
 	}
 	if h.Logger == nil || served == nil {
@@ -7683,7 +7683,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		}
 	}
 	if !n.noiseStrict && len(best) > 1 && len(input.body) > 0 {
-		best = narrowFitsByWordSkeleton(ctx, input, live, n, best, nil, nil, nil)
+		best = narrowFitsByWordSkeleton(ctx, mockDb, input, live, n, best, nil, nil)
 	}
 	if len(best) == 0 {
 		return nil
