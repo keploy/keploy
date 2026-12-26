@@ -10548,10 +10548,7 @@ func (m *MockManager) GetCarryOverMocks() ([]*models.Mock, error) {
 // getCarryOverMocksIn is GetCarryOverMocks read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getCarryOverMocksIn(v *exactView) ([]*models.Mock, error) {
-	if v != nil {
-		return v.keep(m.carry.snapshot("")), nil
-	}
-	return m.carry.snapshot(""), nil
+	return m.filterCarryOverForView(v, m.carry.snapshot("")), nil
 }
 
 // GetCarryOverMocksByKind is GetCarryOverMocks for one kind.
@@ -10562,10 +10559,45 @@ func (m *MockManager) GetCarryOverMocksByKind(kind models.Kind) ([]*models.Mock,
 // getCarryOverMocksByKindIn is GetCarryOverMocksByKind read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getCarryOverMocksByKindIn(v *exactView, kind models.Kind) ([]*models.Mock, error) {
-	if v != nil {
-		return v.keep(m.carry.snapshot(kind)), nil
+	return m.filterCarryOverForView(v, m.carry.snapshot(kind)), nil
+}
+
+// filterCarryOverForView keeps carried-over mocks visible to v: entries v
+// shows directly (e.g. worker-scope carry-over mocks) plus unconsumed
+// models.IsCarryOver mocks carried forward from earlier closed exact tests,
+// excluding mocks owned by v itself, replaced, claimed, or already spent.
+func (m *MockManager) filterCarryOverForView(v *exactView, in []*models.Mock) []*models.Mock {
+	if v == nil || len(in) == 0 {
+		return in
 	}
-	return m.carry.snapshot(kind), nil
+	out := make([]*models.Mock, 0, len(in))
+	windowed := v.test != ""
+	for _, mk := range in {
+		if mk == nil {
+			continue
+		}
+		if v.shows(mk) {
+			out = append(out, v.learned(mk))
+			continue
+		}
+		if v.staging || !models.IsCarryOver(mk) {
+			continue
+		}
+		if _, own := v.index[mk.Name]; own {
+			continue
+		}
+		if _, replaced := v.sourcesReplaced[mk.Name]; replaced {
+			continue
+		}
+		if m.exact.claims.isClaimed(v.installed.Epoch, mk.Name) || m.bootConsumed(mk) {
+			continue
+		}
+		if v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, windowed) {
+			continue
+		}
+		out = append(out, v.learned(mk))
+	}
+	return out
 }
 
 // consumedOutOfWindow reports whether a per-test mock that marks so

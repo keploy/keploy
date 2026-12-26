@@ -4293,6 +4293,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	}
 	var stoodIn []*models.Mock
 	var ends []func()
+	var carryOut []*models.Mock
 	if prev != nil {
 		prev.mu.Lock()
 		prev.closed = true
@@ -4301,13 +4302,56 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		// in the outcome snapshot.
 		stoodIn = prev.standInsLocked()
 		ends = prev.endLocked()
+		if prev.test != "" && models.CarryOverRegistered() && m.carry != nil {
+			for i, mk := range prev.owned {
+				if prev.consumed[i] || prev.isCand(i) || mk == nil || !models.IsCarryOver(mk) {
+					continue
+				}
+				if m.exact.claims.isClaimed(prev.installed.Epoch, mk.Name) || m.bootConsumed(mk) {
+					continue
+				}
+				cp := mk.ShallowCopy()
+				cp.TestModeInfo.ServedIn = 0
+				carryOut = append(carryOut, cp)
+			}
+		}
 		if prev.test != "" && m.exact.last.Load() == prev {
 			m.exact.ended.Store(prev.outcomeLocked())
 			m.exact.last.Store(nil)
 		}
 		prev.mu.Unlock()
 	}
+	var carryRes fileResult
+	if models.CarryOverRegistered() && m.carry != nil {
+		var inTree map[carryKey]struct{}
+		for _, mk := range v.owned {
+			if mk != nil && models.IsCarryOver(mk) {
+				if inTree == nil {
+					inTree = make(map[carryKey]struct{})
+				}
+				inTree[carryKeyOf(mk)] = struct{}{}
+			}
+		}
+		if len(carryOut) > 0 || len(inTree) > 0 {
+			carryRes = m.carry.file(carryOut, inTree)
+		}
+	}
 	r.mu.Unlock()
+	if len(carryRes.kinds) > 0 || carryRes.leftOut > 0 {
+		m.refreshCarryPIIMasked()
+		if carryRes.leftOut > 0 {
+			runTotal := m.carryRunCounter().Add(int64(carryRes.leftOut))
+			if m.logger != nil {
+				m.logger.Debug("carry-over tier is full; mocks left out",
+					zap.Int("leftOut", carryRes.leftOut),
+					zap.Int("leftOutThisSet", carryRes.leftOutTotal),
+					zap.Int64("leftOutRunTotal", runTotal),
+					zap.Int("heldCount", carryRes.heldCount),
+					zap.Int("heldBytes", carryRes.heldBytes),
+					zap.Int("capBytes", effectiveCarryOverCapBytes()))
+			}
+		}
+	}
 	for _, mk := range stoodIn {
 		m.noteExactStoodIn(mk)
 	}
@@ -4318,6 +4362,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		m.exact.beforeBump(prev)
 	}
 	kinds := m.stagedKinds()
+	for k := range carryRes.kinds {
+		kinds[k] = struct{}{}
+	}
 	for _, list := range [][]*models.Mock{v.owned, ownedOf(prev)} {
 		for _, mk := range list {
 			kinds[mk.Kind] = struct{}{}
@@ -6692,6 +6739,31 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		checkView = target
 	}
 	if !checkView.showsTo(mk, windowed) && !(!windowed && m.bootStagedVisible(v, mk)) {
+		// Unconsumed carry-over mocks (models.RegisterCarryOver, e.g. delayed
+		// Pulsar SEND follow-ups) filed when an earlier exact test closed stay
+		// consumable once across later tests and gaps while held in m.carry.
+		if models.IsCarryOver(mk) && m.carry != nil && m.carry.contains(mk) {
+			v.mu.Lock()
+			if wait := v.closedWait(); wait != nil {
+				v.mu.Unlock()
+				return exactRefused, wait, nil
+			}
+			v.mu.Unlock()
+			if m.exact.claims.isClaimed(m.stagingEpoch.Load(), mk.Name) || m.bootConsumed(mk) {
+				return exactRefused, nil, nil
+			}
+			if !evicts && commitOut != nil {
+				*commitOut = func(bool) bool {
+					m.carry.take(*mk)
+					return false
+				}
+			}
+			return exactPass, nil, func() {
+				m.refreshCarryPIIMasked()
+				m.bumpRevisionKind(mk.Kind)
+				m.bumpRevisionAll()
+			}
+		}
 		return exactRefused, nil, nil
 	}
 	// Outside every test window, a worker-scope recording answers again through
