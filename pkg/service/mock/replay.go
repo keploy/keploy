@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -403,27 +402,13 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	//    mapping) — same call RunTestSet makes before the first test. Under
 	//    the proven switch the table push already armed the pool slice of
 	//    calls made before any claim; arming the whole pool would let any
-	//    test's mock answer them. When exact matching is enabled, arm strict
-	//    matching on the proxy's store while keeping the mock runner lifecycle
-	//    and per-test/worker scoping intact.
+	//    test's mock answer them. Without the proven switch, mock replay arms
+	//    no strict matching and runs no exact-serving health probe, keeping
+	//    released matching behaviour intact.
 	if !provenswitch.On() {
-		exactMatching, err := m.resolveMockReplayExactMatching(ctx, name)
-		if err != nil {
-			utils.LogError(m.logger, err, "failed to probe agent for exact serving before arming the mock pool")
-			return err
-		}
-		if !exactMatching {
-			if ack, ok := m.instrumentation.(pkg.ExactStoreAckReader); ok && ack.AgentStoreMocksExactAck() {
-				mismatchErr := fmt.Errorf("%w: mock set %q probed without %s on /agent/health, yet StoreMocks advertised exact serving; refusing to arm the mock pool on a mismatched agent",
-					models.ErrExactServingAgentMismatch, name, models.ExactServingAckHeader)
-				utils.LogError(m.logger, mismatchErr, "agent exact-serving mismatch between /agent/health and StoreMocks")
-				return mismatchErr
-			}
-		}
 		if err := m.instrumentation.UpdateMockParams(ctx, models.MockFilterParams{
-			AfterTime:     models.BaseTime,
-			BeforeTime:    time.Now(),
-			ExactMatching: exactMatching,
+			AfterTime:  models.BaseTime,
+			BeforeTime: time.Now(),
 		}); err != nil {
 			utils.LogError(m.logger, err, "failed to arm the mock pool")
 			return err
@@ -3830,84 +3815,6 @@ func (m *mockService) announceServed(served map[string]models.MockState) {
 			// would otherwise read it as "when this happened".
 			zap.String("recordedReqTimestamp", state.ReqTimestampMock))
 	}
-}
-
-// mockReplayExactProbeMaxAttempts and mockReplayExactProbeRetryDelay bound
-// retries when keploy mock replay probes GET /agent/health for exact serving.
-var (
-	mockReplayExactProbeMaxAttempts = 3
-	mockReplayExactProbeRetryDelay  = 150 * time.Millisecond
-)
-
-// resolveMockReplayExactMatching checks whether the connected agent advertises
-// X-Keploy-Exact-Serving before arming mock replay with ExactMatching: true.
-// Only an HTTP 200 /agent/health answer without the header falls back to
-// released matching (with a WARN log); persistent probe failures return an
-// error so strict matching is never turned off silently on a new agent.
-func (m *mockService) resolveMockReplayExactMatching(ctx context.Context, mockSet string) (bool, error) {
-	if !provenswitch.ExactMatching() {
-		return false, nil
-	}
-	var healthHdr http.Header
-	if sr, ok := m.instrumentation.(pkg.StartupHealthReader); ok {
-		healthHdr = sr.TakeStartupHealth()
-	}
-	var supported bool
-	var agentVer string
-	if healthHdr != nil {
-		supported = models.IsExactServingAck(healthHdr.Get(models.ExactServingAckHeader))
-		agentVer = strings.TrimSpace(healthHdr.Get(models.AgentVersionHeader))
-	} else {
-		prober, ok := m.instrumentation.(pkg.ExactServingProber)
-		if !ok {
-			if m.logger != nil {
-				m.logger.Info("instrumentation does not expose exact-serving health probe; assuming exact serving for mock replay",
-					zap.String("mock-set", mockSet))
-			}
-			return true, nil
-		}
-		attempts := mockReplayExactProbeMaxAttempts
-		if attempts < 1 {
-			attempts = 1
-		}
-		var probeErr error
-		for attempt := 1; attempt <= attempts; attempt++ {
-			supported, probeErr = prober.SupportsExactServing(ctx)
-			if probeErr == nil {
-				agentVer = strings.TrimSpace(pkg.AgentVersionOf(m.instrumentation))
-				break
-			}
-			if attempt == attempts || ctx.Err() != nil {
-				break
-			}
-			if mockReplayExactProbeRetryDelay > 0 {
-				timer := time.NewTimer(mockReplayExactProbeRetryDelay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					probeErr = ctx.Err()
-				case <-timer.C:
-				}
-				if ctx.Err() != nil {
-					break
-				}
-			}
-		}
-		if probeErr != nil {
-			return false, fmt.Errorf("agent exact-serving health probe failed for mock set %q after %d attempts; stopping the run: %w", mockSet, attempts, probeErr)
-		}
-	}
-	if supported {
-		return true, nil
-	}
-	if m.logger != nil {
-		fields := []zap.Field{zap.String("mock-set", mockSet)}
-		if agentVer != "" {
-			fields = append(fields, zap.String("agent_version", agentVer))
-		}
-		m.logger.Warn("The keploy agent is older than this keploy, so calls were matched as in the earlier release. Update the agent to get strict matching.", fields...)
-	}
-	return false, nil
 }
 
 // mockSetMapping is mock set name's mapping as keploy mock replay reads it:

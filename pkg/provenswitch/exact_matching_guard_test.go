@@ -58,7 +58,6 @@ var allowedExactMatchingFiles = map[string]bool{
 	"pkg/service/agent/exact_proven.go":                             true,
 	"pkg/service/agent/scope_stage.go":                              true,
 	"pkg/service/agent/storemocks_staged.go":                        true,
-	"pkg/service/mock/replay.go":                                    true,
 	"pkg/service/replay/concurrent_shares.go":                       true,
 	"pkg/service/replay/proven_verdicts.go":                         true,
 	"pkg/service/replay/templates.go":                               true,
