@@ -1109,6 +1109,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			noteMySQLLiveAuth(mockDb, ldb, luser)
 		}
 	}
+	allowOutsideIdentityJSONStrict := !sameStatementOnly && !opts.exactOnly &&
+		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
+		mysqlCommandIsWrite(req, decodeCtx)
 	isAhead := func(mk *models.Mock) bool {
 		if !outside || mk == nil {
 			return false
@@ -2135,7 +2138,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	}
 	// fallbacks are a COM_STMT_EXECUTE's FIFO and score candidates, gated
 	// after the walk, in the selection's rank (execFallbacks).
-	fallbacks := execFallbacks{gate: gate, sameStatementOnly: sameStatementOnly, testsOwn: testsOwn, ownerRank: ownerRank, eager: opts.eagerGate}
+	var strictExecFallback func(*models.Mock) bool
+	if allowOutsideIdentityJSONStrict {
+		strictExecFallback = func(m *models.Mock) bool {
+			return gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, m)
+		}
+	}
+	fallbacks := execFallbacks{gate: gate, sameStatementOnly: sameStatementOnly, testsOwn: testsOwn, ownerRank: ownerRank, strictAllowFallback: strictExecFallback, eager: opts.eagerGate}
 
 	var (
 		// Score-based candidate tracking. Every non-definitive matcher returns
@@ -2964,8 +2973,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							}
 							// Structure-matched-but-text-drifted candidate: under
 							// strict it may only be served when the drift (body.query
-							// / attribute values) is covered by learned/user noise.
-							if !gate.allows(mock) {
+							// / attribute values) is covered by learned/user noise, or
+							// (for outside-test writes) when an unmarked JSON holding
+							// an identity key drifted solely in app-minted leaves.
+							if !gate.allows(mock) && (!allowOutsideIdentityJSONStrict || !gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, mock)) {
 								continue
 							}
 							if outsideWriteStrict && !opts.exactOnly {
@@ -3053,7 +3064,8 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								matchedResp, matchedMock = &mock.Spec.MySQLResponses[0], mock
 								matchedQueryUsedMask = usedMask
 							}
-						} else if outsideWriteStrict && !opts.exactOnly && !isAhead(mock) && gate.allows(mock) &&
+						} else if outsideWriteStrict && !opts.exactOnly && !isAhead(mock) &&
+							(gate.allows(mock) || gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, mock)) &&
 							sqlCouldDifferInReorderedWriteCols(recordedIdentity, live.identity) {
 							if len(outsideWriteQueryCands) < maxUniqueFitCandidates*8 {
 								outsideWriteQueryCands = append(outsideWriteQueryCands, mock)
@@ -4328,7 +4340,8 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			var execOutCands []*models.Mock
 			for i := range fallbacks.list {
 				e := &fallbacks.list[i]
-				if !e.definitive && e.queryExact && e.mock != nil && gate.allows(e.mock) {
+				if !e.definitive && e.queryExact && e.mock != nil &&
+					(gate.allows(e.mock) || gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, e.mock)) {
 					execOutCands = append(execOutCands, e.mock)
 				}
 			}
@@ -4891,8 +4904,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 				var detected map[string][]string
 				if noiseEngine.DetectionEnabled() {
-					if liveBody, ok := gate.liveRequestBody(); ok {
-						detected, _ = noiseEngine.Detect(chosen, liveBody, userBodyNoise)
+					if liveBody, ok := gate.liveRequestBody(); ok && len(liveBody) <= defaultAutoLearnMaxRequestBodyBytes {
+						if recBody, rOK := gate.recordedBody(chosen); !rOK || len(recBody) <= defaultAutoLearnMaxRequestBodyBytes {
+							detected, _ = noiseEngine.Detect(chosen, liveBody, userBodyNoise)
+						}
 					}
 				}
 				if ctx != nil && ctx.Err() != nil {
@@ -5182,16 +5197,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// updateMock, never on the shared pooled mock.
 	var detectedNoise map[string][]string
 	if noiseEngine.DetectionEnabled() && gate.hasLiveBody() && !integrations.LearnEnded(mockDb) {
-		if body, ok := gate.bodyFor(matchedMock); ok {
+		if body, ok := gate.bodyFor(matchedMock); ok && len(body) <= defaultAutoLearnMaxRequestBodyBytes {
 			// The recording as strict compares it (strictGate.recordedBody),
 			// so what is learned is what a strict replay then excuses.
 			recorded, recordedOK := gate.recordedBody(matchedMock)
-			execNoise := executeBodyNoise(userBodyNoise, matchedMock, &req.PacketBundle)
-			detectedNoise, _ = noiseEngine.DetectRecorded(matchedMock, recorded, recordedOK, body, execNoise)
-			for p := range detectedNoise {
-				if autoLearnPathHasRegexGuard(execNoise, p) || autoLearnPathHasRegexGuard(matchedMock.Spec.ReqBodyNoise, p) ||
-					autoLearnDetectedPathHoldsIdentityJSON(gate, matchedMock, p) {
-					delete(detectedNoise, p)
+			if recordedOK && len(recorded) <= defaultAutoLearnMaxRequestBodyBytes {
+				execNoise := executeBodyNoise(userBodyNoise, matchedMock, &req.PacketBundle)
+				detectedNoise, _ = noiseEngine.DetectRecorded(matchedMock, recorded, recordedOK, body, execNoise)
+				for p := range detectedNoise {
+					if autoLearnPathHasRegexGuard(execNoise, p) || autoLearnPathHasRegexGuard(matchedMock.Spec.ReqBodyNoise, p) ||
+						autoLearnDetectedPathHoldsIdentityJSON(gate, matchedMock, p) {
+						delete(detectedNoise, p)
+					}
 				}
 			}
 		}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -13,8 +14,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+
 	// vitesslog must load before any vitess code logs: see that package.
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
@@ -27,8 +31,9 @@ import (
 
 const (
 	defaultAutoLearnIndexMaxMocks             = 65536
-	defaultAutoLearnIndexMaxAnswerBytes       = 32 << 20
-	defaultAutoLearnIndexMaxSingleAnswerBytes = 2 << 20
+	defaultAutoLearnIndexMaxAnswerBytes       = 64 << 20
+	defaultAutoLearnIndexMaxSingleAnswerBytes = 1 << 20
+	defaultAutoLearnMaxRequestBodyBytes       = 512 << 10
 	autoLearnUntimedOrderBase                 = int64(1) << 60
 	autoLearnMaxJSONDepth                     = 32
 )
@@ -300,9 +305,12 @@ func mysqlAutoLearnAuthMatches(mockDb integrations.MockMemDb, cand *models.Mock,
 	return true
 }
 
+var mysqlIdentityNameCleaner = strings.NewReplacer("_", "", "-", "")
+
 // isMySQLIdentityFieldName reports whether a SQL column name or JSON key names
 // a principal, tenant, account, or credential identity field that must never
-// be auto-learned as noise.
+// be auto-learned as noise. Underscores and hyphens are stripped after
+// lowercasing so snake_case, kebab-case, and camelCase spellings match alike.
 func isMySQLIdentityFieldName(name string) bool {
 	s := strings.ToLower(strings.TrimSpace(name))
 	if s == "" {
@@ -312,41 +320,32 @@ func isMySQLIdentityFieldName(name string) bool {
 		s = s[dot+1:]
 	}
 	s = strings.Trim(s, "`\"[]")
-	s = strings.ReplaceAll(s, "-", "_")
+	s = mysqlIdentityNameCleaner.Replace(s)
 	switch s {
-	case "user", "username", "user_name", "userid", "user_id", "useruuid", "user_uuid",
-		"owner", "ownerid", "owner_id",
-		"tenant", "tenantid", "tenant_id", "tenantuuid", "tenant_uuid",
-		"org", "orgid", "org_id", "orguuid", "org_uuid", "organization", "organization_id",
-		"company", "company_id", "companyid",
-		"merchant", "merchant_id", "merchantid",
-		"workspace", "workspace_id", "workspaceid",
-		"store", "store_id", "storeid",
-		"shop", "shop_id", "shopid",
-		"branch", "branch_id", "branchid",
-		"account", "accountid", "account_id", "accountuuid", "account_uuid",
-		"account_number", "accountnumber", "account_no", "accountno",
-		"customer", "customerid", "customer_id", "customeruuid", "customer_uuid",
-		"client", "client_id", "clientid",
-		"member", "member_id", "memberid",
-		"project", "project_id", "projectid",
-		"team", "team_id", "teamid",
-		"vendor", "vendor_id", "vendorid",
-		"buyer", "buyer_id", "buyerid",
-		"seller", "seller_id", "sellerid",
-		"payer", "payer_id", "payerid",
-		"payee", "payee_id", "payeeid",
-		"recipient", "recipient_id", "recipientid",
-		"sender", "sender_id", "senderid",
-		"author", "author_id", "authorid",
-		"creator", "creator_id", "creatorid",
-		"created_by", "createdby", "updated_by", "updatedby",
-		"assignee", "assignee_id", "assigneeid",
-		"email", "user_email", "role", "roles", "scope", "scopes",
-		"principal", "subject", "sub", "actor", "actor_id",
-		"token", "access_token", "refresh_token", "id_token", "api_key", "apikey",
-		"session_id", "sessionid", "sid", "cookie", "bearer", "auth", "authorization",
-		"password", "passwd", "secret", "private_key":
+	case "user", "username", "userid", "useruuid", "userlogin", "useremail",
+		"owner", "ownerid", "owneruuid", "owneremail",
+		"tenant", "tenantid", "tenantuuid", "tenantcode", "tenantname", "tenantslug",
+		"org", "orgid", "orguuid", "orgcode", "orgname",
+		"organization", "organizationid", "organizationuuid", "organizationcode", "organizationname",
+		"company", "companyid", "companycode", "companyname",
+		"merchant", "merchantid", "merchantcode", "merchantname",
+		"workspace", "workspaceid", "workspacename",
+		"store", "storeid", "shop", "shopid", "branch", "branchid",
+		"account", "accountid", "accountuuid", "accountnumber", "accountno", "accountcode", "accountname", "accountemail",
+		"customer", "customerid", "customeruuid", "customeremail", "customercode", "customername",
+		"client", "clientid", "clientsecret",
+		"member", "memberid", "memberemail",
+		"project", "projectid", "team", "teamid",
+		"vendor", "vendorid", "buyer", "buyerid", "seller", "sellerid",
+		"payer", "payerid", "payee", "payeeid",
+		"recipient", "recipientid", "sender", "senderid",
+		"author", "authorid", "creator", "creatorid",
+		"createdby", "updatedby", "assignee", "assigneeid",
+		"email", "role", "roles", "scope", "scopes",
+		"principal", "subject", "sub", "actor", "actorid",
+		"token", "accesstoken", "refreshtoken", "idtoken", "authtoken", "sessiontoken", "bearertoken", "csrftoken",
+		"apikey", "sessionid", "sid", "cookie", "bearer", "auth", "authorization",
+		"password", "passwd", "secret", "privatekey":
 		return true
 	}
 	return false
@@ -354,6 +353,7 @@ func isMySQLIdentityFieldName(name string) bool {
 
 func isMySQLIdentityLeafName(leafKey string) bool {
 	leaf := strings.ToLower(strings.Trim(strings.TrimSpace(leafKey), "`\"[]"))
+	leaf = mysqlIdentityNameCleaner.Replace(leaf)
 	switch leaf {
 	case "id", "uuid", "key", "code", "name", "slug", "handle", "email", "login", "sub", "subject":
 		return true
@@ -369,7 +369,7 @@ func isMySQLIdentityEntityName(entityKey string) bool {
 	if dot := strings.LastIndexByte(parent, '.'); dot >= 0 && dot+1 < len(parent) {
 		parent = parent[dot+1:]
 	}
-	parent = strings.ReplaceAll(parent, "-", "_")
+	parent = mysqlIdentityNameCleaner.Replace(parent)
 	switch parent {
 	case "tenant", "tenants",
 		"user", "users",
@@ -450,22 +450,45 @@ func jsonContainsMySQLIdentityKey(v any, ancestorIdentity bool, parentKey string
 	return false
 }
 
+func autoLearnMockStmtSQL(gate *strictGate, m *models.Mock) string {
+	if gate != nil && m != nil {
+		if q := gate.queries[m]; q != "" {
+			return q
+		}
+	}
+	if m == nil {
+		return ""
+	}
+	if q := queryMockSQL(m); q != "" {
+		return q
+	}
+	for i := range m.Spec.MySQLRequests {
+		if stored := m.Spec.MySQLRequests[i].StoredQuery(); stored != "" {
+			return stored
+		}
+	}
+	return ""
+}
+
 // autoLearnDetectedPathHoldsIdentityJSON reports whether a field path that
 // noiseEngine.DetectRecorded proposes to mark as whole-parameter/whole-literal
 // noise holds a JSON string payload (on either the recorded or live side) that
-// contains any identity or credential key. Dropping that blanket mark prevents
-// an ordinary-door drift (e.g. a fresh UUID/event_id beside an unchanged
-// tenant) from disabling tenant/user checking on subsequent plain replays.
+// contains any identity or credential key (including nested keys whose parent
+// SQL column names an identity entity, e.g. profile -> {"id":7}). Dropping that
+// blanket mark prevents an ordinary-door drift (e.g. a fresh UUID/event_id
+// beside an unchanged tenant) from disabling tenant/user checking on subsequent
+// plain replays.
 func autoLearnDetectedPathHoldsIdentityJSON(gate *strictGate, matchedMock *models.Mock, path string) bool {
 	if gate == nil || matchedMock == nil || path == "" {
 		return false
 	}
 	dotted := strings.TrimPrefix(path, "body.")
+	fnames := extractSQLValueFieldNames(autoLearnMockStmtSQL(gate, matchedMock))
 	checkMap := func(m map[string]any) bool {
 		if m == nil {
 			return false
 		}
-		v, _, ok := unwrapAutoLearnTypedEnvelope(m, dotted)
+		v, logicalPath, ok := unwrapAutoLearnTypedEnvelope(m, dotted)
 		if !ok {
 			return false
 		}
@@ -484,7 +507,11 @@ func autoLearnDetectedPathHoldsIdentityJSON(gate *strictGate, matchedMock *model
 		if err := dec.Decode(&parsed); err != nil {
 			return false
 		}
-		return jsonContainsMySQLIdentityKey(parsed, false, "", 0)
+		colName, _ := resolveMySQLDynamicField(logicalPath, fnames, nil)
+		if isMySQLIdentityFieldName(colName) {
+			return true
+		}
+		return jsonContainsMySQLIdentityKey(parsed, isMySQLIdentityEntityName(colName), colName, 0)
 	}
 	if liveMap, ok := gate.liveBodyMapFor(matchedMock); ok && checkMap(liveMap) {
 		return true
@@ -493,6 +520,119 @@ func autoLearnDetectedPathHoldsIdentityJSON(gate *strictGate, matchedMock *model
 		return true
 	}
 	return false
+}
+
+// jsonIdentityLeavesEqual verifies that every identity or credential field
+// inside two decoded JSON documents is exact-equal. Exceeding depth or
+// mismatched structure fails closed (returns false).
+func jsonIdentityLeavesEqual(a, b any, ancID bool, parentKey string, depth int) bool {
+	if depth > autoLearnMaxJSONDepth {
+		return false
+	}
+	switch ax := a.(type) {
+	case map[string]any:
+		bx, ok := b.(map[string]any)
+		if !ok || len(ax) != len(bx) {
+			return false
+		}
+		for k, av := range ax {
+			bv, exists := bx[k]
+			if !exists {
+				return false
+			}
+			isID := isMySQLIdentityFieldName(k) || isMySQLNestedIdentityKey(parentKey, k) || (ancID && isMySQLIdentityLeafName(k))
+			if isID && !reflect.DeepEqual(av, bv) {
+				return false
+			}
+			nextAnc := ancID || isMySQLIdentityEntityName(k)
+			if !jsonIdentityLeavesEqual(av, bv, nextAnc, k, depth+1) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		bx, ok := b.([]any)
+		if !ok || len(ax) != len(bx) {
+			return false
+		}
+		for i := range ax {
+			if !jsonIdentityLeavesEqual(ax[i], bx[i], ancID, parentKey, depth+1) {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+// allowsOutsideIdentityJSONAppMinted permits an outside-test write under
+// --mock-noise-strict when strict rejection occurred solely because a JSON
+// payload holding an identity key had no blanket noise mark (dropped by
+// autoLearnDetectedPathHoldsIdentityJSON) and every differing leaf inside that
+// JSON is non-identity and app-minted (UUID/timestamp) while all identity
+// leaves are exact-equal.
+func (g *strictGate) allowsOutsideIdentityJSONAppMinted(ctx context.Context, mockDb integrations.MockMemDb, mock *models.Mock) bool {
+	if g == nil || g.engine == nil || !g.engine.StrictEnabled() || mock == nil || !g.hasLiveBody() {
+		return false
+	}
+	v, ok := g.verdicts[mock]
+	if !ok || len(v.drift) == 0 {
+		return false
+	}
+	recMap, ok := g.recBodyMapFor(mock)
+	if !ok || recMap == nil {
+		return false
+	}
+	liveMap, ok := g.liveBodyMapFor(mock)
+	if !ok || liveMap == nil {
+		return false
+	}
+	fnames := extractSQLValueFieldNames(autoLearnMockStmtSQL(g, mock))
+	opts := newMySQLDynamicValBaseOpts(nil, mockDb)
+	opts.RecordedAt = mock.Spec.ReqTimestampMock
+	leafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
+		return evaluateMySQLCompoundOrIdentPairWithMode(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, nil, nil)
+	}
+
+	checked := 0
+	for path := range v.drift {
+		if !autoLearnDetectedPathHoldsIdentityJSON(g, mock, path) {
+			return false
+		}
+		dotted := strings.TrimPrefix(path, "body.")
+		rv, logicalPath, rOK := unwrapAutoLearnTypedEnvelope(recMap, dotted)
+		lv, _, lOK := unwrapAutoLearnTypedEnvelope(liveMap, dotted)
+		if !rOK || !lOK {
+			return false
+		}
+		recStr, rIsStr := autoLearnDecodeWireString(rv).(string)
+		liveStr, lIsStr := autoLearnDecodeWireString(lv).(string)
+		if !rIsStr || !lIsStr {
+			return false
+		}
+		var recJSON, liveJSON any
+		rDec := json.NewDecoder(strings.NewReader(strings.TrimSpace(recStr)))
+		rDec.UseNumber()
+		if err := rDec.Decode(&recJSON); err != nil {
+			return false
+		}
+		lDec := json.NewDecoder(strings.NewReader(strings.TrimSpace(liveStr)))
+		lDec.UseNumber()
+		if err := lDec.Decode(&liveJSON); err != nil {
+			return false
+		}
+		colName, _ := resolveMySQLDynamicField(logicalPath, fnames, nil)
+		if !jsonIdentityLeavesEqual(recJSON, liveJSON, isMySQLIdentityEntityName(colName), colName, 0) {
+			return false
+		}
+		verdict, _ := sameJSONStringValueVerdict(ctx, recStr, liveStr, false, leafEval)
+		if verdict != dynamicval.VerdictAppMinted {
+			return false
+		}
+		checked++
+	}
+	return checked > 0
 }
 
 // isMySQLJSONPathIdentity reports whether a MySQL JSON path expression such as
@@ -650,19 +790,27 @@ type autoLearnRespOwner struct {
 }
 
 type mysqlAutoLearnKnownIndex struct {
-	incomplete       bool
-	incompleteReason string
+	incomplete        bool
+	incompleteReason  string
+	skippedBodies     int
+	skippedBodyNotice string
 	// stmtPathVals[stmtKey][path][scalarKey] tracks how many distinct
 	// recordings of the same MySQL statement hold scalarKey at path.
 	stmtPathVals map[string]map[string]map[string]autoLearnValOwner
-	// anyStmtVals[scalarKey] tracks how many distinct recordings across ANY
-	// MySQL statement in the set carry scalarKey (catches short values carried
-	// into another test's different statement/table such as 8411, Leh, reg).
-	anyStmtVals map[string]autoLearnValOwner
 	// respScalars[scalarKey] tracks the earliest response order and distinct
 	// mock owners holding scalarKey across all recorded responses in the set
 	// (including short ints/strings and >= 8 KiB hydrated responses).
 	respScalars map[string]autoLearnRespOwner
+}
+
+func (idx *mysqlAutoLearnKnownIndex) recordSkippedBody(mockKey string) {
+	if idx == nil {
+		return
+	}
+	idx.skippedBodies++
+	if idx.skippedBodyNotice == "" {
+		idx.skippedBodyNotice = mockKey
+	}
 }
 
 func (idx *mysqlAutoLearnKnownIndex) recordStmtVal(stmtKey, path, scalarKey, mockKey string) {
@@ -685,26 +833,6 @@ func (idx *mysqlAutoLearnKnownIndex) recordStmtVal(stmtKey, path, scalarKey, moc
 	} else if (cur.count != 1 || cur.firstMock != mockKey) && cur.count < math.MaxUint32 {
 		cur.count++
 		byVal[scalarKey] = cur
-	}
-	anyCur := idx.anyStmtVals[scalarKey]
-	if anyCur.count == 0 {
-		idx.anyStmtVals[scalarKey] = autoLearnValOwner{firstMock: mockKey, count: 1}
-	} else if (anyCur.count != 1 || anyCur.firstMock != mockKey) && anyCur.count < math.MaxUint32 {
-		anyCur.count++
-		idx.anyStmtVals[scalarKey] = anyCur
-	}
-}
-
-func (idx *mysqlAutoLearnKnownIndex) recordAnyStmtVal(scalarKey, mockKey string) {
-	if idx == nil || scalarKey == "" {
-		return
-	}
-	anyCur := idx.anyStmtVals[scalarKey]
-	if anyCur.count == 0 {
-		idx.anyStmtVals[scalarKey] = autoLearnValOwner{firstMock: mockKey, count: 1}
-	} else if (anyCur.count != 1 || anyCur.firstMock != mockKey) && anyCur.count < math.MaxUint32 {
-		anyCur.count++
-		idx.anyStmtVals[scalarKey] = anyCur
 	}
 }
 
@@ -745,22 +873,6 @@ func (idx *mysqlAutoLearnKnownIndex) isKnownInOtherSameStmt(stmtKey, path string
 			continue
 		}
 		if ow.count >= 2 || (chosenKey == "" || ow.firstMock != chosenKey) {
-			return true
-		}
-	}
-	return false
-}
-
-func (idx *mysqlAutoLearnKnownIndex) isKnownInAnyOtherRecordedStmt(scalarKeys []string, chosenKey string) bool {
-	if idx == nil || len(scalarKeys) == 0 {
-		return false
-	}
-	for _, k := range scalarKeys {
-		ow, ok := idx.anyStmtVals[k]
-		if !ok || ow.count == 0 {
-			continue
-		}
-		if ow.count >= 2 || chosenKey == "" || ow.firstMock != chosenKey {
 			return true
 		}
 	}
@@ -1167,7 +1279,8 @@ func indexAutoLearnJSONText(idx *mysqlAutoLearnKnownIndex, text, mockKey string,
 	}
 	n := int64(len(text))
 	if n > defaultAutoLearnIndexMaxSingleAnswerBytes {
-		return false
+		idx.recordSkippedBody(mockKey)
+		return true
 	}
 	*budget += n
 	if *budget > defaultAutoLearnIndexMaxAnswerBytes {
@@ -1218,7 +1331,8 @@ func indexAutoLearnMockResponses(idx *mysqlAutoLearnKnownIndex, m *models.Mock, 
 			}
 		case []byte:
 			if len(s) > defaultAutoLearnIndexMaxSingleAnswerBytes {
-				return false
+				idx.recordSkippedBody(mockKey)
+				return true
 			}
 			if !indexAutoLearnJSONText(idx, string(s), mockKey, respOrd, budget) {
 				return false
@@ -1419,8 +1533,8 @@ func indexAutoLearnParamJSON(idx *mysqlAutoLearnKnownIndex, stmtKey, basePath st
 				walk(prefix+"."+k, elem, depth+1)
 			}
 		case []any:
-			for i, elem := range x {
-				walk(prefix+"."+strconv.Itoa(i), elem, depth+1)
+			for _, elem := range x {
+				walk(prefix+".*", elem, depth+1)
 			}
 		default:
 			for _, sk := range autoLearnScalarKeys(x) {
@@ -1435,7 +1549,6 @@ func buildMySQLAutoLearnIndex(ctx context.Context, db integrations.MockMemDb) (i
 	mysqlAutoLearnIndexBuildCount.Add(1)
 	out := &mysqlAutoLearnKnownIndex{
 		stmtPathVals: make(map[string]map[string]map[string]autoLearnValOwner, 32),
-		anyStmtVals:  make(map[string]autoLearnValOwner, 64),
 		respScalars:  make(map[string]autoLearnRespOwner, 64),
 	}
 	if db == nil {
@@ -1610,15 +1723,6 @@ func buildMySQLAutoLearnIndex(ctx context.Context, db integrations.MockMemDb) (i
 	for _, d := range deferred {
 		if q := prepQueries[d.connID+"\x00"+strconv.FormatUint(uint64(d.stmtID), 10)]; q != "" {
 			indexExec(d.mockKey, q, d.params)
-		} else {
-			// Statement text unavailable: still index parameter values into
-			// anyStmtVals so cross-statement short-value vetoes remain intact.
-			for _, p := range d.params {
-				val := autoLearnDecodeWireString(p.Value)
-				for _, k := range autoLearnScalarKeys(val) {
-					out.recordAnyStmtVal(k, d.mockKey)
-				}
-			}
 		}
 	}
 	return out, false
@@ -1629,8 +1733,200 @@ func buildMySQLAutoLearnIndex(ctx context.Context, db integrations.MockMemDb) (i
 // ---------------------------------------------------------------------------
 
 type autoLearnCandidate struct {
-	mock      *models.Mock
-	diffPaths []string
+	mock          *models.Mock
+	diffPaths     []string
+	overlapScore  int
+	overlapScored bool
+}
+
+func autoLearnWordCounts(s string) map[string]int {
+	counts := make(map[string]int, 16)
+	start := -1
+	for i, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			counts[s[start:i]]++
+			start = -1
+		}
+	}
+	if start >= 0 {
+		counts[s[start:]]++
+	}
+	return counts
+}
+
+func autoLearnCountEqualJSONMembers(a, b any, depth int) int {
+	if depth > autoLearnMaxJSONDepth || a == nil || b == nil {
+		return 0
+	}
+	switch ax := a.(type) {
+	case map[string]any:
+		bx, ok := b.(map[string]any)
+		if !ok {
+			return 0
+		}
+		score := 0
+		for k, av := range ax {
+			bv, exists := bx[k]
+			if !exists {
+				continue
+			}
+			switch av.(type) {
+			case map[string]any, []any:
+				score += autoLearnCountEqualJSONMembers(av, bv, depth+1)
+			default:
+				if autoLearnScalarEqual(av, bv) {
+					if sv := autoLearnDisplayString(av); sv == "" || !isMySQLMeasuredEqualLeaf(k, sv) {
+						score++
+					}
+				}
+			}
+		}
+		return score
+	case []any:
+		bx, ok := b.([]any)
+		if !ok {
+			return 0
+		}
+		n := len(ax)
+		if len(bx) < n {
+			n = len(bx)
+		}
+		score := 0
+		for i := 0; i < n; i++ {
+			switch ax[i].(type) {
+			case map[string]any, []any:
+				score += autoLearnCountEqualJSONMembers(ax[i], bx[i], depth+1)
+			default:
+				if autoLearnScalarEqual(ax[i], bx[i]) {
+					score++
+				}
+			}
+		}
+		return score
+	default:
+		if autoLearnScalarEqual(a, b) {
+			return 1
+		}
+		return 0
+	}
+}
+
+func isAutoLearnUUID36(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func autoLearnHasWordDelimiter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return true
+		}
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return true
+		}
+	}
+	return false
+}
+
+func autoLearnPairOverlapScore(recStr, liveStr string) int {
+	if recStr == "" || liveStr == "" || recStr == liveStr {
+		return 0
+	}
+	rTrim := strings.TrimSpace(recStr)
+	lTrim := strings.TrimSpace(liveStr)
+	if rTrim == "" || lTrim == "" || rTrim == lTrim {
+		return 0
+	}
+	if isAutoLearnUUID36(rTrim) && isAutoLearnUUID36(lTrim) {
+		return 0
+	}
+	if (rTrim[0] == '{' || rTrim[0] == '[') &&
+		(lTrim[0] == '{' || lTrim[0] == '[') {
+		var rj, lj any
+		rDec := json.NewDecoder(strings.NewReader(rTrim))
+		rDec.UseNumber()
+		lDec := json.NewDecoder(strings.NewReader(lTrim))
+		lDec.UseNumber()
+		if rDec.Decode(&rj) == nil && lDec.Decode(&lj) == nil {
+			return autoLearnCountEqualJSONMembers(rj, lj, 0)
+		}
+	}
+	// Two distinct single alphanumeric tokens (no delimiters, not JSON) share
+	// zero words: avoid allocating two maps on hot paths.
+	if !autoLearnHasWordDelimiter(rTrim) && !autoLearnHasWordDelimiter(lTrim) {
+		return 0
+	}
+	rw := autoLearnWordCounts(recStr)
+	lw := autoLearnWordCounts(liveStr)
+	score := 0
+	for w, rc := range rw {
+		if lc := lw[w]; lc > 0 {
+			if lc < rc {
+				score += lc
+			} else {
+				score += rc
+			}
+		}
+	}
+	return score
+}
+
+func autoLearnSameFieldOverlapScore(gate *strictGate, cand *models.Mock, diffPaths []string) int {
+	if gate == nil || cand == nil || len(diffPaths) == 0 {
+		return 0
+	}
+	recMap, rOK := gate.recBodyMapFor(cand)
+	liveMap, lOK := gate.liveBodyMapFor(cand)
+	if !rOK || !lOK || recMap == nil || liveMap == nil {
+		return 0
+	}
+	total := 0
+	for _, p := range diffPaths {
+		dotted := strings.TrimPrefix(p, "body.")
+		rv, _, rf := unwrapAutoLearnTypedEnvelope(recMap, dotted)
+		lv, _, lf := unwrapAutoLearnTypedEnvelope(liveMap, dotted)
+		if !rf || !lf {
+			continue
+		}
+		recStr := autoLearnDisplayString(autoLearnDecodeWireString(rv))
+		liveStr := autoLearnDisplayString(autoLearnDecodeWireString(lv))
+		if !isMySQLMeasuredEqualLeaf("", recStr) && !isMySQLMeasuredEqualLeaf("", liveStr) {
+			total += autoLearnPairOverlapScore(recStr, liveStr)
+		}
+	}
+	return total
+}
+
+func autoLearnExecParamsOverLimit(params []mysql.Parameter, limit int) bool {
+	total := 0
+	for i := range params {
+		switch v := params[i].Value.(type) {
+		case string:
+			total += len(v)
+		case []byte:
+			total += len(v)
+		}
+		if total > limit {
+			return true
+		}
+	}
+	return false
 }
 
 // pickAutoLearnMySQLMock selects a recording to serve and learn value-only
@@ -1670,6 +1966,9 @@ func pickAutoLearnMySQLMock(
 ) *models.Mock {
 	if !hasOpenTest || integrations.OutsideTestView(mockDb) || integrations.LearnEnded(mockDb) ||
 		gate == nil || !gate.hasLiveBody() || len(cands) == 0 || knownRecordedCall || req.Header == nil {
+		return nil
+	}
+	if liveBody, ok := gate.liveRequestBody(); !ok || len(liveBody) > defaultAutoLearnMaxRequestBodyBytes {
 		return nil
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -1719,6 +2018,9 @@ func pickAutoLearnMySQLMock(
 	}
 
 	evalCandStrictJSON := func(cand *models.Mock) ([]string, bool) {
+		if recBody, ok := gate.recordedBody(cand); !ok || len(recBody) > defaultAutoLearnMaxRequestBodyBytes {
+			return nil, false
+		}
 		noise := gate.bodyNoise(cand, leftOut)
 		recorded, recordedOK := gate.recordedJSONBody(cand)
 		if !recordedOK {
@@ -1787,6 +2089,9 @@ func pickAutoLearnMySQLMock(
 				expParams = expParams[:expCount]
 			}
 			if len(expParams) != len(actParams) {
+				return nil, false
+			}
+			if autoLearnExecParamsOverLimit(expParams, defaultAutoLearnMaxRequestBodyBytes) {
 				return nil, false
 			}
 			hasJSONDiff := false
@@ -1939,9 +2244,27 @@ func pickAutoLearnMySQLMock(
 		if best == nil || len(paths) < len(best.diffPaths) {
 			best = &autoLearnCandidate{mock: m, diffPaths: paths}
 			ambiguous = false
-		} else if len(paths) == len(best.diffPaths) && !slices.Equal(paths, best.diffPaths) {
-			// Tie on fewest differing fields with different field sets is ambiguous.
-			ambiguous = true
+		} else if len(paths) == len(best.diffPaths) {
+			if !slices.Equal(paths, best.diffPaths) {
+				// Tie on fewest differing fields with different field sets is ambiguous.
+				ambiguous = true
+			} else if !ambiguous {
+				// Same differing field set: count equal words or equal JSON members
+				// before falling back to earliest recorded order.
+				if !best.overlapScored {
+					best.overlapScore = autoLearnSameFieldOverlapScore(gate, best.mock, best.diffPaths)
+					best.overlapScored = true
+				}
+				candScore := autoLearnSameFieldOverlapScore(gate, m, paths)
+				if candScore > best.overlapScore {
+					best = &autoLearnCandidate{
+						mock:          m,
+						diffPaths:     paths,
+						overlapScore:  candScore,
+						overlapScored: true,
+					}
+				}
+			}
 		}
 	}
 
@@ -1966,6 +2289,9 @@ func pickAutoLearnMySQLMock(
 		}
 		noticeMySQLAutoLearnIncompleteOnce(logger, mockDb, reason)
 		return nil
+	}
+	if idx.skippedBodies > 0 {
+		noticeMySQLAutoLearnSkippedBodyOnce(logger, mockDb, idx.skippedBodies, idx.skippedBodyNotice)
 	}
 	_, inboundIdx, dvComplete := integrations.DynamicValOriginIndex(mockDb)
 	if !dvComplete {
@@ -2043,9 +2369,6 @@ func autoLearnLiveValueKnown(
 		}
 		keys := autoLearnScalarKeys(val)
 		if idx.isKnownInOtherSameStmt(stmtKey, path, keys, chosenKey) {
-			return true
-		}
-		if idx.isKnownInAnyOtherRecordedStmt(keys, chosenKey) {
 			return true
 		}
 		if idx.isKnownInEarlierResponse(keys, chosenKey, chosenReqOrd) {
@@ -2175,7 +2498,7 @@ func autoLearnLiveValueKnown(
 								if i < len(rx) {
 									re = rx[i]
 								}
-								walkDiff(prefix+"."+strconv.Itoa(i), ancID, parentKey, keyName, le, re, depth+1)
+								walkDiff(prefix+".*", ancID, parentKey, keyName, le, re, depth+1)
 							}
 						default:
 							if !autoLearnScalarEqual(lv, rv) {
@@ -2395,6 +2718,18 @@ func autoLearnScalarEqual(a, b any) bool {
 		bb, bErr := json.Marshal(b)
 		return aErr == nil && bErr == nil && string(ab) == string(bb)
 	}
+}
+
+func noticeMySQLAutoLearnSkippedBodyOnce(logger *zap.Logger, mockDb integrations.MockMemDb, count int, detail string) {
+	if logger == nil || isProbeMockDb(mockDb) {
+		return
+	}
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, "autolearn:skipped-body") {
+		return
+	}
+	logger.Info("mysql replay notice: skipped oversized (>1 MiB) recorded body while building --mock-noise-detection known-value index; remaining recordings stayed active (reported once per test set)",
+		zap.Int("skipped_bodies", count),
+		zap.String("detail", detail))
 }
 
 func noticeMySQLAutoLearnIncompleteOnce(logger *zap.Logger, mockDb integrations.MockMemDb, reason string) {

@@ -2019,6 +2019,7 @@ type mysqlCandRank struct {
 	strictClockDates   int
 	weekPeriodFallback bool
 	equalNonDateLeaves int
+	sameFieldOverlap   int
 	served             bool
 	orderIdx           int
 }
@@ -2041,6 +2042,9 @@ func (a mysqlCandRank) betterThan(b mysqlCandRank) bool {
 	}
 	if a.served != b.served {
 		return !a.served
+	}
+	if a.sameFieldOverlap != b.sameFieldOverlap {
+		return a.sameFieldOverlap > b.sameFieldOverlap
 	}
 	return a.orderIdx < b.orderIdx
 }
@@ -2248,9 +2252,10 @@ func mysqlCandidateEqualAndDateStats(
 	liveSQL string,
 	liveStatementParams int,
 	baseOpts dynamicval.Options,
-) (knownReqDateEqual int, equalNonDateLeaves int) {
+	computeOverlap bool,
+) (knownReqDateEqual int, equalNonDateLeaves int, sameFieldOverlap int) {
 	if m == nil || req.Header == nil || len(m.Spec.MySQLRequests) == 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = m.Spec.ReqTimestampMock
@@ -2263,7 +2268,7 @@ func mysqlCandidateEqualAndDateStats(
 		}
 		liveShape := extractQueryShape(liveSQL)
 		if liveShape == nil || !liveShape.ok {
-			return 0, 0
+			return 0, 0, 0
 		}
 		var expQ *mysql.QueryPacket
 		for j := range m.Spec.MySQLRequests {
@@ -2273,11 +2278,11 @@ func mysqlCandidateEqualAndDateStats(
 			}
 		}
 		if expQ == nil {
-			return 0, 0
+			return 0, 0, 0
 		}
 		recShape := extractQueryShape(sqlStatementIdentity(expQ.Query))
 		if recShape == nil || !recShape.ok || len(recShape.literals) != len(liveShape.literals) {
-			return 0, 0
+			return 0, 0, 0
 		}
 		fnames := extractSQLValueFieldNames(liveSQL)
 		for k := range liveShape.literals {
@@ -2295,19 +2300,32 @@ func mysqlCandidateEqualAndDateStats(
 						equalNonDateLeaves++
 					}
 				}
-			} else if mysqlLooksLikeJSONContainerText(unquoteSQLLiteral(recShape.literals[k])) &&
-				mysqlLooksLikeJSONContainerText(unquoteSQLLiteral(liveShape.literals[k])) {
-				if rh, rOK := mysqlSlotValueHash(unquoteSQLLiteral(recShape.literals[k])); rOK {
-					if lh, lOK := mysqlSlotValueHash(unquoteSQLLiteral(liveShape.literals[k])); lOK && rh == lh {
-						equalNonDateLeaves++
+			} else {
+				jsonEq := false
+				if mysqlLooksLikeJSONContainerText(unquoteSQLLiteral(recShape.literals[k])) &&
+					mysqlLooksLikeJSONContainerText(unquoteSQLLiteral(liveShape.literals[k])) {
+					if rh, rOK := mysqlSlotValueHash(unquoteSQLLiteral(recShape.literals[k])); rOK {
+						if lh, lOK := mysqlSlotValueHash(unquoteSQLLiteral(liveShape.literals[k])); lOK && rh == lh {
+							equalNonDateLeaves++
+							jsonEq = true
+						}
 					}
+				}
+				colName := ""
+				if k < len(fnames.litCols) {
+					colName = fnames.litCols[k]
+				}
+				if computeOverlap && !jsonEq && !integrations.IsOutsideTest(mockDb) && len(recShape.literals[k]) <= 65536 && len(liveShape.literals[k]) <= 65536 &&
+					!mysqlValueLooksLikeClockDateOrTime(liveShape.literals[k]) && !mysqlValueLooksLikeClockDateOrTime(recShape.literals[k]) &&
+					!isMySQLMeasuredEqualLeaf(colName, liveShape.literals[k]) && !isMySQLMeasuredEqualLeaf(colName, recShape.literals[k]) {
+					sameFieldOverlap += autoLearnPairOverlapScore(recShape.literals[k], liveShape.literals[k])
 				}
 			}
 		}
 	case comStmtExecute:
 		actExec, _ := req.Message.(*mysql.StmtExecutePacket)
 		if actExec == nil {
-			return 0, 0
+			return 0, 0, 0
 		}
 		liveParams := executeOwnParameters(actExec, liveStatementParams)
 		var expExec *mysql.StmtExecutePacket
@@ -2318,11 +2336,11 @@ func mysqlCandidateEqualAndDateStats(
 			}
 		}
 		if expExec == nil {
-			return 0, 0
+			return 0, 0, 0
 		}
 		recParams := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, len(liveParams))]
 		if len(recParams) != len(liveParams) {
-			return 0, 0
+			return 0, 0, 0
 		}
 		fnames := extractSQLValueFieldNames(liveSQL)
 		for k := range liveParams {
@@ -2341,11 +2359,23 @@ func mysqlCandidateEqualAndDateStats(
 					} else if !isMySQLMeasuredEqualLeaf(colName, ls) {
 						equalNonDateLeaves++
 					}
-				} else if mysqlLooksLikeJSONContainerText(rs) && mysqlLooksLikeJSONContainerText(ls) {
-					if rh, rOK := mysqlSlotValueHash(rs); rOK {
-						if lh, lOK := mysqlSlotValueHash(ls); lOK && rh == lh {
-							equalNonDateLeaves++
+				} else {
+					jsonEq := false
+					if mysqlLooksLikeJSONContainerText(rs) && mysqlLooksLikeJSONContainerText(ls) {
+						if rh, rOK := mysqlSlotValueHash(rs); rOK {
+							if lh, lOK := mysqlSlotValueHash(ls); lOK && rh == lh {
+								equalNonDateLeaves++
+								jsonEq = true
+							}
 						}
+					}
+					if computeOverlap && !jsonEq && !integrations.IsOutsideTest(mockDb) && len(rs) <= 65536 && len(ls) <= 65536 &&
+						(!isAutoLearnUUID36(rs) || !isAutoLearnUUID36(ls)) &&
+						!mysqlValueLooksLikeClockDateOrTime(ls) && !mysqlValueLooksLikeClockDateOrTime(rs) &&
+						!isMySQLMeasuredEqualLeaf(colName, ls) && !isMySQLMeasuredEqualLeaf(colName, rs) {
+						rsDec := autoLearnDisplayString(autoLearnDecodeWireString(rs))
+						lsDec := autoLearnDisplayString(autoLearnDecodeWireString(ls))
+						sameFieldOverlap += autoLearnPairOverlapScore(rsDec, lsDec)
 					}
 				}
 			} else if !rOK && !lOK && paramValueEqual(recParams[k].Value, liveParams[k].Value, nil) {
@@ -2353,7 +2383,7 @@ func mysqlCandidateEqualAndDateStats(
 			}
 		}
 	}
-	return knownReqDateEqual, equalNonDateLeaves
+	return knownReqDateEqual, equalNonDateLeaves, sameFieldOverlap
 }
 
 func mysqlBuildCandRank(
@@ -2366,6 +2396,7 @@ func mysqlBuildCandRank(
 	v dynamicval.Verdict,
 	tracker *mysqlUnclearTracker,
 	orderIdx int,
+	computeOverlap bool,
 ) mysqlCandRank {
 	u := 0
 	if v == dynamicval.VerdictUnclear {
@@ -2386,7 +2417,7 @@ func mysqlBuildCandRank(
 	if diffLeaves == 0 {
 		diffLeaves = mysqlCountDifferingSlots(req, m, liveSQL, liveStatementParams)
 	}
-	knownReqDateEq, eqNonDate := mysqlCandidateEqualAndDateStats(mockDb, req, m, liveSQL, liveStatementParams, baseOpts)
+	knownReqDateEq, eqNonDate, sfOverlap := mysqlCandidateEqualAndDateStats(mockDb, req, m, liveSQL, liveStatementParams, baseOpts, computeOverlap)
 	alreadyServed := m != nil && isMySQLMockServedInReplay(mockDb, m.Name)
 	return mysqlCandRank{
 		unclear:            u,
@@ -2396,6 +2427,7 @@ func mysqlBuildCandRank(
 		strictClockDates:   strictClock,
 		weekPeriodFallback: weekOnly,
 		equalNonDateLeaves: eqNonDate,
+		sameFieldOverlap:   sfOverlap,
 		served:             alreadyServed,
 		orderIdx:           orderIdx,
 	}
@@ -2485,13 +2517,14 @@ func mysqlBuildNoiseAdmittedRank(
 	orderIdx int,
 ) mysqlCandRank {
 	diffs := mysqlCountDifferingSlots(req, m, liveSQL, liveStatementParams)
-	knownReqDateEq, eqNonDate := mysqlCandidateEqualAndDateStats(mockDb, req, m, liveSQL, liveStatementParams, baseOpts)
+	knownReqDateEq, eqNonDate, sfOverlap := mysqlCandidateEqualAndDateStats(mockDb, req, m, liveSQL, liveStatementParams, baseOpts, true)
 	alreadyServed := m != nil && isMySQLMockServedInReplay(mockDb, m.Name)
 	return mysqlCandRank{
 		unclear:            (1 << 19) + diffs,
 		diffLeaves:         diffs,
 		knownReqDateEqual:  knownReqDateEq,
 		equalNonDateLeaves: eqNonDate,
+		sameFieldOverlap:   sfOverlap,
 		served:             alreadyServed,
 		orderIdx:           orderIdx,
 	}

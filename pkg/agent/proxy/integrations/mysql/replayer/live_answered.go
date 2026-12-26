@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -1032,13 +1033,33 @@ func (idx *mysqlSetAuthIndex) ensureBuilt(mockDb integrations.MockMemDb) {
 	idx.built = true
 	idx.mu.Unlock()
 	if setKey != 0 {
-		integrations.WhenRestaged(rootDb, mysqlSetAuthIndexSlot{}, func() {
-			idx.mu.Lock()
-			if idx.setKey == setKey {
-				idx.resetLocked()
+		idx.armWhenRestaged(rootDb, setKey)
+	}
+}
+
+func (idx *mysqlSetAuthIndex) armWhenRestaged(rootDb integrations.MockMemDb, setKey uint64) {
+	var inArm atomic.Bool
+	inArm.Store(true)
+	integrations.WhenRestaged(rootDb, mysqlSetAuthIndexSlot{}, func() {
+		if cur := mysqlNoticeSetKey(rootDb); cur != 0 && cur == setKey && integrations.KeptGeneration(cur) {
+			if !inArm.Load() {
+				idx.armWhenRestaged(rootDb, setKey)
 			}
-			idx.mu.Unlock()
-		})
+			return
+		}
+		idx.mu.Lock()
+		if idx.setKey == setKey {
+			idx.resetLocked()
+		}
+		idx.mu.Unlock()
+	})
+	inArm.Store(false)
+	if cur := mysqlNoticeSetKey(rootDb); cur == 0 || cur != setKey || !integrations.KeptGeneration(cur) {
+		idx.mu.Lock()
+		if idx.setKey == setKey {
+			idx.resetLocked()
+		}
+		idx.mu.Unlock()
 	}
 }
 

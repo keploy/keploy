@@ -1859,7 +1859,7 @@ func tryMySQLOwnTestIndexFastPath(
 		if orderPos < 0 {
 			orderPos = 1 << 29
 		}
-		candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, liveStatementParams, baseOpts, v, &tracker, orderPos)
+		candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, liveStatementParams, baseOpts, v, &tracker, orderPos, noiseEngine != nil && noiseEngine.DetectionEnabled())
 		betterCand := bestFallback == nil ||
 			authRank < bestFallbackRank ||
 			(authRank == bestFallbackRank && candRank.betterThan(bestFallbackCandRank))
