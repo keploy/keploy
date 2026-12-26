@@ -17,3 +17,7 @@ func CreateRealDiskTempFileNoFloor(pattern string) (*os.File, error) {
 func (d *DiskMocks) checkDiskFreeSpaceLocked(_, _ int64) error { return nil }
 
 func (d *DiskMocks) noteFileWrittenLocked(fileOff, length int64) {}
+
+func containerMemorySampleBytes() (totalBytes, workingSetBytes int64, ok bool) {
+	return 0, 0, false
+}

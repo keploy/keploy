@@ -252,9 +252,31 @@ type mockIngestState struct {
 	resBudget             proxyPkg.MockMemoryBudget
 	resBudgetBytes        int64
 	residentBytes         int64
-	laxResidentRespBytes  int64
-	laxOverflowBytes      int64
-	pendingSpillBefore    map[*models.Mock]int64
+	laxResidentRespBytes        int64
+	laxOverflowBytes            int64
+	pendingSpillBefore          map[*models.Mock]int64
+	filteredDiskWriteFailures   int
+	filteredDiskWriteLastErr    error
+	unfilteredDiskWriteFailures int
+	unfilteredDiskWriteLastErr  error
+}
+
+// logDiskWriteFailureSummary emits a single summary warning at the end of a
+// mock load whenever more than one per-mock disk write failed (e.g. when the
+// disk free-space floor was reached mid-load), avoiding per-recording log spam.
+func (st *mockIngestState) logDiskWriteFailureSummary(logger *zap.Logger) {
+	if st == nil || logger == nil {
+		return
+	}
+	total := st.filteredDiskWriteFailures + st.unfilteredDiskWriteFailures
+	if total <= 1 {
+		return
+	}
+	logger.Warn("on-disk mock writes skipped during load; kept mocks resident",
+		zap.Int("totalSkipped", total),
+		zap.Int("filteredSkipped", st.filteredDiskWriteFailures),
+		zap.Int("unfilteredSkipped", st.unfilteredDiskWriteFailures),
+		zap.Error(firstNonNilErr(st.filteredDiskWriteLastErr, st.unfilteredDiskWriteLastErr)))
 }
 
 type storeMocksStage struct {
@@ -726,7 +748,7 @@ func (a *Agent) maybeSpillInPlace(st *mockIngestState, mock *models.Mock, priorI
 			// prefix exceeds 90% of GOMEMLIMIT (tight pods where LaxSpillTrigger
 			// is at or above GOMEMLIMIT); generous GOMEMLIMIT pods keep the
 			// prefix resident until deep (+10%) overflow or hard-ceiling pressure.
-			if st.resBudget.GoMemLimitBytes > 0 && st.laxResidentRespBytes > (st.resBudget.GoMemLimitBytes/100)*90 {
+			if st.resBudget.HasEffectiveGoMemLimit() && st.laxResidentRespBytes > (st.resBudget.GoMemLimitBytes/100)*90 {
 				needRetro = true
 			}
 			deepBase := st.resBudget.ContainerBytes
@@ -829,8 +851,12 @@ func (a *Agent) routeAndBoundMock(st *mockIngestState, mock *models.Mock, isFilt
 				if bErr := checkResidentMockBudget(&st.residentBytes, &st.resBudgetBytes, st.resBudget.InitialCgroupBytes, mock, err); bErr != nil {
 					return bErr
 				}
-				a.logger.Warn("on-disk mock write failed; keeping mock resident",
-					zap.String("mock", mock.Name), zap.Error(err))
+				st.filteredDiskWriteFailures++
+				st.filteredDiskWriteLastErr = err
+				if st.filteredDiskWriteFailures == 1 {
+					a.logger.Warn("on-disk mock write failed; keeping mock resident",
+						zap.String("mock", mock.Name), zap.Error(err))
+				}
 				st.storage.filtered = append(st.storage.filtered, mock)
 			}
 			return nil
@@ -858,8 +884,12 @@ func (a *Agent) routeAndBoundMock(st *mockIngestState, mock *models.Mock, isFilt
 			if bErr := checkResidentMockBudget(&st.residentBytes, &st.resBudgetBytes, st.resBudget.InitialCgroupBytes, mock, err); bErr != nil {
 				return bErr
 			}
-			a.logger.Warn("on-disk unfiltered mock write failed; keeping mock resident",
-				zap.String("mock", mock.Name), zap.Error(err))
+			st.unfilteredDiskWriteFailures++
+			st.unfilteredDiskWriteLastErr = err
+			if st.unfilteredDiskWriteFailures == 1 {
+				a.logger.Warn("on-disk unfiltered mock write failed; keeping mock resident",
+					zap.String("mock", mock.Name), zap.Error(err))
+			}
 			st.storage.unfiltered = append(st.storage.unfiltered, mock)
 		}
 		return nil
@@ -1157,6 +1187,7 @@ func (a *Agent) CommitStoreMocks(ctx context.Context, stagingID string) error {
 	asyncMocks := st.asyncMocks
 	proven := st.proven
 	tally := st.tally
+	diskWriteSummary := st.mockIngestState
 	st.mu.Unlock()
 
 	var commitErr error
@@ -1222,6 +1253,7 @@ func (a *Agent) CommitStoreMocks(ctx context.Context, stagingID string) error {
 	if proven {
 		containerkey.Default.SetRecorded(&tally)
 	}
+	diskWriteSummary.logDiskWriteFailureSummary(a.logger)
 	if disk != nil || unfilteredDisk != nil {
 		ptOnDisk, ptSpilled, ptDiskBytes, ptResBytes := 0, 0, int64(0), int64(0)
 		if disk != nil {

@@ -67,10 +67,22 @@ const (
 	laxSpillLargeContainerWithGoMemPercent       = 70
 
 	// laxSpillContainerNoGoMemPercent is the fraction of the container limit at
-	// which lazy in-place response spilling starts when GOMEMLIMIT is unset
+	// which lazy in-place response spilling starts when GOMEMLIMIT is unset or
+	// above laxSpillMaxEffectiveGoMemPercent (90%) of the container limit
 	// (35% = 179.2 MiB at 512 MiB), spilling before GOGC=100's 2x heap growth
 	// can OOM-kill the container.
 	laxSpillContainerNoGoMemPercent = 35
+
+	// laxSpillMaxEffectiveGoMemPercent is the maximum ratio of GOMEMLIMIT to
+	// container memory limit above which GOMEMLIMIT is treated as unset for
+	// lazy spill triggering, because GC will not bound the heap before OOM.
+	laxSpillMaxEffectiveGoMemPercent = 90
+
+	// laxSpillNonGoHeapCapPercent bounds the lazy spill trigger against memory
+	// already in use outside the Go runtime when loading begins (for example
+	// eBPF maps in a 1,536 MiB replay pod):
+	//   trigger = min(baseTrigger, max(1, 75% of container - nonGoHeapBytes)).
+	laxSpillNonGoHeapCapPercent = 75
 
 	// laxSpillGoMemOnlyPercent is the fraction of explicit GOMEMLIMIT at which
 	// lazy in-place response spilling starts when no container limit is known.
@@ -94,6 +106,7 @@ type MockMemoryBudget struct {
 	LimitBytes         int64 // effective GOMEMLIMIT basis for cache sizing (bytes)
 	ContainerBytes     int64 // raw container cgroup limit if known (0 otherwise)
 	InitialCgroupBytes int64 // live cgroup limit observed at session start (for in-place resize detection)
+	NonGoHeapBytes     int64 // cgroup working-set bytes outside Go runtime memory observed at load start
 	GoMemLimitBytes    int64 // raw explicit GOMEMLIMIT if set (0 otherwise)
 	HardLimitBytes     int64 // monotonic hard HTTP 507 resident ceiling (0 when unbounded)
 	Source             string
@@ -202,15 +215,33 @@ func (b MockMemoryBudget) HardResidentBudgetBytes() int64 {
 	return deriveHardResidentLimit(b.GoMemLimitBytes, b.ContainerBytes)
 }
 
+// HasEffectiveGoMemLimit reports whether an explicit GOMEMLIMIT is configured
+// and low enough (<= 90% of ContainerBytes when a container limit is known)
+// to hold Go heap growth below the container OOM boundary.
+func (b MockMemoryBudget) HasEffectiveGoMemLimit() bool {
+	if b.GoMemLimitBytes <= 0 {
+		return false
+	}
+	if b.ContainerBytes > 0 {
+		maxEffective := scalePercent(b.ContainerBytes, laxSpillMaxEffectiveGoMemPercent)
+		if b.GoMemLimitBytes > maxEffective {
+			return false
+		}
+	}
+	return true
+}
+
 // LaxSpillTriggerBytes returns the resident-response byte threshold at which
 // lazy in-place response spilling opens DiskMocks (if not already open) and
 // parks non-EligibleForDisk HTTP and Mongo responses on disk:
 //   - when KEPLOY_MOCK_RESIDENT_BUDGET is explicitly set (FromEnv): BudgetBytes/2;
 //   - when unbounded (!Bounded): 0 (never lazily spills on unlimited hosts);
-//   - when a container memory limit is known: 70% of ContainerBytes for
-//     containers >= 1 GiB with GOMEMLIMIT set, 50% of ContainerBytes for
-//     containers < 1 GiB with GOMEMLIMIT set, or 35% of ContainerBytes if
-//     GOMEMLIMIT is unset (spilling before GOGC=100 OOM);
+//   - when a container memory limit is known:
+//     base = 70% of ContainerBytes for containers >= 1 GiB with effective
+//     GOMEMLIMIT (<= 90% of ContainerBytes), 50% for containers < 1 GiB with
+//     effective GOMEMLIMIT, or 35% when GOMEMLIMIT is unset or > 90%;
+//     capped to max(1, 75% of ContainerBytes - NonGoHeapBytes) when non-Go
+//     container working-set memory (e.g. eBPF maps) is present at load start;
 //   - when only explicit GOMEMLIMIT is set: 55% of GoMemLimitBytes.
 func (b MockMemoryBudget) LaxSpillTriggerBytes() int64 {
 	if b.FromEnv {
@@ -220,13 +251,26 @@ func (b MockMemoryBudget) LaxSpillTriggerBytes() int64 {
 		return 0
 	}
 	if b.ContainerBytes > 0 {
-		if b.GoMemLimitBytes > 0 {
+		var base int64
+		if b.HasEffectiveGoMemLimit() {
 			if b.ContainerBytes >= laxSpillLargeContainerBytes {
-				return scalePercent(b.ContainerBytes, laxSpillLargeContainerWithGoMemPercent)
+				base = scalePercent(b.ContainerBytes, laxSpillLargeContainerWithGoMemPercent)
+			} else {
+				base = scalePercent(b.ContainerBytes, laxSpillContainerWithGoMemPercent)
 			}
-			return scalePercent(b.ContainerBytes, laxSpillContainerWithGoMemPercent)
+		} else {
+			base = scalePercent(b.ContainerBytes, laxSpillContainerNoGoMemPercent)
 		}
-		return scalePercent(b.ContainerBytes, laxSpillContainerNoGoMemPercent)
+		if b.NonGoHeapBytes > 0 {
+			offHeapCap := scalePercent(b.ContainerBytes, laxSpillNonGoHeapCapPercent) - b.NonGoHeapBytes
+			if offHeapCap < 1 {
+				offHeapCap = 1
+			}
+			if offHeapCap < base {
+				base = offHeapCap
+			}
+		}
+		return base
 	}
 	if b.GoMemLimitBytes > 0 {
 		return scalePercent(b.GoMemLimitBytes, laxSpillGoMemOnlyPercent)
@@ -291,6 +335,9 @@ func ResolveMockMemoryBudget(logger *zap.Logger) MockMemoryBudget {
 	if cgBytes, _, ok := memoryguard.ReadCgroupMemoryLimit(); ok && cgBytes > 0 {
 		b.InitialCgroupBytes = cgBytes
 	}
+	if b.Bounded && b.ContainerBytes > 0 {
+		b.NonGoHeapBytes = measureNonGoHeapMemoryBytes()
+	}
 	if logger != nil {
 		budgetLogOnce.Do(func() {
 			logger.Info("mock residency budget resolved",
@@ -301,6 +348,8 @@ func ResolveMockMemoryBudget(logger *zap.Logger) MockMemoryBudget {
 				zap.String("effectiveGoMemLimit", FormatMiB(b.LimitBytes)),
 				zap.Int64("containerLimitBytes", b.ContainerBytes),
 				zap.String("containerLimit", FormatMiB(b.ContainerBytes)),
+				zap.Int64("nonGoHeapBytes", b.NonGoHeapBytes),
+				zap.String("nonGoHeap", FormatMiB(b.NonGoHeapBytes)),
 				zap.String("budgetSource", b.Source),
 				zap.Int64("indexBudgetBytes", b.IndexBudgetBytes),
 				zap.String("indexBudget", FormatMiB(b.IndexBudgetBytes)),
@@ -308,6 +357,58 @@ func ResolveMockMemoryBudget(logger *zap.Logger) MockMemoryBudget {
 		})
 	}
 	return b
+}
+
+// measureNonGoHeapMemoryBytes estimates container working-set memory currently
+// held outside the Go runtime (for example kernel eBPF maps) as:
+//
+//	max(0, (memory.current - inactive_file) - goRuntimeResidentBytes)
+//
+// where goRuntimeResidentBytes is /memory/classes/total:bytes minus
+// /memory/classes/heap/released:bytes (lock-free, no STW pause). Returns 0 on
+// non-Linux platforms or when cgroup working-set memory is unavailable.
+func measureNonGoHeapMemoryBytes() int64 {
+	_, wsBytes, ok := containerMemorySampleBytes()
+	if !ok || wsBytes <= 0 {
+		return 0
+	}
+	return computeNonGoHeapBytes(wsBytes, readGoRuntimeResidentBytes())
+}
+
+func readGoRuntimeResidentBytes() int64 {
+	samples := [2]metrics.Sample{
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	metrics.Read(samples[:])
+	var total, released uint64
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		total = samples[0].Value.Uint64()
+	}
+	if samples[1].Value.Kind() == metrics.KindUint64 {
+		released = samples[1].Value.Uint64()
+	}
+	if total <= released {
+		return 0
+	}
+	diff := total - released
+	if diff > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(diff)
+}
+
+func computeNonGoHeapBytes(workingSetBytes, goResidentBytes int64) int64 {
+	if workingSetBytes <= 0 {
+		return 0
+	}
+	if goResidentBytes < 0 {
+		goResidentBytes = 0
+	}
+	if workingSetBytes <= goResidentBytes {
+		return 0
+	}
+	return workingSetBytes - goResidentBytes
 }
 
 func resolveMockMemoryBudgetWith(
