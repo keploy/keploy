@@ -217,7 +217,11 @@ func exactlyOneQueryValueDiffers(recQ, liveQ url.Values) bool {
 }
 
 func (h *HTTP) strictServeMaskedPathFits(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
-	fits, wallHeaders := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	if len(fits) == 0 {
+		return nil, nil, false, nil
+	}
+	fits, wallHeaders, _ := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
 	if len(fits) == 0 && len(wallHeaders) > 0 {
 		return nil, nil, false, nil
 	}

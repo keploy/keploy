@@ -2013,6 +2013,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
 			return nil, false, nil
 		}
+		if outsideToInsideClockMismatch(ctx, input, m, own, db) {
+			return nil, false, nil
+		}
 		exactMovedNonInbound := cand.exactTZTimeDiffs && !cand.hasClockMismatch && !hasAnyKnownDateOrTimeLiveVal(baseOpts, inboundIdx, cand.liveVals)
 		if isRead {
 			if (!isOwn || !cand.allTimeDiffs) && !exactMovedNonInbound && h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {

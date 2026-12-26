@@ -729,7 +729,19 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		return nil, diag, false, nil
 	}
 	origFits := fits
-	fits, wallHeaders := h.filterLoginWallFits(ctx, input, live, fits, ownedBy(ctx), mockDb, n)
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, ownedBy(ctx), mockDb)
+	if len(fits) == 0 {
+		diag := &matchDiag{
+			phase:         models.MatchPhaseStrict,
+			candidates:    len(comparedPool),
+			pool:          comparedPool,
+			live:          &live,
+			closest:       origFits[0],
+			schemaMatched: []*models.Mock{origFits[0]},
+		}
+		return nil, diag, false, nil
+	}
+	fits, wallHeaders, _ := h.filterLoginWallFits(ctx, input, live, fits, ownedBy(ctx), mockDb, n)
 	if len(fits) == 0 && len(wallHeaders) > 0 {
 		reason := models.FormatLoginWallRefusalReason(wallHeaders)
 		wallDiffs := make([]strictField, 0, len(wallHeaders))
@@ -807,7 +819,11 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 			}
 		}
 	}
-	fits, wallHeaders := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	if len(fits) == 0 {
+		return nil, nil, false, nil
+	}
+	fits, wallHeaders, loginTier := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
 	if len(fits) == 0 && len(wallHeaders) > 0 {
 		return nil, nil, false, nil
 	}
@@ -820,15 +836,15 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	// Own-test repeat BEFORE startup band, cross-host, or another known login:
 	// when every remaining unused fit belongs to another host, another known
-	// login, or the non-owned startup/session band (own != nil && !own(fits[0])),
-	// never steal it for a repeated READ (GET/HEAD) in default strict mode when
-	// this test already answered an exact non-message-delivery recording of
-	// this login and host.
+	// login (NOT an approved in-test/sequential renewal), or the non-owned
+	// startup/session band (own != nil && !own(fits[0])), never steal it for a
+	// repeated READ (GET/HEAD) in default strict mode when this test already
+	// answered an exact non-message-delivery recording of this login and host.
 	if len(fits) > 0 && (input.method == http.MethodGet || input.method == http.MethodHead) {
 		fitsSameHost := sameDestination(live, recordedDestination(fits[0]))
 		fitsOwned := own == nil || own(fits[0])
 		fitsLoginCls, _, _ := classifyLoginForMock(input, fits[0], n)
-		fitsOtherLogin := fitsLoginCls == loginOtherKnown
+		fitsOtherLogin := fitsLoginCls == loginOtherKnown && loginTier != models.LoginReadTierOwnRenewal
 		if !fitsSameHost || fitsOtherLogin || (!provenswitch.On() && !fitsOwned) {
 			if h.hasConsumedExactMatch(ctx, input, live, mockDb, newStrictSieve(input, n), n, func(cm *models.Mock) bool {
 				if cm.Spec.HTTPResp == nil || models.IsMessageDelivery(cm) {
@@ -1038,6 +1054,14 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	if commit != nil {
 		commit()
 	}
+	if picked != nil && picked.TestModeInfo.Lifetime == models.LifetimePerTest && picked.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+		if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
+			mk := "http-login-served:" + picked.Name
+			if cs.MockCursorIndex(mk, 2) == 0 {
+				cs.AdvanceMockCursor(mk, 0, 2)
+			}
+		}
+	}
 	if st := servedInReplayFor(mockDb); st != nil {
 		st.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
 	}
@@ -1077,15 +1101,19 @@ func hasExactLoginMatch(input *req, m *models.Mock) bool {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return true
 	}
+	liveH := buildLiveHeaderLower(input.header)
+	recH := make(map[string]string, len(m.Spec.HTTPReq.Header))
 	for hk, rv := range m.Spec.HTTPReq.Header {
-		if !models.IsRequestLoginHeader(strings.ToLower(hk)) {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) {
 			continue
 		}
-		if headerValueCI(input.header, hk) != rv {
-			return false
-		}
+		recH[lk] = rv
 	}
-	return true
+	if len(recH) == 0 {
+		return true
+	}
+	return models.SameLoginHeaders(liveH, recH, nil, nil)
 }
 
 func headerValueCI(h http.Header, key string) string {
@@ -1312,25 +1340,37 @@ func sameLoginHeaderValues(a, b *models.Mock, n strictNoise) bool {
 	if a == b {
 		return true
 	}
+	if a == nil || b == nil || a.Spec.HTTPReq == nil || b.Spec.HTTPReq == nil {
+		return false
+	}
 	ka := newStrictKnown(a, n, nil)
 	kb := newStrictKnown(b, n, nil)
-	for _, name := range models.RequestLoginHeaders {
-		if n.header[name] || len(n.headerPats[name]) > 0 {
+	recA := make(map[string]string, 4)
+	for hk, rv := range a.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) || n.header[lk] || len(n.headerPats[lk]) > 0 {
 			continue
 		}
-		va, oka := recordedLoginHeaderValue(a, name)
-		vb, okb := recordedLoginHeaderValue(b, name)
-		if oka && isLoginHeaderExempt(a, ka, name, va, n) {
-			oka = false
+		if isLoginHeaderExempt(a, ka, lk, rv, n) {
+			continue
 		}
-		if okb && isLoginHeaderExempt(b, kb, name, vb, n) {
-			okb = false
-		}
-		if oka != okb || (oka && va != vb) {
-			return false
-		}
+		recA[lk] = rv
 	}
-	return true
+	recB := make(map[string]string, 4)
+	for hk, rv := range b.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) || n.header[lk] || len(n.headerPats[lk]) > 0 {
+			continue
+		}
+		if isLoginHeaderExempt(b, kb, lk, rv, n) {
+			continue
+		}
+		recB[lk] = rv
+	}
+	if len(recA) == 0 && len(recB) == 0 {
+		return true
+	}
+	return models.SameLoginHeaders(recA, recB, nil, nil)
 }
 
 // rankLoginHeaderFits delegates to the shared pkg/models header-ranking rule

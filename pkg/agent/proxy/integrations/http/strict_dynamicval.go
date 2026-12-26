@@ -2188,6 +2188,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 				outcome.judged[m] = struct{}{}
 			}
+			if outsideToInsideClockMismatch(ctx, input, m, own, mockDb) {
+				return false, nil
+			}
 			judgedSteps++
 			opts := baseOpts
 			opts.RecordedAt = recordedTimestampOf(m)
@@ -3133,7 +3136,11 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 
 	fits, _ = preferFewerRedactedURLFits(input, fits, n.url)
 	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
-	fits, _ = h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	if len(fits) == 0 {
+		return nil, nil, false, nil
+	}
+	fits, _, _ = h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
@@ -3422,6 +3429,9 @@ func (h *HTTP) strictDynamicRepeatRead(
 		}
 		if onlyClockDiffs {
 			return nil
+		}
+		if outsideToInsideClockMismatch(ctx, input, m, ownedBy(ctx), mockDb) {
+			continue
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
@@ -4961,6 +4971,68 @@ func parseDelimitedEmbeddedDateKey(s string) (prefix, dateISO, suffix string, ok
 	return prefix, foundISO, suffix, true
 }
 
+// parseDelimitedEmbeddedTimestampKey recognizes a colon-delimited composite
+// key carrying a full date+time instant after a non-empty prefix (for example
+// "ts:2026-12-25 14:20:00", "ts:2026-12-25T14:20:00Z", or
+// "svc:ts:2026-12-25 14:20:00.123456").
+func parseDelimitedEmbeddedTimestampKey(s string) (prefix, ts, suffix string, ok bool) {
+	if len(s) < 21 || len(s) > 128 {
+		return "", "", "", false
+	}
+	for i := 1; i+19 <= len(s); i++ {
+		if s[i-1] != ':' {
+			continue
+		}
+		// Quick check for YYYY-MM-DD at s[i:].
+		if s[i] != '1' && s[i] != '2' {
+			continue
+		}
+		if s[i+4] != '-' || s[i+7] != '-' || (s[i+10] != ' ' && s[i+10] != 'T' && s[i+10] != 't') {
+			continue
+		}
+		rest := s[i:]
+		if _, okInst := parseHTTPInstant(rest); okInst {
+			return s[:i], rest, "", true
+		}
+		// Allow a trailing non-timestamp suffix separated by ':' after seconds/frac/zone.
+		if end := 19; end < len(rest) {
+			if _, okInst := parseHTTPInstant(rest[:end]); okInst && rest[end] == ':' && end+1 < len(rest) {
+				return s[:i], rest[:end], rest[end:], true
+			}
+		}
+	}
+	return "", "", "", false
+}
+
+// embeddedTimestampMatchesClock reports whether two embedded timestamps
+// (e.g. from "ts:2026-12-25 14:20:00") stand at the same clock distance from
+// opts.RecordedAt and opts.Now (same-day seconds apart, next-day, or
+// cross-zone), refusing shifted hours/days on the same clock instant.
+func embeddedTimestampMatchesClock(fieldPath, rTS, lTS string, opts dynamicval.Options) bool {
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if rt, ok1 := parseHTTPInstant(rTS); ok1 {
+		if lt, ok2 := parseHTTPInstant(lTS); ok2 {
+			delta := lt.Sub(now) - rt.Sub(opts.RecordedAt)
+			if delta < 0 {
+				delta = -delta
+			}
+			if delta <= 2*time.Minute {
+				return true
+			}
+		}
+	}
+	if moved, exactTZ := isMovedClockTimePairExact(fieldPath, rTS, lTS, opts); moved && exactTZ {
+		return true
+	}
+	return sameClockDistanceAcrossZonesHTTP(rTS, opts.RecordedAt, lTS, now)
+}
+
 func parseHTTPPlainDate(s string) (time.Time, bool) {
 	n := len(s)
 	if n < 8 || n > 11 {
@@ -5036,6 +5108,11 @@ func isDateOrTimestampLikePair(recVal, liveVal string) bool {
 	}
 	if rPre, _, rSuf, ok1 := parseDelimitedEmbeddedDateKey(recVal); ok1 {
 		if lPre, _, lSuf, ok2 := parseDelimitedEmbeddedDateKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
+			return true
+		}
+	}
+	if rPre, _, rSuf, ok1 := parseDelimitedEmbeddedTimestampKey(recVal); ok1 {
+		if lPre, _, lSuf, ok2 := parseDelimitedEmbeddedTimestampKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
 			return true
 		}
 	}
@@ -5281,6 +5358,16 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			if lPre, lISO, lSuf, ok2 := parseDelimitedEmbeddedDateKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
 				if opts.IsKnownValue == nil || (!opts.IsKnownValue(liveVal) && !opts.IsKnownValue(lISO)) {
 					if moved, exactTZ := isMovedClockTimePairExact(fieldPath, recVal, liveVal, opts); moved && exactTZ {
+						s.addTimeField(fieldPath, recVal, liveVal, true)
+						return true
+					}
+				}
+			}
+		}
+		if rPre, rTS, rSuf, ok1 := parseDelimitedEmbeddedTimestampKey(recVal); ok1 {
+			if lPre, lTS, lSuf, ok2 := parseDelimitedEmbeddedTimestampKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
+				if opts.IsKnownValue == nil || (!opts.IsKnownValue(liveVal) && !opts.IsKnownValue(lTS)) {
+					if embeddedTimestampMatchesClock(fieldPath, rTS, lTS, opts) {
 						s.addTimeField(fieldPath, recVal, liveVal, true)
 						return true
 					}
@@ -6538,6 +6625,16 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 	if strings.HasPrefix(recSeg, "http://") || strings.HasPrefix(recSeg, "https://") ||
 		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
 		return s.evalURLValue(fieldPath, recSeg, liveSeg, opts, bindings)
+	}
+	if rPre, rTS, rSuf, ok1 := parseDelimitedEmbeddedTimestampKey(recSeg); ok1 {
+		if lPre, lTS, lSuf, ok2 := parseDelimitedEmbeddedTimestampKey(liveSeg); ok2 && rPre == lPre && rSuf == lSuf {
+			if (opts.IsKnownValue == nil || (!opts.IsKnownValue(liveSeg) && !opts.IsKnownValue(lTS))) &&
+				embeddedTimestampMatchesClock(fieldPath, rTS, lTS, opts) {
+				s.addTimeField(fieldPath, recSeg, liveSeg, true)
+				return true
+			}
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
+		}
 	}
 	fullOpts := opts
 	fullOpts.FieldName = fieldPath

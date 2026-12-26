@@ -306,6 +306,9 @@ func isClockDateOrTimeToken(s string) bool {
 	if _, _, _, ok := parseDelimitedEmbeddedDateKey(s); ok {
 		return true
 	}
+	if _, _, _, ok := parseDelimitedEmbeddedTimestampKey(s); ok {
+		return true
+	}
 	return false
 }
 
@@ -320,6 +323,8 @@ func isNearClockDateOrInstant(val string, recAt, now time.Time, maxDist time.Dur
 	}
 	if _, dateISO, _, ok := parseDelimitedEmbeddedDateKey(val); ok {
 		val = dateISO
+	} else if _, tsVal, _, ok := parseDelimitedEmbeddedTimestampKey(val); ok {
+		val = tsVal
 	}
 	if y, mo, _, ok := parseHTTPYearMonth(val); ok {
 		maxMonths := int(maxDist/(28*24*time.Hour)) + 1

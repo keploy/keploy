@@ -2482,7 +2482,7 @@ func (h *HTTP) matchGiantStrict(
 		if len(pool) > 0 {
 			origPoolFirst := pool[0]
 			var wallHeaders []string
-			pool, wallHeaders = h.filterLoginWallFits(ctx, input, live, pool, own, mockDb, strict)
+			pool, wallHeaders, _ = h.filterLoginWallFits(ctx, input, live, pool, own, mockDb, strict)
 			if len(pool) == 0 && len(wallHeaders) > 0 {
 				reason := models.FormatLoginWallRefusalReason(wallHeaders)
 				wallDiffs := make([]strictField, 0, len(wallHeaders))
@@ -2507,7 +2507,7 @@ func (h *HTTP) matchGiantStrict(
 		}
 	} else if firstFit != nil {
 		origFirst := firstFit
-		kept, wallHeaders := h.filterLoginWallFits(ctx, input, live, []*models.Mock{firstFit}, own, mockDb, strict)
+		kept, wallHeaders, _ := h.filterLoginWallFits(ctx, input, live, []*models.Mock{firstFit}, own, mockDb, strict)
 		if len(kept) == 0 && len(wallHeaders) > 0 {
 			reason := models.FormatLoginWallRefusalReason(wallHeaders)
 			wallDiffs := make([]strictField, 0, len(wallHeaders))
@@ -3426,6 +3426,21 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	}
 
 	if len(schemaMatched) == 0 {
+		if outsideCall, _ := outsideTestPinned(ctx); outsideCall && isNarrowOutsideHTTPWrite(input) && !exactMatchingForCtx(ctx, mockDb) {
+			strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+			liveDest := liveDestination(ctx, input)
+			fallbackPool := rd.pass1
+			if len(fallbackPool) == 0 && rd.pass2 != nil {
+				fallbackPool, _ = rd.pass2()
+			}
+			if len(fallbackPool) == 0 && rd.outsidePool != nil {
+				fallbackPool = rd.outsidePool.orderOutsideBucket(mockDb, rd.outsidePool.primary())
+			}
+			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, fallbackPool); receipt != nil {
+				noteServedAs(how, false, false)
+				return true, receipt.ShallowCopy(), nil, false, nil
+			}
+		}
 		return rd.miss(&matchDiag{phase: models.MatchPhaseSchema})
 	}
 
@@ -7783,6 +7798,20 @@ func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock,
 		return false
 	}
 	found := false
+	okAll, errAll := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
+		m, err := load()
+		if err != nil || m == nil || m.Kind != models.HTTP {
+			return true
+		}
+		if destHostnameOnly(recordedDestination(m)) == targetHost {
+			found = true
+			return false
+		}
+		return true
+	})
+	if errAll == nil && okAll {
+		return found
+	}
 	_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
 		m, err := load()
 		if err != nil || m == nil {
@@ -7794,7 +7823,17 @@ func recordedSetHasHostname(mockDb integrations.MockMemDb, cands []*models.Mock,
 		}
 		return true
 	})
-	return found
+	if found {
+		return true
+	}
+	if sess, err := mockDb.GetSessionMocks(); err == nil {
+		for _, m := range sess {
+			if m != nil && m.Kind == models.HTTP && destHostnameOnly(recordedDestination(m)) == targetHost {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // outsideWriteHostTier checks hostname compatibility for outside-of-test
@@ -8121,9 +8160,32 @@ func outsideWriteDynamicPathSegmentsOK(recPath, livePath string) bool {
 		if rc != "" && rc == lc {
 			continue
 		}
+		if isOutsideDynamicContainerSeg(rs[i]) && isOutsideDynamicContainerSeg(ls[i]) {
+			continue
+		}
 		return false
 	}
 	return changed
+}
+
+func isOutsideDynamicContainerSeg(s string) bool {
+	if len(s) < 8 {
+		return false
+	}
+	hasAlpha, hasDigit := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasAlpha = true
+		case c == '-' || c == '_' || c == '.' || c == ':':
+		default:
+			return false
+		}
+	}
+	return hasAlpha && hasDigit
 }
 
 func looksLikeJSONBytes(b []byte) bool {
@@ -8158,6 +8220,9 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	fitting := make([]fitEntry, 0, len(cands))
 	for _, m := range cands {
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
+			continue
+		}
+		if string(m.Spec.HTTPReq.Method) != input.method {
 			continue
 		}
 		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
