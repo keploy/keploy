@@ -739,7 +739,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// KEPLOY_PROVEN=1): take a non-consuming second look with
 					// 3.13.23's selection over visible HTTP recordings without
 					// marking any recording used or advancing any cursor.
-					if exactForCall && !ok && err == nil && !integrations.MockReplaySession(db) && h.isHTTPOutsideTestAnyMode(db, mockDb) {
+					if exactForCall && !ok && err == nil && !integrations.MockReplaySession(db) && !hasURLRedaction() && h.isHTTPOutsideTestAnyMode(db, mockDb) {
 						strictN := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 						if picked := h.selectOutsideRuleASecondLookFromStore(reqCtx, input, liveDestination(reqCtx, input), db, strictN, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic); picked != nil {
 							ok, stub, diag = true, picked.ShallowCopy(), nil

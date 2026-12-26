@@ -302,7 +302,13 @@ func (h *HTTP) matchOf(ctx context.Context, input *req, mockDb, base integration
 // reported as served.
 func (h *HTTP) matchServing(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
 	ctx = context.WithValue(ctx, statefulMocksKey{}, statefulMocks)
+	if !isDryMatch(ctx) {
+		h.recordLiveLoginForCI(ctx, input, liveDestination(ctx, input), mockDb, headerNoise)
+	}
 	ok, stub, diag, err := h.matchCascade(ctx, how, input, mockDb, base, headerNoise, userBodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, statefulMocks, mockCorrelation)
+	if err == nil && ok && stub != nil && !isDryMatch(ctx) {
+		h.recordServedLoginResponseCookies(ctx, input, liveDestination(ctx, input), mockDb, stub, headerNoise)
+	}
 	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		// Only its client's end (admit) cancels a match its caller's
 		// context still runs.
@@ -3518,6 +3524,18 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				return false, nil, nil, false, err
 			}
 			if len(schemaMatched) > 0 {
+				if outsideCall, _ := outsideTestPinned(ctx); outsideCall && !exactMatchingForCtx(ctx, mockDb) {
+					liveDest := liveDestination(ctx, input)
+					if exactInSet, exactMock := findExactHTTPMatchInRecordedSet(mockDb, input, liveDest); exactInSet {
+						if exactMock != nil && isHTTPOutsideSafeExactMock(mockDb, exactMock) {
+							schemaMatched = []*models.Mock{exactMock}
+						} else {
+							schemaMatched = nil
+						}
+					}
+				}
+			}
+			if len(schemaMatched) > 0 {
 				idVaried = true
 				if ce := h.Logger.Check(zap.DebugLevel, "http url: matched via auto-detected dynamic path segment(s) after no exact/url-noise match"); ce != nil {
 					ce.Write(zap.Int("candidates", len(schemaMatched)))
@@ -3547,7 +3565,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	}
 
 	if len(schemaMatched) == 0 {
-		if outsideCall, _ := outsideTestPinned(ctx); outsideCall && !exactMatchingForCtx(ctx, mockDb) {
+		if outsideCall, _ := outsideTestPinned(ctx); outsideCall && isNarrowOutsideHTTPWrite(input) && !exactMatchingForCtx(ctx, mockDb) {
 			strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 			liveDest := liveDestination(ctx, input)
 			fallbackPool := rd.pass1
@@ -3557,11 +3575,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			if len(fallbackPool) == 0 && rd.outsidePool != nil {
 				fallbackPool = rd.outsidePool.orderOutsideBucket(mockDb, rd.outsidePool.primary())
 			}
-			if isNarrowOutsideHTTPWrite(input) {
-				if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, fallbackPool); receipt != nil {
-					noteServedAs(how, false, false)
-					return true, receipt.ShallowCopy(), nil, false, nil
-				}
+			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, fallbackPool); receipt != nil {
+				noteServedAs(how, false, false)
+				return true, receipt.ShallowCopy(), nil, false, nil
 			}
 			if ruleAPicked := h.selectOutsideRuleASecondLook(ctx, input, liveDest, mockDb, strictN, fallbackPool, userBodyNoise); ruleAPicked != nil {
 				noteServedAs(how, false, false)
@@ -4057,6 +4073,20 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		if h.isMaskedBodySignInIndistinguishable(input, sameCall) {
 			maskedBodySignIn = true
 			sameCall = earliestRecordedSameDest(liveDestination(ctx, input), sameCall)
+		}
+		if len(sameCall) > 1 && input.url != nil && input.url.RawQuery != "" && (len(urlNoise) > 0 || anyMockHasQueryReqBodyNoise(sameCall)) {
+			if own != nil {
+				var ownSame []*models.Mock
+				for _, m := range sameCall {
+					if own(m) {
+						ownSame = append(ownSame, m)
+					}
+				}
+				if len(ownSame) > 0 {
+					sameCall = ownSame
+				}
+			}
+			sameCall = preferFewestRawQueryDiffsAndOverlap(input, sameCall)
 		}
 		bestMatch = sameCall[0]
 	} else {
@@ -5943,7 +5973,7 @@ func (h *HTTP) schemaMatchTolerateAbsentHeadersWithBody(ctx context.Context, inp
 				continue
 			}
 		}
-		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, false) {
+		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, false) {
 			matchedViaURLQuery := false
 			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
 				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
@@ -5952,7 +5982,7 @@ func (h *HTTP) schemaMatchTolerateAbsentHeadersWithBody(ctx context.Context, inp
 						for k, vs := range recURLQuery {
 							joined[k] = strings.Join(vs, ", ")
 						}
-						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, false)
+						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, false)
 					}
 				}
 			}
@@ -6254,10 +6284,10 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 }
 
 func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
-	return h.queryParamsMatchWithNoise(ctx, mockParams, reqQuery, urlNoise, nil, autoDynamic)
+	return h.queryParamsMatchWithNoise(ctx, mockParams, reqQuery, urlNoise, nil, nil, autoDynamic)
 }
 
-func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, autoDynamic bool) bool {
+func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, mockReqNoise map[string][]string, autoDynamic bool) bool {
 	shouldIgnore := func(key string) bool {
 		return strings.HasPrefix(strings.ToLower(key), "keploy")
 	}
@@ -6315,6 +6345,9 @@ func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[str
 			continue // exact match — covers every single-value param
 		}
 		if _, matched := envrewrite.MatchValue(ctx, recorded, actual); matched {
+			continue
+		}
+		if len(liveVals) == 1 && !strings.Contains(recorded, ", ") && mockQueryParamMarkedNoise(mockReqNoise, key) {
 			continue
 		}
 		// Something drifted on this key: compile the noise patterns now (once
@@ -6513,7 +6546,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		// When URLParams recorded a repeated key as a single redacted joined
 		// string while URL holds the individual redacted values, fall back to
 		// the parsed URL query parameters.
-		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, autoDynamic) {
+		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic) {
 			matchedViaURLQuery := false
 			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
 				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
@@ -6522,7 +6555,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 						for k, vs := range recURLQuery {
 							joined[k] = strings.Join(vs, ", ")
 						}
-						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, autoDynamic)
+						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic)
 					}
 				}
 			}
@@ -8193,9 +8226,25 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	// Row 118: if an exact byte-equal recording exists anywhere in the full
 	// recorded set while none of the current changed-write candidates is
 	// byte-equal, refuse to serve an unrelated outside recording.
-	if len(input.body) > 0 && len(h.byteEqualBodyMatches(input.body, cands)) == 0 {
+	if len(h.byteEqualBodyMatches(input.body, cands)) == 0 || len(input.body) == 0 {
 		if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
-			return nil
+			hasExactInCands := false
+			livePath := normalizeExactPath(input.url.Path)
+			liveQuery := input.url.Query()
+			for _, m := range cands {
+				if m == nil || m.Spec.HTTPReq == nil {
+					continue
+				}
+				if mp, okP := recordedURLPath(m.Spec.HTTPReq.URL); okP && normalizeExactPath(mp) == livePath &&
+					bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) &&
+					recordedQueryEqual(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams, liveQuery) {
+					hasExactInCands = true
+					break
+				}
+			}
+			if !hasExactInCands {
+				return nil
+			}
 		}
 	}
 	windows, _ := mockDb.(integrations.TestWindows)
@@ -8858,9 +8907,25 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	if len(cands) == 0 || input == nil || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
-	if len(input.body) > 0 && len(h.byteEqualBodyMatches(input.body, cands)) == 0 {
+	if len(h.byteEqualBodyMatches(input.body, cands)) == 0 || len(input.body) == 0 {
 		if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
-			return nil
+			hasExactInCands := false
+			livePath := normalizeExactPath(input.url.Path)
+			liveQuery := input.url.Query()
+			for _, m := range cands {
+				if m == nil || m.Spec.HTTPReq == nil {
+					continue
+				}
+				if mp, okP := recordedURLPath(m.Spec.HTTPReq.URL); okP && normalizeExactPath(mp) == livePath &&
+					bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) &&
+					recordedQueryEqual(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.URLParams, liveQuery) {
+					hasExactInCands = true
+					break
+				}
+			}
+			if !hasExactInCands {
+				return nil
+			}
 		}
 	}
 	windows, _ := mockDb.(integrations.TestWindows)

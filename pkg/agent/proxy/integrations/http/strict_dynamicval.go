@@ -3359,13 +3359,23 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		fits = append(fits, c.mock)
 	}
 
-	fits, _ = preferFewerRedactedURLFits(input, fits, n.url)
+	var minRedactedSlots int
+	fits, minRedactedSlots = preferFewerRedactedURLFits(input, fits, n.url)
 	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
+	if minRedactedSlots > 0 && ambiguousRedactedURLFits(input, fits, n.url, minRedactedSlots) {
+		return nil, nil, false, errAmbiguousRedactedURL
+	}
 	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
+	allFitsBeforeLoginWall := fits
 	fits, _, _ = h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	if len(fits) == 0 && own != nil && len(allFitsBeforeLoginWall) > 0 {
+		if nonOwnSame := h.filterSameLoginNonOwnFits(ctx, input, live, allFitsBeforeLoginWall, own, mockDb, n); len(nonOwnSame) > 0 {
+			fits, _, _ = h.filterLoginWallFits(ctx, input, live, nonOwnSame, own, mockDb, n)
+		}
+	}
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
@@ -3505,6 +3515,17 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		return nil, answered, false, nil
 	}
 
+	if ledgerKey, isCrossUnseen := h.oneLoginCICrossServeKey(ctx, input, live, picked, own, mockDb, n); isCrossUnseen {
+		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+			tr.markServedForLiveLogin(ledgerKey, picked.Name)
+		}
+		if emitHeaderNotice != nil {
+			emitHeaderNotice(picked)
+		} else {
+			emitOneLoginCINoticeOnce(h.Logger, h.headerPreferencePairsFor(mockDb), input, picked, n)
+		}
+		return picked.ShallowCopy(), nil, false, nil
+	}
 	claimCtx := ctx
 	if !provenswitch.On() && !integrations.ExactServing(mockDb) &&
 		(maskedBodySignIn || (isReadOnlyHTTPMock(picked) && !mockHasDifferingLoginHeader(input, picked, n))) {
@@ -3646,6 +3667,15 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	}
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
+	}
+	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil && !mockHasDifferingLoginHeader(input, picked, n) {
+		host := live.host
+		if host == "" {
+			host = liveHost(input)
+		}
+		tr.recordServedOwnLogin(host, picked, func(lk string) bool {
+			return n.header[lk] || len(n.headerPats[lk]) > 0
+		})
 	}
 	if claimedELB != nil {
 		notConfig := picked.Spec.Metadata["type"] != "config"
@@ -6291,6 +6321,13 @@ func evalCandidateDynamicDiffsWithMarksResult(
 	bindings dynamicBindingSnapshot,
 	marks markedFieldChecker,
 ) (dynamicMatchCandidate, dynJudgeResult) {
+	if hasURLRedaction() && input != nil && input.url != nil && m != nil && m.Spec.HTTPReq != nil && len(m.Noise) > 0 {
+		recRaw := strings.Trim(rawURLPathOnly(m.Spec.HTTPReq.URL), "/")
+		liveRaw := strings.Trim(input.url.EscapedPath(), "/")
+		if strings.Count(recRaw, "/") != strings.Count(liveRaw, "/") {
+			return dynamicMatchCandidate{}, judgeDifferent(refusePathShape, "url.path")
+		}
+	}
 	piiSlots := 0
 	if !opts.MockReplay && mockMayHaveMaskedURL(m) {
 		piiSlots = 1

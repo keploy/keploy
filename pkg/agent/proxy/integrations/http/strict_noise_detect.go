@@ -1042,7 +1042,7 @@ func bodyDiffTextOverlap(input *req, m *models.Mock) int {
 }
 
 func hasBodyNoiseMarksInFits(fits []*models.Mock, n strictNoise) bool {
-	if !n.body.Empty() {
+	if !n.body.Empty() || len(n.url) > 0 {
 		return true
 	}
 	for _, m := range fits {
@@ -1096,7 +1096,12 @@ func preferHigherTextOverlapInTopTier(ctx context.Context, mockDb integrations.M
 	if len(topTier) <= 1 {
 		return fits
 	}
-	bestTop := preferHigherTextOverlapMocks(input, topTier)
+	bestTop := topTier
+	if input.url != nil && input.url.RawQuery != "" {
+		bestTop = preferFewestRawQueryDiffsAndOverlap(input, topTier)
+	} else {
+		bestTop = preferHigherTextOverlapMocks(input, topTier)
+	}
 	if len(bestTop) == len(topTier) {
 		return fits
 	}
