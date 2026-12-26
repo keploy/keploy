@@ -1639,18 +1639,21 @@ func looksLikeOverlapGeneratedToken(low string) bool {
 			return true
 		}
 		// Single high-entropy alphanumeric segment (e.g. ObjectId, ULID, hex,
-		// base64url/nanoid token).
+		// base64url/nanoid token): require >= 3 letter/digit transitions (so
+		// numbered machine names like "server01a" or "region12east" with 2
+		// transitions are rejected) or a >= 12-char mixed hex string with >= 3 digits.
 		if len(seg) >= 8 && letters >= 2 && digits >= 2 {
-			if transitions >= 2 || (allHex && len(seg) >= 10) {
+			if transitions >= 3 || (allHex && len(seg) >= 12 && digits >= 3) {
 				return true
 			}
 		}
-		if letters >= 1 && digits >= 1 {
+		if allHex && len(seg) >= 4 && letters >= 1 && digits >= 1 && transitions >= 2 {
 			mixedSegs++
 			mixedSegDigits += digits
 		}
 	}
-	// Multi-segment mixed code such as "tok-a1b2-c3d4" or "ab12-cd34-ef56".
+	// Multi-segment mixed hex code such as "tok-a1b2-c3d4" or "ab12-cd34-ef56"
+	// (rejecting machine names like "rack12-node03", "k8s-node12", "db01-web02").
 	return mixedSegs >= 2 && mixedSegDigits >= 3
 }
 

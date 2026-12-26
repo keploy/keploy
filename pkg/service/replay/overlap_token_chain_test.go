@@ -1453,6 +1453,11 @@ func TestOverlapTokenChain_RunTestSet_EarlierNeighbourNoMappings(t *testing.T) {
 			"v1/node-02",
 			"zone:us-east-1a",
 			"prod/gold-tier-3",
+			"rack12-node03",
+			"k8s-node12",
+			"db01-web02",
+			"server01a",
+			"region12east",
 		} {
 			if !isOverlapTokenExcluded(nonTok) {
 				t.Fatalf("non-token %q was NOT excluded", nonTok)
