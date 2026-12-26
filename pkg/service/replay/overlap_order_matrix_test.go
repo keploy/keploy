@@ -1547,4 +1547,111 @@ func TestOverlapPlan_RedisStockSoftForcedDoesNotDeferBehindSelectedInner(t *test
 			p2.noteOverlapDone(pr.inner.Name, []models.MockState{{Name: pr.m2}})
 		}
 	})
+
+	// Read-write-read item topology (outer GET /item?id=1 reads key 1 twice
+	// around a write -> s0 then s1; nested inner GET /item?id=2 reads key 2
+	// once -> s0): outer's first open read (s0, releasedOwner=inner because it
+	// falls inside inner's window) MUST stay ahead of outer's Step 2a
+	// soft-forced second read (s1), both for HTTP GET and Redis GET.
+	t.Run("item_read_write_read_nested_inner_keeps_s0_before_s1", func(t *testing.T) {
+		mkHTTPGet := func(name, path, respBody string, reqAt, resAt time.Time) *models.Mock {
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Name:    name,
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					ReqTimestampMock: reqAt,
+					ResTimestampMock: resAt,
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method("GET"),
+						URL:    "http://svc.local" + path,
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Body:       respBody,
+					},
+				},
+			}
+		}
+		mkRedisGet := func(name, key, val string, reqAt, resAt time.Time) *models.Mock {
+			req := fmt.Sprintf("*2\r\n$3\r\nget\r\n$%d\r\n%s\r\n", len(key), key)
+			resp := fmt.Sprintf("$%d\r\n%s\r\n", len(val), val)
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Name:    name,
+				Kind:    models.Kind("Redis"),
+				Spec: models.MockSpec{
+					ReqTimestampMock: reqAt,
+					ResTimestampMock: resAt,
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "string", Data: req}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: "string", Data: resp}}}},
+				},
+			}
+		}
+		for _, proto := range []string{"http", "redis"} {
+			t.Run(proto, func(t *testing.T) {
+				var iCases []*models.TestCase
+				var iMocks []*models.Mock
+				type iPair struct {
+					outer, inner *models.TestCase
+					mFirst, mSec string
+				}
+				var iPairs []iPair
+				for k := 0; k < 3; k++ {
+					off := time.Duration(k*300) * time.Millisecond
+					at := func(ms int) time.Time { return base.Add(off + time.Duration(ms)*time.Millisecond) }
+					s0 := fmt.Sprintf("s%06ds", 2*k)
+					s1 := fmt.Sprintf("s%06ds", 2*k+1)
+					tOut := tmplCase(2*k+1, "127.0.0.1:8096", http.MethodGet, fmt.Sprintf("/item?id=1&from=%d", 2*k+1), nil, "",
+						recorded(200, nil, fmt.Sprintf(`{"answer":"%s ok %s","request":"q%06dq"}`, s0, s1, 2*k+1), nil))
+					tIn := tmplCase(2*k+2, "127.0.0.1:8096", http.MethodGet, fmt.Sprintf("/item?id=2&from=%d", 2*k+2), nil, "",
+						recorded(200, nil, fmt.Sprintf(`{"answer":"%s","request":"q%06dq"}`, s0, 2*k+2), nil))
+					tOut.Name = fmt.Sprintf("get-item-out-%d", k+1)
+					tIn.Name = fmt.Sprintf("get-item-in-%d", k+1)
+					tOut.HTTPReq.Timestamp, tOut.HTTPResp.Timestamp = at(0), at(100)
+					tIn.HTTPReq.Timestamp, tIn.HTTPResp.Timestamp = at(10), at(90)
+					mFirst := fmt.Sprintf("%s-first-%d", proto, k+1)
+					mIn := fmt.Sprintf("%s-in-%d", proto, k+1)
+					mSec := fmt.Sprintf("%s-sec-%d", proto, k+1)
+					if proto == "http" {
+						iMocks = append(iMocks,
+							mkHTTPGet(mFirst, "/item/shop:stock:1", fmt.Sprintf(`{"value":%q}`, s0), at(20), at(21)),
+							mkHTTPGet(mIn, "/item/shop:stock:2", fmt.Sprintf(`{"value":%q}`, s0), at(26), at(27)),
+							mkHTTPGet(mSec, "/item/shop:stock:1", fmt.Sprintf(`{"value":%q}`, s1), at(70), at(71)),
+						)
+					} else {
+						iMocks = append(iMocks,
+							mkRedisGet(mFirst, "shop:stock:1", s0, at(20), at(21)),
+							mkRedisGet(mIn, "shop:stock:2", s0, at(26), at(27)),
+							mkRedisGet(mSec, "shop:stock:1", s1, at(70), at(71)),
+						)
+					}
+					iCases = append(iCases, tOut, tIn)
+					iPairs = append(iPairs, iPair{outer: tOut, inner: tIn, mFirst: mFirst, mSec: mSec})
+				}
+				ri := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+				wmi, workeri, _ := ri.windowOwnershipOf("ts-item-"+proto, iCases, "no-mappings", nil, iMocks, nil)
+				pi := newExactPlanWithExcluded(wmi, workeri, nil, iMocks, nil)
+				ri.exact = pi
+				ri.planOverlapCandidatesWithCounts("ts-item-"+proto, iCases, nil, true, nil, iMocks)
+				for _, pr := range iPairs {
+					pi.noteOverlapBegin(pr.outer.Name)
+					gotOut := append(append([]string(nil), pi.ownedServing(pr.outer.Name)...), pi.concurrentServing(pr.outer.Name)...)
+					i1, i2 := -1, -1
+					for idx, nm := range gotOut {
+						if nm == pr.mFirst {
+							i1 = idx
+						}
+						if nm == pr.mSec {
+							i2 = idx
+						}
+					}
+					if i1 < 0 || i2 < 0 || i1 >= i2 {
+						t.Fatalf("%s (%s) offered %v, want %s before %s (i1=%d i2=%d)", pr.outer.Name, proto, gotOut, pr.mFirst, pr.mSec, i1, i2)
+					}
+					pi.noteOverlapDone(pr.outer.Name, []models.MockState{{Name: pr.mFirst}, {Name: pr.mSec}})
+				}
+			})
+		}
+	})
 }

@@ -2751,7 +2751,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 					if op.releasedOwner != nil {
 						relOwner = op.releasedOwner[i]
 					}
-					ownedBySelectedUnfinishedOther := relOwner >= 0 && relOwner != wIdx && !op.finished[relOwner] && op.winIsSelected(relOwner)
+					ownedBySelectedUnfinishedOther := !op.exactGroups[egID].isRead && relOwner >= 0 && relOwner != wIdx && !op.finished[relOwner] && op.winIsSelected(relOwner)
 					if !ownedBySelectedUnfinishedOther {
 						if groupSawEarlierOwnOpen2a == nil {
 							groupSawEarlierOwnOpen2a = make(map[int32]bool)

@@ -678,7 +678,45 @@ func isOverlapReadShape(mk *Mock) bool {
 			}
 		}
 	}
+	if len(mk.Spec.GenericRequests) > 0 {
+		sawCmd := false
+		for _, req := range mk.Spec.GenericRequests {
+			for _, msg := range req.Message {
+				raw := decodeOutputBinaryBytes(msg)
+				if len(raw) == 0 || raw[0] != '*' {
+					return false
+				}
+				cmds := parseRESPCommands(string(raw))
+				if len(cmds) == 0 {
+					return false
+				}
+				for _, cmd := range cmds {
+					if len(cmd) == 0 || !isOverlapReadRESPCommand(cmd[0]) {
+						return false
+					}
+					sawCmd = true
+				}
+			}
+		}
+		if sawCmd {
+			return true
+		}
+	}
 	return false
+}
+
+func isOverlapReadRESPCommand(cmd string) bool {
+	switch strings.ToUpper(strings.TrimSpace(cmd)) {
+	case "GET", "MGET", "GETRANGE", "STRLEN", "EXISTS", "TTL", "PTTL", "TYPE",
+		"HGET", "HMGET", "HGETALL", "HKEYS", "HVALS", "HLEN", "HEXISTS",
+		"LRANGE", "LINDEX", "LLEN",
+		"SMEMBERS", "SISMEMBER", "SCARD",
+		"ZRANGE", "ZREVRANGE", "ZSCORE", "ZCARD", "ZRANGEBYSCORE",
+		"BITCOUNT", "GETBIT", "JSON.GET", "PING":
+		return true
+	default:
+		return false
+	}
 }
 
 // PostgreSQL standard parameter OIDs for UUID and temporal types (used BEFORE
