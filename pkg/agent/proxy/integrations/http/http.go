@@ -116,6 +116,10 @@ type HTTP struct {
 	// replay holds (heldAnswers), so a recording served again ends the hold
 	// past the FIN of the answer before.
 	held heldAnswers
+	// decompressAttempts is an optional test-only counter incremented once per
+	// pkg.DecompressQuietReserving invocation in decompressLiveRequestBody so
+	// contention tests can assert zero double-decode restarts.
+	decompressAttempts *atomic.Int64
 	// openAtStop caps open-at-stop mocks emitted per recording session across
 	// concurrent V2 HTTP recorder goroutines.
 	openAtStop openAtStopBudget

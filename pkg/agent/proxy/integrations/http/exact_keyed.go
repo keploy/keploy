@@ -146,8 +146,9 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	own := openTestOwner(mockDb, perTest)
 	ctx = context.WithValue(ctx, ownedKey{}, own)
 	ctx = context.WithValue(ctx, storeKey{}, mockDb)
-	if weight := int64(len(input.body)) + recordedBytes(pool, models.Method(input.method)); mayAdmit && weight > heavyCallBytes {
-		turn, end, err := admit(ctx, input.client, weight)
+	reqBytes := int64(len(input.body))
+	if weight := reqBytes + recordedBytes(pool, models.Method(input.method)); mayAdmit && weight > heavyCallBytes {
+		turn, end, err := admitMatch(ctx, input.client, reqBytes, weight)
 		if err != nil {
 			return hit, err
 		}

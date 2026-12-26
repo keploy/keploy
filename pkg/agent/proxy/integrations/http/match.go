@@ -2013,8 +2013,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				return okBg, servedBg, diagBg, errBg
 			}
 			if endTurn == nil {
-				if weight := int64(len(input.body)) + recordedBytes(unfilteredMocks, models.Method(input.method)); weight > heavyCallBytes {
-					turn, end, aErr := admit(matchCtx, input.client, weight)
+				reqBytes := int64(len(input.body))
+				if weight := reqBytes + recordedBytes(unfilteredMocks, models.Method(input.method)); weight > heavyCallBytes {
+					turn, end, aErr := admitMatch(matchCtx, input.client, reqBytes, weight)
 					if aErr != nil {
 						return false, nil, nil, aErr
 					}
@@ -3374,7 +3375,8 @@ func (rd laxRead) miss(d *matchDiag) (bool, *models.Mock, *matchDiag, bool, erro
 // another call's recording (noteServedAs, reportServedAnother).
 func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb integrations.MockMemDb, rd laxRead, own func(*models.Mock) bool, endTurn *func(), noiseEngine *mocknoise.Engine, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, bool, error) {
 	if *endTurn == nil {
-		turn, end, err := admit(ctx, input.client, int64(len(input.body))+recordedBytes(rd.pass1, models.Method(input.method)))
+		reqBytes := int64(len(input.body))
+		turn, end, err := admitMatch(ctx, input.client, reqBytes, reqBytes+recordedBytes(rd.pass1, models.Method(input.method)))
 		*endTurn = end
 		if err != nil {
 			return false, nil, nil, false, err

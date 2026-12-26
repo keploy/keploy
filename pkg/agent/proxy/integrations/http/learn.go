@@ -1808,12 +1808,12 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
-	if int64(len(live.body)) >= largeOrderMissBytes {
-		weight := int64(len(live.body)) * 2
+	if reqBytes := int64(len(live.body)); reqBytes >= largeOrderMissBytes {
+		weight := reqBytes * 2
 		if weight < heavyCallBytes+1 {
 			weight = heavyCallBytes + 1
 		}
-		turn, end, aErr := admit(ctx, input.client, weight)
+		turn, end, aErr := admitMatch(ctx, input.client, reqBytes, weight)
 		if aErr != nil {
 			return nil
 		}

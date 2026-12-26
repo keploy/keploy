@@ -36,26 +36,41 @@ const (
 // conn (conn, then each NetConn), one already closed, or a Windows that has
 // no SIO_TCP_INFO.
 func PeerGone(conn net.Conn) (gone, known bool) {
-	return peerGone(conn, tcpState)
+	gone, _, known = peerClosedState(conn, tcpState)
+	return gone, known
+}
+
+// PeerClosedState reports the peer's close state for the TCP socket under conn
+// in a single SIO_TCP_INFO query: gone is true on FIN or reset, halfClosed is
+// true specifically in CLOSE_WAIT, and known is false when unavailable.
+func PeerClosedState(conn net.Conn) (gone, halfClosed, known bool) {
+	return peerClosedState(conn, tcpState)
 }
 
 // peerGone is PeerGone through stateOf, which a row gives a socket that
 // cannot be asked.
 func peerGone(conn net.Conn, stateOf func(fd uintptr) (uint32, bool)) (gone, known bool) {
+	gone, _, known = peerClosedState(conn, stateOf)
+	return gone, known
+}
+
+func peerClosedState(conn net.Conn, stateOf func(fd uintptr) (uint32, bool)) (gone, halfClosed, known bool) {
 	_, rc, ok := socketOf(conn)
 	if !ok {
-		return false, false
+		return false, false, false
 	}
 	var state uint32
 	var asked bool
 	if cerr := rc.Control(func(fd uintptr) { state, asked = stateOf(fd) }); cerr != nil || !asked {
-		return false, false
+		return false, false, false
 	}
 	switch state {
-	case wtcpCloseWait, wtcpLastAck, wtcpClosing, wtcpClosed:
-		return true, true
+	case wtcpCloseWait:
+		return true, true, true
+	case wtcpLastAck, wtcpClosing, wtcpClosed:
+		return true, false, true
 	}
-	return false, true
+	return false, false, true
 }
 
 // finOnly reports whether the TCP socket fd has received its peer's FIN and

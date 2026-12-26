@@ -727,8 +727,9 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	}
 	if len(withVars) > 0 {
 		if mayAdmit && !hasTurn() {
-			if weight := int64(len(input.body)) + recordedBytes(withVars, models.Method(input.method)); weight > heavyCallBytes {
-				turn, end, aErr := admit(ctx, input.client, weight)
+			reqBytes := int64(len(input.body))
+			if weight := reqBytes + recordedBytes(withVars, models.Method(input.method)); weight > heavyCallBytes {
+				turn, end, aErr := admitMatch(ctx, input.client, reqBytes, weight)
 				if aErr != nil {
 					return outCtx, nil, false, 0, 0, aErr
 				}
@@ -827,8 +828,9 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		return outCtx, nil, false, 0, 0, err
 	}
 	if mayAdmit && !hasTurn() && len(cands) > 0 {
-		if weight := int64(len(input.body)) + recordedBytes(cands, models.Method(input.method)); weight > heavyCallBytes {
-			turn, end, aErr := admit(ctx, input.client, weight)
+		reqBytes := int64(len(input.body))
+		if weight := reqBytes + recordedBytes(cands, models.Method(input.method)); weight > heavyCallBytes {
+			turn, end, aErr := admitMatch(ctx, input.client, reqBytes, weight)
 			if aErr != nil {
 				return outCtx, nil, false, 0, 0, aErr
 			}
