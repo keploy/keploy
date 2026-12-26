@@ -1079,7 +1079,7 @@ func reclaimBodyDiffsAllowed(
 		bare := strings.TrimPrefix(f.diff.Path, "body.")
 		recVal := strings.Trim(strings.TrimSpace(f.diff.Expected), "\"")
 		liveVal := strings.Trim(strings.TrimSpace(f.diff.Actual), "\"")
-		if isOutsideWriteProtectedBodyKey(bare) || mismatch.IsSensitiveKey(bare) {
+		if isOutsideWriteProtectedBodyKey(bare) || isOutsideWriteEnvOrServiceBodyKey(bare) || mismatch.IsSensitiveKey(bare) {
 			return false
 		}
 		if mismatch.LooksLikeSecretValue(recVal) || mismatch.LooksLikeSecretValue(liveVal) ||

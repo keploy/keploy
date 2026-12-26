@@ -321,7 +321,7 @@ func lookupJSONStringAtPath(doc any, barePath string) (string, bool) {
 }
 
 func isSoleOwnWriteBlockedKey(barePath string) bool {
-	if isOutsideWriteProtectedBodyKey(barePath) || isNoiseLearnBlockedKey(barePath) {
+	if isOutsideWriteProtectedBodyKey(barePath) || isOutsideWriteEnvOrServiceBodyKey(barePath) || isNoiseLearnBlockedKey(barePath) {
 		return true
 	}
 	for _, seg := range strings.Split(barePath, ".") {

@@ -749,9 +749,20 @@ func (d *unbegunGapExactMockDb) InPool(m *models.Mock) (bool, bool) {
 	return d.inPool[m.Name], true
 }
 func (d *unbegunGapExactMockDb) OwnedByTest(*models.Mock) (bool, bool) { return false, true }
+func (d *unbegunGapExactMockDb) InTestWindow(time.Time) bool           { return false }
 func (d *unbegunGapExactMockDb) InRecordedTestWindow(at time.Time) (bool, bool) {
 	for _, w := range d.wins {
 		if !at.Before(w.Start) && !at.After(w.End) {
+			return true, true
+		}
+	}
+	return false, true
+}
+func (d *unbegunGapExactMockDb) SameRecordedTestWindow(a, b time.Time) (bool, bool) {
+	for _, w := range d.wins {
+		inA := !a.Before(w.Start) && !a.After(w.End)
+		inB := !b.Before(w.Start) && !b.After(w.End)
+		if inA && inB {
 			return true, true
 		}
 	}

@@ -527,7 +527,7 @@ func outsideRuleAWorkloadTokenDiff(m *models.Mock, input *req, d strictField) bo
 	return models.BothWorkloadTokens(rv, lv)
 }
 
-func outsideRuleAProtectedBodyDiff(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise) bool {
+func outsideRuleAProtectedBodyDiff(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, cands []*models.Mock) bool {
 	if input == nil || m == nil || len(input.body) == 0 {
 		return false
 	}
@@ -541,6 +541,9 @@ func outsideRuleAProtectedBodyDiff(ctx context.Context, input *req, live destina
 			}
 		}
 		if isOutsideWriteProtectedBodyKey(d.diff.Path) {
+			return true
+		}
+		if isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(cands, d) {
 			return true
 		}
 	}
@@ -670,7 +673,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if !passesRouteAndAuthWall(m) {
 			return false
 		}
-		if outsideRuleAProtectedBodyDiff(ctx, input, live, m, n) {
+		if outsideRuleAProtectedBodyDiff(ctx, input, live, m, n, cands) {
 			return false
 		}
 		return true
@@ -770,7 +773,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			}
 			if pickedExact != nil {
 				h.emitRuleAOutsideNotice(mockDb, input, pickedExact)
-				return pickedExact
+				return h.renderOutsidePickedMock(input, pickedExact)
 			}
 			return nil
 		}
@@ -784,7 +787,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			}
 			if len(receiptPool) >= 2 && outsideWritePoolHasPlainReceiptAnswer(receiptPool) {
 				h.emitRuleAOutsideNotice(mockDb, input, exactWall[0])
-				return exactWall[0]
+				return h.renderOutsidePickedMock(input, exactWall[0])
 			}
 		}
 		return nil
@@ -979,8 +982,8 @@ func (h *HTTP) renderOutsidePickedMock(input *req, picked *models.Mock) *models.
 	} else {
 		out = picked.ShallowCopy()
 	}
-	if input != nil && len(input.body) > 0 && len(picked.Spec.Correlations) > 0 {
-		if okC, _, bindings := h.correlationMatch(input.body, []*models.Mock{picked}, true); okC && len(bindings) > 0 {
+	if input != nil && len(input.body) > 0 && len(out.Spec.Correlations) > 0 {
+		if okC, _, bindings := h.correlationMatch(input.body, []*models.Mock{out}, true); okC && len(bindings) > 0 {
 			out = renderCorrelations(out, bindings)
 		}
 	}
@@ -1112,14 +1115,23 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 		liveNorm := idKey(input.method, input.url.Path)
 		liveExact := normalizeExactPath(input.url.Path)
 		var diskRaw []*models.Mock
-		_, rangeErr := integrations.RangeRecordedSet(db, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+		warnedLoadErr := false
+		visitDisk := func(name string, load func() (*models.Mock, error)) bool {
 			if name != "" {
 				if _, dup := seen[name]; dup {
 					return true
 				}
 			}
 			m, err := load()
-			if err != nil || m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) {
+			if err != nil {
+				if !warnedLoadErr && h.Logger != nil {
+					warnedLoadErr = true
+					h.Logger.Warn("failed loading recorded HTTP mock during outside second look; skipping",
+						zap.String("mock", name), zap.Error(err))
+				}
+				return true
+			}
+			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) {
 				return true
 			}
 			if string(m.Spec.HTTPReq.Method) != input.method {
@@ -1138,7 +1150,11 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 			diskRaw = append(diskRaw, m)
 			raw = append(raw, m)
 			return true
-		})
+		}
+		whole, rangeErr := integrations.RangeRecordedSet(db, models.HTTP, visitDisk)
+		if rangeErr == nil && !whole {
+			_, rangeErr = integrations.RangeAllRecordedSet(db, visitDisk)
+		}
 		if rangeErr != nil && h.Logger != nil {
 			h.Logger.Warn("failed streaming recorded HTTP set during outside second look", zap.Error(rangeErr))
 		}

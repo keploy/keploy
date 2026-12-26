@@ -3571,7 +3571,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	}
 
 	if len(schemaMatched) == 0 {
-		if outsideCall, _ := outsideTestPinned(ctx); outsideCall && isNarrowOutsideHTTPWrite(input) && !exactMatchingForCtx(ctx, mockDb) && !integrations.ExactServing(mockDb) {
+		if outsideCall, _ := outsideTestPinned(ctx); outsideCall && isNarrowOutsideHTTPWrite(input) && !exactMatchingForCtx(ctx, mockDb) {
 			strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 			liveDest := liveDestination(ctx, input)
 			fallbackPool := rd.pass1
@@ -8595,7 +8595,18 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 				pr = 1
 			}
 		}
-		diffs := len(strictDiff(ctx, input, live, m, n))
+		candDiffs := strictDiff(ctx, input, live, m, n)
+		envBlocked := false
+		for _, d := range candDiffs {
+			if isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(cands, d) {
+				envBlocked = true
+				break
+			}
+		}
+		if envBlocked {
+			continue
+		}
+		diffs := len(candDiffs)
 		if alreadyUsed {
 			if minUsedDiffs < 0 || diffs < minUsedDiffs {
 				minUsedDiffs = diffs
@@ -8849,6 +8860,88 @@ func isOutsideWriteProtectedBodyKey(diffPath string) bool {
 			"table", "topic", "queue", "operation", "action", "kind",
 			"role", "scope":
 			return true
+		}
+	}
+	return false
+}
+
+// isOutsideWriteEnvOrServiceBodyKey reports whether a body.* diff path names an
+// environment/service/namespace field. Inside an open test these fields remain
+// strictly guarded; outside every test a single recorded value may be renamed
+// in CI while routes with multiple recorded values (or where the live value is
+// recorded on another candidate) stay refused.
+func isOutsideWriteEnvOrServiceBodyKey(diffPath string) bool {
+	trimmed := strings.TrimPrefix(strings.ToLower(diffPath), "body.")
+	for _, part := range strings.Split(trimmed, ".") {
+		if br := strings.IndexByte(part, '['); br >= 0 {
+			part = part[:br]
+		}
+		part = strings.TrimSpace(part)
+		switch part {
+		case "namespace", "service", "service_name", "servicename", "env", "environment":
+			return true
+		}
+	}
+	return false
+}
+
+func jsonBodyFieldScalar(body []byte, bodyDotPath string) (string, bool) {
+	if len(body) == 0 {
+		return "", false
+	}
+	var root any
+	if err := json.Unmarshal(body, &root); err != nil {
+		return "", false
+	}
+	cur := root
+	for _, part := range strings.Split(strings.TrimPrefix(bodyDotPath, "body."), ".") {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return "", false
+		}
+		v, exists := m[part]
+		if !exists {
+			found := false
+			for k, mv := range m {
+				if strings.EqualFold(k, part) {
+					v = mv
+					found = true
+					break
+				}
+			}
+			if !found {
+				return "", false
+			}
+		}
+		cur = v
+	}
+	switch v := cur.(type) {
+	case string:
+		return strings.TrimSpace(v), true
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64), true
+	case bool:
+		return strconv.FormatBool(v), true
+	default:
+		return "", false
+	}
+}
+
+func outsideEnvOrServiceDiffBlocked(cands []*models.Mock, d strictField) bool {
+	liveVal := strings.TrimSpace(unquoteStrictDiffVal(d.diff.Actual))
+	seen := make(map[string]struct{}, 2)
+	for _, cm := range cands {
+		if cm == nil || cm.Spec.HTTPReq == nil {
+			continue
+		}
+		if rv, ok := jsonBodyFieldScalar(recordedBody(cm.Spec.HTTPReq), d.diff.Path); ok && rv != "" {
+			seen[rv] = struct{}{}
+			if liveVal != "" && rv == liveVal {
+				return true
+			}
+			if len(seen) >= 2 {
+				return true
+			}
 		}
 	}
 	return false
@@ -9205,7 +9298,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	}
 	if livePerson != "" {
 		for _, m := range cands {
-			if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
+			if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) {
 				continue
 			}
 			if string(m.Spec.HTTPReq.Method) != input.method {
@@ -9299,7 +9392,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		pureReceipt := !m.HasSpilledResponse() && isHTTPPureReceiptResponse(m.Spec.HTTPResp)
 		allAllowedValueChanges := true
 		for _, d := range diffs {
-			if d.diff.Kind != models.DiffKindValueChanged || isOutsideWriteProtectedBodyKey(d.diff.Path) {
+			if d.diff.Kind != models.DiffKindValueChanged || isOutsideWriteProtectedBodyKey(d.diff.Path) || (isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(cands, d)) {
 				allAllowedValueChanges = false
 				break
 			}

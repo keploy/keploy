@@ -1,0 +1,268 @@
+package proxy
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+func TestStrictHTTP_OutsideRepeatEnvScopeDiskStreamAndSpilledPerson(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	newOutsideMM := func(t *testing.T, mocks []*models.Mock) *MockManager {
+		t.Helper()
+		names := make([]string, 0, len(mocks))
+		for _, m := range mocks {
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.LifetimeDerived = true
+			m.TestModeInfo.Consume = models.ConsumeReuse
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+			names = append(names, m.Name)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(30 * time.Second), true })
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-1", Start: t0.Add(2 * time.Minute), End: t0.Add(3 * time.Minute)},
+		})
+		wireRecordedAllForTest(mm, mocks)
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, models.BaseTime)
+		mm.ServeExactPool(models.PoolKeyNone, names)
+		return mm
+	}
+
+	for _, proven := range []string{"", "1"} {
+		modeName := "shipped_proven=0"
+		if proven == "1" {
+			modeName = "proven=1"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+
+			t.Run("repeated_jsonrpc_and_notify_keep_own_operation_with_real_mockmanager", func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+
+				// JSON-RPC: eth_blockNumber (id 1) + eth_getBalance (id 2).
+				mBlock := makeDynHTTPMock("rpc-block", http.MethodPost, "rpc.local", "/",
+					"application/json",
+					`{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}`,
+					`{"jsonrpc":"2.0","id":1,"result":"0x10"}`, t0.Add(time.Second))
+				mBal := makeDynHTTPMock("rpc-bal", http.MethodPost, "rpc.local", "/",
+					"application/json",
+					`{"jsonrpc":"2.0","method":"eth_getBalance","params":["0xabc","latest"],"id":2}`,
+					`{"jsonrpc":"2.0","id":2,"result":"0x999"}`, t0.Add(2*time.Second))
+				mmRPC := newOutsideMM(t, []*models.Mock{mBlock, mBal})
+
+				if st, b := sendRawHTTPWithHeaders(t, h, mmRPC, http.MethodPost, "rpc.local", "/",
+					"application/json",
+					`{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}`, nil); st != http.StatusOK || !strings.Contains(b, `"0x10"`) {
+					t.Fatalf("first eth_blockNumber failed: status=%d body=%q", st, b)
+				}
+				if st, b := sendRawHTTPWithHeaders(t, h, mmRPC, http.MethodPost, "rpc.local", "/",
+					"application/json",
+					`{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":3}`, nil); st != http.StatusOK || !strings.Contains(b, `"0x10"`) {
+					t.Fatalf("repeated eth_blockNumber must get block answer, not eth_getBalance: status=%d body=%q", st, b)
+				}
+
+				// Notify: channel=ops + channel=billing.
+				mOps := makeDynHTTPMock("notify-ops", http.MethodPost, "notify.local", "/v1/notify",
+					"application/json",
+					`{"channel":"ops","text":"boot-1"}`,
+					`{"ack":"ops"}`, t0.Add(time.Second))
+				mBilling := makeDynHTTPMock("notify-billing", http.MethodPost, "notify.local", "/v1/notify",
+					"application/json",
+					`{"channel":"billing","text":"invoice-1"}`,
+					`{"ack":"billing"}`, t0.Add(2*time.Second))
+				mmNotify := newOutsideMM(t, []*models.Mock{mOps, mBilling})
+
+				if st, b := sendRawHTTPWithHeaders(t, h, mmNotify, http.MethodPost, "notify.local", "/v1/notify",
+					"application/json",
+					`{"channel":"ops","text":"boot-1"}`, nil); st != http.StatusOK || b != `{"ack":"ops"}` {
+					t.Fatalf("first ops notify failed: status=%d body=%q", st, b)
+				}
+				if st, b := sendRawHTTPWithHeaders(t, h, mmNotify, http.MethodPost, "notify.local", "/v1/notify",
+					"application/json",
+					`{"channel":"ops","text":"boot-2"}`, nil); st != http.StatusOK || b != `{"ack":"ops"}` {
+					t.Fatalf("repeated ops notify must get ops answer, not billing: status=%d body=%q", st, b)
+				}
+			})
+
+			t.Run("env_service_namespace_guarded_in_test_and_multi_env_allowed_single_env_outside", func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+
+				// 1. Inside an open test: renamed env/service/namespace stays strictly refused.
+				mInTest := makeDynHTTPMock("intest-env", http.MethodPost, "events.local", "/v1/events",
+					"application/json", `{"env":"prod","service":"billing-prod","msg":"hi"}`, `{"ok":1}`, t0.Add(time.Second))
+				mInTest.TestModeInfo.IsFiltered = true
+				mInTest.TestModeInfo.Lifetime = models.LifetimePerTest
+				mInTest.TestModeInfo.LifetimeDerived = true
+				mInTest.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				mInTest.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+				mmIn := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mmIn.Close)
+				mmIn.SetExactMatching(true)
+				mmIn.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(2 * time.Second), true })
+				mmIn.ResetForReplaySession()
+				mmIn.ArmSetFence()
+				mmIn.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: t0, End: t0.Add(10 * time.Second)},
+				})
+				wireRecordedAllForTest(mmIn, []*models.Mock{mInTest})
+				mmIn.SetMocksWithWindow([]*models.Mock{mInTest}, nil, models.BaseTime, t0.Add(time.Hour))
+				mmIn.ServeExactTest("tc-1", []*models.Mock{mInTest})
+				if st, b := sendRawHTTPWithHeaders(t, h, mmIn, http.MethodPost, "events.local", "/v1/events",
+					"application/json", `{"env":"ci","service":"billing-ci","msg":"hi"}`, nil); st != http.StatusBadGateway {
+					t.Fatalf("in-test renamed env/service must stay refused (502): status=%d body=%q", st, b)
+				}
+
+				// 2. Outside single-env route: N+1 renamed env=ci continues answering 204.
+				mLog1 := makeDynHTTPMock("log-1", http.MethodPost, "logs.local", "/v1/ingest",
+					"application/json", `{"env":"prod","msg":"boot-1"}`, "", t0.Add(time.Second))
+				mLog1.Spec.HTTPResp.StatusCode = http.StatusNoContent
+				mLog2 := makeDynHTTPMock("log-2", http.MethodPost, "logs.local", "/v1/ingest",
+					"application/json", `{"env":"prod","msg":"boot-2"}`, "", t0.Add(2*time.Second))
+				mLog2.Spec.HTTPResp.StatusCode = http.StatusNoContent
+				mmSingle := newOutsideMM(t, []*models.Mock{mLog1, mLog2})
+				for i := 1; i <= 4; i++ {
+					body := fmt.Sprintf(`{"env":"ci","msg":"ci-%d"}`, i)
+					if st, b := sendRawHTTPWithHeaders(t, h, mmSingle, http.MethodPost, "logs.local", "/v1/ingest",
+						"application/json", body, nil); st != http.StatusNoContent {
+						t.Fatalf("outside single-env renamed env=ci call %d must answer 204: status=%d body=%q", i, st, b)
+					}
+				}
+
+				// 3. Outside multi-env route (both prod and stage recorded): unseen env=ci MUST be refused.
+				mProd := makeDynHTTPMock("multi-prod", http.MethodPost, "logs.local", "/v1/ingest",
+					"application/json", `{"env":"prod","msg":"p1"}`, "", t0.Add(time.Second))
+				mProd.Spec.HTTPResp.StatusCode = http.StatusNoContent
+				mStage := makeDynHTTPMock("multi-stage", http.MethodPost, "logs.local", "/v1/ingest",
+					"application/json", `{"env":"stage","msg":"s1"}`, "", t0.Add(2*time.Second))
+				mStage.Spec.HTTPResp.StatusCode = http.StatusNoContent
+				mmMulti := newOutsideMM(t, []*models.Mock{mProd, mStage})
+				if st, _ := sendRawHTTPWithHeaders(t, h, mmMulti, http.MethodPost, "logs.local", "/v1/ingest",
+					"application/json", `{"env":"prod","msg":"p1"}`, nil); st != http.StatusNoContent {
+					t.Fatalf("multi-env prod exact failed: %d", st)
+				}
+				if st, _ := sendRawHTTPWithHeaders(t, h, mmMulti, http.MethodPost, "logs.local", "/v1/ingest",
+					"application/json", `{"env":"stage","msg":"s1"}`, nil); st != http.StatusNoContent {
+					t.Fatalf("multi-env stage exact failed: %d", st)
+				}
+				if st, b := sendRawHTTPWithHeaders(t, h, mmMulti, http.MethodPost, "logs.local", "/v1/ingest",
+					"application/json", `{"env":"ci","msg":"c1"}`, nil); st != http.StatusBadGateway {
+					t.Fatalf("outside multi-env route must refuse unseen env=ci (502): status=%d body=%q", st, b)
+				}
+			})
+
+			t.Run("app_start_miss_streams_recorded_set_in_shipped_mode", func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+
+				// Case A: 1 boot mock staged + un-staged startup mock on disk.
+				mBoot := makeDynHTTPMock("boot-ping", http.MethodGet, "svc.local", "/v1/ping",
+					"", "", `{"pong":true}`, t0.Add(time.Second))
+				mBoot.TestModeInfo.IsFiltered = false
+				mBoot.TestModeInfo.Lifetime = models.LifetimeSession
+				mBoot.TestModeInfo.LifetimeDerived = true
+				mBoot.TestModeInfo.Consume = models.ConsumeReuse
+				mBoot.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
+				mDiskStartup := makeDynHTTPMock("disk-cfg", http.MethodGet, "svc.local", "/v1/config",
+					"", "", `{"cfg":"from-disk-startup"}`, t0.Add(2*time.Second))
+				mDiskStartup.TestModeInfo.IsFiltered = false
+				mDiskStartup.TestModeInfo.Lifetime = models.LifetimeSession
+				mDiskStartup.TestModeInfo.LifetimeDerived = true
+				mDiskStartup.TestModeInfo.Consume = models.ConsumeReuse
+				mDiskStartup.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
+				// Case B: 1 boot mock staged + call recorded only inside test-1 on disk.
+				mTest1 := makeDynHTTPMock("t1-meta", http.MethodGet, "svc.local", "/v1/meta",
+					"", "", `{"meta":"from-test1-disk"}`, t0.Add(10*time.Second))
+				mTest1.TestModeInfo.IsFiltered = true
+				mTest1.TestModeInfo.Lifetime = models.LifetimePerTest
+				mTest1.TestModeInfo.LifetimeDerived = true
+				mTest1.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				mTest1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(30 * time.Second), true })
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "test-1", Start: t0.Add(8 * time.Second), End: t0.Add(15 * time.Second)},
+				})
+				wireRecordedAllForTest(mm, []*models.Mock{mBoot, mDiskStartup, mTest1})
+				mm.SetMocksWithWindow(nil, []*models.Mock{mBoot}, models.BaseTime, models.BaseTime)
+				mm.ServeExactPool(models.PoolKeyNone, []string{mBoot.Name})
+
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "svc.local", "/v1/config",
+					"", "", nil); st != http.StatusOK || b != `{"cfg":"from-disk-startup"}` {
+					t.Fatalf("app-start miss must stream un-staged startup mock from disk (200): status=%d body=%q", st, b)
+				}
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "svc.local", "/v1/meta",
+					"", "", nil); st != http.StatusOK || b != `{"meta":"from-test1-disk"}` {
+					t.Fatalf("app-start miss must stream test-1 mock from disk (200): status=%d body=%q", st, b)
+				}
+			})
+
+			t.Run("spilled_response_person_scan_keeps_users_isolated", func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+				bigAlice := fmt.Sprintf(`{"user":"alice","pad":%q}`, strings.Repeat("a", 12*1024))
+				bigBob := fmt.Sprintf(`{"user":"bob","pad":%q}`, strings.Repeat("b", 12*1024))
+
+				makeSpilled := func(name, sub, body, respBody string, ts time.Time) *models.Mock {
+					m := makeDynHTTPMock(name, http.MethodPost, "users.local", "/v1/sync",
+						"application/json", body, respBody, ts)
+					m.Spec.HTTPReq.Header["Authorization"] = makeNoonTestJWT(sub, 1900000001)
+					m.Spec.HTTPResp = nil
+					m.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
+						return &models.HTTPResp{
+							StatusCode: http.StatusOK,
+							Header: map[string]string{
+								"Content-Type":   "application/json",
+								"Content-Length": fmt.Sprintf("%d", len(respBody)),
+							},
+							Body: respBody,
+						}, nil, nil
+					})
+					m.MarkPooled()
+					return m
+				}
+				mAlice := makeSpilled("sync-alice", "alice", `{"seq":1}`, bigAlice, t0.Add(time.Second))
+				mBob := makeSpilled("sync-bob", "bob", `{"seq":1}`, bigBob, t0.Add(2*time.Second))
+				mm := newOutsideMM(t, []*models.Mock{mAlice, mBob})
+
+				// Serve both exact first so both are used.
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "users.local", "/v1/sync",
+					"application/json", `{"seq":1}`, map[string]string{"Authorization": makeNoonTestJWT("alice", 1900000001)}); st != http.StatusOK || !strings.Contains(b, `"alice"`) {
+					t.Fatalf("alice exact failed: status=%d len=%d", st, len(b))
+				}
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "users.local", "/v1/sync",
+					"application/json", `{"seq":1}`, map[string]string{"Authorization": makeNoonTestJWT("bob", 1900000001)}); st != http.StatusOK || !strings.Contains(b, `"bob"`) {
+					t.Fatalf("bob exact failed: status=%d len=%d", st, len(b))
+				}
+				// Repeat changed write as bob: must get bob's spilled response, never alice's.
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "users.local", "/v1/sync",
+					"application/json", `{"seq":2}`, map[string]string{"Authorization": makeNoonTestJWT("bob", 1900000999)}); st != http.StatusOK || !strings.Contains(b, `"bob"`) {
+					t.Fatalf("bob repeated spilled write must get bob's response, never alice's: status=%d hasBob=%v hasAlice=%v",
+						st, strings.Contains(b, `"bob"`), strings.Contains(b, `"alice"`))
+				}
+				// Unseen third user charlie on two-user route: must be refused (502).
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "users.local", "/v1/sync",
+					"application/json", `{"seq":3}`, map[string]string{"Authorization": makeNoonTestJWT("charlie", 1900000999)}); st != http.StatusBadGateway {
+					t.Fatalf("unseen user charlie on two-user spilled route must be refused (502): status=%d len=%d", st, len(b))
+				}
+			})
+		})
+	}
+}
