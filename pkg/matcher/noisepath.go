@@ -253,9 +253,14 @@ func BodyNoiseFromJSONDiff(expJSON, actJSON string, known map[string][]string, i
 		w.knownGlobalRegs[lk] = compilePatterns(known[k], nil)
 		w.hasKnownGlobal = true
 	}
+	// A values-only entry (`body: {"*": []}`) already covers every value, so
+	// the walk starts as the matcher's does, under a noisy ancestor.
+	valuesOnly := takeValuesOnly(w.knownGlobalRegs)
+	w.hasKnownGlobal = len(w.knownGlobalRegs) > 0
 	w.knownPath = buildNoiseIndex(dotted, nil)
+	w.knownPath.valuesOnly = valuesOnly
 
-	w.walk("", "", exp, act, false, false)
+	w.walk("", "", exp, act, false, valuesOnly)
 
 	// Nothing may be emitted until the document says it is safe. A candidate is
 	// the SHORTEST path naming the field that drifted, and the shortest path is
