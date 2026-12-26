@@ -3169,6 +3169,13 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 				startupHeld[mk] = struct{}{}
 			}
 		}
+	} else if m.recordedSetGen.Load() == 0 {
+		// Direct first-time windowed staging without a prior BaseTime staging
+		// still installs a complete recorded-set snapshot; initialize the
+		// staging epoch and recorded-set generation so origin indexing can
+		// cache it (matching SetFilteredMocks/SetUnFilteredMocks).
+		m.maybeInitStagingEpochLocked()
+		m.bumpRecordedSetGen()
 	}
 	m.noteStatedLifetimes(filtered, unfiltered, explicitStartup)
 	m.noteBootEpochsLocked(filtered, unfiltered, explicitStartup)

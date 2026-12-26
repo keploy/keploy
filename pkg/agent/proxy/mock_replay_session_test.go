@@ -338,18 +338,16 @@ func TestMockReplaySession_AppMintedUUIDAndTimeAnsweredWithNotice(t *testing.T) 
 	const liveUUID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 
 	m1 := makeDynHTTPMock("ord-1", http.MethodPost, "api.local", "/v1/orders", "application/json",
-		fmt.Sprintf(`{"id":%q,"created_at":"2026-12-26T10:00:00Z","item":"book"}`, recUUID),
+		fmt.Sprintf(`{"id":%q,"created_at":"2026-12-26T10:00:00Z","item":"book","ids":"1,2,3","password":%q}`, recUUID, recUUID),
 		`{"saved":true}`, recAt)
-	m1.Spec.HTTPReq.Header["Authorization"] = "Bearer a8f3c9d1e4b27056a1c2d3e4f5061728"
 
 	mm := stageFilledDynamicMM(t, "tc-orders", []*models.Mock{m1}, recAt)
 	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
 	mm.SetMockReplaySession(true)
 
 	// 1. Changed ordinary field ("book" -> "pen") MUST be refused with 0 notices.
-	badBody := fmt.Sprintf(`{"id":%q,"created_at":"2026-12-27T10:00:00Z","item":"pen"}`, liveUUID)
-	stBad, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", badBody,
-		map[string]string{"Authorization": "Bearer a8f3c9d1e4b27056a1c2d3e4f5061728"}))
+	badBody := fmt.Sprintf(`{"id":%q,"created_at":"2026-12-27T10:00:00Z","item":"pen","ids":"1,2,3","password":%q}`, liveUUID, recUUID)
+	stBad, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", badBody, nil))
 	if stBad == http.StatusOK {
 		t.Fatal("changed ordinary value (book->pen) returned 200 in mock replay, want refusal")
 	}
@@ -357,17 +355,23 @@ func TestMockReplaySession_AppMintedUUIDAndTimeAnsweredWithNotice(t *testing.T) 
 		t.Fatalf("refused call recorded %d consumed mocks, want 0", len(consumed))
 	}
 
-	// 2. Another login header MUST be refused.
-	okBody := fmt.Sprintf(`{"id":%q,"created_at":"2026-12-27T10:00:00Z","item":"book"}`, liveUUID)
-	stAuth, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", okBody,
-		map[string]string{"Authorization": "Bearer 9b4e1a7c2d6f8035b2c3d4e5f6071829"}))
+	// 2. Credential/login field (even carrying a UUID) MUST be refused.
+	credBody := fmt.Sprintf(`{"id":%q,"created_at":"2026-12-27T10:00:00Z","item":"book","ids":"1,2,3","password":%q}`, liveUUID, liveUUID)
+	stAuth, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", credBody, nil))
 	if stAuth == http.StatusOK {
-		t.Fatal("changed login header returned 200 in mock replay, want refusal")
+		t.Fatal("changed password field returned 200 in mock replay, want refusal")
 	}
 
-	// 3. Same-kind new UUID + now() with "item":"book" and same login MUST answer with ONE notice.
-	stOK, bodyOK, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", okBody,
-		map[string]string{"Authorization": "Bearer a8f3c9d1e4b27056a1c2d3e4f5061728"}))
+	// 3. Unclear value (reordered id list "1,2,3" -> "3,2,1") MUST be refused.
+	unclearBody := fmt.Sprintf(`{"id":%q,"created_at":"2026-12-27T10:00:00Z","item":"book","ids":"3,2,1","password":%q}`, liveUUID, recUUID)
+	stUnclear, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", unclearBody, nil))
+	if stUnclear == http.StatusOK {
+		t.Fatal("unclear reordered list returned 200 in mock replay, want refusal")
+	}
+
+	// 4. Same-kind new UUID + now() with "item":"book" and equal password/ids MUST answer with ONE notice.
+	okBody := fmt.Sprintf(`{"id":%q,"created_at":"2026-12-27T10:00:00Z","item":"book","ids":"1,2,3","password":%q}`, liveUUID, recUUID)
+	stOK, bodyOK, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/orders", "application/json", okBody, nil))
 	if stOK != http.StatusOK || bodyOK != `{"saved":true}` {
 		t.Fatalf("same-kind UUID+now() in mock replay: status=%d body=%q, want 200 saved", stOK, bodyOK)
 	}

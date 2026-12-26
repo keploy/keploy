@@ -5955,6 +5955,33 @@ func isAnsweredBeforeRec(opts Options, v string) bool {
 	return opts.WasAnsweredBefore(v, opts.RecordedAt)
 }
 
+// isMockReplayAuthFieldName reports whether fieldName carries a login,
+// credential, password, secret, or session cookie that must NEVER be relaxed
+// as an app-minted ID/timestamp during `keploy mock replay`.
+func isMockReplayAuthFieldName(fieldName string) bool {
+	if IsCredentialFieldName(fieldName) {
+		return true
+	}
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	low := strings.ToLower(leaf)
+	switch low {
+	case "password", "passwd", "passphrase", "secret", "cookie", "set-cookie", "login", "username", "user", "auth":
+		return true
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	switch words[len(words)-1] {
+	case "password", "passwd", "passphrase", "secret", "cookie", "login", "username", "user", "auth":
+		return true
+	}
+	return false
+}
+
 // matchMockReplayAppMinted implements the `keploy mock replay` app-minted
 // exception (same-kind app-minted structured ID or timestamp only):
 //   - refuses empty/equal, oversized, IndexIncomplete, credential/login fields,
@@ -5973,7 +6000,7 @@ func matchMockReplayAppMinted(recVal, liveVal string, opts Options) (Kind, bool)
 	if opts.IndexIncomplete || len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
 		return KindNone, false
 	}
-	if IsCredentialFieldName(opts.FieldName) || isDeniedDigestFieldName(opts.FieldName) {
+	if isMockReplayAuthFieldName(opts.FieldName) || isDeniedDigestFieldName(opts.FieldName) {
 		return KindNone, false
 	}
 	if isValidIBAN(recVal) || isValidIBAN(liveVal) {
