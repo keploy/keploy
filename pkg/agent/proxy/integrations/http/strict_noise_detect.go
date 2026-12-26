@@ -163,7 +163,9 @@ func strictNoiseDetectMatchesMock(ctx context.Context, input *req, live destinat
 	// redaction still fails closed authoritatively.
 	mMerged := *m
 	mMerged.Spec.ReqBodyNoise = mergeReqBodyNoise(m.Spec.ReqBodyNoise, detected)
-	kMerged := newStrictKnown(&mMerged, n, nil)
+	nVerify := n
+	nVerify.unmaskMarks = false
+	kMerged := newStrictKnown(&mMerged, nVerify, nil)
 	kMerged.envCtx = ctx
 	if len(kMerged.bodyDiffs(r, input)) > 0 {
 		return nil, false
@@ -668,6 +670,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 			h.emitNoiseDetectNoticeOnce(mockDb, input, served, claimDetected)
 		}
 	}
+	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 	return served, nil, false, nil
 }
 
@@ -676,12 +679,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 // never request values). Dry-match / moved heldScope stores return nil from
 // headerPreferencePairsFor and emit nothing.
 func (h *HTTP) emitNoiseDetectNoticeOnce(mockDb integrations.MockMemDb, input *req, served *models.Mock, detected map[string][]string) {
-	if h.Logger == nil || len(detected) == 0 {
-		return
-	}
-	pairs := h.headerPreferencePairsFor(mockDb)
-	route := noticeRouteKey(input, served)
-	if pairs == nil || !pairs.EmitNoticeOnce("noise_detect:"+route) {
+	if len(detected) == 0 {
 		return
 	}
 	fields := make([]string, 0, len(detected))
@@ -689,6 +687,14 @@ func (h *HTTP) emitNoiseDetectNoticeOnce(mockDb integrations.MockMemDb, input *r
 		fields = append(fields, k)
 	}
 	sort.Strings(fields)
+	if h.Logger == nil {
+		return
+	}
+	pairs := h.headerPreferencePairsFor(mockDb)
+	route := noticeRouteKey(input, served)
+	if pairs == nil || !pairs.EmitNoticeOnce("noise_detect:"+route) {
+		return
+	}
 	h.Logger.Info("http: learned dynamic request-body noise under --mock-noise-detection",
 		zap.String("route", route),
 		zap.Strings("fields", fields))

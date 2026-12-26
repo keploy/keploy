@@ -205,10 +205,11 @@ func TestStrictHTTP_ClockDistanceDatesAndTimes(t *testing.T) {
 
 						seq := [][2]string{{liveD0, `{"row":"D0"}`}, {liveD1, `{"row":"D-1"}`}}
 						if order == "YX" {
-							if shift.delta == 24*time.Hour {
-								// Under Date Rule V3, inside a test call 1 consumes
-								// the earlier unserved equal m1 (D0), leaving m2 (D-1)
-								// for call 2.
+							if shift.delta == 24*time.Hour && form.name == "query" {
+								// Query inside a test at +24h keeps the accepted
+								// like.in_YX behaviour (m1 D0 then m2 D-1), while
+								// path inside (and both path and query outside)
+								// serve each day's own clock-distance recording.
 								seq = [][2]string{{liveD1, `{"row":"D0"}`}, {liveD0, `{"row":"D-1"}`}}
 							} else {
 								seq = [][2]string{{liveD1, `{"row":"D-1"}`}, {liveD0, `{"row":"D0"}`}}
@@ -243,15 +244,10 @@ func TestStrictHTTP_ClockDistanceDatesAndTimes(t *testing.T) {
 
 						seq := [][2]string{{liveD0, `{"row":"D0"}`}, {liveD1, `{"row":"D-1"}`}}
 						if order == "YX" {
-							if shift.delta == 24*time.Hour {
-								// Under Date Rule V3, outside-test reusable GET
-								// serves the earlier unserved equal m1 (D0) on
-								// call 1, and on call 2 (liveD0) prefers m1
-								// (same clock distance) over m2 (clock mismatch).
-								seq = [][2]string{{liveD1, `{"row":"D0"}`}, {liveD0, `{"row":"D0"}`}}
-							} else {
-								seq = [][2]string{{liveD1, `{"row":"D-1"}`}, {liveD0, `{"row":"D0"}`}}
-							}
+							// Outside every test, same-clock-distance overrides
+							// a stale equal date so +1d YX gets each day's own
+							// answer rather than D0 for yesterday.
+							seq = [][2]string{{liveD1, `{"row":"D-1"}`}, {liveD0, `{"row":"D0"}`}}
 						}
 						for idx, step := range seq {
 							if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodGet, form.mk(step[0]))); st != http.StatusOK || b != step[1] {

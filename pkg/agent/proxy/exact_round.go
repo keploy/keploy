@@ -1212,10 +1212,28 @@ func (s *roundScope) markMockAsUsedTracked(mock models.Mock, outside, suiteScope
 	return s.markMockAsUsedWithTrack(mock, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
 }
 
+// RecordUncertainAnswer implements integrations.UncertainAnswerRecorder on
+// roundScope, attributing the notice to the test view this round was read in
+// before delegating to MockManager.
+func (s *roundScope) RecordUncertainAnswer(notice models.UncertainAnswerNotice) {
+	s.RecordUncertainAnswerWithRefTimes(notice, nil)
+}
+
+// RecordUncertainAnswerWithRefTimes implements
+// integrations.UncertainAnswerRecorderWithRefTimes on roundScope.
+func (s *roundScope) RecordUncertainAnswerWithRefTimes(notice models.UncertainAnswerNotice, refTimes []time.Time) {
+	if notice.TestName == "" && s.g.readIn != nil && s.g.readIn.test != "" {
+		notice.TestName = s.g.readIn.test
+	}
+	s.MockManager.RecordUncertainAnswerWithRefTimes(notice, refTimes)
+}
+
 var (
-	_ integrations.RoundScope           = (*roundScope)(nil)
-	_ integrations.StartupServeTracker  = (*roundScope)(nil)
-	_ integrations.StartupWireDigestOpt = (*roundScope)(nil)
+	_ integrations.RoundScope                          = (*roundScope)(nil)
+	_ integrations.StartupServeTracker                 = (*roundScope)(nil)
+	_ integrations.StartupWireDigestOpt                = (*roundScope)(nil)
+	_ integrations.UncertainAnswerRecorder             = (*roundScope)(nil)
+	_ integrations.UncertainAnswerRecorderWithRefTimes = (*roundScope)(nil)
 )
 
 // ServingFor implements integrations.ServeTeller: the manager, whose consume
@@ -1567,6 +1585,36 @@ func (h *heldScope) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals []m
 	}
 	h.MockManager.RecordExcusedAbsentHeaderNames(mk, excusals)
 }
+
+// RecordUncertainAnswer implements integrations.UncertainAnswerRecorder on
+// heldScope, ignoring calls after the staging has moved and attributing the
+// notice to the held call's exact test view (readIn or heldIn) so late or
+// transitioning serves never land on the next test or vanish in a gap.
+func (h *heldScope) RecordUncertainAnswer(notice models.UncertainAnswerNotice) {
+	h.RecordUncertainAnswerWithRefTimes(notice, nil)
+}
+
+// RecordUncertainAnswerWithRefTimes implements
+// integrations.UncertainAnswerRecorderWithRefTimes on heldScope.
+func (h *heldScope) RecordUncertainAnswerWithRefTimes(notice models.UncertainAnswerNotice, refTimes []time.Time) {
+	if h.moved() {
+		return
+	}
+	if notice.TestName == "" {
+		switch {
+		case h.g.readIn != nil && h.g.readIn.test != "":
+			notice.TestName = h.g.readIn.test
+		case h.heldIn != nil && h.heldIn.test != "":
+			notice.TestName = h.heldIn.test
+		}
+	}
+	h.MockManager.RecordUncertainAnswerWithRefTimes(notice, refTimes)
+}
+
+var (
+	_ integrations.UncertainAnswerRecorder             = (*heldScope)(nil)
+	_ integrations.UncertainAnswerRecorderWithRefTimes = (*heldScope)(nil)
+)
 
 // TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator on
 // heldScope, failing closed (returning false) once the staging has moved.

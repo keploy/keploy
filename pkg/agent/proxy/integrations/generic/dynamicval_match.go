@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/url"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,7 +43,7 @@ const (
 	maxGenericDynamicEchoEntries   = 4096
 	maxGenericBinaryUUIDSlots      = 4
 	maxGenericDynamicParsedEntries = 4096
-	maxGenericDynamicParsedBytes   = 8 * 1024 * 1024
+	maxGenericDynamicParsedBytes   = 32 * 1024 * 1024
 	maxGenericDynamicTotalNodes    = 8 * 1024 * 1024
 	maxGenericDynamicScopes        = 64
 )
@@ -85,9 +86,10 @@ const (
 )
 
 type genericMatchVerdict struct {
-	kind   genericVerdictKind
-	reason genericRefusalReason
-	place  string
+	kind             genericVerdictKind
+	reason           genericRefusalReason
+	place            string
+	fromUnclearWrite bool
 }
 
 // refuseGeneric is the sole constructor of verdictDifferent in the generic
@@ -146,7 +148,67 @@ type preparedGenericPayload struct {
 	amqpOK        bool
 	amqpBodyMu    sync.Mutex
 	amqpBodyPreps map[int]*preparedGenericPayload
+	boltOnce      sync.Once
+	boltMsgs      []packStreamStruct
+	boltOK        bool
+	boltMemBytes  int
+	boltCharged   atomic.Bool
+	owner         *genericDynamicEchoState
 	approxBytes   int
+}
+
+func estimatePackStreamValueBytes(v any, depth int) int {
+	if depth > 16 {
+		return 16
+	}
+	switch x := v.(type) {
+	case string:
+		return 16 + len(x)
+	case []byte:
+		return 24 + len(x)
+	case []any:
+		n := 24 + len(x)*16
+		for _, el := range x {
+			n += estimatePackStreamValueBytes(el, depth+1)
+		}
+		return n
+	case packStreamMap:
+		n := 48 + len(x.entries)*48
+		for k, val := range x.entries {
+			n += len(k) + estimatePackStreamValueBytes(val, depth+1)
+		}
+		return n
+	case packStreamStruct:
+		n := 32 + len(x.fields)*16
+		for _, f := range x.fields {
+			n += estimatePackStreamValueBytes(f, depth+1)
+		}
+		return n
+	default:
+		return 16
+	}
+}
+
+func (p *preparedGenericPayload) getBoltMessages() ([]packStreamStruct, bool) {
+	if p == nil {
+		return nil, false
+	}
+	p.boltOnce.Do(func() {
+		p.boltMsgs, p.boltOK = parseBoltPackStreamMessages(p.raw)
+		if p.boltOK {
+			est := 32
+			for _, m := range p.boltMsgs {
+				est += estimatePackStreamValueBytes(m, 0)
+			}
+			p.boltMemBytes = est
+			if p.owner != nil && p.boltCharged.CompareAndSwap(false, true) {
+				p.owner.mu.Lock()
+				p.owner.parsedBytes += est
+				p.owner.mu.Unlock()
+			}
+		}
+	})
+	return p.boltMsgs, p.boltOK
 }
 
 func (p *preparedGenericPayload) getAMQPFrames() ([]amqp091Frame, bool) {
@@ -333,18 +395,19 @@ type genericDynamicBinding struct {
 }
 
 type genericDynamicMatchOutcome struct {
-	index           int
-	bindings        []genericDynamicBinding
-	echoEpoch       uint64
-	scopeKey        genericDynamicScopeKey
-	hasScope        bool
-	unclear         bool
-	softDateUnclear bool
-	exactLiteral    bool
-	hasSameDistDate bool
-	unclearField    string
-	unclearReason   string
-	lookAlike       bool
+	index             int
+	bindings          []genericDynamicBinding
+	echoEpoch         uint64
+	scopeKey          genericDynamicScopeKey
+	hasScope          bool
+	unclear           bool
+	softDateUnclear   bool
+	softBoltBookmarks bool
+	exactLiteral      bool
+	hasSameDistDate   bool
+	unclearField      string
+	unclearReason     string
+	lookAlike         bool
 }
 
 type genericDynamicEchoSlot struct{}
@@ -361,13 +424,19 @@ type genericAnsweredOwnLive struct {
 }
 
 type genericAnsweredOwnEntry struct {
-	mock          *models.Mock
-	liveMock      *models.Mock
-	cqlNormDigest [32]byte
-	cqlNormLen    int
-	cqlNormTS     []byte
-	cqlAnsweredAt time.Time
-	hasCQLNorm    bool
+	mock           *models.Mock
+	liveMock       *models.Mock
+	cqlNormDigest  [32]byte
+	cqlNormLen     int
+	cqlNormTS      []byte
+	cqlAnsweredAt  time.Time
+	hasCQLNorm     bool
+	ldapNormDigest [32]byte
+	ldapNormLen    int
+	hasLDAPNorm    bool
+	boltNormDigest [32]byte
+	boltNormLen    int
+	hasBoltNorm    bool
 }
 
 type genericDynamicScopeBindings struct {
@@ -378,6 +447,11 @@ type genericDynamicScopeBindings struct {
 	answeredOwnCount  int
 	lentPagedBg       map[any]struct{}
 	servedBgOnce      map[any]struct{}
+	skippedFreeText   map[string]struct{}
+	bgLeafLen         int
+	bgLeafFirst       *models.Mock
+	bgLeafLast        *models.Mock
+	bgLeafIdx         *genericBucketLeafIndex
 	noticed           bool
 	unclearNoticed    bool
 	incompleteNoticed bool
@@ -457,6 +531,44 @@ type genericStagedSnapshot struct {
 	firstOwnAll   int
 	firstBgUnf    int
 	multiCursor   map[uint64]int
+
+	ownLeafMu  sync.Mutex
+	ownLeafIdx *genericBucketLeafIndex
+}
+
+func (s *genericStagedSnapshot) ownLeafHint(baseOffset int, echo *genericDynamicEchoState, echoEpoch uint64) *genericLeafIndexHint {
+	if s == nil || len(s.ownAll) <= 32 {
+		return nil
+	}
+	return &genericLeafIndexHint{
+		baseOffset: baseOffset,
+		getIfBuilt: func() *genericBucketLeafIndex {
+			s.ownLeafMu.Lock()
+			idx := s.ownLeafIdx
+			s.ownLeafMu.Unlock()
+			return idx
+		},
+		getOrBuild: func(ctx context.Context) *genericBucketLeafIndex {
+			s.ownLeafMu.Lock()
+			if s.ownLeafIdx != nil {
+				idx := s.ownLeafIdx
+				s.ownLeafMu.Unlock()
+				return idx
+			}
+			s.ownLeafMu.Unlock()
+			built, ok := buildGenericBucketLeafIndex(ctx, s.ownAll, echo, echoEpoch)
+			if !ok || built == nil {
+				return nil
+			}
+			s.ownLeafMu.Lock()
+			if s.ownLeafIdx == nil {
+				s.ownLeafIdx = built
+			}
+			idx := s.ownLeafIdx
+			s.ownLeafMu.Unlock()
+			return idx
+		},
+	}
 }
 
 func hashMaskedPieceKey(numPieces, pieceIdx int, pieceBytes []byte) uint64 {
@@ -703,9 +815,35 @@ func isRefusedMock(refused map[any]struct{}, m *models.Mock) bool {
 	return skip
 }
 
-func (snap *genericStagedSnapshot) pickMasked(byPiece map[uint64][]genericMaskedPieceEntry, fall []genericMaskedPieceEntry, all []genericMaskedPieceEntry, pieceMask uint64, hasNoise bool, reqBuff [][]byte, req *sentRequest, refused map[any]struct{}) *models.Mock {
+func reqBuffLooksLikeJSON(reqBuff [][]byte) bool {
+	for _, piece := range reqBuff {
+		for _, b := range piece {
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+				continue
+			}
+			return b == '{' || b == '['
+		}
+	}
+	return false
+}
+
+func (snap *genericStagedSnapshot) pickMasked(byPiece map[uint64][]genericMaskedPieceEntry, fall []genericMaskedPieceEntry, all []genericMaskedPieceEntry, pieceMask uint64, hasNoise bool, bucketTotal int, reqBuff [][]byte, req *sentRequest, refused map[any]struct{}) *models.Mock {
 	if !hasNoise {
 		return nil
+	}
+	// A noise mark only decides whether a recording MAY fit; ranking runs as
+	// if no field were marked. Short-circuit in O(1) only when every entry in
+	// this bucket is whole-piece masked (zero unmarked siblings to compete
+	// with), the live call is not a structured JSON object/array (where
+	// partial leaf equality ranks candidates), and the live call carries no
+	// date/time candidate; otherwise defer to Door (d) full unified ranking.
+	if len(all) < bucketTotal || reqBuffLooksLikeJSON(reqBuff) {
+		return nil
+	}
+	for _, piece := range reqBuff {
+		if reqBytesContainDateCandidate(piece) {
+			return nil
+		}
 	}
 	liveHead, liveHeadN, liveTail, liveTailN := chunksHeadTail8(reqBuff)
 	bestOrd := int(^uint(0) >> 1)
@@ -751,15 +889,12 @@ func (snap *genericStagedSnapshot) pickMasked(byPiece map[uint64][]genericMasked
 	for _, e := range fall {
 		tryEntry(e)
 	}
-	// If TCP coalescing/splitting could match a recorded masked mock with a
-	// different chunk boundary or chunk count that precedes bestOrd, scan `all`
-	// in ascending recOrd order up to bestOrd to preserve exact recorded order.
+	// If TCP coalescing/splitting could match another recorded masked mock with
+	// a different chunk boundary or chunk count, scan `all` so recorded order
+	// stays exact.
 	liveBit := pieceCountBit(len(reqBuff))
 	if pieceMask != 0 && (len(reqBuff) >= 2 || (pieceMask&^liveBit) != 0) {
 		for _, e := range all {
-			if e.recOrd >= bestOrd {
-				break
-			}
 			tryEntry(e)
 		}
 	}
@@ -779,13 +914,205 @@ type genericDynamicEchoState struct {
 	stagedSnapOrder       []genericStagedSnapKey
 	preparedSelectIDs     map[string]struct{}
 	preparedSelectScanned bool
+	inFlightLiveTakes     atomic.Int32
 	setNoticed            bool
 	setUnclearNoticed     bool
 	setIncompleteNoticed  bool
 	setAMQPNoReplyNoticed bool
+	setMQTTNoReplyNoticed bool
 	setLastDoorNoticed    bool
 	setSpentBgNoticed     bool
 	setPagedBgNoticed     bool
+	wholeConsumedOwn      map[string]struct{}
+	claimedOutsideWrites  map[any]struct{}
+	outsideWriteNoticed   map[string]struct{}
+
+	bgLeafMu       sync.Mutex
+	writeCodeMu    sync.Mutex
+	writeCodeCache map[string][]string
+}
+
+func (s *genericDynamicEchoState) bgLeafHint(bg []*models.Mock, baseOffset int, echoEpoch uint64, scopeKey genericDynamicScopeKey, hasScope bool) *genericLeafIndexHint {
+	if s == nil || !hasScope || len(bg) <= 32 {
+		return nil
+	}
+	first := bg[0]
+	last := bg[len(bg)-1]
+	n := len(bg)
+	return &genericLeafIndexHint{
+		baseOffset: baseOffset,
+		getIfBuilt: func() *genericBucketLeafIndex {
+			s.mu.Lock()
+			sameEp := s.epoch == echoEpoch
+			sc := s.scopes[scopeKey]
+			s.mu.Unlock()
+			if !sameEp || sc == nil {
+				return nil
+			}
+			s.bgLeafMu.Lock()
+			var idx *genericBucketLeafIndex
+			if sc.bgLeafIdx != nil && sc.bgLeafLen == n && sc.bgLeafFirst == first && sc.bgLeafLast == last {
+				idx = sc.bgLeafIdx
+			}
+			s.bgLeafMu.Unlock()
+			return idx
+		},
+		getOrBuild: func(ctx context.Context) *genericBucketLeafIndex {
+			s.mu.Lock()
+			sameEp := s.epoch == echoEpoch
+			sc := s.scopes[scopeKey]
+			s.mu.Unlock()
+			if !sameEp || sc == nil {
+				return nil
+			}
+			s.bgLeafMu.Lock()
+			if sc.bgLeafIdx != nil && sc.bgLeafLen == n && sc.bgLeafFirst == first && sc.bgLeafLast == last {
+				idx := sc.bgLeafIdx
+				s.bgLeafMu.Unlock()
+				return idx
+			}
+			s.bgLeafMu.Unlock()
+			built, ok := buildGenericBucketLeafIndex(ctx, bg, s, echoEpoch)
+			if !ok || built == nil {
+				return nil
+			}
+			s.mu.Lock()
+			stillSame := s.epoch == echoEpoch && s.scopes[scopeKey] == sc
+			s.mu.Unlock()
+			if stillSame {
+				s.bgLeafMu.Lock()
+				sc.bgLeafLen = n
+				sc.bgLeafFirst = first
+				sc.bgLeafLast = last
+				sc.bgLeafIdx = built
+				s.bgLeafMu.Unlock()
+			}
+			return built
+		},
+	}
+}
+
+func (s *genericDynamicEchoState) isSkippedFreeText(scopeKey genericDynamicScopeKey, hasScope bool, mockName string) bool {
+	if s == nil || !hasScope || mockName == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sc := s.scopes[scopeKey]
+	if sc == nil || len(sc.skippedFreeText) == 0 {
+		return false
+	}
+	_, ok := sc.skippedFreeText[mockName]
+	return ok
+}
+
+func (s *genericDynamicEchoState) markSkippedFreeText(scopeKey genericDynamicScopeKey, hasScope bool, mockName string) {
+	if s == nil || !hasScope || mockName == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sc := s.scopes[scopeKey]
+	if sc == nil {
+		return
+	}
+	if sc.skippedFreeText == nil {
+		sc.skippedFreeText = make(map[string]struct{}, 4)
+	}
+	if len(sc.skippedFreeText) < 4096 {
+		sc.skippedFreeText[mockName] = struct{}{}
+	}
+}
+
+func (s *genericDynamicEchoState) markWholeOwnConsumed(epoch uint64, name string) {
+	if s == nil || name == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.epoch == epoch {
+		if s.wholeConsumedOwn == nil {
+			s.wholeConsumedOwn = make(map[string]struct{}, 16)
+		}
+		if len(s.wholeConsumedOwn) < 8192 {
+			s.wholeConsumedOwn[name] = struct{}{}
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *genericDynamicEchoState) isWholeOwnConsumed(epoch uint64, name string) bool {
+	if s == nil || name == "" {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.wholeConsumedOwn[name]
+	ok = ok && s.epoch == epoch
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *genericDynamicEchoState) tryClaimOutsideWrite(epoch uint64, key any) bool {
+	if s == nil || key == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch != epoch {
+		return true
+	}
+	if s.claimedOutsideWrites == nil {
+		s.claimedOutsideWrites = make(map[any]struct{}, 16)
+	}
+	if _, exists := s.claimedOutsideWrites[key]; exists {
+		return false
+	}
+	if len(s.claimedOutsideWrites) < 8192 {
+		s.claimedOutsideWrites[key] = struct{}{}
+	}
+	return true
+}
+
+func (s *genericDynamicEchoState) releaseOutsideWriteClaim(epoch uint64, key any) {
+	if s == nil || key == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.epoch == epoch && s.claimedOutsideWrites != nil {
+		delete(s.claimedOutsideWrites, key)
+	}
+	s.mu.Unlock()
+}
+
+func (s *genericDynamicEchoState) isOutsideWriteClaimed(epoch uint64, key any) bool {
+	if s == nil || key == nil {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.claimedOutsideWrites[key]
+	ok = ok && s.epoch == epoch
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *genericDynamicEchoState) claimOutsideWriteNotice(epoch uint64, shapeKey string) bool {
+	if s == nil || shapeKey == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch != epoch {
+		return false
+	}
+	if s.outsideWriteNoticed == nil {
+		s.outsideWriteNoticed = make(map[string]struct{}, 8)
+	}
+	if _, exists := s.outsideWriteNoticed[shapeKey]; exists {
+		return false
+	}
+	if len(s.outsideWriteNoticed) < 512 {
+		s.outsideWriteNoticed[shapeKey] = struct{}{}
+	}
+	return true
 }
 
 func (s *genericDynamicEchoState) getNoiseChecker(patterns []string) *util.NoiseChecker {
@@ -893,9 +1220,16 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setUnclearNoticed = false
 		s.setIncompleteNoticed = false
 		s.setAMQPNoReplyNoticed = false
+		s.setMQTTNoReplyNoticed = false
 		s.setLastDoorNoticed = false
 		s.setSpentBgNoticed = false
 		s.setPagedBgNoticed = false
+		s.wholeConsumedOwn = nil
+		s.claimedOutsideWrites = nil
+		s.outsideWriteNoticed = nil
+		s.writeCodeMu.Lock()
+		s.writeCodeCache = nil
+		s.writeCodeMu.Unlock()
 	}
 	if !hasEpoch || curEpoch == 0 || !integrations.KeptGeneration(curEpoch) || (s.epoch != 0 && curEpoch != s.epoch) {
 		s.epoch = 0
@@ -913,9 +1247,16 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setUnclearNoticed = false
 		s.setIncompleteNoticed = false
 		s.setAMQPNoReplyNoticed = false
+		s.setMQTTNoReplyNoticed = false
 		s.setLastDoorNoticed = false
 		s.setSpentBgNoticed = false
 		s.setPagedBgNoticed = false
+		s.wholeConsumedOwn = nil
+		s.claimedOutsideWrites = nil
+		s.outsideWriteNoticed = nil
+		s.writeCodeMu.Lock()
+		s.writeCodeCache = nil
+		s.writeCodeMu.Unlock()
 		return true
 	}
 	return false
@@ -975,9 +1316,16 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.setUnclearNoticed = false
 		st.setIncompleteNoticed = false
 		st.setAMQPNoReplyNoticed = false
+		st.setMQTTNoReplyNoticed = false
 		st.setLastDoorNoticed = false
 		st.setSpentBgNoticed = false
 		st.setPagedBgNoticed = false
+		st.wholeConsumedOwn = nil
+		st.claimedOutsideWrites = nil
+		st.outsideWriteNoticed = nil
+		st.writeCodeMu.Lock()
+		st.writeCodeCache = nil
+		st.writeCodeMu.Unlock()
 		needArm = true
 	}
 	if hasScope {
@@ -1134,30 +1482,35 @@ func (s *genericDynamicEchoState) allAMQPUnitsUsed(epoch uint64, scopeKey generi
 // tokens) under a brief lock — zero map copy and zero O(N) revBound scan.
 // For non-UTF8 binary payloads when bindings exist, conservatively returns
 // true so early-stop never skips an echo-bound binary candidate (e.g. raw
-// 16-byte UUIDs, Bolt int64 IDs, protobuf varints, or pure-digit ASCII IDs).
+// 16-byte UUIDs, protobuf varints, or pure-digit ASCII IDs). Tokens are looked
+// up directly against a snapshot of revBound as they are produced with NO
+// 512-token cap so 5 KB prose payloads never force a false positive.
 func (s *genericDynamicEchoState) liveReferencesBoundValue(scopeKey genericDynamicScopeKey, hasScope bool, livePrep *preparedGenericPayload) bool {
 	if s == nil || !hasScope || livePrep == nil {
 		return false
 	}
 	s.mu.Lock()
 	sc := s.scopes[scopeKey]
-	hasRev := sc != nil && len(sc.revBound) > 0
+	var revSnap map[string]struct{}
+	if sc != nil && len(sc.revBound) > 0 {
+		revSnap = make(map[string]struct{}, len(sc.revBound))
+		for k := range sc.revBound {
+			revSnap[k] = struct{}{}
+		}
+	}
 	s.mu.Unlock()
-	if !hasRev {
+	if len(revSnap) == 0 {
 		return false
 	}
 
-	var tokens []string
-	truncated := false
-	addToken := func(sub string) {
-		if sub == "" {
+	found := false
+	checkToken := func(sub string) {
+		if found || sub == "" {
 			return
 		}
-		if len(tokens) >= 512 {
-			truncated = true
-			return
+		if _, ok := revSnap[sub]; ok {
+			found = true
 		}
-		tokens = append(tokens, sub)
 	}
 	isTokenDelim := func(b byte) bool {
 		switch b {
@@ -1168,17 +1521,24 @@ func (s *genericDynamicEchoState) liveReferencesBoundValue(scopeKey genericDynam
 			return false
 		}
 	}
-	addHyphenParts := func(s string) {
-		if strings.IndexByte(s, '-') < 0 {
+	checkHyphenParts := func(s string) {
+		if found || strings.IndexByte(s, '-') < 0 {
 			return
 		}
-		// Standalone 36-char UUIDs are already added whole; splitting their
-		// internal hyphens would burn 14 token slots per UUID on fragments.
 		if len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
 			return
 		}
 		if len(s) > 256 {
-			truncated = true
+			// Scan hyphen-delimited segments linearly without quadratic blowup.
+			start := 0
+			for i := 0; i <= len(s) && !found; i++ {
+				if i == len(s) || s[i] == '-' {
+					if i > start {
+						checkToken(s[start:i])
+					}
+					start = i + 1
+				}
+			}
 			return
 		}
 		var dashPos [16]int
@@ -1186,40 +1546,48 @@ func (s *genericDynamicEchoState) liveReferencesBoundValue(scopeKey genericDynam
 		for i := 0; i < len(s); i++ {
 			if s[i] == '-' {
 				if nd >= len(dashPos) {
-					truncated = true
+					// Fallback linear scan if >16 hyphens in one segment.
+					start := 0
+					for j := 0; j <= len(s) && !found; j++ {
+						if j == len(s) || s[j] == '-' {
+							if j > start {
+								checkToken(s[start:j])
+							}
+							start = j + 1
+						}
+					}
 					return
 				}
 				dashPos[nd] = i
 				nd++
 			}
 		}
-		for a := 0; a < nd; a++ {
+		for a := 0; a < nd && !found; a++ {
 			p := dashPos[a]
 			if p > 0 {
-				addToken(s[:p])
+				checkToken(s[:p])
 			}
 			if p+1 < len(s) {
-				addToken(s[p+1:])
+				checkToken(s[p+1:])
 			}
-			for b := a + 1; b < nd; b++ {
+			for b := a + 1; b < nd && !found; b++ {
 				if dashPos[b] > p+1 {
-					addToken(s[p+1 : dashPos[b]])
+					checkToken(s[p+1 : dashPos[b]])
 				}
 			}
 		}
 	}
-	addTokenWithSubparts := func(tok string) {
-		if tok == "" {
+	checkTokenWithSubparts := func(tok string) {
+		if found || tok == "" {
 			return
 		}
-		addToken(tok)
-		// Extract segmented sub-tokens (e.g. "user:<uuid>", "/orders/<uuid>",
-		// "prefix_<id>", "orders.<id>", JSON/XML/SQL/LDAP quoted tokens) so
-		// echo-bound IDs embedded inside compound or punctuated values are
-		// always detected.
+		checkToken(tok)
+		if found {
+			return
+		}
 		start := 0
 		hasDelim := false
-		for i := 0; i <= len(tok); i++ {
+		for i := 0; i <= len(tok) && !found; i++ {
 			if i == len(tok) || isTokenDelim(tok[i]) {
 				if i < len(tok) {
 					hasDelim = true
@@ -1227,24 +1595,109 @@ func (s *genericDynamicEchoState) liveReferencesBoundValue(scopeKey genericDynam
 				if i > start && hasDelim {
 					sub := tok[start:i]
 					if sub != tok {
-						addToken(sub)
-						addHyphenParts(sub)
+						checkToken(sub)
+						checkHyphenParts(sub)
 					}
 				}
 				start = i + 1
 			}
 		}
-		addHyphenParts(tok)
+		checkHyphenParts(tok)
 	}
-	collectTokens := func(v any) {
-		var raw []string
-		collectJSONScalarStrings(v, &raw, 0, &truncated)
-		for _, s := range raw {
-			addTokenWithSubparts(s)
+	var walkJSON func(v any, depth int) bool
+	walkJSON = func(v any, depth int) bool {
+		if found {
+			return true
 		}
+		if depth > maxGenericDynamicJSONDepth {
+			return false
+		}
+		switch x := v.(type) {
+		case string:
+			checkTokenWithSubparts(x)
+		case json.Number:
+			checkTokenWithSubparts(x.String())
+		case float64:
+			checkTokenWithSubparts(strconv.FormatFloat(x, 'f', -1, 64))
+		case *compiledJSONObj:
+			for _, e := range x.scalars {
+				checkTokenWithSubparts(e.key)
+				if !walkJSON(e.val, depth+1) || found {
+					return found
+				}
+			}
+			for _, e := range x.containers {
+				checkTokenWithSubparts(e.key)
+				if !walkJSON(e.val, depth+1) || found {
+					return found
+				}
+			}
+		case map[string]any:
+			for k, val := range x {
+				checkTokenWithSubparts(k)
+				if !walkJSON(val, depth+1) || found {
+					return found
+				}
+			}
+		case []any:
+			for _, el := range x {
+				if !walkJSON(el, depth+1) || found {
+					return found
+				}
+			}
+		}
+		return true
 	}
+	var walkPackStream func(v any, depth int) bool
+	walkPackStream = func(v any, depth int) bool {
+		if found {
+			return true
+		}
+		if depth > maxGenericDynamicJSONDepth {
+			return false
+		}
+		switch x := v.(type) {
+		case string:
+			checkTokenWithSubparts(x)
+		case int64:
+			checkTokenWithSubparts(strconv.FormatInt(x, 10))
+		case float64:
+			checkTokenWithSubparts(strconv.FormatFloat(x, 'g', -1, 64))
+		case []byte:
+			if isUTF8TextPayload(x) {
+				checkTokenWithSubparts(string(x))
+			} else if len(x) >= 16 {
+				// Raw binary bytes in PackStream could carry a binary UUID.
+				return false
+			}
+		case []any:
+			for _, el := range x {
+				if !walkPackStream(el, depth+1) || found {
+					return found
+				}
+			}
+		case packStreamMap:
+			for k, val := range x.entries {
+				checkTokenWithSubparts(k)
+				if !walkPackStream(val, depth+1) || found {
+					return found
+				}
+			}
+		case packStreamStruct:
+			for _, f := range x.fields {
+				if !walkPackStream(f, depth+1) || found {
+					return found
+				}
+			}
+		}
+		return true
+	}
+
 	if livePrep.isJSON {
-		collectTokens(livePrep.jsonVal)
+		if !walkJSON(livePrep.jsonVal, 0) {
+			return true
+		}
+		return found
 	} else if frames, ok := livePrep.getAMQPFrames(); ok {
 		inspectAMQPBody := func(bodyIdx int, body []byte) bool {
 			if len(body) == 0 {
@@ -1252,17 +1705,19 @@ func (s *genericDynamicEchoState) liveReferencesBoundValue(scopeKey genericDynam
 			}
 			bodyPrep := livePrep.getAMQPBodyPrep(bodyIdx, body, false)
 			if bodyPrep.isJSON {
-				collectTokens(bodyPrep.jsonVal)
-				return true
+				return walkJSON(bodyPrep.jsonVal, 0)
 			}
 			if bodyPrep.isUTF8 {
 				for _, line := range bodyPrep.getLines() {
 					if _, hVal, ok := splitHeaderLine(line.body); ok {
-						addTokenWithSubparts(hVal)
+						checkTokenWithSubparts(hVal)
 					}
 					toks, _ := splitLineTokens(line.body)
 					for _, tok := range toks {
-						addTokenWithSubparts(tok)
+						checkTokenWithSubparts(tok)
+					}
+					if found {
+						return true
 					}
 				}
 				return true
@@ -1270,13 +1725,10 @@ func (s *genericDynamicEchoState) liveReferencesBoundValue(scopeKey genericDynam
 			return false
 		}
 		stripped := stripAMQP091Heartbeats(frames)
-		for i := 0; i < len(stripped); {
+		for i := 0; i < len(stripped) && !found; {
 			f := stripped[i]
 			switch f.frameType {
 			case 1:
-				// Fast-extract basic.publish (60/40) exchange + routing_key only;
-				// any other AMQP method frame may carry additional strings or
-				// field-table arguments, so conservatively report bound-ref.
 				if len(f.payload) < 8 || binary.BigEndian.Uint32(f.payload[0:4]) != (60<<16)|40 {
 					return true
 				}
@@ -1284,18 +1736,18 @@ func (s *genericDynamicEchoState) liveReferencesBoundValue(scopeKey genericDynam
 				if !ok1 {
 					return true
 				}
-				addTokenWithSubparts(s1)
+				checkTokenWithSubparts(s1)
 				s2, _, ok2 := readAMQPShortStr(f.payload, next)
 				if !ok2 {
 					return true
 				}
-				addTokenWithSubparts(s2)
+				checkTokenWithSubparts(s2)
 				i++
 			case 2:
 				if len(f.payload) < 14 || binary.BigEndian.Uint16(f.payload[0:2]) != 60 {
 					return true
 				}
-				if !collectAMQP091PropTokens(f.payload[12:], addTokenWithSubparts) {
+				if !collectAMQP091PropTokens(f.payload[12:], checkTokenWithSubparts) {
 					return true
 				}
 				body, nextIdx := collectAMQP091Body(stripped, i+1, f.channel)
@@ -1313,84 +1765,87 @@ func (s *genericDynamicEchoState) liveReferencesBoundValue(scopeKey genericDynam
 				return true
 			}
 		}
+		return found
+	} else if msgs, ok := livePrep.getBoltMessages(); ok {
+		for _, m := range msgs {
+			if !walkPackStream(m, 0) {
+				return true
+			}
+			if found {
+				return true
+			}
+		}
+		return found
+	} else if pkt, ok := parseMQTTPublishPacket(livePrep.raw); ok {
+		checkTokenWithSubparts(pkt.topic)
+		if found {
+			return true
+		}
+		if len(pkt.payload) > 0 {
+			bp := prepareGenericPayload(pkt.payload, true)
+			if bp.isJSON {
+				if !walkJSON(bp.jsonVal, 0) {
+					return true
+				}
+			} else if bp.isUTF8 {
+				for _, line := range bp.getLines() {
+					toks, _ := splitLineTokens(line.body)
+					for _, tok := range toks {
+						checkTokenWithSubparts(tok)
+					}
+					if found {
+						return true
+					}
+				}
+			} else {
+				return true
+			}
+		}
+		return found
+	} else if sf, ok := parseSTOMPSendFrame(livePrep.raw); ok {
+		for _, hdr := range sf.headers {
+			checkTokenWithSubparts(hdr.val)
+			if found {
+				return true
+			}
+		}
+		if len(sf.body) > 0 {
+			bp := prepareGenericPayload(sf.body, true)
+			if bp.isJSON {
+				if !walkJSON(bp.jsonVal, 0) {
+					return true
+				}
+			} else if bp.isUTF8 {
+				for _, line := range bp.getLines() {
+					toks, _ := splitLineTokens(line.body)
+					for _, tok := range toks {
+						checkTokenWithSubparts(tok)
+					}
+					if found {
+						return true
+					}
+				}
+			} else {
+				return true
+			}
+		}
+		return found
 	} else if livePrep.isUTF8 {
 		for _, line := range livePrep.getLines() {
 			if _, hVal, ok := splitHeaderLine(line.body); ok {
-				addTokenWithSubparts(hVal)
+				checkTokenWithSubparts(hVal)
 			}
 			toks, _ := splitLineTokens(line.body)
 			for _, tok := range toks {
-				addTokenWithSubparts(tok)
+				checkTokenWithSubparts(tok)
+			}
+			if found {
+				return true
 			}
 		}
+		return found
 	} else {
 		return true
-	}
-	if truncated {
-		return true
-	}
-	if len(tokens) == 0 {
-		return false
-	}
-
-	s.mu.Lock()
-	sc = s.scopes[scopeKey]
-	hit := false
-	if sc != nil && len(sc.revBound) > 0 {
-		for _, tok := range tokens {
-			if _, ok := sc.revBound[tok]; ok {
-				hit = true
-				break
-			}
-		}
-	}
-	s.mu.Unlock()
-	return hit
-}
-
-func collectJSONScalarStrings(v any, out *[]string, depth int, truncated *bool) {
-	if depth > maxGenericDynamicJSONDepth || len(*out) >= 256 {
-		if truncated != nil {
-			*truncated = true
-		}
-		return
-	}
-	switch tv := v.(type) {
-	case string:
-		if tv != "" {
-			*out = append(*out, tv)
-		}
-	case json.Number:
-		*out = append(*out, tv.String())
-	case *compiledJSONObj:
-		for _, e := range tv.scalars {
-			if e.key != "" {
-				if len(*out) >= 256 {
-					if truncated != nil {
-						*truncated = true
-					}
-					return
-				}
-				*out = append(*out, e.key)
-			}
-			collectJSONScalarStrings(e.val, out, depth+1, truncated)
-		}
-		for _, e := range tv.containers {
-			if e.key != "" {
-				if len(*out) >= 256 {
-					if truncated != nil {
-						*truncated = true
-					}
-					return
-				}
-				*out = append(*out, e.key)
-			}
-			collectJSONScalarStrings(e.val, out, depth+1, truncated)
-		}
-	case []any:
-		for _, child := range tv {
-			collectJSONScalarStrings(child, out, depth+1, truncated)
-		}
 	}
 }
 
@@ -1704,18 +2159,35 @@ func hashChunksSHA256(chunks [][]byte) ([32]byte, int) {
 // concurrent identical live requests.
 func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, updated *models.Mock, useOutsidePool, outside bool, reqBuff [][]byte, reqKey uint64) bool {
 	if outside || integrations.OutsideTestView(db) {
-		return consumeGenericMock(serving, db, matched, updated, useOutsidePool, false)
+		if !consumeGenericMock(serving, db, matched, updated, useOutsidePool, false) {
+			return false
+		}
+		if st, epoch, _, _ := getGenericDynamicEcho(db); st != nil && matched != nil && matched.Name != "" {
+			st.markWholeOwnConsumed(epoch, matched.Name)
+		}
+		return true
 	}
 	st, epoch, scopeKey, hasScope := getGenericDynamicEcho(db)
 	if st == nil || !hasScope {
-		return consumeGenericMock(serving, db, matched, updated, useOutsidePool, false)
+		if !consumeGenericMock(serving, db, matched, updated, useOutsidePool, false) {
+			return false
+		}
+		if st != nil && matched != nil && matched.Name != "" {
+			st.markWholeOwnConsumed(epoch, matched.Name)
+		}
+		return true
 	}
 	// Hash live request bytes and extract CQL prep ID outside locks so
 	// multi-KB payloads never contend on the state mutex. Never hold a parser
 	// mutex across consumeGenericMock (MockManager.OnConsume hooks may re-enter).
 	digest, total := hashChunksSHA256(reqBuff)
+	st.inFlightLiveTakes.Add(1)
+	defer st.inFlightLiveTakes.Add(-1)
 	if !consumeGenericMock(serving, db, matched, updated, useOutsidePool, false) {
 		return false
+	}
+	if matched != nil && matched.Name != "" {
+		st.markWholeOwnConsumed(epoch, matched.Name)
 	}
 	if total == 0 {
 		return true
@@ -1726,6 +2198,12 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 	var cqlNormTS []byte
 	var cqlAnsweredAt time.Time
 	hasCQLNorm := false
+	var ldapNormDigest [32]byte
+	var ldapNormLen int
+	hasLDAPNorm := false
+	var boltNormDigest [32]byte
+	var boltNormLen int
+	hasBoltNorm := false
 	if total <= 4096 {
 		liveRawCopy := make([]byte, 0, total)
 		for _, c := range reqBuff {
@@ -1753,18 +2231,31 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 				GenericResponses: matched.Spec.GenericResponses,
 			},
 		}
-	} else if total <= 64*1024 && looksLikeCQLQueryOrExecutePrefix(reqBuff) {
-		// Keep only a bounded 32-byte SHA-256 digest + optional 8-byte client
-		// timestamp for >4 KiB CQL reads (zero body bytes retained).
+	} else if total <= 64*1024 {
+		// Keep only a bounded 32-byte SHA-256 normalized digest (zero body
+		// bytes retained) for >4 KiB CQL, LDAP, and Bolt reads so repeated
+		// large reads with changing stream/message IDs or bookmarks match.
 		liveRaw := joinChunksBounded(reqBuff, total)
-		if norm, tsBytes, ok := normalizeCQLForColdCache(liveRaw); ok && len(norm) > 0 {
-			cqlNormDigest = sha256.Sum256(norm)
-			cqlNormLen = len(norm)
-			if len(tsBytes) == 8 {
-				cqlNormTS = append([]byte(nil), tsBytes...)
+		if looksLikeCQLQueryOrExecutePrefix(reqBuff) {
+			if norm, tsBytes, ok := normalizeCQLForColdCache(liveRaw); ok && len(norm) > 0 {
+				cqlNormDigest = sha256.Sum256(norm)
+				cqlNormLen = len(norm)
+				if len(tsBytes) == 8 {
+					cqlNormTS = append([]byte(nil), tsBytes...)
+				}
+				cqlAnsweredAt = integrations.AppClockNow(db, time.Now())
+				hasCQLNorm = true
 			}
-			cqlAnsweredAt = integrations.AppClockNow(db, time.Now())
-			hasCQLNorm = true
+		} else if op, okOp := parseLDAPBERRequestOp(liveRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
+			if norm, okL := normalizeLDAPMessageID(liveRaw); okL && len(norm) > 0 {
+				ldapNormDigest = sha256.Sum256(norm)
+				ldapNormLen = len(norm)
+				hasLDAPNorm = true
+			}
+		} else if norm, okB := normalizeBoltBookmarksForColdCache(liveRaw); okB && len(norm) > 0 {
+			boltNormDigest = sha256.Sum256(norm)
+			boltNormLen = len(norm)
+			hasBoltNorm = true
 		}
 	}
 	prepID, hasPrepID := extractCQLPreparedSelectResponseID(reqBuff, matched.Spec.GenericResponses)
@@ -1793,13 +2284,19 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 				mock:       matched,
 			})
 			sc.answeredOwnMocks = append(sc.answeredOwnMocks, genericAnsweredOwnEntry{
-				mock:          matched,
-				liveMock:      liveMock,
-				cqlNormDigest: cqlNormDigest,
-				cqlNormLen:    cqlNormLen,
-				cqlNormTS:     cqlNormTS,
-				cqlAnsweredAt: cqlAnsweredAt,
-				hasCQLNorm:    hasCQLNorm,
+				mock:           matched,
+				liveMock:       liveMock,
+				cqlNormDigest:  cqlNormDigest,
+				cqlNormLen:     cqlNormLen,
+				cqlNormTS:      cqlNormTS,
+				cqlAnsweredAt:  cqlAnsweredAt,
+				hasCQLNorm:     hasCQLNorm,
+				ldapNormDigest: ldapNormDigest,
+				ldapNormLen:    ldapNormLen,
+				hasLDAPNorm:    hasLDAPNorm,
+				boltNormDigest: boltNormDigest,
+				boltNormLen:    boltNormLen,
+				hasBoltNorm:    hasBoltNorm,
 			})
 			sc.answeredOwnCount++
 		}
@@ -1829,20 +2326,34 @@ func lookupAnsweredOwnLive(db integrations.MockMemDb, reqBuff [][]byte, reqKey u
 	}
 	// Compute SHA-256 digest outside locks.
 	digest, total := hashChunksSHA256(reqBuff)
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	sc := st.scopes[scopeKey]
-	if sc == nil || len(sc.answeredOwnLive) == 0 {
-		return nil, false
-	}
-	bucket := sc.answeredOwnLive[reqKey]
-	if len(bucket) == 0 {
-		return nil, false
-	}
-	for i := len(bucket) - 1; i >= 0; i-- {
-		if bucket[i].mock != nil && bucket[i].liveLen == total && bucket[i].liveDigest == digest {
-			return bucket[i].mock, true
+	findLocked := func() (*models.Mock, bool) {
+		sc := st.scopes[scopeKey]
+		if sc == nil || len(sc.answeredOwnLive) == 0 {
+			return nil, false
 		}
+		bucket := sc.answeredOwnLive[reqKey]
+		for i := len(bucket) - 1; i >= 0; i-- {
+			if bucket[i].mock != nil && bucket[i].liveLen == total && bucket[i].liveDigest == digest {
+				return bucket[i].mock, true
+			}
+		}
+		return nil, false
+	}
+	st.mu.Lock()
+	if m, ok := findLocked(); ok {
+		st.mu.Unlock()
+		return m, true
+	}
+	st.mu.Unlock()
+	if st.inFlightLiveTakes.Load() > 0 {
+		deadline := time.Now().Add(10 * time.Millisecond)
+		for st.inFlightLiveTakes.Load() > 0 && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		st.mu.Lock()
+		m, ok := findLocked()
+		st.mu.Unlock()
+		return m, ok
 	}
 	return nil, false
 }
@@ -2107,7 +2618,7 @@ func findNormalizedAnsweredOwnRead(db integrations.MockMemDb, reqBuff [][]byte, 
 		return nil, false
 	}
 	probe, ok := prepareNormalizedLiveReadProbe(reqBuff)
-	if !ok || (!probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm) {
+	if !ok || (!probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm) {
 		return nil, false
 	}
 	st, _, scopeKey, hasScope := getGenericDynamicEcho(db)
@@ -2129,6 +2640,14 @@ func findNormalizedAnsweredOwnRead(db integrations.MockMemDb, reqBuff [][]byte, 
 	if probe.hasCQLNorm && len(probe.cqlNorm) > 0 {
 		liveCQLDigest = sha256.Sum256(probe.cqlNorm)
 	}
+	var liveLDAPDigest [32]byte
+	if probe.hasLDAPNorm && len(probe.ldapNorm) > 0 {
+		liveLDAPDigest = sha256.Sum256(probe.ldapNorm)
+	}
+	var liveBoltDigest [32]byte
+	if probe.hasBoltNorm && len(probe.boltNorm) > 0 {
+		liveBoltDigest = sha256.Sum256(probe.boltNorm)
+	}
 	for i := len(entries) - 1; i >= 0; i-- {
 		entry := entries[i]
 		m := entry.mock
@@ -2146,11 +2665,16 @@ func findNormalizedAnsweredOwnRead(db integrations.MockMemDb, reqBuff [][]byte, 
 			if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, probe.cqlTS) {
 				tsOpts := baseOpts
 				tsOpts.RecordedAt = entry.cqlAnsweredAt
+				tsOpts = normalizeGenericClockOpts(tsOpts)
 				_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, probe.cqlTS, true, tsOpts)
 			}
 			if tsOK {
 				return m, true
 			}
+		} else if entry.hasLDAPNorm && probe.hasLDAPNorm && entry.ldapNormLen == len(probe.ldapNorm) && entry.ldapNormDigest == liveLDAPDigest {
+			return m, true
+		} else if entry.hasBoltNorm && probe.hasBoltNorm && entry.boltNormLen == len(probe.boltNorm) && entry.boltNormDigest == liveBoltDigest {
+			return m, true
 		}
 	}
 	return nil, false
@@ -2184,29 +2708,48 @@ func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, 
 			if entry.liveMock != nil {
 				orig = append(orig, m)
 				liveCands = append(liveCands, entry.liveMock)
-			} else if entry.hasCQLNorm {
+			} else if entry.hasCQLNorm || entry.hasLDAPNorm || entry.hasBoltNorm {
 				largeCQLEntries = append(largeCQLEntries, entry)
 			}
 		}
 	}
 	st.mu.Unlock()
 	if len(largeCQLEntries) > 0 {
-		if total := totalBytes(reqBuff); total > 4096 && total <= 64*1024 && looksLikeCQLQueryOrExecutePrefix(reqBuff) {
+		if total := totalBytes(reqBuff); total > 4096 && total <= 64*1024 {
 			liveRaw := joinChunksBounded(reqBuff, total)
-			if liveNorm, liveTS, ok := normalizeCQLForColdCache(liveRaw); ok && len(liveNorm) > 0 {
+			if looksLikeCQLQueryOrExecutePrefix(reqBuff) {
+				if liveNorm, liveTS, ok := normalizeCQLForColdCache(liveRaw); ok && len(liveNorm) > 0 {
+					liveDigest := sha256.Sum256(liveNorm)
+					for _, entry := range largeCQLEntries {
+						if !entry.hasCQLNorm || entry.cqlNormLen != len(liveNorm) || entry.cqlNormDigest != liveDigest {
+							continue
+						}
+						tsOK := len(entry.cqlNormTS) == len(liveTS)
+						if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, liveTS) {
+							tsOpts := baseOpts
+							tsOpts.RecordedAt = entry.cqlAnsweredAt
+							tsOpts = normalizeGenericClockOpts(tsOpts)
+							_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, liveTS, true, tsOpts)
+						}
+						if tsOK {
+							return entry.mock, genericDynamicMatchOutcome{index: 0}, true
+						}
+					}
+				}
+			} else if op, okOp := parseLDAPBERRequestOp(liveRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
+				if liveNorm, okL := normalizeLDAPMessageID(liveRaw); okL && len(liveNorm) > 0 {
+					liveDigest := sha256.Sum256(liveNorm)
+					for _, entry := range largeCQLEntries {
+						if entry.hasLDAPNorm && entry.ldapNormLen == len(liveNorm) && entry.ldapNormDigest == liveDigest {
+							return entry.mock, genericDynamicMatchOutcome{index: 0}, true
+						}
+					}
+				}
+			} else if liveNorm, okB := normalizeBoltBookmarksForColdCache(liveRaw); okB && len(liveNorm) > 0 {
 				liveDigest := sha256.Sum256(liveNorm)
 				for _, entry := range largeCQLEntries {
-					if entry.cqlNormLen != len(liveNorm) || entry.cqlNormDigest != liveDigest {
-						continue
-					}
-					tsOK := len(entry.cqlNormTS) == len(liveTS)
-					if tsOK && len(entry.cqlNormTS) == 8 && !bytes.Equal(entry.cqlNormTS, liveTS) {
-						tsOpts := baseOpts
-						tsOpts.RecordedAt = entry.cqlAnsweredAt
-						_, _, tsOK = isBinaryEpochWindowValid(entry.cqlNormTS, liveTS, true, tsOpts)
-					}
-					if tsOK {
-						return entry.mock, genericDynamicMatchOutcome{index: 0}, true
+					if entry.hasBoltNorm && entry.boltNormLen == len(liveNorm) && entry.boltNormDigest == liveDigest {
+						return entry.mock, genericDynamicMatchOutcome{index: 0, softBoltBookmarks: true}, true
 					}
 				}
 			}
@@ -2331,6 +2874,7 @@ func (s *genericDynamicEchoState) getOrPrepareCandidate(mock *models.Mock, epoch
 			if _, exists := s.parsed[mock]; !exists &&
 				len(s.parsed) < maxGenericDynamicParsedEntries &&
 				s.parsedBytes+prep.approxBytes <= maxGenericDynamicParsedBytes {
+				prep.owner = s
 				s.parsed[mock] = prep
 				s.parsedBytes += prep.approxBytes
 			}
@@ -2368,6 +2912,19 @@ func noteGenericDynamicIndexIncomplete(logger *zap.Logger, db integrations.MockM
 }
 
 func noteGenericDynamicValServe(logger *zap.Logger, db integrations.MockMemDb, mockName string, out genericDynamicMatchOutcome) {
+	if out.unclear {
+		field := out.unclearField
+		if field == "" {
+			field = "payload"
+		}
+		integrations.RecordUncertainAnswer(db, models.UncertainAnswerNotice{
+			Protocol: "generic",
+			Kind:     integrations.UncertainKindChangedValue,
+			MockName: mockName,
+			Field:    field,
+			Reason:   integrations.UncertainReasonChangingValue,
+		})
+	}
 	if logger == nil {
 		return
 	}
@@ -2441,36 +2998,50 @@ func noteGenericDynamicValServe(logger *zap.Logger, db integrations.MockMemDb, m
 }
 
 type genericDynamicFit struct {
-	idx                   int
-	mock                  *models.Mock
-	recPrep               *preparedGenericPayload
-	recPrefix             []byte
-	recTotal              int
-	recordedAt            time.Time
-	bindings              []genericDynamicBinding
-	usedDyn               bool
-	usedExistingBinding   bool
-	echoConflict          bool
-	usedArrayReorder      bool
-	isJSON                bool
-	anyUnclear            bool
-	softDateUnclear       bool
-	exactLiteral          bool
-	unclearCount          int
-	sameDistDateCount     int
-	diffBareDateCount     int
-	inboundKnownDateCount int
-	missedInboundDate     bool
-	equalLeafCount        int
-	alreadyServed         bool
-	unclearField          string
-	unclearReason         string
-	opaqueBinaryDiff      bool
-	cassExecDiff          bool
-	framedTextDiff        bool
-	oversizedBinary       bool
-	wholeBinaryMasked     bool
-	idMatchScore          int
+	idx                       int
+	mock                      *models.Mock
+	recPrep                   *preparedGenericPayload
+	recPrefix                 []byte
+	recTotal                  int
+	recordedAt                time.Time
+	bindings                  []genericDynamicBinding
+	usedDyn                   bool
+	usedExistingBinding       bool
+	echoConflict              bool
+	usedArrayReorder          bool
+	usedUnorderedList         bool
+	usedDynamicKeyRename      bool
+	nonDateAppMadeInt         bool
+	nonDateAppMadeStrHashes   []uint64
+	nonDateAppMadeOverflow    bool
+	unclearLeafHashes         []uint64
+	unclearLeafOverflow       bool
+	mostlyDiffLeafHashes      []uint64
+	mostlyDiffLeafOverflow    bool
+	isJSON                    bool
+	anyUnclear                bool
+	softDateUnclear           bool
+	softBoltBookmarks         bool
+	exactLiteral              bool
+	unclearCount              int
+	dynCount                  int
+	mostlyDiffTextCount       int
+	sameTemplateDiffDateCount int
+	sameDistDateCount         int
+	missedSameClockDist       bool
+	diffBareDateCount         int
+	inboundKnownDateCount     int
+	missedInboundDate         bool
+	equalLeafCount            int
+	alreadyServed             bool
+	unclearField              string
+	unclearReason             string
+	opaqueBinaryDiff          bool
+	cassExecDiff              bool
+	framedTextDiff            bool
+	oversizedBinary           bool
+	wholeBinaryMasked         bool
+	idMatchScore              int
 }
 
 func (f genericDynamicFit) isOpaqueBinaryDiff() bool {
@@ -2592,13 +3163,15 @@ func pickTieredGenericDynamicFit(cands []genericDynamicFit, liveBytes []byte, re
 			normalFits = append(normalFits, f)
 		}
 	}
-	// Tier 1: normal structured fits (DECISION-DATES-ORDER-1225 Version 3):
+	// Tier 1: normal structured fits:
 	//   1. fewer unclear leaves (dates fitting via equal or SameClockDistance
 	//      are NOT unclear),
-	//   2. more inbound-known date/time matches (live date stood in this test's
+	//   2. fewer mostly-different-text unclear leaves,
+	//   3. more same-template-with-different-embedded-dates matches,
+	//   4. more inbound-known date/time matches (live date stood in this test's
 	//      own request -> equal recording wins),
-	//   3. more non-date equal leaves (fitting dates do NOT count as equal leaves),
-	//   4. earliest unserved recording (!alreadyServed before alreadyServed),
+	//   5. more non-date equal leaves (fitting dates do NOT count as equal leaves),
+	//   6. earliest unserved recording (!alreadyServed before alreadyServed),
 	//      then highest protocol tie-back ID match score, then recorded order.
 	if len(normalFits) > 0 {
 		best := normalFits[0]
@@ -2607,8 +3180,14 @@ func pickTieredGenericDynamicFit(cands []genericDynamicFit, liveBytes []byte, re
 			switch {
 			case f.unclearCount != best.unclearCount:
 				better = f.unclearCount < best.unclearCount
+			case f.mostlyDiffTextCount != best.mostlyDiffTextCount:
+				better = f.mostlyDiffTextCount < best.mostlyDiffTextCount
+			case f.sameTemplateDiffDateCount != best.sameTemplateDiffDateCount:
+				better = f.sameTemplateDiffDateCount > best.sameTemplateDiffDateCount
 			case f.inboundKnownDateCount != best.inboundKnownDateCount:
 				better = f.inboundKnownDateCount > best.inboundKnownDateCount
+			case f.missedSameClockDist != best.missedSameClockDist:
+				better = !f.missedSameClockDist
 			case f.equalLeafCount != best.equalLeafCount:
 				better = f.equalLeafCount > best.equalLeafCount
 			case f.alreadyServed != best.alreadyServed:
@@ -2688,30 +3267,30 @@ func pickBestGenericDynamicFit(fits []genericDynamicFit, liveBytes []byte, reqBu
 // in app-minted, unclear, or reordered places) using baseOpts built ONCE at
 // call arrival and decoding liveBytes at most ONCE.
 func findDynamicValMatchOutcomeWithOpts(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger) genericDynamicMatchOutcome {
-	return findDynamicValMatchOutcomeInternalWithHintsServed(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true, false, false, nil, nil)
+	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true, false, false, nil, nil, nil)
 }
 
 func findDynamicValMatchOutcomeWithOptsServed(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, allowOutside bool, servedFn func(*models.Mock) bool) genericDynamicMatchOutcome {
-	return findDynamicValMatchOutcomeInternalWithHintsServed(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, !allowOutside, true, false, allowOutside, nil, servedFn)
+	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, !allowOutside, true, false, allowOutside, nil, servedFn, nil)
 }
 
-func findDynamicValMatchOutcomeWithOptsSkipping(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, allMasked bool, skipFn func(*models.Mock) bool) genericDynamicMatchOutcome {
-	return findDynamicValMatchOutcomeInternalWithHintsServed(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true, allMasked, false, skipFn, nil)
+func findDynamicValMatchOutcomeWithOptsSkippingBucket(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, allMasked bool, skipFn func(*models.Mock) bool, bucketHint *genericLeafIndexHint) genericDynamicMatchOutcome {
+	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true, allMasked, false, skipFn, nil, bucketHint)
 }
 
-func findDynamicValMatchOutcomeWithOptsSkippingServed(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, allMasked bool, skipFn func(*models.Mock) bool, servedFn func(*models.Mock) bool) genericDynamicMatchOutcome {
-	return findDynamicValMatchOutcomeInternalWithHintsServed(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true, allMasked, false, skipFn, servedFn)
+func findDynamicValMatchOutcomeWithOptsSkippingServedBucket(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, allMasked bool, skipFn func(*models.Mock) bool, servedFn func(*models.Mock) bool, bucketHint *genericLeafIndexHint) genericDynamicMatchOutcome {
+	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, true, true, allMasked, false, skipFn, servedFn, bucketHint)
 }
 
 func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear bool) genericDynamicMatchOutcome {
-	return findDynamicValMatchOutcomeInternalWithHintsServed(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, false, false, nil, nil)
+	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, false, false, nil, nil, nil)
 }
 
 func findDynamicValMatchOutcomeInternalSkipping(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear bool, skipFn func(*models.Mock) bool) genericDynamicMatchOutcome {
-	return findDynamicValMatchOutcomeInternalWithHintsServed(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, false, false, skipFn, nil)
+	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, false, false, skipFn, nil, nil)
 }
 
-func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear, allMasked, allowOutside bool, skipFn func(*models.Mock) bool, servedFn func(*models.Mock) bool) genericDynamicMatchOutcome {
+func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear, allMasked, allowOutside bool, skipFn func(*models.Mock) bool, servedFn func(*models.Mock) bool, bucketHint *genericLeafIndexHint) genericDynamicMatchOutcome {
 	none := genericDynamicMatchOutcome{index: -1}
 	if ctx != nil && ctx.Err() != nil {
 		return none
@@ -2782,15 +3361,60 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 	largeCandSet := len(tcsMocks) > 32
 	liveHasClockDate := livePrep != nil && reqBytesContainDateCandidate(livePrep.raw)
 
-	for idx, mock := range tcsMocks {
+	var snapIdx *genericBucketLeafIndex
+	var liveSignals liveLeafIndexSignals
+	leafIdxLoaded := false
+	leafIdxAttempted := false
+	scannedCount := 0
+	scannedOutOfOrder := false
+	var visited []bool
+
+	initLeafIdx := func(buildNow bool) {
+		if leafIdxLoaded || !largeCandSet || bucketHint == nil || liveOversized || livePrep == nil {
+			return
+		}
+		if !buildNow {
+			if bucketHint.getIfBuilt != nil {
+				snapIdx = bucketHint.getIfBuilt()
+			}
+		} else if !leafIdxAttempted {
+			leafIdxAttempted = true
+			if bucketHint.getOrBuild != nil {
+				snapIdx = bucketHint.getOrBuild(ctx)
+			}
+		}
+		if snapIdx != nil {
+			leafIdxLoaded = true
+			liveSignals = extractLiveLeafIndexSignals(livePrep, snapIdx, bucketHint.baseOffset, len(tcsMocks), baseOpts)
+		}
+	}
+	initLeafIdx(false)
+
+	canStopOrdered := func(first genericDynamicFit) bool {
+		dateSafeEarlyStop := !liveHasClockDate ||
+			first.exactLiteral ||
+			(!first.missedInboundDate && !first.missedSameClockDist &&
+				(!isSameCalendarDayUTC(first.recordedAt, baseOpts.Now) || first.diffBareDateCount == 0))
+		return !first.alreadyServed && dateSafeEarlyStop &&
+			!first.echoConflict && !first.isOpaqueBinaryDiff() && !first.isCassandraExecuteDiff() && !first.isFramedTextDiff() &&
+			(!liveHasBoundRef || first.usedExistingBinding) &&
+			(!liveHasTieID || first.idMatchScore >= liveMaxTieID)
+	}
+
+	var writeRandomCodeLookup func(fieldName, liveVal string, opts dynamicval.Options) bool
+	if livePrep != nil && !liveOversized {
+		writeRandomCodeLookup = newGenericWriteRandomCodeLookup(db, tcsMocks, echo, echoEpoch, livePrep)
+	}
+
+	evalCand := func(idx int, mock *models.Mock, allowOrderedStop, allowUnclearStop bool) (stop bool, aborted bool) {
 		if ctx != nil && ctx.Err() != nil {
-			return none
+			return false, true
 		}
 		if mock == nil || len(mock.Spec.GenericRequests) == 0 {
-			continue
+			return false, false
 		}
 		if skipFn != nil && skipFn(mock) {
-			continue
+			return false, false
 		}
 		if totalWork > maxGenericDynamicTotalNodes {
 			if len(orderedAppFits) == 0 && len(reorderedAppFits) == 0 && len(unclearFits) == 0 {
@@ -2804,17 +3428,16 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 					unclearReason: "work_limit_exceeded",
 				})
 			}
-			break
+			return true, false
 		}
+		scannedCount++
 
-		// Oversized path (> 2 MiB on either side): inspect bounded prefix
-		// without multi-MiB decode allocations; refuse only a proven
-		// difference found BEFORE the limit, else serve as verdictUnclear
-		// naming "size_limit_exceeded".
 		var recPrep *preparedGenericPayload
 		candLivePrep := livePrep
 		var candNoise *util.NoiseChecker
-		usedMasked := false
+		strippedWholePiece := false
+		usedInlineMasked := false
+		wholeMaskedFallback := false
 		wholeBinMasked := false
 		var mockNC *util.NoiseChecker
 		hasRedactedNoise := false
@@ -2839,6 +3462,9 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 			} else {
 				recPrefix, recTotal, decOK = recordedPayloadsPrefix(mock.Spec.GenericRequests, oversizedPrefixBytes)
 			}
+			if decOK {
+				recPrefix = trimIncompleteUTF8Tail(recPrefix, recTotal)
+			}
 			if !decOK {
 				unclearFits = append(unclearFits, genericDynamicFit{
 					idx:             idx,
@@ -2850,7 +3476,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 					unclearReason:   "decode_unclear",
 					oversizedBinary: true,
 				})
-				continue
+				return false, false
 			}
 			if liveOversizedPrep == nil {
 				lp := liveBytes
@@ -2864,14 +3490,12 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 			ovSess := newDynamicMatchSession(ctx, opts, matchEcho, scopeKey, matchHasScope)
 			v := matchOversizedPayloadsWithLive(ovSess, recPrefix, recTotal, liveOversizedPrep)
 			if ovSess.aborted {
-				return none
+				return false, true
 			}
 			totalWork += *ovSess.budget + 1
 			if v.isRefused() {
-				continue
+				return false, false
 			}
-			// Oversized binary fits always carry oversizedBinary=true so they
-			// rank AFTER every normal fit, ordered by prefix similarity and length.
 			isOversizedBin := !liveOversizedPrep.isText || !isUTF8TextPayload(recPrefix)
 			idScore := 0
 			if liveHasTieID {
@@ -2898,21 +3522,28 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 				oversizedBinary: isOversizedBin,
 				idMatchScore:    idScore,
 			})
-			continue
+			return false, false
 		}
 
 		if hasRedactedNoise {
 			nc := mockNC
 			wholeBinMasked = hasWholeMaskedBinaryPiece(mock.Spec.GenericRequests, nc)
-			if recUnmasked, liveUnmasked, hasWholeMasked, ok := stripMaskedPiecesForDynamicValWithNC(mock, nc, reqBuffs, liveBytes); ok {
+			// When joining the recorded pieces yields valid JSON on both sides,
+			// evaluate the full JSON with inline noise fallback instead of
+			// excising a marked piece so marked fields rank identically to
+			// unmarked ones.
+			joinedPrep := echo.getOrPrepareCandidate(mock, echoEpoch)
+			if joinedPrep != nil && joinedPrep.isJSON && (joinedPrep.jsonKind == 1 || joinedPrep.jsonKind == 2) &&
+				livePrep != nil && livePrep.isJSON && (livePrep.jsonKind == 1 || livePrep.jsonKind == 2) {
+				recPrep = joinedPrep
+				candNoise = nc
+				usedInlineMasked = true
+			} else if recUnmasked, liveUnmasked, hasWholeMasked, ok := stripMaskedPiecesForDynamicValWithNC(mock, nc, reqBuffs, liveBytes); ok {
 				recPrep = prepareGenericPayload(recUnmasked, false)
 				candLivePrep = prepareGenericPayload(liveUnmasked, true)
 				candNoise = nc
-				usedMasked = true
+				strippedWholePiece = true
 			} else if wholeBinMasked {
-				// All pieces are masked and at least one is a whole-masked
-				// binary piece: treat as Unclear and rank dead last so it
-				// never steals a normal match.
 				unclearFits = append(unclearFits, genericDynamicFit{
 					idx:               idx,
 					mock:              mock,
@@ -2923,9 +3554,45 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 					unclearReason:     "whole_masked_binary",
 					wholeBinaryMasked: true,
 				})
-				continue
+				return false, false
 			} else if hasWholeMasked {
-				if newSentRequest(reqBuffs).isRecordedMasked(mock.Spec.GenericRequests, nc) {
+				if !newSentRequest(reqBuffs).isRecordedMasked(mock.Spec.GenericRequests, nc) {
+					return false, false
+				}
+				if joinedPrep != nil && livePrep != nil && joinedPrep.isUTF8 && livePrep.isUTF8 {
+					recPrep = joinedPrep
+					candNoise = nc
+					usedInlineMasked = true
+					wholeMaskedFallback = true
+				} else {
+					unclearFits = append(unclearFits, genericDynamicFit{
+						idx:           idx,
+						mock:          mock,
+						recordedAt:    mock.Spec.ReqTimestampMock,
+						usedDyn:       true,
+						anyUnclear:    true,
+						unclearCount:  1,
+						unclearField:  "masked_piece",
+						unclearReason: "masked_variable_length",
+					})
+					return false, false
+				}
+			} else {
+				recPrep = joinedPrep
+				if recPrep == nil || livePrep == nil {
+					return false, false
+				}
+				candNoise = nc
+				usedInlineMasked = true
+			}
+		}
+		if recPrep == nil || len(recPrep.raw) == 0 {
+			return false, false
+		}
+		if candLivePrep.isJSON && recPrep.isJSON {
+			if candLivePrep.jsonKind != recPrep.jsonKind {
+				totalWork++
+				if wholeMaskedFallback && newSentRequest(reqBuffs).isRecordedMasked(mock.Spec.GenericRequests, mockNC) {
 					unclearFits = append(unclearFits, genericDynamicFit{
 						idx:           idx,
 						mock:          mock,
@@ -2937,23 +3604,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 						unclearReason: "masked_variable_length",
 					})
 				}
-				continue
-			} else {
-				recPrep = echo.getOrPrepareCandidate(mock, echoEpoch)
-				if recPrep == nil || livePrep == nil {
-					continue
-				}
-				candNoise = nc
-				usedMasked = true
-			}
-		}
-		if recPrep == nil || len(recPrep.raw) == 0 {
-			continue
-		}
-		if candLivePrep.isJSON && recPrep.isJSON {
-			if candLivePrep.jsonKind != recPrep.jsonKind {
-				totalWork++
-				continue
+				return false, false
 			}
 			if candLivePrep.jsonLen != recPrep.jsonLen {
 				bothDateArr := candLivePrep.jsonKind == 2 &&
@@ -2961,26 +3612,50 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 					(recPrep.jsonLen == 5 || recPrep.jsonLen == 6 || recPrep.jsonLen == 7)
 				if !bothDateArr {
 					totalWork++
-					continue
+					if wholeMaskedFallback && newSentRequest(reqBuffs).isRecordedMasked(mock.Spec.GenericRequests, mockNC) {
+						unclearFits = append(unclearFits, genericDynamicFit{
+							idx:           idx,
+							mock:          mock,
+							recordedAt:    mock.Spec.ReqTimestampMock,
+							usedDyn:       true,
+							anyUnclear:    true,
+							unclearCount:  1,
+							unclearField:  "masked_piece",
+							unclearReason: "masked_variable_length",
+						})
+					}
+					return false, false
 				}
 			}
 		}
 		opts := baseOpts
 		opts.RecordedAt = mock.Spec.ReqTimestampMock
-		res := matchGenericDynamicPreparedWithArraysNoise(ctx, recPrep, candLivePrep, opts, matchEcho, scopeKey, matchHasScope, true, candNoise, &totalWork)
+		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, candLivePrep, opts, matchEcho, scopeKey, matchHasScope, true, candNoise, writeRandomCodeLookup, &totalWork)
 		if res.aborted {
-			return none
+			return false, true
 		}
 		if !res.matched {
-			continue
+			if wholeMaskedFallback && newSentRequest(reqBuffs).isRecordedMasked(mock.Spec.GenericRequests, mockNC) {
+				unclearFits = append(unclearFits, genericDynamicFit{
+					idx:           idx,
+					mock:          mock,
+					recordedAt:    mock.Spec.ReqTimestampMock,
+					usedDyn:       true,
+					anyUnclear:    true,
+					unclearCount:  1,
+					unclearField:  "masked_piece",
+					unclearReason: "masked_variable_length",
+				})
+			}
+			return false, false
 		}
-		anyUnclear := res.anyUnclear || usedMasked
+		anyUnclear := res.anyUnclear || strippedWholePiece
 		unclearField := res.unclearField
 		unclearReason := res.unclearReason
 		if wholeBinMasked {
 			unclearField = "masked_binary"
 			unclearReason = "whole_masked_binary"
-		} else if usedMasked && unclearReason == "" {
+		} else if strippedWholePiece && unclearReason == "" {
 			unclearField = "masked_piece"
 			unclearReason = "masked_and_dynamic"
 		}
@@ -2989,38 +3664,51 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 			idScore = fitIDMatchScore(recPrep.raw, liveRawForID)
 		}
 		fitUnclearCount := res.unclearCount
-		if usedMasked {
+		if strippedWholePiece {
 			fitUnclearCount++
 		}
 		fit := genericDynamicFit{
-			idx:                   idx,
-			mock:                  mock,
-			recPrep:               recPrep,
-			recTotal:              len(recPrep.raw),
-			recordedAt:            mock.Spec.ReqTimestampMock,
-			bindings:              res.bindings,
-			usedDyn:               res.usedDyn,
-			usedExistingBinding:   res.usedExistingBinding,
-			echoConflict:          res.echoConflict,
-			usedArrayReorder:      res.usedArrayReorder,
-			isJSON:                res.isJSON,
-			anyUnclear:            anyUnclear,
-			softDateUnclear:       res.softDateUnclear,
-			exactLiteral:          res.exactLiteral,
-			unclearCount:          fitUnclearCount,
-			sameDistDateCount:     res.sameDistDateCount,
-			diffBareDateCount:     res.diffBareDateCount,
-			inboundKnownDateCount: res.inboundKnownDateCount,
-			missedInboundDate:     res.missedInboundDate,
-			equalLeafCount:        res.equalLeafCount,
-			alreadyServed:         servedFn != nil && servedFn(mock),
-			unclearField:          unclearField,
-			unclearReason:         unclearReason,
-			opaqueBinaryDiff:      res.opaqueBinaryDiff,
-			cassExecDiff:          res.cassExecDiff,
-			framedTextDiff:        res.framedTextDiff,
-			wholeBinaryMasked:     wholeBinMasked,
-			idMatchScore:          idScore,
+			idx:                       idx,
+			mock:                      mock,
+			recPrep:                   recPrep,
+			recTotal:                  len(recPrep.raw),
+			recordedAt:                mock.Spec.ReqTimestampMock,
+			bindings:                  res.bindings,
+			usedDyn:                   res.usedDyn,
+			usedExistingBinding:       res.usedExistingBinding,
+			echoConflict:              res.echoConflict,
+			usedArrayReorder:          res.usedArrayReorder,
+			usedUnorderedList:         res.usedUnorderedList,
+			usedDynamicKeyRename:      res.usedDynamicKeyRename,
+			nonDateAppMadeInt:         res.nonDateAppMadeInt,
+			nonDateAppMadeStrHashes:   res.nonDateAppMadeStrHashes,
+			nonDateAppMadeOverflow:    res.nonDateAppMadeOverflow,
+			unclearLeafHashes:         res.unclearLeafHashes,
+			unclearLeafOverflow:       res.unclearLeafOverflow || strippedWholePiece || usedInlineMasked,
+			mostlyDiffLeafHashes:      res.mostlyDiffLeafHashes,
+			mostlyDiffLeafOverflow:    res.mostlyDiffLeafOverflow || strippedWholePiece || usedInlineMasked,
+			isJSON:                    res.isJSON,
+			anyUnclear:                anyUnclear,
+			softDateUnclear:           res.softDateUnclear,
+			softBoltBookmarks:         res.softBoltBookmarks,
+			exactLiteral:              res.exactLiteral,
+			unclearCount:              fitUnclearCount,
+			mostlyDiffTextCount:       res.mostlyDiffTextCount,
+			sameTemplateDiffDateCount: res.sameTemplateDiffDateCount,
+			sameDistDateCount:         res.sameDistDateCount,
+			missedSameClockDist:       res.missedSameClockDist,
+			diffBareDateCount:         res.diffBareDateCount,
+			inboundKnownDateCount:     res.inboundKnownDateCount,
+			missedInboundDate:         res.missedInboundDate,
+			equalLeafCount:            res.equalLeafCount,
+			alreadyServed:             servedFn != nil && servedFn(mock),
+			unclearField:              unclearField,
+			unclearReason:             unclearReason,
+			opaqueBinaryDiff:          res.opaqueBinaryDiff,
+			cassExecDiff:              res.cassExecDiff,
+			framedTextDiff:            res.framedTextDiff,
+			wholeBinaryMasked:         wholeBinMasked,
+			idMatchScore:              idScore,
 		}
 		if anyUnclear {
 			unclearFits = append(unclearFits, fit)
@@ -3029,25 +3717,116 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 		} else {
 			orderedAppFits = append(orderedAppFits, fit)
 		}
-		// In large (>32) sets, stop once the first orderedAppFit is provably
-		// unbeatable (Tier 1 normal fit, no echo conflict, satisfies any live
-		// scope binding reference, attains maximum live tie-back ID score, and
-		// under Version 3 cannot be outranked by a later date candidate).
-		// Small sets (<=32) always scan all candidates so lookAlike notices
-		// reflect every fitting recording.
-		if largeCandSet && len(orderedAppFits) >= 1 {
-			first := orderedAppFits[0]
-			dateSafeEarlyStop := !liveHasClockDate ||
-				first.exactLiteral ||
-				(!first.missedInboundDate &&
-					(!isSameCalendarDayUTC(first.recordedAt, baseOpts.Now) || first.diffBareDateCount == 0))
-			if !first.alreadyServed && dateSafeEarlyStop &&
-				!first.echoConflict && !first.isOpaqueBinaryDiff() && !first.isCassandraExecuteDiff() && !first.isFramedTextDiff() &&
-				(!liveHasBoundRef || first.usedExistingBinding) &&
-				(!liveHasTieID || first.idMatchScore >= liveMaxTieID) {
-				break
+		if largeCandSet && allowOrderedStop && len(orderedAppFits) >= 1 && canStopOrdered(orderedAppFits[0]) {
+			return true, false
+		}
+		if largeCandSet && allowUnclearStop && allowUnclear && len(orderedAppFits) == 0 && len(reorderedAppFits) == 0 && len(unclearFits) >= 1 {
+			firstSkippedFreeText := useEcho && matchEcho != nil && matchHasScope &&
+				unclearFits[0].unclearReason == "free_text_body" &&
+				unclearFits[0].mock != nil &&
+				matchEcho.isSkippedFreeText(scopeKey, matchHasScope, unclearFits[0].mock.Name)
+			if !firstSkippedFreeText && isTier1UnclearFitProvablyUnbeatable(unclearFits[0], snapIdx, liveSignals, liveHasClockDate, liveHasBoundRef, liveHasTieID, liveMaxTieID, baseOpts.Now) {
+				return true, false
 			}
 		}
+		return false, false
+	}
+
+	runPrioritized := func() (stopped bool, aborted bool) {
+		if !leafIdxLoaded || len(liveSignals.prioritizedIndices) == 0 {
+			return false, false
+		}
+		if visited == nil {
+			visited = make([]bool, len(tcsMocks))
+		}
+		scannedOutOfOrder = true
+		for _, pIdx := range liveSignals.prioritizedIndices {
+			if pIdx < 0 || pIdx >= len(tcsMocks) || visited[pIdx] {
+				continue
+			}
+			visited[pIdx] = true
+			stop, ab := evalCand(pIdx, tcsMocks[pIdx], liveSignals.prioritizedSafe, false)
+			if ab {
+				return false, true
+			}
+			if stop {
+				return true, false
+			}
+		}
+		return false, false
+	}
+
+	stoppedEarly := false
+	if leafIdxLoaded && len(liveSignals.prioritizedIndices) > 0 {
+		stop, ab := runPrioritized()
+		if ab {
+			return none
+		}
+		stoppedEarly = stop
+	}
+
+	if !stoppedEarly {
+		for idx, mock := range tcsMocks {
+			if visited != nil && visited[idx] {
+				continue
+			}
+			if visited != nil {
+				visited[idx] = true
+			}
+			stop, ab := evalCand(idx, mock, !scannedOutOfOrder, !scannedOutOfOrder)
+			if ab {
+				return none
+			}
+			if stop {
+				break
+			}
+			if largeCandSet && !leafIdxLoaded && !leafIdxAttempted && len(orderedAppFits) == 0 && scannedCount >= genericLeafIndexLazyScanThreshold {
+				initLeafIdx(true)
+				if ctx != nil && ctx.Err() != nil {
+					return none
+				}
+				if leafIdxLoaded {
+					firstSkippedFreeText := useEcho && matchEcho != nil && matchHasScope &&
+						len(unclearFits) >= 1 &&
+						unclearFits[0].unclearReason == "free_text_body" &&
+						unclearFits[0].mock != nil &&
+						matchEcho.isSkippedFreeText(scopeKey, matchHasScope, unclearFits[0].mock.Name)
+					if !scannedOutOfOrder && allowUnclear && len(orderedAppFits) == 0 && len(reorderedAppFits) == 0 && len(unclearFits) >= 1 &&
+						!firstSkippedFreeText &&
+						isTier1UnclearFitProvablyUnbeatable(unclearFits[0], snapIdx, liveSignals, liveHasClockDate, liveHasBoundRef, liveHasTieID, liveMaxTieID, baseOpts.Now) {
+						break
+					}
+					if len(liveSignals.prioritizedIndices) > 0 {
+						if visited == nil {
+							visited = make([]bool, len(tcsMocks))
+							for j := 0; j <= idx; j++ {
+								visited[j] = true
+							}
+						}
+						pStop, pAb := runPrioritized()
+						if pAb {
+							return none
+						}
+						if pStop {
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if scannedOutOfOrder {
+		sortByIdx := func(s []genericDynamicFit) {
+			if len(s) > 1 {
+				slices.SortFunc(s, func(a, b genericDynamicFit) int {
+					return a.idx - b.idx
+				})
+			}
+		}
+		sortByIdx(orderedAppFits)
+		sortByIdx(reorderedAppFits)
+		sortByIdx(unclearFits)
 	}
 
 	// Exact-array-order fits always outrank unordered-array fits so an
@@ -3059,17 +3838,18 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 	if len(pickAppFits) == 1 {
 		f := pickAppFits[0]
 		return genericDynamicMatchOutcome{
-			index:           f.idx,
-			bindings:        f.bindings,
-			echoEpoch:       echoEpoch,
-			scopeKey:        scopeKey,
-			hasScope:        hasScope,
-			unclear:         f.softDateUnclear,
-			softDateUnclear: f.softDateUnclear,
-			exactLiteral:    f.exactLiteral,
-			hasSameDistDate: f.sameDistDateCount > 0,
-			unclearField:    f.unclearField,
-			unclearReason:   f.unclearReason,
+			index:             f.idx,
+			bindings:          f.bindings,
+			echoEpoch:         echoEpoch,
+			scopeKey:          scopeKey,
+			hasScope:          hasScope,
+			unclear:           f.softDateUnclear || f.softBoltBookmarks,
+			softDateUnclear:   f.softDateUnclear,
+			softBoltBookmarks: f.softBoltBookmarks,
+			exactLiteral:      f.exactLiteral,
+			hasSameDistDate:   f.sameDistDateCount > 0,
+			unclearField:      f.unclearField,
+			unclearReason:     f.unclearReason,
 		}
 	}
 	rankLiveBytes := liveBytes
@@ -3087,24 +3867,42 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 			return none
 		}
 		return genericDynamicMatchOutcome{
-			index:           f.idx,
-			bindings:        f.bindings,
-			echoEpoch:       echoEpoch,
-			scopeKey:        scopeKey,
-			hasScope:        hasScope,
-			unclear:         f.softDateUnclear,
-			softDateUnclear: f.softDateUnclear,
-			exactLiteral:    f.exactLiteral,
-			hasSameDistDate: f.sameDistDateCount > 0,
-			unclearField:    f.unclearField,
-			unclearReason:   f.unclearReason,
-			lookAlike:       true,
+			index:             f.idx,
+			bindings:          f.bindings,
+			echoEpoch:         echoEpoch,
+			scopeKey:          scopeKey,
+			hasScope:          hasScope,
+			unclear:           f.softDateUnclear || f.softBoltBookmarks,
+			softDateUnclear:   f.softDateUnclear,
+			softBoltBookmarks: f.softBoltBookmarks,
+			exactLiteral:      f.exactLiteral,
+			hasSameDistDate:   f.sameDistDateCount > 0,
+			unclearField:      f.unclearField,
+			unclearReason:     f.unclearReason,
+			lookAlike:         true,
 		}
 	}
 	if !allowUnclear {
 		return none
 	}
 	if len(unclearFits) >= 1 {
+		// If an earlier call on this same topic/destination was refused while
+		// walking a free-text sequence, skip the passed-over recording(s) for
+		// unclear free-text positional fallback so subsequent calls stay aligned
+		// instead of shifting by one.
+		candUnclear := unclearFits
+		if useEcho && matchEcho != nil && matchHasScope {
+			var filtered []genericDynamicFit
+			for _, uf := range unclearFits {
+				if uf.unclearReason == "free_text_body" && uf.mock != nil && matchEcho.isSkippedFreeText(scopeKey, matchHasScope, uf.mock.Name) {
+					continue
+				}
+				filtered = append(filtered, uf)
+			}
+			if len(filtered) > 0 {
+				candUnclear = filtered
+			}
+		}
 		// Look-alike rule: one or more unused recordings differing only at
 		// app-made, unclear, or reordered places are served in recorded order
 		// (with any already-bound pair winning over recorded order, structured
@@ -3112,7 +3910,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 		// binary_frame_diff, cassandra_execute_diff ranked by similarity with
 		// no floor, and opaque binary_frame_diff ranked by v3.13.23 binary
 		// similarity with the 0.4 floor) and one Info notice per set.
-		f, ok := pickBestGenericDynamicFit(unclearFits, rankLiveBytes, reqBuffs)
+		f, ok := pickBestGenericDynamicFit(candUnclear, rankLiveBytes, reqBuffs)
 		if !ok {
 			return none
 		}
@@ -3126,7 +3924,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServed(ctx context.Context, tcsM
 			exactLiteral:  f.exactLiteral,
 			unclearField:  f.unclearField,
 			unclearReason: f.unclearReason,
-			lookAlike:     len(unclearFits) > 1,
+			lookAlike:     len(candUnclear) > 1,
 		}
 	}
 	return none
@@ -3349,7 +4147,32 @@ type preparedOversizedPrefix struct {
 	binObj     int
 }
 
+// trimIncompleteUTF8Tail drops up to 3 trailing bytes of a multi-byte UTF-8
+// character split at a prefix cut boundary (when total > len(b)) so a truncated
+// UTF-8 document is never misclassified as binary.
+func trimIncompleteUTF8Tail(b []byte, total int) []byte {
+	if total <= len(b) || len(b) == 0 {
+		return b
+	}
+	for drop := 0; drop < 3 && len(b) > 0; drop++ {
+		r, size := utf8.DecodeLastRune(b)
+		if r != utf8.RuneError || size != 1 {
+			break
+		}
+		last := b[len(b)-1]
+		if last < 0x80 {
+			break
+		}
+		b = b[:len(b)-1]
+		if last >= 0xc0 {
+			break
+		}
+	}
+	return b
+}
+
 func prepareOversizedPrefix(prefix []byte, total int) *preparedOversizedPrefix {
+	prefix = trimIncompleteUTF8Tail(prefix, total)
 	p := &preparedOversizedPrefix{
 		raw:        prefix,
 		total:      total,
@@ -3454,6 +4277,7 @@ func matchOversizedPayloadsWithLive(sess *dynamicMatchSession, recPrefix []byte,
 		return sess.markUnclear("payload", "size_limit_exceeded")
 	}
 
+	recPrefix = trimIncompleteUTF8Tail(recPrefix, recTotal)
 	rIsText := isUTF8TextPayload(recPrefix)
 	lIsText := livePrep.isText
 	// Refuse text vs binary on oversized payloads (unless both carry the
@@ -3565,7 +4389,7 @@ func judgeMockRefusedByClosedList(ctx context.Context, mockDb integrations.MockM
 	if ctx != nil && ctx.Err() != nil {
 		return true
 	}
-	echo, _, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
+	echo, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
 	opts := baseOpts
 	opts.RecordedAt = mock.Spec.ReqTimestampMock
 	total := totalBytes(reqBuff)
@@ -3588,7 +4412,7 @@ func judgeMockRefusedByClosedList(ctx context.Context, mockDb integrations.MockM
 		if total <= maxGenericDynamicValBytes {
 			liveBytes := joinChunksBounded(reqBuff, total)
 			if recUnmasked, liveUnmasked, _, ok := stripMaskedPiecesForDynamicVal(mock, reqBuff, liveBytes); ok {
-				return judgeGenericPairWithScope(ctx, recUnmasked, liveUnmasked, opts, echo, scopeKey, hasScope, nc).isRefused()
+				return judgeGenericPairWithScopeAndDB(ctx, mockDb, recUnmasked, liveUnmasked, opts, echo, echoEpoch, scopeKey, hasScope, nc).isRefused()
 			}
 			if newSentRequest(reqBuff).isRecordedMasked(mock.Spec.GenericRequests, nc) {
 				return false
@@ -3609,17 +4433,21 @@ func judgeMockRefusedByClosedList(ctx context.Context, mockDb integrations.MockM
 		return true
 	}
 	liveRaw := joinChunksBounded(reqBuff, total)
-	return judgeGenericPairWithScope(ctx, recRaw, liveRaw, opts, echo, scopeKey, hasScope, nc).isRefused()
+	return judgeGenericPairWithScopeAndDB(ctx, mockDb, recRaw, liveRaw, opts, echo, echoEpoch, scopeKey, hasScope, nc).isRefused()
 }
 
 // judgeGenericPair judges a recorded/live raw byte pair through the closed-list
 // generic verdict engine. Returns verdictSame, verdictAppMade, verdictUnclear,
 // or verdictDifferent(reason, place).
 func judgeGenericPair(ctx context.Context, recRaw, liveRaw []byte, opts dynamicval.Options) genericMatchVerdict {
-	return judgeGenericPairWithScope(ctx, recRaw, liveRaw, opts, nil, genericDynamicScopeKey{}, false, nil)
+	return judgeGenericPairWithScopeAndDB(ctx, nil, recRaw, liveRaw, opts, nil, 0, genericDynamicScopeKey{}, false, nil)
 }
 
 func judgeGenericPairWithScope(ctx context.Context, recRaw, liveRaw []byte, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, nc *util.NoiseChecker) genericMatchVerdict {
+	return judgeGenericPairWithScopeAndDB(ctx, nil, recRaw, liveRaw, opts, echo, 0, scopeKey, hasScope, nc)
+}
+
+func judgeGenericPairWithScopeAndDB(ctx context.Context, db integrations.MockMemDb, recRaw, liveRaw []byte, opts dynamicval.Options, echo *genericDynamicEchoState, echoEpoch uint64, scopeKey genericDynamicScopeKey, hasScope bool, nc *util.NoiseChecker) genericMatchVerdict {
 	if ctx != nil && ctx.Err() != nil {
 		return genericMatchVerdict{}
 	}
@@ -3640,7 +4468,11 @@ func judgeGenericPairWithScope(ctx context.Context, recRaw, liveRaw []byte, opts
 	}
 	recPrep := prepareGenericPayload(recRaw, false)
 	livePrep := getOrPrepareLivePayload(ctx, liveRaw)
-	res := matchGenericDynamicPreparedWithArraysNoise(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, nc, nil)
+	var writeLookup func(fieldName, liveVal string, opts dynamicval.Options) bool
+	if db != nil && livePrep != nil {
+		writeLookup = newGenericWriteRandomCodeLookup(db, nil, echo, echoEpoch, livePrep)
+	}
+	res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, nc, writeLookup, nil)
 	return res.verdict
 }
 
@@ -3701,70 +4533,109 @@ func exceedsBase64DecodedLimit(data string, remain int) bool {
 }
 
 type dynamicMatchResult struct {
-	matched               bool
-	aborted               bool
-	verdict               genericMatchVerdict
-	bindings              []genericDynamicBinding
-	usedDyn               bool
-	usedExistingBinding   bool
-	echoConflict          bool
-	usedArrayReorder      bool
-	isJSON                bool
-	anyUnclear            bool
-	softDateUnclear       bool
-	exactLiteral          bool
-	unclearCount          int
-	sameDistDateCount     int
-	diffBareDateCount     int
-	inboundKnownDateCount int
-	missedInboundDate     bool
-	equalLeafCount        int
-	unclearField          string
-	unclearReason         string
-	opaqueBinaryDiff      bool
-	cassExecDiff          bool
-	framedTextDiff        bool
+	matched                   bool
+	aborted                   bool
+	verdict                   genericMatchVerdict
+	bindings                  []genericDynamicBinding
+	usedDyn                   bool
+	usedExistingBinding       bool
+	echoConflict              bool
+	usedArrayReorder          bool
+	usedUnorderedList         bool
+	usedDynamicKeyRename      bool
+	nonDateAppMadeInt         bool
+	nonDateAppMadeStrHashes   []uint64
+	nonDateAppMadeOverflow    bool
+	unclearLeafHashes         []uint64
+	unclearLeafOverflow       bool
+	mostlyDiffLeafHashes      []uint64
+	mostlyDiffLeafOverflow    bool
+	isJSON                    bool
+	anyUnclear                bool
+	softDateUnclear           bool
+	softBoltBookmarks         bool
+	exactLiteral              bool
+	unclearCount              int
+	dynCount                  int
+	mostlyDiffTextCount       int
+	sameTemplateDiffDateCount int
+	sameDistDateCount         int
+	missedSameClockDist       bool
+	diffBareDateCount         int
+	inboundKnownDateCount     int
+	missedInboundDate         bool
+	equalLeafCount            int
+	unclearField              string
+	unclearReason             string
+	opaqueBinaryDiff          bool
+	cassExecDiff              bool
+	framedTextDiff            bool
 }
 
 type dynamicMatchSession struct {
-	ctx                   context.Context
-	opts                  dynamicval.Options
-	echo                  *genericDynamicEchoState
-	scopeKey              genericDynamicScopeKey
-	hasScope              bool
-	local                 map[string]string
-	localRev              map[string]string
-	bindings              []genericDynamicBinding
-	usedDyn               bool
-	usedExistingBinding   bool
-	echoConflict          bool
-	aborted               bool
-	dynCount              int
-	anyUnclear            bool
-	softDateUnclear       bool
-	unclearCount          int
-	sameDistDateCount     int
-	diffBareDateCount     int
-	inboundKnownDateCount int
-	missedInboundDate     bool
-	equalLeafCount        int
-	usedArrayReorder      bool
-	allowUnorderedArrays  bool
-	unclearField          string
-	unclearReason         string
-	opaqueBinaryDiff      bool
-	cassExecDiff          bool
-	framedTextDiff        bool
-	budget                *int
-	embeddedJSONDepth     int
-	noiseChecker          *util.NoiseChecker
+	ctx                       context.Context
+	opts                      dynamicval.Options
+	echo                      *genericDynamicEchoState
+	scopeKey                  genericDynamicScopeKey
+	hasScope                  bool
+	local                     map[string]string
+	localRev                  map[string]string
+	bindings                  []genericDynamicBinding
+	usedDyn                   bool
+	usedExistingBinding       bool
+	echoConflict              bool
+	aborted                   bool
+	dynCount                  int
+	anyUnclear                bool
+	softDateUnclear           bool
+	softBoltBookmarks         bool
+	unclearCount              int
+	mostlyDiffTextCount       int
+	sameTemplateDiffDateCount int
+	sameDistDateCount         int
+	missedSameClockDist       bool
+	diffBareDateCount         int
+	inboundKnownDateCount     int
+	missedInboundDate         bool
+	equalLeafCount            int
+	usedArrayReorder          bool
+	usedUnorderedList         bool
+	usedDynamicKeyRename      bool
+	nonDateAppMadeInt         bool
+	nonDateAppMadeStrHashes   []uint64
+	nonDateAppMadeOverflow    bool
+	unclearLeafHashes         []uint64
+	unclearLeafOverflow       bool
+	mostlyDiffLeafHashes      []uint64
+	mostlyDiffLeafOverflow    bool
+	allowUnorderedArrays      bool
+	unclearField              string
+	unclearReason             string
+	opaqueBinaryDiff          bool
+	cassExecDiff              bool
+	framedTextDiff            bool
+	budget                    *int
+	embeddedJSONDepth         int
+	noiseChecker              *util.NoiseChecker
+	strictWriteCommand        bool
+	writeRandomCodeLookup     func(fieldName, liveVal string, opts dynamicval.Options) bool
+}
+
+func normalizeGenericClockOpts(opts dynamicval.Options) dynamicval.Options {
+	if !opts.RecordedAt.IsZero() {
+		if opts.Now.IsZero() {
+			opts.Now = time.Now().UTC()
+		}
+		opts.RecordedAt = opts.RecordedAt.In(opts.Now.Location())
+	}
+	return opts
 }
 
 func newDynamicMatchSession(ctx context.Context, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool) *dynamicMatchSession {
 	used := 0
 	return &dynamicMatchSession{
 		ctx:                  ctx,
-		opts:                 opts,
+		opts:                 normalizeGenericClockOpts(opts),
 		echo:                 echo,
 		scopeKey:             scopeKey,
 		hasScope:             hasScope,
@@ -3775,37 +4646,52 @@ func newDynamicMatchSession(ctx context.Context, opts dynamicval.Options, echo *
 
 func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 	return &dynamicMatchSession{
-		ctx:                   s.ctx,
-		opts:                  s.opts,
-		echo:                  s.echo,
-		scopeKey:              s.scopeKey,
-		hasScope:              s.hasScope,
-		local:                 cloneStringMap(s.local),
-		localRev:              cloneStringMap(s.localRev),
-		bindings:              append([]genericDynamicBinding(nil), s.bindings...),
-		usedDyn:               s.usedDyn,
-		usedExistingBinding:   s.usedExistingBinding,
-		echoConflict:          s.echoConflict,
-		aborted:               s.aborted,
-		dynCount:              s.dynCount,
-		anyUnclear:            s.anyUnclear,
-		softDateUnclear:       s.softDateUnclear,
-		unclearCount:          s.unclearCount,
-		sameDistDateCount:     s.sameDistDateCount,
-		diffBareDateCount:     s.diffBareDateCount,
-		inboundKnownDateCount: s.inboundKnownDateCount,
-		missedInboundDate:     s.missedInboundDate,
-		equalLeafCount:        s.equalLeafCount,
-		usedArrayReorder:      s.usedArrayReorder,
-		allowUnorderedArrays:  s.allowUnorderedArrays,
-		unclearField:          s.unclearField,
-		unclearReason:         s.unclearReason,
-		opaqueBinaryDiff:      s.opaqueBinaryDiff,
-		cassExecDiff:          s.cassExecDiff,
-		framedTextDiff:        s.framedTextDiff,
-		budget:                s.budget,
-		embeddedJSONDepth:     s.embeddedJSONDepth,
-		noiseChecker:          s.noiseChecker,
+		ctx:                       s.ctx,
+		opts:                      s.opts,
+		echo:                      s.echo,
+		scopeKey:                  s.scopeKey,
+		hasScope:                  s.hasScope,
+		local:                     cloneStringMap(s.local),
+		localRev:                  cloneStringMap(s.localRev),
+		bindings:                  append([]genericDynamicBinding(nil), s.bindings...),
+		usedDyn:                   s.usedDyn,
+		usedExistingBinding:       s.usedExistingBinding,
+		echoConflict:              s.echoConflict,
+		aborted:                   s.aborted,
+		dynCount:                  s.dynCount,
+		anyUnclear:                s.anyUnclear,
+		softDateUnclear:           s.softDateUnclear,
+		softBoltBookmarks:         s.softBoltBookmarks,
+		unclearCount:              s.unclearCount,
+		mostlyDiffTextCount:       s.mostlyDiffTextCount,
+		sameTemplateDiffDateCount: s.sameTemplateDiffDateCount,
+		sameDistDateCount:         s.sameDistDateCount,
+		missedSameClockDist:       s.missedSameClockDist,
+		diffBareDateCount:         s.diffBareDateCount,
+		inboundKnownDateCount:     s.inboundKnownDateCount,
+		missedInboundDate:         s.missedInboundDate,
+		equalLeafCount:            s.equalLeafCount,
+		usedArrayReorder:          s.usedArrayReorder,
+		usedUnorderedList:         s.usedUnorderedList,
+		usedDynamicKeyRename:      s.usedDynamicKeyRename,
+		nonDateAppMadeInt:         s.nonDateAppMadeInt,
+		nonDateAppMadeStrHashes:   append([]uint64(nil), s.nonDateAppMadeStrHashes...),
+		nonDateAppMadeOverflow:    s.nonDateAppMadeOverflow,
+		unclearLeafHashes:         append([]uint64(nil), s.unclearLeafHashes...),
+		unclearLeafOverflow:       s.unclearLeafOverflow,
+		mostlyDiffLeafHashes:      append([]uint64(nil), s.mostlyDiffLeafHashes...),
+		mostlyDiffLeafOverflow:    s.mostlyDiffLeafOverflow,
+		allowUnorderedArrays:      s.allowUnorderedArrays,
+		unclearField:              s.unclearField,
+		unclearReason:             s.unclearReason,
+		opaqueBinaryDiff:          s.opaqueBinaryDiff,
+		cassExecDiff:              s.cassExecDiff,
+		framedTextDiff:            s.framedTextDiff,
+		budget:                    s.budget,
+		embeddedJSONDepth:         s.embeddedJSONDepth,
+		noiseChecker:              s.noiseChecker,
+		strictWriteCommand:        s.strictWriteCommand,
+		writeRandomCodeLookup:     s.writeRandomCodeLookup,
 	}
 }
 
@@ -3820,13 +4706,26 @@ func (s *dynamicMatchSession) adopt(other *dynamicMatchSession) {
 	s.dynCount = other.dynCount
 	s.anyUnclear = other.anyUnclear
 	s.softDateUnclear = other.softDateUnclear
+	s.softBoltBookmarks = other.softBoltBookmarks
 	s.unclearCount = other.unclearCount
+	s.mostlyDiffTextCount = other.mostlyDiffTextCount
+	s.sameTemplateDiffDateCount = other.sameTemplateDiffDateCount
 	s.sameDistDateCount = other.sameDistDateCount
+	s.missedSameClockDist = other.missedSameClockDist
 	s.diffBareDateCount = other.diffBareDateCount
 	s.inboundKnownDateCount = other.inboundKnownDateCount
 	s.missedInboundDate = other.missedInboundDate
 	s.equalLeafCount = other.equalLeafCount
 	s.usedArrayReorder = other.usedArrayReorder
+	s.usedUnorderedList = other.usedUnorderedList
+	s.usedDynamicKeyRename = other.usedDynamicKeyRename
+	s.nonDateAppMadeInt = other.nonDateAppMadeInt
+	s.nonDateAppMadeStrHashes = other.nonDateAppMadeStrHashes
+	s.nonDateAppMadeOverflow = other.nonDateAppMadeOverflow
+	s.unclearLeafHashes = other.unclearLeafHashes
+	s.unclearLeafOverflow = other.unclearLeafOverflow
+	s.mostlyDiffLeafHashes = other.mostlyDiffLeafHashes
+	s.mostlyDiffLeafOverflow = other.mostlyDiffLeafOverflow
 	s.unclearField = other.unclearField
 	s.unclearReason = other.unclearReason
 	s.opaqueBinaryDiff = other.opaqueBinaryDiff
@@ -3859,7 +4758,132 @@ func (s *dynamicMatchSession) consumeNode() bool {
 	return *s.budget <= maxGenericDynamicJSONNodes
 }
 
+func (s *dynamicMatchSession) noteNonDateAppMade(liveVal string) {
+	if liveVal == "" || s.nonDateAppMadeOverflow {
+		return
+	}
+	if len(s.nonDateAppMadeStrHashes) >= 16 {
+		s.nonDateAppMadeOverflow = true
+		return
+	}
+	s.nonDateAppMadeStrHashes = append(s.nonDateAppMadeStrHashes, hashLeafString64(liveVal))
+}
+
+const (
+	genericReasonMostlyDifferentText   = "mostly different text"
+	genericReasonSameTemplateDiffDates = "same template with different embedded dates"
+)
+
+func parseGenericTimestampForClockDist(s string) (time.Time, bool) {
+	n := len(s)
+	if n < 10 || n > 40 {
+		return time.Time{}, false
+	}
+	if isAllASCIIDigits(s) {
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return time.Time{}, false
+		}
+		switch n {
+		case 10:
+			if v >= 946684800 && v <= 4102444800 {
+				return time.Unix(v, 0).UTC(), true
+			}
+		case 13:
+			if v >= 946684800000 && v <= 4102444800000 {
+				return time.UnixMilli(v).UTC(), true
+			}
+		case 16:
+			if v >= 946684800000000 && v <= 4102444800000000 {
+				return time.UnixMicro(v).UTC(), true
+			}
+		}
+		return time.Time{}, false
+	}
+	if n < 19 {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func isMidnightTimestamp(t time.Time) bool {
+	return t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0
+}
+
+// sameExactClockDistance reports whether recVal and liveVal stand at the same
+// distance from opts.RecordedAt and replay Now: within DefaultOffsetTolerance
+// (10s) for non-midnight timestamps with time-of-day (distinguishing e.g. -1h
+// from 0s while keeping <=10s polling jitter tied), and via
+// dynamicval.SameClockDistance for calendar dates, periods, and midnight dates.
+func sameExactClockDistance(recVal, liveVal string, opts dynamicval.Options) bool {
+	if !opts.RecordedAt.IsZero() {
+		if rt, ok1 := parseGenericTimestampForClockDist(recVal); ok1 {
+			if lt, ok2 := parseGenericTimestampForClockDist(liveVal); ok2 {
+				if !isMidnightTimestamp(rt) || !isMidnightTimestamp(lt) {
+					now := opts.Now
+					if now.IsZero() {
+						now = time.Now().UTC()
+					}
+					diff := lt.Sub(now) - rt.Sub(opts.RecordedAt)
+					if diff < 0 {
+						diff = -diff
+					}
+					return diff <= dynamicval.DefaultOffsetTolerance
+				}
+			}
+		}
+	}
+	return dynamicval.SameClockDistance(recVal, liveVal, opts)
+}
+
+func (s *dynamicMatchSession) markUnclearLeaf(field, reason, liveVal string) genericMatchVerdict {
+	v := s.markUnclearCore(field, reason)
+	if liveVal == "" || s.unclearLeafOverflow {
+		s.unclearLeafOverflow = true
+		if reason == genericReasonMostlyDifferentText {
+			s.mostlyDiffLeafOverflow = true
+		}
+		return v
+	}
+	h := hashLeafString64(liveVal)
+	if len(s.unclearLeafHashes) >= 16 {
+		s.unclearLeafOverflow = true
+	} else {
+		s.unclearLeafHashes = append(s.unclearLeafHashes, h)
+	}
+	if reason == genericReasonMostlyDifferentText {
+		if s.mostlyDiffLeafOverflow || len(s.mostlyDiffLeafHashes) >= 16 {
+			s.mostlyDiffLeafOverflow = true
+		} else {
+			s.mostlyDiffLeafHashes = append(s.mostlyDiffLeafHashes, h)
+		}
+	}
+	return v
+}
+
 func (s *dynamicMatchSession) markUnclear(field, reason string) genericMatchVerdict {
+	s.unclearLeafOverflow = true
+	if reason == genericReasonMostlyDifferentText {
+		s.mostlyDiffLeafOverflow = true
+	}
+	return s.markUnclearCore(field, reason)
+}
+
+func (s *dynamicMatchSession) markUnclearCore(field, reason string) genericMatchVerdict {
 	s.usedDyn = true
 	s.anyUnclear = true
 	s.unclearCount++
@@ -3868,6 +4892,10 @@ func (s *dynamicMatchSession) markUnclear(field, reason string) genericMatchVerd
 		s.opaqueBinaryDiff = true
 	case "binary_framed_text":
 		s.framedTextDiff = true
+	case genericReasonMostlyDifferentText:
+		s.mostlyDiffTextCount++
+	case genericReasonSameTemplateDiffDates:
+		s.sameTemplateDiffDateCount++
 	}
 	if s.unclearReason == "" {
 		if field == "" {
@@ -3956,17 +4984,26 @@ func (s *dynamicMatchSession) tryProvenDynamicValue(fieldName, recVal, liveVal s
 	s.usedDyn = true
 	s.dynCount++
 	if kind == dynamicval.KindTimestamp {
-		if dynamicval.SameClockDistance(recVal, liveVal, s.opts) {
+		if sameExactClockDistance(recVal, liveVal, s.opts) {
 			s.sameDistDateCount++
+		} else {
+			s.missedSameClockDist = true
 		}
 		if isBareCalendarDate(liveVal) {
 			s.diffBareDateCount++
+		}
+		if isAllASCIIDigits(liveVal) {
+			s.nonDateAppMadeInt = true
 		}
 		if isKnownDateForClockOrder(fieldName, liveVal, s.opts) {
 			s.missedInboundDate = true
 		}
 	} else {
 		s.bindLocal(recVal, liveVal, true)
+		s.noteNonDateAppMade(liveVal)
+		if isAllASCIIDigits(liveVal) {
+			s.nonDateAppMadeInt = true
+		}
 	}
 	return true
 }
@@ -3979,7 +5016,16 @@ func isSameCalendarDayUTC(recAt, now time.Time) bool {
 		now = time.Now().UTC()
 	}
 	ru, nu := recAt.UTC(), now.UTC()
-	return ru.Year() == nu.Year() && ru.YearDay() == nu.YearDay()
+	if ru.Year() == nu.Year() && ru.YearDay() == nu.YearDay() {
+		return true
+	}
+	if loc := now.Location(); loc != nil && loc != time.UTC {
+		rl, nl := recAt.In(loc), now.In(loc)
+		if rl.Year() == nl.Year() && rl.YearDay() == nl.YearDay() {
+			return true
+		}
+	}
+	return false
 }
 
 func isKnownDateForClockOrder(fieldName, val string, opts dynamicval.Options) bool {
@@ -4164,7 +5210,7 @@ func noteEqualBinaryRun(sess *dynamicMatchSession, data []byte) {
 	}
 	if bytes.Contains(data, []byte{'\n'}) {
 		prep := prepareGenericPayload(data, false)
-		_ = matchStructuredLinesPrepared(sess, prep.getLines(), prep.getLines())
+		_ = matchStructuredLinesPreparedWithMode(sess, prep.getLines(), prep.getLines(), true)
 		return
 	}
 	if reqBytesContainDateCandidate(data) {
@@ -4255,6 +5301,12 @@ func (s *dynamicMatchSession) noteEqualScalarLeaf(fieldName, val string) {
 		}
 		if isSameCalendarDayUTC(s.opts.RecordedAt, now) && isBareCalendarDate(val) {
 			s.equalLeafCount++
+			s.sameDistDateCount++
+		} else if !s.opts.RecordedAt.IsZero() && !isBareCalendarDate(val) {
+			d := now.Sub(s.opts.RecordedAt)
+			if d >= -dynamicval.DefaultOffsetTolerance && d <= dynamicval.DefaultOffsetTolerance {
+				s.sameDistDateCount++
+			}
 		}
 		return
 	}
@@ -4291,11 +5343,16 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		s.usedDyn = true
 		s.dynCount++
 		if kind == dynamicval.KindTimestamp {
-			if dynamicval.SameClockDistance(recVal, liveVal, s.opts) {
+			if sameExactClockDistance(recVal, liveVal, s.opts) {
 				s.sameDistDateCount++
+			} else {
+				s.missedSameClockDist = true
 			}
 			if isBareCalendarDate(liveVal) {
 				s.diffBareDateCount++
+			}
+			if isAllASCIIDigits(liveVal) {
+				s.nonDateAppMadeInt = true
 			}
 			if isKnownDateForClockOrder(fieldName, liveVal, s.opts) {
 				s.missedInboundDate = true
@@ -4306,16 +5363,24 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		// legitimately replay across a 1-second boundary).
 		if kind != dynamicval.KindTimestamp && recVal != "" && liveVal != "" {
 			s.bindLocal(recVal, liveVal, true)
+			s.noteNonDateAppMade(liveVal)
+			if isAllASCIIDigits(liveVal) {
+				s.nonDateAppMadeInt = true
+			}
 		}
 		return appMadeVerdict()
 	case dynamicval.VerdictUnclear:
-		// DECISION-DATES-ORDER-1225 Version 3: calendar/time leaves accepted by
-		// dynamicval.SameClockDistance do NOT count as unclear leaves, while
-		// retaining unclear notice metadata for noteGenericDynamicValServe.
+		// Calendar/time leaves accepted by dynamicval.SameClockDistance do NOT
+		// count as unclear leaves, while retaining unclear notice metadata for
+		// noteGenericDynamicValServe.
 		if dynamicval.SameClockDistance(recVal, liveVal, s.opts) {
 			s.usedDyn = true
 			s.dynCount++
-			s.sameDistDateCount++
+			if sameExactClockDistance(recVal, liveVal, s.opts) {
+				s.sameDistDateCount++
+			} else {
+				s.missedSameClockDist = true
+			}
 			if isBareCalendarDate(liveVal) {
 				s.diffBareDateCount++
 			}
@@ -4359,10 +5424,38 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 			s.adopt(sub)
 			return s.markUnclear(fieldName, reason)
 		}
+		if s.strictWriteCommand && !isGenericDistinctMultiWordProse(recVal, liveVal) {
+			isUnknownCode := reason == "unrecognized changing value"
+			if !isUnknownCode && reason == "origin index is incomplete" {
+				probeOpts := s.opts
+				probeOpts.IndexIncomplete = false
+				pv, _, pr := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, probeOpts)
+				isUnknownCode = pv == dynamicval.VerdictUnclear && pr == "unrecognized changing value"
+			}
+			if isUnknownCode && isStrictWriteRefusableValue(recVal, liveVal) {
+				if s.noiseChecker != nil && s.noiseChecker.IsNoisy(recVal) {
+					return s.markUnclear(fieldName, "masked_inline_value")
+				}
+				if s.writeRandomCodeLookup != nil && s.writeRandomCodeLookup(fieldName, liveVal, s.opts) {
+					s.dynCount++
+					return s.markUnclearLeaf(fieldName, "random_code_column", liveVal)
+				}
+				v := refuseGeneric(reasonDynamicVal, fieldName)
+				v.fromUnclearWrite = true
+				return v
+			}
+		}
 		s.dynCount++
 		// Never bind VerdictUnclear values in local echo maps.
-		return s.markUnclear(fieldName, reason)
+		return s.markUnclearLeaf(fieldName, reason, liveVal)
 	default:
+		if s.noiseChecker != nil && s.noiseChecker.IsNoisy(recVal) {
+			return s.markUnclear(fieldName, "masked_inline_value")
+		}
+		if s.strictWriteCommand && s.writeRandomCodeLookup != nil && s.writeRandomCodeLookup(fieldName, liveVal, s.opts) {
+			s.dynCount++
+			return s.markUnclearLeaf(fieldName, "random_code_column", liveVal)
+		}
 		return refuseGeneric(reasonDynamicVal, fieldName)
 	}
 }
@@ -4384,31 +5477,49 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		v = unclearVerdict(sess.unclearField)
 	}
 	return dynamicMatchResult{
-		matched:               true,
-		verdict:               v,
-		bindings:              sess.bindings,
-		usedDyn:               sess.usedDyn,
-		usedExistingBinding:   sess.usedExistingBinding,
-		echoConflict:          sess.echoConflict,
-		usedArrayReorder:      sess.usedArrayReorder,
-		isJSON:                isJSON,
-		anyUnclear:            sess.anyUnclear,
-		softDateUnclear:       sess.softDateUnclear,
-		unclearCount:          sess.unclearCount,
-		sameDistDateCount:     sess.sameDistDateCount,
-		diffBareDateCount:     sess.diffBareDateCount,
-		inboundKnownDateCount: sess.inboundKnownDateCount,
-		missedInboundDate:     sess.missedInboundDate,
-		equalLeafCount:        sess.equalLeafCount,
-		unclearField:          sess.unclearField,
-		unclearReason:         sess.unclearReason,
-		opaqueBinaryDiff:      sess.opaqueBinaryDiff,
-		cassExecDiff:          sess.cassExecDiff,
-		framedTextDiff:        sess.framedTextDiff,
+		matched:                   true,
+		verdict:                   v,
+		bindings:                  sess.bindings,
+		usedDyn:                   sess.usedDyn,
+		usedExistingBinding:       sess.usedExistingBinding,
+		echoConflict:              sess.echoConflict,
+		usedArrayReorder:          sess.usedArrayReorder,
+		usedUnorderedList:         sess.usedUnorderedList,
+		usedDynamicKeyRename:      sess.usedDynamicKeyRename,
+		nonDateAppMadeInt:         sess.nonDateAppMadeInt,
+		nonDateAppMadeStrHashes:   sess.nonDateAppMadeStrHashes,
+		nonDateAppMadeOverflow:    sess.nonDateAppMadeOverflow,
+		unclearLeafHashes:         sess.unclearLeafHashes,
+		unclearLeafOverflow:       sess.unclearLeafOverflow,
+		mostlyDiffLeafHashes:      sess.mostlyDiffLeafHashes,
+		mostlyDiffLeafOverflow:    sess.mostlyDiffLeafOverflow,
+		isJSON:                    isJSON,
+		anyUnclear:                sess.anyUnclear,
+		softDateUnclear:           sess.softDateUnclear,
+		softBoltBookmarks:         sess.softBoltBookmarks,
+		unclearCount:              sess.unclearCount,
+		dynCount:                  sess.dynCount,
+		mostlyDiffTextCount:       sess.mostlyDiffTextCount,
+		sameTemplateDiffDateCount: sess.sameTemplateDiffDateCount,
+		sameDistDateCount:         sess.sameDistDateCount,
+		missedSameClockDist:       sess.missedSameClockDist,
+		diffBareDateCount:         sess.diffBareDateCount,
+		inboundKnownDateCount:     sess.inboundKnownDateCount,
+		missedInboundDate:         sess.missedInboundDate,
+		equalLeafCount:            sess.equalLeafCount,
+		unclearField:              sess.unclearField,
+		unclearReason:             sess.unclearReason,
+		opaqueBinaryDiff:          sess.opaqueBinaryDiff,
+		cassExecDiff:              sess.cassExecDiff,
+		framedTextDiff:            sess.framedTextDiff,
 	}
 }
 
 func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, livePrep *preparedGenericPayload, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, allowUnorderedArrays bool, noiseChecker *util.NoiseChecker, totalWork *int) dynamicMatchResult {
+	return matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, allowUnorderedArrays, noiseChecker, nil, totalWork)
+}
+
+func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, livePrep *preparedGenericPayload, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, allowUnorderedArrays bool, noiseChecker *util.NoiseChecker, writeRandomCodeLookup func(fieldName, liveVal string, opts dynamicval.Options) bool, totalWork *int) dynamicMatchResult {
 	if ctx != nil && ctx.Err() != nil {
 		return dynamicMatchResult{aborted: true}
 	}
@@ -4437,9 +5548,31 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 				}
 				i++
 			}
-		} else if msgs, ok := parseBoltPackStreamMessages(livePrep.raw); ok {
+		} else if msgs, ok := livePrep.getBoltMessages(); ok {
 			for _, m := range msgs {
 				_ = matchPackStreamValues(sess, "bolt_message", m, m, 0)
+			}
+		} else if pkt, ok := parseMQTTPublishPacket(livePrep.raw); ok {
+			sess.noteEqualLeaf("mqtt_topic", pkt.topic)
+			if len(pkt.payload) > 0 {
+				pp := prepareGenericPayload(pkt.payload, true)
+				if pp.isJSON {
+					_ = matchJSONNodes(sess, "mqtt_payload", pp.jsonVal, pp.jsonVal, 0)
+				} else if pp.isUTF8 {
+					sess.noteEqualLeaf("mqtt_payload", string(pp.raw))
+				}
+			}
+		} else if sf, ok := parseSTOMPSendFrame(livePrep.raw); ok {
+			for _, hdr := range sf.headers {
+				sess.noteEqualLeaf(hdr.name, hdr.val)
+			}
+			if len(sf.body) > 0 {
+				pp := prepareGenericPayload(sf.body, true)
+				if pp.isJSON {
+					_ = matchJSONNodes(sess, "stomp_body", pp.jsonVal, pp.jsonVal, 0)
+				} else if pp.isUTF8 {
+					sess.noteEqualLeaf("stomp_body", string(pp.raw))
+				}
 			}
 		} else {
 			runs := extractBinaryTextRuns(livePrep.raw)
@@ -4517,6 +5650,7 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 	binSess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
 	binSess.allowUnorderedArrays = allowUnorderedArrays
 	binSess.noiseChecker = noiseChecker
+	binSess.writeRandomCodeLookup = writeRandomCodeLookup
 	defer func() {
 		if totalWork != nil && binSess.budget != nil {
 			*totalWork += *binSess.budget + 1
@@ -4531,17 +5665,13 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 	if hasAMQP091FramePrefix(recPrep.raw) != hasAMQP091FramePrefix(livePrep.raw) {
 		return dynamicMatchResult{verdict: refuseGeneric(reasonCommand, "amqp_frame_type")}
 	}
-	if handled, v := matchBoltPackStreamMessage(binSess, recPrep.raw, livePrep.raw); handled {
+	if handled, v := matchBoltPackStreamMessageWithPrep(binSess, recPrep, livePrep); handled {
 		return makeDynamicMatchResult(binSess, v, false)
 	}
-	if handled, v := matchBinaryUUIDSegments(binSess, recPrep.raw, livePrep.raw); handled {
-		if !v.isRefused() {
-			for _, r := range extractBinaryTextRuns(livePrep.raw) {
-				if r.end <= len(recPrep.raw) && bytes.Equal(recPrep.raw[r.start:r.end], livePrep.raw[r.start:r.end]) {
-					noteEqualBinaryRun(binSess, r.data)
-				}
-			}
-		}
+	if handled, v := matchMQTTPublishPayloadsWithPrep(binSess, recPrep, livePrep); handled {
+		return makeDynamicMatchResult(binSess, v, false)
+	}
+	if handled, v := matchSTOMPSendPayloadsWithPrep(binSess, recPrep, livePrep); handled {
 		return makeDynamicMatchResult(binSess, v, false)
 	}
 	// Cassandra v5 segment unwrap + CQL STARTUP unordered string map + CQL opcode check.
@@ -4595,6 +5725,20 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 		}
 	}
 	if handled, v := matchBinaryTimestampSegments(binSess, rTSRaw, lTSRaw); handled {
+		if !v.isRefused() {
+			for _, r := range extractBinaryTextRuns(lTSRaw) {
+				if r.end <= len(rTSRaw) && bytes.Equal(rTSRaw[r.start:r.end], lTSRaw[r.start:r.end]) {
+					noteEqualBinaryRun(binSess, r.data)
+				}
+			}
+		}
+		return makeDynamicMatchResult(binSess, v, false)
+	}
+	// Run binary UUID detection after protocol opcode/magic checks and binary
+	// epoch timestamp matching so an 8-byte CQL v5 timestamp + 4-byte CRC can
+	// never be swallowed by a sliding 16-byte UUID window when byte 4 of the
+	// microsecond epoch lands in 0x80..0xBF.
+	if handled, v := matchBinaryUUIDSegments(binSess, rTSRaw, lTSRaw); handled {
 		if !v.isRefused() {
 			for _, r := range extractBinaryTextRuns(lTSRaw) {
 				if r.end <= len(rTSRaw) && bytes.Equal(rTSRaw[r.start:r.end], lTSRaw[r.start:r.end]) {
@@ -4772,8 +5916,8 @@ func parseLDAPBERRequestOp(raw []byte) (byte, bool) {
 		return 0, false
 	}
 	// Accept self-consistent BER envelope headers whose declared sequence end
-	// matches opEnd closely even on short test/partial frames.
-	if opEnd == seqEnd && opBodyStart < len(raw) && seqEnd > len(raw) && seqEnd <= len(raw)+16 {
+	// matches opEnd on short partial frames or at the 64 KiB read-inspection cut.
+	if opEnd == seqEnd && opBodyStart < len(raw) && seqEnd > len(raw) && (seqEnd <= len(raw)+16 || len(raw) >= 65536) {
 		return op, true
 	}
 	return 0, false
@@ -6474,6 +7618,46 @@ func isBinaryEpochWindowValid(recBytes, liveBytes []byte, bigEndian bool, opts d
 // Running this unconditionally prevents both run-count mismatches and false
 // text-run comparisons when one or both sides contain accidental ASCII
 // timestamp bytes.
+// isBinaryEpochPhantomPair reports whether recBytes and liveBytes are an
+// aligned 8-byte binary Unix epoch pair of the same unit whose values lie
+// within ±maxAmbiguousBinaryEpochClockDist of RecordedAt and Now. Unlike
+// isBinaryEpochWindowValid, it does not require the strict 10-second offset
+// match so binary timestamps with a wider offset difference are dropped as
+// phantom ASCII runs (and judged Unclear on the binary gap) rather than
+// falsely refused as plain words.
+func isBinaryEpochPhantomPair(recBytes, liveBytes []byte, bigEndian bool, opts dynamicval.Options) bool {
+	if _, _, ok := isBinaryEpochWindowValid(recBytes, liveBytes, bigEndian, opts); ok {
+		return true
+	}
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	var rb, lb uint64
+	if bigEndian {
+		rb = binary.BigEndian.Uint64(recBytes)
+		lb = binary.BigEndian.Uint64(liveBytes)
+	} else {
+		rb = binary.LittleEndian.Uint64(recBytes)
+		lb = binary.LittleEndian.Uint64(liveBytes)
+	}
+	if rb == lb || rb < 946684800 || rb > 4102444800000000 || lb < 946684800 || lb > 4102444800000000 {
+		return false
+	}
+	_, ru, ok1 := epochBand64WithUnit(rb)
+	_, lu, ok2 := epochBand64WithUnit(lb)
+	if !ok1 || !ok2 || ru != lu {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rd := epochBand64Time(rb, ru).Sub(opts.RecordedAt)
+	ld := epochBand64Time(lb, lu).Sub(now)
+	return rd >= -maxAmbiguousBinaryEpochClockDist && rd <= maxAmbiguousBinaryEpochClockDist &&
+		ld >= -maxAmbiguousBinaryEpochClockDist && ld <= maxAmbiguousBinaryEpochClockDist
+}
+
 func dropPairedEpochPhantomRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte, recRuns, liveRuns []binaryTextRun) ([]binaryTextRun, []binaryTextRun) {
 	if len(recRaw) < 8 || len(liveRaw) < 8 {
 		return recRuns, liveRuns
@@ -6482,11 +7666,10 @@ func dropPairedEpochPhantomRuns(sess *dynamicMatchSession, recRaw, liveRaw []byt
 		if recOff < 0 || recOff+8 > len(recRaw) || liveOff < 0 || liveOff+8 > len(liveRaw) {
 			return false
 		}
-		if _, _, ok := isBinaryEpochWindowValid(recRaw[recOff:recOff+8], liveRaw[liveOff:liveOff+8], true, sess.opts); ok {
+		if isBinaryEpochPhantomPair(recRaw[recOff:recOff+8], liveRaw[liveOff:liveOff+8], true, sess.opts) {
 			return true
 		}
-		_, _, ok := isBinaryEpochWindowValid(recRaw[recOff:recOff+8], liveRaw[liveOff:liveOff+8], false, sess.opts)
-		return ok
+		return isBinaryEpochPhantomPair(recRaw[recOff:recOff+8], liveRaw[liveOff:liveOff+8], false, sess.opts)
 	}
 	isPhantom := func(r binaryTextRun, srcLen int, isRec bool) bool {
 		// Top 12 bits of any 2000..2100 8-byte BE/LE epoch timestamp are zero,
@@ -6561,6 +7744,31 @@ func matchBinaryFramedTextRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte
 		return false, genericMatchVerdict{}
 	}
 	if len(recRuns) != len(liveRuns) {
+		if splitRec, splitLive, okSplit := tryAlignMergedBinaryTextRuns(recRaw, liveRaw, recRuns, liveRuns); okSplit {
+			recRuns, liveRuns = splitRec, splitLive
+			// Remember that a binary gap became printable and joined two runs.
+			probe := sess.clone()
+			for idx := range recRuns {
+				if probe.canceled() {
+					sess.aborted = true
+					return true, genericMatchVerdict{}
+				}
+				if bytes.Equal(recRuns[idx].data, liveRuns[idx].data) {
+					noteEqualBinaryRun(probe, recRuns[idx].data)
+					continue
+				}
+				if v := matchBinaryTextRun(probe, recRuns[idx].data, liveRuns[idx].data); v.isRefused() {
+					return true, v
+				}
+				if probe.aborted {
+					sess.aborted = true
+					return true, genericMatchVerdict{}
+				}
+			}
+			_ = probe.markUnclear("binary_edge_bytes", "binary_framed_text")
+			sess.adopt(probe)
+			return true, unclearVerdict(probe.unclearField)
+		}
 		return true, sess.markUnclear("binary_text_runs", "binary_frame_diff")
 	}
 
@@ -6577,6 +7785,27 @@ func matchBinaryFramedTextRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte
 		}
 		runsChanged = true
 		if v := matchBinaryTextRun(probe, recRuns[idx].data, liveRuns[idx].data); v.isRefused() {
+			// If a changing binary byte directly before or after plain text
+			// (packet id, sequence counter, CRC32) bled into the text run, strip
+			// only the conserved edge bytes touching a changed non-text gap and
+			// re-judge as Unclear (never Different).
+			prevRecEnd, prevLiveEnd := 0, 0
+			if idx > 0 {
+				prevRecEnd = recRuns[idx-1].end
+				prevLiveEnd = liveRuns[idx-1].end
+			}
+			nextRecStart, nextLiveStart := len(recRaw), len(liveRaw)
+			if idx+1 < len(recRuns) {
+				nextRecStart = recRuns[idx+1].start
+				nextLiveStart = liveRuns[idx+1].start
+			}
+			prevRecGap := recRaw[prevRecEnd:recRuns[idx].start]
+			prevLiveGap := liveRaw[prevLiveEnd:liveRuns[idx].start]
+			nextRecGap := recRaw[recRuns[idx].end:nextRecStart]
+			nextLiveGap := liveRaw[liveRuns[idx].end:nextLiveStart]
+			if tryStripAdjacentChangedBinaryEdge(probe, recRuns[idx].data, liveRuns[idx].data, prevRecGap, prevLiveGap, nextRecGap, nextLiveGap) {
+				continue
+			}
 			// Check whether text runs are a reordered map/multiset (e.g. Go
 			// protobuf map<string,string> written in random iteration order).
 			if uHandled, uv := matchUnorderedBinaryTextRuns(sess, recRuns, liveRuns); uHandled {
@@ -6590,21 +7819,21 @@ func matchBinaryFramedTextRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte
 		}
 	}
 
-	// Check whether non-run binary bytes outside the text runs are identical.
-	nonRunEqual := len(recRaw) == len(liveRaw)
-	if nonRunEqual {
-		rOff := 0
-		for idx := range recRuns {
-			if recRuns[idx].start != liveRuns[idx].start || recRuns[idx].end != liveRuns[idx].end ||
-				!bytes.Equal(recRaw[rOff:recRuns[idx].start], liveRaw[rOff:liveRuns[idx].start]) {
-				nonRunEqual = false
-				break
-			}
-			rOff = recRuns[idx].end
-		}
-		if nonRunEqual && !bytes.Equal(recRaw[rOff:], liveRaw[rOff:]) {
+	// Check whether every non-run binary gap outside the text runs is
+	// identical (even when text runs themselves have different lengths, e.g.
+	// NUL-terminated STOMP 1.2 frames whose only binary byte is trailing 0x00).
+	nonRunEqual := true
+	rOff, lOff := 0, 0
+	for idx := range recRuns {
+		if !bytes.Equal(recRaw[rOff:recRuns[idx].start], liveRaw[lOff:liveRuns[idx].start]) {
 			nonRunEqual = false
+			break
 		}
+		rOff = recRuns[idx].end
+		lOff = liveRuns[idx].end
+	}
+	if nonRunEqual && !bytes.Equal(recRaw[rOff:], liveRaw[lOff:]) {
+		nonRunEqual = false
 	}
 
 	if nonRunEqual {
@@ -6666,7 +7895,7 @@ func matchBinaryFramedTextRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte
 		liveRunBytes += len(liveRuns[idx].data)
 	}
 	reason := "binary_frame_diff"
-	if recRunBytes*2 >= len(recRaw) && liveRunBytes*2 >= len(liveRaw) {
+	if probe.framedTextDiff || (recRunBytes*2 >= len(recRaw) && liveRunBytes*2 >= len(liveRaw)) {
 		reason = "binary_framed_text"
 	}
 	uv := probe.markUnclear("binary_bytes", reason)
@@ -6706,6 +7935,1385 @@ func extractFramedJSONFromRun(run []byte) ([]byte, bool) {
 	return nil, false
 }
 
+// extractPrefixedJSONFromRun splits a printable binary run consisting of an
+// arbitrary-length ASCII/UTF-8 prefix (such as a topic or routing key) glued
+// directly onto a valid JSON container ending at the run boundary.
+func extractPrefixedJSONFromRun(run []byte) (prefix, js []byte, ok bool) {
+	if len(run) < 3 {
+		return nil, nil, false
+	}
+	last := run[len(run)-1]
+	var openCh byte
+	switch last {
+	case '}':
+		openCh = '{'
+	case ']':
+		openCh = '['
+	default:
+		return nil, nil, false
+	}
+	idx := bytes.IndexByte(run, openCh)
+	if idx <= 0 || idx >= len(run)-1 {
+		return nil, nil, false
+	}
+	sub := run[idx:]
+	if !json.Valid(sub) {
+		return nil, nil, false
+	}
+	return run[:idx], sub, true
+}
+
+type mqttPublishPacket struct {
+	qos     byte
+	retain  bool
+	topic   string
+	pktID   uint16
+	payload []byte
+}
+
+// parseMQTTPublishPacket parses a single complete MQTT 3.1.1 PUBLISH packet
+// (fixed header 0x30..0x3f, canonical 1..4-byte remaining length varint,
+// UTF-8 topic name, optional 2-byte QoS>0 packet identifier, and payload).
+func parseMQTTPublishPacket(raw []byte) (mqttPublishPacket, bool) {
+	if len(raw) < 5 || (raw[0]&0xf0) != 0x30 {
+		return mqttPublishPacket{}, false
+	}
+	qos := (raw[0] >> 1) & 0x03
+	if qos > 2 {
+		return mqttPublishPacket{}, false
+	}
+	retain := (raw[0] & 0x01) != 0
+	remLen := 0
+	mult := 1
+	pos := 1
+	for {
+		if pos >= len(raw) || pos > 4 {
+			return mqttPublishPacket{}, false
+		}
+		b := raw[pos]
+		pos++
+		remLen += int(b&0x7f) * mult
+		if (b & 0x80) == 0 {
+			break
+		}
+		mult *= 128
+	}
+	if remLen < 3 || pos+remLen != len(raw) {
+		return mqttPublishPacket{}, false
+	}
+	topicLen := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
+	pos += 2
+	if topicLen < 1 || pos+topicLen > len(raw) {
+		return mqttPublishPacket{}, false
+	}
+	topicBytes := raw[pos : pos+topicLen]
+	if !utf8.Valid(topicBytes) {
+		return mqttPublishPacket{}, false
+	}
+	for _, c := range topicBytes {
+		if c < 0x20 || c == 0x7f {
+			return mqttPublishPacket{}, false
+		}
+	}
+	pos += topicLen
+	var pktID uint16
+	if qos > 0 {
+		if pos+2 > len(raw) {
+			return mqttPublishPacket{}, false
+		}
+		pktID = binary.BigEndian.Uint16(raw[pos : pos+2])
+		pos += 2
+	}
+	return mqttPublishPacket{
+		qos:     qos,
+		retain:  retain,
+		topic:   string(topicBytes),
+		pktID:   pktID,
+		payload: raw[pos:],
+	}, true
+}
+
+// decodeMQTTPublishSpan decodes the leading MQTT PUBLISH packet header at
+// raw[0:] and returns the total byte length of that single PUBLISH packet
+// (header + remaining length) if it is a valid single MQTT PUBLISH packet.
+func decodeMQTTPublishSpan(raw []byte) (int, bool) {
+	if len(raw) < 5 || (raw[0]&0xf0) != 0x30 {
+		return 0, false
+	}
+	if ((raw[0] >> 1) & 0x03) > 2 {
+		return 0, false
+	}
+	remLen := 0
+	mult := 1
+	pos := 1
+	for {
+		if pos >= len(raw) || pos > 4 {
+			return 0, false
+		}
+		b := raw[pos]
+		pos++
+		remLen += int(b&0x7f) * mult
+		if (b & 0x80) == 0 {
+			break
+		}
+		mult *= 128
+	}
+	span := pos + remLen
+	if remLen < 3 || span > len(raw) {
+		return 0, false
+	}
+	if _, ok := parseMQTTPublishPacket(raw[:span]); !ok {
+		return 0, false
+	}
+	return span, true
+}
+
+// stripTrailingMQTTPingReq removes one or more trailing MQTT PINGREQ frames
+// (0xC0 0x00) coalesced strictly AFTER a complete leading MQTT PUBLISH packet
+// in the same TCP write, without ever stripping bytes inside a PUBLISH payload.
+func stripTrailingMQTTPingReq(raw []byte) []byte {
+	span, ok := decodeMQTTPublishSpan(raw)
+	if !ok || span >= len(raw) {
+		return raw
+	}
+	tail := raw[span:]
+	for len(tail) >= 2 && tail[len(tail)-2] == 0xc0 && tail[len(tail)-1] == 0x00 {
+		tail = tail[:len(tail)-2]
+	}
+	if len(tail) == 0 {
+		return raw[:span]
+	}
+	return raw
+}
+
+// startsWithMQTTPublishPacket reports whether raw begins with a valid MQTT
+// PUBLISH packet (used to detect coalesced [P1, P2, ...] frames so they defer
+// cleanly to the multi-publish splitter instead of refusing on packet type).
+func startsWithMQTTPublishPacket(raw []byte) bool {
+	_, ok := decodeMQTTPublishSpan(raw)
+	return ok
+}
+
+func startsWithSTOMPSendFrame(raw []byte) bool {
+	for len(raw) > 0 && (raw[0] == '\n' || raw[0] == '\r') {
+		raw = raw[1:]
+	}
+	return bytes.HasPrefix(raw, []byte("SEND\n")) || bytes.HasPrefix(raw, []byte("SEND\r\n"))
+}
+
+func isAllASCIILetterStr(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSimpleCodeChars(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+func isPrefixPlusShortDigits(s string) bool {
+	if len(s) < 3 || len(s) > 32 {
+		return false
+	}
+	sepIdx := strings.LastIndexAny(s, "-_:")
+	if sepIdx <= 0 || sepIdx >= len(s)-1 {
+		return false
+	}
+	prefix := s[:sepIdx]
+	suffix := s[sepIdx+1:]
+	if len(suffix) == 0 || len(suffix) > 6 || !isAllASCIIDigits(suffix) {
+		return false
+	}
+	hasAlpha := false
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			hasAlpha = true
+		} else if !((c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':') {
+			return false
+		}
+	}
+	return hasAlpha
+}
+
+// isStrictWriteRefusableValue reports whether two unrecognized changing values
+// inside a strict MQTT PUBLISH or STOMP SEND write are plain words, plain
+// numbers, or short business codes that must be refused, rather than opaque
+// random IDs/tokens (nanoid, cuid, hex8, base36, prefixed random IDs, K8s pod
+// names, epoch-ms order IDs, base64/JWT blobs, reset-link HTML/URLs, or
+// comma-separated ID permutations).
+func isStrictWriteRefusableValue(recVal, liveVal string) bool {
+	if recVal == "" || liveVal == "" {
+		return true
+	}
+	if strings.Contains(recVal, ",") && strings.Contains(liveVal, ",") {
+		rp := strings.Split(recVal, ",")
+		lp := strings.Split(liveVal, ",")
+		if len(rp) == len(lp) && len(rp) >= 2 {
+			counts := make(map[string]int, len(rp))
+			for _, p := range rp {
+				counts[strings.TrimSpace(p)]++
+			}
+			same := true
+			for _, p := range lp {
+				k := strings.TrimSpace(p)
+				if counts[k] == 0 {
+					same = false
+					break
+				}
+				counts[k]--
+			}
+			if same {
+				return false
+			}
+		}
+	}
+	if isPlainNumericWord(recVal) && isPlainNumericWord(liveVal) {
+		return true
+	}
+	if isAllASCIILetterStr(recVal) && isAllASCIILetterStr(liveVal) {
+		return true
+	}
+	if len(recVal) <= 6 && len(liveVal) <= 6 && isSimpleCodeChars(recVal) && isSimpleCodeChars(liveVal) {
+		return true
+	}
+	if isPrefixPlusShortDigits(recVal) && isPrefixPlusShortDigits(liveVal) {
+		return true
+	}
+	return false
+}
+
+func extractStrictWriteTarget(raw []byte) (protoKind uint8, targetKey string, ok bool) {
+	if pkt, pok := parseMQTTPublishPacket(stripTrailingMQTTPingReq(raw)); pok {
+		return 1, pkt.topic, true
+	}
+	if sf, sok := parseSTOMPSendFrame(raw); sok {
+		return 2, sf.destination, true
+	}
+	return 0, "", false
+}
+
+func isStrictWriteFreeTextMock(raw []byte, protoKind uint8, targetKey string) bool {
+	var body []byte
+	if protoKind == 1 {
+		pkt, ok := parseMQTTPublishPacket(stripTrailingMQTTPingReq(raw))
+		if !ok || pkt.topic != targetKey {
+			return false
+		}
+		body = pkt.payload
+	} else {
+		sf, ok := parseSTOMPSendFrame(raw)
+		if !ok || sf.destination != targetKey {
+			return false
+		}
+		body = sf.body
+	}
+	if len(body) == 0 || !utf8.Valid(body) {
+		return false
+	}
+	if isGenericFreeTextPayload(body) {
+		return true
+	}
+	_, _, _, okHdr := splitHeaderPrefixedFreeText(body)
+	return okHdr
+}
+
+func advanceSkippedFreeTextCursor(tcsMocks []*models.Mock, echo *genericDynamicEchoState, echoEpoch uint64, scopeKey genericDynamicScopeKey, hasScope bool, livePrep *preparedGenericPayload, skipFn func(*models.Mock) bool) {
+	protoKind, targetKey, ok := extractStrictWriteTarget(livePrep.raw)
+	if !ok || !isStrictWriteFreeTextMock(livePrep.raw, protoKind, targetKey) {
+		return
+	}
+	var firstName string
+	freeTextCount := 0
+	for _, m := range tcsMocks {
+		if m == nil || len(m.Spec.GenericRequests) == 0 {
+			continue
+		}
+		if skipFn != nil && skipFn(m) {
+			continue
+		}
+		if echo.isSkippedFreeText(scopeKey, hasScope, m.Name) {
+			continue
+		}
+		rp := echo.getOrPrepareCandidate(m, echoEpoch)
+		if rp == nil || len(rp.raw) == 0 {
+			continue
+		}
+		if !isStrictWriteFreeTextMock(rp.raw, protoKind, targetKey) {
+			continue
+		}
+		if firstName == "" {
+			firstName = m.Name
+		}
+		freeTextCount++
+		if freeTextCount >= 2 {
+			echo.markSkippedFreeText(scopeKey, hasScope, firstName)
+			return
+		}
+	}
+}
+
+func isGenericDistinctMultiWordProse(recVal, liveVal string) bool {
+	if !hasAtLeastThreeWords(recVal) || !hasAtLeastThreeWords(liveVal) {
+		return false
+	}
+	rToks := strings.Fields(recVal)
+	lToks := strings.Fields(liveVal)
+	if len(rToks) == len(lToks) {
+		eq := 0
+		for i := range rToks {
+			if rToks[i] == lToks[i] {
+				eq++
+			}
+		}
+		if eq*2 >= len(rToks) {
+			return false
+		}
+	}
+	return true
+}
+
+func splitHeaderPrefixedFreeText(b []byte) (headers []textLinePart, sep string, body []byte, ok bool) {
+	if len(b) < 20 {
+		return nil, "", nil, false
+	}
+	lines := splitLinesPreserveEOL(string(b))
+	if len(lines) < 3 {
+		return nil, "", nil, false
+	}
+	off := 0
+	for i, ln := range lines {
+		lineBytes := len(ln.body) + len(ln.eol)
+		trim := strings.TrimSpace(ln.body)
+		if i > 0 && (trim == "" || trim == "---") {
+			bodyStart := off + lineBytes
+			if bodyStart >= len(b) {
+				return nil, "", nil, false
+			}
+			rest := b[bodyStart:]
+			if !hasAtLeastThreeWords(string(bytes.TrimSpace(rest))) {
+				return nil, "", nil, false
+			}
+			return lines[:i], trim, rest, true
+		}
+		if _, _, isHdr := splitHeaderLine(ln.body); !isHdr {
+			return nil, "", nil, false
+		}
+		off += lineBytes
+	}
+	return nil, "", nil, false
+}
+
+func hasAtLeastThreeWords(s string) bool {
+	if len(s) < 16 {
+		return false
+	}
+	words := 0
+	inWord := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isWS := c == ' ' || c == '\t' || c == '\n' || c == '\r'
+		if isWS {
+			inWord = false
+		} else if !inWord {
+			inWord = true
+			words++
+			if words >= 3 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGenericFreeTextPayload(b []byte) bool {
+	if len(b) < 16 {
+		return false
+	}
+	s := string(b)
+	firstLine := s
+	if nl := strings.IndexAny(s, "\r\n"); nl >= 0 {
+		firstLine = s[:nl]
+	}
+	if _, _, isHdr := splitHeaderLine(firstLine); isHdr {
+		return false
+	}
+	if !hasAtLeastThreeWords(s) {
+		return false
+	}
+	if !bytes.ContainsAny(b, "\r\n") && !strings.ContainsAny(s, ".,;!?") {
+		fields := strings.Fields(s)
+		if len(fields) >= 2 && isKnownOrUpperCommandVerb(fields[0]) && allPlainCommandArgTokens(fields[1:]) {
+			return false
+		}
+	}
+	return true
+}
+
+type stompHeaderPair struct {
+	name string
+	val  string
+}
+
+type stompSendFrame struct {
+	destination string
+	headers     []stompHeaderPair
+	body        []byte
+}
+
+func parseSTOMPSendFrame(raw []byte) (stompSendFrame, bool) {
+	for len(raw) > 0 && (raw[0] == '\n' || raw[0] == '\r') {
+		raw = raw[1:]
+	}
+	var rest []byte
+	switch {
+	case bytes.HasPrefix(raw, []byte("SEND\n")):
+		rest = raw[5:]
+	case bytes.HasPrefix(raw, []byte("SEND\r\n")):
+		rest = raw[6:]
+	default:
+		return stompSendFrame{}, false
+	}
+	// STOMP 1.2 frame ends with NUL (0x00) optionally followed by EOLs.
+	// Reject coalesced multi-frame writes ([S1, S2]) by splitting at the first
+	// frame boundary (content-length when present, else first NUL).
+	hdrBytes, afterSep, sepOK := splitSTOMPHeaderBody(rest)
+	if !sepOK {
+		return stompSendFrame{}, false
+	}
+	var hdrs []stompHeaderPair
+	dest := ""
+	contentLen := -1
+	for len(hdrBytes) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(hdrBytes, '\n'); nl >= 0 {
+			line = hdrBytes[:nl]
+			hdrBytes = hdrBytes[nl+1:]
+		} else {
+			line = hdrBytes
+			hdrBytes = nil
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
+			continue
+		}
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 {
+			return stompSendFrame{}, false
+		}
+		name := string(line[:colon])
+		val := string(line[colon+1:])
+		if strings.EqualFold(name, "content-length") && isPlainNumericWord(strings.TrimSpace(val)) {
+			if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 {
+				contentLen = n
+			}
+			continue
+		}
+		if strings.EqualFold(name, "destination") && dest == "" {
+			dest = val
+		}
+		hdrs = append(hdrs, stompHeaderPair{name: name, val: val})
+	}
+	var bodyBytes []byte
+	var tail []byte
+	if contentLen >= 0 {
+		if contentLen >= len(afterSep) || afterSep[contentLen] != 0x00 {
+			return stompSendFrame{}, false
+		}
+		bodyBytes = afterSep[:contentLen]
+		tail = afterSep[contentLen+1:]
+	} else {
+		nul := bytes.IndexByte(afterSep, 0x00)
+		if nul < 0 {
+			return stompSendFrame{}, false
+		}
+		bodyBytes = afterSep[:nul]
+		tail = afterSep[nul+1:]
+	}
+	for _, b := range tail {
+		if b != '\n' && b != '\r' {
+			return stompSendFrame{}, false
+		}
+	}
+	return stompSendFrame{
+		destination: dest,
+		headers:     hdrs,
+		body:        bodyBytes,
+	}, true
+}
+
+func splitSTOMPHeaderBody(b []byte) (hdr, body []byte, ok bool) {
+	if len(b) > 0 && b[0] == '\n' {
+		return nil, b[1:], true
+	}
+	if len(b) > 1 && b[0] == '\r' && b[1] == '\n' {
+		return nil, b[2:], true
+	}
+	iLF := bytes.Index(b, []byte("\n\n"))
+	iCRLF := bytes.Index(b, []byte("\r\n\r\n"))
+	switch {
+	case iLF >= 0 && (iCRLF < 0 || iLF < iCRLF):
+		return b[:iLF], b[iLF+2:], true
+	case iCRLF >= 0:
+		return b[:iCRLF], b[iCRLF+4:], true
+	default:
+		return nil, nil, false
+	}
+}
+
+func matchGenericFreeTextBody(sess *dynamicMatchSession, fieldName, recStr, liveStr string) genericMatchVerdict {
+	if !isGenericDistinctMultiWordProse(recStr, liveStr) {
+		rToks := strings.Fields(recStr)
+		lToks := strings.Fields(liveStr)
+		if len(rToks) == len(lToks) && len(rToks) > 0 {
+			for i := range rToks {
+				if rToks[i] == lToks[i] {
+					sess.noteEqualLeaf(fieldName, rToks[i])
+					continue
+				}
+				hint := inferFieldHint(rToks, i)
+				if hint == "" {
+					hint = fieldName
+				}
+				if v := matchTokenOrSegmented(sess, hint, rToks[i], lToks[i]); v.isRefused() || sess.aborted {
+					return v
+				}
+			}
+			if sess.anyUnclear {
+				return unclearVerdict(sess.unclearField)
+			}
+			if sess.usedDyn {
+				return appMadeVerdict()
+			}
+			return sameVerdict()
+		}
+		return sess.matchDynamicValue(fieldName, recStr, liveStr)
+	}
+	if sess.opts.IsKnownValue != nil && (sess.opts.IsKnownValue(recStr) || sess.opts.IsKnownValue(liveStr)) {
+		return sess.matchDynamicValue(fieldName, recStr, liveStr)
+	}
+	if sess.opts.IsKnownRecordedValue != nil && sess.opts.IsKnownRecordedValue(liveStr) {
+		return sess.matchDynamicValue(fieldName, recStr, liveStr)
+	}
+	if hasDifferingKnownProseToken(recStr, liveStr, sess.opts) {
+		if sess.noiseChecker != nil && sess.noiseChecker.IsNoisy(recStr) {
+			return sess.markUnclear(fieldName, "masked_inline_value")
+		}
+		return refuseGeneric(reasonDynamicVal, fieldName)
+	}
+	v := sess.matchDynamicValue(fieldName, recStr, liveStr)
+	if !v.isRefused() {
+		if v.kind == verdictUnclear && (sess.unclearReason == "" || sess.unclearReason == "unrecognized changing value" || sess.unclearReason == "origin index is incomplete" || sess.unclearReason == genericReasonMostlyDifferentText) {
+			sess.unclearReason = "free_text_body"
+		}
+		return v
+	}
+	sess.dynCount++
+	return sess.markUnclearLeaf(fieldName, "free_text_body", liveStr)
+}
+
+func hasDifferingKnownProseToken(recStr, liveStr string, opts dynamicval.Options) bool {
+	if opts.IsKnownValue == nil && opts.IsKnownRecordedValue == nil {
+		return false
+	}
+	if opts.IsInboundPairMatch(recStr, liveStr) {
+		return false
+	}
+	const trimCut = ".,;:!?()[]{}\"'<>"
+	isStructuredKnownToken := func(tok string) bool {
+		if len(tok) < 3 {
+			return false
+		}
+		// Calendar dates/timestamps are never known values; short plain numbers
+		// (e.g. HTTP status codes, percentages, counts) are not structured IDs.
+		if isDateOrTimeLeaf(tok) || dateTimeShapeOf(tok) != dtShapeNone {
+			return false
+		}
+		if isPlainNumericWord(tok) && len(tok) < 6 {
+			return false
+		}
+		for i := 0; i < len(tok); i++ {
+			c := tok[i]
+			if c == '@' || (c >= '0' && c <= '9') {
+				return true
+			}
+		}
+		return false
+	}
+	recSet := make(map[string]struct{}, 32)
+	for _, raw := range strings.Fields(recStr) {
+		if tok := strings.Trim(raw, trimCut); tok != "" {
+			recSet[tok] = struct{}{}
+		}
+	}
+	liveSet := make(map[string]struct{}, 32)
+	for _, raw := range strings.Fields(liveStr) {
+		tok := strings.Trim(raw, trimCut)
+		if tok == "" {
+			continue
+		}
+		liveSet[tok] = struct{}{}
+		if _, inRec := recSet[tok]; inRec {
+			continue
+		}
+		if !isStructuredKnownToken(tok) {
+			continue
+		}
+		if (opts.IsKnownValue != nil && opts.IsKnownValue(tok)) ||
+			(opts.IsKnownRecordedValue != nil && opts.IsKnownRecordedValue(tok)) {
+			return true
+		}
+	}
+	if opts.IsKnownValue != nil {
+		for tok := range recSet {
+			if _, inLive := liveSet[tok]; !inLive && isStructuredKnownToken(tok) && opts.IsKnownValue(tok) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchSTOMPSendPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
+	if recPrep == nil || livePrep == nil {
+		return false, genericMatchVerdict{}
+	}
+	recF, okR := parseSTOMPSendFrame(recPrep.raw)
+	liveF, okL := parseSTOMPSendFrame(livePrep.raw)
+	if !okR && !okL {
+		if startsWithSTOMPSendFrame(recPrep.raw) || startsWithSTOMPSendFrame(livePrep.raw) {
+			if rUnits, okUR := splitSTOMPSendUnits(recPrep.raw); okUR {
+				if lUnits, okUL := splitSTOMPSendUnits(livePrep.raw); okUL && len(rUnits) == len(lUnits) && len(rUnits) >= 2 {
+					sess.strictWriteCommand = true
+					for i := range rUnits {
+						handled, v := matchSTOMPSendPayloadsWithPrep(sess, prepareGenericPayload(rUnits[i], false), prepareGenericPayload(lUnits[i], true))
+						if sess.aborted || !handled || v.isRefused() {
+							if v.isRefused() || sess.aborted {
+								return true, v
+							}
+							return true, refuseGeneric(reasonCommand, "stomp_joined_unit")
+						}
+					}
+					if sess.anyUnclear {
+						return true, unclearVerdict(sess.unclearField)
+					}
+					if sess.usedDyn {
+						return true, appMadeVerdict()
+					}
+					return true, sameVerdict()
+				}
+			}
+			return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
+		}
+		return false, genericMatchVerdict{}
+	}
+	if okR != okL {
+		if startsWithSTOMPSendFrame(recPrep.raw) && startsWithSTOMPSendFrame(livePrep.raw) {
+			return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
+		}
+		return true, refuseGeneric(reasonCommand, "stomp_frame_type")
+	}
+	sess.strictWriteCommand = true
+	if len(recF.headers) != len(liveF.headers) {
+		return true, refuseGeneric(reasonKeyMismatch, "stomp_headers")
+	}
+	usedLiveHdr := make([]bool, len(liveF.headers))
+	for _, rh := range recF.headers {
+		matchIdx := -1
+		for j, lh := range liveF.headers {
+			if !usedLiveHdr[j] && strings.EqualFold(rh.name, lh.name) {
+				matchIdx = j
+				break
+			}
+		}
+		if matchIdx < 0 {
+			return true, refuseGeneric(reasonKeyMismatch, rh.name)
+		}
+		usedLiveHdr[matchIdx] = true
+		lh := liveF.headers[matchIdx]
+		if rh.val == lh.val {
+			sess.noteEqualLeaf(rh.name, lh.val)
+			continue
+		}
+		if strings.EqualFold(rh.name, "receipt") {
+			sess.usedDyn = true
+			sess.dynCount++
+			continue
+		}
+		if v := matchTokenOrSegmented(sess, rh.name, rh.val, lh.val); v.isRefused() || sess.aborted {
+			return true, v
+		}
+	}
+	if bytes.Equal(recF.body, liveF.body) {
+		if len(liveF.body) > 0 {
+			if !reqBytesContainDateCandidate(liveF.body) {
+				sess.equalLeafCount++
+			} else {
+				pp := prepareGenericPayload(liveF.body, true)
+				if pp.isJSON {
+					_ = matchJSONNodes(sess, "stomp_body", pp.jsonVal, pp.jsonVal, 0)
+				} else if pp.isUTF8 {
+					sess.noteEqualLeaf("stomp_body", string(pp.raw))
+				}
+			}
+		}
+		if sess.anyUnclear {
+			return true, unclearVerdict(sess.unclearField)
+		}
+		if sess.usedDyn {
+			return true, appMadeVerdict()
+		}
+		return true, sameVerdict()
+	}
+	if len(recF.body) == 0 || len(liveF.body) == 0 {
+		return true, refuseGeneric(reasonKeyMismatch, "stomp_body")
+	}
+	rp := prepareGenericPayload(recF.body, false)
+	lp := prepareGenericPayload(liveF.body, true)
+	if rp.isJSON && lp.isJSON {
+		return true, matchJSONNodes(sess, "stomp_body", rp.jsonVal, lp.jsonVal, 0)
+	}
+	if rp.isJSON != lp.isJSON {
+		return true, refuseGeneric(reasonKeyMismatch, "stomp_body")
+	}
+	if rp.isUTF8 && lp.isUTF8 {
+		if isGenericFreeTextPayload(rp.raw) && isGenericFreeTextPayload(lp.raw) {
+			return true, matchGenericFreeTextBody(sess, "stomp_body", string(rp.raw), string(lp.raw))
+		}
+		if rHdrs, rSep, rBody, okR := splitHeaderPrefixedFreeText(rp.raw); okR {
+			if lHdrs, lSep, lBody, okL := splitHeaderPrefixedFreeText(lp.raw); okL && rSep == lSep {
+				if v := matchStructuredLinesPrepared(sess, rHdrs, lHdrs); v.isRefused() || sess.aborted {
+					return true, v
+				}
+				if bytes.Equal(rBody, lBody) {
+					sess.noteEqualLeaf("stomp_body", string(lBody))
+					if sess.anyUnclear {
+						return true, unclearVerdict(sess.unclearField)
+					}
+					if sess.usedDyn {
+						return true, appMadeVerdict()
+					}
+					return true, sameVerdict()
+				}
+				return true, matchGenericFreeTextBody(sess, "stomp_body", string(rBody), string(lBody))
+			}
+		}
+		if !bytes.ContainsAny(rp.raw, " \t\r\n") && !bytes.ContainsAny(lp.raw, " \t\r\n") {
+			return true, matchTokenOrSegmented(sess, "stomp_body", string(rp.raw), string(lp.raw))
+		}
+		return true, matchStructuredLinesPreparedWithMode(sess, rp.getLines(), lp.getLines(), true)
+	}
+	if rp.isUTF8 != lp.isUTF8 {
+		return true, refuseGeneric(reasonCommand, "text_vs_binary")
+	}
+	if handled, v := matchBinaryFramedTextRuns(sess, rp.raw, lp.raw); handled {
+		return true, v
+	}
+	return true, sess.markUnclear("stomp_body", "binary_frame_diff")
+}
+
+func newGenericWriteRandomCodeLookup(db integrations.MockMemDb, tcsMocks []*models.Mock, echo *genericDynamicEchoState, echoEpoch uint64, livePrep *preparedGenericPayload) func(fieldName, liveVal string, opts dynamicval.Options) bool {
+	if livePrep == nil {
+		return nil
+	}
+	protoKind, targetKey, ok := extractStrictWriteTarget(livePrep.raw)
+	if !ok {
+		return nil
+	}
+	localCache := make(map[string][]string, 4)
+	const maxCollectMocks = 256
+	collectFieldVals := func(fieldName string) []string {
+		if vals, ok := localCache[fieldName]; ok {
+			return vals
+		}
+		cacheKey := strconv.Itoa(int(protoKind)) + "\x00" + targetKey + "\x00" + fieldName
+		if echo != nil {
+			echo.mu.Lock()
+			if echo.epoch == echoEpoch {
+				echo.writeCodeMu.Lock()
+				vals, ok := echo.writeCodeCache[cacheKey]
+				echo.writeCodeMu.Unlock()
+				if ok {
+					echo.mu.Unlock()
+					localCache[fieldName] = vals
+					return vals
+				}
+			}
+			echo.mu.Unlock()
+		}
+		vals := make([]string, 0, 16)
+		seenPtrs := make(map[*models.Mock]struct{}, 32)
+		seenNames := make(map[string]struct{}, 32)
+		seen := 0
+		visitMock := func(m *models.Mock) bool {
+			if seen >= maxCollectMocks {
+				return false
+			}
+			if m == nil || len(m.Spec.GenericRequests) == 0 {
+				return true
+			}
+			if _, dup := seenPtrs[m]; dup {
+				return true
+			}
+			seenPtrs[m] = struct{}{}
+			if m.Name != "" {
+				if _, dup := seenNames[m.Name]; dup {
+					return true
+				}
+				seenNames[m.Name] = struct{}{}
+			}
+			rp := echo.getOrPrepareCandidate(m, echoEpoch)
+			if rp == nil || len(rp.raw) == 0 {
+				return true
+			}
+			var body []byte
+			if protoKind == 1 {
+				pkt, ok := parseMQTTPublishPacket(stripTrailingMQTTPingReq(rp.raw))
+				if !ok || pkt.topic != targetKey {
+					return true
+				}
+				body = pkt.payload
+			} else {
+				sf, ok := parseSTOMPSendFrame(rp.raw)
+				if !ok || sf.destination != targetKey {
+					return true
+				}
+				body = sf.body
+			}
+			seen++
+			if len(body) == 0 {
+				return true
+			}
+			if fieldName == "mqtt_payload" || fieldName == "stomp_body" {
+				if utf8.Valid(body) && !bytes.ContainsAny(body, " \t\r\n") {
+					vals = append(vals, string(body))
+				}
+				return true
+			}
+			bp := prepareGenericPayload(body, false)
+			if bp != nil && bp.isJSON {
+				if sv, ok := findCompiledJSONScalarByKey(bp.jsonVal, fieldName, 0); ok {
+					vals = append(vals, sv)
+				}
+			}
+			return true
+		}
+		for _, m := range tcsMocks {
+			if !visitMock(m) {
+				break
+			}
+		}
+		if seen < maxCollectMocks && db != nil {
+			if st, err := db.GetStartupMocksByKind(models.GENERIC); err == nil {
+				for _, m := range st {
+					if !visitMock(m) {
+						break
+					}
+				}
+			}
+		}
+		if seen < maxCollectMocks && db != nil {
+			if rbr, okRBR := unwrapGenericRootDB(db).(integrations.RecordedBeforeReader); okRBR {
+				scanned := 0
+				_ = rbr.RangeRecordedBefore(time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), func(m *models.Mock) bool {
+					if m == nil || m.Kind != models.GENERIC {
+						return true
+					}
+					scanned++
+					if scanned > maxCollectMocks*4 {
+						return false
+					}
+					return visitMock(m)
+				})
+			}
+		}
+		if echo != nil {
+			echo.mu.Lock()
+			if echo.epoch == echoEpoch {
+				echo.writeCodeMu.Lock()
+				if echo.writeCodeCache == nil {
+					echo.writeCodeCache = make(map[string][]string, 16)
+				}
+				if len(echo.writeCodeCache) < 1024 {
+					echo.writeCodeCache[cacheKey] = vals
+				}
+				echo.writeCodeMu.Unlock()
+			}
+			echo.mu.Unlock()
+		}
+		localCache[fieldName] = vals
+		return vals
+	}
+	return func(fieldName, liveVal string, opts dynamicval.Options) bool {
+		recVals := collectFieldVals(fieldName)
+		if len(recVals) < dynamicval.MinRandomCodeColumnRecordings {
+			return false
+		}
+		fOpts := opts
+		fOpts.FieldName = fieldName
+		v, _ := dynamicval.MatchRandomCodeColumnVerdict(true, recVals, liveVal, fOpts)
+		if v == dynamicval.VerdictUnclear {
+			return true
+		}
+		// Constant-prefix random codes (e.g. "ORD-8F3K2A", "ord_a3f90c12"):
+		// verify Rule 1 on the full unstripped values first so known inbound
+		// or recorded values can never bypass refusal via prefix stripping.
+		if (fOpts.IsKnownValue != nil && fOpts.IsKnownValue(liveVal)) ||
+			(fOpts.IsKnownRecordedValue != nil && fOpts.IsKnownRecordedValue(liveVal)) ||
+			(fOpts.IsInboundFieldValue != nil && fOpts.IsInboundFieldValue(fieldName, liveVal)) {
+			return false
+		}
+		if sepIdx := strings.IndexAny(liveVal, "-_:"); sepIdx > 0 && sepIdx+1 < len(liveVal) {
+			prefix := liveVal[:sepIdx+1]
+			stripped := make([]string, 0, len(recVals))
+			for _, rv := range recVals {
+				if fOpts.IsKnownValue != nil && fOpts.IsKnownValue(rv) {
+					continue
+				}
+				if rest, has := strings.CutPrefix(rv, prefix); has && len(rest) > 0 {
+					stripped = append(stripped, rest)
+				}
+			}
+			if len(stripped) >= dynamicval.MinRandomCodeColumnRecordings {
+				sv, _ := dynamicval.MatchRandomCodeColumnVerdict(true, stripped, liveVal[len(prefix):], fOpts)
+				return sv == dynamicval.VerdictUnclear
+			}
+		}
+		return false
+	}
+}
+
+func findCompiledJSONScalarByKey(node any, key string, depth int) (string, bool) {
+	if depth > 4 || node == nil {
+		return "", false
+	}
+	if dot := strings.LastIndexByte(key, '.'); dot >= 0 && dot+1 < len(key) {
+		key = key[dot+1:]
+	}
+	switch n := node.(type) {
+	case *compiledJSONObj:
+		if v, exists := n.byKey[key]; exists {
+			if s, ok := jsonScalarToString(v); ok {
+				return s, true
+			}
+		}
+		for _, c := range n.containers {
+			if s, ok := findCompiledJSONScalarByKey(c.val, key, depth+1); ok {
+				return s, true
+			}
+		}
+	case []any:
+		if len(n) == 1 {
+			return findCompiledJSONScalarByKey(n[0], key, depth+1)
+		}
+	}
+	return "", false
+}
+
+func isWhoOrBusinessPathSeg(seg string) bool {
+	switch strings.ToLower(strings.TrimSpace(seg)) {
+	case "tenant", "tenants", "org", "orgs", "organization", "organizations",
+		"account", "accounts", "workspace", "workspaces", "namespace", "namespaces",
+		"user", "users", "customer", "customers", "team", "teams",
+		"env", "environment", "region", "project", "projects",
+		"company", "owner", "role", "roles", "status", "state", "tier", "plan":
+		return true
+	}
+	return false
+}
+
+// isStrictTopicClientIDChange reports whether recSeg -> liveSeg is a generated
+// client/worker ID suffix change (e.g. python-mqtt-583 -> python-mqtt-912 or
+// client-a1b2c3d4 -> client-f9e8d7c6) sharing the same >=3-letter prefix under
+// a non-WHO parent segment, never matching short/tenant changes like t1 -> t2
+// or tenants/acme-1 -> tenants/beta-2.
+func isStrictTopicClientIDChange(prevSeg, recSeg, liveSeg string) bool {
+	if isWhoOrBusinessPathSeg(prevSeg) {
+		return false
+	}
+	rSep := strings.LastIndexAny(recSeg, "-_")
+	lSep := strings.LastIndexAny(liveSeg, "-_")
+	if rSep < 3 || rSep != lSep || recSeg[:rSep+1] != liveSeg[:lSep+1] {
+		return false
+	}
+	prefix := recSeg[:rSep]
+	if isWhoOrBusinessPathSeg(prefix) {
+		return false
+	}
+	for _, tok := range strings.FieldsFunc(prefix, func(r rune) bool { return r == '-' || r == '_' }) {
+		if isWhoOrBusinessPathSeg(tok) {
+			return false
+		}
+	}
+	letters := 0
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			letters++
+		}
+	}
+	if letters < 3 {
+		return false
+	}
+	rSuf := recSeg[rSep+1:]
+	lSuf := liveSeg[lSep+1:]
+	if len(rSuf) == 0 || len(lSuf) == 0 || rSuf == lSuf {
+		return false
+	}
+	isRandSuf := func(s string) bool {
+		if len(s) >= 2 && isAllASCIIDigits(s) {
+			return true
+		}
+		if len(s) >= 4 {
+			hasDigit := false
+			for i := 0; i < len(s); i++ {
+				c := s[i]
+				if c >= '0' && c <= '9' {
+					hasDigit = true
+				} else if (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+					return false
+				}
+			}
+			return hasDigit
+		}
+		return false
+	}
+	return isRandSuf(rSuf) && isRandSuf(lSuf)
+}
+
+func stripMQTTPingReqEdges(raw []byte) []byte {
+	for len(raw) >= 2 && raw[0] == 0xc0 && raw[1] == 0x00 {
+		raw = raw[2:]
+	}
+	return stripTrailingMQTTPingReq(raw)
+}
+
+func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
+	if recPrep == nil || livePrep == nil {
+		return false, genericMatchVerdict{}
+	}
+	rRaw := stripMQTTPingReqEdges(recPrep.raw)
+	lRaw := stripMQTTPingReqEdges(livePrep.raw)
+	recPkt, okR := parseMQTTPublishPacket(rRaw)
+	livePkt, okL := parseMQTTPublishPacket(lRaw)
+	if !okR && !okL {
+		if startsWithMQTTPublishPacket(rRaw) || startsWithMQTTPublishPacket(lRaw) {
+			if rUnits, _, okUR := splitMQTTPublishUnits(rRaw); okUR {
+				if lUnits, _, okUL := splitMQTTPublishUnits(lRaw); okUL && len(rUnits) == len(lUnits) && len(rUnits) >= 2 {
+					sess.strictWriteCommand = true
+					for i := range rUnits {
+						handled, v := matchMQTTPublishPayloadsWithPrep(sess, prepareGenericPayload(rUnits[i], false), prepareGenericPayload(lUnits[i], true))
+						if sess.aborted || !handled || v.isRefused() {
+							if v.isRefused() || sess.aborted {
+								return true, v
+							}
+							return true, refuseGeneric(reasonCommand, "mqtt_joined_unit")
+						}
+					}
+					if sess.anyUnclear {
+						return true, unclearVerdict(sess.unclearField)
+					}
+					if sess.usedDyn {
+						return true, appMadeVerdict()
+					}
+					return true, sameVerdict()
+				}
+			}
+			return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
+		}
+		return false, genericMatchVerdict{}
+	}
+	if okR != okL {
+		if startsWithMQTTPublishPacket(rRaw) && startsWithMQTTPublishPacket(lRaw) {
+			return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
+		}
+		return true, refuseGeneric(reasonCommand, "mqtt_packet_type")
+	}
+	if recPkt.qos != livePkt.qos || recPkt.retain != livePkt.retain {
+		return true, refuseGeneric(reasonCommand, "mqtt_flags")
+	}
+	sess.strictWriteCommand = true
+	if recPkt.topic == livePkt.topic {
+		sess.noteEqualLeaf("mqtt_topic", livePkt.topic)
+	} else {
+		rSegs := strings.Split(recPkt.topic, "/")
+		lSegs := strings.Split(livePkt.topic, "/")
+		if len(rSegs) >= 2 && len(rSegs) == len(lSegs) {
+			for i := range rSegs {
+				if rSegs[i] == lSegs[i] {
+					sess.noteEqualLeaf("mqtt_topic", rSegs[i])
+					continue
+				}
+				v := matchTokenOrSegmented(sess, "mqtt_topic", rSegs[i], lSegs[i])
+				if sess.aborted {
+					return true, v
+				}
+				if v.isRefused() {
+					prevSeg := ""
+					if i > 0 {
+						prevSeg = rSegs[i-1]
+					}
+					if v.fromUnclearWrite && isStrictTopicClientIDChange(prevSeg, rSegs[i], lSegs[i]) {
+						// Random numbered client IDs in an MQTT topic segment
+						// (e.g. clients/python-mqtt-583/orders) are unclear
+						// rather than closed-list business-word refusals.
+						sess.dynCount++
+						_ = sess.markUnclearLeaf("mqtt_topic", "unrecognized changing value", lSegs[i])
+						continue
+					}
+					return true, v
+				}
+			}
+		} else if v := matchTokenOrSegmented(sess, "mqtt_topic", recPkt.topic, livePkt.topic); v.isRefused() || sess.aborted {
+			return true, v
+		}
+	}
+	if recPkt.qos > 0 && recPkt.pktID != livePkt.pktID {
+		sess.usedDyn = true
+		sess.dynCount++
+	}
+	if bytes.Equal(recPkt.payload, livePkt.payload) {
+		if len(livePkt.payload) > 0 {
+			if !reqBytesContainDateCandidate(livePkt.payload) {
+				sess.equalLeafCount++
+			} else {
+				pp := prepareGenericPayload(livePkt.payload, true)
+				if pp.isJSON {
+					_ = matchJSONNodes(sess, "mqtt_payload", pp.jsonVal, pp.jsonVal, 0)
+				} else if pp.isUTF8 {
+					sess.noteEqualLeaf("mqtt_payload", string(pp.raw))
+				}
+			}
+		}
+		if sess.anyUnclear {
+			return true, unclearVerdict(sess.unclearField)
+		}
+		if sess.usedDyn {
+			return true, appMadeVerdict()
+		}
+		return true, sameVerdict()
+	}
+	if len(recPkt.payload) == 0 || len(livePkt.payload) == 0 {
+		return true, refuseGeneric(reasonKeyMismatch, "mqtt_payload")
+	}
+	rp := prepareGenericPayload(recPkt.payload, false)
+	lp := prepareGenericPayload(livePkt.payload, true)
+	if rp.isJSON && lp.isJSON {
+		return true, matchJSONNodes(sess, "mqtt_payload", rp.jsonVal, lp.jsonVal, 0)
+	}
+	if rp.isJSON != lp.isJSON {
+		return true, refuseGeneric(reasonKeyMismatch, "mqtt_payload")
+	}
+	if rp.isUTF8 && lp.isUTF8 {
+		if isGenericFreeTextPayload(rp.raw) && isGenericFreeTextPayload(lp.raw) {
+			return true, matchGenericFreeTextBody(sess, "mqtt_payload", string(rp.raw), string(lp.raw))
+		}
+		if rHdrs, rSep, rBody, okR := splitHeaderPrefixedFreeText(rp.raw); okR {
+			if lHdrs, lSep, lBody, okL := splitHeaderPrefixedFreeText(lp.raw); okL && rSep == lSep {
+				if v := matchStructuredLinesPrepared(sess, rHdrs, lHdrs); v.isRefused() || sess.aborted {
+					return true, v
+				}
+				if bytes.Equal(rBody, lBody) {
+					sess.noteEqualLeaf("mqtt_payload", string(lBody))
+					if sess.anyUnclear {
+						return true, unclearVerdict(sess.unclearField)
+					}
+					if sess.usedDyn {
+						return true, appMadeVerdict()
+					}
+					return true, sameVerdict()
+				}
+				return true, matchGenericFreeTextBody(sess, "mqtt_payload", string(rBody), string(lBody))
+			}
+		}
+		if !bytes.ContainsAny(rp.raw, " \t\r\n") && !bytes.ContainsAny(lp.raw, " \t\r\n") {
+			return true, matchTokenOrSegmented(sess, "mqtt_payload", string(rp.raw), string(lp.raw))
+		}
+		return true, matchStructuredLinesPrepared(sess, rp.getLines(), lp.getLines())
+	}
+	if rp.isUTF8 != lp.isUTF8 {
+		return true, refuseGeneric(reasonCommand, "text_vs_binary")
+	}
+	if handled, v := matchBinaryFramedTextRuns(sess, rp.raw, lp.raw); handled {
+		return true, v
+	}
+	return true, sess.markUnclear("mqtt_payload", "binary_frame_diff")
+}
+
+// tryAlignMergedBinaryTextRuns handles the case where a small 1..4 byte binary
+// gap between two adjacent printable runs on one side (e.g. MQTT packet ID
+// 0x1201 between topic and payload) becomes wholly printable on the other side
+// (e.g. 0x6b31 "k1"), merging the two runs into one and changing len(runs) by 1.
+// It splits the merged run at the exact conserved gap boundary so both sides'
+// runs are still judged strictly.
+func tryAlignMergedBinaryTextRuns(recRaw, liveRaw []byte, recRuns, liveRuns []binaryTextRun) ([]binaryTextRun, []binaryTextRun, bool) {
+	splitOne := func(shorter, longer []binaryTextRun, longerRaw []byte) ([]binaryTextRun, bool) {
+		if len(longer) != len(shorter)+1 {
+			return nil, false
+		}
+		// Find the single index where shorter[i] spans longer[i] + gap + longer[i+1].
+		for i := 0; i < len(shorter); i++ {
+			a, b := longer[i], longer[i+1]
+			gapLen := b.start - a.end
+			if gapLen < 1 || gapLen > 4 {
+				continue
+			}
+			merged := shorter[i]
+			// Allow slight length variation in the second run (e.g. JSON payload
+			// with dynamic value) while requiring conserved prefix/gap geometry.
+			if len(merged.data) <= len(a.data)+gapLen {
+				continue
+			}
+			if !bytes.Equal(merged.data[:len(a.data)], a.data) {
+				// Also check when b is exact suffix and a varies.
+				if len(merged.data) <= len(b.data)+gapLen || !bytes.Equal(merged.data[len(merged.data)-len(b.data):], b.data) {
+					continue
+				}
+				leftEnd := len(merged.data) - len(b.data) - gapLen
+				if leftEnd < 1 {
+					continue
+				}
+				if bytes.Equal(longerRaw[a.end:b.start], merged.data[leftEnd:leftEnd+gapLen]) {
+					continue
+				}
+				leftHalf := merged.data[:leftEnd]
+				if !bytes.Equal(leftHalf, a.data) && (!looksLikeJSONContainer(leftHalf) || !looksLikeJSONContainer(a.data)) {
+					continue
+				}
+				out := make([]binaryTextRun, 0, len(longer))
+				out = append(out, shorter[:i]...)
+				out = append(out,
+					binaryTextRun{start: merged.start, end: merged.start + leftEnd, data: leftHalf},
+					binaryTextRun{start: merged.end - len(b.data), end: merged.end, data: merged.data[len(merged.data)-len(b.data):]},
+				)
+				out = append(out, shorter[i+1:]...)
+				return out, true
+			}
+			rightStart := len(a.data) + gapLen
+			if rightStart >= len(merged.data) {
+				continue
+			}
+			// Verify the non-text gap bytes on the longer side actually differ
+			// from the printable gap bytes on the merged side.
+			if bytes.Equal(longerRaw[a.end:b.start], merged.data[len(a.data):rightStart]) {
+				continue
+			}
+			// Require genuine run-merge evidence: the right half must either
+			// match b.data literally OR both sides must be JSON containers
+			// (e.g. MQTT printable packet ID joining topic + JSON payload).
+			// Otherwise two unrelated runs (like protobuf "alpha1\nbeta" vs
+			// "alpha1" + "order-paid" + "extra-run1") stay on the general
+			// run-count-drift unclear path.
+			rightHalf := merged.data[rightStart:]
+			if !bytes.Equal(rightHalf, b.data) && (!looksLikeJSONContainer(rightHalf) || !looksLikeJSONContainer(b.data)) {
+				continue
+			}
+			out := make([]binaryTextRun, 0, len(longer))
+			out = append(out, shorter[:i]...)
+			out = append(out,
+				binaryTextRun{start: merged.start, end: merged.start + len(a.data), data: merged.data[:len(a.data)]},
+				binaryTextRun{start: merged.start + rightStart, end: merged.end, data: merged.data[rightStart:]},
+			)
+			out = append(out, shorter[i+1:]...)
+			return out, true
+		}
+		return nil, false
+	}
+	if len(recRuns) == len(liveRuns)+1 {
+		if splitLive, ok := splitOne(liveRuns, recRuns, recRaw); ok {
+			return recRuns, splitLive, true
+		}
+	} else if len(liveRuns) == len(recRuns)+1 {
+		if splitRec, ok := splitOne(recRuns, liveRuns, liveRaw); ok {
+			return splitRec, liveRuns, true
+		}
+	}
+	return nil, nil, false
+}
+
+// tryStripAdjacentChangedBinaryEdge strips up to 4 conserved printable edge
+// bytes touching a changed non-text binary gap (packet id, 4-byte counter,
+// CRC32) when the raw run was refused, re-judges the inner core, and marks
+// the run Unclear (never Different) when the core matches.
+func tryStripAdjacentChangedBinaryEdge(sess *dynamicMatchSession, recRun, liveRun, prevRecGap, prevLiveGap, nextRecGap, nextLiveGap []byte) bool {
+	leftChanged := (len(prevRecGap) > 0 || len(prevLiveGap) > 0) && !bytes.Equal(prevRecGap, prevLiveGap)
+	rightChanged := (len(nextRecGap) > 0 || len(nextLiveGap) > 0) && !bytes.Equal(nextRecGap, nextLiveGap)
+	if !leftChanged && !rightChanged {
+		return false
+	}
+	const maxEdge = 4
+	maxL := 0
+	if leftChanged {
+		maxL = maxEdge
+	}
+	maxR := 0
+	if rightChanged {
+		maxR = maxEdge
+	}
+	for lRec := 0; lRec <= maxL; lRec++ {
+		for lLive := 0; lLive <= maxL; lLive++ {
+			if leftChanged && len(prevRecGap)+lRec != len(prevLiveGap)+lLive {
+				continue
+			}
+			for rRec := 0; rRec <= maxR; rRec++ {
+				for rLive := 0; rLive <= maxR; rLive++ {
+					if lRec == 0 && lLive == 0 && rRec == 0 && rLive == 0 {
+						continue
+					}
+					// Only strip when at least one edge strips a DIFFERENT number
+					// of bytes on rec vs live, proving a non-text binary gap byte
+					// entered printable ASCII on one side and stayed non-printable
+					// on the other. Equal-count strips would accept GETORDER vs
+					// SETORDER or paid vs void next to a changed counter.
+					if lRec == lLive && rRec == rLive {
+						continue
+					}
+					if rightChanged && len(nextRecGap)+rRec != len(nextLiveGap)+rLive {
+						continue
+					}
+					if lRec+rRec >= len(recRun)-1 || lLive+rLive >= len(liveRun)-1 {
+						continue
+					}
+					rCore := recRun[lRec : len(recRun)-rRec]
+					lCore := liveRun[lLive : len(liveRun)-rLive]
+					if bytes.Equal(rCore, lCore) {
+						noteEqualBinaryRun(sess, lCore)
+						_ = sess.markUnclear("binary_edge_bytes", "binary_framed_text")
+						return true
+					}
+					if len(rCore) >= 3 && len(lCore) >= 3 {
+						sub := sess.clone()
+						if v := matchBinaryTextRun(sub, rCore, lCore); !v.isRefused() && !sub.aborted {
+							sess.adopt(sub)
+							_ = sess.markUnclear("binary_edge_bytes", "binary_framed_text")
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func matchBinaryTextRun(sess *dynamicMatchSession, recRun, liveRun []byte) genericMatchVerdict {
 	if sess.canceled() {
 		return genericMatchVerdict{}
@@ -6734,6 +9342,25 @@ func matchBinaryTextRun(sess *dynamicMatchSession, recRun, liveRun []byte) gener
 			rSub := prepareGenericPayload(rJSON, false)
 			lSub := prepareGenericPayload(lJSON, false)
 			if rSub.isJSON && lSub.isJSON {
+				return matchJSONNodes(sess, "", rSub.jsonVal, lSub.jsonVal, 0)
+			}
+		}
+	}
+	if rPre, rJSON, rOK := extractPrefixedJSONFromRun(recRun); rOK {
+		if lPre, lJSON, lOK := extractPrefixedJSONFromRun(liveRun); lOK {
+			rSub := prepareGenericPayload(rJSON, false)
+			lSub := prepareGenericPayload(lJSON, false)
+			if rSub.isJSON && lSub.isJSON {
+				if !bytes.Equal(rPre, lPre) {
+					if v := matchBinaryTextRun(sess, rPre, lPre); v.isRefused() {
+						return v
+					}
+					if sess.aborted {
+						return genericMatchVerdict{}
+					}
+				} else if len(rPre) > 0 {
+					noteEqualBinaryRun(sess, rPre)
+				}
 				return matchJSONNodes(sess, "", rSub.jsonVal, lSub.jsonVal, 0)
 			}
 		}
@@ -7074,6 +9701,9 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 			sess.equalLeafCount++
 			return sameVerdict()
 		}
+		if isAllASCIIDigits(rs) || isAllASCIIDigits(ls) || jsonNumberIsPlainEpoch(lv) {
+			sess.nonDateAppMadeInt = true
+		}
 		if strings.ContainsAny(rs, "eE") || strings.ContainsAny(ls, "eE") {
 			rNorm, rSci := normalizeJSONNumberForDynamicVal(rs)
 			lNorm, lSci := normalizeJSONNumberForDynamicVal(ls)
@@ -7121,6 +9751,7 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 				prevDynCount := ordered.dynCount
 				prevAnyUnclear := ordered.anyUnclear
 				prevSoftDateUnclear := ordered.softDateUnclear
+				prevSoftBoltBM := ordered.softBoltBookmarks
 				prevUnclearCount := ordered.unclearCount
 				prevSameDist := ordered.sameDistDateCount
 				prevDiffBareDate := ordered.diffBareDateCount
@@ -7152,6 +9783,7 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 					ordered.dynCount = prevDynCount
 					ordered.anyUnclear = prevAnyUnclear
 					ordered.softDateUnclear = prevSoftDateUnclear
+					ordered.softBoltBookmarks = prevSoftBoltBM
 					ordered.unclearCount = prevUnclearCount
 					ordered.sameDistDateCount = prevSameDist
 					ordered.diffBareDateCount = prevDiffBareDate
@@ -7908,14 +10540,17 @@ func matchUnorderedJSONArray(sess *dynamicMatchSession, fieldName string, rv, lv
 	if ambiguous {
 		work.bindings = work.bindings[:beforeBindingsLen]
 		work.usedArrayReorder = true
+		work.usedUnorderedList = true
 	} else if reordered {
 		work.usedArrayReorder = true
+		work.usedUnorderedList = true
 	}
 	sess.adopt(work)
 	return vRes
 }
 
 func matchDynamicObjectKeys(sess *dynamicMatchSession, rv, lv map[string]any, recOnly, liveOnly []string, depth int) genericMatchVerdict {
+	sess.usedDynamicKeyRename = true
 	if sess.canceled() {
 		return genericMatchVerdict{}
 	}
@@ -8203,6 +10838,9 @@ func matchStructuredLinesPreparedWithMode(sess *dynamicMatchSession, recLines, l
 		}
 		rl, ll := recLines[i].body, liveLines[i].body
 		if rl == ll {
+			if inBinaryRun && isContentLengthHeaderLine(rl) {
+				continue
+			}
 			if reqBytesContainDateCandidate([]byte(rl)) {
 				toks, _ := splitLineTokens(rl)
 				for ti, tok := range toks {
@@ -8241,6 +10879,12 @@ func matchStructuredLineWithMode(sess *dynamicMatchSession, rl, ll string, isFir
 	lt := bytes.TrimSpace([]byte(ll))
 	if looksLikeJSONContainer(rt) && looksLikeJSONContainer(lt) && json.Valid(rt) && json.Valid(lt) {
 		return matchJSONBytes(sess, rt, lt)
+	}
+
+	if inBinaryRun && isContentLengthHeaderLine(rl) && isContentLengthHeaderLine(ll) {
+		sess.usedDyn = true
+		sess.dynCount++
+		return appMadeVerdict()
 	}
 
 	// Header-style "Name: Value" lines (e.g. text RPC / wire headers).
@@ -8367,6 +11011,18 @@ func matchStructuredLineWithMode(sess *dynamicMatchSession, rl, ll string, isFir
 		return unclearVerdict(sess.unclearField)
 	}
 	return appMadeVerdict()
+}
+
+func isContentLengthHeaderLine(line string) bool {
+	colon := strings.IndexByte(line, ':')
+	if colon <= 0 {
+		return false
+	}
+	if !strings.EqualFold(line[:colon], "content-length") {
+		return false
+	}
+	val := strings.TrimSpace(line[colon+1:])
+	return isPlainNumericWord(val)
 }
 
 func splitHeaderLine(line string) (name, val string, ok bool) {
@@ -8633,8 +11289,30 @@ func (s *dynamicMatchSession) matchInlineMaskedValue(fieldName, rv, lv string) (
 	if s.noiseChecker == nil || !s.noiseChecker.IsNoisy(rv) {
 		return false, genericMatchVerdict{}
 	}
+	if rv == lv {
+		s.noteEqualLeaf(fieldName, rv)
+		return true, sameVerdict()
+	}
 	if len(lv) == 0 {
 		return true, refuseGeneric(reasonDynamicVal, fieldName)
+	}
+	if fieldName != "" && (dynamicval.IsCredentialHeader(fieldName) || strings.EqualFold(fieldName, "cookie") || dynamicval.IsCorrelationHeader(fieldName)) {
+		return true, s.markUnclear(fieldName, "masked_inline_value")
+	}
+	// A noise mark only decides whether a recording MAY fit; evaluate the
+	// field as if unmarked first so fewer unclear leaves, known values, same
+	// clock distance, and equal leaves rank identically to unmarked fields.
+	// Only a refusal is downgraded to unclear.
+	probe := s.clone()
+	probe.noiseChecker = nil
+	v := matchTokenOrSegmented(probe, fieldName, rv, lv)
+	if probe.aborted {
+		s.aborted = true
+		return true, genericMatchVerdict{}
+	}
+	if !v.isRefused() {
+		s.adopt(probe)
+		return true, v
 	}
 	return true, s.markUnclear(fieldName, "masked_inline_value")
 }
@@ -8910,8 +11588,10 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 		sess.usedDyn = true
 		sess.dynCount++
 		if wholeKind == dynamicval.KindTimestamp {
-			if dynamicval.SameClockDistance(wholeRec, wholeLive, sess.opts) {
+			if sameExactClockDistance(wholeRec, wholeLive, sess.opts) {
 				sess.sameDistDateCount++
+			} else {
+				sess.missedSameClockDist = true
 			}
 			if isBareCalendarDate(wholeLive) {
 				sess.diffBareDateCount++
@@ -8928,7 +11608,11 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 		if dynamicval.SameClockDistance(wholeRec, wholeLive, sess.opts) {
 			sess.usedDyn = true
 			sess.dynCount++
-			sess.sameDistDateCount++
+			if sameExactClockDistance(wholeRec, wholeLive, sess.opts) {
+				sess.sameDistDateCount++
+			} else {
+				sess.missedSameClockDist = true
+			}
 			if isBareCalendarDate(wholeLive) {
 				sess.diffBareDateCount++
 			}
@@ -8949,6 +11633,22 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 				}
 			}
 			return appMadeVerdict()
+		}
+		if sess.strictWriteCommand && cutV.reason == reasonDynamicVal && !cutV.fromUnclearWrite {
+			isUnknown := wholeReason == "unrecognized changing value"
+			if !isUnknown && wholeReason == "origin index is incomplete" {
+				probeOpts := sess.opts
+				probeOpts.IndexIncomplete = false
+				pv, _, pr := dynamicval.MatchFieldValueVerdict(fieldName, wholeRec, wholeLive, probeOpts)
+				isUnknown = pv == dynamicval.VerdictUnclear && pr == "unrecognized changing value"
+			}
+			if isUnknown && (fieldName == "mqtt_topic" || strings.Contains(wholeRec, "/") || isStrictWriteRefusableValue(wholeRec, wholeLive)) {
+				if sess.writeRandomCodeLookup != nil && sess.writeRandomCodeLookup(fieldName, wholeLive, sess.opts) {
+					sess.dynCount++
+					return sess.markUnclearLeaf(fieldName, "random_code_column", wholeLive)
+				}
+				return cutV
+			}
 		}
 		return sess.markUnclear(fieldName, wholeReason)
 	default:
@@ -9701,6 +12401,15 @@ func matchSlashPathSegments(sess *dynamicMatchSession, fieldName, rPath, lPath s
 			}
 		}
 		if v := matchTokenOrSegmented(sess, segField, rSegs[i], lSegs[i]); v.isRefused() {
+			prevSeg := ""
+			if i > 0 {
+				prevSeg = rSegs[i-1]
+			}
+			if v.fromUnclearWrite && !sess.aborted && isStrictTopicClientIDChange(prevSeg, rSegs[i], lSegs[i]) {
+				sess.dynCount++
+				_ = sess.markUnclearLeaf(segField, "unrecognized changing value", lSegs[i])
+				continue
+			}
 			return v
 		}
 	}

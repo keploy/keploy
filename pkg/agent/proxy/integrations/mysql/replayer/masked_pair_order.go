@@ -303,7 +303,7 @@ func pickMaskedQueryCand(mockDb integrations.MockMemDb, cands []maskedQueryCand,
 // candidates: prefers a candidate with clean known-pair matches in the open
 // test (highest knownMatches, ties broken by recorded order), otherwise falls
 // back to the first unused recording in recorded order. noteMySQLMaskedServe
-// emits the single per-set Info notice for masked serves.
+// emits the single per-set Info notice.
 func pickMaskedExecCand(mockDb integrations.MockMemDb, cands []maskedExecCand, actMsg *mysql.StmtExecutePacket, liveExec liveExecStatement, liveStatementParams int) (*mysql.Response, *models.Mock) {
 	if len(cands) == 0 {
 		return nil, nil
@@ -389,6 +389,14 @@ func recordMySQLMaskedPairs(mockDb integrations.MockMemDb, req mysql.Request, ma
 	}
 	if len(pairs) == 0 {
 		return
+	}
+	for _, p := range pairs {
+		if p.rec != p.live {
+			// Emit the shared marked-field diff notice (field name only;
+			// non-date values are never stored) for >=5-word differing masked
+			// text right after consume succeeds.
+			integrations.RecordMarkedFieldDiffNotice(mockDb, "mysql", matchedMock.Name, "query", p.rec, p.live, 1, 1)
+		}
 	}
 	if st.record(key, pairs) {
 		integrations.WhenRestaged(mockDb, mysqlMaskedPairSlot{}, func() {

@@ -522,6 +522,7 @@ func (r *Replayer) rewindConsumedForRetryCycle(total *models.ConsumedHistory, ba
 	next := total.RewoundTo(baseline)
 	if r.exact != nil {
 		r.exact.rewinds = next.Rewinds()
+		r.exact.resetOverlapForRetryCycle()
 	}
 	return next
 }
@@ -836,6 +837,7 @@ type Replayer struct {
 	totalTestFailed       int
 	totalTestObsolete     int
 	totalTestIgnored      int
+	totalUncertainAnswers int
 	consumedMockNames     map[string]struct{} // distinct mock names consumed across all test sets in the current run; size emitted as Mocks-Consumed on the TestRun event
 	totalTestTimeTaken    time.Duration
 	failedTCsBySetID      map[string][]string
@@ -1191,7 +1193,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	r.forgetUnattributed()
 	r.completeTestReportMu.Lock()
 	r.completeTestReport = make(map[string]TestReportVerdict)
-	r.totalTests, r.totalTestPassed, r.totalTestFailed, r.totalTestObsolete, r.totalTestIgnored = 0, 0, 0, 0, 0
+	r.totalTests, r.totalTestPassed, r.totalTestFailed, r.totalTestObsolete, r.totalTestIgnored, r.totalUncertainAnswers = 0, 0, 0, 0, 0, 0
 	r.consumedMockNames = make(map[string]struct{})
 	r.totalTestTimeTaken = 0
 	r.refusedSets = nil
@@ -1610,6 +1612,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		initFailed := r.totalTestFailed
 		initObsolete := r.totalTestObsolete
 		initIgnored := r.totalTestIgnored
+		initUncertainAnswers := r.totalUncertainAnswers
 		initTimeTaken := r.totalTestTimeTaken
 		// Snapshot a copy of the run-level distinct mock set so per-attempt
 		// additions can be reverted on retry just like the int totals above.
@@ -1648,6 +1651,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			r.totalTestFailed = initFailed
 			r.totalTestObsolete = initObsolete
 			r.totalTestIgnored = initIgnored
+			r.totalUncertainAnswers = initUncertainAnswers
 			r.totalTestTimeTaken = initTimeTaken
 			// Re-clone from the snapshot so the next RunTestSet attempt
 			// mutates a fresh per-attempt copy without polluting the
@@ -3152,11 +3156,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		var s12Background bool
 		var returnedMoves map[string]string
 		var recordedWith []string
+		var keployTestMappings map[string][]models.MockEntry
 		if r.exactServing() {
 			// Under exact serving the mapping decides what each test case
 			// owns; a missing, disabled, or unreadable mapping falls back to
 			// test-window ownership (with one warning when unreadable).
-			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, err = r.provenMappingsOf(ctx, testSetID); err != nil {
+			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, keployTestMappings, err = r.provenMappingsWithCounts(ctx, testSetID); err != nil {
 				return nil, nil, err
 			}
 			s12Background = r.s12Serves(testSetID, recordedWith)
@@ -3349,7 +3354,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// recorded ownership whole.
 			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
 			r.planOmittedTestCandidates(testSetID, testCases, servingMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
-			r.planOverlapCandidates(testSetID, testCases, passThroughMockNames, fromWindows, filtered, unfiltered)
+			r.planOverlapCandidatesWithCounts(testSetID, testCases, passThroughMockNames, fromWindows, keployTestMappings, filtered, unfiltered)
+			if len(conf.Template) == 0 && len(conf.Secret) == 0 {
+				r.exact.order, r.exact.mainPass = passOrder(r.exact.orderOverlapTests(testCases))
+			}
 			r.exact.background = s12Background
 			r.exact.returned = returnedMoves
 			r.exact.stopsDerived = fromWindows
@@ -4163,6 +4171,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// A base path mocks nothing: none was consumed, and no agent could say.
 	if !r.noAgent {
 		consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx) // Getting mocks consumed during initial setup
+		if err == nil {
+			r.exact.noteUncertainAnswersNamed(consumedMocks)
+			consumedMocks = stripNoticeOnlyMocks(consumedMocks)
+		}
 		if err != nil {
 			unreadDrain = "what the application consumed before the first test"
 			noteConsumedFetchErr(err)
@@ -4453,6 +4465,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 
 	testsToRun := activeTestCases
+	if len(conf.Template) == 0 && len(conf.Secret) == 0 && r.exact != nil {
+		testsToRun = r.exact.orderOverlapTests(activeTestCases)
+	}
 	// Each pass's template values: a RetryPassing cycle that skips a test
 	// case still gives later ones the value a whole pass gives them.
 	tmplPass := newPassValues(tmplRun, activeTestCases)
@@ -4484,17 +4499,19 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			sendAborted = true
 		}
 	}
-	// drainBeforeFiling reads, under the proven switch, what a test that
-	// ends early (no answer, an answer of another type, or one judged on its
-	// start) consumed, before its row is filed: its calls are its own, not
-	// the next test's, whose drain would read them otherwise. Without the
-	// switch an early row files as it always did.
+	// drainBeforeFiling reads, under the proven switch or when exact serving
+	// has active overlap sharing, what a test that ends early (no answer, an
+	// answer of another type, or one judged on its start) consumed, before its
+	// row is filed: its calls are its own, not the next test's, whose drain
+	// would read them otherwise, and overlap planning needs both what it
+	// consumed and its finished state in default mode too. Without the switch
+	// on non-overlapping sets an early row files as it always did.
 	//
 	// answeredInGap and gapReadErr are what the gap before it answered of its
 	// calls in flight, read as it opened under exact serving
 	// (drainAnsweredInGap), and that read's failure: they are its own too.
 	drainBeforeFiling := func(ctx context.Context, name string, answeredInGap []models.MockState, gapReadErr error) {
-		if !provenswitch.On() || !r.instrument {
+		if (!provenswitch.On() && !r.exact.hasOverlapShared()) || !r.instrument {
 			return
 		}
 		early, err := r.hookImpl.GetConsumedMocks(ctx)
@@ -4512,6 +4529,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			return
 		}
 		r.exact.notePIIMaskedRelaxedOwned(name, answeredInGap)
+		r.exact.noteUncertainAnswers(name, early)
+		early = stripNoticeOnlyMocks(early)
 		r.exact.notePIIMaskedRelaxed(name, early)
 		early = append(answeredInGap, early...)
 		for _, m := range early {
@@ -4526,6 +4545,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// loop first judged the tests: ranging a map of them wrote a report's tests
 	// in an order that changed on every run.
 	finalTestCaseResults := newJudgedRows()
+	uncertainCountByTest := make(map[string]int)
 	// insertNow writes a row the test loop writes at once (IGNORED, no
 	// answer, an internal error). A test an earlier RetryPassing cycle judged
 	// has that cycle's row in finalTestCaseResults: it is written first and
@@ -4599,6 +4619,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						zap.String("testSetID", testSetID), zap.Error(err),
 						zap.String("next_step", "run keploy record again"))
 				}
+				r.exact.noteUncertainAnswersNamed(gap)
+				gap = stripNoticeOnlyMocks(gap)
 				for _, m := range gap {
 					totalConsumedMocks.Set(m)
 				}
@@ -4877,7 +4899,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				r.setCalls.markPIIMaskedRelaxedFor(testCase.Name, cutoff.Add(-unc))
 			}
 			r.exact.clearPIIMaskedRelaxed(testCase.Name)
+			r.exact.clearUncertainAnswers(testCase.Name)
+			delete(uncertainCountByTest, testCase.Name)
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, testCase.Name)
+			r.exact.noteUncertainAnswersOwned(testCase.Name, answeredInGap)
+			answeredInGap = stripNoticeOnlyMocks(answeredInGap)
 			notePIIMaskedConsumed(answeredInGap)
 			r.exact.notePIIMaskedRelaxedOwned(testCase.Name, answeredInGap)
 
@@ -4923,11 +4949,22 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				if retried {
 					resp, loopErr = retryResp, nil
 				} else {
+					r.exact.noteUncertainAnswers(testCase.Name, drainedConsumed)
+					drainedConsumed = stripNoticeOnlyMocks(drainedConsumed)
 					for _, m := range drainedConsumed {
 						totalConsumedMocks.Set(m)
 					}
 					notePIIMaskedConsumed(drainedConsumed)
 					r.exact.notePIIMaskedRelaxed(testCase.Name, drainedConsumed)
+					// Fold drainedConsumed into answeredInGap so
+					// drainBeforeFiling reports every mock this failed request
+					// consumed to r.exact.noteShares / overlapPlan.
+					if len(drainedConsumed) > 0 {
+						answeredInGap = append(answeredInGap, drainedConsumed...)
+					}
+					if drainErr != nil && gapReadErr == nil {
+						gapReadErr = drainErr
+					}
 					// No test's mapping reads this drain: its flagged mocks go
 					// to their owners by the release rule.
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
@@ -5041,9 +5078,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// fetch is treated the same as a failed non-instrument fetch
 			// (skip MockMismatches / MatchedCalls rather than emit stale data).
 			var instrumentConsumedFetchErr error
+			var perTestUncertainRaw []models.MockState
 			if r.instrument {
 				consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx)
 				if err == nil {
+					perTestUncertainRaw = consumedMocks
+					r.exact.noteUncertainAnswers(testCase.Name, consumedMocks)
+					consumedMocks = stripNoticeOnlyMocks(consumedMocks)
 					notePIIMaskedConsumed(consumedMocks)
 					r.exact.notePIIMaskedRelaxed(testCase.Name, consumedMocks)
 				}
@@ -5643,9 +5684,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					perTestConsumedKnown := r.instrument && instrumentConsumedFetchErr == nil
 					if !r.instrument && !r.noAgent {
 						if fetched, fetchErr := r.hookImpl.GetConsumedMocks(runTestSetCtx); fetchErr == nil {
-							perTestConsumed = fetched
+							perTestUncertainRaw = fetched
+							perTestConsumed = stripNoticeOnlyMocks(fetched)
 							perTestConsumedKnown = true
-							notePIIMaskedConsumed(fetched)
+							notePIIMaskedConsumed(perTestConsumed)
 						} else {
 							// Mirror the instrument-mode skip: leaves
 							// perTestConsumedKnown false so downstream skips
@@ -5809,6 +5851,19 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					if excused := r.drainExcusedAbsentHeaderNamesForTest(runTestSetCtx, testSetID, testCase.Name, opening); len(excused) > 0 {
 						testCaseResult.ExcusedAbsentHeaderNames = excused
 					}
+					if perTestConsumedKnown && r.exact == nil {
+						uncertainSrc := perTestUncertainRaw
+						if len(uncertainSrc) == 0 {
+							uncertainSrc = perTestConsumed
+						}
+						if uncertain, uCount := collectUncertainAnswersFromConsumedForTest(testCase.Name, uncertainSrc); uCount > 0 {
+							testCaseResult.UncertainAnswers = uncertain
+							testCaseResult.UncertainAnswerCount = uCount
+							uncertainCountByTest[testCase.Name] = uCount
+						} else {
+							delete(uncertainCountByTest, testCase.Name)
+						}
+					}
 
 					// Existing FailureInfo.MockMismatch semantics preserved:
 					// only set when the test became OBSOLETE due to a real
@@ -5897,7 +5952,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		testsToRun = nextTestsToRun
 		r.logger.Info("Retrying passing test cases to validate mock consistency", zap.Int("replay", replay+1), zap.Int("remaining_tests", len(testsToRun)))
 	}
-	for _, tcResult := range finalTestCaseResults.inRunOrder() {
+	finalRows := finalTestCaseResults.inRunOrder()
+	runOrder.sortPtrs(finalRows)
+	for _, tcResult := range finalRows {
 		insertStart := time.Now()
 		err := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, tcResult)
 		if time.Since(insertStart) > 50*time.Millisecond {
@@ -5969,6 +6026,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						zap.String("next_step", "run keploy record again"))
 				}
 			}
+			r.exact.noteUncertainAnswersNamed(gap)
+			gap = stripNoticeOnlyMocks(gap)
 			for _, m := range gap {
 				totalConsumedMocks.Set(m)
 			}
@@ -6185,7 +6244,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				r.setCalls.markPIIMaskedRelaxedFor(tc.Name, cutoff.Add(-unc))
 			}
 			r.exact.clearPIIMaskedRelaxed(tc.Name)
+			r.exact.clearUncertainAnswers(tc.Name)
+			delete(uncertainCountByTest, tc.Name)
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, tc.Name)
+			r.exact.noteUncertainAnswersOwned(tc.Name, answeredInGap)
+			answeredInGap = stripNoticeOnlyMocks(answeredInGap)
 			notePIIMaskedConsumed(answeredInGap)
 			r.exact.notePIIMaskedRelaxedOwned(tc.Name, answeredInGap)
 
@@ -6221,11 +6284,23 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				if retried {
 					resp, simErr = retryResp, nil
 				} else {
+					r.exact.noteUncertainAnswers(tc.Name, drainedConsumed)
+					drainedConsumed = stripNoticeOnlyMocks(drainedConsumed)
 					for _, m := range drainedConsumed {
 						totalConsumedMocks.Set(m)
 					}
 					notePIIMaskedConsumed(drainedConsumed)
 					r.exact.notePIIMaskedRelaxed(tc.Name, drainedConsumed)
+					// Fold drainedConsumed into answeredInGap so
+					// drainBeforeFiling reports every mock this failed
+					// streaming request consumed to r.exact.noteShares /
+					// overlapPlan.
+					if len(drainedConsumed) > 0 {
+						answeredInGap = append(answeredInGap, drainedConsumed...)
+					}
+					if drainErr != nil && gapReadErr == nil {
+						gapReadErr = drainErr
+					}
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
 					if drainErr != nil && unreadDrain == "" {
 						unreadDrain = "what " + tc.Name + " consumed before its connection reset"
@@ -6279,6 +6354,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if r.instrument {
 				consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx)
 				if err == nil {
+					r.exact.noteUncertainAnswers(tc.Name, consumedMocks)
+					consumedMocks = stripNoticeOnlyMocks(consumedMocks)
 					notePIIMaskedConsumed(consumedMocks)
 					r.exact.notePIIMaskedRelaxed(tc.Name, consumedMocks)
 				}
@@ -6540,6 +6617,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					noteConsumedFetchErr(drainErr)
 					utils.LogError(r.logger, drainErr, "failed to get consumed filtered mocks for streaming test")
 				}
+				r.exact.noteUncertainAnswers(tc.Name, additionalMocks)
+				additionalMocks = stripNoticeOnlyMocks(additionalMocks)
 				for _, m := range additionalMocks {
 					totalConsumedMocks.Set(m)
 					mockNames = append(mockNames, m.Name)
@@ -7253,6 +7332,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			(testSetStatus == models.TestSetStatusPassed || failedForNotFoundAlone(testSetStatus, failure, len(missing), realWhy, unclaimedReason))
 		if checkWorker {
 			workerMissing, workerUnread = r.awaitWorkerScope(runTestSetCtx, r.exact, totalConsumedMocks.Map(), func(read []models.MockState) {
+				r.exact.noteUncertainAnswersNamed(read)
+				read = stripNoticeOnlyMocks(read)
 				for _, m := range read {
 					totalConsumedMocks.Set(m)
 					allConsumedAcrossCycles[m.Name] = m
@@ -7304,6 +7385,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				if err != nil {
 					consumedAtStopUnread = err
 				} else {
+					r.exact.noteUncertainAnswersNamed(consumed)
+					consumed = stripNoticeOnlyMocks(consumed)
 					for _, m := range consumed {
 						totalConsumedMocks.Set(m)
 						allConsumedAcrossCycles[m.Name] = m
@@ -7555,8 +7638,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// With the proven switch off nothing else reads what the application
 	// consumed after the set's last read: the last test's publish made after
 	// it answered (its own by the release rule), or what a last test that got
-	// no answer consumed (drainBeforeFiling reads only under the switch), an
-	// earlier test's carry-over among it. Read now, before the prune and the
+	// no answer consumed without overlap sharing, an earlier test's carry-over
+	// among it. Read now, before the prune and the
 	// mapping, as the set's own, as the switch's stop drain is read: counted
 	// as consumed (so the prune keeps what was consumed, and a flagged mock
 	// whatever the verdict, keepWhateverTheVerdict), and its flagged mocks
@@ -7578,6 +7661,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				unreadDrain = "what the application consumed after the set's last read"
 			}
 		} else {
+			r.exact.noteUncertainAnswersNamed(late)
+			late = stripNoticeOnlyMocks(late)
 			for _, m := range late {
 				totalConsumedMocks.Set(m)
 				allConsumedAcrossCycles[m.Name] = m
@@ -8258,6 +8343,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	shape.unclaimedWhy = ownWhy
 	outsideOnly := failedOutsideOnly(testSetStatus, unclaimed, failedBySetCalls || failure > 0,
 		withUnchecked(uncheckedFirst, withCaptureIncomplete(captureIncomplete, describeTestSetFailure(testSetStatus, testCaseResults, shape))))
+	totalUncertainAnswers := applyUncertainAnswersToReport(r.exact, testCaseResults, uncertainCountByTest)
 	testReport = &models.TestReport{
 		Version:       models.GetVersion(),
 		TestSet:       testSetID,
@@ -8290,6 +8376,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		ExcusedAbsentHeaders:         r.absentExcused.summarize(allConsumedAcrossCycles),
 		AbsentHeadersNotApplied:      r.absentNotApplied.reason(),
 		AbsentHeaderNamesUnsupported: r.absentHeaderNames.isUnsupported(),
+		UncertainAnswerCount:         totalUncertainAnswers,
 	}
 	reportCtx := context.WithoutCancel(runTestSetCtx)
 	if fin, ok := r.hookImpl.(TestReportAbsentHeadersFinalizer); ok {
@@ -9047,14 +9134,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// An IGNORED set (everyTestIgnored) is shown in the run's summary as a set
 	// the run skips whole is.
 	verdict := TestReportVerdict{
-		total:     testReport.Total,
-		failed:    testReport.Failure,
-		passed:    testReport.Success,
-		obsolete:  testReport.Obsolete,
-		ignored:   testReport.Ignored,
-		status:    testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusIgnored,
-		duration:  timeTaken,
-		timeTaken: timeTaken.String(),
+		total:            testReport.Total,
+		failed:           testReport.Failure,
+		passed:           testReport.Success,
+		obsolete:         testReport.Obsolete,
+		ignored:          testReport.Ignored,
+		uncertainAnswers: testReport.UncertainAnswerCount,
+		status:           testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusIgnored,
+		duration:         timeTaken,
+		timeTaken:        timeTaken.String(),
 	}
 
 	r.completeTestReportMu.Lock()
@@ -9064,6 +9152,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	r.totalTestFailed += testReport.Failure
 	r.totalTestObsolete += testReport.Obsolete
 	r.totalTestIgnored += testReport.Ignored
+	r.totalUncertainAnswers += testReport.UncertainAnswerCount
 	r.totalTestTimeTaken += timeTaken
 	r.completeTestReportMu.Unlock()
 
@@ -9104,6 +9193,16 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					args = append(args, testReport.Ignored)
 				}
 
+				if uncertain := models.ReportUncertainAnswerCount(testReport); uncertain > 0 {
+					summaryFormat += "\tUncertain answers:  %s\n"
+					args = append(args, models.FormatUncertainAnswersCount(uncertain))
+					if details := formatTerminalUncertainLines(testReport); details != "" {
+						// Embed directly into summaryFormat rather than as a pp.Fprintf
+						// string arg, which pp v3 quotes via strconv.Quote.
+						summaryFormat += strings.ReplaceAll(details, "%", "%%")
+					}
+				}
+
 				summaryFormat += "\tTime Taken:         %s\n <=========================================> \n\n"
 				args = append(args, timeTakenStr)
 
@@ -9124,6 +9223,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 				if testReport.Ignored > 0 {
 					sb.WriteString(fmt.Sprintf("\tTotal test ignored: %d\n", testReport.Ignored))
+				}
+
+				if uncertain := models.ReportUncertainAnswerCount(testReport); uncertain > 0 {
+					sb.WriteString(fmt.Sprintf("\tUncertain answers:  %s\n", models.FormatUncertainAnswersCount(uncertain)))
+					sb.WriteString(formatTerminalUncertainLines(testReport))
 				}
 
 				sb.WriteString(fmt.Sprintf("\tTime Taken:         %s\n", timeTakenStr))
@@ -11057,6 +11161,7 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 	totalTestFailedSnapshot := r.totalTestFailed
 	totalTestObsoleteSnapshot := r.totalTestObsolete
 	totalTestIgnoredSnapshot := r.totalTestIgnored
+	totalUncertainAnswersSnapshot := r.totalUncertainAnswers
 	totalTestTimeTakenSnapshot := r.totalTestTimeTaken
 	reportSnapshot := make(map[string]TestReportVerdict, len(r.completeTestReport))
 	for key, val := range r.completeTestReport {
@@ -11098,6 +11203,10 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 			if totalTestIgnoredSnapshot > 0 {
 				summaryFormat += "\tTotal test ignored: %s\n"
 				summaryArgs = append(summaryArgs, totalTestIgnoredSnapshot)
+			}
+			if totalUncertainAnswersSnapshot > 0 {
+				summaryFormat += "\tUncertain answers: %s\n"
+				summaryArgs = append(summaryArgs, models.FormatUncertainAnswersCount(totalUncertainAnswersSnapshot))
 			}
 			summaryFormat += "\tTotal time taken: %s\n"
 			summaryArgs = append(summaryArgs, totalTestTimeTakenStr)
@@ -11184,6 +11293,9 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 			}
 			if totalTestIgnoredSnapshot > 0 {
 				_, _ = fmt.Fprintf(r.out(), "\tTotal test ignored: %d\n", totalTestIgnoredSnapshot)
+			}
+			if totalUncertainAnswersSnapshot > 0 {
+				_, _ = fmt.Fprintf(r.out(), "\tUncertain answers: %s\n", models.FormatUncertainAnswersCount(totalUncertainAnswersSnapshot))
 			}
 			_, _ = fmt.Fprintf(r.out(), "\tTotal time taken: %s\n", totalTestTimeTakenStr)
 
@@ -12007,8 +12119,13 @@ func (r *Replayer) resetResendUnsafe(ctx context.Context) (bool, []models.MockSt
 		r.logger.Debug("could not fetch consumed mocks to validate reset re-send; not retrying", zap.Error(err))
 		return true, nil, err
 	}
-	if len(consumed) > 0 {
+	if len(stripNoticeOnlyMocks(consumed)) > 0 {
 		return true, consumed, nil
+	}
+	if len(consumed) > 0 {
+		// Preserve any late/named uncertain notices without blocking a safe
+		// transport-reset resend when no real mock was consumed.
+		r.exact.noteUncertainAnswersNamed(consumed)
 	}
 	return false, nil, nil
 }

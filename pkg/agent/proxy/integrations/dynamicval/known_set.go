@@ -2208,15 +2208,22 @@ func (s *KnownSet) FromOutside(v string) bool {
 	if s == nil {
 		return false
 	}
-	h, canonical, hasCanon, ok := hashKnownValue(v)
-	if !ok {
-		return false
-	}
 	if s.frozen.Load() {
+		if len(s.outsideHashes) == 0 {
+			return false
+		}
+		h, canonical, hasCanon, ok := hashKnownValue(v)
+		if !ok {
+			return false
+		}
 		if containsSortedUint64(s.outsideHashes, h) {
 			return true
 		}
 		return hasCanon && containsSortedUint64(s.outsideHashes, canonical)
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -2238,15 +2245,22 @@ func (s *KnownSet) InRecordedSet(v string) bool {
 	if s == nil {
 		return false
 	}
-	h, canonical, hasCanon, ok := hashKnownValue(v)
-	if !ok {
-		return false
-	}
 	if s.frozen.Load() {
+		if len(s.recordHashes) == 0 {
+			return false
+		}
+		h, canonical, hasCanon, ok := hashKnownValue(v)
+		if !ok {
+			return false
+		}
 		if containsSortedUint64(s.recordHashes, h) {
 			return true
 		}
 		return hasCanon && containsSortedUint64(s.recordHashes, canonical)
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -2504,15 +2518,22 @@ func isASCIIWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
+var tokenSplitByteTable = func() [256]bool {
+	var t [256]bool
+	for c := 0; c < 0x20; c++ {
+		t[c] = true
+	}
+	for c := 0x7f; c < 256; c++ {
+		t[c] = true
+	}
+	for _, c := range []byte{' ', '"', '\'', ',', ';', '{', '}', '[', ']', '(', ')', '?', '&', '=', '<', '>'} {
+		t[c] = true
+	}
+	return t
+}()
+
 func isTokenSplitByte(c byte) bool {
-	if c < 0x20 || c >= 0x7f {
-		return true
-	}
-	switch c {
-	case ' ', '"', '\'', ',', ';', '{', '}', '[', ']', '(', ')', '?', '&', '=', '<', '>':
-		return true
-	}
-	return false
+	return tokenSplitByteTable[c]
 }
 
 // isFollowedByTimeOfDayWithSeconds reports whether text[pos:] begins with
@@ -2595,8 +2616,93 @@ func extractKnownTokens(text string, skipTimestamps bool, emit func(tok string))
 	extractKnownTokensDepth(text, skipTimestamps, 0, emit, nil)
 }
 
+func extractKnownTokensForMultiWordText(text string, emit func(tok string)) {
+	i := 0
+	n := len(text)
+	for i < n {
+		c := text[i]
+		if c == ' ' {
+			i++
+			continue
+		}
+		if c == '\\' {
+			if step, esc := isJSONEscapeSplit(text, i); esc {
+				i += step
+				continue
+			}
+			i++
+			continue
+		}
+		if tokenSplitByteTable[c] {
+			i++
+			continue
+		}
+		start := i
+		allASCIIAlpha := true
+		for i < n {
+			b := text[i]
+			if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+				i++
+				continue
+			}
+			if tokenSplitByteTable[b] || b == '\\' {
+				break
+			}
+			if (b == '.' || b == '!' || b == '?') && (i+1 == n || tokenSplitByteTable[text[i+1]]) {
+				i++
+				break
+			}
+			allASCIIAlpha = false
+			i++
+		}
+		if i-start < 6 {
+			continue
+		}
+		tok := text[start:i]
+		if allASCIIAlpha {
+			if !mayBeLettersOnlyBase64JSON(tok) {
+				continue
+			}
+		} else {
+			if tok[0] == ':' {
+				tok = strings.TrimLeft(tok, ":")
+			}
+			if len(tok) < 6 || (isLettersOnlyTextToken(tok) && !mayBeLettersOnlyBase64JSON(tok)) {
+				continue
+			}
+		}
+		if isKnownSetSkippedDate(tok) && isFollowedByTimeOfDayWithSeconds(text, i) {
+			i++ // consume space
+			for i < n && !tokenSplitByteTable[text[i]] && text[i] != '\\' {
+				i++
+			}
+			emit(text[start:i])
+			continue
+		}
+		emitSingleTokenDepth(tok, false, 0, emit, nil)
+		if strings.IndexByte(tok, '%') >= 0 {
+			if decoded, err := url.QueryUnescape(tok); err == nil && decoded != tok {
+				emitSingleTokenDepth(decoded, false, 0, emit, nil)
+			}
+		}
+	}
+}
+
 func extractKnownTokensWithSkippedDates(text string, skipTimestamps bool, emit func(tok string), emitSkippedDate func(tok string)) {
 	extractKnownTokensDepth(text, skipTimestamps, 0, emit, emitSkippedDate)
+}
+
+func mayBeLettersOnlyBase64JSON(tok string) bool {
+	if len(tok) < 8 {
+		return false
+	}
+	switch tok[0] {
+	case 'e':
+		return tok[1] >= 'w' && tok[1] <= 'z'
+	case 'W', 'I', 'C', 'D':
+		return true
+	}
+	return false
 }
 
 func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit func(tok string), emitSkippedDate func(tok string)) {

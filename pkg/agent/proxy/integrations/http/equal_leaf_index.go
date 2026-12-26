@@ -7,9 +7,11 @@ import (
 	"encoding/json/jsontext"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"hash/maphash"
 	"io"
 	"math"
+	"math/bits"
 	"mime"
 	"mime/multipart"
 	"net/url"
@@ -63,10 +65,18 @@ const (
 	// date leaves and ties equal/same-distance dates by recorded order.
 	// equalLeafDateSlotBit tags secondary time-of-day slot hashes in bit 62 so
 	// a single timestamp leaf matching both minute and slot buckets does not
-	// outscore a raw-equal date leaf.
-	equalLeafDateBit     uint64 = 1 << 63
-	equalLeafDateSlotBit uint64 = 1 << 62
-	equalLeafTagMask     uint64 = equalLeafDateBit | equalLeafDateSlotBit
+	// outscore a raw-equal date leaf. equalLeafDateRawBit tags RAW_DATE leaves
+	// in bit 61 so ubiquitous DATE_DIST leaves can suppress accidental raw-equal
+	// timestamp boosts on the same field when the live value is clock-moved.
+	// Bits 55..60 carry a 6-bit field-path slot on date leaves so RAW_DATE +
+	// DATE_DIST on the same field count at most 1 date hit.
+	equalLeafDateBit        uint64 = 1 << 63
+	equalLeafDateSlotBit    uint64 = 1 << 62
+	equalLeafDateRawBit     uint64 = 1 << 61
+	equalLeafTagMask        uint64 = equalLeafDateBit | equalLeafDateSlotBit | equalLeafDateRawBit
+	equalLeafDateFieldShift        = 55
+	equalLeafDateFieldMask  uint64 = 0x3f << equalLeafDateFieldShift
+	equalLeafDatePayloadMsk uint64 = (uint64(1) << equalLeafDateFieldShift) - 1
 )
 
 var equalLeafHashSeed = maphash.MakeSeed()
@@ -182,10 +192,11 @@ func dynPoolEqualLeafCacheFor(ix *dynamicPoolBucketIndex) *equalLeafBucketCache 
 // every recording in the bucket (when len(recs) >= 2) are omitted so
 // boilerplate never inflates counts or scans.
 type equalLeafBucket struct {
-	recs      []*models.Mock
-	recIndex  map[*models.Mock]int
-	recLeaves [][]uint64       // sorted non-ubiquitous leaf hashes per recIdx
-	postings  map[uint64][]int // leaf hash -> sorted recIdx slice
+	recs         []*models.Mock
+	recIndex     map[*models.Mock]int
+	recLeaves    [][]uint64          // sorted non-ubiquitous leaf hashes per recIdx
+	postings     map[uint64][]int    // leaf hash -> sorted recIdx slice
+	ubiqDateDist map[uint64]struct{} // ubiquitous DATE_DIST hashes dropped from postings
 
 	cursorMu       sync.Mutex
 	cursorStamp    uint64
@@ -316,7 +327,11 @@ func buildEqualLeafBucket(ctx context.Context, entries []*models.Mock, pos []int
 	}
 
 	// Drop leaves present in every recording of the bucket (when >= 2 recs).
+	// Remember ubiquitous DATE_DIST hashes so propose knows every recording in
+	// the bucket already fits that field by clock distance and never lets an
+	// accidental raw-equal timestamp neighbor outscore earlier recordings.
 	var dropped map[uint64]struct{}
+	var ubiqDateDist map[uint64]struct{}
 	if totalRecs >= 2 {
 		for h, pl := range postings {
 			if len(pl) == totalRecs {
@@ -324,6 +339,12 @@ func buildEqualLeafBucket(ctx context.Context, entries []*models.Mock, pos []int
 					dropped = make(map[uint64]struct{}, 8)
 				}
 				dropped[h] = struct{}{}
+				if (h&equalLeafDateBit) != 0 && (h&(equalLeafDateSlotBit|equalLeafDateRawBit)) == 0 {
+					if ubiqDateDist == nil {
+						ubiqDateDist = make(map[uint64]struct{}, 4)
+					}
+					ubiqDateDist[h] = struct{}{}
+				}
 				delete(postings, h)
 			}
 		}
@@ -359,10 +380,11 @@ func buildEqualLeafBucket(ctx context.Context, entries []*models.Mock, pos []int
 	}
 
 	return &equalLeafBucket{
-		recs:      recs,
-		recIndex:  recIndex,
-		recLeaves: recLeaves,
-		postings:  postings,
+		recs:         recs,
+		recIndex:     recIndex,
+		recLeaves:    recLeaves,
+		postings:     postings,
+		ubiqDateDist: ubiqDateDist,
 	}, nil
 }
 
@@ -437,15 +459,26 @@ func countSortedLeafIntersection(liveLeaves, recLeaves []uint64) int {
 }
 
 func countSortedLeafIntersectionDetailed(liveLeaves, recLeaves []uint64) (nonDateEq, dateEq int) {
+	return countSortedLeafIntersectionFiltered(liveLeaves, recLeaves, 0)
+}
+
+func countSortedLeafIntersectionFiltered(liveLeaves, recLeaves []uint64, skipDateFields uint64) (nonDateEq, dateEq int) {
 	if len(liveLeaves) == 0 || len(recLeaves) == 0 {
 		return 0, 0
 	}
+	var dateFields uint64
 	var slotOnly bool
 	if !slices.IsSorted(liveLeaves) {
 		var seenSmall [16]uint64
 		seenN := 0
 		var seenMap map[uint64]struct{}
 		for _, h := range liveLeaves {
+			if skipDateFields != 0 && (h&equalLeafDateBit) != 0 {
+				slot := (h & equalLeafDateFieldMask) >> equalLeafDateFieldShift
+				if (skipDateFields & (uint64(1) << slot)) != 0 {
+					continue
+				}
+			}
 			if _, found := slices.BinarySearch(recLeaves, h); !found {
 				continue
 			}
@@ -472,9 +505,11 @@ func countSortedLeafIntersectionDetailed(liveLeaves, recLeaves []uint64) (nonDat
 			} else if (h & equalLeafDateSlotBit) != 0 {
 				slotOnly = true
 			} else {
-				dateEq++
+				slot := (h & equalLeafDateFieldMask) >> equalLeafDateFieldShift
+				dateFields |= uint64(1) << slot
 			}
 		}
+		dateEq = bits.OnesCount64(dateFields)
 		if dateEq == 0 && slotOnly {
 			dateEq = 1
 		}
@@ -494,10 +529,15 @@ func countSortedLeafIntersectionDetailed(liveLeaves, recLeaves []uint64) (nonDat
 			if !hasLast || lv != lastMatched {
 				if (lv & equalLeafDateBit) == 0 {
 					nonDateEq++
-				} else if (lv & equalLeafDateSlotBit) != 0 {
-					slotOnly = true
 				} else {
-					dateEq++
+					slot := (lv & equalLeafDateFieldMask) >> equalLeafDateFieldShift
+					if skipDateFields == 0 || (skipDateFields&(uint64(1)<<slot)) == 0 {
+						if (lv & equalLeafDateSlotBit) != 0 {
+							slotOnly = true
+						} else {
+							dateFields |= uint64(1) << slot
+						}
+					}
 				}
 				lastMatched = lv
 				hasLast = true
@@ -506,6 +546,7 @@ func countSortedLeafIntersectionDetailed(liveLeaves, recLeaves []uint64) (nonDat
 			j++
 		}
 	}
+	dateEq = bits.OnesCount64(dateFields)
 	if dateEq == 0 && slotOnly {
 		dateEq = 1
 	}
@@ -519,9 +560,9 @@ type matchedPosting struct {
 }
 
 type recScore struct {
-	nonDateEq int
-	dateEq    int
-	slotHit   bool
+	nonDateEq  int
+	dateFields uint64
+	slotHit    bool
 }
 
 type scoredRec struct {
@@ -565,6 +606,20 @@ func (b *equalLeafBucket) propose(
 		b.cursorMu.Unlock()
 	}
 
+	// If every recording in the bucket shares a DATE_DIST leaf that the live
+	// request also emits (e.g. every recorded write had "ts": now), skip
+	// RAW_DATE / slot postings for that field so an accidental raw-equal
+	// timestamp neighbor never outscores earlier same-clock-distance recordings.
+	var ubiqLiveDateFields uint64
+	if len(b.ubiqDateDist) > 0 && len(liveLeaves) > 0 {
+		for _, h := range liveLeaves {
+			if _, ok := b.ubiqDateDist[h]; ok {
+				slot := (h & equalLeafDateFieldMask) >> equalLeafDateFieldShift
+				ubiqLiveDateFields |= uint64(1) << slot
+			}
+		}
+	}
+
 	// Collect matched non-ubiquitous postings.
 	var matchedStack [16]matchedPosting
 	matched := matchedStack[:0]
@@ -577,6 +632,12 @@ func (b *equalLeafBucket) propose(
 			}
 			prevH = h
 			hasPrev = true
+			if ubiqLiveDateFields != 0 && (h&equalLeafDateBit) != 0 {
+				slot := (h & equalLeafDateFieldMask) >> equalLeafDateFieldShift
+				if (ubiqLiveDateFields & (uint64(1) << slot)) != 0 {
+					continue
+				}
+			}
 			pl := b.postings[h]
 			if len(pl) == 0 {
 				continue
@@ -672,6 +733,7 @@ func (b *equalLeafBucket) propose(
 	for _, mp := range matched {
 		isDate := (mp.hash & equalLeafDateBit) != 0
 		isSlot := (mp.hash & equalLeafDateSlotBit) != 0
+		dateBit := uint64(1) << ((mp.hash & equalLeafDateFieldMask) >> equalLeafDateFieldShift)
 		rem := len(mp.list) - mp.start
 		if rem <= equalLeafRarePostingThreshold {
 			for _, recIdx := range mp.list[mp.start:] {
@@ -685,7 +747,7 @@ func (b *equalLeafBucket) propose(
 					} else if isSlot {
 						sc.slotHit = true
 					} else {
-						sc.dateEq++
+						sc.dateFields |= dateBit
 					}
 					counts[recIdx] = sc
 					continue
@@ -697,7 +759,7 @@ func (b *equalLeafBucket) propose(
 					} else if isSlot {
 						sc.slotHit = true
 					} else {
-						sc.dateEq = 1
+						sc.dateFields = dateBit
 					}
 					counts[recIdx] = sc
 				}
@@ -729,14 +791,14 @@ func (b *equalLeafBucket) propose(
 	scored := make([]scoredRec, 0, len(counts))
 	if hadHuge {
 		for recIdx := range counts {
-			nd, de := countSortedLeafIntersectionDetailed(liveLeaves, b.recLeaves[recIdx])
+			nd, de := countSortedLeafIntersectionFiltered(liveLeaves, b.recLeaves[recIdx], ubiqLiveDateFields)
 			if nd > 0 || de > 0 {
 				scored = append(scored, scoredRec{recIdx: recIdx, nonDateEq: nd, dateEq: de})
 			}
 		}
 	} else {
 		for recIdx, sc := range counts {
-			de := sc.dateEq
+			de := bits.OnesCount64(sc.dateFields)
 			if de == 0 && sc.slotHit {
 				de = 1
 			}
@@ -842,10 +904,23 @@ func (lc *leafCollector) addHash(h uint64) {
 	lc.hashes = append(lc.hashes, h&^equalLeafTagMask)
 }
 
-func (lc *leafCollector) addDateHash(h uint64, isSlot bool) {
-	v := (h &^ equalLeafTagMask) | equalLeafDateBit
+func dateLeafFieldSlot(kind byte, path string) uint64 {
+	var h maphash.Hash
+	h.SetSeed(equalLeafHashSeed)
+	_ = h.WriteByte('F')
+	_ = h.WriteByte(kind)
+	_, _ = h.WriteString(path)
+	return h.Sum64() & 0x3f
+}
+
+func (lc *leafCollector) addDateHash(h uint64, kind byte, path string, isSlot, isRaw bool) {
+	slot := dateLeafFieldSlot(kind, path)
+	v := (h & equalLeafDatePayloadMsk) | (slot << equalLeafDateFieldShift) | equalLeafDateBit
 	if isSlot {
 		v |= equalLeafDateSlotBit
+	}
+	if isRaw {
+		v |= equalLeafDateRawBit
 	}
 	lc.hashes = append(lc.hashes, v)
 }
@@ -926,7 +1001,7 @@ func (lc *leafCollector) emitRawDateLeaf(kind byte, path string, rawVal string) 
 	_, _ = h.WriteString(path)
 	_ = h.WriteByte(0)
 	_, _ = h.WriteString(rawVal)
-	lc.addDateHash(h.Sum64(), false)
+	lc.addDateHash(h.Sum64(), kind, path, false, true)
 }
 
 func (lc *leafCollector) emitDateDistLeaf(kind byte, path string, subKind byte, fmtCode uint8, v1, v2 int64) {
@@ -941,7 +1016,7 @@ func (lc *leafCollector) emitDateDistLeaf(kind byte, path string, subKind byte, 
 	binary.LittleEndian.PutUint64(buf[:8], uint64(v1))
 	binary.LittleEndian.PutUint64(buf[8:], uint64(v2))
 	_, _ = h.Write(buf[:])
-	lc.addDateHash(h.Sum64(), subKind == 's')
+	lc.addDateHash(h.Sum64(), kind, path, subKind == 's', false)
 }
 
 func (lc *leafCollector) emitDateTimeLeaf(kind byte, path string, rawVal string, dt parsedDateTimeLeaf) {
@@ -1179,14 +1254,115 @@ func classifyDateTimeLeaf(s string, isNumeric bool) (parsedDateTimeLeaf, bool) {
 	return parsedDateTimeLeaf{}, false
 }
 
+func (lc *leafCollector) emitHourlyFolderLeaf(kind byte, path string, y, mo, d, h int) {
+	rawVal := fmt.Sprintf("%04d/%02d/%02d/%02d", y, mo, d, h)
+	if lc.clock.IsZero() {
+		lc.emitRawDateLeaf(kind, path, rawVal)
+		return
+	}
+	valHour := time.Date(y, time.Month(mo), d, h, 0, 0, 0, time.UTC)
+	clkUTC := lc.clock.UTC()
+	clkHour := time.Date(clkUTC.Year(), clkUTC.Month(), clkUTC.Day(), clkUTC.Hour(), 0, 0, 0, time.UTC)
+	hourDelta := int64(valHour.Sub(clkHour) / time.Hour)
+	maxHours := int64(equalLeafMaxDateDays) * 24
+	if hourDelta > maxHours || hourDelta < -maxHours {
+		lc.emitRawDateLeaf(kind, path, rawVal)
+		return
+	}
+	if !lc.isRecorded && lc.knownFromInbound != nil && lc.knownFromInbound(rawVal) {
+		lc.emitRawDateLeaf(kind, path, rawVal)
+		return
+	}
+	lc.emitDateDistLeaf(kind, path, 'h', dtFmtCompactDateHour, hourDelta, 0)
+	lc.emitRawDateLeaf(kind, path, rawVal)
+}
+
+func collectPathEqualLeaves(lc *leafCollector, path string, n strictNoise) {
+	if path == "" || path == "/" {
+		return
+	}
+	segs := strings.Split(path, "/")
+	for i := 0; i < len(segs); i++ {
+		seg := segs[i]
+		if seg == "" {
+			continue
+		}
+		if len(n.url) > 0 && maskURLNoise(seg, n.url) != seg {
+			continue
+		}
+		segKey := strconv.Itoa(i)
+		// Recognize dated folder runs (YYYY/MM/DD/HH, YYYY/MM/DD, YYYY-MM-DD/HH)
+		// so moving date/hour folder segments emit clock-distance date leaves
+		// rather than inflating non-date equal-leaf counts.
+		if y, okY := parseDateFolderUint(seg, 4, 4, 1970, 2100); okY && i+2 < len(segs) {
+			if mo, okM := parseDateFolderUint(segs[i+1], 1, 2, 1, 12); okM {
+				if d, okD := parseDateFolderUint(segs[i+2], 1, 2, 1, 31); okD && isValidCalendarDate(y, mo, d) {
+					if i+3 < len(segs) {
+						if hr, okH := parseDateFolderUint(segs[i+3], 2, 2, 0, 23); okH {
+							lc.emitHourlyFolderLeaf('P', segKey, y, mo, d, hr)
+							i += 3
+							continue
+						}
+					}
+					lc.emitScalarLeaf('P', segKey, fmt.Sprintf("%04d-%02d-%02d", y, mo, d), false)
+					i += 2
+					continue
+				}
+			}
+		}
+		if len(seg) == 10 && seg[4] == '-' && seg[7] == '-' && i+1 < len(segs) {
+			if dt, err := time.Parse("2006-01-02", seg); err == nil {
+				if hr, okH := parseDateFolderUint(segs[i+1], 2, 2, 0, 23); okH {
+					lc.emitHourlyFolderLeaf('P', segKey, dt.Year(), int(dt.Month()), dt.Day(), hr)
+					i++
+					continue
+				}
+			}
+		}
+		lc.emitScalarLeaf('P', segKey, seg, false)
+	}
+}
+
+type cachedRecordedEqualLeaves struct {
+	mock       weak.Pointer[models.Mock]
+	req        weak.Pointer[models.HTTPReq]
+	noiseKey   string
+	recordedAt time.Time
+	rawURL     string
+	bodyPtr    uintptr
+	bodyLen    int
+	bodySample [64]byte
+	leaves     []uint64
+}
+
+type recordedEqualLeafCleanupKey struct {
+	addr uintptr
+	mock weak.Pointer[models.Mock]
+}
+
+var recordedEqualLeafDocs sync.Map // uintptr(*models.Mock) -> *cachedRecordedEqualLeaves
+
+func forgetRecordedEqualLeaves(key recordedEqualLeafCleanupKey) {
+	if v, ok := recordedEqualLeafDocs.Load(key.addr); ok {
+		if c := v.(*cachedRecordedEqualLeaves); c.mock == key.mock {
+			recordedEqualLeafDocs.CompareAndDelete(key.addr, c)
+		}
+	}
+}
+
 func extractLiveEqualLeafHashes(r *req, n strictNoise, liveClock time.Time, knownFromInbound func(string) bool) []uint64 {
 	lc := leafCollector{
 		clock:            liveClock,
 		isRecorded:       false,
 		knownFromInbound: knownFromInbound,
 	}
-	if r.url != nil && r.url.RawQuery != "" {
-		collectQueryEqualLeaves(&lc, parseQueryValuesForFP(r.url.RawQuery), n)
+	if r.url != nil {
+		if r.url.Path != "" {
+			collectPathEqualLeaves(&lc, r.url.Path, n)
+		}
+		if r.url.RawQuery != "" {
+			collectQueryEqualLeaves(&lc, parseQueryValuesForFP(r.url.RawQuery), n)
+		}
 	}
 	ct := ""
 	if r.header != nil {
@@ -1201,11 +1377,56 @@ func extractRecordedEqualLeafHashes(m *models.Mock, n strictNoise) []uint64 {
 		return nil
 	}
 	r := m.Spec.HTTPReq
+	recAt := recordedTimestampOf(m)
+	nk, cacheable := equalLeafNoiseKey(n)
+	if cacheable && !r.BodyUndecoded {
+		addr := uintptr(unsafe.Pointer(m))
+		bodyLen := len(r.Body)
+		var bodyPtr uintptr
+		var sample [64]byte
+		if bodyLen > 0 {
+			bodyPtr = uintptr(unsafe.Pointer(unsafe.StringData(r.Body)))
+			sample = sampleStringBytes(r.Body)
+		}
+		if v, ok := recordedEqualLeafDocs.Load(addr); ok {
+			c := v.(*cachedRecordedEqualLeaves)
+			if c.mock.Value() == m && c.req.Value() == r &&
+				c.noiseKey == nk && c.recordedAt.Equal(recAt) &&
+				c.rawURL == r.URL && c.bodyPtr == bodyPtr &&
+				c.bodyLen == bodyLen && c.bodySample == sample {
+				return c.leaves
+			}
+		}
+		leaves := extractRecordedEqualLeafHashesUncached(m, r, recAt, n)
+		wp := weak.Make(m)
+		entry := &cachedRecordedEqualLeaves{
+			mock:       wp,
+			req:        weak.Make(r),
+			noiseKey:   nk,
+			recordedAt: recAt,
+			rawURL:     r.URL,
+			bodyPtr:    bodyPtr,
+			bodyLen:    bodyLen,
+			bodySample: sample,
+			leaves:     leaves,
+		}
+		if old, _ := recordedEqualLeafDocs.Swap(addr, entry); old == nil || old.(*cachedRecordedEqualLeaves).mock != wp {
+			runtime.AddCleanup(m, forgetRecordedEqualLeaves, recordedEqualLeafCleanupKey{addr: addr, mock: wp})
+		}
+		return leaves
+	}
+	return extractRecordedEqualLeafHashesUncached(m, r, recAt, n)
+}
+
+func extractRecordedEqualLeafHashesUncached(m *models.Mock, r *models.HTTPReq, recAt time.Time, n strictNoise) []uint64 {
 	lc := leafCollector{
-		clock:      recordedTimestampOf(m),
+		clock:      recAt,
 		isRecorded: true,
 	}
-	_, vals := recordedStrictURL(m)
+	recPath, vals := recordedStrictURL(m)
+	if recPath != "" {
+		collectPathEqualLeaves(&lc, recPath, n)
+	}
 	if len(vals) > 0 {
 		collectQueryEqualLeaves(&lc, vals, n)
 	}

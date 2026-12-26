@@ -188,7 +188,7 @@ func genericColdCacheKeysFromRaw(raw []byte) []string {
 	keys := []string{sha256HexKey("g:eq:", raw)}
 	// AMQP 0-9-1 handshake/setup frames (channel zeroed; start-ok sorted
 	// without connection_name while preserving exact mechanism/credentials).
-	if isGenericBinaryReadRequest(raw) {
+	if isGenericBinaryReadRequest(raw, nil) {
 		if norm, ok := normalizeAMQPSetupForColdCache(raw); ok && !bytes.Equal(norm, raw) {
 			keys = append(keys, sha256HexKey("g:amqp:", norm))
 		}
@@ -350,6 +350,7 @@ func tryMatchColdCacheRead(
 				if len(recCQLTS) == 8 && len(liveCQLTS) == 8 && !bytes.Equal(recCQLTS, liveCQLTS) {
 					tsOpts := baseOpts
 					tsOpts.RecordedAt = m.Spec.ReqTimestampMock
+					tsOpts = normalizeGenericClockOpts(tsOpts)
 					_, _, matched = isBinaryEpochWindowValid(recCQLTS, liveCQLTS, true, tsOpts)
 				} else {
 					matched = len(recCQLTS) == len(liveCQLTS)
@@ -1157,6 +1158,722 @@ func noteGenericAMQPNoReplyExhausted(logger *zap.Logger, db integrations.MockMem
 		zap.String("protocol", "amqp091"))
 }
 
+// splitMQTTPublishUnits decomposes a coalesced MQTT stream (e.g.
+// [P1, P2, ..., PINGREQ] or [P1, P2]) into individual valid PUBLISH packet
+// slices while noting any interleaved/trailing PINGREQ (0xC0 0x00) frames.
+func splitMQTTPublishUnits(raw []byte) ([][]byte, bool, bool) {
+	if len(raw) < 5 {
+		return nil, false, false
+	}
+	pos := 0
+	hasPingReq := false
+	var units [][]byte
+	for pos < len(raw) {
+		if len(raw)-pos >= 2 && raw[pos] == 0xc0 && raw[pos+1] == 0x00 {
+			hasPingReq = true
+			pos += 2
+			continue
+		}
+		span, ok := decodeMQTTPublishSpan(raw[pos:])
+		if !ok {
+			return nil, false, false
+		}
+		units = append(units, raw[pos:pos+span])
+		pos += span
+	}
+	return units, hasPingReq, len(units) > 0
+}
+
+// splitMQTTPubAckResponses decomposes a recorded binary response made strictly
+// of MQTT PUBACK (0x40 0x02 <id_hi> <id_lo>) packets into one slice per ack.
+func splitMQTTPubAckResponses(resps []models.Payload) ([][]byte, bool) {
+	raw, ok := recordedPayloadsBytes(resps, maxGenericDynamicValBytes)
+	if !ok || len(raw) < 4 || len(raw)%4 != 0 {
+		return nil, false
+	}
+	acks := make([][]byte, 0, len(raw)/4)
+	for pos := 0; pos < len(raw); pos += 4 {
+		if raw[pos] != 0x40 || raw[pos+1] != 0x02 {
+			return nil, false
+		}
+		acks = append(acks, raw[pos:pos+4])
+	}
+	return acks, len(acks) > 0
+}
+
+// splitSTOMPSendUnits decomposes a coalesced STOMP write ([S1, S2, ...]) into
+// individual valid SEND frame byte slices.
+func splitSTOMPSendUnits(raw []byte) ([][]byte, bool) {
+	pos := 0
+	var units [][]byte
+	for pos < len(raw) {
+		for pos < len(raw) && (raw[pos] == '\n' || raw[pos] == '\r') {
+			pos++
+		}
+		if pos >= len(raw) {
+			break
+		}
+		rem := raw[pos:]
+		var hdrStart int
+		switch {
+		case bytes.HasPrefix(rem, []byte("SEND\n")):
+			hdrStart = 5
+		case bytes.HasPrefix(rem, []byte("SEND\r\n")):
+			hdrStart = 6
+		default:
+			return nil, false
+		}
+		hdrBytes, afterSep, sepOK := splitSTOMPHeaderBody(rem[hdrStart:])
+		if !sepOK {
+			return nil, false
+		}
+		sepOff := len(rem) - len(afterSep)
+		contentLen := -1
+		for scan := hdrBytes; len(scan) > 0; {
+			var line []byte
+			if nl := bytes.IndexByte(scan, '\n'); nl >= 0 {
+				line = scan[:nl]
+				scan = scan[nl+1:]
+			} else {
+				line = scan
+				scan = nil
+			}
+			if len(line) > 0 && line[len(line)-1] == '\r' {
+				line = line[:len(line)-1]
+			}
+			if colon := bytes.IndexByte(line, ':'); colon > 0 {
+				name := string(line[:colon])
+				val := strings.TrimSpace(string(line[colon+1:]))
+				if strings.EqualFold(name, "content-length") && isPlainNumericWord(val) {
+					if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+						contentLen = n
+					}
+				}
+			}
+		}
+		var frameEnd int
+		if contentLen >= 0 {
+			if contentLen >= len(afterSep) || afterSep[contentLen] != 0x00 {
+				return nil, false
+			}
+			frameEnd = sepOff + contentLen + 1
+		} else {
+			nul := bytes.IndexByte(afterSep, 0x00)
+			if nul < 0 {
+				return nil, false
+			}
+			frameEnd = sepOff + nul + 1
+		}
+		unit := rem[:frameEnd]
+		if _, ok := parseSTOMPSendFrame(unit); !ok {
+			return nil, false
+		}
+		units = append(units, unit)
+		pos += frameEnd
+	}
+	return units, len(units) > 0
+}
+
+func isMQTTResponsePingRespOrEmpty(resps []models.Payload) bool {
+	if len(resps) == 0 {
+		return true
+	}
+	raw, ok := recordedPayloadsBytes(resps, 64)
+	if !ok || len(raw) == 0 {
+		return true
+	}
+	if len(raw)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(raw); i += 2 {
+		if raw[i] != 0xd0 || raw[i+1] != 0x00 {
+			return false
+		}
+	}
+	return true
+}
+
+func bytesPayload(b []byte) []models.Payload {
+	if len(b) == 0 {
+		return nil
+	}
+	return []models.Payload{{
+		Origin: models.FromServer,
+		Message: []models.OutputBinary{{
+			Type: "binary",
+			Data: base64.StdEncoding.EncodeToString(b),
+		}},
+	}}
+}
+
+func noteGenericMQTTNoReplyExhausted(logger *zap.Logger, db integrations.MockMemDb, proto string) {
+	if logger == nil {
+		return
+	}
+	st, _, _, hasScope := getGenericDynamicEcho(db)
+	first := st == nil || !hasScope
+	if st != nil && hasScope {
+		st.mu.Lock()
+		if !st.setMQTTNoReplyNoticed {
+			st.setMQTTNoReplyNoticed = true
+			first = true
+		}
+		st.mu.Unlock()
+	}
+	if first {
+		logger.Info("generic: joined broker publish had no remaining recorded publish; kept connection open (one notice per test set)",
+			zap.String("protocol", proto))
+		return
+	}
+	logger.Debug("generic: joined broker publish had no remaining recorded publish; kept connection open",
+		zap.String("protocol", proto))
+}
+
+// tryMatchMQTTOrSTOMPJoinedPublish matches single or coalesced live MQTT
+// PUBLISH / STOMP SEND writes against unclaimed units inside joined
+// multi-publish recordings ([P1, P2, ..., PINGREQ] -> PINGRESP,
+// [P1, P2] -> [A1, A2], or [S1, S2]), strictly enforcing the closed-list
+// publish judge on each unit and claiming each recorded unit at most once.
+func tryMatchMQTTOrSTOMPJoinedPublish(
+	ctx context.Context,
+	logger *zap.Logger,
+	reqBuff [][]byte,
+	reqKey uint64,
+	serving, mockDb integrations.MockMemDb,
+	ownMocks, bgMocks []*models.Mock,
+	baseOpts dynamicval.Options,
+	useOutsidePool, outside bool,
+) (amqpNoReplyOutcome, []models.Payload) {
+	total := totalBytes(reqBuff)
+	if total < 5 || total > maxGenericDynamicValBytes {
+		return amqpNoReplyNotApplicable, nil
+	}
+	liveRaw := joinChunksBounded(reqBuff, total)
+	protoKind := 0 // 1=MQTT, 2=STOMP
+	var liveUnits [][]byte
+	liveHasPingReq := false
+	if u, hasPing, ok := splitMQTTPublishUnits(liveRaw); ok {
+		protoKind = 1
+		liveUnits = u
+		liveHasPingReq = hasPing
+	} else if u, ok := splitSTOMPSendUnits(liveRaw); ok {
+		protoKind = 2
+		liveUnits = u
+	}
+	if protoKind == 0 || len(liveUnits) == 0 {
+		return amqpNoReplyNotApplicable, nil
+	}
+
+	allLiveNoReply := true
+	if protoKind == 1 {
+		for _, lu := range liveUnits {
+			if pkt, ok := parseMQTTPublishPacket(lu); !ok || pkt.qos > 0 {
+				allLiveNoReply = false
+				break
+			}
+		}
+	} else {
+		for _, lu := range liveUnits {
+			f, ok := parseSTOMPSendFrame(lu)
+			if !ok {
+				allLiveNoReply = false
+				break
+			}
+			for _, h := range f.headers {
+				if strings.EqualFold(h.name, "receipt") {
+					allLiveNoReply = false
+					break
+				}
+			}
+			if !allLiveNoReply {
+				break
+			}
+		}
+	}
+
+	type joinedCand struct {
+		mock       *models.Mock
+		inBg       bool
+		crossTest  bool
+		units      [][]byte
+		unitAcks   [][]byte
+		emptyReply bool
+	}
+	echo, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
+	var cands []joinedCand
+	seenNames := make(map[string]struct{}, 16)
+	addCand := func(m *models.Mock, inBg, crossTest bool) {
+		if m == nil || len(m.Spec.GenericRequests) == 0 {
+			return
+		}
+		if m.Name != "" {
+			if _, dup := seenNames[m.Name]; dup {
+				return
+			}
+			seenNames[m.Name] = struct{}{}
+		}
+		rp := echo.getOrPrepareCandidate(m, echoEpoch)
+		if rp == nil || len(rp.raw) < 5 {
+			return
+		}
+		var recUnits [][]byte
+		var ok bool
+		if protoKind == 1 {
+			recUnits, _, ok = splitMQTTPublishUnits(rp.raw)
+		} else {
+			recUnits, ok = splitSTOMPSendUnits(rp.raw)
+		}
+		minUnits := 2
+		if !crossTest && len(liveUnits) >= 2 {
+			// Reverse gluing: singly-recorded own/bg publishes ([P1], [P2] or
+			// [S1], [S2]) arriving coalesced ([P1, P2] or [S1, S2]) at replay.
+			minUnits = 1
+		}
+		if !ok || len(recUnits) < minUnits {
+			return
+		}
+		if crossTest {
+			// Cross-test lookup is ONLY for joined QoS 0 / no-reply recordings
+			// where multiple tests' publishes were batched before one broker
+			// PINGRESP in test 1's recording.
+			if !allLiveNoReply {
+				return
+			}
+			if protoKind == 1 && !isMQTTResponsePingRespOrEmpty(m.Spec.GenericResponses) {
+				return
+			}
+			if protoKind == 2 && len(m.Spec.GenericResponses) > 0 {
+				return
+			}
+		}
+		var acks [][]byte
+		emptyReply := false
+		if protoKind == 1 {
+			if a, okA := splitMQTTPubAckResponses(m.Spec.GenericResponses); okA && len(a) == len(recUnits) {
+				acks = a
+			} else if isMQTTResponsePingRespOrEmpty(m.Spec.GenericResponses) {
+				emptyReply = true
+			}
+		} else if len(m.Spec.GenericResponses) == 0 {
+			emptyReply = true
+		}
+		cands = append(cands, joinedCand{
+			mock:       m,
+			inBg:       inBg,
+			crossTest:  crossTest,
+			units:      recUnits,
+			unitAcks:   acks,
+			emptyReply: emptyReply,
+		})
+	}
+	prefix := "mqtt:"
+	protoLabel := "mqtt"
+	if protoKind == 2 {
+		prefix = "stomp:"
+		protoLabel = "stomp"
+	}
+
+	// hasUnusedOwnPublish checks ALL unused ownMocks (including 1-unit
+	// publishes not eligible for joined splitting): when targetFilter is
+	// non-empty, checks whether any unused own unit targets targetFilter; when
+	// targetFilter is empty, checks whether ANY unused own MQTT/STOMP publish
+	// exists at all (so an exhausted or cross-test joined mock elsewhere in the
+	// set never swallows a changed topic/destination or business regression on
+	// an unused own publish).
+	hasUnusedOwnPublish := func(targetFilter string) bool {
+		for _, m := range ownMocks {
+			if m == nil || len(m.Spec.GenericRequests) == 0 {
+				continue
+			}
+			rp := echo.getOrPrepareCandidate(m, echoEpoch)
+			if rp == nil || len(rp.raw) < 5 {
+				continue
+			}
+			var recUnits [][]byte
+			var ok bool
+			if protoKind == 1 {
+				recUnits, _, ok = splitMQTTPublishUnits(rp.raw)
+			} else {
+				recUnits, ok = splitSTOMPSendUnits(rp.raw)
+			}
+			if !ok || len(recUnits) == 0 {
+				continue
+			}
+			var used []bool
+			if len(recUnits) >= 2 {
+				shared := allLiveNoReply && ((protoKind == 1 && isMQTTResponsePingRespOrEmpty(m.Spec.GenericResponses)) ||
+					(protoKind == 2 && len(m.Spec.GenericResponses) == 0))
+				used = echo.getAMQPUnitUsed(echoEpoch, scopeKey, hasScope, genericUnitMockKey(prefix, m), shared, len(recUnits))
+			}
+			for ui, ru := range recUnits {
+				if ui < len(used) && used[ui] {
+					continue
+				}
+				if targetFilter == "" {
+					return true
+				}
+				if _, rt, okT := extractStrictWriteTarget(ru); okT && rt == targetFilter {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	for _, m := range ownMocks {
+		addCand(m, false, false)
+	}
+	for _, m := range bgMocks {
+		addCand(m, true, false)
+	}
+	if allLiveNoReply && mockDb != nil && !hasUnusedOwnPublish("") {
+		root := unwrapGenericRootDB(mockDb)
+		usedWhole := false
+		if whole, err := integrations.RangeAllRecordedSet(root, func(_ string, load func() (*models.Mock, error)) bool {
+			m, lerr := load()
+			if lerr != nil || m == nil || m.Kind != models.GENERIC {
+				return true
+			}
+			if m.Name != "" && echo.isWholeOwnConsumed(echoEpoch, m.Name) {
+				return true
+			}
+			addCand(m, false, true)
+			return len(cands) < 128
+		}); err == nil && whole {
+			usedWhole = true
+		}
+		if !usedWhole {
+			if rbr, okRBR := root.(integrations.RecordedBeforeReader); okRBR {
+				_ = rbr.RangeRecordedBefore(time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), func(m *models.Mock) bool {
+					if m != nil && m.Kind == models.GENERIC && (m.Name == "" || !echo.isWholeOwnConsumed(echoEpoch, m.Name)) {
+						addCand(m, false, true)
+					}
+					return len(cands) < 128
+				})
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return amqpNoReplyNotApplicable, nil
+	}
+
+	candShared := func(c joinedCand) bool {
+		// Joined no-reply MQTT/STOMP recordings may span multiple tests in one
+		// batched recording ([P1,P2,P3,PINGREQ] -> PINGRESP), so share their
+		// claim bitmap across the staged set so Test 1's claim is visible to
+		// Tests 2 and 3 (each recorded publish claimed at most once). Single-
+		// unit own mocks stay scoped to the open test.
+		return c.inBg || c.crossTest || (c.emptyReply && len(c.units) >= 2)
+	}
+	candUnitKey := func(c joinedCand) string {
+		return amqpUnitMapKey(scopeKey, hasScope, genericUnitMockKey(prefix, c.mock), candShared(c))
+	}
+	candUsed := func(c joinedCand) []bool {
+		return echo.getAMQPUnitUsed(echoEpoch, scopeKey, hasScope, genericUnitMockKey(prefix, c.mock), candShared(c), len(c.units))
+	}
+
+	// anyCandHasTarget reports whether any joined candidate unit (consumed or
+	// unconsumed) carried liveTarget so an unrelated joined mock elsewhere in
+	// the set can never swallow a changed topic/destination as exhausted.
+	anyCandHasTarget := func(liveTarget string) bool {
+		if liveTarget == "" {
+			return false
+		}
+		for _, c := range cands {
+			for _, ru := range c.units {
+				if _, rt, okT := extractStrictWriteTarget(ru); okT && rt == liveTarget {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	allLiveTargetsInCands := func() bool {
+		for _, lu := range liveUnits {
+			_, lt, okT := extractStrictWriteTarget(lu)
+			if !okT || !anyCandHasTarget(lt) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// allLiveUnitsMatchAnyCandUnit verifies that every live unit's full payload
+	// (not just its topic/destination) matches at least one recorded candidate
+	// unit under strict write matching so an exhausted joined recording never
+	// silently swallows a changed tenant/status payload on the same topic.
+	allLiveUnitsMatchAnyCandUnit := func() bool {
+		for _, lu := range liveUnits {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
+			livePrep := getOrPrepareLivePayload(ctx, lu)
+			if livePrep == nil {
+				return false
+			}
+			unitMatched := false
+			for _, c := range cands {
+				for _, ru := range c.units {
+					opts := baseOpts
+					opts.RecordedAt = c.mock.Spec.ReqTimestampMock
+					sess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
+					if len(c.mock.Noise) > 0 {
+						sess.noiseChecker = util.NewNoiseChecker(c.mock.Noise)
+					}
+					recPrep := prepareGenericPayload(ru, false)
+					var handled bool
+					var v genericMatchVerdict
+					if protoKind == 1 {
+						handled, v = matchMQTTPublishPayloadsWithPrep(sess, recPrep, livePrep)
+					} else {
+						handled, v = matchSTOMPSendPayloadsWithPrep(sess, recPrep, livePrep)
+					}
+					if sess.aborted {
+						return false
+					}
+					if handled && !v.isRefused() {
+						unitMatched = true
+						break
+					}
+				}
+				if unitMatched {
+					break
+				}
+			}
+			if !unitMatched {
+				return false
+			}
+		}
+		return true
+	}
+
+	for claimAttempt := 0; claimAttempt < 4; claimAttempt++ {
+		totalUnconsumed := 0
+		usedSnaps := make([][]bool, len(cands))
+		for ci, c := range cands {
+			u := candUsed(c)
+			usedSnaps[ci] = u
+			for _, used := range u {
+				if !used {
+					totalUnconsumed++
+				}
+			}
+		}
+		if totalUnconsumed == 0 {
+			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() {
+				if !allLiveUnitsMatchAnyCandUnit() {
+					return amqpNoReplyRefused, nil
+				}
+				noteGenericMQTTNoReplyExhausted(logger, mockDb, protoLabel)
+				if protoKind == 1 && liveHasPingReq {
+					return amqpNoReplyExhausted, bytesPayload([]byte{0xd0, 0x00})
+				}
+				return amqpNoReplyExhausted, nil
+			}
+			return amqpNoReplyNotApplicable, nil
+		}
+
+		type chosenUnit struct {
+			candIdx int
+			unitIdx int
+		}
+		tentative := make([][]bool, len(cands))
+		for ci := range cands {
+			tentative[ci] = append([]bool(nil), usedSnaps[ci]...)
+		}
+		chosen := make([]chosenUnit, 0, len(liveUnits))
+		var chosenBindings []genericDynamicBinding
+		var combinedAckBytes []byte
+		anyRefusedOwnTarget := false
+
+		for _, lu := range liveUnits {
+			if ctx != nil && ctx.Err() != nil {
+				return amqpNoReplyNotApplicable, nil
+			}
+			livePrep := getOrPrepareLivePayload(ctx, lu)
+			_, liveTarget, _ := extractStrictWriteTarget(lu)
+			bestCI, bestUI := -1, -1
+			bestUnclear := true
+			bestUnclearCount := 0
+			var bestBindings []genericDynamicBinding
+			// Tier order: own -> bg -> cross-test QoS 0.
+			for tier := 0; tier < 3; tier++ {
+				for ci, c := range cands {
+					cTier := 0
+					if c.crossTest {
+						cTier = 2
+					} else if c.inBg {
+						cTier = 1
+					}
+					if cTier != tier {
+						continue
+					}
+					for ui, ru := range c.units {
+						if tentative[ci][ui] {
+							continue
+						}
+						opts := baseOpts
+						opts.RecordedAt = c.mock.Spec.ReqTimestampMock
+						sess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
+						if len(c.mock.Noise) > 0 {
+							sess.noiseChecker = util.NewNoiseChecker(c.mock.Noise)
+						}
+						recPrep := prepareGenericPayload(ru, false)
+						var handled bool
+						var v genericMatchVerdict
+						if protoKind == 1 {
+							handled, v = matchMQTTPublishPayloadsWithPrep(sess, recPrep, livePrep)
+						} else {
+							handled, v = matchSTOMPSendPayloadsWithPrep(sess, recPrep, livePrep)
+						}
+						if sess.aborted {
+							return amqpNoReplyNotApplicable, nil
+						}
+						if !handled || v.isRefused() {
+							continue
+						}
+						better := bestCI == -1 ||
+							(bestUnclear && !sess.anyUnclear) ||
+							(bestUnclear == sess.anyUnclear && sess.unclearCount < bestUnclearCount)
+						if better {
+							bestCI = ci
+							bestUI = ui
+							bestUnclear = sess.anyUnclear
+							bestUnclearCount = sess.unclearCount
+							bestBindings = sess.bindings
+							if !bestUnclear {
+								break
+							}
+						}
+					}
+					if bestCI != -1 && !bestUnclear {
+						break
+					}
+				}
+				if bestCI != -1 {
+					break
+				}
+			}
+			if bestCI == -1 {
+				// If no joined candidate even targets liveTarget and this is a
+				// single live unit, let normal matching / refused-prose cursor
+				// handle it rather than swallowing or short-circuiting.
+				targetInCands := anyCandHasTarget(liveTarget)
+				if !targetInCands && len(liveUnits) == 1 {
+					return amqpNoReplyNotApplicable, nil
+				}
+				// Multi-unit coalesced writes MUST match atomically (never
+				// partially consume unit 1 while silently dropping unit 2).
+				if len(liveUnits) >= 2 || !targetInCands || !allLiveNoReply || hasUnusedOwnPublish("") {
+					return amqpNoReplyRefused, nil
+				}
+				// Check whether any remaining unused unit on the same target
+				// really differed (so PAID -> REFUNDED is refused instead of
+				// silently ignored).
+				for ci, c := range cands {
+					for ui, ru := range c.units {
+						if tentative[ci][ui] {
+							continue
+						}
+						if _, rt, okT := extractStrictWriteTarget(ru); okT && rt == liveTarget {
+							anyRefusedOwnTarget = true
+							break
+						}
+					}
+					if anyRefusedOwnTarget {
+						break
+					}
+				}
+				if anyRefusedOwnTarget {
+					return amqpNoReplyRefused, nil
+				}
+				continue
+			}
+			tentative[bestCI][bestUI] = true
+			chosen = append(chosen, chosenUnit{candIdx: bestCI, unitIdx: bestUI})
+			chosenBindings = append(chosenBindings, bestBindings...)
+			if c := cands[bestCI]; len(c.unitAcks) == len(c.units) {
+				combinedAckBytes = append(combinedAckBytes, c.unitAcks[bestUI]...)
+			} else if len(c.units) == 1 && !c.emptyReply && len(c.mock.Spec.GenericResponses) > 0 {
+				if rawResp, okResp := recordedPayloadsBytes(c.mock.Spec.GenericResponses, maxGenericDynamicValBytes); okResp && len(rawResp) > 0 {
+					combinedAckBytes = append(combinedAckBytes, rawResp...)
+				}
+			}
+		}
+
+		if len(chosen) == 0 {
+			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() && allLiveUnitsMatchAnyCandUnit() {
+				noteGenericMQTTNoReplyExhausted(logger, mockDb, protoLabel)
+				if protoKind == 1 && liveHasPingReq {
+					return amqpNoReplyExhausted, bytesPayload([]byte{0xd0, 0x00})
+				}
+				return amqpNoReplyExhausted, nil
+			}
+			return amqpNoReplyRefused, nil
+		}
+
+		claims := make([]amqpUnitClaim, len(chosen))
+		for i, ch := range chosen {
+			c := cands[ch.candIdx]
+			claims[i] = amqpUnitClaim{
+				key:     candUnitKey(c),
+				total:   len(c.units),
+				unitIdx: ch.unitIdx,
+			}
+		}
+		if !echo.claimAMQPUnitsAtomic(echoEpoch, claims) {
+			continue
+		}
+		touched := make(map[int]bool, len(chosen))
+		for _, ch := range chosen {
+			touched[ch.candIdx] = true
+		}
+		for ci := range touched {
+			c := cands[ci]
+			if c.crossTest {
+				continue
+			}
+			if !echo.allAMQPUnitsUsed(echoEpoch, scopeKey, hasScope, genericUnitMockKey(prefix, c.mock), candShared(c), len(c.units)) {
+				continue
+			}
+			updatedMock := *c.mock
+			updatedMock.TestModeInfo.IsFiltered = false
+			updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+			if c.inBg {
+				_ = consumeGenericMock(serving, mockDb, c.mock, &updatedMock, useOutsidePool, false)
+				noteGenericBgServed(logger, mockDb, c.mock)
+			} else {
+				_ = consumeOwnAndRecordLive(serving, mockDb, c.mock, &updatedMock, useOutsidePool, outside, reqBuff, reqKey)
+			}
+			invalidateGenericStagedSnapshotForDB(mockDb)
+		}
+		if len(chosenBindings) > 0 {
+			recordGenericDynamicBindings(mockDb, genericDynamicMatchOutcome{
+				bindings:  chosenBindings,
+				echoEpoch: echoEpoch,
+				scopeKey:  scopeKey,
+				hasScope:  hasScope,
+			})
+		}
+		first := cands[chosen[0].candIdx]
+		stateServed(ctx, first.mock, reqBuff)
+		if protoKind == 1 && liveHasPingReq {
+			combinedAckBytes = append(combinedAckBytes, 0xd0, 0x00)
+		}
+		if len(combinedAckBytes) > 0 {
+			return amqpNoReplyMatched, bytesPayload(combinedAckBytes)
+		}
+		if first.emptyReply {
+			return amqpNoReplyMatched, nil
+		}
+		resp := make([]models.Payload, len(first.mock.Spec.GenericResponses))
+		copy(resp, first.mock.Spec.GenericResponses)
+		return amqpNoReplyMatched, resp
+	}
+	return amqpNoReplyNotApplicable, nil
+}
+
 func noteGenericLastDoorServe(logger *zap.Logger, db integrations.MockMemDb, mockName string) {
 	if logger == nil {
 		return
@@ -1535,7 +2252,7 @@ func fitIDMatchScore(recRaw, liveRaw []byte) int {
 //   - SQL Server TDS PreLogin (0x12), Login7 (0x10), Attention (0x06), and
 //     SQL_BATCH/RPC UTF-16LE SELECT
 //   - AMQP 0-9-1 protocol header and connection/channel/queue setup
-func isGenericBinaryReadRequest(buf []byte) bool {
+func isGenericBinaryReadRequest(buf []byte, reqBuff [][]byte) bool {
 	// MQTT PINGREQ (2-byte fixed header 0xC0 0x00) is an idempotent keep-alive.
 	if len(buf) == 2 && buf[0] == 0xc0 && buf[1] == 0x00 {
 		return true
@@ -1632,44 +2349,14 @@ func isGenericBinaryReadRequest(buf []byte) bool {
 	//    COMMIT/ROLLBACK, and read-only MATCH/RETURN RUN). A repeated write
 	//    transaction is still refused at its write RUN.
 	if msgs, ok := parseBoltPackStreamMessages(buf); ok && len(msgs) > 0 {
-		allRead := true
-		for _, m := range msgs {
-			switch m.tag {
-			case 0x01, // HELLO
-				0x0f, // RESET
-				0x12, // COMMIT
-				0x13, // ROLLBACK
-				0x2f, // DISCARD
-				0x3f, // PULL
-				0x54, // TELEMETRY
-				0x66, // ROUTE
-				0x6a: // LOGON
-			case 0x11: // BEGIN (read-only when extra map has mode="r")
-				readTx := false
-				if len(m.fields) >= 1 {
-					if extra, okMap := m.fields[0].(packStreamMap); okMap {
-						if modeVal, okMode := extra.entries["mode"].(string); okMode && strings.EqualFold(strings.TrimSpace(modeVal), "r") {
-							readTx = true
-						}
-					}
-				}
-				if !readTx {
-					allRead = false
-				}
-			case 0x10: // RUN
-				if len(m.fields) == 0 {
-					allRead = false
-				} else if cypher, okStr := m.fields[0].(string); !okStr || !isBoltReadOnlyMatch(cypher) {
-					allRead = false
-				}
-			default:
-				allRead = false
-			}
-			if !allRead {
-				break
-			}
+		if areBoltMessagesAllReads(msgs) {
+			return true
 		}
-		if allRead {
+	} else if len(reqBuff) > 0 && totalBytes(reqBuff) > len(buf) {
+		// Multi-chunk >64 KiB Bolt frame: walk EVERY Bolt message's chunk
+		// headers across all of reqBuff so a write RUN after a 70 KB read RUN
+		// is never misclassified as a read.
+		if isLargeBoltAllReads(reqBuff) {
 			return true
 		}
 	}
@@ -2140,6 +2827,8 @@ type normalizedLiveReadProbe struct {
 	hasCQLNorm  bool
 	ldapNorm    []byte
 	hasLDAPNorm bool
+	boltNorm    []byte
+	hasBoltNorm bool
 }
 
 func prepareNormalizedLiveReadProbe(reqBuff [][]byte) (normalizedLiveReadProbe, bool) {
@@ -2154,6 +2843,7 @@ func prepareNormalizedLiveReadProbe(reqBuff [][]byte) (normalizedLiveReadProbe, 
 	if op, okOp := parseLDAPBERRequestOp(liveRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
 		p.ldapNorm, p.hasLDAPNorm = normalizeLDAPMessageID(liveRaw)
 	}
+	p.boltNorm, p.hasBoltNorm = normalizeBoltBookmarksForColdCache(liveRaw)
 	return p, true
 }
 
@@ -2174,6 +2864,7 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 			if len(recCQLTS) == 8 && len(p.cqlTS) == 8 && !bytes.Equal(recCQLTS, p.cqlTS) {
 				tsOpts := baseOpts
 				tsOpts.RecordedAt = recAt
+				tsOpts = normalizeGenericClockOpts(tsOpts)
 				_, _, okTS := isBinaryEpochWindowValid(recCQLTS, p.cqlTS, true, tsOpts)
 				return okTS
 			}
@@ -2185,13 +2876,19 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 			return true
 		}
 	}
+	if p.hasBoltNorm {
+		if recBoltNorm, okB := normalizeBoltBookmarksForColdCache(recRaw); okB && bytes.Equal(recBoltNorm, p.boltNorm) {
+			return true
+		}
+	}
 	return false
 }
 
 // findNormalizedReadMatch searches cands in recorded order for the first
 // unconsumed recording equal to reqBuff under protocol framing normalization
 // (exact bytes, AMQP setup without channel/connection_name, CQL without stream
-// ID & verified client timestamp, LDAP without message ID). Used for Door (a)
+// ID & verified client timestamp, LDAP without message ID, Bolt without
+// RUN/BEGIN extra-map bookmarks). Used for Door (a)
 // own reads and Door (c) background reads BEFORE spent-background or cross-test
 // lookups so a test's own unused recording always wins.
 func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dynamicval.Options, skipFn func(*models.Mock) bool) (*models.Mock, bool) {
@@ -2204,7 +2901,7 @@ func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dy
 	}
 	// Only needed when protocol framing normalization applies (exact byte
 	// equality was already checked in Pass 1).
-	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm {
+	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm {
 		return nil, false
 	}
 	var firstMatch *models.Mock
@@ -4054,7 +4751,11 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 					}
 				}
 			}
-			v := matchPackStreamValues(sess, fieldName, r.fields[i], l.fields[i], depth+1)
+			childField := fieldName
+			if (r.tag == 0x10 && i == 2) || (r.tag == 0x11 && i == 0) {
+				childField = "bolt_extra"
+			}
+			v := matchPackStreamValues(sess, childField, r.fields[i], l.fields[i], depth+1)
 			if sess.aborted {
 				return genericMatchVerdict{}
 			}
@@ -4068,11 +4769,46 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 		if !ok {
 			return refuseGeneric(reasonKeyMismatch, fieldName)
 		}
-		if len(r.entries) != len(l.entries) {
+		// Neo4j Bolt driver bookmarks (marks carried from earlier server
+		// answers) in RUN/BEGIN extra maps only (never user parameters) may
+		// appear on one side or carry updated bookmark tokens on repeated
+		// execute_query reads. Record as a soft notice (like softDateUnclear)
+		// without incrementing unclearCount so repeated reads and leaf-index
+		// early-stop still succeed.
+		isBoltExtra := fieldName == "bolt_extra"
+		rBM, rHasBM := r.entries["bookmarks"]
+		lBM, lHasBM := l.entries["bookmarks"]
+		skipBM := false
+		if isBoltExtra && (rHasBM || lHasBM) {
+			if rHasBM != lHasBM || canonicalPackStreamKey(rBM, 0) != canonicalPackStreamKey(lBM, 0) {
+				skipBM = true
+				sess.softBoltBookmarks = true
+				if sess.unclearField == "" {
+					sess.unclearField = "bookmarks"
+				}
+				if sess.unclearReason == "" {
+					sess.unclearReason = "bolt_bookmarks_presence"
+				}
+			}
+		}
+		rEffLen := len(r.entries)
+		lEffLen := len(l.entries)
+		if skipBM {
+			if rHasBM {
+				rEffLen--
+			}
+			if lHasBM {
+				lEffLen--
+			}
+		}
+		if rEffLen != lEffLen {
 			return refuseGeneric(reasonKeyMismatch, fieldName)
 		}
-		keys := make([]string, 0, len(r.entries))
+		keys := make([]string, 0, rEffLen)
 		for k := range r.entries {
+			if skipBM && k == "bookmarks" {
+				continue
+			}
 			keys = append(keys, k)
 		}
 		slices.Sort(keys)
@@ -4092,8 +4828,12 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			}
 		}
 		if len(recOnly) > 0 {
+			sess.usedDynamicKeyRename = true
 			liveOnly := make([]string, 0, len(recOnly))
 			for k := range l.entries {
+				if skipBM && k == "bookmarks" {
+					continue
+				}
 				if _, exists := r.entries[k]; !exists {
 					liveOnly = append(liveOnly, k)
 				}
@@ -4183,6 +4923,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			for i := range r.order {
 				if r.order[i] != l.order[i] {
 					sess.usedArrayReorder = true
+					sess.usedUnorderedList = true
 					break
 				}
 			}
@@ -4215,6 +4956,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			prevDynCount := ordered.dynCount
 			prevAnyUnclear := ordered.anyUnclear
 			prevSoftDateUnclear := ordered.softDateUnclear
+			prevSoftBoltBM := ordered.softBoltBookmarks
 			prevUnclearCount := ordered.unclearCount
 			prevSameDist := ordered.sameDistDateCount
 			prevDiffBareDate := ordered.diffBareDateCount
@@ -4247,6 +4989,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 				ordered.dynCount = prevDynCount
 				ordered.anyUnclear = prevAnyUnclear
 				ordered.softDateUnclear = prevSoftDateUnclear
+				ordered.softBoltBookmarks = prevSoftBoltBM
 				ordered.unclearCount = prevUnclearCount
 				ordered.sameDistDateCount = prevSameDist
 				ordered.diffBareDateCount = prevDiffBareDate
@@ -4350,6 +5093,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 				}
 			}
 			subWork.usedArrayReorder = true
+			subWork.usedUnorderedList = true
 			sess.adopt(subWork)
 			return appMadeVerdict()
 		}
@@ -4408,6 +5152,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 		}
 		if len(remRec) == 0 {
 			sess.usedArrayReorder = true
+			sess.usedUnorderedList = true
 			return appMadeVerdict()
 		}
 		if len(remRec) == 1 {
@@ -4429,6 +5174,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 				return appMadeVerdict()
 			}
 			probe.usedArrayReorder = true
+			probe.usedUnorderedList = true
 			sess.adopt(probe)
 			return appMadeVerdict()
 		}
@@ -4512,6 +5258,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			return appMadeVerdict()
 		}
 		work.usedArrayReorder = true
+		work.usedUnorderedList = true
 		sess.adopt(work)
 		return appMadeVerdict()
 	case packStreamBytes:
@@ -4536,33 +5283,6 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 		}
 		return refuseGeneric(reasonKeyMismatch, fieldName)
 	}
-}
-
-// matchBoltPackStreamMessage compares two Neo4j Bolt PackStream message
-// sequences, ignoring map key iteration order on RUN/LOGON/HELLO maps.
-func matchBoltPackStreamMessage(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, genericMatchVerdict) {
-	rMsgs, rOK := parseBoltPackStreamMessages(recRaw)
-	if !rOK {
-		return false, genericMatchVerdict{}
-	}
-	lMsgs, lOK := parseBoltPackStreamMessages(liveRaw)
-	if !lOK {
-		return false, genericMatchVerdict{}
-	}
-	if len(rMsgs) != len(lMsgs) {
-		return false, genericMatchVerdict{}
-	}
-	probe := sess.clone()
-	for i := range rMsgs {
-		if v := matchPackStreamValues(probe, "bolt_message", rMsgs[i], lMsgs[i], 0); v.isRefused() {
-			return true, v
-		}
-	}
-	sess.adopt(probe)
-	if probe.anyUnclear {
-		return true, unclearVerdict(probe.unclearField)
-	}
-	return true, appMadeVerdict()
 }
 
 // matchProtobufStringMapPayload parses Go protobuf wire-encoded
@@ -4608,6 +5328,7 @@ func matchProtobufStringMapPayload(sess *dynamicMatchSession, recRaw, liveRaw []
 		for i := range rOrder {
 			if rOrder[i] != lOrder[i] {
 				probe.usedArrayReorder = true
+				probe.usedUnorderedList = true
 				break
 			}
 		}
@@ -4754,6 +5475,259 @@ func matchUnorderedBinaryTextRuns(sess *dynamicMatchSession, recRuns, liveRuns [
 	}
 	probe.usedDyn = true
 	probe.usedArrayReorder = true
+	sess.adopt(probe)
+	if probe.anyUnclear {
+		return true, unclearVerdict(probe.unclearField)
+	}
+	return true, appMadeVerdict()
+}
+
+func areBoltMessagesAllReads(msgs []packStreamStruct) bool {
+	if len(msgs) == 0 {
+		return false
+	}
+	for _, m := range msgs {
+		switch m.tag {
+		case 0x01, // HELLO
+			0x0f, // RESET
+			0x12, // COMMIT
+			0x13, // ROLLBACK
+			0x2f, // DISCARD
+			0x3f, // PULL
+			0x54, // TELEMETRY
+			0x66, // ROUTE
+			0x6a: // LOGON
+		case 0x11: // BEGIN (read-only when extra map has mode="r")
+			readTx := false
+			if len(m.fields) >= 1 {
+				if extra, okMap := m.fields[0].(packStreamMap); okMap {
+					if modeVal, okMode := extra.entries["mode"].(string); okMode && strings.EqualFold(strings.TrimSpace(modeVal), "r") {
+						readTx = true
+					}
+				}
+			}
+			if !readTx {
+				return false
+			}
+		case 0x10: // RUN
+			if len(m.fields) == 0 {
+				return false
+			}
+			if cypher, okStr := m.fields[0].(string); !okStr || !isBoltReadOnlyMatch(cypher) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isLargeBoltAllReads streams Bolt 2-byte chunk headers across all of reqBuff
+// without copying >64 KiB payloads, checking EVERY Bolt message in the frame
+// (so a write RUN after a 70 KiB read RUN is never misclassified as a read).
+func isLargeBoltAllReads(reqBuff [][]byte) bool {
+	total := totalBytes(reqBuff)
+	if total < 4 {
+		return false
+	}
+	ci, co := 0, 0
+	rem := total
+	readExact := func(dst []byte) bool {
+		if len(dst) > rem {
+			return false
+		}
+		got := 0
+		for got < len(dst) {
+			for ci < len(reqBuff) && co >= len(reqBuff[ci]) {
+				ci++
+				co = 0
+			}
+			if ci >= len(reqBuff) {
+				return false
+			}
+			n := copy(dst[got:], reqBuff[ci][co:])
+			got += n
+			co += n
+			rem -= n
+		}
+		return true
+	}
+	skipExact := func(n int) bool {
+		if n > rem {
+			return false
+		}
+		for n > 0 {
+			for ci < len(reqBuff) && co >= len(reqBuff[ci]) {
+				ci++
+				co = 0
+			}
+			if ci >= len(reqBuff) {
+				return false
+			}
+			avail := len(reqBuff[ci]) - co
+			if avail > n {
+				avail = n
+			}
+			co += avail
+			rem -= avail
+			n -= avail
+		}
+		return true
+	}
+
+	const maxMsgHead = 8192
+	var hdr [2]byte
+	msgCount := 0
+	for rem > 0 {
+		var head []byte
+		msgBytes := 0
+		gotEnd := false
+		for rem > 0 {
+			if !readExact(hdr[:]) {
+				return false
+			}
+			cLen := int(binary.BigEndian.Uint16(hdr[:]))
+			if cLen == 0 {
+				gotEnd = true
+				break
+			}
+			if cLen > rem {
+				return false
+			}
+			msgBytes += cLen
+			if len(head) < maxMsgHead {
+				want := maxMsgHead - len(head)
+				if want > cLen {
+					want = cLen
+				}
+				buf := make([]byte, want)
+				if !readExact(buf) {
+					return false
+				}
+				head = append(head, buf...)
+				if cLen > want && !skipExact(cLen-want) {
+					return false
+				}
+			} else if !skipExact(cLen) {
+				return false
+			}
+		}
+		if !gotEnd || msgBytes < 2 || len(head) < 2 {
+			return false
+		}
+		if (head[0] & 0xf0) != 0xb0 {
+			return false
+		}
+		tag := head[1]
+		msgCount++
+		switch tag {
+		case 0x01, 0x0f, 0x12, 0x13, 0x2f, 0x3f, 0x54, 0x66, 0x6a:
+		case 0x11: // BEGIN: must have mode="r" in extra map
+			if len(head) != msgBytes {
+				return false
+			}
+			v, _, ok := decodePackStreamValue(head, 0, 0)
+			if !ok {
+				return false
+			}
+			st, ok := v.(packStreamStruct)
+			if !ok || !areBoltMessagesAllReads([]packStreamStruct{st}) {
+				return false
+			}
+		case 0x10: // RUN: decode leading Cypher string
+			cypherVal, _, ok := decodePackStreamValue(head, 2, 0)
+			if !ok {
+				return false
+			}
+			cypher, okStr := cypherVal.(string)
+			if !okStr || !isBoltReadOnlyMatch(cypher) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return msgCount > 0
+}
+
+// normalizeBoltBookmarksForColdCache produces a canonical byte representation
+// of a Bolt PackStream frame with "bookmarks" removed from RUN (0x10 field 2)
+// and BEGIN (0x11 field 0) extra maps so repeated reads up to 64 KiB whose only
+// difference is driver-attached bookmarks match deterministically.
+func normalizeBoltBookmarksForColdCache(raw []byte) ([]byte, bool) {
+	msgs, ok := parseBoltPackStreamMessages(raw)
+	if !ok || len(msgs) == 0 {
+		return nil, false
+	}
+	hasExtraMap := false
+	var b strings.Builder
+	b.Grow(len(raw) + 32)
+	for _, m := range msgs {
+		b.WriteString("S:")
+		b.WriteString(strconv.Itoa(int(m.tag)))
+		b.WriteByte('[')
+		for i, f := range m.fields {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if (m.tag == 0x10 && i == 2) || (m.tag == 0x11 && i == 0) {
+				if mp, okMap := f.(packStreamMap); okMap {
+					hasExtraMap = true
+					keys := make([]string, 0, len(mp.entries))
+					for k := range mp.entries {
+						if k == "bookmarks" {
+							continue
+						}
+						keys = append(keys, k)
+					}
+					slices.Sort(keys)
+					b.WriteString("M{")
+					for ki, k := range keys {
+						if ki > 0 {
+							b.WriteByte(',')
+						}
+						b.WriteString(strconv.Quote(k))
+						b.WriteByte('=')
+						b.WriteString(canonicalPackStreamKey(mp.entries[k], 0))
+					}
+					b.WriteByte('}')
+					continue
+				}
+			}
+			b.WriteString(canonicalPackStreamKey(f, 0))
+		}
+		b.WriteString("];")
+	}
+	if !hasExtraMap {
+		return nil, false
+	}
+	return []byte(b.String()), true
+}
+
+// matchBoltPackStreamMessageWithPrep compares two Neo4j Bolt PackStream message
+// sequences using cached parsed structs on preparedGenericPayload.
+func matchBoltPackStreamMessageWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
+	if recPrep == nil || livePrep == nil {
+		return false, genericMatchVerdict{}
+	}
+	rMsgs, rOK := recPrep.getBoltMessages()
+	if !rOK {
+		return false, genericMatchVerdict{}
+	}
+	lMsgs, lOK := livePrep.getBoltMessages()
+	if !lOK {
+		return false, genericMatchVerdict{}
+	}
+	if len(rMsgs) != len(lMsgs) {
+		return false, genericMatchVerdict{}
+	}
+	probe := sess.clone()
+	for i := range rMsgs {
+		if v := matchPackStreamValues(probe, "bolt_message", rMsgs[i], lMsgs[i], 0); v.isRefused() {
+			return true, v
+		}
+	}
 	sess.adopt(probe)
 	if probe.anyUnclear {
 		return true, unclearVerdict(probe.unclearField)

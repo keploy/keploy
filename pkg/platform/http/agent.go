@@ -2613,13 +2613,15 @@ func (a *AgentClient) sendMockParams(ctx context.Context, params models.MockFilt
 }
 
 func (a *AgentClient) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
-	// Create the URL with query parameters
-	url := fmt.Sprintf("%s/consumedmocks", a.conf.AgentURI())
+	// Create the URL with query parameters. Always advertise notice_only=1 so
+	// newer agents know this runner strips MockState.NoticeOnly carriers before
+	// accounting; older agents ignore unknown query parameters.
+	url := fmt.Sprintf("%s/consumedmocks?%s=1", a.conf.AgentURI(), models.NoticeOnlyReadQuery)
 	if models.SetEndRead(ctx) {
 		// The read of what was consumed after a set's last test, with the
 		// proven switch off: the agent moves the run's place to the set's
 		// end first. An agent that predates the parameter ignores it.
-		url += "?" + models.SetEndReadQuery + "=1"
+		url += "&" + models.SetEndReadQuery + "=1"
 	}
 	// Create a new GET request with the query parameter
 	req, err := newAgentRequest(ctx, "GET", url, nil)

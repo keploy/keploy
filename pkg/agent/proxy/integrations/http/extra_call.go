@@ -45,6 +45,21 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 	if len(answered) == 0 {
 		return 0, time.Time{}, nil
 	}
+	if exactMatchingForCtx(ctx, mockDb) {
+		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {
+			filtered := make([]*models.Mock, 0, len(answered))
+			for _, a := range answered {
+				if a != nil && bindingStore.wasLookalikeClaim(testStamp, a.Name) {
+					continue
+				}
+				filtered = append(filtered, a)
+			}
+			if len(filtered) == 0 {
+				return 0, time.Time{}, nil
+			}
+			answered = filtered
+		}
+	}
 	if livePairs := integrations.HeaderPreferencePairsFor(mockDb); livePairs != nil && exactMatchingForCtx(ctx, mockDb) {
 		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
 		liveDest := liveDestination(ctx, input)
@@ -339,6 +354,14 @@ func (a answeredOnly) AbsentNameOK(key string) bool {
 // a no-op so dry matching on answeredOnly never mutates per-test attribution.
 func (answeredOnly) RecordExcusedAbsentHeaderNames(*models.Mock, []models.ExcusedAbsentHeader) {}
 
+// RecordUncertainAnswer implements integrations.UncertainAnswerRecorder as a
+// no-op so dry matching on answeredOnly never mutates per-test attribution.
+func (answeredOnly) RecordUncertainAnswer(models.UncertainAnswerNotice) {}
+
+// RecordUncertainAnswerWithRefTimes implements
+// integrations.UncertainAnswerRecorderWithRefTimes as a no-op on answeredOnly.
+func (answeredOnly) RecordUncertainAnswerWithRefTimes(models.UncertainAnswerNotice, []time.Time) {}
+
 // TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator as
 // fail-closed false so dry matching on answeredOnly never enters the Pass-1
 // lenient absent-header-key fallback tier.
@@ -375,6 +398,7 @@ var (
 	_ integrations.AbsentPropagatedMatcher   = answeredOnly{}
 	_ integrations.AbsentVerdictMatcher      = answeredOnly{}
 	_ integrations.AbsentNamesMatcher        = answeredOnly{}
+	_ integrations.UncertainAnswerRecorder   = answeredOnly{}
 	_ integrations.Pass1AbsentTolerator      = answeredOnly{}
 	_ integrations.HeaderPreferencePairStore = answeredOnly{}
 	_ integrations.ExactServingReader        = answeredOnly{}

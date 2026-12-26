@@ -69,6 +69,23 @@ func (a *realExactHTTPInstr) StoreMocks(ctx context.Context, filtered, unfiltere
 	}
 	a.stored = true
 	a.mu.Unlock()
+	allRecorded := make([]*models.Mock, 0, len(filtered)+len(unfiltered))
+	for _, list := range [][]*models.Mock{filtered, unfiltered} {
+		for _, m := range list {
+			if m != nil {
+				allRecorded = append(allRecorded, m.DeepCopy())
+			}
+		}
+	}
+	a.mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, m := range allRecorded {
+			cp := m.DeepCopy()
+			if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+				break
+			}
+		}
+		return nil
+	})
 	a.mm.SetFilteredMocks(filtered)
 	a.mm.SetUnFilteredMocks(unfiltered)
 	return nil

@@ -68,6 +68,12 @@ type exactPlan struct {
 	// test red; those calls stay listed in the report.
 	piiRelaxedMu sync.RWMutex
 	piiRelaxed   map[string]bool
+	// uncertainMu guards per-test uncertain-answer and date-choice notices
+	// collected across every drain (including late answers, parallel tests,
+	// and shared recordings serving multiple tests), mirroring piiRelaxed.
+	uncertainMu      sync.RWMutex
+	uncertainNotices map[string][]models.UncertainAnswerNotice
+	uncertainCounts  map[string]int
 	// onDiskMySQLPreparedResolved records that resolveOnDiskMySQLPreparedCallKeysCtx
 	// has already run once for this test set so missed tests never re-scan
 	// on-disk MySQL payloads repeatedly.
@@ -167,6 +173,21 @@ type exactPlan struct {
 	// windows overlapped (overlap_candidates.go), computing each test's shared
 	// candidates on demand without materializing O(W*M) maps at plan time.
 	overlap *overlapPlan
+	// overlapAnswerEvidenceSetFactory overrides the package-level Step (2a)
+	// whole-recording place-evidence factory for this plan (nil uses default).
+	overlapAnswerEvidenceSetFactory OverlapAnswerEvidenceSetFactory
+	// overlapAnswerEvidenceFactory overrides the package-level Step (2a)
+	// set-scoped factory for this plan (nil uses overlapAnswerEvidenceFactory).
+	overlapAnswerEvidenceFactory OverlapAnswerEvidenceFactory
+	// overlapAnswerEvidence overrides the package-level Step (2a) resolver for
+	// this plan (nil uses factory or overlapAnswerEvidenceResolver).
+	overlapAnswerEvidence OverlapAnswerEvidenceResolver
+	// overlapTokenChain overrides the package-level Step (2b) resolver for this
+	// plan (nil uses overlapTokenChainResolver).
+	overlapTokenChain OverlapAnswerEvidenceResolver
+	// overlapExactBounds overrides the Step (1) component/work bounds for tests
+	// (nil uses defaultOverlapExactMatchBounds).
+	overlapExactBounds *overlapExactMatchBounds
 	// background says background serving serves the set (s12Serves): its
 	// staging says so to the agent, and its end does not require its worker
 	// scope answered (unansweredWorker).
@@ -318,6 +339,207 @@ func (p *exactPlan) isPIIMaskedRelaxed(test string) bool {
 	ok := p.piiRelaxed[test]
 	p.piiRelaxedMu.RUnlock()
 	return ok
+}
+
+func (p *exactPlan) addUncertainNoticeForTest(test string, n models.UncertainAnswerNotice) {
+	if p == nil || test == "" {
+		return
+	}
+	if n.Field == "" && n.Reason == "" && n.Kind == "" && n.Recorded == "" && n.Live == "" {
+		return
+	}
+	p.uncertainMu.Lock()
+	defer p.uncertainMu.Unlock()
+	if p.uncertainNotices == nil {
+		p.uncertainNotices = make(map[string][]models.UncertainAnswerNotice)
+	}
+	p.uncertainNotices[test] = models.AppendUncertainAnswerCapped(
+		p.uncertainNotices[test],
+		n,
+		models.MaxUncertainAnswersPerTest,
+	)
+}
+
+func (p *exactPlan) addUncertainCount(test string, delta int) {
+	if p == nil || test == "" || delta <= 0 {
+		return
+	}
+	p.uncertainMu.Lock()
+	if p.uncertainCounts == nil {
+		p.uncertainCounts = make(map[string]int)
+	}
+	p.uncertainCounts[test] += delta
+	if s := models.SumUncertainNoticeCounts(p.uncertainNotices[test]); s > p.uncertainCounts[test] {
+		p.uncertainCounts[test] = s
+	}
+	p.uncertainMu.Unlock()
+}
+
+// applyUncertainStateCounts adds exact per-test counts for one drained
+// MockState. Every GetConsumedMocks() drain is strictly one-shot, so counts
+// across multiple mocks and multiple drains in a test accumulate additively.
+func (p *exactPlan) applyUncertainStateCounts(st models.MockState, fallbackTest string, namedSeen map[string]int, namedOnly bool) {
+	if len(st.UncertainAnswerCounts) > 0 {
+		for target, cnt := range st.UncertainAnswerCounts {
+			if target == "" || cnt <= 0 {
+				continue
+			}
+			p.addUncertainCount(target, cnt)
+		}
+		return
+	}
+	if st.UncertainAnswerCount > 0 {
+		if len(namedSeen) == 1 {
+			for target, seen := range namedSeen {
+				c := st.UncertainAnswerCount
+				if seen > c {
+					c = seen
+				}
+				p.addUncertainCount(target, c)
+			}
+			return
+		}
+		if len(namedSeen) > 1 {
+			totalSeen := 0
+			for target, seen := range namedSeen {
+				p.addUncertainCount(target, seen)
+				totalSeen += seen
+			}
+			if rem := st.UncertainAnswerCount - totalSeen; rem > 0 && !namedOnly && fallbackTest != "" {
+				p.addUncertainCount(fallbackTest, rem)
+			}
+			return
+		}
+		if !namedOnly && fallbackTest != "" {
+			p.addUncertainCount(fallbackTest, st.UncertainAnswerCount)
+		}
+		return
+	}
+	for target, seen := range namedSeen {
+		p.addUncertainCount(target, seen)
+	}
+}
+
+// noteUncertainAnswers attributes drained MockState.UncertainAnswers to the
+// exact test named in each notice (TestName), falling back to test only when
+// TestName is empty (older agent) and the mock is not owned exclusively by
+// another test. Mirrors notePIIMaskedRelaxed.
+func (p *exactPlan) noteUncertainAnswers(test string, states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if len(st.UncertainAnswers) == 0 && st.UncertainAnswerCount <= 0 && len(st.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		namedSeen := map[string]int{}
+		for _, n := range st.UncertainAnswers {
+			target := n.TestName
+			if target == "" && test != "" && !p.isOwnedExclusivelyByOtherTest(test, st.Name) {
+				target = test
+				n.TestName = target
+			}
+			if target == "" {
+				continue
+			}
+			p.addUncertainNoticeForTest(target, n)
+			namedSeen[target] += models.UncertainNoticeCount(n)
+		}
+		fallback := ""
+		if test != "" && !p.isOwnedExclusivelyByOtherTest(test, st.Name) {
+			fallback = test
+		}
+		p.applyUncertainStateCounts(st, fallback, namedSeen, false)
+	}
+}
+
+// noteUncertainAnswersNamed attributes drained notices ONLY to tests
+// explicitly named in notice.TestName (used on gap, worker, and set-end drains
+// so late-settling serves still credit their originating test without ever
+// landing on an unrelated test). Mirrors notePIIMaskedRelaxedNamed.
+func (p *exactPlan) noteUncertainAnswersNamed(states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if len(st.UncertainAnswers) == 0 && len(st.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		namedSeen := map[string]int{}
+		for _, n := range st.UncertainAnswers {
+			if n.TestName == "" {
+				continue
+			}
+			p.addUncertainNoticeForTest(n.TestName, n)
+			namedSeen[n.TestName] += models.UncertainNoticeCount(n)
+		}
+		p.applyUncertainStateCounts(st, "", namedSeen, true)
+	}
+}
+
+// noteUncertainAnswersOwned attributes notices from a pre-test gap drain:
+// notices carrying TestName always credit that named test; unnamed notices
+// credit test only when test owns the mock. Mirrors notePIIMaskedRelaxedOwned.
+func (p *exactPlan) noteUncertainAnswersOwned(test string, states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if len(st.UncertainAnswers) == 0 && st.UncertainAnswerCount <= 0 && len(st.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		namedSeen := map[string]int{}
+		for _, n := range st.UncertainAnswers {
+			target := n.TestName
+			if target == "" && test != "" && p.isOwnedByTest(test, st.Name) {
+				target = test
+				n.TestName = target
+			}
+			if target == "" {
+				continue
+			}
+			p.addUncertainNoticeForTest(target, n)
+			namedSeen[target] += models.UncertainNoticeCount(n)
+		}
+		fallback := ""
+		if test != "" && p.isOwnedByTest(test, st.Name) {
+			fallback = test
+		}
+		p.applyUncertainStateCounts(st, fallback, namedSeen, false)
+	}
+}
+
+// clearUncertainAnswers clears test's recorded uncertain-answer notices before
+// a fresh test run or retry cycle so each retry is judged on its own serves.
+func (p *exactPlan) clearUncertainAnswers(test string) {
+	if p == nil || test == "" {
+		return
+	}
+	p.uncertainMu.Lock()
+	delete(p.uncertainNotices, test)
+	delete(p.uncertainCounts, test)
+	p.uncertainMu.Unlock()
+}
+
+// uncertainAnswersForTest returns a copy of test's attributed uncertain-answer
+// notices and total event count.
+func (p *exactPlan) uncertainAnswersForTest(test string) ([]models.UncertainAnswerNotice, int) {
+	if p == nil || test == "" {
+		return nil, 0
+	}
+	p.uncertainMu.RLock()
+	defer p.uncertainMu.RUnlock()
+	src := p.uncertainNotices[test]
+	cnt := p.uncertainCounts[test]
+	if len(src) == 0 && cnt == 0 {
+		return nil, 0
+	}
+	out := make([]models.UncertainAnswerNotice, len(src))
+	copy(out, src)
+	if s := models.SumUncertainNoticeCounts(out); s > cnt {
+		cnt = s
+	}
+	return out, cnt
 }
 
 // noteWindowOverlaps detects, once per set, tests that overlapped in recorded
@@ -742,12 +964,21 @@ func (r *Replayer) provenMappings(ctx context.Context, testSetID string) (map[st
 // (models.Mapping.RecordedWith): none for a set with no such mark, and for
 // one whose ownership its test windows give.
 func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, string, error) {
+	mappings, worker, conc, recordedWith, why, _, err := r.provenMappingsWithCounts(ctx, testSetID)
+	return mappings, worker, conc, recordedWith, why, err
+}
+
+// provenMappingsWithCounts extends provenMappingsOf by also returning the
+// per-test entry map from a source: keploy test mappings.yaml (including
+// tests explicitly listed with 0 mocks) so Step (1) overlap matching can read
+// each test's exact call count while ownership itself stays window-derived.
+func (r *Replayer) provenMappingsWithCounts(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, string, map[string][]models.MockEntry, error) {
 	const absent = "the test set has no mappings.yaml"
 	if r.config != nil && r.config.DisableMapping {
-		return map[string][]models.MockEntry{}, nil, nil, nil, "mapping is disabled (disableMapping)", nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, "mapping is disabled (disableMapping)", nil, nil
 	}
 	if r.mappingDB == nil {
-		return map[string][]models.MockEntry{}, nil, nil, nil, absent, nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, absent, nil, nil
 	}
 	mappingFile := filepath.Join(testSetID, "mappings.yaml")
 	if r.config != nil && strings.TrimSpace(r.config.Path) != "" {
@@ -760,13 +991,21 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 				zap.String("testSetID", testSetID),
 				zap.String("file", mappingFile),
 				zap.Error(err))
-			return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil
+			return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil, nil
 		}
 		if m != nil && m.Source == models.MappingSourceKeployTest {
-			// Reject only the file's test entries; keep its worker: entries
-			// (curated-background, worker-rule, or hand-added) alongside
-			// window-derived background entries.
-			return map[string][]models.MockEntry{}, append([]models.MockEntry(nil), m.Worker...), nil, nil, "the test set's mappings.yaml was written by keploy test, from what a replay consumed, not by keploy record", nil
+			// Reject only the file's test entries for direct ownership; keep
+			// its worker: entries alongside window-derived background entries,
+			// and expose its listed per-test entries for exact-count overlap
+			// matching.
+			var countEntries map[string][]models.MockEntry
+			if len(m.TestCases) > 0 {
+				countEntries = make(map[string][]models.MockEntry, len(m.TestCases))
+				for _, tc := range m.TestCases {
+					countEntries[tc.ID] = tc.Mocks
+				}
+			}
+			return map[string][]models.MockEntry{}, append([]models.MockEntry(nil), m.Worker...), nil, nil, "the test set's mappings.yaml was written by keploy test, from what a replay consumed, not by keploy record", countEntries, nil
 		}
 		mappings := map[string][]models.MockEntry{}
 		var worker []models.MockEntry
@@ -793,7 +1032,7 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 			conc = concurrencyOf(m.Groups, mappings, m.Shared)
 			recordedWith = m.RecordedWith
 		}
-		return mappings, worker, conc, recordedWith, absent, nil
+		return mappings, worker, conc, recordedWith, absent, nil, nil
 	}
 	mappings, _, err := r.mappingDB.Get(ctx, testSetID)
 	if err != nil {
@@ -801,12 +1040,12 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 			zap.String("testSetID", testSetID),
 			zap.String("file", mappingFile),
 			zap.Error(err))
-		return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil, nil
 	}
 	if mappings == nil {
 		mappings = map[string][]models.MockEntry{}
 	}
-	return mappings, nil, nil, nil, absent, nil
+	return mappings, nil, nil, nil, absent, nil, nil
 }
 
 // s12Serves reports, under the proven switch (the caller's), whether background
