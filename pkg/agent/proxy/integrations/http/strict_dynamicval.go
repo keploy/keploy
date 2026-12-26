@@ -5281,6 +5281,40 @@ func isKeyEqualsPlainNumberPair(recVal, liveVal string) bool {
 	return ok1 && ok2 && rk == lk
 }
 
+func hasYearAndMonthSiblings(vals url.Values) bool {
+	hasYear, hasMonth := false, false
+	for k := range vals {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "year", "y":
+			hasYear = true
+		case "month", "m":
+			hasMonth = true
+		}
+	}
+	return hasYear && hasMonth
+}
+
+// isStandaloneBareDayParam reports whether a query or URL-form diff is a lone
+// "day=<1..2 digits>" parameter without sibling year/month parameters. A bare
+// day=25 vs day=26 parameter by itself is not a calendar date and must not
+// borrow bare SQL column day-of-month clock forgiveness.
+func isStandaloneBareDayParam(key string, recVals, liveVals []string, recMap, liveMap url.Values) bool {
+	if !strings.EqualFold(strings.TrimSpace(key), "day") {
+		return false
+	}
+	if len(recVals) != 1 || len(liveVals) != 1 || recVals[0] == liveVals[0] {
+		return false
+	}
+	rv, lv := recVals[0], liveVals[0]
+	if len(rv) == 0 || len(rv) > 2 || len(lv) == 0 || len(lv) > 2 || !isAllASCIIDigits(rv) || !isAllASCIIDigits(lv) {
+		return false
+	}
+	if hasYearAndMonthSiblings(recMap) && hasYearAndMonthSiblings(liveMap) {
+		return false
+	}
+	return true
+}
+
 // evalValuePair evaluates a single (recVal, liveVal) pair against per-test
 // bindings first, then dynamicval.MatchFieldValueVerdict and MatchURL.
 func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
@@ -6123,6 +6157,9 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
 		if urlNoiseClassMismatch(urlNoise, f.diff.Expected, f.diff.Actual) {
+			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
+		}
+		if isStandaloneBareDayParam(qKey, recVals, liveVals, recQuery, liveQuery) {
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
 		if strings.Contains(f.diff.Expected, "/") && strings.Contains(f.diff.Actual, "/") &&
@@ -7581,6 +7618,9 @@ func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *str
 		if !inRec {
 			unmatchedLive = append(unmatchedLive, key)
 			continue
+		}
+		if isStandaloneBareDayParam(key, rvals, lvals, rf, lf) {
+			return s.refuse(refuseDynamicValDifferent, path)
 		}
 		if !s.evalFormValueSlice(path, key, rvals, lvals, redacted, k, opts, bindings) {
 			return false

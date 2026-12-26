@@ -758,4 +758,62 @@ func TestStrictHTTP_NoonWriteColumnVerdictsAndRedactedQueryGuard(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("standalone_bare_day_param_refused_in_query_and_form", func(t *testing.T) {
+		recAt := now.Add(-24 * time.Hour)
+		recDayNum := fmt.Sprintf("%d", recAt.UTC().Day())
+		liveDayNum := fmt.Sprintf("%d", now.UTC().Day())
+		if recDayNum == liveDayNum {
+			recAt = now.Add(-48 * time.Hour)
+			recDayNum = fmt.Sprintf("%d", recAt.UTC().Day())
+		}
+		h := httpint.New(zap.NewNop())
+
+		// Query read: ?day=25 recorded outside test, live asks ?day=26 -> 502.
+		mRead := makeDynHTTPMock("bare-day-read", http.MethodGet, "127.0.0.1:19090", "/g_http_day_other?day="+recDayNum, "", "", `{"row":"n0"}`, recAt)
+		mRead.TestModeInfo.Lifetime = models.LifetimePerTest
+		mmRead := newDynamicMockManager(t, nil, []*models.Mock{mRead})
+		mmRead.SetTestOwnership("tc-bare-day-read", nil)
+		mmRead.SetExactTestWindows("tc-bare-day-read", []integrations.TestWindow{{Test: "tc-bare-day-read", Start: recAt.Add(time.Hour), End: recAt.Add(2 * time.Hour)}})
+		rawRead := makeRawReq(http.MethodGet, "127.0.0.1:19090", "/g_http_day_other?day="+liveDayNum, "", "", nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmRead, rawRead); st != http.StatusBadGateway {
+			t.Fatalf("standalone query ?day=%s vs ?day=%s must refuse (502): got %d %q", recDayNum, liveDayNum, st, b)
+		}
+
+		// URL-encoded form write: day=25 recorded outside test, live posts day=26 -> 502.
+		mWrite := makeDynHTTPMock("bare-day-write", http.MethodPost, "127.0.0.1:19090", "/g_http_day_other", "application/x-www-form-urlencoded", "day="+recDayNum, `{"row":"n0"}`, recAt)
+		mWrite.TestModeInfo.Lifetime = models.LifetimePerTest
+		mmWrite := newDynamicMockManager(t, nil, []*models.Mock{mWrite})
+		mmWrite.SetTestOwnership("tc-bare-day-write", nil)
+		mmWrite.SetExactTestWindows("tc-bare-day-write", []integrations.TestWindow{{Test: "tc-bare-day-write", Start: recAt.Add(time.Hour), End: recAt.Add(2 * time.Hour)}})
+		rawWrite := makeRawReq(http.MethodPost, "127.0.0.1:19090", "/g_http_day_other", "application/x-www-form-urlencoded", "day="+liveDayNum, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmWrite, rawWrite); st != http.StatusBadGateway {
+			t.Fatalf("standalone form day=%s vs day=%s must refuse (502): got %d %q", recDayNum, liveDayNum, st, b)
+		}
+	})
+
+	t.Run("outside_to_inside_inbound_day_vetoed_even_on_next_day", func(t *testing.T) {
+		recAt := now.Add(-24 * time.Hour)
+		recDay := recAt.UTC().Format("2006-01-02")
+		liveDay := now.UTC().Format("2006-01-02")
+		h := httpint.New(zap.NewNop())
+
+		m := makeDynHTTPMock("out-inbound-day", http.MethodGet, "127.0.0.1:19090", "/f_http_req?day="+recDay, "", "", `{"row":"n-1"}`, recAt)
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		mm := newDynamicMockManager(t, nil, []*models.Mock{m})
+		mm.SetTestOwnership("tc-inbound-day", nil)
+		mm.SetExactTestWindows("tc-inbound-day", []integrations.TestWindow{{Test: "tc-inbound-day", Start: recAt.Add(time.Hour), End: recAt.Add(2 * time.Hour)}})
+		mm.SetInboundTestRequest(&models.TestRequest{
+			Test: "tc-inbound-day",
+			Parts: []models.TestRequestPart{{
+				Name:     "url",
+				Recorded: "/ask?row=http.one&at=" + recDay + "T20:00:00Z",
+				Sent:     "/ask?row=http.one&at=" + liveDay + "T20:00:00Z",
+			}},
+		})
+		raw := makeRawReq(http.MethodGet, "127.0.0.1:19090", "/f_http_req?day="+liveDay, "", "", nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusBadGateway {
+			t.Fatalf("outside mock must be vetoed when live day came from inbound test request: got %d %q", st, b)
+		}
+	})
 }

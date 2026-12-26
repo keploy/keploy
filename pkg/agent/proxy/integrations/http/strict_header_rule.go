@@ -490,14 +490,15 @@ func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Moc
 	}
 	recBody := m.Spec.HTTPReq.Body
 	liveBody := string(input.body)
-	if recBody != "" && liveBody != "" && recBody != liveBody && len(recBody) <= 16384 && len(liveBody) <= 16384 {
+	if recBody != "" && liveBody != "" && recBody != liveBody && len(recBody) <= 65536 && len(liveBody) <= 65536 {
 		recVals = append(recVals, recBody)
 		liveVals = append(liveVals, liveBody)
 	}
 	if len(recVals) == 0 {
 		return false
 	}
-	return dynamicval.OutsideToInsideClockMismatchAny(recVals, recAt, liveVals, now)
+	opts := integrations.DynamicValOptions(mockDb, recAt)
+	return dynamicval.OutsideToInsideClockMismatchAnyWithOptions(recVals, recAt, liveVals, now, opts)
 }
 
 func filterOutsideToInsideClockFits(ctx context.Context, input *req, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb) []*models.Mock {
