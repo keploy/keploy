@@ -316,3 +316,87 @@ func TestLearnedNoiseExcusesNoFieldAClockRuleNames(t *testing.T) {
 		}
 	}
 }
+
+// Default mode (KEPLOY_PROVEN unset) also honors user-declared clock rules on
+// background recordings without outsideToInsideClockMismatch overriding them.
+func TestADeclaredClockIsNotVetoedInDefaultMode(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
+	base := time.Date(2026, 11, 11, 14, 16, 33, 0, time.UTC)
+	recAt := time.Date(2026, 11, 11, 14, 6, 39, 0, time.UTC)
+	now := base.Add(time.Second)
+	plain := &models.ClockOffset{Min: -time.Second, Res: time.Second}
+	sources := []models.DeclaredSource{
+		{Rule: "pat-last-used-at", Kind: models.DeclaredSourceClock, Field: "body.data.lastUsedAt", Clock: plain},
+		{Rule: "pat-updated-at", Kind: models.DeclaredSourceClock, Field: "body.data.updatedAt", Clock: plain},
+	}
+	m, call := patTouch(recAt)
+	in := call(now.Add(-400*24*time.Hour), recAt.Add(time.Hour))
+	in.arrived = base.Add(2 * time.Second)
+	db := sourcedDb{
+		mockMemDb:  &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true},
+		sources:    map[string][]models.DeclaredSource{"mock-220": sources},
+		background: map[string]bool{"mock-220": true},
+		timeForm:   true,
+	}
+	ok, stub, diag, err := newHTTP().match(clockConn(true, base), in, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+	if err != nil {
+		t.Fatalf("match: %v", err)
+	}
+	if !ok || stub == nil {
+		t.Fatalf("default mode declared clock refused (%v); want answered", differs(diag))
+	}
+}
+
+type clockedSourcedDb struct {
+	sourcedDb
+	now time.Time
+}
+
+func (d clockedSourcedDb) AppClockNow(time.Time) time.Time { return d.now }
+
+// A declared clock rule on one field must NOT disable the outside-to-inside
+// clock-distance veto for another UNDECLARED date/time field on the same
+// background recording.
+func TestDeclaredClockDoesNotBypassUndeclaredFieldVeto(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
+	recAt := time.Date(2026, 12, 25, 14, 20, 0, 0, time.UTC)
+	sameDayNow := recAt.Add(2 * time.Minute)
+	plain := &models.ClockOffset{Min: -time.Second, Res: time.Second}
+	sources := []models.DeclaredSource{
+		{Rule: "updated-at", Kind: models.DeclaredSourceClock, Field: "body.data.updatedAt", Clock: plain},
+	}
+	m := httpMock("mock-mixed-clock", "POST", "/v1/reports")
+	m.Spec.ReqTimestampMock, m.Spec.ResTimestampMock = recAt, recAt.Add(10*time.Millisecond)
+	m.Spec.HTTPReq.Header = map[string]string{"Host": "api.local", "Content-Type": "application/json"}
+	m.Spec.HTTPReq.Body = `{"data":{"reportDay":"2026-12-25","updatedAt":"2026-12-25T14:20:00Z"}}`
+	m.Spec.HTTPResp = &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`}
+	m.TestModeInfo.Lifetime = models.LifetimeSession
+
+	db := clockedSourcedDb{
+		sourcedDb: sourcedDb{
+			mockMemDb:  &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true},
+			sources:    map[string][]models.DeclaredSource{"mock-mixed-clock": sources},
+			background: map[string]bool{"mock-mixed-clock": true},
+			timeForm:   true,
+		},
+		now: sameDayNow,
+	}
+
+	// Undeclared body.data.reportDay shifted to yesterday (2026-12-24) on same day -> MUST be vetoed.
+	bad := sent("/v1/reports", map[string]string{"Content-Type": "application/json"},
+		`{"data":{"reportDay":"2026-12-24","updatedAt":"2026-12-25T14:22:00Z"}}`)
+	bad.method = "POST"
+	bad.header.Set("Host", "api.local")
+	if !outsideToInsideClockMismatch(clockConn(true, sameDayNow), bad, m, func(*models.Mock) bool { return false }, db) {
+		t.Fatal("undeclared body.data.reportDay mismatch must still be vetoed even when body.data.updatedAt has a declared clock rule")
+	}
+
+	// Only declared body.data.updatedAt differs -> NOT vetoed.
+	good := sent("/v1/reports", map[string]string{"Content-Type": "application/json"},
+		`{"data":{"reportDay":"2026-12-25","updatedAt":"2026-12-25T10:00:00Z"}}`)
+	good.method = "POST"
+	good.header.Set("Host", "api.local")
+	if outsideToInsideClockMismatch(clockConn(true, sameDayNow), good, m, func(*models.Mock) bool { return false }, db) {
+		t.Fatal("when only declared body.data.updatedAt differs, outsideToInsideClockMismatch must not veto")
+	}
+}

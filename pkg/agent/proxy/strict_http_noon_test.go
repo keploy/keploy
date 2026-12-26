@@ -47,23 +47,37 @@ func TestStrictHTTP_NoonOutsideWriteAndQueryRules(t *testing.T) {
 		return mm
 	}
 
-	t.Run("outside_write_login_headers_never_refuse_and_order_correctly", func(t *testing.T) {
+	t.Run("outside_write_login_headers_order_and_refuse_distinct_users", func(t *testing.T) {
 		h := httpint.New(zap.NewNop())
+		sigA := strings.Repeat("a", 64)
+		sigB := strings.Repeat("b", 64)
 
-		// 1. EKS IRSA ASIA + X-Amz-Security-Token recorded -> static AKIA live (no security token): MUST SERVE.
+		// 1. EKS IRSA ASIA + X-Amz-Security-Token recorded -> static AKIA live (same region/service): MUST SERVE.
 		mAWS := makeDynHTTPMock("ow-aws", http.MethodPost, "sts.amazonaws.com", "/v1/register",
 			"application/json", `{"instance":"pod-a"}`, `{"ok":"aws"}`, t0.Add(time.Second))
-		mAWS.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123456789/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=aaaaaaaaaaaaaaaa"
+		mAWS.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123456789/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=" + sigA
 		mAWS.Spec.HTTPReq.Header["X-Amz-Security-Token"] = "IQoJb3JpZ2luX2VjEC0aCXVzLWVhc3QtMQ=="
 		mmAWS := newOutsideMM(t, []*models.Mock{mAWS}, "aws")
 		if st, b := sendRawHTTPWithHeaders(t, h, mmAWS, http.MethodPost, "sts.amazonaws.com", "/v1/register",
 			"application/json", `{"instance":"pod-b"}`, map[string]string{
-				"Authorization": "AWS4-HMAC-SHA256 Credential=AKIASTATIC9876543210/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=bbbbbbbbbbbbbbbb",
+				"Authorization": "AWS4-HMAC-SHA256 Credential=AKIASTATIC9876543210/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigB,
 			}); st != http.StatusOK || b != `{"ok":"aws"}` {
 			t.Fatalf("EKS ASIA+token -> static AKIA outside write must serve: status=%d body=%q", st, b)
 		}
 
-		// 2. Two JWT users outside a test: live bob picks bob first; live unknown charlie still serves (never refuses).
+		// 1b. Two distinct static AWS AKIA keys with valid 64-hex signatures: MUST REFUSE.
+		mStaticAWS := makeDynHTTPMock("ow-aws-static", http.MethodPost, "sts.amazonaws.com", "/v1/register",
+			"application/json", `{"instance":"pod-a"}`, `{"ok":"aws-static"}`, t0.Add(time.Second))
+		mStaticAWS.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=AKIAFIRSTUSER1234567/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigA
+		mmStaticAWS := newOutsideMM(t, []*models.Mock{mStaticAWS}, "aws-static")
+		if st, b := sendRawHTTPWithHeaders(t, h, mmStaticAWS, http.MethodPost, "sts.amazonaws.com", "/v1/register",
+			"application/json", `{"instance":"pod-b"}`, map[string]string{
+				"Authorization": "AWS4-HMAC-SHA256 Credential=AKIASECONDUSER765432/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigB,
+			}); st != http.StatusBadGateway {
+			t.Fatalf("distinct static AKIA outside write must be refused: status=%d body=%q", st, b)
+		}
+
+		// 2. Two JWT users outside a test: live bob picks bob first; distinct JWT sub charlie must be refused.
 		mAlice := makeDynHTTPMock("ow-alice", http.MethodPost, "api.local", "/v1/jobs",
 			"application/json", `{"job":"a"}`, `{"who":"alice"}`, t0.Add(time.Second))
 		mAlice.Spec.HTTPReq.Header["Authorization"] = makeNoonTestJWT("alice", 1900000001)
@@ -80,8 +94,8 @@ func TestStrictHTTP_NoonOutsideWriteAndQueryRules(t *testing.T) {
 		if st, b := sendRawHTTPWithHeaders(t, h, mmJWT, http.MethodPost, "api.local", "/v1/jobs",
 			"application/json", `{"job":"live-c"}`, map[string]string{
 				"Authorization": makeNoonTestJWT("charlie", 1900000999),
-			}); st != http.StatusOK {
-			t.Fatalf("outside write JWT unseen charlie must serve (never refuse): status=%d body=%q", st, b)
+			}); st != http.StatusBadGateway {
+			t.Fatalf("outside write JWT distinct user charlie must be refused: status=%d body=%q", st, b)
 		}
 	})
 
@@ -532,6 +546,199 @@ func TestStrictHTTP_NoonSharedLoginWallAndReadOrder(t *testing.T) {
 			"Authorization": makeNoonTestJWT("ci-bot", 1900000999),
 		}); st != http.StatusOK || b != `{"t":"acme"}` {
 			t.Fatalf("unseen CI tenant + unseen JWT rename must serve: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("renew_overlap_map_concurrent_20_tests_get_own_post_renewal_answers", func(t *testing.T) {
+		const total = 20
+		all := make([]*models.Mock, 0, total)
+		windows := make([]models.TestWindow, 0, total)
+		for i := 1; i <= total; i++ {
+			start := t0.Add(time.Duration(i-1) * 200 * time.Millisecond)
+			end := start.Add(1000 * time.Millisecond)
+			windows = append(windows, models.TestWindow{
+				TestCase: fmt.Sprintf("tc-%02d", i),
+				Start:    start,
+				End:      end,
+			})
+			tok := "Bearer tok-overlap-v1"
+			if i > 10 {
+				tok = "Bearer tok-overlap-v2"
+			}
+			at := start.Add(100 * time.Millisecond)
+			resp := fmt.Sprintf(`{"login":"ann","path":"/me","count":%d}`, 10+i)
+			m := makePerTestStateful(fmt.Sprintf("ov-%02d", i), http.MethodGet, "/me", resp, at, map[string]string{
+				"Authorization": tok,
+			})
+			all = append(all, m)
+		}
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows(windows)
+		wireRecordedAllForTest(mm, all)
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool("-", nil)
+		h := httpint.New(zap.NewNop())
+
+		for i := 1; i <= total; i++ {
+			w := windows[i-1]
+			var shared []*models.Mock
+			for _, m := range all {
+				at := m.Spec.ReqTimestampMock
+				if !at.Before(w.Start) && !at.After(w.End) {
+					shared = append(shared, m)
+				}
+			}
+			mm.ServeExactTestConcurrent(w.TestCase, nil, shared)
+			want := fmt.Sprintf(`{"login":"ann","path":"/me","count":%d}`, 10+i)
+			st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/me", "", "", map[string]string{
+				"Authorization": "Bearer tok-overlap-v1",
+			})
+			if st != http.StatusOK || b != want {
+				t.Fatalf("renew.overlap test %d (%s): status=%d body=%q, want 200 %s", i, w.TestCase, st, b, want)
+			}
+		}
+	})
+
+	t.Run("overlapping_two_users_concurrent_shared_still_refused", func(t *testing.T) {
+		mA := makePerTestStateful("ov2-a", http.MethodGet, "/me", `{"who":"alice"}`, t0.Add(100*time.Millisecond), map[string]string{
+			"Authorization": "Bearer tok-user-alice",
+		})
+		mB := makePerTestStateful("ov2-b", http.MethodGet, "/me", `{"who":"bob"}`, t0.Add(300*time.Millisecond), map[string]string{
+			"Authorization": "Bearer tok-user-bob",
+		})
+		all := []*models.Mock{mA, mB}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-a", Start: t0, End: t0.Add(1 * time.Second)},
+			{TestCase: "tc-b", Start: t0.Add(200 * time.Millisecond), End: t0.Add(1200 * time.Millisecond)},
+		})
+		wireRecordedAllForTest(mm, all)
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool("-", nil)
+		mm.ServeExactTestConcurrent("tc-a", nil, []*models.Mock{mA})
+		h := httpint.New(zap.NewNop())
+
+		// Live sends Bob's token while only Alice's concurrent mock is in view -> MUST refuse.
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/me", "", "", map[string]string{
+			"Authorization": "Bearer tok-user-bob",
+		}); st != http.StatusBadGateway {
+			t.Fatalf("overlapping concurrent two-user must refuse Bob on Alice's mock: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("interleaved_alice_and_overlapping_bob_concurrent_refused", func(t *testing.T) {
+		mA1 := makePerTestStateful("il-a1", http.MethodGet, "/me", `{"who":"alice-1"}`, t0.Add(200*time.Millisecond), map[string]string{
+			"Authorization": "Bearer tok-il-alice",
+		})
+		mB1 := makePerTestStateful("il-b1", http.MethodGet, "/me", `{"who":"bob-1"}`, t0.Add(5200*time.Millisecond), map[string]string{
+			"Authorization": "Bearer tok-il-bob",
+		})
+		mB2 := makePerTestStateful("il-b2", http.MethodGet, "/me", `{"who":"bob-2"}`, t0.Add(5600*time.Millisecond), map[string]string{
+			"Authorization": "Bearer tok-il-bob",
+		})
+		mA2 := makePerTestStateful("il-a2", http.MethodGet, "/me", `{"who":"alice-2"}`, t0.Add(10200*time.Millisecond), map[string]string{
+			"Authorization": "Bearer tok-il-alice",
+		})
+		all := []*models.Mock{mA1, mB1, mB2, mA2}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-1", Start: t0, End: t0.Add(1 * time.Second)},
+			{TestCase: "tc-2", Start: t0.Add(5 * time.Second), End: t0.Add(6 * time.Second)},
+			{TestCase: "tc-3", Start: t0.Add(5200 * time.Millisecond), End: t0.Add(6200 * time.Millisecond)},
+			{TestCase: "tc-4", Start: t0.Add(10 * time.Second), End: t0.Add(11 * time.Second)},
+		})
+		wireRecordedAllForTest(mm, all)
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool("-", nil)
+		mm.ServeExactTestConcurrent("tc-2", nil, []*models.Mock{mB1, mB2})
+		h := httpint.New(zap.NewNop())
+
+		// Alice's token interleaves before and after Bob's overlapping tests -> MUST NOT get Bob's answer.
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/me", "", "", map[string]string{
+			"Authorization": "Bearer tok-il-alice",
+		}); st != http.StatusBadGateway {
+			t.Fatalf("interleaved Alice on overlapping Bob concurrent view must refuse: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("concurrent_without_seeded_windows_fails_closed", func(t *testing.T) {
+		mA := makePerTestStateful("nw-a", http.MethodGet, "/me", `{"who":"alice"}`, t0.Add(100*time.Millisecond), map[string]string{
+			"Authorization": "Bearer tok-nw-alice",
+		})
+		mB := makePerTestStateful("nw-b", http.MethodGet, "/me", `{"who":"bob"}`, t0.Add(300*time.Millisecond), map[string]string{
+			"Authorization": "Bearer tok-nw-bob",
+		})
+		all := []*models.Mock{mA, mB}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		wireRecordedAllForTest(mm, all)
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool("-", nil)
+		mm.ServeExactTestConcurrent("tc-b", nil, []*models.Mock{mB})
+		h := httpint.New(zap.NewNop())
+
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/me", "", "", map[string]string{
+			"Authorization": "Bearer tok-nw-alice",
+		}); st != http.StatusBadGateway {
+			t.Fatalf("concurrent view without seeded windows must refuse other token: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("renew_overlap_single_test_11_alone_gets_count_21", func(t *testing.T) {
+		const total = 20
+		all := make([]*models.Mock, 0, total)
+		windows := make([]models.TestWindow, 0, total)
+		for i := 1; i <= total; i++ {
+			start := t0.Add(time.Duration(i-1) * 200 * time.Millisecond)
+			end := start.Add(1000 * time.Millisecond)
+			windows = append(windows, models.TestWindow{
+				TestCase: fmt.Sprintf("tc-%02d", i),
+				Start:    start,
+				End:      end,
+			})
+			tok := "Bearer tok-ov11-v1"
+			if i > 10 {
+				tok = "Bearer tok-ov11-v2"
+			}
+			at := start.Add(100 * time.Millisecond)
+			resp := fmt.Sprintf(`{"login":"ann","path":"/me","count":%d}`, 10+i)
+			all = append(all, makePerTestStateful(fmt.Sprintf("ov11-%02d", i), http.MethodGet, "/me", resp, at, map[string]string{
+				"Authorization": tok,
+			}))
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows(windows)
+		wireRecordedAllForTest(mm, all)
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool("-", nil)
+		// Replay ONLY tc-11 with its post-renewal concurrent recordings.
+		mm.ServeExactTestConcurrent("tc-11", nil, all[10:15])
+		h := httpint.New(zap.NewNop())
+
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/me", "", "", map[string]string{
+			"Authorization": "Bearer tok-ov11-v1",
+		}); st != http.StatusOK || b != `{"login":"ann","path":"/me","count":21}` {
+			t.Fatalf("single-test replay of tc-11: status=%d body=%q, want 200 count 21", st, b)
 		}
 	})
 }
