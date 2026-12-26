@@ -3171,10 +3171,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		}
 	} else if m.recordedSetGen.Load() == 0 {
 		// Direct first-time windowed staging without a prior BaseTime staging
-		// still installs a complete recorded-set snapshot; initialize the
-		// staging epoch and recorded-set generation so origin indexing can
-		// cache it (matching SetFilteredMocks/SetUnFilteredMocks).
-		m.maybeInitStagingEpochLocked()
+		// still installs a complete recorded-set snapshot; initialize
+		// recordedSetGen so origin indexing can cache it without advancing
+		// stagingEpoch while no exact view is installed yet.
 		m.bumpRecordedSetGen()
 	}
 	m.noteStatedLifetimes(filtered, unfiltered, explicitStartup)
