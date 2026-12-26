@@ -1639,6 +1639,20 @@ type ColdCacheOwnersSetter interface {
 	SetColdCacheOwners(owners map[string]string, order []string, workers []string, firstRecordedFirst bool) error
 }
 
+// ColdCacheOwnersWithSourceSetter atomically installs the recording-to-test
+// ownership map together with whether it came from an explicit mappings.yaml
+// file rather than window-derived ownership.
+type ColdCacheOwnersWithSourceSetter interface {
+	SetColdCacheOwnersWithSource(owners map[string]string, order []string, workers []string, firstRecordedFirst bool, fromMappingFile bool) error
+}
+
+// MappingFileOwnersMarker marks whether the currently staged recording owner
+// map came from an explicit mappings.yaml file rather than window-derived
+// ownership.
+type MappingFileOwnersMarker interface {
+	SetOwnersFromMappingFile(fromFile bool) error
+}
+
 // ColdCacheProcessOwnersSetter installs per-recording process ownership
 // (covering both test-owned and per-process pool/startup recordings) so
 // ColdCacheReadPool isolates processes without cross-process leakage.

@@ -54,3 +54,32 @@ func TestConsumeRefusedOnlyUnderExactServingForANamedMock(t *testing.T) {
 		})
 	}
 }
+
+type mappedOwnerStore struct {
+	MockMemDb
+	other map[string]bool
+}
+
+func (s mappedOwnerStore) MappedToOtherTest(name string) bool { return s.other[name] }
+
+func TestMappedToOtherTestHelper(t *testing.T) {
+	store := mappedOwnerStore{other: map[string]bool{"mock-t2": true}}
+	for _, tc := range []struct {
+		name string
+		db   MockMemDb
+		mock string
+		want bool
+	}{
+		{"nil db", nil, "mock-t2", false},
+		{"empty name", store, "", false},
+		{"non-implementing db", struct{ MockMemDb }{}, "mock-t2", false},
+		{"owned by open test or worker", store, "mock-t1", false},
+		{"mapped to other test", store, "mock-t2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := MappedToOtherTest(tc.db, tc.mock); got != tc.want {
+				t.Fatalf("MappedToOtherTest(%q) = %v, want %v", tc.mock, got, tc.want)
+			}
+		})
+	}
+}

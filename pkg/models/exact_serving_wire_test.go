@@ -15,10 +15,11 @@ import (
 func TestExactServingCrossesTheWireWhole(t *testing.T) {
 	for _, ex := range []*ExactServing{
 		{Stage: true, Pool: []string{"mock-pool"},
-			Worker:     []MockEntry{{Name: "mock-boot"}, {Name: "mock-0", Kind: "Http", Place: "get-a-1"}},
-			Order:      []string{"get-health-1", "get-a-1", "get-b-1"},
-			Owners:     map[string]string{"mock-1": "get-a-1", "mock-2": "get-b-1"},
-			OwnerOrder: []string{"get-health-1", "get-a-1", "get-b-1"}},
+			Worker:                []MockEntry{{Name: "mock-boot"}, {Name: "mock-0", Kind: "Http", Place: "get-a-1"}},
+			Order:                 []string{"get-health-1", "get-a-1", "get-b-1"},
+			Owners:                map[string]string{"mock-1": "get-a-1", "mock-2": "get-b-1"},
+			OwnersFromMappingFile: true,
+			OwnerOrder:            []string{"get-health-1", "get-a-1", "get-b-1"}},
 		{Ahead: []string{"mock-3"}, Passed: 3},
 	} {
 		sent := UpdateMockParamsReq{FilterParams: MockFilterParams{Exact: ex}}

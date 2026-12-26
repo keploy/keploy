@@ -1278,6 +1278,9 @@ type ExactServing struct {
 	// the staging call. Absent on staging calls from older strict replayers,
 	// in which case ColdCacheReadPool returns ok=false (fail-closed).
 	Owners map[string]string `json:"owners,omitempty"`
+	// OwnersFromMappingFile reports whether Owners came from an explicit
+	// mappings.yaml file rather than window-derived ownership.
+	OwnersFromMappingFile bool `json:"ownersFromMappingFile,omitempty"`
 	// OwnerOrder lists all test case IDs of the set in recorded order on the
 	// staging call (even when Order is omitted because no worker-scope mock
 	// carries a Place).

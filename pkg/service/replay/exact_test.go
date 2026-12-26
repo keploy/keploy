@@ -96,7 +96,7 @@ func TestUnderTheSwitchEachTestCaseIsServedExactly(t *testing.T) {
 		got = append(got, *p.Exact)
 	}
 	want := []models.ExactServing{
-		{Stage: true, Pool: []string{"mock-boot"}, Owners: map[string]string{"mock-a": "test-1"}, OwnerOrder: []string{"test-1", "test-2"}},
+		{Stage: true, Pool: []string{"mock-boot"}, Owners: map[string]string{"mock-a": "test-1"}, OwnersFromMappingFile: true, OwnerOrder: []string{"test-1", "test-2"}},
 		{Test: "test-1", Owned: []string{"mock-a"}}, {},
 		{Test: "test-2"}, {},
 	}

@@ -10399,13 +10399,14 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 	// (exact.go).
 	if r.exact != nil && afterTime.Equal(models.BaseTime) && len(expectedMockMapping) == 0 {
 		params.Exact = &models.ExactServing{
-			Stage:      true,
-			Pool:       append([]string(nil), r.exact.pool...),
-			Ahead:      r.exact.startupInFlightAhead(),
-			Worker:     r.exact.staged(),
-			Order:      r.exact.stagedOrder(),
-			Owners:     r.exact.stagedOwners(),
-			OwnerOrder: append([]string(nil), r.exact.order...),
+			Stage:                 true,
+			Pool:                  append([]string(nil), r.exact.pool...),
+			Ahead:                 r.exact.startupInFlightAhead(),
+			Worker:                r.exact.staged(),
+			Order:                 r.exact.stagedOrder(),
+			Owners:                r.exact.stagedOwners(),
+			OwnersFromMappingFile: !r.exact.stopsDerived,
+			OwnerOrder:            append([]string(nil), r.exact.order...),
 		}
 		if r.exact.background {
 			params.Exact.Background = models.RecordedWithS12Routing
