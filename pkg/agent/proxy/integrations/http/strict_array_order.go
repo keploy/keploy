@@ -782,11 +782,17 @@ func (h *HTTP) strictServeArrayOrderFits(ctx context.Context, input *req, live d
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
-	fits, wallHeaders, _ := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
-	if len(fits) == 0 && len(wallHeaders) > 0 {
+	fits, _, _ = h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
 	fits, rollbackHeader, emitHeaderNotice := h.rankHeaderFits(input, live, fits, own, mockDb, n)
+	if len(fits) == 0 {
+		if rollbackHeader != nil {
+			rollbackHeader()
+		}
+		return nil, nil, false, nil
+	}
 	member := func(m *models.Mock) bool {
 		if hasVariables(m) || string(m.Spec.HTTPReq.Method) != input.method {
 			return false

@@ -1949,3 +1949,139 @@ func TestStrictHTTP_Row94_RestartBodyTokenSignInAndBusinessCounterRows(t *testin
 		}
 	})
 }
+
+func TestStrictHTTP_Row97AndRow96_TwoUsersExtraBackgroundWriteNoPanicNoSwap(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	const tokAnn = "Bearer opaque-ann-token-aaaaaaaaaaaa"
+	const tokBob = "Bearer opaque-bob-token-bbbbbbbbbbbb"
+
+	for _, mode := range []string{"0", "1"} {
+		t.Run("proven="+mode, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", mode)
+
+			t.Run("in_test_background_write_extra_call_no_panic_and_no_other_user_swap", func(t *testing.T) {
+				mAnn := makeDynHTTPMock("bg-ann-1", http.MethodPost, "audit.local", "/events",
+					"application/json", `{"kind":"sync"}`, `{"who":"ann","n":1}`, t0.Add(100*time.Millisecond))
+				mAnn.Spec.HTTPReq.Header["Authorization"] = tokAnn
+				mBob := makeDynHTTPMock("bg-bob-1", http.MethodPost, "audit.local", "/events",
+					"application/json", `{"kind":"sync"}`, `{"who":"bob","n":1}`, t0.Add(200*time.Millisecond))
+				mBob.Spec.HTTPReq.Header["Authorization"] = tokBob
+				for _, m := range []*models.Mock{mAnn, mBob} {
+					m.TestModeInfo.IsFiltered = false
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				}
+				all := []*models.Mock{mAnn, mBob}
+				mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				wireRecordedAllForTest(mm, all)
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, t0.Add(time.Hour))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: t0, End: t0.Add(5 * time.Second)},
+				})
+				mm.ServeExactWorker([]string{mAnn.Name, mBob.Name})
+				mm.ServeExactTest("tc-1", nil)
+				h := httpint.New(zap.NewNop())
+
+				// First write for ann succeeds with ann's answer.
+				rAnn := makeRawReq(http.MethodPost, "audit.local", "/events", "application/json", `{"kind":"sync"}`,
+					map[string]string{"Authorization": tokAnn})
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rAnn); st != http.StatusOK || b != `{"who":"ann","n":1}` {
+					t.Fatalf("first ann write failed: %d %q", st, b)
+				}
+				// Second write for ann (more than recorded) must NOT panic and must NEVER return bob's recording.
+				st2, b2, _ := sendDynamicRawHTTP(t, h, mm, rAnn)
+				if strings.Contains(b2, `"who":"bob"`) {
+					t.Fatalf("ann extra write received bob's recording: %d %q", st2, b2)
+				}
+				if st2 != http.StatusOK && st2 != http.StatusBadGateway {
+					t.Fatalf("ann extra write returned unexpected status: %d %q", st2, b2)
+				}
+			})
+
+			t.Run("owned_write_exhausted_no_panic_and_refuses_cleanly", func(t *testing.T) {
+				// Two distinct users (ann in tc-1 and tc-3, bob in tc-2) so bob's
+				// opaque token is a separate user, never a mid-test renewal of ann.
+				mAnn1 := makeDynHTTPMock("own-ann-1", http.MethodPost, "audit.local", "/events",
+					"application/json", `{"kind":"sync"}`, `{"who":"ann","n":1}`, t0.Add(100*time.Millisecond))
+				mAnn1.Spec.HTTPReq.Header["Authorization"] = tokAnn
+				mBob1 := makeDynHTTPMock("own-bob-1", http.MethodPost, "audit.local", "/events",
+					"application/json", `{"kind":"sync"}`, `{"who":"bob","n":1}`, t0.Add(6*time.Second))
+				mBob1.Spec.HTTPReq.Header["Authorization"] = tokBob
+				mAnn2 := makeDynHTTPMock("own-ann-2", http.MethodPost, "audit.local", "/events",
+					"application/json", `{"kind":"sync"}`, `{"who":"ann","n":2}`, t0.Add(12*time.Second))
+				mAnn2.Spec.HTTPReq.Header["Authorization"] = tokAnn
+				for _, m := range []*models.Mock{mAnn1, mBob1, mAnn2} {
+					m.TestModeInfo.IsFiltered = false
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				}
+				all := []*models.Mock{mAnn1, mBob1, mAnn2}
+				mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				wireRecordedAllForTest(mm, all)
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, t0.Add(time.Hour))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: t0, End: t0.Add(5 * time.Second)},
+					{TestCase: "tc-2", Start: t0.Add(5 * time.Second), End: t0.Add(10 * time.Second)},
+					{TestCase: "tc-3", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+				})
+				mm.ServeExactTest("tc-1", []*models.Mock{mAnn1})
+				h := httpint.New(zap.NewNop())
+
+				rAnn := makeRawReq(http.MethodPost, "audit.local", "/events", "application/json", `{"kind":"sync"}`,
+					map[string]string{"Authorization": tokAnn})
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rAnn); st != http.StatusOK || b != `{"who":"ann","n":1}` {
+					t.Fatalf("first owned ann write failed: %d %q", st, b)
+				}
+				// Second write when ann's owned write is already consumed must NOT panic and must NEVER return bob.
+				st2, b2, _ := sendDynamicRawHTTP(t, h, mm, rAnn)
+				if strings.Contains(b2, `"who":"bob"`) {
+					t.Fatalf("owned ann extra write stole bob's recording: %d %q", st2, b2)
+				}
+				if mode == "0" && st2 != http.StatusBadGateway {
+					t.Fatalf("owned ann extra write must refuse cleanly (502), got %d %q", st2, b2)
+				}
+			})
+
+			t.Run("outside_test_background_write_extra_call_never_steals_bob", func(t *testing.T) {
+				mAnn := makeDynHTTPMock("out-ann-1", http.MethodPost, "audit.local", "/events",
+					"application/json", `{"kind":"sync"}`, `{"who":"ann","n":1}`, t0.Add(100*time.Millisecond))
+				mAnn.Spec.HTTPReq.Header["Authorization"] = tokAnn
+				mBob := makeDynHTTPMock("out-bob-1", http.MethodPost, "audit.local", "/events",
+					"application/json", `{"kind":"sync"}`, `{"who":"bob","n":1}`, t0.Add(200*time.Millisecond))
+				mBob.Spec.HTTPReq.Header["Authorization"] = tokBob
+				for _, m := range []*models.Mock{mAnn, mBob} {
+					m.TestModeInfo.IsFiltered = false
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				}
+				all := []*models.Mock{mAnn, mBob}
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+				})
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, t0.Add(time.Hour))
+				mm.ServeExactPool("startup", []string{mAnn.Name, mBob.Name})
+				h := httpint.New(zap.NewNop())
+
+				rAnn := makeRawReq(http.MethodPost, "audit.local", "/events", "application/json", `{"kind":"sync"}`,
+					map[string]string{"Authorization": tokAnn})
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rAnn); st != http.StatusOK || b != `{"who":"ann","n":1}` {
+					t.Fatalf("outside first ann write failed: %d %q", st, b)
+				}
+				st2, b2, _ := sendDynamicRawHTTP(t, h, mm, rAnn)
+				if strings.Contains(b2, `"who":"bob"`) {
+					t.Fatalf("outside ann extra write stole bob's recording: %d %q", st2, b2)
+				}
+			})
+		})
+	}
+}

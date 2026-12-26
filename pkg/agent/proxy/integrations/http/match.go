@@ -3593,7 +3593,25 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			}
 		}
 	} else {
-		ok, bestMatch = h.exactBodyMatchCtx(ctx, input.body, schemaMatched, heldFn)
+		bodyCands := schemaMatched
+		if len(schemaMatched) > 1 {
+			liveH := buildLiveHeaderLower(input.header)
+			if anyFitHasExactLogin(schemaMatched, liveH) {
+				sameLoginCands := make([]*models.Mock, 0, len(schemaMatched))
+				for _, m := range schemaMatched {
+					if anyFitHasExactLogin([]*models.Mock{m}, liveH) {
+						sameLoginCands = append(sameLoginCands, m)
+					}
+				}
+				if len(sameLoginCands) > 0 {
+					bodyCands = sameLoginCands
+				}
+			}
+		}
+		ok, bestMatch = h.exactBodyMatchCtx(ctx, input.body, bodyCands, heldFn)
+		if ok && len(bodyCands) < len(schemaMatched) {
+			schemaMatched = bodyCands
+		}
 	}
 	if ok {
 		var commitCursor func()
@@ -7903,6 +7921,8 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	servedTracker := servedInReplayFor(mockDb)
 	liveHostOnly := destHostnameOnly(live)
 	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
+	liveH := buildLiveHeaderLower(input.header)
+	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 
 	type candRank struct {
 		mock         *models.Mock
@@ -7934,6 +7954,9 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		}
 		lr, changedLogins := outsideWriteLoginRank(input, m, n)
 		if lr >= 2 {
+			continue
+		}
+		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
 			continue
 		}
 		var notices []string
@@ -8445,6 +8468,23 @@ func outsideWriteIsLoginOnlyRepeat(input *req, m *models.Mock, diffs []strictFie
 	return hasLoginDiff
 }
 
+func outsideWriteCredentialMasked(m *models.Mock, n strictNoise) bool {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	k := newStrictKnown(m, n, nil)
+	for hk, rv := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) && !isOutsideWriteCredentialHeader(lk) {
+			continue
+		}
+		if authid.IsMasked(rv) || strings.Contains(rv, "[REDACTED]") || k.redacted(rv) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	ctx context.Context,
 	input *req,
@@ -8461,6 +8501,8 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	owner, _ := mockDb.(integrations.TestOwnership)
 	liveHostOnly := destHostnameOnly(live)
 	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
+	liveH := buildLiveHeaderLower(input.header)
+	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 
 	type fitEntry struct {
 		mock      *models.Mock
@@ -8489,6 +8531,9 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		}
 		lr, _ := outsideWriteLoginRank(input, m, n)
 		if lr >= 2 {
+			continue
+		}
+		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
 			continue
 		}
 		diffs := strictDiff(ctx, input, live, m, n)

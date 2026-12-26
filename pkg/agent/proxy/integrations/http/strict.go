@@ -836,8 +836,8 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
-	fits, wallHeaders, loginTier := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
-	if len(fits) == 0 && len(wallHeaders) > 0 {
+	fits, _, loginTier := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
 	var rollbackHeader func()
@@ -849,6 +849,12 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	if !uniformPlain && !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 {
 		fits = narrowFitsByWordSkeleton(ctx, input, live, n, fits, nil, nil, nil)
+	}
+	if len(fits) == 0 {
+		if rollbackHeader != nil {
+			rollbackHeader()
+		}
+		return nil, nil, false, nil
 	}
 	// Own-test repeat BEFORE startup band, cross-host, or another known login:
 	// when every remaining unused fit belongs to another host, another known
@@ -933,17 +939,24 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 						// Never skip an exhausted same-host recording to serve an
 						// unused recording of ANOTHER host (same host always comes
 						// first, including for repeated reads). Only advance across
-						// login-token groups within the SAME destination.
+						// login-token groups within the SAME destination, and never
+						// cross from an exhausted exact-login write (or known-login
+						// group) into another user's recording.
+						liveH := buildLiveHeaderLower(input.header)
+						chosenExactLogin := anyFitHasExactLogin([]*models.Mock{chosenRef}, liveH)
 						var sameDestOther []*models.Mock
 						otherHasUnserved := false
 						for _, m := range otherGroup {
 							if !sameDestination(recordedDestination(m), chosenDest) {
 								continue
 							}
-							if isRead && chosenCls == loginSameKnown {
+							if chosenCls == loginSameKnown {
 								if cls, _, _ := classifyLoginForMock(input, m, n); cls == loginOtherKnown {
 									continue
 								}
+							}
+							if !isRead && chosenExactLogin {
+								continue
 							}
 							sameDestOther = append(sameDestOther, m)
 							if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) == 0 {
@@ -985,9 +998,11 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 					pickedFromGroup = true
 					break
 				}
-				// Under exact serving, a repeated READ of a known login must
-				// never fall through to another known login's unused recordings.
-				if isRead && chosenCls == loginSameKnown {
+				// Under exact serving, a repeated call of a known or exact-login
+				// write must never fall through to another user's recordings.
+				if !isRead && anyFitHasExactLogin([]*models.Mock{chosenRef}, buildLiveHeaderLower(input.header)) {
+					remaining = nil
+				} else if chosenCls == loginSameKnown {
 					var filteredOther []*models.Mock
 					for _, m := range otherGroup {
 						if cls, _, _ := classifyLoginForMock(input, m, n); cls != loginOtherKnown {
