@@ -12,6 +12,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -32,13 +33,14 @@ type oneLoginCISlot struct{}
 //   - ruleAServed: non-consuming per-set mark for outside second look outside-of-test second
 //     look polling sequences (serves 1, 2, 3, 3, 3 without consuming from mockDb).
 type oneLoginCITracker struct {
-	mu                sync.RWMutex
-	lastEpoch         uint64
-	seenLogins        map[string]struct{}
-	seenCookies       map[string][]string
-	servedByLiveLogin map[string]map[string]struct{}
-	ruleAServed       map[string]struct{}
-	hooked            bool
+	mu                     sync.RWMutex
+	lastEpoch              uint64
+	seenLogins             map[string]struct{}
+	seenCookies            map[string][]string
+	servedByLiveLogin      map[string]map[string]struct{}
+	servedOrderByLiveLogin map[string][]string
+	ruleAServed            map[string]struct{}
+	hooked                 bool
 }
 
 func (h *HTTP) oneLoginCITrackerFor(mockDb integrations.MockMemDb) *oneLoginCITracker {
@@ -61,6 +63,7 @@ func (h *HTTP) oneLoginCITrackerFor(mockDb integrations.MockMemDb) *oneLoginCITr
 					tr.seenLogins = nil
 					tr.seenCookies = nil
 					tr.servedByLiveLogin = nil
+					tr.servedOrderByLiveLogin = nil
 					tr.ruleAServed = nil
 				}
 				needHook := !tr.hooked
@@ -75,6 +78,7 @@ func (h *HTTP) oneLoginCITrackerFor(mockDb integrations.MockMemDb) *oneLoginCITr
 						tr.seenLogins = nil
 						tr.seenCookies = nil
 						tr.servedByLiveLogin = nil
+						tr.servedOrderByLiveLogin = nil
 						tr.ruleAServed = nil
 						tr.hooked = false
 						tr.mu.Unlock()
@@ -106,6 +110,21 @@ func oneLoginHostKey(host string) string {
 		h = h[:i]
 	}
 	return h
+}
+
+// isRecordedHeaderMasked reports whether a recorded header value was masked
+// by secret obfuscation (placeholder/stars, [REDACTED], or covered by the
+// recording's noise.value obfuscation regexes).
+func isRecordedHeaderMasked(recMock *models.Mock, rv string) bool {
+	if authid.IsMasked(rv) || strings.Contains(rv, "[REDACTED]") {
+		return true
+	}
+	if recMock != nil && len(recMock.Noise) > 0 {
+		if nc := util.NewNoiseChecker(recMock.Noise); nc != nil && (nc.IsNoisy(rv) || nc.IsNoisyWithin(rv)) {
+			return true
+		}
+	}
+	return false
 }
 
 func oneLoginIdentityKey(hostKey, lk, rawVal string, recorded bool) (string, bool) {
@@ -309,6 +328,9 @@ func (tr *oneLoginCITracker) recordServedOwnLogin(host string, m *models.Mock, i
 		if isNoise != nil && isNoise(lk) {
 			continue
 		}
+		if isRecordedHeaderMasked(m, rv) {
+			continue
+		}
 		if k, ok := oneLoginIdentityKey(hostKey, lk, rv, true); ok {
 			keys = append(keys, k)
 		}
@@ -344,6 +366,9 @@ func (tr *oneLoginCITracker) hasSeenRecordedLoginLive(host string, liveH map[str
 			continue
 		}
 		if isNoise != nil && isNoise(lk) {
+			continue
+		}
+		if isRecordedHeaderMasked(recMock, rv) {
 			continue
 		}
 		recKey, okRec := oneLoginIdentityKey(hostKey, lk, rv, true)
@@ -420,8 +445,41 @@ func (tr *oneLoginCITracker) markServedForLiveLogin(liveKey, mockName string) {
 		m = make(map[string]struct{}, 8)
 		tr.servedByLiveLogin[liveKey] = m
 	}
-	m[mockName] = struct{}{}
+	if _, already := m[mockName]; !already {
+		m[mockName] = struct{}{}
+		if tr.servedOrderByLiveLogin == nil {
+			tr.servedOrderByLiveLogin = make(map[string][]string, 4)
+		}
+		tr.servedOrderByLiveLogin[liveKey] = append(tr.servedOrderByLiveLogin[liveKey], mockName)
+	}
 	tr.mu.Unlock()
+}
+
+// lastServedReadForLiveLogin returns the most recently cross-served read-only
+// recording in fits for liveKey so repeated reads (cold cache / retry) under
+// one CI login saturate on the last read while extra writes stay refused.
+func (tr *oneLoginCITracker) lastServedReadForLiveLogin(liveKey string, fits []*models.Mock) *models.Mock {
+	if tr == nil || liveKey == "" || len(fits) == 0 {
+		return nil
+	}
+	tr.mu.RLock()
+	order := tr.servedOrderByLiveLogin[liveKey]
+	if len(order) == 0 {
+		tr.mu.RUnlock()
+		return nil
+	}
+	orderCopy := make([]string, len(order))
+	copy(orderCopy, order)
+	tr.mu.RUnlock()
+	for i := len(orderCopy) - 1; i >= 0; i-- {
+		wantName := orderCopy[i]
+		for _, m := range fits {
+			if m != nil && m.Name == wantName && isReadOnlyHTTPMock(m) {
+				return m
+			}
+		}
+	}
+	return nil
 }
 
 func (tr *oneLoginCITracker) wasRuleAServed(mockName string) bool {
@@ -496,7 +554,7 @@ func (h *HTTP) oneLoginCICrossServeKey(
 		if !hasLive {
 			continue
 		}
-		if authid.IsMasked(rv) || strings.Contains(rv, "[REDACTED]") {
+		if isRecordedHeaderMasked(picked, rv) {
 			continue
 		}
 		if lk == "cookie" && idx != nil && idx.SameCookieLogin(host, lv, rv) {

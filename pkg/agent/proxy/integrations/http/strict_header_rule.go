@@ -676,8 +676,11 @@ func (h *HTTP) filterLoginWallFits(
 				unservedForLogin = append(unservedForLogin, m)
 			}
 		}
-		fits = unservedForLogin
-		if len(fits) == 0 {
+		if len(unservedForLogin) > 0 {
+			fits = unservedForLogin
+		} else if lastRead := oneLoginTr.lastServedReadForLiveLogin(liveLedgerKey, fits); lastRead != nil {
+			fits = []*models.Mock{lastRead}
+		} else {
 			return nil, nil, models.LoginReadTierRefused
 		}
 	}
@@ -811,6 +814,9 @@ func (h *HTTP) filterLoginWallFits(
 				used = cs.MockCursorIndex("http-login-served:"+m.Name, 2) > 0
 			}
 		}
+		isMaskedForMock := func(lk, recRaw, liveRaw string) bool {
+			return isRecordedHeaderMasked(m, recRaw) || isMaskedOrSame(lk, recRaw, liveRaw)
+		}
 		tier, hdrs := idx.ClassifyLoginReadCandidate(models.LoginReadQuery{
 			Host:                     host,
 			OpenTest:                 openTest,
@@ -822,7 +828,7 @@ func (h *HTTP) filterLoginWallFits(
 			RecLower:                 recLower,
 			MatchedKeys:              matchedKeys,
 			IsNoise:                  isNoise,
-			IsMaskedOrSameUser:       isMaskedOrSame,
+			IsMaskedOrSameUser:       isMaskedForMock,
 			HasDifferentReadableUser: hasDiffReadable,
 			LiveInOpenTestInbound:    liveInInbound,
 		})
@@ -847,7 +853,7 @@ func (h *HTTP) filterLoginWallFits(
 					RecLower:              recLower,
 					MatchedKeys:           matchedKeys,
 					IsNoise:               isNoise,
-					IsMaskedOrSameUser:    isMaskedOrSame,
+					IsMaskedOrSameUser:    isMaskedForMock,
 					LiveInOpenTestInbound: liveInInbound,
 				})
 				if !refused && idx.IsInTestRenewal(models.LoginReadQuery{
@@ -861,7 +867,7 @@ func (h *HTTP) filterLoginWallFits(
 					RecLower:                 recLower,
 					MatchedKeys:              matchedKeys,
 					IsNoise:                  isNoise,
-					IsMaskedOrSameUser:       isMaskedOrSame,
+					IsMaskedOrSameUser:       isMaskedForMock,
 					HasDifferentReadableUser: hasDiffReadable,
 					LiveInOpenTestInbound:    liveInInbound,
 				}) {

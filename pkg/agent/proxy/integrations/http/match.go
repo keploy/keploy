@@ -3528,10 +3528,18 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					liveDest := liveDestination(ctx, input)
 					if exactInSet, exactMock := findExactHTTPMatchInRecordedSet(mockDb, input, liveDest); exactInSet {
 						if exactMock != nil && isHTTPOutsideSafeExactMock(mockDb, exactMock) {
-							schemaMatched = []*models.Mock{exactMock}
-						} else {
-							schemaMatched = nil
+							// Serve exactMock as a non-consuming copy directly:
+							// it may be an already-served per-test recording
+							// outside the between-tests view, so passing it
+							// through h.claim would retry in a tight loop.
+							served, respErr := withResponse(exactMock)
+							if respErr != nil {
+								return false, nil, nil, false, respErr
+							}
+							noteServedAs(how, false, false)
+							return true, served, nil, false, nil
 						}
+						schemaMatched = nil
 					}
 				}
 			}
@@ -3728,7 +3736,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					return false, nil, nil, false, errAmbiguousRedactedURL
 				}
 				bestTier = preferLatestStartupBoot(bestTier, own, integrations.StartupCutoffOf(mockDb))
-				if len(bestTier) > 1 {
+				if laxExact && len(bestTier) > 1 {
 					if personCands, personMatched := h.filterMocksByRequestPerson(input, bestTier); personMatched && len(personCands) > 0 {
 						bestTier = personCands
 					}
@@ -3766,7 +3774,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		// never dropped in favor of a different body that shares the login.
 		byteEq := h.byteEqualBodyMatches(input.body, schemaMatched)
 		if len(byteEq) > 0 {
-			if len(byteEq) > 1 {
+			if laxExact && len(byteEq) > 1 {
 				if personCands, personMatched := h.filterMocksByRequestPerson(input, byteEq); personMatched && len(personCands) > 0 {
 					byteEq = personCands
 				}
@@ -3800,7 +3808,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			ok = true
 		} else {
 			bodyCands := schemaMatched
-			if len(bodyCands) > 1 {
+			if laxExact && len(bodyCands) > 1 {
 				if personCands, personMatched := h.filterMocksByRequestPerson(input, bodyCands); personMatched && len(personCands) > 0 {
 					bodyCands = personCands
 				}
@@ -6347,13 +6355,16 @@ func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[str
 		if _, matched := envrewrite.MatchValue(ctx, recorded, actual); matched {
 			continue
 		}
-		if len(liveVals) == 1 && !strings.Contains(recorded, ", ") && mockQueryParamMarkedNoise(mockReqNoise, key) {
+		if len(liveVals) == 1 && mockQueryParamMarkedNoise(mockReqNoise, key) {
 			continue
 		}
 		// Something drifted on this key: compile the noise patterns now (once
 		// per call, memoized process-wide) rather than on every candidate mock.
 		if !noiseCompiled {
 			noiseRes, noiseCompiled = compileURLNoise(h.Logger, urlNoise), true
+		}
+		if len(liveVals) == 1 && len(noiseRes) > 0 && maskURLNoise(recorded, noiseRes) == maskURLNoise(actual, noiseRes) {
+			continue
 		}
 		// Values differ as-joined. If the recorded value is a single redacted
 		// stand-in for the whole joined parameter text, verify it directly.

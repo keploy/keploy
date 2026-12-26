@@ -361,6 +361,110 @@ func TestStrictHTTP_MarkedQueryValue_OwnRecordingAndOrder(t *testing.T) {
 			t.Fatalf("exact vs marked diff: want mock-exact, got %v", bestExact)
 		}
 	})
+
+	t.Run("marked_query_own_slash_and_spaced_text_beat_non_own_exact_and_honor_url_noise", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		// Case 1: marked slash query param (url.query.slot) own recording beats non-own exact.
+		mOwnSlot := makeHTTPUnitMock("slot-own", nethttp.MethodGet, "http://api.local/slot?slot=alice/db",
+			map[string]string{"Host": "api.local"}, "", models.LifetimePerTest, t0)
+		mOwnSlot.Spec.HTTPReq.URLParams = map[string]string{"slot": "alice/db"}
+		mOwnSlot.Spec.ReqBodyNoise = map[string][]string{"url.query.slot": {}}
+		mOwnSlot.Spec.HTTPResp.Body = `{"from":"own-slot"}`
+
+		mOtherSlot := makeHTTPUnitMock("slot-other", nethttp.MethodGet, "http://api.local/slot?slot=alice/cache",
+			map[string]string{"Host": "api.local"}, "", models.LifetimeSession, t0.Add(time.Second))
+		mOtherSlot.Spec.HTTPReq.URLParams = map[string]string{"slot": "alice/cache"}
+		mOtherSlot.Spec.ReqBodyNoise = map[string][]string{"url.query.slot": {}}
+		mOtherSlot.Spec.HTTPResp.Body = `{"from":"other-slot"}`
+
+		dbSlot := &oneLoginCITestDB{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb:  &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				perTest:    []*models.Mock{mOwnSlot},
+				testName:   "test-slot-1",
+				loginPairs: models.NewHeaderPreferencePairs(),
+			},
+			sessionMocks: []*models.Mock{mOtherSlot},
+			allRecorded:  []*models.Mock{mOwnSlot, mOtherSlot},
+			owners:       map[string]string{"slot-own": "test-slot-1"},
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		uSlot, _ := url.Parse("http://api.local/slot?slot=alice/cache")
+		ok, stub, _, err := h.match(context.Background(), &req{
+			method: nethttp.MethodGet, url: uSlot, header: nethttp.Header{"Host": {"api.local"}},
+		}, dbSlot, nil, nil, nil, false, false, false, true, false)
+		if err != nil || !ok || stub == nil || stub.Name != "slot-own" {
+			t.Fatalf("marked own slash query must beat non-own exact; got ok=%v stub=%v err=%v", ok, stub, err)
+		}
+
+		// Case 2: spaced + comma-space query text with global url noise matches own recording.
+		mText := makeHTTPUnitMock("text-own", nethttp.MethodGet, "http://api.local/ask?note=Report+for+alice%2C+run+4711",
+			map[string]string{"Host": "api.local"}, "", models.LifetimePerTest, t0)
+		mText.Spec.HTTPReq.URLParams = map[string]string{"note": "Report for alice, run 4711"}
+		mText.Spec.HTTPResp.Body = `{"who":"alice"}`
+		dbText := &oneLoginCITestDB{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb:  &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				perTest:    []*models.Mock{mText},
+				testName:   "test-text-1",
+				loginPairs: models.NewHeaderPreferencePairs(),
+			},
+			allRecorded: []*models.Mock{mText},
+			owners:      map[string]string{"text-own": "test-text-1"},
+		}
+		uText, _ := url.Parse("http://api.local/ask?note=Report+for+alice%2C+run+9821")
+		ok, stub, _, err = h.match(context.Background(), &req{
+			method: nethttp.MethodGet, url: uText, header: nethttp.Header{"Host": {"api.local"}},
+		}, dbText, nil, nil, []string{`run [0-9]+`}, false, false, false, true, false)
+		if err != nil || !ok || stub == nil || stub.Name != "text-own" {
+			t.Fatalf("global url noise must match spaced comma query on own recording; got ok=%v stub=%v err=%v", ok, stub, err)
+		}
+	})
+
+	t.Run("obfuscated_noise_login_header_not_treated_as_cross_login", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		liveAuth := basicAuthHeader("till", "testonly")
+		mAlice := makeHTTPUnitMock("obf-alice", nethttp.MethodPost, "http://api.local/login/session",
+			map[string]string{"Host": "api.local", "Authorization": "Bfsru g8orzJ51XRD6tDPxrD2fhAcui2JngrY2", "Content-Type": "application/json"},
+			`{"id_token":"tok-alice","client":"shop-web"}`, models.LifetimePerTest, t0)
+		mAlice.Noise = []string{`^Bfsru g8orzJ51XRD6tDPxrD2fhAcui2JngrY2$`, `^tok-alice$`}
+		mAlice.Spec.HTTPResp.Body = `{"user":"alice"}`
+
+		mZoe := makeHTTPUnitMock("obf-zoe", nethttp.MethodPost, "http://api.local/login/session",
+			map[string]string{"Host": "api.local", "Authorization": "Bfsru g8orzJ51XRD6tDPxrD2fhAcui2JngrY2", "Content-Type": "application/json"},
+			`{"id_token":"tok-zoe","client":"shop-web"}`, models.LifetimePerTest, t0.Add(time.Second))
+		mZoe.Noise = []string{`^Bfsru g8orzJ51XRD6tDPxrD2fhAcui2JngrY2$`, `^tok-zoe$`}
+		mZoe.Spec.HTTPResp.Body = `{"user":"zoe"}`
+
+		db := &oneLoginCITestDB{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb:  &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				perTest:    []*models.Mock{mAlice, mZoe},
+				testName:   "test-obf-both",
+				loginPairs: models.NewHeaderPreferencePairs(),
+			},
+			allRecorded: []*models.Mock{mAlice, mZoe},
+			owners:      map[string]string{"obf-alice": "test-obf-both", "obf-zoe": "test-obf-both"},
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		u, _ := url.Parse("http://api.local/login/session")
+		ok1, s1, _, err1 := h.match(context.Background(), &req{
+			method: nethttp.MethodPost, url: u,
+			header: nethttp.Header{"Host": {"api.local"}, "Authorization": {liveAuth}, "Content-Type": {"application/json"}},
+			body:   []byte(`{"id_token":"live-tok-1","client":"shop-web"}`),
+		}, db, nil, nil, nil, false, false, false, true, false)
+		ok2, s2, _, err2 := h.match(context.Background(), &req{
+			method: nethttp.MethodPost, url: u,
+			header: nethttp.Header{"Host": {"api.local"}, "Authorization": {liveAuth}, "Content-Type": {"application/json"}},
+			body:   []byte(`{"id_token":"live-tok-2","client":"shop-web"}`),
+		}, db, nil, nil, nil, false, false, false, true, false)
+		if err1 != nil || !ok1 || s1 == nil || s1.Name != "obf-alice" {
+			t.Fatalf("obf call 1: got ok=%v stub=%v err=%v, want obf-alice", ok1, s1, err1)
+		}
+		if err2 != nil || !ok2 || s2 == nil || s2.Name != "obf-zoe" {
+			t.Fatalf("obf call 2: got ok=%v stub=%v err=%v, want obf-zoe", ok2, s2, err2)
+		}
+	})
 }
 
 func TestStrictHTTP_OutsideGapRead_ExactInSetNotStolenByNeighbor(t *testing.T) {

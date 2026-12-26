@@ -636,7 +636,7 @@ func (b *equalLeafBucket) propose(
 			}
 			prevH = h
 			hasPrev = true
-			if ubiqLiveDateFields != 0 && (h&equalLeafDateBit) != 0 {
+			if ubiqLiveDateFields != 0 && (h&(equalLeafDateRawBit|equalLeafDateSlotBit)) != 0 {
 				slot := (h & equalLeafDateFieldMask) >> equalLeafDateFieldShift
 				if (ubiqLiveDateFields & (uint64(1) << slot)) != 0 {
 					continue

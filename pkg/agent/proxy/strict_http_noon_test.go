@@ -3170,3 +3170,269 @@ func TestStrictHTTP_RuleA_Row116_Row118_And_Hunt1b(t *testing.T) {
 		}
 	})
 }
+
+func TestStrictHTTP_FormLoneMonthOrDaySharedJudge(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+
+	stage := func(t *testing.T, tcName string, mocks []*models.Mock, inbound *models.TestRequest) (*MockManager, integrations.Integrations) {
+		t.Helper()
+		for _, m := range mocks {
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+		}
+		h := httpint.New(zap.NewNop())
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		wireRecordedAllForTest(mm, mocks)
+		mm.SetMocksWithWindow(mocks, nil, models.BaseTime, recAt.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: tcName, Start: recAt, End: recAt.Add(10 * time.Second)}})
+		mm.ServeExactTest(tcName, mocks)
+		if inbound != nil {
+			p := &Proxy{logger: zap.NewNop()}
+			p.setMockManager(mm)
+			p.SetInboundTestRequest(inbound)
+		}
+		return mm, h
+	}
+
+	for _, proven := range []string{"0", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", proven)
+
+			t.Run("lone_month_and_day_form_served_with_notice", func(t *testing.T) {
+				cases := []struct {
+					name     string
+					recBody  string
+					liveBody string
+				}{
+					{"lone_month", "month=12", "month=1"},
+					{"year_and_month", "year=2026&month=12", "year=2027&month=1"},
+					{"numbered_group_with_lone_month", "Items.1.sku=a&Items.2.sku=b&month=12", "Items.1.sku=a&Items.2.sku=b&month=1"},
+					{"lone_day", "day=25", "day=2"},
+				}
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						m := makeDynHTTPMock("fm-"+tc.name, http.MethodPost, "127.0.0.1:19090", "/bill",
+							"application/x-www-form-urlencoded", tc.recBody, `{"ok":"`+tc.name+`"}`, recAt)
+						mm, h := stage(t, "tc-"+tc.name, []*models.Mock{m}, nil)
+						raw := makeRawReq(http.MethodPost, "127.0.0.1:19090", "/bill",
+							"application/x-www-form-urlencoded", tc.liveBody, nil)
+						st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+						if st != http.StatusOK || b != `{"ok":"`+tc.name+`"}` {
+							t.Fatalf("%s (%q -> %q): got %d %q, want 200 with notice", tc.name, tc.recBody, tc.liveBody, st, b)
+						}
+						consumed := mm.GetConsumedMocks()
+						notices := 0
+						for _, cm := range consumed {
+							notices += cm.UncertainAnswerCount + len(cm.UncertainAnswers)
+						}
+						if notices == 0 {
+							t.Fatalf("%s (%q -> %q): served 200 but recorded 0 uncertain-answer notices", tc.name, tc.recBody, tc.liveBody)
+						}
+					})
+				}
+			})
+
+			t.Run("inbound_stated_month_diff_refused", func(t *testing.T) {
+				m := makeDynHTTPMock("fm-inbound-12", http.MethodPost, "127.0.0.1:19090", "/bill",
+					"application/x-www-form-urlencoded", "month=12", `{"m":"12"}`, recAt)
+				inbound := &models.TestRequest{
+					Test: "tc-inbound-month",
+					Parts: []models.TestRequestPart{{
+						Name:     "url",
+						Recorded: "/report?month=12",
+						Sent:     "/report?month=12",
+					}},
+				}
+				mm, h := stage(t, "tc-inbound-month", []*models.Mock{m}, inbound)
+				raw := makeRawReq(http.MethodPost, "127.0.0.1:19090", "/bill",
+					"application/x-www-form-urlencoded", "month=1", nil)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusBadGateway {
+					t.Fatalf("inbound-stated month=12 must refuse live month=1 (502), got %d %q", st, b)
+				}
+			})
+
+			t.Run("two_recordings_11_and_12_serves_exact_12", func(t *testing.T) {
+				m11 := makeDynHTTPMock("fm-m11", http.MethodPost, "127.0.0.1:19090", "/bill",
+					"application/x-www-form-urlencoded", "month=11", `{"m":"11"}`, recAt)
+				m12 := makeDynHTTPMock("fm-m12", http.MethodPost, "127.0.0.1:19090", "/bill",
+					"application/x-www-form-urlencoded", "month=12", `{"m":"12"}`, recAt.Add(time.Millisecond))
+				mm, h := stage(t, "tc-two-months", []*models.Mock{m11, m12}, nil)
+				raw := makeRawReq(http.MethodPost, "127.0.0.1:19090", "/bill",
+					"application/x-www-form-urlencoded", "month=12", nil)
+				st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+				if st != http.StatusOK || b != `{"m":"12"}` {
+					t.Fatalf("two recordings 11 and 12 asking 12: got %d %q, want 200 {\"m\":\"12\"}", st, b)
+				}
+			})
+		})
+	}
+}
+
+func TestMockReplayUnsetSwitch_HTTPLoginOrderMatchesReleased(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	runCase := func(t *testing.T, exact bool, wantBody string) {
+		t.Helper()
+		t.Setenv("KEPLOY_PROVEN", "")
+		h := httpint.New(zap.NewNop())
+
+		m1 := makeDynHTTPMock("acct-admin", http.MethodGet, "api.local",
+			"/accounts/11111111-1111-4111-8111-111111111111/balance", "", "", `100`, t0)
+		m1.Spec.HTTPReq.Header["X-Api-Key"] = "admin"
+		m1.TestModeInfo.IsFiltered = true
+		m1.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		m2 := makeDynHTTPMock("acct-ci", http.MethodGet, "api.local",
+			"/accounts/22222222-2222-4222-8222-222222222222/balance", "", "", `50`, t0.Add(time.Second))
+		m2.Spec.HTTPReq.Header["X-Api-Key"] = "ci"
+		m2.TestModeInfo.IsFiltered = true
+		m2.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(exact)
+		mm.SetFilteredMocks([]*models.Mock{m1, m2})
+
+		raw := makeRawReq(http.MethodGet, "api.local",
+			"/accounts/33333333-3333-4333-8333-333333333333/balance", "", "",
+			map[string]string{"X-Api-Key": "ci"})
+		st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+		if st != http.StatusOK || b != wantBody {
+			t.Fatalf("exact=%v: got %d %q, want 200 %q", exact, st, b, wantBody)
+		}
+	}
+
+	// Released 3.13.23 (ExactMatching=false, KEPLOY_PROVEN unset) picks recorded order (100),
+	// never narrowing by X-Api-Key before recorded order.
+	t.Run("unset_switch_recorded_order_matches_released", func(t *testing.T) {
+		runCase(t, false, "100")
+	})
+
+	// Under ExactMatching=true, strict login matching still selects the ci recording (50).
+	t.Run("exact_matching_selects_matching_login", func(t *testing.T) {
+		runCase(t, true, "50")
+	})
+}
+
+func TestHuntHTTP_F1_F2_F4_BetweenTestsNoLoopAndOneLoginCIUsedAndRepeatRead(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	// Finding 1 (A): a background read just after a test (between-tests view)
+	// matching an already-served per-test recording must NOT spin-loop on
+	// refused claim; it must return immediately without hanging.
+	t.Run("f1_between_tests_read_after_test_no_endless_loop", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		h := httpint.New(zap.NewNop())
+
+		mBg := makeDynHTTPMock("bg-job-7001", http.MethodGet, "api.local", "/jobs/7001/status", "", "", `{"job":7001}`, t0)
+		mBg.TestModeInfo.IsFiltered = true
+		mBg.TestModeInfo.Lifetime = models.LifetimeSession
+
+		mT1 := makeDynHTTPMock("t1-job-8123", http.MethodGet, "api.local", "/jobs/8123/status", "", "", `{"job":8123}`, t0.Add(2*time.Second))
+		mT1.TestModeInfo.IsFiltered = true
+		mT1.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		all := []*models.Mock{mBg, mT1}
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		wireRecordedAllForTest(mm, all)
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-1", Start: t0.Add(time.Second), End: t0.Add(5 * time.Second)}})
+
+		// Test 1 opens, asks for /jobs/8123/status, and is served.
+		mm.ServeExactTest("tc-1", []*models.Mock{mT1})
+		mm.ServeExactWorker([]string{mBg.Name})
+		raw8123 := makeRawReq(http.MethodGet, "api.local", "/jobs/8123/status", "", "", nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw8123); st != http.StatusOK || b != `{"job":8123}` {
+			t.Fatalf("test 1 /jobs/8123/status: got %d %q, want 200 {\"job\":8123}", st, b)
+		}
+
+		// Test 1 closes (between-tests view: only outside mBg is visible, NOT mT1).
+		mm.ServeExactTest("", nil)
+		mm.ServeExactWorker([]string{mBg.Name})
+
+		// Background poller asks /jobs/8123/status between tests: must return
+		// promptly with 200 {"job":8123}, NEVER spin-loop until context cancel.
+		done := make(chan struct{})
+		var gotSt int
+		var gotBody string
+		go func() {
+			defer close(done)
+			gotSt, gotBody, _ = sendDynamicRawHTTP(t, h, mm, raw8123)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("between-tests background read /jobs/8123/status hung in retry loop (>3s)")
+		}
+		if gotSt != http.StatusOK || gotBody != `{"job":8123}` {
+			t.Fatalf("between-tests background read: got %d %q, want 200 {\"job\":8123}", gotSt, gotBody)
+		}
+	})
+
+	// Findings 2 & 4 (A): under one CI login (unseen recorded login),
+	// (a) the served recording MUST be marked used in MockManager.GetConsumedMocks()
+	//     (prevents false OBSOLETE, --assert-dependencies failures, and
+	//     --remove-unused-mocks deletions), while staying available if its own
+	//     login calls later;
+	// (b) repeating the same GET read twice in the test MUST succeed on call 2
+	//     (cold cache / retry), while a second extra POST write stays refused.
+	t.Run("f2_f4_one_login_ci_marks_used_and_repeats_reads_only", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		h := httpint.New(zap.NewNop())
+
+		mGet := makeDynHTTPMock("ci-get-me", http.MethodGet, "api.local", "/me", "", "", `{"user":"alice"}`, t0)
+		mGet.Spec.HTTPReq.Header["Authorization"] = "Bearer alice-recorded-token-1111"
+		mGet.TestModeInfo.IsFiltered = true
+		mGet.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		mPost := makeDynHTTPMock("ci-post-charge", http.MethodPost, "api.local", "/charge", "application/json", `{"amt":10}`, `{"charged":true}`, t0.Add(time.Second))
+		mPost.Spec.HTTPReq.Header["Authorization"] = "Bearer alice-recorded-token-1111"
+		mPost.TestModeInfo.IsFiltered = true
+		mPost.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		all := []*models.Mock{mGet, mPost}
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		wireRecordedAllForTest(mm, all)
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-ci-one", Start: t0, End: t0.Add(10 * time.Second)}})
+		mm.ServeExactTest("tc-ci-one", all)
+
+		ciHdr := map[string]string{"Authorization": "Bearer ci-runner-token-9999"}
+		rawGet := makeRawReq(http.MethodGet, "api.local", "/me", "", "", ciHdr)
+		// Call 1 GET /me under CI login -> 200
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, rawGet); st != http.StatusOK || b != `{"user":"alice"}` {
+			t.Fatalf("CI login GET /me call 1: got %d %q, want 200", st, b)
+		}
+		// F2 check: ci-get-me MUST be reported in GetConsumedMocks()!
+		used := false
+		for _, cm := range mm.GetConsumedMocks() {
+			if cm.Name == "ci-get-me" {
+				used = true
+				break
+			}
+		}
+		if !used {
+			t.Fatalf("F2: ci-get-me was served under CI login but missing from GetConsumedMocks(): %+v", mm.GetConsumedMocks())
+		}
+		// F4 check: Call 2 GET /me under CI login (retry/cold cache) -> 200!
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, rawGet); st != http.StatusOK || b != `{"user":"alice"}` {
+			t.Fatalf("F4: CI login repeated GET /me call 2: got %d %q, want 200", st, b)
+		}
+		// F4 negative check: POST /charge call 1 -> 200, call 2 (extra write) -> 502!
+		rawPost := makeRawReq(http.MethodPost, "api.local", "/charge", "application/json", `{"amt":10}`, ciHdr)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, rawPost); st != http.StatusOK || b != `{"charged":true}` {
+			t.Fatalf("CI login POST /charge call 1: got %d %q, want 200", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, rawPost); st != http.StatusBadGateway {
+			t.Fatalf("F4 write guard: CI login extra POST /charge call 2 must refuse 502, got %d %q", st, b)
+		}
+	})
+}

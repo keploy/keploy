@@ -3519,12 +3519,22 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
 			tr.markServedForLiveLogin(ledgerKey, picked.Name)
 		}
-		if emitHeaderNotice != nil {
-			emitHeaderNotice(picked)
-		} else {
-			emitOneLoginCINoticeOnce(h.Logger, h.headerPreferencePairsFor(mockDb), input, picked, n)
+		if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+			_ = dbUsed.MarkMockAsUsed(*picked)
 		}
-		return picked.ShallowCopy(), nil, false, nil
+		served, respErr := withResponse(picked)
+		if respErr != nil {
+			if rollbackHeader != nil {
+				rollbackHeader()
+			}
+			return nil, nil, false, respErr
+		}
+		if emitHeaderNotice != nil {
+			emitHeaderNotice(served)
+		} else {
+			emitOneLoginCINoticeOnce(h.Logger, h.headerPreferencePairsFor(mockDb), input, served, n)
+		}
+		return served, nil, false, nil
 	}
 	claimCtx := ctx
 	if !provenswitch.On() && !integrations.ExactServing(mockDb) &&
@@ -5952,6 +5962,19 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		if !s.allowUnclear {
 			return false
 		}
+		if s.marks.allowsDiff(fieldPath, recVal, liveVal) {
+			if s.nestedJSONDepth > 0 || isLearnProseFreeText(recVal) || isLearnProseFreeText(liveVal) ||
+				strings.ContainsAny(recVal, " \t\r\n") || strings.ContainsAny(liveVal, " \t\r\n") ||
+				isJSONContainerString(recVal) || isJSONContainerString(liveVal) {
+				s.hasOverlapText = true
+			}
+			if isDateOrTimestampLikePair(recVal, liveVal) {
+				if same, _ := sameClockDistanceStrict(fieldPath, recVal, liveVal, opts); !same {
+					s.hasClockMismatch = true
+				}
+			}
+			return s.noteMarkedNoiseExcuse(fieldPath)
+		}
 		// Whole text called Unclear by dynamicval stays Unclear: walk tokens
 		// ONLY to validate embedded URLs (where a Different inside an embedded
 		// URL may refuse) and to harvest app-made echo pairs.
@@ -6890,6 +6913,14 @@ func (s *dynamicEvalState) evalQueryDiffs(
 		liveVals := liveQuery[qKey]
 		if len(recVals) > 0 || len(liveVals) > 0 {
 			if len(recVals) != len(liveVals) {
+				if s.marks.strictKnownActive && s.marks.allowsDiff(f.diff.Path, f.diff.Expected, f.diff.Actual) {
+					if isLearnProseFreeText(f.diff.Expected) || isLearnProseFreeText(f.diff.Actual) ||
+						strings.ContainsAny(f.diff.Expected, " \t") || strings.ContainsAny(f.diff.Actual, " \t") {
+						s.hasOverlapText = true
+					}
+					s.noteMarkedNoiseExcuse(f.diff.Path)
+					continue
+				}
 				return s.refuse(refuseItemCount, f.diff.Path)
 			}
 			if len(recVals) > 1 {
@@ -6904,6 +6935,14 @@ func (s *dynamicEvalState) evalQueryDiffs(
 		}
 		if urlNoiseClassMismatch(urlNoise, f.diff.Expected, f.diff.Actual) {
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
+		}
+		if s.marks.strictKnownActive && s.marks.allowsDiff(f.diff.Path, f.diff.Expected, f.diff.Actual) {
+			if isLearnProseFreeText(f.diff.Expected) || isLearnProseFreeText(f.diff.Actual) ||
+				strings.ContainsAny(f.diff.Expected, " \t") || strings.ContainsAny(f.diff.Actual, " \t") {
+				s.hasOverlapText = true
+			}
+			s.noteMarkedNoiseExcuse(f.diff.Path)
+			continue
 		}
 		if isStandaloneBareDayParam(qKey, recVals, liveVals, recQuery, liveQuery) {
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
@@ -8549,9 +8588,6 @@ func (s *dynamicEvalState) evalFormBodyInOrderCore(prefix string, rf, lf url.Val
 			unmatchedLive = append(unmatchedLive, key)
 			continue
 		}
-		if isStandaloneBareDayParam(key, rvals, lvals, rf, lf) {
-			return s.refuse(refuseDynamicValDifferent, path)
-		}
 		if !s.evalFormValueSlice(path, key, rvals, lvals, redacted, k, opts, bindings) {
 			return false
 		}
@@ -8870,9 +8906,6 @@ func (s *dynamicEvalState) evalNumberedFormItemPair(
 			return s.refuse(refuseMissingOrExtraKey, prefix+"."+keyForCheck)
 		}
 		path := prefix + "." + rk
-		if isStandaloneBareDayParam(rk, rvals, lvals, rf, lf) {
-			return s.refuse(refuseDynamicValDifferent, path)
-		}
 		if !s.evalFormValueSlice(path, rk, rvals, lvals, redacted, k, opts, bindings) {
 			return false
 		}

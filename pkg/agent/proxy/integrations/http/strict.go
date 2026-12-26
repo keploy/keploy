@@ -295,7 +295,30 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					trueExact = append(trueExact, fm)
 				}
 			}
-			if len(trueExact) == 0 {
+			var ownMarkedFits []*models.Mock
+			if len(trueExact) > 0 {
+				if own := ownedBy(ctx); own != nil {
+					hasOwnExact := false
+					for _, te := range trueExact {
+						if own(te) {
+							hasOwnExact = true
+							break
+						}
+					}
+					if !hasOwnExact {
+						for _, fm := range fits {
+							if own(fm) && !fm.TestModeInfo.Concurrent {
+								ownMarkedFits = append(ownMarkedFits, fm)
+							}
+						}
+					}
+				}
+			}
+			if len(ownMarkedFits) > 0 {
+				// User-marked own unused recordings take precedence over a
+				// non-own recording from another test or session.
+				fits = ownMarkedFits
+			} else if len(trueExact) == 0 {
 				if hasURLRedaction() {
 					rFits, minSlots := preferFewerRedactedURLFits(input, fits, n.url)
 					rFits = preferLatestStartupBoot(rFits, ownedBy(ctx), integrations.StartupCutoffOf(mockDb))
@@ -1135,12 +1158,22 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
 			tr.markServedForLiveLogin(ledgerKey, picked.Name)
 		}
-		if emitHeaderNotice != nil {
-			emitHeaderNotice(picked)
-		} else {
-			emitOneLoginCINoticeOnce(h.Logger, h.headerPreferencePairsFor(mockDb), input, picked, n)
+		if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+			_ = dbUsed.MarkMockAsUsed(*picked)
 		}
-		return picked.ShallowCopy(), nil, false, nil
+		served, respErr := withResponse(picked)
+		if respErr != nil {
+			if rollbackHeader != nil {
+				rollbackHeader()
+			}
+			return nil, nil, false, respErr
+		}
+		if emitHeaderNotice != nil {
+			emitHeaderNotice(served)
+		} else {
+			emitOneLoginCINoticeOnce(h.Logger, h.headerPreferencePairsFor(mockDb), input, served, n)
+		}
+		return served, nil, false, nil
 	}
 	claimCtx := ctx
 	if !provenswitch.On() && !integrations.ExactServing(mockDb) &&
