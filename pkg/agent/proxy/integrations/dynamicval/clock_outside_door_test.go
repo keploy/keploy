@@ -403,10 +403,12 @@ func TestOutsideToInsideClockMismatch_NonClockHistoricalAndBounds(t *testing.T) 
 		{"hhmmss_same_clock_second_within_tol", "14:20:00", recAt, "14:20:02", recAt, false},
 		{"hhmmss_same_clock_second_over_tol", "14:20:00", recAt, "13:20:00", recAt, true},
 
-		// Zero recordedAt / empty / oversized (> 16 KiB) -> fail open to existing parser behavior (false)
+		// Zero recordedAt / empty / oversized (> 64 KiB) -> fail open to existing parser behavior (false)
 		{"zero_recordedAt", "2026-12-25", time.Time{}, "2026-12-26", now, false},
 		{"empty_recorded", "", recAt, "2026-12-26", now, false},
 		{"empty_live", "2026-12-25", recAt, "", now, false},
+		{"boundary_65536_bytes_checked_refused", strings.Repeat("x", 65536-11) + " 2026-12-25", recAt, strings.Repeat("x", 65536-11) + " 2026-12-26", now, true},
+		{"boundary_65537_bytes_over_limit_allowed", strings.Repeat("x", 65537-11) + " 2026-12-25", recAt, strings.Repeat("x", 65537-11) + " 2026-12-26", now, false},
 		{"oversized_payload_1MB", strings.Repeat("x", 1024*1024) + "2026-12-25", recAt, strings.Repeat("x", 1024*1024) + "2026-12-26", now, false},
 	}
 
@@ -784,12 +786,52 @@ func TestOutsideToInsideClockMismatch_CompoundFormsPeriodsAndRollingLists(t *tes
 			want:     true,
 		},
 		{
+			name:     "ist_local_date_hour_wrong_hour_refused",
+			recorded: "2026-12-26T10",
+			recAt:    time.Date(2026, 12, 26, 10, 40, 0, 0, ist),
+			live:     "2026-12-27T09",
+			now:      time.Date(2026, 12, 27, 10, 15, 0, 0, ist),
+			want:     true,
+		},
+		{
 			name:     "ist_naive_hour_grid_same_hour_allowed",
 			recorded: "2026-12-26 10:00:00",
 			recAt:    time.Date(2026, 12, 26, 10, 40, 0, 0, ist),
 			live:     "2026-12-27 14:00:00",
 			now:      time.Date(2026, 12, 27, 14, 15, 0, 0, ist),
 			want:     false,
+		},
+		{
+			name:     "ist_utc_date_hour_bucket_allowed",
+			recorded: "2026-12-25T04",
+			recAt:    time.Date(2026, 12, 25, 10, 15, 0, 0, ist),
+			live:     "2026-12-26T09",
+			now:      time.Date(2026, 12, 26, 14, 42, 0, 0, ist),
+			want:     false,
+		},
+		{
+			name:     "ist_utc_naive_hour_grid_allowed",
+			recorded: "2026-12-25 04:00:00",
+			recAt:    time.Date(2026, 12, 25, 10, 15, 0, 0, ist),
+			live:     "2026-12-26 09:00:00",
+			now:      time.Date(2026, 12, 26, 14, 42, 0, 0, ist),
+			want:     false,
+		},
+		{
+			name:     "explicit_ist_offset_hour_grid_utc_clocks_allowed",
+			recorded: `{"bucket":"2026-12-25T15:00:00+05:30"}`,
+			recAt:    day1,
+			live:     `{"bucket":"2026-12-26T20:00:00+05:30"}`,
+			now:      day2,
+			want:     false,
+		},
+		{
+			name:     "explicit_ist_offset_hour_grid_wrong_hour_utc_clocks_refused",
+			recorded: `{"bucket":"2026-12-25T15:00:00+05:30"}`,
+			recAt:    day1,
+			live:     `{"bucket":"2026-12-26T19:00:00+05:30"}`,
+			now:      day2,
+			want:     true,
 		},
 		{
 			name:     "ist_hour_truncated_epoch_sec_allowed",
@@ -915,8 +957,32 @@ func TestOutsideToInsideClockMismatch_CompoundFormsPeriodsAndRollingLists(t *tes
 			now:      day2,
 			want:     false,
 		},
+		{
+			name:     "sql_started_at_same_day_wrong_day_refused",
+			recorded: "SELECT * FROM shifts WHERE started_at = '2026-12-25 09:00:00'",
+			recAt:    day2,
+			live:     "SELECT * FROM shifts WHERE started_at = '2026-12-26 09:00:00'",
+			now:      day2.Add(5 * time.Second),
+			want:     true,
+		},
+		{
+			name:     "sql_started_at_same_tod_within_30m_refused",
+			recorded: "SELECT * FROM shifts WHERE started_at = '2026-12-25 09:00:00'",
+			recAt:    time.Date(2026, 12, 26, 9, 10, 0, 0, time.UTC),
+			live:     "SELECT * FROM shifts WHERE started_at = '2026-12-26 09:00:00'",
+			now:      time.Date(2026, 12, 26, 9, 10, 5, 0, time.UTC),
+			want:     true,
+		},
+		{
+			name:     "json_started_at_old_live_time_refused",
+			recorded: `{"started_at":"2026-12-25T09:00:00Z"}`,
+			recAt:    day2,
+			live:     `{"started_at":"2026-12-26T08:00:00Z"}`,
+			now:      day2.Add(5 * time.Second),
+			want:     true,
+		},
 
-		// --- Dates as JSON keys and numeric hour field restriction ---
+		// --- Dates as JSON keys (single, rolling maps, multi-key) and numeric hour field restriction ---
 		{
 			name:     "json_date_key_mismatch_refused",
 			recorded: `{"$inc":{"days.2026-12-25":1}}`,
@@ -934,10 +1000,58 @@ func TestOutsideToInsideClockMismatch_CompoundFormsPeriodsAndRollingLists(t *tes
 			want:     false,
 		},
 		{
+			name:     "rolling_map_2_days_next_day_allowed",
+			recorded: `{"counts":{"2026-12-24":5,"2026-12-25":12}}`,
+			recAt:    day1,
+			live:     `{"counts":{"2026-12-25":5,"2026-12-26":12}}`,
+			now:      day2,
+			want:     false,
+		},
+		{
+			name:     "rolling_map_7_days_next_day_allowed",
+			recorded: `{"usage":{"2026-12-19":12,"2026-12-20":8,"2026-12-21":15,"2026-12-22":7,"2026-12-23":11,"2026-12-24":6,"2026-12-25":9}}`,
+			recAt:    day1,
+			live:     `{"usage":{"2026-12-20":12,"2026-12-21":8,"2026-12-22":15,"2026-12-23":7,"2026-12-24":11,"2026-12-25":6,"2026-12-26":9}}`,
+			now:      day2,
+			want:     false,
+		},
+		{
+			name:     "map_2_moved_date_keys_same_day_refused",
+			recorded: `{"counts":{"2026-12-23":1,"2026-12-24":2}}`,
+			recAt:    day2,
+			live:     `{"counts":{"2026-12-25":1,"2026-12-26":2}}`,
+			now:      day2.Add(5 * time.Second),
+			want:     true,
+		},
+		{
+			name:     "map_2_shifted_date_keys_same_day_refused",
+			recorded: `{"counts":{"2026-12-24":5,"2026-12-25":12}}`,
+			recAt:    day2,
+			live:     `{"counts":{"2026-12-25":5,"2026-12-26":12}}`,
+			now:      day2.Add(5 * time.Second),
+			want:     true,
+		},
+		{
 			name:     "json_uptime_hours_not_hour_of_day_allowed",
 			recorded: `{"uptime_hours":3}`,
 			recAt:    time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC),
 			live:     `{"uptime_hours":0}`,
+			now:      time.Date(2026, 12, 26, 2, 0, 5, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "json_requests_per_hour_not_hour_of_day_allowed",
+			recorded: `{"requests_per_hour":3}`,
+			recAt:    time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC),
+			live:     `{"requests_per_hour":5}`,
+			now:      time.Date(2026, 12, 26, 2, 0, 5, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "json_rate_per_hr_not_hour_of_day_allowed",
+			recorded: `{"ratePerHr":3}`,
+			recAt:    time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC),
+			live:     `{"ratePerHr":5}`,
 			now:      time.Date(2026, 12, 26, 2, 0, 5, 0, time.UTC),
 			want:     false,
 		},
@@ -996,6 +1110,16 @@ func TestOutsideToInsideClockMismatchWithOptions_InboundCalendarDay(t *testing.T
 	if ks.FromOutside("2026-12-25") {
 		t.Fatal("AddInbound(timestamp) must NOT insert extracted day into FromOutside")
 	}
+
+	// Direct addBit with originBitInbound must also index inboundDays without
+	// adding the extracted day string to FromOutside.
+	t.Run("direct_addBit_populates_inbound_days", func(t *testing.T) {
+		ksDirect := NewKnownSet()
+		ksDirect.addBit("2026-12-25T10:00:00Z", originBitOutside|originBitInbound)
+		if !ksDirect.HasInboundDay(2026, 12, 25) || ksDirect.FromOutside("2026-12-25") {
+			t.Fatal("direct addBit(originBitInbound) must populate inboundDays without altering FromOutside")
+		}
+	})
 
 	// MergeOutsideFrom mutable -> mutable, then Freeze.
 	merged := NewKnownSet()
@@ -1159,5 +1283,147 @@ func TestOutsideToInsideClockMismatchWithOptions_InboundCalendarDay(t *testing.T
 	}
 	if HasInboundLiveDate("visits:2026-12-26", optsAt) {
 		t.Fatal("HasInboundLiveDate(visits:2026-12-26, optsAt) = true, want false")
+	}
+
+	// Timed values ("now" heartbeats, epochs, hour/minute buckets, and process
+	// start times) must NOT be falsely refused when the open test's inbound
+	// request carries today's date (2026-12-26), while day bounds and literal
+	// inbound timestamps on a different day stay refused.
+	ksToday := NewKnownSet()
+	ksToday.AddInbound("2026-12-26")
+	ksToday.Freeze()
+
+	sameDayRec := time.Date(2026, 12, 26, 10, 15, 30, 0, time.UTC)
+	sameDayNow := time.Date(2026, 12, 26, 10, 40, 10, 0, time.UTC)
+	sameDayLater := time.Date(2026, 12, 26, 14, 42, 10, 0, time.UTC)
+	nextDayRec := time.Date(2026, 12, 25, 10, 15, 30, 0, time.UTC)
+	nextDayNow := time.Date(2026, 12, 26, 14, 42, 10, 0, time.UTC)
+
+	optsToday := Options{
+		IsKnownValue:  ksToday.FromOutside,
+		HasInboundDay: ksToday.HasInboundDay,
+	}
+
+	timedInboundCases := []struct {
+		name  string
+		rec   string
+		recAt time.Time
+		live  string
+		now   time.Time
+		want  bool
+	}{
+		{
+			name:  "same_day_rfc3339_heartbeat_with_inbound_today_allowed",
+			rec:   `{"event":"beat","at":"2026-12-26T10:15:30Z"}`,
+			recAt: sameDayRec,
+			live:  `{"event":"beat","at":"2026-12-26T10:40:10Z"}`,
+			now:   sameDayNow,
+			want:  false,
+		},
+		{
+			name:  "same_day_json_epoch_with_inbound_today_allowed",
+			rec:   fmt.Sprintf(`{"ts":%d}`, sameDayRec.Unix()),
+			recAt: sameDayRec,
+			live:  fmt.Sprintf(`{"ts":%d}`, sameDayNow.Unix()),
+			now:   sameDayNow,
+			want:  false,
+		},
+		{
+			name:  "same_day_epoch_token_with_inbound_today_allowed",
+			rec:   fmt.Sprintf("%d", sameDayRec.Unix()),
+			recAt: sameDayRec,
+			live:  fmt.Sprintf("%d", sameDayNow.Unix()),
+			now:   sameDayNow,
+			want:  false,
+		},
+		{
+			name:  "same_day_date_hour_bucket_with_inbound_today_allowed",
+			rec:   "2026-12-26T10",
+			recAt: sameDayRec,
+			live:  "2026-12-26T14",
+			now:   sameDayLater,
+			want:  false,
+		},
+		{
+			name:  "same_day_date_hour_minute_with_inbound_today_allowed",
+			rec:   "2026-12-26T10:15",
+			recAt: sameDayRec,
+			live:  "2026-12-26T10:40",
+			now:   sameDayNow,
+			want:  false,
+		},
+		{
+			name:  "next_day_rfc3339_now_with_inbound_today_allowed",
+			rec:   `{"stop":"2026-12-25T10:15:30Z"}`,
+			recAt: nextDayRec,
+			live:  `{"stop":"2026-12-26T14:42:10Z"}`,
+			now:   nextDayNow,
+			want:  false,
+		},
+		{
+			name:  "next_day_json_epoch_now_with_inbound_today_allowed",
+			rec:   fmt.Sprintf(`{"ts":%d}`, nextDayRec.Unix()),
+			recAt: nextDayRec,
+			live:  fmt.Sprintf(`{"ts":%d}`, nextDayNow.Unix()),
+			now:   nextDayNow,
+			want:  false,
+		},
+		{
+			name:  "next_day_date_hour_now_with_inbound_today_allowed",
+			rec:   "2026-12-25T10",
+			recAt: nextDayRec,
+			live:  "2026-12-26T14",
+			now:   nextDayNow,
+			want:  false,
+		},
+		{
+			name:  "process_startup_with_inbound_today_allowed",
+			rec:   `{"metadata":{"startup":"2026-12-22T10:15:30Z"}}`,
+			recAt: nextDayRec,
+			live:  `{"metadata":{"startup":"2026-12-26T14:42:00Z"}}`,
+			now:   nextDayNow,
+			want:  false,
+		},
+		{
+			name:  "process_last_dirty_timestamp_with_inbound_today_allowed",
+			rec:   fmt.Sprintf("/eureka/apps/SVC?lastDirtyTimestamp=%d", nextDayRec.Add(-72*time.Hour).UnixMilli()),
+			recAt: nextDayRec,
+			live:  fmt.Sprintf("/eureka/apps/SVC?lastDirtyTimestamp=%d", nextDayNow.Add(-10*time.Second).UnixMilli()),
+			now:   nextDayNow,
+			want:  false,
+		},
+		{
+			name:  "process_started_at_with_inbound_today_allowed",
+			rec:   `{"started_at":"2026-12-22T10:15:30Z"}`,
+			recAt: nextDayRec,
+			live:  `{"started_at":"2026-12-26T14:42:00Z"}`,
+			now:   nextDayNow,
+			want:  false,
+		},
+		{
+			name:  "same_day_rfc3339_1h_mismatch_with_inbound_today_refused",
+			rec:   `{"at":"2026-12-26T09:15:30Z"}`,
+			recAt: sameDayRec,
+			live:  `{"at":"2026-12-26T10:40:10Z"}`,
+			now:   sameDayNow,
+			want:  true,
+		},
+		{
+			name:  "next_day_rfc3339_midnight_bound_with_inbound_today_refused",
+			rec:   `{"from":"2026-12-25T00:00:00Z"}`,
+			recAt: nextDayRec,
+			live:  `{"from":"2026-12-26T00:00:00Z"}`,
+			now:   nextDayNow,
+			want:  true,
+		},
+	}
+
+	for _, tc := range timedInboundCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := OutsideToInsideClockMismatchWithOptions(tc.rec, tc.recAt, tc.live, tc.now, optsToday)
+			if got != tc.want {
+				t.Fatalf("OutsideToInsideClockMismatchWithOptions(%q, %q) = %v, want %v", tc.rec, tc.live, got, tc.want)
+			}
+		})
 	}
 }
