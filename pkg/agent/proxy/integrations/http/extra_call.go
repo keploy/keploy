@@ -480,6 +480,12 @@ func (a answeredOnly) ExactMatchingArmed() bool {
 	return httpStoreExactMatching(a.MockMemDb)
 }
 
+// MockReplaySession forwards integrations.MockReplaySessionReader so dry
+// matches see the real store's mock-replay session state.
+func (a answeredOnly) MockReplaySession() bool {
+	return integrations.MockReplaySession(a.MockMemDb)
+}
+
 // Keep forwards integrations.ParserKeep so dry matches reuse the real store's
 // cached origin index rather than marking the index incomplete.
 func (a answeredOnly) Keep(slot any, mk func() any) (any, bool) {
@@ -500,6 +506,7 @@ var (
 	_ integrations.HeaderPreferencePairStore = answeredOnly{}
 	_ integrations.ExactServingReader        = answeredOnly{}
 	_ integrations.ExactMatchingReader       = answeredOnly{}
+	_ integrations.MockReplaySessionReader   = answeredOnly{}
 	_ integrations.ParserKeep                = answeredOnly{}
 )
 
