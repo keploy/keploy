@@ -3030,8 +3030,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	var startupMockNames []string
 	// backgroundExcluded: the test-set's startup, background, and worker-scoped
 	// mock names excluded from per-test unconsumed-mock assertions on both the
-	// expected and consumed sides.
+	// expected and consumed sides. backgroundExcludedSet caches the lookup map
+	// once per test set so the per-test loop does not rebuild it for each test.
 	var backgroundExcluded []string
+	var backgroundExcludedSet map[string]struct{}
 	isMappingEnabled := !r.config.DisableMapping
 	r.resetExactForSet()
 	if !(r.instrument && cmdType == utils.DockerCompose) {
@@ -3397,6 +3399,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 		}
 		backgroundExcluded = r.backgroundExcludedMockNamesWithFileExpected(ctx, testSetID, isMappingEnabled, fromWindows, startupMockNames, fileExpectedNames)
+		backgroundExcludedSet = buildStartupMockNameSet(backgroundExcluded)
 		for _, n := range backgroundExcluded {
 			reusableMockNames[n] = true
 		}
@@ -5780,8 +5783,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// not would report a phantom missing expectation for any name
 					// that appears in both sections. Report-only — MockMismatches
 					// does not drive the pass/fail or obsolescence verdict.
-					expectedMockInfos := dropStartupMockInfos(buildExpectedMockInfos(allExpectedMocks, mockKindByName, undeliveredMockNames), backgroundExcluded)
-					actualMockInfos := dropStartupMockInfos(buildActualMockInfos(perTestConsumed, perTestConsumedKnown), backgroundExcluded)
+					expectedMockInfos := dropStartupMockInfosSet(buildExpectedMockInfos(allExpectedMocks, mockKindByName, undeliveredMockNames), backgroundExcludedSet)
+					actualMockInfos := dropStartupMockInfosSet(buildActualMockInfos(perTestConsumed, perTestConsumedKnown), backgroundExcludedSet)
 
 					// FIRST WRITER of models.Result.DepResult
 					// (keploy-consumer-design-v2.md §2, §7 slice 4). Written
@@ -6412,7 +6415,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			hasExpectedMocks := len(expectedMocks) > 0
 			streamLoopExpected := r.exact.withoutOverlapSharedNames(expectedMocks)
 			if r.instrument && useMappingBased && isMappingEnabled && hasExpectedMocks {
-				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTraffic(consumedMocks, backgroundExcluded, tc.Name), reusableMockNames), streamLoopExpected)
+				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTrafficSet(consumedMocks, backgroundExcludedSet, tc.Name), reusableMockNames), streamLoopExpected)
 			}
 			// NOTE: with the proven switch off models.Result.DepResult is
 			// deliberately NOT populated on the deferred streaming path, for
@@ -6661,7 +6664,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// already forced emitFailureLogs=false on a streaming body
 			// mismatch, it stays suppressed: that mismatch was logged.
 			if r.instrument && useMappingBased && isMappingEnabled && hasExpectedMocks {
-				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTraffic(consumedMocks, backgroundExcluded, tc.Name), reusableMockNames), streamLoopExpected)
+				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTrafficSet(consumedMocks, backgroundExcludedSet, tc.Name), reusableMockNames), streamLoopExpected)
 			}
 
 			// Each use place is asserted on its own: the headers', and each
