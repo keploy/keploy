@@ -844,11 +844,126 @@ func (h *HTTP) filterLoginWallFits(
 		kept = tier4
 		selectedTier = models.LoginReadTierFallbackWall
 	}
+	if len(kept) == 0 && len(refusedHeaders) > 0 && openTest != "" && !provenswitch.On() &&
+		h.canServeOwnUnusedUnderSingleLogin(input, host, liveH, fits, refusedHeaders, own, mockDb, isNoise, liveInInbound, servedTracker, cs, hasCursor) {
+		kept = fits
+		selectedTier = models.LoginReadTierOwnRenewal
+		refusedHeaders = nil
+		if pairsTracker := h.headerPreferencePairsFor(mockDb); pairsTracker != nil && h.Logger != nil {
+			if pairsTracker.EmitNoticeOnce("own_single_login:" + noticeRouteKey(input, fits[0])) {
+				h.Logger.Info("http: serving open test's own recording under changed login header (no differing answers recorded for both logins on this call; values omitted)",
+					zap.String("route", noticeRouteKey(input, fits[0])))
+			}
+		}
+	}
 	if len(kept) == 0 && len(refusedHeaders) > 0 && h.Logger != nil {
 		h.Logger.Warn("http: "+models.FormatLoginWallRefusalReason(refusedHeaders),
 			zap.Strings("headers", refusedHeaders))
 	}
 	return kept, refusedHeaders, selectedTier
+}
+
+func (h *HTTP) canServeOwnUnusedUnderSingleLogin(
+	input *req,
+	host string,
+	liveH map[string]string,
+	fits []*models.Mock,
+	refusedHeaders []string,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	isNoise func(string) bool,
+	liveInInbound func(rawVal, normVal string) bool,
+	servedTracker *servedInReplayTracker,
+	cs integrations.MockCursor,
+	hasCursor bool,
+) bool {
+	if input == nil || input.url == nil || len(fits) == 0 || own == nil {
+		return false
+	}
+	for _, rh := range refusedHeaders {
+		if models.IsTenantWallHeader(rh) {
+			return false
+		}
+	}
+	for lk, lv := range liveH {
+		if !models.IsLoginWallHeader(lk) || isNoise(lk) {
+			continue
+		}
+		if liveInInbound(lv, models.NormalizeLoginWallValue(lk, lv)) {
+			return false
+		}
+	}
+	var firstLogin map[string]string
+	for _, m := range fits {
+		if m == nil || m.Spec.HTTPReq == nil || !own(m) || m.TestModeInfo.Concurrent {
+			return false
+		}
+		if m.TestModeInfo.Lifetime == models.LifetimePerTest {
+			used := servedTracker != nil && servedTracker.wasServedInReplay(m.Name)
+			if !used && hasCursor && m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+				used = cs.MockCursorIndex("http-login-served:"+m.Name, 2) > 0
+			}
+			if used {
+				return false
+			}
+		}
+		recLogins := make(map[string]string, 2)
+		for hk, rv := range m.Spec.HTTPReq.Header {
+			lk := strings.ToLower(hk)
+			if !models.IsLoginWallHeader(lk) || isNoise(lk) {
+				continue
+			}
+			recLogins[lk] = models.NormalizeLoginWallValue(lk, rv)
+		}
+		if firstLogin == nil {
+			firstLogin = recLogins
+		} else {
+			if len(recLogins) != len(firstLogin) {
+				return false
+			}
+			for lk, v := range firstLogin {
+				if recLogins[lk] != v {
+					return false
+				}
+			}
+		}
+	}
+	// Check whether the recorded set proves both the recorded login and live
+	// login see differing answers for this same (host, method, path).
+	if mockDb == nil || fits[0].Spec.HTTPResp == nil {
+		return true
+	}
+	livePath := normalizeExactPath(input.url.Path)
+	refResp := fits[0].Spec.HTTPResp
+	provenDiff := false
+	checkMock := func(_ string, load func() (*models.Mock, error)) bool {
+		rm, err := load()
+		if err != nil || rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || rm.Spec.HTTPResp == nil {
+			return true
+		}
+		if string(rm.Spec.HTTPReq.Method) != input.method {
+			return true
+		}
+		rmPath, okP := recordedURLPath(rm.Spec.HTTPReq.URL)
+		if !okP || normalizeExactPath(rmPath) != livePath {
+			return true
+		}
+		if destHostnameOnly(recordedDestination(rm)) != strings.ToLower(strings.TrimSpace(host)) {
+			return true
+		}
+		if !anyFitHasExactLogin([]*models.Mock{rm}, liveH) {
+			return true
+		}
+		if !httpOutsideResponsesEqualIgnoringReceiptHeaders(refResp, rm.Spec.HTTPResp) {
+			provenDiff = true
+			return false
+		}
+		return true
+	}
+	if okAll, errAll := integrations.RangeAllRecordedSet(mockDb, checkMock); errAll != nil || !okAll {
+		_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, checkMock)
+	}
+	return !provenDiff
 }
 
 // mockHasDifferingLoginHeader reports whether m carries a login header whose

@@ -204,6 +204,9 @@ type equalLeafBucket struct {
 	cur            int
 	claimedBits    []uint64
 	postingCursors map[uint64]int
+
+	wordSkelEligOnce sync.Once
+	wordSkelElig     map[uint64]struct{}
 }
 
 func equalLeafNoiseKey(n strictNoise) (string, bool) {

@@ -1504,12 +1504,6 @@ func (h *HTTP) rankFitsWithLoginPolicy(input *req, live destination, fits []*mod
 	if len(fits) <= 1 {
 		return h.rankHeaderFits(input, live, fits, own, mockDb, n)
 	}
-	if personFits, matched := filterMocksByRequestPerson(input, fits); matched && len(personFits) > 0 {
-		fits = personFits
-		if len(fits) == 1 {
-			return h.rankHeaderFits(input, live, fits, own, mockDb, n)
-		}
-	}
 	var sameHost, otherHost []*models.Mock
 	for _, m := range fits {
 		if sameDestination(live, recordedDestination(m)) {
@@ -1548,6 +1542,16 @@ func (h *HTTP) rankSingleHostFitsWithLoginPolicy(input *req, live destination, f
 			dbForRank = nil
 		}
 		return h.rankHeaderFits(input, live, fits, own, dbForRank, n)
+	}
+	if personFits, matched := h.filterMocksByRequestPerson(input, fits); matched && len(personFits) > 0 {
+		fits = personFits
+		if len(fits) == 1 {
+			dbForRank := mockDb
+			if !allowPairBind {
+				dbForRank = nil
+			}
+			return h.rankHeaderFits(input, live, fits, own, dbForRank, n)
+		}
 	}
 	multiKnown := hasMultipleKnownLogins(fits, n)
 	var sameKnown, unknown, otherKnown []*models.Mock
@@ -2672,10 +2676,10 @@ func (c *shrinkingStrictCache) store(base integrations.MockMemDb, k shrinkingStr
 
 // willDeletePerTestOnClaimForMethod mirrors consumeWith's DeleteFilteredMock
 // branch, returning true only when claiming m actually deletes it from the
-// filtered tier (accounting for keepForRepeatsKey on GET/HEAD when provenswitch
-// is off).
+// filtered tier (accounting for keepForRepeatsKey on GET/HEAD and read-only
+// POSTs when provenswitch is off).
 func willDeletePerTestOnClaimForMethod(m *models.Mock, own func(*models.Mock) bool, method string) bool {
-	if !provenswitch.On() && (method == http.MethodGet || method == http.MethodHead) {
+	if !provenswitch.On() && (method == http.MethodGet || method == http.MethodHead || isReadOnlyHTTPMock(m)) {
 		return false
 	}
 	return willDeletePerTestOnClaim(m, own)

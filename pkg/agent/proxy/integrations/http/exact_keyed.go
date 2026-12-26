@@ -159,9 +159,30 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	}
 	schemaMatched = preferLatestStartupBoot(schemaMatched, own, integrations.StartupCutoffOf(mockDb))
 	sortByRedactedURLSlots(input, schemaMatched, nil)
-	best := h.byteEqualBody(input.body, schemaMatched)
-	if best == nil {
+	byteEq := h.byteEqualBodyMatches(input.body, schemaMatched)
+	if len(byteEq) == 0 {
 		return hit, nil
+	}
+	if len(byteEq) > 1 {
+		if personCands, personMatched := h.filterMocksByRequestPerson(input, byteEq); personMatched && len(personCands) > 0 {
+			byteEq = personCands
+		}
+		liveH := buildLiveHeaderLower(input.header)
+		if len(byteEq) > 1 && anyFitHasExactLogin(byteEq, liveH) {
+			sameLoginCands := make([]*models.Mock, 0, len(byteEq))
+			for _, m := range byteEq {
+				if anyFitHasExactLogin([]*models.Mock{m}, liveH) {
+					sameLoginCands = append(sameLoginCands, m)
+				}
+			}
+			if len(sameLoginCands) > 0 {
+				byteEq = sameLoginCands
+			}
+		}
+	}
+	best := byteEq[0]
+	if len(byteEq) < len(schemaMatched) {
+		schemaMatched = byteEq
 	}
 	if hasURLRedaction() {
 		// If the best byte-equal hit still relies on URL redaction (>0 slots),

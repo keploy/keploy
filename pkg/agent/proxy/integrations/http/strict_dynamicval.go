@@ -1853,6 +1853,19 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 	return h.strictDynamicValServeModeWithMetaAndPrev(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, appMadeOwnOnly, nil, outcome, metaIx, metaPK, isExcluded)
 }
 
+func (h *HTTP) strictDynamicValServeTransient(
+	ctx context.Context,
+	input *req,
+	live destination,
+	pool []*models.Mock,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	statefulMocks bool,
+) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	return h.strictDynamicValServeModeCore(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, nil, false, nil, nil, nil, "", nil, true)
+}
+
 func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	ctx context.Context,
 	input *req,
@@ -1870,6 +1883,28 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	metaIx *dynamicPoolBucketIndex,
 	metaPK string,
 	isExcluded func(*models.Mock) bool,
+) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	return h.strictDynamicValServeModeCore(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, appMadeOwnOnly, prevRepeatRec, outcome, metaIx, metaPK, isExcluded, false)
+}
+
+func (h *HTTP) strictDynamicValServeModeCore(
+	ctx context.Context,
+	input *req,
+	live destination,
+	pool []*models.Mock,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	statefulMocks bool,
+	near *nearest,
+	cachedDiffs map[*models.Mock][]strictField,
+	appMadeOwnOnly bool,
+	prevRepeatRec *models.Mock,
+	outcome *dynamicValOutcome,
+	metaIx *dynamicPoolBucketIndex,
+	metaPK string,
+	isExcluded func(*models.Mock) bool,
+	transientPool bool,
 ) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
 	if len(pool) == 0 {
 		return nil, nil, false, nil
@@ -1902,6 +1937,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	var unclearCands []dynamicMatchCandidate
 	liveHasBound := bindings.hasAnyBoundLiveToken(input)
 	liveHasKnownLogin := hasKnownLiveLogin(input, n)
+	livePerson := models.RequestPersonIdentity(buildLiveHeaderLower(input.header), string(input.body))
 	cs, hasCursor := mockDb.(integrations.MockCursor)
 	cursorStamp := effectiveCursorStamp(mockDb, testStamp)
 	mockSpent := mockSpentOf(mockDb)
@@ -1935,7 +1971,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	var dynIx *dynamicPoolBucketIndex
 	var exactELB *equalLeafBucket
 	var exactELBKey string
-	if metaIx == nil {
+	if metaIx == nil && !transientPool {
 		// Reuse the immutable per-test/per-session exact index's equal-leaf
 		// bucket whenever an ExactView is armed so consuming recordings never
 		// forces O(N^2) rebuilds of dynamicPoolBucketIndex / equalLeafBucket.
@@ -1993,8 +2029,57 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		if len(cands) == 0 {
 			return nil
 		}
+		livePersonKnown := false
+		if livePerson != "" {
+			hasSameDest := false
+			sameDestKnown := false
+			anyDestKnown := false
+			for _, cm := range cands {
+				if cm == nil || cm.Spec.HTTPReq == nil || hasVariables(cm) || string(cm.Spec.HTTPReq.Method) != input.method {
+					continue
+				}
+				if !hasEnvRewrites && !mayFitDynamicRoute(livePath, liveQuery, cm, n) {
+					continue
+				}
+				if isExcluded != nil && isExcluded(cm) {
+					continue
+				}
+				if dynIx != nil && dynIx.isConsumed(cm) {
+					continue
+				}
+				if mockSpent(cm.Name) || spent(cm) {
+					continue
+				}
+				if integrations.S12Background(mockDb) && integrations.InBackground(mockDb, cm.Name) {
+					continue
+				}
+				if appMadeOwnOnly && own != nil && !own(cm) {
+					continue
+				}
+				sameDest := sameDestination(live, recordedDestination(cm))
+				if sameDest {
+					hasSameDest = true
+				}
+				if h.cachedMockPerson(cm) == livePerson {
+					anyDestKnown = true
+					if sameDest {
+						sameDestKnown = true
+						break
+					}
+				}
+			}
+			// Never let a foreign-host recording drop same-host candidates.
+			if hasSameDest {
+				livePersonKnown = sameDestKnown
+			} else {
+				livePersonKnown = anyDestKnown
+			}
+		}
 		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int, sourceELB *equalLeafBucket) bool {
 			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || m.TestModeInfo.Concurrent {
+				return false
+			}
+			if livePerson != "" && h.cachedMockPerson(m) != livePerson {
 				return false
 			}
 			if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && m != nil && m.Spec.HTTPReq != nil {
@@ -2410,6 +2495,11 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 						return false
 					}
 				}
+				if livePersonKnown {
+					if cp := h.cachedMockPerson(m); cp != "" && cp != livePerson {
+						return false
+					}
+				}
 				if requireUnserved && !isCursorUnserved(m) {
 					skippedServed = true
 					return false
@@ -2704,6 +2794,11 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				if skipMaskedPath != "" {
 					rp, _ := recordedStrictURL(m)
 					if strings.TrimPrefix(maskURLNoise(rp, n.url), "/") == skipMaskedPath {
+						continue
+					}
+				}
+				if livePersonKnown {
+					if cp := h.cachedMockPerson(m); cp != "" && cp != livePerson {
 						continue
 					}
 				}
@@ -3327,41 +3422,77 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		picked *models.Mock
 		commit func()
 	)
-	if statefulMocks && len(fits) > 1 && fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
+	maskedBodySignIn := h.isMaskedBodySignInIndistinguishable(input, fits)
+	if maskedBodySignIn {
+		ordered := earliestRecordedSameDest(live, fits)
+		earliest := ordered[0]
+		sameBody := filterSameRecordedBody(ordered, earliest)
+		if len(sameBody) > 1 && statefulMocks && earliest.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+			targetBody := recordedBody(earliest.Spec.HTTPReq)
+			member := func(m *models.Mock) bool {
+				if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || string(m.Spec.HTTPReq.Method) != input.method {
+					return false
+				}
+				if !sameDestination(recordedDestination(m), recordedDestination(earliest)) {
+					return false
+				}
+				if !bytes.Equal(recordedBody(m.Spec.HTTPReq), targetBody) {
+					return false
+				}
+				_, ok := candByMock[m]
+				return ok
+			}
+			picked, commit, answered = h.strictCursorPickURL(sameBody, own, mockDb, statefulMocks, n.url, member)
+			maskedBodySignIn = false
+		} else {
+			picked = earliest
+		}
+	} else {
 		chosenRef := fits[0]
 		chosenDest := recordedDestination(chosenRef)
-		sameGroup := make([]*models.Mock, 0, len(fits))
-		for _, m := range fits {
-			if sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) {
-				sameGroup = append(sameGroup, m)
+		chosenPerson := h.cachedMockPerson(chosenRef)
+		if statefulMocks && len(fits) > 1 && chosenRef.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+			sameGroup := make([]*models.Mock, 0, len(fits))
+			for _, m := range fits {
+				if sameDestination(recordedDestination(m), chosenDest) &&
+					sameLoginHeaderValues(m, chosenRef, n) &&
+					(chosenPerson == "" || h.cachedMockPerson(m) == chosenPerson) {
+					sameGroup = append(sameGroup, m)
+				}
+			}
+			if len(sameGroup) > 0 {
+				fits = sameGroup
 			}
 		}
-		if len(sameGroup) > 0 {
-			fits = sameGroup
-		}
-	}
 
-	member := func(m *models.Mock) bool {
-		if _, ok := candByMock[m]; ok {
-			return true
+		member := func(m *models.Mock) bool {
+			if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || string(m.Spec.HTTPReq.Method) != input.method {
+				return false
+			}
+			if !sameDestination(recordedDestination(m), chosenDest) || !sameLoginHeaderValues(m, chosenRef, n) {
+				return false
+			}
+			if chosenPerson != "" && h.cachedMockPerson(m) != chosenPerson {
+				return false
+			}
+			if _, ok := candByMock[m]; ok {
+				return true
+			}
+			if !hasEnvRewrites && !mayFitDynamicRoute(livePath, liveQuery, m, n) {
+				return false
+			}
+			diffs := strictDiff(ctx, input, live, m, n)
+			if len(diffs) == 0 {
+				return false
+			}
+			opts := baseOpts
+			opts.RecordedAt = recordedTimestampOf(m)
+			c, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
+			return ok && c.anyUnclear == isUnclear
 		}
-		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || string(m.Spec.HTTPReq.Method) != input.method {
-			return false
-		}
-		if !hasEnvRewrites && !mayFitDynamicRoute(livePath, liveQuery, m, n) {
-			return false
-		}
-		diffs := strictDiff(ctx, input, live, m, n)
-		if len(diffs) == 0 {
-			return false
-		}
-		opts := baseOpts
-		opts.RecordedAt = recordedTimestampOf(m)
-		c, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
-		return ok && c.anyUnclear == isUnclear
-	}
 
-	picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
+		picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
+	}
 	if answered != nil {
 		if rollbackHeader != nil {
 			rollbackHeader()
@@ -3370,7 +3501,8 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	}
 
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") && !mockHasDifferingLoginHeader(input, picked, n) {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) &&
+		(maskedBodySignIn || (isReadOnlyHTTPMock(picked) && !mockHasDifferingLoginHeader(input, picked, n))) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	var genBefore uint64
@@ -4743,6 +4875,13 @@ func isPathUUIDOrAppMintedPair(fieldPath, recVal, liveVal string, opts dynamicva
 		if isUUID36(recVal[:dotR]) && isUUID36(liveVal[:dotL]) {
 			return true
 		}
+	}
+	if v, isCal := matchHTTPDatedPathSegment(recVal, liveVal, opts); isCal {
+		if v == dynamicval.VerdictAppMinted {
+			return true
+		}
+		return sameClockDistanceAcrossZonesHTTP(recVal, opts.RecordedAt, liveVal, opts.Now) ||
+			isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, opts.Now)
 	}
 	if c := urlSegmentTypeClass(recVal); c != "" && c != "digits" && c == urlSegmentTypeClass(liveVal) {
 		return true
@@ -7342,6 +7481,20 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 	fullOpts.FieldName = fieldPath
 	fullVerdict, _, _ := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
 	if fullVerdict == dynamicval.VerdictDifferent {
+		if v, isCal := matchHTTPDatedPathSegment(recSeg, liveSeg, fullOpts); isCal {
+			switch v {
+			case dynamicval.VerdictAppMinted:
+				s.addTimeField(fieldPath, recSeg, liveSeg, true)
+				return true
+			case dynamicval.VerdictUnclear:
+				if s.allowUnclear {
+					s.noteUnclearKindMoved(fieldPath, "origin index is incomplete", dynamicval.KindTimestamp, true)
+					s.addTimeField(fieldPath, recSeg, liveSeg, true)
+					return true
+				}
+				return false
+			}
+		}
 		if rPre, _, rSuf, ok1 := parseDelimitedEmbeddedDateKey(recSeg); ok1 {
 			if lPre, lISO, lSuf, ok2 := parseDelimitedEmbeddedDateKey(liveSeg); ok2 && rPre == lPre && rSuf == lSuf {
 				if opts.IsKnownValue == nil || (!opts.IsKnownValue(liveSeg) && !opts.IsKnownValue(lISO)) {

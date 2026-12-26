@@ -100,6 +100,9 @@ type HTTP struct {
 	outsidePoolIx outsidePoolCache
 	// ownBodies is each recording's request body as sameCallBodies read it.
 	ownBodies ownBodies
+	// personCache caches RequestPersonIdentity per recorded mock so repeated
+	// outside-write and strict-ranking scans avoid re-parsing candidate bodies.
+	personCache mockPersonCache
 	// outsideFallbackOnce emits at most one Info notice when mockDb does not
 	// implement integrations.HeaderPreferencePairStore (when it does, the per-set
 	// flag lives on models.HeaderPreferencePairs and resets on ResetForReplaySession).

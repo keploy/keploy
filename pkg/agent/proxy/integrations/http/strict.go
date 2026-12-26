@@ -913,8 +913,32 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		picked *models.Mock
 		commit func()
 	)
+	maskedBodySignIn := h.isMaskedBodySignInIndistinguishable(input, fits)
 	exactPathStaged := !envrewrite.Active(ctx)
-	if statefulMocks && fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
+	if maskedBodySignIn {
+		// When a masked recording hides the sign-in body token so the
+		// recording cannot tell who is who, narrow to recordings sharing the
+		// earliest candidate's recorded body. Multiple equal-body recordings
+		// (e.g. a 503->200 retry under deterministic masking) still walk the
+		// stateful cursor; distinct masked bodies stay pinned to the earliest
+		// recording without advancing onto another user.
+		ordered := earliestRecordedSameDest(live, fits)
+		earliest := ordered[0]
+		sameBody := filterSameRecordedBody(ordered, earliest)
+		if len(sameBody) > 1 && statefulMocks && earliest.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+			targetBody := recordedBody(earliest.Spec.HTTPReq)
+			member := func(m *models.Mock) bool {
+				return m != nil && m.Spec.HTTPReq != nil && !hasVariables(m) &&
+					string(m.Spec.HTTPReq.Method) == input.method &&
+					bytes.Equal(recordedBody(m.Spec.HTTPReq), targetBody) &&
+					strictFitsMock(ctx, input, live, m, n)
+			}
+			picked, commit, answered = h.strictCursorPickExactPathURL(sameBody, own, mockDb, statefulMocks, n.url, exactPathStaged, false, member)
+			maskedBodySignIn = false
+		} else {
+			picked = earliest
+		}
+	} else if statefulMocks && fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
 		if uniformPlain {
 			member := func(m *models.Mock) bool {
 				return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
@@ -933,11 +957,14 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 			for len(remaining) > 0 {
 				chosenRef := remaining[0]
 				chosenDest := recordedDestination(chosenRef)
+				chosenPerson := h.cachedMockPerson(chosenRef)
 				chosenCls, _, _ := classifyLoginForMock(input, chosenRef, n)
 				sameGroup := make([]*models.Mock, 0, len(remaining))
 				var otherGroup []*models.Mock
 				for _, m := range remaining {
-					if sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) {
+					if sameDestination(recordedDestination(m), chosenDest) &&
+						sameLoginHeaderValues(m, chosenRef, n) &&
+						(chosenPerson == "" || h.cachedMockPerson(m) == chosenPerson) {
 						sameGroup = append(sameGroup, m)
 					} else {
 						otherGroup = append(otherGroup, m)
@@ -965,6 +992,11 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 						for _, m := range otherGroup {
 							if !sameDestination(recordedDestination(m), chosenDest) {
 								continue
+							}
+							if chosenPerson != "" {
+								if cp := h.cachedMockPerson(m); cp != "" && cp != chosenPerson {
+									continue
+								}
 							}
 							if chosenCls == loginSameKnown {
 								if cls, _, _ := classifyLoginForMock(input, m, n); cls == loginOtherKnown {
@@ -1007,6 +1039,9 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 					}
 				}
 				member := func(m *models.Mock) bool {
+					if chosenPerson != "" && h.cachedMockPerson(m) != chosenPerson {
+						return false
+					}
 					return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) && strictFitsMock(ctx, input, live, m, n)
 				}
 				picked, commit, answered = h.strictCursorPickExactPathURL(sameGroup, own, mockDb, statefulMocks, n.url, exactPathStaged, false, member)
@@ -1018,6 +1053,14 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 				// write must never fall through to another user's recordings.
 				if !isRead && anyFitHasExactLogin([]*models.Mock{chosenRef}, buildLiveHeaderLower(input.header)) {
 					remaining = nil
+				} else if chosenPerson != "" {
+					var filteredOther []*models.Mock
+					for _, m := range otherGroup {
+						if cp := h.cachedMockPerson(m); cp == "" || cp == chosenPerson {
+							filteredOther = append(filteredOther, m)
+						}
+					}
+					remaining = filteredOther
 				} else if chosenCls == loginSameKnown {
 					var filteredOther []*models.Mock
 					for _, m := range otherGroup {
@@ -1066,11 +1109,15 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) && !mockHasDifferingLoginHeader(input, picked, n) {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) &&
+		(maskedBodySignIn || (isReadOnlyHTTPMock(picked) && !mockHasDifferingLoginHeader(input, picked, n))) {
 		// Restore exact-only repeat for per-test stateful READ recordings
-		// (ConsumeCursorSaturate && StatesLifetime && !IsMessageDelivery),
-		// never for writes (POST/PUT/PATCH/DELETE) or message deliveries,
-		// while keeping strict-proven MissExtraCall semantics intact.
+		// (GET/HEAD and known read-only POSTs such as GraphQL queries,
+		// Elasticsearch _search/_count, and DynamoDB GetItem/Query/Scan --
+		// never writes or message deliveries), and for masked indistinguishable
+		// body-token sign-ins where the recording cannot tell users apart
+		// (matching 3.13.23 earliest-first), while keeping strict-proven
+		// MissExtraCall semantics intact.
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)
@@ -1970,6 +2017,85 @@ func routeMatches(diffs []strictField) bool {
 // answer is; nil when no mark applies.
 func (h *HTTP) strictCursorPick(fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool, member func(*models.Mock) bool) (*models.Mock, func(), *answeredSequence) {
 	return h.strictCursorPickExactPathURL(fits, own, mockDb, statefulMocks, nil, false, false, member)
+}
+
+func isESReadOnlyPath(rawPath string) bool {
+	p := rawPath
+	if q := strings.IndexByte(p, '?'); q >= 0 {
+		p = p[:q]
+	}
+	p = strings.TrimRight(strings.TrimSpace(p), "/")
+	if p == "" {
+		return false
+	}
+	last := p
+	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+		last = p[idx+1:]
+	}
+	switch strings.ToLower(last) {
+	case "_search", "_msearch", "_count":
+		return true
+	}
+	return false
+}
+
+// isReadOnlyHTTPMock reports whether m is a read-only HTTP recording eligible
+// for exact-equality repeat in default strict mode (GET/HEAD, or a POST proven
+// read-only by ClassifyOutsideCall or an Elasticsearch _search/_msearch/_count
+// endpoint; never a write, mutation, or message delivery).
+func isReadOnlyHTTPMock(m *models.Mock) bool {
+	if m == nil || m.Spec.HTTPReq == nil || models.IsMessageDelivery(m) {
+		return false
+	}
+	switch string(m.Spec.HTTPReq.Method) {
+	case http.MethodGet, http.MethodHead:
+		return true
+	case http.MethodPost:
+		if isESReadOnlyPath(m.Spec.HTTPReq.URL) {
+			return true
+		}
+		return models.ClassifyOutsideCall(m) == models.OutsideCallRead
+	default:
+		return false
+	}
+}
+
+// isReadOnlyHTTPInput reports whether an incoming HTTP request is a read-only
+// call eligible for exact-equality repeat in default strict mode.
+func isReadOnlyHTTPInput(input *req) bool {
+	if input == nil {
+		return false
+	}
+	switch input.method {
+	case http.MethodGet, http.MethodHead:
+		return true
+	case http.MethodPost:
+		rawURL := ""
+		if input.url != nil {
+			if isESReadOnlyPath(input.url.Path) {
+				return true
+			}
+			rawURL = input.url.RequestURI()
+		}
+		var hdr map[string]string
+		if target := input.header.Get("X-Amz-Target"); target != "" {
+			hdr = map[string]string{"X-Amz-Target": target}
+		}
+		probe := models.Mock{
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method(input.method),
+					URL:    rawURL,
+					Header: hdr,
+					Body:   string(input.body),
+				},
+			},
+		}
+		return models.ClassifyOutsideCall(&probe) == models.OutsideCallRead
+	default:
+		return false
+	}
 }
 
 func (h *HTTP) strictCursorPickURL(fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool, urlNoise []*regexp.Regexp, member func(*models.Mock) bool) (*models.Mock, func(), *answeredSequence) {

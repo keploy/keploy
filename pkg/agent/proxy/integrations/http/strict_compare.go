@@ -1907,7 +1907,7 @@ func hasDuplicateFoldedHeaderKey(rec map[string]string) bool {
 }
 
 func (k strictKnown) headersMatchBoolFast(rec map[string]string, live http.Header, sent []byte, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, host string) bool {
-	if len(k.n.headerPats) > 0 || envrewrite.Active(k.envCtx) || hasDuplicateFoldedHeaderKey(rec) {
+	if len(k.n.headerPats) > 0 || envrewrite.Active(k.envCtx) || len(models.EnvRewritesOf(k.envCtx)) > 0 || hasDuplicateFoldedHeaderKey(rec) {
 		return len(k.headerDiffsWithVerdict(rec, live, sent, absentVerdict, host)) == 0
 	}
 	absentNames := k.n.absentNameOK()
@@ -1950,6 +1950,15 @@ func (k strictKnown) headersMatchBoolFast(rec map[string]string, live http.Heade
 			return false
 		}
 		if !models.IsRequestMeaningHeader(name) || k.n.headerValueOnly[name] {
+			if !k.n.headerValueOnly[name] && hasHeaderURLUserinfo(rv) {
+				lv := lvs[0]
+				if len(lvs) > 1 {
+					lv = strings.Join(lvs, ",")
+				}
+				if k.headerURLUserinfoMismatch(rv, lv) {
+					return false
+				}
+			}
 			continue
 		}
 		lv := lvs[0]
@@ -2088,6 +2097,15 @@ func (k strictKnown) headerDiffsWithExcusalsVerdict(rec map[string]string, live 
 			if rv != lv {
 				if ex, ok := envrewrite.MatchOutgoingHeader(k.envCtx, name, rv, lv, true, true, k.mockMeta); ok {
 					excusals = append(excusals, ex)
+					continue
+				}
+				if !k.n.headerValueOnly[name] && len(models.EnvRewritesOf(k.envCtx)) > 0 && !envrewrite.Active(k.envCtx) {
+					out = append(out, field(valueDiff(path, rv, lv)))
+					continue
+				}
+				if !k.n.headerValueOnly[name] && hasHeaderURLUserinfo(rv) && k.headerURLUserinfoMismatch(rv, lv) {
+					out = append(out, field(valueDiff(path, rv, lv)))
+					continue
 				}
 			}
 			continue
@@ -2135,6 +2153,66 @@ func (k strictKnown) headerDiffsWithExcusalsVerdict(rec map[string]string, live 
 		out = append(out, patternField(field(valueDiff(path, rv, lv))))
 	}
 	return out, excusals
+}
+
+// splitHeaderURLUserinfo splits a header value carrying scheme://user:pass@rest
+// into prefix ("scheme://user:"), password ("pass"), and suffix ("@rest").
+func splitHeaderURLUserinfo(s string) (prefix, pass, suffix string, ok bool) {
+	schemeIdx := strings.Index(s, "://")
+	if schemeIdx <= 0 {
+		return "", "", "", false
+	}
+	authStart := schemeIdx + 3
+	authEnd := len(s)
+	for i := authStart; i < len(s); i++ {
+		if s[i] == '/' || s[i] == '?' || s[i] == '#' {
+			authEnd = i
+			break
+		}
+	}
+	auth := s[authStart:authEnd]
+	atRel := strings.LastIndexByte(auth, '@')
+	if atRel <= 0 {
+		return "", "", "", false
+	}
+	userinfo := auth[:atRel]
+	colonRel := strings.IndexByte(userinfo, ':')
+	if colonRel < 0 {
+		return "", "", "", false
+	}
+	passStart := authStart + colonRel + 1
+	passEnd := authStart + atRel
+	if passEnd <= passStart {
+		return "", "", "", false
+	}
+	return s[:passStart], s[passStart:passEnd], s[passEnd:], true
+}
+
+func hasHeaderURLUserinfo(s string) bool {
+	_, _, _, ok := splitHeaderURLUserinfo(s)
+	return ok
+}
+
+// headerURLUserinfoMismatch enforces structural equality (scheme, user, host,
+// path, query) on non-meaning headers that carry URL credentials
+// (e.g. X-Callback or WebDAV Destination), excusing only an obfuscated
+// password span while refusing changed hosts, paths, or non-redacted secrets.
+func (k strictKnown) headerURLUserinfoMismatch(rv, lv string) bool {
+	if rv == lv {
+		return false
+	}
+	rPre, rPass, rSuf, okR := splitHeaderURLUserinfo(rv)
+	if !okR {
+		return false
+	}
+	if !k.redacted(rPass) && !k.redacted(rv) {
+		return true
+	}
+	lPre, _, lSuf, okL := splitHeaderURLUserinfo(lv)
+	if !okL {
+		return true
+	}
+	return rPre != lPre || rSuf != lSuf
 }
 
 // excusedAbsentHeadersForStrict returns the lowercased names of recorded

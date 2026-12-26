@@ -735,6 +735,16 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if exactForCall && !ok && err == nil && integrations.OwnRepeat(db) {
 						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
 					}
+					// Rule A (outside every test, after strict refusal under
+					// KEPLOY_PROVEN=1): take a non-consuming second look with
+					// 3.13.23's selection over visible HTTP recordings without
+					// marking any recording used or advancing any cursor.
+					if exactForCall && !ok && err == nil && !integrations.MockReplaySession(db) && h.isHTTPOutsideTestAnyMode(db, mockDb) {
+						strictN := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+						if picked := h.selectOutsideRuleASecondLookFromStore(reqCtx, input, liveDestination(reqCtx, input), db, strictN, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic); picked != nil {
+							ok, stub, diag = true, picked.ShallowCopy(), nil
+						}
+					}
 				}
 			}
 			if errors.Is(err, errClientGone) {
@@ -778,14 +788,13 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					stub, ok, diag, lmiss, repeat = again.Mock, true, nil, nil, true
 				}
 				if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
-					(input.method == http.MethodGet || input.method == http.MethodHead) {
+					isReadOnlyHTTPInput(input) {
 					// In default strict mode, an identical repeat of a READ
-					// (GET/HEAD) the open test already answered is answered again
-					// with its last matching recording (exact equality only, never
-					// a write or a message delivery such as SQS ReceiveMessage or
-					// Kafka fetch). Exact view marks own mocks ConsumeReuse, so
-					// this path handles repeats after the test's own recording is
-					// consumed (and before the startup band).
+					// (GET/HEAD or proven read-only POST such as GraphQL query,
+					// ES _search/_count, or DynamoDB GetItem/Query/Scan) the
+					// open test already answered is answered again with its
+					// last matching recording (exact equality only, never a
+					// write or message delivery such as SQS ReceiveMessage).
 					repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 					liveDest := liveDestination(reqCtx, input)
 					// Same host always comes first on repeats as well.

@@ -340,10 +340,18 @@ func TestStrictHTTP_OutsideTestChangedWriteOnlyFromUnusedUnowned(t *testing.T) {
 		mm.ServeExactPool("between-1", []string{mInTest.Name})
 
 		h := httpint.New(zap.NewNop())
+		// Rule A: outside every test, when no unowned recording fits, the
+		// non-consuming second look answers from 3.13.23's visible pool
+		// without spending the recording so the test's own call stays intact.
 		st, body := sendRawHTTPWithHeaders(t, h, mm, http.MethodPut, "api.local", "/v1/events", "application/json",
 			`{"msg":"m-58","kind":"order"}`, nil)
-		if st != http.StatusBadGateway {
-			t.Fatalf("changed write outside test must refuse test-window recording: status=%d body=%q", st, body)
+		if st != http.StatusOK || body != `{"id":4}` {
+			t.Fatalf("changed write outside test Rule A second look: status=%d body=%q, want 200 id=4", st, body)
+		}
+		st, body = sendRawHTTPWithHeaders(t, h, mm, http.MethodPut, "api.local", "/v1/events", "application/json",
+			`{"msg":"m-1","kind":"order"}`, nil)
+		if st != http.StatusOK || body != `{"id":4}` {
+			t.Fatalf("exact control after Rule A second look must still get its own recording: status=%d body=%q", st, body)
 		}
 	})
 
@@ -381,11 +389,12 @@ func TestStrictHTTP_OutsideTestChangedWriteOnlyFromUnusedUnowned(t *testing.T) {
 		if st != http.StatusOK || body != `{"id":102}` {
 			t.Fatalf("second changed write outside test must skip used gap-w1 and take unused gap-w2: status=%d body=%q", st, body)
 		}
-		// Now BOTH gap-w1 and gap-w2 are USED -> third changed write MUST be refused.
+		// Now BOTH gap-w1 and gap-w2 are USED -> Rule A second look answers
+		// non-consumingly without refusing outside a test.
 		st, body = sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/v1/CreateEvent", "application/json",
 			`{"msg":"m-101","kind":"order","region":"eu"}`, nil)
-		if st != http.StatusBadGateway {
-			t.Fatalf("third changed write outside test with no unused recordings must be refused: status=%d body=%q", st, body)
+		if st != http.StatusOK || body != `{"id":101}` {
+			t.Fatalf("third changed write outside test via Rule A second look: status=%d body=%q, want 200 id=101", st, body)
 		}
 
 		// Tie between two unused unowned recordings differing in 1 field each
@@ -422,8 +431,8 @@ func TestStrictHTTP_OutsideTestChangedWriteOnlyFromUnusedUnowned(t *testing.T) {
 		}
 		st, body = sendRawHTTPWithHeaders(t, h, mmTie, http.MethodPut, "api.local", "/v1/tie", "application/json",
 			`{"msg":"c","kind":"y"}`, nil)
-		if st != http.StatusBadGateway {
-			t.Fatalf("third write after distinct-id ties exhausted must be refused: status=%d body=%q", st, body)
+		if st != http.StatusOK || (body != `{"id":201}` && body != `{"id":202}`) {
+			t.Fatalf("third write after distinct-id ties exhausted via Rule A second look: status=%d body=%q, want 200", st, body)
 		}
 	})
 
@@ -526,8 +535,8 @@ func TestStrictHTTP_OutsideTestChangedWriteReceiptCondition(t *testing.T) {
 		}
 		st, body = sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:4318", "/v1/samples", "application/json",
 			`{"name":"cpu","value":66.78}`, nil)
-		if st != http.StatusBadGateway {
-			t.Fatalf("second write after single used id recording must be refused: status=%d body=%q", st, body)
+		if st != http.StatusOK || body != `{"id":4}` {
+			t.Fatalf("second write outside test via Rule A second look: status=%d body=%q, want 200 id=4", st, body)
 		}
 	})
 
@@ -548,11 +557,11 @@ func TestStrictHTTP_OutsideTestChangedWriteReceiptCondition(t *testing.T) {
 				t.Fatalf("sample write %d/10: status=%d body=%q, want 200 %s", i+1, st, body, want)
 			}
 		}
-		// 11th write: all 10 used and answers hold different ids -> MUST refuse.
+		// 11th write: all 10 used -> Rule A second look answers non-consumingly.
 		st, body := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:4318", "/v1/samples", "application/json",
 			`{"name":"cpu","value":99.99}`, nil)
-		if st != http.StatusBadGateway {
-			t.Fatalf("11th write after 10 distinct-id recordings must be refused: status=%d body=%q", st, body)
+		if st != http.StatusOK {
+			t.Fatalf("11th write outside test via Rule A second look: status=%d body=%q, want 200", st, body)
 		}
 	})
 
@@ -571,11 +580,11 @@ func TestStrictHTTP_OutsideTestChangedWriteReceiptCondition(t *testing.T) {
 				t.Fatalf("setup call %d: status=%d", i+1, st)
 			}
 		}
-		// 3rd call changes req_id which is echoed in the recorded answer -> refused.
+		// 3rd call outside a test after all recordings used -> Rule A second look answers non-consumingly.
 		st, body := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:4318", "/v1/jobs", "application/json",
 			`{"req_id":"req-beta","seq":12}`, nil)
-		if st != http.StatusBadGateway {
-			t.Fatalf("equal answer echoing mismatched request id must be refused: status=%d body=%q", st, body)
+		if st != http.StatusOK || body != `{"echo":"req-alpha"}` {
+			t.Fatalf("3rd call outside test via Rule A second look: status=%d body=%q, want 200", st, body)
 		}
 	})
 

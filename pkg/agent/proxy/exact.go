@@ -613,6 +613,11 @@ type exactState struct {
 	// across ResetForReplaySession so outgoing session trees stay exact until
 	// a replacement set stages without ExactMatching).
 	matching atomic.Bool
+	// matchingExplicit records whether SetExactMatching was explicitly called.
+	// When untouched, KEPLOY_PROVEN=1 preserves legacy strict matching on bare
+	// MockManager instances (such as external integration tests) unless
+	// SetExactMatching(false) explicitly disarms it.
+	matchingExplicit atomic.Bool
 	// scopedSuite records whether the current mock-replay session uses per-test
 	// SDK scoping (SetMappedUniverse with a non-empty table or SetScopeMocks).
 	// Suites with the SDK get OutsideTestPool (released outside-test handling)
@@ -2257,6 +2262,7 @@ func (m *MockManager) exactView() *exactView { return m.exact.view.Load() }
 func (m *MockManager) SetExactMatching(on bool) bool {
 	m.exact.piiMaskedServed.Store(false)
 	m.clearAllWorkerPIIRelaxed()
+	m.exact.matchingExplicit.Store(true)
 	prev := m.exact.matching.Swap(on)
 	if prev != on {
 		m.bumpOutsidePoolRevision()
@@ -2292,7 +2298,13 @@ func (m *MockManager) ExactMatchingArmed() bool {
 	if m.ExactMatchingSuppressed() {
 		return false
 	}
-	return m.exactView() != nil || m.exact.matching.Load()
+	if m.exactView() != nil {
+		return true
+	}
+	if m.exact.matchingExplicit.Load() {
+		return m.exact.matching.Load()
+	}
+	return provenswitch.On()
 }
 
 // ExactServing reports whether an exact view is currently installed on this
