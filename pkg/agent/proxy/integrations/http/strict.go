@@ -540,6 +540,10 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 							}
 							bindingStore.recordLookalikeAnswer(testStamp, nextUnused.Name, liveKey, hasLiveKey, nextUnused, servedNext, nextCand.pairs)
 							bindingStore.recordLiveServedRead(testStamp, input, live, nextUnused, servedNext, nextCand.pairs, false, integrations.AppClockNow(mockDb, time.Now().UTC()))
+							if nextCand.anyUnclear {
+								recordHTTPUncertainAnswer(mockDb, servedNext.Name, nextCand, "", "")
+							}
+							recordHTTPMarkedBodyFieldDiffs(mockDb, input, servedNext, n)
 						}
 						return servedNext, nil, false, nil
 					}

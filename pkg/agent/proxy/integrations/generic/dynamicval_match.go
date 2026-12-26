@@ -8521,7 +8521,7 @@ func matchGenericFreeTextBody(sess *dynamicMatchSession, fieldName, recStr, live
 	}
 	v := sess.matchDynamicValue(fieldName, recStr, liveStr)
 	if !v.isRefused() {
-		if v.kind == verdictUnclear && (sess.unclearReason == "" || sess.unclearReason == "unrecognized changing value" || sess.unclearReason == "origin index is incomplete") {
+		if v.kind == verdictUnclear && (sess.unclearReason == "" || sess.unclearReason == "unrecognized changing value" || sess.unclearReason == "origin index is incomplete" || sess.unclearReason == genericReasonMostlyDifferentText) {
 			sess.unclearReason = "free_text_body"
 		}
 		return v
