@@ -251,6 +251,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 					return err
 				}
 				logger.Warn("No matching mock found for the command; answered it with a MySQL error and kept the connection open.", missFields...)
+				integrations.ResetCallArrival(clientConn)
 				continue
 			}
 
@@ -270,6 +271,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				if ce := logger.Check(zap.DebugLevel, "No response for the command"); ce != nil {
 					ce.Write(zap.String("command_type", commandPkt.Header.Type), zap.Int("command_size_bytes", len(command)))
 				}
+				integrations.ResetCallArrival(clientConn)
 				continue
 			}
 

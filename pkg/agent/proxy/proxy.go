@@ -414,6 +414,9 @@ type Proxy struct {
 	// handleConnection takes its destination (pairedDest), keyed by the
 	// connection itself (pairKey).
 	pairs sync.Map
+	// connArrivals holds each accepted connection's arrivalTracker (captured at
+	// Accept) until serveConnection takes it, keyed by pairKey(raw).
+	connArrivals sync.Map
 	// untrackedConns counts the connections the proxy could not route
 	// (untracked.go).
 	untrackedConns atomic.Uint64
@@ -3260,7 +3263,12 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 	}()
 
 	for {
-		clientConnCh := make(chan net.Conn, 1)
+		type acceptedItem struct {
+			conn       net.Conn
+			acceptAt   time.Time
+			acceptTest string
+		}
+		clientConnCh := make(chan acceptedItem, 1)
 		errCh := make(chan error, 1)
 		// handedOver is closed once this round's accept has handed over
 		// what it got, or ended without anything.
@@ -3272,7 +3280,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 				if p.handingOver != nil {
 					p.handingOver(early)
 				}
-				clientConnCh <- early
+				clientConnCh <- acceptedItem{conn: early}
 				return
 			}
 			conn, err := listener.Accept()
@@ -3285,7 +3293,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 				errCh <- err
 				return
 			}
-			clientConnCh <- conn
+			clientConnCh <- acceptedItem{conn: conn, acceptAt: time.Now(), acceptTest: p.openExactTestForConn(conn)}
 		}()
 		select {
 		case <-ctx.Done():
@@ -3296,8 +3304,9 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 			go func() {
 				<-handedOver
 				select {
-				case c := <-clientConnCh:
-					_ = c.Close()
+				case item := <-clientConnCh:
+					p.deleteAcceptedArrival(item.conn)
+					_ = item.conn.Close()
 				default:
 				}
 			}()
@@ -3305,10 +3314,12 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		case err := <-errCh:
 			return err
 		// handle the client connection
-		case clientConn := <-clientConnCh:
+		case item := <-clientConnCh:
+			clientConn := item.conn
 			if ctx.Err() != nil {
 				// The proxy stopped as this round handed it over: nothing
 				// serves it.
+				p.deleteAcceptedArrival(clientConn)
 				_ = clientConn.Close()
 				return nil
 			}
@@ -3319,6 +3330,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 			// nowhere and call the test settled while its request sat unread.
 			raw := clientConn
 			clientConn, tracked := p.acceptedConn(clientConnCtx, raw)
+			p.noteAcceptedArrival(raw, item.acceptAt, item.acceptTest)
 			// Track the connection BEFORE spawning the goroutine to
 			// close the Add-vs-Wait race that sync.WaitGroup's
 			// contract forbids. If Add ran inside the goroutine
@@ -3334,6 +3346,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 			clientConnErrGrp.Go(func() error {
 				// Last, once handleConnection has closed it: a test's end
 				// stops waiting for bytes on it (pairbytes.go).
+				defer p.deleteAcceptedArrival(raw)
 				defer p.paired.remove(raw)
 				defer p.activeConns.Done()
 				defer p.inflight.forget(tracked)
@@ -3744,6 +3757,15 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// by its labels' shape beside its tag in the connection's session
 	// (models.HostLogName). The app chose that name.
 	dstLog := func() string { return models.HostLogName(parserCtx, dstAddr) }
+
+	// Track per-connection accept and per-request first-read timestamps before
+	// any read/write or TLS wrapping occurs on srcConn.
+	arrival := p.takeAcceptedArrival(srcConn)
+	if arrival == nil {
+		arrival = &arrivalTracker{}
+	}
+	srcConn = newArrivalConn(srcConn, arrival)
+	parserCtx = withConnArrival(parserCtx, arrival)
 
 	// Capture the initial srcConn before it gets reassigned (TLS upgrade, wrapping).
 	initialSrcConn := srcConn
@@ -4397,6 +4419,8 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 				}
 			}
 		}
+		arrival.onTLSHandshakeDone()
+		srcConn = newOuterArrivalConn(srcConn, arrival)
 	}
 
 	clientID, ok := parserCtx.Value(models.ClientConnectionIDKey).(string)
@@ -4892,6 +4916,11 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			if tracked != nil {
 				tracked.servedBy(parserType, matchedParser)
 			}
+			if integrations.ReadsAhead(parserType) {
+				arrival.setMultiplexed()
+			} else if rh, ok := matchedParser.(integrations.RequestHolding); ok && rh.HoldsRequests() {
+				arrival.setMultiplexed()
+			}
 			testCtx = withNoiseEngine(testCtx, matchedParser, outgoingOpts)
 			if rw := p.envRewrites.Load(); rw != nil && len(*rw) > 0 {
 				testCtx = models.WithEnvRewrites(testCtx, *rw)
@@ -4911,6 +4940,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			return p.recordGenericOutgoing(parserCtx, srcConn, dstConn, rule.MC,
 				parserErrGrp, logger, clientConnID, destConnID, outgoingOpts)
 		}
+		arrival.setMultiplexed()
 		return p.mockGenericOutgoing(parserCtx, srcConn, dstCfg, m, outgoingOpts, logger)
 	}
 	return nil
@@ -9112,6 +9142,15 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	if errors.As(err, &reporter) && reporter != nil {
 		origReport = reporter.MismatchReport()
 		proxyErr.MismatchReport = origReport
+	}
+	// Refine proven call-arrival timestamps with the connection's accept or
+	// first-read arrival time when parser dispatch (MarkCallRound) lagged.
+	if r := proxyErr.MismatchReport; r != nil && r.ArrivalAt {
+		if arrivalAt := connArrivalFrom(ctx).takeCallAt(r.MarkedTest); !arrivalAt.IsZero() && (r.At.IsZero() || arrivalAt.Before(r.At)) {
+			stamped := *r
+			stamped.At = arrivalAt
+			proxyErr.MismatchReport = &stamped
+		}
 	}
 	// Every miss says when it happened: `keploy mock` files it under the test
 	// it was made in by that time, and drops one without it. A parser that
