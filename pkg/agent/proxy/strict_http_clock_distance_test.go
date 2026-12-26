@@ -110,7 +110,7 @@ func stageClockYAMLMM(t *testing.T, testID string, ownMocks, outsideMocks []*mod
 		} else {
 			m.TestModeInfo.IsFiltered = true
 			m.TestModeInfo.Lifetime = models.LifetimePerTest
-			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			m.TestModeInfo.Consume = 0
 			m.TestModeInfo.LifetimeDerived = true
 			filteredLoaded = append(filteredLoaded, m)
 		}
@@ -205,11 +205,11 @@ func TestStrictHTTP_ClockDistanceDatesAndTimes(t *testing.T) {
 
 						seq := [][2]string{{liveD0, `{"row":"D0"}`}, {liveD1, `{"row":"D-1"}`}}
 						if order == "YX" {
-							if shift.delta == 24*time.Hour && form.name == "query" {
-								// Query inside a test at +24h keeps the accepted
-								// like.in_YX behaviour (m1 D0 then m2 D-1), while
-								// path inside (and both path and query outside)
-								// serve each day's own clock-distance recording.
+							if shift.delta == 24*time.Hour {
+								// Under Date Rule Version 3, equal date and same
+								// clock distance both fit, so the earliest unused
+								// recording (m1 = D0) wins on call 1 across both
+								// path and query, leaving m2 (D-1) for call 2.
 								seq = [][2]string{{liveD1, `{"row":"D0"}`}, {liveD0, `{"row":"D-1"}`}}
 							} else {
 								seq = [][2]string{{liveD1, `{"row":"D-1"}`}, {liveD0, `{"row":"D0"}`}}
@@ -244,10 +244,15 @@ func TestStrictHTTP_ClockDistanceDatesAndTimes(t *testing.T) {
 
 						seq := [][2]string{{liveD0, `{"row":"D0"}`}, {liveD1, `{"row":"D-1"}`}}
 						if order == "YX" {
-							// Outside every test, same-clock-distance overrides
-							// a stale equal date so +1d YX gets each day's own
-							// answer rather than D0 for yesterday.
-							seq = [][2]string{{liveD1, `{"row":"D-1"}`}, {liveD0, `{"row":"D0"}`}}
+							if shift.delta == 24*time.Hour {
+								// Under Date Rule Version 3, outside-test reusable
+								// GET serves the earlier unused equal m1 (D0) on
+								// call 1 across both path and query, and on call 2
+								// (liveD0) prefers m1 (same clock distance) over m2.
+								seq = [][2]string{{liveD1, `{"row":"D0"}`}, {liveD0, `{"row":"D0"}`}}
+							} else {
+								seq = [][2]string{{liveD1, `{"row":"D-1"}`}, {liveD0, `{"row":"D0"}`}}
+							}
 						}
 						for idx, step := range seq {
 							if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodGet, form.mk(step[0]))); st != http.StatusOK || b != step[1] {
@@ -396,4 +401,194 @@ func TestStrictHTTP_ClockDistanceDatesAndTimes(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStrictHTTP_ClockDistanceVersion3NewYorkAndCrossZone(t *testing.T) {
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		nyLoc = time.FixedZone("EST", -5*3600)
+	}
+	istLoc, err := time.LoadLocation("Asia/Kolkata")
+	if err != nil {
+		istLoc = time.FixedZone("IST", 5*3600+30*60)
+	}
+	aheadLoc := time.FixedZone("P2350", 23*3600+50*60)
+
+	// New York evening: recorded 2026-12-25 18:09 NY (23:09 UTC Dec 25),
+	// replayed 2026-12-25 19:25 NY (00:25 UTC Dec 26). Local day unchanged,
+	// UTC day moved +1d.
+	t.Run("ny_evening_local_and_utc_recorded_order_and_write_repeat", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 18, 9, 1, 0, nyLoc)
+		now := time.Date(2026, 12, 25, 19, 25, 15, 0, nyLoc)
+		forms := []struct {
+			name string
+			mk   func(d string) string
+		}{
+			{"path", func(d string) string { return "/t_ny/" + d }},
+			{"query", func(d string) string { return "/t_ny?day=" + d }},
+		}
+		for _, form := range forms {
+			for _, outside := range []bool{false, true} {
+				where := "in"
+				if outside {
+					where = "out"
+				}
+				// Local-day app: recorded [2026-12-25, 2026-12-24], asks [2026-12-25, 2026-12-24].
+				t.Run("loc_"+form.name+"_"+where+"_ty", func(t *testing.T) {
+					h := httpint.New(zap.NewNop())
+					m1 := makeClockMock("m1", http.MethodGet, form.mk("2026-12-25"), `{"row":"D0"}`, recAt, outside)
+					m2 := makeClockMock("m2", http.MethodGet, form.mk("2026-12-24"), `{"row":"D-1"}`, recAt.Add(time.Millisecond), outside)
+					var filt, sess []*models.Mock
+					if outside {
+						sess = []*models.Mock{m1, m2}
+					} else {
+						filt = []*models.Mock{m1, m2}
+					}
+					mm := stageClockYAMLMM(t, "ny-loc-"+form.name+"-"+where, filt, sess, recAt, now, nil)
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodGet, form.mk("2026-12-25"))); st != http.StatusOK || b != `{"row":"D0"}` {
+						t.Fatalf("call 1 (today): got %d %q, want 200 D0", st, b)
+					}
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodGet, form.mk("2026-12-24"))); st != http.StatusOK || b != `{"row":"D-1"}` {
+						t.Fatalf("call 2 (yesterday): got %d %q, want 200 D-1", st, b)
+					}
+				})
+
+				// Local-day DELETE: recorded [2026-12-25, 2026-12-24], asks [2026-12-25, 2026-12-25, 2026-12-24].
+				// Call 1 gets D0, duplicate write call 2 is refused without stealing D-1, call 3 gets D-1.
+				t.Run("loc_"+form.name+"_write"+where, func(t *testing.T) {
+					h := httpint.New(zap.NewNop())
+					m1 := makeClockMock("w1", http.MethodDelete, form.mk("2026-12-25"), `{"row":"D0"}`, recAt, outside)
+					m2 := makeClockMock("w2", http.MethodDelete, form.mk("2026-12-24"), `{"row":"D-1"}`, recAt.Add(time.Millisecond), outside)
+					var filt, sess []*models.Mock
+					if outside {
+						sess = []*models.Mock{m1, m2}
+					} else {
+						filt = []*models.Mock{m1, m2}
+					}
+					mm := stageClockYAMLMM(t, "ny-loc-w-"+form.name+"-"+where, filt, sess, recAt, now, nil)
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodDelete, form.mk("2026-12-25"))); st != http.StatusOK || b != `{"row":"D0"}` {
+						t.Fatalf("call 1 (today): got %d %q, want 200 D0", st, b)
+					}
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodDelete, form.mk("2026-12-25"))); st != http.StatusBadGateway {
+						t.Fatalf("call 2 (repeat today): got %d %q, want 502 refused (must not steal D-1)", st, b)
+					}
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodDelete, form.mk("2026-12-24"))); st != http.StatusOK || b != `{"row":"D-1"}` {
+						t.Fatalf("call 3 (yesterday): got %d %q, want 200 D-1", st, b)
+					}
+				})
+
+				// UTC-day app: recorded [2026-12-24, 2026-12-25], asks [2026-12-25, 2026-12-26].
+				t.Run("utc_"+form.name+"_"+where+"_yt", func(t *testing.T) {
+					h := httpint.New(zap.NewNop())
+					m1 := makeClockMock("u1", http.MethodGet, form.mk("2026-12-24"), `{"row":"D-1"}`, recAt, outside)
+					m2 := makeClockMock("u2", http.MethodGet, form.mk("2026-12-25"), `{"row":"D0"}`, recAt.Add(time.Millisecond), outside)
+					var filt, sess []*models.Mock
+					if outside {
+						sess = []*models.Mock{m1, m2}
+					} else {
+						filt = []*models.Mock{m1, m2}
+					}
+					mm := stageClockYAMLMM(t, "ny-utc-"+form.name+"-"+where, filt, sess, recAt, now, nil)
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodGet, form.mk("2026-12-25"))); st != http.StatusOK || b != `{"row":"D-1"}` {
+						t.Fatalf("call 1 (UTC yesterday=25): got %d %q, want 200 D-1", st, b)
+					}
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodGet, form.mk("2026-12-26"))); st != http.StatusOK || b != `{"row":"D0"}` {
+						t.Fatalf("call 2 (UTC today=26): got %d %q, want 200 D0", st, b)
+					}
+				})
+			}
+		}
+	})
+
+	// Cross-zone six-day sequences in recorded order without UUIDs:
+	// (a) Recorded in UTC Dec 25, replayed in NY Dec 25 19:27 (= UTC Dec 26 00:27), UTC app asks 26..31.
+	// (b) Recorded in UTC Dec 26, replayed in +23:50 Dec 27 00:16 (= UTC Dec 26 00:26), local app asks 27..01.
+	t.Run("cross_zone_six_days_plain_read_and_write", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			recAt    time.Time
+			now      time.Time
+			recStart time.Time
+			askStart time.Time
+		}{
+			{
+				name:     "ny_utc_six_same_plain",
+				recAt:    time.Date(2026, 12, 25, 0, 27, 21, 0, time.UTC),
+				now:      time.Date(2026, 12, 25, 19, 27, 21, 0, nyLoc),
+				recStart: time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC),
+				askStart: time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC),
+			},
+			{
+				name:     "ahead_loc_six_same_plain",
+				recAt:    time.Date(2026, 12, 26, 0, 26, 35, 0, time.UTC),
+				now:      time.Date(2026, 12, 27, 0, 16, 35, 0, aheadLoc),
+				recStart: time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC),
+				askStart: time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC),
+			},
+		}
+		for _, tc := range cases {
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				t.Run(tc.name+"_"+method, func(t *testing.T) {
+					h := httpint.New(zap.NewNop())
+					var mocks []*models.Mock
+					for i := 0; i < 6; i++ {
+						d := tc.recStart.AddDate(0, 0, i).Format("2006-01-02")
+						var m *models.Mock
+						if method == http.MethodGet {
+							m = makeClockMock(fmt.Sprintf("six-%d", i), method, "/t_six?day="+d, fmt.Sprintf(`{"row":"n%d"}`, i), tc.recAt.Add(time.Duration(i)*time.Millisecond), false)
+						} else {
+							m = makeDynHTTPMock(fmt.Sprintf("six-%d", i), method, "clock.local", "/t_six", "application/json", fmt.Sprintf(`{"day":"%s"}`, d), fmt.Sprintf(`{"row":"n%d"}`, i), tc.recAt.Add(time.Duration(i)*time.Millisecond))
+							m.TestModeInfo.IsFiltered = true
+							m.TestModeInfo.Lifetime = models.LifetimePerTest
+							m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+							m.TestModeInfo.LifetimeDerived = true
+							m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+						}
+						mocks = append(mocks, m)
+					}
+					mm := stageClockYAMLMM(t, tc.name+"-"+method, mocks, nil, tc.recAt, tc.now, nil)
+					for i := 0; i < 6; i++ {
+						d := tc.askStart.AddDate(0, 0, i).Format("2006-01-02")
+						var raw []byte
+						if method == http.MethodGet {
+							raw = makeClockRawReq(method, "/t_six?day="+d)
+						} else {
+							raw = makeRawReq(method, "clock.local", "/t_six", "application/json", fmt.Sprintf(`{"day":"%s"}`, d), nil)
+						}
+						want := fmt.Sprintf(`{"row":"n%d"}`, i)
+						if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusOK || b != want {
+							t.Fatalf("call %d (%s): got %d %q, want 200 %s", i, d, st, b, want)
+						}
+					}
+				})
+			}
+		}
+	})
+
+	// IST same-UTC-day rollover guard (row 37b): 25 Dec 06:30 IST -> 26 Dec 02:27 IST.
+	t.Run("ist_rollover_same_utc_day_both_loc_and_utc", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 6, 30, 0, 0, istLoc)
+		now := time.Date(2026, 12, 26, 2, 27, 0, 0, istLoc)
+		// Local-day app: recorded [2026-12-24, 2026-12-25], asks [2026-12-25, 2026-12-26].
+		h := httpint.New(zap.NewNop())
+		m1 := makeClockMock("ist-1", http.MethodGet, "/t_ist/2026-12-24", `{"row":"D-1"}`, recAt, false)
+		m2 := makeClockMock("ist-2", http.MethodGet, "/t_ist/2026-12-25", `{"row":"D0"}`, recAt.Add(time.Millisecond), false)
+		mm := stageClockYAMLMM(t, "ist-37b-loc", []*models.Mock{m1, m2}, nil, recAt, now, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodGet, "/t_ist/2026-12-25")); st != http.StatusOK || b != `{"row":"D-1"}` {
+			t.Fatalf("loc call 1: got %d %q, want 200 D-1", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeClockRawReq(http.MethodGet, "/t_ist/2026-12-26")); st != http.StatusOK || b != `{"row":"D0"}` {
+			t.Fatalf("loc call 2: got %d %q, want 200 D0", st, b)
+		}
+		// UTC-day app: recorded [2026-12-25, 2026-12-24], asks [2026-12-25, 2026-12-24].
+		m3 := makeClockMock("ist-u1", http.MethodGet, "/t_ist_u/2026-12-25", `{"row":"D0"}`, recAt, false)
+		m4 := makeClockMock("ist-u2", http.MethodGet, "/t_ist_u/2026-12-24", `{"row":"D-1"}`, recAt.Add(time.Millisecond), false)
+		mmU := stageClockYAMLMM(t, "ist-37b-utc", []*models.Mock{m3, m4}, nil, recAt, now, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmU, makeClockRawReq(http.MethodGet, "/t_ist_u/2026-12-25")); st != http.StatusOK || b != `{"row":"D0"}` {
+			t.Fatalf("utc call 1: got %d %q, want 200 D0", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmU, makeClockRawReq(http.MethodGet, "/t_ist_u/2026-12-24")); st != http.StatusOK || b != `{"row":"D-1"}` {
+			t.Fatalf("utc call 2: got %d %q, want 200 D-1", st, b)
+		}
+	})
 }

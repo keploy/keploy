@@ -550,31 +550,37 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				}
 			}
 		}
+		var consumedEq *models.Mock
 		if !knownNoConsumed {
-			if h.hasConsumedExactMatch(ctx, input, live, mockDb, sieve, exactN, func(cm *models.Mock) bool {
+			consumedEq = h.findConsumedExactMatch(ctx, input, live, mockDb, sieve, exactN, func(cm *models.Mock) bool {
 				return cm.Spec.HTTPResp != nil && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
-			}) {
-				// For a repeated equal write, before refusing check whether
-				// an unused own recording of the same call differs only by
-				// app-made values (new timestamp, UUID, token). Unclear or
-				// different recordings stay unspent and the write is refused.
-				if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
-					dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true, nil)
-					if dynErr != nil {
-						return nil, nil, false, dynErr
-					}
-					if dynRetry {
-						return nil, nil, true, nil
-					}
-					if dynAnswered != nil {
-						return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
-					}
-					if dynServed != nil {
-						return dynServed, nil, false, nil
-					}
+			})
+		}
+		if consumedEq == nil && input.method != "GET" && input.method != "HEAD" && hasLiveKey && requestHasClockDateOrTime(input) {
+			consumedEq = bindingStore.lookupExactWrite(testStamp, liveKey, hasLiveKey)
+		}
+		if consumedEq != nil {
+			// For a repeated equal write, before refusing check whether
+			// an unused own recording of the same call differs only by
+			// app-made values (new timestamp, UUID, token). Pass consumedEq
+			// so prevRepeatDateConflicts prevents a repeated write of one
+			// calendar day from stealing another day's recording.
+			if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
+				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true, consumedEq, nil)
+				if dynErr != nil {
+					return nil, nil, false, dynErr
 				}
-				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+				if dynRetry {
+					return nil, nil, true, nil
+				}
+				if dynAnswered != nil {
+					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
+				}
+				if dynServed != nil {
+					return dynServed, nil, false, nil
+				}
 			}
+			return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 		}
 		// Door order: an exact background/start-up recording (when not already
 		// included in pool) also beats look-alike stages; return miss so
@@ -983,6 +989,12 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	if st := servedInReplayFor(mockDb); st != nil {
 		st.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
+	}
+	if served != nil && input.method != http.MethodGet && input.method != http.MethodHead && requestHasClockDateOrTime(input) {
+		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {
+			lk, hasLK := liveCallRepeatKey(input, live)
+			bindingStore.recordExactWrite(testStamp, lk, hasLK, picked)
+		}
 	}
 	if !uniformPlain && served != nil && (input.method == http.MethodGet || input.method == http.MethodHead) &&
 		input.url != nil && (input.url.RawQuery != "" || len(input.body) > 0) {

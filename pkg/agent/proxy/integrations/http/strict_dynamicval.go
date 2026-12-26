@@ -141,6 +141,7 @@ type dynamicValTestBindings struct {
 	liveToRec      map[string]string
 	lookalikeMocks map[string]struct{}
 	liveAnswers    map[[32]byte]liveAnswerEntry
+	exactWrites    map[[32]byte]*models.Mock
 	liveReads      map[liveReadBucketKey][]liveServedReadEntry
 	liveReadCount  int
 	hooked         bool
@@ -937,6 +938,7 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 			st.liveToRec = nil
 			st.lookalikeMocks = nil
 			st.liveAnswers = nil
+			st.exactWrites = nil
 			st.liveReads = nil
 			st.liveReadCount = 0
 			st.hooked = false
@@ -968,6 +970,7 @@ func (b *dynamicValTestBindings) snapshot(testStamp uint64) dynamicBindingSnapsh
 			b.liveToRec = nil
 			b.lookalikeMocks = nil
 			b.liveAnswers = nil
+			b.exactWrites = nil
 			b.liveReads = nil
 			b.liveReadCount = 0
 		}
@@ -991,6 +994,7 @@ func (b *dynamicValTestBindings) recordLookalikeAnswer(testStamp uint64, mockNam
 		b.liveToRec = nil
 		b.lookalikeMocks = nil
 		b.liveAnswers = nil
+		b.exactWrites = nil
 		b.liveReads = nil
 		b.liveReadCount = 0
 	}
@@ -1029,6 +1033,45 @@ func (b *dynamicValTestBindings) wasLookalikeClaim(testStamp uint64, mockName st
 	}
 	_, ok := b.lookalikeMocks[mockName]
 	return ok
+}
+
+func (b *dynamicValTestBindings) recordExactWrite(testStamp uint64, liveKey [32]byte, hasLiveKey bool, rec *models.Mock) {
+	if b == nil || testStamp == 0 || !hasLiveKey || rec == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if testStamp < b.testStamp {
+		return
+	}
+	if testStamp > b.testStamp {
+		b.testStamp = testStamp
+		b.recToLive = nil
+		b.liveToRec = nil
+		b.lookalikeMocks = nil
+		b.liveAnswers = nil
+		b.exactWrites = nil
+		b.liveReads = nil
+		b.liveReadCount = 0
+	}
+	if b.exactWrites == nil {
+		b.exactWrites = make(map[[32]byte]*models.Mock, 8)
+	}
+	if _, exists := b.exactWrites[liveKey]; exists || len(b.exactWrites) < maxLiveAnswerEntriesPerTest {
+		b.exactWrites[liveKey] = rec
+	}
+}
+
+func (b *dynamicValTestBindings) lookupExactWrite(testStamp uint64, liveKey [32]byte, hasLiveKey bool) *models.Mock {
+	if b == nil || testStamp == 0 || !hasLiveKey {
+		return nil
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.testStamp != testStamp || len(b.exactWrites) == 0 {
+		return nil
+	}
+	return b.exactWrites[liveKey]
 }
 
 // lookupExactLiveReadRepeat returns the earlier in-test answer for an exact
@@ -1283,6 +1326,7 @@ func (b *dynamicValTestBindings) recordLiveServedRead(testStamp uint64, input *r
 		b.liveToRec = nil
 		b.lookalikeMocks = nil
 		b.liveAnswers = nil
+		b.exactWrites = nil
 		b.liveReads = nil
 		b.liveReadCount = 0
 	}
@@ -1675,6 +1719,7 @@ func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPai
 		b.liveToRec = nil
 		b.lookalikeMocks = nil
 		b.liveAnswers = nil
+		b.exactWrites = nil
 		b.liveReads = nil
 		b.liveReadCount = 0
 	}
