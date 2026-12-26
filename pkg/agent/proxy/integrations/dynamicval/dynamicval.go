@@ -9607,6 +9607,37 @@ const (
 	ephemeralPairDifferentPodDeployment
 )
 
+func splitOptionalHostAndPort(s string) (host, port string, ok bool) {
+	host, hasPort, valid := splitOptionalHostPort(s)
+	if !valid {
+		return "", "", false
+	}
+	if hasPort {
+		port = s[strings.LastIndexByte(s, ':')+1:]
+	}
+	return host, port, true
+}
+
+func matchesPodDeploymentBareHostPort(podVal, podGroup, bareVal string) bool {
+	if bareVal == "" || bareVal[0] == '[' {
+		return false
+	}
+	podName, podDomain, _ := strings.Cut(podGroup, "|")
+	if podName == "" {
+		return false
+	}
+	_, podPort, ok1 := splitOptionalHostAndPort(podVal)
+	bareHost, barePort, ok2 := splitOptionalHostAndPort(bareVal)
+	if !ok1 || !ok2 || podPort != barePort {
+		return false
+	}
+	expectedHost := podName
+	if podDomain != "" {
+		expectedHost = podName + "." + podDomain
+	}
+	return strings.EqualFold(bareHost, expectedHost)
+}
+
 func classifyEphemeralContainerAddressPair(recVal, liveVal string) (ephemeralPairClass, string, string) {
 	if rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(recVal, false); ok1 {
 		if lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(liveVal, false); ok2 {
@@ -9616,6 +9647,15 @@ func classifyEphemeralContainerAddressPair(recVal, liveVal string) (ephemeralPai
 			if rk == ephemeralAddrPodName && lk == ephemeralAddrPodName && rg != lg {
 				return ephemeralPairDifferentPodDeployment, rg, lg
 			}
+		}
+		if rk == ephemeralAddrPodName && matchesPodDeploymentBareHostPort(recVal, rg, liveVal) {
+			return ephemeralPairSame, rg, rg
+		}
+		return ephemeralPairNone, "", ""
+	}
+	if lk, lg, _, ok2 := parseEphemeralContainerHostPort(liveVal, false); ok2 {
+		if lk == ephemeralAddrPodName && matchesPodDeploymentBareHostPort(liveVal, lg, recVal) {
+			return ephemeralPairSame, lg, lg
 		}
 		return ephemeralPairNone, "", ""
 	}
@@ -9641,14 +9681,20 @@ func classifyEphemeralContainerAddressPair(recVal, liveVal string) (ephemeralPai
 	}
 	rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(ru.Host, true)
 	lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(lu.Host, true)
-	if !ok1 || !ok2 {
+	if ok1 && ok2 {
+		if rk == lk && rg == lg && rPort == lPort {
+			return ephemeralPairSame, rg, lg
+		}
+		if rk == ephemeralAddrPodName && lk == ephemeralAddrPodName && rg != lg {
+			return ephemeralPairDifferentPodDeployment, rg, lg
+		}
 		return ephemeralPairNone, "", ""
 	}
-	if rk == lk && rg == lg && rPort == lPort {
-		return ephemeralPairSame, rg, lg
+	if ok1 && rk == ephemeralAddrPodName && matchesPodDeploymentBareHostPort(ru.Host, rg, lu.Host) {
+		return ephemeralPairSame, rg, rg
 	}
-	if rk == ephemeralAddrPodName && lk == ephemeralAddrPodName && rg != lg {
-		return ephemeralPairDifferentPodDeployment, rg, lg
+	if ok2 && lk == ephemeralAddrPodName && matchesPodDeploymentBareHostPort(lu.Host, lg, ru.Host) {
+		return ephemeralPairSame, lg, lg
 	}
 	return ephemeralPairNone, "", ""
 }
