@@ -1747,6 +1747,23 @@ func (s *KnownSet) HasAnyInboundFieldValue(val string) bool {
 	return false
 }
 
+// InboundAnyTruncated reports whether any inbound value was dropped at an
+// indexing limit so HasAnyInboundFieldValue fails closed.
+func (s *KnownSet) InboundAnyTruncated() bool {
+	if s == nil {
+		return false
+	}
+	if s.frozen.Load() {
+		return s.frozenInboundAnyTruncated
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return s.frozenInboundAnyTruncated
+	}
+	return s.inboundAnyTruncated
+}
+
 // HasInboundFieldValues reports whether s holds at least one inbound
 // (field name, value) binding.
 func (s *KnownSet) HasInboundFieldValues() bool {

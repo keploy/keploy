@@ -85,6 +85,7 @@ type dynamicMatchCandidate struct {
 	hasNonDateOrTimeDiff    bool
 	hasMarkedNoiseExcuse    bool
 	workloadClaimDiffs      int
+	hasOverlapText          bool
 	unclearField            string
 	unclearReason           string
 }
@@ -2343,7 +2344,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				if judgedSteps == 1 && !cand.queryCursorDiff &&
 					((baseOpts.IndexIncomplete && cand.allUnclearIndexIncomp && (!cand.hasClockMismatch || maxEqual == 0)) ||
 						(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque) ||
-						(!marks.isEmpty() && cand.diffCount == 1 && !cand.hasClockMismatch && cand.equalLeaves == maxEqual)) &&
+						(!marks.isEmpty() && cand.diffCount == 1 && !cand.hasClockMismatch && cand.equalLeaves == maxEqual && !cand.hasOverlapText)) &&
 					!cand.anyLiveBound && !cand.anyEarlierAnswerUnclear &&
 					canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount, sourceELB) &&
 					(dynIx == nil || (len(dynIx.wildBucket(input.method)) == 0 && len(dynIx.segCountBucket(input.method, livePath)) <= len(cands))) {
@@ -3340,6 +3341,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			fits = sameGroup
 		}
 	}
+	if len(fits) > 1 {
+		fits = preferHigherTextOverlapInTopTier(ctx, mockDb, input, live, fits, own, n)
+	}
 
 	member := func(m *models.Mock) bool {
 		if _, ok := candByMock[m]; ok {
@@ -3385,16 +3389,21 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		(n.absentNames != nil || !n.effectiveAbsentBucket(ctx).Empty()) {
 		excAbsentForNoise = excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(picked), n.absentNameOK(), n.effectiveAbsentBucket(ctx))
 	}
+	pickedBodyOversizedOrSkipped := len(input.body) > maxNoiseDetectBodyBytes ||
+		len(recordedBody(picked.Spec.HTTPReq)) > maxNoiseDetectBodyBytes ||
+		isMockBodySkipped(picked, baseOpts.SkippedBodies)
+	if pickedBodyOversizedOrSkipped && n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() {
+		h.emitSkippedBodyLearnNoticeOnce(mockDb, input, 1)
+	}
 	canPersistAppMadeNoise := n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() &&
-		len(excAbsentForNoise) == 0 && !baseOpts.IndexIncomplete
+		len(excAbsentForNoise) == 0 && !baseOpts.IndexIncomplete && !pickedBodyOversizedOrSkipped
 	canPersistNoise := canPersistAppMadeNoise &&
 		!outsideCall && own != nil && own(picked) && !picked.TestModeInfo.Concurrent &&
 		!integrations.InBackground(mockDb, picked.Name) &&
-		len(baseOpts.SkippedBodies) == 0 &&
 		!hasHeaderFallbackDiff(input, live, picked, n)
 	var appMadeLearned map[string][]string
 	if pickedCand, okCand := candByMock[picked]; okCand && canPersistAppMadeNoise {
-		if d := strictNoiseDetectServedDynamicBody(ctx, input, live, picked, n, pickedCand); len(d) > 0 {
+		if d := strictNoiseDetectServedDynamicBody(ctx, input, live, picked, n, baseOpts, pickedCand); len(d) > 0 {
 			appMadeLearned = d
 			claimNoise = mergeReqBodyNoise(claimNoise, d)
 		}
@@ -3453,7 +3462,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	var unclearLearned map[string][]string
 	if isUnclear && canPersistNoise {
 		if pickedCand, okCand := candByMock[picked]; okCand {
-			unclearLearned = learnedNoiseForDynamicUnclearPick(ctx, picked, input, live, pool, chosen, own, mockDb, n, baseOpts, pickedCand)
+			unclearLearned = h.learnedNoiseForDynamicUnclearPick(ctx, picked, input, live, pool, chosen, own, mockDb, n, baseOpts, pickedCand)
 			if len(unclearLearned) > 0 {
 				claimNoise = mergeReqBodyNoise(claimNoise, unclearLearned)
 			}
@@ -4579,6 +4588,7 @@ type dynamicEvalState struct {
 	colMatch                *httpWriteColMatcher
 	hasMarkedNoiseExcuse    bool
 	workloadClaimDiffs      int
+	hasOverlapText          bool
 	unclearField            string
 	unclearReason           string
 	refusalReason           dynRefusalReason
@@ -5795,6 +5805,9 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			s.unclearMayBeAppMade = true
 		}
 		if s.marks.allowsDiff(fieldPath, recVal, liveVal) {
+			if s.nestedJSONDepth > 0 || isLearnProseFreeText(recVal) || isLearnProseFreeText(liveVal) || isJSONContainerString(recVal) || isJSONContainerString(liveVal) {
+				s.hasOverlapText = true
+			}
 			if isDateOrTimestampLikePair(recVal, liveVal) {
 				if same, _ := sameClockDistanceStrict(fieldPath, recVal, liveVal, opts); !same {
 					s.hasClockMismatch = true
@@ -5901,6 +5914,9 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			return true
 		}
 		if s.marks.allowsDiff(fieldPath, recVal, liveVal) {
+			if s.nestedJSONDepth > 0 || isLearnProseFreeText(recVal) || isLearnProseFreeText(liveVal) || isJSONContainerString(recVal) || isJSONContainerString(liveVal) {
+				s.hasOverlapText = true
+			}
 			if isDateOrTimestampLikePair(recVal, liveVal) {
 				if same, _ := sameClockDistanceStrict(fieldPath, recVal, liveVal, opts); !same {
 					s.hasClockMismatch = true
@@ -6328,6 +6344,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		hasNonDateOrTimeDiff:    st.hasNonDateOrTimeDiff,
 		hasMarkedNoiseExcuse:    st.hasMarkedNoiseExcuse,
 		workloadClaimDiffs:      st.workloadClaimDiffs,
+		hasOverlapText:          st.hasOverlapText,
 		unclearField:            st.unclearField,
 		unclearReason:           st.unclearReason,
 	}, dynJudgeResult{kind: kind}
@@ -8569,6 +8586,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		snapClockMismatch := s.hasClockMismatch
 		snapNonDateOrTime := s.hasNonDateOrTimeDiff
 		snapMarkedExcuse := s.hasMarkedNoiseExcuse
+		snapOverlapText := s.hasOverlapText
 		snapUnclearField := s.unclearField
 		snapUnclearReason := s.unclearReason
 		snapRefusalReason := s.refusalReason
@@ -8634,6 +8652,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		s.hasClockMismatch = snapClockMismatch
 		s.hasNonDateOrTimeDiff = snapNonDateOrTime
 		s.hasMarkedNoiseExcuse = snapMarkedExcuse
+		s.hasOverlapText = snapOverlapText
 		s.unclearField = snapUnclearField
 		s.unclearReason = snapUnclearReason
 		s.refusalReason = snapRefusalReason
@@ -9391,6 +9410,7 @@ func (s *dynamicEvalState) scanUnclearTextForURLsAndEchoes(prefix, recText, live
 		!isPHCPasswordHash(recText) {
 		s.addEchoOnlyPair(recText, liveText)
 	}
+	s.hasOverlapText = true
 	s.noteUnclear(prefix, reason)
 	s.addField(prefix, "unclear")
 	return true

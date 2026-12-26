@@ -104,6 +104,15 @@ type HTTP struct {
 	// implement integrations.HeaderPreferencePairStore (when it does, the per-set
 	// flag lives on models.HeaderPreferencePairs and resets on ResetForReplaySession).
 	outsideFallbackOnce atomic.Bool
+	// routeFieldIx caches hashed per-route scalar and prose word indexes used
+	// by --mock-noise-detection learning so large routes (5,000+ recordings) do
+	// not rebuild O(N) on every request.
+	routeFieldIx sameRouteFieldIndexCache
+	// Fallback per-handler notice deduplicators when mockDb does not implement
+	// integrations.HeaderPreferencePairStore.
+	skippedBodyLearnOnce  atomic.Bool
+	inboundTruncLearnOnce atomic.Bool
+	giantCohortLearnOnce  atomic.Bool
 	// verify is the exact view's verify mode of this handler's own reads
 	// (verifying): nil follows the process's (integrations.ExactViewVerify),
 	// what every handler the proxy makes does; a row gives a handler its

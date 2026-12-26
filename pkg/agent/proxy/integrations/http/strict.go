@@ -692,7 +692,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					}
 				}
 				if n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() && !n.noiseEngine.StrictEnabled() {
-					if valFits, valMatchFn, valErr := strictNoiseDetectValueFits(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks); valErr != nil {
+					if valFits, valMatchFn, valErr := h.strictNoiseDetectValueFits(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks); valErr != nil {
 						return nil, nil, false, valErr
 					} else if len(valFits) > 0 {
 						served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, valFits, ownedBy(ctx), mockDb, n, statefulMocks, valMatchFn)
@@ -1006,6 +1006,9 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 						}
 					}
 				}
+				if len(sameGroup) > 1 && hasBodyNoiseMarksInFits(sameGroup, n) {
+					sameGroup = preferHigherTextOverlapInTopTier(ctx, mockDb, input, live, sameGroup, own, n)
+				}
 				member := func(m *models.Mock) bool {
 					return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) && strictFitsMock(ctx, input, live, m, n)
 				}
@@ -1038,6 +1041,9 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 			}
 		}
 	} else {
+		if !uniformPlain && len(fits) > 1 && hasBodyNoiseMarksInFits(fits, n) {
+			fits = preferHigherTextOverlapInTopTier(ctx, mockDb, input, live, fits, own, n)
+		}
 		member := func(m *models.Mock) bool {
 			return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
 		}
