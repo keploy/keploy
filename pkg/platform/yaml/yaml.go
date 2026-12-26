@@ -366,7 +366,8 @@ func replaceRecordingFile(ctx context.Context, logger *zap.Logger, root, path, f
 	}()
 
 	cw := &ctxWriter{ctx: ctx, writer: tmpFile}
-	if err = write(cw); err != nil {
+	pw := &pacingWriter{f: tmpFile, w: cw}
+	if err = write(pw); err != nil {
 		_ = tmpFile.Close()
 		if err == ctx.Err() {
 			return nil // Ignore context cancellation error
@@ -380,6 +381,7 @@ func replaceRecordingFile(ctx context.Context, logger *zap.Logger, root, path, f
 		_ = tmpFile.Close()
 		return err
 	}
+	dropStreamOutputPages(tmpFile, pw.written)
 	if err = tmpFile.Close(); err != nil {
 		return err
 	}
@@ -422,6 +424,22 @@ var newReplaceTemp = createTempFile
 // the mode of a file that is new.
 func createTempFile(root, dir, fileName string, perm os.FileMode) (*os.File, error) {
 	return CreateTempInRecording(root, dir, fileName+".*.tmp", perm)
+}
+
+type pacingWriter struct {
+	f        *os.File
+	w        io.Writer
+	written  int64
+	pacedOff int64
+}
+
+func (p *pacingWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	p.written += int64(n)
+	if n > 0 {
+		paceStreamOutputFile(p.f, p.written, &p.pacedOff)
+	}
+	return n, err
 }
 
 // ReplaceFile puts src in place of dst. A rename atomically replaces an

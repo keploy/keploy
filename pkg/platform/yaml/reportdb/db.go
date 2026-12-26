@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -24,9 +25,10 @@ import (
 )
 
 type TestReport struct {
-	tests  map[string]map[string][]models.TestResult
-	m      sync.Mutex
-	Logger *zap.Logger
+	tests        map[string]map[string]*resultBucket
+	spillEnabled map[string]map[string]bool
+	m            sync.Mutex
+	Logger       *zap.Logger
 	// Path is the reports folder, <keploy>/reports. Its files are read and
 	// written inside the recording, the folder Path is in (recording), not
 	// inside Path: a reports folder that a cloned repository carries as a link
@@ -38,6 +40,15 @@ type TestReport struct {
 	// report from disk. Zero falls back to DefaultMaxItemBytes (128 MiB).
 	// Env var KEPLOY_REPORT_MAX_ITEM_BYTES takes precedence when set.
 	MaxItemBytes int64
+	// SpillThresholdBytes optionally overrides the per-set unique body-byte
+	// threshold above which TestResult bodies offload to an unlinked temp file
+	// in os.TempDir() ($TMPDIR). Zero falls back to DefaultSpillThresholdBytes
+	// (64 MiB); negative disables spilling.
+	SpillThresholdBytes int64
+
+	// Unexported test hooks for deterministic spill write-failure testing.
+	maxSpillFileBytes int64
+	writeSpillHook    func(off int64, n int) error
 }
 
 func New(logger *zap.Logger, reportPath string) *TestReport {
@@ -46,7 +57,7 @@ func New(logger *zap.Logger, reportPath string) *TestReport {
 
 func NewWithFormat(logger *zap.Logger, reportPath string, format yaml.Format) *TestReport {
 	return &TestReport{
-		tests:  make(map[string]map[string][]models.TestResult),
+		tests:  make(map[string]map[string]*resultBucket),
 		m:      sync.Mutex{},
 		Logger: logger,
 		Path:   reportPath,
@@ -59,17 +70,38 @@ func (fe *TestReport) ClearTestCaseResults(_ context.Context, testRunID string, 
 	defer fe.m.Unlock()
 
 	if testRunID == "" && testSetID == "" {
-		clear(fe.tests)
+		for runID, sets := range fe.tests {
+			for _, bucket := range sets {
+				_ = bucket.close(fe.Logger)
+			}
+			delete(fe.tests, runID)
+		}
+		clear(fe.spillEnabled)
 		return
 	}
 	if testSetID == "" {
-		delete(fe.tests, testRunID)
+		if sets, ok := fe.tests[testRunID]; ok {
+			for _, bucket := range sets {
+				_ = bucket.close(fe.Logger)
+			}
+			delete(fe.tests, testRunID)
+		}
+		delete(fe.spillEnabled, testRunID)
 		return
 	}
 	if sets, ok := fe.tests[testRunID]; ok {
-		delete(sets, testSetID)
+		if bucket, exists := sets[testSetID]; exists {
+			_ = bucket.close(fe.Logger)
+			delete(sets, testSetID)
+		}
 		if len(sets) == 0 {
 			delete(fe.tests, testRunID)
+		}
+	}
+	if sets, ok := fe.spillEnabled[testRunID]; ok {
+		delete(sets, testSetID)
+		if len(sets) == 0 {
+			delete(fe.spillEnabled, testRunID)
 		}
 	}
 }
@@ -92,32 +124,45 @@ func (fe *TestReport) GetAllTestRunIDs(ctx context.Context) ([]string, error) {
 
 func (fe *TestReport) InsertTestCaseResult(_ context.Context, testRunID string, testSetID string, result *models.TestResult) error {
 	fe.m.Lock()
-	defer fe.m.Unlock()
-
-	testSet := fe.tests[testRunID]
-	if testSet == nil {
-		testSet = make(map[string][]models.TestResult)
-		testSet[testSetID] = []models.TestResult{*result}
-	} else {
-		testSet[testSetID] = append(testSet[testSetID], *result)
+	allowStartSpill := fe.isResultSpillEnabledLocked(testRunID, testSetID)
+	bucket := fe.ensureBucketLocked(testRunID, testSetID)
+	freedLargeSpill := bucket.append(result, fe.effectiveSpillThresholdBytes(), allowStartSpill, fe.Path, fe.spillWriteOptions(), fe.Logger)
+	fe.m.Unlock()
+	if freedLargeSpill {
+		debug.FreeOSMemory()
 	}
-	fe.tests[testRunID] = testSet
 	return nil
 }
 
-func (fe *TestReport) GetTestCaseResults(_ context.Context, testRunID string, testSetID string) ([]models.TestResult, error) {
+func (fe *TestReport) GetTestCaseResults(ctx context.Context, testRunID string, testSetID string) ([]models.TestResult, error) {
 	fe.m.Lock()
-	defer fe.m.Unlock()
-
 	testRun, ok := fe.tests[testRunID]
 	if !ok {
+		fe.m.Unlock()
 		return []models.TestResult{}, fmt.Errorf("%s found no test results for test report with id: %s", utils.Emoji, testRunID)
 	}
-	testSetResults, ok := testRun[testSetID]
+	bucket, ok := testRun[testSetID]
 	if !ok {
+		fe.m.Unlock()
 		return []models.TestResult{}, fmt.Errorf("%s found no test results for test set with id: %s", utils.Emoji, testSetID)
 	}
-	return testSetResults, nil
+	if !bucket.spilled() {
+		res := bucket.mem
+		fe.m.Unlock()
+		return res, nil
+	}
+	snap := bucket.snapshot(fe.Logger)
+	fe.m.Unlock()
+	defer snap.release()
+
+	out := make([]models.TestResult, 0, len(snap.mem))
+	if err := snap.rangeRows(context.WithoutCancel(ctx), false, func(r *models.TestResult) error {
+		out = append(out, *r)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // GetReport reads a test-set report from disk by streaming it item-by-item,
@@ -162,12 +207,26 @@ func (fe *TestReport) InsertReport(ctx context.Context, testRunID string, testSe
 	// Stream the report head and each TestResult one at a time through
 	// WriteRecordingFileStreamF so a large set never materializes the full
 	// YAML node tree or full marshaled byte buffer in memory at once.
+	// When testReport.Tests is nil and this store holds results for the set
+	// (including spilled sets), stream directly from the bucket one row at a
+	// time without materializing []models.TestResult.
 	err := yaml.WriteRecordingFileStreamF(ctx, fe.Logger, fe.recording(), reportPath, testReport.Name, fe.Format, func(w io.Writer) error {
+		if testReport.Tests == nil && testReport.Status != string(models.TestStatusRunning) {
+			if snap, ok := fe.snapshotNonEmptyBucket(testRunID, testSetID); ok {
+				defer snap.release()
+				return writeReportStreamFromBucket(ctx, w, fe.Format, testReport, snap)
+			}
+		} else if lease := spillLeaseFromContext(ctx); lease != nil {
+			return writeReportStreamWithLease(ctx, w, fe.Format, testReport, lease)
+		}
 		return writeReportStream(ctx, w, fe.Format, testReport)
 	})
 	if err != nil {
 		utils.LogError(fe.Logger, err, "failed to write the report", zap.String("session", filepath.Base(reportPath)))
 		return err
+	}
+	if testReport.Tests != nil {
+		fe.syncBucketVerdicts(testRunID, testSetID, testReport.Tests)
 	}
 	return nil
 }
@@ -286,40 +345,38 @@ func writeReportStreamJSON(ctx context.Context, w io.Writer, head *models.TestRe
 	if _, err := io.WriteString(w, "  \"tests\": [\n"); err != nil {
 		return err
 	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetIndent("    ", "  ")
+	var compactBuf bytes.Buffer
+	enc := json.NewEncoder(&compactBuf)
+	var outBuf []byte
 	const maxRetainedJSONBuf = 1 << 20
 	for i := range tests {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		item := sanitizeTestForYAML(tests[i])
-		buf.Reset()
-		buf.WriteString("    ")
+		compactBuf.Reset()
 		if merr := enc.Encode(&item); merr != nil {
 			return fmt.Errorf("%s failed to marshal report document. error: %s", utils.Emoji, merr.Error())
 		}
-		b := buf.Bytes()
-		if len(b) > 0 && b[len(b)-1] == '\n' {
-			b = b[:len(b)-1]
+		raw := compactBuf.Bytes()
+		if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+			raw = raw[:len(raw)-1]
 		}
-		if _, werr := w.Write(b); werr != nil {
+		outBuf = appendIndentedJSON(outBuf[:0], raw, "    ", "  ")
+		if i+1 < len(tests) {
+			outBuf = append(outBuf, ',', '\n')
+		} else {
+			outBuf = append(outBuf, '\n')
+		}
+		if _, werr := w.Write(outBuf); werr != nil {
 			return werr
 		}
-		if i+1 < len(tests) {
-			if _, werr := io.WriteString(w, ",\n"); werr != nil {
-				return werr
-			}
-		} else {
-			if _, werr := io.WriteString(w, "\n"); werr != nil {
-				return werr
-			}
+		if compactBuf.Cap() > maxRetainedJSONBuf {
+			compactBuf = bytes.Buffer{}
+			enc = json.NewEncoder(&compactBuf)
 		}
-		if buf.Cap() > maxRetainedJSONBuf {
-			buf = bytes.Buffer{}
-			enc = json.NewEncoder(&buf)
-			enc.SetIndent("    ", "  ")
+		if cap(outBuf) > maxRetainedJSONBuf {
+			outBuf = nil
 		}
 	}
 	if _, err := io.WriteString(w, "  ],\n"); err != nil {

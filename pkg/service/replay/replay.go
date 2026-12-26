@@ -1045,6 +1045,18 @@ func (r *Replayer) isK8sPlatformReplay() bool {
 	return os.Getenv("KUBERNETES_SERVICE_HOST") != ""
 }
 
+// canStreamSpilledResults reports whether RunTestSet can spill judged bodies
+// during the loop and stream them into InsertReport without ever reading the
+// whole set back into Go heap. Only the default *Hooks with --json off
+// qualifies; custom hooks and --json stdout output read the full slice back
+// and therefore stay resident (identical to main).
+func (r *Replayer) canStreamSpilledResults() bool {
+	if _, defaultHooks := r.hookImpl.(*Hooks); !defaultHooks {
+		return false
+	}
+	return r.config == nil || !r.config.JSONOutput
+}
+
 // out is the run's console (Replayer.console), io.Discard when none is set:
 // every line the replayer prints for a person (each test's pass or failure,
 // a failure's diff, the summaries) goes there, so one built with defaults
@@ -1558,6 +1570,13 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	// canonical declaration.
 	r.testRunTestSets = testSets
 	r.testRunID = testRunID
+	startedTestSets := make([]string, 0, len(testSets))
+	defer func() {
+		clearCtx := context.WithoutCancel(ctx)
+		for _, ts := range startedTestSets {
+			r.reportDB.ClearTestCaseResults(clearCtx, testRunID, ts)
+		}
+	}()
 	r.firstRun = true
 	r.keptAppWaited = false
 	r.clearKeptAppNeverReady()
@@ -1574,6 +1593,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	// set by its place (noSetFollows).
 	lastRuns := r.lastSetThatRuns(ctx, testSets)
 	for i, testSet := range testSets {
+		startedTestSets = append(startedTestSets, testSet)
 		var backupCreated bool
 		testSetResult = false
 
@@ -1801,23 +1821,157 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				break
 			}
 
-			tcResults, err := r.reportDB.GetTestCaseResults(ctx, testRunID, testSet)
-			if err != nil {
+			var (
+				failedTcIDs      []string
+				passedTcIDs      []string
+				mustPassDelete   []string
+				mustPassRefused  []string
+				hasCallUnmatched bool
+				verdictErr       error
+			)
+			if !r.config.Test.MustPass {
+				if vr, ok := r.reportDB.(TestCaseVerdictIDsReader); ok {
+					if cu, hasCU := r.reportDB.(TestCaseCallUnmatchedReader); hasCU {
+						failedTcIDs, passedTcIDs, verdictErr = vr.GetTestCaseVerdictIDs(ctx, testRunID, testSet)
+						if verdictErr == nil {
+							hasCallUnmatched, verdictErr = cu.HasCallUnmatchedFailure(ctx, testRunID, testSet)
+						}
+					} else if rr, ok := r.reportDB.(TestCaseResultRanger); ok {
+						verdictErr = rr.RangeTestCaseResults(ctx, testRunID, testSet, func(res *models.TestResult) error {
+							switch res.Status {
+							case models.TestStatusFailed:
+								failedTcIDs = append(failedTcIDs, res.TestCaseID)
+								if slices.Contains(res.FailureInfo.Category, models.CallUnmatched) {
+									hasCallUnmatched = true
+								}
+							case models.TestStatusPassed:
+								passedTcIDs = append(passedTcIDs, res.TestCaseID)
+							}
+							return nil
+						})
+					} else {
+						var tcResults []models.TestResult
+						tcResults, verdictErr = r.reportDB.GetTestCaseResults(ctx, testRunID, testSet)
+						if verdictErr == nil {
+							failedTcIDs = getFailedTCs(tcResults)
+							passedTcIDs = getPassedTCs(tcResults)
+							for _, tc := range tcResults {
+								if tc.Status == models.TestStatusFailed && slices.Contains(tc.FailureInfo.Category, models.CallUnmatched) {
+									hasCallUnmatched = true
+									break
+								}
+							}
+						}
+					}
+				} else if rr, ok := r.reportDB.(TestCaseResultRanger); ok {
+					verdictErr = rr.RangeTestCaseResults(ctx, testRunID, testSet, func(res *models.TestResult) error {
+						switch res.Status {
+						case models.TestStatusFailed:
+							failedTcIDs = append(failedTcIDs, res.TestCaseID)
+							if slices.Contains(res.FailureInfo.Category, models.CallUnmatched) {
+								hasCallUnmatched = true
+							}
+						case models.TestStatusPassed:
+							passedTcIDs = append(passedTcIDs, res.TestCaseID)
+						}
+						return nil
+					})
+				} else {
+					var tcResults []models.TestResult
+					tcResults, verdictErr = r.reportDB.GetTestCaseResults(ctx, testRunID, testSet)
+					if verdictErr == nil {
+						failedTcIDs = getFailedTCs(tcResults)
+						passedTcIDs = getPassedTCs(tcResults)
+						for _, tc := range tcResults {
+							if tc.Status == models.TestStatusFailed && slices.Contains(tc.FailureInfo.Category, models.CallUnmatched) {
+								hasCallUnmatched = true
+								break
+							}
+						}
+					}
+				}
+			} else {
+				if mpr, ok := r.reportDB.(TestCaseMustPassVerdictsReader); ok {
+					if cu, hasCU := r.reportDB.(TestCaseCallUnmatchedReader); hasCU {
+						failedTcIDs, passedTcIDs, mustPassDelete, mustPassRefused, verdictErr = mpr.GetTestCaseMustPassVerdicts(ctx, testRunID, testSet)
+						if verdictErr == nil {
+							hasCallUnmatched, verdictErr = cu.HasCallUnmatchedFailure(ctx, testRunID, testSet)
+						}
+					} else if rr, ok := r.reportDB.(TestCaseResultRanger); ok {
+						verdictErr = rr.RangeTestCaseResults(ctx, testRunID, testSet, func(res *models.TestResult) error {
+							switch res.Status {
+							case models.TestStatusFailed:
+								failedTcIDs = append(failedTcIDs, res.TestCaseID)
+								if slices.Contains(res.FailureInfo.Category, models.CallUnmatched) {
+									hasCallUnmatched = true
+								}
+								if refusedUnsent(*res) || notFoundUnsent(*res) {
+									mustPassRefused = append(mustPassRefused, res.TestCaseID)
+								} else {
+									mustPassDelete = append(mustPassDelete, res.TestCaseID)
+								}
+							case models.TestStatusPassed:
+								passedTcIDs = append(passedTcIDs, res.TestCaseID)
+							}
+							return nil
+						})
+					} else {
+						var tcResults []models.TestResult
+						tcResults, verdictErr = r.reportDB.GetTestCaseResults(ctx, testRunID, testSet)
+						if verdictErr == nil {
+							failedTcIDs = getFailedTCs(tcResults)
+							passedTcIDs = getPassedTCs(tcResults)
+							mustPassDelete, mustPassRefused = mustPassDeletions(tcResults)
+							for _, tc := range tcResults {
+								if tc.Status == models.TestStatusFailed && slices.Contains(tc.FailureInfo.Category, models.CallUnmatched) {
+									hasCallUnmatched = true
+									break
+								}
+							}
+						}
+					}
+				} else if rr, ok := r.reportDB.(TestCaseResultRanger); ok {
+					verdictErr = rr.RangeTestCaseResults(ctx, testRunID, testSet, func(res *models.TestResult) error {
+						switch res.Status {
+						case models.TestStatusFailed:
+							failedTcIDs = append(failedTcIDs, res.TestCaseID)
+							if slices.Contains(res.FailureInfo.Category, models.CallUnmatched) {
+								hasCallUnmatched = true
+							}
+							if refusedUnsent(*res) || notFoundUnsent(*res) {
+								mustPassRefused = append(mustPassRefused, res.TestCaseID)
+							} else {
+								mustPassDelete = append(mustPassDelete, res.TestCaseID)
+							}
+						case models.TestStatusPassed:
+							passedTcIDs = append(passedTcIDs, res.TestCaseID)
+						}
+						return nil
+					})
+				} else {
+					var tcResults []models.TestResult
+					tcResults, verdictErr = r.reportDB.GetTestCaseResults(ctx, testRunID, testSet)
+					if verdictErr == nil {
+						failedTcIDs = getFailedTCs(tcResults)
+						passedTcIDs = getPassedTCs(tcResults)
+						mustPassDelete, mustPassRefused = mustPassDeletions(tcResults)
+						for _, tc := range tcResults {
+							if tc.Status == models.TestStatusFailed && slices.Contains(tc.FailureInfo.Category, models.CallUnmatched) {
+								hasCallUnmatched = true
+								break
+							}
+						}
+					}
+				}
+			}
+			if verdictErr != nil {
 				if r.saysResultsUnread(testSetStatus, testSet) {
-					utils.LogError(r.logger, err, "failed to get testcase results")
+					utils.LogError(r.logger, verdictErr, "failed to get testcase results")
 				}
 				break
 			}
-			failedTcIDs := getFailedTCs(tcResults)
 			r.failedTCsBySetID[testSet] = failedTcIDs
-			r.passedTCsBySetID[testSet] = getPassedTCs(tcResults)
-			hasCallUnmatched := false
-			for _, tc := range tcResults {
-				if tc.Status == models.TestStatusFailed && slices.Contains(tc.FailureInfo.Category, models.CallUnmatched) {
-					hasCallUnmatched = true
-					break
-				}
-			}
+			r.passedTCsBySetID[testSet] = passedTcIDs
 			callUnmatchedBySetID[testSet] = hasCallUnmatched
 
 			// checking for flakiness when --must-pass flag is not set
@@ -1887,7 +2041,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			// A test case refused when its set loaded, or selected and not
 			// on disk, was never sent, so there is nothing to remove it
 			// for: it is kept, and said.
-			failedTcIDs, refusedTcIDs := mustPassDeletions(tcResults)
+			failedTcIDs, refusedTcIDs := mustPassDelete, mustPassRefused
 			if len(refusedTcIDs) > 0 && !keptRefused {
 				keptRefused = true
 				r.logger.Warn("--must-pass keeps the test cases refused when their test set loaded, or selected and not in it: they were never sent, so they are not removed, and the set fails until they are mended",
@@ -2082,18 +2236,6 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		// non-payload failed-test mock block uses neutral wording pointing to
 		// each test's response diff.
 		if !verifiedNothing {
-			failedTests := make(map[[2]string]bool)
-			for setID, ids := range r.failedTCsBySetID {
-				for _, id := range ids {
-					failedTests[[2]string{setID, id}] = true
-				}
-			}
-			passedTests := make(map[[2]string]bool)
-			for setID, ids := range r.passedTCsBySetID {
-				for _, id := range ids {
-					passedTests[[2]string{setID, id}] = true
-				}
-			}
 			anyCallUnmatched := false
 			for _, had := range callUnmatchedBySetID {
 				if had {
@@ -2101,52 +2243,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 					break
 				}
 			}
-			mocksFailTests := r.mocksCanFailTests() || anyCallUnmatched
-			failedRows, tableUnmatched, mappingOnly := partitionRunMismatches(
-				r.mockMismatchFailures.GetFailures(),
-				failedTests,
-				testRunResult,
-				r.config.DisableMapping,
-				mocksFailTests,
-			)
-			if len(failedRows) > 0 {
-				msg := "Failed tests also made outgoing calls that did not match the recorded mocks (see each test's response diff for why it failed)."
-				if mocksFailTests {
-					msg = "Some testsets failed due to mock differences."
-				}
-				r.logger.Info(msg,
-					zap.String("test_sets", joinSortedTestSets(failedRows)),
-					zap.String("next_step", failedMismatchNextStepFor(failedRows, r.isK8sPlatformReplay())))
-				r.mockMismatchFailures.PrintFailuresTableRows(r.console, failedRows)
-			}
-			unmadeRows := filterUnmadeNotCoveredByDrifted(r.mockMismatchFailures.GetUnmadeOutgoingCalls(), tableUnmatched)
-			if len(unmadeRows) > 0 {
-				tableUnmatched = append(tableUnmatched, unmadeRows...)
-			}
-			if len(tableUnmatched) > 0 {
-				warnMsg := outgoingDiffTableWarnMessage(tableUnmatched, passedTests, testRunResult, failedTestCount)
-				warnFields := []zap.Field{
-					zap.String("test_sets", joinSortedTestSets(tableUnmatched)),
-					zap.String("next_step", "Review the outgoing call diffs table below. Add drifting dynamic fields as noise (test.globalNoise), or re-record the test-set with 'keploy record' if the request structure changed."),
-				}
-				if len(unmadeRows) > 0 {
-					warnFields = append(warnFields, zap.Strings("unmade_calls", unmadeCallDescriptions(unmadeRows)))
-				}
-				r.logger.Warn(warnMsg, warnFields...)
-				r.printOutgoingDiffTable(tableUnmatched)
-			}
-			if len(mappingOnly) > 0 {
-				if len(tableUnmatched) == 0 {
-					mapMsg := "Tests passed, but some recorded mock mappings diverged."
-					if !testRunResult {
-						mapMsg = "Some recorded mock mappings diverged."
-					}
-					r.logger.Warn(mapMsg,
-						zap.String("test_sets", joinSortedTestSets(mappingOnly)),
-						zap.String("next_step", "Review the mock mapping differences below, or re-record the test-set with 'keploy record' if the outgoing calls changed."))
-				}
-				r.mockMismatchFailures.PrintMappingDiffs(r.console, mappingOnly)
-			}
+			r.emitRunMismatches(testRunResult, failedTestCount, anyCallUnmatched)
 		}
 		coverageData := models.TestCoverage{}
 		var err error
@@ -2198,6 +2295,73 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		utils.SetExitCodeOnce(errCode)
 	}
 	return runErr
+}
+
+// emitRunMismatches prints the end-of-run mock mismatch tables and mapping
+// divergence notes, including omission footers whenever failures were dropped
+// due to the in-memory store limits.
+func (r *Replayer) emitRunMismatches(testRunResult bool, failedTestCount int, anyCallUnmatched bool) {
+	failedTests := make(map[[2]string]bool)
+	for setID, ids := range r.failedTCsBySetID {
+		for _, id := range ids {
+			failedTests[[2]string{setID, id}] = true
+		}
+	}
+	passedTests := make(map[[2]string]bool)
+	for setID, ids := range r.passedTCsBySetID {
+		for _, id := range ids {
+			passedTests[[2]string{setID, id}] = true
+		}
+	}
+	mocksFailTests := r.mocksCanFailTests() || anyCallUnmatched
+	failedRows, tableUnmatched, mappingOnly := partitionRunMismatches(
+		r.mockMismatchFailures.GetFailures(),
+		failedTests,
+		testRunResult,
+		r.config.DisableMapping,
+		mocksFailTests,
+	)
+	if len(failedRows) > 0 {
+		msg := "Failed tests also made outgoing calls that did not match the recorded mocks (see each test's response diff for why it failed)."
+		if mocksFailTests {
+			msg = "Some testsets failed due to mock differences."
+		}
+		testSets := joinSortedTestSets(failedRows)
+		r.logger.Info(msg,
+			zap.String("test_sets", testSets),
+			zap.String("next_step", failedMismatchNextStepFor(failedRows, r.isK8sPlatformReplay())),
+		)
+		r.mockMismatchFailures.PrintFailuresTableRows(r.console, failedRows)
+	}
+	unmadeRows := filterUnmadeNotCoveredByDrifted(r.mockMismatchFailures.GetUnmadeOutgoingCalls(), tableUnmatched)
+	if len(unmadeRows) > 0 {
+		tableUnmatched = append(tableUnmatched, unmadeRows...)
+	}
+	if len(tableUnmatched) > 0 {
+		warnMsg := outgoingDiffTableWarnMessage(tableUnmatched, passedTests, testRunResult, failedTestCount)
+		warnFields := []zap.Field{
+			zap.String("test_sets", joinSortedTestSets(tableUnmatched)),
+			zap.String("next_step", "Review the outgoing call diffs table below. Add drifting dynamic fields as noise (test.globalNoise), or re-record the test-set with 'keploy record' if the request structure changed."),
+		}
+		if len(unmadeRows) > 0 {
+			warnFields = append(warnFields, zap.Strings("unmade_calls", unmadeCallDescriptions(unmadeRows)))
+		}
+		r.logger.Warn(warnMsg, warnFields...)
+		r.printOutgoingDiffTable(tableUnmatched)
+	}
+	if len(mappingOnly) > 0 {
+		if len(tableUnmatched) == 0 {
+			mapMsg := "Tests passed, but some recorded mock mappings diverged."
+			if !testRunResult {
+				mapMsg = "Some recorded mock mappings diverged."
+			}
+			r.logger.Warn(mapMsg,
+				zap.String("test_sets", joinSortedTestSets(mappingOnly)),
+				zap.String("next_step", "Review the mock mapping differences below, or re-record the test-set with 'keploy record' if the outgoing calls changed."),
+			)
+		}
+		r.mockMismatchFailures.PrintMappingDiffs(r.console, mappingOnly)
+	}
 }
 
 // replayRunOutcome decides how a replay run reports itself: the process exit
@@ -2620,6 +2784,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// this hook (k8s-proxy's in-Pod driver) settles and retires cases from it.
 	settledVerdicts := make(map[string]settledVerdict)
 	reported := make(map[string]bool)
+	_, hasVerdictReporter := r.hookImpl.(TestCaseReporter)
 	// reportVerdict hands one case's verdict to the reporter and remembers it
 	// was sent, so the drain below does not send it twice.
 	//
@@ -2643,10 +2808,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 	}
 	recordVerdict := func(tc *models.TestCase, res *models.TestResult) {
-		if tc == nil || res == nil || tc.Name == "" {
+		if !hasVerdictReporter || tc == nil || res == nil || tc.Name == "" {
 			return
 		}
-		settledVerdicts[tc.Name] = settledVerdict{tc: tc, result: res}
 		// REPORTED AS IT SETTLES, in test order, on a live context.
 		//
 		// Collecting every verdict and draining them from the defer meant the
@@ -2662,7 +2826,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// to the drain, which sends one verdict per case.
 		if !r.config.RetryPassing {
 			reportVerdict(runTestSetCtx, tc, res)
+			return
 		}
+		settledVerdicts[tc.Name] = settledVerdict{tc: tc, result: res}
 	}
 	defer func() {
 		// WHAT THE RUN DID NOT ALREADY REPORT. Under RetryPassing that is every
@@ -2736,6 +2902,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// Clear previous set's calls before any early-return noteSetEnd path
 	// (NO_TESTS_TO_RUN, wholeSetIgnored, failSetUnrun) can fire.
 	r.setCalls.reset()
+	if r.canStreamSpilledResults() {
+		if _, canShallow := r.reportDB.(TestCaseResultShallowReader); canShallow {
+			if enabler, ok := r.reportDB.(interface{ EnableResultSpill(string, string) }); ok {
+				enabler.EnableResultSpill(testRunID, testSetID)
+			}
+		}
+	}
 
 	testCases, err := r.testDB.GetTestCases(runTestSetCtx, testSetID)
 	if err != nil {
@@ -4550,8 +4723,25 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 	// finalTestCaseResults is each test's last judged row, in the order the
 	// loop first judged the tests: ranging a map of them wrote a report's tests
-	// in an order that changed on every run.
-	finalTestCaseResults := newJudgedRows()
+	// in an order that changed on every run. Only when RunTestSet can stream
+	// shallow results into InsertReport (default *Hooks with --json off) do we
+	// stage judged rows in reportDB so heavy bodies offload to disk; custom
+	// hooks, --json, and interface-only ReportDB wrappers do not opt into
+	// spilling so rows stay resident.
+	var resultStager TestCaseResultStager
+	var useResultStager bool
+	if r.canStreamSpilledResults() {
+		if stager, ok := r.reportDB.(TestCaseResultStager); ok {
+			if _, canShallow := r.reportDB.(TestCaseResultShallowReader); canShallow {
+				resultStager = stager
+				useResultStager = true
+			}
+		}
+	}
+	var finalTestCaseResults *judgedRows
+	if !useResultStager {
+		finalTestCaseResults = newJudgedRows()
+	}
 	uncertainCountByTest := make(map[string]int)
 	// insertNow writes a row the test loop writes at once (IGNORED, no
 	// answer, an internal error). A test an earlier RetryPassing cycle judged
@@ -4559,7 +4749,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// leaves the map, so the store holds the test's rows in the order its
 	// cycles ran and its last row is its last cycle's.
 	insertNow := func(name string, res *models.TestResult) error {
-		if earlier := finalTestCaseResults.take(name); earlier != nil {
+		if useResultStager {
+			if err := resultStager.TakeStagedTestCaseResult(runTestSetCtx, testRunID, testSetID, name); err != nil {
+				return err
+			}
+			r.inProcess.commitStaged(testRunID, testSetID, name)
+		} else if earlier := finalTestCaseResults.take(name); earlier != nil {
 			if err := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, earlier); err != nil {
 				return err
 			}
@@ -5887,7 +6082,17 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					if testStatus == models.TestStatusObsolete {
 						testCaseResult.FailureInfo.MappingStale = mappingStaleReason
 					}
-					finalTestCaseResults.put(testCase.Name, testCaseResult)
+					if useResultStager {
+						if stageErr := resultStager.StageJudgedTestCaseResult(runTestSetCtx, testRunID, testSetID, testCaseResult); stageErr != nil {
+							utils.LogError(r.logger, stageErr, "failed to stage final test case result")
+							internalFailure = fmt.Errorf("failed to stage final test case result: %w", stageErr)
+							testSetStatus = models.TestSetStatusInternalErr
+						} else {
+							r.inProcess.keepStaged(testRunID, testSetID, testCaseResult)
+						}
+					} else {
+						finalTestCaseResults.put(testCase.Name, testCaseResult)
+					}
 					recordVerdict(testCase, testCaseResult)
 				} else {
 					utils.LogError(r.logger, nil, "test case result is nil")
@@ -5959,18 +6164,38 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		testsToRun = nextTestsToRun
 		r.logger.Info("Retrying passing test cases to validate mock consistency", zap.Int("replay", replay+1), zap.Int("remaining_tests", len(testsToRun)))
 	}
-	finalRows := finalTestCaseResults.inRunOrder()
-	runOrder.sortPtrs(finalRows)
-	for _, tcResult := range finalRows {
+	if useResultStager {
 		insertStart := time.Now()
-		err := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, tcResult)
+		var err error
+		if orderedStager, ok := resultStager.(TestCaseResultOrderedStager); ok {
+			err = orderedStager.FlushStagedTestCaseResultsInOrder(runTestSetCtx, testRunID, testSetID, runOrder.place)
+		} else {
+			err = resultStager.FlushStagedTestCaseResults(runTestSetCtx, testRunID, testSetID)
+		}
 		if time.Since(insertStart) > 50*time.Millisecond {
-			r.logger.Debug("Slow InsertTestCaseResult", zap.Duration("duration", time.Since(insertStart)))
+			r.logger.Debug("Slow FlushStagedTestCaseResults", zap.Duration("duration", time.Since(insertStart)))
 		}
 		if err != nil {
-			utils.LogError(r.logger, err, "failed to insert final test case result")
-			internalFailure = fmt.Errorf("failed to insert final test case result: %w", err)
+			utils.LogError(r.logger, err, "failed to flush final test case results")
+			internalFailure = fmt.Errorf("failed to flush final test case results: %w", err)
 			testSetStatus = models.TestSetStatusInternalErr
+		} else {
+			r.inProcess.flushStaged(testRunID, testSetID)
+		}
+	} else {
+		finalRows := finalTestCaseResults.inRunOrder()
+		runOrder.sortPtrs(finalRows)
+		for _, tcResult := range finalRows {
+			insertStart := time.Now()
+			err := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, tcResult)
+			if time.Since(insertStart) > 50*time.Millisecond {
+				r.logger.Debug("Slow InsertTestCaseResult", zap.Duration("duration", time.Since(insertStart)))
+			}
+			if err != nil {
+				utils.LogError(r.logger, err, "failed to insert final test case result")
+				internalFailure = fmt.Errorf("failed to insert final test case result: %w", err)
+				testSetStatus = models.TestSetStatusInternalErr
+			}
 		}
 	}
 
@@ -7016,10 +7241,30 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 	timeTaken := time.Since(startTime)
 
-	testCaseResults, resultsErr := r.reportDB.GetTestCaseResults(runTestSetCtx, testRunID, testSetID)
-	// What a learner of noise reads that the store does not keep, put back
-	// before any hook reads the results (inProcessResults).
-	r.inProcess.restore(testRunID, testSetID, testCaseResults)
+	readResultsCtx := context.WithoutCancel(runTestSetCtx)
+	var (
+		testCaseResults []models.TestResult
+		resultsErr      error
+		attachShallow   func(context.Context) context.Context
+		releaseShallow  func()
+		usedShallow     bool
+	)
+	if r.canStreamSpilledResults() {
+		if sr, ok := r.reportDB.(TestCaseResultShallowReader); ok {
+			testCaseResults, attachShallow, releaseShallow, resultsErr = sr.GetTestCaseResultsShallow(readResultsCtx, testRunID, testSetID)
+			r.inProcess.restore(testRunID, testSetID, testCaseResults)
+			if releaseShallow != nil {
+				defer releaseShallow()
+			}
+			usedShallow = true
+		}
+	}
+	if !usedShallow {
+		testCaseResults, resultsErr = r.reportDB.GetTestCaseResults(readResultsCtx, testRunID, testSetID)
+		// What a learner of noise reads that the store does not keep, put back
+		// before any hook reads the results (inProcessResults).
+		r.inProcess.restore(testRunID, testSetID, testCaseResults)
+	}
 	if resultsErr != nil {
 		if runTestSetCtx.Err() != context.Canceled {
 			if resolvedStatus, ok := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), resultsErr); ok {
@@ -7075,10 +7320,16 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		depMissingTests,
 	)
 	if overlapMutated && r.reportDB != nil {
-		r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
-		for i := range testCaseResults {
-			if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
-				utils.LogError(r.logger, insErr, "failed to sync updated test result after overlap unconsumed reconciliation")
+		if usedShallow {
+			if syncer, ok := r.reportDB.(TestCaseVerdictsSyncer); ok {
+				syncer.SyncTestCaseVerdicts(testRunID, testSetID, testCaseResults)
+			}
+		} else {
+			r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
+			for i := range testCaseResults {
+				if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
+					utils.LogError(r.logger, insErr, "failed to sync updated test result after overlap unconsumed reconciliation")
+				}
 			}
 		}
 	}
@@ -7185,10 +7436,16 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// read, failedTCsBySetID/passedTCsBySetID, flakiness checks, and
 			// --must-pass all observe the post-loop FAILED verdicts.
 			if r.reportDB != nil {
-				r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
-				for i := range testCaseResults {
-					if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
-						utils.LogError(r.logger, insErr, "failed to sync updated test result after mock mismatch verdict")
+				if usedShallow {
+					if syncer, ok := r.reportDB.(TestCaseVerdictsSyncer); ok {
+						syncer.SyncTestCaseVerdicts(testRunID, testSetID, testCaseResults)
+					}
+				} else {
+					r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
+					for i := range testCaseResults {
+						if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
+							utils.LogError(r.logger, insErr, "failed to sync updated test result after mock mismatch verdict")
+						}
 					}
 				}
 			}
@@ -7278,6 +7535,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// (P101-c), "" when keploy stopped it first.
 	appNotStopped := ""
 	if provenswitch.On() {
+		// canStreamSpilledResults restricts usedShallow to default *Hooks,
+		// whose BeforeTestResult is a no-op, so holdEvidenceFloor never
+		// appends restored rows while shallow bodies are leased.
 		var held []string
 		scored := len(testCaseResults)
 		testCaseResults, held = holdEvidenceFloor(testCaseResults, evidence)
@@ -8392,7 +8652,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	r.noteSetEnd(testReport)
 
 	// final report should have reason for sudden stop of the test run so this should get canceled
-	err = r.reportDB.InsertReport(reportCtx, testRunID, testSetID, testReport)
+	insertReportCtx := reportCtx
+	if attachShallow != nil {
+		insertReportCtx = attachShallow(reportCtx)
+	}
+	err = r.reportDB.InsertReport(insertReportCtx, testRunID, testSetID, testReport)
 	if err != nil {
 		utils.LogError(r.logger, err, "failed to insert report")
 		return models.TestSetStatusInternalErr, fmt.Errorf("failed to insert report")
