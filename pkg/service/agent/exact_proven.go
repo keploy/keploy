@@ -1080,6 +1080,52 @@ func exactStagePinnedNames(nameLists ...[]string) []string {
 	return out
 }
 
+// exactStageWindowPinnedNames expands the base exact-stage pinned names
+// (worker, worker-rule, background, startup) with pre-first-test startup
+// mocks, protocol-phase mocks, and declared staged-at-staging mocks from
+// unfDisk using metadata-only RangeTimes (no full body decode), so none of
+// them can fall outside or be evicted from a bounded UnfilteredWindow.
+func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.MockFilterParams, basePinned []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(basePinned))
+	out := make([]string, 0, len(basePinned))
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, n := range basePinned {
+		add(n)
+	}
+	cutoff, hasCutoff := stagingStartupCutoff(params)
+	if unfDisk != nil {
+		if err := unfDisk.RangeTimes(func(name string, place time.Time, protocolPhase bool, _ string) bool {
+			if protocolPhase || (hasCutoff && place.Before(cutoff)) {
+				add(name)
+			}
+			return true
+		}); err != nil {
+			return nil, err
+		}
+		if hasCutoff && models.StagedAtStagingRegistered() {
+			staged, err := unfDisk.LoadStaged(cutoff, params.BeforeTime)
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range staged {
+				if m != nil {
+					add(m.Name)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
 // loadExactStageUnfiltered reads from unfDisk only what exact serving's stage
 // view can show from the staged tiers: pre-first-test startup mocks, declared
 // staged-at-staging mocks, every protocol-phase mock, and the set's pool,

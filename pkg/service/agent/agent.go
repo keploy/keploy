@@ -2056,11 +2056,13 @@ type stagedStartupState struct {
 }
 
 type pass2WindowState struct {
-	valid     bool
-	storageID uint64
-	keptGen   uint64
-	loadGen   uint64
-	win       *proxyPkg.UnfilteredWindow
+	valid       bool
+	storageID   uint64
+	keptGen     uint64
+	loadGen     uint64
+	budgetBytes int64
+	exactStage  bool
+	win         *proxyPkg.UnfilteredWindow
 }
 
 type unfilteredWindowSetter interface {
@@ -2089,23 +2091,26 @@ func (a *Agent) invalidateStagedUnfiltered() {
 	}
 }
 
-func (a *Agent) getPass2Window(storageID, keptGen, loadGen uint64) *proxyPkg.UnfilteredWindow {
+func (a *Agent) getPass2Window(storageID, keptGen, loadGen uint64, budgetBytes int64, exactStage bool) *proxyPkg.UnfilteredWindow {
 	a.stagedUnfMu.Lock()
 	defer a.stagedUnfMu.Unlock()
-	if a.pass2Win.valid && a.pass2Win.storageID == storageID && a.pass2Win.keptGen == keptGen && a.pass2Win.loadGen == loadGen {
+	if a.pass2Win.valid && a.pass2Win.storageID == storageID && a.pass2Win.keptGen == keptGen &&
+		a.pass2Win.loadGen == loadGen && a.pass2Win.budgetBytes == budgetBytes && a.pass2Win.exactStage == exactStage {
 		return a.pass2Win.win
 	}
 	return nil
 }
 
-func (a *Agent) setPass2Window(storageID, keptGen, loadGen uint64, w *proxyPkg.UnfilteredWindow) {
+func (a *Agent) setPass2Window(storageID, keptGen, loadGen uint64, budgetBytes int64, exactStage bool, w *proxyPkg.UnfilteredWindow) {
 	a.stagedUnfMu.Lock()
 	a.pass2Win = pass2WindowState{
-		valid:     w != nil,
-		storageID: storageID,
-		keptGen:   keptGen,
-		loadGen:   loadGen,
-		win:       w,
+		valid:       w != nil,
+		storageID:   storageID,
+		keptGen:     keptGen,
+		loadGen:     loadGen,
+		budgetBytes: budgetBytes,
+		exactStage:  exactStage,
+		win:         w,
 	}
 	a.stagedUnfMu.Unlock()
 }
@@ -3558,8 +3563,17 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 	var stagedSnap stagedUnfilteredState
 
 	if usePass2Window {
+		var windowPinnedNames []string
+		if useExactStageWindow {
+			var pinErr error
+			windowPinnedNames, pinErr = exactStageWindowPinnedNames(unfDisk, params, exactPinnedNames)
+			if pinErr != nil {
+				utils.LogError(a.logger, pinErr, "failed to collect exact-stage pinned unfiltered mock names")
+				return nil, nil, stageRetainPlan{}, pinErr
+			}
+		}
 		unfLoadGen := unfDisk.LoadGen()
-		win := a.getPass2Window(storageID, keptGen, unfLoadGen)
+		win := a.getPass2Window(storageID, keptGen, unfLoadGen, winBudgetBytes, useExactStageWindow)
 		if win == nil {
 			var wErr error
 			win, wErr = proxyPkg.NewUnfilteredWindow(unfDisk, winBudgetBytes, nil, a.logger)
@@ -3570,18 +3584,22 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 			win.SetReplaced(replaced)
 			win.SetTimestampStrict(agentStrict)
 			if useExactStageWindow {
-				win.SetPinnedNames(exactPinnedNames)
+				win.SetPinnedNames(windowPinnedNames)
+			} else {
+				win.SetPinnedNames(nil)
 			}
 			if err := ws.SetUnfilteredWindow(win); err != nil {
 				utils.LogError(a.logger, err, "failed to install Pass-2 unfiltered mock window on proxy")
 				return nil, nil, stageRetainPlan{}, err
 			}
-			a.setPass2Window(storageID, keptGen, unfLoadGen, win)
+			a.setPass2Window(storageID, keptGen, unfLoadGen, winBudgetBytes, useExactStageWindow, win)
 		} else {
 			win.SetReplaced(replaced)
 			win.SetTimestampStrict(agentStrict)
 			if useExactStageWindow {
-				win.SetPinnedNames(exactPinnedNames)
+				win.SetPinnedNames(windowPinnedNames)
+			} else {
+				win.SetPinnedNames(nil)
 			}
 		}
 		if !params.AfterTime.Equal(models.BaseTime) {
@@ -3675,7 +3693,7 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 			if len(replaced) > 0 {
 				unfilteredMocks = models.WithoutReplaced(unfilteredMocks, replaced)
 			}
-			if len(promotedToSession) == 0 && len(replaced) == 0 &&
+			if !exactUnfilteredSubset && len(promotedToSession) == 0 && len(replaced) == 0 &&
 				!params.AfterTime.IsZero() && !params.BeforeTime.IsZero() {
 				if mapped {
 					if !proxyPkg.MockWindowDisabled() {

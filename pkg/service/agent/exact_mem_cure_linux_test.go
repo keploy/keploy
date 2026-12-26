@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -35,6 +36,22 @@ func (p *captureExactProxy) SetMocksWithWindow(ctx context.Context, filtered, un
 	p.stagedUnf = append([]*models.Mock(nil), unfiltered...)
 	return p.servingProxy.SetMocksWithWindow(ctx, filtered, unfiltered, after, before)
 }
+
+func (p *captureExactProxy) SetFilteredMocksWithWindow(_ context.Context, filtered []*models.Mock, after, before time.Time) error {
+	if !p.mm.SetFilteredMocksWithWindow(filtered, after, before) {
+		return coreAgent.ErrUnfilteredNotRetained
+	}
+	return nil
+}
+
+func (p *captureExactProxy) OpenTestFilteredWithWindow(_ context.Context, filtered []*models.Mock, after, before time.Time, _ []models.VariableBinding) error {
+	if !p.mm.SetFilteredMocksWithWindow(filtered, after, before) {
+		return coreAgent.ErrUnfilteredNotRetained
+	}
+	return nil
+}
+
+func (p *captureExactProxy) CanRetainUnfiltered() bool { return true }
 
 func (p *captureExactProxy) ServeExactTest(test string, owned []*models.Mock) error {
 	p.lastOwned = owned
@@ -319,4 +336,156 @@ func TestExactStagingHugePoolEngagesBoundedUnfilteredWindowAndPinsRequired(t *te
 	}
 	require.True(t, foundInUnf, "pinned worker mock must be resident in staged mocks")
 	require.True(t, foundInStartup, "pinned worker mock must be visible via GetStartupMocks")
+}
+
+// TestExactStagingSubsetDoesNotPoisonNonExactStageCache proves that an exact
+// staging subset load (which omits test-owned unfiltered mocks) does not mark
+// stagedUnfilteredState valid for a subsequent non-exact staging call.
+func TestExactStagingSubsetDoesNotPoisonNonExactStageCache(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "1")
+	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
+
+	ctx := context.Background()
+	a, _ := wireAgent(t, models.MODE_TEST)
+	p := &captureExactProxy{servingProxy: newServingProxy()}
+	a.Proxy = p
+
+	unfDisk, err := proxyPkg.NewDiskMocks(zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unfDisk.Close() })
+
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	boot := stageMock("boot-unf", "/boot", t0.Add(-5*time.Second))
+	boot.TestModeInfo.Lifetime = models.LifetimeSession
+	owned := stageMock("tc1-owned-unf", "/owned", t0.Add(10*time.Second))
+	owned.TestModeInfo.Lifetime = models.LifetimeSession
+	require.NoError(t, unfDisk.Add(boot))
+	require.NoError(t, unfDisk.Add(owned))
+	unfDisk.Finalize()
+
+	st := &ClientMockStorage{unfilteredDisk: unfDisk}
+	a.finalizeClientMocks(ctx, st)
+
+	// 1. Exact staging loads only the subset (boot-unf), leaving tc1-owned-unf on disk.
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime:              models.BaseTime,
+		BeforeTime:             t0.Add(time.Hour),
+		FirstRecordedTestStart: t0,
+		StrictMockWindow:       false,
+		Exact:                  &models.ExactServing{Stage: true},
+	}))
+	require.Equal(t, int64(0), unfDisk.LoadAllCalls())
+	require.Len(t, p.stagedUnf, 1)
+	require.Equal(t, "boot-unf", p.stagedUnf[0].Name)
+
+	// 2. Subsequent non-exact staging with AfterTime != BaseTime must NOT reuse
+	//    the partial exact subset; it must load tc1-owned-unf as well.
+	require.NoError(t, a.stageMocks(ctx, models.MockFilterParams{
+		AfterTime:              t0,
+		BeforeTime:             t0.Add(time.Hour),
+		FirstRecordedTestStart: t0,
+		StrictMockWindow:       false,
+	}, nil, nil))
+	got := make([]string, 0, len(p.stagedUnf))
+	for _, m := range p.stagedUnf {
+		got = append(got, m.Name)
+	}
+	slices.Sort(got)
+	require.Equal(t, []string{"boot-unf", "tc1-owned-unf"}, got, "non-exact staging must not inherit partial exact-stage subset cache")
+}
+
+// TestExactStagingHugePoolPinsPreFirstTestAndIsolatesWindow proves that when
+// exact staging engages the bounded 32 MiB UnfilteredWindow, pre-first-test
+// startup mocks and protocol-phase mocks are pinned alongside worker mocks, and
+// a subsequent non-exact Pass-2 staging does not reuse the exact-stage window.
+func TestExactStagingHugePoolPinsPreFirstTestAndIsolatesWindow(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "1")
+	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
+	t.Setenv(proxyPkg.EnvMockResidentBudget, "36MiB")
+
+	ctx := context.Background()
+	a, _ := wireAgent(t, models.MODE_TEST)
+	p := &captureExactProxy{servingProxy: newServingProxy()}
+	a.Proxy = p
+
+	unfDisk, err := proxyPkg.NewDiskMocks(zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unfDisk.Close() })
+	unfDisk.SetIndexBudget(16 << 20)
+	unfDisk.SetSortByReqTime()
+	unfDisk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	bootPre := stageMock("boot-pre-t0", "/boot", t0.Add(-30*time.Second))
+	bootPre.TestModeInfo.Lifetime = models.LifetimeSession
+	require.NoError(t, unfDisk.Add(bootPre))
+
+	protoDNS := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "proto-dns-tail",
+		Kind:    models.DNS,
+		Spec: models.MockSpec{
+			ReqTimestampMock: t0.Add(15 * time.Minute),
+			ResTimestampMock: t0.Add(15*time.Minute + time.Millisecond),
+			DNSReq:           &models.DNSReq{Name: "svc.local.", Qtype: 1},
+			DNSResp:          &models.DNSResp{Rcode: 0},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeConnection},
+	}
+	require.NoError(t, unfDisk.Add(protoDNS))
+
+	const poolN = 1800
+	poolNames := make([]string, 0, poolN)
+	padBody := strings.Repeat("a", 6000)
+	for i := 0; i < poolN; i++ {
+		name := fmt.Sprintf("pool-b2-%04d", i)
+		m := stageMock(name, fmt.Sprintf("/b2/%d", i%20), t0.Add(time.Duration(i+1)*time.Millisecond))
+		m.Spec.HTTPResp.Body = padBody
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		require.NoError(t, unfDisk.Add(m))
+		poolNames = append(poolNames, name)
+	}
+	unfDisk.Finalize()
+	require.Greater(t, unfDisk.EstimatedDecodedBytes(), int64(36<<20))
+
+	st := &ClientMockStorage{unfilteredDisk: unfDisk}
+	a.finalizeClientMocks(ctx, st)
+
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime:              models.BaseTime,
+		BeforeTime:             t0.Add(time.Hour),
+		FirstRecordedTestStart: t0,
+		StrictMockWindow:       true,
+		Exact: &models.ExactServing{
+			Stage: true,
+			Pool:  poolNames,
+		},
+	}))
+	exactWin := p.unfWin
+	require.NotNil(t, exactWin)
+
+	// Slide the window well past t0; pinned pre-first-test startup and
+	// protocol-phase mocks must remain resident and never be evicted.
+	require.NoError(t, p.SetMocksWithWindow(ctx, nil, nil, t0.Add(10*time.Minute), t0.Add(12*time.Minute)))
+	stagedNames := make(map[string]bool)
+	for _, m := range p.mm.StagedMocks() {
+		if m != nil {
+			stagedNames[m.Name] = true
+		}
+	}
+	require.True(t, stagedNames["boot-pre-t0"], "pre-first-test startup mock must be pinned in exact-stage window")
+	require.True(t, stagedNames["proto-dns-tail"], "protocol-phase mock must be pinned in exact-stage window")
+
+	// A subsequent non-exact Pass-2 staging with the 36 MiB container budget
+	// must allocate a fresh UnfilteredWindow rather than reusing the 32 MiB
+	// exact-stage window instance.
+	require.NoError(t, a.stageMocks(ctx, models.MockFilterParams{
+		AfterTime:              t0,
+		BeforeTime:             t0.Add(time.Hour),
+		FirstRecordedTestStart: t0,
+		UseMappingBased:        true,
+		StrictMockWindow:       true,
+	}, nil, nil))
+	require.NotNil(t, p.unfWin)
+	require.NotSame(t, exactWin, p.unfWin, "non-exact Pass-2 staging must not reuse exact-stage window")
 }
