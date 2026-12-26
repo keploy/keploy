@@ -827,5 +827,46 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 		if idxPost.SameCookieLogin(host, "sid=jee1", "sid=jee2") {
 			t.Error("Tomcat POST /j_security_check MUST NOT link distinct users")
 		}
+
+		// 11. Two tenants with the same username (tenantId / numeric tenant_id)
+		// MUST stay separated; Frappe (usr) & CouchDB (/_session name) MUST link;
+		// Indian order with phone + postal pin / CI pass:12 MUST link; missing
+		// login-issued session cookie after logout MUST NOT match on csrftoken.
+		dataLeakMocks := []*models.Mock{
+			mkHTTP("t-acme", "POST", "https://"+host+"/api/login", "", `{"tenantId":"acme","username":"admin","password":"pw"}`, "sid=tacme; Path=/"),
+			mkHTTP("t-beta", "POST", "https://"+host+"/api/login", "sid=tacme", `{"tenantId":"beta","username":"admin","password":"pw"}`, "sid=tbeta; Path=/"),
+			mkHTTP("t-n7", "POST", "https://"+host+"/api/login", "", `{"tenant_id":7,"username":"admin","password":"pw"}`, "sid=tn7; Path=/"),
+			mkHTTP("t-n8", "POST", "https://"+host+"/api/login", "sid=tn7", `{"tenant_id":8,"username":"admin","password":"pw"}`, "sid=tn8; Path=/"),
+			mkHTTP("frappe-1", "POST", "https://"+host+"/api/method/login", "", `{"usr":"svc","pwd":"pw"}`, "sid=fr1; Path=/"),
+			mkHTTP("frappe-2", "POST", "https://"+host+"/api/method/login", "sid=fr1", `{"usr":"svc","pwd":"pw"}`, "sid=fr2; Path=/"),
+			mkHTTP("couch-1", "POST", "https://"+host+"/_session", "", "name=svc&password=pw", "AuthSession=c1; Path=/"),
+			mkHTTP("couch-2", "POST", "https://"+host+"/_session", "", "name=svc&password=pw", "AuthSession=c2; Path=/"),
+			mkHTTP("in-order-pin", "POST", "https://"+host+"/orders", "sid=ord1", `{"phone":"+919800000000","email":"a@b.com","address":{"pin":"560001"}}`, "sid=ord2; Path=/"),
+			mkHTTP("ci-pass-num", "POST", "https://"+host+"/results", "sid=ord2", `{"user":"ci","pass":12,"fail":0}`, "sid=ord3; Path=/"),
+			mkHTTP("order-confirm", "POST", "https://"+host+"/orders/confirm", "sid=ord3", `{"pin":"560001"}`, "sid=ord4; Path=/"),
+		}
+		mmDL := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmDL.Close()
+		setRecordedAllSlice(mmDL, dataLeakMocks)
+		mmDL.SetFilteredMocks(dataLeakMocks)
+		idxDL := integrations.LoginWallIndexFor(mmDL, models.HTTP)
+		if idxDL.SameCookieLogin(host, "sid=tacme", "sid=tbeta") {
+			t.Error("two tenants (tenantId acme vs beta) with same username MUST NOT link")
+		}
+		if idxDL.SameCookieLogin(host, "sid=tn7", "sid=tn8") {
+			t.Error("two numeric tenants (tenant_id 7 vs 8) with same username MUST NOT link")
+		}
+		if !idxDL.SameCookieLogin(host, "sid=fr1", "sid=fr2") {
+			t.Error("Frappe usr/pwd re-login MUST link")
+		}
+		if !idxDL.SameCookieLogin(host, "AuthSession=c1", "AuthSession=c2") {
+			t.Error("CouchDB /_session name/password re-login MUST link")
+		}
+		if !idxDL.SameCookieLogin(host, "sid=ord1", "sid=ord4") {
+			t.Error("order with phone+pin, numeric pass, and /orders/confirm MUST keep rolling cookie link")
+		}
+		if idxDL.SameCookieLogin(host, "csrftoken=t", "csrftoken=t; sid=tacme") {
+			t.Error("missing login-issued session cookie after logout MUST NOT match on csrftoken alone")
+		}
 	})
 }

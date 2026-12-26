@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"sort"
 	"strings"
@@ -275,7 +276,7 @@ func isAuthCookieSwitchPath(method, last, parent string, isGRPC bool) (isSwitch 
 	}
 	if !isGRPC && upperMethod == "POST" {
 		switch lowLast {
-		case "login_check", "j_security_check", "j_spring_security_check":
+		case "login_check", "j_security_check", "j_spring_security_check", "_session":
 			return true, false
 		}
 	}
@@ -327,7 +328,7 @@ func isNonLoginResourcePath(lowLast string) bool {
 func isExplicitVerifyPath(last, parent string) bool {
 	for _, seg := range []string{strings.ToLower(last), strings.ToLower(parent)} {
 		switch seg {
-		case "verify", "otp", "mfa", "totp", "2fa", "pin", "passcode", "challenge", "confirm":
+		case "verify", "otp", "mfa", "totp", "2fa", "pin", "passcode":
 			return true
 		}
 	}
@@ -449,38 +450,82 @@ func hasCredentialSwitchBody(method, last, parent, body string, pathSwitch bool)
 			}
 		}
 	}
-	if pathSwitch || isExplicitVerifyPath(last, parent) || hasUser {
+	if pathSwitch || isExplicitVerifyPath(last, parent) {
 		for _, wk := range []string{"pass", "passcode", "otp", "pin"} {
 			if hasStructuredBodyField(low, wk, allowGQL) {
 				return true
 			}
 		}
+	} else {
+		hasLoginUser := false
+		for _, uk := range []string{"user", "username", "login", "log"} {
+			if hasStructuredBodyField(low, uk, allowGQL) {
+				hasLoginUser = true
+				break
+			}
+		}
+		if hasLoginUser && hasJSONStringOrFormField(low, "pass") {
+			return true
+		}
 	}
 	return false
 }
 
-func classifyLoginUserField(k string) (canonical string, isUser bool, isContext bool) {
-	low := strings.ToLower(strings.TrimSpace(k))
-	if low == "" {
-		return "", false, false
-	}
-	if br := strings.LastIndexByte(low, '['); br >= 0 && strings.HasSuffix(low, "]") {
-		inner := low[br+1 : len(low)-1]
-		if inner != "" {
-			low = inner
+func hasJSONStringOrFormField(low, key string) bool {
+	jsonNeedle := `"` + key + `"`
+	for off := 0; off < len(low); {
+		idx := strings.Index(low[off:], jsonNeedle)
+		if idx < 0 {
+			break
 		}
+		pos := off + idx + len(jsonNeedle)
+		for pos < len(low) && (low[pos] == ' ' || low[pos] == '\t' || low[pos] == '\r' || low[pos] == '\n') {
+			pos++
+		}
+		if pos < len(low) && low[pos] == ':' {
+			pos++
+			for pos < len(low) && (low[pos] == ' ' || low[pos] == '\t' || low[pos] == '\r' || low[pos] == '\n') {
+				pos++
+			}
+			if pos < len(low) && low[pos] == '"' {
+				return true
+			}
+		}
+		off += idx + len(jsonNeedle)
 	}
-	switch low {
-	case "user", "username", "user_name", "login", "log", "email", "mail", "phone", "account", "_username", "j_username":
-		return low, true, false
-	case "db", "database", "company", "companydb", "tenant", "tenant_id", "org", "realm":
-		return low, false, true
+	formNeedle := key + "="
+	for off := 0; off < len(low); {
+		idx := strings.Index(low[off:], formNeedle)
+		if idx < 0 {
+			break
+		}
+		abs := off + idx
+		if abs == 0 || low[abs-1] == '&' || low[abs-1] == '?' || low[abs-1] == ';' || low[abs-1] == '\n' {
+			return true
+		}
+		off = abs + len(formNeedle)
 	}
-	return "", false, false
+	return false
 }
 
-func collectJSONLoginIdentity(v any, users, ctxs map[string]string, depth int) {
-	if depth > 6 {
+func isVolatileOrSecretLoginKey(lowKey string) bool {
+	if br := strings.LastIndexByte(lowKey, '['); br >= 0 && strings.HasSuffix(lowKey, "]") {
+		if inner := lowKey[br+1 : len(lowKey)-1]; inner != "" {
+			lowKey = inner
+		}
+	}
+	switch lowKey {
+	case "password", "passwd", "pwd", "pass", "passcode", "_password", "j_password",
+		"secret", "client_secret", "otp", "pin", "samlresponse",
+		"id", "_token", "csrfmiddlewaretoken", "csrf_token", "csrftoken",
+		"authenticity_token", "nonce", "state", "timestamp", "ts", "iat", "exp", "jti", "jsonrpc":
+		return true
+	}
+	return false
+}
+
+func collectJSONLoginIdentityScalars(prefix string, v any, out map[string]string, masked *bool, depth int) {
+	if depth > 6 || *masked {
 		return
 	}
 	obj, ok := v.(map[string]any)
@@ -488,29 +533,43 @@ func collectJSONLoginIdentity(v any, users, ctxs map[string]string, depth int) {
 		return
 	}
 	for k, child := range obj {
-		if s, ok := child.(string); ok {
-			s = strings.TrimSpace(s)
-			if s == "" || models.LooksMaskedLoginValue(s) {
-				continue
-			}
-			canon, isU, isC := classifyLoginUserField(k)
-			if isU {
-				users[canon] = s
-			} else if isC {
-				ctxs[canon] = s
-			}
+		low := strings.ToLower(strings.TrimSpace(k))
+		if low == "" || isVolatileOrSecretLoginKey(low) {
 			continue
 		}
-		if sub, ok := child.(map[string]any); ok {
-			collectJSONLoginIdentity(sub, users, ctxs, depth+1)
+		path := low
+		if prefix != "" {
+			path = prefix + "." + low
+		}
+		switch tv := child.(type) {
+		case string:
+			s := strings.TrimSpace(tv)
+			if s == "" {
+				continue
+			}
+			if models.LooksMaskedLoginValue(s) {
+				*masked = true
+				return
+			}
+			out[path] = s
+		case float64:
+			out[path] = fmt.Sprintf("%g", tv)
+		case bool:
+			if tv {
+				out[path] = "true"
+			} else {
+				out[path] = "false"
+			}
+		case map[string]any:
+			collectJSONLoginIdentityScalars(path, tv, out, masked, depth+1)
 		}
 	}
 }
 
 func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 	normHost := models.NormalizeLoginWallHost(host)
-	users := make(map[string]string, 2)
-	ctxs := make(map[string]string, 2)
+	fields := make(map[string]string, 4)
+	masked := false
 	trimmed := strings.TrimSpace(body)
 	if len(trimmed) > 0 {
 		const maxScan = 64 * 1024
@@ -520,43 +579,38 @@ func extractLoginIdentityKey(host, body string, hdrs map[string]string) string {
 		if trimmed[0] == '{' {
 			var obj map[string]any
 			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
-				collectJSONLoginIdentity(obj, users, ctxs, 0)
+				collectJSONLoginIdentityScalars("", obj, fields, &masked, 0)
 			}
 		} else if vals, err := url.ParseQuery(trimmed); err == nil {
 			for k, vs := range vals {
-				if len(vs) == 0 {
+				low := strings.ToLower(strings.TrimSpace(k))
+				if low == "" || len(vs) == 0 || isVolatileOrSecretLoginKey(low) {
 					continue
 				}
 				v := strings.TrimSpace(vs[0])
-				if v == "" || models.LooksMaskedLoginValue(v) {
+				if v == "" {
 					continue
 				}
-				canon, isU, isC := classifyLoginUserField(k)
-				if isU {
-					users[canon] = v
-				} else if isC {
-					ctxs[canon] = v
+				if models.LooksMaskedLoginValue(v) {
+					masked = true
+					break
 				}
+				fields[low] = v
 			}
 		}
 	}
-	if len(users) > 0 {
-		parts := make([]string, 0, len(users)+len(ctxs))
-		ukeys := make([]string, 0, len(users))
-		for k := range users {
-			ukeys = append(ukeys, k)
+	if masked {
+		return ""
+	}
+	if len(fields) > 0 {
+		keys := make([]string, 0, len(fields))
+		for k := range fields {
+			keys = append(keys, k)
 		}
-		sort.Strings(ukeys)
-		for _, k := range ukeys {
-			parts = append(parts, "u:"+k+"="+users[k])
-		}
-		ckeys := make([]string, 0, len(ctxs))
-		for k := range ctxs {
-			ckeys = append(ckeys, k)
-		}
-		sort.Strings(ckeys)
-		for _, k := range ckeys {
-			parts = append(parts, "c:"+k+"="+ctxs[k])
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, k+"="+fields[k])
 		}
 		return normHost + "\x00" + strings.Join(parts, "\x00")
 	}
@@ -662,11 +716,17 @@ func addMockToLoginWallIndex(idx *models.LoginWallIndex, issuers *map[string]str
 		}
 		return
 	}
-	if isLogout || loginKey == "" {
+	if isLogout {
 		return
 	}
 	respC := extractRespSetCookiePairs(respHdrs)
 	if len(respC) == 0 {
+		return
+	}
+	for name := range respC {
+		idx.NoteLoginIssuedCookie(host, name)
+	}
+	if loginKey == "" {
 		return
 	}
 	normHost := models.NormalizeLoginWallHost(host)

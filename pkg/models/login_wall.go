@@ -490,6 +490,7 @@ type LoginWallIndex struct {
 	windowOverlaps [][]int
 	byScope        map[loginWallScopeKey]map[[32]byte]*loginWallValueStats
 	cookieChain    map[cookieChainKey]cookieChainKey
+	issuedNames    map[string]struct{}
 	finalized      bool
 }
 
@@ -781,6 +782,40 @@ func (idx *LoginWallIndex) AddCookieRenewalResponse(host string, reqHeaders, res
 	}
 }
 
+// NoteLoginIssuedCookie records that a login response under host issued
+// cookieName, so SameCookieLogin treats a request missing that cookie as a
+// different (e.g. logged-out) session rather than matching on an auxiliary
+// cookie such as csrftoken.
+func (idx *LoginWallIndex) NoteLoginIssuedCookie(host, cookieName string) {
+	if idx == nil {
+		return
+	}
+	name := strings.ToLower(strings.TrimSpace(cookieName))
+	if name == "" || IsLoadBalancerCookieName(name) || IsAnalyticsCookieName(name) {
+		return
+	}
+	if idx.issuedNames == nil {
+		idx.issuedNames = make(map[string]struct{}, 4)
+	}
+	idx.issuedNames[NormalizeLoginWallHost(host)+"\x00"+name] = struct{}{}
+}
+
+func (idx *LoginWallIndex) isLoginIssuedCookie(host, lowName string) bool {
+	if idx == nil || len(idx.issuedNames) == 0 || lowName == "" {
+		return false
+	}
+	normHost := NormalizeLoginWallHost(host)
+	if _, ok := idx.issuedNames[normHost+"\x00"+lowName]; ok {
+		return true
+	}
+	if normHost != "" {
+		if _, ok := idx.issuedNames["\x00"+lowName]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // LinkCookieValues links two non-empty, non-masked values for the same cookie
 // name under host as belonging to the same login session (for example across
 // same-user re-logins or multi-worker sessions).
@@ -860,6 +895,9 @@ func (idx *LoginWallIndex) SameCookieLogin(host, liveCookieRaw, recCookieRaw str
 	for name, lv := range liveMap {
 		rv, ok := recMap[name]
 		if !ok {
+			if idx.isLoginIssuedCookie(host, name) {
+				return false
+			}
 			continue
 		}
 		shared++
@@ -867,6 +905,11 @@ func (idx *LoginWallIndex) SameCookieLogin(host, liveCookieRaw, recCookieRaw str
 			continue
 		}
 		if idx == nil || !idx.SameCookieChain(host, name, lv, rv) {
+			return false
+		}
+	}
+	for name := range recMap {
+		if _, ok := liveMap[name]; !ok && idx.isLoginIssuedCookie(host, name) {
 			return false
 		}
 	}
