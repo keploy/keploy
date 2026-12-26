@@ -14,9 +14,10 @@ import (
 type WindowKeyExtractor func(m *models.Mock) (windowKeys []string, pinned bool, protoFlags uint8)
 
 var (
-	windowKeyMu         sync.RWMutex
-	windowKeyExtractors = map[models.Kind]WindowKeyExtractor{}
-	windowIngestHooks   = map[models.Kind]func() WindowIngestAccumulator{}
+	windowKeyMu          sync.RWMutex
+	windowKeyExtractors  = map[models.Kind]WindowKeyExtractor{}
+	windowIngestHooks    = map[models.Kind]func() WindowIngestAccumulator{}
+	exactPoolReqKeyKinds = map[models.Kind]bool{}
 )
 
 // WindowIngestAccumulator aggregates immutable per-kind metadata across ALL
@@ -80,6 +81,37 @@ func NewWindowIngestAccumulators() map[models.Kind]WindowIngestAccumulator {
 func WindowKindEvictable(kind models.Kind) bool {
 	windowKeyMu.RLock()
 	_, ok := windowKeyExtractors[kind]
+	windowKeyMu.RUnlock()
+	return ok
+}
+
+// RegisterExactPoolRequestKeyKind opts kind into ExactPoolWindow's lazy
+// on-disk outside-test pool using kind's existing models.RegisterRequestKeys
+// index (no second index). A kind MUST only opt in once its parser calls
+// WindowBackstop (BeginWindowCall / EnsureWindowCohort / StreamWindowOffHeapCohort
+// or PinWindowKind) before reading OutsideTestPool or startup pools for kind.
+// Returns an unregister func for tests.
+func RegisterExactPoolRequestKeyKind(kind models.Kind) (unregister func()) {
+	windowKeyMu.Lock()
+	prev := exactPoolReqKeyKinds[kind]
+	exactPoolReqKeyKinds[kind] = true
+	windowKeyMu.Unlock()
+	return func() {
+		windowKeyMu.Lock()
+		if prev {
+			exactPoolReqKeyKinds[kind] = true
+		} else {
+			delete(exactPoolReqKeyKinds, kind)
+		}
+		windowKeyMu.Unlock()
+	}
+}
+
+// ExactPoolRequestKeyKind reports whether kind opted into ExactPoolWindow
+// paging via its models.RegisterRequestKeys index.
+func ExactPoolRequestKeyKind(kind models.Kind) bool {
+	windowKeyMu.RLock()
+	ok := exactPoolReqKeyKinds[kind]
 	windowKeyMu.RUnlock()
 	return ok
 }

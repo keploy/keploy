@@ -16,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -27,12 +28,28 @@ type captureExactProxy struct {
 	lastCands []*models.Mock
 	stagedUnf []*models.Mock
 	unfWin    *proxyPkg.UnfilteredWindow
+	poolWin   *proxyPkg.ExactPoolWindow
 }
 
 func (p *captureExactProxy) SetUnfilteredWindow(w *proxyPkg.UnfilteredWindow) error {
 	p.unfWin = w
 	p.mm.SetUnfilteredWindow(w)
 	return nil
+}
+
+func (p *captureExactProxy) SetExactPoolWindow(w *proxyPkg.ExactPoolWindow) error {
+	p.poolWin = w
+	p.mm.SetExactPoolWindow(w)
+	return nil
+}
+
+func (p *captureExactProxy) SetKeptLearning(kept *learn.KeptLearning) error {
+	p.mm.SetKeptLearning(kept)
+	return nil
+}
+
+func (p *captureExactProxy) ResetExactPoolWindowForKeptLearning() {
+	p.mm.ResetExactPoolWindowForKeptLearning()
 }
 
 func (p *captureExactProxy) SetMocksWithWindow(ctx context.Context, filtered, unfiltered []*models.Mock, after, before time.Time) error {

@@ -120,6 +120,28 @@ func requestKeyShape(method string, segs int) string {
 	return "#" + method + "\x00" + strconv.Itoa(segs)
 }
 
+// requestKeyNorm is the single coarse request key of an HTTP call whose path
+// contains one or more dynamic or date/timestamp segments: "@" followed by
+// idKey(method, path). Returns "" when the path has no folded segment (the
+// exact request key already identifies it).
+func requestKeyNorm(method, path string) string {
+	ik := idKey(method, path)
+	if strings.IndexByte(ik, 0) < 0 {
+		return ""
+	}
+	return "@" + ik
+}
+
+// CoarseRequestKeyOf returns the coarse request key (method + normalized path
+// with moving ID/date/timestamp segments folded) indexed by models.RequestKeys
+// when path carries at least one moving segment, or "" otherwise. Callers of
+// key-indexed disk stores ask by RequestKeysOf first and fall back to
+// CoarseRequestKeyOf (streamed, keeping only the winner) before concluding a
+// call was never recorded.
+func CoarseRequestKeyOf(method, path string) string {
+	return requestKeyNorm(method, path)
+}
+
 // RequestKeysOf are the request keys (models.RequestKeys) an HTTP call made
 // with method to path asks the agent's disk store by: with amzTarget, the
 // lines of its X-Amz-Target joined by ",". loose, when keploy.yml's noise
@@ -196,13 +218,21 @@ func requestKeysIn(m *models.Mock, proven bool) []string {
 	if !learned && hasVariables(m) {
 		learned = variableKeyed(m, len(segs))
 	}
-	keys := make([]string, 2)
-	keys[0] = requestKeyShape(method, len(segs))
-	if learned {
-		keys[1] = requestKeyLearned(method, len(segs))
-		return keys
+	norm := requestKeyNorm(method, path)
+	capKeys := 2
+	if norm != "" {
+		capKeys = 3
 	}
-	keys[1] = requestKeyExact(method, segs, target)
+	keys := make([]string, 0, capKeys)
+	keys = append(keys, requestKeyShape(method, len(segs)))
+	if learned {
+		keys = append(keys, requestKeyLearned(method, len(segs)))
+	} else {
+		keys = append(keys, requestKeyExact(method, segs, target))
+	}
+	if norm != "" {
+		keys = append(keys, norm)
+	}
 	return keys
 }
 

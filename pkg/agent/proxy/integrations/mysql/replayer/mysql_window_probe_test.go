@@ -305,3 +305,71 @@ func TestMySQLTwinOutsideActiveTestWindow_WindowedDifferential(t *testing.T) {
 		}
 	}
 }
+
+// TestMySQLOutsidePool_ExactPoolWindowAdmitsFirstOfShapeReadAndPrep verifies
+// that when ExactPoolWindow keeps outside-test MySQL mocks off-heap, a first-
+// of-its-shape COM_QUERY read or COM_STMT_EXECUTE admitted by EnsureWindowCohort
+// refreshes the pre-admit outside snapshot instead of missing on a stale snap.
+func TestMySQLOutsidePool_ExactPoolWindowAdmitsFirstOfShapeReadAndPrep(t *testing.T) {
+	base := time.Date(2026, 12, 26, 21, 34, 0, 0, time.UTC)
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = disk.Close() }()
+	disk.SetIndexBudget(8 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	const prepSQL = "SELECT value AS prep01 FROM own WHERE id=?"
+	bootMock := diffMock("boot-0", "c1", []mysql.Request{queryReq("SELECT value FROM own WHERE id=1")}, base, models.LifetimePerTest, "mocks")
+	prepMock := diffPrepareMock("prep-1", "c1", prepSQL, 1, base.Add(2*time.Second))
+	firstRead := diffMock("first-read-1", "c1", []mysql.Request{queryReq("SELECT value AS shape01 FROM own WHERE id=1910001")}, base.Add(3*time.Second), models.LifetimePerTest, "mocks")
+	execReq := executeReq(1, "1930001")
+	execReq.Message.(*mysql.StmtExecutePacket).NewParamsBindFlag = 1
+	execReq.SetStoredQuery(prepSQL)
+	firstPrep := diffMock("first-prep-1", "c1", []mysql.Request{execReq}, base.Add(4*time.Second), models.LifetimePerTest, "mocks")
+
+	for _, mk := range []*models.Mock{bootMock, prepMock, firstRead, firstPrep} {
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("disk.Add(%s): %v", mk.Name, err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+
+	pw, err := proxy.NewExactPoolWindow(disk, 32<<20, []string{"boot-0", "first-read-1", "first-prep-1"}, false, base.Add(time.Second), zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	mm.SetExactPoolWindow(pw)
+	// Stage only boot + pinned PREPARE eagerly; first-read-1 and first-prep-1 stay off-heap.
+	mm.SetMocksWithWindow([]*models.Mock{bootMock, prepMock}, nil, models.BaseTime, base.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{"boot-0", "first-read-1", "first-prep-1"})
+
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+	dctx := &wire.DecodeContext{
+		PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{1: {StatementID: 1}},
+		StmtIDToQuery:      map[uint32]string{1: prepSQL},
+		NextStmtID:         2,
+	}
+
+	// Prime the outside snapshot before EnsureWindowCohort has seen shape01/prep01.
+	_, _, _, _ = replayer.MatchCommandForTest(ctx, zap.NewNop(), queryReq("SELECT value FROM own WHERE id=1"), mm, dctx, nil, false)
+
+	// First-of-shape COM_QUERY read must be admitted and matched on the very first call.
+	rResp, rOk, rMiss, rErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), queryReq("SELECT value AS shape01 FROM own WHERE id=1910001"), mm, dctx, nil, false)
+	if rErr != nil || !rOk || rResp == nil || rResp.Payload != "first-read-1" {
+		t.Fatalf("first-of-shape read: ok=%v resp=%v miss=%q err=%v, want first-read-1", rOk, rResp, rMiss, rErr)
+	}
+
+	// First-of-shape COM_STMT_EXECUTE must be admitted and matched on the very first call.
+	pResp, pOk, pMiss, pErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), executeReq(1, "1930001"), mm, dctx, nil, false)
+	if pErr != nil || !pOk || pResp == nil || pResp.Payload != "first-prep-1" {
+		t.Fatalf("first-of-shape prep exec: ok=%v resp=%v miss=%q err=%v, want first-prep-1", pOk, pResp, pMiss, pErr)
+	}
+}

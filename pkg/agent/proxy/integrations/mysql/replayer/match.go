@@ -1137,14 +1137,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if !opts.outsideSet {
 		outsideSnap, outsideCache, outside, useOutsidePool = mysqlOutsidePool(mockDb)
 	} else if useOutsidePool {
-		if opts.hasInitOutsideSnap {
+		if opts.hasInitOutsideSnap && len(mysqlWinKeys) == 0 {
 			outsideSnap, outsideCache = opts.outsideSnap, opts.outsideCache
 		} else {
 			outsideSnap, _, outsideCache = getMySQLOutsideSnapshot(mockDb)
 		}
 	}
 	if useOutsidePool {
-		giantMySQL = false
 		if outsideSnap != nil {
 			outsideAheadMocks = outsideSnap.ahead
 			outsideAheadSet = outsideSnap.aheadSet
@@ -1630,7 +1629,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 			}
 			pool = merge(activeAhead, orderedPool, connectionTier)
-			if len(pool) == 0 {
+			if giantMySQL {
+				perTestTier = activeAhead
+				if st, sErr := mockDb.GetStartupMocks(); sErr == nil {
+					startupTier = st
+				}
+				if rs, rErr := mockDb.GetSessionScopedMocks(); rErr == nil {
+					resSessionTier = rs
+				} else {
+					resSessionTier = orderedPool
+				}
+			}
+			if len(pool) == 0 && !giantMySQL {
 				logger.Debug("the mysql mock pool is empty")
 			}
 			return nil
@@ -1844,7 +1854,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// outsideKeyedPass uses the OutsidePoolRevision-cached per-command index
 	// so start-up and gap calls do not scan or merge a large pool per call.
 	outsideScanKey, outsideIdxKind := "", mysqlOutsideIdxNone
-	if useOutsidePool && !opts.fullScan && outsideSnap != nil {
+	if useOutsidePool && !opts.fullScan && !giantMySQL && outsideSnap != nil {
 		switch req.Header.Type {
 		case sCOM_STMT_PREP:
 			outsideScanKey, outsideIdxKind = keyPrepare+liveStatement, mysqlOutsideIdxPrepared

@@ -139,7 +139,15 @@ type Agent struct {
 	concurrentMocksStorageID uint64
 	concurrentMocksKeptGen   uint64
 	concurrentMocks          map[string]*models.Mock
-	Ip            string
+	// lastOwnedMocks holds a 1-slot handoff map of the currently open test's
+	// decoded owned mocks (keyed by storageID + keptGen) so
+	// servePoolAheadAndTrailing hands on unconsumed trailing mocks without
+	// re-reading them from DiskMocks, and pops/clears the map immediately.
+	lastOwnedMu        sync.Mutex
+	lastOwnedStorageID uint64
+	lastOwnedKeptGen   uint64
+	lastOwnedMocks     map[string]*models.Mock
+	Ip                 string
 
 	// stagingMu guards active staged batched storemocks uploads (storemocks_staged.go).
 	stagingMu              sync.Mutex
@@ -261,27 +269,34 @@ type Agent struct {
 	// per-test boundaries. In record mode it collects the agent-clock window for
 	// each named test; in test (replay) mode it uses the CLI-supplied table to
 	// restrict the served pool to one test's mocks. All fields guarded by scopeMu.
-	scopeMu      sync.Mutex
-	workerOpen   map[scopeKey]time.Time // record: (worker PID, test name) -> begin time (agent clock)
-	scopeWindows []models.ScopeWindow   // record: closed per-test windows
-	scopeMeta    map[scopeKey]scopeMeta
-	givenBytes   int                            // record, proven switch: the bytes of the values the session's tests gave, held with their windows (MaxGivenBytesPerRecord)
-	scopeTable   map[string][]string            // replay: test name -> mock names (from mappings.yaml)
-	testBegins   map[string]time.Time           // replay: test name -> when it began in its recording (SetTestBegins)
-	testReal     map[string][]string            // replay: test name -> the mock.real destinations its recording lists (SetTestBegins)
-	testSeeds    map[string]string              // replay: test name -> the seed its recording kept for its browser (SetTestSeeds)
-	testCases    map[string][]models.ClientCase // replay: test name -> the requests its client test sent in its recording (SetTestCases)
-	testGiven    map[string][]models.GivenValue // replay, proven switch: test ID -> the values it gave when recorded; replaced with the scope table (SetScopeGiven)
-	testRepeats  map[string][]models.RepeatRead // replay, proven switch: test ID -> its repeated reads; replaced with the scope table (SetScopeRepeatReads)
-	testPool     []string                       // keploy test, proven switch: the set's pool, served between test cases (exact_proven.go)
-	testWorker   []models.MockEntry             // keploy test, proven switch: the set's worker scope, each mock with its place (exact_proven.go)
-	testReached  map[string]bool                // keploy test, proven switch: the set's test cases the run has reached since its staging, begun or passed over (exact_proven.go reachTest)
-	testReachAt  map[string]int                 // keploy test, proven switch: each reached test case's place in the order the run reached them (exact_proven.go)
-	testOrder    []string                       // keploy test, proven switch: the set's test cases in the order its run takes them up (models.ExactServing.Order)
-	testOrderAt  map[string]int                 // keploy test, proven switch: each test case's index in testOrder
-	testPassed   int                            // keploy test, proven switch: how many of testOrder, from its start, the run has passed (reachTest)
-	testBg       *testBackground                // keploy test, proven switch: the set's background under the background rules, nil for today's (exact_proven.go)
-	loadedMocks  int                            // replay: count of mocks stored, for /agent/mock/stats
+	scopeMu               sync.Mutex
+	workerOpen            map[scopeKey]time.Time // record: (worker PID, test name) -> begin time (agent clock)
+	scopeWindows          []models.ScopeWindow   // record: closed per-test windows
+	scopeMeta             map[scopeKey]scopeMeta
+	givenBytes            int                            // record, proven switch: the bytes of the values the session's tests gave, held with their windows (MaxGivenBytesPerRecord)
+	scopeTable            map[string][]string            // replay: test name -> mock names (from mappings.yaml)
+	testBegins            map[string]time.Time           // replay: test name -> when it began in its recording (SetTestBegins)
+	testReal              map[string][]string            // replay: test name -> the mock.real destinations its recording lists (SetTestBegins)
+	testSeeds             map[string]string              // replay: test name -> the seed its recording kept for its browser (SetTestSeeds)
+	testCases             map[string][]models.ClientCase // replay: test name -> the requests its client test sent in its recording (SetTestCases)
+	testGiven             map[string][]models.GivenValue // replay, proven switch: test ID -> the values it gave when recorded; replaced with the scope table (SetScopeGiven)
+	testRepeats           map[string][]models.RepeatRead // replay, proven switch: test ID -> its repeated reads; replaced with the scope table (SetScopeRepeatReads)
+	testPool              []string                       // keploy test, proven switch: the set's pool, served between test cases (exact_proven.go)
+	testWorker            []models.MockEntry             // keploy test, proven switch: the set's worker scope, each mock with its place (exact_proven.go)
+	testWorkerByPlace     map[string][]string            // indexed testWorker names by Place for O(delta) reach updates
+	testWorkerReached     []string                       // cumulative reached worker names when testWorkerByPlace != nil
+	testWorkerHasReusable bool                           // true if any testWorker entry is curated or worker-rule reusable
+	testWorkerReachGen    uint64                         // incremented on worker install or newly reached test
+	lastWorkerServedES    coreAgent.ExactServer          // last ExactServer handed the worker set
+	lastWorkerServedGen   uint64                         // testWorkerReachGen last served to lastWorkerServedES
+	lastWorkerServedOnce  int                            // len(once) last served to lastWorkerServedES
+	testReached           map[string]bool                // keploy test, proven switch: the set's test cases the run has reached since its staging, begun or passed over (exact_proven.go reachTest)
+	testReachAt           map[string]int                 // keploy test, proven switch: each reached test case's place in the order the run reached them (exact_proven.go)
+	testOrder             []string                       // keploy test, proven switch: the set's test cases in the order its run takes them up (models.ExactServing.Order)
+	testOrderAt           map[string]int                 // keploy test, proven switch: each test case's index in testOrder
+	testPassed            int                            // keploy test, proven switch: how many of testOrder, from its start, the run has passed (reachTest)
+	testBg                *testBackground                // keploy test, proven switch: the set's background under the background rules, nil for today's (exact_proven.go)
+	loadedMocks           int                            // replay: count of mocks stored, for /agent/mock/stats
 	// replay: the tests allowed to run (SetScopeGate); nil = every test runs.
 	// Cleared by resetScopeState.
 	gateRun    map[string]struct{}
@@ -856,6 +871,7 @@ func (a *Agent) resetScopeState() {
 	// keploy test's pool belongs to the set that staged it.
 	a.testPool = nil
 	a.testWorker, a.testBg = nil, nil
+	a.resetWorkerIndexLocked()
 	a.forgetReached()
 	a.scopeMu.Unlock()
 }
@@ -1593,7 +1609,11 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 func (a *Agent) finalizeClientMocks(ctx context.Context, storage *ClientMockStorage) {
 	storage.id = a.nextStorageID.Add(1)
 	a.invalidateStagedUnfiltered()
+	if pws, ok := a.Proxy.(exactPoolWindowSetter); ok {
+		_ = pws.SetExactPoolWindow(nil)
+	}
 	a.clearConcurrentMocks()
+	a.clearLastOwnedMocks()
 	// Close the superseded generation's on-disk store files (temp-file leak otherwise).
 	if prev, ok := a.clientMocks.Load(uint64(0)); ok {
 		if ps, _ := prev.(*ClientMockStorage); ps != nil {
@@ -1742,6 +1762,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
 			d.SetIndexBudget(resBudget.IndexBudgetBytes)
+			d.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
 			if capBytes := resBudget.BudgetBytes / 4; capBytes > 0 && capBytes < (128<<20) {
 				d.SetStartupCacheBudget(capBytes)
 			}
@@ -2067,6 +2088,14 @@ type pass2WindowState struct {
 
 type unfilteredWindowSetter interface {
 	SetUnfilteredWindow(w *proxyPkg.UnfilteredWindow) error
+}
+
+type exactPoolWindowSetter interface {
+	SetExactPoolWindow(w *proxyPkg.ExactPoolWindow) error
+}
+
+type exactPoolWindowKeptResetter interface {
+	ResetExactPoolWindowForKeptLearning()
 }
 
 type stageRetainPlan struct {
@@ -3222,6 +3251,9 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 		a.setStagedStartup(plan.stagedStartup)
 	} else {
 		a.invalidateStagedUnfiltered()
+		if pws, ok := a.Proxy.(exactPoolWindowSetter); ok {
+			_ = pws.SetExactPoolWindow(nil)
+		}
 		if err := a.Proxy.SetMocks(ctx, filteredMocks, unfilteredMocks); err != nil {
 			utils.LogError(a.logger, err, "failed to set mocks on proxy")
 			return err
@@ -3428,7 +3460,96 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 	}
 
 	// Load only what the filter will keep for this call (see loadPerTestMocks).
-	originalFiltered, err := a.loadPerTestMocksWithStartup(residentFiltered, disk, params, firstWindowStart, knownStartupCutoff, retainStartup, alsoLoad...)
+	// Under exact serving's initial stage, when the outside-test/worker pool
+	// exceeds the residency budget, keep the large pool lazily on disk via
+	// ExactPoolWindow instead of decoding every outside recording into RAM.
+	const exactStagePoolTriggerBytes = 16 << 20
+	const exactStagePoolBudgetBytes = 32 << 20
+	pws, hasPoolWinSetter := a.Proxy.(exactPoolWindowSetter)
+	var useExactPoolWindow bool
+	var preCutoffOffHeap bool
+	var stageCutoff time.Time
+	if exactUnfilteredSubset && disk != nil && len(residentFiltered) == 0 &&
+		disk.EstimatedDecodedBytes() > exactStagePoolTriggerBytes {
+		var preCutoffCount int
+		if cutoff, hasCutoff := stagingStartupCutoff(params); hasCutoff {
+			stageCutoff = cutoff
+			var cntErr error
+			preCutoffCount, cntErr = disk.CountBefore(cutoff)
+			if cntErr != nil {
+				utils.LogError(a.logger, cntErr, "failed to count pre-cutoff startup mocks in on-disk store")
+				return nil, nil, stageRetainPlan{}, cntErr
+			}
+			preCutoffOffHeap = preCutoffCount > unfilteredResidentLimit
+		}
+		if len(alsoLoad) > unfilteredResidentLimit || preCutoffOffHeap {
+			keyPagedCount := 0
+			kinds := disk.KindsPresent()
+			for _, k := range kinds {
+				if proxyPkg.ExactPoolKeyPagedKind(k) {
+					keyPagedCount += disk.CountByKind(k)
+				}
+			}
+			var skipReason string
+			switch {
+			case proxyPkg.MockWindowDisabled():
+				skipReason = "mock_window_disabled"
+			case !isWindowedProxy:
+				skipReason = "proxy_not_windowed"
+			case !hasPoolWinSetter:
+				skipReason = "proxy_no_pool_window_setter"
+			case !disk.HasCompactIndex():
+				skipReason = "no_compact_disk_index"
+			case keyPagedCount <= unfilteredResidentLimit:
+				skipReason = "no_key_paged_kind_over_limit"
+			default:
+				useExactPoolWindow = true
+			}
+			if skipReason != "" && a.logger != nil {
+				a.logger.Warn("exact pool window fell back to eager staging",
+					zap.String("reason", skipReason),
+					zap.Int("also_load", len(alsoLoad)),
+					zap.Int("key_paged_count", keyPagedCount),
+					zap.Int("limit", unfilteredResidentLimit),
+				)
+			}
+		}
+	}
+
+	var originalFiltered []*models.Mock
+	var err error
+	if useExactPoolWindow {
+		var fallbackReason string
+		originalFiltered, fallbackReason, err = a.loadExactStagePoolPinned(disk, params, exactPinnedNames, alsoLoad, preCutoffOffHeap)
+		if err == nil && fallbackReason != "" {
+			if a.logger != nil {
+				a.logger.Warn("exact pool window fell back to eager staging",
+					zap.String("reason", fallbackReason),
+					zap.Int("pinned_names", len(exactPinnedNames)),
+					zap.Int("also_load", len(alsoLoad)),
+					zap.Int("limit", unfilteredResidentLimit),
+				)
+			}
+			useExactPoolWindow = false
+		}
+		if err == nil && useExactPoolWindow {
+			poolWin, pwErr := proxyPkg.NewExactPoolWindow(disk, exactStagePoolBudgetBytes, alsoLoad, preCutoffOffHeap, stageCutoff, a.logger)
+			if pwErr != nil {
+				utils.LogError(a.logger, pwErr, "failed to initialize bounded exact pool window")
+				return nil, nil, stageRetainPlan{}, pwErr
+			}
+			if setErr := pws.SetExactPoolWindow(poolWin); setErr != nil {
+				utils.LogError(a.logger, setErr, "failed to install bounded exact pool window on proxy")
+				return nil, nil, stageRetainPlan{}, setErr
+			}
+		}
+	}
+	if !useExactPoolWindow {
+		if hasPoolWinSetter && (exactUnfilteredSubset || params.AfterTime.Equal(models.BaseTime)) {
+			_ = pws.SetExactPoolWindow(nil)
+		}
+		originalFiltered, err = a.loadPerTestMocksWithStartup(residentFiltered, disk, params, firstWindowStart, knownStartupCutoff, retainStartup, alsoLoad...)
+	}
 	if err != nil {
 		utils.LogError(a.logger, err, "failed to load this test's per-test mocks from the agent's on-disk store; the temp file may be unreadable or the pool was superseded mid-test")
 		return nil, nil, stageRetainPlan{}, err

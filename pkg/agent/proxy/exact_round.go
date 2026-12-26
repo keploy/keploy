@@ -1904,10 +1904,7 @@ func (h *heldScope) BaseMockDb() integrations.MockMemDb { return h.MockManager }
 // unspent, and learned-state visibility filters identically to GetUnFilteredMocks.
 func (h *heldScope) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
 	out, _ := h.held(chunk, nil)
-	if v := h.readView(); v != nil {
-		out = v.keep(out)
-	}
-	return out
+	return h.filterWindowChunkIn(h.readView(), out)
 }
 
 func (h *heldScope) GetSessionMocks() ([]*models.Mock, error) {

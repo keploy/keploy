@@ -1739,7 +1739,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// cached path/id index (ordered by recordedBefore, never dropped on
 		// keeping-door consumes) in O(bucket) instead of scanning the whole
 		// pool on every start-up or gap call.
-		if hasOTPool && otSnap != nil && otSnap.indexed && !openOnly && !refusedOnly && !fallbackOnly && !envActive && len(urlNoise) == 0 && len(otSnap.unparsed) == 0 && (!hasURLRedaction() || len(otSnap.byRedacted) == 0) && input.url != nil {
+		if hasOTPool && otSnap != nil && otSnap.indexed && !exactGiant && !coarseGiant && !openOnly && !refusedOnly && !fallbackOnly && !envActive && len(urlNoise) == 0 && len(otSnap.unparsed) == 0 && (!hasURLRedaction() || len(otSnap.byRedacted) == 0) && input.url != nil {
 			if otSnap.hasOpenAtStop && shouldHoldOpenAtStopRearmFor(input, filterOutsideBucket(mockDb, otSnap.allRaw), headerNoise, exactMatch) {
 				return false, nil, nil, nil
 			}
@@ -1917,7 +1917,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			h.Logger.Debug(fmt.Sprintf("Length of unfilteredMocks:%v", len(unfilteredMocks)))
 		}
 
-		hasGiantPool := !hasOTPool && (exactGiant || (!exactMatch && coarseGiant))
+		hasGiantPool := exactGiant || (!exactMatch && coarseGiant)
 		if len(unfilteredMocks) == 0 && !hasGiantPool {
 			phase := models.MatchPhaseNoMocks
 			if integrations.WindowKindActive(mockDb, models.HTTP) && integrations.WindowTotalByKind(mockDb, models.HTTP) > 0 {
@@ -2135,7 +2135,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// helper method so its streaming closures do not cause matchCascade's
 		// stack locals (noiseEngine, endTurn, ctx) to escape on the normal
 		// non-giant hot path (decode_cost_test.go).
-		if giantHTTP && !hasOTPool {
+		if giantHTTP {
 			if fallbackOnly {
 				// Failure Mode B (exactGiant, exact cohort > 4096) stays
 				// fail-closed and never runs the absent-header fallback.

@@ -106,7 +106,10 @@ import (
 // (installExactWith), so two test views with such a pool view between them
 // share one, and with it their shared part (sharedIdent): what a test view
 // shows of it is read by name alone (declaredInPool).
-type poolSlice struct{ names map[string]struct{} }
+type poolSlice struct {
+	names map[string]struct{}
+	raw   []string
+}
 
 // has reports whether name is one of the slice's.
 func (p *poolSlice) has(name string) bool {
@@ -121,6 +124,9 @@ func (p *poolSlice) has(name string) bool {
 // except for which of its test mocks have answered and what its open test
 // was served (mu).
 type exactView struct {
+	// viewSeq uniquely identifies each installed exactView monotonically within
+	// a MockManager without retaining pointers to old views.
+	viewSeq uint64
 	// test is the open test's ID; "" while no test is open.
 	test string
 	// atAppStart is stamped once when the view is installed: true only for a
@@ -173,7 +179,13 @@ type exactView struct {
 	// in the gap before its window, and its own (InFlightIntoOpenTest).
 	inFlight map[string]bool
 	// pool is, while no test is open, the names of the pool slice served.
-	pool map[string]struct{}
+	// poolShared, when non-nil, is the exact *poolSlice whose names map pool
+	// aliases (avoiding repeated O(N) maps.Equal scans across test gaps).
+	// poolRaw keeps the cloned input slice so installExactWith can store it on
+	// lastPool for duplicate-safe O(N) slice reuse.
+	pool       map[string]struct{}
+	poolShared *poolSlice
+	poolRaw    []string
 	// declared is, on a view installed while keploy.yaml declares session
 	// calls (models.SessionCallsDeclared), the pool slice of the pool view
 	// installed last (a pool view's own): in a test, its recordings a
@@ -564,7 +576,8 @@ func (v *exactView) hear(mk *models.Mock) {
 // exactState is a manager's exact serving: off until the agent turns it on
 // for a replay session (view nil), off again at the next one.
 type exactState struct {
-	view atomic.Pointer[exactView]
+	view    atomic.Pointer[exactView]
+	viewSeq atomic.Uint64
 	// piiMaskedServed tracks per-test PII-masked answer relaxation
 	// when exact matching is armed via SetExactMatching without an exactView.
 	// Cleared on SetExactMatching, SetScopeMocksWithReplaced, ResetForReplaySession,
@@ -1096,11 +1109,15 @@ func (c *exactClaims) takenByOther(epoch uint64, name, test string, asCand bool)
 // what ServeExactWorkerSkipped said of them: those that are a skipped test's
 // reads.
 type reachedWorker struct {
-	set           map[string]struct{}
-	order         map[string]int
-	skippedReads  map[string]struct{}
-	reusable      map[string]struct{}
-	reusableRules map[string]struct{}
+	set             map[string]struct{}
+	order           map[string]int
+	skippedReads    map[string]struct{}
+	reusable        map[string]struct{}
+	reusableRules   map[string]struct{}
+	rawNames        []string
+	rawSkipped      []string
+	rawReusable     []string
+	rawRuleReusable []string
 }
 
 // stagingNames is a set of mock names that belongs to one staging
@@ -1450,6 +1467,46 @@ func (m *MockManager) noteWindowAdmitted(entries []treeBatchEntry) {
 	}
 }
 
+// notePoolWindowAdmitted registers mocks inserted into m.startup by
+// ExactPoolWindow into the current staging epoch's admitted set without
+// acquiring round.mu or swapMu.
+func (m *MockManager) notePoolWindowAdmitted(entries []treeBatchEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	st := m.exact.outside.cur.Load()
+	if st == nil || st.epoch != m.stagingEpoch.Load() {
+		return
+	}
+	for _, e := range entries {
+		if e.mk == nil || e.mk.Name == "" {
+			continue
+		}
+		if st.staged[e.mk.Name] == nil {
+			st.admitted.LoadOrStore(e.mk.Name, e.mk)
+		}
+	}
+}
+
+// forgetPoolWindowAdmitted removes evicted ExactPoolWindow mocks from the
+// current staging epoch's admitted map so Go GC can reclaim their payloads once
+// removed from m.startup. Subsequent consumes still resolve cleanly via
+// ExactPoolWindow.ResolveOffHeap.
+func (m *MockManager) forgetPoolWindowAdmitted(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	st := m.exact.outside.cur.Load()
+	if st == nil || st.epoch != m.stagingEpoch.Load() {
+		return
+	}
+	for _, name := range names {
+		if name != "" {
+			st.admitted.Delete(name)
+		}
+	}
+}
+
 // lookupLiveOutsideMock checks the exact live trees (filtered, unfiltered,
 // startup) and carry-over pool that reads walk, using an O(log N) key/ID fast
 // path on the trees, then an O(1) carry-over lookup, then O(1) incrementally
@@ -1527,41 +1584,42 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 	if admitted := m.resolveAppStartDiskMock(v, st, mk); admitted != nil {
 		return admitted
 	}
-	w := m.activeUnfilteredWindow()
-	if w == nil || w.store == nil {
-		return nil
+	if w := m.activeUnfilteredWindow(); w != nil && w.store != nil {
+		var meta OffHeapEntryMeta
+		var ok bool
+		var err error
+		if mk.TestModeInfo.ID >= 0 {
+			meta, ok, err = w.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
+		}
+		if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
+			meta, ok, err = w.store.LookupEntryMetaByName(mk.Name)
+		}
+		if err == nil && ok && meta.Name == mk.Name && (meta.Kind == "" || meta.Kind == mk.Kind) &&
+			!(v != nil && v.atAppStart && (meta.OrigLifetime == models.LifetimePerTest && meta.GlobalIdx >= 0 || mk.TestModeInfo.Lifetime == models.LifetimePerTest)) &&
+			(meta.ReqTsNano == 0 || mk.Spec.ReqTimestampMock.UnixNano() == meta.ReqTsNano) {
+			if st != nil && st.matchDiskVerified(mk) {
+				actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
+				return actual.(*models.Mock)
+			}
+			if decoded, decErr := w.store.DecodeOffHeapMeta(meta); decErr == nil && decoded != nil {
+				if st != nil {
+					actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
+					return actual.(*models.Mock)
+				}
+				return decoded
+			}
+		}
 	}
-	var meta OffHeapEntryMeta
-	var ok bool
-	var err error
-	if mk.TestModeInfo.ID >= 0 {
-		meta, ok, err = w.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		if decoded, ok := pw.ResolveOffHeap(mk); ok {
+			if st != nil {
+				actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
+				return actual.(*models.Mock)
+			}
+			return decoded
+		}
 	}
-	if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
-		meta, ok, err = w.store.LookupEntryMetaByName(mk.Name)
-	}
-	if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
-		return nil
-	}
-	if v != nil && v.atAppStart && (meta.OrigLifetime == models.LifetimePerTest && meta.GlobalIdx >= 0 || mk.TestModeInfo.Lifetime == models.LifetimePerTest) {
-		return nil
-	}
-	if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
-		return nil
-	}
-	if st != nil && st.matchDiskVerified(mk) {
-		actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
-		return actual.(*models.Mock)
-	}
-	decoded, err := w.store.DecodeOffHeapMeta(meta)
-	if err != nil || decoded == nil {
-		return nil
-	}
-	if st != nil {
-		actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
-		return actual.(*models.Mock)
-	}
-	return decoded
+	return nil
 }
 
 // enableTierNameIndexes arms incremental byName indexing on the manager's
@@ -4150,15 +4208,10 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 		}
 		psp := &exactView{poolKey: poolKey, isPreSendPool: true}
 		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.pool) > 0 {
-			psp.pool = make(map[string]struct{}, len(prevBeforeClose.pool))
-			for n := range prevBeforeClose.pool {
-				psp.pool[n] = struct{}{}
-			}
+			// pool maps are immutable once published on an exactView.
+			psp.pool = prevBeforeClose.pool
 		} else if last := m.exact.lastPool.Load(); last != nil && len(last.names) > 0 {
-			psp.pool = make(map[string]struct{}, len(last.names))
-			for n := range last.names {
-				psp.pool[n] = struct{}{}
-			}
+			psp.pool = last.names
 		}
 		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.owned) > 0 {
 			prevBeforeClose.mu.Lock()
@@ -4924,10 +4977,23 @@ func (m *MockManager) ServeExactPoolWithTrailing(key string, names []string, ahe
 	if m.exact.beforeInstall != nil {
 		m.exact.beforeInstall()
 	}
-	v := &exactView{poolKey: key, pool: make(map[string]struct{}, len(names))}
-	for _, n := range names {
-		v.pool[n] = struct{}{}
+	var poolMap map[string]struct{}
+	var shared *poolSlice
+	var poolRaw []string
+	if last := m.exact.lastPool.Load(); last != nil && (len(last.raw) > 0 || len(last.names) == 0) && len(last.raw) == len(names) && slices.Equal(last.raw, names) {
+		poolMap = last.names
+		shared = last
 	}
+	if poolMap == nil {
+		poolMap = make(map[string]struct{}, len(names))
+		for _, n := range names {
+			poolMap[n] = struct{}{}
+		}
+		if len(names) > 0 {
+			poolRaw = slices.Clone(names)
+		}
+	}
+	v := &exactView{poolKey: key, pool: poolMap, poolShared: shared, poolRaw: poolRaw}
 	kept := map[string]bool{}
 	if len(ahead) > 0 || len(trailing) > 0 {
 		v.gen = m.exact.gen.Add(1)
@@ -5035,14 +5101,27 @@ func (m *MockManager) ServeExactWorkerReusableRules(names, curatedReusable, rule
 
 func (m *MockManager) setExactWorker(names, skipped, reusable, ruleReusable []string) {
 	m.enableTierNameIndexes()
+	needOrder := m.exact.bg.Load() != nil
+	if prev := m.exact.worker.Load(); prev != nil && (!needOrder || len(prev.order) == len(prev.set)) &&
+		slices.Equal(prev.rawNames, names) &&
+		slices.Equal(prev.rawSkipped, skipped) &&
+		slices.Equal(prev.rawReusable, reusable) &&
+		slices.Equal(prev.rawRuleReusable, ruleReusable) {
+		return
+	}
 	set := make(map[string]struct{}, len(names))
-	order := make(map[string]int, len(names))
+	var order map[string]int
+	if needOrder {
+		order = make(map[string]int, len(names))
+	}
 	for _, n := range names {
 		if n == "" {
 			continue
 		}
-		if _, dup := set[n]; !dup {
-			order[n] = len(order)
+		if needOrder {
+			if _, dup := set[n]; !dup {
+				order[n] = len(order)
+			}
 		}
 		set[n] = struct{}{}
 	}
@@ -5064,7 +5143,17 @@ func (m *MockManager) setExactWorker(names, skipped, reusable, ruleReusable []st
 			rules[n] = struct{}{}
 		}
 	}
-	m.exact.worker.Store(&reachedWorker{set: set, order: order, skippedReads: reads, reusable: reus, reusableRules: rules})
+	m.exact.worker.Store(&reachedWorker{
+		set:             set,
+		order:           order,
+		skippedReads:    reads,
+		reusable:        reus,
+		reusableRules:   rules,
+		rawNames:        slices.Clone(names),
+		rawSkipped:      slices.Clone(skipped),
+		rawReusable:     slices.Clone(reusable),
+		rawRuleReusable: slices.Clone(ruleReusable),
+	})
 }
 
 // installExact makes v the view, then tells every parser that keeps an index
@@ -5086,6 +5175,7 @@ func (m *MockManager) installExact(v *exactView) { m.installExactWith(v, nil) }
 // round lock in the step that moves the round's generation and swaps v in:
 // what it changes is seen by a snapshot with v, never before it.
 func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) {
+	v.viewSeq = m.exact.viewSeq.Add(1)
 	v.outside, v.epoch, v.kept, v.trails = &m.exact.outside, &m.stagingEpoch, &m.exact.kept, &m.exact.poolTrails
 	v.claims = &m.exact.claims
 	v.series = &m.exact.poolSeries
@@ -5094,8 +5184,8 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		v.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(m.stagingEpoch.Load())
 		key := v.poolKey
 		m.exact.poolCursor.Store(&key)
-		if last := m.exact.lastPool.Load(); last == nil || !maps.Equal(last.names, v.pool) {
-			m.exact.lastPool.Store(&poolSlice{names: v.pool})
+		if last := m.exact.lastPool.Load(); last == nil || (last != v.poolShared && !maps.Equal(last.names, v.pool)) {
+			m.exact.lastPool.Store(&poolSlice{names: v.pool, raw: v.poolRaw})
 		}
 	} else if v.poolKey == "" {
 		if p := m.exact.poolCursor.Load(); p != nil {
@@ -5241,6 +5331,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		}
 	}
 	r.mu.Unlock()
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		pw.EvictOverBudget(m)
+	}
 	if len(carryRes.kinds) > 0 || carryRes.leftOut > 0 {
 		m.refreshCarryPIIMasked()
 		if carryRes.leftOut > 0 {
@@ -5327,6 +5420,11 @@ func (m *MockManager) stagedKinds() map[models.Kind]struct{} {
 		kinds[k] = struct{}{}
 	}
 	m.revMu.RUnlock()
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		for _, k := range pw.Kinds() {
+			kinds[k] = struct{}{}
+		}
+	}
 	return kinds
 }
 
