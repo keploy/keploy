@@ -695,7 +695,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						db = integrations.OwnRepeatRead(db, call, func() bool {
 							return h.ownCall(reqCtx, input, held, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseStrict())
 						})
-						if h.verifying() || h.mayHaveLearnedMatch(db, mockDb, opts.Learn) {
+						if (opts.Learn || opts.NoiseStrict() || provenswitch.On()) && (h.verifying() || h.mayHaveLearnedMatch(db, mockDb, opts.Learn)) {
 							stub, err = h.learnedMatchOf(reqCtx, input, db, mockDb, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(mockDb), opts)
 							ok = stub != nil
 						}

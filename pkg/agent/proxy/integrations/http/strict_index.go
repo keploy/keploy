@@ -1017,7 +1017,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 					((look.ownedIx != nil && len(look.ownedIx.byKey[pk]) > 16) ||
 						len(look.owned) > 16 ||
 						(look.ix != nil && len(look.ix.byPath[pk]) > 16))
-				if !singleMarkedFast {
+				if mayAdmit && !singleMarkedFast {
 					// All fits relied on noise marks; fall through to ONE-DOOR
 					// ranking in strictServeKnown -> strictDynamicValServe so
 					// marked and unmarked recordings compete by fewest diffs.

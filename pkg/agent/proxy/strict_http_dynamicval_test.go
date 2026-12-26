@@ -5030,9 +5030,9 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 	t.Run("exact_index_reused_across_window_slides_targeted_load_and_fail_closed", func(t *testing.T) {
 		h := httpint.New(zap.NewNop())
 
-		m1 := makeDynHTTPMock("j-t1-x", http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", `{"owner":"t1-x"}`, t1Start.Add(time.Second))
-		m2 := makeDynHTTPMock("j-t2-y", http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", `{"owner":"t2-y"}`, t2Start.Add(time.Second))
-		mUnrel := makeDynHTTPMock("j-unrelated", http.MethodGet, "store.local", "/v1/other?k=zzz", "", "", `{"owner":"other"}`, t1Start.Add(2*time.Second))
+		m1 := makeDynHTTPMock("j-t1-x", http.MethodGet, "store.local", "/v1/vals/mix-0", "", "", `{"owner":"t1-x"}`, t1Start.Add(time.Second))
+		m2 := makeDynHTTPMock("j-t2-y", http.MethodGet, "store.local", "/v1/vals/mix-1", "", "", `{"owner":"t2-y"}`, t2Start.Add(time.Second))
+		mUnrel := makeDynHTTPMock("j-unrelated", http.MethodGet, "store.local", "/v1/other/zzz", "", "", `{"owner":"other"}`, t1Start.Add(2*time.Second))
 		// Place j-unrelated BEFORE j-t1-x so targeted verification must skip
 		// j-unrelated instead of stopping only because j-t1-x came first.
 		loaded := writeAndLoadYAML(t, []*models.Mock{mUnrel, m2, m1})
@@ -5066,7 +5066,7 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 		mm.ServeExactTest("tc-1", []*models.Mock{loaded[2]})
 
 		// Dynamic miss in tc-1 builds both dynamicval KnownSet and exactSetSnapshot once.
-		_, _, _ = sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-9", "", "", nil))
+		_, _, _ = sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals/mix-9", "", "", nil))
 		afterInit := rangeCalls
 		if afterInit == 0 || afterInit > 2 {
 			t.Fatalf("expected 1..2 initial full-set scans (KnownSet + exactSetSnapshot), got rangeCalls=%d", afterInit)
@@ -5076,7 +5076,7 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 		mm.SetMocksWithWindow([]*models.Mock{loaded[1]}, nil, t2Start, t2End)
 		mm.ServeExactTest("tc-2", []*models.Mock{loaded[1]})
 		// Dynamic miss in tc-2 must reuse cached snapshot (zero new full-set scans!).
-		_, _, _ = sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-8", "", "", nil))
+		_, _, _ = sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals/mix-8", "", "", nil))
 		if rangeCalls != afterInit {
 			t.Fatalf("mid-set window slide must reuse exactSetSnapshot without rescanning, got rangeCalls=%d (before slide=%d)", rangeCalls, afterInit)
 		}
@@ -5085,7 +5085,7 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 		// NOT j-unrelated (unrelatedLoads unchanged, targetLoads increments by 1).
 		beforeUnrel := unrelatedLoads
 		beforeTarget := targetLoads
-		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", nil)); st == http.StatusOK {
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals/mix-0", "", "", nil)); st == http.StatusOK {
 			t.Fatalf("known mix-0 in tc-2 must be refused, got 200 body=%q", b)
 		}
 		if unrelatedLoads != beforeUnrel {
@@ -5108,7 +5108,7 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 		})
 		mmErr.SetMocksWithWindow([]*models.Mock{loadedErr[1]}, nil, models.BaseTime, t2End.Add(time.Hour))
 		mmErr.ServeExactTest("tc-2", []*models.Mock{loadedErr[1]})
-		if st, b, _ := sendDynamicRawHTTP(t, h, mmErr, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", nil)); st == http.StatusOK {
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmErr, makeRawReq(http.MethodGet, "store.local", "/v1/vals/mix-0", "", "", nil)); st == http.StatusOK {
 			t.Fatalf("disk read error during exact-value index build must fail closed, got 200 body=%q", b)
 		}
 	})

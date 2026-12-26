@@ -3,6 +3,7 @@ package http
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"sort"
@@ -140,6 +141,57 @@ func prevRepeatDateConflicts(prevRec, candMock *models.Mock) bool {
 		}
 		if _, ok1 := parseHTTPPlainDate(v1[0]); ok1 {
 			if _, ok2 := parseHTTPPlainDate(v2[0]); ok2 {
+				return true
+			}
+		}
+	}
+	b1 := recordedBody(prevRec.Spec.HTTPReq)
+	b2 := recordedBody(candMock.Spec.HTTPReq)
+	if len(b1) > 0 && len(b2) > 0 && !bytes.Equal(b1, b2) && len(b1) <= 64<<10 && len(b2) <= 64<<10 {
+		if jsonBodyPlainDateConflicts(b1, b2) {
+			return true
+		}
+	}
+	return false
+}
+
+func jsonBodyPlainDateConflicts(b1, b2 []byte) bool {
+	var v1, v2 any
+	if json.Unmarshal(b1, &v1) != nil || json.Unmarshal(b2, &v2) != nil {
+		return false
+	}
+	return jsonValuesPlainDateConflict(v1, v2)
+}
+
+func jsonValuesPlainDateConflict(a, b any) bool {
+	switch x := a.(type) {
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		if !ok {
+			return false
+		}
+		for k, xv := range x {
+			if yv, exists := y[k]; exists && jsonValuesPlainDateConflict(xv, yv) {
+				return true
+			}
+		}
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if jsonValuesPlainDateConflict(x[i], y[i]) {
+				return true
+			}
+		}
+	case string:
+		y, ok := b.(string)
+		if !ok || x == y {
+			return false
+		}
+		if _, ok1 := parseHTTPPlainDate(x); ok1 {
+			if _, ok2 := parseHTTPPlainDate(y); ok2 {
 				return true
 			}
 		}
@@ -805,9 +857,17 @@ func requestHasNearNowClockToken(input *req, mockDb integrations.MockMemDb) bool
 		return true
 	}
 	if input.url != nil {
-		for _, seg := range strings.Split(strings.Trim(input.url.Path, "/"), "/") {
+		segs := strings.Split(strings.Trim(input.url.Path, "/"), "/")
+		for _, seg := range segs {
 			if checkToken(seg) {
 				return true
+			}
+		}
+		for i := 0; i+2 < len(segs); i++ {
+			if len(segs[i]) == 4 && len(segs[i+1]) >= 1 && len(segs[i+1]) <= 2 && len(segs[i+2]) >= 1 && len(segs[i+2]) <= 2 {
+				if checkToken(segs[i] + "-" + segs[i+1] + "-" + segs[i+2]) {
+					return true
+				}
 			}
 		}
 		if input.url.RawQuery != "" {
@@ -1133,6 +1193,34 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 		}
 		if hasAnyKnownDateOrTimeLiveVal(baseOpts, inboundIdx, cand.liveVals) {
 			continue
+		}
+		// If any earlier recording in pool carries cand's recorded date/time
+		// value in its own response body (e.g. a paging chain where page 0 ->
+		// "next": "2026-12-19" and page 1 -> "next": "2026-12-18"), cand is a
+		// downstream continuation page and must never override eq.
+		if !eqServedInReplay {
+			downstreamPage := false
+			for _, prev := range pool {
+				if prev == nil || prev == m || prev.Spec.HTTPResp == nil || !recordedBefore(prev, m) {
+					continue
+				}
+				prevBody := prev.Spec.HTTPResp.EffectiveBody()
+				if prevBody == "" {
+					continue
+				}
+				for _, rv := range cand.recVals {
+					if len(rv) >= 8 && strings.Contains(prevBody, rv) {
+						downstreamPage = true
+						break
+					}
+				}
+				if downstreamPage {
+					break
+				}
+			}
+			if downstreamPage {
+				continue
+			}
 		}
 		// A fixed date more than 31 days from both recAt and now earns no
 		// clock-distance credit over an unused recording that is exactly equal, except for

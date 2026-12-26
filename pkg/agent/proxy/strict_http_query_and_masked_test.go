@@ -65,32 +65,21 @@ func TestStrictHTTP_QueryRefusalAndCursorRule(t *testing.T) {
 	t.Run("swapamt_g_refused_never_borrows_other_test", func(t *testing.T) {
 		m1 := makeDynHTTPMock("swap-1", http.MethodGet, "api.local", "/swapamt_g?amount=5213&city=Pune", "", "", `{"answer":"1/1"}`, recAt.Add(1*time.Second))
 		m2 := makeDynHTTPMock("swap-2", http.MethodGet, "api.local", "/swapamt_g?amount=5226&city=Pune", "", "", `{"answer":"2/1"}`, recAt.Add(12*time.Second))
-
-		disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
-		if err != nil {
-			t.Fatalf("NewDiskMocksWithBudget: %v", err)
-		}
-		t.Cleanup(func() { _ = disk.Close() })
-		for _, m := range []*models.Mock{m1, m2} {
-			if err := disk.Add(m); err != nil {
-				t.Fatalf("disk.Add(%s): %v", m.Name, err)
-			}
-		}
-		disk.Finalize()
+		m1.TestModeInfo.IsFiltered = true
+		m1.TestModeInfo.Lifetime = models.LifetimePerTest
+		m2.TestModeInfo.IsFiltered = true
+		m2.TestModeInfo.Lifetime = models.LifetimePerTest
 
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
 		mm.ResetForReplaySession()
 		mm.ArmSetFence()
+		mm.SetExactMatching(true)
 		mm.SeedRecordedWindows([]models.TestWindow{
 			{TestCase: "test-1", Start: recAt, End: recAt.Add(5 * time.Second)},
 			{TestCase: "test-2", Start: recAt.Add(10 * time.Second), End: recAt.Add(15 * time.Second)},
 		})
-		mm.SetColdCacheSource(disk.RangeKeysMeta)
-		mm.SetColdCacheOwners(map[string]string{
-			m1.Name: "test-1",
-			m2.Name: "test-2",
-		}, []string{"test-1", "test-2"}, nil, false)
+		wireRecordedAllForTest(mm, []*models.Mock{m1, m2})
 		mm.SetMocksWithWindow([]*models.Mock{m1}, nil, models.BaseTime, recAt.Add(time.Hour))
 		mm.ServeExactTest("test-1", []*models.Mock{m1})
 
@@ -604,6 +593,139 @@ func TestStrictHTTP_OutsideTestChangedWriteReceiptCondition(t *testing.T) {
 			`{"tenant":"beta","value":9.9}`, map[string]string{"X-Tenant": "alpha"})
 		if st != http.StatusBadGateway {
 			t.Fatalf("another body.tenant must be refused: status=%d body=%q", st, body)
+		}
+	})
+
+	t.Run("outside_write_rotating_credentials_sigv4_jwt_masked_apikey_and_distinct_jwt_users", func(t *testing.T) {
+		mkJWT := func(sub, jti string) string {
+			hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+			pay := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"sub":%q,"jti":%q}`, sub, jti)))
+			return "Bearer " + hdr + "." + pay + ".sigA1b2C3d4" + jti
+		}
+
+		// 1. AWS SigV4 with changed body + new signature -> served.
+		mSig := makeDynHTTPMock("sigv4-1", http.MethodPost, "dynamodb.us-east-1.amazonaws.com", "/",
+			"application/x-amz-json-1.0", `{"TableName":"leases","state":"open"}`, `{}`, t0.Add(time.Second))
+		mSig.Spec.HTTPReq.Header["X-Amz-Target"] = "DynamoDB_20120810.UpdateItem"
+		mSig.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=AKIAFAKEKEY123456789/20261224/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-date, Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		mmSig := newOutsideMM(t, []*models.Mock{mSig}, "sigv4-pool")
+		h := httpint.New(zap.NewNop())
+		st, b := sendRawHTTPWithHeaders(t, h, mmSig, http.MethodPost, "dynamodb.us-east-1.amazonaws.com", "/",
+			"application/x-amz-json-1.0", `{"TableName":"leases","state":"renewed"}`, map[string]string{
+				"X-Amz-Target":  "DynamoDB_20120810.UpdateItem",
+				"Authorization": "AWS4-HMAC-SHA256 Credential=AKIAFAKEKEY123456789/20261225/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-date, Signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			})
+		if st != http.StatusOK || b != `{}` {
+			t.Fatalf("SigV4 outside write with new signature + body: status=%d body=%q, want 200 {}", st, b)
+		}
+
+		// 2. Per-call JWT (same sub, new jti/sig) served; different JWT user (bob vs alice) refused.
+		mJWT := makeDynHTTPMock("jwt-1", http.MethodPost, "api.local", "/v1/jobs",
+			"application/json", `{"state":"open"}`, `{}`, t0.Add(time.Second))
+		mJWT.Spec.HTTPReq.Header["Authorization"] = mkJWT("alice", "1")
+		mmJWT := newOutsideMM(t, []*models.Mock{mJWT}, "jwt-pool")
+		st, b = sendRawHTTPWithHeaders(t, h, mmJWT, http.MethodPost, "api.local", "/v1/jobs",
+			"application/json", `{"state":"active"}`, map[string]string{"Authorization": mkJWT("alice", "2")})
+		if st != http.StatusOK || b != `{}` {
+			t.Fatalf("per-call JWT same sub: status=%d body=%q, want 200 {}", st, b)
+		}
+		// Distinct JWT user bob must be refused even with receipt fallback.
+		st, b = sendRawHTTPWithHeaders(t, h, mmJWT, http.MethodPost, "api.local", "/v1/jobs",
+			"application/json", `{"state":"closed"}`, map[string]string{"Authorization": mkJWT("bob", "3")})
+		if st != http.StatusBadGateway {
+			t.Fatalf("different JWT user bob must be refused: status=%d body=%q, want 502", st, b)
+		}
+
+		// 3. Masked recorded Authorization + dummy CI x-api-key with changed body -> served.
+		mMask := makeDynHTTPMock("mask-auth-1", http.MethodPost, "api.local", "/v1/events",
+			"application/json", `{"state":"open"}`, `{}`, t0.Add(time.Second))
+		mMask.Spec.HTTPReq.Header["Authorization"] = "Bearer [REDACTED]"
+		mMask.Spec.HTTPReq.Header["X-Api-Key"] = "rec-ci-key-1"
+		mmMask := newOutsideMM(t, []*models.Mock{mMask}, "mask-auth-pool")
+		st, b = sendRawHTTPWithHeaders(t, h, mmMask, http.MethodPost, "api.local", "/v1/events",
+			"application/json", `{"state":"closed"}`, map[string]string{
+				"Authorization": "Bearer live-rotated-opaque-tok-99",
+				"X-Api-Key":     "dummy-ci-key-2",
+			})
+		if st != http.StatusOK || b != `{}` {
+			t.Fatalf("masked Authorization + dummy CI x-api-key: status=%d body=%q, want 200 {}", st, b)
+		}
+	})
+
+	t.Run("outside_write_eureka_heartbeat_changed_query_uses_receipt_fallback", func(t *testing.T) {
+		m1 := makeDynHTTPMock("eureka-1", http.MethodPut, "eureka.local",
+			"/eureka/apps/ORDERS/orders-1?status=UP&lastDirtyTimestamp=1703512345678",
+			"", "", "", t0.Add(time.Second))
+		m1.Spec.HTTPReq.URLParams = map[string]string{
+			"status":             "UP",
+			"lastDirtyTimestamp": "1703512345678",
+		}
+		mm := newOutsideMM(t, []*models.Mock{m1}, "eureka-pool")
+		h := httpint.New(zap.NewNop())
+		// Call 1 consumes unused recording.
+		st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPut, "eureka.local",
+			"/eureka/apps/ORDERS/orders-1?status=UP&lastDirtyTimestamp=1703519000001", "", "", nil)
+		if st != http.StatusOK || b != "" {
+			t.Fatalf("eureka heartbeat 1: status=%d body=%q, want 200 empty", st, b)
+		}
+		// Call 2 & 3 after unused exhausted -> answered by pure-receipt fallback.
+		for i := 2; i <= 3; i++ {
+			st, b = sendRawHTTPWithHeaders(t, h, mm, http.MethodPut, "eureka.local",
+				fmt.Sprintf("/eureka/apps/ORDERS/orders-1?status=UP&lastDirtyTimestamp=170351900000%d", i), "", "", nil)
+			if st != http.StatusOK || b != "" {
+				t.Fatalf("eureka heartbeat %d: status=%d body=%q, want 200 empty receipt fallback", i, st, b)
+			}
+		}
+	})
+}
+
+func TestStrictHTTP_QueryAppMintedTokensAndLongDigitsServed(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	replayNow := recAt.Add(30 * time.Second)
+
+	cases := []struct {
+		name    string
+		route   string
+		param   string
+		recVal  string
+		liveVal string
+	}{
+		{"prefixed_epoch_ref", "/v3/transactions/verify", "tx_ref", "order-1703512345678", "order-1703519999999"},
+		{"k8s_pod_holder", "/leases", "holder", "orders-7d9f8b6c5-x2x4q", "orders-9b4c7a1d2-k8m3p"},
+		{"nanoid_with_hyphen", "/status", "ref", "V1StGXR8_Z5jdHi6B-myT", "K9QmN2P4_X7abCd3F-zxR"},
+		{"snowflake_19_digits", "/inventory/lock", "orderId", "1703512345678901234", "1703519999999876543"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			recPath := fmt.Sprintf("%s?%s=%s", tc.route, tc.param, url.QueryEscape(tc.recVal))
+			livePath := fmt.Sprintf("%s?%s=%s", tc.route, tc.param, url.QueryEscape(tc.liveVal))
+			m := makeDynHTTPMock("m-"+tc.name, http.MethodGet, "api.local", recPath, "", "", `{"answer":"own"}`, recAt)
+			mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{m}, replayNow, "")
+			if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", livePath, "", "", nil); st != http.StatusOK || b != `{"answer":"own"}` {
+				t.Fatalf("%s (%s %s -> %s): status=%d body=%q, want 200 own", tc.name, tc.param, tc.recVal, tc.liveVal, st, b)
+			}
+		})
+	}
+	// Known snowflake id from another recording must still be refused.
+	t.Run("known_snowflake_id_from_other_recording_refused", func(t *testing.T) {
+		mOwn := makeDynHTTPMock("m-own", http.MethodGet, "api.local", "/inventory/lock?orderId=1703512345678901234", "", "", `{"answer":"own"}`, recAt)
+		mOther := makeDynHTTPMock("m-other", http.MethodGet, "api.local", "/inventory/lock?orderId=1703519999999876543", "", "", `{"answer":"other"}`, recAt.Add(time.Second))
+		mOwn.TestModeInfo.IsFiltered = true
+		mOwn.TestModeInfo.Lifetime = models.LifetimePerTest
+		mOther.TestModeInfo.IsFiltered = true
+		mOther.TestModeInfo.Lifetime = models.LifetimePerTest
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return replayNow, true })
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		wireRecordedAllForTest(mm, []*models.Mock{mOwn, mOther})
+		mm.SetMocksWithWindow([]*models.Mock{mOwn}, nil, models.BaseTime, replayNow.Add(time.Hour))
+		mm.ServeExactTest("tc-own", []*models.Mock{mOwn})
+		h := httpint.New(zap.NewNop())
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/inventory/lock?orderId=1703519999999876543", "", "", nil); st != http.StatusBadGateway {
+			t.Fatalf("known snowflake id from other recording must be refused: status=%d body=%q", st, b)
 		}
 	})
 }

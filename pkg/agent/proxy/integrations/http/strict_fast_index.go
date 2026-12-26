@@ -2443,7 +2443,7 @@ func (h *HTTP) strictLastDoorServe(
 	if len(diffs) > 0 {
 		var ok bool
 		cand, ok = evalCandidateDynamicDiffs(ctx, input, input.url.Path, input.url.RawQuery, input.url.Query(), candMock, n, diffs, opts, bindings)
-		if !ok {
+		if !ok || cand.unclearInQuery || cand.queryCursorDiff {
 			return nil, false, nil
 		}
 	} else {

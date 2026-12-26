@@ -26,6 +26,7 @@ import (
 	"github.com/agnivade/levenshtein"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
@@ -3437,20 +3438,25 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		return true, served, nil, false, nil
 	}
 
-	outsideCall, _ := outsideTestPinned(ctx)
-	if outsideCall && isNarrowOutsideHTTPWrite(input) && idVaried {
-		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
-		liveDest := liveDestination(ctx, input)
-		schemaMatched = h.filterOutsideChangedWriteCandidates(ctx, input, liveDest, mockDb, strictN, schemaMatched)
-		if len(schemaMatched) == 0 {
-			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
-		}
-	}
-
 	laxExact := exactMatchingForCtx(ctx, mockDb)
 	if _, pinned := exactMatchingPinned(ctx); !pinned {
 		if s := storeOf(ctx); s != nil {
 			laxExact = exactMatchingFor(s)
+		}
+	}
+
+	outsideCall, _ := outsideTestPinned(ctx)
+	if outsideCall && isNarrowOutsideHTTPWrite(input) && idVaried && !laxExact {
+		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+		liveDest := liveDestination(ctx, input)
+		rawOutsideCands := schemaMatched
+		schemaMatched = h.filterOutsideChangedWriteCandidates(ctx, input, liveDest, mockDb, strictN, rawOutsideCands)
+		if len(schemaMatched) == 0 {
+			if receipt := h.selectOutsideChangedWriteReceiptFallback(ctx, input, liveDest, mockDb, strictN, rawOutsideCands); receipt != nil {
+				noteServedAs(how, false, false)
+				return true, receipt, nil, false, nil
+			}
+			return rd.miss(&matchDiag{phase: models.MatchPhaseStrict, schemaMatched: schemaMatched})
 		}
 	}
 	// Exact body match
@@ -7446,7 +7452,7 @@ func isHTTPOutsideReadOrPollPath(rawPath string) bool {
 		case "poll", "search", "_search", "_msearch", "_count", "query",
 			"find", "list", "get", "fetch", "read", "lookup", "check",
 			"verify", "validate", "status", "health", "healthz", "ready",
-			"readyz", "ping", "token", "auth", "login", "signin", "refresh",
+			"readyz", "ping", "heartbeat", "token", "auth", "login", "signin", "refresh",
 			"oauth", "introspect", "userinfo", "jwks", "graphql", "scroll",
 			"cursor", "next":
 			return true
@@ -7518,13 +7524,11 @@ func outsideMockBelongsToNoTest(
 			return false
 		}
 	}
-	placedOutside := false
 	if pools != nil {
 		if inPool, known := pools.InPool(m); known {
 			if !inPool {
 				return false
 			}
-			placedOutside = true
 		}
 	}
 	if windows != nil {
@@ -7533,12 +7537,8 @@ func outsideMockBelongsToNoTest(
 				if inside {
 					return false
 				}
-				placedOutside = true
 			}
 		}
-	}
-	if !placedOutside && m.TestModeInfo.IsFiltered {
-		return false
 	}
 	return true
 }
@@ -7558,6 +7558,16 @@ func isOutsideWriteWHOHeader(lowerKey string) bool {
 	return false
 }
 
+func isOutsideWriteCredentialHeader(lowerKey string) bool {
+	switch lowerKey {
+	case "authorization", "proxy-authorization", "cookie",
+		"x-api-key", "api-key", "x-auth-token", "x-access-token",
+		"x-amz-security-token", "x-amz-credential":
+		return true
+	}
+	return false
+}
+
 func outsideWriteWHOHeadersEqual(input *req, m *models.Mock, n strictNoise) bool {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return false
@@ -7568,7 +7578,7 @@ func outsideWriteWHOHeadersEqual(input *req, m *models.Mock, n strictNoise) bool
 		if !isOutsideWriteWHOHeader(lk) {
 			continue
 		}
-		if n.header[lk] {
+		if n.header[lk] && !isOutsideWriteCredentialHeader(lk) {
 			continue
 		}
 		recHdr[lk] = strings.TrimSpace(v)
@@ -7579,7 +7589,7 @@ func outsideWriteWHOHeadersEqual(input *req, m *models.Mock, n strictNoise) bool
 		if !isOutsideWriteWHOHeader(lk) {
 			continue
 		}
-		if n.header[lk] {
+		if n.header[lk] && !isOutsideWriteCredentialHeader(lk) {
 			continue
 		}
 		liveHdr[lk] = strings.TrimSpace(strings.Join(vs, ","))
@@ -7588,9 +7598,24 @@ func outsideWriteWHOHeadersEqual(input *req, m *models.Mock, n strictNoise) bool
 		return false
 	}
 	for k, rv := range recHdr {
-		if liveHdr[k] != rv {
-			return false
+		lv := liveHdr[k]
+		if lv == rv {
+			continue
 		}
+		if n.headerValueOnly[k] || isOutsideWriteCredentialHeader(k) {
+			if authid.IsMasked(rv) {
+				continue
+			}
+			rid, rk := authid.IdentityRecorded(rv, nil)
+			lid, lk := authid.Identity(lv)
+			if rk != authid.KindUnknown && lk != authid.KindUnknown &&
+				rk != authid.KindOpaque && lk != authid.KindOpaque &&
+				(rk != lk || rid != lid) {
+				return false
+			}
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -7868,14 +7893,33 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if len(diffs) == 0 {
 			continue
 		}
-		allBodyValueChanges := true
+		allAllowedValueChanges := true
 		for _, d := range diffs {
-			if d.diff.Kind != models.DiffKindValueChanged || !strings.HasPrefix(d.diff.Path, "body.") || isOutsideWriteProtectedBodyKey(d.diff.Path) {
-				allBodyValueChanges = false
+			if d.diff.Kind != models.DiffKindValueChanged || isOutsideWriteProtectedBodyKey(d.diff.Path) {
+				allAllowedValueChanges = false
 				break
 			}
+			if strings.HasPrefix(d.diff.Path, "body.") {
+				continue
+			}
+			if (strings.HasPrefix(d.diff.Path, "query.") || strings.HasPrefix(d.diff.Path, "path.")) && isHTTPPureReceiptResponse(m.Spec.HTTPResp) {
+				recVal := strings.TrimSpace(d.diff.Expected)
+				liveVal := strings.TrimSpace(d.diff.Actual)
+				if unq, err := strconv.Unquote(recVal); err == nil {
+					recVal = strings.TrimSpace(unq)
+				}
+				if unq, err := strconv.Unquote(liveVal); err == nil {
+					liveVal = strings.TrimSpace(unq)
+				}
+				if (isClockDateOrTimeToken(recVal) && isClockDateOrTimeToken(liveVal)) ||
+					(queryValueTypeClass(recVal) != "" && queryValueTypeClass(recVal) == queryValueTypeClass(liveVal)) {
+					continue
+				}
+			}
+			allAllowedValueChanges = false
+			break
 		}
-		if !allBodyValueChanges {
+		if !allAllowedValueChanges {
 			continue
 		}
 		fitting = append(fitting, fitEntry{mock: m, diffs: diffs})

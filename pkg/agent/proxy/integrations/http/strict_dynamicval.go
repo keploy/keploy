@@ -4162,6 +4162,10 @@ func isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal string, opts dyn
 	if isHighEntropyOpaqueToken(recVal) && isHighEntropyOpaqueToken(liveVal) {
 		return true
 	}
+	if cls := queryValueTypeClass(recVal); cls != "" && cls == queryValueTypeClass(liveVal) &&
+		!strings.ContainsAny(recVal, "@:./\\ \t\r\n") && !strings.ContainsAny(liveVal, "@:./\\ \t\r\n") {
+		return true
+	}
 	if opts.IndexIncomplete {
 		completeOpts := opts
 		completeOpts.IndexIncomplete = false
@@ -4674,6 +4678,29 @@ func isDateOrTimestampLikePair(recVal, liveVal string) bool {
 	return false
 }
 
+func isSameCommaSeparatedSet(a, b string) bool {
+	if !strings.Contains(a, ",") || !strings.Contains(b, ",") {
+		return false
+	}
+	pa := strings.Split(a, ",")
+	pb := strings.Split(b, ",")
+	if len(pa) != len(pb) {
+		return false
+	}
+	for i := range pa {
+		pa[i] = strings.TrimSpace(pa[i])
+		pb[i] = strings.TrimSpace(pb[i])
+	}
+	sort.Strings(pa)
+	sort.Strings(pb)
+	for i := range pa {
+		if pa[i] != pb[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func isAllASCIIDigits(s string) bool {
 	if len(s) == 0 {
 		return false
@@ -4815,7 +4842,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			s.pathLongIDExempt = true
 		}
 		queryAllowed := strings.HasPrefix(fieldPath, "query.") &&
-			(movedTime || isDateOrTimestampLikePair(recVal, liveVal) || kind == dynamicval.KindMeasured || isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal, opts))
+			(movedTime || isDateOrTimestampLikePair(recVal, liveVal) || kind == dynamicval.KindMeasured || isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal, opts) || isSameCommaSeparatedSet(recVal, liveVal))
 		s.noteUnclearKindMovedPath(fieldPath, reason, kind, movedTime, pathAppMinted || queryAllowed)
 		if kind != dynamicval.KindMeasured &&
 			len(recVal) >= 12 &&
@@ -5608,6 +5635,14 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 		if sameURLNoiseClass(urlNoise, recRem[0], liveRem[0]) {
 			s.addField(fieldPath, recRem[0])
 			return true
+		}
+		if len(recVals) > 1 && (!isPlainWordForListPairing(recRem[0]) || !isPlainWordForListPairing(liveRem[0])) {
+			prevUQ := s.unclearInQuery
+			ok := s.evalValuePair(fieldPath, recRem[0], liveRem[0], opts, bindings)
+			if ok && !prevUQ {
+				s.unclearInQuery = false
+			}
+			return ok
 		}
 		return s.evalValuePair(fieldPath, recRem[0], liveRem[0], opts, bindings)
 	}

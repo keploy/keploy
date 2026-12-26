@@ -51,7 +51,7 @@ func (h *HTTP) tryColdCacheRead(
 	if method != http.MethodGet && method != http.MethodHead {
 		return nil, false
 	}
-	if diag != nil && (diag.answered != nil || diag.variable != nil || (diag.phase == models.MatchPhaseStrict && !strictMissOnlyMissingNonMeaningHeaders(diag))) {
+	if diag != nil && (diag.answered != nil || diag.variable != nil) {
 		return nil, false
 	}
 	if !coldCacheMissAllowsLookup(lmiss) {
