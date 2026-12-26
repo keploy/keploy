@@ -179,6 +179,15 @@ type exactPlan struct {
 	// windows overlapped (overlap_candidates.go), computing each test's shared
 	// candidates on demand without materializing O(W*M) maps at plan time.
 	overlap *overlapPlan
+	// inFlightBg tracks background recordings that started in a gap outside
+	// every recorded test window and ended inside or after a later test
+	// (inflight_background.go).
+	inFlightBg *inFlightBgPlan
+	// trailingEligible holds each test's eligible non-delivery, non-answer-placed,
+	// non-carry-over owned recordings so any left unused when the test ends stay
+	// answerable in the gap until the next test opens.
+	trailingEligible map[string][]string
+	lastEndedTest    string
 	// overlapAnswerEvidenceSetFactory overrides the package-level Step (2a)
 	// whole-recording place-evidence factory for this plan (nil uses default).
 	overlapAnswerEvidenceSetFactory OverlapAnswerEvidenceSetFactory
@@ -1772,16 +1781,27 @@ func carriesLearning(states map[string]models.MockState) []models.MockState {
 	return out
 }
 
+// exactTestReleaser is implemented by instrumentations whose agent supports
+// holding a test's view in pre-send mode until the request is about to be sent.
+type exactTestReleaser interface {
+	ReleaseExactTest(ctx context.Context, testName string, notBefore time.Time) error
+}
+
 // serveExactTest opens test case name on the agent, served exactly its own
 // mocks, with what its opening carries (testOpening).
 func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name string, open testOpening) error {
 	plan.begin(name)
 	plan.noteOverlapBegin(name)
+	plan.lastEndedTest = ""
 	plan.testView = name
 	ex := &models.ExactServing{Test: name, Owned: plan.ownedServing(name)}
 	// keploy record's full round: the recordings it shares with the tests
 	// that ran beside it, after its own.
 	ex.Concurrent = plan.concurrentServing(name)
+	if _, canRelease := r.instrumentation.(exactTestReleaser); canRelease && !plan.hasMessageDelivery(name) {
+		ex.PreSend = true
+		ex.PreSendKeep = plan.inFlightBgNamesFor(name)
+	}
 	params := models.MockFilterParams{
 		OpenTestID:               name,
 		Variables:                open.vars,
@@ -1801,6 +1821,67 @@ func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name str
 		return err
 	}
 	return nil
+}
+
+// releaseExactTestBeforeSend releases the agent's pre-send gate right before
+// SimulateRequest sends testName's request. When the agent clock offset is
+// synced, it passes a small lead cutoff (agentTime(sendAt) - unc) so calls
+// arriving before SimulateRequest writes bytes never see testName's own
+// recordings, and runs a one-shot preemption reclaim if the scheduler delayed
+// past sendAt before SimulateRequest began.
+func (r *Replayer) releaseExactTestBeforeSend(ctx context.Context, testName string) {
+	if r == nil || r.exact == nil || r.noAgent || testName == "" || r.exact.hasMessageDelivery(testName) {
+		return
+	}
+	rel, ok := r.instrumentation.(exactTestReleaser)
+	if !ok {
+		return
+	}
+	var off, unc time.Duration
+	synced := false
+	if cr, ok := r.instrumentation.(pkg.AgentClockOffsetReader); ok {
+		off, unc, synced = cr.AgentClockOffset()
+		if unc < 0 {
+			unc = 0
+		}
+	}
+	if !synced {
+		if err := rel.ReleaseExactTest(ctx, testName, time.Time{}); err != nil {
+			r.logger.Debug("failed to release pre-send exact test gate", zap.String("testCase", testName), zap.Error(err))
+		}
+		return
+	}
+	lead := 2 * unc
+	if lead < 500*time.Microsecond {
+		lead = 500 * time.Microsecond
+	}
+	if lead > 3*time.Millisecond {
+		lead = 3 * time.Millisecond
+	}
+	sendAtLocal := time.Now().Add(lead)
+	notBeforeAgent := sendAtLocal.Add(off - unc)
+	if err := rel.ReleaseExactTest(ctx, testName, notBeforeAgent); err != nil {
+		r.logger.Debug("failed to release pre-send exact test gate", zap.String("testCase", testName), zap.Error(err))
+		return
+	}
+	if rem := time.Until(sendAtLocal); rem > 0 {
+		timer := time.NewTimer(rem)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	// Preemption safety net: if scheduling delayed us past sendAtLocal before
+	// SimulateRequest started, reclaim any owned recording claimed while we
+	// were preempted (strictly before now - unc).
+	if time.Now().After(sendAtLocal.Add(250 * time.Microsecond)) {
+		reclaimCutoff := time.Now().Add(off - unc)
+		if err := rel.ReleaseExactTest(ctx, testName, reclaimCutoff); err != nil {
+			r.logger.Debug("failed to reclaim pre-send exact test recordings", zap.String("testCase", testName), zap.Error(err))
+		}
+	}
 }
 
 // nextExactTest is the test case a replay loop opens after the one that just
@@ -1883,7 +1964,10 @@ func (r *Replayer) serveExactPoolPassed(ctx context.Context, plan *exactPlan, ne
 	// Named only once the agent has them: a test case whose naming failed
 	// is named again at its loop head (serveExactAhead).
 	plan.aheadNamed = ""
-	err := r.instrumentation.UpdateMockParams(ctx, models.MockFilterParams{Exact: &models.ExactServing{Ahead: append([]string(nil), plan.ahead[next]...), Passed: passed}, LearnEnded: plan.learnEnded, Learned: learned, ConsumedRewinds: plan.rewinds})
+	if plan.testView != "" {
+		plan.lastEndedTest = plan.testView
+	}
+	err := r.instrumentation.UpdateMockParams(ctx, models.MockFilterParams{Exact: &models.ExactServing{Ahead: plan.poolAheadFor(next), Passed: passed}, LearnEnded: plan.learnEnded, Learned: learned, ConsumedRewinds: plan.rewinds})
 	if err != nil {
 		return err
 	}

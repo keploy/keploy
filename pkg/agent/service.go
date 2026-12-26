@@ -1391,6 +1391,16 @@ type ExactServer interface {
 	ExactTestOutcome() (test string, consumed, unconsumed []string, ok bool)
 }
 
+// ExactTestPreSendReleaser is an optional ExactServer capability: it installs
+// a test's view in a pre-send state (serving the ended test's leftovers and
+// the pool until the test's request is about to be sent) and releases it with
+// the request-send cutoff timestamp (reclaiming any owned recording taken
+// before that cutoff).
+type ExactTestPreSendReleaser interface {
+	ServeExactTestPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSendKeep []string) error
+	ReleaseExactTest(test string, notBefore time.Time) error
+}
+
 // ExactMatchingSetter is an optional Proxy capability: it arms or clears
 // exact request matching on the proxy's mock manager without installing an
 // exact view (used by keploy mock replay so parsers enforce exact matching

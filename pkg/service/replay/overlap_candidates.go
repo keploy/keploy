@@ -783,7 +783,13 @@ func (p *exactPlan) overlapCandidatesFor(name string) []string {
 
 // hasOverlapShared reports whether overlap sharing is armed for this plan.
 func (p *exactPlan) hasOverlapShared() bool {
-	return p != nil && p.overlap != nil && len(p.overlap.mocks) > 0
+	if p == nil {
+		return false
+	}
+	if p.inFlightBg != nil && len(p.inFlightBg.bgNames) > 0 {
+		return true
+	}
+	return p.overlap != nil && len(p.overlap.mocks) > 0
 }
 
 // isOverlapShared reports whether mockName can be offered as a shared overlap
@@ -791,7 +797,13 @@ func (p *exactPlan) hasOverlapShared() bool {
 // predicate as overlapCandidatesFor so loop deferral and set-end reconciliation
 // can never diverge.
 func (p *exactPlan) isOverlapShared(mockName string) bool {
-	if p == nil || p.overlap == nil || mockName == "" {
+	if p == nil || mockName == "" {
+		return false
+	}
+	if p.isInFlightBackground(mockName) {
+		return true
+	}
+	if p.overlap == nil {
 		return false
 	}
 	op := p.overlap
@@ -835,7 +847,13 @@ func (p *exactPlan) isOverlapShared(mockName string) bool {
 // group (using the exact same strict-overlap / listed-owner predicate as
 // overlapCandidatesFor, excluding boundary-touching non-overlapping neighbors).
 func (p *exactPlan) inOverlapGroup(mockName, testID string) bool {
-	if p == nil || p.overlap == nil || mockName == "" || testID == "" {
+	if p == nil || mockName == "" || testID == "" {
+		return false
+	}
+	if p.inFlightBg != nil && p.inFlightBg.groups[mockName][testID] {
+		return true
+	}
+	if p.overlap == nil {
 		return false
 	}
 	op := p.overlap
@@ -1000,6 +1018,13 @@ func (r *Replayer) reconcileOverlapUnconsumed(
 					listedBy:   testID,
 					answeredTo: answeredBy,
 				})
+				continue
+			}
+			// A background call that started outside every test window and
+			// only overlapped this test never counts as this test's missing
+			// dependency (it may have answered in the worker pool or not been
+			// triggered during this test on an unchanged app).
+			if r.exact.isInFlightBackground(m.Name) {
 				continue
 			}
 			if !depAssertionArmed {
