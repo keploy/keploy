@@ -455,3 +455,65 @@ func TestParentOfReadsTheHostsProcessTable(t *testing.T) {
 		t.Fatalf("a pid no process holds has the parent %d", ppid)
 	}
 }
+
+func TestRegistry_MappedToOtherTest(t *testing.T) {
+	f := newFake()
+	r := New(f, 0)
+	f.spawn(200, 1, at(0), "/tmp/orders.test")
+	r.SetTable("/repo/e2e", map[string]models.SetTable{
+		"orders": {
+			Boots:  map[string][]string{"app#1": {"boot-1"}},
+			Runner: []string{"runner-1"},
+			Tests: map[string][]models.Owned{
+				"test-1": {{Name: "mock-t1"}, {Name: "mock-shared"}},
+				"test-2": {{Name: "mock-t2"}, {Name: "mock-shared"}},
+			},
+		},
+	})
+	// Unknown PID returns (false, false).
+	if other, known := r.MappedToOtherTest(999, "mock-t1"); other || known {
+		t.Fatalf("unknown pid: got (%v, %v), want (false, false)", other, known)
+	}
+	// Register worker (suite level, no test open yet) and a child process.
+	r.Begin(200, "/repo/e2e/orders", "/repo/e2e/orders", true, at(10))
+	f.spawn(201, 200, at(20), "/tmp/orders-app")
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"mock-t1", true},
+		{"mock-t2", true},
+		{"mock-shared", true},
+		{"boot-1", false},
+		{"runner-1", false},
+		{"unlisted", false},
+	} {
+		other, known := r.MappedToOtherTest(201, tc.name)
+		if !known || other != tc.want {
+			t.Errorf("outside test MappedToOtherTest(%q) = (%v, %v), want (%v, true)", tc.name, other, known, tc.want)
+		}
+	}
+	// Open test-1: own + shared -> false; test-2 -> true; boot/runner -> false.
+	r.Begin(200, "test-1", "/repo/e2e/orders", false, at(30))
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"mock-t1", false},
+		{"mock-shared", false},
+		{"mock-t2", true},
+		{"boot-1", false},
+		{"runner-1", false},
+		{"unlisted", false},
+	} {
+		other, known := r.MappedToOtherTest(201, tc.name)
+		if !known || other != tc.want {
+			t.Errorf("in test-1 MappedToOtherTest(%q) = (%v, %v), want (%v, true)", tc.name, other, known, tc.want)
+		}
+	}
+	// Close test-1 (back to gap): test-1's recordings now map to another test.
+	r.End(200, "test-1", false, at(40))
+	if other, known := r.MappedToOtherTest(201, "mock-t1"); !known || !other {
+		t.Errorf("after test-1 end MappedToOtherTest(mock-t1) = (%v, %v), want (true, true)", other, known)
+	}
+}

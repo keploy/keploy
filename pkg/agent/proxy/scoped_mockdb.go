@@ -2195,6 +2195,37 @@ func (s *scopedMockDb) OwnedByOpenTest(m *models.Mock) bool {
 	return mine
 }
 
+// MappedToOtherTest implements integrations.MappedOwnerReader, forwarding to
+// the underlying store under exact-serving pass-through and checking this
+// worker's mapping-file scope in keploy mock replay.
+func (s *scopedMockDb) MappedToOtherTest(mockName string) bool {
+	if mockName == "" {
+		return false
+	}
+	if s.passThrough() {
+		return integrations.MappedToOtherTest(s.MockMemDb, mockName)
+	}
+	if s.live {
+		if other, known := starts.Default.MappedToOtherTest(s.pid, mockName); known {
+			return other
+		}
+		return integrations.MappedToOtherTest(s.MockMemDb, mockName)
+	}
+	v := s.current()
+	if v.universe != nil {
+		if v.allow != nil {
+			if _, mine := v.allow[mockName]; mine {
+				return false
+			}
+		}
+		_, inUniverse := v.universe[mockName]
+		return inUniverse
+	}
+	return integrations.MappedToOtherTest(s.MockMemDb, mockName)
+}
+
+var _ integrations.MappedOwnerReader = (*scopedMockDb)(nil)
+
 // Spent hides what an ended test kept for its repeats (MockManager.Spent)
 // from this worker, unless it is the worker's current test's own: a later run
 // of the same test is served its recordings again.

@@ -6336,6 +6336,18 @@ func (p *Proxy) SetColdCacheOwners(owners map[string]string, order []string, wor
 	return p.stageOn("coldCacheOwners", func(m *MockManager) { m.SetColdCacheOwners(owners, order, workers, firstRecordedFirst) })
 }
 
+// SetColdCacheOwnersWithSource implements agent.ColdCacheOwnersWithSourceSetter.
+func (p *Proxy) SetColdCacheOwnersWithSource(owners map[string]string, order []string, workers []string, firstRecordedFirst bool, fromMappingFile bool) error {
+	return p.stageOn("coldCacheOwners", func(m *MockManager) {
+		m.SetColdCacheOwnersWithSource(owners, order, workers, firstRecordedFirst, fromMappingFile)
+	})
+}
+
+// SetOwnersFromMappingFile implements agent.MappingFileOwnersMarker.
+func (p *Proxy) SetOwnersFromMappingFile(fromFile bool) error {
+	return p.stageOn("ownersFromMappingFile", func(m *MockManager) { m.SetOwnersFromMappingFile(fromFile) })
+}
+
 // SetColdCacheProcessOwners implements agent.ColdCacheProcessOwnersSetter.
 func (p *Proxy) SetColdCacheProcessOwners(owners map[string]string) error {
 	return p.stageOn("coldCacheProcessOwners", func(m *MockManager) { m.SetColdCacheProcessOwners(owners) })

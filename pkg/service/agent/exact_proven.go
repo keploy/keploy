@@ -855,7 +855,21 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.readUnstagedFromDisk(); err != nil {
 			return err
 		}
-		if os, ok := a.Proxy.(coreAgent.ColdCacheOwnersSetter); ok {
+		if ows, ok := a.Proxy.(coreAgent.ColdCacheOwnersWithSourceSetter); ok {
+			order := ex.OwnerOrder
+			if len(order) == 0 {
+				order = ex.Order
+			}
+			var workers []string
+			if n := len(ex.Worker) + len(params.WorkerRuleMocks); n > 0 {
+				workers = make([]string, 0, n)
+				workers = append(workers, entryNames(ex.Worker)...)
+				workers = append(workers, params.WorkerRuleMocks...)
+			}
+			if err := ows.SetColdCacheOwnersWithSource(ex.Owners, order, workers, false, ex.OwnersFromMappingFile); err != nil {
+				return fmt.Errorf("set cold-cache owners: %w", err)
+			}
+		} else if os, ok := a.Proxy.(coreAgent.ColdCacheOwnersSetter); ok {
 			order := ex.OwnerOrder
 			if len(order) == 0 {
 				order = ex.Order
@@ -868,6 +882,11 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 			}
 			if err := os.SetColdCacheOwners(ex.Owners, order, workers, false); err != nil {
 				return fmt.Errorf("set cold-cache owners: %w", err)
+			}
+			if mf, ok := a.Proxy.(coreAgent.MappingFileOwnersMarker); ok {
+				if err := mf.SetOwnersFromMappingFile(ex.OwnersFromMappingFile); err != nil {
+					return fmt.Errorf("set mapping-file owner flag: %w", err)
+				}
 			}
 		}
 		// The learn step reads the set's recordings now, in the background,

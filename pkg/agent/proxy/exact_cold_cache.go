@@ -50,6 +50,7 @@ type coldCacheOwnersConfig struct {
 	workers            map[string]struct{}
 	firstRecordedFirst bool
 	ownersPresent      bool
+	fromMappingFile    bool
 }
 
 func (cfg *coldCacheOwnersConfig) ownerOf(name string) (string, int, bool) {
@@ -299,6 +300,7 @@ func buildColdProcessOwnersInfo(owners map[string]string) *coldProcessOwnersInfo
 // coldCacheState lives on MockManager.
 type coldCacheState struct {
 	shared            atomic.Pointer[coldCacheShared]
+	cfgMu             sync.Mutex
 	cfg               atomic.Pointer[coldCacheOwnersConfig]
 	source            atomic.Pointer[agent.ColdCacheSource]
 	poolOwnersInfo    atomic.Pointer[coldProcessOwnersInfo]
@@ -516,7 +518,9 @@ func (m *MockManager) resetColdCache() {
 	if m == nil {
 		return
 	}
+	m.coldCache.cfgMu.Lock()
 	m.coldCache.cfg.Store(nil)
+	m.coldCache.cfgMu.Unlock()
 	m.coldCache.source.Store(nil)
 	m.coldCache.poolOwnersInfo.Store(nil)
 	m.coldCache.processOwnersInfo.Store(nil)
@@ -536,7 +540,9 @@ func (m *MockManager) closeColdCache() {
 	if m == nil {
 		return
 	}
+	m.coldCache.cfgMu.Lock()
 	m.coldCache.cfg.Store(nil)
+	m.coldCache.cfgMu.Unlock()
 	m.coldCache.source.Store(nil)
 	m.coldCache.poolOwnersInfo.Store(nil)
 	m.coldCache.processOwnersInfo.Store(nil)
@@ -577,14 +583,25 @@ func (m *MockManager) SetColdCacheSource(src agent.ColdCacheSource) {
 // Passing an empty/nil owners map marks ownership absent so ColdCacheReadPool
 // fails closed (ok=false).
 func (m *MockManager) SetColdCacheOwners(owners map[string]string, order []string, workers []string, firstRecordedFirst bool) {
+	m.SetColdCacheOwnersWithSource(owners, order, workers, firstRecordedFirst, false)
+}
+
+// SetColdCacheOwnersWithSource atomically installs the recording-to-test
+// ownership map, test order, excluded worker-scope recording names, ordering
+// mode, and whether the owner map came from an explicit mappings.yaml file
+// rather than window-derived ownership.
+func (m *MockManager) SetColdCacheOwnersWithSource(owners map[string]string, order []string, workers []string, firstRecordedFirst bool, fromMappingFile bool) {
 	if m == nil {
 		return
 	}
 	if len(owners) == 0 {
+		m.coldCache.cfgMu.Lock()
 		m.coldCache.cfg.Store(&coldCacheOwnersConfig{
 			firstRecordedFirst: firstRecordedFirst,
 			ownersPresent:      false,
+			fromMappingFile:    false,
 		})
+		m.coldCache.cfgMu.Unlock()
 		if !m.isSharedColdCacheWorker() {
 			if s := m.coldCache.shared.Load(); s != nil {
 				s.dropIndex()
@@ -635,6 +652,7 @@ func (m *MockManager) SetColdCacheOwners(owners map[string]string, order []strin
 			}
 		}
 	}
+	m.coldCache.cfgMu.Lock()
 	m.coldCache.cfg.Store(&coldCacheOwnersConfig{
 		ownerIdx:           ownerIdx,
 		ownerNames:         ownerNames,
@@ -643,7 +661,9 @@ func (m *MockManager) SetColdCacheOwners(owners map[string]string, order []strin
 		workers:            workerSet,
 		firstRecordedFirst: firstRecordedFirst,
 		ownersPresent:      hasAnyEntry,
+		fromMappingFile:    fromMappingFile && hasAnyEntry,
 	})
+	m.coldCache.cfgMu.Unlock()
 	if !m.isSharedColdCacheWorker() {
 		if s := m.coldCache.shared.Load(); s != nil {
 			s.dropIndex()
@@ -654,6 +674,28 @@ func (m *MockManager) SetColdCacheOwners(owners map[string]string, order []strin
 	m.coldCache.scopeSkipOpenTest = ""
 	m.coldCache.scopeSkipNames = nil
 	m.coldCache.scopeSkipMu.Unlock()
+}
+
+// SetOwnersFromMappingFile records whether the currently staged cold-cache
+// owner table came from an explicit mappings.yaml file rather than
+// window-derived ownership.
+func (m *MockManager) SetOwnersFromMappingFile(fromFile bool) {
+	if m == nil {
+		return
+	}
+	m.coldCache.cfgMu.Lock()
+	defer m.coldCache.cfgMu.Unlock()
+	cur := m.coldCache.cfg.Load()
+	if cur == nil {
+		if !fromFile {
+			return
+		}
+		m.coldCache.cfg.Store(&coldCacheOwnersConfig{fromMappingFile: true})
+		return
+	}
+	cp := *cur
+	cp.fromMappingFile = fromFile
+	m.coldCache.cfg.Store(&cp)
 }
 
 // isColdCacheExcludedMock reports whether m must never be offered as a

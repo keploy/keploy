@@ -59,23 +59,24 @@ type procKey struct {
 }
 
 type Registry struct {
-	mu       sync.Mutex
-	proc     Proc
-	slack    time.Duration
-	workers  map[uint32]*worker
-	all      []*Start
-	byRoot   map[procKey]*Start
-	byProc   map[procKey]*Start
-	byPID    map[uint32]*Start
-	conns    map[string]uint32
-	child    map[string]bool
-	root     string
-	sets     map[string]models.SetTable
-	universe map[string]struct{}
-	marked   bool
-	onMark   []func()
-	begins   uint64        // Begin calls so far; numbers test frames
-	seq      atomic.Uint64 // monotonic scope-boundary version (Begin, End, SetTable, Reset)
+	mu        sync.Mutex
+	proc      Proc
+	slack     time.Duration
+	workers   map[uint32]*worker
+	all       []*Start
+	byRoot    map[procKey]*Start
+	byProc    map[procKey]*Start
+	byPID     map[uint32]*Start
+	conns     map[string]uint32
+	child     map[string]bool
+	root      string
+	sets      map[string]models.SetTable
+	setOwners map[string]map[string]map[string]struct{} // setKey -> mockName -> owning test places
+	universe  map[string]struct{}
+	marked    bool
+	onMark    []func()
+	begins    uint64        // Begin calls so far; numbers test frames
+	seq       atomic.Uint64 // monotonic scope-boundary version (Begin, End, SetTable, Reset)
 	// origin is, under the proven switch, the process each recorded
 	// connection came from (origin.go).
 	origin origins
@@ -109,6 +110,7 @@ func (r *Registry) Reset() {
 	r.child = nil
 	r.root = ""
 	r.sets = nil
+	r.setOwners = nil
 	r.universe = nil
 	r.marked = false
 	r.resetOrigins()
@@ -608,18 +610,30 @@ func (r *Registry) SetTable(root string, sets map[string]models.SetTable) {
 	defer r.mu.Unlock()
 	r.root = root
 	r.sets = sets
+	r.setOwners = make(map[string]map[string]map[string]struct{}, len(sets))
 	r.universe = map[string]struct{}{}
-	for _, st := range sets {
+	for setKey, st := range sets {
 		for _, names := range st.Boots {
 			for _, n := range names {
 				r.universe[n] = struct{}{}
 			}
 		}
-		for _, owned := range st.Tests {
+		owners := make(map[string]map[string]struct{})
+		for place, owned := range st.Tests {
 			for _, o := range owned {
 				r.universe[o.Name] = struct{}{}
+				if o.Name == "" || place == "" {
+					continue
+				}
+				ps := owners[o.Name]
+				if ps == nil {
+					ps = make(map[string]struct{}, 1)
+					owners[o.Name] = ps
+				}
+				ps[place] = struct{}{}
 			}
 		}
+		r.setOwners[setKey] = owners
 		for _, n := range st.Runner {
 			r.universe[n] = struct{}{}
 		}
@@ -769,6 +783,38 @@ func (r *Registry) Owns(pid uint32, name string) (owned, known bool) {
 		}
 	}
 	return false, true
+}
+
+// MappedToOtherTest reports whether the mapping table for pid's set assigns
+// name to a test other than pid's currently open test. Returns (false, false)
+// when pid has no registered set table.
+func (r *Registry) MappedToOtherTest(pid uint32, name string) (other, known bool) {
+	if name == "" {
+		return false, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sets == nil {
+		return false, false
+	}
+	a, err := r.attribute(pid)
+	if err != nil || a.w == nil {
+		return false, false
+	}
+	setKey := r.setOf(a.w.dir)
+	if _, ok := r.sets[setKey]; !ok {
+		return false, false
+	}
+	places := r.setOwners[setKey][name]
+	if len(places) == 0 {
+		return false, true
+	}
+	if a.f != nil {
+		if _, own := places[a.f.place]; own {
+			return false, true
+		}
+	}
+	return true, true
 }
 
 // View is what a call from pid may be served now, in the run's replay table:
