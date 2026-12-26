@@ -516,6 +516,18 @@ func matchParsedTimestampsInZonePair(recTime, liveTime time.Time, fmtKind tsForm
 			return false
 		}
 	}
+	if fmtKind == tsFormatUnixMicro || fmtKind == tsFormatUnixNano {
+		if exceedsDuration(recOffset, 5*time.Minute) || exceedsDuration(liveOffset, 5*time.Minute) {
+			return false
+		}
+		unit := time.Microsecond
+		if fmtKind == tsFormatUnixNano {
+			unit = time.Nanosecond
+		}
+		if absDuration(liveTime.Sub(recTime)) <= unit && absDuration(now.Sub(recAt)) >= time.Millisecond {
+			return false
+		}
+	}
 	if isNumericEpochFormat(fmtKind) && withinDuration(now.Sub(recAt), time.Minute) && !isTimeFieldName(fieldName) {
 		if exceedsDuration(recOffset, 5*time.Minute) || exceedsDuration(liveOffset, 5*time.Minute) {
 			return false

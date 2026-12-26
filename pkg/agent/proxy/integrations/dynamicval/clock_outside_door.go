@@ -313,19 +313,27 @@ func HasInboundLiveDate(live string, opts Options) bool {
 		return true
 	}
 	trimmed := trimASCIIWhitespace(live)
-	if (len(trimmed) == 10 || len(trimmed) == 13) && isAllOutsideClockDigits(trimmed) {
+	if (len(trimmed) == 10 || len(trimmed) == 13 || len(trimmed) == 16 || len(trimmed) == 19) && isAllOutsideClockDigits(trimmed) {
 		if v, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 			var t time.Time
-			if len(trimmed) == 10 {
+			maxOff := MaxRelativeTimeOffset
+			switch len(trimmed) {
+			case 10:
 				t = time.Unix(v, 0).UTC()
-			} else {
+			case 13:
 				t = time.UnixMilli(v).UTC()
+			case 16:
+				t = time.UnixMicro(v).UTC()
+				maxOff = outsideClockTimeTolerance
+			case 19:
+				t = time.Unix(0, v).UTC()
+				maxOff = outsideClockTimeTolerance
 			}
 			now := opts.Now
 			if now.IsZero() {
 				now = time.Now()
 			}
-			if withinDuration(t.Sub(now), MaxRelativeTimeOffset) && isInboundEpochDay(t, now, opts) {
+			if withinDuration(t.Sub(now), maxOff) && isInboundEpochDay(t, now, opts) {
 				return true
 			}
 		}
@@ -629,7 +637,7 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 		return false, false
 	}
 
-	// 5. 10-digit (seconds) or 13-digit (milliseconds) clock-near Unix epochs.
+	// 5. 10-digit (s), 13-digit (ms), 16-digit (us), or 19-digit (ns) clock-near Unix epochs.
 	if rEpoch, lEpoch, ok := parseOutsideClockEpochPair(rec, live, recordedAt, now); ok {
 		if startKind != processStartNone && isPastProcessStartEpoch(rEpoch, lEpoch, recordedAt, now, startKind) {
 			return false, true
@@ -2048,7 +2056,8 @@ func isHourOfDayClockNear(recH, liveH int, recordedAt, now time.Time) bool {
 }
 
 func parseOutsideClockEpochPair(rec, live string, recordedAt, now time.Time) (time.Time, time.Time, bool) {
-	if len(rec) != len(live) || (len(rec) != 10 && len(rec) != 13) {
+	n := len(rec)
+	if n != len(live) || (n != 10 && n != 13 && n != 16 && n != 19) {
 		return time.Time{}, time.Time{}, false
 	}
 	if !isAllOutsideClockDigits(rec) || !isAllOutsideClockDigits(live) {
@@ -2060,17 +2069,32 @@ func parseOutsideClockEpochPair(rec, live string, recordedAt, now time.Time) (ti
 		return time.Time{}, time.Time{}, false
 	}
 	var rTime, lTime time.Time
-	if len(rec) == 10 {
+	maxOff := MaxRelativeTimeOffset
+	switch n {
+	case 10:
 		rTime = time.Unix(rv, 0).UTC()
 		lTime = time.Unix(lv, 0).UTC()
-	} else {
+	case 13:
 		rTime = time.UnixMilli(rv).UTC()
 		lTime = time.UnixMilli(lv).UTC()
+	case 16:
+		rTime = time.UnixMicro(rv).UTC()
+		lTime = time.UnixMicro(lv).UTC()
+		maxOff = outsideClockTimeTolerance
+	case 19:
+		rTime = time.Unix(0, rv).UTC()
+		lTime = time.Unix(0, lv).UTC()
+		maxOff = outsideClockTimeTolerance
 	}
-	// Require BOTH epochs to lie within +/-400 days of their clocks so random
-	// 10/13-digit IDs or phone numbers are never mistaken for clock epochs.
-	if !withinDuration(rTime.Sub(recordedAt), MaxRelativeTimeOffset) ||
-		!withinDuration(lTime.Sub(now), MaxRelativeTimeOffset) {
+	// Require BOTH epochs to lie within their proximity bound of their own
+	// clock (+/-400 days for 10/13-digit s/ms; +/-5 minutes for 16/19-digit
+	// us/ns so 17..19-digit Snowflake IDs stay IDs). Also reject sequential
+	// 16/19-digit integers one apart when the recording and replay clocks moved.
+	if !withinDuration(rTime.Sub(recordedAt), maxOff) ||
+		!withinDuration(lTime.Sub(now), maxOff) {
+		return time.Time{}, time.Time{}, false
+	}
+	if (n == 16 || n == 19) && (lv-rv == 1 || rv-lv == 1) && absDuration(now.Sub(recordedAt)) >= time.Millisecond {
 		return time.Time{}, time.Time{}, false
 	}
 	return rTime, lTime, true

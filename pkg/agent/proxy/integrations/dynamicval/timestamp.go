@@ -281,6 +281,23 @@ func matchParsedTimestamps(recTime, liveTime time.Time, fmtKind tsFormat, recAt,
 		}
 	}
 
+	// 16-digit (microseconds) and 19-digit (nanoseconds) bare integers overlap
+	// the 17..19-digit Snowflake ID space: treat them as timestamps ONLY when
+	// recorded lies within 5 minutes of recAt and live lies within 5 minutes of
+	// now, and reject sequential IDs one unit apart across moved clocks.
+	if fmtKind == tsFormatUnixMicro || fmtKind == tsFormatUnixNano {
+		if exceedsDuration(recOffset, 5*time.Minute) || exceedsDuration(liveOffset, 5*time.Minute) {
+			return false
+		}
+		unit := time.Microsecond
+		if fmtKind == tsFormatUnixNano {
+			unit = time.Nanosecond
+		}
+		if absDuration(liveTime.Sub(recTime)) <= unit && absDuration(now.Sub(recAt)) >= time.Millisecond {
+			return false
+		}
+	}
+
 	// Numeric epoch short-replay guard: when replay runs within
 	// 1 minute of recording, bare 10/13/16/19-digit numbers far from the clock
 	// are numeric IDs/EANs unless the field name explicitly says time/expiry.
