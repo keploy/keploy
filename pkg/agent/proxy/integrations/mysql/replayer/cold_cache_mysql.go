@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
@@ -60,7 +61,16 @@ func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext)
 		}
 		id := sqlStatementIdentity(q)
 		if id == "" {
+			// Legacy recordings (v3.6.x) did not persist the prepared query text
+			// on COM_STMT_EXECUTE packets; index them under a dedicated unnamed
+			// bucket so ColdCacheReadPool can resolve them via COM_STMT_PREPARE.
+			if decodeCtx == nil {
+				return []string{keyExecute + "<unnamed>"}, ""
+			}
 			return nil, ""
+		}
+		if decodeCtx != nil {
+			return []string{keyExecute + foldKey(id), keyExecute + "<unnamed>"}, sqlLogShape(q)
 		}
 		return []string{keyExecute + foldKey(id)}, sqlLogShape(q)
 	default:
@@ -89,74 +99,287 @@ func isMaskedLoginUser(u string, noise []string) bool {
 
 type mysqlConnUserSlot struct{}
 
+type mysqlConnUserFlight struct {
+	done chan struct{}
+}
+
+type mysqlConnStmtKey struct {
+	connID string
+	stmtID uint32
+}
+
 type mysqlConnUserIndex struct {
-	mu      sync.Mutex
-	built   bool
-	rev     uint64
-	users   map[string]string // connID -> authenticated HandshakeResponse41.Username
-	masked  map[string]bool   // connID -> HandshakeResponse41.Username was masked by secret masking
-	changed map[string]bool   // connID -> COM_CHANGE_USER or conflicting users seen (fail closed)
+	mu        sync.Mutex
+	built     bool
+	rev       uint64
+	bySetGen  bool
+	inFlight  map[uint64]*mysqlConnUserFlight
+	users     map[string]string           // connID -> authenticated HandshakeResponse41.Username
+	masked    map[string]bool             // connID -> HandshakeResponse41.Username was masked by secret masking
+	changed   map[string]bool             // connID -> COM_CHANGE_USER or conflicting users seen (fail closed)
+	dbs       map[string]string           // connID -> HandshakeResponse41.Database / COM_INIT_DB schema
+	dbChanged map[string]bool             // connID -> conflicting schemas seen on connection
+	prepSQL   map[mysqlConnStmtKey]string // (connID, stmtID) -> COM_STMT_PREPARE query text
 }
 
-func (idx *mysqlConnUserIndex) clear() {
+func mysqlConnUserCacheKey(mockDb integrations.MockMemDb) (key uint64, bySetGen bool, ok bool) {
+	if mockDb == nil {
+		return 0, false, false
+	}
+	rev, hasRev := integrations.OutsidePoolRevision(mockDb, models.MySQL)
+	if !hasRev || rev == 0 {
+		// Scoped views that hide OutsidePoolRevision or return rev=0 never
+		// share a kept connID->user map on MockManager.
+		return 0, false, false
+	}
+	if gen, hasGen := integrations.RecordedSetGenOf(mockDb); hasGen && gen != 0 && integrations.KeptGeneration(gen) {
+		// Border views (heldScope with h.elsewhere() returning
+		// ElsewhereGeneration) under exact serving see the same recorded set
+		// as MockManager; key on RecordedSetGen so test borders never trigger
+		// per-call full-set rescans. Multi-process mock-replay views
+		// (MockReplaySession or non-exact scopedMockDb with non-kept rev)
+		// never share a RecordedSetGen map across processes.
+		if integrations.KeptGeneration(rev) || rev == integrations.RestagedGeneration ||
+			(integrations.ExactServing(mockDb) && !integrations.MockReplaySession(mockDb)) {
+			return gen, true, true
+		}
+	}
+	if integrations.KeptGeneration(rev) {
+		return rev, false, true
+	}
+	return 0, false, false
+}
+
+func (idx *mysqlConnUserIndex) invalidateIfStale(mockDb integrations.MockMemDb) bool {
+	curKey, curByGen, ok := mysqlConnUserCacheKey(mockDb)
 	idx.mu.Lock()
-	idx.built = false
-	idx.rev = 0
-	idx.users = nil
-	idx.masked = nil
-	idx.changed = nil
+	if !idx.built {
+		idx.mu.Unlock()
+		return true
+	}
+	if !ok || curKey != idx.rev || curByGen != idx.bySetGen {
+		idx.built = false
+		idx.rev = 0
+		idx.bySetGen = false
+		idx.users = nil
+		idx.masked = nil
+		idx.changed = nil
+		idx.dbs = nil
+		idx.dbChanged = nil
+		idx.prepSQL = nil
+		idx.mu.Unlock()
+		return true
+	}
 	idx.mu.Unlock()
+	return false
 }
 
-func scanMySQLConnUsers(mockDb integrations.MockMemDb) (map[string]string, map[string]bool, map[string]bool) {
-	users := make(map[string]string)
-	masked := make(map[string]bool)
-	changed := make(map[string]bool)
+func (idx *mysqlConnUserIndex) armWhenRestaged(mockDb integrations.MockMemDb) {
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		target = mockDb
+	}
+	var inArm atomic.Bool
+	inArm.Store(true)
+	integrations.WhenRestaged(target, mysqlConnUserSlot{}, func() {
+		if !idx.invalidateIfStale(target) && !inArm.Load() {
+			idx.armWhenRestaged(target)
+		}
+	})
+	inArm.Store(false)
+	idx.invalidateIfStale(target)
+}
+
+type mysqlConnScanResult struct {
+	users     map[string]string
+	masked    map[string]bool
+	changed   map[string]bool
+	dbs       map[string]string
+	dbChanged map[string]bool
+	prepSQL   map[mysqlConnStmtKey]string
+}
+
+func scanMySQLConnUsers(mockDb integrations.MockMemDb, useRecordedSet bool) mysqlConnScanResult {
+	res := mysqlConnScanResult{
+		users:     make(map[string]string),
+		masked:    make(map[string]bool),
+		changed:   make(map[string]bool),
+		dbs:       make(map[string]string),
+		dbChanged: make(map[string]bool),
+		prepSQL:   make(map[mysqlConnStmtKey]string),
+	}
 	recordUser := func(cid, u string, noise []string) {
 		u = strings.TrimSpace(u)
 		if u == "" {
 			return
 		}
 		if isMaskedLoginUser(u, noise) {
-			masked[cid] = true
+			res.masked[cid] = true
 			return
 		}
-		if prev, exists := users[cid]; exists && prev != u {
-			changed[cid] = true
+		if prev, exists := res.users[cid]; exists && prev != u {
+			res.changed[cid] = true
 		} else {
-			users[cid] = u
+			res.users[cid] = u
 		}
 	}
-	scan := func(mocks []*models.Mock) {
-		for _, m := range mocks {
-			if m == nil || m.Kind != models.MySQL {
-				continue
-			}
-			cid := strings.TrimSpace(m.Spec.Metadata["connID"])
-			if cid == "" {
-				continue
-			}
-			for _, mr := range m.Spec.MySQLRequests {
-				switch pkt := mr.Message.(type) {
-				case *mysql.HandshakeResponse41Packet:
-					if pkt != nil {
-						recordUser(cid, pkt.Username, m.Noise)
-					}
-				case mysql.HandshakeResponse41Packet:
+	recordDB := func(cid, db string) {
+		db = strings.TrimSpace(db)
+		if db == "" {
+			return
+		}
+		if prev, exists := res.dbs[cid]; exists && !strings.EqualFold(prev, db) {
+			res.dbChanged[cid] = true
+		} else {
+			res.dbs[cid] = db
+		}
+	}
+	scanOne := func(m *models.Mock) {
+		if m == nil || m.Kind != models.MySQL {
+			return
+		}
+		cid := strings.TrimSpace(m.Spec.Metadata["connID"])
+		if cid == "" {
+			return
+		}
+		for _, mr := range m.Spec.MySQLRequests {
+			switch pkt := mr.Message.(type) {
+			case *mysql.HandshakeResponse41Packet:
+				if pkt != nil {
 					recordUser(cid, pkt.Username, m.Noise)
-				case *mysql.ChangeUserPacket, mysql.ChangeUserPacket:
-					changed[cid] = true
+					recordDB(cid, pkt.Database)
+				}
+			case mysql.HandshakeResponse41Packet:
+				recordUser(cid, pkt.Username, m.Noise)
+				recordDB(cid, pkt.Database)
+			case *mysql.InitDBPacket:
+				if pkt != nil {
+					recordDB(cid, pkt.Schema)
+				}
+			case mysql.InitDBPacket:
+				recordDB(cid, pkt.Schema)
+			case *mysql.ChangeUserPacket, mysql.ChangeUserPacket:
+				res.changed[cid] = true
+			case *mysql.StmtPreparePacket:
+				if pkt != nil && pkt.Query != "" {
+					for _, resp := range m.Spec.MySQLResponses {
+						if okp, ok := resp.Message.(*mysql.StmtPrepareOkPacket); ok && okp != nil && okp.StatementID != 0 {
+							res.prepSQL[mysqlConnStmtKey{connID: cid, stmtID: okp.StatementID}] = pkt.Query
+							break
+						}
+					}
 				}
 			}
 		}
 	}
-	if mocks, err := mockDb.GetPerTestMocksInWindow(); err == nil {
-		scan(mocks)
+	scan := func(mocks []*models.Mock) {
+		for _, m := range mocks {
+			scanOne(m)
+		}
 	}
-	if mocks, err := mockDb.GetSessionMocks(); err == nil { //nolint:staticcheck // Wave-2 union needed to see HandshakeResponse41 without GetStartupMocks
-		scan(mocks)
+	visitedRange := false
+	if useRecordedSet {
+		if _, err := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+			visitedRange = true
+			if m, err := load(); err == nil && m != nil {
+				scanOne(m)
+			}
+			return true
+		}); err != nil {
+			visitedRange = false
+		}
 	}
-	return users, masked, changed
+	if !visitedRange {
+		if mocks, err := mockDb.GetPerTestMocksInWindow(); err == nil {
+			scan(mocks)
+		}
+		if mocks, err := mockDb.GetStartupMocks(); err == nil {
+			scan(mocks)
+		}
+		if mocks, err := mockDb.GetSessionScopedMocks(); err == nil {
+			scan(mocks)
+		}
+	}
+	return res
+}
+
+func loadMySQLConnIndex(mockDb integrations.MockMemDb) (*mysqlConnUserIndex, *mysqlConnScanResult) {
+	if mockDb == nil {
+		return nil, nil
+	}
+	rev, bySetGen, canCache := mysqlConnUserCacheKey(mockDb)
+	if !canCache {
+		// Multi-process scoped views (KeptGeneration == false) or non-revisioned
+		// stores never share a kept connID->user map across processes.
+		res := scanMySQLConnUsers(mockDb, false)
+		return nil, &res
+	}
+	keepDb := unwrapMySQLRootMockDb(mockDb)
+	if keepDb == nil {
+		keepDb = mockDb
+	}
+	v, ok := integrations.Keep(keepDb, mysqlConnUserSlot{}, func() any {
+		return &mysqlConnUserIndex{}
+	})
+	if !ok {
+		res := scanMySQLConnUsers(mockDb, false)
+		return nil, &res
+	}
+	idx, ok := v.(*mysqlConnUserIndex)
+	if !ok || idx == nil {
+		return nil, nil
+	}
+	for {
+		idx.mu.Lock()
+		if idx.built && idx.rev == rev && idx.bySetGen == bySetGen {
+			idx.mu.Unlock()
+			return idx, nil
+		}
+		if f, waiting := idx.inFlight[rev]; waiting {
+			idx.mu.Unlock()
+			<-f.done
+			continue
+		}
+		if idx.inFlight == nil {
+			idx.inFlight = make(map[uint64]*mysqlConnUserFlight, 2)
+		}
+		f := &mysqlConnUserFlight{done: make(chan struct{})}
+		idx.inFlight[rev] = f
+		idx.mu.Unlock()
+		defer func(k uint64, fl *mysqlConnUserFlight) {
+			idx.mu.Lock()
+			if cur, ok := idx.inFlight[k]; ok && cur == fl {
+				delete(idx.inFlight, k)
+			}
+			close(fl.done)
+			idx.mu.Unlock()
+		}(rev, f)
+		break
+	}
+
+	// Scan store outside idx.mu to avoid holding the index lock over store calls.
+	scanDb := mockDb
+	if bySetGen {
+		scanDb = keepDb
+	}
+	res := scanMySQLConnUsers(scanDb, bySetGen)
+	postRev, postByGen, postOK := mysqlConnUserCacheKey(mockDb)
+	if postOK && postRev == rev && postByGen == bySetGen {
+		idx.mu.Lock()
+		idx.users = res.users
+		idx.masked = res.masked
+		idx.changed = res.changed
+		idx.dbs = res.dbs
+		idx.dbChanged = res.dbChanged
+		idx.prepSQL = res.prepSQL
+		idx.rev = postRev
+		idx.bySetGen = postByGen
+		idx.built = true
+		idx.mu.Unlock()
+		idx.armWhenRestaged(mockDb)
+		return idx, nil
+	}
+	return nil, &res
 }
 
 func recordedLoginUserForMock(mockDb integrations.MockMemDb, cand *models.Mock) (string, bool, bool) {
@@ -179,65 +402,75 @@ func recordedLoginUserForMock(mockDb integrations.MockMemDb, cand *models.Mock) 
 	if cid == "" || mockDb == nil {
 		return "", false, false
 	}
-	rev, hasRev := integrations.OutsidePoolRevision(mockDb, models.MySQL)
-	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev)
-	if !canCache {
-		// Multi-process scoped views (KeptGeneration == false) or non-revisioned
-		// stores never share a kept connID->user map across processes.
-		users, masked, changed := scanMySQLConnUsers(mockDb)
-		if changed[cid] {
+	idx, scan := loadMySQLConnIndex(mockDb)
+	if scan != nil {
+		if scan.changed[cid] {
 			return "", false, true
 		}
-		return users[cid], masked[cid], false
+		return scan.users[cid], scan.masked[cid], false
 	}
-	v, ok := integrations.Keep(mockDb, mysqlConnUserSlot{}, func() any {
-		return &mysqlConnUserIndex{}
-	})
-	if !ok {
-		users, masked, changed := scanMySQLConnUsers(mockDb)
-		if changed[cid] {
-			return "", false, true
-		}
-		return users[cid], masked[cid], false
-	}
-	idx, ok := v.(*mysqlConnUserIndex)
-	if !ok || idx == nil {
+	if idx == nil {
 		return "", false, false
 	}
 	idx.mu.Lock()
-	if idx.built && idx.rev == rev {
-		ambig := idx.changed[cid]
-		u := idx.users[cid]
-		m := idx.masked[cid]
-		idx.mu.Unlock()
-		if ambig {
-			return "", false, true
-		}
-		return u, m, false
-	}
+	ambig := idx.changed[cid]
+	u := idx.users[cid]
+	m := idx.masked[cid]
 	idx.mu.Unlock()
-
-	// Scan store outside idx.mu to avoid holding the index lock over store calls.
-	users, masked, changed := scanMySQLConnUsers(mockDb)
-	postRev, postHasRev := integrations.OutsidePoolRevision(mockDb, models.MySQL)
-	if postHasRev && postRev == rev && integrations.KeptGeneration(postRev) {
-		idx.mu.Lock()
-		idx.users = users
-		idx.masked = masked
-		idx.changed = changed
-		idx.rev = postRev
-		idx.built = true
-		idx.mu.Unlock()
-		integrations.WhenRestaged(mockDb, mysqlConnUserSlot{}, func() { idx.clear() })
-		// Re-check revision after arming WhenRestaged to close any restage race.
-		if curRev, curHas := integrations.OutsidePoolRevision(mockDb, models.MySQL); !curHas || curRev != postRev {
-			idx.clear()
-		}
-	}
-	if changed[cid] {
+	if ambig {
 		return "", false, true
 	}
-	return users[cid], masked[cid], false
+	return u, m, false
+}
+
+func recordedConnDBForMock(mockDb integrations.MockMemDb, cand *models.Mock) string {
+	if cand == nil || mockDb == nil {
+		return ""
+	}
+	cid := strings.TrimSpace(cand.Spec.Metadata["connID"])
+	if cid == "" {
+		return ""
+	}
+	idx, scan := loadMySQLConnIndex(mockDb)
+	if scan != nil {
+		if scan.dbChanged[cid] {
+			return ""
+		}
+		return scan.dbs[cid]
+	}
+	if idx == nil {
+		return ""
+	}
+	idx.mu.Lock()
+	ambig := idx.dbChanged[cid]
+	db := idx.dbs[cid]
+	idx.mu.Unlock()
+	if ambig {
+		return ""
+	}
+	return db
+}
+
+func recordedPreparedQueryForMock(mockDb integrations.MockMemDb, cand *models.Mock, stmtID uint32) string {
+	if cand == nil || mockDb == nil || stmtID == 0 {
+		return ""
+	}
+	cid := strings.TrimSpace(cand.Spec.Metadata["connID"])
+	if cid == "" {
+		return ""
+	}
+	key := mysqlConnStmtKey{connID: cid, stmtID: stmtID}
+	idx, scan := loadMySQLConnIndex(mockDb)
+	if scan != nil {
+		return scan.prepSQL[key]
+	}
+	if idx == nil {
+		return ""
+	}
+	idx.mu.Lock()
+	q := idx.prepSQL[key]
+	idx.mu.Unlock()
+	return q
 }
 
 // mysqlColdCacheIdentityMatches enforces strict tenant/database/user isolation
@@ -247,7 +480,13 @@ func recordedLoginUserForMock(mockDb integrations.MockMemDb, cand *models.Mock) 
 //   - Login user comes from the connection's HandshakeResponse41 (mapped via
 //     connID for recorded candidates, falling back to Metadata user/username
 //     when present); if either side names a user, both must match exactly.
-func mysqlColdCacheIdentityMatches(mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, cand *models.Mock) bool {
+func mysqlColdCacheIdentityMatches(
+	mockDb integrations.MockMemDb,
+	decodeCtx *wire.DecodeContext,
+	cand *models.Mock,
+	req *mysql.Request,
+	liveSQL string,
+) bool {
 	if cand == nil {
 		return false
 	}
@@ -273,9 +512,28 @@ func mysqlColdCacheIdentityMatches(mockDb integrations.MockMemDb, decodeCtx *wir
 		liveUser = strings.TrimSpace(decodeCtx.Username)
 	}
 	candDB := strings.TrimSpace(cand.Spec.Metadata["database"])
+	if candDB == "" && liveDB != "" {
+		candDB, _ = mysqlRecordedDBAndUserWithConn(mockDb, cand, false)
+	}
+	if candDB == "" && mockDb != nil {
+		candDB = recordedConnDBForMock(mockDb, cand)
+	}
 	if candDB != "" || liveDB != "" {
 		if !strings.EqualFold(liveDB, candDB) {
-			return false
+			if mockDb == nil {
+				return false
+			}
+			// Legacy recordings (pre-v3.8) omit database metadata; accept them
+			// when the set does not mix multiple distinct databases. Queries
+			// whose referenced tables are all explicitly schema-qualified are
+			// independent of the connection's current default database.
+			if candDB == "" {
+				if mysqlSetHasMultipleRecordedDBs(mockDb) && !mysqlSQLAllTablesSchemaQualified(mysqlMockSQLText(cand)) {
+					return false
+				}
+			} else if (liveDB == "" || mysqlSetHasRecordedDB(mockDb, liveDB)) && !mysqlSQLAllTablesSchemaQualified(mysqlMockSQLText(cand)) {
+				return false
+			}
 		}
 	}
 	candPort := strings.TrimSpace(cand.Spec.Metadata["destPort"])
@@ -302,8 +560,18 @@ func mysqlColdCacheIdentityMatches(mockDb integrations.MockMemDb, decodeCtx *wir
 	// A login user masked by secret masking on either side is not a literal
 	// value to compare: never refuse when a single masked login fits.
 	if !candMasked && !liveMasked && (candUser != "" || liveUser != "") {
-		if liveUser == "" || candUser == "" || liveUser != candUser {
-			return false
+		if liveUser == "" || candUser == "" {
+			if mockDb == nil {
+				return false
+			}
+		} else if liveUser != candUser {
+			if mockDb == nil {
+				return false
+			}
+			if mysqlSetIsLiveUser(mockDb, candUser) &&
+				mysqlUsersSeeDifferentDataOn(mockDb, req, decodeCtx, liveSQL, cand, liveUser, candUser) {
+				return false
+			}
 		}
 	}
 	return true
@@ -441,7 +709,7 @@ func matchMySQLColdCacheSet(
 		if skippedAtCommandPhase(m) || mysqlResponseHasIncompleteExchange(m) {
 			return true
 		}
-		if !mysqlColdCacheIdentityMatches(mockDb, decodeCtx, m) {
+		if !mysqlColdCacheIdentityMatches(mockDb, decodeCtx, m, &req, liveStmtQuery) {
 			return true
 		}
 		rec := m.Spec.MySQLRequests[0]
@@ -467,6 +735,11 @@ func matchMySQLColdCacheSet(
 			}
 		case comStmtExecute:
 			recQuery := strings.TrimSpace(rec.StoredQuery())
+			if recQuery == "" && mockDb != nil {
+				if ep, ok := rec.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+					recQuery = strings.TrimSpace(recordedPreparedQueryForMock(mockDb, m, ep.StatementID))
+				}
+			}
 			if recQuery == "" {
 				return true
 			}

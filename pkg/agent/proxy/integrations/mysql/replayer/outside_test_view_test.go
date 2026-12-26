@@ -163,6 +163,15 @@ func TestMySQLOutsideTestView_Differential1000Sequences(t *testing.T) {
 				t.Fatalf("seq %d step %d: relErr=%v extErr=%v", seq, step, relErr, extErr)
 			}
 			if relOK != extOK {
+				// Same-thing isolation on outside-of-test calls refuses an
+				// unrecorded key lookup (probe 5: k='unknown_key' with 3
+				// distinct recorded keys) and unrecorded tenant lookups
+				// (probes 6..8) that released mode answered blindly.
+				if relOK && !extOK && (idx == 5 || (idx >= 6 && idx <= 8)) {
+					gapOrderDiffs++
+					_, _ = fmt.Fprintf(relHash, "%d:%d:%v:%s\n", seq, idx, relOK, relResp.Payload)
+					continue
+				}
 				relMM.Close()
 				extMM.Close()
 				t.Fatalf("seq %d step %d (probe %d): matched mismatch: released=%v exactOutside=%v", seq, step, idx, relOK, extOK)
@@ -175,7 +184,7 @@ func TestMySQLOutsideTestView_Differential1000Sequences(t *testing.T) {
 					//  1. the outside-pool keeping-door rule (unused first in
 					//     recorded order, then newest used) on tied fallback
 					//     probes after the released winner was already used;
-					//  2. for changed WRITEs outside a test (probes 0..2),
+					//  2. for changed WRITEs outside a test (probes 0..2, 6..8),
 					//     strict fewest-differing-values picks the matching
 					//     role (1 diff: id only) even when released picked an
 					//     unrelated role (2 diffs).
@@ -184,7 +193,10 @@ func TestMySQLOutsideTestView_Differential1000Sequences(t *testing.T) {
 						(idx >= 6 && idx <= 8 && (extResp.Payload == "exec-ex-admin" || extResp.Payload == "exec-ex-user" || extResp.Payload == "exec-ex-guest"))
 					wantRolePayload := (idx == 0 && extResp.Payload == "ok-ins-user") ||
 						(idx == 1 && extResp.Payload == "ok-ins-guest") ||
-						(idx == 2 && extResp.Payload == "ok-ins-admin")
+						(idx == 2 && extResp.Payload == "ok-ins-admin") ||
+						(idx == 6 && extResp.Payload == "exec-ex-guest") ||
+						(idx == 7 && extResp.Payload == "exec-ex-user") ||
+						(idx == 8 && extResp.Payload == "exec-ex-admin")
 					if (sameBucket && usedNames[relResp.Payload]) || wantRolePayload {
 						gapOrderDiffs++
 					} else {
@@ -1120,9 +1132,9 @@ func TestMySQLOutsideTestPool_ScopedMockReplayStartupAndUnscopedStrict(t *testin
 	// 1 & 2: Scoped SDK mock replay. Changed outside WRITEs only consume UNUSED
 	// outside recordings (never reusing an already-served outside write), so
 	// stage a second unused outside write for the post-scope-close call.
-	boot := makeRoleInsertMock("boot-mig", "2026-01-01T00:00:00Z", "001", t0, 0x0002)
+	boot := makeRoleInsertMock("boot-mig", t0.Format(time.RFC3339), "001", t0, 0x0002)
 	boot.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = 1
-	bootPost := makeRoleInsertMock("boot-mig-post", "2026-01-01T00:01:00Z", "002", t0.Add(2*time.Second), 0x0002)
+	bootPost := makeRoleInsertMock("boot-mig-post", t0.Add(time.Minute).Format(time.RFC3339), "002", t0.Add(2*time.Second), 0x0002)
 	bootPost.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = 2
 	t1Mock := makeRoleInsertMock("t1-role", "11111111-1111-1111-1111-111111111111", "admin", t0.Add(time.Second), 0x0002)
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -1132,8 +1144,10 @@ func TestMySQLOutsideTestPool_ScopedMockReplayStartupAndUnscopedStrict(t *testin
 	mm.SetExactMatching(true)
 	mm.SetScopedSuite(true)
 
+	liveNow := time.Now().UTC().Truncate(time.Second)
+
 	// Before first scope opens: drifted boot migration INSERT is answered by unused outside write.
-	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('2026-12-24T09:00:00Z', '001')"), mm, dctx)
+	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(fmt.Sprintf("INSERT INTO roles (id, name) VALUES ('%s', '001')", liveNow.Format(time.RFC3339))), mm, dctx)
 	if err != nil || !ok || resp.Payload != "ok-boot-mig" {
 		t.Fatalf("scoped mock replay startup: ok=%v resp=%v miss=%s err=%v, want ok-boot-mig", ok, resp, miss, err)
 	}
@@ -1147,11 +1161,11 @@ func TestMySQLOutsideTestPool_ScopedMockReplayStartupAndUnscopedStrict(t *testin
 	// Close test scope: outside-scope call is answered by the unused post-scope recording;
 	// once all outside recordings are spent, a further changed outside write is refused.
 	mm.SetScopeMocks([]*models.Mock{t1Mock}, []*models.Mock{boot, bootPost}, false)
-	resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('2026-12-24T09:01:00Z', '002')"), mm, dctx)
+	resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq(fmt.Sprintf("INSERT INTO roles (id, name) VALUES ('%s', '002')", liveNow.Add(time.Minute).Format(time.RFC3339))), mm, dctx)
 	if err != nil || !ok || resp.Payload != "ok-boot-mig-post" {
 		t.Fatalf("scoped mock replay after scope close: ok=%v resp=%v miss=%s err=%v, want ok-boot-mig-post", ok, resp, miss, err)
 	}
-	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('2026-12-24T09:02:00Z', '001')"), mm, dctx); err != nil || ok {
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(fmt.Sprintf("INSERT INTO roles (id, name) VALUES ('%s', '001')", liveNow.Add(2*time.Minute).Format(time.RFC3339))), mm, dctx); err != nil || ok {
 		t.Fatalf("scoped mock replay repeat after all outside writes spent: ok=%v err=%v, want refused", ok, err)
 	}
 
@@ -1161,7 +1175,7 @@ func TestMySQLOutsideTestPool_ScopedMockReplayStartupAndUnscopedStrict(t *testin
 	boot2 := makeRoleInsertMock("boot-mig-2", "2026-01-01T00:00:00Z", "001", t0, 0x0002)
 	mmUnscoped.SetMocksWithWindow(nil, []*models.Mock{boot2}, models.BaseTime, time.Now().Add(time.Hour))
 	mmUnscoped.SetExactMatching(true)
-	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('2026-12-24T09:00:00Z', '002')"), mmUnscoped, dctx); err != nil || ok {
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(fmt.Sprintf("INSERT INTO roles (id, name) VALUES ('%s', '002')", liveNow.Format(time.RFC3339))), mmUnscoped, dctx); err != nil || ok {
 		t.Fatalf("unscoped mock replay: ok=%v err=%v, want refused", ok, err)
 	}
 }
@@ -1191,8 +1205,8 @@ func TestMySQLOutsideTestPool_WindowPassDoesNotBypassOutsideTestPool(t *testing.
 	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
 	dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{}, NextStmtID: 100}
 
-	excluded := makeRoleInsertMock("excluded-by-pool", "1111", "admin", t0, 0x0002)
-	allowed := makeRoleInsertMock("allowed-in-pool", "2222", "admin", t0.Add(time.Second), 0x0002)
+	excluded := makeRoleInsertMock("excluded-by-pool", "11111111-1111-4111-8111-111111111111", "admin", t0, 0x0002)
+	allowed := makeRoleInsertMock("allowed-in-pool", "22222222-2222-4222-8222-222222222222", "admin", t0.Add(time.Second), 0x0002)
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 	defer mm.Close()
 	mm.SetMocksWithWindow(nil, []*models.Mock{excluded, allowed}, t0.Add(-time.Minute), t0.Add(time.Minute))
@@ -1200,7 +1214,7 @@ func TestMySQLOutsideTestPool_WindowPassDoesNotBypassOutsideTestPool(t *testing.
 	mm.SetScopedSuite(true)
 
 	db := &windowBypassGuardDb{MockManager: mm, pool: []*models.Mock{allowed}}
-	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('1111', 'admin')"), db, dctx)
+	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('33333333-3333-4333-8333-333333333333', 'admin')"), db, dctx)
 	if err != nil || !ok || resp.Payload != "ok-allowed-in-pool" {
 		t.Fatalf("windowPass guard: ok=%v resp=%v miss=%s err=%v, want ok-allowed-in-pool", ok, resp, miss, err)
 	}
@@ -1379,7 +1393,8 @@ func TestMySQLOutsideTestPool_Differential1000Sequences_MixedCorpus(t *testing.T
 				//     2 diffs), and refuses ONLY once all 2 unused outside writes
 				//     for roles are spent.
 				writeFewestDiff := pIdx == 1 && ((ok && okRel && (ans == "ok-pt-ins-user" || ans == "ok-pt-ins-admin") && (ansRel == "ok-pt-ins-admin" || ansRel == "ok-pt-ins-user")) || (!ok && okRel && roleWritesUsed >= 2))
-				if (pIdx == 4 && bootUsed && ok && okRel && ans == "sess-reg" && ansRel == "boot-tz") || writeFewestDiff {
+				readUnknownKeyRefused := pIdx == 4 && !ok && okRel
+				if (pIdx == 4 && bootUsed && ok && okRel && ans == "sess-reg" && ansRel == "boot-tz") || writeFewestDiff || readUnknownKeyRefused {
 					gapOrderDiffs++
 				} else {
 					mm.Close()
