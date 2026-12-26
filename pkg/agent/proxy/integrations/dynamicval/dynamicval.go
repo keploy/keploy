@@ -271,6 +271,34 @@ type Options struct {
 	// O(R+L) paired-token search inside long texts.
 	LookupInboundLiveHashes func(rec string) [][32]byte
 	LookupInboundRecHashes  func(live string) [][32]byte
+
+	// IsKnownWordOrPhrase, when non-nil, reports whether a whole phrase or a
+	// word of 3+ Unicode letters came from the open test's inbound request or
+	// an earlier non-echoed answer (including short 3..5-char and non-ASCII
+	// words skipped by IsKnownValue). Required by generated-phrase matching
+	// (fails closed when nil).
+	IsKnownWordOrPhrase func(v string) bool
+
+	// IsKnownRecordedPhrase, when non-nil, reports whether a whole phrase
+	// appeared anywhere in the recorded set (including token-indexed protocols
+	// such as MongoDB).
+	IsKnownRecordedPhrase func(v string) bool
+
+	// AnyKnownWordOrPhraseIn, when non-nil, reports whether any sorted
+	// Unicode-lowercased phrase/word digest in sortedHashes belongs to the
+	// open test's inbound request or an earlier non-echoed answer.
+	AnyKnownWordOrPhraseIn func(sortedHashes []uint64) bool
+
+	// SetWidePhraseOnly marks options built exclusively for set-wide
+	// PrepareGeneratedPhraseColumn (e.g. DynamicValSetPhraseOptions, which
+	// carries no open test's inbound request). MatchGeneratedPhraseColumnVerdict,
+	// ForTest, and MatchLive always fail closed when SetWidePhraseOnly is true.
+	SetWidePhraseOnly bool
+
+	// PhraseScopeOwner identifies the open test's inbound origin index (set by
+	// DynamicValOptions when an inbound index is present) so MatchLive detects
+	// a column specialized for another test and re-checks recorded phrases.
+	PhraseScopeOwner *KnownSet
 }
 
 type inboundPairMatchKind uint8
