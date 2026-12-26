@@ -755,17 +755,20 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		return nil, diag, false, nil
 	}
 	fits, wallHeaders, _ := h.filterLoginWallFits(ctx, input, live, fits, ownedBy(ctx), mockDb, n)
-	if len(fits) == 0 && len(wallHeaders) > 0 {
-		reason := models.FormatLoginWallRefusalReason(wallHeaders)
-		wallDiffs := make([]strictField, 0, len(wallHeaders))
-		for _, hdr := range wallHeaders {
-			wallDiffs = append(wallDiffs, strictField{
-				diff: models.MockFieldDiff{
-					Path: "header." + hdr,
-					Kind: models.DiffKindValueChanged,
-				},
-				why: reason,
-			})
+	if len(fits) == 0 {
+		var wallDiffs []strictField
+		if len(wallHeaders) > 0 {
+			reason := models.FormatLoginWallRefusalReason(wallHeaders)
+			wallDiffs = make([]strictField, 0, len(wallHeaders))
+			for _, hdr := range wallHeaders {
+				wallDiffs = append(wallDiffs, strictField{
+					diff: models.MockFieldDiff{
+						Path: "header." + hdr,
+						Kind: models.DiffKindValueChanged,
+					},
+					why: reason,
+				})
+			}
 		}
 		diag := &matchDiag{
 			phase:         models.MatchPhaseStrict,
