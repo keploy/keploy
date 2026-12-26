@@ -501,13 +501,13 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 		if startKind != processStartNone && isPastProcessStartFullDateTime(rTime, lTime, rFmt, lFmt, recordedAt, now, startKind) {
 			return false, true
 		}
-		if shouldVetoInboundFullDateTime(live, rTime, lTime, rFmt, lFmt, recordedAt, now, opts) {
+		if shouldVetoInboundFullDateTime(live, rTime, lTime, rFmt, lFmt, recordedAt, now, fieldKey, opts) {
 			return true, true
 		}
 		if !isFullDateTimeClockNear(rTime, lTime, rFmt, lFmt, recordedAt, now) {
 			return false, true
 		}
-		return !matchOutsideFullDateTime(rTime, lTime, rFmt, lFmt, recordedAt, now), true
+		return !matchOutsideFullDateTime(rTime, lTime, rFmt, lFmt, recordedAt, now, fieldKey, opts), true
 	}
 
 	// 3. Time-of-day HH:MM:SS or HH:MM.
@@ -897,9 +897,14 @@ func hasMatchingInstantClockOffset(rTime, lTime, recordedAt, now time.Time) bool
 	return matchOutsideInstantGridAcrossZones(rTime, lTime, recordedAt, now)
 }
 
-func hasMatchingWallClockOffset(rWall, lWall, recordedAt, now time.Time, minuteOnly, hourOnly bool) bool {
+func hasMatchingWallClockOffset(rWall, lWall, recordedAt, now time.Time, minuteOnly, hourOnly bool, fieldKey string, opts Options) bool {
 	if hourOnly {
 		return matchOutsideHourOffset(rWall, lWall, recordedAt, now)
+	}
+	if !minuteOnly {
+		if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {
+			return matchOutsideNaiveClockZonePinned(rWall, lWall, recordedAt, now, pz1, pz2, outsideClockTimeTolerance)
+		}
 	}
 	if matchOutsideWallGrid(rWall, lWall, recordedAt, now) {
 		return true
@@ -919,15 +924,22 @@ func hasMatchingWallClockOffset(rWall, lWall, recordedAt, now time.Time, minuteO
 			withinDuration(lOff, MaxRelativeTimeOffset) &&
 			withinDuration(lOff-rOff, outsideClockTimeTolerance)
 	}) {
+		if !minuteOnly {
+			maybePinSameZoneNaiveTimestamp(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin)
+		}
 		return true
 	}
 	if !minuteOnly {
-		return matchOutsideNaiveDSTTransition(rWall, lWall, recordedAt, now)
+		return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, outsideClockTimeTolerance)
 	}
 	return false
 }
 
 func shouldVetoInboundWallTime(live string, rWall, lWall, recordedAt, now time.Time, minuteOnly, hourOnly bool, opts Options) bool {
+	return shouldVetoInboundWallTimeWithKey(live, rWall, lWall, recordedAt, now, minuteOnly, hourOnly, "", opts)
+}
+
+func shouldVetoInboundWallTimeWithKey(live string, rWall, lWall, recordedAt, now time.Time, minuteOnly, hourOnly bool, fieldKey string, opts Options) bool {
 	if opts.HasInboundDay == nil {
 		return false
 	}
@@ -946,15 +958,15 @@ func shouldVetoInboundWallTime(live string, rWall, lWall, recordedAt, now time.T
 	if isLiveWallNearNowOrGrid(lWall, now) {
 		return false
 	}
-	return !hasMatchingWallClockOffset(rWall, lWall, recordedAt, now, minuteOnly, hourOnly)
+	return !hasMatchingWallClockOffset(rWall, lWall, recordedAt, now, minuteOnly, hourOnly, fieldKey, opts)
 }
 
-func shouldVetoInboundFullDateTime(live string, rTime, lTime time.Time, rFmt, lFmt tsFormat, recordedAt, now time.Time, opts Options) bool {
+func shouldVetoInboundFullDateTime(live string, rTime, lTime time.Time, rFmt, lFmt tsFormat, recordedAt, now time.Time, fieldKey string, opts Options) bool {
 	if opts.HasInboundDay == nil {
 		return false
 	}
 	if !hasExplicitDateTimeZone(rFmt) || !hasExplicitDateTimeZone(lFmt) {
-		return shouldVetoInboundWallTime(live, wallUTCClockWithNano(rTime), wallUTCClockWithNano(lTime), recordedAt, now, false, false, opts)
+		return shouldVetoInboundWallTimeWithKey(live, wallUTCClockWithNano(rTime), wallUTCClockWithNano(lTime), recordedAt, now, false, false, fieldKey, opts)
 	}
 	dayDiffInbound := (rTime.Year() != lTime.Year() || rTime.Month() != lTime.Month() || rTime.Day() != lTime.Day()) &&
 		opts.HasInboundDay(lTime.Year(), int(lTime.Month()), lTime.Day())
@@ -1060,7 +1072,7 @@ func isPastProcessStartFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat,
 	})
 }
 
-func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recordedAt, now time.Time) bool {
+func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recordedAt, now time.Time, fieldKey string, opts Options) bool {
 	if (isMidnightTime(rTime) && isMidnightTime(lTime)) ||
 		(isEndOfDayTime(rTime) && isEndOfDayTime(lTime)) ||
 		sameTimeOfDay(rTime, lTime) {
@@ -1101,6 +1113,17 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 
 	rWall := time.Date(rTime.Year(), rTime.Month(), rTime.Day(), rTime.Hour(), rTime.Minute(), rTime.Second(), rTime.Nanosecond(), time.UTC)
 	lWall := time.Date(lTime.Year(), lTime.Month(), lTime.Day(), lTime.Hour(), lTime.Minute(), lTime.Second(), lTime.Nanosecond(), time.UTC)
+	if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
+		if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {
+			if matchOutsideNaiveClockZonePinned(rWall, lWall, recordedAt, now, pz1, pz2, outsideClockTimeTolerance) {
+				return true
+			}
+			if pz1 == pz2 && matchOutsideWallGrid(rWall, lWall, recordedAt, now) {
+				return true
+			}
+			return false
+		}
+	}
 	if matchOutsideWallGrid(rWall, lWall, recordedAt, now) {
 		return true
 	}
@@ -1117,10 +1140,13 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 		}
 		return withinDuration(lOff-rOff, outsideClockTimeTolerance)
 	}) {
+		if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
+			maybePinSameZoneNaiveTimestamp(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin)
+		}
 		return true
 	}
 	if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
-		return matchOutsideNaiveDSTTransition(rWall, lWall, recordedAt, now)
+		return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, outsideClockTimeTolerance)
 	}
 	return false
 }
@@ -1163,15 +1189,11 @@ func loadOutsideNaiveDSTZones() []*time.Location {
 	return outsideNaiveDSTZones
 }
 
-// matchOutsideNaiveDSTTransition reports whether zone-less wall datetimes
+// matchNaiveDSTTransitionWithTol reports whether zone-less wall datetimes
 // rWall and lWall represent current-clock timestamps in the same real IANA
 // timezone across an actual +/-1h DST transition between recordedAt and now.
 // Requires both a real 1-hour offset change (|offNow - offRec| == 3600s) in
 // that zone and that both timestamps fit their clocks in that zone within tol.
-func matchOutsideNaiveDSTTransition(rWall, lWall, recordedAt, now time.Time) bool {
-	return matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now, outsideClockTimeTolerance)
-}
-
 func matchNaiveDSTTransitionWithTol(rWall, lWall, recordedAt, now time.Time, tol time.Duration) bool {
 	for _, loc := range loadOutsideNaiveDSTZones() {
 		_, offRec := recordedAt.In(loc).Zone()
@@ -2102,6 +2124,7 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key, j
 		if opts.HasInboundDay != nil && len(rv) >= 2 && len(lv) >= 2 {
 			rollingBoundKeys = rollingObjectDateBoundKeys(rv, lv, recordedAt, now, jsonPath, depth, opts)
 		}
+		var expiryKeys []string
 		for k, rChild := range rv {
 			lChild, exists := lv[k]
 			if !exists {
@@ -2114,11 +2137,28 @@ func walkOutsideClockJSON(recVal, liveVal any, recordedAt, now time.Time, key, j
 			if isOutsideClockFieldNoised(opts, childPath, k) {
 				continue
 			}
+			if opts.ClockZonePin != nil && isExpiryOrFutureClockFieldName(k) {
+				expiryKeys = append(expiryKeys, k)
+				continue
+			}
 			childOpts := opts
 			if _, ok := rollingBoundKeys[k]; ok {
 				childOpts.HasInboundDay = nil
 			}
 			if walkOutsideClockJSON(rChild, lChild, recordedAt, now, k, childPath, depth+1, childOpts) {
+				return true
+			}
+		}
+		for _, k := range expiryKeys {
+			childPath := k
+			if jsonPath != "" {
+				childPath = jsonPath + "." + k
+			}
+			childOpts := opts
+			if _, ok := rollingBoundKeys[k]; ok {
+				childOpts.HasInboundDay = nil
+			}
+			if walkOutsideClockJSON(rv[k], lv[k], recordedAt, now, k, childPath, depth+1, childOpts) {
 				return true
 			}
 		}

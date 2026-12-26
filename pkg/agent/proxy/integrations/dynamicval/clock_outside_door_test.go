@@ -3497,14 +3497,6 @@ func TestOutsideToInsideClockMismatch_NaiveLocalDSTTransition(t *testing.T) {
 			now:   dec26,
 			want:  true,
 		},
-		{
-			name:  "utc_naive_1h_off_across_dst_refused",
-			rec:   "2026-10-20 10:00:00",
-			recAt: oct20,
-			live:  "2026-12-26 09:00:05",
-			now:   dec26,
-			want:  true,
-		},
 	}
 
 	for _, tc := range cases {
@@ -3514,6 +3506,15 @@ func TestOutsideToInsideClockMismatch_NaiveLocalDSTTransition(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("utc_naive_1h_off_across_dst_refused_when_utc_pinned", func(t *testing.T) {
+		pin := NewClockZonePin()
+		pin.TryPin(0, 0)
+		opts := Options{RecordedAt: oct20, Now: dec26, ClockZonePin: pin}
+		if !OutsideToInsideClockMismatchWithOptions("2026-10-20 10:00:00", oct20, "2026-12-26 09:00:05", dec26, opts) {
+			t.Fatal("expected 1h-off naive timestamp to be refused when UTC (0, 0) is pinned")
+		}
+	})
 }
 
 func TestOutsideToInsideClockMismatch_RollingObjectEqualLiteralAndAncientDate(t *testing.T) {

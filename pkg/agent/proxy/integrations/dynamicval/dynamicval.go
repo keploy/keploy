@@ -320,6 +320,11 @@ type Options struct {
 	// or positional/SQL column key) is explicitly marked as noise and must
 	// not be refused by the outside-to-inside clock door.
 	IsNoisedField func(fieldPath string) bool
+
+	// ClockZonePin, when non-nil, holds the per-test-set pinned naive-datetime
+	// quarter-hour zone pair (z1, z2) shared across all protocols for a test
+	// set (wired automatically by integrations.DynamicValOptions).
+	ClockZonePin *ClockZonePin
 }
 
 type inboundPairMatchKind uint8
