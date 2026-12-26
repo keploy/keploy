@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -1720,4 +1721,507 @@ func FormatLoginWallRefusalReason(headers []string) string {
 	}
 	sort.Strings(uniq)
 	return "recording refused: login header " + strings.Join(uniq, ", ") + " differs"
+}
+
+// SameDynamicRoleSessionName reports whether two workload RoleSessionName
+// values (e.g., AWS STS AssumeRole / AssumeRoleWithWebIdentity) are either
+// identical non-empty unmasked values or share identical static text while
+// differing only in well-formed ephemeral dynamic tokens:
+//   - Unix epoch timestamps (10/13/16/19 digits in 2001..2100), 14-digit
+//     YYYYMMDDHHMMSS, ISO/RFC3339 timestamps, compact UTC YYYYMMDDTHHMMSSZ,
+//     or ISO dates YYYY-MM-DD (covering AWS Go/Java/Rust/JS/botocore SDKs);
+//   - 36-char hyphenated UUIDs, 32-char hex UUIDs, or 22/24-char base64/
+//     base64url-encoded 16-byte UUIDs;
+//   - short hex suffixes (>= 6 hex chars containing both digits and a-f
+//     letters) when anchored by a static prefix/suffix, or >= 16-char
+//     mixed hex tokens;
+//   - Kubernetes pod suffixes (Deployment -<rsHash>-<pod5> or -<pod5> with
+//     mixed letters and digits).
+//
+// Empty strings, masked placeholders, differing static prefixes, plain word
+// changes, short numeric IDs, 12-digit account IDs, and mixed static-vs-dynamic
+// values are strictly refused.
+func SameDynamicRoleSessionName(recVal, liveVal string) bool {
+	if strings.TrimSpace(recVal) == "" || strings.TrimSpace(liveVal) == "" {
+		return false
+	}
+	if LooksMaskedLoginValue(recVal) || LooksMaskedLoginValue(liveVal) {
+		return false
+	}
+	if recVal == liveVal {
+		return true
+	}
+	rn, rOK := normalizeRoleSessionName(recVal)
+	ln, lOK := normalizeRoleSessionName(liveVal)
+	return rOK && lOK && rn == ln
+}
+
+const (
+	roleSessionTagTimestamp  byte = 0x01
+	roleSessionTagUUID       byte = 0x02
+	roleSessionTagBase64UUID byte = 0x03
+	roleSessionTagHex        byte = 0x04
+	roleSessionTagK8sDeploy  byte = 0x05
+	roleSessionTagK8sPod     byte = 0x06
+)
+
+func normalizeRoleSessionName(s string) (string, bool) {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return "", false
+		}
+	}
+	// Check standalone base64-UUID first so URL-safe '-'/'_' never split it.
+	if isBase64UUID(s) {
+		return string([]byte{roleSessionTagBase64UUID}), true
+	}
+	// Check Kubernetes pod tail before left-to-right tokenization so both
+	// hex and non-hex ReplicaSet hashes normalize identically.
+	tailTag := byte(0)
+	work := s
+	if prefix, ok := stripK8sDeploymentPodTail(work); ok {
+		work = prefix
+		tailTag = roleSessionTagK8sDeploy
+	} else if prefix, ok := stripK8sSinglePodTail(work); ok {
+		work = prefix
+		tailTag = roleSessionTagK8sPod
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	replaced := tailTag != 0
+	for i := 0; i < len(work); {
+		if i == 0 || isRoleSessionDelim(work[i-1]) {
+			if n, tag := matchRoleSessionDynamicAt(work, i, tailTag != 0); n > 0 {
+				b.WriteByte(tag)
+				replaced = true
+				i += n
+				continue
+			}
+		}
+		b.WriteByte(work[i])
+		i++
+	}
+	if tailTag != 0 {
+		b.WriteByte('-')
+		b.WriteByte(tailTag)
+	}
+	return b.String(), replaced
+}
+
+func isRoleSessionDelim(c byte) bool {
+	return c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '=' || c == '@' || c == '+'
+}
+
+func matchRoleSessionDynamicAt(s string, i int, hasSuffixTail bool) (int, byte) {
+	rem := s[i:]
+	// 1. 36-char hyphenated UUID (8-4-4-4-12).
+	if len(rem) >= 36 && isHexUUID36(rem[:36]) && (len(rem) == 36 || isRoleSessionDelim(rem[36])) {
+		return 36, roleSessionTagUUID
+	}
+	// 2. ISO-8601 / RFC3339 timestamp (with Z or [+-]HH:MM / [+-]HHMM).
+	if n := matchRoleSessionISO8601(rem); n > 0 && (len(rem) == n || isRoleSessionDelim(rem[n])) {
+		return n, roleSessionTagTimestamp
+	}
+	// 3. Compact UTC timestamp YYYYMMDDTHHMMSSZ (16 chars).
+	if len(rem) >= 16 && isCompactUTCTimestamp(rem[:16]) && (len(rem) == 16 || isRoleSessionDelim(rem[16])) {
+		return 16, roleSessionTagTimestamp
+	}
+	// 4. ISO date YYYY-MM-DD (10 chars).
+	if len(rem) >= 10 && isISODate(rem[:10]) && (len(rem) == 10 || isRoleSessionDelim(rem[10])) {
+		return 10, roleSessionTagTimestamp
+	}
+	// 5. Base64 / base64url-encoded 16-byte UUID (24 chars padded or 22 chars raw).
+	if len(rem) >= 24 && isBase64UUID(rem[:24]) && (len(rem) == 24 || isRoleSessionDelim(rem[24])) {
+		return 24, roleSessionTagBase64UUID
+	}
+	if len(rem) >= 22 && isBase64UUID(rem[:22]) && (len(rem) == 22 || isRoleSessionDelim(rem[22])) {
+		return 22, roleSessionTagBase64UUID
+	}
+	// 6. Single delimiter-bounded token.
+	j := 0
+	for j < len(rem) && !isRoleSessionDelim(rem[j]) {
+		j++
+	}
+	tok := rem[:j]
+	if isUnixEpochDigits(tok) || isCompact14DigitsTime(tok) {
+		return j, roleSessionTagTimestamp
+	}
+	if len(tok) == 32 && isAllASCIIHex(tok) {
+		return j, roleSessionTagUUID
+	}
+	hasStaticContext := hasSuffixTail || i != 0 || j != len(s)
+	if hasStaticContext {
+		if len(tok) >= 6 && isHexTokenMixed(tok) {
+			return j, roleSessionTagHex
+		}
+	} else if len(tok) >= 16 && isHexTokenMixed(tok) {
+		return j, roleSessionTagHex
+	}
+	return 0, 0
+}
+
+// stripK8sDeploymentPodTail recognizes a Kubernetes Deployment/ReplicaSet pod
+// tail of the form "<prefix>-<rsHash>-<pod5>" and returns "<prefix>".
+func stripK8sDeploymentPodTail(s string) (string, bool) {
+	last := strings.LastIndexByte(s, '-')
+	if last <= 0 || last == len(s)-1 {
+		return "", false
+	}
+	pod5 := s[last+1:]
+	if !isK8sPodSuffix(pod5, true) {
+		return "", false
+	}
+	beforePod := s[:last]
+	prev := strings.LastIndexByte(beforePod, '-')
+	if prev <= 0 || prev == len(beforePod)-1 {
+		return "", false
+	}
+	rsHash := beforePod[prev+1:]
+	if !isK8sReplicaSetHash(rsHash) {
+		return "", false
+	}
+	return beforePod[:prev], true
+}
+
+// stripK8sSinglePodTail recognizes a single-segment Kubernetes pod suffix of
+// the form "<prefix>-<pod5>" (e.g. DaemonSet/Job pod) with strict mixed
+// letter/digit interleaving so plain words like "svc-node1" are rejected.
+func stripK8sSinglePodTail(s string) (string, bool) {
+	last := strings.LastIndexByte(s, '-')
+	if last <= 0 || last == len(s)-1 {
+		return "", false
+	}
+	pod5 := s[last+1:]
+	if !isK8sPodSuffix(pod5, false) {
+		return "", false
+	}
+	return s[:last], true
+}
+
+func isK8sReplicaSetHash(s string) bool {
+	if len(s) < 8 || len(s) > 10 {
+		return false
+	}
+	hasDigit := false
+	hasLetter := false
+	hasVowel := false
+	allHex := true
+	digitBeforeLetter := false
+	seenDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+			seenDigit = true
+		case c >= 'a' && c <= 'z':
+			hasLetter = true
+			if seenDigit {
+				digitBeforeLetter = true
+			}
+			if c > 'f' {
+				allHex = false
+			}
+			if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y' {
+				hasVowel = true
+			}
+		default:
+			return false
+		}
+	}
+	if !hasDigit || !hasLetter {
+		return false
+	}
+	return allHex || digitBeforeLetter || !hasVowel
+}
+
+func isK8sPodSuffix(s string, afterRSHash bool) bool {
+	if len(s) != 5 {
+		return false
+	}
+	digits := 0
+	letters := 0
+	hasVowel := false
+	digitBeforeLetter := false
+	seenDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+			seenDigit = true
+		case c >= 'a' && c <= 'z':
+			letters++
+			if seenDigit {
+				digitBeforeLetter = true
+			}
+			if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y' {
+				hasVowel = true
+			}
+		default:
+			return false
+		}
+	}
+	if afterRSHash {
+		if digits > 0 && letters > 0 {
+			return true
+		}
+		// K8s SimpleNameGenerator alphabet has no vowels; allow 5 consonants.
+		return letters == 5 && !hasVowel
+	}
+	return digits >= 2 && letters >= 2 && digitBeforeLetter && !hasVowel
+}
+
+func matchRoleSessionISO8601(s string) int {
+	if len(s) < 20 {
+		return 0
+	}
+	if s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != 't') {
+		return 0
+	}
+	sep := s[13]
+	if (sep != ':' && sep != '-') || s[16] != sep {
+		return 0
+	}
+	if !validYMDHMS(s[0:4], s[5:7], s[8:10], s[11:13], s[14:16], s[17:19]) {
+		return 0
+	}
+	pos := 19
+	if pos < len(s) && s[pos] == '.' {
+		pos++
+		start := pos
+		for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+			pos++
+		}
+		if pos == start || pos-start > 9 {
+			return 0
+		}
+	}
+	if pos >= len(s) {
+		return 0
+	}
+	if s[pos] == 'Z' || s[pos] == 'z' {
+		return pos + 1
+	}
+	if s[pos] == '+' || s[pos] == '-' {
+		// RFC3339 offset +HH:MM or +HHMM.
+		if pos+6 <= len(s) && s[pos+3] == ':' && validHM(s[pos+1:pos+3], s[pos+4:pos+6]) {
+			return pos + 6
+		}
+		if pos+5 <= len(s) && validHM(s[pos+1:pos+3], s[pos+3:pos+5]) {
+			return pos + 5
+		}
+	}
+	return 0
+}
+
+func isISODate(s string) bool {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	return validYMD(s[0:4], s[5:7], s[8:10])
+}
+
+func isCompactUTCTimestamp(s string) bool {
+	if len(s) != 16 || (s[8] != 'T' && s[8] != 't') || (s[15] != 'Z' && s[15] != 'z') {
+		return false
+	}
+	return validYMDHMS(s[0:4], s[4:6], s[6:8], s[9:11], s[11:13], s[13:15])
+}
+
+func isCompact14DigitsTime(s string) bool {
+	if len(s) != 14 {
+		return false
+	}
+	return validYMDHMS(s[0:4], s[4:6], s[6:8], s[8:10], s[10:12], s[12:14])
+}
+
+func validYMD(ys, ms, ds string) bool {
+	y, err1 := strconv.Atoi(ys)
+	mo, err2 := strconv.Atoi(ms)
+	d, err3 := strconv.Atoi(ds)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	return y >= 2001 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31
+}
+
+func validHM(hs, mins string) bool {
+	h, err1 := strconv.Atoi(hs)
+	mi, err2 := strconv.Atoi(mins)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return h >= 0 && h <= 23 && mi >= 0 && mi <= 59
+}
+
+func validYMDHMS(ys, ms, ds, hs, mins, ss string) bool {
+	if !validYMD(ys, ms, ds) || !validHM(hs, mins) {
+		return false
+	}
+	se, err := strconv.Atoi(ss)
+	return err == nil && se >= 0 && se <= 59
+}
+
+func isUnixEpochDigits(s string) bool {
+	switch len(s) {
+	case 10, 13, 16, 19:
+	default:
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	sec, err := strconv.ParseInt(s[:10], 10, 64)
+	return err == nil && sec >= 1_000_000_000 && sec <= 4_102_444_800
+}
+
+func isHexUUID36(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if s[i] != '-' {
+				return false
+			}
+			continue
+		}
+		if !isASCIIHex(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isBase64UUID(s string) bool {
+	var raw []byte
+	var err error
+	hasPad := false
+	hasStdSym := false
+	hasURLSym := false
+	switch len(s) {
+	case 24:
+		if !strings.HasSuffix(s, "==") {
+			return false
+		}
+		hasPad = true
+		if strings.ContainsAny(s[:22], "-_") {
+			hasURLSym = true
+			raw, err = base64.URLEncoding.DecodeString(s)
+			if err != nil || len(raw) != 16 || base64.URLEncoding.EncodeToString(raw) != s {
+				return false
+			}
+		} else {
+			hasStdSym = strings.ContainsAny(s[:22], "+/")
+			raw, err = base64.StdEncoding.DecodeString(s)
+			if err != nil || len(raw) != 16 || base64.StdEncoding.EncodeToString(raw) != s {
+				return false
+			}
+		}
+	case 22:
+		if strings.ContainsAny(s, "=") {
+			return false
+		}
+		if strings.ContainsAny(s, "-_") {
+			hasURLSym = true
+			raw, err = base64.RawURLEncoding.DecodeString(s)
+			if err != nil || len(raw) != 16 || base64.RawURLEncoding.EncodeToString(raw) != s {
+				return false
+			}
+		} else {
+			hasStdSym = strings.ContainsAny(s, "+/")
+			raw, err = base64.RawStdEncoding.DecodeString(s)
+			if err != nil || len(raw) != 16 || base64.RawStdEncoding.EncodeToString(raw) != s {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+
+	var upper, lower, digit, urlSym int
+	for i := 0; i < 22; i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			upper++
+		case c >= 'a' && c <= 'z':
+			lower++
+		case c >= '0' && c <= '9':
+			digit++
+		case c == '-' || c == '_':
+			urlSym++
+		}
+	}
+	ver := raw[6] >> 4
+	isRFCUUID := ver >= 1 && ver <= 8 && (raw[8]&0xc0) == 0x80
+
+	if hasURLSym {
+		if urlSym > 2 {
+			return false
+		}
+		if isRFCUUID {
+			return upper >= 2 && lower >= 2
+		}
+		return upper >= 2 && lower >= 2 && digit >= 1
+	}
+	if hasPad || hasStdSym {
+		if isRFCUUID {
+			return true
+		}
+		classes := 0
+		if upper > 0 {
+			classes++
+		}
+		if lower > 0 {
+			classes++
+		}
+		if digit > 0 {
+			classes++
+		}
+		if hasStdSym {
+			classes++
+		}
+		return classes >= 2
+	}
+	if isRFCUUID {
+		return upper >= 2
+	}
+	return upper >= 2 && lower >= 2 && digit >= 2
+}
+
+func isAllASCIIHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isASCIIHex(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexTokenMixed(s string) bool {
+	hasDigit := false
+	hasAlpha := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+		} else if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			hasAlpha = true
+		} else {
+			return false
+		}
+	}
+	return hasDigit && hasAlpha
+}
+
+func isASCIIHex(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
