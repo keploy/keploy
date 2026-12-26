@@ -224,6 +224,7 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 		openCount   int
 	}
 	compStates := make([]compPass1State, nC)
+	compSolved := make([]bool, nC)
 	anyOpenComp := false
 	anySkippedComp := false
 
@@ -365,6 +366,7 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 					hasCounts = false
 				} else {
 					st.componentsSolved++
+					compSolved[c] = true
 					for i, lm := range openIdxs {
 						possible[lm] = possOut[i]
 					}
@@ -1150,6 +1152,81 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 	}
 
 	logOverlapExactMatchFallbacks(logger, testSetID, st.componentsSolved, fallbackOrder, fallbackCounts)
+
+	// When a component has neither Step (1) count solving nor any Step (2a)/(2b)
+	// forced evidence, and no shape group in it was narrowed by alone-window
+	// route proof, preserve the recording's unique mappings.yaml ownership order
+	// (matching v3.13.23's order) instead of guessing via OwnerOfSpan.
+	if hasMappingFile && op.hasGroups {
+		compRouteFiltered := make([]bool, nC)
+		for gID := range op.groups {
+			if op.groups[gID].routeFiltered {
+				if gc := op.groups[gID].comp; gc >= 0 && int(gc) < nC {
+					compRouteFiltered[gc] = true
+				}
+			}
+		}
+		var fileUnprovenComp []bool
+		var fileUnprovenOwner []int32
+		for c := 0; c < nC; c++ {
+			if op.compSize[c] < 2 || compSolved[c] || compRouteFiltered[c] || (forcedComp != nil && forcedComp[c]) {
+				continue
+			}
+			ws, we := int(op.compWinStart[c]), int(op.compWinEnd[c])
+			mockOwner := make(map[int32]int32, len(compMocks[c]))
+			for wIdx := ws; wIdx < we; wIdx++ {
+				entries := mappingEntries[op.wins[wIdx].test]
+				if len(entries) == 0 {
+					continue
+				}
+				seenInTest := make(map[int32]struct{}, len(entries))
+				for _, e := range entries {
+					if e.Name == "" {
+						continue
+					}
+					mIdx, ok := op.mockIdxByName[e.Name]
+					if !ok || int(mIdx) >= nM || op.mockComp[mIdx] != int32(c) {
+						continue
+					}
+					if _, dup := seenInTest[mIdx]; dup {
+						continue
+					}
+					seenInTest[mIdx] = struct{}{}
+					if prev, exists := mockOwner[mIdx]; !exists {
+						mockOwner[mIdx] = int32(wIdx)
+					} else if prev != int32(wIdx) {
+						mockOwner[mIdx] = -2 // listed under multiple tests
+					}
+				}
+			}
+			uniqueAssigned := 0
+			for _, ownerW := range mockOwner {
+				if ownerW >= 0 {
+					uniqueAssigned++
+				}
+			}
+			if uniqueAssigned == 0 {
+				continue
+			}
+			if fileUnprovenComp == nil {
+				fileUnprovenComp = make([]bool, nC)
+				fileUnprovenOwner = make([]int32, nM)
+				for i := range fileUnprovenOwner {
+					fileUnprovenOwner[i] = -1
+				}
+			}
+			fileUnprovenComp[c] = true
+			for mIdx, ownerW := range mockOwner {
+				if ownerW >= 0 {
+					fileUnprovenOwner[mIdx] = ownerW
+				}
+			}
+		}
+		if fileUnprovenComp != nil {
+			op.fileUnprovenComp = fileUnprovenComp
+			op.fileUnprovenOwner = fileUnprovenOwner
+		}
+	}
 
 	if st.forcedCount == 0 {
 		return st

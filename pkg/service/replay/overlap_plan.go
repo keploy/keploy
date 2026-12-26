@@ -608,6 +608,7 @@ type overlapShapeGroup struct {
 	singleExact       bool
 	useExactRoute     bool
 	unplanned         bool            // true when a partly eligible group leaves a recording uncovered
+	routeFiltered     bool            // true when alone-window evidence excluded at least one route
 	eligibleRoutes    map[string]bool // nil => all windows in comp are eligible (fast path)
 	aloneProvenRoutes map[string]bool // normalized routes whose alone windows showed this group's shape
 	mockIdxs          []int32         // indices into op.mocks, strictly ascending (recorded order)
@@ -1172,6 +1173,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			}
 			if len(excludedRoutes) > 0 {
 				routeFiltered = true
+				g.routeFiltered = true
 				tws := make([]models.TestWindow, 0, int(we-ws))
 				filtOrig = make([]int32, 0, int(we-ws))
 				for i := int(ws); i < int(we); i++ {
@@ -2249,6 +2251,17 @@ func (op *overlapPlan) isFileKeepOwned(test, mockName string) bool {
 	return ok
 }
 
+func (op *overlapPlan) isFileUnprovenComp(c int32) bool {
+	return op != nil && c >= 0 && int(c) < len(op.fileUnprovenComp) && op.fileUnprovenComp[c]
+}
+
+func (op *overlapPlan) fileUnprovenOwnerOf(mIdx int) int32 {
+	if op == nil || mIdx < 0 || mIdx >= len(op.fileUnprovenOwner) {
+		return -1
+	}
+	return op.fileUnprovenOwner[mIdx]
+}
+
 func (op *overlapPlan) isMovedToConcurrentForTest(wIdx, mIdx int32) bool {
 	if op.hasForced && int(mIdx) < len(op.forcedOwner) && op.forcedOwner[mIdx] >= 0 {
 		return true
@@ -2733,6 +2746,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	}
 
 	var n1, n2a, n2b, n2bForcedSoft, n2bForcedHard int
+	inFileUnprovenComp := op.isFileUnprovenComp(op.compID[wIdx])
 	for i := startIdx; i < endIdx; i++ {
 		gID := int32(-1)
 		if op.hasGroups {
@@ -2789,6 +2803,22 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 					promoteSoftTo1[i] = true
 					n1++
 				case op.finished[forced]:
+					if winHasOpen {
+						if groupSawEarlierOpen2a == nil {
+							groupSawEarlierOpen2a = make(map[int32]bool)
+						}
+						groupSawEarlierOpen2a[gID] = true
+						if groupSawEarlierOwnOpen2a == nil {
+							groupSawEarlierOwnOpen2a = make(map[int32]bool)
+						}
+						groupSawEarlierOwnOpen2a[gID] = true
+						if !isForeignTokenMock(i) {
+							if groupSawEarlierNonForeignOpen2a == nil {
+								groupSawEarlierNonForeignOpen2a = make(map[int32]bool)
+							}
+							groupSawEarlierNonForeignOpen2a[gID] = true
+						}
+					}
 					n2a++
 				default:
 					// Recording is forced to another unfinished test: hide it
@@ -2803,6 +2833,18 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 							n2bForcedHard++
 						}
 					}
+				}
+				continue
+			}
+			if inFileUnprovenComp {
+				fo := op.fileUnprovenOwnerOf(i)
+				switch {
+				case fo == wIdx:
+					n1++
+				case fo < 0 || op.finished[fo]:
+					n2a++
+				default:
+					n2b++
 				}
 				continue
 			}
@@ -2938,6 +2980,12 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if gID < 0 {
 				continue
 			}
+			if inFileUnprovenComp {
+				if op.fileUnprovenOwnerOf(i) == wIdx {
+					out = append(out, op.mocks[i].name)
+				}
+				continue
+			}
 			egID := op.mockExactGroup[i]
 			repeatedExact := len(op.exactGroups[egID].mockIdxs) >= 2
 			who := op.shapePlanned[i]
@@ -2972,6 +3020,13 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				continue
 			}
 			if gID >= 0 {
+				if inFileUnprovenComp {
+					fo := op.fileUnprovenOwnerOf(i)
+					if fo < 0 || (fo != wIdx && op.finished[fo]) {
+						out = append(out, op.mocks[i].name)
+					}
+					continue
+				}
 				egID := op.mockExactGroup[i]
 				repeatedExact := len(op.exactGroups[egID].mockIdxs) >= 2
 				who := op.shapePlanned[i]
@@ -3011,6 +3066,13 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if gID < 0 {
 				continue
 			}
+			if inFileUnprovenComp {
+				fo := op.fileUnprovenOwnerOf(i)
+				if fo >= 0 && fo != wIdx && !op.finished[fo] {
+					out = append(out, op.mocks[i].name)
+				}
+				continue
+			}
 			egID := op.mockExactGroup[i]
 			who := op.shapePlanned[i]
 			if len(op.exactGroups[egID].mockIdxs) >= 2 {
@@ -3038,6 +3100,12 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			isOtherForcedUnselected := func(mIdx int32) bool {
 				if op.mocks[mIdx].noLend {
 					return true
+				}
+				if inFileUnprovenComp {
+					fo := op.fileUnprovenOwnerOf(int(mIdx))
+					if fo >= 0 && fo != wIdx && !op.finished[fo] {
+						return true
+					}
 				}
 				f := op.forcedOwnerOf(int(mIdx))
 				return f >= 0 && f != wIdx && !op.finished[f] && !op.winIsSelected(f) && !op.isForcedSoft(int(mIdx))

@@ -148,6 +148,8 @@ type overlapPlan struct {
 	fileListedMock           map[string]bool
 	fileKeepOwned            map[string][]string
 	fileKeepOwnedSet         map[string]map[string]struct{}
+	fileUnprovenComp         []bool
+	fileUnprovenOwner        []int32
 	winHasOpen               []bool
 	winSelected              []bool
 	compUngrouped            [][]int32
