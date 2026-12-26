@@ -1075,3 +1075,90 @@ func TestExactStaging2000StartupRecordingsFindLastOne(t *testing.T) {
 		})
 	}
 }
+
+// TestExactStagingMySQL1100x100KBNoLifetimeEngagesBoundedWindow proves that
+// 1,100 spilled 100 KB MySQL recordings without a stated lifetime trip the
+// bounded UnfilteredWindow in UpdateMockParams (because DiskMocks counts
+// respLen for default-hydrated MySQL/gRPC answers) and hold the window limit
+// instead of loading all 1,100 mocks into memory.
+func TestExactStagingMySQL1100x100KBNoLifetimeEngagesBoundedWindow(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "1")
+	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "1")
+
+	ctx := context.Background()
+	a, _ := wireAgent(t, models.MODE_TEST)
+	p := &captureExactProxy{servingProxy: newServingProxy()}
+	a.Proxy = p
+
+	unfDisk, err := proxyPkg.NewDiskMocks(zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unfDisk.Close() })
+	unfDisk.SetIndexBudget(16 << 20)
+	unfDisk.SetSortByReqTime()
+	unfDisk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	const poolN = 1100
+	const payloadBytes = 100 * 1024
+	payload := strings.Repeat("S", payloadBytes)
+	poolNames := make([]string, 0, poolN)
+	for i := 0; i < poolN; i++ {
+		name := fmt.Sprintf("mysql-nolife-%04d", i)
+		ts := t0.Add(time.Duration(i+1) * time.Millisecond)
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.MySQL,
+			Spec: models.MockSpec{
+				// Deliberately no lifetime metadata (legacy recording without stated lifetime).
+				Metadata: map[string]string{"type": "data"},
+				MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: "COM_QUERY"},
+					Message: &mysql.QueryPacket{Query: fmt.Sprintf("SELECT v FROM big WHERE id = %d", i)},
+				}}},
+				MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Type: "MySQLTextResultSet"},
+					Message: &mysql.TextResultSet{
+						Columns: []*mysql.ColumnDefinition41{{Name: "v", Type: byte(mysql.FieldTypeString)}},
+						Rows: []*mysql.TextRow{{Values: []mysql.ColumnEntry{
+							{Type: mysql.FieldTypeString, Name: "v", Value: payload},
+						}}},
+					},
+				}}},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		}
+		require.False(t, m.StatesLifetime(), "recording must not state a lifetime")
+		require.NoError(t, unfDisk.Add(m))
+		poolNames = append(poolNames, name)
+	}
+	unfDisk.Finalize()
+
+	require.Greater(t, unfDisk.EstimatedDecodedBytes(), int64(32<<20),
+		"1,100 x 100 KB spilled MySQL pool must exceed 32 MiB exact-stage window threshold")
+
+	st := &ClientMockStorage{unfilteredDisk: unfDisk}
+	a.finalizeClientMocks(ctx, st)
+
+	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime:              models.BaseTime,
+		BeforeTime:             t0.Add(time.Hour),
+		FirstRecordedTestStart: t0,
+		StrictMockWindow:       true,
+		Exact: &models.ExactServing{
+			Stage: true,
+			Pool:  poolNames,
+		},
+	}))
+
+	require.NotNil(t, p.unfWin, "1,100 x 100 KB MySQL pool must start bounded UnfilteredWindow")
+	require.Equal(t, int64(0), unfDisk.LoadAllCalls(), "must not fall back to LoadAll")
+
+	stats := p.unfWin.Stats()
+	require.Equal(t, poolN, stats.TotalMocks)
+	require.Greater(t, stats.ResidentMocks, 0)
+	require.Less(t, stats.ResidentMocks, poolN/4, "window must keep resident mocks far below full 1,100-mock pool")
+	require.LessOrEqual(t, stats.ResidentBytes, stats.BudgetBytes,
+		"window must hold its byte limit (%d <= %d)", stats.ResidentBytes, stats.BudgetBytes)
+}
