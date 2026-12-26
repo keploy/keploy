@@ -580,3 +580,171 @@ func TestHTTPDynamicValBindings_DoesNotPinEndedExactViews(t *testing.T) {
 	}
 	runtime.KeepAlive(h)
 }
+
+// TestObservedHTTPServe_DoesNotPinPayloadWhenNotLearning verifies that during
+// non-learning replay (SetPairing(false)) or after SetLearnEnded(true), HTTP
+// serves recorded in learn.Tracker and exactView.heard do not pin HTTPReq or
+// HTTPResp payloads while preserving MockID serve ordering and ServedInOpenTest
+// names, and that active learning (SetPairing(true), SetLearnEnded(false)) and
+// non-HTTP mocks retain full payloads.
+func TestObservedHTTPServe_DoesNotPinPayloadWhenNotLearning(t *testing.T) {
+	base := time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC)
+
+	runCase := func(t *testing.T, pairing, learnEnded, wantPinned bool) {
+		t.Helper()
+		tr := learn.NewTracker()
+		tr.NewSetAt(base)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+		mm.SetServedObserver(tr.ServedMock)
+		mm.SetServedInObserver(tr.ServedMockIn)
+		mm.SetOpenTestEpoch(tr.OpenEpoch)
+		mm.SetTrackerSetAt(tr.SetAt)
+		tr.SetServeOwnerOf(mm.ServeOwnerOf)
+		mm.SetPairing(pairing)
+		mm.SetLearnEnded(learnEnded)
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+
+		const n = 40
+		var weakReqs []weak.Pointer[models.HTTPReq]
+		var weakResps []weak.Pointer[models.HTTPResp]
+		var wantStubs []*models.Mock
+
+		tr.BeginAt(base.Add(time.Second))
+		owned := make([]*models.Mock, 0, n)
+		for i := 0; i < n; i++ {
+			name := fmt.Sprintf("obs-http-%03d", i)
+			reqBody := fmt.Sprintf("req-%03d-", i) + strings.Repeat("a", 8<<10)
+			respBody := fmt.Sprintf("resp-%03d-", i) + strings.Repeat("b", 8<<10)
+			mk := r3Mock(name, base.Add(time.Duration(i+1)*time.Millisecond), "POST", fmt.Sprintf("/item/%d", i), reqBody, respBody)
+			mk.DeriveLifetime()
+			weakReqs = append(weakReqs, weak.Make(mk.Spec.HTTPReq))
+			weakResps = append(weakResps, weak.Make(mk.Spec.HTTPResp))
+			wantStubs = append(wantStubs, &models.Mock{
+				Name: mk.Name,
+				Kind: mk.Kind,
+				Spec: models.MockSpec{
+					ReqTimestampMock: mk.Spec.ReqTimestampMock,
+					ResTimestampMock: mk.Spec.ResTimestampMock,
+				},
+			})
+			owned = append(owned, mk)
+		}
+		mm.ServeExactTest("obs-test", owned)
+		for i := 0; i < n; i++ {
+			del := *owned[i]
+			if !mm.DeleteFilteredMock(del) {
+				t.Fatalf("DeleteFilteredMock(%s) = false", owned[i].Name)
+			}
+			owned[i] = nil
+		}
+		_, heard := mm.ServedInOpenTest()
+		if len(heard) != n {
+			t.Fatalf("ServedInOpenTest len = %d, want %d", len(heard), n)
+		}
+		for i, hmk := range heard {
+			wantName := fmt.Sprintf("obs-http-%03d", i)
+			if hmk.Name != wantName || hmk.Kind != models.HTTP {
+				t.Fatalf("heard[%d] = (%q, %q), want (%q, HTTP)", i, hmk.Name, hmk.Kind, wantName)
+			}
+		}
+		tr.End()
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+
+		placed := tr.Placed()
+		for i, idStub := range wantStubs {
+			first, last := placed.Order.Of(idStub)
+			if first != i+1 || last != i+1 {
+				t.Fatalf("Order.Of(%q) = (%d, %d), want (%d, %d)", idStub.Name, first, last, i+1, i+1)
+			}
+		}
+		if len(placed.Set) != n {
+			t.Fatalf("placed.Set len = %d, want %d", len(placed.Set), n)
+		}
+		if wantPinned {
+			for i, sm := range placed.Set {
+				if sm.Spec.HTTPReq == nil || sm.Spec.HTTPResp == nil {
+					t.Fatalf("learning mode: placed.Set[%d] dropped HTTP payload", i)
+				}
+			}
+			return
+		}
+		for i, hmk := range heard {
+			if hmk.Spec.HTTPReq != nil || hmk.Spec.HTTPResp != nil {
+				t.Fatalf("non-learning mode: ServedInOpenTest[%d] pinned HTTP payload", i)
+			}
+		}
+		for i, sm := range placed.Set {
+			if sm.Spec.HTTPReq != nil || sm.Spec.HTTPResp != nil {
+				t.Fatalf("non-learning mode: learn.Tracker.Set[%d] pinned HTTP payload", i)
+			}
+		}
+		clear(heard)
+		clear(owned)
+		forceGCForWeakCheck()
+		respPinned := 0
+		for i := 0; i < n; i++ {
+			if weakResps[i].Value() != nil {
+				respPinned++
+			}
+		}
+		if respPinned != 0 {
+			t.Fatalf("non-learning serve still pinned HTTPResp payloads: %d/%d", respPinned, n)
+		}
+		// Reset answeredLog (which intentionally caches up to 16 MiB of request
+		// probes for miss diagnosis) while keeping learn.Tracker alive, proving
+		// learn.Tracker itself pins zero HTTPReq payloads.
+		mm.ResetForReplaySession()
+		forceGCForWeakCheck()
+		reqPinned := 0
+		for i := 0; i < n; i++ {
+			if weakReqs[i].Value() != nil {
+				reqPinned++
+			}
+		}
+		if reqPinned != 0 {
+			t.Fatalf("learn.Tracker still pinned HTTPReq payloads after ResetForReplaySession: %d/%d", reqPinned, n)
+		}
+		runtime.KeepAlive(tr)
+		runtime.KeepAlive(mm)
+	}
+
+	t.Run("replay_not_learning", func(t *testing.T) { runCase(t, false, false, false) })
+	t.Run("retry_learn_ended", func(t *testing.T) { runCase(t, true, true, false) })
+	t.Run("active_learning_keeps_payloads", func(t *testing.T) { runCase(t, true, false, true) })
+
+	t.Run("non_http_kept_untouched", func(t *testing.T) {
+		tr := learn.NewTracker()
+		tr.NewSetAt(base)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+		mm.SetServedObserver(tr.ServedMock)
+		mm.SetServedInObserver(tr.ServedMockIn)
+		mm.SetPairing(false)
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		tr.BeginAt(base.Add(time.Second))
+		mk := &models.Mock{
+			Name: "obs-generic-0",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{models.MetadataLifetimeKey: string(models.LifetimePerTest)},
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Data: "ping"}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Data: "pong"}}}},
+				ReqTimestampMock: base.Add(time.Second),
+				ResTimestampMock: base.Add(2 * time.Second),
+			},
+		}
+		mm.ServeExactTest("obs-gen", []*models.Mock{mk})
+		if !mm.DeleteFilteredMock(*mk) {
+			t.Fatalf("DeleteFilteredMock(generic) = false")
+		}
+		placed := tr.Placed()
+		if len(placed.Set) != 1 || len(placed.Set[0].Spec.GenericRequests) != 1 || len(placed.Set[0].Spec.GenericResponses) != 1 {
+			t.Fatalf("non-HTTP mock payload was altered in learn.Tracker: %+v", placed.Set)
+		}
+	})
+}

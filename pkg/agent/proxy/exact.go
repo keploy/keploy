@@ -732,10 +732,13 @@ type exactState struct {
 	// one's): a test's view installed while keploy.yaml declares session
 	// calls shows those of them it holds (exactView.declared).
 	lastPool atomic.Pointer[poolSlice]
-	// pairs says the session pairs (SetPairing); claimed, the recordings a
-	// pairing claimed in the current staging; ofKind, where the pairing
-	// reads recordings of a kind the trees do not hold.
-	pairs atomic.Bool
+	// pairs says the session pairs (SetPairing); replayNoLearn says
+	// SetPairing(false) was explicitly called for a non-learning replay
+	// session; claimed, the recordings a pairing claimed in the current
+	// staging; ofKind, where the pairing reads recordings of a kind the
+	// trees do not hold.
+	pairs         atomic.Bool
+	replayNoLearn atomic.Bool
 	// learnEnded says the set's learn step ended (SetLearnEnded): a retry
 	// cycle of record's full round, served and judged, learns nothing and
 	// pairs nothing.
