@@ -2341,3 +2341,194 @@ func TestStrictHTTP_Row99_InTestLazyWorkloadTokenSignInAndUserRefusal(t *testing
 		})
 	}
 }
+
+func TestStrictHTTP_Row105_StartupTwoUsersSwappedOrderAndRestart(t *testing.T) {
+	makeJWT := func(sub string, iat int64, jti string) string {
+		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+		raw, err := json.Marshal(map[string]any{
+			"sub": sub,
+			"iss": "https://idp.example",
+			"aud": "shop-api",
+			"iat": iat,
+			"exp": iat + 3600,
+			"jti": jti,
+		})
+		if err != nil {
+			t.Fatalf("marshal claims: %v", err)
+		}
+		pay := base64.RawURLEncoding.EncodeToString(raw)
+		sig := base64.RawURLEncoding.EncodeToString([]byte("signature-material-" + jti))
+		return hdr + "." + pay + "." + sig
+	}
+
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := t0.Add(24 * time.Hour)
+
+	alice1 := makeJWT("alice", t0.Unix(), "a1")
+	alice2 := makeJWT("alice", now.Unix(), "a2")
+	alice3 := makeJWT("alice", now.Unix()+60, "a3")
+	bob1 := makeJWT("bob", t0.Unix(), "b1")
+	bob2 := makeJWT("bob", now.Unix(), "b2")
+	bob3 := makeJWT("bob", now.Unix()+60, "b3")
+	charlie := makeJWT("charlie", now.Unix(), "c1")
+
+	saOther1 := makeJWT("system:serviceaccount:shop:other", t0.Unix(), "so1")
+	saAPI1 := makeJWT("system:serviceaccount:shop:api", t0.Unix(), "sa1")
+	saAPI2 := makeJWT("system:serviceaccount:shop:api", now.Unix(), "sa2")
+	saThird := makeJWT("system:serviceaccount:shop:third", now.Unix(), "st1")
+
+	newStartupMM := func(t *testing.T, mocks []*models.Mock) *MockManager {
+		t.Helper()
+		names := make([]string, 0, len(mocks))
+		for _, m := range mocks {
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.LifetimeDerived = true
+			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			names = append(names, m.Name)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-1", Start: t0.Add(10 * time.Minute), End: t0.Add(15 * time.Minute)},
+		})
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool("startup", names)
+		return mm
+	}
+
+	for _, mode := range []string{"0", "1"} {
+		t.Run("KEPLOY_PROVEN="+mode, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", mode)
+			h := httpint.New(zap.NewNop())
+
+			t.Run("id_token_json_body_swapped_order_and_restart", func(t *testing.T) {
+				mAlice := makeDynHTTPMock("id-alice", http.MethodPost, "auth.local", "/v1/session",
+					"application/json", fmt.Sprintf(`{"id_token":%q}`, alice1), `{"session":"alice-sess"}`, t0.Add(1*time.Second))
+				mBob := makeDynHTTPMock("id-bob", http.MethodPost, "auth.local", "/v1/session",
+					"application/json", fmt.Sprintf(`{"id_token":%q}`, bob1), `{"session":"bob-sess"}`, t0.Add(2*time.Second))
+				mm := newStartupMM(t, []*models.Mock{mAlice, mBob})
+
+				// Bob signs in FIRST with a fresh token -> must get bob's session, NEVER alice's.
+				rBob := makeRawReq(http.MethodPost, "auth.local", "/v1/session", "application/json", fmt.Sprintf(`{"id_token":%q}`, bob2), nil)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rBob); st != http.StatusOK || b != `{"session":"bob-sess"}` {
+					t.Fatalf("bob first sign-in got %d %q, want bob-sess", st, b)
+				}
+				// Bob signs in a SECOND time (restart) while alice is still unused -> must still get bob's session.
+				rBobRestart := makeRawReq(http.MethodPost, "auth.local", "/v1/session", "application/json", fmt.Sprintf(`{"id_token":%q}`, bob3), nil)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rBobRestart); st != http.StatusOK || b != `{"session":"bob-sess"}` {
+					t.Fatalf("bob restart sign-in got %d %q, want bob-sess", st, b)
+				}
+				// Alice signs in with a fresh token -> must get alice's session.
+				rAlice := makeRawReq(http.MethodPost, "auth.local", "/v1/session", "application/json", fmt.Sprintf(`{"id_token":%q}`, alice2), nil)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rAlice); st != http.StatusOK || b != `{"session":"alice-sess"}` {
+					t.Fatalf("alice sign-in got %d %q, want alice-sess", st, b)
+				}
+				// Alice restarts -> still alice's session.
+				rAliceRestart := makeRawReq(http.MethodPost, "auth.local", "/v1/session", "application/json", fmt.Sprintf(`{"id_token":%q}`, alice3), nil)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rAliceRestart); st != http.StatusOK || b != `{"session":"alice-sess"}` {
+					t.Fatalf("alice restart sign-in got %d %q, want alice-sess", st, b)
+				}
+			})
+
+			t.Run("on_behalf_of_form_assertion_swapped_order_and_restart", func(t *testing.T) {
+				oboForm := func(tok string) string {
+					v := url.Values{}
+					v.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
+					v.Set("requested_token_use", "on_behalf_of")
+					v.Set("scope", "api.read")
+					v.Set("assertion", tok)
+					return v.Encode()
+				}
+				basicClient := "Basic " + base64.StdEncoding.EncodeToString([]byte("svc-client:secret"))
+				mAlice := makeDynHTTPMock("obo-alice", http.MethodPost, "idp.local", "/oauth/token",
+					"application/x-www-form-urlencoded", oboForm(alice1), `{"access_token":"obo-alice"}`, t0.Add(1*time.Second))
+				mAlice.Spec.HTTPReq.Header["Authorization"] = basicClient
+				mBob := makeDynHTTPMock("obo-bob", http.MethodPost, "idp.local", "/oauth/token",
+					"application/x-www-form-urlencoded", oboForm(bob1), `{"access_token":"obo-bob"}`, t0.Add(2*time.Second))
+				mBob.Spec.HTTPReq.Header["Authorization"] = basicClient
+				mm := newStartupMM(t, []*models.Mock{mAlice, mBob})
+
+				rBob := makeRawReq(http.MethodPost, "idp.local", "/oauth/token", "application/x-www-form-urlencoded", oboForm(bob2),
+					map[string]string{"Authorization": basicClient})
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rBob); st != http.StatusOK || b != `{"access_token":"obo-bob"}` {
+					t.Fatalf("bob OBO first got %d %q, want obo-bob", st, b)
+				}
+				rAlice := makeRawReq(http.MethodPost, "idp.local", "/oauth/token", "application/x-www-form-urlencoded", oboForm(alice2),
+					map[string]string{"Authorization": basicClient})
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rAlice); st != http.StatusOK || b != `{"access_token":"obo-alice"}` {
+					t.Fatalf("alice OBO second got %d %q, want obo-alice", st, b)
+				}
+				rBob2 := makeRawReq(http.MethodPost, "idp.local", "/oauth/token", "application/x-www-form-urlencoded", oboForm(bob3),
+					map[string]string{"Authorization": basicClient})
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rBob2); st != http.StatusOK || b != `{"access_token":"obo-bob"}` {
+					t.Fatalf("bob OBO restart got %d %q, want obo-bob", st, b)
+				}
+			})
+
+			t.Run("authorization_header_equal_body_swapped_order_and_restart", func(t *testing.T) {
+				mAlice := makeDynHTTPMock("hdr-alice", http.MethodPost, "auth.local", "/v1/whoami",
+					"application/json", `{}`, `{"session":"alice-hdr"}`, t0.Add(1*time.Second))
+				mAlice.Spec.HTTPReq.Header["Authorization"] = "Bearer " + alice1
+				mBob := makeDynHTTPMock("hdr-bob", http.MethodPost, "auth.local", "/v1/whoami",
+					"application/json", `{}`, `{"session":"bob-hdr"}`, t0.Add(2*time.Second))
+				mBob.Spec.HTTPReq.Header["Authorization"] = "Bearer " + bob1
+				mm := newStartupMM(t, []*models.Mock{mAlice, mBob})
+
+				rBob := makeRawReq(http.MethodPost, "auth.local", "/v1/whoami", "application/json", `{}`,
+					map[string]string{"Authorization": "Bearer " + bob2})
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rBob); st != http.StatusOK || b != `{"session":"bob-hdr"}` {
+					t.Fatalf("bob header first got %d %q, want bob-hdr", st, b)
+				}
+				rAlice := makeRawReq(http.MethodPost, "auth.local", "/v1/whoami", "application/json", `{}`,
+					map[string]string{"Authorization": "Bearer " + alice2})
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rAlice); st != http.StatusOK || b != `{"session":"alice-hdr"}` {
+					t.Fatalf("alice header second got %d %q, want alice-hdr", st, b)
+				}
+				rBob2 := makeRawReq(http.MethodPost, "auth.local", "/v1/whoami", "application/json", `{}`,
+					map[string]string{"Authorization": "Bearer " + bob3})
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, rBob2); st != http.StatusOK || b != `{"session":"bob-hdr"}` {
+					t.Fatalf("bob header restart got %d %q, want bob-hdr", st, b)
+				}
+			})
+
+			t.Run("unrecorded_person_and_workload_sa_ranking", func(t *testing.T) {
+				// Single-user recording: unrecorded live person (CI account) drops nothing
+				// in default mode (KEPLOY_PROVEN=0); strict proven mode (KEPLOY_PROVEN=1)
+				// refuses differing human user JWTs.
+				mAliceOnly := makeDynHTTPMock("only-alice", http.MethodPost, "auth.local", "/v1/session",
+					"application/json", fmt.Sprintf(`{"id_token":%q}`, alice1), `{"session":"alice-only"}`, t0.Add(1*time.Second))
+				mmOnly := newStartupMM(t, []*models.Mock{mAliceOnly})
+				rCharlie := makeRawReq(http.MethodPost, "auth.local", "/v1/session", "application/json", fmt.Sprintf(`{"id_token":%q}`, charlie), nil)
+				st, b, _ := sendDynamicRawHTTP(t, h, mmOnly, rCharlie)
+				if mode == "0" && (st != http.StatusOK || b != `{"session":"alice-only"}`) {
+					t.Fatalf("unrecorded CI person must not be dropped in mode 0: got %d %q", st, b)
+				}
+				if mode == "1" && st != http.StatusBadGateway {
+					t.Fatalf("strict proven mode must refuse differing human user JWT: got %d %q", st, b)
+				}
+
+				// Workload tokens at startup: equal SA ranks first, unrecorded SA still answered.
+				mOther := makeDynHTTPMock("wl-other", http.MethodPost, "vault.local", "/v1/auth/kubernetes/login",
+					"application/json", fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, saOther1), `{"sa":"other"}`, t0.Add(1*time.Second))
+				mAPI := makeDynHTTPMock("wl-api", http.MethodPost, "vault.local", "/v1/auth/kubernetes/login",
+					"application/json", fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, saAPI1), `{"sa":"api"}`, t0.Add(2*time.Second))
+				mmWL := newStartupMM(t, []*models.Mock{mOther, mAPI})
+				rAPI := makeRawReq(http.MethodPost, "vault.local", "/v1/auth/kubernetes/login", "application/json",
+					fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, saAPI2), nil)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mmWL, rAPI); st != http.StatusOK || b != `{"sa":"api"}` {
+					t.Fatalf("equal workload SA must beat earlier differing SA: got %d %q", st, b)
+				}
+				rThird := makeRawReq(http.MethodPost, "vault.local", "/v1/auth/kubernetes/login", "application/json",
+					fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, saThird), nil)
+				if st, b, _ := sendDynamicRawHTTP(t, h, mmWL, rThird); st != http.StatusOK {
+					t.Fatalf("unrecorded workload SA must stay answered (never refused): got %d %q", st, b)
+				}
+			})
+		})
+	}
+}

@@ -1504,6 +1504,12 @@ func (h *HTTP) rankFitsWithLoginPolicy(input *req, live destination, fits []*mod
 	if len(fits) <= 1 {
 		return h.rankHeaderFits(input, live, fits, own, mockDb, n)
 	}
+	if personFits, matched := filterMocksByRequestPerson(input, fits); matched && len(personFits) > 0 {
+		fits = personFits
+		if len(fits) == 1 {
+			return h.rankHeaderFits(input, live, fits, own, mockDb, n)
+		}
+	}
 	var sameHost, otherHost []*models.Mock
 	for _, m := range fits {
 		if sameDestination(live, recordedDestination(m)) {

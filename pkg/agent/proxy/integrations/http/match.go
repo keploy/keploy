@@ -3611,10 +3611,13 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	} else {
 		bodyCands := schemaMatched
 		if len(schemaMatched) > 1 {
+			if personCands, personMatched := filterMocksByRequestPerson(input, bodyCands); personMatched && len(personCands) > 0 {
+				bodyCands = personCands
+			}
 			liveH := buildLiveHeaderLower(input.header)
-			if anyFitHasExactLogin(schemaMatched, liveH) {
-				sameLoginCands := make([]*models.Mock, 0, len(schemaMatched))
-				for _, m := range schemaMatched {
+			if len(bodyCands) > 1 && anyFitHasExactLogin(bodyCands, liveH) {
+				sameLoginCands := make([]*models.Mock, 0, len(bodyCands))
+				for _, m := range bodyCands {
 					if anyFitHasExactLogin([]*models.Mock{m}, liveH) {
 						sameLoginCands = append(sameLoginCands, m)
 					}
@@ -7939,11 +7942,15 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
+	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
+	livePersonKnownInCands := mockSliceHasPerson(cands, livePerson)
 
 	type candRank struct {
 		mock         *models.Mock
 		hostTier     int
 		loginRank    int
+		personRank   int
+		workloadRank int
 		diffCount    int
 		noticeFields []string
 	}
@@ -7975,6 +7982,16 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
 			continue
 		}
+		pr := 0
+		if livePerson != "" && m.Spec.HTTPReq != nil {
+			cp := models.RequestPersonIdentity(m.Spec.HTTPReq.Header, string(recordedBody(m.Spec.HTTPReq)))
+			if livePersonKnownInCands && cp != "" && cp != livePerson {
+				continue
+			}
+			if cp != livePerson {
+				pr = 1
+			}
+		}
 		var notices []string
 		if ht == 2 {
 			notices = append(notices, "host")
@@ -7986,6 +8003,8 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 			mock:         m,
 			hostTier:     ht,
 			loginRank:    lr,
+			personRank:   pr,
+			workloadRank: outsideWorkloadBodyClaimDiffs(input, m),
 			diffCount:    len(strictDiff(ctx, input, live, m, n)),
 			noticeFields: notices,
 		})
@@ -7994,6 +8013,12 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		return nil
 	}
 	sort.SliceStable(eligible, func(i, j int) bool {
+		if eligible[i].personRank != eligible[j].personRank {
+			return eligible[i].personRank < eligible[j].personRank
+		}
+		if eligible[i].workloadRank != eligible[j].workloadRank {
+			return eligible[i].workloadRank < eligible[j].workloadRank
+		}
 		if eligible[i].hostTier != eligible[j].hostTier {
 			return eligible[i].hostTier < eligible[j].hostTier
 		}
@@ -8005,10 +8030,11 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		}
 		return recordedBefore(eligible[i].mock, eligible[j].mock)
 	})
+	bestPR, bestWR := eligible[0].personRank, eligible[0].workloadRank
 	bestHT, bestLR, bestDiffs := eligible[0].hostTier, eligible[0].loginRank, eligible[0].diffCount
 	var best []candRank
 	for _, e := range eligible {
-		if e.hostTier == bestHT && e.loginRank == bestLR && e.diffCount == bestDiffs {
+		if e.personRank == bestPR && e.workloadRank == bestWR && e.hostTier == bestHT && e.loginRank == bestLR && e.diffCount == bestDiffs {
 			best = append(best, e)
 		}
 	}
@@ -8291,6 +8317,7 @@ func isOutsideLoginTokenKey(lowerLeaf string) bool {
 		"refresh_token", "refreshtoken",
 		"session_token", "sessiontoken",
 		"auth_token", "authtoken",
+		"credential",
 		"client_secret", "clientsecret":
 		return true
 	}
@@ -8519,13 +8546,17 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
+	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
+	livePersonKnownInCands := mockSliceHasPerson(cands, livePerson)
 
 	type fitEntry struct {
-		mock      *models.Mock
-		diffs     []strictField
-		hostTier  int
-		loginRank int
-		loginOnly bool
+		mock         *models.Mock
+		diffs        []strictField
+		hostTier     int
+		loginRank    int
+		personRank   int
+		workloadRank int
+		loginOnly    bool
 	}
 	fitting := make([]fitEntry, 0, len(cands))
 	for _, m := range cands {
@@ -8552,6 +8583,17 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
 			continue
 		}
+		pr := 0
+		if livePerson != "" {
+			cp := models.RequestPersonIdentity(m.Spec.HTTPReq.Header, string(recordedBody(m.Spec.HTTPReq)))
+			if livePersonKnownInCands && cp != "" && cp != livePerson {
+				continue
+			}
+			if cp != livePerson {
+				pr = 1
+			}
+		}
+		wr := outsideWorkloadBodyClaimDiffs(input, m)
 		diffs := strictDiff(ctx, input, live, m, n)
 		loginOnly := outsideWriteIsLoginOnlyRepeat(input, m, diffs)
 		if !loginOnly && (len(diffs) == 0 || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || !n.body.Empty()) {
@@ -8566,7 +8608,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			}
 		}
 		if loginOnly {
-			fitting = append(fitting, fitEntry{mock: m, diffs: diffs, hostTier: ht, loginRank: lr, loginOnly: true})
+			fitting = append(fitting, fitEntry{mock: m, diffs: diffs, hostTier: ht, loginRank: lr, personRank: pr, workloadRank: wr, loginOnly: true})
 			continue
 		}
 		if len(diffs) == 0 {
@@ -8608,7 +8650,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if !allAllowedValueChanges {
 			continue
 		}
-		fitting = append(fitting, fitEntry{mock: m, diffs: diffs, hostTier: ht, loginRank: lr})
+		fitting = append(fitting, fitEntry{mock: m, diffs: diffs, hostTier: ht, loginRank: lr, personRank: pr, workloadRank: wr})
 	}
 	if len(fitting) == 0 {
 		return nil
@@ -8640,9 +8682,28 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			}
 		}
 	}
+	if livePerson != "" && len(fitting) > 1 {
+		candPersons := make([]string, len(fitting))
+		for i, fe := range fitting {
+			candPersons[i] = models.RequestPersonIdentity(fe.mock.Spec.HTTPReq.Header, string(recordedBody(fe.mock.Spec.HTTPReq)))
+		}
+		if idxs, matched := models.FilterPersonCandidates(livePerson, candPersons); matched && len(idxs) > 0 {
+			filtered := make([]fitEntry, 0, len(idxs))
+			for _, idx := range idxs {
+				filtered = append(filtered, fitting[idx])
+			}
+			fitting = filtered
+		}
+	}
 	sort.SliceStable(fitting, func(i, j int) bool {
 		if fitting[i].loginOnly != fitting[j].loginOnly {
 			return fitting[i].loginOnly
+		}
+		if fitting[i].personRank != fitting[j].personRank {
+			return fitting[i].personRank < fitting[j].personRank
+		}
+		if fitting[i].workloadRank != fitting[j].workloadRank {
+			return fitting[i].workloadRank < fitting[j].workloadRank
 		}
 		if fitting[i].hostTier != fitting[j].hostTier {
 			return fitting[i].hostTier < fitting[j].hostTier
@@ -8671,6 +8732,64 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		}
 	}
 	return picked
+}
+
+func mockSliceHasPerson(cands []*models.Mock, livePerson string) bool {
+	if livePerson == "" {
+		return false
+	}
+	for _, m := range cands {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		if models.RequestPersonIdentity(m.Spec.HTTPReq.Header, string(recordedBody(m.Spec.HTTPReq))) == livePerson {
+			return true
+		}
+	}
+	return false
+}
+
+func filterMocksByRequestPerson(input *req, fits []*models.Mock) ([]*models.Mock, bool) {
+	if input == nil || len(fits) <= 1 {
+		return fits, false
+	}
+	livePerson := models.RequestPersonIdentity(buildLiveHeaderLower(input.header), string(input.body))
+	if livePerson == "" {
+		return fits, false
+	}
+	candPersons := make([]string, len(fits))
+	for i, m := range fits {
+		if m != nil && m.Spec.HTTPReq != nil {
+			candPersons[i] = models.RequestPersonIdentity(m.Spec.HTTPReq.Header, string(recordedBody(m.Spec.HTTPReq)))
+		}
+	}
+	idxs, matched := models.FilterPersonCandidates(livePerson, candPersons)
+	if !matched || len(idxs) == 0 {
+		return fits, false
+	}
+	out := make([]*models.Mock, 0, len(idxs))
+	for _, idx := range idxs {
+		out = append(out, fits[idx])
+	}
+	return out, true
+}
+
+func outsideWorkloadBodyClaimDiffs(input *req, m *models.Mock) int {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return 0
+	}
+	liveTok, okL := models.ExtractBodyTokenJWT(string(input.body))
+	if !okL {
+		return 0
+	}
+	if _, isWL := models.WorkloadTokenSubject(liveTok); !isWL {
+		return 0
+	}
+	recTok, okR := models.ExtractBodyTokenJWT(string(recordedBody(m.Spec.HTTPReq)))
+	if !okR || !models.BothWorkloadTokens(recTok, liveTok) {
+		return 4
+	}
+	return countWorkloadTokenClaimDiffs(recTok, liveTok)
 }
 
 // statesHTTPLifetimes reports whether the recording being replayed states its
