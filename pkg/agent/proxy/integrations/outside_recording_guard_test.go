@@ -9,19 +9,27 @@ import (
 
 type stubOutsideGuardDB struct {
 	MockMemDb
-	outsideView bool
-	inTest      bool
-	beforeFirst bool
-	outsideMock map[string]bool
-	ownMock     map[string]bool
-	usedMock    map[string]bool
-	tracker     bool
+	outsideView  bool
+	inTest       bool
+	beforeFirst  bool
+	strictOptOut bool
+	suppressed   bool
+	outsideMock  map[string]bool
+	ownMock      map[string]bool
+	usedMock     map[string]bool
+	tracker      bool
 }
 
 func (s stubOutsideGuardDB) TrackerAhead() bool            { return s.tracker }
 func (s stubOutsideGuardDB) OutsideTestView() (bool, bool) { return s.outsideView, true }
 func (s stubOutsideGuardDB) InOpenTest() bool              { return s.inTest }
 func (s stubOutsideGuardDB) BeforeFirstTest() bool         { return s.beforeFirst }
+func (s stubOutsideGuardDB) StrictMockWindowOptedOut() bool {
+	return s.strictOptOut
+}
+func (s stubOutsideGuardDB) ExactMatchingSuppressed() bool {
+	return s.suppressed
+}
 func (s stubOutsideGuardDB) OwnedByOpenTest(m *models.Mock) bool {
 	if m == nil || !s.inTest {
 		return false
@@ -40,14 +48,22 @@ func (s stubOutsideGuardDB) IsOutsideEveryTestRecording(m *models.Mock) bool {
 
 func TestAllowSingleRecordedOutsideValue_Contract(t *testing.T) {
 	mk := &models.Mock{Name: "mock-7", Kind: models.MySQL}
-	bootUnused := stubOutsideGuardDB{outsideView: true, beforeFirst: true}
-	bootUsed := stubOutsideGuardDB{outsideView: true, beforeFirst: true, usedMock: map[string]bool{mk.Name: true}}
-	gapUnused := stubOutsideGuardDB{outsideView: true, beforeFirst: false}
-	inTestUnused := stubOutsideGuardDB{outsideView: false, inTest: true, beforeFirst: false}
-	trackerAhead := stubOutsideGuardDB{outsideView: true, beforeFirst: true, tracker: true}
+	mkOther := &models.Mock{Name: "mock-t3-other", Kind: models.MySQL, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
+	outsideSet := map[string]bool{mk.Name: true}
+	bootUnused := stubOutsideGuardDB{outsideView: true, beforeFirst: true, outsideMock: outsideSet}
+	bootUsed := stubOutsideGuardDB{outsideView: true, beforeFirst: true, outsideMock: outsideSet, usedMock: map[string]bool{mk.Name: true}}
+	gapUnused := stubOutsideGuardDB{outsideView: true, beforeFirst: false, outsideMock: outsideSet}
+	inTestUnused := stubOutsideGuardDB{outsideView: false, inTest: true, beforeFirst: false, outsideMock: outsideSet}
+	trackerAhead := stubOutsideGuardDB{outsideView: true, beforeFirst: true, outsideMock: outsideSet, tracker: true}
 
 	if !AllowSingleRecordedOutsideValue(bootUnused, mk) {
-		t.Fatal("expected true before first test on unused recording")
+		t.Fatal("expected true before first test on unused outside recording")
+	}
+	if AllowSingleRecordedOutsideValue(bootUnused, mkOther) {
+		t.Fatal("expected false before first test on another test's unused recording")
+	}
+	if AllowSingleRecordedOutsideValue(bootUnused, &models.Mock{Name: "", Kind: models.MySQL}) {
+		t.Fatal("expected false for unnamed recording")
 	}
 	if AllowSingleRecordedOutsideValue(bootUsed, mk) {
 		t.Fatal("expected false before first test once recording is used")
@@ -223,8 +239,10 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 		t.Fatal("used own HTTP/1.1 recording must allow app-minted value (e.g. own new UUID)")
 	}
 
-	// ZooKeeper own unused recording with a changed value is refused (except
-	// markedNoise, moved KindTimestamp, or status-only app-minted write).
+	// ZooKeeper own unused recording: changed reads are refused (except
+	// markedNoise or moved KindTimestamp), while own changed writes are
+	// answered (matching v3.13.23 15/15 on content changes; path mismatches
+	// are passed as reads or refused by the parser).
 	ownZK := &models.Mock{Name: "mock-own-zk", Kind: models.Kind("ZooKeeper"), TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest}}
 	if AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 		t.Fatal("ZooKeeper own unused recording must refuse VerdictUnclear read")
@@ -232,8 +250,8 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 	if AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
 		t.Fatal("ZooKeeper own unused recording must refuse app-minted UUID read")
 	}
-	if AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
-		t.Fatal("ZooKeeper own unused recording must refuse non-app-minted write")
+	if !AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("ZooKeeper own unused recording must allow own changed write")
 	}
 	if !AllowOutsideRecordingChangedValueWithKind(inTestDB, ownZK, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
 		t.Fatal("ZooKeeper own unused recording must keep moved KindTimestamp read allowed")
@@ -284,33 +302,36 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 
 	// Before first test: unused outside recordings stay allowed; used outside
 	// recordings are refused for MySQL/gRPC/Postgres/Mongo and stay allowed
-	// for Redis/HTTP/HTTP2 (matching v3.13.23).
+	// for Redis/HTTP/HTTP2/Generic (matching v3.13.23).
 	outsideMySQL := &models.Mock{Name: "mock-outside-mysql", Kind: models.MySQL, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
 	outsideGRPC := &models.Mock{Name: "mock-outside-grpc", Kind: models.GRPC_EXPORT, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
 	outsideMongo := &models.Mock{Name: "mock-outside-mongo", Kind: models.Mongo, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
 	outsideRedis := &models.Mock{Name: "mock-outside-redis", Kind: models.REDIS, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
 	outsideH2 := &models.Mock{Name: "mock-outside-h2", Kind: models.HTTP2, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
+	outsideGeneric := &models.Mock{Name: "mock-outside-generic", Kind: models.GENERIC, TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession}}
 	bootUsedDB := stubOutsideGuardDB{
 		outsideView: true,
 		inTest:      false,
 		beforeFirst: true,
 		outsideMock: map[string]bool{
-			outsidePG.Name:    true,
-			outsideMySQL.Name: true,
-			outsideGRPC.Name:  true,
-			outsideMongo.Name: true,
-			outsideRedis.Name: true,
-			outsideHTTP.Name:  true,
-			outsideH2.Name:    true,
+			outsidePG.Name:      true,
+			outsideMySQL.Name:   true,
+			outsideGRPC.Name:    true,
+			outsideMongo.Name:   true,
+			outsideRedis.Name:   true,
+			outsideHTTP.Name:    true,
+			outsideH2.Name:      true,
+			outsideGeneric.Name: true,
 		},
 		usedMock: map[string]bool{
-			outsidePG.Name:    true,
-			outsideMySQL.Name: true,
-			outsideGRPC.Name:  true,
-			outsideMongo.Name: true,
-			outsideRedis.Name: true,
-			outsideHTTP.Name:  true,
-			outsideH2.Name:    true,
+			outsidePG.Name:      true,
+			outsideMySQL.Name:   true,
+			outsideGRPC.Name:    true,
+			outsideMongo.Name:   true,
+			outsideRedis.Name:   true,
+			outsideHTTP.Name:    true,
+			outsideH2.Name:      true,
+			outsideGeneric.Name: true,
 		},
 	}
 	for _, mk := range []*models.Mock{outsidePG, outsideMySQL, outsideGRPC, outsideMongo} {
@@ -321,10 +342,43 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 			t.Fatalf("before-first-test used outside recording %s must refuse unclear read", mk.Kind)
 		}
 	}
-	for _, mk := range []*models.Mock{outsideRedis, outsideHTTP, outsideH2} {
+	for _, mk := range []*models.Mock{outsideRedis, outsideHTTP, outsideH2, outsideGeneric} {
 		if !AllowOutsideRecordingChangedValueWithKind(bootUsedDB, mk, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
 			t.Fatalf("before-first-test used outside recording %s must preserve v3.13.23 behavior", mk.Kind)
 		}
+	}
+
+	// strictMockWindow: false opt-out bypasses the entrance completely so
+	// legacy matching runs untouched across reads, writes, and single-value
+	// outside checks.
+	optOutInTestDB := inTestDB
+	optOutInTestDB.strictOptOut = true
+	if !AllowOutsideRecordingChangedValueWithKind(optOutInTestDB, outsidePG, dynamicval.VerdictDifferent, dynamicval.KindNone, false, false) {
+		t.Fatal("strictMockWindow opt-out must bypass entrance for in-test outside read")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(optOutInTestDB, outsidePG, dynamicval.VerdictDifferent, dynamicval.KindNone, false, true) {
+		t.Fatal("strictMockWindow opt-out must bypass entrance for in-test outside write")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(optOutInTestDB, otherTestOwn, dynamicval.VerdictDifferent, dynamicval.KindNone, false, true) {
+		t.Fatal("strictMockWindow opt-out must bypass entrance for another test's recording")
+	}
+	if !AllowSingleRecordedOutsideValue(optOutInTestDB, outsidePG) {
+		t.Fatal("strictMockWindow opt-out must bypass AllowSingleRecordedOutsideValue")
+	}
+
+	// After a PII-masked answer relaxes exact matching for the current test
+	// (ExactMatchingSuppressed() == true), the entrance also steps aside so
+	// the test's remaining calls are decided as in v3.13.23.
+	suppressedInTestDB := inTestDB
+	suppressedInTestDB.suppressed = true
+	if !AllowOutsideRecordingChangedValueWithKind(suppressedInTestDB, outsidePG, dynamicval.VerdictDifferent, dynamicval.KindNone, false, false) {
+		t.Fatal("ExactMatchingSuppressed must bypass entrance for in-test outside read")
+	}
+	if !AllowOutsideRecordingChangedValueWithKind(suppressedInTestDB, otherTestOwn, dynamicval.VerdictDifferent, dynamicval.KindNone, false, true) {
+		t.Fatal("ExactMatchingSuppressed must bypass entrance for another test's recording")
+	}
+	if !AllowSingleRecordedOutsideValue(suppressedInTestDB, outsidePG) {
+		t.Fatal("ExactMatchingSuppressed must bypass AllowSingleRecordedOutsideValue")
 	}
 
 	// Strictly before the first test, another test's recording (!own && !outside)
@@ -399,4 +453,27 @@ func TestOutsideRecordingGuard_NilEmbeddedMockMemDbNeverPanics(t *testing.T) {
 	_ = IsRecordingUsed(db, mk)
 	_ = AllowOutsideRecordingChangedValueWithKind(db, mk, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false)
 	_ = AllowSingleRecordedOutsideValue(db, mk)
+}
+
+type bareActiveWindowStubDB struct {
+	MockMemDb
+}
+
+func (bareActiveWindowStubDB) WindowSnapshot() models.WindowSnapshot {
+	return models.WindowSnapshot{Active: true, FirstTestFired: true}
+}
+
+func TestOutsideRecordingGuard_BareWrapperWithoutOwnerCapabilitiesRefusesInTest(t *testing.T) {
+	db := bareActiveWindowStubDB{}
+	mk := &models.Mock{
+		Name:         "mock-worker-other",
+		Kind:         models.PostgresV3,
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+	}
+	if AllowOutsideRecordingChangedValueWithKind(db, mk, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("bare wrapper without TestOwner/OutsideEveryTestRecordingChecker must refuse changed read inside open test")
+	}
+	if AllowOutsideRecordingChangedValueWithKind(db, mk, dynamicval.VerdictUnclear, dynamicval.KindNone, false, true) {
+		t.Fatal("bare wrapper without TestOwner/OutsideEveryTestRecordingChecker must refuse changed write inside open test")
+	}
 }

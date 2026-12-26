@@ -100,14 +100,18 @@ func TestInboundOrigin_HasAnyInboundFieldValue_ShippedProxyPath(t *testing.T) {
 
 // allowedHasAnyInboundFieldValueCallers names the exact (relative-file, function)
 // pairs under pkg/agent/proxy that are permitted to reference
-// HasAnyInboundFieldValue. Every entry must be reachable strictly under
-// --mock-noise-detection learning, never on ordinary strict matching paths.
+// HasAnyInboundFieldValue. Entries must either run strictly under
+// --mock-noise-detection learning or act solely as a refusal veto (never
+// loosening ordinary strict matching).
 var allowedHasAnyInboundFieldValueCallers = map[string]map[string]bool{
 	"integrations/http/strict_noise_detect.go": {
 		"isBlockedLearnScalar": true,
 	},
 	"integrations/mysql/replayer/autolearn_strict.go": {
 		"autoLearnLiveValueKnown": true,
+	},
+	"integrations/mysql/replayer/sole_own_write.go": {
+		"mysqlSoleWriteValueKnownFromOrigin": true,
 	},
 }
 

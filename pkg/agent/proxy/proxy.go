@@ -7316,6 +7316,19 @@ func (p *Proxy) SetExactMatching(on bool) bool {
 
 var _ agent.ExactMatchingSetter = (*Proxy)(nil)
 
+// SetStrictMockWindowOptedOut implements agent.StrictMockWindowOptOutSetter.
+func (p *Proxy) SetStrictMockWindowOptedOut(optedOut bool) {
+	m := p.getMockManager()
+	if m == nil {
+		return
+	}
+	p.stage(m, "strict-mock-window-opt-out", func(mm *MockManager) {
+		mm.SetStrictMockWindowOptedOut(optedOut)
+	})
+}
+
+var _ agent.StrictMockWindowOptOutSetter = (*Proxy)(nil)
+
 // ServeExactPoolAhead implements agent.ExactAheadServer (exact.go).
 func (p *Proxy) ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error {
 	m := p.getMockManager()

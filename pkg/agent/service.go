@@ -1460,6 +1460,14 @@ type ExactMatchingSetter interface {
 	SetExactMatching(on bool) bool
 }
 
+// StrictMockWindowOptOutSetter records whether the active test set opted out
+// of strict mock-window containment (test.strictMockWindow: false or
+// KEPLOY_STRICT_MOCK_WINDOW=0), so the shared outside-recording guard leaves
+// legacy matching completely untouched.
+type StrictMockWindowOptOutSetter interface {
+	SetStrictMockWindowOptedOut(optedOut bool)
+}
+
 // ExactSkippedReadsReader is an optional ExactServer capability:
 // ExactTestSkippedReads is the latest test opened, open or ended, as
 // ExactTestOutcome names it, and the reads of the tests the replay's gate
