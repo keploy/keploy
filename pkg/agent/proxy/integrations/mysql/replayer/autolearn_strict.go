@@ -1802,7 +1802,9 @@ func autoLearnCountEqualJSONMembers(a, b any, depth int) int {
 				score += autoLearnCountEqualJSONMembers(ax[i], bx[i], depth+1)
 			default:
 				if autoLearnScalarEqual(ax[i], bx[i]) {
-					score++
+					if sv := autoLearnDisplayString(ax[i]); sv == "" || !isMySQLMeasuredEqualLeaf("", sv) {
+						score++
+					}
 				}
 			}
 		}

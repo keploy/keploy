@@ -2386,6 +2386,25 @@ func mysqlCandidateEqualAndDateStats(
 	return knownReqDateEqual, equalNonDateLeaves, sameFieldOverlap
 }
 
+// mysqlShouldComputeFieldOverlap reports whether sameFieldOverlap should break
+// ranking ties for candidate m. Unmarked recordings in default replay keep
+// sameFieldOverlap disabled so recorded order is never overridden by
+// coincidental word overlap, while --mock-noise-detection and marked recordings
+// (including post-learning afteropt replay) use non-measured word/JSON overlap
+// to avoid swapping customers in reversed order.
+func mysqlShouldComputeFieldOverlap(gate *strictGate, m *models.Mock) bool {
+	if gate != nil && gate.engine != nil && gate.engine.DetectionEnabled() {
+		return true
+	}
+	if m != nil && len(m.Spec.ReqBodyNoise) > 0 {
+		return true
+	}
+	if gate != nil && (len(gate.userBodyNoise) > 0 || len(gate.shapeNoise()) > 0) {
+		return true
+	}
+	return false
+}
+
 func mysqlBuildCandRank(
 	mockDb integrations.MockMemDb,
 	req mysql.Request,

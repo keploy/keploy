@@ -2865,7 +2865,7 @@ func pickExcusedMySQLMockWithOpts(
 			}
 			litMatch := isLiteralMaskedCandidate(req, m, sqlText, gate)
 			km, kc, diffTbl := scoreKnownPair(m)
-			candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, -1, baseOpts, v, &tracker, evaluated, gate != nil && gate.engine != nil && gate.engine.DetectionEnabled())
+			candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, -1, baseOpts, v, &tracker, evaluated, mysqlShouldComputeFieldOverlap(gate, m))
 			clockRankDone := liveDateSlots == 0 || tracker.strictClockDates > 0 || tracker.sameMonthDates > 0 || len(evalCands) > 32 || (liveReqDateSlots > 0 && candRank.knownReqDateEqual >= liveReqDateSlots)
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch v {
@@ -3442,7 +3442,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 			measuredOnly := overall == dynamicval.VerdictUnclear && tracker.onlyMeasured()
 			litMatch := isLiteralMaskedCandidate(req, m, liveSQL, gate)
 			km, kc := scoreKnownPair(m, tablePairs)
-			candRank := mysqlBuildCandRank(mockDb, req, m, liveSQL, -1, baseOpts, overall, &tracker, evaluated, gate != nil && gate.engine != nil && gate.engine.DetectionEnabled())
+			candRank := mysqlBuildCandRank(mockDb, req, m, liveSQL, -1, baseOpts, overall, &tracker, evaluated, mysqlShouldComputeFieldOverlap(gate, m))
 			clockRankDone := liveDateSlots == 0 || tracker.strictClockDates > 0 || tracker.sameMonthDates > 0 || len(evalCands) > 32 || (liveReqDateSlots > 0 && candRank.knownReqDateEqual >= liveReqDateSlots)
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch overall {
