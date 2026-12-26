@@ -1214,7 +1214,11 @@ func (m *MockManager) ResetForReplaySession() {
 	m.SetRecordingSource(nil)
 	m.exact.recorded.mu.Lock()
 	m.exact.recorded.appStartSrc = nil
+	m.exact.recorded.appStartDiskSrc = nil
+	m.exact.recorded.appStartAllOnDisk = false
 	m.exact.recorded.staged = nil
+	m.exact.recorded.stagedDisk = nil
+	m.exact.recorded.stagedAllOnDisk = false
 	m.exact.recorded.resIdx = nil
 	m.exact.recorded.mu.Unlock()
 	m.SetRecordedBefore(nil)

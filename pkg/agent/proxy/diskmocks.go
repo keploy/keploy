@@ -1619,7 +1619,9 @@ var ErrDiskMocksClosed = errors.New("disk mocks: store closed")
 // recording of a test not begun yet (MockManager.FindStagedNotOwnedByKeys's
 // recording source).
 func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
-	return d.rangeKeysFiltered(kind, keys, false, visit)
+	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+		return visit(name, load)
+	})
 }
 
 // RangeKeysSessionOnly is RangeKeys restricted to entries whose indexed
@@ -1627,10 +1629,27 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 // non-resident per-test recordings belonging to tests are skipped before
 // decoding).
 func (d *DiskMocks) RangeKeysSessionOnly(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
-	return d.rangeKeysFiltered(kind, keys, true, visit)
+	return d.rangeKeysAppStartTimed(kind, keys, true, true, nil, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+		return visit(name, load)
+	})
 }
 
-func (d *DiskMocks) rangeKeysFiltered(kind models.Kind, keys []string, skipPerTest bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+// RangeKeysAppStartTimed visits on-disk entries matching keys in ascending
+// recorded request-time order, passing each entry's reqTsNano so multi-store
+// callers can merge stores in recorded order without decoding:
+//   - when includeNonResidentSession is true (unfilteredDisk), non-per-test
+//     entries are always visited and per-test entries are visited only when
+//     isResident(name) is true;
+//   - when includeNonResidentSession is false (per-test diskMocks), only
+//     entries for which isResident(name) is true are visited.
+//
+// Non-resident per-test entries are skipped by compact metadata before any
+// disk decode.
+func (d *DiskMocks) RangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession bool, isResident func(string) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, includeNonResidentSession, true, isResident, visit)
+}
+
+func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession, skipNonResidentPerTest bool, isResident func(string) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
 	type candidate struct {
 		name string
 		gIdx int
@@ -1691,7 +1710,12 @@ func (d *DiskMocks) rangeKeysFiltered(kind models.Kind, keys []string, skipPerTe
 						idxOut = latIdx
 						entryCE = latCE
 					}
-					if skipPerTest && entryCE.origLifetime() == models.LifetimePerTest {
+					resident := isResident != nil && isResident(name)
+					if !includeNonResidentSession {
+						if !resident {
+							continue
+						}
+					} else if skipNonResidentPerTest && entryCE.origLifetime() == models.LifetimePerTest && !resident {
 						continue
 					}
 					cs = append(cs, candidate{name: name, gIdx: idxOut, e: de})
@@ -1712,6 +1736,9 @@ func (d *DiskMocks) rangeKeysFiltered(kind models.Kind, keys []string, skipPerTe
 					continue
 				}
 				seen[name] = true
+				if !includeNonResidentSession && (isResident == nil || !isResident(name)) {
+					continue
+				}
 				e, ok, err := d.findByNameLocked(name)
 				if err != nil {
 					d.mu.Unlock()
@@ -1729,7 +1756,7 @@ func (d *DiskMocks) rangeKeysFiltered(kind models.Kind, keys []string, skipPerTe
 	for _, c := range cs {
 		e := c.e
 		gIdx := c.gIdx
-		if !visit(c.name, func() (*models.Mock, error) {
+		if !visit(c.name, e.reqTsNano, func() (*models.Mock, error) {
 			mk, err := d.recordedAt(e, keep)
 			if err == nil && mk != nil && gIdx >= 0 {
 				mk.TestModeInfo.ID = gIdx
