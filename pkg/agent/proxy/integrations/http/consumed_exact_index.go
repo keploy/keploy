@@ -938,13 +938,28 @@ func (h *HTTP) hasConsumedExactMatch(
 	n strictNoise,
 	extraFilter func(*models.Mock) bool,
 ) bool {
+	return h.findConsumedExactMatch(ctx, input, live, db, sieve, n, extraFilter) != nil
+}
+
+// findConsumedExactMatch returns the first mock in integrations.ConsumedInCallView(db)
+// that matches input under strictFitsMock and satisfies extraFilter (when non-nil),
+// or nil when none matches.
+func (h *HTTP) findConsumedExactMatch(
+	ctx context.Context,
+	input *req,
+	live destination,
+	db integrations.MockMemDb,
+	sieve strictSieve,
+	n strictNoise,
+	extraFilter func(*models.Mock) bool,
+) *models.Mock {
 	if input == nil || input.url == nil || db == nil {
-		return false
+		return nil
 	}
-	linearFallback := func() bool {
+	linearFallback := func() *models.Mock {
 		consumed, oneView := integrations.ConsumedInCallView(db)
 		if !oneView || len(consumed) == 0 {
-			return false
+			return nil
 		}
 		hasEnv := envrewrite.Active(ctx)
 		for _, cm := range consumed {
@@ -961,10 +976,10 @@ func (h *HTTP) hasConsumedExactMatch(
 				continue
 			}
 			if strictFitsMock(ctx, input, live, cm, n) {
-				return true
+				return cm
 			}
 		}
-		return false
+		return nil
 	}
 
 	if envrewrite.Active(ctx) {
@@ -1015,7 +1030,7 @@ func (h *HTTP) hasConsumedExactMatch(
 	// the total == 0 early return so ended tests release their recordings.
 	if viewGen, total, delta, oneView, supported := integrations.ConsumedInCallViewSince(db, curFrom); supported {
 		if !oneView {
-			return false
+			return nil
 		}
 		if total == 0 {
 			if curGen != 0 && (viewGen == 0 || viewGen > curGen) {
@@ -1025,7 +1040,7 @@ func (h *HTTP) hasConsumedExactMatch(
 				}
 				holder.mu.Unlock()
 			}
-			return false
+			return nil
 		}
 		// Never let an older view clobber a newer cached view.
 		if curGen != 0 && viewGen != 0 && viewGen < curGen {
@@ -1042,7 +1057,7 @@ func (h *HTTP) hasConsumedExactMatch(
 				return linearFallback()
 			}
 			if !oneView || total == 0 {
-				return false
+				return nil
 			}
 			curFrom = 0
 		} else if curFrom > 0 && curFrom+len(delta) != total {
@@ -1055,7 +1070,7 @@ func (h *HTTP) hasConsumedExactMatch(
 					return linearFallback()
 				}
 				if !oneView || total == 0 {
-					return false
+					return nil
 				}
 				curFrom = 0
 			}
@@ -1119,7 +1134,7 @@ func (h *HTTP) hasConsumedExactMatch(
 				return linearFallback()
 			}
 			if !oneView || total == 0 {
-				return false
+				return nil
 			}
 			prepared = prepareConsumedEntries(delta, n, declSrc)
 			holder.mu.Lock()
@@ -1166,7 +1181,7 @@ func (h *HTTP) hasConsumedExactMatch(
 	// outside holder.mu, and index only the appended suffix when prefix matches.
 	consumed, oneView := integrations.ConsumedInCallView(db)
 	if !oneView || len(consumed) == 0 {
-		return false
+		return nil
 	}
 	liveFP, fpOK := input.cachedExactFingerprint(n)
 	if !fpOK {
@@ -1330,7 +1345,7 @@ func verifyConsumedCandidates(
 	n strictNoise,
 	extraFilter func(*models.Mock) bool,
 	groups ...[]*models.Mock,
-) bool {
+) *models.Mock {
 	for _, g := range groups {
 		for _, cm := range g {
 			if cm == nil || cm.Spec.HTTPReq == nil || hasVariables(cm) {
@@ -1343,9 +1358,9 @@ func verifyConsumedCandidates(
 				continue
 			}
 			if strictFitsMock(ctx, input, live, cm, n) {
-				return true
+				return cm
 			}
 		}
 	}
-	return false
+	return nil
 }

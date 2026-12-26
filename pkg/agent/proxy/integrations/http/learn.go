@@ -3955,6 +3955,14 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 		if len(hit.Spec.ReqBodyNoise) == 0 {
 			return nil, nil
 		}
+		// When the learned recording's fixed prose words differ from the live
+		// body, yield to matchServing so word-skeleton ranking (and Part B
+		// reclaim tracking) decides the call across own and worker recordings.
+		if !opts.NoiseStrict() && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && hit.Spec.HTTPReq != nil {
+			if d, cmp := bodyWordSkeletonDiffs(input.body, recordedBody(hit.Spec.HTTPReq)); cmp > 0 && d > 0 {
+				return nil, nil
+			}
+		}
 		picked, commit, answered := h.cursorPick(hit, group, owner, mockDb, !opts.DisableStatefulMocks)
 		if answered != nil {
 			// Each recording the walk holds has answered: the strict pass

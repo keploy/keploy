@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/variables"
 )
@@ -211,6 +212,102 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 			}
 		}
 	}
+	// Do not hide a background/worker recording whose real fixed words match
+	// the live request strictly better than every noise-marked own recording
+	// (e.g., scheduler "heartbeat" vs open test's noise-marked "order placed").
+	if !schemaNoiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && !envrewrite.Active(ctx) {
+		liveSkel := prepareWordSkeleton(input.body)
+		if liveSkel.kind != wordSkelKindNone && len(liveSkel.fields) > 0 {
+			live := liveDestination(ctx, input)
+			unmaskedN := unmaskedStrictNoise(n)
+			minWordDiffs := func(pool []*models.Mock, requireMarkedDiff bool) int {
+				_, plain := splitVariableMocks(pool)
+				if len(plain) == 0 {
+					return -1
+				}
+				fits, err := strictFits(ctx, input, live, plain, n, h.verifying())
+				if err != nil || len(fits) == 0 {
+					return -1
+				}
+				minD := -1
+				for i, fm := range fits {
+					if i&15 == 0 && ctx.Err() != nil {
+						return -1
+					}
+					if fm == nil || fm.Spec.HTTPReq == nil {
+						continue
+					}
+					if requireMarkedDiff && (!hasAnyNoiseMarks(fm, n) || strictFitsMock(ctx, input, live, fm, unmaskedN)) {
+						return 0
+					}
+					sc := wordScoreForMock(&liveSkel, fm, nil)
+					if sc.compared == 0 {
+						if requireMarkedDiff {
+							return 0
+						}
+						continue
+					}
+					if minD < 0 || sc.diffs < minD {
+						minD = sc.diffs
+						if minD == 0 {
+							return 0
+						}
+					}
+				}
+				return minD
+			}
+			ownedNames := make(map[string]struct{}, len(mocks))
+			unspentOwn := make([]*models.Mock, 0, len(mocks))
+			for _, m := range filterHTTPPrimary(mocks) {
+				if m == nil {
+					continue
+				}
+				if m.Name != "" {
+					ownedNames[m.Name] = struct{}{}
+				}
+				if !sr.MockSpent(m.Name) {
+					unspentOwn = append(unspentOwn, m)
+				}
+			}
+			if ownMinD := minWordDiffs(unspentOwn, true); ownMinD > 0 {
+				seenBg := make(map[string]struct{})
+				var bgPool []*models.Mock
+				addBg := func(list []*models.Mock) {
+					for _, m := range filterHTTPPrimary(list) {
+						if m == nil {
+							continue
+						}
+						if _, isOwn := ownedNames[m.Name]; isOwn {
+							continue
+						}
+						if sr.MockSpent(m.Name) {
+							continue
+						}
+						if m.Name != "" {
+							if _, dup := seenBg[m.Name]; dup {
+								continue
+							}
+							seenBg[m.Name] = struct{}{}
+						}
+						bgPool = append(bgPool, m)
+					}
+				}
+				//nolint:staticcheck // SA1019: union of startup + session is the intended reusable background pool.
+				if session, sErr := db.GetSessionMocks(); sErr == nil && len(session) > 0 {
+					addBg(integrations.WithoutSpent(db, session))
+				}
+				//nolint:staticcheck // SA1019: view-scoped unfiltered snapshot includes worker mocks with lifetime perTest.
+				if unfiltered, uErr := db.GetUnFilteredMocks(); uErr == nil && len(unfiltered) > 0 {
+					addBg(integrations.WithoutSpent(db, unfiltered))
+				}
+				if len(bgPool) > 0 {
+					if bgMinD := minWordDiffs(bgPool, false); bgMinD >= 0 && bgMinD < ownMinD {
+						return false
+					}
+				}
+			}
+		}
+	}
 	return true
 }
 
@@ -383,12 +480,6 @@ func (a answeredOnly) ExactMatchingArmed() bool {
 	return httpStoreExactMatching(a.MockMemDb)
 }
 
-// MockReplaySession forwards integrations.MockReplaySessionReader so dry
-// matches see the real store's mock-replay session state.
-func (a answeredOnly) MockReplaySession() bool {
-	return integrations.MockReplaySession(a.MockMemDb)
-}
-
 // Keep forwards integrations.ParserKeep so dry matches reuse the real store's
 // cached origin index rather than marking the index incomplete.
 func (a answeredOnly) Keep(slot any, mk func() any) (any, bool) {
@@ -409,7 +500,6 @@ var (
 	_ integrations.HeaderPreferencePairStore = answeredOnly{}
 	_ integrations.ExactServingReader        = answeredOnly{}
 	_ integrations.ExactMatchingReader       = answeredOnly{}
-	_ integrations.MockReplaySessionReader   = answeredOnly{}
 	_ integrations.ParserKeep                = answeredOnly{}
 )
 

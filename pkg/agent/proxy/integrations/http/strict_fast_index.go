@@ -1839,6 +1839,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	if _, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
 		return nil, false, nil
 	}
+	if input.method != http.MethodGet && input.method != http.MethodHead && hasLiveKey && requestHasClockDateOrTime(input) && bindingStore.lookupExactWrite(testStamp, liveKey, hasLiveKey) != nil {
+		return nil, false, nil
+	}
 	// Door (b2): check ConsumedInCallView so an exact repeat (read or write)
 	// never steals an unused look-alike or binary recording.
 	if h.hasConsumedExactMatch(ctx, input, live, db, sieve, n, nil) {
@@ -2002,12 +2005,16 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	liveRawQuery := input.url.RawQuery
 	liveQuery := input.url.Query()
 	isRead := input.method == http.MethodGet || input.method == http.MethodHead
+	ctx = withHTTPWriteColMatcher(ctx, db, look.owned, input.method, livePath, testStamp)
 
 	// claimFastCandidate completes the exact-elsewhere check, claims m,
 	// records dynamic bindings/echoes, advances the bucket cursor only after
 	// a consumed claim, and emits the once-per-set notice.
 	claimFastCandidate := func(m *models.Mock, isOwn bool, cand dynamicMatchCandidate, elb *equalLeafBucket) (*models.Mock, bool, error) {
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
+			return nil, false, nil
+		}
+		if outsideToInsideClockMismatch(ctx, input, m, own, db) {
 			return nil, false, nil
 		}
 		exactMovedNonInbound := cand.exactTZTimeDiffs && !cand.hasClockMismatch && !hasAnyKnownDateOrTimeLiveVal(baseOpts, inboundIdx, cand.liveVals)
@@ -2030,6 +2037,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 		if !claimed {
 			return nil, true, nil
+		}
+		if st := servedInReplayFor(db); st != nil {
+			st.recordWordClaim(m, input.body)
 		}
 		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
 			cs.AdvanceMockCursor(servedKeyFor(m, isOwn), 0, 2)
@@ -2206,7 +2216,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			(!cand.hasNonDateOrTimeDiff && cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
 			return nil, false, nil
 		}
-		if !cand.anyUnclear {
+		if !cand.anyUnclear || (cand.allUnclearMeasured && !cand.hasClockMismatch && !cand.anyLiveBound && !cand.anyEarlierAnswerUnclear) {
 			// If this recording was already served in this replay on a reusable
 			// read, fall through to full ranking so an unserved literal-date
 			// recording is not overtaken by an already-served neighbor.
@@ -2215,10 +2225,10 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			}
 			return claimFastCandidate(m, isOwn, cand, elb)
 		}
-		if !isRead && cand.unclearInPath && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+		if !isRead && cand.unclearInPath && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 			continue
 		}
-		if cand.unclearInQuery && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+		if cand.unclearInQuery && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 			continue
 		}
 		if cand.queryCursorDiff {
@@ -2231,7 +2241,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if h.hasRoutePathInRecordedSet(input, livePath, db, look.owned) {
 				continue
 			}
-		} else if cand.pathLongIDExempt && !isRead && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+		} else if cand.pathLongIDExempt && !isRead && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 			if rp, _ := recordedStrictURL(m); rp != livePath && h.hasRoutePathInRecordedSet(input, livePath, db, look.owned) {
 				continue
 			}
@@ -2248,6 +2258,12 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if pi == 0 &&
 			((baseOpts.IndexIncomplete && cand.allUnclearIndexIncomp && (!cand.hasClockMismatch || maxEqual == 0)) ||
 				(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque)) {
+			if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && m.Spec.HTTPReq != nil {
+				liveSkel := prepareWordSkeleton(input.body)
+				if elb.hasBetterWordSkeletonCandidate(&liveSkel, m, nil) {
+					return nil, false, nil
+				}
+			}
 			return claimFastCandidate(m, isOwn, cand, elb)
 		}
 		if bestUnclear == nil ||
@@ -2257,6 +2273,12 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 	}
 	if bestUnclear != nil {
+		if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && bestUnclear.m != nil && bestUnclear.m.Spec.HTTPReq != nil {
+			liveSkel := prepareWordSkeleton(input.body)
+			if elb.hasBetterWordSkeletonCandidate(&liveSkel, bestUnclear.m, nil) {
+				return nil, false, nil
+			}
+		}
 		return claimFastCandidate(bestUnclear.m, bestUnclear.isOwn, bestUnclear.cand, elb)
 	}
 	return nil, false, nil
@@ -2430,6 +2452,9 @@ func (h *HTTP) strictLastDoorServe(
 	if candMock == nil || candMock.Spec.HTTPReq == nil {
 		return nil, false, nil
 	}
+	if outsideToInsideClockMismatch(ctx, input, candMock, own, mockDb) {
+		return nil, false, nil
+	}
 	if _, alreadyJudged := judged[candMock]; alreadyJudged {
 		return nil, false, nil
 	}
@@ -2451,6 +2476,7 @@ func (h *HTTP) strictLastDoorServe(
 	}
 	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 	bindings := bindingStore.snapshot(testStamp)
+	ctx = withHTTPWriteColMatcher(ctx, mockDb, pool, input.method, livePath, testStamp)
 	opts := integrations.DynamicValOptions(mockDb, recordedTimestampOf(candMock))
 	var cand dynamicMatchCandidate
 	if len(diffs) > 0 {
@@ -2486,6 +2512,9 @@ func (h *HTTP) strictLastDoorServe(
 	}
 	if !claimed {
 		return nil, true, nil
+	}
+	if st := servedInReplayFor(mockDb); st != nil {
+		st.recordWordClaim(picked, input.body)
 	}
 	if commit != nil {
 		commit()
@@ -2780,6 +2809,9 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 	liveKey, hasLiveKey := liveCallRepeatKey(input, live)
 	if _, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
+		return nil, false, nil
+	}
+	if input.method != http.MethodGet && input.method != http.MethodHead && hasLiveKey && requestHasClockDateOrTime(input) && bindingStore.lookupExactWrite(testStamp, liveKey, hasLiveKey) != nil {
 		return nil, false, nil
 	}
 	var own func(*models.Mock) bool

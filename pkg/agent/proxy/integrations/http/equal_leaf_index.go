@@ -26,6 +26,7 @@ import (
 	"unsafe"
 	"weak"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -203,6 +204,9 @@ type equalLeafBucket struct {
 	cur            int
 	claimedBits    []uint64
 	postingCursors map[uint64]int
+
+	wordSkelOnce sync.Once
+	wordSkelKeys map[uint64]struct{}
 }
 
 func equalLeafNoiseKey(n strictNoise) (string, bool) {
@@ -940,6 +944,30 @@ func (lc *leafCollector) finish() []uint64 {
 	return lc.hashes[:n]
 }
 
+// countNonDateEqualLeaves counts non-date equal leaves shared between two
+// sorted deduplicated leaf hash slices (as returned by leafCollector.finish).
+func countNonDateEqualLeaves(liveLeaves, recLeaves []uint64) int {
+	if len(liveLeaves) == 0 || len(recLeaves) == 0 {
+		return 0
+	}
+	i, j, eq := 0, 0, 0
+	for i < len(liveLeaves) && j < len(recLeaves) {
+		lv, rv := liveLeaves[i], recLeaves[j]
+		if lv == rv {
+			if lv&equalLeafDateBit == 0 {
+				eq++
+			}
+			i++
+			j++
+		} else if lv < rv {
+			i++
+		} else {
+			j++
+		}
+	}
+	return eq
+}
+
 // emitScalarLeaf hashes a scalar (path, value) leaf. If value parses as a
 // date/time/epoch within +/-400 days of lc.clock, clock-distance rules apply:
 //   - Recorded side: emits DATE_DIST (clock-distance bucket) AND RAW_DATE.
@@ -949,6 +977,9 @@ func (lc *leafCollector) finish() []uint64 {
 func (lc *leafCollector) emitScalarLeaf(kind byte, path string, val string, isNumeric bool) {
 	if dt, ok := classifyDateTimeLeaf(val, isNumeric); ok {
 		lc.emitDateTimeLeaf(kind, path, val, dt)
+		return
+	}
+	if (kind == 'J' || kind == 'F' || kind == 'X') && dynamicval.IsMeasuredEqualValue(path, val) {
 		return
 	}
 	var h maphash.Hash
@@ -966,10 +997,16 @@ func (lc *leafCollector) emitScalarLeaf(kind byte, path string, val string, isNu
 }
 
 func (lc *leafCollector) emitScalarBytesLeaf(kind byte, path string, val []byte) {
-	if len(val) >= 8 && len(val) <= equalLeafMaxTimestampLen {
+	if len(val) >= 7 && len(val) <= equalLeafMaxTimestampLen {
 		s := unsafe.String(unsafe.SliceData(val), len(val))
 		if dt, ok := classifyDateTimeLeaf(s, false); ok {
 			lc.emitDateTimeLeaf(kind, path, s, dt)
+			return
+		}
+	}
+	if (kind == 'J' || kind == 'F' || kind == 'X') && len(val) > 0 && len(val) <= dynamicval.MaxJWTLen {
+		s := unsafe.String(unsafe.SliceData(val), len(val))
+		if dynamicval.IsMeasuredEqualValue(path, s) {
 			return
 		}
 	}
@@ -1025,6 +1062,25 @@ func (lc *leafCollector) emitDateTimeLeaf(kind byte, path string, rawVal string,
 		return
 	}
 	clkUTC := lc.clock.UTC()
+	if dt.isYearMonth {
+		monthDelta := int64((dt.t.Year()*12 + int(dt.t.Month()) - 1) - (clkUTC.Year()*12 + int(clkUTC.Month()) - 1))
+		if monthDelta > 24 || monthDelta < -24 {
+			lc.emitRawDateLeaf(kind, path, rawVal)
+			return
+		}
+		if lc.isRecorded {
+			lc.emitDateDistLeaf(kind, path, 'y', dt.fmtCode, monthDelta, 0)
+			lc.emitRawDateLeaf(kind, path, rawVal)
+			return
+		}
+		if lc.knownFromInbound != nil && lc.knownFromInbound(rawVal) {
+			lc.emitRawDateLeaf(kind, path, rawVal)
+			return
+		}
+		lc.emitDateDistLeaf(kind, path, 'y', dt.fmtCode, monthDelta, 0)
+		lc.emitRawDateLeaf(kind, path, rawVal)
+		return
+	}
 	var dayDelta int64
 	if dt.isDateOnly || dt.isMidnight {
 		valDay := time.Date(dt.t.Year(), dt.t.Month(), dt.t.Day(), 0, 0, 0, 0, time.UTC)
@@ -1092,11 +1148,12 @@ func (lc *leafCollector) emitDateTimeLeaf(kind byte, path string, rawVal string,
 }
 
 type parsedDateTimeLeaf struct {
-	t          time.Time
-	fmtCode    uint8
-	isDateOnly bool
-	isMidnight bool
-	isDateTime bool
+	t           time.Time
+	fmtCode     uint8
+	isDateOnly  bool
+	isYearMonth bool
+	isMidnight  bool
+	isDateTime  bool
 }
 
 const (
@@ -1107,6 +1164,10 @@ const (
 	dtFmtDateDotDMY
 	dtFmtDateNamedDMY
 	dtFmtDateNamedYMD
+	dtFmtYearMonthDash
+	dtFmtYearMonthSlash
+	dtFmtYearMonthDot
+	dtFmtYearMonthUnder
 	dtFmtCompactDateHour
 	dtFmtRFC3339
 	dtFmtISOSecond
@@ -1131,7 +1192,28 @@ func equalLeafAllDigits(s string) bool {
 
 func classifyDateTimeLeaf(s string, isNumeric bool) (parsedDateTimeLeaf, bool) {
 	n := len(s)
-	if n < 8 || n > equalLeafMaxTimestampLen {
+	if n < 7 || n > equalLeafMaxTimestampLen {
+		return parsedDateTimeLeaf{}, false
+	}
+	if !isNumeric && n == 7 {
+		if y, mo, sep, ok := dynamicval.ParseYearMonthToken(s); ok {
+			var code uint8
+			switch sep {
+			case '-':
+				code = dtFmtYearMonthDash
+			case '/':
+				code = dtFmtYearMonthSlash
+			case '.':
+				code = dtFmtYearMonthDot
+			case '_':
+				code = dtFmtYearMonthUnder
+			}
+			return parsedDateTimeLeaf{
+				t:           time.Date(y, time.Month(mo), 1, 0, 0, 0, 0, time.UTC),
+				fmtCode:     code,
+				isYearMonth: true,
+			}, true
+		}
 		return parsedDateTimeLeaf{}, false
 	}
 

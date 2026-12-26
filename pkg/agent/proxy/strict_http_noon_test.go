@@ -1,0 +1,979 @@
+package proxy
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+func makeNoonTestJWT(sub string, exp int64) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payB, _ := json.Marshal(map[string]any{"sub": sub, "exp": exp})
+	pay := base64.RawURLEncoding.EncodeToString(payB)
+	return "Bearer " + hdr + "." + pay + ".sig1234567890123"
+}
+
+func TestStrictHTTP_NoonOutsideWriteAndQueryRules(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	newOutsideMM := func(t *testing.T, mocks []*models.Mock, label string) *MockManager {
+		t.Helper()
+		names := make([]string, 0, len(mocks))
+		for _, m := range mocks {
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.LifetimeDerived = true
+			m.TestModeInfo.Consume = models.ConsumeReuse
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+			names = append(names, m.Name)
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(30 * time.Second), true })
+		mm.ResetForReplaySession()
+		wireRecordedAllForTest(mm, mocks)
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, models.BaseTime)
+		mm.ServeExactPool(models.PoolKeyNone, names)
+		return mm
+	}
+
+	t.Run("outside_write_login_headers_never_refuse_and_order_correctly", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+
+		// 1. EKS IRSA ASIA + X-Amz-Security-Token recorded -> static AKIA live (no security token): MUST SERVE.
+		mAWS := makeDynHTTPMock("ow-aws", http.MethodPost, "sts.amazonaws.com", "/v1/register",
+			"application/json", `{"instance":"pod-a"}`, `{"ok":"aws"}`, t0.Add(time.Second))
+		mAWS.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE123456789/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=aaaaaaaaaaaaaaaa"
+		mAWS.Spec.HTTPReq.Header["X-Amz-Security-Token"] = "IQoJb3JpZ2luX2VjEC0aCXVzLWVhc3QtMQ=="
+		mmAWS := newOutsideMM(t, []*models.Mock{mAWS}, "aws")
+		if st, b := sendRawHTTPWithHeaders(t, h, mmAWS, http.MethodPost, "sts.amazonaws.com", "/v1/register",
+			"application/json", `{"instance":"pod-b"}`, map[string]string{
+				"Authorization": "AWS4-HMAC-SHA256 Credential=AKIASTATIC9876543210/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=bbbbbbbbbbbbbbbb",
+			}); st != http.StatusOK || b != `{"ok":"aws"}` {
+			t.Fatalf("EKS ASIA+token -> static AKIA outside write must serve: status=%d body=%q", st, b)
+		}
+
+		// 2. Two JWT users outside a test: live bob picks bob first; live unknown charlie still serves (never refuses).
+		mAlice := makeDynHTTPMock("ow-alice", http.MethodPost, "api.local", "/v1/jobs",
+			"application/json", `{"job":"a"}`, `{"who":"alice"}`, t0.Add(time.Second))
+		mAlice.Spec.HTTPReq.Header["Authorization"] = makeNoonTestJWT("alice", 1900000001)
+		mBob := makeDynHTTPMock("ow-bob", http.MethodPost, "api.local", "/v1/jobs",
+			"application/json", `{"job":"b"}`, `{"who":"bob"}`, t0.Add(2*time.Second))
+		mBob.Spec.HTTPReq.Header["Authorization"] = makeNoonTestJWT("bob", 1900000001)
+		mmJWT := newOutsideMM(t, []*models.Mock{mAlice, mBob}, "jwt")
+		if st, b := sendRawHTTPWithHeaders(t, h, mmJWT, http.MethodPost, "api.local", "/v1/jobs",
+			"application/json", `{"job":"live-b"}`, map[string]string{
+				"Authorization": makeNoonTestJWT("bob", 1900000999),
+			}); st != http.StatusOK || b != `{"who":"bob"}` {
+			t.Fatalf("outside write JWT bob should rank bob first: status=%d body=%q", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mmJWT, http.MethodPost, "api.local", "/v1/jobs",
+			"application/json", `{"job":"live-c"}`, map[string]string{
+				"Authorization": makeNoonTestJWT("charlie", 1900000999),
+			}); st != http.StatusOK {
+			t.Fatalf("outside write JWT unseen charlie must serve (never refuse): status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("outside_write_dynamic_path_and_non_json_body_receipt_fallback", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+
+		// Eureka / Consul dynamic path segment (container host / random check id) with receipt body.
+		mEureka := makeDynHTTPMock("ow-eureka", http.MethodPut, "eureka.local", "/eureka/apps/ORDERS/pod-7f8a9b-1111",
+			"", "", "", t0.Add(time.Second))
+		mmE := newOutsideMM(t, []*models.Mock{mEureka}, "eureka")
+		if st, b := sendRawHTTPWithHeaders(t, h, mmE, http.MethodPut, "eureka.local", "/eureka/apps/ORDERS/pod-9c2d3e-2222",
+			"", "", nil); st != http.StatusOK || b != "" {
+			t.Fatalf("Eureka dynamic container path outside write must serve: status=%d body=%q", st, b)
+		}
+
+		// Non-JSON body (InfluxDB line protocol) outside write with receipt response.
+		mInflux := makeDynHTTPMock("ow-influx", http.MethodPost, "influx.local", "/api/v2/write?bucket=app",
+			"text/plain", "cpu,host=pod-1 usage=42.1 1766656800000000000\n", "", t0.Add(time.Second))
+		mInflux.Spec.HTTPResp.StatusCode = http.StatusNoContent
+		mmI := newOutsideMM(t, []*models.Mock{mInflux}, "influx")
+		if st, b := sendRawHTTPWithHeaders(t, h, mmI, http.MethodPost, "influx.local", "/api/v2/write?bucket=app",
+			"text/plain", "cpu,host=pod-2 usage=58.7 1766656830000000000\n", nil); st != http.StatusNoContent {
+			t.Fatalf("InfluxDB line protocol outside write must serve 204: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("outside_write_ephemeral_port_cross_host_refusal_and_ci_rename", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+		mPort := makeDynHTTPMock("ow-port", http.MethodPost, "127.0.0.1:49152", "/v1/audit",
+			"application/json", `{"ev":"boot-1"}`, `{"ok":true}`, t0.Add(time.Second))
+		mmPort := newOutsideMM(t, []*models.Mock{mPort}, "port")
+		if st, b := sendRawHTTPWithHeaders(t, h, mmPort, http.MethodPost, "127.0.0.1:52011", "/v1/audit",
+			"application/json", `{"ev":"boot-2"}`, nil); st != http.StatusOK || b != `{"ok":true}` {
+			t.Fatalf("outside write ephemeral port change must serve: status=%d body=%q", st, b)
+		}
+
+		mBill := makeDynHTTPMock("ow-bill", http.MethodPost, "billing.local", "/v1/push",
+			"application/json", `{"state":"open"}`, `{"svc":"billing"}`, t0.Add(time.Second))
+		mAnal := makeDynHTTPMock("ow-anal", http.MethodPost, "analytics.local", "/v1/other",
+			"application/json", `{"state":"open"}`, `{"svc":"analytics"}`, t0.Add(2*time.Second))
+		mmHost := newOutsideMM(t, []*models.Mock{mBill, mAnal}, "host")
+		if st, b := sendRawHTTPWithHeaders(t, h, mmHost, http.MethodPost, "analytics.local", "/v1/push",
+			"application/json", `{"state":"closed"}`, nil); st != http.StatusBadGateway {
+			t.Fatalf("known other host analytics.local must not take billing.local: status=%d body=%q", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mmHost, http.MethodPost, "ci-billing.local", "/v1/push",
+			"application/json", `{"state":"closed"}`, nil); st != http.StatusOK || b != `{"svc":"billing"}` {
+			t.Fatalf("unseen CI host rename must serve: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("repeated_query_shared_prefix_and_sort_csv_refused", func(t *testing.T) {
+		replayNow := t0.Add(30 * time.Second)
+		for _, tc := range []struct {
+			name, recPath, livePath string
+		}{
+			{"user_42_to_43", "/users?id=user-17&id=user-42", "/users?id=user-17&id=user-43"},
+			{"cust_8001_to_8002", "/customers?id=cust-8000&id=cust-8001", "/customers?id=cust-8000&id=cust-8002"},
+		} {
+			m := makeDynHTTPMock("mq-"+tc.name, http.MethodGet, "api.local", tc.recPath, "", "", `{"ok":1}`, t0)
+			mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{m}, replayNow, "")
+			if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", tc.livePath, "", "", nil); st != http.StatusBadGateway {
+				t.Fatalf("%s: status=%d body=%q, want 502 refused", tc.name, st, b)
+			}
+		}
+
+		mSort := makeDynHTTPMock("m-sort", http.MethodGet, "api.local", "/products?sort=price,name", "", "", `{"sort":"pn"}`, t0)
+		mFields := makeDynHTTPMock("m-fields", http.MethodGet, "api.local", "/products?fields=id,name", "", "", `{"fields":"in"}`, t0.Add(time.Second))
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{mSort, mFields}, replayNow, "")
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/products?sort=name,price", "", "", nil); st != http.StatusBadGateway {
+			t.Fatalf("sort=price,name -> name,price must be refused: status=%d body=%q", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/products?fields=name,id", "", "", nil); st != http.StatusOK || b != `{"fields":"in"}` {
+			t.Fatalf("fields=id,name -> name,id must be served: status=%d body=%q", st, b)
+		}
+	})
+}
+
+func TestStrictHTTP_NoonRow56SingleOutsideDayRefusedInsideTest(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 14, 20, 0, 0, time.UTC)
+	sameDayNow := recAt.Add(2 * time.Minute)
+	nextDayNow := recAt.Add(24 * time.Hour)
+
+	newOutsideOnlyMM := func(t *testing.T, m *models.Mock, now time.Time) *MockManager {
+		t.Helper()
+		m.TestModeInfo.IsFiltered = false
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		m.TestModeInfo.LifetimeDerived = true
+		m.TestModeInfo.Consume = models.ConsumeReuse
+		m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		wireRecordedAllForTest(mm, []*models.Mock{m})
+		mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, now.Add(24*time.Hour))
+		mm.ServeExactTest("tc-inside", nil)
+		return mm
+	}
+
+	refuseCases := []struct {
+		name, method, recPath, recBody, livePath, liveBody string
+	}{
+		{"get_day_query", http.MethodGet, "/door/day?d=2026-12-25", "", "/door/day?d=2026-12-24", ""},
+		{"get_key_path", http.MethodGet, "/door/key/visits:2026-12-25", "", "/door/key/visits:2026-12-24", ""},
+		{"get_time_query", http.MethodGet, "/door/time?at=14:20:00", "", "/door/time?at=10:20:00", ""},
+		{"get_ts_query", http.MethodGet, "/door/ts?at=2026-12-25T14:20:00Z", "", "/door/ts?at=2026-12-25T10:20:00Z", ""},
+		{"get_hour_query", http.MethodGet, "/door/hour?hour=14", "", "/door/hour?hour=10", ""},
+		{"post_day_json", http.MethodPost, "/door/day", `{"day":"2026-12-25"}`, "/door/day", `{"day":"2026-12-24"}`},
+		{"post_ts_json", http.MethodPost, "/door/ts", `{"ts":"2026-12-25T14:20:00Z"}`, "/door/ts", `{"ts":"2026-12-25T10:20:00Z"}`},
+		{"post_hour_json", http.MethodPost, "/door/hour", `{"hour":"hour:14"}`, "/door/hour", `{"hour":"hour:10"}`},
+	}
+
+	for _, tc := range refuseCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := ""
+			if tc.recBody != "" {
+				ct = "application/json"
+			}
+			m := makeDynHTTPMock("r56-"+tc.name, tc.method, "api.local", tc.recPath, ct, tc.recBody, `{"row":"rec"}`, recAt)
+			mm := newOutsideOnlyMM(t, m, sameDayNow)
+			h := httpint.New(zap.NewNop())
+			if st, b := sendRawHTTPWithHeaders(t, h, mm, tc.method, "api.local", tc.livePath, ct, tc.liveBody, nil); st != http.StatusBadGateway {
+				t.Fatalf("%s: status=%d body=%q, want 502 refused", tc.name, st, b)
+			}
+		})
+	}
+
+	t.Run("next_day_same_distance_outside_recording_still_served", func(t *testing.T) {
+		m := makeDynHTTPMock("r56-ctrl", http.MethodGet, "api.local", "/door/day?d=2026-12-25", "", "", `{"row":"today"}`, recAt)
+		mm := newOutsideOnlyMM(t, m, nextDayNow)
+		h := httpint.New(zap.NewNop())
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/door/day?d=2026-12-26", "", "", nil); st != http.StatusOK || b != `{"row":"today"}` {
+			t.Fatalf("next-day same-distance control must serve: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("row57_ts_prefix_in_path_and_query_own_test_served_while_wrong_hour_refused", func(t *testing.T) {
+		mPath := makeDynHTTPMock("r57-path", http.MethodGet, "api.local", "/kv/ts:2026-12-25%2014:20:00", "", "", `{"row":"ts-path"}`, recAt)
+		mQuery := makeDynHTTPMock("r57-query", http.MethodGet, "api.local", "/kv?k=ts:2026-12-25%2014:20:00", "", "", `{"row":"ts-query"}`, recAt.Add(time.Second))
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{mPath, mQuery}, nextDayNow, "")
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/kv/ts:2026-12-26%2014:20:00", "", "", nil); st != http.StatusOK || b != `{"row":"ts-path"}` {
+			t.Fatalf("row57 ts:DATE HH:MM:SS path same distance: status=%d body=%q", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/kv?k=ts:2026-12-26%2014:20:00", "", "", nil); st != http.StatusOK || b != `{"row":"ts-query"}` {
+			t.Fatalf("row57 ts:DATE HH:MM:SS query same distance: status=%d body=%q", st, b)
+		}
+		// Wrong hour (4 hours off) on same day must still be refused.
+		mmBad, hBad, _ := runSingleOpenTestMM(t, []*models.Mock{
+			makeDynHTTPMock("r57-bad", http.MethodGet, "api.local", "/kv/ts:2026-12-25%2014:20:00", "", "", `{"row":"ts-bad"}`, recAt),
+		}, sameDayNow, "")
+		if st, b := sendRawHTTPWithHeaders(t, hBad, mmBad, http.MethodGet, "api.local", "/kv/ts:2026-12-25%2010:20:00", "", "", nil); st != http.StatusBadGateway {
+			t.Fatalf("row57 wrong hour must be refused: status=%d body=%q", st, b)
+		}
+	})
+
+	// Outside writes and reads that carry LifetimePerTest on disk (as in
+	// door.tgz) must still be vetoed by outsideToInsideClockMismatch when
+	// recorded outside every test window.
+	t.Run("outside_lifetime_per_test_write_and_time_read_vetoed", func(t *testing.T) {
+		r56At := time.Date(2026, 12, 26, 0, 7, 4, 0, time.UTC)
+		r56Now := time.Date(2026, 12, 26, 1, 48, 6, 0, time.UTC)
+		mWrite := makeDynHTTPMock("r56-pt-write", http.MethodPost, "api.local", "/d_write", "application/json", `{"at":"2026-12-25"}`, `{"row":"n-1"}`, r56At)
+		mWrite.TestModeInfo.IsFiltered = true
+		mWrite.TestModeInfo.Lifetime = models.LifetimePerTest
+		mRead := makeDynHTTPMock("r56-pt-time", http.MethodGet, "api.local", "/d_time?at=2026-12-25%2000%3A07%3A04", "", "", `{"row":"n-1"}`, r56At)
+		mRead.TestModeInfo.IsFiltered = true
+		mRead.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return r56Now, true })
+		mm.SetMocksWithWindow([]*models.Mock{mWrite, mRead}, nil, models.BaseTime, r56At.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-open", Start: r56At.Add(10 * time.Minute), End: r56At.Add(20 * time.Minute)},
+		})
+		mm.ServeExactTest("tc-open", nil)
+		mm.ServeExactWorker([]string{mWrite.Name, mRead.Name})
+		h := httpint.New(zap.NewNop())
+
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/d_write", "application/json", `{"at":"2026-12-26"}`, nil); st != http.StatusBadGateway {
+			t.Fatalf("outside LifetimePerTest write asked for today must refuse: status=%d body=%q", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/d_time?at=2026-12-26%2001%3A48%3A06", "", "", nil); st != http.StatusBadGateway {
+			t.Fatalf("outside LifetimePerTest time read asked for today must refuse: status=%d body=%q", st, b)
+		}
+	})
+
+	// Row 75 / prbatch 07:18 negative forms: standalone day=26, month=12, y=1080
+	// are NOT calendar dates and must be refused on both read and write.
+	t.Run("standalone_key_eq_number_not_a_day_refused_read_and_write", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			rec  string
+			live string
+		}{
+			{"day_alone", "day=25", "day=26"},
+			{"month_alone", "month=11", "month=12"},
+			{"y_dimension", "y=720", "y=1080"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mRead := makeDynHTTPMock("r75-r-"+tc.name, http.MethodGet, "api.local", "/forms?day="+strings.ReplaceAll(tc.rec, "=", "%3D"), "", "", `{"row":"rec"}`, recAt)
+				mmR := newOutsideOnlyMM(t, mRead, nextDayNow)
+				h := httpint.New(zap.NewNop())
+				if st, b := sendRawHTTPWithHeaders(t, h, mmR, http.MethodGet, "api.local", "/forms?day="+strings.ReplaceAll(tc.live, "=", "%3D"), "", "", nil); st != http.StatusBadGateway {
+					t.Fatalf("read %s (%s->%s) must refuse: status=%d body=%q", tc.name, tc.rec, tc.live, st, b)
+				}
+				mWrite := makeDynHTTPMock("r75-w-"+tc.name, http.MethodPost, "api.local", "/forms", "application/json", fmt.Sprintf(`{"day":%q}`, tc.rec), `{"row":"rec"}`, recAt)
+				mmW := newOutsideOnlyMM(t, mWrite, nextDayNow)
+				if st, b := sendRawHTTPWithHeaders(t, h, mmW, http.MethodPost, "api.local", "/forms", "application/json", fmt.Sprintf(`{"day":%q}`, tc.live), nil); st != http.StatusBadGateway {
+					t.Fatalf("write %s (%s->%s) must refuse: status=%d body=%q", tc.name, tc.rec, tc.live, st, b)
+				}
+			})
+		}
+	})
+}
+
+func TestStrictHTTP_NoonSharedLoginWallAndReadOrder(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	makePerTestStateful := func(name, method, path, resp string, at time.Time, hdrs map[string]string) *models.Mock {
+		m := makeDynHTTPMock(name, method, "api.local", path, "", "", resp, at)
+		for k, v := range hdrs {
+			m.Spec.HTTPReq.Header[k] = v
+		}
+		m.TestModeInfo.IsFiltered = true
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.TestModeInfo.LifetimeDerived = true
+		m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+		m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+		return m
+	}
+
+	t.Run("overlapping_two_users_refused_with_header_name_not_value", func(t *testing.T) {
+		mA := makePerTestStateful("lw-a", http.MethodGet, "/v1/me", `{"who":"alice"}`, t0.Add(2*time.Second), map[string]string{"Authorization": "Bearer opaque-token-alice-999"})
+		mB := makePerTestStateful("lw-b", http.MethodGet, "/v1/me", `{"who":"bob"}`, t0.Add(4*time.Second), map[string]string{"Authorization": "Bearer opaque-token-bob-888"})
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-a", Start: t0, End: t0.Add(10 * time.Second)},
+			{TestCase: "tc-b", Start: t0.Add(1 * time.Second), End: t0.Add(11 * time.Second)},
+		})
+		wireRecordedAllForTest(mm, []*models.Mock{mA, mB})
+		mm.SetMocksWithWindow([]*models.Mock{mA}, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactTest("tc-a", []*models.Mock{mA})
+
+		respText, report := httpMissSend(t, mm, string(makeRawReq(http.MethodGet, "api.local", "/v1/me", "", "", map[string]string{
+			"Authorization": "Bearer opaque-token-bob-888",
+		})))
+		if respText != "" || report == nil {
+			t.Fatalf("overlapping bob token on alice own mock: resp=%q report=%v, want 502 with report", respText, report)
+		}
+		joined := fmt.Sprintf("%+v", report)
+		if !strings.Contains(strings.ToLower(joined), "authorization") {
+			t.Fatalf("refusal report must name authorization header, got %s", joined)
+		}
+		if strings.Contains(joined, "opaque-token-bob-888") || strings.Contains(joined, "opaque-token-alice-999") {
+			t.Fatalf("refusal report must NEVER leak token value: %s", joined)
+		}
+	})
+
+	t.Run("renew_mid_in_test_token_renewal_counts_up_2_3_4", func(t *testing.T) {
+		// INBOX 06:10 guard: test 5 records GET /orders/5 three times (T1->2, T2->3, T2->4).
+		// Replay sends T1 throughout -> MUST return 2, 3, 4 (Tier 2 renewal beats Tier 3 repeat).
+		m1 := makePerTestStateful("rm-1", http.MethodGet, "/orders/5", `{"n":2}`, t0.Add(51*time.Second), map[string]string{"Authorization": "Bearer tok-old-v1"})
+		m2 := makePerTestStateful("rm-2", http.MethodGet, "/orders/5", `{"n":3}`, t0.Add(52*time.Second), map[string]string{"Authorization": "Bearer tok-new-v2"})
+		m3 := makePerTestStateful("rm-3", http.MethodGet, "/orders/5", `{"n":4}`, t0.Add(53*time.Second), map[string]string{"Authorization": "Bearer tok-new-v2"})
+		own5 := []*models.Mock{m1, m2, m3}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-5", Start: t0.Add(50 * time.Second), End: t0.Add(60 * time.Second)},
+		})
+		wireRecordedAllForTest(mm, own5)
+		mm.SetMocksWithWindow(own5, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.SetMocksWithWindow(own5, nil, t0.Add(50*time.Second), t0.Add(60*time.Second))
+		h := httpint.New(zap.NewNop())
+
+		for idx, want := range []string{`{"n":2}`, `{"n":3}`, `{"n":4}`} {
+			st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/orders/5", "", "", map[string]string{
+				"Authorization": "Bearer tok-old-v1",
+			})
+			if st != http.StatusOK || b != want {
+				t.Fatalf("renew.mid call %d: status=%d body=%q, want 200 %s", idx+1, st, b, want)
+			}
+		}
+	})
+
+	t.Run("b3_repeat_never_returns_other_users_answer_all_three_forms", func(t *testing.T) {
+		forms := []struct {
+			name   string
+			header string
+			valA   string
+			valB   string
+		}{
+			{"authorization", "Authorization", "Bearer opaque-user-A", "Bearer opaque-user-B"},
+			{"cookie", "Cookie", "sid=user-A; _ga=GA1.1", "sid=user-B; _ga=GA1.2"},
+			{"x_tenant", "X-Tenant", "tenant-alpha", "tenant-beta"},
+		}
+		for _, f := range forms {
+			t.Run(f.name, func(t *testing.T) {
+				mA := makePerTestStateful("b3-a-"+f.name, http.MethodGet, "/orders/5", `{"user":"A"}`, t0.Add(2*time.Second), map[string]string{f.header: f.valA})
+				mB := makePerTestStateful("b3-b-"+f.name, http.MethodGet, "/orders/5", `{"user":"B"}`, t0.Add(22*time.Second), map[string]string{f.header: f.valB})
+				// Stage mB as session/cross-test visible mock alongside tc-1's own mA.
+				mB.TestModeInfo.IsFiltered = false
+				mB.TestModeInfo.Lifetime = models.LifetimeSession
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-1", Start: t0, End: t0.Add(10 * time.Second)},
+					{TestCase: "tc-2", Start: t0.Add(20 * time.Second), End: t0.Add(30 * time.Second)},
+				})
+				wireRecordedAllForTest(mm, []*models.Mock{mA, mB})
+				mm.SetMocksWithWindow([]*models.Mock{mA}, []*models.Mock{mB}, t0, t0.Add(10*time.Second))
+				h := httpint.New(zap.NewNop())
+
+				// Live sends user A TWICE (changing analytics cookie on call 2 for cookie form).
+				liveVal1 := f.valA
+				liveVal2 := f.valA
+				if f.name == "cookie" {
+					liveVal2 = "sid=user-A; _ga=GA1.999; AWSALB=lb-new"
+				}
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/orders/5", "", "", map[string]string{f.header: liveVal1}); st != http.StatusOK || b != `{"user":"A"}` {
+					t.Fatalf("%s call 1: status=%d body=%q, want 200 user A", f.name, st, b)
+				}
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/orders/5", "", "", map[string]string{f.header: liveVal2}); st != http.StatusOK || b != `{"user":"A"}` {
+					t.Fatalf("%s call 2 (repeat) must return A, NEVER B: status=%d body=%q", f.name, st, b)
+				}
+			})
+		}
+	})
+
+	t.Run("two_users_B_A_in_one_test_B_repeats_own_not_A", func(t *testing.T) {
+		// JWT sub=bob and sub=alice in ONE test -> replay B, B, A MUST return B, B, A.
+		mB := makePerTestStateful("ba-b", http.MethodGet, "/orders/9", `{"who":"B"}`, t0.Add(2*time.Second), map[string]string{"Authorization": makeNoonTestJWT("bob", 1900000001)})
+		mA := makePerTestStateful("ba-a", http.MethodGet, "/orders/9", `{"who":"A"}`, t0.Add(3*time.Second), map[string]string{"Authorization": makeNoonTestJWT("alice", 1900000001)})
+		own := []*models.Mock{mB, mA}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-ba", Start: t0, End: t0.Add(10 * time.Second)},
+		})
+		wireRecordedAllForTest(mm, own)
+		mm.SetMocksWithWindow(own, nil, t0, t0.Add(10*time.Second))
+		h := httpint.New(zap.NewNop())
+
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/orders/9", "", "", map[string]string{"Authorization": makeNoonTestJWT("bob", 1900000001)}); st != http.StatusOK || b != `{"who":"B"}` {
+			t.Fatalf("B call 1: status=%d body=%q", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/orders/9", "", "", map[string]string{"Authorization": makeNoonTestJWT("bob", 1900000001)}); st != http.StatusOK || b != `{"who":"B"}` {
+			t.Fatalf("B call 2 (repeat) must return B, NOT A: status=%d body=%q", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/orders/9", "", "", map[string]string{"Authorization": makeNoonTestJWT("alice", 1900000001)}); st != http.StatusOK || b != `{"who":"A"}` {
+			t.Fatalf("A call 3: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("polling_counter_and_mid_test_cookie_renewal_and_write_no_repeat", func(t *testing.T) {
+		// Polling /status: pending, pending, done with same login -> served in recorded order.
+		p1 := makePerTestStateful("poll-1", http.MethodGet, "/status", `{"s":"pending-1"}`, t0.Add(1*time.Second), map[string]string{"Cookie": "sid=s1; _ga=1"})
+		p2 := makePerTestStateful("poll-2", http.MethodGet, "/status", `{"s":"pending-2"}`, t0.Add(2*time.Second), map[string]string{"Cookie": "sid=s1; _ga=2"})
+		p3 := makePerTestStateful("poll-3", http.MethodGet, "/status", `{"s":"done"}`, t0.Add(3*time.Second), map[string]string{"Cookie": "sid=s1; _ga=3"})
+		// Session cookie renewed mid-test: call 1 old cookie, call 2 new cookie -> each gets its own answer.
+		c1 := makePerTestStateful("ck-1", http.MethodGet, "/profile", `{"v":"old-sess"}`, t0.Add(4*time.Second), map[string]string{"Cookie": "sid=old-1; AWSALB=a"})
+		c2 := makePerTestStateful("ck-2", http.MethodGet, "/profile", `{"v":"new-sess"}`, t0.Add(5*time.Second), map[string]string{"Cookie": "sid=new-2; AWSALB=b"})
+		// Write once -> 2nd write refused (no Tier 3 repeat for writes).
+		w1 := makePerTestStateful("wr-1", http.MethodPost, "/charge", `{"charged":1}`, t0.Add(6*time.Second), map[string]string{"Authorization": "Bearer pay-tok"})
+		all := []*models.Mock{p1, p2, p3, c1, c2, w1}
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-mix", Start: t0, End: t0.Add(10 * time.Second)},
+		})
+		wireRecordedAllForTest(mm, all)
+		mm.SetMocksWithWindow(all, nil, t0, t0.Add(10*time.Second))
+		h := httpint.New(zap.NewNop())
+
+		for i, want := range []string{`{"s":"pending-1"}`, `{"s":"pending-2"}`, `{"s":"done"}`} {
+			st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/status", "", "", map[string]string{"Cookie": "sid=s1; _ga=99"})
+			if st != http.StatusOK || b != want {
+				t.Fatalf("polling call %d: status=%d body=%q, want 200 %s", i+1, st, b, want)
+			}
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/profile", "", "", map[string]string{"Cookie": "sid=old-1; AWSALB=z"}); st != http.StatusOK || b != `{"v":"old-sess"}` {
+			t.Fatalf("mid-test cookie 1: status=%d body=%q", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/profile", "", "", map[string]string{"Cookie": "sid=new-2; AWSALB=z"}); st != http.StatusOK || b != `{"v":"new-sess"}` {
+			t.Fatalf("mid-test cookie 2: status=%d body=%q", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/charge", "", "", map[string]string{"Authorization": "Bearer pay-tok"}); st != http.StatusOK || b != `{"charged":1}` {
+			t.Fatalf("write call 1: status=%d body=%q", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/charge", "", "", map[string]string{"Authorization": "Bearer pay-tok"}); st != http.StatusBadGateway {
+			t.Fatalf("write call 2 must be refused (no Tier 3 repeat): status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("tenant_hard_wall_vs_unseen_ci_rename_and_fresh_jwt_rename", func(t *testing.T) {
+		mAcme := makePerTestStateful("ten-acme", http.MethodGet, "/v1/items", `{"t":"acme"}`, t0.Add(2*time.Second), map[string]string{
+			"X-Tenant":      "acme",
+			"Authorization": makeNoonTestJWT("alice", 1900000001),
+		})
+		mGlobex := makePerTestStateful("ten-globex", http.MethodGet, "/v1/other", `{"t":"globex"}`, t0.Add(12*time.Second), map[string]string{
+			"X-Tenant": "globex",
+		})
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-acme", Start: t0, End: t0.Add(10 * time.Second)},
+			{TestCase: "tc-globex", Start: t0.Add(11 * time.Second), End: t0.Add(20 * time.Second)},
+		})
+		wireRecordedAllForTest(mm, []*models.Mock{mAcme, mGlobex})
+		mm.SetMocksWithWindow([]*models.Mock{mAcme}, nil, t0, t0.Add(10*time.Second))
+		h := httpint.New(zap.NewNop())
+
+		// Known other tenant globex -> refused naming x-tenant.
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/v1/items", "", "", map[string]string{
+			"X-Tenant":      "globex",
+			"Authorization": makeNoonTestJWT("alice", 1900000001),
+		}); st != http.StatusBadGateway {
+			t.Fatalf("known other tenant globex must be refused: status=%d body=%q", st, b)
+		}
+		// Unseen CI tenant rename + fresh unseen JWT sub=ci-bot -> served (INBOX 05:34 #1 & 06:07 #3).
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/v1/items", "", "", map[string]string{
+			"X-Tenant":      "acme_ci",
+			"Authorization": makeNoonTestJWT("ci-bot", 1900000999),
+		}); st != http.StatusOK || b != `{"t":"acme"}` {
+			t.Fatalf("unseen CI tenant + unseen JWT rename must serve: status=%d body=%q", st, b)
+		}
+	})
+}
+
+func TestStrictHTTP_NoonWriteColumnVerdictsAndRedactedQueryGuard(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+	now := t0.Add(15 * time.Minute)
+
+	stageOwnWrites := func(t *testing.T, testID string, mocks []*models.Mock, inbound *models.TestRequest) *MockManager {
+		t.Helper()
+		for _, m := range mocks {
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.Consume = 0
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		wireRecordedAllForTest(mm, mocks)
+		mm.SetMocksWithWindow(mocks, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: testID, Start: t0.Add(-time.Second), End: t0.Add(time.Hour)}})
+		mm.ServeExactTest(testID, mocks)
+		if inbound != nil {
+			p := &Proxy{logger: zap.NewNop()}
+			p.setMockManager(mm)
+			p.SetInboundTestRequest(inbound)
+		}
+		if opts := integrations.DynamicValOptions(mm, t0); opts.IndexIncomplete {
+			t.Fatalf("stageOwnWrites(%s): expected complete origin index", testID)
+		}
+		return mm
+	}
+
+	t.Run("bulkphrase40_serves_all_40_in_recorded_order_and_refuses_inbound_and_under_floor", func(t *testing.T) {
+		adj := []string{"Rustic", "Silver", "Velvet", "Copper", "Nordic", "Amber", "Linen", "Woven"}
+		mat := []string{"Cedar", "Walnut", "Birch", "Maple", "Granite", "Bronze", "Bamboo", "Marble"}
+		obj := []string{"Shelf", "Lamp", "Table", "Chair", "Mirror", "Cabinet", "Stool", "Bench"}
+
+		recMocks := make([]*models.Mock, 0, 40)
+		for i := 0; i < 40; i++ {
+			phrase := fmt.Sprintf("%s %s %s", adj[i%len(adj)], mat[(i/len(adj))%len(mat)], obj[(i*3+1)%len(obj)])
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, phrase, ts.Format(time.RFC3339Nano))
+			resp := fmt.Sprintf(`{"value":"%d"}`, i+1)
+			recMocks = append(recMocks, makeDynHTTPMock(fmt.Sprintf("bp-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, resp, ts))
+		}
+		mm := stageOwnWrites(t, "tc-bulkphrase40", recMocks, &models.TestRequest{
+			Test:  "tc-bulkphrase40",
+			Parts: []models.TestRequestPart{{Name: "url", Recorded: "/bulkphrase40", Sent: "/bulkphrase40"}},
+		})
+		h := httpint.New(zap.NewNop())
+
+		liveAdj := []string{"Golden", "Mossy", "Cinder", "Pebble", "Cobalt", "Ivory", "Ochre", "Slate"}
+		liveMat := []string{"Spruce", "Willow", "Alder", "Quartz", "Flint", "Teak", "Ash", "Poplar"}
+		liveObj := []string{"Tray", "Frame", "Rack", "Box", "Bowl", "Stand", "Hook", "Ledger"}
+		for i := 0; i < 40; i++ {
+			phrase := fmt.Sprintf("%s %s %s", liveAdj[i%len(liveAdj)], liveMat[(i/len(liveAdj))%len(liveMat)], liveObj[(i*3+2)%len(liveObj)])
+			liveTS := now.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, phrase, liveTS.Format(time.RFC3339Nano))
+			raw := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, nil)
+			want := fmt.Sprintf(`{"value":"%d"}`, i+1)
+			st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("bulkphrase40 write %d: got %d %q, want 200 %s", i+1, st, b, want)
+			}
+		}
+
+		// Negative 1: live phrase word that appeared in the open test's inbound
+		// request must be refused.
+		recInbound := make([]*models.Mock, 0, 8)
+		for i := 0; i < 8; i++ {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":"%s %s %s","made":%q}`, adj[i], mat[i], obj[i], ts.Format(time.RFC3339Nano))
+			recInbound = append(recInbound, makeDynHTTPMock(fmt.Sprintf("bpin-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, `{"value":"1"}`, ts))
+		}
+		mmIn := stageOwnWrites(t, "tc-bulkphrase-in", recInbound, &models.TestRequest{
+			Test:  "tc-bulkphrase-in",
+			Parts: []models.TestRequestPart{{Name: "body", Recorded: `{"title":"Quartz"}`, Sent: `{"title":"Quartz"}`}},
+		})
+		rawIn := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", fmt.Sprintf(`{"body":"Golden Quartz Tray","made":%q}`, now.Format(time.RFC3339Nano)), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmIn, rawIn); st != http.StatusBadGateway {
+			t.Fatalf("bulkphrase with inbound word must be refused: got %d %q", st, b)
+		}
+
+		// Negative 2: fewer than 6 recorded phrases must stay refused.
+		recSmall := make([]*models.Mock, 0, 5)
+		for i := 0; i < 5; i++ {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":"%s %s %s","made":%q}`, adj[i], mat[i], obj[i], ts.Format(time.RFC3339Nano))
+			recSmall = append(recSmall, makeDynHTTPMock(fmt.Sprintf("bpsm-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, `{"value":"1"}`, ts))
+		}
+		mmSmall := stageOwnWrites(t, "tc-bulkphrase-small", recSmall, &models.TestRequest{
+			Test:  "tc-bulkphrase-small",
+			Parts: []models.TestRequestPart{{Name: "url", Recorded: "/bulkphrase-small", Sent: "/bulkphrase-small"}},
+		})
+		rawSmall := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", fmt.Sprintf(`{"body":"Golden Spruce Tray","made":%q}`, now.Format(time.RFC3339Nano)), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSmall, rawSmall); st != http.StatusBadGateway {
+			t.Fatalf("bulkphrase with only 5 recordings must be refused: got %d %q", st, b)
+		}
+
+		// Negative 3: missing inbound request index must fail closed for generated phrases.
+		mmNoIn := stageOwnWrites(t, "tc-bulkphrase-noin", recInbound, nil)
+		rawNoIn := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", fmt.Sprintf(`{"body":"Golden Spruce Tray","made":%q}`, now.Format(time.RFC3339Nano)), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmNoIn, rawNoIn); st != http.StatusBadGateway {
+			t.Fatalf("bulkphrase without inbound request index must fail closed: got %d %q", st, b)
+		}
+	})
+
+	t.Run("bulkorderno40_and_bulkcontrol40_and_prefixed_codes_serve_40_of_40", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+
+		// bulkorderno40: JSON numeric field order_no (6 digits) + timestamp.
+		orderMocks := make([]*models.Mock, 0, 40)
+		for i := 0; i < 40; i++ {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"made":%q,"order_no":%d}`, ts.Format(time.RFC3339Nano), 410000+i*173)
+			resp := fmt.Sprintf(`{"value":"%d"}`, 121+i)
+			orderMocks = append(orderMocks, makeDynHTTPMock(fmt.Sprintf("bo-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, resp, ts))
+		}
+		mmOrder := stageOwnWrites(t, "tc-bulkorderno40", orderMocks, nil)
+		for i := 0; i < 40; i++ {
+			liveTS := now.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"made":%q,"order_no":%d}`, liveTS.Format(time.RFC3339Nano), 720000+i*197)
+			raw := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, nil)
+			want := fmt.Sprintf(`{"value":"%d"}`, 121+i)
+			st, b, _ := sendDynamicRawHTTP(t, h, mmOrder, raw)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("bulkorderno40 write %d: got %d %q, want 200 %s", i+1, st, b, want)
+			}
+		}
+
+		// bulkcontrol40: 6-letter lowercase random code in body.body + timestamp.
+		alpha := "bcdfghjklmnpqrstvwxz"
+		makeCode := func(seed int) string {
+			buf := make([]byte, 6)
+			v := seed
+			for j := 0; j < 6; j++ {
+				buf[j] = alpha[v%len(alpha)]
+				v = v/len(alpha) + (j+3)*7
+			}
+			return string(buf)
+		}
+		ctrlMocks := make([]*models.Mock, 0, 40)
+		for i := 0; i < 40; i++ {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, makeCode(100+i*13), ts.Format(time.RFC3339Nano))
+			resp := fmt.Sprintf(`{"value":"%d"}`, 81+i)
+			ctrlMocks = append(ctrlMocks, makeDynHTTPMock(fmt.Sprintf("bc-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, resp, ts))
+		}
+		mmCtrl := stageOwnWrites(t, "tc-bulkcontrol40", ctrlMocks, nil)
+		for i := 0; i < 40; i++ {
+			liveTS := now.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, makeCode(5000+i*19), liveTS.Format(time.RFC3339Nano))
+			raw := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, nil)
+			want := fmt.Sprintf(`{"value":"%d"}`, 81+i)
+			st, b, _ := sendDynamicRawHTTP(t, h, mmCtrl, raw)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("bulkcontrol40 write %d: got %d %q, want 200 %s", i+1, st, b, want)
+			}
+		}
+
+		// Negative: non-code numeric field (amount) must NOT be excused by RandomCodeColumn.
+		amtMocks := make([]*models.Mock, 0, 6)
+		for i := 0; i < 6; i++ {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"amount":%d,"made":%q}`, 410000+i*173, ts.Format(time.RFC3339Nano))
+			amtMocks = append(amtMocks, makeDynHTTPMock(fmt.Sprintf("amt-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, `{"ok":1}`, ts))
+		}
+		mmAmt := stageOwnWrites(t, "tc-amount-refused", amtMocks, nil)
+		rawAmt := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", fmt.Sprintf(`{"amount":720000,"made":%q}`, now.Format(time.RFC3339Nano)), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmAmt, rawAmt); st != http.StatusBadGateway {
+			t.Fatalf("numeric amount field must stay refused: got %d %q", st, b)
+		}
+	})
+
+	t.Run("redacted_query_secret_never_waives_unmarked_query_param_diff", func(t *testing.T) {
+		httpint.SetURLRedaction(func(site httpint.URLRedactionSite, live string) (string, bool) {
+			if site.Kind == httpint.URLRedactionQueryParam && site.Name == "api_secret" && live == "ga4_sec_123456" {
+				return "REDACTED_GA4_SEC", true
+			}
+			return "", false
+		})
+		t.Cleanup(func() { httpint.SetURLRedaction(nil) })
+
+		m := makeDynHTTPMock("ga4-rec", http.MethodPost, "www.google-analytics.com", "/mp/collect?measurement_id=G-SYNTH123&api_secret=REDACTED_GA4_SEC", "application/json", `{"client_id":"c1"}`, `{"ga4":"matched"}`, t0)
+		m.Noise = []string{"^REDACTED_GA4_SEC$"}
+		mm := stageOwnWrites(t, "tc-ga4", []*models.Mock{m}, nil)
+		h := httpint.New(zap.NewNop())
+
+		wrongRaw := makeRawReq(http.MethodPost, "www.google-analytics.com", "/mp/collect?measurement_id=G-WRONG999&api_secret=ga4_sec_123456", "application/json", `{"client_id":"c1"}`, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, wrongRaw); st != http.StatusBadGateway {
+			t.Fatalf("wrong measurement_id with redacted api_secret must refuse (502): got %d %q", st, b)
+		}
+		rightRaw := makeRawReq(http.MethodPost, "www.google-analytics.com", "/mp/collect?measurement_id=G-SYNTH123&api_secret=ga4_sec_123456", "application/json", `{"client_id":"c1"}`, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, rightRaw); st != http.StatusOK || b != `{"ga4":"matched"}` {
+			t.Fatalf("matching measurement_id with redacted api_secret must serve 200: got %d %q", st, b)
+		}
+	})
+
+	t.Run("bulkfewlines_measured_count_text_serves_in_recorded_order_despite_equal_count", func(t *testing.T) {
+		recCounts := []int{2, 5, 3, 7, 4, 6, 2, 8, 3, 5, 4, 6, 2, 7, 9, 3, 5, 4, 8, 6}
+		liveCounts := []int{9, 8, 7, 6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2, 9, 8, 7, 6}
+		recMocks := make([]*models.Mock, 0, len(recCounts))
+		for i, c := range recCounts {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":"synced %d lines from worker batch","made":%q}`, c, ts.Format(time.RFC3339Nano))
+			resp := fmt.Sprintf(`{"value":"%d"}`, i+1)
+			recMocks = append(recMocks, makeDynHTTPMock(fmt.Sprintf("bfl-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, resp, ts))
+		}
+		mm := stageOwnWrites(t, "tc-bulkfewlines", recMocks, &models.TestRequest{
+			Test:  "tc-bulkfewlines",
+			Parts: []models.TestRequestPart{{Name: "url", Recorded: "/bulkfewlines", Sent: "/bulkfewlines"}},
+		})
+		h := httpint.New(zap.NewNop())
+		for i, c := range liveCounts {
+			liveTS := now.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":"synced %d lines from worker batch","made":%q}`, c, liveTS.Format(time.RFC3339Nano))
+			raw := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, nil)
+			want := fmt.Sprintf(`{"value":"%d"}`, i+1)
+			st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("bulkfewlines write %d (count=%d): got %d %q, want 200 %s", i+1, c, st, b, want)
+			}
+		}
+	})
+
+	t.Run("standalone_bare_day_param_refused_in_query_and_form", func(t *testing.T) {
+		recAt := now.Add(-24 * time.Hour)
+		recDayNum := fmt.Sprintf("%d", recAt.UTC().Day())
+		liveDayNum := fmt.Sprintf("%d", now.UTC().Day())
+		if recDayNum == liveDayNum {
+			recAt = now.Add(-48 * time.Hour)
+			recDayNum = fmt.Sprintf("%d", recAt.UTC().Day())
+		}
+		h := httpint.New(zap.NewNop())
+
+		// Query read: ?day=25 recorded outside test, live asks ?day=26 -> 502.
+		mRead := makeDynHTTPMock("bare-day-read", http.MethodGet, "127.0.0.1:19090", "/g_http_day_other?day="+recDayNum, "", "", `{"row":"n0"}`, recAt)
+		mRead.TestModeInfo.IsFiltered = true
+		mRead.TestModeInfo.Lifetime = models.LifetimePerTest
+		mmRead := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmRead.Close)
+		mmRead.SetExactMatching(true)
+		mmRead.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mmRead.SetMocksWithWindow([]*models.Mock{mRead}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mmRead.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-bare-day-read", Start: recAt.Add(10 * time.Minute), End: recAt.Add(20 * time.Minute)}})
+		mmRead.ServeExactTest("tc-bare-day-read", nil)
+		mmRead.ServeExactWorker([]string{mRead.Name})
+		rawRead := makeRawReq(http.MethodGet, "127.0.0.1:19090", "/g_http_day_other?day="+liveDayNum, "", "", nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmRead, rawRead); st != http.StatusBadGateway {
+			t.Fatalf("standalone query ?day=%s vs ?day=%s must refuse (502): got %d %q", recDayNum, liveDayNum, st, b)
+		}
+
+		// URL-encoded form write: day=25 recorded outside test, live posts day=26 -> 502.
+		mWrite := makeDynHTTPMock("bare-day-write", http.MethodPost, "127.0.0.1:19090", "/g_http_day_other", "application/x-www-form-urlencoded", "day="+recDayNum, `{"row":"n0"}`, recAt)
+		mWrite.TestModeInfo.IsFiltered = true
+		mWrite.TestModeInfo.Lifetime = models.LifetimePerTest
+		mmWrite := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmWrite.Close)
+		mmWrite.SetExactMatching(true)
+		mmWrite.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mmWrite.SetMocksWithWindow([]*models.Mock{mWrite}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mmWrite.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-bare-day-write", Start: recAt.Add(10 * time.Minute), End: recAt.Add(20 * time.Minute)}})
+		mmWrite.ServeExactTest("tc-bare-day-write", nil)
+		mmWrite.ServeExactWorker([]string{mWrite.Name})
+		rawWrite := makeRawReq(http.MethodPost, "127.0.0.1:19090", "/g_http_day_other", "application/x-www-form-urlencoded", "day="+liveDayNum, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmWrite, rawWrite); st != http.StatusBadGateway {
+			t.Fatalf("standalone form day=%s vs day=%s must refuse (502): got %d %q", recDayNum, liveDayNum, st, b)
+		}
+	})
+
+	t.Run("outside_to_inside_inbound_day_vetoed_even_on_next_day", func(t *testing.T) {
+		recAt := now.Add(-24 * time.Hour)
+		recDay := recAt.UTC().Format("2006-01-02")
+		liveDay := now.UTC().Format("2006-01-02")
+		h := httpint.New(zap.NewNop())
+
+		m := makeDynHTTPMock("out-inbound-day", http.MethodGet, "127.0.0.1:19090", "/f_http_req?day="+recDay, "", "", `{"row":"n-1"}`, recAt)
+		m.TestModeInfo.IsFiltered = true
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.SetMocksWithWindow([]*models.Mock{m}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-inbound-day", Start: recAt.Add(10 * time.Minute), End: recAt.Add(20 * time.Minute)}})
+		mm.ServeExactTest("tc-inbound-day", nil)
+		mm.ServeExactWorker([]string{m.Name})
+		p := &Proxy{logger: zap.NewNop()}
+		p.setMockManager(mm)
+		p.SetInboundTestRequest(&models.TestRequest{
+			Test: "tc-inbound-day",
+			Parts: []models.TestRequestPart{{
+				Name:     "url",
+				Recorded: "/ask?row=http.one&at=" + recDay + "T20:00:00Z",
+				Sent:     "/ask?row=http.one&at=" + liveDay + "T20:00:00Z",
+			}},
+		})
+		raw := makeRawReq(http.MethodGet, "127.0.0.1:19090", "/f_http_req?day="+liveDay, "", "", nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusBadGateway {
+			t.Fatalf("outside mock must be vetoed when live day came from inbound test request: got %d %q", st, b)
+		}
+
+		// Offset (+05:30 crossing midnight into UTC prev day), epoch-sec, and epoch-ms inbound times.
+		utcDay := now.UTC().Truncate(24 * time.Hour)
+		t20UTC := utcDay.Add(20 * time.Hour)
+		ist := time.FixedZone("IST", 5*3600+30*60)
+		for _, tc := range []struct {
+			name   string
+			atSent string
+		}{
+			{"offset_next_local_day", t20UTC.In(ist).Format(time.RFC3339)},
+			{"epoch_sec", fmt.Sprintf("%d", t20UTC.Unix())},
+			{"epoch_ms", fmt.Sprintf("%d", t20UTC.UnixMilli())},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m2 := makeDynHTTPMock("out-inbound-"+tc.name, http.MethodGet, "127.0.0.1:19090", "/f_http_req?day="+recDay, "", "", `{"row":"n-1"}`, recAt)
+				m2.TestModeInfo.IsFiltered = true
+				m2.TestModeInfo.Lifetime = models.LifetimePerTest
+				mm2 := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm2.Close)
+				mm2.SetExactMatching(true)
+				mm2.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+				mm2.SetMocksWithWindow([]*models.Mock{m2}, nil, models.BaseTime, recAt.Add(time.Hour))
+				mm2.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-in-" + tc.name, Start: recAt.Add(10 * time.Minute), End: recAt.Add(20 * time.Minute)}})
+				mm2.ServeExactTest("tc-in-"+tc.name, nil)
+				mm2.ServeExactWorker([]string{m2.Name})
+				p2 := &Proxy{logger: zap.NewNop()}
+				p2.setMockManager(mm2)
+				p2.SetInboundTestRequest(&models.TestRequest{
+					Test: "tc-in-" + tc.name,
+					Parts: []models.TestRequestPart{{
+						Name:     "url",
+						Recorded: "/ask?row=http.one&at=" + tc.atSent,
+						Sent:     "/ask?row=http.one&at=" + tc.atSent,
+					}},
+				})
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm2, raw); st != http.StatusBadGateway {
+					t.Fatalf("%s: outside mock must be vetoed for inbound UTC day %s: got %d %q", tc.name, liveDay, st, b)
+				}
+			})
+		}
+	})
+
+	t.Run("row74_mixed_exact_and_seg_bucket_equal_leaves_keep_recorded_order", func(t *testing.T) {
+		recDay := now.UTC().Add(-24 * time.Hour)
+		d0 := recDay.Format("2006-01-02")
+		dm1 := recDay.Add(-24 * time.Hour).Format("2006-01-02")
+		dm2 := recDay.Add(-48 * time.Hour).Format("2006-01-02")
+		h := httpint.New(zap.NewNop())
+
+		// Exercise both sides of the equalLeafIndexMinBucket=16 threshold:
+		// 13 vs 14 outside reads (segBucket 16 vs 17), and 16 vs 17 recordings
+		// on the same path (exactBucket 16 vs 17 so the two lists switch sides).
+		for _, tc := range []struct {
+			name        string
+			outsideN    int
+			samePathDup int
+		}{
+			{"out13_seg16", 13, 1},
+			{"out14_seg17", 14, 1},
+			{"same16_exact16", 0, 16},
+			{"same17_exact17", 0, 17},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var outMocks []*models.Mock
+				outNames := make([]string, 0, tc.outsideN)
+				for i := 0; i < tc.outsideN; i++ {
+					d := recDay.Add(time.Duration(i%7) * 24 * time.Hour).Format("2006-01-02")
+					name := fmt.Sprintf("r74-%s-out-%d", tc.name, i)
+					m := makeDynHTTPMock(name, http.MethodGet, "127.0.0.1:19090",
+						fmt.Sprintf("/f_httppath_iso_r2_same_id_read_out/%s?request_id=00000000-0000-4000-8000-%012d", d, i+1),
+						"", "", fmt.Sprintf(`{"row":"n%d"}`, i%7), recDay.Add(-10*time.Minute+time.Duration(i)*time.Millisecond))
+					m.TestModeInfo.IsFiltered = true
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					outMocks = append(outMocks, m)
+					outNames = append(outNames, name)
+				}
+				var ownMocks []*models.Mock
+				for i := 0; i < tc.samePathDup; i++ {
+					ownMocks = append(ownMocks, makeDynHTTPMock(fmt.Sprintf("r74-%s-own-0-%d", tc.name, i), http.MethodGet, "127.0.0.1:19090",
+						fmt.Sprintf("/f_httppath_z_d3_same_id_read_in/%s?request_id=%s", d0, deterministicTestUUIDv4("r74-rec0-"+tc.name, i+1)),
+						"", "", fmt.Sprintf(`{"row":"n0","i":%d}`, i), recDay.Add(time.Duration(i+1)*time.Millisecond)))
+				}
+				baseTS := recDay.Add(time.Duration(tc.samePathDup+1) * time.Millisecond)
+				ownMocks = append(ownMocks,
+					makeDynHTTPMock(fmt.Sprintf("r74-%s-own-1", tc.name), http.MethodGet, "127.0.0.1:19090",
+						"/f_httppath_z_d3_same_id_read_in/"+dm1+"?request_id="+deterministicTestUUIDv4("r74-rec1-"+tc.name, 1),
+						"", "", `{"row":"n-1"}`, baseTS),
+					makeDynHTTPMock(fmt.Sprintf("r74-%s-own-2", tc.name), http.MethodGet, "127.0.0.1:19090",
+						"/f_httppath_z_d3_same_id_read_in/"+dm2+"?request_id="+deterministicTestUUIDv4("r74-rec2-"+tc.name, 1),
+						"", "", `{"row":"n-2"}`, baseTS.Add(time.Millisecond)),
+				)
+				allMocks := append(append([]*models.Mock(nil), outMocks...), ownMocks...)
+				for _, m := range allMocks {
+					m.TestModeInfo.IsFiltered = true
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+				}
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+				wireRecordedAllForTest(mm, allMocks)
+				mm.SetMocksWithWindow(allMocks, nil, models.BaseTime, recDay.Add(time.Hour))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-r74-" + tc.name, Start: recDay, End: recDay.Add(10 * time.Second)},
+				})
+				mm.ServeExactTest("tc-r74-"+tc.name, ownMocks)
+				if len(outNames) > 0 {
+					mm.ServeExactWorker(outNames)
+				}
+				p := &Proxy{logger: zap.NewNop()}
+				p.setMockManager(mm)
+				p.SetInboundTestRequest(&models.TestRequest{
+					Test: "tc-r74-" + tc.name,
+					Parts: []models.TestRequestPart{{
+						Name:     "url",
+						Recorded: "/ask?row=httppath.z.d3_same_id_read_in&at=" + d0 + "T20:00:00Z",
+						Sent:     "/ask?row=httppath.z.d3_same_id_read_in&at=" + d0 + "T20:00:00Z",
+					}},
+				})
+
+				for i := 0; i < tc.samePathDup; i++ {
+					raw := makeRawReq(http.MethodGet, "127.0.0.1:19090", fmt.Sprintf("/f_httppath_z_d3_same_id_read_in/%s?request_id=%s", d0, deterministicTestUUIDv4("r74-live0-"+tc.name, i+1)), "", "", nil)
+					st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+					if st != http.StatusOK || !strings.Contains(b, `"row":"n0"`) {
+						t.Fatalf("%s call d0[%d]: got %d %q, want 200 n0", tc.name, i, st, b)
+					}
+				}
+				for _, call := range []struct {
+					day, uuid, want string
+				}{
+					{dm1, deterministicTestUUIDv4("r74-live1-"+tc.name, 1), `{"row":"n-1"}`},
+					{dm2, deterministicTestUUIDv4("r74-live2-"+tc.name, 1), `{"row":"n-2"}`},
+				} {
+					raw := makeRawReq(http.MethodGet, "127.0.0.1:19090", "/f_httppath_z_d3_same_id_read_in/"+call.day+"?request_id="+call.uuid, "", "", nil)
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusOK || b != call.want {
+						t.Fatalf("%s day %s: got %d %q, want 200 %s", tc.name, call.day, st, b, call.want)
+					}
+				}
+			})
+		}
+	})
+}

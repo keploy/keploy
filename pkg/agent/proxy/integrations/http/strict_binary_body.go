@@ -257,6 +257,14 @@ func (h *HTTP) strictServeBinaryBodyFits(ctx context.Context, input *req, live d
 	if ambiguousRedactedURLFits(input, fits, n.url, minRedactedSlots) {
 		return nil, nil, false, errAmbiguousRedactedURL
 	}
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	if len(fits) == 0 {
+		return nil, nil, false, nil
+	}
+	fits, wallHeaders, _ := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	if len(fits) == 0 && len(wallHeaders) > 0 {
+		return nil, nil, false, nil
+	}
 	fits, rollbackHeader, emitHeaderNotice := h.rankHeaderFits(input, live, fits, own, mockDb, n)
 	liveIsMultipart := isMultipartMediaType(mediaTypeKey(input.header.Get("Content-Type")))
 	member := func(m *models.Mock) bool {
@@ -276,7 +284,7 @@ func (h *HTTP) strictServeBinaryBodyFits(ctx context.Context, input *req, live d
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") && !mockHasDifferingLoginHeader(input, picked, n) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)

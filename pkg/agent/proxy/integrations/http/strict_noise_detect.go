@@ -487,6 +487,14 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 	if len(sameHostFits) > 0 {
 		fits = sameHostFits
 	}
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	if len(fits) == 0 {
+		return nil, nil, false, nil
+	}
+	fits, wallHeaders, _ := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	if len(fits) == 0 && len(wallHeaders) > 0 {
+		return nil, nil, false, nil
+	}
 	// Rank by header & login-token equality/pairing BEFORE choosing fewest
 	// newly-learned fields so an exact login-token match needing 2 dynamic
 	// fields is never dropped in favor of a mismatched-token recording needing 1.
@@ -633,7 +641,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 	}
 
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") && !mockHasDifferingLoginHeader(input, picked, n) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, claimDetected, nil)

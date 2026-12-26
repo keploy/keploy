@@ -63,6 +63,7 @@ type dynamicMatchCandidate struct {
 	unclearCount            int
 	diffCount               int
 	equalLeaves             int
+	equalLeavesScored       bool
 	anyEarlierAnswerUnclear bool
 	allUnclearIndexIncomp   bool
 	unclearAllPlainOpaque   bool
@@ -141,6 +142,7 @@ type dynamicValTestBindings struct {
 	liveToRec      map[string]string
 	lookalikeMocks map[string]struct{}
 	liveAnswers    map[[32]byte]liveAnswerEntry
+	exactWrites    map[[32]byte]*models.Mock
 	liveReads      map[liveReadBucketKey][]liveServedReadEntry
 	liveReadCount  int
 	hooked         bool
@@ -154,6 +156,8 @@ type servedInReplayTracker struct {
 	served            map[string]struct{}
 	servedByLookalike map[string]struct{}
 	servedDateSig     map[string]string
+	takenByOtherWords map[string]*models.Mock
+	reclaimedOnce     map[string]bool
 	hooked            bool
 }
 
@@ -185,6 +189,8 @@ func servedInReplayFor(mockDb integrations.MockMemDb) *servedInReplayTracker {
 		tr.served = nil
 		tr.servedByLookalike = nil
 		tr.servedDateSig = nil
+		tr.takenByOtherWords = nil
+		tr.reclaimedOnce = nil
 	}
 	needHook := !tr.hooked
 	if needHook {
@@ -198,6 +204,8 @@ func servedInReplayFor(mockDb integrations.MockMemDb) *servedInReplayTracker {
 			tr.served = nil
 			tr.servedByLookalike = nil
 			tr.servedDateSig = nil
+			tr.takenByOtherWords = nil
+			tr.reclaimedOnce = nil
 			tr.hooked = false
 			tr.mu.Unlock()
 		})
@@ -937,6 +945,7 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 			st.liveToRec = nil
 			st.lookalikeMocks = nil
 			st.liveAnswers = nil
+			st.exactWrites = nil
 			st.liveReads = nil
 			st.liveReadCount = 0
 			st.hooked = false
@@ -968,6 +977,7 @@ func (b *dynamicValTestBindings) snapshot(testStamp uint64) dynamicBindingSnapsh
 			b.liveToRec = nil
 			b.lookalikeMocks = nil
 			b.liveAnswers = nil
+			b.exactWrites = nil
 			b.liveReads = nil
 			b.liveReadCount = 0
 		}
@@ -991,6 +1001,7 @@ func (b *dynamicValTestBindings) recordLookalikeAnswer(testStamp uint64, mockNam
 		b.liveToRec = nil
 		b.lookalikeMocks = nil
 		b.liveAnswers = nil
+		b.exactWrites = nil
 		b.liveReads = nil
 		b.liveReadCount = 0
 	}
@@ -1029,6 +1040,45 @@ func (b *dynamicValTestBindings) wasLookalikeClaim(testStamp uint64, mockName st
 	}
 	_, ok := b.lookalikeMocks[mockName]
 	return ok
+}
+
+func (b *dynamicValTestBindings) recordExactWrite(testStamp uint64, liveKey [32]byte, hasLiveKey bool, rec *models.Mock) {
+	if b == nil || testStamp == 0 || !hasLiveKey || rec == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if testStamp < b.testStamp {
+		return
+	}
+	if testStamp > b.testStamp {
+		b.testStamp = testStamp
+		b.recToLive = nil
+		b.liveToRec = nil
+		b.lookalikeMocks = nil
+		b.liveAnswers = nil
+		b.exactWrites = nil
+		b.liveReads = nil
+		b.liveReadCount = 0
+	}
+	if b.exactWrites == nil {
+		b.exactWrites = make(map[[32]byte]*models.Mock, 8)
+	}
+	if _, exists := b.exactWrites[liveKey]; exists || len(b.exactWrites) < maxLiveAnswerEntriesPerTest {
+		b.exactWrites[liveKey] = rec
+	}
+}
+
+func (b *dynamicValTestBindings) lookupExactWrite(testStamp uint64, liveKey [32]byte, hasLiveKey bool) *models.Mock {
+	if b == nil || testStamp == 0 || !hasLiveKey {
+		return nil
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.testStamp != testStamp || len(b.exactWrites) == 0 {
+		return nil
+	}
+	return b.exactWrites[liveKey]
 }
 
 // lookupExactLiveReadRepeat returns the earlier in-test answer for an exact
@@ -1124,6 +1174,10 @@ func liveReadDateSignature(input *req) string {
 	var parts []string
 	addDateToken := func(prefix, v string) {
 		if _, ok := parseHTTPPlainDate(v); ok {
+			parts = append(parts, prefix+"="+v)
+			return
+		}
+		if _, _, _, ok := parseHTTPYearMonth(v); ok {
 			parts = append(parts, prefix+"="+v)
 			return
 		}
@@ -1283,6 +1337,7 @@ func (b *dynamicValTestBindings) recordLiveServedRead(testStamp uint64, input *r
 		b.liveToRec = nil
 		b.lookalikeMocks = nil
 		b.liveAnswers = nil
+		b.exactWrites = nil
 		b.liveReads = nil
 		b.liveReadCount = 0
 	}
@@ -1675,6 +1730,7 @@ func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPai
 		b.liveToRec = nil
 		b.lookalikeMocks = nil
 		b.liveAnswers = nil
+		b.exactWrites = nil
 		b.liveReads = nil
 		b.liveReadCount = 0
 	}
@@ -1839,6 +1895,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		liveRawQuery = input.url.RawQuery
 		liveQuery = input.url.Query()
 	}
+	ctx = withHTTPWriteColMatcher(ctx, mockDb, pool, input.method, livePath, testStamp)
 
 	var appCands []dynamicMatchCandidate
 	var unclearCands []dynamicMatchCandidate
@@ -1915,14 +1972,41 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	// index (most equal leaves first, capped at 64 judge runs per call) or
 	// falls back to a bounded linear scan when no fixed bucket index applies.
 	const maxDynamicJudgeSteps = 64
+	var liveWordSkelInit bool
+	var liveWordSkel preparedWordSkeleton
+	var wordScoreCache map[*models.Mock]wordSkeletonScore
+	getLiveWordSkel := func() *preparedWordSkeleton {
+		if !liveWordSkelInit {
+			liveWordSkelInit = true
+			if len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
+				liveWordSkel = prepareWordSkeleton(input.body)
+				if liveWordSkel.kind != wordSkelKindNone && len(liveWordSkel.fields) > 0 {
+					wordScoreCache = make(map[*models.Mock]wordSkeletonScore, 16)
+				}
+			}
+		}
+		return &liveWordSkel
+	}
 	brokeEarly := false
 	evaluateCandidates := func(cands []*models.Mock, cursorKey string, allowFastBreak bool, skipMaskedPath string) error {
 		if len(cands) == 0 {
 			return nil
 		}
-		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int) bool {
+		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int, sourceELB *equalLeafBucket) bool {
 			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || m.TestModeInfo.Concurrent {
 				return false
+			}
+			if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && m != nil && m.Spec.HTTPReq != nil {
+				ls := getLiveWordSkel()
+				if ls.kind != wordSkelKindNone && len(ls.fields) > 0 {
+					if sourceELB != nil {
+						if sourceELB.hasBetterWordSkeletonCandidate(ls, m, wordScoreCache) {
+							return false
+						}
+					} else if sc := wordScoreForMock(ls, m, wordScoreCache); sc.compared > 0 && sc.diffs > 0 {
+						return false
+					}
+				}
 			}
 			// When field marks are present, a 1-diff own candidate is
 			// unbeatable because Exact Door already ruled out 0-diff fits,
@@ -2143,6 +2227,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 				outcome.judged[m] = struct{}{}
 			}
+			if outsideToInsideClockMismatch(ctx, input, m, own, mockDb) {
+				return false, nil
+			}
 			judgedSteps++
 			opts := baseOpts
 			opts.RecordedAt = recordedTimestampOf(m)
@@ -2167,6 +2254,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 			}
 			cand.equalLeaves = nonDateEqualLeaves
+			cand.equalLeavesScored = sourceELB != nil
 			if !cand.hasClockMismatch && requestHasClockDateOrTime(input) &&
 				hasEqualNearClockDateAtWrongDistance(input, m, opts.RecordedAt, now, baseOpts, inboundIdx) {
 				cand.equalClockDateWrongDist = true
@@ -2185,13 +2273,20 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 			}
 			if cand.anyUnclear {
+				if cand.allUnclearMeasured && !cand.hasClockMismatch && !cand.anyLiveBound && !cand.anyEarlierAnswerUnclear {
+					appCands = append(appCands, cand)
+					if claimedELB == nil && sourceELB != nil {
+						claimedELB = sourceELB
+					}
+					return false, nil
+				}
 				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs {
 					return false, nil
 				}
-				if !isReadReq && cand.unclearInPath && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+				if !isReadReq && cand.unclearInPath && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 					return false, nil
 				}
-				if cand.unclearInQuery && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+				if cand.unclearInQuery && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 					return false, nil
 				}
 				if cand.queryCursorDiff {
@@ -2216,7 +2311,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					if h.hasRoutePathInRecordedSet(input, livePath, mockDb, pool) {
 						return false, nil
 					}
-				} else if cand.pathLongIDExempt && !isReadReq && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+				} else if cand.pathLongIDExempt && !isReadReq && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 					if rp, _ := recordedStrictURL(m); rp != livePath && h.hasRoutePathInRecordedSet(input, livePath, mockDb, pool) {
 						return false, nil
 					}
@@ -2238,7 +2333,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 						(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque) ||
 						(!marks.isEmpty() && cand.diffCount == 1 && !cand.hasClockMismatch && cand.equalLeaves == maxEqual)) &&
 					!cand.anyLiveBound && !cand.anyEarlierAnswerUnclear &&
-					canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount) &&
+					canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount, sourceELB) &&
 					(dynIx == nil || (len(dynIx.wildBucket(input.method)) == 0 && len(dynIx.segCountBucket(input.method, livePath)) <= len(cands))) {
 					brokeEarly = true
 					return true, nil
@@ -2252,7 +2347,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			if cand.hasClockMismatch || cand.equalClockDateWrongDist || (cand.hasTimeDiff && !cand.allTimeDiffsExactTZ) {
 				return false, nil
 			}
-			if canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount) {
+			if canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount, sourceELB) {
 				brokeEarly = true
 				return true, nil
 			}
@@ -2835,6 +2930,34 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 	}
 
+	normalizeMixedEqualLeaves := func(cands []dynamicMatchCandidate) {
+		if len(cands) <= 1 {
+			return
+		}
+		hasScored, hasUnscored := false, false
+		for i := range cands {
+			if cands[i].equalLeavesScored {
+				hasScored = true
+			} else {
+				hasUnscored = true
+			}
+		}
+		if !hasScored || !hasUnscored {
+			return
+		}
+		leaves := getLiveLeaves()
+		for i := range cands {
+			cands[i].equalLeaves = countNonDateEqualLeaves(leaves, extractRecordedEqualLeafHashes(cands[i].mock, elbNoise))
+			cands[i].equalLeavesScored = true
+		}
+	}
+	normalizeMixedEqualLeaves(appCands)
+	normalizeMixedEqualLeaves(unclearCands)
+
+	if !n.noiseStrict && len(appCands)+len(unclearCands) > 1 && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
+		appCands, unclearCands = narrowDynamicCandsByWordSkeleton(ctx, input, live, n, appCands, unclearCands, getLiveWordSkel(), wordScoreCache)
+	}
+
 	var chosen []dynamicMatchCandidate
 	isUnclear := false
 	if !marks.isEmpty() {
@@ -3088,6 +3211,11 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 
 	fits, _ = preferFewerRedactedURLFits(input, fits, n.url)
 	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	if len(fits) == 0 {
+		return nil, nil, false, nil
+	}
+	fits, _, _ = h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
@@ -3098,6 +3226,9 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			rollbackHeader()
 		}
 		return nil, nil, false, nil
+	}
+	if !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
+		fits = narrowFitsByWordSkeleton(ctx, input, live, n, fits, getLiveWordSkel(), wordScoreCache)
 	}
 	if !isUnclear && len(fits) > 1 {
 		// Among fits that passed login/host ranking, an unserved recording
@@ -3186,7 +3317,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	}
 
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") && !mockHasDifferingLoginHeader(input, picked, n) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	var genBefore uint64
@@ -3230,6 +3361,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		} else {
 			servedTracker.recordServedByLookalikeWithDateSig(picked.Name, liveDateSig)
 		}
+		servedTracker.recordWordClaim(picked, input.body)
 	}
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
@@ -3376,6 +3508,9 @@ func (h *HTTP) strictDynamicRepeatRead(
 		}
 		if onlyClockDiffs {
 			return nil
+		}
+		if outsideToInsideClockMismatch(ctx, input, m, ownedBy(ctx), mockDb) {
+			continue
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
@@ -4281,6 +4416,7 @@ type dynamicEvalState struct {
 	hasClockMismatch        bool
 	hasNonDateOrTimeDiff    bool
 	marks                   markedFieldChecker
+	colMatch                *httpWriteColMatcher
 	hasMarkedNoiseExcuse    bool
 	unclearField            string
 	unclearReason           string
@@ -4915,6 +5051,68 @@ func parseDelimitedEmbeddedDateKey(s string) (prefix, dateISO, suffix string, ok
 	return prefix, foundISO, suffix, true
 }
 
+// parseDelimitedEmbeddedTimestampKey recognizes a colon-delimited composite
+// key carrying a full date+time instant after a non-empty prefix (for example
+// "ts:2026-12-25 14:20:00", "ts:2026-12-25T14:20:00Z", or
+// "svc:ts:2026-12-25 14:20:00.123456").
+func parseDelimitedEmbeddedTimestampKey(s string) (prefix, ts, suffix string, ok bool) {
+	if len(s) < 21 || len(s) > 128 {
+		return "", "", "", false
+	}
+	for i := 1; i+19 <= len(s); i++ {
+		if s[i-1] != ':' {
+			continue
+		}
+		// Quick check for YYYY-MM-DD at s[i:].
+		if s[i] != '1' && s[i] != '2' {
+			continue
+		}
+		if s[i+4] != '-' || s[i+7] != '-' || (s[i+10] != ' ' && s[i+10] != 'T' && s[i+10] != 't') {
+			continue
+		}
+		rest := s[i:]
+		if _, okInst := parseHTTPInstant(rest); okInst {
+			return s[:i], rest, "", true
+		}
+		// Allow a trailing non-timestamp suffix separated by ':' after seconds/frac/zone.
+		if end := 19; end < len(rest) {
+			if _, okInst := parseHTTPInstant(rest[:end]); okInst && rest[end] == ':' && end+1 < len(rest) {
+				return s[:i], rest[:end], rest[end:], true
+			}
+		}
+	}
+	return "", "", "", false
+}
+
+// embeddedTimestampMatchesClock reports whether two embedded timestamps
+// (e.g. from "ts:2026-12-25 14:20:00") stand at the same clock distance from
+// opts.RecordedAt and opts.Now (same-day seconds apart, next-day, or
+// cross-zone), refusing shifted hours/days on the same clock instant.
+func embeddedTimestampMatchesClock(fieldPath, rTS, lTS string, opts dynamicval.Options) bool {
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if rt, ok1 := parseHTTPInstant(rTS); ok1 {
+		if lt, ok2 := parseHTTPInstant(lTS); ok2 {
+			delta := lt.Sub(now) - rt.Sub(opts.RecordedAt)
+			if delta < 0 {
+				delta = -delta
+			}
+			if delta <= 2*time.Minute {
+				return true
+			}
+		}
+	}
+	if moved, exactTZ := isMovedClockTimePairExact(fieldPath, rTS, lTS, opts); moved && exactTZ {
+		return true
+	}
+	return sameClockDistanceAcrossZonesHTTP(rTS, opts.RecordedAt, lTS, now)
+}
+
 func parseHTTPPlainDate(s string) (time.Time, bool) {
 	n := len(s)
 	if n < 8 || n > 11 {
@@ -4983,12 +5181,70 @@ func isDateOrTimestampLikePair(recVal, liveVal string) bool {
 			return true
 		}
 	}
+	if _, _, rSep, ok1 := parseHTTPYearMonth(recVal); ok1 {
+		if _, _, lSep, ok2 := parseHTTPYearMonth(liveVal); ok2 && rSep == lSep {
+			rHasWild := len(recVal) == 8 && (recVal[7] == '%' || recVal[7] == '*')
+			lHasWild := len(liveVal) == 8 && (liveVal[7] == '%' || liveVal[7] == '*')
+			if rHasWild == lHasWild && (!rHasWild || recVal[7] == liveVal[7]) {
+				return true
+			}
+		}
+	}
 	if rPre, _, rSuf, ok1 := parseDelimitedEmbeddedDateKey(recVal); ok1 {
 		if lPre, _, lSuf, ok2 := parseDelimitedEmbeddedDateKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
 			return true
 		}
 	}
+	if rPre, _, rSuf, ok1 := parseDelimitedEmbeddedTimestampKey(recVal); ok1 {
+		if lPre, _, lSuf, ok2 := parseDelimitedEmbeddedTimestampKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
+			return true
+		}
+	}
 	return false
+}
+
+func isUnorderedCSVQueryParam(fieldPath string) bool {
+	if !strings.HasPrefix(fieldPath, "query.") {
+		return false
+	}
+	param := strings.ToLower(strings.TrimPrefix(fieldPath, "query."))
+	switch param {
+	case "fields", "include", "expand", "columns", "select", "attributes", "tags", "ids":
+		return true
+	}
+	return false
+}
+
+func isRandomCodePairForMultiQuery(rec, live string) bool {
+	if rec == "" || live == "" || rec == live {
+		return false
+	}
+	if isPlainWordForListPairing(rec) && isPlainWordForListPairing(live) {
+		return false
+	}
+	// Reject shared-prefix codes with trailing digits (e.g. user-42 -> user-43,
+	// cust-8001 -> cust-8002, order-1001 -> order-1002): Row 30 must refuse
+	// those even in repeated query parameters.
+	stripTrailingDigits := func(s string) (prefix string, hadDigits bool) {
+		end := len(s)
+		for end > 0 && s[end-1] >= '0' && s[end-1] <= '9' {
+			end--
+		}
+		if end == len(s) {
+			return "", false
+		}
+		p := strings.TrimRight(s[:end], "-_:")
+		if p == "" {
+			return "", true
+		}
+		return strings.ToLower(p), true
+	}
+	rp, rDig := stripTrailingDigits(rec)
+	lp, lDig := stripTrailingDigits(live)
+	if rDig && lDig && rp != "" && rp == lp {
+		return false
+	}
+	return true
 }
 
 func isSameCommaSeparatedSet(a, b string) bool {
@@ -5026,6 +5282,73 @@ func isAllASCIIDigits(s string) bool {
 	return true
 }
 
+// isKeyEqualsPlainNumberPair reports whether recVal and liveVal are both a
+// single "<asciiLetters>=<shortDigits>" literal (for example "day=25" vs
+// "day=26", "month=11" vs "month=12", "y=1080" vs "y=720"). Standalone
+// day/month/dimension key=number pairs are NOT calendar dates or app-minted
+// values and must stay refused (unlike full multi-part paths such as
+// "year=2026/month=12/day=25" or 10-digit epoch timestamps).
+func isKeyEqualsPlainNumberPair(recVal, liveVal string) bool {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	parse := func(s string) (key string, ok bool) {
+		eq := strings.IndexByte(s, '=')
+		if eq <= 0 || eq+1 >= len(s) || eq > 16 {
+			return "", false
+		}
+		k := s[:eq]
+		v := s[eq+1:]
+		if len(v) == 0 || len(v) > 5 || !isAllASCIIDigits(v) {
+			return "", false
+		}
+		for i := 0; i < len(k); i++ {
+			c := k[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return "", false
+			}
+		}
+		return strings.ToLower(k), true
+	}
+	rk, ok1 := parse(recVal)
+	lk, ok2 := parse(liveVal)
+	return ok1 && ok2 && rk == lk
+}
+
+func hasYearAndMonthSiblings(vals url.Values) bool {
+	hasYear, hasMonth := false, false
+	for k := range vals {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "year", "y":
+			hasYear = true
+		case "month", "m":
+			hasMonth = true
+		}
+	}
+	return hasYear && hasMonth
+}
+
+// isStandaloneBareDayParam reports whether a query or URL-form diff is a lone
+// "day=<1..2 digits>" parameter without sibling year/month parameters. A bare
+// day=25 vs day=26 parameter by itself is not a calendar date and must not
+// borrow bare SQL column day-of-month clock forgiveness.
+func isStandaloneBareDayParam(key string, recVals, liveVals []string, recMap, liveMap url.Values) bool {
+	if !strings.EqualFold(strings.TrimSpace(key), "day") {
+		return false
+	}
+	if len(recVals) != 1 || len(liveVals) != 1 || recVals[0] == liveVals[0] {
+		return false
+	}
+	rv, lv := recVals[0], liveVals[0]
+	if len(rv) == 0 || len(rv) > 2 || len(lv) == 0 || len(lv) > 2 || !isAllASCIIDigits(rv) || !isAllASCIIDigits(lv) {
+		return false
+	}
+	if hasYearAndMonthSiblings(recMap) && hasYearAndMonthSiblings(liveMap) {
+		return false
+	}
+	return true
+}
+
 // evalValuePair evaluates a single (recVal, liveVal) pair against per-test
 // bindings first, then dynamicval.MatchFieldValueVerdict and MatchURL.
 func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
@@ -5052,6 +5375,9 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	if strings.HasPrefix(recVal, "http://") || strings.HasPrefix(recVal, "https://") ||
 		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {
 		return s.evalURLValue(fieldPath, recVal, liveVal, opts, bindings)
+	}
+	if isKeyEqualsPlainNumberPair(recVal, liveVal) {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
@@ -5155,7 +5481,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			s.pathLongIDExempt = true
 		}
 		queryAllowed := strings.HasPrefix(fieldPath, "query.") &&
-			(movedTime || isDateOrTimestampLikePair(recVal, liveVal) || kind == dynamicval.KindMeasured || isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal, opts) || isSameCommaSeparatedSet(recVal, liveVal))
+			(movedTime || isDateOrTimestampLikePair(recVal, liveVal) || kind == dynamicval.KindMeasured || isQueryLongTokenOrAppMintedPair(fieldPath, recVal, liveVal, opts) || (isUnorderedCSVQueryParam(fieldPath) && isSameCommaSeparatedSet(recVal, liveVal)))
 		s.noteUnclearKindMovedPath(fieldPath, reason, kind, movedTime, pathAppMinted || queryAllowed)
 		if kind != dynamicval.KindMeasured &&
 			len(recVal) >= 12 &&
@@ -5186,6 +5512,16 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			if lPre, lISO, lSuf, ok2 := parseDelimitedEmbeddedDateKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
 				if opts.IsKnownValue == nil || (!opts.IsKnownValue(liveVal) && !opts.IsKnownValue(lISO)) {
 					if moved, exactTZ := isMovedClockTimePairExact(fieldPath, recVal, liveVal, opts); moved && exactTZ {
+						s.addTimeField(fieldPath, recVal, liveVal, true)
+						return true
+					}
+				}
+			}
+		}
+		if rPre, rTS, rSuf, ok1 := parseDelimitedEmbeddedTimestampKey(recVal); ok1 {
+			if lPre, lTS, lSuf, ok2 := parseDelimitedEmbeddedTimestampKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
+				if opts.IsKnownValue == nil || (!opts.IsKnownValue(liveVal) && !opts.IsKnownValue(lTS)) {
+					if embeddedTimestampMatchesClock(fieldPath, rTS, lTS, opts) {
 						s.addTimeField(fieldPath, recVal, liveVal, true)
 						return true
 					}
@@ -5238,6 +5574,16 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 				}
 			}
 			return s.noteMarkedNoiseExcuse(fieldPath)
+		}
+		if s.isWrite && s.allowUnclear && s.colMatch != nil &&
+			strings.HasPrefix(fieldPath, "body.") &&
+			!isDateOrTimestampLikePair(recVal, liveVal) &&
+			!dynamicval.IsCredentialFieldName(fieldPath) {
+			if colV, colReason := s.colMatch.matchWriteColumn(fieldPath, liveVal, opts); colV == dynamicval.VerdictUnclear {
+				s.noteUnclearKindMoved(fieldPath, colReason, dynamicval.KindNone, false)
+				s.addField(fieldPath, recVal)
+				return true
+			}
 		}
 		// Never override dynamicval's VerdictDifferent.
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
@@ -5311,6 +5657,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		isWrite:          input != nil && isStrictHTTPWriteMethod(input.method),
 		piiMaskSlotsLeft: piiSlots,
 		marks:            marks,
+		colMatch:         httpWriteColMatcherFrom(ctx),
 	}
 	refusalRes := func(fallback dynRefusalReason, place string) (dynamicMatchCandidate, dynJudgeResult) {
 		if st.refusalReason != refuseNone {
@@ -5416,7 +5763,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		target := &st
 		var scratch dynamicEvalState
 		if needRawBodyEval {
-			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, marks: st.marks}
+			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, isWrite: st.isWrite, marks: st.marks, colMatch: st.colMatch}
 			target = &scratch
 		}
 		for _, f := range bodyDiffs {
@@ -5846,6 +6193,9 @@ func (s *dynamicEvalState) evalQueryDiffs(
 		if urlNoiseClassMismatch(urlNoise, f.diff.Expected, f.diff.Actual) {
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
+		if isStandaloneBareDayParam(qKey, recVals, liveVals, recQuery, liveQuery) {
+			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
+		}
 		if strings.Contains(f.diff.Expected, "/") && strings.Contains(f.diff.Actual, "/") &&
 			!looksLikeSlashDate(f.diff.Expected) && !looksLikeSlashDate(f.diff.Actual) {
 			if !s.evalPathSegmentsAt(s.ctx, f.diff.Path, f.diff.Expected, f.diff.Actual, nil, opts, bindings) {
@@ -5949,7 +6299,7 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 			s.addField(fieldPath, recRem[0])
 			return true
 		}
-		if len(recVals) > 1 && (!isPlainWordForListPairing(recRem[0]) || !isPlainWordForListPairing(liveRem[0])) {
+		if len(recVals) > 1 && isRandomCodePairForMultiQuery(recRem[0], liveRem[0]) {
 			prevUQ := s.unclearInQuery
 			ok := s.evalValuePair(fieldPath, recRem[0], liveRem[0], opts, bindings)
 			if ok && !prevUQ {
@@ -6444,6 +6794,16 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
 		return s.evalURLValue(fieldPath, recSeg, liveSeg, opts, bindings)
 	}
+	if rPre, rTS, rSuf, ok1 := parseDelimitedEmbeddedTimestampKey(recSeg); ok1 {
+		if lPre, lTS, lSuf, ok2 := parseDelimitedEmbeddedTimestampKey(liveSeg); ok2 && rPre == lPre && rSuf == lSuf {
+			if (opts.IsKnownValue == nil || (!opts.IsKnownValue(liveSeg) && !opts.IsKnownValue(lTS))) &&
+				embeddedTimestampMatchesClock(fieldPath, rTS, lTS, opts) {
+				s.addTimeField(fieldPath, recSeg, liveSeg, true)
+				return true
+			}
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
+		}
+	}
 	fullOpts := opts
 	fullOpts.FieldName = fieldPath
 	fullVerdict, _, _ := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
@@ -6698,6 +7058,9 @@ func (s *dynamicEvalState) evalURLFragment(fieldPath, recFrag, liveFrag string, 
 }
 
 func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if isKeyEqualsPlainNumberPair(recVal, liveVal) {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
 	case dynamicval.VerdictDifferent:
@@ -7289,6 +7652,9 @@ func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *str
 		if !inRec {
 			unmatchedLive = append(unmatchedLive, key)
 			continue
+		}
+		if isStandaloneBareDayParam(key, rvals, lvals, rf, lf) {
+			return s.refuse(refuseDynamicValDifferent, path)
 		}
 		if !s.evalFormValueSlice(path, key, rvals, lvals, redacted, k, opts, bindings) {
 			return false

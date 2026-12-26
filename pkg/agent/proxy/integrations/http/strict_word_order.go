@@ -1,0 +1,853 @@
+package http
+
+import (
+	"context"
+	"encoding/json"
+	"hash/fnv"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+const (
+	maxWordSkeletonBodyBytes = 64 << 10 // 64 KiB cap (matches clock-distance JSON body scan)
+	maxWordSkeletonScanBytes = 2048     // cap per-field scan so large prose blobs stay O(1)
+	maxWordSkeletonTokens    = 64       // cap kept words per field
+)
+
+var (
+	// Used only on the narrow reclaim path to catch embedded fixed dates or
+	// RFC3339 timestamps inside noise-marked text fields.
+	wordMaskTimestampRE = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
+	wordMaskDateRE      = regexp.MustCompile(`\b(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})\b`)
+)
+
+// maskTextNumbersCodesTimes extracts the sequence of real fixed words from s
+// (ASCII letters only, length >= 4, not all hex) in a single pass with zero
+// regular expressions. Any token containing digits, underscores, or hyphens
+// (timestamps, UUIDs, dates, times, mixed-digit IDs, numbers) or composed
+// solely of hex letters (a-f) is skipped, and scanning is bounded to the first
+// maxWordSkeletonScanBytes / maxWordSkeletonTokens so large prose blobs stay
+// O(1).
+func maskTextNumbersCodesTimes(s string) string {
+	if s == "" {
+		return ""
+	}
+	var sb strings.Builder
+	kept := 0
+	i := 0
+	n := len(s)
+	for i < n && i < maxWordSkeletonScanBytes && kept < maxWordSkeletonTokens {
+		if isWordTokenByte(s[i]) {
+			start := i
+			allLetters := true
+			allHex := true
+			for i < n && isWordTokenByte(s[i]) {
+				c := s[i]
+				isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+				if !isLetter {
+					allLetters = false
+				}
+				isHex := (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+				if !isHex {
+					allHex = false
+				}
+				i++
+			}
+			tokLen := i - start
+			if allLetters && tokLen >= 4 && !allHex {
+				if kept > 0 {
+					sb.WriteByte(' ')
+				}
+				for j := start; j < i; j++ {
+					sb.WriteByte(s[j] | 0x20)
+				}
+				kept++
+			}
+			continue
+		}
+		i++
+	}
+	return sb.String()
+}
+
+func isWordTokenByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func hasRealWordSkeleton(s string) bool {
+	return s != ""
+}
+
+func looksLikeFormBody(b []byte) bool {
+	hasEq := false
+	for _, c := range b {
+		switch c {
+		case ' ', '\t', '\r', '\n', '<', '{', '[':
+			return false
+		case '=':
+			hasEq = true
+		}
+	}
+	return hasEq
+}
+
+const (
+	wordSkelKindNone uint8 = iota
+	wordSkelKindJSON
+	wordSkelKindForm
+	wordSkelKindPlain
+)
+
+type wordSkeletonField struct {
+	path string
+	skel string
+	hash uint64
+}
+
+type preparedWordSkeleton struct {
+	kind   uint8
+	fields []wordSkeletonField
+	byPath map[string]string
+}
+
+type wordSkeletonScore struct {
+	diffs    int
+	compared int
+	matches  int
+}
+
+func hashWordSkelField(kind uint8, path, skel string) uint64 {
+	h := fnv.New64a()
+	var k [2]byte
+	k[0] = kind
+	k[1] = 0
+	_, _ = h.Write(k[:])
+	_, _ = h.Write([]byte(path))
+	_, _ = h.Write(k[1:])
+	_, _ = h.Write([]byte(skel))
+	return h.Sum64()
+}
+
+func (p *preparedWordSkeleton) addField(path, skel string) {
+	if !hasRealWordSkeleton(skel) {
+		return
+	}
+	if p.byPath == nil {
+		p.byPath = make(map[string]string, 4)
+	}
+	p.byPath[path] = skel
+	p.fields = append(p.fields, wordSkeletonField{
+		path: path,
+		skel: skel,
+		hash: hashWordSkelField(p.kind, path, skel),
+	})
+}
+
+func prepareWordSkeleton(body []byte) preparedWordSkeleton {
+	if len(body) == 0 || len(body) > maxWordSkeletonBodyBytes {
+		return preparedWordSkeleton{}
+	}
+	if pkg.IsJSON(body) {
+		var v any
+		if err := json.Unmarshal(body, &v); err != nil {
+			return preparedWordSkeleton{}
+		}
+		out := preparedWordSkeleton{kind: wordSkelKindJSON}
+		collectJSONWordSkeleton(v, "", 0, &out)
+		return out
+	}
+	if looksLikeFormBody(body) {
+		if q, err := url.ParseQuery(string(body)); err == nil && len(q) > 0 {
+			out := preparedWordSkeleton{kind: wordSkelKindForm}
+			for k, vs := range q {
+				nStr := strconv.Itoa(len(vs))
+				for i, v := range vs {
+					m := maskTextNumbersCodesTimes(v)
+					if !hasRealWordSkeleton(m) {
+						continue
+					}
+					path := k + "\x00" + nStr + "\x00" + strconv.Itoa(i)
+					out.addField(path, m)
+				}
+			}
+			return out
+		}
+	}
+	m := maskTextNumbersCodesTimes(string(body))
+	if !hasRealWordSkeleton(m) {
+		return preparedWordSkeleton{}
+	}
+	out := preparedWordSkeleton{kind: wordSkelKindPlain}
+	out.addField("", m)
+	return out
+}
+
+func collectJSONWordSkeleton(v any, prefix string, depth int, out *preparedWordSkeleton) {
+	if depth > 32 {
+		return
+	}
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, child := range tv {
+			next := k
+			if prefix != "" {
+				next = prefix + "\x00" + k
+			}
+			collectJSONWordSkeleton(child, next, depth+1, out)
+		}
+	case []any:
+		for i, child := range tv {
+			next := prefix + "\x00" + strconv.Itoa(i)
+			collectJSONWordSkeleton(child, next, depth+1, out)
+		}
+	case string:
+		m := maskTextNumbersCodesTimes(tv)
+		if hasRealWordSkeleton(m) {
+			out.addField(prefix, m)
+		}
+	}
+}
+
+func comparePreparedWordSkeleton(live, rec *preparedWordSkeleton) wordSkeletonScore {
+	if live == nil || rec == nil || live.kind == wordSkelKindNone || live.kind != rec.kind || len(live.fields) == 0 || len(rec.byPath) == 0 {
+		return wordSkeletonScore{}
+	}
+	var sc wordSkeletonScore
+	for _, lf := range live.fields {
+		rs, ok := rec.byPath[lf.path]
+		if !ok {
+			continue
+		}
+		sc.compared++
+		if lf.skel != rs {
+			sc.diffs++
+		} else {
+			sc.matches++
+		}
+	}
+	return sc
+}
+
+// bodyWordSkeletonDiffs compares real-word skeletons of matching string
+// fields between liveBody and recBody (including fields marked as noise).
+// Counts a field as compared/different ONLY when BOTH texts contain at least
+// one real word (letters only, length >= 4, not all hex), so random codes in
+// bulktext200 never count as word differences.
+func bodyWordSkeletonDiffs(liveBody, recBody []byte) (int, int) {
+	ls := prepareWordSkeleton(liveBody)
+	if ls.kind == wordSkelKindNone || len(ls.fields) == 0 {
+		return 0, 0
+	}
+	rs := prepareWordSkeleton(recBody)
+	sc := comparePreparedWordSkeleton(&ls, &rs)
+	return sc.diffs, sc.compared
+}
+
+func wordScoreForMock(live *preparedWordSkeleton, m *models.Mock, cache map[*models.Mock]wordSkeletonScore) wordSkeletonScore {
+	if live == nil || live.kind == wordSkelKindNone || len(live.fields) == 0 || m == nil || m.Spec.HTTPReq == nil {
+		return wordSkeletonScore{}
+	}
+	if cache != nil {
+		if sc, ok := cache[m]; ok {
+			return sc
+		}
+	}
+	rs := prepareWordSkeleton(recordedBody(m.Spec.HTTPReq))
+	sc := comparePreparedWordSkeleton(live, &rs)
+	if cache != nil {
+		cache[m] = sc
+	}
+	return sc
+}
+
+func (b *equalLeafBucket) ensureWordSkelKeys() {
+	b.wordSkelOnce.Do(func() {
+		keys := make(map[uint64]struct{}, len(b.recs))
+		for _, m := range b.recs {
+			if m == nil || m.Spec.HTTPReq == nil {
+				continue
+			}
+			recBody := recordedBody(m.Spec.HTTPReq)
+			if len(recBody) == 0 || len(recBody) > maxWordSkeletonBodyBytes {
+				continue
+			}
+			ps := prepareWordSkeleton(recBody)
+			for _, f := range ps.fields {
+				keys[f.hash] = struct{}{}
+			}
+		}
+		b.wordSkelKeys = keys
+	})
+}
+
+// hasBetterWordSkeletonCandidate reports whether any recording in b shares at
+// least one real-word field skeleton with live on a field that cand does not
+// match. If false, no recording in b can strictly beat cand on matched
+// real-word fields, so fast paths can accept cand in O(1).
+func (b *equalLeafBucket) hasBetterWordSkeletonCandidate(live *preparedWordSkeleton, cand *models.Mock, cache map[*models.Mock]wordSkeletonScore) bool {
+	if b == nil || len(b.recs) <= 1 || live == nil || live.kind == wordSkelKindNone || len(live.fields) == 0 || cand == nil || cand.Spec.HTTPReq == nil {
+		return false
+	}
+	rs := prepareWordSkeleton(recordedBody(cand.Spec.HTTPReq))
+	sc := comparePreparedWordSkeleton(live, &rs)
+	if cache != nil {
+		cache[cand] = sc
+	}
+	if sc.compared == 0 || sc.diffs == 0 {
+		return false
+	}
+	b.ensureWordSkelKeys()
+	if len(b.wordSkelKeys) == 0 {
+		return false
+	}
+	for _, lf := range live.fields {
+		if rs.byPath != nil && rs.byPath[lf.path] == lf.skel {
+			continue
+		}
+		if _, ok := b.wordSkelKeys[lf.hash]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// wordLoginTier maps a candidate's login classification into an ordered 3-tier
+// rank (loginSameKnown=2 > loginUnknown=1 > loginOtherKnown=0).
+func wordLoginTier(input *req, m *models.Mock, n strictNoise) int {
+	cls, _, _ := classifyLoginForMock(input, m, n)
+	switch cls {
+	case loginSameKnown:
+		return 2
+	case loginOtherKnown:
+		return 0
+	default:
+		return 1
+	}
+}
+
+// narrowFitsByWordSkeleton narrows ONLY the leading (sameHost, loginTier) tier
+// of already host/login-ranked fits by dropping a candidate i only when
+// compared[i] > 0 && diffs[i] > 0 and another candidate j in that same leading
+// tier has compared[j] > 0 && matches[j] > matches[i] && diffs[j] < diffs[i].
+// Lower host/login tiers remain untouched behind the narrowed leading tier so
+// host and login policy never lose to word skeleton, and short/uncomparable
+// values (compared == 0 or equal match count) never overtake earlier fits.
+func narrowFitsByWordSkeleton(ctx context.Context, input *req, live destination, n strictNoise, fits []*models.Mock, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore) []*models.Mock {
+	if input == nil || len(fits) <= 1 || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
+		return fits
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return fits
+	}
+	if fits[0] == nil || fits[0].Spec.HTTPReq == nil {
+		return fits
+	}
+	topHost := sameDestination(live, recordedDestination(fits[0]))
+	topLogin := wordLoginTier(input, fits[0], n)
+	tierEnd := 1
+	for tierEnd < len(fits) {
+		m := fits[tierEnd]
+		if m == nil || m.Spec.HTTPReq == nil {
+			break
+		}
+		if sameDestination(live, recordedDestination(m)) != topHost || wordLoginTier(input, m, n) != topLogin {
+			break
+		}
+		tierEnd++
+	}
+	if tierEnd <= 1 {
+		return fits
+	}
+	var localSkel preparedWordSkeleton
+	if liveSkel == nil {
+		localSkel = prepareWordSkeleton(input.body)
+		liveSkel = &localSkel
+	}
+	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
+		return fits
+	}
+	scores := make([]wordSkeletonScore, tierEnd)
+	anyDiff := false
+	for i := 0; i < tierEnd; i++ {
+		if i&15 == 0 && ctx != nil && ctx.Err() != nil {
+			return fits
+		}
+		sc := wordScoreForMock(liveSkel, fits[i], scoreCache)
+		scores[i] = sc
+		if sc.compared > 0 && sc.diffs > 0 {
+			anyDiff = true
+		}
+	}
+	if !anyDiff {
+		return fits
+	}
+	out := make([]*models.Mock, 0, len(fits))
+	droppedAny := false
+	for i := 0; i < tierEnd; i++ {
+		si := scores[i]
+		dom := false
+		if si.compared > 0 && si.diffs > 0 {
+			for j := 0; j < tierEnd; j++ {
+				sj := scores[j]
+				if sj.compared > 0 && sj.matches > si.matches && sj.diffs < si.diffs {
+					dom = true
+					break
+				}
+			}
+		}
+		if dom {
+			droppedAny = true
+			continue
+		}
+		out = append(out, fits[i])
+	}
+	if !droppedAny || len(out) == 0 {
+		return fits
+	}
+	out = append(out, fits[tierEnd:]...)
+	return out
+}
+
+// narrowDynamicCandsByWordSkeleton drops a candidate whose real fixed-word
+// skeleton differs from liveBody ONLY when another candidate in the pool has
+// strictly more matched real-word fields AND strictly fewer real-word
+// differences AND is at least as good on host, login tier (sameKnown > unknown
+// > otherKnown), clock match, and binding hits. Ranking only: host, login,
+// clock distance, and bindings never lose to word skeleton.
+func narrowDynamicCandsByWordSkeleton(ctx context.Context, input *req, live destination, n strictNoise, appCands, unclearCands []dynamicMatchCandidate, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore) ([]dynamicMatchCandidate, []dynamicMatchCandidate) {
+	if input == nil || len(appCands)+len(unclearCands) <= 1 || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
+		return appCands, unclearCands
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return appCands, unclearCands
+	}
+	var localSkel preparedWordSkeleton
+	if liveSkel == nil {
+		localSkel = prepareWordSkeleton(input.body)
+		liveSkel = &localSkel
+	}
+	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
+		return appCands, unclearCands
+	}
+	type candMeta struct {
+		diffs     int
+		compared  int
+		matches   int
+		sameHost  bool
+		loginTier int
+		clockOK   bool
+		boundHits int
+	}
+	evalMeta := func(c dynamicMatchCandidate) candMeta {
+		if c.mock == nil || c.mock.Spec.HTTPReq == nil {
+			return candMeta{diffs: 1 << 20}
+		}
+		sc := wordScoreForMock(liveSkel, c.mock, scoreCache)
+		return candMeta{
+			diffs:     sc.diffs,
+			compared:  sc.compared,
+			matches:   sc.matches,
+			sameHost:  sameDestination(live, recordedDestination(c.mock)),
+			loginTier: wordLoginTier(input, c.mock, n),
+			clockOK:   !c.hasClockMismatch,
+			boundHits: c.boundHits,
+		}
+	}
+	total := len(appCands) + len(unclearCands)
+	all := make([]candMeta, 0, total)
+	anyDiff := false
+	for i, c := range appCands {
+		if i&15 == 0 && ctx != nil && ctx.Err() != nil {
+			return appCands, unclearCands
+		}
+		cm := evalMeta(c)
+		if cm.compared > 0 && cm.diffs > 0 {
+			anyDiff = true
+		}
+		all = append(all, cm)
+	}
+	for i, c := range unclearCands {
+		if i&15 == 0 && ctx != nil && ctx.Err() != nil {
+			return appCands, unclearCands
+		}
+		cm := evalMeta(c)
+		if cm.compared > 0 && cm.diffs > 0 {
+			anyDiff = true
+		}
+		all = append(all, cm)
+	}
+	if !anyDiff {
+		return appCands, unclearCands
+	}
+	dominated := func(cm candMeta) bool {
+		if cm.compared == 0 || cm.diffs == 0 {
+			return false
+		}
+		for _, om := range all {
+			if om.compared == 0 || om.matches <= cm.matches || om.diffs >= cm.diffs {
+				continue
+			}
+			if cm.sameHost && !om.sameHost {
+				continue
+			}
+			if om.loginTier < cm.loginTier {
+				continue
+			}
+			if cm.clockOK && !om.clockOK {
+				continue
+			}
+			if om.boundHits < cm.boundHits {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	outApp := make([]dynamicMatchCandidate, 0, len(appCands))
+	for i, c := range appCands {
+		if !dominated(all[i]) {
+			outApp = append(outApp, c)
+		}
+	}
+	outUnc := make([]dynamicMatchCandidate, 0, len(unclearCands))
+	for i, c := range unclearCands {
+		if !dominated(all[len(appCands)+i]) {
+			outUnc = append(outUnc, c)
+		}
+	}
+	if len(outApp)+len(outUnc) == 0 {
+		return appCands, unclearCands
+	}
+	return outApp, outUnc
+}
+
+func (tr *servedInReplayTracker) recordWordClaim(m *models.Mock, liveBody []byte) {
+	if tr == nil || m == nil || m.Name == "" || m.Spec.HTTPReq == nil || len(liveBody) == 0 || len(liveBody) > maxWordSkeletonBodyBytes {
+		return
+	}
+	recBody := recordedBody(m.Spec.HTTPReq)
+	diffs, compared := bodyWordSkeletonDiffs(liveBody, recBody)
+	if compared == 0 || diffs == 0 {
+		return
+	}
+	tr.mu.Lock()
+	if tr.takenByOtherWords == nil {
+		tr.takenByOtherWords = make(map[string]*models.Mock, 8)
+	}
+	if _, exists := tr.takenByOtherWords[m.Name]; !exists {
+		tr.takenByOtherWords[m.Name] = m
+	}
+	tr.mu.Unlock()
+}
+
+func (tr *servedInReplayTracker) snapshotWordStolenCandidates() []*models.Mock {
+	if tr == nil {
+		return nil
+	}
+	tr.mu.RLock()
+	if len(tr.takenByOtherWords) == 0 {
+		tr.mu.RUnlock()
+		return nil
+	}
+	out := make([]*models.Mock, 0, len(tr.takenByOtherWords))
+	for name, m := range tr.takenByOtherWords {
+		if m == nil || tr.reclaimedOnce[name] {
+			continue
+		}
+		out = append(out, m)
+	}
+	tr.mu.RUnlock()
+	return out
+}
+
+func (tr *servedInReplayTracker) claimReclaimOnce(name string) bool {
+	if tr == nil || name == "" {
+		return false
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.reclaimedOnce[name] {
+		return false
+	}
+	if tr.reclaimedOnce == nil {
+		tr.reclaimedOnce = make(map[string]bool, 8)
+	}
+	tr.reclaimedOnce[name] = true
+	return true
+}
+
+// strictReclaimWordStolenMock is a narrow safety net when a call misses after
+// its matching recording was already taken by another call with different
+// fixed words. A consumed recording may be served once more ONLY when all
+// four conditions hold:
+//   - (a) the prior call that took it had different fixed words;
+//   - (b) this call's fixed words equal the recording's (and all non-noise,
+//     head, and clock checks hold -- never for another fixed date);
+//   - (c) the recording belongs to the open test (never another test or pool
+//     mock), with matching login/WHO headers and destination;
+//   - (d) at most once per recording, with one Info notice per set.
+func (h *HTTP) strictReclaimWordStolenMock(
+	ctx context.Context,
+	input *req,
+	live destination,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+) *models.Mock {
+	if input == nil || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes || mockDb == nil || own == nil || n.noiseStrict {
+		return nil
+	}
+	if gen, hasGen := integrations.StagingGenerationOf(mockDb, models.HTTP); hasGen && gen == integrations.RestagedGeneration {
+		return nil
+	}
+	st := servedInReplayFor(mockDb)
+	if st == nil {
+		return nil
+	}
+	cands := st.snapshotWordStolenCandidates()
+	if len(cands) == 0 {
+		return nil
+	}
+	liveSkel := prepareWordSkeleton(input.body)
+	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
+		return nil
+	}
+	unmaskedN := unmaskedStrictNoise(n)
+	var matching []*models.Mock
+	baseOpts, _, _ := httpDynamicValOptions(mockDb)
+	for _, m := range cands {
+		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil || hasVariables(m) || models.IsMessageDelivery(m) {
+			continue
+		}
+		if !own(m) {
+			continue
+		}
+		if !sameDestination(live, recordedDestination(m)) {
+			continue
+		}
+		if !wordReclaimWHOHeadersEqual(input, m, unmaskedN) {
+			continue
+		}
+		if cls, _, _ := classifyLoginForMock(input, m, unmaskedN); cls == loginOtherKnown {
+			continue
+		}
+		if len(strictHeadDiff(ctx, input, live, m, n)) > 0 {
+			continue
+		}
+		k := newStrictKnown(m, n, nil)
+		k.envCtx = ctx
+		if len(k.clockDiffs(ctx, input, m)) > 0 {
+			continue
+		}
+		unmaskedDiffs := strictDiff(ctx, input, live, m, unmaskedN)
+		if len(unmaskedDiffs) > 0 {
+			opts := baseOpts
+			opts.RecordedAt = recordedTimestampOf(m)
+			livePath := ""
+			liveRawQuery := ""
+			var liveQuery url.Values
+			if input.url != nil {
+				livePath = input.url.Path
+				liveRawQuery = input.url.RawQuery
+				liveQuery = input.url.Query()
+			}
+			// Any clock mismatch (including fixed-date mismatches like fixm@1d
+			// or fixm@31d) refuses reclaim even when fields carry noise marks.
+			if cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, unmaskedN, unmaskedDiffs, opts, dynamicBindingSnapshot{}, markedFieldChecker{}); ok && cand.hasClockMismatch {
+				continue
+			}
+			// Build set of unmarked body diffs so we enforce stricter rules on
+			// unmarked diffs while STILL rejecting sensitive/secret/fixed-date
+			// diffs on noise-marked body fields.
+			unmarkedSet := make(map[string]struct{})
+			for _, bf := range k.bodyDiffs(m.Spec.HTTPReq, input) {
+				unmarkedSet[bf.diff.Path] = struct{}{}
+			}
+			if !reclaimBodyDiffsAllowed(ctx, input, livePath, liveRawQuery, liveQuery, m, unmaskedN, unmaskedDiffs, unmarkedSet, opts) {
+				continue
+			}
+		}
+		sc := wordScoreForMock(&liveSkel, m, nil)
+		if sc.compared == 0 || sc.diffs > 0 {
+			continue
+		}
+		matching = append(matching, m)
+	}
+	if len(matching) == 0 {
+		return nil
+	}
+	sort.SliceStable(matching, func(i, j int) bool {
+		return recordedBefore(matching[i], matching[j])
+	})
+	for _, best := range matching {
+		if !st.claimReclaimOnce(best.Name) {
+			continue
+		}
+		if h.Logger != nil {
+			pairs := h.headerPreferencePairsFor(mockDb)
+			route := noticeRouteKey(input, best)
+			if pairs != nil && pairs.EmitNoticeOnce("word_reclaim:"+route) {
+				h.Logger.Info("http: served own recording once after an earlier call with different words claimed it",
+					zap.String("route", route),
+					zap.String("mock", best.Name))
+			}
+		}
+		cp := *best
+		return &cp
+	}
+	return nil
+}
+
+func looksLikeReclaimJWT(s string) bool {
+	return len(s) >= 20 && strings.HasPrefix(s, "eyJ") && strings.Count(s, ".") == 2
+}
+
+func reclaimBodyDiffsAllowed(
+	ctx context.Context,
+	input *req,
+	livePath, liveRawQuery string,
+	liveQuery url.Values,
+	m *models.Mock,
+	unmaskedN strictNoise,
+	unmaskedDiffs []strictField,
+	unmarkedSet map[string]struct{},
+	opts dynamicval.Options,
+) bool {
+	for _, f := range unmaskedDiffs {
+		if f.clock || f.pattern != nil || f.why != "" {
+			return false
+		}
+		// Non-body diffs (already validated against n in strictHeadDiff above):
+		// allow only non-WHO headers; never reclaim across path/query/method diffs.
+		if !strings.HasPrefix(f.diff.Path, "body.") {
+			if strings.HasPrefix(f.diff.Path, "header.") {
+				hk := strings.ToLower(strings.TrimPrefix(f.diff.Path, "header."))
+				if isWordReclaimWHOHeader(hk) || mismatch.IsSensitiveKey(hk) {
+					return false
+				}
+				continue
+			}
+			return false
+		}
+		if f.diff.Kind != models.DiffKindValueChanged {
+			return false
+		}
+		bare := strings.TrimPrefix(f.diff.Path, "body.")
+		recVal := strings.Trim(strings.TrimSpace(f.diff.Expected), "\"")
+		liveVal := strings.Trim(strings.TrimSpace(f.diff.Actual), "\"")
+		if isOutsideWriteProtectedBodyKey(bare) || mismatch.IsSensitiveKey(bare) {
+			return false
+		}
+		if mismatch.LooksLikeSecretValue(recVal) || mismatch.LooksLikeSecretValue(liveVal) ||
+			looksLikeReclaimJWT(recVal) || looksLikeReclaimJWT(liveVal) {
+			return false
+		}
+		// Fixed-date / timestamp mismatch must ALWAYS be rejected (even when
+		// the field is noise-marked or paired with other differing fields).
+		if isDateOrTimestampLikePair(recVal, liveVal) {
+			cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, unmaskedN, []strictField{f}, opts, dynamicBindingSnapshot{}, markedFieldChecker{})
+			if !ok || cand.hasClockMismatch {
+				return false
+			}
+			continue
+		}
+		// Check for embedded differing fixed timestamps or dates inside text fields.
+		checkEmbeddedTokens := func(re *regexp.Regexp) bool {
+			recToks := re.FindAllString(recVal, -1)
+			liveToks := re.FindAllString(liveVal, -1)
+			if len(recToks) == 0 && len(liveToks) == 0 {
+				return true
+			}
+			if len(recToks) != len(liveToks) {
+				return false
+			}
+			for i := range recToks {
+				if recToks[i] != liveToks[i] {
+					v, _, _ := dynamicval.MatchFieldValueVerdict(bare, recToks[i], liveToks[i], opts)
+					if v != dynamicval.VerdictAppMinted {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		if !checkEmbeddedTokens(wordMaskTimestampRE) || !checkEmbeddedTokens(wordMaskDateRE) {
+			return false
+		}
+		_, isUnmarked := unmarkedSet[f.diff.Path]
+		lm := maskTextNumbersCodesTimes(liveVal)
+		rm := maskTextNumbersCodesTimes(recVal)
+		if hasRealWordSkeleton(lm) && hasRealWordSkeleton(rm) && lm == rm {
+			if isUnmarked {
+				v, _, _ := dynamicval.MatchFieldValueVerdict(bare, recVal, liveVal, opts)
+				if v == dynamicval.VerdictDifferent {
+					return false
+				}
+			}
+			continue
+		}
+		if !isUnmarked {
+			// Noise-marked non-word scalar (already cleared of secrets, JWTs,
+			// protected/sensitive keys, and fixed-date mismatches above).
+			continue
+		}
+		// Unmarked non-word leaf: must be recognized by dynamicval with the
+		// real field name and without clearing opts.IndexIncomplete.
+		v, _, _ := dynamicval.MatchFieldValueVerdict(bare, recVal, liveVal, opts)
+		if v != dynamicval.VerdictAppMinted {
+			return false
+		}
+	}
+	return true
+}
+
+func isWordReclaimWHOHeader(lowerKey string) bool {
+	return isOutsideWriteTenantOrUserHeader(lowerKey) || isOutsideWriteCredentialHeader(lowerKey)
+}
+
+func wordReclaimWHOHeadersEqual(input *req, m *models.Mock, n strictNoise) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	recHdr := make(map[string]string, len(m.Spec.HTTPReq.Header))
+	for k, v := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(k)
+		if !isWordReclaimWHOHeader(lk) {
+			continue
+		}
+		if n.header[lk] && !isOutsideWriteCredentialHeader(lk) {
+			continue
+		}
+		recHdr[lk] = strings.TrimSpace(v)
+	}
+	liveHdr := make(map[string]string, len(input.header))
+	for k, vs := range input.header {
+		lk := strings.ToLower(k)
+		if !isWordReclaimWHOHeader(lk) {
+			continue
+		}
+		if n.header[lk] && !isOutsideWriteCredentialHeader(lk) {
+			continue
+		}
+		liveHdr[lk] = strings.TrimSpace(strings.Join(vs, ","))
+	}
+	if len(recHdr) != len(liveHdr) {
+		return false
+	}
+	for k, rv := range recHdr {
+		if lv, ok := liveHdr[k]; !ok || lv != rv {
+			return false
+		}
+	}
+	return true
+}

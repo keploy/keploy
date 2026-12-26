@@ -555,31 +555,59 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				}
 			}
 		}
+		var consumedEq *models.Mock
 		if !knownNoConsumed {
-			if h.hasConsumedExactMatch(ctx, input, live, mockDb, sieve, exactN, func(cm *models.Mock) bool {
+			consumedEq = h.findConsumedExactMatch(ctx, input, live, mockDb, sieve, exactN, func(cm *models.Mock) bool {
 				return cm.Spec.HTTPResp != nil && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
-			}) {
-				// For a repeated equal write, before refusing check whether
-				// an unused own recording of the same call differs only by
-				// app-made values (new timestamp, UUID, token). Unclear or
-				// different recordings stay unspent and the write is refused.
-				if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
-					dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true, nil)
-					if dynErr != nil {
-						return nil, nil, false, dynErr
-					}
-					if dynRetry {
-						return nil, nil, true, nil
-					}
-					if dynAnswered != nil {
-						return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
-					}
-					if dynServed != nil {
-						return dynServed, nil, false, nil
+			})
+		}
+		if consumedEq == nil && input.method != "GET" && input.method != "HEAD" && hasLiveKey && requestHasClockDateOrTime(input) {
+			consumedEq = bindingStore.lookupExactWrite(testStamp, liveKey, hasLiveKey)
+		}
+		if consumedEq != nil {
+			// For a repeated equal write, before refusing check whether
+			// an unused own recording of the same call differs only by
+			// app-made values (new timestamp, UUID, token). Pass consumedEq
+			// so prevRepeatDateConflicts prevents a repeated write of one
+			// calendar day from stealing another day's recording.
+			if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
+				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true, consumedEq, nil)
+				if dynErr != nil {
+					return nil, nil, false, dynErr
+				}
+				if dynRetry {
+					return nil, nil, true, nil
+				}
+				if dynAnswered != nil {
+					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
+				}
+				if dynServed != nil {
+					return dynServed, nil, false, nil
+				}
+			}
+			if len(markedExactFits) > 0 {
+				var nonConflicting []*models.Mock
+				for _, m := range markedExactFits {
+					if !prevRepeatDateConflicts(consumedEq, m) {
+						nonConflicting = append(nonConflicting, m)
 					}
 				}
-				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+				if len(nonConflicting) > 0 {
+					served, answered, retry, err := h.strictServeFits(ctx, input, live, nonConflicting, ownedBy(ctx), mockDb, n, statefulMocks)
+					if answered != nil {
+						return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+					}
+					if served != nil || retry || err != nil {
+						return served, nil, retry, err
+					}
+				}
+				if !isDryMatch(ctx) && !n.noiseStrict {
+					if reclaimed := h.strictReclaimWordStolenMock(ctx, input, live, ownedBy(ctx), mockDb, n); reclaimed != nil {
+						return reclaimed, nil, false, nil
+					}
+				}
 			}
+			return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 		}
 		// Door order: an exact background/start-up recording (when not already
 		// included in pool) also beats look-alike stages; return miss so
@@ -669,6 +697,11 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				return served, nil, retry, err
 			}
 		}
+		if !isDryMatch(ctx) && !n.noiseStrict {
+			if reclaimed := h.strictReclaimWordStolenMock(ctx, input, live, ownedBy(ctx), mockDb, n); reclaimed != nil {
+				return reclaimed, nil, false, nil
+			}
+		}
 		// A miss: if strictFitsAndNear already found a route-matching nearest
 		// recording, reuse it instead of running strictDiff a second time over
 		// every route candidate; otherwise run strictClosest (which stops at
@@ -702,6 +735,43 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		diag = &matchDiag{phase: phase, candidates: len(comparedPool), pool: comparedPool, live: &live, closest: closest, differs: closestDiffs}
 		if closest != nil && routeMatched {
 			diag.schemaMatched = []*models.Mock{closest}
+		}
+		return nil, diag, false, nil
+	}
+	origFits := fits
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, ownedBy(ctx), mockDb)
+	if len(fits) == 0 {
+		diag := &matchDiag{
+			phase:         models.MatchPhaseStrict,
+			candidates:    len(comparedPool),
+			pool:          comparedPool,
+			live:          &live,
+			closest:       origFits[0],
+			schemaMatched: []*models.Mock{origFits[0]},
+		}
+		return nil, diag, false, nil
+	}
+	fits, wallHeaders, _ := h.filterLoginWallFits(ctx, input, live, fits, ownedBy(ctx), mockDb, n)
+	if len(fits) == 0 && len(wallHeaders) > 0 {
+		reason := models.FormatLoginWallRefusalReason(wallHeaders)
+		wallDiffs := make([]strictField, 0, len(wallHeaders))
+		for _, hdr := range wallHeaders {
+			wallDiffs = append(wallDiffs, strictField{
+				diff: models.MockFieldDiff{
+					Path: "header." + hdr,
+					Kind: models.DiffKindValueChanged,
+				},
+				why: reason,
+			})
+		}
+		diag := &matchDiag{
+			phase:         models.MatchPhaseStrict,
+			candidates:    len(comparedPool),
+			pool:          comparedPool,
+			live:          &live,
+			closest:       origFits[0],
+			differs:       wallDiffs,
+			schemaMatched: []*models.Mock{origFits[0]},
 		}
 		return nil, diag, false, nil
 	}
@@ -759,6 +829,14 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 			}
 		}
 	}
+	fits = filterOutsideToInsideClockFits(ctx, input, fits, own, mockDb)
+	if len(fits) == 0 {
+		return nil, nil, false, nil
+	}
+	fits, wallHeaders, loginTier := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	if len(fits) == 0 && len(wallHeaders) > 0 {
+		return nil, nil, false, nil
+	}
 	var rollbackHeader func()
 	var emitHeaderNotice func(*models.Mock)
 	if uniformPlain && len(fits) > 1 {
@@ -766,17 +844,20 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	} else {
 		fits, rollbackHeader, emitHeaderNotice = h.rankFitsWithLoginPolicy(input, live, fits, own, mockDb, n)
 	}
+	if !uniformPlain && !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 {
+		fits = narrowFitsByWordSkeleton(ctx, input, live, n, fits, nil, nil)
+	}
 	// Own-test repeat BEFORE startup band, cross-host, or another known login:
 	// when every remaining unused fit belongs to another host, another known
-	// login, or the non-owned startup/session band (own != nil && !own(fits[0])),
-	// never steal it for a repeated READ (GET/HEAD) in default strict mode when
-	// this test already answered an exact non-message-delivery recording of
-	// this login and host.
+	// login (NOT an approved in-test/sequential renewal), or the non-owned
+	// startup/session band (own != nil && !own(fits[0])), never steal it for a
+	// repeated READ (GET/HEAD) in default strict mode when this test already
+	// answered an exact non-message-delivery recording of this login and host.
 	if len(fits) > 0 && (input.method == http.MethodGet || input.method == http.MethodHead) {
 		fitsSameHost := sameDestination(live, recordedDestination(fits[0]))
 		fitsOwned := own == nil || own(fits[0])
 		fitsLoginCls, _, _ := classifyLoginForMock(input, fits[0], n)
-		fitsOtherLogin := fitsLoginCls == loginOtherKnown
+		fitsOtherLogin := fitsLoginCls == loginOtherKnown && loginTier != models.LoginReadTierOwnRenewal
 		if !fitsSameHost || fitsOtherLogin || (!provenswitch.On() && !fitsOwned) {
 			if h.hasConsumedExactMatch(ctx, input, live, mockDb, newStrictSieve(input, n), n, func(cm *models.Mock) bool {
 				if cm.Spec.HTTPResp == nil || models.IsMessageDelivery(cm) {
@@ -951,7 +1032,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) && !mockHasDifferingLoginHeader(input, picked, n) {
 		// Restore exact-only repeat for per-test stateful READ recordings
 		// (ConsumeCursorSaturate && StatesLifetime && !IsMessageDelivery),
 		// never for writes (POST/PUT/PATCH/DELETE) or message deliveries,
@@ -986,8 +1067,23 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	if commit != nil {
 		commit()
 	}
+	if picked != nil && picked.TestModeInfo.Lifetime == models.LifetimePerTest && picked.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+		if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
+			mk := "http-login-served:" + picked.Name
+			if cs.MockCursorIndex(mk, 2) == 0 {
+				cs.AdvanceMockCursor(mk, 0, 2)
+			}
+		}
+	}
 	if st := servedInReplayFor(mockDb); st != nil {
 		st.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
+		st.recordWordClaim(picked, input.body)
+	}
+	if served != nil && input.method != http.MethodGet && input.method != http.MethodHead && requestHasClockDateOrTime(input) {
+		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {
+			lk, hasLK := liveCallRepeatKey(input, live)
+			bindingStore.recordExactWrite(testStamp, lk, hasLK, picked)
+		}
 	}
 	if !uniformPlain && served != nil && (input.method == http.MethodGet || input.method == http.MethodHead) &&
 		input.url != nil && (input.url.RawQuery != "" || len(input.body) > 0) {
@@ -1019,15 +1115,19 @@ func hasExactLoginMatch(input *req, m *models.Mock) bool {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return true
 	}
+	liveH := buildLiveHeaderLower(input.header)
+	recH := make(map[string]string, len(m.Spec.HTTPReq.Header))
 	for hk, rv := range m.Spec.HTTPReq.Header {
-		if !models.IsRequestLoginHeader(strings.ToLower(hk)) {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) {
 			continue
 		}
-		if headerValueCI(input.header, hk) != rv {
-			return false
-		}
+		recH[lk] = rv
 	}
-	return true
+	if len(recH) == 0 {
+		return true
+	}
+	return models.SameLoginHeaders(liveH, recH, nil, nil)
 }
 
 func headerValueCI(h http.Header, key string) string {
@@ -1254,25 +1354,37 @@ func sameLoginHeaderValues(a, b *models.Mock, n strictNoise) bool {
 	if a == b {
 		return true
 	}
+	if a == nil || b == nil || a.Spec.HTTPReq == nil || b.Spec.HTTPReq == nil {
+		return false
+	}
 	ka := newStrictKnown(a, n, nil)
 	kb := newStrictKnown(b, n, nil)
-	for _, name := range models.RequestLoginHeaders {
-		if n.header[name] || len(n.headerPats[name]) > 0 {
+	recA := make(map[string]string, 4)
+	for hk, rv := range a.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) || n.header[lk] || len(n.headerPats[lk]) > 0 {
 			continue
 		}
-		va, oka := recordedLoginHeaderValue(a, name)
-		vb, okb := recordedLoginHeaderValue(b, name)
-		if oka && isLoginHeaderExempt(a, ka, name, va, n) {
-			oka = false
+		if isLoginHeaderExempt(a, ka, lk, rv, n) {
+			continue
 		}
-		if okb && isLoginHeaderExempt(b, kb, name, vb, n) {
-			okb = false
-		}
-		if oka != okb || (oka && va != vb) {
-			return false
-		}
+		recA[lk] = rv
 	}
-	return true
+	recB := make(map[string]string, 4)
+	for hk, rv := range b.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) || n.header[lk] || len(n.headerPats[lk]) > 0 {
+			continue
+		}
+		if isLoginHeaderExempt(b, kb, lk, rv, n) {
+			continue
+		}
+		recB[lk] = rv
+	}
+	if len(recA) == 0 && len(recB) == 0 {
+		return true
+	}
+	return models.SameLoginHeaders(recA, recB, nil, nil)
 }
 
 // rankLoginHeaderFits delegates to the shared pkg/models header-ranking rule

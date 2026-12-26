@@ -375,3 +375,51 @@ func TestHTTPMarkedBodyFieldDiffNoticeLongTextOnly(t *testing.T) {
 		t.Fatalf("non-exact door with marked long prompt + certain UUID must emit body.prompt notice, got %+v", doorDB.recorded)
 	}
 }
+
+func TestHTTPUncertainAnswer_RepeatReadNextUnusedEmitsNotice(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	u1, _ := url.Parse("http://api.example.com/items?cursor=opaque_tok_aaaa111122223333")
+	u2, _ := url.Parse("http://api.example.com/items?cursor=opaque_tok_bbbb444455556666")
+	m1 := makeHTTPUnitMock("repeat-read-1", nethttp.MethodGet, u1.String(),
+		map[string]string{"Host": "api.example.com"}, "", models.LifetimePerTest, recAt)
+	m1.TestModeInfo.Consume = models.ConsumeCursorSaturate
+	m1.Spec.HTTPResp = &models.HTTPResp{StatusCode: 200, Body: `{"step":1}`}
+
+	m2 := makeHTTPUnitMock("repeat-read-2", nethttp.MethodGet, u1.String(),
+		map[string]string{"Host": "api.example.com"}, "", models.LifetimePerTest, recAt.Add(time.Second))
+	m2.TestModeInfo.Consume = models.ConsumeCursorSaturate
+	m2.Spec.HTTPResp = &models.HTTPResp{StatusCode: 200, Body: `{"step":2}`}
+
+	db := newRecordingUncertainMockDb()
+	h := &HTTP{Logger: zap.NewNop()}
+	n := h.newStrictNoise(nil, nil, nil)
+
+	liveReq := &req{
+		method: nethttp.MethodGet,
+		url:    u2,
+		header: nethttp.Header{"Host": {"api.example.com"}},
+	}
+	liveDest := liveDestination(context.Background(), liveReq)
+
+	// Call 1 serves repeat-read-1 via dynamicval (recording live served read + unclear notice).
+	s1, _, _, err1 := h.strictServeKnown(context.Background(), liveReq, []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, db, n, true, false, false, true)
+	if err1 != nil || s1 == nil || s1.Name != "repeat-read-1" {
+		t.Fatalf("call 1: got served=%v err=%v, want repeat-read-1", s1, err1)
+	}
+	if len(db.recorded) == 0 {
+		t.Fatalf("call 1 expected uncertain notice, got none")
+	}
+	db.recorded = nil
+
+	// Call 2 repeats the same live read while repeat-read-2 is still unused:
+	// takes the strict.go:543 app-made repeat-read branch and must emit an
+	// uncertain-answer notice for repeat-read-2.
+	s2, _, _, err2 := h.strictServeKnown(context.Background(), liveReq, []*models.Mock{m2}, []*models.Mock{m2}, db, n, true, false, false, true)
+	if err2 != nil || s2 == nil || s2.Name != "repeat-read-2" {
+		t.Fatalf("call 2: got served=%v err=%v, want repeat-read-2", s2, err2)
+	}
+	if len(db.recorded) != 1 || db.recorded[0].MockName != "repeat-read-2" {
+		t.Fatalf("repeat-read nextUnused branch (strict.go:543) must emit 1 notice for repeat-read-2, got %+v", db.recorded)
+	}
+	_ = liveDest
+}

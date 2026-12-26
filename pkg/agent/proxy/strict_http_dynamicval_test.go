@@ -3879,28 +3879,31 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		h := httpint.New(zap.NewNop()).(*httpint.HTTP)
 		u1 := "11111111-1111-4111-8111-000000000101"
 		v1 := "22222222-2222-4222-8222-000000000202"
-		mPut := makeDynHTTPMock("s3-dated-put", http.MethodPut, "s3.local", "/bucket/uploads/2026/12/24/"+u1+".png", "application/octet-stream", "png-data", `{"stored":true}`, t1Start)
-		mList := makeDynHTTPMock("s3-dated-list", http.MethodGet, "s3.local", "/bucket?list-type=2&prefix=logs%2F2026%2F12%2F24%2F", "", "", `{"keys":["a"]}`, t1Start.Add(time.Millisecond))
-		mInv := makeDynHTTPMock("inv-ym", http.MethodGet, "inv.local", "/invoices/2026/12/summary", "", "", `{"total":42}`, t1Start.Add(2*time.Millisecond))
-		mBodyURL := makeDynHTTPMock("body-dated-url", http.MethodPost, "api.local", "/v1/notify", "application/json", `{"asset":"https://s3.local/uploads/2026/12/24/`+u1+`.png"}`, `{"notified":true}`, t1Start.Add(3*time.Millisecond))
-		mUserNum := makeDynHTTPMock("user-num", http.MethodGet, "api.local", "/v1/users/24", "", "", `{"id":24}`, t1Start.Add(4*time.Millisecond))
+		recDayStart := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+		recDayEnd := recDayStart.Add(2 * time.Minute)
+		replayDayNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		mPut := makeDynHTTPMock("s3-dated-put", http.MethodPut, "s3.local", "/bucket/uploads/2026/12/24/"+u1+".png", "application/octet-stream", "png-data", `{"stored":true}`, recDayStart)
+		mList := makeDynHTTPMock("s3-dated-list", http.MethodGet, "s3.local", "/bucket?list-type=2&prefix=logs%2F2026%2F12%2F24%2F", "", "", `{"keys":["a"]}`, recDayStart.Add(time.Millisecond))
+		mInv := makeDynHTTPMock("inv-ym", http.MethodGet, "inv.local", "/invoices/2026/12/summary", "", "", `{"total":42}`, recDayStart.Add(2*time.Millisecond))
+		mBodyURL := makeDynHTTPMock("body-dated-url", http.MethodPost, "api.local", "/v1/notify", "application/json", `{"asset":"https://s3.local/uploads/2026/12/24/`+u1+`.png"}`, `{"notified":true}`, recDayStart.Add(3*time.Millisecond))
+		mUserNum := makeDynHTTPMock("user-num", http.MethodGet, "api.local", "/v1/users/24", "", "", `{"id":24}`, recDayStart.Add(4*time.Millisecond))
 
 		mStartupTok := makeDynHTTPMock("startup-oauth", http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
-			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"tok-1"}`, t1Start.Add(-5*time.Second))
+			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"tok-1"}`, recDayStart.Add(-5*time.Second))
 		mStartupTok.TestModeInfo.Lifetime = models.LifetimeSession
 		mStartupTok.TestModeInfo.Consume = models.ConsumeCursorSaturate
 		mStartupTok.TestModeInfo.LifetimeDerived = true
 		mStartupTok.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
 
 		mStartupTok2 := makeDynHTTPMock("startup-oauth-2", http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
-			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"tok-2"}`, t1Start.Add(-4*time.Second))
+			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"tok-2"}`, recDayStart.Add(-4*time.Second))
 		mStartupTok2.TestModeInfo.Lifetime = models.LifetimeSession
 		mStartupTok2.TestModeInfo.Consume = models.ConsumeCursorSaturate
 		mStartupTok2.TestModeInfo.LifetimeDerived = true
 		mStartupTok2.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
 
 		mStartupTok3 := makeDynHTTPMock("startup-oauth-3", http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
-			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"tok-3"}`, t1Start.Add(-3*time.Second))
+			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"tok-3"}`, recDayStart.Add(-3*time.Second))
 		mStartupTok3.TestModeInfo.Lifetime = models.LifetimeSession
 		mStartupTok3.TestModeInfo.Consume = models.ConsumeCursorSaturate
 		mStartupTok3.TestModeInfo.LifetimeDerived = true
@@ -3908,7 +3911,8 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		mm.SetExactMatching(true)
-		mm.SetMocksWithWindow([]*models.Mock{mPut, mList, mInv, mBodyURL, mUserNum}, []*models.Mock{mStartupTok, mStartupTok2, mStartupTok3}, t1Start, t1End)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return replayDayNow, true })
+		mm.SetMocksWithWindow([]*models.Mock{mPut, mList, mInv, mBodyURL, mUserNum}, []*models.Mock{mStartupTok, mStartupTok2, mStartupTok3}, recDayStart, recDayEnd)
 		defer mm.Close()
 
 		// 1) YYYY/MM/DD path folder + fresh UUID filename.
