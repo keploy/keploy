@@ -131,6 +131,9 @@ func (a *Agent) beginScopeAt(ctx context.Context, name string, pid int, at time.
 		// succeeded, so a call checked against the previous pool binds
 		// nothing in it; a begin that fails narrowed nothing and begins none.
 		beginVariables := func() {
+			if !a.isSuiteScope(name, pid) {
+				a.noteTestBegun()
+			}
 			if provenswitch.On() {
 				a.ResetVariables()
 			}
@@ -144,6 +147,9 @@ func (a *Agent) beginScopeAt(ctx context.Context, name string, pid int, at time.
 			// alone use ServeExactBackground.
 			if err := a.serveTestExactly(ctx, name); err != nil {
 				return a.refuseBegin(ctx, name, pid, at, took, err)
+			}
+			if !a.isSuiteScope(name, pid) {
+				a.noteTestBegun()
 			}
 			return nil
 		}
@@ -662,6 +668,22 @@ type scopeMeta struct {
 	// worker that began the test (ProvenBegin), which its window carries
 	// (models.ScopeWindow.Instance): 0 in a run of one worker.
 	instance uint32
+}
+
+func (a *Agent) isSuiteScope(name string, pid int) bool {
+	a.scopeMu.Lock()
+	meta := a.scopeMeta[scopeKey{pid: uint32(pid), name: name}]
+	a.scopeMu.Unlock()
+	return meta.suite
+}
+
+func (a *Agent) noteTestBegun() {
+	if a == nil || a.Proxy == nil {
+		return
+	}
+	if n, ok := a.Proxy.(interface{ NoteTestBegun() }); ok {
+		n.NoteTestBegun()
+	}
 }
 
 func (a *Agent) NoteScope(name string, pid int, dir string, suite bool) {

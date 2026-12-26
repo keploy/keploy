@@ -325,6 +325,36 @@ func (p *Proxy) setScopedSuiteOnManagers(on bool) {
 	s.mu.RUnlock()
 }
 
+func (p *Proxy) setTestBegunOnManagers(on bool) {
+	apply := func(m *MockManager) {
+		if m == nil {
+			return
+		}
+		if on {
+			m.NoteTestBegun()
+		} else {
+			m.clearTestBegun()
+		}
+	}
+	apply(p.getMockManager())
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		apply(wm)
+	}
+	s.mu.RUnlock()
+}
+
+// NoteTestBegun records that a non-suite test has begun in the current set
+// on the proxy and its mock managers.
+func (p *Proxy) NoteTestBegun() {
+	if p == nil {
+		return
+	}
+	p.anyTestBegun.Store(true)
+	p.setTestBegunOnManagers(true)
+}
+
 func (p *Proxy) clearWorkerPIIRelaxedOnManagers(scope string) {
 	if scope == "" {
 		return
