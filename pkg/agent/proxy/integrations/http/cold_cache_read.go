@@ -640,41 +640,41 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 		built.byFP[fp] = append(built.byFP[fp], m.Name)
 	}
 
-	// Prefer RangeAllRecordedSet first because it covers the complete staged
-	// test set across resident filtered/unfiltered and on-disk stores (including
-	// hybrid lax mode where filtered is resident and unfiltered is on disk).
-	wholeAll, allErr := integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+	// Prefer RangeRecordedSet(models.HTTP) first so non-HTTP protocols
+	// (Postgres, MySQL, Redis, Mongo, Kafka, gRPC) are never decoded from disk
+	// to build the HTTP exact index; fall back to RangeAllRecordedSet only when
+	// the store has no per-kind ranger (e.g. legacy stores or test stubs).
+	whole, rangeErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
 		m, err := load()
 		if err != nil {
 			built.readErr = err
 			return false
 		}
-		if m != nil && m.Kind == models.HTTP {
-			addMock(name, m, false)
-		}
+		addMock(name, m, false)
 		return true
 	})
-	if allErr != nil && built.readErr == nil {
-		built.allRangeErr = allErr
+	if rangeErr != nil && built.readErr == nil {
+		built.readErr = rangeErr
 	}
-	if wholeAll && built.readErr == nil && built.allRangeErr == nil {
+	if whole && built.readErr == nil {
 		built.coversDisk = true
 	} else if built.readErr == nil {
-		whole, rangeErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+		wholeAll, allErr := integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
 			m, err := load()
 			if err != nil {
 				built.readErr = err
 				return false
 			}
-			addMock(name, m, false)
+			if m != nil && m.Kind == models.HTTP {
+				addMock(name, m, false)
+			}
 			return true
 		})
-		if rangeErr != nil {
-			built.readErr = rangeErr
+		if allErr != nil && built.readErr == nil {
+			built.allRangeErr = allErr
 		}
-		if whole && built.readErr == nil {
+		if wholeAll && built.readErr == nil && built.allRangeErr == nil {
 			built.coversDisk = true
-			built.allRangeErr = nil
 		} else if built.readErr == nil {
 			if sg, okSG := integrations.StagingGenerationOf(base, models.HTTP); okSG {
 				built.stageGen = sg
@@ -939,6 +939,22 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 						}
 					}
 				}
+			} else if len(n.url) == 0 {
+				// Even when the live request could not be fingerprinted, exit
+				// O(1) when the complete HTTP snapshot has no recording on this
+				// method+path at all.
+				if _, snap, ok := h.getOrBuildExactSetSnapshotForNoise(mockDb, n, noiseKey); ok && snap != nil {
+					isRead := input.method == http.MethodGet || input.method == http.MethodHead
+					if snap.readErr != nil || (isRead && snap.allRangeErr != nil) {
+						return true
+					}
+					if snap.coversDisk {
+						normKey := input.method + "\x00" + normalizeExactPath(input.url.Path)
+						if _, exists := snap.byRoutePath[normKey]; !exists {
+							return false
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1083,6 +1099,25 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 	}
 
 	if len(wantNames) == 0 || len(remaining) > 0 {
+		// Prefer RangeRecordedSet(models.HTTP) first so non-HTTP protocols are
+		// never decoded from disk; fall back to RangeAllRecordedSet only when
+		// the store has no per-kind ranger.
+		found, whole, failClosed := verifyViaRange(func(visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
+			return integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
+		}, "RangeRecordedSet")
+		if ctx.Err() != nil {
+			return false
+		}
+		if found || failClosed {
+			return true
+		}
+		if len(wantNames) > 0 && len(remaining) == 0 {
+			return false
+		}
+		if whole {
+			return false
+		}
+
 		isRead := input.method == http.MethodGet || input.method == http.MethodHead
 		var allLoadFailed bool
 		foundAll, wholeAll, allRangeFailed := func() (found, whole, rangeErr bool) {
@@ -1135,23 +1170,7 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 		if len(wantNames) > 0 && len(remaining) == 0 {
 			return false
 		}
-		if !wholeAll || allRangeFailed || len(remaining) > 0 {
-			found, whole, failClosed := verifyViaRange(func(visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
-				return integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
-			}, "RangeRecordedSet")
-			if ctx.Err() != nil {
-				return false
-			}
-			if found || failClosed {
-				return true
-			}
-			if len(wantNames) > 0 && len(remaining) == 0 {
-				return false
-			}
-			if whole {
-				return false
-			}
-		} else {
+		if wholeAll && !allRangeFailed {
 			return false
 		}
 	}

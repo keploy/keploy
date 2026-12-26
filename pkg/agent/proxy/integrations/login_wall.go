@@ -22,9 +22,17 @@ type loginWallCacheKey struct {
 	sched *models.WindowSchedule
 }
 
+type loginWallBuild struct {
+	done    chan struct{}
+	idx     *models.LoginWallIndex
+	noCache bool
+}
+
 type loginWallCache struct {
-	mu      sync.Mutex
-	entries map[loginWallCacheKey]*models.LoginWallIndex
+	mu       sync.Mutex
+	entries  map[loginWallCacheKey]*models.LoginWallIndex
+	inflight map[loginWallCacheKey]*loginWallBuild
+	hooked   bool
 }
 
 func (c *loginWallCache) reset() {
@@ -33,27 +41,65 @@ func (c *loginWallCache) reset() {
 	c.mu.Unlock()
 }
 
-func (c *loginWallCache) get(k loginWallCacheKey) (*models.LoginWallIndex, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.entries == nil {
-		return nil, false
+func (c *loginWallCache) resetIfGenMoved(root MockMemDb) {
+	if root != nil {
+		if curGen, ok := RecordedSetGenOf(root); ok && curGen != 0 && KeptGeneration(curGen) {
+			c.mu.Lock()
+			for k := range c.entries {
+				if k.gen != curGen {
+					delete(c.entries, k)
+				}
+			}
+			c.mu.Unlock()
+			return
+		}
 	}
-	idx, ok := c.entries[k]
-	return idx, ok
+	c.reset()
 }
 
-func (c *loginWallCache) set(k loginWallCacheKey, idx *models.LoginWallIndex) {
+func (c *loginWallCache) getOrStartBuild(k loginWallCacheKey) (cached *models.LoginWallIndex, wait *loginWallBuild, owned *loginWallBuild) {
 	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[loginWallCacheKey]*models.LoginWallIndex, 4)
+	defer c.mu.Unlock()
+	if c.entries != nil {
+		if idx, ok := c.entries[k]; ok {
+			return idx, nil, nil
+		}
 	}
-	// Keep cache bounded per set (drop older generations/schedules).
-	if len(c.entries) >= 8 {
-		clear(c.entries)
+	if c.inflight != nil {
+		if b, ok := c.inflight[k]; ok {
+			return nil, b, nil
+		}
+	} else {
+		c.inflight = make(map[loginWallCacheKey]*loginWallBuild, 2)
 	}
-	c.entries[k] = idx
+	b := &loginWallBuild{done: make(chan struct{})}
+	c.inflight[k] = b
+	return nil, nil, b
+}
+
+func (c *loginWallCache) finishBuild(k loginWallCacheKey, b *loginWallBuild, idx *models.LoginWallIndex, store, noCache bool) (needHook bool) {
+	c.mu.Lock()
+	if store && idx != nil {
+		if c.entries == nil {
+			c.entries = make(map[loginWallCacheKey]*models.LoginWallIndex, 4)
+		}
+		if len(c.entries) >= 8 {
+			clear(c.entries)
+		}
+		c.entries[k] = idx
+		if !c.hooked {
+			c.hooked = true
+			needHook = true
+		}
+	}
+	if c.inflight != nil && c.inflight[k] == b {
+		delete(c.inflight, k)
+	}
+	b.idx = idx
+	b.noCache = noCache
+	close(b.done)
 	c.mu.Unlock()
+	return needHook
 }
 
 type rootMockMemDbReader interface {
@@ -1096,31 +1142,44 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 	}
 	cache := loginWallCacheFor(db)
 	cacheKey := loginWallCacheKey{kind: kind, gen: gen, sched: sched}
+	var ownedBuild *loginWallBuild
 	if cache != nil && hasGen && KeptGeneration(gen) {
-		if cached, ok := cache.get(cacheKey); ok {
-			return cached
+		for {
+			cached, wait, owned := cache.getOrStartBuild(cacheKey)
+			if cached != nil {
+				return cached
+			}
+			if wait != nil {
+				<-wait.done
+				if wait.idx != nil {
+					return wait.idx
+				}
+				if wait.noCache {
+					break
+				}
+				continue
+			}
+			ownedBuild = owned
+			break
 		}
+	}
+
+	buildFinished := false
+	if ownedBuild != nil {
+		defer func() {
+			if !buildFinished {
+				cache.finishBuild(cacheKey, ownedBuild, nil, false, true)
+			}
+		}()
 	}
 
 	idx := models.NewLoginWallIndex(sched)
 	var issuers map[string]string
 	whole := false
 
-	// Prefer RangeAllRecordedSet (covers both resident and disk-spilled sets).
-	tryAll := func(target MockMemDb) bool {
-		if target == nil {
-			return false
-		}
-		ok, err := RangeAllRecordedSet(target, func(_ string, load func() (*models.Mock, error)) bool {
-			mk, lerr := load()
-			if lerr != nil || mk == nil || mk.Kind != kind {
-				return true
-			}
-			addMockToLoginWallIndex(idx, &issuers, mk, kind)
-			return true
-		})
-		return err == nil && ok
-	}
+	// Prefer RangeRecordedSet(kind) first so non-matching protocol recordings
+	// are never decoded from disk; fall back to RangeAllRecordedSet only when
+	// no per-kind ranger is wired.
 	tryKind := func(target MockMemDb) bool {
 		if target == nil {
 			return false
@@ -1135,14 +1194,32 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 		})
 		return err == nil && ok
 	}
+	tryAll := func(target MockMemDb) bool {
+		if target == nil {
+			return false
+		}
+		ok, err := RangeAllRecordedSet(target, func(_ string, load func() (*models.Mock, error)) bool {
+			mk, lerr := load()
+			if lerr != nil || mk == nil || mk.Kind != kind {
+				return true
+			}
+			addMockToLoginWallIndex(idx, &issuers, mk, kind)
+			return true
+		})
+		return err == nil && ok
+	}
 
-	if tryAll(db) || (root != db && tryAll(root)) {
+	if tryKind(db) || (root != db && tryKind(root)) {
 		whole = true
-	} else if tryKind(db) || (root != db && tryKind(root)) {
+	} else if tryAll(db) || (root != db && tryAll(root)) {
 		whole = true
 	}
 
 	if !whole {
+		if ownedBuild != nil {
+			buildFinished = true
+			cache.finishBuild(cacheKey, ownedBuild, nil, false, true)
+		}
 		for _, pool := range fallbackPools {
 			for _, mk := range pool {
 				addMockToLoginWallIndex(idx, &issuers, mk, kind)
@@ -1167,15 +1244,25 @@ func LoginWallIndexFor(db MockMemDb, kind models.Kind, fallbackPools ...[]*model
 	}
 
 	idx.Finalize()
+	storeInCache := false
 	if cache != nil && hasGen && KeptGeneration(gen) {
 		curGen, curOK := RecordedSetGenOf(db)
 		if (!curOK || curGen == 0) && root != nil && root != db {
 			curGen, curOK = RecordedSetGenOf(root)
 		}
 		if !curOK || curGen == 0 || curGen == gen {
-			cache.set(cacheKey, idx)
-			WhenRestaged(root, loginWallSlot{}, cache.reset)
+			storeInCache = true
 		}
+	}
+	needHook := false
+	if ownedBuild != nil {
+		buildFinished = true
+		needHook = cache.finishBuild(cacheKey, ownedBuild, idx, storeInCache, false)
+	}
+	if needHook {
+		WhenRestaged(root, loginWallSlot{}, func() {
+			cache.resetIfGenMoved(root)
+		})
 	}
 	return idx
 }
