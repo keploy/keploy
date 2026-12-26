@@ -705,5 +705,127 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 		mmClose.Close()
 		// Second call after Close must also be safe and non-recursive.
 		_ = integrations.LoginWallIndexFor(mmClose, models.GRPC_EXPORT)
+
+		// 8. Same-user re-login across two workers (empty cookie jar), Odoo random
+		// JSON-RPC id, Django CSRF token, vCenter Basic empty body, and logout +
+		// re-login MUST all link, while different users remain separated.
+		mkHTTP := func(name, method, rawURL, reqCookie, body, setCookie string) *models.Mock {
+			reqHdr := map[string]string{"Host": host}
+			if reqCookie != "" {
+				reqHdr["Cookie"] = reqCookie
+			}
+			respHdr := map[string]string{}
+			if setCookie != "" {
+				respHdr["Set-Cookie"] = setCookie
+			}
+			return &models.Mock{
+				Name: name,
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					ReqTimestampMock: t0.Add(time.Second),
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method(method),
+						URL:    rawURL,
+						Header: reqHdr,
+						Body:   body,
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Header:     respHdr,
+					},
+				},
+			}
+		}
+		reloginMocks := []*models.Mock{
+			// Two workers signing in with empty jar for the same SAP account.
+			mkHTTP("w1-login", "POST", "https://"+host+"/b1s/v1/Login", "", `{"CompanyDB":"SBODemo","UserName":"svc","Password":"secret"}`, "B1SESSION=w1s; Path=/"),
+			mkHTTP("w2-login", "POST", "https://"+host+"/b1s/v1/Login", "", `{"CompanyDB":"SBODemo","UserName":"svc","Password":"secret"}`, "B1SESSION=w2s; Path=/"),
+			// Odoo JSON-RPC with changing random id.
+			mkHTTP("odoo-1", "POST", "https://"+host+"/web/session/authenticate", "", `{"jsonrpc":"2.0","id":101,"params":{"db":"prod","login":"svc@corp","password":"pw"}}`, "session_id=od1; Path=/"),
+			mkHTTP("odoo-2", "POST", "https://"+host+"/web/session/authenticate", "session_id=od1", `{"jsonrpc":"2.0","id":999,"params":{"db":"prod","login":"svc@corp","password":"pw"}}`, "session_id=od2; Path=/"),
+			// Django form login with changing CSRF token and logout in between.
+			mkHTTP("dj-1", "POST", "https://"+host+"/accounts/login", "", "csrfmiddlewaretoken=tok1&username=djuser&password=pw", "sessionid=dj1; Path=/"),
+			mkHTTP("dj-out", "POST", "https://"+host+"/accounts/logout", "sessionid=dj1", "", "sessionid=deleted; Max-Age=0; Path=/"),
+			mkHTTP("dj-2", "POST", "https://"+host+"/accounts/login", "", "csrfmiddlewaretoken=tok2&username=djuser&password=pw", "sessionid=dj2; Path=/"),
+			// Comma-joined Set-Cookie with LB cookie first.
+			mkHTTP("lb-join-1", "POST", "https://"+host+"/api/login", "", `{"email":"lb@corp","password":"pw"}`, "AWSALB=lb1; Path=/, sid=lb_s1; Path=/"),
+			mkHTTP("lb-join-2", "POST", "https://"+host+"/api/login", "", `{"email":"lb@corp","password":"pw"}`, "AWSALB=lb2; Path=/, sid=lb_s2; Path=/"),
+			// Distinct user on same endpoint must NOT link.
+			mkHTTP("dj-bob", "POST", "https://"+host+"/accounts/login", "sessionid=dj2", "csrfmiddlewaretoken=tok3&username=bob&password=pw", "sessionid=djbob; Path=/"),
+		}
+		// vCenter POST /api/session with Basic auth and empty body.
+		vc1 := mkHTTP("vc-1", "POST", "https://"+host+"/api/session", "", "", "vmware-api-session-id=vc1; Path=/")
+		vc1.Spec.HTTPReq.Header["Authorization"] = "Basic dmN1c2VyOnB3"
+		vc2 := mkHTTP("vc-2", "POST", "https://"+host+"/api/session", "", "", "vmware-api-session-id=vc2; Path=/")
+		vc2.Spec.HTTPReq.Header["Authorization"] = "Basic dmN1c2VyOnB3"
+		reloginMocks = append(reloginMocks, vc1, vc2)
+		mmRelogin := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmRelogin.Close()
+		setRecordedAllSlice(mmRelogin, reloginMocks)
+		mmRelogin.SetFilteredMocks(reloginMocks)
+		idxRelogin := integrations.LoginWallIndexFor(mmRelogin, models.HTTP)
+		if !idxRelogin.SameCookieLogin(host, "B1SESSION=w1s", "B1SESSION=w2s") {
+			t.Error("two workers with empty jar for same user MUST link")
+		}
+		if !idxRelogin.SameCookieLogin(host, "session_id=od1", "session_id=od2") {
+			t.Error("Odoo re-login with different JSON-RPC id MUST link")
+		}
+		if !idxRelogin.SameCookieLogin(host, "sessionid=dj1", "sessionid=dj2") {
+			t.Error("Django re-login with different CSRF token across logout MUST link")
+		}
+		if idxRelogin.SameCookieLogin(host, "sessionid=dj1", "sessionid=deleted") {
+			t.Error("Max-Age=0 cleared cookie must NOT be linked")
+		}
+		if idxRelogin.SameCookieLogin(host, "sessionid=dj2", "sessionid=djbob") {
+			t.Error("different user login MUST NOT link")
+		}
+		if !idxRelogin.SameCookieLogin(host, "sid=lb_s1", "sid=lb_s2") {
+			t.Error("comma-joined Set-Cookie with LB cookie first MUST link")
+		}
+		if !idxRelogin.SameCookieLogin(host, "vmware-api-session-id=vc1", "vmware-api-session-id=vc2") {
+			t.Error("vCenter Basic auth empty-body re-login MUST link")
+		}
+
+		// 9. Auxiliary cookie added or dropped (cart_id, XSRF-TOKEN) keeps the
+		// same session linked when the shared session cookie matches or chains.
+		if !idxRelogin.SameCookieLogin(host, "session_id=od1; cart_id=c7", "session_id=od1") {
+			t.Error("adding cart_id cookie must preserve SameCookieLogin")
+		}
+		if !idxRelogin.SameCookieLogin(host, "session_id=od2; XSRF-TOKEN=x9", "session_id=od1") {
+			t.Error("adding XSRF-TOKEN alongside chained session cookie must preserve SameCookieLogin")
+		}
+		if !idxRelogin.SameCookieLogin(host, "session_id=od1", "session_id=od1; cart_id=c7") {
+			t.Error("dropping auxiliary cookie must preserve SameCookieLogin")
+		}
+		if idxRelogin.SameCookieLogin(host, "sessionid=djbob; cart_id=c7", "sessionid=dj2; cart_id=c7") {
+			t.Error("different unlinked session cookie MUST still fail even when cart_id matches")
+		}
+
+		// 10. Ordinary POST bodies with pin/pass/otp/password on non-login paths
+		// keep rolling cookie links, while Symfony /login_check and Tomcat
+		// /j_security_check separate distinct users.
+		postEdgeMocks := []*models.Mock{
+			mkHTTP("addr-pin", "POST", "https://"+host+"/orders", "sid=o1", `{"address":{"pin":"560001"}}`, "sid=o2; Path=/"),
+			mkHTTP("res-pass", "POST", "https://"+host+"/results", "sid=o2", `{"pass":12,"fail":0}`, "sid=o3; Path=/"),
+			mkHTTP("sms-otp", "POST", "https://"+host+"/notes", "sid=o3", `{"text":"Your OTP: 4821"}`, "sid=o4; Path=/"),
+			mkHTTP("create-user", "POST", "https://"+host+"/users", "sid=o4", `{"name":"Ann","email":"ann@corp","password":"pw"}`, "sid=o5; Path=/"),
+			mkHTTP("change-pw", "POST", "https://"+host+"/account/password", "sid=o5", `{"user":"ann","password":"new"}`, "sid=o6; Path=/"),
+			mkHTTP("symf-switch", "POST", "https://"+host+"/login_check", "sid=sym1", "_username=bob&_password=x", "sid=sym2; Path=/"),
+			mkHTTP("jsec-switch", "POST", "https://"+host+"/j_security_check", "sid=jee1", "j_username=bob&j_password=x", "sid=jee2; Path=/"),
+		}
+		mmPost := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmPost.Close()
+		setRecordedAllSlice(mmPost, postEdgeMocks)
+		mmPost.SetFilteredMocks(postEdgeMocks)
+		idxPost := integrations.LoginWallIndexFor(mmPost, models.HTTP)
+		if !idxPost.SameCookieLogin(host, "sid=o1", "sid=o6") {
+			t.Error("rolling cookie across pin/pass/OTP text/POST users/account password MUST remain linked")
+		}
+		if idxPost.SameCookieLogin(host, "sid=sym1", "sid=sym2") {
+			t.Error("Symfony POST /login_check MUST NOT link distinct users")
+		}
+		if idxPost.SameCookieLogin(host, "sid=jee1", "sid=jee2") {
+			t.Error("Tomcat POST /j_security_check MUST NOT link distinct users")
+		}
 	})
 }

@@ -575,6 +575,13 @@ func isSetCookieAttrName(low string) bool {
 	return false
 }
 
+// ParseSetCookiePairs extracts lowercased non-LB, non-analytics, non-cleared
+// (cookie name -> value) pairs from a raw Set-Cookie header string, handling
+// multiple headers joined by "\n" or ", " without splitting Expires dates.
+func ParseSetCookiePairs(raw string) map[string]string {
+	return parseSetCookiePairs(raw)
+}
+
 // parseSetCookiePairs extracts (lowercased cookie name -> value) pairs from a
 // raw Set-Cookie header string (which may contain one Set-Cookie header or
 // multiple headers joined by "\n" or ", "). Commas inside Expires=... dates
@@ -723,6 +730,25 @@ func (idx *LoginWallIndex) AddCookieRenewalResponse(host string, reqHeaders, res
 	}
 }
 
+// LinkCookieValues links two non-empty, non-masked values for the same cookie
+// name under host as belonging to the same login session (for example across
+// same-user re-logins or multi-worker sessions).
+func (idx *LoginWallIndex) LinkCookieValues(host, cookieName, v1, v2 string) {
+	if idx == nil {
+		return
+	}
+	name := strings.ToLower(strings.TrimSpace(cookieName))
+	v1 = strings.TrimSpace(v1)
+	v2 = strings.TrimSpace(v2)
+	if name == "" || v1 == "" || v2 == "" || v1 == v2 {
+		return
+	}
+	if IsLoadBalancerCookieName(name) || IsAnalyticsCookieName(name) || isClearedCookieValue(v1) || isClearedCookieValue(v2) || LooksMaskedLoginValue(v1) || LooksMaskedLoginValue(v2) {
+		return
+	}
+	idx.unionCookieChain(NormalizeLoginWallHost(host), name, v1, v2)
+}
+
 // SameCookieChain reports whether v1 and v2 for cookieName under host belong
 // to the same recorded Set-Cookie renewal chain (lock-free after Finalize).
 func (idx *LoginWallIndex) SameCookieChain(host, cookieName, v1, v2 string) bool {
@@ -767,20 +793,25 @@ func (idx *LoginWallIndex) SameCookieChain(host, cookieName, v1, v2 string) bool
 	return false
 }
 
-// SameCookieLogin reports whether liveCookieRaw and recCookieRaw carry the
-// same non-LB, non-analytics session cookies, treating any cookie name whose
-// values are linked by a recorded Set-Cookie renewal chain under host as equal.
+// SameCookieLogin reports whether liveCookieRaw and recCookieRaw carry
+// compatible non-LB, non-analytics session cookies: only cookie names present
+// on both sides are compared (so adding or dropping an auxiliary cookie such
+// as cart_id or XSRF-TOKEN does not split a session), at least one shared
+// cookie name must be present, and every shared cookie name must either match
+// or be linked by a recorded Set-Cookie renewal chain under host.
 func (idx *LoginWallIndex) SameCookieLogin(host, liveCookieRaw, recCookieRaw string) bool {
 	liveMap := parseLoginWallCookies(liveCookieRaw)
 	recMap := parseLoginWallCookies(recCookieRaw)
-	if len(liveMap) == 0 || len(liveMap) != len(recMap) {
+	if len(liveMap) == 0 || len(recMap) == 0 {
 		return false
 	}
+	shared := 0
 	for name, lv := range liveMap {
 		rv, ok := recMap[name]
 		if !ok {
-			return false
+			continue
 		}
+		shared++
 		if lv == rv {
 			continue
 		}
@@ -788,7 +819,7 @@ func (idx *LoginWallIndex) SameCookieLogin(host, liveCookieRaw, recCookieRaw str
 			return false
 		}
 	}
-	return true
+	return shared > 0
 }
 
 func (idx *LoginWallIndex) recordValue(normHost, lowerHeader, normVal string, reqTime time.Time, winIdxs []int) {
