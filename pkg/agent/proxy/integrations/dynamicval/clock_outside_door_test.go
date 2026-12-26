@@ -1427,3 +1427,728 @@ func TestOutsideToInsideClockMismatchWithOptions_InboundCalendarDay(t *testing.T
 		})
 	}
 }
+
+func TestOutsideToInsideClockMismatch_InboundDayExtractionSpellings(t *testing.T) {
+	t.Run("offset_rfc3339_plus_0530_emits_both_local_and_utc_days", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("2026-12-26T01:30:00+05:30")
+		ks.Freeze()
+		if !ks.HasInboundDay(2026, 12, 26) {
+			t.Fatal("expected local wall day 2026-12-26 to be indexed")
+		}
+		if !ks.HasInboundDay(2026, 12, 25) {
+			t.Fatal("expected UTC day 2026-12-25 to be indexed from +05:30 instant")
+		}
+		if ks.HasInboundDay(2026, 12, 24) {
+			t.Fatal("unexpected day 2026-12-24 indexed")
+		}
+	})
+
+	t.Run("offset_sql_datetime_plus_0530_emits_both_days", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("2026-12-26 01:30:00+05:30")
+		ks.Freeze()
+		if !ks.HasInboundDay(2026, 12, 26) || !ks.HasInboundDay(2026, 12, 25) {
+			t.Fatal("expected both local 2026-12-26 and UTC 2026-12-25 to be indexed")
+		}
+	})
+
+	t.Run("offset_negative_cross_midnight_emits_both_days", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("2026-12-25T20:30:00-05:00")
+		ks.Freeze()
+		if !ks.HasInboundDay(2026, 12, 25) || !ks.HasInboundDay(2026, 12, 26) {
+			t.Fatal("expected both local 2026-12-25 and UTC 2026-12-26 to be indexed")
+		}
+	})
+
+	t.Run("offset_negative_same_utc_day_and_z_utc", func(t *testing.T) {
+		for _, raw := range []string{"2026-12-25T20:00:00Z", "2026-12-25T15:00:00-05:00"} {
+			ks := NewKnownSet()
+			ks.AddInbound(raw)
+			ks.Freeze()
+			if !ks.HasInboundDay(2026, 12, 25) || ks.HasInboundDay(2026, 12, 26) {
+				t.Fatalf("expected only 2026-12-25 from %q", raw)
+			}
+		}
+	})
+
+	t.Run("epoch_10digit_seconds_emits_utc_day", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("1798228800")
+		ks.Freeze()
+		if !ks.HasInboundDay(2026, 12, 25) {
+			t.Fatal("expected 2026-12-25 from 10-digit Unix epoch 1798228800")
+		}
+		if ks.HasInboundDay(2026, 12, 26) {
+			t.Fatal("unexpected 2026-12-26 from 1798228800")
+		}
+	})
+
+	t.Run("epoch_13digit_millis_emits_utc_day", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("1798228800000")
+		ks.Freeze()
+		if !ks.HasInboundDay(2026, 12, 25) {
+			t.Fatal("expected 2026-12-25 from 13-digit Unix epoch 1798228800000")
+		}
+	})
+
+	t.Run("tokens_from_text_url_offset_plus_0530", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInboundTokensFromText("GET /orders?at=2026-12-26T01:30:00+05:30 HTTP/1.1")
+		ks.Freeze()
+		if !ks.HasInboundDay(2026, 12, 26) || !ks.HasInboundDay(2026, 12, 25) {
+			t.Fatal("expected both 2026-12-26 and 2026-12-25 from full URL text with +05:30")
+		}
+	})
+
+	t.Run("tokens_from_text_urlencoded_offset_plus_0530", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInboundTokensFromText("/orders?at=2026-12-26T01%3A30%3A00%2B05%3A30")
+		ks.Freeze()
+		if !ks.HasInboundDay(2026, 12, 26) || !ks.HasInboundDay(2026, 12, 25) {
+			t.Fatal("expected both 2026-12-26 and 2026-12-25 from percent-encoded +05:30 URL")
+		}
+	})
+
+	t.Run("tokens_from_text_json_and_url_epochs", func(t *testing.T) {
+		for _, payload := range []string{
+			`{"at":1798228800}`,
+			`{"at":"1798228800000"}`,
+			`/events?at=1798228800`,
+			`/at/1798228800`,
+			`/at/1798228800000`,
+		} {
+			ks := NewKnownSet()
+			ks.AddInboundTokensFromText(payload)
+			ks.Freeze()
+			if !ks.HasInboundDay(2026, 12, 25) {
+				t.Fatalf("expected 2026-12-25 from %q", payload)
+			}
+		}
+	})
+
+	t.Run("negative_18digit_order_id_not_sliced_as_epoch", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInboundTokensFromText(`{"order_id":"100017982288009999","ref":179822880012345678}`)
+		ks.Freeze()
+		if ks.HasInboundDay(2026, 12, 25) {
+			t.Fatal("18-digit order ID containing 1798228800 must NOT emit 2026-12-25")
+		}
+	})
+
+	t.Run("compact_date_hour_not_misclassified_as_epoch", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInbound("2026122510")
+		ks.Freeze()
+		if !ks.HasInboundDay(2026, 12, 25) {
+			t.Fatal("expected 2026-12-25 from compact date-hour 2026122510")
+		}
+		if ks.HasInboundDay(2034, 3, 16) {
+			t.Fatal("compact date-hour 2026122510 must NOT be parsed as epoch seconds")
+		}
+	})
+}
+
+func TestOutsideToInsideClockMismatch_RollingWindowsWithInboundDay(t *testing.T) {
+	day1 := time.Date(2026, 12, 25, 10, 15, 30, 0, time.UTC)
+	day2 := time.Date(2026, 12, 26, 14, 42, 10, 0, time.UTC)
+
+	ks25 := NewKnownSet()
+	ks25.AddInbound("2026-12-25T10:00:00Z")
+	ks25.Freeze()
+	opts25 := Options{
+		RecordedAt:    day1,
+		Now:           day2,
+		IsKnownValue:  ks25.FromOutside,
+		HasInboundDay: ks25.HasInboundDay,
+	}
+
+	tests := []struct {
+		name  string
+		rec   string
+		recAt time.Time
+		live  string
+		now   time.Time
+		opts  Options
+		want  bool
+	}{
+		{
+			name:  "rfc3339_now_minus_24h_with_inbound_day_allowed",
+			rec:   "2026-12-24T10:15:30Z",
+			recAt: day1,
+			live:  "2026-12-25T14:42:10Z",
+			now:   day2,
+			opts:  opts25,
+			want:  false,
+		},
+		{
+			name:  "epoch_sec_now_minus_24h_with_inbound_day_allowed",
+			rec:   fmt.Sprintf("%d", day1.Add(-24*time.Hour).Unix()),
+			recAt: day1,
+			live:  fmt.Sprintf("%d", day2.Add(-24*time.Hour).Unix()),
+			now:   day2,
+			opts:  opts25,
+			want:  false,
+		},
+		{
+			name:  "epoch_ms_now_minus_24h_with_inbound_day_allowed",
+			rec:   fmt.Sprintf("%d", day1.Add(-24*time.Hour).UnixMilli()),
+			recAt: day1,
+			live:  fmt.Sprintf("%d", day2.Add(-24*time.Hour).UnixMilli()),
+			now:   day2,
+			opts:  opts25,
+			want:  false,
+		},
+		{
+			name:  "epoch_sec_now_minus_1h_across_midnight_with_inbound_day_allowed",
+			rec:   fmt.Sprintf("%d", time.Date(2026, 12, 24, 23, 30, 0, 0, time.UTC).Unix()),
+			recAt: time.Date(2026, 12, 25, 0, 30, 0, 0, time.UTC),
+			live:  fmt.Sprintf("%d", time.Date(2026, 12, 25, 23, 30, 5, 0, time.UTC).Unix()),
+			now:   time.Date(2026, 12, 26, 0, 30, 5, 0, time.UTC),
+			opts:  opts25,
+			want:  false,
+		},
+		{
+			name:  "epoch_ms_now_plus_1h_across_midnight_with_inbound_day_allowed",
+			rec:   fmt.Sprintf("%d", time.Date(2026, 12, 24, 0, 30, 0, 0, time.UTC).UnixMilli()),
+			recAt: time.Date(2026, 12, 23, 23, 30, 0, 0, time.UTC),
+			live:  fmt.Sprintf("%d", time.Date(2026, 12, 25, 0, 30, 5, 0, time.UTC).UnixMilli()),
+			now:   time.Date(2026, 12, 24, 23, 30, 5, 0, time.UTC),
+			opts:  opts25,
+			want:  false,
+		},
+		{
+			name:  "date_hour_24h_ago_with_inbound_day_allowed",
+			rec:   "2026-12-24T10",
+			recAt: day1,
+			live:  "2026-12-25T14",
+			now:   day2,
+			opts:  opts25,
+			want:  false,
+		},
+		{
+			name:  "rolling_list_7_days_with_inbound_day_allowed",
+			rec:   `{"dates":["2026-12-19","2026-12-20","2026-12-21","2026-12-22","2026-12-23","2026-12-24","2026-12-25"]}`,
+			recAt: day1,
+			live:  `{"dates":["2026-12-20","2026-12-21","2026-12-22","2026-12-23","2026-12-24","2026-12-25","2026-12-26"]}`,
+			now:   day2,
+			opts:  opts25,
+			want:  false,
+		},
+		{
+			name:  "rolling_map_7_days_with_inbound_day_allowed",
+			rec:   `{"usage":{"2026-12-19":1,"2026-12-20":2,"2026-12-21":3,"2026-12-22":4,"2026-12-23":5,"2026-12-24":6,"2026-12-25":7}}`,
+			recAt: day1,
+			live:  `{"usage":{"2026-12-20":1,"2026-12-21":2,"2026-12-22":3,"2026-12-23":4,"2026-12-24":5,"2026-12-25":6,"2026-12-26":7}}`,
+			now:   day2,
+			opts:  opts25,
+			want:  false,
+		},
+		{
+			name:  "day_first_dmy_map_keys_month_turn_allowed",
+			rec:   `{"counts":{"30/11/2026":1,"01/12/2026":2}}`,
+			recAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+			live:  `{"counts":{"01/12/2026":1,"02/12/2026":2}}`,
+			now:   time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC),
+			opts:  Options{},
+			want:  false,
+		},
+		// Refusal controls:
+		{
+			name:  "rfc3339_literal_inbound_still_refused",
+			rec:   "2026-12-24T10:00:00Z",
+			recAt: time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC),
+			live:  "2026-12-25T10:00:00Z",
+			now:   time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC),
+			opts:  opts25,
+			want:  true,
+		},
+		{
+			name:  "rfc3339_eod_inbound_still_refused",
+			rec:   "2026-12-24T23:59:59Z",
+			recAt: day1,
+			live:  "2026-12-25T23:59:59Z",
+			now:   day2,
+			opts:  opts25,
+			want:  true,
+		},
+		{
+			name:  "rfc3339_wrong_distance_inbound_still_refused",
+			rec:   "2026-12-24T08:15:30Z",
+			recAt: day1,
+			live:  "2026-12-25T14:42:10Z",
+			now:   day2,
+			opts:  opts25,
+			want:  true,
+		},
+		{
+			name:  "single_plain_date_array_inbound_still_refused",
+			rec:   `{"dates":["2026-12-24"]}`,
+			recAt: day1,
+			live:  `{"dates":["2026-12-25"]}`,
+			now:   day2,
+			opts:  opts25,
+			want:  true,
+		},
+		{
+			name:  "rolling_list_all_live_days_inbound_refused",
+			rec:   `{"dates":["2026-12-24","2026-12-24"]}`,
+			recAt: day1,
+			live:  `{"dates":["2026-12-25","2026-12-25"]}`,
+			now:   day2,
+			opts:  opts25,
+			want:  true,
+		},
+		{
+			name:  "rolling_list_wrong_shift_with_inbound_refused",
+			rec:   `{"dates":["2026-12-18","2026-12-19"]}`,
+			recAt: day1,
+			live:  `{"dates":["2026-12-25","2026-12-26"]}`,
+			now:   day2,
+			opts:  opts25,
+			want:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := OutsideToInsideClockMismatchWithOptions(tc.rec, tc.recAt, tc.live, tc.now, tc.opts)
+			if got != tc.want {
+				t.Fatalf("OutsideToInsideClockMismatchWithOptions(%q, %q) = %v, want %v", tc.rec, tc.live, got, tc.want)
+			}
+		})
+	}
+
+	// Parity check: full RFC3339 UTC timestamp whose local day in now.Location()
+	// (Asia/Kolkata) matches an inbound day must be refused when offset differs.
+	t.Run("rfc3339_utc_live_checked_in_now_local_zone_inbound_day_refused", func(t *testing.T) {
+		ist := time.FixedZone("IST", 5*3600+30*60)
+		ks26 := NewKnownSet()
+		ks26.AddInbound("2026-12-26")
+		ks26.Freeze()
+		opts26 := Options{
+			IsKnownValue:  ks26.FromOutside,
+			HasInboundDay: ks26.HasInboundDay,
+		}
+		recAtIST := time.Date(2026, 12, 25, 10, 15, 0, 0, ist)
+		nowIST := time.Date(2026, 12, 26, 14, 42, 0, 0, ist)
+		// 2026-12-25T19:00:00Z is 2026-12-26 00:30:00+05:30 (inbound day in IST)
+		// with a different clock offset from recAt/now (same TOD 19:00Z).
+		if !OutsideToInsideClockMismatchWithOptions("2026-12-24T19:00:00Z", recAtIST, "2026-12-25T19:00:00Z", nowIST, opts26) {
+			t.Fatal("expected UTC RFC3339 whose now.Location() day is inbound to be refused")
+		}
+	})
+
+	// Rolling map where ALL live date keys are inbound days stays refused.
+	t.Run("rolling_map_all_live_keys_inbound_refused", func(t *testing.T) {
+		ksBoth := NewKnownSet()
+		ksBoth.AddInbound("2026-12-25")
+		ksBoth.AddInbound("2026-12-26")
+		ksBoth.Freeze()
+		optsBoth := Options{
+			IsKnownValue:  ksBoth.FromOutside,
+			HasInboundDay: ksBoth.HasInboundDay,
+		}
+		if !OutsideToInsideClockMismatchWithOptions(
+			`{"counts":{"2026-12-24":1,"2026-12-25":2}}`, day1,
+			`{"counts":{"2026-12-25":1,"2026-12-26":2}}`, day2,
+			optsBoth,
+		) {
+			t.Fatal("expected map where all live keys are inbound days to be refused")
+		}
+	})
+}
+
+func TestOutsideToInsideClockMismatch_ProcessStartDurationsWeekEndAndCron(t *testing.T) {
+	day1 := time.Date(2026, 12, 25, 10, 15, 30, 0, time.UTC)
+	day2 := time.Date(2026, 12, 26, 14, 42, 10, 0, time.UTC)
+	const uuidA = "0b7d3c52-1f7e-4a34-9d55-3f2f7a1c9e10"
+	const uuidB = "d41f6a80-77c1-4c0e-8f0a-52b9f1e6c733"
+
+	tests := []struct {
+		name  string
+		rec   string
+		recAt time.Time
+		live  string
+		now   time.Time
+		want  bool
+	}{
+		// --- Tiered process start times ---
+		{
+			name:  "unambiguous_startup_45m_uptime_allowed",
+			rec:   `{"metadata":{"startup":"2026-12-22T10:15:30Z"}}`,
+			recAt: day1,
+			live:  `{"metadata":{"startup":"2026-12-26T13:57:10Z"}}`,
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "unambiguous_last_dirty_timestamp_45m_uptime_allowed",
+			rec:   fmt.Sprintf("/eureka/apps/SVC?lastDirtyTimestamp=%d", day1.Add(-72*time.Hour).UnixMilli()),
+			recAt: day1,
+			live:  fmt.Sprintf("/eureka/apps/SVC?lastDirtyTimestamp=%d", day2.Add(-45*time.Minute).UnixMilli()),
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "unambiguous_boot_time_2h_uptime_allowed",
+			rec:   `{"boot_time":"2026-12-22T10:15:30Z"}`,
+			recAt: day1,
+			live:  `{"boot_time":"2026-12-26T12:42:10Z"}`,
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "unambiguous_boot_timestamp_2h_uptime_allowed",
+			rec:   fmt.Sprintf(`{"boot_timestamp":%d}`, day1.Add(-72*time.Hour).Unix()),
+			recAt: day1,
+			live:  fmt.Sprintf(`{"boot_timestamp":%d}`, day2.Add(-2*time.Hour).Unix()),
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "unambiguous_up_since_2h_uptime_allowed",
+			rec:   `{"up_since":"2026-12-22T10:15:30Z"}`,
+			recAt: day1,
+			live:  `{"up_since":"2026-12-26T12:42:10Z"}`,
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "prometheus_process_start_time_seconds_single_diff_allowed",
+			rec:   fmt.Sprintf("process_start_time_seconds %d", day1.Add(-72*time.Hour).Unix()),
+			recAt: day1,
+			live:  fmt.Sprintf("process_start_time_seconds %d", day2.Add(-45*time.Minute).Unix()),
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "prometheus_process_start_time_seconds_multi_token_allowed",
+			rec:   fmt.Sprintf("process_start_time_seconds %d\nhttp_requests_total 5", day1.Add(-72*time.Hour).Unix()),
+			recAt: day1,
+			live:  fmt.Sprintf("process_start_time_seconds %d\nhttp_requests_total 9", day2.Add(-45*time.Minute).Unix()),
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "query_last_dirty_timestamp_multi_token_allowed",
+			rec:   fmt.Sprintf("/eureka/apps/SVC?req_id=%s&lastDirtyTimestamp=%d", uuidA, day1.Add(-72*time.Hour).UnixMilli()),
+			recAt: day1,
+			live:  fmt.Sprintf("/eureka/apps/SVC?req_id=%s&lastDirtyTimestamp=%d", uuidB, day2.Add(-45*time.Minute).UnixMilli()),
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "ambiguous_start_time_10s_ago_allowed",
+			rec:   `{"start_time":"2026-12-22T10:15:30Z"}`,
+			recAt: day1,
+			live:  `{"start_time":"2026-12-26T14:42:00Z"}`,
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "ambiguous_start_time_45m_ago_refused",
+			rec:   `{"start_time":"2026-12-22T10:15:30Z"}`,
+			recAt: day1,
+			live:  `{"start_time":"2026-12-26T13:57:10Z"}`,
+			now:   day2,
+			want:  true,
+		},
+		{
+			name:  "ambiguous_started_at_sql_same_tod_refused",
+			rec:   "SELECT * FROM shifts WHERE started_at = '2026-12-25 09:00:00'",
+			recAt: time.Date(2026, 12, 26, 9, 10, 0, 0, time.UTC),
+			live:  "SELECT * FROM shifts WHERE started_at = '2026-12-26 09:00:00'",
+			now:   time.Date(2026, 12, 26, 9, 10, 5, 0, time.UTC),
+			want:  true,
+		},
+
+		// --- Measured durations HH:MM:SS and MM:SS ---
+		{
+			name:  "duration_field_hhmmss_at_midnight_allowed",
+			rec:   `{"duration":"00:00:03"}`,
+			recAt: time.Date(2026, 12, 26, 0, 0, 10, 0, time.UTC),
+			live:  `{"duration":"00:00:45"}`,
+			now:   time.Date(2026, 12, 26, 0, 0, 15, 0, time.UTC),
+			want:  false,
+		},
+		{
+			name:  "elapsed_field_hhmmss_at_midnight_allowed",
+			rec:   `{"elapsed":"00:00:03"}`,
+			recAt: time.Date(2026, 12, 26, 0, 0, 10, 0, time.UTC),
+			live:  `{"elapsed":"00:00:45"}`,
+			now:   time.Date(2026, 12, 26, 0, 0, 15, 0, time.UTC),
+			want:  false,
+		},
+		{
+			name:  "processing_time_field_mmss_near_clock_allowed",
+			rec:   `{"processing_time":"02:15"}`,
+			recAt: time.Date(2026, 12, 26, 2, 15, 10, 0, time.UTC),
+			live:  `{"processing_time":"02:48"}`,
+			now:   time.Date(2026, 12, 26, 2, 15, 20, 0, time.UTC),
+			want:  false,
+		},
+		{
+			name:  "positional_hhmmss_duration_far_from_clock_allowed",
+			rec:   "00:00:03",
+			recAt: time.Date(2026, 12, 26, 22, 0, 0, 0, time.UTC),
+			live:  "00:00:45",
+			now:   time.Date(2026, 12, 26, 22, 5, 0, 0, time.UTC),
+			want:  false,
+		},
+		{
+			name:  "positional_mmss_0015_0048_far_from_clock_allowed",
+			rec:   "00:15",
+			recAt: time.Date(2026, 12, 26, 22, 0, 0, 0, time.UTC),
+			live:  "00:48",
+			now:   time.Date(2026, 12, 26, 22, 5, 0, 0, time.UTC),
+			want:  false,
+		},
+		{
+			name:  "positional_mmss_0215_0248_far_from_clock_allowed",
+			rec:   "02:15",
+			recAt: time.Date(2026, 12, 26, 22, 0, 0, 0, time.UTC),
+			live:  "02:48",
+			now:   time.Date(2026, 12, 26, 22, 5, 0, 0, time.UTC),
+			want:  false,
+		},
+		{
+			name:  "clock_hhmmss_near_now_still_refused",
+			rec:   "21:00:00",
+			recAt: time.Date(2026, 12, 26, 22, 0, 0, 0, time.UTC),
+			live:  "22:05:00",
+			now:   time.Date(2026, 12, 26, 22, 5, 0, 0, time.UTC),
+			want:  true,
+		},
+
+		// --- Week ending on Saturday or Friday ---
+		{
+			name:  "week_end_saturday_plain_date_allowed",
+			rec:   `{"from":"2026-12-20","to":"2026-12-26"}`,
+			recAt: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC), // Wed
+			live:  `{"from":"2026-12-27","to":"2027-01-02"}`,
+			now:   time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC), // Mon
+			want:  false,
+		},
+		{
+			name:  "week_end_saturday_eod_rfc3339_allowed",
+			rec:   `{"from":"2026-12-20T00:00:00.000Z","to":"2026-12-26T23:59:59.999Z"}`,
+			recAt: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC), // Wed
+			live:  `{"from":"2026-12-27T00:00:00.000Z","to":"2027-01-02T23:59:59.999Z"}`,
+			now:   time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC), // Mon
+			want:  false,
+		},
+		{
+			name:  "week_end_friday_workweek_plain_date_allowed",
+			rec:   `{"from":"2026-12-21","to":"2026-12-25"}`,
+			recAt: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC), // Wed
+			live:  `{"from":"2026-12-28","to":"2027-01-01"}`,
+			now:   time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC), // Mon
+			want:  false,
+		},
+		{
+			name:  "week_end_friday_eod_rfc3339_allowed",
+			rec:   `{"from":"2026-12-21T00:00:00.000Z","to":"2026-12-25T23:59:59.999Z"}`,
+			recAt: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC), // Wed
+			live:  `{"from":"2026-12-28T00:00:00.000Z","to":"2027-01-01T23:59:59.999Z"}`,
+			now:   time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC), // Mon
+			want:  false,
+		},
+		{
+			name:  "yesterday_saturday_before_clock_asked_as_today_refused",
+			rec:   "2026-12-26",
+			recAt: time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC), // Sun asking yesterday Sat
+			live:  "2027-01-02",
+			now:   time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC), // Sat asking today Sat
+			want:  true,
+		},
+		{
+			name:  "yesterday_friday_before_clock_asked_as_today_refused",
+			rec:   "2026-12-25",
+			recAt: time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC), // Sat asking yesterday Fri
+			live:  "2027-01-01",
+			now:   time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC), // Fri asking today Fri
+			want:  true,
+		},
+
+		// --- Multi-hour cron / candle grid steps ---
+		{
+			name:  "cron_6h_next_run_rfc3339_allowed",
+			rec:   `{"next_run_at":"2026-12-25T12:00:00Z"}`,
+			recAt: day1,
+			live:  `{"next_run_at":"2026-12-26T18:00:00Z"}`,
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "cron_4h_candle_epoch_allowed",
+			rec:   fmt.Sprintf(`{"bucket":%d}`, time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC).Unix()),
+			recAt: time.Date(2026, 12, 25, 11, 15, 30, 0, time.UTC),
+			live:  fmt.Sprintf(`{"bucket":%d}`, time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC).Unix()),
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "cron_12h_next_run_allowed",
+			rec:   `{"next_run_at":"2026-12-25T12:00:00Z"}`,
+			recAt: day1,
+			live:  `{"next_run_at":"2026-12-27T00:00:00Z"}`,
+			now:   day2,
+			want:  false,
+		},
+		{
+			name:  "cron_6h_wrong_bucket_midnight_refused",
+			rec:   `{"next_run_at":"2026-12-25T12:00:00Z"}`,
+			recAt: day1,
+			live:  `{"next_run_at":"2026-12-26T00:00:00Z"}`,
+			now:   day2,
+			want:  true,
+		},
+		{
+			name:  "cron_6h_wrong_bucket_same_day_refused",
+			rec:   `{"next_run_at":"2026-12-25T12:00:00Z"}`,
+			recAt: time.Date(2026, 12, 26, 14, 40, 0, 0, time.UTC),
+			live:  `{"next_run_at":"2026-12-26T12:00:00Z"}`,
+			now:   day2,
+			want:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := OutsideToInsideClockMismatch(tc.rec, tc.recAt, tc.live, tc.now)
+			if got != tc.want {
+				t.Fatalf("OutsideToInsideClockMismatch(%q, %q) = %v, want %v", tc.rec, tc.live, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOutsideToInsideClockMismatch_MultiZoneMatrix(t *testing.T) {
+	ist, err := time.LoadLocation("Asia/Kolkata")
+	if err != nil {
+		t.Fatalf("load Asia/Kolkata: %v", err)
+	}
+	la, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatalf("load America/Los_Angeles: %v", err)
+	}
+
+	zones := []struct {
+		name string
+		loc  *time.Location
+	}{
+		{"UTC", time.UTC},
+		{"Asia_Kolkata", ist},
+		{"America_Los_Angeles", la},
+	}
+
+	inboundSpellings := []struct {
+		name string
+		text string
+	}{
+		{"z_utc", "/orders?at=2026-12-25T20:00:00Z"},
+		{"ist_plus_0530", "/orders?at=2026-12-26T01:30:00+05:30"},
+		{"est_minus_0500", "/orders?at=2026-12-25T15:00:00-05:00"},
+		{"epoch_sec", `{"at":1798228800}`},
+		{"epoch_ms", `{"at":1798228800000}`},
+	}
+
+	for _, z := range zones {
+		t.Run(z.name, func(t *testing.T) {
+			recAt := time.Date(2026, 12, 25, 10, 15, 30, 0, z.loc)
+			now := time.Date(2026, 12, 26, 14, 42, 10, 0, z.loc)
+			optsNoInbound := Options{RecordedAt: recAt, Now: now}
+
+			for _, sp := range inboundSpellings {
+				t.Run("inbound_"+sp.name, func(t *testing.T) {
+					ks := NewKnownSet()
+					ks.AddInboundTokensFromText(sp.text)
+					ks.Freeze()
+					optsIn := Options{
+						RecordedAt:    recAt,
+						Now:           now,
+						IsKnownValue:  ks.FromOutside,
+						HasInboundDay: ks.HasInboundDay,
+					}
+
+					// Plain live date 2026-12-25 must be refused with inbound day,
+					// allowed without inbound day.
+					if !OutsideToInsideClockMismatchWithOptions("2026-12-24", recAt, "2026-12-25", now, optsIn) {
+						t.Fatalf("zone=%s spelling=%s: expected inbound day 2026-12-25 to be refused", z.name, sp.name)
+					}
+					if OutsideToInsideClockMismatchWithOptions("2026-12-24", recAt, "2026-12-25", now, optsNoInbound) {
+						t.Fatalf("zone=%s spelling=%s: expected 2026-12-25 without inbound day to be allowed", z.name, sp.name)
+					}
+
+					// Rolling now-24h RFC3339 & epoch must be allowed both with and without inbound day.
+					rec24 := recAt.Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+					live24 := now.Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+					if OutsideToInsideClockMismatchWithOptions(rec24, recAt, live24, now, optsIn) {
+						t.Fatalf("zone=%s spelling=%s: expected rolling now-24h RFC3339 to be allowed", z.name, sp.name)
+					}
+					rec24Ep := fmt.Sprintf("%d", recAt.Add(-24*time.Hour).Unix())
+					live24Ep := fmt.Sprintf("%d", now.Add(-24*time.Hour).Unix())
+					if OutsideToInsideClockMismatchWithOptions(rec24Ep, recAt, live24Ep, now, optsIn) {
+						t.Fatalf("zone=%s spelling=%s: expected rolling now-24h epoch to be allowed", z.name, sp.name)
+					}
+
+					// Rolling 7-day list and map must be allowed even when inbound day overlaps.
+					if OutsideToInsideClockMismatchWithOptions(
+						`{"dates":["2026-12-19","2026-12-20","2026-12-21","2026-12-22","2026-12-23","2026-12-24","2026-12-25"]}`, recAt,
+						`{"dates":["2026-12-20","2026-12-21","2026-12-22","2026-12-23","2026-12-24","2026-12-25","2026-12-26"]}`, now,
+						optsIn,
+					) {
+						t.Fatalf("zone=%s spelling=%s: expected rolling 7-day list to be allowed", z.name, sp.name)
+					}
+					if OutsideToInsideClockMismatchWithOptions(
+						`{"usage":{"2026-12-19":1,"2026-12-20":2,"2026-12-21":3,"2026-12-22":4,"2026-12-23":5,"2026-12-24":6,"2026-12-25":7}}`, recAt,
+						`{"usage":{"2026-12-20":1,"2026-12-21":2,"2026-12-22":3,"2026-12-23":4,"2026-12-24":5,"2026-12-25":6,"2026-12-26":7}}`, now,
+						optsIn,
+					) {
+						t.Fatalf("zone=%s spelling=%s: expected rolling 7-day map to be allowed", z.name, sp.name)
+					}
+
+					// Unambiguous process startup at 45m uptime allowed with and without inbound day.
+					recStart := fmt.Sprintf(`{"metadata":{"startup":"%s"}}`, recAt.Add(-72*time.Hour).UTC().Format(time.RFC3339))
+					liveStart := fmt.Sprintf(`{"metadata":{"startup":"%s"}}`, now.Add(-45*time.Minute).UTC().Format(time.RFC3339))
+					if OutsideToInsideClockMismatchWithOptions(recStart, recAt, liveStart, now, optsIn) {
+						t.Fatalf("zone=%s spelling=%s: expected startup at 45m uptime to be allowed with inbound", z.name, sp.name)
+					}
+					if OutsideToInsideClockMismatchWithOptions(recStart, recAt, liveStart, now, optsNoInbound) {
+						t.Fatalf("zone=%s spelling=%s: expected startup at 45m uptime to be allowed without inbound", z.name, sp.name)
+					}
+
+					// Measured duration HH:MM:SS allowed with and without inbound day.
+					if OutsideToInsideClockMismatchWithOptions(`{"duration":"00:00:03"}`, recAt, `{"duration":"00:00:45"}`, now, optsIn) {
+						t.Fatalf("zone=%s spelling=%s: expected duration HH:MM:SS to be allowed", z.name, sp.name)
+					}
+				})
+			}
+
+			// Week end (Sat & Fri), 6h cron next run, and DMY map keys at month turn.
+			wed := time.Date(2026, 12, 23, 10, 0, 0, 0, z.loc)
+			mon := time.Date(2026, 12, 28, 10, 0, 0, 0, z.loc)
+			if OutsideToInsideClockMismatch(`{"to":"2026-12-26"}`, wed, `{"to":"2027-01-02"}`, mon) {
+				t.Fatalf("zone=%s: expected Saturday week end to be allowed", z.name)
+			}
+			if OutsideToInsideClockMismatch(`{"to":"2026-12-25"}`, wed, `{"to":"2027-01-01"}`, mon) {
+				t.Fatalf("zone=%s: expected Friday workweek end to be allowed", z.name)
+			}
+			dec1 := time.Date(2026, 12, 1, 10, 0, 0, 0, z.loc)
+			dec2 := time.Date(2026, 12, 2, 10, 0, 0, 0, z.loc)
+			if OutsideToInsideClockMismatch(`{"counts":{"30/11/2026":1,"01/12/2026":2}}`, dec1, `{"counts":{"01/12/2026":1,"02/12/2026":2}}`, dec2) {
+				t.Fatalf("zone=%s: expected DMY map keys across month turn to be allowed", z.name)
+			}
+			recCron := time.Date(2026, 12, 25, 10, 15, 0, 0, z.loc)
+			nowCron := time.Date(2026, 12, 26, 14, 42, 0, 0, z.loc)
+			recRun := time.Date(2026, 12, 25, 12, 0, 0, 0, z.loc).Format(time.RFC3339)
+			liveRun := time.Date(2026, 12, 26, 18, 0, 0, 0, z.loc).Format(time.RFC3339)
+			if OutsideToInsideClockMismatch(recRun, recCron, liveRun, nowCron) {
+				t.Fatalf("zone=%s: expected 6h cron next run to be allowed", z.name)
+			}
+		})
+	}
+}
