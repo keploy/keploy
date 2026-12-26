@@ -288,10 +288,61 @@ func SameReadableLoginUser(lowerHeader, recRaw, liveRaw string) bool {
 	return ru != "" && lu == ru
 }
 
+// WorkloadTokenSubject returns the readable JWT "sub" claim when rawToken
+// (raw compact 3-part JWS JWT or "Bearer <jwt>") is a Kubernetes workload
+// token whose readable "sub" starts with "system:serviceaccount:".
+func WorkloadTokenSubject(rawToken string) (string, bool) {
+	v := strings.TrimSpace(rawToken)
+	if v == "" || LooksMaskedLoginValue(v) {
+		return "", false
+	}
+	if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
+		v = strings.TrimSpace(v[7:])
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		payload, err = base64.URLEncoding.DecodeString(parts[1])
+	}
+	if err != nil || len(payload) < 2 || payload[0] != '{' {
+		return "", false
+	}
+	var claims struct {
+		Sub string `json:"sub"`
+	}
+	if json.Unmarshal(payload, &claims) != nil {
+		return "", false
+	}
+	sub := strings.TrimSpace(claims.Sub)
+	if !strings.HasPrefix(sub, "system:serviceaccount:") {
+		return "", false
+	}
+	return sub, true
+}
+
+// BothWorkloadTokens reports whether recRaw and liveRaw are both readable
+// Kubernetes workload tokens (sub starts with "system:serviceaccount:").
+// When true, differences in sub, iss, or aud affect candidate ordering only
+// and never cause a refusal.
+func BothWorkloadTokens(recRaw, liveRaw string) bool {
+	if _, ok := WorkloadTokenSubject(recRaw); !ok {
+		return false
+	}
+	_, ok := WorkloadTokenSubject(liveRaw)
+	return ok
+}
+
 // HasDifferentReadableLoginUser reports whether recRaw and liveRaw both carry
 // readable user identities (e.g. JWT sub, HTTP Basic user, static SigV4 key)
-// and name DIFFERENT users.
+// and name DIFFERENT users. Two Kubernetes workload tokens (BothWorkloadTokens)
+// are never treated as different users here; their sub/iss/aud only order.
 func HasDifferentReadableLoginUser(lowerHeader, recRaw, liveRaw string) bool {
+	if BothWorkloadTokens(recRaw, liveRaw) {
+		return false
+	}
 	lu := ReadableLoginUser(lowerHeader, liveRaw)
 	if lu == "" {
 		return false
@@ -1023,6 +1074,9 @@ func (idx *LoginWallIndex) Evaluate(q LoginWallQuery) (refused bool, refusedHead
 		if SameReadableLoginUser(k, recRaw, liveRaw) {
 			continue
 		}
+		if BothWorkloadTokens(recRaw, liveRaw) {
+			continue
+		}
 
 		// Readable user identities that name different users (JWT sub, HTTP
 		// Basic username, static SigV4 key) are never a renewal.
@@ -1170,6 +1224,10 @@ func (idx *LoginWallIndex) IsInTestRenewal(q LoginReadQuery) bool {
 			continue
 		}
 		if SameReadableLoginUser(k, recRaw, liveRaw) {
+			continue
+		}
+		if BothWorkloadTokens(recRaw, liveRaw) {
+			anyDiffering = true
 			continue
 		}
 		if HasDifferentReadableLoginUser(k, recRaw, liveRaw) ||
