@@ -659,10 +659,34 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	// store refused before, so no copy is asked twice: the matches end with
 	// the copies the store lists. Without exact serving the refusal is failed
 	// bookkeeping, and stays the error it was.
+	var refusedNames map[string]struct{}
 	for {
 		var refused *refusedConsume
 		if !errors.As(err, &refused) || !integrations.ConsumeRefused(db, refused.mock.Name) {
 			break
+		}
+		if ctx != nil && ctx.Err() != nil {
+			err = ctx.Err()
+			break
+		}
+		if refusedNames == nil {
+			refusedNames = make(map[string]struct{}, 4)
+		}
+		if refused.mock.Name != "" {
+			if _, seen := refusedNames[refused.mock.Name]; seen {
+				err = nil
+				ok = false
+				resp = nil
+				if miss == nil {
+					miss = &mockMiss{
+						closestMock: refused.mock.Name,
+						matchPhase:  models.MatchPhaseExhausted,
+						why:         fmt.Sprintf("recording %s could not be consumed after retry", refused.mock.Name),
+					}
+				}
+				break
+			}
+			refusedNames[refused.mock.Name] = struct{}{}
 		}
 		waitMySQLLiveConsume(ctx, held, refused.mock.Name)
 		markMySQLOwnTestIndexConsumed(held, refused.mock.Name)
@@ -2538,6 +2562,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 			if len(mysqlWinKeys) > 0 {
 				_ = integrations.AdmitWindowMock(mockDb, fast.mock)
+			}
+			if integrations.RefusesAnswer(mockDb, fast.mock) {
+				return nil, false, nil, &refusedConsume{mock: fast.mock}
 			}
 			liveGuard := beginMySQLLiveConsume(mockDb, req, decodeCtx, fast.mock, fast.resp)
 			liveConsumed := false
@@ -5227,6 +5254,12 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		var liveGuard func(bool)
 		liveConsumed := false
 		if opts.probed == nil && exactServing && !outside && matchedMock != nil && testsOwn(matchedMock) && matchedResp != nil {
+			if integrations.RefusesAnswer(mockDb, matchedMock) {
+				if outsideWriteClaimed {
+					unclaimMySQLOutsideMock(mockDb, matchedMock.Name)
+				}
+				return nil, false, nil, &refusedConsume{mock: matchedMock}
+			}
 			liveGuard = beginMySQLLiveConsume(mockDb, req, decodeCtx, matchedMock, matchedResp)
 			defer func() {
 				if liveGuard != nil {

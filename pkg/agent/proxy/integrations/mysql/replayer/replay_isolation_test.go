@@ -2,6 +2,7 @@ package replayer_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -1723,4 +1725,117 @@ func TestMySQL_OwnAuthMismatchRefusesOverOtherTestAndNamesBothUsers(t *testing.T
 			}
 		})
 	}
+}
+
+// TestMySQL_BackgroundConsumeRefusalNeverSelfDeadlocks reproduces the self-wait
+// where a live call during an open test picks a background recording via the
+// own-test fast path, registers itself in-flight via beginMySQLLiveConsume,
+// and then DeleteFilteredMock -> heldScope.refuses -> HidesBackground ->
+// hasMySQLLiveAnswered -> waitInFlightLive waits on its own in-flight entry
+// forever. Both a single call and two concurrent equal calls must finish
+// within 1 second.
+func TestMySQL_BackgroundConsumeRefusalNeverSelfDeadlocks(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	recBase := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	prepSQL := "INSERT INTO beats (at, note) VALUES (?, ?)"
+
+	runCase := func(t *testing.T, concurrent int) {
+		t.Helper()
+		// Add >= mysqlOwnTestIndexMinMocks padding mocks on a DIFFERENT table
+		// so getOrBuildMySQLOwnTestIndex builds the fast-path index without
+		// competing in the beats statement bucket.
+		padSQL := "INSERT INTO pad_items (v) VALUES (?)"
+		ownOnly := make([]*models.Mock, 0, 42)
+		for i := 0; i < 40; i++ {
+			ownOnly = append(ownOnly, nbMock(
+				fmt.Sprintf("own-pad-%02d", i),
+				i+1,
+				models.LifetimePerTest,
+				map[string]string{"connID": "c1", "database": "central", "statementQuery": padSQL},
+				recBase.Add(time.Duration(i+1)*10*time.Millisecond),
+				nbExecReq(padSQL, fmt.Sprintf("pad-%02d", i)),
+				nbOKResp(fmt.Sprintf("ok-pad-%02d", i), 1),
+			))
+		}
+		mOwn := nbMock("own-beat-1", 101, models.LifetimePerTest,
+			map[string]string{"connID": "c1", "database": "central", "statementQuery": prepSQL},
+			recBase.Add(500*time.Millisecond),
+			nbExecReq(prepSQL, "2026-12-26T09:00:01Z", "beat-rec-1"),
+			nbOKResp("ok-own-1", 1),
+		)
+		mBg1 := nbMock("bg-beat-1", 201, models.LifetimePerTest,
+			map[string]string{"connID": "c1", "database": "central", "statementQuery": prepSQL},
+			recBase.Add(-2*time.Second),
+			nbExecReq(prepSQL, "2026-12-26T09:00:01Z", "beat-bg-1"),
+			nbOKResp("ok-bg-1", 1),
+		)
+		mBg2 := nbMock("bg-beat-2", 202, models.LifetimePerTest,
+			map[string]string{"connID": "c1", "database": "central", "statementQuery": prepSQL},
+			recBase.Add(-1*time.Second),
+			nbExecReq(prepSQL, "2026-12-26T09:00:01Z", "beat-bg-2"),
+			nbOKResp("ok-bg-2", 1),
+		)
+		ownOnly = append(ownOnly, mOwn)
+		allFiltered := append(append([]*models.Mock{}, ownOnly...), mBg1, mBg2)
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{Start: recBase, End: recBase.Add(5 * time.Second)},
+		})
+		mm.SetMocksWithWindow(allFiltered, nil, models.BaseTime, recBase.Add(time.Hour))
+		mm.ServeExactWorker([]string{mBg1.Name, mBg2.Name})
+		mm.ServeExactBackground(models.RecordedWithS12Routing, []string{mBg1.Name, mBg2.Name}, []string{mBg1.Name, mBg2.Name})
+		mm.ServeExactTest("T-bg-hang", ownOnly)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		dc := &wire.DecodeContext{Database: "central", StmtIDToQuery: map[uint32]string{1: prepSQL}}
+		// Call 1 sends a drifted beat: consumes mOwn via Tier 3 (!stmtMatched),
+		// which warms the own-test fast-path index containing mBg1 and mBg2.
+		r1, ok1, miss1, err1 := replayer.MatchForTest(context.Background(), zap.NewNop(), nbExecReq(prepSQL, "2026-12-26T09:00:01Z", "beat-live-1"), mm, dc)
+		if err1 != nil || !ok1 || r1 == nil || r1.Payload != "ok-own-1" {
+			t.Fatalf("call 1 (warm): want ok-own-1, got ok=%v resp=%v err=%v miss=%s", ok1, r1, err1, miss1)
+		}
+
+		// Now mOwn is spent and only worker-background mocks remain in the
+		// warmed index. Call 2 picks mBg1 on the fast path; it MUST NOT
+		// self-wait in waitInFlightLive when DeleteFilteredMock asks RefusesAnswer.
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+		type res struct {
+			ok   bool
+			resp *mysql.Response
+			miss string
+			err  error
+		}
+		done := make(chan res, concurrent)
+		for g := 0; g < concurrent; g++ {
+			go func() {
+				gdc := &wire.DecodeContext{
+					Database:      "central",
+					StmtIDToQuery: map[uint32]string{1: prepSQL},
+				}
+				r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbExecReq(prepSQL, "2026-12-26T09:00:01Z", "beat-bg-1"), mm, gdc)
+				done <- res{ok: ok, resp: r, miss: miss, err: err}
+			}()
+		}
+		for g := 0; g < concurrent; g++ {
+			select {
+			case got := <-done:
+				elapsed := time.Since(start)
+				if errors.Is(got.err, context.DeadlineExceeded) || elapsed >= 800*time.Millisecond {
+					t.Fatalf("call %d waited %s (self-deadlock in waitInFlightLive): ok=%v err=%v", g, elapsed, got.ok, got.err)
+				}
+			case <-time.After(1500 * time.Millisecond):
+				t.Fatalf("call %d hung past 1.5s (self-deadlock in waitInFlightLive)", g)
+			}
+		}
+	}
+
+	t.Run("single_call", func(t *testing.T) { runCase(t, 1) })
+	t.Run("two_concurrent_equal_calls", func(t *testing.T) { runCase(t, 2) })
 }
