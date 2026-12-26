@@ -20,19 +20,33 @@ import (
 const KeylessRequestKey = "\x00keyless"
 
 // RecordedSetKeyRanger is an optional MockMemDb capability that enumerates
-// recordings of kind matching any of keys (models.RequestKeys) in the store's
-// own recorded order across on-disk stores (DiskMocks.RangeKeys) and resident
-// trees, decoding only entries explicitly loaded by load(). Passing
+// EVERY recording of kind in the staged set matching any of keys
+// (models.RequestKeys) in recorded order across on-disk stores (both per-test
+// and session/unfiltered stores), agent-memory-only recordings, and resident
+// views/trees, decoding only entries explicitly loaded by load(). Passing
 // KeylessRequestKey enumerates only the dedicated keyless list for kind.
 //
 // self is the outer MockMemDb passed by the caller so structs that embed
 // *MockManager and override RangeRecordedSet are never bypassed by method
 // promotion. Every production MockMemDb wrapper MUST forward
-// RangeRecordedSetByKeys so 100k-recording stores never fall back to the
-// bounded unkeyed RangeRecordedSet walk. usedIndex is false when no key index
-// is available for kind or keys is empty.
+// RangeRecordedSetByKeys. Note: scopedMockDb and roundScope forward without a
+// worker filter, so the caller checks visibility before serving. usedIndex is
+// false whenever any matching recording could be skipped (no complete key
+// index for kind, empty keys, stale epoch/generation, or read error).
 type RecordedSetKeyRanger interface {
 	RangeRecordedSetByKeys(self MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (usedIndex bool, err error)
+}
+
+// AppStartKeyRanger is an optional MockMemDb capability used exclusively by
+// FindExactAppStartDiskMock during app start (before the first test). Unlike
+// RecordedSetKeyRanger (which always enumerates the complete set including
+// non-resident per-test recordings), RangeAppStartByKeys may skip non-resident
+// per-test recordings belonging to tests before decoding and resolve resident
+// copies in O(1) via the app-start residency map. Note: scopedMockDb and
+// roundScope forward without a worker filter, so the caller checks visibility
+// before serving.
+type AppStartKeyRanger interface {
+	RangeAppStartByKeys(self MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (usedIndex bool, err error)
 }
 
 // AppStartDiskClaimer is an optional MockMemDb capability that atomically
@@ -52,9 +66,9 @@ type AppStartDiskClaimer interface {
 	ClaimAppStartDiskMock(mk *models.Mock, unusedOnly bool) (claimed, firstUse, refused bool)
 }
 
-// RangeRecordedSetByKeys calls db's key-indexed recorded-set ranger when
-// implemented; usedIndex is false when db does not support keyed lookup for
-// kind/keys.
+// RangeRecordedSetByKeys calls db's complete key-indexed recorded-set ranger
+// when implemented; usedIndex is false when db does not support complete keyed
+// lookup for kind/keys or when the snapshot cannot be guaranteed complete.
 func RangeRecordedSetByKeys(db MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (usedIndex bool, err error) {
 	if db == nil || len(keys) == 0 {
 		return false, nil
@@ -65,13 +79,30 @@ func RangeRecordedSetByKeys(db MockMemDb, kind models.Kind, keys []string, visit
 	return false, nil
 }
 
+// RangeAppStartByKeys calls db's app-start-only keyed ranger when implemented,
+// falling back to RangeRecordedSetByKeys on stores that implement only the
+// general RecordedSetKeyRanger interface. Used exclusively by
+// FindExactAppStartDiskMock before the first test.
+func RangeAppStartByKeys(db MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (usedIndex bool, err error) {
+	if db == nil || len(keys) == 0 {
+		return false, nil
+	}
+	if r, ok := db.(AppStartKeyRanger); ok {
+		return r.RangeAppStartByKeys(db, kind, keys, visit)
+	}
+	return RangeRecordedSetByKeys(db, kind, keys, visit)
+}
+
 // AppStartDiskLookup configures FindExactAppStartDiskMock.
 //
 // Caller rules (read before wiring any protocol parser):
 //  1. Memory first: look for an UNUSED exact recording in memory first, then
 //     call FindExactAppStartDiskMock, and only then repeat a used recording in
 //     memory or fall back to a similar match. Returning (nil, nil) does not
-//     prove that no equal recording exists.
+//     prove that no equal recording exists. Note: a recording picked directly
+//     from memory at app start also needs ClaimAppStartDiskMock(mk, true) when
+//     concurrent connections may race for the same start-up recording, or
+//     multiple callers can all pick the first copy (r1).
 //  2. Full equality & tenant/login/database isolation: FindExactAppStartDiskMock
 //     checks no login, database, or tenant itself. Equal MUST verify everything
 //     that makes the call identical (full request, login/user, database, and
@@ -530,7 +561,7 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 	whole := false
 	if len(lookupKeys) > 0 {
 		var err error
-		usedIndex, err = RangeRecordedSetByKeys(db, opts.Kind, lookupKeys, visit)
+		usedIndex, err = RangeAppStartByKeys(db, opts.Kind, lookupKeys, visit)
 		if storeClosed || isAppStartStoreClosedErr(err) {
 			return nil, nil
 		}

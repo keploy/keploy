@@ -9,10 +9,12 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -1547,17 +1549,68 @@ func (a *Agent) diskRecordingSource() func(kind models.Kind, keys []string, visi
 	}
 }
 
-// appStartDiskSource returns a residency-aware keyed disk source for app-start
-// lookup together with whether every recording of the staged set is indexed in
-// the on-disk stores (allOnDisk = len(filtered)==0 && len(unfiltered)==0).
+// buildAgentResidentKeyIndex indexes agent-memory-only recordings (filtered +
+// unfiltered slices that stayed in memory due to missing timestamps or failed
+// disk writes) by (kind, RequestKeys) including KeylessRequestKey.
+func buildAgentResidentKeyIndex(resident []*models.Mock) map[models.Kind]map[string][]*models.Mock {
+	idx := make(map[models.Kind]map[string][]*models.Mock, 4)
+	seenName := make(map[string]struct{}, len(resident))
+	for _, mk := range resident {
+		if mk == nil || mk.Kind == "" || !models.HasRequestKeys(mk.Kind) {
+			continue
+		}
+		if mk.Name != "" {
+			if _, dup := seenName[mk.Name]; dup {
+				continue
+			}
+			seenName[mk.Name] = struct{}{}
+		}
+		byKey := idx[mk.Kind]
+		if byKey == nil {
+			byKey = make(map[string][]*models.Mock, 8)
+			idx[mk.Kind] = byKey
+		}
+		ks := models.RequestKeys(mk)
+		hasKey := false
+		for i, k := range ks {
+			if k == "" {
+				continue
+			}
+			hasKey = true
+			dupKey := false
+			for j := 0; j < i; j++ {
+				if ks[j] == k {
+					dupKey = true
+					break
+				}
+			}
+			if dupKey {
+				continue
+			}
+			byKey[k] = append(byKey[k], mk)
+		}
+		if !hasKey {
+			byKey[integrations.KeylessRequestKey] = append(byKey[integrations.KeylessRequestKey], mk)
+		}
+	}
+	return idx
+}
+
+// appStartDiskSource returns a residency-aware keyed disk source for exact
+// app-start lookup (RangeAppStartByKeys / FindExactAppStartDiskMock only)
+// together with whether every recording of the staged set is indexed in the
+// on-disk stores (allOnDisk = len(filtered)==0 && len(unfiltered)==0).
 //   - unfilteredDisk yields session/connection entries and any resident entry,
 //     skipping non-resident LifetimePerTest entries before decoding;
 //   - per-test diskMocks yields ONLY entries already resident in RAM (e.g.
 //     boot or between-tests pool mocks loaded into MockManager), skipping all
-//     non-resident per-test entries before decoding.
+//     non-resident per-test entries before decoding;
+//   - any agent-memory-only recordings (missing timestamps or failed disk
+//     writes in filtered/unfiltered) are also indexed lazily and merged when
+//     present so no app-start recording held only in agent memory is missed.
 //
-// When both stores exist, matching candidates (typically a handful per key)
-// are merged in ascending ReqTimestampMock order without decoding.
+// Matching candidates across stores are merged stably in ascending
+// ReqTimestampMock order without decoding.
 func (a *Agent) appStartDiskSource() (func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error, bool) {
 	v, ok := a.clientMocks.Load(uint64(0))
 	s, _ := v.(*ClientMockStorage)
@@ -1567,25 +1620,33 @@ func (a *Agent) appStartDiskSource() (func(kind models.Kind, keys []string, isRe
 	s.mu.RLock()
 	disk := s.diskMocks
 	unf := s.unfilteredDisk
-	allOnDisk := (disk != nil || unf != nil) && len(s.filtered) == 0 && len(s.unfiltered) == 0
+	var resident []*models.Mock
+	if n := len(s.filtered) + len(s.unfiltered); n > 0 {
+		resident = make([]*models.Mock, 0, n)
+		resident = append(resident, s.filtered...)
+		resident = append(resident, s.unfiltered...)
+	}
+	allOnDisk := (disk != nil || unf != nil) && len(resident) == 0
 	s.mu.RUnlock()
-	if disk == nil && unf == nil {
+	if disk == nil && unf == nil && len(resident) == 0 {
 		return nil, false
 	}
-	if disk == nil {
+	if disk == nil && len(resident) == 0 {
 		return func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
 			return unf.RangeKeysAppStartTimed(kind, keys, true, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
 				return visit(name, load)
 			})
 		}, allOnDisk
 	}
-	if unf == nil {
+	if unf == nil && len(resident) == 0 {
 		return func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
 			return disk.RangeKeysAppStartTimed(kind, keys, false, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
 				return visit(name, load)
 			})
 		}, allOnDisk
 	}
+	var resOnce sync.Once
+	var resIdx map[models.Kind]map[string][]*models.Mock
 	return func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
 		type entry struct {
 			name      string
@@ -1595,6 +1656,9 @@ func (a *Agent) appStartDiskSource() (func(kind models.Kind, keys []string, isRe
 		var merged []entry
 		seen := make(map[string]struct{})
 		collect := func(d *proxyPkg.DiskMocks, includeSession bool) error {
+			if d == nil {
+				return nil
+			}
 			return d.RangeKeysAppStartTimed(kind, keys, includeSession, isResident, func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool {
 				if name != "" {
 					if _, dup := seen[name]; dup {
@@ -1612,18 +1676,42 @@ func (a *Agent) appStartDiskSource() (func(kind models.Kind, keys []string, isRe
 		if err := collect(disk, false); err != nil {
 			return err
 		}
+		if len(resident) > 0 {
+			resOnce.Do(func() { resIdx = buildAgentResidentKeyIndex(resident) })
+			if byKey := resIdx[kind]; len(byKey) > 0 {
+				for _, k := range keys {
+					if k == "" {
+						continue
+					}
+					for _, mk := range byKey[k] {
+						if mk == nil {
+							continue
+						}
+						if mk.TestModeInfo.Lifetime == models.LifetimePerTest && (isResident == nil || !isResident(mk.Name)) {
+							continue
+						}
+						if mk.Name != "" {
+							if _, dup := seen[mk.Name]; dup {
+								continue
+							}
+							seen[mk.Name] = struct{}{}
+						}
+						m := mk
+						merged = append(merged, entry{
+							name:      m.Name,
+							reqTsNano: m.Spec.ReqTimestampMock.UnixNano(),
+							load:      func() (*models.Mock, error) { return m, nil },
+						})
+					}
+				}
+			}
+		}
 		if len(merged) > 1 {
-			slices.SortFunc(merged, func(a, b entry) int {
+			slices.SortStableFunc(merged, func(a, b entry) int {
 				if a.reqTsNano != b.reqTsNano {
 					if a.reqTsNano < b.reqTsNano {
 						return -1
 					}
-					return 1
-				}
-				if a.name < b.name {
-					return -1
-				}
-				if a.name > b.name {
 					return 1
 				}
 				return 0
@@ -1638,31 +1726,113 @@ func (a *Agent) appStartDiskSource() (func(kind models.Kind, keys []string, isRe
 	}, allOnDisk
 }
 
-// appStartRecordingSource visits only on-disk session-tier recordings
-// (unfilteredDisk, skipping LifetimePerTest entries before decoding) so
-// app-start keyed lookup never decodes non-resident per-test recordings stored
-// in diskMocks. When only per-test recordings spilled to disk (unfilteredDisk
-// is nil), it returns an empty keyed source so resident startup recordings are
-// still served without falling back to an unkeyed walk.
-func (a *Agent) appStartRecordingSource() func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+// recordedSetByKeysSource returns a COMPLETE keyed source over the entire
+// staged set (both unfilteredDisk and per-test diskMocks via RangeKeysTimed
+// skipping no per-test entries, plus any agent-memory-only recordings kept in
+// filtered/unfiltered due to missing timestamps or failed disk writes),
+// merged stably in ascending ReqTimestampMock order. Used by
+// MockManager.RangeRecordedSetByKeys.
+func (a *Agent) recordedSetByKeysSource() func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
 	v, ok := a.clientMocks.Load(uint64(0))
 	s, _ := v.(*ClientMockStorage)
 	if !ok || s == nil {
 		return nil
 	}
 	s.mu.RLock()
+	disk := s.diskMocks
 	unf := s.unfilteredDisk
-	hasPerTestDisk := s.diskMocks != nil
+	var resident []*models.Mock
+	if n := len(s.filtered) + len(s.unfiltered); n > 0 {
+		resident = make([]*models.Mock, 0, n)
+		resident = append(resident, s.filtered...)
+		resident = append(resident, s.unfiltered...)
+	}
 	s.mu.RUnlock()
-	if unf != nil {
-		return unf.RangeKeysSessionOnly
+	if disk == nil && unf == nil && len(resident) == 0 {
+		return nil
 	}
-	if hasPerTestDisk {
-		return func(models.Kind, []string, func(name string, load func() (*models.Mock, error)) bool) error {
-			return nil
+	if disk == nil && len(resident) == 0 {
+		return unf.RangeKeys
+	}
+	if unf == nil && len(resident) == 0 {
+		return disk.RangeKeys
+	}
+	var resOnce sync.Once
+	var resIdx map[models.Kind]map[string][]*models.Mock
+	return func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		type entry struct {
+			name      string
+			reqTsNano int64
+			load      func() (*models.Mock, error)
 		}
+		var merged []entry
+		seen := make(map[string]struct{})
+		collect := func(d *proxyPkg.DiskMocks) error {
+			if d == nil {
+				return nil
+			}
+			return d.RangeKeysTimed(kind, keys, func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool {
+				if name != "" {
+					if _, dup := seen[name]; dup {
+						return true
+					}
+					seen[name] = struct{}{}
+				}
+				merged = append(merged, entry{name: name, reqTsNano: reqTsNano, load: load})
+				return true
+			})
+		}
+		if err := collect(unf); err != nil {
+			return err
+		}
+		if err := collect(disk); err != nil {
+			return err
+		}
+		if len(resident) > 0 {
+			resOnce.Do(func() { resIdx = buildAgentResidentKeyIndex(resident) })
+			if byKey := resIdx[kind]; len(byKey) > 0 {
+				for _, k := range keys {
+					if k == "" {
+						continue
+					}
+					for _, mk := range byKey[k] {
+						if mk == nil {
+							continue
+						}
+						if mk.Name != "" {
+							if _, dup := seen[mk.Name]; dup {
+								continue
+							}
+							seen[mk.Name] = struct{}{}
+						}
+						m := mk
+						merged = append(merged, entry{
+							name:      m.Name,
+							reqTsNano: m.Spec.ReqTimestampMock.UnixNano(),
+							load:      func() (*models.Mock, error) { return m, nil },
+						})
+					}
+				}
+			}
+		}
+		if len(merged) > 1 {
+			slices.SortStableFunc(merged, func(a, b entry) int {
+				if a.reqTsNano != b.reqTsNano {
+					if a.reqTsNano < b.reqTsNano {
+						return -1
+					}
+					return 1
+				}
+				return 0
+			})
+		}
+		for _, e := range merged {
+			if !visit(e.name, e.load) {
+				return nil
+			}
+		}
+		return nil
 	}
-	return nil
 }
 
 // stagedDisks returns every non-nil on-disk store of the staged set (per-test
