@@ -14,6 +14,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher"
 
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -28,7 +29,7 @@ import (
 // all for a service whose protos keploy never saw.
 
 // NoiseFieldPaths are the body noise paths, by field number ("5.9"), that a
-// failed gRPC result's body difference is learned as (ProtoscopeNoisePaths,
+// failed gRPC result's body difference is learned as (NoisePaths,
 // on the protoscope the comparison read), whether or not a schema decoded the
 // bodies.
 //
@@ -91,13 +92,13 @@ func NoiseFieldPaths(r models.Result, ignoreOrdering bool) (paths []string, skip
 		opaque, shapes = d.OpaqueFieldNumbers, d.FieldShapes
 		cutShort = d.FieldShapes != nil && !d.OpaqueFieldsComplete
 	}
-	learned, skipped := protoscopeNoisePathsWith(row.Expected, row.Actual, shapes, opaque, matcher.ResponseIgnoreOrdering(ignoreOrdering))
+	learned, skipped := protobuf.NoisePathsWith(row.Expected, row.Actual, shapes, opaque, matcher.ResponseIgnoreOrdering(ignoreOrdering))
 	if len(learned) > 0 && len(row.UnplacedNoise) > 0 {
 		return nil, nil, fmt.Sprintf("the noise holds body fields by field name to value patterns (%s), which a replay with no schema cannot place: a field learned by number may be one of them, and its entry would overrule that pattern", strings.Join(row.UnplacedNoise, ", ")), models.NoiseFailurePatternTooNarrow
 	}
 	guarded := map[string]string{} // learned path -> the guarded field
 	for _, p := range learned {
-		if g := guardingEntry(p, row.NoiseGuards); g != "" {
+		if g := protobuf.GuardingEntry(p, row.NoiseGuards); g != "" {
 			guarded[p] = g
 		}
 	}
@@ -148,25 +149,6 @@ func decodeJSON(s string) (any, bool) {
 	return v, true
 }
 
-// guardingEntry is the field-number path of the field a pattern noise entry
-// holds (BodyResult.NoiseGuards) that guards the field at path: the field
-// itself, one it lies in, or one inside it. "" if none. An entry learned at
-// path would excuse any value there, so it would overrule the pattern
-// whichever way round the two nest.
-func guardingEntry(path string, held map[string]models.NoiseGuard) string {
-	guards := make([]string, 0, len(held))
-	for g := range held {
-		if g == path || strings.HasPrefix(path, g+".") || strings.HasPrefix(g, path+".") {
-			guards = append(guards, g)
-		}
-	}
-	if len(guards) == 0 {
-		return ""
-	}
-	sort.Strings(guards)
-	return guards[0]
-}
-
 // FieldValuesAt are the values of the field at a field-number path ("5.9")
 // in protoscope text (a BodyResult row of a gRPC message), once each, at
 // most maxShownValues of them ("…" after the last when there are more),
@@ -192,13 +174,13 @@ type shownFieldValues map[string][]string
 // (its keys) only: a value is cut short only once built, and a message's
 // is all of its fields.
 func shownFieldValuesOf(text string, want map[string]string) shownFieldValues {
-	fields, ok := protoscopeFields(text)
+	fields, ok := protobuf.Fields(text)
 	if !ok {
 		return shownFieldValues{}
 	}
 	keys := make([]string, 0, len(want))
 	for k := range fields {
-		if _, ok := want[fieldNoisePath(k)]; ok {
+		if _, ok := want[protobuf.FieldNoisePath(k)]; ok {
 			keys = append(keys, k)
 		}
 	}
@@ -207,10 +189,10 @@ func shownFieldValuesOf(text string, want map[string]string) shownFieldValues {
 	more := map[string]bool{}
 	for _, k := range keys {
 		f := fields[k]
-		if f.kind == kindNoise {
+		if f.Kind == protobuf.KindNoise {
 			continue
 		}
-		np, v := fieldNoisePath(k), shownValue(f)
+		np, v := protobuf.FieldNoisePath(k), shownValue(f)
 		switch {
 		case slices.Contains(out[np], v):
 		case len(out[np]) < maxShownValues:
@@ -225,16 +207,16 @@ func shownFieldValuesOf(text string, want map[string]string) shownFieldValues {
 	return out
 }
 
-func shownValue(f protoscopeField) string {
-	v := f.value
-	switch f.kind {
-	case kindMessage:
-		v = strings.Join(strings.Fields(stripProtoscopeComments(f.inner)), " ")
-	case kindGroup:
+func shownValue(f protobuf.Field) string {
+	v := f.Value
+	switch f.Kind {
+	case protobuf.KindMessage:
+		v = strings.Join(strings.Fields(protobuf.StripComments(f.Inner)), " ")
+	case protobuf.KindGroup:
 		v = "a group"
-	case kindEmpty:
+	case protobuf.KindEmpty:
 		v = `""`
-	case kindBytes:
+	case protobuf.KindBytes:
 		switch {
 		case !utf8.ValidString(v):
 			v = "0x" + hex.EncodeToString([]byte(v))

@@ -263,6 +263,7 @@ func (r *Report) printTests(ctx context.Context, tests []models.TestResult) erro
 		// outgoing call. That is the silent-green case; it gets one line here
 		// whether or not --assert-dependencies was passed.
 		fmt.Fprint(r.out, models.FormatDepNotice(t.Result.DepResult))
+		_, _ = r.out.WriteString(fieldDiffLine(t))
 		// Background writes its window answered by their kind, unchecked: a
 		// report without answers prints nothing more.
 		fmt.Fprint(r.out, uncheckedLines(t))
@@ -1144,7 +1145,7 @@ func (r *Report) extractFailedTestsFromResults(tests []models.TestResult) []mode
 // OBSOLETE (FailureInfo.MappingStale) is admitted too: it is not judged, and
 // fails its run.
 func shouldRenderDiff(result models.TestResult) bool {
-	return result.Status == models.TestStatusFailed || result.Result.HasMissingDeps() || demotedWrongAnswer(result) || models.TestUncertainAnswerCount(&result) > 0
+	return result.Status == models.TestStatusFailed || result.Result.HasMissingDeps() || demotedWrongAnswer(result) || models.TestUncertainAnswerCount(&result) > 0 || passedWithFieldDiff(result)
 }
 
 // demotedWrongAnswer reports whether t is a wrong answer keploy test demoted to
@@ -1292,9 +1293,10 @@ func (r *Report) printFailedTestReports(ctx context.Context, admitted []models.T
 	return nil
 }
 
-// writeDepNoticeSummary appends the compact dependency block, if any.
+// writeDepNoticeSummary appends the compact dependency block and the tests
+// that passed with a protobuf difference, if any.
 func (r *Report) writeDepNoticeSummary(notices, admitted []models.TestResult) error {
-	block := renderDepNoticeSummary(notices, admitted)
+	block := renderDepNoticeSummary(notices, admitted) + renderFieldDiffs(notices)
 	if block == "" {
 		return nil
 	}
@@ -1408,6 +1410,7 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 		// Only its variable places failed it: empty status, header and body
 		// sections would read as if nothing had.
 		sb.WriteString("The comparison of its status, headers and body found no difference: the template variable places above failed this test case.\n")
+		sb.WriteString(fieldDiffLine(test))
 		renderDepResults(sb, test)
 		sb.WriteString("\n--------------------------------------------------------------------\n")
 		return nil
@@ -1441,6 +1444,7 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 		if bodyResult.Normal {
 			continue
 		}
+		bodyResult = readableBody(bodyResult)
 
 		if bodyResult.Type == models.JSON || bodyResult.Type == models.GrpcData {
 			if pkg.IsJSON([]byte(bodyResult.Expected)) && pkg.IsJSON([]byte(bodyResult.Actual)) {
@@ -1477,6 +1481,7 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 	// too (the diff printer buffers and only flushes on Render), so the block
 	// sits in the same place in both modes instead of moving depending on
 	// whether --full was passed.
+	sb.WriteString(fieldDiffLine(test))
 	renderDepResults(sb, test)
 	sb.WriteString(uncertainAnswerLines(test))
 
@@ -1762,6 +1767,7 @@ func (r *Report) renderSingleFullBodyFailedTest(ctx context.Context, sb *strings
 
 	// Dependency assertions sit after the body diffs, using the same
 	// expected/actual vocabulary. No-op when the test carries no rows.
+	sb.WriteString(fieldDiffLine(test))
 	renderDepResults(sb, test)
 	sb.WriteString(uncertainAnswerLines(test))
 
@@ -1910,6 +1916,7 @@ func (r *Report) addBodyDiffs(_ context.Context, test models.TestResult, logDiff
 		if !bodyResult.Normal {
 			// The report holds the expected body as the run resolved it:
 			// each placeholder already at the value it was compared with.
+			bodyResult = readableBody(bodyResult)
 			logDiffs.PushBodyDiff(bodyResult.Expected, bodyResult.Actual, nil)
 		}
 	}

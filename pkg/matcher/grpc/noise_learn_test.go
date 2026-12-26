@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/matcher"
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -445,7 +446,7 @@ func TestFieldValuesAt(t *testing.T) {
 		`9: {"a\nb"}`,
 		`12: {}`,
 		`8: {"` + long + `"}`,
-		`10: ` + noiseMark + `: varint`,
+		`10: ` + protobuf.NoiseMark + `: varint`,
 		`11: 1`, `11: 2`, `11: 3`, `11: 4`, `11: 5`, `11: 6`,
 	}, "\n")
 	for path, want := range map[string][]string{

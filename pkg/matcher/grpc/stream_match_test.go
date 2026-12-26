@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -201,7 +202,7 @@ func TestCompareGrpcMessage_KeyShape(t *testing.T) {
 			expMsg := models.GrpcLengthPrefixedMessage{CompressionFlag: 0, MessageLength: 5, DecodedData: "alpha"}
 			actMsg := models.GrpcLengthPrefixedMessage{CompressionFlag: 1, MessageLength: 5, DecodedData: "brave"}
 
-			compareGrpcMessage(tc.idx, tc.indexed, expMsg, actMsg, differences, result, nil, false, canonOrder{}, nil, zap.NewNop())
+			compareGrpcMessage(tc.idx, tc.indexed, expMsg, actMsg, differences, result, nil, false, protobuf.Order{}, nil, zap.NewNop())
 
 			for _, want := range tc.want {
 				if _, ok := differences[want]; !ok {

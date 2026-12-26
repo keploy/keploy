@@ -12,6 +12,7 @@ import (
 	"github.com/k0kubun/pp/v3"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
@@ -420,7 +421,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	cmps := make([]msgComparison, 0, compareCount)
 	for msgIdx := 0; msgIdx < compareCount; msgIdx++ {
 		cmp := compareGrpcMessage(msgIdx, indexed, expMsgs[msgIdx], actMsgs[msgIdx],
-			differences, result, bodyNoise, ignoreOrdering, canonOrder{unordered: mo.unordered, packed: mo.packed}, mo.warnOnce, logger)
+			differences, result, bodyNoise, ignoreOrdering, protobuf.Order{Unordered: mo.unordered, Packed: mo.packed}, mo.warnOnce, logger)
 		for k, i := range cmp.rows {
 			bodyRows[k] = i
 		}
@@ -428,10 +429,10 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	}
 	// Each message's row carries the fields pattern noise held it to, for a
 	// learner (models.BodyResult.NoiseGuards).
-	guards := noiseGuards(bodyNoise, tc.Noise, mo.noiseGuards)
+	guards := protobuf.NoiseGuards(bodyNoise, tc.Noise, mo.noiseGuards)
 	var unplaced []string
 	if !mo.namesPlaced {
-		unplaced = unplacedNoise(tc.Noise)
+		unplaced = protobuf.UnplacedNoise(tc.Noise)
 	}
 	if guards != nil || unplaced != nil {
 		for i := range result.BodyResult {
@@ -844,7 +845,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		}
 		// A lone message no reading graded has no assessment, as before.
 		if len(assessed) > 0 {
-			bodyAssessment = mergeAssessments(assessed)
+			bodyAssessment = protobuf.MergeAssessments(assessed)
 		}
 	}
 
@@ -880,7 +881,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			uniqueCategories = append(uniqueCategories, cat)
 		}
 	}
-	uniqueCategories = worstSchemaCategory(uniqueCategories)
+	uniqueCategories = protobuf.WorstSchemaCategory(uniqueCategories)
 
 	// Why a field a pattern-guarded entry names is compared is kept with the
 	// result, so the report says it, not only the console.
@@ -1162,7 +1163,7 @@ func compareGrpcMessage(
 	result *models.Result,
 	bodyNoise map[string][]string,
 	ignoreOrdering bool,
-	ord canonOrder,
+	ord protobuf.Order,
 	warnOnce func(key string) bool,
 	logger *zap.Logger,
 ) msgComparison {
@@ -1258,50 +1259,19 @@ func compareGrpcMessage(
 
 		// Per-message only. Canonicalizing a whole stream would sort across
 		// message boundaries and let a reordered stream match.
-		//
-		// Noise first: a field named by its field-number path (body:
-		// ["8.2.1"]) is taken out of both sides, so a timestamp or a
-		// generated id can be denoised without proto files -- the only way an
-		// in-cluster replay, which has none, ever can.
-		//
-		// Then order, as the user configured it (ignoreOrdering, already
-		// resolved: the proven switch always keeps it): different fields
-		// compare in any order, a repeated field's elements in order unless
-		// order is ignored. A reorder alone is then said as one.
-		keepOrder := !ignoreOrdering
-		var invalid []string
-		if expectedDecodedData == actualDecodedData {
-			// The same text strips alike: once, one string for both.
-			expectedDecodedData, invalid = stripProtoscopeNoise(expectedDecodedData, bodyNoise)
-			actualDecodedData = expectedDecodedData
-		} else {
-			expectedDecodedData, invalid = stripProtoscopeNoise(expectedDecodedData, bodyNoise)
-			actualDecodedData, _ = stripProtoscopeNoise(actualDecodedData, bodyNoise)
-		}
+		c := protobuf.Compare(expectedDecodedData, actualDecodedData, bodyNoise, ignoreOrdering, ord)
 		if warnOnce == nil {
 			warnOnce = firstInvalidNoiseWarning
 		}
-		if len(invalid) > 0 && msgIdx == 0 && warnOnce("invalid-noise\x00"+strings.Join(invalid, "\x00")) {
+		if len(c.InvalidNoise) > 0 && msgIdx == 0 && warnOnce("invalid-noise\x00"+strings.Join(c.InvalidNoise, "\x00")) {
 			logger.Warn("these gRPC body noise entries have a pattern that does not compile, so they ignore nothing; fix the pattern",
-				zap.Strings("noise", invalid))
+				zap.Strings("noise", c.InvalidNoise))
 		}
-		var expCanon, actCanon string
-		if expectedDecodedData == actualDecodedData {
-			// Equal texts canonicalize to equal texts (canonicalizePair
-			// is a function of its two inputs): once, and the row's two
-			// sides share the one string, so a passing message holds one
-			// canonical copy, not two.
-			expCanon = canonicalizeSame(expectedDecodedData, keepOrder, ord)
-			actCanon = expCanon
-		} else {
-			expCanon, actCanon = canonicalizePair(expectedDecodedData, actualDecodedData, keepOrder, ord)
-		}
-		decodedDataNormal = expCanon == actCanon
-		if !decodedDataNormal && keepOrder && CanonicalizeTopLevelBlocks(expectedDecodedData) == CanonicalizeTopLevelBlocks(actualDecodedData) {
+		decodedDataNormal = c.Equal
+		if c.Reordered {
 			decodedMessage = reorderedRepeatedMessage
 		}
-		expectedDecodedData = expCanon
-		actualDecodedData = actCanon
+		expectedDecodedData, actualDecodedData = c.Expected, c.Actual
 	}
 
 	if !decodedDataNormal {
@@ -1345,45 +1315,10 @@ func compareGrpcMessage(
 	}
 }
 
-// schemaScale orders the schema categories from least to most severe: a
-// response's schema is unchanged, added to, or broken -- one of them.
-var schemaScale = []models.FailureCategory{models.SchemaUnchanged, models.SchemaAdded, models.SchemaBroken}
-
-// worstSchemaCategory keeps the most severe schema category of cats and
-// every other category as it is: a stream short of a message (broken)
-// whose first standing message only changed a value (unchanged) is a broken
-// schema, never both.
-func worstSchemaCategory(cats []models.FailureCategory) []models.FailureCategory {
-	worst := -1
-	for _, c := range cats {
-		for i, sc := range schemaScale {
-			if c == sc && i > worst {
-				worst = i
-			}
-		}
-	}
-	if worst < 0 {
-		return cats
-	}
-	out := cats[:0:0]
-	for _, c := range cats {
-		keep := true
-		for i, sc := range schemaScale {
-			if c == sc && i != worst {
-				keep = false
-			}
-		}
-		if keep {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
 // gradeMessageBody grades one message's standing body difference: read with
 // a schema (decode, WithAssessmentDecoder) or as JSON, as a JSON difference
 // is; a reorder alone (reorderedOnly, every standing message's) as one;
-// protoscope no schema read, field by field (protoscopeAssessment). A nil
+// protoscope no schema read, field by field (Assess). A nil
 // assessment is a High failure, its categories the reason: a broken schema
 // for a body with no field-by-field reading, an internal failure for JSON
 // that could not be graded.
@@ -1391,10 +1326,10 @@ func gradeMessageBody(exp, act string, reorderedOnly bool, decode func(expected,
 	bodyNoise map[string][]string, ignoreOrdering bool) (*models.FailureAssessment, []models.FailureCategory) {
 	// A reorder alone keeps its own grading and reason below: decoded, it
 	// would read as a value change. A body holding a noise mark (a value its
-	// pattern allowed, stripNoisyBlocks) is not decoded: the schema would read
+	// pattern allowed, StripNoisyBlocks) is not decoded: the schema would read
 	// the mark as the field's value (a 0, or a field of the wrong wire type),
 	// so it is graded by field number below, where the mark is what it is.
-	marked := strings.Contains(exp, noiseMark) || strings.Contains(act, noiseMark)
+	marked := strings.Contains(exp, protobuf.NoiseMark) || strings.Contains(act, protobuf.NoiseMark)
 	if decode != nil && !reorderedOnly && !marked && (!variables.IsJSONDoc(exp) || !variables.IsJSONDoc(act)) {
 		if e, a, ok := decode(exp, act); ok {
 			exp, act = e, a
@@ -1434,7 +1369,7 @@ func gradeMessageBody(exp, act string, reorderedOnly bool, decode func(expected,
 	// No schema read the bodies: their protoscope is graded field by field,
 	// by number and wire type, so a changed value is not taken for a broken
 	// schema.
-	if assess, ok := protoscopeAssessment(exp, act); ok {
+	if assess, ok := protobuf.Assess(exp, act); ok {
 		return assess, assess.Category
 	}
 	// A body with no field-by-field reading → Broken

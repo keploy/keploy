@@ -10748,6 +10748,10 @@ func (r *Replayer) compareHTTPRespForReplay(tc *models.TestCase, actualResponse 
 			// The quiet pre-match prints nothing, its pass line included:
 			// print it here, as Match does when it emits its logs.
 			httpMatcher.PrintPassLine(tc, r.logger, opts...)
+			if d := result.FieldDiff(); d != nil {
+				r.logger.Warn("the test case passed, but its protobuf response is not the recorded one",
+					zap.String("testcase", tc.Name), zap.Stringer("difference", d))
+			}
 			normalizeHTTPRespForReport(tc, actualResponse, originalBodySize)
 			return pass, result
 		}
@@ -10943,6 +10947,9 @@ func (r *Replayer) autoPassHTTPResponseSchemaAddition(tc *models.TestCase, actua
 		bodyNoiseForTestCase(tc.Noise, noiseConfig),
 		r.config.Test.IgnoreOrdering,
 	)
+	if assessment == nil { // not JSON: a protobuf body, which Match graded
+		assessment, assessmentErr = result.FailureInfo.Assessment, nil
+	}
 
 	fields := []zap.Field{
 		zap.String("protocol", "http"),

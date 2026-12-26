@@ -1,4 +1,4 @@
-package grpc
+package protobuf
 
 import (
 	"crypto/sha256"
@@ -27,14 +27,14 @@ import (
 // id in one string field. Read field by field, by number and wire type, it
 // tells a changed value from a changed schema as the JSON grading does.
 
-// protoscopeField is one field occurrence of a protoscope message: its wire
+// Field is one field occurrence of a protoscope message: its wire
 // shape (the kind* constants) and, for a field that is no message, its value.
-type protoscopeField struct {
-	kind  string
-	value string
-	// inner is a message's text inside its braces: read back into bytes
+type Field struct {
+	Kind  string
+	Value string
+	// Inner is a message's text inside its braces: read back into bytes
 	// when the field is a string or bytes after all (reconcileTextMessages).
-	inner string
+	Inner string
 }
 
 // The wire shapes a protoscope field reads as. A length-delimited field is
@@ -52,11 +52,11 @@ const (
 	kindVarint  = "varint"
 	kindI32     = "i32"
 	kindI64     = "i64"
-	kindGroup   = "group"
-	kindMessage = "message"
-	kindBytes   = "bytes" // a string, or bytes written as hex
-	kindEmpty   = "empty" // a length-delimited field of no bytes: "{}"
-	kindNoise   = "noise" // a value a noise pattern allowed; value: its wire class
+	KindGroup   = "group"
+	KindMessage = "message"
+	KindBytes   = "bytes" // a string, or bytes written as hex
+	KindEmpty   = "empty" // a length-delimited field of no bytes: "{}"
+	KindNoise   = "noise" // a value a noise pattern allowed; value: its wire class
 )
 
 // wireClass is the wire type a kind of field is sent as: "len" for every
@@ -64,7 +64,7 @@ const (
 // kind itself.
 func wireClass(kind string) string {
 	switch kind {
-	case kindMessage, kindBytes, kindEmpty:
+	case KindMessage, KindBytes, KindEmpty:
 		return "len"
 	}
 	return kind
@@ -83,55 +83,55 @@ const (
 func lenValue(text string) string {
 	raw, err := protoscope.NewScanner(text).Exec()
 	if err != nil {
-		return "\x00" + normalizeWhitespace(text) // read as written; never equal to bytes read
+		return "\x00" + NormalizeWhitespace(text) // read as written; never equal to bytes read
 	}
 	return string(raw)
 }
 
-// protoscopeFields is each field occurrence of a protoscope message by its
+// Fields is each field occurrence of a protoscope message by its
 // field-number path with each field's occurrence ("5#0.9#0"). ok is false for
 // text that is not wholly fields (a body protoscope could not read as a
 // message, bytes it wrote after one, a tag in long form) or that is too
 // large or deep to walk: such a body has no field-by-field reading.
-func protoscopeFields(s string) (map[string]protoscopeField, bool) {
-	out := map[string]protoscopeField{}
+func Fields(s string) (map[string]Field, bool) {
+	out := map[string]Field{}
 	return out, protoscopeFieldsOf(s, "", 0, out) == walkOK
 }
 
 // protoscopeFieldsOf walks s's fields into out: walkOK, walkInvalid (s is
 // not wholly fields) or walkLimit (s is too large or deep to walk, which no
 // reading of a field as bytes may hide).
-func protoscopeFieldsOf(s, prefix string, depth int, out map[string]protoscopeField) int {
-	if depth > maxCanonDepth || len(s) > maxCanonBytes {
+func protoscopeFieldsOf(s, prefix string, depth int, out map[string]Field) int {
+	if depth > MaxCanonDepth || len(s) > MaxCanonBytes {
 		return walkLimit
 	}
 	seen := map[int]int{}
-	for _, block := range splitTopLevelBlocks(strings.TrimSpace(s)) {
+	for _, block := range SplitTopLevelBlocks(strings.TrimSpace(s)) {
 		block = strings.TrimSpace(block)
 		if block == "" || strings.HasPrefix(block, "#") {
 			continue
 		}
-		n := blockFieldNumber(block)
+		n := BlockFieldNumber(block)
 		if n < 0 {
 			return walkInvalid
 		}
-		path := fieldPath(prefix, n) + "#" + strconv.Itoa(seen[n])
+		path := FieldPath(prefix, n) + "#" + strconv.Itoa(seen[n])
 		seen[n]++
 		rest := strings.TrimSpace(block[strings.Index(block, ":")+1:])
 		if strings.HasPrefix(rest, "!{") || strings.HasPrefix(rest, "{") {
 			// Nothing but a comment may follow the closing brace: protoscope
 			// writes bytes it could not read as fields after the last field
 			// it could, and they would be dropped unseen.
-			open := indexFirstOpenBrace(block)
-			closeIdx := findMatchingCloseBrace(block, open)
-			if closeIdx <= open || strings.TrimSpace(stripProtoscopeComments(block[closeIdx+1:])) != "" {
+			open := IndexFirstOpenBrace(block)
+			closeIdx := FindMatchingCloseBrace(block, open)
+			if closeIdx <= open || strings.TrimSpace(StripComments(block[closeIdx+1:])) != "" {
 				return walkInvalid
 			}
 		}
 		switch {
 		case strings.HasPrefix(rest, "!{"):
-			out[path] = protoscopeField{kind: kindGroup}
-			inner, ok := nestedMessage(block)
+			out[path] = Field{Kind: KindGroup}
+			inner, ok := NestedMessage(block)
 			if !ok {
 				return walkInvalid
 			}
@@ -139,16 +139,16 @@ func protoscopeFieldsOf(s, prefix string, depth int, out map[string]protoscopeFi
 				return w
 			}
 		case strings.HasPrefix(rest, "{"):
-			inner, nested := nestedMessage(block)
+			inner, nested := NestedMessage(block)
 			switch {
-			case nested && strings.TrimSpace(stripProtoscopeComments(inner)) == "":
-				out[path] = protoscopeField{kind: kindEmpty}
-			case nested && allFields(inner):
-				out[path] = protoscopeField{kind: kindMessage, inner: inner}
+			case nested && strings.TrimSpace(StripComments(inner)) == "":
+				out[path] = Field{Kind: KindEmpty}
+			case nested && AllFields(inner):
+				out[path] = Field{Kind: KindMessage, Inner: inner}
 				// Walked into a map of their own, kept only when they walk:
 				// fields that do not ("6:EGROUP") are no valid message, the
 				// field is bytes, or the body has no field-by-field reading.
-				fields := map[string]protoscopeField{}
+				fields := map[string]Field{}
 				if w := protoscopeFieldsOf(inner, path, depth+1, fields); w == walkLimit {
 					return w
 				} else if w == walkInvalid {
@@ -156,7 +156,7 @@ func protoscopeFieldsOf(s, prefix string, depth int, out map[string]protoscopeFi
 					if err != nil {
 						return walkInvalid
 					}
-					out[path] = protoscopeField{kind: kindBytes, value: string(raw)}
+					out[path] = Field{Kind: KindBytes, Value: string(raw)}
 					break
 				}
 				for k, f := range fields {
@@ -164,25 +164,25 @@ func protoscopeFieldsOf(s, prefix string, depth int, out map[string]protoscopeFi
 				}
 			case nested:
 				// Bytes protoscope wrote as hex.
-				out[path] = protoscopeField{kind: kindBytes, value: lenValue(inner)}
+				out[path] = Field{Kind: KindBytes, Value: lenValue(inner)}
 			default:
-				v := strings.TrimSpace(stripProtoscopeComments(rest))
+				v := strings.TrimSpace(StripComments(rest))
 				if strings.HasPrefix(v, "{") && strings.HasSuffix(v, "}") {
 					v = v[1 : len(v)-1]
 				}
-				out[path] = protoscopeField{kind: kindBytes, value: lenValue(v)}
+				out[path] = Field{Kind: KindBytes, Value: lenValue(v)}
 			}
-		case strings.HasPrefix(strings.TrimSpace(rest), noiseMark):
-			// A value its noise pattern allowed (stripNoisyBlocks), of the
+		case strings.HasPrefix(strings.TrimSpace(rest), NoiseMark):
+			// A value its noise pattern allowed (StripNoisyBlocks), of the
 			// wire class the mark ends with.
-			wire := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rest), noiseMark), ": ")
-			out[path] = protoscopeField{kind: kindNoise, value: wire}
+			wire := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rest), NoiseMark), ": ")
+			out[path] = Field{Kind: KindNoise, Value: wire}
 		default:
 			kind, ok := scalarKind(rest)
 			if !ok {
 				return walkInvalid
 			}
-			out[path] = protoscopeField{kind: kind, value: protoscopeValue(block)}
+			out[path] = Field{Kind: kind, Value: FieldValue(block)}
 		}
 	}
 	return walkOK
@@ -230,16 +230,16 @@ func varintLow32(v string) (uint64, bool) {
 
 // holdsDefault reports whether a field holds its proto3 default: zero, an
 // empty string or bytes (a negative zero float is no default).
-func holdsDefault(f protoscopeField) bool {
-	switch f.kind {
-	case kindEmpty:
+func holdsDefault(f Field) bool {
+	switch f.Kind {
+	case KindEmpty:
 		return true
-	case kindBytes:
-		return f.value == ""
+	case KindBytes:
+		return f.Value == ""
 	case kindVarint:
-		return varintZero(f.value)
+		return varintZero(f.Value)
 	case kindI32, kindI64:
-		v := strings.TrimSuffix(strings.TrimSuffix(f.value, "i64"), "i32")
+		v := strings.TrimSuffix(strings.TrimSuffix(f.Value, "i64"), "i32")
 		if h, ok := strings.CutPrefix(v, "0x"); ok {
 			n, err := strconv.ParseUint(h, 16, 64)
 			return err == nil && n == 0
@@ -349,13 +349,13 @@ func messageText(inner string) (string, bool) {
 // id's bytes read as floats); a real message all of whose bytes print is
 // one of text fields only (each tag and length a printable byte: fields 4
 // to 15 holding 32 to 126 bytes of text), which stays a message.
-func stringLike(fields map[string]protoscopeField, children map[string][]string, p string) bool {
-	if _, ok := messageText(fields[p].inner); !ok {
+func stringLike(fields map[string]Field, children map[string][]string, p string) bool {
+	if _, ok := messageText(fields[p].Inner); !ok {
 		return false
 	}
 	for _, q := range children[p] {
-		switch fields[q].kind {
-		case kindVarint, kindI32, kindI64, kindGroup:
+		switch fields[q].Kind {
+		case kindVarint, kindI32, kindI64, KindGroup:
 			return true
 		}
 	}
@@ -365,7 +365,7 @@ func stringLike(fields map[string]protoscopeField, children map[string][]string,
 // childIndex lists each field occurrence's direct children ("5#0" ->
 // ["5#0.9#0", ...]), so a message's fields are found without a walk of every
 // field.
-func childIndex(fields map[string]protoscopeField) map[string][]string {
+func childIndex(fields map[string]Field) map[string][]string {
 	out := map[string][]string{}
 	for q := range fields {
 		if i := strings.LastIndex(q, "."); i >= 0 {
@@ -377,7 +377,7 @@ func childIndex(fields map[string]protoscopeField) map[string][]string {
 
 // dropUnder deletes every field under path (not path itself), found through
 // children (childIndex).
-func dropUnder(fields map[string]protoscopeField, children map[string][]string, path string) {
+func dropUnder(fields map[string]Field, children map[string][]string, path string) {
 	for _, q := range children[path] {
 		dropUnder(fields, children, q)
 		delete(fields, q)
@@ -402,15 +402,15 @@ func dropUnder(fields map[string]protoscopeField, children map[string][]string, 
 // The fields read as a message are dropped. Both sides parsing as messages
 // (an empty field "{}" parses as one) are otherwise compared field by field,
 // as is a field the schema defines as a message.
-func reconcileTextMessages(exp, act map[string]protoscopeField, shapes map[string]models.GrpcFieldShape) {
+func reconcileTextMessages(exp, act map[string]Field, shapes map[string]models.GrpcFieldShape) {
 	expChildren, actChildren := childIndex(exp), childIndex(act)
-	asBytes := func(fields map[string]protoscopeField, children map[string][]string, p string) {
-		raw, err := protoscope.NewScanner(fields[p].inner).Exec()
+	asBytes := func(fields map[string]Field, children map[string][]string, p string) {
+		raw, err := protoscope.NewScanner(fields[p].Inner).Exec()
 		if err != nil {
 			return
 		}
 		dropUnder(fields, children, p)
-		fields[p] = protoscopeField{kind: kindBytes, value: string(raw)}
+		fields[p] = Field{Kind: KindBytes, Value: string(raw)}
 	}
 	expBytes := func(p string) { asBytes(exp, expChildren, p) }
 	actBytes := func(p string) { asBytes(act, actChildren, p) }
@@ -419,30 +419,30 @@ func reconcileTextMessages(exp, act map[string]protoscopeField, shapes map[strin
 		if !found {
 			continue
 		}
-		switch k := shapes[fieldNoisePath(p)].Kind; {
+		switch k := shapes[FieldNoisePath(p)].Kind; {
 		case k == models.GrpcFieldMessage:
 		case k == models.GrpcFieldString || k == models.GrpcFieldBytes ||
-			k == models.GrpcFieldScalar && shapes[fieldNoisePath(p)].Repeated:
+			k == models.GrpcFieldScalar && shapes[FieldNoisePath(p)].Repeated:
 			// A string, bytes, or a packed list of scalars.
-			if e.kind == kindMessage {
+			if e.Kind == KindMessage {
 				expBytes(p)
 			}
-			if a.kind == kindMessage {
+			if a.Kind == KindMessage {
 				actBytes(p)
 			}
-		case e.kind == kindMessage && a.kind == kindBytes:
+		case e.Kind == KindMessage && a.Kind == KindBytes:
 			expBytes(p)
-		case a.kind == kindMessage && e.kind == kindBytes:
+		case a.Kind == KindMessage && e.Kind == KindBytes:
 			actBytes(p)
-		case e.kind == kindMessage && a.kind == kindEmpty:
+		case e.Kind == KindMessage && a.Kind == KindEmpty:
 			if stringLike(exp, expChildren, p) {
 				expBytes(p)
 			}
-		case a.kind == kindMessage && e.kind == kindEmpty:
+		case a.Kind == KindMessage && e.Kind == KindEmpty:
 			if stringLike(act, actChildren, p) {
 				actBytes(p)
 			}
-		case e.kind == kindMessage && a.kind == kindMessage && e.inner != a.inner:
+		case e.Kind == KindMessage && a.Kind == KindMessage && e.Inner != a.Inner:
 			if stringLike(exp, expChildren, p) && stringLike(act, actChildren, p) {
 				expBytes(p)
 				actBytes(p)
@@ -453,7 +453,7 @@ func reconcileTextMessages(exp, act map[string]protoscopeField, shapes map[strin
 
 // lenBytes reports whether f is a length-delimited field read as bytes or
 // empty, its value the bytes it holds.
-func lenBytes(f protoscopeField) bool { return f.kind == kindBytes || f.kind == kindEmpty }
+func lenBytes(f Field) bool { return f.Kind == KindBytes || f.Kind == KindEmpty }
 
 // packedElements are a packed list's elements, each the value its field
 // reads it as (packedVarints; a fixed-width element its bytes), by the
@@ -516,25 +516,25 @@ func packedCount(raw string, shape models.GrpcFieldShape) int {
 // schema). An empty one could be any length-delimited field. A value a noise
 // pattern allowed is of the wire class its mark names (any, for a mark that
 // names none).
-func sameWireShape(a, b protoscopeField) bool {
-	if a.kind == kindNoise || b.kind == kindNoise {
-		class := func(f protoscopeField) string {
-			if f.kind == kindNoise {
-				return f.value
+func sameWireShape(a, b Field) bool {
+	if a.Kind == KindNoise || b.Kind == KindNoise {
+		class := func(f Field) string {
+			if f.Kind == KindNoise {
+				return f.Value
 			}
-			return wireClass(f.kind)
+			return wireClass(f.Kind)
 		}
 		return class(a) == "" || class(b) == "" || class(a) == class(b)
 	}
-	return sameKind(a.kind, b.kind)
+	return sameKind(a.Kind, b.Kind)
 }
 
 func sameKind(a, b string) bool {
 	if a == b {
 		return true
 	}
-	lenDelimited := func(k string) bool { return k == kindMessage || k == kindBytes || k == kindEmpty }
-	return (a == kindEmpty && lenDelimited(b)) || (b == kindEmpty && lenDelimited(a))
+	lenDelimited := func(k string) bool { return k == KindMessage || k == KindBytes || k == KindEmpty }
+	return (a == KindEmpty && lenDelimited(b)) || (b == KindEmpty && lenDelimited(a))
 }
 
 // protoscopeDiff is how two protoscope messages differ, by the paths body
@@ -562,7 +562,7 @@ type protoscopeDiff struct {
 }
 
 // diffProtoscope compares two protoscope messages field by field. ok is false
-// when either has no field-by-field reading (protoscopeFields).
+// when either has no field-by-field reading (Fields).
 //
 // An occurrence one side lacks is judged at the outermost such occurrence
 // (a message removed is that field removed, not each field inside it too):
@@ -585,14 +585,14 @@ func diffProtoscope(expected, actual string, shapes map[string]models.GrpcFieldS
 	return diffFields(exp, act, shapes), true
 }
 
-// protoscopeFieldsOfBoth is each side's fields as walked (protoscopeFields),
+// protoscopeFieldsOfBoth is each side's fields as walked (Fields),
 // read with the schema's shapes (reconcileTextMessages); ok is false when
 // either has no field-by-field reading.
-func protoscopeFieldsOfBoth(expected, actual string, shapes map[string]models.GrpcFieldShape) (exp, act map[string]protoscopeField, ok bool) {
-	if exp, ok = protoscopeFields(expected); !ok {
+func protoscopeFieldsOfBoth(expected, actual string, shapes map[string]models.GrpcFieldShape) (exp, act map[string]Field, ok bool) {
+	if exp, ok = Fields(expected); !ok {
 		return nil, nil, false
 	}
-	if act, ok = protoscopeFields(actual); !ok {
+	if act, ok = Fields(actual); !ok {
 		return nil, nil, false
 	}
 	reconcileTextMessages(exp, act, shapes)
@@ -601,24 +601,24 @@ func protoscopeFieldsOfBoth(expected, actual string, shapes map[string]models.Gr
 
 // diffFields is diffProtoscope of two sides' fields as walked
 // (protoscopeFieldsOfBoth).
-func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.GrpcFieldShape) protoscopeDiff {
+func diffFields(exp, act map[string]Field, shapes map[string]models.GrpcFieldShape) protoscopeDiff {
 	d := protoscopeDiff{
 		added: map[string]bool{}, removed: map[string]bool{}, typeChanges: map[string]bool{}, valueChanges: map[string]bool{},
 		countChanges: map[string]bool{}, repeatedMessages: map[string]bool{}, namesMessage: map[string]bool{},
 		expVals: map[string][]string{}, actVals: map[string][]string{},
 		packedExp: map[string][]string{}, packedAct: map[string][]string{},
 	}
-	oneSided := func(p string, own, other map[string]protoscopeField, into map[string]bool) {
+	oneSided := func(p string, own, other map[string]Field, into map[string]bool) {
 		parent := ""
 		if i := strings.LastIndex(p, "."); i >= 0 {
 			parent = p[:i]
 		}
-		if o, there := other[parent]; parent != "" && (!there || (o.kind != kindMessage && o.kind != kindGroup && o.kind != kindEmpty)) {
+		if o, there := other[parent]; parent != "" && (!there || (o.Kind != KindMessage && o.Kind != KindGroup && o.Kind != KindEmpty)) {
 			// Judged at its outermost occurrence one side lacks, or
 			// with its message's change of wire shape.
 			return
 		}
-		np := fieldNoisePath(p)
+		np := FieldNoisePath(p)
 		first, repeated := other[p[:strings.LastIndex(p, "#")]+"#0"]
 		switch {
 		case shapes[np].ImplicitPresence && !repeated && holdsDefault(own[p]):
@@ -636,61 +636,61 @@ func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.Gr
 	}
 	// A field is a repeated field of messages when it occurs more than once
 	// on either side and any occurrence is a message.
-	for _, fields := range []map[string]protoscopeField{exp, act} {
+	for _, fields := range []map[string]Field{exp, act} {
 		for p, f := range fields {
-			if f.kind != kindMessage && f.kind != kindGroup {
+			if f.Kind != KindMessage && f.Kind != KindGroup {
 				continue
 			}
 			field := p[:strings.LastIndex(p, "#")]
 			_, expMore := exp[field+"#1"]
 			_, actMore := act[field+"#1"]
 			if expMore || actMore {
-				d.repeatedMessages[fieldNoisePath(p)] = true
+				d.repeatedMessages[FieldNoisePath(p)] = true
 			}
 		}
 	}
 	for p, e := range exp {
 		a, found := act[p]
-		np := fieldNoisePath(p)
+		np := FieldNoisePath(p)
 		switch {
 		case !found:
 			oneSided(p, exp, act, d.removed)
 		case !sameWireShape(e, a):
 			d.typeChanges[np] = true
-		case (e.kind == kindNoise) != (a.kind == kindNoise):
+		case (e.Kind == KindNoise) != (a.Kind == KindNoise):
 			// A value its noise pattern allows on one side, one it does not
 			// (or a message) on the other: a changed value.
 			d.valueChanges[np] = true
-			d.expVals[np] = append(d.expVals[np], e.value)
-			d.actVals[np] = append(d.actVals[np], a.value)
-		case e.kind == kindMessage || e.kind == kindGroup || a.kind == kindMessage || a.kind == kindGroup:
+			d.expVals[np] = append(d.expVals[np], e.Value)
+			d.actVals[np] = append(d.actVals[np], a.Value)
+		case e.Kind == KindMessage || e.Kind == KindGroup || a.Kind == KindMessage || a.Kind == KindGroup:
 			// A message, on either side, is its fields, judged themselves; a
 			// path naming it would silence them all (another occurrence of
 			// its field may be a string).
 			d.namesMessage[np] = true
-		case e.kind == kindVarint && a.kind == kindVarint && varintText(e.value) == varintText(a.value):
+		case e.Kind == kindVarint && a.Kind == kindVarint && varintText(e.Value) == varintText(a.Value):
 			// The same varint written in more bytes than it needs.
-		case e.kind == kindVarint && a.kind == kindVarint && shapes[np].Bool && varintZero(e.value) == varintZero(a.value):
+		case e.Kind == kindVarint && a.Kind == kindVarint && shapes[np].Bool && varintZero(e.Value) == varintZero(a.Value):
 			// A bool written as another varint of the same truth: the same
 			// value (the schema says so).
-		case e.kind == kindVarint && a.kind == kindVarint && shapes[np].Varint32 && sameLow32(e.value, a.value):
+		case e.Kind == kindVarint && a.Kind == kindVarint && shapes[np].Varint32 && sameLow32(e.Value, a.Value):
 			// A 32-bit field (an int32 written as ten bytes, say) whose
 			// varints differ only above the 32 bits it is read from.
-		case e.value != a.value && lenBytes(e) && lenBytes(a) && samePackedVarints(e.value, a.value, shapes[np]):
+		case e.Value != a.Value && lenBytes(e) && lenBytes(a) && samePackedVarints(e.Value, a.Value, shapes[np]):
 			// A packed list of varints, each element the same value as its
 			// field reads it (a bool's truth, a 32-bit field's low bits)
 			// however it is written.
-		case e.value != a.value && lenBytes(e) && lenBytes(a) && packedCount(e.value, shapes[np]) != packedCount(a.value, shapes[np]):
+		case e.Value != a.Value && lenBytes(e) && lenBytes(a) && packedCount(e.Value, shapes[np]) != packedCount(a.Value, shapes[np]):
 			// A packed list (the schema says a repeated scalar) holding
 			// more or fewer elements, or one that does not read as one.
 			d.countChanges[np] = true
-		case e.value != a.value:
+		case e.Value != a.Value:
 			d.valueChanges[np] = true
-			d.expVals[np] = append(d.expVals[np], e.value)
-			d.actVals[np] = append(d.actVals[np], a.value)
+			d.expVals[np] = append(d.expVals[np], e.Value)
+			d.actVals[np] = append(d.actVals[np], a.Value)
 			if lenBytes(e) && lenBytes(a) {
-				d.packedExp[np] = append(d.packedExp[np], e.value)
-				d.packedAct[np] = append(d.packedAct[np], a.value)
+				d.packedExp[np] = append(d.packedExp[np], e.Value)
+				d.packedAct[np] = append(d.packedAct[np], a.Value)
 			}
 		default:
 			// The same value on both sides (a value its pattern allowed on
@@ -712,7 +712,7 @@ func diffFields(exp, act map[string]protoscopeField, shapes map[string]models.Gr
 // listOccurrences is each occurrence of a field in fields (one per message
 // holding it: its path less the element's index, "2#0.1"), its elements'
 // paths in order ("" for a gap).
-func listOccurrences(fields map[string]protoscopeField) map[string][]string {
+func listOccurrences(fields map[string]Field) map[string][]string {
 	out := map[string][]string{}
 	for p := range fields {
 		cut := strings.LastIndex(p, "#")
@@ -755,7 +755,7 @@ func listOccurrences(fields map[string]protoscopeField) map[string][]string {
 // elements again for each list holding them, each leaf keyed by its path in
 // the element: about the body's fields times the square of the depth of
 // judged lists around them, plus the pairing's own (matcher.PairLeaves).
-func pairOccurrences(exp, act map[string]protoscopeField, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, keepOrder bool, judge func(np string) bool) (paired map[string]protoscopeField, moved, unpairable, pairedLists map[string]string) {
+func pairOccurrences(exp, act map[string]Field, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, keepOrder bool, judge func(np string) bool) (paired map[string]Field, moved, unpairable, pairedLists map[string]string) {
 	paired, moved, unpairable, pairedLists = act, map[string]string{}, map[string]string{}, map[string]string{}
 	e := listOccurrences(exp)
 	// By depth (the "#"s in an occurrence's path), outermost first: an
@@ -786,7 +786,7 @@ func pairOccurrences(exp, act map[string]protoscopeField, shapes map[string]mode
 			if len(ev) != len(av) || insideOccurrence(list, unpairable) {
 				continue
 			}
-			np := fieldNoisePath(list)
+			np := FieldNoisePath(list)
 			admit, seen := judged[np]
 			if !seen {
 				admit = judge(np)
@@ -830,7 +830,7 @@ func pairOccurrences(exp, act map[string]protoscopeField, shapes map[string]mode
 		if len(renames) == 0 {
 			continue
 		}
-		next := make(map[string]protoscopeField, len(paired))
+		next := make(map[string]Field, len(paired))
 		for p, f := range paired {
 			next[renamedPath(p, renames)] = f
 		}
@@ -841,9 +841,9 @@ func pairOccurrences(exp, act map[string]protoscopeField, shapes map[string]mode
 
 // holdsMessages reports whether any of a list's elements is a message (or
 // a group): one holding fields (children), as protoscope read it.
-func holdsMessages(fields map[string]protoscopeField, children map[string][]string, elements []string) bool {
+func holdsMessages(fields map[string]Field, children map[string][]string, elements []string) bool {
 	for _, p := range elements {
-		if k := fields[p].kind; k == kindMessage || k == kindGroup || len(children[p]) > 0 {
+		if k := fields[p].Kind; k == KindMessage || k == KindGroup || len(children[p]) > 0 {
 			return true
 		}
 	}
@@ -908,24 +908,24 @@ func occurrenceOf[V any](p string, occurrences map[string]V) string {
 // by its digest; a value a noise pattern allowed, and a proto3 default
 // written out, left out. An element that is no message is the one leaf of
 // its value.
-func elementLeaves(fields map[string]protoscopeField, children map[string][]string, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, p string) map[string]struct{} {
+func elementLeaves(fields map[string]Field, children map[string][]string, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, p string) map[string]struct{} {
 	return elementLeavesExcept(fields, children, shapes, opaque, p, nil)
 }
 
 // elementLeavesExcept is elementLeaves with the fields whose noise path
 // except holds (nil: none) left out, and what they hold.
-func elementLeavesExcept(fields map[string]protoscopeField, children map[string][]string, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, p string, except map[string]bool) map[string]struct{} {
+func elementLeavesExcept(fields map[string]Field, children map[string][]string, shapes map[string]models.GrpcFieldShape, opaque map[string]bool, p string, except map[string]bool) map[string]struct{} {
 	out := map[string]struct{}{}
 	if p == "" {
 		return out
 	}
 	var walk func(q string)
 	walk = func(q string) {
-		if q != p && except[fieldNoisePath(q)] {
+		if q != p && except[FieldNoisePath(q)] {
 			return
 		}
 		f := fields[q]
-		if q != p && opaque[fieldNoisePath(q)] {
+		if q != p && opaque[FieldNoisePath(q)] {
 			// An entry of an opaque field (a map's), which the matcher
 			// may have compared in any order: one leaf, by its contents,
 			// at the field's path, whatever its index.
@@ -935,10 +935,10 @@ func elementLeavesExcept(fields map[string]protoscopeField, children map[string]
 			out[strconv.Quote(rel[:strings.LastIndex(rel, "#")])+strconv.Quote("entry")+strconv.Quote(string(sum[:]))] = struct{}{}
 			return
 		}
-		switch f.kind {
-		case kindNoise:
+		switch f.Kind {
+		case KindNoise:
 			return
-		case kindMessage, kindGroup:
+		case KindMessage, KindGroup:
 			if len(children[q]) > 0 {
 				for _, c := range children[q] {
 					walk(c)
@@ -946,8 +946,8 @@ func elementLeavesExcept(fields map[string]protoscopeField, children map[string]
 				return
 			}
 		}
-		shape := shapes[fieldNoisePath(q)]
-		if values, ok := packedElements(f.value, shape); ok && lenBytes(f) && q != p {
+		shape := shapes[FieldNoisePath(q)]
+		if values, ok := packedElements(f.Value, shape); ok && lenBytes(f) && q != p {
 			// A packed list is its elements, each a leaf at its index, as
 			// the same list written unpacked is: both encodings vote alike.
 			rel := q[len(p):]
@@ -980,11 +980,11 @@ func elementLeavesExcept(fields map[string]protoscopeField, children map[string]
 // values: shape; an empty field as empty bytes), a long value by its digest.
 // ok is false for a proto3 default written out, the same as none, unless
 // the field is the element itself (element).
-func leafValue(f protoscopeField, shape models.GrpcFieldShape, element bool) (kind, v string, ok bool) {
+func leafValue(f Field, shape models.GrpcFieldShape, element bool) (kind, v string, ok bool) {
 	if shape.ImplicitPresence && holdsDefault(f) && !element {
 		return "", "", false
 	}
-	kind, v = f.kind, f.value
+	kind, v = f.Kind, f.Value
 	switch {
 	case kind == kindVarint:
 		switch low, ok := varintLow32(v); {
@@ -996,7 +996,7 @@ func leafValue(f protoscopeField, shape models.GrpcFieldShape, element bool) (ki
 			v = varintText(v)
 		}
 	case lenBytes(f):
-		kind = kindBytes
+		kind = KindBytes
 		if values, ok := packedVarints(v, shape); ok {
 			v = fmt.Sprint(values)
 		}
@@ -1008,7 +1008,7 @@ func leafValue(f protoscopeField, shape models.GrpcFieldShape, element bool) (ki
 	return kind, v, true
 }
 
-// protoscopeAssessment grades the difference between two protoscope messages
+// Assess grades the difference between two protoscope messages
 // (as compared: noise taken out, canonicalized) field by field, as
 // matcher.ComputeFailureAssessmentJSON grades a JSON difference: a field
 // removed or of another wire shape is a broken schema (High); only fields
@@ -1017,9 +1017,9 @@ func leafValue(f protoscopeField, shape models.GrpcFieldShape, element bool) (ki
 // are named by their field-number paths, as body noise names them ("5.9").
 //
 // ok is false when either side has no field-by-field reading
-// (protoscopeFields) or no field differs at all: the caller grades those as it
+// (Fields) or no field differs at all: the caller grades those as it
 // always has.
-func protoscopeAssessment(expected, actual string) (*models.FailureAssessment, bool) {
+func Assess(expected, actual string) (*models.FailureAssessment, bool) {
 	d, ok := diffProtoscope(expected, actual, nil)
 	if !ok {
 		return nil, false
@@ -1070,9 +1070,9 @@ func gradeFieldChanges(assess *models.FailureAssessment) bool {
 	return true
 }
 
-// mergeAssessments is one assessment of a stream's messages: every field
+// MergeAssessments is one assessment of a stream's messages: every field
 // each names, graded together. One message is returned as it is.
-func mergeAssessments(all []*models.FailureAssessment) *models.FailureAssessment {
+func MergeAssessments(all []*models.FailureAssessment) *models.FailureAssessment {
 	if len(all) == 1 {
 		return all[0]
 	}
@@ -1098,7 +1098,7 @@ func mergeAssessments(all []*models.FailureAssessment) *models.FailureAssessment
 	// The messages' categories, with the one the merged lists grade to.
 	cats = append(cats, merged.Category...)
 	merged.Category = nil
-	for _, c := range worstSchemaCategory(cats) {
+	for _, c := range WorstSchemaCategory(cats) {
 		if !slices.Contains(merged.Category, c) {
 			merged.Category = append(merged.Category, c)
 		}
@@ -1129,9 +1129,9 @@ func isFieldListReason(r string) bool {
 	return strings.HasPrefix(r, "Removed fields: ") || strings.HasPrefix(r, "Type changes at: ")
 }
 
-// fieldNoisePath is a field occurrence path ("5#0.9#0") as body noise names its
+// FieldNoisePath is a field occurrence path ("5#0.9#0") as body noise names its
 // field ("5.9").
-func fieldNoisePath(p string) string {
+func FieldNoisePath(p string) string {
 	segs := strings.Split(p, ".")
 	for i, s := range segs {
 		segs[i], _, _ = strings.Cut(s, "#")
@@ -1159,5 +1159,40 @@ func sortedKeys(set map[string]bool) []string {
 		out = append(out, k)
 	}
 	sort.Strings(out)
+	return out
+}
+
+// schemaScale orders the schema categories from least to most severe: a
+// response's schema is unchanged, added to, or broken -- one of them.
+var schemaScale = []models.FailureCategory{models.SchemaUnchanged, models.SchemaAdded, models.SchemaBroken}
+
+// WorstSchemaCategory keeps the most severe schema category of cats and
+// every other category as it is: a stream short of a message (broken)
+// whose first standing message only changed a value (unchanged) is a broken
+// schema, never both.
+func WorstSchemaCategory(cats []models.FailureCategory) []models.FailureCategory {
+	worst := -1
+	for _, c := range cats {
+		for i, sc := range schemaScale {
+			if c == sc && i > worst {
+				worst = i
+			}
+		}
+	}
+	if worst < 0 {
+		return cats
+	}
+	out := cats[:0:0]
+	for _, c := range cats {
+		keep := true
+		for i, sc := range schemaScale {
+			if c == sc && i != worst {
+				keep = false
+			}
+		}
+		if keep {
+			out = append(out, c)
+		}
+	}
 	return out
 }

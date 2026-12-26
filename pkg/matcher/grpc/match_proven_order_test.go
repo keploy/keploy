@@ -82,18 +82,6 @@ func TestMatch_ProvenSwitchComparesProtoscopeRepeatedFieldsInOrder(t *testing.T)
 	}
 }
 
-// Under the switch the canonical form keeps a repeated field's order and
-// orders fields by number; without it every sibling is sorted, as today.
-func TestCanonicalizeKeepingRepeatedOrder(t *testing.T) {
-	in := "2: 7\n1: {\"b\"}\n1: {\"a\"}"
-	if got, want := CanonicalizeKeepingRepeatedOrder(in), "1: {\"b\"}\n1: {\"a\"}\n2: 7"; got != want {
-		t.Fatalf("in order: %q, want %q", got, want)
-	}
-	if got := CanonicalizeTopLevelBlocks(in); !strings.HasPrefix(got, "1: {\"a\"}") {
-		t.Fatalf("today's form must still sort every sibling: %q", got)
-	}
-}
-
 // A protoscope body that differs only in a repeated field's order fails under
 // the switch with that said where the user reads a failure: the result's
 // assessment (persisted in the report, rendered in JUnit) carries the reason

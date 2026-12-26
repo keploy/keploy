@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/matcher"
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -208,7 +209,7 @@ func TestScalarListNoiseMatchesJSON(t *testing.T) {
 				list func(int, ...int) string
 			}{{"unpacked", unpacked}, {"packed", packed}} {
 				rec, live := tc.grpc(e.list)
-				gp, gs := protoscopeNoisePathsWith(rec, live, shapes, nil, ignoreOrdering)
+				gp, gs := protobuf.NoisePathsWith(rec, live, shapes, nil, ignoreOrdering)
 				named := make([]string, len(gp))
 				for i, p := range gp {
 					named[i] = names[p]
