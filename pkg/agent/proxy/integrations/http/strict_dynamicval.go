@@ -849,6 +849,12 @@ func sameMockCursor(a, b integrations.MockCursor) bool {
 	return a == b
 }
 
+type exactViewIDReader interface {
+	ExactViewID() uint64
+}
+
+type exactViewStampKey uint64
+
 func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindings, uint64, bool) {
 	if mockDb == nil || !integrations.ExactServing(mockDb) {
 		return nil, 0, false
@@ -882,8 +888,21 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 		st.stampOpenedAt = nil
 	}
 	var stamp uint64
-	if hasSV && sv.Cursor != nil && reflect.TypeOf(sv.Cursor).Comparable() {
-		if existing, ok := st.viewStamps[sv.Cursor]; ok {
+	var stampKey any
+	var keyByID bool
+	if hasSV && sv.Cursor != nil {
+		if idr, ok := sv.Cursor.(exactViewIDReader); ok {
+			if id := idr.ExactViewID(); id != 0 {
+				stampKey = exactViewStampKey(id)
+				keyByID = true
+			}
+		}
+		if stampKey == nil && reflect.TypeOf(sv.Cursor).Comparable() {
+			stampKey = sv.Cursor
+		}
+	}
+	if stampKey != nil {
+		if existing, ok := st.viewStamps[stampKey]; ok {
 			stamp = existing
 		} else {
 			st.curStamp++
@@ -904,14 +923,19 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 					delete(st.stampOpenedAt, oldestVal)
 				}
 			}
-			st.viewStamps[sv.Cursor] = stamp
+			st.viewStamps[stampKey] = stamp
 			if st.stampOpenedAt == nil {
 				st.stampOpenedAt = make(map[uint64]time.Time, 8)
 			}
 			st.stampOpenedAt[stamp] = time.Now()
 			st.lastTest = sv.Test
-			st.lastCursor = sv.Cursor
-			st.hasLastCursor = true
+			if keyByID {
+				st.lastCursor = nil
+				st.hasLastCursor = false
+			} else {
+				st.lastCursor = sv.Cursor
+				st.hasLastCursor = true
+			}
 		}
 	} else {
 		cursorChanged := false

@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"runtime"
 	"strings"
 	"testing"
@@ -9,6 +11,8 @@ import (
 	"weak"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -503,4 +507,76 @@ func TestRoundLogTakes_HTTPModesAndLifecycle(t *testing.T) {
 	if !mm.DeleteFilteredMock(*retryMock) {
 		t.Fatalf("DeleteFilteredMock(%s) attempt 2 = false, want true", retryMock.Name)
 	}
+}
+
+// TestHTTPDynamicValBindings_DoesNotPinEndedExactViews verifies that running
+// HTTP matching across multiple tests under exact serving does not pin ended
+// tests' exactView or owned *models.Mock pointers via dynamicValTestBindings'
+// viewStamps map (viewCursor must key by opaque ExactViewID, not by *exactView).
+func TestHTTPDynamicValBindings_DoesNotPinEndedExactViews(t *testing.T) {
+	p := startedDrainProxy(t, 100)
+	p.learnTracker = learn.NewTracker()
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	p.learnTracker.NewSetAt(base)
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+	p.setMockManager(mm)
+	t.Cleanup(func() { p.setMockManager(nil) })
+	p.wireReplayMockManager(mm)
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	h := httpint.New(zap.NewNop())
+	opts := models.OutgoingOptions{}
+
+	const perTest = 30
+	var weakOwned []weak.Pointer[models.Mock]
+
+	for tc := 0; tc < 4; tc++ {
+		p.learnTracker.BeginAt(base.Add(time.Duration(tc+1) * time.Second))
+		owned := make([]*models.Mock, 0, perTest)
+		for i := 0; i < perTest; i++ {
+			name := fmt.Sprintf("dv-%d-%03d", tc, i)
+			path := fmt.Sprintf("/echo?t=%d&i=%d", tc, i)
+			mk := r3Mock(name, base.Add(time.Duration(tc*1000+i)*time.Millisecond), "GET", path, "", "ok")
+			mk.DeriveLifetime()
+			owned = append(owned, mk)
+		}
+		testName := fmt.Sprintf("dv-test-%d", tc)
+		mm.ServeExactTestPreSend(testName, owned, nil, false, nil, nil)
+		mm.ReleaseExactTest(testName, base)
+		_, viewOwned, ok := mm.OwnedRecordings()
+		if !ok || len(viewOwned) != perTest {
+			t.Fatalf("%s: OwnedRecordings = (%d, %v), want (%d, true)", testName, len(viewOwned), ok, perTest)
+		}
+		for _, mk := range viewOwned {
+			if tc < 3 {
+				weakOwned = append(weakOwned, weak.Make(mk))
+			}
+		}
+		for i := 0; i < perTest; i++ {
+			path := fmt.Sprintf("/echo?t=%d&i=%d", tc, i)
+			if code, _ := r3SendVia(t, context.Background(), h, p, mm, opts, httpGet(path)); code != http.StatusOK {
+				t.Fatalf("tc=%d i=%d code=%d, want 200", tc, i, code)
+			}
+		}
+		p.learnTracker.End()
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+	}
+	mm.ServeExactTest("idle-end", nil)
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	forceGCForWeakCheck()
+	pinned := 0
+	for _, wp := range weakOwned {
+		if wp.Value() != nil {
+			pinned++
+		}
+	}
+	if pinned != 0 {
+		t.Fatalf("%d of %d ended-test HTTP owned *models.Mock pointers remain pinned after HTTP matching", pinned, len(weakOwned))
+	}
+	runtime.KeepAlive(h)
 }

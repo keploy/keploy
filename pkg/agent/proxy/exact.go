@@ -121,6 +121,9 @@ func (p *poolSlice) has(name string) bool {
 // except for which of its test mocks have answered and what its open test
 // was served (mu).
 type exactView struct {
+	// viewID uniquely identifies this view across the process without
+	// requiring callers to retain a strong *exactView pointer as a cache key.
+	viewID uint64
 	// test is the open test's ID; "" while no test is open.
 	test string
 	// atAppStart is stamped once when the view is installed: true only for a
@@ -5138,6 +5141,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	wasFired := m.exact.fired.Load()
 	v.atAppStart = v.test == "" && !wasFired
 	v.round = r.gen
+	v.viewID = nextExactViewID.Add(1)
 	v.pass = r.pass
 	v.installed = integrations.RoundAt{Epoch: m.stagingEpoch.Load(), Gen: r.gen, Bounds: r.bounds}
 	m.exact.shared.of(v, w, m.background.Load().at(v.installed.Epoch))
@@ -5148,6 +5152,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		under(r)
 	}
 	if psp := v.preSendPool; psp != nil {
+		psp.viewID = nextExactViewID.Add(1)
 		psp.outside, psp.epoch, psp.kept, psp.trails = v.outside, v.epoch, v.kept, v.trails
 		psp.series, psp.startupCutoffFn = v.series, v.startupCutoffFn
 		psp.declared = v.declared
@@ -8459,10 +8464,21 @@ func (m *MockManager) sequenceViewOf(v *exactView) integrations.SequenceView {
 	return sv
 }
 
+var nextExactViewID atomic.Uint64
+
 // viewCursor is one view's stateful cursor (SequenceView).
 type viewCursor struct {
 	m *MockManager
 	v *exactView
+}
+
+// ExactViewID returns a unique opaque identifier for the cursor's view so
+// per-view caches can key on a uint64 instead of pinning *exactView pointers.
+func (c viewCursor) ExactViewID() uint64 {
+	if c.v == nil {
+		return 0
+	}
+	return c.v.viewID
 }
 
 const servedCursorPrefix = "served\x00"
