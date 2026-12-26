@@ -103,25 +103,17 @@ func abortedTokenChainSet(reason string) *OverlapTokenChainSet {
 	}
 }
 
-// newOverlapTokenChainSet hydrates every mock in allMocks and extraContextMocks
-// at most ONCE in bounded batches via models.WithPayloads, clones every
-// retained token so hydrated bodies are GC'd immediately after each batch, and
-// builds the global uniqueness, carrier, inbound, and test-response indexes.
-func newOverlapTokenChainSet(
+func newOverlapTokenChainSetInit(
 	allTests []*models.TestCase,
 	winEnds []int64,
-	allMocks []*models.Mock,
-	outsideMockMask []bool,
-	extraContextMocks []*models.Mock,
-) *OverlapTokenChainSet {
-	nOwned := len(allMocks)
-	nExtra := len(extraContextMocks)
-	total := nOwned + nExtra
+	nOwned int,
+	total int,
+) (*OverlapTokenChainSet, int, bool) {
 	if nOwned == 0 || len(allTests) == 0 {
-		return &OverlapTokenChainSet{numOwnedMocks: nOwned}
+		return &OverlapTokenChainSet{numOwnedMocks: nOwned}, 0, false
 	}
 	if total > overlapTokenMaxTotalCalls {
-		return abortedTokenChainSet("token_chain_size_bound")
+		return abortedTokenChainSet("token_chain_size_bound"), 0, false
 	}
 
 	s := &OverlapTokenChainSet{
@@ -145,29 +137,29 @@ func newOverlapTokenChainSet(
 	for wIdx, tc := range allTests {
 		s.workLeft--
 		if s.workLeft <= 0 {
-			return abortedTokenChainSet("token_chain_work_bound")
+			return abortedTokenChainSet("token_chain_work_bound"), 0, false
 		}
 		if tc == nil {
-			return abortedTokenChainSet("token_chain_incomplete_payload")
+			return abortedTokenChainSet("token_chain_incomplete_payload"), 0, false
 		}
 		clear(inbScratch)
 		if reason := extractInboundTestRequestTokens(tc, inbScratch, &bytesLeft); reason != "" {
-			return abortedTokenChainSet(reason)
+			return abortedTokenChainSet(reason), 0, false
 		}
 		s.workLeft -= len(inbScratch)
 		if s.workLeft <= 0 {
-			return abortedTokenChainSet("token_chain_work_bound")
+			return abortedTokenChainSet("token_chain_work_bound"), 0, false
 		}
 		for tok := range inbScratch {
 			s.inboundTokens[tok] = struct{}{}
 		}
 		clear(respScratch)
 		if reason := extractTestResponseTokens(tc, respScratch, &bytesLeft); reason != "" {
-			return abortedTokenChainSet(reason)
+			return abortedTokenChainSet(reason), 0, false
 		}
 		s.workLeft -= len(respScratch)
 		if s.workLeft <= 0 {
-			return abortedTokenChainSet("token_chain_work_bound")
+			return abortedTokenChainSet("token_chain_work_bound"), 0, false
 		}
 		for tok := range respScratch {
 			if prev, exists := s.testRespOwner[tok]; !exists {
@@ -176,6 +168,103 @@ func newOverlapTokenChainSet(
 				s.testRespOwner[tok] = -2
 			}
 		}
+	}
+
+	return s, bytesLeft, true
+}
+
+func (s *OverlapTokenChainSet) ingestHydratedMock(
+	i int,
+	mk *models.Mock,
+	precomputedKind string,
+	nOwned int,
+	outsideMockMask []bool,
+	bytesLeft *int,
+	ansAllScratch map[string]struct{},
+	ansProofScratch map[string]struct{},
+	reqScratch map[string]struct{},
+) *OverlapTokenChainSet {
+	s.workLeft--
+	if s.workLeft <= 0 {
+		return abortedTokenChainSet("token_chain_work_bound")
+	}
+	if mk == nil || mk.PayloadOnDisk() {
+		return abortedTokenChainSet("token_chain_incomplete_payload")
+	}
+	reqAt, resAt, validTimes := overlapMockStrictReqResNano(mk)
+	var callKind string
+	if precomputedKind != "" {
+		callKind = strings.Clone(precomputedKind)
+	} else {
+		callKind = strings.Clone(extractOverlapPlaceCallKind(mk))
+	}
+	isOutside := i >= nOwned || (i < len(outsideMockMask) && outsideMockMask[i])
+	if isOutside && callKind != "" {
+		s.outsideCallKinds[callKind] = true
+	}
+
+	clear(ansAllScratch)
+	clear(ansProofScratch)
+	if reason := extractMockAnswerTokens(mk, ansAllScratch, ansProofScratch, bytesLeft); reason != "" {
+		return abortedTokenChainSet(reason)
+	}
+	s.workLeft -= len(ansAllScratch)
+	if s.workLeft <= 0 {
+		return abortedTokenChainSet("token_chain_work_bound")
+	}
+	for tok := range ansAllScratch {
+		if s.globalRetCount[tok] < 2 {
+			s.globalRetCount[tok]++
+		}
+	}
+	var proofList []string
+	if i < nOwned && !isOutside && len(ansProofScratch) > 0 {
+		proofList = make([]string, 0, len(ansProofScratch))
+		for tok := range ansProofScratch {
+			proofList = append(proofList, tok)
+		}
+		sort.Strings(proofList)
+	}
+
+	clear(reqScratch)
+	if reason := extractMockRequestTokens(mk, reqScratch, bytesLeft); reason != "" {
+		return abortedTokenChainSet(reason)
+	}
+	s.workLeft -= len(reqScratch)
+	if s.workLeft <= 0 {
+		return abortedTokenChainSet("token_chain_work_bound")
+	}
+	for tok := range reqScratch {
+		s.globalReqCarrier[tok] = append(s.globalReqCarrier[tok], int32(i))
+	}
+
+	s.slots[i] = tokenChainSlot{
+		reqAt:       reqAt,
+		resAt:       resAt,
+		validTimes:  validTimes,
+		noLend:      models.IsMessageDelivery(mk) || models.IsAnswerPlaced(mk),
+		callKind:    callKind,
+		proofTokens: proofList,
+	}
+	return s
+}
+
+// newOverlapTokenChainSet hydrates every mock in allMocks and extraContextMocks
+// at most ONCE in bounded batches via models.WithPayloads, clones every
+// retained token so hydrated bodies are GC'd immediately after each batch, and
+// builds the global uniqueness, carrier, inbound, and test-response indexes.
+func newOverlapTokenChainSet(
+	allTests []*models.TestCase,
+	winEnds []int64,
+	allMocks []*models.Mock,
+	outsideMockMask []bool,
+	extraContextMocks []*models.Mock,
+) *OverlapTokenChainSet {
+	nOwned := len(allMocks)
+	total := nOwned + len(extraContextMocks)
+	s, bytesLeft, ready := newOverlapTokenChainSetInit(allTests, winEnds, nOwned, total)
+	if !ready {
+		return s
 	}
 
 	// 2. Hydrate all mocks (owned + startup/session/worker/outside context)
@@ -204,68 +293,198 @@ func newOverlapTokenChainSet(
 		}
 
 		for offset, mk := range resolved {
-			i := batchStart + offset
-			s.workLeft--
-			if s.workLeft <= 0 {
-				return abortedTokenChainSet("token_chain_work_bound")
-			}
-			if mk == nil || mk.PayloadOnDisk() {
-				return abortedTokenChainSet("token_chain_incomplete_payload")
-			}
-			reqAt, resAt, validTimes := overlapMockStrictReqResNano(mk)
-			callKind := strings.Clone(extractOverlapPlaceCallKind(mk))
-			isOutside := i >= nOwned || (i < len(outsideMockMask) && outsideMockMask[i])
-			if isOutside && callKind != "" {
-				s.outsideCallKinds[callKind] = true
-			}
-
-			clear(ansAllScratch)
-			clear(ansProofScratch)
-			if reason := extractMockAnswerTokens(mk, ansAllScratch, ansProofScratch, &bytesLeft); reason != "" {
-				return abortedTokenChainSet(reason)
-			}
-			s.workLeft -= len(ansAllScratch)
-			if s.workLeft <= 0 {
-				return abortedTokenChainSet("token_chain_work_bound")
-			}
-			for tok := range ansAllScratch {
-				if s.globalRetCount[tok] < 2 {
-					s.globalRetCount[tok]++
-				}
-			}
-			var proofList []string
-			if i < nOwned && !isOutside && len(ansProofScratch) > 0 {
-				proofList = make([]string, 0, len(ansProofScratch))
-				for tok := range ansProofScratch {
-					proofList = append(proofList, tok)
-				}
-				sort.Strings(proofList)
-			}
-
-			clear(reqScratch)
-			if reason := extractMockRequestTokens(mk, reqScratch, &bytesLeft); reason != "" {
-				return abortedTokenChainSet(reason)
-			}
-			s.workLeft -= len(reqScratch)
-			if s.workLeft <= 0 {
-				return abortedTokenChainSet("token_chain_work_bound")
-			}
-			for tok := range reqScratch {
-				s.globalReqCarrier[tok] = append(s.globalReqCarrier[tok], int32(i))
-			}
-
-			s.slots[i] = tokenChainSlot{
-				reqAt:       reqAt,
-				resAt:       resAt,
-				validTimes:  validTimes,
-				noLend:      models.IsMessageDelivery(mk) || models.IsAnswerPlaced(mk),
-				callKind:    callKind,
-				proofTokens: proofList,
+			s = s.ingestHydratedMock(batchStart+offset, mk, "", nOwned, outsideMockMask, &bytesLeft, ansAllScratch, ansProofScratch, reqScratch)
+			if s.aborted {
+				return s
 			}
 		}
 	}
 
 	return s
+}
+
+// buildOverlapEvidenceAndTokenSets builds BOTH Step (2a) recorded-answer
+// evidence and Step (2b) token-chain evidence in a SINGLE streaming
+// models.WithPayloads pass so on-disk mocks are decoded from disk once instead
+// of twice, while preserving the same bounded batch memory cap and identical
+// per-set abort semantics.
+func buildOverlapEvidenceAndTokenSets(
+	ctx context.Context,
+	allTests []*models.TestCase,
+	winEnds []int64,
+	allCalls []OverlapAnswerEvidenceCallInput,
+	allMocks []*models.Mock,
+	outsideMockMask []bool,
+	extraContextMocks []*models.Mock,
+) (*OverlapAnswerEvidenceSet, *OverlapTokenChainSet) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	nOwned := len(allMocks)
+	total := nOwned + len(extraContextMocks)
+
+	var ev *OverlapAnswerEvidenceSet
+	var possible [][]int
+	var doubted []bool
+	var callIdxByMockIdx []int32
+	evRemaining := 0
+	if len(allCalls) > 0 {
+		ev, possible, doubted = newOverlapAnswerEvidenceSetInit(allTests, allCalls, defaultOverlapAnswerPlaceConfig())
+		if !ev.aborted {
+			callIdxByMockIdx = make([]int32, nOwned)
+			for i := range callIdxByMockIdx {
+				callIdxByMockIdx[i] = -1
+			}
+			for ci, in := range allCalls {
+				if int(in.MockIdx) >= 0 && int(in.MockIdx) < nOwned {
+					callIdxByMockIdx[in.MockIdx] = int32(ci)
+					evRemaining++
+				}
+			}
+		}
+	}
+
+	tok, bytesLeft, tokReady := newOverlapTokenChainSetInit(allTests, winEnds, nOwned, total)
+
+	needEv := ev != nil && !ev.aborted && evRemaining > 0
+	needTok := tokReady && !tok.aborted
+	if !needEv && !needTok {
+		if ev != nil && !ev.aborted {
+			ev.computeWholeRecordingSure(possible, doubted)
+		}
+		return ev, tok
+	}
+
+	batchRaw := make([]*models.Mock, 0, overlapPlacePayloadBatchSize)
+	batchIdxs := make([]int, 0, overlapPlacePayloadBatchSize)
+	ansAllScratch := make(map[string]struct{}, 64)
+	ansProofScratch := make(map[string]struct{}, 64)
+	reqScratch := make(map[string]struct{}, 64)
+
+	abortEv := func() {
+		if ev != nil {
+			ev.tests = nil
+			ev.calls = nil
+			ev.aborted = true
+		}
+		needEv = false
+	}
+	ingestEvBatch := func(idxs []int, mocks []*models.Mock) {
+		for k, mk := range mocks {
+			ci := callIdxByMockIdx[idxs[k]]
+			if ci < 0 {
+				continue
+			}
+			if _, ok := ev.ingestHydratedCall(int(ci), allCalls[ci], mk, possible, doubted); !ok {
+				needEv = false
+				return
+			}
+			evRemaining--
+			if evRemaining == 0 {
+				needEv = false
+				return
+			}
+		}
+	}
+
+	cursor := 0
+	for cursor < total && (needEv || needTok) {
+		if !needTok && cursor >= nOwned {
+			break
+		}
+		batchRaw = batchRaw[:0]
+		batchIdxs = batchIdxs[:0]
+		if !needTok {
+			for cursor < nOwned && len(batchRaw) < overlapPlacePayloadBatchSize {
+				if callIdxByMockIdx[cursor] >= 0 {
+					batchRaw = append(batchRaw, allMocks[cursor])
+					batchIdxs = append(batchIdxs, cursor)
+				}
+				cursor++
+			}
+		} else {
+			limit := cursor + overlapPlacePayloadBatchSize
+			if limit > total {
+				limit = total
+			}
+			for ; cursor < limit; cursor++ {
+				if cursor < nOwned {
+					batchRaw = append(batchRaw, allMocks[cursor])
+				} else {
+					batchRaw = append(batchRaw, extraContextMocks[cursor-nOwned])
+				}
+				batchIdxs = append(batchIdxs, cursor)
+			}
+		}
+		if len(batchRaw) == 0 {
+			continue
+		}
+
+		resolved, _, err := models.WithPayloads(ctx, batchRaw)
+		if err != nil || len(resolved) != len(batchRaw) {
+			if needTok {
+				tok = abortedTokenChainSet("token_chain_incomplete_payload")
+				needTok = false
+			}
+			if needEv {
+				// Preserve exact two-pass abort isolation: an error on
+				// extraContextMocks or a non-allCalls mock aborts only tok;
+				// retry WithPayloads on this chunk's allCalls subset alone.
+				evRaw := make([]*models.Mock, 0, len(batchRaw))
+				evIdxs := make([]int, 0, len(batchRaw))
+				for k, idx := range batchIdxs {
+					if idx < nOwned && callIdxByMockIdx[idx] >= 0 {
+						evRaw = append(evRaw, batchRaw[k])
+						evIdxs = append(evIdxs, idx)
+					}
+				}
+				if len(evRaw) == 0 {
+					continue
+				}
+				if len(evRaw) == len(batchRaw) {
+					abortEv()
+					continue
+				}
+				evRes, _, evErr := models.WithPayloads(ctx, evRaw)
+				if evErr != nil || len(evRes) != len(evRaw) {
+					abortEv()
+					continue
+				}
+				ingestEvBatch(evIdxs, evRes)
+			}
+			continue
+		}
+
+		for k, mk := range resolved {
+			i := batchIdxs[k]
+			kind := ""
+			if needEv && i < nOwned {
+				if ci := callIdxByMockIdx[i]; ci >= 0 {
+					var ok bool
+					kind, ok = ev.ingestHydratedCall(int(ci), allCalls[ci], mk, possible, doubted)
+					if !ok {
+						needEv = false
+					} else {
+						evRemaining--
+						if evRemaining == 0 {
+							needEv = false
+						}
+					}
+				}
+			}
+			if needTok {
+				tok = tok.ingestHydratedMock(i, mk, kind, nOwned, outsideMockMask, &bytesLeft, ansAllScratch, ansProofScratch, reqScratch)
+				if tok.aborted {
+					needTok = false
+				}
+			}
+		}
+	}
+
+	if ev != nil && !ev.aborted {
+		ev.computeWholeRecordingSure(possible, doubted)
+	}
+	return ev, tok
 }
 
 // ResolveRound executes one pure in-memory Step (2b) resolution round over the
@@ -461,7 +680,7 @@ func (s *OverlapTokenChainSet) HasUnreferencedProofTokenForWin(mIdx, wIdx int, w
 				continue
 			}
 			b := &s.slots[carrierIdx]
-			if !b.validTimes || b.reqAt <= a.resAt {
+			if !b.validTimes || b.reqAt < a.resAt {
 				continue
 			}
 			if b.reqAt >= winStart && b.reqAt <= winEnd {

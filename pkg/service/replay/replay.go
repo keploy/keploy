@@ -3272,7 +3272,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// windows (before LeavePayloadOnDisk drops payloads from memory).
 		loadCtx := ctx
 		if r.exactServing() && fromWindows {
-			if overlapRanges := models.OverlapRangesOf(testCases); len(overlapRanges) > 0 {
+			if overlapRanges := overlapRangesWithAloneRoutes(testCases); len(overlapRanges) > 0 {
 				loadCtx = models.WithOverlapRanges(ctx, overlapRanges)
 			}
 		}

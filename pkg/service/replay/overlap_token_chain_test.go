@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -1939,4 +1940,340 @@ func TestOverlapTokenChain_RunTestSet_SameTestEarlierEqualCallsNotReordered(t *t
 			}
 		})
 	}
+}
+
+type countingBatchSource struct {
+	mut          models.PayloadMutator
+	batchMut     models.BatchPayloadMutator
+	payloads     map[string]*models.Mock
+	decodedCount int
+	batchCalls   int
+}
+
+func (s *countingBatchSource) SetPayloadMutator(m models.PayloadMutator)           { s.mut = m }
+func (s *countingBatchSource) PayloadMutator() models.PayloadMutator               { return s.mut }
+func (s *countingBatchSource) SetBatchPayloadMutator(m models.BatchPayloadMutator) { s.batchMut = m }
+func (s *countingBatchSource) BatchPayloadMutator() models.BatchPayloadMutator     { return s.batchMut }
+
+func (s *countingBatchSource) LoadPayload(_ context.Context, at models.PayloadAt) (*models.Mock, error) {
+	m, ok := s.payloads[at.Name]
+	if !ok {
+		return nil, fmt.Errorf("missing mock %q", at.Name)
+	}
+	s.decodedCount++
+	return m.ShallowCopy(), nil
+}
+
+func (s *countingBatchSource) LoadPayloadBatch(ctx context.Context, ats []models.PayloadAt) ([]*models.Mock, error) {
+	s.batchCalls++
+	out := make([]*models.Mock, len(ats))
+	for i, at := range ats {
+		m, err := s.LoadPayload(ctx, at)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = m
+	}
+	return out, nil
+}
+
+func TestOverlapEvidenceAndTokenSets_SinglePayloadPass(t *testing.T) {
+	base := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	ms := func(v int) time.Time { return base.Add(time.Duration(v) * time.Millisecond) }
+
+	mkHTTP := func(name, url, reqBody, respBody string, reqAt, resAt time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: reqAt,
+				ResTimestampMock: resAt,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    url,
+					Header: map[string]string{"Content-Type": "application/json"},
+					Body:   reqBody,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       respBody,
+				},
+			},
+		}
+	}
+
+	// Two overlapping pairs: exercises both Step (2a) recorded-answer evidence
+	// (orderId echoed in HTTP response) and Step (2b) token-chain evidence
+	// (token returned by /init carried by /use), backed by LeavePayloadOnDisk.
+	t1 := makePlaceTestCase("t1", "POST", "http://app/checkout", "", `{"orderId":"ord-99001"}`, nil, ms(0), ms(120))
+	t2 := makePlaceTestCase("t2", "POST", "http://app/checkout", "", `{"orderId":"ord-99002"}`, nil, ms(20), ms(100))
+	t3 := makePlaceTestCase("t3", "POST", "http://app/checkout", "", `{"orderId":"ord-99003"}`, nil, ms(300), ms(420))
+	t4 := makePlaceTestCase("t4", "POST", "http://app/checkout", "", `{"orderId":"ord-99004"}`, nil, ms(320), ms(400))
+
+	fullMocks := []*models.Mock{
+		mkHTTP("m-tok-1", "http://svc/init", `{"req":"1"}`, `{"token":"tok9a8b7c6d5e4f1"}`, ms(25), ms(27)),
+		mkHTTP("m-use-1", "http://svc/use", `{"token":"tok9a8b7c6d5e4f1"}`, `{"orderId":"ord-99001"}`, ms(105), ms(110)),
+		mkHTTP("m-tok-2", "http://svc/init", `{"req":"2"}`, `{"token":"tok1f2e3d4c5b6a7"}`, ms(30), ms(35)),
+		mkHTTP("m-use-2", "http://svc/use", `{"token":"tok1f2e3d4c5b6a7"}`, `{"orderId":"ord-99002"}`, ms(60), ms(65)),
+		mkHTTP("m-tok-3", "http://svc/init", `{"req":"3"}`, `{"token":"tok3a4b5c6d7e8f9"}`, ms(325), ms(327)),
+		mkHTTP("m-use-3", "http://svc/use", `{"token":"tok3a4b5c6d7e8f9"}`, `{"orderId":"ord-99003"}`, ms(405), ms(410)),
+		mkHTTP("m-tok-4", "http://svc/init", `{"req":"4"}`, `{"token":"tok7c8d9e0f1a2b3"}`, ms(330), ms(335)),
+		mkHTTP("m-use-4", "http://svc/use", `{"token":"tok7c8d9e0f1a2b3"}`, `{"orderId":"ord-99004"}`, ms(360), ms(365)),
+	}
+
+	src := &countingBatchSource{payloads: make(map[string]*models.Mock, len(fullMocks))}
+	onDiskMocks := make([]*models.Mock, len(fullMocks))
+	for i, m := range fullMocks {
+		src.payloads[m.Name] = m.ShallowCopy()
+		stub := m.ShallowCopy()
+		stub.LeavePayloadOnDisk(src, models.PayloadAt{Name: m.Name, Offset: int64(i), Length: 128})
+		onDiskMocks[i] = stub
+	}
+
+	cases := []*models.TestCase{t1, t2, t3, t4}
+	r := &Replayer{
+		logger:          zap.NewNop(),
+		config:          &config.Config{},
+		instrumentation: servesConcurrentInstr{serves: true},
+	}
+	wm, worker, _ := r.windowOwnershipOf("ts-single-pass", cases, "no-mappings", nil, onDiskMocks, nil)
+	r.exact = newExactPlanWithExcluded(wm, worker, nil, onDiskMocks, nil)
+	r.planOverlapCandidatesWithCounts("ts-single-pass", cases, nil, true, nil, onDiskMocks)
+
+	if src.decodedCount != len(fullMocks) {
+		t.Fatalf("decoded %d mock payloads across Step 2a + Step 2b, want %d (single pass)", src.decodedCount, len(fullMocks))
+	}
+	got1 := append(append([]string(nil), r.exact.ownedServing("t1")...), r.exact.concurrentServing("t1")...)
+	if len(got1) < 2 || got1[0] != "m-tok-1" || got1[1] != "m-use-1" {
+		t.Fatalf("t1 candidates = %v, want [m-tok-1 m-use-1] first", got1)
+	}
+	got2 := append(append([]string(nil), r.exact.ownedServing("t2")...), r.exact.concurrentServing("t2")...)
+	if len(got2) < 2 || got2[0] != "m-tok-2" || got2[1] != "m-use-2" {
+		t.Fatalf("t2 candidates = %v, want [m-tok-2 m-use-2] first", got2)
+	}
+}
+
+func TestOverlapAloneRoute_DiskBackedOverlapRanges(t *testing.T) {
+	base := time.Date(2026, 12, 26, 9, 30, 0, 0, time.UTC)
+	ms := func(v int) time.Time { return base.Add(time.Duration(v) * time.Millisecond) }
+
+	leaveOnDisk := func(cases []*models.TestCase, mocks []*models.Mock, useRanges bool) []*models.Mock {
+		var ranges []models.OverlapTimeRange
+		if useRanges {
+			ranges = overlapRangesWithAloneRoutes(cases)
+		}
+		src := &countingBatchSource{payloads: make(map[string]*models.Mock, len(mocks))}
+		out := make([]*models.Mock, len(mocks))
+		for i, m := range mocks {
+			src.payloads[m.Name] = m.ShallowCopy()
+			stub := m.ShallowCopy()
+			needShape := useRanges && models.InOverlapRanges(ranges, m.Spec.ReqTimestampMock)
+			stub.LeavePayloadOnDiskForOverlap(src, models.PayloadAt{Name: m.Name, Offset: int64(i), Length: 128}, needShape)
+			out[i] = stub
+		}
+		return out
+	}
+
+	t.Run("auditw_disk_backed_does_not_invert_route_exclusion", func(t *testing.T) {
+		exp1 := makePlaceTestCase("exp-1", "POST", "http://app/auditexp", "", `{"id":"102"}`, nil, ms(0), ms(100))
+		imp1 := makePlaceTestCase("imp-1", "POST", "http://app/auditimp", "", `{"id":"101"}`, nil, ms(20), ms(60))
+		exp2 := makePlaceTestCase("exp-2", "POST", "http://app/auditexp", "", `{"id":"202"}`, nil, ms(400), ms(500))
+		imp2 := makePlaceTestCase("imp-2", "POST", "http://app/auditimp", "", `{"id":"201"}`, nil, ms(420), ms(460))
+		impAlone := makePlaceTestCase("imp-alone", "POST", "http://app/auditimp", "", `{"id":"103"}`, nil, ms(200), ms(220))
+		cases := []*models.TestCase{exp1, imp1, impAlone, exp2, imp2}
+
+		m1 := makePlacePGV3InsertMock("m1", "INSERT INTO audit VALUES($1) RETURNING id", "101", ms(50), ms(52))
+		m2 := makePlacePGV3InsertMock("m2", "INSERT INTO audit VALUES($1) RETURNING id", "102", ms(90), ms(92))
+		m3 := makePlacePGV3InsertMock("m3", "INSERT INTO audit VALUES($1) RETURNING id", "103", ms(210), ms(212))
+		m4 := makePlacePGV3InsertMock("m4", "INSERT INTO audit VALUES($1) RETURNING id", "201", ms(450), ms(452))
+		m5 := makePlacePGV3InsertMock("m5", "INSERT INTO audit VALUES($1) RETURNING id", "202", ms(490), ms(492))
+		diskMocks := leaveOnDisk(cases, []*models.Mock{m1, m2, m3, m4, m5}, true)
+
+		if _, _, _, _, ok := diskMocks[2].OverlapKeysWithCoarse(); !ok {
+			t.Fatalf("alone-window mock m3 missing overlap keys on disk under overlapRangesWithAloneRoutes")
+		}
+
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrentInstr{serves: true}}
+		wm, worker, _ := r.windowOwnershipOf("ts-auditw-disk", cases, "no-mappings", nil, diskMocks, nil)
+		r.exact = newExactPlanWithExcluded(wm, worker, nil, diskMocks, nil)
+		r.planOverlapCandidatesWithCounts("ts-auditw-disk", cases, nil, true, nil, diskMocks)
+
+		gotExp := append(append([]string(nil), r.exact.ownedServing("exp-1")...), r.exact.concurrentServing("exp-1")...)
+		if len(gotExp) < 1 || gotExp[0] != "m2" {
+			t.Fatalf("exp-1 offered %v, want own m2 ahead of imp's m1", gotExp)
+		}
+		// Verify imp-1 was NOT wrongly excluded from releasedOwner when m3 is on disk.
+		if gotImp := append(append([]string(nil), r.exact.ownedServing("imp-1")...), r.exact.concurrentServing("imp-1")...); len(gotImp) < 1 || gotImp[0] != "m1" {
+			t.Fatalf("imp-1 offered %v, want own m1 first", gotImp)
+		}
+	})
+
+	t.Run("probe2w_disk_backed_excludes_zero_call_healthz_route", func(t *testing.T) {
+		ord := makePlaceTestCase("ord-1", "POST", "http://app/orders/101", "", `{"ok":true}`, nil, ms(0), ms(100))
+		hz := makePlaceTestCase("hz-1", "GET", "http://app/healthz", "", `{"ok":true}`, nil, ms(20), ms(60))
+		ordAlone := makePlaceTestCase("ord-alone", "POST", "http://app/orders/102", "", `{"ok":true}`, nil, ms(200), ms(220))
+		hzAlone := makePlaceTestCase("hz-alone", "GET", "http://app/healthz", "", `{"ok":true}`, nil, ms(300), ms(320))
+		cases := []*models.TestCase{ord, hz, ordAlone, hzAlone}
+
+		m1 := makePlacePGV3InsertMock("m1", "SELECT val FROM items WHERE id=$1", "v1", ms(40), ms(42))
+		m2 := makePlacePGV3InsertMock("m2", "SELECT val FROM items WHERE id=$1", "v2", ms(80), ms(82))
+		m3 := makePlacePGV3InsertMock("m3", "SELECT val FROM items WHERE id=$1", "v3", ms(210), ms(212))
+		diskMocks := leaveOnDisk(cases, []*models.Mock{m1, m2, m3}, true)
+
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrentInstr{serves: true}}
+		wm, worker, _ := r.windowOwnershipOf("ts-probe2w-disk", cases, "no-mappings", nil, diskMocks, nil)
+		r.exact = newExactPlanWithExcluded(wm, worker, nil, diskMocks, nil)
+		r.planOverlapCandidatesWithCounts("ts-probe2w-disk", cases, nil, true, nil, diskMocks)
+
+		gotOrd := append(append([]string(nil), r.exact.ownedServing("ord-1")...), r.exact.concurrentServing("ord-1")...)
+		if len(gotOrd) < 2 || gotOrd[0] != "m1" || gotOrd[1] != "m2" {
+			t.Fatalf("ord-1 offered %v, want [m1 m2] in recorded order", gotOrd)
+		}
+	})
+
+	t.Run("missing_disk_shape_keys_in_alone_window_fails_closed", func(t *testing.T) {
+		exp1 := makePlaceTestCase("exp-1", "POST", "http://app/auditexp", "", `{"id":"102"}`, nil, ms(0), ms(100))
+		imp1 := makePlaceTestCase("imp-1", "POST", "http://app/auditimp", "", `{"id":"101"}`, nil, ms(20), ms(60))
+		exp2 := makePlaceTestCase("exp-2", "POST", "http://app/auditexp", "", `{"id":"202"}`, nil, ms(400), ms(500))
+		imp2 := makePlaceTestCase("imp-2", "POST", "http://app/auditimp", "", `{"id":"201"}`, nil, ms(420), ms(460))
+		impAlone := makePlaceTestCase("imp-alone", "POST", "http://app/auditimp", "", `{"id":"103"}`, nil, ms(200), ms(220))
+		cases := []*models.TestCase{exp1, imp1, impAlone, exp2, imp2}
+
+		m1 := makePlacePGV3InsertMock("m1", "INSERT INTO audit VALUES($1) RETURNING id", "101", ms(50), ms(52))
+		m2 := makePlacePGV3InsertMock("m2", "INSERT INTO audit VALUES($1) RETURNING id", "102", ms(90), ms(92))
+		m3 := makePlacePGV3InsertMock("m3", "INSERT INTO audit VALUES($1) RETURNING id", "103", ms(210), ms(212))
+		m4 := makePlacePGV3InsertMock("m4", "INSERT INTO audit VALUES($1) RETURNING id", "201", ms(450), ms(452))
+		m5 := makePlacePGV3InsertMock("m5", "INSERT INTO audit VALUES($1) RETURNING id", "202", ms(490), ms(492))
+
+		// Simulate old OverlapRangesOf (m1,m2,m4,m5 get keys; standalone m3 on disk does NOT).
+		src := &countingBatchSource{payloads: map[string]*models.Mock{"m1": m1, "m2": m2, "m3": m3, "m4": m4, "m5": m5}}
+		d1, d2, d3, d4, d5 := m1.ShallowCopy(), m2.ShallowCopy(), m3.ShallowCopy(), m4.ShallowCopy(), m5.ShallowCopy()
+		d1.LeavePayloadOnDiskForOverlap(src, models.PayloadAt{Name: "m1"}, true)
+		d2.LeavePayloadOnDiskForOverlap(src, models.PayloadAt{Name: "m2"}, true)
+		d3.LeavePayloadOnDiskForOverlap(src, models.PayloadAt{Name: "m3"}, false)
+		d4.LeavePayloadOnDiskForOverlap(src, models.PayloadAt{Name: "m4"}, true)
+		d5.LeavePayloadOnDiskForOverlap(src, models.PayloadAt{Name: "m5"}, true)
+		diskMocks := []*models.Mock{d1, d2, d3, d4, d5}
+
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrentInstr{serves: true}}
+		wm, worker, _ := r.windowOwnershipOf("ts-auditw-failclosed", cases, "no-mappings", nil, diskMocks, nil)
+		r.exact = newExactPlanWithExcluded(wm, worker, nil, diskMocks, nil)
+		r.planOverlapCandidatesWithCounts("ts-auditw-failclosed", cases, nil, true, nil, diskMocks)
+
+		gotExp := append(append([]string(nil), r.exact.ownedServing("exp-1")...), r.exact.concurrentServing("exp-1")...)
+		if len(gotExp) < 1 || gotExp[0] != "m2" {
+			t.Fatalf("fail-closed exp-1 offered %v, want own m2 ahead of imp's m1", gotExp)
+		}
+		if r.exact.overlap != nil {
+			op := r.exact.overlap
+			rha, _, _ := op.computeAloneRouteShapes(diskMocks, op.compWinStart, op.compWinEnd, op.compSize)
+			if rha["POST /auditimp"] {
+				t.Fatalf("routeHasAlone must drop POST /auditimp when alone-window mock on disk lacks shape keys")
+			}
+		}
+	})
+}
+
+func TestOverlapEvidenceAndTokenSets_AbortIsolation(t *testing.T) {
+	base := time.Date(2026, 12, 26, 9, 45, 0, 0, time.UTC)
+	ms := func(v int) time.Time { return base.Add(time.Duration(v) * time.Millisecond) }
+
+	// Two certain standalone tests (t0, t1) establish (INSERT, POST /orders, $.orderId)
+	// with agree == 2; open overlapping pair (t2, t3) tests ResolveRound on ev.
+	t0 := makePlaceTestCase("t0", "POST", "http://app/orders", "", `{"orderId":"ord-5000"}`, nil, ms(0), ms(20))
+	t1 := makePlaceTestCase("t1", "POST", "http://app/orders", "", `{"orderId":"ord-5001"}`, nil, ms(40), ms(60))
+	t2 := makePlaceTestCase("t2", "POST", "http://app/orders", "", `{"orderId":"ord-5002"}`, nil, ms(100), ms(200))
+	t3 := makePlaceTestCase("t3", "POST", "http://app/orders", "", `{"orderId":"ord-5003"}`, nil, ms(120), ms(180))
+	tests := []*models.TestCase{t0, t1, t2, t3}
+	winEnds := []int64{ms(20).UnixNano(), ms(60).UnixNano(), ms(200).UnixNano(), ms(180).UnixNano()}
+
+	m0 := makePlacePGV3InsertMock("m0", "INSERT INTO orders VALUES($1) RETURNING id", "ord-5000", ms(5), ms(7))
+	m1 := makePlacePGV3InsertMock("m1", "INSERT INTO orders VALUES($1) RETURNING id", "ord-5001", ms(45), ms(47))
+	m2 := makePlacePGV3InsertMock("m2", "INSERT INTO orders VALUES($1) RETURNING id", "ord-5002", ms(130), ms(132))
+	m3 := makePlacePGV3InsertMock("m3", "INSERT INTO orders VALUES($1) RETURNING id", "ord-5003", ms(150), ms(152))
+
+	mkStub := func(src models.PayloadSource, m *models.Mock) *models.Mock {
+		cp := m.ShallowCopy()
+		cp.LeavePayloadOnDiskForOverlap(src, models.PayloadAt{Name: m.Name}, true)
+		return cp
+	}
+
+	t.Run("extra_context_error_aborts_only_token_set", func(t *testing.T) {
+		goodSrc := &countingBatchSource{payloads: map[string]*models.Mock{"m0": m0, "m1": m1, "m2": m2, "m3": m3}}
+		badSrc := &countingBatchSource{payloads: map[string]*models.Mock{}} // missing "extra-bad" -> error
+
+		owned := []*models.Mock{mkStub(goodSrc, m0), mkStub(goodSrc, m1), mkStub(goodSrc, m2), mkStub(goodSrc, m3)}
+		extraBad := makePlacePGV3InsertMock("extra-bad", "INSERT INTO logs VALUES($1)", "999", ms(400), ms(401))
+		extra := []*models.Mock{mkStub(badSrc, extraBad)}
+		allCalls := []OverlapAnswerEvidenceCallInput{
+			{MockIdx: 0, Mock: owned[0], FitTests: []int{0}, PossibleTests: []int{0}},
+			{MockIdx: 1, Mock: owned[1], FitTests: []int{1}, PossibleTests: []int{1}},
+			{MockIdx: 2, Mock: owned[2], FitTests: []int{2, 3}, PossibleTests: []int{2, 3}},
+			{MockIdx: 3, Mock: owned[3], FitTests: []int{2, 3}, PossibleTests: []int{2, 3}},
+		}
+
+		ev, tok := buildOverlapEvidenceAndTokenSets(context.Background(), tests, winEnds, allCalls, owned, make([]bool, len(owned)), extra)
+		if !tok.Aborted() {
+			t.Fatalf("expected tok to abort on extraContextMocks payload error")
+		}
+		if ev.Aborted() {
+			t.Fatalf("extraContextMocks payload error must not abort valid Step 2a ev set")
+		}
+		picks := ev.ResolveRound([]OverlapAnswerEvidenceRoundCall{
+			{MockIdx: 2, PossibleTests: []int{2, 3}},
+			{MockIdx: 3, PossibleTests: []int{2, 3}},
+		})
+		if picks[2] != 2 || picks[3] != 3 {
+			t.Fatalf("ev.ResolveRound picks = %v, want mock 2->2 and mock 3->3", picks)
+		}
+	})
+
+	t.Run("non_allcalls_error_aborts_only_token_set", func(t *testing.T) {
+		goodSrc := &countingBatchSource{payloads: map[string]*models.Mock{"m0": m0, "m1": m1, "m2": m2, "m3": m3}}
+		badSrc := &countingBatchSource{payloads: map[string]*models.Mock{}} // missing "non-call" -> error
+		nonCall := makePlacePGV3InsertMock("non-call", "INSERT INTO bg VALUES($1)", "888", ms(80), ms(81))
+
+		owned := []*models.Mock{mkStub(goodSrc, m0), mkStub(goodSrc, m1), mkStub(badSrc, nonCall), mkStub(goodSrc, m2), mkStub(goodSrc, m3)}
+		allCalls := []OverlapAnswerEvidenceCallInput{
+			{MockIdx: 0, Mock: owned[0], FitTests: []int{0}, PossibleTests: []int{0}},
+			{MockIdx: 1, Mock: owned[1], FitTests: []int{1}, PossibleTests: []int{1}},
+			{MockIdx: 3, Mock: owned[3], FitTests: []int{2, 3}, PossibleTests: []int{2, 3}},
+			{MockIdx: 4, Mock: owned[4], FitTests: []int{2, 3}, PossibleTests: []int{2, 3}},
+		}
+
+		ev, tok := buildOverlapEvidenceAndTokenSets(context.Background(), tests, winEnds, allCalls, owned, make([]bool, len(owned)), nil)
+		if !tok.Aborted() {
+			t.Fatalf("expected tok to abort on non-allCalls payload error")
+		}
+		if ev.Aborted() {
+			t.Fatalf("non-allCalls payload error must not abort valid Step 2a ev set")
+		}
+	})
+
+	t.Run("preaborted_tok_skips_non_allcalls_hydration", func(t *testing.T) {
+		src := &countingBatchSource{payloads: map[string]*models.Mock{"m0": m0, "m1": m1, "m2": m2, "m3": m3}}
+		nonCall := makePlacePGV3InsertMock("non-call", "INSERT INTO bg VALUES($1)", "888", ms(80), ms(81))
+		src.payloads["non-call"] = nonCall
+
+		testsWithNil := []*models.TestCase{t0, t1, nil, t2, t3}
+		winEndsNil := []int64{ms(20).UnixNano(), ms(60).UnixNano(), 0, ms(200).UnixNano(), ms(180).UnixNano()}
+		owned := []*models.Mock{mkStub(src, m0), mkStub(src, nonCall), mkStub(src, m1)}
+		allCalls := []OverlapAnswerEvidenceCallInput{
+			{MockIdx: 0, Mock: owned[0], FitTests: []int{0}, PossibleTests: []int{0}},
+			{MockIdx: 2, Mock: owned[2], FitTests: []int{1}, PossibleTests: []int{1}},
+		}
+
+		ev, tok := buildOverlapEvidenceAndTokenSets(context.Background(), testsWithNil, winEndsNil, allCalls, owned, make([]bool, len(owned)), nil)
+		if !tok.Aborted() {
+			t.Fatalf("expected tok to abort on nil test entry")
+		}
+		if ev.Aborted() {
+			t.Fatalf("ev must succeed when tok pre-aborts")
+		}
+		if src.decodedCount != len(allCalls) {
+			t.Fatalf("decoded %d mocks when tok pre-aborted, want %d (skip non-allCalls)", src.decodedCount, len(allCalls))
+		}
+	})
 }
