@@ -30,6 +30,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
@@ -7630,8 +7631,7 @@ func outsideMockBelongsToNoTest(
 }
 
 // isOutsideWriteTenantOrUserHeader lists tenant and user identity headers that
-// keep distinct tenants/users apart on an outside-of-test changed HTTP write
-// (respecting the unseen-CI-rename rule for tenant headers).
+// keep distinct tenants/users apart on an outside-of-test changed HTTP write.
 func isOutsideWriteTenantOrUserHeader(lowerKey string) bool {
 	switch lowerKey {
 	case "x-tenant", "x-tenant-id", "tenant-id",
@@ -7653,19 +7653,15 @@ func isOutsideWriteCredentialHeader(lowerKey string) bool {
 }
 
 // outsideWriteTenantHeadersMatch checks tenant and user headers on an
-// outside-of-test changed HTTP write. Login/credential headers are NEVER
-// refused outside a test (they only order candidates via
-// outsideWriteLoginRank). Tenant headers whose live value occurs nowhere in
-// the recorded set count as a CI tenant rename and pass with a notice.
+// outside-of-test changed HTTP write. Distinct tenants or users must never
+// share an outside-of-test changed write or receipt recording.
 func outsideWriteTenantHeadersMatch(
 	input *req,
-	live destination,
 	m *models.Mock,
 	n strictNoise,
-	loginWallIdx *models.LoginWallIndex,
-) (ok bool, renamedHeaders []string) {
+) bool {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
-		return false, nil
+		return false
 	}
 	recHdr := make(map[string]string, len(m.Spec.HTTPReq.Header))
 	for k, v := range m.Spec.HTTPReq.Header {
@@ -7684,38 +7680,44 @@ func outsideWriteTenantHeadersMatch(
 		liveHdr[lk] = strings.TrimSpace(strings.Join(vs, ","))
 	}
 	if len(recHdr) != len(liveHdr) {
-		return false, nil
-	}
-	host := live.host
-	if host == "" {
-		host = liveHost(input)
+		return false
 	}
 	for k, rv := range recHdr {
 		lv, exists := liveHdr[k]
-		if !exists {
-			return false, nil
+		if !exists || lv != rv {
+			return false
 		}
-		if lv == rv {
-			continue
-		}
-		if models.IsTenantWallHeader(k) && loginWallIdx != nil {
-			normLive := models.NormalizeLoginWallValue(k, lv)
-			if normLive != "" && !loginWallIdx.HasValue(host, k, normLive) {
-				renamedHeaders = append(renamedHeaders, k)
-				continue
-			}
-		}
-		return false, nil
 	}
-	return true, renamedHeaders
+	return true
+}
+
+func parseSigV4ScopeFromHeader(raw string) (sigv4.Scope, bool) {
+	if auth, ok := sigv4.ParseAuthorization(raw); ok {
+		return auth.Scope, true
+	}
+	return sigv4.ParseScope(raw)
+}
+
+func isAWSEphemeralSTSSigV4Pair(recRaw, liveRaw string) bool {
+	rs, okR := parseSigV4ScopeFromHeader(recRaw)
+	ls, okL := parseSigV4ScopeFromHeader(liveRaw)
+	if !okR || !okL {
+		return false
+	}
+	if rs.Region != ls.Region || rs.Service != ls.Service {
+		return false
+	}
+	return strings.HasPrefix(strings.ToUpper(rs.KeyID), "ASIA") ||
+		strings.HasPrefix(strings.ToUpper(ls.KeyID), "ASIA")
 }
 
 // outsideWriteLoginRank orders outside-of-test changed-write candidates by
-// login/credential header identity without ever refusing a login header:
+// login/credential header identity:
 //
 //	0 = same credential identity (or no credential headers)
-//	1 = masked, opaque, or unknown credential identity
-//	2 = different known structured identity (e.g. different JWT sub or AWS key)
+//	1 = masked, opaque, unknown, or ephemeral STS (ASIA) rotated credential
+//	2 = different readable user identity (e.g. different JWT sub, Basic user,
+//	    or static AWS key); callers must refuse rank >= 2.
 func outsideWriteLoginRank(input *req, m *models.Mock, n strictNoise) (rank int, changedHeaders []string) {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return 1, nil
@@ -7760,6 +7762,16 @@ func outsideWriteLoginRank(input *req, m *models.Mock, n strictNoise) (rank int,
 		if rk != authid.KindUnknown && lk != authid.KindUnknown &&
 			rk != authid.KindOpaque && lk != authid.KindOpaque {
 			if rk == lk && rid == lid {
+				continue
+			}
+			// Ephemeral AWS STS (ASIA...) credentials rotate between EKS/IRSA
+			// and static CI keys (AKIA...) for the same region/service without
+			// representing another user.
+			if rk == authid.KindSigV4 && lk == authid.KindSigV4 &&
+				isAWSEphemeralSTSSigV4Pair(rv, lv) {
+				if rank < 1 {
+					rank = 1
+				}
 				continue
 			}
 			rank = 2
@@ -7871,8 +7883,9 @@ func outsideWriteHostTier(live destination, m *models.Mock, liveHostKnownInSet b
 // UNUSED recording that belongs to NO test (neither by mappings/pool scope nor
 // by its recorded test window); candidates are ordered by host match (same
 // host:port -> same hostname ignoring port -> CI-renamed host), login identity
-// (same -> unknown/masked -> other), fewest differing values, and earliest
-// unused recording in recorded order on ties with one notice per call shape.
+// (same -> unknown/masked/ephemeral STS; distinct readable users refused),
+// fewest differing values, and earliest unused recording in recorded order on
+// ties with one notice per call shape.
 func (h *HTTP) filterOutsideChangedWriteCandidates(
 	ctx context.Context,
 	input *req,
@@ -7888,7 +7901,6 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
 	servedTracker := servedInReplayFor(mockDb)
-	loginWallIdx := integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
 	liveHostOnly := destHostnameOnly(live)
 	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
 
@@ -7917,16 +7929,17 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		if ht < 0 {
 			continue
 		}
-		tenantOK, renamedTenants := outsideWriteTenantHeadersMatch(input, live, m, n, loginWallIdx)
-		if !tenantOK {
+		if !outsideWriteTenantHeadersMatch(input, m, n) {
 			continue
 		}
 		lr, changedLogins := outsideWriteLoginRank(input, m, n)
+		if lr >= 2 {
+			continue
+		}
 		var notices []string
 		if ht == 2 {
 			notices = append(notices, "host")
 		}
-		notices = append(notices, renamedTenants...)
 		if lr > 0 || len(changedLogins) > 0 {
 			notices = append(notices, changedLogins...)
 		}
@@ -7997,7 +8010,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 			uniq := slices.Compact(picked.noticeFields)
 			shapeKey := "outside_write_hdr:" + noticeRouteKey(input, picked.mock) + ":" + strings.Join(uniq, ",")
 			if pairsTracker.EmitNoticeOnce(shapeKey) {
-				h.Logger.Info("HTTP replay notice: outside-of-test changed write answered with changed login, tenant, or host header (reported once per call shape; values omitted)",
+				h.Logger.Info("HTTP replay notice: outside-of-test changed write answered with changed login or host header (reported once per call shape; values omitted)",
 					zap.String("route", noticeRouteKey(input, picked.mock)),
 					zap.Strings("headers", uniq))
 			}
@@ -8235,7 +8248,6 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	windows, _ := mockDb.(integrations.TestWindows)
 	pools, _ := mockDb.(integrations.PoolMembership)
 	owner, _ := mockDb.(integrations.TestOwnership)
-	loginWallIdx := integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
 	liveHostOnly := destHostnameOnly(live)
 	liveHostKnown := recordedSetHasHostname(mockDb, cands, liveHostOnly)
 
@@ -8260,11 +8272,13 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if ht < 0 {
 			continue
 		}
-		tenantOK, _ := outsideWriteTenantHeadersMatch(input, live, m, n, loginWallIdx)
-		if !tenantOK {
+		if !outsideWriteTenantHeadersMatch(input, m, n) {
 			continue
 		}
 		lr, _ := outsideWriteLoginRank(input, m, n)
+		if lr >= 2 {
+			continue
+		}
 		diffs := strictDiff(ctx, input, live, m, n)
 		if len(diffs) == 0 {
 			continue

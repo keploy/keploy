@@ -893,10 +893,11 @@ func TestStrictHTTP_EqualLeafSelectionMatrix(t *testing.T) {
 		})
 	})
 
-	t.Run("background_clock_distance_mismatch_ordered_not_refused", func(t *testing.T) {
-		// OpenSearch-style startup/background POST /logs/_search with a "gte"
-		// timestamp called inside a test at a different clock distance must be
-		// ordered (not refused by an own clock-distance refusal).
+	t.Run("background_clock_distance_outside_to_inside_gate", func(t *testing.T) {
+		// An outside-of-test (worker/session) recording answers inside an open
+		// test only at the same clock distance (shared outside-to-inside clock
+		// door): a -1h recorded gte called inside a test at -5m is refused,
+		// while the matching -1h distance is served.
 		baseRec := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 		replayNow := baseRec.AddDate(0, 0, 1).Add(2 * time.Hour)
 		bg := makeDynHTTPMock("os-bg", http.MethodPost, "search.local", "/logs/_search", "application/json",
@@ -916,10 +917,13 @@ func TestStrictHTTP_EqualLeafSelectionMatrix(t *testing.T) {
 		mm.ServeExactWorker([]string{bg.Name})
 		mm.ServeExactTest("tc-os-bg", nil)
 
-		liveBody := `{"query":{"range":{"@timestamp":{"gte":"2026-12-25T11:55:00Z"}}}}`
-		st, resp := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "search.local", "/logs/_search", "application/json", liveBody, nil)
-		if st != http.StatusOK || resp != `{"hits":7}` {
-			t.Fatalf("background clock-mismatch POST must be served (ordered, not refused): got %d %q", st, resp)
+		mismatchBody := `{"query":{"range":{"@timestamp":{"gte":"2026-12-25T11:55:00Z"}}}}`
+		if st, resp := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "search.local", "/logs/_search", "application/json", mismatchBody, nil); st != http.StatusBadGateway {
+			t.Fatalf("outside-to-inside clock-distance mismatch (-5m vs -1h) must be refused: got %d %q", st, resp)
+		}
+		sameDistBody := `{"query":{"range":{"@timestamp":{"gte":"2026-12-25T11:00:00Z"}}}}`
+		if st, resp := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "search.local", "/logs/_search", "application/json", sameDistBody, nil); st != http.StatusOK || resp != `{"hits":7}` {
+			t.Fatalf("outside-to-inside matching clock distance (-1h) must be served: got %d %q", st, resp)
 		}
 	})
 
