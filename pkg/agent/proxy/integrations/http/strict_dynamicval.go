@@ -3644,8 +3644,11 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	}
 	var claimed bool
 	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil && tr.consumeKeptForOwnLogin(picked.Name) {
-		served, err = withResponse(picked)
-		claimed = err == nil && served != nil
+		served, claimed, err = h.claim(claimCtx, picked, mockDb, claimNoise, nil)
+		if err == nil && !claimed {
+			served, err = withResponse(picked)
+			claimed = err == nil && served != nil
+		}
 	} else {
 		served, claimed, err = h.claim(claimCtx, picked, mockDb, claimNoise, nil)
 	}

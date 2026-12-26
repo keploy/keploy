@@ -446,9 +446,28 @@ func isRow126AllowedWriteValuePair(barePath, recVal, liveVal string, baseOpts dy
 		return isPlainTokenASCII(rRest) && isPlainTokenASCII(lRest)
 	}
 
+	// Refuse identifier pairs that share a separator prefix and differ only in a
+	// pure numeric suffix (e.g. "mix-0" vs "mix-1", "item_1" vs "item_2").
+	if hasSamePrefixNumericSuffix(recVal, liveVal) {
+		return false
+	}
+
 	// Plain single-token word/code values (e.g. "weekly" -> "monthly"/"quarterly",
 	// "import-a" -> "import-b"/"import-c", "x7f3" -> "k9d2"/"m5t1").
 	return isPlainTokenASCII(recVal) && isPlainTokenASCII(liveVal)
+}
+
+func hasSamePrefixNumericSuffix(a, b string) bool {
+	splitLast := func(s string) (string, string, bool) {
+		idx := strings.LastIndexAny(s, "-_")
+		if idx <= 0 || idx+1 >= len(s) {
+			return "", "", false
+		}
+		return s[:idx+1], s[idx+1:], true
+	}
+	pa, ta, okA := splitLast(a)
+	pb, tb, okB := splitLast(b)
+	return okA && okB && pa == pb && isPureNumericASCII(ta) && isPureNumericASCII(tb)
 }
 
 func isRow126IdentityColonPrefix(prefix string) bool {

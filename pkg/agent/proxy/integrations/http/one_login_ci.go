@@ -552,7 +552,8 @@ func (h *HTTP) oneLoginCICrossServeKey(
 		host = liveHost(input)
 	}
 	hostKey := oneLoginHostKey(host)
-	idx := integrations.LoginWallIndexFor(mockDb, models.HTTP, []*models.Mock{picked})
+	var idx *models.LoginWallIndex
+	idxLoaded := false
 	differsLogin := false
 	for hk, rv := range picked.Spec.HTTPReq.Header {
 		lk := strings.ToLower(hk)
@@ -566,8 +567,14 @@ func (h *HTTP) oneLoginCICrossServeKey(
 		if isRecordedHeaderMasked(picked, rv) {
 			continue
 		}
-		if lk == "cookie" && idx != nil && idx.SameCookieLogin(host, lv, rv) {
-			continue
+		if lk == "cookie" {
+			if !idxLoaded {
+				idx = integrations.LoginWallIndexFor(mockDb, models.HTTP, []*models.Mock{picked})
+				idxLoaded = true
+			}
+			if idx != nil && idx.SameCookieLogin(host, lv, rv) {
+				continue
+			}
 		}
 		rk, okR := oneLoginIdentityKey(hostKey, lk, rv, true)
 		lkKey, okL := oneLoginIdentityKey(hostKey, lk, lv, false)

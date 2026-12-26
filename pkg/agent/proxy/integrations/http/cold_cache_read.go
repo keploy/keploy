@@ -242,13 +242,11 @@ func coldCacheMockDiffersOnPerson(input *req, liveDest destination, m *models.Mo
 		return false
 	}
 	return isColdCachePersonCollectionSegment(recSegs[diffIdx-1]) &&
-		coldCacheValueDiffIsPerson(recSegs[diffIdx], liveSegs[diffIdx], true)
+		coldCacheValueDiffIsPerson(recSegs[diffIdx], liveSegs[diffIdx], false)
 }
 
 func coldCacheQueryDiffIsPerson(key, recVal, liveVal string) bool {
-	if isColdCachePersonParamName(key) {
-		return true
-	}
+	_ = key
 	return coldCacheValueDiffIsPerson(recVal, liveVal, false)
 }
 
@@ -293,25 +291,6 @@ func isColdCacheAlphaPersonName(s string) bool {
 		}
 	}
 	return true
-}
-
-func isColdCachePersonParamName(key string) bool {
-	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "user", "username", "user_id", "userid",
-		"customer", "customer_id", "customerid",
-		"account", "account_id", "accountid",
-		"owner", "owner_id", "ownerid",
-		"member", "member_id", "memberid",
-		"person", "person_id", "personid",
-		"email", "e_mail",
-		"tenant", "tenant_id", "tenantid",
-		"org", "org_id", "orgid",
-		"actor", "actor_id", "actorid",
-		"principal", "subject", "assignee", "author":
-		return true
-	default:
-		return false
-	}
 }
 
 func isColdCachePersonPrefix(prefix string) bool {
@@ -556,18 +535,20 @@ type exactSetIndexSlot struct{}
 const maxExactDiskPathCache = 1024
 
 type exactSetSnapshot struct {
-	gen              uint64
-	stageGen         uint64
-	coversDisk       bool
-	byFP             map[[32]byte][]string
-	byRoutePath      map[string]struct{}
-	residentNames    map[string]struct{}
-	rawFallbackPaths map[string]struct{}
-	diskChecked      map[string]bool
-	diskByFP         map[[32]byte][]string
-	diskFallback     map[string]struct{}
-	readErr          error
-	allRangeErr      error
+	gen                      uint64
+	stageGen                 uint64
+	coversDisk               bool
+	byFP                     map[[32]byte][]string
+	byExactWithMarks         map[[32]byte][]string
+	fallbackWithMarksByRoute map[string][]string
+	byRoutePath              map[string]struct{}
+	residentNames            map[string]struct{}
+	rawFallbackPaths         map[string]struct{}
+	diskChecked              map[string]bool
+	diskByFP                 map[[32]byte][]string
+	diskFallback             map[string]struct{}
+	readErr                  error
+	allRangeErr              error
 }
 
 type exactSetHolder struct {
@@ -778,10 +759,12 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 	}
 
 	built := &exactSetSnapshot{
-		gen:           recGen,
-		byFP:          make(map[[32]byte][]string),
-		residentNames: make(map[string]struct{}),
+		gen:              recGen,
+		byFP:             make(map[[32]byte][]string),
+		byExactWithMarks: make(map[[32]byte][]string),
+		residentNames:    make(map[string]struct{}),
 	}
+	litN := literalStrictNoiseForRow139(n)
 	seen := make(map[string]struct{})
 	addMock := func(visitName string, m *models.Mock, trackResident bool) {
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
@@ -802,6 +785,16 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 				built.byRoutePath = make(map[string]struct{})
 			}
 			built.byRoutePath[string(m.Spec.HTTPReq.Method)+"\x00"+normalizeExactPath(rp)] = struct{}{}
+		}
+		if isRow139LiteralRecording(m) && m.Name != "" && !nameMismatch {
+			if lfp, lRouteKey, lOK := recordedExactRequestFingerprintWithNoise(m, litN); lOK {
+				built.byExactWithMarks[lfp] = append(built.byExactWithMarks[lfp], m.Name)
+			} else if lRouteKey != "" {
+				if built.fallbackWithMarksByRoute == nil {
+					built.fallbackWithMarksByRoute = make(map[string][]string)
+				}
+				built.fallbackWithMarksByRoute[lRouteKey] = append(built.fallbackWithMarksByRoute[lRouteKey], m.Name)
+			}
 		}
 		if !isExactLiteralRecording(m) {
 			return

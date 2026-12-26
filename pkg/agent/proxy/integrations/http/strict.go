@@ -289,6 +289,8 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		}
 	}
 	var markedExactFits []*models.Mock
+	hadMarkedNonExactPoolFit := false
+	hasOwnMarkedPoolFit := false
 	if len(fits) > 0 && !isDryMatch(ctx) && !n.noiseStrict && !envrewrite.Active(ctx) {
 		hasMarkedFit := false
 		for _, fm := range fits {
@@ -329,6 +331,15 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				// non-own recording from another test or session.
 				fits = ownMarkedFits
 			} else if len(trueExact) == 0 {
+				hadMarkedNonExactPoolFit = true
+				if own := ownedBy(ctx); own != nil {
+					for _, fm := range fits {
+						if own(fm) && !fm.TestModeInfo.Concurrent {
+							hasOwnMarkedPoolFit = true
+							break
+						}
+					}
+				}
 				if hasURLRedaction() {
 					rFits, minSlots := preferFewerRedactedURLFits(input, fits, n.url)
 					rFits = preferLatestStartupBoot(rFits, ownedBy(ctx), integrations.StartupCutoffOf(mockDb))
@@ -353,6 +364,17 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					fits = nil
 					uniformPlain = false
 					cachedDiffs = make(map[*models.Mock][]strictField)
+				} else if !mockReplay && !integrations.LearnEnded(mockDb) {
+					r139Served, r139RefuseUnstarted, r139Err := h.tryServeRow139ExactLiteralFromSet(ctx, input, live, mockDb, n, ownedBy(ctx), hadMarkedNonExactPoolFit, hasOwnMarkedPoolFit)
+					if r139Err != nil {
+						return nil, nil, false, r139Err
+					}
+					if r139Served != nil {
+						return r139Served, nil, false, nil
+					}
+					if r139RefuseUnstarted {
+						return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+					}
 				}
 			} else {
 				fits = trueExact
@@ -366,6 +388,21 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		// never counts as an extra call for another ID.
 		if isDryMatch(ctx) {
 			return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+		}
+		// Row 139 first-pass exact-literal-including-marked lookup across the
+		// whole recorded set (never from an unstarted future test) BEFORE any
+		// marked or dynamic/changed fit can shift answers onto another call.
+		if !mockReplay && !n.noiseStrict && !envrewrite.Active(ctx) && !integrations.LearnEnded(mockDb) {
+			r139Served, r139RefuseUnstarted, r139Err := h.tryServeRow139ExactLiteralFromSet(ctx, input, live, mockDb, n, ownedBy(ctx), hadMarkedNonExactPoolFit, hasOwnMarkedPoolFit)
+			if r139Err != nil {
+				return nil, nil, false, r139Err
+			}
+			if r139Served != nil {
+				return r139Served, nil, false, nil
+			}
+			if r139RefuseUnstarted {
+				return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+			}
 		}
 		if dynIx == nil {
 			dynIx = h.dynPoolIx.get(mockDb, pool, n)
@@ -1214,8 +1251,11 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	var claimed bool
 	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil && tr.consumeKeptForOwnLogin(picked.Name) {
-		served, err = withResponse(picked)
-		claimed = err == nil && served != nil
+		served, claimed, err = h.claim(claimCtx, picked, mockDb, nil, nil)
+		if err == nil && !claimed {
+			served, err = withResponse(picked)
+			claimed = err == nil && served != nil
+		}
 	} else {
 		served, claimed, err = h.claim(claimCtx, picked, mockDb, nil, nil)
 	}

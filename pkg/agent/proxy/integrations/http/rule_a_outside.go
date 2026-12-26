@@ -727,7 +727,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 	var raw []*models.Mock
 	seen := make(map[string]struct{}, 32)
 	addMock := func(m *models.Mock) {
-		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil || hasVariables(m) {
 			return
 		}
 		if string(m.Spec.HTTPReq.Method) != input.method {
