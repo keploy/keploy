@@ -1134,6 +1134,9 @@ func (op *overlapPlan) initOverlapExactMatchWithContext(
 	op.forcedOwner = forcedOwner
 	op.forcedSoft = forcedSoft
 	op.forcedToken = forcedToken
+	if len(forcedToken) > 0 && tokenSet != nil && !tokenSet.Aborted() {
+		op.tokenSet = tokenSet
+	}
 	op.hasForced = true
 	op.winHasOpen = winHasOpen
 	if op.consumedBy == nil {
