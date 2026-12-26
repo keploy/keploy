@@ -644,5 +644,17 @@ func TestLoginWall_ClassifyReadOrderAndInTestRenewal(t *testing.T) {
 		if pa, pb := RequestPersonIdentity(nil, `{"token":"`+fbA+`"}`), RequestPersonIdentity(nil, `{"token":"`+fbB+`"}`); pa == "" || pb == "" || pa == pb {
 			t.Fatalf("Firebase custom token uid must distinguish users: %q vs %q", pa, pb)
 		}
+
+		// 9. Unmasked Bearer <alice> + shared body JWT must keep Alice and Bob distinct;
+		// token must take precedence over client_assertion in form/JSON body.
+		sharedApp := mkJWT("https://idp.example", "app-client-1", "a1")
+		if pa, pb := RequestPersonIdentity(map[string]string{"Authorization": "Bearer " + aliceRec}, `{"client_assertion":"`+sharedApp+`"}`),
+			RequestPersonIdentity(map[string]string{"Authorization": "Bearer " + bobRec}, `{"client_assertion":"`+sharedApp+`"}`); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("Bearer header person must not be hidden by shared body JWT: %q vs %q", pa, pb)
+		}
+		if pa, pb := RequestPersonIdentity(nil, "client_assertion="+sharedApp+"&token="+aliceRec),
+			RequestPersonIdentity(nil, "client_assertion="+sharedApp+"&token="+bobRec); pa == "" || pb == "" || pa == pb {
+			t.Fatalf("body token must take precedence over client_assertion: %q vs %q", pa, pb)
+		}
 	})
 }
