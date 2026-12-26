@@ -116,6 +116,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 	}
 	outside, useOutsidePool, exact := mode.outside, mode.useOutsidePool, mode.exact
 	mockReplay := integrations.MockReplaySession(mockDb) && integrations.ExactServing(mockDb)
+	mockReplayOutside := integrations.MockReplaySession(mockDb) && (integrations.ExactServing(mockDb) || genericExactMatching(mockDb))
 	isAhead := func(m *models.Mock) bool {
 		return outside && !useOutsidePool && m != nil && call.Read() && call.Held(m.Name)
 	}
@@ -264,7 +265,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						return true, responseMock, nil
 					}
-					if !mockReplay {
+					if !mockReplayOutside {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 						}
@@ -404,7 +405,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					logger.Debug("Unfiltered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 					return true, responseMock, nil
 				}
-				if genericExactMatching(mockDb) && !mockReplay {
+				if genericExactMatching(mockDb) && !mockReplayOutside {
 					if !dynBaseOptsReady {
 						dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 					}
@@ -549,7 +550,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										logger.Debug("Repeated live call advanced to next unused own recording", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 										return true, responseMock, nil
 									}
-									if isReadReq() {
+									if isGenericReadForRepeat(mockDb, lastOwn, reqBuff, isReadReq) {
 										opts := dynBaseOpts
 										if !dynBaseOptsReady {
 											opts = integrations.DynamicValOptions(mockDb, time.Time{})
@@ -1189,7 +1190,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							logger.Debug("Repeated live call advanced to next unused own recording", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 							return true, responseMock, nil
 						}
-						if isReadReq() {
+						if isGenericReadForRepeat(mockDb, lastOwn, reqBuff, isReadReq) {
 							opts := dynBaseOpts
 							if !dynBaseOptsReady {
 								opts = integrations.DynamicValOptions(mockDb, time.Time{})
@@ -1423,7 +1424,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								return true, responseMock, nil
 							}
 						}
-						if outside && !mockReplay {
+						if outside && !mockReplayOutside {
 							if !dynBaseOptsReady {
 								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							}
@@ -1461,7 +1462,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							return true, responseMock, nil
 						}
 					}
-					if outside && !mockReplay {
+					if outside && !mockReplayOutside {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 						}
@@ -1946,7 +1947,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 					return true, responseMock, nil
 				}
-				if outside && !mockReplay {
+				if outside && !mockReplayOutside {
 					if !dynBaseOptsReady {
 						dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 					}
@@ -2227,6 +2228,70 @@ func parseLeadingRESPCommand(buf []byte) (string, bool) {
 		return "", false
 	}
 	return string(rest[cmdOff : cmdOff+cmdLen]), true
+}
+
+func isRESPAllReadCommands(buf []byte) bool {
+	pos := 0
+	cmdCount := 0
+	for pos < len(buf) {
+		if buf[pos] != '*' {
+			return false
+		}
+		nl := bytes.Index(buf[pos:], []byte("\r\n"))
+		if nl < 2 || nl > 12 {
+			return false
+		}
+		argc, err := strconv.Atoi(string(buf[pos+1 : pos+nl]))
+		if err != nil || argc < 1 || argc > 4096 {
+			return false
+		}
+		pos += nl + 2
+		cmd := ""
+		subcmd := ""
+		for k := 0; k < argc; k++ {
+			if pos >= len(buf) || buf[pos] != '$' {
+				return false
+			}
+			bnl := bytes.Index(buf[pos:], []byte("\r\n"))
+			if bnl < 2 || bnl > 12 {
+				return false
+			}
+			argLen, err := strconv.Atoi(string(buf[pos+1 : pos+bnl]))
+			if err != nil || argLen < 0 {
+				return false
+			}
+			argStart := pos + bnl + 2
+			if argStart+argLen+2 > len(buf) || buf[argStart+argLen] != '\r' || buf[argStart+argLen+1] != '\n' {
+				return false
+			}
+			switch k {
+			case 0:
+				cmd = strings.ToLower(string(buf[argStart : argStart+argLen]))
+			case 1:
+				subcmd = strings.ToLower(string(buf[argStart : argStart+argLen]))
+			}
+			pos = argStart + argLen + 2
+		}
+		switch cmd {
+		case "get", "mget", "hget", "hgetall", "hmget", "hkeys", "hvals", "hlen", "hexists", "hstrlen",
+			"lrange", "lindex", "llen", "smembers", "sismember", "smismember", "scard", "sinter", "sunion", "sdiff", "srandmember",
+			"zrange", "zrangebyscore", "zrevrange", "zrevrangebyscore", "zrangebylex", "zscore", "zmscore", "zcard", "zrank", "zrevrank", "zcount",
+			"xrange", "xrevrange", "xlen", "json.get",
+			"exists", "ttl", "pttl", "scan", "hscan", "sscan", "zscan", "type", "strlen", "getrange",
+			"bitcount", "getbit", "pfcount", "geopos", "geodist", "keys",
+			"auth", "ping", "hello", "client", "info", "echo", "time", "dbsize", "command", "select", "readonly":
+		case "cluster":
+			switch subcmd {
+			case "slots", "nodes", "info", "shards", "keyslot", "countkeysinslot", "getkeysinslot", "links", "myid", "myshardid":
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+		cmdCount++
+	}
+	return cmdCount > 0 && pos == len(buf)
 }
 
 func genericOutsideWriteShape(reqBuff [][]byte) string {
@@ -2717,6 +2782,15 @@ func isGenericReadRequest(reqBuff [][]byte) bool {
 		buf = append(buf, ch...)
 	}
 	if isGenericBinaryReadRequest(buf, reqBuff) {
+		return true
+	}
+	// STOMP heartbeat keep-alive frames ("\n" or "\r\n").
+	if total == len(buf) && (bytes.Equal(buf, []byte("\n")) || bytes.Equal(buf, []byte("\r\n"))) {
+		return true
+	}
+	// Redis RESP array requests (including pipelines): return true only when
+	// every command in the buffer is a read, setup, or keep-alive verb.
+	if total == len(buf) && len(buf) >= 8 && buf[0] == '*' && isRESPAllReadCommands(buf) {
 		return true
 	}
 	trimmed := bytes.TrimSpace(trimIncompleteUTF8Tail(buf, total))

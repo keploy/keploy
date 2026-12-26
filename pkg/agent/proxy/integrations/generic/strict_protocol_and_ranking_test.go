@@ -2322,8 +2322,11 @@ func TestGenericStrict_BoltTemporalProtobufBatchAndLargeBoltLists(t *testing.T) 
 		p = append(p, encStr(dbName)...)
 		return wrapBolt(p)
 	}
-	if k, _, _ := generic.JudgeGenericPairForTest(ctx, buildBoltRoute("sales"), buildBoltRoute("billing"), opts); k != "different" {
-		t.Fatalf("Bolt top-level ROUTE (0x66) for different db MUST refuse, got %s", k)
+	// Top-level Bolt ROUTE (0x66 == 'f') for a renamed CI database serves with
+	// notice ("unclear", never treated as temporal tag 'f' / app_made), while
+	// exact-matching db ranks first when multiple DBs are recorded.
+	if k, _, _ := generic.JudgeGenericPairForTest(ctx, buildBoltRoute("sales"), buildBoltRoute("billing"), opts); k != "unclear" {
+		t.Fatalf("Bolt top-level ROUTE (0x66) for renamed db must return unclear (notice), got %s", k)
 	}
 }
 
