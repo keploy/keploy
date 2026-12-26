@@ -2281,7 +2281,7 @@ func TestMySQL_TwoLoginViewProof_RWSplitAndSingleLoginCI(t *testing.T) {
 		}
 	})
 
-	t.Run("hunt1_flyway_root_plus_app_ci_root_serves_own_with_notice", func(t *testing.T) {
+	t.Run("flyway_root_plus_app_ci_root_serves_own_with_notice", func(t *testing.T) {
 		mFlyway := nbMock("flyway-root", 1, models.LifetimeSession,
 			map[string]string{"connID": "c-fw", "database": "shop", "user": "root"},
 			recBase.Add(-10*time.Second), nbQueryReq("SELECT version FROM flyway_schema_history"), nbRowResp("fw-v1", "1"))
