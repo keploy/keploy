@@ -3131,6 +3131,54 @@ func isASCIIAlpha(c byte) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
+// hasWeekdayDatePrefix reports whether s begins with a case-insensitive English
+// weekday prefix followed by ',' or ' ' (3-letter abbreviation) or a full
+// weekday name followed by ',' (RFC850). Every alpha-starting layout in
+// parseTimestamp section 4 requires such a prefix and a ':' time separator.
+func hasWeekdayDatePrefix(s string) bool {
+	if len(s) < 5 {
+		return false
+	}
+	c0 := s[0] | 0x20
+	c1 := s[1] | 0x20
+	c2 := s[2] | 0x20
+	var rest string
+	switch {
+	case c0 == 'm' && c1 == 'o' && c2 == 'n':
+		rest = "day,"
+	case c0 == 't' && c1 == 'u' && c2 == 'e':
+		rest = "sday,"
+	case c0 == 'w' && c1 == 'e' && c2 == 'd':
+		rest = "nesday,"
+	case c0 == 't' && c1 == 'h' && c2 == 'u':
+		rest = "rsday,"
+	case c0 == 'f' && c1 == 'r' && c2 == 'i':
+		rest = "day,"
+	case c0 == 's' && c1 == 'a' && c2 == 't':
+		rest = "urday,"
+	case c0 == 's' && c1 == 'u' && c2 == 'n':
+		rest = "day,"
+	default:
+		return false
+	}
+	if s[3] == ',' || s[3] == ' ' {
+		return true
+	}
+	if len(s) < 3+len(rest) {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		b := s[3+i]
+		if b >= 'A' && b <= 'Z' {
+			b |= 0x20
+		}
+		if b != rest[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func parseTimestamp(s string, loc *time.Location) (time.Time, tsFormat) {
 	if s == "" || len(s) > maxTimestampLen {
 		return time.Time{}, tsFormatNone
@@ -3241,7 +3289,10 @@ func parseTimestamp(s string, loc *time.Location) (time.Time, tsFormat) {
 
 	// 4. Alpha-starting dates: HTTP-date / RFC1123 / RFC2822 / RFC850 / JS /
 	// Java Date.toString() (UnixDate) / RubyDate / ANSIC.
-	if len(s) >= 20 && isASCIIAlpha(s[0]) {
+	// Every reachable layout here starts with an English weekday and contains
+	// a ':' time separator; guard before invoking time.Parse so plain English
+	// sentences do not allocate 13 ParseErrors per call.
+	if len(s) >= 20 && isASCIIAlpha(s[0]) && hasWeekdayDatePrefix(s) && strings.IndexByte(s, ':') >= 0 {
 		clean := s
 		if paren := strings.Index(clean, " ("); paren > 20 && strings.HasSuffix(clean, ")") {
 			clean = clean[:paren]

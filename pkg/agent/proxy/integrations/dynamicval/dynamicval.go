@@ -307,6 +307,13 @@ type Options struct {
 	// DynamicValOptions when an inbound index is present) so MatchLive detects
 	// a column specialized for another test and re-checks recorded phrases.
 	PhraseScopeOwner *KnownSet
+
+	// HasInboundDay, when non-nil, reports whether the calendar date
+	// (year, month, day) appeared in the open test's own inbound request
+	// (typically KnownSet.HasInboundDay). Consulted only on live values so
+	// outside recordings are refused when the live call asks for a day
+	// originating from the test's own request.
+	HasInboundDay func(year, month, day int) bool
 }
 
 type inboundPairMatchKind uint8
@@ -6122,7 +6129,7 @@ afterCompactDateCheck:
 		durTextClass = classifyDurationTextDiff(opts.FieldName, recVal, liveVal)
 	}
 	isMeasuredDurationText := false
-	if durTextClass == durationTextMeasured {
+	if durTextClass == durationTextMeasured || durTextClass == durationTextMeasuredUnit {
 		inboundFieldLive := opts.FieldName != "" && opts.IsInboundFieldValue != nil &&
 			len(liveVal) <= maxVerdictScanLen && opts.IsInboundFieldValue(opts.FieldName, liveVal)
 		isKnownOutside := len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen &&
@@ -6335,7 +6342,8 @@ afterCompactDateCheck:
 	// whole-string embedded refusal and let Step (9) judge every JSON leaf
 	// field-by-field (including known values and near-clock timestamps).
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && !isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bothJSONText &&
+		durOnlyBypassEmbedded := durTextCanBypassKnown && durTextClass == durationTextMeasured
+		if !rotated && !isMeasuredPair && !durOnlyBypassEmbedded && !bypassProcessIDKnown && !isClientPortPair && !bothJSONText &&
 			(hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
@@ -6394,6 +6402,9 @@ afterCompactDateCheck:
 	if isMeasuredDurationText {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindMeasured, "origin index is incomplete"
+		}
+		if durTextClass == durationTextMeasuredUnit {
+			return VerdictUnclear, KindMeasured, "measured count or size in text"
 		}
 		return VerdictUnclear, KindMeasured, "measured duration in text"
 	}
