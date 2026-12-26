@@ -1267,6 +1267,31 @@ func (idx *LoginWallIndex) strictlySequential(normHost, lowerHeader string, hA, 
 	return stA.maxReqTime.Before(stB.minReqTime) || stB.maxReqTime.Before(stA.minReqTime)
 }
 
+// AreStrictlySequential reports whether liveRaw and recRaw under headerKey on
+// host are two non-tenant, non-readable-different-user login values whose
+// recorded test windows ran strictly one after another (sequential token
+// renewal rather than concurrent users).
+func (idx *LoginWallIndex) AreStrictlySequential(host, headerKey, liveRaw, recRaw string) bool {
+	if idx == nil {
+		return false
+	}
+	lk := strings.ToLower(strings.TrimSpace(headerKey))
+	if !IsLoginWallHeader(lk) || IsTenantWallHeader(lk) {
+		return false
+	}
+	if HasDifferentReadableLoginUser(lk, recRaw, liveRaw) {
+		return false
+	}
+	liveNorm := NormalizeLoginWallValue(lk, liveRaw)
+	recNorm := NormalizeLoginWallValue(lk, recRaw)
+	if liveNorm == "" || recNorm == "" || liveNorm == recNorm {
+		return false
+	}
+	liveHash := sha256.Sum256([]byte(liveNorm))
+	recHash := sha256.Sum256([]byte(recNorm))
+	return idx.strictlySequential(NormalizeLoginWallHost(host), lk, liveHash, recHash)
+}
+
 func (idx *LoginWallIndex) liveInOpenOrOverlappingWindow(openIdx int, liveStats *loginWallValueStats) bool {
 	if idx == nil || liveStats == nil || openIdx < 0 {
 		return false

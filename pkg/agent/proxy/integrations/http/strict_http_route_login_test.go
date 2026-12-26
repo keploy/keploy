@@ -312,14 +312,69 @@ func TestStrictHTTP_TwoRecordedLoginsOneLiveLogin(t *testing.T) {
 		}
 		// Simulate consumed record for repeat-read view (as MockManager holds).
 		db.consumedInView = []*models.Mock{mPg}
-		// Read 2: must NOT serve read-app (unused other login); strictServeKnown
-		// defers so repeat-read serves postgres's own last answer.
+		// Read 2 under one CI login (app_user has NOT been seen live): serves
+		// the test's next unused own recording (read-app) before repeating.
+		ok, stub, _, err = h.match(context.Background(), makeReq(), db, nil, nil, nil, false, false, false, true, false)
+		if err != nil || !ok || stub == nil || stub.Name != "read-app" {
+			t.Fatalf("second live read under one CI login must serve unused read-app; got ok=%v stub=%v err=%v", ok, stub, err)
+		}
+	})
+
+	t.Run("reads_repeat_own_login_once_second_login_seen_live", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		mAppSetup := makeHTTPUnitMock("read-app-setup", nethttp.MethodGet, "http://api.local/v1/other",
+			map[string]string{"Host": "api.local", "Authorization": appAuth},
+			"", models.LifetimePerTest, t0.Add(-time.Second))
+		mAppSetup.Spec.HTTPResp.Body = `{"rows":"setup"}`
+		mApp := makeHTTPUnitMock("read-app", nethttp.MethodGet, "http://api.local/v1/records",
+			map[string]string{"Host": "api.local", "Authorization": appAuth},
+			"", models.LifetimePerTest, t0)
+		mApp.Spec.HTTPResp.Body = `{"rows":"app_user"}`
+		mPg := makeHTTPUnitMock("read-pg", nethttp.MethodGet, "http://api.local/v1/records",
+			map[string]string{"Host": "api.local", "Authorization": pgAuth},
+			"", models.LifetimePerTest, t0.Add(time.Second))
+		mPg.Spec.HTTPResp.Body = `{"rows":"postgres"}`
+
+		pairs := models.NewHeaderPreferencePairs()
+		db := &consumedViewMockDb{
+			outsideConsumeMockDb: &outsideConsumeMockDb{
+				mockMemDb:  &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+				perTest:    []*models.Mock{mAppSetup, mApp, mPg},
+				testName:   "test-two-logins-read-live",
+				loginPairs: pairs,
+			},
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		uOther, _ := url.Parse("http://api.local/v1/other")
+		// First serve app_user live so two users are proven in this replay.
+		ok, stub, _, err := h.match(context.Background(), &req{
+			method: nethttp.MethodGet,
+			url:    uOther,
+			header: nethttp.Header{"Host": {"api.local"}, "Authorization": {appAuth}},
+		}, db, nil, nil, nil, false, false, false, true, false)
+		if err != nil || !ok || stub == nil || stub.Name != "read-app-setup" {
+			t.Fatalf("app_user setup read failed: ok=%v stub=%v err=%v", ok, stub, err)
+		}
+		u, _ := url.Parse("http://api.local/v1/records")
+		makeReq := func() *req {
+			return &req{
+				method: nethttp.MethodGet,
+				url:    u,
+				header: nethttp.Header{"Host": {"api.local"}, "Authorization": {pgAuth}},
+			}
+		}
+		ok, stub, _, err = h.match(context.Background(), makeReq(), db, nil, nil, nil, false, false, false, true, false)
+		if err != nil || !ok || stub == nil || stub.Name != "read-pg" {
+			t.Fatalf("first live read as postgres must serve read-pg; got ok=%v stub=%v err=%v", ok, stub, err)
+		}
+		db.consumedInView = []*models.Mock{mPg}
+		// Read 2 once app_user was seen live: must NEVER steal read-app.
 		ok, stub, _, err = h.match(context.Background(), makeReq(), db, nil, nil, nil, false, false, false, true, false)
 		if err != nil {
 			t.Fatalf("second live read unexpected error: %v", err)
 		}
 		if ok && stub != nil && stub.Name == "read-app" {
-			t.Fatalf("second live read as postgres must never serve app_user's unused rows")
+			t.Fatalf("second live read as postgres must never steal app_user once seen live")
 		}
 	})
 }

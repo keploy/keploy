@@ -385,6 +385,9 @@ func (tr *oneLoginCITracker) hasSeenRecordedLoginLive(host string, liveH map[str
 			if lk == "cookie" && idx != nil && idx.SameCookieLogin(host, liveRaw, rv) {
 				continue
 			}
+			if idx != nil && idx.AreStrictlySequential(host, lk, liveRaw, rv) {
+				continue
+			}
 		}
 		if _, seen := tr.seenLogins[recKey]; seen {
 			return true
@@ -804,12 +807,17 @@ func (h *HTTP) filterSameLoginNonOwnFits(
 	return out
 }
 
-// isHTTPOutsideSafeExactMock reports whether exactMock (found via Row 118
-// exact-in-set lookup for an outside-of-test call) can be served safely
-// without stealing an unstarted future test's recording.
+// isHTTPOutsideSafeExactMock reports whether exactMock (found via exact-in-set
+// lookup for an outside-of-test call) can be served safely without stealing an
+// unstarted future test's recording. Recordings belonging to no test, already
+// used/served in this replay, or owned by a test that has already begun are
+// safe to serve non-consumingly.
 func isHTTPOutsideSafeExactMock(mockDb integrations.MockMemDb, exactMock *models.Mock) bool {
 	if exactMock == nil || mockDb == nil {
 		return false
+	}
+	if br, ok := mockDb.(integrations.BegunOwnerReader); ok && exactMock.Name != "" && br.StagedOwnerBegun(exactMock.Name) {
+		return true
 	}
 	windows, _ := mockDb.(integrations.TestWindows)
 	pools, _ := mockDb.(integrations.PoolMembership)
