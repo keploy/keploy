@@ -14,6 +14,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -1070,13 +1071,16 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 		}
 		raw = append(raw, m)
 	}
-	if pool, _, okOT := integrations.OutsideTestPool(db, models.HTTP); okOT {
-		for _, m := range pool {
-			addMock(m)
+	strictPoolOnly := provenswitch.On() && integrations.ExactServing(db) && integrations.RecordedWindowScheduleOf(db) == nil
+	if !strictPoolOnly {
+		if pool, _, okOT := integrations.OutsideTestPool(db, models.HTTP); okOT {
+			for _, m := range pool {
+				addMock(m)
+			}
 		}
 	}
 	allowDiskStream := !integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil
-	if allowDiskStream {
+	if allowDiskStream || strictPoolOnly {
 		if sess, err := db.GetSessionMocks(); err == nil {
 			for _, m := range sess {
 				addMock(m)

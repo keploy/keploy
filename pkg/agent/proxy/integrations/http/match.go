@@ -6333,6 +6333,10 @@ func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]st
 }
 
 func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, mockReqNoise map[string][]string, autoDynamic bool) bool {
+	return h.queryParamsMatchWithNoiseOpts(ctx, mockParams, reqQuery, urlNoise, mockNoise, mockReqNoise, autoDynamic, false, dynamicval.Options{})
+}
+
+func (h *HTTP) queryParamsMatchWithNoiseOpts(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, mockReqNoise map[string][]string, autoDynamic, allowOutsideDatedQuery bool, dynOpts dynamicval.Options) bool {
 	shouldIgnore := func(key string) bool {
 		return strings.HasPrefix(strings.ToLower(key), "keploy")
 	}
@@ -6445,6 +6449,11 @@ func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[str
 			// ~16-char hex id coincidentally all-decimal on one side can class
 			// differently and false-reject (~1/900, negligible for longer ids) —
 			// the loud, safe direction versus the silent wrong-mock this replaces.
+			if autoDynamic && allowOutsideDatedQuery && !dynOpts.RecordedAt.IsZero() && !dynOpts.Now.IsZero() {
+				if v, isCal := matchHTTPDatedPathSegment(rv[i], av[i], dynOpts); isCal && v != dynamicval.VerdictDifferent {
+					continue
+				}
+			}
 			if c := queryValueTypeClass(rv[i]); autoDynamic && c != "" && c == queryValueTypeClass(av[i]) {
 				// The param's name and the class only: its values are
 				// the application's content (a rotating token, most often).
@@ -6503,6 +6512,10 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 	// this call's method and path. Under url noise or auto-dynamic matching
 	// the path check is MatchURLPath's full compare, mock by mock, as before.
 	method := models.Method(input.method)
+	allowOutsideDatedQuery := false
+	if out, pinned := outsideTestPinned(ctx); pinned && out && (input.method == "GET" || input.method == "HEAD") {
+		allowOutsideDatedQuery = true
+	}
 	for _, mock := range unfilteredMocks {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -6594,7 +6607,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		// When URLParams recorded a repeated key as a single redacted joined
 		// string while URL holds the individual redacted values, fall back to
 		// the parsed URL query parameters.
-		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic) {
+		if !h.queryParamsMatchWithNoiseOpts(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic, allowOutsideDatedQuery, pathDynOpts) {
 			matchedViaURLQuery := false
 			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
 				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
@@ -6603,7 +6616,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 						for k, vs := range recURLQuery {
 							joined[k] = strings.Join(vs, ", ")
 						}
-						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic)
+						matchedViaURLQuery = h.queryParamsMatchWithNoiseOpts(ctx, joined, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic, allowOutsideDatedQuery, pathDynOpts)
 					}
 				}
 			}

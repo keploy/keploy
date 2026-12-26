@@ -263,6 +263,82 @@ func TestStrictHTTP_OutsideRepeatEnvScopeDiskStreamAndSpilledPerson(t *testing.T
 					t.Fatalf("unseen user charlie on two-user spilled route must be refused (502): status=%d len=%d", st, len(b))
 				}
 			})
+
+			t.Run("outside_read_query_date_moves_with_clock_refuses_wrong_date", func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+				m1 := makeDynHTTPMock("poll-1", http.MethodGet, "runs.local", "/runs?date=2026-12-26",
+					"", "", `{"status":"pending","step":1}`, t0.Add(time.Second))
+				m2 := makeDynHTTPMock("poll-2", http.MethodGet, "runs.local", "/runs?date=2026-12-26",
+					"", "", `{"status":"pending","step":2}`, t0.Add(2*time.Second))
+				m3 := makeDynHTTPMock("poll-3", http.MethodGet, "runs.local", "/runs?date=2026-12-26",
+					"", "", `{"status":"ready","step":3}`, t0.Add(3*time.Second))
+				mocks := []*models.Mock{m1, m2, m3}
+				names := make([]string, 0, len(mocks))
+				for _, m := range mocks {
+					m.Spec.HTTPReq.URLParams = map[string]string{"date": "2026-12-26"}
+					m.TestModeInfo.IsFiltered = false
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.Consume = models.ConsumeReuse
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					names = append(names, m.Name)
+				}
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				// Replay one day later: 2026-12-27.
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(24 * time.Hour), true })
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "test-1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
+				})
+				wireRecordedAllForTest(mm, mocks)
+				mm.SetMocksWithWindow(nil, mocks, models.BaseTime, models.BaseTime)
+				mm.ServeExactPool(models.PoolKeyNone, names)
+
+				// Wrong non-date query value must be refused (502).
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "runs.local", "/runs?date=other",
+					"", "", nil); st != http.StatusBadGateway {
+					t.Fatalf("wrong non-date query value outside test must be refused (502): status=%d body=%q", st, b)
+				}
+				// Today's date (+1 day) advances through the 3 recorded polls to ready.
+				wantBodies := []string{
+					`{"status":"pending","step":1}`,
+					`{"status":"pending","step":2}`,
+					`{"status":"ready","step":3}`,
+				}
+				for i, want := range wantBodies {
+					st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "runs.local", "/runs?date=2026-12-27",
+						"", "", nil)
+					if st != http.StatusOK || b != want {
+						t.Fatalf("poll %d for today query date: status=%d body=%q, want 200 %s", i+1, st, b, want)
+					}
+				}
+
+				// Under ServeExactPool without recorded windows, non-date query value
+				// is refused (502) while today's date (+1 day) still advances.
+				mmPool := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mmPool.Close)
+				mmPool.SetExactMatching(true)
+				mmPool.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(24 * time.Hour), true })
+				mmPool.ResetForReplaySession()
+				mmPool.ArmSetFence()
+				wireRecordedAllForTest(mmPool, mocks)
+				mmPool.SetMocksWithWindow(nil, mocks, models.BaseTime, models.BaseTime)
+				mmPool.ServeExactPool(models.PoolKeyNone, names)
+				if st, b := sendRawHTTPWithHeaders(t, h, mmPool, http.MethodGet, "runs.local", "/runs?date=other",
+					"", "", nil); st != http.StatusBadGateway {
+					t.Fatalf("wrong non-date query value on exact pool must be refused (502): status=%d body=%q", st, b)
+				}
+				for i, want := range wantBodies {
+					st, b := sendRawHTTPWithHeaders(t, h, mmPool, http.MethodGet, "runs.local", "/runs?date=2026-12-27",
+						"", "", nil)
+					if st != http.StatusOK || b != want {
+						t.Fatalf("exact-pool poll %d for today query date: status=%d body=%q, want 200 %s", i+1, st, b, want)
+					}
+				}
+			})
 		})
 	}
 }
