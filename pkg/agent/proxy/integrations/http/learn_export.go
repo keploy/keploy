@@ -113,6 +113,7 @@ func (h *HTTP) LearnMatch(ctx context.Context, call VariableCall, noise RequestN
 	in.written = written
 	n := h.newLearnNoise(opts, noise.Body, noise.URL).withSources(mockDb)
 	n.hold = hold
+	ctx = context.WithValue(ctx, needHydratedResponseKey{}, true)
 	served, lmiss, err := h.learnMatchIn(ctx, in, mockDb, n, opts, round, nil)
 	if err != nil {
 		return nil, nil, err

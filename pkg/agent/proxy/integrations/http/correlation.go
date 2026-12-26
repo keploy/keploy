@@ -184,5 +184,6 @@ func renderCorrelations(served *models.Mock, bindings map[string]string) *models
 		return served
 	}
 	out.Spec.HTTPResp = &rc
+	out.ClearSpilledOrigin()
 	return out
 }

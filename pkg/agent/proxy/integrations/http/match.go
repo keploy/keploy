@@ -6879,12 +6879,48 @@ func formBodiesMatchModuloNoise(mockBody, reqBody string, nc *util.NoiseChecker)
 	return true
 }
 
+// needHydratedResponseKey marks contexts whose callers inspect served.Spec.HTTPResp
+// after claim() (e.g. learn/servedExchange and exported LearnMatch), disabling
+// the spilled-response wire-cache hydration skip.
+type needHydratedResponseKey struct{}
+
+// canSkipSpilledHydrateInClaim reports whether a small parked (spilled) mock
+// already has its encoded wire bytes kept in keptAnswers and none of the
+// post-claim serve stages (faults, held answers, correlations, variables,
+// learned rewrites, 100-continue refusal, or learn exchange tracking) need
+// HTTPResp hydrated in memory. When true, claim skips withResponse so serves
+// #3..N perform zero disk I/O and zero gob decoding.
+func (h *HTTP) canSkipSpilledHydrateInClaim(ctx context.Context, m *models.Mock, bindings map[string]string) bool {
+	if m == nil || m.Spec.HTTPResp != nil || !m.HasSpilledResponse() {
+		return false
+	}
+	if ctx != nil && (ctx.Value(needHydratedResponseKey{}) != nil || ctx.Value(expectContinueRefusedOnlyKey{}) != nil) {
+		return false
+	}
+	if len(bindings) > 0 || m.Spec.Fault != nil || h.answerFaultHook.Load() != nil {
+		return false
+	}
+	if m.TestModeInfo.Lifetime == models.LifetimePerTest {
+		if _, hasRelease := models.AnswerReleaseOf(models.HTTP); hasRelease {
+			return false
+		}
+	}
+	if !keepsSpilledAnswer(m) {
+		return false
+	}
+	_, _, hit := keptAnswers.lookupSpilled(m)
+	return hit
+}
+
 // claim takes the matched mock m for this request: it loads m's response
 // (withResponse), then records the match (updateMock), which consumes a
 // per-test mock. Loading comes first so that a response that cannot be loaded
-// leaves the mock unconsumed rather than reported as served. It returns the
-// mock to serve, m or a copy of it with the response loaded, and claimed=false
-// when another connection took m first.
+// leaves the mock unconsumed rather than reported as served. For a small
+// parked mock whose encoded wire bytes are already kept in keptAnswers from
+// its second serve on (and with no fault, held-answer release, or rewrite
+// inputs), hydration is skipped so serves #3..N write the kept bytes directly.
+// It returns the mock to serve, m or a copy of it with the response loaded,
+// and claimed=false when another connection took m first.
 func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string, bindings map[string]string) (served *models.Mock, claimed bool, err error) {
 	// If the caller canceled between choice and claim, never consume the
 	// recording.
@@ -6893,6 +6929,12 @@ func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.Mo
 	}
 	if allow := beforeClaimHook(ctx); allow != nil && !allow(m) {
 		return nil, false, errClaimPreempted
+	}
+	if h.canSkipSpilledHydrateInClaim(ctx, m, bindings) {
+		if !h.updateMock(ctx, m, mockDb, detectedNoise) {
+			return nil, false, nil
+		}
+		return m, true, nil
 	}
 	served, err = withResponse(m)
 	if err != nil {

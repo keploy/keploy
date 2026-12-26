@@ -407,6 +407,24 @@ func (h *HTTP) writeAnswer(ctx context.Context, w io.Writer, stub *models.Mock, 
 			return int64(n), err != nil, err
 		}
 	}
+	if rewrite == nil && held == nil && keepsSpilledAnswer(stub) {
+		if wire, statusCode, ok := keptAnswers.lookupSpilled(stub); ok {
+			if beforeWrite != nil {
+				beforeWrite(statusCode, int64(len(wire)))
+			}
+			n, err := w.Write(wire)
+			return int64(n), err != nil, err
+		}
+		wire, statusCode, err := keptAnswers.serveSpilled(stub, h.encodeSpilledRecordedAnswer)
+		if err != nil {
+			return 0, false, err
+		}
+		if beforeWrite != nil {
+			beforeWrite(statusCode, int64(len(wire)))
+		}
+		n, err := w.Write(wire)
+		return int64(n), err != nil, err
+	}
 	name := ""
 	if stub != nil {
 		name = stub.Name
@@ -619,6 +637,45 @@ func keepsAnswer(stub *models.Mock) bool {
 		!hasVariables(stub) && len(stub.Spec.Correlations) == 0
 }
 
+// spilledAnswerKeepMaxEntry caps the encoded wire size of a small parked
+// (spilled-to-disk) answer eligible to be kept in keptAnswers from its second
+// serve on, avoiding repeated disk reads and re-compression for small config
+// or health responses while keeping large parked bodies out of RAM.
+const spilledAnswerKeepMaxEntry = 256 << 10
+
+// keepsSpilledAnswer reports whether stub originated from a small parked
+// (spilled-to-disk) response that may keep its encoded wire bytes in
+// keptAnswers from its second serve on. Rewritten, variable, or correlated
+// mocks and answers larger than spilledAnswerKeepMaxEntry are never kept.
+func keepsSpilledAnswer(stub *models.Mock) bool {
+	if stub == nil || stub.SpilledResponseKey() == nil || hasVariables(stub) || len(stub.Spec.Learned()) > 0 || len(stub.Spec.Correlations) > 0 {
+		return false
+	}
+	if sz, ok := models.RecordedResponseBytes(stub); ok && sz > spilledAnswerKeepMaxEntry {
+		return false
+	}
+	return true
+}
+
+func (h *HTTP) encodeSpilledRecordedAnswer(stub *models.Mock) ([]byte, int, error) {
+	loaded, err := withResponse(stub)
+	if err != nil {
+		return nil, 0, err
+	}
+	if loaded == nil || loaded.Spec.HTTPResp == nil {
+		name := ""
+		if stub != nil {
+			name = stub.Name
+		}
+		return nil, 0, fmt.Errorf("http: mock %q has no response to serialize", name)
+	}
+	wire, err := h.encodeRecordedAnswer(loaded)
+	if err != nil {
+		return nil, 0, err
+	}
+	return wire, loaded.Spec.HTTPResp.StatusCode, nil
+}
+
 // answerKeepLimit is how many bytes of answers keptAnswers holds at most; an
 // answer served again once it is full is built on every serve, as before.
 const answerKeepLimit = 64 << 20
@@ -629,28 +686,32 @@ const answerKeepLimit = 64 << 20
 var keptAnswers = newAnswerTable(answerKeepLimit)
 
 // answerTable keeps a recorded answer's wire bytes, by the identity of its
-// recorded response (Mock.Spec.HTTPResp). Pooled mocks are never changed: a
-// copy that serves a different answer has a response of its own (withResponse,
-// renderAnswers, renderCorrelations), and the mock manager's copies of a
+// recorded response (Mock.Spec.HTTPResp for resident mocks, or
+// Mock.SpilledResponseKey for small parked mocks <= 256 KiB). Pooled mocks are
+// never changed: a copy that serves a different answer has a response of its
+// own (renderAnswers, renderCorrelations), and the mock manager's copies of a
 // pooled mock (a consumed mock's update, a staging's own copy) share their
-// response with it. The table holds no
-// response: an entry goes when its response is collected, and holds bytes only
-// once a second serve showed that the answer is served again, so the answers a
-// test consumes once cost a small entry, never a second copy of the answer.
+// response / SpilledResp key with it. Entries are held via weak pointers and
+// reclaimed automatically when the owning response or spilled key is collected,
+// and keep bytes only once a second serve shows that the answer is served again.
 type answerTable struct {
-	entries  sync.Map // weak.Pointer[models.HTTPResp] -> *keptAnswer
-	held     atomic.Int64
-	limit    int64
-	maxEntry int64
+	entries        sync.Map // weak.Pointer[models.HTTPResp] -> *keptAnswer
+	spilledEntries sync.Map // weak.Pointer[models.SpilledResp] -> *keptAnswer
+	held           atomic.Int64
+	limit          int64
+	maxEntry       int64
+	spilledMax     int64
 	// builds counts the answers encoded through the table (rows, diagnostics).
 	builds atomic.Int64
 }
 
 // keptAnswer is one recorded answer's entry: what of its mock outside the
-// response the bytes were built from, and the bytes, once kept.
+// response the bytes were built from, the response status code, and the bytes,
+// once kept.
 type keptAnswer struct {
-	from answerInputs
-	wire atomic.Pointer[[]byte]
+	from       answerInputs
+	statusCode atomic.Int32
+	wire       atomic.Pointer[[]byte]
 }
 
 // answerInputs is what of a mock outside its response its answer bytes read.
@@ -669,7 +730,83 @@ func inputsOf(stub *models.Mock) answerInputs {
 }
 
 func newAnswerTable(limit int64) *answerTable {
-	return &answerTable{limit: limit, maxEntry: answerKeepMaxEntry}
+	return &answerTable{limit: limit, maxEntry: answerKeepMaxEntry, spilledMax: spilledAnswerKeepMaxEntry}
+}
+
+func (t *answerTable) lookupSpilled(stub *models.Mock) ([]byte, int, bool) {
+	spilledKey := stub.SpilledResponseKey()
+	if spilledKey == nil {
+		return nil, 0, false
+	}
+	v, seen := t.spilledEntries.Load(weak.Make(spilledKey))
+	if !seen {
+		return nil, 0, false
+	}
+	k := v.(*keptAnswer)
+	if k.from != inputsOf(stub) {
+		return nil, 0, false
+	}
+	if w := k.wire.Load(); w != nil {
+		return *w, int(k.statusCode.Load()), true
+	}
+	return nil, 0, false
+}
+
+func (t *answerTable) serveSpilled(stub *models.Mock, encode func(*models.Mock) ([]byte, int, error)) ([]byte, int, error) {
+	spilledKey := stub.SpilledResponseKey()
+	if spilledKey == nil {
+		return encode(stub)
+	}
+	key := weak.Make(spilledKey)
+	in := inputsOf(stub)
+	v, seen := t.spilledEntries.Load(key)
+	if seen {
+		k := v.(*keptAnswer)
+		if k.from == in {
+			if w := k.wire.Load(); w != nil {
+				return *w, int(k.statusCode.Load()), nil
+			}
+		}
+	}
+	t.builds.Add(1)
+	wire, statusCode, err := encode(stub)
+	if err != nil {
+		return nil, 0, err
+	}
+	n := int64(len(wire))
+	if t.spilledMax > 0 && n > t.spilledMax {
+		return wire, statusCode, nil
+	}
+	if !seen {
+		if _, loaded := t.spilledEntries.LoadOrStore(key, &keptAnswer{from: in}); !loaded {
+			runtime.AddCleanup(spilledKey, t.forgetSpilled, key)
+		}
+		return wire, statusCode, nil
+	}
+	k := v.(*keptAnswer)
+	if k.from != in {
+		return wire, statusCode, nil
+	}
+	if t.held.Add(n) > t.limit {
+		t.held.Add(-n)
+		return wire, statusCode, nil
+	}
+	k.statusCode.Store(int32(statusCode))
+	if !k.wire.CompareAndSwap(nil, &wire) {
+		t.held.Add(-n)
+	}
+	runtime.KeepAlive(spilledKey)
+	return wire, statusCode, nil
+}
+
+func (t *answerTable) forgetSpilled(key weak.Pointer[models.SpilledResp]) {
+	v, ok := t.spilledEntries.LoadAndDelete(key)
+	if !ok {
+		return
+	}
+	if w := v.(*keptAnswer).wire.Load(); w != nil {
+		t.held.Add(-int64(len(*w)))
+	}
 }
 
 // lookup returns previously kept wire bytes for stub if present and matching
