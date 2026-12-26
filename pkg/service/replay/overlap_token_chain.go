@@ -274,18 +274,24 @@ func newOverlapTokenChainSet(
 	ansProofScratch := make(map[string]struct{}, 64)
 	reqScratch := make(map[string]struct{}, 64)
 
-	for batchStart := 0; batchStart < total; batchStart += overlapTokenPayloadBatch {
-		batchEnd := batchStart + overlapTokenPayloadBatch
-		if batchEnd > total {
-			batchEnd = total
-		}
+	for batchStart := 0; batchStart < total; {
 		batchRaw = batchRaw[:0]
-		for i := batchStart; i < batchEnd; i++ {
-			if i < nOwned {
-				batchRaw = append(batchRaw, allMocks[i])
+		batchBytes := 0
+		batchEnd := batchStart
+		for batchEnd < total && len(batchRaw) < overlapTokenPayloadBatch {
+			var mk *models.Mock
+			if batchEnd < nOwned {
+				mk = allMocks[batchEnd]
 			} else {
-				batchRaw = append(batchRaw, extraContextMocks[i-nOwned])
+				mk = extraContextMocks[batchEnd-nOwned]
 			}
+			sz := overlapPayloadDiskBytes(mk)
+			if len(batchRaw) > 0 && batchBytes+sz > overlapPlacePayloadBatchMaxBytes {
+				break
+			}
+			batchBytes += sz
+			batchRaw = append(batchRaw, mk)
+			batchEnd++
 		}
 		resolved, _, err := models.WithPayloads(context.Background(), batchRaw)
 		if err != nil || len(resolved) != len(batchRaw) {
@@ -298,6 +304,7 @@ func newOverlapTokenChainSet(
 				return s
 			}
 		}
+		batchStart = batchEnd
 	}
 
 	return s
@@ -394,26 +401,37 @@ func buildOverlapEvidenceAndTokenSets(
 		}
 		batchRaw = batchRaw[:0]
 		batchIdxs = batchIdxs[:0]
+		batchBytes := 0
 		if !needTok {
 			for cursor < nOwned && len(batchRaw) < overlapPlacePayloadBatchSize {
 				if callIdxByMockIdx[cursor] >= 0 {
-					batchRaw = append(batchRaw, allMocks[cursor])
+					mk := allMocks[cursor]
+					sz := overlapPayloadDiskBytes(mk)
+					if len(batchRaw) > 0 && batchBytes+sz > overlapPlacePayloadBatchMaxBytes {
+						break
+					}
+					batchBytes += sz
+					batchRaw = append(batchRaw, mk)
 					batchIdxs = append(batchIdxs, cursor)
 				}
 				cursor++
 			}
 		} else {
-			limit := cursor + overlapPlacePayloadBatchSize
-			if limit > total {
-				limit = total
-			}
-			for ; cursor < limit; cursor++ {
+			for cursor < total && len(batchRaw) < overlapPlacePayloadBatchSize {
+				var mk *models.Mock
 				if cursor < nOwned {
-					batchRaw = append(batchRaw, allMocks[cursor])
+					mk = allMocks[cursor]
 				} else {
-					batchRaw = append(batchRaw, extraContextMocks[cursor-nOwned])
+					mk = extraContextMocks[cursor-nOwned]
 				}
+				sz := overlapPayloadDiskBytes(mk)
+				if len(batchRaw) > 0 && batchBytes+sz > overlapPlacePayloadBatchMaxBytes {
+					break
+				}
+				batchBytes += sz
+				batchRaw = append(batchRaw, mk)
 				batchIdxs = append(batchIdxs, cursor)
+				cursor++
 			}
 		}
 		if len(batchRaw) == 0 {

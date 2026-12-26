@@ -53,8 +53,21 @@ const (
 	overlapPlaceMaxValsPerMock       = 2048
 	overlapPlaceMaxTotalEntries      = 500_000
 	overlapPlacePayloadBatchSize     = 128
+	overlapPlacePayloadBatchMaxBytes = 1 * 1024 * 1024
 	overlapPlaceMaxWorkSteps         = 4_000_000
 )
+
+// overlapPayloadDiskBytes returns the recorded on-disk byte span of mk when
+// its payload is parked on disk (0 for nil or already-in-memory mocks).
+func overlapPayloadDiskBytes(mk *models.Mock) int {
+	if mk == nil || !mk.PayloadOnDisk() {
+		return 0
+	}
+	if n := mk.PayloadDiskBytes(); n > 0 {
+		return n
+	}
+	return 0
+}
 
 type overlapAnswerPlaceConfig struct {
 	minLen        int
@@ -323,12 +336,18 @@ func newOverlapAnswerEvidenceSetWithConfig(
 		return s
 	}
 
-	// Process mocks in bounded chunks so on-disk payloads are never all held
-	// in memory simultaneously.
-	for start := 0; start < len(allCalls); start += overlapPlacePayloadBatchSize {
-		end := start + overlapPlacePayloadBatchSize
-		if end > len(allCalls) {
-			end = len(allCalls)
+	// Process mocks in count- and byte-bounded chunks so large on-disk
+	// payloads are never all held in memory simultaneously.
+	for start := 0; start < len(allCalls); {
+		end := start
+		batchBytes := 0
+		for end < len(allCalls) && end-start < overlapPlacePayloadBatchSize {
+			sz := overlapPayloadDiskBytes(allCalls[end].Mock)
+			if end > start && batchBytes+sz > overlapPlacePayloadBatchMaxBytes {
+				break
+			}
+			batchBytes += sz
+			end++
 		}
 		chunk := make([]*models.Mock, end-start)
 		for i := start; i < end; i++ {
@@ -346,6 +365,7 @@ func newOverlapAnswerEvidenceSetWithConfig(
 				return s
 			}
 		}
+		start = end
 	}
 
 	s.computeWholeRecordingSure(possible, doubted)
