@@ -716,4 +716,101 @@ func TestStrictHTTP_BulkSimilarLinesPreservesRecordedOrder(t *testing.T) {
 			t.Fatalf("audit.tx live order must still match order over earlier heartbeat, got status=%d body=%q", st, got)
 		}
 	})
+
+	// Non-ExactServing (no mappings.yaml / ServeExactTest not called): shrinking
+	// unspent pool tail on Calls 185-200 must keep full-set cardinality so Calls
+	// 194-199 never jump out of recorded order when len(unspent) < 8.
+	t.Run("non_exact_serving_shrinking_tail_bulklognumber200", func(t *testing.T) {
+		const n = 200
+		mocks := make([]*models.Mock, 0, n)
+		for i := 0; i < n; i++ {
+			ts := baseT.Add(time.Duration(i) * time.Millisecond)
+			text := fmt.Sprintf("Import finished for %s, %d rows written to the archive", firstNames[i%len(firstNames)], 10000+i*137)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, text, ts.Format(time.RFC3339Nano))
+			mocks = append(mocks, makeDynHTTPMock(
+				fmt.Sprintf("mock-ne-%d", i),
+				http.MethodPost, "127.0.0.1:8097", "/events", "application/json",
+				body, fmt.Sprintf(`{"id":%d}`, i+1), ts,
+			))
+		}
+		h := httpint.New(zap.NewNop())
+		mm := newStagedMM(t, mocks, nil)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		wireRecordedAllForTest(mm, mocks)
+		right, wrong, refused := 0, 0, 0
+		for i := 0; i < n; i++ {
+			ts := liveBase.Add(time.Duration(i) * time.Millisecond)
+			// Ensure Calls 194-199 collide directly with another remaining tail mock!
+			nameIdx := (i + 7) % len(firstNames)
+			if i >= 194 && i < 199 {
+				nameIdx = (i + 1) % len(firstNames)
+			}
+			text := fmt.Sprintf("Import finished for %s, %d rows written to the archive", firstNames[nameIdx], 20000+i*193)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, text, ts.Format(time.RFC3339Nano))
+			st, got := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, nil)
+			want := fmt.Sprintf(`{"id":%d}`, i+1)
+			switch {
+			case st != http.StatusOK:
+				refused++
+			case got == want:
+				right++
+			default:
+				wrong++
+			}
+		}
+		if right != n || wrong != 0 || refused != 0 {
+			t.Fatalf("non-exact shrinking-tail bulklognumber200 mismatch: right=%d/%d wrong=%d refused=%d", right, n, wrong, refused)
+		}
+	})
+
+	// Mixed own+worker route: open test owns 20 distinct random-prose mocks
+	// while the worker pool holds 21 repeated heartbeats. Full-set cardinality
+	// sees both own and worker mocks, so a live heartbeat picks a worker
+	// heartbeat instead of stealing own mock 0.
+	t.Run("mixed_own_random_and_worker_heartbeats_preserves_heartbeat_match", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+		ownMocks := make([]*models.Mock, 0, 20)
+		for i := 0; i < 20; i++ {
+			ts := baseT.Add(time.Duration(i) * time.Millisecond)
+			w1 := fmt.Sprintf("ownr%s", firstNames[i%len(firstNames)])
+			w2 := fmt.Sprintf("word%s", firstNames[(i+17)%len(firstNames)])
+			w3 := fmt.Sprintf("tokn%s", firstNames[(i+31)%len(firstNames)])
+			body := fmt.Sprintf(`{"at":%q,"note":"%s %s %s"}`, ts.Format(time.RFC3339Nano), w1, w2, w3)
+			ownMocks = append(ownMocks, makeExactHTTPMock(
+				fmt.Sprintf("own-rand-%d", i),
+				http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json",
+				body, fmt.Sprintf(`{"kind":"own","id":%d}`, i), ts,
+			))
+		}
+		workerMocks := make([]*models.Mock, 0, 21)
+		workerNames := make([]string, 0, 21)
+		for i := 0; i < 21; i++ {
+			ts := baseT.Add(time.Duration(20+i) * time.Millisecond)
+			body := fmt.Sprintf(`{"at":%q,"note":"heartbeat %d, trace %016x"}`, ts.Format(time.RFC3339Nano), i+1, uint64(0x4000+i*29))
+			wm := makeExactHTTPMock(
+				fmt.Sprintf("wrk-hb-%d", i),
+				http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json",
+				body, fmt.Sprintf(`{"kind":"hb","id":%d}`, i), ts,
+			)
+			wm.TestModeInfo.Lifetime = models.LifetimeSession
+			wm.TestModeInfo.Consume = models.ConsumeReuse
+			workerMocks = append(workerMocks, wm)
+			workerNames = append(workerNames, wm.Name)
+		}
+		mm := newStagedMM(t, ownMocks, workerMocks)
+		mm.SetPoolNames(workerNames)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-mixed-audit", Start: baseT.Add(-time.Second), End: baseT.Add(time.Minute)},
+		})
+		mm.ServeExactWorker(workerNames)
+		mm.ServeExactTest("tc-mixed-audit", ownMocks)
+
+		liveHB := fmt.Sprintf(`{"at":%q,"note":"heartbeat 99, trace deadbeefcafebabe"}`, liveBase.Format(time.RFC3339Nano))
+		st, got, _ := sendRawHTTPWithOpts(t, h, mm, models.OutgoingOptions{},
+			makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/audit_log", "application/json", liveHB))
+		if st != http.StatusOK || !strings.Contains(got, `"kind":"hb"`) {
+			t.Fatalf("live heartbeat must pick worker heartbeat over 20 own random mocks, got status=%d body=%q", st, got)
+		}
+	})
 }

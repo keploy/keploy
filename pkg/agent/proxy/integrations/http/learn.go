@@ -3955,12 +3955,25 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 		if len(hit.Spec.ReqBodyNoise) == 0 {
 			return nil, nil
 		}
-		// When the learned recording's fixed prose words differ from the live
-		// body, yield to matchServing so word-skeleton ranking (and Part B
-		// reclaim tracking) decides the call across own and worker recordings.
+		// When the learned recording's eligible fixed prose words differ from
+		// the live body, yield to matchServing so word-skeleton ranking (and
+		// Part B reclaim tracking) decides the call across own and worker mocks.
 		if !opts.NoiseStrict() && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && hit.Spec.HTTPReq != nil {
-			if d, cmp := bodyWordSkeletonDiffs(input.body, recordedBody(hit.Spec.HTTPReq)); cmp > 0 && d > 0 {
-				return nil, nil
+			liveSkel := prepareWordSkeleton(input.body)
+			if liveSkel.kind != wordSkelKindNone && len(liveSkel.fields) > 0 {
+				effSkel := &liveSkel
+				if snap := getOrBuildWordSkelRouteSnap(ctx, mockDb); snap != nil && input.url != nil {
+					rk := input.method + "\x00" + normalizeExactPath(input.url.Path)
+					if elig, found := snap.byRoute[rk]; found {
+						effSkel, _ = filterLiveWordSkeletonEligible(&liveSkel, elig)
+					}
+				}
+				if effSkel != nil {
+					recSkel := prepareWordSkeleton(recordedBody(hit.Spec.HTTPReq))
+					if sc := comparePreparedWordSkeleton(effSkel, &recSkel); sc.compared > 0 && sc.diffs > 0 {
+						return nil, nil
+					}
+				}
 			}
 		}
 		picked, commit, answered := h.cursorPick(hit, group, owner, mockDb, !opts.DisableStatefulMocks)

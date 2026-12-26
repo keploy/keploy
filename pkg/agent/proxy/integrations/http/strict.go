@@ -851,7 +851,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		fits, rollbackHeader, emitHeaderNotice = h.rankFitsWithLoginPolicy(input, live, fits, own, mockDb, n)
 	}
 	if !uniformPlain && !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 {
-		fits = narrowFitsByWordSkeleton(ctx, input, live, n, fits, nil, nil, nil)
+		fits = narrowFitsByWordSkeleton(ctx, mockDb, input, live, n, fits, nil, nil)
 	}
 	if len(fits) == 0 {
 		if rollbackHeader != nil {
@@ -1098,7 +1098,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	}
 	if st := servedInReplayFor(mockDb); st != nil {
 		st.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
-		st.recordWordClaim(picked, input.body)
+		st.recordWordClaim(ctx, mockDb, input, picked)
 	}
 	if served != nil && input.method != http.MethodGet && input.method != http.MethodHead && requestHasClockDateOrTime(input) {
 		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {

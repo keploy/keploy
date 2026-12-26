@@ -1281,7 +1281,7 @@ func (h *HTTP) noteOutsideTestServe(ctx context.Context, input *req, mockDb inte
 	if served != nil && isNarrowOutsideHTTPWrite(input) {
 		if st := servedInReplayFor(mockDb); st != nil {
 			st.recordServedWithDateSig(served.Name, "")
-			st.recordWordClaim(served, input.body)
+			st.recordWordClaim(ctx, mockDb, input, served)
 		}
 	}
 	if h.Logger == nil || served == nil {
@@ -8017,7 +8017,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		for i, e := range best {
 			bestMocks[i] = e.mock
 		}
-		narrowed := narrowFitsByWordSkeleton(ctx, input, live, n, bestMocks, nil, nil, nil)
+		narrowed := narrowFitsByWordSkeleton(ctx, mockDb, input, live, n, bestMocks, nil, nil)
 		if len(narrowed) > 0 && len(narrowed) < len(best) {
 			keep := make(map[*models.Mock]bool, len(narrowed))
 			for _, nm := range narrowed {

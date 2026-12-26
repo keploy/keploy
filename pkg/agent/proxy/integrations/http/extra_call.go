@@ -216,8 +216,19 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	// the live request strictly better than every noise-marked own recording
 	// (e.g., scheduler "heartbeat" vs open test's noise-marked "order placed").
 	if !schemaNoiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && !envrewrite.Active(ctx) {
-		liveSkel := prepareWordSkeleton(input.body)
-		if liveSkel.kind != wordSkelKindNone && len(liveSkel.fields) > 0 {
+		rawLiveSkel := prepareWordSkeleton(input.body)
+		if rawLiveSkel.kind != wordSkelKindNone && len(rawLiveSkel.fields) > 0 {
+			liveSkel := rawLiveSkel
+			if snap := getOrBuildWordSkelRouteSnap(ctx, db); snap != nil && input.url != nil {
+				rk := input.method + "\x00" + normalizeExactPath(input.url.Path)
+				if elig, found := snap.byRoute[rk]; found {
+					effSkel, _ := filterLiveWordSkeletonEligible(&rawLiveSkel, elig)
+					if effSkel == nil {
+						return true
+					}
+					liveSkel = *effSkel
+				}
+			}
 			live := liveDestination(ctx, input)
 			unmaskedN := unmaskedStrictNoise(n)
 			minWordDiffs := func(pool []*models.Mock, requireMarkedDiff bool) int {
