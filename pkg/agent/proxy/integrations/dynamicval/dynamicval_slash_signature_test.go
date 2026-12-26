@@ -173,6 +173,13 @@ func TestBase64SlashSignaturesAndGuards(t *testing.T) {
 			{"users/alice/org10000/nimXczccvv4x5+FD24=", "users/alice/v9VOwgbI+Un9ocGCe5syc123454="},
 			{"users/alice/1001/zYFCo+q9p8gCI71tN2lZZ8nUC8=", "users/alice/v9VOwgbI+Un9ocGCe5syc123454="},
 			{"users/alice/v1/Y5Zz5JAto8+KOPJvPln+jg00=", "users/alice/v9VOwgbI+Un9ocGCe5syc123454="},
+			{"users/bobby/eyJ1c2VyIjoiYWxpY2UiLCJyb2xlIjoiYWRtaW4ifQ==", "users/bobby/eyJyb2xlIjoiZ3Vlc3QiLCJ1c2VyIjoiYm9iIn0="},
+			{"bob/YWxpY2U6U3VwZXJTZWNyZXQ5OQ==", "bob/YWRtaW46T3RoZXJQYXNzMTIzNA=="},
+			{"bobby/eyJyb2xlIjoiYWRtaW4iLCJxIjoiPz8/IiwiayI6IjAxMjM0NTY3ODlhYmNkZSJ9", "bobby/eyJrIjoiOTg3NjU0MzIxMHd4eXoxIiwicSI6Ij8/PyIsInJvbGUiOiJndWVzdCJ9"},
+			{"DE89370400440532013000/kL9+mN8pQ7rS6tU4=", "GB29NWBK60161331926819/xY9+zW8vU7tS6rQ4="},
+			{"u10000/kL9+mN8pQ7rS6tU5vW4xY3zA2bC1dE0fG1hI=", "u20000/Xy9+zW8vU7tS6rQ5pO4nM3lK2jI1hG0fE2dA="},
+			{"id10000/kL9+mN8pQ7rS6tU5vW4xY3zA2bC1dE0fG1h=", "id20000/Xy9+zW8vU7tS6rQ5pO4nM3lK2jI1hG0fE2d="},
+			{"AAA/kL9+mN8pQ7rS6tU5vW4xY3zA2bC1dE0fG1hI=", "BBB/Xy9+zW8vU7tS6rQ5pO4nM3lK2jI1hG0fE2dA="},
 		}
 		for _, p := range pairs {
 			if IsBase64BinaryTokenShape(p[0], p[1]) {
@@ -181,6 +188,27 @@ func TestBase64SlashSignaturesAndGuards(t *testing.T) {
 			if v, k, _ := MatchFieldValueVerdict("query.token", p[0], p[1], Options{}); v == VerdictAppMinted && k == KindBase64Token {
 				t.Fatalf("MatchFieldValueVerdict(query.token, %q, %q) must not classify slash-path/word pair as KindBase64Token", p[0], p[1])
 			}
+		}
+		if !IsBase64JSONOrTextPair(
+			"users/bobby/eyJ1c2VyIjoiYWxpY2UiLCJyb2xlIjoiYWRtaW4ifQ==",
+			"users/bobby/eyJyb2xlIjoiZ3Vlc3QiLCJ1c2VyIjoiYm9iIn0=",
+		) {
+			t.Fatalf("prefixed Base64-JSON must be detected by IsBase64JSONOrTextPair")
+		}
+		if !IsBase64JSONOrTextPair(
+			"bob/YWxpY2U6U3VwZXJTZWNyZXQ5OQ==",
+			"bob/YWRtaW46T3RoZXJQYXNzMTIzNA==",
+		) {
+			t.Fatalf("prefixed Base64 Basic credentials must be detected by IsBase64JSONOrTextPair")
+		}
+		if !IsBase64JSONOrTextPair(
+			"bobby/eyJyb2xlIjoiYWRtaW4iLCJxIjoiPz8/IiwiayI6IjAxMjM0NTY3ODlhYmNkZSJ9",
+			"bobby/eyJrIjoiOTg3NjU0MzIxMHd4eXoxIiwicSI6Ij8/PyIsInJvbGUiOiJndWVzdCJ9",
+		) {
+			t.Fatalf("prefixed unpadded slash-only Base64-JSON must be detected by IsBase64JSONOrTextPair")
+		}
+		if !isAnyStructuredOrDigest("DE89370400440532013000/kL9+mN8pQ7rS6tU4=") {
+			t.Fatalf("slash-wrapped IBAN must stay structured/digest")
 		}
 	})
 
