@@ -71,12 +71,13 @@ import (
 // at the stop's very clock reading, which may have come before it
 // (beforeCutoff).
 type parserReads struct {
-	mu        sync.Mutex
-	conn      unrecordedConn
-	leftOut   func(start, end time.Time)
-	stopping  func() bool
-	idleGrace time.Duration
-	logger    *zap.Logger
+	mu         sync.Mutex
+	conn       unrecordedConn
+	beforeStop func()
+	leftOut    func(start, end time.Time)
+	stopping   func() bool
+	idleGrace  time.Duration
+	logger     *zap.Logger
 
 	// client is the parser's client stream, and teed how much of each stream
 	// the relay has teed to the parser (relay.Relay.Teed). Set by follow
@@ -157,6 +158,9 @@ func (p *parserReads) follow(client readStream, teed func(fakeconn.Direction) in
 // `at`, and its span follows from there (conn.Stop). Ordered against the
 // return, so the return knows whether a stop came first, and when.
 func (p *parserReads) stop(at time.Time) {
+	if p.beforeStop != nil {
+		p.beforeStop()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.conn.Stop(at) {

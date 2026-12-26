@@ -302,10 +302,8 @@ func (p *Proxy) recordViaSupervisor(
 	// is not, whenever it was told of. Every stop goes through it,
 	// so the return knows whether one came first, and when.
 	reads := newParserReads(unrecorded, recordLeftOut, svSess.RecordingStopping, syncMock.UnrecordedIdleGrace, logger)
-	svSess.OnStop = func(at time.Time) {
-		latchStopSource()
-		reads.stop(at)
-	}
+	reads.beforeStop = latchStopSource
+	svSess.OnStop = reads.stop
 	stopRecordingStamp := context.AfterFunc(ctx, func() { reads.recordingStopped(time.Now()) })
 	defer stopRecordingStamp()
 
