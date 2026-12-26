@@ -471,10 +471,13 @@ func TestStrictHTTP_AutoLearnValueNoise_AndRefusalHint(t *testing.T) {
 				t.Fatalf("non-owned recording must not be mutated with ReqBodyNoise")
 			}
 
-			// Outside a test: single pool recording must NOT be mutated by value-only learning.
+			// Outside a test under exact matching: business-value drift may be
+			// served by the outside-test changed-write door, but must NOT persist
+			// ReqBodyNoise via value-only learning.
 			mPool := makeExactHTTPMock("outside-pool-w", http.MethodPost, "127.0.0.1:8097", "/orders", "application/json", `{"amount":100,"city":"Pune"}`, `{"ok":1}`, t0)
 			mmOut := NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mmOut.Close)
+			mmOut.SetExactMatching(true)
 			mmOut.ResetForReplaySession()
 			mmOut.ArmSetFence()
 			seedNoiseDetectOrigin(mmOut, []*models.Mock{mPool})
@@ -484,7 +487,55 @@ func TestStrictHTTP_AutoLearnValueNoise_AndRefusalHint(t *testing.T) {
 			_, _, _ = sendRawHTTPWithOpts(t, h, mmOut, models.OutgoingOptions{MockNoiseDetection: true},
 				makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/orders", "application/json", `{"amount":999,"city":"Pune"}`))
 			if len(consumedReqBodyNoiseByName(mmOut, "outside-pool-w")) > 0 || len(mPool.Spec.ReqBodyNoise) > 0 {
-				t.Fatalf("outside-test single recording must not persist ReqBodyNoise")
+				t.Fatalf("outside-test business-value drift must not persist ReqBodyNoise")
+			}
+
+			// Outside a test (startup call): app-made values (UUID/timestamp) MUST
+			// still learn marks under --mock-noise-detection so a subsequent
+			// --mock-noise-strict=true replay serves the startup call (v3.13.23 parity).
+			recTS := t0.UTC().Format(time.RFC3339)
+			liveTS := t0.Add(5 * time.Second).UTC().Format(time.RFC3339)
+			mStart := makeExactHTTPMock("outside-startup-register", http.MethodPost, "127.0.0.1:8097", "/register", "application/json",
+				`{"app":"svc","started":"`+recTS+`","run_id":"11111111-1111-4111-8111-111111111111"}`, `{"registered":true}`, t0)
+			mStart.TestModeInfo.Lifetime = models.LifetimeSession
+			mStart.TestModeInfo.Consume = models.ConsumeReuse
+			mStart.TestModeInfo.LifetimeDerived = true
+			mmStart := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mmStart.Close)
+			mmStart.SetExactMatching(true)
+			mmStart.ResetForReplaySession()
+			mmStart.ArmSetFence()
+			seedNoiseDetectOrigin(mmStart, []*models.Mock{mStart})
+			mmStart.SetMocksWithWindow(nil, []*models.Mock{mStart}, t0.Add(-time.Second), t0.Add(time.Hour))
+			mmStart.SetPoolNames([]string{mStart.Name})
+			mmStart.ServeExactPool("before", []string{mStart.Name})
+			liveStartReq := makeRawHTTPRequest(http.MethodPost, "127.0.0.1:8097", "/register", "application/json",
+				`{"app":"svc","started":"`+liveTS+`","run_id":"22222222-2222-4222-8222-222222222222"}`)
+			stLearn, _, _ := sendRawHTTPWithOpts(t, h, mmStart, models.OutgoingOptions{MockNoiseDetection: true}, liveStartReq)
+			if stLearn != http.StatusOK {
+				t.Fatalf("startup app-made POST under --mock-noise-detection must serve, got %d", stLearn)
+			}
+			learnedStart := consumedReqBodyNoiseByName(mmStart, "outside-startup-register")
+			if len(learnedStart) == 0 {
+				t.Fatalf("startup app-made POST must persist ReqBodyNoise for subsequent --mock-noise-strict replay")
+			}
+			mStartStrict := makeExactHTTPMock("outside-startup-register", http.MethodPost, "127.0.0.1:8097", "/register", "application/json",
+				`{"app":"svc","started":"`+recTS+`","run_id":"11111111-1111-4111-8111-111111111111"}`, `{"registered":true}`, t0)
+			mStartStrict.TestModeInfo.Lifetime = models.LifetimeSession
+			mStartStrict.TestModeInfo.Consume = models.ConsumeReuse
+			mStartStrict.TestModeInfo.LifetimeDerived = true
+			mStartStrict.Spec.ReqBodyNoise = learnedStart
+			mmStrict := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mmStrict.Close)
+			mmStrict.SetExactMatching(true)
+			mmStrict.ResetForReplaySession()
+			mmStrict.ArmSetFence()
+			mmStrict.SetMocksWithWindow(nil, []*models.Mock{mStartStrict}, t0.Add(-time.Second), t0.Add(time.Hour))
+			mmStrict.SetPoolNames([]string{mStartStrict.Name})
+			mmStrict.ServeExactPool("before", []string{mStartStrict.Name})
+			stStrict, _, _ := sendRawHTTPWithOpts(t, h, mmStrict, models.OutgoingOptions{MockNoiseStrict: true}, liveStartReq)
+			if stStrict != http.StatusOK {
+				t.Fatalf("startup app-made POST with learned ReqBodyNoise must serve under --mock-noise-strict, got %d", stStrict)
 			}
 		})
 

@@ -636,8 +636,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 		excAbsentNames = excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(picked), n.absentNameOK(), n.effectiveAbsentBucket(ctx))
 	}
 	claimDetected := detectedByMock[picked]
-	outsideCall, _ := outsideTestPinned(ctx)
-	if outsideCall || own == nil || !own(picked) || picked.TestModeInfo.Concurrent || len(excAbsentNames) > 0 || hasHeaderFallbackDiff(input, live, picked, n) {
+	if picked.TestModeInfo.Concurrent || len(excAbsentNames) > 0 || hasHeaderFallbackDiff(input, live, picked, n) {
 		claimDetected = nil
 	}
 
@@ -753,11 +752,13 @@ func strictNoiseDetectValueFits(
 	if own == nil {
 		return nil, nil, nil
 	}
+	if outsideCall, _ := outsideTestPinned(ctx); outsideCall {
+		return nil, nil, nil
+	}
 	if n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled() || n.noiseEngine.StrictEnabled() {
 		return nil, nil, nil
 	}
 	baseOpts, _, inboundIdx := httpDynamicValOptions(mockDb)
-	anyInbound := anyInboundCheckerOf(inboundIdx)
 	if baseOpts.IndexIncomplete || len(baseOpts.SkippedBodies) > 0 {
 		return nil, nil, nil
 	}
@@ -802,7 +803,7 @@ func strictNoiseDetectValueFits(
 		if !cand {
 			continue
 		}
-		detected, changedVals, ok := strictNoiseDetectValueMatchesMock(ctx, input, live, m, n, baseOpts, anyInbound)
+		detected, changedVals, ok := strictNoiseDetectValueMatchesMock(ctx, input, live, m, n, baseOpts, inboundIdx)
 		if !ok || len(detected) == 0 || len(changedVals) == 0 {
 			continue
 		}
@@ -874,7 +875,7 @@ func strictNoiseDetectValueFits(
 		if m == nil || m.Spec.HTTPReq == nil || m.TestModeInfo.Concurrent || !own(m) {
 			return false
 		}
-		detected, changedVals, ok := strictNoiseDetectValueMatchesMock(ctx, input, live, m, n, baseOpts, anyInbound)
+		detected, changedVals, ok := strictNoiseDetectValueMatchesMock(ctx, input, live, m, n, baseOpts, inboundIdx)
 		return ok && len(detected) > 0 && !routeIdx.hasKnownOtherValue(m, changedVals)
 	}
 	if len(best) == 1 {
@@ -1040,7 +1041,7 @@ func hasBlockedAuthOrIdentityHeaderDiff(input *req, m *models.Mock, n strictNois
 	return false
 }
 
-func strictNoiseDetectValueMatchesMock(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, baseOpts dynamicval.Options, anyInbound anyInboundFieldValueChecker) (map[string][]string, map[string][]changedScalarPair, bool) {
+func strictNoiseDetectValueMatchesMock(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, baseOpts dynamicval.Options, inboundIdx *dynamicval.KnownSet) (map[string][]string, map[string][]changedScalarPair, bool) {
 	r := m.Spec.HTTPReq
 	if r == nil {
 		return nil, nil, false
@@ -1093,11 +1094,11 @@ func strictNoiseDetectValueMatchesMock(ctx context.Context, input *req, live des
 	changedVals := make(map[string][]changedScalarPair, len(detected))
 	switch {
 	case pkg.IsJSON(recBody) && pkg.IsJSON(input.body):
-		if !verifyJSONValueOnly(recBody, input.body, known, detected, k, valIsNoise, baseOpts, anyInbound, changedVals) {
+		if !verifyJSONValueOnly(recBody, input.body, known, detected, k, valIsNoise, baseOpts, inboundIdx, changedVals) {
 			return nil, nil, false
 		}
 	case isFormURLEncoded(r.Header):
-		if !verifyFormValueOnly(string(recBody), string(input.body), known, detected, k, valIsNoise, baseOpts, anyInbound, changedVals) {
+		if !verifyFormValueOnly(string(recBody), string(input.body), known, detected, k, valIsNoise, baseOpts, inboundIdx, changedVals) {
 			return nil, nil, false
 		}
 	default:
@@ -1137,6 +1138,7 @@ func isNoiseLearnBlockedKey(path string) bool {
 		if mismatch.IsSensitiveKey(seg) {
 			return true
 		}
+		seg = strings.ReplaceAll(seg, "-", "_")
 		switch seg {
 		case "user", "userid", "user_id", "username", "user_name",
 			"account", "accountid", "account_id", "account_ref",
@@ -1165,19 +1167,7 @@ func looksLikeJWTString(s string) bool {
 	return strings.Count(s, ".") == 2
 }
 
-type anyInboundFieldValueChecker interface {
-	HasAnyInboundFieldValue(val string) bool
-}
-
-func anyInboundCheckerOf(inboundIdx *dynamicval.KnownSet) anyInboundFieldValueChecker {
-	if inboundIdx == nil {
-		return nil
-	}
-	c, _ := any(inboundIdx).(anyInboundFieldValueChecker)
-	return c
-}
-
-func isBlockedLearnScalar(exactPath, rv, lv string, baseOpts dynamicval.Options, anyInbound anyInboundFieldValueChecker) bool {
+func isBlockedLearnScalar(exactPath, rv, lv string, baseOpts dynamicval.Options, inboundIdx *dynamicval.KnownSet) bool {
 	if looksLikeJWTString(rv) || looksLikeJWTString(lv) {
 		return true
 	}
@@ -1190,13 +1180,13 @@ func isBlockedLearnScalar(exactPath, rv, lv string, baseOpts dynamicval.Options,
 	if baseOpts.IsInboundFieldValue != nil && (baseOpts.IsInboundFieldValue(exactPath, rv) || baseOpts.IsInboundFieldValue(exactPath, lv)) {
 		return true
 	}
-	if anyInbound != nil && (anyInbound.HasAnyInboundFieldValue(rv) || anyInbound.HasAnyInboundFieldValue(lv)) {
+	if inboundIdx != nil && (inboundIdx.HasAnyInboundFieldValue(rv) || inboundIdx.HasAnyInboundFieldValue(lv)) {
 		return true
 	}
 	return false
 }
 
-func verifyJSONValueOnly(recBody, liveBody []byte, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, baseOpts dynamicval.Options, anyInbound anyInboundFieldValueChecker, changedVals map[string][]changedScalarPair) bool {
+func verifyJSONValueOnly(recBody, liveBody []byte, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, baseOpts dynamicval.Options, inboundIdx *dynamicval.KnownSet, changedVals map[string][]changedScalarPair) bool {
 	recVal, ok := decodeJSONDoc(recBody)
 	if !ok {
 		return false
@@ -1205,10 +1195,10 @@ func verifyJSONValueOnly(recBody, liveBody []byte, known, detected map[string][]
 	if !ok {
 		return false
 	}
-	return walkJSONValueOnly("", "", recVal, liveVal, known, detected, k, valIsNoise, baseOpts, anyInbound, 0, changedVals)
+	return walkJSONValueOnly("", "", recVal, liveVal, known, detected, k, valIsNoise, baseOpts, inboundIdx, 0, changedVals)
 }
 
-func walkJSONValueOnly(exactPath, legacyPath string, rec, live any, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, baseOpts dynamicval.Options, anyInbound anyInboundFieldValueChecker, depth int, changedVals map[string][]changedScalarPair) bool {
+func walkJSONValueOnly(exactPath, legacyPath string, rec, live any, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, baseOpts dynamicval.Options, inboundIdx *dynamicval.KnownSet, depth int, changedVals map[string][]changedScalarPair) bool {
 	if depth > maxNoiseDetectDepth {
 		return false
 	}
@@ -1234,7 +1224,7 @@ func walkJSONValueOnly(exactPath, legacyPath string, rec, live any, known, detec
 			if legacyPath != "" {
 				childLegacy = legacyPath + "." + key
 			}
-			if !walkJSONValueOnly(childExact, childLegacy, rChild, lChild, known, detected, k, valIsNoise, baseOpts, anyInbound, depth+1, changedVals) {
+			if !walkJSONValueOnly(childExact, childLegacy, rChild, lChild, known, detected, k, valIsNoise, baseOpts, inboundIdx, depth+1, changedVals) {
 				return false
 			}
 		}
@@ -1247,7 +1237,7 @@ func walkJSONValueOnly(exactPath, legacyPath string, rec, live any, known, detec
 		for i := range rv {
 			elemExact := exactPath + "[" + strconv.Itoa(i) + "]"
 			elemLegacy := legacyPath + "[]"
-			if !walkJSONValueOnly(elemExact, elemLegacy, rv[i], lv[i], known, detected, k, valIsNoise, baseOpts, anyInbound, depth+1, changedVals) {
+			if !walkJSONValueOnly(elemExact, elemLegacy, rv[i], lv[i], known, detected, k, valIsNoise, baseOpts, inboundIdx, depth+1, changedVals) {
 				return false
 			}
 		}
@@ -1266,7 +1256,7 @@ func walkJSONValueOnly(exactPath, legacyPath string, rec, live any, known, detec
 		if !isPathDetected(legacyPath, detected) || isNoiseLearnBlockedKey(exactPath) {
 			return false
 		}
-		if isBlockedLearnScalar(exactPath, rv, lv, baseOpts, anyInbound) {
+		if isBlockedLearnScalar(exactPath, rv, lv, baseOpts, inboundIdx) {
 			return false
 		}
 		changedVals[exactPath] = append(changedVals[exactPath], changedScalarPair{rec: rv, live: lv})
@@ -1285,7 +1275,7 @@ func walkJSONValueOnly(exactPath, legacyPath string, rec, live any, known, detec
 		if !isPathDetected(legacyPath, detected) || isNoiseLearnBlockedKey(exactPath) {
 			return false
 		}
-		if isBlockedLearnScalar(exactPath, rv.String(), lv.String(), baseOpts, anyInbound) {
+		if isBlockedLearnScalar(exactPath, rv.String(), lv.String(), baseOpts, inboundIdx) {
 			return false
 		}
 		changedVals[exactPath] = append(changedVals[exactPath], changedScalarPair{rec: rv, live: lv})
@@ -1300,7 +1290,15 @@ func walkJSONValueOnly(exactPath, legacyPath string, rec, live any, known, detec
 	}
 }
 
-func verifyFormValueOnly(recRaw, liveRaw string, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, baseOpts dynamicval.Options, anyInbound anyInboundFieldValueChecker, changedVals map[string][]changedScalarPair) bool {
+func isFormBoolLiteral(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "false":
+		return true
+	}
+	return false
+}
+
+func verifyFormValueOnly(recRaw, liveRaw string, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, baseOpts dynamicval.Options, inboundIdx *dynamicval.KnownSet, changedVals map[string][]changedScalarPair) bool {
 	recQ, err := url.ParseQuery(recRaw)
 	if err != nil {
 		return false
@@ -1327,10 +1325,13 @@ func verifyFormValueOnly(recRaw, liveRaw string, known, detected map[string][]st
 			if valIsNoise != nil && valIsNoise(rVals[i]) {
 				continue
 			}
+			if isFormBoolLiteral(rVals[i]) || isFormBoolLiteral(lVals[i]) {
+				return false
+			}
 			if !isPathDetected(key, detected) || isNoiseLearnBlockedKey(key) {
 				return false
 			}
-			if isBlockedLearnScalar(key, rVals[i], lVals[i], baseOpts, anyInbound) {
+			if isBlockedLearnScalar(key, rVals[i], lVals[i], baseOpts, inboundIdx) {
 				return false
 			}
 			changedVals[key] = append(changedVals[key], changedScalarPair{rec: rVals[i], live: lVals[i]})
@@ -1617,7 +1618,7 @@ func learnedNoiseForDynamicUnclearPick(
 		}
 	}
 	_, _, inboundIdx := httpDynamicValOptions(mockDb)
-	detected, changedVals, ok := strictNoiseDetectValueMatchesMock(ctx, input, live, picked, n, baseOpts, anyInboundCheckerOf(inboundIdx))
+	detected, changedVals, ok := strictNoiseDetectValueMatchesMock(ctx, input, live, picked, n, baseOpts, inboundIdx)
 	if !ok || len(detected) == 0 || len(changedVals) == 0 {
 		return nil
 	}

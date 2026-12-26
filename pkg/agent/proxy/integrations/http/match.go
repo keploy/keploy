@@ -1574,7 +1574,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			}
 			bgStrict := h.newStrictNoiseFor(bctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 			bgStrict.noiseStrict = schemaNoiseStrict
-			if schemaNoiseDetection && !schemaNoiseStrict && !outsideTest {
+			if schemaNoiseDetection && !schemaNoiseStrict {
 				if noiseEngine == nil {
 					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 				}
@@ -3067,12 +3067,9 @@ func (h *HTTP) matchGiantLax(
 			}
 		}
 		if isJSON && totalBodyMatched == 1 && singleBodyBest != nil {
-			var detected map[string][]string
-			if outsideCall, _ := outsideTestPinned(ctx); !outsideCall {
-				detected, _ = noiseEngine.Detect(singleBodyBest, input.body, userBodyNoise)
-				if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, singleBodyBest, input, headerNoise) {
-					detected = nil
-				}
+			detected, _ := noiseEngine.Detect(singleBodyBest, input.body, userBodyNoise)
+			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, singleBodyBest, input, headerNoise) {
+				detected = nil
 			}
 			sv, claimed, cErr := h.claim(ctx, singleBodyBest, mockDb, detected, nil)
 			if cErr != nil {
@@ -3095,12 +3092,9 @@ func (h *HTTP) matchGiantLax(
 			isClosestGuess = totalShortListed > 1
 		}
 		if bestMatch != nil {
-			var detected map[string][]string
-			if outsideCall, _ := outsideTestPinned(ctx); !outsideCall {
-				detected, _ = noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
-				if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bestMatch, input, headerNoise) {
-					detected = nil
-				}
+			detected, _ := noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
+			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bestMatch, input, headerNoise) {
+				detected = nil
 			}
 			sv, claimed, cErr := h.claim(ctx, bestMatch, mockDb, detected, nil)
 			if cErr != nil {
@@ -3668,7 +3662,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				ce.Write(zap.String("mock name", bodyMatched[0].Name))
 			}
 			var detected map[string][]string
-			if !headerTolerated && !outsideCall {
+			if !headerTolerated {
 				detected, _ = noiseEngine.Detect(bodyMatched[0], input.body, userBodyNoise)
 				if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bodyMatched[0], input, headerNoise) {
 					detected = nil
@@ -3757,7 +3751,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			ce.Write(zap.String("mock name", bestMatch.Name))
 		}
 		var detected map[string][]string
-		if !headerTolerated && !outsideCall {
+		if !headerTolerated {
 			detected, _ = noiseEngine.Detect(bestMatch, input.body, userBodyNoise)
 			if hasExcusedAbsentHeaderNamesForHTTP(ctx, mockDb, bestMatch, input, headerNoise) {
 				detected = nil

@@ -97,8 +97,17 @@ func TestInboundOrigin_HasAnyInboundFieldValue_ShippedProxyPath(t *testing.T) {
 	})
 }
 
+// allowedAnyInboundLearningFiles lists the non-test files under pkg/agent/proxy
+// that belong strictly to opt-in --mock-noise-detection learning paths and are
+// permitted to call KnownSet.HasAnyInboundFieldValue. Ordinary matching files
+// are never allowed.
+var allowedAnyInboundLearningFiles = map[string]bool{
+	"integrations/http/strict_noise_detect.go": true,
+}
+
 // findHasAnyInboundFieldValueCallers scans non-test Go files under rootDir and
-// reports every selector or interface reference to HasAnyInboundFieldValue.
+// reports every selector or interface reference to HasAnyInboundFieldValue
+// outside allowedAnyInboundLearningFiles.
 // The method declaration on KnownSet itself is an ast.FuncDecl and is allowed.
 func findHasAnyInboundFieldValueCallers(rootDir string) ([]string, error) {
 	fset := token.NewFileSet()
@@ -111,6 +120,9 @@ func findHasAnyInboundFieldValueCallers(rootDir string) ([]string, error) {
 			return nil
 		}
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		if rel, rerr := filepath.Rel(rootDir, path); rerr == nil && allowedAnyInboundLearningFiles[filepath.ToSlash(rel)] {
 			return nil
 		}
 		file, parseErr := parser.ParseFile(fset, path, nil, 0)
