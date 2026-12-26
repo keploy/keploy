@@ -119,3 +119,26 @@ func SetGenericDynamicTotalNodesLimitForTest(limit int) func() {
 	genericDynamicTotalNodesLimit = limit
 	return func() { genericDynamicTotalNodesLimit = prev }
 }
+
+// ReleasedOutsideMatchForTest runs the read-only v3.13.23 outside selection
+// oracle (exact -> 0.9 filtered -> exact -> 0.4 unfiltered) without consuming
+// any recording or mutating state.
+func ReleasedOutsideMatchForTest(filtered, unfiltered []*models.Mock, reqBuff [][]byte) bool {
+	if len(filtered) > 0 {
+		if idx, _ := findExactMatchOutcome(filtered, reqBuff, false); idx != -1 {
+			return true
+		}
+		if findBinaryMatch(filtered, reqBuff, 0.9) != -1 {
+			return true
+		}
+	}
+	if len(unfiltered) > 0 {
+		if idx, _ := findExactMatchOutcome(unfiltered, reqBuff, false); idx != -1 {
+			return true
+		}
+		if findBinaryMatch(unfiltered, reqBuff, 0.4) != -1 {
+			return true
+		}
+	}
+	return false
+}

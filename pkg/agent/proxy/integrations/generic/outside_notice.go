@@ -886,3 +886,28 @@ func noteGenericOutsideWriteServe(logger *zap.Logger, db integrations.MockMemDb,
 	}
 	noteGenericOutsideServe(logger, db, mockName)
 }
+
+// noteGenericOutsideSecondLookServe emits ONE Info notice per request shape
+// per set epoch when an outside-of-test call is answered non-consumingly by
+// released selection after strict outside selection finds nothing.
+func noteGenericOutsideSecondLookServe(logger *zap.Logger, db integrations.MockMemDb, shapeKey, mockName string) {
+	if logger == nil {
+		return
+	}
+	if shapeKey == "" {
+		shapeKey = "generic_write"
+	}
+	if echo, epoch, _, _ := getGenericDynamicEcho(db); echo != nil {
+		if echo.claimOutsideWriteNotice(epoch, shapeKey) {
+			logger.Info("generic: call outside every test answered non-consumingly by second look",
+				zap.String("shape", shapeKey),
+				zap.String("mock", mockName))
+			return
+		}
+		logger.Debug("generic: call outside every test answered non-consumingly by second look",
+			zap.String("shape", shapeKey),
+			zap.String("mock", mockName))
+		return
+	}
+	noteGenericOutsideServe(logger, db, mockName)
+}
