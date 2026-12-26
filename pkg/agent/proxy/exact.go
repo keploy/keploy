@@ -2946,6 +2946,51 @@ func (m *MockManager) FindOutsideOwnExact(kind models.Kind, call integrations.Ca
 		return "", true
 	}
 	poolSet := m.exact.poolNames.Load()
+	poolTests := m.exact.poolTests.Load()
+	coldCfg := m.coldCache.cfg.Load()
+	sched := m.testWindows.Load()
+	// ownedByTest reports whether the staged ownership tables assign name to a
+	// test. When known is true and owned is false, no test owns name, so it is
+	// eligible even when it lies in a gap after an unstarted test, carries
+	// LifetimePerTest/IsFiltered, or is absent from poolSet/InBackground.
+	ownedByTest := func(name string) (owned, known bool) {
+		if coldCfg != nil && coldCfg.ownersPresent {
+			known = true
+			if owner, _, ok := coldCfg.ownerOf(name); ok && owner != "" {
+				return true, true
+			}
+		}
+		if poolTests != nil && len(poolTests.lists) > 0 {
+			known = true
+			if len(poolTests.of[name]) > 0 {
+				return true, true
+			}
+		}
+		return false, known
+	}
+	// inUnownedGap reports whether mk lies strictly outside every recorded test
+	// window (neither inside a window, edge-owned within MockWindowEdgeSkew, nor
+	// in flight into the next window). Used only when no explicit owner table is
+	// installed and a window schedule is available.
+	inUnownedGap := func(mk *models.Mock) bool {
+		if sched == nil || sched.Len() == 0 || mk == nil {
+			return false
+		}
+		place := models.PlaceOf(mk)
+		if place.IsZero() {
+			return false
+		}
+		if !place.Before(sched.Window(0).Start) {
+			if _, _, owned := sched.OwnerOf(place, models.MockWindowEdgeSkew); owned {
+				return false
+			}
+		}
+		if next := sched.CurrentIndex(place) + 1; next < sched.Len() &&
+			sched.InFlightInto(mk.Spec.ReqTimestampMock, mk.Spec.ResTimestampMock, sched.Window(next).Start) {
+			return false
+		}
+		return true
+	}
 	nameAllowed := func(name string) bool {
 		if name == "" {
 			return false
@@ -2960,7 +3005,15 @@ func (m *MockManager) FindOutsideOwnExact(kind models.Kind, call integrations.Ca
 			if _, inPool := (*poolSet)[name]; inPool {
 				return true
 			}
-			return m.InBackground(name)
+		}
+		if m.InBackground(name) {
+			return true
+		}
+		if owned, known := ownedByTest(name); known {
+			return !owned
+		}
+		if poolSet != nil {
+			return sched != nil && sched.Len() > 0
 		}
 		return true
 	}
@@ -2978,10 +3031,18 @@ func (m *MockManager) FindOutsideOwnExact(kind models.Kind, call integrations.Ca
 			if _, inPool := (*poolSet)[mk.Name]; inPool {
 				return true
 			}
-			return m.InBackground(mk.Name)
 		}
 		if m.InBackground(mk.Name) {
 			return true
+		}
+		if owned, known := ownedByTest(mk.Name); known {
+			return !owned
+		}
+		if inUnownedGap(mk) {
+			return true
+		}
+		if poolSet != nil {
+			return false
 		}
 		if mk.TestModeInfo.Lifetime == models.LifetimePerTest || mk.TestModeInfo.IsFiltered {
 			return false
