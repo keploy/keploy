@@ -170,6 +170,19 @@ func (m *MockManager) InboundOrigin() (*dynamicval.KnownSet, bool) {
 	return st.ks, st.unread
 }
 
+// RecordedWindowSchedule implements integrations.RecordedWindowScheduleReader,
+// returning the immutable recorded test-window schedule for the current set
+// even when exact serving is active or no carry-over predicate is registered.
+func (m *MockManager) RecordedWindowSchedule() *models.WindowSchedule {
+	if m == nil || m.closed.Load() {
+		return nil
+	}
+	if tw := m.testWindows.Load(); tw != nil {
+		return tw
+	}
+	return m.recordedWindows.Load()
+}
+
 // SetAppClock installs the application's clock reader on m (nil clears it so
 // callers fall back to host wall time).
 func (m *MockManager) SetAppClock(f func(time.Time) (time.Time, bool)) {
@@ -287,6 +300,15 @@ func (h *heldScope) InboundOrigin() (*dynamicval.KnownSet, bool) {
 	return h.MockManager.InboundOrigin()
 }
 
+// RecordedWindowSchedule forwards to MockManager while h's staging has not
+// moved.
+func (h *heldScope) RecordedWindowSchedule() *models.WindowSchedule {
+	if h == nil || h.moved() {
+		return nil
+	}
+	return h.MockManager.RecordedWindowSchedule()
+}
+
 // AppClockNow forwards to MockManager.
 func (h *heldScope) AppClockNow(real time.Time) (time.Time, bool) {
 	return h.MockManager.AppClockNow(real)
@@ -322,6 +344,10 @@ func (s *scopedMockDb) InboundOrigin() (*dynamicval.KnownSet, bool) {
 	return integrations.InboundOriginOf(s.MockMemDb)
 }
 
+func (s *scopedMockDb) RecordedWindowSchedule() *models.WindowSchedule {
+	return integrations.RecordedWindowScheduleOf(s.MockMemDb)
+}
+
 func (s *scopedMockDb) AppClockNow(real time.Time) (time.Time, bool) {
 	if p, ok := s.MockMemDb.(integrations.AppClockProvider); ok {
 		return p.AppClockNow(real)
@@ -330,22 +356,25 @@ func (s *scopedMockDb) AppClockNow(real time.Time) (time.Time, bool) {
 }
 
 var (
-	_ integrations.RecordedSetRanger     = (*MockManager)(nil)
-	_ integrations.RecordedSetRanger     = (*heldScope)(nil)
-	_ integrations.RecordedSetRanger     = (*scopedMockDb)(nil)
-	_ integrations.AllRecordedSetRanger  = (*MockManager)(nil)
-	_ integrations.AllRecordedSetRanger  = (*heldScope)(nil)
-	_ integrations.AllRecordedSetRanger  = (*scopedMockDb)(nil)
-	_ integrations.StagingEpochReader    = (*MockManager)(nil)
-	_ integrations.StagingEpochReader    = (*heldScope)(nil)
-	_ integrations.StagingEpochReader    = (*scopedMockDb)(nil)
-	_ integrations.RecordedSetGenReader  = (*MockManager)(nil)
-	_ integrations.RecordedSetGenReader  = (*heldScope)(nil)
-	_ integrations.RecordedSetGenReader  = (*scopedMockDb)(nil)
-	_ integrations.InboundOriginProvider = (*MockManager)(nil)
-	_ integrations.InboundOriginProvider = (*heldScope)(nil)
-	_ integrations.InboundOriginProvider = (*scopedMockDb)(nil)
-	_ integrations.AppClockProvider      = (*MockManager)(nil)
-	_ integrations.AppClockProvider      = (*heldScope)(nil)
-	_ integrations.AppClockProvider      = (*scopedMockDb)(nil)
+	_ integrations.RecordedSetRanger            = (*MockManager)(nil)
+	_ integrations.RecordedSetRanger            = (*heldScope)(nil)
+	_ integrations.RecordedSetRanger            = (*scopedMockDb)(nil)
+	_ integrations.AllRecordedSetRanger         = (*MockManager)(nil)
+	_ integrations.AllRecordedSetRanger         = (*heldScope)(nil)
+	_ integrations.AllRecordedSetRanger         = (*scopedMockDb)(nil)
+	_ integrations.StagingEpochReader           = (*MockManager)(nil)
+	_ integrations.StagingEpochReader           = (*heldScope)(nil)
+	_ integrations.StagingEpochReader           = (*scopedMockDb)(nil)
+	_ integrations.RecordedSetGenReader         = (*MockManager)(nil)
+	_ integrations.RecordedSetGenReader         = (*heldScope)(nil)
+	_ integrations.RecordedSetGenReader         = (*scopedMockDb)(nil)
+	_ integrations.InboundOriginProvider        = (*MockManager)(nil)
+	_ integrations.InboundOriginProvider        = (*heldScope)(nil)
+	_ integrations.InboundOriginProvider        = (*scopedMockDb)(nil)
+	_ integrations.RecordedWindowScheduleReader = (*MockManager)(nil)
+	_ integrations.RecordedWindowScheduleReader = (*heldScope)(nil)
+	_ integrations.RecordedWindowScheduleReader = (*scopedMockDb)(nil)
+	_ integrations.AppClockProvider             = (*MockManager)(nil)
+	_ integrations.AppClockProvider             = (*heldScope)(nil)
+	_ integrations.AppClockProvider             = (*scopedMockDb)(nil)
 )
