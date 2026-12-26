@@ -387,7 +387,7 @@ func ExtractBodyTokenJWT(body string) (string, bool) {
 	lowBody := strings.ToLower(trimmed)
 	tokenKeys := []string{
 		"id_token", "idtoken", "credential", "assertion", "subject_token",
-		"client_assertion", "webidentitytoken", "jwt", "token", "access_token", "accesstoken",
+		"webidentitytoken", "jwt", "token", "access_token", "accesstoken", "client_assertion",
 	}
 	hasHint := false
 	for _, want := range tokenKeys {
@@ -470,26 +470,32 @@ func ReadableTokenPerson(raw string) string {
 }
 
 // RequestPersonIdentity extracts the readable non-workload person identity
-// from a request's sign-in body token (id_token, credential, assertion,
-// subject_token, nested JSON, etc.) or headers (authorization /
-// :authorization). Body person takes precedence over header person so a
-// request carrying an end-user body token alongside a shared (or masked)
-// client Authorization: Basic header resolves consistently to the end-user.
+// from a request's headers (authorization / :authorization) or sign-in body
+// token (id_token, credential, assertion, subject_token, nested JSON, etc.).
+// An unmasked non-Basic header person (e.g. Bearer <alice>) stays primary so a
+// shared app JWT in the body never collapses distinct header users; when the
+// header is absent, masked, workload-SA, or HTTP Basic (shared client app),
+// a readable body token person takes precedence.
 func RequestPersonIdentity(headers map[string]string, body string) string {
+	var hdrPerson string
+	for k, v := range headers {
+		low := strings.ToLower(strings.TrimSpace(k))
+		if low == "authorization" || low == ":authorization" {
+			if p := ReadableTokenPerson(v); p != "" {
+				hdrPerson = p
+				break
+			}
+		}
+	}
+	if hdrPerson != "" && !strings.HasPrefix(hdrPerson, "basic:") {
+		return hdrPerson
+	}
 	if tok, ok := ExtractBodyTokenJWT(body); ok {
 		if bodyPerson := ReadableTokenPerson(tok); bodyPerson != "" {
 			return bodyPerson
 		}
 	}
-	for k, v := range headers {
-		low := strings.ToLower(strings.TrimSpace(k))
-		if low == "authorization" || low == ":authorization" {
-			if p := ReadableTokenPerson(v); p != "" {
-				return p
-			}
-		}
-	}
-	return ""
+	return hdrPerson
 }
 
 // FilterPersonCandidates applies the shared person-identity selection rule
