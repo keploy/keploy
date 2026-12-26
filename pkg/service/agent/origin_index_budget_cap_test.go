@@ -61,9 +61,9 @@ func makeOriginCapIDListMock(idx int, idsPerMock int, base time.Time) *models.Mo
 
 func assertUnclearNotRecordedContract(t *testing.T, opts dynamicval.Options) {
 	t.Helper()
-	// Unknown opaque / UUID token must return VerdictUnclear ("I don't know"),
-	// NEVER VerdictDifferent ("not recorded").
-	vOpaque, _, reasonOpaque := dynamicval.MatchValueVerdict("id000001x0000001", "id999999x0000001", opts)
+	// Unknown opaque / UUID tokens NOT in the indexed prefix must return
+	// VerdictUnclear ("I don't know") inside a test, NEVER VerdictDifferent.
+	vOpaque, _, reasonOpaque := dynamicval.MatchValueVerdict("id000999x0000001", "id999999x0000001", opts)
 	if vOpaque != dynamicval.VerdictUnclear {
 		t.Fatalf("opaque unknown under IndexIncomplete: got %v (%q), want VerdictUnclear", vOpaque, reasonOpaque)
 	}
@@ -130,15 +130,30 @@ func TestOriginIndexBuildBudgetCap_64MiB(t *testing.T) {
 			return snap, integrations.PrebuiltOriginIndexIncomplete
 		})
 		mmPre.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
-		mmPre.ServeExactPool(models.PoolKeyNone, nil)
+		mmPre.ServeExactTest("t1", nil)
 		optsPre := integrations.DynamicValOptions(mmPre, base.Add(time.Minute))
-		if !optsPre.IndexIncomplete {
-			t.Fatal("prebuilt budget-exceeded snapshot must set opts.IndexIncomplete=true")
+		if !optsPre.IndexIncomplete || optsPre.OriginIndexComplete() {
+			t.Fatal("inside test: prebuilt budget-exceeded snapshot must set opts.IndexIncomplete=true and OriginIndexComplete=false")
 		}
 		if got := preRangeCalls.Load(); got != 0 {
 			t.Fatalf("prebuilt budget-exceeded path scanned disk %d times; want 0", got)
 		}
 		assertUnclearNotRecordedContract(t, optsPre)
+		// Value indexed in the partial prefix before the cap tripped still counts as known.
+		if vKnown, _, _ := dynamicval.MatchValueVerdict("id999999x0000001", "id000001x0000001", optsPre); vKnown != dynamicval.VerdictDifferent {
+			t.Fatalf("inside test: partial-prefix known value got %v, want VerdictDifferent", vKnown)
+		}
+		// Outside every test, budget-capped options judge as if complete while
+		// still treating values in the frozen partial prefix as known.
+		mmPre.ServeExactPool(models.PoolKeyNone, nil)
+		optsPreOut := integrations.DynamicValOptions(mmPre, base.Add(time.Minute))
+		if optsPreOut.IndexIncomplete || optsPreOut.OriginIndexComplete() || !optsPreOut.IndexBudgetCapped {
+			t.Fatalf("outside test: want IndexIncomplete=false OriginIndexComplete=false IndexBudgetCapped=true, got incomplete=%v complete=%v capped=%v",
+				optsPreOut.IndexIncomplete, optsPreOut.OriginIndexComplete(), optsPreOut.IndexBudgetCapped)
+		}
+		if vKnown, _, _ := dynamicval.MatchValueVerdict("id999999x0000001", "id000001x0000001", optsPreOut); vKnown != dynamicval.VerdictDifferent {
+			t.Fatalf("outside test: partial-prefix known value got %v, want VerdictDifferent", vKnown)
+		}
 
 		// Old-walk fallback path (PrebuiltOriginIndexAbsent) enforces the same
 		// 64 MiB cap, halts RangeAllRecordedSetRequestsOnly early, releases
@@ -163,11 +178,11 @@ func TestOriginIndexBuildBudgetCap_64MiB(t *testing.T) {
 			return nil
 		})
 		mmOld.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
-		mmOld.ServeExactPool(models.PoolKeyNone, nil)
+		mmOld.ServeExactTest("t1", nil)
 
 		optsOld := integrations.DynamicValOptions(mmOld, base.Add(time.Minute))
-		if !optsOld.IndexIncomplete {
-			t.Fatal("old-walk path over 64 MiB cap must set opts.IndexIncomplete=true")
+		if !optsOld.IndexIncomplete || optsOld.OriginIndexComplete() {
+			t.Fatal("inside test: old-walk path over 64 MiB cap must set opts.IndexIncomplete=true")
 		}
 		gotVisited := visited.Load()
 		if gotVisited <= 0 || gotVisited >= totalMocks {
@@ -183,8 +198,8 @@ func TestOriginIndexBuildBudgetCap_64MiB(t *testing.T) {
 		}
 		t.Logf("CAP_64MIB stoppedAt=%d/%d oldWalkVisited=%d/%d retainedHeapDeltaMB=%.2f",
 			stoppedAt, totalMocks, gotVisited, totalMocks, retainedMB)
-		if retainedMB > 16.0 {
-			t.Fatalf("old-walk retained heap delta after 64 MiB abort = %.2f MB; want <= 16 MB (all tables freed)", retainedMB)
+		if retainedMB > 24.0 {
+			t.Fatalf("old-walk retained heap delta after 64 MiB freeze = %.2f MB; want <= 24 MB (mutable tables freed, compact frozen partial kept)", retainedMB)
 		}
 	})
 
@@ -230,9 +245,10 @@ func TestOriginIndexBuildBudgetCap_64MiB(t *testing.T) {
 		if state != integrations.PrebuiltOriginIndexIncomplete {
 			t.Fatalf("staged agent PrebuiltOriginIndex state = %v, want Incomplete", state)
 		}
+		mm.ServeExactTest("t1", nil)
 		opts := integrations.DynamicValOptions(mm, base.Add(time.Minute))
-		if !opts.IndexIncomplete {
-			t.Fatal("expected opts.IndexIncomplete=true after staged ingest exceeded 64 MiB")
+		if !opts.IndexIncomplete || opts.OriginIndexComplete() {
+			t.Fatal("inside test: expected opts.IndexIncomplete=true after staged ingest exceeded 64 MiB")
 		}
 		assertUnclearNotRecordedContract(t, opts)
 	})

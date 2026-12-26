@@ -69,9 +69,10 @@ func resolveOriginLogger(db MockMemDb) *zap.Logger {
 type dynamicValCacheSlot struct{}
 
 type originBuildResult struct {
-	known         *dynamicval.KnownSet
-	skippedBodies []string
-	incomplete    bool
+	known          *dynamicval.KnownSet
+	skippedBodies  []string
+	incomplete     bool
+	budgetExceeded bool
 }
 
 type originBuildFlight struct {
@@ -103,6 +104,7 @@ type dynamicValSetCache struct {
 	known          *dynamicval.KnownSet
 	skippedBodies  []string
 	incomplete     bool
+	budgetExceeded bool
 	clockZoneEpoch uint64
 	clockZonePin   *dynamicval.ClockZonePin
 	inFlight       map[uint64]*originBuildFlight
@@ -125,6 +127,7 @@ func (c *dynamicValSetCache) invalidateIfStale(db MockMemDb) bool {
 		c.known = nil
 		c.skippedBodies = nil
 		c.incomplete = false
+		c.budgetExceeded = false
 		c.clockZoneEpoch = 0
 		c.clockZonePin = nil
 		c.mu.Unlock()
@@ -190,9 +193,10 @@ func (c *dynamicValSetCache) getOrBuildResult(db MockMemDb) originBuildResult {
 	c.mu.Lock()
 	if c.built && c.epoch == epoch {
 		res := originBuildResult{
-			known:         c.known,
-			skippedBodies: c.skippedBodies,
-			incomplete:    c.incomplete,
+			known:          c.known,
+			skippedBodies:  c.skippedBodies,
+			incomplete:     c.incomplete,
+			budgetExceeded: c.budgetExceeded,
 		}
 		c.mu.Unlock()
 		return res
@@ -242,6 +246,7 @@ func (c *dynamicValSetCache) getOrBuildResult(db MockMemDb) originBuildResult {
 		c.known = res.known
 		c.skippedBodies = res.skippedBodies
 		c.incomplete = res.incomplete
+		c.budgetExceeded = res.budgetExceeded
 		stored = true
 	}
 	close(f.done)
@@ -369,9 +374,41 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		opts.SkippedBodies = res.skippedBodies
 	}
 	if !okExact || res.incomplete || res.known == nil {
+		partial := res.known
+		if res.budgetExceeded && okExact && !unread {
+			opts.IndexBudgetCapped = true
+			if IsOutsideTest(db) {
+				// Outside every test, stopping at the build-table cap must
+				// never cause a refusal that 3.13.23 does not make: judge as
+				// if complete while keeping any value found in the frozen
+				// partial index marked known.
+				opts.IndexIncomplete = false
+				if partial != nil {
+					if inboundIdx != nil {
+						opts.IsKnownValue = func(v string) bool {
+							return inboundIdx.FromOutside(v) || partial.FromOutside(v)
+						}
+					} else {
+						opts.IsKnownValue = partial.FromOutside
+					}
+					opts.IsKnownRecordedValue = partial.InRecordedSet
+					opts.IsCredentialRotation = partial.SameTokenAnswerOrigin
+					opts.WasAnsweredBefore = partial.AnsweredBefore
+				} else if inboundIdx != nil {
+					opts.IsKnownValue = inboundIdx.FromOutside
+				}
+				return opts
+			}
+		}
 		opts.IndexIncomplete = true
 		if !unread && inboundIdx != nil {
-			opts.IsKnownValue = inboundIdx.FromOutside
+			if partial != nil {
+				opts.IsKnownValue = func(v string) bool {
+					return inboundIdx.FromOutside(v) || partial.FromOutside(v)
+				}
+			} else {
+				opts.IsKnownValue = inboundIdx.FromOutside
+			}
 			opts.IsKnownWordOrPhrase = inboundIdx.HasOutsideWordOrPhrase
 			opts.AnyKnownWordOrPhraseIn = inboundIdx.AnyOutsideWordOrPhraseIn
 			if inboundIdx.HasInboundFieldValues() {
@@ -386,6 +423,11 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 			if inboundIdx.HasInboundDays() {
 				opts.HasInboundDay = inboundIdx.HasInboundDay
 			}
+		} else if partial != nil {
+			opts.IsKnownValue = partial.FromOutside
+		}
+		if partial != nil {
+			opts.IsKnownRecordedValue = partial.InRecordedSet
 		}
 		return opts
 	}
@@ -555,6 +597,24 @@ type PrebuiltOriginIndexProvider interface {
 	PrebuiltOriginIndex() (*OriginIndexSnapshot, PrebuiltOriginIndexState)
 }
 
+// OriginIndexComplete reports whether the origin index backing db is complete
+// (neither missing/failed, unread-inbound, nor stopped early at
+// MaxOriginIndexBuildBytes). It is the single shared completeness check matching
+// DynamicValOptions(db, ...).OriginIndexComplete(): when false, parsers outside
+// every test must not refuse a call solely because the origin index could not
+// classify a value as app-made (fall back to the released choice with one
+// notice; only a proven other login or known customer value may refuse).
+func OriginIndexComplete(db MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	if _, ok := db.(DynamicValKnownProvider); ok {
+		return true
+	}
+	res, _, unread, okExact := dynamicValOriginState(db)
+	return okExact && !res.incomplete && res.known != nil && !unread
+}
+
 // MaxOriginIndexBuildBytes caps the mutable build-time tables held by
 // OriginIndexBuilder (both during mock ingest and on-demand full-set scans) at
 // 64 MiB. When exceeded, the builder immediately stops indexing, releases all
@@ -697,14 +757,27 @@ func (b *OriginIndexBuilder) exceedsBuildBudgetLocked() bool {
 	return b.estimatedBuildBytesLocked() > b.limitLocked()
 }
 
-func (b *OriginIndexBuilder) tripBudgetExceededLocked() {
-	b.failed = true
-	b.budgetExceeded = true
+func (b *OriginIndexBuilder) releaseBuildTablesLocked() {
 	b.ks = nil
 	b.reqScratch = nil
 	b.respScratch = nil
 	b.seenNames = nil
 	b.skippedBodies = nil
+}
+
+func (b *OriginIndexBuilder) tripBudgetExceededLocked() {
+	b.failed = true
+	b.budgetExceeded = true
+	// Freeze the partial KnownSet immediately so all mutable build maps are
+	// released right away while keeping the compact frozen hash tables for
+	// known-value checks on values indexed before the cap tripped.
+	b.reqScratch = nil
+	b.respScratch = nil
+	b.seenNames = nil
+	b.skippedBodies = nil
+	if b.ks != nil {
+		b.ks.Freeze()
+	}
 }
 
 func originMockNameKey(name string) [16]byte {
@@ -758,6 +831,7 @@ func (b *OriginIndexBuilder) addMockLocked(m *models.Mock, visitName string) {
 		cp := m.ShallowCopy()
 		if herr := cp.HydrateResponse(); herr != nil {
 			b.failed = true
+			b.releaseBuildTablesLocked()
 			return
 		}
 		m = cp
@@ -979,6 +1053,7 @@ func (b *OriginIndexBuilder) AddBatch(mocks []*models.Mock, visitNames []string)
 		for j, it := range chunk {
 			if results[j].hydrateErr != nil {
 				b.failed = true
+				b.releaseBuildTablesLocked()
 				return
 			}
 			b.mergeScratchLocked(it.m, it.name, it.reqOrd, it.respOrd, results[j].bodySkipped, results[j].reqKS, results[j].respKS)
@@ -1103,9 +1178,15 @@ func (b *OriginIndexBuilder) Freeze() *OriginIndexSnapshot {
 	b.respScratch = nil
 	b.seenNames = nil
 	if b.failed || b.ks == nil {
+		var partial *dynamicval.KnownSet
+		if b.budgetExceeded && b.ks != nil {
+			b.ks.Freeze()
+			partial = b.ks
+		}
 		b.ks = nil
 		b.skippedBodies = nil
 		snap := &OriginIndexSnapshot{
+			known:           partial,
 			incomplete:      true,
 			budgetExceeded:  b.budgetExceeded,
 			buildLimitBytes: b.limitLocked(),
@@ -1188,12 +1269,20 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 				incomplete:    false,
 			}
 		case PrebuiltOriginIndexIncomplete:
-			if snap != nil && snap.budgetExceeded && snap.budgetNoticeLogged.CompareAndSwap(false, true) {
-				resolveOriginLogger(db).Info("origin index build stopped at memory limit; treating unknown values as unclear",
-					zap.Int64("limit_bytes", snap.buildLimitBytes),
-				)
+			var partial *dynamicval.KnownSet
+			budgetExceeded := false
+			if snap != nil && snap.budgetExceeded {
+				budgetExceeded = true
+				if snap.known != nil && snap.known.Frozen() {
+					partial = snap.known
+				}
+				if snap.budgetNoticeLogged.CompareAndSwap(false, true) {
+					resolveOriginLogger(db).Info("origin index build stopped at memory limit; using partial index",
+						zap.Int64("limit_bytes", snap.buildLimitBytes),
+					)
+				}
 			}
-			return originBuildResult{incomplete: true}
+			return originBuildResult{known: partial, incomplete: true, budgetExceeded: budgetExceeded}
 		}
 	}
 	b := NewOriginIndexBuilder()
@@ -1209,9 +1298,15 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 	})
 	if err != nil || loadErr != nil || !whole || b.Failed() {
 		if b.BudgetExceeded() {
-			resolveOriginLogger(db).Info("origin index build stopped at memory limit; treating unknown values as unclear",
+			resolveOriginLogger(db).Info("origin index build stopped at memory limit; using partial index",
 				zap.Int64("limit_bytes", b.MaxBuildBytes()),
 			)
+			snap := b.Freeze()
+			return originBuildResult{
+				known:          snap.known,
+				incomplete:     true,
+				budgetExceeded: true,
+			}
 		}
 		b.Abort()
 		return originBuildResult{incomplete: true}
