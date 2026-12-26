@@ -6373,21 +6373,30 @@ func buildInboundTestRequestKnownSet(req *models.TestRequest) *dynamicval.KnownS
 	ks := dynamicval.NewKnownSet()
 	for _, part := range req.Parts {
 		partField := inboundTestRequestPartFieldName(part.Name)
+		isHeader := strings.HasPrefix(strings.ToLower(strings.TrimSpace(part.Name)), "header.")
 		if part.Recorded != "" {
-			ks.AddInbound(part.Recorded)
-			ks.AddInboundTokensFromText(part.Recorded)
-			if partField != "" {
-				ks.AddInboundFieldValue(partField, part.Recorded)
+			if isHeader {
+				ks.AddInboundHeader(partField, part.Recorded)
+			} else {
+				ks.AddInbound(part.Recorded)
+				ks.AddInboundTokensFromText(part.Recorded)
+				if partField != "" {
+					ks.AddInboundFieldValue(partField, part.Recorded)
+				}
 			}
 		}
 		if part.Sent != "" && part.Sent != part.Recorded {
-			ks.AddInbound(part.Sent)
-			ks.AddInboundTokensFromText(part.Sent)
-			if partField != "" {
-				ks.AddInboundFieldValue(partField, part.Sent)
+			if isHeader {
+				ks.AddInboundHeader(partField, part.Sent)
+			} else {
+				ks.AddInbound(part.Sent)
+				ks.AddInboundTokensFromText(part.Sent)
+				if partField != "" {
+					ks.AddInboundFieldValue(partField, part.Sent)
+				}
 			}
 			if part.Recorded != "" {
-				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(part.Name)), "header.") {
+				if isHeader {
 					hdrName := strings.TrimSpace(part.Name[len("header."):])
 					ks.AddInboundFieldPair(hdrName, part.Recorded, part.Sent)
 				} else {
@@ -6944,8 +6953,7 @@ func (p *Proxy) mergeInboundHTTPRequest(req *models.HTTPReq, unread string) {
 		ks.AddInboundTokensFromText(v)
 	}
 	for k, v := range req.Header {
-		ks.AddInboundFieldValue(k, v)
-		ks.AddInboundTokensFromText(v)
+		ks.AddInboundHeader(k, v)
 	}
 	for _, f := range req.Form {
 		for _, v := range f.Values {

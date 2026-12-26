@@ -717,7 +717,7 @@ func (s *KnownSet) Add(v string) {
 // AddInboundTokensFromText (values above maxPhraseTextScanBytes mark the
 // phrase index cut immediately so direct oversized calls still fail closed).
 func (s *KnownSet) AddInbound(v string) {
-	s.addInbound(v, true)
+	s.addInbound(v, true, true)
 	if len(v) <= MaxJWTLen {
 		s.addPhraseTextOrScalar(v, true, false, false)
 	} else if len(v) > maxPhraseTextScanBytes {
@@ -725,11 +725,61 @@ func (s *KnownSet) AddInbound(v string) {
 	}
 }
 
-func (s *KnownSet) addInboundOutsideOnly(v string) {
-	s.addInbound(v, false)
+// AddInboundHeader records an inbound HTTP/gRPC header (headerName, val) with
+// the same FromOutside, field-value, any-inbound-value, and phrase indexing as
+// AddInbound + AddInboundTokensFromText + AddInboundFieldValue, while skipping
+// Unix-epoch calendar-day extraction (and volatile claims in decoded base64
+// JSON payloads) for auth and cookie headers.
+func (s *KnownSet) AddInboundHeader(headerName, val string) {
+	if s == nil || s.frozen.Load() || val == "" {
+		return
+	}
+	noEpoch := isNoEpochInboundHeaderName(headerName)
+	allowEpoch := !noEpoch
+	s.addInbound(val, true, allowEpoch)
+	if len(val) <= MaxJWTLen {
+		s.addPhraseTextOrScalar(val, true, false, false)
+	} else if len(val) > maxPhraseTextScanBytes {
+		s.markPhraseCutReason(true, false, false, phraseCutReasonTextSize)
+	}
+	s.addInboundTokensFromTextOpts(val, noEpoch)
+	if headerName != "" {
+		trimmed := trimASCIIWhitespace(val)
+		if trimmed != "" {
+			if len(trimmed) > MaxJWTLen {
+				s.markInboundAnyTruncated()
+				s.addPhraseTextOrScalar(trimmed, true, false, false)
+			} else {
+				s.addInboundFieldValueOnly(headerName, trimmed)
+				s.addInboundDaysFromValueOpts(trimmed, allowEpoch && !isNoEpochInboundFieldName(headerName))
+				if trimmed != val {
+					s.addPhraseTextOrScalar(trimmed, true, false, false)
+				}
+			}
+		}
+	}
 }
 
-func (s *KnownSet) addInbound(v string, recordAnyValue bool) {
+func (s *KnownSet) addInboundOutsideOnlyNoDays(v string) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	if h, canonical, hasCanon, ok := hashKnownValue(v); ok {
+		s.mu.Lock()
+		if !s.frozen.Load() {
+			if s.flags == nil {
+				s.flags = make(map[uint64]uint8)
+			}
+			s.flags[h] |= originBitOutside | originBitInbound
+			if hasCanon {
+				s.flags[canonical] |= originBitOutside | originBitInbound
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *KnownSet) addInbound(v string, recordAnyValue, allowUnixEpoch bool) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
@@ -752,7 +802,7 @@ func (s *KnownSet) addInbound(v string, recordAnyValue bool) {
 		}
 		s.mu.Unlock()
 	}
-	s.addInboundDaysFromValue(v)
+	s.addInboundDaysFromValueOpts(v, allowUnixEpoch)
 }
 
 func (s *KnownSet) markInboundAnyTruncated() {
@@ -823,14 +873,14 @@ func (s *KnownSet) HasInboundDay(year, month, day int) bool {
 	return exists
 }
 
-func (s *KnownSet) addInboundDaysFromValue(v string) {
+func (s *KnownSet) addInboundDaysFromValueOpts(v string, allowUnixEpoch bool) {
 	if s == nil || s.frozen.Load() || len(v) < 8 || len(v) > maxOutsideClockLen {
 		return
 	}
 	var daysBuf [8]uint32
 	n := 0
 	var overflow []uint32
-	extractCalendarDaysFromString(v, func(packed uint32) {
+	extractCalendarDaysFromStringOpts(v, allowUnixEpoch, func(packed uint32) {
 		if packed == 0 {
 			return
 		}
@@ -864,11 +914,143 @@ func (s *KnownSet) addInboundDaysFromValue(v string) {
 	s.mu.Unlock()
 }
 
+func isHTTPHeaderNameChars(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isNoEpochInboundHeaderName(headerName string) bool {
+	norm := normalizeInboundFieldName(headerName)
+	switch norm {
+	case "authorization", "cookie", "proxyauthorization", "setcookie",
+		"xauthtoken", "xaccesstoken", "xidtoken", "xsessiontoken",
+		"xamzsecuritytoken", "xcsrftoken", "xxsrftoken":
+		return true
+	}
+	return false
+}
+
+func isNoEpochInboundHeaderLine(line string) bool {
+	trimmed := trimASCIIWhitespace(line)
+	if len(trimmed) < 7 {
+		return false
+	}
+	if strings.EqualFold(trimmed[:7], "bearer ") {
+		return true
+	}
+	if colon := strings.IndexByte(trimmed, ':'); colon > 0 && colon <= 64 {
+		hdrName := trimmed[:colon]
+		if isHTTPHeaderNameChars(hdrName) && isNoEpochInboundHeaderName(hdrName) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsNoEpochInboundHeaderLine(text string) bool {
+	if strings.IndexByte(text, '\n') < 0 {
+		return isNoEpochInboundHeaderLine(text)
+	}
+	rest := text
+	for rest != "" {
+		var line string
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			line = rest[:nl]
+			rest = rest[nl+1:]
+		} else {
+			line = rest
+			rest = ""
+		}
+		if isNoEpochInboundHeaderLine(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNoEpochInboundFieldName(fieldName string) bool {
+	if isNoEpochInboundHeaderName(fieldName) {
+		return true
+	}
+	norm := normalizeInboundFieldName(fieldName)
+	switch norm {
+	case "ga", "gid", "gat", "fbp", "fbc":
+		return true
+	}
+	return false
+}
+
+func (s *KnownSet) addInboundDaysFromTextOpts(text string, forceNoEpoch bool) {
+	if s == nil || s.frozen.Load() || len(text) < 8 || len(text) > maxOutsideClockLen {
+		return
+	}
+	if forceNoEpoch {
+		s.addInboundDaysFromValueOpts(text, false)
+		return
+	}
+	if strings.IndexByte(text, '\n') < 0 {
+		s.addInboundDaysFromValueOpts(text, !isNoEpochInboundHeaderLine(text))
+		return
+	}
+	rest := text
+	for rest != "" {
+		var line string
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			line = rest[:nl]
+			rest = rest[nl+1:]
+		} else {
+			line = rest
+			rest = ""
+		}
+		s.addInboundDaysFromValueOpts(line, !isNoEpochInboundHeaderLine(line))
+	}
+}
+
+// stripJWTVolatileClaimsJSON returns a JSON object with top-level keys in
+// jwtVolatileClaims (iat, exp, nbf, auth_time, etc.) removed so temporal JWT
+// or session claims never pollute inboundDays while non-volatile claims remain
+// scanned. The second return value reports whether dec was a JSON object.
+func stripJWTVolatileClaimsJSON(dec []byte) (string, bool) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(dec, &raw); err != nil {
+		return "", false
+	}
+	if len(raw) == 0 {
+		return "", true
+	}
+	for k := range raw {
+		if jwtVolatileClaims[k] {
+			delete(raw, k)
+		}
+	}
+	if len(raw) == 0 {
+		return "", true
+	}
+	out, err := json.Marshal(raw)
+	if err != nil {
+		return "", true
+	}
+	return string(out), true
+}
+
 // extractCalendarDaysFromString extracts wall calendar dates written in plain
-// ISO, compact, slash, dot, named dates, date-hours, date-hour-minutes,
-// RFC3339, SQL datetimes, naive ISO-T, AmzDate, or embedded dates inside
-// URLs, keys, or payloads, emitting each packed YYYYMMDD uint32 to emit.
+// ISO, compact, slash, dot, named dates, partitioned and English month-day-year
+// forms, date-hours, date-hour-minutes, RFC3339, SQL datetimes, naive ISO-T,
+// AmzDate, or embedded dates inside URLs, keys, or payloads, emitting each
+// packed YYYYMMDD uint32 to emit.
 func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
+	extractCalendarDaysFromStringOpts(v, true, emit)
+}
+
+func extractCalendarDaysFromStringOpts(v string, allowUnixEpoch bool, emit func(packed uint32)) {
 	if len(v) < 8 || len(v) > maxOutsideClockLen || emit == nil {
 		return
 	}
@@ -876,12 +1058,12 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 	for i := 0; i < len(v); i++ {
 		if v[i] >= '0' && v[i] <= '9' {
 			digits++
-			if digits >= 6 {
+			if digits >= 5 {
 				break
 			}
 		}
 	}
-	if digits < 6 {
+	if digits < 5 {
 		return
 	}
 	emitTime := func(t time.Time) {
@@ -912,6 +1094,9 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 				}
 			}
 		}
+		if ef, ok := parseExtraDateForm(s); ok {
+			emitTime(ef.t)
+		}
 		if dt, _, ok := parseCrossZoneDateHourMinute(s); ok {
 			emitTime(dt)
 		}
@@ -920,6 +1105,50 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 		}
 		if dt, fmtKind := parseTimestamp(s, time.UTC); isISODateTimeFormat(fmtKind) {
 			emitTime(dt)
+			if hasExplicitDateTimeZone(fmtKind) {
+				emitTime(dt.UTC())
+			}
+		}
+	}
+	emitEmbeddedOffsetDateTime := func(s string, i int) {
+		n := len(s)
+		if i+16 > n || s[i+4] != '-' || s[i+7] != '-' ||
+			(s[i+10] != 'T' && s[i+10] != 't' && s[i+10] != ' ') || s[i+13] != ':' {
+			return
+		}
+		j := i + 16
+		if j+3 <= n && s[j] == ':' && isASCIIDigitByte(s[j+1]) && isASCIIDigitByte(s[j+2]) {
+			j += 3
+		}
+		if j < n && s[j] == '.' {
+			k := j + 1
+			for k < n && isASCIIDigitByte(s[k]) {
+				k++
+			}
+			if k > j+1 {
+				j = k
+			}
+		}
+		if j+1 < n && s[j] == ' ' && (s[j+1] == '+' || s[j+1] == '-') {
+			j++
+		}
+		end := -1
+		if j < n && (s[j] == 'Z' || s[j] == 'z') {
+			end = j + 1
+		} else if j+3 <= n && (s[j] == '+' || s[j] == '-') && isASCIIDigitByte(s[j+1]) && isASCIIDigitByte(s[j+2]) {
+			end = j + 3
+			if end+3 <= n && s[end] == ':' && isASCIIDigitByte(s[end+1]) && isASCIIDigitByte(s[end+2]) {
+				end += 3
+			} else if end+2 <= n && isASCIIDigitByte(s[end]) && isASCIIDigitByte(s[end+1]) {
+				end += 2
+			}
+		}
+		if end <= i || end-i > maxCrossZoneEmbeddedSpan || (end < n && isASCIIAlnumByte(s[end])) {
+			return
+		}
+		if dt, fk := parseTimestamp(s[i:end], time.UTC); isISODateTimeFormat(fk) && hasExplicitDateTimeZone(fk) {
+			emitTime(dt)
+			emitTime(dt.UTC())
 		}
 	}
 	scanStr := func(s string) {
@@ -930,10 +1159,22 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 		emitStandalone(s)
 		n := len(s)
 		for i := 0; i+8 <= n; i++ {
-			if !isASCIIDigitByte(s[i]) {
+			if i > 0 && isASCIIAlnumByte(s[i-1]) {
 				continue
 			}
-			if i > 0 && isASCIIAlnumByte(s[i-1]) {
+			if i+11 <= n {
+				c := s[i]
+				if c == 'y' {
+					if ef, end, ok := parsePartitionedDateFormPrefix(s, i); ok && (end == n || !isASCIIAlnumByte(s[end])) {
+						emitTime(ef.t)
+					}
+				} else if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+					if ef, end, ok := parseNamedMonthDayYearPrefix(s, i); ok && (end == n || !isASCIIAlnumByte(s[end])) {
+						emitTime(ef.t)
+					}
+				}
+			}
+			if !isASCIIDigitByte(s[i]) {
 				continue
 			}
 			// 10-char YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD (including prefix of
@@ -946,6 +1187,9 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 						if p := packInboundCalendarDay(y, mo, d); p != 0 {
 							emit(p)
 						}
+					}
+					if s[i+4] == '-' {
+						emitEmbeddedOffsetDateTime(s, i)
 					}
 				}
 			}
@@ -976,7 +1220,8 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 					}
 				}
 			}
-			// 8-digit compact YYYYMMDD, AmzDate, or compact date-hour/min/sec.
+			// 8-digit compact YYYYMMDD, AmzDate, compact date-hour/min/sec, or
+			// standalone 10-digit/13-digit Unix epochs.
 			if isAllOutsideClockDigits(s[i : i+8]) {
 				if i+8 == n || !isASCIIAlnumByte(s[i+8]) {
 					sub := s[i : i+8]
@@ -993,6 +1238,12 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 					if dt, fk := parseTimestamp(s[i:i+14], time.UTC); fk == tsFormatCompactDateTime {
 						emitTime(dt)
 					}
+				} else if i+13 <= n && isAllOutsideClockDigits(s[i+8:i+13]) && (i+13 == n || !isASCIIAlnumByte(s[i+13])) {
+					if allowUnixEpoch && (i == 0 || s[i-1] != '.') {
+						if ms, err := strconv.ParseInt(s[i:i+13], 10, 64); err == nil && ms >= 946684800000 && ms <= 4102444800000 {
+							emitTime(time.UnixMilli(ms).UTC())
+						}
+					}
 				} else if i+12 <= n && isAllOutsideClockDigits(s[i+8:i+12]) && (i+12 == n || !isASCIIAlnumByte(s[i+12])) {
 					if dt, _, ok := parseCrossZoneDateHourMinute(s[i : i+12]); ok {
 						emitTime(dt)
@@ -1000,15 +1251,32 @@ func extractCalendarDaysFromString(v string, emit func(packed uint32)) {
 				} else if i+10 <= n && isAllOutsideClockDigits(s[i+8:i+10]) && (i+10 == n || !isASCIIAlnumByte(s[i+10])) {
 					if dt, _, ok := parseCrossZoneDateHour(s[i : i+10]); ok {
 						emitTime(dt)
+					} else if allowUnixEpoch && (i == 0 || s[i-1] != '.') {
+						if sec, err := strconv.ParseInt(s[i:i+10], 10, 64); err == nil && sec >= 946684800 && sec <= 4102444800 {
+							emitTime(time.Unix(sec, 0).UTC())
+						}
 					}
 				}
 			}
 		}
 	}
 	scanStr(v)
+	if strings.IndexByte(v, '+') >= 0 {
+		if uPlus := normalizeQueryPlusNamedDate(normalizeQueryPlusDateTime(v)); uPlus != v {
+			scanStr(uPlus)
+		}
+	}
 	if strings.IndexByte(v, '%') >= 0 {
-		if u := unescapeOutsideClockPercent(v); u != v {
-			scanStr(u)
+		uPath := unescapeOutsideClockPercent(v)
+		if uPath != v {
+			scanStr(uPath)
+		}
+		if uQuery, err := url.QueryUnescape(v); err == nil && uQuery != v && uQuery != uPath {
+			scanStr(uQuery)
+		} else if uPath == v {
+			if uPartial := decodePartialDateTimePercent(v); uPartial != v {
+				scanStr(uPartial)
+			}
 		}
 	}
 }
@@ -1029,6 +1297,47 @@ func (s *KnownSet) appendInboundAnyValueLocked(h, canonical uint64, hasCanon boo
 			s.inboundAnyTruncated = true
 		}
 	}
+}
+
+func decodePartialDateTimePercent(s string) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i+2 < len(s); i++ {
+		if s[i] != '%' {
+			continue
+		}
+		var rep byte
+		switch {
+		case s[i+1] == '2' && (s[i+2] == 'B' || s[i+2] == 'b'):
+			rep = '+'
+		case s[i+1] == '3' && (s[i+2] == 'A' || s[i+2] == 'a'):
+			rep = ':'
+		case s[i+1] == '2' && (s[i+2] == 'F' || s[i+2] == 'f'):
+			rep = '/'
+		case s[i+1] == '2' && s[i+2] == '0':
+			rep = ' '
+		case s[i+1] == '2' && (s[i+2] == 'C' || s[i+2] == 'c'):
+			rep = ','
+		case s[i+1] == '3' && (s[i+2] == 'D' || s[i+2] == 'd'):
+			rep = '='
+		case s[i+1] == '2' && s[i+2] == '6':
+			rep = '&'
+		default:
+			continue
+		}
+		if b.Len() == 0 {
+			b.Grow(len(s))
+		}
+		b.WriteString(s[last:i])
+		b.WriteByte(rep)
+		last = i + 3
+		i += 2
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 func compareInboundPairEdge(a, b inboundPairEdge) int {
@@ -1298,6 +1607,7 @@ func (s *KnownSet) AddInboundFieldValue(fieldName, val string) {
 		return
 	}
 	s.addInboundFieldValueOnly(fieldName, trimmed)
+	s.addInboundDaysFromValueOpts(trimmed, !isNoEpochInboundFieldName(fieldName))
 	s.addPhraseTextOrScalar(trimmed, true, false, false)
 }
 
@@ -2458,14 +2768,39 @@ func (s *KnownSet) AddTokensFromText(text string) {
 // from inbound request text (URL, headers, body, gRPC protoscope) and marks
 // them as FromOutside.
 func (s *KnownSet) AddInboundTokensFromText(text string) {
+	s.addInboundTokensFromTextOpts(text, false)
+}
+
+func (s *KnownSet) addInboundTokensFromTextOpts(text string, forceNoEpoch bool) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
 	}
-	extractKnownTokens(text, false, func(tok string) {
-		s.addInboundOutsideOnly(tok)
+	hasNoEpochHdr := forceNoEpoch || containsNoEpochInboundHeaderLine(text)
+	s.addInboundDaysFromTextOpts(text, forceNoEpoch)
+	extractKnownTokensWithDecodedPayloads(text, false, func(tok string) {
+		s.addInboundOutsideOnlyNoDays(tok)
+	}, func(decoded []byte, isJWT bool) {
+		if isJWT {
+			if filtered, isObj := stripJWTVolatileClaimsJSON(decoded); isObj && filtered != "" {
+				s.addInboundDaysFromValueOpts(filtered, false)
+			}
+			return
+		}
+		if hasNoEpochHdr {
+			if filtered, isObj := stripJWTVolatileClaimsJSON(decoded); isObj {
+				if filtered != "" {
+					s.addInboundDaysFromValueOpts(filtered, false)
+				}
+				return
+			}
+			s.addInboundDaysFromValueOpts(string(decoded), false)
+			return
+		}
+		s.addInboundDaysFromValueOpts(string(decoded), true)
 	})
 	extractInboundFieldValuesFromText(text, func(fieldName, val string) {
 		s.addInboundFieldValueOnly(fieldName, val)
+		s.addInboundDaysFromValueOpts(val, !hasNoEpochHdr && !isNoEpochInboundFieldName(fieldName))
 	}, func(val string) {
 		s.addInboundAnyValue(val)
 	}, func() {
@@ -3538,7 +3873,11 @@ const (
 // percent-encoded tokens, JWT claims, Pub/Sub push payloads, and nested
 // JSON-in-JSON payloads are captured in one streaming pass.
 func extractKnownTokens(text string, skipTimestamps bool, emit func(tok string)) {
-	extractKnownTokensDepth(text, skipTimestamps, 0, emit, nil)
+	extractKnownTokensDepth(text, skipTimestamps, 0, emit, nil, nil)
+}
+
+func extractKnownTokensWithDecodedPayloads(text string, skipTimestamps bool, emit func(tok string), onDecoded func(dec []byte, isJWT bool)) {
+	extractKnownTokensDepth(text, skipTimestamps, 0, emit, nil, onDecoded)
 }
 
 func extractKnownTokensForMultiWordText(text string, emit func(tok string)) {
@@ -3583,7 +3922,7 @@ func extractKnownTokensForMultiWordText(text string, emit func(tok string)) {
 		if subStart, spanLen := findExtraDateFormSpanInToken(text, start, i); spanLen > 0 {
 			if subStart > start {
 				if pfx := strings.TrimRight(strings.TrimLeft(text[start:subStart], ":"), ":/"); len(pfx) >= 6 && (!isLettersOnlyTextToken(pfx) || mayBeLettersOnlyBase64JSON(pfx)) {
-					emitSingleTokenDepth(pfx, false, 0, emit, nil)
+					emitSingleTokenDepth(pfx, false, 0, emit, nil, nil)
 				}
 			}
 			emit(text[subStart : subStart+spanLen])
@@ -3614,17 +3953,17 @@ func extractKnownTokensForMultiWordText(text string, emit func(tok string)) {
 			emit(text[start:i])
 			continue
 		}
-		emitSingleTokenDepth(tok, false, 0, emit, nil)
+		emitSingleTokenDepth(tok, false, 0, emit, nil, nil)
 		if strings.IndexByte(tok, '%') >= 0 {
 			if decoded, err := url.QueryUnescape(tok); err == nil && decoded != tok {
-				emitSingleTokenDepth(decoded, false, 0, emit, nil)
+				emitSingleTokenDepth(decoded, false, 0, emit, nil, nil)
 			}
 		}
 	}
 }
 
 func extractKnownTokensWithSkippedDates(text string, skipTimestamps bool, emit func(tok string), emitSkippedDate func(tok string)) {
-	extractKnownTokensDepth(text, skipTimestamps, 0, emit, emitSkippedDate)
+	extractKnownTokensDepth(text, skipTimestamps, 0, emit, emitSkippedDate, nil)
 }
 
 func mayBeLettersOnlyBase64JSON(tok string) bool {
@@ -3640,7 +3979,7 @@ func mayBeLettersOnlyBase64JSON(tok string) bool {
 	return false
 }
 
-func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit func(tok string), emitSkippedDate func(tok string)) {
+func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit func(tok string), emitSkippedDate func(tok string), onDecoded func(dec []byte, isJWT bool)) {
 	i := 0
 	n := len(text)
 	for i < n {
@@ -3665,7 +4004,7 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 		if subStart, spanLen := findExtraDateFormSpanInToken(text, start, i); spanLen > 0 {
 			if subStart > start {
 				if pfx := strings.TrimRight(strings.TrimLeft(text[start:subStart], ":"), ":/"); pfx != "" {
-					emitSingleTokenDepth(pfx, skipTimestamps, depth, emit, emitSkippedDate)
+					emitSingleTokenDepth(pfx, skipTimestamps, depth, emit, emitSkippedDate, onDecoded)
 				}
 			}
 			full := text[subStart : subStart+spanLen]
@@ -3694,16 +4033,16 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 			}
 			continue
 		}
-		emitSingleTokenDepth(tok, skipTimestamps, depth, emit, emitSkippedDate)
+		emitSingleTokenDepth(tok, skipTimestamps, depth, emit, emitSkippedDate, onDecoded)
 		if strings.IndexByte(tok, '%') >= 0 {
 			if decoded, err := url.QueryUnescape(tok); err == nil && decoded != tok {
-				emitSingleTokenDepth(decoded, skipTimestamps, depth, emit, emitSkippedDate)
+				emitSingleTokenDepth(decoded, skipTimestamps, depth, emit, emitSkippedDate, onDecoded)
 			}
 		}
 	}
 }
 
-func emitSingleTokenDepth(tok string, skipTimestamps bool, depth int, emit func(tok string), emitSkippedDate func(tok string)) {
+func emitSingleTokenDepth(tok string, skipTimestamps bool, depth int, emit func(tok string), emitSkippedDate func(tok string), onDecoded func(dec []byte, isJWT bool)) {
 	if len(tok) < 6 {
 		if skipTimestamps && emitSkippedDate != nil && len(tok) >= 3 && (isBareCalendarYear(tok) || isEnglishMonthName(tok) || isEnglishWeekdayName(tok)) {
 			emitSkippedDate(tok)
@@ -3728,7 +4067,7 @@ func emitSingleTokenDepth(tok string, skipTimestamps bool, depth int, emit func(
 		scanEmbeddedUUIDs(tok, emit)
 	}
 	if depth == 0 && len(tok) <= maxDecodeInputBytes {
-		decodeJWTOrBase64JSON(tok, skipTimestamps, emit, emitSkippedDate)
+		decodeJWTOrBase64JSON(tok, skipTimestamps, emit, emitSkippedDate, onDecoded)
 	}
 }
 
@@ -3772,14 +4111,17 @@ func scanEmbeddedUUIDs(s string, emit func(tok string)) {
 // middle payload segment (a.b.c) or a base64/base64url token that decodes to
 // a JSON object or array (capped at maxDecodePayloadBytes), and indexes tokens
 // inside the decoded JSON text.
-func decodeJWTOrBase64JSON(tok string, skipTimestamps bool, emit func(tok string), emitSkippedDate func(tok string)) {
+func decodeJWTOrBase64JSON(tok string, skipTimestamps bool, emit func(tok string), emitSkippedDate func(tok string), onDecoded func(dec []byte, isJWT bool)) {
 	// 1. JWT: header.payload.signature (exactly 2 dots).
 	if dot1 := strings.IndexByte(tok, '.'); dot1 >= 4 {
 		rest := tok[dot1+1:]
 		if dot2 := strings.IndexByte(rest, '.'); dot2 >= 4 && strings.IndexByte(rest[dot2+1:], '.') < 0 {
 			payload := rest[:dot2]
 			if dec, ok := decodeBase64SegmentBounded(payload); ok && looksLikeJSONObjectOrArray(dec) && json.Valid(dec) {
-				extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit, emitSkippedDate)
+				if onDecoded != nil {
+					onDecoded(dec, true)
+				}
+				extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit, emitSkippedDate, nil)
 			}
 			return
 		}
@@ -3798,7 +4140,10 @@ func decodeJWTOrBase64JSON(tok string, skipTimestamps bool, emit func(tok string
 		return
 	}
 	if dec, ok := decodeBase64SegmentBounded(tok); ok && looksLikeJSONObjectOrArray(dec) && json.Valid(dec) {
-		extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit, emitSkippedDate)
+		if onDecoded != nil {
+			onDecoded(dec, false)
+		}
+		extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit, emitSkippedDate, nil)
 	}
 }
 

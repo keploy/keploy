@@ -486,9 +486,11 @@ func TestExtraDateForms_BoundariesAndExistingGuards(t *testing.T) {
 		t.Fatal("same-zone NY -1h -> 0h must NOT match")
 	}
 
-	// Closed-list non-day fragments and picture sizes MUST return
-	// VerdictDifferent even without IsKnownValue so outside-to-inside fallback
-	// refuses them instead of serving another size/day/month.
+	// Partial calendar folders (day=, month=, year=, year=/month=) and picture
+	// dimensions (y=1080) are NOT recognized as dates, and MUST stay
+	// VerdictUnclear (never hard-refused as VerdictDifferent) so URL/path
+	// segment judges (HTTP, generic) that split Hive URLs on '/' continue to
+	// serve them on later replay days.
 	for _, pair := range [][2]string{
 		{"y=1080", "y=720"},
 		{"day=25", "day=26"},
@@ -500,8 +502,8 @@ func TestExtraDateForms_BoundariesAndExistingGuards(t *testing.T) {
 		{"w=1920&h=1080", "w=1280&h=720"},
 	} {
 		v, _, reason := MatchValueVerdict(pair[0], pair[1], opts)
-		if v != VerdictDifferent {
-			t.Fatalf("MatchValueVerdict(%q, %q) = (%v, %q), want different", pair[0], pair[1], v, reason)
+		if v != VerdictUnclear {
+			t.Fatalf("MatchValueVerdict(%q, %q) = (%v, %q), want unclear", pair[0], pair[1], v, reason)
 		}
 	}
 
