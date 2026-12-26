@@ -2509,8 +2509,20 @@ func (h *HTTP) matchGiantStrict(
 					schemaMatched: []*models.Mock{origPoolFirst},
 				}, false, nil
 			}
-			pool, rollbackLogin, emitLoginNotice = h.rankLoginHeaderFits(input, live, pool, mockDb, strict)
-			firstFit = pool[0]
+			if len(pool) == 0 {
+				firstFit = nil
+			} else {
+				pool, rollbackLogin, emitLoginNotice = h.rankLoginHeaderFits(input, live, pool, mockDb, strict)
+				if len(pool) == 0 {
+					if rollbackLogin != nil {
+						rollbackLogin()
+						rollbackLogin = nil
+					}
+					firstFit = nil
+				} else {
+					firstFit = pool[0]
+				}
+			}
 		}
 	} else if firstFit != nil {
 		origFirst := firstFit
@@ -2534,9 +2546,13 @@ func (h *HTTP) matchGiantStrict(
 				schemaMatched: []*models.Mock{origFirst},
 			}, false, nil
 		}
-		// Even on exact-value giant fit, reserve the exact login header and
-		// keep the changed-header notice emitter for non-login/host changes.
-		_, rollbackLogin, emitLoginNotice = h.rankLoginHeaderFits(input, live, []*models.Mock{firstFit}, mockDb, strict)
+		if len(kept) == 0 {
+			firstFit = nil
+		} else {
+			// Even on exact-value giant fit, reserve the exact login header and
+			// keep the changed-header notice emitter for non-login/host changes.
+			_, rollbackLogin, emitLoginNotice = h.rankLoginHeaderFits(input, live, []*models.Mock{firstFit}, mockDb, strict)
+		}
 	}
 	if firstFit == nil {
 		phase := models.MatchPhaseStrict

@@ -494,14 +494,20 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
-	fits, wallHeaders, _ := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
-	if len(fits) == 0 && len(wallHeaders) > 0 {
+	fits, _, _ = h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
+	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
 	// Rank by header & login-token equality/pairing BEFORE choosing fewest
 	// newly-learned fields so an exact login-token match needing 2 dynamic
 	// fields is never dropped in favor of a mismatched-token recording needing 1.
 	fits, rollbackHeader, emitHeaderNotice := h.rankHeaderFits(input, live, fits, own, mockDb, n)
+	if len(fits) == 0 {
+		if rollbackHeader != nil {
+			rollbackHeader()
+		}
+		return nil, nil, false, nil
+	}
 	if len(fits) > 1 {
 		topRef := fits[0]
 		topDest := recordedDestination(topRef)
