@@ -573,6 +573,98 @@ func BenchmarkOverlapPlan_Scale5000_50AtATime_PlusOneSpanning(b *testing.B) {
 	})
 }
 
+func runScale5000SpanningBench(b *testing.B, spanMode string) {
+	const (
+		nShort = 5000
+		par    = 50
+	)
+	base := time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)
+	cases := make([]*models.TestCase, 0, nShort+1)
+	mocks := make([]*models.Mock, 0, nShort+1)
+	consumers := make(map[string][]string, nShort+1)
+	kindByName := make(map[string]models.Kind, nShort+1)
+
+	totalSpan := time.Duration(nShort/par+2) * 100 * time.Millisecond
+	tcLong := tmplCase(0, "127.0.0.1:8080", http.MethodPost, "/span", nil, "", recorded(200, nil, "ok", nil))
+	tcLong.Name = "test-span"
+	tcLong.HTTPReq.Timestamp = base
+	tcLong.HTTPResp.Timestamp = base.Add(totalSpan)
+	cases = append(cases, tcLong)
+
+	mLong := recordedHTTPMock("mock-span", "audit.local", "/track", `{"ok":true}`, base.Add(1*time.Millisecond))
+	mLong.Spec.HTTPReq.Method = models.Method("POST")
+	mLong.Spec.HTTPReq.Body = `{"event":"click"}`
+	mocks = append(mocks, mLong)
+	consumers[mLong.Name] = []string{tcLong.Name}
+	kindByName[mLong.Name] = models.HTTP
+
+	for i := 0; i < nShort; i++ {
+		start := base.Add(time.Duration(i*2) * time.Millisecond)
+		end := start.Add(time.Duration(par*2) * time.Millisecond)
+		tc := tmplCase(i+1, "127.0.0.1:8080", http.MethodPost, "/req", nil, "", recorded(200, nil, "ok", nil))
+		tc.HTTPReq.Timestamp = start
+		tc.HTTPResp.Timestamp = end
+		cases = append(cases, tc)
+
+		mk := recordedHTTPMock(fmt.Sprintf("mock-%d", i+1), "audit.local", "/track", `{"ok":true}`, start.Add(time.Duration(par)*time.Millisecond))
+		mk.Spec.HTTPReq.Method = models.Method("POST")
+		mk.Spec.HTTPReq.Body = `{"event":"click"}`
+		mocks = append(mocks, mk)
+		consumers[mk.Name] = []string{tc.Name}
+		kindByName[mk.Name] = models.HTTP
+	}
+
+	var order []*models.TestCase
+	switch spanMode {
+	case "last":
+		order = make([]*models.TestCase, 0, len(cases))
+		order = append(order, cases[1:]...)
+		order = append(order, cases[0])
+	case "never":
+		order = cases[1:]
+	default:
+		order = cases
+	}
+
+	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		wm, worker, _ := r.windowOwnershipOf("scale-overlap", cases, "no-mappings", nil, mocks)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks)
+		p.noteAhead(wm, cases)
+		p.noteWindowOverlaps(cases, mocks)
+		p.order, p.mainPass = passOrder(cases)
+		r.exact = p
+		r.planOverlapCandidates("scale-overlap", cases, nil, true, mocks)
+		results := make([]models.TestResult, len(order))
+		for idx, tc := range order {
+			p.noteOverlapBegin(tc.Name)
+			_ = p.ownedServing(tc.Name)
+			cands := p.concurrentServing(tc.Name)
+			if len(cands) > 0 {
+				p.noteShares(tc.Name, []models.MockState{{Name: cands[0]}}, nil)
+			} else {
+				p.noteShares(tc.Name, nil, nil)
+			}
+			results[idx] = models.TestResult{TestCaseID: tc.Name, Status: models.TestStatusPassed}
+		}
+		_, _ = r.reconcileOverlapUnconsumed("scale-overlap", results, wm, consumers, true, true, nil, kindByName, nil, nil)
+	}
+}
+
+// BenchmarkOverlapPlan_Scale5000_50AtATime_PlusOneSpanningLast measures the
+// spanning test finishing LAST (e.g. deferred SSE stream).
+func BenchmarkOverlapPlan_Scale5000_50AtATime_PlusOneSpanningLast(b *testing.B) {
+	runScale5000SpanningBench(b, "last")
+}
+
+// BenchmarkOverlapPlan_Scale5000_50AtATime_PlusOneSpanningNever measures the
+// spanning test NEVER finishing (e.g. unselected or ignored spanning test).
+func BenchmarkOverlapPlan_Scale5000_50AtATime_PlusOneSpanningNever(b *testing.B) {
+	runScale5000SpanningBench(b, "never")
+}
+
 // TestOverlapPlan_RealMocksYAML_ShippedLoader_100OverlappingCalls writes real
 // mocks.yaml files on disk, loads them through the shipped mockdb
 // IndexTestSetMocks path (LeavePayloadOnDisk slim entries), verifies payloads
