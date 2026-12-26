@@ -1221,6 +1221,14 @@ func TestGenericOutsideRuleA_STOMPChangedWHOAndSubscribeGuards(t *testing.T) {
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveHdr}, mm); err == nil && ok {
 			t.Fatalf("STOMP SEND with changed x-tenant header MUST refuse, got resp=%+v", resp)
 		}
+
+		// WHO object form {"tenant":{"id":"acme_corp"}} -> {"tenant":{"id":"evil_corp"}} (walk B3).
+		recObj := mkSTOMPSend("/queue/digest", "", `{"event":"digest_queued","tenant":{"id":"acme_corp"},"event_id":"11111111-1111-4111-8111-111111111111"}`)
+		liveObj := mkSTOMPSend("/queue/digest", "", `{"event":"digest_queued","tenant":{"id":"evil_corp"},"event_id":"22222222-2222-4222-8222-222222222222"}`)
+		mmObj := setupOutside(t, []*models.Mock{mkSessionText("stomp-who-obj", recObj, "RECEIPT\nreceipt-id:rcpt-1\n\n\x00", recAt)})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveObj}, mmObj); err == nil && ok {
+			t.Fatalf("STOMP SEND with changed tenant.id object MUST refuse, got resp=%+v", resp)
+		}
 	})
 
 	t.Run("raw_json_and_mqtt_changed_who_refused", func(t *testing.T) {
@@ -1291,6 +1299,121 @@ func TestGenericOutsideRuleA_STOMPChangedWHOAndSubscribeGuards(t *testing.T) {
 		mmOne := setupOutside(t, []*models.Mock{mProd})
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSTOMPSub("/queue/settings.ci.read", "sub-1", "rcpt-r4")}, mmOne); err == nil && ok {
 			t.Fatalf("STOMP SUBSCRIBE with changed destination MUST refuse, got resp=%+v", resp)
+		}
+
+		// Selector header guard (Fix-along 3): twovals (eu + ap -> us) MUST refuse;
+		// onlyone (eu -> us) is served.
+		mkSTOMPSubSel := func(sel, rcpt string) []byte {
+			return []byte(fmt.Sprintf("SUBSCRIBE\nid:sub-1\ndestination:/queue/settings.read\nselector:%s\nreceipt:%s\n\n\x00", sel, rcpt))
+		}
+		mSelEU := mkSessionText("stomp-sel-eu", mkSTOMPSubSel("region='eu'", "r1"), "RECEIPT\nreceipt-id:r1\n\n\x00", recAt)
+		mSelAP := mkSessionText("stomp-sel-ap", mkSTOMPSubSel("region='ap'", "r2"), "RECEIPT\nreceipt-id:r2\n\n\x00", recAt.Add(time.Second))
+		mmSelTwo := setupOutside(t, []*models.Mock{mSelEU, mSelAP})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSTOMPSubSel("region='us'", "r3")}, mmSelTwo); err == nil && ok {
+			t.Fatalf("STOMP SUBSCRIBE twovals selector region='us' MUST refuse, got resp=%+v", resp)
+		}
+		mmSelOne := setupOutside(t, []*models.Mock{mSelEU})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSTOMPSubSel("region='us'", "r4")}, mmSelOne); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("STOMP SUBSCRIBE onlyone selector region='us' MUST serve: ok=%v resp=%+v err=%v", ok, resp, err)
+		}
+		// Walk B2: WHO key inside STOMP SUBSCRIBE selector MUST refuse even with only 1 recorded value.
+		mSelTenant := mkSessionText("stomp-sel-ten", mkSTOMPSubSel("tenant = 'acme_corp'", "r1"), "RECEIPT\nreceipt-id:r1\n\n\x00", recAt)
+		mmSelTen := setupOutside(t, []*models.Mock{mSelTenant})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSTOMPSubSel("tenant = 'evil_corp'", "r2")}, mmSelTen); err == nil && ok {
+			t.Fatalf("STOMP SUBSCRIBE WHO selector tenant='evil_corp' MUST refuse, got resp=%+v", resp)
+		}
+	})
+
+	t.Run("mqtt_128b_binary_app_made_who_reordered_list_and_over64_served_but_changed_tenant_refused", func(t *testing.T) {
+		mkMQTTPub := func(topic, payload string) []byte {
+			body := make([]byte, 0, 2+len(topic)+2+len(payload))
+			body = append(body, byte(len(topic)>>8), byte(len(topic)))
+			body = append(body, topic...)
+			body = append(body, 0x00, 0x01)
+			body = append(body, payload...)
+			pkt := []byte{0x32}
+			n := len(body)
+			for {
+				b := byte(n % 128)
+				n /= 128
+				if n > 0 {
+					b |= 0x80
+				}
+				pkt = append(pkt, b)
+				if n == 0 {
+					break
+				}
+			}
+			return append(pkt, body...)
+		}
+		mkBin := func(name string, req []byte, resp string) *models.Mock {
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Name:    name,
+				Kind:    models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt,
+					ResTimestampMock: recAt.Add(time.Millisecond),
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(req)}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: resp}}}},
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+			}
+		}
+		pad := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+		// 1. New pod name in owner (>=128B, called twice beyond 1 recording) -> SERVED.
+		recPod := mkMQTTPub("cluster/heartbeat", fmt.Sprintf(`{"owner":"worker-pod-9c2b1e","pad":%q,"ts":"2026-12-26T10:00:01Z"}`, pad))
+		livePod := mkMQTTPub("cluster/heartbeat", fmt.Sprintf(`{"owner":"worker-pod-7d8f9a","pad":%q,"ts":"2026-12-26T10:01:01Z"}`, pad))
+		mmPod := setupOutside(t, []*models.Mock{mkBin("mqtt-pod", recPod, "PUBACK")})
+		for i := 0; i < 2; i++ {
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{livePod}, mmPod); err != nil || !ok || len(resp) == 0 {
+				t.Fatalf("call %d: MQTT >=128B new pod in owner MUST serve: ok=%v resp=%+v err=%v", i+1, ok, resp, err)
+			}
+		}
+
+		// 2. New UUID in user_id (>=128B) -> SERVED.
+		recUUID := mkMQTTPub("events/audit", fmt.Sprintf(`{"user_id":"11111111-1111-4111-8111-111111111111","pad":%q,"ts":"2026-12-26T10:00:01Z"}`, pad))
+		liveUUID := mkMQTTPub("events/audit", fmt.Sprintf(`{"user_id":"22222222-2222-4222-8222-222222222222","pad":%q,"ts":"2026-12-26T10:01:01Z"}`, pad))
+		mmUUID := setupOutside(t, []*models.Mock{mkBin("mqtt-uuid", recUUID, "PUBACK")})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveUUID}, mmUUID); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("MQTT >=128B new UUID in user_id MUST serve: ok=%v resp=%+v err=%v", ok, resp, err)
+		}
+
+		// 3. Reordered list with WHO fields (>=128B) -> SERVED.
+		recList := mkMQTTPub("events/batch", fmt.Sprintf(`{"items":[{"user_id":1},{"user_id":2}],"pad":%q,"ts":"2026-12-26T10:00:01Z"}`, pad))
+		liveList := mkMQTTPub("events/batch", fmt.Sprintf(`{"items":[{"user_id":2},{"user_id":1}],"pad":%q,"ts":"2026-12-26T10:01:01Z"}`, pad))
+		mmList := setupOutside(t, []*models.Mock{mkBin("mqtt-list", recList, "PUBACK")})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveList}, mmList); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("MQTT >=128B reordered list with WHO fields MUST serve: ok=%v resp=%+v err=%v", ok, resp, err)
+		}
+
+		// 4. Over-64 WHO fields batch (>=14 customers x 5 fields = 70 WHO fields) -> SERVED (truncated = Unclear).
+		var sbRec, sbLive []byte
+		sbRec = append(sbRec, `{"ts":"2026-12-26T10:00:01Z","batch":[`...)
+		sbLive = append(sbLive, `{"ts":"2026-12-26T10:01:01Z","batch":[`...)
+		for i := 0; i < 14; i++ {
+			if i > 0 {
+				sbRec = append(sbRec, ',')
+				sbLive = append(sbLive, ',')
+			}
+			item := fmt.Sprintf(`{"customer_id":"c%d","customer_name":"n%d","email":"u%d@e.com","account_id":"a%d","company":"co%d"}`, i, i, i, i, i)
+			sbRec = append(sbRec, item...)
+			sbLive = append(sbLive, item...)
+		}
+		sbRec = append(sbRec, `]}`...)
+		sbLive = append(sbLive, `]}`...)
+		mm64 := setupOutside(t, []*models.Mock{mkBin("mqtt-64", mkMQTTPub("events/big", string(sbRec)), "PUBACK")})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkMQTTPub("events/big", string(sbLive))}, mm64); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("MQTT >64 WHO fields batch MUST serve: ok=%v resp=%+v err=%v", ok, resp, err)
+		}
+
+		// 5. Changed tenant acme_corp -> evil_corp (>=128B, called beyond recorded count) -> REFUSED.
+		recTen := mkMQTTPub("metrics/cpu", fmt.Sprintf(`{"tenant":"acme_corp","pad":%q,"ts":"2026-12-26T10:00:01Z"}`, pad))
+		liveTen := mkMQTTPub("metrics/cpu", fmt.Sprintf(`{"tenant":"evil_corp","pad":%q,"ts":"2026-12-26T10:01:01Z"}`, pad))
+		mmTen := setupOutside(t, []*models.Mock{mkBin("mqtt-ten", recTen, "PUBACK")})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTen}, mmTen); err == nil && ok {
+			t.Fatalf("MQTT >=128B changed tenant acme_corp->evil_corp MUST refuse, got resp=%+v", resp)
 		}
 	})
 }

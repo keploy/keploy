@@ -389,10 +389,11 @@ func outsideRuleACandidateAllowed(cand *models.Mock, liveRaw []byte, allCands []
 	if outsideRuleAViolatesKnownCustomerGuard(recRaw, liveRaw, baseOpts) {
 		return false
 	}
-	if outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw) {
+	if outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) {
 		return false
 	}
-	if isRead && outsideRuleAViolatesReadFilterOnlyOneGuard(recRaw, liveRaw, allCands, poolCache, baseOpts) {
+	_, isSTOMPSub := parseSTOMPSubscribeFrame(liveRaw)
+	if (isRead || isSTOMPSub) && outsideRuleAViolatesReadFilterOnlyOneGuard(recRaw, liveRaw, allCands, poolCache, baseOpts) {
 		return false
 	}
 	return true
@@ -1473,6 +1474,15 @@ func extractOutsideReadSQLTemplate(raw []byte) string {
 		sql = q.sql
 	} else if cql, ok := extractCQLQueryString(raw); ok {
 		sql = cql
+	} else if sf, ok := parseSTOMPSubscribeFrame(raw); ok {
+		sel := ""
+		for _, h := range sf.headers {
+			if strings.EqualFold(h.name, "selector") {
+				sel = h.val
+				break
+			}
+		}
+		sql = "stomp_sub:" + sf.destination + ":" + sel
 	} else if utf8.Valid(raw) {
 		s := strings.TrimSpace(string(raw))
 		if len(s) > 0 && s[0] != '{' {
@@ -1591,51 +1601,131 @@ func isOutsideWHOKey(name string) bool {
 	return false
 }
 
-func collectJSONWHOFields(v any, prefix string, depth int, out map[string]string) {
-	if depth > 6 || len(out) >= 64 {
-		return
+type outsideWHOEntry struct {
+	field string
+	vals  []string
+}
+
+func isOutsideMaskedWHOVal(s string) bool {
+	u := strings.ToUpper(strings.TrimSpace(s))
+	if u == "" {
+		return false
+	}
+	if strings.Contains(u, "REDACTED") || strings.Contains(u, "MASKED") || u == "***" || u == "****" {
+		return true
+	}
+	if len(u) >= 3 && strings.Trim(u, "*") == "" {
+		return true
+	}
+	return false
+}
+
+func addOutsideWHOVal(out map[string]*outsideWHOEntry, path, field, val string, count *int) bool {
+	if *count >= 64 {
+		return true
+	}
+	*count++
+	e := out[path]
+	if e == nil {
+		e = &outsideWHOEntry{field: field}
+		out[path] = e
+	}
+	e.vals = append(e.vals, val)
+	return false
+}
+
+func isOutsideWHOChildKey(name string) bool {
+	switch normalizeOutsideWHOKey(name) {
+	case "id", "name", "slug", "key", "code", "email":
+		return true
+	}
+	return false
+}
+
+func collectJSONWHOFields(v any, prefix string, parentIsWHO bool, depth int, out map[string]*outsideWHOEntry, count *int) bool {
+	if depth > 6 || *count >= 64 {
+		return true
 	}
 	switch container := v.(type) {
 	case map[string]any:
-		for k, val := range container {
-			if len(out) >= 64 {
-				return
+		keys := make([]string, 0, len(container))
+		for k := range container {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if *count >= 64 {
+				return true
 			}
-			normK := normalizeOutsideWHOKey(k)
-			path := normK
+			val := container[k]
+			exactK := strings.ToLower(strings.TrimSpace(k))
+			path := exactK
 			if prefix != "" {
-				path = prefix + "." + normK
+				path = prefix + "." + exactK
+			}
+			keyIsWHO := isOutsideWHOKey(k)
+			effWHO := keyIsWHO || (parentIsWHO && isOutsideWHOChildKey(k))
+			fieldName := k
+			if !keyIsWHO && parentIsWHO {
+				fieldName = path
 			}
 			switch tv := val.(type) {
 			case map[string]any, []any:
-				collectJSONWHOFields(tv, path, depth+1, out)
+				if collectJSONWHOFields(tv, path, keyIsWHO, depth+1, out, count) {
+					return true
+				}
 			case string:
-				if isOutsideWHOKey(k) {
-					out["json:"+path] = strings.TrimSpace(tv)
+				if effWHO {
+					if addOutsideWHOVal(out, "json:"+path, fieldName, strings.TrimSpace(tv), count) {
+						return true
+					}
 				}
 			case json.Number:
-				if isOutsideWHOKey(k) {
-					out["json:"+path] = strings.TrimSpace(tv.String())
+				if effWHO {
+					if addOutsideWHOVal(out, "json:"+path, fieldName, strings.TrimSpace(tv.String()), count) {
+						return true
+					}
 				}
 			case bool:
-				if isOutsideWHOKey(k) {
-					out["json:"+path] = strconv.FormatBool(tv)
+				if effWHO {
+					if addOutsideWHOVal(out, "json:"+path, fieldName, strconv.FormatBool(tv), count) {
+						return true
+					}
 				}
 			}
 		}
 	case []any:
-		limit := len(container)
-		if limit > 16 {
-			limit = 16
+		if len(container) > 16 {
+			return true
 		}
-		for i := 0; i < limit && len(out) < 64; i++ {
-			collectJSONWHOFields(container[i], prefix+"["+strconv.Itoa(i)+"]", depth+1, out)
+		arrPath := prefix + "[]"
+		for i := 0; i < len(container); i++ {
+			if collectJSONWHOFields(container[i], arrPath, parentIsWHO, depth+1, out, count) {
+				return true
+			}
 		}
 	}
+	return false
 }
 
-func extractOutsideWHOFields(raw []byte) map[string]string {
-	out := map[string]string{}
+var stompSelectorEQRe = regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_.-]*)\s*=\s*'([^']*)'`)
+
+func collectSTOMPSelectorWHO(sel string, out map[string]*outsideWHOEntry, count *int) bool {
+	for _, m := range stompSelectorEQRe.FindAllStringSubmatch(sel, -1) {
+		k, v := strings.TrimSpace(m[1]), strings.TrimSpace(m[2])
+		if isOutsideWHOKey(k) {
+			if addOutsideWHOVal(out, "sel:"+strings.ToLower(k), k, v, count) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractOutsideWHOFields(raw []byte) (map[string]*outsideWHOEntry, bool) {
+	out := map[string]*outsideWHOEntry{}
+	count := 0
+	truncated := false
 	addJSON := func(body []byte) {
 		if !utf8.Valid(body) {
 			return
@@ -1648,7 +1738,9 @@ func extractOutsideWHOFields(raw []byte) map[string]string {
 		dec.UseNumber()
 		var parsed any
 		if dec.Decode(&parsed) == nil {
-			collectJSONWHOFields(parsed, "", 0, out)
+			if collectJSONWHOFields(parsed, "", false, 0, out, &count) {
+				truncated = true
+			}
 		}
 	}
 	if sf, ok := parseSTOMPSendFrame(raw); ok {
@@ -1658,11 +1750,16 @@ func extractOutsideWHOFields(raw []byte) map[string]string {
 				continue
 			}
 			if isOutsideWHOKey(h.name) {
-				out["hdr:"+normalizeOutsideWHOKey(h.name)] = strings.TrimSpace(h.val)
+				if addOutsideWHOVal(out, "hdr:"+strings.ToLower(strings.TrimSpace(h.name)), h.name, strings.TrimSpace(h.val), &count) {
+					truncated = true
+					break
+				}
 			}
 		}
-		addJSON(sf.body)
-		return out
+		if !truncated {
+			addJSON(sf.body)
+		}
+		return out, truncated
 	}
 	if sf, ok := parseSTOMPSubscribeFrame(raw); ok {
 		for _, h := range sf.headers {
@@ -1670,47 +1767,138 @@ func extractOutsideWHOFields(raw []byte) map[string]string {
 				strings.EqualFold(h.name, "ack") || strings.EqualFold(h.name, "destination") {
 				continue
 			}
+			if strings.EqualFold(h.name, "selector") {
+				if collectSTOMPSelectorWHO(h.val, out, &count) {
+					truncated = true
+					break
+				}
+				continue
+			}
 			if isOutsideWHOKey(h.name) {
-				out["hdr:"+normalizeOutsideWHOKey(h.name)] = strings.TrimSpace(h.val)
+				if addOutsideWHOVal(out, "hdr:"+strings.ToLower(strings.TrimSpace(h.name)), h.name, strings.TrimSpace(h.val), &count) {
+					truncated = true
+					break
+				}
 			}
 		}
-		return out
+		return out, truncated
 	}
 	if pkt, ok := parseMQTTPublishPacket(stripTrailingMQTTPingReq(raw)); ok {
 		addJSON(pkt.payload)
-		return out
+		return out, truncated
 	}
 	addJSON(raw)
-	return out
+	return out, truncated
+}
+
+func outsideWHOValuesDiffer(field string, recVals, liveVals []string, baseOpts dynamicval.Options) bool {
+	// Filter empty values and drop exact matches as multisets so reordered
+	// arrays (e.g. [{"user_id":1},{"user_id":2}] vs [{"user_id":2},{"user_id":1}])
+	// compare equal without false refusal.
+	recCounts := make(map[string]int, len(recVals))
+	recNonEmpty := 0
+	for _, rv := range recVals {
+		if rv == "" {
+			continue
+		}
+		recCounts[rv]++
+		recNonEmpty++
+	}
+	var remLive []string
+	liveNonEmpty := 0
+	for _, lv := range liveVals {
+		if lv == "" {
+			continue
+		}
+		liveNonEmpty++
+		if recCounts[lv] > 0 {
+			recCounts[lv]--
+		} else {
+			remLive = append(remLive, lv)
+		}
+	}
+	var remRec []string
+	for _, rv := range recVals {
+		if rv == "" {
+			continue
+		}
+		if recCounts[rv] > 0 {
+			recCounts[rv]--
+			remRec = append(remRec, rv)
+		}
+	}
+	if len(remLive) == 0 && len(remRec) == 0 {
+		return false
+	}
+	// Missing or added WHO key on one side.
+	if recNonEmpty == 0 || liveNonEmpty == 0 || len(remLive) != len(remRec) {
+		return true
+	}
+	// Pair remaining unequal values; refuse ONLY when dynamicval judges a pair
+	// VerdictDifferent (never refusing app-made UUIDs/pods, masked values, or
+	// UNCLEAR values).
+	used := make([]bool, len(remRec))
+	for _, lv := range remLive {
+		if isOutsideMaskedWHOVal(lv) {
+			continue
+		}
+		matchedNonDiff := false
+		for j, rv := range remRec {
+			if used[j] {
+				continue
+			}
+			if isOutsideMaskedWHOVal(rv) {
+				used[j] = true
+				matchedNonDiff = true
+				break
+			}
+			v, _, _ := dynamicval.MatchFieldValueVerdict(field, rv, lv, baseOpts)
+			if v != dynamicval.VerdictDifferent {
+				used[j] = true
+				matchedNonDiff = true
+				break
+			}
+		}
+		if !matchedNonDiff {
+			return true
+		}
+	}
+	return false
 }
 
 // outsideRuleAViolatesChangedWHOGuard refuses outside-every-test calls when
 // a WHO identity field (tenant, customer, user, account, org, etc.) in a
-// structured payload or STOMP header differs from the recorded candidate,
-// even when the live value does not appear in any other recording.
-func outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw []byte) bool {
+// structured payload or STOMP header is added/dropped or judged VerdictDifferent
+// by dynamicval, even when the live value does not appear in another recording.
+// App-made/UNCLEAR values (UUIDs, pod names), masked values, reordered arrays,
+// and truncated scans (>64 WHO fields or >16 array elements) are never refused.
+func outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw []byte, baseOpts dynamicval.Options) bool {
 	if isGenericOutsideHandshakeOrLogin(liveRaw) || isGenericOutsideHandshakeOrLogin(recRaw) {
 		return false
 	}
-	recWHO := extractOutsideWHOFields(recRaw)
-	liveWHO := extractOutsideWHOFields(liveRaw)
+	recWHO, recTrunc := extractOutsideWHOFields(recRaw)
+	liveWHO, liveTrunc := extractOutsideWHOFields(liveRaw)
+	if recTrunc || liveTrunc {
+		return false
+	}
 	if len(recWHO) == 0 && len(liveWHO) == 0 {
 		return false
 	}
-	for k, lv := range liveWHO {
-		if lv == "" {
-			continue
+	for k, le := range liveWHO {
+		re := recWHO[k]
+		var recVals []string
+		if re != nil {
+			recVals = re.vals
 		}
-		rv, ok := recWHO[k]
-		if !ok || rv == "" || rv != lv {
+		if outsideWHOValuesDiffer(le.field, recVals, le.vals, baseOpts) {
 			return true
 		}
 	}
-	for k, rv := range recWHO {
-		if rv == "" {
+	for k, re := range recWHO {
+		if _, ok := liveWHO[k]; ok {
 			continue
 		}
-		if lv, ok := liveWHO[k]; !ok || lv == "" || lv != rv {
+		if outsideWHOValuesDiffer(re.field, re.vals, nil, baseOpts) {
 			return true
 		}
 	}
