@@ -14,8 +14,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-	"go.uber.org/zap/zaptest/observer"
 )
 
 func mkMQTTQoS1Publish(topic, payload string, pktID uint16) []byte {
