@@ -25,11 +25,11 @@ func (db loadedStubMockDB) GetUnFilteredMocks(context.Context, string, time.Time
 	return db.unfiltered, nil
 }
 
-// TestMockReplayArmsExactMatchingWithoutAlteringRunner verifies that keploy
-// mock replay hands the recorded set to the agent with ExactMatching enabled so
-// every parser enforces strict matching, while keeping the mock runner's
-// lifecycle and unmapped-set handling unchanged.
-func TestMockReplayArmsExactMatchingWithoutAlteringRunner(t *testing.T) {
+// TestMockReplayWithoutProvenSwitchDoesNotArmExactMatching verifies that when
+// the proven switch is off, keploy mock replay stages the recorded pool without
+// arming ExactMatching or an exactView, preserving released matching behaviour.
+func TestMockReplayWithoutProvenSwitchDoesNotArmExactMatching(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
 	instr := newInstr(t, agentUpFromSetup, false, models.AppError{})
 	db := loadedStubMockDB{
 		filtered: []*models.Mock{
@@ -51,6 +51,6 @@ func TestMockReplayArmsExactMatchingWithoutAlteringRunner(t *testing.T) {
 	staged := append([]models.MockFilterParams(nil), instr.stagedParams...)
 	instr.mu.Unlock()
 	require.Len(t, staged, 1, "UpdateMockParams must be called once to arm the pool")
-	require.True(t, staged[0].ExactMatching, "mock replay must arm ExactMatching on the proxy store")
+	require.False(t, staged[0].ExactMatching, "mock replay without proven switch must not arm ExactMatching")
 	require.Nil(t, staged[0].Exact, "mock replay must not install a single-worker exactView")
 }
