@@ -534,7 +534,7 @@ func TestLegacyNoLifetimeLateHTTPAndMySQLCallsGetExactOwnAnswer(t *testing.T) {
 			exact:           newExactPlan(mappings, nil, []*models.Mock{tok, own}),
 			instrumentation: servesConcurrentInstr{serves: true},
 		}
-		r.planOmittedTestCandidates("test-set-0", []*models.TestCase{t2}, mappings, nil, false, nil, []*models.Mock{tok, own})
+		r.planOmittedTestCandidates("test-set-0", []*models.TestCase{t2}, mappings, nil, false, nil, nil, []*models.Mock{tok, own})
 		if len(r.exact.legacyUntaggedCands) != 0 {
 			t.Fatalf("default mode must stage legacy orphan once via worker, not per-test Concurrent: legacyUntaggedCands=%v", r.exact.legacyUntaggedCands)
 		}

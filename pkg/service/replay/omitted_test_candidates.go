@@ -40,7 +40,9 @@ func (r *Replayer) planOmittedTestCandidates(
 	if r.exact == nil || slices.Contains(recordedWith, models.RecordedWithS12Routing) {
 		return
 	}
-	r.planLegacyImplicitSessionWorker(excluded, stored...)
+	if len(stored) >= 2 {
+		r.planLegacyImplicitSessionWorker(excluded, stored[1])
+	}
 	if !r.agentServesConcurrent() {
 		return
 	}
@@ -204,6 +206,9 @@ func isLegacyImplicitSessionMock(mk *models.Mock) bool {
 	if mk == nil || mk.Name == "" || mk.StatesLifetime() || mk.TestModeInfo.IsFiltered {
 		return false
 	}
+	if models.PlaceOf(mk).IsZero() {
+		return false
+	}
 	if mk.OutsideTestScopes() || mk.IsAsync() || models.WindowBound(mk.Kind) ||
 		models.IsMessageDelivery(mk) || models.IsCarryOver(mk) || models.IsAnswerPlaced(mk) {
 		return false
@@ -234,36 +239,34 @@ func isLegacyImplicitSessionMock(mk *models.Mock) bool {
 // KEPLOY_PROVEN=1 are completely unchanged.
 func (r *Replayer) planLegacyImplicitSessionWorker(
 	excluded map[string]bool,
-	stored ...[]*models.Mock,
+	unfiltered []*models.Mock,
 ) {
-	if r == nil || r.exact == nil || provenswitch.On() {
+	if r == nil || r.exact == nil || provenswitch.On() || len(unfiltered) == 0 {
 		return
 	}
-	seen := make(map[string]bool)
+	seen := make(map[string]bool, len(unfiltered))
 	var entries []models.MockEntry
 	var legacySet map[string]bool
-	for _, list := range stored {
-		for _, mk := range list {
-			if mk == nil || mk.Name == "" || seen[mk.Name] {
-				continue
-			}
-			seen[mk.Name] = true
-			if excluded[mk.Name] || r.exact.answerPlaced[mk.Name] || !isLegacyImplicitSessionMock(mk) {
-				continue
-			}
-			if legacySet == nil {
-				legacySet = make(map[string]bool)
-			}
-			legacySet[mk.Name] = true
-			if r.exact.isWorker(mk.Name) {
-				continue
-			}
-			entries = append(entries, models.MockEntry{
-				Name:     mk.Name,
-				Kind:     string(mk.Kind),
-				Optional: true,
-			})
+	for _, mk := range unfiltered {
+		if mk == nil || mk.Name == "" || seen[mk.Name] {
+			continue
 		}
+		seen[mk.Name] = true
+		if excluded[mk.Name] || r.exact.answerPlaced[mk.Name] || !isLegacyImplicitSessionMock(mk) {
+			continue
+		}
+		if legacySet == nil {
+			legacySet = make(map[string]bool)
+		}
+		legacySet[mk.Name] = true
+		if r.exact.isWorker(mk.Name) {
+			continue
+		}
+		entries = append(entries, models.MockEntry{
+			Name:     mk.Name,
+			Kind:     string(mk.Kind),
+			Optional: true,
+		})
 	}
 	if len(legacySet) == 0 {
 		return
