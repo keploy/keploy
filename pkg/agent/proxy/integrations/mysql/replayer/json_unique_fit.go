@@ -2803,6 +2803,7 @@ func pickExcusedMySQLMockWithOpts(
 		needKnownPairScan := hasLiveMaskedPair || tablePairMem.HasAny()
 
 		evalCands := promoteMySQLLongTextCandsWithOpts(cands, req, sqlText, -1, baseOpts, false)
+		callComputeOverlap := mysqlCallShouldComputeFieldOverlap(gate, mysqlCandsHaveReqBodyNoise(evalCands))
 		var rcLookup mysqlRandomCodeLookup
 		if isWrite {
 			rcLookup = newMySQLWriteRandomCodeLookup(mockDb, req, sqlText, evalCands)
@@ -2865,7 +2866,7 @@ func pickExcusedMySQLMockWithOpts(
 			}
 			litMatch := isLiteralMaskedCandidate(req, m, sqlText, gate)
 			km, kc, diffTbl := scoreKnownPair(m)
-			candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, -1, baseOpts, v, &tracker, evaluated, mysqlShouldComputeFieldOverlap(gate, m))
+			candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, -1, baseOpts, v, &tracker, evaluated, callComputeOverlap)
 			clockRankDone := liveDateSlots == 0 || tracker.strictClockDates > 0 || tracker.sameMonthDates > 0 || len(evalCands) > 32 || (liveReqDateSlots > 0 && candRank.knownReqDateEqual >= liveReqDateSlots)
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch v {
@@ -2966,7 +2967,7 @@ func pickExcusedMySQLMockWithOpts(
 						firstLitUnclearPath = uPath
 						firstLitUnclearReason = uReason
 						unclearDatesSatisfied := !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
-						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
+						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !candRank.overlapScorable && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
 							firstLitApp == nil && firstAppMinted == nil && firstUnclear == nil &&
 							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
 							return mysqlExcusedPick{
@@ -3000,7 +3001,7 @@ func pickExcusedMySQLMockWithOpts(
 						unclearPath = uPath
 						unclearReason = uReason
 						unclearDatesSatisfied := !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
-						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
+						if !isOutsideWrite && kc == 0 && unclearDatesSatisfied && !candRank.overlapScorable && !needKnownPairScan && (!tablePairMem.HasAny() || !diffTbl) &&
 							firstLitApp == nil && firstAppMinted == nil && firstLitUnclear == nil &&
 							len(evalCands) >= 5 && mysqlNoLaterExactInCands(evalCands, evalCands[candIdx+1:], req, sqlText, m, baseOpts, isWrite && !isOutsideCand) {
 							return mysqlExcusedPick{
@@ -3359,6 +3360,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 		needKnownPairScan := hasLiveMaskedPair || tablePairMem.HasAny()
 
 		evalCands := promoteMySQLLongTextCandsWithOpts(cands, req, liveSQL, -1, baseOpts, false)
+		callComputeOverlap := mysqlCallShouldComputeFieldOverlap(gate, mysqlCandsHaveReqBodyNoise(evalCands))
 		var rcLookup mysqlRandomCodeLookup
 		if liveSQL != "" && !sqlIsReadOnly(liveSQL) {
 			rcLookup = newMySQLWriteRandomCodeLookup(mockDb, req, liveSQL, evalCands)
@@ -3442,7 +3444,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 			measuredOnly := overall == dynamicval.VerdictUnclear && tracker.onlyMeasured()
 			litMatch := isLiteralMaskedCandidate(req, m, liveSQL, gate)
 			km, kc := scoreKnownPair(m, tablePairs)
-			candRank := mysqlBuildCandRank(mockDb, req, m, liveSQL, -1, baseOpts, overall, &tracker, evaluated, mysqlShouldComputeFieldOverlap(gate, m))
+			candRank := mysqlBuildCandRank(mockDb, req, m, liveSQL, -1, baseOpts, overall, &tracker, evaluated, callComputeOverlap)
 			clockRankDone := liveDateSlots == 0 || tracker.strictClockDates > 0 || tracker.sameMonthDates > 0 || len(evalCands) > 32 || (liveReqDateSlots > 0 && candRank.knownReqDateEqual >= liveReqDateSlots)
 			datesSatisfied := !candRank.served && candRank.unclear == 0 && candRank.knownReqDateEqual >= liveReqDateSlots && clockRankDone
 			switch overall {

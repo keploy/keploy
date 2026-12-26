@@ -2020,6 +2020,7 @@ type mysqlCandRank struct {
 	weekPeriodFallback bool
 	equalNonDateLeaves int
 	sameFieldOverlap   int
+	overlapScorable    bool
 	served             bool
 	orderIdx           int
 }
@@ -2253,9 +2254,9 @@ func mysqlCandidateEqualAndDateStats(
 	liveStatementParams int,
 	baseOpts dynamicval.Options,
 	computeOverlap bool,
-) (knownReqDateEqual int, equalNonDateLeaves int, sameFieldOverlap int) {
+) (knownReqDateEqual int, equalNonDateLeaves int, sameFieldOverlap int, overlapScorable bool) {
 	if m == nil || req.Header == nil || len(m.Spec.MySQLRequests) == 0 {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = m.Spec.ReqTimestampMock
@@ -2268,7 +2269,7 @@ func mysqlCandidateEqualAndDateStats(
 		}
 		liveShape := extractQueryShape(liveSQL)
 		if liveShape == nil || !liveShape.ok {
-			return 0, 0, 0
+			return 0, 0, 0, false
 		}
 		var expQ *mysql.QueryPacket
 		for j := range m.Spec.MySQLRequests {
@@ -2278,11 +2279,11 @@ func mysqlCandidateEqualAndDateStats(
 			}
 		}
 		if expQ == nil {
-			return 0, 0, 0
+			return 0, 0, 0, false
 		}
 		recShape := extractQueryShape(sqlStatementIdentity(expQ.Query))
 		if recShape == nil || !recShape.ok || len(recShape.literals) != len(liveShape.literals) {
-			return 0, 0, 0
+			return 0, 0, 0, false
 		}
 		fnames := extractSQLValueFieldNames(liveSQL)
 		for k := range liveShape.literals {
@@ -2318,6 +2319,9 @@ func mysqlCandidateEqualAndDateStats(
 				if computeOverlap && !jsonEq && !integrations.IsOutsideTest(mockDb) && len(recShape.literals[k]) <= 65536 && len(liveShape.literals[k]) <= 65536 &&
 					!mysqlValueLooksLikeClockDateOrTime(liveShape.literals[k]) && !mysqlValueLooksLikeClockDateOrTime(recShape.literals[k]) &&
 					!isMySQLMeasuredEqualLeaf(colName, liveShape.literals[k]) && !isMySQLMeasuredEqualLeaf(colName, recShape.literals[k]) {
+					if autoLearnHasWordDelimiter(strings.TrimSpace(recShape.literals[k])) || autoLearnHasWordDelimiter(strings.TrimSpace(liveShape.literals[k])) {
+						overlapScorable = true
+					}
 					sameFieldOverlap += autoLearnPairOverlapScore(recShape.literals[k], liveShape.literals[k])
 				}
 			}
@@ -2325,7 +2329,7 @@ func mysqlCandidateEqualAndDateStats(
 	case comStmtExecute:
 		actExec, _ := req.Message.(*mysql.StmtExecutePacket)
 		if actExec == nil {
-			return 0, 0, 0
+			return 0, 0, 0, false
 		}
 		liveParams := executeOwnParameters(actExec, liveStatementParams)
 		var expExec *mysql.StmtExecutePacket
@@ -2336,11 +2340,11 @@ func mysqlCandidateEqualAndDateStats(
 			}
 		}
 		if expExec == nil {
-			return 0, 0, 0
+			return 0, 0, 0, false
 		}
 		recParams := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, len(liveParams))]
 		if len(recParams) != len(liveParams) {
-			return 0, 0, 0
+			return 0, 0, 0, false
 		}
 		fnames := extractSQLValueFieldNames(liveSQL)
 		for k := range liveParams {
@@ -2375,6 +2379,9 @@ func mysqlCandidateEqualAndDateStats(
 						!isMySQLMeasuredEqualLeaf(colName, ls) && !isMySQLMeasuredEqualLeaf(colName, rs) {
 						rsDec := autoLearnDisplayString(autoLearnDecodeWireString(rs))
 						lsDec := autoLearnDisplayString(autoLearnDecodeWireString(ls))
+						if autoLearnHasWordDelimiter(strings.TrimSpace(rsDec)) || autoLearnHasWordDelimiter(strings.TrimSpace(lsDec)) {
+							overlapScorable = true
+						}
 						sameFieldOverlap += autoLearnPairOverlapScore(rsDec, lsDec)
 					}
 				}
@@ -2383,20 +2390,30 @@ func mysqlCandidateEqualAndDateStats(
 			}
 		}
 	}
-	return knownReqDateEqual, equalNonDateLeaves, sameFieldOverlap
+	return knownReqDateEqual, equalNonDateLeaves, sameFieldOverlap, overlapScorable
 }
 
-// mysqlShouldComputeFieldOverlap reports whether sameFieldOverlap should break
-// ranking ties for candidate m. Unmarked recordings in default replay keep
+func mysqlCandsHaveReqBodyNoise(cands []*models.Mock) bool {
+	for _, m := range cands {
+		if m != nil && len(m.Spec.ReqBodyNoise) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// mysqlCallShouldComputeFieldOverlap decides once per call whether
+// sameFieldOverlap should break ranking ties symmetrically across all
+// candidates of a statement. Unmarked statements in default replay keep
 // sameFieldOverlap disabled so recorded order is never overridden by
-// coincidental word overlap, while --mock-noise-detection and marked recordings
-// (including post-learning afteropt replay) use non-measured word/JSON overlap
-// to avoid swapping customers in reversed order.
-func mysqlShouldComputeFieldOverlap(gate *strictGate, m *models.Mock) bool {
-	if gate != nil && gate.engine != nil && gate.engine.DetectionEnabled() {
+// coincidental word overlap, while --mock-noise-detection and statements
+// carrying learned or user body-noise marks use non-measured word/JSON
+// overlap to avoid swapping customers in reversed order.
+func mysqlCallShouldComputeFieldOverlap(gate *strictGate, anyReqBodyNoise bool) bool {
+	if anyReqBodyNoise {
 		return true
 	}
-	if m != nil && len(m.Spec.ReqBodyNoise) > 0 {
+	if gate != nil && gate.engine != nil && gate.engine.DetectionEnabled() {
 		return true
 	}
 	if gate != nil && (len(gate.userBodyNoise) > 0 || len(gate.shapeNoise()) > 0) {
@@ -2436,7 +2453,7 @@ func mysqlBuildCandRank(
 	if diffLeaves == 0 {
 		diffLeaves = mysqlCountDifferingSlots(req, m, liveSQL, liveStatementParams)
 	}
-	knownReqDateEq, eqNonDate, sfOverlap := mysqlCandidateEqualAndDateStats(mockDb, req, m, liveSQL, liveStatementParams, baseOpts, computeOverlap)
+	knownReqDateEq, eqNonDate, sfOverlap, scorable := mysqlCandidateEqualAndDateStats(mockDb, req, m, liveSQL, liveStatementParams, baseOpts, computeOverlap)
 	alreadyServed := m != nil && isMySQLMockServedInReplay(mockDb, m.Name)
 	return mysqlCandRank{
 		unclear:            u,
@@ -2447,6 +2464,7 @@ func mysqlBuildCandRank(
 		weekPeriodFallback: weekOnly,
 		equalNonDateLeaves: eqNonDate,
 		sameFieldOverlap:   sfOverlap,
+		overlapScorable:    scorable,
 		served:             alreadyServed,
 		orderIdx:           orderIdx,
 	}
@@ -2536,7 +2554,7 @@ func mysqlBuildNoiseAdmittedRank(
 	orderIdx int,
 ) mysqlCandRank {
 	diffs := mysqlCountDifferingSlots(req, m, liveSQL, liveStatementParams)
-	knownReqDateEq, eqNonDate, sfOverlap := mysqlCandidateEqualAndDateStats(mockDb, req, m, liveSQL, liveStatementParams, baseOpts, true)
+	knownReqDateEq, eqNonDate, sfOverlap, scorable := mysqlCandidateEqualAndDateStats(mockDb, req, m, liveSQL, liveStatementParams, baseOpts, true)
 	alreadyServed := m != nil && isMySQLMockServedInReplay(mockDb, m.Name)
 	return mysqlCandRank{
 		unclear:            (1 << 19) + diffs,
@@ -2544,6 +2562,7 @@ func mysqlBuildNoiseAdmittedRank(
 		knownReqDateEqual:  knownReqDateEq,
 		equalNonDateLeaves: eqNonDate,
 		sameFieldOverlap:   sfOverlap,
+		overlapScorable:    scorable,
 		served:             alreadyServed,
 		orderIdx:           orderIdx,
 	}

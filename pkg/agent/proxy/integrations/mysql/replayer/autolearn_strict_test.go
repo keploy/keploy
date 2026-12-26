@@ -3256,3 +3256,80 @@ func TestMySQL_MeasuredJSONMemberPreservesRecordedOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestMySQLAutoLearn_MarkedOverlapNoEarlyReturnOnWarmIndexOrFiveCands(t *testing.T) {
+	t0 := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	winStart := t0.Add(-time.Second)
+	winEnd := t0.Add(time.Minute)
+	defaultEng := replayer.NoiseEngineForTest(false, false)
+
+	t.Run("five_marked_customers_bob_first_inline", func(t *testing.T) {
+		names := []string{"alice", "bob", "carol", "david", "frank"}
+		mocks := make([]*models.Mock, 0, len(names))
+		for i, name := range names {
+			q := fmt.Sprintf("INSERT INTO notes(msg) VALUES ('Report for %s, run %d')", name, 4711+i)
+			m := mkAutoLearnQueryMock(fmt.Sprintf("m-5cust-%s", name), q, uint64(101+i), t0.Add(time.Duration(i)*time.Second))
+			m.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+			mocks = append(mocks, m)
+		}
+		mm := makeFilledExactMySQLManager(t, "tc-5cust-marked", mocks, mocks, winStart, winEnd)
+
+		// Bob asks first with a new run number: must get bob (102), never alice (101).
+		reqBob, dctxBob := mkAutoLearnQueryLive("INSERT INTO notes(msg) VALUES ('Report for bob, run 9999')")
+		respBob, okBob, missBob, errBob := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), reqBob, mm, dctxBob, defaultEng)
+		if errBob != nil || !okBob {
+			t.Fatalf("5-customer bob call must be served (ok=%v err=%v miss=%s)", okBob, errBob, missBob)
+		}
+		if got := okRowsOf(respBob); got != 102 {
+			t.Fatalf("5-customer marked bob-first got id=%d, want 102 (bob, not alice 101)", got)
+		}
+	})
+
+	t.Run("two_marked_customers_warm_index_32_other_calls_bob_first_inline", func(t *testing.T) {
+		mocks := make([]*models.Mock, 0, 35)
+		// Seed 32 other recordings in the same test so the own-test index threshold (>=32) is met.
+		for i := 0; i < 32; i++ {
+			q := fmt.Sprintf("INSERT INTO audit_pad(req_id) VALUES ('11111111-1111-4111-8111-%012d')", i+1)
+			mocks = append(mocks, mkAutoLearnQueryMock(fmt.Sprintf("m-pad-%d", i+1), q, uint64(1000+i), t0.Add(time.Duration(i)*time.Millisecond)))
+		}
+		mAlice := mkAutoLearnQueryMock("m-warm-alice", "INSERT INTO notes(msg) VALUES ('Report for alice, run 4711')", 11, t0.Add(time.Second))
+		mAlice.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mBob := mkAutoLearnQueryMock("m-warm-bob", "INSERT INTO notes(msg) VALUES ('Report for bob, run 4712')", 22, t0.Add(2*time.Second))
+		mBob.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mocks = append(mocks, mAlice, mBob)
+
+		mm := makeFilledExactMySQLManager(t, "tc-warm-idx-marked", mocks, mocks, winStart, winEnd)
+
+		// Trigger index build via a drifted UUID call first.
+		warmReq, warmDctx := mkAutoLearnQueryLive("INSERT INTO audit_pad(req_id) VALUES ('99999999-9999-4999-8999-000000000001')")
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), warmReq, mm, warmDctx, defaultEng); err != nil || !ok {
+			t.Fatalf("warm-up drifted call must be served (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+
+		// Now bob asks first on the warm index: must get bob (22), never alice (11).
+		reqBob, dctxBob := mkAutoLearnQueryLive("INSERT INTO notes(msg) VALUES ('Report for bob, run 9999')")
+		respBob, okBob, missBob, errBob := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), reqBob, mm, dctxBob, defaultEng)
+		if errBob != nil || !okBob {
+			t.Fatalf("warm-index bob call must be served (ok=%v err=%v miss=%s)", okBob, errBob, missBob)
+		}
+		if got := okRowsOf(respBob); got != 22 {
+			t.Fatalf("warm-index marked bob-first got id=%d, want 22 (bob, not alice 11)", got)
+		}
+	})
+
+	t.Run("asymmetric_unmarked_earlier_vs_marked_later_symmetric_overlap", func(t *testing.T) {
+		mEarlier := mkAutoLearnQueryMock("m-asym-unmarked", "INSERT INTO audit_text(msg) VALUES ('Daily report for Saturday')", 31, t0)
+		mLater := mkAutoLearnQueryMock("m-asym-marked", "INSERT INTO audit_text(msg) VALUES ('Export 8f3a91c2 for Acme ready')", 42, t0.Add(time.Second))
+		mLater.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+		mm := makeFilledExactMySQLManager(t, "tc-asym-overlap", []*models.Mock{mEarlier, mLater}, []*models.Mock{mEarlier, mLater}, winStart, winEnd)
+
+		req, dctx := mkAutoLearnQueryLive("INSERT INTO audit_text(msg) VALUES ('Daily report for Monday')")
+		resp, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req, mm, dctx, defaultEng)
+		if err != nil || !ok {
+			t.Fatalf("asymmetric overlap call must be served (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+		if got := okRowsOf(resp); got != 31 {
+			t.Fatalf("asymmetric unmarked vs marked got id=%d, want 31 (Daily report for Saturday, not marked Export 42)", got)
+		}
+	})
+}

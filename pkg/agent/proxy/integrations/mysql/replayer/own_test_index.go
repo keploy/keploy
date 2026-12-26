@@ -1859,14 +1859,14 @@ func tryMySQLOwnTestIndexFastPath(
 		if orderPos < 0 {
 			orderPos = 1 << 29
 		}
-		candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, liveStatementParams, baseOpts, v, &tracker, orderPos, mysqlShouldComputeFieldOverlap(gate, m))
+		candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, liveStatementParams, baseOpts, v, &tracker, orderPos, mysqlCallShouldComputeFieldOverlap(gate, bucket.hasReqBodyNoise))
 		betterCand := bestFallback == nil ||
 			authRank < bestFallbackRank ||
 			(authRank == bestFallbackRank && candRank.betterThan(bestFallbackCandRank))
 		allowPromotedEarly := !fromLongText || liveDateSlots == 0 || len(longTextCands) == 1
 		unclearEarlyOK := false
 		if v == dynamicval.VerdictUnclear && bestFallback == nil && allowPromotedEarly && pos >= 0 && !candRank.served &&
-			candRank.knownReqDateEqual >= liveReqDateSlots {
+			!candRank.overlapScorable && candRank.knownReqDateEqual >= liveReqDateSlots {
 			idx.mu.Lock()
 			unclearEarlyOK = bucket.noLaterExactForDifferingSlotsLocked(req, sqlText, liveStatementParams, m, pos, startIdx, baseOpts, isWriteCmd)
 			idx.mu.Unlock()
