@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	httpInt "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
@@ -26,8 +27,9 @@ import (
 // matching with zero mocked matcher logic.
 type realExactHTTPInstr struct {
 	*prInstr
-	mm        *proxyPkg.MockManager
-	serves    bool
+	mm              *proxyPkg.MockManager
+	serves          bool
+	enableColdCache bool
 	stored    bool
 	allByName map[string]*models.Mock
 	poolNames []string
@@ -86,6 +88,35 @@ func (a *realExactHTTPInstr) StoreMocks(ctx context.Context, filtered, unfiltere
 		}
 		return nil
 	})
+	if a.enableColdCache {
+		a.mm.SetColdCacheSource(func(kind models.Kind, keys []string, visit func(coreAgent.ColdCacheEntry) bool) error {
+			want := make(map[string]bool, len(keys))
+			for _, k := range keys {
+				if k != "" {
+					want[k] = true
+				}
+			}
+			for _, m := range allRecorded {
+				if m.Kind != kind {
+					continue
+				}
+				rk, ok := models.ReadThroughRequestKey(m)
+				if !ok || !want[rk] {
+					continue
+				}
+				cp := m.DeepCopy()
+				if !visit(coreAgent.ColdCacheEntry{
+					Name:       cp.Name,
+					RecordedAt: cp.Spec.ReqTimestampMock,
+					Key:        rk,
+					Load:       func() (*models.Mock, error) { return cp, nil },
+				}) {
+					break
+				}
+			}
+			return nil
+		})
+	}
 	a.mm.SetFilteredMocks(filtered)
 	a.mm.SetUnFilteredMocks(unfiltered)
 	return nil
@@ -110,8 +141,8 @@ func (a *realExactHTTPInstr) UpdateMockParams(ctx context.Context, p models.Mock
 			a.mu.Lock()
 			a.poolNames = append([]string(nil), ex.Pool...)
 			a.mu.Unlock()
+			var bootWorker []string
 			if len(ex.Worker) > 0 {
-				var bootWorker []string
 				for _, e := range ex.Worker {
 					if e.Name != "" && e.Place == "" {
 						bootWorker = append(bootWorker, e.Name)
@@ -120,6 +151,9 @@ func (a *realExactHTTPInstr) UpdateMockParams(ctx context.Context, p models.Mock
 				if len(bootWorker) > 0 {
 					a.mm.ServeExactWorker(bootWorker)
 				}
+			}
+			if a.enableColdCache {
+				a.mm.SetColdCacheOwners(ex.Owners, ex.Order, bootWorker, false)
 			}
 			a.mm.ServeExactPool(models.PoolKeyNone, append([]string(nil), ex.Pool...))
 		case ex.Test != "":

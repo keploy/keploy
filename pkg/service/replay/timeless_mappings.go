@@ -32,7 +32,7 @@ func (r *Replayer) assignTimelessMocksFromFile(
 				continue
 			}
 			wm := models.NewWindowedMock(mk)
-			if !wm.TestMock || !wm.At.IsZero() {
+			if !wm.TestMock || !wm.At.IsZero() || !wm.Place.IsZero() {
 				continue
 			}
 			if timelessByName == nil {
@@ -57,11 +57,11 @@ func (r *Replayer) assignTimelessMocksFromFile(
 	if servingMappings == nil {
 		servingMappings = make(map[string][]models.MockEntry)
 	}
-	claimed := make(map[string]bool, len(timelessByName))
+	windowOwned := make(map[string]bool, len(timelessByName))
 	for _, entries := range servingMappings {
 		for _, e := range entries {
 			if e.Name != "" {
-				claimed[e.Name] = true
+				windowOwned[e.Name] = true
 			}
 		}
 	}
@@ -96,7 +96,7 @@ func (r *Replayer) assignTimelessMocksFromFile(
 		fileEntries := fileMappings[tcID]
 		hasNew := false
 		for _, e := range fileEntries {
-			if e.Name != "" && timelessByName[e.Name] != nil && !inWorker[e.Name] && !claimed[e.Name] {
+			if e.Name != "" && timelessByName[e.Name] != nil && !inWorker[e.Name] && !windowOwned[e.Name] {
 				hasNew = true
 				break
 			}
@@ -125,14 +125,13 @@ func (r *Replayer) assignTimelessMocksFromFile(
 				emitted[fe.Name] = true
 				continue
 			}
-			if mk := timelessByName[fe.Name]; mk != nil && !inWorker[fe.Name] && !claimed[fe.Name] {
+			if mk := timelessByName[fe.Name]; mk != nil && !inWorker[fe.Name] && !windowOwned[fe.Name] {
 				entry := fe
 				if entry.Kind == "" {
 					entry.Kind = string(mk.Kind)
 				}
 				merged = append(merged, entry)
 				emitted[fe.Name] = true
-				claimed[fe.Name] = true
 				addedForTest++
 			}
 		}
@@ -202,7 +201,7 @@ func promoteTimelessStartupToWorker(
 			}
 			seen[mk.Name] = true
 			wm := models.NewWindowedMock(mk)
-			if !wm.TestMock || !wm.At.IsZero() {
+			if !wm.TestMock || !wm.At.IsZero() || !wm.Place.IsZero() || mk.IsAsync() || mk.DeclaredSessionCall() {
 				continue
 			}
 			workerScope = append(workerScope, models.MockEntry{
@@ -218,26 +217,32 @@ func promoteTimelessStartupToWorker(
 
 // planTimelessPoolCandidates attaches unowned data-plane recordings without
 // timestamps as non-required in-order candidates (models.ExactServing.Concurrent)
-// when ownership came from windows and ALL data-plane recordings of the set
-// lack timestamps. When mappings.yaml lists non-empty entries for some tests
-// (e.g. a source: keploy test file that omitted a test that failed on an
-// earlier run), only tests without non-empty file entries receive the unowned
-// pool candidates, while listed tests keep their exact file-assigned mocks.
-// When only some recordings lack timestamps and no mappings.yaml assigns them,
-// those recordings stay outside every test while timed ones stay on windows.
+// when ALL data-plane recordings of the set lack timestamps (unless recorded
+// with s12 routing where mappings.yaml is authoritative). When mappings.yaml
+// lists non-empty entries for some tests (under any source: keploy test,
+// keploy record, or omitted source), only tests without non-empty mapped
+// entries receive the unowned pool candidates, while listed tests keep their
+// exact mapped mocks. When only some recordings lack timestamps and no
+// mappings.yaml assigns them, those recordings stay outside every test while
+// timed ones stay on windows.
 func (r *Replayer) planTimelessPoolCandidates(
 	testSetID string,
 	excluded map[string]bool,
 	fromWindows bool,
+	recordedWith []string,
+	servingMappings map[string][]models.MockEntry,
 	fileMappings map[string][]models.MockEntry,
 	skipped []models.WindowedMock,
 	stored ...[]*models.Mock,
 ) {
-	if r.exact == nil || !fromWindows || !r.agentServesConcurrent() {
+	if r.exact == nil || !r.agentServesConcurrent() {
+		return
+	}
+	if !fromWindows && slices.Contains(recordedWith, models.RecordedWithS12Routing) {
 		return
 	}
 	for _, w := range skipped {
-		if w.TestMock && !w.At.IsZero() {
+		if w.TestMock && (!w.At.IsZero() || !w.Place.IsZero()) {
 			return
 		}
 	}
@@ -267,9 +272,10 @@ func (r *Replayer) planTimelessPoolCandidates(
 			if !wm.TestMock {
 				continue
 			}
-			if !wm.At.IsZero() {
-				// At least one data-plane recording has a timestamp; partial
-				// timeless recordings without mappings.yaml stay outside tests.
+			if !wm.At.IsZero() || !wm.Place.IsZero() {
+				// At least one data-plane recording has a timestamp or answer
+				// placement; partial timeless recordings without mappings.yaml
+				// stay outside tests.
 				return
 			}
 			if !poolSet[mk.Name] || excluded[mk.Name] || wm.Idle {
@@ -295,16 +301,18 @@ func (r *Replayer) planTimelessPoolCandidates(
 		names[i] = c.name
 	}
 	var excludedTests map[string]bool
-	if len(fileMappings) > 0 {
-		for tcID, entries := range fileMappings {
+	markMapped := func(m map[string][]models.MockEntry) {
+		for tcID, entries := range m {
 			if tcID != "" && len(entries) > 0 {
 				if excludedTests == nil {
-					excludedTests = make(map[string]bool, len(fileMappings))
+					excludedTests = make(map[string]bool, len(m))
 				}
 				excludedTests[tcID] = true
 			}
 		}
 	}
+	markMapped(fileMappings)
+	markMapped(servingMappings)
 	r.exact.timelessCands = names
 	r.exact.timelessExcludedTests = excludedTests
 	r.exact.ownsTestMocks = true
