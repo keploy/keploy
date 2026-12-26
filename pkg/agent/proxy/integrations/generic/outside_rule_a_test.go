@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"math/rand"
 	"sync/atomic"
 	"testing"
@@ -1121,4 +1122,175 @@ func TestGeneric_CrossTestColdCacheClickHouseTDSLogin7AndBolt(t *testing.T) {
 	if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{chT2Live}, mmBoot); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "BOOT_CH_PLANS" {
 		t.Fatalf("(b) spent startup ClickHouse SELECT (MetadataLifetimePerTest) repeated in T2 MUST serve: ok=%v resp=%+v err=%v", ok, resp, err)
 	}
+}
+
+func TestGenericOutsideRuleA_STOMPChangedWHOAndSubscribeGuards(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	mkSTOMPSend := func(dest, hdrs, body string) []byte {
+		return []byte(fmt.Sprintf("SEND\ndestination:%s\nreceipt:rcpt-1\n%scontent-length:%d\n\n%s\x00", dest, hdrs, len(body), body))
+	}
+	mkSTOMPSub := func(dest, id, rcpt string) []byte {
+		return []byte(fmt.Sprintf("SUBSCRIBE\nid:%s\ndestination:%s\nreceipt:%s\n\n\x00", id, dest, rcpt))
+	}
+	mkSessionText := func(name string, req []byte, resp string, at time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.GENERIC,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type": "config",
+				},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+				GenericRequests: []models.Payload{
+					{
+						Origin:  models.FromClient,
+						Message: []models.OutputBinary{{Type: models.String, Data: string(req)}},
+					},
+				},
+				GenericResponses: []models.Payload{
+					{
+						Origin:  models.FromServer,
+						Message: []models.OutputBinary{{Type: models.String, Data: resp}},
+					},
+				},
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime: models.LifetimeSession,
+			},
+		}
+	}
+	setupOutside := func(t *testing.T, mocks []*models.Mock) *proxy.MockManager {
+		t.Helper()
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return recAt.Add(time.Minute), true })
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range mocks {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recAt.Add(time.Hour))
+		names := make([]string, 0, len(mocks))
+		for _, m := range mocks {
+			names = append(names, m.Name)
+		}
+		mm.ServeExactPool(models.PoolKeyNone, names)
+		return mm
+	}
+
+	t.Run("stomp_send_changed_who_refused_and_dyn_same_served", func(t *testing.T) {
+		rec1 := mkSTOMPSend("/queue/metrics", "", `{"metric":"cpu","tenant":"acme_corp","event_id":"11111111-1111-4111-8111-111111111111","ts":"2026-12-26T10:00:01.000000Z"}`)
+		rec2 := mkSTOMPSend("/queue/metrics", "", `{"metric":"cpu","tenant":"acme_corp","event_id":"22222222-2222-4222-8222-222222222222","ts":"2026-12-26T10:00:02.000000Z"}`)
+		m1 := mkSessionText("stomp-m1", rec1, "RECEIPT\nreceipt-id:rcpt-1\n\n\x00", recAt)
+		m2 := mkSessionText("stomp-m2", rec2, "RECEIPT\nreceipt-id:rcpt-1\n\n\x00", recAt.Add(time.Second))
+		mm := setupOutside(t, []*models.Mock{m1, m2})
+
+		// Changed WHO field (tenant=evil_corp, not known from any recording) MUST be refused.
+		liveEvil := mkSTOMPSend("/queue/metrics", "", `{"metric":"cpu","tenant":"evil_corp","event_id":"33333333-3333-4333-8333-333333333333","ts":"2026-12-26T10:01:01.000000Z"}`)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveEvil}, mm); err == nil && ok {
+			t.Fatalf("STOMP SEND outside test with changed tenant (evil_corp) MUST refuse, got resp=%+v", resp)
+		}
+
+		// Control (dyn_same): same tenant=acme_corp with fresh UUID & timestamp MUST still serve.
+		liveSame := mkSTOMPSend("/queue/metrics", "", `{"metric":"cpu","tenant":"acme_corp","event_id":"44444444-4444-4444-8444-444444444444","ts":"2026-12-26T10:01:02.000000Z"}`)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveSame}, mm); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("STOMP SEND dyn_same outside test MUST serve: ok=%v resp=%+v err=%v", ok, resp, err)
+		}
+	})
+
+	t.Run("stomp_send_nested_who_and_header_who_refused", func(t *testing.T) {
+		recNested := mkSTOMPSend("/queue/events", "x-tenant:acme_corp\n", `{"meta":{"customer_id":"cust_alpha","account_id":"acct_1"},"event_id":"11111111-1111-4111-8111-111111111111"}`)
+		m := mkSessionText("stomp-nested", recNested, "RECEIPT\nreceipt-id:rcpt-1\n\n\x00", recAt)
+		mm := setupOutside(t, []*models.Mock{m})
+
+		liveCust := mkSTOMPSend("/queue/events", "x-tenant:acme_corp\n", `{"meta":{"customer_id":"cust_beta","account_id":"acct_1"},"event_id":"22222222-2222-4222-8222-222222222222"}`)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveCust}, mm); err == nil && ok {
+			t.Fatalf("STOMP SEND with changed nested customer_id MUST refuse, got resp=%+v", resp)
+		}
+
+		liveHdr := mkSTOMPSend("/queue/events", "x-tenant:evil_corp\n", `{"meta":{"customer_id":"cust_alpha","account_id":"acct_1"},"event_id":"33333333-3333-4333-8333-333333333333"}`)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveHdr}, mm); err == nil && ok {
+			t.Fatalf("STOMP SEND with changed x-tenant header MUST refuse, got resp=%+v", resp)
+		}
+	})
+
+	t.Run("raw_json_and_mqtt_changed_who_refused", func(t *testing.T) {
+		recJSON := []byte(`{"op":"sync","table":"metrics","tenant":"acme_corp","event_id":"11111111-1111-4111-8111-111111111111"}`)
+		liveJSON := []byte(`{"op":"sync","table":"metrics","tenant":"evil_corp","event_id":"22222222-2222-4222-8222-222222222222"}`)
+		mm := setupOutside(t, []*models.Mock{mkSessionText("json-who", recJSON, "OK", recAt)})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveJSON}, mm); err == nil && ok {
+			t.Fatalf("raw JSON outside write with changed tenant MUST refuse, got resp=%+v", resp)
+		}
+
+		mkMQTTPub := func(topic, payload string) []byte {
+			body := make([]byte, 0, 2+len(topic)+2+len(payload))
+			body = append(body, byte(len(topic)>>8), byte(len(topic)))
+			body = append(body, topic...)
+			body = append(body, 0x00, 0x01) // QoS 1 pktID
+			body = append(body, payload...)
+			pkt := []byte{0x32}
+			n := len(body)
+			for {
+				b := byte(n % 128)
+				n /= 128
+				if n > 0 {
+					b |= 0x80
+				}
+				pkt = append(pkt, b)
+				if n == 0 {
+					break
+				}
+			}
+			return append(pkt, body...)
+		}
+		mkSessionBinLocal := func(name string, req []byte, resp string, at time.Time) *models.Mock {
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Name:    name,
+				Kind:    models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: at,
+					ResTimestampMock: at.Add(time.Millisecond),
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(req)}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: resp}}}},
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+			}
+		}
+		mMQTT := mkSessionBinLocal("mqtt-who", mkMQTTPub("metrics/cpu", `{"tenant":"acme_corp","event_id":"11111111-1111-4111-8111-111111111111"}`), "PUBACK", recAt)
+		mmMQTT := setupOutside(t, []*models.Mock{mMQTT})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkMQTTPub("metrics/cpu", `{"tenant":"evil_corp","event_id":"22222222-2222-4222-8222-222222222222"}`)}, mmMQTT); err == nil && ok {
+			t.Fatalf("MQTT PUBLISH outside write with changed tenant MUST refuse, got resp=%+v", resp)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkMQTTPub("metrics/cpu", `{"tenant":"acme_corp","event_id":"33333333-3333-4333-8333-333333333333"}`)}, mmMQTT); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("MQTT PUBLISH dyn_same outside write MUST serve: ok=%v resp=%+v err=%v", ok, resp, err)
+		}
+	})
+
+	t.Run("stomp_subscribe_changed_destination_refused_and_same_served", func(t *testing.T) {
+		mProd := mkSessionText("stomp-sub-prod", mkSTOMPSub("/queue/settings.prod.read", "sub-1", "rcpt-r1"), "RECEIPT\nreceipt-id:rcpt-r1\n\n\x00", recAt)
+		mStage := mkSessionText("stomp-sub-stage", mkSTOMPSub("/queue/settings.stage.read", "sub-1", "rcpt-r2"), "RECEIPT\nreceipt-id:rcpt-r2\n\n\x00", recAt.Add(time.Second))
+		mmTwo := setupOutside(t, []*models.Mock{mProd, mStage})
+
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSTOMPSub("/queue/settings.ci.read", "sub-1", "rcpt-r3")}, mmTwo); err == nil && ok {
+			t.Fatalf("STOMP SUBSCRIBE twovals with changed destination MUST refuse, got resp=%+v", resp)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSTOMPSub("/queue/settings.prod.read", "sub-1", "rcpt-r99")}, mmTwo); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("STOMP SUBSCRIBE same destination with new receipt MUST serve: ok=%v resp=%+v err=%v", ok, resp, err)
+		}
+
+		mmOne := setupOutside(t, []*models.Mock{mProd})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkSTOMPSub("/queue/settings.ci.read", "sub-1", "rcpt-r4")}, mmOne); err == nil && ok {
+			t.Fatalf("STOMP SUBSCRIBE with changed destination MUST refuse, got resp=%+v", resp)
+		}
+	})
 }

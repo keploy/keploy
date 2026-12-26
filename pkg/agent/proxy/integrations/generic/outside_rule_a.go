@@ -389,6 +389,9 @@ func outsideRuleACandidateAllowed(cand *models.Mock, liveRaw []byte, allCands []
 	if outsideRuleAViolatesKnownCustomerGuard(recRaw, liveRaw, baseOpts) {
 		return false
 	}
+	if outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw) {
+		return false
+	}
 	if isRead && outsideRuleAViolatesReadFilterOnlyOneGuard(recRaw, liveRaw, allCands, poolCache, baseOpts) {
 		return false
 	}
@@ -625,6 +628,17 @@ func extractOutsideGuardValues(raw []byte) map[string]struct{} {
 		}
 		if utf8.Valid(sf.body) {
 			extractText(string(sf.body))
+		}
+		return out
+	}
+	if sf, ok := parseSTOMPSubscribeFrame(raw); ok {
+		for _, seg := range strings.Split(sf.destination, "/") {
+			addVal(seg)
+		}
+		for _, h := range sf.headers {
+			if !strings.EqualFold(h.name, "receipt") && !strings.EqualFold(h.name, "id") && !strings.EqualFold(h.name, "ack") {
+				addVal(h.val)
+			}
 		}
 		return out
 	}
@@ -947,6 +961,13 @@ func extractOutsideTarget(raw []byte) (outsideTarget, bool) {
 			targets: []string{cleanRawOutsideTargetName(sf.destination)},
 		}, true
 	}
+	if sf, ok := parseSTOMPSubscribeFrame(raw); ok {
+		return outsideTarget{
+			kind:    "stomp_sub",
+			verb:    "subscribe",
+			targets: []string{cleanRawOutsideTargetName(sf.destination)},
+		}, true
+	}
 	if msgs, ok := parseBoltPackStreamMessages(raw); ok && len(msgs) > 0 {
 		for _, m := range msgs {
 			if m.tag == 0x10 && len(m.fields) > 0 {
@@ -1259,6 +1280,12 @@ func extractOutsideReadFilterSlots(raw []byte) []outsideReadFilterSlot {
 		}
 	} else if cql, ok := extractCQLQueryString(raw); ok {
 		extractSQLQuotes(cql)
+	} else if sf, ok := parseSTOMPSubscribeFrame(raw); ok {
+		for _, h := range sf.headers {
+			if strings.EqualFold(h.name, "selector") && strings.TrimSpace(h.val) != "" {
+				extractSQLQuotes(h.val)
+			}
+		}
 	} else if utf8.Valid(raw) {
 		s := strings.TrimSpace(string(raw))
 		if len(s) > 0 && s[0] == '{' {
@@ -1458,4 +1485,234 @@ func extractOutsideReadSQLTemplate(raw []byte) string {
 	cleaned := stripSQLCommentsPreserveQuotedIdents(sql, true)
 	masked := maskOutsideTargetName(strings.Join(strings.Fields(cleaned), " "))
 	return ruleAYearMonthRe.ReplaceAllString(masked, "${1}<ym>${2}")
+}
+
+type stompSubscribeFrame struct {
+	destination string
+	headers     []stompHeaderPair
+}
+
+func parseSTOMPSubscribeFrame(raw []byte) (stompSubscribeFrame, bool) {
+	for len(raw) > 0 && (raw[0] == '\n' || raw[0] == '\r') {
+		raw = raw[1:]
+	}
+	var rest []byte
+	switch {
+	case bytes.HasPrefix(raw, []byte("SUBSCRIBE\n")):
+		rest = raw[10:]
+	case bytes.HasPrefix(raw, []byte("SUBSCRIBE\r\n")):
+		rest = raw[11:]
+	default:
+		return stompSubscribeFrame{}, false
+	}
+	hdrBytes, afterSep, sepOK := splitSTOMPHeaderBody(rest)
+	if !sepOK {
+		return stompSubscribeFrame{}, false
+	}
+	nul := bytes.IndexByte(afterSep, 0x00)
+	if nul != 0 {
+		return stompSubscribeFrame{}, false
+	}
+	for _, b := range afterSep[1:] {
+		if b != '\n' && b != '\r' {
+			return stompSubscribeFrame{}, false
+		}
+	}
+	var hdrs []stompHeaderPair
+	dest := ""
+	for len(hdrBytes) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(hdrBytes, '\n'); nl >= 0 {
+			line = hdrBytes[:nl]
+			hdrBytes = hdrBytes[nl+1:]
+		} else {
+			line = hdrBytes
+			hdrBytes = nil
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
+			continue
+		}
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 {
+			return stompSubscribeFrame{}, false
+		}
+		name := string(line[:colon])
+		val := string(line[colon+1:])
+		if strings.EqualFold(name, "destination") && dest == "" {
+			dest = val
+		}
+		hdrs = append(hdrs, stompHeaderPair{name: name, val: val})
+	}
+	if dest == "" {
+		return stompSubscribeFrame{}, false
+	}
+	return stompSubscribeFrame{destination: dest, headers: hdrs}, true
+}
+
+func normalizeOutsideWHOKey(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if strings.HasPrefix(lower, "x-") || strings.HasPrefix(lower, "x_") {
+		lower = lower[2:]
+	}
+	var b strings.Builder
+	b.Grow(len(lower))
+	for i := 0; i < len(lower); i++ {
+		c := lower[i]
+		if c == '-' || c == '_' || c == '.' || c == ' ' {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func isOutsideWHOKey(name string) bool {
+	switch normalizeOutsideWHOKey(name) {
+	case "tenant", "tenantid", "tenantname", "tenantslug", "tenantkey",
+		"customer", "customerid", "customername", "customerslug",
+		"user", "userid", "username", "useremail", "userslug",
+		"account", "accountid", "accountname", "accountnumber",
+		"org", "orgid", "orgname", "organization", "organizationid", "organizationname",
+		"owner", "ownerid", "ownername",
+		"workspace", "workspaceid", "workspacename",
+		"company", "companyid", "companyname",
+		"merchant", "merchantid", "merchantname",
+		"subscriber", "subscriberid",
+		"member", "memberid",
+		"team", "teamid",
+		"actor", "actorid",
+		"principal", "principalid",
+		"email", "emailaddress":
+		return true
+	}
+	return false
+}
+
+func collectJSONWHOFields(v any, prefix string, depth int, out map[string]string) {
+	if depth > 6 || len(out) >= 64 {
+		return
+	}
+	switch container := v.(type) {
+	case map[string]any:
+		for k, val := range container {
+			if len(out) >= 64 {
+				return
+			}
+			normK := normalizeOutsideWHOKey(k)
+			path := normK
+			if prefix != "" {
+				path = prefix + "." + normK
+			}
+			switch tv := val.(type) {
+			case map[string]any, []any:
+				collectJSONWHOFields(tv, path, depth+1, out)
+			case string:
+				if isOutsideWHOKey(k) {
+					out["json:"+path] = strings.TrimSpace(tv)
+				}
+			case json.Number:
+				if isOutsideWHOKey(k) {
+					out["json:"+path] = strings.TrimSpace(tv.String())
+				}
+			case bool:
+				if isOutsideWHOKey(k) {
+					out["json:"+path] = strconv.FormatBool(tv)
+				}
+			}
+		}
+	case []any:
+		limit := len(container)
+		if limit > 16 {
+			limit = 16
+		}
+		for i := 0; i < limit && len(out) < 64; i++ {
+			collectJSONWHOFields(container[i], prefix+"["+strconv.Itoa(i)+"]", depth+1, out)
+		}
+	}
+}
+
+func extractOutsideWHOFields(raw []byte) map[string]string {
+	out := map[string]string{}
+	addJSON := func(body []byte) {
+		if !utf8.Valid(body) {
+			return
+		}
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) < 2 || (trimmed[0] != '{' && trimmed[0] != '[') {
+			return
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var parsed any
+		if dec.Decode(&parsed) == nil {
+			collectJSONWHOFields(parsed, "", 0, out)
+		}
+	}
+	if sf, ok := parseSTOMPSendFrame(raw); ok {
+		for _, h := range sf.headers {
+			if strings.EqualFold(h.name, "receipt") || strings.EqualFold(h.name, "content-type") ||
+				strings.EqualFold(h.name, "content-length") || strings.EqualFold(h.name, "destination") {
+				continue
+			}
+			if isOutsideWHOKey(h.name) {
+				out["hdr:"+normalizeOutsideWHOKey(h.name)] = strings.TrimSpace(h.val)
+			}
+		}
+		addJSON(sf.body)
+		return out
+	}
+	if sf, ok := parseSTOMPSubscribeFrame(raw); ok {
+		for _, h := range sf.headers {
+			if strings.EqualFold(h.name, "receipt") || strings.EqualFold(h.name, "id") ||
+				strings.EqualFold(h.name, "ack") || strings.EqualFold(h.name, "destination") {
+				continue
+			}
+			if isOutsideWHOKey(h.name) {
+				out["hdr:"+normalizeOutsideWHOKey(h.name)] = strings.TrimSpace(h.val)
+			}
+		}
+		return out
+	}
+	if pkt, ok := parseMQTTPublishPacket(stripTrailingMQTTPingReq(raw)); ok {
+		addJSON(pkt.payload)
+		return out
+	}
+	addJSON(raw)
+	return out
+}
+
+// outsideRuleAViolatesChangedWHOGuard refuses outside-every-test calls when
+// a WHO identity field (tenant, customer, user, account, org, etc.) in a
+// structured payload or STOMP header differs from the recorded candidate,
+// even when the live value does not appear in any other recording.
+func outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw []byte) bool {
+	if isGenericOutsideHandshakeOrLogin(liveRaw) || isGenericOutsideHandshakeOrLogin(recRaw) {
+		return false
+	}
+	recWHO := extractOutsideWHOFields(recRaw)
+	liveWHO := extractOutsideWHOFields(liveRaw)
+	if len(recWHO) == 0 && len(liveWHO) == 0 {
+		return false
+	}
+	for k, lv := range liveWHO {
+		if lv == "" {
+			continue
+		}
+		rv, ok := recWHO[k]
+		if !ok || rv == "" || rv != lv {
+			return true
+		}
+	}
+	for k, rv := range recWHO {
+		if rv == "" {
+			continue
+		}
+		if lv, ok := liveWHO[k]; !ok || lv == "" || lv != rv {
+			return true
+		}
+	}
+	return false
 }
