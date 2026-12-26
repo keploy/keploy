@@ -634,7 +634,9 @@ func TestMySQLStrictMatching_ReadRepeatAuth_TwoRecordedLoginsOneLiveLogin(t *tes
 		q := "INSERT INTO audit_log (msg) VALUES ('boot')"
 		mApp := mkTestMySQLQueryMock(t, "p30-w-app", q, "w-app", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
 		mPG := mkTestMySQLQueryMock(t, "p30-w-pg", q, "w-pg", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "postgres"}, nil)
-		mm := makeExactTestMySQLManager(t, "p30-write", []*models.Mock{mApp, mPG}, nil, []*models.Mock{mApp, mPG}, winStart, winEnd, base.Add(time.Minute))
+		mSeed := mkTestMySQLQueryMock(t, "p30-w-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		mm := makeExactTestMySQLManager(t, "p30-write", []*models.Mock{mSeed, mApp, mPG}, nil, []*models.Mock{mSeed, mApp, mPG}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mm, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		pgCtx := &wire.DecodeContext{Database: "shop", Username: "postgres"}
 
 		r1, ok1, _, err1 := replayer.MatchForTest(ctx, logger, liveQueryReq(q), mm, pgCtx)
@@ -642,30 +644,41 @@ func TestMySQLStrictMatching_ReadRepeatAuth_TwoRecordedLoginsOneLiveLogin(t *tes
 			t.Fatalf("write call 1 as postgres = (%q, %v, %v), want w-pg", okInfo(r1), ok1, err1)
 		}
 		r2, ok2, _, err2 := replayer.MatchForTest(ctx, logger, liveQueryReq(q), mm, pgCtx)
-		if err2 != nil || ok2 {
-			t.Fatalf("write call 2 as postgres = (%q, %v, %v), want REFUSED (never serve another known user's recording)", okInfo(r2), ok2, err2)
+		if err2 != nil || !ok2 || okInfo(r2) != "w-app" {
+			t.Fatalf("write call 2 as postgres = (%q, %v, %v), want w-app (unproven user diff serves open test's own write with notice)", okInfo(r2), ok2, err2)
 		}
 		r3, ok3, _, err3 := replayer.MatchForTest(ctx, logger, liveQueryReq(q), mm, pgCtx)
 		if err3 != nil || ok3 {
 			t.Fatalf("write call 3 as postgres = (%q, %v, %v), want REFUSED", okInfo(r3), ok3, err3)
 		}
-		_ = logs
+		userNoticeCount := 0
+		for _, ent := range logs.All() {
+			if strings.Contains(ent.Message, "login user differs") || strings.Contains(ent.Message, "renamed user") {
+				userNoticeCount++
+			}
+		}
+		if userNoticeCount != 1 {
+			t.Fatalf("expected 1 user rename/fallback notice, got %d (entries=%v)", userNoticeCount, logs.All())
+		}
 	})
 
 	t.Run("read_twice_as_postgres_with_app_user_unused_returns_own_repeat", func(t *testing.T) {
 		q := "SELECT role FROM current_user_info WHERE id = 1"
 		mApp := mkTestMySQLQueryMock(t, "p30-r-app", q, "rows-app-user", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
 		mPG := mkTestMySQLQueryMock(t, "p30-r-pg", q, "rows-postgres", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "postgres"}, nil)
-		mm := makeExactTestMySQLManager(t, "p30-read", []*models.Mock{mApp, mPG}, nil, []*models.Mock{mApp, mPG}, winStart, winEnd, base.Add(time.Minute))
+		mSeed := mkTestMySQLQueryMock(t, "p30-r-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		mm := makeExactTestMySQLManager(t, "p30-read", []*models.Mock{mSeed, mApp, mPG}, nil, []*models.Mock{mSeed, mApp, mPG}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mm, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		pgCtx := &wire.DecodeContext{Database: "shop", Username: "postgres"}
 
 		r1, ok1, _, err1 := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q), mm, pgCtx)
 		if err1 != nil || !ok1 || okInfo(r1) != "rows-postgres" {
 			t.Fatalf("read call 1 as postgres = (%q, %v, %v), want rows-postgres", okInfo(r1), ok1, err1)
 		}
+		// Unproven user diff serves open test's remaining unused own recording before repeat.
 		r2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q), mm, pgCtx)
-		if err2 != nil || !ok2 || okInfo(r2) != "rows-postgres" {
-			t.Fatalf("read call 2 as postgres = (%q, %v, %v), want own repeat rows-postgres (never app_user's rows)", okInfo(r2), ok2, err2)
+		if err2 != nil || !ok2 || okInfo(r2) != "rows-app-user" {
+			t.Fatalf("read call 2 as postgres = (%q, %v, %v), want rows-app-user (unproven user diff serves unused own recording)", okInfo(r2), ok2, err2)
 		}
 	})
 }
@@ -790,20 +803,23 @@ func TestMySQLStrictMatching_AuthRankAndExtractHints(t *testing.T) {
 
 		// Case B: 2 known logins ("app_user", "postgres") + Unknown recorded as
 		// [Unknown, app_user, postgres], live write as "postgres" 3 times ->
-		// order MUST be postgres (0), Unknown (1), and call 3 REFUSED (never
-		// serve another known user's recording when postgres is in the recording).
+		// order MUST be postgres (0), Unknown (1), app_user (2, unproven diff
+		// serves open test's own write with notice), and call 4 REFUSED.
 		wq := "INSERT INTO jobs (k) VALUES ('a')"
 		mUnkB := mkTestMySQLQueryMock(t, "p31-b1", wq, "b-unk", base.Add(1*time.Second), map[string]string{"database": "shop"}, nil)
 		mAppB := mkTestMySQLQueryMock(t, "p31-b2", wq, "b-app", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
 		mPGB := mkTestMySQLQueryMock(t, "p31-b3", wq, "b-pg", base.Add(3*time.Second), map[string]string{"database": "shop", "user": "postgres"}, nil)
-		mmB := makeExactTestMySQLManager(t, "p31-b", []*models.Mock{mUnkB, mAppB, mPGB}, nil, []*models.Mock{mUnkB, mAppB, mPGB}, winStart, winEnd, base.Add(time.Minute))
+		mSeedB := mkTestMySQLQueryMock(t, "p31-b-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		mmB := makeExactTestMySQLManager(t, "p31-b", []*models.Mock{mSeedB, mUnkB, mAppB, mPGB}, nil, []*models.Mock{mSeedB, mUnkB, mAppB, mPGB}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mmB, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		pgCtx := &wire.DecodeContext{Database: "shop", Username: "postgres"}
 		b1, bok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(wq), mmB, pgCtx)
 		b2, bok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(wq), mmB, pgCtx)
 		b3, bok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(wq), mmB, pgCtx)
-		if !bok1 || okInfo(b1) != "b-pg" || !bok2 || okInfo(b2) != "b-unk" || bok3 {
-			t.Fatalf("rule (2 known logins): got (%q,%v), (%q,%v), (%q,%v); want b-pg, b-unk, refused",
-				okInfo(b1), bok1, okInfo(b2), bok2, okInfo(b3), bok3)
+		b4, bok4, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(wq), mmB, pgCtx)
+		if !bok1 || okInfo(b1) != "b-pg" || !bok2 || okInfo(b2) != "b-unk" || !bok3 || okInfo(b3) != "b-app" || bok4 {
+			t.Fatalf("rule (2 known logins): got (%q,%v), (%q,%v), (%q,%v), (%q,%v); want b-pg, b-unk, b-app, refused",
+				okInfo(b1), bok1, okInfo(b2), bok2, okInfo(b3), bok3, okInfo(b4), bok4)
 		}
 	})
 
@@ -902,12 +918,14 @@ func TestMySQLStrictMatching_AuthRankAndExtractHints(t *testing.T) {
 		mUnk2 := mkTestMySQLQueryMock(t, "p30-2k-unk", q, "rows-unknown", base.Add(1*time.Second), map[string]string{"database": "shop"}, nil)
 		mApp2 := mkTestMySQLQueryMock(t, "p30-2k-app", q, "rows-app-user", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
 		mPG2 := mkTestMySQLQueryMock(t, "p30-2k-pg", q, "rows-postgres", base.Add(3*time.Second), map[string]string{"database": "shop", "user": "postgres"}, nil)
-		mm2 := makeExactTestMySQLManager(t, "p30-2k", []*models.Mock{mUnk2, mApp2, mPG2}, nil, []*models.Mock{mUnk2, mApp2, mPG2}, winStart, winEnd, base.Add(time.Minute))
+		mSeed2 := mkTestMySQLQueryMock(t, "p30-2k-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		mm2 := makeExactTestMySQLManager(t, "p30-2k", []*models.Mock{mSeed2, mUnk2, mApp2, mPG2}, nil, []*models.Mock{mSeed2, mUnk2, mApp2, mPG2}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mm2, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		b1, bok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q), mm2, pgCtx)
 		b2, bok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q), mm2, pgCtx)
 		b3, bok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(q), mm2, pgCtx)
-		if !bok1 || okInfo(b1) != "rows-postgres" || !bok2 || okInfo(b2) != "rows-unknown" || !bok3 || okInfo(b3) != "rows-unknown" {
-			t.Fatalf("2-known [Unknown, app_user, postgres] polled 3x as postgres = (%q/%v, %q/%v, %q/%v), want (rows-postgres, rows-unknown, rows-unknown)",
+		if !bok1 || okInfo(b1) != "rows-postgres" || !bok2 || okInfo(b2) != "rows-unknown" || !bok3 || okInfo(b3) != "rows-app-user" {
+			t.Fatalf("2-known [Unknown, app_user, postgres] polled 3x as postgres = (%q/%v, %q/%v, %q/%v), want (rows-postgres, rows-unknown, rows-app-user)",
 				okInfo(b1), bok1, okInfo(b2), bok2, okInfo(b3), bok3)
 		}
 	})
@@ -1094,14 +1112,18 @@ func TestMySQLStrictMatching_ScalarMixedTypeAndStartup(t *testing.T) {
 	//    DATABASECHANGELOG insert BEFORE the first test (outside-test view on
 	//    real MockManager via ServeExactPool): BOTH served with ONE Info notice.
 	t.Run("flyway_and_liquibase_startup_before_first_test", func(t *testing.T) {
-		flywayRec := "INSERT INTO flyway_schema_history (installed_rank, version, description, type, script, checksum, installed_by, installed_on, execution_time, success) VALUES (1, '1', 'init', 'SQL', 'V1__init.sql', 123456, 'root', '2026-12-24 10:00:00', 12, 1)"
-		flywayLive := "INSERT INTO flyway_schema_history (installed_rank, version, description, type, script, checksum, installed_by, installed_on, execution_time, success) VALUES (1, '1', 'init', 'SQL', 'V1__init.sql', 123456, 'root', '2026-12-25 10:00:00', 47, 1)"
-		liquiRec := "INSERT INTO DATABASECHANGELOG (ID, AUTHOR, FILENAME, DATEEXECUTED, ORDEREXECUTED, EXECTYPE, MD5SUM, DESCRIPTION, COMMENTS, TAG, LIQUIBASE, CONTEXTS, LABELS, DEPLOYMENT_ID) VALUES ('1', 'dev', 'db/changelog.xml', '2026-12-24 10:00:00', 1, 'EXECUTED', '9:abc123', 'createTable', '', NULL, '4.29.0', NULL, NULL, '6655480012')"
-		liquiLive := "INSERT INTO DATABASECHANGELOG (ID, AUTHOR, FILENAME, DATEEXECUTED, ORDEREXECUTED, EXECTYPE, MD5SUM, DESCRIPTION, COMMENTS, TAG, LIQUIBASE, CONTEXTS, LABELS, DEPLOYMENT_ID) VALUES ('1', 'dev', 'db/changelog.xml', '2026-12-25 10:00:00', 1, 'EXECUTED', '9:abc123', 'createTable', '', NULL, '4.29.0', NULL, NULL, '6664120045')"
+		liveTS := time.Now().UTC().Truncate(time.Second)
+		recTS := liveTS.Add(-24 * time.Hour)
+		recStr := recTS.Format("2006-01-02 15:04:05")
+		liveStr := liveTS.Format("2006-01-02 15:04:05")
+		flywayRec := fmt.Sprintf("INSERT INTO flyway_schema_history (installed_rank, version, description, type, script, checksum, installed_by, installed_on, execution_time, success) VALUES (1, '1', 'init', 'SQL', 'V1__init.sql', 123456, 'root', '%s', 12, 1)", recStr)
+		flywayLive := fmt.Sprintf("INSERT INTO flyway_schema_history (installed_rank, version, description, type, script, checksum, installed_by, installed_on, execution_time, success) VALUES (1, '1', 'init', 'SQL', 'V1__init.sql', 123456, 'root', '%s', 47, 1)", liveStr)
+		liquiRec := fmt.Sprintf("INSERT INTO DATABASECHANGELOG (ID, AUTHOR, FILENAME, DATEEXECUTED, ORDEREXECUTED, EXECTYPE, MD5SUM, DESCRIPTION, COMMENTS, TAG, LIQUIBASE, CONTEXTS, LABELS, DEPLOYMENT_ID) VALUES ('1', 'dev', 'db/changelog.xml', '%s', 1, 'EXECUTED', '9:abc123', 'createTable', '', NULL, '4.29.0', NULL, NULL, '6655480012')", recStr)
+		liquiLive := fmt.Sprintf("INSERT INTO DATABASECHANGELOG (ID, AUTHOR, FILENAME, DATEEXECUTED, ORDEREXECUTED, EXECTYPE, MD5SUM, DESCRIPTION, COMMENTS, TAG, LIQUIBASE, CONTEXTS, LABELS, DEPLOYMENT_ID) VALUES ('1', 'dev', 'db/changelog.xml', '%s', 1, 'EXECUTED', '9:abc123', 'createTable', '', NULL, '4.29.0', NULL, NULL, '6664120045')", liveStr)
 
-		mFly := mkTestMySQLQueryMock(t, "startup-flyway", flywayRec, "flyway-ok", base.Add(-20*time.Second), map[string]string{"type": "mocks", "database": "app"}, nil)
+		mFly := mkTestMySQLQueryMock(t, "startup-flyway", flywayRec, "flyway-ok", recTS.Add(-20*time.Second), map[string]string{"type": "mocks", "database": "app"}, nil)
 		mFly.TestModeInfo.Lifetime = models.LifetimeSession
-		mLiq := mkTestMySQLQueryMock(t, "startup-liquibase", liquiRec, "liquibase-ok", base.Add(-19*time.Second), map[string]string{"type": "mocks", "database": "app"}, nil)
+		mLiq := mkTestMySQLQueryMock(t, "startup-liquibase", liquiRec, "liquibase-ok", recTS.Add(-19*time.Second), map[string]string{"type": "mocks", "database": "app"}, nil)
 		mLiq.TestModeInfo.Lifetime = models.LifetimeSession
 
 		// Also verify COM_STMT_EXECUTE Flyway insert (execution_time 12 -> 47) before first test.
@@ -9022,6 +9044,10 @@ func TestMySQL_NoiseMarksRankAsIfUnmarked(t *testing.T) {
 		all := []*models.Mock{otherExact, ownMarked}
 		own := []*models.Mock{ownMarked}
 		mm := makeExactTestMySQLManager(t, "own-vs-other", all, nil, own, recBase.Add(-time.Second), recBase.Add(time.Minute), replayNow)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "other-test", Start: recBase.Add(-6 * time.Minute), End: recBase.Add(-4 * time.Minute)},
+			{TestCase: "own-vs-other", Start: recBase.Add(-time.Second), End: recBase.Add(time.Minute)},
+		})
 		ks := dynamicval.NewKnownSet()
 		ks.Freeze()
 		mm.SetInboundOrigin(ks, false)

@@ -957,7 +957,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	fits, _, loginTier := h.filterLoginWallFits(ctx, input, live, fits, own, mockDb, n)
 	if len(fits) == 0 && len(allFitsBeforeOwn) > 0 {
 		if nonOwnSame := h.filterSameLoginNonOwnFits(ctx, input, live, allFitsBeforeOwn, own, mockDb, n); len(nonOwnSame) > 0 {
-			nonOwnSame = filterOutsideToInsideClockFits(ctx, input, nonOwnSame, own, mockDb)
+			nonOwnSame = filterOutsideToInsideClockFits(ctx, input, nonOwnSame, own, mockDb, n)
 			if len(nonOwnSame) > 0 {
 				fits, _, loginTier = h.filterLoginWallFits(ctx, input, live, nonOwnSame, own, mockDb, n)
 			}

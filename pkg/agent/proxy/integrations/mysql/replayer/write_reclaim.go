@@ -104,7 +104,19 @@ func mysqlWriteWordSkeletonMock(m *models.Mock, reqType string, expectedLen int)
 // mysqlNonTxWriteBlocksInTxOwn reports whether a non-transactional live write
 // during an open test must skip an own write recording that ran inside a
 // transaction (SERVER_STATUS_IN_TRANS set on a real non-zero status_flags).
-func mysqlNonTxWriteBlocksInTxOwn(decodeCtx *wire.DecodeContext, req mysql.Request, m *models.Mock) bool {
+// Only skips when a background write of the same SQL shape is recorded in the
+// set so an isolated transactional test whose live InTx drifted (e.g. from a
+// session-scoped @@session read) still answers with its own write.
+func mysqlNonTxWriteBlocksInTxOwn(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	decodeCtx *wire.DecodeContext,
+	req mysql.Request,
+	liveSQL string,
+	liveStatementParams int,
+	m *models.Mock,
+) bool {
 	if decodeCtx == nil || decodeCtx.InTx || m == nil || txControlOf(req) != txNone {
 		return false
 	}
@@ -112,7 +124,18 @@ func mysqlNonTxWriteBlocksInTxOwn(decodeCtx *wire.DecodeContext, req mysql.Reque
 		return false
 	}
 	status, known := answeredStatus(m)
-	return known && status != 0 && status&serverStatusInTrans != 0
+	if !known || status == 0 || status&serverStatusInTrans == 0 {
+		return false
+	}
+	if mockDb == nil || liveSQL == "" {
+		return false
+	}
+	shapeKey, ok := mysqlWriteShapeOfLive(req, liveSQL, liveStatementParams)
+	if !ok {
+		return false
+	}
+	bgIdx := getMySQLBgWriteIndex(mockDb)
+	return bgIdx != nil && bgIdx.hasShape(ctx, mockDb, gate, shapeKey)
 }
 
 // mysqlBgWordSkeletonBlocksOwnWrite reports whether a live write during an
@@ -300,10 +323,10 @@ func tryReclaimMySQLStolenOwnWrite(
 		if ctx != nil && ctx.Err() != nil {
 			return nil
 		}
-		if f, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx); f != "" {
+		if f, _, _ := mysqlOwnAuthRefusalDiff(mockDb, m, decodeCtx); f != "" {
 			continue
 		}
-		if mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, m) {
+		if mysqlNonTxWriteBlocksInTxOwn(ctx, mockDb, gate, decodeCtx, req, liveSQL, liveStatementParams, m) {
 			continue
 		}
 		recShape, rOK := mysqlWriteShapeOfMock(m, gate)

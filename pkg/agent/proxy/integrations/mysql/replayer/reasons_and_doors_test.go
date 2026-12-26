@@ -1292,14 +1292,27 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		liveQ := liveQueryReq("SELECT role FROM users WHERE id = 7")
 		rootCtx := &wire.DecodeContext{Database: "shop", Username: "root"}
 
-		// 1) Recorded [app_user, root], live only root -> same known login wins first, 0 user-diff notice.
+		// 1) Recorded [app_user, root]: while replay has shown only ONE login
+		//    (root), login name says nothing and own recordings answer in
+		//    recorded order ([ans-app, ans-root]). Once a second live login
+		//    appears, same known login wins first with 0 user-diff notices.
 		mApp := mkTestMySQLQueryMock(t, "p21e-u-app", "SELECT role FROM users WHERE id = 7", "ans-app", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
 		mRoot := mkTestMySQLQueryMock(t, "p21e-u-root", "SELECT role FROM users WHERE id = 7", "ans-root", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "root"}, nil)
-		mmOrder := makeExactTestMySQLManager(t, "p21e-order", []*models.Mock{mApp, mRoot}, nil, []*models.Mock{mApp, mRoot}, winStart, winEnd, base.Add(time.Minute))
+		mmOrderSingle := makeExactTestMySQLManager(t, "p21e-order-single", []*models.Mock{mApp, mRoot}, nil, []*models.Mock{mApp, mRoot}, winStart, winEnd, base.Add(time.Minute))
+		resp1a, ok1a, _, err1a := replayer.MatchForTest(ctx, zap.NewNop(), liveQ, mmOrderSingle, rootCtx)
+		resp1b, ok1b, _, err1b := replayer.MatchForTest(ctx, zap.NewNop(), liveQ, mmOrderSingle, rootCtx)
+		if err1a != nil || !ok1a || okInfo(resp1a) != "ans-app" || err1b != nil || !ok1b || okInfo(resp1b) != "ans-root" {
+			t.Fatalf("single live login [app_user,root] = (%q/%v, %q/%v), want (ans-app, ans-root)", okInfo(resp1a), ok1a, okInfo(resp1b), ok1b)
+		}
+		mAppTwo := mkTestMySQLQueryMock(t, "p21e-u-app-2", "SELECT role FROM users WHERE id = 7", "ans-app", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		mRootTwo := mkTestMySQLQueryMock(t, "p21e-u-root-2", "SELECT role FROM users WHERE id = 7", "ans-root", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "root"}, nil)
+		mSeedApp := mkTestMySQLQueryMock(t, "p21e-u-seed-app", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		mmOrder := makeExactTestMySQLManager(t, "p21e-order", []*models.Mock{mSeedApp, mAppTwo, mRootTwo}, nil, []*models.Mock{mSeedApp, mAppTwo, mRootTwo}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mmOrder, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		core1, logs1 := observer.New(zap.InfoLevel)
 		resp1, ok1, _, err1 := replayer.MatchForTest(ctx, zap.New(core1), liveQ, mmOrder, rootCtx)
 		if err1 != nil || !ok1 || okInfo(resp1) != "ans-root" {
-			t.Fatalf("[app_user,root] live root = (%q, %v, %v), want (ans-root, true, nil)", okInfo(resp1), ok1, err1)
+			t.Fatalf("two live logins [app_user,root] live root = (%q, %v, %v), want (ans-root, true, nil)", okInfo(resp1), ok1, err1)
 		}
 		if logs1.Len() != 0 {
 			t.Fatalf("[app_user,root] exact login match should emit 0 notices, got %d", logs1.Len())
@@ -1337,9 +1350,11 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		//    and [app_user conn] only -> live root gets app_user with user-diff notice).
 		hsApp := mkTestMySQLHandshakeMock(t, "p21e-hs-app", "conn-app", "app_user", "shop", base.Add(-10*time.Second))
 		hsRoot := mkTestMySQLHandshakeMock(t, "p21e-hs-root", "conn-root", "root", "shop", base.Add(-9*time.Second))
+		mConnSeed := mkTestMySQLQueryMock(t, "p21e-c-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "connID": "conn-app"}, nil)
 		mConnApp := mkTestMySQLQueryMock(t, "p21e-c-app", "SELECT role FROM users WHERE id = 7", "conn-ans-app", base.Add(1*time.Second), map[string]string{"database": "shop", "connID": "conn-app"}, nil)
 		mConnRoot := mkTestMySQLQueryMock(t, "p21e-c-root", "SELECT role FROM users WHERE id = 7", "conn-ans-root", base.Add(2*time.Second), map[string]string{"database": "shop", "connID": "conn-root"}, nil)
-		mmConnOrder := makeExactTestMySQLManager(t, "p21e-conn-order", []*models.Mock{mConnApp, mConnRoot}, []*models.Mock{hsApp, hsRoot}, []*models.Mock{mConnApp, mConnRoot}, winStart, winEnd, base.Add(time.Minute))
+		mmConnOrder := makeExactTestMySQLManager(t, "p21e-conn-order", []*models.Mock{mConnSeed, mConnApp, mConnRoot}, []*models.Mock{hsApp, hsRoot}, []*models.Mock{mConnSeed, mConnApp, mConnRoot}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mmConnOrder, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		rc1, okc1, _, errc1 := replayer.MatchForTest(ctx, zap.NewNop(), liveQ, mmConnOrder, rootCtx)
 		if errc1 != nil || !okc1 || okInfo(rc1) != "conn-ans-root" {
 			t.Fatalf("connID [app_user,root] live root = (%q, %v, %v), want (conn-ans-root, true, nil)", okInfo(rc1), okc1, errc1)
@@ -1388,26 +1403,30 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 			t.Fatalf("[db_a] only live db_b missing schema-diff notice; entries=%v", logsDB.All())
 		}
 
-		// 5b) Drifted own recordings: [app_user, root] with fresh UUID -> root wins first.
+		// 5b) Drifted own recordings: [app_user, root] with fresh UUID (2 live logins) -> root wins first.
+		mDriftSeed := mkTestMySQLQueryMock(t, "p21e-d-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
 		mDriftApp := mkTestMySQLQueryMock(t, "p21e-d-app", "SELECT role FROM users WHERE req_id = '11111111-1111-4111-8111-111111111111'", "drift-app", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
 		mDriftRoot := mkTestMySQLQueryMock(t, "p21e-d-root", "SELECT role FROM users WHERE req_id = '22222222-2222-4222-8222-222222222222'", "drift-root", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "root"}, nil)
-		mmDrift := makeExactTestMySQLManager(t, "p21e-drift-order", []*models.Mock{mDriftApp, mDriftRoot}, nil, []*models.Mock{mDriftApp, mDriftRoot}, winStart, winEnd, base.Add(time.Minute))
+		mmDrift := makeExactTestMySQLManager(t, "p21e-drift-order", []*models.Mock{mDriftSeed, mDriftApp, mDriftRoot}, nil, []*models.Mock{mDriftSeed, mDriftApp, mDriftRoot}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mmDrift, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		liveDrift := liveQueryReq("SELECT role FROM users WHERE req_id = '33333333-3333-4333-8333-333333333333'")
 		rd1, okd1, _, errd1 := replayer.MatchForTest(ctx, zap.NewNop(), liveDrift, mmDrift, rootCtx)
 		if errd1 != nil || !okd1 || okInfo(rd1) != "drift-root" {
 			t.Fatalf("drifted [app_user,root] live root = (%q, %v, %v), want (drift-root, true, nil)", okInfo(rd1), okd1, errd1)
 		}
 
-		// 6) COM_STMT_EXECUTE: recorded [app_user, root], live only root -> root first; [app_user] only -> serves with notice.
+		// 6) COM_STMT_EXECUTE: recorded [app_user, root] (2 live logins), live root -> root first; [app_user] only -> serves with notice.
 		prepSQL := "SELECT role FROM users WHERE id = ?"
 		p7 := []mysql.Parameter{{Type: 0xfe, Value: "7"}}
+		eSeed := mkTestMySQLQueryMock(t, "p21e-exec-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
 		eApp := mkTestMySQLExecMock(t, "p21e-exec-app", prepSQL, p7, "exec-app", base.Add(1*time.Second), nil)
 		eApp.Spec.Metadata["database"] = "shop"
 		eApp.Spec.Metadata["user"] = "app_user"
 		eRoot := mkTestMySQLExecMock(t, "p21e-exec-root", prepSQL, p7, "exec-root", base.Add(2*time.Second), nil)
 		eRoot.Spec.Metadata["database"] = "shop"
 		eRoot.Spec.Metadata["user"] = "root"
-		mmExec := makeExactTestMySQLManager(t, "p21e-exec-order", []*models.Mock{eApp, eRoot}, nil, []*models.Mock{eApp, eRoot}, winStart, winEnd, base.Add(time.Minute))
+		mmExec := makeExactTestMySQLManager(t, "p21e-exec-order", []*models.Mock{eSeed, eApp, eRoot}, nil, []*models.Mock{eSeed, eApp, eRoot}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mmExec, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		execRootCtx := &wire.DecodeContext{
 			Database:           "shop",
 			Username:           "root",
@@ -1464,17 +1483,17 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 				okInfo(k1), okk1, okInfo(k2), okk2, okInfo(k3), okk3, okInfo(k4), okk4)
 		}
 
-		// 8) Own recording with another known login (app_user) when live user (root)
-		//    also appears in the recording MUST NOT answer root with app_user's data;
-		//    root gets root's own startup recording instead.
+		// 8) Own recording with another known login (app_user) vs startup [root]:
+		//    under single-login CI (unproven user diff), the open test's own
+		//    recording beats startup and serves with notice.
 		mOwnApp := mkTestMySQLQueryMock(t, "p21e-own-app", "SELECT role FROM users WHERE id = 7", "own-app-ans", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
 		mStartRoot := mkTestMySQLStartupQueryMock(t, "p21e-start-root", "SELECT role FROM users WHERE id = 7", "startup-root-ans", base.Add(-1*time.Minute))
 		mStartRoot.Spec.Metadata["database"] = "shop"
 		mStartRoot.Spec.Metadata["user"] = "root"
 		mmOwnBeatsStartup := makeExactTestMySQLManager(t, "p21e-own-vs-startup", []*models.Mock{mOwnApp}, []*models.Mock{mStartRoot}, []*models.Mock{mOwnApp}, winStart, winEnd, base.Add(time.Minute))
 		robs, okobs, _, errobs := replayer.MatchForTest(ctx, zap.NewNop(), liveQ, mmOwnBeatsStartup, rootCtx)
-		if errobs != nil || !okobs || okInfo(robs) != "startup-root-ans" {
-			t.Fatalf("own [app_user] vs startup [root] = (%q, %v, %v), want (startup-root-ans, true, nil)", okInfo(robs), okobs, errobs)
+		if errobs != nil || !okobs || okInfo(robs) != "own-app-ans" {
+			t.Fatalf("own [app_user] vs startup [root] = (%q, %v, %v), want (own-app-ans, true, nil)", okInfo(robs), okobs, errobs)
 		}
 
 		// 9) COM_STMT_PREPARE: recorded [app_user, root], live root -> root wins first (stmt_id=22).
@@ -1518,7 +1537,9 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 			},
 			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
 		})
-		mmPrep := makeExactTestMySQLManager(t, "p21e-prep-order", []*models.Mock{pApp, pRoot}, nil, []*models.Mock{pApp, pRoot}, winStart, winEnd, base.Add(time.Minute))
+		pSeed := mkTestMySQLQueryMock(t, "p21e-prep-seed", "SELECT 1", "one", base.Add(500*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		mmPrep := makeExactTestMySQLManager(t, "p21e-prep-order", []*models.Mock{pSeed, pApp, pRoot}, nil, []*models.Mock{pSeed, pApp, pRoot}, winStart, winEnd, base.Add(time.Minute))
+		_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT 1"), mmPrep, &wire.DecodeContext{Database: "shop", Username: "app_user"})
 		livePrep := mysql.Request{
 			PacketBundle: mysql.PacketBundle{
 				Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_PREPARE"},

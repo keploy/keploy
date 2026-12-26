@@ -158,9 +158,10 @@ type mockMiss struct {
 	call integrations.CallRound
 	// ownAuthRefused is set when an open test's own recording matched this
 	// command and differed only in login user or database while the live name
-	// also appears in the recorded set. When set, post-miss fallbacks (such as
-	// cross-test cold-cache reads) must not serve another test's recording.
-	ownAuthRefused bool
+	// also appears in the recorded set. ownAuthRefusedField records whether
+	// that difference was "user" or "database".
+	ownAuthRefused      bool
+	ownAuthRefusedField string
 	// extraCall is, for a command one more than the open test recorded (its
 	// own recordings of it answered, ownRepeats), how many times the test
 	// recorded it (models.MissExtraCall); 0 for every other miss.

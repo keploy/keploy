@@ -1303,10 +1303,17 @@ func tryMySQLOwnTestIndexFastPath(
 				hasTxMismatchExact = true
 				continue
 			}
-			if f, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx); f != "" {
+			bgCheckSQL := liveStatement
+			if req.Header.Type == comStmtExecute {
+				bgCheckSQL = liveStmtQuery
+			}
+			if f, _, _ := mysqlOwnAuthRefusalDiffForCall(mockDb, m, decodeCtx, &req, bgCheckSQL); f != "" {
 				continue
 			}
-			if mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, m) {
+			if mysqlForeignUserShadowLedgerApplies(mockDb, m, decodeCtx) && isMySQLForeignUserServed(mockDb, liveUser, m.Name) {
+				continue
+			}
+			if mysqlNonTxWriteBlocksInTxOwn(ctx, mockDb, gate, decodeCtx, req, bgCheckSQL, liveStatementParams, m) {
 				continue
 			}
 			r := mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, multiUser, multiDB)
@@ -1337,15 +1344,14 @@ func tryMySQLOwnTestIndexFastPath(
 		if bestExact != nil {
 			if mysqlOwnAuthIsOtherKnown(mockDb, bestExact, decodeCtx) && !mysqlCommandIsWrite(req, decodeCtx) {
 				if entry, seen := lookupMySQLLiveAnsweredEntry(ctx, mockDb, req, decodeCtx); seen && entry.resp != nil {
-					candDB, candUser := mysqlRecordedDBAndUserWithConn(mockDb, bestExact, liveUser != "")
+					candDB, _ := mysqlRecordedDBAndUserWithConn(mockDb, bestExact, false)
 					diffDB := liveDB != "" && candDB != "" && candDB != liveDB && ((entry.recDB != "" && entry.recDB != candDB) || (entry.recDB == "" && multiDB))
-					diffUser := liveUser != "" && candUser != "" && candUser != liveUser && ((entry.recUser != "" && entry.recUser != candUser) || (entry.recUser == "" && multiUser))
-					if diffDB || diffUser {
+					if diffDB {
 						return mysqlFastPathResult{matched: true, repeatResp: entry.resp}
 					}
 				}
 			}
-			if !gate.allows(bestExact) {
+			if !gate.allows(bestExact) || mysqlForeignUserShadowLedgerApplies(mockDb, bestExact, decodeCtx) {
 				return mysqlFastPathResult{}
 			}
 			return mysqlFastPathResult{
@@ -1693,15 +1699,18 @@ func tryMySQLOwnTestIndexFastPath(
 		if isAhead(m) || !txAgrees(m) || (bound != nil && !onBound(bound, m)) {
 			return mysqlFastPathResult{}, false
 		}
-		if f, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx); f != "" {
-			return mysqlFastPathResult{}, false
-		}
-		if mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, m) {
-			return mysqlFastPathResult{}, false
-		}
 		bgCheckSQL := liveStatement
 		if req.Header.Type == comStmtExecute {
 			bgCheckSQL = liveStmtQuery
+		}
+		if f, _, _ := mysqlOwnAuthRefusalDiffForCall(mockDb, m, decodeCtx, &req, bgCheckSQL); f != "" {
+			return mysqlFastPathResult{}, false
+		}
+		if mysqlForeignUserShadowLedgerApplies(mockDb, m, decodeCtx) {
+			return mysqlFastPathResult{}, false
+		}
+		if mysqlNonTxWriteBlocksInTxOwn(ctx, mockDb, gate, decodeCtx, req, bgCheckSQL, liveStatementParams, m) {
+			return mysqlFastPathResult{}, false
 		}
 		if mysqlBgWordSkeletonBlocksOwnWrite(ctx, mockDb, gate, req, bgCheckSQL, liveStatementParams, decodeCtx, m) {
 			return mysqlFastPathResult{}, false
@@ -1867,14 +1876,14 @@ func tryMySQLOwnTestIndexFastPath(
 		if orderPos < 0 {
 			orderPos = 1 << 29
 		}
-		candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, liveStatementParams, baseOpts, v, &tracker, orderPos)
+		candRank := mysqlBuildCandRank(mockDb, req, m, sqlText, liveStatementParams, baseOpts, v, &tracker, orderPos, mysqlCallShouldComputeFieldOverlap(gate, bucket.hasReqBodyNoise))
 		betterCand := bestFallback == nil ||
 			authRank < bestFallbackRank ||
 			(authRank == bestFallbackRank && candRank.betterThan(bestFallbackCandRank))
 		allowPromotedEarly := !fromLongText || liveDateSlots == 0 || len(longTextCands) == 1
 		unclearEarlyOK := false
 		if v == dynamicval.VerdictUnclear && bestFallback == nil && allowPromotedEarly && pos >= 0 && !candRank.served &&
-			candRank.knownReqDateEqual >= liveReqDateSlots {
+			!candRank.overlapScorable && candRank.knownReqDateEqual >= liveReqDateSlots {
 			idx.mu.Lock()
 			unclearEarlyOK = bucket.noLaterExactForDifferingSlotsLocked(req, sqlText, liveStatementParams, m, pos, startIdx, baseOpts, isWriteCmd)
 			idx.mu.Unlock()
@@ -2296,11 +2305,16 @@ func tryMySQLOwnTestReorderedFastPath(
 type mysqlSetExactReadsSlot struct{}
 
 type mysqlSetExactReadsState struct {
-	mu         sync.Mutex
-	built      bool
-	builtKey   uint64
-	keys       map[[32]byte]struct{}
-	shapeNoise map[mysqlWriteShapeKey]map[string][]string
+	mu                  sync.Mutex
+	built               bool
+	builtKey            uint64
+	keys                map[[32]byte]struct{}
+	dbKeys              map[[32]byte]struct{}
+	unknownDBKeys       map[[32]byte]struct{}
+	noTestKeys          map[[32]byte]struct{}
+	noTestDBKeys        map[[32]byte]struct{}
+	noTestUnknownDBKeys map[[32]byte]struct{}
+	shapeNoise          map[mysqlWriteShapeKey]map[string][]string
 }
 
 func mysqlKnownSetKey(db integrations.MockMemDb) (uint64, bool) {
@@ -2342,6 +2356,11 @@ func (s *mysqlSetExactReadsState) invalidateIfStale(db integrations.MockMemDb) b
 		s.built = false
 		s.builtKey = 0
 		s.keys = nil
+		s.dbKeys = nil
+		s.unknownDBKeys = nil
+		s.noTestKeys = nil
+		s.noTestDBKeys = nil
+		s.noTestUnknownDBKeys = nil
 		s.shapeNoise = nil
 		s.mu.Unlock()
 		return true
@@ -2363,9 +2382,74 @@ func (s *mysqlSetExactReadsState) armWhenRestaged(db integrations.MockMemDb) {
 	s.invalidateIfStale(target)
 }
 
-func loadMySQLSetExactAndShapeNoise(mockDb integrations.MockMemDb) (map[[32]byte]struct{}, map[mysqlWriteShapeKey]map[string][]string) {
+func mysqlRequestBundleShapeKey(rq *mysql.PacketBundle) (mysqlWriteShapeKey, bool) {
+	if rq == nil || rq.Header == nil {
+		return mysqlWriteShapeKey{}, false
+	}
+	switch rq.Header.Type {
+	case comQuery:
+		qp, ok := rq.Message.(*mysql.QueryPacket)
+		if !ok || qp == nil || qp.Query == "" {
+			return mysqlWriteShapeKey{}, false
+		}
+		id := sqlStatementIdentity(qp.Query)
+		if id == "" {
+			return mysqlWriteShapeKey{}, false
+		}
+		return mysqlWriteShapeKey{reqType: comQuery, shape: maskSQLLiterals(id)}, true
+	case comStmtExecute:
+		recQ := rq.StoredQuery()
+		if recQ == "" {
+			return mysqlWriteShapeKey{}, false
+		}
+		id := sqlStatementIdentity(recQ)
+		if id == "" {
+			return mysqlWriteShapeKey{}, false
+		}
+		return mysqlWriteShapeKey{reqType: comStmtExecute, shape: foldKey(id)}, true
+	default:
+		return mysqlWriteShapeKey{}, false
+	}
+}
+
+// mysqlMockBelongsToNoTestSetWide reports whether m belongs to NO recorded test
+// in the staged set. If m's timestamp falls inside any seeded test window, it
+// belongs to that test even when exposed via a worker/pool tier in tests.
+func mysqlMockBelongsToNoTestSetWide(mockDb integrations.MockMemDb, m *models.Mock) bool {
+	if mockDb == nil || m == nil {
+		return false
+	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	if tw, ok := rootDb.(integrations.TestWindows); ok && tw != nil {
+		if !m.Spec.ReqTimestampMock.IsZero() {
+			if inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock); known {
+				return !inside
+			}
+		} else if !m.Spec.ResTimestampMock.IsZero() {
+			if inside, known := tw.InRecordedTestWindow(m.Spec.ResTimestampMock); known {
+				return !inside
+			}
+		}
+	}
+	return !mysqlOutsideWriteBelongsToAnyTestSetWide(rootDb, m)
+}
+
+type mysqlSetExactLookup struct {
+	keys                map[[32]byte]struct{}
+	dbKeys              map[[32]byte]struct{}
+	unknownDBKeys       map[[32]byte]struct{}
+	noTestKeys          map[[32]byte]struct{}
+	noTestDBKeys        map[[32]byte]struct{}
+	noTestUnknownDBKeys map[[32]byte]struct{}
+	shapeNoise          map[mysqlWriteShapeKey]map[string][]string
+}
+
+func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup {
 	if mockDb == nil {
-		return nil, nil
+		return mysqlSetExactLookup{}
 	}
 	v, kept := integrations.Keep(mockDb, mysqlSetExactReadsSlot{}, func() any {
 		return &mysqlSetExactReadsState{}
@@ -2379,73 +2463,99 @@ func loadMySQLSetExactAndShapeNoise(mockDb integrations.MockMemDb) (map[[32]byte
 	if st != nil {
 		st.mu.Lock()
 		if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
-			keys, shapeNoise := st.keys, st.shapeNoise
+			out := mysqlSetExactLookup{
+				keys:                st.keys,
+				dbKeys:              st.dbKeys,
+				unknownDBKeys:       st.unknownDBKeys,
+				noTestKeys:          st.noTestKeys,
+				noTestDBKeys:        st.noTestDBKeys,
+				noTestUnknownDBKeys: st.noTestUnknownDBKeys,
+				shapeNoise:          st.shapeNoise,
+			}
 			st.mu.Unlock()
-			return keys, shapeNoise
+			return out
 		}
 		st.mu.Unlock()
 	}
 
 	keys := make(map[[32]byte]struct{}, 64)
+	var dbKeys map[[32]byte]struct{}
+	var unknownDBKeys map[[32]byte]struct{}
+	var noTestKeys map[[32]byte]struct{}
+	var noTestDBKeys map[[32]byte]struct{}
+	var noTestUnknownDBKeys map[[32]byte]struct{}
 	var shapeNoise map[mysqlWriteShapeKey]map[string][]string
-	seenNoise := make(map[*models.Mock]struct{}, 64)
+	seenMock := make(map[*models.Mock]struct{}, 64)
 	addMock := func(m *models.Mock) {
 		if m == nil || m.Kind != models.MySQL {
 			return
 		}
+		if _, dup := seenMock[m]; dup {
+			return
+		}
+		seenMock[m] = struct{}{}
 		if !mysqlMockAllRecordedParamsNull(m) {
 			if rk, rOK := mysqlRecordedCallKey(m); rOK {
 				keys[rk] = struct{}{}
+				noTest := mysqlMockBelongsToNoTestSetWide(mockDb, m)
+				if noTest {
+					if noTestKeys == nil {
+						noTestKeys = make(map[[32]byte]struct{}, 16)
+					}
+					noTestKeys[rk] = struct{}{}
+				}
+				recDB, _ := mysqlRecordedDBAndUserWithConn(mockDb, m, false)
+				recDB = strings.ToLower(strings.TrimSpace(recDB))
+				if recDB != "" {
+					if rkd, dOK := mysqlCommandKey(m.Spec.MySQLRequests[0], nil, recDB, ""); dOK {
+						if dbKeys == nil {
+							dbKeys = make(map[[32]byte]struct{}, 64)
+						}
+						dbKeys[rkd] = struct{}{}
+						if noTest {
+							if noTestDBKeys == nil {
+								noTestDBKeys = make(map[[32]byte]struct{}, 16)
+							}
+							noTestDBKeys[rkd] = struct{}{}
+						}
+					}
+				} else {
+					if unknownDBKeys == nil {
+						unknownDBKeys = make(map[[32]byte]struct{}, 16)
+					}
+					unknownDBKeys[rk] = struct{}{}
+					if noTest {
+						if noTestUnknownDBKeys == nil {
+							noTestUnknownDBKeys = make(map[[32]byte]struct{}, 8)
+						}
+						noTestUnknownDBKeys[rk] = struct{}{}
+					}
+				}
 			}
 		}
 		if len(m.Spec.ReqBodyNoise) > 0 && len(m.Spec.MySQLRequests) > 0 {
-			if _, dup := seenNoise[m]; !dup {
-				seenNoise[m] = struct{}{}
-				for j := range m.Spec.MySQLRequests {
-					rq := &m.Spec.MySQLRequests[j]
-					if rq.Header == nil {
-						continue
-					}
-					var key mysqlWriteShapeKey
-					switch rq.Header.Type {
-					case comQuery:
-						qp, ok := rq.Message.(*mysql.QueryPacket)
-						if !ok || qp == nil || qp.Query == "" {
-							continue
-						}
-						id := sqlStatementIdentity(qp.Query)
-						if id == "" {
-							continue
-						}
-						key = mysqlWriteShapeKey{reqType: comQuery, shape: maskSQLLiterals(id)}
-					case comStmtExecute:
-						recQ := rq.StoredQuery()
-						if recQ == "" {
-							continue
-						}
-						id := sqlStatementIdentity(recQ)
-						if id == "" {
-							continue
-						}
-						key = mysqlWriteShapeKey{reqType: comStmtExecute, shape: foldKey(id)}
-					default:
-						continue
-					}
-					if shapeNoise == nil {
-						shapeNoise = make(map[mysqlWriteShapeKey]map[string][]string, 4)
-					}
-					dst := shapeNoise[key]
-					if dst == nil {
-						dst = make(map[string][]string, len(m.Spec.ReqBodyNoise))
-						shapeNoise[key] = dst
-					}
-					mergeMySQLReqBodyNoise(dst, m.Spec.ReqBodyNoise)
+			for j := range m.Spec.MySQLRequests {
+				rq := &m.Spec.MySQLRequests[j].PacketBundle
+				key, kOK := mysqlRequestBundleShapeKey(rq)
+				if !kOK {
+					continue
 				}
+				if shapeNoise == nil {
+					shapeNoise = make(map[mysqlWriteShapeKey]map[string][]string, 4)
+				}
+				dst := shapeNoise[key]
+				if dst == nil {
+					dst = make(map[string][]string, len(m.Spec.ReqBodyNoise))
+					shapeNoise[key] = dst
+				}
+				mergeMySQLReqBodyNoise(dst, m.Spec.ReqBodyNoise)
 			}
 		}
 	}
 	loadErr := false
+	visitedRange := false
 	_, rangeErr := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+		visitedRange = true
 		m, err := load()
 		if err != nil {
 			loadErr = true
@@ -2456,6 +2566,22 @@ func loadMySQLSetExactAndShapeNoise(mockDb integrations.MockMemDb) (map[[32]byte
 		}
 		return true
 	})
+	if !visitedRange {
+		_, allErr := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
+			m, err := load()
+			if err != nil {
+				loadErr = true
+				return true
+			}
+			if m != nil && m.Kind == models.MySQL {
+				addMock(m)
+			}
+			return true
+		})
+		if rangeErr == nil {
+			rangeErr = allErr
+		}
+	}
 	if sr, ok := mockDb.(integrations.StagedReader); ok {
 		for _, m := range sr.StagedMocks() {
 			addMock(m)
@@ -2486,6 +2612,15 @@ func loadMySQLSetExactAndShapeNoise(mockDb integrations.MockMemDb) (map[[32]byte
 		}
 	}
 
+	out := mysqlSetExactLookup{
+		keys:                keys,
+		dbKeys:              dbKeys,
+		unknownDBKeys:       unknownDBKeys,
+		noTestKeys:          noTestKeys,
+		noTestDBKeys:        noTestDBKeys,
+		noTestUnknownDBKeys: noTestUnknownDBKeys,
+		shapeNoise:          shapeNoise,
+	}
 	if st != nil {
 		afterKey, afterOK := mysqlKnownSetKey(mockDb)
 		shouldArm := false
@@ -2493,12 +2628,25 @@ func loadMySQLSetExactAndShapeNoise(mockDb integrations.MockMemDb) (map[[32]byte
 			st.mu.Lock()
 			if !st.built || st.builtKey != curKey {
 				st.keys = keys
+				st.dbKeys = dbKeys
+				st.unknownDBKeys = unknownDBKeys
+				st.noTestKeys = noTestKeys
+				st.noTestDBKeys = noTestDBKeys
+				st.noTestUnknownDBKeys = noTestUnknownDBKeys
 				st.shapeNoise = shapeNoise
 				st.builtKey = curKey
 				st.built = true
 				shouldArm = true
 			} else {
-				keys, shapeNoise = st.keys, st.shapeNoise
+				out = mysqlSetExactLookup{
+					keys:                st.keys,
+					dbKeys:              st.dbKeys,
+					unknownDBKeys:       st.unknownDBKeys,
+					noTestKeys:          st.noTestKeys,
+					noTestDBKeys:        st.noTestDBKeys,
+					noTestUnknownDBKeys: st.noTestUnknownDBKeys,
+					shapeNoise:          st.shapeNoise,
+				}
 			}
 			st.mu.Unlock()
 		}
@@ -2506,26 +2654,81 @@ func loadMySQLSetExactAndShapeNoise(mockDb integrations.MockMemDb) (map[[32]byte
 			st.armWhenRestaged(mockDb)
 		}
 	}
-	return keys, shapeNoise
+	return out
+}
+
+func loadMySQLSetExactAndShapeNoise(mockDb integrations.MockMemDb) (map[[32]byte]struct{}, map[mysqlWriteShapeKey]map[string][]string) {
+	lu := loadMySQLSetExactLookup(mockDb)
+	return lu.keys, lu.shapeNoise
+}
+
+// mysqlSetExactRecordedMatchForDB reports whether an exact matching MySQL
+// recording for req exists anywhere in the staged set for the live connection's
+// database (anyMatch) and whether at least one such exact recording belongs to
+// NO test (noTestMatch). Recordings in another recorded database are ignored
+// when the live connection's database is present in the recording.
+func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) (anyMatch bool, noTestMatch bool) {
+	if mockDb == nil || req.Header == nil {
+		return false, false
+	}
+	if req.Header.Type == comStmtExecute {
+		if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && mysqlExecAllRecordedParamsNull(ep) {
+			return false, false
+		}
+	}
+	noDBKey, ok := mysqlCommandKey(req, decodeCtx, "", "")
+	if !ok {
+		return false, false
+	}
+	lu := loadMySQLSetExactLookup(mockDb)
+	liveDB, _ := mysqlLiveDBAndUser(decodeCtx)
+	liveDB = strings.ToLower(strings.TrimSpace(liveDB))
+	reqSQL := ""
+	switch req.Header.Type {
+	case comQuery:
+		if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
+			reqSQL = qp.Query
+		}
+	case comStmtExecute:
+		if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil && decodeCtx != nil {
+			reqSQL = decodeCtx.StmtIDToQuery[ep.StatementID]
+		}
+	}
+	if liveDB != "" && mysqlSetHasRecordedDB(mockDb, liveDB) && !mysqlSQLAllTablesSchemaQualified(reqSQL) {
+		dbKey, dOK := mysqlCommandKey(req, decodeCtx, liveDB, "")
+		if dOK {
+			if _, hit := lu.dbKeys[dbKey]; hit {
+				anyMatch = true
+			}
+			if _, hit := lu.noTestDBKeys[dbKey]; hit {
+				noTestMatch = true
+			}
+		}
+		if !anyMatch {
+			if _, hit := lu.unknownDBKeys[noDBKey]; hit {
+				anyMatch = true
+			}
+		}
+		if !noTestMatch {
+			if _, hit := lu.noTestUnknownDBKeys[noDBKey]; hit {
+				noTestMatch = true
+			}
+		}
+		return anyMatch, noTestMatch
+	}
+	_, anyMatch = lu.keys[noDBKey]
+	_, noTestMatch = lu.noTestKeys[noDBKey]
+	return anyMatch, noTestMatch
 }
 
 // mysqlSetHasExactRecordedCall reports whether an exact matching MySQL
 // recording for req exists ANYWHERE in the staged test set (used, unused,
-// outside a test, or in another test). Recordings whose prepared statement
-// parameters are all NULL have unknown values and are excluded. Cache entries
-// are keyed by RecordedSetGenOf/StagingEpochOf and re-armed across restagings
-// so multi-set runs never read stale keys from an earlier test set.
+// outside a test, or in another test) for the live database. Recordings whose
+// prepared statement parameters are all NULL have unknown values and are
+// excluded.
 func mysqlSetHasExactRecordedCall(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) bool {
-	if mockDb == nil || req.Header == nil {
-		return false
-	}
-	if req.Header.Type == comStmtExecute {
-		if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && mysqlExecAllRecordedParamsNull(ep) {
-			return false
-		}
-	}
-	liveKey, ok := mysqlCommandKey(req, decodeCtx, "", "")
-	return mysqlSetHasExactRecordedCallWithKey(mockDb, req, liveKey, ok)
+	anyMatch, _ := mysqlSetExactRecordedMatchForDB(mockDb, req, decodeCtx)
+	return anyMatch
 }
 
 func mysqlSetHasExactRecordedCallWithKey(mockDb integrations.MockMemDb, req mysql.Request, liveKey [32]byte, ok bool) bool {
