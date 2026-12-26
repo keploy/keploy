@@ -418,6 +418,12 @@ func TestDurationText_CounterRow2_SettingColumnsAndPrefixes(t *testing.T) {
 		{"col_retry_backoff", "retry_backoff", "50 ms", "100 ms"},
 		{"col_rate_limit_wait", "rate_limit_wait", "1.2ms", "1.9ms"},
 		{"text_prefix_ttl_computed", "note", "ttl 3598 s", "ttl 3597 s"},
+		{"col_retry_delay_fractional_jitter", "retry_delay", "312.4ms", "287.1ms"},
+		{"col_timings_policy_fractional", "timings.policy", "0.42ms", "0.51ms"},
+		{"col_policy_check_fractional", "policy_check", "0.42ms", "0.51ms"},
+		{"col_timeout_message_sentence", "timeout_message", "timeout after 5003 ms", "timeout after 5001 ms"},
+		{"text_over_limit_alert", "note", "Response time over limit: 812 ms", "Response time over limit: 790 ms"},
+		{"text_exceeded_threshold_alert", "note", "exceeded threshold (812 ms)", "exceeded threshold (790 ms)"},
 	}
 
 	for _, tc := range telemetryMeasured {
