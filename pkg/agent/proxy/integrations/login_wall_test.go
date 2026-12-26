@@ -868,5 +868,68 @@ func TestLoginWallIndexFor_ResidentSetPartialSelectionAndRenewal(t *testing.T) {
 		if idxDL.SameCookieLogin(host, "csrftoken=t", "csrftoken=t; sid=tacme") {
 			t.Error("missing login-issued session cookie after logout MUST NOT match on csrftoken alone")
 		}
+
+		// 12. CSRF / volatile fields (_csrf, _csrf_token, __RequestVerificationToken,
+		// deviceId) MUST still link same-user logins, while logins without a
+		// recognized user field (POS terminal+pin, OTP+trustDevice, SAML RelayState)
+		// or with differing id / Basic auth / >2^53 numeric tenantId MUST stay apart.
+		mkHTTPAuth := func(name, urlStr, authHdr, body, setCookie string) *models.Mock {
+			m := mkHTTP(name, "POST", urlStr, "", body, setCookie)
+			m.Spec.HTTPReq.Header["Authorization"] = authHdr
+			return m
+		}
+		csrfAndLeakMocks := []*models.Mock{
+			// Spring _csrf, Symfony _csrf_token, ASP.NET __RequestVerificationToken, JSON deviceId
+			mkHTTP("sp-1", "POST", "https://"+host+"/login", "", "username=svc&password=x&_csrf=u1", "JSESSIONID=sp1; Path=/"),
+			mkHTTP("sp-2", "POST", "https://"+host+"/login", "", "username=svc&password=x&_csrf=u2", "JSESSIONID=sp2; Path=/"),
+			mkHTTP("sy-1", "POST", "https://"+host+"/login_check", "", "_username=svc&_password=x&_csrf_token=t1", "PHPSESSID=sy1; Path=/"),
+			mkHTTP("sy-2", "POST", "https://"+host+"/login_check", "", "_username=svc&_password=x&_csrf_token=t2", "PHPSESSID=sy2; Path=/"),
+			mkHTTP("as-1", "POST", "https://"+host+"/login", "", "Email=svc@co&Password=x&__RequestVerificationToken=a1", "asp=as1; Path=/"),
+			mkHTTP("as-2", "POST", "https://"+host+"/login", "", "Email=svc@co&Password=x&__RequestVerificationToken=a2", "asp=as2; Path=/"),
+			mkHTTP("dv-1", "POST", "https://"+host+"/api/login", "", `{"userId":"svc","password":"x","deviceId":"d1"}`, "sid=dv1; Path=/"),
+			mkHTTP("dv-2", "POST", "https://"+host+"/api/login", "", `{"userId":"svc","password":"x","deviceId":"d2"}`, "sid=dv2; Path=/"),
+			// Distinct users that MUST NEVER merge: id+remember, POS terminal+pin, MFA otp+trustDevice, SAML RelayState, Basic+remember, >2^53 tenantId
+			mkHTTP("id-ann", "POST", "https://"+host+"/login", "", `{"id":"ann","password":"x","remember":true}`, "sid=idann; Path=/"),
+			mkHTTP("id-bob", "POST", "https://"+host+"/login", "", `{"id":"bob","password":"x","remember":true}`, "sid=idbob; Path=/"),
+			mkHTTP("pos-1", "POST", "https://"+host+"/pos/login", "", `{"terminal":"T1","pin":"1234"}`, "sid=pos1; Path=/"),
+			mkHTTP("pos-2", "POST", "https://"+host+"/pos/login", "", `{"terminal":"T1","pin":"5678"}`, "sid=pos2; Path=/"),
+			mkHTTP("mfa-1", "POST", "https://"+host+"/mfa/verify", "", `{"otp":"111111","trustDevice":true}`, "sid=mfa1; Path=/"),
+			mkHTTP("mfa-2", "POST", "https://"+host+"/mfa/verify", "", `{"otp":"222222","trustDevice":true}`, "sid=mfa2; Path=/"),
+			mkHTTP("saml-1", "POST", "https://"+host+"/saml/acs", "", "SAMLResponse=aaa&RelayState=%2Fhome", "sid=saml1; Path=/"),
+			mkHTTP("saml-2", "POST", "https://"+host+"/saml/acs", "", "SAMLResponse=bbb&RelayState=%2Fhome", "sid=saml2; Path=/"),
+			mkHTTPAuth("bas-ann", "https://"+host+"/login", "Basic YW5uOnB3", `{"remember":true}`, "sid=bann; Path=/"),
+			mkHTTPAuth("bas-bob", "https://"+host+"/login", "Basic Ym9iOnB3", `{"remember":true}`, "sid=bbob; Path=/"),
+			mkHTTP("big-1", "POST", "https://"+host+"/api/login", "", `{"tenantId":9007199254740993,"username":"admin","password":"x"}`, "sid=big1; Path=/"),
+			mkHTTP("big-2", "POST", "https://"+host+"/api/login", "", `{"tenantId":9007199254740994,"username":"admin","password":"x"}`, "sid=big2; Path=/"),
+		}
+		mmCL := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmCL.Close()
+		setRecordedAllSlice(mmCL, csrfAndLeakMocks)
+		mmCL.SetFilteredMocks(csrfAndLeakMocks)
+		idxCL := integrations.LoginWallIndexFor(mmCL, models.HTTP)
+		if !idxCL.SameCookieLogin(host, "JSESSIONID=sp1", "JSESSIONID=sp2") {
+			t.Error("Spring _csrf same-user login MUST link")
+		}
+		if !idxCL.SameCookieLogin(host, "PHPSESSID=sy1", "PHPSESSID=sy2") {
+			t.Error("Symfony _csrf_token same-user login MUST link")
+		}
+		if !idxCL.SameCookieLogin(host, "asp=as1", "asp=as2") {
+			t.Error("ASP.NET __RequestVerificationToken same-user login MUST link")
+		}
+		if !idxCL.SameCookieLogin(host, "sid=dv1", "sid=dv2") {
+			t.Error("JSON deviceId same-user login MUST link")
+		}
+		for _, pair := range [][3]string{
+			{"id_ann_bob", "sid=idann", "sid=idbob"},
+			{"pos_terminal_pin", "sid=pos1", "sid=pos2"},
+			{"mfa_otp_trust", "sid=mfa1", "sid=mfa2"},
+			{"saml_relaystate", "sid=saml1", "sid=saml2"},
+			{"basic_remember", "sid=bann", "sid=bbob"},
+			{"big_tenant_64bit", "sid=big1", "sid=big2"},
+		} {
+			if idxCL.SameCookieLogin(host, pair[1], pair[2]) {
+				t.Errorf("%s: distinct users MUST NOT link (%s vs %s)", pair[0], pair[1], pair[2])
+			}
+		}
 	})
 }
