@@ -1575,6 +1575,427 @@ func isLearnProseFreeText(s string) bool {
 	return len(strings.Fields(s)) >= 2
 }
 
+// hasDifferentLoginOrIdentityHeaderForServed reports whether live input
+// represents a DIFFERENT logged-in user or changed explicit non-Authorization
+// identity header compared to recorded mock m. Same-user SigV4 signature
+// rotation, rotated same-user JWTs, and Idempotency-Key changes return false.
+func hasDifferentLoginOrIdentityHeaderForServed(input *req, m *models.Mock, n strictNoise) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	if cls, _, _, _ := classifyLoginDetail(input, m, n); cls == loginOtherKnown {
+		return true
+	}
+	isStrictIdentityHeader := func(lk string) bool {
+		switch lk {
+		case "proxy-authorization", "cookie", "x-api-key", "api-key", "x-auth-token",
+			"x-forwarded-user", "x-remote-user", "x-auth-user",
+			"x-user-id", "x-tenant-id", "x-account-id", "x-org-id", "x-client-id":
+			return true
+		}
+		return false
+	}
+	recKeys := make([]string, 0, len(m.Spec.HTTPReq.Header))
+	for hk := range m.Spec.HTTPReq.Header {
+		recKeys = append(recKeys, hk)
+	}
+	sort.Strings(recKeys)
+	recAuth := make(map[string]string)
+	for _, hk := range recKeys {
+		lk := strings.ToLower(strings.TrimSpace(hk))
+		if !isStrictIdentityHeader(lk) {
+			continue
+		}
+		if _, seen := recAuth[lk]; !seen {
+			recAuth[lk] = m.Spec.HTTPReq.Header[hk]
+		}
+	}
+	liveAuth := make(map[string][]string)
+	for hk, vs := range input.header {
+		lk := strings.ToLower(strings.TrimSpace(hk))
+		if !isStrictIdentityHeader(lk) {
+			continue
+		}
+		liveAuth[lk] = append(liveAuth[lk], vs...)
+	}
+	checked := make(map[string]struct{}, len(recAuth)+len(liveAuth))
+	for lk := range recAuth {
+		checked[lk] = struct{}{}
+	}
+	for lk := range liveAuth {
+		checked[lk] = struct{}{}
+	}
+	for lk := range checked {
+		rv, inRec := recAuth[lk]
+		lvs, inLive := liveAuth[lk]
+		if n.header[lk] {
+			continue
+		}
+		if inRec != inLive {
+			return true
+		}
+		if !sameHeaderValue(lk, rv, lvs) {
+			return true
+		}
+	}
+	return false
+}
+
+// isNumberedBusinessID reports whether recStr and liveStr look like a pinned
+// business reference ID of the form "<letters>[-_]<digits>" (e.g. "ord-12345"
+// -> "ord-67890"), excluding host/pod/node/instance fields.
+func isNumberedBusinessID(path, recStr, liveStr string) bool {
+	leaf := path
+	if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 {
+		leaf = leaf[dot+1:]
+	}
+	if br := strings.IndexByte(leaf, '['); br >= 0 {
+		leaf = leaf[:br]
+	}
+	switch strings.ToLower(leaf) {
+	case "host", "hostname", "pod", "pod_name", "podname", "node", "node_name", "nodename", "instance", "instance_id":
+		return false
+	}
+	isNumID := func(s string) bool {
+		if len(s) < 5 || len(s) > 32 {
+			return false
+		}
+		sep := strings.IndexAny(s, "-_")
+		if sep < 2 || sep > 10 || sep+3 > len(s) {
+			return false
+		}
+		for i := 0; i < sep; i++ {
+			c := s[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+				return false
+			}
+		}
+		for i := sep + 1; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return isNumID(recStr) && isNumID(liveStr)
+}
+
+// strictNoiseDetectServedDynamicBody extracts safe ReqBodyNoise marks for a
+// recording that strictDynamicValServeMode has already decided to serve under
+// --mock-noise-detection. It covers app-made fields (UUID/timestamp), measured
+// fields (duration_ms), nested JSON-in-string payloads (marking the outer
+// string field such as body.Entries[].Detail or body.Message), and served
+// unclear fields (otp, hostname, pid, dates, nanoid, free-text prose), while
+// keeping user regex patterns, clock-barred paths, identity/WHO keys, secrets,
+// different-user logins, structural/boolean diffs, and numbered business IDs
+// (ord-12345) strictly closed.
+func strictNoiseDetectServedDynamicBody(
+	ctx context.Context,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+	cand dynamicMatchCandidate,
+) map[string][]string {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || len(input.body) == 0 || len(input.body) > maxNoiseDetectBodyBytes {
+		return nil
+	}
+	if n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled() || n.noiseEngine.StrictEnabled() {
+		return nil
+	}
+	if cand.hasClockMismatch || hasDifferentLoginOrIdentityHeaderForServed(input, m, n) {
+		return nil
+	}
+	r := m.Spec.HTTPReq
+	if len(strictHeadDiff(ctx, input, live, m, n)) > 0 {
+		return nil
+	}
+	k := newStrictKnown(m, n, nil)
+	k.envCtx = ctx
+	if len(k.clockDiffs(ctx, input, m)) > 0 {
+		return nil
+	}
+	recBody := recordedBody(r)
+	if len(recBody) == 0 || len(recBody) > maxNoiseDetectBodyBytes {
+		return nil
+	}
+	detected, comparable := n.noiseEngine.Detect(m, input.body, n.userBodyNoiseRaw)
+	if !comparable || len(detected) == 0 {
+		return nil
+	}
+	clockLegacy := make(map[string]struct{}, len(k.clocks)*2)
+	for cp := range k.clocks {
+		clockLegacy[cp] = struct{}{}
+		clockLegacy[collapseClockArrayIndices(cp)] = struct{}{}
+	}
+	for kPath := range mocknoise.StripBodyPrefix(detected) {
+		if pats, ok := n.body.Patterns(kPath); ok && len(pats) > 0 {
+			return nil
+		}
+		if k.noiseBarred("body." + kPath) {
+			return nil
+		}
+		if _, isClock := clockLegacy["body."+kPath]; isClock {
+			delete(detected, "body."+kPath)
+			delete(detected, kPath)
+			continue
+		}
+		if isNoiseLearnBlockedKey(kPath) {
+			return nil
+		}
+	}
+	if len(detected) == 0 {
+		return nil
+	}
+
+	known := n.noiseEngine.KnownNoise(m, n.userBodyNoiseRaw)
+	var valIsNoise func(string) bool
+	if nc := util.NewNoiseChecker(m.Noise); nc != nil {
+		valIsNoise = nc.IsNoisy
+	}
+
+	switch {
+	case pkg.IsJSON(recBody) && pkg.IsJSON(input.body):
+		recVal, okR := decodeJSONDoc(recBody)
+		liveVal, okL := decodeJSONDoc(input.body)
+		if !okR || !okL {
+			return nil
+		}
+		matchedAny := false
+		if !walkJSONServedDynamic("", "", recVal, liveVal, known, detected, k, valIsNoise, 0, &matchedAny) || !matchedAny {
+			return nil
+		}
+	case isFormURLEncoded(r.Header):
+		if !verifyFormServedDynamic(string(recBody), string(input.body), known, detected, k, valIsNoise) {
+			return nil
+		}
+	default:
+		return nil
+	}
+
+	mMerged := *m
+	mMerged.Spec.ReqBodyNoise = mergeReqBodyNoise(m.Spec.ReqBodyNoise, detected)
+	nVerify := n
+	nVerify.unmaskMarks = false
+	kMerged := newStrictKnown(&mMerged, nVerify, nil)
+	kMerged.envCtx = ctx
+	if len(kMerged.bodyDiffs(r, input)) > 0 {
+		return nil
+	}
+	return detected
+}
+
+func isServedDynamicScalarSafe(path, recStr, liveStr string, nestedDepth int) bool {
+	if isNoiseLearnBlockedKey(path) {
+		return false
+	}
+	if (mismatch.LooksLikeSecretValue(recStr) && !looksLikeJWTString(recStr)) ||
+		(mismatch.LooksLikeSecretValue(liveStr) && !looksLikeJWTString(liveStr)) {
+		return false
+	}
+	if isNumberedBusinessID(path, recStr, liveStr) {
+		return false
+	}
+	if nestedDepth < 8 && pkg.IsJSON([]byte(recStr)) && pkg.IsJSON([]byte(liveStr)) {
+		recDoc, okR := decodeJSONDoc([]byte(recStr))
+		liveDoc, okL := decodeJSONDoc([]byte(liveStr))
+		if okR && okL {
+			return walkNestedJSONServedDynamic("", recDoc, liveDoc, nestedDepth+1)
+		}
+	}
+	return true
+}
+
+func walkNestedJSONServedDynamic(path string, rec, live any, nestedDepth int) bool {
+	if nestedDepth > 16 {
+		return false
+	}
+	switch rv := rec.(type) {
+	case map[string]any:
+		lv, ok := live.(map[string]any)
+		if !ok || len(rv) != len(lv) {
+			return false
+		}
+		for key, rChild := range rv {
+			lChild, exists := lv[key]
+			if !exists {
+				return false
+			}
+			next := key
+			if path != "" {
+				next = path + "." + key
+			}
+			if !walkNestedJSONServedDynamic(next, rChild, lChild, nestedDepth+1) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		lv, ok := live.([]any)
+		if !ok || len(rv) != len(lv) {
+			return false
+		}
+		for i := range rv {
+			if !walkNestedJSONServedDynamic(path, rv[i], lv[i], nestedDepth+1) {
+				return false
+			}
+		}
+		return true
+	case string:
+		lv, ok := live.(string)
+		if !ok {
+			return false
+		}
+		if rv == lv {
+			return true
+		}
+		return isServedDynamicScalarSafe(path, rv, lv, nestedDepth)
+	case json.Number:
+		lv, ok := live.(json.Number)
+		if !ok {
+			return false
+		}
+		if rv.String() == lv.String() {
+			return true
+		}
+		return isServedDynamicScalarSafe(path, rv.String(), lv.String(), nestedDepth)
+	case bool:
+		lv, ok := live.(bool)
+		return ok && rv == lv
+	case nil:
+		return live == nil
+	default:
+		return false
+	}
+}
+
+func walkJSONServedDynamic(exactPath, legacyPath string, rec, live any, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, depth int, matchedAny *bool) bool {
+	if depth > 64 {
+		return false
+	}
+	if isPathKnownNoise(exactPath, legacyPath, rec, live, known, k) {
+		return true
+	}
+	switch rv := rec.(type) {
+	case map[string]any:
+		lv, ok := live.(map[string]any)
+		if !ok || len(rv) != len(lv) {
+			return false
+		}
+		for key, rChild := range rv {
+			lChild, exists := lv[key]
+			if !exists {
+				return false
+			}
+			nextExact := key
+			nextLegacy := key
+			if exactPath != "" {
+				nextExact = exactPath + "." + key
+				nextLegacy = legacyPath + "." + key
+			}
+			if !walkJSONServedDynamic(nextExact, nextLegacy, rChild, lChild, known, detected, k, valIsNoise, depth+1, matchedAny) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		lv, ok := live.([]any)
+		if !ok || len(rv) != len(lv) {
+			return false
+		}
+		for i := range rv {
+			nextExact := exactPath + "[" + strconv.Itoa(i) + "]"
+			nextLegacy := legacyPath + "[]"
+			if !walkJSONServedDynamic(nextExact, nextLegacy, rv[i], lv[i], known, detected, k, valIsNoise, depth+1, matchedAny) {
+				return false
+			}
+		}
+		return true
+	case string:
+		lv, ok := live.(string)
+		if !ok {
+			return false
+		}
+		if rv == lv {
+			return true
+		}
+		if valIsNoise != nil && (valIsNoise(rv) || valIsNoise(lv)) {
+			return true
+		}
+		if !isPathDetected(exactPath, detected) && !isPathDetected(legacyPath, detected) {
+			return false
+		}
+		if !isServedDynamicScalarSafe(legacyPath, rv, lv, 0) {
+			return false
+		}
+		*matchedAny = true
+		return true
+	case json.Number:
+		lv, ok := live.(json.Number)
+		if !ok {
+			return false
+		}
+		if rv.String() == lv.String() {
+			return true
+		}
+		if valIsNoise != nil && (valIsNoise(rv.String()) || valIsNoise(lv.String())) {
+			return true
+		}
+		if !isPathDetected(exactPath, detected) && !isPathDetected(legacyPath, detected) {
+			return false
+		}
+		if !isServedDynamicScalarSafe(legacyPath, rv.String(), lv.String(), 0) {
+			return false
+		}
+		*matchedAny = true
+		return true
+	case bool:
+		lv, ok := live.(bool)
+		return ok && rv == lv
+	case nil:
+		return live == nil
+	default:
+		return false
+	}
+}
+
+func verifyFormServedDynamic(recStr, liveStr string, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool) bool {
+	recVals, errR := url.ParseQuery(recStr)
+	liveVals, errL := url.ParseQuery(liveStr)
+	if errR != nil || errL != nil || len(recVals) != len(liveVals) {
+		return false
+	}
+	matchedAny := false
+	for key, rvs := range recVals {
+		lvs, exists := liveVals[key]
+		if !exists || len(rvs) != len(lvs) {
+			return false
+		}
+		if isPathKnownNoise(key, key, strings.Join(rvs, ","), strings.Join(lvs, ","), known, k) {
+			continue
+		}
+		for i := range rvs {
+			if rvs[i] == lvs[i] {
+				continue
+			}
+			if valIsNoise != nil && (valIsNoise(rvs[i]) || valIsNoise(lvs[i])) {
+				continue
+			}
+			if isFormBoolLiteral(rvs[i]) || isFormBoolLiteral(lvs[i]) {
+				return false
+			}
+			if !isPathDetected(key, detected) {
+				return false
+			}
+			if !isServedDynamicScalarSafe(key, rvs[i], lvs[i], 0) {
+				return false
+			}
+			matchedAny = true
+		}
+	}
+	return matchedAny
+}
+
 // learnedNoiseForDynamicUnclearPick learns non-WHO body multi-word prose
 // fields when --mock-noise-detection is ON and strictDynamicValServeMode
 // serves an owned, unambiguous (or all-owned same-field) unclear body-value
