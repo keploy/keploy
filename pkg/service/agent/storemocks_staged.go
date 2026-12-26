@@ -25,11 +25,20 @@ import (
 )
 
 const (
-	// defaultDiskStoreMemCapBytes caps DiskMocks' in-memory encoded record cache
-	// (matching DiskMocks' default residentBudgetBytes) when no container memory
-	// budget scales it lower.
-	defaultDiskStoreMemCapBytes int64 = 64 << 20
-	minDiskStoreMemCapBytes     int64 = 4 << 20
+	// defaultDiskStoreMemCapBytes caps DiskMocks' normal in-memory encoded
+	// record cache (matching DiskMocks' default residentBudgetBytes) when no
+	// container memory budget scales it lower. Larger sets stream directly to
+	// the unlinked temp file (hot in the OS page cache) without pinning tens
+	// of MiB in Go heap.
+	defaultDiskStoreMemCapBytes int64 = 512 << 10
+	minDiskStoreMemCapBytes     int64 = 128 << 10
+
+	// defaultDiskStoreFallbackCapBytes / minDiskStoreFallbackCapBytes preserve
+	// the legacy in-memory ceiling (up to 64 MiB, scaled to B/8, floor 4 MiB)
+	// ONLY as a fail-open fallback if /tmp runs out of space during upload.
+	defaultDiskStoreFallbackCapBytes int64 = 64 << 20
+	minDiskStoreFallbackCapBytes     int64 = 4 << 20
+	unfilteredDiskFallbackCapBytes   int64 = 8 << 20
 
 	// batchSpillThresholdBytes bounds how much spillable HTTP/Mongo response
 	// payload StoreMocksBatch keeps in RAM across a single batch decode before
@@ -43,12 +52,33 @@ const (
 func diskStoreMemBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
 	capBytes := defaultDiskStoreMemCapBytes
 	if resBudget.BudgetBytes > 0 {
-		if scaled := resBudget.BudgetBytes / 8; scaled < capBytes {
+		if scaled := resBudget.BudgetBytes / 512; scaled < capBytes {
 			capBytes = scaled
 		}
 	}
 	if capBytes < minDiskStoreMemCapBytes {
 		capBytes = minDiskStoreMemCapBytes
+	}
+	return capBytes
+}
+
+func diskStoreFallbackMemBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
+	capBytes := defaultDiskStoreFallbackCapBytes
+	if resBudget.BudgetBytes > 0 {
+		if scaled := resBudget.BudgetBytes / 8; scaled < capBytes {
+			capBytes = scaled
+		}
+	}
+	if capBytes < minDiskStoreFallbackCapBytes {
+		capBytes = minDiskStoreFallbackCapBytes
+	}
+	return capBytes
+}
+
+func unfilteredDiskFallbackMemBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
+	capBytes := unfilteredDiskFallbackCapBytes
+	if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < capBytes {
+		capBytes = scaled
 	}
 	return capBytes
 }
@@ -283,6 +313,7 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 		if diskErr != nil {
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
+			d.SetDiskFallbackBudget(diskStoreFallbackMemBudgetBytes(resBudget))
 			d.SetIndexBudget(resBudget.IndexBudgetBytes)
 			if capBytes := resBudget.BudgetBytes / 4; capBytes > 0 && capBytes < (128<<20) {
 				d.SetStartupCacheBudget(capBytes)
@@ -293,13 +324,14 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 	var unfilteredDisk *proxyPkg.DiskMocks
 	if req.UnfilteredCount > 0 && (disk != nil || req.UnfilteredCount > unfilteredResidentLimit || int64(req.UnfilteredCount)*3072 > resBudget.BudgetBytes) {
 		unfMemCap := int64(unfilteredDiskBudgetBytes)
-		if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < unfMemCap {
+		if scaled := resBudget.BudgetBytes / 1024; scaled > 0 && scaled < unfMemCap {
 			unfMemCap = scaled
 		}
 		ud, udErr := proxyPkg.NewDiskMocksWithBudget(a.logger, unfMemCap)
 		if udErr != nil {
 			a.logger.Warn("on-disk unfiltered mock store unavailable; keeping unfiltered mocks resident", zap.Error(udErr))
 		} else {
+			ud.SetDiskFallbackBudget(unfilteredDiskFallbackMemBudgetBytes(resBudget))
 			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
 			ud.SetSortByReqTime()
 			ud.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
