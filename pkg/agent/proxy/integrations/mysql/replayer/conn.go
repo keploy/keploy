@@ -435,7 +435,7 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 					if !hr41At(m, idx) {
 						continue
 					}
-					exp, ok := m.Spec.MySQLRequests[idx].PacketBundle.Message.(*mysql.HandshakeResponse41Packet)
+					exp, ok := m.Spec.MySQLRequests[idx].Message.(*mysql.HandshakeResponse41Packet)
 					if !ok || exp == nil {
 						continue
 					}

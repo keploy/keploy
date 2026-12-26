@@ -56,17 +56,19 @@ type mysqlBgWriteShapeKey struct {
 type mysqlBgWriteIndexSlot struct{}
 
 type mysqlBgWriteIndex struct {
-	mu      sync.Mutex
-	setKey  uint64
-	built   bool
-	byShape map[mysqlBgWriteShapeKey][]*models.Mock
-	usedSeq map[string]uint64
-	nextSeq uint64
+	mu          sync.Mutex
+	setKey      uint64
+	built       bool
+	byShape     map[mysqlBgWriteShapeKey][]*models.Mock
+	bgWordSkels map[mysqlBgWriteShapeKey]map[string]struct{}
+	usedSeq     map[string]uint64
+	nextSeq     uint64
 }
 
 func (idx *mysqlBgWriteIndex) resetLocked() {
 	idx.built = false
 	idx.byShape = nil
+	idx.bgWordSkels = nil
 	idx.usedSeq = nil
 	idx.nextSeq = 0
 	idx.setKey = 0
@@ -343,12 +345,29 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 		})
 	}
 
+	bgWordSkels := make(map[mysqlBgWriteShapeKey]map[string]struct{}, len(byShape))
 	for k := range byShape {
 		list := byShape[k]
 		sort.SliceStable(list, func(i, j int) bool {
 			return mysqlOutsideOrderLess(list[i], list[j])
 		})
 		byShape[k] = list
+		expectedLen := -1
+		if k.reqType == comStmtExecute {
+			expectedLen = k.paramLen
+		}
+		for _, m := range list {
+			sk := mysqlWriteWordSkeletonMock(m, k.reqType, expectedLen)
+			if sk == "" {
+				continue
+			}
+			set := bgWordSkels[k]
+			if set == nil {
+				set = make(map[string]struct{}, 2)
+				bgWordSkels[k] = set
+			}
+			set[sk] = struct{}{}
+		}
 	}
 
 	idx.mu.Lock()
@@ -358,6 +377,7 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	}
 	idx.setKey = setKey
 	idx.byShape = byShape
+	idx.bgWordSkels = bgWordSkels
 	idx.built = true
 	if idx.usedSeq == nil {
 		idx.usedSeq = make(map[string]uint64, 16)
@@ -367,6 +387,19 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 		idx.armWhenRestaged(mockDb, setKey)
 	}
 	return byShape
+}
+
+func (idx *mysqlBgWriteIndex) wordSkeletonsFor(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	key mysqlBgWriteShapeKey,
+) map[string]struct{} {
+	idx.ensureBuilt(ctx, mockDb, gate)
+	idx.mu.Lock()
+	skels := idx.bgWordSkels[key]
+	idx.mu.Unlock()
+	return skels
 }
 
 // pickMySQLInTestBackgroundWrite handles background writes arriving during an
@@ -520,7 +553,7 @@ func pickMySQLInTestBackgroundWrite(
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false
 	}
-	if writeRepeatRefused || mockDb == nil || integrations.IsOutsideTest(mockDb) || isMySQLLearnRound(ctx) {
+	if writeRepeatRefused || mockDb == nil || integrations.IsOutsideTest(mockDb) || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return nil, false
 	}
 	shapeKey, ok := mysqlWriteShapeOfLive(req, liveSQL, liveStatementParams)

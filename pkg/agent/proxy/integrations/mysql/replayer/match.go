@@ -729,7 +729,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			// Door (c): allow an equal start-up copy to answer a plain READ
 			// before any spent look-alike (passing the real isWrite=false to
 			// OwnRepeatCall so worker-scope recordings stay hidden).
-			if hidden {
+			if hidden && (miss == nil || !miss.ownAuthRefused) {
 				startupDb := integrations.OwnRepeatCall(held, call, isWrite, func() bool { return true })
 				startupOpts := opts
 				startupOpts.refused = nil
@@ -745,7 +745,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			// Door (d) fallback: a repeated drifted plain READ with no exact
 			// own or equal start-up copy answers with the last spent matching
 			// own recording.
-			if sg, hasSG := held.(integrations.StagingGenerations); hasSG {
+			if sg, hasSG := held.(integrations.StagingGenerations); hasSG && (miss == nil || !miss.ownAuthRefused) {
 				if own == nil {
 					own = ownCommands.Of(held, commandType(req.PacketBundle))
 				}
@@ -815,7 +815,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			ep, _ := req.Message.(*mysql.StmtExecutePacket)
 			allNullLiveExec = mysqlExecAllRecordedParamsNull(ep)
 		}
-		if !allNullLiveExec {
+		if !allNullLiveExec && (miss == nil || !miss.ownAuthRefused) {
 			if ccResp, hit := tryMySQLColdCacheRead(ctx, logger, req, held, decodeCtx, noiseEngine, userBodyNoise, restaged); hit {
 				return ccResp, true, nil, nil
 			}
@@ -1100,7 +1100,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		mysqlCommandIsWrite(req, decodeCtx)
 	outsideWriteClaimed := false
 	var outsideWriteExecNoiseCands []*models.Mock
-	var skippedOtherAuthField, skippedOtherAuthRec, skippedOtherAuthLive string
+	var skippedOwnAuthMock *models.Mock
+	var skippedOwnAuthField, skippedOwnAuthRec, skippedOwnAuthLive, skippedOwnAuthQuery string
+	var skippedOtherAuthMock *models.Mock
+	var skippedOtherAuthField, skippedOtherAuthRec, skippedOtherAuthLive, skippedOtherAuthQuery string
 	if opts.probed == nil && decodeCtx != nil {
 		if ldb, luser := mysqlLiveDBAndUser(decodeCtx); ldb != "" || luser != "" {
 			noteMySQLLiveAuth(mockDb, ldb, luser)
@@ -2468,21 +2471,23 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					if ctx != nil && ctx.Err() != nil {
 						return nil, false, nil, ctx.Err()
 					}
-					responseCopy := &mysql.Response{
-						PacketBundle: ent.resp.PacketBundle,
-						Payload:      ent.resp.Payload,
+					if ent.mock.Name == "" || mockDb.MarkMockAsUsed(*ent.mock) {
+						responseCopy := &mysql.Response{
+							PacketBundle: ent.resp.PacketBundle,
+							Payload:      ent.resp.Payload,
+						}
+						responseCopy = bindPreparedStmtResponse(logger, debugOn, req, responseCopy, decodeCtx)
+						stateServed(ctx, ent.mock, &req.PacketBundle, &responseCopy.PacketBundle)
+						if opts.served != nil {
+							*opts.served = servedRecording{mock: ent.mock, own: false, window: winStart}
+						}
+						integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+							Kind:     models.MySQL,
+							Matched:  true,
+							MockName: ent.mock.Name,
+						})
+						return responseCopy, true, nil, nil
 					}
-					responseCopy = bindPreparedStmtResponse(logger, debugOn, req, responseCopy, decodeCtx)
-					stateServed(ctx, ent.mock, &req.PacketBundle, &responseCopy.PacketBundle)
-					if opts.served != nil {
-						*opts.served = servedRecording{mock: ent.mock, own: false, window: winStart}
-					}
-					integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
-						Kind:     models.MySQL,
-						Matched:  true,
-						MockName: ent.mock.Name,
-					})
-					return responseCopy, true, nil, nil
 				}
 			}
 		} else if req.Header.Type == sCOM_STMT_CLOSE {
@@ -2493,16 +2498,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						if ctx != nil && ctx.Err() != nil {
 							return nil, false, nil, ctx.Err()
 						}
-						stateServed(ctx, cm, &req.PacketBundle, nil)
-						if opts.served != nil {
-							*opts.served = servedRecording{mock: cm, own: false, window: winStart}
+						if cm.Name == "" || mockDb.MarkMockAsUsed(*cm) {
+							stateServed(ctx, cm, &req.PacketBundle, nil)
+							if opts.served != nil {
+								*opts.served = servedRecording{mock: cm, own: false, window: winStart}
+							}
+							integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+								Kind:     models.MySQL,
+								Matched:  true,
+								MockName: cm.Name,
+							})
+							return &mysql.Response{}, true, nil, nil
 						}
-						integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
-							Kind:     models.MySQL,
-							Matched:  true,
-							MockName: cm.Name,
-						})
-						return &mysql.Response{}, true, nil, nil
 					}
 				}
 			}
@@ -2696,16 +2703,32 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			if mysqlExactMatching(mockDb) &&
 				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) {
 				if f, rv, lv := mysqlOtherAuthDiff(mockDb, mock, decodeCtx); f != "" {
-					if skippedOtherAuthField == "" {
-						skippedOtherAuthField, skippedOtherAuthRec, skippedOtherAuthLive = f, rv, lv
+					if recSQL, matchedCmd := mysqlMockMatchesLiveCommandIgnoringAuth(mock, req, liveStatement, liveExec, liveStatementParams, statementQuery); matchedCmd {
+						if !outside && testsOwn(mock) {
+							if skippedOwnAuthMock == nil {
+								skippedOwnAuthMock = mock
+								skippedOwnAuthField, skippedOwnAuthRec, skippedOwnAuthLive, skippedOwnAuthQuery = f, rv, lv, recSQL
+							}
+						} else if skippedOtherAuthMock == nil {
+							skippedOtherAuthMock = mock
+							skippedOtherAuthField, skippedOtherAuthRec, skippedOtherAuthLive, skippedOtherAuthQuery = f, rv, lv, recSQL
+						}
 					}
 					continue
 				}
 			}
 			if exactServing && !outside && testsOwn(mock) &&
-				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
-				mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, mock) {
-				continue
+				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) {
+				if mysqlNonTxWriteBlocksInTxOwn(decodeCtx, req, mock) {
+					continue
+				}
+				bgCheckSQL := liveStatement
+				if req.Header.Type == sCOM_STMT_EXEC {
+					bgCheckSQL = liveStmtQuery
+				}
+				if mysqlBgWordSkeletonBlocksOwnWrite(ctx, mockDb, gate, req, bgCheckSQL, liveStatementParams, decodeCtx, mock) {
+					continue
+				}
 			}
 			// Never re-serve a used outside DML write carrying a non-zero
 			// LastInsertID / non-OK answer during a test (preventing duplicate
@@ -4578,10 +4601,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			return nil, false, nil, err
 		}
 	}
-	if len(lost) > 0 && matchedMock != nil {
+	if skippedOwnAuthMock != nil && matchedMock != nil && !testsOwn(matchedMock) {
 		if outsideWriteClaimed {
 			unclaimMySQLOutsideMock(mockDb, matchedMock.Name)
 			outsideWriteClaimed = false
+		}
+		matchedMock = nil
+		matchedResp = nil
+	}
+
+	if len(lost) > 0 && matchedMock != nil {
+		if outsideWriteClaimed {
+			unclaimMySQLOutsideMock(mockDb, matchedMock.Name)
 		}
 		miss := unknownStatementsMiss(lost, matchedMock, mysqlCandidates)
 		miss.places = logged.places().or(miss.places)
@@ -4595,7 +4626,8 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		return nil, false, nil, nil
 	}
 
-	if matchedResp == nil && exactServing && !outside && !opts.exactOnly &&
+	if (matchedResp == nil || (matchedMock != nil && !testsOwn(matchedMock))) &&
+		exactServing && !outside && !opts.exactOnly &&
 		(noiseEngine == nil || !noiseEngine.StrictEnabled()) &&
 		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
 		mysqlCommandIsWrite(req, decodeCtx) {
@@ -4604,6 +4636,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			reclaimSQL = liveStmtQuery
 		}
 		if rm := tryReclaimMySQLStolenOwnWrite(ctx, logger, mockDb, gate, req, reclaimSQL, liveStatementParams, decodeCtx); rm != nil {
+			if outsideWriteClaimed && matchedMock != nil {
+				unclaimMySQLOutsideMock(mockDb, matchedMock.Name)
+				outsideWriteClaimed = false
+			}
 			matchedMock = rm
 			matchedResp = &rm.Spec.MySQLResponses[0]
 			reclaimed = true
@@ -5078,12 +5114,32 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				miss.nextSteps = unknown.nextSteps
 			}
 		}
-		if skippedOtherAuthField != "" && (mysqlCandidates == 0 || miss.strictRejected == 0) {
-			otherWhy := fmt.Sprintf("matching recordings belong to another %s (recorded %q, live %q)", skippedOtherAuthField, skippedOtherAuthRec, skippedOtherAuthLive)
+		authMock, authField, authRec, authLive, authQuery := skippedOwnAuthMock, skippedOwnAuthField, skippedOwnAuthRec, skippedOwnAuthLive, skippedOwnAuthQuery
+		if authMock == nil {
+			authMock, authField, authRec, authLive, authQuery = skippedOtherAuthMock, skippedOtherAuthField, skippedOtherAuthRec, skippedOtherAuthLive, skippedOtherAuthQuery
+		}
+		if authMock != nil && (skippedOwnAuthMock != nil || mysqlCandidates == 0 || miss.strictRejected == 0) {
+			miss.ownAuthRefused = skippedOwnAuthMock != nil
+			if miss.matchPhase == models.MatchPhaseNoMocks {
+				miss.matchPhase = models.MatchPhaseExhausted
+			}
+			if miss.candidateCount == 0 {
+				miss.candidateCount = 1
+			}
+			if miss.closestMock == "" || skippedOwnAuthMock != nil {
+				miss.closestMock = authMock.Name
+			}
+			if miss.closestQuery == "" && authQuery != "" {
+				miss.closestQuery = authQuery
+			}
+			otherWhy := fmt.Sprintf("%s mismatch: recorded %q, live %q (recording %s)", authField, authRec, authLive, authMock.Name)
 			if miss.why != "" {
-				miss.why += "\n" + otherWhy
+				miss.why = otherWhy + "\n" + miss.why
 			} else {
 				miss.why = otherWhy
+			}
+			if miss.nextSteps == "" || skippedOwnAuthMock != nil {
+				miss.nextSteps = fmt.Sprintf("%s mismatch (recorded %q, live %q): recording %s belongs to another recorded %s.", authField, authRec, authLive, authMock.Name, authField)
 			}
 		}
 		if miss.nextSteps == "" && gate.exactRejected > 0 {
@@ -5147,7 +5203,6 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if ctx != nil && ctx.Err() != nil {
 			if outsideWriteClaimed && matchedMock != nil {
 				unclaimMySQLOutsideMock(mockDb, matchedMock.Name)
-				outsideWriteClaimed = false
 			}
 			return nil, false, nil, ctx.Err()
 		}
@@ -5171,7 +5226,6 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if okk := updateMockWithOutside(ctx, logger, matchedMock, mockDb, detectedNoise, oc, isAhead(matchedMock)); !okk {
 			if outsideWriteClaimed && matchedMock != nil {
 				unclaimMySQLOutsideMock(mockDb, matchedMock.Name)
-				outsideWriteClaimed = false
 			}
 			if liveGuard != nil {
 				liveGuard(false)

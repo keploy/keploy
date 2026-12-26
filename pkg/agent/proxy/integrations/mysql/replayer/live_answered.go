@@ -1003,7 +1003,12 @@ func (idx *mysqlSetAuthIndex) ensureBuilt(mockDb integrations.MockMemDb) {
 				recordMock(m)
 			}
 		}
-		if ms, err := rootDb.GetSessionMocks(); err == nil { //nolint:staticcheck // fallback scan for stores without RangeRecordedSet
+		if ms, err := rootDb.GetStartupMocks(); err == nil {
+			for _, m := range ms {
+				recordMock(m)
+			}
+		}
+		if ms, err := rootDb.GetSessionScopedMocks(); err == nil {
 			for _, m := range ms {
 				recordMock(m)
 			}
@@ -1214,6 +1219,74 @@ func mysqlOtherAuthDiff(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx
 func mysqlOwnAuthIsOtherKnown(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext) bool {
 	field, _, _ := mysqlOtherAuthDiff(mockDb, m, decodeCtx)
 	return field != ""
+}
+
+// mysqlMockMatchesLiveCommandIgnoringAuth reports whether m records the exact
+// same COM_QUERY or COM_STMT_EXECUTE statement and parameter values as req
+// (ignoring login user and database). It returns the resolved recorded SQL
+// string when matched so miss reports can identify the recording cleanly.
+func mysqlMockMatchesLiveCommandIgnoringAuth(
+	m *models.Mock,
+	req mysql.Request,
+	liveStatement string,
+	liveExec liveExecStatement,
+	liveStatementParams int,
+	statementQuery func(*mysql.PacketBundle, string, uint32) (string, error),
+) (string, bool) {
+	if m == nil || m.Kind != models.MySQL || req.Header == nil || len(m.Spec.MySQLRequests) == 0 {
+		return "", false
+	}
+	var rec *mysql.Request
+	for i := range m.Spec.MySQLRequests {
+		r := &m.Spec.MySQLRequests[i]
+		if r.Header != nil && r.Header.Type == req.Header.Type {
+			rec = r
+			break
+		}
+	}
+	if rec == nil {
+		return "", false
+	}
+	switch req.Header.Type {
+	case comQuery:
+		if liveStatement == "" {
+			return "", false
+		}
+		qp, ok := rec.Message.(*mysql.QueryPacket)
+		if !ok || qp == nil || qp.Query == "" {
+			return "", false
+		}
+		if sqlStatementIdentity(qp.Query) != liveStatement {
+			return "", false
+		}
+		return qp.Query, true
+	case comStmtExecute:
+		if liveExec.identity == "" {
+			return "", false
+		}
+		ep, ok := rec.Message.(*mysql.StmtExecutePacket)
+		if !ok || ep == nil {
+			return "", false
+		}
+		recSQL := ""
+		if statementQuery != nil {
+			if q, err := statementQuery(&rec.PacketBundle, m.Spec.Metadata["connID"], ep.StatementID); err == nil {
+				recSQL = q
+			}
+		}
+		if recSQL == "" {
+			recSQL = rec.StoredQuery()
+		}
+		if recSQL == "" || sqlStatementIdentity(recSQL) != liveExec.identity {
+			return "", false
+		}
+		if !executeParamsMatchExact(m, req, liveStatementParams) {
+			return "", false
+		}
+		return recSQL, true
+	default:
+		return "", false
+	}
 }
 
 // mysqlAuthFieldRank computes the 0..2 affinity rank of one auth field
@@ -1461,7 +1534,7 @@ func orderSliceByOwnAuth[T any](mockDb integrations.MockMemDb, cands []T, mockOf
 			}
 		}
 	}
-	if !hasAuth && !(hasConc && hasNonConc) {
+	if !hasAuth && (!hasConc || !hasNonConc) {
 		return cands
 	}
 	rankOf := func(c T) int {

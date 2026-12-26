@@ -160,6 +160,11 @@ type mockMiss struct {
 	// own recordings of it answered, ownRepeats), how many times the test
 	// recorded it (models.MissExtraCall); 0 for every other miss.
 	extraCall int
+	// ownAuthRefused is set when an open test's own recording matched this
+	// command and differed only in login user or database while the live name
+	// also appears in the recorded set. When set, post-miss fallbacks (such as
+	// cross-test cold-cache reads) must not serve another test's recording.
+	ownAuthRefused bool
 }
 
 // liveCommand is the live command msg as the miss's report shows it, by

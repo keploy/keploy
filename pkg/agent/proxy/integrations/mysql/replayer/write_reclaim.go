@@ -17,6 +17,10 @@ const (
 	mysqlMaxTakenByOtherWords     = 256
 )
 
+func isMySQLWordTokenByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
 // mysqlExtractFixedWordSkeleton extracts the lowercased sequence of real fixed
 // words from s (ASCII letters only, length >= 4, not all hex) in a single pass
 // with zero regular expressions. Tokens containing digits, underscores, or
@@ -31,16 +35,12 @@ func mysqlExtractFixedWordSkeleton(s string) string {
 	i := 0
 	n := len(s)
 	for i < n && i < mysqlWordSkeletonMaxScanBytes && kept < mysqlWordSkeletonMaxTokens {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+		if isMySQLWordTokenByte(s[i]) {
 			start := i
 			allLetters := true
 			allHex := true
-			for i < n {
+			for i < n && isMySQLWordTokenByte(s[i]) {
 				b := s[i]
-				if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
-					break
-				}
 				isLetter := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 				if !isLetter {
 					allLetters = false
@@ -113,6 +113,61 @@ func mysqlNonTxWriteBlocksInTxOwn(decodeCtx *wire.DecodeContext, req mysql.Reque
 	}
 	status, known := answeredStatus(m)
 	return known && status != 0 && status&serverStatusInTrans != 0
+}
+
+// mysqlBgWordSkeletonBlocksOwnWrite reports whether a live write during an
+// open test carries a fixed-word skeleton matching a recorded outside or
+// background write of the same SQL shape while differing from the own test's
+// write recording's fixed-word skeleton. This keeps a background writer
+// running in the same transaction mode (e.g. a JPA/Spring scheduled task
+// using SET autocommit=0) from stealing a request's own write recording.
+func mysqlBgWordSkeletonBlocksOwnWrite(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	req mysql.Request,
+	liveSQL string,
+	liveStatementParams int,
+	decodeCtx *wire.DecodeContext,
+	m *models.Mock,
+) bool {
+	if mockDb == nil || m == nil || req.Header == nil || liveSQL == "" || sqlIsReadOnly(liveSQL) {
+		return false
+	}
+	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
+		return false
+	}
+	if integrations.IsOutsideTest(mockDb) || integrations.MockReplaySession(mockDb) || isMySQLLearnRound(ctx) {
+		return false
+	}
+	if !mysqlCommandIsWrite(req, decodeCtx) {
+		return false
+	}
+	shapeKey, ok := mysqlWriteShapeOfLive(req, liveSQL, liveStatementParams)
+	if !ok {
+		return false
+	}
+	bgIdx := getMySQLBgWriteIndex(mockDb)
+	if bgIdx == nil {
+		return false
+	}
+	skels := bgIdx.wordSkeletonsFor(ctx, mockDb, gate, shapeKey)
+	if len(skels) == 0 {
+		return false
+	}
+	liveVals, ok := extractMySQLLiveSlotScalars(req, liveSQL, liveStatementParams)
+	if !ok || len(liveVals) == 0 {
+		return false
+	}
+	liveSkel := mysqlWordSkeletonFromSlots(liveVals)
+	if liveSkel == "" {
+		return false
+	}
+	if _, isBg := skels[liveSkel]; !isBg {
+		return false
+	}
+	recSkel := mysqlWriteWordSkeletonMock(m, req.Header.Type, len(liveVals))
+	return recSkel != "" && recSkel != liveSkel
 }
 
 // noteMySQLOwnWriteServedWords records an open test's own write mock when it
@@ -194,7 +249,7 @@ func tryReclaimMySQLStolenOwnWrite(
 	liveStatementParams int,
 	decodeCtx *wire.DecodeContext,
 ) *models.Mock {
-	if mockDb == nil || gate == nil || req.Header == nil || liveSQL == "" || sqlIsReadOnly(liveSQL) {
+	if mockDb == nil || gate == nil || req.Header == nil || liveSQL == "" || sqlIsReadOnly(liveSQL) || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
 	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
