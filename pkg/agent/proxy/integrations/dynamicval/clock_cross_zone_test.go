@@ -889,3 +889,63 @@ func TestCrossZoneLondonDSTAndWalkFixAlongs(t *testing.T) {
 		}
 	}
 }
+func TestSameClockDistanceAcrossZones_YearMonthAndClockMonthMoved(t *testing.T) {
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	recDec := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	nowJan := time.Date(2027, 1, 25, 10, 0, 0, 0, time.UTC)
+	nowDecSame := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	ymCases := []struct {
+		name  string
+		rec   string
+		recAt time.Time
+		live  string
+		now   time.Time
+		want  bool
+	}{
+		{"this_month_one_month_later_iso", "2026-12", recDec, "2027-01", nowJan, true},
+		{"prev_month_one_month_later_iso", "2026-11", recDec, "2026-12", nowJan, true},
+		{"embedded_like_prefix_one_month_later", "2026-12%", recDec, "2027-01%", nowJan, true},
+		{"embedded_path_one_month_later", "/ledger/2026-11/summary", recDec, "/ledger/2026-12/summary", nowJan, true},
+		{"embedded_v1_path_one_month_later", "/v1/2026-12", recDec, "/v1/2027-01", nowJan, true},
+		{"embedded_path_trailing_digits", "/ledger/2026-12/123", recDec, "/ledger/2027-01/123", nowJan, true},
+		{"embedded_prefix_digits_dash", "t1_2026-12", recDec, "t1_2027-01", nowJan, true},
+		{"embedded_prefix_digits_underscore", "ledger2_2026_12", recDec, "ledger2_2027_01", nowJan, true},
+		{"embedded_sql_where_clause", "WHERE ym = '2026-12'", recDec, "WHERE ym = '2027-01'", nowJan, true},
+		{"slash_year_month_one_month_later", "2026/12", recDec, "2027/01", nowJan, true},
+		{"dot_year_month_one_month_later", "2026.12", recDec, "2027.01", nowJan, true},
+		{"underscore_year_month_one_month_later", "2026_12", recDec, "2027_01", nowJan, true},
+		{"compact_year_month_standalone", "202612", recDec, "202701", nowJan, true},
+		{"wrong_month_distance_rejected", "2026-11", recDec, "2027-01", nowJan, false},
+		{"same_month_clock_does_not_match", "2026-11", recDec, "2026-12", nowDecSame, false},
+		{"equal_month_returns_false", "2026-12", recDec, "2026-12", nowJan, false},
+		{"far_fixed_year_month_rejected", "2022-01", recDec, "2022-02", nowJan, false},
+		{"full_date_not_shrunk_to_year_month", "2026-12-15", recDec, "2027-01-15", time.Date(2027, 1, 24, 10, 0, 0, 0, time.UTC), false},
+		{"slash_full_date_not_shrunk", "2026/12/15", recDec, "2027/01/15", time.Date(2027, 1, 24, 10, 0, 0, 0, time.UTC), false},
+		{"embedded_full_date_not_shrunk", "pfx:2026-12-15", recDec, "pfx:2027-01-15", time.Date(2027, 1, 24, 10, 0, 0, 0, time.UTC), false},
+		{"ist_local_month_rollover_same_utc_dec", "2026-12", time.Date(2026, 12, 31, 14, 0, 0, 0, ist), "2027-01", time.Date(2026, 12, 31, 19, 0, 0, 0, time.UTC), true},
+	}
+	for _, tc := range ymCases {
+		if got := SameClockDistanceAcrossZones(tc.rec, tc.recAt, tc.live, tc.now); got != tc.want {
+			t.Errorf("%s: SameClockDistanceAcrossZones(%q, %s, %q, %s) = %v, want %v", tc.name, tc.rec, tc.recAt, tc.live, tc.now, got, tc.want)
+		}
+	}
+
+	movedCases := []struct {
+		name  string
+		recAt time.Time
+		now   time.Time
+		want  bool
+	}{
+		{"zero_recAt", time.Time{}, nowJan, false},
+		{"same_month_next_day", recDec, nowDecSame, false},
+		{"one_month_later", recDec, nowJan, true},
+		{"cross_zone_immediate_no_false_move", time.Date(2026, 12, 31, 19, 29, 0, 0, time.UTC), time.Date(2026, 12, 31, 19, 29, 30, 0, time.UTC).In(ist), false},
+		{"local_ist_month_rollover_same_utc_day", time.Date(2026, 12, 31, 14, 0, 0, 0, ist), time.Date(2026, 12, 31, 19, 0, 0, 0, time.UTC), true},
+	}
+	for _, tc := range movedCases {
+		if got := ClockMonthMoved(tc.recAt, tc.now); got != tc.want {
+			t.Errorf("%s: ClockMonthMoved(%s, %s) = %v, want %v", tc.name, tc.recAt, tc.now, got, tc.want)
+		}
+	}
+}
