@@ -272,20 +272,119 @@ type spilledResponse struct {
 	GRPC  *models.GrpcResp
 }
 
-// mysqlResponseMayExceedSpillMin cheaply filters out small protocol/ack MySQL
-// packets (HandshakeV10, OK, ERR, EOF, StmtPrepareOk) before encoding a
-// separate response blob or hashing response payloads.
+func mysqlColumnsApproxBytes(cols []*mysql.ColumnDefinition41, limit int) int {
+	n := 0
+	for _, c := range cols {
+		if c == nil {
+			continue
+		}
+		n += 64 + len(c.Catalog) + len(c.Schema) + len(c.Table) + len(c.OrgTable) +
+			len(c.Name) + len(c.OrgName) + len(c.Filler) + len(c.DefaultValue)
+		for i := range c.ExtendedMetadata {
+			n += 8 + len(c.ExtendedMetadata[i].Value)
+		}
+		if n >= limit {
+			return n
+		}
+	}
+	return n
+}
+
+func mysqlColumnEntriesApproxBytes(vals []mysql.ColumnEntry, limit int) int {
+	n := 0
+	for i := range vals {
+		n += 16 + len(vals[i].Name)
+		switch v := vals[i].Value.(type) {
+		case string:
+			n += len(v)
+		case []byte:
+			n += len(v)
+		default:
+			n += 16
+		}
+		if n >= limit {
+			return n
+		}
+	}
+	return n
+}
+
+// mysqlResponseMayExceedSpillMin estimates whether a MySQL response slice can
+// reach responseSpillMinBytes without gob-encoding or SHA-256 hashing small
+// result sets or protocol/ack packets.
 func mysqlResponseMayExceedSpillMin(resps []mysql.Response) bool {
+	approx := 0
 	for i := range resps {
-		if len(resps[i].Payload) >= responseSpillMinBytes {
+		approx += len(resps[i].Payload)
+		if approx >= responseSpillMinBytes {
 			return true
 		}
-		switch resps[i].Message.(type) {
-		case *mysql.TextResultSet, *mysql.BinaryProtocolResultSet:
-			return true
+		switch msg := resps[i].Message.(type) {
+		case *mysql.TextResultSet:
+			if msg == nil {
+				continue
+			}
+			if len(msg.Rows)*32 >= responseSpillMinBytes-approx {
+				return true
+			}
+			approx += len(msg.EOFAfterColumns)
+			if msg.FinalResponse != nil {
+				approx += len(msg.FinalResponse.Data) + len(msg.FinalResponse.Type)
+			}
+			if approx >= responseSpillMinBytes {
+				return true
+			}
+			approx += mysqlColumnsApproxBytes(msg.Columns, responseSpillMinBytes-approx)
+			if approx >= responseSpillMinBytes {
+				return true
+			}
+			for _, row := range msg.Rows {
+				if row == nil {
+					continue
+				}
+				approx += 16 + mysqlColumnEntriesApproxBytes(row.Values, responseSpillMinBytes-approx)
+				if approx >= responseSpillMinBytes {
+					return true
+				}
+			}
+		case *mysql.BinaryProtocolResultSet:
+			if msg == nil {
+				continue
+			}
+			if len(msg.Rows)*32 >= responseSpillMinBytes-approx {
+				return true
+			}
+			approx += len(msg.EOFAfterColumns)
+			if msg.FinalResponse != nil {
+				approx += len(msg.FinalResponse.Data) + len(msg.FinalResponse.Type)
+			}
+			if approx >= responseSpillMinBytes {
+				return true
+			}
+			approx += mysqlColumnsApproxBytes(msg.Columns, responseSpillMinBytes-approx)
+			if approx >= responseSpillMinBytes {
+				return true
+			}
+			for _, row := range msg.Rows {
+				if row == nil {
+					continue
+				}
+				approx += 16 + len(row.RowNullBuffer) + mysqlColumnEntriesApproxBytes(row.Values, responseSpillMinBytes-approx)
+				if approx >= responseSpillMinBytes {
+					return true
+				}
+			}
+		case *mysql.GenericResponse:
+			if msg == nil {
+				continue
+			}
+			approx += len(msg.Data) + len(msg.Type)
+			if approx >= responseSpillMinBytes {
+				return true
+			}
 		case nil, *mysql.HandshakeV10Packet, *mysql.OKPacket, *mysql.ERRPacket,
 			*mysql.EOFPacket, *mysql.StmtPrepareOkPacket, *mysql.AuthSwitchRequestPacket,
-			*mysql.AuthMoreDataPacket:
+			*mysql.AuthMoreDataPacket, *mysql.AuthNextFactorPacket:
 			continue
 		default:
 			return true
@@ -372,13 +471,8 @@ func EligibleForDisk(m *models.Mock) bool {
 	return true
 }
 
-// EligibleForResponseSpill reports whether a disk-eligible mock's response may
-// be worth eliding from scans/windows (matching reads only the request): an
-// HTTP body or unary gRPC body of responseSpillMinBytes or more, or Mongo /
-// MySQL result-set responses, which Add keeps apart only when they encode to
-// responseSpillMinBytes or more.
-func EligibleForResponseSpill(m *models.Mock) bool {
-	if !EligibleForDisk(m) {
+func diskSpillCandidate(m *models.Mock) bool {
+	if m == nil || m.IsReadThrough() {
 		return false
 	}
 	switch m.Kind {
@@ -394,19 +488,27 @@ func EligibleForResponseSpill(m *models.Mock) bool {
 	return false
 }
 
+// EligibleForResponseSpill reports whether a disk-eligible mock's response may
+// be worth eliding from scans/windows (matching reads only the request): an
+// HTTP body or unary gRPC body of responseSpillMinBytes or more, or Mongo /
+// MySQL result-set responses, which Add keeps apart only when they encode to
+// responseSpillMinBytes or more.
+func EligibleForResponseSpill(m *models.Mock) bool {
+	return EligibleForDisk(m) && diskSpillCandidate(m)
+}
+
 // Add stores a mock and indexes it; caller drops its resident ref after.
 // A mock with a big answer (EligibleForResponseSpill, and for Mongo/MySQL
 // responses that encode to responseSpillMinBytes or more) has its answer
 // written as a separate blob and the record encoded with it elided. Called
 // from the single-threaded ingest loop.
 func (d *DiskMocks) Add(m *models.Mock) error {
-	// Per-test HTTP/Mongo/MySQL/gRPC mocks spill large answers via
-	// EligibleForResponseSpill; non-read-through session/config mocks stored in
-	// an unfiltered DiskMocks also spill large answers (>= responseSpillMinBytes)
-	// so set-wide scans (RangeKind/RangeAll/RangeKeys/RangeRecordedBefore) never
-	// decode multi-megabyte response payloads. Read-through mocks are never
-	// spilled because models.ReadThroughKey fails closed on spilled responses.
-	spill := EligibleForResponseSpill(m) || (m != nil && !m.IsReadThrough() && ((m.Kind == models.HTTP && m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes) || (m.Kind == models.Mongo && len(m.Spec.MongoResponses) > 0) || (m.Kind == models.MySQL && mysqlResponseMayExceedSpillMin(m.Spec.MySQLResponses)) || grpcResponseSpillCandidate(m)))
+	// Per-test HTTP/Mongo/MySQL/gRPC mocks and non-read-through session/config
+	// mocks stored in an unfiltered DiskMocks spill large answers
+	// (>= responseSpillMinBytes) so set-wide scans never decode multi-megabyte
+	// response payloads. Read-through mocks are never spilled because
+	// models.ReadThroughKey fails closed on spilled responses.
+	spill := diskSpillCandidate(m)
 
 	// Capture IsMessageDelivery, cold-cache exclusion flags, and response body
 	// digest BEFORE taking d.mu so hashing large bodies (e.g. 88 MB) never
@@ -485,7 +587,13 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	e := diskEntry{reqTsNano: placeNano(m.Spec.ReqTimestampMock), resTsNano: placeNano(m.Spec.ResTimestampMock),
 		placeTsNano: placeNano(models.PlaceOf(m)), off: off, length: n, respOff: respOff, respLen: respLen,
 		respMeta: spillMeta, messageDelivery: isDelivery, coldExcluded: coldExcluded}
-	d.totalRecordBytes.Add(int64(n))
+	recBytes := int64(n)
+	if spill && (m.Kind == models.MySQL || m.Kind == models.GRPC_EXPORT) {
+		// Default readers hydrate spilled MySQL and gRPC answers into Go heap,
+		// so EstimatedDecodedBytes and UnfilteredWindow sizing must include them.
+		recBytes += int64(respLen)
+	}
+	d.totalRecordBytes.Add(recBytes)
 	if m.TestModeInfo.SortOrder > d.maxPreSetSortOrder {
 		d.maxPreSetSortOrder = m.TestModeInfo.SortOrder
 	}

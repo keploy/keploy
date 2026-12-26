@@ -621,7 +621,11 @@ func TestDiskMocks_2MiBRoundTrip_AllFourProtocols_StartTestGap(t *testing.T) {
 	defer mm.Close()
 	mm.SetRecordedOfKind(unfDisk.RangeKind)
 	mm.SetMocksWithWindow(nil, nil, time.Time{}, time.Time{})
-	bootStub := &models.Mock{Name: "boot-mysql-show-vars", Kind: models.MySQL}
+	bootStub := &models.Mock{
+		Name:         "boot-mysql-show-vars",
+		Kind:         models.MySQL,
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
 	bootLoaded := mm.resolveAppStartDiskMock(&exactView{atAppStart: true}, nil, bootStub)
 	if bootLoaded == nil {
 		t.Fatalf("resolveAppStartDiskMock(MySQL) = nil, want boot-mysql-show-vars")
@@ -668,5 +672,237 @@ func TestDiskMocks_2MiBRoundTrip_AllFourProtocols_StartTestGap(t *testing.T) {
 		if !whole || rerr != nil || !seenGap {
 			t.Fatalf("RangeRecordedSet(%s): whole=%v err=%v seenGap=%v", kind, whole, rerr, seenGap)
 		}
+	}
+}
+
+// TestDiskMocks_EstimatedDecodedBytesIncludesSpilledMySQLAndGRPC verifies that
+// DiskMocks.EstimatedDecodedBytes and UnfilteredWindow.estimateAvgMockBytes
+// include the spilled response bytes for MySQL and gRPC (which default readers
+// hydrate into Go heap), while keeping HTTP and Mongo elided-record estimates
+// unchanged.
+func TestDiskMocks_EstimatedDecodedBytesIncludesSpilledMySQLAndGRPC(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	const exactStageWindowBudget = int64(32 << 20)
+
+	t.Run("mysql_15MiB_trips_window_budget", func(t *testing.T) {
+		const fifteenMiB = 15 << 20
+		d, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		m := &models.Mock{
+			Version: models.GetVersion(), Name: "mysql-15m", Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "data"},
+				MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: "COM_QUERY"},
+					Message: &mysql.QueryPacket{Query: "SELECT big FROM t"},
+				}}},
+				MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Type: "MySQLTextResultSet"},
+					Message: &mysql.TextResultSet{
+						Columns: []*mysql.ColumnDefinition41{{Name: "big", Type: byte(mysql.FieldTypeString)}},
+						Rows: []*mysql.TextRow{{Values: []mysql.ColumnEntry{
+							{Type: mysql.FieldTypeString, Name: "big", Value: strings.Repeat("M", fifteenMiB)},
+						}}},
+					},
+				}}},
+				ReqTimestampMock: base, ResTimestampMock: base.Add(time.Millisecond),
+			},
+		}
+		m.DeriveLifetime()
+		if err := d.Add(m); err != nil {
+			t.Fatalf("Add(mysql-15m): %v", err)
+		}
+
+		wantMin := (int64(fifteenMiB) * 9) / 2
+		est := d.EstimatedDecodedBytes()
+		if est < wantMin || est <= exactStageWindowBudget {
+			t.Fatalf("MySQL 15MiB EstimatedDecodedBytes = %d, want >= %d (> %d window threshold)", est, wantMin, exactStageWindowBudget)
+		}
+		win, err := NewUnfilteredWindow(d, exactStageWindowBudget, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		if avg := win.estimateAvgMockBytes(); avg < wantMin {
+			t.Fatalf("MySQL 15MiB UnfilteredWindow.estimateAvgMockBytes = %d, want >= %d", avg, wantMin)
+		}
+	})
+
+	t.Run("grpc_16MiB_trips_window_budget", func(t *testing.T) {
+		const sixteenMiB = 16 << 20
+		d, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		if err := d.Add(makeLargeGRPCMock("grpc-16m", sixteenMiB, base)); err != nil {
+			t.Fatalf("Add(grpc-16m): %v", err)
+		}
+
+		wantMin := (int64(sixteenMiB) * 9) / 2
+		est := d.EstimatedDecodedBytes()
+		if est < wantMin || est <= exactStageWindowBudget {
+			t.Fatalf("gRPC 16MiB EstimatedDecodedBytes = %d, want >= %d (> %d window threshold)", est, wantMin, exactStageWindowBudget)
+		}
+		win, err := NewUnfilteredWindow(d, exactStageWindowBudget, nil, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewUnfilteredWindow: %v", err)
+		}
+		if avg := win.estimateAvgMockBytes(); avg < wantMin {
+			t.Fatalf("gRPC 16MiB UnfilteredWindow.estimateAvgMockBytes = %d, want >= %d", avg, wantMin)
+		}
+	})
+
+	t.Run("http_and_mongo_remain_elided_in_estimate", func(t *testing.T) {
+		const twoMiB = 2 << 20
+		d, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		hm := &models.Mock{
+			Version: models.GetVersion(), Name: "http-2m", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://svc/2m"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: strings.Repeat("H", twoMiB)},
+				ReqTimestampMock: base, ResTimestampMock: base.Add(time.Millisecond),
+			},
+		}
+		hm.DeriveLifetime()
+		mm := &models.Mock{
+			Version: models.GetVersion(), Name: "mongo-2m", Kind: models.Mongo,
+			Spec: models.MockSpec{
+				MongoResponses:   []models.MongoResponse{{Message: &models.MongoOpMessage{Sections: []string{strings.Repeat("M", twoMiB)}}}},
+				ReqTimestampMock: base.Add(time.Second), ResTimestampMock: base.Add(time.Second + time.Millisecond),
+			},
+		}
+		mm.DeriveLifetime()
+		if err := d.Add(hm); err != nil {
+			t.Fatalf("Add(http-2m): %v", err)
+		}
+		if err := d.Add(mm); err != nil {
+			t.Fatalf("Add(mongo-2m): %v", err)
+		}
+		if est := d.EstimatedDecodedBytes(); est >= 1<<20 {
+			t.Fatalf("HTTP+Mongo elided EstimatedDecodedBytes = %d, want < 1MiB", est)
+		}
+	})
+}
+
+// TestDiskMocks_SmallMySQLResultSetSkipsSpillAndDigest verifies that small
+// MySQL result sets are rejected by size before encoding or hashing a separate
+// spill blob, while large single-row and multi-row result sets still spill.
+func TestDiskMocks_SmallMySQLResultSetSkipsSpillAndDigest(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	smallText := &models.Mock{
+		Version: models.GetVersion(), Name: "mysql-small-text", Kind: models.MySQL,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "data"},
+			MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Query: "SELECT id, name FROM users WHERE id = 1"},
+			}}},
+			MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Type: "MySQLTextResultSet"},
+				Message: &mysql.TextResultSet{
+					Columns: []*mysql.ColumnDefinition41{
+						{Name: "id", Type: byte(mysql.FieldTypeLong)},
+						{Name: "name", Type: byte(mysql.FieldTypeString)},
+					},
+					Rows: []*mysql.TextRow{{Values: []mysql.ColumnEntry{
+						{Type: mysql.FieldTypeLong, Name: "id", Value: int64(1)},
+						{Type: mysql.FieldTypeString, Name: "name", Value: "alice"},
+					}}},
+				},
+			}}},
+			ReqTimestampMock: base, ResTimestampMock: base.Add(time.Millisecond),
+		},
+	}
+	smallText.DeriveLifetime()
+
+	smallBin := &models.Mock{
+		Version: models.GetVersion(), Name: "mysql-small-bin", Kind: models.MySQL,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "data"},
+			MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Type: "COM_STMT_EXECUTE"},
+				Message: &mysql.StmtExecutePacket{StatementID: 1},
+			}}},
+			MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Type: "MySQLBinaryProtocolResultSet"},
+				Message: &mysql.BinaryProtocolResultSet{
+					Columns: []*mysql.ColumnDefinition41{
+						{Name: "id", Type: byte(mysql.FieldTypeLong)},
+					},
+					Rows: []*mysql.BinaryRow{{Values: []mysql.ColumnEntry{
+						{Type: mysql.FieldTypeLong, Name: "id", Value: int64(7)},
+					}}},
+				},
+			}}},
+			ReqTimestampMock: base.Add(time.Second), ResTimestampMock: base.Add(time.Second + time.Millisecond),
+		},
+	}
+	smallBin.DeriveLifetime()
+
+	if mysqlResponseMayExceedSpillMin(smallText.Spec.MySQLResponses) {
+		t.Fatalf("small TextResultSet should not trigger spill/digest pre-check")
+	}
+	if mysqlResponseMayExceedSpillMin(smallBin.Spec.MySQLResponses) {
+		t.Fatalf("small BinaryProtocolResultSet should not trigger spill/digest pre-check")
+	}
+
+	largeText := makeLargeMySQLResultSetMock("mysql-large-text", 200, base.Add(2*time.Second))
+	if !mysqlResponseMayExceedSpillMin(largeText.Spec.MySQLResponses) {
+		t.Fatalf("large 200-row TextResultSet should trigger spill pre-check")
+	}
+
+	largeOneRow := &models.Mock{
+		Version: models.GetVersion(), Name: "mysql-large-1row", Kind: models.MySQL,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "data"},
+			MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Type: "MySQLBinaryProtocolResultSet"},
+				Message: &mysql.BinaryProtocolResultSet{
+					Columns: []*mysql.ColumnDefinition41{{Name: "blob", Type: byte(mysql.FieldTypeBLOB)}},
+					Rows: []*mysql.BinaryRow{{Values: []mysql.ColumnEntry{
+						{Type: mysql.FieldTypeBLOB, Name: "blob", Value: []byte(strings.Repeat("B", 16*1024))},
+					}}},
+				},
+			}}},
+			ReqTimestampMock: base.Add(3 * time.Second), ResTimestampMock: base.Add(3*time.Second + time.Millisecond),
+		},
+	}
+	largeOneRow.DeriveLifetime()
+	if !mysqlResponseMayExceedSpillMin(largeOneRow.Spec.MySQLResponses) {
+		t.Fatalf("large 16KiB BinaryProtocolResultSet should trigger spill pre-check")
+	}
+
+	d, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	for _, m := range []*models.Mock{smallText, smallBin, largeText, largeOneRow} {
+		if err := d.Add(m); err != nil {
+			t.Fatalf("Add(%s): %v", m.Name, err)
+		}
+	}
+	d.mu.Lock()
+	smallTextOff := d.byName["mysql-small-text"].respOff
+	smallBinOff := d.byName["mysql-small-bin"].respOff
+	largeTextOff := d.byName["mysql-large-text"].respOff
+	largeOneRowOff := d.byName["mysql-large-1row"].respOff
+	d.mu.Unlock()
+	if smallTextOff >= 0 || smallBinOff >= 0 {
+		t.Fatalf("small MySQL result sets must stay inline, got respOff text=%d bin=%d", smallTextOff, smallBinOff)
+	}
+	if largeTextOff < 0 || largeOneRowOff < 0 {
+		t.Fatalf("large MySQL result sets must spill, got respOff text=%d oneRow=%d", largeTextOff, largeOneRowOff)
 	}
 }
