@@ -8,8 +8,8 @@ import (
 )
 
 func TestOutsideToInsideClockMismatch_DoorMatrix(t *testing.T) {
-	// Same-day replay in UTC (mirrors outside-calls/kit/door/doorapp.py across
-	// PG, PG text, MySQL, MySQL prepared, Redis, MongoDB, HTTP/1.1, HTTP/2, gRPC).
+	// Same-day replay in UTC covering PostgreSQL, MySQL, Redis, MongoDB,
+	// HTTP/1.1, HTTP/2, and gRPC outside-to-inside clock shapes.
 	recAt := time.Date(2026, 12, 26, 0, 5, 7, 0, time.UTC)
 	now := time.Date(2026, 12, 26, 0, 5, 12, 0, time.UTC)
 
@@ -461,5 +461,225 @@ func TestOutsideToInsideClockMismatchAny_PositionalSlices(t *testing.T) {
 	}
 	if OutsideToInsideClockMismatchAny(nil, recAt, nil, now) {
 		t.Fatal("expected empty slices to return false")
+	}
+}
+
+func TestOutsideToInsideClockMismatch_ToleranceRoundedPeriodsAndSets(t *testing.T) {
+	tests := []struct {
+		name     string
+		recorded string
+		recAt    time.Time
+		live     string
+		now      time.Time
+		want     bool // true = REFUSE mismatch, false = ALLOW
+	}{
+		// --- B1: Pre-call capture lag / poller drift within +/-5m tolerance ---
+		{
+			name:     "litellm_slow_start_25s_to_0s_allowed",
+			recorded: `{"startTime":"2026-12-25T10:15:05Z"}`,
+			recAt:    time.Date(2026, 12, 25, 10, 15, 30, 0, time.UTC),
+			live:     `{"startTime":"2026-12-26T14:42:10Z"}`,
+			now:      time.Date(2026, 12, 26, 14, 42, 10, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "eureka_heartbeat_epoch_ms_30s_to_60s_allowed",
+			recorded: fmt.Sprintf("/eureka/apps/SVC?lastDirtyTimestamp=%d", time.Date(2026, 12, 25, 10, 15, 0, 0, time.UTC).UnixMilli()),
+			recAt:    time.Date(2026, 12, 25, 10, 15, 30, 0, time.UTC),
+			live:     fmt.Sprintf("/eureka/apps/SVC?lastDirtyTimestamp=%d", time.Date(2026, 12, 26, 14, 41, 10, 0, time.UTC).UnixMilli()),
+			now:      time.Date(2026, 12, 26, 14, 42, 10, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "poller_since_60s_to_95s_allowed",
+			recorded: "/events?since=2026-12-25T10:14:30Z",
+			recAt:    time.Date(2026, 12, 25, 10, 15, 30, 0, time.UTC),
+			live:     "/events?since=2026-12-26T14:40:35Z",
+			now:      time.Date(2026, 12, 26, 14, 42, 10, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "door_ts_1h_mismatch_still_refused",
+			recorded: "ts:2026-12-26 00:05:07",
+			recAt:    time.Date(2026, 12, 26, 0, 5, 7, 0, time.UTC),
+			live:     "ts:2026-12-25 23:05:12",
+			now:      time.Date(2026, 12, 26, 0, 5, 12, 0, time.UTC),
+			want:     true,
+		},
+
+		// --- B2 (rounded times): RFC3339, epochs, naive -24h, 15m/5m grids, minute edge ---
+		{
+			name:     "go_hour_truncated_rfc3339_allowed",
+			recorded: "/metrics?start=2026-12-25T10:00:00Z",
+			recAt:    time.Date(2026, 12, 25, 10, 15, 30, 0, time.UTC),
+			live:     "/metrics?start=2026-12-26T14:00:00Z",
+			now:      time.Date(2026, 12, 26, 14, 42, 10, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "ist_hour_truncated_rfc3339_allowed",
+			recorded: `{"bucket":"2026-12-25T10:00:00+05:30"}`,
+			recAt:    time.Date(2026, 12, 25, 10, 15, 30, 0, time.FixedZone("IST", 5*3600+30*60)),
+			live:     `{"bucket":"2026-12-26T14:00:00+05:30"}`,
+			now:      time.Date(2026, 12, 26, 14, 42, 10, 0, time.FixedZone("IST", 5*3600+30*60)),
+			want:     false,
+		},
+		{
+			name:     "go_hour_truncated_rfc3339_wrong_hour_refused",
+			recorded: "/metrics?start=2026-12-25T09:00:00Z",
+			recAt:    time.Date(2026, 12, 25, 10, 15, 30, 0, time.UTC),
+			live:     "/metrics?start=2026-12-26T14:00:00Z",
+			now:      time.Date(2026, 12, 26, 14, 42, 10, 0, time.UTC),
+			want:     true,
+		},
+		{
+			name:     "grafana_epoch_60s_step_allowed",
+			recorded: fmt.Sprintf("/query_range?start=%d", time.Date(2026, 12, 25, 9, 15, 0, 0, time.UTC).Unix()),
+			recAt:    time.Date(2026, 12, 25, 10, 15, 30, 0, time.UTC),
+			live:     fmt.Sprintf("/query_range?start=%d", time.Date(2026, 12, 26, 13, 42, 0, 0, time.UTC).Unix()),
+			now:      time.Date(2026, 12, 26, 14, 42, 5, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "java_minus_24h_truncated_to_hours_allowed",
+			recorded: "2026-12-24T10:00:00",
+			recAt:    time.Date(2026, 12, 25, 10, 15, 30, 0, time.UTC),
+			live:     "2026-12-25T14:00:00",
+			now:      time.Date(2026, 12, 26, 14, 42, 10, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "quarter_hour_bucket_15m_allowed",
+			recorded: "2026-12-25T10:15",
+			recAt:    time.Date(2026, 12, 25, 10, 22, 0, 0, time.UTC),
+			live:     "2026-12-26T14:30",
+			now:      time.Date(2026, 12, 26, 14, 31, 0, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "cron_next_run_5m_grid_allowed",
+			recorded: `{"next_run_at":"2026-12-25T10:20:00Z"}`,
+			recAt:    time.Date(2026, 12, 25, 10, 17, 50, 0, time.UTC),
+			live:     `{"next_run_at":"2026-12-26T14:45:00Z"}`,
+			now:      time.Date(2026, 12, 26, 14, 40, 50, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "hhmm_minute_edge_jitter_allowed",
+			recorded: "10:15",
+			recAt:    time.Date(2026, 12, 25, 10, 15, 59, 0, time.UTC),
+			live:     "14:42",
+			now:      time.Date(2026, 12, 26, 14, 43, 1, 0, time.UTC),
+			want:     false,
+		},
+
+		// --- B2 (period starts/ends): month start, year start, month end, Monday of week ---
+		{
+			name:     "month_start_nov_to_dec_allowed",
+			recorded: `{"month_start":"2026-11-01"}`,
+			recAt:    time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC),
+			live:     `{"month_start":"2026-12-01"}`,
+			now:      time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "month_start_compact_path_allowed",
+			recorded: "/usage/20261101",
+			recAt:    time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC),
+			live:     "/usage/20261201",
+			now:      time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "month_start_dec31_to_jan1_allowed",
+			recorded: `{"from":"2026-12-01"}`,
+			recAt:    time.Date(2026, 12, 31, 18, 0, 0, 0, time.UTC),
+			live:     `{"from":"2027-01-01"}`,
+			now:      time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "month_end_nov30_to_dec31_allowed",
+			recorded: `{"to":"2026-11-30"}`,
+			recAt:    time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC),
+			live:     `{"to":"2026-12-31"}`,
+			now:      time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "one_month_ago_nov25_to_dec26_allowed",
+			recorded: "2026-10-25",
+			recAt:    time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC),
+			live:     "2026-11-26",
+			now:      time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "week_start_monday_wed_to_next_week_sat_allowed",
+			recorded: `{"week_start":"2026-12-21"}`,
+			recAt:    time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC), // Wed
+			live:     `{"week_start":"2026-12-28"}`,
+			now:      time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC), // Sat of next week
+			want:     false,
+		},
+		{
+			name:     "week_start_wrong_week_still_refused",
+			recorded: `{"week_start":"2026-12-14"}`,
+			recAt:    time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC), // last Monday (-1w)
+			live:     `{"week_start":"2026-12-28"}`,
+			now:      time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC), // this Monday (0w)
+			want:     true,
+		},
+		{
+			name:     "midnight_rfc3339_month_start_allowed",
+			recorded: "2026-11-01T00:00:00Z",
+			recAt:    time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC),
+			live:     "2026-12-01T00:00:00Z",
+			now:      time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC),
+			want:     false,
+		},
+
+		// --- B3: Reordered equal dates in JSON arrays + Fix-along numeric JSON hour ---
+		{
+			name:     "json_array_same_dates_reordered_allowed",
+			recorded: `{"dates":["2026-12-26","2026-12-27"]}`,
+			recAt:    time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC),
+			live:     `{"dates":["2026-12-27","2026-12-26"]}`,
+			now:      time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC),
+			want:     false,
+		},
+		{
+			name:     "json_array_different_date_after_cancel_refused",
+			recorded: `{"dates":["2026-12-25","2026-12-26"]}`,
+			recAt:    time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC),
+			live:     `{"dates":["2026-12-26","2026-12-27"]}`,
+			now:      time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC),
+			want:     true,
+		},
+		{
+			name:     "json_numeric_hour_mismatch_refused",
+			recorded: `{"hour":10}`,
+			recAt:    time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC),
+			live:     `{"hour":9}`,
+			now:      time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC),
+			want:     true,
+		},
+		{
+			name:     "json_numeric_hour_same_distance_allowed",
+			recorded: `{"hour":10}`,
+			recAt:    time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC),
+			live:     `{"hour":14}`,
+			now:      time.Date(2026, 12, 26, 14, 0, 5, 0, time.UTC),
+			want:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := OutsideToInsideClockMismatch(tc.recorded, tc.recAt, tc.live, tc.now)
+			if got != tc.want {
+				t.Fatalf("OutsideToInsideClockMismatch(%q, %q) = %v, want %v", tc.recorded, tc.live, got, tc.want)
+			}
+		})
 	}
 }
