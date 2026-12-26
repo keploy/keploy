@@ -614,4 +614,108 @@ func TestStrictHTTP_ClockDistanceVersion3NewYorkAndCrossZone(t *testing.T) {
 			t.Fatalf("call 3 (exhausted): got %d %q, want 502 refused", st, b)
 		}
 	})
+
+	// Year-month (YYYY-MM) replayed a month later across query, JSON body, and
+	// path segments, both inside and outside a test, for reads and writes.
+	t.Run("year_month_one_month_later_inside_and_outside", func(t *testing.T) {
+		recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		now := time.Date(2027, 1, 25, 10, 0, 0, 0, time.UTC)
+
+		type ymCase struct {
+			name    string
+			outside bool
+			method  string
+			place   string // "query", "body", "path"
+			recOrdr [2]string
+			recResp [2]string
+			askOrdr [2]string
+			want    [2]string
+		}
+		cases := []ymCase{
+			{"query_tm_same_read_in", false, http.MethodGet, "query", [2]string{"2026-12", "2026-11"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}, [2]string{"2027-01", "2026-12"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}},
+			{"query_tm_same_read_out", true, http.MethodGet, "query", [2]string{"2026-12", "2026-11"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}, [2]string{"2027-01", "2026-12"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}},
+			{"query_mt_same_read_in", false, http.MethodGet, "query", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2026-12", "2027-01"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}},
+			{"query_mt_same_read_out", true, http.MethodGet, "query", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2026-12", "2027-01"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}},
+			{"query_mt_rev_read_in", false, http.MethodGet, "query", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2027-01", "2026-12"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}},
+			{"body_tm_same_write_in", false, http.MethodPost, "body", [2]string{"2026-12", "2026-11"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}, [2]string{"2027-01", "2026-12"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}},
+			{"body_tm_same_write_out", true, http.MethodPost, "body", [2]string{"2026-12", "2026-11"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}, [2]string{"2027-01", "2026-12"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}},
+			{"body_mt_same_write_in", false, http.MethodPost, "body", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2026-12", "2027-01"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}},
+			{"body_mt_same_write_out", true, http.MethodPost, "body", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2026-12", "2027-01"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}},
+			{"body_mt_rev_write_in", false, http.MethodPost, "body", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2027-01", "2026-12"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}},
+			{"path_tm_same_read_out", true, http.MethodGet, "path", [2]string{"2026-12", "2026-11"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}, [2]string{"2027-01", "2026-12"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}},
+			{"path_tm_same_write_out", true, http.MethodPost, "path", [2]string{"2026-12", "2026-11"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}, [2]string{"2027-01", "2026-12"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}},
+			{"path_mt_same_read_in", false, http.MethodGet, "path", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2026-12", "2027-01"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}},
+			{"path_mt_same_write_in", false, http.MethodPost, "path", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2026-12", "2027-01"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}},
+			{"path_mt_same_read_out", true, http.MethodGet, "path", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2026-12", "2027-01"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}},
+			{"path_mt_same_write_out", true, http.MethodPost, "path", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2026-12", "2027-01"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}},
+			{"path_mt_rev_read_in", false, http.MethodGet, "path", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2027-01", "2026-12"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}},
+			{"path_mt_rev_write_in", false, http.MethodPost, "path", [2]string{"2026-11", "2026-12"}, [2]string{`{"m":"n-1"}`, `{"m":"n0"}`}, [2]string{"2027-01", "2026-12"}, [2]string{`{"m":"n0"}`, `{"m":"n-1"}`}},
+		}
+		makeYMMock := func(name, method, place, ym, resp string, ts time.Time, outside bool) *models.Mock {
+			var m *models.Mock
+			switch place {
+			case "query":
+				m = makeClockMock(name, method, "/t_ym?ym="+ym, resp, ts, outside)
+			case "path":
+				m = makeClockMock(name, method, "/t_ym/"+ym, resp, ts, outside)
+			default:
+				m = makeDynHTTPMock(name, method, "127.0.0.1:19090", "/t_ym", "application/json", fmt.Sprintf(`{"ym":%q}`, ym), resp, ts)
+				if !outside {
+					m.TestModeInfo.IsFiltered = true
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+					m.TestModeInfo.LifetimeDerived = true
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+				}
+			}
+			return m
+		}
+		makeYMReq := func(method, place, ym string) []byte {
+			switch place {
+			case "query":
+				return makeClockRawReq(method, "/t_ym?ym="+ym)
+			case "path":
+				return makeClockRawReq(method, "/t_ym/"+ym)
+			default:
+				return makeRawReq(method, "127.0.0.1:19090", "/t_ym", "application/json", fmt.Sprintf(`{"ym":%q}`, ym), nil)
+			}
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := httpint.New(zap.NewNop())
+				m0 := makeYMMock("ym-0", tc.method, tc.place, tc.recOrdr[0], tc.recResp[0], recAt, tc.outside)
+				m1 := makeYMMock("ym-1", tc.method, tc.place, tc.recOrdr[1], tc.recResp[1], recAt.Add(time.Millisecond), tc.outside)
+				var ownMocks, outMocks []*models.Mock
+				if tc.outside {
+					outMocks = []*models.Mock{m0, m1}
+				} else {
+					ownMocks = []*models.Mock{m0, m1}
+				}
+				mm := stageClockYAMLMM(t, tc.name, ownMocks, outMocks, recAt, now, nil)
+				for i := 0; i < 2; i++ {
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeYMReq(tc.method, tc.place, tc.askOrdr[i])); st != http.StatusOK || b != tc.want[i] {
+						t.Fatalf("call %d (%s): got %d %q, want 200 %s", i, tc.askOrdr[i], st, b, tc.want[i])
+					}
+				}
+			})
+		}
+
+		// Guard: inbound year-month keeps equal recording; far fixed year-month keeps equal.
+		t.Run("inbound_and_far_fixed_year_month_keep_equal", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			m0 := makeYMMock("ym-in-0", http.MethodGet, "query", "2026-11", `{"m":"n-1"}`, recAt, false)
+			m1 := makeYMMock("ym-in-1", http.MethodGet, "query", "2026-12", `{"m":"n0"}`, recAt.Add(time.Millisecond), false)
+			mm := stageClockYAMLMM(t, "ym-inbound", []*models.Mock{m0, m1}, nil, recAt, now, []string{"2026-12"})
+			if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeYMReq(http.MethodGet, "query", "2026-12")); st != http.StatusOK || b != `{"m":"n0"}` {
+				t.Fatalf("inbound 2026-12 must keep equal n0, got %d %q", st, b)
+			}
+			f0 := makeYMMock("ym-far-0", http.MethodGet, "query", "2023-11", `{"m":"f0"}`, recAt, false)
+			f1 := makeYMMock("ym-far-1", http.MethodGet, "query", "2023-12", `{"m":"f1"}`, recAt.Add(time.Millisecond), false)
+			mmFar := stageClockYAMLMM(t, "ym-far", []*models.Mock{f0, f1}, nil, recAt, now, nil)
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmFar, makeYMReq(http.MethodGet, "query", "2023-12")); st != http.StatusOK || b != `{"m":"f1"}` {
+				t.Fatalf("far fixed 2023-12 must keep equal f1, got %d %q", st, b)
+			}
+		})
+	})
 }

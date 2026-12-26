@@ -5028,6 +5028,11 @@ func isDateOrTimestampLikePair(recVal, liveVal string) bool {
 			return true
 		}
 	}
+	if _, _, rSep, ok1 := parseHTTPYearMonth(recVal); ok1 {
+		if _, _, lSep, ok2 := parseHTTPYearMonth(liveVal); ok2 && rSep == lSep {
+			return true
+		}
+	}
 	if rPre, _, rSuf, ok1 := parseDelimitedEmbeddedDateKey(recVal); ok1 {
 		if lPre, _, lSuf, ok2 := parseDelimitedEmbeddedDateKey(liveVal); ok2 && rPre == lPre && rSuf == lSuf {
 			return true

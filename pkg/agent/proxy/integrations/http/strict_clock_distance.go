@@ -126,10 +126,8 @@ func prevRepeatDateConflicts(prevRec, candMock *models.Mock) bool {
 				if s1[i] == s2[i] {
 					continue
 				}
-				if _, ok1 := parseHTTPPlainDate(s1[i]); ok1 {
-					if _, ok2 := parseHTTPPlainDate(s2[i]); ok2 {
-						return true
-					}
+				if isPlainDateOrYearMonthHTTP(s1[i]) && isPlainDateOrYearMonthHTTP(s2[i]) {
+					return true
 				}
 			}
 		}
@@ -139,10 +137,8 @@ func prevRepeatDateConflicts(prevRec, candMock *models.Mock) bool {
 		if len(v1) != 1 || len(v2) != 1 || v1[0] == v2[0] {
 			continue
 		}
-		if _, ok1 := parseHTTPPlainDate(v1[0]); ok1 {
-			if _, ok2 := parseHTTPPlainDate(v2[0]); ok2 {
-				return true
-			}
+		if isPlainDateOrYearMonthHTTP(v1[0]) && isPlainDateOrYearMonthHTTP(v2[0]) {
+			return true
 		}
 	}
 	b1 := recordedBody(prevRec.Spec.HTTPReq)
@@ -190,10 +186,8 @@ func jsonValuesPlainDateConflict(a, b any) bool {
 		if !ok || x == y {
 			return false
 		}
-		if _, ok1 := parseHTTPPlainDate(x); ok1 {
-			if _, ok2 := parseHTTPPlainDate(y); ok2 {
-				return true
-			}
+		if isPlainDateOrYearMonthHTTP(x) && isPlainDateOrYearMonthHTTP(y) {
+			return true
 		}
 	}
 	return false
@@ -259,11 +253,44 @@ func requestHasClockDateOrTime(input *req) bool {
 	return false
 }
 
+func parseHTTPYearMonth(s string) (year, month int, sep byte, ok bool) {
+	if len(s) == 8 && (s[7] == '%' || s[7] == '*') {
+		s = s[:7]
+	}
+	return dynamicval.ParseYearMonthToken(s)
+}
+
+func isPlainDateOrYearMonthHTTP(s string) bool {
+	if _, ok := parseHTTPPlainDate(s); ok {
+		return true
+	}
+	_, _, _, ok := parseHTTPYearMonth(s)
+	return ok
+}
+
+func isNearClockYearMonth(year, month int, recAt, now time.Time, maxMonths int) bool {
+	valYM := year*12 + (month - 1)
+	within := func(anchor time.Time) bool {
+		if anchor.IsZero() {
+			return false
+		}
+		d := valYM - (anchor.Year()*12 + (int(anchor.Month()) - 1))
+		if d < 0 {
+			d = -d
+		}
+		return d <= maxMonths
+	}
+	return within(recAt) || within(now)
+}
+
 func isClockDateOrTimeToken(s string) bool {
-	if len(s) < 8 || len(s) > 128 {
+	if len(s) < 7 || len(s) > 128 {
 		return false
 	}
 	if len(s) <= 48 {
+		if _, _, _, ok := parseHTTPYearMonth(s); ok {
+			return true
+		}
 		if _, ok := parseHTTPPlainDate(s); ok {
 			return true
 		}
@@ -293,6 +320,13 @@ func isNearClockDateOrInstant(val string, recAt, now time.Time, maxDist time.Dur
 	}
 	if _, dateISO, _, ok := parseDelimitedEmbeddedDateKey(val); ok {
 		val = dateISO
+	}
+	if y, mo, _, ok := parseHTTPYearMonth(val); ok {
+		maxMonths := int(maxDist/(28*24*time.Hour)) + 1
+		if maxMonths < 2 {
+			maxMonths = 2
+		}
+		return isNearClockYearMonth(y, mo, recAt, now, maxMonths)
 	}
 	var t time.Time
 	switch {
@@ -712,7 +746,7 @@ func bodyHasClockDateOrTimeToken(body []byte, mt string) bool {
 			for end < len(body) && end-start <= 128 && body[end] != '"' && body[end] != '\\' {
 				end++
 			}
-			if end < len(body) && body[end] == '"' && end-start >= 8 {
+			if end < len(body) && body[end] == '"' && end-start >= 7 {
 				if isClockDateOrTimeToken(string(body[start:end])) {
 					return true
 				}
@@ -760,6 +794,13 @@ func clockOrZoneMoved(recAt, now time.Time) bool {
 }
 
 func isNearClockCrossZoneValue(val string, recAt, now time.Time, maxDist time.Duration) bool {
+	if y, mo, _, ok := parseHTTPYearMonth(val); ok {
+		maxMonths := int(maxDist/(28*24*time.Hour)) + 1
+		if maxMonths < 2 {
+			maxMonths = 2
+		}
+		return isNearClockYearMonth(y, mo, recAt, now, maxMonths)
+	}
 	if _, ok := parseHTTPPlainDate(val); ok {
 		return isNearClockDateOrInstant(val, recAt, now, maxDist)
 	}
@@ -846,6 +887,9 @@ func requestHasNearNowClockToken(input *req, mockDb integrations.MockMemDb) bool
 				d = -d
 			}
 			return d <= maxNear
+		}
+		if y, mo, _, ok := parseHTTPYearMonth(tok); ok {
+			return isNearClockYearMonth(y, mo, time.Time{}, now, 2)
 		}
 		if t, ok := parseHTTPPlainDate(tok); ok {
 			d := now.Sub(t)
@@ -1025,6 +1069,9 @@ func equalValueAtSameClockDistance(val string, recAt, now time.Time) bool {
 			return shift <= 2*time.Minute
 		}
 		return sameCalendarDayInAllExactZones(recAt, now)
+	}
+	if _, _, _, ok := parseHTTPYearMonth(val); ok {
+		return !dynamicval.ClockMonthMoved(recAt, now)
 	}
 	if _, ok := parseHTTPPlainDate(val); ok {
 		return sameCalendarDayInAllExactZones(recAt, now)
@@ -1220,7 +1267,7 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 					continue
 				}
 				for _, rv := range cand.recVals {
-					if len(rv) >= 8 && strings.Contains(prevBody, rv) {
+					if len(rv) >= 7 && strings.Contains(prevBody, rv) {
 						downstreamPage = true
 						break
 					}
