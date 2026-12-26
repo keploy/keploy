@@ -624,6 +624,9 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if string(m.Spec.HTTPReq.Method) != input.method {
 			return false
 		}
+		if provenswitch.On() && !hasURLRedaction() && mockHasRedactedURLSlot(m) {
+			return false
+		}
 		// outside second look guard (c) + INBOX 12:59 (1): same path (modulo dated or
 		// dynamic ID segments; never another static word in the path), and
 		// query values equal apart from dates, app-made tokens, or "ONLY ONE
@@ -699,6 +702,14 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				break
 			}
 		}
+	}
+
+	// At app start (before the first test), check the shared exact disk store
+	// first so hits are consumed through MarkMockAsUsed (retained by pruning)
+	// and legacy recordings without a stated lifetime answer before any
+	// similarity or changed-value step.
+	if diskHit, diskErr := h.tryFindExactAppStartDiskMock(ctx, mockDb, input, live, nil); diskErr == nil && diskHit != nil {
+		return diskHit
 	}
 
 	// Equal in everything including marked fields first, from the whole
@@ -871,6 +882,25 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if exactAllFields := exactPathQueryBodyMatches(input, tier); len(exactAllFields) > 0 {
 			return h.ruleAPickForCallChecked(mockDb, exactAllFields, isReadOnlyCall, servedTracker, allowRepeatEqual)
 		}
+		filteredTier := make([]*models.Mock, 0, len(tier))
+		multiExactURLPollWrite := !isReadOnlyCall && input.url != nil &&
+			isHTTPOutsidePollHeartbeatPath(input.url.Path) && len(tier) > 1
+		for _, m := range tier {
+			exactURL := mockMatchesExactPathAndQuery(input, m)
+			if multiExactURLPollWrite && exactURL && !h.outsideDiffsHaveIDOrEcho(ctx, mockDb, input, live, m, n) {
+				filteredTier = append(filteredTier, m)
+				continue
+			}
+			enforceSingle := isReadOnlyCall || !exactURL
+			if !h.allowOutsideChangedValueForMock(ctx, mockDb, input, live, m, n, servedTracker, enforceSingle) {
+				continue
+			}
+			filteredTier = append(filteredTier, m)
+		}
+		tier = filteredTier
+		if len(tier) == 0 {
+			return nil
+		}
 		if byteEq := h.byteEqualBodyMatches(input.body, tier); len(byteEq) > 0 {
 			return h.ruleAPickForCallChecked(mockDb, byteEq, isReadOnlyCall, servedTracker, allowRepeatEqual)
 		}
@@ -964,6 +994,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		return nil
 	}
 	h.emitRuleAOutsideNotice(mockDb, input, picked)
+	recordHTTPUnmatchedRedactedURLNotice(mockDb, input, picked, n.url)
 	return h.renderOutsidePickedMock(input, picked)
 }
 
@@ -1065,6 +1096,9 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 		if string(m.Spec.HTTPReq.Method) != input.method {
 			return
 		}
+		if provenswitch.On() && !hasURLRedaction() && mockHasRedactedURLSlot(m) {
+			return
+		}
 		if m.Name != "" {
 			if _, dup := seen[m.Name]; dup {
 				return
@@ -1073,7 +1107,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 		}
 		raw = append(raw, m)
 	}
-	strictPoolOnly := provenswitch.On() && integrations.ExactServing(db) && integrations.RecordedWindowScheduleOf(db) == nil
+	strictPoolOnly := integrations.ExactServing(db) && integrations.RecordedWindowScheduleOf(db) == nil
 	if !strictPoolOnly {
 		if pool, _, okOT := integrations.OutsideTestPool(db, models.HTTP); okOT {
 			for _, m := range pool {

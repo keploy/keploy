@@ -317,6 +317,12 @@ func dynamicValClockZonePin(db MockMemDb) *dynamicval.ClockZonePin {
 	return cache.clockZonePin
 }
 
+// DynamicValClockZonePin returns the per-set ClockZonePin for db without
+// building the set-wide origin index (RangeAllRecordedSetRequestsOnly).
+func DynamicValClockZonePin(db MockMemDb) *dynamicval.ClockZonePin {
+	return dynamicValClockZonePin(db)
+}
+
 // DynamicValOptions builds dynamicval.Options for a single parser match call
 // from db and the candidate recording's recordedAt timestamp.
 //

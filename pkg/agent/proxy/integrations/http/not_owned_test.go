@@ -310,3 +310,85 @@ func TestALookupIsAskedOfTheRoundTheCallWasMadeIn(t *testing.T) {
 		t.Fatalf("a recording whose name the store refused was named: %v (accepted %v)", got, db.accepted)
 	}
 }
+
+func TestCoarseRequestKeyOf_FoldsMovingPathSegments(t *testing.T) {
+	const host = "127.0.0.1:8097"
+	cases := []struct {
+		name    string
+		method  string
+		recPath string
+		live    string
+		wantKey bool
+	}{
+		{
+			name:    "post_claims_iso_timestamp",
+			method:  http.MethodPost,
+			recPath: "/claims/2026-12-26T21:24:20.600Z",
+			live:    "/claims/2026-12-26T21:25:50.123Z",
+			wantKey: true,
+		},
+		{
+			name:    "post_runs_iso_timestamp",
+			method:  http.MethodPost,
+			recPath: "/runs/2026-12-26T21:24:20.600Z",
+			live:    "/runs/2026-12-26T21:25:50.123Z",
+			wantKey: true,
+		},
+		{
+			name:    "get_reports_iso_timestamp_and_id",
+			method:  http.MethodGet,
+			recPath: "/reports/2026-12-26T21:24:20.600Z/1815001",
+			live:    "/reports/2026-12-26T21:25:50.123Z/1815002",
+			wantKey: true,
+		},
+		{
+			name:    "get_reports_bare_iso_timestamp",
+			method:  http.MethodGet,
+			recPath: "/reports/2026-12-26T21:24:20.600Z",
+			live:    "/reports/2026-12-26T21:25:50.123Z",
+			wantKey: true,
+		},
+		{
+			name:    "get_dated_calendar_segment",
+			method:  http.MethodGet,
+			recPath: "/events/logs_2026_12_25/summary",
+			live:    "/events/logs_2026_12_26/summary",
+			wantKey: true,
+		},
+		{
+			name:    "static_path_no_coarse_key",
+			method:  http.MethodGet,
+			recPath: "/health/ready",
+			live:    "/health/ready",
+			wantKey: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := onHost("m-"+tc.name, tc.recPath, host)
+			rec.Spec.HTTPReq.Method = models.Method(tc.method)
+			recKeys := models.RequestKeys(rec)
+			liveCoarse := CoarseRequestKeyOf(tc.method, tc.live)
+			if !tc.wantKey {
+				if liveCoarse != "" {
+					t.Fatalf("static path %s must produce empty coarse key, got %q", tc.live, liveCoarse)
+				}
+				return
+			}
+			if liveCoarse == "" {
+				t.Fatalf("moving path %s must produce non-empty coarse key", tc.live)
+			}
+			found := false
+			for _, k := range recKeys {
+				if k == liveCoarse {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("recorded keys %q do not contain live coarse key %q", recKeys, liveCoarse)
+			}
+		})
+	}
+}

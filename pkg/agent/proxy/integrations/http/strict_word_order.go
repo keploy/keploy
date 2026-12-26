@@ -960,7 +960,7 @@ func (h *HTTP) strictReclaimWordStolenMock(
 	var matching []*models.Mock
 	baseOpts, _, _ := httpDynamicValOptions(mockDb)
 	for _, m := range cands {
-		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil || hasVariables(m) || models.IsMessageDelivery(m) {
+		if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) || hasVariables(m) || models.IsMessageDelivery(m) {
 			continue
 		}
 		if !own(m) {
@@ -1037,8 +1037,11 @@ func (h *HTTP) strictReclaimWordStolenMock(
 					zap.String("mock", best.Name))
 			}
 		}
-		cp := *best
-		return &cp
+		hydrated, respErr := withResponse(best)
+		if respErr != nil || hydrated == nil {
+			continue
+		}
+		return hydrated
 	}
 	return nil
 }

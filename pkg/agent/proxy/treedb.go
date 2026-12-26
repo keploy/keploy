@@ -77,6 +77,19 @@ type TreeDb struct {
 	// Set before the tree is published; a swap (swapValue) replaces the set
 	// with one that holds the new copy too.
 	held atomic.Pointer[map[*models.Mock]struct{}]
+	// hasVars records whether any mock inserted into this tree declares
+	// Spec.Variables; cleared only by deleteAll.
+	hasVars atomic.Bool
+}
+
+func (db *TreeDb) noteVars(obj interface{}) {
+	if mk, ok := obj.(*models.Mock); ok && mk != nil && len(mk.Spec.Variables) > 0 {
+		db.hasVars.Store(true)
+	}
+}
+
+func (db *TreeDb) hasVariables() bool {
+	return db != nil && db.hasVars.Load()
 }
 
 // hold sets what the tree stores but does not serve without exact serving
@@ -256,6 +269,7 @@ func (db *TreeDb) insert(key interface{}, obj interface{}) {
 	}
 	db.rbt.Put(key, obj)
 	db.byNameAddLocked(obj)
+	db.noteVars(obj)
 	// Update ID index
 	if isInfo {
 		db.idIndex[info.ID] = info
@@ -297,6 +311,7 @@ func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
 		}
 		db.rbt.Put(e.key, e.mk)
 		db.byNameAddLocked(e.mk)
+		db.noteVars(e.mk)
 		db.idIndex[e.key.ID] = e.key
 		if e.mk != nil {
 			if db.win != nil && !db.win.walk {
@@ -604,6 +619,7 @@ func (db *TreeDb) swapValue(key models.TestModeInfo, old, newObj *models.Mock) b
 	db.byNameRemoveLocked(old)
 	db.rbt.Put(key, newObj)
 	db.byNameAddLocked(newObj)
+	db.noteVars(newObj)
 	// A held mock's copy is held too. The old one stays held: a walk that
 	// read it before the swap may still ask.
 	if h := db.held.Load(); h != nil {
@@ -697,6 +713,7 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 		}
 		db.rbt.Put(newKey, newObj)
 		db.byNameAddLocked(newObj)
+		db.noteVars(newObj)
 		// Update ID index
 		if okOld {
 			delete(db.idIndex, oldInfo.ID)
@@ -749,6 +766,7 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 	}
 	db.rbt.Put(newKey, newObj)
 	db.byNameAddLocked(newObj)
+	db.noteVars(newObj)
 	delete(db.idIndex, oldInfo.ID)
 	if okNew {
 		db.idIndex[newInfo.ID] = newInfo
@@ -762,6 +780,7 @@ func (db *TreeDb) deleteAll() {
 	db.rbt.Clear()
 	db.idIndex = make(map[int]models.TestModeInfo) // Reset ID index
 	db.hasDeletes = false
+	db.hasVars.Store(false)
 	db.delGen++
 	if db.trackByName {
 		db.byName = make(map[string]*models.Mock)

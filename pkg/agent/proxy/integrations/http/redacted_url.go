@@ -326,10 +326,22 @@ func pathHasRedactedSegment(m *models.Mock) bool {
 // slots used). Returns 0 immediately when m has no Noise entries or no
 // URLRedaction callback is registered.
 func httpURLRedactedSlots(input *req, m *models.Mock, urlNoise []*regexp.Regexp) int {
+	matched, _ := httpURLRedactedSlotCounts(input, m, urlNoise)
+	return matched
+}
+
+// httpURLRedactedSlotCounts returns (matchedSlots, unmatchedSlots) for m's
+// recorded URL path segments and query parameter values against input's live
+// URL. matchedSlots counts differing masked values verified by the registered
+// URLRedaction callback; unmatchedSlots counts differing recorded values listed
+// as masked literals in m.Noise that did not verify against the live value
+// (e.g. a Pass-2 auto-dynamic candidate holding a different recorded key).
+// Returns (0, 0) immediately when m has no Noise entries or no URLRedaction
+// callback is registered.
+func httpURLRedactedSlotCounts(input *req, m *models.Mock, urlNoise []*regexp.Regexp) (matchedSlots, unmatchedSlots int) {
 	if input == nil || input.url == nil || m == nil || len(m.Noise) == 0 || m.Spec.HTTPReq == nil || !hasURLRedaction() {
-		return 0
+		return 0, 0
 	}
-	slots := 0
 	recPath, recQuery := recordedStrictURL(m)
 	livePath := input.url.Path
 	recRawPath := rawURLPathOnly(m.Spec.HTTPReq.URL)
@@ -356,7 +368,9 @@ func httpURLRedactedSlots(input *req, m *models.Mock, urlNoise []*regexp.Regexp)
 						}
 					}
 					if matched {
-						slots++
+						matchedSlots++
+					} else if noiseHasURLLiteral(m.Noise, rDec[i]) || (rRaw[i] != rDec[i] && noiseHasURLLiteral(m.Noise, rRaw[i])) {
+						unmatchedSlots++
 					}
 				}
 			}
@@ -380,7 +394,9 @@ func httpURLRedactedSlots(input *req, m *models.Mock, urlNoise []*regexp.Regexp)
 					}
 					if (alignedRaw && redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionPathSegment}, rawMS[i], rawRS[i])) ||
 						redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionPathSegment}, ms[i], rs[i]) {
-						slots++
+						matchedSlots++
+					} else if (alignedRaw && noiseHasURLLiteral(m.Noise, rawMS[i])) || noiseHasURLLiteral(m.Noise, ms[i]) {
+						unmatchedSlots++
 					}
 				}
 			}
@@ -397,7 +413,9 @@ func httpURLRedactedSlots(input *req, m *models.Mock, urlNoise []*regexp.Regexp)
 		}
 		if len(rv) == 1 && len(lv) > 1 {
 			if redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: name}, rv[0], strings.Join(lv, ", ")) {
-				slots++
+				matchedSlots++
+			} else if noiseHasURLLiteral(m.Noise, rv[0]) {
+				unmatchedSlots++
 			}
 			continue
 		}
@@ -409,7 +427,9 @@ func httpURLRedactedSlots(input *req, m *models.Mock, urlNoise []*regexp.Regexp)
 		}
 		if len(rv) == 1 {
 			if redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: name}, rv[0], lv[0]) {
-				slots++
+				matchedSlots++
+			} else if noiseHasURLLiteral(m.Noise, rv[0]) {
+				unmatchedSlots++
 			}
 			continue
 		}
@@ -426,43 +446,56 @@ func httpURLRedactedSlots(input *req, m *models.Mock, urlNoise []*regexp.Regexp)
 				continue
 			}
 			if noiseHasURLLiteral(m.Noise, v) {
-				slots++
+				matched := false
+				for _, lvItem := range lv {
+					if redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: name}, v, lvItem) {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					matchedSlots++
+				} else {
+					unmatchedSlots++
+				}
 			}
 		}
 	}
-	return slots
+	return matchedSlots, unmatchedSlots
 }
 
-// sortByRedactedURLSlots stably orders mocks by ascending redacted URL slot
-// count (0 = literal before 1-slot before 2-slot) while preserving relative
-// order within each tier (including multi-boot startup order). No-op when no
-// redaction callback is registered or len(mocks) <= 1.
+// sortByRedactedURLSlots stably orders mocks so candidates with no unmatched
+// masked URL values always precede unmatched masked candidates, and within the
+// verified tier orders by ascending redacted URL slot count (0 = literal before
+// 1-slot before 2-slot) while preserving relative order within each tier
+// (including multi-boot startup order). No-op when no redaction callback is
+// registered or len(mocks) <= 1.
 func sortByRedactedURLSlots(input *req, mocks []*models.Mock, urlNoise []*regexp.Regexp) {
 	if !hasURLRedaction() || len(mocks) <= 1 {
 		return
 	}
-	anyRedacted := false
-	slots := make([]int, len(mocks))
-	for i, m := range mocks {
-		s := httpURLRedactedSlots(input, m, urlNoise)
-		slots[i] = s
-		if s > 0 {
-			anyRedacted = true
-		}
-	}
-	if !anyRedacted {
-		return
-	}
+	anyScored := false
 	type ranked struct {
-		m     *models.Mock
-		slots int
+		m         *models.Mock
+		matched   int
+		unmatched int
 	}
 	items := make([]ranked, len(mocks))
 	for i, m := range mocks {
-		items[i] = ranked{m: m, slots: slots[i]}
+		ms, us := httpURLRedactedSlotCounts(input, m, urlNoise)
+		items[i] = ranked{m: m, matched: ms, unmatched: us}
+		if ms > 0 || us > 0 {
+			anyScored = true
+		}
+	}
+	if !anyScored {
+		return
 	}
 	sort.SliceStable(items, func(i, j int) bool {
-		return items[i].slots < items[j].slots
+		if items[i].unmatched != items[j].unmatched {
+			return items[i].unmatched < items[j].unmatched
+		}
+		return items[i].matched < items[j].matched
 	})
 	for i, it := range items {
 		mocks[i] = it.m
@@ -531,7 +564,7 @@ func ambiguousRedactedURLFits(input *req, fits []*models.Mock, urlNoise []*regex
 		if p != firstPath || !equalQueryValues(firstQuery, q) {
 			diffURL = true
 		}
-		if !sameHTTPRespAnswer(first.Spec.HTTPResp, m.Spec.HTTPResp) {
+		if !sameHTTPRespAnswer(httpRespOf(first), httpRespOf(m)) {
 			diffResp = true
 		}
 		if diffURL && diffResp {

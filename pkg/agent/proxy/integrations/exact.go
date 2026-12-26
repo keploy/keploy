@@ -355,6 +355,23 @@ func SharedGenerationOf(db MockMemDb, kind models.Kind) (SharedGen, bool) {
 	return sr.SharedGeneration(kind)
 }
 
+// SharedVariablesReader is an optional capability on a SharedReads store
+// reporting whether any recording reachable through SharedMocks (or any active
+// kept-learning overlay) may declare Spec.Variables.
+type SharedVariablesReader interface {
+	SharedHasVariables() bool
+}
+
+// SharedHasVariables reports whether db's shared reads may include any
+// recording declaring Spec.Variables. Returns true when db does not implement
+// SharedVariablesReader (fail-safe).
+func SharedHasVariables(db MockMemDb) bool {
+	if r, ok := db.(SharedVariablesReader); ok {
+		return r.SharedHasVariables()
+	}
+	return true
+}
+
 // Restaged is a store that tells a parser when it lets go of the recordings
 // its reads handed out: at a staging (which moves SharedGen's Store) and at
 // its Close, never at a store into its trees or a delete from them, whose

@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -102,6 +103,9 @@ func strictBinaryBodyFitsWithMeta(ctx context.Context, input *req, live destinat
 				if m == nil || m.Spec.HTTPReq == nil {
 					continue
 				}
+				if integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) || !allowHTTPOutsideRecordingChangedValue(mockDb, input, m) {
+					continue
+				}
 				isOwn := own == nil || own(m)
 				if hasCursor && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) > 0 {
 					if offset+i == start && len(out) == 0 {
@@ -137,6 +141,9 @@ func strictBinaryBodyFitsWithMeta(ctx context.Context, input *req, live destinat
 					return nil, ctx.Err()
 				}
 				if m == nil || m.Spec.HTTPReq == nil {
+					continue
+				}
+				if integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) || !allowHTTPOutsideRecordingChangedValue(mockDb, input, m) {
 					continue
 				}
 				if strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart) {

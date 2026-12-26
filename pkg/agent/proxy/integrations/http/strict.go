@@ -645,7 +645,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		var consumedEq *models.Mock
 		if !knownNoConsumed {
 			consumedEq = h.findConsumedExactMatch(ctx, input, live, mockDb, sieve, exactN, func(cm *models.Mock) bool {
-				return cm.Spec.HTTPResp != nil && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
+				return hasHTTPResponseOrSpilled(cm) && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
 			})
 		}
 		if consumedEq == nil && input.method != "GET" && input.method != "HEAD" && hasLiveKey && requestHasClockDateOrTime(input) {
@@ -696,6 +696,19 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 			return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 		}
+		// Door order: at app start (before the first test), check the shared
+		// exact disk store before any similarity or changed-value pass runs.
+		// An error means "unknown" and falls through without closing the conn.
+		if !mockReplay && !isDryMatch(ctx) && h.isHTTPOutsideTestAnyMode(mockDb, baseStoreOf(ctx, mockDb)) {
+			diskHit, diskErr := h.tryFindExactAppStartDiskMock(ctx, mockDb, input, live, nil)
+			if diskErr != nil {
+				if h.Logger != nil {
+					h.Logger.Debug("app-start exact disk lookup fell through on error", zap.Error(diskErr))
+				}
+			} else if diskHit != nil {
+				return diskHit, nil, false, nil
+			}
+		}
 		// Door order: an exact background/start-up recording (when not already
 		// included in pool) also beats look-alike stages; return miss so
 		// tryExactBackground serves the equal background recording.
@@ -734,7 +747,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 		}
 		if !mockReplay && (dynIx == nil || dynIx.hasPIIMasked) {
-			if mpFits, mpOK, mpErr := strictMaskedPathUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); mpErr != nil {
+			if mpFits, mpOK, mpErr := strictMaskedPathUniqueFits(ctx, input, live, pool, ownedBy(ctx), mockDb, n); mpErr != nil {
 				return nil, nil, false, mpErr
 			} else if mpOK && !isKnownElsewhere() {
 				served, answered, retry, err := h.strictServeMaskedPathFits(ctx, input, live, mpFits, ownedBy(ctx), mockDb, n, statefulMocks)
@@ -769,7 +782,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				return served, nil, retry, nil
 			}
 			dynClockRefused = dynOut.clockRefused
-			if !dynOut.clockRefused && !isDryMatch(ctx) && !isKnownElsewhere() {
+			if !dynOut.clockRefused && !dynOut.exactElsewhere && !isDryMatch(ctx) && !isKnownElsewhere() {
 				if !mockReplay && !h.verifying() {
 					if ldServed, ldRetry, ldErr := h.strictLastDoorServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, dynOut.judged, cachedDiffs); ldErr != nil {
 						return nil, nil, false, ldErr
@@ -992,10 +1005,10 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		fitsSameHost := sameDestination(live, recordedDestination(fits[0]))
 		fitsOwned := own == nil || own(fits[0])
 		fitsLoginCls, _, _ := classifyLoginForMock(input, fits[0], n)
-		fitsOtherLogin := fitsLoginCls == loginOtherKnown && loginTier != models.LoginReadTierOwnRenewal
+		fitsOtherLogin := (fitsLoginCls == loginOtherKnown || (fitsLoginCls != loginSameKnown && !hasExactLoginMatch(input, fits[0]))) && loginTier != models.LoginReadTierOwnRenewal
 		if !fitsSameHost || fitsOtherLogin || ((!provenswitch.On() || integrations.MockReplaySession(mockDb)) && !fitsOwned) {
 			if h.hasConsumedExactMatch(ctx, input, live, mockDb, newStrictSieve(input, n), n, func(cm *models.Mock) bool {
-				if cm.Spec.HTTPResp == nil || models.IsMessageDelivery(cm) {
+				if !hasHTTPResponseOrSpilled(cm) || models.IsMessageDelivery(cm) {
 					return false
 				}
 				cmSameHost := sameDestination(live, recordedDestination(cm))
@@ -1006,7 +1019,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 					return false
 				}
 				if fitsOtherLogin {
-					if cmCls, _, _ := classifyLoginForMock(input, cm, n); cmCls == loginOtherKnown {
+					if cmCls, _, _ := classifyLoginForMock(input, cm, n); cmCls == loginOtherKnown || (fitsLoginCls != loginOtherKnown && !hasExactLoginMatch(input, cm)) {
 						return false
 					}
 				}
@@ -1216,6 +1229,40 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 						commit = nil
 						break
 					}
+				}
+			}
+		}
+		// Legacy unstated-lifetime outside recordings are promoted to
+		// LifetimeSession + ConsumeCursorSaturate (so they remain in the pool
+		// across ServeExactPool view rotations after a test closes). When the
+		// view's fresh cursor restarts at fits[0] in a post-test gap even
+		// though fits[0] was already served earlier in this replay, advance
+		// past already-served recordings and saturate on the last matching one.
+		if answered == nil && picked != nil && len(fits) > 1 &&
+			integrations.OutsideTestView(mockDb) &&
+			picked.TestModeInfo.Lifetime == models.LifetimeSession &&
+			picked.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+			if st := servedInReplayFor(mockDb); st != nil && st.wasServedInReplay(picked.Name) {
+				pickedDest := recordedDestination(picked)
+				var firstUnserved, lastSame *models.Mock
+				for _, f := range fits {
+					if f == nil || f.TestModeInfo.Consume != models.ConsumeCursorSaturate {
+						continue
+					}
+					if !sameDestination(recordedDestination(f), pickedDest) || !sameLoginHeaderValues(f, picked, n) {
+						continue
+					}
+					lastSame = f
+					if firstUnserved == nil && !st.wasServedInReplay(f.Name) {
+						firstUnserved = f
+					}
+				}
+				if firstUnserved != nil {
+					picked = firstUnserved
+					commit = nil
+				} else if lastSame != nil {
+					picked = lastSame
+					commit = nil
 				}
 			}
 		}

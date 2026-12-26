@@ -301,7 +301,7 @@ func buildStrictOwned(owned []*models.Mock, n strictNoise) *strictOwned {
 			ix.byURL[method] = append(ix.byURL[method], p)
 			continue
 		}
-		k := strictKey(m, n)
+		k := fastStrictKey(m, n)
 		ix.byKey[k] = append(ix.byKey[k], p)
 	}
 	return ix

@@ -2004,6 +2004,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	}
 
 	baseOpts, _, inboundIdx := httpDynamicValOptions(db)
+	if baseOpts.MockReplay {
+		return nil, false, nil
+	}
 	baseOpts.AppZone = httpAppZoneOf(ctx)
 	pairsTracker := h.headerPreferencePairsFor(db)
 	if (baseOpts.IndexIncomplete || len(baseOpts.SkippedBodies) > 0) && pairsTracker != nil &&
@@ -2022,6 +2025,20 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	// records dynamic bindings/echoes, advances the bucket cursor only after
 	// a consumed claim, and emits the once-per-set notice.
 	claimFastCandidate := func(m *models.Mock, isOwn bool, cand dynamicMatchCandidate, elb *equalLeafBucket) (*models.Mock, bool, error) {
+		var fastDiffs []strictField
+		if !cand.anyUnclear || !cand.allUnclearMeasured {
+			fastDiffs = strictDiff(ctx, input, live, m, n)
+		}
+		if integrations.BorrowedByChangedCall(db, m.Name, httpChangedVerdictForR1(fastDiffs, cand, markedFieldChecker{})) {
+			return nil, false, nil
+		}
+		if !cand.anyUnclear || !cand.allUnclearMeasured {
+			if !allowHTTPChangedDiffInPhase(db, input, m, isOwn, fastDiffs, cand, markedFieldChecker{}, false, false) {
+				return nil, false, nil
+			}
+		} else if isOutsideCallInGap(db) && !isHTTPDataFreeWrite(input, m) {
+			return nil, false, nil
+		}
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
 			return nil, false, nil
 		}
@@ -2471,7 +2488,7 @@ func (h *HTTP) strictLastDoorServe(
 	if candMock == nil || candMock.Spec.HTTPReq == nil {
 		return nil, false, nil
 	}
-	basePin := integrations.DynamicValOptions(mockDb, recordedTimestampOf(candMock)).ClockZonePin
+	basePin := integrations.DynamicValClockZonePin(mockDb)
 	candPin := basePin.Clone()
 	if outsideToInsideClockMismatchWithPin(ctx, input, candMock, own, mockDb, n, candPin) {
 		return nil, false, nil
@@ -2505,6 +2522,17 @@ func (h *HTTP) strictLastDoorServe(
 		var ok bool
 		cand, ok = evalCandidateDynamicDiffs(ctx, input, input.url.Path, input.url.RawQuery, input.url.Query(), candMock, n, diffs, opts, bindings)
 		if !ok || cand.unclearInQuery || cand.queryCursorDiff {
+			return nil, false, nil
+		}
+		if integrations.BorrowedByChangedCall(mockDb, candMock.Name, httpChangedVerdictForR1(diffs, cand, markedFieldChecker{})) {
+			return nil, false, nil
+		}
+		if !cand.anyUnclear || !cand.allUnclearMeasured {
+			isOwnCand := own == nil || own(candMock)
+			if !allowHTTPChangedDiffInPhase(mockDb, input, candMock, isOwnCand, diffs, cand, markedFieldChecker{}, false, false) {
+				return nil, false, nil
+			}
+		} else if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, candMock) {
 			return nil, false, nil
 		}
 	} else {

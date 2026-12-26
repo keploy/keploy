@@ -290,7 +290,18 @@ func StrictBodyFilingCount() int64 { return strictBodyFilings.Load() }
 // buildStrictIndex files the strict pool of the reads perTest and session.
 func buildStrictIndex(gen uint64, perTest, session []*models.Mock, n strictNoise) *strictIndex {
 	strictIndexBuilds.Add(1)
-	ix := &strictIndex{gen: gen, byPath: map[string][]int{}, wild: map[string][]int{}, bodies: newBodyFilings(&strictBodyFilings)}
+	total := len(perTest) + len(session)
+	pathCap := total
+	if pathCap > 65536 {
+		pathCap = 65536
+	}
+	ix := &strictIndex{
+		gen:     gen,
+		entries: make([]*models.Mock, 0, total),
+		byPath:  make(map[string][]int, pathCap),
+		wild:    map[string][]int{},
+		bodies:  newBodyFilings(&strictBodyFilings),
+	}
 	for i, mocks := range [][]*models.Mock{perTest, session} {
 		if i == 1 {
 			ix.split, ix.varSplit = len(ix.entries), len(ix.vars)
@@ -310,7 +321,7 @@ func buildStrictIndex(gen uint64, perTest, session []*models.Mock, n strictNoise
 				ix.wild[string(r.Method)] = append(ix.wild[string(r.Method)], p)
 				continue
 			}
-			k := strictKey(m, n)
+			k := fastStrictKey(m, n)
 			ix.byPath[k] = append(ix.byPath[k], p)
 		}
 	}
@@ -376,6 +387,17 @@ func (ix *strictIndex) positions(ctx context.Context, s strictSieve, input *req,
 func strictKey(m *models.Mock, n strictNoise) string {
 	path, _ := recordedStrictURL(m)
 	return string(m.Spec.HTTPReq.Method) + " " + strings.TrimPrefix(maskURLNoise(path, n.url), "/")
+}
+
+// fastStrictKey returns strictKey(m, n) without url.Parse allocations when
+// url noise is empty and m carries a plain ASCII HTTP URL.
+func fastStrictKey(m *models.Mock, n strictNoise) string {
+	if len(n.url) == 0 {
+		if method, path, ok := fastIndexedRequest(m); ok {
+			return method + " " + strings.TrimPrefix(path, "/")
+		}
+	}
+	return strictKey(m, n)
 }
 
 // strictIndexes keeps the last strictIndex an HTTP parser built
@@ -711,6 +733,13 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 			printComputed = true
 		}
 		return printSum, printOK
+	}
+	if !h.verifying() && !envActive {
+		if sr, hasSR := db.(integrations.SharedReads); hasSR && !integrations.SharedHasVariables(db) && !h.strictIx.shared.hasCached(base, db, urlNoiseKey(n.url), sharedKey) {
+			if served, retry, fErr := h.tryStrictOwnedFast(ctx, input, db, base, sr, owner.OwnedByOpenTest, sieve, n, envActive, declaresSources, livePrintFn, statefulMocks, mayAdmit, hasTurn, setTurn); fErr != nil || retry || served != nil {
+				return outCtx, served, retry, 0, 0, fErr
+			}
+		}
 	}
 	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, input, envActive, declaresSources, livePrintFn)
 	if err != nil || !ok {
@@ -1115,6 +1144,136 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		return outCtx, nil, false, 0, 0, err
 	}
 	return outCtx, served, retry, 0, 0, err
+}
+
+// tryStrictOwnedFast serves an open test's own exact HTTP recording directly
+// from sr.OwnedRecordings before building a full SharedMocks strictIndex over
+// outside-of-test recordings. It runs only when SharedMocks carries no
+// Spec.Variables mocks, the shared index is not already cached, and the owned
+// fits are non-cursor and have zero redacted URL slots so no shared recording
+// can outrank or invalidate them. On any miss or ambiguity it returns
+// (nil, false, nil) so strictIndexedAdmit falls through unchanged.
+func (h *HTTP) tryStrictOwnedFast(
+	ctx context.Context,
+	input *req,
+	db, base integrations.MockMemDb,
+	sr integrations.SharedReads,
+	own func(*models.Mock) bool,
+	sieve strictSieve,
+	n strictNoise,
+	envActive, declaresSources bool,
+	livePrintFn func() (uint64, bool),
+	statefulMocks, mayAdmit bool,
+	hasTurn func() bool,
+	setTurn func(context.Context, func()),
+) (*models.Mock, bool, error) {
+	view, owned, okOwned := sr.OwnedRecordings()
+	if !okOwned || len(owned) == 0 {
+		return nil, false, nil
+	}
+	var cands []*models.Mock
+	if len(owned) == 1 {
+		m := owned[0]
+		if m == nil || m.Kind != models.HTTP || isOpenAtStop(m) || isExpectContinueRefused(m) || hasVariables(m) || m.Spec.HTTPReq == nil {
+			return nil, false, nil
+		}
+		if learnsURL(m) {
+			if string(m.Spec.HTTPReq.Method) != sieve.method {
+				return nil, false, nil
+			}
+		} else if fastStrictKey(m, n) != sieve.method+" "+sieve.masked {
+			return nil, false, nil
+		}
+		var atBuf [1]int
+		atBuf[0] = 0
+		liveIdx, okLive := sr.OwnedUnansweredAt(view, atBuf[:1])
+		if !okLive || len(liveIdx) == 0 {
+			return nil, false, nil
+		}
+		cands = []*models.Mock{m}
+	} else {
+		url := urlNoiseKey(n.url)
+		ownIx, curView, curOwned, ok := h.strictIx.owned.of(ctx, base, sr, url, func(o []*models.Mock) *strictOwned { return buildStrictOwned(o, n) })
+		if !ok {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+			return nil, false, nil
+		}
+		at, err := ownIx.atBody(ctx, sieve, curOwned, input, n, envActive, declaresSources, livePrintFn)
+		if err != nil || len(at) == 0 {
+			return nil, false, err
+		}
+		liveIdx, okLive := sr.OwnedUnansweredAt(curView, at)
+		if !okLive || len(liveIdx) == 0 {
+			return nil, false, nil
+		}
+		cands = make([]*models.Mock, 0, len(liveIdx))
+		for _, p := range liveIdx {
+			m := curOwned[p]
+			if hasVariables(m) {
+				return nil, false, nil
+			}
+			cands = append(cands, m)
+		}
+	}
+	spent := spentReaderOf(db)
+	live := liveDestination(ctx, input)
+	ctx = context.WithValue(ctx, ownedKey{}, own)
+	if mayAdmit && !hasTurn() {
+		if weight := int64(len(input.body)) + recordedBytes(cands, models.Method(input.method)); weight > heavyCallBytes {
+			turn, end, aErr := admit(ctx, input.client, weight)
+			if aErr != nil {
+				return nil, false, aErr
+			}
+			setTurn(turn, end)
+			ctx = turn
+		}
+	}
+	redacting := hasURLRedaction()
+	var fits []*models.Mock
+	for _, m := range cands {
+		if spent(m) {
+			continue
+		}
+		if own == nil || !own(m) {
+			return nil, false, nil
+		}
+		if m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+			return nil, false, nil
+		}
+		if hasAnyNoiseMarks(m, n) {
+			return nil, false, nil
+		}
+		if !strictFitsMock(ctx, input, live, m, n) {
+			continue
+		}
+		if redacting && (pathHasRedactedSegment(m) || mockMayHaveMaskedURL(m)) {
+			return nil, false, nil
+		}
+		fits = append(fits, m)
+	}
+	if len(fits) == 0 {
+		return nil, false, nil
+	}
+	if n.noiseEngine != nil && !hasExactHostAndLoginFit(fits, input, live, n) {
+		return nil, false, nil
+	}
+	if !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, db) {
+		return nil, false, nil
+	}
+	strictVisits.Add(int64(len(cands)))
+	served, answered, retry, err := h.strictServeFitsMode(ctx, input, live, fits, own, db, n, statefulMocks, false)
+	if err != nil || retry {
+		return nil, retry, err
+	}
+	if served != nil {
+		return served, false, nil
+	}
+	if answered != nil {
+		return nil, false, nil
+	}
+	return nil, false, nil
 }
 
 // sameRecordedHTTPPlainRequest reports whether a and b have identical

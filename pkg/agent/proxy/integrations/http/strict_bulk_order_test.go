@@ -172,8 +172,9 @@ func TestStrictHTTP_BulkWriteReorderedNDJSONAndNumberedForms(t *testing.T) {
 					t.Fatalf("70 exact-equal swapped NDJSON items must cancel and serve as app-made, got kind=%v", res70.kind)
 				}
 
-				// Over 64 unmatched (fresh UUIDs) swapped items hit the 64-item cap
-				// and MUST fail closed in both test and MockReplay modes.
+				// Over 64 unmatched (fresh UUIDs) swapped items hit the 64-item cap:
+				// served as dynUnclear (with one notice) in replay mode, and still
+				// refused under MockReplay (allowUnclear=false).
 				var recDyn, liveDyn strings.Builder
 				for i := 0; i < 66; i++ {
 					fmt.Fprintf(&recDyn, "{\"id\":%d,\"req\":\"11111111-1111-4111-8111-%012d\"}\n", i+1, i+1)
@@ -181,13 +182,34 @@ func TestStrictHTTP_BulkWriteReorderedNDJSONAndNumberedForms(t *testing.T) {
 				for i := 65; i >= 0; i-- {
 					fmt.Fprintf(&liveDyn, "{\"id\":%d,\"req\":\"22222222-2222-4222-8222-%012d\"}\n", i+1, i+1)
 				}
-				_, resCap := evalBody(t, "/events", "application/x-ndjson", recDyn.String(), liveDyn.String(), false)
-				if resCap.kind != dynDifferent {
-					t.Fatalf("66 unmatched swapped NDJSON items must refuse, got kind=%v", resCap.kind)
+				candCap, resCap := evalBody(t, "/events", "application/x-ndjson", recDyn.String(), liveDyn.String(), false)
+				if resCap.kind != dynUnclear || !candCap.anyUnclear {
+					t.Fatalf("66 unmatched swapped NDJSON items must be unclear (served with notice), got kind=%v anyUnclear=%v", resCap.kind, candCap.anyUnclear)
 				}
 				_, resCapMR := evalBody(t, "/events", "application/x-ndjson", recDyn.String(), liveDyn.String(), true)
 				if resCapMR.kind != dynDifferent {
 					t.Fatalf("66 unmatched swapped NDJSON items under MockReplay must refuse, got kind=%v", resCapMR.kind)
+				}
+
+				// Over 64 unmatched (fresh UUIDs) swapped numbered form items also
+				// yield dynUnclear in replay mode and refuse under MockReplay.
+				recFormShuf := url.Values{"Action": {"SendMessageBatch"}}
+				liveFormShuf := url.Values{"Action": {"SendMessageBatch"}}
+				for i := 1; i <= 66; i++ {
+					recIdx := fmt.Sprintf("%d", i)
+					liveIdx := fmt.Sprintf("%d", 67-i)
+					recFormShuf.Set("SendMessageBatchRequestEntry."+recIdx+".Id", fmt.Sprintf("11111111-1111-4111-8111-%012d", i))
+					recFormShuf.Set("SendMessageBatchRequestEntry."+recIdx+".MessageBody", fmt.Sprintf("price=%d", i*10))
+					liveFormShuf.Set("SendMessageBatchRequestEntry."+liveIdx+".Id", fmt.Sprintf("22222222-2222-4222-8222-%012d", i))
+					liveFormShuf.Set("SendMessageBatchRequestEntry."+liveIdx+".MessageBody", fmt.Sprintf("price=%d", i*10))
+				}
+				candFormShuf, resFormShuf := evalBody(t, "/queue", "application/x-www-form-urlencoded", recFormShuf.Encode(), liveFormShuf.Encode(), false)
+				if resFormShuf.kind != dynUnclear || !candFormShuf.anyUnclear {
+					t.Fatalf("66 unmatched swapped numbered form items must be unclear (served with notice), got kind=%v anyUnclear=%v", resFormShuf.kind, candFormShuf.anyUnclear)
+				}
+				_, resFormShufMR := evalBody(t, "/queue", "application/x-www-form-urlencoded", recFormShuf.Encode(), liveFormShuf.Encode(), true)
+				if resFormShufMR.kind != dynDifferent {
+					t.Fatalf("66 unmatched swapped numbered form items under MockReplay must refuse, got kind=%v", resFormShufMR.kind)
 				}
 
 				// 66 same-order items with fresh UUIDs + 1 changed price MUST refuse

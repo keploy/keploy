@@ -40,13 +40,72 @@ func parse2Digits(s string) (int, bool) {
 	return int(c0-'0')*10 + int(c1-'0'), true
 }
 
-// matchDatedTokenAt attempts to match a delimited or compact calendar date
-// (YYYY-MM-DD, YYYY_MM_DD, YYYY.MM.DD, YYYYMMDD) or year-month (YYYY-MM,
-// YYYY_MM, YYYY.MM, YYYYMM) starting at seg[i] on a non-alphanumeric boundary.
-// Returns (tokenLen, placeholder, ok).
+// matchISOTimestampAt attempts to match an ISO-8601 timestamp token
+// (YYYY-MM-DD[T ]HH:MM:SS(.frac)?(Z|[+-]HH:?MM)?) starting at seg[i] on a
+// non-alphanumeric boundary. Returns (tokenLen, ok).
+func matchISOTimestampAt(seg string, i int) (int, bool) {
+	rem := seg[i:]
+	if len(rem) < 19 || rem[4] != '-' || rem[7] != '-' || (rem[10] != 'T' && rem[10] != 't' && rem[10] != ' ') || rem[13] != ':' || rem[16] != ':' {
+		return 0, false
+	}
+	y, okY := parse4Digits(rem)
+	m, okM := parse2Digits(rem[5:])
+	d, okD := parse2Digits(rem[8:])
+	hh, okH := parse2Digits(rem[11:])
+	mm, okMin := parse2Digits(rem[14:])
+	ss, okS := parse2Digits(rem[17:])
+	if !okY || !isValidCalYear(y) || !okM || !isValidCalMonth(m) || !okD || !isValidCalDay(d) ||
+		!okH || hh > 23 || !okMin || mm > 59 || !okS || ss > 60 {
+		return 0, false
+	}
+	pos := 19
+	if pos < len(rem) && rem[pos] == '.' {
+		fracStart := pos + 1
+		fracEnd := fracStart
+		for fracEnd < len(rem) && fracEnd-fracStart < 9 && rem[fracEnd] >= '0' && rem[fracEnd] <= '9' {
+			fracEnd++
+		}
+		if fracEnd == fracStart {
+			return 0, false
+		}
+		pos = fracEnd
+	}
+	if pos < len(rem) {
+		switch rem[pos] {
+		case 'Z', 'z':
+			pos++
+		case '+', '-':
+			if pos+5 < len(rem) && rem[pos+3] == ':' {
+				zh, okZH := parse2Digits(rem[pos+1:])
+				zm, okZM := parse2Digits(rem[pos+4:])
+				if okZH && zh <= 23 && okZM && zm <= 59 {
+					pos += 6
+				}
+			} else if pos+4 < len(rem) {
+				zh, okZH := parse2Digits(rem[pos+1:])
+				zm, okZM := parse2Digits(rem[pos+3:])
+				if okZH && zh <= 23 && okZM && zm <= 59 {
+					pos += 5
+				}
+			}
+		}
+	}
+	if pos < len(rem) && !isCalendarBoundaryByte(rem[pos]) {
+		return 0, false
+	}
+	return pos, true
+}
+
+// matchDatedTokenAt attempts to match an ISO-8601 timestamp, delimited or
+// compact calendar date (YYYY-MM-DD, YYYY_MM_DD, YYYY.MM.DD, YYYYMMDD), or
+// year-month (YYYY-MM, YYYY_MM, YYYY.MM, YYYYMM) starting at seg[i] on a
+// non-alphanumeric boundary. Returns (tokenLen, placeholder, ok).
 func matchDatedTokenAt(seg string, i int) (int, string, bool) {
 	if i > 0 && !isCalendarBoundaryByte(seg[i-1]) {
 		return 0, "", false
+	}
+	if n, ok := matchISOTimestampAt(seg, i); ok {
+		return n, "\x00ts", true
 	}
 	rem := seg[i:]
 	y, ok := parse4Digits(rem)
@@ -60,8 +119,14 @@ func matchDatedTokenAt(seg string, i int) (int, string, bool) {
 		if okM && isValidCalMonth(m) {
 			if len(rem) >= 10 && rem[7] == sep {
 				d, okD := parse2Digits(rem[8:])
-				if okD && isValidCalDay(d) && (len(rem) == 10 || isCalendarBoundaryByte(rem[10])) {
-					return 10, "\x00cal", true
+				if okD && isValidCalDay(d) {
+					if len(rem) == 10 || isCalendarBoundaryByte(rem[10]) {
+						return 10, "\x00cal", true
+					}
+					// Do not fold only the YYYY-MM prefix of an unparsed
+					// YYYY-MM-DD<suffix> token, which would leave the day and
+					// suffix literal in idKey.
+					return 0, "", false
 				}
 			}
 			if len(rem) == 7 || isCalendarBoundaryByte(rem[7]) {

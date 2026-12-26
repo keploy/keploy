@@ -226,17 +226,18 @@ func (h *HTTP) recordLiveLoginForCI(ctx context.Context, input *req, live destin
 // in remains unseen). Skipped if the request carried a differing login header
 // from stub so an unseen-login cross-serve never marks the recorded user seen.
 func (h *HTTP) recordServedLoginResponseCookies(ctx context.Context, input *req, live destination, mockDb integrations.MockMemDb, stub *models.Mock, headerNoise map[string][]string) {
-	if input == nil || mockDb == nil || stub == nil || stub.Spec.HTTPResp == nil || isDryMatch(ctx) {
+	if input == nil || mockDb == nil || stub == nil || !hasHTTPResponseOrSpilled(stub) || isDryMatch(ctx) {
 		return
 	}
 	if _, noisy := headerNoise["cookie"]; noisy {
 		return
 	}
-	if len(stub.Spec.HTTPResp.Header) == 0 {
+	resp := httpRespOf(stub)
+	if resp == nil || len(resp.Header) == 0 {
 		return
 	}
 	var setCookies []string
-	for k, v := range stub.Spec.HTTPResp.Header {
+	for k, v := range resp.Header {
 		if strings.EqualFold(strings.TrimSpace(k), "set-cookie") && strings.TrimSpace(v) != "" {
 			setCookies = append(setCookies, v)
 		}
@@ -835,7 +836,22 @@ func (h *HTTP) pickOutsideReadNoStale(mockDb integrations.MockMemDb, pool []*mod
 // mark immediately (startup polling advances 1, 2, 3, 3, 3; gap polls never
 // step backward to an older leftover recording).
 func (h *HTTP) ruleAPickWithNonConsumingMark(mockDb integrations.MockMemDb, pool []*models.Mock) *models.Mock {
-	picked, commit := h.pickOutsideReadNoStale(mockDb, pool, nil)
+	filtered := pool
+	for _, m := range pool {
+		if m != nil && models.IsMessageDelivery(m) {
+			filtered = make([]*models.Mock, 0, len(pool))
+			for _, cand := range pool {
+				if cand != nil && !models.IsMessageDelivery(cand) {
+					filtered = append(filtered, cand)
+				}
+			}
+			break
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	picked, commit := h.pickOutsideReadNoStale(mockDb, filtered, nil)
 	if commit != nil {
 		commit()
 	}

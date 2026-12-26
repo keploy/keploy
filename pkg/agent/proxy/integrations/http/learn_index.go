@@ -435,6 +435,21 @@ func (x *genIndexes[T]) sharedOf(ctx context.Context, base, db integrations.Mock
 	return x.keyed(ctx, base, db, url, sharedKey, true, read, build)
 }
 
+func (x *genIndexes[T]) hasCached(base, db integrations.MockMemDb, url string, sample func(integrations.MockMemDb) (learnIndexKey, bool)) bool {
+	if !integrations.ExactServing(db) || base == nil || reflect.ValueOf(base).Kind() != reflect.Pointer {
+		return false
+	}
+	key, ok := sample(db)
+	if !ok {
+		return false
+	}
+	key.store, key.url = base, url
+	x.mu.Lock()
+	hit := x.has && x.key == key
+	x.mu.Unlock()
+	return hit
+}
+
 // keyed is of with the generation sample takes of db: the index kept for
 // base at that key, or one built from read, then, when sample takes the same
 // key again after the read (what it read is of that one generation); on the

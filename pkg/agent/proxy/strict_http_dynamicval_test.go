@@ -590,6 +590,9 @@ func TestStrictHTTP_DynamicVal_TwoHostsTwoUsersTwoProcessesAndRestage(t *testing
 			p := &Proxy{logger: zap.NewNop()}
 			p.setMockManager(mm)
 			p.SetExactMatching(true)
+			// Arm mock-replay session explicitly on the store because
+			// scopedMockDb auto-arms it only under KEPLOY_PROVEN=1.
+			mm.SetMockReplaySession(true)
 			p.SetMappedUniverse([]string{"svc1-m1", "svc2-m1"})
 			const pid1, pid2 uint32 = 3001, 3002
 			p.SetWorkerScope(pid1, []string{"svc1-m1"})
@@ -5093,8 +5096,10 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 			t.Fatalf("mid-set window slide must reuse exactSetSnapshot without rescanning, got rangeCalls=%d (before slide=%d)", rangeCalls, afterInit)
 		}
 
-		// Known-value hit for mix-0 in tc-2: targeted verification loads ONLY j-t1-x,
-		// NOT j-unrelated (unrelatedLoads unchanged, targetLoads increments by 1).
+		// Re-open tc-2 with unused j-t2-y (an already-used own recording now
+		// refuses unproved changed IDs directly without consulting disk) so
+		// known-value hit for mix-0 exercises targeted verification on j-t1-x.
+		mm.ServeExactTest("tc-2", []*models.Mock{loaded[1]})
 		beforeUnrel := unrelatedLoads
 		beforeTarget := targetLoads
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/vals/mix-0", "", "", nil)); st == http.StatusOK {

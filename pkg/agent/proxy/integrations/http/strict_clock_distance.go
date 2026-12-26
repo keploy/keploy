@@ -1439,10 +1439,14 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 		if !eqServedInReplay {
 			downstreamPage := false
 			for _, prev := range pool {
-				if prev == nil || prev == m || prev.Spec.HTTPResp == nil || !recordedBefore(prev, m) {
+				if prev == nil || prev == m || !hasHTTPResponseOrSpilled(prev) || !recordedBefore(prev, m) {
 					continue
 				}
-				prevBody := prev.Spec.HTTPResp.EffectiveBody()
+				prevResp := httpRespOf(prev)
+				if prevResp == nil {
+					continue
+				}
+				prevBody := prevResp.EffectiveBody()
 				if prevBody == "" {
 					continue
 				}

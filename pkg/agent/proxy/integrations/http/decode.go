@@ -735,6 +735,21 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if exactForCall && !ok && err == nil && integrations.OwnRepeat(db) {
 						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
 					}
+					// App-start exact disk lookup fallback when staged RAM pools
+					// were empty (for example after pruning or for legacy recordings
+					// without a stated lifetime kept on disk at startup). Errors
+					// mean "unknown" and fall through without closing the conn.
+					if !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil)) &&
+						!integrations.LearnEnded(db) && !integrations.MockReplaySession(db) &&
+						h.isHTTPOutsideTestAnyMode(db, mockDb) {
+						if diskHit, diskErr := h.tryFindExactAppStartDiskMock(reqCtx, db, input, liveDestination(reqCtx, input), headerNoise); diskErr != nil {
+							if h.Logger != nil {
+								h.Logger.Debug("app-start exact disk lookup fell through on error", zap.Error(diskErr))
+							}
+						} else if diskHit != nil {
+							ok, stub, diag = true, diskHit, nil
+						}
+					}
 					// Rule A (outside every test, after strict refusal under
 					// KEPLOY_PROVEN=1): take a non-consuming second look with
 					// 3.13.23's selection over visible HTTP recordings without
@@ -783,14 +798,16 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
 				}
 				if again, yes := integrations.AnswerRepeatRead(db, extraMatched); yes {
-					// One line per read a replay answers once more, as it
-					// answers it: the test, the read as the replay named
-					// it, and how many times the test recorded it.
-					h.Logger.Info("answered a repeated read once more than its test recorded it: the test's mapping names it a read recorded at least twice, every time with one answer",
-						zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
-					stub, ok, diag, lmiss, repeat = again.Mock, true, nil, nil, true
+					if hydrated, respErr := withResponse(again.Mock); respErr == nil && hydrated != nil && hydrated.Spec.HTTPResp != nil {
+						// One line per read a replay answers once more, as it
+						// answers it: the test, the read as the replay named
+						// it, and how many times the test recorded it.
+						h.Logger.Info("answered a repeated read once more than its test recorded it: the test's mapping names it a read recorded at least twice, every time with one answer",
+							zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
+						stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
+					}
 				}
-				if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
+				if !ok && (!provenswitch.On() || httpExactMatchingSuppressed(db)) && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
 					isReadOnlyHTTPInput(input) {
 					// In default strict mode, an identical repeat of a READ
 					// (GET/HEAD or proven read-only POST such as GraphQL query,
@@ -804,7 +821,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					for _, requireSameHost := range []bool{true, false} {
 						for i := len(extraMatched) - 1; i >= 0; i-- {
 							cand := extraMatched[i]
-							if cand == nil || cand.Spec.HTTPResp == nil || models.IsMessageDelivery(cand) {
+							if cand == nil || !hasHTTPResponseOrSpilled(cand) || models.IsMessageDelivery(cand) {
 								continue
 							}
 							sameHost := sameDestination(liveDest, recordedDestination(cand))
@@ -817,7 +834,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 							if !hasVariables(cand) && len(strictDiff(reqCtx, input, liveDest, cand, repeatNoise)) != 0 {
 								continue
 							}
-							stub, ok, diag, lmiss, repeat = cand, true, nil, nil, true
+							hydrated, respErr := withResponse(cand)
+							if respErr != nil || hydrated == nil || hydrated.Spec.HTTPResp == nil {
+								continue
+							}
+							stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
 							break
 						}
 						if ok {
@@ -836,6 +857,37 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 							remPool, _ := db.GetPerTestMocksInWindow()
 							if h.selectNextUnusedAppMadeRepeatMock(reqCtx, appPrev.rec, FilterHTTPMocks(remPool), nil, db, repeatNoise) == nil {
 								stub, ok, diag, lmiss, repeat = appPrev.answered, true, nil, nil, true
+							}
+						}
+					}
+				}
+				if !ok && exactForCall && reqCtx.Err() == nil && !requestHasClockDateOrTime(input) {
+					// An equal read or data-bearing lookup always gets its own
+					// recording, even when an earlier look-alike call in the same
+					// test already consumed it (extraCallOf skips look-alike
+					// claims from extraMatched).
+					bindingStore, testStamp, _ := dynamicValBindingsFor(db)
+					servedTracker := servedInReplayFor(db)
+					if (bindingStore != nil && testStamp != 0) || servedTracker != nil {
+						repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+						liveDest := liveDestination(reqCtx, input)
+						if stolen := h.findConsumedExactMatch(reqCtx, input, liveDest, db, newStrictSieve(input, repeatNoise), repeatNoise, func(cm *models.Mock) bool {
+							if !hasHTTPResponseOrSpilled(cm) || models.IsMessageDelivery(cm) {
+								return false
+							}
+							if !isReadOnlyHTTPInput(input) && isHTTPDataFreeWrite(input, cm) {
+								return false
+							}
+							if !liveReadHeadersEqual(input.header, cm.Spec.HTTPReq.Header, repeatNoise) {
+								return false
+							}
+							if bindingStore != nil && testStamp != 0 && bindingStore.wasLookalikeClaim(testStamp, cm.Name) {
+								return true
+							}
+							return servedTracker != nil && servedTracker.wasServedByLookalike(cm.Name)
+						}); stolen != nil {
+							if hydrated, respErr := withResponse(stolen); respErr == nil && hydrated != nil && hydrated.Spec.HTTPResp != nil {
+								stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
 							}
 						}
 					}
@@ -1354,11 +1406,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 // the connection to close (Connection: close on HTTP/1.1, or HTTP/1.0 without
 // Connection: keep-alive).
 func mockResponseClosesConn(stub *models.Mock) bool {
-	if stub == nil || stub.Spec.HTTPResp == nil {
+	resp := httpRespOf(stub)
+	if resp == nil {
 		return false
 	}
 	var connVal string
-	for k, v := range stub.Spec.HTTPResp.Header {
+	for k, v := range resp.Header {
 		if strings.EqualFold(k, "connection") {
 			connVal = v
 			break
@@ -1367,7 +1420,7 @@ func mockResponseClosesConn(stub *models.Mock) bool {
 	if hasToken([]byte(connVal), "close") {
 		return true
 	}
-	if stub.Spec.HTTPResp.ProtoMajor == 1 && stub.Spec.HTTPResp.ProtoMinor == 0 && !hasToken([]byte(connVal), "keep-alive") {
+	if resp.ProtoMajor == 1 && resp.ProtoMinor == 0 && !hasToken([]byte(connVal), "keep-alive") {
 		return true
 	}
 	return false

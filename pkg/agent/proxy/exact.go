@@ -106,7 +106,10 @@ import (
 // (installExactWith), so two test views with such a pool view between them
 // share one, and with it their shared part (sharedIdent): what a test view
 // shows of it is read by name alone (declaredInPool).
-type poolSlice struct{ names map[string]struct{} }
+type poolSlice struct {
+	names map[string]struct{}
+	slice []string
+}
 
 // has reports whether name is one of the slice's.
 func (p *poolSlice) has(name string) bool {
@@ -173,7 +176,9 @@ type exactView struct {
 	// in the gap before its window, and its own (InFlightIntoOpenTest).
 	inFlight map[string]bool
 	// pool is, while no test is open, the names of the pool slice served.
-	pool map[string]struct{}
+	// poolRef, when non-nil, is the immutable poolSlice backing pool.
+	pool    map[string]struct{}
+	poolRef *poolSlice
 	// declared is, on a view installed while keploy.yaml declares session
 	// calls (models.SessionCallsDeclared), the pool slice of the pool view
 	// installed last (a pool view's own): in a test, its recordings a
@@ -4150,15 +4155,9 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 		}
 		psp := &exactView{poolKey: poolKey, isPreSendPool: true}
 		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.pool) > 0 {
-			psp.pool = make(map[string]struct{}, len(prevBeforeClose.pool))
-			for n := range prevBeforeClose.pool {
-				psp.pool[n] = struct{}{}
-			}
+			psp.pool = prevBeforeClose.pool
 		} else if last := m.exact.lastPool.Load(); last != nil && len(last.names) > 0 {
-			psp.pool = make(map[string]struct{}, len(last.names))
-			for n := range last.names {
-				psp.pool[n] = struct{}{}
-			}
+			psp.pool = last.names
 		}
 		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.owned) > 0 {
 			prevBeforeClose.mu.Lock()
@@ -4924,10 +4923,26 @@ func (m *MockManager) ServeExactPoolWithTrailing(key string, names []string, ahe
 	if m.exact.beforeInstall != nil {
 		m.exact.beforeInstall()
 	}
-	v := &exactView{poolKey: key, pool: make(map[string]struct{}, len(names))}
-	for _, n := range names {
-		v.pool[n] = struct{}{}
+	var (
+		pool    map[string]struct{}
+		poolRef *poolSlice
+	)
+	if last := m.exact.lastPool.Load(); last != nil && (len(last.slice) > 0 || len(last.names) == 0) && slices.Equal(last.slice, names) {
+		pool = last.names
+		poolRef = last
+	} else {
+		pool = make(map[string]struct{}, len(names))
+		for _, n := range names {
+			pool[n] = struct{}{}
+		}
+		var sliceCopy []string
+		if len(names) > 0 {
+			sliceCopy = make([]string, len(names))
+			copy(sliceCopy, names)
+		}
+		poolRef = &poolSlice{names: pool, slice: sliceCopy}
 	}
+	v := &exactView{poolKey: key, pool: pool, poolRef: poolRef}
 	kept := map[string]bool{}
 	if len(ahead) > 0 || len(trailing) > 0 {
 		v.gen = m.exact.gen.Add(1)
@@ -5094,8 +5109,12 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		v.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(m.stagingEpoch.Load())
 		key := v.poolKey
 		m.exact.poolCursor.Store(&key)
-		if last := m.exact.lastPool.Load(); last == nil || !maps.Equal(last.names, v.pool) {
-			m.exact.lastPool.Store(&poolSlice{names: v.pool})
+		if last := m.exact.lastPool.Load(); last == nil || (v.poolRef != last && !maps.Equal(last.names, v.pool)) {
+			if v.poolRef != nil {
+				m.exact.lastPool.Store(v.poolRef)
+			} else {
+				m.exact.lastPool.Store(&poolSlice{names: v.pool})
+			}
 		}
 	} else if v.poolKey == "" {
 		if p := m.exact.poolCursor.Load(); p != nil {

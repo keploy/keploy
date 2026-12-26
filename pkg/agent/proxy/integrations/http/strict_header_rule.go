@@ -830,7 +830,25 @@ func filterOutsideToInsideClockFitsWithPins(ctx context.Context, input *req, fit
 	if len(fits) == 0 || input == nil || mockDb == nil {
 		return fits, nil
 	}
-	basePin := integrations.DynamicValOptions(mockDb, time.Time{}).ClockZonePin
+	if outsideCall, ok := outsideTestPinned(ctx); ok && outsideCall {
+		return fits, nil
+	}
+	if integrations.OutsideTestView(mockDb) {
+		return fits, nil
+	}
+	if own != nil {
+		anyNonOwn := false
+		for _, m := range fits {
+			if !own(m) {
+				anyNonOwn = true
+				break
+			}
+		}
+		if !anyNonOwn {
+			return fits, nil
+		}
+	}
+	basePin := integrations.DynamicValClockZonePin(mockDb)
 	var (
 		kept         []*models.Mock
 		survivorPins map[*models.Mock]*dynamicval.ClockZonePin
@@ -867,7 +885,7 @@ func commitOutsideClockPinForServed(mockDb integrations.MockMemDb, pins map[*mod
 		return
 	}
 	if candPin := pins[picked]; candPin != nil {
-		if basePin := integrations.DynamicValOptions(mockDb, time.Time{}).ClockZonePin; basePin != nil {
+		if basePin := integrations.DynamicValClockZonePin(mockDb); basePin != nil {
 			basePin.CommitFrom(candPin)
 		}
 	}
