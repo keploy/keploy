@@ -1070,13 +1070,18 @@ func TestHTTPReplayBudgetStuckClientAndCompressedSoloNeverDeadlock(t *testing.T)
 	)
 
 	t.Run("stuck_client_plus_three_normal_clients_stay_within_64mib", func(t *testing.T) {
-		resolved := resolveReplayBudgetForLimit(config.ReplayBudgetConfig{}, podBytes)
+		resolved := resolveReplayMemoryBudgetWith(
+			nil,
+			func() (int64, string, bool) { return podBytes, "cgroup-v2", true },
+			func() (int64, bool) { return 0, false },
+			func() int64 { return math.MaxInt64 },
+		)
 		if resolved.InFlightBytes != budgetCap {
 			t.Fatalf("resolved InFlightBytes = %d, want %d", resolved.InFlightBytes, budgetCap)
 		}
 
 		const nNormal = 3
-		baseTime := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		baseTime := time.Now().Add(-time.Minute)
 		normalBody := `{"kind":"normal","pad":"` + strings.Repeat("n", reqBytes-30) + `"}`
 		var mocks []*models.Mock
 		for i := 0; i < nNormal; i++ {
@@ -1091,8 +1096,8 @@ func TestHTTPReplayBudgetStuckClientAndCompressedSoloNeverDeadlock(t *testing.T)
 			))
 		}
 
-		mm := NewMockManager(nil, zap.NewNop())
-		mm.SetUnFilteredMocks(mocks)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		mm.SetMocksWithWindow(mocks, nil, baseTime.Add(-time.Second), baseTime.Add(10*time.Second))
 
 		budget := integrations.NewReplayBudget(resolved.InFlightBytes, resolved.SpillThresholdBytes)
 		if raceDetectorEnabled {
@@ -1218,7 +1223,7 @@ func TestHTTPReplayBudgetStuckClientAndCompressedSoloNeverDeadlock(t *testing.T)
 			plainBytes  = 36 << 20
 			tightBudget = int64(34 << 20)
 		)
-		baseTime := time.Date(2026, 12, 26, 12, 10, 0, 0, time.UTC)
+		baseTime := time.Now().Add(-time.Minute)
 
 		plainJSON := `{"kind":"comp","data":"` + strings.Repeat("a", plainBytes-30) + `"}`
 		var gzBuf bytes.Buffer
@@ -1241,8 +1246,8 @@ func TestHTTPReplayBudgetStuckClientAndCompressedSoloNeverDeadlock(t *testing.T)
 			makeHTTPReplayMock("norm-1", "/norm/1", normalSmall, `{"norm":1}`, "", len(normalSmall), baseTime.Add(2*time.Second)),
 		}
 
-		mm := NewMockManager(nil, zap.NewNop())
-		mm.SetUnFilteredMocks(mocks)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		mm.SetMocksWithWindow(mocks, nil, baseTime.Add(-time.Second), baseTime.Add(10*time.Second))
 
 		budget := integrations.NewReplayBudget(tightBudget, 4<<20)
 		budget.SetStallTimeout(150 * time.Millisecond)
