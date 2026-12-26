@@ -688,11 +688,21 @@ func Recover(logger *zap.Logger) {
 	}
 }
 
-// GenerateGithubActions generates a GitHub Actions workflow file for Keploy
+// GenerateGithubActions writes a starter GitHub Actions workflow file for
+// Keploy to .github/workflows/keploy.yml at the root of the current Git
+// repository (or under the current directory when not inside a repository).
+// An existing workflow file is left untouched.
 func GenerateGithubActions(logger *zap.Logger, appCmd string) {
-	// Determine the path based on the alias "keploy"
 	logger.Debug("Generating GitHub Actions workflow file")
-	// Define the content of the GitHub Actions workflow file
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		logger.Error("Error determining working directory for GitHub Actions workflow file", zap.Error(err))
+		return
+	}
+
+	filePath, workDir := githubActionsWorkflowTarget(cwd)
+	quotedWorkDir := formatGithubActionsYAMLPath(workDir)
 	actionsFileContent := `name: Keploy
 on:
   push:
@@ -709,26 +719,59 @@ jobs:
       - name: Test-Report
         uses: keploy/testgpt@main
         with:
-          working-directory: ./
-          keploy-path: ./
-          command: ` + appCmd + `
+          working-directory: ` + quotedWorkDir + `
+          keploy-path: ` + quotedWorkDir + `
+          command: ` + strconv.Quote(appCmd) + `
 `
 
-	// Define the file path where the GitHub Actions workflow file will be saved
-	filePath := "/githubactions/keploy.yml"
-
-	//create the file path
-	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+	if err := MkdirAllForUser(logger, filepath.Dir(filePath), 0o755); err != nil {
 		logger.Error("Error creating directory for GitHub Actions workflow file", zap.Error(err))
 		return
 	}
-	// Write the content to the file
-	if err := os.WriteFile(filePath, []byte(actionsFileContent), 0644); err != nil {
+	file, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, fs.ErrExist) {
+		logger.Info("GitHub Actions workflow file already exists, leaving it unchanged", zap.String("path", filePath))
+		return
+	}
+	if err != nil {
+		logger.Error("Error creating GitHub Actions workflow file", zap.Error(err))
+		return
+	}
+	RestoreFileOwnershipOf(logger, file, filePath)
+	_, err = file.WriteString(actionsFileContent)
+	if err := errors.Join(err, file.Close()); err != nil {
 		logger.Error("Error writing GitHub Actions workflow file", zap.Error(err))
 		return
 	}
 
 	logger.Info("GitHub Actions workflow file generated successfully", zap.String("path", filePath))
+}
+
+func githubActionsWorkflowTarget(cwd string) (filePath, workDir string) {
+	cwd = filepath.Clean(cwd)
+	root := cwd
+	workDir = "./"
+	if top, _, _, ok := findGitRepository(cwd, homeFolders()); ok {
+		root = top
+		if rel, err := filepath.Rel(top, cwd); err == nil && rel != "." && rel != "" {
+			workDir = "./" + filepath.ToSlash(rel)
+		}
+	}
+	return filepath.Join(root, ".github", "workflows", "keploy.yml"), workDir
+}
+
+func formatGithubActionsYAMLPath(p string) string {
+	if p == "" {
+		return strconv.Quote(p)
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		isSafe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '/' || c == '_' || c == '-'
+		if !isSafe {
+			return strconv.Quote(p)
+		}
+	}
+	return p
 }
 
 // GetLatestGitHubRelease fetches the latest version and release body from GitHub releases with a timeout.
