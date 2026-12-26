@@ -303,7 +303,7 @@ func pickMaskedQueryCand(mockDb integrations.MockMemDb, cands []maskedQueryCand,
 // candidates: prefers a candidate with clean known-pair matches in the open
 // test (highest knownMatches, ties broken by recorded order), otherwise falls
 // back to the first unused recording in recorded order. noteMySQLMaskedServe
-// emits the single per-set Info notice for masked serves.
+// emits the single per-set Info notice.
 func pickMaskedExecCand(mockDb integrations.MockMemDb, cands []maskedExecCand, actMsg *mysql.StmtExecutePacket, liveExec liveExecStatement, liveStatementParams int) (*mysql.Response, *models.Mock) {
 	if len(cands) == 0 {
 		return nil, nil
