@@ -192,10 +192,9 @@ type exactView struct {
 	// derived mocks replace in it (models.ReplacedBy): the view never shows
 	// them, wherever they are staged, and every other view does.
 	sourcesReplaced map[string]struct{}
-	// worker is the set's worker-scope mocks the run has reached the place
-	// of, by name, as ServeExactWorker last said when the view was
+	// workerSrc is the set's worker-scope mocks the run has reached the place
+	// of, as ServeExactWorker / AddExactWorker last said when the view was
 	// installed: shown whether a test is open or not.
-	worker    map[string]struct{}
 	workerSrc *reachedWorker
 	poolSrc   *poolSlice
 	bgPtr     *atomic.Pointer[backgroundInstall]
@@ -248,10 +247,6 @@ type exactView struct {
 	// being staged (StageExactBackground until ServeExactBackground): a miss
 	// it refuses says so (stagingMissNote).
 	staging bool
-	// workerOrder is, under the background rules, each shown worker-scope mock's
-	// position in the order ServeExactWorker gave (its place's order, then
-	// delivering before idle, then recorded order).
-	workerOrder map[string]int
 	// piiMaskedServed is flipped to true once this test's view has served an
 	// answer carrying PII-masked values (models.MockHasPIIMaskedValues).
 	// Subsequent calls in the same test see integrations.ExactMatching(db) ==
@@ -711,10 +706,12 @@ type exactState struct {
 	// outside is what the calls made outside every test consumed in the
 	// current staging (outsideAnswers).
 	outside outsideAnswers
-	// worker is the worker scope's reachable mocks (ServeExactWorker), which
-	// each view installed after it shows, with their order in it: one value,
-	// so a view never pairs one call's set with another's order.
-	worker atomic.Pointer[reachedWorker]
+	// worker is the worker scope's reachable mocks (ServeExactWorker /
+	// AddExactWorker), which each view installed after it shows, with their
+	// order in it: one value, so a view never pairs one call's set with
+	// another's order. workerMu serializes writers updating worker.
+	workerMu sync.Mutex
+	worker   atomic.Pointer[reachedWorker]
 	// bg is the staged set's background under the background rules
 	// (ServeExactBackground), nil for today's (exact_background.go).
 	bg atomic.Pointer[backgroundState]
@@ -1105,17 +1102,57 @@ func (c *exactClaims) takenByOther(epoch uint64, name, test string, asCand bool)
 	return cl.shared
 }
 
-// reachedWorker is what ServeExactWorker last said: the worker-scope mocks
-// the run has reached, and each one's position in the order it gave; and
-// what ServeExactWorkerSkipped said of them: those that are a skipped test's
-// reads.
+// workerStore holds an append-only index of reached worker names shared across
+// cumulative ServeExactWorker / AddExactWorker snapshots. Readers holding an
+// older reachedWorker read under mu.RLock and treat only indices < limit as
+// present, so appending newly reached names never copies earlier entries and
+// never mutates what older views observe.
+type workerStore struct {
+	mu    sync.RWMutex
+	names []string
+	order map[string]int
+}
+
+// reachedWorker is what ServeExactWorker / AddExactWorker last said: the
+// worker-scope mocks the run has reached (names[:limit] in store), each one's
+// position in the order it gave (store.order[name] < limit), and the skipped /
+// reusable subsets.
 type reachedWorker struct {
-	names         []string
-	set           map[string]struct{}
-	order         map[string]int
+	store         *workerStore
+	limit         int
 	skippedReads  map[string]struct{}
 	reusable      map[string]struct{}
 	reusableRules map[string]struct{}
+}
+
+func (w *reachedWorker) len() int {
+	if w == nil {
+		return 0
+	}
+	return w.limit
+}
+
+func (w *reachedWorker) has(name string) bool {
+	if w == nil || w.limit == 0 || w.store == nil {
+		return false
+	}
+	w.store.mu.RLock()
+	idx, ok := w.store.order[name]
+	w.store.mu.RUnlock()
+	return ok && idx < w.limit
+}
+
+func (w *reachedWorker) forEach(fn func(name string) bool) {
+	if w == nil || w.limit == 0 || w.store == nil {
+		return
+	}
+	w.store.mu.RLock()
+	for i := 0; i < w.limit; i++ {
+		if !fn(w.store.names[i]) {
+			break
+		}
+	}
+	w.store.mu.RUnlock()
 }
 
 // stagingNames is a set of mock names that belongs to one staging
@@ -2309,11 +2346,19 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 			return in
 		}
 	}
+	var workerOrder map[string]int
+	var workerLimit int
+	if v.bg != nil && v.workerSrc != nil && v.workerSrc.limit > 0 && v.workerSrc.store != nil {
+		v.workerSrc.store.mu.RLock()
+		defer v.workerSrc.store.mu.RUnlock()
+		workerOrder = v.workerSrc.store.order
+		workerLimit = v.workerSrc.limit
+	}
 	earlier := func(a, b *models.Mock) bool {
-		if v.workerOrder != nil {
-			oa, okA := v.workerOrder[a.Name]
-			ob, okB := v.workerOrder[b.Name]
-			if okA && okB && oa != ob {
+		if workerLimit > 0 {
+			oa, okA := workerOrder[a.Name]
+			ob, okB := workerOrder[b.Name]
+			if okA && okB && oa < workerLimit && ob < workerLimit && oa != ob {
 				return oa < ob
 			}
 		}
@@ -2729,7 +2774,7 @@ func (m *MockManager) mappedToOtherTestInView(v *exactView, mockName string) boo
 		return false
 	}
 	if v != nil {
-		if _, isWorker := v.worker[mockName]; isWorker {
+		if v.isWorker(mockName) {
 			return false
 		}
 	}
@@ -5159,72 +5204,274 @@ func (m *MockManager) ServeExactWorkerReusableRules(names, curatedReusable, rule
 	m.setExactWorker(names, nil, curatedReusable, ruleReusable)
 }
 
-func sameWorkerSet(m map[string]struct{}, names []string, valid map[string]struct{}) bool {
+// ExactWorkerSnapshot returns a copy of the currently active worker-scope
+// names in recorded/background order plus the sorted curated-reusable and
+// rule-reusable subsets. Intended for verification and diagnostics.
+func (m *MockManager) ExactWorkerSnapshot() (names, reusable, ruleReusable []string) {
+	rw := m.exact.worker.Load()
+	if rw == nil || rw.limit == 0 || rw.store == nil {
+		return nil, nil, nil
+	}
+	rw.store.mu.RLock()
+	names = append(make([]string, 0, rw.limit), rw.store.names[:rw.limit]...)
+	rw.store.mu.RUnlock()
+	if len(rw.reusable) > 0 {
+		reusable = slices.Sorted(maps.Keys(rw.reusable))
+	}
+	if len(rw.reusableRules) > 0 {
+		ruleReusable = slices.Sorted(maps.Keys(rw.reusableRules))
+	}
+	return names, reusable, ruleReusable
+}
+
+// AddExactWorker appends newly reached worker-scope mocks onto the current
+// staging's cumulative worker store without re-allocating or copying previously
+// reached names.
+func (m *MockManager) AddExactWorker(names, curatedReusable, ruleReusable []string) {
+	if len(names) == 0 && len(curatedReusable) == 0 && len(ruleReusable) == 0 {
+		return
+	}
+	m.enableTierNameIndexes()
+	m.exact.workerMu.Lock()
+	defer m.exact.workerMu.Unlock()
+
+	prev := m.exact.worker.Load()
+	var store *workerStore
+	prevLimit := 0
+	if prev != nil && prev.store != nil {
+		store = prev.store
+		prevLimit = prev.limit
+	}
+	if store == nil || prevLimit != len(store.names) {
+		store = &workerStore{
+			names: make([]string, 0, prevLimit+len(names)),
+			order: make(map[string]int, prevLimit+len(names)),
+		}
+		if prev != nil && prev.store != nil && prevLimit > 0 {
+			prev.store.mu.RLock()
+			for i := 0; i < prevLimit; i++ {
+				n := prev.store.names[i]
+				store.order[n] = len(store.names)
+				store.names = append(store.names, n)
+			}
+			prev.store.mu.RUnlock()
+		}
+	}
+
+	store.mu.Lock()
+	for _, n := range names {
+		if n == "" {
+			continue
+		}
+		if _, dup := store.order[n]; !dup {
+			store.order[n] = len(store.names)
+			store.names = append(store.names, n)
+		}
+	}
+	newLimit := len(store.names)
+	store.mu.Unlock()
+
+	extendSet := func(base map[string]struct{}, added []string) (map[string]struct{}, bool) {
+		if len(added) == 0 {
+			return base, false
+		}
+		var out map[string]struct{}
+		changed := false
+		store.mu.RLock()
+		for _, n := range added {
+			idx, ok := store.order[n]
+			if !ok || idx >= newLimit {
+				continue
+			}
+			if _, exists := base[n]; exists {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]struct{}, len(base)+len(added))
+				for k := range base {
+					out[k] = struct{}{}
+				}
+			}
+			out[n] = struct{}{}
+			changed = true
+		}
+		store.mu.RUnlock()
+		if !changed {
+			return base, false
+		}
+		return out, true
+	}
+
+	var prevSkipped, prevReus, prevRules map[string]struct{}
+	if prev != nil {
+		prevSkipped, prevReus, prevRules = prev.skippedReads, prev.reusable, prev.reusableRules
+	}
+	reus, reusChanged := extendSet(prevReus, curatedReusable)
+	rules, rulesChanged := extendSet(prevRules, ruleReusable)
+	if prev != nil && newLimit == prevLimit && !reusChanged && !rulesChanged {
+		return
+	}
+	m.exact.worker.Store(&reachedWorker{
+		store:         store,
+		limit:         newLimit,
+		skippedReads:  prevSkipped,
+		reusable:      reus,
+		reusableRules: rules,
+	})
+}
+
+func sameWorkerSetStore(m map[string]struct{}, names []string, order map[string]int, limit int) bool {
 	if len(m) == 0 && len(names) == 0 {
 		return true
 	}
-	seen := 0
+	var seen map[string]struct{}
 	for _, n := range names {
-		if _, ok := valid[n]; !ok {
+		idx, ok := order[n]
+		if !ok || idx >= limit {
 			continue
 		}
 		if _, ok := m[n]; !ok {
 			return false
 		}
-		seen++
+		if seen == nil {
+			seen = make(map[string]struct{}, len(m))
+		}
+		seen[n] = struct{}{}
 	}
-	// If names had no duplicates, seen == len(m); if duplicates existed,
-	// fall back to full map build when counts diverge.
-	return seen == len(m)
+	return len(seen) == len(m)
+}
+
+func filterWorkerSubset(names []string, order map[string]int, limit int) map[string]struct{} {
+	if len(names) == 0 || limit == 0 {
+		return nil
+	}
+	var out map[string]struct{}
+	for _, n := range names {
+		if idx, ok := order[n]; ok && idx < limit {
+			if out == nil {
+				out = make(map[string]struct{}, len(names))
+			}
+			out[n] = struct{}{}
+		}
+	}
+	return out
 }
 
 func (m *MockManager) setExactWorker(names, skipped, reusable, ruleReusable []string) {
 	m.enableTierNameIndexes()
-	if prev := m.exact.worker.Load(); prev != nil && slices.Equal(prev.names, names) &&
-		sameWorkerSet(prev.skippedReads, skipped, prev.set) &&
-		sameWorkerSet(prev.reusable, reusable, prev.set) &&
-		sameWorkerSet(prev.reusableRules, ruleReusable, prev.set) {
+	m.exact.workerMu.Lock()
+	defer m.exact.workerMu.Unlock()
+
+	prev := m.exact.worker.Load()
+	if prev != nil && prev.store != nil && len(names) >= prev.limit && prev.limit == len(prev.store.names) {
+		prev.store.mu.RLock()
+		prefixMatch := true
+		for i := 0; i < prev.limit; i++ {
+			if prev.store.names[i] != names[i] {
+				prefixMatch = false
+				break
+			}
+		}
+		if prefixMatch && len(names) == prev.limit &&
+			sameWorkerSetStore(prev.skippedReads, skipped, prev.store.order, prev.limit) &&
+			sameWorkerSetStore(prev.reusable, reusable, prev.store.order, prev.limit) &&
+			sameWorkerSetStore(prev.reusableRules, ruleReusable, prev.store.order, prev.limit) {
+			prev.store.mu.RUnlock()
+			return
+		}
+		prev.store.mu.RUnlock()
+
+		if prefixMatch && prev.limit > 0 {
+			store := prev.store
+			store.mu.Lock()
+			for i := prev.limit; i < len(names); i++ {
+				n := names[i]
+				if n == "" {
+					continue
+				}
+				if _, dup := store.order[n]; !dup {
+					store.order[n] = len(store.names)
+					store.names = append(store.names, n)
+				}
+			}
+			newLimit := len(store.names)
+			var reads, reus, rules map[string]struct{}
+			if sameWorkerSetStore(prev.skippedReads, skipped, store.order, newLimit) {
+				reads = prev.skippedReads
+			} else {
+				reads = filterWorkerSubset(skipped, store.order, newLimit)
+			}
+			if sameWorkerSetStore(prev.reusable, reusable, store.order, newLimit) {
+				reus = prev.reusable
+			} else {
+				reus = filterWorkerSubset(reusable, store.order, newLimit)
+			}
+			if sameWorkerSetStore(prev.reusableRules, ruleReusable, store.order, newLimit) {
+				rules = prev.reusableRules
+			} else {
+				rules = filterWorkerSubset(ruleReusable, store.order, newLimit)
+			}
+			store.mu.Unlock()
+			if newLimit == prev.limit &&
+				maps.Equal(prev.skippedReads, reads) &&
+				maps.Equal(prev.reusable, reus) &&
+				maps.Equal(prev.reusableRules, rules) {
+				return
+			}
+			m.exact.worker.Store(&reachedWorker{
+				store:         store,
+				limit:         newLimit,
+				skippedReads:  reads,
+				reusable:      reus,
+				reusableRules: rules,
+			})
+			return
+		}
+	}
+
+	if len(names) == 0 {
+		if prev == nil || prev.limit == 0 {
+			return
+		}
+		m.exact.worker.Store(&reachedWorker{})
 		return
 	}
-	set := make(map[string]struct{}, len(names))
-	order := make(map[string]int, len(names))
-	canon := make([]string, 0, len(names))
+
+	store := &workerStore{
+		names: make([]string, 0, len(names)),
+		order: make(map[string]int, len(names)),
+	}
 	for _, n := range names {
 		if n == "" {
 			continue
 		}
-		if _, dup := set[n]; !dup {
-			order[n] = len(order)
-			canon = append(canon, n)
-		}
-		set[n] = struct{}{}
-	}
-	reads := make(map[string]struct{}, len(skipped))
-	for _, n := range skipped {
-		if _, ok := set[n]; ok {
-			reads[n] = struct{}{}
+		if _, dup := store.order[n]; !dup {
+			store.order[n] = len(store.names)
+			store.names = append(store.names, n)
 		}
 	}
-	reus := make(map[string]struct{}, len(reusable))
-	for _, n := range reusable {
-		if _, ok := set[n]; ok {
-			reus[n] = struct{}{}
+	limit := len(store.names)
+	reads := filterWorkerSubset(skipped, store.order, limit)
+	reus := filterWorkerSubset(reusable, store.order, limit)
+	rules := filterWorkerSubset(ruleReusable, store.order, limit)
+	if prev != nil && prev.limit == limit && prev.store != nil {
+		prev.store.mu.RLock()
+		sameNames := limit == len(prev.store.names) && slices.Equal(prev.store.names, store.names)
+		prev.store.mu.RUnlock()
+		if sameNames &&
+			maps.Equal(prev.skippedReads, reads) &&
+			maps.Equal(prev.reusable, reus) &&
+			maps.Equal(prev.reusableRules, rules) {
+			return
 		}
 	}
-	rules := make(map[string]struct{}, len(ruleReusable))
-	for _, n := range ruleReusable {
-		if _, ok := set[n]; ok {
-			rules[n] = struct{}{}
-		}
-	}
-	if prev := m.exact.worker.Load(); prev != nil &&
-		maps.Equal(prev.order, order) &&
-		maps.Equal(prev.skippedReads, reads) &&
-		maps.Equal(prev.reusable, reus) &&
-		maps.Equal(prev.reusableRules, rules) {
-		return
-	}
-	m.exact.worker.Store(&reachedWorker{names: canon, set: set, order: order, skippedReads: reads, reusable: reus, reusableRules: rules})
+	m.exact.worker.Store(&reachedWorker{
+		store:         store,
+		limit:         limit,
+		skippedReads:  reads,
+		reusable:      reus,
+		reusableRules: rules,
+	})
 }
 
 // installExact makes v the view, then tells every parser that keeps an index
@@ -5276,7 +5523,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	w := m.exact.worker.Load()
 	v.workerSrc = w
 	if w != nil {
-		v.worker, v.skippedReads, v.reusableWorker, v.reusableWorkerRules = w.set, w.skippedReads, w.reusable, w.reusableRules
+		v.skippedReads, v.reusableWorker, v.reusableWorkerRules = w.skippedReads, w.reusable, w.reusableRules
 	}
 	// A test's view is never a staging's: a test opens once its set is staged.
 	v.staging = v.test == "" && m.exact.staging.Load()
@@ -5285,9 +5532,6 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	// servedBackground decides whether the view serves them.
 	if bg, _ := m.servedBackground(v); bg != nil {
 		v.bg = bg
-		if w != nil {
-			v.workerOrder = w.order
-		}
 	}
 	// The generation moves, and the learn tracker's open test is bound to a
 	// test's view, before the view is visible: holding the round lock, which
@@ -5313,13 +5557,13 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		psp.bgPtr = v.bgPtr
 		psp.declared = v.declared
 		psp.workerSrc = v.workerSrc
-		psp.worker, psp.skippedReads, psp.reusableWorker, psp.reusableWorkerRules = v.worker, v.skippedReads, v.reusableWorker, v.reusableWorkerRules
+		psp.skippedReads, psp.reusableWorker, psp.reusableWorkerRules = v.skippedReads, v.reusableWorker, v.reusableWorkerRules
 		if len(psp.pool) > 0 {
 			if last := m.exact.lastPool.Load(); last != nil && maps.Equal(last.names, psp.pool) {
 				psp.poolSrc = last
 			}
 		}
-		psp.bg, psp.workerOrder = v.bg, v.workerOrder
+		psp.bg = v.bg
 		psp.round, psp.installed = v.round, v.installed
 		psp.scope, psp.scoped = v.scope, v.scoped
 		psp.atAppStart = !wasFired
@@ -6205,10 +6449,20 @@ func (v *exactView) spendsAsPool(mk *models.Mock) bool {
 }
 
 // isWorker reports whether name is one of the set's worker-scope mocks the
-// view shows (ServeExactWorker).
+// view shows (ServeExactWorker / AddExactWorker).
 func (v *exactView) isWorker(name string) bool {
-	_, ok := v.worker[name]
-	return ok
+	return v.workerSrc.has(name)
+}
+
+func (v *exactView) workerCount() int {
+	return v.workerSrc.len()
+}
+
+func (v *exactView) workerHasFn() func(string) bool {
+	if v == nil || v.workerSrc == nil || v.workerSrc.limit == 0 {
+		return nil
+	}
+	return v.workerSrc.has
 }
 
 // isSkippedRead reports whether name is one of the worker-scope mocks the
@@ -6380,9 +6634,14 @@ func (v *exactView) backgroundOrder(out, in []*models.Mock, show func(*models.Mo
 			pool = append(pool, l)
 		}
 	}
-	sort.SliceStable(worker, func(i, j int) bool {
-		return v.workerOrder[worker[i].Name] < v.workerOrder[worker[j].Name]
-	})
+	if len(worker) > 1 && v.workerSrc != nil && v.workerSrc.limit > 0 && v.workerSrc.store != nil {
+		v.workerSrc.store.mu.RLock()
+		order := v.workerSrc.store.order
+		sort.SliceStable(worker, func(i, j int) bool {
+			return order[worker[i].Name] < order[worker[j].Name]
+		})
+		v.workerSrc.store.mu.RUnlock()
+	}
 	cutoff := v.effectiveStartupCutoff()
 	isPre := func(mk *models.Mock) bool {
 		if cutoff.IsZero() {
@@ -6598,15 +6857,11 @@ func (m *MockManager) teardownKeyAndOn(key string) (treeAfterTestsKey, func(cloc
 		}
 		return treeAfterTestsKey{windows: s, proven: proven}, func(string) func(time.Time) bool { return s.After }
 	}
-	on := m.teardownBy(key)
-	if on == nil {
+	b := m.teardownBoundFor(key, pool)
+	if b == nil {
 		return treeAfterTestsKey{}, nil
 	}
-	b := m.exact.teardownLast.Load()
-	if b == nil || b.key != key || b.pool != pool {
-		return treeAfterTestsKey{}, on
-	}
-	return treeAfterTestsKey{bound: b, proven: proven}, on
+	return treeAfterTestsKey{bound: b, proven: proven}, b.on()
 }
 
 // teardownAfter is what tells a request sent after every test of the set's
@@ -6719,6 +6974,14 @@ func (m *MockManager) teardownBy(key string) func(clock string) func(time.Time) 
 		}
 		return nil
 	}
+	b := m.teardownBoundFor(key, pool)
+	if b == nil {
+		return nil
+	}
+	return b.on()
+}
+
+func (m *MockManager) teardownBoundFor(key string, pool *map[string]struct{}) *teardownBound {
 	owners := m.exact.poolOwners.Load()
 	tests := m.exact.poolTests.Load()
 	// The generation first, then the trees (the revision's sample-read-install
@@ -6731,7 +6994,7 @@ func (m *MockManager) teardownBy(key string) func(clock string) func(time.Time) 
 	rev := m.StagingGeneration()
 	times := m.exact.times.Load()
 	if c := m.exact.teardownLast.Load(); c != nil && c.rev == rev && c.pool == pool && c.owners == owners && c.tests == tests && c.times == times && c.key == key {
-		return c.on()
+		return c
 	}
 	b := &teardownBound{rev: rev, pool: pool, owners: owners, tests: tests, times: times, key: key}
 	runs := newRunClocks(tests)
@@ -6781,7 +7044,7 @@ func (m *MockManager) teardownBy(key string) func(clock string) func(time.Time) 
 	}
 	runs.addTo(b)
 	m.exact.teardownLast.Store(b)
-	return b.on()
+	return b
 }
 
 // runClocks tells, under keploy mock replay, the run of a test's recording
@@ -8828,7 +9091,7 @@ func (m *MockManager) SequenceView() (integrations.SequenceView, bool) {
 // declaration serves.
 func (m *MockManager) sequenceViewOf(v *exactView) integrations.SequenceView {
 	sv := integrations.SequenceView{Cursor: viewCursor{m: m, v: v}, Test: v.test, Start: v.winStart, End: v.winEnd}
-	if v.test != "" && len(v.worker) > 0 {
+	if v.test != "" && v.workerCount() > 0 {
 		sv.Worker = func(mk *models.Mock) bool { return mk != nil && !mk.IsProtocolPhase() && v.isWorker(mk.Name) }
 		sv.Between = windowsCursor{m: m, v: v}
 	}

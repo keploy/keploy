@@ -7379,6 +7379,18 @@ func (p *Proxy) ServeExactWorkerReusableRules(names, curatedReusable, ruleReusab
 	return nil
 }
 
+// AddExactWorker implements agent.ExactWorkerAdder (exact.go).
+func (p *Proxy) AddExactWorker(names, curatedReusable, ruleReusable []string) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.AddExactWorker(names, curatedReusable, ruleReusable)
+	return nil
+}
+
+var _ agent.ExactWorkerAdder = (*Proxy)(nil)
+
 // StageExactBackground implements agent.ExactBackgroundServer
 // (exact_background.go).
 func (p *Proxy) StageExactBackground(rules string) error {

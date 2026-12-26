@@ -149,16 +149,25 @@ type shownAt struct {
 	key  string
 }
 
+// workerDataIndex is a sentinel *integrations.MockIndex used solely as a map
+// key in exactView.shown to cache shownWorkerDataOf results per view.
+var workerDataIndex = &integrations.MockIndex{}
+
 // shownExtra is what a view shows of a keyPart's rest at one tree
 // generation, in tree order.
 type shownExtra struct {
-	gen          uint64
-	extra        []keyedEntry
-	merged       []*models.Mock
-	mergedDelGen uint64
-	hasCursor    bool
-	fromShared   bool
-	sharedEntry  *treeShownEntry
+	gen               uint64
+	extra             []keyedEntry
+	merged            []*models.Mock
+	mergedDelGen      uint64
+	hasCursor         bool
+	fromShared        bool
+	sharedEntry       *treeShownEntry
+	workerCached      bool
+	workerExcluded    bool
+	workerBGCached    bool
+	workerBG          []*models.Mock
+	workerBGHasCursor bool
 }
 
 // maxTreeSharedShown bounds TreeDb.sharedShown at one tree generation so
@@ -197,6 +206,7 @@ type treeAfterTestsKey struct {
 // worker slice (and its workerOrder-sorted copy when background rules apply).
 type treeShownEntry struct {
 	kind            string
+	worker          *reachedWorker
 	part            *keyPart
 	merged          []*models.Mock
 	workerData      []*models.Mock
@@ -295,6 +305,12 @@ func cachedSharedUnion(kind models.Kind, e0, e1 *treeShownEntry) ([]*models.Mock
 	e0.unionsMu.Lock()
 	if e0.unions == nil || len(e0.unions) >= 8 {
 		e0.unions = make(map[treeUnionKey]reusableUnionEntry, 4)
+	} else {
+		for uk := range e0.unions {
+			if uk.other != nil && uk.other.worker != e1.worker {
+				delete(e0.unions, uk)
+			}
+		}
 	}
 	e0.unions[key] = reusableUnionEntry{mocks: dedup, hasCursor: hasCursor}
 	e0.unionsMu.Unlock()
@@ -303,9 +319,6 @@ func cachedSharedUnion(kind models.Kind, e0, e1 *treeShownEntry) ([]*models.Mock
 
 func (v *exactView) sharedShownKey(kind string) (treeShownKey, bool) {
 	windowed := v.test != ""
-	if v.workerSrc == nil && len(v.worker) > 0 {
-		return treeShownKey{}, false
-	}
 	if !windowed && v.poolSrc == nil && len(v.pool) > 0 {
 		return treeShownKey{}, false
 	}
@@ -363,15 +376,36 @@ func (db *TreeDb) buildSharedShownLocked(key treeShownKey) {
 	if db.sharedShown[key] != nil {
 		return
 	}
+	// Evict cached entries belonging to superseded worker scopes so old
+	// reachedWorker snapshots and their shown slices are never pinned across
+	// pause/test transitions.
+	for k := range db.sharedShown {
+		if k.worker != key.worker {
+			delete(db.sharedShown, k)
+		}
+	}
 	if len(db.sharedShown) >= maxTreeSharedShown {
 		clear(db.sharedShown)
 	}
 	p := db.parts[kindIndex].lists[key.kind]
 	shownBuilds.Add(1)
 
-	var workerSet map[string]struct{}
-	if key.worker != nil {
-		workerSet = key.worker.set
+	var workerOrder map[string]int
+	var workerNames []string
+	var workerLimit int
+	if key.worker != nil && key.worker.limit > 0 && key.worker.store != nil {
+		key.worker.store.mu.RLock()
+		defer key.worker.store.mu.RUnlock()
+		workerOrder = key.worker.store.order
+		workerNames = key.worker.store.names
+		workerLimit = key.worker.limit
+	}
+	inWorker := func(name string) bool {
+		if workerLimit == 0 {
+			return false
+		}
+		idx, ok := workerOrder[name]
+		return ok && idx < workerLimit
 	}
 	var poolSet, bgPool, declaredSet map[string]struct{}
 	if key.windowed {
@@ -396,7 +430,7 @@ func (db *TreeDb) buildSharedShownLocked(key treeShownKey) {
 
 	checkLive := db.hasDeletes
 	sharesRest := func(mk *models.Mock) (shares, isWorker bool) {
-		if _, ok := workerSet[mk.Name]; ok {
+		if inWorker(mk.Name) {
 			return true, true
 		}
 		if startupOwned != nil && startupOwned[mk.Name] {
@@ -433,14 +467,14 @@ func (db *TreeDb) buildSharedShownLocked(key treeShownKey) {
 	workerHasCursor := false
 	extraHasCursor := false
 	checkRestCursor := p.restHasCursor
-	looks := len(workerSet) + len(poolSet) + len(bgPool) + len(declaredSet)
+	looks := workerLimit + len(poolSet) + len(bgPool) + len(declaredSet)
 	switch {
 	case looks == 0:
 		// No non-protocol-phase names are shown by this key.
 	case looks*8 < len(p.rest):
 		var pos []int
-		for name := range workerSet {
-			pos = append(pos, p.byName[name]...)
+		for i := 0; i < workerLimit; i++ {
+			pos = append(pos, p.byName[workerNames[i]]...)
 		}
 		for name := range poolSet {
 			pos = append(pos, p.byName[name]...)
@@ -521,11 +555,10 @@ func (db *TreeDb) buildSharedShownLocked(key treeShownKey) {
 
 	var workerDataBG []*models.Mock
 	if key.bg != nil && len(workerData) > 0 {
-		if len(workerData) > 1 && key.worker != nil && len(key.worker.order) > 0 {
+		if len(workerData) > 1 && workerLimit > 0 {
 			workerDataBG = append(make([]*models.Mock, 0, len(workerData)), workerData...)
-			order := key.worker.order
 			sort.SliceStable(workerDataBG, func(a, b int) bool {
-				return order[workerDataBG[a].Name] < order[workerDataBG[b].Name]
+				return workerOrder[workerDataBG[a].Name] < workerOrder[workerDataBG[b].Name]
 			})
 		} else {
 			workerDataBG = workerData
@@ -534,6 +567,7 @@ func (db *TreeDb) buildSharedShownLocked(key treeShownKey) {
 
 	db.sharedShown[key] = &treeShownEntry{
 		kind:            key.kind,
+		worker:          key.worker,
 		part:            p,
 		merged:          merged,
 		workerData:      workerData,
@@ -761,12 +795,14 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 		}
 	}
 	var extra []keyedEntry
-	if looks := len(v.worker) + len(pool) + len(bgPool) + len(declared); looks < len(p.rest) {
+	workerN := v.workerCount()
+	if looks := workerN + len(pool) + len(bgPool) + len(declared); looks < len(p.rest) {
 		keyedExamined.Add(uint64(looks))
 		var pos []int
-		for name := range v.worker {
+		v.workerSrc.forEach(func(name string) bool {
 			pos = append(pos, p.byName[name]...)
-		}
+			return true
+		})
 		for name := range pool {
 			pos = append(pos, p.byName[name]...)
 		}
@@ -991,24 +1027,21 @@ func (v *exactView) shownOf(db *TreeDb, kind models.Kind) []*models.Mock {
 		p, entry := db.rlockSharedShown(sk)
 		at := shownAt{db, kindIndex, key}
 		var out []*models.Mock
-		hasCursor := entry.hasCursor
-		var sharedEntry *treeShownEntry
-		if !v.excludesAnySharedRest(p, entry.extraCount) {
-			out = entry.merged
-			sharedEntry = entry
-		} else {
-			v.shownMu.Lock()
-			if se := v.shown[at]; se != nil && se.gen == db.gen && se.merged != nil && se.mergedDelGen == db.delGen {
-				out = se.merged
-				hasCursor = se.hasCursor
-			}
-			v.shownMu.Unlock()
-			if out == nil {
+		v.shownMu.Lock()
+		if se := v.shown[at]; se != nil && se.gen == db.gen && se.merged != nil && se.mergedDelGen == db.delGen {
+			out = se.merged
+		}
+		v.shownMu.Unlock()
+		if out == nil {
+			hasCursor := entry.hasCursor
+			var sharedEntry *treeShownEntry
+			if !v.excludesAnySharedRest(p, entry.extraCount) {
+				out = entry.merged
+				sharedEntry = entry
+			} else {
 				out, hasCursor = v.filterExcludedShared(entry.merged)
 			}
-		}
-		v.shownMu.Lock()
-		if cur := v.shown[at]; cur == nil || cur.gen != db.gen || cur.mergedDelGen != db.delGen || cur.merged == nil {
+			v.shownMu.Lock()
 			if v.shown == nil {
 				v.shown = map[shownAt]*shownExtra{}
 			}
@@ -1021,8 +1054,8 @@ func (v *exactView) shownOf(db *TreeDb, kind models.Kind) []*models.Mock {
 				sharedEntry:  sharedEntry,
 			}
 			v.reusableUnion = nil
+			v.shownMu.Unlock()
 		}
-		v.shownMu.Unlock()
 		var want []*models.Mock
 		verify := exactViewVerify.Load()
 		if verify {
@@ -1176,17 +1209,19 @@ func (v *exactView) shownKeyed(db *TreeDb, ix *integrations.MockIndex, key strin
 // data-plane worker-scope recordings v shows in tree order, examining only
 // p.rest (or v.worker when smaller) rather than the full tree.
 func (v *exactView) shownWorkerDataKeyed(db *TreeDb, ix *integrations.MockIndex, key string) []*models.Mock {
-	if db == nil || len(v.worker) == 0 {
+	workerN := v.workerCount()
+	if db == nil || workerN == 0 {
 		return nil
 	}
 	p := db.rlockPart(ix, key)
 	checkLive := db.hasDeletes
 	var out []*models.Mock
-	if len(v.worker) < len(p.rest) {
+	if workerN < len(p.rest) {
 		var pos []int
-		for name := range v.worker {
+		v.workerSrc.forEach(func(name string) bool {
 			pos = append(pos, p.byName[name]...)
-		}
+			return true
+		})
 		slices.Sort(pos)
 		pos = slices.Compact(pos)
 		for _, i := range pos {
@@ -1323,24 +1358,70 @@ func (m *MockManager) shownAfterTestsOf(v *exactView, db *TreeDb, kind models.Ki
 // When forBG is true and background rules are active on the shared entry,
 // mocks are returned already sorted by workerOrder (bgOrdered=true).
 func (v *exactView) shownWorkerDataOf(db *TreeDb, kind models.Kind, forBG bool) (mocks []*models.Mock, hasCursor, bgOrdered bool) {
-	if db == nil || len(v.worker) == 0 {
+	if db == nil || v.workerCount() == 0 {
 		return nil, false, false
 	}
 	key := string(kind)
 	if sk, ok := v.sharedShownKey(key); ok {
 		p, entry := db.rlockSharedShown(sk)
-		excluded := v.excludesAnyWorker(p, len(entry.workerData))
-		base := entry.workerData
-		if forBG && entry.workerDataBG != nil {
-			base = entry.workerDataBG
-			bgOrdered = true
-		}
+		at := shownAt{db, workerDataIndex, key}
 		var out []*models.Mock
-		hasCursor = entry.workerHasCursor
-		if !excluded {
-			out = base
-		} else {
-			out, hasCursor = v.filterExcludedWorker(base)
+		var excluded bool
+		v.shownMu.Lock()
+		if se := v.shown[at]; se != nil && se.gen == db.gen && se.mergedDelGen == db.delGen && se.workerCached {
+			excluded = se.workerExcluded
+			if !forBG || entry.workerDataBG == nil {
+				out = se.merged
+				hasCursor = se.hasCursor
+			} else if se.workerBGCached {
+				out = se.workerBG
+				hasCursor = se.workerBGHasCursor
+				bgOrdered = true
+			}
+		}
+		v.shownMu.Unlock()
+		if out == nil {
+			v.shownMu.Lock()
+			se := v.shown[at]
+			knownExcl := se != nil && se.gen == db.gen && se.mergedDelGen == db.delGen && se.workerCached
+			if knownExcl {
+				excluded = se.workerExcluded
+			}
+			v.shownMu.Unlock()
+			if !knownExcl {
+				excluded = v.excludesAnyWorker(p, len(entry.workerData))
+			}
+			base := entry.workerData
+			if forBG && entry.workerDataBG != nil {
+				base = entry.workerDataBG
+				bgOrdered = true
+			}
+			hasCursor = entry.workerHasCursor
+			if !excluded {
+				out = base
+			} else {
+				out, hasCursor = v.filterExcludedWorker(base)
+			}
+			v.shownMu.Lock()
+			if v.shown == nil {
+				v.shown = map[shownAt]*shownExtra{}
+			}
+			cur := v.shown[at]
+			if cur == nil || cur.gen != db.gen || cur.mergedDelGen != db.delGen {
+				cur = &shownExtra{gen: db.gen, mergedDelGen: db.delGen, fromShared: true}
+				v.shown[at] = cur
+			}
+			cur.workerCached = true
+			cur.workerExcluded = excluded
+			if bgOrdered {
+				cur.workerBGCached = true
+				cur.workerBG = out
+				cur.workerBGHasCursor = hasCursor
+			} else {
+				cur.merged = out
+				cur.hasCursor = hasCursor
+			}
+			v.shownMu.Unlock()
 		}
 		var want, gotTreeOrder []*models.Mock
 		verify := exactViewVerify.Load()

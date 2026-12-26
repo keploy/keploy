@@ -722,7 +722,7 @@ func (m *MockManager) isColdCacheWorkerName(cfg *coldCacheOwnersConfig, name str
 		}
 	}
 	if rw := m.exact.worker.Load(); rw != nil {
-		if _, ok := rw.set[name]; ok {
+		if rw.has(name) {
 			return true
 		}
 	}
@@ -1115,7 +1115,7 @@ func (m *MockManager) buildKeyBucket(s *coldCacheShared, rev, startDropSeq uint6
 				}
 			}
 			if rw != nil {
-				if _, ok := rw.set[name]; ok {
+				if rw.has(name) {
 					return
 				}
 			}

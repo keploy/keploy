@@ -489,5 +489,25 @@ func TestExactPerTestShownCache_TestToTestAt10000(t *testing.T) {
 		if !raceOn && between10Dur > time.Millisecond {
 			t.Fatalf("between-tests latency at 12,000 = %v (> 1ms bar)", between10Dur)
 		}
+		// Verify superseded worker scopes are evicted from TreeDb.sharedShown
+		// so progressive pause growth never pins older reachedWorker snapshots.
+		st := mmP.startupTree()
+		st.mu.RLock()
+		retained := len(st.sharedShown)
+		st.mu.RUnlock()
+		if retained > 4 {
+			t.Fatalf("startupTree.sharedShown retained %d entries after %d worker updates; want <= 4", retained, pauses)
+		}
 	})
+}
+
+func TestSameWorkerSet_RejectsDuplicateShortList(t *testing.T) {
+	order := map[string]int{"a": 0, "b": 1}
+	prev := map[string]struct{}{"a": {}, "b": {}}
+	if sameWorkerSetStore(prev, []string{"a", "a"}, order, 2) {
+		t.Fatal("sameWorkerSetStore matched duplicate [a, a] against {a, b}")
+	}
+	if !sameWorkerSetStore(prev, []string{"a", "b", "a"}, order, 2) {
+		t.Fatal("sameWorkerSetStore rejected [a, b, a] against {a, b}")
+	}
 }
