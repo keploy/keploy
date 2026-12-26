@@ -222,3 +222,36 @@ func TestPreSendNotBeforeBlocksTrackerAheadAndReclaimsPreCutoffTake(t *testing.T
 		t.Fatalf("test-2's own call could not consume reclaimed mock %s", t2Own.Name)
 	}
 }
+
+// A stale CLI-to-agent clock offset (for example after clock drift on macOS
+// Docker Desktop or Colima) can compute a notBefore timestamp slightly in the
+// future relative to the agent's own clock when POST /test-window/release
+// arrives. ReleaseExactTest must cap notBefore at the agent's receipt time so
+// the opening test's immediate first call is never held back to preSendPool.
+func TestPreSendReleaseCapsStaleFutureNotBeforeAtAgentNow(t *testing.T) {
+	base := time.Now().UTC().Add(-time.Minute)
+	t2Own := testPreSendMock("mock-t2-own", models.MySQL, base.Add(10*time.Second))
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mm.SetFilteredMocks([]*models.Mock{t2Own})
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.ServeExactTestPreSend("test-2", []*models.Mock{t2Own}, nil, false, nil, nil)
+
+	// Simulate a 50ms stale positive clock offset from the CLI.
+	staleFuture := time.Now().Add(50 * time.Millisecond)
+	mm.ReleaseExactTest("test-2", staleFuture)
+
+	// The opening test's immediate first call must see test-2's own recording
+	// right away instead of being routed to preSendPool and refused.
+	call := mm.MarkCallRound()
+	if !call.InTest() {
+		t.Fatalf("post-release call with stale future notBefore got InTest()=false; want true")
+	}
+	held, _ := mm.HoldToRound(call)
+	if integrations.OutsideTestView(held) {
+		t.Fatalf("post-release call with stale future notBefore was routed to OutsideTestView")
+	}
+	if !held.DeleteFilteredMock(*t2Own) {
+		t.Fatalf("post-release call with stale future notBefore could not consume test-2's own mock")
+	}
+}

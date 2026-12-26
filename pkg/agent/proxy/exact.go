@@ -3638,6 +3638,9 @@ func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
 		return
 	}
 	if !notBefore.IsZero() {
+		if now := time.Now(); notBefore.After(now) {
+			notBefore = now
+		}
 		v.notBefore.Store(notBefore.UnixNano())
 	}
 	wasPreSend := v.preSend.Swap(false)

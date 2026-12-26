@@ -1831,10 +1831,9 @@ func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name str
 
 // releaseExactTestBeforeSend releases the agent's pre-send gate right before
 // SimulateRequest sends testName's request. When the agent clock offset is
-// synced, it passes a small lead cutoff (agentTime(sendAt) - unc) so calls
-// arriving before SimulateRequest writes bytes never see testName's own
-// recordings, and runs a one-shot preemption reclaim if the scheduler delayed
-// past sendAt before SimulateRequest began.
+// synced, it passes the current request-send cutoff (now + off - unc); the
+// agent caps notBefore at its own receipt time so a stale clock offset can
+// never hold back the opening test's immediate first calls.
 func (r *Replayer) releaseExactTestBeforeSend(ctx context.Context, testName string) {
 	if r == nil || r.exact == nil || r.noAgent || testName == "" || r.exact.hasMessageDelivery(testName) {
 		return
@@ -1843,50 +1842,31 @@ func (r *Replayer) releaseExactTestBeforeSend(ctx context.Context, testName stri
 	if !ok {
 		return
 	}
-	var off, unc time.Duration
-	synced := false
+	var notBeforeAgent time.Time
 	if cr, ok := r.instrumentation.(pkg.AgentClockOffsetReader); ok {
-		off, unc, synced = cr.AgentClockOffset()
-		if unc < 0 {
-			unc = 0
+		if off, unc, synced := cr.AgentClockOffset(); synced {
+			if unc < 0 {
+				unc = 0
+			}
+			notBeforeAgent = time.Now().Add(off - unc)
 		}
 	}
-	if !synced {
-		if err := rel.ReleaseExactTest(ctx, testName, time.Time{}); err != nil {
-			r.logger.Debug("failed to release pre-send exact test gate", zap.String("testCase", testName), zap.Error(err))
+	err := rel.ReleaseExactTest(ctx, testName, notBeforeAgent)
+	if err != nil && ctx.Err() == nil {
+		if !notBeforeAgent.IsZero() {
+			if cr, ok := r.instrumentation.(pkg.AgentClockOffsetReader); ok {
+				if off, unc, synced := cr.AgentClockOffset(); synced {
+					if unc < 0 {
+						unc = 0
+					}
+					notBeforeAgent = time.Now().Add(off - unc)
+				}
+			}
 		}
-		return
+		err = rel.ReleaseExactTest(ctx, testName, notBeforeAgent)
 	}
-	lead := 2 * unc
-	if lead < 500*time.Microsecond {
-		lead = 500 * time.Microsecond
-	}
-	if lead > 3*time.Millisecond {
-		lead = 3 * time.Millisecond
-	}
-	sendAtLocal := time.Now().Add(lead)
-	notBeforeAgent := sendAtLocal.Add(off - unc)
-	if err := rel.ReleaseExactTest(ctx, testName, notBeforeAgent); err != nil {
-		r.logger.Debug("failed to release pre-send exact test gate", zap.String("testCase", testName), zap.Error(err))
-		return
-	}
-	if rem := time.Until(sendAtLocal); rem > 0 {
-		timer := time.NewTimer(rem)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
-	// Preemption safety net: if scheduling delayed us past sendAtLocal before
-	// SimulateRequest started, reclaim any owned recording claimed while we
-	// were preempted (strictly before now - unc).
-	if time.Now().After(sendAtLocal.Add(250 * time.Microsecond)) {
-		reclaimCutoff := time.Now().Add(off - unc)
-		if err := rel.ReleaseExactTest(ctx, testName, reclaimCutoff); err != nil {
-			r.logger.Debug("failed to reclaim pre-send exact test recordings", zap.String("testCase", testName), zap.Error(err))
-		}
+	if err != nil {
+		r.logger.Warn("failed to release pre-send exact test gate", zap.String("testCase", testName), zap.Error(err))
 	}
 }
 
