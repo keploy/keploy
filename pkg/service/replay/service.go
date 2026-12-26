@@ -143,6 +143,66 @@ type ReportDB interface {
 	UpdateReport(ctx context.Context, testRunID string, testCoverage any) error
 }
 
+// TestCaseResultRanger is an optional ReportDB capability that iterates stored
+// TestResult rows for a test set one at a time without materializing the full
+// slice in memory.
+type TestCaseResultRanger interface {
+	RangeTestCaseResults(ctx context.Context, testRunID string, testSetID string, fn func(*models.TestResult) error) error
+}
+
+// TestCaseVerdictIDsReader is an optional ReportDB capability that returns the
+// failed and passed test case IDs for a test set without reading spilled
+// payloads or materializing full TestResult rows.
+type TestCaseVerdictIDsReader interface {
+	GetTestCaseVerdictIDs(ctx context.Context, testRunID string, testSetID string) (failedIDs []string, passedIDs []string, err error)
+}
+
+// TestCaseMustPassVerdictsReader is an optional ReportDB capability that
+// returns the post-hook failed, passed, deletable, and unsent test case IDs
+// for --must-pass without reading spilled payloads or materializing full
+// TestResult rows.
+type TestCaseMustPassVerdictsReader interface {
+	GetTestCaseMustPassVerdicts(ctx context.Context, testRunID string, testSetID string) (failedIDs []string, passedIDs []string, deletableIDs []string, unsentIDs []string, err error)
+}
+
+// TestCaseCallUnmatchedReader is an optional ReportDB capability that reports
+// whether any failed test case in a test set carries models.CallUnmatched
+// without hydrating spilled payloads.
+type TestCaseCallUnmatchedReader interface {
+	HasCallUnmatchedFailure(ctx context.Context, testRunID string, testSetID string) (bool, error)
+}
+
+// TestCaseVerdictsSyncer is an optional ReportDB capability that updates
+// stored row verdicts and lightweight failure metadata in place without
+// clearing spilled payloads.
+type TestCaseVerdictsSyncer interface {
+	SyncTestCaseVerdicts(testRunID string, testSetID string, results []models.TestResult)
+}
+
+// TestCaseResultOrderedStager is an optional extension to TestCaseResultStager
+// that flushes staged rows in the replay's recorded run order.
+type TestCaseResultOrderedStager interface {
+	FlushStagedTestCaseResultsInOrder(ctx context.Context, testRunID string, testSetID string, rank map[string]int) error
+}
+
+// TestCaseResultStager is an optional ReportDB capability that stages judged
+// TestResult rows during the replay loop (sharing the bucket's spill threshold
+// and spill file) and commits them in first-seen order without re-hydrating
+// spilled bodies.
+type TestCaseResultStager interface {
+	StageJudgedTestCaseResult(ctx context.Context, testRunID string, testSetID string, result *models.TestResult) error
+	TakeStagedTestCaseResult(ctx context.Context, testRunID string, testSetID string, testCaseID string) error
+	FlushStagedTestCaseResults(ctx context.Context, testRunID string, testSetID string) error
+}
+
+// TestCaseResultShallowReader is an optional ReportDB capability that returns
+// stored TestResult metadata rows (with spilled bodies omitted) along with a
+// context attacher and release callback so InsertReport can stream each row's
+// bodies from disk one at a time.
+type TestCaseResultShallowReader interface {
+	GetTestCaseResultsShallow(ctx context.Context, testRunID string, testSetID string) (rows []models.TestResult, attach func(context.Context) context.Context, release func(), err error)
+}
+
 type TestSetConfig interface {
 	Read(ctx context.Context, testSetID string) (*models.TestSet, error)
 	// ReadForUpdate reports a config.yaml that did not parse instead of
