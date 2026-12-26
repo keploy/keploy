@@ -332,6 +332,8 @@ type nilEmbeddedMockMemDbStub struct {
 	MockMemDb
 }
 
+func (nilEmbeddedMockMemDbStub) WindowSnapshot() models.WindowSnapshot { return models.WindowSnapshot{} }
+
 type windowSnapshotOnlyStubDB struct {
 	MockMemDb
 	ws      models.WindowSnapshot

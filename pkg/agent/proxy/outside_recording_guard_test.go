@@ -983,3 +983,130 @@ func TestOutsideRecordingGuard_ServeExactPoolPerTestWithoutPoolNames(t *testing.
 		t.Fatal("in post-test gap, ServeExactPool recording must refuse changed read")
 	}
 }
+
+func TestOutsideRecordingGuard_UnfilteredZeroLifetimeAndRedProofBoundaries(t *testing.T) {
+	base := time.Date(2026, 12, 27, 1, 15, 0, 0, time.UTC)
+	mkUnf := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.PostgresV3,
+		Name:    "mock-unfiltered-zero-lt",
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(time.Second),
+			ResTimestampMock: base.Add(2 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{SortOrder: 1},
+	}
+	mkFilt := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.PostgresV3,
+		Name:    "mock-filtered-zero-lt",
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(3 * time.Second),
+			ResTimestampMock: base.Add(4 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{IsFiltered: true, SortOrder: 2},
+	}
+
+	// 1. SetUnFilteredMocks with Lifetime == 0, no view, no owners, no windows:
+	// classified as outside-every-test; allowed before first test while unused,
+	// refused once used or after the first test starts. SetFilteredMocks stays
+	// non-outside.
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetUnFilteredMocks([]*models.Mock{mkUnf})
+	mm.SetFilteredMocks([]*models.Mock{mkFilt})
+
+	if !mm.IsOutsideEveryTestRecording(mkUnf) {
+		t.Fatal("SetUnFilteredMocks Lifetime==0 without view/owners/windows must classify as outside-every-test")
+	}
+	if mm.IsOutsideEveryTestRecording(mkFilt) {
+		t.Fatal("SetFilteredMocks Lifetime==0 must NOT classify as outside-every-test")
+	}
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(mm, mkUnf, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("unused SetUnFilteredMocks Lifetime==0 recording before first test must be allowed")
+	}
+	if !mm.MarkMockAsUsed(*mkUnf) {
+		t.Fatal("setup: MarkMockAsUsed(mkUnf) failed")
+	}
+	if integrations.AllowOutsideRecordingChangedValueWithKind(mm, mkUnf, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("used SetUnFilteredMocks Lifetime==0 recording before first test must be refused")
+	}
+	mm.SetWindowActive(true)
+	mm.SetWindowActive(false)
+	mkUnf2 := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.PostgresV3,
+		Name:    "mock-unfiltered-zero-lt-2",
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(5 * time.Second),
+			ResTimestampMock: base.Add(6 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{SortOrder: 3},
+	}
+	mm.SetUnFilteredMocks([]*models.Mock{mkUnf2})
+	if integrations.AllowOutsideRecordingChangedValueWithKind(mm, mkUnf2, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("after first test fired, SetUnFilteredMocks Lifetime==0 recording must refuse changed read")
+	}
+
+	// 2. Red-proof boundary: in a gap, an ended test's leftover staged only in
+	// trailing (not in v.pool) is NEVER outside-every-test and refuses changed
+	// reads in the gap.
+	mBoot := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.PostgresV3,
+		Name:    "mock-boot-pool",
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(time.Second),
+			ResTimestampMock: base.Add(2 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession, SortOrder: 10},
+	}
+	mLeftover := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.PostgresV3,
+		Name:    "mock-t1-leftover",
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(10 * time.Second),
+			ResTimestampMock: base.Add(11 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, IsFiltered: true, SortOrder: 11},
+	}
+	mOtherMapped := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.PostgresV3,
+		Name:    "mock-t2-mapped",
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(20 * time.Second),
+			ResTimestampMock: base.Add(21 * time.Second),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession, SortOrder: 12},
+	}
+	mm2 := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm2.Close)
+	mm2.SetMocksWithWindow([]*models.Mock{mLeftover}, []*models.Mock{mBoot, mOtherMapped}, models.BaseTime, base.Add(time.Hour))
+	mm2.SetColdCacheOwners(map[string]string{
+		mLeftover.Name:    "test-1",
+		mOtherMapped.Name: "test-2",
+	}, []string{"test-1", "test-2"}, nil, false)
+	mm2.ServeExactPool(models.PoolKeyNone, []string{mBoot.Name})
+
+	// 3. Red-proof boundary: another test's mapped recording at app start
+	// (BeforeFirstTest==true) is NOT outside and MUST be refused on changed read
+	// (including with static-dedup / owner-mapped sets).
+	if mm2.IsOutsideEveryTestRecording(mOtherMapped) {
+		t.Fatal("another test's mapped recording at start must NOT be outside-every-test")
+	}
+	if integrations.AllowOutsideRecordingChangedValueWithKind(mm2, mOtherMapped, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("another test's mapped recording at app start must be refused on changed read")
+	}
+
+	// Open and end test-1, leaving mLeftover in trailing only.
+	mm2.ServeExactTest("test-1", []*models.Mock{mLeftover})
+	mm2.ServeExactPoolWithTrailing(models.PoolKeyNone, []string{mBoot.Name}, nil, []*models.Mock{mLeftover})
+	if mm2.IsOutsideEveryTestRecording(mLeftover) {
+		t.Fatal("ended test's leftover in trailing must NEVER classify as outside-every-test")
+	}
+	if integrations.AllowOutsideRecordingChangedValueWithKind(mm2, mLeftover, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("ended test's leftover in gap must refuse changed read")
+	}
+}

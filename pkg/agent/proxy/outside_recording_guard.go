@@ -78,7 +78,9 @@ func (m *MockManager) isOutsideEveryTestRecordingIn(v *exactView, mk *models.Moc
 	if v == nil && m.OwnedByOpenTest(mk) {
 		return false
 	}
-	if sched := m.testWindows.Load(); sched != nil && sched.Len() > 0 {
+	sched := m.testWindows.Load()
+	hasWindows := sched != nil && sched.Len() > 0
+	if hasWindows {
 		if place := models.PlaceOf(mk); !place.IsZero() {
 			if place.Before(sched.Window(0).Start) {
 				return !sched.InFlightInto(mk.Spec.ReqTimestampMock, mk.Spec.ResTimestampMock, sched.Window(0).Start)
@@ -93,7 +95,8 @@ func (m *MockManager) isOutsideEveryTestRecordingIn(v *exactView, mk *models.Moc
 			return true
 		}
 	}
-	if firstStart := m.FirstTestWindowStart(); !firstStart.IsZero() {
+	firstStart := m.FirstTestWindowStart()
+	if !firstStart.IsZero() {
 		if place := models.PlaceOf(mk); !place.IsZero() && place.Before(firstStart) {
 			return true
 		}
@@ -109,7 +112,22 @@ func (m *MockManager) isOutsideEveryTestRecordingIn(v *exactView, mk *models.Moc
 		}
 	}
 	lt := mk.TestModeInfo.Lifetime
-	return lt == models.LifetimeSession || lt == models.LifetimeConnection
+	if lt == models.LifetimeSession || lt == models.LifetimeConnection {
+		return true
+	}
+	// Legacy SetUnFilteredMocks path with unset Lifetime (0) when no exact view,
+	// owner table, or test windows are installed: treat recordings staged in the
+	// unfiltered tree as outside-every-test (allowed while unused before the
+	// first test, refused afterward).
+	if v == nil && !hasWindows && firstStart.IsZero() && lt == 0 && !mk.TestModeInfo.IsFiltered {
+		m.treesMu.RLock()
+		unfiltered := m.unfiltered
+		m.treesMu.RUnlock()
+		if unfiltered != nil && unfiltered.findByKeyOrID(mk) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // InOpenTest implements integrations.OpenTestChecker on MockManager.
