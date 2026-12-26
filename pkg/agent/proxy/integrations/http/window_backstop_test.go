@@ -1378,3 +1378,102 @@ func TestHTTPWindow_GiantLaxRetryAfterAdmitTurn(t *testing.T) {
 		t.Fatalf("heavy turns in use after match = %d, want %d (leaked turn)", after, turnsBefore)
 	}
 }
+
+type countingCoarseGiantDB struct {
+	*proxy.MockManager
+	streamedChunks int
+	streamedMocks  int
+}
+
+func (c *countingCoarseGiantDB) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return c.MockManager.StreamWindowOffHeapCohort(kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		c.streamedChunks++
+		c.streamedMocks += len(chunk)
+		return visit(chunk)
+	})
+}
+
+// TestHTTP_UnknownStartupCallCoarseGiantZeroDecodesAndRefuses verifies that
+// when a giant coarse path cohort (>4,096 distinct /own/<id> recordings) is
+// deferred off-heap, a never-recorded start-up read GET /own/9999999 in exact
+// outside-test mode refuses with 0 off-heap cohort streams, while a recorded
+// start-up read GET /own/1900001 returns 200 own-1900001.
+func TestHTTP_UnknownStartupCallCoarseGiantZeroDecodesAndRefuses(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	hdrs := http.Header{
+		"Host":   {"api.internal"},
+		"Accept": {"application/json"},
+	}
+	ctx := context.Background()
+
+	const cohortSize = 4400
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(8 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			known := makeHTTPWindowMock("startup-known", "GET", "http://api.internal/own/1900001", "own-1900001", base.Add(10*time.Millisecond))
+			if err := disk.Add(known); err != nil {
+				t.Fatal(err)
+			}
+			outsideNames := make([]string, 0, cohortSize+1)
+			outsideNames = append(outsideNames, known.Name)
+			for i := 0; i < cohortSize; i++ {
+				id := 2000000 + i
+				m := makeHTTPWindowMock(
+					fmt.Sprintf("own-%05d", i), "GET", fmt.Sprintf("http://api.internal/own/%d", id),
+					fmt.Sprintf("own-%d", id), base.Add(time.Minute+time.Duration(i)*time.Millisecond),
+				)
+				if err := disk.Add(m); err != nil {
+					t.Fatal(err)
+				}
+				outsideNames = append(outsideNames, m.Name)
+			}
+			disk.Finalize()
+
+			win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetUnfilteredWindow(win)
+			mm.SeedStartupCutoff(base.Add(30 * time.Second))
+			mm.ResetForReplaySession()
+			mm.ArmSetFence()
+			mm.SetMocksWithWindow(nil, []*models.Mock{known.DeepCopy()}, models.BaseTime, base.Add(2*time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, outsideNames)
+
+			counting := &countingCoarseGiantDB{MockManager: mm}
+
+			okK, gotK, _, _, errK := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/own/1900001", hdrs, nil, counting, counting, nil, true, true)
+			if errK != nil || !okK || gotK == nil || gotK.Name != "startup-known" {
+				t.Fatalf("recorded start-up call want startup-known, got ok=%v got=%v err=%v", okK, gotK, errK)
+			}
+			if counting.streamedChunks != 0 {
+				t.Fatalf("recorded start-up call streamed %d chunks, want 0", counting.streamedChunks)
+			}
+
+			tStart := time.Now()
+			okU, gotU, _, _, errU := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/own/9999999", hdrs, nil, counting, counting, nil, true, true)
+			elapsed := time.Since(tStart)
+			if errU != nil {
+				t.Fatalf("never-recorded start-up call unexpected err=%v", errU)
+			}
+			if okU || gotU != nil {
+				t.Fatalf("never-recorded start-up call must refuse, got ok=%v mock=%v", okU, gotU)
+			}
+			if counting.streamedChunks != 0 || counting.streamedMocks != 0 {
+				t.Fatalf("never-recorded start-up call streamed %d chunks (%d mocks), want 0 (elapsed %v)", counting.streamedChunks, counting.streamedMocks, elapsed)
+			}
+		})
+	}
+}

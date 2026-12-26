@@ -85,6 +85,7 @@ type dynamicMatchCandidate struct {
 	hasNonDateOrTimeDiff    bool
 	hasMarkedNoiseExcuse    bool
 	allMaskedURLUnclear     bool
+	loginTokenRenewal       bool
 	workloadClaimDiffs      int
 	bodyReordered           bool
 	hasOverlapText          bool
@@ -286,6 +287,15 @@ func (tr *servedInReplayTracker) wasServedByLookalike(name string) bool {
 	_, ok := tr.servedByLookalike[name]
 	tr.mu.RUnlock()
 	return ok
+}
+
+func (tr *servedInReplayTracker) clearServedByLookalike(name string) {
+	if tr == nil || name == "" {
+		return
+	}
+	tr.mu.Lock()
+	delete(tr.servedByLookalike, name)
+	tr.mu.Unlock()
 }
 
 const maxLiveAnswerEntriesPerTest = 4096
@@ -1045,6 +1055,17 @@ func (b *dynamicValTestBindings) wasLookalikeClaim(testStamp uint64, mockName st
 	}
 	_, ok := b.lookalikeMocks[mockName]
 	return ok
+}
+
+func (b *dynamicValTestBindings) clearLookalikeClaim(testStamp uint64, mockName string) {
+	if b == nil || testStamp == 0 || mockName == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.testStamp == testStamp && len(b.lookalikeMocks) > 0 {
+		delete(b.lookalikeMocks, mockName)
+	}
+	b.mu.Unlock()
 }
 
 func (b *dynamicValTestBindings) recordExactWrite(testStamp uint64, liveKey [32]byte, hasLiveKey bool, rec *models.Mock) {
@@ -2348,7 +2369,17 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			strictDynamicJudged.Add(1)
 			cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, candMarks)
 			if !ok {
-				return false, nil
+				if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {
+					cand = dynamicMatchCandidate{
+						mock:              m,
+						loginTokenRenewal: true,
+						unclearField:      lf,
+						unclearReason:     "renewed login token",
+						fields:            []string{lf},
+					}
+				} else {
+					return false, nil
+				}
 			}
 			cand.clockZonePin = candPin
 			// A GET/HEAD recording already spent in this replay on another fixed
@@ -2388,9 +2419,17 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			if integrations.BorrowedByChangedCall(mockDb, m.Name, httpChangedVerdictForR1(diffs, cand, candMarks)) {
 				return false, nil
 			}
-			if !cand.anyUnclear {
+			if !cand.anyUnclear && !cand.loginTokenRenewal {
 				if !allowHTTPChangedDiffInPhase(mockDb, input, m, isOwn, diffs, cand, candMarks, false, false) {
-					return false, nil
+					if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {
+						cand.loginTokenRenewal = true
+						if cand.unclearField == "" {
+							cand.unclearField = lf
+						}
+						cand.unclearReason = "renewed login token"
+					} else {
+						return false, nil
+					}
 				}
 			}
 			if cand.anyUnclear {
@@ -2417,7 +2456,15 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					}
 				}
 				if !allowHTTPChangedDiffInPhase(mockDb, input, m, isOwn, diffs, cand, candMarks, wordTemplateOK, multiExactURLWrite) {
-					return false, nil
+					if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {
+						cand.loginTokenRenewal = true
+						if cand.unclearField == "" {
+							cand.unclearField = lf
+						}
+						cand.unclearReason = "renewed login token"
+					} else {
+						return false, nil
+					}
 				}
 				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs {
 					return false, nil
@@ -3827,8 +3874,14 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			bindingStore.recordLiveServedRead(testStamp, input, live, picked, served, cand.pairs, false, now)
 		}
 	}
-	if isUnclear && served != nil {
-		recordHTTPUncertainAnswer(mockDb, served.Name, cand, "", "")
+	if (isUnclear || cand.loginTokenRenewal) && served != nil {
+		kindOverride := ""
+		reasonOverride := ""
+		if cand.loginTokenRenewal {
+			kindOverride = integrations.UncertainKindChangedValue
+			reasonOverride = "renewed login token"
+		}
+		recordHTTPUncertainAnswer(mockDb, served.Name, cand, kindOverride, reasonOverride)
 	}
 	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 
@@ -5290,10 +5343,56 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 	if now.IsZero() {
 		now = time.Now()
 	}
-	// Require a genuine clock or zone shift between recording and replay so
-	// same-zone distinct timestamps replayed seconds later never bypass the
-	// known-value guard.
-	if !clockOrZoneMoved(opts.RecordedAt, now) {
+	// When the replay clock shifted by less than 60s in the same zone (for
+	// example, CI replaying immediately after recording), still recognize
+	// moved instants whose shift tracks (now - recAt) tightly in the same
+	// direction, or that crossed a rounded bucket or period boundary, while
+	// continuing to refuse same-clock (shift == 0) or unrelated jumps.
+	shortClockShift := !clockOrZoneMoved(opts.RecordedAt, now)
+	if shortClockShift {
+		clockShift := now.Sub(opts.RecordedAt)
+		if clockShift == 0 {
+			return false, false
+		}
+		const shortShiftTol = 5 * time.Second
+		matchShortInstant := func(rt, lt time.Time) bool {
+			if isHTTPMidnight(rt) && isHTTPMidnight(lt) {
+				return false
+			}
+			valShift := lt.Sub(rt)
+			if (clockShift > 0 && valShift <= 0) || (clockShift < 0 && valShift >= 0) {
+				return false
+			}
+			delta := valShift - clockShift
+			if delta < 0 {
+				delta = -delta
+			}
+			return delta <= shortShiftTol
+		}
+		if rt, ok1 := parseHTTPInstant(recVal); ok1 {
+			if lt, ok2 := parseHTTPInstant(liveVal); ok2 {
+				if matchShortInstant(rt, lt) {
+					return true, true
+				}
+				if sameB, exactUTC := sameBucketStepDistanceHTTP(recVal, liveVal, opts.RecordedAt, now); sameB {
+					return true, exactUTC
+				}
+				if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
+					return true, true
+				}
+			}
+		}
+		if rt, lt, ok := parseHTTPEpochPair(recVal, liveVal); ok {
+			if matchShortInstant(rt, lt) {
+				return true, true
+			}
+			if sameB, exactUTC := sameBucketStepDistanceHTTP(recVal, liveVal, opts.RecordedAt, now); sameB {
+				return true, exactUTC
+			}
+			if isSamePeriodStartDateHTTP(recVal, liveVal, opts.RecordedAt, now) {
+				return true, true
+			}
+		}
 		return false, false
 	}
 	clockOpts := opts

@@ -91,7 +91,17 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 		opts.RecordedAt = recordedTimestampOf(m)
 		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		allowMeasured := allowHTTPOutsideRecordingChangedValue(mockDb, input, m)
-		detected, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowMeasured)
+		allowAppMintedID := !hasOutsideGuardPhaseInfo(mockDb) ||
+			integrations.AllowOutsideRecordingChangedValueWithKind(
+				mockDb,
+				m,
+				dynamicval.VerdictAppMinted,
+				dynamicval.KindID,
+				false,
+				isHTTPDataFreeWrite(input, m),
+				integrations.OutsideRecordingWriteRefuse,
+			)
+		detected, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowMeasured, allowAppMintedID)
 		if !ok {
 			continue
 		}
@@ -103,7 +113,7 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 	return fits, nil
 }
 
-func strictNoiseDetectMatchesMock(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, opts dynamicval.Options, allowMeasured bool) (map[string][]string, bool) {
+func strictNoiseDetectMatchesMock(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, opts dynamicval.Options, allowMeasured, allowAppMintedID bool) (map[string][]string, bool) {
 	r := m.Spec.HTTPReq
 	if r == nil {
 		return nil, false
@@ -160,11 +170,11 @@ func strictNoiseDetectMatchesMock(ctx context.Context, input *req, live destinat
 
 	switch {
 	case pkg.IsJSON(recBody) && pkg.IsJSON(input.body):
-		if !verifyJSONDetectedDynamicOnly(recBody, input.body, known, detected, k, valIsNoise, opts, allowMeasured) {
+		if !verifyJSONDetectedDynamicOnly(recBody, input.body, known, detected, k, valIsNoise, opts, allowMeasured, allowAppMintedID) {
 			return nil, false
 		}
 	case isFormURLEncoded(r.Header):
-		if !verifyFormDetectedDynamicOnly(string(recBody), string(input.body), known, detected, k, valIsNoise, opts, allowMeasured) {
+		if !verifyFormDetectedDynamicOnly(string(recBody), string(input.body), known, detected, k, valIsNoise, opts, allowMeasured, allowAppMintedID) {
 			return nil, false
 		}
 	default:
@@ -189,6 +199,10 @@ func strictNoiseDetectMatchesMock(ctx context.Context, input *req, live destinat
 }
 
 func isNoiseDetectDynamicScalar(path, recStr, liveStr string, opts dynamicval.Options, allowMeasured bool) bool {
+	return isNoiseDetectDynamicScalarWithPolicy(path, recStr, liveStr, opts, allowMeasured, true)
+}
+
+func isNoiseDetectDynamicScalarWithPolicy(path, recStr, liveStr string, opts dynamicval.Options, allowMeasured, allowAppMintedID bool) bool {
 	if (mismatch.LooksLikeSecretValue(recStr) && !looksLikeJWTString(recStr)) ||
 		(mismatch.LooksLikeSecretValue(liveStr) && !looksLikeJWTString(liveStr)) {
 		return false
@@ -196,10 +210,13 @@ func isNoiseDetectDynamicScalar(path, recStr, liveStr string, opts dynamicval.Op
 	callOpts := opts
 	callOpts.FieldName = path
 	verdict, kind, _ := dynamicval.MatchValueVerdict(recStr, liveStr, callOpts)
-	return verdict == dynamicval.VerdictAppMinted || (allowMeasured && verdict == dynamicval.VerdictUnclear && kind == dynamicval.KindMeasured)
+	if verdict == dynamicval.VerdictAppMinted {
+		return allowAppMintedID || kind == dynamicval.KindTimestamp
+	}
+	return allowMeasured && verdict == dynamicval.VerdictUnclear && kind == dynamicval.KindMeasured
 }
 
-func verifyJSONDetectedDynamicOnly(recBody, liveBody []byte, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, opts dynamicval.Options, allowMeasured bool) bool {
+func verifyJSONDetectedDynamicOnly(recBody, liveBody []byte, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, opts dynamicval.Options, allowMeasured, allowAppMintedID bool) bool {
 	recVal, ok := decodeJSONDoc(recBody)
 	if !ok {
 		return false
@@ -209,7 +226,7 @@ func verifyJSONDetectedDynamicOnly(recBody, liveBody []byte, known, detected map
 		return false
 	}
 	matchedAny := false
-	ok = walkJSONDynamicOnly("", "", recVal, liveVal, known, detected, k, valIsNoise, opts, allowMeasured, 0, &matchedAny)
+	ok = walkJSONDynamicOnly("", "", recVal, liveVal, known, detected, k, valIsNoise, opts, allowMeasured, allowAppMintedID, 0, &matchedAny)
 	return ok && matchedAny
 }
 
@@ -242,7 +259,7 @@ func isPathDetected(path string, detected map[string][]string) bool {
 	return false
 }
 
-func walkJSONDynamicOnly(exactPath, legacyPath string, rec, live any, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, opts dynamicval.Options, allowMeasured bool, depth int, matchedAny *bool) bool {
+func walkJSONDynamicOnly(exactPath, legacyPath string, rec, live any, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, opts dynamicval.Options, allowMeasured, allowAppMintedID bool, depth int, matchedAny *bool) bool {
 	if depth > maxNoiseDetectDepth {
 		return false
 	}
@@ -268,7 +285,7 @@ func walkJSONDynamicOnly(exactPath, legacyPath string, rec, live any, known, det
 			if legacyPath != "" {
 				childLegacy = legacyPath + "." + key
 			}
-			if !walkJSONDynamicOnly(childExact, childLegacy, rChild, lChild, known, detected, k, valIsNoise, opts, allowMeasured, depth+1, matchedAny) {
+			if !walkJSONDynamicOnly(childExact, childLegacy, rChild, lChild, known, detected, k, valIsNoise, opts, allowMeasured, allowAppMintedID, depth+1, matchedAny) {
 				return false
 			}
 		}
@@ -281,7 +298,7 @@ func walkJSONDynamicOnly(exactPath, legacyPath string, rec, live any, known, det
 		for i := range rv {
 			elemExact := exactPath + "[" + strconv.Itoa(i) + "]"
 			elemLegacy := legacyPath + "[]"
-			if !walkJSONDynamicOnly(elemExact, elemLegacy, rv[i], lv[i], known, detected, k, valIsNoise, opts, allowMeasured, depth+1, matchedAny) {
+			if !walkJSONDynamicOnly(elemExact, elemLegacy, rv[i], lv[i], known, detected, k, valIsNoise, opts, allowMeasured, allowAppMintedID, depth+1, matchedAny) {
 				return false
 			}
 		}
@@ -300,7 +317,7 @@ func walkJSONDynamicOnly(exactPath, legacyPath string, rec, live any, known, det
 		if !isPathDetected(legacyPath, detected) {
 			return false
 		}
-		if !isNoiseDetectDynamicScalar(exactPath, rv, lv, opts, allowMeasured) {
+		if !isNoiseDetectDynamicScalarWithPolicy(exactPath, rv, lv, opts, allowMeasured, allowAppMintedID) {
 			return false
 		}
 		*matchedAny = true
@@ -319,7 +336,7 @@ func walkJSONDynamicOnly(exactPath, legacyPath string, rec, live any, known, det
 		if !isPathDetected(legacyPath, detected) {
 			return false
 		}
-		if !isNoiseDetectDynamicScalar(exactPath, rv.String(), lv.String(), opts, allowMeasured) {
+		if !isNoiseDetectDynamicScalarWithPolicy(exactPath, rv.String(), lv.String(), opts, allowMeasured, allowAppMintedID) {
 			return false
 		}
 		*matchedAny = true
@@ -338,7 +355,7 @@ func walkJSONDynamicOnly(exactPath, legacyPath string, rec, live any, known, det
 	}
 }
 
-func verifyFormDetectedDynamicOnly(recRaw, liveRaw string, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, opts dynamicval.Options, allowMeasured bool) bool {
+func verifyFormDetectedDynamicOnly(recRaw, liveRaw string, known, detected map[string][]string, k strictKnown, valIsNoise func(string) bool, opts dynamicval.Options, allowMeasured, allowAppMintedID bool) bool {
 	recQ, err := url.ParseQuery(recRaw)
 	if err != nil {
 		return false
@@ -369,7 +386,7 @@ func verifyFormDetectedDynamicOnly(recRaw, liveRaw string, known, detected map[s
 			if !isPathDetected(key, detected) {
 				return false
 			}
-			if !isNoiseDetectDynamicScalar(key, rVals[i], lVals[i], opts, allowMeasured) {
+			if !isNoiseDetectDynamicScalarWithPolicy(key, rVals[i], lVals[i], opts, allowMeasured, allowAppMintedID) {
 				return false
 			}
 			matchedAny = true
@@ -570,7 +587,18 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
 		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
-		_, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowHTTPOutsideRecordingChangedValue(mockDb, input, m))
+		allowMeasured := allowHTTPOutsideRecordingChangedValue(mockDb, input, m)
+		allowAppMintedID := !hasOutsideGuardPhaseInfo(mockDb) ||
+			integrations.AllowOutsideRecordingChangedValueWithKind(
+				mockDb,
+				m,
+				dynamicval.VerdictAppMinted,
+				dynamicval.KindID,
+				false,
+				isHTTPDataFreeWrite(input, m),
+				integrations.OutsideRecordingWriteRefuse,
+			)
+		_, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowMeasured, allowAppMintedID)
 		return ok
 	}
 

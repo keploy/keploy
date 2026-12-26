@@ -2530,7 +2530,7 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 	diffs := fieldDiffs(diag.differs)
 	differs := differsOf(diag.differs)
 	redactFieldDiffs(diffs, places, request.URL.EscapedPath())
-	r := mismatch.NewReport(mismatch.ProtocolHTTP, places.summary(request.Method, request.URL.EscapedPath())).
+	b := mismatch.NewReport(mismatch.ProtocolHTTP, places.summary(request.Method, request.URL.EscapedPath())).
 		WithDestination(dest).
 		WithComparedDestinations(comparedDests).
 		WithPhase(phase, candidateCount).
@@ -2540,7 +2540,20 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 		WithRenderedRequests(
 			renderMockRequest(closest.Spec.HTTPReq, closest.Noise),
 			renderLiveRequest(request, liveBody, places),
-		).Build()
+		)
+	if allFieldDiffsAreClockTimeOnly(diffs) {
+		paths := make([]string, 0, len(diffs))
+		for _, d := range diffs {
+			if d.Path != "" {
+				paths = append(paths, d.Path)
+			}
+		}
+		b = b.WithNextSteps(fmt.Sprintf(
+			"The recording holds this call and only its time moved (%s). Check the clock distance or declare the time field as noise in keploy.yml; no new recording is needed.",
+			strings.Join(paths, ", "),
+		))
+	}
+	r := b.Build()
 	if r != nil {
 		r.Differs = differs
 		r.FieldReasons = reasonsOf(diag.differs)

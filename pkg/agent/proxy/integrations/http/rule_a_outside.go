@@ -806,9 +806,21 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		return nil
 	}
 
+	inGapFast := isOutsideCallInGap(mockDb) && !envrewrite.Active(ctx) &&
+		len(n.url) == 0 && n.body.Empty() &&
+		!requestHasClockDateOrTime(input) && !requestHasOutsideLoginOrEphemeralKey(input)
+
 	var safeTier []*models.Mock
 	var testTier []*models.Mock
 	for _, m := range cands {
+		if inGapFast && m != nil && m.Spec.HTTPReq != nil &&
+			!isHTTPDataFreeWrite(input, m) &&
+			len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 && !mockMayHaveMaskedURL(m) {
+			if !mockMatchesExactPathAndQuery(input, m) ||
+				(len(input.body) > 0 && plainBodyCannotMatchExact(recordedBody(m.Spec.HTTPReq), input.body)) {
+				continue
+			}
+		}
 		if !passesWall(m) {
 			continue
 		}
@@ -835,38 +847,6 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		return nil
 	}
 
-	// Sort by host compatibility, person/login preference, then recorded order.
-	tierNamelessPref := livePerson == "" && (namelessPersonPref || h.namelessPersonPreferred(input, chosenTier))
-	sort.SliceStable(chosenTier, func(i, j int) bool {
-		hi := outsideWriteHostTier(live, chosenTier[i], liveHostKnown)
-		hj := outsideWriteHostTier(live, chosenTier[j], liveHostKnown)
-		if hi != hj {
-			return hi < hj
-		}
-		pi := outsidePersonRank(chosenTier[i], tierNamelessPref)
-		pj := outsidePersonRank(chosenTier[j], tierNamelessPref)
-		if pi != pj {
-			return pi < pj
-		}
-		li, _ := outsideWriteLoginRank(input, chosenTier[i], n)
-		lj, _ := outsideWriteLoginRank(input, chosenTier[j], n)
-		if li != lj {
-			return li < lj
-		}
-		return recordedBefore(chosenTier[i], chosenTier[j])
-	})
-
-	// Enforce released PerformBodyMatch on every JSON body (objects and arrays,
-	// including a single candidate): if the released body-key check finds
-	// nothing, outside second look must miss too.
-	if len(input.body) > 0 && pkg.IsJSON(input.body) {
-		bm, bErr := h.PerformBodyMatch(ctx, chosenTier, input.body)
-		if bErr != nil || len(bm) == 0 {
-			return nil
-		}
-		chosenTier = bm
-	}
-
 	// 3.13.23 selection within the winning tier, advancing through equally-good
 	// candidates via outside second look's non-consuming per-set mark:
 	// READs repeat the last recording (polling: 1,2,3,3,3); used-up WRITEs
@@ -875,29 +855,32 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	isReadOnlyCall := input.method == "GET" || input.method == "HEAD" ||
 		(len(chosenTier) > 0 && isReadOnlyHTTPMock(chosenTier[0]))
 	allowRepeatEqual := func([]*models.Mock) bool { return true }
-	pickFromTier := func(tier []*models.Mock) *models.Mock {
-		if len(tier) == 0 {
-			return nil
+	sortTier := func(tier []*models.Mock) bool {
+		tierNamelessPref := livePerson == "" && (namelessPersonPref || h.namelessPersonPreferred(input, tier))
+		if len(tier) <= 1 {
+			return tierNamelessPref
 		}
-		if exactAllFields := exactPathQueryBodyMatches(input, tier); len(exactAllFields) > 0 {
-			return h.ruleAPickForCallChecked(mockDb, exactAllFields, isReadOnlyCall, servedTracker, allowRepeatEqual)
-		}
-		filteredTier := make([]*models.Mock, 0, len(tier))
-		multiExactURLPollWrite := !isReadOnlyCall && input.url != nil &&
-			isHTTPOutsidePollHeartbeatPath(input.url.Path) && len(tier) > 1
-		for _, m := range tier {
-			exactURL := mockMatchesExactPathAndQuery(input, m)
-			if multiExactURLPollWrite && exactURL && !h.outsideDiffsHaveIDOrEcho(ctx, mockDb, input, live, m, n) {
-				filteredTier = append(filteredTier, m)
-				continue
+		sort.SliceStable(tier, func(i, j int) bool {
+			hi := outsideWriteHostTier(live, tier[i], liveHostKnown)
+			hj := outsideWriteHostTier(live, tier[j], liveHostKnown)
+			if hi != hj {
+				return hi < hj
 			}
-			enforceSingle := isReadOnlyCall || !exactURL
-			if !h.allowOutsideChangedValueForMock(ctx, mockDb, input, live, m, n, servedTracker, enforceSingle) {
-				continue
+			pi := outsidePersonRank(tier[i], tierNamelessPref)
+			pj := outsidePersonRank(tier[j], tierNamelessPref)
+			if pi != pj {
+				return pi < pj
 			}
-			filteredTier = append(filteredTier, m)
-		}
-		tier = filteredTier
+			li, _ := outsideWriteLoginRank(input, tier[i], n)
+			lj, _ := outsideWriteLoginRank(input, tier[j], n)
+			if li != lj {
+				return li < lj
+			}
+			return recordedBefore(tier[i], tier[j])
+		})
+		return tierNamelessPref
+	}
+	pickSorted := func(tier []*models.Mock) *models.Mock {
 		if len(tier) == 0 {
 			return nil
 		}
@@ -978,23 +961,87 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		}
 		return h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
 	}
-	topTierEnd := 1
-	topHost := outsideWriteHostTier(live, chosenTier[0], liveHostKnown)
-	topPerson := outsidePersonRank(chosenTier[0], tierNamelessPref)
-	for topTierEnd < len(chosenTier) &&
-		outsideWriteHostTier(live, chosenTier[topTierEnd], liveHostKnown) == topHost &&
-		outsidePersonRank(chosenTier[topTierEnd], tierNamelessPref) == topPerson {
-		topTierEnd++
+	pickWithTopHostPerson := func(tier []*models.Mock, tierNamelessPref bool, exactOnly bool) *models.Mock {
+		if len(tier) == 0 {
+			return nil
+		}
+		topTierEnd := 1
+		topHost := outsideWriteHostTier(live, tier[0], liveHostKnown)
+		topPerson := outsidePersonRank(tier[0], tierNamelessPref)
+		for topTierEnd < len(tier) &&
+			outsideWriteHostTier(live, tier[topTierEnd], liveHostKnown) == topHost &&
+			outsidePersonRank(tier[topTierEnd], tierNamelessPref) == topPerson {
+			topTierEnd++
+		}
+		if exactOnly {
+			if p := h.ruleAPickForCallChecked(mockDb, tier[:topTierEnd], isReadOnlyCall, servedTracker, allowRepeatEqual); p != nil {
+				return p
+			}
+			if topTierEnd < len(tier) {
+				return h.ruleAPickForCallChecked(mockDb, tier[topTierEnd:], isReadOnlyCall, servedTracker, allowRepeatEqual)
+			}
+			return nil
+		}
+		if p := pickSorted(tier[:topTierEnd]); p != nil {
+			return p
+		}
+		if topTierEnd < len(tier) {
+			return pickSorted(tier[topTierEnd:])
+		}
+		return nil
 	}
-	picked := pickFromTier(chosenTier[:topTierEnd])
-	if picked == nil && topTierEnd < len(chosenTier) {
-		picked = pickFromTier(chosenTier[topTierEnd:])
+	var picked *models.Mock
+	if exactAllFields := exactPathQueryBodyMatches(input, chosenTier); len(exactAllFields) > 0 {
+		tierNamelessPref := sortTier(exactAllFields)
+		picked = pickWithTopHostPerson(exactAllFields, tierNamelessPref, true)
+	}
+	if picked == nil {
+		filteredTier := make([]*models.Mock, 0, len(chosenTier))
+		multiExactURLPollWrite := !isReadOnlyCall && input.url != nil &&
+			isHTTPOutsidePollHeartbeatPath(input.url.Path) && len(chosenTier) > 1
+		for _, m := range chosenTier {
+			exactURL := mockMatchesExactPathAndQuery(input, m)
+			if multiExactURLPollWrite && exactURL && !h.outsideDiffsHaveIDOrEcho(ctx, mockDb, input, live, m, n) {
+				filteredTier = append(filteredTier, m)
+				continue
+			}
+			enforceSingle := isReadOnlyCall || !exactURL
+			if !h.allowOutsideChangedValueForMockWithPool(ctx, mockDb, input, live, m, n, servedTracker, enforceSingle, cands) {
+				continue
+			}
+			filteredTier = append(filteredTier, m)
+		}
+		if len(filteredTier) > 0 {
+			if len(input.body) > 0 && pkg.IsJSON(input.body) {
+				bm, bErr := h.PerformBodyMatch(ctx, filteredTier, input.body)
+				if bErr != nil || len(bm) == 0 {
+					filteredTier = nil
+				} else {
+					filteredTier = bm
+				}
+			}
+		}
+		if len(filteredTier) > 0 {
+			tierNamelessPref := sortTier(filteredTier)
+			picked = pickWithTopHostPerson(filteredTier, tierNamelessPref, false)
+		}
 	}
 	if picked == nil {
 		return nil
 	}
 	h.emitRuleAOutsideNotice(mockDb, input, picked)
 	recordHTTPUnmatchedRedactedURLNotice(mockDb, input, picked, n.url)
+	if diffs := strictDiff(ctx, input, live, picked, n); len(diffs) > 0 {
+		if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, picked, diffs, cands); okLogin {
+			integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
+				Protocol: "http",
+				Kind:     integrations.UncertainKindChangedValue,
+				MockName: picked.Name,
+				Field:    lf,
+				Reason:   "renewed login token",
+			})
+		}
+	}
 	return h.renderOutsidePickedMock(input, picked)
 }
 

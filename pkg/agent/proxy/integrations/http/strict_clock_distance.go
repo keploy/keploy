@@ -399,7 +399,7 @@ func sameBucketStepDistanceHTTP(recVal, liveVal string, recAt, now time.Time) (s
 	if shift < 0 {
 		shift = -shift
 	}
-	if shift < time.Minute {
+	if shift == 0 {
 		return false, false
 	}
 	rt, okR := parseHTTPInstant(recVal)

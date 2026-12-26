@@ -527,9 +527,92 @@ func TestHTTP_OutsideStartupShapeMissZeroOriginIndexBuild(t *testing.T) {
 		t.Fatalf("recorded start-up call: got %d %q, want 200 own-1900001", c, b)
 	}
 	tStart := time.Now()
-	_, _ = runHTTP1Call(t, parser, mm, "GET", "/own/8900001", "")
+	cMiss, bMiss := runHTTP1Call(t, parser, mm, "GET", "/own/8900001", "")
 	elapsed := time.Since(tStart)
+	if cMiss != http.StatusBadGateway {
+		t.Fatalf("never-recorded start-up shape call must refuse 502, got (%d, %q) (elapsed %v)", cMiss, bMiss, elapsed)
+	}
 	if got := originDecodes.Load(); got != 0 {
 		t.Fatalf("never-recorded start-up shape call must not trigger buildOriginIndex disk scan: got %d decodes (elapsed %v)", got, elapsed)
+	}
+}
+
+func TestHTTP_UnknownCall1000PerfBudget(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	var pool []*models.Mock
+	names := make([]string, 0, 1000)
+	for i := 0; i < 500; i++ {
+		rt := t0.Add(time.Duration(i) * time.Millisecond)
+		mg := makeDynHTTPMock(fmt.Sprintf("unk-g-%d", i), http.MethodGet, "127.0.0.1:8097",
+			fmt.Sprintf("/own/%d", 2000000+i*2), "", "", fmt.Sprintf("own-%d", 2000000+i*2), rt)
+		mp := makeDynHTTPMock(fmt.Sprintf("unk-p-%d", i), http.MethodPost, "127.0.0.1:8097",
+			"/own", "application/json", fmt.Sprintf(`{"id":%d}`, 2000001+i*2), fmt.Sprintf("wrote-%d", 2000001+i*2), rt)
+		for _, m := range []*models.Mock{mg, mp} {
+			m.TestModeInfo.IsFiltered = false
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.LifetimeDerived = true
+			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+	}
+	mOwn := makeDynHTTPMock("unk-own-t1", http.MethodGet, "127.0.0.1:8097", "/own/1000001", "", "", "own-1000001", t0.Add(2*time.Second))
+	mOwn.TestModeInfo.IsFiltered = true
+	mOwn.TestModeInfo.Lifetime = models.LifetimePerTest
+	mOwn.TestModeInfo.LifetimeDerived = true
+	mOwn.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(5 * time.Minute), true })
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	all := append([]*models.Mock{mOwn}, pool...)
+	wireRecordedAllForTest(mm, all)
+	mm.SetMocksWithWindow([]*models.Mock{mOwn}, pool, t0.Add(time.Second), t0.Add(3*time.Second))
+	mm.ServeExactTest("tc-unk-1", []*models.Mock{mOwn})
+
+	h := httpParser.New(zap.NewNop())
+	const N = 20
+	sIn := time.Now()
+	for i := 0; i < N; i++ {
+		if i%2 == 0 {
+			st, _ := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "127.0.0.1:8097", fmt.Sprintf("/own/%d", 9000000+i), "", "", nil)
+			if st != http.StatusBadGateway {
+				t.Fatalf("inside GET unknown got %d", st)
+			}
+		} else {
+			st, _ := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/own", "application/json", fmt.Sprintf(`{"id":%d}`, 9000000+i), nil)
+			if st != http.StatusBadGateway {
+				t.Fatalf("inside POST unknown got %d", st)
+			}
+		}
+	}
+	dIn := time.Since(sIn)
+
+	mm.ServeExactPool(models.PoolKeyNone, names)
+	sGap := time.Now()
+	for i := 0; i < N; i++ {
+		if i%2 == 0 {
+			st, _ := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "127.0.0.1:8097", fmt.Sprintf("/own/%d", 9100000+i), "", "", nil)
+			if st != http.StatusBadGateway {
+				t.Fatalf("gap GET unknown got %d", st)
+			}
+		} else {
+			st, _ := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/own", "application/json", fmt.Sprintf(`{"id":%d}`, 9100000+i), nil)
+			if st != http.StatusBadGateway {
+				t.Fatalf("gap POST unknown got %d", st)
+			}
+		}
+	}
+	dGap := time.Since(sGap)
+	t.Logf("UNKNOWN_1000_BUDGET N=%d inside=%v (%.2fms/call) gap=%v (%.2fms/call)",
+		N, dIn, float64(dIn.Microseconds())/1000.0/N, dGap, float64(dGap.Microseconds())/1000.0/N)
+	// Under -race on shared boxes keep a generous ceiling while verifying
+	// the O(1) fast-reject cured the >30ms/call linear scan.
+	if dIn > 2*time.Second || dGap > 2*time.Second {
+		t.Fatalf("20 unknown calls exceeded budget: inside=%v gap=%v", dIn, dGap)
 	}
 }

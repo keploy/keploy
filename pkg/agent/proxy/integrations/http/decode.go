@@ -887,6 +887,14 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 							return servedTracker != nil && servedTracker.wasServedByLookalike(cm.Name)
 						}); stolen != nil {
 							if hydrated, respErr := withResponse(stolen); respErr == nil && hydrated != nil && hydrated.Spec.HTTPResp != nil {
+								if !isReadOnlyHTTPInput(input) {
+									if bindingStore != nil && testStamp != 0 {
+										bindingStore.clearLookalikeClaim(testStamp, stolen.Name)
+									}
+									if servedTracker != nil {
+										servedTracker.clearServedByLookalike(stolen.Name)
+									}
+								}
 								stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
 							}
 						}

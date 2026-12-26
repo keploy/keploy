@@ -2102,8 +2102,14 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if isRead {
 				bindingStore.recordLiveServedRead(testStamp, input, live, m, claimedMock, cand.pairs, false, integrations.AppClockNow(db, time.Now().UTC()))
 			}
-			if cand.anyUnclear {
-				recordHTTPUncertainAnswer(db, claimedMock.Name, cand, "", "")
+			if cand.anyUnclear || cand.loginTokenRenewal {
+				kindOverride := ""
+				reasonOverride := ""
+				if cand.loginTokenRenewal {
+					kindOverride = integrations.UncertainKindChangedValue
+					reasonOverride = "renewed login token"
+				}
+				recordHTTPUncertainAnswer(db, claimedMock.Name, cand, kindOverride, reasonOverride)
 			}
 			recordHTTPMarkedBodyFieldDiffs(db, input, claimedMock, n)
 		}
@@ -2521,19 +2527,41 @@ func (h *HTTP) strictLastDoorServe(
 	if len(diffs) > 0 {
 		var ok bool
 		cand, ok = evalCandidateDynamicDiffs(ctx, input, input.url.Path, input.url.RawQuery, input.url.Query(), candMock, n, diffs, opts, bindings)
+		if !ok {
+			if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, candMock, diffs, pool); okLogin {
+				cand = dynamicMatchCandidate{
+					mock:              candMock,
+					loginTokenRenewal: true,
+					unclearField:      lf,
+					unclearReason:     "renewed login token",
+					fields:            []string{lf},
+				}
+				ok = true
+			}
+		}
 		if !ok || cand.unclearInQuery || cand.queryCursorDiff {
 			return nil, false, nil
 		}
 		if integrations.BorrowedByChangedCall(mockDb, candMock.Name, httpChangedVerdictForR1(diffs, cand, markedFieldChecker{})) {
 			return nil, false, nil
 		}
-		if !cand.anyUnclear || !cand.allUnclearMeasured {
-			isOwnCand := own == nil || own(candMock)
-			if !allowHTTPChangedDiffInPhase(mockDb, input, candMock, isOwnCand, diffs, cand, markedFieldChecker{}, false, false) {
+		if !cand.loginTokenRenewal {
+			if !cand.anyUnclear || !cand.allUnclearMeasured {
+				isOwnCand := own == nil || own(candMock)
+				if !allowHTTPChangedDiffInPhase(mockDb, input, candMock, isOwnCand, diffs, cand, markedFieldChecker{}, false, false) {
+					if lf, okLogin := httpLoginRenewalAllowed(mockDb, input, candMock, diffs, pool); okLogin {
+						cand.loginTokenRenewal = true
+						if cand.unclearField == "" {
+							cand.unclearField = lf
+						}
+						cand.unclearReason = "renewed login token"
+					} else {
+						return nil, false, nil
+					}
+				}
+			} else if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, candMock) {
 				return nil, false, nil
 			}
-		} else if isOutsideCallInGap(mockDb) && !isHTTPDataFreeWrite(input, candMock) {
-			return nil, false, nil
 		}
 	} else {
 		cand = dynamicMatchCandidate{mock: candMock}
@@ -2580,8 +2608,14 @@ func (h *HTTP) strictLastDoorServe(
 		liveKey, hasLiveKey := liveCallRepeatKey(input, live)
 		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, liveKey, hasLiveKey, picked, claimedMock, cand.pairs)
 	}
-	if claimedMock != nil && cand.anyUnclear {
-		recordHTTPUncertainAnswer(mockDb, claimedMock.Name, cand, "", "")
+	if claimedMock != nil && (cand.anyUnclear || cand.loginTokenRenewal) {
+		kindOverride := ""
+		reasonOverride := ""
+		if cand.loginTokenRenewal {
+			kindOverride = integrations.UncertainKindChangedValue
+			reasonOverride = "renewed login token"
+		}
+		recordHTTPUncertainAnswer(mockDb, claimedMock.Name, cand, kindOverride, reasonOverride)
 	}
 	recordHTTPMarkedBodyFieldDiffs(mockDb, input, claimedMock, n)
 	if h.Logger != nil && claimedMock != nil {
