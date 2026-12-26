@@ -1475,4 +1475,238 @@ func TestMySQL_AppStartMissStreamsRangeRecordedSetUnsetProven(t *testing.T) {
 	if _, okAfter, _, errAfter := replayer.MatchForTest(ctx, zap.NewNop(), req, stub, dctx); errAfter != nil || okAfter || len(stub.updateHit) != 0 {
 		t.Fatalf("post-startup miss must not invoke app-start disk lookup, got ok=%v err=%v hits=%v", okAfter, errAfter, stub.updateHit)
 	}
+
+	// Real MockManager with ServeExactPool (ExactServing()==true AND OutsideTestView()==true,
+	// SetExactMatching(false)): verify isMySQLAtAppStart does NOT gate out ServeExactPool!
+	mmReal := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mmReal.Close)
+	mmReal.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, m := range []*models.Mock{bootOther, diskHit} {
+			mc := m
+			if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+				return nil
+			}
+		}
+		return nil
+	})
+	mmReal.SetMocksWithWindow(nil, []*models.Mock{bootOther, diskHit}, models.BaseTime, base.Add(time.Minute))
+	mmReal.ServeExactPool("startup", []string{bootOther.Name})
+	if !mmReal.ExactServing() || !integrations.OutsideTestView(mmReal) {
+		t.Fatalf("precondition: want ExactServing=true OutsideTestView=true, got %v/%v", mmReal.ExactServing(), integrations.OutsideTestView(mmReal))
+	}
+	respReal, okReal, missReal, errReal := replayer.MatchForTest(ctx, zap.NewNop(), req, mmReal, dctx)
+	if errReal != nil || !okReal || okRowsOf(respReal) != 77 {
+		t.Fatalf("real MockManager ServeExactPool app-start miss: want rows=77, got ok=%v rows=%d err=%v miss=%s", okReal, okRowsOf(respReal), errReal, missReal)
+	}
+}
+
+// TestMySQL_WorkerInTestRepeatAndTestToGapAdvance covers two worker-recording
+// edge cases: (F1) repeating an outside-served worker read twice inside an open
+// test keeps returning the latest high-water answer instead of missing; (F2) a
+// worker recording answered inside a test counts as used in the next gap so the
+// gap advances to the next unused worker recording.
+func TestMySQL_WorkerInTestRepeatAndTestToGapAdvance(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	w1Start, w1End := base.Add(20*time.Second), base.Add(30*time.Second)
+
+	const q = "SELECT state FROM readiness WHERE id = 1"
+	mkW := func(name string, rows uint64, ts time.Time) *models.Mock {
+		m := mkAutoLearnQueryMock(name, q, rows, ts)
+		m.Spec.Metadata["database"] = "shop"
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		return m
+	}
+
+	t.Run("in_test_repeated_worker_poll_never_misses_after_startup", func(t *testing.T) {
+		r1 := mkW("f1-w1", 1, base.Add(1*time.Second))
+		r2 := mkW("f1-w2", 2, base.Add(2*time.Second))
+		r3 := mkW("f1-w3", 3, base.Add(3*time.Second))
+		all := []*models.Mock{r1, r2, r3}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "t1", Start: w1Start, End: w1End}})
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, w1End.Add(10*time.Second))
+		mm.ServeExactWorker([]string{r1.Name, r2.Name, r3.Name})
+		mm.ServeExactPool("", nil)
+
+		req, dctx := mkAutoLearnQueryLive(q)
+		dctx.Database = "shop"
+		for i, want := range []uint64{1, 2, 3} {
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+			if err != nil || !ok || okRowsOf(resp) != want {
+				t.Fatalf("startup %d: want %d, got ok=%v rows=%d err=%v miss=%s", i+1, want, ok, okRowsOf(resp), err, miss)
+			}
+		}
+		mm.ServeExactBackground(models.RecordedWithS12Routing, nil, []string{r1.Name, r2.Name, r3.Name})
+		mm.ServeExactTest("t1", nil)
+		for i := 0; i < 2; i++ {
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+			if err != nil || !ok || okRowsOf(resp) != 3 {
+				t.Fatalf("in-test repeat %d: want 3, got ok=%v rows=%d err=%v miss=%s", i+1, ok, okRowsOf(resp), err, miss)
+			}
+		}
+	})
+
+	t.Run("worker_used_in_test_advances_to_w2_in_next_gap", func(t *testing.T) {
+		r1 := mkW("f2-w1", 1, base.Add(1*time.Second))
+		r2 := mkW("f2-w2", 2, base.Add(2*time.Second))
+		all := []*models.Mock{r1, r2}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "t1", Start: w1Start, End: w1End}})
+		mm.SetMocksWithWindow(all, nil, models.BaseTime, w1End.Add(10*time.Second))
+		mm.ServeExactWorker([]string{r1.Name, r2.Name})
+		mm.ServeExactBackground(models.RecordedWithS12Routing, nil, []string{r1.Name, r2.Name})
+		mm.ServeExactTest("t1", nil)
+
+		req, dctx := mkAutoLearnQueryLive(q)
+		dctx.Database = "shop"
+		if resp1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx); err1 != nil || !ok1 || okRowsOf(resp1) != 1 {
+			t.Fatalf("in-test: want w1(1), got ok=%v rows=%d err=%v miss=%s", ok1, okRowsOf(resp1), err1, miss1)
+		}
+		mm.ServeExactPool("gap1", nil)
+		if resp2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx); err2 != nil || !ok2 || okRowsOf(resp2) != 2 {
+			t.Fatalf("next gap: want w2(2) after w1 used in test, got ok=%v rows=%d err=%v miss=%s", ok2, okRowsOf(resp2), err2, miss2)
+		}
+	})
+}
+
+// TestMySQL_WorkerClockMovedDateAndMarkedPollsAdvance1233 verifies that with
+// ServeExactWorker, SetRecordedAll, and the app clock moved +1 day, repeated
+// outside polls carrying today's date, a moving timestamp, or a marked value
+// advance r1 -> r2 -> r3 -> r3 (never sticking on r1) in both text and
+// prepared protocols, at app start, between tests, and inside an unrecording
+// test.
+func TestMySQL_WorkerClockMovedDateAndMarkedPollsAdvance1233(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	liveNow := recBase.Add(24 * time.Hour)
+	w1Start, w1End := recBase.Add(20*time.Second), recBase.Add(30*time.Second)
+
+	cases := []struct {
+		name      string
+		prepSQL   string
+		recParam  string
+		liveParam string
+		recText   string
+		liveText  string
+		marked    bool
+	}{
+		{
+			name:      "moved_date",
+			prepSQL:   "SELECT status FROM daily_run WHERE run_date = ?",
+			recParam:  "2026-12-25",
+			liveParam: "2026-12-26",
+			recText:   "SELECT status FROM daily_run WHERE run_date = '2026-12-25'",
+			liveText:  "SELECT status FROM daily_run WHERE run_date = '2026-12-26'",
+		},
+		{
+			name:      "moved_timestamp",
+			prepSQL:   "SELECT status FROM daily_run WHERE checked_at >= ?",
+			recParam:  "2026-12-25 10:00:00",
+			liveParam: "2026-12-26 10:00:00",
+			recText:   "SELECT status FROM daily_run WHERE checked_at >= '2026-12-25 10:00:00'",
+			liveText:  "SELECT status FROM daily_run WHERE checked_at >= '2026-12-26 10:00:00'",
+		},
+		{
+			name:      "marked_value",
+			prepSQL:   "SELECT status FROM daily_run WHERE token = ?",
+			recParam:  "tok-rec-1",
+			liveParam: "tok-live-9",
+			recText:   "SELECT status FROM daily_run WHERE token = 'tok-rec-1'",
+			liveText:  "SELECT status FROM daily_run WHERE token = 'tok-live-9'",
+			marked:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, isText := range []bool{false, true} {
+			proto := "prepared"
+			if isText {
+				proto = "text"
+			}
+			for _, phase := range []string{"startup", "gap"} {
+				t.Run(tc.name+"_"+proto+"_"+phase, func(t *testing.T) {
+					mk := func(id string, rows uint64, ts time.Time) *models.Mock {
+						var m *models.Mock
+						if isText {
+							m = mkAutoLearnQueryMock(id, tc.recText, rows, ts)
+							m.Spec.Metadata["database"] = "shop"
+							if tc.marked {
+								m.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+							}
+						} else {
+							m = mkAutoLearnExecMockWithAuth(id, tc.prepSQL, []mysql.Parameter{
+								{Type: uint16(mysql.FieldTypeString), Value: tc.recParam},
+							}, rows, ts, "shop", "app")
+							if tc.marked {
+								m.Spec.ReqBodyNoise = map[string][]string{"body.params.0": {}}
+							}
+						}
+						m.TestModeInfo.Lifetime = models.LifetimePerTest
+						return m
+					}
+					tsBase := recBase
+					if phase == "gap" {
+						tsBase = w1End.Add(2 * time.Second)
+					}
+					r1 := mk("r1-"+tc.name, 1, tsBase.Add(1*time.Second))
+					r2 := mk("r2-"+tc.name, 2, tsBase.Add(2*time.Second))
+					r3 := mk("r3-"+tc.name, 3, tsBase.Add(3*time.Second))
+					all := []*models.Mock{r1, r2, r3}
+
+					mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+					mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "t1", Start: w1Start, End: w1End}})
+					mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+						for _, m := range all {
+							if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+								return nil
+							}
+						}
+						return nil
+					})
+					mm.SetMocksWithWindow(all, nil, models.BaseTime, w1End.Add(20*time.Second))
+					mm.ServeExactWorker([]string{r1.Name, r2.Name, r3.Name})
+					if phase == "gap" {
+						mm.ServeExactTest("t1", nil)
+						mm.ServeExactPool("gap1", nil)
+					} else {
+						mm.ServeExactPool("", nil)
+					}
+
+					var req mysql.Request
+					var dctx *wire.DecodeContext
+					if isText {
+						req, dctx = mkAutoLearnQueryLive(tc.liveText)
+						dctx.Database = "shop"
+					} else {
+						req, dctx = mkAutoLearnExecLiveWithAuth(1, tc.prepSQL, []mysql.Parameter{
+							{Type: uint16(mysql.FieldTypeString), Value: tc.liveParam},
+						}, "shop", "app")
+					}
+
+					for i, want := range []uint64{1, 2, 3, 3} {
+						resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
+						if err != nil || !ok || okRowsOf(resp) != want {
+							t.Fatalf("%s/%s/%s poll %d: want %d, got ok=%v rows=%d err=%v miss=%s", tc.name, proto, phase, i+1, want, ok, okRowsOf(resp), err, miss)
+						}
+					}
+					if phase == "startup" && !tc.marked {
+						// First call inside a test that did not record it gets r3 (READY), never r1.
+						mm.ServeExactBackground(models.RecordedWithS12Routing, nil, []string{r1.Name, r2.Name, r3.Name})
+						mm.ServeExactTest("t1", nil)
+						if respIn, okIn, missIn, errIn := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx); errIn != nil || !okIn || okRowsOf(respIn) != 3 {
+							t.Fatalf("%s/%s in-test after startup: want 3, got ok=%v rows=%d err=%v miss=%s", tc.name, proto, okIn, okRowsOf(respIn), errIn, missIn)
+						}
+					}
+				})
+			}
+		}
+	}
 }

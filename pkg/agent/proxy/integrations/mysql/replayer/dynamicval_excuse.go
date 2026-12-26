@@ -936,6 +936,7 @@ type mysqlDynamicNoticeState struct {
 	servedByCtx        map[string]*wire.DecodeContext
 	outsideServed      map[string]struct{}
 	outsideChangedUsed map[string]struct{}
+	workerInTestServed map[string]struct{}
 	outsideLastRead    map[[32]byte]*mysql.Response
 	readHighWater      map[[32]byte]mysqlReadHighWater
 	servedWrites       []*models.Mock
@@ -1030,6 +1031,7 @@ func (s *mysqlDynamicNoticeState) outsideStaleLocked(curEpoch, curGen uint64) bo
 func (s *mysqlDynamicNoticeState) clearOutsideLocked() {
 	s.outsideServed = nil
 	s.outsideChangedUsed = nil
+	s.workerInTestServed = nil
 	s.outsideLastRead = nil
 	s.readHighWater = nil
 	s.outsideEpoch = 0
@@ -1184,10 +1186,32 @@ func isMySQLOutsideMockUsed(mockDb integrations.MockMemDb, mockName string) bool
 	if integrations.IsOutsidePoolUsed(mockDb, mockName) || integrations.OutsideUsedBetween(mockDb, mockName) {
 		return true
 	}
-	// For ServeExactWorker recordings, the store's outside-pool markers are
-	// authoritative and are cleared by RestartExactKey without restaging.
+	// For ServeExactWorker recordings, the store's outside-pool markers plus
+	// in-test worker serves in this set are authoritative; RestartExactKey
+	// clears the store's outside markers without touching outside-only restarts.
 	if integrations.IsWorkerScopeMock(mockDb, mockName) {
-		return false
+		target := unwrapMySQLRootMockDb(mockDb)
+		if target == nil {
+			return false
+		}
+		v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+			return &mysqlDynamicNoticeState{}
+		})
+		if !ok {
+			return false
+		}
+		state, ok := v.(*mysqlDynamicNoticeState)
+		if !ok || state == nil {
+			return false
+		}
+		curEpoch, curGen := mysqlOutsideKeys(target)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.outsideStaleLocked(curEpoch, curGen) {
+			return false
+		}
+		_, inTest := state.workerInTestServed[mockName]
+		return inTest
 	}
 	if isMySQLMockServedInReplay(mockDb, mockName) {
 		return true
@@ -1555,6 +1579,50 @@ func lookupMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request
 	}
 	cp := *resp
 	return &cp
+}
+
+// noteMySQLWorkerInTestServed records that a ServeExactWorker recording
+// answered inside an open test so a following gap advances past it to the next
+// unused worker recording.
+func noteMySQLWorkerInTestServed(mockDb integrations.MockMemDb, mockName string) {
+	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
+		return
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return
+	}
+	setKey, _ := mysqlServedScopeKey(target)
+	curEpoch, curGen := mysqlOutsideKeys(target)
+	state.mu.Lock()
+	if state.outsideStaleLocked(curEpoch, curGen) {
+		state.clearOutsideLocked()
+	}
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.readHighWater) == 0 && len(state.workerInTestServed) == 0
+	if setKey != 0 {
+		state.setKey = setKey
+	}
+	state.recordOutsideKeysLocked(curEpoch, curGen)
+	if state.workerInTestServed == nil {
+		state.workerInTestServed = make(map[string]struct{}, 16)
+	}
+	if len(state.workerInTestServed) < maxMySQLReplayServedTracked {
+		state.workerInTestServed[mockName] = struct{}{}
+	}
+	state.mu.Unlock()
+	if needArm {
+		state.armWhenRestaged(target, setKey)
+	}
 }
 
 // noteMySQLReadHighWater records the newest recorded timestamp and response

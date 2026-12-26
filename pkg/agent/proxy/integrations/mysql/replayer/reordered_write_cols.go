@@ -5515,7 +5515,11 @@ func preferMySQLClockDistanceOverEqual(
 		if !matchedAlt {
 			continue
 		}
-		if !isMySQLMockServedInReplay(mockDb, m.Name) {
+		candUsed := isMySQLMockServedInReplay(mockDb, m.Name)
+		if !mysqlIsInOpenTest(mockDb) || (testsOwn != nil && !testsOwn(m)) {
+			candUsed = isMySQLOutsideUsedByEitherLedger(mockDb, m.Name)
+		}
+		if !candUsed {
 			if exactAlt {
 				if !probed {
 					noticeMySQLClockDistanceOnce(logger, mockDb, sqlLogShape(liveSQL))
@@ -5527,7 +5531,7 @@ func preferMySQLClockDistanceOverEqual(
 			}
 			continue
 		}
-		if !passedEq && eqServed && firstServedAlt == nil {
+		if !passedEq && eqServed && (firstServedAlt == nil || !m.Spec.ReqTimestampMock.Before(firstServedAlt.Spec.ReqTimestampMock)) {
 			firstServedAlt = m
 		}
 	}
@@ -5683,8 +5687,14 @@ func pickMySQLClockDistanceMockWithOutside(
 		}
 
 		var firstUnservedPeriod *models.Mock
-		var firstServedExact *models.Mock
-		var firstServedPeriod *models.Mock
+		var lastServedExact *models.Mock
+		var lastServedPeriod *models.Mock
+		isClockCandUsed := func(m *models.Mock) bool {
+			if allowOutside && (!wantOwn || testsOwn == nil) {
+				return isMySQLOutsideUsedByEitherLedger(mockDb, m.Name)
+			}
+			return isMySQLMockServedInReplay(mockDb, m.Name)
+		}
 		for i, m := range cands {
 			if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
 				return nil
@@ -5758,19 +5768,19 @@ func pickMySQLClockDistanceMockWithOutside(
 				}
 				if allOK && anyDiff {
 					if allExact {
-						if !isMySQLMockServedInReplay(mockDb, m.Name) {
+						if !isClockCandUsed(m) {
 							return m
 						}
-						if !isWrite && firstServedExact == nil {
-							firstServedExact = m
+						if !isWrite && (lastServedExact == nil || !m.Spec.ReqTimestampMock.Before(lastServedExact.Spec.ReqTimestampMock)) {
+							lastServedExact = m
 						}
 					} else {
-						if !isMySQLMockServedInReplay(mockDb, m.Name) {
+						if !isClockCandUsed(m) {
 							if firstUnservedPeriod == nil {
 								firstUnservedPeriod = m
 							}
-						} else if !isWrite && firstServedPeriod == nil {
-							firstServedPeriod = m
+						} else if !isWrite && (lastServedPeriod == nil || !m.Spec.ReqTimestampMock.Before(lastServedPeriod.Spec.ReqTimestampMock)) {
+							lastServedPeriod = m
 						}
 					}
 				}
@@ -5844,19 +5854,19 @@ func pickMySQLClockDistanceMockWithOutside(
 				}
 				if allOK && anyDiff {
 					if allExact {
-						if !isMySQLMockServedInReplay(mockDb, m.Name) {
+						if !isClockCandUsed(m) {
 							return m
 						}
-						if !isWrite && firstServedExact == nil {
-							firstServedExact = m
+						if !isWrite && (lastServedExact == nil || !m.Spec.ReqTimestampMock.Before(lastServedExact.Spec.ReqTimestampMock)) {
+							lastServedExact = m
 						}
 					} else {
-						if !isMySQLMockServedInReplay(mockDb, m.Name) {
+						if !isClockCandUsed(m) {
 							if firstUnservedPeriod == nil {
 								firstUnservedPeriod = m
 							}
-						} else if !isWrite && firstServedPeriod == nil {
-							firstServedPeriod = m
+						} else if !isWrite && (lastServedPeriod == nil || !m.Spec.ReqTimestampMock.Before(lastServedPeriod.Spec.ReqTimestampMock)) {
+							lastServedPeriod = m
 						}
 					}
 				}
@@ -5865,10 +5875,10 @@ func pickMySQLClockDistanceMockWithOutside(
 		if firstUnservedPeriod != nil {
 			return firstUnservedPeriod
 		}
-		if firstServedExact != nil {
-			return firstServedExact
+		if lastServedExact != nil {
+			return lastServedExact
 		}
-		return firstServedPeriod
+		return lastServedPeriod
 	}
 
 	if m := scanTier(true); m != nil {
