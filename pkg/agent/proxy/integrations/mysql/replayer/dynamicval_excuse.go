@@ -925,21 +925,60 @@ type mysqlReadHighWater struct {
 }
 
 type mysqlDynamicNoticeState struct {
-	mu                 sync.Mutex
-	setKey             uint64
-	outsideEpoch       uint64
-	outsideSetGen      uint64
-	scopeViewKey       uint64
-	seen               map[string]struct{}
-	overflowNotified   bool
-	served             map[string]struct{}
-	servedByCtx        map[string]*wire.DecodeContext
-	outsideServed      map[string]struct{}
-	outsideChangedUsed map[string]struct{}
-	workerInTestServed map[string]struct{}
-	outsideLastRead    map[[32]byte]*mysql.Response
-	readHighWater      map[[32]byte]mysqlReadHighWater
-	servedWrites       []*models.Mock
+	mu                  sync.Mutex
+	setKey              uint64
+	outsideEpoch        uint64
+	outsideSetGen       uint64
+	scopeViewKey        uint64
+	seen                map[string]struct{}
+	overflowNotified    bool
+	served              map[string]struct{}
+	servedByCtx         map[string]*wire.DecodeContext
+	outsideServed       map[string]struct{}
+	outsideChangedUsed  map[string]struct{}
+	workerInTestServed  map[string]struct{}
+	outsideLastRead     map[[32]byte]*mysql.Response
+	outsideWriteTakers  map[[32]byte]*mysql.Response
+	outsideWriteGapUsed map[[32]byte]mysqlOutsideGapID
+	readHighWater       map[[32]byte]mysqlReadHighWater
+	servedWrites        []*models.Mock
+}
+
+type mysqlOutsideGapID struct {
+	epoch    uint64
+	hasScope bool
+	scope    uint64
+	bounds   uint64
+	reads    uint64
+}
+
+func currentMySQLOutsideGapID(mockDb integrations.MockMemDb) (mysqlOutsideGapID, bool) {
+	if mockDb == nil {
+		return mysqlOutsideGapID{}, false
+	}
+	round := integrations.MarkCallRound(mockDb)
+	if !round.Read() || round.BeforeFirstTest() || round.Test() != "" {
+		return mysqlOutsideGapID{}, false
+	}
+	at, hasRound := round.Round()
+	if scope, hasScope := round.VariableScope(); hasScope && scope != 0 {
+		return mysqlOutsideGapID{
+			epoch:    at.Epoch,
+			hasScope: true,
+			scope:    scope,
+		}, true
+	}
+	if hasRound {
+		return mysqlOutsideGapID{
+			epoch:  at.Epoch,
+			bounds: at.Bounds,
+			reads:  round.Reads(),
+		}, true
+	}
+	return mysqlOutsideGapID{
+		epoch: round.Epoch(),
+		reads: round.Reads(),
+	}, true
 }
 
 func mysqlCrossZoneOffsetsDiffer(recAt, now time.Time) bool {
@@ -1033,6 +1072,8 @@ func (s *mysqlDynamicNoticeState) clearOutsideLocked() {
 	s.outsideChangedUsed = nil
 	s.workerInTestServed = nil
 	s.outsideLastRead = nil
+	s.outsideWriteTakers = nil
+	s.outsideWriteGapUsed = nil
 	s.readHighWater = nil
 	s.outsideEpoch = 0
 	s.outsideSetGen = 0
@@ -1115,7 +1156,7 @@ func (s *mysqlDynamicNoticeState) armWhenRestaged(mockDb integrations.MockMemDb,
 		if s.outsideStaleLocked(curEpoch, curGen) {
 			s.clearOutsideLocked()
 		}
-		keepArmed := sameSet || len(s.outsideServed) > 0 || len(s.outsideChangedUsed) > 0 || len(s.outsideLastRead) > 0 || len(s.readHighWater) > 0
+		keepArmed := sameSet || len(s.outsideServed) > 0 || len(s.outsideChangedUsed) > 0 || len(s.outsideLastRead) > 0 || len(s.outsideWriteTakers) > 0 || len(s.readHighWater) > 0
 		s.mu.Unlock()
 		if keepArmed && !inArm.Load() {
 			s.armWhenRestaged(target, curKey)
@@ -1179,17 +1220,43 @@ func isMySQLMockServedInReplay(mockDb integrations.MockMemDb, mockName string) b
 // outside a test during the current test set, checking both the store-level
 // outside-pool usage markers (which persist across test/gap transitions) and
 // MySQL's set-scoped outside-served record.
+func mysqlStoreOutsideUsed(mockDb integrations.MockMemDb, name string) bool {
+	if mockDb == nil || name == "" {
+		return false
+	}
+	if integrations.IsOutsidePoolUsed(mockDb, name) || integrations.OutsideUsedBetween(mockDb, name) {
+		return true
+	}
+	if root := unwrapMySQLRootMockDb(mockDb); root != nil {
+		return integrations.IsOutsidePoolUsed(root, name) || integrations.OutsideUsedBetween(root, name)
+	}
+	return false
+}
+
+func mysqlStoreIsWorkerScope(mockDb integrations.MockMemDb, name string) bool {
+	if mockDb == nil || name == "" {
+		return false
+	}
+	if integrations.IsWorkerScopeMock(mockDb, name) {
+		return true
+	}
+	if root := unwrapMySQLRootMockDb(mockDb); root != nil {
+		return integrations.IsWorkerScopeMock(root, name)
+	}
+	return false
+}
+
 func isMySQLOutsideMockUsed(mockDb integrations.MockMemDb, mockName string) bool {
 	if mockDb == nil || mockName == "" {
 		return false
 	}
-	if integrations.IsOutsidePoolUsed(mockDb, mockName) || integrations.OutsideUsedBetween(mockDb, mockName) {
+	if mysqlStoreOutsideUsed(mockDb, mockName) {
 		return true
 	}
 	// For ServeExactWorker recordings, the store's outside-pool markers plus
 	// in-test worker serves in this set are authoritative; RestartExactKey
 	// clears the store's outside markers without touching outside-only restarts.
-	if integrations.IsWorkerScopeMock(mockDb, mockName) {
+	if mysqlStoreIsWorkerScope(mockDb, mockName) {
 		target := unwrapMySQLRootMockDb(mockDb)
 		if target == nil {
 			return false
@@ -1246,7 +1313,7 @@ func claimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) bool 
 	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
 		return true
 	}
-	if integrations.IsOutsidePoolUsed(mockDb, mockName) || integrations.OutsideUsedBetween(mockDb, mockName) {
+	if mysqlStoreOutsideUsed(mockDb, mockName) {
 		return false
 	}
 	target := unwrapMySQLRootMockDb(mockDb)
@@ -1354,7 +1421,7 @@ func claimMySQLOutsideChangedMock(mockDb integrations.MockMemDb, mockName string
 	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
 		return true
 	}
-	if integrations.IsOutsidePoolUsed(mockDb, mockName) || integrations.OutsideUsedBetween(mockDb, mockName) {
+	if mysqlStoreOutsideUsed(mockDb, mockName) {
 		return false
 	}
 	target := unwrapMySQLRootMockDb(mockDb)
@@ -1581,6 +1648,117 @@ func lookupMySQLOutsideLastRead(mockDb integrations.MockMemDb, req mysql.Request
 	return &cp
 }
 
+// noteMySQLOutsideWriteTaker records the last outside write response served
+// for this live caller (clock-date/time slots normalized, non-clock values
+// verbatim) so the same live caller may repeat its already-taken outside write
+// at most once per gap between tests while a different caller stays refused.
+func noteMySQLOutsideWriteTaker(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, resp *mysql.Response) {
+	if mockDb == nil || resp == nil || req.Header == nil || isProbeMockDb(mockDb) {
+		return
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	key, keyOK := mysqlOutsideWriteCallerKey(req, decodeCtx, liveDB, liveUser)
+	if !keyOK {
+		return
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return
+	}
+	cp := *resp
+	setKey, _ := mysqlServedScopeKey(target)
+	curEpoch, curGen := mysqlOutsideKeys(target)
+	gapID, inGap := currentMySQLOutsideGapID(mockDb)
+	state.mu.Lock()
+	if state.outsideStaleLocked(curEpoch, curGen) {
+		state.clearOutsideLocked()
+	}
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0 && len(state.outsideChangedUsed) == 0 && len(state.outsideLastRead) == 0 && len(state.outsideWriteTakers) == 0 && len(state.outsideWriteGapUsed) == 0 && len(state.readHighWater) == 0
+	if setKey != 0 {
+		state.setKey = setKey
+	}
+	state.recordOutsideKeysLocked(curEpoch, curGen)
+	if state.outsideWriteTakers == nil {
+		state.outsideWriteTakers = make(map[[32]byte]*mysql.Response, 16)
+	}
+	if _, exists := state.outsideWriteTakers[key]; exists || len(state.outsideWriteTakers) < maxMySQLReplayServedTracked {
+		state.outsideWriteTakers[key] = &cp
+		if inGap {
+			if state.outsideWriteGapUsed == nil {
+				state.outsideWriteGapUsed = make(map[[32]byte]mysqlOutsideGapID, 16)
+			}
+			state.outsideWriteGapUsed[key] = gapID
+		}
+	}
+	state.mu.Unlock()
+	if needArm {
+		state.armWhenRestaged(target, setKey)
+	}
+}
+
+// lookupMySQLOutsideWriteGapRepeat returns the previously served outside write
+// response for this exact live caller at most once per gap after the first
+// test (!isMySQLAtAppStart). It never answers at app start (before the first
+// test), never answers a second time in the same gap, and never records or
+// consumes gap state for a refused caller that did not take the write.
+func lookupMySQLOutsideWriteGapRepeat(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) *mysql.Response {
+	if mockDb == nil || req.Header == nil || !integrations.ExactServing(mockDb) || isMySQLAtAppStart(mockDb) || integrations.MockReplaySession(mockDb) {
+		return nil
+	}
+	gapID, inGap := currentMySQLOutsideGapID(mockDb)
+	if !inGap {
+		return nil
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	key, keyOK := mysqlOutsideWriteCallerKey(req, decodeCtx, liveDB, liveUser)
+	if !keyOK {
+		return nil
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return nil
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return nil
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return nil
+	}
+	curEpoch, curGen := mysqlOutsideKeys(target)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.outsideStaleLocked(curEpoch, curGen) {
+		return nil
+	}
+	resp := state.outsideWriteTakers[key]
+	if resp == nil {
+		return nil
+	}
+	if prevGap, used := state.outsideWriteGapUsed[key]; used && prevGap == gapID {
+		return nil
+	}
+	if state.outsideWriteGapUsed == nil {
+		state.outsideWriteGapUsed = make(map[[32]byte]mysqlOutsideGapID, 16)
+	}
+	state.outsideWriteGapUsed[key] = gapID
+	cp := *resp
+	return &cp
+}
+
 // noteMySQLWorkerInTestServed records that a ServeExactWorker recording
 // answered inside an open test so a following gap advances past it to the next
 // unused worker recording.
@@ -1742,8 +1920,7 @@ func lookupMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, 
 	// restaging the set; drop stale pre-restart outside high-water entries.
 	if entry.fromOutside && entry.mockName != "" &&
 		integrations.OutsideTestView(mockDb) &&
-		!integrations.IsOutsidePoolUsed(mockDb, entry.mockName) &&
-		!integrations.OutsideUsedBetween(mockDb, entry.mockName) {
+		!mysqlStoreOutsideUsed(mockDb, entry.mockName) {
 		return time.Time{}, nil, false, false
 	}
 	return entry.reqAt, respCopy, entry.fromOutside, true
@@ -2157,18 +2334,105 @@ func noticeMySQLUserDiffOnce(logger *zap.Logger, mockDb integrations.MockMemDb, 
 
 // mysqlUnclearTracker tracks whether every VerdictUnclear leaf evaluated for a
 // candidate came exclusively from dynamicval.KindMeasured fields, plus how
-// many differing date/time leaves satisfied dynamicval.SameClockDistance.
+// many differing date/time leaves satisfied dynamicval.SameClockDistance, and
+// whether any differing leaf matched a non-clock app-minted identifier kind.
 type mysqlUnclearTracker struct {
 	sawMeasured              bool
 	sawNonMeasured           bool
 	sawShortUnrecognizedCode bool
+	sawClockAppMinted        bool
+	sawNonClockAppMinted     bool
+	nonClockAppMintedKind    dynamicval.Kind
 	diffLeaves               int
 	unclearLeaves            int
+	markedNoiseUnclear       int
 	sameClockDates           int
 	strictClockDates         int
 	samePeriodDates          int
 	sameMonthDates           int
 	sameWeekDates            int
+}
+
+func (t *mysqlUnclearTracker) noteAppMinted(kind dynamicval.Kind) {
+	if t == nil {
+		return
+	}
+	if kind == dynamicval.KindTimestamp {
+		t.sawClockAppMinted = true
+		return
+	}
+	t.sawNonClockAppMinted = true
+	if t.nonClockAppMintedKind == dynamicval.KindNone {
+		if kind != dynamicval.KindNone {
+			t.nonClockAppMintedKind = kind
+		} else {
+			t.nonClockAppMintedKind = dynamicval.KindID
+		}
+	}
+}
+
+// outsideGuardKind returns the dynamicval.Kind to pass to
+// integrations.AllowOutsideRecordingChangedValueWithKind: a non-clock
+// app-minted identifier kind whenever any differing leaf was one (even if a
+// timestamp also moved), dynamicval.KindTimestamp when differing app-minted
+// leaves were proven clock/date/period/timezone timestamps, and
+// dynamicval.KindNone otherwise.
+func (t *mysqlUnclearTracker) outsideGuardKind() dynamicval.Kind {
+	if t == nil {
+		return dynamicval.KindNone
+	}
+	if t.sawNonClockAppMinted {
+		if t.nonClockAppMintedKind != dynamicval.KindNone {
+			return t.nonClockAppMintedKind
+		}
+		return dynamicval.KindID
+	}
+	if t.sawClockAppMinted || (t.unclearLeaves == 0 && (t.strictClockDates > 0 || t.sameMonthDates > 0 || t.sameWeekDates > 0)) {
+		return dynamicval.KindTimestamp
+	}
+	return dynamicval.KindNone
+}
+
+func mysqlMockResponseCarriesRows(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	for i := range m.Spec.MySQLResponses {
+		switch m.Spec.MySQLResponses[i].Message.(type) {
+		case *mysql.TextResultSet, *mysql.BinaryProtocolResultSet:
+			return true
+		}
+	}
+	return false
+}
+
+// mysqlOutsideChangedAllowed gates a candidate recording with changed request
+// values through integrations.AllowOutsideRecordingChangedValueWithKind and,
+// for non-timestamp app-minted reads before the first test, through the
+// unused-only rule of integrations.AllowSingleRecordedOutsideValue.
+func mysqlOutsideChangedAllowed(
+	mockDb integrations.MockMemDb,
+	m *models.Mock,
+	verdict dynamicval.Verdict,
+	kind dynamicval.Kind,
+	markedNoise bool,
+	isWrite bool,
+	writePolicy ...integrations.OutsideRecordingWritePolicy,
+) bool {
+	effectiveWrite := isWrite && !mysqlMockResponseCarriesRows(m)
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(mockDb, m, verdict, kind, markedNoise, effectiveWrite, writePolicy...) {
+		return false
+	}
+	if !effectiveWrite && !markedNoise && verdict == dynamicval.VerdictAppMinted &&
+		kind != dynamicval.KindTimestamp && m != nil &&
+		integrations.IsOutsideEveryTestRecording(mockDb, m) {
+		if !integrations.AllowSingleRecordedOutsideValue(mockDb, m) ||
+			isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) ||
+			isMySQLMockServedInReplay(mockDb, m.Name) {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *mysqlUnclearTracker) note(v dynamicval.Verdict, kind dynamicval.Kind) {
@@ -2440,6 +2704,14 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 			tracker.noteSameClockDate()
 			return dynamicval.VerdictAppMinted, ""
 		}
+		if v == dynamicval.VerdictAppMinted {
+			if reason == "rounded_time_bucket" {
+				tracker.noteSameClockDate()
+			} else {
+				tracker.noteAppMinted(dynamicval.KindID)
+			}
+			return v, reason
+		}
 		tracker.note(v, dynamicval.KindNone)
 		return v, reason
 	}
@@ -2469,6 +2741,7 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 	}
 	if v == dynamicval.VerdictAppMinted {
 		if mysqlValueLooksLikeClockDateOrTime(recVal) && mysqlValueLooksLikeClockDateOrTime(liveVal) {
+			tracker.noteAppMinted(dynamicval.KindTimestamp)
 			if mysqlNearClockExactDistance(recVal, liveVal, opts) {
 				tracker.noteSameClockDate()
 			} else if pk := mysqlSamePeriodKind(recVal, liveVal, opts.RecordedAt, opts.Now); pk != mysqlPeriodNone {
@@ -2482,7 +2755,10 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 				tracker.unclearLeaves++
 			}
 		} else if kind == dynamicval.KindTimestamp {
+			tracker.noteAppMinted(dynamicval.KindTimestamp)
 			tracker.noteSameClockDate()
+		} else {
+			tracker.noteAppMinted(kind)
 		}
 		return v, reason
 	}

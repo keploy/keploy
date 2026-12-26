@@ -38,6 +38,10 @@ func (s *scaleGuardMockDb) RecordedSetGen() uint64 {
 	return s.gen
 }
 
+func (s *scaleGuardMockDb) BeforeFirstTest() bool                         { return true }
+func (s *scaleGuardMockDb) OutsideTestView() (bool, bool)                 { return true, true }
+func (s *scaleGuardMockDb) IsOutsideEveryTestRecording(*models.Mock) bool { return true }
+
 func (s *scaleGuardMockDb) setGen(g uint64) {
 	s.mu.Lock()
 	s.gen = g

@@ -2680,7 +2680,6 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 	if !ok {
 		return false, false
 	}
-	lu := loadMySQLSetExactLookup(mockDb)
 	liveDB, _ := mysqlLiveDBAndUser(decodeCtx)
 	liveDB = strings.ToLower(strings.TrimSpace(liveDB))
 	reqSQL := ""
@@ -2694,8 +2693,80 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 			reqSQL = decodeCtx.StmtIDToQuery[ep.StatementID]
 		}
 	}
-	if liveDB != "" && mysqlSetHasRecordedDB(mockDb, liveDB) && !mysqlSQLAllTablesSchemaQualified(reqSQL) {
-		dbKey, dOK := mysqlCommandKey(req, decodeCtx, liveDB, "")
+	checkDB := liveDB != "" && mysqlSetHasRecordedDB(mockDb, liveDB) && !mysqlSQLAllTablesSchemaQualified(reqSQL)
+	var dbKey [32]byte
+	var dOK bool
+	if checkDB {
+		dbKey, dOK = mysqlCommandKey(req, decodeCtx, liveDB, "")
+	}
+
+	// Fast keyed path: look up ONLY the recorded mocks matching this live
+	// statement's request key instead of decoding the entire set into RAM.
+	if reqKeys, _ := mysqlColdCacheRequestKeys(req, decodeCtx); len(reqKeys) > 0 {
+		var keyedAny, keyedNoTest bool
+		checkOne := func(m *models.Mock) {
+			if m == nil || m.Kind != models.MySQL || mysqlMockAllRecordedParamsNull(m) {
+				return
+			}
+			rk, rOK := mysqlRecordedCallKey(m)
+			if !rOK {
+				return
+			}
+			if checkDB {
+				recDB, _ := mysqlRecordedDBAndUserWithConn(mockDb, m, false)
+				recDB = strings.ToLower(strings.TrimSpace(recDB))
+				if recDB != "" {
+					if !dOK {
+						return
+					}
+					rkd, ok2 := mysqlCommandKey(m.Spec.MySQLRequests[0], nil, recDB, "")
+					if !ok2 || rkd != dbKey {
+						return
+					}
+				} else if rk != noDBKey {
+					return
+				}
+			} else if rk != noDBKey {
+				return
+			}
+			keyedAny = true
+			if mysqlMockBelongsToNoTestSetWide(mockDb, m) {
+				keyedNoTest = true
+			}
+		}
+		usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, reqKeys, func(_ string, load func() (*models.Mock, error)) bool {
+			if m, lerr := load(); lerr == nil && m != nil {
+				checkOne(m)
+			}
+			return !keyedAny || !keyedNoTest
+		})
+		if usedIdx && keyErr == nil {
+			if !keyedAny || !keyedNoTest {
+				if sr, ok := mockDb.(integrations.StagedReader); ok {
+					for _, m := range sr.StagedMocks() {
+						checkOne(m)
+						if keyedAny && keyedNoTest {
+							break
+						}
+					}
+				}
+			}
+			if !keyedAny || !keyedNoTest {
+				if cr, ok := mockDb.(integrations.ExactConsumedReader); ok {
+					for _, m := range cr.ConsumedTestMocks() {
+						checkOne(m)
+						if keyedAny && keyedNoTest {
+							break
+						}
+					}
+				}
+			}
+			return keyedAny, keyedNoTest
+		}
+	}
+
+	lu := loadMySQLSetExactLookup(mockDb)
+	if checkDB {
 		if dOK {
 			if _, hit := lu.dbKeys[dbKey]; hit {
 				anyMatch = true

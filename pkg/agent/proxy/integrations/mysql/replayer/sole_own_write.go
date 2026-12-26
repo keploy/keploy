@@ -559,6 +559,75 @@ func loadMySQLSolePeerRows(mockDb integrations.MockMemDb) map[mysqlWriteShapeKey
 	return byShape
 }
 
+func loadMySQLSolePeerRowsForShape(mockDb integrations.MockMemDb, shapeKey mysqlWriteShapeKey) ([]mysqlSoleSlotRow, bool) {
+	if mockDb == nil || shapeKey.reqType != comStmtExecute || shapeKey.shape == "" {
+		return nil, false
+	}
+	keys := []string{keyExecute + shapeKey.shape, keyExecute + "<unnamed>"}
+	var rows []mysqlSoleSlotRow
+	seen := make(map[string]struct{}, 16)
+	addMock := func(m *models.Mock) {
+		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
+			return
+		}
+		if m.Name != "" {
+			if _, dup := seen[m.Name]; dup {
+				return
+			}
+			seen[m.Name] = struct{}{}
+		}
+		r0 := m.Spec.MySQLRequests[0]
+		if r0.Header == nil || r0.Header.Type != comStmtExecute {
+			return
+		}
+		ep, ok := r0.Message.(*mysql.StmtExecutePacket)
+		if !ok || ep == nil || len(ep.Parameters) == 0 || mysqlExecAllRecordedParamsNull(ep) {
+			return
+		}
+		q := r0.StoredQuery()
+		if q == "" {
+			return
+		}
+		id := sqlStatementIdentity(q)
+		if id == "" || readsQueryAttributes(id) || foldKey(id) != shapeKey.shape {
+			return
+		}
+		nParams := len(ep.Parameters)
+		if ep.ParameterCount > 0 && ep.ParameterCount < nParams {
+			nParams = ep.ParameterCount
+		}
+		slots := make([]string, nParams)
+		for i := 0; i < nParams; i++ {
+			txt, sOK := rawMySQLParamScalarText(ep.Parameters[i].Value)
+			if !sOK {
+				return
+			}
+			slots[i] = txt
+		}
+		rows = append(rows, mysqlSoleSlotRow{mockName: m.Name, slots: slots})
+	}
+	usedIdx, err := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, keys, func(_ string, load func() (*models.Mock, error)) bool {
+		if m, lerr := load(); lerr == nil && m != nil {
+			addMock(m)
+		}
+		return true
+	})
+	if !usedIdx || err != nil {
+		return nil, false
+	}
+	if sr, ok := mockDb.(integrations.StagedReader); ok {
+		for _, m := range sr.StagedMocks() {
+			addMock(m)
+		}
+	}
+	if cr, ok := mockDb.(integrations.ExactConsumedReader); ok {
+		for _, m := range cr.ConsumedTestMocks() {
+			addMock(m)
+		}
+	}
+	return rows, true
+}
+
 func mysqlSetHasPeerDiffOnlyAtSlot(
 	mockDb integrations.MockMemDb,
 	shapeKey mysqlWriteShapeKey,
@@ -570,8 +639,11 @@ func mysqlSetHasPeerDiffOnlyAtSlot(
 	if mockDb == nil || len(candSlots) == 0 || diffIdx < 0 || diffIdx >= len(candSlots) {
 		return false
 	}
-	byShape := loadMySQLSolePeerRows(mockDb)
-	rows := byShape[shapeKey]
+	rows, keyedOK := loadMySQLSolePeerRowsForShape(mockDb, shapeKey)
+	if !keyedOK {
+		byShape := loadMySQLSolePeerRows(mockDb)
+		rows = byShape[shapeKey]
+	}
 	for i := range rows {
 		row := &rows[i]
 		if row.mockName != "" && row.mockName == candName {
@@ -963,7 +1035,7 @@ func mysqlSoleWriteValueKnownFromOrigin(
 					return false
 				}
 				if inbound.FromOutside(v) || inbound.HasOutsideWordOrPhrase(v) ||
-					inbound.HasAnyInboundFieldValue(v) || inbound.Contains(v) {
+					inbound.Contains(v) {
 					return true
 				}
 				if colName != "" && inbound.HasInboundFieldValue(colName, v) {
@@ -971,7 +1043,7 @@ func mysqlSoleWriteValueKnownFromOrigin(
 				}
 				if low := strings.ToLower(v); low != v {
 					if inbound.FromOutside(low) || inbound.HasOutsideWordOrPhrase(low) ||
-						inbound.HasAnyInboundFieldValue(low) || inbound.Contains(low) {
+						inbound.Contains(low) {
 						return true
 					}
 					if colName != "" && inbound.HasInboundFieldValue(colName, low) {

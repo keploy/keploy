@@ -5,6 +5,7 @@ import (
 	"context"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,10 +13,12 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
+	"vitess.io/vitess/go/vt/sqlparser"
 )
 
 // mysqlExactMatching reports whether strict exact matching is armed for db.
@@ -66,6 +69,12 @@ type mysqlOutsideSnapshot struct {
 	byExec      mysqlBucketIndex
 	execStmts   []string
 	unnamedExec bool
+
+	shapeOnce   sync.Once
+	queryShapes *mysqlOutsideQueryShapeIndex
+
+	redactedOnce   sync.Once
+	cachedRedacted redactedPlaces
 }
 
 func mysqlOutsideOrderLess(a, b *models.Mock) bool {
@@ -369,6 +378,670 @@ func (s *mysqlOutsideSnapshot) lookup(kind mysqlOutsideIdxKind, key string, _ *m
 	}
 }
 
+var mysqlDisableOutsideShapeIndex atomic.Bool
+
+// SetDisableOutsideShapeIndexForTest toggles the outside-of-test query shape
+// index on or off so tests can compare indexed and unindexed matching side by
+// side on identical requests and pools.
+func SetDisableOutsideShapeIndexForTest(disable bool) {
+	mysqlDisableOutsideShapeIndex.Store(disable)
+}
+
+type mysqlOutsideQueryShapeDBSlot struct {
+	firstVal string
+	multi    bool
+}
+
+type mysqlOutsideQueryShapeBucket struct {
+	template   string
+	sampleSQL  string
+	sampleMock *models.Mock
+	mocks      []*models.Mock
+	litCount   int
+
+	hasNoise                bool
+	allNoAttributes         bool
+	uniformRawSlot0         bool
+	prefix0                 string
+	suffix0                 string
+	slot0AllPlainNonDateInt bool
+	allDBsMultiValSlot0     bool
+	multiValSlot0ByDB       map[string]bool
+	dbSlotTracker           map[string]*mysqlOutsideQueryShapeDBSlot
+}
+
+type mysqlOutsideQueryShapeIndex struct {
+	byTemplate         map[string]*mysqlOutsideQueryShapeBucket
+	byMask             map[string][]*mysqlOutsideQueryShapeBucket
+	byTableAgnostic    map[string][]*mysqlOutsideQueryShapeBucket
+	byReorderKey       map[string][]*models.Mock
+	buckets            []*mysqlOutsideQueryShapeBucket
+	unparsed           []*models.Mock
+	hasWholeQueryNoise bool
+	cmdMySQLCount      int
+}
+
+// fastMaskAndExtractLiterals performs a single pass identical to
+// maskSQLLiterals while also recording each masked literal's raw slice bounds.
+func fastMaskAndExtractLiterals(sql string) (masked string, litStarts, litEnds []int, hasComment bool) {
+	var b strings.Builder
+	b.Grow(len(sql))
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		switch {
+		case c == '`':
+			j := scanQuoted(sql, i, '`')
+			b.WriteString(sql[i:j])
+			i = j
+		case c == '"':
+			j := scanQuoted(sql, i, '"')
+			if j >= i+2 && sql[j-1] == '"' && precededBySQLKeywordFold(sql[:i], "INFILE") {
+				litStarts = append(litStarts, i)
+				litEnds = append(litEnds, j)
+				b.WriteString("?s")
+				i = j
+				continue
+			}
+			b.WriteString(sql[i:j])
+			i = j
+		case c == '\'':
+			j := scanQuoted(sql, i, c)
+			litStarts = append(litStarts, i)
+			litEnds = append(litEnds, j)
+			b.WriteString("?s")
+			i = j
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			hasComment = true
+			if closeAt := strings.Index(sql[i+2:], "*/"); closeAt >= 0 {
+				end := i + 2 + closeAt + 2
+				b.WriteString(sql[i:end])
+				i = end
+				continue
+			}
+			b.WriteString(sql[i:])
+			i = len(sql)
+		case isSignedNumericLiteralStart(sql, i):
+			j := scanSignedNumericLiteral(sql, i)
+			if j < len(sql) && isIdentByte(sql[j]) {
+				b.WriteByte(c)
+				i++
+				continue
+			}
+			litStarts = append(litStarts, i)
+			litEnds = append(litEnds, j)
+			b.WriteString("?n")
+			i = j
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String(), litStarts, litEnds, hasComment
+}
+
+// tableAgnosticTemplateKey replaces every table name in a Vitess queryShape
+// template with a positional sentinel (matching extractSQLDifferingTablePairs)
+// while keeping database qualifiers, columns, joins, clauses, and literal
+// placeholders intact.
+func tableAgnosticTemplateKey(template string) (key string) {
+	if template == "" {
+		return ""
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			key = ""
+		}
+	}()
+	p := getReadOnlyParser()
+	if p == nil {
+		return ""
+	}
+	stmt, err := p.Parse(template)
+	if err != nil {
+		return ""
+	}
+	tableCount := 0
+	rewritten := sqlparser.Rewrite(stmt, func(cursor *sqlparser.Cursor) bool {
+		switch tn := cursor.Node().(type) {
+		case sqlparser.TableName:
+			if !tn.Name.IsEmpty() {
+				repl := tn
+				if !repl.Qualifier.IsEmpty() {
+					repl.Qualifier = sqlparser.NewIdentifierCS(strings.ToLower(repl.Qualifier.String()))
+				}
+				repl.Name = sqlparser.NewIdentifierCS("__keploy_dyn_tbl_" + strconv.Itoa(tableCount))
+				tableCount++
+				cursor.Replace(repl)
+			}
+		case *sqlparser.TableName:
+			if tn != nil && !tn.Name.IsEmpty() {
+				repl := *tn
+				if !repl.Qualifier.IsEmpty() {
+					repl.Qualifier = sqlparser.NewIdentifierCS(strings.ToLower(repl.Qualifier.String()))
+				}
+				repl.Name = sqlparser.NewIdentifierCS("__keploy_dyn_tbl_" + strconv.Itoa(tableCount))
+				tableCount++
+				cursor.Replace(&repl)
+			}
+		}
+		return true
+	}, nil)
+	if tableCount == 0 {
+		return ""
+	}
+	return sqlparser.String(rewritten)
+}
+
+// mysqlReorderIndexKey returns the (verb, primary-table) index key when sql
+// satisfies the pre-conditions of sqlCouldDifferInReorderedWriteCols.
+func mysqlReorderIndexKey(sql string) string {
+	if sql == "" {
+		return ""
+	}
+	v := firstASCIIWordUpper(sql)
+	switch v {
+	case "UPDATE":
+		if strings.IndexByte(sql, ',') < 0 && !hasWhereAnd(sql) {
+			return ""
+		}
+	case "SELECT", "DELETE", "WITH":
+		if !hasWhereAnd(sql) {
+			return ""
+		}
+	case "INSERT", "REPLACE":
+		if strings.IndexByte(sql, ',') < 0 || strings.IndexByte(sql, '(') < 0 {
+			return ""
+		}
+	default:
+		return ""
+	}
+	tbl := stripSQLTableName(firstSQLTableToken(sql))
+	if tbl == "" {
+		return ""
+	}
+	return v + "\x00" + strings.ToLower(tbl)
+}
+
+func mockHasWholeQueryNoise(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	if len(m.Noise) > 0 {
+		return true
+	}
+	for k := range m.Spec.ReqBodyNoise {
+		if k == "body.query" || k == "body.query.template" || k == "query" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *mysqlOutsideSnapshot) ensureQueryShapes() *mysqlOutsideQueryShapeIndex {
+	if s == nil {
+		return nil
+	}
+	s.shapeOnce.Do(func() {
+		idx := &mysqlOutsideQueryShapeIndex{
+			byTemplate:      make(map[string]*mysqlOutsideQueryShapeBucket, 16),
+			byMask:          make(map[string][]*mysqlOutsideQueryShapeBucket, 16),
+			byTableAgnostic: make(map[string][]*mysqlOutsideQueryShapeBucket, 16),
+			byReorderKey:    make(map[string][]*models.Mock, 8),
+		}
+		type rawMaskProto struct {
+			shape       *queryShape
+			exactLitsOK bool
+		}
+		maskProtos := make(map[string]*rawMaskProto, 32)
+		maskBucketSeen := make(map[string]map[*mysqlOutsideQueryShapeBucket]struct{}, 32)
+		tableBucketSeen := make(map[string]map[*mysqlOutsideQueryShapeBucket]struct{}, 32)
+
+		registerBucket := func(tpl, sampleSQL string, sampleMock *models.Mock, litCount int, rawMask string) *mysqlOutsideQueryShapeBucket {
+			b := idx.byTemplate[tpl]
+			if b == nil {
+				b = &mysqlOutsideQueryShapeBucket{
+					template:                tpl,
+					sampleSQL:               sampleSQL,
+					sampleMock:              sampleMock,
+					litCount:                litCount,
+					allNoAttributes:         true,
+					slot0AllPlainNonDateInt: litCount == 1,
+					dbSlotTracker:           make(map[string]*mysqlOutsideQueryShapeDBSlot, 2),
+				}
+				idx.byTemplate[tpl] = b
+				idx.buckets = append(idx.buckets, b)
+				if taKey := tableAgnosticTemplateKey(tpl); taKey != "" {
+					seen := tableBucketSeen[taKey]
+					if seen == nil {
+						seen = make(map[*mysqlOutsideQueryShapeBucket]struct{}, 2)
+						tableBucketSeen[taKey] = seen
+					}
+					if _, dup := seen[b]; !dup {
+						seen[b] = struct{}{}
+						idx.byTableAgnostic[taKey] = append(idx.byTableAgnostic[taKey], b)
+					}
+				}
+			}
+			if rawMask != "" {
+				seen := maskBucketSeen[rawMask]
+				if seen == nil {
+					seen = make(map[*mysqlOutsideQueryShapeBucket]struct{}, 2)
+					maskBucketSeen[rawMask] = seen
+				}
+				if _, dup := seen[b]; !dup {
+					seen[b] = struct{}{}
+					idx.byMask[rawMask] = append(idx.byMask[rawMask], b)
+				}
+			}
+			return b
+		}
+
+		for _, m := range s.rawPool {
+			if m == nil || m.Kind != models.MySQL {
+				continue
+			}
+			if !skippedAtCommandPhase(m) {
+				idx.cmdMySQLCount++
+			}
+			if mockHasWholeQueryNoise(m) {
+				idx.hasWholeQueryNoise = true
+			}
+			var qPacket *mysql.QueryPacket
+			qCount := 0
+			for i := range m.Spec.MySQLRequests {
+				r := &m.Spec.MySQLRequests[i]
+				if r.Header == nil || r.Header.Type != comQuery {
+					continue
+				}
+				if qp, ok := r.Message.(*mysql.QueryPacket); ok && qp != nil {
+					if qCount == 0 {
+						qPacket = qp
+					}
+					qCount++
+				}
+			}
+			if qCount == 0 {
+				continue
+			}
+			if qCount > 1 || legacyRecordedQuery(qPacket) {
+				idx.unparsed = append(idx.unparsed, m)
+				continue
+			}
+			recSQL := qPacket.Query
+			recID := fastSQLStatementIdentity(recSQL)
+			if recID == "" {
+				idx.unparsed = append(idx.unparsed, m)
+				continue
+			}
+			if rk := mysqlReorderIndexKey(recID); rk != "" {
+				idx.byReorderKey[rk] = append(idx.byReorderKey[rk], m)
+			}
+			rawMask, litStarts, litEnds, hasComment := fastMaskAndExtractLiterals(recID)
+			proto, seenProto := maskProtos[rawMask]
+			var shape *queryShape
+			var fastLit0 string
+			var fastLit0Valid bool
+			if !seenProto {
+				shape = extractQueryShape(recSQL)
+				exactOK := false
+				if shape != nil && shape.ok && !hasComment && len(litStarts) == len(shape.literals) {
+					exactOK = true
+					for k := range litStarts {
+						if unquoteSQLLiteral(recID[litStarts[k]:litEnds[k]]) != unquoteSQLLiteral(shape.literals[k]) {
+							exactOK = false
+							break
+						}
+					}
+				}
+				proto = &rawMaskProto{shape: shape, exactLitsOK: exactOK}
+				maskProtos[rawMask] = proto
+				if exactOK && len(litStarts) == 1 {
+					fastLit0 = unquoteSQLLiteral(recID[litStarts[0]:litEnds[0]])
+					fastLit0Valid = true
+				}
+			} else if proto.exactLitsOK && !hasComment && proto.shape != nil && proto.shape.ok && len(litStarts) == len(proto.shape.literals) {
+				shape = proto.shape
+				if len(litStarts) == 1 {
+					fastLit0 = unquoteSQLLiteral(recID[litStarts[0]:litEnds[0]])
+					fastLit0Valid = true
+				}
+			} else {
+				shape = extractQueryShape(recSQL)
+			}
+			if shape == nil || !shape.ok {
+				idx.unparsed = append(idx.unparsed, m)
+				continue
+			}
+			b := registerBucket(shape.template, recID, m, len(shape.literals), rawMask)
+			firstInBucket := len(b.mocks) == 0
+			b.mocks = append(b.mocks, m)
+			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+				b.hasNoise = true
+			}
+			if len(qPacket.Parameters) > 0 {
+				b.allNoAttributes = false
+			}
+			if b.litCount == 1 {
+				var lit0 string
+				if fastLit0Valid {
+					lit0 = fastLit0
+				} else if len(shape.literals) == 1 {
+					lit0 = unquoteSQLLiteral(shape.literals[0])
+				}
+				if b.slot0AllPlainNonDateInt && !isMySQLPlainNonDateInt(lit0) {
+					b.slot0AllPlainNonDateInt = false
+				}
+				if firstInBucket {
+					if fastLit0Valid && !hasComment && len(litStarts) == 1 {
+						b.uniformRawSlot0 = true
+						b.prefix0 = recID[:litStarts[0]]
+						b.suffix0 = recID[litEnds[0]:]
+					}
+				} else if b.uniformRawSlot0 {
+					if !fastLit0Valid || hasComment || len(litStarts) != 1 ||
+						!strings.HasPrefix(recID, b.prefix0) ||
+						!strings.HasSuffix(recID, b.suffix0) ||
+						len(recID) < len(b.prefix0)+len(b.suffix0) {
+						b.uniformRawSlot0 = false
+					}
+				}
+				dbKey := strings.ToLower(strings.TrimSpace(m.Spec.Metadata["database"]))
+				tr := b.dbSlotTracker[dbKey]
+				if tr == nil {
+					b.dbSlotTracker[dbKey] = &mysqlOutsideQueryShapeDBSlot{firstVal: lit0}
+				} else if !tr.multi && tr.firstVal != lit0 {
+					tr.multi = true
+				}
+			}
+		}
+
+		// Finalize bucket ordering (ascending recorded order, independent of
+		// live used/login/test state) and per-DB multi-value flags.
+		for _, b := range idx.buckets {
+			if s.sortBuckets && len(b.mocks) > 1 {
+				b.mocks = sortMySQLOutsideBucket(b.mocks, nil)
+				b.sampleMock = b.mocks[0]
+				if q := queryMockSQL(b.sampleMock); q != "" {
+					b.sampleSQL = fastSQLStatementIdentity(q)
+				}
+			}
+			if b.litCount == 1 && len(b.dbSlotTracker) > 0 {
+				allMulti := true
+				b.multiValSlot0ByDB = make(map[string]bool, len(b.dbSlotTracker))
+				for dbKey, tr := range b.dbSlotTracker {
+					b.multiValSlot0ByDB[dbKey] = tr.multi
+					if !tr.multi {
+						allMulti = false
+					}
+				}
+				b.allDBsMultiValSlot0 = allMulti
+			}
+			b.dbSlotTracker = nil
+		}
+		if s.sortBuckets {
+			for rk, slice := range idx.byReorderKey {
+				if len(slice) > 1 {
+					idx.byReorderKey[rk] = sortMySQLOutsideBucket(slice, nil)
+				}
+			}
+			if len(idx.unparsed) > 1 {
+				idx.unparsed = sortMySQLOutsideBucket(idx.unparsed, nil)
+			}
+		}
+		s.queryShapes = idx
+	})
+	return s.queryShapes
+}
+
+func (s *mysqlOutsideSnapshot) commandPhaseMySQLCount() int {
+	if s == nil {
+		return 0
+	}
+	if idx := s.ensureQueryShapes(); idx != nil {
+		return idx.cmdMySQLCount
+	}
+	return 0
+}
+
+func (s *mysqlOutsideSnapshot) redactedPlaces() redactedPlaces {
+	if s == nil || len(s.rawPool) == 0 {
+		return redactedPlaces{}
+	}
+	s.redactedOnce.Do(func() {
+		s.cachedRedacted = poolPlaces(s.rawPool)
+	})
+	return s.cachedRedacted
+}
+
+func (b *mysqlOutsideQueryShapeBucket) canFastRejectSameTemplateRead(
+	mockDb integrations.MockMemDb,
+	liveID string,
+	liveMask string,
+	liveShape *queryShape,
+	liveReadsAttributes bool,
+	isWrite bool,
+	exactByQueryMissed bool,
+	decodeCtx *wire.DecodeContext,
+	userBodyNoise map[string][]string,
+	strictNoise bool,
+	outsideSecondLook bool,
+	slEval *mysqlOutsideSecondLookEval,
+) bool {
+	if b == nil || len(b.mocks) < 16 || !exactByQueryMissed || isWrite || liveReadsAttributes {
+		return false
+	}
+	if b.hasNoise || !b.allNoAttributes || b.litCount != 1 || !b.slot0AllPlainNonDateInt || !b.uniformRawSlot0 {
+		return false
+	}
+	if len(userBodyNoise) > 0 || strictNoise {
+		return false
+	}
+	if liveShape == nil || !liveShape.ok || len(liveShape.literals) != 1 || liveShape.comments != "" {
+		return false
+	}
+	if !strings.HasPrefix(liveID, b.prefix0) || !strings.HasSuffix(liveID, b.suffix0) || len(liveID) < len(b.prefix0)+len(b.suffix0) {
+		return false
+	}
+	lv := unquoteSQLLiteral(liveShape.literals[0])
+	if !isMySQLPlainNonDateInt(lv) {
+		return false
+	}
+	if len(lookupMySQLShapeReqBodyNoise(mockDb, comQuery, liveMask, nil)) > 0 {
+		return false
+	}
+	var cOpts dynamicval.Options
+	var roles []mysqlOutsideSlotRole
+	var hasRowKey, rolesOK bool
+	var liveDB string
+	var liveDBInSet bool
+	if slEval != nil {
+		cOpts = slEval.baseOpts
+		roles, hasRowKey, rolesOK = slEval.roles, slEval.hasRowKey, slEval.rolesOK
+		liveDB, liveDBInSet = slEval.liveDB, slEval.liveDBInSet
+	} else {
+		cOpts = newMySQLDynamicValBaseOpts(nil, mockDb)
+		roles, hasRowKey, rolesOK = classifyMySQLOutsideSlotRoles(liveID, false)
+		liveDB, _ = mysqlLiveDBAndUser(decodeCtx)
+		if liveDB != "" {
+			liveDBInSet = mysqlSetHasRecordedDB(mockDb, liveDB)
+		}
+	}
+	if cOpts.IsInboundPair != nil || cOpts.ObservedChanging {
+		return false
+	}
+	role := mysqlSlotRoleUnknown
+	if rolesOK && len(roles) > 0 {
+		role = roles[0]
+	}
+	if role == mysqlSlotRoleFilter && hasRowKey {
+		return false
+	}
+	if outsideSecondLook && isMySQLAtAppStart(mockDb) {
+		if !b.allDBsMultiValSlot0 {
+			if liveDB == "" || !liveDBInSet || mysqlSQLAllTablesSchemaQualified(liveID) {
+				return false
+			}
+			if !b.multiValSlot0ByDB[strings.ToLower(liveDB)] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *mysqlOutsideSnapshot) queryShapeCandidates(
+	mockDb integrations.MockMemDb,
+	liveID string,
+	live *liveQuery,
+	liveReadsAttributes bool,
+	isWrite bool,
+	exactByQueryMissed bool,
+	sameStatementOnly bool,
+	outsideWriteStrict bool,
+	outsideSecondLook bool,
+	decodeCtx *wire.DecodeContext,
+	userBodyNoise map[string][]string,
+	strictNoise bool,
+	slEval *mysqlOutsideSecondLookEval,
+) (cands []*models.Mock, useShape bool) {
+	if s == nil || mysqlDisableOutsideShapeIndex.Load() {
+		return nil, false
+	}
+	idx := s.ensureQueryShapes()
+	if idx == nil {
+		return nil, false
+	}
+	if !outsideSecondLook && (idx.hasWholeQueryNoise || len(userBodyNoise) > 0 || strictNoise) {
+		return nil, false
+	}
+	var liveShape *queryShape
+	if slEval != nil && slEval.liveShape != nil {
+		liveShape = slEval.liveShape
+	} else {
+		liveShape = extractQueryShape(liveID)
+	}
+	if liveShape == nil || !liveShape.ok {
+		if outsideSecondLook {
+			// slEval.allowed always returns false when !liveShape.ok.
+			return nil, true
+		}
+		return nil, false
+	}
+	liveMask := live.maskedLiterals()
+
+	var slicesToMerge [][]*models.Mock
+	seenBuckets := make(map[*mysqlOutsideQueryShapeBucket]struct{}, 4)
+
+	// 1. Exact Vitess template bucket.
+	if b := idx.byTemplate[liveShape.template]; b != nil {
+		seenBuckets[b] = struct{}{}
+		if !b.canFastRejectSameTemplateRead(
+			mockDb, liveID, liveMask, liveShape, liveReadsAttributes, isWrite,
+			exactByQueryMissed, decodeCtx, userBodyNoise, strictNoise,
+			outsideSecondLook, slEval,
+		) {
+			slicesToMerge = append(slicesToMerge, b.mocks)
+		}
+	}
+
+	// 2. Same literal-masked shape (catches unary-sign / whitespace variants).
+	if !outsideSecondLook {
+		for _, b := range idx.byMask[liveMask] {
+			if _, dup := seenBuckets[b]; dup {
+				continue
+			}
+			seenBuckets[b] = struct{}{}
+			slicesToMerge = append(slicesToMerge, b.mocks)
+		}
+	}
+
+	// 3. Dynamic renamed-table buckets (checked ONCE per distinct template).
+	if taKey := tableAgnosticTemplateKey(liveShape.template); taKey != "" {
+		for _, b := range idx.byTableAgnostic[taKey] {
+			if _, dup := seenBuckets[b]; dup {
+				continue
+			}
+			if b.litCount != len(liveShape.literals) && outsideSecondLook {
+				continue
+			}
+			if sqlCouldDifferInDynamicTable(b.sampleSQL, liveID) {
+				seenBuckets[b] = struct{}{}
+				slicesToMerge = append(slicesToMerge, b.mocks)
+			}
+		}
+	}
+
+	// 4. Reordered write columns / WHERE AND (Pass 1 only).
+	if !outsideSecondLook && (sameStatementOnly || outsideWriteStrict) {
+		if rk := mysqlReorderIndexKey(liveID); rk != "" {
+			if rMocks := idx.byReorderKey[rk]; len(rMocks) > 0 {
+				slicesToMerge = append(slicesToMerge, rMocks)
+			}
+		}
+	}
+
+	// 5. Unparseable / multi-request / legacy recordings (Pass 1 only).
+	if !outsideSecondLook && len(idx.unparsed) > 0 {
+		slicesToMerge = append(slicesToMerge, idx.unparsed)
+	}
+
+	switch len(slicesToMerge) {
+	case 0:
+		return nil, true
+	case 1:
+		return slicesToMerge[0], true
+	default:
+		total := 0
+		for _, sl := range slicesToMerge {
+			total += len(sl)
+		}
+		merged := make([]*models.Mock, 0, total)
+		seenMocks := make(map[*models.Mock]struct{}, total)
+		for _, sl := range slicesToMerge {
+			for _, m := range sl {
+				if _, dup := seenMocks[m]; dup {
+					continue
+				}
+				seenMocks[m] = struct{}{}
+				merged = append(merged, m)
+			}
+		}
+		if s.sortBuckets && len(merged) > 1 {
+			merged = sortMySQLOutsideBucket(merged, nil)
+		}
+		return merged, true
+	}
+}
+
+func (s *mysqlOutsideSnapshot) nearestRepresentative(liveStatement string) (mock *models.Mock, query string, prefix int) {
+	if s == nil || liveStatement == "" {
+		return nil, "", 0
+	}
+	idx := s.ensureQueryShapes()
+	if idx == nil {
+		return nil, "", 0
+	}
+	for _, b := range idx.buckets {
+		if b == nil || b.sampleMock == nil || b.sampleSQL == "" {
+			continue
+		}
+		if n := commonPrefixLen(liveStatement, b.sampleSQL); n > prefix {
+			prefix, mock, query = n, b.sampleMock, queryMockSQL(b.sampleMock)
+		}
+	}
+	for _, m := range idx.unparsed {
+		q := queryMockSQL(m)
+		if q == "" {
+			continue
+		}
+		id := fastSQLStatementIdentity(q)
+		if n := commonPrefixLen(liveStatement, id); n > prefix {
+			prefix, mock, query = n, m, q
+		}
+	}
+	return mock, query, prefix
+}
+
 type mysqlOutsideBuildCall struct {
 	done    chan struct{}
 	snap    *mysqlOutsideSnapshot
@@ -472,42 +1145,69 @@ func (c *mysqlOutsideCache) buildCount() int64 {
 	return n
 }
 
+func mysqlOutsideSnapshotUsed(db integrations.MockMemDb, name string) bool {
+	if name == "" {
+		return false
+	}
+	return integrations.IsOutsidePoolUsed(db, name) ||
+		integrations.OutsideUsedBetween(db, name)
+}
+
 // yieldOrdered yields a sorted-ascending bucket with unused recordings first
 // (in ascending recorded order) and already-used recordings last (in
 // descending recorded order, newest first), skipping delete-door-spent slots.
-// Acquires c.mu at most once per call (zero locks when no marks exist).
-func (c *mysqlOutsideCache) yieldOrdered(sorted []*models.Mock, yield func(*models.Mock) bool) bool {
+// Consults the cache's local marks alongside IsOutsidePoolUsed,
+// OutsideUsedBetween, and MySQL's replay-served ledger so recordings consumed
+// inside an earlier test window are immediately ordered behind unused
+// recordings even when the cached snapshot was built before that test ran.
+func (c *mysqlOutsideCache) yieldOrdered(db integrations.MockMemDb, sorted []*models.Mock, yield func(*models.Mock) bool) bool {
 	if len(sorted) == 0 {
 		return true
 	}
-	if c == nil || !c.hasMarks.Load() {
+	hasLocal := c != nil && c.hasMarks.Load()
+	if len(sorted) == 1 {
+		m := sorted[0]
+		if m == nil {
+			return true
+		}
+		if hasLocal && c.isDeleted(m.Name) {
+			return true
+		}
+		return yield(m)
+	}
+	var unused []*models.Mock
+	var used []*models.Mock
+	var localUsed, localDel map[string]struct{}
+	if hasLocal {
+		c.mu.Lock()
+		localUsed = c.used
+		localDel = c.deleted
 		for _, m := range sorted {
 			if m == nil {
 				continue
 			}
-			if !yield(m) {
-				return false
+			if _, del := localDel[m.Name]; del {
+				continue
 			}
+			if _, u := localUsed[m.Name]; u || mysqlOutsideSnapshotUsed(db, m.Name) {
+				used = append(used, m)
+				continue
+			}
+			unused = append(unused, m)
 		}
-		return true
+		c.mu.Unlock()
+	} else {
+		for _, m := range sorted {
+			if m == nil {
+				continue
+			}
+			if mysqlOutsideSnapshotUsed(db, m.Name) {
+				used = append(used, m)
+				continue
+			}
+			unused = append(unused, m)
+		}
 	}
-	var unused []*models.Mock
-	var used []*models.Mock
-	c.mu.Lock()
-	for _, m := range sorted {
-		if m == nil {
-			continue
-		}
-		if _, del := c.deleted[m.Name]; del {
-			continue
-		}
-		if _, u := c.used[m.Name]; u {
-			used = append(used, m)
-			continue
-		}
-		unused = append(unused, m)
-	}
-	c.mu.Unlock()
 	for _, m := range unused {
 		if !yield(m) {
 			return false
@@ -573,7 +1273,7 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 			if ok {
 				snap = buildMySQLOutsideSnapshot(pool, ahead, true, nil)
 				for _, m := range pool {
-					if m != nil && integrations.IsOutsidePoolUsed(db, m.Name) {
+					if m != nil && mysqlOutsideSnapshotUsed(db, m.Name) {
 						if storeUsed == nil {
 							storeUsed = make(map[string]struct{})
 						}
@@ -616,9 +1316,11 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 	pool, ahead, ok := integrations.OutsideTestPool(db, models.MySQL)
 	var snap *mysqlOutsideSnapshot
 	if ok {
-		if _, canCheckUsed := db.(integrations.OutsidePoolUsedChecker); canCheckUsed {
+		_, canPoolUsed := db.(integrations.OutsidePoolUsedChecker)
+		_, canBetweenUsed := db.(integrations.OutsideUsedBetweenReader)
+		if canPoolUsed || canBetweenUsed {
 			snap = buildMySQLOutsideSnapshot(pool, ahead, true, func(name string) bool {
-				return integrations.IsOutsidePoolUsed(db, name)
+				return mysqlOutsideSnapshotUsed(db, name)
 			})
 		} else {
 			snap = buildMySQLOutsideSnapshot(pool, ahead, false, nil)

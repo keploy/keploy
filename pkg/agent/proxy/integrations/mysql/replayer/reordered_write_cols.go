@@ -1235,6 +1235,7 @@ func pickReorderedMySQLWriteMockWithStop(
 
 	lastEvalRank := mysqlCandRank{unclear: 1 << 30}
 	lastEvalShortUnrecCode := false
+	lastEvalOutsideKind := dynamicval.KindNone
 	var reordRCLookup func(canonSlot int, fieldName, liveVal string, opts dynamicval.Options) (dynamicval.Verdict, string)
 	if !learnRound {
 		reordRCLookup = newMySQLReorderedRandomCodeLookup(mockDb, req, liveSQL, liveCanon, cands)
@@ -1247,6 +1248,7 @@ func pickReorderedMySQLWriteMockWithStop(
 	evalMock := func(m *models.Mock, orderIdx int, candPin *dynamicval.ClockZonePin) (fit bool, verdict dynamicval.Verdict, uPath, uReason string, usedMask bool, measuredOnly bool) {
 		lastEvalRank = mysqlCandRank{unclear: 1 << 30}
 		lastEvalShortUnrecCode = false
+		lastEvalOutsideKind = dynamicval.KindNone
 		if m == nil || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 {
 			return false, dynamicval.VerdictDifferent, "", "", false, false
 		}
@@ -1422,6 +1424,7 @@ func pickReorderedMySQLWriteMockWithStop(
 				u = tracker.effectiveUnclear()
 			}
 			lastEvalShortUnrecCode = tracker.sawShortUnrecognizedCode
+			lastEvalOutsideKind = tracker.outsideGuardKind()
 			lastEvalRank = mysqlCandRank{
 				unclear:            u,
 				diffLeaves:         tracker.diffLeaves,
@@ -1600,6 +1603,7 @@ func pickReorderedMySQLWriteMockWithStop(
 				u = tracker.effectiveUnclear()
 			}
 			lastEvalShortUnrecCode = tracker.sawShortUnrecognizedCode
+			lastEvalOutsideKind = tracker.outsideGuardKind()
 			lastEvalRank = mysqlCandRank{
 				unclear:            u,
 				diffLeaves:         tracker.diffLeaves,
@@ -1715,6 +1719,9 @@ func pickReorderedMySQLWriteMockWithStop(
 				continue
 			}
 			if v == dynamicval.VerdictAppMinted {
+				if lastEvalRank.diffLeaves > 0 && !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, lastEvalOutsideKind, masked, isWrite) {
+					continue
+				}
 				better := firstApp == nil || (firstAppMasked && !masked)
 				if !better && firstAppMasked == masked {
 					if isOutsideWrite {
@@ -1734,6 +1741,17 @@ func pickReorderedMySQLWriteMockWithStop(
 					}
 				}
 			} else if (!appMadeOrOrderOnly || measuredOnly) && (!isWrite || !isOutsideCand || !lastEvalShortUnrecCode) {
+				markedNoise := masked && ur == "noise_mark"
+				effVerdict := v
+				if lastEvalRank.unclear == 0 && (lastEvalRank.strictClockDates > 0 || lastEvalRank.sameMonthDates > 0) {
+					effVerdict = dynamicval.VerdictAppMinted
+				}
+				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, lastEvalOutsideKind, markedNoise, isWrite) {
+					continue
+				}
+				if !markedNoise && integrations.BorrowedByChangedCall(mockDb, m.Name, effVerdict) {
+					continue
+				}
 				better := firstUnclear == nil || (firstUnclearMasked && !masked)
 				if !better && firstUnclearMasked == masked {
 					if isOutsideWrite {
@@ -6079,6 +6097,32 @@ func pickMySQLClockDistanceMockWithOutsideProbed(
 	allowOutside bool,
 	probed bool,
 ) *models.Mock {
+	return pickMySQLClockDistanceMockWithOutsideCore(ctx, mockDb, gate, cands, testsOwn, liveSQL, req, reordered, allowOutside, probed, false)
+}
+
+func pickMySQLSpentOwnClockWithNoise(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	cands []*models.Mock,
+	liveSQL string,
+	req mysql.Request,
+) *models.Mock {
+	return pickMySQLClockDistanceMockWithOutsideCore(ctx, mockDb, nil, cands, nil, liveSQL, req, false, false, false, true)
+}
+
+func pickMySQLClockDistanceMockWithOutsideCore(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	cands []*models.Mock,
+	testsOwn func(*models.Mock) bool,
+	liveSQL string,
+	req mysql.Request,
+	reordered bool,
+	allowOutside bool,
+	probed bool,
+	allowNoiseSlots bool,
+) *models.Mock {
 	if len(cands) == 0 || liveSQL == "" || req.Header == nil || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
@@ -6263,6 +6307,9 @@ func pickMySQLClockDistanceMockWithOutsideProbed(
 					if recShape.literals[k] == liveShape.literals[k] {
 						continue
 					}
+					if allowNoiseSlots && mysqlMockSlotMarkedNoise(m, true, k) {
+						continue
+					}
 					anyDiff = true
 					cOpts := candOpts
 					cOpts.RecordedAt = m.Spec.ReqTimestampMock
@@ -6326,7 +6373,7 @@ func pickMySQLClockDistanceMockWithOutsideProbed(
 						break
 					}
 				}
-				if expExec == nil || recSQL == "" || !strings.EqualFold(recSQL, liveSQL) {
+				if expExec == nil || recSQL == "" || !strings.EqualFold(recSQL, sqlStatementIdentity(liveSQL)) {
 					continue
 				}
 				recParams := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, len(liveParams))]
@@ -6344,6 +6391,9 @@ func pickMySQLClockDistanceMockWithOutsideProbed(
 						break
 					}
 					if sameMySQLParamExact(rp, lp, checkTypes) {
+						continue
+					}
+					if allowNoiseSlots && mysqlMockSlotMarkedNoise(m, false, k) {
 						continue
 					}
 					anyDiff = true

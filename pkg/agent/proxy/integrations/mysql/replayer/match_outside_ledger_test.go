@@ -3,7 +3,6 @@ package replayer_test
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"testing"
 	"time"
 
@@ -317,22 +316,23 @@ func TestMySQLOutsideRepeatLast_RefusesDeleteDoorAndMockReplay(t *testing.T) {
 }
 
 // TestMySQLOutsideAppMintedRead_ServesUUIDAndRefusesUnknownKey verifies that
-// outside-of-test reads excuse app-minted UUIDs directly in matchCommandWith
-// (for both COM_STMT_EXECUTE and COM_QUERY) while still refusing unclear
-// unrecorded lookup keys.
+// outside-of-test reads before the first test allow a first unused recording
+// on a changed UUID, refuse a second different UUID once that recording is
+// used, keep the recorded UUID served, and refuse unclear unrecorded keys.
 func TestMySQLOutsideAppMintedRead_ServesUUIDAndRefusesUnknownKey(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 
-	t.Run("prepared_and_text_outside_read_excuses_app_minted_uuid_in_direct_match", func(t *testing.T) {
+	t.Run("prepared_and_text_outside_read_allows_first_unused_start_uuid_and_refuses_second", func(t *testing.T) {
 		const execSQL = "SELECT id FROM events WHERE req_id = ? AND kind = ?"
+		const recUUID = "550e8400-e29b-41d4-a716-446655440000"
 		sessExec := nbMock("out-uuid-exec", 1, models.LifetimeSession,
 			map[string]string{"connID": "c1"},
-			t0, nbExecReq(execSQL, "550e8400-e29b-41d4-a716-446655440000", "click"), nbRowResp("exec-hit", "1"))
+			t0, nbExecReq(execSQL, recUUID, "click"), nbRowResp("exec-hit", "1"))
 		sessQuery := nbMock("out-uuid-query", 2, models.LifetimeSession,
 			map[string]string{"connID": "c1"},
 			t0.Add(time.Millisecond),
-			nbQueryReq("SELECT id FROM events WHERE req_id = '550e8400-e29b-41d4-a716-446655440000' AND kind = 'click'"),
+			nbQueryReq("SELECT id FROM events WHERE req_id = '"+recUUID+"' AND kind = 'click'"),
 			nbRowResp("query-hit", "1"))
 
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -347,17 +347,34 @@ func TestMySQLOutsideAppMintedRead_ServesUUIDAndRefusesUnknownKey(t *testing.T) 
 		mm.ServeExactPool(models.PoolKeyNone, []string{sessExec.Name, sessQuery.Name})
 
 		execDC := &wire.DecodeContext{StmtIDToQuery: map[uint32]string{1: execSQL}}
-		for i := 0; i < 5; i++ {
-			liveID := "6ba7b810-9dad-41d1-80b4-" + strconv.FormatInt(300000000000+int64(i), 10)
-			re, oke, misse, erre := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbExecReq(execSQL, liveID, "click"), mm, execDC, nil, false)
-			if erre != nil || !oke || re == nil || re.Payload != "exec-hit" {
-				t.Fatalf("outside prepared uuid call %d: want exec-hit, got ok=%v resp=%v err=%v miss=%s", i+1, oke, re, erre, misse)
-			}
-			qLive := fmt.Sprintf("SELECT id FROM events WHERE req_id = '%s' AND kind = 'click'", liveID)
-			rq, okq, missq, errq := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbQueryReq(qLive), mm, &wire.DecodeContext{}, nil, false)
-			if errq != nil || !okq || rq == nil || rq.Payload != "query-hit" {
-				t.Fatalf("outside query uuid call %d: want query-hit, got ok=%v resp=%v err=%v miss=%s", i+1, okq, rq, errq, missq)
-			}
+		liveID1 := "6ba7b810-9dad-41d1-80b4-300000000000"
+		liveID2 := "6ba7b810-9dad-41d1-80b4-300000000001"
+
+		// Before first test, unused recording serves the first changed UUID.
+		if re, oke, misse, erre := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbExecReq(execSQL, liveID1, "click"), mm, execDC, nil, false); erre != nil || !oke || re == nil || re.Payload != "exec-hit" {
+			t.Fatalf("outside prepared uuid call 1 (unused at start): want exec-hit, got ok=%v resp=%v err=%v miss=%s", oke, re, erre, misse)
+		}
+		qLive1 := fmt.Sprintf("SELECT id FROM events WHERE req_id = '%s' AND kind = 'click'", liveID1)
+		if rq, okq, missq, errq := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbQueryReq(qLive1), mm, &wire.DecodeContext{}, nil, false); errq != nil || !okq || rq == nil || rq.Payload != "query-hit" {
+			t.Fatalf("outside query uuid call 1 (unused at start): want query-hit, got ok=%v resp=%v err=%v miss=%s", okq, rq, errq, missq)
+		}
+
+		// Once used, a second different never-recorded UUID must be refused.
+		if re, oke, _, erre := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbExecReq(execSQL, liveID2, "click"), mm, execDC, nil, false); erre != nil || oke || re != nil {
+			t.Fatalf("outside prepared uuid call 2 (already used): want refused, got ok=%v resp=%v err=%v", oke, re, erre)
+		}
+		qLive2 := fmt.Sprintf("SELECT id FROM events WHERE req_id = '%s' AND kind = 'click'", liveID2)
+		if rq, okq, _, errq := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbQueryReq(qLive2), mm, &wire.DecodeContext{}, nil, false); errq != nil || okq || rq != nil {
+			t.Fatalf("outside query uuid call 2 (already used): want refused, got ok=%v resp=%v err=%v", okq, rq, errq)
+		}
+
+		// The recorded UUID itself remains served on exact match.
+		if re, oke, misse, erre := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbExecReq(execSQL, recUUID, "click"), mm, execDC, nil, false); erre != nil || !oke || re == nil || re.Payload != "exec-hit" {
+			t.Fatalf("outside prepared recorded uuid: want exec-hit, got ok=%v resp=%v err=%v miss=%s", oke, re, erre, misse)
+		}
+		qRec := fmt.Sprintf("SELECT id FROM events WHERE req_id = '%s' AND kind = 'click'", recUUID)
+		if rq, okq, missq, errq := replayer.MatchCommandForTest(ctx, zap.NewNop(), nbQueryReq(qRec), mm, &wire.DecodeContext{}, nil, false); errq != nil || !okq || rq == nil || rq.Payload != "query-hit" {
+			t.Fatalf("outside query recorded uuid: want query-hit, got ok=%v resp=%v err=%v miss=%s", okq, rq, errq, missq)
 		}
 	})
 

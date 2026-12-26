@@ -1,0 +1,1302 @@
+package replayer_test
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
+)
+
+func seedRowMySQLManager(
+	t *testing.T,
+	allMocks []*models.Mock,
+	poolNames []string,
+	winStart, winEnd time.Time,
+	t1Own []*models.Mock,
+	phase string,
+) *proxy.MockManager {
+	t.Helper()
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, mk := range allMocks {
+			m := mk
+			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+				return nil
+			}
+		}
+		return nil
+	})
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "T1", Start: winStart, End: winEnd},
+	})
+	mm.SetMocksWithWindow(nil, allMocks, models.BaseTime, winEnd.Add(time.Minute))
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+	switch phase {
+	case "inside":
+		mm.ServeExactTest("T1", t1Own)
+	case "gap":
+		mm.ServeExactTest("T1", t1Own)
+		mm.ServeExactPool(models.PoolKeyNone, poolNames)
+	case "start":
+		// Already at app start before the first test.
+	default:
+		t.Fatalf("unknown phase %q", phase)
+	}
+	if len(allMocks) > 0 {
+		dvOpts := integrations.DynamicValOptions(mm, allMocks[0].Spec.ReqTimestampMock)
+		if dvOpts.IndexIncomplete {
+			t.Fatal("expected complete origin index with SetRecordedAll staged")
+		}
+	}
+	return mm
+}
+
+func mkRowSelectTextMock(name, sqlText, rowVal string, ts time.Time, lifetime models.Lifetime) *models.Mock {
+	metaType := "config"
+	if lifetime == models.LifetimePerTest {
+		metaType = "mocks"
+	}
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    models.MySQL,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":     metaType,
+				"database": "shop",
+			},
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1)}, Type: "COM_QUERY"},
+					Message: &mysql.QueryPacket{Query: sqlText},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 32}, Type: "MySQLTextResultSet"},
+					Message: &mysql.TextResultSet{
+						Columns: []*mysql.ColumnDefinition41{{Name: "owner", Type: byte(mysql.FieldTypeString)}},
+						Rows: []*mysql.TextRow{{
+							Values: []mysql.ColumnEntry{{Type: mysql.FieldTypeString, Name: "owner", Value: rowVal}},
+						}},
+					},
+				},
+			}},
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: lifetime},
+	}
+}
+
+func mkRowSelectExecMock(name, sqlText string, params []mysql.Parameter, rowVal string, ts time.Time, lifetime models.Lifetime) *models.Mock {
+	metaType := "config"
+	if lifetime == models.LifetimePerTest {
+		metaType = "mocks"
+	}
+	req := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 32}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status:            0x17,
+				StatementID:       1,
+				IterationCount:    1,
+				NewParamsBindFlag: 1,
+				ParameterCount:    len(params),
+				Parameters:        params,
+			},
+		},
+	}
+	req.SetStoredQuery(sqlText)
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    models.MySQL,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":     metaType,
+				"database": "shop",
+			},
+			MySQLRequests: []mysql.Request{req},
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 32}, Type: "MySQLBinaryProtocolResultSet"},
+					Message: &mysql.BinaryProtocolResultSet{
+						Columns: []*mysql.ColumnDefinition41{{Name: "owner", Type: byte(mysql.FieldTypeString)}},
+						Rows: []*mysql.BinaryRow{{
+							Values: []mysql.ColumnEntry{{Type: mysql.FieldTypeString, Name: "owner", Value: rowVal}},
+						}},
+					},
+				},
+			}},
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: lifetime},
+	}
+}
+
+func mkRowSelectExecLive(sqlText string, params []mysql.Parameter) (mysql.Request, *wire.DecodeContext) {
+	req := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 32}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				Status:            0x17,
+				StatementID:       1,
+				IterationCount:    1,
+				NewParamsBindFlag: 1,
+				ParameterCount:    len(params),
+				Parameters:        params,
+			},
+		},
+	}
+	dc := &wire.DecodeContext{
+		Database:      "shop",
+		StmtIDToQuery: map[uint32]string{1: sqlText},
+		PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{
+			1: {StatementID: 1, NumParams: uint16(len(params))},
+		},
+	}
+	return req, dc
+}
+
+func extractMySQLOwnerRow(resp *mysql.Response) string {
+	if resp == nil {
+		return ""
+	}
+	switch rs := resp.Message.(type) {
+	case *mysql.TextResultSet:
+		if len(rs.Rows) > 0 && len(rs.Rows[0].Values) > 0 {
+			s, _ := rs.Rows[0].Values[0].Value.(string)
+			return s
+		}
+	case *mysql.BinaryProtocolResultSet:
+		if len(rs.Rows) > 0 && len(rs.Rows[0].Values) > 0 {
+			s, _ := rs.Rows[0].Values[0].Value.(string)
+			return s
+		}
+	}
+	return ""
+}
+
+// TestMySQL_OutsideUUIDReadRefused_AllSixCells verifies all six cells of the
+// outside-recording UUID read table across both COM_QUERY and COM_STMT_EXECUTE:
+//  1. inside a test, A first      -> A right, B refused
+//  2. inside a test, B first      -> B refused, A right
+//  3. between two tests, A first  -> A right, B refused
+//  4. between two tests, B first  -> B refused, A right
+//  5. before first test, A first  -> A right, B refused (recording already used)
+//  6. before first test, B first  -> B gets A (unused at app start)
+//
+// Plus counter-bars: moved-timestamp reads stay allowed, own unused recordings
+// stay allowed, and status-only writes with new UUIDs stay allowed.
+func TestMySQL_OutsideUUIDReadRefused_AllSixCells(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	const uuidA = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+	const uuidB = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+
+	for _, prepared := range []bool{false, true} {
+		protoName := "text"
+		if prepared {
+			protoName = "prepared"
+		}
+		t.Run(protoName, func(t *testing.T) {
+			buildRec := func(name, id, owner string, ts time.Time, lt models.Lifetime) *models.Mock {
+				if !prepared {
+					return mkRowSelectTextMock(name, fmt.Sprintf("SELECT owner FROM accounts WHERE id = '%s'", id), owner, ts, lt)
+				}
+				return mkRowSelectExecMock(name, "SELECT owner FROM accounts WHERE id = ?", []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: id},
+				}, owner, ts, lt)
+			}
+			buildLive := func(id string) (mysql.Request, *wire.DecodeContext) {
+				if !prepared {
+					r, dc := mkAutoLearnQueryLive(fmt.Sprintf("SELECT owner FROM accounts WHERE id = '%s'", id))
+					dc.Database = "shop"
+					return r, dc
+				}
+				return mkRowSelectExecLive("SELECT owner FROM accounts WHERE id = ?", []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: id},
+				})
+			}
+
+			type cell struct {
+				name       string
+				phase      string // "inside", "gap", "start"
+				bFirst     bool
+				wantBAllow bool
+			}
+			cells := []cell{
+				{name: "inside_test_A_first", phase: "inside", bFirst: false, wantBAllow: false},
+				{name: "inside_test_B_first", phase: "inside", bFirst: true, wantBAllow: false},
+				{name: "between_tests_A_first", phase: "gap", bFirst: false, wantBAllow: false},
+				{name: "between_tests_B_first", phase: "gap", bFirst: true, wantBAllow: false},
+				{name: "before_first_test_A_first", phase: "start", bFirst: false, wantBAllow: false},
+				{name: "before_first_test_B_first", phase: "start", bFirst: true, wantBAllow: true},
+			}
+
+			for _, tc := range cells {
+				t.Run(tc.name, func(t *testing.T) {
+					// Recording A recorded outside every test (in the gap after T1).
+					recA := buildRec("outside-acct-A", uuidA, "alice", base.Add(15*time.Second), models.LifetimeSession)
+					t1Own := mkRowSelectTextMock("t1-other", "SELECT 'ok'", "ok", base.Add(10*time.Second), models.LifetimePerTest)
+
+					mm := seedRowMySQLManager(
+						t,
+						[]*models.Mock{recA, t1Own},
+						[]string{recA.Name},
+						base.Add(8*time.Second),
+						base.Add(12*time.Second),
+						[]*models.Mock{t1Own},
+						tc.phase,
+					)
+
+					callA := func() (*mysql.Response, bool, error) {
+						req, dc := buildLive(uuidA)
+						resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						return resp, ok, err
+					}
+					callB := func() (*mysql.Response, bool, error) {
+						req, dc := buildLive(uuidB)
+						resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						return resp, ok, err
+					}
+
+					if !tc.bFirst {
+						ra, oka, erra := callA()
+						if erra != nil || !oka || extractMySQLOwnerRow(ra) != "alice" {
+							t.Fatalf("%s call A: want alice, got ok=%v owner=%q err=%v", tc.name, oka, extractMySQLOwnerRow(ra), erra)
+						}
+						rb, okb, errb := callB()
+						if errb != nil {
+							t.Fatalf("%s call B err: %v", tc.name, errb)
+						}
+						if okb != tc.wantBAllow {
+							t.Fatalf("%s call B: got ok=%v (owner=%q), want ok=%v", tc.name, okb, extractMySQLOwnerRow(rb), tc.wantBAllow)
+						}
+					} else {
+						rb, okb, errb := callB()
+						if errb != nil {
+							t.Fatalf("%s call B err: %v", tc.name, errb)
+						}
+						if okb != tc.wantBAllow {
+							t.Fatalf("%s call B: got ok=%v (owner=%q), want ok=%v", tc.name, okb, extractMySQLOwnerRow(rb), tc.wantBAllow)
+						}
+						if !tc.wantBAllow {
+							ra, oka, erra := callA()
+							if erra != nil || !oka || extractMySQLOwnerRow(ra) != "alice" {
+								t.Fatalf("%s call A after refused B: want alice, got ok=%v owner=%q err=%v", tc.name, oka, extractMySQLOwnerRow(ra), erra)
+							}
+						}
+					}
+				})
+			}
+
+			// Counter-bar 1: moved timestamp on an outside read stays allowed inside a test and in a gap.
+			t.Run("counterbar_moved_timestamp_read_stays_allowed", func(t *testing.T) {
+				liveNow := time.Now().UTC().Truncate(time.Second)
+				recAt := liveNow.Add(-24 * time.Hour)
+				recTS := recAt.Format("2006-01-02 15:04:05")
+				liveTS := liveNow.Format("2006-01-02 15:04:05")
+				var rec *models.Mock
+				var liveReq mysql.Request
+				var liveDC *wire.DecodeContext
+				if !prepared {
+					rec = mkRowSelectTextMock("outside-ts",
+						fmt.Sprintf("SELECT owner FROM accounts WHERE id = '%s' AND seen_at >= '%s'", uuidA, recTS),
+						"alice", recAt, models.LifetimeSession)
+					liveReq, liveDC = mkAutoLearnQueryLive(
+						fmt.Sprintf("SELECT owner FROM accounts WHERE id = '%s' AND seen_at >= '%s'", uuidA, liveTS))
+					liveDC.Database = "shop"
+				} else {
+					sqlQ := "SELECT owner FROM accounts WHERE id = ? AND seen_at >= ?"
+					rec = mkRowSelectExecMock("outside-ts", sqlQ, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: uuidA},
+						{Type: uint16(mysql.FieldTypeString), Value: recTS},
+					}, "alice", recAt, models.LifetimeSession)
+					liveReq, liveDC = mkRowSelectExecLive(sqlQ, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: uuidA},
+						{Type: uint16(mysql.FieldTypeString), Value: liveTS},
+					})
+				}
+				t1Own := mkRowSelectTextMock("t1-other", "SELECT 'ok'", "ok", base.Add(10*time.Second), models.LifetimePerTest)
+
+				for _, ph := range []string{"inside", "gap"} {
+					mm := seedRowMySQLManager(
+						t,
+						[]*models.Mock{rec, t1Own},
+						[]string{rec.Name},
+						base.Add(8*time.Second),
+						base.Add(12*time.Second),
+						[]*models.Mock{t1Own},
+						ph,
+					)
+					resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, liveDC)
+					if err != nil || !ok || extractMySQLOwnerRow(resp) != "alice" {
+						t.Fatalf("moved timestamp read (%s) must stay allowed, got ok=%v owner=%q miss=%s err=%v", ph, ok, extractMySQLOwnerRow(resp), miss, err)
+					}
+				}
+			})
+
+			// Counter-bar 2: status-only writes with new app-minted UUIDs stay allowed
+			// (pure-OK UPDATE inside a test and in a gap; pure-OK INSERT in a gap).
+			t.Run("counterbar_status_write_new_uuid_stays_allowed", func(t *testing.T) {
+				buildOKWrite := func(name, sqlFmt, sqlPrep, id string) (*models.Mock, mysql.Request, *wire.DecodeContext) {
+					if !prepared {
+						m := mkAutoLearnQueryMock(name, fmt.Sprintf(sqlFmt, id), 1, base.Add(15*time.Second))
+						m.Spec.Metadata["database"] = "shop"
+						m.Spec.Metadata["type"] = "config"
+						m.TestModeInfo.Lifetime = models.LifetimeSession
+						req, dc := mkAutoLearnQueryLive(fmt.Sprintf(sqlFmt, uuidB))
+						dc.Database = "shop"
+						return m, req, dc
+					}
+					m := mkRowSelectExecMock(name, sqlPrep, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: id},
+					}, "", base.Add(15*time.Second), models.LifetimeSession)
+					m.Spec.MySQLResponses = []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{
+							Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 7}, Type: "OK"},
+							Message: &mysql.OKPacket{AffectedRows: 1},
+						},
+					}}
+					req, dc := mkRowSelectExecLive(sqlPrep, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: uuidB},
+					})
+					return m, req, dc
+				}
+
+				for _, tc := range []struct {
+					label   string
+					phase   string
+					sqlFmt  string
+					sqlPrep string
+				}{
+					{"update_inside", "inside", "UPDATE heartbeats SET run_id = '%s' WHERE worker = 'w1'", "UPDATE heartbeats SET run_id = ? WHERE worker = 'w1'"},
+					{"update_gap", "gap", "UPDATE heartbeats SET run_id = '%s' WHERE worker = 'w1'", "UPDATE heartbeats SET run_id = ? WHERE worker = 'w1'"},
+					{"insert_gap", "gap", "INSERT INTO audit_events (event_id) VALUES ('%s')", "INSERT INTO audit_events (event_id) VALUES (?)"},
+				} {
+					t.Run(tc.label, func(t *testing.T) {
+						rec, liveReq, liveDC := buildOKWrite("outside-write-uuid", tc.sqlFmt, tc.sqlPrep, uuidA)
+						t1Own := mkRowSelectTextMock("t1-other", "SELECT 'ok'", "ok", base.Add(10*time.Second), models.LifetimePerTest)
+						mm := seedRowMySQLManager(
+							t,
+							[]*models.Mock{rec, t1Own},
+							[]string{rec.Name},
+							base.Add(8*time.Second),
+							base.Add(12*time.Second),
+							[]*models.Mock{t1Own},
+							tc.phase,
+						)
+						_, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, liveDC)
+						if err != nil || !ok {
+							t.Fatalf("status-only write (%s) with new UUID must stay allowed, got ok=%v miss=%s err=%v", tc.label, ok, miss, err)
+						}
+					})
+				}
+			})
+
+			// Moved timestamp alongside a changed UUID must still refuse the read.
+			t.Run("moved_timestamp_plus_new_uuid_read_refused", func(t *testing.T) {
+				liveNow := time.Now().UTC().Truncate(time.Second)
+				recAt := liveNow.Add(-24 * time.Hour)
+				recTS := recAt.Format("2006-01-02 15:04:05")
+				liveTS := liveNow.Format("2006-01-02 15:04:05")
+				var rec *models.Mock
+				var liveReq mysql.Request
+				var liveDC *wire.DecodeContext
+				if !prepared {
+					rec = mkRowSelectTextMock("outside-ts-uuid",
+						fmt.Sprintf("SELECT owner FROM accounts WHERE id = '%s' AND seen_at >= '%s'", uuidA, recTS),
+						"alice", recAt, models.LifetimeSession)
+					liveReq, liveDC = mkAutoLearnQueryLive(
+						fmt.Sprintf("SELECT owner FROM accounts WHERE id = '%s' AND seen_at >= '%s'", uuidB, liveTS))
+					liveDC.Database = "shop"
+				} else {
+					sqlQ := "SELECT owner FROM accounts WHERE id = ? AND seen_at >= ?"
+					rec = mkRowSelectExecMock("outside-ts-uuid", sqlQ, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: uuidA},
+						{Type: uint16(mysql.FieldTypeString), Value: recTS},
+					}, "alice", recAt, models.LifetimeSession)
+					liveReq, liveDC = mkRowSelectExecLive(sqlQ, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: uuidB},
+						{Type: uint16(mysql.FieldTypeString), Value: liveTS},
+					})
+				}
+				t1Own := mkRowSelectTextMock("t1-other", "SELECT 'ok'", "ok", base.Add(10*time.Second), models.LifetimePerTest)
+
+				for _, ph := range []string{"inside", "gap"} {
+					mm := seedRowMySQLManager(
+						t,
+						[]*models.Mock{rec, t1Own},
+						[]string{rec.Name},
+						base.Add(8*time.Second),
+						base.Add(12*time.Second),
+						[]*models.Mock{t1Own},
+						ph,
+					)
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, liveDC)
+					if err != nil {
+						t.Fatalf("err=%v", err)
+					}
+					if ok {
+						t.Fatalf("read with moved timestamp + changed UUID (%s) must be refused, got owner=%q", ph, extractMySQLOwnerRow(resp))
+					}
+				}
+			})
+
+			// Counter-bar 3: explicit noise-marked UUID field on an outside read stays allowed.
+			t.Run("counterbar_noise_marked_uuid_read_stays_allowed", func(t *testing.T) {
+				recA := buildRec("outside-acct-noisy", uuidA, "alice", base.Add(15*time.Second), models.LifetimeSession)
+				if !prepared {
+					recA.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+				} else {
+					recA.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+				}
+				t1Own := mkRowSelectTextMock("t1-other", "SELECT 'ok'", "ok", base.Add(10*time.Second), models.LifetimePerTest)
+
+				for _, ph := range []string{"inside", "gap"} {
+					mm := seedRowMySQLManager(
+						t,
+						[]*models.Mock{recA, t1Own},
+						[]string{recA.Name},
+						base.Add(8*time.Second),
+						base.Add(12*time.Second),
+						[]*models.Mock{t1Own},
+						ph,
+					)
+					liveReq, liveDC := buildLive(uuidB)
+					resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, liveDC)
+					if err != nil || !ok || extractMySQLOwnerRow(resp) != "alice" {
+						t.Fatalf("noise-marked UUID read (%s) must stay allowed, got ok=%v owner=%q miss=%s err=%v", ph, ok, extractMySQLOwnerRow(resp), miss, err)
+					}
+				}
+			})
+
+			// Counter-bar 4: own unused recording inside a test stays allowed for changed UUID.
+			t.Run("counterbar_own_recording_uuid_stays_allowed", func(t *testing.T) {
+				ownRec := buildRec("t1-own-acct", uuidA, "alice", base.Add(10*time.Second), models.LifetimePerTest)
+				mm := seedRowMySQLManager(
+					t,
+					[]*models.Mock{ownRec},
+					nil,
+					base.Add(8*time.Second),
+					base.Add(12*time.Second),
+					[]*models.Mock{ownRec},
+					"inside",
+				)
+				liveReq, liveDC := buildLive(uuidB)
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, liveDC)
+				if err != nil || !ok || extractMySQLOwnerRow(resp) != "alice" {
+					t.Fatalf("own recording UUID inside test must stay allowed, got ok=%v owner=%q miss=%s err=%v", ok, extractMySQLOwnerRow(resp), miss, err)
+				}
+			})
+		})
+	}
+}
+
+// TestMySQL_OrdinaryGapSingleRecordedValueRefused verifies outside-recording
+// single-recorded-value fallback across both COM_QUERY and COM_STMT_EXECUTE:
+//   - Ordinary gap (after test 1): 7 answered, never-recorded 9 refused (both
+//     7-first and 9-first orders; refused 9 leaves 7 intact).
+//   - Before first test: 7-first answers 7 and refuses 9 (already used);
+//     9-first (unused) answers with 7.
+func TestMySQL_OrdinaryGapSingleRecordedValueRefused(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	for _, prepared := range []bool{false, true} {
+		protoName := "text"
+		if prepared {
+			protoName = "prepared"
+		}
+		t.Run(protoName, func(t *testing.T) {
+			buildRec := func(name, id, owner string, ts time.Time) *models.Mock {
+				if !prepared {
+					return mkRowSelectTextMock(name, fmt.Sprintf("SELECT owner FROM items WHERE id = %s", id), owner, ts, models.LifetimeSession)
+				}
+				return mkRowSelectExecMock(name, "SELECT owner FROM items WHERE id = ?", []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: id},
+				}, owner, ts, models.LifetimeSession)
+			}
+			buildLive := func(id string) (mysql.Request, *wire.DecodeContext) {
+				if !prepared {
+					r, dc := mkAutoLearnQueryLive(fmt.Sprintf("SELECT owner FROM items WHERE id = %s", id))
+					dc.Database = "shop"
+					return r, dc
+				}
+				return mkRowSelectExecLive("SELECT owner FROM items WHERE id = ?", []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: id},
+				})
+			}
+
+			for _, tc := range []struct {
+				name       string
+				gap        bool
+				nineFirst  bool
+				want9Allow bool
+			}{
+				{name: "gap_7_then_9", gap: true, nineFirst: false, want9Allow: false},
+				{name: "gap_9_then_7", gap: true, nineFirst: true, want9Allow: false},
+				{name: "start_7_then_9", gap: false, nineFirst: false, want9Allow: false},
+				{name: "start_9_first_unused", gap: false, nineFirst: true, want9Allow: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					rec7 := buildRec("outside-item-7", "7", "item-seven", base.Add(15*time.Second))
+					t1Own := mkRowSelectTextMock("t1-other", "SELECT 'ok'", "ok", base.Add(10*time.Second), models.LifetimePerTest)
+
+					phase := "start"
+					if tc.gap {
+						phase = "gap"
+					}
+					mm := seedRowMySQLManager(
+						t,
+						[]*models.Mock{rec7, t1Own},
+						[]string{rec7.Name},
+						base.Add(8*time.Second),
+						base.Add(12*time.Second),
+						[]*models.Mock{t1Own},
+						phase,
+					)
+
+					call7 := func() (*mysql.Response, bool, error) {
+						req, dc := buildLive("7")
+						resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						return resp, ok, err
+					}
+					call9 := func() (*mysql.Response, bool, error) {
+						req, dc := buildLive("9")
+						resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						return resp, ok, err
+					}
+
+					if !tc.nineFirst {
+						r7, ok7, err7 := call7()
+						if err7 != nil || !ok7 || extractMySQLOwnerRow(r7) != "item-seven" {
+							t.Fatalf("%s call 7: want item-seven, got ok=%v owner=%q err=%v", tc.name, ok7, extractMySQLOwnerRow(r7), err7)
+						}
+						r9, ok9, err9 := call9()
+						if err9 != nil {
+							t.Fatalf("%s call 9 err: %v", tc.name, err9)
+						}
+						if ok9 != tc.want9Allow {
+							t.Fatalf("%s call 9: got ok=%v (owner=%q), want ok=%v", tc.name, ok9, extractMySQLOwnerRow(r9), tc.want9Allow)
+						}
+					} else {
+						r9, ok9, err9 := call9()
+						if err9 != nil {
+							t.Fatalf("%s call 9 err: %v", tc.name, err9)
+						}
+						if ok9 != tc.want9Allow {
+							t.Fatalf("%s call 9: got ok=%v (owner=%q), want ok=%v", tc.name, ok9, extractMySQLOwnerRow(r9), tc.want9Allow)
+						}
+						if !tc.want9Allow {
+							r7, ok7, err7 := call7()
+							if err7 != nil || !ok7 || extractMySQLOwnerRow(r7) != "item-seven" {
+								t.Fatalf("%s call 7 after refused 9: want item-seven, got ok=%v owner=%q err=%v", tc.name, ok7, extractMySQLOwnerRow(r7), err7)
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestMySQL_OutsideOrderAfterInTestConsume_AdvancesToNextRecording verifies
+// that when three equal recordings (1.10, 1.12, 1.12) exist and Test 1
+// consumes the first (1.10) -- marking OutsideUsedBetween without
+// IsOutsidePoolUsed on a real *proxy.MockManager -- subsequent refreshes advance
+// to unused 1.12 (never repeating stale 1.10) across:
+//   - gap refresh (fresh snapshot and cached snapshot built before T1),
+//   - refresh arriving inside an open later test (T2 / T3) that owns no copy,
+//   - repeat call once all three are used (repeats latest 1.12),
+//   - both COM_QUERY and COM_STMT_EXECUTE,
+//
+// plus a control subtest with explicit metadata.lifetime=session.
+func TestMySQL_OutsideOrderAfterInTestConsume_AdvancesToNextRecording(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	for _, prepared := range []bool{false, true} {
+		protoName := "text"
+		if prepared {
+			protoName = "prepared"
+		}
+		t.Run(protoName, func(t *testing.T) {
+			buildRec := func(name, rate string, ts time.Time, keepLifetime bool) *models.Mock {
+				var m *models.Mock
+				if !prepared {
+					m = mkRowSelectTextMock(name, "SELECT rate FROM fx_rates WHERE pair = 'EURUSD'", rate, ts, models.LifetimeSession)
+				} else {
+					m = mkRowSelectExecMock(name, "SELECT rate FROM fx_rates WHERE pair = ?", []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: "EURUSD"},
+					}, rate, ts, models.LifetimeSession)
+				}
+				if !keepLifetime {
+					delete(m.Spec.Metadata, models.MetadataLifetimeKey)
+				}
+				return m
+			}
+			buildLive := func() (mysql.Request, *wire.DecodeContext) {
+				if !prepared {
+					r, dc := mkAutoLearnQueryLive("SELECT rate FROM fx_rates WHERE pair = 'EURUSD'")
+					dc.Database = "shop"
+					return r, dc
+				}
+				return mkRowSelectExecLive("SELECT rate FROM fx_rates WHERE pair = ?", []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "EURUSD"},
+				})
+			}
+
+			for _, mode := range []struct {
+				name          string
+				primeBeforeT1 bool
+				refreshInTest bool
+				keepLifetime  bool
+			}{
+				{name: "gap_fresh_snapshot"},
+				{name: "gap_cached_snapshot_before_t1", primeBeforeT1: true},
+				{name: "refresh_inside_test2_and_test3", primeBeforeT1: true, refreshInTest: true},
+				{name: "control_explicit_lifetime_inside_test2", refreshInTest: true, keepLifetime: true},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					// Zero timestamp on r1 triggers real MockManager.exact.claims.markUndated
+					// when T1 consumes r1: OutsideUsedBetween(r1)==true while IsOutsidePoolUsed(r1)==false.
+					r1TS := time.Time{}
+					r2TS := base.Add(15 * time.Second)
+					r3TS := base.Add(25 * time.Second)
+					r1 := buildRec("fx-1", "1.10", r1TS, mode.keepLifetime)
+					r2 := buildRec("fx-2", "1.12", r2TS, mode.keepLifetime)
+					r3 := buildRec("fx-3", "1.12", r3TS, mode.keepLifetime)
+					allMocks := []*models.Mock{r1, r2, r3}
+					poolNames := []string{r1.Name, r2.Name, r3.Name}
+
+					mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+						for _, mk := range allMocks {
+							m := mk
+							if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+								return nil
+							}
+						}
+						return nil
+					})
+					mm.SeedRecordedWindows([]models.TestWindow{
+						{TestCase: "T1", Start: base.Add(1 * time.Second), End: base.Add(10 * time.Second)},
+						{TestCase: "T2", Start: base.Add(20 * time.Second), End: base.Add(30 * time.Second)},
+						{TestCase: "T3", Start: base.Add(40 * time.Second), End: base.Add(50 * time.Second)},
+					})
+					mm.SetMocksWithWindow(nil, allMocks, models.BaseTime, base.Add(time.Minute))
+					mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+					if mode.primeBeforeT1 {
+						pingReq, pingDC := mkAutoLearnQueryLive("SELECT 1")
+						pingDC.Database = "shop"
+						_, _, _, _ = replayer.MatchForTest(ctx, zap.NewNop(), pingReq, mm, pingDC)
+					}
+
+					// Test 1 consumes r1 ("1.10") inside its window, marking
+					// OutsideUsedBetween("fx-1") = true (without IsOutsidePoolUsed).
+					mm.ServeExactTest("T1", []*models.Mock{r1})
+					req1, dc1 := buildLive()
+					resp1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), req1, mm, dc1)
+					if err1 != nil || !ok1 || extractMySQLOwnerRow(resp1) != "1.10" {
+						t.Fatalf("T1 read: want 1.10, got ok=%v rate=%q miss=%s err=%v", ok1, extractMySQLOwnerRow(resp1), miss1, err1)
+					}
+					if !mm.OutsideUsedBetween(r1.Name) {
+						t.Fatalf("expected real MockManager.OutsideUsedBetween(%s)=true after T1 consume", r1.Name)
+					}
+					if mm.IsOutsidePoolUsed(r1.Name) {
+						t.Fatalf("expected real MockManager.IsOutsidePoolUsed(%s)=false after T1 consume", r1.Name)
+					}
+
+					if mode.refreshInTest {
+						// Refresh arrives while Test 2 is open and owns no copy of SELECT rate.
+						mm.ServeExactTest("T2", nil)
+						req2, dc2 := buildLive()
+						resp2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2)
+						if err2 != nil || !ok2 || extractMySQLOwnerRow(resp2) != "1.12" {
+							t.Fatalf("refresh inside T2: want 1.12, got ok=%v rate=%q miss=%s err=%v", ok2, extractMySQLOwnerRow(resp2), miss2, err2)
+						}
+
+						// Refresh inside Test 3 gets r3 ("1.12").
+						mm.ServeExactTest("T3", nil)
+						req3, dc3 := buildLive()
+						resp3, ok3, miss3, err3 := replayer.MatchForTest(ctx, zap.NewNop(), req3, mm, dc3)
+						if err3 != nil || !ok3 || extractMySQLOwnerRow(resp3) != "1.12" {
+							t.Fatalf("refresh inside T3: want 1.12, got ok=%v rate=%q miss=%s err=%v", ok3, extractMySQLOwnerRow(resp3), miss3, err3)
+						}
+
+						// Repeat inside Test 3 repeats latest ("1.12"), never "1.10".
+						req4, dc4 := buildLive()
+						resp4, ok4, miss4, err4 := replayer.MatchForTest(ctx, zap.NewNop(), req4, mm, dc4)
+						if err4 != nil || !ok4 || extractMySQLOwnerRow(resp4) != "1.12" {
+							t.Fatalf("repeat inside T3 after all used: want 1.12, got ok=%v rate=%q miss=%s err=%v", ok4, extractMySQLOwnerRow(resp4), miss4, err4)
+						}
+						return
+					}
+
+					// Gap between T1 and T2: refresh MUST advance to unused r2 ("1.12"), NOT stale r1 ("1.10").
+					mm.ServeExactPool(models.PoolKeyNone, poolNames)
+					req2, dc2 := buildLive()
+					resp2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2)
+					if err2 != nil || !ok2 || extractMySQLOwnerRow(resp2) != "1.12" {
+						t.Fatalf("gap refresh after T1: want 1.12, got ok=%v rate=%q miss=%s err=%v", ok2, extractMySQLOwnerRow(resp2), miss2, err2)
+					}
+
+					// Call 3 while Test 2 is open gets r3 ("1.12"), and call 4 in the next gap repeats latest ("1.12").
+					mm.ServeExactTest("T2", nil)
+					req3, dc3 := buildLive()
+					resp3, ok3, miss3, err3 := replayer.MatchForTest(ctx, zap.NewNop(), req3, mm, dc3)
+					if err3 != nil || !ok3 || extractMySQLOwnerRow(resp3) != "1.12" {
+						t.Fatalf("refresh during T2: want 1.12, got ok=%v rate=%q miss=%s err=%v", ok3, extractMySQLOwnerRow(resp3), miss3, err3)
+					}
+
+					mm.ServeExactPool(models.PoolKeyNone, poolNames)
+					req4, dc4 := buildLive()
+					resp4, ok4, miss4, err4 := replayer.MatchForTest(ctx, zap.NewNop(), req4, mm, dc4)
+					if err4 != nil || !ok4 || extractMySQLOwnerRow(resp4) != "1.12" {
+						t.Fatalf("gap refresh call 4 (repeat latest): want 1.12, got ok=%v rate=%q miss=%s err=%v", ok4, extractMySQLOwnerRow(resp4), miss4, err4)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestMySQL_OutsideGapPlainOKInsertRefusesNeverRecordedNumber verifies that a
+// never-recorded business number in an INSERT with a plain OK receipt
+// (LastInsertID=0, Info="") in a gap between tests is refused across both
+// COM_QUERY and COM_STMT_EXECUTE, while the recorded exact value still answers
+// and an app-made UUID write remains allowed.
+func TestMySQL_OutsideGapPlainOKInsertRefusesNeverRecordedNumber(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	mkPlainOK := func() mysql.Response {
+		return mysql.Response{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Type: mysql.StatusToString(mysql.OK)},
+				Message: &mysql.OKPacket{Header: mysql.OK, AffectedRows: 1, LastInsertID: 0, StatusFlags: 2},
+			},
+		}
+	}
+
+	for _, prepared := range []bool{false, true} {
+		modeName := "COM_QUERY"
+		if prepared {
+			modeName = "COM_STMT_EXECUTE"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			const (
+				numPrepSQL  = "INSERT INTO audit_log (id) VALUES (?)"
+				uuidPrepSQL = "INSERT INTO event_log (event_id) VALUES (?)"
+				recUUID     = "550e8400-e29b-41d4-a716-446655440000"
+				liveUUID    = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+			)
+
+			mkNumReq := func(val int64) (mysql.Request, *wire.DecodeContext) {
+				if !prepared {
+					q := fmt.Sprintf("INSERT INTO audit_log (id) VALUES (%d)", val)
+					req, dc := mkAutoLearnQueryLive(q)
+					dc.Database = "shop"
+					return req, dc
+				}
+				req := mysql.Request{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE)},
+						Message: &mysql.StmtExecutePacket{
+							StatementID:       1,
+							ParameterCount:    1,
+							NewParamsBindFlag: 1,
+							Parameters:        []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: val}},
+						},
+					},
+				}
+				req.SetStoredQuery(numPrepSQL)
+				dc := &wire.DecodeContext{
+					Database:      "shop",
+					StmtIDToQuery: map[uint32]string{1: numPrepSQL},
+					PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{
+						1: {StatementID: 1, NumParams: 1},
+					},
+				}
+				return req, dc
+			}
+
+			mkUUIDReq := func(val string) (mysql.Request, *wire.DecodeContext) {
+				if !prepared {
+					q := fmt.Sprintf("INSERT INTO event_log (event_id) VALUES ('%s')", val)
+					req, dc := mkAutoLearnQueryLive(q)
+					dc.Database = "shop"
+					return req, dc
+				}
+				req := mysql.Request{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE)},
+						Message: &mysql.StmtExecutePacket{
+							StatementID:       2,
+							ParameterCount:    1,
+							NewParamsBindFlag: 1,
+							Parameters:        []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: val}},
+						},
+					},
+				}
+				req.SetStoredQuery(uuidPrepSQL)
+				dc := &wire.DecodeContext{
+					Database:      "shop",
+					StmtIDToQuery: map[uint32]string{2: uuidPrepSQL},
+					PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{
+						2: {StatementID: 2, NumParams: 1},
+					},
+				}
+				return req, dc
+			}
+
+			recNumReq, _ := mkNumReq(2000001)
+			mNum := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    "gap-plain-ok-num",
+				Kind:    models.MySQL,
+				TestModeInfo: models.TestModeInfo{
+					ID:        1,
+					SortOrder: 1,
+					Lifetime:  models.LifetimeSession,
+				},
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"database": "shop", "connID": "1"},
+					ReqTimestampMock: base.Add(-2 * time.Second),
+					ResTimestampMock: base.Add(-2*time.Second + time.Millisecond),
+					MySQLRequests:    []mysql.Request{recNumReq},
+					MySQLResponses:   []mysql.Response{mkPlainOK()},
+				},
+			}
+
+			recUUIDReq, _ := mkUUIDReq(recUUID)
+			mUUID := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    "gap-plain-ok-uuid",
+				Kind:    models.MySQL,
+				TestModeInfo: models.TestModeInfo{
+					ID:        2,
+					SortOrder: 2,
+					Lifetime:  models.LifetimeSession,
+				},
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"database": "shop", "connID": "1"},
+					ReqTimestampMock: base.Add(-1 * time.Second),
+					ResTimestampMock: base.Add(-1*time.Second + time.Millisecond),
+					MySQLRequests:    []mysql.Request{recUUIDReq},
+					MySQLResponses:   []mysql.Response{mkPlainOK()},
+				},
+			}
+
+			t1Own := mkAutoLearnQueryMock("t1-own-sel", "SELECT 1", 1, base.Add(10*time.Second))
+			t1Own.Spec.Metadata["database"] = "shop"
+			t1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+
+			for _, phase := range []string{"start", "gap"} {
+				t.Run(phase, func(t *testing.T) {
+					mm := seedRowMySQLManager(
+						t,
+						[]*models.Mock{mNum, mUUID, t1Own},
+						[]string{mNum.Name, mUUID.Name},
+						base.Add(8*time.Second),
+						base.Add(12*time.Second),
+						[]*models.Mock{t1Own},
+						phase,
+					)
+
+					// 1. Never-recorded number in a plain-OK INSERT MUST be refused
+					//    both before the first test and in a gap (and on repeat).
+					for attempt := 1; attempt <= 2; attempt++ {
+						reqBad, dcBad := mkNumReq(8000003)
+						if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBad, mm, dcBad); err != nil || ok || r != nil {
+							t.Fatalf("%s attempt %d: plain-OK INSERT with never-recorded number 8000003 must be refused, got ok=%v resp=%v err=%v", phase, attempt, ok, r, err)
+						}
+					}
+
+					// 2. Recorded exact number 2000001 still answers right after.
+					reqExact, dcExact := mkNumReq(2000001)
+					if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqExact, mm, dcExact); err != nil || !ok || r == nil {
+						t.Fatalf("%s: plain-OK INSERT with exact recorded 2000001 must answer, got ok=%v err=%v miss=%s", phase, ok, err, miss)
+					}
+
+					// 3. App-made UUID write stays allowed.
+					reqUID, dcUID := mkUUIDReq(liveUUID)
+					if r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqUID, mm, dcUID); err != nil || !ok || r == nil {
+						t.Fatalf("%s: plain-OK INSERT with fresh app-made UUID must stay allowed, got ok=%v err=%v miss=%s", phase, ok, err, miss)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestMySQL_MultipleOutsidePlainOKInsertsRefuseNeverRecordedNumber verifies
+// that when multiple outside-of-test plain-OK INSERTs of the same shape exist
+// (e.g. gap worker writes INSERT INTO log(id) VALUES (1600001..1600005)), a
+// never-recorded numeric INSERT (8000001..8000003) is refused before test 1,
+// during an open test, and in a gap between tests, for both COM_QUERY and
+// COM_STMT_EXECUTE.
+func TestMySQL_MultipleOutsidePlainOKInsertsRefuseNeverRecordedNumber(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	mkPlainOK := func() mysql.Response {
+		return mysql.Response{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Type: mysql.StatusToString(mysql.OK)},
+				Message: &mysql.OKPacket{Header: mysql.OK, AffectedRows: 1, LastInsertID: 0, StatusFlags: 2},
+			},
+		}
+	}
+
+	for _, prepared := range []bool{false, true} {
+		modeName := "COM_QUERY"
+		if prepared {
+			modeName = "COM_STMT_EXECUTE"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			const numPrepSQL = "INSERT INTO log(id) VALUES (?)"
+
+			mkNumReq := func(val int64) (mysql.Request, *wire.DecodeContext) {
+				if !prepared {
+					q := fmt.Sprintf("INSERT INTO log(id) VALUES (%d)", val)
+					req, dc := mkAutoLearnQueryLive(q)
+					dc.Database = "shop"
+					return req, dc
+				}
+				req := mysql.Request{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE)},
+						Message: &mysql.StmtExecutePacket{
+							StatementID:       1,
+							ParameterCount:    1,
+							NewParamsBindFlag: 1,
+							Parameters:        []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: val}},
+						},
+					},
+				}
+				req.SetStoredQuery(numPrepSQL)
+				dc := &wire.DecodeContext{
+					Database:      "shop",
+					StmtIDToQuery: map[uint32]string{1: numPrepSQL},
+					PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{
+						1: {StatementID: 1, NumParams: 1},
+					},
+				}
+				return req, dc
+			}
+
+			var outMocks []*models.Mock
+			var poolNames []string
+			for i := 0; i < 5; i++ {
+				recReq, _ := mkNumReq(int64(1600001 + i))
+				m := &models.Mock{
+					Version: models.GetVersion(),
+					Name:    fmt.Sprintf("gap-log-ins-%d", i+1),
+					Kind:    models.MySQL,
+					TestModeInfo: models.TestModeInfo{
+						ID:        i + 1,
+						SortOrder: int64(i + 1),
+						Lifetime:  models.LifetimeSession,
+					},
+					Spec: models.MockSpec{
+						Metadata:         map[string]string{"database": "shop", "connID": "1"},
+						ReqTimestampMock: base.Add(time.Duration(i+1) * 100 * time.Millisecond),
+						ResTimestampMock: base.Add(time.Duration(i+1)*100*time.Millisecond + time.Millisecond),
+						MySQLRequests:    []mysql.Request{recReq},
+						MySQLResponses:   []mysql.Response{mkPlainOK()},
+					},
+				}
+				outMocks = append(outMocks, m)
+				poolNames = append(poolNames, m.Name)
+			}
+
+			t1Own := mkAutoLearnQueryMock("t1-own-sel", "SELECT value FROM own WHERE id=1000001", 1, base.Add(10*time.Second))
+			t1Own.Spec.Metadata["database"] = "shop"
+			t1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+			allMocks := append(append([]*models.Mock(nil), outMocks...), t1Own)
+
+			for _, phase := range []string{"start", "inside", "gap"} {
+				t.Run(phase, func(t *testing.T) {
+					mm := seedRowMySQLManager(
+						t,
+						allMocks,
+						poolNames,
+						base.Add(8*time.Second),
+						base.Add(12*time.Second),
+						[]*models.Mock{t1Own},
+						phase,
+					)
+					for k := int64(1); k <= 3; k++ {
+						reqBad, dcBad := mkNumReq(8000000 + k)
+						if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBad, mm, dcBad); err != nil || ok || r != nil {
+							t.Fatalf("%s call %d: never-recorded INSERT INTO log(id) VALUES (%d) must be refused, got ok=%v resp=%v err=%v", phase, k, 8000000+k, ok, r, err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestMySQL_GapSingleWrite_RefusesChangedPayloadAndAllowsControls verifies that
+// a write recorded once between tests (both COM_QUERY and COM_STMT_EXECUTE)
+// refuses any never-recorded payload change (small integer, large integer, or
+// plain word) without consuming the recorded write, so the recorded write still
+// matches afterward, while moved-clock and fresh-UUID controls stay allowed and
+// app-start payload changes before the first test remain allowed.
+func TestMySQL_GapSingleWrite_RefusesChangedPayloadAndAllowsControls(t *testing.T) {
+	ctx := context.Background()
+	liveNow := time.Now().UTC().Truncate(time.Microsecond)
+	recAt := liveNow.Add(-24 * time.Hour)
+
+	mkPlainOK := func() mysql.Response {
+		return mysql.Response{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{
+					Header: &mysql.Header{PayloadLength: 7, SequenceID: 1},
+					Type:   mysql.CommandStatusToString(mysql.OK),
+				},
+				Message: &mysql.OKPacket{AffectedRows: 1},
+			},
+		}
+	}
+
+	mkExecReq := func(sqlText string, params []mysql.Parameter) (mysql.Request, *wire.DecodeContext) {
+		req := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE)},
+				Message: &mysql.StmtExecutePacket{
+					StatementID:       1,
+					ParameterCount:    len(params),
+					NewParamsBindFlag: 1,
+					Parameters:        params,
+				},
+			},
+		}
+		req.SetStoredQuery(sqlText)
+		dc := &wire.DecodeContext{
+			Database:      "shop",
+			StmtIDToQuery: map[uint32]string{1: sqlText},
+			PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{
+				1: {StatementID: 1, NumParams: uint16(len(params))},
+			},
+		}
+		return req, dc
+	}
+
+	mkGapMock := func(name string, req mysql.Request, at time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.MySQL,
+			TestModeInfo: models.TestModeInfo{
+				ID:        1,
+				SortOrder: 1,
+				Lifetime:  models.LifetimeSession,
+			},
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"database": "shop", "connID": "1"},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+				MySQLRequests:    []mysql.Request{req},
+				MySQLResponses:   []mysql.Response{mkPlainOK()},
+			},
+		}
+	}
+
+	t1Own := mkAutoLearnQueryMock("t1-own-sel", "SELECT name FROM items WHERE code = 'i1'", 1, recAt.Add(-5*time.Second))
+	t1Own.Spec.Metadata["database"] = "shop"
+	t1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+
+	seedGap := func(t *testing.T, recMock *models.Mock, phase string) *proxy.MockManager {
+		t.Helper()
+		mm := seedRowMySQLManager(
+			t,
+			[]*models.Mock{t1Own, recMock},
+			[]string{recMock.Name},
+			recAt.Add(-8*time.Second),
+			recAt.Add(-2*time.Second),
+			[]*models.Mock{t1Own},
+			phase,
+		)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		return mm
+	}
+
+	for _, prepared := range []bool{false, true} {
+		mode := "text"
+		if prepared {
+			mode = "bind"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mkReq := func(textSQL, prepSQL string, params []mysql.Parameter) (mysql.Request, *wire.DecodeContext) {
+				if !prepared {
+					req, dc := mkAutoLearnQueryLive(textSQL)
+					dc.Database = "shop"
+					return req, dc
+				}
+				return mkExecReq(prepSQL, params)
+			}
+
+			// 1. UPDATE SET customer = 9 (small int), 90210 (jump int), and
+			//    tier = 'silver' (word) must be refused BEFORE and AFTER the
+			//    recorded write without consuming the recorded write.
+			type writeCase struct {
+				name     string
+				recText  string
+				badText  string
+				prepSQL  string
+				recParam mysql.Parameter
+				badParam mysql.Parameter
+			}
+			cases := []writeCase{
+				{
+					name:     "set_customer_9_vs_7",
+					recText:  "UPDATE jobs_set SET customer = 7 WHERE code = 'job-1'",
+					badText:  "UPDATE jobs_set SET customer = 9 WHERE code = 'job-1'",
+					prepSQL:  "UPDATE jobs_set SET customer = ? WHERE code = 'job-1'",
+					recParam: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(7)},
+					badParam: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(9)},
+				},
+				{
+					name:     "set_customer_jump_90210_vs_7",
+					recText:  "UPDATE jobs_jump SET customer = 7 WHERE code = 'job-1'",
+					badText:  "UPDATE jobs_jump SET customer = 90210 WHERE code = 'job-1'",
+					prepSQL:  "UPDATE jobs_jump SET customer = ? WHERE code = 'job-1'",
+					recParam: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(7)},
+					badParam: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(90210)},
+				},
+				{
+					name:     "set_word_silver_vs_gold",
+					recText:  "UPDATE jobs_word SET tier = 'gold' WHERE code = 'job-1'",
+					badText:  "UPDATE jobs_word SET tier = 'silver' WHERE code = 'job-1'",
+					prepSQL:  "UPDATE jobs_word SET tier = ? WHERE code = 'job-1'",
+					recParam: mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "gold"},
+					badParam: mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "silver"},
+				},
+				{
+					name:     "insert_customer_9_vs_7",
+					recText:  "INSERT INTO jobs_ins (customer) VALUES (7)",
+					badText:  "INSERT INTO jobs_ins (customer) VALUES (9)",
+					prepSQL:  "INSERT INTO jobs_ins (customer) VALUES (?)",
+					recParam: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(7)},
+					badParam: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(9)},
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name+"_bad_first", func(t *testing.T) {
+					recReq, _ := mkReq(tc.recText, tc.prepSQL, []mysql.Parameter{tc.recParam})
+					mm := seedGap(t, mkGapMock("gap-write-1", recReq, recAt), "gap")
+
+					badReq, badDC := mkReq(tc.badText, tc.prepSQL, []mysql.Parameter{tc.badParam})
+					if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, mm, badDC); err != nil || ok || r != nil {
+						t.Fatalf("never-recorded write must be refused before recorded write, got ok=%v resp=%v err=%v", ok, r, err)
+					}
+
+					goodReq, goodDC := mkReq(tc.recText, tc.prepSQL, []mysql.Parameter{tc.recParam})
+					if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), goodReq, mm, goodDC); err != nil || !ok {
+						t.Fatalf("recorded write must still match after refused write, got ok=%v miss=%s err=%v", ok, miss, err)
+					}
+				})
+
+				t.Run(tc.name+"_good_first", func(t *testing.T) {
+					recReq, _ := mkReq(tc.recText, tc.prepSQL, []mysql.Parameter{tc.recParam})
+					mm := seedGap(t, mkGapMock("gap-write-2", recReq, recAt), "gap")
+
+					goodReq, goodDC := mkReq(tc.recText, tc.prepSQL, []mysql.Parameter{tc.recParam})
+					if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), goodReq, mm, goodDC); err != nil || !ok {
+						t.Fatalf("recorded write must match first, got ok=%v miss=%s err=%v", ok, miss, err)
+					}
+
+					badReq, badDC := mkReq(tc.badText, tc.prepSQL, []mysql.Parameter{tc.badParam})
+					if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, mm, badDC); err != nil || ok || r != nil {
+						t.Fatalf("never-recorded write must be refused after recorded write, got ok=%v resp=%v err=%v", ok, r, err)
+					}
+				})
+			}
+
+			// 2. Controls: moved clock timestamp and fresh UUID with customer=7
+			//    stay allowed in the gap.
+			t.Run("control_moved_date_allowed", func(t *testing.T) {
+				recTS := recAt.Format("2006-01-02 15:04:05.000000")
+				liveTS := liveNow.Format("2006-01-02 15:04:05.000000")
+				prepSQL := "UPDATE jobs_date SET customer = 7, seen_at = ? WHERE code = 'job-1'"
+				recReq, _ := mkReq(
+					fmt.Sprintf("UPDATE jobs_date SET customer = 7, seen_at = '%s' WHERE code = 'job-1'", recTS),
+					prepSQL,
+					[]mysql.Parameter{{Type: uint16(mysql.FieldTypeDateTime), Value: recAt}},
+				)
+				mm := seedGap(t, mkGapMock("gap-date-1", recReq, recAt), "gap")
+
+				liveReq, liveDC := mkReq(
+					fmt.Sprintf("UPDATE jobs_date SET customer = 7, seen_at = '%s' WHERE code = 'job-1'", liveTS),
+					prepSQL,
+					[]mysql.Parameter{{Type: uint16(mysql.FieldTypeDateTime), Value: liveNow}},
+				)
+				if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, liveDC); err != nil || !ok {
+					t.Fatalf("control moved-date write must match, got ok=%v miss=%s err=%v", ok, miss, err)
+				}
+			})
+
+			t.Run("control_new_uuid_allowed", func(t *testing.T) {
+				prepSQL := "UPDATE jobs_uuid SET customer = 7, request_id = ? WHERE code = 'job-1'"
+				recReq, _ := mkReq(
+					"UPDATE jobs_uuid SET customer = 7, request_id = '11111111-2222-4333-8444-555555555555' WHERE code = 'job-1'",
+					prepSQL,
+					[]mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "11111111-2222-4333-8444-555555555555"}},
+				)
+				mm := seedGap(t, mkGapMock("gap-uuid-1", recReq, recAt), "gap")
+
+				liveReq, liveDC := mkReq(
+					"UPDATE jobs_uuid SET customer = 7, request_id = '99999999-8888-4777-8666-555555555555' WHERE code = 'job-1'",
+					prepSQL,
+					[]mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "99999999-8888-4777-8666-555555555555"}},
+				)
+				if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, liveDC); err != nil || !ok {
+					t.Fatalf("control new-uuid write must match, got ok=%v miss=%s err=%v", ok, miss, err)
+				}
+			})
+
+			// 3. Counter-bar: strictly before the first test (app start),
+			//    startup metadata payload updates stay allowed.
+			t.Run("startup_payload_update_stays_allowed", func(t *testing.T) {
+				prepSQL := "UPDATE boot_meta SET state = ? WHERE name = 'schema'"
+				recReq, _ := mkReq(
+					"UPDATE boot_meta SET state = 'boot-1' WHERE name = 'schema'",
+					prepSQL,
+					[]mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "boot-1"}},
+				)
+				mm := seedGap(t, mkGapMock("start-meta-1", recReq, recAt), "start")
+
+				liveReq, liveDC := mkReq(
+					"UPDATE boot_meta SET state = 'boot-2' WHERE name = 'schema'",
+					prepSQL,
+					[]mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: "boot-2"}},
+				)
+				if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveReq, mm, liveDC); err != nil || !ok {
+					t.Fatalf("startup payload update before first test must stay allowed, got ok=%v miss=%s err=%v", ok, miss, err)
+				}
+			})
+		})
+	}
+}

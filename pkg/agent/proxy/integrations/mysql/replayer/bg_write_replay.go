@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
@@ -61,12 +62,24 @@ type mysqlBgWriteBuildFlight struct {
 	done chan struct{}
 }
 
+type mysqlBgWriteShapeMeta struct {
+	allEqualOK  bool
+	allSameAuth bool
+	ref         *models.Mock
+	names       map[string]struct{}
+	firstVals   []string
+	firstParams []mysql.Parameter
+	varies      []bool
+	haveFirst   bool
+}
+
 type mysqlBgWriteIndex struct {
 	mu          sync.Mutex
 	setKey      uint64
 	built       bool
 	inFlight    map[uint64]*mysqlBgWriteBuildFlight
 	byShape     map[mysqlBgWriteShapeKey][]*models.Mock
+	shapeMeta   map[mysqlBgWriteShapeKey]*mysqlBgWriteShapeMeta
 	bgWordSkels map[mysqlBgWriteShapeKey]map[string]struct{}
 	usedSeq     map[string]uint64
 	nextSeq     uint64
@@ -75,6 +88,7 @@ type mysqlBgWriteIndex struct {
 func (idx *mysqlBgWriteIndex) resetLocked() {
 	idx.built = false
 	idx.byShape = nil
+	idx.shapeMeta = nil
 	idx.bgWordSkels = nil
 	idx.usedSeq = nil
 	idx.nextSeq = 0
@@ -381,20 +395,38 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	}
 	// 2. Full recorded set filtered strictly to recordings outside all test windows.
 	visitedSet := false
-	_, _ = integrations.RangeRecordedSet(rootDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+	_, _ = integrations.RangeRecordedSet(rootDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
 			return false
 		}
 		visitedSet = true
+		if name != "" {
+			if _, dup := seenName[name]; dup {
+				return true
+			}
+			if inPool, known := integrations.InPool(rootDb, &models.Mock{Name: name}); known && !inPool &&
+				!integrations.InBackground(rootDb, name) && !integrations.IsWorkerScopeMock(rootDb, name) {
+				return true
+			}
+		}
 		if m, err := load(); err == nil && m != nil {
 			addOutside(m, false)
 		}
 		return true
 	})
 	if !visitedSet {
-		_, _ = integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
+		_, _ = integrations.RangeAllRecordedSet(rootDb, func(name string, load func() (*models.Mock, error)) bool {
 			if ctx != nil && ctx.Err() != nil {
 				return false
+			}
+			if name != "" {
+				if _, dup := seenName[name]; dup {
+					return true
+				}
+				if inPool, known := integrations.InPool(rootDb, &models.Mock{Name: name}); known && !inPool &&
+					!integrations.InBackground(rootDb, name) && !integrations.IsWorkerScopeMock(rootDb, name) {
+					return true
+				}
 			}
 			if m, err := load(); err == nil && m != nil && m.Kind == models.MySQL {
 				addOutside(m, false)
@@ -408,6 +440,7 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	}
 
 	bgWordSkels := make(map[mysqlBgWriteShapeKey]map[string]struct{}, len(byShape))
+	shapeMeta := make(map[mysqlBgWriteShapeKey]*mysqlBgWriteShapeMeta, len(byShape))
 	for k := range byShape {
 		list := byShape[k]
 		sort.SliceStable(list, func(i, j int) bool {
@@ -430,6 +463,7 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 			}
 			set[sk] = struct{}{}
 		}
+		shapeMeta[k] = buildMySQLBgWriteShapeMeta(k, list)
 	}
 
 	idx.mu.Lock()
@@ -439,6 +473,7 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	}
 	idx.setKey = setKey
 	idx.byShape = byShape
+	idx.shapeMeta = shapeMeta
 	idx.bgWordSkels = bgWordSkels
 	idx.built = true
 	if idx.usedSeq == nil {
@@ -449,6 +484,110 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 		idx.armWhenRestaged(mockDb, setKey)
 	}
 	return byShape
+}
+
+func (idx *mysqlBgWriteIndex) metaFor(key mysqlBgWriteShapeKey) *mysqlBgWriteShapeMeta {
+	idx.mu.Lock()
+	m := idx.shapeMeta[key]
+	idx.mu.Unlock()
+	return m
+}
+
+func buildMySQLBgWriteShapeMeta(k mysqlBgWriteShapeKey, list []*models.Mock) *mysqlBgWriteShapeMeta {
+	if len(list) == 0 {
+		return nil
+	}
+	ref := list[0]
+	names := make(map[string]struct{}, len(list))
+	for _, m := range list {
+		if m != nil && m.Name != "" {
+			names[m.Name] = struct{}{}
+		}
+	}
+	meta := &mysqlBgWriteShapeMeta{
+		ref:         ref,
+		names:       names,
+		allSameAuth: true,
+	}
+	refDB := ref.Spec.Metadata["database"]
+	refUser := ref.Spec.Metadata["user"]
+	refConn := ref.Spec.Metadata["connID"]
+	_, okRef := mysqlPureOKReceipt(ref)
+	meta.allEqualOK = okRef
+	for i := 1; i < len(list); i++ {
+		if meta.allEqualOK && !mysqlWriteAnswersEqualIgnoringReceipt(ref, list[i]) {
+			meta.allEqualOK = false
+		}
+		if meta.allSameAuth && (list[i].Spec.Metadata["database"] != refDB || list[i].Spec.Metadata["user"] != refUser || list[i].Spec.Metadata["connID"] != refConn) {
+			meta.allSameAuth = false
+		}
+		if !meta.allEqualOK && !meta.allSameAuth {
+			break
+		}
+	}
+	allVary := func(varies []bool) bool {
+		for _, v := range varies {
+			if !v {
+				return false
+			}
+		}
+		return len(varies) > 0
+	}
+	switch k.reqType {
+	case comQuery:
+		for _, m := range list {
+			rs := extractQueryShape(queryMockSQL(m))
+			if rs == nil || !rs.ok {
+				continue
+			}
+			if !meta.haveFirst {
+				meta.firstVals = append([]string(nil), rs.literals...)
+				meta.varies = make([]bool, len(rs.literals))
+				meta.haveFirst = true
+				continue
+			}
+			if len(rs.literals) != len(meta.firstVals) {
+				continue
+			}
+			for j := range meta.firstVals {
+				if rs.literals[j] != meta.firstVals[j] {
+					meta.varies[j] = true
+				}
+			}
+			if allVary(meta.varies) {
+				break
+			}
+		}
+	case comStmtExecute:
+		for _, m := range list {
+			var expExec *mysql.StmtExecutePacket
+			for j := range m.Spec.MySQLRequests {
+				if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+					expExec = ep
+					break
+				}
+			}
+			if expExec == nil || len(expExec.Parameters) < k.paramLen {
+				continue
+			}
+			rp := expExec.Parameters[:k.paramLen]
+			if !meta.haveFirst {
+				meta.firstParams = append([]mysql.Parameter(nil), rp...)
+				meta.varies = make([]bool, len(rp))
+				meta.haveFirst = true
+				continue
+			}
+			for j := range meta.firstParams {
+				if !sameMySQLParamExact(rp[j], meta.firstParams[j], false) {
+					meta.varies[j] = true
+				}
+			}
+			if allVary(meta.varies) {
+				break
+			}
+		}
+	}
+	return meta
 }
 
 func (idx *mysqlBgWriteIndex) wordSkeletonsFor(
@@ -474,14 +613,167 @@ func (idx *mysqlBgWriteIndex) hasShape(
 	return len(byShape[key]) > 0
 }
 
+// mysqlBgWriteSlotDiffAllowed reports whether a differing literal or parameter
+// slot in an in-test background write may be excused. A differing value is
+// refused if it came from the open test's inbound request; a fixed slot may
+// differ only as a moved clock; and a varying slot may differ only when it is
+// a moved clock or app-made token allowed by the shared outside write policy,
+// or a non-key payload value anchored by an equal fixed slot in the statement.
+func mysqlBgWriteSlotDiffAllowed(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	ref *models.Mock,
+	baseOpts dynamicval.Options,
+	colName string,
+	role mysqlOutsideSlotRole,
+	hasEqualFixedAnchor bool,
+	varies bool,
+	recVal string,
+	liveVal string,
+) bool {
+	if liveVal == recVal {
+		return true
+	}
+	if mysqlLiveValueKnownFromInbound(mockDb, baseOpts, liveVal) {
+		return false
+	}
+	if !varies {
+		return mysqlValueLooksLikeClockDateOrTime(recVal) && mysqlValueLooksLikeClockDateOrTime(liveVal)
+	}
+	cOpts := baseOpts
+	if ref != nil {
+		cOpts.RecordedAt = ref.Spec.ReqTimestampMock
+	}
+	cOpts.AppZone = mysqlAppZoneOf(ctx)
+	cOpts.FieldName = colName
+	cOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+	cOpts.ClockZonePinReadOnly = true
+	verdict, kind, _ := dynamicval.MatchFieldValueVerdict(colName, recVal, liveVal, cOpts)
+	if verdict == dynamicval.VerdictAppMinted {
+		return mysqlOutsideChangedAllowed(mockDb, ref, verdict, kind, false, true, integrations.OutsideRecordingWriteRefuse)
+	}
+	if mysqlValueLooksLikeClockDateOrTime(recVal) && mysqlValueLooksLikeClockDateOrTime(liveVal) {
+		return mysqlOutsideChangedAllowed(mockDb, ref, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true, integrations.OutsideRecordingWriteRefuse)
+	}
+	if role == mysqlSlotRolePayload && hasEqualFixedAnchor && !isMySQLRowKeyColumnName(colName) {
+		return true
+	}
+	return false
+}
+
+// mysqlBgWriteFixedSlotsFitFromMeta checks fixed and varying slot rules against
+// precomputed shape slot values so repeated calls on large sets stay O(slots).
+func mysqlBgWriteFixedSlotsFitFromMeta(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	liveStatementParams int,
+	ref *models.Mock,
+	firstVals []string,
+	firstParams []mysql.Parameter,
+	varies []bool,
+	haveFirst bool,
+) bool {
+	if req.Header == nil || !haveFirst {
+		return true
+	}
+	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+	fnames := extractSQLValueFieldNames(liveSQL)
+	switch req.Header.Type {
+	case comQuery:
+		liveShape := extractQueryShape(liveSQL)
+		if liveShape == nil || !liveShape.ok || len(liveShape.literals) == 0 {
+			return true
+		}
+		n := len(liveShape.literals)
+		if len(firstVals) != n || len(varies) != n {
+			return true
+		}
+		roles, _, rolesOK := classifyMySQLOutsideSlotRoles(liveSQL, false)
+		hasEqualFixedAnchor := false
+		for k := 0; k < n; k++ {
+			if !varies[k] && liveShape.literals[k] == firstVals[k] {
+				hasEqualFixedAnchor = true
+				break
+			}
+		}
+		for k := 0; k < n; k++ {
+			lv := liveShape.literals[k]
+			rv := firstVals[k]
+			if lv == rv {
+				continue
+			}
+			colName := ""
+			if k < len(fnames.litCols) {
+				colName = fnames.litCols[k]
+			}
+			role := mysqlSlotRoleUnknown
+			if rolesOK && k < len(roles) {
+				role = roles[k]
+			}
+			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, baseOpts, colName, role, hasEqualFixedAnchor, varies[k], unquoteSQLLiteral(rv), unquoteSQLLiteral(lv)) {
+				return false
+			}
+		}
+		return true
+
+	case comStmtExecute:
+		actExec, _ := req.Message.(*mysql.StmtExecutePacket)
+		if actExec == nil {
+			return true
+		}
+		liveParams := executeOwnParameters(actExec, liveStatementParams)
+		n := len(liveParams)
+		if n == 0 || len(firstParams) != n || len(varies) != n {
+			return true
+		}
+		roles, _, rolesOK := classifyMySQLOutsideSlotRoles(liveSQL, true)
+		hasEqualFixedAnchor := false
+		for k := 0; k < n; k++ {
+			if !varies[k] && sameMySQLParamExact(firstParams[k], liveParams[k], false) {
+				hasEqualFixedAnchor = true
+				break
+			}
+		}
+		for k := 0; k < n; k++ {
+			if sameMySQLParamExact(firstParams[k], liveParams[k], false) {
+				continue
+			}
+			ls, lOK := rawMySQLParamScalarText(liveParams[k].Value)
+			rs, rOK := rawMySQLParamScalarText(firstParams[k].Value)
+			if !lOK || !rOK {
+				return false
+			}
+			colName := ""
+			if k < len(fnames.paramCols) {
+				colName = fnames.paramCols[k]
+			}
+			role := mysqlSlotRoleUnknown
+			if rolesOK && k < len(roles) {
+				role = roles[k]
+			}
+			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, baseOpts, colName, role, hasEqualFixedAnchor, varies[k], rs, ls) {
+				return false
+			}
+		}
+		return true
+	}
+	return true
+}
+
 // mysqlBgWriteFixedSlotsFit verifies that:
 //  1. Every literal/parameter slot that is constant across ALL outside
 //     recordings of this shape either equals the live value OR is a dynamic
-//     clock/app-minted value (preventing e.g. WHERE tenant_id='system' from
-//     answering a test's WHERE tenant_id='victim' write).
-//  2. No differing live value is known from the open test's inbound request
+//     clock value (preventing e.g. WHERE tenant_id='system' from answering a
+//     test's WHERE tenant_id='victim' write).
+//  2. Every varying slot that differs is a moved clock or app-made token
+//     approved by the shared outside write policy, or a non-key payload value
+//     anchored by an equal fixed slot in the same statement.
+//  3. No differing live value is known from the open test's inbound request
 //     (preventing a test's own write from being swallowed as background).
 func mysqlBgWriteFixedSlotsFit(
+	ctx context.Context,
 	mockDb integrations.MockMemDb,
 	req mysql.Request,
 	liveSQL string,
@@ -491,7 +783,15 @@ func mysqlBgWriteFixedSlotsFit(
 	if len(outside) < 2 || req.Header == nil {
 		return false
 	}
-	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+	ref := outside[0]
+	allVary := func(varies []bool) bool {
+		for _, v := range varies {
+			if !v {
+				return false
+			}
+		}
+		return len(varies) > 0
+	}
 	switch req.Header.Type {
 	case comQuery:
 		liveShape := extractQueryShape(liveSQL)
@@ -520,22 +820,11 @@ func mysqlBgWriteFixedSlotsFit(
 					varies[k] = true
 				}
 			}
-		}
-		if !haveFirst {
-			return true
-		}
-		for k := 0; k < n; k++ {
-			lv := liveShape.literals[k]
-			if lv != firstVals[k] && mysqlLiveValueKnownFromInbound(mockDb, baseOpts, lv) {
-				return false
-			}
-			if !varies[k] && lv != firstVals[k] {
-				if !mysqlValueLooksLikeClockDateOrTime(firstVals[k]) || !mysqlValueLooksLikeClockDateOrTime(lv) {
-					return false
-				}
+			if allVary(varies) {
+				break
 			}
 		}
-		return true
+		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, firstVals, nil, varies, haveFirst)
 
 	case comStmtExecute:
 		actExec, _ := req.Message.(*mysql.StmtExecutePacket)
@@ -575,26 +864,11 @@ func mysqlBgWriteFixedSlotsFit(
 					varies[k] = true
 				}
 			}
-		}
-		if !haveFirst {
-			return true
-		}
-		for k := 0; k < n; k++ {
-			if sameMySQLParamExact(firstParams[k], liveParams[k], false) {
-				continue
-			}
-			ls, lOK := rawMySQLParamScalarText(liveParams[k].Value)
-			if lOK && mysqlLiveValueKnownFromInbound(mockDb, baseOpts, ls) {
-				return false
-			}
-			if !varies[k] {
-				rs, rOK := rawMySQLParamScalarText(firstParams[k].Value)
-				if !rOK || !lOK || !mysqlValueLooksLikeClockDateOrTime(rs) || !mysqlValueLooksLikeClockDateOrTime(ls) {
-					return false
-				}
+			if allVary(varies) {
+				break
 			}
 		}
-		return true
+		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, nil, firstParams, varies, haveFirst)
 	}
 	return true
 }
@@ -628,6 +902,35 @@ func pickMySQLInTestBackgroundWrite(
 	}
 	byShape := idx.ensureBuilt(ctx, mockDb, gate)
 	rawOutside := byShape[shapeKey]
+	shapeMeta := idx.metaFor(shapeKey)
+
+	// Fast O(1) rejection on large homogeneous outside shapes: when every
+	// recording of this shape shares one DB/user and precomputed metadata
+	// already proves either non-equal answers or disallowed slot diffs (e.g.
+	// never-recorded numeric INSERTs), avoid walking thousands of mocks.
+	if len(rawOutside) >= 2 && shapeMeta != nil && shapeMeta.allSameAuth && (decodeCtx == nil || !decodeCtx.InTx) {
+		extraOutside := false
+		for _, m := range cands {
+			if m != nil && (testsOwn == nil || !testsOwn(m)) {
+				if m.Name == "" {
+					extraOutside = true
+					break
+				}
+				if _, known := shapeMeta.names[m.Name]; !known {
+					extraOutside = true
+					break
+				}
+			}
+		}
+		if !extraOutside {
+			if !mysqlMockMatchesLiveWHO(mockDb, shapeMeta.ref, decodeCtx) || !shapeMeta.allEqualOK {
+				return nil, false
+			}
+			if !mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, shapeMeta.ref, shapeMeta.firstVals, shapeMeta.firstParams, shapeMeta.varies, shapeMeta.haveFirst) {
+				return nil, false
+			}
+		}
+	}
 
 	// Also merge any explicitly outside recordings present in cands (defensive for
 	// unit tests that stage mocks only in the session pool without RangeRecordedSet).
@@ -701,7 +1004,7 @@ func pickMySQLInTestBackgroundWrite(
 			return nil, false
 		}
 	}
-	if !mysqlBgWriteFixedSlotsFit(mockDb, req, liveSQL, liveStatementParams, outside) {
+	if !mysqlBgWriteFixedSlotsFit(ctx, mockDb, req, liveSQL, liveStatementParams, outside) {
 		return nil, false
 	}
 

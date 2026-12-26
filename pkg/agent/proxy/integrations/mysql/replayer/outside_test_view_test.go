@@ -288,7 +288,7 @@ func TestMySQLOutsideTestView_InTestStillRefusesDrift(t *testing.T) {
 func TestMySQLOutsideTestView_DifferentTxStateNotRefused(t *testing.T) {
 	t0 := diffBase.Add(-5 * time.Second)
 	// Recorded outside a transaction (status 0x0002 = AUTOCOMMIT, bit 0 IN_TRANS = 0).
-	idleRec := makeRoleInsertMock("boot-idle", "1111", "admin", t0, 0x0002)
+	idleRec := makeRoleInsertMock("boot-idle", "11111111-1111-1111-1111-111111111111", "admin", t0, 0x0002)
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 	defer mm.Close()
 	mm.SetMocksWithWindow(nil, []*models.Mock{idleRec}, models.BaseTime, time.Now().Add(time.Hour))
@@ -302,7 +302,7 @@ func TestMySQLOutsideTestView_DifferentTxStateNotRefused(t *testing.T) {
 		StmtIDToQuery:      map[uint32]string{},
 		NextStmtID:         100,
 	}
-	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('9999', 'admin')"), mm, dctx)
+	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('99999999-9999-9999-9999-999999999999', 'admin')"), mm, dctx)
 	if err != nil || !ok || resp.Payload != "ok-boot-idle" {
 		t.Fatalf("outside-test different tx state (InTx=true vs idle): ok=%v resp=%v miss=%s err=%v", ok, resp, miss, err)
 	}

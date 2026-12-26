@@ -19,14 +19,55 @@ func init() {
 	models.RegisterRequestKeys(models.MySQL, mysqlColdCacheRequestKeysOfMock)
 }
 
+const (
+	mysqlConnHSKey     = "conn:hs"
+	mysqlConnInitDBKey = "conn:initdb"
+	mysqlConnChUserKey = "conn:chuser"
+	mysqlConnPrepKey   = "conn:prep"
+)
+
+var (
+	mysqlConnIndexKeys = []string{mysqlConnHSKey, mysqlConnInitDBKey, mysqlConnChUserKey, mysqlConnPrepKey}
+	mysqlAuthIndexKeys = []string{mysqlConnHSKey, mysqlConnInitDBKey, mysqlConnChUserKey}
+)
+
 // mysqlColdCacheRequestKeysOfMock registers the request keys under which
 // DiskMocks.RangeKeys indexes MySQL recordings for request-keyed
-// ColdCacheReadPool lookups (matching mysqlColdCacheRequestKeys).
+// ColdCacheReadPool, app-start disk lookup, and connection metadata lookups
+// (matching mysqlColdCacheRequestKeys).
 func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
-	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 {
+	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
 		return nil
 	}
-	keys, _ := mysqlColdCacheRequestKeys(m.Spec.MySQLRequests[0], nil)
+	var keys []string
+	if len(m.Spec.MySQLRequests) == 1 {
+		keys, _ = mysqlColdCacheRequestKeys(m.Spec.MySQLRequests[0], nil)
+	}
+	var hasHS, hasInitDB, hasChUser, hasPrep bool
+	for i := range m.Spec.MySQLRequests {
+		switch m.Spec.MySQLRequests[i].Message.(type) {
+		case *mysql.HandshakeResponse41Packet, mysql.HandshakeResponse41Packet:
+			hasHS = true
+		case *mysql.InitDBPacket, mysql.InitDBPacket:
+			hasInitDB = true
+		case *mysql.ChangeUserPacket, mysql.ChangeUserPacket:
+			hasChUser = true
+		case *mysql.StmtPreparePacket, mysql.StmtPreparePacket:
+			hasPrep = true
+		}
+	}
+	if hasHS {
+		keys = append(keys, mysqlConnHSKey)
+	}
+	if hasInitDB {
+		keys = append(keys, mysqlConnInitDBKey)
+	}
+	if hasChUser {
+		keys = append(keys, mysqlConnChUserKey)
+	}
+	if hasPrep {
+		keys = append(keys, mysqlConnPrepKey)
+	}
 	return keys
 }
 
@@ -62,12 +103,10 @@ func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext)
 		id := sqlStatementIdentity(q)
 		if id == "" {
 			// Legacy recordings (v3.6.x) did not persist the prepared query text
-			// on COM_STMT_EXECUTE packets; index them under a dedicated unnamed
-			// bucket so ColdCacheReadPool can resolve them via COM_STMT_PREPARE.
-			if decodeCtx == nil {
-				return []string{keyExecute + "<unnamed>"}, ""
-			}
-			return nil, ""
+			// on COM_STMT_EXECUTE packets; index and look them up under a
+			// dedicated unnamed bucket so keyed lookup never falls back to an
+			// unkeyed walk.
+			return []string{keyExecute + "<unnamed>"}, ""
 		}
 		if decodeCtx != nil {
 			return []string{keyExecute + foldKey(id), keyExecute + "<unnamed>"}, sqlLogShape(q)
@@ -279,7 +318,15 @@ func scanMySQLConnUsers(mockDb integrations.MockMemDb, useRecordedSet bool) mysq
 	}
 	visitedRange := false
 	if useRecordedSet {
-		if _, err := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+		usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, mysqlConnIndexKeys, func(_ string, load func() (*models.Mock, error)) bool {
+			if m, err := load(); err == nil && m != nil {
+				scanOne(m)
+			}
+			return true
+		})
+		if usedIdx && keyErr == nil {
+			visitedRange = true
+		} else if _, err := integrations.RangeRecordedSet(mockDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
 			visitedRange = true
 			if m, err := load(); err == nil && m != nil {
 				scanOne(m)

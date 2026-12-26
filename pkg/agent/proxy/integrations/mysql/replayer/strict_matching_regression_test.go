@@ -378,23 +378,36 @@ func TestMySQLStrictMatching_M4_NoticeKeysSpentReadAndProbeSilent(t *testing.T) 
 	})
 
 	t.Run("extra_read_with_other_id_emits_notice_and_probe_leaves_no_trace", func(t *testing.T) {
-		core, logs := observer.New(zap.InfoLevel)
-		logger := zap.New(core)
 		sql := "SELECT * FROM orders WHERE order_no = ?"
-		m1 := mkTestMySQLExecMock(t, "m4-ord-1", sql, []mysql.Parameter{{Type: 0xfe, Value: "ORD-1001"}}, "ord-1001-row", base.Add(time.Second), nil)
-		m1.Spec.Metadata["database"] = "shop"
-		mm := makeExactTestMySQLManager(t, "m4-spent-read", []*models.Mock{m1}, nil, []*models.Mock{m1}, winStart, winEnd, base.Add(time.Minute))
 		dctx := &wire.DecodeContext{
 			Database:           "shop",
 			StmtIDToQuery:      map[uint32]string{1: sql},
 			PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{1: {StatementID: 1, NumParams: 1}},
 		}
+		// Unmarked extra read with another id against an already-used own recording must be refused.
+		mUnmarked := mkTestMySQLExecMock(t, "m4-ord-unmarked", sql, []mysql.Parameter{{Type: 0xfe, Value: "ORD-1001"}}, "ord-1001-row", base.Add(time.Second), nil)
+		mUnmarked.Spec.Metadata["database"] = "shop"
+		mmUnmarked := makeExactTestMySQLManager(t, "m4-spent-read-unmarked", []*models.Mock{mUnmarked}, nil, []*models.Mock{mUnmarked}, winStart, winEnd, base.Add(time.Minute))
+		if r1, ok1, _, err1 := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{{Type: 0xfe, Value: "ORD-1001"}}), mmUnmarked, dctx); err1 != nil || !ok1 || okInfo(r1) != "ord-1001-row" {
+			t.Fatalf("unmarked call 1 ORD-1001: got (%q, %v, %v), want ord-1001-row", okInfo(r1), ok1, err1)
+		}
+		if r2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{{Type: 0xfe, Value: "ORD-1002"}}), mmUnmarked, dctx); err2 != nil || ok2 {
+			t.Fatalf("unmarked call 2 ORD-1002 against used own recording must be refused, got (%q, %v, %v)", okInfo(r2), ok2, err2)
+		}
+
+		// Explicitly noise-marked field still allows spent-read fallback and emits the notice.
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
+		m1 := mkTestMySQLExecMock(t, "m4-ord-1", sql, []mysql.Parameter{{Type: 0xfe, Value: "ORD-1001"}}, "ord-1001-row", base.Add(time.Second), nil)
+		m1.Spec.Metadata["database"] = "shop"
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+		mm := makeExactTestMySQLManager(t, "m4-spent-read", []*models.Mock{m1}, nil, []*models.Mock{m1}, winStart, winEnd, base.Add(time.Minute))
 		// Call 1: exact ORD-1001 consumes m1.
 		r1, ok1, _, err1 := replayer.MatchForTest(ctx, logger, liveExecReq(1, []mysql.Parameter{{Type: 0xfe, Value: "ORD-1001"}}), mm, dctx)
 		if err1 != nil || !ok1 || okInfo(r1) != "ord-1001-row" {
 			t.Fatalf("call 1 ORD-1001: got (%q, %v, %v), want ord-1001-row", okInfo(r1), ok1, err1)
 		}
-		// Call 2: extra read with ORD-1002 hits Door (d) spent-read fallback -> MUST emit a notice!
+		// Call 2: noise-marked extra read with ORD-1002 hits spent-read fallback -> MUST emit a notice!
 		r2, ok2, _, err2 := replayer.MatchForTest(ctx, logger, liveExecReq(1, []mysql.Parameter{{Type: 0xfe, Value: "ORD-1002"}}), mm, dctx)
 		if err2 != nil || !ok2 || okInfo(r2) != "ord-1001-row" {
 			t.Fatalf("call 2 ORD-1002: got (%q, %v, %v), want ord-1001-row", okInfo(r2), ok2, err2)
@@ -416,8 +429,10 @@ func TestMySQLStrictMatching_M4_NoticeKeysSpentReadAndProbeSilent(t *testing.T) 
 		sql := "SELECT * FROM invoices WHERE ref = ?"
 		m1 := mkTestMySQLExecMock(t, "m4-p1", sql, []mysql.Parameter{{Type: 0xfe, Value: "INV-1001"}}, "inv-1", base.Add(1*time.Second), nil)
 		m1.Spec.Metadata["database"] = "shop"
+		m1.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
 		m2 := mkTestMySQLExecMock(t, "m4-p2", sql, []mysql.Parameter{{Type: 0xfe, Value: "INV-1002"}}, "inv-2", base.Add(2*time.Second), nil)
 		m2.Spec.Metadata["database"] = "shop"
+		m2.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
 		mm := makeExactTestMySQLManager(t, "m4-probe", []*models.Mock{m1, m2}, nil, []*models.Mock{m1, m2}, winStart, winEnd, base.Add(time.Minute))
 		dctx := &wire.DecodeContext{
 			Database:           "shop",
@@ -6437,11 +6452,11 @@ func TestMySQL_NightsTwoAndSevenMovedClock(t *testing.T) {
 			return nil
 		})
 		mm.SetFilteredMocks(all)
-		mm.SetMocksWithWindow(all, nil, models.BaseTime, recNow.Add(time.Hour))
 		if outside {
-			mm.SetMocksWithWindow(nil, all, time.Time{}, time.Time{})
+			mm.SetMocksWithWindow(nil, all, models.BaseTime, time.Time{})
 			mm.SetExactMatching(true)
 		} else {
+			mm.SetMocksWithWindow(all, nil, models.BaseTime, recNow.Add(time.Hour))
 			mm.SetMocksWithWindow(own, pool, recNow.Add(-time.Minute), recNow.Add(time.Hour))
 			mm.ServeExactTest(testName, own)
 		}

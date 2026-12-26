@@ -8,6 +8,7 @@ import (
 	"hash"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1051,13 +1052,40 @@ func (idx *mysqlSetAuthIndex) ensureBuilt(mockDb integrations.MockMemDb) {
 	}
 
 	visited := false
-	_, _ = integrations.RangeRecordedSetRequestsOnly(rootDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
-		visited = true
+	if usedIdx, keyErr := integrations.RangeRecordedSetByKeys(rootDb, models.MySQL, mysqlAuthIndexKeys, func(_ string, load func() (*models.Mock, error)) bool {
 		if m, err := load(); err == nil && m != nil {
 			recordMock(m)
 		}
 		return true
-	})
+	}); usedIdx && keyErr == nil {
+		if ms, err := rootDb.GetStartupMocks(); err == nil {
+			for _, m := range ms {
+				recordMock(m)
+			}
+		}
+		if ms, err := rootDb.GetSessionScopedMocks(); err == nil {
+			for _, m := range ms {
+				recordMock(m)
+			}
+		}
+		if ms, err := rootDb.GetPerTestMocksInWindow(); err == nil {
+			for _, m := range ms {
+				recordMock(m)
+			}
+		}
+		if len(dbs) > 0 || len(users) > 0 {
+			visited = true
+		}
+	}
+	if !visited {
+		_, _ = integrations.RangeRecordedSetRequestsOnly(rootDb, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+			visited = true
+			if m, err := load(); err == nil && m != nil {
+				recordMock(m)
+			}
+			return true
+		})
+	}
 	if !visited {
 		_, _ = integrations.RangeAllRecordedSetRequestsOnly(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
 			visited = true
@@ -1523,33 +1551,76 @@ func isMySQLPlainNonYearSmallInt(s string) bool {
 	return true
 }
 
+// isMySQLPlainNonDateInt reports whether s is a 1..8 digit ASCII decimal
+// integer that cannot be a 4-digit calendar year (1900..2199), a 6-digit
+// compact YYYYMM/YYYYWW (1900..2199 prefix), or an 8-digit compact YYYYMMDD
+// (1900..2199 prefix). With an empty field name and no inbound-pair or
+// observed-changing override, dynamicval.MatchFieldValueVerdict always returns
+// VerdictDifferent for any two distinct values satisfying this predicate.
+func isMySQLPlainNonDateInt(s string) bool {
+	n := len(s)
+	if n == 0 || n > 8 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	if n == 4 || n == 6 || n == 8 {
+		y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+		if y >= 1900 && y <= 2199 {
+			return false
+		}
+	}
+	return true
+}
+
 // mysqlOutsideSlotDiffAllowed reports whether slot k differing from rv to lv
 // is safe for the outside-of-test released fallback: row-identifying keys must
-// match identically or be clock/app-made (VerdictAppMinted); write payloads
-// and non-equality filters (when the row key matched) may differ.
+// match identically or pass the outside-recording changed-value guard; write
+// payloads may differ freely only at app start (before the first test), while
+// in between-test gaps differing write payloads must still pass dynamicval and
+// the outside-recording changed-value guard; non-equality read filters (when
+// the row key matched) may differ.
 func mysqlOutsideSlotDiffAllowed(
 	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	m *models.Mock,
+	colName string,
 	slotRole mysqlOutsideSlotRole,
 	hasRowKey bool,
 	isWrite bool,
 	rv, lv string,
 	cOpts dynamicval.Options,
 ) bool {
-	if isWrite && slotRole == mysqlSlotRolePayload {
+	if isWrite && slotRole == mysqlSlotRolePayload && isMySQLAtAppStart(mockDb) {
 		return true
 	}
 	if !isWrite && slotRole == mysqlSlotRoleFilter && hasRowKey {
 		return true
 	}
-	if isMySQLPlainNonYearSmallInt(rv) && isMySQLPlainNonYearSmallInt(lv) {
+	if cOpts.IsInboundPair == nil && !cOpts.ObservedChanging &&
+		isMySQLPlainNonDateInt(rv) && isMySQLPlainNonDateInt(lv) {
 		return false
 	}
-	v, _ := evaluateMySQLCompoundOrIdentPair(ctx, "", rv, lv, cOpts, false)
+	cOpts.FieldName = colName
+	var tr mysqlUnclearTracker
+	v, _ := evaluateMySQLCompoundOrIdentPairWithMode(ctx, colName, rv, lv, cOpts, false, false, &tr, nil)
 	if v == dynamicval.VerdictAppMinted {
-		return true
+		return mysqlOutsideChangedAllowed(mockDb, m, v, tr.outsideGuardKind(), false, isWrite)
 	}
-	if isWrite && (v == dynamicval.VerdictUnclear || (looksLikeMySQLUUID36(rv) && looksLikeMySQLUUID36(lv))) {
-		return true
+	if isWrite && looksLikeMySQLUUID36(rv) && looksLikeMySQLUUID36(lv) {
+		return mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, true)
+	}
+	if isWrite && !cOpts.Now.IsZero() && mysqlValueLooksLikeClockDateOrTime(rv) && mysqlValueLooksLikeClockDateOrTime(lv) &&
+		(mysqlNearClockExactDistance(rv, lv, cOpts) ||
+			!mysqlValueHasClockDistanceMismatch(mockDb, rv, lv, cOpts, true, true, false) ||
+			(slotRole == mysqlSlotRolePayload && !cOpts.RecordedAt.IsZero() && !dynamicval.OutsideToInsideClockMismatchWithOptions(rv, cOpts.RecordedAt, lv, cOpts.Now, cOpts))) {
+		return mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true)
+	}
+	if isWrite && v == dynamicval.VerdictUnclear {
+		return mysqlOutsideChangedAllowed(mockDb, m, v, tr.outsideGuardKind(), false, true)
 	}
 	return false
 }
@@ -1942,6 +2013,37 @@ func mysqlSetHasSingleRecordedValueAtSlotForCand(
 		return res
 	}
 
+	if req.Header != nil && req.Header.Type == comStmtExecute {
+		slotKeys, _ := mysqlColdCacheRequestKeys(req, decodeCtx)
+		if cand != nil {
+			for _, ck := range mysqlColdCacheRequestKeysOfMock(cand) {
+				if ck == mysqlConnHSKey || ck == mysqlConnInitDBKey || ck == mysqlConnChUserKey || ck == mysqlConnPrepKey {
+					continue
+				}
+				dup := false
+				for _, ek := range slotKeys {
+					if ek == ck {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					slotKeys = append(slotKeys, ck)
+				}
+			}
+		}
+		if len(slotKeys) > 0 {
+			if usedIdx, err := integrations.RangeRecordedSetByKeys(target, models.MySQL, slotKeys, func(_ string, load func() (*models.Mock, error)) bool {
+				m, err := load()
+				if err != nil {
+					return true
+				}
+				return visitMock(m)
+			}); usedIdx && err == nil {
+				return finishResult()
+			}
+		}
+	}
 	if whole, err := integrations.RangeRecordedSet(target, models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
 		m, err := load()
 		if err != nil {
@@ -2002,6 +2104,7 @@ type mysqlOutsideSecondLookEval struct {
 	decodeCtx           *wire.DecodeContext
 	isWrite             bool
 
+	heavyInit   bool
 	baseOpts    dynamicval.Options
 	hasKnown    bool
 	liveDB      string
@@ -2010,6 +2113,7 @@ type mysqlOutsideSecondLookEval struct {
 	roles     []mysqlOutsideSlotRole
 	hasRowKey bool
 	rolesOK   bool
+	fnames    sqlFieldNames
 
 	// COM_QUERY precomputed fields
 	liveShape    *queryShape
@@ -2046,20 +2150,9 @@ func newMySQLOutsideSecondLookEval(
 	if mockDb == nil || req.Header == nil {
 		return ev
 	}
-	ev.baseOpts = newMySQLDynamicValBaseOpts(nil, mockDb)
-	ev.hasKnown = ev.baseOpts.IsKnownValue != nil || ev.baseOpts.IsKnownDate != nil || ev.baseOpts.HasInboundDay != nil
 	ev.liveDB, _ = mysqlLiveDBAndUser(decodeCtx)
-	if ev.liveDB != "" {
-		ev.liveDBInSet = mysqlSetHasRecordedDB(mockDb, ev.liveDB)
-	}
-	liveValKnown := func(v string) bool {
-		if !ev.hasKnown || v == "" {
-			return false
-		}
-		if ev.baseOpts.IsKnownValue != nil && ev.baseOpts.IsKnownValue(v) {
-			return true
-		}
-		return mysqlLiveValueKnownFromInbound(mockDb, ev.baseOpts, v)
+	if liveSQL != "" {
+		ev.fnames = extractSQLValueFieldNames(liveSQL)
 	}
 	switch req.Header.Type {
 	case comQuery:
@@ -2068,11 +2161,8 @@ func newMySQLOutsideSecondLookEval(
 		ev.liveShape = extractQueryShape(liveSQL)
 		if ev.liveShape != nil && ev.liveShape.ok && len(ev.liveShape.literals) > 0 {
 			ev.liveLits = make([]string, len(ev.liveShape.literals))
-			ev.liveLitKnown = make([]bool, len(ev.liveShape.literals))
 			for k, raw := range ev.liveShape.literals {
-				u := unquoteSQLLiteral(raw)
-				ev.liveLits[k] = u
-				ev.liveLitKnown[k] = liveValKnown(u)
+				ev.liveLits[k] = unquoteSQLLiteral(raw)
 			}
 		}
 	case comStmtExecute:
@@ -2084,12 +2174,10 @@ func newMySQLOutsideSecondLookEval(
 			if len(ev.liveParams) > 0 {
 				ev.liveParamText = make([]string, len(ev.liveParams))
 				ev.liveParamTextOK = make([]bool, len(ev.liveParams))
-				ev.liveParamKnown = make([]bool, len(ev.liveParams))
 				for k := range ev.liveParams {
 					if ls, ok := rawMySQLParamScalarText(ev.liveParams[k].Value); ok {
 						ev.liveParamText[k] = ls
 						ev.liveParamTextOK[k] = true
-						ev.liveParamKnown[k] = liveValKnown(ls)
 					}
 				}
 			}
@@ -2098,7 +2186,112 @@ func newMySQLOutsideSecondLookEval(
 	return ev
 }
 
+func (ev *mysqlOutsideSecondLookEval) ensureHeavyInit() {
+	if ev == nil || ev.heavyInit || ev.mockDb == nil || ev.req.Header == nil {
+		return
+	}
+	ev.heavyInit = true
+	ev.baseOpts = newMySQLDynamicValBaseOpts(nil, ev.mockDb)
+	ev.hasKnown = ev.baseOpts.IsKnownValue != nil || ev.baseOpts.IsKnownDate != nil || ev.baseOpts.HasInboundDay != nil
+	if ev.liveDB != "" {
+		ev.liveDBInSet = mysqlSetHasRecordedDB(ev.mockDb, ev.liveDB)
+	}
+	liveValKnown := func(v string) bool {
+		if !ev.hasKnown || v == "" {
+			return false
+		}
+		if ev.baseOpts.IsKnownValue != nil && ev.baseOpts.IsKnownValue(v) {
+			return true
+		}
+		return mysqlLiveValueKnownFromInbound(ev.mockDb, ev.baseOpts, v)
+	}
+	switch ev.req.Header.Type {
+	case comQuery:
+		if len(ev.liveLits) > 0 {
+			ev.liveLitKnown = make([]bool, len(ev.liveLits))
+			for k, u := range ev.liveLits {
+				ev.liveLitKnown[k] = liveValKnown(u)
+			}
+		}
+	case comStmtExecute:
+		if len(ev.liveParams) > 0 {
+			ev.liveParamKnown = make([]bool, len(ev.liveParams))
+			for k := range ev.liveParams {
+				if ev.liveParamTextOK[k] {
+					ev.liveParamKnown[k] = liveValKnown(ev.liveParamText[k])
+				}
+			}
+		}
+	}
+}
+
+func (ev *mysqlOutsideSecondLookEval) matchesCandidateShape(m *models.Mock) bool {
+	if ev == nil || m == nil || ev.req.Header == nil || len(m.Spec.MySQLRequests) == 0 {
+		return false
+	}
+	switch ev.req.Header.Type {
+	case comQuery:
+		recSQL := queryMockSQL(m)
+		if recSQL == "" || ev.liveSQL == "" {
+			return false
+		}
+		if fastSQLStatementIdentity(recSQL) == ev.liveSQLNorm {
+			return true
+		}
+		if ev.liveShape == nil || !ev.liveShape.ok {
+			return false
+		}
+		recShape := extractQueryShape(recSQL)
+		if recShape == nil || !recShape.ok || len(ev.liveShape.literals) != len(recShape.literals) {
+			return false
+		}
+		if recShape.template == ev.liveShape.template {
+			return true
+		}
+		pairs, ok := extractSQLDifferingTablePairs(recShape.template, ev.liveShape.template)
+		return ok && len(pairs) > 0
+	case comStmtExecute:
+		if ev.actExec == nil {
+			return false
+		}
+		var expExec *mysql.StmtExecutePacket
+		recSQL := ""
+		for j := range m.Spec.MySQLRequests {
+			if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+				expExec = ep
+				recSQL = fastSQLStatementIdentity(m.Spec.MySQLRequests[j].StoredQuery())
+				break
+			}
+		}
+		if expExec == nil {
+			return false
+		}
+		recParams := expExec.Parameters[:recordedAttributesFrom(expExec, ev.actExec, true, len(ev.liveParams))]
+		if len(recParams) != len(ev.liveParams) {
+			return false
+		}
+		if recSQL == "" || ev.liveSQLNorm == "" || recSQL == ev.liveSQLNorm {
+			return true
+		}
+		pairs, ok := extractSQLDifferingTablePairs(recSQL, ev.liveSQLNorm)
+		return ok && len(pairs) > 0
+	default:
+		return true
+	}
+}
+
 func (ev *mysqlOutsideSecondLookEval) singleRecordedSlot(m *models.Mock, slotIdx int) bool {
+	if !isMySQLAtAppStart(ev.mockDb) {
+		return false
+	}
+	if !integrations.AllowSingleRecordedOutsideValue(ev.mockDb, m) {
+		return false
+	}
+	if m == nil ||
+		isMySQLOutsideUsedByEitherLedger(ev.mockDb, m.Name) ||
+		isMySQLMockServedInReplay(ev.mockDb, m.Name) {
+		return false
+	}
 	candRecDB := ""
 	if ev.liveDB != "" && m != nil {
 		candRecDB, _ = mysqlRecordedDBAndUserWithConn(ev.mockDb, m, false)
@@ -2115,6 +2308,14 @@ func (ev *mysqlOutsideSecondLookEval) singleRecordedSlot(m *models.Mock, slotIdx
 	}
 	ev.singleSlotMemo[mk] = res
 	return res
+}
+
+func (ev *mysqlOutsideSecondLookEval) allowedCached(m *models.Mock) (bool, bool) {
+	if ev == nil || m == nil || ev.allowedCache == nil {
+		return false, false
+	}
+	res, hit := ev.allowedCache[m]
+	return res, hit
 }
 
 func (ev *mysqlOutsideSecondLookEval) allowed(ctx context.Context, m *models.Mock) bool {
@@ -2135,6 +2336,10 @@ func (ev *mysqlOutsideSecondLookEval) allowed(ctx context.Context, m *models.Moc
 }
 
 func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *models.Mock) bool {
+	if !ev.matchesCandidateShape(m) {
+		return false
+	}
+	ev.ensureHeavyInit()
 	if ev.liveDB != "" && ev.liveDBInSet && !mysqlSQLAllTablesSchemaQualified(ev.liveSQL) {
 		if recDB, _ := mysqlRecordedDBAndUserWithConn(ev.mockDb, m, false); recDB != "" && !strings.EqualFold(recDB, ev.liveDB) {
 			return false
@@ -2142,6 +2347,7 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 	}
 	cOpts := ev.baseOpts
 	cOpts.RecordedAt = m.Spec.ReqTimestampMock
+	cOpts.ClockZonePin = ev.baseOpts.ClockZonePin.Clone()
 	switch ev.req.Header.Type {
 	case comQuery:
 		recSQL := queryMockSQL(m)
@@ -2165,14 +2371,18 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 				return false
 			}
 			for _, tp := range pairs {
-				v, _ := evaluateMySQLCompoundOrIdentPair(ctx, "body.query.template", tp[0], tp[1], cOpts, true)
-				if v != dynamicval.VerdictAppMinted {
+				var tr mysqlUnclearTracker
+				v, _ := evaluateMySQLCompoundOrIdentPairWithMode(ctx, "body.query.template", tp[0], tp[1], cOpts, true, false, &tr, nil)
+				if v != dynamicval.VerdictAppMinted || !mysqlOutsideChangedAllowed(ev.mockDb, m, v, tr.outsideGuardKind(), false, ev.isWrite) {
 					return false
 				}
 			}
 		}
-		if _, pureOK := mysqlPureOKReceipt(m); ev.isWrite && pureOK && !ev.liveValueKnown(m) {
-			return true
+		equalLitSlots := 0
+		for j := range ev.liveShape.literals {
+			if ev.liveShape.literals[j] == recShape.literals[j] {
+				equalLitSlots++
+			}
 		}
 		for k := range ev.liveShape.literals {
 			if ev.liveShape.literals[k] == recShape.literals[k] {
@@ -2184,8 +2394,15 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 			if ev.rolesOK && k < len(ev.roles) {
 				role = ev.roles[k]
 			}
-			if !mysqlOutsideSlotDiffAllowed(ctx, role, ev.hasRowKey, ev.isWrite, rv, lv, cOpts) &&
-				!ev.singleRecordedSlot(m, k) {
+			colName := ""
+			if k < len(ev.fnames.litCols) {
+				colName = ev.fnames.litCols[k]
+			}
+			allowSingle := !ev.isWrite || !isMySQLPlainNumber(rv) || !isMySQLPlainNumber(lv) ||
+				(isMySQLAtAppStart(ev.mockDb) && equalLitSlots > 0 && len(rv) >= 9 && len(lv) >= 9)
+			if !mysqlMockSlotMarkedNoise(m, true, k) &&
+				!mysqlOutsideSlotDiffAllowed(ctx, ev.mockDb, m, colName, role, ev.hasRowKey, ev.isWrite, rv, lv, cOpts) &&
+				(!allowSingle || !ev.singleRecordedSlot(m, k)) {
 				return false
 			}
 		}
@@ -2221,16 +2438,20 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 				return false
 			}
 			for _, tp := range pairs {
-				v, _ := evaluateMySQLCompoundOrIdentPair(ctx, "body.query.template", tp[0], tp[1], cOpts, true)
-				if v != dynamicval.VerdictAppMinted {
+				var tr mysqlUnclearTracker
+				v, _ := evaluateMySQLCompoundOrIdentPairWithMode(ctx, "body.query.template", tp[0], tp[1], cOpts, true, false, &tr, nil)
+				if v != dynamicval.VerdictAppMinted || !mysqlOutsideChangedAllowed(ev.mockDb, m, v, tr.outsideGuardKind(), false, ev.isWrite) {
 					return false
 				}
 			}
 		}
-		if _, pureOK := mysqlPureOKReceipt(m); ev.isWrite && pureOK && !ev.liveValueKnown(m) {
-			return true
-		}
 		checkTypes := typesSentByBoth(expExec, ev.actExec)
+		equalParamSlots := 0
+		for j := range ev.liveParams {
+			if sameMySQLParamExact(recParams[j], ev.liveParams[j], checkTypes) {
+				equalParamSlots++
+			}
+		}
 		for k := range ev.liveParams {
 			if sameMySQLParamExact(recParams[k], ev.liveParams[k], checkTypes) {
 				continue
@@ -2242,13 +2463,20 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 				role = ev.roles[k]
 			}
 			if !rOK || !lOK {
-				if ev.isWrite && role == mysqlSlotRolePayload {
+				if ev.isWrite && role == mysqlSlotRolePayload && isMySQLAtAppStart(ev.mockDb) {
 					continue
 				}
 				return false
 			}
-			if !mysqlOutsideSlotDiffAllowed(ctx, role, ev.hasRowKey, ev.isWrite, rs, ls, cOpts) &&
-				!ev.singleRecordedSlot(m, k) {
+			colName := ""
+			if k < len(ev.fnames.paramCols) {
+				colName = ev.fnames.paramCols[k]
+			}
+			allowSingle := !ev.isWrite || !isMySQLPlainNumber(rs) || !isMySQLPlainNumber(ls) ||
+				(isMySQLAtAppStart(ev.mockDb) && equalParamSlots > 0 && len(rs) >= 9 && len(ls) >= 9)
+			if !mysqlMockSlotMarkedNoise(m, false, k) &&
+				!mysqlOutsideSlotDiffAllowed(ctx, ev.mockDb, m, colName, role, ev.hasRowKey, ev.isWrite, rs, ls, cOpts) &&
+				(!allowSingle || !ev.singleRecordedSlot(m, k)) {
 				return false
 			}
 		}
@@ -2258,8 +2486,42 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 	}
 }
 
+func mysqlMockSlotMarkedNoise(m *models.Mock, isQuery bool, slotIdx int) bool {
+	if m == nil || slotIdx < 0 || len(m.Spec.ReqBodyNoise) == 0 {
+		return false
+	}
+	idx := strconv.Itoa(slotIdx)
+	var paths []string
+	if isQuery {
+		paths = []string{
+			"body.query.literals." + idx,
+			"query.literals." + idx,
+		}
+	} else {
+		paths = []string{
+			"body.params." + idx,
+			"params." + idx,
+			"body.parameters." + idx + ".value",
+			"parameters." + idx + ".value",
+		}
+	}
+	for _, p := range paths {
+		if _, ok := m.Spec.ReqBodyNoise[p]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (ev *mysqlOutsideSecondLookEval) liveValueKnown(m *models.Mock) bool {
-	if ev == nil || !ev.hasKnown || m == nil || ev.req.Header == nil || len(m.Spec.MySQLRequests) == 0 {
+	if ev == nil || m == nil || ev.req.Header == nil || len(m.Spec.MySQLRequests) == 0 {
+		return false
+	}
+	if !ev.matchesCandidateShape(m) {
+		return false
+	}
+	ev.ensureHeavyInit()
+	if !ev.hasKnown {
 		return false
 	}
 	switch ev.req.Header.Type {
@@ -3256,6 +3518,85 @@ func mysqlCommandKey(req mysql.Request, decodeCtx *wire.DecodeContext, dbName, u
 		}
 		writeLiveUint64(h, uint64(sp.ParameterID))
 		writeLiveBytes(h, sp.Data)
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, true
+}
+
+// mysqlOutsideWriteCallerKey builds a per-caller identity key for an outside
+// write (COM_QUERY or COM_STMT_EXECUTE) by normalizing only clock-date/time
+// scalar literals and parameters to a canonical placeholder while keeping SQL
+// shape, database, user, and every non-clock value verbatim. Two calls from
+// the same worker with moving timestamps share one key; a different worker or
+// different payload value produces a distinct key.
+func mysqlOutsideWriteCallerKey(req mysql.Request, decodeCtx *wire.DecodeContext, dbName, userName string) ([32]byte, bool) {
+	var zero [32]byte
+	if req.Header == nil {
+		return zero, false
+	}
+	cmdType := req.Header.Type
+	if cmdType != comQuery && cmdType != comStmtExecute {
+		return zero, false
+	}
+	h := sha256.New()
+	writeLiveStr(h, cmdType)
+	writeLiveStr(h, dbName)
+	writeLiveStr(h, userName)
+	switch cmdType {
+	case comQuery:
+		qp, ok := req.Message.(*mysql.QueryPacket)
+		if !ok || qp == nil {
+			return zero, false
+		}
+		norm := sqlStatementIdentity(qp.Query)
+		if norm == "" {
+			return zero, false
+		}
+		if sh := extractQueryShape(norm); sh != nil && sh.ok {
+			writeLiveStr(h, sh.template)
+			writeLiveUint64(h, uint64(len(sh.literals)))
+			for _, lit := range sh.literals {
+				raw := unquoteSQLLiteral(lit)
+				if raw != "" && mysqlValueLooksLikeClockDateOrTime(raw) {
+					writeLiveStr(h, "\x01<clock>")
+				} else {
+					writeLiveStr(h, lit)
+				}
+			}
+		} else {
+			writeLiveStr(h, norm)
+		}
+	case comStmtExecute:
+		ep, ok := req.Message.(*mysql.StmtExecutePacket)
+		if !ok || ep == nil {
+			return zero, false
+		}
+		stmtParams := -1
+		var liveSQL string
+		if decodeCtx != nil {
+			if prep := decodeCtx.PreparedStatements[ep.StatementID]; prep != nil {
+				stmtParams = int(prep.NumParams)
+			}
+			liveSQL = decodeCtx.StmtIDToQuery[ep.StatementID]
+		}
+		if liveSQL == "" {
+			liveSQL = req.StoredQuery()
+		}
+		norm := foldKey(sqlStatementIdentity(liveSQL))
+		if norm == "" {
+			return zero, false
+		}
+		writeLiveStr(h, norm)
+		params := executeOwnParameters(ep, stmtParams)
+		writeLiveUint64(h, uint64(len(params)))
+		for _, p := range params {
+			if s, sOK := rawMySQLParamScalarText(p.Value); sOK && s != "" && mysqlValueLooksLikeClockDateOrTime(s) {
+				writeLiveStr(h, "\x01<clock>")
+			} else {
+				writeLiveParam(h, p)
+			}
+		}
 	}
 	var sum [32]byte
 	h.Sum(sum[:0])
