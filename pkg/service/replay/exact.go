@@ -1056,7 +1056,7 @@ func (r *Replayer) provenMappingsWithCounts(ctx context.Context, testSetID strin
 				worker = append([]models.MockEntry(nil), m.Worker...)
 			} else {
 				for _, e := range m.Worker {
-					if !e.Drift && e.Owner == "" {
+					if !e.Drift && (e.Owner == "" || models.IsWorkerRuleEntry(e) || models.IsCuratedBackgroundEntry(e)) {
 						worker = append(worker, e)
 					}
 				}

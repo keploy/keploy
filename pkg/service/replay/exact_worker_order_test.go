@@ -279,3 +279,34 @@ func TestProvenMappingsKeepWorkerRuleEntries(t *testing.T) {
 		t.Fatalf("test-1 owns %+v; want jwks-1", got)
 	}
 }
+
+// When mappings.yaml has no tests: section (window-owned set), user
+// worker-rule entries (which api-server writes with Owner set to the
+// recording's original test) and curated-background entries must still be
+// retained while stale drift/move-back entries stay excluded.
+func TestProvenMappingsKeepWorkerRuleEntriesWhenTestsEmpty(t *testing.T) {
+	r := &Replayer{logger: zap.NewNop(), mappingDB: &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{
+		Worker: []models.MockEntry{
+			{Name: "poll-1"},
+			{Name: "jwks-1", Owner: "get-me-1", Reason: models.WorkerRuleReason("jwks")},
+			{Name: "curated-1", Owner: "get-me-1", Rule: models.CuratedBackgroundRule},
+			{Name: "drift-1", Owner: "get-me-1", Drift: true},
+			{Name: "stale-move-1", Owner: "get-me-1"},
+		},
+	}}}
+	mappings, worker, _, err := r.provenMappings(context.Background(), "test-set-0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mappings) != 0 {
+		t.Fatalf("mappings = %+v; want empty", mappings)
+	}
+	want := []string{"poll-1", "jwks-1", "curated-1"}
+	got := make([]string, len(worker))
+	for i, e := range worker {
+		got[i] = e.Name
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("worker scope names = %v; want %v (full=%+v)", got, want, worker)
+	}
+}
