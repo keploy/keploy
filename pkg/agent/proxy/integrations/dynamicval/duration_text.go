@@ -22,13 +22,15 @@ const (
 // classifyDurationTextDiff reports whether two distinct texts (len <= 4096)
 // are byte-identical outside 1..8 non-negative numeric duration spans carrying
 // a time unit (ms, us, ns, µs, μs, s, sec/secs/second/seconds,
-// millisecond(s), microsecond(s), nanosecond(s), case-insensitive). If the
-// field name or an explicit setting prefix immediately before a differing
-// duration span denotes a configuration/limit/policy setting, it returns
-// durationTextSetting so the difference is refused rather than treated as a
-// measured runtime value. Bare integer+single-letter "s" spans (such as "5s"
-// or "1980s") are only classified as measured when the field name or
-// immediately preceding phrasing indicates a duration.
+// millisecond(s), microsecond(s), nanosecond(s); case-insensitive except short
+// "us"/"ns" which require lowercase). If a whole-number bare duration sits in
+// a setting column or follows a setting prefix ("limit" / "threshold", not
+// "over limit" / "exceeded threshold"), it returns durationTextSetting so the
+// difference is refused rather than treated as a measured runtime value.
+// Fractional durations and sentence values are not refused by field name.
+// Bare integer+single-letter "s" spans (such as "5s" or "1980s") are only
+// classified as measured when the field name or immediately preceding phrasing
+// indicates a duration.
 func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 	if rec == live || len(rec) == 0 || len(live) == 0 ||
 		len(rec) > maxDurationTextLen || len(live) > maxDurationTextLen {
@@ -37,6 +39,7 @@ func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 	fieldChecked := false
 	fieldIsDuration := false
 	sawSetting := false
+	sawDecimal := false
 	hasUnguardedBareIntS := false
 
 	r, l := 0, 0
@@ -51,7 +54,7 @@ func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 			if spans == 0 {
 				return durationTextNone
 			}
-			if sawSetting {
+			if sawSetting && !sawDecimal {
 				return durationTextSetting
 			}
 			if hasUnguardedBareIntS {
@@ -99,15 +102,21 @@ func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 			return durationTextNone
 		}
 
-		rSpanLen, rBareIntS, okR := parseDurationSpanPrefix(rec[startR:])
-		lSpanLen, lBareIntS, okL := parseDurationSpanPrefix(live[startL:])
+		rSpanLen, rBareIntS, rHasDot, okR := parseDurationSpanPrefix(rec[startR:])
+		lSpanLen, lBareIntS, lHasDot, okL := parseDurationSpanPrefix(live[startL:])
 		if !okR || !okL {
 			return durationTextNone
+		}
+		if rHasDot || lHasDot {
+			sawDecimal = true
 		}
 		if !fieldChecked {
 			fieldChecked = true
 			fieldIsDuration = isDurationTextFieldName(fieldName)
-			sawSetting = !fieldIsDuration && isDurationSettingFieldName(fieldName)
+			wholeValueBare := spans == 1 && startR == 0 && rSpanLen == len(rec) && startL == 0 && lSpanLen == len(live)
+			if wholeValueBare && !fieldIsDuration && isDurationSettingFieldName(fieldName) {
+				sawSetting = true
+			}
 		}
 		if !sawSetting && (hasDurationSettingPrefix(rec, startR) || hasDurationSettingPrefix(live, startL)) {
 			sawSetting = true
@@ -141,21 +150,21 @@ func hasDisallowedDurationPrefixByte(s string, pos int) bool {
 // an optional single space, and one of the allowed duration units followed by
 // end-of-string or a non-alphanumeric (and non-underscore) boundary. It also
 // reports bareIntS when the number has no decimal point and the unit is the
-// single letter "s" (case-insensitive).
-func parseDurationSpanPrefix(s string) (spanLen int, bareIntS bool, ok bool) {
+// single letter "s" (case-insensitive), and hasDot when the number has a
+// decimal fraction.
+func parseDurationSpanPrefix(s string) (spanLen int, bareIntS bool, hasDot bool, ok bool) {
 	i := 0
 	intDigits := 0
 	for i < len(s) && isASCIIDigitByte(s[i]) {
 		intDigits++
 		i++
 		if i > maxDurationNumLen {
-			return 0, false, false
+			return 0, false, false, false
 		}
 	}
 	if intDigits == 0 {
-		return 0, false, false
+		return 0, false, false, false
 	}
-	hasDot := false
 	if i < len(s) && s[i] == '.' {
 		hasDot = true
 		i++
@@ -164,11 +173,11 @@ func parseDurationSpanPrefix(s string) (spanLen int, bareIntS bool, ok bool) {
 			fracDigits++
 			i++
 			if i > maxDurationNumLen {
-				return 0, false, false
+				return 0, false, false, false
 			}
 		}
 		if fracDigits == 0 {
-			return 0, false, false
+			return 0, false, false, false
 		}
 	}
 	if i < len(s) && s[i] == ' ' {
@@ -179,16 +188,16 @@ func parseDurationSpanPrefix(s string) (spanLen int, bareIntS bool, ok bool) {
 		len(rest) >= 3 && (rest[2] == 's' || rest[2] == 'S') {
 		after := i + 3
 		if after == len(s) || (!isASCIIAlnumByte(s[after]) && s[after] != '_') {
-			return after, false, true
+			return after, false, hasDot, true
 		}
-		return 0, false, false
+		return 0, false, false, false
 	}
 	var buf [12]byte
 	uLen := 0
 	uEnd := i
 	for uEnd < len(s) && isASCIIAlpha(s[uEnd]) {
 		if uLen >= len(buf) {
-			return 0, false, false
+			return 0, false, false, false
 		}
 		c := s[uEnd]
 		if c >= 'A' && c <= 'Z' {
@@ -199,19 +208,19 @@ func parseDurationSpanPrefix(s string) (spanLen int, bareIntS bool, ok bool) {
 		uEnd++
 	}
 	if uLen == 0 {
-		return 0, false, false
+		return 0, false, false, false
 	}
 	if uEnd < len(s) && (isASCIIAlnumByte(s[uEnd]) || s[uEnd] == '_') {
-		return 0, false, false
+		return 0, false, false, false
 	}
 	unit := string(buf[:uLen])
 	if !isDurationUnitToken(unit) {
-		return 0, false, false
+		return 0, false, false, false
 	}
 	if (unit == "us" || unit == "ns") && s[i:uEnd] != unit {
-		return 0, false, false
+		return 0, false, false, false
 	}
-	return uEnd, !hasDot && unit == "s", true
+	return uEnd, !hasDot && unit == "s", hasDot, true
 }
 
 func isDurationUnitToken(low string) bool {
@@ -240,14 +249,17 @@ func isDurationTextFieldName(fieldName string) bool {
 	}
 	n := len(words)
 	last := words[n-1]
-	if last == "wait" || last == "ttl" || last == "backoff" ||
-		(n >= 2 && words[n-2] == "expires" && last == "in") {
-		return true
-	}
 	for _, w := range words {
+		if last == "wait" && (w == "limit" || w == "lock") {
+			continue
+		}
 		if isMeasuredDisqualifierWord(w) {
 			return false
 		}
+	}
+	if last == "wait" || last == "ttl" || last == "backoff" ||
+		(n >= 2 && words[n-2] == "expires" && last == "in") {
+		return true
 	}
 	if isMeasuredTimeBaseWord(last) || isMeasuredOneWordTimeName(last) ||
 		last == "timing" || last == "dur" {
@@ -350,9 +362,10 @@ scanWord:
 
 // hasDurationSettingPrefix reports whether the last identifier word immediately
 // preceding a differing duration span is an explicit setting keyword ("limit"
-// or "threshold").
+// or "threshold"), excluding threshold-exceeded alerts such as "over limit: N"
+// or "exceeded threshold (N)".
 func hasDurationSettingPrefix(s string, pos int) bool {
-	tok, _ := readPrevIdentToken(s, pos)
+	tok, nextPos := readPrevIdentToken(s, pos)
 	if tok == "" {
 		return false
 	}
@@ -361,7 +374,20 @@ func hasDurationSettingPrefix(s string, pos int) bool {
 		return false
 	}
 	last := words[len(words)-1]
-	return last == "limit" || last == "threshold"
+	if last != "limit" && last != "threshold" {
+		return false
+	}
+	prevTok, _ := readPrevIdentToken(s, nextPos)
+	if prevTok != "" {
+		prevWords := splitIdentifierWords(prevTok)
+		if len(prevWords) > 0 {
+			switch prevWords[len(prevWords)-1] {
+			case "over", "exceeded", "exceeds", "above", "beyond":
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isCurrencyNumber(s string) bool {
@@ -493,7 +519,7 @@ func containsDurationSpan(s string) bool {
 			continue
 		}
 		if (i == 0 || !isASCIIDigitByte(s[i-1])) && !hasDisallowedDurationPrefixByte(s, i) {
-			if spanLen, bareIntS, ok := parseDurationSpanPrefix(s[i:]); ok {
+			if spanLen, bareIntS, _, ok := parseDurationSpanPrefix(s[i:]); ok {
 				if !bareIntS || hasDurationPhrasingPrefix(s, i) {
 					return true
 				}
