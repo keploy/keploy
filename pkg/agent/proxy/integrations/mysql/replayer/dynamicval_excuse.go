@@ -1892,6 +1892,16 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 		tracker.note(dynamicval.VerdictDifferent, dynamicval.KindNone)
 		return dynamicval.VerdictDifferent, "known_value"
 	}
+	if v != dynamicval.VerdictDifferent && !opts.RecordedAt.IsZero() && !opts.IndexIncomplete {
+		if _, _, rSep, rYM := parseMySQLYearMonthToken(recVal); rYM {
+			if _, _, lSep, lYM := parseMySQLYearMonthToken(liveVal); lYM && rSep == lSep {
+				if !dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, opts.Now) {
+					tracker.note(dynamicval.VerdictDifferent, dynamicval.KindNone)
+					return dynamicval.VerdictDifferent, "wrong_month"
+				}
+			}
+		}
+	}
 	if allowCrossZone(v, reason) &&
 		mysqlCanUseCrossZoneClockHelper(recVal, liveVal, fieldName) &&
 		dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, opts.Now) {

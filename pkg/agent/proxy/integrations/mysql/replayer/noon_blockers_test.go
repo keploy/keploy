@@ -1266,7 +1266,6 @@ func TestMySQL_Row45AuditTxIsolationAndWordSkeletonReclaim(t *testing.T) {
 		t.Cleanup(func() { mm.Close() })
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
-		mm.ServeExactPool(models.PoolKeyNone, []string{mSched.Name})
 		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 			for _, mk := range []*models.Mock{mSched, mOwnTx} {
 				m := mk
@@ -1278,6 +1277,8 @@ func TestMySQL_Row45AuditTxIsolationAndWordSkeletonReclaim(t *testing.T) {
 		})
 		mm.SetMocksWithWindow([]*models.Mock{mOwnTx}, []*models.Mock{mSched}, models.BaseTime, base.Add(time.Minute))
 		mm.SetMocksWithWindow([]*models.Mock{mOwnTx}, []*models.Mock{mSched}, base, base.Add(time.Minute))
+		mm.SeedRecordedWindows([]models.TestWindow{{Start: base, End: base.Add(time.Minute)}})
+		mm.ServeExactPool("startup", []string{mSched.Name})
 		mm.ServeExactTest("T-audit-tx", []*models.Mock{mOwnTx})
 		ks := dynamicval.NewKnownSet()
 		ks.Freeze()

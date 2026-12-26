@@ -259,7 +259,8 @@ func tryReclaimMySQLStolenOwnWrite(
 		if recSkel == "" || recSkel != liveSkel {
 			continue
 		}
-		pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, nil, nil, []*models.Mock{m}, alwaysOwn, liveSQL, req, false, true)
+		verdicts := make(map[*models.Mock]gateVerdict, 1)
+		pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &verdicts, nil, []*models.Mock{m}, alwaysOwn, liveSQL, req, false, true)
 		if pick.mock != m {
 			continue
 		}
