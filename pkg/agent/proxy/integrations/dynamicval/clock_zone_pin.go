@@ -302,6 +302,99 @@ func isWindowOrFilterClockFieldName(fieldName string) bool {
 	return false
 }
 
+// isPositiveLookbackOrStartClockFieldName reports whether fieldName is a
+// look-back or start timestamp (since, from, after, start*) that may match a
+// positive real-world recorded offset against a live "now" value in the app's
+// zone without setting the per-set ClockZonePin. End, to, until, before, and
+// expiry/scheduled/limit fields always return false.
+func isPositiveLookbackOrStartClockFieldName(fieldName string) bool {
+	if fieldName == "" {
+		return false
+	}
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	words := splitIdentifierWords(leaf)
+	allowed := false
+	for i, w := range words {
+		switch w {
+		case "end", "ends", "to", "until", "before",
+			"exp", "ttl", "deadline", "deadlines",
+			"remind", "due", "min", "max",
+			"gt", "gte", "gteq", "lt", "lte", "lteq",
+			"cutoff", "window":
+			return false
+		}
+		if strings.HasPrefix(w, "expire") ||
+			strings.HasPrefix(w, "expiry") ||
+			strings.HasPrefix(w, "schedul") {
+			return false
+		}
+		if i+1 < len(words) {
+			next := words[i+1]
+			switch w {
+			case "not":
+				if next == "after" {
+					return false
+				}
+			case "valid":
+				if next == "until" || next == "to" || next == "thru" || next == "through" {
+					return false
+				}
+			case "next":
+				if next == "run" {
+					return false
+				}
+			case "run":
+				if next == "at" {
+					return false
+				}
+			}
+		}
+		if w == "since" || w == "from" || w == "after" || strings.HasPrefix(w, "start") {
+			allowed = true
+		}
+	}
+	return allowed
+}
+
+// matchPositiveOffsetLookbackNowPair checks the narrow non-pinning exception
+// for since/from/after/start* fields: a look-back timestamp cannot lie in the
+// future of its own clock, so a positive real-world recorded offset paired with
+// a live value at "now" in the app's zone (UTC when unknown) proves a real zone
+// difference without setting the per-set ClockZonePin. Negative offsets (such
+// as US-to-UTC) stay refused because they cannot be separated from a changed
+// look-back window.
+func matchPositiveOffsetLookbackNowPair(rWall, lWall, recAt, now time.Time, appZone *time.Location, fieldName string) (int, int, bool) {
+	if !isPositiveLookbackOrStartClockFieldName(fieldName) {
+		return 0, 0, false
+	}
+	if isExactQuarterHourGridBucketOffClock(rWall, lWall, recAt, now) {
+		return 0, 0, false
+	}
+	liveLoc := appZone
+	if liveLoc == nil {
+		liveLoc = time.UTC
+	}
+	z2, ok2 := appZoneQuarterHourOffset(liveLoc, now)
+	if !ok2 {
+		return 0, 0, false
+	}
+	lIn := time.Date(lWall.Year(), lWall.Month(), lWall.Day(), lWall.Hour(), lWall.Minute(), lWall.Second(), lWall.Nanosecond(), liveLoc)
+	if !withinDuration(lIn.Sub(now), clockZoneSnapTol) {
+		return 0, 0, false
+	}
+	z1, ok1 := nearestQuarterHourOffset(rWall.Sub(wallUTCClockWithNano(recAt.UTC())), clockZoneSnapTol)
+	if !ok1 || z1 <= 0 || z1 <= z2 || !isRealWorldQuarterHourOffset(z1) {
+		return 0, 0, false
+	}
+	return z1, z2, true
+}
+
 // isNowClockFieldName reports whether fieldName denotes a current-event
 // timestamp (such as created_at, updated_at, requestTime, orderTime,
 // txnDateTime) rather than a look-back/look-ahead window or scheduled time,
@@ -503,9 +596,15 @@ func matchNaiveTimestampWithZonePin(recVal, liveVal string, recAt, now time.Time
 	}
 
 	// Unpinned cross-zone or DST transition: window/filter/expiry fields and
-	// read-only pin callers (e.g. SQL WHERE predicates) never create a pin,
-	// while a real IANA DST shift stays allowed without pinning.
+	// read-only pin callers (e.g. SQL WHERE predicates) never create a pin.
+	// A positive real-world recorded offset paired with live "now" on
+	// since/from/after/start* may still answer without pinning, and a real
+	// IANA DST shift stays allowed without pinning.
 	if pinReadOnly || isWindowOrFilterClockFieldName(fieldName) {
+		if z1, z2, ok := matchPositiveOffsetLookbackNowPair(rWall, lWall, recAt, now, appZone, fieldName); ok &&
+			matchNaiveTimestampInZonePair(recVal, liveVal, recAt, now, tol, fieldName, z1, z2) {
+			return true
+		}
 		if appZoneOffsetUnchanged(appZone, recAt, now) {
 			return matchNaiveDSTTransitionRelative(rWall, lWall, recAt, now, tol, fieldName)
 		}
@@ -572,6 +671,10 @@ func matchOutsideNaiveClockZonePinned(rWall, lWall, recAt, now time.Time, z1, z2
 
 func matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recAt, now time.Time, fieldKey string, pin *ClockZonePin, appZone *time.Location, tol time.Duration, pinReadOnly bool) bool {
 	if pinReadOnly || isWindowOrFilterClockFieldName(fieldKey) {
+		if z1, z2, ok := matchPositiveOffsetLookbackNowPair(rWall, lWall, recAt, now, appZone, fieldKey); ok &&
+			matchOutsideNaiveClockZonePinned(rWall, lWall, recAt, now, z1, z2, tol) {
+			return true
+		}
 		if appZoneOffsetUnchanged(appZone, recAt, now) {
 			return matchNaiveDSTTransitionRelative(rWall, lWall, recAt, now, tol, fieldKey)
 		}

@@ -218,6 +218,29 @@ func TestMySQLClockZonePin_ProbeAndLookAheadNeverMutateSharedPin(t *testing.T) {
 		}
 	})
 
+	t.Run("outside_changed_write_where_and_expires_at_never_poison_pin", func(t *testing.T) {
+		recAtWin := time.Date(2026, 12, 24, 10, 17, 3, 0, time.UTC)
+		nowWin := time.Date(2026, 12, 26, 10, 17, 5, 0, time.UTC)
+
+		// DELETE WHERE created_at (-1h -> now) must never commit (-4, 0).
+		mDel := mkQueryMockForPinProbe("out-del-where", "DELETE FROM events WHERE created_at >= '2026-12-24 09:17:02'", recAtWin, models.LifetimeSession)
+		liveDelSQL := "DELETE FROM events WHERE created_at >= '2026-12-26 10:17:04'"
+		dbDel := newClockPinProbeDb(nil, []*models.Mock{mDel}, nowWin)
+		_ = pickMySQLOutsideChangedWriteMock(ctx, dbDel, nil, []*models.Mock{mDel}, liveDelSQL, mkLiveQueryReqForPinProbe(liveDelSQL), -1, nil)
+		if z1, z2, pinned := integrations.DynamicValOptions(dbDel, time.Time{}).ClockZonePin.Pair(); pinned {
+			t.Fatalf("outside DELETE WHERE created_at (-1h -> now) poisoned ClockZonePin to (%d, %d)", z1, z2)
+		}
+
+		// INSERT expires_at (+1h -> now) must never commit (+4, 0).
+		mExp := mkQueryMockForPinProbe("out-ins-exp", "INSERT INTO leases (expires_at) VALUES ('2026-12-24 11:17:03')", recAtWin, models.LifetimeSession)
+		liveExpSQL := "INSERT INTO leases (expires_at) VALUES ('2026-12-26 10:17:05')"
+		dbExp := newClockPinProbeDb(nil, []*models.Mock{mExp}, nowWin)
+		_ = pickMySQLOutsideChangedWriteMock(ctx, dbExp, nil, []*models.Mock{mExp}, liveExpSQL, mkLiveQueryReqForPinProbe(liveExpSQL), -1, nil)
+		if z1, z2, pinned := integrations.DynamicValOptions(dbExp, time.Time{}).ClockZonePin.Pair(); pinned {
+			t.Fatalf("outside INSERT expires_at (+1h -> now) poisoned ClockZonePin to (%d, %d)", z1, z2)
+		}
+	})
+
 	t.Run("no_later_exact_lookahead_never_mutates_shared_pin", func(t *testing.T) {
 		mCand := mkQueryMockForPinProbe("la-cand", "SELECT id FROM events WHERE at = '2026-12-25 11:01:03' AND tag = 'ok'", recAt, models.LifetimePerTest)
 		mLater := mkQueryMockForPinProbe("la-later", "SELECT id FROM events WHERE at = '2026-12-26 10:01:05' AND tag = 'ok'", recAt, models.LifetimePerTest)
