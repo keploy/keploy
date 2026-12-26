@@ -1169,6 +1169,11 @@ type roundScope struct {
 	g roundGuard
 }
 
+var (
+	_ integrations.MockReplaySessionReader = (*roundScope)(nil)
+	_ integrations.MockReplaySessionReader = (*heldScope)(nil)
+)
+
 // Moved implements integrations.RoundScope.
 func (s *roundScope) Moved() string { return s.g.moved }
 

@@ -11,7 +11,7 @@ import (
 // fragment and differ only in safe per-run dynamic or presigned query
 // parameters.
 func MatchURL(recURL, liveURL string, opts Options) (Kind, bool) {
-	if recURL == "" || liveURL == "" || recURL == liveURL {
+	if opts.MockReplay || recURL == "" || liveURL == "" || recURL == liveURL {
 		return KindNone, false
 	}
 	if len(recURL) > MaxJWTLen || len(liveURL) > MaxJWTLen {
@@ -60,7 +60,7 @@ func hasHTTPURLScheme(s string) bool {
 // SigV4, GCS V4, Azure SAS) or per-parameter dynamic values matching
 // MatchFieldValue.
 func MatchQuery(recQuery, liveQuery string, opts Options) (Kind, bool) {
-	if recQuery == "" || liveQuery == "" || recQuery == liveQuery {
+	if opts.MockReplay || recQuery == "" || liveQuery == "" || recQuery == liveQuery {
 		return KindNone, false
 	}
 	if len(recQuery) > MaxJWTLen || len(liveQuery) > MaxJWTLen {

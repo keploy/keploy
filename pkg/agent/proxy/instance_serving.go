@@ -257,6 +257,9 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	if run.exact.scopedSuite.Load() {
 		wm.SetScopedSuite(true)
 	}
+	if run.MockReplaySession() {
+		wm.SetMockReplaySession(true)
+	}
 	wm.syncRecordedSources()
 	if run.exactView() != nil {
 		wm.ServeExactPool(models.PoolKeyNone, nil)
