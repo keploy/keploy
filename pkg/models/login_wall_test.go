@@ -498,5 +498,44 @@ func TestLoginWall_ClassifyReadOrderAndInTestRenewal(t *testing.T) {
 		if !HasDifferentReadableLoginUser("authorization", "Bearer "+userAlice, "Bearer "+userBob) {
 			t.Fatal("two different human user JWTs MUST still trigger HasDifferentReadableLoginUser")
 		}
+		// ClassifyLoginReadCandidate must admit two workload SA tokens even when
+		// the caller's HasDifferentReadableUser callback flags them (HTTP/1.1),
+		// both for unused (Tier 2 renewal) and repeated reads (Tier 3), while
+		// refusing human user JWTs.
+		idxWL := NewLoginWallIndex(nil)
+		idxWL.AddRecording("svc.local", time.Now(), map[string]string{"authorization": "Bearer " + saA, "x-tenant-id": "acme"}, nil)
+		idxWL.Finalize()
+		flagAllDiff := func(_, recRaw, liveRaw string) bool { return recRaw != liveRaw }
+		if tier, hdrs := idxWL.ClassifyLoginReadCandidate(LoginReadQuery{
+			Host:                     "svc.local",
+			OpenTest:                 "t1",
+			OwnedByOpenTest:          true,
+			LiveLower:                map[string]string{"authorization": "Bearer " + saB, "x-tenant-id": "acme"},
+			RecLower:                 map[string]string{"authorization": "Bearer " + saA, "x-tenant-id": "acme"},
+			HasDifferentReadableUser: flagAllDiff,
+		}); tier != LoginReadTierOwnRenewal || len(hdrs) != 0 {
+			t.Fatalf("workload SA tokens unused want Tier 2 renewal, got tier=%v hdrs=%v", tier, hdrs)
+		}
+		if tier, hdrs := idxWL.ClassifyLoginReadCandidate(LoginReadQuery{
+			Host:                     "svc.local",
+			OpenTest:                 "t1",
+			OwnedByOpenTest:          true,
+			Used:                     true,
+			LiveLower:                map[string]string{"authorization": "Bearer " + saB, "x-tenant-id": "acme"},
+			RecLower:                 map[string]string{"authorization": "Bearer " + saA, "x-tenant-id": "acme"},
+			HasDifferentReadableUser: flagAllDiff,
+		}); tier != LoginReadTierOwnRepeatSame || len(hdrs) != 0 {
+			t.Fatalf("workload SA tokens repeated read want Tier 3 repeat, got tier=%v hdrs=%v", tier, hdrs)
+		}
+		if tier, _ := idxWL.ClassifyLoginReadCandidate(LoginReadQuery{
+			Host:                     "svc.local",
+			OpenTest:                 "t1",
+			OwnedByOpenTest:          true,
+			LiveLower:                map[string]string{"authorization": "Bearer " + userBob, "x-tenant-id": "acme"},
+			RecLower:                 map[string]string{"authorization": "Bearer " + userAlice, "x-tenant-id": "acme"},
+			HasDifferentReadableUser: flagAllDiff,
+		}); tier != LoginReadTierRefused {
+			t.Fatalf("human user JWTs Bob vs Alice must be refused, got tier=%v", tier)
+		}
 	})
 }

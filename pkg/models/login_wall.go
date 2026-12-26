@@ -1389,6 +1389,9 @@ func (idx *LoginWallIndex) ClassifyLoginReadCandidate(q LoginReadQuery) (LoginRe
 		if q.IsMaskedOrSameUser != nil && q.IsMaskedOrSameUser(k, recRaw, liveRaw) {
 			continue
 		}
+		if BothWorkloadTokens(recRaw, liveRaw) {
+			continue
+		}
 		if HasDifferentReadableLoginUser(k, recRaw, liveRaw) ||
 			(q.HasDifferentReadableUser != nil && q.HasDifferentReadableUser(k, recRaw, liveRaw)) {
 			return LoginReadTierRefused, []string{k}
@@ -1439,7 +1442,13 @@ func (idx *LoginWallIndex) ClassifyLoginReadCandidate(q LoginReadQuery) (LoginRe
 	if q.IsWrite {
 		return LoginReadTierRefused, nil
 	}
-	if sameLogin && (ownExclusive || q.ServedToLiveKey) {
+	sameOrWorkload := sameLogin || SameLoginHeaders(q.LiveLower, q.RecLower, q.IsNoise, func(lh, rr, lr string) bool {
+		if isMaskedOrSame != nil && isMaskedOrSame(lh, rr, lr) {
+			return true
+		}
+		return BothWorkloadTokens(rr, lr)
+	})
+	if sameOrWorkload && (ownExclusive || q.ServedToLiveKey) {
 		return LoginReadTierOwnRepeatSame, nil
 	}
 	return LoginReadTierRefused, nil
