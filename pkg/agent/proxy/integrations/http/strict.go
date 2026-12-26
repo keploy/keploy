@@ -230,17 +230,6 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks, knownNoFits, knownNoConsumed, allowDynamic bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
 	live := liveDestination(ctx, input)
 	mockReplay := integrations.MockReplaySession(mockDb)
-	if mockReplay {
-		if own := ownedBy(ctx); own != nil {
-			ownedPool := make([]*models.Mock, 0, len(pool))
-			for _, m := range pool {
-				if own(m) {
-					ownedPool = append(ownedPool, m)
-				}
-			}
-			pool = ownedPool
-		}
-	}
 	var (
 		fits        []*models.Mock
 		near        nearest
@@ -278,7 +267,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			return nil, nil, false, err
 		}
 	}
-	if len(fits) > 0 && !mockReplay && n.noiseEngine != nil && !hasExactHostAndLoginFit(fits, input, live, n) {
+	if len(fits) > 0 && n.noiseEngine != nil && !hasExactHostAndLoginFit(fits, input, live, n) {
 		if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, mockDb, n); ndErr != nil {
 			return nil, nil, false, ndErr
 		} else if better := betterNoiseDetectCandidatesForWeakStrictFits(fits, ndFits, input, live, n); len(better) > 0 {
@@ -438,7 +427,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			nextUnused := selectNextUnusedLiveRepeatMock(prevEntry.rec, pool, own, mockDb)
 			if nextUnused != nil {
 				claimCtx := ctx
-				if !provenswitch.On() && !integrations.ExactServing(mockDb) && !mockReplay && (input.method == "GET" || input.method == "HEAD") {
+				if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
 					claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 				}
 				servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
@@ -669,7 +658,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				return served, nil, retry, err
 			}
 		}
-		if !mockReplay && n.noiseEngine != nil {
+		if n.noiseEngine != nil {
 			if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, mockDb, n); ndErr != nil {
 				return nil, nil, false, ndErr
 			} else if len(ndFits) > 0 && !isKnownElsewhere() {
@@ -1046,7 +1035,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && !integrations.MockReplaySession(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) && !mockHasDifferingLoginHeader(input, picked, n) {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) && !mockHasDifferingLoginHeader(input, picked, n) {
 		// Restore exact-only repeat for per-test stateful READ recordings
 		// (ConsumeCursorSaturate && StatesLifetime && !IsMessageDelivery),
 		// never for writes (POST/PUT/PATCH/DELETE) or message deliveries,

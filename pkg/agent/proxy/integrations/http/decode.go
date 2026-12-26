@@ -777,7 +777,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
 					stub, ok, diag, lmiss, repeat = again.Mock, true, nil, nil, true
 				}
-				if !ok && !provenswitch.On() && !integrations.MockReplaySession(db) && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
+				if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
 					(input.method == http.MethodGet || input.method == http.MethodHead) {
 					// In default strict mode, an identical repeat of a READ
 					// (GET/HEAD) the open test already answered is answered again

@@ -2128,7 +2128,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			if appMadeOwnOnly && !isOwn {
 				return false, nil
 			}
-			if baseOpts.MockReplay && (!isOwn || len(loginHeaderDiffsFor(input, m, n)) > 0) {
+			if baseOpts.MockReplay && len(loginHeaderDiffsFor(input, m, n)) > 0 {
 				return false, nil
 			}
 			if string(m.Spec.HTTPReq.Method) != input.method {

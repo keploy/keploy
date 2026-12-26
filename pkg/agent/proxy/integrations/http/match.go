@@ -1051,7 +1051,7 @@ func exactMatchingForCtx(ctx context.Context, db integrations.MockMemDb) bool {
 // using h.outsidePoolIx to avoid uncached full-pool scans on scoped mock
 // replay stores when no exact SequenceView is active.
 func (h *HTTP) isHTTPOutsideTestWithCache(db, base integrations.MockMemDb) bool {
-	if provenswitch.On() || db == nil || integrations.MockReplaySession(db) {
+	if provenswitch.On() || db == nil {
 		return false
 	}
 	if t, ok := db.(integrations.TrackerAheadTeller); ok && t.TrackerAhead() {
@@ -1098,9 +1098,6 @@ func httpExactMatchingSuppressed(db integrations.MockMemDb) bool {
 //     ExactMatchingReader), falls back to provenswitch.ExactMatching().
 func httpStoreExactMatching(db integrations.MockMemDb) bool {
 	if db != nil {
-		if integrations.MockReplaySession(db) {
-			return true
-		}
 		if httpExactMatchingSuppressed(db) {
 			return false
 		}
@@ -1123,7 +1120,7 @@ func (h *HTTP) exactMatchingForCtxWithCache(ctx context.Context, db, base integr
 // explicitly returns ok=true for models.HTTP (such as keploy mock replay on a
 // scoped SDK suite outside any open test scope).
 func isHTTPOutsideTest(db integrations.MockMemDb) bool {
-	if provenswitch.On() || integrations.MockReplaySession(db) {
+	if provenswitch.On() {
 		return false
 	}
 	if integrations.OutsideTestView(db) {
@@ -1645,7 +1642,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// and the keyed path misses, fall through to the full pool so mocks
 		// whose path/URL changed under an env rewrite can still match without
 		// disabling the keyed fast path for unaffected calls.
-		if !openOnly && !refusedOnly && !giantHTTP && !hasOTPool && !outsideTest && !provenswitch.On() && !integrations.MockReplaySession(mockDb) {
+		if !openOnly && !refusedOnly && !giantHTTP && !hasOTPool && !outsideTest && !provenswitch.On() {
 			if rd, own, ok := h.keyedLaxReadCtx(ctx, input, mockDb, headerNoise, urlNoise); ok {
 				if rd.holdRearm {
 					return false, nil, nil, nil
@@ -2316,9 +2313,8 @@ func (h *HTTP) matchGiantStrict(
 			return nil
 		}
 		out := ch[:0]
-		mockReplay := integrations.MockReplaySession(mockDb)
 		for _, m := range ch {
-			if !hasVariables(m) && (!mockReplay || own == nil || own(m)) {
+			if !hasVariables(m) {
 				out = append(out, m)
 			}
 		}
@@ -2579,7 +2575,7 @@ func (h *HTTP) matchGiantStrict(
 		}
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !integrations.ExactServing(mockDb) && !integrations.MockReplaySession(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) && !mockHasDifferingLoginHeader(input, picked, strict) {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) && !mockHasDifferingLoginHeader(input, picked, strict) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	sv, claimed, cErr := h.claim(claimCtx, picked, mockDb, nil, nil)
