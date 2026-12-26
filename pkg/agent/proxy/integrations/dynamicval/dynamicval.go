@@ -10634,9 +10634,6 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 	if isPlainWordWithUUIDSuffixPair(recVal, liveVal) {
 		return true
 	}
-	if isStaticNonDayFragmentPair(recVal, liveVal) {
-		return true
-	}
 	return isDelimitedWordVsNumberPair(recVal, liveVal)
 }
 
