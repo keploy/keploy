@@ -275,12 +275,66 @@ func (m *MockManager) logLocked() *roundLog {
 	return l
 }
 
+// lightweightServedStub returns a payload-free *models.Mock preserving identity
+// and classification fields (Name, Kind, TestModeInfo, ReqTimestampMock,
+// ResTimestampMock, plus fresh per-stub copies of any classification metadata
+// keys and AsyncMeta present on mk) so long-lived take logs do not pin served
+// request/response payloads or weak-pointer caches keyed on the original
+// *models.Mock pointer. No metadata key is fabricated and no map or AsyncMeta
+// is shared across stubs.
+func lightweightServedStub(mk *models.Mock) *models.Mock {
+	if mk == nil {
+		return nil
+	}
+	stub := &models.Mock{
+		Name:         mk.Name,
+		Kind:         mk.Kind,
+		TestModeInfo: mk.TestModeInfo,
+		Spec: models.MockSpec{
+			ReqTimestampMock: mk.Spec.ReqTimestampMock,
+			ResTimestampMock: mk.Spec.ResTimestampMock,
+		},
+	}
+	if len(mk.Spec.Metadata) > 0 {
+		var meta map[string]string
+		for _, key := range [3]string{models.MetadataLifetimeKey, "type", "connID"} {
+			if v, ok := mk.Spec.Metadata[key]; ok {
+				if meta == nil {
+					meta = make(map[string]string, 2)
+				}
+				meta[key] = v
+			}
+		}
+		stub.Spec.Metadata = meta
+	}
+	if mk.Spec.Async != nil {
+		cp := *mk.Spec.Async
+		stub.Spec.Async = &cp
+	}
+	return stub
+}
+
+// takeMockRef returns the *models.Mock to store in roundLog.takes. Only HTTP
+// non-voided takes are stubbed: audited across keploy, integrations, and
+// enterprise, every reader of roundLog.takes / RoundSnapshot.Taken for HTTP
+// reads only Name, Kind, and lifecycle flags, except RoundSnapshot.Voided()
+// (which http.learnScopeIn reads for TakeVoided entries). Every other kind
+// and every TakeVoided entry keep the original pointer untouched.
+func takeMockRef(t integrations.Take) *models.Mock {
+	mk := t.Mock
+	if mk == nil || mk.Kind != models.HTTP || t.How == integrations.TakeVoided {
+		return mk
+	}
+	return lightweightServedStub(mk)
+}
+
 // takeLocked writes t to the current staging's take log, holding the round
 // lock, and returns its index.
 func (m *MockManager) takeLocked(t integrations.Take) int {
 	if f := m.exact.round.onTake; f != nil {
 		f(t)
 	}
+	t.Mock = takeMockRef(t)
 	l := m.logLocked()
 	switch t.How {
 	case integrations.TakeCarried, integrations.TakeVoided, integrations.TakeRestored:
