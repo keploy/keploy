@@ -2268,7 +2268,8 @@ func (op *overlapPlan) fileBlocksSoftPromote(testName, mockName string) bool {
 // own earlier and later reads across a different endpoint otherW whose window
 // does not cover that later recording. Same-endpoint overlap (e.g. nested or
 // swapped same-route tests) returns false so Tier 1 / Tier 2 separation is
-// preserved.
+// preserved. For non-read (write) groups, a later recording already forced to
+// wIdx does not promote otherW's soft-forced write ahead of wIdx's own write.
 func (op *overlapPlan) keepCrossEndpointEqualOrderLocked(wIdx, otherW, mIdx int32) bool {
 	if !op.hasGroups || mIdx < 0 || int(mIdx) >= len(op.mockExactGroup) {
 		return false
@@ -2277,6 +2278,7 @@ func (op *overlapPlan) keepCrossEndpointEqualOrderLocked(wIdx, otherW, mIdx int3
 	if egID < 0 {
 		return false
 	}
+	isRead := op.exactGroups[egID].isRead
 	rSelf := normalizeOverlapPathIDs(op.winRoute(wIdx, false))
 	rOther := normalizeOverlapPathIDs(op.winRoute(otherW, false))
 	if rSelf == "" || rOther == "" || rSelf == rOther {
@@ -2295,7 +2297,7 @@ func (op *overlapPlan) keepCrossEndpointEqualOrderLocked(wIdx, otherW, mIdx int3
 		if ow.start <= jm.reqAt && jm.resAt <= ow.end {
 			continue
 		}
-		if jf := op.forcedOwnerOf(int(jIdx)); jf >= 0 && jf != wIdx {
+		if jf := op.forcedOwnerOf(int(jIdx)); jf >= 0 && (jf != wIdx || !isRead) {
 			continue
 		}
 		return true
@@ -2630,6 +2632,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	// in recorded order instead of jumping ahead of wIdx's earlier open calls.
 	winHasOpen := op.hasOpenForWin(wIdx)
 	var groupSawEarlierOpen2a map[int32]bool
+	var groupSawEarlierOwnOpen2a map[int32]bool
 	var groupSawEarlierNonForeignOpen2a map[int32]bool
 	var deferForcedTo2a map[int]bool
 	var promoteSoftTo1 map[int]bool
@@ -2688,7 +2691,15 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if forced := op.forcedOwnerOf(i); forced >= 0 {
 				switch {
 				case forced == wIdx:
-					shouldDefer := winHasOpen && ((op.isForcedToken(i) && groupSawEarlierNonForeignOpen2a[gID]) || (!op.isForcedToken(i) && groupSawEarlierOpen2a[gID]))
+					var shouldDefer bool
+					switch {
+					case !op.isForcedSoft(i):
+						shouldDefer = winHasOpen && groupSawEarlierOpen2a[gID]
+					case op.isForcedToken(i):
+						shouldDefer = winHasOpen && groupSawEarlierNonForeignOpen2a[gID]
+					default:
+						shouldDefer = winHasOpen && groupSawEarlierOwnOpen2a[gID]
+					}
 					if shouldDefer {
 						if deferForcedTo2a == nil {
 							deferForcedTo2a = make(map[int]bool)
@@ -2736,6 +2747,17 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 						groupSawEarlierOpen2a = make(map[int32]bool)
 					}
 					groupSawEarlierOpen2a[gID] = true
+					relOwner := int32(-1)
+					if op.releasedOwner != nil {
+						relOwner = op.releasedOwner[i]
+					}
+					ownedBySelectedUnfinishedOther := relOwner >= 0 && relOwner != wIdx && !op.finished[relOwner] && op.winIsSelected(relOwner)
+					if !ownedBySelectedUnfinishedOther {
+						if groupSawEarlierOwnOpen2a == nil {
+							groupSawEarlierOwnOpen2a = make(map[int32]bool)
+						}
+						groupSawEarlierOwnOpen2a[gID] = true
+					}
 					if !isForeignTokenMock(i) {
 						if groupSawEarlierNonForeignOpen2a == nil {
 							groupSawEarlierNonForeignOpen2a = make(map[int32]bool)

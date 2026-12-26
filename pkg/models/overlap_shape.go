@@ -647,6 +647,9 @@ func isOverlapReadShape(mk *Mock) bool {
 	if mk == nil {
 		return false
 	}
+	if mk.Spec.PostgresV3 != nil && mk.Spec.PostgresV3.Query != nil {
+		return isReadOnlySQLSelect(mk.Spec.PostgresV3.Query.SQLNormalized)
+	}
 	if len(mk.Spec.MySQLRequests) > 0 {
 		for _, req := range mk.Spec.MySQLRequests {
 			q := strings.TrimSpace(req.Meta["query"])
