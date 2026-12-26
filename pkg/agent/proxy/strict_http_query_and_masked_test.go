@@ -258,17 +258,33 @@ func TestStrictHTTP_LocalNewDaySameUTCDayClockBeforeEqual(t *testing.T) {
 	recAt := time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC).In(ist)
 	replayNow := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC).In(ist)
 
-	t.Run("today_first_yesterday_asked_first_picks_yesterday", func(t *testing.T) {
-		mToday := makeDynHTTPMock("m-today", http.MethodGet, "kv.local", "/kv/visits:2026-12-25", "", "", `{"slot":"today"}`, recAt)
-		mYday := makeDynHTTPMock("m-yday", http.MethodGet, "kv.local", "/kv/visits:2026-12-24", "", "", `{"slot":"yday"}`, recAt.Add(time.Millisecond))
-		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{mToday, mYday}, replayNow, "")
+	t.Run("yesterday_first_local_new_day_picks_yesterday_then_today", func(t *testing.T) {
+		mYday := makeDynHTTPMock("m-yday", http.MethodGet, "kv.local", "/kv/visits:2026-12-24", "", "", `{"slot":"yday"}`, recAt)
+		mToday := makeDynHTTPMock("m-today", http.MethodGet, "kv.local", "/kv/visits:2026-12-25", "", "", `{"slot":"today"}`, recAt.Add(time.Millisecond))
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{mYday, mToday}, replayNow, "")
 
-		// In IST on 26 Dec, yesterday is 2026-12-25 (equal to mToday, but at -1d matching mYday).
+		// In IST on 26 Dec, yesterday is 2026-12-25 (matches mYday at -1d and equals mToday).
+		// Under Date Rule Version 3, earliest unused recording (mYday) wins.
 		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:2026-12-25", "", "", nil); st != http.StatusOK || b != `{"slot":"yday"}` {
 			t.Fatalf("yesterday (2026-12-25) asked first: status=%d body=%q, want 200 yday", st, b)
 		}
 		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:2026-12-26", "", "", nil); st != http.StatusOK || b != `{"slot":"today"}` {
 			t.Fatalf("today (2026-12-26) asked second: status=%d body=%q, want 200 today", st, b)
+		}
+	})
+
+	t.Run("today_first_same_order_picks_today_then_yesterday", func(t *testing.T) {
+		mToday := makeDynHTTPMock("m-today", http.MethodGet, "kv.local", "/kv/visits:2026-12-25", "", "", `{"slot":"today"}`, recAt)
+		mYday := makeDynHTTPMock("m-yday", http.MethodGet, "kv.local", "/kv/visits:2026-12-24", "", "", `{"slot":"yday"}`, recAt.Add(time.Millisecond))
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{mToday, mYday}, replayNow, "")
+
+		// In IST on 26 Dec, today (2026-12-26) is asked first -> matches mToday at 0d.
+		// Then yesterday (2026-12-25) -> mToday was already served by look-alike claim, so mYday wins.
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:2026-12-26", "", "", nil); st != http.StatusOK || b != `{"slot":"today"}` {
+			t.Fatalf("today (2026-12-26) asked first: status=%d body=%q, want 200 today", st, b)
+		}
+		if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "kv.local", "/kv/visits:2026-12-25", "", "", nil); st != http.StatusOK || b != `{"slot":"yday"}` {
+			t.Fatalf("yesterday (2026-12-25) asked second: status=%d body=%q, want 200 yday", st, b)
 		}
 	})
 
