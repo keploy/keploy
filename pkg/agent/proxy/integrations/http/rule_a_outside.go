@@ -578,7 +578,24 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
+	namelessPersonPref := livePerson == "" && h.namelessPersonPreferred(input, cands)
 	livePersonKnownInCands := false
+	outsidePersonRank := func(m *models.Mock, prefNameless bool) int {
+		cp := h.cachedMockPerson(m)
+		if livePerson != "" {
+			if cp == livePerson {
+				return 0
+			}
+			if cp == "" {
+				return 1
+			}
+			return 2
+		}
+		if prefNameless && cp != "" {
+			return 1
+		}
+		return 0
+	}
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	loginWallIdx := integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
 	isLoginHeaderNoise := func(lk string) bool {
@@ -713,11 +730,17 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			if len(exactHdr) > 0 {
 				chosenExact = exactHdr
 			}
+			namelessExactPref := livePerson == "" && h.namelessPersonPreferred(input, chosenExact)
 			sort.SliceStable(chosenExact, func(i, j int) bool {
 				hi := outsideWriteHostTier(live, chosenExact[i], liveHostKnown)
 				hj := outsideWriteHostTier(live, chosenExact[j], liveHostKnown)
 				if hi != hj {
 					return hi < hj
+				}
+				pi := outsidePersonRank(chosenExact[i], namelessExactPref)
+				pj := outsidePersonRank(chosenExact[j], namelessExactPref)
+				if pi != pj {
+					return pi < pj
 				}
 				li, _ := outsideWriteLoginRank(input, chosenExact[i], n)
 				lj, _ := outsideWriteLoginRank(input, chosenExact[j], n)
@@ -728,7 +751,19 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			})
 			isReadOnlyExact := input.method == "GET" || input.method == "HEAD" ||
 				isReadOnlyHTTPMock(chosenExact[0])
-			if pickedExact := h.ruleAPickForCall(mockDb, chosenExact, isReadOnlyExact, servedTracker); pickedExact != nil {
+			topExactEnd := 1
+			topExactHost := outsideWriteHostTier(live, chosenExact[0], liveHostKnown)
+			topExactPerson := outsidePersonRank(chosenExact[0], namelessExactPref)
+			for topExactEnd < len(chosenExact) &&
+				outsideWriteHostTier(live, chosenExact[topExactEnd], liveHostKnown) == topExactHost &&
+				outsidePersonRank(chosenExact[topExactEnd], namelessExactPref) == topExactPerson {
+				topExactEnd++
+			}
+			pickedExact := h.ruleAPickForCall(mockDb, chosenExact[:topExactEnd], isReadOnlyExact, servedTracker)
+			if pickedExact == nil && topExactEnd < len(chosenExact) {
+				pickedExact = h.ruleAPickForCall(mockDb, chosenExact[topExactEnd:], isReadOnlyExact, servedTracker)
+			}
+			if pickedExact != nil {
 				h.emitRuleAOutsideNotice(mockDb, input, pickedExact)
 				return pickedExact
 			}
@@ -780,11 +815,17 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	}
 
 	// Sort by host compatibility, person/login preference, then recorded order.
+	tierNamelessPref := livePerson == "" && (namelessPersonPref || h.namelessPersonPreferred(input, chosenTier))
 	sort.SliceStable(chosenTier, func(i, j int) bool {
 		hi := outsideWriteHostTier(live, chosenTier[i], liveHostKnown)
 		hj := outsideWriteHostTier(live, chosenTier[j], liveHostKnown)
 		if hi != hj {
 			return hi < hj
+		}
+		pi := outsidePersonRank(chosenTier[i], tierNamelessPref)
+		pj := outsidePersonRank(chosenTier[j], tierNamelessPref)
+		if pi != pj {
+			return pi < pj
 		}
 		li, _ := outsideWriteLoginRank(input, chosenTier[i], n)
 		lj, _ := outsideWriteLoginRank(input, chosenTier[j], n)
@@ -801,65 +842,80 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	// while plain identical-receipt writes continue to answer.
 	isReadOnlyCall := input.method == "GET" || input.method == "HEAD" ||
 		(len(chosenTier) > 0 && isReadOnlyHTTPMock(chosenTier[0]))
-	var picked *models.Mock
-	if exactAllFields := exactPathQueryBodyMatches(input, chosenTier); len(exactAllFields) > 0 {
-		picked = h.ruleAPickForCall(mockDb, exactAllFields, isReadOnlyCall, servedTracker)
-	} else if byteEq := h.byteEqualBodyMatches(input.body, chosenTier); len(byteEq) > 0 {
-		picked = h.ruleAPickForCall(mockDb, byteEq, isReadOnlyCall, servedTracker)
-	} else {
+	pickFromTier := func(tier []*models.Mock) *models.Mock {
+		if len(tier) == 0 {
+			return nil
+		}
+		if exactAllFields := exactPathQueryBodyMatches(input, tier); len(exactAllFields) > 0 {
+			return h.ruleAPickForCall(mockDb, exactAllFields, isReadOnlyCall, servedTracker)
+		}
+		if byteEq := h.byteEqualBodyMatches(input.body, tier); len(byteEq) > 0 {
+			return h.ruleAPickForCall(mockDb, byteEq, isReadOnlyCall, servedTracker)
+		}
 		callBody := callBodyRead{raw: input.body}
-		if sameCall := h.sameCallBodies(chosenTier, callBody.get(), userBodyNoise); len(sameCall) > 0 {
-			picked = h.ruleAPickForCall(mockDb, sameCall, isReadOnlyCall, servedTracker)
-		} else if len(chosenTier) == 1 {
-			picked = h.ruleAPickForCall(mockDb, chosenTier, isReadOnlyCall, servedTracker)
-		} else {
-			pool := chosenTier
-			if pkg.IsJSON(input.body) {
-				if bm, err := h.PerformBodyMatch(ctx, chosenTier, input.body); err == nil && len(bm) > 0 {
-					pool = bm
-				}
-			}
-			if len(pool) == 1 {
-				picked = h.ruleAPickForCall(mockDb, pool, isReadOnlyCall, servedTracker)
-			} else {
-				// Filter to candidates not yet served by outside second look's non-consuming
-				// mark first so polling sequences (loading, loading, ready)
-				// advance 1, 2, 3, 3, 3 even when bodies are identical.
-				candPool := pool
-				if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
-					var unserved []*models.Mock
-					for _, m := range pool {
-						if m == nil || tr.wasRuleAServed(m.Name) {
-							continue
-						}
-						if !isReadOnlyCall && servedTracker != nil && servedTracker.wasServedInReplay(m.Name) {
-							continue
-						}
-						unserved = append(unserved, m)
-					}
-					if len(unserved) > 0 {
-						candPool = unserved
-					} else if isReadOnlyCall || outsideWritePoolHasPlainReceiptAnswer(pool) {
-						candPool = pool[len(pool)-1:]
-					} else {
-						candPool = nil
-					}
-				}
-				if len(candPool) == 0 {
-					return nil
-				}
-				if len(candPool) == 1 {
-					picked = h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
-				} else if okF, fuzzyBest, errF := h.performFuzzyMatch(ctx, candPool, input.body); errF == nil && okF && fuzzyBest != nil {
-					picked = fuzzyBest
-					if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
-						tr.markRuleAServed(picked.Name)
-					}
-				} else {
-					picked = h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
-				}
+		if sameCall := h.sameCallBodies(tier, callBody.get(), userBodyNoise); len(sameCall) > 0 {
+			return h.ruleAPickForCall(mockDb, sameCall, isReadOnlyCall, servedTracker)
+		}
+		if len(tier) == 1 {
+			return h.ruleAPickForCall(mockDb, tier, isReadOnlyCall, servedTracker)
+		}
+		pool := tier
+		if pkg.IsJSON(input.body) {
+			if bm, err := h.PerformBodyMatch(ctx, tier, input.body); err == nil && len(bm) > 0 {
+				pool = bm
 			}
 		}
+		if len(pool) == 1 {
+			return h.ruleAPickForCall(mockDb, pool, isReadOnlyCall, servedTracker)
+		}
+		// Filter to candidates not yet served by outside second look's non-consuming
+		// mark first so polling sequences (loading, loading, ready)
+		// advance 1, 2, 3, 3, 3 even when bodies are identical.
+		candPool := pool
+		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+			var unserved []*models.Mock
+			for _, m := range pool {
+				if m == nil || tr.wasRuleAServed(m.Name) {
+					continue
+				}
+				if !isReadOnlyCall && servedTracker != nil && servedTracker.wasServedInReplay(m.Name) {
+					continue
+				}
+				unserved = append(unserved, m)
+			}
+			if len(unserved) > 0 {
+				candPool = unserved
+			} else if isReadOnlyCall || outsideWritePoolHasPlainReceiptAnswer(pool) {
+				candPool = pool[len(pool)-1:]
+			} else {
+				candPool = nil
+			}
+		}
+		if len(candPool) == 0 {
+			return nil
+		}
+		if len(candPool) == 1 {
+			return h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
+		}
+		if okF, fuzzyBest, errF := h.performFuzzyMatch(ctx, candPool, input.body); errF == nil && okF && fuzzyBest != nil {
+			if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+				tr.markRuleAServed(fuzzyBest.Name)
+			}
+			return fuzzyBest
+		}
+		return h.ruleAPickForCall(mockDb, candPool, isReadOnlyCall, servedTracker)
+	}
+	topTierEnd := 1
+	topHost := outsideWriteHostTier(live, chosenTier[0], liveHostKnown)
+	topPerson := outsidePersonRank(chosenTier[0], tierNamelessPref)
+	for topTierEnd < len(chosenTier) &&
+		outsideWriteHostTier(live, chosenTier[topTierEnd], liveHostKnown) == topHost &&
+		outsidePersonRank(chosenTier[topTierEnd], tierNamelessPref) == topPerson {
+		topTierEnd++
+	}
+	picked := pickFromTier(chosenTier[:topTierEnd])
+	if picked == nil && topTierEnd < len(chosenTier) {
+		picked = pickFromTier(chosenTier[topTierEnd:])
 	}
 	if picked == nil {
 		return nil

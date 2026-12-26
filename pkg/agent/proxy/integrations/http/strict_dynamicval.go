@@ -3468,7 +3468,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			for _, m := range fits {
 				if sameDestination(recordedDestination(m), chosenDest) &&
 					sameLoginHeaderValues(m, chosenRef, n) &&
-					(chosenPerson == "" || h.cachedMockPerson(m) == chosenPerson) {
+					h.cachedMockPerson(m) == chosenPerson {
 					sameGroup = append(sameGroup, m)
 				}
 			}
@@ -3496,7 +3496,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			if !sameDestination(recordedDestination(m), chosenDest) || !sameLoginHeaderValues(m, chosenRef, n) {
 				return false
 			}
-			if chosenPerson != "" && h.cachedMockPerson(m) != chosenPerson {
+			if h.cachedMockPerson(m) != chosenPerson {
 				return false
 			}
 			if _, ok := candByMock[m]; ok {

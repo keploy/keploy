@@ -4221,7 +4221,7 @@ func (h *HTTP) cursorPickForOutside(bestMatch *models.Mock, schemaMatched []*mod
 			}
 		}
 		i, commit, answered := bandWalkStaged(band, bcs, bg, sv, mockDb, stagedOverride, func(m *models.Mock) bool {
-			if bestPerson != "" && h.cachedMockPerson(m) != bestPerson {
+			if h.cachedMockPerson(m) != bestPerson {
 				return false
 			}
 			return sameCursorRequest(m, bestMatch) && inBand(m) && ofBand(m) && (!variables || !hasVariables(m))
@@ -5102,7 +5102,7 @@ func (h *HTTP) cursorGroup(bestMatch *models.Mock, bestPerson string, schemaMatc
 	}
 	group := make([]*models.Mock, 0, 4)
 	for _, m := range schemaMatched {
-		if bestPerson != "" && h.cachedMockPerson(m) != bestPerson {
+		if h.cachedMockPerson(m) != bestPerson {
 			continue
 		}
 		if sameCursorRequest(m, bestMatch) && inBand(m) {
@@ -8447,6 +8447,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
+	namelessPersonPref := livePerson == "" && h.namelessPersonPreferred(input, cands)
 	livePersonKnownInCands := false
 	var readableLoginGuard *outsideWriteReadableLoginGuard
 	ensureLoginGuard := func() *outsideWriteReadableLoginGuard {
@@ -8545,12 +8546,16 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 			continue
 		}
 		pr := 0
-		if livePerson != "" && m.Spec.HTTPReq != nil {
+		if m.Spec.HTTPReq != nil {
 			cp := h.cachedMockPerson(m)
-			if livePersonKnownInCands && cp != "" && cp != livePerson {
-				continue
-			}
-			if cp != livePerson {
+			if livePerson != "" {
+				if livePersonKnownInCands && cp != "" && cp != livePerson {
+					continue
+				}
+				if cp != livePerson {
+					pr = 1
+				}
+			} else if namelessPersonPref && cp != "" {
 				pr = 1
 			}
 		}
@@ -9135,6 +9140,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	liveH := buildLiveHeaderLower(input.header)
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
+	namelessPersonPref := livePerson == "" && h.namelessPersonPreferred(input, cands)
 	livePersonKnownInCands := false
 	var readableLoginGuard *outsideWriteReadableLoginGuard
 	ensureLoginGuard := func() *outsideWriteReadableLoginGuard {
@@ -9204,14 +9210,16 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			continue
 		}
 		pr := 0
+		cp := h.cachedMockPerson(m)
 		if livePerson != "" {
-			cp := h.cachedMockPerson(m)
 			if livePersonKnownInCands && cp != "" && cp != livePerson {
 				continue
 			}
 			if cp != livePerson {
 				pr = 1
 			}
+		} else if namelessPersonPref && cp != "" {
+			pr = 1
 		}
 		wr := outsideWorkloadBodyClaimDiffs(input, m)
 		diffs := strictDiff(ctx, input, live, m, n)
@@ -9424,12 +9432,58 @@ func (h *HTTP) cachedMockPerson(m *models.Mock) string {
 	return person
 }
 
+func (h *HTTP) namelessPersonPreferred(input *req, fits []*models.Mock) bool {
+	if input == nil || len(fits) <= 1 {
+		return false
+	}
+	anyExactBody := false
+	namelessExactBody := false
+	hasNameless := false
+	hasNamed := false
+	for _, m := range fits {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		exactBody := bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body)
+		if exactBody {
+			anyExactBody = true
+		}
+		if h.cachedMockPerson(m) == "" {
+			hasNameless = true
+			if exactBody {
+				namelessExactBody = true
+			}
+		} else {
+			hasNamed = true
+		}
+	}
+	if !hasNameless || !hasNamed {
+		return false
+	}
+	if anyExactBody && !namelessExactBody {
+		return false
+	}
+	return true
+}
+
 func (h *HTTP) filterMocksByRequestPerson(input *req, fits []*models.Mock) ([]*models.Mock, bool) {
 	if input == nil || len(fits) <= 1 {
 		return fits, false
 	}
 	livePerson := models.RequestPersonIdentity(buildLiveHeaderLower(input.header), string(input.body))
 	if livePerson == "" {
+		if !h.namelessPersonPreferred(input, fits) {
+			return fits, false
+		}
+		nameless := make([]*models.Mock, 0, len(fits))
+		for _, m := range fits {
+			if h.cachedMockPerson(m) == "" {
+				nameless = append(nameless, m)
+			}
+		}
+		if len(nameless) > 0 && len(nameless) < len(fits) {
+			return nameless, true
+		}
 		return fits, false
 	}
 	candPersons := make([]string, len(fits))
