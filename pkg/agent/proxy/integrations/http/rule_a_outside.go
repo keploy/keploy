@@ -275,12 +275,38 @@ func hasAnyHeaderURLUserinfoMismatch(input *req, m *models.Mock, n strictNoise) 
 	return false
 }
 
+func outsideRuleAWorkloadTokenDiff(m *models.Mock, input *req, d strictField) bool {
+	rv := unquoteStrictDiffVal(d.diff.Expected)
+	lv := unquoteStrictDiffVal(d.diff.Actual)
+	if rv == "" && lv == "" && m != nil && m.Spec.HTTPReq != nil && input != nil && strings.HasPrefix(d.diff.Path, "body.") {
+		key := strings.TrimPrefix(d.diff.Path, "body.")
+		if rf, err := url.ParseQuery(string(recordedBody(m.Spec.HTTPReq))); err == nil {
+			if vs := rf[key]; len(vs) == 1 {
+				rv = vs[0]
+			}
+		}
+		if lf, err := url.ParseQuery(string(input.body)); err == nil {
+			if vs := lf[key]; len(vs) == 1 {
+				lv = vs[0]
+			}
+		}
+	}
+	return models.BothWorkloadTokens(rv, lv)
+}
+
 func outsideRuleAProtectedBodyDiff(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise) bool {
 	if input == nil || m == nil || len(input.body) == 0 {
 		return false
 	}
 	diffs := strictDiff(ctx, input, live, m, n)
 	for _, d := range diffs {
+		if leaf, ok := outsideLoginLeafKey(d.diff.Path); ok {
+			if (isOutsideLoginTokenKey(leaf) && outsideRuleAWorkloadTokenDiff(m, input, d)) ||
+				isOutsideLoginEphemeralSessionKey(leaf) ||
+				leaf == "role" || leaf == "rolearn" || leaf == "role_arn" {
+				continue
+			}
+		}
 		if isOutsideWriteProtectedBodyKey(d.diff.Path) {
 			return true
 		}

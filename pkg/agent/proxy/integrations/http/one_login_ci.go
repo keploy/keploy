@@ -128,7 +128,7 @@ func isRecordedHeaderMasked(recMock *models.Mock, rv string) bool {
 }
 
 func oneLoginIdentityKey(hostKey, lk, rawVal string, recorded bool) (string, bool) {
-	if !models.IsLoginWallHeader(lk) || models.IsTenantWallHeader(lk) {
+	if !models.IsLoginWallHeader(lk) {
 		return "", false
 	}
 	if strings.TrimSpace(rawVal) == "" {
@@ -174,7 +174,7 @@ func (h *HTTP) recordLiveLoginForCI(ctx context.Context, input *req, live destin
 	var keys []string
 	var cookieRaw string
 	for lk, lv := range liveH {
-		if !models.IsLoginWallHeader(lk) || models.IsTenantWallHeader(lk) {
+		if !models.IsLoginWallHeader(lk) {
 			continue
 		}
 		if _, noisy := headerNoise[lk]; noisy {
@@ -322,7 +322,7 @@ func (tr *oneLoginCITracker) recordServedOwnLogin(host string, m *models.Mock, i
 	var keys []string
 	for hk, rv := range m.Spec.HTTPReq.Header {
 		lk := strings.ToLower(hk)
-		if !models.IsLoginWallHeader(lk) || models.IsTenantWallHeader(lk) {
+		if !models.IsLoginWallHeader(lk) {
 			continue
 		}
 		if isNoise != nil && isNoise(lk) {
@@ -362,7 +362,7 @@ func (tr *oneLoginCITracker) hasSeenRecordedLoginLive(host string, liveH map[str
 	}
 	for hk, rv := range recMock.Spec.HTTPReq.Header {
 		lk := strings.ToLower(hk)
-		if !models.IsLoginWallHeader(lk) || models.IsTenantWallHeader(lk) {
+		if !models.IsLoginWallHeader(lk) {
 			continue
 		}
 		if isNoise != nil && isNoise(lk) {
@@ -401,7 +401,7 @@ func liveLoginLedgerKey(host string, liveH map[string]string, isNoise func(strin
 	hostKey := oneLoginHostKey(host)
 	var parts []string
 	for lk, lv := range liveH {
-		if !models.IsLoginWallHeader(lk) || models.IsTenantWallHeader(lk) {
+		if !models.IsLoginWallHeader(lk) {
 			continue
 		}
 		if isNoise != nil && isNoise(lk) {
@@ -522,10 +522,16 @@ func (h *HTTP) oneLoginCICrossServeKey(
 	if provenswitch.On() || integrations.MockReplaySession(mockDb) || isDryMatch(ctx) {
 		return "", false
 	}
+	if n.noiseEngine != nil && n.noiseEngine.DetectionEnabled() {
+		return "", false
+	}
 	if outsideCall, ok := outsideTestPinned(ctx); ok && outsideCall {
 		return "", false
 	}
 	if input == nil || picked == nil || picked.Spec.HTTPReq == nil || own == nil || !own(picked) || picked.TestModeInfo.Concurrent {
+		return "", false
+	}
+	if isSameScopeTempSigV4Rotation(input, picked) {
 		return "", false
 	}
 	liveH := buildLiveHeaderLower(input.header)
@@ -546,9 +552,6 @@ func (h *HTTP) oneLoginCICrossServeKey(
 		lk := strings.ToLower(hk)
 		if !models.IsLoginWallHeader(lk) || isNoise(lk) {
 			continue
-		}
-		if models.IsTenantWallHeader(lk) {
-			return "", false
 		}
 		lv, hasLive := liveH[lk]
 		if !hasLive {
@@ -597,7 +600,7 @@ func emitOneLoginCINoticeOnce(logger *zap.Logger, pairs *models.HeaderPreference
 	var hdrNames []string
 	for hk := range served.Spec.HTTPReq.Header {
 		lk := strings.ToLower(hk)
-		if !models.IsLoginWallHeader(lk) || models.IsTenantWallHeader(lk) || n.header[lk] || len(n.headerPats[lk]) > 0 {
+		if !models.IsLoginWallHeader(lk) || n.header[lk] || len(n.headerPats[lk]) > 0 {
 			continue
 		}
 		if _, ok := liveH[lk]; ok {

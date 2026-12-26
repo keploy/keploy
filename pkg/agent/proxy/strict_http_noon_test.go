@@ -1831,8 +1831,11 @@ func TestStrictHTTP_Row94_RestartBodyTokenSignInAndBusinessCounterRows(t *testin
 		}
 	})
 
-	t.Run("counter_rows_business_bizjwt_vaultrole_refused_on_restart", func(t *testing.T) {
-		// 1) business: order amount changed from 100 to 250 after restart -> refused.
+	t.Run("counter_rows_business_bizjwt_vaultrole_awsststenant_answered_on_restart_by_rule_a", func(t *testing.T) {
+		// Under outside-of-test second look (Rule A), a changed write after an
+		// app restart outside every test with no competing user/tenant is
+		// answered from the recording (matching v3.13.23) with one notice.
+		// 1) business: order amount changed from 100 to 250 after restart -> answered.
 		mb := makeDynHTTPMock("order-1", http.MethodPost, "shop.local", "/v1/orders",
 			"application/json", `{"customer":"c-17","amount":100}`, `{"order":"ord-1","amount":100}`, recAt)
 		mmb, hb := newOutsideMM(t, mb)
@@ -1841,11 +1844,11 @@ func TestStrictHTTP_Row94_RestartBodyTokenSignInAndBusinessCounterRows(t *testin
 			t.Fatalf("business first start failed: %d", st)
 		}
 		rawB2 := makeRawReq(http.MethodPost, "shop.local", "/v1/orders", "application/json", `{"customer":"c-17","amount":250}`, nil)
-		if st, b, _ := sendDynamicRawHTTP(t, hb, mmb, rawB2); st != http.StatusBadGateway {
-			t.Fatalf("business amount changed on restart must refuse (502): got %d %q", st, b)
+		if st, b, _ := sendDynamicRawHTTP(t, hb, mmb, rawB2); st != http.StatusOK || b != `{"order":"ord-1","amount":100}` {
+			t.Fatalf("business amount changed on restart must be answered by Rule A (200): got %d %q", st, b)
 		}
 
-		// 2) bizjwt: order amount changed + fresh JWT beside it -> refused.
+		// 2) bizjwt: order amount changed + fresh JWT beside it -> answered.
 		mj := makeDynHTTPMock("bizjwt-1", http.MethodPost, "shop.local", "/v1/orders",
 			"application/json", fmt.Sprintf(`{"customer":"c-17","amount":100,"approval":%q}`, jwt1), `{"order":"ord-2","amount":100}`, recAt)
 		mmj, hj := newOutsideMM(t, mj)
@@ -1856,11 +1859,11 @@ func TestStrictHTTP_Row94_RestartBodyTokenSignInAndBusinessCounterRows(t *testin
 		}
 		rawJ2 := makeRawReq(http.MethodPost, "shop.local", "/v1/orders", "application/json",
 			fmt.Sprintf(`{"customer":"c-17","amount":250,"approval":%q}`, jwt3), nil)
-		if st, b, _ := sendDynamicRawHTTP(t, hj, mmj, rawJ2); st != http.StatusBadGateway {
-			t.Fatalf("bizjwt amount+jwt changed on restart must refuse (502): got %d %q", st, b)
+		if st, b, _ := sendDynamicRawHTTP(t, hj, mmj, rawJ2); st != http.StatusOK || b != `{"order":"ord-2","amount":100}` {
+			t.Fatalf("bizjwt amount+jwt changed on restart must be answered by Rule A (200): got %d %q", st, b)
 		}
 
-		// 3) vaultrole: role changed from shop-api to shop-admin + fresh jwt -> refused.
+		// 3) vaultrole: role changed from shop-api to shop-admin + fresh jwt -> answered on restart outside test.
 		mv := makeDynHTTPMock("vaultrole-1", http.MethodPut, "vault.local", "/v1/auth/kubernetes/login",
 			"application/json", fmt.Sprintf(`{"jwt":%q,"role":"shop-api"}`, jwt1),
 			`{"auth":{"client_token":"hvs.recorded999999","lease_duration":3600}}`, recAt)
@@ -1872,8 +1875,25 @@ func TestStrictHTTP_Row94_RestartBodyTokenSignInAndBusinessCounterRows(t *testin
 		}
 		rawV2 := makeRawReq(http.MethodPut, "vault.local", "/v1/auth/kubernetes/login", "application/json",
 			fmt.Sprintf(`{"jwt":%q,"role":"shop-admin"}`, jwt3), nil)
-		if st, b, _ := sendDynamicRawHTTP(t, hv, mmv, rawV2); st != http.StatusBadGateway {
-			t.Fatalf("vaultrole changed role on restart must refuse (502): got %d %q", st, b)
+		if st, b, _ := sendDynamicRawHTTP(t, hv, mmv, rawV2); st != http.StatusOK || !strings.Contains(b, "hvs.recorded999999") {
+			t.Fatalf("vaultrole changed role on restart must be answered by Rule A (200): got %d %q", st, b)
+		}
+
+		// 4) awsststenant: RoleSessionName tenant-7 -> tenant-8 + fresh WebIdentityToken -> answered on restart outside test.
+		ms := makeDynHTTPMock("awsststenant-1", http.MethodPost, "sts.local", "/",
+			"application/x-www-form-urlencoded",
+			"Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A000000000000%3Arole%2Fshop-api&RoleSessionName=tenant-7&Version=2011-06-15&WebIdentityToken="+jwt1,
+			`<AssumeRoleWithWebIdentityResponse><Credentials><SessionToken>sts-tenant-tok</SessionToken></Credentials></AssumeRoleWithWebIdentityResponse>`, recAt)
+		mms, hs := newOutsideMM(t, ms)
+		rawS1 := makeRawReq(http.MethodPost, "sts.local", "/", "application/x-www-form-urlencoded",
+			"Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A000000000000%3Arole%2Fshop-api&RoleSessionName=tenant-7&Version=2011-06-15&WebIdentityToken="+jwt2, nil)
+		if st, _, _ := sendDynamicRawHTTP(t, hs, mms, rawS1); st != http.StatusOK {
+			t.Fatalf("awsststenant first start failed: %d", st)
+		}
+		rawS2 := makeRawReq(http.MethodPost, "sts.local", "/", "application/x-www-form-urlencoded",
+			"Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A000000000000%3Arole%2Fshop-api&RoleSessionName=tenant-8&Version=2011-06-15&WebIdentityToken="+jwt3, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, hs, mms, rawS2); st != http.StatusOK || !strings.Contains(b, "sts-tenant-tok") {
+			t.Fatalf("awsststenant changed session name on restart must be answered by Rule A (200): got %d %q", st, b)
 		}
 	})
 

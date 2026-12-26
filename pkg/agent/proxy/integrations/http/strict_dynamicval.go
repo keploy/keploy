@@ -3476,8 +3476,17 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				fits = sameGroup
 			}
 		}
-		if len(fits) > 1 {
-			fits = preferHigherTextOverlapInTopTier(ctx, mockDb, input, live, fits, own, n)
+		if len(fits) > 1 && hasBodyNoiseMarksInFits(fits, n) {
+			anyOverlap := false
+			for _, fm := range fits {
+				if c, okC := candByMock[fm]; okC && c.hasOverlapText {
+					anyOverlap = true
+					break
+				}
+			}
+			if anyOverlap {
+				fits = preferHigherTextOverlapInTopTier(ctx, mockDb, input, live, fits, own, n)
+			}
 		}
 
 		member := func(m *models.Mock) bool {
