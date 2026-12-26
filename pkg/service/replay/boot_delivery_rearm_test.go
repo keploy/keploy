@@ -288,7 +288,12 @@ type liveDrainHooks struct {
 	drain func() []models.MockState
 }
 
-func (h liveDrainHooks) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+func (h liveDrainHooks) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	return h.drain(), nil
 }
 

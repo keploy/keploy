@@ -716,6 +716,11 @@ type consumedFailsFor struct {
 }
 
 func (f consumedFailsFor) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	f.h.instr.mu.Lock()
 	after := f.h.instr.windowAfter
 	f.h.instr.mu.Unlock()
@@ -2105,6 +2110,11 @@ type failReads struct {
 }
 
 func (f failReads) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	byStart := map[string]string{}
 	for _, tc := range f.h.cases {
 		byStart[tc.HTTPReq.Timestamp.String()] = tc.Name

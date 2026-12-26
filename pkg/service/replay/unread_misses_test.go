@@ -478,6 +478,11 @@ func (d drainOrder) SimulateRequest(ctx context.Context, tc *models.TestCase, se
 }
 
 func (d drainOrder) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	d.mu.Lock()
 	*d.reads++
 	d.mu.Unlock()

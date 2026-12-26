@@ -56,6 +56,17 @@ type mockDisplayInfo struct {
 	// summary says of it when the replay served it (logFaultsServed), "" for
 	// a mock whose answer ends in no fault.
 	fault string
+	// callType is the mock's models.MockCallType, for a mock whose payload
+	// is in memory.
+	callType string
+}
+
+// callTypeOf is the mock's type (models.MockCallType).
+func (i mockDisplayInfo) callTypeOf() string {
+	if i.onDisk != nil {
+		return i.onDisk.CallType()
+	}
+	return i.callType
 }
 
 // summaryOf is the mock's summary (models.MockSummaryFromSpec).

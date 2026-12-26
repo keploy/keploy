@@ -486,6 +486,11 @@ func (h refusedFetchHooks) SimulateRequest(ctx context.Context, tc *models.TestC
 }
 
 func (h refusedFetchHooks) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	if h.armed.CompareAndSwap(true, false) {
 		return nil, errors.New(`Get "http://127.0.0.1:16789/agent/consumedmocks": dial tcp 127.0.0.1:16789: connect: connection refused`)
 	}

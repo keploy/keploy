@@ -560,6 +560,11 @@ func (h prHooks) SimulateRequest(_ context.Context, tc *models.TestCase, _ strin
 	return &resp, nil
 }
 func (h prHooks) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	if h.consumedFailsOnStop && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

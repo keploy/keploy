@@ -274,6 +274,11 @@ type failingConsumedAtStop struct {
 }
 
 func (f failingConsumedAtStop) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	f.app.mu.Lock()
 	stopped := f.app.stopped
 	f.app.mu.Unlock()
@@ -326,7 +331,12 @@ type failingDrain struct {
 	app *prInstr
 }
 
-func (f failingDrain) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+func (f failingDrain) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	select {
 	case <-f.app.appStopped:
 		return nil, errors.New("get consumed mocks returned status 500")
@@ -345,6 +355,11 @@ type blockingDrain struct {
 }
 
 func (b blockingDrain) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	b.app.mu.Lock()
 	stopped := b.app.stopped
 	b.app.mu.Unlock()

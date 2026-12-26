@@ -82,7 +82,12 @@ func (a *bpNoAgent) Setup(context.Context, string, models.SetupOptions) error {
 func (a *bpNoAgent) MockOutgoing(context.Context, models.OutgoingOptions) error {
 	return a.needsAgent("mock")
 }
-func (a *bpNoAgent) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+func (a *bpNoAgent) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	return nil, a.needsAgent("consumedmocks")
 }
 func (a *bpNoAgent) Run(context.Context, models.RunOptions) models.AppError {

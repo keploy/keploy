@@ -209,6 +209,11 @@ type consumedNoted struct {
 }
 
 func (c consumedNoted) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(ctx) {
+		return nil, nil
+	}
 	c.vi.note("consumed")
 	return c.TestHooks.GetConsumedMocks(ctx)
 }

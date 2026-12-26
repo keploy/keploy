@@ -318,7 +318,12 @@ type consumedReads struct {
 	err error
 }
 
-func (c consumedReads) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+func (c consumedReads) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	if c.err != nil {
 		return nil, c.err
 	}
@@ -674,7 +679,12 @@ type nthRead struct {
 	at int32
 }
 
-func (c nthRead) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+func (c nthRead) GetConsumedMocks(rctx context.Context) ([]models.MockState, error) {
+	// The read before a test's request: this stand-in agent consumes
+	// nothing between test cases (models.WithBeforeRequestRead).
+	if models.BeforeRequestRead(rctx) {
+		return nil, nil
+	}
 	if c.n.Add(1) == c.at {
 		return []models.MockState{{Name: "w-poll"}}, nil
 	}
