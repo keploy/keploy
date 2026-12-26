@@ -771,6 +771,48 @@ func (r *Registry) Owns(pid uint32, name string) (owned, known bool) {
 	return false, true
 }
 
+// MappedToOtherTest reports whether the mapping table for pid's set assigns
+// name to a test other than pid's currently open test. Returns (false, false)
+// when pid has no registered set table.
+func (r *Registry) MappedToOtherTest(pid uint32, name string) (other, known bool) {
+	if name == "" {
+		return false, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sets == nil {
+		return false, false
+	}
+	a, err := r.attribute(pid)
+	if err != nil || a.w == nil {
+		return false, false
+	}
+	st, ok := r.sets[r.setOf(a.w.dir)]
+	if !ok {
+		return false, false
+	}
+	openPlace := ""
+	if a.f != nil {
+		openPlace = a.f.place
+		for _, o := range st.Tests[openPlace] {
+			if o.Name == name {
+				return false, true
+			}
+		}
+	}
+	for place, entries := range st.Tests {
+		if place == openPlace {
+			continue
+		}
+		for _, o := range entries {
+			if o.Name == name {
+				return true, true
+			}
+		}
+	}
+	return false, true
+}
+
 // View is what a call from pid may be served now, in the run's replay table:
 // each recording it may be served, ranked (lower first), and the universe of
 // every name the table maps, so a recording mapped to none (absent from it)

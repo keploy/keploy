@@ -927,8 +927,19 @@ func (a *Agent) pushMockReplayColdCacheOwners() {
 	}
 
 	if len(table) == 0 {
+		if ows, ok := a.Proxy.(coreAgent.ColdCacheOwnersWithSourceSetter); ok {
+			if err := ows.SetColdCacheOwnersWithSource(nil, nil, workers, true, false); err != nil {
+				a.logger.Debug("could not clear mock-replay cold-cache owners", zap.Error(err))
+			}
+			return
+		}
 		if err := os.SetColdCacheOwners(nil, nil, workers, true); err != nil {
 			a.logger.Debug("could not clear mock-replay cold-cache owners", zap.Error(err))
+		}
+		if mf, ok := a.Proxy.(coreAgent.MappingFileOwnersMarker); ok {
+			if err := mf.SetOwnersFromMappingFile(false); err != nil {
+				a.logger.Debug("could not clear mock-replay mapping-file owner flag", zap.Error(err))
+			}
 		}
 		return
 	}
@@ -959,8 +970,19 @@ func (a *Agent) pushMockReplayColdCacheOwners() {
 			}
 		}
 	}
+	if ows, ok := a.Proxy.(coreAgent.ColdCacheOwnersWithSourceSetter); ok {
+		if err := ows.SetColdCacheOwnersWithSource(owners, order, workers, true, len(owners) > 0); err != nil {
+			a.logger.Debug("could not install mock-replay cold-cache owners", zap.Error(err))
+		}
+		return
+	}
 	if err := os.SetColdCacheOwners(owners, order, workers, true); err != nil {
 		a.logger.Debug("could not install mock-replay cold-cache owners", zap.Error(err))
+	}
+	if mf, ok := a.Proxy.(coreAgent.MappingFileOwnersMarker); ok {
+		if err := mf.SetOwnersFromMappingFile(len(owners) > 0); err != nil {
+			a.logger.Debug("could not install mock-replay mapping-file owner flag", zap.Error(err))
+		}
 	}
 }
 
@@ -1082,8 +1104,19 @@ func (a *Agent) SetScopeSets(_ context.Context, sets map[string]models.SetTable)
 		if len(owners) == 0 {
 			owners = nil
 		}
-		if err := ownerSetter.SetColdCacheOwners(owners, order, nil, true); err != nil {
-			a.logger.Debug("could not install set-table cold-cache owners", zap.Error(err))
+		if ows, ok := a.Proxy.(coreAgent.ColdCacheOwnersWithSourceSetter); ok {
+			if err := ows.SetColdCacheOwnersWithSource(owners, order, nil, true, len(owners) > 0); err != nil {
+				a.logger.Debug("could not install set-table cold-cache owners", zap.Error(err))
+			}
+		} else {
+			if err := ownerSetter.SetColdCacheOwners(owners, order, nil, true); err != nil {
+				a.logger.Debug("could not install set-table cold-cache owners", zap.Error(err))
+			}
+			if mf, ok := a.Proxy.(coreAgent.MappingFileOwnersMarker); ok {
+				if err := mf.SetOwnersFromMappingFile(len(owners) > 0); err != nil {
+					a.logger.Debug("could not install set-table mapping-file owner flag", zap.Error(err))
+				}
+			}
 		}
 	}
 	return nil

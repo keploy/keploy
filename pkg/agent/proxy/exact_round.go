@@ -1534,6 +1534,21 @@ func (h *heldScope) ExactMatchingArmed() bool {
 	return h.readView() != nil || h.exact.matching.Load()
 }
 
+// MappedToOtherTest implements integrations.MappedOwnerReader on heldScope,
+// evaluating mapping-file ownership against the call's held view rather than
+// the live view and failing closed (true) once the staging has moved.
+func (h *heldScope) MappedToOtherTest(mockName string) bool {
+	if h == nil || mockName == "" {
+		return false
+	}
+	if h.g.at.Epoch != 0 && h.moved() {
+		return true
+	}
+	return h.MockManager.mappedToOtherTestInView(h.readView(), mockName)
+}
+
+var _ integrations.MappedOwnerReader = (*heldScope)(nil)
+
 // restaged reports whether a read or a consume door of h found the staging
 // moved since its call's mark.
 func (h *heldScope) restaged() bool { return h.g.restaged }

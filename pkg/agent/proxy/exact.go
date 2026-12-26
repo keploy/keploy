@@ -2563,11 +2563,82 @@ func (m *MockManager) MockReplaySession() bool {
 	return m != nil && m.exact.mockReplay.Load()
 }
 
+// MappedToOtherTest implements integrations.MappedOwnerReader: reports whether
+// the active test set's mapping file explicitly assigns mockName to a test
+// other than the currently open test.
+func (m *MockManager) MappedToOtherTest(mockName string) bool {
+	if m == nil || mockName == "" {
+		return false
+	}
+	return m.mappedToOtherTestInView(m.activeReadView(), mockName)
+}
+
+func (m *MockManager) mappedToOtherTestInView(v *exactView, mockName string) bool {
+	if m == nil || mockName == "" {
+		return false
+	}
+	if v != nil {
+		if _, isWorker := v.worker[mockName]; isWorker {
+			return false
+		}
+	}
+	cfg := m.coldCache.cfg.Load()
+	if m.isColdCacheWorkerName(cfg, mockName) {
+		return false
+	}
+	var openTest string
+	if v != nil && v.test != "" {
+		openTest = v.test
+		// Directly owned by the open test (not a shared Concurrent candidate).
+		if pos, ok := v.index[mockName]; ok && (pos >= len(v.cand) || !v.cand[pos]) {
+			return false
+		}
+	} else if v == nil {
+		// In keploy mock replay SetScopeMocks + SetScopeOpenTest mode,
+		// exactView is nil while mapping-file ownership is staged via
+		// SetColdCacheOwners / SetPoolTests. Resolve the open test and
+		// directly owned set so the owning test's own recordings stay allowed.
+		var scopeOwned map[string]struct{}
+		openTest, scopeOwned = m.scopeColdCacheIdentity(cfg)
+		if _, own := scopeOwned[mockName]; own {
+			return false
+		}
+	}
+	// When the active staging explicitly marked ownership as window-derived
+	// (no mappings.yaml), do not treat recordings as file-mapped.
+	if cfg != nil && cfg.ownersPresent && !cfg.fromMappingFile {
+		return false
+	}
+	// Multi-owner mapping table (keploy mock replay SetPoolTests) takes
+	// precedence over single-owner coldCache.cfg so recordings shared by
+	// multiple tests in the file remain owned by each listed test.
+	if pt := m.exact.poolTests.Load(); pt != nil && len(pt.of) > 0 {
+		if owners := pt.of[mockName]; len(owners) > 0 {
+			if openTest == "" {
+				return true
+			}
+			for _, owner := range owners {
+				if owner == openTest {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	if cfg != nil && cfg.ownersPresent && cfg.fromMappingFile {
+		if owner, _, ok := cfg.ownerOf(mockName); ok && owner != "" {
+			return owner != openTest
+		}
+	}
+	return false
+}
+
 var (
 	_ integrations.ExactServingReader            = (*MockManager)(nil)
 	_ integrations.ExactMatchingReader           = (*MockManager)(nil)
 	_ integrations.ExactMatchingSuppressedReader = (*MockManager)(nil)
 	_ integrations.MockReplaySessionReader       = (*MockManager)(nil)
+	_ integrations.MappedOwnerReader             = (*MockManager)(nil)
 )
 
 // unscopedRelaxMode controls PII-masked relaxation when exactView() == nil.

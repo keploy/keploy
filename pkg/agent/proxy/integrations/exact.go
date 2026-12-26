@@ -76,6 +76,38 @@ func ExactMatching(db MockMemDb) bool {
 	return ok && em.ExactMatchingArmed()
 }
 
+// MappedOwnerReader is an optional MockMemDb capability answering whether the
+// active test set's mapping file (mappings.yaml, NOT window-derived ownership)
+// explicitly assigns mockName to a test other than the currently open test.
+//
+// Returns false when the set has no mapping file (window-derived ownership or
+// source: keploy test), when mockName belongs to the open test (including a
+// shared recording listed under both the open test and another test), or when
+// mockName is in worker scope (ServeExactWorker / ServeExactWorkerSkipped /
+// worker rules) or pool scope. Returns true when a mapping file assigns
+// mockName only to one or more other tests (including when no test is open).
+//
+// Every MockMemDb wrapper that forwards exact or matching queries to its
+// underlying store (heldScope, scopedMockDb) must forward this interface using
+// its own view's open test.
+type MappedOwnerReader interface {
+	MappedToOtherTest(mockName string) bool
+}
+
+// MappedToOtherTest reports whether the active test set's mapping file
+// explicitly assigns mockName to a test other than the currently open test,
+// so a changed call never borrows a recording assigned to a neighbour test.
+// Returns false when db is nil, mockName is empty, db does not implement
+// MappedOwnerReader, no mapping file is in force, or mockName belongs to the
+// open test, worker scope, or pool.
+func MappedToOtherTest(db MockMemDb, mockName string) bool {
+	if db == nil || mockName == "" {
+		return false
+	}
+	r, ok := db.(MappedOwnerReader)
+	return ok && r.MappedToOtherTest(mockName)
+}
+
 // ConsumeRefused reports whether MarkMockAsUsed's false for the mock named
 // name is a refusal: the mock may not answer, and the parser matches again
 // against what the store shows now, or misses.
