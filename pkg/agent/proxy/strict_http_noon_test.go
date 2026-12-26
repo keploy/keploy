@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -470,6 +471,203 @@ func TestStrictHTTP_NoonSharedLoginWallAndReadOrder(t *testing.T) {
 			"Authorization": makeNoonTestJWT("ci-bot", 1900000999),
 		}); st != http.StatusOK || b != `{"t":"acme"}` {
 			t.Fatalf("unseen CI tenant + unseen JWT rename must serve: status=%d body=%q", st, b)
+		}
+	})
+}
+
+func TestStrictHTTP_NoonWriteColumnVerdictsAndRedactedQueryGuard(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+	now := t0.Add(15 * time.Minute)
+
+	stageOwnWrites := func(t *testing.T, testID string, mocks []*models.Mock, inbound *models.TestRequest) *MockManager {
+		t.Helper()
+		for _, m := range mocks {
+			m.TestModeInfo.IsFiltered = true
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.Consume = 0
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		wireRecordedAllForTest(mm, mocks)
+		mm.SetMocksWithWindow(mocks, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: testID, Start: t0.Add(-time.Second), End: t0.Add(time.Hour)}})
+		mm.ServeExactTest(testID, mocks)
+		if inbound != nil {
+			p := &Proxy{logger: zap.NewNop()}
+			p.setMockManager(mm)
+			p.SetInboundTestRequest(inbound)
+		}
+		if opts := integrations.DynamicValOptions(mm, t0); opts.IndexIncomplete {
+			t.Fatalf("stageOwnWrites(%s): expected complete origin index", testID)
+		}
+		return mm
+	}
+
+	t.Run("bulkphrase40_serves_all_40_in_recorded_order_and_refuses_inbound_and_under_floor", func(t *testing.T) {
+		adj := []string{"Rustic", "Silver", "Velvet", "Copper", "Nordic", "Amber", "Linen", "Woven"}
+		mat := []string{"Cedar", "Walnut", "Birch", "Maple", "Granite", "Bronze", "Bamboo", "Marble"}
+		obj := []string{"Shelf", "Lamp", "Table", "Chair", "Mirror", "Cabinet", "Stool", "Bench"}
+
+		recMocks := make([]*models.Mock, 0, 40)
+		for i := 0; i < 40; i++ {
+			phrase := fmt.Sprintf("%s %s %s", adj[i%len(adj)], mat[(i/len(adj))%len(mat)], obj[(i*3+1)%len(obj)])
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, phrase, ts.Format(time.RFC3339Nano))
+			resp := fmt.Sprintf(`{"value":"%d"}`, i+1)
+			recMocks = append(recMocks, makeDynHTTPMock(fmt.Sprintf("bp-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, resp, ts))
+		}
+		mm := stageOwnWrites(t, "tc-bulkphrase40", recMocks, &models.TestRequest{
+			Test:  "tc-bulkphrase40",
+			Parts: []models.TestRequestPart{{Name: "url", Recorded: "/bulkphrase40", Sent: "/bulkphrase40"}},
+		})
+		h := httpint.New(zap.NewNop())
+
+		liveAdj := []string{"Golden", "Mossy", "Cinder", "Pebble", "Cobalt", "Ivory", "Ochre", "Slate"}
+		liveMat := []string{"Spruce", "Willow", "Alder", "Quartz", "Flint", "Teak", "Ash", "Poplar"}
+		liveObj := []string{"Tray", "Frame", "Rack", "Box", "Bowl", "Stand", "Hook", "Ledger"}
+		for i := 0; i < 40; i++ {
+			phrase := fmt.Sprintf("%s %s %s", liveAdj[i%len(liveAdj)], liveMat[(i/len(liveAdj))%len(liveMat)], liveObj[(i*3+2)%len(liveObj)])
+			liveTS := now.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, phrase, liveTS.Format(time.RFC3339Nano))
+			raw := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, nil)
+			want := fmt.Sprintf(`{"value":"%d"}`, i+1)
+			st, b, _ := sendDynamicRawHTTP(t, h, mm, raw)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("bulkphrase40 write %d: got %d %q, want 200 %s", i+1, st, b, want)
+			}
+		}
+
+		// Negative 1: live phrase word that appeared in the open test's inbound
+		// request must be refused.
+		recInbound := make([]*models.Mock, 0, 8)
+		for i := 0; i < 8; i++ {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":"%s %s %s","made":%q}`, adj[i], mat[i], obj[i], ts.Format(time.RFC3339Nano))
+			recInbound = append(recInbound, makeDynHTTPMock(fmt.Sprintf("bpin-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, `{"value":"1"}`, ts))
+		}
+		mmIn := stageOwnWrites(t, "tc-bulkphrase-in", recInbound, &models.TestRequest{
+			Test:  "tc-bulkphrase-in",
+			Parts: []models.TestRequestPart{{Name: "body", Recorded: `{"title":"Quartz"}`, Sent: `{"title":"Quartz"}`}},
+		})
+		rawIn := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", fmt.Sprintf(`{"body":"Golden Quartz Tray","made":%q}`, now.Format(time.RFC3339Nano)), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmIn, rawIn); st != http.StatusBadGateway {
+			t.Fatalf("bulkphrase with inbound word must be refused: got %d %q", st, b)
+		}
+
+		// Negative 2: fewer than 6 recorded phrases must stay refused.
+		recSmall := make([]*models.Mock, 0, 5)
+		for i := 0; i < 5; i++ {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":"%s %s %s","made":%q}`, adj[i], mat[i], obj[i], ts.Format(time.RFC3339Nano))
+			recSmall = append(recSmall, makeDynHTTPMock(fmt.Sprintf("bpsm-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, `{"value":"1"}`, ts))
+		}
+		mmSmall := stageOwnWrites(t, "tc-bulkphrase-small", recSmall, &models.TestRequest{
+			Test:  "tc-bulkphrase-small",
+			Parts: []models.TestRequestPart{{Name: "url", Recorded: "/bulkphrase-small", Sent: "/bulkphrase-small"}},
+		})
+		rawSmall := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", fmt.Sprintf(`{"body":"Golden Spruce Tray","made":%q}`, now.Format(time.RFC3339Nano)), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSmall, rawSmall); st != http.StatusBadGateway {
+			t.Fatalf("bulkphrase with only 5 recordings must be refused: got %d %q", st, b)
+		}
+
+		// Negative 3: missing inbound request index must fail closed for generated phrases.
+		mmNoIn := stageOwnWrites(t, "tc-bulkphrase-noin", recInbound, nil)
+		rawNoIn := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", fmt.Sprintf(`{"body":"Golden Spruce Tray","made":%q}`, now.Format(time.RFC3339Nano)), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmNoIn, rawNoIn); st != http.StatusBadGateway {
+			t.Fatalf("bulkphrase without inbound request index must fail closed: got %d %q", st, b)
+		}
+	})
+
+	t.Run("bulkorderno40_and_bulkcontrol40_and_prefixed_codes_serve_40_of_40", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+
+		// bulkorderno40: JSON numeric field order_no (6 digits) + timestamp.
+		orderMocks := make([]*models.Mock, 0, 40)
+		for i := 0; i < 40; i++ {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"made":%q,"order_no":%d}`, ts.Format(time.RFC3339Nano), 410000+i*173)
+			resp := fmt.Sprintf(`{"value":"%d"}`, 121+i)
+			orderMocks = append(orderMocks, makeDynHTTPMock(fmt.Sprintf("bo-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, resp, ts))
+		}
+		mmOrder := stageOwnWrites(t, "tc-bulkorderno40", orderMocks, nil)
+		for i := 0; i < 40; i++ {
+			liveTS := now.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"made":%q,"order_no":%d}`, liveTS.Format(time.RFC3339Nano), 720000+i*197)
+			raw := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, nil)
+			want := fmt.Sprintf(`{"value":"%d"}`, 121+i)
+			st, b, _ := sendDynamicRawHTTP(t, h, mmOrder, raw)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("bulkorderno40 write %d: got %d %q, want 200 %s", i+1, st, b, want)
+			}
+		}
+
+		// bulkcontrol40: 6-letter lowercase random code in body.body + timestamp.
+		alpha := "bcdfghjklmnpqrstvwxz"
+		makeCode := func(seed int) string {
+			buf := make([]byte, 6)
+			v := seed
+			for j := 0; j < 6; j++ {
+				buf[j] = alpha[v%len(alpha)]
+				v = v/len(alpha) + (j+3)*7
+			}
+			return string(buf)
+		}
+		ctrlMocks := make([]*models.Mock, 0, 40)
+		for i := 0; i < 40; i++ {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, makeCode(100+i*13), ts.Format(time.RFC3339Nano))
+			resp := fmt.Sprintf(`{"value":"%d"}`, 81+i)
+			ctrlMocks = append(ctrlMocks, makeDynHTTPMock(fmt.Sprintf("bc-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, resp, ts))
+		}
+		mmCtrl := stageOwnWrites(t, "tc-bulkcontrol40", ctrlMocks, nil)
+		for i := 0; i < 40; i++ {
+			liveTS := now.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"body":%q,"made":%q}`, makeCode(5000+i*19), liveTS.Format(time.RFC3339Nano))
+			raw := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, nil)
+			want := fmt.Sprintf(`{"value":"%d"}`, 81+i)
+			st, b, _ := sendDynamicRawHTTP(t, h, mmCtrl, raw)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("bulkcontrol40 write %d: got %d %q, want 200 %s", i+1, st, b, want)
+			}
+		}
+
+		// Negative: non-code numeric field (amount) must NOT be excused by RandomCodeColumn.
+		amtMocks := make([]*models.Mock, 0, 6)
+		for i := 0; i < 6; i++ {
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			body := fmt.Sprintf(`{"amount":%d,"made":%q}`, 410000+i*173, ts.Format(time.RFC3339Nano))
+			amtMocks = append(amtMocks, makeDynHTTPMock(fmt.Sprintf("amt-%d", i), http.MethodPost, "127.0.0.1:8097", "/events", "application/json", body, `{"ok":1}`, ts))
+		}
+		mmAmt := stageOwnWrites(t, "tc-amount-refused", amtMocks, nil)
+		rawAmt := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/events", "application/json", fmt.Sprintf(`{"amount":720000,"made":%q}`, now.Format(time.RFC3339Nano)), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmAmt, rawAmt); st != http.StatusBadGateway {
+			t.Fatalf("numeric amount field must stay refused: got %d %q", st, b)
+		}
+	})
+
+	t.Run("redacted_query_secret_never_waives_unmarked_query_param_diff", func(t *testing.T) {
+		httpint.SetURLRedaction(func(site httpint.URLRedactionSite, live string) (string, bool) {
+			if site.Kind == httpint.URLRedactionQueryParam && site.Name == "api_secret" && live == "ga4_sec_123456" {
+				return "REDACTED_GA4_SEC", true
+			}
+			return "", false
+		})
+		t.Cleanup(func() { httpint.SetURLRedaction(nil) })
+
+		m := makeDynHTTPMock("ga4-rec", http.MethodPost, "www.google-analytics.com", "/mp/collect?measurement_id=G-SYNTH123&api_secret=REDACTED_GA4_SEC", "application/json", `{"client_id":"c1"}`, `{"ga4":"matched"}`, t0)
+		m.Noise = []string{"^REDACTED_GA4_SEC$"}
+		mm := stageOwnWrites(t, "tc-ga4", []*models.Mock{m}, nil)
+		h := httpint.New(zap.NewNop())
+
+		wrongRaw := makeRawReq(http.MethodPost, "www.google-analytics.com", "/mp/collect?measurement_id=G-WRONG999&api_secret=ga4_sec_123456", "application/json", `{"client_id":"c1"}`, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, wrongRaw); st != http.StatusBadGateway {
+			t.Fatalf("wrong measurement_id with redacted api_secret must refuse (502): got %d %q", st, b)
+		}
+		rightRaw := makeRawReq(http.MethodPost, "www.google-analytics.com", "/mp/collect?measurement_id=G-SYNTH123&api_secret=ga4_sec_123456", "application/json", `{"client_id":"c1"}`, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, rightRaw); st != http.StatusOK || b != `{"ga4":"matched"}` {
+			t.Fatalf("matching measurement_id with redacted api_secret must serve 200: got %d %q", st, b)
 		}
 	})
 }

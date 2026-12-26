@@ -2005,6 +2005,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	liveRawQuery := input.url.RawQuery
 	liveQuery := input.url.Query()
 	isRead := input.method == http.MethodGet || input.method == http.MethodHead
+	ctx = withHTTPWriteColMatcher(ctx, db, look.owned, input.method, livePath, testStamp)
 
 	// claimFastCandidate completes the exact-elsewhere check, claims m,
 	// records dynamic bindings/echoes, advances the bucket cursor only after
@@ -2221,10 +2222,10 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			}
 			return claimFastCandidate(m, isOwn, cand, elb)
 		}
-		if !isRead && cand.unclearInPath && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+		if !isRead && cand.unclearInPath && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 			continue
 		}
-		if cand.unclearInQuery && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+		if cand.unclearInQuery && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 			continue
 		}
 		if cand.queryCursorDiff {
@@ -2237,7 +2238,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if h.hasRoutePathInRecordedSet(input, livePath, db, look.owned) {
 				continue
 			}
-		} else if cand.pathLongIDExempt && !isRead && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+		} else if cand.pathLongIDExempt && !isRead && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 			if rp, _ := recordedStrictURL(m); rp != livePath && h.hasRoutePathInRecordedSet(input, livePath, db, look.owned) {
 				continue
 			}
@@ -2457,6 +2458,7 @@ func (h *HTTP) strictLastDoorServe(
 	}
 	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
 	bindings := bindingStore.snapshot(testStamp)
+	ctx = withHTTPWriteColMatcher(ctx, mockDb, pool, input.method, livePath, testStamp)
 	opts := integrations.DynamicValOptions(mockDb, recordedTimestampOf(candMock))
 	var cand dynamicMatchCandidate
 	if len(diffs) > 0 {

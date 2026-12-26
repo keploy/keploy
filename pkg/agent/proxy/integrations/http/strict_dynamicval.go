@@ -1884,6 +1884,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		liveRawQuery = input.url.RawQuery
 		liveQuery = input.url.Query()
 	}
+	ctx = withHTTPWriteColMatcher(ctx, mockDb, pool, input.method, livePath, testStamp)
 
 	var appCands []dynamicMatchCandidate
 	var unclearCands []dynamicMatchCandidate
@@ -2236,10 +2237,10 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs {
 					return false, nil
 				}
-				if !isReadReq && cand.unclearInPath && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+				if !isReadReq && cand.unclearInPath && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 					return false, nil
 				}
-				if cand.unclearInQuery && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+				if cand.unclearInQuery && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 					return false, nil
 				}
 				if cand.queryCursorDiff {
@@ -2264,7 +2265,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 					if h.hasRoutePathInRecordedSet(input, livePath, mockDb, pool) {
 						return false, nil
 					}
-				} else if cand.pathLongIDExempt && !isReadReq && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+				} else if cand.pathLongIDExempt && !isReadReq && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 					if rp, _ := recordedStrictURL(m); rp != livePath && h.hasRoutePathInRecordedSet(input, livePath, mockDb, pool) {
 						return false, nil
 					}
@@ -4337,6 +4338,7 @@ type dynamicEvalState struct {
 	hasClockMismatch        bool
 	hasNonDateOrTimeDiff    bool
 	marks                   markedFieldChecker
+	colMatch                *httpWriteColMatcher
 	hasMarkedNoiseExcuse    bool
 	unclearField            string
 	unclearReason           string
@@ -5421,6 +5423,16 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			}
 			return s.noteMarkedNoiseExcuse(fieldPath)
 		}
+		if s.isWrite && s.allowUnclear && s.colMatch != nil &&
+			strings.HasPrefix(fieldPath, "body.") &&
+			!isDateOrTimestampLikePair(recVal, liveVal) &&
+			!dynamicval.IsCredentialFieldName(fieldPath) {
+			if colV, colReason := s.colMatch.matchWriteColumn(fieldPath, liveVal, opts); colV == dynamicval.VerdictUnclear {
+				s.noteUnclearKindMoved(fieldPath, colReason, dynamicval.KindNone, false)
+				s.addField(fieldPath, recVal)
+				return true
+			}
+		}
 		// Never override dynamicval's VerdictDifferent.
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
@@ -5493,6 +5505,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		isWrite:          input != nil && isStrictHTTPWriteMethod(input.method),
 		piiMaskSlotsLeft: piiSlots,
 		marks:            marks,
+		colMatch:         httpWriteColMatcherFrom(ctx),
 	}
 	refusalRes := func(fallback dynRefusalReason, place string) (dynamicMatchCandidate, dynJudgeResult) {
 		if st.refusalReason != refuseNone {
@@ -5598,7 +5611,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		target := &st
 		var scratch dynamicEvalState
 		if needRawBodyEval {
-			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, marks: st.marks}
+			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, isWrite: st.isWrite, marks: st.marks, colMatch: st.colMatch}
 			target = &scratch
 		}
 		for _, f := range bodyDiffs {
