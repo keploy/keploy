@@ -8699,6 +8699,23 @@ func (m *MockManager) SetTrackerSetAt(f func() uint64) {
 	m.trackerSetAt.Store(&f)
 }
 
+// servedObserverMock returns the *models.Mock passed to the served observer
+// (learn.Tracker) and exactView.hear. During a non-learning replay session
+// (SetPairing(false)) or after the learn step has ended (SetLearnEnded(true)),
+// HTTP serves only need identity, timestamps, and classification metadata for
+// serve ordering, clock spans, and ServedInOpenTest; returning a payload-free
+// stub prevents learn.Tracker and exactView.heard from pinning every served
+// HTTP request and response payload for the entire test set.
+func (m *MockManager) servedObserverMock(mk *models.Mock) *models.Mock {
+	if mk == nil || mk.Kind != models.HTTP {
+		return mk
+	}
+	if !m.exact.replayNoLearn.Load() && !m.exact.learnEnded.Load() {
+		return mk
+	}
+	return lightweightServedStub(mk)
+}
+
 // observeServed tells the served observer of mock, a consume that went
 // through: its consume door calls it only once the consume succeeded
 // (consumeAt), never for one the view or the tier refused, since nothing
@@ -8720,23 +8737,6 @@ func (m *MockManager) SetTrackerSetAt(f func() uint64) {
 // before the tracker's never finds there a serve the tracker has not heard
 // of. The view's stamp (SetOpenTestEpoch) says which tracker test that is.
 // Without one (the switch off) nothing is filed.
-// servedObserverMock returns the *models.Mock passed to the served observer
-// (learn.Tracker) and exactView.hear. During a non-learning replay session
-// (SetPairing(false)) or after the learn step has ended (SetLearnEnded(true)),
-// HTTP serves only need identity, timestamps, and classification metadata for
-// serve ordering, clock spans, and ServedInOpenTest; returning a payload-free
-// stub prevents learn.Tracker and exactView.heard from pinning every served
-// HTTP request and response payload for the entire test set.
-func (m *MockManager) servedObserverMock(mk *models.Mock) *models.Mock {
-	if mk == nil || mk.Kind != models.HTTP {
-		return mk
-	}
-	if !m.exact.replayNoLearn.Load() && !m.exact.learnEnded.Load() {
-		return mk
-	}
-	return lightweightServedStub(mk)
-}
-
 func (m *MockManager) observeServed(mock *models.Mock, in *learn.Flight) {
 	if mock == nil || mock.Name == "" {
 		return

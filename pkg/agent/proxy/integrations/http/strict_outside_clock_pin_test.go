@@ -10,6 +10,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 type countingOriginIndexDb struct {
@@ -112,7 +113,7 @@ func TestRecordLiveServedRead_KeepsSpilledExactRecording(t *testing.T) {
 		url:    u,
 		header: nethttp.Header{"Host": {"upstream.test"}},
 	}
-	live := destination{host: "upstream.test"}
+	live := liveDestination(context.Background(), input)
 	spilledRec := &models.Mock{
 		Name: "http-spilled-0",
 		Kind: models.HTTP,
@@ -157,5 +158,77 @@ func TestRecordLiveServedRead_KeepsSpilledExactRecording(t *testing.T) {
 	}
 	if hydratedCalls != 1 || out.Spec.HTTPResp == nil || out.Spec.HTTPResp.Body != "rehydrated-body" {
 		t.Fatalf("withResponse did not hydrate on demand: calls=%d body=%q", hydratedCalls, out.Spec.HTTPResp.Body)
+	}
+}
+
+type strictRepeatSpilledDb struct {
+	countingOriginIndexDb
+}
+
+func (d *strictRepeatSpilledDb) ExactServing() bool   { return true }
+func (d *strictRepeatSpilledDb) StagingEpoch() uint64 { return 1 }
+func (d *strictRepeatSpilledDb) SequenceView() (integrations.SequenceView, bool) {
+	return integrations.SequenceView{Test: "t-repeat"}, true
+}
+
+func TestStrictServe_RepeatedLiveServedReadHydratesSpilledResponse(t *testing.T) {
+	db := &strictRepeatSpilledDb{}
+	bindingStore, testStamp, _ := dynamicValBindingsFor(db)
+	if bindingStore == nil || testStamp == 0 {
+		t.Fatalf("dynamicValBindingsFor returned store=%v stamp=%d, want non-nil/non-zero", bindingStore, testStamp)
+	}
+
+	u1, _ := url.Parse("/item?req_id=550e8400-e29b-41d4-a716-446655440001")
+	input1 := &req{
+		method: "GET",
+		url:    u1,
+		header: nethttp.Header{"Host": {"upstream.test"}},
+	}
+	u2, _ := url.Parse("/item?req_id=550e8400-e29b-41d4-a716-446655440001")
+	input2 := &req{
+		method: "GET",
+		url:    u2,
+		header: nethttp.Header{"Host": {"upstream.test"}},
+	}
+	live := liveDestination(context.Background(), input1)
+
+	spilledRec := &models.Mock{
+		Name: "http-spilled-repeat",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{models.MetadataLifetimeKey: string(models.LifetimePerTest)},
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method("GET"),
+				URL:    "http://upstream.test/item?req_id=550e8400-e29b-41d4-a716-446655440001",
+				Header: map[string]string{"Host": "upstream.test"},
+			},
+			HTTPResp: &models.HTTPResp{StatusCode: 200},
+		},
+	}
+	hydratedCalls := 0
+	spilledRec.SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		hydratedCalls++
+		return &models.HTTPResp{
+			StatusCode: 200,
+			Header:     map[string]string{"Content-Type": "text/plain"},
+			Body:       "rehydrated-repeat-body",
+		}, nil, nil
+	})
+	hydratedServed := spilledRec.ShallowCopy()
+	hydratedServed.SetResponseHydrator(nil)
+	hydratedServed.Spec.HTTPResp = &models.HTTPResp{StatusCode: 200, Body: "initial-body"}
+
+	bindingStore.recordLiveServedRead(testStamp, input1, live, spilledRec, hydratedServed, nil, true, time.Now())
+
+	h := &HTTP{Logger: zap.NewNop()}
+	served, diag, retry, err := h.strictServeKnown(context.Background(), input2, nil, nil, db, strictNoise{}, false, true, true, true)
+	if err != nil || retry || served == nil {
+		t.Fatalf("strictServeKnown returned served=%v diag=%v retry=%v err=%v", served, diag, retry, err)
+	}
+	if served.HasSpilledResponse() {
+		t.Fatal("strictServeKnown returned unhydrated spilled response on repeat live-served read")
+	}
+	if hydratedCalls != 1 || served.Spec.HTTPResp == nil || served.Spec.HTTPResp.Body != "rehydrated-repeat-body" {
+		t.Fatalf("expected on-demand hydration on repeat read: calls=%d resp=%+v", hydratedCalls, served.Spec.HTTPResp)
 	}
 }

@@ -1213,8 +1213,21 @@ func TestTheTakeLogHoldsEverySpend(t *testing.T) {
 			if tk.Mock.Name != tc.mock || tk.How != integrations.TakeSpent || tk.Test != tc.test || tk.ForView != tc.forView || tk.Gen != after.At.Gen {
 				t.Fatalf("the take is %+v", tk)
 			}
-			// The store's recording, not the door's copy of it.
-			if tk.Mock != roundMock(s.mm, tc.mock) {
+			// The store's recording, not the door's copy of it: non-voided HTTP
+			// takes store a payload-free stub of the staged recording so the
+			// take log does not pin HTTP request/response bodies.
+			staged := roundMock(s.mm, tc.mock)
+			if staged == nil {
+				t.Fatalf("staged recording %s not found", tc.mock)
+			}
+			if tk.Mock.Kind == models.HTTP && tk.How != integrations.TakeVoided {
+				if tk.Mock.Name != staged.Name || tk.Mock.TestModeInfo != staged.TestModeInfo ||
+					!tk.Mock.Spec.ReqTimestampMock.Equal(staged.Spec.ReqTimestampMock) ||
+					!tk.Mock.Spec.ResTimestampMock.Equal(staged.Spec.ResTimestampMock) ||
+					tk.Mock.Spec.HTTPReq != nil || tk.Mock.Spec.HTTPResp != nil {
+					t.Fatalf("HTTP take stub mismatch for %s: got %+v, staged %+v", tc.mock, tk.Mock, staged)
+				}
+			} else if tk.Mock != staged {
 				t.Fatalf("the take names a copy of %s, not the staged recording", tc.mock)
 			}
 			if shown(after, tc.mock) != nil {

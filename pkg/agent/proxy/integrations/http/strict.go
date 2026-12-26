@@ -549,7 +549,11 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				models.ClassifyOutsideCall(prevEntry.rec) != models.OutsideCallWrite &&
 				!models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)
 			if ((input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)) || isReusableStartup {
-				return prevEntry.answered, nil, false, nil
+				hydrated, err := withResponse(prevEntry.answered)
+				if err != nil {
+					return nil, nil, false, err
+				}
+				return hydrated, nil, false, nil
 			}
 			if allowDynamic && !n.noiseStrict {
 				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithPrev(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true, prevEntry.rec, nil)
@@ -638,7 +642,11 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					// evaluation (e.g. a binding conflict on its recorded ID):
 					// never bypass the conflict by returning prevRead.answered.
 				} else {
-					return prevRead.answered, nil, false, nil
+					hydrated, err := withResponse(prevRead.answered)
+					if err != nil {
+						return nil, nil, false, err
+					}
+					return hydrated, nil, false, nil
 				}
 			}
 		}

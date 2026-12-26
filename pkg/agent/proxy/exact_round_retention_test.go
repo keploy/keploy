@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"runtime"
 	"strings"
@@ -745,6 +746,93 @@ func TestObservedHTTPServe_DoesNotPinPayloadWhenNotLearning(t *testing.T) {
 		placed := tr.Placed()
 		if len(placed.Set) != 1 || len(placed.Set[0].Spec.GenericRequests) != 1 || len(placed.Set[0].Spec.GenericResponses) != 1 {
 			t.Fatalf("non-HTTP mock payload was altered in learn.Tracker: %+v", placed.Set)
+		}
+	})
+}
+
+func TestAttachConnCloser_CancelClosesBothAndNormalStopDoesNotLeak(t *testing.T) {
+	t.Run("cancel_closes_src_and_dst", func(t *testing.T) {
+		srcClient, srcServer := net.Pipe()
+		dstClient, dstServer := net.Pipe()
+		defer func() { _ = srcClient.Close() }()
+		defer func() { _ = dstClient.Close() }()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		stop := attachConnCloser(ctx, srcServer, dstServer)
+		defer stop()
+
+		srcDone := make(chan error, 1)
+		dstDone := make(chan error, 1)
+		go func() {
+			var b [1]byte
+			_, err := srcClient.Read(b[:])
+			srcDone <- err
+		}()
+		go func() {
+			var b [1]byte
+			_, err := dstClient.Read(b[:])
+			dstDone <- err
+		}()
+
+		cancel()
+		select {
+		case err := <-srcDone:
+			if err == nil {
+				t.Fatal("srcConn read returned nil after cancel, want EOF/closed error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("srcConn was not closed on context cancel")
+		}
+		select {
+		case err := <-dstDone:
+			if err == nil {
+				t.Fatal("dstConn read returned nil after cancel, want EOF/closed error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("dstConn was not closed on context cancel")
+		}
+	})
+
+	t.Run("normal_stop_unregisters_and_does_not_leak_goroutines", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		before := runtime.NumGoroutine()
+		const n = 200
+		stops := make([]func() bool, 0, n)
+		conns := make([]net.Conn, 0, n*4)
+		for i := 0; i < n; i++ {
+			sc, ss := net.Pipe()
+			dc, ds := net.Pipe()
+			conns = append(conns, sc, ss, dc, ds)
+			stops = append(stops, attachConnCloser(ctx, ss, ds))
+		}
+		during := runtime.NumGoroutine()
+		if during-before > 20 {
+			t.Fatalf("attachConnCloser spawned %d goroutines for %d connections; want ~0", during-before, n)
+		}
+		for _, stop := range stops {
+			if !stop() {
+				t.Fatal("stop() = false before cancel, want true")
+			}
+		}
+		cancel()
+		// After stop(), cancel must not have closed the connections; they
+		// remain usable until closed by caller teardown.
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := conns[0].Write([]byte("ok"))
+			writeErr <- err
+		}()
+		var buf [2]byte
+		if _, err := conns[1].Read(buf[:]); err != nil || string(buf[:]) != "ok" {
+			t.Fatalf("connection closed unexpectedly after stop(): err=%v buf=%q", err, string(buf[:]))
+		}
+		if err := <-writeErr; err != nil {
+			t.Fatalf("write after stop() failed: %v", err)
+		}
+		for _, c := range conns {
+			_ = c.Close()
 		}
 	})
 }

@@ -3443,6 +3443,21 @@ func (p *Proxy) handleRecovered(ctx context.Context, conn net.Conn) error {
 	return p.handleConnection(ctx, conn)
 }
 
+// attachConnCloser registers a cancellation hook on ctx that closes src (and
+// dst when non-nil) to unblock blocking reads without parking a dedicated
+// goroutine per live connection. Call the returned stop function on normal
+// connection teardown to unregister the hook.
+func attachConnCloser(ctx context.Context, src, dst net.Conn) func() bool {
+	return context.AfterFunc(ctx, func() {
+		if src != nil {
+			_ = src.Close()
+		}
+		if dst != nil {
+			_ = dst.Close()
+		}
+	})
+}
+
 // handleConnection function executes the actual outgoing network call and captures/forwards the request and response messages.
 //
 // Its error, which the accept loop logs, names each host name the connection
@@ -3799,13 +3814,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		// Capture dstConn NOW (after dial) so there's no data race, and
 		// attach to parserCtx via AfterFunc so normal closes never spawn a
 		// closer goroutine.
-		closeDst := dstConn
-		stopConnCloser = context.AfterFunc(parserCtx, func() {
-			initialSrcConn.Close()
-			if closeDst != nil {
-				closeDst.Close()
-			}
-		})
+		stopConnCloser = attachConnCloser(parserCtx, initialSrcConn, dstConn)
 	}
 
 	defer func() {
