@@ -1236,14 +1236,39 @@ func TestStrictHTTP_MockReplay_FourCasesAndMarkedNoise(t *testing.T) {
 				}
 			}
 
-			// Case 2: rotated login header on own recording (e.g. AWS SigV4 or renewed
-			// JWT/session token) is answered as on 3.13.23 when no exact-header own
-			// recording exists, while an exact-header own recording is preferred when present.
+			// Case 2: rotated login header on own recording (e.g. AWS SigV4 + X-Amz-Date,
+			// renewed JWT, or session token) is answered as on 3.13.23 when no exact-header
+			// own recording exists, while an exact-header own recording is preferred when present.
 			rawOtherTok := makeRawReq(http.MethodPost, "api.local", "/orders", "application/json",
 				`{"item":"book1","id":"550e8400-e29b-41d4-a716-446655440000","day":"2026-12-25","tags":["a","b"]}`,
 				map[string]string{"Authorization": "Bearer token-bob-2222222222"})
 			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawOtherTok); st != http.StatusOK || b != `{"from":"t1-exact"}` {
 				t.Fatalf("case 2 (rotated login header on own recording): got %d %q, want 200 t1-exact", st, b)
+			}
+
+			// Case 2b: AWS SigV4 (Authorization + X-Amz-Date) and own JWT (same sub, fresh iat/exp/sig).
+			mAWS := makeDynHTTPMock("mr-t1-aws", http.MethodGet, "api.local", "/aws-item?k=alpha-1", "", "", `{"from":"aws-ok"}`, recAt.Add(3*time.Millisecond))
+			mAWS.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE000000001/20261225/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + strings.Repeat("a", 64)
+			mAWS.Spec.HTTPReq.Header["X-Amz-Date"] = "20261225T100000Z"
+			mAWS.TestModeInfo.IsFiltered = true
+			mAWS.TestModeInfo.Lifetime = models.LifetimePerTest
+			mJWT := makeDynHTTPMock("mr-t1-jwt", http.MethodGet, "api.local", "/jwt-item?k=alpha-1", "", "", `{"from":"jwt-ok"}`, recAt.Add(4*time.Millisecond))
+			mJWT.Spec.HTTPReq.Header["Authorization"] = makeNoonTestJWT("alice", 1766700000)
+			mJWT.TestModeInfo.IsFiltered = true
+			mJWT.TestModeInfo.Lifetime = models.LifetimePerTest
+			mm.ServeExactTest("test-1", []*models.Mock{mAWS, mJWT, mT1Only, mT1Marked})
+			rawAWS := makeRawReq(http.MethodGet, "api.local", "/aws-item?k=alpha-1", "", "", map[string]string{
+				"Authorization": "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE000000001/20261226/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + strings.Repeat("b", 64),
+				"X-Amz-Date":    "20261226T100000Z",
+			})
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawAWS); st != http.StatusOK || b != `{"from":"aws-ok"}` {
+				t.Fatalf("case 2b (aws_sig on own recording): got %d %q, want 200 aws-ok", st, b)
+			}
+			rawJWT := makeRawReq(http.MethodGet, "api.local", "/jwt-item?k=alpha-1", "", "", map[string]string{
+				"Authorization": makeNoonTestJWT("alice", 1766790000),
+			})
+			if st, b, _ := sendDynamicRawHTTP(t, h, viewT1, rawJWT); st != http.StatusOK || b != `{"from":"jwt-ok"}` {
+				t.Fatalf("case 2b (own_jwt on own recording): got %d %q, want 200 jwt-ok", st, b)
 			}
 
 			// Positive control: exact byte-for-byte call on own recording -> SERVED (200).
