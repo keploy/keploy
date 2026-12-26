@@ -196,3 +196,47 @@ func TestStreamingTestReleasesPreSendGateBeforeSend(t *testing.T) {
 		t.Fatalf("streaming test-2 release must precede closing back to pool: events=%v", events)
 	}
 }
+
+// Slim mocks loaded from mocks.yaml have their request payload dropped by
+// LeavePayloadOnDiskForOverlap before newExactPlan runs. CoveredBySessionCall
+// and ServedAsSessionCall must still recognize exact, prefix, and method-less
+// sessionCalls rules from the retained HTTP metadata on disk.
+func TestDefaultSessionCallsLiftsOnDiskMockIntoPool(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		rule models.SessionCallRule
+	}{
+		{name: "exact", rule: models.SessionCallRule{Host: "127.0.0.1:19090", Method: "POST", PathPrefix: "/oauth/token"}},
+		{name: "prefix", rule: models.SessionCallRule{Host: "127.0.0.1:19090", Method: "POST", PathPrefix: "/oauth"}},
+		{name: "methodless", rule: models.SessionCallRule{Host: "127.0.0.1:19090", PathPrefix: "/oauth/token"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, "")
+			t.Cleanup(func() { models.SetSessionCalls(nil) })
+			models.SetSessionCalls([]models.SessionCallRule{tc.rule})
+
+			token := sessionCallHTTPMock("mock-0", "POST", "127.0.0.1:19090", "/oauth/token", base.Add(2*time.Second), true)
+			order := sessionCallHTTPMock("mock-1", "GET", "127.0.0.1:19090", "/orders", base.Add(5*time.Second), true)
+			token.LeavePayloadOnDiskForOverlap(nil, models.PayloadAt{Name: "mock-0"}, false)
+			order.LeavePayloadOnDiskForOverlap(nil, models.PayloadAt{Name: "mock-1"}, false)
+			if token.Spec.HTTPReq != nil {
+				t.Fatalf("precondition: expected LeavePayloadOnDiskForOverlap to wipe Spec.HTTPReq")
+			}
+			if !token.CoveredBySessionCall() {
+				t.Fatalf("on-disk mock lost CoveredBySessionCall() after LeavePayloadOnDiskForOverlap")
+			}
+			mappings := map[string][]models.MockEntry{
+				"test-1": {{Name: "mock-0", Kind: string(models.HTTP)}},
+				"test-2": {{Name: "mock-1", Kind: string(models.HTTP)}},
+			}
+			p := newExactPlan(mappings, nil, []*models.Mock{token, order})
+			if len(p.owned["test-1"]) != 0 {
+				t.Fatalf("test-1 still owns on-disk sessionCall mock: %v", p.owned["test-1"])
+			}
+			if !slices.Contains(p.pool, "mock-0") {
+				t.Fatalf("pool = %v, want on-disk mock-0 lifted into pool", p.pool)
+			}
+		})
+	}
+}

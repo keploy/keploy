@@ -789,3 +789,96 @@ func TestInFlightBackgroundCalls_PrecedingAndOverlappedTests(t *testing.T) {
 		})
 	}
 }
+
+// A test-owned session-lifetime recording (such as a Generic Memcached
+// exchange or a pre-tag untagged HTTP recording) must remain answerable in
+// the gap after its test's response via trailingEligible so a late post-answer
+// call is not refused before the next test opens.
+func TestTrailingGapEligibleIncludesGenericAndUntaggedHTTP(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	genericMock := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "mock-generic-set",
+		Kind:    models.GENERIC,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":                     "mocks",
+				models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+			},
+			ReqTimestampMock: base.Add(10 * time.Millisecond),
+			ResTimestampMock: base.Add(15 * time.Millisecond),
+		},
+	}
+	genericMock.DeriveLifetime()
+
+	untaggedHTTP := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "mock-old-http-post",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type": models.HTTPClient,
+			},
+			ReqTimestampMock: base.Add(20 * time.Millisecond),
+			ResTimestampMock: base.Add(25 * time.Millisecond),
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method("POST"),
+				URL:    "http://audit/events",
+				Header: map[string]string{"Host": "audit"},
+			},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: "ok"},
+		},
+	}
+	untaggedHTTP.DeriveLifetime()
+
+	dnsMock := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "mock-dns",
+		Kind:    models.DNS,
+		Spec: models.MockSpec{
+			ReqTimestampMock: base.Add(5 * time.Millisecond),
+			ResTimestampMock: base.Add(6 * time.Millisecond),
+		},
+	}
+	dnsMock.DeriveLifetime()
+
+	tcs := []*models.TestCase{
+		{
+			Name:     "test-1",
+			HTTPReq:  models.HTTPReq{Timestamp: base},
+			HTTPResp: models.HTTPResp{Timestamp: base.Add(50 * time.Millisecond)},
+		},
+		{
+			Name:     "test-2",
+			HTTPReq:  models.HTTPReq{Timestamp: base.Add(200 * time.Millisecond)},
+			HTTPResp: models.HTTPResp{Timestamp: base.Add(250 * time.Millisecond)},
+		},
+	}
+	mappings := map[string][]models.MockEntry{
+		"test-1": {
+			{Name: genericMock.Name, Kind: string(models.GENERIC)},
+			{Name: untaggedHTTP.Name, Kind: string(models.HTTP)},
+			{Name: dnsMock.Name, Kind: string(models.DNS)},
+		},
+		"test-2": {},
+	}
+	stored := []*models.Mock{genericMock, untaggedHTTP, dnsMock}
+	r := &Replayer{
+		exact:           newExactPlan(mappings, nil, stored),
+		instrumentation: servesConcurrentInstr{serves: true},
+	}
+	r.planInFlightBackgroundCandidates(tcs, mappings, stored)
+
+	got := r.exact.trailingEligible["test-1"]
+	if !slices.Contains(got, genericMock.Name) {
+		t.Fatalf("trailingEligible[test-1] = %v; want %s included for Generic late call", got, genericMock.Name)
+	}
+	if !slices.Contains(got, untaggedHTTP.Name) {
+		t.Fatalf("trailingEligible[test-1] = %v; want %s included for untagged HTTP late call", got, untaggedHTTP.Name)
+	}
+	if slices.Contains(got, dnsMock.Name) {
+		t.Fatalf("trailingEligible[test-1] = %v; protocol-phase DNS must not be included", got)
+	}
+}

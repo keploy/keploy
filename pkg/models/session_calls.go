@@ -239,6 +239,12 @@ func namedSessionCall(m *Mock) bool {
 // request. The recorder writes an HTTP request's URL as the client sent it,
 // usually a path, with the upstream in the Host header.
 func httpCallOf(m *Mock) (method, host, path string, ok bool) {
+	if m != nil && m.onDisk != nil {
+		if m.onDisk.hasHTTPCall {
+			return m.onDisk.httpMethod, m.onDisk.httpHost, m.onDisk.httpPath, true
+		}
+		return "", "", "", false
+	}
 	switch {
 	case m.Kind == HTTP && m.Spec.HTTPReq != nil:
 		method = string(m.Spec.HTTPReq.Method)

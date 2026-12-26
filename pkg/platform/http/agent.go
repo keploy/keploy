@@ -76,14 +76,14 @@ type AgentClient struct {
 	// keploy's console, which keploy's CLI sets (SetConsole). nil, as New
 	// leaves it, says nothing: a program that embeds the client (a k8s
 	// proxy) writes its own stdout to its log, and a path can hold a token.
-	console      io.Writer
-	logger       *zap.Logger
-	dockerClient kdocker.Client //embedding the docker client to transfer the docker client methods to the core object
-	apps         sync.Map
-	client       http.Client
-	conf         *config.Config
-	agentCmd     *exec.Cmd             // Track the agent process
-	agentPTY     *agentUtils.PTYHandle // Track the PTY handle for interactive commands
+	console            io.Writer
+	logger             *zap.Logger
+	dockerClient       kdocker.Client //embedding the docker client to transfer the docker client methods to the core object
+	apps               sync.Map
+	client             http.Client
+	conf               *config.Config
+	agentCmd           *exec.Cmd             // Track the agent process
+	agentPTY           *agentUtils.PTYHandle // Track the PTY handle for interactive commands
 	mu                 sync.Mutex
 	agentCancel        context.CancelFunc // Function to cancel the agent context
 	releaseUnsupported atomic.Bool        // cached true when talking to an older agent without /test-window/release

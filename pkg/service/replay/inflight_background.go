@@ -39,6 +39,28 @@ type inFlightBgPlan struct {
 	msgDeliveryTests map[string]bool
 }
 
+// trailingGapEligible reports whether a test's own recording may remain
+// answerable in the gap immediately after that test's response until the next
+// test opens. Beyond per-test InFlightEligible recordings, this includes
+// test-owned session-lifetime recordings (such as Generic exchanges or pre-tag
+// untagged HTTP/MySQL recordings) that are not protocol-phase, window-bound,
+// carry-over, answer-placed, or async.
+func trailingGapEligible(mk *models.Mock) bool {
+	if models.InFlightEligible(mk) {
+		return true
+	}
+	if mk == nil || mk.OutsideTestScopes() || mk.IsAsync() || models.WindowBound(mk.Kind) || models.IsCarryOver(mk) || models.IsAnswerPlaced(mk) {
+		return false
+	}
+	lt := mk.TestModeInfo.Lifetime
+	if !mk.TestModeInfo.LifetimeDerived {
+		cp := *mk
+		cp.DeriveLifetime()
+		lt = cp.TestModeInfo.Lifetime
+	}
+	return lt == models.LifetimeSession
+}
+
 func (r *Replayer) planInFlightBackgroundCandidates(
 	testCases []*models.TestCase,
 	servingMappings map[string][]models.MockEntry,
@@ -89,7 +111,7 @@ func (r *Replayer) planInFlightBackgroundCandidates(
 			if r.exact.isWorker(name) || r.exact.answerPlaced[name] {
 				continue
 			}
-			if !models.InFlightEligible(mk) {
+			if !trailingGapEligible(mk) {
 				continue
 			}
 			elig = append(elig, name)
