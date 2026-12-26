@@ -396,7 +396,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 			// recordings on every call in 2k-10k test sets. Bypassed on retry
 			// (attempt > 0) after any refused consume so a refused consume
 			// always re-reads the store fresh.
-			if exact && attempt == 0 && !outside && !integrations.OutsideTestView(mockDb) {
+			if exact && attempt == 0 && !outside && !integrations.OutsideTestView(mockDb) && genericStoreViewKept(mockDb) {
 				if gen, hasGen := integrations.StagingGenerationOf(mockDb, models.GENERIC); hasGen && gen != 0 && integrations.KeptGeneration(gen) {
 					if echo, _, snapScopeKey, _ := getGenericDynamicEcho(mockDb); echo != nil {
 						snap, snapErr := echo.getOrBuildStagedSnapshot(mockDb, snapScopeKey, gen)
@@ -2113,11 +2113,11 @@ func genericOutsideWriteShape(reqBuff [][]byte) string {
 	if len(buf) == 0 {
 		return "generic_write"
 	}
-	if proto, target, ok := extractStrictWriteTarget(buf); ok {
+	if proto, _, ok := extractStrictWriteTarget(buf); ok {
 		if proto == 1 {
-			return "mqtt:" + target
+			return "mqtt:publish"
 		}
-		return "stomp:" + target
+		return "stomp:send"
 	}
 	if frames, ok := parseAMQP091Frames(buf); ok && len(frames) > 0 {
 		return "amqp:publish"
@@ -2129,13 +2129,36 @@ func genericOutsideWriteShape(reqBuff [][]byte) string {
 		return "memcached:" + strconv.Itoa(int(buf[1]))
 	}
 	if cmd, ok := parseLeadingRESPCommand(buf); ok {
-		return "resp:" + strings.ToLower(cmd)
+		if len(cmd) > 0 && len(cmd) <= 16 {
+			allAlpha := true
+			for i := 0; i < len(cmd); i++ {
+				c := cmd[i]
+				if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '_' && c != '-' {
+					allAlpha = false
+					break
+				}
+			}
+			if allAlpha {
+				return "resp:" + strings.ToLower(cmd)
+			}
+		}
+		return "resp"
 	}
 	trimmed := bytes.TrimSpace(buf)
 	if len(trimmed) > 0 && utf8.Valid(trimmed) {
-		if fields := strings.Fields(stripLeadingSQLComments(string(trimmed))); len(fields) > 0 {
-			return "text:" + strings.ToLower(fields[0])
+		if trimmed[0] == '{' || trimmed[0] == '[' {
+			return "json"
 		}
+		if fields := strings.Fields(stripLeadingSQLComments(string(trimmed))); len(fields) > 0 {
+			switch strings.ToLower(fields[0]) {
+			case "insert", "update", "delete", "replace", "create", "alter", "drop",
+				"truncate", "merge", "upsert", "pub", "hpub", "publish", "send",
+				"put", "post", "patch", "set", "del", "exec", "eval", "call",
+				"begin", "commit", "rollback":
+				return "text:" + strings.ToLower(fields[0])
+			}
+		}
+		return "text"
 	}
 	return "generic_write"
 }
@@ -2148,7 +2171,7 @@ func genericOutsideWriteShape(reqBuff [][]byte) string {
 // probes, session SET commands, and unrecognized calls return false so reads
 // and polls keep their existing outside-test behavior.
 func isGenericOutsideWriteRequest(mockDb integrations.MockMemDb, reqBuff [][]byte) bool {
-	if len(reqBuff) == 0 || isGenericReadRequestWithDB(mockDb, reqBuff) {
+	if integrations.MockReplaySession(mockDb) || len(reqBuff) == 0 || isGenericReadRequestWithDB(mockDb, reqBuff) {
 		return false
 	}
 	const maxInspect = 65536
@@ -2365,6 +2388,9 @@ func genericOutsideMockBelongsToNoTest(mockDb integrations.MockMemDb, m *models.
 		return false
 	}
 	root := unwrapGenericRootDB(mockDb)
+	if integrations.IsSkippedWorkerMock(mockDb, m.Name) || integrations.IsSkippedWorkerMock(root, m.Name) {
+		return false
+	}
 	if to, ok := mockDb.(integrations.TestOwnership); ok {
 		if owned, known := to.OwnedByTest(m); known && owned {
 			return false
@@ -2464,8 +2490,8 @@ func matchOutsideChangedWrite(
 		if i&63 == 0 && ctx != nil && ctx.Err() != nil {
 			return nil
 		}
-		if work >= maxGenericDynamicTotalNodes {
-			break
+		if work >= genericDynamicTotalNodesLimit {
+			return nil
 		}
 		if m == nil || len(m.Spec.GenericRequests) == 0 {
 			continue
