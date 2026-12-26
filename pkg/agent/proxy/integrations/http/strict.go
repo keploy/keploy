@@ -1065,7 +1065,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 				for _, m := range remaining {
 					if sameDestination(recordedDestination(m), chosenDest) &&
 						sameLoginHeaderValues(m, chosenRef, n) &&
-						(chosenPerson == "" || h.cachedMockPerson(m) == chosenPerson) {
+						h.cachedMockPerson(m) == chosenPerson {
 						sameGroup = append(sameGroup, m)
 					} else {
 						otherGroup = append(otherGroup, m)
@@ -1094,10 +1094,12 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 							if !sameDestination(recordedDestination(m), chosenDest) {
 								continue
 							}
-							if chosenPerson != "" {
-								if cp := h.cachedMockPerson(m); cp != "" && cp != chosenPerson {
+							if cp := h.cachedMockPerson(m); chosenPerson != "" {
+								if cp != "" && cp != chosenPerson {
 									continue
 								}
+							} else if cp != "" {
+								continue
 							}
 							if chosenCls == loginSameKnown {
 								if cls, _, _ := classifyLoginForMock(input, m, n); cls == loginOtherKnown {
@@ -1143,7 +1145,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 					sameGroup = preferHigherTextOverlapInTopTier(ctx, mockDb, input, live, sameGroup, own, n)
 				}
 				member := func(m *models.Mock) bool {
-					if chosenPerson != "" && h.cachedMockPerson(m) != chosenPerson {
+					if h.cachedMockPerson(m) != chosenPerson {
 						return false
 					}
 					return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) && strictFitsMock(ctx, input, live, m, n)
