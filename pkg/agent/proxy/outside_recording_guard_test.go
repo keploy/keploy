@@ -823,3 +823,96 @@ func TestOutsideRecordingGuard_ThreeClassesOtherTestAndHeldCallInGap(t *testing.
 		t.Fatal("(d) own new UUID in a status-only write must stay allowed")
 	}
 }
+
+func TestOutsideRecordingGuard_SetScopeMocksRerunAndStartupThenOwn(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	mk := func(name string, lt models.Lifetime) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.PostgresV3,
+			Name:    name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: base.Add(time.Second),
+				ResTimestampMock: base.Add(2 * time.Second),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:   lt,
+				IsFiltered: lt == models.LifetimePerTest,
+			},
+		}
+	}
+
+	// Row 1: SetScopeMocks rerun (begin -> use -> end -> begin again).
+	// Run 1 allows fresh own recording, refuses second changed read after use;
+	// Run 2 stages the test afresh and MUST allow its own recording again
+	// (never blocked by session-wide servedCount), on bare MockManager,
+	// heldScope, and live scopedMockDb without a PID.
+	r1 := mk("mock-rerun-r1", models.LifetimePerTest)
+	boot := mk("mock-rerun-boot", models.LifetimeSession)
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow([]*models.Mock{r1}, []*models.Mock{boot}, models.BaseTime, base.Add(time.Hour))
+
+	starts.Default.Reset()
+	t.Cleanup(starts.Default.Reset)
+	starts.Default.Begin(88001, "suite", "/app", true, base)
+	liveNoPID := &scopedMockDb{MockMemDb: mm, pid: 88001, live: true}
+
+	// Run 1.
+	mm.SetScopeMocks([]*models.Mock{r1}, []*models.Mock{boot}, true)
+	for _, tc := range []struct {
+		label string
+		db    integrations.MockMemDb
+	}{
+		{"MockManager", mm},
+		{"liveNoPID", liveNoPID},
+	} {
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, r1, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("run 1 (%s): fresh own recording must be allowed", tc.label)
+		}
+	}
+	if !mm.MarkMockAsUsed(*r1) {
+		t.Fatal("setup: run 1 MarkMockAsUsed(r1) failed")
+	}
+	for _, tc := range []struct {
+		label string
+		db    integrations.MockMemDb
+	}{
+		{"MockManager", mm},
+		{"liveNoPID", liveNoPID},
+	} {
+		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, r1, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("run 1 (%s): already-used own recording must refuse second changed read", tc.label)
+		}
+	}
+	mm.SetScopeMocks(nil, []*models.Mock{boot}, false)
+
+	// Run 2 (same test run again with fresh SetScopeMocks staging).
+	mm.SetScopeMocks([]*models.Mock{r1}, []*models.Mock{boot}, true)
+	for _, tc := range []struct {
+		label string
+		db    integrations.MockMemDb
+	}{
+		{"MockManager", mm},
+		{"liveNoPID", liveNoPID},
+	} {
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, r1, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("run 2 (%s): rerun test must be allowed its own fresh recording", tc.label)
+		}
+	}
+
+	// Row 2: Recording served at start-up (before first test), then staged
+	// afresh for its own test via SetScopeMocks -> MUST be allowed in its test.
+	r2 := mk("mock-startup-then-own", models.LifetimePerTest)
+	mm2 := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm2.Close)
+	mm2.SetMocksWithWindow([]*models.Mock{r2}, []*models.Mock{boot}, models.BaseTime, base.Add(time.Hour))
+	if !mm2.MarkMockAsUsed(*r2) {
+		t.Fatal("setup: startup MarkMockAsUsed(r2) failed")
+	}
+	mm2.SetScopeMocks([]*models.Mock{r2}, []*models.Mock{boot}, true)
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(mm2, r2, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatal("recording served at start-up then staged afresh for its own test must be allowed")
+	}
+}

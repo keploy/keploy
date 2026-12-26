@@ -143,6 +143,13 @@ func (m *MockManager) IsRecordingUsed(mk *models.Mock) bool {
 	if m.isScopeUsed(mk.Name) {
 		return true
 	}
+	// For an open test's own recording without an exact view, only per-test
+	// state (cleared by resetPerTestCursors at every test begin) marks it used,
+	// never session-wide servedCount, so a rerun or a recording served at
+	// start-up and then staged afresh for its test starts unused.
+	if m.OwnedByOpenTest(mk) {
+		return false
+	}
 	m.consumedMu.Lock()
 	used := m.servedCount[mk.Name] > 0
 	m.consumedMu.Unlock()
