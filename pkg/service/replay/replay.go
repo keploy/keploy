@@ -12890,7 +12890,7 @@ func isMockSubset(actual []string, expected []string) bool {
 func buildExpectedMockInfos(expectedMocks []models.MockEntry, mockKindByName map[string]models.Kind, undelivered map[string]bool) []models.MockMismatchMock {
 	out := make([]models.MockMismatchMock, 0, len(expectedMocks))
 	for _, m := range expectedMocks {
-		if isUnassertedMockEntry(m, mockKindByName) || undelivered[m.Name] {
+		if m.Optional || isUnassertedMockEntry(m, mockKindByName) || undelivered[m.Name] {
 			continue
 		}
 		resolvedKind := m.Kind

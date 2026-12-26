@@ -632,3 +632,71 @@ func TestRemoveUnusedMocks_KeepsLateCallRecordingsWithoutLifetime(t *testing.T) 
 		}
 	})
 }
+
+func TestOptionalExpectedEntryNotRequiredByDepAssertionOrMismatchReport(t *testing.T) {
+	expected := []models.MockEntry{
+		{Name: "t9-used", Kind: string(models.HTTP)},
+		{Name: "t9-unused-oauth-post", Kind: string(models.HTTP), Optional: true},
+		{Name: "t9-ondisk-get", Kind: string(models.HTTP), Optional: true},
+	}
+	kinds := map[string]models.Kind{
+		"t9-used":              models.HTTP,
+		"t9-unused-oauth-post": models.HTTP,
+		"t9-ondisk-get":        models.HTTP,
+	}
+
+	// 1. eligibleExpectedEntries skips Optional entries so unconsumed
+	// prune-retained entries never fail mockNoiseStrict / --assert-dependencies.
+	eligible := eligibleExpectedEntries(expected, kinds, nil)
+	if len(eligible) != 1 || eligible[0].Name != "t9-used" {
+		t.Fatalf("eligibleExpectedEntries = %+v, want strictly [t9-used]", eligible)
+	}
+	expectedNames := []string{eligible[0].Name}
+	if !isMockSubset([]string{"t9-used"}, expectedNames) {
+		t.Fatalf("isMockSubset failed when optional entries were not consumed")
+	}
+	if !isMockSubset([]string{"t9-used", "t9-unused-oauth-post"}, expectedNames) {
+		t.Fatalf("isMockSubset failed when an optional entry was consumed")
+	}
+
+	// 2. buildDepResults emits 0 missing rows and still marks Checked=true for
+	// the required dependency t9-used.
+	consumedUsedOnly := []models.MockState{{Name: "t9-used", Kind: models.HTTP, Lifetime: models.LifetimePerTest}}
+	da := buildDepResults(expected, consumedUsedOnly, true, nil, kinds, nil)
+	if !da.Checked || da.Consumed != 1 || len(da.Rows) != 0 || len(da.Missing) != 0 {
+		t.Fatalf("buildDepResults(used only) = %+v, want Checked=true Consumed=1 Rows=[] Missing=[]", da)
+	}
+	consumedWithOpt := append(append([]models.MockState(nil), consumedUsedOnly...),
+		models.MockState{Name: "t9-unused-oauth-post", Kind: models.HTTP, Lifetime: models.LifetimePerTest})
+	da2 := buildDepResults(expected, consumedWithOpt, true, nil, kinds, nil)
+	if !da2.Checked || da2.Consumed != 1 || len(da2.Rows) != 0 || len(da2.Missing) != 0 {
+		t.Fatalf("buildDepResults(used+optional) = %+v, want Checked=true Consumed=1 Rows=[] Missing=[]", da2)
+	}
+
+	// 3. buildExpectedMockInfos omits Optional entries from the mismatch report.
+	infos := buildExpectedMockInfos(expected, kinds, nil)
+	if len(infos) != 1 || infos[0].Name != "t9-used" {
+		t.Fatalf("buildExpectedMockInfos = %+v, want strictly [t9-used]", infos)
+	}
+
+	// 4. Streaming path keeps Optional names in expectedMocks so consuming or
+	// skipping an Optional entry both satisfy isMockSubsetWithConfig (actual <= expected).
+	st := newStreamingTest(&models.TestCase{Name: "t9"}, map[string][]models.MockEntry{"t9": expected})
+	if !isMockSubsetWithConfig(consumedUsedOnly, st.expectedMocks) {
+		t.Fatalf("streaming isMockSubsetWithConfig failed when optional entries were not consumed")
+	}
+	if !isMockSubsetWithConfig(consumedWithOpt, st.expectedMocks) {
+		t.Fatalf("streaming isMockSubsetWithConfig failed when an optional entry was consumed")
+	}
+
+	// 5. Test whose only mapped entry is Optional has no required entries and
+	// zero missing rows when unconsumed.
+	onlyOpt := []models.MockEntry{{Name: "t6-audit-insert", Kind: string(models.MySQL), Optional: true}}
+	if got := eligibleExpectedEntries(onlyOpt, map[string]models.Kind{"t6-audit-insert": models.MySQL}, nil); len(got) != 0 {
+		t.Fatalf("eligibleExpectedEntries(only optional) = %+v, want empty", got)
+	}
+	daOnlyOpt := buildDepResults(onlyOpt, nil, true, nil, map[string]models.Kind{"t6-audit-insert": models.MySQL}, nil)
+	if len(daOnlyOpt.Rows) != 0 || len(daOnlyOpt.Missing) != 0 {
+		t.Fatalf("buildDepResults(only optional) = %+v, want no missing rows", daOnlyOpt)
+	}
+}

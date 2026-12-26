@@ -178,7 +178,7 @@ func eligibleExpectedEntries(
 ) []models.MockEntry {
 	eligible := make([]models.MockEntry, 0, len(expected))
 	for _, m := range expected {
-		if isUnassertedMockEntry(m, mockKindByName) || reusableMockNames[m.Name] {
+		if m.Optional || isUnassertedMockEntry(m, mockKindByName) || reusableMockNames[m.Name] {
 			continue
 		}
 		eligible = append(eligible, m)
