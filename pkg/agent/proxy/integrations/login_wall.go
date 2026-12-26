@@ -449,7 +449,7 @@ func hasCredentialSwitchBody(method, last, parent, body string, pathSwitch bool)
 			}
 		}
 	}
-	if pathSwitch || isExplicitVerifyPath(last, parent) {
+	if pathSwitch || isExplicitVerifyPath(last, parent) || hasUser {
 		for _, wk := range []string{"pass", "passcode", "otp", "pin"} {
 			if hasStructuredBodyField(low, wk, allowGQL) {
 				return true
