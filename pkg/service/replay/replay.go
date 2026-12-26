@@ -3290,6 +3290,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if len(keployTestMappings) > 0 {
 				servingMappings = r.assignTimelessMocksFromFile(testSetID, testCases, servingMappings, keployTestMappings, workerScope, filtered, unfiltered)
 			}
+			if len(startupMockNames) > 0 {
+				workerScope = promoteTimelessStartupToWorker(servingMappings, workerScope, startupMockNames, filtered, unfiltered)
+			}
 			if !provenswitch.On() && fileUseMappingBased {
 				// Use the file's own tests: lists for dependency assertions
 				// (matching v3.8.9) while serving uses recorded windows.

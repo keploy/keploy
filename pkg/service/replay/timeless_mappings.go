@@ -13,8 +13,7 @@ import (
 // names when ownership otherwise falls back to recorded windows (such as a
 // source: keploy test file). Timed recordings stay governed by window
 // ownership, explicit worker-scope entries stay in workerScope, and tests with
-// both timed and timeless recordings preserve their relative order from
-// mappings.yaml.
+// both timed and timeless recordings merge them in mappings.yaml's list order.
 func (r *Replayer) assignTimelessMocksFromFile(
 	testSetID string,
 	testCases []*models.TestCase,
@@ -159,12 +158,73 @@ func (r *Replayer) assignTimelessMocksFromFile(
 	return servingMappings
 }
 
+// promoteTimelessStartupToWorker appends stored timeless data-plane recordings
+// listed under startup: in mappings.yaml (and not already owned by a test or
+// listed in workerScope) into workerScope with Place "" and Optional true so a
+// boot recording repeated inside a test remains reachable under window-derived
+// ownership (where promoteSyncStartupPool does not run).
+func promoteTimelessStartupToWorker(
+	servingMappings map[string][]models.MockEntry,
+	workerScope []models.MockEntry,
+	startupMockNames []string,
+	stored ...[]*models.Mock,
+) []models.MockEntry {
+	if len(startupMockNames) == 0 {
+		return workerScope
+	}
+	startupSet := make(map[string]bool, len(startupMockNames))
+	for _, n := range startupMockNames {
+		if n != "" {
+			startupSet[n] = true
+		}
+	}
+	if len(startupSet) == 0 {
+		return workerScope
+	}
+	ownedOrWorker := make(map[string]bool, len(workerScope))
+	for _, e := range workerScope {
+		if e.Name != "" {
+			ownedOrWorker[e.Name] = true
+		}
+	}
+	for _, entries := range servingMappings {
+		for _, e := range entries {
+			if e.Name != "" {
+				ownedOrWorker[e.Name] = true
+			}
+		}
+	}
+	seen := make(map[string]bool, len(startupSet))
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk == nil || mk.Name == "" || !startupSet[mk.Name] || ownedOrWorker[mk.Name] || seen[mk.Name] {
+				continue
+			}
+			seen[mk.Name] = true
+			wm := models.NewWindowedMock(mk)
+			if !wm.TestMock || !wm.At.IsZero() {
+				continue
+			}
+			workerScope = append(workerScope, models.MockEntry{
+				Name:     mk.Name,
+				Kind:     string(mk.Kind),
+				Place:    "",
+				Optional: true,
+			})
+		}
+	}
+	return workerScope
+}
+
 // planTimelessPoolCandidates attaches unowned data-plane recordings without
 // timestamps as non-required in-order candidates (models.ExactServing.Concurrent)
-// when ownership came from windows, no mappings.yaml test entries exist, and
-// ALL data-plane recordings of the set lack timestamps. When only some
-// recordings lack timestamps and no mappings.yaml exists, those recordings
-// stay outside every test while timed recordings stay with their test windows.
+// when ownership came from windows and ALL data-plane recordings of the set
+// lack timestamps. When mappings.yaml lists non-empty entries for some tests
+// (e.g. a source: keploy test file that omitted a test that failed on an
+// earlier run), only tests without non-empty file entries receive the unowned
+// pool candidates, while listed tests keep their exact file-assigned mocks.
+// When only some recordings lack timestamps and no mappings.yaml assigns them,
+// those recordings stay outside every test while timed ones stay on windows.
 func (r *Replayer) planTimelessPoolCandidates(
 	testSetID string,
 	excluded map[string]bool,
@@ -173,7 +233,7 @@ func (r *Replayer) planTimelessPoolCandidates(
 	skipped []models.WindowedMock,
 	stored ...[]*models.Mock,
 ) {
-	if r.exact == nil || !fromWindows || len(fileMappings) > 0 || !r.agentServesConcurrent() {
+	if r.exact == nil || !fromWindows || !r.agentServesConcurrent() {
 		return
 	}
 	for _, w := range skipped {
@@ -234,11 +294,24 @@ func (r *Replayer) planTimelessPoolCandidates(
 	for i, c := range cands {
 		names[i] = c.name
 	}
+	var excludedTests map[string]bool
+	if len(fileMappings) > 0 {
+		for tcID, entries := range fileMappings {
+			if tcID != "" && len(entries) > 0 {
+				if excludedTests == nil {
+					excludedTests = make(map[string]bool, len(fileMappings))
+				}
+				excludedTests[tcID] = true
+			}
+		}
+	}
 	r.exact.timelessCands = names
+	r.exact.timelessExcludedTests = excludedTests
 	r.exact.ownsTestMocks = true
 	if r.logger != nil {
-		r.logger.Info("serving recordings without timestamps as in-order candidates across tests because the set has no timestamps and no mappings.yaml",
+		r.logger.Info("serving unowned recordings without timestamps as in-order candidates across unlisted tests because the set has no timestamps",
 			zap.String("testSetID", testSetID),
-			zap.Int("timelessMocks", len(names)))
+			zap.Int("timelessMocks", len(names)),
+			zap.Int("listedTestsExcluded", len(excludedTests)))
 	}
 }

@@ -1396,6 +1396,9 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 			return integrations.ColdCacheSet{}, false
 		}
 		openTest, skipNames = m.scopeColdCacheIdentity(cfg)
+		if _, inOrder := cfg.orderSlot[openTest]; !inOrder && len(skipNames) == 0 {
+			return integrations.ColdCacheSet{}, false
+		}
 	default:
 		return integrations.ColdCacheSet{}, false
 	}

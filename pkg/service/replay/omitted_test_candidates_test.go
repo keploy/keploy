@@ -110,6 +110,17 @@ func (a *realExactHTTPInstr) UpdateMockParams(ctx context.Context, p models.Mock
 			a.mu.Lock()
 			a.poolNames = append([]string(nil), ex.Pool...)
 			a.mu.Unlock()
+			if len(ex.Worker) > 0 {
+				var bootWorker []string
+				for _, e := range ex.Worker {
+					if e.Name != "" && e.Place == "" {
+						bootWorker = append(bootWorker, e.Name)
+					}
+				}
+				if len(bootWorker) > 0 {
+					a.mm.ServeExactWorker(bootWorker)
+				}
+			}
 			a.mm.ServeExactPool(models.PoolKeyNone, append([]string(nil), ex.Pool...))
 		case ex.Test != "":
 			a.mu.Lock()
