@@ -1228,9 +1228,22 @@ func equalValueAtSameClockDistance(val string, recAt, now time.Time) bool {
 			if shift < 0 {
 				shift = -shift
 			}
-			return shift < time.Hour && recAt.UTC().Hour() == now.UTC().Hour()
+			_, recOff := recAt.Zone()
+			_, nowOff := now.Zone()
+			return shift < time.Hour && recOff == nowOff && recAt.Hour() == now.Hour()
 		}
 		return sameCalendarDayInAllExactZones(recAt, now)
+	}
+	if len(val) == 13 && val[4] == '/' && val[7] == '/' && val[10] == '/' {
+		if _, err := time.Parse("2006/01/02/15", val); err == nil {
+			shift := now.Sub(recAt)
+			if shift < 0 {
+				shift = -shift
+			}
+			_, recOff := recAt.Zone()
+			_, nowOff := now.Zone()
+			return shift < time.Hour && recOff == nowOff && recAt.Hour() == now.Hour()
+		}
 	}
 	if _, _, _, ok := parseDelimitedEmbeddedDateKey(val); ok {
 		return sameCalendarDayInAllExactZones(recAt, now)

@@ -1098,6 +1098,41 @@ func TestStrictHTTP_Row75_DateForms(t *testing.T) {
 				})
 			})
 
+			t.Run("hourly_path_folder_cross_zone_overrides_literal_overlap", func(t *testing.T) {
+				ist := time.FixedZone("IST", 5*3600+30*60)
+				recIST := time.Date(2026, 12, 26, 2, 30, 15, 0, ist) // 2026-12-25 21:00:15 UTC
+				nowUTC := time.Date(2026, 12, 26, 3, 24, 0, 0, time.UTC)
+				mocks := []*models.Mock{
+					makeDynHTTPMock("hr-loc-0", http.MethodGet, "127.0.0.1:19090", "/hour3/2026/12/26/00", "", "", `{"row":"nr-1"}`, recIST),
+					makeDynHTTPMock("hr-loc-1", http.MethodGet, "127.0.0.1:19090", "/hour3/2026/12/26/01", "", "", `{"row":"nr-2"}`, recIST.Add(time.Millisecond)),
+					makeDynHTTPMock("hr-loc-2", http.MethodGet, "127.0.0.1:19090", "/hour3/2026/12/26/02", "", "", `{"row":"nr-3"}`, recIST.Add(2*time.Millisecond)),
+				}
+				for _, m := range mocks {
+					m.TestModeInfo.IsFiltered = true
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+				}
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return nowUTC, true })
+				wireRecordedAllForTest(mm, mocks)
+				mm.SetMocksWithWindow(mocks, nil, models.BaseTime, recIST.Add(time.Hour))
+				mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-hr-loc", Start: recIST, End: recIST.Add(10 * time.Second)}})
+				mm.ServeExactTest("tc-hr-loc", mocks)
+				for _, tc := range []struct {
+					path, want string
+				}{
+					{"/hour3/2026/12/26/01", `{"row":"nr-1"}`},
+					{"/hour3/2026/12/26/02", `{"row":"nr-2"}`},
+					{"/hour3/2026/12/26/03", `{"row":"nr-3"}`},
+				} {
+					raw := makeRawReq(http.MethodGet, "127.0.0.1:19090", tc.path, "", "", nil)
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, raw); st != http.StatusOK || b != tc.want {
+						t.Fatalf("hourly cross-zone %s: got %d %q, want 200 %s", tc.path, st, b, tc.want)
+					}
+				}
+			})
+
 			t.Run("non_days_refused_in_path_query_and_form", func(t *testing.T) {
 				mocks := []*models.Mock{
 					makeDynHTTPMock("r75-nd-q1", http.MethodGet, "127.0.0.1:19090", "/g_m?month=11", "", "", `{"row":"m11"}`, recAt),
