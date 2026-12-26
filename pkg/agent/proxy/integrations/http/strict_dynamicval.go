@@ -2947,10 +2947,8 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 		leaves := getLiveLeaves()
 		for i := range cands {
-			if !cands[i].equalLeavesScored {
-				cands[i].equalLeaves = countNonDateEqualLeaves(leaves, extractRecordedEqualLeafHashes(cands[i].mock, elbNoise))
-				cands[i].equalLeavesScored = true
-			}
+			cands[i].equalLeaves = countNonDateEqualLeaves(leaves, extractRecordedEqualLeafHashes(cands[i].mock, elbNoise))
+			cands[i].equalLeavesScored = true
 		}
 	}
 	normalizeMixedEqualLeaves(appCands)
