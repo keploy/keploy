@@ -495,10 +495,22 @@ func hasEqualNearClockDateAtWrongDistance(
 
 	recPath, recQuery := recordedStrictURL(m)
 	if input.url != nil {
-		if input.url.Path != "" && input.url.Path == recPath && urlPathHasClockDateOrTime(input.url.Path) {
-			for _, seg := range strings.Split(input.url.Path, "/") {
-				if checkEqualVal(seg) {
-					return true
+		if input.url.Path != "" && recPath != "" && urlPathHasClockDateOrTime(input.url.Path) {
+			if input.url.Path == recPath {
+				for _, seg := range strings.Split(input.url.Path, "/") {
+					if checkEqualVal(seg) {
+						return true
+					}
+				}
+			} else {
+				lSegs := strings.Split(input.url.Path, "/")
+				rSegs := strings.Split(recPath, "/")
+				if len(lSegs) == len(rSegs) {
+					for i := range lSegs {
+						if lSegs[i] == rSegs[i] && checkEqualVal(lSegs[i]) {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -534,23 +546,44 @@ func hasEqualNearClockDateAtWrongDistance(
 		} else if bodyHasClockDateOrTimeToken(input.body, mt) {
 			if ldoc, lok := decodeJSONDoc(input.body); lok {
 				if rdoc, rok := decodeJSONDoc([]byte(m.Spec.HTTPReq.Body)); rok {
-					if lm, lokM := ldoc.(map[string]any); lokM {
-						if rm, rokM := rdoc.(map[string]any); rokM {
-							for k, lv := range lm {
-								ls, lokS := lv.(string)
-								if !lokS {
-									continue
-								}
-								if rs, rokS := rm[k].(string); rokS && ls == rs {
-									if checkEqualVal(ls) {
-										return true
-									}
-								}
-							}
-						}
+					if jsonHasEqualNearClockDate(ldoc, rdoc, 0, checkEqualVal) {
+						return true
 					}
 				}
 			}
+		}
+	}
+	return false
+}
+
+func jsonHasEqualNearClockDate(live, rec any, depth int, checkEqualVal func(string) bool) bool {
+	if depth > 16 {
+		return false
+	}
+	switch lv := live.(type) {
+	case map[string]any:
+		rv, ok := rec.(map[string]any)
+		if !ok {
+			return false
+		}
+		for k, lChild := range lv {
+			if rChild, exists := rv[k]; exists && jsonHasEqualNearClockDate(lChild, rChild, depth+1, checkEqualVal) {
+				return true
+			}
+		}
+	case []any:
+		rv, ok := rec.([]any)
+		if !ok || len(lv) != len(rv) {
+			return false
+		}
+		for i := range lv {
+			if jsonHasEqualNearClockDate(lv[i], rv[i], depth+1, checkEqualVal) {
+				return true
+			}
+		}
+	case string:
+		if rs, ok := rec.(string); ok && lv == rs {
+			return checkEqualVal(lv)
 		}
 	}
 	return false
@@ -847,10 +880,25 @@ func liveClockTokenKnownFromOutside(liveVal string, opts dynamicval.Options) boo
 	if opts.IsKnownValue(liveVal) {
 		return true
 	}
+	if y, mo, _, ok := parseHTTPYearMonth(liveVal); ok {
+		iso := formatYearMonthISO(y, mo)
+		compact := formatYearMonthCompact(y, mo)
+		if opts.IsKnownValue(iso) || opts.IsKnownValue(compact) {
+			return true
+		}
+	}
 	if _, lISO, _, ok := parseDelimitedEmbeddedDateKey(liveVal); ok && lISO != "" && opts.IsKnownValue(lISO) {
 		return true
 	}
 	return false
+}
+
+func formatYearMonthISO(y, mo int) string {
+	return time.Date(y, time.Month(mo), 1, 0, 0, 0, 0, time.UTC).Format("2006-01")
+}
+
+func formatYearMonthCompact(y, mo int) string {
+	return time.Date(y, time.Month(mo), 1, 0, 0, 0, 0, time.UTC).Format("200601")
 }
 
 func clockMovedFromFits(fits []*models.Mock, mockDb integrations.MockMemDb) bool {
@@ -954,6 +1002,11 @@ func isKnownDateOrTimeForHTTP(val string, opts dynamicval.Options, inboundIdx *d
 		if opts.IsKnownDate(val) {
 			return true
 		}
+		if y, mo, _, ok := parseHTTPYearMonth(val); ok {
+			if opts.IsKnownDate(formatYearMonthISO(y, mo)) || opts.IsKnownDate(formatYearMonthCompact(y, mo)) {
+				return true
+			}
+		}
 		if t, ok := parseHTTPPlainDate(val); ok {
 			if opts.IsKnownDate(t.Format("2006-01-02")) || opts.IsKnownDate(t.Format("20060102")) {
 				return true
@@ -993,6 +1046,11 @@ func isInboundKnownDateOrTime(inboundIdx *dynamicval.KnownSet, liveVal string) b
 	}
 	if inboundIdx.FromOutside(liveVal) {
 		return true
+	}
+	if y, mo, _, ok := parseHTTPYearMonth(liveVal); ok {
+		if inboundIdx.FromOutside(formatYearMonthISO(y, mo)) || inboundIdx.FromOutside(formatYearMonthCompact(y, mo)) {
+			return true
+		}
 	}
 	if t, ok := parseHTTPPlainDate(liveVal); ok {
 		if inboundIdx.FromOutside(t.Format("2006-01-02")) || inboundIdx.FromOutside(t.Format("20060102")) {
@@ -1049,6 +1107,43 @@ func sameCalendarDayInAllExactZones(recAt, now time.Time) bool {
 	return true
 }
 
+func sameCalendarMonthInAllExactZones(recAt, now time.Time) bool {
+	if recAt.IsZero() {
+		return true
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if recAt.Year() != now.Year() || recAt.Month() != now.Month() {
+		return false
+	}
+	return !dynamicval.ClockMonthMoved(recAt, now)
+}
+
+func bodyContainsDownstreamClockVal(body, tok string) bool {
+	if len(tok) < 7 {
+		return false
+	}
+	if _, _, sep, ok := parseHTTPYearMonth(tok); ok && len(tok) == 7 {
+		offset := 0
+		for {
+			idx := strings.Index(body[offset:], tok)
+			if idx < 0 {
+				return false
+			}
+			end := offset + idx + len(tok)
+			if !(end+1 < len(body) && body[end] == sep && body[end+1] >= '0' && body[end+1] <= '9') {
+				return true
+			}
+			offset = end
+		}
+	}
+	if len(tok) < 8 {
+		return false
+	}
+	return strings.Contains(body, tok)
+}
+
 // equalValueAtSameClockDistance reports whether a literal equal date or
 // timestamp value stands at the same distance from recAt as from now.
 func equalValueAtSameClockDistance(val string, recAt, now time.Time) bool {
@@ -1079,7 +1174,7 @@ func equalValueAtSameClockDistance(val string, recAt, now time.Time) bool {
 		return sameCalendarDayInAllExactZones(recAt, now)
 	}
 	if _, _, _, ok := parseHTTPYearMonth(val); ok {
-		return !dynamicval.ClockMonthMoved(recAt, now)
+		return sameCalendarMonthInAllExactZones(recAt, now)
 	}
 	if _, ok := parseHTTPPlainDate(val); ok {
 		return sameCalendarDayInAllExactZones(recAt, now)
@@ -1275,7 +1370,7 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 					continue
 				}
 				for _, rv := range cand.recVals {
-					if len(rv) >= 7 && strings.Contains(prevBody, rv) {
+					if bodyContainsDownstreamClockVal(prevBody, rv) {
 						downstreamPage = true
 						break
 					}

@@ -701,23 +701,64 @@ func TestStrictHTTP_ClockDistanceVersion3NewYorkAndCrossZone(t *testing.T) {
 			})
 		}
 
-		// Guard: inbound year-month keeps equal recording; far fixed year-month keeps equal.
+		// Guard: inbound year-month keeps equal recording (including normalized
+		// forms like 2026-12% and 2026/12); far fixed year-month keeps equal.
 		t.Run("inbound_and_far_fixed_year_month_keep_equal", func(t *testing.T) {
 			h := httpint.New(zap.NewNop())
 			m0 := makeYMMock("ym-in-0", http.MethodGet, "query", "2026-11", `{"m":"n-1"}`, recAt, false)
 			m1 := makeYMMock("ym-in-1", http.MethodGet, "query", "2026-12", `{"m":"n0"}`, recAt.Add(time.Millisecond), false)
-			mm := stageClockYAMLMM(t, "ym-inbound", []*models.Mock{m0, m1}, nil, recAt, now, &models.TestRequest{
-				Test:  "ym-inbound",
-				Parts: []models.TestRequestPart{{Name: "url", Recorded: "/ask?month=2026-12", Sent: "/ask?month=2026-12"}},
-			})
+			inboundYM := &models.TestRequest{
+				Test: "ym-inbound",
+				Parts: []models.TestRequestPart{
+					{
+						Name:     "url",
+						Recorded: "http://app.local/inbound?ym=2026-12",
+						Sent:     "http://app.local/inbound?ym=2026-12",
+					},
+				},
+			}
+			mm := stageClockYAMLMM(t, "ym-inbound", []*models.Mock{m0, m1}, nil, recAt, now, inboundYM)
 			if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeYMReq(http.MethodGet, "query", "2026-12")); st != http.StatusOK || b != `{"m":"n0"}` {
 				t.Fatalf("inbound 2026-12 must keep equal n0, got %d %q", st, b)
+			}
+			s0 := makeYMMock("ym-sl-0", http.MethodGet, "query", "2026/11", `{"m":"n-1"}`, recAt, false)
+			s1 := makeYMMock("ym-sl-1", http.MethodGet, "query", "2026/12", `{"m":"n0"}`, recAt.Add(time.Millisecond), false)
+			mmSl := stageClockYAMLMM(t, "ym-inbound-slash", []*models.Mock{s0, s1}, nil, recAt, now, inboundYM)
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmSl, makeYMReq(http.MethodGet, "query", "2026/12")); st != http.StatusOK || b != `{"m":"n0"}` {
+				t.Fatalf("inbound 2026-12 must also protect 2026/12, got %d %q", st, b)
 			}
 			f0 := makeYMMock("ym-far-0", http.MethodGet, "query", "2023-11", `{"m":"f0"}`, recAt, false)
 			f1 := makeYMMock("ym-far-1", http.MethodGet, "query", "2023-12", `{"m":"f1"}`, recAt.Add(time.Millisecond), false)
 			mmFar := stageClockYAMLMM(t, "ym-far", []*models.Mock{f0, f1}, nil, recAt, now, nil)
 			if st, b, _ := sendDynamicRawHTTP(t, h, mmFar, makeYMReq(http.MethodGet, "query", "2023-12")); st != http.StatusOK || b != `{"m":"f1"}` {
 				t.Fatalf("far fixed 2023-12 must keep equal f1, got %d %q", st, b)
+			}
+		})
+
+		// Requests carrying BOTH a fresh app-minted UUID AND a calendar
+		// year-month (mt_same_id_read_in in query and multi-segment path):
+		// year-month must be indexed as a date leaf so equal-leaf tie-breaking
+		// never lets later n0 jump ahead of earlier n-1.
+		t.Run("mt_same_with_new_id_query_and_path", func(t *testing.T) {
+			h := httpint.New(zap.NewNop())
+			q0 := makeClockMock("ym-qid-0", http.MethodGet, "/t_ymid?id=11111111-1111-4111-8111-111111111111&ym=2026-11", `{"m":"n-1"}`, recAt, false)
+			q1 := makeClockMock("ym-qid-1", http.MethodGet, "/t_ymid?id=22222222-2222-4222-8222-222222222222&ym=2026-12", `{"m":"n0"}`, recAt.Add(time.Millisecond), false)
+			mmQ := stageClockYAMLMM(t, "ym-qid", []*models.Mock{q0, q1}, nil, recAt, now, nil)
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmQ, makeClockRawReq(http.MethodGet, "/t_ymid?id=33333333-3333-4333-8333-333333333333&ym=2026-12")); st != http.StatusOK || b != `{"m":"n-1"}` {
+				t.Fatalf("query mt_same_id call 1: got %d %q, want 200 n-1", st, b)
+			}
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmQ, makeClockRawReq(http.MethodGet, "/t_ymid?id=44444444-4444-4444-8444-444444444444&ym=2027-01")); st != http.StatusOK || b != `{"m":"n0"}` {
+				t.Fatalf("query mt_same_id call 2: got %d %q, want 200 n0", st, b)
+			}
+
+			p0 := makeClockMock("ym-pid-0", http.MethodGet, "/orders/11111111-1111-4111-8111-111111111111/2026-11", `{"m":"n-1"}`, recAt, false)
+			p1 := makeClockMock("ym-pid-1", http.MethodGet, "/orders/22222222-2222-4222-8222-222222222222/2026-12", `{"m":"n0"}`, recAt.Add(time.Millisecond), false)
+			mmP := stageClockYAMLMM(t, "ym-pid", []*models.Mock{p0, p1}, nil, recAt, now, nil)
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmP, makeClockRawReq(http.MethodGet, "/orders/33333333-3333-4333-8333-333333333333/2026-12")); st != http.StatusOK || b != `{"m":"n-1"}` {
+				t.Fatalf("path mt_same_id call 1: got %d %q, want 200 n-1", st, b)
+			}
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmP, makeClockRawReq(http.MethodGet, "/orders/44444444-4444-4444-8444-444444444444/2027-01")); st != http.StatusOK || b != `{"m":"n0"}` {
+				t.Fatalf("path mt_same_id call 2: got %d %q, want 200 n0", st, b)
 			}
 		})
 	})
