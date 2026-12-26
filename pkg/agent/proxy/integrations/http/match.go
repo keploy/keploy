@@ -7965,7 +7965,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		for i, e := range best {
 			bestMocks[i] = e.mock
 		}
-		narrowed := narrowFitsByWordSkeleton(input, live, n, bestMocks)
+		narrowed := narrowFitsByWordSkeleton(ctx, input, live, n, bestMocks, nil, nil)
 		if len(narrowed) > 0 && len(narrowed) < len(best) {
 			keep := make(map[*models.Mock]bool, len(narrowed))
 			for _, nm := range narrowed {

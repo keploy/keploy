@@ -3,9 +3,11 @@ package http
 import (
 	"context"
 	"encoding/json"
+	"hash/fnv"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg"
@@ -16,42 +18,41 @@ import (
 	"go.uber.org/zap"
 )
 
-const maxWordSkeletonBodyBytes = 64 << 10 // 64 KiB cap (matches clock-distance JSON body scan)
+const (
+	maxWordSkeletonBodyBytes = 64 << 10 // 64 KiB cap (matches clock-distance JSON body scan)
+	maxWordSkeletonScanBytes = 2048     // cap per-field scan so large prose blobs stay O(1)
+	maxWordSkeletonTokens    = 64       // cap kept words per field
+)
 
 var (
-	// Mask RFC3339/ISO timestamps, dates, times, UUIDs, long hex/mixed codes
-	// containing digits, and plain numbers so fixed prose words remain intact.
+	// Used only on the narrow reclaim path to catch embedded fixed dates or
+	// RFC3339 timestamps inside noise-marked text fields.
 	wordMaskTimestampRE = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
-	wordMaskUUIDRE      = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
 	wordMaskDateRE      = regexp.MustCompile(`\b(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})\b`)
-	wordMaskTimeRE      = regexp.MustCompile(`\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b`)
-	wordMaskHexCodeRE   = regexp.MustCompile(`(?i)\b[0-9a-f]{8,}\b`)
 )
 
 // maskTextNumbersCodesTimes extracts the sequence of real fixed words from s
-// (ASCII letters only, length >= 4, not all hex) while masking timestamps,
-// UUIDs, dates, times, numbers, short tokens, hex codes, and mixed-digit IDs.
-// This ensures fixed prose words ("heartbeat ... trace" vs "order ... placed
-// ... trace") stay distinct while random codes in bulktext200 never count as
-// differing words.
+// (ASCII letters only, length >= 4, not all hex) in a single pass with zero
+// regular expressions. Any token containing digits, underscores, or hyphens
+// (timestamps, UUIDs, dates, times, mixed-digit IDs, numbers) or composed
+// solely of hex letters (a-f) is skipped, and scanning is bounded to the first
+// maxWordSkeletonScanBytes / maxWordSkeletonTokens so large prose blobs stay
+// O(1).
 func maskTextNumbersCodesTimes(s string) string {
 	if s == "" {
 		return ""
 	}
-	masked := wordMaskTimestampRE.ReplaceAllString(s, " ")
-	masked = wordMaskUUIDRE.ReplaceAllString(masked, " ")
-	masked = wordMaskDateRE.ReplaceAllString(masked, " ")
-	masked = wordMaskTimeRE.ReplaceAllString(masked, " ")
-	masked = wordMaskHexCodeRE.ReplaceAllString(masked, " ")
-	var words []string
+	var sb strings.Builder
+	kept := 0
 	i := 0
-	for i < len(masked) {
-		if isWordTokenChar(rune(masked[i])) {
+	n := len(s)
+	for i < n && i < maxWordSkeletonScanBytes && kept < maxWordSkeletonTokens {
+		if isWordTokenByte(s[i]) {
 			start := i
 			allLetters := true
 			allHex := true
-			for i < len(masked) && isWordTokenChar(rune(masked[i])) {
-				c := masked[i]
+			for i < n && isWordTokenByte(s[i]) {
+				c := s[i]
 				isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 				if !isLetter {
 					allLetters = false
@@ -62,23 +63,179 @@ func maskTextNumbersCodesTimes(s string) string {
 				}
 				i++
 			}
-			tok := masked[start:i]
-			if allLetters && len(tok) >= 4 && !allHex {
-				words = append(words, strings.ToLower(tok))
+			tokLen := i - start
+			if allLetters && tokLen >= 4 && !allHex {
+				if kept > 0 {
+					sb.WriteByte(' ')
+				}
+				for j := start; j < i; j++ {
+					sb.WriteByte(s[j] | 0x20)
+				}
+				kept++
 			}
 			continue
 		}
 		i++
 	}
-	return strings.Join(words, " ")
+	return sb.String()
 }
 
-func isWordTokenChar(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-'
+func isWordTokenByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 }
 
 func hasRealWordSkeleton(s string) bool {
 	return s != ""
+}
+
+func looksLikeFormBody(b []byte) bool {
+	hasEq := false
+	for _, c := range b {
+		switch c {
+		case ' ', '\t', '\r', '\n', '<', '{', '[':
+			return false
+		case '=':
+			hasEq = true
+		}
+	}
+	return hasEq
+}
+
+const (
+	wordSkelKindNone uint8 = iota
+	wordSkelKindJSON
+	wordSkelKindForm
+	wordSkelKindPlain
+)
+
+type wordSkeletonField struct {
+	path string
+	skel string
+	hash uint64
+}
+
+type preparedWordSkeleton struct {
+	kind   uint8
+	fields []wordSkeletonField
+	byPath map[string]string
+}
+
+type wordSkeletonScore struct {
+	diffs    int
+	compared int
+	matches  int
+}
+
+func hashWordSkelField(kind uint8, path, skel string) uint64 {
+	h := fnv.New64a()
+	var k [2]byte
+	k[0] = kind
+	k[1] = 0
+	_, _ = h.Write(k[:])
+	_, _ = h.Write([]byte(path))
+	_, _ = h.Write(k[1:])
+	_, _ = h.Write([]byte(skel))
+	return h.Sum64()
+}
+
+func (p *preparedWordSkeleton) addField(path, skel string) {
+	if !hasRealWordSkeleton(skel) {
+		return
+	}
+	if p.byPath == nil {
+		p.byPath = make(map[string]string, 4)
+	}
+	p.byPath[path] = skel
+	p.fields = append(p.fields, wordSkeletonField{
+		path: path,
+		skel: skel,
+		hash: hashWordSkelField(p.kind, path, skel),
+	})
+}
+
+func prepareWordSkeleton(body []byte) preparedWordSkeleton {
+	if len(body) == 0 || len(body) > maxWordSkeletonBodyBytes {
+		return preparedWordSkeleton{}
+	}
+	if pkg.IsJSON(body) {
+		var v any
+		if err := json.Unmarshal(body, &v); err != nil {
+			return preparedWordSkeleton{}
+		}
+		out := preparedWordSkeleton{kind: wordSkelKindJSON}
+		collectJSONWordSkeleton(v, "", 0, &out)
+		return out
+	}
+	if looksLikeFormBody(body) {
+		if q, err := url.ParseQuery(string(body)); err == nil && len(q) > 0 {
+			out := preparedWordSkeleton{kind: wordSkelKindForm}
+			for k, vs := range q {
+				nStr := strconv.Itoa(len(vs))
+				for i, v := range vs {
+					m := maskTextNumbersCodesTimes(v)
+					if !hasRealWordSkeleton(m) {
+						continue
+					}
+					path := k + "\x00" + nStr + "\x00" + strconv.Itoa(i)
+					out.addField(path, m)
+				}
+			}
+			return out
+		}
+	}
+	m := maskTextNumbersCodesTimes(string(body))
+	if !hasRealWordSkeleton(m) {
+		return preparedWordSkeleton{}
+	}
+	out := preparedWordSkeleton{kind: wordSkelKindPlain}
+	out.addField("", m)
+	return out
+}
+
+func collectJSONWordSkeleton(v any, prefix string, depth int, out *preparedWordSkeleton) {
+	if depth > 32 {
+		return
+	}
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, child := range tv {
+			next := k
+			if prefix != "" {
+				next = prefix + "\x00" + k
+			}
+			collectJSONWordSkeleton(child, next, depth+1, out)
+		}
+	case []any:
+		for i, child := range tv {
+			next := prefix + "\x00" + strconv.Itoa(i)
+			collectJSONWordSkeleton(child, next, depth+1, out)
+		}
+	case string:
+		m := maskTextNumbersCodesTimes(tv)
+		if hasRealWordSkeleton(m) {
+			out.addField(prefix, m)
+		}
+	}
+}
+
+func comparePreparedWordSkeleton(live, rec *preparedWordSkeleton) wordSkeletonScore {
+	if live == nil || rec == nil || live.kind == wordSkelKindNone || live.kind != rec.kind || len(live.fields) == 0 || len(rec.byPath) == 0 {
+		return wordSkeletonScore{}
+	}
+	var sc wordSkeletonScore
+	for _, lf := range live.fields {
+		rs, ok := rec.byPath[lf.path]
+		if !ok {
+			continue
+		}
+		sc.compared++
+		if lf.skel != rs {
+			sc.diffs++
+		} else {
+			sc.matches++
+		}
+	}
+	return sc
 }
 
 // bodyWordSkeletonDiffs compares real-word skeletons of matching string
@@ -87,109 +244,81 @@ func hasRealWordSkeleton(s string) bool {
 // one real word (letters only, length >= 4, not all hex), so random codes in
 // bulktext200 never count as word differences.
 func bodyWordSkeletonDiffs(liveBody, recBody []byte) (int, int) {
-	if len(liveBody) == 0 || len(recBody) == 0 || len(liveBody) > maxWordSkeletonBodyBytes || len(recBody) > maxWordSkeletonBodyBytes {
+	ls := prepareWordSkeleton(liveBody)
+	if ls.kind == wordSkelKindNone || len(ls.fields) == 0 {
 		return 0, 0
 	}
-	if pkg.IsJSON(liveBody) && pkg.IsJSON(recBody) {
-		liveVal, okL := decodeJSONForWordSkeleton(liveBody)
-		recVal, okR := decodeJSONForWordSkeleton(recBody)
-		if !okL || !okR {
-			return 0, 0
-		}
-		var diffs, compared int
-		compareJSONWordSkeleton(liveVal, recVal, 0, &diffs, &compared)
-		return diffs, compared
-	}
-	if strings.Contains(string(liveBody), "=") && strings.Contains(string(recBody), "=") {
-		if lq, errL := url.ParseQuery(string(liveBody)); errL == nil && len(lq) > 0 {
-			if rq, errR := url.ParseQuery(string(recBody)); errR == nil && len(rq) > 0 {
-				var diffs, compared int
-				for k, lvs := range lq {
-					rvs, ok := rq[k]
-					if !ok || len(lvs) != len(rvs) {
-						continue
-					}
-					for i := range lvs {
-						lm := maskTextNumbersCodesTimes(lvs[i])
-						rm := maskTextNumbersCodesTimes(rvs[i])
-						if !hasRealWordSkeleton(lm) || !hasRealWordSkeleton(rm) {
-							continue
-						}
-						compared++
-						if lm != rm {
-							diffs++
-						}
-					}
-				}
-				return diffs, compared
-			}
-		}
-	}
-	lm := maskTextNumbersCodesTimes(string(liveBody))
-	rm := maskTextNumbersCodesTimes(string(recBody))
-	if !hasRealWordSkeleton(lm) || !hasRealWordSkeleton(rm) {
-		return 0, 0
-	}
-	if lm != rm {
-		return 1, 1
-	}
-	return 0, 1
+	rs := prepareWordSkeleton(recBody)
+	sc := comparePreparedWordSkeleton(&ls, &rs)
+	return sc.diffs, sc.compared
 }
 
-func decodeJSONForWordSkeleton(raw []byte) (any, bool) {
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, false
+func wordScoreForMock(live *preparedWordSkeleton, m *models.Mock, cache map[*models.Mock]wordSkeletonScore) wordSkeletonScore {
+	if live == nil || live.kind == wordSkelKindNone || len(live.fields) == 0 || m == nil || m.Spec.HTTPReq == nil {
+		return wordSkeletonScore{}
 	}
-	return v, true
+	if cache != nil {
+		if sc, ok := cache[m]; ok {
+			return sc
+		}
+	}
+	rs := prepareWordSkeleton(recordedBody(m.Spec.HTTPReq))
+	sc := comparePreparedWordSkeleton(live, &rs)
+	if cache != nil {
+		cache[m] = sc
+	}
+	return sc
 }
 
-func compareJSONWordSkeleton(live, rec any, depth int, diffs, compared *int) {
-	if depth > 32 {
-		return
-	}
-	switch lv := live.(type) {
-	case map[string]any:
-		rv, ok := rec.(map[string]any)
-		if !ok {
-			return
-		}
-		for k, lChild := range lv {
-			rChild, exists := rv[k]
-			if !exists {
+func (b *equalLeafBucket) ensureWordSkelKeys() {
+	b.wordSkelOnce.Do(func() {
+		keys := make(map[uint64]struct{}, len(b.recs))
+		for _, m := range b.recs {
+			if m == nil || m.Spec.HTTPReq == nil {
 				continue
 			}
-			compareJSONWordSkeleton(lChild, rChild, depth+1, diffs, compared)
+			recBody := recordedBody(m.Spec.HTTPReq)
+			if len(recBody) == 0 || len(recBody) > maxWordSkeletonBodyBytes {
+				continue
+			}
+			ps := prepareWordSkeleton(recBody)
+			for _, f := range ps.fields {
+				keys[f.hash] = struct{}{}
+			}
 		}
-	case []any:
-		rv, ok := rec.([]any)
-		if !ok {
-			return
+		b.wordSkelKeys = keys
+	})
+}
+
+// hasBetterWordSkeletonCandidate reports whether any recording in b shares at
+// least one real-word field skeleton with live on a field that cand does not
+// match. If false, no recording in b can strictly beat cand on matched
+// real-word fields, so fast paths can accept cand in O(1).
+func (b *equalLeafBucket) hasBetterWordSkeletonCandidate(live *preparedWordSkeleton, cand *models.Mock, cache map[*models.Mock]wordSkeletonScore) bool {
+	if b == nil || len(b.recs) <= 1 || live == nil || live.kind == wordSkelKindNone || len(live.fields) == 0 || cand == nil || cand.Spec.HTTPReq == nil {
+		return false
+	}
+	rs := prepareWordSkeleton(recordedBody(cand.Spec.HTTPReq))
+	sc := comparePreparedWordSkeleton(live, &rs)
+	if cache != nil {
+		cache[cand] = sc
+	}
+	if sc.compared == 0 || sc.diffs == 0 {
+		return false
+	}
+	b.ensureWordSkelKeys()
+	if len(b.wordSkelKeys) == 0 {
+		return false
+	}
+	for _, lf := range live.fields {
+		if rs.byPath != nil && rs.byPath[lf.path] == lf.skel {
+			continue
 		}
-		n := len(lv)
-		if len(rv) < n {
-			n = len(rv)
-		}
-		for i := 0; i < n; i++ {
-			compareJSONWordSkeleton(lv[i], rv[i], depth+1, diffs, compared)
-		}
-	case string:
-		rv, ok := rec.(string)
-		if !ok {
-			return
-		}
-		lm := maskTextNumbersCodesTimes(lv)
-		rm := maskTextNumbersCodesTimes(rv)
-		if !hasRealWordSkeleton(lm) || !hasRealWordSkeleton(rm) {
-			return
-		}
-		*compared++
-		if lm != rm {
-			*diffs++
+		if _, ok := b.wordSkelKeys[lf.hash]; ok {
+			return true
 		}
 	}
+	return false
 }
 
 // wordLoginTier maps a candidate's login classification into an ordered 3-tier
@@ -207,12 +336,17 @@ func wordLoginTier(input *req, m *models.Mock, n strictNoise) int {
 }
 
 // narrowFitsByWordSkeleton narrows ONLY the leading (sameHost, loginTier) tier
-// of already host/login-ranked fits to the fewest real-word differences when
-// candidates in that leading tier actually differ in fixed words. Lower
-// host/login tiers remain untouched behind the narrowed leading tier so host
-// and login policy never lose to word skeleton.
-func narrowFitsByWordSkeleton(input *req, live destination, n strictNoise, fits []*models.Mock) []*models.Mock {
+// of already host/login-ranked fits by dropping a candidate i only when
+// compared[i] > 0 && diffs[i] > 0 and another candidate j in that same leading
+// tier has compared[j] > 0 && matches[j] > matches[i] && diffs[j] < diffs[i].
+// Lower host/login tiers remain untouched behind the narrowed leading tier so
+// host and login policy never lose to word skeleton, and short/uncomparable
+// values (compared == 0 or equal match count) never overtake earlier fits.
+func narrowFitsByWordSkeleton(ctx context.Context, input *req, live destination, n strictNoise, fits []*models.Mock, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore) []*models.Mock {
 	if input == nil || len(fits) <= 1 || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
+		return fits
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return fits
 	}
 	if fits[0] == nil || fits[0].Spec.HTTPReq == nil {
@@ -234,34 +368,50 @@ func narrowFitsByWordSkeleton(input *req, live destination, n strictNoise, fits 
 	if tierEnd <= 1 {
 		return fits
 	}
-	minDiffs := -1
-	maxDiffs := -1
-	diffsByIdx := make([]int, tierEnd)
-	anyCompared := false
+	var localSkel preparedWordSkeleton
+	if liveSkel == nil {
+		localSkel = prepareWordSkeleton(input.body)
+		liveSkel = &localSkel
+	}
+	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
+		return fits
+	}
+	scores := make([]wordSkeletonScore, tierEnd)
+	anyDiff := false
 	for i := 0; i < tierEnd; i++ {
-		m := fits[i]
-		d, cmp := bodyWordSkeletonDiffs(input.body, recordedBody(m.Spec.HTTPReq))
-		if cmp > 0 {
-			anyCompared = true
+		if i&15 == 0 && ctx != nil && ctx.Err() != nil {
+			return fits
 		}
-		diffsByIdx[i] = d
-		if minDiffs < 0 || d < minDiffs {
-			minDiffs = d
-		}
-		if d > maxDiffs {
-			maxDiffs = d
+		sc := wordScoreForMock(liveSkel, fits[i], scoreCache)
+		scores[i] = sc
+		if sc.compared > 0 && sc.diffs > 0 {
+			anyDiff = true
 		}
 	}
-	if !anyCompared || minDiffs == maxDiffs {
+	if !anyDiff {
 		return fits
 	}
 	out := make([]*models.Mock, 0, len(fits))
+	droppedAny := false
 	for i := 0; i < tierEnd; i++ {
-		if diffsByIdx[i] == minDiffs {
-			out = append(out, fits[i])
+		si := scores[i]
+		dom := false
+		if si.compared > 0 && si.diffs > 0 {
+			for j := 0; j < tierEnd; j++ {
+				sj := scores[j]
+				if sj.compared > 0 && sj.matches > si.matches && sj.diffs < si.diffs {
+					dom = true
+					break
+				}
+			}
 		}
+		if dom {
+			droppedAny = true
+			continue
+		}
+		out = append(out, fits[i])
 	}
-	if len(out) == 0 {
+	if !droppedAny || len(out) == 0 {
 		return fits
 	}
 	out = append(out, fits[tierEnd:]...)
@@ -270,17 +420,29 @@ func narrowFitsByWordSkeleton(input *req, live destination, n strictNoise, fits 
 
 // narrowDynamicCandsByWordSkeleton drops a candidate whose real fixed-word
 // skeleton differs from liveBody ONLY when another candidate in the pool has
-// strictly fewer real-word differences AND is at least as good on host, login
-// tier (sameKnown > unknown > otherKnown), clock match, and binding hits.
-// Ranking only: host, login, clock distance, and bindings never lose to word
-// skeleton.
-func narrowDynamicCandsByWordSkeleton(input *req, live destination, n strictNoise, appCands, unclearCands []dynamicMatchCandidate) ([]dynamicMatchCandidate, []dynamicMatchCandidate) {
+// strictly more matched real-word fields AND strictly fewer real-word
+// differences AND is at least as good on host, login tier (sameKnown > unknown
+// > otherKnown), clock match, and binding hits. Ranking only: host, login,
+// clock distance, and bindings never lose to word skeleton.
+func narrowDynamicCandsByWordSkeleton(ctx context.Context, input *req, live destination, n strictNoise, appCands, unclearCands []dynamicMatchCandidate, liveSkel *preparedWordSkeleton, scoreCache map[*models.Mock]wordSkeletonScore) ([]dynamicMatchCandidate, []dynamicMatchCandidate) {
 	if input == nil || len(appCands)+len(unclearCands) <= 1 || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes {
+		return appCands, unclearCands
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return appCands, unclearCands
+	}
+	var localSkel preparedWordSkeleton
+	if liveSkel == nil {
+		localSkel = prepareWordSkeleton(input.body)
+		liveSkel = &localSkel
+	}
+	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
 		return appCands, unclearCands
 	}
 	type candMeta struct {
 		diffs     int
 		compared  int
+		matches   int
 		sameHost  bool
 		loginTier int
 		clockOK   bool
@@ -290,29 +452,49 @@ func narrowDynamicCandsByWordSkeleton(input *req, live destination, n strictNois
 		if c.mock == nil || c.mock.Spec.HTTPReq == nil {
 			return candMeta{diffs: 1 << 20}
 		}
-		d, cmp := bodyWordSkeletonDiffs(input.body, recordedBody(c.mock.Spec.HTTPReq))
+		sc := wordScoreForMock(liveSkel, c.mock, scoreCache)
 		return candMeta{
-			diffs:     d,
-			compared:  cmp,
+			diffs:     sc.diffs,
+			compared:  sc.compared,
+			matches:   sc.matches,
 			sameHost:  sameDestination(live, recordedDestination(c.mock)),
 			loginTier: wordLoginTier(input, c.mock, n),
 			clockOK:   !c.hasClockMismatch,
 			boundHits: c.boundHits,
 		}
 	}
-	all := make([]candMeta, 0, len(appCands)+len(unclearCands))
-	for _, c := range appCands {
-		all = append(all, evalMeta(c))
+	total := len(appCands) + len(unclearCands)
+	all := make([]candMeta, 0, total)
+	anyDiff := false
+	for i, c := range appCands {
+		if i&15 == 0 && ctx != nil && ctx.Err() != nil {
+			return appCands, unclearCands
+		}
+		cm := evalMeta(c)
+		if cm.compared > 0 && cm.diffs > 0 {
+			anyDiff = true
+		}
+		all = append(all, cm)
 	}
-	for _, c := range unclearCands {
-		all = append(all, evalMeta(c))
+	for i, c := range unclearCands {
+		if i&15 == 0 && ctx != nil && ctx.Err() != nil {
+			return appCands, unclearCands
+		}
+		cm := evalMeta(c)
+		if cm.compared > 0 && cm.diffs > 0 {
+			anyDiff = true
+		}
+		all = append(all, cm)
+	}
+	if !anyDiff {
+		return appCands, unclearCands
 	}
 	dominated := func(cm candMeta) bool {
 		if cm.compared == 0 || cm.diffs == 0 {
 			return false
 		}
 		for _, om := range all {
-			if om.compared == 0 || om.diffs >= cm.diffs {
+			if om.compared == 0 || om.matches <= cm.matches || om.diffs >= cm.diffs {
 				continue
 			}
 			if cm.sameHost && !om.sameHost {
@@ -350,7 +532,7 @@ func narrowDynamicCandsByWordSkeleton(input *req, live destination, n strictNois
 }
 
 func (tr *servedInReplayTracker) recordWordClaim(m *models.Mock, liveBody []byte) {
-	if tr == nil || m == nil || m.Name == "" || m.Spec.HTTPReq == nil || len(liveBody) == 0 {
+	if tr == nil || m == nil || m.Name == "" || m.Spec.HTTPReq == nil || len(liveBody) == 0 || len(liveBody) > maxWordSkeletonBodyBytes {
 		return
 	}
 	recBody := recordedBody(m.Spec.HTTPReq)
@@ -422,7 +604,7 @@ func (h *HTTP) strictReclaimWordStolenMock(
 	mockDb integrations.MockMemDb,
 	n strictNoise,
 ) *models.Mock {
-	if input == nil || len(input.body) == 0 || mockDb == nil || own == nil || n.noiseStrict {
+	if input == nil || len(input.body) == 0 || len(input.body) > maxWordSkeletonBodyBytes || mockDb == nil || own == nil || n.noiseStrict {
 		return nil
 	}
 	if gen, hasGen := integrations.StagingGenerationOf(mockDb, models.HTTP); hasGen && gen == integrations.RestagedGeneration {
@@ -434,6 +616,10 @@ func (h *HTTP) strictReclaimWordStolenMock(
 	}
 	cands := st.snapshotWordStolenCandidates()
 	if len(cands) == 0 {
+		return nil
+	}
+	liveSkel := prepareWordSkeleton(input.body)
+	if liveSkel.kind == wordSkelKindNone || len(liveSkel.fields) == 0 {
 		return nil
 	}
 	unmaskedN := unmaskedStrictNoise(n)
@@ -491,8 +677,8 @@ func (h *HTTP) strictReclaimWordStolenMock(
 				continue
 			}
 		}
-		diffs, compared := bodyWordSkeletonDiffs(input.body, recordedBody(m.Spec.HTTPReq))
-		if compared == 0 || diffs > 0 {
+		sc := wordScoreForMock(&liveSkel, m, nil)
+		if sc.compared == 0 || sc.diffs > 0 {
 			continue
 		}
 		matching = append(matching, m)
@@ -575,21 +761,28 @@ func reclaimBodyDiffsAllowed(
 			}
 			continue
 		}
-		// Check for embedded differing fixed dates inside text fields.
-		recDates := wordMaskDateRE.FindAllString(recVal, -1)
-		liveDates := wordMaskDateRE.FindAllString(liveVal, -1)
-		if len(recDates) > 0 || len(liveDates) > 0 {
-			if len(recDates) != len(liveDates) {
+		// Check for embedded differing fixed timestamps or dates inside text fields.
+		checkEmbeddedTokens := func(re *regexp.Regexp) bool {
+			recToks := re.FindAllString(recVal, -1)
+			liveToks := re.FindAllString(liveVal, -1)
+			if len(recToks) == 0 && len(liveToks) == 0 {
+				return true
+			}
+			if len(recToks) != len(liveToks) {
 				return false
 			}
-			for i := range recDates {
-				if recDates[i] != liveDates[i] {
-					v, _, _ := dynamicval.MatchFieldValueVerdict(bare, recDates[i], liveDates[i], opts)
+			for i := range recToks {
+				if recToks[i] != liveToks[i] {
+					v, _, _ := dynamicval.MatchFieldValueVerdict(bare, recToks[i], liveToks[i], opts)
 					if v != dynamicval.VerdictAppMinted {
 						return false
 					}
 				}
 			}
+			return true
+		}
+		if !checkEmbeddedTokens(wordMaskTimestampRE) || !checkEmbeddedTokens(wordMaskDateRE) {
+			return false
 		}
 		_, isUnmarked := unmarkedSet[f.diff.Path]
 		lm := maskTextNumbersCodesTimes(liveVal)

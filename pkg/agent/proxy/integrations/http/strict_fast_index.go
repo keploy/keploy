@@ -2258,8 +2258,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if pi == 0 &&
 			((baseOpts.IndexIncomplete && cand.allUnclearIndexIncomp && (!cand.hasClockMismatch || maxEqual == 0)) ||
 				(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque)) {
-			if !n.noiseStrict && len(input.body) > 0 && m.Spec.HTTPReq != nil {
-				if d, cmp := bodyWordSkeletonDiffs(input.body, recordedBody(m.Spec.HTTPReq)); cmp > 0 && d > 0 {
+			if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && m.Spec.HTTPReq != nil {
+				liveSkel := prepareWordSkeleton(input.body)
+				if elb.hasBetterWordSkeletonCandidate(&liveSkel, m, nil) {
 					return nil, false, nil
 				}
 			}
@@ -2272,8 +2273,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 	}
 	if bestUnclear != nil {
-		if !n.noiseStrict && len(input.body) > 0 && bestUnclear.m != nil && bestUnclear.m.Spec.HTTPReq != nil {
-			if d, cmp := bodyWordSkeletonDiffs(input.body, recordedBody(bestUnclear.m.Spec.HTTPReq)); cmp > 0 && d > 0 {
+		if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && bestUnclear.m != nil && bestUnclear.m.Spec.HTTPReq != nil {
+			liveSkel := prepareWordSkeleton(input.body)
+			if elb.hasBetterWordSkeletonCandidate(&liveSkel, bestUnclear.m, nil) {
 				return nil, false, nil
 			}
 		}

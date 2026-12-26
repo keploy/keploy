@@ -1967,18 +1967,40 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	// index (most equal leaves first, capped at 64 judge runs per call) or
 	// falls back to a bounded linear scan when no fixed bucket index applies.
 	const maxDynamicJudgeSteps = 64
+	var liveWordSkelInit bool
+	var liveWordSkel preparedWordSkeleton
+	var wordScoreCache map[*models.Mock]wordSkeletonScore
+	getLiveWordSkel := func() *preparedWordSkeleton {
+		if !liveWordSkelInit {
+			liveWordSkelInit = true
+			if len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
+				liveWordSkel = prepareWordSkeleton(input.body)
+				if liveWordSkel.kind != wordSkelKindNone && len(liveWordSkel.fields) > 0 {
+					wordScoreCache = make(map[*models.Mock]wordSkeletonScore, 16)
+				}
+			}
+		}
+		return &liveWordSkel
+	}
 	brokeEarly := false
 	evaluateCandidates := func(cands []*models.Mock, cursorKey string, allowFastBreak bool, skipMaskedPath string) error {
 		if len(cands) == 0 {
 			return nil
 		}
-		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int) bool {
+		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int, sourceELB *equalLeafBucket) bool {
 			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || m.TestModeInfo.Concurrent {
 				return false
 			}
-			if len(input.body) > 0 && m != nil && m.Spec.HTTPReq != nil {
-				if wDiffs, wCmp := bodyWordSkeletonDiffs(input.body, recordedBody(m.Spec.HTTPReq)); wCmp > 0 && wDiffs > 0 {
-					return false
+			if !n.noiseStrict && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes && m != nil && m.Spec.HTTPReq != nil {
+				ls := getLiveWordSkel()
+				if ls.kind != wordSkelKindNone && len(ls.fields) > 0 {
+					if sourceELB != nil {
+						if sourceELB.hasBetterWordSkeletonCandidate(ls, m, wordScoreCache) {
+							return false
+						}
+					} else if sc := wordScoreForMock(ls, m, wordScoreCache); sc.compared > 0 && sc.diffs > 0 {
+						return false
+					}
 				}
 			}
 			// When field marks are present, a 1-diff own candidate is
@@ -2305,7 +2327,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 						(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque) ||
 						(!marks.isEmpty() && cand.diffCount == 1 && !cand.hasClockMismatch && cand.equalLeaves == maxEqual)) &&
 					!cand.anyLiveBound && !cand.anyEarlierAnswerUnclear &&
-					canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount) &&
+					canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount, sourceELB) &&
 					(dynIx == nil || (len(dynIx.wildBucket(input.method)) == 0 && len(dynIx.segCountBucket(input.method, livePath)) <= len(cands))) {
 					brokeEarly = true
 					return true, nil
@@ -2319,7 +2341,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			if cand.hasClockMismatch || cand.equalClockDateWrongDist || (cand.hasTimeDiff && !cand.allTimeDiffsExactTZ) {
 				return false, nil
 			}
-			if canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount) {
+			if canUnbeatableStop(m, isOwn, cursorUnserved, cand.diffCount, sourceELB) {
 				brokeEarly = true
 				return true, nil
 			}
@@ -2902,8 +2924,8 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 	}
 
-	if len(appCands)+len(unclearCands) > 1 && len(input.body) > 0 {
-		appCands, unclearCands = narrowDynamicCandsByWordSkeleton(input, live, n, appCands, unclearCands)
+	if !n.noiseStrict && len(appCands)+len(unclearCands) > 1 && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
+		appCands, unclearCands = narrowDynamicCandsByWordSkeleton(ctx, input, live, n, appCands, unclearCands, getLiveWordSkel(), wordScoreCache)
 	}
 
 	var chosen []dynamicMatchCandidate
@@ -3175,8 +3197,8 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 		return nil, nil, false, nil
 	}
-	if !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 {
-		fits = narrowFitsByWordSkeleton(input, live, n, fits)
+	if !n.noiseStrict && len(fits) > 1 && len(input.body) > 0 && len(input.body) <= maxWordSkeletonBodyBytes {
+		fits = narrowFitsByWordSkeleton(ctx, input, live, n, fits, getLiveWordSkel(), wordScoreCache)
 	}
 	if !isUnclear && len(fits) > 1 {
 		// Among fits that passed login/host ranking, an unserved recording
