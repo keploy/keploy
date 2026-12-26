@@ -315,3 +315,112 @@ func TestAllowSingleRecordedOutsideValue_RealMockManagerAndWrappers(t *testing.T
 		}
 	}
 }
+
+func TestAllowOutsideRecordingChangedValueWithKind_RealMockManagerAndWrappers(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	mk := func(name string, kind models.Kind, at time.Time, lt models.Lifetime) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    kind,
+			Name:    name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:   lt,
+				IsFiltered: lt == models.LifetimePerTest,
+			},
+		}
+	}
+
+	mOutside := mk("mock-outside-http", models.HTTP, base.Add(time.Second), models.LifetimeSession)
+	mT1Own := mk("mock-t1-own", models.HTTP, base.Add(10*time.Second), models.LifetimePerTest)
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow([]*models.Mock{mT1Own}, []*models.Mock{mOutside}, models.BaseTime, base.Add(time.Hour))
+	mm.SetColdCacheOwners(map[string]string{mT1Own.Name: "test-1"}, []string{"test-1"}, []string{mOutside.Name}, false)
+
+	// 1. Before first test: app-start phase leaves UUID reads untouched.
+	mm.ServeExactPool(models.PoolKeyNone, []string{mOutside.Name})
+	bootCall := mm.MarkCallRound()
+	bootHeld, _ := mm.HoldToRound(bootCall)
+	bootScoped := &scopedMockDb{MockMemDb: bootHeld}
+	for _, tc := range []struct {
+		label string
+		db    integrations.MockMemDb
+	}{
+		{"MockManager", mm},
+		{"heldScope", bootHeld},
+		{"scopedMockDb", bootScoped},
+	} {
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("%s: before-first-test must leave UUID read untouched", tc.label)
+		}
+	}
+
+	// 2. Inside test-1: outside recording refuses UUID/ObjectId/token reads,
+	// allows KindTimestamp reads, allows status-only UUID writes, and never
+	// touches test-1's own recording.
+	mm.ServeExactTest("test-1", []*models.Mock{mT1Own})
+	t1Call := mm.MarkCallRound()
+	t1Held, _ := mm.HoldToRound(t1Call)
+	t1Scoped := &scopedMockDb{MockMemDb: t1Held}
+	for _, tc := range []struct {
+		label string
+		db    integrations.MockMemDb
+	}{
+		{"MockManager", mm},
+		{"heldScope", t1Held},
+		{"scopedMockDb", t1Scoped},
+	} {
+		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("%s: in-test read against outside recording must refuse KindUUID", tc.label)
+		}
+		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindObjectID, false, false) {
+			t.Fatalf("%s: in-test read against outside recording must refuse KindObjectID", tc.label)
+		}
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+			t.Fatalf("%s: in-test read against outside recording must keep KindTimestamp allowed", tc.label)
+		}
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindUUID, true, false) {
+			t.Fatalf("%s: in-test read with markedNoise must stay allowed", tc.label)
+		}
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, true) {
+			t.Fatalf("%s: in-test status-only write must keep KindUUID allowed", tc.label)
+		}
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mT1Own, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("%s: in-test own recording must stay untouched", tc.label)
+		}
+	}
+
+	// 3. Gap between tests after test-1: outside recording STILL refuses UUID
+	// and token reads, keeps KindTimestamp reads and status-only UUID writes
+	// allowed.
+	mm.ServeExactPool(models.PoolKeyNone, []string{mOutside.Name})
+	gapCall := mm.MarkCallRound()
+	gapHeld, _ := mm.HoldToRound(gapCall)
+	gapScoped := &scopedMockDb{MockMemDb: gapHeld}
+	for _, tc := range []struct {
+		label string
+		db    integrations.MockMemDb
+	}{
+		{"MockManager", mm},
+		{"heldScope", gapHeld},
+		{"scopedMockDb", gapScoped},
+	} {
+		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("%s: gap read against outside recording must refuse KindUUID", tc.label)
+		}
+		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindOpaqueToken, false, false) {
+			t.Fatalf("%s: gap read against outside recording must refuse KindOpaqueToken", tc.label)
+		}
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, false) {
+			t.Fatalf("%s: gap read against outside recording must keep KindTimestamp allowed", tc.label)
+		}
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOutside, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, true) {
+			t.Fatalf("%s: gap status-only write must keep KindUUID allowed", tc.label)
+		}
+	}
+}
