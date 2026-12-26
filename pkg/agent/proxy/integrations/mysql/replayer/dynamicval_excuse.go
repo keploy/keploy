@@ -2217,28 +2217,15 @@ func mysqlDateInstantSpellings(val string, loc *time.Location) []string {
 }
 
 // isMySQLMeasuredEqualLeaf reports whether an equal non-date column leaf is a
-// measured runtime value (e.g. duration_ms, latency_ms, elapsed_ns). Measured
-// columns fluctuate from run to run and must not break ranking ties in favor
-// of a later recording whose measurement coincidentally equals the live value.
+// measured runtime value (e.g. duration_ms, latency_ms, elapsed_ns, or
+// measured count/size prose). Measured columns fluctuate from run to run and
+// must not break ranking ties in favor of a later recording whose measurement
+// coincidentally equals the live value.
 func isMySQLMeasuredEqualLeaf(colName, val string) bool {
-	if colName == "" || val == "" {
+	if val == "" {
 		return false
 	}
-	alt := "999"
-	if val == "999" {
-		alt = "998"
-	}
-	if len(val) >= 2 {
-		last := val[len(val)-1]
-		if last == 's' || last == 'm' || last == 'h' {
-			alt = "999ms"
-			if val == "999ms" {
-				alt = "998ms"
-			}
-		}
-	}
-	_, kind, _ := dynamicval.MatchFieldValueVerdict(colName, val, alt, dynamicval.Options{IndexIncomplete: true})
-	return kind == dynamicval.KindMeasured
+	return dynamicval.IsMeasuredEqualValue(colName, val)
 }
 
 func mysqlCandidateEqualAndDateStats(

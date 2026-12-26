@@ -64,8 +64,6 @@ type mysqlOwnShapeBucket struct {
 	slotValUnhashableMaxPos      map[int]int
 	slotValFirst                 map[int]string
 	slotValMulti                 map[int]bool
-	slotNumTplBuilt              bool
-	slotNumTpl                   map[int]string
 	hasReqBodyNoise              bool
 	reordSlotValBuilt            bool
 	reordSlotValMaxPos           map[mysqlSlotValKey]int
@@ -382,70 +380,11 @@ func mysqlLooksLikeJSONContainerText(s string) bool {
 // recording can beat it on unclear leaves or non-date equal leaves) or carries
 // a live scalar value that does not appear in that slot in any later recording
 // of this bucket. Built lazily on the first VerdictUnclear fit so inserts with
+// noLaterExactForDifferingSlotsLocked reports whether no unconsumed recording
+// in the bucket beyond maxAllowedPos carries an exact match for any differing
+// non-date scalar slot between recMock and req, so unique-fit matching for
 // unclear IDs (Snowflake, uuid.hex, cuid, duration_ms) stop at first fit in O(1)
 // even with a complete origin index.
-func (b *mysqlOwnShapeBucket) ensureSlotNumTplLocked(reqType string, numSlots int) {
-	if b.slotNumTplBuilt {
-		return
-	}
-	b.slotNumTplBuilt = true
-	if len(b.mocks) < 5 || numSlots <= 0 {
-		return
-	}
-	tpls := make([]string, numSlots)
-	valid := make([]bool, numSlots)
-	distinct := make([]map[string]struct{}, numSlots)
-	firstVals, ok := extractMySQLMockSlotScalars(b.mocks[0], reqType, numSlots)
-	if !ok || len(firstVals) != numSlots {
-		return
-	}
-	anyValid := false
-	for k, v := range firstVals {
-		clean := unquoteSQLLiteral(strings.TrimPrefix(v, mysqlSlotBytesPrefix))
-		if tpl, tOK := mysqlNumericTemplateOf(clean); tOK {
-			tpls[k] = tpl
-			valid[k] = true
-			distinct[k] = map[string]struct{}{clean: {}}
-			anyValid = true
-		}
-	}
-	if !anyValid {
-		return
-	}
-	for _, m := range b.mocks[1:] {
-		vals, mOK := extractMySQLMockSlotScalars(m, reqType, numSlots)
-		if !mOK || len(vals) != numSlots {
-			return
-		}
-		anyLeft := false
-		for k := 0; k < numSlots; k++ {
-			if !valid[k] {
-				continue
-			}
-			clean := unquoteSQLLiteral(strings.TrimPrefix(vals[k], mysqlSlotBytesPrefix))
-			if tpl, tOK := mysqlNumericTemplateOf(clean); !tOK || tpl != tpls[k] {
-				valid[k] = false
-				continue
-			}
-			if len(distinct[k]) < 3 {
-				distinct[k][clean] = struct{}{}
-			}
-			anyLeft = true
-		}
-		if !anyLeft {
-			return
-		}
-	}
-	for k := 0; k < numSlots; k++ {
-		if valid[k] && len(distinct[k]) >= 3 {
-			if b.slotNumTpl == nil {
-				b.slotNumTpl = make(map[int]string, 2)
-			}
-			b.slotNumTpl[k] = tpls[k]
-		}
-	}
-}
-
 func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 	req mysql.Request,
 	liveSQL string,
@@ -508,9 +447,6 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 			}
 		}
 	}
-	if isWriteCmd {
-		b.ensureSlotNumTplLocked(req.Header.Type, len(liveVals))
-	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = recMock.Spec.ReqTimestampMock
 	for k := range liveVals {
@@ -523,12 +459,10 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 			}
 			continue
 		}
-		if isWriteCmd && b.slotNumTpl != nil {
-			if tpl, hasTpl := b.slotNumTpl[k]; hasTpl {
-				liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
-				if lTpl, lOK := mysqlNumericTemplateOf(liveClean); lOK && lTpl == tpl && !mysqlNumericTemplateLiveKnown(liveClean, cOpts) {
-					continue
-				}
+		if isWriteCmd {
+			liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
+			if dynamicval.IsMeasuredEqualValue("", liveClean) {
+				continue
 			}
 		}
 		if b.slotValUnhashableMaxPos != nil {
@@ -2560,7 +2494,6 @@ type mysqlSetWriteColsState struct {
 	minReqTime      map[mysqlWriteShapeKey]time.Time
 	reordMinReqTime map[mysqlWriteShapeKey]time.Time
 	phraseSetPrep   map[mysqlRandomCodePrepKey]dynamicval.GeneratedPhraseColumn
-	numTplSetPrep   map[mysqlRandomCodePrepKey]string
 	prepTestKey     mysqlMaskedTestKey
 	prepared        map[mysqlRandomCodePrepKey]dynamicval.RandomCodeColumn
 	phraseTestPrep  map[mysqlRandomCodePrepKey]dynamicval.GeneratedPhraseColumn
@@ -2581,7 +2514,6 @@ func (s *mysqlSetWriteColsState) invalidateIfStale(db integrations.MockMemDb) bo
 		s.minReqTime = nil
 		s.reordMinReqTime = nil
 		s.phraseSetPrep = nil
-		s.numTplSetPrep = nil
 		s.prepTestKey = mysqlMaskedTestKey{}
 		s.prepared = nil
 		s.phraseTestPrep = nil
@@ -2844,72 +2776,6 @@ func mysqlPhraseLiveOpts(mockDb integrations.MockMemDb, colOpts dynamicval.Optio
 	return pOpts
 }
 
-func lookupMySQLObservedNumericTemplate(
-	st *mysqlSetWriteColsState,
-	curKey uint64,
-	canCache bool,
-	prepKey mysqlRandomCodePrepKey,
-	recVals []string,
-	liveVal string,
-	opts dynamicval.Options,
-) (dynamicval.Verdict, string) {
-	if len(recVals) < 5 || opts.IndexIncomplete {
-		return dynamicval.VerdictDifferent, ""
-	}
-	tpl, ok := mysqlNumericTemplateOf(liveVal)
-	if !ok || mysqlNumericTemplateLiveKnown(liveVal, opts) {
-		return dynamicval.VerdictDifferent, ""
-	}
-	if st != nil && canCache && curKey != 0 {
-		st.mu.Lock()
-		if st.built && st.builtKey == curKey && integrations.KeptGeneration(curKey) {
-			if cachedTpl, has := st.numTplSetPrep[prepKey]; has {
-				st.mu.Unlock()
-				if cachedTpl != "" && cachedTpl == tpl {
-					return dynamicval.VerdictUnclear, "varying number in repeated write template"
-				}
-				return dynamicval.VerdictDifferent, ""
-			}
-		}
-		st.mu.Unlock()
-	}
-	firstTpl, firstOK := mysqlNumericTemplateOf(recVals[0])
-	computed := ""
-	if firstOK {
-		distinct := map[string]struct{}{recVals[0]: {}}
-		allMatch := true
-		for _, rv := range recVals[1:] {
-			mtpl, mok := mysqlNumericTemplateOf(rv)
-			if !mok || mtpl != firstTpl {
-				allMatch = false
-				break
-			}
-			if len(distinct) < 3 {
-				distinct[rv] = struct{}{}
-			}
-		}
-		if allMatch && len(distinct) >= 3 {
-			computed = firstTpl
-		}
-	}
-	if st != nil && canCache && curKey != 0 {
-		st.mu.Lock()
-		if st.built && st.builtKey == curKey {
-			if st.numTplSetPrep == nil {
-				st.numTplSetPrep = make(map[mysqlRandomCodePrepKey]string, 8)
-			}
-			if len(st.numTplSetPrep) < 256 {
-				st.numTplSetPrep[prepKey] = computed
-			}
-		}
-		st.mu.Unlock()
-	}
-	if computed != "" && computed == tpl {
-		return dynamicval.VerdictUnclear, "varying number in repeated write template"
-	}
-	return dynamicval.VerdictDifferent, ""
-}
-
 func lookupMySQLGeneratedPhraseColumn(
 	mockDb integrations.MockMemDb,
 	st *mysqlSetWriteColsState,
@@ -2924,10 +2790,7 @@ func lookupMySQLGeneratedPhraseColumn(
 	colOpts dynamicval.Options,
 ) (dynamicval.Verdict, string) {
 	if len(recVals) < dynamicval.MinGeneratedPhraseColumnRecordings || colOpts.IndexIncomplete || len(colOpts.SkippedBodies) > 0 {
-		return lookupMySQLObservedNumericTemplate(st, curKey, canCache, prepKey, recVals, liveVal, colOpts)
-	}
-	if v, r := lookupMySQLObservedNumericTemplate(st, curKey, canCache, prepKey, recVals, liveVal, colOpts); v == dynamicval.VerdictUnclear {
-		return v, r
+		return dynamicval.VerdictDifferent, ""
 	}
 	if st != nil && canCache && curKey != 0 {
 		st.mu.Lock()
@@ -3119,7 +2982,6 @@ func lookupMySQLRandomCodeColumn(
 				st.minReqTime = minReqTime
 				st.reordMinReqTime = reordMinReqTime
 				st.phraseSetPrep = nil
-				st.numTplSetPrep = nil
 				st.builtKey = curKey
 				st.built = true
 				st.prepTestKey = mysqlMaskedTestKey{}

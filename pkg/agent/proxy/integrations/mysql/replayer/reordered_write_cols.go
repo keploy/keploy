@@ -3606,170 +3606,6 @@ func mysqlCandidateWithinSlowClockWindow(
 // exact match for any differing non-date scalar slot between recMock and req,
 // allowing the full walk to stop early on an Unclear ID fit without running
 // hundreds of dynamicval judge calls.
-// mysqlNumericTemplateOf normalizes a plain multi-word prose/log line (>= 5
-// words, >= 4 pure alphabetic words, >= 1 unsigned 1..6-digit integer token,
-// zero currency symbols, dates, URLs, JSON containers, or mixed alphanumeric
-// tokens) by replacing each integer token with '#'. Returns ("", false) for
-// short labels, keys, IDs, amounts, or structured payloads.
-func mysqlNumericTemplateOf(s string) (string, bool) {
-	s = strings.TrimSpace(s)
-	if len(s) < 16 || len(s) > 512 {
-		return "", false
-	}
-	if mysqlLooksLikeJSONContainerText(s) || strings.Contains(s, "://") {
-		return "", false
-	}
-	if strings.ContainsAny(s, "$€£¥") {
-		return "", false
-	}
-	if mysqlValueLooksLikeClockDateOrTime(s) || len(findMySQLEmbeddedDateSpans(s)) > 0 {
-		return "", false
-	}
-	fields := strings.Fields(s)
-	if len(fields) < 5 {
-		return "", false
-	}
-	alphaWords := 0
-	numTokens := 0
-	var b strings.Builder
-	b.Grow(len(s))
-	for i, tok := range fields {
-		if i > 0 {
-			b.WriteByte(' ')
-		}
-		// Strip trailing sentence punctuation only to classify the core token.
-		end := len(tok)
-		for end > 0 {
-			c := tok[end-1]
-			if c == ',' || c == '.' || c == ';' || c == ':' || c == '!' || c == '?' || c == ')' {
-				end--
-				continue
-			}
-			break
-		}
-		start := 0
-		for start < end && tok[start] == '(' {
-			start++
-		}
-		core := tok[start:end]
-		if len(core) == 0 {
-			b.WriteString(tok)
-			continue
-		}
-		allDigits := true
-		hasDigit := false
-		hasLetter := false
-		for j := 0; j < len(core); j++ {
-			c := core[j]
-			if c >= '0' && c <= '9' {
-				hasDigit = true
-			} else {
-				allDigits = false
-				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
-					hasLetter = true
-				}
-			}
-		}
-		if allDigits {
-			if len(core) > 6 {
-				return "", false
-			}
-			numTokens++
-			b.WriteString(tok[:start])
-			b.WriteByte('#')
-			b.WriteString(tok[end:])
-			continue
-		}
-		if hasDigit {
-			// Mixed alphanumeric or punctuated numbers (IDs, versions, codes,
-			// decimals, timestamps) disqualify the numeric-only template rule.
-			return "", false
-		}
-		if hasLetter {
-			alphaWords++
-		}
-		b.WriteString(tok)
-	}
-	if alphaWords < 4 || numTokens < 1 {
-		return "", false
-	}
-	return b.String(), true
-}
-
-func mysqlNumericTemplateLiveKnown(liveVal string, opts dynamicval.Options) bool {
-	if opts.IsKnownValue == nil && opts.SeenClear == nil {
-		return false
-	}
-	if opts.IsKnownValue != nil && opts.IsKnownValue(liveVal) {
-		return true
-	}
-	if opts.SeenClear != nil && opts.SeenClear(liveVal) {
-		return true
-	}
-	for _, tok := range strings.Fields(liveVal) {
-		core := strings.Trim(tok, "(),.;:!?")
-		if len(core) == 0 || len(core) > 6 {
-			continue
-		}
-		allDigits := true
-		for j := 0; j < len(core); j++ {
-			if core[j] < '0' || core[j] > '9' {
-				allDigits = false
-				break
-			}
-		}
-		if !allDigits {
-			continue
-		}
-		if opts.IsKnownValue != nil && opts.IsKnownValue(core) {
-			return true
-		}
-		if opts.SeenClear != nil && opts.SeenClear(core) {
-			return true
-		}
-	}
-	return false
-}
-
-func mysqlSlotIsObservedVaryingNumericTemplate(
-	allCands []*models.Mock,
-	reqType string,
-	slotIdx int,
-	numSlots int,
-	liveVal string,
-	opts dynamicval.Options,
-) bool {
-	if len(allCands) < 5 || slotIdx < 0 {
-		return false
-	}
-	liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVal, mysqlSlotBytesPrefix))
-	tpl, ok := mysqlNumericTemplateOf(liveClean)
-	if !ok || mysqlNumericTemplateLiveKnown(liveClean, opts) {
-		return false
-	}
-	distinct := make(map[string]struct{}, 8)
-	matchedMocks := 0
-	for _, m := range allCands {
-		if m == nil {
-			continue
-		}
-		vals, mOK := extractMySQLMockSlotScalars(m, reqType, numSlots)
-		if !mOK || slotIdx >= len(vals) {
-			return false
-		}
-		vClean := unquoteSQLLiteral(strings.TrimPrefix(vals[slotIdx], mysqlSlotBytesPrefix))
-		mtpl, mok := mysqlNumericTemplateOf(vClean)
-		if !mok || mtpl != tpl {
-			return false
-		}
-		matchedMocks++
-		if len(distinct) < 3 {
-			distinct[vClean] = struct{}{}
-		}
-	}
-	return matchedMocks >= 5 && len(distinct) >= 3
-}
-
 func mysqlNoLaterExactInCands(
 	allCands []*models.Mock,
 	rest []*models.Mock,
@@ -3808,8 +3644,11 @@ func mysqlNoLaterExactInCands(
 			}
 			continue
 		}
-		if isInTestWrite && mysqlSlotIsObservedVaryingNumericTemplate(allCands, req.Header.Type, k, len(liveVals), liveVals[k], cOpts) {
-			continue
+		if isInTestWrite {
+			liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
+			if dynamicval.IsMeasuredEqualValue("", liveClean) {
+				continue
+			}
 		}
 		sum, hOK := mysqlSlotValueHash(liveVals[k])
 		if !hOK {
@@ -5549,7 +5388,8 @@ func pickMySQLClockDistanceMockWithOutside(
 	if isWrite && !integrations.IsOutsideTest(mockDb) && len(cands) >= 5 {
 		if liveVals, ok := extractMySQLLiveSlotScalars(req, liveSQL, -1); ok {
 			for k := range liveVals {
-				if mysqlSlotIsObservedVaryingNumericTemplate(cands, req.Header.Type, k, len(liveVals), liveVals[k], baseOpts) {
+				liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
+				if dynamicval.IsMeasuredEqualValue("", liveClean) {
 					return nil
 				}
 			}
