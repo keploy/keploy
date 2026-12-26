@@ -574,6 +574,16 @@ type AcceptCounter interface {
 	ListenDrops() (models.ListenDrops, error)
 }
 
+// ListenerDropsReader is an optional extension of AcceptCounter for proxies
+// that can read only the listening socket's own drop count (e.g., Linux
+// getsockopt SO_MEMINFO) without reading the network namespace's global
+// counters (/proc/self/net/netstat). Intermediate looks during a settle only
+// check that the listener and its counter are readable; the namespace count is
+// read once at the end of the settle when the drop window closes.
+type ListenerDropsReader interface {
+	ListenerOwnDrops() (uint64, error)
+}
+
 // ProxyConnCounter is what the agent offers a test's begin and end: the
 // connections to the proxy, numbered on both sides, and a wait for every call
 // the application had started by a read to be in the proxy's hands. begin and
