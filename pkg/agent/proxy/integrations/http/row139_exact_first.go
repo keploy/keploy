@@ -277,7 +277,6 @@ func (h *HTTP) tryServeRow139ExactLiteralFromSet(
 	})
 
 	var eligible []*models.Mock
-	sawUnstarted := false
 	for _, m := range matched {
 		if !outside && own != nil && own(m) {
 			// An own recording already left pool because it was consumed in
@@ -286,15 +285,13 @@ func (h *HTTP) tryServeRow139ExactLiteralFromSet(
 		}
 		if isRow139ExactMockEligible(mockDb, m) {
 			eligible = append(eligible, m)
-		} else {
-			sawUnstarted = true
 		}
 	}
 
 	if len(eligible) == 0 {
-		if sawUnstarted && hadMarkedNonExactPoolFit && !hasOwnMarkedPoolFit {
-			return nil, true, nil
-		}
+		// Never steal a recording from a test that has not begun, and never
+		// hard-refuse when only a marked field differs so an eligible marked
+		// background fit in pool can still serve the call.
 		return nil, false, nil
 	}
 
@@ -320,11 +317,6 @@ func (h *HTTP) tryServeRow139ExactLiteralFromSet(
 			if outside && outsideWritePoolHasPlainReceiptAnswer(eligible) {
 				picked = eligible[len(eligible)-1]
 			} else {
-				// All eligible exact write recordings were already served:
-				// do not let a marked fit steal this call with another ID.
-				if hadMarkedNonExactPoolFit && !hasOwnMarkedPoolFit {
-					return nil, true, nil
-				}
 				return nil, false, nil
 			}
 		}

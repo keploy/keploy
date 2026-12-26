@@ -3,6 +3,7 @@ package http
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"net/url"
 	"sort"
 	"strings"
@@ -74,9 +75,78 @@ func (h *HTTP) isHTTPOutsideTestAnyMode(db, base integrations.MockMemDb) bool {
 	return false
 }
 
-// findAllExactHTTPMatchesInRecordedSet scans the full immutable recorded set
-// for every exact byte-equal HTTP recording (same method, path, query,
-// compatible host, and byte-equal body, including marked fields).
+func hashOutsideExactContent(method, normPath string, cleanQ map[string]string, body []byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(method))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(normPath))
+	_, _ = h.Write([]byte{0})
+	if len(cleanQ) > 0 {
+		keys := make([]string, 0, len(cleanQ))
+		for k := range cleanQ {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			_, _ = h.Write([]byte(k))
+			_, _ = h.Write([]byte{'='})
+			_, _ = h.Write([]byte(cleanQ[k]))
+			_, _ = h.Write([]byte{0})
+		}
+	}
+	_, _ = h.Write([]byte{1})
+	_, _ = h.Write(body)
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func outsideExactContentKeyFromMock(m *models.Mock, normPath string) [32]byte {
+	var cleanQ map[string]string
+	r := m.Spec.HTTPReq
+	if len(r.URLParams) > 0 {
+		cleanQ = make(map[string]string, len(r.URLParams))
+		for k, v := range r.URLParams {
+			if strings.HasPrefix(strings.ToLower(k), "keploy") {
+				continue
+			}
+			cleanQ[k] = v
+		}
+	} else if u, err := url.Parse(r.URL); err == nil {
+		uq := u.Query()
+		if len(uq) > 0 {
+			cleanQ = make(map[string]string, len(uq))
+			for k, vs := range uq {
+				if strings.HasPrefix(strings.ToLower(k), "keploy") {
+					continue
+				}
+				cleanQ[k] = strings.Join(vs, ", ")
+			}
+		}
+	}
+	return hashOutsideExactContent(string(r.Method), normPath, cleanQ, recordedBody(r))
+}
+
+func outsideExactContentKey(method, normPath string, liveQuery url.Values, body []byte) [32]byte {
+	var cleanQ map[string]string
+	if len(liveQuery) > 0 {
+		cleanQ = make(map[string]string, len(liveQuery))
+		for k, vs := range liveQuery {
+			if strings.HasPrefix(strings.ToLower(k), "keploy") {
+				continue
+			}
+			cleanQ[k] = strings.Join(vs, ", ")
+		}
+	}
+	return hashOutsideExactContent(method, normPath, cleanQ, body)
+}
+
+// findAllExactHTTPMatchesInRecordedSet looks up every exact byte-equal HTTP
+// recording (same method, path, query, compatible host, and byte-equal body,
+// including marked fields) in the immutable recorded set. When mockDb tracks
+// recorded-set generations, it consults the per-set exactSetSnapshot index
+// (O(1) on miss, targeted loads on hit) so changed outside writes never scan
+// the whole set per call.
 func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *req, live destination) []*models.Mock {
 	if mockDb == nil || input == nil || input.url == nil {
 		return nil
@@ -84,28 +154,122 @@ func findAllExactHTTPMatchesInRecordedSet(mockDb integrations.MockMemDb, input *
 	livePath := normalizeExactPath(input.url.Path)
 	liveQuery := input.url.Query()
 	var matches []*models.Mock
-	check := func(_ string, load func() (*models.Mock, error)) bool {
-		rm, err := load()
-		if err != nil || rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || rm.Spec.HTTPResp == nil {
-			return true
+	seenMatch := make(map[string]struct{}, 4)
+	consider := func(rm *models.Mock) {
+		if rm == nil || rm.Kind != models.HTTP || rm.Spec.HTTPReq == nil || rm.Spec.HTTPResp == nil {
+			return
+		}
+		if rm.Name != "" {
+			if _, dup := seenMatch[rm.Name]; dup {
+				return
+			}
 		}
 		if string(rm.Spec.HTTPReq.Method) != input.method {
-			return true
+			return
 		}
 		rmPath, okP := recordedURLPath(rm.Spec.HTTPReq.URL)
 		if !okP || normalizeExactPath(rmPath) != livePath {
-			return true
+			return
 		}
 		if outsideWriteHostTier(live, rm, true) > 1 {
-			return true
+			return
 		}
 		if !bytes.Equal(recordedBody(rm.Spec.HTTPReq), input.body) {
-			return true
+			return
 		}
 		if !recordedQueryEqual(rm.Spec.HTTPReq.URL, rm.Spec.HTTPReq.URLParams, liveQuery) {
-			return true
+			return
+		}
+		if rm.Name != "" {
+			seenMatch[rm.Name] = struct{}{}
 		}
 		matches = append(matches, rm)
+	}
+
+	routeKey := input.method + "\x00" + livePath
+	if _, snap, ok := (&HTTP{}).getOrBuildExactSetSnapshotForNoise(mockDb, strictNoise{}, ""); ok && snap != nil && snap.readErr == nil && (snap.coversDisk || snap.allRangeErr == nil) {
+		if _, needsFallback := snap.outsideExactFallbackRoutes[routeKey]; !needsFallback {
+			ck := outsideExactContentKey(input.method, livePath, liveQuery, input.body)
+			names := snap.byOutsideExactContent[ck]
+			if len(names) == 0 {
+				return nil
+			}
+			remaining := make(map[string]struct{}, len(names))
+			for _, name := range names {
+				if name != "" {
+					remaining[name] = struct{}{}
+				}
+			}
+			target := strings.Join(input.header.Values(amzTargetHeader), ",")
+			reqKeys := RequestKeysOf(input.method, input.url.Path, target, false)
+			if len(remaining) > 0 {
+				if set, okCC := integrations.ColdCacheReadPool(mockDb, models.HTTP, reqKeys); okCC && len(set.Candidates) > 0 {
+					set.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+						if _, want := remaining[c.Name]; !want {
+							return true
+						}
+						delete(remaining, c.Name)
+						if rm, loadErr := c.Load(); loadErr == nil {
+							consider(rm)
+						}
+						return len(remaining) > 0
+					})
+				}
+			}
+			if len(remaining) > 0 {
+				if r, okR := mockDb.(integrations.StagedRecordingReader); okR {
+					_ = r.RangeStagedRecordings(models.HTTP, reqKeys, func(rm *models.Mock) bool {
+						if rm == nil {
+							return true
+						}
+						if _, want := remaining[rm.Name]; !want {
+							return true
+						}
+						delete(remaining, rm.Name)
+						consider(rm)
+						return len(remaining) > 0
+					})
+				}
+			}
+			if len(remaining) > 0 {
+				whole, rErr := integrations.RangeRecordedSet(mockDb, models.HTTP, func(name string, load func() (*models.Mock, error)) bool {
+					if _, want := remaining[name]; !want {
+						return true
+					}
+					delete(remaining, name)
+					if rm, loadErr := load(); loadErr == nil {
+						consider(rm)
+					}
+					return len(remaining) > 0
+				})
+				if rErr == nil && !whole && len(remaining) > 0 {
+					_, _ = integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+						if _, want := remaining[name]; !want {
+							return true
+						}
+						delete(remaining, name)
+						if rm, loadErr := load(); loadErr == nil {
+							consider(rm)
+						}
+						return len(remaining) > 0
+					})
+				}
+			}
+			if len(matches) > 1 {
+				sort.SliceStable(matches, func(i, j int) bool {
+					return recordedBefore(matches[i], matches[j])
+				})
+			}
+			return matches
+		}
+	}
+
+	check := func(_ string, load func() (*models.Mock, error)) bool {
+		rm, err := load()
+		if err != nil {
+			return true
+		}
+		consider(rm)
 		return true
 	}
 	if okRec, errRec := integrations.RangeRecordedSet(mockDb, models.HTTP, check); errRec != nil || !okRec {
@@ -426,6 +590,12 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	}
 
 	var readableLoginGuard *outsideWriteReadableLoginGuard
+	ensureLoginGuard := func() *outsideWriteReadableLoginGuard {
+		if readableLoginGuard == nil {
+			readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, loginWallIdx, oneLoginTr)
+		}
+		return readableLoginGuard
+	}
 	passesRouteAndAuthWall := func(m *models.Mock) bool {
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
 			return false
@@ -457,15 +627,12 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
 			return false
 		}
-		if !outsideWriteTenantHeadersMatch(input, m, n) {
+		if !outsideWriteTenantHeadersMatch(input, m, n) && ensureLoginGuard().blocksDiffTenant(input, m, n) {
 			return false
 		}
 		lr, _ := outsideWriteLoginRank(input, m, n)
 		if lr >= 2 {
-			if readableLoginGuard == nil {
-				readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, loginWallIdx, oneLoginTr)
-			}
-			if readableLoginGuard.blocksDiffReadable(m) {
+			if ensureLoginGuard().blocksDiffReadable(m) {
 				return false
 			}
 		}
@@ -503,7 +670,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 			if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
 				continue
 			}
-			if !outsideWriteTenantHeadersMatch(input, m, n) {
+			if !outsideWriteTenantHeadersMatch(input, m, n) && ensureLoginGuard().blocksDiffTenant(input, m, n) {
 				continue
 			}
 			if h.cachedMockPerson(m) == livePerson {

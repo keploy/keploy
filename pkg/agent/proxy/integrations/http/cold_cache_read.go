@@ -535,20 +535,22 @@ type exactSetIndexSlot struct{}
 const maxExactDiskPathCache = 1024
 
 type exactSetSnapshot struct {
-	gen                      uint64
-	stageGen                 uint64
-	coversDisk               bool
-	byFP                     map[[32]byte][]string
-	byExactWithMarks         map[[32]byte][]string
-	fallbackWithMarksByRoute map[string][]string
-	byRoutePath              map[string]struct{}
-	residentNames            map[string]struct{}
-	rawFallbackPaths         map[string]struct{}
-	diskChecked              map[string]bool
-	diskByFP                 map[[32]byte][]string
-	diskFallback             map[string]struct{}
-	readErr                  error
-	allRangeErr              error
+	gen                        uint64
+	stageGen                   uint64
+	coversDisk                 bool
+	byFP                       map[[32]byte][]string
+	byExactWithMarks           map[[32]byte][]string
+	fallbackWithMarksByRoute   map[string][]string
+	byOutsideExactContent      map[[32]byte][]string
+	outsideExactFallbackRoutes map[string]struct{}
+	byRoutePath                map[string]struct{}
+	residentNames              map[string]struct{}
+	rawFallbackPaths           map[string]struct{}
+	diskChecked                map[string]bool
+	diskByFP                   map[[32]byte][]string
+	diskFallback               map[string]struct{}
+	readErr                    error
+	allRangeErr                error
 }
 
 type exactSetHolder struct {
@@ -759,10 +761,11 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 	}
 
 	built := &exactSetSnapshot{
-		gen:              recGen,
-		byFP:             make(map[[32]byte][]string),
-		byExactWithMarks: make(map[[32]byte][]string),
-		residentNames:    make(map[string]struct{}),
+		gen:                   recGen,
+		byFP:                  make(map[[32]byte][]string),
+		byExactWithMarks:      make(map[[32]byte][]string),
+		byOutsideExactContent: make(map[[32]byte][]string),
+		residentNames:         make(map[string]struct{}),
 	}
 	litN := literalStrictNoiseForRow139(n)
 	seen := make(map[string]struct{})
@@ -785,6 +788,20 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 				built.byRoutePath = make(map[string]struct{})
 			}
 			built.byRoutePath[string(m.Spec.HTTPReq.Method)+"\x00"+normalizeExactPath(rp)] = struct{}{}
+		}
+		if m.Spec.HTTPResp != nil || m.HasSpilledResponse() {
+			if rmPath, okP := recordedURLPath(m.Spec.HTTPReq.URL); okP {
+				normRMPath := normalizeExactPath(rmPath)
+				if m.Name == "" || nameMismatch {
+					if built.outsideExactFallbackRoutes == nil {
+						built.outsideExactFallbackRoutes = make(map[string]struct{})
+					}
+					built.outsideExactFallbackRoutes[string(m.Spec.HTTPReq.Method)+"\x00"+normRMPath] = struct{}{}
+				} else {
+					ck := outsideExactContentKeyFromMock(m, normRMPath)
+					built.byOutsideExactContent[ck] = append(built.byOutsideExactContent[ck], m.Name)
+				}
+			}
 		}
 		if isRow139LiteralRecording(m) && m.Name != "" && !nameMismatch {
 			if lfp, lRouteKey, lOK := recordedExactRequestFingerprintWithNoise(m, litN); lOK {

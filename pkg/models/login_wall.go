@@ -1485,6 +1485,66 @@ func (idx *LoginWallIndex) Evaluate(q LoginWallQuery) (refused bool, refusedHead
 	return true, refusedHeaders
 }
 
+// OpenTestOverlapsLiveLogin reports whether the open test's recorded window
+// overlaps another recorded test window AND a matched non-tenant, non-readable
+// different-user login header from LiveLower appears in the open or overlapping
+// window without being strictly sequential with the candidate's recorded login.
+// Unlike Evaluate, it does not fire concurrentLoginTimelines across
+// non-overlapping tests or background-vs-foreground timelines so the caller's
+// seen-live one-login-in-CI check can decide whether a second user is actually
+// present in this replay.
+func (idx *LoginWallIndex) OpenTestOverlapsLiveLogin(q LoginWallQuery) bool {
+	if idx == nil || !q.OwnedByOpenTest || q.OpenTest == "" || idx.sched == nil || len(q.LiveLower) == 0 || len(q.RecLower) == 0 {
+		return false
+	}
+	openIdx, ok := idx.sched.IndexOfTest(q.OpenTest)
+	if !ok || openIdx < 0 || openIdx >= len(idx.windowOverlaps) || len(idx.windowOverlaps[openIdx]) == 0 {
+		return false
+	}
+	keys := q.MatchedKeys
+	if keys == nil {
+		keys = idx.MatchingLiveHeaders(q.Host, q.LiveLower, q.IsNoise)
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	normHost := NormalizeLoginWallHost(q.Host)
+	for _, k := range keys {
+		if q.IsNoise != nil && q.IsNoise(k) {
+			continue
+		}
+		recRaw, ok := q.RecLower[k]
+		if !ok {
+			continue
+		}
+		liveRaw := q.LiveLower[k]
+		liveNorm := NormalizeLoginWallValue(k, liveRaw)
+		recNorm := NormalizeLoginWallValue(k, recRaw)
+		if liveNorm == "" || recNorm == "" || liveNorm == recNorm {
+			continue
+		}
+		if q.IsMaskedOrSameUser != nil && q.IsMaskedOrSameUser(k, recRaw, liveRaw) {
+			continue
+		}
+		if k == "cookie" && idx.SameCookieLogin(q.Host, liveRaw, recRaw) {
+			continue
+		}
+		if SameReadableLoginUser(k, recRaw, liveRaw) || BothWorkloadTokens(recRaw, liveRaw) {
+			continue
+		}
+		if HasDifferentReadableLoginUser(k, recRaw, liveRaw) || IsTenantWallHeader(k) {
+			continue
+		}
+		liveHash := sha256.Sum256([]byte(liveNorm))
+		recHash := sha256.Sum256([]byte(recNorm))
+		liveStats := idx.lookupStats(normHost, k, liveHash)
+		if idx.liveInOpenOrOverlappingWindow(openIdx, liveStats) && !idx.strictlySequential(normHost, k, liveHash, recHash) {
+			return true
+		}
+	}
+	return false
+}
+
 // concurrentLoginTimelines reports whether two recorded login values overlap in
 // time in a way that identifies concurrent sessions rather than a sequential
 // token renewal:

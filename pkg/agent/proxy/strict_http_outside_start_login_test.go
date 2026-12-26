@@ -102,7 +102,30 @@ func TestStrictHTTP_OutsideStartWriteUnderUnseenReadableCILogin(t *testing.T) {
 					}
 				})
 
-				t.Run("live_login_with_own_recording_on_host_refused/"+tc.name, func(t *testing.T) {
+				t.Run("live_login_with_own_recording_on_route_refused/"+tc.name, func(t *testing.T) {
+					mReg := makeDynHTTPMock("start-reg-"+tc.name, http.MethodPost, tc.host, "/v1/register",
+						"application/json", `{"node":"dev"}`, `{"ok":true,"node":"dev"}`, t0.Add(time.Second))
+					mReg.Spec.HTTPReq.Header["Authorization"] = tc.recAuth
+					mOwn := makeDynHTTPMock("own-ci-"+tc.name, http.MethodPost, tc.host, "/v1/register",
+						"application/json", `{"node":"ci-old"}`, `{"ok":true,"node":"ci"}`, t0.Add(2*time.Second))
+					mOwn.Spec.HTTPReq.Header["Authorization"] = tc.liveOwnRecAuth
+					mm := newStartMM(t, []*models.Mock{mReg, mOwn})
+					h := httpint.New(zap.NewNop())
+
+					// First call consumes ci's own recording on this route; a second
+					// call as ci must NEVER cross over onto dev's recording.
+					if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, tc.host, "/v1/register",
+						"application/json", `{"node":"ci-old"}`, map[string]string{"Authorization": tc.liveOwnRecAuth}); st != http.StatusOK || b != `{"ok":true,"node":"ci"}` {
+						t.Fatalf("%s own route call failed: %d %q", tc.name, st, b)
+					}
+					st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, tc.host, "/v1/register",
+						"application/json", `{"node":"ci-new"}`, map[string]string{"Authorization": tc.liveAuth})
+					if st == http.StatusOK && b == `{"ok":true,"node":"dev"}` {
+						t.Fatalf("%s login with its own recording on route must never receive dev's answer: got %d %q", tc.name, st, b)
+					}
+				})
+
+				t.Run("live_login_on_other_route_only_when_recorded_login_unseen/"+tc.name, func(t *testing.T) {
 					mReg := makeDynHTTPMock("start-reg-"+tc.name, http.MethodPost, tc.host, "/v1/register",
 						"application/json", `{"node":"dev"}`, `{"ok":true,"node":"dev"}`, t0.Add(time.Second))
 					mReg.Spec.HTTPReq.Header["Authorization"] = tc.recAuth
@@ -114,8 +137,8 @@ func TestStrictHTTP_OutsideStartWriteUnderUnseenReadableCILogin(t *testing.T) {
 
 					st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, tc.host, "/v1/register",
 						"application/json", `{"node":"ci"}`, map[string]string{"Authorization": tc.liveAuth})
-					if st != http.StatusBadGateway {
-						t.Fatalf("%s login with its own recording on host must be refused (502): got %d %q", tc.name, st, b)
+					if st != http.StatusOK || b != `{"ok":true,"node":"dev"}` {
+						t.Fatalf("%s login recorded only on another route while dev unseen must be answered (200): got %d %q", tc.name, st, b)
 					}
 				})
 

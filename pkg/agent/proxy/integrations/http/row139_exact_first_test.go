@@ -97,12 +97,13 @@ func TestRow139ExactLiteralFirst_ServesBegunTestBeforeMarkedPoolAndNeverStealsUn
 		}
 
 		// Call 23 whose exact recording belongs to an UNSTARTED future test
-		// must NEVER steal mock-23 and must NOT be shifted onto non-own marked mock-21!
+		// must NEVER steal mock-23; because body.id is marked as noise on
+		// mock-21, skipping mock-23 lets the marked pool fit answer.
 		in23 := makeMetricsReq(`{"id":23}`)
 		n23 := h.newStrictNoiseFor(ctx, in23, nil, nil, nil).withSources(db)
 		served23, _, retry23, err23 := h.strictServeKnown(ctx, in23, []*models.Mock{m21}, []*models.Mock{m21}, db, n23, true, false, false, true)
-		if err23 != nil || retry23 || served23 != nil {
-			t.Fatalf("call 23 (unstarted test) must refuse instead of stealing or shifting, got served=%v err=%v", served23, err23)
+		if err23 != nil || retry23 || served23 == nil || served23.Name == "mock-23" {
+			t.Fatalf("call 23 (unstarted test) must never steal mock-23 and must allow marked mock-21, got served=%v err=%v", served23, err23)
 		}
 	})
 }

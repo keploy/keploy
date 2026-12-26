@@ -1037,8 +1037,12 @@ func (h *HTTP) filterOwnUnusedUnseenLoginCI(
 		if hasTenantMismatch {
 			continue
 		}
-		// Never override an overlapping-window or concurrent-timeline wall
-		// refusal from idx when the live login is a known recorded login.
+		// Never override an overlapping-test-window wall refusal from idx when
+		// the live login is a known recorded login in the overlapping window.
+		// Non-overlapping background-vs-foreground or alternating-test timelines
+		// are left to the seen-live check below so single-login CI can serve
+		// the open test's unused own recording until the recorded login is
+		// actually observed live.
 		if idx != nil && len(matchedKeys) > 0 {
 			recLower := make(map[string]string, len(m.Spec.HTTPReq.Header))
 			for hk, rv := range m.Spec.HTTPReq.Header {
@@ -1048,7 +1052,7 @@ func (h *HTTP) filterOwnUnusedUnseenLoginCI(
 				isMaskedForMock := func(lk, recRaw, liveRaw string) bool {
 					return isRecordedHeaderMasked(m, recRaw) || isMaskedOrSame(lk, recRaw, liveRaw)
 				}
-				if refused, _ := idx.Evaluate(models.LoginWallQuery{
+				if idx.OpenTestOverlapsLiveLogin(models.LoginWallQuery{
 					Host:                  host,
 					OpenTest:              openTest,
 					OwnedByOpenTest:       true,
@@ -1058,7 +1062,7 @@ func (h *HTTP) filterOwnUnusedUnseenLoginCI(
 					IsNoise:               isNoise,
 					IsMaskedOrSameUser:    isMaskedForMock,
 					LiveInOpenTestInbound: liveInInbound,
-				}); refused {
+				}) {
 					continue
 				}
 			}

@@ -100,15 +100,16 @@ func appendUniqueMocksByName(base, extra []*models.Mock) []*models.Mock {
 }
 
 // outsideWritePoolHasPlainReceiptAnswer reports whether all recordings in pool
-// carry a plain receipt response (either a single pure 2xx receipt such as
-// 204/empty/"{}", or >=2 recordings whose responses are identical ignoring
-// receipt headers like Date/X-Request-Id).
+// can safely repeat once used up in outside-of-test second look: a single
+// recording on the route (no evidence of distinct per-call answers), or >=2
+// recordings whose responses are identical ignoring receipt headers like
+// Date/X-Request-Id.
 func outsideWritePoolHasPlainReceiptAnswer(pool []*models.Mock) bool {
 	if len(pool) == 0 {
 		return false
 	}
 	if len(pool) == 1 {
-		return pool[0] != nil && isHTTPPureReceiptResponse(pool[0].Spec.HTTPResp)
+		return pool[0] != nil && pool[0].Spec.HTTPResp != nil
 	}
 	ref := pool[0].Spec.HTTPResp
 	if ref == nil {

@@ -8128,13 +8128,15 @@ func outsideWriteLoginRank(input *req, m *models.Mock, n strictNoise) (rank int,
 }
 
 type outsideWriteReadableLoginGuard struct {
-	loginHost         string
-	liveH             map[string]string
-	liveHasOwnInCands bool
-	multiUserCands    bool
-	loginWallIdx      *models.LoginWallIndex
-	oneLoginTr        *oneLoginCITracker
-	isNoise           func(string) bool
+	loginHost               string
+	liveH                   map[string]string
+	liveHasOwnInCands       bool
+	multiUserCands          bool
+	liveHasOwnTenantInCands bool
+	multiTenantCands        bool
+	loginWallIdx            *models.LoginWallIndex
+	oneLoginTr              *oneLoginCITracker
+	isNoise                 func(string) bool
 }
 
 func (h *HTTP) newOutsideWriteReadableLoginGuard(
@@ -8167,10 +8169,11 @@ func (h *HTTP) newOutsideWriteReadableLoginGuard(
 		oneLoginTr:   oneLoginTr,
 		isNoise:      isNoise,
 	}
-	// Inspect route candidates once to detect whether the live login already
-	// has a matching recording here or whether multiple distinct readable
-	// logins were recorded on this route.
+	// Inspect route candidates once to detect whether the live login or tenant
+	// already has a matching recording on this route, or whether multiple
+	// distinct readable logins / tenants were recorded on this route.
 	seenByHdr := make(map[string]map[string]struct{}, 2)
+	seenTenantByHdr := make(map[string]map[string]struct{}, 2)
 	for _, cm := range cands {
 		if cm == nil || cm.Spec.HTTPReq == nil {
 			continue
@@ -8181,17 +8184,36 @@ func (h *HTTP) newOutsideWriteReadableLoginGuard(
 		if lr, _ := outsideWriteLoginRank(input, cm, n); lr == 0 {
 			g.liveHasOwnInCands = true
 		}
+		if outsideWriteTenantHeadersMatch(input, cm, n) {
+			g.liveHasOwnTenantInCands = true
+		}
 		var mockNC *util.NoiseChecker
 		if len(cm.Noise) > 0 {
 			mockNC = util.NewNoiseChecker(cm.Noise)
 		}
 		for hk, rv := range cm.Spec.HTTPReq.Header {
 			lk := strings.ToLower(hk)
-			if !isOutsideWriteCredentialHeader(lk) || isNoise(lk) {
+			if isNoise(lk) {
 				continue
 			}
 			rv = strings.TrimSpace(rv)
 			if rv == "" || authid.IsMasked(rv) {
+				continue
+			}
+			if isOutsideWriteTenantOrUserHeader(lk) {
+				norm := models.NormalizeLoginWallValue(lk, rv)
+				if norm == "" {
+					norm = rv
+				}
+				if seenTenantByHdr[lk] == nil {
+					seenTenantByHdr[lk] = make(map[string]struct{}, 2)
+				}
+				seenTenantByHdr[lk][norm] = struct{}{}
+				if len(seenTenantByHdr[lk]) >= 2 {
+					g.multiTenantCands = true
+				}
+			}
+			if !isOutsideWriteCredentialHeader(lk) {
 				continue
 			}
 			ident := ""
@@ -8217,10 +8239,10 @@ func (h *HTTP) newOutsideWriteReadableLoginGuard(
 
 // blocksDiffReadable reports whether an outside-of-test changed write whose
 // readable login differs from candidate m (outsideWriteLoginRank >= 2) must be
-// refused. An unseen CI login on a single-login route is permitted (ranked
-// below same-login candidates with a notice); any login that has a recording
-// of its own on this host, any multi-user route, or any call after the
-// recorded login was already seen live in this replay stays refused.
+// refused. An unseen CI login (or a login recorded only on a different route)
+// on a single-login route is permitted until the recorded login is seen live;
+// any login with a recording of its own on this route, any multi-user route,
+// or any call after the recorded login was already seen live stays refused.
 func (g *outsideWriteReadableLoginGuard) blocksDiffReadable(m *models.Mock) bool {
 	if g == nil || m == nil || m.Spec.HTTPReq == nil {
 		return true
@@ -8228,26 +8250,49 @@ func (g *outsideWriteReadableLoginGuard) blocksDiffReadable(m *models.Mock) bool
 	if g.liveHasOwnInCands || g.multiUserCands {
 		return true
 	}
-	recHost := recordedDestination(m).host
-	if g.loginWallIdx != nil {
-		for lk, lv := range g.liveH {
-			if !isOutsideWriteCredentialHeader(lk) || g.isNoise(lk) {
-				continue
-			}
-			if g.loginWallIdx.HasReadableUser(g.loginHost, lk, lv) {
-				return true
-			}
-			if recHost != "" && recHost != g.loginHost && g.loginWallIdx.HasReadableUser(recHost, lk, lv) {
-				return true
-			}
-			if norm := models.NormalizeLoginWallValue(lk, lv); norm != "" {
-				if g.loginWallIdx.HasValue(g.loginHost, lk, norm) {
-					return true
-				}
-				if recHost != "" && recHost != g.loginHost && g.loginWallIdx.HasValue(recHost, lk, norm) {
-					return true
-				}
-			}
+	if g.oneLoginTr != nil && g.oneLoginTr.hasSeenRecordedLoginLive(g.loginHost, g.liveH, m, g.loginWallIdx, g.isNoise) {
+		return true
+	}
+	return false
+}
+
+// blocksDiffTenant reports whether an outside-of-test changed write whose
+// tenant/org/account header differs from candidate m must be refused. A single
+// renamed CI tenant header on a single-tenant route is permitted while the
+// recorded tenant has never been seen live and the live tenant has no
+// recording of its own on this route; missing/extra tenant keys, multi-tenant
+// routes, and any call after the recorded tenant was seen live stay refused.
+func (g *outsideWriteReadableLoginGuard) blocksDiffTenant(input *req, m *models.Mock, n strictNoise) bool {
+	if outsideWriteTenantHeadersMatch(input, m, n) {
+		return false
+	}
+	if g == nil || input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return true
+	}
+	if g.liveHasOwnTenantInCands || g.multiTenantCands {
+		return true
+	}
+	recKeys := make(map[string]struct{}, 2)
+	for hk := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if !isOutsideWriteTenantOrUserHeader(lk) || g.isNoise(lk) {
+			continue
+		}
+		recKeys[lk] = struct{}{}
+	}
+	liveKeys := make(map[string]struct{}, 2)
+	for lk := range g.liveH {
+		if !isOutsideWriteTenantOrUserHeader(lk) || g.isNoise(lk) {
+			continue
+		}
+		liveKeys[lk] = struct{}{}
+	}
+	if len(recKeys) == 0 || len(recKeys) != len(liveKeys) {
+		return true
+	}
+	for lk := range recKeys {
+		if _, ok := liveKeys[lk]; !ok {
+			return true
 		}
 	}
 	if g.oneLoginTr != nil && g.oneLoginTr.hasSeenRecordedLoginLive(g.loginHost, g.liveH, m, g.loginWallIdx, g.isNoise) {
@@ -8403,6 +8448,13 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
 	livePersonKnownInCands := false
+	var readableLoginGuard *outsideWriteReadableLoginGuard
+	ensureLoginGuard := func() *outsideWriteReadableLoginGuard {
+		if readableLoginGuard == nil {
+			readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, nil, nil)
+		}
+		return readableLoginGuard
+	}
 	var structEligible []*models.Mock
 	for _, m := range cands {
 		if m == nil || m.Spec.HTTPReq == nil {
@@ -8414,7 +8466,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
 			continue
 		}
-		if !outsideWriteTenantHeadersMatch(input, m, n) {
+		if !outsideWriteTenantHeadersMatch(input, m, n) && ensureLoginGuard().blocksDiffTenant(input, m, n) {
 			continue
 		}
 		structEligible = append(structEligible, m)
@@ -8462,7 +8514,6 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		diffCount    int
 		noticeFields []string
 	}
-	var readableLoginGuard *outsideWriteReadableLoginGuard
 	eligible := make([]candRank, 0, len(cands))
 	for _, m := range cands {
 		if m == nil {
@@ -8481,15 +8532,12 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		if ht < 0 {
 			continue
 		}
-		if !outsideWriteTenantHeadersMatch(input, m, n) {
+		if !outsideWriteTenantHeadersMatch(input, m, n) && ensureLoginGuard().blocksDiffTenant(input, m, n) {
 			continue
 		}
 		lr, changedLogins := outsideWriteLoginRank(input, m, n)
 		if lr >= 2 {
-			if readableLoginGuard == nil {
-				readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, nil, nil)
-			}
-			if readableLoginGuard.blocksDiffReadable(m) {
+			if ensureLoginGuard().blocksDiffReadable(m) {
 				continue
 			}
 		}
@@ -9088,6 +9136,13 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	liveLoginKnownInCands := anyFitHasExactLogin(cands, liveH)
 	livePerson := models.RequestPersonIdentity(liveH, string(input.body))
 	livePersonKnownInCands := false
+	var readableLoginGuard *outsideWriteReadableLoginGuard
+	ensureLoginGuard := func() *outsideWriteReadableLoginGuard {
+		if readableLoginGuard == nil {
+			readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, nil, nil)
+		}
+		return readableLoginGuard
+	}
 	if livePerson != "" {
 		for _, m := range cands {
 			if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
@@ -9102,7 +9157,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			if outsideWriteHostTier(live, m, liveHostKnown) < 0 {
 				continue
 			}
-			if !outsideWriteTenantHeadersMatch(input, m, n) {
+			if !outsideWriteTenantHeadersMatch(input, m, n) && ensureLoginGuard().blocksDiffTenant(input, m, n) {
 				continue
 			}
 			if h.cachedMockPerson(m) == livePerson {
@@ -9121,7 +9176,6 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		workloadRank int
 		loginOnly    bool
 	}
-	var readableLoginGuard *outsideWriteReadableLoginGuard
 	fitting := make([]fitEntry, 0, len(cands))
 	for _, m := range cands {
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
@@ -9137,15 +9191,12 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if ht < 0 {
 			continue
 		}
-		if !outsideWriteTenantHeadersMatch(input, m, n) {
+		if !outsideWriteTenantHeadersMatch(input, m, n) && ensureLoginGuard().blocksDiffTenant(input, m, n) {
 			continue
 		}
 		lr, _ := outsideWriteLoginRank(input, m, n)
 		if lr >= 2 {
-			if readableLoginGuard == nil {
-				readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, nil, nil)
-			}
-			if readableLoginGuard.blocksDiffReadable(m) {
+			if ensureLoginGuard().blocksDiffReadable(m) {
 				continue
 			}
 		}
