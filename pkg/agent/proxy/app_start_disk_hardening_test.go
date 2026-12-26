@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -1041,15 +1042,15 @@ func TestRangeRecordedSetByKeys_AndAppStart_EpochDriftAndCompleteSet(t *testing.
 	mm.SetMocksWithWindow(nil, []*models.Mock{gapMock}, models.BaseTime, t0.Add(time.Hour))
 	mm.ServeExactPool(models.PoolKeyNone, []string{"gap-1"})
 
-	// Open Test 1: RangeAppStartByKeys must report usedIndex=false (not at app
+	// Open Test 1: RangeAppStartByKeys must report ErrNotAtAppStart (not at app
 	// start), while RangeRecordedSetByKeys must visit ALL 3 recordings (t1-own,
 	// gap-1, t2-later) and report usedIndex=true.
 	mm.ServeExactTest("T1", []*models.Mock{t1Own})
 	appUsed, appErr := integrations.RangeAppStartByKeys(mm, models.GENERIC, []string{"GET k1"}, func(string, func() (*models.Mock, error)) bool {
 		return true
 	})
-	if appErr != nil || appUsed {
-		t.Fatalf("RangeAppStartByKeys inside open test: got (used=%v, err=%v), want (false, nil)", appUsed, appErr)
+	if appUsed || !errors.Is(appErr, integrations.ErrNotAtAppStart) {
+		t.Fatalf("RangeAppStartByKeys inside open test: got (used=%v, err=%v), want (false, ErrNotAtAppStart)", appUsed, appErr)
 	}
 
 	var got []string
@@ -1098,5 +1099,351 @@ func TestRangeRecordedSetByKeys_AndAppStart_EpochDriftAndCompleteSet(t *testing.
 	})
 	if appDriftErr != nil || appDriftUsed {
 		t.Fatalf("RangeAppStartByKeys after epoch drift: got (used=%v, err=%v), want (false, nil)", appDriftUsed, appDriftErr)
+	}
+}
+
+// TestRangeRecordedSetByKeys_5000OwnCallsLinearVsUnkeyed proves that inside an
+// open test with 5,000 own calls, 5,000 RangeRecordedSetByKeys lookups stay
+// O(1) per lookup (never scanning v.owned per call) for BOTH disk-backed
+// (allOnDisk=true: zero view key index built, live copies resolved via
+// lookupLiveMockByName) AND non-disk/view-only (!allOnDisk: per-view key index
+// built once via sync.Once), alongside the unkeyed RangeRecordedSet baseline.
+func TestRangeRecordedSetByKeys_5000OwnCallsLinearVsUnkeyed(t *testing.T) {
+	t.Cleanup(models.RegisterRequestKeys(models.GENERIC, func(m *models.Mock) []string {
+		if m != nil && len(m.Spec.GenericRequests) > 0 && len(m.Spec.GenericRequests[0].Message) > 0 {
+			return []string{m.Spec.GenericRequests[0].Message[0].Data}
+		}
+		return nil
+	}))
+	diskListed(t, models.GENERIC)
+
+	const numOwn = 5_000
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	owned := make([]*models.Mock, numOwn)
+	for i := 0; i < numOwn; i++ {
+		mk := makeDiskGenericMock(
+			fmt.Sprintf("own-%05d", i),
+			fmt.Sprintf("GET /api/v1/item/%05d", i),
+			fmt.Sprintf(`{"id":%d}`, i),
+			t0.Add(time.Duration(i)*time.Millisecond),
+		)
+		mk.TestModeInfo.Lifetime = models.LifetimePerTest
+		owned[i] = mk
+	}
+
+	t.Run("disk_backed_allOnDisk", func(t *testing.T) {
+		disk, err := NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks: %v", err)
+		}
+		defer func() { _ = disk.Close() }()
+		for _, mk := range owned {
+			if err := disk.Add(mk); err != nil {
+				t.Fatalf("disk.Add: %v", err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			return disk.RangeKeysAppStartTimed(kind, keys, false, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+				return visit(name, load)
+			})
+		}, true)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("T-5k", owned)
+
+		keyedStart := time.Now()
+		for i := 0; i < numOwn; i++ {
+			wantName := owned[i].Name
+			key := fmt.Sprintf("GET /api/v1/item/%05d", i)
+			found := ""
+			used, rerr := integrations.RangeRecordedSetByKeys(mm, models.GENERIC, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
+				mk, lerr := load()
+				if lerr != nil || mk == nil {
+					t.Fatalf("load(%s): %v", name, lerr)
+				}
+				found = mk.Name
+				return false
+			})
+			if rerr != nil || !used || found != wantName {
+				t.Fatalf("lookup %d: used=%v err=%v found=%q want=%q", i, used, rerr, found, wantName)
+			}
+		}
+		keyedElapsed := time.Since(keyedStart)
+
+		// Compare against a 20-call sample of unkeyed RangeRecordedSet (extrapolated to 5,000).
+		const sampleN = 20
+		unkeyedStart := time.Now()
+		for i := 0; i < sampleN; i++ {
+			wantName := owned[numOwn-1-i].Name
+			found := ""
+			whole, rerr := integrations.RangeRecordedSet(mm, models.GENERIC, func(name string, load func() (*models.Mock, error)) bool {
+				if name != wantName {
+					return true
+				}
+				mk, lerr := load()
+				if lerr != nil || mk == nil {
+					t.Fatalf("unkeyed load(%s): %v", name, lerr)
+				}
+				found = mk.Name
+				return false
+			})
+			if rerr != nil || !whole || found != wantName {
+				t.Fatalf("unkeyed sample %d: whole=%v err=%v found=%q", i, whole, rerr, found)
+			}
+		}
+		unkeyedSampleElapsed := time.Since(unkeyedStart)
+		unkeyedEst5000 := unkeyedSampleElapsed * (numOwn / sampleN)
+
+		// Confirm allOnDisk=true built ZERO ownedKeyByKind on exactView.
+		if v := mm.exact.view.Load(); v != nil && v.ownedKeyByKind != nil {
+			t.Fatalf("expected allOnDisk=true to build no view ownedKeyByKind index")
+		}
+		t.Logf("5000 own calls (allOnDisk=true): 5000 keyed=%v vs unkeyed_est_5000=%v (sample20=%v)",
+			keyedElapsed, unkeyedEst5000, unkeyedSampleElapsed)
+	})
+
+	t.Run("view_only_not_on_disk_indexed_once", func(t *testing.T) {
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		// Empty source with allOnDisk=false: all 5,000 own recordings live ONLY in v.owned.
+		mm.SetAppStartRecordingSource(func(models.Kind, []string, func(string, func() (*models.Mock, error)) bool) error {
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("T-5k-view-only", owned)
+
+		keyedStart := time.Now()
+		for i := 0; i < numOwn; i++ {
+			wantName := owned[i].Name
+			key := fmt.Sprintf("GET /api/v1/item/%05d", i)
+			found := ""
+			used, rerr := integrations.RangeRecordedSetByKeys(mm, models.GENERIC, []string{key}, func(name string, load func() (*models.Mock, error)) bool {
+				mk, lerr := load()
+				if lerr != nil || mk == nil {
+					t.Fatalf("load(%s): %v", name, lerr)
+				}
+				found = mk.Name
+				return false
+			})
+			if rerr != nil || !used || found != wantName {
+				t.Fatalf("view-only lookup %d: used=%v err=%v found=%q want=%q", i, used, rerr, found, wantName)
+			}
+		}
+		keyedElapsed := time.Since(keyedStart)
+		if v := mm.exact.view.Load(); v == nil || v.ownedKeyByKind == nil || v.ownedKeyByKind[models.GENERIC] == nil {
+			t.Fatalf("expected !allOnDisk to build per-view ownedKeyByKind once")
+		}
+		t.Logf("5000 own calls (view-only, !allOnDisk): 5000 keyed=%v", keyedElapsed)
+	})
+}
+
+type claimThenDriftWrapper struct {
+	*MockManager
+	drifted bool
+}
+
+func (w *claimThenDriftWrapper) RangeAppStartByKeys(_ integrations.MockMemDb, kind models.Kind, keys []string, visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
+	return w.MockManager.rangeAppStartByKeys(kind, keys, visit)
+}
+func (w *claimThenDriftWrapper) RangeRecordedSet(kind models.Kind, visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
+	return w.MockManager.RangeRecordedSet(kind, visit)
+}
+func (w *claimThenDriftWrapper) ClaimAppStartDiskMock(mk *models.Mock, unusedOnly bool) (claimed, firstUse, refused bool) {
+	claimed, firstUse, refused = w.MockManager.ClaimAppStartDiskMock(mk, unusedOnly)
+	if claimed && !w.drifted {
+		w.drifted = true
+		// Advance stagingEpoch right after r1 is claimed so RangeAppStartByKeys's
+		// post-walk drift check returns usedIndex=false.
+		w.MockManager.stagingEpoch.Add(1)
+	}
+	return claimed, firstUse, refused
+}
+
+// TestFindExactAppStartDiskMock_NoFallbackWalkAfterClaimedHitOnEpochDrift
+// proves that when stagingEpoch advances right after a write recording r1 is
+// claimed, FindExactAppStartDiskMock returns r1 directly and NEVER runs a
+// fallback RangeRecordedSet walk that could claim a second recording r2.
+func TestFindExactAppStartDiskMock_NoFallbackWalkAfterClaimedHitOnEpochDrift(t *testing.T) {
+	t.Cleanup(models.RegisterRequestKeys(models.GENERIC, func(m *models.Mock) []string {
+		if m != nil && len(m.Spec.GenericRequests) > 0 && len(m.Spec.GenericRequests[0].Message) > 0 {
+			return []string{m.Spec.GenericRequests[0].Message[0].Data}
+		}
+		return nil
+	}))
+	diskListed(t, models.GENERIC)
+
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	r1 := makeDiskGenericMock("write-r1", "POST /api/init", `{"n":1}`, t0)
+	r1.TestModeInfo.Lifetime = models.LifetimeSession
+	r2 := makeDiskGenericMock("write-r2", "POST /api/init", `{"n":2}`, t0.Add(time.Second))
+	r2.TestModeInfo.Lifetime = models.LifetimeSession
+
+	disk, err := NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewDiskMocks: %v", err)
+	}
+	defer func() { _ = disk.Close() }()
+	for _, mk := range []*models.Mock{r1, r2} {
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("disk.Add(%s): %v", mk.Name, err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	var unkeyedWalks int
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+	mm.SetRecordedOfKind(func(kind models.Kind, visit func(string, func() (*models.Mock, error)) bool) error {
+		unkeyedWalks++
+		return disk.RangeKind(kind, visit)
+	})
+	mm.SetAppStartRecordingSource(disk.RangeKeys)
+	mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return disk.RangeKeysAppStartTimed(kind, keys, false, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+			return visit(name, load)
+		})
+	}, true)
+	mm.SetMocksWithWindow(nil, []*models.Mock{r1, r2}, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{"write-r1", "write-r2"})
+
+	wrap := &claimThenDriftWrapper{MockManager: mm}
+	hit, ferr := integrations.FindExactAppStartDiskMock(wrap, integrations.AppStartDiskLookup{
+		Kind:   models.GENERIC,
+		Keys:   []string{"POST /api/init"},
+		IsRead: false,
+		Equal:  func(*models.Mock) bool { return true },
+	})
+	if ferr != nil {
+		t.Fatalf("FindExactAppStartDiskMock: %v", ferr)
+	}
+	if hit == nil || hit.Name != "write-r1" {
+		t.Fatalf("got hit=%v, want write-r1", hit)
+	}
+	if !wrap.drifted {
+		t.Fatal("expected epoch drift to fire right after claim")
+	}
+	if unkeyedWalks != 0 {
+		t.Fatalf("expected 0 unkeyed fallback walks after claimedHit, got %d", unkeyedWalks)
+	}
+	if mm.MockSpent("write-r2") {
+		t.Fatalf("write-r2 must NOT be claimed when write-r1 was already claimed before epoch drift")
+	}
+}
+
+// lateStartupWrapper simulates a call marked before test 1 (BeforeFirstTest ==
+// true, OutsideTestView == true) whose RangeAppStartByKeys runs right after
+// test 1's view is installed on the underlying MockManager.
+type lateStartupWrapper struct {
+	*MockManager
+	bootRound integrations.CallRound
+}
+
+func (l *lateStartupWrapper) OutsideTestView() bool { return true }
+func (l *lateStartupWrapper) MarkCallRound() integrations.CallRound {
+	return l.bootRound
+}
+func (l *lateStartupWrapper) RangeAppStartByKeys(_ integrations.MockMemDb, kind models.Kind, keys []string, visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
+	return l.MockManager.rangeAppStartByKeys(kind, keys, visit)
+}
+func (l *lateStartupWrapper) RangeRecordedSet(kind models.Kind, visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
+	return l.MockManager.RangeRecordedSet(kind, visit)
+}
+
+// TestFindExactAppStartDiskMock_LateStartupCallReturnsNilWithNoWalkOrWarning
+// proves that a late start-up call (marked before test 1, looked up after test
+// 1's view is installed) returns (nil, nil) directly with zero unkeyed
+// RangeRecordedSet decodes and zero warnings.
+func TestFindExactAppStartDiskMock_LateStartupCallReturnsNilWithNoWalkOrWarning(t *testing.T) {
+	t.Cleanup(models.RegisterRequestKeys(models.GENERIC, func(m *models.Mock) []string {
+		if m != nil && len(m.Spec.GenericRequests) > 0 && len(m.Spec.GenericRequests[0].Message) > 0 {
+			return []string{m.Spec.GenericRequests[0].Message[0].Data}
+		}
+		return nil
+	}))
+	diskListed(t, models.GENERIC)
+
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	bootMock := makeDiskGenericMock("boot-1", "GET /api/boot", `{"ok":true}`, t0)
+	bootMock.TestModeInfo.Lifetime = models.LifetimeSession
+	ownMock := makeDiskGenericMock("t1-own", "GET /api/t1", `{"t":1}`, t0.Add(10*time.Second))
+	ownMock.TestModeInfo.Lifetime = models.LifetimePerTest
+
+	disk, err := NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewDiskMocks: %v", err)
+	}
+	defer func() { _ = disk.Close() }()
+	for _, mk := range []*models.Mock{bootMock, ownMock} {
+		if err := disk.Add(mk); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	var unkeyedWalks int
+	core, logs := observer.New(zap.WarnLevel)
+	logger := zap.New(core)
+
+	mm := NewMockManager(nil, nil, logger)
+	defer mm.Close()
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(t0.Add(5 * time.Second))
+	mm.SetRecordedOfKind(func(kind models.Kind, visit func(string, func() (*models.Mock, error)) bool) error {
+		unkeyedWalks++
+		return disk.RangeKind(kind, visit)
+	})
+	mm.SetAppStartRecordingSource(disk.RangeKeys)
+	mm.SetAppStartDiskSource(func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return disk.RangeKeysAppStartTimed(kind, keys, false, isResident, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+			return visit(name, load)
+		})
+	}, true)
+	mm.SetMocksWithWindow(nil, []*models.Mock{bootMock}, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{"boot-1"})
+	// Capture the call round while still at app start, then open Test 1 before
+	// the lookup executes.
+	bootRound := mm.MarkCallRound()
+	mm.ServeExactTest("T1", []*models.Mock{ownMock})
+
+	hit, ferr := integrations.FindExactAppStartDiskMock(&lateStartupWrapper{MockManager: mm, bootRound: bootRound}, integrations.AppStartDiskLookup{
+		Kind:   models.GENERIC,
+		Keys:   []string{"GET /api/boot"},
+		IsRead: true,
+		Logger: logger,
+		Equal:  func(*models.Mock) bool { return true },
+	})
+	if ferr != nil || hit != nil {
+		t.Fatalf("late start-up call: got (%v, %v), want (nil, nil)", hit, ferr)
+	}
+	if unkeyedWalks != 0 {
+		t.Fatalf("late start-up call ran %d unkeyed RangeRecordedSet walks, want 0", unkeyedWalks)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("late start-up call emitted %d warnings, want 0: %v", logs.Len(), logs.All())
 	}
 }

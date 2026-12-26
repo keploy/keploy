@@ -151,6 +151,11 @@ type exactView struct {
 	owned   []*models.Mock
 	index   map[string]int
 	session []bool
+	// ownedKeyOnce lazily builds ownedKeyByKind at most once per exactView
+	// when RangeRecordedSetByKeys runs with !allOnDisk (for recordings present
+	// only in v.owned and neither on disk nor in agent memory).
+	ownedKeyOnce   sync.Once
+	ownedKeyByKind map[models.Kind]*appStartResidentKindIndex
 	// trailing are, on a pool view (or preSendPool), the ended test's unused
 	// eligible recordings, kept strictly separate from owned (ahead) so
 	// OutsideTestPool's ahead and GetFilteredMocks never expose them to

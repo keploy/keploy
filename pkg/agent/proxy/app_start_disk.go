@@ -111,11 +111,17 @@ func (m *MockManager) residentIndexForKind(kind models.Kind, epoch, setGen uint6
 	if idx := cache.byKind[kind]; idx != nil {
 		return idx
 	}
+	idx := buildAppStartResidentKindIndex(staged)
+	cache.byKind[kind] = idx
+	return idx
+}
+
+func buildAppStartResidentKindIndex(mocks []*models.Mock) *appStartResidentKindIndex {
 	idx := &appStartResidentKindIndex{
-		single: make(map[string]*models.Mock, len(staged)),
+		single: make(map[string]*models.Mock, len(mocks)),
 	}
-	seenName := make(map[string]struct{}, len(staged))
-	for _, mk := range staged {
+	seenName := make(map[string]struct{}, len(mocks))
+	for _, mk := range mocks {
 		if mk == nil || mk.Name == "" {
 			continue
 		}
@@ -171,8 +177,61 @@ func (m *MockManager) residentIndexForKind(kind models.Kind, epoch, setGen uint6
 			idx.keyless = append(idx.keyless, mk)
 		}
 	}
-	cache.byKind[kind] = idx
 	return idx
+}
+
+// ownedKeyIndex returns the per-view key index for kind, built at most once
+// per exactView. Only consulted when !allOnDisk so own recordings that live
+// neither on disk nor in agent memory resolve in O(1) without scanning v.owned
+// on every call.
+func (v *exactView) ownedKeyIndex(kind models.Kind) *appStartResidentKindIndex {
+	if v == nil || len(v.owned) == 0 {
+		return nil
+	}
+	v.ownedKeyOnce.Do(func() {
+		byKind := make(map[models.Kind][]*models.Mock)
+		for _, mk := range v.owned {
+			if mk != nil && mk.Name != "" && models.HasRequestKeys(mk.Kind) {
+				byKind[mk.Kind] = append(byKind[mk.Kind], mk)
+			}
+		}
+		if len(byKind) == 0 {
+			return
+		}
+		idx := make(map[models.Kind]*appStartResidentKindIndex, len(byKind))
+		for k, mocks := range byKind {
+			idx[k] = buildAppStartResidentKindIndex(mocks)
+		}
+		v.ownedKeyByKind = idx
+	})
+	if v.ownedKeyByKind == nil {
+		return nil
+	}
+	return v.ownedKeyByKind[kind]
+}
+
+func appendMatchingFromResidentIndex(idx *appStartResidentKindIndex, cleanKeys []string, wantKeyless bool, add func(*models.Mock)) {
+	if idx == nil {
+		return
+	}
+	for _, k := range cleanKeys {
+		if idx.multi != nil {
+			if list, ok := idx.multi[k]; ok {
+				for _, mk := range list {
+					add(mk)
+				}
+				continue
+			}
+		}
+		if mk := idx.single[k]; mk != nil {
+			add(mk)
+		}
+	}
+	if wantKeyless && len(idx.keyless) > 0 {
+		for _, mk := range idx.keyless {
+			add(mk)
+		}
+	}
 }
 
 func appStartMockOrderCmp(a, b *models.Mock) int {
@@ -216,28 +275,6 @@ func cleanAppStartKeys(keys []string) (cleanKeys []string, wantKeyless bool) {
 		cleanKeys = append(cleanKeys, k)
 	}
 	return cleanKeys, wantKeyless
-}
-
-// mockMatchesAppStartKeys reports whether mk matches any of cleanKeys or
-// wantKeyless under models.RequestKeys(mk).
-func mockMatchesAppStartKeys(mk *models.Mock, cleanKeys []string, wantKeyless bool) bool {
-	if mk == nil {
-		return false
-	}
-	ks := models.RequestKeys(mk)
-	hasKey := false
-	for _, rk := range ks {
-		if rk == "" {
-			continue
-		}
-		hasKey = true
-		for _, want := range cleanKeys {
-			if rk == want {
-				return true
-			}
-		}
-	}
-	return !hasKey && wantKeyless
 }
 
 // lookupLiveMockByName resolves a live copy of (name, kind) from the open
@@ -334,35 +371,14 @@ func (m *MockManager) rangeRecordedSetByKeys(kind models.Kind, keys []string, vi
 		residentByName[mk.Name] = mk
 		residentMatching = append(residentMatching, mk)
 	}
-	if v != nil && len(v.owned) > 0 {
-		for _, mk := range v.owned {
-			if mk != nil && mk.Kind == kind && mockMatchesAppStartKeys(mk, cleanKeys, wantKeyless) {
-				addResidentOne(mk)
-			}
-		}
-	}
 	if !allOnDisk {
+		if v != nil && len(v.owned) > 0 {
+			appendMatchingFromResidentIndex(v.ownedKeyIndex(kind), cleanKeys, wantKeyless, addResidentOne)
+		}
 		if resIdx == nil {
 			resIdx = m.residentIndexForKind(kind, epoch, setGen, staged)
 		}
-		for _, k := range cleanKeys {
-			if resIdx.multi != nil {
-				if list, ok := resIdx.multi[k]; ok {
-					for _, mk := range list {
-						addResidentOne(mk)
-					}
-					continue
-				}
-			}
-			if mk := resIdx.single[k]; mk != nil {
-				addResidentOne(mk)
-			}
-		}
-		if wantKeyless && len(resIdx.keyless) > 0 {
-			for _, mk := range resIdx.keyless {
-				addResidentOne(mk)
-			}
-		}
+		appendMatchingFromResidentIndex(resIdx, cleanKeys, wantKeyless, addResidentOne)
 	}
 	if len(residentMatching) > 1 {
 		slices.SortFunc(residentMatching, appStartMockOrderCmp)
@@ -476,7 +492,10 @@ func (m *MockManager) rangeAppStartByKeys(kind models.Kind, keys []string, visit
 		}
 	}
 	m.swapMu.RUnlock()
-	if (src == nil && diskSrc == nil) || (v != nil && !v.atAppStart) {
+	if v != nil && !v.atAppStart {
+		return false, integrations.ErrNotAtAppStart
+	}
+	if src == nil && diskSrc == nil {
 		return false, nil
 	}
 	if m.closed.Load() || m.stagingEpoch.Load() != epoch || m.recordedSetGen.Load() != setGen {
