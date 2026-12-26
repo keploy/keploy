@@ -1230,7 +1230,7 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 		if allowUnpinnedZonePin && opts.ClockZonePin != nil {
 			return matchOutsideNaiveClockZoneUnpinned(rWall, lWall, recordedAt, now, fieldKey, opts.ClockZonePin, opts.AppZone, outsideClockTimeTolerance)
 		}
-		if opts.AppZone == nil {
+		if appZoneOffsetUnchanged(opts.AppZone, recordedAt, now) {
 			return matchNaiveDSTTransitionRelative(rWall, lWall, recordedAt, now, outsideClockTimeTolerance, fieldKey)
 		}
 	}

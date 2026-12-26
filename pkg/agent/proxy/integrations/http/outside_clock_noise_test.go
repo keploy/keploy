@@ -902,3 +902,300 @@ func TestHTTPOutsideClockDoor_EurekaLastDirtyTimestampQueryServed(t *testing.T) 
 		t.Fatal("expected Eureka heartbeat PUT with differing lastDirtyTimestamp query param to be served")
 	}
 }
+
+func TestHTTPOutsideClockDoor_UTCProcZoneInCodeNYDSTFallback(t *testing.T) {
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("LoadLocation(America/New_York): %v", err)
+	}
+	recAt := time.Date(2026, 10, 20, 13, 0, 7, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 9, 0, time.UTC)
+	const pollURL = "http://svc.internal:8080/poll"
+	const leaseURL = "http://svc.internal:8080/lease"
+
+	runCase := func(targetURL, contentType, recBody, liveBody string, recT, liveT time.Time, loc *time.Location, locName string) bool {
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    "dst-outside-mock",
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recT,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    targetURL,
+					Header: map[string]string{
+						"Host":         "svc.internal:8080",
+						"Content-Type": contentType,
+					},
+					Body: recBody,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       `{"ok":true}`,
+				},
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime: models.LifetimeSession,
+			},
+		}
+		db := &outsideClockNoiseTestDb{
+			hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+				bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
+				appClock:                liveT,
+			},
+			sessionMocks: []*models.Mock{m},
+			openTest:     "test-1",
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		in := mkHourlyPerfReq("POST", targetURL, map[string]string{
+			"Host":         "svc.internal:8080",
+			"Content-Type": contentType,
+		}, liveBody)
+		ctx := context.Background()
+		if loc != nil {
+			ctx = learn.WithProcZone(ctx, learn.ProcZone{Loc: loc, Name: locName})
+		}
+		ok, matched, _, err := h.matchOf(ctx, in, db, db, nil, nil, nil, false, false, false, false, false)
+		if err != nil {
+			t.Fatalf("matchOf returned error: %v", err)
+		}
+		return ok && matched != nil
+	}
+
+	t.Run("form_body_since_limit_with_utc_proc_zone_served", func(t *testing.T) {
+		if !runCase(
+			pollURL, "application/x-www-form-urlencoded",
+			"since=2026-10-20T09%3A00%3A07&limit=50",
+			"since=2026-12-24T09%3A00%3A09&limit=50",
+			recAt, now, time.UTC, "UTC",
+		) {
+			t.Fatal("expected form body since+limit across NY DST with UTC ProcZone to be served")
+		}
+	})
+
+	t.Run("lone_expiresAt_and_from_with_utc_proc_zone_served_and_wrong_expiry_refused", func(t *testing.T) {
+		if !runCase(
+			leaseURL, "application/json",
+			`{"owner":"orders","expiresAt":"2026-10-20T10:00:07"}`,
+			`{"owner":"orders","expiresAt":"2026-12-24T10:00:09"}`,
+			recAt, now, time.UTC, "UTC",
+		) {
+			t.Fatal("expected lone expiresAt (+1h) across NY DST with UTC ProcZone to be served")
+		}
+		if !runCase(
+			leaseURL, "application/json",
+			`{"owner":"orders","from":"2026-10-19T09:00:07"}`,
+			`{"owner":"orders","from":"2026-12-23T09:00:09"}`,
+			recAt, now, time.UTC, "UTC",
+		) {
+			t.Fatal("expected lone from=now-24h across NY DST with UTC ProcZone to be served")
+		}
+		if runCase(
+			leaseURL, "application/json",
+			`{"owner":"orders","expiresAt":"2026-10-20T10:00:07"}`,
+			`{"owner":"orders","expiresAt":"2026-12-24T11:00:09"}`,
+			recAt, now, nyLoc, "America/New_York",
+		) {
+			t.Fatal("expected wrong expiry (+1h -> +2h) across NY DST with NY ProcZone to stay refused")
+		}
+		feb := time.Date(2026, 2, 20, 14, 0, 7, 0, time.UTC)
+		jun := time.Date(2026, 6, 20, 13, 0, 9, 0, time.UTC)
+		if runCase(
+			leaseURL, "application/json",
+			`{"owner":"orders","expiresAt":"2026-02-20T10:00:07"}`,
+			`{"owner":"orders","expiresAt":"2026-06-20T11:00:09"}`,
+			feb, jun, time.UTC, "UTC",
+		) {
+			t.Fatal("expected wrong expiry (+1h -> +2h) across NY spring-forward with UTC ProcZone to stay refused")
+		}
+		jan := time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC)
+		jul := time.Date(2026, 7, 15, 10, 0, 5, 0, time.UTC)
+		if runCase(
+			leaseURL, "application/json",
+			`{"owner":"orders","expiresAt":"2026-01-15T11:00:00"}`,
+			`{"owner":"orders","expiresAt":"2026-07-15T12:00:05"}`,
+			jan, jul, time.UTC, "UTC",
+		) {
+			t.Fatal("expected wrong UTC expiry (+1h -> +2h) across Jan->Jul with UTC ProcZone to stay refused")
+		}
+	})
+}
+
+func TestHTTPOutsideClockDoor_LookBackAndLookAheadWindowsRefused(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 3, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+	const metricsURL = "http://svc.internal:8080/metrics"
+	const remindersURL = "http://svc.internal:8080/reminders"
+
+	mkMock := func(name, targetURL, body, respBody string, lifetime models.Lifetime) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    targetURL,
+					Header: map[string]string{
+						"Host":         "svc.internal:8080",
+						"Content-Type": "application/json",
+					},
+					Body: body,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       respBody,
+				},
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:   lifetime,
+				IsFiltered: lifetime == models.LifetimePerTest,
+			},
+		}
+	}
+
+	utcCtx := learn.WithProcZone(context.Background(), learn.ProcZone{Loc: time.UTC, Name: "UTC"})
+
+	t.Run("from_1h_to_2h_refused", func(t *testing.T) {
+		m := mkMock("metrics-1h", metricsURL, `{"from":"2026-12-24T09:00:02"}`, `{"window":"1h"}`, models.LifetimeSession)
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+		}{
+			{"with_utc_proc_zone", utcCtx},
+			{"with_nil_proc_zone", context.Background()},
+		} {
+			db := &outsideClockNoiseTestDb{
+				hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+					bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
+					appClock:                now,
+				},
+				sessionMocks: []*models.Mock{m},
+				openTest:     "test-1",
+			}
+			h := &HTTP{Logger: zap.NewNop()}
+			in := mkHourlyPerfReq("POST", metricsURL, map[string]string{
+				"Host":         "svc.internal:8080",
+				"Content-Type": "application/json",
+			}, `{"from":"2026-12-26T08:00:04"}`)
+			ok, matched, _, err := h.matchOf(tc.ctx, in, db, db, nil, nil, nil, false, false, false, false, false)
+			if err != nil {
+				t.Fatalf("%s: matchOf returned error: %v", tc.name, err)
+			}
+			if ok && matched != nil {
+				t.Fatalf("%s: expected from 1h->2h to be refused, got %s", tc.name, matched.Name)
+			}
+		}
+	})
+
+	t.Run("remindAt_plus_1h_to_plus_2h_refused", func(t *testing.T) {
+		m := mkMock("remind-1h", remindersURL, `{"remindAt":"2026-12-24T11:00:03"}`, `{"offset":"+1h"}`, models.LifetimeSession)
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+		}{
+			{"with_utc_proc_zone", utcCtx},
+			{"with_nil_proc_zone", context.Background()},
+		} {
+			db := &outsideClockNoiseTestDb{
+				hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+					bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
+					appClock:                now,
+				},
+				sessionMocks: []*models.Mock{m},
+				openTest:     "test-1",
+			}
+			h := &HTTP{Logger: zap.NewNop()}
+			in := mkHourlyPerfReq("POST", remindersURL, map[string]string{
+				"Host":         "svc.internal:8080",
+				"Content-Type": "application/json",
+			}, `{"remindAt":"2026-12-26T12:00:05"}`)
+			ok, matched, _, err := h.matchOf(tc.ctx, in, db, db, nil, nil, nil, false, false, false, false, false)
+			if err != nil {
+				t.Fatalf("%s: matchOf returned error: %v", tc.name, err)
+			}
+			if ok && matched != nil {
+				t.Fatalf("%s: expected remindAt +1h->+2h to be refused, got %s", tc.name, matched.Name)
+			}
+		}
+	})
+
+	t.Run("three_startup_windows_1h_6h_12h_picks_exact_6h_first", func(t *testing.T) {
+		m1h := mkMock("win-1h", metricsURL, `{"from":"2026-12-24T09:00:03"}`, `{"window":"1h"}`, models.LifetimeSession)
+		m6h := mkMock("win-6h", metricsURL, `{"from":"2026-12-24T04:00:03"}`, `{"window":"6h"}`, models.LifetimeSession)
+		m12h := mkMock("win-12h", metricsURL, `{"from":"2026-12-23T22:00:03"}`, `{"window":"12h"}`, models.LifetimeSession)
+		db := &outsideClockNoiseTestDb{
+			hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+				bucketTestNoExactViewDb: &bucketTestNoExactViewDb{mockMemDb: &mockMemDb{}},
+				appClock:                now,
+			},
+			sessionMocks: []*models.Mock{m1h, m6h, m12h},
+			openTest:     "test-1",
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		in6h := mkHourlyPerfReq("POST", metricsURL, map[string]string{
+			"Host":         "svc.internal:8080",
+			"Content-Type": "application/json",
+		}, `{"from":"2026-12-26T04:00:05"}`)
+		ok, matched, _, err := h.matchOf(utcCtx, in6h, db, db, nil, nil, nil, false, false, false, false, false)
+		if err != nil {
+			t.Fatalf("matchOf returned error: %v", err)
+		}
+		if !ok || matched == nil || matched.Name != "win-6h" {
+			got := "<nil>"
+			if matched != nil {
+				got = matched.Name
+			}
+			t.Fatalf("expected 6h live request to pick win-6h (not win-1h), got ok=%v matched=%s", ok, got)
+		}
+	})
+
+	t.Run("two_parallel_own_calls_1h_6h_reordered_6h_1h_each_gets_own", func(t *testing.T) {
+		m1h := mkMock("own-1h", metricsURL, `{"from":"2026-12-24T09:00:03"}`, `{"window":"1h"}`, models.LifetimePerTest)
+		m6h := mkMock("own-6h", metricsURL, `{"from":"2026-12-24T04:00:03"}`, `{"window":"6h"}`, models.LifetimePerTest)
+		db := &outsideClockNoiseTestDb{
+			hourlyPerfClockNoExactDb: &hourlyPerfClockNoExactDb{
+				bucketTestNoExactViewDb: &bucketTestNoExactViewDb{
+					mockMemDb: &mockMemDb{mocks: []*models.Mock{m1h, m6h}},
+				},
+				appClock: now,
+			},
+			openTest: "test-1",
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		in6h := mkHourlyPerfReq("POST", metricsURL, map[string]string{
+			"Host":         "svc.internal:8080",
+			"Content-Type": "application/json",
+		}, `{"from":"2026-12-26T04:00:05"}`)
+		ok1, matched1, _, err := h.matchOf(utcCtx, in6h, db, db, nil, nil, nil, false, false, false, false, false)
+		if err != nil {
+			t.Fatalf("call 1 (6h) matchOf returned error: %v", err)
+		}
+		if !ok1 || matched1 == nil || matched1.Name != "own-6h" {
+			got := "<nil>"
+			if matched1 != nil {
+				got = matched1.Name
+			}
+			t.Fatalf("call 1 (6h): want own-6h, got ok=%v matched=%s", ok1, got)
+		}
+
+		in1h := mkHourlyPerfReq("POST", metricsURL, map[string]string{
+			"Host":         "svc.internal:8080",
+			"Content-Type": "application/json",
+		}, `{"from":"2026-12-26T09:00:05"}`)
+		ok2, matched2, _, err := h.matchOf(utcCtx, in1h, db, db, nil, nil, nil, false, false, false, false, false)
+		if err != nil {
+			t.Fatalf("call 2 (1h) matchOf returned error: %v", err)
+		}
+		if !ok2 || matched2 == nil || matched2.Name != "own-1h" {
+			got := "<nil>"
+			if matched2 != nil {
+				got = matched2.Name
+			}
+			t.Fatalf("call 2 (1h): want own-1h, got ok=%v matched=%s", ok2, got)
+		}
+	})
+}

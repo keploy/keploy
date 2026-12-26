@@ -449,6 +449,7 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = recMock.Spec.ReqTimestampMock
+	cOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 	for k := range liveVals {
 		if recVals[k] == liveVals[k] {
 			continue
@@ -653,6 +654,7 @@ func (b *mysqlOwnShapeBucket) noLaterExactReorderedLocked(
 	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = recMock.Spec.ReqTimestampMock
+	cOpts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 	for k := range liveVals {
 		if recVals[k] == liveVals[k] {
 			continue
@@ -2254,6 +2256,7 @@ func tryMySQLOwnTestReorderedFastPath(
 	}
 
 	reordBaseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
+	reordBaseOpts.AppZone = mysqlAppZoneOf(ctx)
 	canStopUnclear := func(m *models.Mock) bool {
 		idx.mu.Lock()
 		defer idx.mu.Unlock()
@@ -2265,6 +2268,9 @@ func tryMySQLOwnTestReorderedFastPath(
 	}
 	if pick.verdict == dynamicval.VerdictUnclear && hasMoreReordered && !reordBaseOpts.IndexIncomplete && !canStopUnclear(pick.mock) {
 		return mysqlFastPathResult{}
+	}
+	if pick.clockZonePin != nil {
+		reordBaseOpts.ClockZonePin.CommitFrom(pick.clockZonePin)
 	}
 	usedMask := pick.masked
 	shape := sqlLogShape(sqlText)

@@ -805,3 +805,171 @@ func TestOutsideClockDoor_StandaloneFieldNameDerivesProcessStartAndDurationFlags
 		t.Fatalf("expected standalone lastDirtyTimestamp (%s -> %s) to be excused as process-start timestamp", recMS, liveMS)
 	}
 }
+
+func TestClockZone_AppZoneUTCAllowsInCodeDSTFallback(t *testing.T) {
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("LoadLocation(America/New_York): %v", err)
+	}
+	recAt := time.Date(2026, 10, 20, 13, 0, 7, 0, time.UTC) // 09:00:07 EDT (-04:00)
+	now := time.Date(2026, 12, 24, 14, 0, 9, 0, time.UTC)   // 09:00:09 EST (-05:00)
+
+	t.Run("form_body_since_with_utc_app_zone_served", func(t *testing.T) {
+		pin := NewClockZonePin()
+		opts := Options{RecordedAt: recAt, Now: now, AppZone: time.UTC, ClockZonePin: pin}
+		rec := "since=2026-10-20T09%3A00%3A07&limit=50"
+		live := "since=2026-12-24T09%3A00%3A09&limit=50"
+		if OutsideToInsideClockMismatchWithOptions(rec, recAt, live, now, opts) {
+			t.Fatal("expected form body since across NY DST with UTC AppZone to pass outside clock door")
+		}
+		if z1, z2, pinned := pin.Pair(); pinned {
+			t.Fatalf("pure DST fallback must not pin ClockZonePin, got (%d, %d)", z1, z2)
+		}
+	})
+
+	t.Run("lone_expiresAt_and_from_with_utc_app_zone_served", func(t *testing.T) {
+		pinExp := NewClockZonePin()
+		optsExp := Options{RecordedAt: recAt, Now: now, AppZone: time.UTC, ClockZonePin: pinExp}
+		if OutsideToInsideClockMismatchWithOptions(
+			`{"owner":"orders","expiresAt":"2026-10-20T10:00:07"}`, recAt,
+			`{"owner":"orders","expiresAt":"2026-12-24T10:00:09"}`, now, optsExp,
+		) {
+			t.Fatal("expected lone expiresAt (+1h) across NY DST with UTC AppZone to pass outside clock door")
+		}
+		if !MatchTimestamp("2026-10-20T10:00:07", "2026-12-24T10:00:09", Options{
+			RecordedAt: recAt, Now: now, FieldName: "expiresAt", AppZone: time.UTC, ClockZonePin: NewClockZonePin(),
+		}) {
+			t.Fatal("expected MatchTimestamp to allow lone expiresAt (+1h) across NY DST with UTC AppZone")
+		}
+
+		pinFrom := NewClockZonePin()
+		optsFrom := Options{RecordedAt: recAt, Now: now, AppZone: time.UTC, ClockZonePin: pinFrom}
+		if OutsideToInsideClockMismatchWithOptions(
+			`{"owner":"orders","from":"2026-10-19T09:00:07"}`, recAt,
+			`{"owner":"orders","from":"2026-12-23T09:00:09"}`, now, optsFrom,
+		) {
+			t.Fatal("expected lone from=now-24h across NY DST with UTC AppZone to pass outside clock door")
+		}
+		if !MatchTimestamp("2026-10-19T09:00:07", "2026-12-23T09:00:09", Options{
+			RecordedAt: recAt, Now: now, FieldName: "from", AppZone: time.UTC, ClockZonePin: NewClockZonePin(),
+		}) {
+			t.Fatal("expected MatchTimestamp to allow lone from=now-24h across NY DST with UTC AppZone")
+		}
+	})
+
+	t.Run("wrong_expiry_still_refused", func(t *testing.T) {
+		// Real New York AppZone (Oct offset != Dec offset) refuses +1h -> +2h.
+		nyOpts := Options{RecordedAt: recAt, Now: now, AppZone: nyLoc, ClockZonePin: NewClockZonePin()}
+		if !OutsideToInsideClockMismatchWithOptions(
+			`{"owner":"orders","expiresAt":"2026-10-20T10:00:07"}`, recAt,
+			`{"owner":"orders","expiresAt":"2026-12-24T11:00:09"}`, now, nyOpts,
+		) {
+			t.Fatal("expected wrong expiry (+1h -> +2h) across NY DST with NY AppZone to stay refused")
+		}
+		// UTC AppZone refuses NY spring-forward +1h -> +2h (Feb EST -> Jun EDT).
+		feb := time.Date(2026, 2, 20, 14, 0, 7, 0, time.UTC) // 09:00:07 EST (-05:00)
+		jun := time.Date(2026, 6, 20, 13, 0, 9, 0, time.UTC) // 09:00:09 EDT (-04:00)
+		if !OutsideToInsideClockMismatchWithOptions(
+			`{"owner":"orders","expiresAt":"2026-02-20T10:00:07"}`, feb,
+			`{"owner":"orders","expiresAt":"2026-06-20T11:00:09"}`, jun,
+			Options{RecordedAt: feb, Now: jun, AppZone: time.UTC, ClockZonePin: NewClockZonePin()},
+		) {
+			t.Fatal("expected wrong expiry (+1h -> +2h) across NY spring-forward with UTC AppZone to stay refused")
+		}
+		// UTC AppZone refuses UTC Jan->Jul +1h -> +2h.
+		jan := time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC)
+		jul := time.Date(2026, 7, 15, 10, 0, 5, 0, time.UTC)
+		if !OutsideToInsideClockMismatchWithOptions(
+			`{"owner":"orders","expiresAt":"2026-01-15T11:00:00"}`, jan,
+			`{"owner":"orders","expiresAt":"2026-07-15T12:00:05"}`, jul,
+			Options{RecordedAt: jan, Now: jul, AppZone: time.UTC, ClockZonePin: NewClockZonePin()},
+		) {
+			t.Fatal("expected extended UTC expiry (+1h -> +2h) across Jan->Jul with UTC AppZone to stay refused")
+		}
+	})
+}
+
+func TestClockZone_ChangedWindowRefusedAndRealZonesPass(t *testing.T) {
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("LoadLocation(America/New_York): %v", err)
+	}
+	recAt := time.Date(2026, 12, 24, 10, 0, 3, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
+
+	for _, zoneCase := range []struct {
+		name string
+		loc  *time.Location
+	}{
+		{"utc_app_zone", time.UTC},
+		{"nil_app_zone", nil},
+	} {
+		t.Run(zoneCase.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				field, rec, live string
+			}{
+				{"from", "2026-12-24T09:00:02", "2026-12-26T08:00:04"},
+				{"since", "2026-12-24T09:00:02", "2026-12-26T08:00:04"},
+				{"remindAt", "2026-12-24T11:00:03", "2026-12-26T12:00:05"},
+				{"pickupTime", "2026-12-24T11:00:03", "2026-12-26T12:00:05"},
+				{"startTime", "2026-12-24T11:00:03", "2026-12-26T12:00:05"},
+			} {
+				pin := NewClockZonePin()
+				opts := Options{RecordedAt: recAt, Now: now, FieldName: tc.field, AppZone: zoneCase.loc, ClockZonePin: pin}
+				recJSON := `{"` + tc.field + `":"` + tc.rec + `"}`
+				liveJSON := `{"` + tc.field + `":"` + tc.live + `"}`
+				if !OutsideToInsideClockMismatchWithOptions(recJSON, recAt, liveJSON, now, opts) {
+					t.Fatalf("%s (%s): changed window %s -> %s must be refused by outside clock door", zoneCase.name, tc.field, tc.rec, tc.live)
+				}
+				if MatchTimestamp(tc.rec, tc.live, opts) {
+					t.Fatalf("%s (%s): changed window %s -> %s must be refused by MatchTimestamp", zoneCase.name, tc.field, tc.rec, tc.live)
+				}
+				if z1, z2, pinned := pin.Pair(); pinned {
+					t.Fatalf("%s (%s): refused window must not pin ClockZonePin, got (%d, %d)", zoneCase.name, tc.field, z1, z2)
+				}
+			}
+		})
+	}
+
+	t.Run("real_cross_zone_ist_to_utc_and_ist_to_nyc_with_app_zone_pass", func(t *testing.T) {
+		pinUTC := NewClockZonePin()
+		optsUTC := Options{RecordedAt: recAt, Now: now, FieldName: "since", AppZone: time.UTC, ClockZonePin: pinUTC}
+		if OutsideToInsideClockMismatchWithOptions(
+			`{"since":"2026-12-24T15:30:03"}`, recAt,
+			`{"since":"2026-12-26T10:00:05"}`, now, optsUTC,
+		) {
+			t.Fatal("expected IST->UTC since with UTC AppZone to pass")
+		}
+		if z1, z2, pinned := pinUTC.Pair(); !pinned || z1 != 22 || z2 != 0 {
+			t.Fatalf("IST->UTC pin = (%d, %d, %v), want (22, 0, true)", z1, z2, pinned)
+		}
+
+		pinNY := NewClockZonePin()
+		optsNY := Options{RecordedAt: recAt, Now: now, FieldName: "requestTime", AppZone: nyLoc, ClockZonePin: pinNY}
+		if OutsideToInsideClockMismatchWithOptions(
+			`{"requestTime":"2026-12-24T15:30:03"}`, recAt,
+			`{"requestTime":"2026-12-26T05:00:05"}`, now, optsNY,
+		) {
+			t.Fatal("expected IST->NYC requestTime with NY AppZone to pass")
+		}
+		if z1, z2, pinned := pinNY.Pair(); !pinned || z1 != 22 || z2 != -20 {
+			t.Fatalf("IST->NYC pin = (%d, %d, %v), want (22, -20, true)", z1, z2, pinned)
+		}
+	})
+
+	t.Run("nil_app_zone_snake_case_now_fields_ist_to_nyc_pass", func(t *testing.T) {
+		for _, field := range []string{"request_time", "order_time", "txn_date_time"} {
+			pin := NewClockZonePin()
+			opts := Options{RecordedAt: recAt, Now: now, FieldName: field, ClockZonePin: pin}
+			if OutsideToInsideClockMismatchWithOptions(
+				`{"`+field+`":"2026-12-24T15:30:03"}`, recAt,
+				`{"`+field+`":"2026-12-26T05:00:05"}`, now, opts,
+			) {
+				t.Fatalf("expected IST->NYC %s with nil AppZone to pass", field)
+			}
+			if z1, z2, pinned := pin.Pair(); !pinned || z1 != 22 || z2 != -20 {
+				t.Fatalf("%s pin = (%d, %d, %v), want (22, -20, true)", field, z1, z2, pinned)
+			}
+		}
+	})
+}

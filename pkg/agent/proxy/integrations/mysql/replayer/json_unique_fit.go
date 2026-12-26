@@ -2494,6 +2494,7 @@ type mysqlExcusedPick struct {
 	measuredOnly  bool
 	unclearPath   string
 	unclearReason string
+	clockZonePin  *dynamicval.ClockZonePin
 }
 
 // mysqlRequestMayHaveJSON reports whether req's live parameters or SQL text
