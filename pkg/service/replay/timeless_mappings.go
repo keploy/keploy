@@ -241,9 +241,11 @@ func (r *Replayer) planTimelessPoolCandidates(
 	if !fromWindows && slices.Contains(recordedWith, models.RecordedWithS12Routing) {
 		return
 	}
+	hasTimed := false
 	for _, w := range skipped {
 		if w.TestMock && (!w.At.IsZero() || !w.Place.IsZero()) {
-			return
+			hasTimed = true
+			break
 		}
 	}
 
@@ -273,10 +275,8 @@ func (r *Replayer) planTimelessPoolCandidates(
 				continue
 			}
 			if !wm.At.IsZero() || !wm.Place.IsZero() {
-				// At least one data-plane recording has a timestamp or answer
-				// placement; partial timeless recordings without mappings.yaml
-				// stay outside tests.
-				return
+				hasTimed = true
+				continue
 			}
 			if !poolSet[mk.Name] || excluded[mk.Name] || wm.Idle {
 				continue
@@ -300,15 +300,52 @@ func (r *Replayer) planTimelessPoolCandidates(
 	for i, c := range cands {
 		names[i] = c.name
 	}
+	if hasTimed {
+		// At least one data-plane recording has a timestamp or answer
+		// placement; partial timeless recordings without mappings.yaml stay
+		// outside tests, with one notice per set naming them and the way out.
+		if r.logger != nil {
+			const maxNoticeNames = 10
+			shown := names
+			omitted := 0
+			if len(shown) > maxNoticeNames {
+				omitted = len(shown) - maxNoticeNames
+				shown = shown[:maxNoticeNames]
+			}
+			fields := []zap.Field{
+				zap.String("testSetID", testSetID),
+				zap.Int("timelessMocks", len(names)),
+				zap.Strings("recordings", shown),
+				zap.String("next_step", "list them in mappings.yaml"),
+			}
+			if omitted > 0 {
+				fields = append(fields, zap.Int("omittedRecordings", omitted))
+			}
+			r.logger.Warn("recordings without timestamps in a partly timed set are kept outside tests; list them in mappings.yaml to serve them to specific tests",
+				fields...)
+		}
+		return
+	}
 	var excludedTests map[string]bool
 	markMapped := func(m map[string][]models.MockEntry) {
 		for tcID, entries := range m {
-			if tcID != "" && len(entries) > 0 {
-				if excludedTests == nil {
-					excludedTests = make(map[string]bool, len(m))
-				}
-				excludedTests[tcID] = true
+			if tcID == "" || len(entries) == 0 {
+				continue
 			}
+			hasStored := false
+			for _, e := range entries {
+				if e.Name != "" && seen[e.Name] {
+					hasStored = true
+					break
+				}
+			}
+			if !hasStored {
+				continue
+			}
+			if excludedTests == nil {
+				excludedTests = make(map[string]bool, len(m))
+			}
+			excludedTests[tcID] = true
 		}
 	}
 	markMapped(fileMappings)

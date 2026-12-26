@@ -1678,8 +1678,12 @@ func (h *heldScope) OutsideUsedBetween(name string) bool {
 	if name == "" {
 		return false
 	}
-	if h.heldIn != nil && h.heldIn.outside != nil {
-		return h.heldIn.outside.consumedOutsidePool(name, h.heldIn.epoch.Load())
+	if h.heldIn != nil && h.heldIn.epoch != nil {
+		e := h.heldIn.epoch.Load()
+		if h.heldIn.outside != nil && h.heldIn.outside.consumedOutsidePool(name, e) {
+			return true
+		}
+		return h.heldIn.claims != nil && h.heldIn.claims.isUndatedClaimed(e, name)
 	}
 	return h.MockManager.OutsideUsedBetween(name)
 }
