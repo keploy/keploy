@@ -157,26 +157,48 @@ func (m *MockManager) BeforeFirstTest() bool {
 	return !m.IsTestWindowActive() && !m.HasAnyTestOrScopeFired()
 }
 
+// ownUsedInView reports whether an open test's own recording (v.holds(name))
+// has been consumed or spent during this test view v, ignoring prior start-up
+// or outside-pool uses from before v opened.
+func (v *exactView) ownUsedInView(name string) bool {
+	if v == nil || name == "" {
+		return false
+	}
+	if _, gone := v.spent.Load(name); gone {
+		return true
+	}
+	v.mu.Lock()
+	var used bool
+	if i, own := v.index[name]; own {
+		used = v.consumed[i] || v.takenByOther(i)
+	}
+	v.mu.Unlock()
+	return used
+}
+
 // IsRecordingUsed implements integrations.RecordingUsedChecker on MockManager.
 func (m *MockManager) IsRecordingUsed(mk *models.Mock) bool {
 	if m == nil || mk == nil || mk.Name == "" {
 		return false
 	}
 	if v := m.activeReadView(); v != nil {
+		if v.test != "" && v.holds(mk.Name) {
+			return v.ownUsedInView(mk.Name)
+		}
 		return v.spentNow(mk.Name) || m.IsOutsidePoolUsed(mk.Name) || m.OutsideUsedBetween(mk.Name)
+	}
+	// For an open test's own recording without an exact view, only per-test
+	// state (scopeUsed, cleared at every SetScopeMocks/SetScopeMocksWithReplaced)
+	// marks it used -- never session-wide servedCount, m.spent, or prior
+	// start-up outside-pool uses.
+	if m.OwnedByOpenTest(mk) {
+		return m.isScopeUsed(mk.Name)
 	}
 	if m.MockSpent(mk.Name) || m.Spent(mk) || m.IsOutsidePoolUsed(mk.Name) || m.OutsideUsedBetween(mk.Name) {
 		return true
 	}
 	if m.isScopeUsed(mk.Name) {
 		return true
-	}
-	// For an open test's own recording without an exact view, only per-test
-	// state (cleared by resetPerTestCursors at every test begin) marks it used,
-	// never session-wide servedCount, so a rerun or a recording served at
-	// start-up and then staged afresh for its test starts unused.
-	if m.OwnedByOpenTest(mk) {
-		return false
 	}
 	m.consumedMu.Lock()
 	used := m.servedCount[mk.Name] > 0
@@ -261,6 +283,9 @@ func (h *heldScope) IsRecordingUsed(mk *models.Mock) bool {
 		return true
 	}
 	if v := h.readView(); v != nil {
+		if v.test != "" && v.holds(mk.Name) {
+			return v.ownUsedInView(mk.Name)
+		}
 		return v.spentNow(mk.Name) || h.MockManager.IsOutsidePoolUsed(mk.Name) || h.OutsideUsedBetween(mk.Name)
 	}
 	return h.MockManager.IsRecordingUsed(mk)
@@ -372,6 +397,23 @@ func (s *scopedMockDb) IsRecordingUsed(mk *models.Mock) bool {
 	if s.passThrough() {
 		return integrations.IsRecordingUsed(s.MockMemDb, mk)
 	}
+	if s.InOpenTest() && s.OwnedByOpenTest(mk) {
+		if mm, ok := s.MockMemDb.(*MockManager); ok && mm != nil {
+			if mm.activeReadView() != nil {
+				return mm.IsRecordingUsed(mk)
+			}
+			if mm.isScopeUsed(s.keptKey(mk.Name)) {
+				return true
+			}
+			if outside, _ := s.outsideUnscopedStatus(); outside && mm.isScopeUsed(mk.Name) {
+				return true
+			}
+		}
+		if s.live && s.scope() != "" {
+			return s.MockSpent(mk.Name)
+		}
+		return false
+	}
 	if s.MockSpent(mk.Name) || s.Spent(mk) || integrations.IsOutsidePoolUsed(s.MockMemDb, mk.Name) || integrations.OutsideUsedBetween(s.MockMemDb, mk.Name) {
 		return true
 	}
@@ -383,10 +425,7 @@ func (s *scopedMockDb) IsRecordingUsed(mk *models.Mock) bool {
 			return true
 		}
 	}
-	if !s.InOpenTest() || !s.OwnedByOpenTest(mk) {
-		return integrations.IsRecordingUsed(s.MockMemDb, mk)
-	}
-	return false
+	return integrations.IsRecordingUsed(s.MockMemDb, mk)
 }
 
 var (

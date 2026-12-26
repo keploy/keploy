@@ -920,8 +920,17 @@ func TestOutsideRecordingGuard_SetScopeMocksRerunAndStartupThenOwn(t *testing.T)
 		t.Fatal("setup: startup MarkMockAsUsed(r2) failed")
 	}
 	mm2.SetScopeMocks([]*models.Mock{r2}, []*models.Mock{boot}, true)
-	if !integrations.AllowOutsideRecordingChangedValueWithKind(mm2, r2, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
-		t.Fatal("recording served at start-up then staged afresh for its own test must be allowed")
+	liveNoPID2 := &scopedMockDb{MockMemDb: mm2, live: true, chain: []uint32{workerPID}}
+	for _, tc := range []struct {
+		label string
+		db    integrations.MockMemDb
+	}{
+		{"MockManager", mm2},
+		{"liveNoPID", liveNoPID2},
+	} {
+		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, r2, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+			t.Fatalf("%s: recording served at start-up then staged afresh for its own test must be allowed", tc.label)
+		}
 	}
 }
 
@@ -1090,23 +1099,118 @@ func TestOutsideRecordingGuard_UnfilteredZeroLifetimeAndRedProofBoundaries(t *te
 	}, []string{"test-1", "test-2"}, nil, false)
 	mm2.ServeExactPool(models.PoolKeyNone, []string{mBoot.Name})
 
-	// 3. Red-proof boundary: another test's mapped recording at app start
-	// (BeforeFirstTest==true) is NOT outside and MUST be refused on changed read
-	// (including with static-dedup / owner-mapped sets).
+	// 3. Before the first test, a mapped test recording follows the start-up
+	// rule (unused allowed, used refused on PG); inside another test or in a
+	// gap after test-1 it is refused.
 	if mm2.IsOutsideEveryTestRecording(mOtherMapped) {
 		t.Fatal("another test's mapped recording at start must NOT be outside-every-test")
 	}
-	if integrations.AllowOutsideRecordingChangedValueWithKind(mm2, mOtherMapped, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
-		t.Fatal("another test's mapped recording at app start must be refused on changed read")
+	if !integrations.AllowOutsideRecordingChangedValueWithKind(mm2, mOtherMapped, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatal("unused mapped recording strictly before first test must follow start-up rule (allowed)")
+	}
+	mm2.MarkMockAsUsed(*mOtherMapped)
+	if integrations.AllowOutsideRecordingChangedValueWithKind(mm2, mOtherMapped, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+		t.Fatal("used mapped PG recording strictly before first test must be refused")
 	}
 
-	// Open and end test-1, leaving mLeftover in trailing only.
+	// Open test-1: mOtherMapped (owned by test-2) MUST be refused inside test-1.
 	mm2.ServeExactTest("test-1", []*models.Mock{mLeftover})
+	if integrations.AllowOutsideRecordingChangedValueWithKind(mm2, mOtherMapped, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
+		t.Fatal("another test's mapped recording inside test-1 must be refused")
+	}
+
+	// End test-1, leaving mLeftover in trailing only: NEVER outside and refused
+	// in the gap.
 	mm2.ServeExactPoolWithTrailing(models.PoolKeyNone, []string{mBoot.Name}, nil, []*models.Mock{mLeftover})
 	if mm2.IsOutsideEveryTestRecording(mLeftover) {
 		t.Fatal("ended test's leftover in trailing must NEVER classify as outside-every-test")
 	}
 	if integrations.AllowOutsideRecordingChangedValueWithKind(mm2, mLeftover, dynamicval.VerdictUnclear, dynamicval.KindNone, false, false) {
 		t.Fatal("ended test's leftover in gap must refuse changed read")
+	}
+}
+
+func TestOutsideRecordingGuard_TestOwnedUsedAtStartFreshInOwnTest(t *testing.T) {
+	base := time.Date(2026, 12, 27, 1, 20, 0, 0, time.UTC)
+	for _, kind := range []models.Kind{models.PostgresV3, models.MySQL, models.Mongo, models.GRPC_EXPORT} {
+		t.Run(string(kind), func(t *testing.T) {
+			mT1 := &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    kind,
+				Name:    "mock-t1-" + string(kind),
+				Spec: models.MockSpec{
+					ReqTimestampMock: base.Add(10 * time.Second),
+					ResTimestampMock: base.Add(11 * time.Second),
+				},
+				TestModeInfo: models.TestModeInfo{
+					Lifetime:  models.LifetimeSession,
+					SortOrder: 1,
+				},
+			}
+			mBoot := &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    kind,
+				Name:    "mock-boot-" + string(kind),
+				Spec: models.MockSpec{
+					ReqTimestampMock: base.Add(time.Second),
+					ResTimestampMock: base.Add(2 * time.Second),
+				},
+				TestModeInfo: models.TestModeInfo{
+					Lifetime:  models.LifetimeSession,
+					SortOrder: 0,
+				},
+			}
+
+			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetMocksWithWindow(nil, []*models.Mock{mBoot, mT1}, models.BaseTime, base.Add(time.Hour))
+			mm.SetColdCacheOwners(map[string]string{mT1.Name: "test-1"}, []string{"test-1"}, nil, false)
+			mm.ServeExactPool(models.PoolKeyNone, []string{mBoot.Name, mT1.Name})
+
+			// 1. Before first test: test-1's recording with a new UUID is allowed while unused.
+			if !integrations.AllowOutsideRecordingChangedValueWithKind(mm, mT1, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+				t.Fatalf("%s: unused test-1 recording at start must allow changed UUID read", kind)
+			}
+
+			// 2. Mark used during start-up -> second start-up read with new UUID is refused.
+			if !mm.MarkMockAsUsed(*mT1) {
+				t.Fatalf("%s: setup MarkMockAsUsed at start failed", kind)
+			}
+			if integrations.AllowOutsideRecordingChangedValueWithKind(mm, mT1, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+				t.Fatalf("%s: second changed UUID read on start-up-used test-1 recording must be refused", kind)
+			}
+
+			// 3. Test-1 opens: start-up use must NOT mark test-1's own recording
+			// used; test-1's own call with a new UUID MUST be allowed on both
+			// MockManager and heldScope.
+			mm.ServeExactTest("test-1", []*models.Mock{mT1})
+			call := mm.MarkCallRound()
+			held, _ := mm.HoldToRound(call)
+			for _, tc := range []struct {
+				label string
+				db    integrations.MockMemDb
+			}{
+				{"MockManager", mm},
+				{"heldScope", held},
+			} {
+				if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mT1, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+					t.Fatalf("%s (%s): test-1 own call with new UUID must be allowed despite start-up use", kind, tc.label)
+				}
+			}
+
+			// 4. Consume inside test-1 -> second call in test-1 with new UUID is refused.
+			if !mm.MarkMockAsUsed(*mT1) {
+				t.Fatalf("%s: setup MarkMockAsUsed inside test-1 failed", kind)
+			}
+			if integrations.AllowOutsideRecordingChangedValueWithKind(held, mT1, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+				t.Fatalf("%s: second call in test-1 after own use must be refused", kind)
+			}
+
+			// 5. Gap after test-1 -> same recording is refused.
+			mm.ServeExactPool(models.PoolKeyNone, []string{mBoot.Name})
+			if integrations.AllowOutsideRecordingChangedValueWithKind(mm, mT1, dynamicval.VerdictAppMinted, dynamicval.KindUUID, false, false) {
+				t.Fatalf("%s: test-1 recording in post-test gap must be refused", kind)
+			}
+		})
 	}
 }
