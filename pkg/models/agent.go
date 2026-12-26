@@ -1188,6 +1188,16 @@ type ExactServing struct {
 	// (its mapping). Without Stage, an empty Test serves the pool again.
 	Test  string   `json:"test,omitempty"`
 	Owned []string `json:"owned,omitempty"`
+	// PreSend, when set on a test-opening call (Test != ""), installs Test's
+	// view in a pre-send state until keploy test calls ReleaseExactTest right
+	// before sending Test's request. While held (or for any call whose arrival
+	// is proven before ReleaseExactTest's NotBefore), calls are served from
+	// the ended test's leftovers and the pool rather than Test's own
+	// recordings, and unmatched calls are reported as between-tests.
+	// PreSendKeep lists optional in-flight background recording names that may
+	// remain answerable in the pre-send pool. An older agent ignores both.
+	PreSend     bool     `json:"pre_send,omitempty"`
+	PreSendKeep []string `json:"pre_send_keep,omitempty"`
 	// Ahead is, on a call that serves the pool (no Test), the mocks of the
 	// next test case's mapping that were in flight when it began: recorded
 	// in the gap before its window, answered once it had begun

@@ -6110,6 +6110,23 @@ func (p *Proxy) OpenExactTest(test string, owned []*models.Mock, given []models.
 	return p.openExact(func(m *MockManager) { m.OpenExactTest(test, owned, given) })
 }
 
+// ServeExactTestPreSend implements agent.ExactTestPreSendReleaser.
+func (p *Proxy) ServeExactTestPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSendKeep []string) error {
+	return p.openExact(func(m *MockManager) { m.ServeExactTestPreSend(test, owned, cands, begin, given, preSendKeep) })
+}
+
+// ReleaseExactTest implements agent.ExactTestPreSendReleaser.
+func (p *Proxy) ReleaseExactTest(test string, notBefore time.Time) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ReleaseExactTest(test, notBefore)
+	return nil
+}
+
+var _ agent.ExactTestPreSendReleaser = (*Proxy)(nil)
+
 // AnswerAsRecordedAtOpen implements agent.ExactTestAnswerer
 // (MockManager.AnswerAsRecordedAtOpen) on the run's manager.
 func (p *Proxy) AnswerAsRecordedAtOpen(test string, names []string) error {

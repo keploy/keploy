@@ -392,6 +392,42 @@ type exactView struct {
 	// tracker (SetOpenTestEpoch), when the tracker had no test open, and in
 	// a tracker test another test's view was installed in too.
 	stamp uint64
+	// Pre-send gate: while preSend is true, or for any call
+	// whose arrival timestamp is strictly before notBefore (UnixNano), reads
+	// and consumes use preSendPool (the ended test's leftovers and the pool,
+	// test == "") rather than this test's own recordings. consumedAt tracks
+	// each owned slot's call arrival timestamp under mu so ReleaseExactTest
+	// can reclaim any recording taken strictly before notBefore.
+	preSend       atomic.Bool
+	notBefore     atomic.Int64
+	preSendPool   *exactView
+	preSendGen    uint64
+	isPreSendPool bool
+	consumedAt    []time.Time
+}
+
+// isBeforeReqSent reports whether a call arriving at instant at is proven
+// before this test view's request was sent (either still held in preSend mode
+// or strictly before notBefore).
+func (v *exactView) isBeforeReqSent(at time.Time) bool {
+	if v == nil || v.preSendPool == nil {
+		return false
+	}
+	if v.preSend.Load() {
+		return true
+	}
+	nb := v.notBefore.Load()
+	return nb > 0 && !at.IsZero() && at.UnixNano() < nb
+}
+
+// activeReadView returns the exactView visible to a call arriving now:
+// v.preSendPool while the open test is in preSend or before notBefore, else v.
+func (m *MockManager) activeReadView() *exactView {
+	v := m.exact.view.Load()
+	if v != nil && v.isBeforeReqSent(time.Now()) {
+		return v.preSendPool
+	}
+	return v
 }
 
 // hear files mk in v's account of what its open test was served (heard),
@@ -868,6 +904,22 @@ func (c *exactClaims) isClaimed(epoch uint64, name string) bool {
 	}
 	_, ok := c.by[name]
 	return ok
+}
+
+// releaseName removes a single recording claim owned by test in staging epoch
+// when ReleaseExactTest reclaims an owned recording taken before reqSentAt.
+func (c *exactClaims) releaseName(epoch uint64, name, test string) {
+	if c == nil || name == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != epoch || len(c.by) == 0 {
+		return
+	}
+	if cl, ok := c.by[name]; ok && cl.test == test {
+		delete(c.by, name)
+	}
 }
 
 // snapshotTaken returns a per-position slice marking entries of owned already
@@ -2574,12 +2626,16 @@ func (m *MockManager) MarkCallRound() integrations.CallRound {
 	r := &m.exact.round
 	r.mu.Lock()
 	v := m.exact.view.Load()
+	preSend := v != nil && v.isBeforeReqSent(markedAt)
+	if preSend {
+		v = v.preSendPool
+	}
 	fired := m.exact.fired.Load()
 	at := integrations.RoundAt{Epoch: m.stagingEpoch.Load(), Gen: r.gen, Bounds: r.bounds}
 	reads := m.windowReads.Load()
 	var ended *exactView
 	ahead, unstaged := false, false
-	if v != nil && r.learn.routed {
+	if v != nil && r.learn.routed && !preSend {
 		ended = r.endedLocked(v, r.learn.number, r.learn.open)
 		l := integrations.LearnRead{Bound: true, Number: r.learn.number, Open: r.learn.open, SetAhead: r.learn.set != r.stagedSet}
 		phase, _, _ := m.phaseLocked(v, l)
@@ -3392,15 +3448,88 @@ func (m *MockManager) OpenExactTestConcurrent(test string, owned, cands []*model
 	m.serveExactTest(test, owned, cands, true, given)
 }
 
+// ServeExactTestPreSend installs test's view held in pre-send mode until
+// ReleaseExactTest is called right before sending test's request.
+func (m *MockManager) ServeExactTestPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSendKeep []string) {
+	m.serveExactTestWithPreSend(test, owned, cands, begin, given, true, preSendKeep)
+}
+
+// ReleaseExactTest releases test's pre-send gate with the request-send cutoff
+// notBefore and reclaims any owned recording of test whose call arrival was
+// strictly before notBefore.
+func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
+	m.lockRound()
+	r := &m.exact.round
+	v := m.exact.view.Load()
+	if v == nil || v.test == "" || (test != "" && v.test != test) {
+		r.mu.Unlock()
+		return
+	}
+	if !notBefore.IsZero() {
+		v.notBefore.Store(notBefore.UnixNano())
+	}
+	wasPreSend := v.preSend.Swap(false)
+	var reclaimed []string
+	if !notBefore.IsZero() && len(v.consumedAt) == len(v.owned) {
+		epoch := v.installed.Epoch
+		v.mu.Lock()
+		for i, mk := range v.owned {
+			if !v.consumed[i] || mk == nil || mk.Name == "" || v.carried[mk.Name] {
+				continue
+			}
+			at := v.consumedAt[i]
+			if !at.IsZero() && at.Before(notBefore) {
+				v.consumed[i] = false
+				v.consumedAt[i] = time.Time{}
+				m.exact.claims.releaseName(epoch, mk.Name, v.test)
+				delete(r.log.taken, mk.Name)
+				reclaimed = append(reclaimed, mk.Name)
+			}
+		}
+		if len(reclaimed) > 0 {
+			v.order = slices.DeleteFunc(v.order, func(idx int) bool {
+				return !v.consumed[idx]
+			})
+			v.live = nil
+		}
+		v.mu.Unlock()
+	}
+	if wasPreSend || len(reclaimed) > 0 {
+		r.bump("test request released")
+	}
+	r.mu.Unlock()
+	if len(reclaimed) > 0 {
+		m.unflagConsumed(reclaimed)
+	}
+	if wasPreSend || len(reclaimed) > 0 {
+		kinds := m.stagedKinds()
+		for _, mk := range v.owned {
+			if mk != nil {
+				kinds[mk.Kind] = struct{}{}
+			}
+		}
+		for k := range kinds {
+			m.bumpViewKind(k)
+		}
+		m.bumpViewAll()
+		m.signalWindowChange()
+	}
+}
+
 // serveExactTest is ServeExactTest and ServeExactTestConcurrent, and, with
 // begin, OpenExactTest and OpenExactTestConcurrent.
 func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding) {
+	m.serveExactTestWithPreSend(test, owned, cands, begin, given, false, nil)
+}
+
+func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*models.Mock, begin bool, given []models.VariableBinding, preSend bool, preSendKeep []string) {
 	m.enableTierNameIndexes()
 	// No test opens while the set's start is staged again (rearmMu).
 	m.rearmMu.Lock()
 	defer m.rearmMu.Unlock()
 	// The run's place reaches test's window once its view is in force.
 	defer m.reachTest(test, true)
+	prevBeforeClose := m.exact.view.Load()
 	answered, ahead := m.closeAhead()
 	if m.exact.beforeInstall != nil {
 		m.exact.beforeInstall()
@@ -3432,7 +3561,57 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 	v.claims = &m.exact.claims
 	v.follow = &m.exact.follow
 	v.consumed = make([]bool, len(v.owned))
+	v.consumedAt = make([]time.Time, len(v.owned))
 	v.repeats = v.repeatReads(m.provingNoise())
+	if preSend {
+		var keepSet map[string]bool
+		if len(preSendKeep) > 0 {
+			keepSet = make(map[string]bool, len(preSendKeep))
+			for _, n := range preSendKeep {
+				if n != "" {
+					keepSet[n] = true
+				}
+			}
+		}
+		psp := &exactView{poolKey: poolKey, isPreSendPool: true}
+		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.pool) > 0 {
+			psp.pool = make(map[string]struct{}, len(prevBeforeClose.pool))
+			for n := range prevBeforeClose.pool {
+				psp.pool[n] = struct{}{}
+			}
+		} else if last := m.exact.lastPool.Load(); last != nil && len(last.names) > 0 {
+			psp.pool = make(map[string]struct{}, len(last.names))
+			for n := range last.names {
+				psp.pool[n] = struct{}{}
+			}
+		}
+		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.owned) > 0 {
+			prevBeforeClose.mu.Lock()
+			var leftovers []*models.Mock
+			for i, mk := range prevBeforeClose.owned {
+				if mk == nil || mk.Name == "" || prevBeforeClose.consumed[i] {
+					continue
+				}
+				if _, ownedByNew := v.index[mk.Name]; ownedByNew && !keepSet[mk.Name] {
+					continue
+				}
+				leftovers = append(leftovers, mk)
+			}
+			prevBeforeClose.mu.Unlock()
+			if len(leftovers) > 0 {
+				psp.gen = m.exact.gen.Add(1)
+				psp.index = make(map[string]int, len(leftovers))
+				psp.addOwned(leftovers)
+				psp.consumed = make([]bool, len(psp.owned))
+				psp.served = make([]*models.Mock, len(psp.owned))
+			}
+		}
+		psp.claims = &m.exact.claims
+		psp.follow = &m.exact.follow
+		v.preSendPool = psp
+		v.preSendGen = integrations.ElsewhereGeneration + elsewhereGens.Add(1)*elsewhereStride
+		v.preSend.Store(true)
+	}
 	for _, name := range ahead {
 		if i, ok := v.index[name]; ok && !v.isCand(i) {
 			if v.inFlight == nil {
@@ -3495,6 +3674,8 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 						delete(v.carried, a.owned.Name)
 						rolledBack = true
 					}
+				} else {
+					m.exact.claims.claimOwned(epoch, a.owned.Name, "")
 				}
 			}
 			if rolledBack {
@@ -4102,6 +4283,11 @@ func (m *MockManager) ServeExactPool(key string, names []string, ahead ...*model
 	m.vars.InScope(func(scope uint64) {
 		v.scope, v.scoped = scope, true
 		m.installExactWith(v, func(r *roundState) {
+			for _, a := range answered {
+				if !kept[a.owned.Name] {
+					m.exact.claims.claimOwned(v.installed.Epoch, a.owned.Name, "")
+				}
+			}
 			if len(v.owned) > 0 {
 				v.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", v.owned, nil)
 			}
@@ -4262,6 +4448,19 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	}
 	if under != nil {
 		under(r)
+	}
+	if psp := v.preSendPool; psp != nil {
+		psp.outside, psp.epoch, psp.kept, psp.trails = v.outside, v.epoch, v.kept, v.trails
+		psp.series, psp.startupCutoffFn = v.series, v.startupCutoffFn
+		psp.declared = v.declared
+		psp.worker, psp.skippedReads, psp.reusableWorker, psp.reusableWorkerRules = v.worker, v.skippedReads, v.reusableWorker, v.reusableWorkerRules
+		psp.bg, psp.workerOrder = v.bg, v.workerOrder
+		psp.round, psp.installed = v.round, v.installed
+		psp.scope, psp.scoped = v.scope, v.scoped
+		psp.atAppStart = !m.exact.fired.Load()
+		if len(psp.owned) > 0 {
+			psp.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", psp.owned, nil)
+		}
 	}
 	if m.exact.beforePublish != nil {
 		m.exact.beforePublish(v)
@@ -4614,7 +4813,7 @@ func (m *MockManager) exactMissKind(r *models.MockMismatchReport) string {
 		}
 		return models.MissOutsideTest
 	}
-	v := m.exactView()
+	v := m.activeReadView()
 	switch {
 	case v == nil:
 		return ""
@@ -5942,7 +6141,7 @@ func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show 
 // is open under exact serving, returns the outside-of-test candidate pool
 // separated from the next test's unanswered in-flight ("ahead") recordings.
 func (m *MockManager) OutsideTestPool(kind models.Kind) (pool, ahead []*models.Mock, ok bool) {
-	return m.outsideTestPoolIn(m.exactView(), kind)
+	return m.outsideTestPoolIn(m.activeReadView(), kind)
 }
 
 var _ integrations.OutsideTestPoolReader = (*MockManager)(nil)
@@ -5950,7 +6149,7 @@ var _ integrations.OutsideTestPoolReader = (*MockManager)(nil)
 // IsOutsideTest implements integrations.IsOutsideTestReader with zero
 // allocations, matching the ok result of OutsideTestPool.
 func (m *MockManager) IsOutsideTest() bool {
-	return m.isOutsideTestIn(m.exactView())
+	return m.isOutsideTestIn(m.activeReadView())
 }
 
 var _ integrations.IsOutsideTestReader = (*MockManager)(nil)
@@ -6432,7 +6631,16 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 		(*f)(mk.Name)
 	}
 	attempts := 0
+	callAt := time.Now()
+	if g != nil && !g.callAt.IsZero() {
+		callAt = g.callAt
+	}
 	return settleInForce(m, exactRefused, func(v *exactView) (exactVerdict, <-chan struct{}) {
+		if g != nil && g.readIn != nil && g.readIn.isPreSendPool {
+			v = g.readIn
+		} else if v != nil && v.isBeforeReqSent(callAt) {
+			v = v.preSendPool
+		}
 		retried := attempts > 0
 		attempts++
 		openAtStop := mk != nil && mk.FaultOf() != nil && mk.FaultOf().OpenAtStop
@@ -6638,11 +6846,23 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 					v.mu.Unlock()
 					return exactRefused, nil, nil
 				}
+			} else if v.isPreSendPool {
+				if !m.exact.claims.claimOwned(m.stagingEpoch.Load(), mk.Name, "") {
+					v.mu.Unlock()
+					return exactRefused, nil, nil
+				}
 			} else if m.exact.claims.isClaimed(m.stagingEpoch.Load(), mk.Name) {
 				v.mu.Unlock()
 				return exactRefused, nil, nil
 			}
 			v.consumed[i] = true
+			if i < len(v.consumedAt) {
+				if g != nil && !g.callAt.IsZero() {
+					v.consumedAt[i] = g.callAt
+				} else {
+					v.consumedAt[i] = time.Now()
+				}
+			}
 			v.order = append(v.order, i)
 			owned := v.owned[i]
 			if v.test == "" {
@@ -7190,7 +7410,7 @@ func (m *MockManager) closeTestCursors(gen uint64) {
 // move that view's sequence whichever view is in force when the commit lands.
 // False with exact serving off.
 func (m *MockManager) SequenceView() (integrations.SequenceView, bool) {
-	v := m.exactView()
+	v := m.activeReadView()
 	if v == nil {
 		return integrations.SequenceView{}, false
 	}

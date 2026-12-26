@@ -908,6 +908,9 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.serveWorkerExactly(es); err != nil {
 			return err
 		}
+		if len(ex.Ahead) > 0 {
+			return a.servePoolAhead(es, append([]string(nil), ex.Pool...), ex.Ahead)
+		}
 		return es.ServeExactPool(models.PoolKeyNone, append([]string(nil), ex.Pool...))
 	case ex.Test != "":
 		var owned []*models.Mock
@@ -939,7 +942,30 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 			inbSetter.SetInboundTestRequest(nil)
 		}
 		var err error
-		if len(ex.Concurrent) > 0 {
+		if ex.PreSend {
+			if pr, ok := es.(coreAgent.ExactTestPreSendReleaser); ok {
+				var cands []*models.Mock
+				if len(ex.Concurrent) > 0 {
+					mocks, merr := a.mocksByName(ex.Concurrent)
+					if merr != nil {
+						return fmt.Errorf("serve %s the recordings it shares: %w", ex.Test, merr)
+					}
+					cands = testMocksInOrder(ex.Concurrent, mocks)
+				}
+				var given []models.VariableBinding
+				begin := open != nil
+				if begin {
+					given = open.given
+				}
+				err = pr.ServeExactTestPreSend(ex.Test, owned, cands, begin, given, ex.PreSendKeep)
+			} else if len(ex.Concurrent) > 0 {
+				err = a.serveTestConcurrently(es, ex, owned, open)
+			} else if open != nil {
+				err = a.openExactTest(es, ex.Test, owned, open.given)
+			} else {
+				err = es.ServeExactTest(ex.Test, owned)
+			}
+		} else if len(ex.Concurrent) > 0 {
 			err = a.serveTestConcurrently(es, ex, owned, open)
 		} else if open != nil {
 			err = a.openExactTest(es, ex.Test, owned, open.given)
@@ -976,6 +1002,20 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		}
 		return unknown
 	}
+}
+
+// ReleaseExactTest releases test's pre-send gate on the proxy with the
+// request-send cutoff notBefore and reclaims any owned recording of test
+// claimed strictly before notBefore.
+func (a *Agent) ReleaseExactTest(ctx context.Context, test string, notBefore time.Time) error {
+	es, err := a.exactServer()
+	if err != nil {
+		return nil
+	}
+	if pr, ok := es.(coreAgent.ExactTestPreSendReleaser); ok {
+		return pr.ReleaseExactTest(test, notBefore)
+	}
+	return nil
 }
 
 // loadKeptLearning puts what the replay keeps of the set's first-cycle

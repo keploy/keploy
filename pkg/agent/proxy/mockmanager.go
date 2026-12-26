@@ -1659,6 +1659,9 @@ func (m *MockManager) OutsidePoolRevision(kind models.Kind) uint64 {
 var _ integrations.OutsidePoolRevisionReader = (*MockManager)(nil)
 
 func (m *MockManager) RevisionByKind(kind models.Kind) uint64 {
+	if v := m.exact.view.Load(); v != nil && v.isBeforeReqSent(time.Now()) {
+		return v.preSendGen
+	}
 	m.revMu.RLock()
 	ptr := m.revByKind[kind]
 	m.revMu.RUnlock()
@@ -1863,7 +1866,7 @@ func (m *MockManager) ensureKindTrees(kind models.Kind) (f *TreeDb, u *TreeDb) {
 // ---------- getters ----------
 
 func (m *MockManager) GetFilteredMocks() ([]*models.Mock, error) {
-	return m.getFilteredMocksIn(m.exactView())
+	return m.getFilteredMocksIn(m.activeReadView())
 }
 
 // getFilteredMocksIn is GetFilteredMocks read in v: the view in force, or the view a call held to
@@ -2013,7 +2016,7 @@ func (m *MockManager) SameRecordedTestWindow(a, b time.Time) (same, known bool) 
 // A test of keploy mock replay begun without a worker pid (SetScopeMocks) is
 // an active window too, one with no recorded-time bounds.
 func (m *MockManager) IsTestWindowActive() bool {
-	if v := m.exactView(); v != nil {
+	if v := m.activeReadView(); v != nil {
 		return v.test != ""
 	}
 	m.windowMu.RLock()
@@ -2066,7 +2069,7 @@ func (m *MockManager) windowActiveLocked() bool {
 //
 // Drop count is exposed via DroppedOutOfWindow() for observability.
 func (m *MockManager) GetFilteredMocksInWindow() ([]*models.Mock, error) {
-	return m.getFilteredMocksInWindowIn(m.exactView())
+	return m.getFilteredMocksInWindowIn(m.activeReadView())
 }
 
 // getFilteredMocksInWindowIn is GetFilteredMocksInWindow read in v: the view in force, or the view a call held to
@@ -3846,7 +3849,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 }
 
 func (m *MockManager) GetUnFilteredMocks() ([]*models.Mock, error) {
-	return m.getUnFilteredMocksIn(m.exactView())
+	return m.getUnFilteredMocksIn(m.activeReadView())
 }
 
 // getUnFilteredMocksIn is GetUnFilteredMocks read in v: the view in force, or the view a call held to
@@ -5653,7 +5656,7 @@ func (m *MockManager) HasMocksByKind(kind models.Kind, match func(*models.Mock) 
 }
 
 func (m *MockManager) GetFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {
-	return m.getFilteredMocksByKindIn(m.exactView(), kind)
+	return m.getFilteredMocksByKindIn(m.activeReadView(), kind)
 }
 
 // getFilteredMocksByKindIn is GetFilteredMocksByKind read in v: the view in force, or the view a call held to
@@ -5681,7 +5684,7 @@ func (m *MockManager) getFilteredMocksByKindIn(v *exactView, kind models.Kind) (
 }
 
 func (m *MockManager) GetUnFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {
-	return m.getUnFilteredMocksByKindIn(m.exactView(), kind)
+	return m.getUnFilteredMocksByKindIn(m.activeReadView(), kind)
 }
 
 // getUnFilteredMocksByKindIn is GetUnFilteredMocksByKind read in v: the view in force, or the view a call held to
@@ -9552,6 +9555,37 @@ func (m *MockManager) GetConsumedMocks() []models.MockState {
 	m.dropAnsweredInLocked()
 	m.consumedMu.Unlock()
 	return out
+}
+
+// unflagConsumed removes reclaimed mock names from the pending drain list
+// when ReleaseExactTest gives back recordings taken before reqSentAt.
+func (m *MockManager) unflagConsumed(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	drop := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n != "" {
+			drop[n] = true
+		}
+	}
+	m.consumedMu.Lock()
+	defer m.consumedMu.Unlock()
+	if len(m.consumedList) == 0 {
+		return
+	}
+	kept := m.consumedList[:0]
+	for _, st := range m.consumedList {
+		if drop[st.Name] {
+			continue
+		}
+		kept = append(kept, st)
+	}
+	m.consumedList = kept
+	m.consumedIndex = make(map[string]int, len(kept))
+	for i, st := range kept {
+		m.consumedIndex[st.Name] = i
+	}
 }
 
 // GetPersistentConsumed returns a COPY of the never-drained per-name

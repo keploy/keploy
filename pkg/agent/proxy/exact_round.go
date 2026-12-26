@@ -563,6 +563,7 @@ type roundGuard struct {
 	staging  bool
 	restaged bool
 	readIn   *exactView
+	callAt   time.Time
 }
 
 // readAtAppStart reports whether the call guarded by g was read before the
@@ -796,6 +797,10 @@ func (m *MockManager) RoundSnapshot(q integrations.RoundQuery) (integrations.Rou
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	v := m.exact.view.Load()
+	preSend := v != nil && v.isBeforeReqSent(markedAt)
+	if preSend {
+		v = v.preSendPool
+	}
 	if v == nil {
 		bg, exact := m.servedBackground(nil)
 		if !exact || q.Kind == "" {
@@ -856,7 +861,11 @@ func (m *MockManager) RoundSnapshot(q integrations.RoundQuery) (integrations.Rou
 		s.Learn.Set, s.Learn.Order = p.Set, p.Order
 		s.Learn.Answered = t.AnsweredMocks()
 	}
-	s.Phase, s.Boundary, s.Ended = m.phaseLocked(v, s.Learn)
+	if preSend {
+		s.Phase, s.Boundary, s.Ended = integrations.RoundBetween, "", ""
+	} else {
+		s.Phase, s.Boundary, s.Ended = m.phaseLocked(v, s.Learn)
+	}
 	s.Open = s.Phase == integrations.RoundInTest
 	read("learn")
 
@@ -1268,11 +1277,13 @@ const restagedWhy = "the staging moved: the test set was staged again"
 // staging call was marked in (heldScope). restaged reports whether a read or
 // a consume door of it found the staging moved since.
 func (m *MockManager) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
+	callAt := call.At()
 	h := &heldScope{
-		roundScope:    roundScope{MockManager: m, g: roundGuard{at: integrations.RoundAt{Epoch: call.Epoch()}, staging: true}},
-		heldIn:        m.exactView(),
+		roundScope:    roundScope{MockManager: m, g: roundGuard{at: integrations.RoundAt{Epoch: call.Epoch()}, staging: true, callAt: callAt}},
+		heldIn:        m.activeReadView(),
 		loginPairsGen: m.loginPairsGen.Load(),
 		trackerAhead:  call.TrackerAhead(),
+		callAt:        callAt,
 	}
 	h.read.at, h.read.known = call.Round()
 	snapped := false
@@ -1347,6 +1358,10 @@ type heldScope struct {
 	// live view has not yet transitioned from the pool view to the opening
 	// test (eliminating the TrackerAhead TOCTOU split-brain).
 	trackerAhead bool
+	// callAt records the call's arrival timestamp from CallRound.At() so
+	// calls proven before a test view's request-send cutoff always read its
+	// preSendPool rather than the newly opened test's own recordings.
+	callAt time.Time
 	// hideBg says the call is one of them (HidesBackground): the set's
 	// background is in none of h's reads but KindBackground's, and its doors
 	// refuse it (hides).
@@ -1435,9 +1450,19 @@ var (
 // the walk) walks the view it was read in, its cursor and its window, never
 // the next view's; while h reads in the view in force (readView), that
 // view's.
+func (h *heldScope) callAtOrNow() time.Time {
+	if !h.callAt.IsZero() {
+		return h.callAt
+	}
+	return time.Now()
+}
+
 func (h *heldScope) SequenceView() (integrations.SequenceView, bool) {
 	if h.g.readIn != nil {
 		return h.seq, true
+	}
+	if v := h.exactView(); v != nil && v.isBeforeReqSent(h.callAtOrNow()) {
+		return h.MockManager.sequenceViewOf(v.preSendPool), true
 	}
 	return h.MockManager.SequenceView()
 }
@@ -1463,7 +1488,11 @@ func (h *heldScope) readView() *exactView {
 	if h.g.readIn != nil {
 		return h.g.readIn
 	}
-	return h.exactView()
+	v := h.exactView()
+	if v != nil && v.isBeforeReqSent(h.callAtOrNow()) {
+		return v.preSendPool
+	}
+	return v
 }
 
 // IsTestWindowActive implements integrations.TestWindows' question for h's
@@ -1654,8 +1683,14 @@ func (h *heldScope) HeaderPreferencePairs() *models.HeaderPreferencePairs {
 
 // TrackerAhead implements integrations.TrackerAheadTeller so
 // integrations.OutsideTestView returns false for calls marked while the learn
-// tracker had already opened the next test ahead of the store's view.
+// tracker had already opened the next test ahead of the store's view, unless
+// the call's arrival is proven before that test's request-send cutoff.
 func (h *heldScope) TrackerAhead() bool {
+	if h.g.readIn == nil {
+		if v := h.exactView(); v != nil && v.isBeforeReqSent(h.callAtOrNow()) {
+			return false
+		}
+	}
 	return h.trackerAhead
 }
 
@@ -1666,6 +1701,11 @@ func (h *heldScope) TrackerAhead() bool {
 // keploy mock replay), return (false, false) so OutsideTestView falls through
 // to ask OutsideTestPool.
 func (h *heldScope) OutsideTestView() (bool, bool) {
+	if h.g.readIn == nil {
+		if v := h.exactView(); v != nil && v.isBeforeReqSent(h.callAtOrNow()) {
+			return true, true
+		}
+	}
 	if h.heldIn == nil {
 		return false, false
 	}
@@ -1714,7 +1754,13 @@ func (h *heldScope) generation(g uint64) uint64 {
 // was marked from (viewGone), which a test's begin or end has since
 // replaced.
 func (h *heldScope) elsewhere() bool {
-	return (h.g.readIn != nil && h.g.readIn != h.exactView()) || h.viewGone()
+	if h.g.readIn != nil {
+		return h.g.readIn != h.exactView() || h.viewGone()
+	}
+	if v := h.exactView(); v != nil && v.isBeforeReqSent(h.callAtOrNow()) {
+		return true
+	}
+	return h.viewGone()
 }
 
 // viewGone reports whether h reads for the miss of a call marked from a

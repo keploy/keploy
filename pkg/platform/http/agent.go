@@ -84,8 +84,9 @@ type AgentClient struct {
 	conf         *config.Config
 	agentCmd     *exec.Cmd             // Track the agent process
 	agentPTY     *agentUtils.PTYHandle // Track the PTY handle for interactive commands
-	mu           sync.Mutex
-	agentCancel  context.CancelFunc // Function to cancel the agent context
+	mu                 sync.Mutex
+	agentCancel        context.CancelFunc // Function to cancel the agent context
+	releaseUnsupported atomic.Bool        // cached true when talking to an older agent without /test-window/release
 
 	// agentContainer is the container Setup set the agent up to run in, in a
 	// docker mode (docker run, or as a service docker compose starts): the
@@ -5776,6 +5777,49 @@ func (a *AgentClient) CloseActiveTestWindow(ctx context.Context, testName string
 	if res.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(res.Body)
 		return fmt.Errorf("close active test window returned status %d: %s", res.StatusCode, string(body))
+	}
+	return nil
+}
+
+// ReleaseExactTest releases a test view held in pre-send mode on the agent
+// right before SimulateRequest sends the test's request, reclaiming any owned
+// recording taken strictly before notBefore. An older agent without the route
+// returns 404 and is cached as a no-op.
+func (a *AgentClient) ReleaseExactTest(ctx context.Context, testName string, notBefore time.Time) error {
+	if a.releaseUnsupported.Load() {
+		return nil
+	}
+	endpoint := fmt.Sprintf("%s/test-window/release", a.conf.AgentURI())
+	sep := "?"
+	if testName != "" {
+		endpoint += sep + "test=" + neturl.QueryEscape(testName)
+		sep = "&"
+	}
+	if !notBefore.IsZero() {
+		endpoint += sep + "not_before_ns=" + strconv.FormatInt(notBefore.UTC().UnixNano(), 10)
+	}
+	req, err := newAgentRequest(ctx, "POST", endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %s", err.Error())
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := doAgent(&a.client, req)
+	if err != nil {
+		return fmt.Errorf("failed to release exact test: %s", err.Error())
+	}
+	defer func() {
+		if closeErr := res.Body.Close(); closeErr != nil {
+			utils.LogError(a.logger, closeErr, "failed to close response body for release-exact-test; safe to ignore once")
+		}
+	}()
+	if res.StatusCode == http.StatusNotFound {
+		a.releaseUnsupported.Store(true)
+		return nil // older agent without the endpoint
+	}
+	if res.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(res.Body)
+		return fmt.Errorf("release exact test returned status %d: %s", res.StatusCode, string(body))
 	}
 	return nil
 }

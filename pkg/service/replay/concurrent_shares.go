@@ -420,6 +420,10 @@ func (p *exactPlan) concurrentServing(name string) []string {
 		overlapOnly = len(sources) == 0
 		sources = append(sources, s)
 	}
+	if s := p.inFlightBackgroundCandidatesFor(name); len(s) > 0 {
+		overlapOnly = false
+		sources = append(sources, s)
+	}
 	if s := p.omittedCands[name]; len(s) > 0 {
 		overlapOnly = false
 		sources = append(sources, s)

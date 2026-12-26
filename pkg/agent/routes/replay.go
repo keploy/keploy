@@ -208,6 +208,29 @@ func (a *Agent) CloseActiveTestWindow(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, map[string]string{"status": "ok"})
 }
 
+// ReleaseExactTest releases a test view held in pre-send mode once keploy test
+// is ready to send the test's request, reclaiming any owned recording taken
+// strictly before not_before_ns.
+func (a *Agent) ReleaseExactTest(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var notBefore time.Time
+	if raw := strings.TrimSpace(r.URL.Query().Get("not_before_ns")); raw != "" {
+		if ns, err := strconv.ParseInt(raw, 10, 64); err == nil && ns > 0 {
+			notBefore = time.Unix(0, ns).UTC()
+		}
+	}
+	if rel, ok := a.svc.(interface {
+		ReleaseExactTest(context.Context, string, time.Time) error
+	}); ok {
+		if err := rel.ReleaseExactTest(r.Context(), r.URL.Query().Get("test"), notBefore); err != nil {
+			respondAgent(w, r, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	render.Status(r, http.StatusOK)
+	render.JSON(w, r, map[string]string{"status": "ok"})
+}
+
 // storeMocksBody is a /storemocks body with its Content-Encoding undone: the
 // body itself when there is none, a streaming zstd reader for "zstd". Any other
 // encoding is an error, since reading it as gob would only fail later and less
