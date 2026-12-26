@@ -194,7 +194,7 @@ func tryReclaimMySQLStolenOwnWrite(
 	liveStatementParams int,
 	decodeCtx *wire.DecodeContext,
 ) *models.Mock {
-	if mockDb == nil || gate == nil || req.Header == nil || liveSQL == "" || sqlIsReadOnly(liveSQL) {
+	if mockDb == nil || gate == nil || req.Header == nil || liveSQL == "" || sqlIsReadOnly(liveSQL) || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
 	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {

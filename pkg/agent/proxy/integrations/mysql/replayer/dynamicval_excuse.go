@@ -1819,6 +1819,9 @@ func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, re
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
 	}
+	if opts.MockReplay {
+		return dynamicval.VerdictDifferent, "mock_replay_diff"
+	}
 
 	// Structural JSON check for non-identifier values: JSON container vs plain
 	// text is always refused; two JSON containers are compared structurally
@@ -2292,6 +2295,13 @@ func mysqlCandidateEqualAndDateStats(
 						equalNonDateLeaves++
 					}
 				}
+			} else if mysqlLooksLikeJSONContainerText(unquoteSQLLiteral(recShape.literals[k])) &&
+				mysqlLooksLikeJSONContainerText(unquoteSQLLiteral(liveShape.literals[k])) {
+				if rh, rOK := mysqlSlotValueHash(unquoteSQLLiteral(recShape.literals[k])); rOK {
+					if lh, lOK := mysqlSlotValueHash(unquoteSQLLiteral(liveShape.literals[k])); lOK && rh == lh {
+						equalNonDateLeaves++
+					}
+				}
 			}
 		}
 	case comStmtExecute:
@@ -2330,6 +2340,12 @@ func mysqlCandidateEqualAndDateStats(
 						}
 					} else if !isMySQLMeasuredEqualLeaf(colName, ls) {
 						equalNonDateLeaves++
+					}
+				} else if mysqlLooksLikeJSONContainerText(rs) && mysqlLooksLikeJSONContainerText(ls) {
+					if rh, rOK := mysqlSlotValueHash(rs); rOK {
+						if lh, lOK := mysqlSlotValueHash(ls); lOK && rh == lh {
+							equalNonDateLeaves++
+						}
 					}
 				}
 			} else if !rOK && !lOK && paramValueEqual(recParams[k].Value, liveParams[k].Value, nil) {

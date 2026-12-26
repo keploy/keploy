@@ -520,7 +520,7 @@ func pickMySQLInTestBackgroundWrite(
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false
 	}
-	if writeRepeatRefused || mockDb == nil || integrations.IsOutsideTest(mockDb) || isMySQLLearnRound(ctx) {
+	if writeRepeatRefused || mockDb == nil || integrations.IsOutsideTest(mockDb) || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return nil, false
 	}
 	shapeKey, ok := mysqlWriteShapeOfLive(req, liveSQL, liveStatementParams)

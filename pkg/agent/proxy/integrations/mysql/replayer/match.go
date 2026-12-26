@@ -2468,21 +2468,23 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					if ctx != nil && ctx.Err() != nil {
 						return nil, false, nil, ctx.Err()
 					}
-					responseCopy := &mysql.Response{
-						PacketBundle: ent.resp.PacketBundle,
-						Payload:      ent.resp.Payload,
+					if ent.mock.Name == "" || mockDb.MarkMockAsUsed(*ent.mock) {
+						responseCopy := &mysql.Response{
+							PacketBundle: ent.resp.PacketBundle,
+							Payload:      ent.resp.Payload,
+						}
+						responseCopy = bindPreparedStmtResponse(logger, debugOn, req, responseCopy, decodeCtx)
+						stateServed(ctx, ent.mock, &req.PacketBundle, &responseCopy.PacketBundle)
+						if opts.served != nil {
+							*opts.served = servedRecording{mock: ent.mock, own: false, window: winStart}
+						}
+						integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+							Kind:     models.MySQL,
+							Matched:  true,
+							MockName: ent.mock.Name,
+						})
+						return responseCopy, true, nil, nil
 					}
-					responseCopy = bindPreparedStmtResponse(logger, debugOn, req, responseCopy, decodeCtx)
-					stateServed(ctx, ent.mock, &req.PacketBundle, &responseCopy.PacketBundle)
-					if opts.served != nil {
-						*opts.served = servedRecording{mock: ent.mock, own: false, window: winStart}
-					}
-					integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
-						Kind:     models.MySQL,
-						Matched:  true,
-						MockName: ent.mock.Name,
-					})
-					return responseCopy, true, nil, nil
 				}
 			}
 		} else if req.Header.Type == sCOM_STMT_CLOSE {
@@ -2493,16 +2495,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						if ctx != nil && ctx.Err() != nil {
 							return nil, false, nil, ctx.Err()
 						}
-						stateServed(ctx, cm, &req.PacketBundle, nil)
-						if opts.served != nil {
-							*opts.served = servedRecording{mock: cm, own: false, window: winStart}
+						if cm.Name == "" || mockDb.MarkMockAsUsed(*cm) {
+							stateServed(ctx, cm, &req.PacketBundle, nil)
+							if opts.served != nil {
+								*opts.served = servedRecording{mock: cm, own: false, window: winStart}
+							}
+							integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
+								Kind:     models.MySQL,
+								Matched:  true,
+								MockName: cm.Name,
+							})
+							return &mysql.Response{}, true, nil, nil
 						}
-						integrations.RecordCallOutcome(mockDb, integrations.CallOutcomeEvent{
-							Kind:     models.MySQL,
-							Matched:  true,
-							MockName: cm.Name,
-						})
-						return &mysql.Response{}, true, nil, nil
 					}
 				}
 			}

@@ -2622,6 +2622,9 @@ func pickExcusedMySQLMockWithOpts(
 	// each candidate in recorded order in a single pass and stops at the first
 	// fit.
 	learnRound := isMySQLLearnRound(ctx)
+	if !learnRound && integrations.MockReplaySession(mockDb) {
+		return mysqlExcusedPick{}
+	}
 	if learnRound {
 		mayHaveJSON := mysqlRequestMayHaveJSON(req, sqlText)
 		mayHaveInList := hasSQLInKeyword(sqlText)
@@ -3254,7 +3257,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 	appMadeOrOrderOnly bool,
 	probed bool,
 ) mysqlExcusedPick {
-	if len(cands) == 0 || gate == nil || liveSQL == "" || isMySQLLearnRound(ctx) {
+	if len(cands) == 0 || gate == nil || liveSQL == "" || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return mysqlExcusedPick{}
 	}
 	var baseOpts dynamicval.Options

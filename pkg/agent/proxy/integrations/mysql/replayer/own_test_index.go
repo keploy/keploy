@@ -461,10 +461,12 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 		}
 		if isWriteCmd {
 			liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
-			if dynamicval.IsMeasuredEqualValue("", liveClean) {
+			if !mysqlLooksLikeJSONContainerText(liveClean) && dynamicval.IsMeasuredEqualValue("", liveClean) {
 				recClean := unquoteSQLLiteral(strings.TrimPrefix(recVals[k], mysqlSlotBytesPrefix))
-				if _, knd, _ := dynamicval.MatchFieldValueVerdict("", recClean, liveClean, cOpts); knd == dynamicval.KindMeasured {
-					continue
+				if !mysqlLooksLikeJSONContainerText(recClean) {
+					if _, knd, _ := dynamicval.MatchFieldValueVerdict("", recClean, liveClean, cOpts); knd == dynamicval.KindMeasured {
+						continue
+					}
 				}
 			}
 		}
@@ -477,11 +479,14 @@ func (b *mysqlOwnShapeBucket) noLaterExactForDifferingSlotsLocked(
 		if !hOK {
 			return false
 		}
-		if recSum, rOK := mysqlSlotValueHash(recVals[k]); rOK && recSum == sum {
-			if rawMax, exists := b.slotValRawMaxPos[mysqlSlotValKey{slot: k, sum: mysqlSHA256String(liveVals[k])}]; exists && rawMax > maxAllowedPos {
-				return false
+		if mysqlLooksLikeJSONContainerText(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix)) &&
+			mysqlLooksLikeJSONContainerText(strings.TrimPrefix(recVals[k], mysqlSlotBytesPrefix)) {
+			if recSum, rOK := mysqlSlotValueHash(recVals[k]); rOK && recSum == sum {
+				if rawMax, exists := b.slotValRawMaxPos[mysqlSlotValKey{slot: k, sum: mysqlSHA256String(liveVals[k])}]; exists && rawMax > maxAllowedPos {
+					return false
+				}
+				continue
 			}
-			continue
 		}
 		if maxPos, exists := b.slotValMaxPos[mysqlSlotValKey{slot: k, sum: sum}]; exists && maxPos > maxAllowedPos {
 			return false
@@ -1185,6 +1190,9 @@ func tryMySQLOwnTestIndexFastPath(
 	refused map[*models.Mock]struct{},
 	bound *models.Mock,
 ) mysqlFastPathResult {
+	if integrations.MockReplaySession(mockDb) {
+		return mysqlFastPathResult{}
+	}
 	idx := getOrBuildMySQLOwnTestIndex(mockDb)
 	if idx == nil {
 		return mysqlFastPathResult{}
@@ -1855,9 +1863,15 @@ func tryMySQLOwnTestIndexFastPath(
 			unclearEarlyOK = bucket.noLaterExactForDifferingSlotsLocked(req, sqlText, liveStatementParams, m, pos, startIdx, baseOpts, isWriteCmd)
 			idx.mu.Unlock()
 		}
-		canEarlyReturn := (allowPromotedEarly && candRank.unclear == 0 && !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots &&
+		appEarlyOK := allowPromotedEarly && candRank.unclear == 0 && !candRank.served && candRank.knownReqDateEqual >= liveReqDateSlots &&
 			(liveDateSlots == 0 || tracker.strictClockDates > 0 || tracker.sameMonthDates > 0 || len(bucket.mocks) > 32 || (liveReqDateSlots > 0 && candRank.knownReqDateEqual >= liveReqDateSlots)) &&
-			(v == dynamicval.VerdictAppMinted || (liveDateSlots > 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0)))) ||
+			(v == dynamicval.VerdictAppMinted || (liveDateSlots > 0 && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0)))
+		if appEarlyOK && candRank.diffLeaves > 0 && pos >= 0 && mysqlRequestMayHaveJSON(req, sqlText) {
+			idx.mu.Lock()
+			appEarlyOK = bucket.noLaterExactForDifferingSlotsLocked(req, sqlText, liveStatementParams, m, pos, startIdx, baseOpts, isWriteCmd)
+			idx.mu.Unlock()
+		}
+		canEarlyReturn := appEarlyOK ||
 			unclearEarlyOK ||
 			(baseOpts.IndexIncomplete && len(longTextCands) == 0 && len(promotedDateCands) == 0)
 		if authRank <= minAuthRank && canEarlyReturn && betterCand {

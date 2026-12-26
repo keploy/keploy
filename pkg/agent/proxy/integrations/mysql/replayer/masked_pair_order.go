@@ -160,8 +160,18 @@ func (s *mysqlMaskedPairState) score(key mysqlMaskedTestKey, pairs []mysqlMasked
 	return knownMatches, knownConflicts
 }
 
+func mysqlStoreViewKept(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil || integrations.MockReplaySession(mockDb) {
+		return false
+	}
+	if rev, ok := integrations.OutsidePoolRevision(mockDb, models.MySQL); ok && !integrations.KeptGeneration(rev) {
+		return false
+	}
+	return true
+}
+
 func activeMaskedPairTestKey(mockDb integrations.MockMemDb) (mysqlMaskedTestKey, bool) {
-	if mockDb == nil || integrations.IsOutsideTest(mockDb) {
+	if mockDb == nil || integrations.IsOutsideTest(mockDb) || !mysqlStoreViewKept(mockDb) {
 		return mysqlMaskedTestKey{}, false
 	}
 	if ol, ok := mockDb.(integrations.OwnedLister); ok {

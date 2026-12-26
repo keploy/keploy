@@ -1381,3 +1381,141 @@ func TestMySQL_Row45AuditTxIsolationAndWordSkeletonReclaim(t *testing.T) {
 		}
 	})
 }
+
+func TestMySQL_OutsidePreparedClockWrite_ControlAndNegative(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 1, 26, 32, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 1, 26, 58, 0, time.UTC)
+
+	const sqlStmt = "INSERT INTO f_mysqlprep_noat_own0_write(val, k) VALUES (?, ?)"
+	mkExec := func(id uint32, k string) mysql.Request {
+		return mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{
+					Header: &mysql.Header{SequenceID: 0},
+					Type:   "COM_STMT_EXECUTE",
+				},
+				Meta: map[string]string{"query": sqlStmt},
+				Message: &mysql.StmtExecutePacket{
+					Status:            0x17,
+					StatementID:       id,
+					Flags:             8,
+					IterationCount:    1,
+					ParameterCount:    2,
+					NewParamsBindFlag: 1,
+					Parameters: []mysql.Parameter{
+						{Type: 0xfe, Value: "w"},
+						{Type: 0xfe, Value: k},
+					},
+				},
+			},
+		}
+	}
+
+	mOut := nbMock("out-prep-own0-write", 10, models.LifetimeSession,
+		map[string]string{"connID": "14", "database": "shop"},
+		recBase,
+		mkExec(32, "2026-12-25"),
+		nbOKResp("own0-ok", 1),
+	)
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		visit(mOut.Name, func() (*models.Mock, error) { return mOut, nil })
+		return nil
+	})
+	mm.SetMocksWithWindow(nil, []*models.Mock{mOut}, models.BaseTime, recBase.Add(time.Minute))
+	mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
+	mm.ServeExactWorker([]string{mOut.Name})
+	mm.ServeExactTest("T-own0-write-out", nil)
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	dc := &wire.DecodeContext{
+		Database:      "shop",
+		StmtIDToQuery: map[uint32]string{32: sqlStmt},
+	}
+
+	// Wrong day (2026-12-24 when clock moved +1d from 2026-12-25 -> 2026-12-26) must be REFUSED.
+	if _, okWrong, _, errWrong := replayer.MatchForTest(ctx, zap.NewNop(), mkExec(32, "2026-12-24"), mm, dc); errWrong != nil || okWrong {
+		t.Fatalf("wrong day outside prepared write must be refused: ok=%v err=%v", okWrong, errWrong)
+	}
+
+	// Exact clock-distance day (2026-12-26) must be answered ONCE even with LastInsertID=1.
+	rr, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), mkExec(32, "2026-12-26"), mm, dc)
+	if err != nil || !ok || rr == nil || rr.Payload != "own0-ok" {
+		t.Fatalf("outside prepared clock write control: want own0-ok, got ok=%v resp=%v err=%v miss=%s", ok, rr, err, miss)
+	}
+
+	// Second call to the same single outside write (LastInsertID=1) must NOT repeat.
+	if _, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), mkExec(32, "2026-12-26"), mm, dc); err2 != nil || ok2 {
+		t.Fatalf("second call to single outside prepared write must be refused: ok=%v err=%v", ok2, err2)
+	}
+}
+
+func TestMySQL_MockReplaySession_RefusesDynamicAndClockDrift(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := recBase.Add(24 * time.Hour)
+
+	mUUID := nbMock("mr-uuid", 1, models.LifetimePerTest,
+		map[string]string{"connID": "c1", "database": "shop"},
+		recBase,
+		nbQueryReq("INSERT INTO jobs(id, day) VALUES ('550e8400-e29b-41d4-a716-446655440000', '2026-12-25')"),
+		nbOKResp("uuid-ok", 1),
+	)
+	mDate := nbMock("mr-date", 2, models.LifetimePerTest,
+		map[string]string{"connID": "c1", "database": "shop"},
+		recBase.Add(time.Second),
+		nbQueryReq("SELECT val FROM reports WHERE day = '2026-12-25'"),
+		nbOKResp("date-ok", 0),
+	)
+	mExact := nbMock("mr-exact", 3, models.LifetimePerTest,
+		map[string]string{"connID": "c1", "database": "shop"},
+		recBase.Add(2*time.Second),
+		nbQueryReq("SELECT val FROM items WHERE k = 'alpha-1'"),
+		nbOKResp("exact-ok", 0),
+	)
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetMockReplaySession(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, m := range []*models.Mock{mUUID, mDate, mExact} {
+			visit(m.Name, func() (*models.Mock, error) { return m, nil })
+		}
+		return nil
+	})
+	mm.SetMocksWithWindow([]*models.Mock{mUUID, mDate, mExact}, nil, models.BaseTime, recBase.Add(time.Minute))
+	mm.ServeExactTest("T-mock-replay", []*models.Mock{mUUID, mDate, mExact})
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	dc := &wire.DecodeContext{Database: "shop"}
+
+	// Differing UUID + clock date must be REFUSED during mock replay.
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("INSERT INTO jobs(id, day) VALUES ('660e8400-e29b-41d4-a716-446655440001', '2026-12-26')"), mm, dc); err != nil || ok {
+		t.Fatalf("mock replay UUID+date drift must be refused: ok=%v err=%v", ok, err)
+	}
+	// Differing clock-distance date on read must be REFUSED during mock replay.
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("SELECT val FROM reports WHERE day = '2026-12-26'"), mm, dc); err != nil || ok {
+		t.Fatalf("mock replay clock-distance read must be refused: ok=%v err=%v", ok, err)
+	}
+	// Differing literal (one-byte change) must be REFUSED during mock replay.
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("SELECT val FROM items WHERE k = 'alpha-2'"), mm, dc); err != nil || ok {
+		t.Fatalf("mock replay one-byte diff must be refused: ok=%v err=%v", ok, err)
+	}
+	// Exact match must still ANSWER during mock replay.
+	rr, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq("SELECT val FROM items WHERE k = 'alpha-1'"), mm, dc)
+	if err != nil || !ok || rr == nil || rr.Payload != "exact-ok" {
+		t.Fatalf("mock replay exact match: want exact-ok, got ok=%v resp=%v err=%v miss=%s", ok, rr, err, miss)
+	}
+}

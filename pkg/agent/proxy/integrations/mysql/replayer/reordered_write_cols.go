@@ -1196,6 +1196,9 @@ func pickReorderedMySQLWriteMockWithStop(
 		return mysqlExcusedPick{}
 	}
 	learnRound := isMySQLLearnRound(ctx)
+	if !learnRound && integrations.MockReplaySession(mockDb) {
+		return mysqlExcusedPick{}
+	}
 	var baseOpts dynamicval.Options
 	if !learnRound {
 		if probed {
@@ -1921,7 +1924,7 @@ func pickMySQLOutsideChangedWriteMock(
 	liveStatementParams int,
 	decodeCtx *wire.DecodeContext,
 ) *models.Mock {
-	if len(cands) == 0 || liveSQL == "" || req.Header == nil {
+	if len(cands) == 0 || liveSQL == "" || req.Header == nil || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
 	reqType := req.Header.Type
@@ -2528,6 +2531,9 @@ func mysqlClockOffsetDelta(rec, live string, recAt, now time.Time) (delta time.D
 // scanning unrelated world timezones where a 06:50 UTC recording and an 08:39
 // UTC replay could straddle a distant midnight and alias yesterday with today).
 func mysqlPlainDateSameClockDistance(rec, live string, opts dynamicval.Options) bool {
+	if opts.MockReplay {
+		return false
+	}
 	rDate, rOK := parseMySQLCalendarDate(rec)
 	lDate, lOK := parseMySQLCalendarDate(live)
 	if !rOK || !lOK || opts.RecordedAt.IsZero() {
@@ -2599,7 +2605,7 @@ func parseMySQLRoundedBucketTime(s string) (t time.Time, hasTZ bool, isMidnight 
 // holds identically for UTC and non-UTC apps (e.g. IST UTC+05:30).
 // Midnight-to-midnight pairs are left to calendar-day distance.
 func mysqlRoundedSlotOffsetWithinStep(rec, live string, opts dynamicval.Options) (time.Duration, bool) {
-	if rec == "" || live == "" || rec == live || opts.RecordedAt.IsZero() {
+	if opts.MockReplay || rec == "" || live == "" || rec == live || opts.RecordedAt.IsZero() {
 		return 0, false
 	}
 	if (opts.IsKnownValue != nil && opts.IsKnownValue(live)) ||
@@ -3646,10 +3652,12 @@ func mysqlNoLaterExactInCands(
 		}
 		if isInTestWrite {
 			liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
-			if dynamicval.IsMeasuredEqualValue("", liveClean) {
+			if !mysqlLooksLikeJSONContainerText(liveClean) && dynamicval.IsMeasuredEqualValue("", liveClean) {
 				recClean := unquoteSQLLiteral(strings.TrimPrefix(recVals[k], mysqlSlotBytesPrefix))
-				if _, knd, _ := dynamicval.MatchFieldValueVerdict("", recClean, liveClean, cOpts); knd == dynamicval.KindMeasured {
-					continue
+				if !mysqlLooksLikeJSONContainerText(recClean) {
+					if _, knd, _ := dynamicval.MatchFieldValueVerdict("", recClean, liveClean, cOpts); knd == dynamicval.KindMeasured {
+						continue
+					}
 				}
 			}
 		}
@@ -5375,11 +5383,11 @@ func pickMySQLClockDistanceMockWithOutside(
 	reordered bool,
 	allowOutside bool,
 ) *models.Mock {
-	if len(cands) == 0 || liveSQL == "" || req.Header == nil || isMySQLLearnRound(ctx) {
+	if len(cands) == 0 || liveSQL == "" || req.Header == nil || isMySQLLearnRound(ctx) || integrations.MockReplaySession(mockDb) {
 		return nil
 	}
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
-	if baseOpts.Now.IsZero() || baseOpts.IndexIncomplete {
+	if baseOpts.MockReplay || baseOpts.Now.IsZero() || baseOpts.IndexIncomplete {
 		return nil
 	}
 	if mockDb != nil {
@@ -5398,10 +5406,13 @@ func pickMySQLClockDistanceMockWithOutside(
 				c0Opts.RecordedAt = cands[0].Spec.ReqTimestampMock
 				for k := range liveVals {
 					liveClean := unquoteSQLLiteral(strings.TrimPrefix(liveVals[k], mysqlSlotBytesPrefix))
-					if !dynamicval.IsMeasuredEqualValue("", liveClean) {
+					if mysqlLooksLikeJSONContainerText(liveClean) || !dynamicval.IsMeasuredEqualValue("", liveClean) {
 						continue
 					}
 					rec0Clean := unquoteSQLLiteral(strings.TrimPrefix(rec0Vals[k], mysqlSlotBytesPrefix))
+					if mysqlLooksLikeJSONContainerText(rec0Clean) {
+						continue
+					}
 					if rec0Clean == liveClean {
 						return nil
 					}
@@ -5495,7 +5506,10 @@ func pickMySQLClockDistanceMockWithOutside(
 				continue
 			}
 			if isWrite && !wantOwn && mysqlIsInOpenTest(mockDb) {
-				if _, ok := mysqlPureOKReceipt(m); !ok {
+				if isMySQLOutsideMockUsed(mockDb, m.Name) || isMySQLMockServedInReplay(mockDb, m.Name) {
+					continue
+				}
+				if mysqlCandidateHasClockDistanceMismatch(mockDb, m, gate, liveSQL, req, baseOpts, true, true, true, nil) {
 					continue
 				}
 			}
