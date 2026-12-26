@@ -126,19 +126,20 @@ func TestPostResponseCallsAreNoticeInEveryWindow(t *testing.T) {
 					}
 					callAt = time.Now().Add(d)
 					return models.UnmatchedCall{
-						Protocol:      "HTTP",
-						ActualSummary: "POST /audit",
-						Destination:   "audit:8080",
-						ClosestMock:   "mock-audit-1",
-						Differs:       []string{"body.ts"},
-						Kind:          models.MissInTest,
-						Marked:        models.MissMark{Known: true, Test: owner},
-						Late:          late,
-						MadeIn:        owner,
-						Between:       between,
-						TrailsOf:      trails,
-						At:            callAt,
-						ArrivalAt:     true,
+						Protocol:        "HTTP",
+						ActualSummary:   "POST /audit",
+						Destination:     "audit:8080",
+						ClosestMock:     "mock-audit-1",
+						Differs:         []string{"body.ts"},
+						Kind:            models.MissInTest,
+						Marked:          models.MissMark{Known: true, Test: owner},
+						Late:            late,
+						MadeIn:          owner,
+						Between:         between,
+						TrailsOf:        trails,
+						At:              callAt,
+						ArrivalAt:       true,
+						KernelArrivalAt: true,
 					}
 				}
 
@@ -476,13 +477,14 @@ func TestClearResponseReceivedPreventsStaleRetryExcuse(t *testing.T) {
 	sc.clearResponseReceived("test-1")
 
 	call := models.UnmatchedCall{
-		Protocol:      "HTTP",
-		ActualSummary: "POST /charge",
-		ClosestMock:   "mock-charge-1",
-		Kind:          models.MissInTest,
-		Marked:        models.MissMark{Known: true, Test: "test-1"},
-		At:            t1.Add(10 * time.Millisecond),
-		ArrivalAt:     true,
+		Protocol:        "HTTP",
+		ActualSummary:   "POST /charge",
+		ClosestMock:     "mock-charge-1",
+		Kind:            models.MissInTest,
+		Marked:          models.MissMark{Known: true, Test: "test-1"},
+		At:              t1.Add(10 * time.Millisecond),
+		ArrivalAt:       true,
+		KernelArrivalAt: true,
 	}
 	rest, taken := sc.takeOfSplit([]models.UnmatchedCall{call}, "test-1")
 	if len(rest) != 1 || len(taken) != 0 {
@@ -565,16 +567,17 @@ func TestTrailsOfPrecedenceOverMarkedTest(t *testing.T) {
 		sc.noteResponseReceived("test-2", t2Resp)
 
 		call := models.UnmatchedCall{
-			Protocol:      "HTTP",
-			ActualSummary: "POST /audit",
-			ClosestMock:   "mock-audit-1",
-			Kind:          models.MissInTest,
-			Marked:        models.MissMark{Known: true, Test: "test-2"},
-			MadeIn:        "test-2",
-			Late:          true,
-			TrailsOf:      "test-1",
-			At:            t1Resp.Add(50 * time.Millisecond), // after test-1, before test-2!
-			ArrivalAt:     true,
+			Protocol:        "HTTP",
+			ActualSummary:   "POST /audit",
+			ClosestMock:     "mock-audit-1",
+			Kind:            models.MissInTest,
+			Marked:          models.MissMark{Known: true, Test: "test-2"},
+			MadeIn:          "test-2",
+			Late:            true,
+			TrailsOf:        "test-1",
+			At:              t1Resp.Add(50 * time.Millisecond), // after test-1, before test-2!
+			ArrivalAt:       true,
+			KernelArrivalAt: true,
 		}
 		rest, taken := sc.takeOfSplit([]models.UnmatchedCall{call}, "test-2")
 		if len(rest) != 0 || len(taken) != 1 || taken[0].Late || !taken[0].Between || taken[0].MadeAfter != "test-1" {
@@ -644,19 +647,20 @@ func TestRemoteAgentClockSkewClassification(t *testing.T) {
 			hAfter.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
 				agentAfter := time.Now().Add(skew).Add(5 * time.Millisecond)
 				return []models.UnmatchedCall{{
-					Protocol:      "HTTP",
-					ActualSummary: "POST /audit",
-					Destination:   "audit:8080",
-					ClosestMock:   "mock-audit-1",
-					MatchPhase:    models.MatchPhaseBody,
-					Differs:       []string{"body.ts"},
-					FieldDiffs:    []models.MockFieldDiff{{Path: "body.ts", Kind: models.DiffKindValueChanged}},
-					Kind:          models.MissInTest,
-					Marked:        models.MissMark{Known: true, Test: "test-1"},
-					Late:          true,
-					MadeIn:        "test-1",
-					At:            agentAfter,
-					ArrivalAt:     true,
+					Protocol:        "HTTP",
+					ActualSummary:   "POST /audit",
+					Destination:     "audit:8080",
+					ClosestMock:     "mock-audit-1",
+					MatchPhase:      models.MatchPhaseBody,
+					Differs:         []string{"body.ts"},
+					FieldDiffs:      []models.MockFieldDiff{{Path: "body.ts", Kind: models.DiffKindValueChanged}},
+					Kind:            models.MissInTest,
+					Marked:          models.MissMark{Known: true, Test: "test-1"},
+					Late:            true,
+					MadeIn:          "test-1",
+					At:              agentAfter,
+					ArrivalAt:       true,
+					KernelArrivalAt: true,
 				}}, nil
 			})
 			if status := hAfter.run(t); status != models.TestSetStatusPassed {
@@ -1339,17 +1343,18 @@ func TestPruneKeepsClosestMockOfRefusedPostResponseCall(t *testing.T) {
 	}}
 	h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{
-			Protocol:      "HTTP",
-			ActualSummary: "POST /audit",
-			Destination:   "audit:8080",
-			ClosestMock:   "mock-audit-1",
-			Differs:       []string{"body.ts"},
-			Kind:          models.MissInTest,
-			Marked:        models.MissMark{Known: true, Test: "test-1"},
-			Late:          true,
-			MadeIn:        "test-1",
-			At:            time.Now().Add(time.Minute),
-			ArrivalAt:     true,
+			Protocol:        "HTTP",
+			ActualSummary:   "POST /audit",
+			Destination:     "audit:8080",
+			ClosestMock:     "mock-audit-1",
+			Differs:         []string{"body.ts"},
+			Kind:            models.MissInTest,
+			Marked:          models.MissMark{Known: true, Test: "test-1"},
+			Late:            true,
+			MadeIn:          "test-1",
+			At:              time.Now().Add(time.Minute),
+			ArrivalAt:       true,
+			KernelArrivalAt: true,
 		}}, nil
 	})
 	status := h.run(t)

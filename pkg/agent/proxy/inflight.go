@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -213,6 +214,29 @@ type trackedConn struct {
 	// hangUpTold: its handler has told its client's hang-up on to the app
 	// its call was live to (HangUpTold); under mu.
 	hangUpTold bool
+	// rxTracker, attached in MODE_TEST by newArrivalConn, asks Read to use
+	// SO_TIMESTAMPNS/recvmsg on the first read of each request so the kernel
+	// receive timestamp is stored in lastRxAt without bypassing inflight
+	// tracking.
+	rxTracker atomic.Pointer[arrivalTracker]
+	lastRxAt  atomic.Int64
+}
+
+func (c *trackedConn) attachRxTracker(a *arrivalTracker) {
+	if c == nil || !rxTimestampsSupported || c.raw == nil {
+		return
+	}
+	c.rxTracker.Store(a)
+}
+
+func (c *trackedConn) takeRxTimestamp() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	if ns := c.lastRxAt.Swap(0); ns > 0 {
+		return time.Unix(0, ns)
+	}
+	return time.Time{}
 }
 
 // track keeps conn, and returns it wrapped so its reads are seen.
@@ -491,7 +515,23 @@ func (t *inflight) Progress() uint64 { return t.progress.Load() }
 func (c *trackedConn) Read(b []byte) (int, error) {
 	c.beginRead()
 	c.t.wake()
-	n, err := c.Conn.Read(b)
+	var (
+		n    int
+		err  error
+		rxAt time.Time
+	)
+	if rxTimestampsSupported && len(b) > 0 {
+		if at := c.rxTracker.Load(); at != nil && at.wantKernelRxAt() && c.raw != nil {
+			n, rxAt, err = readRawConnWithRxTimestamp(c.raw, b)
+			if n > 0 && !rxAt.IsZero() {
+				c.lastRxAt.Store(rxAt.UnixNano())
+			}
+		} else {
+			n, err = c.Conn.Read(b)
+		}
+	} else {
+		n, err = c.Conn.Read(b)
+	}
 	if n > 0 {
 		c.lift()
 		c.noteUse()

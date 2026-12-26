@@ -728,6 +728,12 @@ type UnmatchedCall struct {
 	// ArrivalAt reports that At was stamped at call arrival (from MarkCallRound /
 	// RoundSnapshot / RoundMeta) rather than at miss decision time.
 	ArrivalAt bool `json:"arrival_at,omitempty" bson:"arrivalat,omitempty" yaml:"arrival_at,omitempty"`
+	// KernelArrivalAt reports that At was stamped by the OS kernel (Linux
+	// SO_TIMESTAMPNS / SCM_TIMESTAMPNS) when the call's first bytes reached
+	// the proxy socket, rather than taken in userspace. Only a kernel-proven
+	// arrival timestamp after a test's response may move a miss out of its
+	// test.
+	KernelArrivalAt bool `json:"kernel_arrival_at,omitempty" bson:"kernelarrivalat,omitempty" yaml:"kernel_arrival_at,omitempty"`
 	// Kind is where the call was made, under the proven switch (MissInTest,
 	// MissExtraCall, MissOutsideTest); empty without it. Recorded is, for an
 	// extra call, how many times the test recorded that call.
