@@ -69,7 +69,7 @@ var commonUTCOffsets = func() []*time.Location {
 // when |now - recordedAt| < 1 minute for unnamed/non-time fields, lifted
 // when opts.FieldName names a time/expiry field.
 func MatchTimestamp(recVal, liveVal string, opts Options) bool {
-	if recVal == "" || liveVal == "" || recVal == liveVal {
+	if opts.MockReplay || recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
 	}
 	if len(recVal) > maxTimestampLen || len(liveVal) > maxTimestampLen {
@@ -2464,7 +2464,7 @@ func isISODateTimeFormat(f tsFormat) bool {
 // compact YYYYMMDD forms, never to ISO/slash/dot/named dates or ISO/SQL
 // date-times.
 func SameClockDistance(recorded, live string, opts Options) bool {
-	if recorded == "" || live == "" || recorded == live {
+	if opts.MockReplay || recorded == "" || live == "" || recorded == live {
 		return false
 	}
 	if len(recorded) > maxTimestampLen || len(live) > maxTimestampLen {

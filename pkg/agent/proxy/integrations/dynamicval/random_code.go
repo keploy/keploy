@@ -415,7 +415,7 @@ func (f *foldDistinctCounter) add(v string) {
 // test, prefer PrepareRandomCodeColumn once per (test, call shape, column) and
 // RandomCodeColumn.MatchLive per live write.
 func MatchRandomCodeColumnVerdict(isWrite bool, recordedValues []string, live string, opts Options) (Verdict, string) {
-	if !isWrite || opts.IndexIncomplete || isDeniedRandomCodeFieldName(opts.FieldName) {
+	if !isWrite || opts.MockReplay || opts.IndexIncomplete || isDeniedRandomCodeFieldName(opts.FieldName) {
 		return VerdictDifferent, ""
 	}
 	if len(recordedValues) < MinRandomCodeColumnRecordings {
@@ -545,7 +545,7 @@ type RandomCodeColumn struct {
 // per (open test, call shape, column) and do not reuse a column prepared for
 // one test across another test with a different inbound request.
 func PrepareRandomCodeColumn(recordedValues []string, opts Options) RandomCodeColumn {
-	if opts.IndexIncomplete || isDeniedRandomCodeFieldName(opts.FieldName) {
+	if opts.MockReplay || opts.IndexIncomplete || isDeniedRandomCodeFieldName(opts.FieldName) {
 		return RandomCodeColumn{}
 	}
 	if len(recordedValues) < MinRandomCodeColumnRecordings {
@@ -642,7 +642,7 @@ func (c RandomCodeColumn) Valid() bool {
 // test opts it was prepared with, and is safe for concurrent use from multiple
 // goroutines.
 func (c RandomCodeColumn) MatchLive(isWrite bool, live string, opts Options) (Verdict, string) {
-	if !c.valid || !isWrite || opts.IndexIncomplete {
+	if !c.valid || !isWrite || opts.MockReplay || opts.IndexIncomplete {
 		return VerdictDifferent, ""
 	}
 	if opts.FieldName != c.prepFieldName {

@@ -330,6 +330,12 @@ func (a answeredOnly) dynamicValSourceDb() integrations.MockMemDb {
 	return a.MockMemDb
 }
 
+func (a answeredOnly) MockReplaySession() bool {
+	return integrations.MockReplaySession(a.MockMemDb)
+}
+
+var _ integrations.MockReplaySessionReader = answeredOnly{}
+
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error)  { return a.mocks, nil }
 func (a answeredOnly) GetFilteredMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }
 func (a answeredOnly) GetFilteredMocks() ([]*models.Mock, error)         { return a.mocks, nil }

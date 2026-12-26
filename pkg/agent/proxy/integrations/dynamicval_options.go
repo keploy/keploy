@@ -279,6 +279,7 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 	opts := dynamicval.Options{
 		RecordedAt: recordedAt,
 		Now:        AppClockNow(db, time.Now()),
+		MockReplay: MockReplaySession(db),
 	}
 	if db == nil {
 		opts.IndexIncomplete = true

@@ -656,6 +656,9 @@ type exactState struct {
 	// StageExactBackground to its ServeExactBackground (exact_background.go).
 	// A view installed meanwhile is a staging view (exactView.staging).
 	staging atomic.Bool
+	// mockReplay says the active replay session is `keploy mock replay`
+	// (SetMockReplaySession). Set from the session (never from an env var).
+	mockReplay atomic.Bool
 	// poolCursor is the key of the pool view installed last: the cursors
 	// the calls between tests advance are under it (cursorSlotIn), and so
 	// are the background's (BackgroundCursor) and, in a test, the worker
@@ -2298,10 +2301,25 @@ func (m *MockManager) ExactMatchingArmed() bool {
 // opened.
 func (m *MockManager) ExactServing() bool { return m.exactView() != nil }
 
+// SetMockReplaySession marks whether the active session on this manager is
+// `keploy mock replay`, returning the previous flag state.
+func (m *MockManager) SetMockReplaySession(on bool) bool {
+	if m == nil {
+		return false
+	}
+	return m.exact.mockReplay.Swap(on)
+}
+
+// MockReplaySession implements integrations.MockReplaySessionReader.
+func (m *MockManager) MockReplaySession() bool {
+	return m != nil && m.exact.mockReplay.Load()
+}
+
 var (
 	_ integrations.ExactServingReader            = (*MockManager)(nil)
 	_ integrations.ExactMatchingReader           = (*MockManager)(nil)
 	_ integrations.ExactMatchingSuppressedReader = (*MockManager)(nil)
+	_ integrations.MockReplaySessionReader       = (*MockManager)(nil)
 )
 
 // unscopedRelaxMode controls PII-masked relaxation when exactView() == nil.
