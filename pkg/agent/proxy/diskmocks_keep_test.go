@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -347,6 +348,153 @@ func TestDiskMocks_WholeKindAndWholeSetWalksLeaveKeeperTierEmpty(t *testing.T) {
 			}
 			if got := dSmall.RecordedReads(); got != nSmall {
 				t.Fatalf("small RangeRecordedBefore(everCut) decoded %d total, want %d (warm hit)", got, nSmall)
+			}
+		})
+	}
+}
+
+// TestDiskMocks_SpilledMySQLAnswersRespectKeeperCap verifies that spilled
+// MySQL answers (hydrated by readAt) count toward the 8 MiB whole-kind and
+// whole-set keeper cap while HTTP lazy-spilled answers stay warm in RangeKind.
+func TestDiskMocks_SpilledMySQLAnswersRespectKeeperCap(t *testing.T) {
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	everCut := time.Unix(0, math.MaxInt64)
+	year9999 := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+	bigCell := strings.Repeat("r", 16<<10)
+
+	for _, indexBudget := range []int64{0, 16 << 20} {
+		mode := "non_compact"
+		if indexBudget > 0 {
+			mode = "compact"
+		}
+		t.Run(mode, func(t *testing.T) {
+			d, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = d.Close() })
+			if indexBudget > 0 {
+				d.SetIndexBudget(indexBudget)
+			}
+			// 200 MySQL mocks with ~16 KiB spilled answers: e.length alone is
+			// ~1 KiB/mock (~0.6 MiB << 8 MiB), while 200 * 4.5 * 16 KiB > 14 MiB.
+			const nMySQL = 200
+			for i := 0; i < nMySQL; i++ {
+				ts := base.Add(time.Duration(i) * time.Millisecond)
+				m := &models.Mock{
+					Version: models.GetVersion(),
+					Kind:    models.MySQL,
+					Name:    fmt.Sprintf("mysql-spilled-%03d", i),
+					Spec: models.MockSpec{
+						Metadata: map[string]string{"name": "MySQL", "type": "mocks"},
+						MySQLRequests: []mysql.Request{{
+							PacketBundle: mysql.PacketBundle{
+								Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 24, SequenceID: 0}, Type: "COM_QUERY"},
+								Message: &mysql.QueryPacket{Query: fmt.Sprintf("SELECT * FROM big_rows WHERE id = %d", i)},
+							},
+						}},
+						MySQLResponses: []mysql.Response{{
+							PacketBundle: mysql.PacketBundle{
+								Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(bigCell)), SequenceID: 1}, Type: "TextResultSet"},
+								Message: &mysql.QueryPacket{Query: bigCell},
+							},
+						}},
+						ReqTimestampMock: ts,
+						ResTimestampMock: ts.Add(time.Millisecond),
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+				}
+				if err := d.Add(m); err != nil {
+					t.Fatalf("Add mysql %d: %v", i, err)
+				}
+			}
+			d.Finalize()
+
+			tr := learn.NewTracker()
+			tr.NewSet()
+			var keeperCalls int
+			d.SetRecordingKeeper(func(key string, size int64, decode func() (*models.Mock, error)) (*models.Mock, error) {
+				keeperCalls++
+				return tr.KeepRecording(key, size, decode)
+			})
+			for pass := 0; pass < 2; pass++ {
+				seen := 0
+				if err := d.RangeKind(models.MySQL, func(_ string, load func() (*models.Mock, error)) bool {
+					m, lerr := load()
+					if lerr != nil || m == nil || len(m.Spec.MySQLResponses) == 0 {
+						t.Fatalf("RangeKind mysql pass %d: m=%v err=%v", pass, m, lerr)
+					}
+					seen++
+					return true
+				}); err != nil || seen != nMySQL {
+					t.Fatalf("RangeKind mysql pass %d: seen=%d err=%v", pass, seen, err)
+				}
+			}
+			seenEver := 0
+			if err := d.RangeRecordedBefore(everCut, func(m *models.Mock) bool {
+				if m != nil {
+					seenEver++
+				}
+				return true
+			}); err != nil || seenEver != nMySQL {
+				t.Fatalf("RangeRecordedBefore(everCut): seen=%d err=%v", seenEver, err)
+			}
+			// Year 9999 sentinel also recognized as whole-set cutoff.
+			_ = d.RangeRecordedBefore(year9999, func(_ *models.Mock) bool { return true })
+			if keeperCalls != 0 || tr.RecordingDecodes() != 0 {
+				t.Fatalf("spilled MySQL whole-kind/whole-set walks populated keeper: keeperCalls=%d tr.RecordingDecodes=%d, want 0, 0",
+					keeperCalls, tr.RecordingDecodes())
+			}
+
+			// HTTP spilled answers stay on disk (lazy hydration), so a small
+			// HTTP kind with spilled responses still stays warm in keeper.
+			dHTTP, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget(http): %v", err)
+			}
+			t.Cleanup(func() { _ = dHTTP.Close() })
+			if indexBudget > 0 {
+				dHTTP.SetIndexBudget(indexBudget)
+			}
+			const nHTTP = 100
+			bigHTTPResp := strings.Repeat("h", 20<<10)
+			for i := 0; i < nHTTP; i++ {
+				ts := base.Add(time.Duration(i) * time.Millisecond)
+				m := &models.Mock{
+					Version: models.GetVersion(),
+					Kind:    models.HTTP,
+					Name:    fmt.Sprintf("http-spilled-%03d", i),
+					Spec: models.MockSpec{
+						Metadata:         map[string]string{"name": "Http", "type": "mocks"},
+						HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://svc/h/%d", i)},
+						HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: bigHTTPResp},
+						ReqTimestampMock: ts,
+						ResTimestampMock: ts.Add(time.Millisecond),
+					},
+					TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+				}
+				if err := dHTTP.Add(m); err != nil {
+					t.Fatalf("Add http %d: %v", i, err)
+				}
+			}
+			dHTTP.Finalize()
+			trH := learn.NewTracker()
+			trH.NewSet()
+			dHTTP.SetRecordingKeeper(trH.KeepRecording)
+			for pass := 0; pass < 3; pass++ {
+				seen := 0
+				if err := dHTTP.RangeKind(models.HTTP, func(_ string, load func() (*models.Mock, error)) bool {
+					if m, lerr := load(); lerr != nil || m == nil {
+						t.Fatalf("RangeKind http pass %d: %v", pass, lerr)
+					}
+					seen++
+					return true
+				}); err != nil || seen != nHTTP {
+					t.Fatalf("RangeKind http pass %d: seen=%d err=%v", pass, seen, err)
+				}
+			}
+			if got := dHTTP.RecordedReads(); got != nHTTP {
+				t.Fatalf("small HTTP kind with lazy-spilled answers decoded %d times across 3 passes, want %d", got, nHTTP)
 			}
 		})
 	}

@@ -1619,8 +1619,24 @@ const decodedOverhead = 1 << 10
 // the learn tier while small sets stay warm across repeated scans.
 const maxWholeWalkKeeperBytes int64 = 8 << 20
 
+func kindHydratesSpilledResp(kind models.Kind) bool {
+	return kind == models.MySQL || kind == models.GRPC_EXPORT
+}
+
 func estDecodedBytes(e diskEntry) int64 {
 	return 2*int64(e.length) + decodedOverhead
+}
+
+// estDecodedBytesFor estimates the decoded heap of e; when includeResp is true
+// (MySQL/gRPC whole-kind walks where readAt hydrates spilled responses, and
+// whole-set sentinel walks), spilled respLen is included using the store's
+// 4.5x encoded-bytes ratio (EstimatedDecodedBytes).
+func estDecodedBytesFor(e diskEntry, includeResp bool) int64 {
+	n := estDecodedBytes(e)
+	if includeResp && e.respLen > 0 {
+		n += (int64(e.respLen) * 9) / 2
+	}
+	return n
 }
 
 func isWholeSetBeforeCutoff(t time.Time) bool {
@@ -1630,7 +1646,7 @@ func isWholeSetBeforeCutoff(t time.Time) bool {
 func diskEntriesFitKeeper(es []diskEntry) bool {
 	var total int64
 	for _, e := range es {
-		total += estDecodedBytes(e)
+		total += estDecodedBytesFor(e, true)
 		if total > maxWholeWalkKeeperBytes {
 			return false
 		}
@@ -1638,10 +1654,11 @@ func diskEntriesFitKeeper(es []diskEntry) bool {
 	return true
 }
 
-func kindCandidatesFitKeeper(cs []kindCandidate) bool {
+func kindCandidatesFitKeeper(cs []kindCandidate, kind models.Kind) bool {
+	includeResp := kindHydratesSpilledResp(kind)
 	var total int64
 	for _, c := range cs {
-		total += estDecodedBytes(c.e)
+		total += estDecodedBytesFor(c.e, includeResp)
 		if total > maxWholeWalkKeeperBytes {
 			return false
 		}
@@ -2120,7 +2137,7 @@ func (d *DiskMocks) rangeKind(kind models.Kind, visit func(name string, load fun
 	if cached, ok := d.kindCache[kind]; ok {
 		d.mu.Unlock()
 		var keep *RecordingKeeper
-		if !requestsOnly && kindCandidatesFitKeeper(cached) {
+		if !requestsOnly && kindCandidatesFitKeeper(cached, kind) {
 			keep = d.keeper.Load()
 		}
 		for _, c := range cached {
@@ -2192,7 +2209,7 @@ func (d *DiskMocks) rangeKind(kind models.Kind, visit func(name string, load fun
 		d.mu.Unlock()
 	}
 	var keep *RecordingKeeper
-	if !requestsOnly && kindCandidatesFitKeeper(cs) {
+	if !requestsOnly && kindCandidatesFitKeeper(cs, kind) {
 		keep = d.keeper.Load()
 	}
 	for _, c := range cs {
