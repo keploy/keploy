@@ -691,6 +691,7 @@ type LoginWallIndex struct {
 	sched          *WindowSchedule
 	windowOverlaps [][]int
 	byScope        map[loginWallScopeKey]map[[32]byte]*loginWallValueStats
+	readableUsers  map[loginWallScopeKey]map[string]struct{}
 	cookieChain    map[cookieChainKey]cookieChainKey
 	issuedNames    map[string]struct{}
 	finalized      bool
@@ -751,6 +752,16 @@ func (idx *LoginWallIndex) AddRecording(host string, reqTime time.Time, headers 
 			continue
 		}
 		idx.recordValue(normHost, lk, normVal, reqTime, winIdxs)
+		if ru := ReadableLoginUser(lk, tv); ru != "" {
+			if idx.readableUsers == nil {
+				idx.readableUsers = make(map[loginWallScopeKey]map[string]struct{}, 4)
+			}
+			sk := loginWallScopeKey{host: normHost, header: lk}
+			if idx.readableUsers[sk] == nil {
+				idx.readableUsers[sk] = make(map[string]struct{}, 2)
+			}
+			idx.readableUsers[sk][ru] = struct{}{}
+		}
 	}
 }
 
@@ -1215,6 +1226,34 @@ func (idx *LoginWallIndex) HasValue(host, lowerHeader, normVal string) bool {
 	}
 	normHost := NormalizeLoginWallHost(host)
 	return idx.lookupStats(normHost, lowerHeader, sha256.Sum256([]byte(normVal))) != nil
+}
+
+// HasReadableUser reports whether the readable login identity (Basic user,
+// JWT subject/userId, or static AWS SigV4 access key ID) of rawVal under
+// (host, lowerHeader) appears anywhere in idx.
+func (idx *LoginWallIndex) HasReadableUser(host, lowerHeader, rawVal string) bool {
+	if idx == nil || len(idx.readableUsers) == 0 {
+		return false
+	}
+	lk := strings.ToLower(strings.TrimSpace(lowerHeader))
+	ru := ReadableLoginUser(lk, rawVal)
+	if ru == "" {
+		return false
+	}
+	normHost := NormalizeLoginWallHost(host)
+	if umap := idx.readableUsers[loginWallScopeKey{host: normHost, header: lk}]; len(umap) > 0 {
+		if _, ok := umap[ru]; ok {
+			return true
+		}
+	}
+	if normHost != "" {
+		if umap := idx.readableUsers[loginWallScopeKey{host: "", header: lk}]; len(umap) > 0 {
+			if _, ok := umap[ru]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // MatchingLiveHeaders returns the sorted non-noise login/cookie/tenant header

@@ -426,6 +426,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		loginHost = liveHost(input)
 	}
 
+	var readableLoginGuard *outsideWriteReadableLoginGuard
 	passesRouteAndAuthWall := func(m *models.Mock) bool {
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
 			return false
@@ -462,7 +463,12 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		}
 		lr, _ := outsideWriteLoginRank(input, m, n)
 		if lr >= 2 {
-			return false
+			if readableLoginGuard == nil {
+				readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, loginWallIdx, oneLoginTr)
+			}
+			if readableLoginGuard.blocksDiffReadable(m) {
+				return false
+			}
 		}
 		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
 			return false

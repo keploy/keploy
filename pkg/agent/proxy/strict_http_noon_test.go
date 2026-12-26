@@ -66,7 +66,8 @@ func TestStrictHTTP_NoonOutsideWriteAndQueryRules(t *testing.T) {
 			t.Fatalf("EKS ASIA+token -> static AKIA outside write must serve: status=%d body=%q", st, b)
 		}
 
-		// 1b. Two distinct static AWS AKIA keys with valid 64-hex signatures: MUST REFUSE.
+		// 1b. Static AWS AKIA start write under unseen CI AKIA (single recorded login): MUST SERVE;
+		// when the second static AKIA has a recording of its own on the same host: MUST REFUSE.
 		mStaticAWS := makeDynHTTPMock("ow-aws-static", http.MethodPost, "sts.amazonaws.com", "/v1/register",
 			"application/json", `{"instance":"pod-a"}`, `{"ok":"aws-static"}`, t0.Add(time.Second))
 		mStaticAWS.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=AKIAFIRSTUSER1234567/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigA
@@ -74,8 +75,18 @@ func TestStrictHTTP_NoonOutsideWriteAndQueryRules(t *testing.T) {
 		if st, b := sendRawHTTPWithHeaders(t, h, mmStaticAWS, http.MethodPost, "sts.amazonaws.com", "/v1/register",
 			"application/json", `{"instance":"pod-b"}`, map[string]string{
 				"Authorization": "AWS4-HMAC-SHA256 Credential=AKIASECONDUSER765432/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigB,
+			}); st != http.StatusOK || b != `{"ok":"aws-static"}` {
+			t.Fatalf("unseen CI static AKIA on single-login route must serve (200): status=%d body=%q", st, b)
+		}
+		mStaticAWS2 := makeDynHTTPMock("ow-aws-static-other", http.MethodGet, "sts.amazonaws.com", "/v1/whoami",
+			"", "", `{"who":"second"}`, t0.Add(2*time.Second))
+		mStaticAWS2.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 Credential=AKIASECONDUSER765432/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigA
+		mmStaticAWSTwo := newOutsideMM(t, []*models.Mock{mStaticAWS, mStaticAWS2}, "aws-static-two")
+		if st, b := sendRawHTTPWithHeaders(t, h, mmStaticAWSTwo, http.MethodPost, "sts.amazonaws.com", "/v1/register",
+			"application/json", `{"instance":"pod-b"}`, map[string]string{
+				"Authorization": "AWS4-HMAC-SHA256 Credential=AKIASECONDUSER765432/20261225/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigB,
 			}); st != http.StatusBadGateway {
-			t.Fatalf("distinct static AKIA outside write must be refused: status=%d body=%q", st, b)
+			t.Fatalf("distinct static AKIA with its own recording on host must be refused: status=%d body=%q", st, b)
 		}
 
 		// 2. Two JWT users outside a test: live bob picks bob first; distinct JWT sub charlie must be refused.

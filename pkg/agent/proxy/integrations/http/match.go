@@ -8127,6 +8127,135 @@ func outsideWriteLoginRank(input *req, m *models.Mock, n strictNoise) (rank int,
 	return rank, changedHeaders
 }
 
+type outsideWriteReadableLoginGuard struct {
+	loginHost         string
+	liveH             map[string]string
+	liveHasOwnInCands bool
+	multiUserCands    bool
+	loginWallIdx      *models.LoginWallIndex
+	oneLoginTr        *oneLoginCITracker
+	isNoise           func(string) bool
+}
+
+func (h *HTTP) newOutsideWriteReadableLoginGuard(
+	input *req,
+	live destination,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	cands []*models.Mock,
+	liveH map[string]string,
+	loginWallIdx *models.LoginWallIndex,
+	oneLoginTr *oneLoginCITracker,
+) *outsideWriteReadableLoginGuard {
+	loginHost := live.host
+	if loginHost == "" {
+		loginHost = liveHost(input)
+	}
+	isNoise := func(lk string) bool {
+		return n.header[lk] || len(n.headerPats[lk]) > 0
+	}
+	if loginWallIdx == nil {
+		loginWallIdx = integrations.LoginWallIndexFor(mockDb, models.HTTP, cands)
+	}
+	if oneLoginTr == nil {
+		oneLoginTr = h.oneLoginCITrackerFor(mockDb)
+	}
+	g := &outsideWriteReadableLoginGuard{
+		loginHost:    loginHost,
+		liveH:        liveH,
+		loginWallIdx: loginWallIdx,
+		oneLoginTr:   oneLoginTr,
+		isNoise:      isNoise,
+	}
+	// Inspect route candidates once to detect whether the live login already
+	// has a matching recording here or whether multiple distinct readable
+	// logins were recorded on this route.
+	seenByHdr := make(map[string]map[string]struct{}, 2)
+	for _, cm := range cands {
+		if cm == nil || cm.Spec.HTTPReq == nil {
+			continue
+		}
+		if string(cm.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		if lr, _ := outsideWriteLoginRank(input, cm, n); lr == 0 {
+			g.liveHasOwnInCands = true
+		}
+		var mockNC *util.NoiseChecker
+		if len(cm.Noise) > 0 {
+			mockNC = util.NewNoiseChecker(cm.Noise)
+		}
+		for hk, rv := range cm.Spec.HTTPReq.Header {
+			lk := strings.ToLower(hk)
+			if !isOutsideWriteCredentialHeader(lk) || isNoise(lk) {
+				continue
+			}
+			rv = strings.TrimSpace(rv)
+			if rv == "" || authid.IsMasked(rv) {
+				continue
+			}
+			ident := ""
+			if rid, rk := authid.IdentityRecorded(rv, mockNC); rk != authid.KindUnknown && rk != authid.KindOpaque && rid != "" {
+				ident = string(rk) + ":" + rid
+			} else if ru := models.ReadableLoginUser(lk, rv); ru != "" {
+				ident = ru
+			}
+			if ident == "" {
+				continue
+			}
+			if seenByHdr[lk] == nil {
+				seenByHdr[lk] = make(map[string]struct{}, 2)
+			}
+			seenByHdr[lk][ident] = struct{}{}
+			if len(seenByHdr[lk]) >= 2 {
+				g.multiUserCands = true
+			}
+		}
+	}
+	return g
+}
+
+// blocksDiffReadable reports whether an outside-of-test changed write whose
+// readable login differs from candidate m (outsideWriteLoginRank >= 2) must be
+// refused. An unseen CI login on a single-login route is permitted (ranked
+// below same-login candidates with a notice); any login that has a recording
+// of its own on this host, any multi-user route, or any call after the
+// recorded login was already seen live in this replay stays refused.
+func (g *outsideWriteReadableLoginGuard) blocksDiffReadable(m *models.Mock) bool {
+	if g == nil || m == nil || m.Spec.HTTPReq == nil {
+		return true
+	}
+	if g.liveHasOwnInCands || g.multiUserCands {
+		return true
+	}
+	recHost := recordedDestination(m).host
+	if g.loginWallIdx != nil {
+		for lk, lv := range g.liveH {
+			if !isOutsideWriteCredentialHeader(lk) || g.isNoise(lk) {
+				continue
+			}
+			if g.loginWallIdx.HasReadableUser(g.loginHost, lk, lv) {
+				return true
+			}
+			if recHost != "" && recHost != g.loginHost && g.loginWallIdx.HasReadableUser(recHost, lk, lv) {
+				return true
+			}
+			if norm := models.NormalizeLoginWallValue(lk, lv); norm != "" {
+				if g.loginWallIdx.HasValue(g.loginHost, lk, norm) {
+					return true
+				}
+				if recHost != "" && recHost != g.loginHost && g.loginWallIdx.HasValue(recHost, lk, norm) {
+					return true
+				}
+			}
+		}
+	}
+	if g.oneLoginTr != nil && g.oneLoginTr.hasSeenRecordedLoginLive(g.loginHost, g.liveH, m, g.loginWallIdx, g.isNoise) {
+		return true
+	}
+	return false
+}
+
 func destHostnameOnly(d destination) string {
 	h := strings.ToLower(strings.TrimSpace(d.host))
 	if h == "" {
@@ -8325,6 +8454,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		diffCount    int
 		noticeFields []string
 	}
+	var readableLoginGuard *outsideWriteReadableLoginGuard
 	eligible := make([]candRank, 0, len(cands))
 	for _, m := range cands {
 		if m == nil {
@@ -8348,7 +8478,12 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		}
 		lr, changedLogins := outsideWriteLoginRank(input, m, n)
 		if lr >= 2 {
-			continue
+			if readableLoginGuard == nil {
+				readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, nil, nil)
+			}
+			if readableLoginGuard.blocksDiffReadable(m) {
+				continue
+			}
 		}
 		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
 			continue
@@ -8979,6 +9114,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		workloadRank int
 		loginOnly    bool
 	}
+	var readableLoginGuard *outsideWriteReadableLoginGuard
 	fitting := make([]fitEntry, 0, len(cands))
 	for _, m := range cands {
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
@@ -8999,7 +9135,12 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		}
 		lr, _ := outsideWriteLoginRank(input, m, n)
 		if lr >= 2 {
-			continue
+			if readableLoginGuard == nil {
+				readableLoginGuard = h.newOutsideWriteReadableLoginGuard(input, live, mockDb, n, cands, liveH, nil, nil)
+			}
+			if readableLoginGuard.blocksDiffReadable(m) {
+				continue
+			}
 		}
 		if liveLoginKnownInCands && lr > 0 && !anyFitHasExactLogin([]*models.Mock{m}, liveH) && !outsideWriteCredentialMasked(m, n) {
 			continue
