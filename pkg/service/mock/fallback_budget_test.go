@@ -25,7 +25,7 @@ func TestFallbackBudgetAt(t *testing.T) {
 		}
 	})
 
-	t.Run("cgroup v2 512 MiB gives 64 MiB", func(t *testing.T) {
+	t.Run("cgroup v2 512 MiB gives 128 MiB", func(t *testing.T) {
 		root := t.TempDir()
 		cg := filepath.Join(root, "cgroup")
 		if err := os.WriteFile(cg, []byte("0::/slice/pod\n"), 0o644); err != nil {
@@ -40,12 +40,12 @@ func TestFallbackBudgetAt(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "slice", "pod", "memory.max"), []byte("536870912\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := fallbackBudgetAt(math.MaxInt64, cg, root); got != 64<<20 {
-			t.Fatalf("budget = %d, want %d", got, int64(64<<20))
+		if got := fallbackBudgetAt(math.MaxInt64, cg, root); got != 128<<20 {
+			t.Fatalf("budget = %d, want %d", got, int64(128<<20))
 		}
 	})
 
-	t.Run("cgroup v2 2400 MiB gives 300 MiB", func(t *testing.T) {
+	t.Run("cgroup v2 2400 MiB gives 600 MiB", func(t *testing.T) {
 		root := t.TempDir()
 		cg := filepath.Join(root, "cgroup")
 		if err := os.WriteFile(cg, []byte("0::/pod\n"), 0o644); err != nil {
@@ -57,8 +57,8 @@ func TestFallbackBudgetAt(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "pod", "memory.max"), []byte("2516582400\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := fallbackBudgetAt(math.MaxInt64, cg, root); got != 300<<20 {
-			t.Fatalf("budget = %d, want %d", got, int64(300<<20))
+		if got := fallbackBudgetAt(math.MaxInt64, cg, root); got != 600<<20 {
+			t.Fatalf("budget = %d, want %d", got, int64(600<<20))
 		}
 	})
 
@@ -77,11 +77,11 @@ func TestFallbackBudgetAt(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "parent", "child", "memory.max"), []byte("max\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := fallbackBudgetAt(math.MaxInt64, cg, root); got != 128<<20 {
-			t.Fatalf("parent limit budget = %d, want %d", got, int64(128<<20))
+		if got := fallbackBudgetAt(math.MaxInt64, cg, root); got != 256<<20 {
+			t.Fatalf("parent limit budget = %d, want %d", got, int64(256<<20))
 		}
-		if got := fallbackBudgetAt(512<<20, cg, root); got != 64<<20 {
-			t.Fatalf("GOMEMLIMIT budget = %d, want %d", got, int64(64<<20))
+		if got := fallbackBudgetAt(512<<20, cg, root); got != 128<<20 {
+			t.Fatalf("GOMEMLIMIT budget = %d, want %d", got, int64(128<<20))
 		}
 	})
 
@@ -94,7 +94,7 @@ func TestFallbackBudgetAt(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(root, "memory", "kubepods", "pod1"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(root, "memory", "kubepods", "pod1", "memory.limit_in_bytes"), []byte("67108864\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(root, "memory", "kubepods", "pod1", "memory.limit_in_bytes"), []byte("33554432\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if got := fallbackBudgetAt(math.MaxInt64, cg, root); got != minFallbackMemoryBudget {

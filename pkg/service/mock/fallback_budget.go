@@ -28,7 +28,7 @@ const (
 //
 // In-place decoded YAML kinds always leave payloads on disk. Fallback kinds
 // stay in memory while raw bytes fit within the container-scaled budget
-// (limit / 8, e.g. 64 MiB in a 512 MiB container and 300 MiB in a 2400 MiB
+// (limit / 4, e.g. 128 MiB in a 512 MiB container and 256 MiB in a 1 GiB
 // container) so modest sets avoid a second decode on read-back while tight
 // containers spill safely before OOM. When no container limit or GOMEMLIMIT is
 // configured, it defaults to 1 GiB without reading host RAM.
@@ -41,7 +41,7 @@ func fallbackBudgetAt(goLimit int64, procCgroup, cgroupRoot string) int64 {
 	if limit <= 0 {
 		return defaultFallbackMemoryBudget
 	}
-	budget := limit / 8
+	budget := limit / 4
 	if budget < minFallbackMemoryBudget {
 		return minFallbackMemoryBudget
 	}
