@@ -53,6 +53,30 @@ func TestMeasuredCountAndSizeText_BulkFewLines200AndUnits(t *testing.T) {
 		require.Equal(t, "measured count or size in text", msgRev)
 	}
 
+	// Signed durations (e.g. winston format.ms() "+98ms" vs "+123ms") must
+	// remain KindMeasured with IsKnownRecordedValue true on both sides.
+	t.Run("signed_plus_duration_preserved", func(t *testing.T) {
+		knownBoth := Options{
+			RecordedAt: recAt,
+			Now:        now,
+			IsKnownRecordedValue: func(v string) bool {
+				return v == "+98ms" || v == "+123ms"
+			},
+		}
+		v, kind, msg := MatchFieldValueVerdict("ms", "+98ms", "+123ms", knownBoth)
+		require.Equal(t, VerdictUnclear, v, "fwd +98ms vs +123ms msg=%q", msg)
+		require.Equal(t, KindMeasured, kind, "fwd +98ms vs +123ms msg=%q", msg)
+		require.Equal(t, "measured duration in text", msg)
+
+		vRev, kindRev, msgRev := MatchFieldValueVerdict("ms", "+123ms", "+98ms", knownBoth)
+		require.Equal(t, VerdictUnclear, vRev, "rev +123ms vs +98ms msg=%q", msgRev)
+		require.Equal(t, KindMeasured, kindRev, "rev +123ms vs +98ms msg=%q", msgRev)
+		require.Equal(t, "measured duration in text", msgRev)
+
+		require.True(t, IsMeasuredEqualValue("ms", "+123ms"))
+		require.True(t, IsMeasuredEqualValue("ms", "+98ms"))
+	})
+
 	// Positive size and count sentences (multi-word prose context).
 	positives := []struct {
 		name  string

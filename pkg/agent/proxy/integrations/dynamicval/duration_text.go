@@ -161,6 +161,8 @@ func classifyDurationTextDiff(fieldName, rec, live string) durationTextClass {
 		} else {
 			sawSizeOrCount = true
 			if rZero || lZero ||
+				hasDisallowedCountSizePrefixByte(rec, startR) ||
+				hasDisallowedCountSizePrefixByte(live, startL) ||
 				fieldIsDurSetting ||
 				isCountSizeSettingFieldName(fieldName) ||
 				hasCountSizeNonMeasuredContext(rec, startR) ||
@@ -178,7 +180,7 @@ func hasDisallowedDurationPrefixByte(s string, pos int) bool {
 		return false
 	}
 	b := s[pos-1]
-	if isASCIIAlnumByte(b) || b == '_' || b == '-' || b == '+' || b == '/' || b == '.' || b == '$' || b == '#' || b == '@' {
+	if isASCIIAlnumByte(b) || b == '_' || b == '-' || b == '.' || b == '$' || b == '#' || b == '@' {
 		return true
 	}
 	prefix := s[:pos]
@@ -186,6 +188,14 @@ func hasDisallowedDurationPrefixByte(s string, pos int) bool {
 		strings.HasSuffix(prefix, "\u00a3") ||
 		strings.HasSuffix(prefix, "\u00a5") ||
 		strings.HasSuffix(prefix, "\u20b9")
+}
+
+func hasDisallowedCountSizePrefixByte(s string, pos int) bool {
+	if pos <= 0 {
+		return false
+	}
+	b := s[pos-1]
+	return b == '+' || b == '/'
 }
 
 // parseMeasuredUnitSpanPrefix parses a non-negative integer or decimal number
@@ -748,7 +758,8 @@ func IsMeasuredEqualValue(fieldName, val string) bool {
 						(!bareIntS || fieldIsDuration || hasDurationPhrasingPrefix(val, i)) {
 						return true
 					}
-				} else if !isZero && !fieldIsCountSizeDisallowed &&
+				} else if !isZero && !hasDisallowedCountSizePrefixByte(val, i) &&
+					!fieldIsCountSizeDisallowed &&
 					!hasCountSizeNonMeasuredContext(val, i) {
 					hasMeasuredSizeCount = true
 				}
