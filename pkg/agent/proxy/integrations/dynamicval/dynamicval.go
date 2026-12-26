@@ -271,6 +271,13 @@ type Options struct {
 	// O(R+L) paired-token search inside long texts.
 	LookupInboundLiveHashes func(rec string) [][32]byte
 	LookupInboundRecHashes  func(live string) [][32]byte
+
+	// HasInboundDay, when non-nil, reports whether the calendar date
+	// (year, month, day) appeared in the open test's own inbound request
+	// (typically KnownSet.HasInboundDay). Consulted only on live values so
+	// outside recordings are refused when the live call asks for a day
+	// originating from the test's own request.
+	HasInboundDay func(year, month, day int) bool
 }
 
 type inboundPairMatchKind uint8
