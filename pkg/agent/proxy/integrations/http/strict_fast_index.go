@@ -2213,7 +2213,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			(!cand.hasNonDateOrTimeDiff && cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
 			return nil, false, nil
 		}
-		if !cand.anyUnclear {
+		if !cand.anyUnclear || (cand.allUnclearMeasured && !cand.hasClockMismatch && !cand.anyLiveBound && !cand.anyEarlierAnswerUnclear) {
 			// If this recording was already served in this replay on a reusable
 			// read, fall through to full ranking so an unserved literal-date
 			// recording is not overtaken by an already-served neighbor.
@@ -2435,6 +2435,9 @@ func (h *HTTP) strictLastDoorServe(
 		}
 	}
 	if candMock == nil || candMock.Spec.HTTPReq == nil {
+		return nil, false, nil
+	}
+	if outsideToInsideClockMismatch(ctx, input, candMock, own, mockDb) {
 		return nil, false, nil
 	}
 	if _, alreadyJudged := judged[candMock]; alreadyJudged {

@@ -26,6 +26,7 @@ import (
 	"unsafe"
 	"weak"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -951,6 +952,9 @@ func (lc *leafCollector) emitScalarLeaf(kind byte, path string, val string, isNu
 		lc.emitDateTimeLeaf(kind, path, val, dt)
 		return
 	}
+	if (kind == 'J' || kind == 'F' || kind == 'X') && dynamicval.IsMeasuredEqualValue(path, val) {
+		return
+	}
 	var h maphash.Hash
 	h.SetSeed(equalLeafHashSeed)
 	_ = h.WriteByte(kind)
@@ -970,6 +974,12 @@ func (lc *leafCollector) emitScalarBytesLeaf(kind byte, path string, val []byte)
 		s := unsafe.String(unsafe.SliceData(val), len(val))
 		if dt, ok := classifyDateTimeLeaf(s, false); ok {
 			lc.emitDateTimeLeaf(kind, path, s, dt)
+			return
+		}
+	}
+	if (kind == 'J' || kind == 'F' || kind == 'X') && len(val) > 0 && len(val) <= dynamicval.MaxJWTLen {
+		s := unsafe.String(unsafe.SliceData(val), len(val))
+		if dynamicval.IsMeasuredEqualValue(path, s) {
 			return
 		}
 	}

@@ -438,8 +438,17 @@ func outsideToInsideClockMismatch(ctx context.Context, input *req, m *models.Moc
 	if own != nil && own(m) {
 		return false
 	}
-	if m.TestModeInfo.Lifetime == models.LifetimePerTest {
-		return false
+	// Only veto recordings captured outside every test window (never another
+	// test's recording). Outside recordings frequently carry LifetimePerTest on
+	// disk (both reads and writes recorded outside every test window), so check
+	// ownership/windows/pools rather than skipping LifetimePerTest blindly.
+	if m.TestModeInfo.Lifetime == models.LifetimePerTest && !integrations.InBackground(mockDb, m.Name) {
+		windows, _ := mockDb.(integrations.TestWindows)
+		pools, _ := mockDb.(integrations.PoolMembership)
+		owner, _ := mockDb.(integrations.TestOwnership)
+		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
+			return false
+		}
 	}
 	openTest := ""
 	if sv, ok := integrations.SequenceViewOf(mockDb); ok {

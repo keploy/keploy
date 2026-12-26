@@ -2234,6 +2234,13 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 			}
 			if cand.anyUnclear {
+				if cand.allUnclearMeasured && !cand.hasClockMismatch && !cand.anyLiveBound && !cand.anyEarlierAnswerUnclear {
+					appCands = append(appCands, cand)
+					if claimedELB == nil && sourceELB != nil {
+						claimedELB = sourceELB
+					}
+					return false, nil
+				}
 				if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.exactTZTimeDiffs {
 					return false, nil
 				}
@@ -5200,6 +5207,39 @@ func isAllASCIIDigits(s string) bool {
 	return true
 }
 
+// isKeyEqualsPlainNumberPair reports whether recVal and liveVal are both a
+// single "<asciiLetters>=<shortDigits>" literal (for example "day=25" vs
+// "day=26", "month=11" vs "month=12", "y=1080" vs "y=720"). Standalone
+// day/month/dimension key=number pairs are NOT calendar dates or app-minted
+// values and must stay refused (unlike full multi-part paths such as
+// "year=2026/month=12/day=25" or 10-digit epoch timestamps).
+func isKeyEqualsPlainNumberPair(recVal, liveVal string) bool {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	parse := func(s string) (key string, ok bool) {
+		eq := strings.IndexByte(s, '=')
+		if eq <= 0 || eq+1 >= len(s) || eq > 16 {
+			return "", false
+		}
+		k := s[:eq]
+		v := s[eq+1:]
+		if len(v) == 0 || len(v) > 5 || !isAllASCIIDigits(v) {
+			return "", false
+		}
+		for i := 0; i < len(k); i++ {
+			c := k[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return "", false
+			}
+		}
+		return strings.ToLower(k), true
+	}
+	rk, ok1 := parse(recVal)
+	lk, ok2 := parse(liveVal)
+	return ok1 && ok2 && rk == lk
+}
+
 // evalValuePair evaluates a single (recVal, liveVal) pair against per-test
 // bindings first, then dynamicval.MatchFieldValueVerdict and MatchURL.
 func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
@@ -5226,6 +5266,9 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	if strings.HasPrefix(recVal, "http://") || strings.HasPrefix(recVal, "https://") ||
 		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {
 		return s.evalURLValue(fieldPath, recVal, liveVal, opts, bindings)
+	}
+	if isKeyEqualsPlainNumberPair(recVal, liveVal) {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
@@ -6903,6 +6946,9 @@ func (s *dynamicEvalState) evalURLFragment(fieldPath, recFrag, liveFrag string, 
 }
 
 func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if isKeyEqualsPlainNumberPair(recVal, liveVal) {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
 	case dynamicval.VerdictDifferent:
