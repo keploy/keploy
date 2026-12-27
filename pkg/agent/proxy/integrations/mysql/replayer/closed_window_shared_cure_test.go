@@ -3,12 +3,15 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"sync"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -320,4 +323,279 @@ func TestMySQL_ClosedWindowSharedCure_DefaultModeAndGapVsOpenParity(t *testing.T
 			t.Fatalf("200 concurrent gap callers at 6,000 recordings took %v (cache regression?)", elapsed)
 		}
 	})
+}
+
+type uncachedMySQLOutsidePoolDB struct {
+	*proxy.MockManager
+}
+
+func (u *uncachedMySQLOutsidePoolDB) OutsidePoolRevision(models.Kind) uint64 { return 0 }
+func (u *uncachedMySQLOutsidePoolDB) BaseMockDb() integrations.MockMemDb     { return u.MockManager }
+
+// TestMySQL_ClosedWindowSharedCure_Q17_RandomCacheOnVsOff_4096Calls proves
+// Question 17 in default mode (SetExactMatching(true), seeded windows,
+// CloseActiveTestWindow, NO ServeExact*): compares the default-mode cached
+// outside pool (OutsidePoolRevision != 0) against cache-off
+// (OutsidePoolRevision == 0) across >= 4,000 randomized calls spanning app
+// start, open tests, and gaps, asserting identical matched recording name,
+// refusal/answer outcome, and full used-mark set after every single call.
+func TestMySQL_ClosedWindowSharedCure_Q17_RandomCacheOnVsOff_4096Calls(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC)
+	liveNow := recBase.Add(24 * time.Hour)
+
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: recBase.Add(10 * time.Second), End: recBase.Add(15 * time.Second)},
+		{TestCase: "test-2", Start: recBase.Add(30 * time.Second), End: recBase.Add(35 * time.Second)},
+		{TestCase: "test-3", Start: recBase.Add(50 * time.Second), End: recBase.Add(55 * time.Second)},
+	}
+
+	writeSQL := "INSERT INTO cw_q17_jobs (worker, run_id) VALUES (?, ?)"
+	hbSQL := "UPDATE cw_q17_hb SET seen_at = ? WHERE svc = ?"
+	fmtTS := func(ts time.Time) string { return ts.UTC().Format("2006-01-02 15:04:05") }
+
+	type okKey struct {
+		lastID uint64
+		rows   uint64
+	}
+	okKeyOf := func(resp *mysql.Response) okKey {
+		if resp == nil {
+			return okKey{}
+		}
+		if okP, _ := resp.Message.(*mysql.OKPacket); okP != nil {
+			return okKey{lastID: okP.LastInsertID, rows: okP.AffectedRows}
+		}
+		return okKey{}
+	}
+
+	buildSet := func(t *testing.T) (*proxy.MockManager, []*models.Mock, []string, map[okKey]string) {
+		t.Helper()
+		nameByKey := make(map[okKey]string)
+		var pool []*models.Mock
+		var names []string
+		addPool := func(m *models.Mock, unique bool) {
+			pool = append(pool, m)
+			names = append(names, m.Name)
+			if unique && len(m.Spec.MySQLResponses) > 0 {
+				nameByKey[okKeyOf(&m.Spec.MySQLResponses[0])] = m.Name
+			}
+		}
+
+		// Pause 0 (app start): 2 startup per-test SELECTs + 2 session SELECTs + 2 worker writes + 1 plain-OK heartbeat.
+		for i := 0; i < 2; i++ {
+			nm := fmt.Sprintf("p0-boot-sel-%d", i)
+			m := mkAutoLearnQueryMock(nm, fmt.Sprintf("SELECT %d FROM settings WHERE k = %d", i+1, i+1), uint64(100+i), recBase.Add(time.Duration(i+1)*time.Second))
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = false
+			addPool(m, true)
+		}
+		for i := 0; i < 2; i++ {
+			nm := fmt.Sprintf("p0-sess-sel-%d", i)
+			m := mkAutoLearnQueryMock(nm, fmt.Sprintf("SELECT %d FROM flags WHERE f = %d", i+1, i+1), uint64(120+i), recBase.Add(time.Duration(i+3)*time.Second))
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			addPool(m, true)
+		}
+		for wi, w := range []string{"workerA", "workerB"} {
+			nm := fmt.Sprintf("p0-write-%s", w)
+			m := mkPauseExecMock(nm, writeSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: w},
+				{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("11111111-1111-4111-8111-0000000000%02d", wi+1)},
+			}, uint64(200+wi), byte(wi+1), 0x0002, recBase.Add(time.Duration(5+wi)*time.Second), nil)
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			addPool(m, true)
+		}
+		hb0 := mkPauseExecMock("p0-hb", hbSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: fmtTS(recBase.Add(7 * time.Second))},
+			{Type: uint16(mysql.FieldTypeString), Value: "billing"},
+		}, 0, 10, 0x0002, recBase.Add(7*time.Second), nil)
+		hb0.TestModeInfo.Lifetime = models.LifetimeSession
+		hb0.TestModeInfo.IsFiltered = false
+		addPool(hb0, false)
+
+		// Pause 1 (gap 1) & Pause 2 (gap 2): workerA/workerB data writes + session SELECTs + plain-OK heartbeats.
+		for pIdx, pOff := range []time.Duration{20 * time.Second, 40 * time.Second} {
+			for wi, w := range []string{"workerA", "workerB"} {
+				for copyIdx := 0; copyIdx < 2; copyIdx++ {
+					id := uint64(300 + pIdx*50 + wi*10 + copyIdx)
+					nm := fmt.Sprintf("p%d-write-%s-%d", pIdx+1, w, copyIdx)
+					m := mkPauseExecMock(nm, writeSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: w},
+						{Type: uint16(mysql.FieldTypeString), Value: fmt.Sprintf("22222222-2222-4222-8222-00000000%04d", id)},
+					}, id, byte(20+pIdx*10+wi*2+copyIdx), 0x0002, recBase.Add(pOff+time.Duration(wi*2+copyIdx+1)*time.Second), nil)
+					m.TestModeInfo.Lifetime = models.LifetimeSession
+					m.TestModeInfo.IsFiltered = false
+					addPool(m, true)
+				}
+			}
+			hb := mkPauseExecMock(fmt.Sprintf("p%d-hb", pIdx+1), hbSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeString), Value: fmtTS(recBase.Add(pOff + 6*time.Second))},
+				{Type: uint16(mysql.FieldTypeString), Value: "billing"},
+			}, 0, byte(60+pIdx), 0x0002, recBase.Add(pOff+6*time.Second), nil)
+			hb.TestModeInfo.Lifetime = models.LifetimeSession
+			hb.TestModeInfo.IsFiltered = false
+			addPool(hb, false)
+		}
+
+		// Per-test own recordings for test-1, test-2, test-3.
+		testMocks := make([]*models.Mock, 3)
+		for ti := 0; ti < 3; ti++ {
+			nm := fmt.Sprintf("t%d-own", ti+1)
+			m := mkAutoLearnQueryMock(nm, fmt.Sprintf("SELECT %d FROM test_own WHERE id = %d", ti+1, ti+1), uint64(500+ti), windows[ti].Start.Add(time.Second))
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = true
+			testMocks[ti] = m
+			names = append(names, nm)
+			nameByKey[okKeyOf(&m.Spec.MySQLResponses[0])] = nm
+		}
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow(testMocks, pool, models.BaseTime, recBase.Add(time.Hour))
+		mm.SeedRecordedWindows(windows)
+		return mm, testMocks, names, nameByKey
+	}
+
+	rng := rand.New(rand.NewSource(202612280115))
+	const cycles = 32
+	const callsPerCycle = 128 // 32 * 128 = 4,096 calls (>= 4,000)
+	totalCalls := 0
+	servedCalls := 0
+	refusedCalls := 0
+	startCalls := 0
+	openCalls := 0
+	gapCalls := 0
+
+	for cycle := 0; cycle < cycles; cycle++ {
+		mmOn, tMocksOn, allNames, nameByKey := buildSet(t)
+		mmOff, tMocksOff, _, _ := buildSet(t)
+		dbOff := &uncachedMySQLOutsidePoolDB{MockManager: mmOff}
+
+		// Precondition: cache ON has keepable non-zero revision; cache OFF returns 0.
+		if revOn, okOn := integrations.OutsidePoolRevision(mmOn, models.MySQL); !okOn || revOn == 0 || !integrations.KeptGeneration(revOn) {
+			t.Fatalf("cycle %d: expected cached store keepable non-zero revision, got rev=%d ok=%v", cycle, revOn, okOn)
+		}
+		if revOff, _ := integrations.OutsidePoolRevision(dbOff, models.MySQL); revOff != 0 {
+			t.Fatalf("cycle %d: expected uncached store revision 0, got %d", cycle, revOff)
+		}
+
+		phase := 0 // 0=start, 1=open t1, 2=gap1, 3=open t2, 4=gap2, 5=open t3, 6=gap3
+		for step := 0; step < callsPerCycle; step++ {
+			switch step {
+			case 20:
+				phase = 1
+				mmOn.SetFilteredMocksWithWindow([]*models.Mock{tMocksOn[0]}, windows[0].Start, windows[0].End)
+				mmOff.SetFilteredMocksWithWindow([]*models.Mock{tMocksOff[0]}, windows[0].Start, windows[0].End)
+			case 34:
+				phase = 2
+				mmOn.CloseActiveTestWindow()
+				mmOff.CloseActiveTestWindow()
+			case 62:
+				phase = 3
+				mmOn.SetFilteredMocksWithWindow([]*models.Mock{tMocksOn[1]}, windows[1].Start, windows[1].End)
+				mmOff.SetFilteredMocksWithWindow([]*models.Mock{tMocksOff[1]}, windows[1].Start, windows[1].End)
+			case 76:
+				phase = 4
+				mmOn.CloseActiveTestWindow()
+				mmOff.CloseActiveTestWindow()
+			case 102:
+				phase = 5
+				mmOn.SetFilteredMocksWithWindow([]*models.Mock{tMocksOn[2]}, windows[2].Start, windows[2].End)
+				mmOff.SetFilteredMocksWithWindow([]*models.Mock{tMocksOff[2]}, windows[2].Start, windows[2].End)
+			case 114:
+				phase = 6
+				mmOn.CloseActiveTestWindow()
+				mmOff.CloseActiveTestWindow()
+			}
+			switch phase {
+			case 0:
+				startCalls++
+			case 1, 3, 5:
+				openCalls++
+			default:
+				gapCalls++
+			}
+
+			var (
+				reqOn, reqOff mysql.Request
+				dcOn, dcOff   *wire.DecodeContext
+			)
+			switch rng.Intn(6) {
+			case 0:
+				idx := rng.Intn(2) + 1
+				q := fmt.Sprintf("SELECT %d FROM settings WHERE k = %d", idx, idx)
+				reqOn, dcOn = mkPauseQueryLive(q)
+				reqOff, dcOff = mkPauseQueryLive(q)
+			case 1:
+				idx := rng.Intn(2) + 1
+				q := fmt.Sprintf("SELECT %d FROM flags WHERE f = %d", idx, idx)
+				reqOn, dcOn = mkPauseQueryLive(q)
+				reqOff, dcOff = mkPauseQueryLive(q)
+			case 2, 3:
+				worker := "workerA"
+				if rng.Intn(2) == 1 {
+					worker = "workerB"
+				}
+				uid := fmt.Sprintf("99999999-%04x-4999-8999-%012x", cycle, step)
+				params := []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: worker},
+					{Type: uint16(mysql.FieldTypeString), Value: uid},
+				}
+				reqOn, dcOn = mkPauseExecLive(writeSQL, params)
+				reqOff, dcOff = mkPauseExecLive(writeSQL, params)
+			case 4:
+				ts := fmtTS(liveNow.Add(time.Duration(cycle*callsPerCycle+step) * time.Second))
+				params := []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: ts},
+					{Type: uint16(mysql.FieldTypeString), Value: "billing"},
+				}
+				reqOn, dcOn = mkPauseExecLive(hbSQL, params)
+				reqOff, dcOff = mkPauseExecLive(hbSQL, params)
+			default:
+				ti := rng.Intn(3) + 1
+				q := fmt.Sprintf("SELECT %d FROM test_own WHERE id = %d", ti, ti)
+				reqOn, dcOn = mkPauseQueryLive(q)
+				reqOff, dcOff = mkPauseQueryLive(q)
+			}
+
+			respOn, okOn, _, errOn := replayer.MatchForTest(ctx, zap.NewNop(), reqOn, mmOn, dcOn)
+			respOff, okOff, _, errOff := replayer.MatchForTest(ctx, zap.NewNop(), reqOff, dbOff, dcOff)
+			totalCalls++
+
+			answeredOn := okOn && errOn == nil
+			answeredOff := okOff && errOff == nil
+			if answeredOn != answeredOff || (errOn != nil) != (errOff != nil) {
+				t.Fatalf("cycle %d step %d phase %d outcome mismatch: cached=(ok=%v err=%v) uncached=(ok=%v err=%v)",
+					cycle, step, phase, okOn, errOn, okOff, errOff)
+			}
+			if answeredOn {
+				servedCalls++
+				kOn, kOff := okKeyOf(respOn), okKeyOf(respOff)
+				nmOn, nmOff := nameByKey[kOn], nameByKey[kOff]
+				if kOn != kOff || nmOn != nmOff {
+					t.Fatalf("cycle %d step %d phase %d recording mismatch: cached=(%v,%q) uncached=(%v,%q)",
+						cycle, step, phase, kOn, nmOn, kOff, nmOff)
+				}
+			} else {
+				refusedCalls++
+			}
+			for _, nm := range allNames {
+				if mmOn.MockSpent(nm) != mmOff.MockSpent(nm) {
+					t.Fatalf("cycle %d step %d phase %d used-mark mismatch on %q: cached=%v uncached=%v",
+						cycle, step, phase, nm, mmOn.MockSpent(nm), mmOff.MockSpent(nm))
+				}
+			}
+		}
+	}
+
+	if totalCalls < 4000 || servedCalls == 0 || refusedCalls == 0 || startCalls == 0 || openCalls == 0 || gapCalls == 0 {
+		t.Fatalf("incomplete coverage: total=%d served=%d refused=%d start=%d open=%d gap=%d",
+			totalCalls, servedCalls, refusedCalls, startCalls, openCalls, gapCalls)
+	}
+	t.Logf("MYSQL_Q17_CACHE_ON_VS_OFF calls=%d served=%d refused=%d start=%d open=%d gap=%d parity=EXACT",
+		totalCalls, servedCalls, refusedCalls, startCalls, openCalls, gapCalls)
 }

@@ -3,11 +3,13 @@ package generic_test
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"sync"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -182,4 +184,223 @@ func TestGeneric_ClosedWindowSharedCure_SQLServerTDSAndGapVsOpenParity(t *testin
 			t.Fatalf("200 concurrent generic gap callers at 6,000 recordings took %v (cache regression?)", elapsed)
 		}
 	})
+}
+
+type uncachedGenericOutsidePoolDB struct {
+	*proxy.MockManager
+}
+
+func (u *uncachedGenericOutsidePoolDB) OutsidePoolRevision(models.Kind) uint64 { return 0 }
+func (u *uncachedGenericOutsidePoolDB) BaseMockDb() integrations.MockMemDb     { return u.MockManager }
+
+// TestGeneric_ClosedWindowSharedCure_Q17_RandomCacheOnVsOff_4096Calls proves
+// Question 17 in default mode (SetExactMatching(true), seeded windows,
+// CloseActiveTestWindow, NO ServeExact*): compares the default-mode cached
+// outside pool (OutsidePoolRevision != 0) against cache-off
+// (OutsidePoolRevision == 0) across >= 4,000 randomized calls spanning app
+// start, open tests, and gaps, asserting identical matched recording name,
+// refusal/answer outcome, and full used-mark set after every single call.
+func TestGeneric_ClosedWindowSharedCure_Q17_RandomCacheOnVsOff_4096Calls(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	ctx := context.Background()
+	logger := zap.NewNop()
+	baseTS := time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC)
+	liveNow := baseTS.Add(24 * time.Hour)
+
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: baseTS.Add(10 * time.Second), End: baseTS.Add(15 * time.Second)},
+		{TestCase: "test-2", Start: baseTS.Add(30 * time.Second), End: baseTS.Add(35 * time.Second)},
+		{TestCase: "test-3", Start: baseTS.Add(50 * time.Second), End: baseTS.Add(55 * time.Second)},
+	}
+
+	buildSet := func(t *testing.T) (*proxy.MockManager, []*models.Mock, []string) {
+		t.Helper()
+		var pool []*models.Mock
+		var names []string
+		addPool := func(m *models.Mock) {
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+
+		// Pause 0 (app start): startup reads, session reads, data-bearing writes, plain-OK heartbeats.
+		for i := 0; i < 2; i++ {
+			nm := fmt.Sprintf("gen-p0-boot-%d", i)
+			m := mkGenericPauseTextMock(nm, fmt.Sprintf("GET /boot/%d", i), fmt.Sprintf(`{"rec":"%s"}`, nm), baseTS.Add(time.Duration(i+1)*time.Second), nil)
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = false
+			addPool(m)
+		}
+		for i := 0; i < 2; i++ {
+			nm := fmt.Sprintf("gen-p0-sess-%d", i)
+			m := mkGenericPauseTextMock(nm, fmt.Sprintf("GET /sess/%d", i), fmt.Sprintf(`{"rec":"%s"}`, nm), baseTS.Add(time.Duration(i+3)*time.Second), nil)
+			addPool(m)
+		}
+		for wi, w := range []string{"alpha", "beta"} {
+			nm := fmt.Sprintf("gen-p0-write-%s", w)
+			m := mkGenericPauseTextMock(
+				nm,
+				fmt.Sprintf(`POST /jobs {"worker":"%s","run_id":"11111111-1111-4111-8111-0000000000%02d"}`, w, wi+1),
+				fmt.Sprintf(`{"rec":"%s","seq":%d}`, nm, 100+wi),
+				baseTS.Add(time.Duration(5+wi)*time.Second), nil,
+			)
+			addPool(m)
+		}
+		hb0 := mkGenericPauseTextMock("gen-p0-hb", fmt.Sprintf(`POST /hb {"ts":"%s"}`, baseTS.Add(7*time.Second).Format(time.RFC3339)), "OK", baseTS.Add(7*time.Second), nil)
+		addPool(hb0)
+
+		// Pause 1 (gap 1) & Pause 2 (gap 2): worker writes, TDS binary inserts, plain-OK heartbeats.
+		for pIdx, pOff := range []time.Duration{20 * time.Second, 40 * time.Second} {
+			for wi, w := range []string{"alpha", "beta"} {
+				for cIdx := 0; cIdx < 2; cIdx++ {
+					seq := 200 + pIdx*50 + wi*10 + cIdx
+					nm := fmt.Sprintf("gen-p%d-write-%s-%d", pIdx+1, w, cIdx)
+					m := mkGenericPauseTextMock(
+						nm,
+						fmt.Sprintf(`POST /jobs {"worker":"%s","run_id":"22222222-2222-4222-8222-00000000%04d"}`, w, seq),
+						fmt.Sprintf(`{"rec":"%s","seq":%d}`, nm, seq),
+						baseTS.Add(pOff+time.Duration(wi*2+cIdx+1)*time.Second), nil,
+					)
+					addPool(m)
+				}
+			}
+			g := [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, byte(pIdx + 1), 0x01}
+			nmTDS := fmt.Sprintf("gen-p%d-tds", pIdx+1)
+			addPool(mkFinalReviewBinMock(nmTDS, mkTDSInsertPauseGUID(g), []byte(fmt.Sprintf(`{"rec":"%s"}`, nmTDS)), baseTS.Add(pOff+5*time.Second), models.LifetimeSession))
+
+			nmHB := fmt.Sprintf("gen-p%d-hb", pIdx+1)
+			addPool(mkGenericPauseTextMock(nmHB, fmt.Sprintf(`POST /hb {"ts":"%s"}`, baseTS.Add(pOff+6*time.Second).Format(time.RFC3339)), "OK", baseTS.Add(pOff+6*time.Second), nil))
+		}
+
+		testMocks := make([]*models.Mock, 3)
+		for ti := 0; ti < 3; ti++ {
+			nm := fmt.Sprintf("gen-t%d-own", ti+1)
+			m := mkFinalReviewBinMock(nm, []byte(fmt.Sprintf("GET /own/%d", ti+1)), []byte(fmt.Sprintf(`{"rec":"%s"}`, nm)), windows[ti].Start.Add(time.Second), models.LifetimePerTest)
+			testMocks[ti] = m
+			names = append(names, nm)
+		}
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow(testMocks, pool, models.BaseTime, baseTS.Add(time.Hour))
+		return mm, testMocks, names
+	}
+
+	rng := rand.New(rand.NewSource(202612280116))
+	const cycles = 32
+	const callsPerCycle = 128 // 32 * 128 = 4,096 calls (>= 4,000)
+	totalCalls := 0
+	servedCalls := 0
+	refusedCalls := 0
+	startCalls := 0
+	openCalls := 0
+	gapCalls := 0
+
+	for cycle := 0; cycle < cycles; cycle++ {
+		mmOn, tMocksOn, allNames := buildSet(t)
+		mmOff, tMocksOff, _ := buildSet(t)
+		dbOff := &uncachedGenericOutsidePoolDB{MockManager: mmOff}
+
+		if revOn, okOn := integrations.OutsidePoolRevision(mmOn, models.GENERIC); !okOn || revOn == 0 || !integrations.KeptGeneration(revOn) {
+			t.Fatalf("cycle %d: expected cached store keepable non-zero revision, got rev=%d ok=%v", cycle, revOn, okOn)
+		}
+		if revOff, _ := integrations.OutsidePoolRevision(dbOff, models.GENERIC); revOff != 0 {
+			t.Fatalf("cycle %d: expected uncached store revision 0, got %d", cycle, revOff)
+		}
+
+		phase := 0
+		for step := 0; step < callsPerCycle; step++ {
+			switch step {
+			case 20:
+				phase = 1
+				mmOn.SetFilteredMocksWithWindow([]*models.Mock{tMocksOn[0]}, windows[0].Start, windows[0].End)
+				mmOff.SetFilteredMocksWithWindow([]*models.Mock{tMocksOff[0]}, windows[0].Start, windows[0].End)
+			case 34:
+				phase = 2
+				mmOn.CloseActiveTestWindow()
+				mmOff.CloseActiveTestWindow()
+			case 62:
+				phase = 3
+				mmOn.SetFilteredMocksWithWindow([]*models.Mock{tMocksOn[1]}, windows[1].Start, windows[1].End)
+				mmOff.SetFilteredMocksWithWindow([]*models.Mock{tMocksOff[1]}, windows[1].Start, windows[1].End)
+			case 76:
+				phase = 4
+				mmOn.CloseActiveTestWindow()
+				mmOff.CloseActiveTestWindow()
+			case 102:
+				phase = 5
+				mmOn.SetFilteredMocksWithWindow([]*models.Mock{tMocksOn[2]}, windows[2].Start, windows[2].End)
+				mmOff.SetFilteredMocksWithWindow([]*models.Mock{tMocksOff[2]}, windows[2].Start, windows[2].End)
+			case 114:
+				phase = 6
+				mmOn.CloseActiveTestWindow()
+				mmOff.CloseActiveTestWindow()
+			}
+			switch phase {
+			case 0:
+				startCalls++
+			case 1, 3, 5:
+				openCalls++
+			default:
+				gapCalls++
+			}
+
+			var req []byte
+			switch rng.Intn(7) {
+			case 0:
+				req = []byte(fmt.Sprintf("GET /boot/%d", rng.Intn(2)))
+			case 1:
+				req = []byte(fmt.Sprintf("GET /sess/%d", rng.Intn(2)))
+			case 2, 3:
+				w := "alpha"
+				if rng.Intn(2) == 1 {
+					w = "beta"
+				}
+				req = []byte(fmt.Sprintf(`POST /jobs {"worker":"%s","run_id":"aaaaaaaa-%04x-4aaa-8aaa-%012x"}`, w, cycle, step))
+			case 4:
+				req = []byte(fmt.Sprintf(`POST /hb {"ts":"%s"}`, liveNow.Add(time.Duration(cycle*callsPerCycle+step)*time.Second).Format(time.RFC3339)))
+			case 5:
+				g := [16]byte{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x48, 0x99, 0x88, 0x77, 0x66, byte(cycle), byte(step), 0x33, 0x11}
+				req = mkTDSInsertPauseGUID(g)
+			default:
+				req = []byte(fmt.Sprintf("GET /own/%d", rng.Intn(3)+1))
+			}
+
+			okOn, respOn, errOn := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mmOn)
+			okOff, respOff, errOff := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, dbOff)
+			totalCalls++
+
+			answeredOn := okOn && errOn == nil
+			answeredOff := okOff && errOff == nil
+			if answeredOn != answeredOff || (errOn != nil) != (errOff != nil) {
+				t.Fatalf("cycle %d step %d phase %d outcome mismatch: cached=(ok=%v err=%v) uncached=(ok=%v err=%v)",
+					cycle, step, phase, okOn, errOn, okOff, errOff)
+			}
+			if answeredOn {
+				servedCalls++
+				gotOn, gotOff := decodeGenericRespData(t, respOn), decodeGenericRespData(t, respOff)
+				if gotOn != gotOff {
+					t.Fatalf("cycle %d step %d phase %d recording mismatch: cached=%q uncached=%q",
+						cycle, step, phase, gotOn, gotOff)
+				}
+			} else {
+				refusedCalls++
+			}
+			for _, nm := range allNames {
+				if mmOn.MockSpent(nm) != mmOff.MockSpent(nm) {
+					t.Fatalf("cycle %d step %d phase %d used-mark mismatch on %q: cached=%v uncached=%v",
+						cycle, step, phase, nm, mmOn.MockSpent(nm), mmOff.MockSpent(nm))
+				}
+			}
+		}
+	}
+
+	if totalCalls < 4000 || servedCalls == 0 || refusedCalls == 0 || startCalls == 0 || openCalls == 0 || gapCalls == 0 {
+		t.Fatalf("incomplete coverage: total=%d served=%d refused=%d start=%d open=%d gap=%d",
+			totalCalls, servedCalls, refusedCalls, startCalls, openCalls, gapCalls)
+	}
+	t.Logf("GENERIC_Q17_CACHE_ON_VS_OFF calls=%d served=%d refused=%d start=%d open=%d gap=%d parity=EXACT",
+		totalCalls, servedCalls, refusedCalls, startCalls, openCalls, gapCalls)
 }
