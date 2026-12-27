@@ -982,17 +982,28 @@ func matchOutsideChangedWrite(
 		}
 	}
 
-	// Between tests: only when NO recording of this shape fits (len(fits) == 0)
-	// do we block unused non-fitting recordings that fail the released
-	// similarity bar or violate a genuine WHO field. Whenever at least one
-	// fitting recording exists (used or unused), the shared pause guard already
-	// refuses to Serve any non-fitting recording and returns FallbackReleased
-	// whenever a present-pause sibling remains unused.
+	allFitsServedNonFitting := len(fits) > 0 && echo != nil
+	if allFitsServedNonFitting {
+		for _, f := range fits {
+			if !isUsed(f.m) || !echo.isOutsideWriteServedNonFitting(genericRefusedKey(f.m)) {
+				allFitsServedNonFitting = false
+				break
+			}
+		}
+	}
+
+	// Between tests: run the non-fitting similarity and WHO block when NO
+	// recording of this shape fits (len(fits) == 0) OR when every fitting
+	// recording was already used as a non-fitting fallback (in which case the
+	// shared guard ignores those fits and would otherwise serve an unrelated
+	// tenant/user sibling). Whenever any other fitting recording exists, pass
+	// isUsed unchanged so the shared guard returns FallbackReleased when a
+	// present-pause sibling remains unused.
 	reqIsUsed := isUsed
-	if !inOpenTest && len(shapeCands) > 0 && len(fits) == 0 {
-		var nonFitBlocked map[*models.Mock]bool
+	var nonFitBlocked map[*models.Mock]bool
+	if !inOpenTest && len(shapeCands) > 0 && (len(fits) == 0 || allFitsServedNonFitting) {
 		for _, m := range shapeCands {
-			if isUsed(m) {
+			if fitSet[m] || isUsed(m) {
 				continue
 			}
 			blocked := !genericReleasedWouldAnswer(m, reqBuff)
@@ -1067,9 +1078,45 @@ func matchOutsideChangedWrite(
 				}
 			}
 		}
+		if !inOpenTest && !fitSet[chosen] && echo != nil {
+			echo.markOutsideWriteServedNonFitting(genericRefusedKey(chosen))
+		}
 		sc, hasSC := scoredByMock[chosen]
 		return chosen, false, false, hasSC && (!dec.AnswersHasData || exactRepeatSwitchAllowed(sc)), bindingsByMock[chosen], scopeKey, hasScope
 	case integrations.OutsidePauseRefuse:
+		// If every fitting recording was previously used as a non-fitting
+		// fallback and we masked an unused non-fitting sibling (e.g. another
+		// tenant/user) to prevent cross-tenant leakage, repeat the caller's own
+		// fitting recording without consuming anything.
+		if !inOpenTest && allFitsServedNonFitting && len(nonFitBlocked) > 0 {
+			curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
+			inCurPause := func(m *models.Mock) bool {
+				if !hasSched || sched == nil || dec.CurrentPause < 0 {
+					return true
+				}
+				pIdx, okP := integrations.RecordingPauseIndex(sched, m)
+				return okP && pIdx == curPause
+			}
+			checked := make(map[*models.Mock]bool, len(fits))
+			for i := len(fits) - 1; i >= 0; i-- {
+				m := fits[i].m
+				if inCurPause(m) && !checked[m] {
+					checked[m] = true
+					if genericReleasedWouldAnswer(m, reqBuff) {
+						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
+					}
+				}
+			}
+			for i := len(fits) - 1; i >= 0; i-- {
+				m := fits[i].m
+				if !checked[m] {
+					checked[m] = true
+					if genericReleasedWouldAnswer(m, reqBuff) {
+						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
+					}
+				}
+			}
+		}
 		// Status-only shapes with zero dynamic fits between tests (e.g.
 		// business-field changes on receipt-only broker writes) delegate to
 		// Rule A so Guard 0 and non-consuming broker fallbacks stay intact.
@@ -1141,21 +1188,31 @@ func matchOutsideChangedWrite(
 					return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope
 				}
 			}
+			checked := make(map[*models.Mock]bool, len(fits))
 			for i := len(fits) - 1; i >= 0; i-- {
 				m := fits[i].m
-				if inCurPause(m) && genericReleasedWouldAnswer(m, reqBuff) {
-					return m, true, false, false, nil, scopeKey, hasScope
+				if inCurPause(m) && !checked[m] {
+					checked[m] = true
+					if genericReleasedWouldAnswer(m, reqBuff) {
+						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
+					}
 				}
 			}
 			for _, m := range preferredUnused {
-				if fitSet[m] && genericReleasedWouldAnswer(m, reqBuff) {
-					return m, true, false, false, nil, scopeKey, hasScope
+				if fitSet[m] && !checked[m] {
+					checked[m] = true
+					if genericReleasedWouldAnswer(m, reqBuff) {
+						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
+					}
 				}
 			}
 			for i := len(fits) - 1; i >= 0; i-- {
 				m := fits[i].m
-				if genericReleasedWouldAnswer(m, reqBuff) {
-					return m, true, false, false, nil, scopeKey, hasScope
+				if !checked[m] {
+					checked[m] = true
+					if genericReleasedWouldAnswer(m, reqBuff) {
+						return m, true, false, false, bindingsByMock[m], scopeKey, hasScope
+					}
 				}
 			}
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false

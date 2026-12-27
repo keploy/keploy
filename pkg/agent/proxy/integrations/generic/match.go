@@ -269,9 +269,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						var claimEcho *genericDynamicEchoState
 						var claimEp uint64
-						if changedOutsideMatch && !outsideExhausted {
+						if changedOutsideMatch {
 							claimEcho, claimEp, _, _ = getGenericDynamicEcho(mockDb)
-							if claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(matched)) {
+							if !outsideExhausted && claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(matched)) {
 								markRefused(&refused, matched)
 								continue
 							}
@@ -297,7 +297,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						stateServed(ctx, matched, reqBuff)
 						if changedOutsideMatch {
-							if !outsideExhausted && claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
+							if claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
 								claimEcho.recordBindings(claimEp, outsideScopeKey, outsideBindings)
 							}
 							noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), updatedMock.Name)
@@ -2173,9 +2173,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 					var claimEcho *genericDynamicEchoState
 					var claimEp uint64
-					if changedOutsideMatch && !outsideExhausted {
+					if changedOutsideMatch {
 						claimEcho, claimEp, _, _ = getGenericDynamicEcho(mockDb)
-						if claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(matched)) {
+						if !outsideExhausted && claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(matched)) {
 							markRefused(&refused, matched)
 							continue
 						}
@@ -2198,7 +2198,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					stateServed(ctx, matched, reqBuff)
 					noteGenericBgServed(logger, mockDb, matched)
 					if changedOutsideMatch {
-						if !outsideExhausted && claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
+						if claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
 							claimEcho.recordBindings(claimEp, outsideScopeKey, outsideBindings)
 						}
 						noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), updatedMock.Name)

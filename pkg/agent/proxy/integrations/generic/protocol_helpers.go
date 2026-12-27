@@ -1981,7 +1981,7 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 						break
 					}
 				}
-				if anyRefusedOwnTarget {
+				if anyRefusedOwnTarget && !allLiveUnitsMatchAnyCandUnit() {
 					return amqpNoReplyRefused, nil
 				}
 				continue

@@ -570,16 +570,91 @@ func TestGeneric_CC2Cures_OpenTestNoReplyJoinedWorkerAndEqualRepeat(t *testing.T
 		}
 	})
 
-	t.Run("open_test_mqtt_qos0_crosstest_diff_refused_despite_unrelated_bg_topic", func(t *testing.T) {
-		// strict F1: Test 2's QoS 0 publish (orders/events, PAID) was recorded
-		// inside Test 1's joined recording (crossTest), and an unrelated
-		// background telemetry publish (telemetry/hb, empty reply) exists.
-		// Test 2 sends REFUNDED on orders/events -> MUST refuse (never kept
-		// open because of the unrelated background topic).
+	t.Run("between_tests_b1_changed_value_then_recorded_tenant_and_user", func(t *testing.T) {
+		for _, field := range []string{"tenant", "user"} {
+			t.Run(field+"_refunded_then_paid_then_other", func(t *testing.T) {
+				mkEv := func(who, status, ts string) []byte {
+					return []byte(fmt.Sprintf("PUBLISH orders/events {\"%s\":\"%s\",\"status\":\"%s\",\"ts\":\"%s\"}\n", field, who, status, ts))
+				}
+				recAt := baseTS.Add(15 * time.Second)
+				mA := mkFinalReviewBinMock("b1-"+field+"-acme", mkEv("acme", "PAID", recAt.UTC().Format(time.RFC3339)), []byte("ANS-ACME"), recAt, models.LifetimeSession)
+				mB := mkFinalReviewBinMock("b1-"+field+"-globex", mkEv("globex", "PAID", recAt.Add(time.Second).UTC().Format(time.RFC3339)), []byte("ANS-GLOBEX"), recAt.Add(time.Second), models.LifetimeSession)
+				t1Own := mkFinalReviewBinMock("b1-"+field+"-t1", []byte("OWN-B1-T1"), []byte("T1"), baseTS.Add(6*time.Second), models.LifetimePerTest)
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
+				mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{mA, mB}, models.BaseTime, baseTS.Add(time.Hour))
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+				mm.ServeExactPool("after-test-1", []string{mA.Name, mB.Name})
+
+				// Call 1: acme REFUNDED (non-fitting; globex blocked by WHO) -> ANS-ACME.
+				ok1, r1, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkEv("acme", "REFUNDED", liveNow.UTC().Format(time.RFC3339))}, mm)
+				if err1 != nil || !ok1 || decodeGenericRespData(t, r1) != "ANS-ACME" {
+					t.Fatalf("(%s) call 1 (acme REFUNDED): want ANS-ACME, got ok=%v resp=%q err=%v", field, ok1, decodeGenericRespData(t, r1), err1)
+				}
+				// Call 2: acme PAID (new time) -> MUST repeat ANS-ACME (NEVER steal ANS-GLOBEX!).
+				ok2, r2, err2 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkEv("acme", "PAID", liveNow.Add(time.Second).UTC().Format(time.RFC3339))}, mm)
+				if err2 != nil || !ok2 || decodeGenericRespData(t, r2) != "ANS-ACME" {
+					t.Fatalf("(%s) call 2 (acme PAID): want ANS-ACME, got ok=%v resp=%q err=%v", field, ok2, decodeGenericRespData(t, r2), err2)
+				}
+				// Call 3: globex PAID -> MUST still get ANS-GLOBEX!
+				ok3, r3, err3 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkEv("globex", "PAID", liveNow.Add(2*time.Second).UTC().Format(time.RFC3339))}, mm)
+				if err3 != nil || !ok3 || decodeGenericRespData(t, r3) != "ANS-GLOBEX" {
+					t.Fatalf("(%s) call 3 (globex PAID): want ANS-GLOBEX, got ok=%v resp=%q err=%v", field, ok3, decodeGenericRespData(t, r3), err3)
+				}
+			})
+
+			t.Run(field+"_all_used_still_refuses", func(t *testing.T) {
+				mkEv := func(who, status, ts string) []byte {
+					return []byte(fmt.Sprintf("PUBLISH orders/events {\"%s\":\"%s\",\"status\":\"%s\",\"ts\":\"%s\"}\n", field, who, status, ts))
+				}
+				recAt := baseTS.Add(15 * time.Second)
+				mA := mkFinalReviewBinMock("b1u-"+field+"-acme", mkEv("acme", "PAID", recAt.UTC().Format(time.RFC3339)), []byte("ANS-ACME"), recAt, models.LifetimeSession)
+				mB := mkFinalReviewBinMock("b1u-"+field+"-globex", mkEv("globex", "PAID", recAt.Add(time.Second).UTC().Format(time.RFC3339)), []byte("ANS-GLOBEX"), recAt.Add(time.Second), models.LifetimeSession)
+				t1Own := mkFinalReviewBinMock("b1u-"+field+"-t1", []byte("OWN-B1U-T1"), []byte("T1"), baseTS.Add(6*time.Second), models.LifetimePerTest)
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				seedGenericPauseSchedule(mm, baseTS, []time.Duration{5 * time.Second, 25 * time.Second}, 5*time.Second)
+				mm.SetMocksWithWindow([]*models.Mock{t1Own}, []*models.Mock{mA, mB}, models.BaseTime, baseTS.Add(time.Hour))
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+				mm.ServeExactPool("after-test-1", []string{mA.Name, mB.Name})
+
+				// Call 1 consumes acme, Call 2 consumes globex -> pause is now truly all used.
+				if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkEv("acme", "REFUNDED", liveNow.UTC().Format(time.RFC3339))}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "ANS-ACME" {
+					t.Fatalf("(%s) setup call 1: ok=%v resp=%q err=%v", field, ok, decodeGenericRespData(t, resp), err)
+				}
+				if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkEv("globex", "PAID", liveNow.Add(time.Second).UTC().Format(time.RFC3339))}, mm); err != nil || !ok || decodeGenericRespData(t, resp) != "ANS-GLOBEX" {
+					t.Fatalf("(%s) setup call 2: ok=%v resp=%q err=%v", field, ok, decodeGenericRespData(t, resp), err)
+				}
+				// Call 3 (acme PAID when ALL recordings in pause are used) -> MUST refuse.
+				if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkEv("acme", "PAID", liveNow.Add(2*time.Second).UTC().Format(time.RFC3339))}, mm); err == nil && ok {
+					t.Fatalf("(%s) call 3 when all recordings used MUST refuse, got resp=%q", field, decodeGenericRespData(t, resp))
+				}
+			})
+		}
+	})
+
+	t.Run("open_test_mqtt_qos0_crosstest_diff_refused_and_equal_repeat_kept_open", func(t *testing.T) {
+		// Joined [t1, t2, t3, PINGREQ] -> PINGRESP recorded in Test 1, plus an
+		// unrelated background telemetry QoS 0 publish (telemetry/hb, empty reply).
+		//   1. Test 1 sends t1 -> served.
+		//   2. Test 2 sends t2 -> served (proving cross-test joined candidate is active).
+		//   3. Test 2 repeats t2 while t3 is still unused (F2) -> MUST stay open.
+		//   4. Test 2 sends REFUNDED instead of PAID on orders/events (strict F1) ->
+		//      MUST refuse despite the unrelated background telemetry topic.
+		pingReq := []byte{0xc0, 0x00}
+		pingResp := []byte{0xd0, 0x00}
 		t1Pub := mkMQTTQoS0PublishWire("orders/events", `{"order":1,"status":"PAID"}`)
 		t2Pub := mkMQTTQoS0PublishWire("orders/events", `{"order":2,"status":"PAID"}`)
-		joined := append(append([]byte(nil), t1Pub...), t2Pub...)
-		mT1Joined := mkFinalReviewBinMock("mqtt-t1-joined-qos0", joined, nil, baseTS.Add(10*time.Second), models.LifetimePerTest)
+		t3Pub := mkMQTTQoS0PublishWire("orders/events", `{"order":3,"status":"SHIPPED"}`)
+		joined := append(append(append(append([]byte(nil), t1Pub...), t2Pub...), t3Pub...), pingReq...)
+		mT1Joined := mkFinalReviewBinMock("mqtt-t1-joined-qos0", joined, pingResp, baseTS.Add(10*time.Second), models.LifetimePerTest)
 		mBgTel := mkFinalReviewBinMock("mqtt-bg-telemetry",
 			mkMQTTQoS0PublishWire("telemetry/hb", `{"node":"n1","ts":"2026-12-27T10:00:01Z"}`),
 			nil, baseTS.Add(1*time.Second), models.LifetimeSession)
@@ -598,18 +673,24 @@ func TestGeneric_CC2Cures_OpenTestNoReplyJoinedWorkerAndEqualRepeat(t *testing.T
 			}
 			return nil
 		})
-		mm.SetMocksWithWindow([]*models.Mock{mT1Joined, mT2Own}, []*models.Mock{mBgTel}, models.BaseTime, baseTS.Add(time.Hour))
+		mm.SetMocksWithWindow(nil, []*models.Mock{mBgTel}, baseTS.Add(5*time.Second), baseTS.Add(time.Hour))
 		mm.ServeExactWorker([]string{mBgTel.Name})
-		// Test 1 consumes its own unit (order 1), leaving order 2 unconsumed in mT1Joined.
 		mm.ServeExactTest("test-1", []*models.Mock{mT1Joined})
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{t1Pub}, mm); err != nil || !ok {
 			t.Fatalf("test-1 publish setup failed: ok=%v err=%v", ok, err)
 		}
-		// Test 2 sends REFUNDED instead of PAID on orders/events -> MUST refuse!
 		mm.ServeExactTest("test-2", []*models.Mock{mT2Own})
-		liveBad := mkMQTTQoS0PublishWire("orders/events", `{"order":2,"status":"REFUNDED"}`)
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{t2Pub}, mm); err != nil || !ok {
+			t.Fatalf("test-2 cross-test t2 publish MUST be served (proves crossTest active): ok=%v err=%v", ok, err)
+		}
+		// F2: repeating equal t2 while t3 is unused MUST keep connection open.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{t2Pub}, mm); err != nil || !ok {
+			t.Fatalf("F2: test-2 repeated equal t2 publish while t3 unused MUST stay open: ok=%v err=%v", ok, err)
+		}
+		// strict F1: changed status PAID -> REFUNDED MUST refuse despite unrelated bg topic.
+		liveBad := mkMQTTQoS0PublishWire("orders/events", `{"order":3,"status":"REFUNDED"}`)
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveBad}, mm); err == nil && ok {
-			t.Fatalf("test-2 changed QoS 0 publish (PAID->REFUNDED) MUST refuse despite unrelated bg telemetry topic: got ok=true resp=%q", decodeGenericRespData(t, resp))
+			t.Fatalf("F1: test-2 changed QoS 0 publish (SHIPPED->REFUNDED) MUST refuse despite unrelated bg telemetry topic: got ok=true resp=%q", decodeGenericRespData(t, resp))
 		}
 	})
 

@@ -1025,9 +1025,10 @@ type genericDynamicEchoState struct {
 	setLastDoorNoticed           bool
 	setSpentBgNoticed            bool
 	setPagedBgNoticed            bool
-	wholeConsumedOwn             map[string]struct{}
-	claimedOutsideWrites         map[any]struct{}
-	outsideWriteNoticed          map[string]struct{}
+	wholeConsumedOwn              map[string]struct{}
+	claimedOutsideWrites          map[any]struct{}
+	servedNonFittingOutsideWrites map[any]struct{}
+	outsideWriteNoticed           map[string]struct{}
 	secondLookSeq                uint64
 	secondLookAnswered           map[any]uint64
 	outsideDiskMisses            map[[32]byte]struct{}
@@ -1202,6 +1203,30 @@ func (s *genericDynamicEchoState) isOutsideWriteClaimed(epoch uint64, key any) b
 	s.mu.Lock()
 	_, ok := s.claimedOutsideWrites[key]
 	ok = ok && s.epoch == epoch
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *genericDynamicEchoState) markOutsideWriteServedNonFitting(key any) {
+	if s == nil || key == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.servedNonFittingOutsideWrites == nil {
+		s.servedNonFittingOutsideWrites = make(map[any]struct{}, 8)
+	}
+	if len(s.servedNonFittingOutsideWrites) < 8192 {
+		s.servedNonFittingOutsideWrites[key] = struct{}{}
+	}
+	s.mu.Unlock()
+}
+
+func (s *genericDynamicEchoState) isOutsideWriteServedNonFitting(key any) bool {
+	if s == nil || key == nil {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.servedNonFittingOutsideWrites[key]
 	s.mu.Unlock()
 	return ok
 }
@@ -1509,6 +1534,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setPagedBgNoticed = false
 		s.wholeConsumedOwn = nil
 		s.claimedOutsideWrites = nil
+		s.servedNonFittingOutsideWrites = nil
 		s.outsideWriteNoticed = nil
 		if !hasGen || curGen != s.epoch {
 			s.secondLookSeq = 0
@@ -1518,6 +1544,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.outsideDiskMisses = nil
 			s.outsideDiskMissGen = 0
 			s.outsideDiskMissHasGen = false
+			s.servedNonFittingOutsideWrites = nil
 		}
 		s.writeCodeMu.Lock()
 		s.writeCodeCache = nil
@@ -1564,6 +1591,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setPagedBgNoticed = false
 		s.wholeConsumedOwn = nil
 		s.claimedOutsideWrites = nil
+		s.servedNonFittingOutsideWrites = nil
 		s.outsideWriteNoticed = nil
 		s.secondLookSeq = 0
 		s.secondLookAnswered = nil
@@ -1652,6 +1680,7 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.setPagedBgNoticed = false
 		st.wholeConsumedOwn = nil
 		st.claimedOutsideWrites = nil
+		st.servedNonFittingOutsideWrites = nil
 		st.outsideWriteNoticed = nil
 		st.secondLookSeq = 0
 		st.secondLookAnswered = nil
