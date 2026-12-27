@@ -1,0 +1,1272 @@
+package integrations
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/models"
+)
+
+// OutsideWriteDiff describes one difference observed between a live call and a
+// candidate outside-of-test recording, carrying the dynamicval judge result so
+// every protocol uses one shared definition of "changed".
+type OutsideWriteDiff struct {
+	Verdict        dynamicval.Verdict
+	Kind           dynamicval.Kind
+	MarkedOrMasked bool
+	ListOrderOnly  bool
+}
+
+// IsOutsideWriteDiffChanged reports whether diff counts as a real change for
+// the shared outside-of-test write/pause guard.
+//
+// Rules:
+//   - Marked or masked fields and list-order-only differences are NEVER
+//     considered changed (they stay as in released Keploy).
+//   - A moved clock timestamp (VerdictAppMinted with KindTimestamp) counts as
+//     NOT changed when the shape's recorded answers carry no data (heartbeats
+//     and plain acks are answered as today, including N+1 calls), and counts as
+//     CHANGED when the shape's recorded answers carry data (time-only writes
+//     with data follow the same no-reuse and pause rules).
+//   - VerdictDifferent, VerdictUnclear, and new app-made IDs/tokens
+//     (VerdictAppMinted with Kind != KindTimestamp) always count as changed.
+func IsOutsideWriteDiffChanged(diff OutsideWriteDiff, answerHasData bool) bool {
+	if diff.MarkedOrMasked || diff.ListOrderOnly {
+		return false
+	}
+	if diff.Verdict == dynamicval.VerdictAppMinted && diff.Kind == dynamicval.KindTimestamp {
+		return answerHasData
+	}
+	return true
+}
+
+func hasAnyNonExemptDiff(diffs []OutsideWriteDiff) bool {
+	for _, d := range diffs {
+		if !d.MarkedOrMasked && !d.ListOrderOnly {
+			return true
+		}
+	}
+	return false
+}
+
+// OutsidePauseAction is the verdict returned by DecideOutsideChangedCall (and
+// OutsidePauseCollector.Decide).
+type OutsidePauseAction uint8
+
+const (
+	// OutsidePauseAsToday means the shared rule does not intervene: the call
+	// is equal, differs only in marked/masked fields or list order, the
+	// shape's recorded answers carry no data (all equal apart from times), or
+	// outside-of-test strict guards are bypassed. Callers answer as today
+	// (preserving repeat order "1 2 3 3 3" and N+1 heartbeats).
+	OutsidePauseAsToday OutsidePauseAction = iota
+
+	// OutsidePauseFallbackReleased means only ONE recorded answer exists for
+	// this shape (so whether the answer carries data cannot be told). Callers
+	// run their released (v3.13.23) choice: answer what v3.13.23 answers and
+	// refuse what v3.13.23 refuses.
+	OutsidePauseFallbackReleased
+
+	// OutsidePauseServe means the shared rule selected Mock (the next unused,
+	// non-ticked-off recording in the present pause in recorded order, or in
+	// ReleasedAnswersCrossPause mode the next unused recording). Callers must
+	// mark Mock used through the store's consume door so every path sees it.
+	OutsidePauseServe
+
+	// OutsidePauseRefuse means the call must be refused (never reusing a used
+	// recording and never guessing across pauses when an earlier pause still
+	// has an unused recording or no unused recording exists in the present
+	// pause). Reason names the cause and TickedOff names any earlier-pause
+	// recording ticked off for changed calls only.
+	OutsidePauseRefuse
+)
+
+// OutsidePauseRefuseReason names why DecideOutsideChangedCall refused a call
+// so refused late/extra calls are counted and named, never hidden.
+type OutsidePauseRefuseReason string
+
+const (
+	OutsidePauseRefuseNone           OutsidePauseRefuseReason = ""
+	OutsidePauseRefuseAllUsed        OutsidePauseRefuseReason = "all_recorded_used"
+	OutsidePauseRefuseEarlierUnused  OutsidePauseRefuseReason = "earlier_pause_unused"
+	OutsidePauseRefuseNoPresentPause OutsidePauseRefuseReason = "no_present_pause_unused"
+)
+
+// OutsidePauseDecision is the result of DecideOutsideChangedCall /
+// OutsidePauseCollector.Decide.
+type OutsidePauseDecision[T any] struct {
+	Action         OutsidePauseAction
+	Candidate      T
+	Mock           *models.Mock
+	Reason         OutsidePauseRefuseReason
+	TickedOff      string
+	AnswersHasData bool
+	CurrentPause   int
+}
+
+// OutsideChangedCallRequest configures DecideOutsideChangedCall and
+// NewOutsidePauseCollector.
+type OutsideChangedCallRequest[T any] struct {
+	// ShapeKey uniquely identifies the request shape within the protocol
+	// (for example "http:POST:/api/jobs" or "redis:SET:jobs:*"). The shared
+	// function decides once per shape whether its recorded answers carry data
+	// and caches the result for the staging so later calls do zero answer
+	// comparisons. Empty ShapeKey disables caching for that call.
+	ShapeKey string
+
+	// Diffs holds the dynamicval-judged differences between the live call and
+	// the recorded invocation. Empty means an EQUAL call (always
+	// OutsidePauseAsToday).
+	Diffs []OutsideWriteDiff
+
+	// MockOf extracts the *models.Mock from a candidate. Required for
+	// DecideOutsideChangedCall; defaults to identity for []*models.Mock when
+	// omitted in NewOutsidePauseCollector.
+	MockOf func(T) *models.Mock
+
+	// IsUsed optionally reports parser-local usage in addition to the store's
+	// IsRecordingUsed(db, mk) check. May be nil.
+	IsUsed func(T) bool
+
+	// AnswerBytes optionally extracts canonical answer bytes for the
+	// once-per-shape "differs in more than times" classification. When nil,
+	// the built-in protocol-aware mock answer comparator is used.
+	AnswerBytes func(T) []byte
+
+	// ReleasedAnswersCrossPause enables the per-protocol measured override
+	// (such as MySQL or any protocol where released v3.13.23 answers changed
+	// writes with data): a used recording is STILL never given again, while
+	// unused recordings may answer even across pauses.
+	ReleasedAnswersCrossPause bool
+
+	// State optionally supplies caller-owned per-staging state when db does
+	// not implement ParserKeep (minimal unit-test stubs). Ignored whenever db
+	// (or its unwrapped root) implements ParserKeep (MockManager, heldScope,
+	// scopedMockDb).
+	State *OutsidePauseState
+}
+
+// maxPauseUnwrapDepth bounds BaseMockDb/RootMockMemDb unwrapping so a cyclic
+// test stub cannot loop forever.
+const maxPauseUnwrapDepth = 16
+
+func unwrapRunPlacer(db MockMemDb) RunPlacer {
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	for depth := 0; db != nil && depth < maxPauseUnwrapDepth; depth++ {
+		if rp, ok := db.(RunPlacer); ok {
+			return rp
+		}
+		var next MockMemDb
+		if u, ok := db.(rootMockMemDbUnwrapper); ok {
+			next = u.RootMockMemDb()
+		}
+		if next == nil || next == db {
+			if bp, ok := db.(baseProvider); ok {
+				next = bp.BaseMockDb()
+			}
+		}
+		if next == nil || next == db {
+			return nil
+		}
+		db = next
+	}
+	return nil
+}
+
+func unwrapPauseStoreRoot(db MockMemDb) MockMemDb {
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	cur := db
+	for depth := 0; cur != nil && depth < maxPauseUnwrapDepth; depth++ {
+		var next MockMemDb
+		if u, ok := cur.(rootMockMemDbUnwrapper); ok {
+			next = u.RootMockMemDb()
+		}
+		if next == nil || next == cur {
+			if bp, ok := cur.(baseProvider); ok {
+				next = bp.BaseMockDb()
+			}
+		}
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+// CurrentPauseIndex returns the current pause index on db together with the
+// store's WindowSchedule. Both in-memory stores and disk-backed
+// ExactPoolWindow stores keep RunPlace's WindowSchedule and Reached anchor in
+// RAM, so this works identically on memory and off-heap disk paths.
+//
+// Mapping (0 = start-up before Window(0); 1..N = pause after test 0..N-1):
+//   - Start-up (Reached == 0): 0.
+//   - Test i open (Reached == RunOpen(i) == 2*i+1): i (the pause just before
+//     test i, so late calls arriving after test i opened resolve to the pause
+//     immediately preceding it).
+//   - Pause after test i (Reached == RunEnd(i) == 2*i+2): i+1.
+//   - Set ended (SetEnd == true): N (after the last test).
+//   - Non-exact fallback: when OutsideTestView(db) is true, exact serving is
+//     off, and CloseActiveTestWindow ran before EndRunTest (odd Reached),
+//     returns (Reached+1)/2 (the pause after test i).
+//
+// Returns ok=false when db is nil, exposes no RunPlacer, or has no seeded
+// WindowSchedule (for example keploy mock replay without recorded windows).
+func CurrentPauseIndex(db MockMemDb) (pause int, sched *models.WindowSchedule, ok bool) {
+	if db == nil {
+		return -1, nil, false
+	}
+	rp := unwrapRunPlacer(db)
+	if rp == nil {
+		return -1, nil, false
+	}
+	p := rp.RunPlace()
+	w := p.Windows
+	n := w.Len()
+	if n == 0 {
+		return -1, nil, false
+	}
+	if p.SetEnd {
+		return n, w, true
+	}
+	if p.Reached <= 0 {
+		return 0, w, true
+	}
+	cur := p.Reached / 2
+	if p.Reached%2 == 1 && OutsideTestView(db) {
+		if _, exact := SequenceViewOf(db); !exact {
+			cur = (p.Reached + 1) / 2
+		}
+	}
+	if cur > n {
+		cur = n
+	}
+	return cur, w, true
+}
+
+// RecordingPauseIndex maps a recorded outside-of-test mock mk to its pause
+// index in sched using models.PlaceOf(mk):
+//   - 0: start-up (before Window(0).Start)
+//   - 1..sched.Len(): gap after test 0..sched.Len()-1
+//
+// Returns (-1, false) when sched is empty, mk is nil, or models.PlaceOf(mk) is
+// zero.
+func RecordingPauseIndex(sched *models.WindowSchedule, mk *models.Mock) (int, bool) {
+	if sched.Len() == 0 || mk == nil {
+		return -1, false
+	}
+	at := models.PlaceOf(mk)
+	if at.IsZero() {
+		return -1, false
+	}
+	return sched.CurrentIndex(at) + 1, true
+}
+
+func pauseMaxEnd(w *models.WindowSchedule, idx int) time.Time {
+	var best time.Time
+	for i := 0; i <= idx; i++ {
+		if end := w.Window(i).End; end.After(best) {
+			best = end
+		}
+	}
+	return best
+}
+
+// CurrentPauseWindow returns the recorded time bounds (start, end) of the
+// current pause on db (zero start = unbounded below at start-up; zero end =
+// unbounded above after the last test). Uses CurrentPauseIndex so it works
+// identically in memory and with ExactPoolWindow on disk.
+func CurrentPauseWindow(db MockMemDb) (start, end time.Time, ok bool) {
+	cur, w, ok := CurrentPauseIndex(db)
+	if !ok {
+		return time.Time{}, time.Time{}, false
+	}
+	n := w.Len()
+	if cur == 0 {
+		firstStart := w.Window(0).Start
+		if firstStart.IsZero() {
+			return time.Time{}, time.Time{}, false
+		}
+		return time.Time{}, firstStart, true
+	}
+	prevIdx := cur - 1
+	if cur < n {
+		nextStart := w.Window(cur).Start
+		if nextStart.IsZero() {
+			return time.Time{}, time.Time{}, false
+		}
+		if from, gapOK := w.GapBefore(nextStart); gapOK {
+			return from, nextStart, true
+		}
+		tiedStart := w.Window(prevIdx).Start.Equal(nextStart) ||
+			(cur+1 < n && w.Window(cur+1).Start.Equal(nextStart))
+		if !tiedStart {
+			return time.Time{}, time.Time{}, false
+		}
+		from := pauseMaxEnd(w, prevIdx)
+		if from.IsZero() || !from.Before(nextStart) {
+			return time.Time{}, time.Time{}, false
+		}
+		return from, nextStart, true
+	}
+	from := pauseMaxEnd(w, prevIdx)
+	if from.IsZero() {
+		return time.Time{}, time.Time{}, false
+	}
+	return from, time.Time{}, true
+}
+
+type outsidePauseSlot struct{}
+
+type shapeAnswerCacheEntry struct {
+	hasData      bool
+	checkedCount int
+}
+
+// OutsidePauseState holds per-staging cached shape answer classifications
+// (whether a shape's recorded answers differ in more than times) and the set
+// of earlier-pause recording names ticked off for changed calls only.
+//
+// On real stores (MockManager, heldScope, scopedMockDb), this state is kept on
+// the store root via ParserKeep and cleared automatically on restage or Close
+// via WhenRestaged, so it is shared across every wrapper/path of the same
+// store and never leaks across sets.
+type OutsidePauseState struct {
+	mu        sync.Mutex
+	epoch     uint64
+	hasEpoch  bool
+	shapes    map[string]shapeAnswerCacheEntry
+	tickedOff map[string]struct{}
+}
+
+// NewOutsidePauseState constructs standalone per-staging state for callers or
+// unit-test stubs whose MockMemDb does not implement ParserKeep.
+func NewOutsidePauseState() *OutsidePauseState {
+	return &OutsidePauseState{}
+}
+
+func (s *OutsidePauseState) resetLocked(epoch uint64, hasEpoch bool) {
+	s.epoch = epoch
+	s.hasEpoch = hasEpoch
+	s.shapes = nil
+	s.tickedOff = nil
+}
+
+func (s *OutsidePauseState) syncEpochLocked(epoch uint64, hasEpoch bool) {
+	if !hasEpoch {
+		return
+	}
+	if !s.hasEpoch || s.epoch != epoch {
+		s.resetLocked(epoch, true)
+	}
+}
+
+func (s *OutsidePauseState) arm(root MockMemDb) {
+	var inArm atomic.Bool
+	inArm.Store(true)
+	WhenRestaged(root, outsidePauseSlot{}, func() {
+		curEpoch, hasEpoch := StagingEpochOf(root)
+		s.mu.Lock()
+		cleared := !hasEpoch || !s.hasEpoch || curEpoch != s.epoch
+		if cleared {
+			s.resetLocked(curEpoch, hasEpoch)
+		}
+		s.mu.Unlock()
+		if !cleared && !inArm.Load() {
+			s.arm(root)
+		}
+	})
+	inArm.Store(false)
+}
+
+func resolveOutsidePauseState(db MockMemDb, fallback *OutsidePauseState) *OutsidePauseState {
+	if db != nil {
+		root := unwrapPauseStoreRoot(db)
+		if root == nil {
+			root = db
+		}
+		if raw, ok := Keep(root, outsidePauseSlot{}, func() any {
+			st := &OutsidePauseState{}
+			if ep, has := StagingEpochOf(root); has {
+				st.epoch = ep
+				st.hasEpoch = true
+			}
+			st.arm(root)
+			return st
+		}); ok {
+			if st, ok := raw.(*OutsidePauseState); ok {
+				if ep, has := StagingEpochOf(root); has {
+					st.mu.Lock()
+					st.syncEpochLocked(ep, true)
+					st.mu.Unlock()
+				}
+				return st
+			}
+		}
+	}
+	return fallback
+}
+
+func (s *OutsidePauseState) lookupShape(shapeKey string) (shapeAnswerCacheEntry, bool) {
+	if s == nil || shapeKey == "" {
+		return shapeAnswerCacheEntry{}, false
+	}
+	s.mu.Lock()
+	e, ok := s.shapes[shapeKey]
+	s.mu.Unlock()
+	return e, ok
+}
+
+func (s *OutsidePauseState) recordShape(shapeKey string, hasData bool, seenCount int) {
+	if s == nil || shapeKey == "" || seenCount < 2 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shapes == nil {
+		s.shapes = make(map[string]shapeAnswerCacheEntry)
+	}
+	cur := s.shapes[shapeKey]
+	if cur.hasData {
+		if seenCount > cur.checkedCount {
+			cur.checkedCount = seenCount
+			s.shapes[shapeKey] = cur
+		}
+		return
+	}
+	if hasData || seenCount > cur.checkedCount {
+		s.shapes[shapeKey] = shapeAnswerCacheEntry{
+			hasData:      hasData,
+			checkedCount: max(cur.checkedCount, seenCount),
+		}
+	}
+}
+
+func (s *OutsidePauseState) isTickedOff(name string) bool {
+	if s == nil || name == "" {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.tickedOff[name]
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *OutsidePauseState) tryTickOff(name string) bool {
+	if s == nil || name == "" {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tickedOff == nil {
+		s.tickedOff = make(map[string]struct{})
+	}
+	if _, already := s.tickedOff[name]; already {
+		return false
+	}
+	s.tickedOff[name] = struct{}{}
+	return true
+}
+
+// IsTickedOffForChangedOutsideCalls reports whether recording name was ticked
+// off by Rule 3 (earlier pause still had an unused recording) for changed
+// outside-of-test calls in the current staging. Equal calls ignore this set
+// and may still receive the ticked-off recording.
+func IsTickedOffForChangedOutsideCalls(db MockMemDb, state *OutsidePauseState, name string) bool {
+	if name == "" {
+		return false
+	}
+	return resolveOutsidePauseState(db, state).isTickedOff(name)
+}
+
+// OutsidePauseCollector evaluates the unified ROW 253 / 260 / 261 rule in a
+// single O(1)-memory streaming pass over a shape's recorded outside-of-test
+// candidates (including off-heap giant cohorts streamed via
+// StreamWindowOffHeapCohort on disk).
+type OutsidePauseCollector[T any] struct {
+	db    MockMemDb
+	req   OutsideChangedCallRequest[T]
+	state *OutsidePauseState
+
+	bypass       bool
+	curPause     int
+	sched        *models.WindowSchedule
+	hasSchedule  bool
+	cachedShape  shapeAnswerCacheEntry
+	hasCached    bool
+	totalCount   int
+	answersData  bool
+	hasFirstAns  bool
+	firstMock    *models.Mock
+	firstAnsByte []byte
+	firstAnsTime time.Time
+
+	hasEarlier      bool
+	oldestEarlier   T
+	oldestEarlierMk *models.Mock
+	oldestEarlierAt time.Time
+
+	hasPresent      bool
+	oldestPresent   T
+	oldestPresentMk *models.Mock
+	oldestPresentAt time.Time
+
+	hasAnyUnused      bool
+	oldestAnyUnused   T
+	oldestAnyUnusedMk *models.Mock
+	oldestAnyUnusedAt time.Time
+}
+
+// NewOutsidePauseCollector creates a streaming single-pass collector for
+// DecideOutsideChangedCall. Feed every recorded outside-of-test candidate of
+// the shape (both used and unused) via Add, then call Decide once.
+func NewOutsidePauseCollector[T any](db MockMemDb, req OutsideChangedCallRequest[T]) *OutsidePauseCollector[T] {
+	c := &OutsidePauseCollector[T]{
+		db:       db,
+		req:      req,
+		curPause: -1,
+	}
+	if outsideGuardBypassed(db) || !hasAnyNonExemptDiff(req.Diffs) {
+		c.bypass = true
+		return c
+	}
+	c.state = resolveOutsidePauseState(db, req.State)
+	if entry, ok := c.state.lookupShape(req.ShapeKey); ok {
+		c.cachedShape = entry
+		c.hasCached = true
+		c.answersData = entry.hasData
+	}
+	c.curPause, c.sched, c.hasSchedule = CurrentPauseIndex(db)
+	return c
+}
+
+// Add observes one recorded outside-of-test candidate of the shape (used or
+// unused). Keeps O(1) memory regardless of cohort size.
+func (c *OutsidePauseCollector[T]) Add(cand T) {
+	if c.bypass || c.req.MockOf == nil {
+		return
+	}
+	mk := c.req.MockOf(cand)
+	if mk == nil {
+		return
+	}
+	c.totalCount++
+
+	// Determine whether the shape's recorded answers carry data (differ in
+	// more than times). Once proven true (or already cached with sufficient
+	// count), skip all answer comparisons.
+	needCompare := !c.answersData && (!c.hasCached || c.totalCount > c.cachedShape.checkedCount)
+	if needCompare {
+		if !c.hasFirstAns {
+			c.hasFirstAns = true
+			c.firstMock = mk
+			c.firstAnsTime = models.PlaceOf(mk)
+			if c.req.AnswerBytes != nil {
+				c.firstAnsByte = c.req.AnswerBytes(cand)
+			}
+		} else {
+			var equal bool
+			if c.req.AnswerBytes != nil {
+				ans := c.req.AnswerBytes(cand)
+				equal = AnswersEqualApartFromTimes(c.firstAnsByte, c.firstAnsTime, ans, models.PlaceOf(mk))
+			} else {
+				equal = mocksAnswerEqualApartFromTimes(c.firstMock, mk)
+			}
+			if !equal {
+				c.answersData = true
+				c.firstAnsByte = nil
+				c.firstMock = nil
+			}
+		}
+	}
+
+	// Rule 1 (ROW 253 + ROW 261): a used recording is NEVER given again,
+	// whichever path used it. Unnamed recordings fail closed as used.
+	if mk.Name == "" || (c.req.IsUsed != nil && c.req.IsUsed(cand)) || IsRecordingUsed(c.db, mk) {
+		return
+	}
+	// Rule 3: skip recordings already ticked off for changed calls.
+	if c.state.isTickedOff(mk.Name) {
+		return
+	}
+
+	at := models.PlaceOf(mk)
+	if !c.hasAnyUnused || earlierRecording(at, mk.Name, c.oldestAnyUnusedAt, c.oldestAnyUnusedMk.Name) {
+		c.hasAnyUnused = true
+		c.oldestAnyUnused = cand
+		c.oldestAnyUnusedMk = mk
+		c.oldestAnyUnusedAt = at
+	}
+
+	if !c.hasSchedule {
+		return
+	}
+	recPause, placed := RecordingPauseIndex(c.sched, mk)
+	if !placed {
+		return
+	}
+	switch {
+	case recPause < c.curPause:
+		if !c.hasEarlier || earlierRecording(at, mk.Name, c.oldestEarlierAt, c.oldestEarlierMk.Name) {
+			c.hasEarlier = true
+			c.oldestEarlier = cand
+			c.oldestEarlierMk = mk
+			c.oldestEarlierAt = at
+		}
+	case recPause == c.curPause:
+		if !c.hasPresent || earlierRecording(at, mk.Name, c.oldestPresentAt, c.oldestPresentMk.Name) {
+			c.hasPresent = true
+			c.oldestPresent = cand
+			c.oldestPresentMk = mk
+			c.oldestPresentAt = at
+		}
+	}
+}
+
+func earlierRecording(atA time.Time, nameA string, atB time.Time, nameB string) bool {
+	if !atA.Equal(atB) {
+		if atA.IsZero() {
+			return false
+		}
+		if atB.IsZero() {
+			return true
+		}
+		return atA.Before(atB)
+	}
+	return nameA < nameB
+}
+
+// Decide finalizes the verdict after all recorded candidates of the shape have
+// been fed via Add.
+func (c *OutsidePauseCollector[T]) Decide() OutsidePauseDecision[T] {
+	dec, _ := c.decideInternal()
+	return dec
+}
+
+func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bool) {
+	if c.bypass || c.totalCount == 0 {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseAsToday,
+			CurrentPause: c.curPause,
+		}, false
+	}
+
+	// Single recorded answer (and no earlier observation of >=2 recordings of
+	// this shape in the same staging): nobody can tell whether it carries
+	// data, so delegate to released v3.13.23 behavior.
+	effectiveTotal := c.totalCount
+	if c.hasCached && c.cachedShape.checkedCount > effectiveTotal {
+		effectiveTotal = c.cachedShape.checkedCount
+	}
+	if effectiveTotal < 2 {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseFallbackReleased,
+			CurrentPause: c.curPause,
+		}, false
+	}
+
+	// Cache shape classification once per shape per staging.
+	hasData := c.answersData || (c.hasCached && c.cachedShape.hasData)
+	c.state.recordShape(c.req.ShapeKey, hasData, c.totalCount)
+
+	// Rule 4: answers without data (all equal apart from times, such as
+	// heartbeats) are answered as today, including N+1 calls.
+	if !hasData {
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseAsToday,
+			AnswersHasData: false,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// Verify at least one diff is actually changed under the data-bearing rule
+	// (includes moved timestamps when hasData == true, excludes marked/masked
+	// and list-order-only diffs).
+	changed := false
+	for _, d := range c.req.Diffs {
+		if IsOutsideWriteDiffChanged(d, true) {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseAsToday,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// Rule 1: if no unused (non-ticked-off) recording remains anywhere, refuse
+	// (a used data-bearing recording is never given again).
+	if !c.hasAnyUnused {
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseRefuse,
+			Reason:         OutsidePauseRefuseAllUsed,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// No seeded WindowSchedule (e.g. keploy mock replay without test windows)
+	// or protocol-measured cross-pause allowance (e.g. MySQL): still never
+	// reuse a used recording, prefer present-pause unused when available, else
+	// next unused in recorded order.
+	if !c.hasSchedule || c.req.ReleasedAnswersCrossPause {
+		if c.hasPresent {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseServe,
+				Candidate:      c.oldestPresent,
+				Mock:           c.oldestPresentMk,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseServe,
+			Candidate:      c.oldestAnyUnused,
+			Mock:           c.oldestAnyUnusedMk,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// Rule 3: an earlier pause (including start-up pause 0) still has an
+	// unused recording of this shape -> refuse and tick off the oldest one
+	// for changed calls only (equal calls can still get it).
+	if c.hasEarlier {
+		name := c.oldestEarlierMk.Name
+		if !c.state.tryTickOff(name) {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseRefuse,
+				Reason:         OutsidePauseRefuseEarlierUnused,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, true
+		}
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseRefuse,
+			Reason:         OutsidePauseRefuseEarlierUnused,
+			TickedOff:      name,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// Rule 2: unused recordings only in the present pause (and none in an
+	// earlier pause) -> give the next one in recorded order.
+	if c.hasPresent {
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseServe,
+			Candidate:      c.oldestPresent,
+			Mock:           c.oldestPresentMk,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// Present pause has no unused recordings left (remaining unused are only
+	// in future pauses) -> refuse so we never steal a later pause's answer.
+	return OutsidePauseDecision[T]{
+		Action:         OutsidePauseRefuse,
+		Reason:         OutsidePauseRefuseNoPresentPause,
+		AnswersHasData: true,
+		CurrentPause:   c.curPause,
+	}, false
+}
+
+// DecideOutsideChangedCall is the single shared ROW 253 / 260 / 261 decision
+// function for outside-of-test calls (and late background calls arriving after
+// the next test opened) after exact matching did not find an equal recording.
+//
+// Pass ALL recorded outside-of-test candidates of req.ShapeKey (both used and
+// unused) without pre-filtering out used ones so the shape's recorded answers
+// can be classified accurately. The candidates slice is never mutated in place.
+func DecideOutsideChangedCall[T any](
+	db MockMemDb,
+	req OutsideChangedCallRequest[T],
+	candidates []T,
+) OutsidePauseDecision[T] {
+	if len(candidates) == 0 || req.MockOf == nil || outsideGuardBypassed(db) || !hasAnyNonExemptDiff(req.Diffs) {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseAsToday,
+			CurrentPause: -1,
+		}
+	}
+	// Retry only if a concurrent goroutine ticked off the exact same oldest
+	// earlier-pause recording between Add and tryTickOff, so concurrent calls
+	// never double-tick one recording.
+	for attempt := 0; attempt <= len(candidates); attempt++ {
+		col := NewOutsidePauseCollector(db, req)
+		for i := range candidates {
+			col.Add(candidates[i])
+		}
+		dec, racedTick := col.decideInternal()
+		if !racedTick {
+			return dec
+		}
+	}
+	col := NewOutsidePauseCollector(db, req)
+	for i := range candidates {
+		col.Add(candidates[i])
+	}
+	return col.Decide()
+}
+
+// maxAnswerCompareBytes caps structured parsing of huge answers so a 1 MB+
+// payload never causes quadratic work; unequal payloads above this cap fail
+// safe as carrying data.
+const maxAnswerCompareBytes = 1 << 20
+
+// AnswersEqualApartFromTimes reports whether two recorded answer payloads a
+// (recorded at tA) and b (recorded at tB) are identical once clock timestamps
+// are ignored.
+func AnswersEqualApartFromTimes(a []byte, tA time.Time, b []byte, tB time.Time) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	if len(a) == 0 || len(b) == 0 || len(a) > maxAnswerCompareBytes || len(b) > maxAnswerCompareBytes {
+		return false
+	}
+	if !utf8.Valid(a) || !utf8.Valid(b) || hasBinaryControlByte(a) || hasBinaryControlByte(b) {
+		return false
+	}
+	ta, tb := bytes.TrimSpace(a), bytes.TrimSpace(b)
+	if len(ta) > 0 && len(tb) > 0 && (ta[0] == '{' || ta[0] == '[') && ta[0] == tb[0] {
+		if ja, okA := decodeJSONNumberValue(ta); okA {
+			if jb, okB := decodeJSONNumberValue(tb); okB {
+				return jsonValuesEqualApartFromTimes("", ja, tA, jb, tB)
+			}
+		}
+	}
+	return textEqualApartFromTimes(string(a), tA, string(b), tB)
+}
+
+func hasBinaryControlByte(b []byte) bool {
+	for _, c := range b {
+		if c < 0x09 || (c > 0x0d && c < 0x20) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeJSONNumberValue(b []byte) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, false
+	}
+	return v, true
+}
+
+func jsonValuesEqualApartFromTimes(field string, a any, tA time.Time, b any, tB time.Time) bool {
+	switch va := a.(type) {
+	case nil:
+		return b == nil
+	case bool:
+		vb, ok := b.(bool)
+		return ok && va == vb
+	case string:
+		vb, ok := b.(string)
+		if !ok {
+			return false
+		}
+		return stringValuesEqualApartFromTimes(field, va, tA, vb, tB)
+	case json.Number:
+		vb, ok := b.(json.Number)
+		if !ok {
+			return false
+		}
+		sa, sb := va.String(), vb.String()
+		if sa == sb {
+			return true
+		}
+		return isClockTimestampDiff(field, sa, tA, sb, tB)
+	case []any:
+		vb, ok := b.([]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for i := range va {
+			if !jsonValuesEqualApartFromTimes(field, va[i], tA, vb[i], tB) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		vb, ok := b.(map[string]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for k, aval := range va {
+			bval, exists := vb[k]
+			if !exists {
+				return false
+			}
+			if !jsonValuesEqualApartFromTimes(k, aval, tA, bval, tB) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func stringValuesEqualApartFromTimes(field, a string, tA time.Time, b string, tB time.Time) bool {
+	if a == b {
+		return true
+	}
+	if isClockTimestampDiff(field, a, tA, b, tB) {
+		return true
+	}
+	return textEqualApartFromTimes(a, tA, b, tB)
+}
+
+func isClockTimestampDiff(field, a string, tA time.Time, b string, tB time.Time) bool {
+	if a == b || a == "" || b == "" {
+		return false
+	}
+	if !tA.IsZero() && !tB.IsZero() {
+		opts := dynamicval.Options{
+			RecordedAt: tA,
+			Now:        tB,
+			FieldName:  field,
+		}
+		if dynamicval.MatchTimestamp(a, b, opts) {
+			return true
+		}
+		// MatchTimestamp compares replay >= recorded; check reversed order in
+		// case candidates were passed out of chronological order.
+		rev := dynamicval.Options{
+			RecordedAt: tB,
+			Now:        tA,
+			FieldName:  field,
+		}
+		if dynamicval.MatchTimestamp(b, a, rev) {
+			return true
+		}
+		if dynamicval.SameClockDistanceAcrossZones(a, tA, b, tB) ||
+			dynamicval.SameClockDistanceAcrossZones(b, tB, a, tA) {
+			return true
+		}
+		return false
+	}
+	// Without mock timestamps, accept only explicit formatted date-time
+	// layouts (never bare integers) so numeric IDs are never mistaken for
+	// timestamps.
+	return isExplicitFormattedTimestamp(a) && isExplicitFormattedTimestamp(b)
+}
+
+var explicitTimestampLayouts = []string{
+	time.RFC3339Nano,
+	time.RFC3339,
+	time.RFC1123,
+	time.RFC1123Z,
+	time.RFC822,
+	time.RFC822Z,
+	"2006-01-02 15:04:05.999999999Z07:00",
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02 15:04:05",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02T15:04:05",
+}
+
+func isExplicitFormattedTimestamp(s string) bool {
+	if len(s) < 19 || len(s) > 40 {
+		return false
+	}
+	for _, layout := range explicitTimestampLayouts {
+		if _, err := time.Parse(layout, s); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isTextDelimiter(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', ',', ';', '=', '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>':
+		return true
+	}
+	return false
+}
+
+func textEqualApartFromTimes(a string, tA time.Time, b string, tB time.Time) bool {
+	if a == b {
+		return true
+	}
+	if isClockTimestampDiff("", strings.TrimSpace(a), tA, strings.TrimSpace(b), tB) {
+		return true
+	}
+	// Compare line-by-line first so header/value lines like
+	// "Date: Sun, 27 Dec 2026 05:00:00 GMT" keep spaces inside RFC1123 dates.
+	linesA := strings.Split(a, "\n")
+	linesB := strings.Split(b, "\n")
+	if len(linesA) != len(linesB) {
+		return false
+	}
+	for i := range linesA {
+		la, lb := strings.TrimSuffix(linesA[i], "\r"), strings.TrimSuffix(linesB[i], "\r")
+		if la == lb {
+			continue
+		}
+		if ka, va, okA := strings.Cut(la, ":"); okA {
+			if kb, vb, okB := strings.Cut(lb, ":"); okB && ka == kb {
+				if isClockTimestampDiff(strings.TrimSpace(ka), strings.TrimSpace(va), tA, strings.TrimSpace(vb), tB) {
+					continue
+				}
+			}
+		}
+		if !lineTokensEqualApartFromTimes(la, tA, lb, tB) {
+			return false
+		}
+	}
+	return true
+}
+
+func lineTokensEqualApartFromTimes(a string, tA time.Time, b string, tB time.Time) bool {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		if isTextDelimiter(a[ia]) || isTextDelimiter(b[ib]) {
+			if a[ia] != b[ib] {
+				return false
+			}
+			ia++
+			ib++
+			continue
+		}
+		sa, sb := ia, ib
+		for ia < len(a) && !isTextDelimiter(a[ia]) {
+			ia++
+		}
+		for ib < len(b) && !isTextDelimiter(b[ib]) {
+			ib++
+		}
+		tokA, tokB := a[sa:ia], b[sb:ib]
+		if tokA == tokB {
+			continue
+		}
+		if isClockTimestampDiff("", tokA, tA, tokB, tB) {
+			continue
+		}
+		// Check two-token SQL datetime "YYYY-MM-DD HH:MM:SS..." separated by a single space.
+		if ia < len(a) && ib < len(b) && a[ia] == ' ' && b[ib] == ' ' {
+			ia2, ib2 := ia+1, ib+1
+			for ia2 < len(a) && !isTextDelimiter(a[ia2]) {
+				ia2++
+			}
+			for ib2 < len(b) && !isTextDelimiter(b[ib2]) {
+				ib2++
+			}
+			if isClockTimestampDiff("", a[sa:ia2], tA, b[sb:ib2], tB) {
+				ia, ib = ia2, ib2
+				continue
+			}
+		}
+		return false
+	}
+	return ia == len(a) && ib == len(b)
+}
+
+func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	tA, tB := models.PlaceOf(a), models.PlaceOf(b)
+
+	// HTTP/1.1
+	if a.Spec.HTTPResp != nil || b.Spec.HTTPResp != nil {
+		return httpRespEqualApartFromTimes(a.Spec.HTTPResp, tA, b.Spec.HTTPResp, tB)
+	}
+	// HTTP/2
+	if a.Spec.HTTP2Resp != nil || b.Spec.HTTP2Resp != nil {
+		return http2RespEqualApartFromTimes(a.Spec.HTTP2Resp, tA, b.Spec.HTTP2Resp, tB)
+	}
+	// gRPC
+	if a.Spec.GRPCResp != nil || b.Spec.GRPCResp != nil {
+		return grpcRespEqualApartFromTimes(a.Spec.GRPCResp, tA, b.Spec.GRPCResp, tB)
+	}
+	// Generic / Redis / Kafka / Pulsar / Aerospike / Memcached / Couchbase / ZooKeeper
+	if len(a.Spec.GenericResponses) > 0 || len(b.Spec.GenericResponses) > 0 {
+		return genericRespEqualApartFromTimes(a.Spec.GenericResponses, tA, b.Spec.GenericResponses, tB)
+	}
+	// Structured fallback for MySQL, Mongo, PostgresV3, PostgresV2, DNS.
+	ba, errA := marshalRemainingMockAnswer(a)
+	bb, errB := marshalRemainingMockAnswer(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return AnswersEqualApartFromTimes(ba, tA, bb, tB)
+}
+
+func httpHeadersEqualApartFromTimes(a map[string]string, tA time.Time, b map[string]string, tB time.Time) bool {
+	norm := func(m map[string]string) map[string]string {
+		out := make(map[string]string, len(m))
+		for k, v := range m {
+			lk := strings.ToLower(k)
+			if lk == "content-length" {
+				continue
+			}
+			out[lk] = v
+		}
+		return out
+	}
+	na, nb := norm(a), norm(b)
+	if len(na) != len(nb) {
+		return false
+	}
+	for k, va := range na {
+		vb, ok := nb[k]
+		if !ok {
+			return false
+		}
+		if !stringValuesEqualApartFromTimes(k, va, tA, vb, tB) {
+			return false
+		}
+	}
+	return true
+}
+
+func httpRespEqualApartFromTimes(a *models.HTTPResp, tA time.Time, b *models.HTTPResp, tB time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.StatusCode != b.StatusCode {
+		return false
+	}
+	// Unread >1 MiB bodies cannot be proven equal apart from times.
+	if a.BodySkipped || b.BodySkipped {
+		return false
+	}
+	if !httpHeadersEqualApartFromTimes(a.Header, tA, b.Header, tB) {
+		return false
+	}
+	bodyA := []byte(a.Body)
+	if len(a.BodyRaw) > 0 {
+		bodyA = a.BodyRaw
+	}
+	bodyB := []byte(b.Body)
+	if len(b.BodyRaw) > 0 {
+		bodyB = b.BodyRaw
+	}
+	return AnswersEqualApartFromTimes(bodyA, tA, bodyB, tB)
+}
+
+func http2RespEqualApartFromTimes(a *models.HTTP2Resp, tA time.Time, b *models.HTTP2Resp, tB time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.StatusCode != b.StatusCode {
+		return false
+	}
+	if !httpHeadersEqualApartFromTimes(a.Headers, tA, b.Headers, tB) {
+		return false
+	}
+	if !httpHeadersEqualApartFromTimes(a.Trailers, tA, b.Trailers, tB) {
+		return false
+	}
+	return AnswersEqualApartFromTimes([]byte(a.Body), tA, []byte(b.Body), tB)
+}
+
+func grpcRespEqualApartFromTimes(a *models.GrpcResp, tA time.Time, b *models.GrpcResp, tB time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.NoMessages != b.NoMessages {
+		return false
+	}
+	if !httpHeadersEqualApartFromTimes(a.Headers.PseudoHeaders, tA, b.Headers.PseudoHeaders, tB) {
+		return false
+	}
+	if !httpHeadersEqualApartFromTimes(a.Headers.OrdinaryHeaders, tA, b.Headers.OrdinaryHeaders, tB) {
+		return false
+	}
+	if a.Body.CompressionFlag != b.Body.CompressionFlag {
+		return false
+	}
+	if !AnswersEqualApartFromTimes([]byte(a.Body.DecodedData), tA, []byte(b.Body.DecodedData), tB) {
+		return false
+	}
+	if len(a.AdditionalMessages) != len(b.AdditionalMessages) {
+		return false
+	}
+	for i := range a.AdditionalMessages {
+		ma, mb := a.AdditionalMessages[i], b.AdditionalMessages[i]
+		if ma.CompressionFlag != mb.CompressionFlag {
+			return false
+		}
+		if !AnswersEqualApartFromTimes([]byte(ma.DecodedData), tA, []byte(mb.DecodedData), tB) {
+			return false
+		}
+	}
+	return true
+}
+
+func decodePayloadBytes(m models.OutputBinary) []byte {
+	if strings.EqualFold(m.Type, "binary") {
+		if dec, err := base64.StdEncoding.DecodeString(m.Data); err == nil {
+			return dec
+		}
+	}
+	return []byte(m.Data)
+}
+
+func genericRespEqualApartFromTimes(a []models.Payload, tA time.Time, b []models.Payload, tB time.Time) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if len(a[i].Message) != len(b[i].Message) {
+			return false
+		}
+		for j := range a[i].Message {
+			if !AnswersEqualApartFromTimes(decodePayloadBytes(a[i].Message[j]), tA, decodePayloadBytes(b[i].Message[j]), tB) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type remainingMockAnswer struct {
+	MySQL      any `json:"mysql,omitempty"`
+	Mongo      any `json:"mongo,omitempty"`
+	PostgresV3 any `json:"pgv3,omitempty"`
+	PostgresV2 any `json:"pgv2,omitempty"`
+	DNS        any `json:"dns,omitempty"`
+}
+
+func marshalRemainingMockAnswer(m *models.Mock) ([]byte, error) {
+	w := remainingMockAnswer{}
+	if len(m.Spec.MySQLResponses) > 0 {
+		w.MySQL = m.Spec.MySQLResponses
+	}
+	if len(m.Spec.MongoResponses) > 0 {
+		w.Mongo = m.Spec.MongoResponses
+	}
+	if m.Spec.PostgresV3 != nil {
+		w.PostgresV3 = m.Spec.PostgresV3
+	}
+	if len(m.Spec.PostgresResponsesV2) > 0 {
+		w.PostgresV2 = m.Spec.PostgresResponsesV2
+	}
+	if m.Spec.DNSResp != nil {
+		w.DNS = m.Spec.DNSResp
+	}
+	return json.Marshal(w)
+}
