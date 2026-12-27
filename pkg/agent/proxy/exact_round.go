@@ -1805,11 +1805,38 @@ func (h *heldScope) OutsideUsedBetween(name string) bool {
 	return h.MockManager.OutsideUsedBetween(name)
 }
 
+// PoolOwnedClaimed implements integrations.PoolOwnedClaimedReader using the
+// held view captured at HoldToRound when present (or preSendPool for
+// pre-request stragglers, matching OutsideTestView and readView).
+func (h *heldScope) PoolOwnedClaimed(name string) bool {
+	if name == "" {
+		return false
+	}
+	v := h.heldIn
+	if h.g.readIn == nil {
+		if cur := h.exactView(); cur != nil && cur.isBeforeReqSent(h.callAtOrNow()) {
+			v = cur.preSendPool
+		}
+	}
+	if v != nil {
+		if len(v.poolOwnedClaimed) == 0 || v.epoch == nil {
+			return false
+		}
+		if v.installed.Epoch != v.epoch.Load() {
+			return false
+		}
+		_, ok := v.poolOwnedClaimed[name]
+		return ok
+	}
+	return h.MockManager.PoolOwnedClaimed(name)
+}
+
 var (
 	_ integrations.HeaderPreferencePairStore = (*heldScope)(nil)
 	_ integrations.TrackerAheadTeller        = (*heldScope)(nil)
 	_ integrations.OutsideTestViewer         = (*heldScope)(nil)
 	_ integrations.OutsideUsedBetweenReader  = (*heldScope)(nil)
+	_ integrations.PoolOwnedClaimedReader    = (*heldScope)(nil)
 	_ integrations.ExactMatchingReader       = (*heldScope)(nil)
 )
 
@@ -1959,11 +1986,47 @@ func (h *heldScope) BaseMockDb() integrations.MockMemDb { return h.MockManager }
 // unspent, and learned-state visibility filters identically to GetUnFilteredMocks.
 func (h *heldScope) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
 	out, _ := h.held(chunk, nil)
-	if v := h.readView(); v != nil {
-		out = v.keep(out)
-	}
-	return out
+	return h.filterWindowChunkIn(h.readView(), out)
 }
+
+// EnsureWindowCohort implements integrations.WindowBackstop against h.readView
+// so calls marked in a pause view or pre-send phase admit their outside-pool
+// cohort even when an open test's raw view hides pool entries.
+func (h *heldScope) EnsureWindowCohort(kind models.Kind, keys ...string) error {
+	return h.ensureWindowCohortIn(h.readView(), kind, keys...)
+}
+
+// HasDeferredGiantCohort implements integrations.WindowBackstop against
+// h.readView so giant-cohort detection matches the view the call reads.
+func (h *heldScope) HasDeferredGiantCohort(kind models.Kind, keys ...string) bool {
+	return h.hasDeferredGiantCohortIn(h.readView(), kind, keys...)
+}
+
+// StreamWindowOffHeapCohort implements integrations.WindowBackstop against
+// h.readView so giant-cohort streaming matches the view the call reads.
+func (h *heldScope) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return h.streamWindowOffHeapCohortIn(h.readView(), kind, keys, chunkSize, visit)
+}
+
+// StreamWindowOffHeapCohortPartitioned implements
+// integrations.WindowOffHeapPartitionedStreamer against h.readView so
+// partitioned giant-cohort streaming matches the view the call reads.
+func (h *heldScope) StreamWindowOffHeapCohortPartitioned(
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visitPrimary func(chunk []*models.Mock) bool,
+	between func() bool,
+	visitDeferred func(chunk []*models.Mock) bool,
+) error {
+	return h.streamWindowOffHeapCohortPartitionedIn(h.readView(), kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
+}
+
+var (
+	_ integrations.WindowBackstop                  = (*heldScope)(nil)
+	_ integrations.WindowOffHeapPartitionedStreamer = (*heldScope)(nil)
+)
 
 func (h *heldScope) GetSessionMocks() ([]*models.Mock, error) {
 	return h.held(h.getSessionMocksIn(h.readView()))

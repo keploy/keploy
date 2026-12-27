@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
@@ -321,5 +322,60 @@ func TestServeWorkerExactly_IncrementalAllocAt12000(t *testing.T) {
 		pauses, allocMB, es.fullCalls, es.deltaCalls)
 	if allocMB > 8.0 {
 		t.Fatalf("incremental worker list allocated %.2f MB (> 8 MB bar)", allocMB)
+	}
+}
+
+func TestServeWorkerExactly_ConcurrentSendsSerialized(t *testing.T) {
+	const pauses = 16
+	order := make([]string, pauses)
+	entries := make([]models.MockEntry, 0, pauses*10)
+	for p := 0; p < pauses; p++ {
+		tid := fmt.Sprintf("T%02d", p)
+		order[p] = tid
+		for j := 0; j < 10; j++ {
+			entries = append(entries, models.MockEntry{
+				Name:  fmt.Sprintf("cw-p%02d-%02d", p, j),
+				Place: tid,
+			})
+		}
+	}
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	es := &workerRecorderProxy{MockManager: mm}
+	a := &Agent{}
+	a.scopeMu.Lock()
+	a.testWorker = entries
+	a.testOrder = order
+	a.testOrderAt = make(map[string]int, len(order))
+	for i := len(order) - 1; i >= 0; i-- {
+		a.testOrderAt[order[i]] = i
+	}
+	a.scopeMu.Unlock()
+
+	if err := a.serveWorkerExactly(es); err != nil {
+		t.Fatalf("initial serveWorkerExactly: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for p := id; p < pauses; p += 4 {
+				a.scopeMu.Lock()
+				a.reachTest(order[p])
+				a.scopeMu.Unlock()
+				if err := a.serveWorkerExactly(es); err != nil {
+					t.Errorf("concurrent serveWorkerExactly(%s): %v", order[p], err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	gotNames, _, _ := mm.ExactWorkerSnapshot()
+	if len(gotNames) != pauses*10 {
+		t.Fatalf("concurrent serveWorkerExactly lost workers: got %d, want %d", len(gotNames), pauses*10)
 	}
 }

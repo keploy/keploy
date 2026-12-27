@@ -44,6 +44,11 @@ type runPlace struct {
 // RunPlace is the run's place now (integrations.RunPlacer): the anchor it
 // has reached among the windows the replay seeded for the staged set.
 //
+// While a test is announced but not yet open (between openTestErrorCapture /
+// LearnBoundary(Begin) and ServeExactTest, when TrackerAhead is true, or
+// during ServeExactTestPreSend), the present pause is the pause immediately
+// before that test (Reached / 2), never inside the test.
+//
 // A closed manager is at the set's end: nothing it served waits any longer.
 func (m *MockManager) RunPlace() models.RunPlace {
 	m.place.mu.Lock()

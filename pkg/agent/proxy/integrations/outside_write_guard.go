@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,10 +71,11 @@ const (
 	// (preserving repeat order "1 2 3 3 3" and N+1 heartbeats).
 	OutsidePauseAsToday OutsidePauseAction = iota
 
-	// OutsidePauseFallbackReleased means only ONE recorded answer exists for
-	// this shape (so whether the answer carries data cannot be told). Callers
-	// run their released (v3.13.23) choice: answer what v3.13.23 answers and
-	// refuse what v3.13.23 refuses.
+	// OutsidePauseFallbackReleased means either fewer than two recorded answers
+	// exist for this shape (so whether the answer carries data cannot be told)
+	// or the caller omitted Fits on a multi-recording shape. Callers run their
+	// released (v3.13.23) choice: answer what v3.13.23 answers and refuse what
+	// v3.13.23 refuses.
 	OutsidePauseFallbackReleased
 
 	// OutsidePauseServe means the shared rule selected Mock (the next unused,
@@ -99,11 +101,371 @@ const (
 type OutsidePauseRefuseReason string
 
 const (
-	OutsidePauseRefuseNone           OutsidePauseRefuseReason = ""
-	OutsidePauseRefuseAllUsed        OutsidePauseRefuseReason = "all_recorded_used"
-	OutsidePauseRefuseEarlierUnused  OutsidePauseRefuseReason = "earlier_pause_unused"
-	OutsidePauseRefuseNoPresentPause OutsidePauseRefuseReason = "no_present_pause_unused"
+	OutsidePauseRefuseNone                 OutsidePauseRefuseReason = ""
+	OutsidePauseRefuseAllUsed              OutsidePauseRefuseReason = "all_recorded_used"
+	OutsidePauseRefuseEarlierUnused        OutsidePauseRefuseReason = "earlier_pause_unused"
+	OutsidePauseRefuseNoPresentPause       OutsidePauseRefuseReason = "no_present_pause_unused"
+	OutsidePauseRefuseInOpenTestDisallowed OutsidePauseRefuseReason = "in_open_test_changed_value"
 )
+
+func isInOpenTestOutsideDiffAllowed(d OutsideWriteDiff) bool {
+	return d.MarkedOrMasked || d.ListOrderOnly ||
+		(d.Verdict == dynamicval.VerdictAppMinted && d.Kind == dynamicval.KindTimestamp)
+}
+
+func isInOpenTestOutsideAppMintedID(d OutsideWriteDiff) bool {
+	return !d.MarkedOrMasked && !d.ListOrderOnly &&
+		d.Verdict == dynamicval.VerdictAppMinted && d.Kind != dynamicval.KindTimestamp
+}
+
+// classifyInOpenTestDiffs categorizes an open-test outside write's diffs:
+//   - hardRefuse: any VerdictDifferent or VerdictUnclear (not marked/masked
+//     and not list-order-only) -- always refused immediately.
+//   - hasAppMintedID: at least one new app-made ID/UUID/token (and no
+//     hardRefuse) -- allowed as released when <2 recordings or recorded answers
+//     carry no data (status-only writes), and refused when answers carry data.
+//   - neither: time-only, marked/masked, and/or list-order-only -- obeys
+//     present-pause-only serving for data-bearing shapes.
+func classifyInOpenTestDiffs(diffs []OutsideWriteDiff) (hardRefuse bool, hasAppMintedID bool) {
+	for _, d := range diffs {
+		if isInOpenTestOutsideDiffAllowed(d) {
+			continue
+		}
+		if isInOpenTestOutsideAppMintedID(d) {
+			hasAppMintedID = true
+			continue
+		}
+		return true, false
+	}
+	return false, hasAppMintedID
+}
+
+// OutsideAnswerKind identifies the protocol kind whose canonical server-receipt
+// fields are ignored when deciding whether multiple recorded answers carry
+// data. Protocol wirings name their kind (and fields via AnswerFields or
+// AnswerBytes) here instead of writing protocol-local receipt comparisons.
+type OutsideAnswerKind string
+
+const (
+	OutsideAnswerKindHTTP      OutsideAnswerKind = "http"
+	OutsideAnswerKindHTTP2     OutsideAnswerKind = "http2"
+	OutsideAnswerKindGRPC      OutsideAnswerKind = "grpc"
+	OutsideAnswerKindMongo     OutsideAnswerKind = "mongo"
+	OutsideAnswerKindMemcached OutsideAnswerKind = "memcached"
+	OutsideAnswerKindCouchbase OutsideAnswerKind = "couchbase"
+	OutsideAnswerKindZooKeeper OutsideAnswerKind = "zookeeper"
+	OutsideAnswerKindAerospike OutsideAnswerKind = "aerospike"
+	OutsideAnswerKindKafka     OutsideAnswerKind = "kafka"
+	OutsideAnswerKindSQS       OutsideAnswerKind = "sqs"
+	OutsideAnswerKindPulsar    OutsideAnswerKind = "pulsar"
+	OutsideAnswerKindRedis     OutsideAnswerKind = "redis"
+	OutsideAnswerKindMySQL     OutsideAnswerKind = "mysql"
+	OutsideAnswerKindPostgres  OutsideAnswerKind = "postgres"
+	OutsideAnswerKindSQLServer OutsideAnswerKind = "sqlserver"
+	OutsideAnswerKindGeneric   OutsideAnswerKind = "generic"
+)
+
+func normalizeOutsideAnswerKind(kind OutsideAnswerKind) OutsideAnswerKind {
+	k := strings.ToLower(strings.TrimSpace(string(kind)))
+	switch k {
+	case "http", "http1", "http/1.1":
+		return OutsideAnswerKindHTTP
+	case "http2", "http/2", "h2":
+		return OutsideAnswerKindHTTP2
+	case "grpc":
+		return OutsideAnswerKindGRPC
+	case "mongo", "mongodb":
+		return OutsideAnswerKindMongo
+	case "memcached":
+		return OutsideAnswerKindMemcached
+	case "couchbase":
+		return OutsideAnswerKindCouchbase
+	case "zookeeper", "zk":
+		return OutsideAnswerKindZooKeeper
+	case "aerospike":
+		return OutsideAnswerKindAerospike
+	case "kafka":
+		return OutsideAnswerKindKafka
+	case "sqs":
+		return OutsideAnswerKindSQS
+	case "pulsar":
+		return OutsideAnswerKindPulsar
+	case "redis":
+		return OutsideAnswerKindRedis
+	case "mysql":
+		return OutsideAnswerKindMySQL
+	case "postgres", "postgresv2", "postgresv3", "postgresql", "pg":
+		return OutsideAnswerKindPostgres
+	case "sqlserver", "mssql", "tds":
+		return OutsideAnswerKindSQLServer
+	case "generic":
+		return OutsideAnswerKindGeneric
+	default:
+		return OutsideAnswerKind(k)
+	}
+}
+
+// OutsideAnswerKindForMock infers the canonical OutsideAnswerKind from mk.Kind.
+// Protocols stored under models.GENERIC (such as Memcached, Couchbase,
+// ZooKeeper, Pulsar) or models.HTTP (such as SQS) pass req.AnswerKind
+// explicitly so their per-kind server receipts are applied.
+func OutsideAnswerKindForMock(mk *models.Mock) OutsideAnswerKind {
+	if mk == nil {
+		return ""
+	}
+	switch mk.Kind {
+	case models.HTTP:
+		return OutsideAnswerKindHTTP
+	case models.HTTP2:
+		return OutsideAnswerKindHTTP2
+	case models.GRPC_EXPORT:
+		return OutsideAnswerKindGRPC
+	case models.Mongo:
+		return OutsideAnswerKindMongo
+	case models.KAFKA:
+		return OutsideAnswerKindKafka
+	case models.Aerospike:
+		return OutsideAnswerKindAerospike
+	case models.REDIS:
+		return OutsideAnswerKindRedis
+	case models.MySQL:
+		return OutsideAnswerKindMySQL
+	case models.Postgres, models.PostgresV2, models.PostgresV3:
+		return OutsideAnswerKindPostgres
+	case models.GENERIC:
+		return OutsideAnswerKindGeneric
+	default:
+		return normalizeOutsideAnswerKind(OutsideAnswerKind(mk.Kind))
+	}
+}
+
+func makeReceiptSet(groups ...[]string) map[string]struct{} {
+	total := 0
+	for _, g := range groups {
+		total += len(g)
+	}
+	out := make(map[string]struct{}, total)
+	for _, g := range groups {
+		for _, k := range g {
+			out[strings.ToLower(strings.TrimSpace(k))] = struct{}{}
+		}
+	}
+	return out
+}
+
+// outsideHTTPReceiptHeaders is the closed canonical list of HTTP/HTTP2/gRPC
+// transport and trace response headers ignored when deciding whether multiple
+// recorded answers carry data.
+var outsideHTTPReceiptHeaders = []string{
+	"content-length",
+	"date",
+	"request-id",
+	"x-request-id",
+	"x-correlation-id",
+	"x-trace-id",
+	"traceparent",
+	"tracestate",
+	"x-amzn-requestid",
+	"x-amz-request-id",
+	"x-amz-id-2",
+	"x-b3-traceid",
+	"x-b3-spanid",
+	"x-cloud-trace-context",
+	"age",
+	"x-served-by",
+	"grpc-server-stats-bin",
+	"x-runtime",
+	"server-timing",
+	"x-envoy-upstream-service-time",
+	"cf-ray",
+	"x-ratelimit-remaining",
+	"x-ratelimit-reset",
+}
+
+// outsideHTTPWriteReceiptHeaders are additional HTTP response headers that are
+// server write receipts on write methods (such as PUT) while remaining data on
+// read methods (GET/HEAD).
+var outsideHTTPWriteReceiptHeaders = []string{
+	"etag",
+	"last-modified",
+}
+
+var outsideHTTPReceiptHeaderSet = makeReceiptSet(outsideHTTPReceiptHeaders)
+var outsideHTTPWriteReceiptHeaderSet = makeReceiptSet(outsideHTTPReceiptHeaders, outsideHTTPWriteReceiptHeaders)
+
+// outsideServerReceiptFieldsByKind is the single canonical per-kind registry
+// of server-generated write receipt fields that change on every write without
+// carrying application data.
+//
+// Server receipts (ignored here):
+//   - HTTP / HTTP2 / gRPC: transport/trace headers plus ETag and Last-Modified
+//     on writes (headers only; HTTP JSON body fields like "age" are never
+//     stripped)
+//   - Memcached: CAS, opaque
+//   - Couchbase: CAS, opaque, mutation token (vbucket_uuid, seqno)
+//   - ZooKeeper: zxid, xid, and Stat version/time/zxid/ephemeral receipt fields
+//   - Aerospike: generation and expiration/void_time receipt fields
+//   - Kafka: produce offset, base_offset, log_append_time, log_start_offset,
+//     throttle_time_ms, correlation_id
+//   - SQS: MessageId, SequenceNumber, MD5OfMessageBody/Attributes, RequestId
+//     (plus HTTP transport headers on HTTP responses)
+//   - Pulsar: message_id, ledger_id, entry_id, sequence_id, publish_time,
+//     request_id
+//   - MongoDB: $clusterTime, operationTime, opTime, electionId, clusterTime
+//
+// Application data (NEVER listed here; always compared):
+//   - SQL insert_id / RETURNING id / rows, ZooKeeper sequential node path/name,
+//     Redis stream IDs and counters, response bodies, error codes, bins.
+var outsideServerReceiptFieldsByKind = map[OutsideAnswerKind]map[string]struct{}{
+	OutsideAnswerKindHTTP:  makeReceiptSet(outsideHTTPReceiptHeaders, outsideHTTPWriteReceiptHeaders),
+	OutsideAnswerKindHTTP2: makeReceiptSet(outsideHTTPReceiptHeaders, outsideHTTPWriteReceiptHeaders),
+	OutsideAnswerKindGRPC:  makeReceiptSet(outsideHTTPReceiptHeaders, outsideHTTPWriteReceiptHeaders),
+	OutsideAnswerKindMemcached: makeReceiptSet([]string{
+		"cas",
+		"opaque",
+	}),
+	OutsideAnswerKindCouchbase: makeReceiptSet([]string{
+		"cas",
+		"opaque",
+		"vbucket_uuid",
+		"vbucketuuid",
+		"seqno",
+		"mutation_token",
+		"mutationtoken",
+	}),
+	OutsideAnswerKindZooKeeper: makeReceiptSet([]string{
+		"zxid",
+		"xid",
+		"czxid",
+		"mzxid",
+		"pzxid",
+		"ctime",
+		"mtime",
+		"version",
+		"cversion",
+		"aversion",
+		"ephemeralowner",
+		"ephemeral_owner",
+	}),
+	OutsideAnswerKindAerospike: makeReceiptSet([]string{
+		"generation",
+		"gen",
+		"expiration",
+		"expiry",
+		"void_time",
+		"voidtime",
+		"ttl",
+	}),
+	OutsideAnswerKindKafka: makeReceiptSet([]string{
+		"offset",
+		"base_offset",
+		"baseoffset",
+		"log_append_time",
+		"logappendtime",
+		"log_start_offset",
+		"logstartoffset",
+		"throttle_time_ms",
+		"throttletimems",
+		"correlation_id",
+		"correlationid",
+	}),
+	OutsideAnswerKindSQS: makeReceiptSet([]string{
+		"messageid",
+		"message_id",
+		"sequencenumber",
+		"sequence_number",
+		"md5ofmessagebody",
+		"md5_of_message_body",
+		"md5ofmessageattributes",
+		"md5_of_message_attributes",
+		"md5ofmessagesystemattributes",
+		"md5_of_message_system_attributes",
+		"requestid",
+		"request_id",
+	}),
+	OutsideAnswerKindPulsar: makeReceiptSet([]string{
+		"message_id",
+		"messageid",
+		"ledger_id",
+		"ledgerid",
+		"entry_id",
+		"entryid",
+		"sequence_id",
+		"sequenceid",
+		"publish_time",
+		"publishtime",
+		"request_id",
+		"requestid",
+	}),
+	OutsideAnswerKindMongo: makeReceiptSet([]string{
+		"$clustertime",
+		"clustertime",
+		"operationtime",
+		"optime",
+		"electionid",
+	}),
+	OutsideAnswerKindRedis:     {},
+	OutsideAnswerKindMySQL:     {},
+	OutsideAnswerKindPostgres:  {},
+	OutsideAnswerKindSQLServer: {},
+	OutsideAnswerKindGeneric:   {},
+}
+
+func isOutsideHTTPHeaderKind(kind OutsideAnswerKind) bool {
+	switch normalizeOutsideAnswerKind(kind) {
+	case OutsideAnswerKindHTTP, OutsideAnswerKindHTTP2, OutsideAnswerKindGRPC:
+		return true
+	default:
+		return false
+	}
+}
+
+func isOutsideReceiptResponseHeader(lowerKey string, includeWriteReceipts bool) bool {
+	if includeWriteReceipts {
+		_, ok := outsideHTTPWriteReceiptHeaderSet[lowerKey]
+		return ok
+	}
+	_, ok := outsideHTTPReceiptHeaderSet[lowerKey]
+	return ok
+}
+
+// IsOutsideServerReceiptField reports whether field is a server-generated write
+// receipt for kind in the single canonical per-kind receipt registry.
+func IsOutsideServerReceiptField(kind OutsideAnswerKind, field string) bool {
+	if field == "" {
+		return false
+	}
+	set, ok := outsideServerReceiptFieldsByKind[normalizeOutsideAnswerKind(kind)]
+	if !ok || len(set) == 0 {
+		return false
+	}
+	_, found := set[strings.ToLower(strings.TrimSpace(field))]
+	return found
+}
+
+// OutsideServerReceiptFields returns a sorted copy of the canonical server
+// receipt field names registered for kind.
+func OutsideServerReceiptFields(kind OutsideAnswerKind) []string {
+	set, ok := outsideServerReceiptFieldsByKind[normalizeOutsideAnswerKind(kind)]
+	if !ok || len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func hasPayloadReceiptFields(kind OutsideAnswerKind) bool {
+	nk := normalizeOutsideAnswerKind(kind)
+	if isOutsideHTTPHeaderKind(nk) {
+		return false
+	}
+	set, ok := outsideServerReceiptFieldsByKind[nk]
+	return ok && len(set) > 0
+}
 
 // OutsidePauseDecision is the result of DecideOutsideChangedCall /
 // OutsidePauseCollector.Decide.
@@ -141,9 +503,42 @@ type OutsideChangedCallRequest[T any] struct {
 	// IsRecordingUsed(db, mk) check. May be nil.
 	IsUsed func(T) bool
 
+	// Fits reports whether this specific recorded candidate fits the live call
+	// under the parser's content/value rules. Every caller must populate Fits
+	// so a genuinely different data-bearing recording in the same shape is
+	// never served silently when the full shape is handed over.
+	//
+	// When Fits is nil and more than one recording exists in the shape, the
+	// guard returns OutsidePauseFallbackReleased rather than silently serving
+	// an unchecked recording. Fits applies only to shapes whose recorded
+	// answers carry data (status-only / no-data shapes always return
+	// OutsidePauseAsToday, both between tests and inside an open test). On
+	// data-bearing shapes: with a test open, any candidate with Fits(c) ==
+	// false is never served; between tests, Fits only changes the order
+	// (unused fitting recordings in the present pause win first) and never
+	// adds a refusal beyond the full-shape pause rules.
+	Fits func(T) bool
+
+	// AnswerKind optionally identifies the protocol kind so the shared guard
+	// applies the canonical per-kind server-receipt field list when deciding
+	// whether multiple recorded answers carry data. When empty, the kind is
+	// inferred from mock.Kind when AnswerFields and AnswerBytes are nil.
+	AnswerKind OutsideAnswerKind
+
+	// AnswerFields optionally extracts a structured protocol answer map using
+	// canonical field names from the per-kind receipt table (for example
+	// "zxid", "version", "ctime", "mtime", "path", "err" for ZooKeeper;
+	// "generation", "expiration", "result_code", "bins" for Aerospike;
+	// "cas", "status", "body" for Memcached/Couchbase; "offset", "error_code"
+	// for Kafka; "message_id", "ledger_id", "entry_id" for Pulsar). Returning
+	// nil fails safe as carrying data. When non-nil, AnswerFields takes
+	// precedence over AnswerBytes and the built-in mock comparator.
+	AnswerFields func(T) map[string]any
+
 	// AnswerBytes optionally extracts canonical answer bytes for the
-	// once-per-shape "differs in more than times" classification. When nil,
-	// the built-in protocol-aware mock answer comparator is used.
+	// once-per-shape "differs in more than times" classification. When nil
+	// (and AnswerFields is nil), the built-in protocol-aware mock answer
+	// comparator is used.
 	AnswerBytes func(T) []byte
 
 	// State optionally supplies caller-owned per-staging state when db does
@@ -425,7 +820,7 @@ func (s *OutsidePauseState) arm(root MockMemDb) {
 			s.resetLocked(curEpoch, hasEpoch)
 		}
 		s.mu.Unlock()
-		if !cleared && !inArm.Load() {
+		if !inArm.Load() {
 			s.arm(root)
 		}
 	})
@@ -448,11 +843,11 @@ func resolveOutsidePauseState(db MockMemDb, fallback *OutsidePauseState) *Outsid
 			return st
 		}); ok {
 			if st, ok := raw.(*OutsidePauseState); ok {
+				st.mu.Lock()
 				if ep, has := StagingEpochOf(root); has {
-					st.mu.Lock()
 					st.syncEpochLocked(ep, true)
-					st.mu.Unlock()
 				}
+				st.mu.Unlock()
 				return st
 			}
 		}
@@ -532,6 +927,173 @@ func IsTickedOffForChangedOutsideCalls(db MockMemDb, state *OutsidePauseState, n
 	return resolveOutsidePauseState(db, state).isTickedOff(name)
 }
 
+type outsidePauseClaimState struct {
+	mu       sync.Mutex
+	epoch    uint64
+	hasEpoch bool
+	claimed  map[string]struct{}
+}
+
+func (s *outsidePauseClaimState) resetLocked(epoch uint64, hasEpoch bool) {
+	s.epoch = epoch
+	s.hasEpoch = hasEpoch
+	s.claimed = nil
+}
+
+func (s *outsidePauseClaimState) syncEpochLocked(epoch uint64, hasEpoch bool) {
+	if !hasEpoch {
+		return
+	}
+	if !s.hasEpoch || s.epoch != epoch {
+		s.resetLocked(epoch, true)
+	}
+}
+
+func (s *outsidePauseClaimState) arm(root MockMemDb, slot any) {
+	var inArm atomic.Bool
+	inArm.Store(true)
+	// Never hold s.mu across WhenRestaged: a closed store runs the callback
+	// synchronously on the calling goroutine (inArm is still true, stopping
+	// re-arming with zero recursion and zero deadlock).
+	//
+	// Match OutsidePauseState.arm: reset only when the staging epoch advances
+	// (a new test set) or no epoch is exposed, so mid-set CloseActiveTestWindow
+	// and per-test window stagings never wipe active claims within the same set.
+	WhenRestaged(root, slot, func() {
+		curEpoch, hasEpoch := StagingEpochOf(root)
+		s.mu.Lock()
+		cleared := !hasEpoch || !s.hasEpoch || curEpoch != s.epoch
+		if cleared {
+			s.resetLocked(curEpoch, hasEpoch)
+		}
+		s.mu.Unlock()
+		if !inArm.Load() {
+			s.arm(root, slot)
+		}
+	})
+	inArm.Store(false)
+}
+
+// OutsidePauseClaimSet tracks recording names claimed by a protocol wiring for
+// the current test-set staging only.
+//
+// On real stores (MockManager, heldScope, scopedMockDb), claims are stored on
+// the unwrapped store root via Keep, synced against StagingEpochOf on every
+// operation, and cleared on every restage (each new test set, not only once
+// per manager) and on Close without holding any lock across WhenRestaged.
+// On minimal unit-test stubs without ParserKeep, claims fall back to local
+// per-instance storage.
+type OutsidePauseClaimSet struct {
+	slot  any
+	local outsidePauseClaimState
+}
+
+// NewOutsidePauseClaimSet returns a per-staging claim map keyed by slot on the
+// store root. If slot is nil, the returned *OutsidePauseClaimSet pointer is
+// used as the unique Keep key.
+func NewOutsidePauseClaimSet(slot any) *OutsidePauseClaimSet {
+	s := &OutsidePauseClaimSet{slot: slot}
+	if s.slot == nil {
+		s.slot = s
+	}
+	return s
+}
+
+func (s *OutsidePauseClaimSet) resolve(db MockMemDb) (*outsidePauseClaimState, MockMemDb) {
+	if s == nil {
+		return nil, nil
+	}
+	slot := s.slot
+	if slot == nil {
+		slot = s
+	}
+	if db != nil {
+		root := unwrapPauseStoreRoot(db)
+		if root == nil {
+			root = db
+		}
+		if raw, ok := Keep(root, slot, func() any {
+			st := &outsidePauseClaimState{}
+			if ep, has := StagingEpochOf(root); has {
+				st.epoch = ep
+				st.hasEpoch = true
+			}
+			st.arm(root, slot)
+			return st
+		}); ok {
+			if st, ok := raw.(*outsidePauseClaimState); ok {
+				return st, root
+			}
+		}
+	}
+	return &s.local, nil
+}
+
+// TryClaim atomically marks name as claimed in the current staging. Returns
+// true only for the first caller in the current staging; returns false when
+// name is empty or already claimed in this staging.
+func (s *OutsidePauseClaimSet) TryClaim(db MockMemDb, name string) bool {
+	if s == nil || name == "" {
+		return false
+	}
+	st, root := s.resolve(db)
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if root != nil {
+		ep, hasEp := StagingEpochOf(root)
+		st.syncEpochLocked(ep, hasEp)
+	}
+	if _, exists := st.claimed[name]; exists {
+		return false
+	}
+	if st.claimed == nil {
+		st.claimed = make(map[string]struct{})
+	}
+	st.claimed[name] = struct{}{}
+	return true
+}
+
+// IsClaimed reports whether name is currently claimed in this staging.
+func (s *OutsidePauseClaimSet) IsClaimed(db MockMemDb, name string) bool {
+	if s == nil || name == "" {
+		return false
+	}
+	st, root := s.resolve(db)
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if root != nil {
+		ep, hasEp := StagingEpochOf(root)
+		st.syncEpochLocked(ep, hasEp)
+	}
+	_, exists := st.claimed[name]
+	return exists
+}
+
+// Release removes a previously acquired claim in the current staging (for
+// example if marking the recording consumed in the store fails after TryClaim).
+func (s *OutsidePauseClaimSet) Release(db MockMemDb, name string) {
+	if s == nil || name == "" {
+		return
+	}
+	st, root := s.resolve(db)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if root != nil {
+		ep, hasEp := StagingEpochOf(root)
+		st.syncEpochLocked(ep, hasEp)
+	}
+	delete(st.claimed, name)
+}
+
 const (
 	// maxTrackedEarlierUnused bounds the in-order earlier-pause candidates kept
 	// inside OutsidePauseCollector so concurrent streaming callers resolve up
@@ -559,24 +1121,31 @@ type OutsidePauseCollector[T any] struct {
 	req   OutsideChangedCallRequest[T]
 	state *OutsidePauseState
 
-	bypass        bool
-	equalLikeOnly bool
-	curPause      int
-	sched         *models.WindowSchedule
-	hasSchedule   bool
-	cachedShape   shapeAnswerCacheEntry
-	hasCached     bool
-	totalCount    int
-	answersData   bool
-	hasFirstAns   bool
-	hasFirstBytes bool
-	firstCand     T
-	firstMock     *models.Mock
-	firstAnsByte  []byte
-	firstAnsTime  time.Time
+	bypass          bool
+	equalLikeOnly   bool
+	inOpenTest      bool
+	inTestRefuse    bool
+	inTestRefuseIfD bool
+	curPause        int
+	sched           *models.WindowSchedule
+	hasSchedule     bool
+	cachedShape     shapeAnswerCacheEntry
+	hasCached       bool
+	totalCount      int
+	answersData     bool
+	hasFirstAns     bool
+	hasFirstBytes   bool
+	hasFirstFields  bool
+	firstCand       T
+	firstMock       *models.Mock
+	firstAnsByte    []byte
+	firstAnsFields  map[string]any
+	firstAnsTime    time.Time
 
 	earlier         []trackedEarlierMock[T]
 	earlierOverflow bool
+	earlierFit      []trackedEarlierMock[T]
+	earlierFitOver  bool
 	hasLater        bool
 	racedTick       bool
 
@@ -585,20 +1154,40 @@ type OutsidePauseCollector[T any] struct {
 	oldestPresentMk *models.Mock
 	oldestPresentAt time.Time
 
+	hasPresentFit      bool
+	oldestPresentFit   T
+	oldestPresentFitMk *models.Mock
+	oldestPresentFitAt time.Time
+
 	hasPresentEq      bool
 	oldestPresentEq   T
 	oldestPresentEqMk *models.Mock
 	oldestPresentEqAt time.Time
+
+	hasPresentFitEq      bool
+	oldestPresentFitEq   T
+	oldestPresentFitEqMk *models.Mock
+	oldestPresentFitEqAt time.Time
 
 	hasAnyUnused      bool
 	oldestAnyUnused   T
 	oldestAnyUnusedMk *models.Mock
 	oldestAnyUnusedAt time.Time
 
+	hasAnyUnusedFit      bool
+	oldestAnyUnusedFit   T
+	oldestAnyUnusedFitMk *models.Mock
+	oldestAnyUnusedFitAt time.Time
+
 	hasAnyUnusedEq      bool
 	oldestAnyUnusedEq   T
 	oldestAnyUnusedEqMk *models.Mock
 	oldestAnyUnusedEqAt time.Time
+
+	hasAnyUnusedFitEq      bool
+	oldestAnyUnusedFitEq   T
+	oldestAnyUnusedFitEqMk *models.Mock
+	oldestAnyUnusedFitEqAt time.Time
 }
 
 // NewOutsidePauseCollector creates a streaming single-pass collector for
@@ -625,6 +1214,68 @@ func NewOutsidePauseCollector[T any](db MockMemDb, req OutsideChangedCallRequest
 	return c
 }
 
+// NewInOpenTestOutsidePauseCollector creates a streaming single-pass collector
+// for a changed call arriving while test n+1 is already open against outside-
+// of-test recordings of pause n (the pause immediately before the open test).
+//
+// Rules while a test is open (intended for writes only):
+//   - Equal calls (len(Diffs) == 0), empty candidates, or bypassed guard:
+//     OutsidePauseAsToday.
+//   - Any VerdictDifferent or VerdictUnclear (not marked/masked and not
+//     list-order-only): OutsidePauseRefuse
+//     (OutsidePauseRefuseInOpenTestDisallowed), nothing ticked off.
+//   - New app-made ID/UUID/token (VerdictAppMinted with Kind != KindTimestamp):
+//   - Single recorded answer (<2): OutsidePauseFallbackReleased.
+//   - Recorded answers carry no data (status-only write): OutsidePauseAsToday.
+//   - Recorded answers carry data: OutsidePauseRefuse
+//     (OutsidePauseRefuseInOpenTestDisallowed), nothing ticked off.
+//   - Time-only, marked/masked, or list-order-only differences:
+//   - Single recorded answer (<2): OutsidePauseFallbackReleased.
+//   - Recorded answers carry no data: OutsidePauseAsToday.
+//   - Recorded answers carry data: next UNUSED fitting recording of present
+//     pause n (or an unowned worker recording inside open test n+1's own
+//     window); none left -> OutsidePauseRefuse, never stealing a later pause,
+//     never reusing a used recording, and never ticking off earlier pauses.
+func NewInOpenTestOutsidePauseCollector[T any](db MockMemDb, req OutsideChangedCallRequest[T]) *OutsidePauseCollector[T] {
+	c := &OutsidePauseCollector[T]{
+		db:         db,
+		req:        req,
+		inOpenTest: true,
+		curPause:   -1,
+	}
+	if outsideGuardBypassed(db) || len(req.Diffs) == 0 {
+		c.bypass = true
+		return c
+	}
+	c.curPause, c.sched, c.hasSchedule = CurrentPauseIndex(db)
+	hardRefuse, hasAppMintedID := classifyInOpenTestDiffs(req.Diffs)
+	if hardRefuse {
+		c.inTestRefuse = true
+		return c
+	}
+	c.inTestRefuseIfD = hasAppMintedID
+	c.equalLikeOnly = true
+	c.state = resolveOutsidePauseState(db, req.State)
+	if entry, ok := c.state.lookupShape(req.ShapeKey); ok {
+		c.cachedShape = entry
+		c.hasCached = true
+		c.answersData = entry.hasData
+	}
+	return c
+}
+
+func (c *OutsidePauseCollector[T]) resolveAnswerKind(first, cur *models.Mock) OutsideAnswerKind {
+	if c.req.AnswerKind != "" {
+		return normalizeOutsideAnswerKind(c.req.AnswerKind)
+	}
+	kFirst := OutsideAnswerKindForMock(first)
+	kCur := OutsideAnswerKindForMock(cur)
+	if kFirst != "" && kFirst == kCur {
+		return kFirst
+	}
+	return ""
+}
+
 // Add observes one recorded outside-of-test candidate of the shape (used or
 // unused). Keeps O(1) memory regardless of cohort size.
 func (c *OutsidePauseCollector[T]) Add(cand T) {
@@ -636,13 +1287,22 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		return
 	}
 	c.totalCount++
+	if c.inTestRefuse {
+		return
+	}
+	// When Fits is omitted, decideInternal returns OutsidePauseFallbackReleased
+	// for both single and multi-recording shapes (never silently serving an
+	// unchecked candidate), so skip answer comparisons and eligibility tracking.
+	if c.req.Fits == nil {
+		return
+	}
 
 	// Determine whether the shape's recorded answers carry data (differ in
-	// more than times). Once proven true, skip all answer comparisons.
-	// Always capture candidate 1 while !c.answersData so that if a later call
-	// observes a larger cohort than cachedShape.checkedCount, we compare the
-	// extra candidate(s) against candidate 1 (deferring AnswerBytes(firstCand)
-	// until a comparison is actually needed).
+	// more than times and canonical per-kind server receipts). Once proven
+	// true, skip all answer comparisons. Always capture candidate 1 while
+	// !c.answersData so that if a later call observes a larger cohort than
+	// cachedShape.checkedCount, we compare the extra candidate(s) against
+	// candidate 1 (deferring AnswerFields/AnswerBytes(firstCand) until needed).
 	if !c.answersData {
 		if !c.hasFirstAns {
 			c.hasFirstAns = true
@@ -651,19 +1311,30 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 			c.firstAnsTime = models.PlaceOf(mk)
 		} else if !c.hasCached || c.totalCount > c.cachedShape.checkedCount {
 			var equal bool
-			if c.req.AnswerBytes != nil {
+			kind := c.resolveAnswerKind(c.firstMock, mk)
+			if c.req.AnswerFields != nil {
+				if !c.hasFirstFields {
+					c.hasFirstFields = true
+					c.firstAnsFields = c.req.AnswerFields(c.firstCand)
+				}
+				ansFields := c.req.AnswerFields(cand)
+				if c.firstAnsFields != nil && ansFields != nil {
+					equal = ValuesEqualApartFromTimesForKind(kind, c.firstAnsFields, c.firstAnsTime, ansFields, models.PlaceOf(mk))
+				}
+			} else if c.req.AnswerBytes != nil {
 				if !c.hasFirstBytes {
 					c.hasFirstBytes = true
 					c.firstAnsByte = c.req.AnswerBytes(c.firstCand)
 				}
 				ans := c.req.AnswerBytes(cand)
-				equal = AnswersEqualApartFromTimes(c.firstAnsByte, c.firstAnsTime, ans, models.PlaceOf(mk))
+				equal = AnswersEqualApartFromTimesForKind(kind, c.firstAnsByte, c.firstAnsTime, ans, models.PlaceOf(mk))
 			} else {
-				equal = mocksAnswerEqualApartFromTimes(c.firstMock, mk)
+				equal = mocksAnswerEqualApartFromTimesForKind(kind, c.firstMock, mk)
 			}
 			if !equal {
 				c.answersData = true
 				c.firstAnsByte = nil
+				c.firstAnsFields = nil
 				c.firstMock = nil
 				var zero T
 				c.firstCand = zero
@@ -676,6 +1347,10 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 	if mk.Name == "" || (c.req.IsUsed != nil && c.req.IsUsed(cand)) || IsRecordingUsed(c.db, mk) {
 		return
 	}
+	fits := c.req.Fits(cand)
+	if c.inOpenTest && !fits {
+		return
+	}
 
 	at := models.PlaceOf(mk)
 	recPause := -1
@@ -684,21 +1359,50 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		recPause, placed = RecordingPauseIndex(c.sched, mk)
 	}
 
-	// For equal-like calls (marked/masked or list-order-only), recordings
-	// ticked off ONLY for changed calls remain eligible in the present pause
-	// (and overall when no WindowSchedule exists).
+	// For equal-like calls (marked/masked or list-order-only) and open-test
+	// outside writes, recordings ticked off ONLY for changed calls remain
+	// eligible in the present pause (and overall when no WindowSchedule exists).
+	// When a test window n+1 is open (inOpenTest), an unowned worker recording
+	// captured inside open test n+1's own window [Start, End] also belongs to
+	// the present moment rather than a later pause -- even if parallel recorded
+	// tests overlapped and moved RecordingPauseIndex ahead of curPause+1.
+	// Recordings strictly after Window(curPause).End remain later-pause and are
+	// never stolen.
+	isPresent := placed && recPause == c.curPause
+	if !isPresent && c.inOpenTest && placed && c.curPause >= 0 && c.curPause < c.sched.Len() {
+		win := c.sched.Window(c.curPause)
+		if !win.Start.IsZero() && !win.End.IsZero() && !at.Before(win.Start) && !at.After(win.End) {
+			isPresent = true
+		}
+	}
 	if !c.hasAnyUnusedEq || earlierRecording(at, mk.Name, c.oldestAnyUnusedEqAt, c.oldestAnyUnusedEqMk.Name) {
 		c.hasAnyUnusedEq = true
 		c.oldestAnyUnusedEq = cand
 		c.oldestAnyUnusedEqMk = mk
 		c.oldestAnyUnusedEqAt = at
 	}
-	if placed && recPause == c.curPause {
+	if isPresent {
 		if !c.hasPresentEq || earlierRecording(at, mk.Name, c.oldestPresentEqAt, c.oldestPresentEqMk.Name) {
 			c.hasPresentEq = true
 			c.oldestPresentEq = cand
 			c.oldestPresentEqMk = mk
 			c.oldestPresentEqAt = at
+		}
+	}
+	if fits {
+		if !c.hasAnyUnusedFitEq || earlierRecording(at, mk.Name, c.oldestAnyUnusedFitEqAt, c.oldestAnyUnusedFitEqMk.Name) {
+			c.hasAnyUnusedFitEq = true
+			c.oldestAnyUnusedFitEq = cand
+			c.oldestAnyUnusedFitEqMk = mk
+			c.oldestAnyUnusedFitEqAt = at
+		}
+		if isPresent {
+			if !c.hasPresentFitEq || earlierRecording(at, mk.Name, c.oldestPresentFitEqAt, c.oldestPresentFitEqMk.Name) {
+				c.hasPresentFitEq = true
+				c.oldestPresentFitEq = cand
+				c.oldestPresentFitEqMk = mk
+				c.oldestPresentFitEqAt = at
+			}
 		}
 	}
 
@@ -713,13 +1417,25 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		c.oldestAnyUnusedMk = mk
 		c.oldestAnyUnusedAt = at
 	}
+	if fits {
+		if !c.hasAnyUnusedFit || earlierRecording(at, mk.Name, c.oldestAnyUnusedFitAt, c.oldestAnyUnusedFitMk.Name) {
+			c.hasAnyUnusedFit = true
+			c.oldestAnyUnusedFit = cand
+			c.oldestAnyUnusedFitMk = mk
+			c.oldestAnyUnusedFitAt = at
+		}
+	}
 
 	if !placed {
 		return
 	}
 	switch {
 	case recPause < c.curPause:
-		c.recordEarlierUnused(trackedEarlierMock[T]{cand: cand, mk: mk, at: at})
+		entry := trackedEarlierMock[T]{cand: cand, mk: mk, at: at}
+		recordTrackedEarlier(&c.earlier, &c.earlierOverflow, entry)
+		if fits {
+			recordTrackedEarlier(&c.earlierFit, &c.earlierFitOver, entry)
+		}
 	case recPause == c.curPause:
 		if !c.hasPresent || earlierRecording(at, mk.Name, c.oldestPresentAt, c.oldestPresentMk.Name) {
 			c.hasPresent = true
@@ -727,38 +1443,49 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 			c.oldestPresentMk = mk
 			c.oldestPresentAt = at
 		}
+		if fits {
+			if !c.hasPresentFit || earlierRecording(at, mk.Name, c.oldestPresentFitAt, c.oldestPresentFitMk.Name) {
+				c.hasPresentFit = true
+				c.oldestPresentFit = cand
+				c.oldestPresentFitMk = mk
+				c.oldestPresentFitAt = at
+			}
+		}
 	default:
 		c.hasLater = true
 	}
 }
 
-func (c *OutsidePauseCollector[T]) recordEarlierUnused(entry trackedEarlierMock[T]) {
+func recordTrackedEarlier[T any](dst *[]trackedEarlierMock[T], overflow *bool, entry trackedEarlierMock[T]) {
 	// Deduplicate by recording name so repeated Add of the same mock never
 	// consumes two slots in the bounded earlier-pause slice.
-	for i := range c.earlier {
-		if c.earlier[i].mk.Name == entry.mk.Name {
+	list := *dst
+	for i := range list {
+		if list[i].mk.Name == entry.mk.Name {
 			return
 		}
 	}
-	pos := len(c.earlier)
-	for i := range c.earlier {
-		if earlierRecording(entry.at, entry.mk.Name, c.earlier[i].at, c.earlier[i].mk.Name) {
+	pos := len(list)
+	for i := range list {
+		if earlierRecording(entry.at, entry.mk.Name, list[i].at, list[i].mk.Name) {
 			pos = i
 			break
 		}
 	}
-	if len(c.earlier) < maxTrackedEarlierUnused {
-		c.earlier = append(c.earlier, trackedEarlierMock[T]{})
-		copy(c.earlier[pos+1:], c.earlier[pos:])
-		c.earlier[pos] = entry
+	if len(list) < maxTrackedEarlierUnused {
+		list = append(list, trackedEarlierMock[T]{})
+		copy(list[pos+1:], list[pos:])
+		list[pos] = entry
+		*dst = list
 		return
 	}
-	c.earlierOverflow = true
+	*overflow = true
 	if pos >= maxTrackedEarlierUnused {
 		return
 	}
-	copy(c.earlier[pos+1:], c.earlier[pos:maxTrackedEarlierUnused-1])
-	c.earlier[pos] = entry
+	copy(list[pos+1:], list[pos:maxTrackedEarlierUnused-1])
+	list[pos] = entry
+	*dst = list
 }
 
 // RacedTick reports whether Decide hit a concurrent tick-off race after all
@@ -801,6 +1528,13 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 			CurrentPause: c.curPause,
 		}, false
 	}
+	if c.inTestRefuse {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseRefuse,
+			Reason:       OutsidePauseRefuseInOpenTestDisallowed,
+			CurrentPause: c.curPause,
+		}, false
+	}
 
 	// Single recorded answer (and no earlier observation of >=2 recordings of
 	// this shape in the same staging): nobody can tell whether it carries
@@ -816,12 +1550,23 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 		}, false
 	}
 
+	// Missing per-recording fit predicate on a multi-recording shape: fail safe
+	// to the released choice rather than silently serving an unchecked recording.
+	if c.req.Fits == nil {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseFallbackReleased,
+			CurrentPause: c.curPause,
+		}, false
+	}
+
 	// Cache shape classification once per shape per staging.
 	hasData := c.answersData || (c.hasCached && c.cachedShape.hasData)
 	c.state.recordShape(c.req.ShapeKey, hasData, c.totalCount)
 
 	// Rule 4: answers without data (all equal apart from times, such as
-	// heartbeats) are answered as today, including N+1 calls.
+	// heartbeats and status-only writes) are always answered as today, both
+	// between tests and inside an open test. Fits applies only to shapes whose
+	// recorded answers carry data.
 	if !hasData {
 		return OutsidePauseDecision[T]{
 			Action:         OutsidePauseAsToday,
@@ -830,13 +1575,153 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 		}, false
 	}
 
-	// Ruling for equal-like calls (marked/masked field or list-order-only) on
-	// a data-bearing shape:
-	//   (a) caller exact match in everything incl. marked field first,
-	//   (b) next UNUSED recording of the present pause (no earlier-pause
-	//       tick-off, never a later pause),
-	//   (c) none left -> REFUSE (never a later pause, never a used one).
-	// Without data: already returned OutsidePauseAsToday above.
+	// Inside an open test, a new app-made ID/UUID/token on a data-bearing
+	// write is always refused with nothing ticked off (status-only writes with
+	// !hasData and single-recording shapes already returned above).
+	if c.inTestRefuseIfD {
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseRefuse,
+			Reason:         OutsidePauseRefuseInOpenTestDisallowed,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// Open-test path: non-fitting recordings were already excluded in Add, so
+	// oldestAnyUnusedEq / oldestPresentEq hold strictly fitting unused mocks.
+	if c.inOpenTest {
+		if !c.hasAnyUnusedEq {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseRefuse,
+				Reason:         OutsidePauseRefuseAllUsed,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		if !c.hasSchedule {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseServe,
+				Candidate:      c.oldestAnyUnusedEq,
+				Mock:           c.oldestAnyUnusedEqMk,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		if c.hasPresentEq {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseServe,
+				Candidate:      c.oldestPresentEq,
+				Mock:           c.oldestPresentEqMk,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseRefuse,
+			Reason:         OutsidePauseRefuseNoPresentPause,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// Between-tests path: Fits only changes the order (an unused fitting
+	// recording in the present pause, or anywhere without a WindowSchedule,
+	// wins first); otherwise fall back to full-shape pause rules so anything
+	// released v3.13.23 answers between tests remains answered.
+	hasEligibleFit := false
+	if c.equalLikeOnly {
+		hasEligibleFit = (!c.hasSchedule && c.hasAnyUnusedFitEq) || (c.hasSchedule && c.hasPresentFitEq)
+	} else {
+		hasEligibleFit = (!c.hasSchedule && c.hasAnyUnusedFit) || (c.hasSchedule && c.hasPresentFit)
+	}
+
+	if hasEligibleFit {
+		if c.equalLikeOnly {
+			if !c.hasSchedule {
+				return OutsidePauseDecision[T]{
+					Action:         OutsidePauseServe,
+					Candidate:      c.oldestAnyUnusedFitEq,
+					Mock:           c.oldestAnyUnusedFitEqMk,
+					AnswersHasData: true,
+					CurrentPause:   c.curPause,
+				}, false
+			}
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseServe,
+				Candidate:      c.oldestPresentFitEq,
+				Mock:           c.oldestPresentFitEqMk,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+
+		// Verify at least one diff is actually changed under the data-bearing
+		// rule (includes moved timestamps when hasData == true).
+		changed := false
+		for _, d := range c.req.Diffs {
+			if IsOutsideWriteDiffChanged(d, true) {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseAsToday,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+
+		if !c.hasSchedule {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseServe,
+				Candidate:      c.oldestAnyUnusedFit,
+				Mock:           c.oldestAnyUnusedFitMk,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
+
+		// Rule 3 over fitting earlier-pause unused recordings: refuse and tick
+		// off the oldest one before serving present pause.
+		if len(c.earlierFit) > 0 {
+			for i := range c.earlierFit {
+				name := c.earlierFit[i].mk.Name
+				if c.state.tryTickOff(name) {
+					return OutsidePauseDecision[T]{
+						Action:         OutsidePauseRefuse,
+						Reason:         OutsidePauseRefuseEarlierUnused,
+						TickedOff:      name,
+						AnswersHasData: true,
+						CurrentPause:   c.curPause,
+					}, false
+				}
+			}
+			if c.earlierFitOver {
+				c.racedTick = true
+				return OutsidePauseDecision[T]{
+					Action:         OutsidePauseRefuse,
+					Reason:         OutsidePauseRefuseEarlierUnused,
+					AnswersHasData: true,
+					CurrentPause:   c.curPause,
+				}, true
+			}
+		}
+
+		// Rule 2: serve the oldest unused fitting recording in the present pause.
+		return OutsidePauseDecision[T]{
+			Action:         OutsidePauseServe,
+			Candidate:      c.oldestPresentFit,
+			Mock:           c.oldestPresentFitMk,
+			AnswersHasData: true,
+			CurrentPause:   c.curPause,
+		}, false
+	}
+
+	// Equal-like calls (marked/masked or list-order-only) never tick off
+	// earlier pauses: if no fitting unused recording stands in the present
+	// pause, serve the oldest unused recording of the present pause (or
+	// overall without a schedule), and refuse once the present pause is empty.
 	if c.equalLikeOnly {
 		if !c.hasAnyUnusedEq {
 			return OutsidePauseDecision[T]{
@@ -872,26 +1757,11 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 		}, false
 	}
 
-	// Verify at least one diff is actually changed under the data-bearing rule
-	// (includes moved timestamps when hasData == true, excludes marked/masked
-	// and list-order-only diffs).
-	changed := false
-	for _, d := range c.req.Diffs {
-		if IsOutsideWriteDiffChanged(d, true) {
-			changed = true
-			break
-		}
-	}
-	if !changed {
-		return OutsidePauseDecision[T]{
-			Action:         OutsidePauseAsToday,
-			AnswersHasData: true,
-			CurrentPause:   c.curPause,
-		}, false
-	}
-
-	// Rule 1: if no unused (non-ticked-off) recording remains anywhere, refuse
-	// (a used data-bearing recording is never given again).
+	// No unused fitting recording stands in the present pause -> treat as
+	// Different over the full shape: Rule 1 (never reuse used), no-schedule
+	// next unused in recorded order, Rule 3 (tick off earlier-pause unused),
+	// Rule 2 (serve oldest unused in the present pause), else refuse so a
+	// later pause is never stolen.
 	if !c.hasAnyUnused {
 		return OutsidePauseDecision[T]{
 			Action:         OutsidePauseRefuse,
@@ -900,10 +1770,6 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 			CurrentPause:   c.curPause,
 		}, false
 	}
-
-	// No seeded WindowSchedule (e.g. keploy mock replay without test windows):
-	// still never reuse a used recording; serve the next unused recording in
-	// recorded order.
 	if !c.hasSchedule {
 		return OutsidePauseDecision[T]{
 			Action:         OutsidePauseServe,
@@ -913,13 +1779,6 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 			CurrentPause:   c.curPause,
 		}, false
 	}
-
-	// Rule 3: an earlier pause (including start-up pause 0) still has an
-	// unused recording of this shape -> refuse and tick off the oldest one
-	// for changed calls only (equal calls can still get it). Walk the bounded
-	// in-order earlier-pause candidates so concurrent streaming callers
-	// resolve simultaneous tick-offs in one pass without falsely refusing when
-	// no unticked earlier-pause recording remains.
 	if len(c.earlier) > 0 {
 		for i := range c.earlier {
 			name := c.earlier[i].mk.Name
@@ -942,9 +1801,6 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 				CurrentPause:   c.curPause,
 			}, true
 		}
-		// All earlier-pause unused recordings observed during this pass were
-		// ticked off by concurrent goroutines; fall through to present-pause
-		// serving or exact refusal reason.
 		if !c.hasPresent && !c.hasLater {
 			return OutsidePauseDecision[T]{
 				Action:         OutsidePauseRefuse,
@@ -954,9 +1810,6 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 			}, false
 		}
 	}
-
-	// Rule 2: unused recordings only in the present pause (and none in an
-	// earlier pause) -> give the next one in recorded order.
 	if c.hasPresent {
 		return OutsidePauseDecision[T]{
 			Action:         OutsidePauseServe,
@@ -966,9 +1819,6 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 			CurrentPause:   c.curPause,
 		}, false
 	}
-
-	// Present pause has no unused recordings left (remaining unused are only
-	// in future pauses) -> refuse so we never steal a later pause's answer.
 	return OutsidePauseDecision[T]{
 		Action:         OutsidePauseRefuse,
 		Reason:         OutsidePauseRefuseNoPresentPause,
@@ -1059,6 +1909,62 @@ func DecideOutsideChangedCall[T any](
 	return col.Decide()
 }
 
+// DecideInOpenTestOutsideChangedCall evaluates a changed outside WRITE arriving
+// while test n+1 is already open against outside-of-test recordings (after the
+// open test's own recordings and exact outside-of-test recordings did not
+// match). Intended for writes only; read-only polls keep their existing read
+// path.
+//
+// Pass ALL recorded outside-of-test candidates of req.ShapeKey (both used and
+// unused) without pre-filtering out used ones.
+//
+// Caller contract: an OutsidePauseServe verdict only counts once the store has
+// marked the recording as used; if another call was faster and claimed Mock
+// first, ask the function again (at most as often as there are candidates) and
+// never hand the same recording out twice.
+func DecideInOpenTestOutsideChangedCall[T any](
+	db MockMemDb,
+	req OutsideChangedCallRequest[T],
+	candidates []T,
+) OutsidePauseDecision[T] {
+	if len(candidates) == 0 || req.MockOf == nil || outsideGuardBypassed(db) || len(req.Diffs) == 0 {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseAsToday,
+			CurrentPause: -1,
+		}
+	}
+	col := NewInOpenTestOutsidePauseCollector(db, req)
+	for i := range candidates {
+		col.Add(candidates[i])
+		if col.inTestRefuse && col.totalCount > 0 {
+			break
+		}
+	}
+	return col.Decide()
+}
+
+// DecideInOpenTestOutsideChangedCallStream is the streaming companion to
+// DecideInOpenTestOutsideChangedCall for off-heap cohorts streamed from disk
+// (such as StreamWindowOffHeapCohortStaged, including both used and unused
+// outside-of-test recordings). Intended for writes only.
+func DecideInOpenTestOutsideChangedCallStream[T any](
+	db MockMemDb,
+	req OutsideChangedCallRequest[T],
+	stream func(add func(T)) error,
+) (OutsidePauseDecision[T], error) {
+	if stream == nil || req.MockOf == nil || outsideGuardBypassed(db) || len(req.Diffs) == 0 {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseAsToday,
+			CurrentPause: -1,
+		}, nil
+	}
+	col := NewInOpenTestOutsidePauseCollector(db, req)
+	if err := stream(col.Add); err != nil {
+		return OutsidePauseDecision[T]{}, err
+	}
+	return col.Decide(), nil
+}
+
 // maxAnswerCompareBytes caps structured parsing of huge answers so a 1 MB+
 // payload never causes quadratic work; unequal payloads above this cap fail
 // safe as carrying data.
@@ -1068,6 +1974,14 @@ const maxAnswerCompareBytes = 1 << 20
 // (recorded at tA) and b (recorded at tB) are identical once clock timestamps
 // are ignored.
 func AnswersEqualApartFromTimes(a []byte, tA time.Time, b []byte, tB time.Time) bool {
+	return AnswersEqualApartFromTimesForKind("", a, tA, b, tB)
+}
+
+// AnswersEqualApartFromTimesForKind reports whether two recorded answer
+// payloads a (recorded at tA) and b (recorded at tB) are identical once clock
+// timestamps and kind's canonical server-receipt fields (in JSON objects or
+// leaf XML elements) are ignored.
+func AnswersEqualApartFromTimesForKind(kind OutsideAnswerKind, a []byte, tA time.Time, b []byte, tB time.Time) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
@@ -1077,15 +1991,145 @@ func AnswersEqualApartFromTimes(a []byte, tA time.Time, b []byte, tB time.Time) 
 	if !utf8.Valid(a) || !utf8.Valid(b) || hasBinaryControlByte(a) || hasBinaryControlByte(b) {
 		return false
 	}
+	normKind := normalizeOutsideAnswerKind(kind)
 	ta, tb := bytes.TrimSpace(a), bytes.TrimSpace(b)
 	if len(ta) > 0 && len(tb) > 0 && (ta[0] == '{' || ta[0] == '[') && ta[0] == tb[0] {
 		if ja, okA := decodeJSONNumberValue(ta); okA {
 			if jb, okB := decodeJSONNumberValue(tb); okB {
+				if hasPayloadReceiptFields(normKind) {
+					ja = stripServerReceiptFields(normKind, ja)
+					jb = stripServerReceiptFields(normKind, jb)
+				}
 				return jsonValuesEqualApartFromTimes("", ja, tA, jb, tB)
 			}
 		}
 	}
-	return textEqualApartFromTimes(string(a), tA, string(b), tB)
+	sa, sb := string(a), string(b)
+	if hasPayloadReceiptFields(normKind) && len(ta) > 0 && len(tb) > 0 && ta[0] == '<' && tb[0] == '<' {
+		sa = stripXMLReceiptElements(normKind, sa)
+		sb = stripXMLReceiptElements(normKind, sb)
+		if sa == sb {
+			return true
+		}
+	}
+	return textEqualApartFromTimes(sa, tA, sb, tB)
+}
+
+// isOutsideUserDataContainerKey reports whether lowerKey names a user
+// application data container inside a structured protocol answer map (for
+// example Aerospike "bins", ZooKeeper "data", Memcached/Couchbase "body", SQL
+// "rows"). Server-receipt stripping NEVER descends into these containers so
+// application fields that happen to share a receipt name (such as an Aerospike
+// bin named "ttl" or a ZooKeeper znode JSON field named "version") stay data.
+func isOutsideUserDataContainerKey(lowerKey string) bool {
+	switch lowerKey {
+	case "bins",
+		"body",
+		"data",
+		"value",
+		"values",
+		"payload",
+		"row",
+		"rows",
+		"message",
+		"result",
+		"document",
+		"documents",
+		"ops",
+		"fields":
+		return true
+	}
+	return false
+}
+
+func stripServerReceiptFields(kind OutsideAnswerKind, v any) any {
+	if !hasPayloadReceiptFields(kind) {
+		return v
+	}
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			if IsOutsideServerReceiptField(kind, k) {
+				continue
+			}
+			if isOutsideUserDataContainerKey(strings.ToLower(strings.TrimSpace(k))) {
+				out[k] = val
+				continue
+			}
+			out[k] = stripServerReceiptFields(kind, val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i := range tv {
+			out[i] = stripServerReceiptFields(kind, tv[i])
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// stripXMLReceiptElements canonicalizes leaf XML elements whose local tag name
+// is a registered server receipt for kind (for example SQS <MessageId> and
+// <SequenceNumber>) from "<Tag>value</Tag>" to "<Tag/>".
+func stripXMLReceiptElements(kind OutsideAnswerKind, s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for i < len(s) {
+		lt := strings.IndexByte(s[i:], '<')
+		if lt < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		lt += i
+		b.WriteString(s[i:lt])
+		gt := strings.IndexByte(s[lt:], '>')
+		if gt < 0 {
+			b.WriteString(s[lt:])
+			break
+		}
+		gt += lt
+		tagContent := strings.TrimSpace(s[lt+1 : gt])
+		if tagContent == "" || tagContent[0] == '/' || tagContent[0] == '?' || tagContent[0] == '!' || tagContent[len(tagContent)-1] == '/' {
+			b.WriteString(s[lt : gt+1])
+			i = gt + 1
+			continue
+		}
+		fullTag := tagContent
+		if sp := strings.IndexAny(fullTag, " \t\r\n"); sp >= 0 {
+			fullTag = fullTag[:sp]
+		}
+		localTag := fullTag
+		if colon := strings.LastIndexByte(localTag, ':'); colon >= 0 {
+			localTag = localTag[colon+1:]
+		}
+		if !IsOutsideServerReceiptField(kind, localTag) {
+			b.WriteString(s[lt : gt+1])
+			i = gt + 1
+			continue
+		}
+		closeTag := "</" + fullTag + ">"
+		closeIdx := strings.Index(s[gt+1:], closeTag)
+		if closeIdx < 0 {
+			b.WriteString(s[lt : gt+1])
+			i = gt + 1
+			continue
+		}
+		inner := s[gt+1 : gt+1+closeIdx]
+		if strings.IndexByte(inner, '<') >= 0 {
+			b.WriteString(s[lt : gt+1])
+			i = gt + 1
+			continue
+		}
+		b.WriteByte('<')
+		b.WriteString(fullTag)
+		b.WriteString("/>")
+		i = gt + 1 + closeIdx + len(closeTag)
+	}
+	return b.String()
 }
 
 func hasBinaryControlByte(b []byte) bool {
@@ -1205,10 +2249,22 @@ func decodePrintableBase64(s string) ([]byte, bool) {
 // numeric epochs, strings (including Postgres timestamptz +00 offsets and
 // base64-encoded []byte values), booleans, slices, and maps.
 func ValuesEqualApartFromTimes(a any, tA time.Time, b any, tB time.Time) bool {
-	return typedValuesEqualApartFromTimes("", a, tA, b, tB)
+	return ValuesEqualApartFromTimesForKind("", a, tA, b, tB)
 }
 
-func typedValuesEqualApartFromTimes(field string, a any, tA time.Time, b any, tB time.Time) bool {
+// ValuesEqualApartFromTimesForKind compares two structured protocol answer
+// values ignoring wall-clock timestamps and kind's canonical server-receipt
+// fields (recursively across nested map[string]any and []any).
+func ValuesEqualApartFromTimesForKind(kind OutsideAnswerKind, a any, tA time.Time, b any, tB time.Time) bool {
+	normKind := normalizeOutsideAnswerKind(kind)
+	if hasPayloadReceiptFields(normKind) {
+		a = stripServerReceiptFields(normKind, a)
+		b = stripServerReceiptFields(normKind, b)
+	}
+	return typedValuesEqualApartFromTimesForKind(normKind, "", a, tA, b, tB)
+}
+
+func typedValuesEqualApartFromTimesForKind(kind OutsideAnswerKind, field string, a any, tA time.Time, b any, tB time.Time) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
@@ -1226,6 +2282,8 @@ func typedValuesEqualApartFromTimes(field string, a any, tA time.Time, b any, tB
 		if !okB {
 			return false
 		}
+		// Compare embedded user []byte payloads apart from clock times only
+		// (never stripping protocol server-receipt keys from user JSON bytes).
 		return AnswersEqualApartFromTimes(ba, tA, bb, tB)
 	}
 	if na, okA := formatNumericValue(a); okA {
@@ -1254,7 +2312,7 @@ func typedValuesEqualApartFromTimes(field string, a any, tA time.Time, b any, tB
 			return false
 		}
 		for i := range va {
-			if !typedValuesEqualApartFromTimes(field, va[i], tA, vb[i], tB) {
+			if !typedValuesEqualApartFromTimesForKind(kind, field, va[i], tA, vb[i], tB) {
 				return false
 			}
 		}
@@ -1269,7 +2327,7 @@ func typedValuesEqualApartFromTimes(field string, a any, tA time.Time, b any, tB
 			if !exists {
 				return false
 			}
-			if !typedValuesEqualApartFromTimes(k, aval, tA, bval, tB) {
+			if !typedValuesEqualApartFromTimesForKind(kind, k, aval, tA, bval, tB) {
 				return false
 			}
 		}
@@ -1496,6 +2554,14 @@ func lineTokensEqualApartFromTimes(a string, tA time.Time, b string, tB time.Tim
 }
 
 func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
+	kind := OutsideAnswerKindForMock(a)
+	if kind != OutsideAnswerKindForMock(b) {
+		kind = ""
+	}
+	return mocksAnswerEqualApartFromTimesForKind(kind, a, b)
+}
+
+func mocksAnswerEqualApartFromTimesForKind(kind OutsideAnswerKind, a, b *models.Mock) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -1513,29 +2579,44 @@ func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
 		}
 	}
 	tA, tB := models.PlaceOf(a), models.PlaceOf(b)
+	normKind := normalizeOutsideAnswerKind(kind)
 
-	// HTTP/1.1
+	// HTTP/1.1 (including SQS over HTTP when AnswerKind == OutsideAnswerKindSQS)
 	if a.Spec.HTTPResp != nil || b.Spec.HTTPResp != nil {
-		return httpRespEqualApartFromTimes(a.Spec.HTTPResp, tA, b.Spec.HTTPResp, tB)
+		hk := normKind
+		if hk == "" {
+			hk = OutsideAnswerKindHTTP
+		}
+		writeReceipts := httpMethodAllowsWriteReceipts(a.Spec.HTTPReq, b.Spec.HTTPReq)
+		return httpRespEqualApartFromTimes(hk, writeReceipts, a.Spec.HTTPResp, tA, b.Spec.HTTPResp, tB)
 	}
 	// HTTP/2
 	if a.Spec.HTTP2Resp != nil || b.Spec.HTTP2Resp != nil {
-		return http2RespEqualApartFromTimes(a.Spec.HTTP2Resp, tA, b.Spec.HTTP2Resp, tB)
+		hk := normKind
+		if hk == "" {
+			hk = OutsideAnswerKindHTTP2
+		}
+		writeReceipts := http2MethodAllowsWriteReceipts(a.Spec.HTTP2Req, b.Spec.HTTP2Req)
+		return http2RespEqualApartFromTimes(hk, writeReceipts, a.Spec.HTTP2Resp, tA, b.Spec.HTTP2Resp, tB)
 	}
 	// gRPC
 	if a.Spec.GRPCResp != nil || b.Spec.GRPCResp != nil {
-		return grpcRespEqualApartFromTimes(a.Spec.GRPCResp, tA, b.Spec.GRPCResp, tB)
+		hk := normKind
+		if hk == "" {
+			hk = OutsideAnswerKindGRPC
+		}
+		return grpcRespEqualApartFromTimes(hk, a.Spec.GRPCResp, tA, b.Spec.GRPCResp, tB)
 	}
 	// Generic / Redis / Kafka / Pulsar / Aerospike / Memcached / Couchbase / ZooKeeper
 	if len(a.Spec.GenericResponses) > 0 || len(b.Spec.GenericResponses) > 0 {
-		return genericRespEqualApartFromTimes(a.Spec.GenericResponses, tA, b.Spec.GenericResponses, tB)
+		return genericRespEqualApartFromTimes(normKind, a.Spec.GenericResponses, tA, b.Spec.GenericResponses, tB)
 	}
 	// PostgresV3 (compare Response only, ignoring request-side InvocationID/BindValues).
 	if a.Spec.PostgresV3 != nil || b.Spec.PostgresV3 != nil {
 		return postgresV3EqualApartFromTimes(a.Spec.PostgresV3, tA, b.Spec.PostgresV3, tB)
 	}
 	// MongoDB (compare Message only, ignoring wire Header IDs, ReadDelay, and
-	// replica-set volatile metadata keys).
+	// replica-set volatile metadata keys from the canonical receipt table).
 	if len(a.Spec.MongoResponses) > 0 || len(b.Spec.MongoResponses) > 0 {
 		return mongoRespEqualApartFromTimes(a.Spec.MongoResponses, tA, b.Spec.MongoResponses, tB)
 	}
@@ -1545,7 +2626,7 @@ func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
 	if errA != nil || errB != nil {
 		return false
 	}
-	return AnswersEqualApartFromTimes(ba, tA, bb, tB)
+	return AnswersEqualApartFromTimesForKind(normKind, ba, tA, bb, tB)
 }
 
 func faultEqualApartFromObserved(a, b *models.Fault) bool {
@@ -1558,33 +2639,8 @@ func faultEqualApartFromObserved(a, b *models.Fault) bool {
 	return ca == cb
 }
 
-var mongoVolatileResponseKeys = map[string]struct{}{
-	"$clusterTime":  {},
-	"operationTime": {},
-	"opTime":        {},
-	"electionId":    {},
-}
-
 func stripMongoVolatileKeys(v any) any {
-	switch tv := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(tv))
-		for k, val := range tv {
-			if _, volatile := mongoVolatileResponseKeys[k]; volatile {
-				continue
-			}
-			out[k] = stripMongoVolatileKeys(val)
-		}
-		return out
-	case []any:
-		out := make([]any, len(tv))
-		for i := range tv {
-			out[i] = stripMongoVolatileKeys(tv[i])
-		}
-		return out
-	default:
-		return v
-	}
+	return stripServerReceiptFields(OutsideAnswerKindMongo, v)
 }
 
 func unwrapMongoSectionEnvelope(sec string) (string, []byte, bool) {
@@ -1765,7 +2821,7 @@ func postgresV3RespEqualApartFromTimes(a *models.PostgresV3Response, tA time.Tim
 			if c < len(a.RowDescription) {
 				colName = a.RowDescription[c].Name
 			}
-			if !typedValuesEqualApartFromTimes(colName, a.Rows[r][c].Value, tA, b.Rows[r][c].Value, tB) {
+			if !typedValuesEqualApartFromTimesForKind(OutsideAnswerKindPostgres, colName, a.Rows[r][c].Value, tA, b.Rows[r][c].Value, tB) {
 				return false
 			}
 		}
@@ -1773,46 +2829,41 @@ func postgresV3RespEqualApartFromTimes(a *models.PostgresV3Response, tA time.Tim
 	return true
 }
 
-// isOutsideReceiptResponseHeader is the closed shared list of transport/trace
-// receipt response headers ignored when deciding whether multiple recorded
-// HTTP/1.1, HTTP/2, or gRPC answers carry data (union of HTTP/1.1, HTTP/2, and
-// gRPC receipt lists plus standard proxy/rate-limit timing receipt headers).
-func isOutsideReceiptResponseHeader(lowerKey string) bool {
-	switch lowerKey {
-	case "content-length",
-		"date",
-		"request-id",
-		"x-request-id",
-		"x-correlation-id",
-		"x-trace-id",
-		"traceparent",
-		"tracestate",
-		"x-amzn-requestid",
-		"x-amz-request-id",
-		"x-amz-id-2",
-		"x-b3-traceid",
-		"x-b3-spanid",
-		"x-cloud-trace-context",
-		"age",
-		"x-served-by",
-		"grpc-server-stats-bin",
-		"x-runtime",
-		"server-timing",
-		"x-envoy-upstream-service-time",
-		"cf-ray",
-		"x-ratelimit-remaining",
-		"x-ratelimit-reset":
-		return true
-	}
-	return false
+func isReadOnlyHTTPMethod(method string) bool {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	return m == "GET" || m == "HEAD" || m == "OPTIONS"
 }
 
-func httpHeadersEqualApartFromTimes(a map[string]string, tA time.Time, b map[string]string, tB time.Time) bool {
+func httpMethodAllowsWriteReceipts(a, b *models.HTTPReq) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ma := strings.TrimSpace(string(a.Method))
+	mb := strings.TrimSpace(string(b.Method))
+	if ma == "" || mb == "" {
+		return false
+	}
+	return !isReadOnlyHTTPMethod(ma) && !isReadOnlyHTTPMethod(mb)
+}
+
+func http2MethodAllowsWriteReceipts(a, b *models.HTTP2Req) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ma := strings.TrimSpace(string(a.Method))
+	mb := strings.TrimSpace(string(b.Method))
+	if ma == "" || mb == "" {
+		return false
+	}
+	return !isReadOnlyHTTPMethod(ma) && !isReadOnlyHTTPMethod(mb)
+}
+
+func httpHeadersEqualApartFromTimes(includeWriteReceipts bool, a map[string]string, tA time.Time, b map[string]string, tB time.Time) bool {
 	norm := func(m map[string]string) map[string]string {
 		out := make(map[string]string, len(m))
 		for k, v := range m {
 			lk := strings.ToLower(strings.TrimSpace(k))
-			if isOutsideReceiptResponseHeader(lk) {
+			if isOutsideReceiptResponseHeader(lk, includeWriteReceipts) {
 				continue
 			}
 			out[lk] = strings.TrimSpace(v)
@@ -1835,7 +2886,7 @@ func httpHeadersEqualApartFromTimes(a map[string]string, tA time.Time, b map[str
 	return true
 }
 
-func httpRespEqualApartFromTimes(a *models.HTTPResp, tA time.Time, b *models.HTTPResp, tB time.Time) bool {
+func httpRespEqualApartFromTimes(kind OutsideAnswerKind, includeWriteReceipts bool, a *models.HTTPResp, tA time.Time, b *models.HTTPResp, tB time.Time) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -1846,7 +2897,7 @@ func httpRespEqualApartFromTimes(a *models.HTTPResp, tA time.Time, b *models.HTT
 	if a.BodySkipped || b.BodySkipped {
 		return false
 	}
-	if !httpHeadersEqualApartFromTimes(a.Header, tA, b.Header, tB) {
+	if !httpHeadersEqualApartFromTimes(includeWriteReceipts, a.Header, tA, b.Header, tB) {
 		return false
 	}
 	bodyA := []byte(a.Body)
@@ -1857,42 +2908,49 @@ func httpRespEqualApartFromTimes(a *models.HTTPResp, tA time.Time, b *models.HTT
 	if len(b.BodyRaw) > 0 {
 		bodyB = b.BodyRaw
 	}
-	return AnswersEqualApartFromTimes(bodyA, tA, bodyB, tB)
+	return AnswersEqualApartFromTimesForKind(kind, bodyA, tA, bodyB, tB)
 }
 
-func http2RespEqualApartFromTimes(a *models.HTTP2Resp, tA time.Time, b *models.HTTP2Resp, tB time.Time) bool {
+func http2RespEqualApartFromTimes(kind OutsideAnswerKind, includeWriteReceipts bool, a *models.HTTP2Resp, tA time.Time, b *models.HTTP2Resp, tB time.Time) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	if a.StatusCode != b.StatusCode {
 		return false
 	}
-	if !httpHeadersEqualApartFromTimes(a.Headers, tA, b.Headers, tB) {
+	if !httpHeadersEqualApartFromTimes(includeWriteReceipts, a.Headers, tA, b.Headers, tB) {
 		return false
 	}
-	if !httpHeadersEqualApartFromTimes(a.Trailers, tA, b.Trailers, tB) {
+	if !httpHeadersEqualApartFromTimes(includeWriteReceipts, a.Trailers, tA, b.Trailers, tB) {
 		return false
 	}
-	return AnswersEqualApartFromTimes([]byte(a.Body), tA, []byte(b.Body), tB)
+	return AnswersEqualApartFromTimesForKind(kind, []byte(a.Body), tA, []byte(b.Body), tB)
 }
 
-func grpcRespEqualApartFromTimes(a *models.GrpcResp, tA time.Time, b *models.GrpcResp, tB time.Time) bool {
+func grpcRespEqualApartFromTimes(kind OutsideAnswerKind, a *models.GrpcResp, tA time.Time, b *models.GrpcResp, tB time.Time) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	if a.NoMessages != b.NoMessages {
 		return false
 	}
-	if !httpHeadersEqualApartFromTimes(a.Headers.PseudoHeaders, tA, b.Headers.PseudoHeaders, tB) {
+	if !httpHeadersEqualApartFromTimes(true, a.Headers.PseudoHeaders, tA, b.Headers.PseudoHeaders, tB) {
 		return false
 	}
-	if !httpHeadersEqualApartFromTimes(a.Headers.OrdinaryHeaders, tA, b.Headers.OrdinaryHeaders, tB) {
+	if !httpHeadersEqualApartFromTimes(true, a.Headers.OrdinaryHeaders, tA, b.Headers.OrdinaryHeaders, tB) {
+		return false
+	}
+	ta, tb := a.TrailersAsRead(), b.TrailersAsRead()
+	if !httpHeadersEqualApartFromTimes(true, ta.PseudoHeaders, tA, tb.PseudoHeaders, tB) {
+		return false
+	}
+	if !httpHeadersEqualApartFromTimes(true, ta.OrdinaryHeaders, tA, tb.OrdinaryHeaders, tB) {
 		return false
 	}
 	if a.Body.CompressionFlag != b.Body.CompressionFlag {
 		return false
 	}
-	if !AnswersEqualApartFromTimes([]byte(a.Body.DecodedData), tA, []byte(b.Body.DecodedData), tB) {
+	if !AnswersEqualApartFromTimesForKind(kind, []byte(a.Body.DecodedData), tA, []byte(b.Body.DecodedData), tB) {
 		return false
 	}
 	if len(a.AdditionalMessages) != len(b.AdditionalMessages) {
@@ -1903,7 +2961,7 @@ func grpcRespEqualApartFromTimes(a *models.GrpcResp, tA time.Time, b *models.Grp
 		if ma.CompressionFlag != mb.CompressionFlag {
 			return false
 		}
-		if !AnswersEqualApartFromTimes([]byte(ma.DecodedData), tA, []byte(mb.DecodedData), tB) {
+		if !AnswersEqualApartFromTimesForKind(kind, []byte(ma.DecodedData), tA, []byte(mb.DecodedData), tB) {
 			return false
 		}
 	}
@@ -1919,7 +2977,7 @@ func decodePayloadBytes(m models.OutputBinary) []byte {
 	return []byte(m.Data)
 }
 
-func genericRespEqualApartFromTimes(a []models.Payload, tA time.Time, b []models.Payload, tB time.Time) bool {
+func genericRespEqualApartFromTimes(kind OutsideAnswerKind, a []models.Payload, tA time.Time, b []models.Payload, tB time.Time) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -1928,7 +2986,7 @@ func genericRespEqualApartFromTimes(a []models.Payload, tA time.Time, b []models
 			return false
 		}
 		for j := range a[i].Message {
-			if !AnswersEqualApartFromTimes(decodePayloadBytes(a[i].Message[j]), tA, decodePayloadBytes(b[i].Message[j]), tB) {
+			if !AnswersEqualApartFromTimesForKind(kind, decodePayloadBytes(a[i].Message[j]), tA, decodePayloadBytes(b[i].Message[j]), tB) {
 				return false
 			}
 		}

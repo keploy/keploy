@@ -5486,17 +5486,60 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		return MockDroppedOutputClosed
 	case bound && !m.firstReqSeen:
 		var (
-			sendID uint64
-			noted  bool
-			name   string
-			at     time.Time
+			sendID    uint64
+			noted     bool
+			name      string
+			at        time.Time
+			owner     string
+			lateCh    chan<- models.TestMockMapping
+			lateEntry *models.TestMockMapping
+			paidLate  func()
 		)
 		if mock != nil {
-			sendID = m.noteSendingAt(mock.Spec.ReqTimestampMock) // under mu: leaves no gap for PendingIn and does not pin mock on heap
-			if m.windowsOpenLate && !attributedReusable(mock) && !isOpenAtStopMock(mock) && !isAsyncPreserved(mock) && mapsTo(mock) && m.startupClaimedLocked(mock, nil, nil) {
-				mock.Name = "mock-" + generateRandomString(8)
-				noted = m.noteSentClaimedLocked(mock, nil, nil)
-				name, at = mock.Name, mock.Spec.ReqTimestampMock
+			at = mock.Spec.ReqTimestampMock
+			sendID = m.noteSendingAt(at) // under mu: leaves no gap for PendingIn and does not pin mock on heap
+			if m.windowsOpenLate && !at.IsZero() && !attributedReusable(mock) && !isOpenAtStopMock(mock) && !isAsyncPreserved(mock) && mapsTo(mock) {
+				ownerW, ok, shared, behind := m.ownerOrSharedLocked(at)
+				switch {
+				case ok && ownerW.keep:
+					if !m.goneLocked(ownerW.recording) {
+						if m.openClaimLocked(at, nil) {
+							var refs ownerRefs
+							ref := refs.of(ownerW, true)
+							if m.startupClaimedLocked(mock, nil, ref) {
+								mock.Name = "mock-" + generateRandomString(8)
+								noted = m.noteSentClaimedLocked(mock, nil, ref)
+								name = mock.Name
+							}
+						} else {
+							mock.Name = "mock-" + generateRandomString(8)
+							owner = ownerW.testName
+							if ownerW.mapping && ownerW.testName != "" && m.mappingChan != nil {
+								lateCh = m.mappingChan
+								lateEntry = &models.TestMockMapping{
+									TestName:    ownerW.testName,
+									MockIDs:     []string{mock.Name},
+									RequestedAt: at,
+								}
+								paidLate = m.oweMapping(at)
+							}
+						}
+					}
+				case behind:
+					if !m.goneLocked(shared.recording) {
+						var refs ownerRefs
+						ref := refs.of(shared, behind)
+						if m.startupClaimedLocked(mock, nil, ref) {
+							mock.Name = "mock-" + generateRandomString(8)
+							noted = m.noteSentClaimedLocked(mock, nil, ref)
+							name = mock.Name
+						}
+					}
+				case m.startupClaimedLocked(mock, nil, nil):
+					mock.Name = "mock-" + generateRandomString(8)
+					noted = m.noteSentClaimedLocked(mock, nil, nil)
+					name = mock.Name
+				}
 			}
 		}
 		m.mu.Unlock()
@@ -5504,22 +5547,34 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		// Dropped at once (the output closed since outChanStatus, or the
 		// byte bound) or taken: delivered, or queued for the drainer, whose
 		// drop of it later is said there (dropOut), not here.
+		var drop MockDrop
 		if charge.bytes > 0 {
 			c := charge
-			return m.sendForWithPressureCharge(mock, "", c, func(delivered bool, epoch uint64) {
+			drop = m.sendForWithPressureCharge(mock, owner, c, func(delivered bool, epoch uint64) {
 				m.releaseStartupCharge(c)
 				if noted {
 					m.sentClaimDoneFor(name, at, delivered, epoch)
 				}
 				m.sentID(sendID)
 			})
+		} else {
+			drop = m.sendFor(mock, owner, func(delivered bool, epoch uint64) {
+				if noted {
+					m.sentClaimDoneFor(name, at, delivered, epoch)
+				}
+				m.sentID(sendID)
+			})
 		}
-		return m.sendFor(mock, "", func(delivered bool, epoch uint64) {
-			if noted {
-				m.sentClaimDoneFor(name, at, delivered, epoch)
+		if lateEntry != nil && lateCh != nil {
+			if drop == MockTaken {
+				m.sendMapping(lateCh, *lateEntry, paidLate)
+			} else if paidLate != nil {
+				paidLate()
 			}
-			m.sentID(sendID)
-		})
+		} else if paidLate != nil {
+			paidLate()
+		}
+		return drop
 	default:
 		if charge.bytes > 0 {
 			m.recordBufferedStartupCharge(mock, charge)

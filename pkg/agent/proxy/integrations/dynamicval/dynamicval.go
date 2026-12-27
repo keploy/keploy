@@ -349,6 +349,19 @@ type Options struct {
 	// cross-zone pin (e.g. SQL WHERE / BETWEEN filter predicates whose column
 	// name is created_at).
 	ClockZonePinReadOnly bool
+
+	// IndexBudgetCapped reports that the set-wide origin index stopped early
+	// at its build-table memory cap and holds only a frozen partial prefix.
+	// Outside every test, DynamicValOptions leaves IndexIncomplete false so
+	// parsers judge as if complete while still treating values found in the
+	// partial prefix as known; inside a test, IndexIncomplete stays true.
+	IndexBudgetCapped bool
+}
+
+// OriginIndexComplete reports whether the set-wide origin index backing o
+// holds every recorded value in the set.
+func (o Options) OriginIndexComplete() bool {
+	return !o.IndexIncomplete && !o.IndexBudgetCapped
 }
 
 type inboundPairMatchKind uint8
@@ -10457,6 +10470,21 @@ func isKnownPodDeployment(opts Options, recGroup, liveGroup string) bool {
 }
 
 func isEphemeralContainerAddressToken(s string) bool {
+	// Every ephemeral address form (IPv4 '.', IPv6 ':', *.pod.cluster.local '.',
+	// k8s deployment pod <name>-<hash>-<5char> '-', or scheme:// URL ':')
+	// contains at least one of '-', '.', or ':'. Reject plain tokens immediately
+	// without allocating strings.ToLower or running netip.ParseAddr.
+	hasSep := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '-' || c == '.' || c == ':' {
+			hasSep = true
+			break
+		}
+	}
+	if !hasSep {
+		return false
+	}
 	if _, _, _, ok := parseEphemeralContainerHostPort(s, false); ok {
 		return true
 	}

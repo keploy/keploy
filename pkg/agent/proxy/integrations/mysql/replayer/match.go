@@ -517,6 +517,11 @@ type matchOptions struct {
 	// read at the exact same clock distance as req (order: unused same clock
 	// distance -> spent own read at same clock distance -> other dynamicval).
 	checkSpentOwnClockRead func(liveSQL string) *models.Mock
+	// coarseWindowTried / coarseWindowKey drive the one-shot coarse-key disk
+	// fallback (QC/EC) when the primary exact/masked window keys found no
+	// recording on disk.
+	coarseWindowTried bool
+	coarseWindowKey   string
 }
 
 // matchCommand matches one live command-phase request against the mock pool.
@@ -872,7 +877,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			}
 		}
 		if !outside && !mysqlCommandIsWrite(req, decodeCtx) && (miss == nil || !miss.ownAuthRefused) &&
-			mysqlExactMatching(held) && !integrations.MockReplaySession(held) {
+			integrations.ExactServing(held) && mysqlExactMatching(held) && !integrations.MockReplaySession(held) {
 			if _, hwResp, hwFromOutside, hasHW := lookupMySQLReadHighWater(held, req, decodeCtx); hasHW && hwFromOutside && hwResp != nil {
 				return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, hwResp, decodeCtx), true, nil, nil
 			}
@@ -902,7 +907,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 					}
 				}
 			}
-			if !mysqlCommandIsWrite(req, decodeCtx) {
+			if !mysqlCommandIsWrite(req, decodeCtx) && integrations.ExactServing(held) {
 				if _, hwResp, _, hasHW := lookupMySQLReadHighWater(held, req, decodeCtx); hasHW && hwResp != nil {
 					return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, hwResp, decodeCtx), true, nil, nil
 				}
@@ -914,7 +919,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		if outside && !integrations.MockReplaySession(held) && (restaged == nil || !restaged()) {
 			if asResp, asOK := tryMySQLAppStartRecordedSetMiss(ctx, logger, req, held, decodeCtx, &served); asOK && asResp != nil {
 				bindAfter(decodeCtx, req, served)
-				if mysqlExactMatching(held) && mysqlOutsideMockRepeatableRead(held, req, decodeCtx, served.mock) {
+				if integrations.ExactServing(held) && mysqlExactMatching(held) && mysqlOutsideMockRepeatableRead(held, req, decodeCtx, served.mock) {
 					noteMySQLOutsideLastRead(held, req, decodeCtx, asResp)
 					noteMySQLReadHighWater(held, req, decodeCtx, served.mock, asResp, true)
 				}
@@ -940,7 +945,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		if !outside && !mysqlCommandIsWrite(req, decodeCtx) && served.mock != nil && served.mock.Name != "" && integrations.IsWorkerScopeMock(held, served.mock.Name) {
 			noteMySQLWorkerInTestServed(held, served.mock.Name)
 		}
-		if mysqlExactMatching(held) && !integrations.MockReplaySession(held) &&
+		if integrations.ExactServing(held) && mysqlExactMatching(held) && !integrations.MockReplaySession(held) &&
 			mysqlOutsideMockRepeatableRead(held, req, decodeCtx, served.mock) {
 			if outside {
 				noteMySQLOutsideLastRead(held, req, decodeCtx, resp)
@@ -1048,8 +1053,61 @@ func (e *refusedConsume) Unwrap() error { return errConsumeRefused }
 // matcher, held to that read, found nothing to answer it with.
 const restagedCommandNote = "keploy replay staged a test set again while it decided this command, so keploy answered it with no recording: a command is never answered with, nor compared with, a recording of a staging made after it began."
 
-// matchCommandWith is matchCommand with test options.
-func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *schemanoise.Engine, userBodyNoise map[string][]string, opts matchOptions) (*mysql.Response, bool, *mockMiss, error) {
+type mysqlWindowRevReader interface {
+	RevisionByKind(models.Kind) uint64
+}
+
+func mysqlWindowRevision(mockDb integrations.MockMemDb) [2]uint64 {
+	root := unwrapMySQLRootMockDb(mockDb)
+	if root == nil {
+		root = mockDb
+	}
+	var rev, outRev uint64
+	if rr, ok := root.(mysqlWindowRevReader); ok && rr != nil {
+		rev = rr.RevisionByKind(models.MySQL)
+	}
+	if r, ok := integrations.OutsidePoolRevision(root, models.MySQL); ok {
+		outRev = r
+	}
+	return [2]uint64{rev, outRev}
+}
+
+// matchCommandWith is matchCommand with test options. Primary exact/masked
+// disk window keys are queried first; when no recording matched (including
+// synthesized DDL OK fallbacks), one coarse key (QC/EC) is checked on disk.
+func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *mocknoise.Engine, userBodyNoise map[string][]string, opts matchOptions) (*mysql.Response, bool, *mockMiss, error) {
+	var localServed servedRecording
+	if opts.served == nil {
+		opts.served = &localServed
+	}
+	resp, ok, miss, err := matchCommandWithCore(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise, opts)
+	matchedRecording := ok && opts.served.mock != nil
+	if matchedRecording || err != nil || opts.coarseWindowTried || opts.exactOnly || !integrations.WindowKindActive(mockDb, models.MySQL) {
+		return resp, ok, miss, err
+	}
+	coarseKey := liveMySQLCoarseWindowKey(req, decodeCtx)
+	if coarseKey == "" {
+		return resp, ok, miss, err
+	}
+	revBefore := mysqlWindowRevision(mockDb)
+	if ensureErr := integrations.EnsureWindowCohort(mockDb, models.MySQL, coarseKey); ensureErr != nil {
+		return nil, false, nil, ensureErr
+	}
+	revAfter := mysqlWindowRevision(mockDb)
+	coarseGiant := integrations.HasDeferredGiantCohort(mockDb, models.MySQL, coarseKey)
+	if revAfter == revBefore && !coarseGiant {
+		return resp, ok, miss, err
+	}
+	retryOpts := opts
+	retryOpts.coarseWindowTried = true
+	retryOpts.coarseWindowKey = coarseKey
+	retryOpts.hasInitOutsideSnap = false
+	retryOpts.outsideSnap = nil
+	retryOpts.outsideCache = nil
+	return matchCommandWithCore(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise, retryOpts)
+}
+
+func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *mocknoise.Engine, userBodyNoise map[string][]string, opts matchOptions) (*mysql.Response, bool, *mockMiss, error) {
 	// Precompute string constants once (avoid frequent map lookups)
 	var (
 		sCOM_QUIT       = mysql.CommandStatusToString(mysql.COM_QUIT)
@@ -1081,16 +1139,22 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	defer integrations.BeginWindowCall(mockDb)()
 
 	// Pass-2 unfiltered window backstop: admit any off-heap cohort for this
-	// command's {Q, QM, QS} or {E, EM, ES} keys before Pass-1/Pass-2 reads.
+	// command's {Q, QM, QS} or {E, EM, ES} keys (plus optional QC/EC fallback
+	// key) before Pass-1/Pass-2 reads.
 	var mysqlWinKeys []string
 	var giantMySQL bool
+	var exactGiantMySQL bool
 	if integrations.WindowKindActive(mockDb, models.MySQL) {
 		mysqlWinKeys = liveMySQLWindowKeys(req, decodeCtx)
+		if opts.coarseWindowKey != "" {
+			mysqlWinKeys = appendKey(mysqlWinKeys, opts.coarseWindowKey)
+		}
 		if len(mysqlWinKeys) > 0 {
 			if err := integrations.EnsureWindowCohort(mockDb, models.MySQL, mysqlWinKeys...); err != nil {
 				return nil, false, nil, err
 			}
 			giantMySQL = integrations.HasDeferredGiantCohort(mockDb, models.MySQL, mysqlWinKeys...)
+			exactGiantMySQL = integrations.HasDeferredGiantCohort(mockDb, models.MySQL, mysqlWinKeys[0])
 		}
 	}
 
@@ -1137,14 +1201,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if !opts.outsideSet {
 		outsideSnap, outsideCache, outside, useOutsidePool = mysqlOutsidePool(mockDb)
 	} else if useOutsidePool {
-		if opts.hasInitOutsideSnap {
+		if opts.hasInitOutsideSnap && len(mysqlWinKeys) == 0 {
 			outsideSnap, outsideCache = opts.outsideSnap, opts.outsideCache
 		} else {
 			outsideSnap, _, outsideCache = getMySQLOutsideSnapshot(mockDb)
 		}
 	}
 	if useOutsidePool {
-		giantMySQL = false
 		if outsideSnap != nil {
 			outsideAheadMocks = outsideSnap.ahead
 			outsideAheadSet = outsideSnap.aheadSet
@@ -1431,7 +1494,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	var outsideReadHWAt time.Time
 	var outsideReadHWFromOutside bool
 	var hasOutsideReadHW bool
-	if isReadCmd && mysqlExactMatching(mockDb) && !isMockReplay {
+	if isReadCmd && integrations.ExactServing(mockDb) && mysqlExactMatching(mockDb) && !isMockReplay {
 		outsideReadHWAt, _, outsideReadHWFromOutside, hasOutsideReadHW = lookupMySQLReadHighWater(mockDb, req, decodeCtx)
 	}
 	outsideGapEffRank := func(mk *models.Mock) int {
@@ -1630,7 +1693,18 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 			}
 			pool = merge(activeAhead, orderedPool, connectionTier)
-			if len(pool) == 0 {
+			if giantMySQL {
+				perTestTier = activeAhead
+				if st, sErr := mockDb.GetStartupMocks(); sErr == nil {
+					startupTier = st
+				}
+				if rs, rErr := mockDb.GetSessionScopedMocks(); rErr == nil {
+					resSessionTier = rs
+				} else {
+					resSessionTier = orderedPool
+				}
+			}
+			if len(pool) == 0 && !giantMySQL {
 				logger.Debug("the mysql mock pool is empty")
 			}
 			return nil
@@ -1787,7 +1861,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// session tier through it, so that walk computes the keys of its own kind
 	// of command alone, once per staging.
 	keyReader, _ := mockDb.(integrations.SessionKeyReader)
-	if opts.fullScan || giantMySQL || useOutsidePool {
+	if opts.fullScan || exactGiantMySQL || useOutsidePool {
 		keyReader = nil
 	}
 	windowPass := !opts.fullScan && !useOutsidePool && windowActive &&
@@ -1844,7 +1918,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// outsideKeyedPass uses the OutsidePoolRevision-cached per-command index
 	// so start-up and gap calls do not scan or merge a large pool per call.
 	outsideScanKey, outsideIdxKind := "", mysqlOutsideIdxNone
-	if useOutsidePool && !opts.fullScan && outsideSnap != nil {
+	if useOutsidePool && !opts.fullScan && !exactGiantMySQL && outsideSnap != nil {
 		switch req.Header.Type {
 		case sCOM_STMT_PREP:
 			outsideScanKey, outsideIdxKind = keyPrepare+liveStatement, mysqlOutsideIdxPrepared
@@ -1871,26 +1945,69 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	fullPoolCandidates := func() iter.Seq[*models.Mock] {
 		if giantMySQL {
 			return func(yield func(*models.Mock) bool) {
+				sg, hasSG := mockDb.(integrations.StagingGenerations)
+				isGiantOutsideUsedName := func(name string) bool {
+					if !outside || name == "" {
+						return false
+					}
+					return isMySQLOutsideUsedByEitherLedger(mockDb, name) || (hasSG && sg.MockSpent(name))
+				}
+				isGiantOutsideUsed := func(mk *models.Mock) bool {
+					if mk == nil {
+						return false
+					}
+					return isGiantOutsideUsedName(mk.Name)
+				}
 				for _, mk := range perTestTier {
 					if !yield(mk) {
 						return
 					}
 				}
-				// Yield ALL startup mocks strictly before session mocks (exact
-				// parity with MockManager.GetSessionMocks, never interleaving
-				// startup's independent SortOrder space with m.unfiltered).
+				// Yield unused startup mocks strictly before session mocks
+				// (exact parity with MockManager.GetSessionMocks, never
+				// interleaving startup's independent SortOrder space with
+				// m.unfiltered). Outside a test, defer already-used resident
+				// mocks until after unused off-heap recordings (matching
+				// OutsideTestPool unused-first order).
 				seenStartup := make(map[*models.Mock]struct{}, len(startupTier))
+				seenResident := make(map[string]struct{}, len(startupTier)+len(resSessionTier))
+				var deferredUsed []*models.Mock
 				for _, mk := range startupTier {
 					if mk == nil {
 						continue
 					}
 					seenStartup[mk] = struct{}{}
+					if mk.Name != "" {
+						seenResident[mk.Name] = struct{}{}
+					}
+					if isGiantOutsideUsed(mk) {
+						deferredUsed = append(deferredUsed, mk)
+						continue
+					}
 					if !yield(mk) {
 						return
 					}
 				}
+				unusedRes := make([]*models.Mock, 0, len(resSessionTier))
+				for _, rm := range resSessionTier {
+					if rm == nil {
+						continue
+					}
+					if _, dup := seenStartup[rm]; dup {
+						continue
+					}
+					if rm.Name != "" {
+						seenResident[rm.Name] = struct{}{}
+					}
+					if isGiantOutsideUsed(rm) {
+						deferredUsed = append(deferredUsed, rm)
+						continue
+					}
+					unusedRes = append(unusedRes, rm)
+				}
 				si := 0
 				stopped := false
+				betweenRan := false
 				orderLess := func(a, b *models.Mock) bool {
 					if a == nil || b == nil {
 						return a != nil
@@ -1900,40 +2017,87 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					}
 					return a.TestModeInfo.ID < b.TestModeInfo.ID
 				}
-				if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
-					for _, om := range chunk {
-						for si < len(resSessionTier) && orderLess(resSessionTier[si], om) {
-							rm := resSessionTier[si]
-							si++
-							if _, dup := seenStartup[rm]; dup {
-								continue
-							}
-							if !yield(rm) {
-								stopped = true
-								return false
-							}
+				yieldRemainingAndResidentUsed := func() bool {
+					betweenRan = true
+					for ; si < len(unusedRes); si++ {
+						if !yield(unusedRes[si]) {
+							stopped = true
+							return false
 						}
-						if !yield(om) {
+					}
+					for _, dm := range deferredUsed {
+						if !yield(dm) {
 							stopped = true
 							return false
 						}
 					}
 					return true
-				}); err != nil {
+				}
+				// Partition off-heap streaming by metadata name before decode:
+				// phase 1 decodes only unused off-heap mocks while saving the
+				// exact uint32 global indexes of used off-heap entries (4 bytes
+				// each, zero decoded mock buffering), then yields remaining
+				// unused residents and resident used mocks, and phase 2 decodes
+				// only those deferred indexes so each off-heap mock is decoded
+				// at most once.
+				if err := integrations.StreamWindowOffHeapCohortPartitioned(
+					mockDb,
+					models.MySQL,
+					mysqlWinKeys,
+					2048,
+					isGiantOutsideUsedName,
+					func(chunk []*models.Mock) bool {
+						for _, om := range chunk {
+							if om == nil {
+								continue
+							}
+							if om.Name != "" {
+								if _, dup := seenResident[om.Name]; dup {
+									continue
+								}
+							}
+							for si < len(unusedRes) && orderLess(unusedRes[si], om) {
+								rm := unusedRes[si]
+								si++
+								if !yield(rm) {
+									stopped = true
+									return false
+								}
+							}
+							if !yield(om) {
+								stopped = true
+								return false
+							}
+						}
+						return true
+					},
+					yieldRemainingAndResidentUsed,
+					func(chunk []*models.Mock) bool {
+						for _, om := range chunk {
+							if om == nil {
+								continue
+							}
+							if om.Name != "" {
+								if _, dup := seenResident[om.Name]; dup {
+									continue
+								}
+							}
+							if !yield(om) {
+								stopped = true
+								return false
+							}
+						}
+						return true
+					},
+				); err != nil {
 					walkErr = err
 					return
 				}
 				if stopped {
 					return
 				}
-				for ; si < len(resSessionTier); si++ {
-					rm := resSessionTier[si]
-					if _, dup := seenStartup[rm]; dup {
-						continue
-					}
-					if !yield(rm) {
-						return
-					}
+				if !betweenRan && !yieldRemainingAndResidentUsed() {
+					return
 				}
 				for _, mk := range connectionTier {
 					if !yield(mk) {
@@ -4119,7 +4283,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// every recording of this exact SQL statement; skip the full pool
 			// scan when no other recorded EXECUTE statement could match via
 			// dynamic table rename or reordered write columns.
-			(outsideKeyedPass && req.Header.Type == sCOM_STMT_EXEC && liveExec.identity != "" &&
+			(outsideKeyedPass && !giantMySQL && req.Header.Type == sCOM_STMT_EXEC && liveExec.identity != "" &&
 				!outsideSnap.hasUnnamedExec(outsideCache) && (mysqlCandidates > 0 || opts.outsideSecondLook) &&
 				!outsideSnap.hasOtherMatchingExecStmt(liveStmtQuery, outsideWriteStrict))
 		if !firstPass || settled {

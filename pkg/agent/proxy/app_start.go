@@ -31,6 +31,7 @@ type appStartStaging struct {
 	filtered, unfiltered, startup []*models.Mock
 	end                           time.Time
 	windowed                      bool
+	poolWindowed                  bool
 }
 
 // ErrNoSetStart says RearmAppStart found no set's start to serve again: no
@@ -88,11 +89,12 @@ func (m *MockManager) noteAppStartLocked(filtered, unfiltered, startup []*models
 		return
 	}
 	m.appStart = &appStartStaging{
-		filtered:   append([]*models.Mock(nil), filtered...),
-		unfiltered: append([]*models.Mock(nil), unfiltered...),
-		startup:    append([]*models.Mock(nil), startup...),
-		end:        end,
-		windowed:   m.activeUnfilteredWindow() != nil,
+		filtered:     append([]*models.Mock(nil), filtered...),
+		unfiltered:   append([]*models.Mock(nil), unfiltered...),
+		startup:      append([]*models.Mock(nil), startup...),
+		end:          end,
+		windowed:     m.activeUnfilteredWindow() != nil,
+		poolWindowed: m.activeExactPoolWindow() != nil,
 	}
 }
 
@@ -319,8 +321,9 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 		unfiltered = append([]*models.Mock(nil), start.unfiltered...)
 	}
 	ownForStaging(&filtered, &unfiltered, &startup)
-	if start.windowed {
+	if start.windowed || start.poolWindowed {
 		var stageErr error
+		retainUnf := false
 		if w := m.activeUnfilteredWindow(); w != nil && w.InFlight() > 0 {
 			// RearmAppStart respects the same in-flight guard as boundary
 			// eviction — defer evicting active resident mocks while a matcher
@@ -330,10 +333,17 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 				m.logger.Warn("RearmAppStart deferred window eviction while matcher call is in flight",
 					zap.Int64("inFlight", w.InFlight()))
 			}
-			stageErr = m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, nil, startup, models.BaseTime, start.end, false, true, false, false, nil)
-		} else {
-			stageErr = m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, unfiltered, startup, models.BaseTime, start.end, false, false, false, false, nil)
+			retainUnf = true
 		}
+		if retainUnf {
+			unfiltered = nil
+		}
+		// Never pass retainStartup=true at models.BaseTime: canRetainStartupLocked
+		// unconditionally rejects BaseTime, and m.startup is replaced atomically
+		// with a fresh TreeDb under treesMu so any in-flight call on the old
+		// snapshot stays intact while ExactPoolWindow clears its admitted cache
+		// for the restarted instance's boot.
+		stageErr = m.setMocksWithWindowLockedRetainingOptionsMapping(filtered, unfiltered, startup, models.BaseTime, start.end, false, retainUnf, false, false, nil)
 		if stageErr != nil {
 			m.swapMu.Unlock()
 			m.rearmConsumeMu.Unlock()

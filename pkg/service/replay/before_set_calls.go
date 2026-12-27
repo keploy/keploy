@@ -16,12 +16,13 @@ import (
 	"go.uber.org/zap"
 )
 
-// Calls a test set's application makes outside every test — before its first
-// test (BeforeSet), between two tests (Between), after its last test, held by
-// a parser across test windows (Held), or started AFTER a test's response was
-// received — are reported as notices in TestReport.OutsideTestMisses with ONE
-// Info summary line (matching v3.13.23) and never fail a set whose tests
-// passed on their own calls.
+// Calls a test set's application makes outside every test -- between two tests
+// (Between), after its last test, held by a parser across test windows (Held),
+// or started AFTER a test's response was received -- are reported as notices in
+// TestReport.OutsideTestMisses with ONE Info summary line (matching v3.13.23)
+// and never fail a set whose tests passed on their own calls. A call made
+// before the set's first test (BeforeSet, non-Held) fails the set when
+// KEPLOY_PROVEN=1 (matching v3.13.23 and main) and is notice-only otherwise.
 //
 // Calls made INSIDE a test BEFORE that test's response was received that
 // keploy decided only after that test's end was read (models.UnmatchedCall.Late,
@@ -33,9 +34,10 @@ import (
 // against no set.
 
 // setCalls holds the set-level calls of the set RunTestSet is running:
-// before-response Late in-test misses fail the set via failing(), while
-// outside-of-test, post-response, and Held misses are reported via outside()
-// in TestReport.OutsideTestMisses. Reset as each set begins.
+// before-response Late in-test misses (and, when KEPLOY_PROVEN=1, BeforeSet
+// startup misses) fail the set via failing(), while outside-of-test,
+// post-response, and Held misses are reported via outside() in
+// TestReport.OutsideTestMisses. Reset as each set begins.
 type respTiming struct {
 	at          time.Time
 	uncertainty time.Duration
@@ -423,11 +425,12 @@ func (s *setCalls) keepAfter(calls []models.UnmatchedCall) {
 
 // outside is the set's calls outside every test that no mock answered and that
 // fail nothing (TestReport.OutsideTestMisses): calls made before the first
-// test (BeforeSet), between two tests (Between), after the last test
-// (keepAfter), held by a parser for a later test (Held, matching v3.13.23),
-// calls made after a test's response was received, and any non-data-plane call
-// (DNS, background). Only before-response Late in-test calls that fail the set
-// via failing() are excluded.
+// test (BeforeSet, when !proven or non-data-plane), between two tests
+// (Between), after the last test (keepAfter), held by a parser for a later
+// test (Held, matching v3.13.23), calls made after a test's response was
+// received, and any non-data-plane call (DNS, background). Calls that fail the
+// set via failing() (before-response Late in-test calls, and BeforeSet calls
+// when proven) are excluded.
 func (s *setCalls) outside(proven bool) []models.UnmatchedCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -443,6 +446,9 @@ func (s *setCalls) outside(proven bool) []models.UnmatchedCall {
 			if !proven && s.claimedIdx[i] {
 				continue
 			}
+		}
+		if proven && c.BeforeSet && !c.Held && c.CountsAgainstTest() {
+			continue
 		}
 		out = append(out, c)
 	}
@@ -653,19 +659,20 @@ func (s *setCalls) takeOfSplitAt(read []models.UnmatchedCall, test string, answe
 
 // failing is the set's calls that still fail it: before-response Late in-test
 // calls (made inside a test before its response was received and decided after
-// its end), data-plane only. Calls made outside every test (BeforeSet,
-// Between, after-last-test), post-response calls, and Held calls (matching
-// v3.13.23) are reported as notices in TestReport.OutsideTestMisses without
-// failing a set whose tests passed on their own calls.
+// its end), and -- when KEPLOY_PROVEN=1 -- calls made before the set's first
+// test (BeforeSet, non-Held), data-plane only. Without KEPLOY_PROVEN=1,
+// BeforeSet calls are report-only in TestReport.OutsideTestMisses alongside
+// Between, after-last-test, post-response, and Held calls.
 func (s *setCalls) failing() []models.UnmatchedCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	proven := provenswitch.On()
 	var fail []models.UnmatchedCall
 	for i, c := range s.calls {
 		if s.reattributedIdx[i] {
 			continue
 		}
-		if c.Late && !c.Held {
+		if (c.Late || (proven && c.BeforeSet)) && !c.Held {
 			fail = append(fail, c)
 		}
 	}

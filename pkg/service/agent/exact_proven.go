@@ -425,8 +425,9 @@ func (a *Agent) stageForExactServing(ctx context.Context) (bool, error) {
 		StartupMocks:           startup,
 	}
 	a.clearConcurrentMocks()
-	pinnedNames := exactStagePinnedNames(nil, params.WorkerRuleMocks, params.BackgroundMocks, params.StartupMocks)
-	if err := a.stageMocksWithMode(ctx, params, names, nil, true, pinnedNames); err != nil {
+	a.clearLastOwnedMocks()
+	pinnedNames := exactStagePinnedNames(nil, params.WorkerRuleMocks, nonPoolBackgroundNames(params.BackgroundMocks, names), params.StartupMocks)
+	if err := a.stageMocksWithMode(ctx, params, names, nil, true, pinnedNames, nil); err != nil {
 		return false, fmt.Errorf("stage the recording's mocks: %w", err)
 	}
 	if err := a.readUnstagedFromDisk(); err != nil {
@@ -847,9 +848,17 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// The set's worker scope (models.Mapping.Worker) is staged by name
 		// with the pool: its mocks answer from their places on.
 		a.clearConcurrentMocks()
+		a.clearLastOwnedMocks()
 		workerNames := entryNames(ex.Worker)
-		pinnedNames := exactStagePinnedNames(workerNames, params.WorkerRuleMocks, params.BackgroundMocks, params.StartupMocks)
-		if err := a.stageMocksWithMode(ctx, staging, append(append([]string(nil), ex.Pool...), workerNames...), nil, true, pinnedNames); err != nil {
+		nonOptBg := nonOptionalBackgroundNames(params.BackgroundMocks, ex.Worker)
+		optBg := optionalWorkerNameSet(ex.Worker)
+		pinnedNames := exactStagePinnedNames(
+			requiredWorkerNames(ex.Worker),
+			params.WorkerRuleMocks,
+			nonLazyPoolBackgroundNames(nonOptBg, ex.Worker, ex.Pool),
+			params.StartupMocks,
+		)
+		if err := a.stageMocksWithMode(ctx, staging, append(append([]string(nil), ex.Pool...), workerNames...), nil, true, pinnedNames, optBg); err != nil {
 			return fmt.Errorf("stage the test set's mocks: %w", err)
 		}
 		// A test's own are staged only as it opens: what reads them before
@@ -939,6 +948,8 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		}
 		return es.ServeExactPool(models.PoolKeyNone, append([]string(nil), ex.Pool...))
 	case ex.Test != "":
+		a.clearLastOwnedMocks()
+		ownedStorageID, ownedKeptGen, hasOwnedStamp := a.activeStorageStamp()
 		var owned []*models.Mock
 		var concurrentCands []*models.Mock
 		if len(ex.Concurrent) > 0 {
@@ -1010,6 +1021,11 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err != nil {
 			return err
 		}
+		if hasOwnedStamp && len(owned) > 0 {
+			if curID, curGen, ok := a.activeStorageStamp(); ok && curID == ownedStorageID && curGen == ownedKeptGen {
+				a.setLastOwnedMocks(ownedStorageID, ownedKeptGen, owned)
+			}
+		}
 		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, params.TolerateAbsentHeaderKeys && !provenswitch.On())
 		inbReq := params.TestRequest
 		if inbReq == nil {
@@ -1020,6 +1036,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		}
 		return nil
 	default:
+		cachedOwned, refusedOwned := a.takeLastOwnedMocks()
 		a.scopeMu.Lock()
 		// A pass of the set's run that ended passed the test cases it
 		// skipped after the last one it opened (models.ExactServing.Passed).
@@ -1033,7 +1050,7 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// agent-header sets with nil before pool/ahead mocks go live so
 		// the previous test's values never leak into between-test calls.
 		a.setOpenTestAbsentHeaders("", nil, nil, nil, nil, false)
-		if err := a.servePoolAheadAndTrailing(es, pool, ex.Ahead, ex.Trailing); err != nil {
+		if err := a.servePoolAheadAndTrailing(es, pool, ex.Ahead, ex.Trailing, cachedOwned, refusedOwned); err != nil {
 			return err
 		}
 		return unknown
@@ -1101,7 +1118,11 @@ func (a *Agent) loadKeptLearning(states []models.MockState) error {
 		unfDisk.SetOnLoad(kept.Into)
 	}
 	a.invalidateStagedUnfiltered()
+	if r, ok := a.Proxy.(exactPoolWindowKeptResetter); ok {
+		r.ResetExactPoolWindowForKeptLearning()
+	}
 	a.clearConcurrentMocks()
+	a.clearLastOwnedMocks()
 	return nil
 }
 
@@ -1111,6 +1132,275 @@ func (a *Agent) clearConcurrentMocks() {
 	a.concurrentMocksStorageID = 0
 	a.concurrentMocksKeptGen = 0
 	a.concurrentMocksMu.Unlock()
+}
+
+func (a *Agent) activeStorageStamp() (storageID, keptGen uint64, ok bool) {
+	v, loaded := a.clientMocks.Load(uint64(0))
+	s, _ := v.(*ClientMockStorage)
+	if !loaded || s == nil {
+		return 0, 0, false
+	}
+	s.mu.RLock()
+	storageID, keptGen = s.id, s.keptGen
+	s.mu.RUnlock()
+	return storageID, keptGen, true
+}
+
+func (a *Agent) clearLastOwnedMocks() {
+	a.lastOwnedMu.Lock()
+	a.lastOwnedMocks = nil
+	a.lastOwnedStorageID = 0
+	a.lastOwnedKeptGen = 0
+	a.lastOwnedMu.Unlock()
+}
+
+func (a *Agent) setLastOwnedMocks(storageID, keptGen uint64, owned []*models.Mock) {
+	m := make(map[string]*models.Mock, len(owned))
+	for _, mk := range owned {
+		if mk != nil && mk.Name != "" {
+			if _, exists := m[mk.Name]; !exists {
+				m[mk.Name] = mk
+			}
+		}
+	}
+	a.lastOwnedMu.Lock()
+	a.lastOwnedStorageID = storageID
+	a.lastOwnedKeptGen = keptGen
+	a.lastOwnedMocks = m
+	a.lastOwnedMu.Unlock()
+}
+
+func (a *Agent) takeLastOwnedMocks() (cached map[string]*models.Mock, refused map[string]struct{}) {
+	a.lastOwnedMu.Lock()
+	prev := a.lastOwnedMocks
+	prevID := a.lastOwnedStorageID
+	prevGen := a.lastOwnedKeptGen
+	a.lastOwnedMocks = nil
+	a.lastOwnedStorageID = 0
+	a.lastOwnedKeptGen = 0
+	a.lastOwnedMu.Unlock()
+	if len(prev) == 0 {
+		return nil, nil
+	}
+	v, ok := a.clientMocks.Load(uint64(0))
+	s, _ := v.(*ClientMockStorage)
+	if !ok || s == nil {
+		return nil, nil
+	}
+	s.mu.RLock()
+	match := s.id == prevID && s.keptGen == prevGen
+	if match && len(s.refused) > 0 {
+		refused = make(map[string]struct{}, len(s.refused))
+		for n := range s.refused {
+			refused[n] = struct{}{}
+		}
+	}
+	s.mu.RUnlock()
+	if !match {
+		return nil, nil
+	}
+	return prev, refused
+}
+
+func requiredWorkerNames(entries []models.MockEntry) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if e.Name == "" {
+			continue
+		}
+		// Optional workers (both placed gap entries and Place=="" legacy
+		// optional entries) and placed between-test gap entries (Place != "",
+		// e.g. DeriveWindowMappings) are already in ExactPoolWindow's alsoLoad
+		// set: key-paged kinds load lazily on demand, non-key-paged kinds load
+		// 100% eagerly via the per-kind loop, and protocol-phase/window-pinned/
+		// keyless entries load eagerly via their bounded passes. Keeping them
+		// out of exactPinnedNames prevents large outside-test sets from falling
+		// back to eager RAM.
+		if e.Optional || e.Place != "" {
+			continue
+		}
+		out = append(out, e.Name)
+	}
+	return out
+}
+
+// nonLazyPoolBackgroundNames excludes background names that are already covered
+// by ExactPoolWindow's lazy poolNames set (ex.Pool entries and optional or
+// placed ex.Worker entries).
+func nonLazyPoolBackgroundNames(bg []string, worker []models.MockEntry, pool []string) []string {
+	if len(bg) == 0 || (len(worker) == 0 && len(pool) == 0) {
+		return bg
+	}
+	var lazy map[string]struct{}
+	for _, e := range worker {
+		if e.Name != "" && (e.Optional || e.Place != "") {
+			if lazy == nil {
+				lazy = make(map[string]struct{}, len(worker)+len(pool))
+			}
+			lazy[e.Name] = struct{}{}
+		}
+	}
+	for _, n := range pool {
+		if n != "" {
+			if lazy == nil {
+				lazy = make(map[string]struct{}, len(pool))
+			}
+			lazy[n] = struct{}{}
+		}
+	}
+	if len(lazy) == 0 {
+		return bg
+	}
+	out := make([]string, 0, len(bg))
+	for _, n := range bg {
+		if _, skip := lazy[n]; skip {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func nonPoolBackgroundNames(bg, pool []string) []string {
+	return nonLazyPoolBackgroundNames(bg, nil, pool)
+}
+
+// nonOptionalBackgroundNames filters out optional worker entries (both placed
+// promoted gap entries and legacy Optional:true boot entries) that replay's
+// BackgroundMocks echoes alongside ex.Worker, so large optional pools stay lazy
+// on ExactPoolWindow instead of bloating MockManager.background.
+func nonOptionalBackgroundNames(bg []string, worker []models.MockEntry) []string {
+	if len(bg) == 0 || len(worker) == 0 {
+		return bg
+	}
+	var optional map[string]struct{}
+	for _, e := range worker {
+		if e.Name != "" && e.Optional {
+			if optional == nil {
+				optional = make(map[string]struct{}, len(worker))
+			}
+			optional[e.Name] = struct{}{}
+		}
+	}
+	if len(optional) == 0 {
+		return bg
+	}
+	out := make([]string, 0, len(bg))
+	for _, n := range bg {
+		if _, skip := optional[n]; skip {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// optionalWorkerNameSet returns the set of optional promoted gap worker mock
+// names in worker, or nil when none are marked Optional.
+func optionalWorkerNameSet(worker []models.MockEntry) map[string]struct{} {
+	var optional map[string]struct{}
+	for _, e := range worker {
+		if e.Name != "" && e.Optional {
+			if optional == nil {
+				optional = make(map[string]struct{}, len(worker))
+			}
+			optional[e.Name] = struct{}{}
+		}
+	}
+	return optional
+}
+
+// filterBackgroundNamesForExactPoolWindow narrows BackgroundMocks seeded into
+// MockManager.background when ExactPoolWindow is active. Every required
+// background name (!optionalBg) and every optional background mock whose kind
+// is not ExactPoolKeyPagedKind (for example HTTP/2, MongoDB, gRPC, Redis, or
+// Generic) stays intact, while optional key-paged gap mocks (such as HTTP/1.1)
+// are omitted from the in-memory background slice (except StartupMocks up to
+// limit) and classified on demand via ExactPoolWindow's keyed disk index.
+func filterBackgroundNamesForExactPoolWindow(
+	allBg []string,
+	optionalBg map[string]struct{},
+	startup []string,
+	limit int,
+	disk, unfDisk *proxyPkg.DiskMocks,
+	residentFiltered, residentUnfiltered []*models.Mock,
+) []string {
+	if limit <= 0 || len(allBg) <= limit || len(optionalBg) == 0 {
+		return allBg
+	}
+	var resKind map[string]models.Kind
+	if len(residentFiltered) > 0 || len(residentUnfiltered) > 0 {
+		resKind = make(map[string]models.Kind, len(residentFiltered)+len(residentUnfiltered))
+		for _, list := range [][]*models.Mock{residentFiltered, residentUnfiltered} {
+			for _, mk := range list {
+				if mk != nil && mk.Name != "" && mk.Kind != "" {
+					if _, exists := resKind[mk.Name]; !exists {
+						resKind[mk.Name] = mk.Kind
+					}
+				}
+			}
+		}
+	}
+	lookupKindAndPinned := func(name string) (models.Kind, bool) {
+		if disk != nil {
+			if meta, ok, err := disk.LookupEntryMetaByName(name); err == nil && ok && meta.Kind != "" {
+				pinned := meta.Pinned || (proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !disk.HasWindowKeyIndex())
+				return meta.Kind, pinned
+			}
+		}
+		if unfDisk != nil {
+			if meta, ok, err := unfDisk.LookupEntryMetaByName(name); err == nil && ok && meta.Kind != "" {
+				pinned := meta.Pinned || (proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !unfDisk.HasWindowKeyIndex())
+				return meta.Kind, pinned
+			}
+		}
+		if resKind != nil {
+			if k, ok := resKind[name]; ok {
+				return k, true
+			}
+		}
+		return "", true
+	}
+
+	initCap := len(allBg)
+	if initCap > limit {
+		initCap = limit
+	}
+	seen := make(map[string]struct{}, initCap)
+	out := make([]string, 0, initCap)
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, dup := seen[name]; dup {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, n := range allBg {
+		if n == "" {
+			continue
+		}
+		if _, opt := optionalBg[n]; !opt {
+			add(n)
+			continue
+		}
+		k, pinned := lookupKindAndPinned(n)
+		if k == "" || !proxyPkg.ExactPoolKeyPagedKind(k) || pinned {
+			add(n)
+		}
+	}
+	for _, n := range startup {
+		if len(out) >= limit {
+			break
+		}
+		add(n)
+	}
+	return out
 }
 
 func exactStagePinnedNames(nameLists ...[]string) []string {
@@ -1203,6 +1493,192 @@ func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.Mock
 		}
 	}
 	return out, nil
+}
+
+// loadExactStagePoolPinned loads only the bounded resident slice from per-test
+// disk when ExactPoolWindow keeps a large outside-test pool lazily on disk:
+// pre-cutoff boot mocks (when <= unfilteredResidentLimit), declared
+// staged-at-staging mocks, explicit pinned names (required workers, startup,
+// background, worker-rules), bounded protocol-phase entries, and bounded
+// window-pinned entries of window-evictable kinds (such as HTTP variables,
+// learned URLs, OpenAtStop, ExpectContinueRefused, SQS, and MySQL handshakes).
+func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models.MockFilterParams, exactPinnedNames, alsoLoad []string, preCutoffOffHeap bool) ([]*models.Mock, string, error) {
+	// Never silently discard required pins (required workers, startup,
+	// background, worker-rules): if they exceed the residency limit, fall back
+	// to eager staging cleanly with an explicit warning reason.
+	if len(exactPinnedNames) > unfilteredResidentLimit {
+		return nil, "pinned_names_overflow", nil
+	}
+	var loaded []*models.Mock
+	cutoff, hasCutoff := stagingStartupCutoff(params)
+	if hasCutoff {
+		if !preCutoffOffHeap {
+			startup, err := disk.LoadBefore(cutoff)
+			if err != nil {
+				return nil, "", err
+			}
+			loaded = append(loaded, startup...)
+		}
+		if models.StagedAtStagingRegistered() {
+			staged, err := disk.LoadStaged(cutoff, params.BeforeTime)
+			if err != nil {
+				return nil, "", err
+			}
+			loaded = append(loaded, staged...)
+		}
+	}
+	have := make(map[string]struct{}, len(loaded))
+	for _, m := range loaded {
+		if m != nil && m.Name != "" {
+			have[m.Name] = struct{}{}
+		}
+	}
+	var want []string
+	seenWant := make(map[string]struct{})
+	addWant := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := have[name]; ok {
+			return
+		}
+		if _, ok := seenWant[name]; ok {
+			return
+		}
+		seenWant[name] = struct{}{}
+		want = append(want, name)
+	}
+	for _, n := range exactPinnedNames {
+		addWant(n)
+	}
+	var protoNames []string
+	protoOverflow := false
+	if err := disk.RangeTimes(func(name string, _ time.Time, protocolPhase bool, _ string) bool {
+		if protocolPhase {
+			if len(protoNames) >= unfilteredResidentLimit {
+				protoOverflow = true
+				return false
+			}
+			protoNames = append(protoNames, name)
+		}
+		return true
+	}); err != nil {
+		return nil, "", err
+	}
+	// Never silently drop protocol-phase mocks (handshakes/auth/prepares).
+	if protoOverflow {
+		return nil, "protocol_phase_overflow", nil
+	}
+	for _, n := range protoNames {
+		addWant(n)
+	}
+	if len(want) > 0 {
+		named, err := disk.LoadByNames(want)
+		if err != nil {
+			return nil, "", err
+		}
+		for _, m := range named {
+			if m != nil && m.Name != "" {
+				have[m.Name] = struct{}{}
+			}
+		}
+		loaded = append(loaded, named...)
+	}
+	// Load window-pinned entries ONLY for window-key-paged kinds (HTTP, MySQL, DNS).
+	// If pinned entries exceed the limit, fall back to eager staging rather
+	// than silently dropping pinned mocks (HTTP variables, OpenAtStop, MySQL
+	// handshakes, SQS, etc.).
+	evictablePinned, overflow, err := disk.LoadPinnedForKindsWithIdx(proxyPkg.ExactPoolWindowKeyKind, unfilteredResidentLimit)
+	if err != nil {
+		return nil, "", err
+	}
+	if overflow {
+		return nil, "window_pinned_overflow", nil
+	}
+	for _, im := range evictablePinned {
+		if im.Mock == nil {
+			continue
+		}
+		if im.Mock.Name != "" {
+			if _, dup := have[im.Mock.Name]; dup {
+				continue
+			}
+			have[im.Mock.Name] = struct{}{}
+		}
+		loaded = append(loaded, im.Mock)
+	}
+	// For kinds opted into request-key paging (RegisterExactPoolRequestKeyKind),
+	// load every keyless recording (diskKeyless: handshakes, auth, pings, etc.)
+	// eagerly; fall back to eager staging on > 1,024 overflow.
+	keylessPinned, kOverflow, err := disk.LoadKeylessForKindsWithIdx(integrations.ExactPoolRequestKeyKind, unfilteredResidentLimit)
+	if err != nil {
+		return nil, "", err
+	}
+	if kOverflow {
+		return nil, "keyless_pinned_overflow", nil
+	}
+	for _, im := range keylessPinned {
+		if im.Mock == nil {
+			continue
+		}
+		if im.Mock.Name != "" {
+			if _, dup := have[im.Mock.Name]; dup {
+				continue
+			}
+			have[im.Mock.Name] = struct{}{}
+		}
+		loaded = append(loaded, im.Mock)
+	}
+	// Per-kind safety: ONLY key-paged kinds (HTTP, MySQL, DNS, and opted-in
+	// request-key kinds) stay off-heap on ExactPoolWindow. Every non-key-paged
+	// kind (PostgreSQL, MongoDB, Redis/Generic, HTTP/2, gRPC, Kafka, etc.)
+	// stays 100% eagerly loaded for all pool/worker/pre-cutoff entries so zero
+	// outside recordings can ever be dropped in mixed-protocol sets.
+	var alsoSet map[string]struct{}
+	var cutoffNano int64
+	if preCutoffOffHeap && hasCutoff {
+		cutoffNano = cutoff.UnixNano()
+	}
+	for _, k := range disk.KindsPresent() {
+		if proxyPkg.ExactPoolKeyPagedKind(k) || disk.CountByKind(k) <= 0 {
+			continue
+		}
+		if alsoSet == nil && len(alsoLoad) > 0 {
+			alsoSet = make(map[string]struct{}, len(alsoLoad))
+			for _, n := range alsoLoad {
+				if n != "" {
+					alsoSet[n] = struct{}{}
+				}
+			}
+		}
+		kindMocks, kerr := disk.LoadKindMatchingWithIdx(k, func(_ int, name string, placeTsNano int64) bool {
+			if name != "" {
+				if _, already := have[name]; already {
+					return false
+				}
+				if _, inAlso := alsoSet[name]; inAlso {
+					return true
+				}
+			}
+			return preCutoffOffHeap && (placeTsNano == 0 || placeTsNano < cutoffNano)
+		})
+		if kerr != nil {
+			return nil, "", kerr
+		}
+		for _, im := range kindMocks {
+			if im.Mock == nil {
+				continue
+			}
+			if im.Mock.Name != "" {
+				if _, dup := have[im.Mock.Name]; dup {
+					continue
+				}
+				have[im.Mock.Name] = struct{}{}
+			}
+			loaded = append(loaded, im.Mock)
+		}
+	}
+	return loaded, "", nil
 }
 
 // loadExactStageUnfiltered reads from unfDisk only what exact serving stages
@@ -1464,7 +1940,7 @@ func (a *Agent) servePoolAhead(es coreAgent.ExactServer, pool, ahead []string) e
 // servePoolAheadAndTrailing serves the pool along with ahead and ended-test
 // trailing recordings kept strictly separate when the proxy implements
 // ExactTrailingPoolServer, falling back to servePoolAhead otherwise.
-func (a *Agent) servePoolAheadAndTrailing(es coreAgent.ExactServer, pool, ahead, trailing []string) error {
+func (a *Agent) servePoolAheadAndTrailing(es coreAgent.ExactServer, pool, ahead, trailing []string, cachedOwned map[string]*models.Mock, refusedOwned map[string]struct{}) error {
 	if len(trailing) == 0 {
 		return a.servePoolAhead(es, pool, ahead)
 	}
@@ -1499,7 +1975,36 @@ func (a *Agent) servePoolAheadAndTrailing(es coreAgent.ExactServer, pool, ahead,
 			aheadMocks = testMocks(ahead, mocks)
 		}
 	}
-	trailingMap, err := a.mocksByName(trailing)
+	var trailingMap map[string]*models.Mock
+	var err error
+	if len(cachedOwned) > 0 {
+		trailingMap = make(map[string]*models.Mock, len(trailing))
+		var misses []string
+		for _, n := range trailing {
+			if n == "" {
+				continue
+			}
+			if _, isRef := refusedOwned[n]; isRef {
+				continue
+			}
+			if mk := cachedOwned[n]; mk != nil {
+				trailingMap[n] = mk
+			} else {
+				misses = append(misses, n)
+			}
+		}
+		if len(misses) > 0 {
+			var loaded map[string]*models.Mock
+			loaded, err = a.mocksByName(misses)
+			if err == nil {
+				for k, v := range loaded {
+					trailingMap[k] = v
+				}
+			}
+		}
+	} else {
+		trailingMap, err = a.mocksByName(trailing)
+	}
 	if err != nil {
 		utils.LogError(a.logger, err, "could not read the ended test case's trailing recordings; serving pool and ahead without trailing")
 		if len(aheadMocks) > 0 {
@@ -2034,6 +2539,9 @@ func (tr *exactWorkerTracker) classifyAdded(names []string) (reusable, ruleReusa
 }
 
 func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
+	a.workerSendMu.Lock()
+	defer a.workerSendMu.Unlock()
+
 	a.provenMu.Lock()
 	once := onceMembers(a.proven.series, a.proven.once)
 	a.provenMu.Unlock()
@@ -2624,6 +3132,45 @@ func (a *Agent) diskRecordedOfKind() func(kind models.Kind, visit func(name stri
 
 func (a *Agent) diskRecordedOfKindRequestsOnly() func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
 	return a.diskRecordedOfKindMode(true)
+}
+
+func (a *Agent) diskRecordedOfKindPinned() func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	disks := a.stagedDisks()
+	if len(disks) == 0 {
+		return nil
+	}
+	return func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+		for _, d := range disks {
+			if !d.HasWindowKeyIndex() {
+				return false, nil
+			}
+		}
+		if len(disks) == 1 {
+			return disks[0].RangePinnedKind(kind, visit)
+		}
+		seen := make(map[string]struct{})
+		stopped := false
+		for _, d := range disks {
+			if stopped {
+				break
+			}
+			used, err := d.RangePinnedKind(kind, func(name string, load func() (*models.Mock, error)) bool {
+				if _, dup := seen[name]; dup {
+					return true
+				}
+				seen[name] = struct{}{}
+				if !visit(name, load) {
+					stopped = true
+					return false
+				}
+				return true
+			})
+			if err != nil || !used {
+				return false, err
+			}
+		}
+		return true, nil
+	}
 }
 
 func (a *Agent) diskRecordedOfKindMode(requestsOnly bool) func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {

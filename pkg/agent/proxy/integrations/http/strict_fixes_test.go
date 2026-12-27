@@ -1451,7 +1451,7 @@ func TestStrictHTTP_MatchGiantStrict_LoginHeaderScansPastChunk1(t *testing.T) {
 	h := &HTTP{Logger: zap.NewNop()}
 	in := &req{method: nethttp.MethodGet, url: u, header: nethttp.Header{"Host": {"giant.local"}, "Authorization": {"Bearer rec-exact"}}}
 	strictN := h.newStrictNoiseFor(context.Background(), in, nil, nil, nil).withSources(db)
-	matched, served, _, _, err := h.matchGiantStrict(context.Background(), in, db, perTest, perTest, "", false, strictN, true, func(*models.Mock) bool { return true })
+	matched, served, _, _, err := h.matchGiantStrict(context.Background(), in, db, perTest, perTest, perTest, "", false, strictN, true, func(*models.Mock) bool { return true })
 	if err != nil || !matched || served == nil {
 		t.Fatalf("matchGiantStrict failed: matched=%v served=%v err=%v", matched, served, err)
 	}

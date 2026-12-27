@@ -106,7 +106,10 @@ import (
 // (installExactWith), so two test views with such a pool view between them
 // share one, and with it their shared part (sharedIdent): what a test view
 // shows of it is read by name alone (declaredInPool).
-type poolSlice struct{ names map[string]struct{} }
+type poolSlice struct {
+	names map[string]struct{}
+	raw   []string
+}
 
 // has reports whether name is one of the slice's.
 func (p *poolSlice) has(name string) bool {
@@ -181,7 +184,13 @@ type exactView struct {
 	// in the gap before its window, and its own (InFlightIntoOpenTest).
 	inFlight map[string]bool
 	// pool is, while no test is open, the names of the pool slice served.
-	pool map[string]struct{}
+	// poolShared, when non-nil, is the exact *poolSlice whose names map pool
+	// aliases (avoiding repeated O(N) maps.Equal scans across test gaps).
+	// poolRaw keeps the cloned input slice so installExactWith can store it on
+	// lastPool for duplicate-safe O(N) slice reuse.
+	pool       map[string]struct{}
+	poolShared *poolSlice
+	poolRaw    []string
 	// declared is, on a view installed while keploy.yaml declares session
 	// calls (models.SessionCallsDeclared), the pool slice of the pool view
 	// installed last (a pool view's own): in a test, its recordings a
@@ -238,6 +247,12 @@ type exactView struct {
 	// gap-pool ordering never copies claims per call and never alters dated
 	// recordings.
 	undatedClaimed map[string]struct{}
+	// poolOwnedClaimed snapshots recordings present in v.pool that were
+	// already claimed by a test when this pool view was installed (nil with
+	// zero allocations on sets whose pool and test-owned recordings are
+	// disjoint). Used by orderUsedLastWithCursorHint so a test-claimed pool
+	// recording is ordered last between tests instead of hidden.
+	poolOwnedClaimed map[string]struct{}
 	// claims is the manager's claims on the shared recordings.
 	claims *exactClaims
 	// follow says which of the view's recordings a parser answered for
@@ -1028,6 +1043,41 @@ func (c *exactClaims) snapshotUndatedClaimed(epoch uint64) map[string]struct{} {
 	return out
 }
 
+// snapshotPoolOwnedClaimed returns the subset of pool already claimed by any
+// test in staging epoch, or nil with zero allocations when pool and claims are
+// disjoint (all normal sets). Snapshotted once per pool view under lockRound.
+func (c *exactClaims) snapshotPoolOwnedClaimed(epoch uint64, pool map[string]struct{}) map[string]struct{} {
+	if c == nil || len(pool) == 0 || c.activeEpoch.Load() != epoch {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != epoch || len(c.by) == 0 {
+		return nil
+	}
+	var out map[string]struct{}
+	if len(c.by) <= len(pool) {
+		for name := range c.by {
+			if _, inPool := pool[name]; inPool {
+				if out == nil {
+					out = make(map[string]struct{}, 4)
+				}
+				out[name] = struct{}{}
+			}
+		}
+	} else {
+		for name := range pool {
+			if _, claimed := c.by[name]; claimed {
+				if out == nil {
+					out = make(map[string]struct{}, 4)
+				}
+				out[name] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
 // snapshotTaken returns a per-position slice marking entries of owned already
 // claimed by another test in staging epoch, taking claims.mu once at view
 // install. When test == "" (a pool view serving ahead recordings), any prior
@@ -1114,9 +1164,11 @@ func (c *exactClaims) takenByOther(epoch uint64, name, test string, asCand bool)
 // present, so appending newly reached names never copies earlier entries and
 // never mutates what older views observe.
 type workerStore struct {
-	mu    sync.RWMutex
-	names []string
-	order map[string]int
+	mu      sync.RWMutex
+	names   []string
+	order   map[string]int
+	keyedMu sync.Mutex
+	keyed   map[workerKeyedKey]*workerKeyIndex
 }
 
 // reachedWorker is what ServeExactWorker / AddExactWorker last said: the
@@ -1618,6 +1670,46 @@ func (m *MockManager) noteWindowAdmitted(entries []treeBatchEntry) {
 	}
 }
 
+// notePoolWindowAdmitted registers mocks inserted into m.startup by
+// ExactPoolWindow into the current staging epoch's admitted set without
+// acquiring round.mu or swapMu.
+func (m *MockManager) notePoolWindowAdmitted(entries []treeBatchEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	st := m.exact.outside.cur.Load()
+	if st == nil || st.epoch != m.stagingEpoch.Load() {
+		return
+	}
+	for _, e := range entries {
+		if e.mk == nil || e.mk.Name == "" {
+			continue
+		}
+		if st.staged[e.mk.Name] == nil {
+			st.admitted.LoadOrStore(e.mk.Name, e.mk)
+		}
+	}
+}
+
+// forgetPoolWindowAdmitted removes evicted ExactPoolWindow mocks from the
+// current staging epoch's admitted map so Go GC can reclaim their payloads once
+// removed from m.startup. Subsequent consumes still resolve cleanly via
+// ExactPoolWindow.ResolveOffHeap.
+func (m *MockManager) forgetPoolWindowAdmitted(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	st := m.exact.outside.cur.Load()
+	if st == nil || st.epoch != m.stagingEpoch.Load() {
+		return
+	}
+	for _, name := range names {
+		if name != "" {
+			st.admitted.Delete(name)
+		}
+	}
+}
+
 // lookupLiveOutsideMock checks the exact live trees (filtered, unfiltered,
 // startup) and carry-over pool that reads walk, using an O(log N) key/ID fast
 // path on the trees, then an O(1) carry-over lookup, then O(1) incrementally
@@ -1695,41 +1787,42 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 	if admitted := m.resolveAppStartDiskMock(v, st, mk); admitted != nil {
 		return admitted
 	}
-	w := m.activeUnfilteredWindow()
-	if w == nil || w.store == nil {
-		return nil
+	if w := m.activeUnfilteredWindow(); w != nil && w.store != nil {
+		var meta OffHeapEntryMeta
+		var ok bool
+		var err error
+		if mk.TestModeInfo.ID >= 0 {
+			meta, ok, err = w.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
+		}
+		if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
+			meta, ok, err = w.store.LookupEntryMetaByName(mk.Name)
+		}
+		if err == nil && ok && meta.Name == mk.Name && (meta.Kind == "" || meta.Kind == mk.Kind) &&
+			(v == nil || !v.atAppStart || ((meta.OrigLifetime != models.LifetimePerTest || meta.GlobalIdx < 0) && mk.TestModeInfo.Lifetime != models.LifetimePerTest)) &&
+			(meta.ReqTsNano == 0 || mk.Spec.ReqTimestampMock.UnixNano() == meta.ReqTsNano) {
+			if st != nil && st.matchDiskVerified(mk) {
+				actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
+				return actual.(*models.Mock)
+			}
+			if decoded, decErr := w.store.DecodeOffHeapMeta(meta); decErr == nil && decoded != nil {
+				if st != nil {
+					actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
+					return actual.(*models.Mock)
+				}
+				return decoded
+			}
+		}
 	}
-	var meta OffHeapEntryMeta
-	var ok bool
-	var err error
-	if mk.TestModeInfo.ID >= 0 {
-		meta, ok, err = w.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		if decoded, ok := pw.ResolveOffHeap(mk); ok {
+			if st != nil {
+				actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
+				return actual.(*models.Mock)
+			}
+			return decoded
+		}
 	}
-	if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
-		meta, ok, err = w.store.LookupEntryMetaByName(mk.Name)
-	}
-	if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
-		return nil
-	}
-	if v != nil && v.atAppStart && (meta.OrigLifetime == models.LifetimePerTest && meta.GlobalIdx >= 0 || mk.TestModeInfo.Lifetime == models.LifetimePerTest) {
-		return nil
-	}
-	if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
-		return nil
-	}
-	if st != nil && st.matchDiskVerified(mk) {
-		actual, _ := st.admitted.LoadOrStore(mk.Name, mk)
-		return actual.(*models.Mock)
-	}
-	decoded, err := w.store.DecodeOffHeapMeta(meta)
-	if err != nil || decoded == nil {
-		return nil
-	}
-	if st != nil {
-		actual, _ := st.admitted.LoadOrStore(decoded.Name, decoded)
-		return actual.(*models.Mock)
-	}
-	return decoded
+	return nil
 }
 
 // enableTierNameIndexes arms incremental byName indexing on the manager's
@@ -2334,6 +2427,7 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 	inTest := v.test != ""
 	var hasBetween, hasKept bool
 	var claimed map[string]struct{}
+	var poolClaimed map[string]struct{}
 	if inTest {
 		if st == nil || st.windowUsedN.Load() == 0 {
 			return in
@@ -2345,10 +2439,15 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 				hasKept = st.keptBetweenN.Load() > 0
 			}
 		}
-		if len(v.undatedClaimed) > 0 && v.installed.Epoch == e {
-			claimed = v.undatedClaimed
+		if v.installed.Epoch == e {
+			if len(v.undatedClaimed) > 0 {
+				claimed = v.undatedClaimed
+			}
+			if len(v.poolOwnedClaimed) > 0 {
+				poolClaimed = v.poolOwnedClaimed
+			}
 		}
-		if !hasBetween && !hasKept && len(claimed) == 0 {
+		if !hasBetween && !hasKept && len(claimed) == 0 && len(poolClaimed) == 0 {
 			return in
 		}
 	}
@@ -2425,6 +2524,9 @@ func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept b
 				}
 				if !used && len(claimed) > 0 {
 					_, used = claimed[mk.Name]
+				}
+				if !used && len(poolClaimed) > 0 {
+					_, used = poolClaimed[mk.Name]
 				}
 			}
 		}
@@ -4328,15 +4430,10 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 		}
 		psp := &exactView{poolKey: poolKey, isPreSendPool: true}
 		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.pool) > 0 {
-			psp.pool = make(map[string]struct{}, len(prevBeforeClose.pool))
-			for n := range prevBeforeClose.pool {
-				psp.pool[n] = struct{}{}
-			}
+			// pool maps are immutable once published on an exactView.
+			psp.pool = prevBeforeClose.pool
 		} else if last := m.exact.lastPool.Load(); last != nil && len(last.names) > 0 {
-			psp.pool = make(map[string]struct{}, len(last.names))
-			for n := range last.names {
-				psp.pool[n] = struct{}{}
-			}
+			psp.pool = last.names
 		}
 		if prevBeforeClose != nil && prevBeforeClose.test == "" && len(prevBeforeClose.owned) > 0 {
 			prevBeforeClose.mu.Lock()
@@ -5102,10 +5199,23 @@ func (m *MockManager) ServeExactPoolWithTrailing(key string, names []string, ahe
 	if m.exact.beforeInstall != nil {
 		m.exact.beforeInstall()
 	}
-	v := &exactView{poolKey: key, pool: make(map[string]struct{}, len(names))}
-	for _, n := range names {
-		v.pool[n] = struct{}{}
+	var poolMap map[string]struct{}
+	var shared *poolSlice
+	var poolRaw []string
+	if last := m.exact.lastPool.Load(); last != nil && (len(last.raw) > 0 || len(last.names) == 0) && len(last.raw) == len(names) && slices.Equal(last.raw, names) {
+		poolMap = last.names
+		shared = last
 	}
+	if poolMap == nil {
+		poolMap = make(map[string]struct{}, len(names))
+		for _, n := range names {
+			poolMap[n] = struct{}{}
+		}
+		if len(names) > 0 {
+			poolRaw = slices.Clone(names)
+		}
+	}
+	v := &exactView{poolKey: key, pool: poolMap, poolShared: shared, poolRaw: poolRaw}
 	kept := map[string]bool{}
 	if len(ahead) > 0 || len(trailing) > 0 {
 		v.gen = m.exact.gen.Add(1)
@@ -5435,7 +5545,6 @@ func (m *MockManager) setExactWorker(names, skipped, reusable, ruleReusable []st
 			return
 		}
 	}
-
 	if len(names) == 0 {
 		if prev == nil || prev.limit == 0 {
 			return
@@ -5506,12 +5615,11 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	v.startupCutoffFn = m.StartupCutoff
 	v.bgPtr = &m.background
 	if v.test == "" {
-		v.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(m.stagingEpoch.Load())
 		key := v.poolKey
 		m.exact.poolCursor.Store(&key)
 		last := m.exact.lastPool.Load()
-		if last == nil || !maps.Equal(last.names, v.pool) {
-			last = &poolSlice{names: v.pool}
+		if last == nil || (last != v.poolShared && !maps.Equal(last.names, v.pool)) {
+			last = &poolSlice{names: v.pool, raw: v.poolRaw}
 			m.exact.lastPool.Store(last)
 		}
 		v.poolSrc = last
@@ -5559,6 +5667,10 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	if under != nil {
 		under(r)
 	}
+	if v.test == "" {
+		v.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(v.installed.Epoch)
+		v.poolOwnedClaimed = m.exact.claims.snapshotPoolOwnedClaimed(v.installed.Epoch, v.pool)
+	}
 	if psp := v.preSendPool; psp != nil {
 		psp.viewID = nextExactViewID.Add(1)
 		psp.outside, psp.epoch, psp.kept, psp.trails = v.outside, v.epoch, v.kept, v.trails
@@ -5580,6 +5692,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 			psp.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", psp.owned, nil)
 		}
 		psp.undatedClaimed = m.exact.claims.snapshotUndatedClaimed(v.installed.Epoch)
+		psp.poolOwnedClaimed = m.exact.claims.snapshotPoolOwnedClaimed(v.installed.Epoch, psp.pool)
 	}
 	if m.exact.beforePublish != nil {
 		m.exact.beforePublish(v)
@@ -5666,6 +5779,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		}
 	}
 	r.mu.Unlock()
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		pw.EvictOverBudget(m)
+	}
 	if len(carryRes.kinds) > 0 || carryRes.leftOut > 0 {
 		m.refreshCarryPIIMasked()
 		if carryRes.leftOut > 0 {
@@ -5752,6 +5868,11 @@ func (m *MockManager) stagedKinds() map[models.Kind]struct{} {
 		kinds[k] = struct{}{}
 	}
 	m.revMu.RUnlock()
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		for _, k := range pw.Kinds() {
+			kinds[k] = struct{}{}
+		}
+	}
 	return kinds
 }
 
@@ -6547,6 +6668,45 @@ func (v *exactView) spentOutsideIn(name string, windowed bool) bool {
 
 var _ integrations.StagingGenerations = (*MockManager)(nil)
 
+// OutsideUsed reports whether name has already been served outside a test in
+// the current staging (through either a keeping door or a delete door), so
+// giant off-heap cohort merges place already-used resident recordings after
+// unused off-heap recordings, matching OutsideTestPool's unused-first order.
+func (m *MockManager) OutsideUsed(name string) bool {
+	if name == "" {
+		return false
+	}
+	if m.MockSpent(name) {
+		return true
+	}
+	if st := m.outsideNow(); st != nil {
+		if st.betweenN.Load() > 0 {
+			if _, ok := st.between.Load(name); ok {
+				return true
+			}
+		}
+		if st.keptBetweenN.Load() > 0 {
+			if _, ok := st.keptBetween.Load(name); ok {
+				return true
+			}
+		}
+		if st.windowUsedN.Load() > 0 {
+			if _, ok := st.windowUsed.Load(name); ok {
+				return true
+			}
+		}
+	}
+	if m.exact.unscopedKeptUsedN.Load() > 0 {
+		m.exact.unscopedSpentMu.RLock()
+		_, used := m.exact.unscopedKeptUsed[name]
+		m.exact.unscopedSpentMu.RUnlock()
+		if used {
+			return true
+		}
+	}
+	return false
+}
+
 // spentNow reports whether name has answered in a way that drops it from the
 // reads while v is in force (MockManager.MockSpent): one of v's own (the open
 // test's, or a pool view's ahead) consumed or taken by another test, as
@@ -7287,7 +7447,7 @@ func (m *MockManager) exactFromStartupKeyed(v *exactView, ix *integrations.MockI
 	if v.test != "" {
 		return v.shownWorkerDataKeyed(m.startupTree(), ix, key)
 	}
-	return m.perTestFromStartup(v, v.shownKeyed(m.startupTree(), ix, key), fired)
+	return m.shownAfterTestsKeyed(v, m.startupTree(), ix, key)
 }
 
 // perTestFromStartup is what a per-test read in v takes of startup (what v
@@ -7939,6 +8099,25 @@ func (m *MockManager) OutsideUsedBetween(name string) bool {
 	}
 	return v.claims != nil && v.claims.isUndatedClaimed(e, name)
 }
+
+// PoolOwnedClaimed implements integrations.PoolOwnedClaimedReader, reporting
+// whether name is in the active pool view's immutable test-claimed snapshot.
+func (m *MockManager) PoolOwnedClaimed(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	v := m.activeReadView()
+	if v == nil || len(v.poolOwnedClaimed) == 0 || v.epoch == nil {
+		return false
+	}
+	if v.installed.Epoch != v.epoch.Load() {
+		return false
+	}
+	_, ok := v.poolOwnedClaimed[name]
+	return ok
+}
+
+var _ integrations.PoolOwnedClaimedReader = (*MockManager)(nil)
 
 // bootStagedVisible reports whether mk is a staged recording explicitly
 // offered at app start (before the first test fires) through OutsideTestPool

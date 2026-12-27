@@ -1354,13 +1354,10 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	if err != nil {
 		return false, nil, nil, err
 	}
-	var exactWinKey, coarseWinKey string
-	if len(httpWinKeys) > 0 {
-		exactWinKey = httpWinKeys[0]
-		coarseWinKey = httpWinKeys[len(httpWinKeys)-1]
-	}
+	exactWinKey, coarseWinKey, bodyWinKey := splitHTTPWindowKeys(httpWinKeys)
 	exactGiant := exactWinKey != "" && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, exactWinKey)
 	coarseGiant := coarseWinKey != "" && coarseWinKey != exactWinKey && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, coarseWinKey)
+	bodyGiant := bodyWinKey != "" && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, bodyWinKey)
 	giantHTTP := exactGiant || coarseGiant
 
 	// Mock-noise engine for this match, built from HTTP's own adapter so it is
@@ -1739,7 +1736,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// cached path/id index (ordered by recordedBefore, never dropped on
 		// keeping-door consumes) in O(bucket) instead of scanning the whole
 		// pool on every start-up or gap call.
-		if hasOTPool && otSnap != nil && otSnap.indexed && !openOnly && !refusedOnly && !fallbackOnly && !envActive && len(urlNoise) == 0 && len(otSnap.unparsed) == 0 && (!hasURLRedaction() || len(otSnap.byRedacted) == 0) && input.url != nil {
+		if hasOTPool && otSnap != nil && otSnap.indexed && !exactGiant && !coarseGiant && !openOnly && !refusedOnly && !fallbackOnly && !envActive && len(urlNoise) == 0 && len(otSnap.unparsed) == 0 && (!hasURLRedaction() || len(otSnap.byRedacted) == 0) && input.url != nil {
 			if otSnap.hasOpenAtStop && shouldHoldOpenAtStopRearmFor(input, filterOutsideBucket(mockDb, otSnap.allRaw), headerNoise, exactMatch) {
 				return false, nil, nil, nil
 			}
@@ -1917,7 +1914,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			h.Logger.Debug(fmt.Sprintf("Length of unfilteredMocks:%v", len(unfilteredMocks)))
 		}
 
-		hasGiantPool := !hasOTPool && (exactGiant || (!exactMatch && coarseGiant))
+		hasGiantPool := exactGiant || (!exactMatch && coarseGiant)
 		if len(unfilteredMocks) == 0 && !hasGiantPool {
 			phase := models.MatchPhaseNoMocks
 			if integrations.WindowKindActive(mockDb, models.HTTP) && integrations.WindowTotalByKind(mockDb, models.HTTP) > 0 {
@@ -1991,7 +1988,56 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 						ctx = turn
 					}
 				}
-				matched, served, diag, retry, err := h.matchGiantStrict(matchCtx, input, mockDb, perTestMocks, comparedPool, exactWinKey, openOnly, strict, statefulMocks, own)
+				// Fast path when exact (method, path) is giant (>4096) but the
+				// exact (method, path, body) cohort is <=4096 (100% resident
+				// after EnsureWindowCohort): serve an exact-body literal strict
+				// match directly without streaming the giant route cohort from
+				// disk. When a URL redaction callback is armed, accept only
+				// zero-redacted-slot literal candidates here and fall through
+				// to matchGiantStrict otherwise; allowDynamic stays false so
+				// body-filtered candidates never bypass dynamic matching on the
+				// open test's own recordings.
+				if bodyWinKey != "" && !bodyGiant && len(userBodyNoise) == 0 && len(unfilteredMocks) > 0 && !openOnly && !refusedOnly && !isDryMatch(matchCtx) {
+					var (
+						exactBodyPool []*models.Mock
+						urlRes        []*regexp.Regexp
+						urlResBuilt   bool
+					)
+					redactOn := hasURLRedaction()
+					for _, m := range unfilteredMocks {
+						if m == nil || m.Spec.HTTPReq == nil || len(m.Spec.HTTPReq.Body) != len(input.body) || m.Spec.HTTPReq.Body != string(input.body) {
+							continue
+						}
+						if redactOn && len(m.Noise) > 0 {
+							if !urlResBuilt {
+								urlRes, urlResBuilt = compileURLNoise(h.Logger, urlNoise), true
+							}
+							if httpURLRedactedSlots(input, m, urlRes) > 0 {
+								continue
+							}
+						}
+						exactBodyPool = append(exactBodyPool, m)
+					}
+					if len(exactBodyPool) > 0 {
+						bServed, bDiag, bRetry, bErr := h.strictServeKnown(matchCtx, input, exactBodyPool, comparedPool, mockDb, strict, statefulMocks, false, false, false)
+						if errors.Is(bErr, errClaimPreempted) {
+							return false, nil, nil, nil
+						}
+						if bErr != nil {
+							return false, nil, nil, bErr
+						}
+						if bRetry {
+							continue
+						}
+						if bServed != nil {
+							return true, bServed, nil, nil
+						}
+						if bDiag != nil && bDiag.answered != nil {
+							return false, nil, bDiag, nil
+						}
+					}
+				}
+				matched, served, diag, retry, err := h.matchGiantStrict(matchCtx, input, mockDb, perTestMocks, unfilteredMocks, comparedPool, exactWinKey, openOnly, strict, statefulMocks, own)
 				if errors.Is(err, errClaimPreempted) {
 					return false, nil, nil, nil
 				}
@@ -2135,13 +2181,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// helper method so its streaming closures do not cause matchCascade's
 		// stack locals (noiseEngine, endTurn, ctx) to escape on the normal
 		// non-giant hot path (decode_cost_test.go).
-		if giantHTTP && !hasOTPool {
+		if giantHTTP {
 			if fallbackOnly {
-				// Failure Mode B (exactGiant, exact cohort > 4096) stays
-				// fail-closed and never runs the absent-header fallback.
-				// Failure Mode A (!exactGiant) runs the fallback over the
-				// resident exact-path pool only.
-				if exactGiant || len(unfilteredMocks) == 0 {
+				if len(unfilteredMocks) == 0 {
 					return false, nil, nil, nil
 				}
 				fbWhole := laxRead{
@@ -2164,6 +2206,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 				if fbMatched {
 					if outsideTest && fbServed != nil {
+						if otSnap != nil {
+							otSnap.noteKeepingServe(mockDb, fbServed)
+						}
 						h.noteOutsideTestServe(matchCtx, input, mockDb, fbServed, headerNoise, userBodyNoise, urlNoise)
 					}
 					return true, fbServed, nil, nil
@@ -2172,7 +2217,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			}
 			nextCtx, newEndTurn, matched, served, diag, retry, tryBg, err := h.matchGiantLax(
 				matchCtx, how, input, mockDb, perTestMocks, unfilteredMocks, comparedPool,
-				exactWinKey, coarseWinKey, exactGiant, coarseGiant, openOnly, own, endTurn,
+				exactWinKey, coarseWinKey, bodyWinKey, exactGiant, coarseGiant, bodyGiant, outsideTest, openOnly, own, endTurn,
 				schemaNoiseDetection, schemaNoiseStrict, headerNoise, userBodyNoise, urlNoise,
 				autoURLDynamic, statefulMocks, mockCorrelation,
 			)
@@ -2191,6 +2236,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			}
 			if matched {
 				if outsideTest && served != nil {
+					if otSnap != nil {
+						otSnap.noteKeepingServe(mockDb, served)
+					}
 					h.noteOutsideTestServe(matchCtx, input, mockDb, served, headerNoise, userBodyNoise, urlNoise)
 				}
 				return true, served, nil, nil
@@ -2335,6 +2383,7 @@ func (h *HTTP) matchGiantStrict(
 	input *req,
 	mockDb integrations.MockMemDb,
 	perTestMocks []*models.Mock,
+	residentPool []*models.Mock,
 	comparedPool []*models.Mock,
 	exactWinKey string,
 	openOnly bool,
@@ -2596,6 +2645,24 @@ func (h *HTTP) matchGiantStrict(
 		}
 	}
 	if firstFit == nil {
+		// Door order on giant routes: before any changed-value dynamic pass,
+		// check whether this exact live call was already answered earlier in
+		// the open test (d1, d1, d2 -> 1, 1, 2 for reads; repeat write refused
+		// without stealing d2). Use unmaskedStrictNoise when !strict.noiseStrict
+		// so noise-marked fields match strictServeKnown's repeat semantics.
+		if !isDryMatch(ctx) && !openOnly && ctx.Err() == nil {
+			exactN := strict
+			if !strict.noiseStrict {
+				exactN = unmaskedStrictNoise(strict)
+			}
+			mockReplay := integrations.MockReplaySession(mockDb)
+			if handled, repServed, repDiag, repRetry, repErr := h.strictTryRepeat(
+				ctx, input, live, residentPool, comparedPool, mockDb, sieve, exactN, strict,
+				statefulMocks, false, !strict.noiseStrict, mockReplay, nil, nil,
+			); handled {
+				return repServed != nil, repServed, repDiag, repRetry, repErr
+			}
+		}
 		// On a giant route (>4096 recordings), an exact strict miss must still
 		// run changed-value matching (dynamicval) chunk-by-chunk in bounded
 		// memory (bypassing resident-only indexes and admitting only the single
@@ -2726,6 +2793,18 @@ func (h *HTTP) matchGiantStrict(
 			}
 		}
 	}
+	if sv != nil && input.method != http.MethodGet && input.method != http.MethodHead && requestHasClockDateOrTime(input) {
+		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {
+			lk, hasLK := liveCallRepeatKey(input, live)
+			bindingStore.recordExactWrite(testStamp, lk, hasLK, picked)
+		}
+	}
+	if sv != nil && (input.method == http.MethodGet || input.method == http.MethodHead) &&
+		input.url != nil && (input.url.RawQuery != "" || len(input.body) > 0) {
+		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {
+			bindingStore.recordLiveServedRead(testStamp, input, live, picked, sv, nil, true, integrations.AppClockNow(mockDb, time.Now().UTC()))
+		}
+	}
 	if commit != nil {
 		commit()
 	}
@@ -2757,8 +2836,11 @@ func (h *HTTP) matchGiantLax(
 	comparedPool []*models.Mock,
 	exactWinKey string,
 	coarseWinKey string,
+	bodyWinKey string,
 	exactGiant bool,
 	coarseGiant bool,
+	bodyGiant bool,
+	outsideTest bool,
 	openOnly bool,
 	own func(*models.Mock) bool,
 	endTurn func(),
@@ -2774,12 +2856,25 @@ func (h *HTTP) matchGiantLax(
 	noiseEngine := mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 	localEndTurn := endTurn
 
+	liveDest := liveDestination(ctx, input)
+	sameHostOnly := false
 	filterChunk := func(raw []*models.Mock) []*models.Mock {
 		ch := integrations.WithoutSpent(mockDb, raw)
 		if openOnly {
-			return filterHTTPOpenAtStop(ch)
+			ch = filterHTTPOpenAtStop(ch)
+		} else {
+			ch = filterHTTPPrimary(ch)
 		}
-		return filterHTTPPrimary(ch)
+		if sameHostOnly && len(ch) > 0 {
+			var filtered []*models.Mock
+			for _, m := range ch {
+				if sameDestination(liveDest, recordedDestination(m)) {
+					filtered = append(filtered, m)
+				}
+			}
+			return filtered
+		}
+		return ch
 	}
 	// Helper: try exact-body match across all canonical chunks of streamKeys
 	// BEFORE any fuzzy/schema fallback runs on chunk #1 (Failure Mode B).
@@ -3321,93 +3416,214 @@ func (h *HTTP) matchGiantLax(
 		return false, nil, &matchDiag{phase: phase, keptOnly: keptOnly, candidates: len(comparedPool), pool: comparedPool}, false, nil
 	}
 
-	var lastDiag *matchDiag
-	if !exactGiant {
-		// Failure Mode A: exact pathKey cohort is <=4096 (100% resident).
-		// Run exact-URL passes on resident real mockDb FIRST so an exact
-		// path match ALWAYS wins over a coarse dynamic-ID match.
-		if len(unfilteredMocks) > 0 {
-			wholeExact := laxRead{pass1: unfilteredMocks, compared: comparedPool}
-			okM, sv, d, rt, lErr := h.laxPasses(ctx, how, input, mockDb, wholeExact, own, &localEndTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
-			if lErr != nil {
-				return ctx, localEndTurn, false, nil, nil, false, false, lErr
+	runGiantPass := func(hostOnly bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, tryBg bool, err error) {
+		sameHostOnly = hostOnly
+		resPool := unfilteredMocks
+		if hostOnly && len(resPool) > 0 {
+			var sameRes []*models.Mock
+			for _, m := range resPool {
+				if sameDestination(liveDest, recordedDestination(m)) {
+					sameRes = append(sameRes, m)
+				}
+			}
+			resPool = sameRes
+		}
+		var lastDiag *matchDiag
+		if !exactGiant {
+			// Failure Mode A: exact pathKey cohort is <=4096 (100% resident).
+			// Run exact-URL passes on resident real mockDb FIRST so an exact
+			// path match ALWAYS wins over a coarse dynamic-ID match.
+			if len(resPool) > 0 {
+				wholeExact := laxRead{pass1: resPool, compared: comparedPool}
+				okM, sv, d, rt, lErr := h.laxPasses(ctx, how, input, mockDb, wholeExact, own, &localEndTurn, noiseEngine, headerNoise, userBodyNoise, urlNoise, false, schemaNoiseStrict, statefulMocks, mockCorrelation)
+				if lErr != nil {
+					return false, nil, nil, false, false, lErr
+				}
+				if rt {
+					return false, nil, nil, true, false, nil
+				}
+				if okM {
+					return true, sv, nil, false, false, nil
+				}
+				lastDiag = d
+			}
+		} else {
+			// Failure Mode B: exact pathKey cohort is >4096. When the exact
+			// (method, path, body) cohort is <=4096 (!bodyGiant, 100% resident
+			// after EnsureWindowCohort) and no user body noise applies, try
+			// exact-URL + exact-body over the resident pool FIRST so giant POST
+			// cohorts (e.g. 6,000 POST /own writes with distinct JSON bodies)
+			// settle in O(1) without streaming all 6,000 recordings from disk.
+			// When a URL redaction hook is active, only zero-redacted-slot
+			// literal candidates settle here; redacted URLs stream as before.
+			if bodyWinKey != "" && !bodyGiant && len(userBodyNoise) == 0 && len(resPool) > 0 {
+				resCh := filterChunk(resPool)
+				if len(resCh) > 0 {
+					resSM, sErr := h.SchemaMatch(ctx, input, resCh, headerNoise, urlNoise, false)
+					if sErr != nil {
+						return false, nil, nil, false, false, sErr
+					}
+					if hasURLRedaction() && len(resSM) > 0 {
+						var urlRes []*regexp.Regexp
+						urlResBuilt := false
+						litSM := make([]*models.Mock, 0, len(resSM))
+						for _, m := range resSM {
+							if len(m.Noise) > 0 {
+								if !urlResBuilt {
+									urlRes, urlResBuilt = compileURLNoise(h.Logger, urlNoise), true
+								}
+								if httpURLRedactedSlots(input, m, urlRes) > 0 {
+									continue
+								}
+							}
+							litSM = append(litSM, m)
+						}
+						resSM = litSM
+					}
+					if len(resSM) > 0 {
+						// Only settle literal unmasked bodies via bodyWinKey;
+						// recordings whose EffectiveBody differs from live input
+						// (e.g. obfuscated/masked body fields) must fall through
+						// to streamExactBody(exactWinKey) so off-heap cursor peers
+						// under the masked body are never hidden behind an empty
+						// live bodyWinKey.
+						liveBody := string(input.body)
+						litBodySM := make([]*models.Mock, 0, len(resSM))
+						for _, m := range resSM {
+							if m != nil && m.Spec.HTTPReq != nil && m.Spec.HTTPReq.EffectiveBody() == liveBody {
+								litBodySM = append(litBodySM, m)
+							}
+						}
+						resSM = litBodySM
+					}
+					if len(resSM) > 0 {
+						startupCutoff := integrations.StartupCutoffOf(mockDb)
+						maxBootEpoch, maxBootKnown := integrations.MaxStartupBootEpochOf(mockDb, startupCutoff, models.HTTP, bodyWinKey)
+						if !maxBootKnown || maxBootEpoch > 0 {
+							resSM = preferLatestStartupBoot(resSM, own, startupCutoff)
+						}
+						heldFn := func(m *models.Mock) bool {
+							return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
+						}
+						if okB, cand := h.exactBodyMatch(input.body, resSM, heldFn); okB && cand != nil {
+							var (
+								commitCursor func()
+								answered     *answeredSequence
+							)
+							if statefulMocks && cand.TestModeInfo.Consume == models.ConsumeCursorSaturate && cand.Spec.HTTPReq != nil {
+								var cErr error
+								cand, commitCursor, answered, cErr = h.resolveGiantLaxCursor(ctx, input, cand, perTestMocks, []string{bodyWinKey}, filterChunk, own, mockDb, headerNoise, urlNoise, false)
+								if cErr != nil {
+									return false, nil, nil, false, false, cErr
+								}
+								if answered != nil {
+									return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, answered: answered}, false, false, nil
+								}
+							}
+							sv, claimed, cErr := h.claim(context.WithValue(ctx, keepForRepeatsKey{}, true), cand, mockDb, nil, nil)
+							if cErr != nil {
+								return false, nil, nil, false, false, cErr
+							}
+							if !claimed {
+								return false, nil, nil, true, false, nil
+							}
+							if sv != nil {
+								recordServedAbsentExcusedForHTTP(ctx, mockDb, cand, input, headerNoise, false)
+								if commitCursor != nil {
+									commitCursor()
+								}
+								noteServedAs(how, false, false)
+								return true, sv, nil, false, false, nil
+							}
+						}
+					}
+				}
+			}
+			// Run exact-URL + exact-body across ALL canonical chunks BEFORE any
+			// lax fallback. streamLax uses strict SchemaMatch directly and
+			// intentionally stays fail-closed without Pass-1 absent-header fallback.
+			okM, sv, d, rt, eErr := streamExactBody([]string{exactWinKey}, false)
+			if eErr != nil {
+				return false, nil, nil, false, false, eErr
 			}
 			if rt {
-				return ctx, localEndTurn, false, nil, nil, true, false, nil
+				return false, nil, nil, true, false, nil
 			}
 			if okM {
-				return ctx, localEndTurn, true, sv, nil, false, false, nil
+				return true, sv, nil, false, false, nil
 			}
-			lastDiag = d
+			if d != nil && d.phase == models.MatchPhaseExhausted {
+				return false, nil, d, false, false, nil
+			}
+			okM, sv, d, rt, lErr := streamLax([]string{exactWinKey}, false)
+			if lErr != nil {
+				return false, nil, nil, false, false, lErr
+			}
+			if rt {
+				return false, nil, nil, true, false, nil
+			}
+			if okM {
+				return true, sv, nil, false, false, nil
+			}
+			if d != nil {
+				lastDiag = d
+			}
 		}
-	} else {
-		// Failure Mode B: exact pathKey cohort is >4096. Run exact-URL +
-		// exact-body across ALL canonical chunks BEFORE any lax fallback.
-		// streamLax uses strict SchemaMatch directly and intentionally stays
-		// fail-closed without running the Pass-1 absent-header-key fallback.
-		okM, sv, d, rt, eErr := streamExactBody([]string{exactWinKey}, false)
-		if eErr != nil {
-			return ctx, localEndTurn, false, nil, nil, false, false, eErr
+		// Coarse dynamic-ID fallback ONLY after exact-URL found zero schema
+		// matches (matching laxPasses: never fall back after kept-for-repeats,
+		// body_mismatch, strict_noise_reject, or exhausted).
+		if autoURLDynamic && coarseWinKey != "" && (coarseGiant || exactGiant) &&
+			(lastDiag == nil || (lastDiag.phase == models.MatchPhaseSchema && !lastDiag.keptOnly)) {
+			okM, sv, d, rt, eErr := streamExactBody([]string{coarseWinKey}, true)
+			if eErr != nil {
+				return false, nil, nil, false, false, eErr
+			}
+			if rt {
+				return false, nil, nil, true, false, nil
+			}
+			if okM {
+				return true, sv, nil, false, false, nil
+			}
+			if d != nil && d.phase == models.MatchPhaseExhausted {
+				return false, nil, d, false, false, nil
+			}
+			okM, sv, d, rt, lErr := streamLax([]string{coarseWinKey}, true)
+			if lErr != nil {
+				return false, nil, nil, false, false, lErr
+			}
+			if rt {
+				return false, nil, nil, true, false, nil
+			}
+			if okM {
+				return true, sv, nil, false, false, nil
+			}
+			if d != nil {
+				lastDiag = d
+			}
+		}
+		if lastDiag == nil {
+			lastDiag = &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}
+		}
+		return false, nil, lastDiag, false, true, nil
+	}
+
+	// Outside a test, try same-host recordings first across the giant cohort
+	// (matching match.go:2208-2248), falling back to another host
+	// only when zero same-host recordings match (matching v3.13.23).
+	if outsideTest && (liveDest.host != "" || liveDest.key != "") {
+		okM, sv, _, rt, _, pErr := runGiantPass(true)
+		if pErr != nil {
+			return ctx, localEndTurn, false, nil, nil, false, false, pErr
 		}
 		if rt {
 			return ctx, localEndTurn, false, nil, nil, true, false, nil
 		}
 		if okM {
 			return ctx, localEndTurn, true, sv, nil, false, false, nil
-		}
-		if d != nil && d.phase == models.MatchPhaseExhausted {
-			return ctx, localEndTurn, false, nil, d, false, false, nil
-		}
-		okM, sv, d, rt, lErr := streamLax([]string{exactWinKey}, false)
-		if lErr != nil {
-			return ctx, localEndTurn, false, nil, nil, false, false, lErr
-		}
-		if rt {
-			return ctx, localEndTurn, false, nil, nil, true, false, nil
-		}
-		if okM {
-			return ctx, localEndTurn, true, sv, nil, false, false, nil
-		}
-		if d != nil {
-			lastDiag = d
 		}
 	}
-	// Coarse dynamic-ID fallback ONLY after exact-URL found zero schema
-	// matches (matching laxPasses: never fall back after kept-for-repeats,
-	// body_mismatch, strict_noise_reject, or exhausted).
-	if autoURLDynamic && coarseWinKey != "" && (coarseGiant || exactGiant) &&
-		(lastDiag == nil || (lastDiag.phase == models.MatchPhaseSchema && !lastDiag.keptOnly)) {
-		okM, sv, d, rt, eErr := streamExactBody([]string{coarseWinKey}, true)
-		if eErr != nil {
-			return ctx, localEndTurn, false, nil, nil, false, false, eErr
-		}
-		if rt {
-			return ctx, localEndTurn, false, nil, nil, true, false, nil
-		}
-		if okM {
-			return ctx, localEndTurn, true, sv, nil, false, false, nil
-		}
-		if d != nil && d.phase == models.MatchPhaseExhausted {
-			return ctx, localEndTurn, false, nil, d, false, false, nil
-		}
-		okM, sv, d, rt, lErr := streamLax([]string{coarseWinKey}, true)
-		if lErr != nil {
-			return ctx, localEndTurn, false, nil, nil, false, false, lErr
-		}
-		if rt {
-			return ctx, localEndTurn, false, nil, nil, true, false, nil
-		}
-		if okM {
-			return ctx, localEndTurn, true, sv, nil, false, false, nil
-		}
-		if d != nil {
-			lastDiag = d
-		}
-	}
-	if lastDiag == nil {
-		lastDiag = &matchDiag{phase: models.MatchPhaseSchema, candidates: len(comparedPool), pool: comparedPool}
-	}
-	return ctx, localEndTurn, false, nil, lastDiag, false, true, nil
+	okM, sv, d, rt, tryBgOut, pErr := runGiantPass(false)
+	return ctx, localEndTurn, okM, sv, d, rt, tryBgOut, pErr
 }
 
 // laxRead is what the passes of a call with the proven switch off read

@@ -1195,6 +1195,27 @@ func (c *compactDiskIndex) entriesInFlight(lo, hi int64) ([]diskEntry, error) {
 	return sel, nil
 }
 
+func (c *compactDiskIndex) countBefore(cut int64) (int, error) {
+	if !c.segmented {
+		return sort.Search(len(c.entries), func(k int) bool { return c.entries[k].placeTsNano >= cut }), nil
+	}
+	count := 0
+	for s := 0; s < len(c.segments) && c.segments[s].minPlaceTs < cut; s++ {
+		hdr := c.segments[s]
+		if hdr.maxPlaceTs < cut {
+			count += int(hdr.count)
+			continue
+		}
+		seg, err := c.loadSegment(s)
+		if err != nil {
+			return 0, err
+		}
+		count += sort.Search(len(seg.entries), func(k int) bool { return seg.entries[k].placeTsNano >= cut })
+		return count, nil
+	}
+	return count, nil
+}
+
 func (c *compactDiskIndex) entriesBefore(cut int64) ([]diskEntry, error) {
 	var sel []diskEntry
 	if !c.segmented {
@@ -1706,7 +1727,58 @@ func (c *compactDiskIndex) pinnedEntriesWithIdx() ([]indexedDiskEntry, error) {
 	return sel, err
 }
 
+func (c *compactDiskIndex) pinnedEntriesForKindsWithIdx(allow func(models.Kind) bool, limit int) ([]indexedDiskEntry, bool, error) {
+	if allow == nil {
+		return nil, false, nil
+	}
+	allowedIDs := make(map[uint16]struct{}, len(c.kinds))
+	for i, k := range c.kinds {
+		if allow(k) {
+			allowedIDs[uint16(i)] = struct{}{}
+		}
+	}
+	if len(allowedIDs) == 0 {
+		return nil, false, nil
+	}
+	var sel []indexedDiskEntry
+	overflow := false
+	err := c.rangeEntriesWithIdx(func(g int, name string, ce compactEntry, de diskEntry) bool {
+		if ce.flags&compactFlagPinned == 0 {
+			return true
+		}
+		if _, ok := allowedIDs[ce.kindID]; !ok {
+			return true
+		}
+		if limit > 0 && len(sel) >= limit {
+			overflow = true
+			return false
+		}
+		sel = append(sel, indexedDiskEntry{globalIdx: g, name: name, ce: ce, de: de})
+		return true
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if overflow {
+		return nil, true, nil
+	}
+	return sel, false, nil
+}
+
+func (c *compactDiskIndex) kindsPresent() []models.Kind {
+	if len(c.kinds) == 0 {
+		return nil
+	}
+	out := make([]models.Kind, len(c.kinds))
+	copy(out, c.kinds)
+	return out
+}
+
 func (c *compactDiskIndex) kindEntriesWithIdx(kind models.Kind) ([]indexedDiskEntry, error) {
+	return c.kindEntriesMatchingWithIdx(kind, nil)
+}
+
+func (c *compactDiskIndex) kindEntriesMatchingWithIdx(kind models.Kind, keep func(globalIdx int, name string, placeTsNano int64) bool) ([]indexedDiskEntry, error) {
 	kindID, ok := c.kindIDOf(kind)
 	if !ok {
 		return nil, nil
@@ -1714,7 +1786,9 @@ func (c *compactDiskIndex) kindEntriesWithIdx(kind models.Kind) ([]indexedDiskEn
 	var sel []indexedDiskEntry
 	err := c.rangeEntriesWithIdx(func(g int, name string, ce compactEntry, de diskEntry) bool {
 		if ce.kindID == kindID {
-			sel = append(sel, indexedDiskEntry{globalIdx: g, name: name, ce: ce, de: de})
+			if keep == nil || keep(g, name, de.placeTsNano) {
+				sel = append(sel, indexedDiskEntry{globalIdx: g, name: name, ce: ce, de: de})
+			}
 		}
 		return true
 	})

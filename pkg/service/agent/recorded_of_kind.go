@@ -7,6 +7,7 @@ import (
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -33,11 +34,20 @@ func (a *Agent) readKindFromDisk() {
 	if rkr, ok := a.Proxy.(coreAgent.RecordedOfKindRequestsOnlySetter); ok {
 		_ = rkr.SetRecordedOfKindRequestsOnly(a.diskRecordedOfKindRequestsOnly())
 	}
+	type recordedOfKindPinnedSetter interface {
+		SetRecordedOfKindPinned(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)) error
+	}
+	if rkp, ok := a.Proxy.(recordedOfKindPinnedSetter); ok {
+		_ = rkp.SetRecordedOfKindPinned(a.diskRecordedOfKindPinned())
+	}
 	if ra, ok := a.Proxy.(coreAgent.RecordedAllSetter); ok {
 		_ = ra.SetRecordedAll(a.allRecordedForOriginIndex())
 	}
 	if rar, ok := a.Proxy.(coreAgent.RecordedAllRequestsOnlySetter); ok {
 		_ = rar.SetRecordedAllRequestsOnly(a.allRecordedRequestsOnly())
+	}
+	if po, ok := a.Proxy.(coreAgent.PrebuiltOriginIndexSetter); ok {
+		_ = po.SetPrebuiltOriginIndex(a.prebuiltOriginIndex())
 	}
 	if cs, ok := a.Proxy.(coreAgent.ColdCacheSourceSetter); ok {
 		_ = cs.SetColdCacheSource(a.coldCacheSource())
@@ -101,6 +111,36 @@ func (a *Agent) propagateStatedKinds() {
 	}
 	if len(stated) > 0 {
 		_ = sk.NoteStatedKinds(stated)
+	}
+}
+
+// prebuiltOriginIndex returns the frozen set-wide origin index pre-built while
+// recordings passed decoded through ingest. Returns nil when no pre-built
+// index exists for the current storage so callers fall back cleanly to
+// RangeAllRecordedSetRequestsOnly.
+func (a *Agent) prebuiltOriginIndex() func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState) {
+	v, ok := a.clientMocks.Load(uint64(0))
+	if !ok {
+		return nil
+	}
+	storage, _ := v.(*ClientMockStorage)
+	if storage == nil {
+		return nil
+	}
+	storage.mu.RLock()
+	snap := storage.originIdx
+	storage.mu.RUnlock()
+	if snap == nil {
+		return nil
+	}
+	return func() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState) {
+		if !snap.Ready() || snap.Incomplete() {
+			if snap != nil && snap.BudgetExceeded() {
+				return snap, integrations.PrebuiltOriginIndexIncomplete
+			}
+			return nil, integrations.PrebuiltOriginIndexIncomplete
+		}
+		return snap, integrations.PrebuiltOriginIndexReady
 	}
 }
 

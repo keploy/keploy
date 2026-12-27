@@ -58,6 +58,65 @@ func (m *MockManager) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, 
 	return m.rangeRecordedSet(kind, visit, true)
 }
 
+// RangeRecordedSetPinned implements integrations.RecordedSetPinnedRanger:
+// visits every resident mock of kind followed by every on-disk mock of kind
+// marked pinned by WindowKeyExtractor, skipping off-heap key-paged records.
+func (m *MockManager) RangeRecordedSetPinned(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(m) {
+		return false, nil
+	}
+	return m.rangeRecordedSetPinned(kind, visit)
+}
+
+func (m *MockManager) rangeRecordedSetPinned(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if m.closed.Load() || !diskListsKind(kind) {
+		return false, nil
+	}
+	m.swapMu.RLock()
+	m.exact.ofKind.mu.Lock()
+	src := m.exact.ofKind.pinnedStaged
+	m.exact.ofKind.mu.Unlock()
+	var staged []*models.Mock
+	if src != nil {
+		staged = m.stagedOfKind(kind)
+	}
+	m.swapMu.RUnlock()
+	if src == nil {
+		return false, nil
+	}
+	type item struct {
+		name string
+		load func() (*models.Mock, error)
+	}
+	seen := make(map[string]bool, len(staged))
+	for _, mk := range staged {
+		seen[mk.Name] = true
+	}
+	var diskItems []item
+	usedIdx, err := src(kind, func(name string, load func() (*models.Mock, error)) bool {
+		if seen[name] {
+			return true
+		}
+		seen[name] = true
+		diskItems = append(diskItems, item{name: name, load: load})
+		return true
+	})
+	if err != nil || !usedIdx {
+		return false, err
+	}
+	for _, mk := range staged {
+		if !visit(mk.Name, func() (*models.Mock, error) { return mk, nil }) {
+			return true, nil
+		}
+	}
+	for _, it := range diskItems {
+		if !visit(it.name, it.load) {
+			return true, nil
+		}
+	}
+	return true, nil
+}
+
 func (m *MockManager) rangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
 	if m.closed.Load() || !diskListsKind(kind) {
 		return false, nil
@@ -139,6 +198,25 @@ func (m *MockManager) rangeAllRecordedSet(visit func(name string, load func() (*
 	}
 	err := src(visit)
 	return err == nil, err
+}
+
+// PrebuiltOriginIndex implements integrations.PrebuiltOriginIndexProvider,
+// returning the frozen set-wide origin index staged with the current set (if
+// any). Returns PrebuiltOriginIndexIncomplete once closed, or
+// PrebuiltOriginIndexAbsent when no pre-built index was staged.
+func (m *MockManager) PrebuiltOriginIndex() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState) {
+	if m == nil || m.closed.Load() {
+		return nil, integrations.PrebuiltOriginIndexIncomplete
+	}
+	m.swapMu.RLock()
+	m.exact.ofKind.mu.Lock()
+	src := m.exact.ofKind.originStaged
+	m.exact.ofKind.mu.Unlock()
+	m.swapMu.RUnlock()
+	if src == nil {
+		return nil, integrations.PrebuiltOriginIndexAbsent
+	}
+	return src()
 }
 
 // SetInboundOrigin atomically installs the frozen inbound origin index for the
@@ -263,6 +341,30 @@ func (h *heldScope) RangeRecordedSetRequestsOnly(self integrations.MockMemDb, ki
 	return h.rangeRecordedSet(kind, visit, true)
 }
 
+func (h *heldScope) RangeRecordedSetPinned(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(h) {
+		return false, nil
+	}
+	type seen struct {
+		name string
+		load func() (*models.Mock, error)
+	}
+	var all []seen
+	whole, err := h.rangeRecordedSetPinned(kind, func(name string, load func() (*models.Mock, error)) bool {
+		all = append(all, seen{name, load})
+		return true
+	})
+	if !whole || h.moved() {
+		return false, err
+	}
+	for _, s := range all {
+		if !visit(s.name, s.load) {
+			break
+		}
+	}
+	return true, nil
+}
+
 func (h *heldScope) rangeRecordedSet(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool) (bool, error) {
 	type seen struct {
 		name string
@@ -312,6 +414,19 @@ func (h *heldScope) rangeAllRecordedSet(visit func(name string, load func() (*mo
 		return false, err
 	}
 	return true, nil
+}
+
+// PrebuiltOriginIndex forwards to MockManager while h's staging epoch has not
+// moved; returns PrebuiltOriginIndexIncomplete (fail-closed) once moved.
+func (h *heldScope) PrebuiltOriginIndex() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState) {
+	if h == nil || h.MockManager == nil || h.moved() {
+		return nil, integrations.PrebuiltOriginIndexIncomplete
+	}
+	snap, state := h.MockManager.PrebuiltOriginIndex()
+	if h.moved() {
+		return nil, integrations.PrebuiltOriginIndexIncomplete
+	}
+	return snap, state
 }
 
 // StagingEpoch returns h's pinned staging epoch while unchanged, 0 once
@@ -398,6 +513,13 @@ func (s *scopedMockDb) RangeRecordedSetRequestsOnly(self integrations.MockMemDb,
 	return integrations.RangeRecordedSetRequestsOnly(s.MockMemDb, kind, visit)
 }
 
+func (s *scopedMockDb) RangeRecordedSetPinned(self integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if self != nil && self != integrations.MockMemDb(s) {
+		return false, nil
+	}
+	return integrations.RangeRecordedSetPinned(s.MockMemDb, kind, visit)
+}
+
 func (s *scopedMockDb) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	return integrations.RangeAllRecordedSet(s.MockMemDb, visit)
 }
@@ -407,6 +529,13 @@ func (s *scopedMockDb) RangeAllRecordedSetRequestsOnly(self integrations.MockMem
 		return integrations.RangeAllRecordedSet(self, visit)
 	}
 	return integrations.RangeAllRecordedSetRequestsOnly(s.MockMemDb, visit)
+}
+
+func (s *scopedMockDb) PrebuiltOriginIndex() (*integrations.OriginIndexSnapshot, integrations.PrebuiltOriginIndexState) {
+	if p, ok := s.MockMemDb.(integrations.PrebuiltOriginIndexProvider); ok {
+		return p.PrebuiltOriginIndex()
+	}
+	return nil, integrations.PrebuiltOriginIndexAbsent
 }
 
 func (s *scopedMockDb) RecordedSetGen() uint64 {
@@ -438,6 +567,9 @@ var (
 	_ integrations.AllRecordedSetRanger         = (*MockManager)(nil)
 	_ integrations.AllRecordedSetRanger         = (*heldScope)(nil)
 	_ integrations.AllRecordedSetRanger         = (*scopedMockDb)(nil)
+	_ integrations.PrebuiltOriginIndexProvider  = (*MockManager)(nil)
+	_ integrations.PrebuiltOriginIndexProvider  = (*heldScope)(nil)
+	_ integrations.PrebuiltOriginIndexProvider  = (*scopedMockDb)(nil)
 	_ integrations.StagingEpochReader           = (*MockManager)(nil)
 	_ integrations.StagingEpochReader           = (*heldScope)(nil)
 	_ integrations.StagingEpochReader           = (*scopedMockDb)(nil)
