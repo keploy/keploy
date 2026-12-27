@@ -376,6 +376,102 @@ func TestAnswersEqualApartFromTimes_AllFormats(t *testing.T) {
 	if mocksAnswerEqualApartFromTimes(mSkipA, mSkipB) {
 		t.Fatal("BodySkipped HTTP responses must not be treated as no-data")
 	}
+
+	// 10. INBOX 09:32 #3: real time.Time, []byte, numbers, and Postgres
+	// timestamptz with +00 offset (both raw []byte and base64-encoded in JSON).
+	if !ValuesEqualApartFromTimes(tA, tA, tB, tB) {
+		t.Fatal("real time.Time values matching recordedAt/now must be equal apart from times")
+	}
+	oldA := time.Date(1990, 5, 1, 0, 0, 0, 0, time.UTC)
+	oldB := time.Date(1992, 8, 15, 0, 0, 0, 0, time.UTC)
+	if ValuesEqualApartFromTimes(oldA, tA, oldB, tB) {
+		t.Fatal("historical time.Time values far from recordedAt must carry data")
+	}
+	pgBytesA := []byte("2026-12-27 10:00:18.123456+00")
+	pgBytesB := []byte("2026-12-27 10:00:32.654321+00")
+	if !ValuesEqualApartFromTimes(pgBytesA, tA, pgBytesB, tB) {
+		t.Fatal("[]byte Postgres timestamptz +00 values must be equal apart from times")
+	}
+	if ValuesEqualApartFromTimes([]byte("101"), tA, []byte("102"), tB) {
+		t.Fatal("[]byte non-timestamp IDs must carry data")
+	}
+	// Real PostgresV3 RETURNING rows with distinct InvocationID (request-side,
+	// ignored), real time.Time, and []byte timestamptz +00 offset -> equal
+	// apart from times (heartbeat); adding a differing RETURNING id -> data!
+	makePGMock := func(name, invID string, at time.Time, row models.PostgresV3Cells, cols []models.PostgresV3ColumnDescriptor) *models.Mock {
+		return &models.Mock{
+			Kind: models.PostgresV3,
+			Name: name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+				PostgresV3: &models.PostgresV3Spec{
+					Type: "query",
+					Query: &models.PostgresV3QuerySpec{
+						InvocationID: invID,
+						Response: &models.PostgresV3Response{
+							RowDescription:  cols,
+							Rows:            []models.PostgresV3Cells{row},
+							CommandComplete: "INSERT 0 1",
+						},
+					},
+				},
+			},
+		}
+	}
+	hbCols := []models.PostgresV3ColumnDescriptor{
+		{Name: "updated_at", TypeOID: 1184},
+		{Name: "raw_ts", TypeOID: 1184},
+		{Name: "epoch_ms", TypeOID: 20},
+	}
+	pgMockA := makePGMock("pg-hb-1", "0:1", tA, models.PostgresV3Cells{
+		{Value: tA},
+		{Value: pgBytesA},
+		{Value: tA.UnixMilli()},
+	}, hbCols)
+	pgMockB := makePGMock("pg-hb-2", "0:2", tB, models.PostgresV3Cells{
+		{Value: tB},
+		{Value: pgBytesB},
+		{Value: tB.UnixMilli()},
+	}, hbCols)
+	if !mocksAnswerEqualApartFromTimes(pgMockA, pgMockB) {
+		t.Fatal("PostgresV3 RETURNING time.Time + []byte(+00) + epoch_ms must be equal apart from times")
+	}
+	idCols := []models.PostgresV3ColumnDescriptor{
+		{Name: "id", TypeOID: 20},
+		{Name: "updated_at", TypeOID: 1184},
+	}
+	pgDataA := makePGMock("pg-id-1", "0:3", tA, models.PostgresV3Cells{
+		{Value: int64(101)},
+		{Value: tA},
+	}, idCols)
+	pgDataB := makePGMock("pg-id-2", "0:4", tB, models.PostgresV3Cells{
+		{Value: int64(102)},
+		{Value: tB},
+	}, idCols)
+	if mocksAnswerEqualApartFromTimes(pgDataA, pgDataB) {
+		t.Fatal("PostgresV3 RETURNING id 101 vs 102 must carry data")
+	}
+	// JSON containing base64-encoded []byte (as json.Marshal produces for
+	// structs with []byte fields).
+	b64A := fmt.Sprintf(`{"ts":%q}`, "MjAyNi0xMi0yNyAxMDowMDoxOC4xMjM0NTYrMDA=")
+	b64B := fmt.Sprintf(`{"ts":%q}`, "MjAyNi0xMi0yNyAxMDowMDozMi42NTQzMjErMDA=")
+	if !AnswersEqualApartFromTimes([]byte(b64A), tA, []byte(b64B), tB) {
+		t.Fatal("base64-encoded []byte Postgres timestamptz +00 in JSON must be equal apart from times")
+	}
+	// Numeric epoch timestamps vs numeric IDs.
+	if !ValuesEqualApartFromTimes(tA.Unix(), tA, tB.Unix(), tB) {
+		t.Fatal("int64 Unix epoch seconds must be equal apart from times")
+	}
+	if !ValuesEqualApartFromTimes(tA.UnixMilli(), tA, tB.UnixMilli(), tB) {
+		t.Fatal("int64 Unix epoch millis must be equal apart from times")
+	}
+	if ValuesEqualApartFromTimes(int64(101), tA, int64(102), tB) {
+		t.Fatal("int64 business IDs 101 vs 102 must carry data")
+	}
+	if ValuesEqualApartFromTimes(float64(10.5), tA, float64(20.5), tB) {
+		t.Fatal("float64 business numbers must carry data")
+	}
 }
 
 func TestDecideOutsideChangedCall_FullPauseAndTickOffRules(t *testing.T) {
@@ -603,7 +699,7 @@ func TestDecideOutsideChangedCall_HeartbeatSingleAndMySQLOverride(t *testing.T) 
 	}
 
 	// 5. Shape recorded ONLY at start-up (Pause 0) and asked between tests
-	// (Pause 1, e.g. HTTP/1.1): NEVER answered from start-up — refused every
+	// (Pause 1, e.g. HTTP/1.1): NEVER answered from start-up -- refused every
 	// time (ticks off start-up recordings for changed calls only, then AllUsed).
 	st1 := makeHTTPMock("http-boot-1", base.Add(2*time.Second), 201, nil, `{"id":1}`)
 	st2 := makeHTTPMock("http-boot-2", base.Add(4*time.Second), 201, nil, `{"id":2}`)

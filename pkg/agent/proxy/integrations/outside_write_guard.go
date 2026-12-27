@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -934,20 +935,190 @@ func stringValuesEqualApartFromTimes(field, a string, tA time.Time, b string, tB
 	if isClockTimestampDiff(field, a, tA, b, tB) {
 		return true
 	}
+	if decA, okA := decodePrintableBase64(a); okA {
+		if decB, okB := decodePrintableBase64(b); okB {
+			if AnswersEqualApartFromTimes(decA, tA, decB, tB) {
+				return true
+			}
+		}
+	}
 	return textEqualApartFromTimes(a, tA, b, tB)
+}
+
+// decodePrintableBase64 decodes s when it is canonical standard base64 of
+// non-empty printable UTF-8 bytes (for example JSON-marshaled Go []byte column
+// values such as Postgres DataRow timestamptz payloads).
+func decodePrintableBase64(s string) ([]byte, bool) {
+	if len(s) < 8 || len(s)%4 != 0 || len(s) > maxAnswerCompareBytes {
+		return nil, false
+	}
+	dec, err := base64.StdEncoding.DecodeString(s)
+	if err != nil || len(dec) == 0 || !utf8.Valid(dec) || hasBinaryControlByte(dec) {
+		return nil, false
+	}
+	if base64.StdEncoding.EncodeToString(dec) != s {
+		return nil, false
+	}
+	return dec, true
+}
+
+// ValuesEqualApartFromTimes compares two structured protocol answer values a
+// (recorded at tA) and b (recorded at tB) ignoring wall-clock timestamps.
+// Handles time.Time / *time.Time, []byte, signed/unsigned/float/json.Number
+// numeric epochs, strings (including Postgres timestamptz +00 offsets and
+// base64-encoded []byte values), booleans, slices, and maps.
+func ValuesEqualApartFromTimes(a any, tA time.Time, b any, tB time.Time) bool {
+	return typedValuesEqualApartFromTimes("", a, tA, b, tB)
+}
+
+func typedValuesEqualApartFromTimes(field string, a any, tA time.Time, b any, tB time.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if ta, okA := unwrapTimeValue(a); okA {
+		if tb, okB := unwrapTimeValue(b); okB {
+			if ta.Equal(tb) {
+				return true
+			}
+			return isClockTimestampDiff(field, ta.Format(time.RFC3339Nano), tA, tb.Format(time.RFC3339Nano), tB)
+		}
+		return false
+	}
+	if ba, okA := a.([]byte); okA {
+		bb, okB := b.([]byte)
+		if !okB {
+			return false
+		}
+		return AnswersEqualApartFromTimes(ba, tA, bb, tB)
+	}
+	if na, okA := formatNumericValue(a); okA {
+		nb, okB := formatNumericValue(b)
+		if !okB {
+			return false
+		}
+		if na == nb {
+			return true
+		}
+		return isClockTimestampDiff(field, na, tA, nb, tB)
+	}
+	switch va := a.(type) {
+	case bool:
+		vb, ok := b.(bool)
+		return ok && va == vb
+	case string:
+		vb, ok := b.(string)
+		if !ok {
+			return false
+		}
+		return stringValuesEqualApartFromTimes(field, va, tA, vb, tB)
+	case []any:
+		vb, ok := b.([]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for i := range va {
+			if !typedValuesEqualApartFromTimes(field, va[i], tA, vb[i], tB) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		vb, ok := b.(map[string]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for k, aval := range va {
+			bval, exists := vb[k]
+			if !exists {
+				return false
+			}
+			if !typedValuesEqualApartFromTimes(k, aval, tA, bval, tB) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func unwrapTimeValue(v any) (time.Time, bool) {
+	switch t := v.(type) {
+	case time.Time:
+		return t, true
+	case *time.Time:
+		if t == nil {
+			return time.Time{}, false
+		}
+		return *t, true
+	default:
+		return time.Time{}, false
+	}
+}
+
+func formatNumericValue(v any) (string, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		return n.String(), true
+	case int:
+		return strconv.FormatInt(int64(n), 10), true
+	case int8:
+		return strconv.FormatInt(int64(n), 10), true
+	case int16:
+		return strconv.FormatInt(int64(n), 10), true
+	case int32:
+		return strconv.FormatInt(int64(n), 10), true
+	case int64:
+		return strconv.FormatInt(n, 10), true
+	case uint:
+		return strconv.FormatUint(uint64(n), 10), true
+	case uint8:
+		return strconv.FormatUint(uint64(n), 10), true
+	case uint16:
+		return strconv.FormatUint(uint64(n), 10), true
+	case uint32:
+		return strconv.FormatUint(uint64(n), 10), true
+	case uint64:
+		return strconv.FormatUint(n, 10), true
+	case float32:
+		return strconv.FormatFloat(float64(n), 'f', -1, 32), true
+	case float64:
+		return strconv.FormatFloat(n, 'f', -1, 64), true
+	default:
+		return "", false
+	}
+}
+
+// normalizeShortTZOffset turns Postgres-style two-digit timezone offsets
+// (for example "2026-12-27 10:00:18.123456+00" or "-05") into RFC3339-compatible
+// "+00:00" / "-05:00" so dynamicval.MatchTimestamp recognizes them.
+func normalizeShortTZOffset(s string) string {
+	n := len(s)
+	if n < 22 || n > 40 {
+		return s
+	}
+	if (s[n-3] == '+' || s[n-3] == '-') &&
+		s[n-2] >= '0' && s[n-2] <= '9' &&
+		s[n-1] >= '0' && s[n-1] <= '9' &&
+		s[4] == '-' && s[7] == '-' && (s[10] == ' ' || s[10] == 'T') &&
+		s[13] == ':' && s[16] == ':' {
+		return s + ":00"
+	}
+	return s
 }
 
 func isClockTimestampDiff(field, a string, tA time.Time, b string, tB time.Time) bool {
 	if a == b || a == "" || b == "" {
 		return false
 	}
+	na, nb := normalizeShortTZOffset(a), normalizeShortTZOffset(b)
 	if !tA.IsZero() && !tB.IsZero() {
 		opts := dynamicval.Options{
 			RecordedAt: tA,
 			Now:        tB,
 			FieldName:  field,
 		}
-		if dynamicval.MatchTimestamp(a, b, opts) {
+		if dynamicval.MatchTimestamp(na, nb, opts) {
 			return true
 		}
 		// MatchTimestamp compares replay >= recorded; check reversed order in
@@ -957,11 +1128,11 @@ func isClockTimestampDiff(field, a string, tA time.Time, b string, tB time.Time)
 			Now:        tA,
 			FieldName:  field,
 		}
-		if dynamicval.MatchTimestamp(b, a, rev) {
+		if dynamicval.MatchTimestamp(nb, na, rev) {
 			return true
 		}
-		if dynamicval.SameClockDistanceAcrossZones(a, tA, b, tB) ||
-			dynamicval.SameClockDistanceAcrossZones(b, tB, a, tA) {
+		if dynamicval.SameClockDistanceAcrossZones(na, tA, nb, tB) ||
+			dynamicval.SameClockDistanceAcrossZones(nb, tB, na, tA) {
 			return true
 		}
 		return false
@@ -969,7 +1140,7 @@ func isClockTimestampDiff(field, a string, tA time.Time, b string, tB time.Time)
 	// Without mock timestamps, accept only explicit formatted date-time
 	// layouts (never bare integers) so numeric IDs are never mistaken for
 	// timestamps.
-	return isExplicitFormattedTimestamp(a) && isExplicitFormattedTimestamp(b)
+	return isExplicitFormattedTimestamp(na) && isExplicitFormattedTimestamp(nb)
 }
 
 var explicitTimestampLayouts = []string{
@@ -980,7 +1151,11 @@ var explicitTimestampLayouts = []string{
 	time.RFC822,
 	time.RFC822Z,
 	"2006-01-02 15:04:05.999999999Z07:00",
+	"2006-01-02 15:04:05.999999999-0700",
+	"2006-01-02 15:04:05.999999999-07",
 	"2006-01-02 15:04:05.999999999",
+	"2006-01-02 15:04:05-0700",
+	"2006-01-02 15:04:05-07",
 	"2006-01-02 15:04:05",
 	"2006-01-02T15:04:05.999999999",
 	"2006-01-02T15:04:05",
@@ -1105,13 +1280,93 @@ func mocksAnswerEqualApartFromTimes(a, b *models.Mock) bool {
 	if len(a.Spec.GenericResponses) > 0 || len(b.Spec.GenericResponses) > 0 {
 		return genericRespEqualApartFromTimes(a.Spec.GenericResponses, tA, b.Spec.GenericResponses, tB)
 	}
-	// Structured fallback for MySQL, Mongo, PostgresV3, PostgresV2, DNS.
+	// PostgresV3 (compare Response only, ignoring request-side InvocationID/BindValues).
+	if a.Spec.PostgresV3 != nil || b.Spec.PostgresV3 != nil {
+		return postgresV3EqualApartFromTimes(a.Spec.PostgresV3, tA, b.Spec.PostgresV3, tB)
+	}
+	// Structured fallback for MySQL, Mongo, PostgresV2, DNS.
 	ba, errA := marshalRemainingMockAnswer(a)
 	bb, errB := marshalRemainingMockAnswer(b)
 	if errA != nil || errB != nil {
 		return false
 	}
 	return AnswersEqualApartFromTimes(ba, tA, bb, tB)
+}
+
+func postgresV3EqualApartFromTimes(a *models.PostgresV3Spec, tA time.Time, b *models.PostgresV3Spec, tB time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Type != b.Type {
+		return false
+	}
+	if a.Query != nil || b.Query != nil {
+		if a.Query == nil || b.Query == nil {
+			return false
+		}
+		return postgresV3RespEqualApartFromTimes(a.Query.Response, tA, b.Query.Response, tB)
+	}
+	ba, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return AnswersEqualApartFromTimes(ba, tA, bb, tB)
+}
+
+func postgresV3RespEqualApartFromTimes(a *models.PostgresV3Response, tA time.Time, b *models.PostgresV3Response, tB time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.CommandComplete != b.CommandComplete {
+		return false
+	}
+	if (a.Error == nil) != (b.Error == nil) {
+		return false
+	}
+	if a.Error != nil {
+		ea, errA := json.Marshal(a.Error)
+		eb, errB := json.Marshal(b.Error)
+		if errA != nil || errB != nil || !AnswersEqualApartFromTimes(ea, tA, eb, tB) {
+			return false
+		}
+	}
+	if (a.CopyOut == nil) != (b.CopyOut == nil) || (a.CopyIn == nil) != (b.CopyIn == nil) {
+		return false
+	}
+	if a.CopyOut != nil {
+		ca, errA := json.Marshal(a.CopyOut)
+		cb, errB := json.Marshal(b.CopyOut)
+		if errA != nil || errB != nil || !AnswersEqualApartFromTimes(ca, tA, cb, tB) {
+			return false
+		}
+	}
+	if len(a.RowDescription) != len(b.RowDescription) {
+		return false
+	}
+	for i := range a.RowDescription {
+		if a.RowDescription[i].Name != b.RowDescription[i].Name || a.RowDescription[i].TypeOID != b.RowDescription[i].TypeOID {
+			return false
+		}
+	}
+	if len(a.Rows) != len(b.Rows) {
+		return false
+	}
+	for r := range a.Rows {
+		if len(a.Rows[r]) != len(b.Rows[r]) {
+			return false
+		}
+		for c := range a.Rows[r] {
+			colName := ""
+			if c < len(a.RowDescription) {
+				colName = a.RowDescription[c].Name
+			}
+			if !typedValuesEqualApartFromTimes(colName, a.Rows[r][c].Value, tA, b.Rows[r][c].Value, tB) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func httpHeadersEqualApartFromTimes(a map[string]string, tA time.Time, b map[string]string, tB time.Time) bool {
@@ -1246,7 +1501,6 @@ func genericRespEqualApartFromTimes(a []models.Payload, tA time.Time, b []models
 type remainingMockAnswer struct {
 	MySQL      any `json:"mysql,omitempty"`
 	Mongo      any `json:"mongo,omitempty"`
-	PostgresV3 any `json:"pgv3,omitempty"`
 	PostgresV2 any `json:"pgv2,omitempty"`
 	DNS        any `json:"dns,omitempty"`
 }
@@ -1258,9 +1512,6 @@ func marshalRemainingMockAnswer(m *models.Mock) ([]byte, error) {
 	}
 	if len(m.Spec.MongoResponses) > 0 {
 		w.Mongo = m.Spec.MongoResponses
-	}
-	if m.Spec.PostgresV3 != nil {
-		w.PostgresV3 = m.Spec.PostgresV3
 	}
 	if len(m.Spec.PostgresResponsesV2) > 0 {
 		w.PostgresV2 = m.Spec.PostgresResponsesV2
