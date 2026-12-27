@@ -338,6 +338,99 @@ func TestStrictHTTP_StartupLoginTokenRenewalInsideOpenTestAndGap(t *testing.T) {
 					t.Fatalf("opaque login with 2 recorded logins at route must refuse 502, got (%d, %q)", st2, b2)
 				}
 			})
+
+			t.Run("rotated_client_secret_two_scopes_two_clients_short_and_rotated_kid", func(t *testing.T) {
+				// Two scopes for one client at one token URL + rotated secret
+				// (both long and short <16-char CI secrets) inside an open test.
+				mGraph := makeDynHTTPMock("start-scope-graph", http.MethodPost, "auth.internal", "/oauth/token",
+					"application/x-www-form-urlencoded",
+					"grant_type=client_credentials&client_id=svc-a&client_secret=rec-secret-graph-11111111&scope=graph",
+					`{"access_token":"tok-graph"}`, t0.Add(-5*time.Second))
+				mVault := makeDynHTTPMock("start-scope-vault", http.MethodPost, "auth.internal", "/oauth/token",
+					"application/x-www-form-urlencoded",
+					"grant_type=client_credentials&client_id=svc-a&client_secret=rec-secret-vault-22222222&scope=vault",
+					`{"access_token":"tok-vault"}`, t0.Add(-4*time.Second))
+				mmScopes := setupMM(t, true, []*models.Mock{mGraph, mVault})
+				stG, bG := sendRawHTTPWithHeaders(t, h, mmScopes, http.MethodPost, "auth.internal", "/oauth/token",
+					"application/x-www-form-urlencoded",
+					"grant_type=client_credentials&client_id=svc-a&client_secret=ci-rotated-secret-9999999&scope=graph", nil)
+				if stG != http.StatusOK || !strings.Contains(bG, "tok-graph") {
+					t.Fatalf("two-scopes rotated secret (graph) want 200 tok-graph, got (%d, %q)", stG, bG)
+				}
+				stV, bV := sendRawHTTPWithHeaders(t, h, mmScopes, http.MethodPost, "auth.internal", "/oauth/token",
+					"application/x-www-form-urlencoded",
+					"grant_type=client_credentials&client_id=svc-a&client_secret=ci-sec-123&scope=vault", nil)
+				if stV != http.StatusOK || !strings.Contains(bV, "tok-vault") {
+					t.Fatalf("two-scopes short rotated secret (vault) want 200 tok-vault, got (%d, %q)", stV, bV)
+				}
+
+				// Two distinct clients at one token URL with rotated client_secret.
+				mCliA := makeDynHTTPMock("start-cli-a", http.MethodPost, "auth.internal", "/oauth/token",
+					"application/x-www-form-urlencoded",
+					"grant_type=client_credentials&client_id=svc-a&client_secret=rec-secret-a-11111111",
+					`{"access_token":"tok-cli-a"}`, t0.Add(-5*time.Second))
+				mCliB := makeDynHTTPMock("start-cli-b", http.MethodPost, "auth.internal", "/oauth/token",
+					"application/x-www-form-urlencoded",
+					"grant_type=client_credentials&client_id=svc-b&client_secret=rec-secret-b-22222222",
+					`{"access_token":"tok-cli-b"}`, t0.Add(-4*time.Second))
+				mmClients := setupMM(t, true, []*models.Mock{mCliA, mCliB})
+				stA, bA := sendRawHTTPWithHeaders(t, h, mmClients, http.MethodPost, "auth.internal", "/oauth/token",
+					"application/x-www-form-urlencoded",
+					"grant_type=client_credentials&client_id=svc-a&client_secret=ci-secret-a-99999999", nil)
+				if stA != http.StatusOK || !strings.Contains(bA, "tok-cli-a") {
+					t.Fatalf("two-clients rotated secret (svc-a) want 200 tok-cli-a, got (%d, %q)", stA, bA)
+				}
+				stB, bB := sendRawHTTPWithHeaders(t, h, mmClients, http.MethodPost, "auth.internal", "/oauth/token",
+					"application/x-www-form-urlencoded",
+					"grant_type=client_credentials&client_id=svc-b&client_secret=ci-secret-b-99999999", nil)
+				if stB != http.StatusOK || !strings.Contains(bB, "tok-cli-b") {
+					t.Fatalf("two-clients rotated secret (svc-b) want 200 tok-cli-b, got (%d, %q)", stB, bB)
+				}
+
+				// JWT renewal with rotated signing key kid + ephemeral sid/auth_time/at_hash.
+				makeJWTWithHdr := func(hdrMap, claims map[string]any, sig string) string {
+					hb, err := json.Marshal(hdrMap)
+					if err != nil {
+						t.Fatalf("marshal hdr: %v", err)
+					}
+					pb, err := json.Marshal(claims)
+					if err != nil {
+						t.Fatalf("marshal claims: %v", err)
+					}
+					return base64.RawURLEncoding.EncodeToString(hb) + "." +
+						base64.RawURLEncoding.EncodeToString(pb) + "." +
+						base64.RawURLEncoding.EncodeToString([]byte(sig))
+				}
+				kidRec := makeJWTWithHdr(
+					map[string]any{"alg": "RS256", "typ": "JWT", "kid": "kid-old"},
+					map[string]any{
+						"iss": "https://login.microsoftonline.com/t1/v2.0", "sub": "app-1",
+						"aud": "https://login.microsoftonline.com/t1/oauth2/v2.0/token",
+						"iat": 1700000000, "exp": 1700003600, "sid": "s1", "auth_time": 1700000000, "at_hash": "h1",
+					}, "sig-old")
+				kidLive := makeJWTWithHdr(
+					map[string]any{"alg": "RS256", "typ": "JWT", "kid": "kid-new"},
+					map[string]any{
+						"iss": "https://login.microsoftonline.com/t1/v2.0", "sub": "app-1",
+						"aud": "https://login.microsoftonline.com/t1/oauth2/v2.0/token",
+						"iat": 1700009000, "exp": 1700012600, "sid": "s2", "auth_time": 1700009000, "at_hash": "h2",
+					}, "sig-new")
+				mKid := makeDynHTTPMock("start-msal-kid", http.MethodPost, "login.microsoftonline.com", "/t1/oauth2/v2.0/token",
+					"application/x-www-form-urlencoded",
+					"grant_type=client_credentials&client_id=app-1&client_assertion="+kidRec,
+					`{"access_token":"tok-kid-ok"}`, t0.Add(-5*time.Second))
+				mmKid := setupMM(t, true, []*models.Mock{mKid})
+				beforeKid := countUncertainNotices(mmKid)
+				stK, bK := sendRawHTTPWithHeaders(t, h, mmKid, http.MethodPost, "login.microsoftonline.com", "/t1/oauth2/v2.0/token",
+					"application/x-www-form-urlencoded",
+					"grant_type=client_credentials&client_id=app-1&client_assertion="+kidLive, nil)
+				if stK != http.StatusOK || !strings.Contains(bK, "tok-kid-ok") {
+					t.Fatalf("rotated kid JWT renewal want 200 tok-kid-ok, got (%d, %q)", stK, bK)
+				}
+				if got := countUncertainNotices(mmKid) - beforeKid; got != 1 {
+					t.Fatalf("rotated kid JWT renewal want 1 notice, got %d", got)
+				}
+			})
 		})
 	}
 }

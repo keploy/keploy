@@ -624,7 +624,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 		if string(m.Spec.HTTPReq.Method) != input.method {
 			return false
 		}
-		if provenswitch.On() && !hasURLRedaction() && mockHasRedactedURLSlot(m) {
+		if (provenswitch.On() || hasURLRedaction()) && mockHasRedactedURLSlot(m) {
 			return false
 		}
 		// outside second look guard (c) + INBOX 12:59 (1): same path (modulo dated or
@@ -809,7 +809,7 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 	inGapFast := isOutsideCallInGap(mockDb) && !envrewrite.Active(ctx) &&
 		len(n.url) == 0 && n.body.Empty() &&
 		!requestHasClockDateOrTime(input) && !requestHasOutsideLoginOrEphemeralKey(input) &&
-		!bodyHasAppMintedIDToken(input.body)
+		!requestHasAppMintedIDToken(input)
 
 	var safeTier []*models.Mock
 	var testTier []*models.Mock
@@ -1144,7 +1144,7 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 		if string(m.Spec.HTTPReq.Method) != input.method {
 			return
 		}
-		if provenswitch.On() && !hasURLRedaction() && mockHasRedactedURLSlot(m) {
+		if (provenswitch.On() || hasURLRedaction()) && mockHasRedactedURLSlot(m) {
 			return
 		}
 		if m.Name != "" {

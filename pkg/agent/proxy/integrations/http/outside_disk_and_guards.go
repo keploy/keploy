@@ -166,7 +166,7 @@ func allowHTTPChangedDiffInPhase(
 	if cand.hasClockMismatch && isOutsideCallInGap(mockDb) && !markedNoise && !dataFreeWrite {
 		return false
 	}
-	if hasLoginTokenDiff(input, diffs) {
+	if !markedNoise && !allDiffsAreRotatedCredentialSecret(diffs) && hasLoginTokenDiff(input, diffs) {
 		return false
 	}
 
@@ -639,9 +639,37 @@ func isReadOnlyOrLookupHTTPInput(input *req) bool {
 	return false
 }
 
+func isHex32ID(tok string) bool {
+	if len(tok) != 32 {
+		return false
+	}
+	hasAlpha := false
+	hasDigit := false
+	for i := 0; i < 32; i++ {
+		c := tok[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			hasAlpha = true
+		default:
+			return false
+		}
+	}
+	return hasAlpha && hasDigit
+}
+
+func isAppMintedIDToken(tok string) bool {
+	n := len(tok)
+	if n != 36 && n != 32 && n != 24 && n != 26 {
+		return false
+	}
+	return dynamicval.IsUUID(tok) || dynamicval.IsObjectID(tok) || dynamicval.IsULID(tok) || isHex32ID(tok)
+}
+
 // bodyHasAppMintedIDToken reports in O(len(body)) whether body contains a
-// UUID, ObjectId, or ULID token so mutating-write gap fast-rejects skip only
-// plain non-UUID payloads.
+// UUID, ObjectId, ULID, or 32-hex token so fast-rejects skip only plain
+// non-ID payloads.
 func bodyHasAppMintedIDToken(body []byte) bool {
 	if len(body) < 24 {
 		return false
@@ -655,9 +683,8 @@ func bodyHasAppMintedIDToken(body []byte) bool {
 				end++
 			}
 			n := end - start
-			if n == 36 || n == 24 || n == 26 {
-				tok := string(body[start:end])
-				if dynamicval.IsUUID(tok) || dynamicval.IsObjectID(tok) || dynamicval.IsULID(tok) {
+			if n == 36 || n == 32 || n == 24 || n == 26 {
+				if isAppMintedIDToken(string(body[start:end])) {
 					return true
 				}
 			}
@@ -665,6 +692,49 @@ func bodyHasAppMintedIDToken(body []byte) bool {
 		}
 	}
 	return false
+}
+
+func queryHasAppMintedIDValue(rawQuery string) bool {
+	if len(rawQuery) < 24 {
+		return false
+	}
+	for rawQuery != "" {
+		part := rawQuery
+		if i := strings.IndexByte(rawQuery, '&'); i >= 0 {
+			part = rawQuery[:i]
+			rawQuery = rawQuery[i+1:]
+		} else {
+			rawQuery = ""
+		}
+		eq := strings.IndexByte(part, '=')
+		if eq < 0 {
+			continue
+		}
+		val := part[eq+1:]
+		if strings.IndexByte(val, '%') >= 0 {
+			if unesc, err := url.QueryUnescape(val); err == nil {
+				val = unesc
+			}
+		}
+		if isAppMintedIDToken(val) {
+			return true
+		}
+	}
+	return false
+}
+
+// requestHasAppMintedIDToken reports whether input carries a UUID, ObjectId,
+// ULID, or 32-hex ID in its URL path, query string, or body.
+func requestHasAppMintedIDToken(input *req) bool {
+	if input == nil {
+		return false
+	}
+	if input.url != nil {
+		if pathHasAppMintedIDSegment(input.url.Path) || queryHasAppMintedIDValue(input.url.RawQuery) {
+			return true
+		}
+	}
+	return bodyHasAppMintedIDToken(input.body)
 }
 
 func requestHasOutsideLoginOrEphemeralKey(input *req) bool {
@@ -872,12 +942,13 @@ func (h *HTTP) outsideDiffsAllowedWithPolicyAndPool(
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return false
 	}
-	// Fast-reject O(1) when only moved clocks are allowed (or when a mutating
-	// write carries no UUID/ObjectId/ULID token), no env rewrite or
-	// noise/masked/login/clock markers are present, and either the path/query
-	// or a flat plain-scalar JSON body already differs. Header noise maps only
-	// govern headers and can never excuse a differing path, query, or body.
-	fastRejectAllowed := clockOnly || !bodyHasAppMintedIDToken(input.body)
+	// Fast-reject O(1) when only moved clocks are allowed (or when the request
+	// carries no UUID/ObjectId/ULID/32-hex token in path, query, or body), no
+	// env rewrite or noise/masked/login/clock markers are present, and either
+	// the path/query or a flat plain-scalar JSON body already differs. Header
+	// noise maps only govern headers and can never excuse a differing path,
+	// query, or body.
+	fastRejectAllowed := clockOnly || !requestHasAppMintedIDToken(input)
 	if fastRejectAllowed && !envrewrite.Active(ctx) &&
 		len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 && !mockMayHaveMaskedURL(m) &&
 		len(n.url) == 0 && n.body.Empty() &&
@@ -1099,7 +1170,7 @@ func soleOutsideCandidateForSingleValue(mockDb integrations.MockMemDb, m *models
 // entity IDs (e.g. /own/2000000) return false.
 func pathHasAppMintedIDSegment(p string) bool {
 	for _, seg := range pathSegments(p) {
-		if dynamicval.IsUUID(seg) || dynamicval.IsObjectID(seg) || dynamicval.IsULID(seg) {
+		if isAppMintedIDToken(seg) {
 			return true
 		}
 	}
@@ -1150,7 +1221,7 @@ func outsideReadCannotMatchDifferentPath(ctx context.Context, mockDb integration
 	if envrewrite.Active(ctx) || len(urlNoise) > 0 || hasURLRedaction() {
 		return false
 	}
-	if requestHasClockDateOrTime(input) || pathHasAppMintedIDSegment(input.url.Path) {
+	if requestHasClockDateOrTime(input) || pathHasAppMintedIDSegment(input.url.Path) || queryHasAppMintedIDValue(input.url.RawQuery) {
 		return false
 	}
 	return true

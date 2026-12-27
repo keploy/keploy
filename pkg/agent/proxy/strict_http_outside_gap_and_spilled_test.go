@@ -1668,6 +1668,104 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 					}
 				}
 			})
+
+			// 20. App-made UUIDs in URL path and query: at app start (2 UUID
+			// paths, 1 already-used UUID path retry, 1 UUID in query) AND in
+			// post-test gaps for mutating writes (PUT /audit/_doc/<uuid> with
+			// flat non-UUID body, POST /events?id=<uuid>), tested with URL
+			// redaction hook both OFF and ON.
+			t.Run("app_made_uuid_in_url_path_and_query_startup_and_gap_write", func(t *testing.T) {
+				for _, redact := range []bool{false, true} {
+					name := "url_redact_off"
+					if redact {
+						name = "url_redact_on"
+					}
+					t.Run(name, func(t *testing.T) {
+						if redact {
+							httpint.SetURLRedaction(func(_ httpint.URLRedactionSite, _ string) (string, bool) {
+								return "", false
+							})
+							t.Cleanup(func() { httpint.SetURLRedaction(nil) })
+						} else {
+							httpint.SetURLRedaction(nil)
+						}
+
+						// A. App start: two GET /products/_doc/<uuid> recordings,
+						//    one already-used retry (3rd call), and one GET /products?id=<uuid>.
+						uRec1 := deterministicTestUUIDv4("es-rec", 601)
+						uRec2 := deterministicTestUUIDv4("es-rec", 602)
+						uRecQ := deterministicTestUUIDv4("es-rec", 603)
+						mDoc1 := makeDynHTTPMock("start-es-doc-1", http.MethodGet, "es.local", "/products/_doc/"+uRec1, "", "", `{"doc":"one"}`, t0.Add(-5*time.Second))
+						mDoc2 := makeDynHTTPMock("start-es-doc-2", http.MethodGet, "es.local", "/products/_doc/"+uRec2, "", "", `{"doc":"two"}`, t0.Add(-4*time.Second))
+						mQDoc := makeDynHTTPMock("start-es-qdoc", http.MethodGet, "es.local", "/products?id="+uRecQ, "", "", `{"qdoc":"ok"}`, t0.Add(-3*time.Second))
+						for _, m := range []*models.Mock{mDoc1, mDoc2, mQDoc} {
+							m.TestModeInfo.IsFiltered = false
+							m.TestModeInfo.Lifetime = models.LifetimeSession
+							m.TestModeInfo.LifetimeDerived = true
+							m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+						}
+						mmStart := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+						t.Cleanup(mmStart.Close)
+						mmStart.SetExactMatching(true)
+						mmStart.SeedStartupCutoff(t0)
+						mmStart.ResetForReplaySession()
+						mmStart.ArmSetFence()
+						startPool := []*models.Mock{mDoc1, mDoc2, mQDoc}
+						wireRecordedAllForTest(mmStart, startPool)
+						mmStart.SetMocksWithWindow(nil, startPool, models.BaseTime, t0.Add(10*time.Second))
+						mmStart.ServeExactPool(models.PoolKeyNone, []string{mDoc1.Name, mDoc2.Name, mQDoc.Name})
+
+						h := httpint.New(zap.NewNop())
+						for i := 0; i < 3; i++ {
+							liveU := deterministicTestUUIDv4("es-live", 700+i)
+							st, b := sendRawHTTPWithHeaders(t, h, mmStart, http.MethodGet, "es.local", "/products/_doc/"+liveU, "", "", nil)
+							if st != http.StatusOK || !strings.Contains(b, `"doc"`) {
+								t.Fatalf("startup GET /products/_doc/<uuid> call %d want 200, got (%d, %q)", i+1, st, b)
+							}
+						}
+						stQ, bQ := sendRawHTTPWithHeaders(t, h, mmStart, http.MethodGet, "es.local", "/products?id="+deterministicTestUUIDv4("es-live", 710), "", "", nil)
+						if stQ != http.StatusOK || !strings.Contains(bQ, `"qdoc":"ok"`) {
+							t.Fatalf("startup GET /products?id=<uuid> want 200, got (%d, %q)", stQ, bQ)
+						}
+
+						// B. Between tests (gap): PUT /audit/_doc/<new uuid> with flat
+						//    non-UUID body + POST /events?id=<new uuid> with flat body.
+						uPutRec := deterministicTestUUIDv4("es-gap-rec", 801)
+						uPostQRec := deterministicTestUUIDv4("es-gap-rec", 802)
+						mPut := makeDynHTTPMock("gap-put-uuid", http.MethodPut, "es.local", "/audit/_doc/"+uPutRec, "application/json", `{"status":"ok"}`, `{"result":"created"}`, t0.Add(2*time.Second))
+						mPostQ := makeDynHTTPMock("gap-post-quuid", http.MethodPost, "es.local", "/events?id="+uPostQRec, "application/json", `{"status":"busy"}`, `{"saved":"evt"}`, t0.Add(3*time.Second))
+						mOwn := makeDynHTTPMock("gap-own-1", http.MethodGet, "es.local", "/own/1", "", "", `{"own":1}`, t0.Add(500*time.Millisecond))
+						mOwn.TestModeInfo.IsFiltered = true
+						mOwn.TestModeInfo.Lifetime = models.LifetimePerTest
+						mOwn.TestModeInfo.LifetimeDerived = true
+						for _, m := range []*models.Mock{mPut, mPostQ} {
+							m.TestModeInfo.IsFiltered = false
+							m.TestModeInfo.Lifetime = models.LifetimePerTest
+							m.TestModeInfo.LifetimeDerived = true
+							m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+						}
+						mmGap := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+						t.Cleanup(mmGap.Close)
+						mmGap.SetExactMatching(true)
+						mmGap.ResetForReplaySession()
+						mmGap.ArmSetFence()
+						gapAll := []*models.Mock{mOwn, mPut, mPostQ}
+						wireRecordedAllForTest(mmGap, gapAll)
+						mmGap.SetMocksWithWindow([]*models.Mock{mOwn}, []*models.Mock{mPut, mPostQ}, models.BaseTime, t0.Add(10*time.Second))
+						mmGap.ServeExactTest("tc-url-uuid-1", []*models.Mock{mOwn})
+						mmGap.ServeExactPool(models.PoolKeyNone, []string{mPut.Name, mPostQ.Name})
+
+						stPut, bPut := sendRawHTTPWithHeaders(t, h, mmGap, http.MethodPut, "es.local", "/audit/_doc/"+deterministicTestUUIDv4("es-gap-live", 851), "application/json", `{"status":"ok"}`, nil)
+						if stPut != http.StatusOK || !strings.Contains(bPut, `"result":"created"`) {
+							t.Fatalf("gap PUT /audit/_doc/<uuid> want 200, got (%d, %q)", stPut, bPut)
+						}
+						stPQ, bPQ := sendRawHTTPWithHeaders(t, h, mmGap, http.MethodPost, "es.local", "/events?id="+deterministicTestUUIDv4("es-gap-live", 852), "application/json", `{"status":"busy"}`, nil)
+						if stPQ != http.StatusOK || !strings.Contains(bPQ, `"saved":"evt"`) {
+							t.Fatalf("gap POST /events?id=<uuid> want 200, got (%d, %q)", stPQ, bPQ)
+						}
+					})
+				}
+			})
 		})
 	}
 }

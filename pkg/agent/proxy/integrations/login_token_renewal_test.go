@@ -74,6 +74,21 @@ func TestEvalLoginTokenRenewal(t *testing.T) {
 		"aud": []string{"sts.alt.amazonaws.com"},
 		"iat": 1700010000,
 	}, "sig-wl-2")
+	hdrKid1 := map[string]any{"alg": "RS256", "typ": "JWT", "kid": "key-v1", "x5t": "thumb-1"}
+	hdrKid2 := map[string]any{"alg": "RS256", "typ": "JWT", "kid": "key-v2", "x5t": "thumb-2"}
+	hdrDiffAlg := map[string]any{"alg": "ES256", "typ": "JWT", "kid": "key-v2"}
+	recKidJWT := makeTestJWTForRenewal(t, hdrKid1, map[string]any{
+		"iss": "https://login.example", "sub": "svc-1", "aud": "https://api.example",
+		"iat": 1700000000, "exp": 1700003600, "sid": "sess-1", "auth_time": 1700000000, "at_hash": "hash-1",
+	}, "sig-k1")
+	liveKidJWT := makeTestJWTForRenewal(t, hdrKid2, map[string]any{
+		"iss": "https://login.example", "sub": "svc-1", "aud": "https://api.example",
+		"iat": 1700009000, "exp": 1700012600, "sid": "sess-2", "auth_time": 1700009000, "at_hash": "hash-2",
+	}, "sig-k2")
+	liveDiffAlgJWT := makeTestJWTForRenewal(t, hdrDiffAlg, map[string]any{
+		"iss": "https://login.example", "sub": "svc-1", "aud": "https://api.example",
+		"iat": 1700009000, "exp": 1700012600,
+	}, "sig-k3")
 
 	tests := []struct {
 		name string
@@ -84,6 +99,8 @@ func TestEvalLoginTokenRenewal(t *testing.T) {
 	}{
 		{"jwt_renewed_only_volatile_and_sig_sole", recJWT, renewedJWT, true, LoginTokenServeWithNotice},
 		{"jwt_renewed_only_volatile_and_sig_multi", recJWT, renewedJWT, false, LoginTokenServeWithNotice},
+		{"jwt_renewed_rotated_kid_and_ephemeral_claims", recKidJWT, liveKidJWT, false, LoginTokenServeWithNotice},
+		{"jwt_diff_alg_refused", recKidJWT, liveDiffAlgJWT, true, LoginTokenRefuse},
 		{"jwt_diff_sub_refused", recJWT, diffSubJWT, true, LoginTokenRefuse},
 		{"jwt_diff_iss_refused", recJWT, diffIssJWT, true, LoginTokenRefuse},
 		{"jwt_diff_aud_refused", recJWT, diffAudJWT, true, LoginTokenRefuse},

@@ -190,39 +190,49 @@ func decodeJSONObjectUseNumber(raw []byte) (map[string]any, bool) {
 
 func isLoginJWTVolatileClaim(claim string) bool {
 	switch claim {
-	case "iat", "exp", "nbf", "jti":
+	case "iat", "exp", "nbf", "jti", "sid", "auth_time", "at_hash":
 		return true
 	}
 	return false
 }
 
-func readableJWTsEqualExceptVolatile(recHdr, recPay, liveHdr, livePay map[string]any) bool {
-	rhb, err1 := json.Marshal(recHdr)
-	lhb, err2 := json.Marshal(liveHdr)
-	if err1 != nil || err2 != nil || string(rhb) != string(lhb) {
-		return false
+func isLoginJWTVolatileHeader(key string) bool {
+	switch key {
+	case "kid", "x5t", "x5t#S256":
+		return true
 	}
-	for k, rv := range recPay {
-		if isLoginJWTVolatileClaim(k) {
+	return false
+}
+
+func jsonMapsEqualExcept(a, b map[string]any, ignore func(string) bool) bool {
+	for k, av := range a {
+		if ignore(k) {
 			continue
 		}
-		lv, exists := livePay[k]
+		bv, exists := b[k]
 		if !exists {
 			return false
 		}
-		rb, e1 := json.Marshal(rv)
-		lb, e2 := json.Marshal(lv)
-		if e1 != nil || e2 != nil || string(rb) != string(lb) {
+		ab, e1 := json.Marshal(av)
+		bb, e2 := json.Marshal(bv)
+		if e1 != nil || e2 != nil || string(ab) != string(bb) {
 			return false
 		}
 	}
-	for k := range livePay {
-		if isLoginJWTVolatileClaim(k) {
+	for k := range b {
+		if ignore(k) {
 			continue
 		}
-		if _, exists := recPay[k]; !exists {
+		if _, exists := a[k]; !exists {
 			return false
 		}
 	}
 	return true
+}
+
+func readableJWTsEqualExceptVolatile(recHdr, recPay, liveHdr, livePay map[string]any) bool {
+	if !jsonMapsEqualExcept(recHdr, liveHdr, isLoginJWTVolatileHeader) {
+		return false
+	}
+	return jsonMapsEqualExcept(recPay, livePay, isLoginJWTVolatileClaim)
 }
