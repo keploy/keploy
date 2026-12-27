@@ -3501,6 +3501,29 @@ func (d *DiskMocks) WindowKeySummary(key string) (KeyCohortSummary, error) {
 	return d.compact.keyIndex.summary(key, true)
 }
 
+// RequestKeySummary returns the exact count and canonical [min, max] globalIdx
+// bounds for one (kind, key) request-key cohort in O(log bucket) time without
+// allocating a []uint32 index slice or decoding any mocks. Requires SetIndexBudget.
+func (d *DiskMocks) RequestKeySummary(kind models.Kind, key string) (KeyCohortSummary, error) {
+	if key == "" {
+		return KeyCohortSummary{}, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return KeyCohortSummary{}, fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact == nil || d.compact.keyIndex == nil {
+		return KeyCohortSummary{}, nil
+	}
+	if !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			return KeyCohortSummary{}, err
+		}
+	}
+	return d.compact.keyIndex.summary(diskKey(kind, key), false)
+}
+
 // LoadWindowKeyMocks decodes all mocks indexed under a window backstop key in
 // canonical sorted order. Requires SetIndexBudget.
 func (d *DiskMocks) LoadWindowKeyMocks(key string) ([]*models.Mock, error) {
