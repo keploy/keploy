@@ -111,15 +111,14 @@ func nbMock(name string, id int, lifetime models.Lifetime, meta map[string]strin
 	}
 }
 
-// TestMySQL_OutsideEqualWriteRepeatsInGap verifies that identical writes sent
-// outside tests answer once at startup (2nd at startup refused), repeat at
-// most once per gap after a test boundary, and d1, d1, d2 across startup and
-// a gap answers 1, 1, 2 without stealing d2's recording.
+// TestMySQL_OutsideEqualWriteRepeatsInGap verifies that identical plain-OK
+// session writes sent repeatedly outside tests keep repeating (like v3.13.23)
+// and d1, d1, d2 answers 1, 1, 2 without stealing d2's recording.
 func TestMySQL_OutsideEqualWriteRepeatsInGap(t *testing.T) {
 	ctx := context.Background()
 	recBase := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 
-	t.Run("constant_update_text_repeats_once_per_gap", func(t *testing.T) {
+	t.Run("constant_update_text_repeats_three_times", func(t *testing.T) {
 		const q = "UPDATE shedlock SET lock_until = UTC_TIMESTAMP(3) WHERE name = 'cleanup'"
 		m := nbMock("gap-upd", 1, models.LifetimeSession, map[string]string{"connID": "c1", "scope": "worker"}, recBase, nbQueryReq(q), nbOKResp("ok-cleanup", 0))
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -128,29 +127,12 @@ func TestMySQL_OutsideEqualWriteRepeatsInGap(t *testing.T) {
 		mm.SetMocksWithWindow(nil, []*models.Mock{m}, recBase.Add(10*time.Second), recBase.Add(20*time.Second))
 		mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(10 * time.Second), End: recBase.Add(20 * time.Second)}})
 		mm.ServeExactWorker([]string{m.Name})
-		mm.ServeExactPool("startup", []string{m.Name})
+		mm.ServeExactPool("gap-1", []string{m.Name})
 
-		// Startup: 1st answered, 2nd refused.
-		r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil)
-		if err != nil || !ok || r == nil || r.Payload != "ok-cleanup" {
-			t.Fatalf("startup call 1: want ok-cleanup, got ok=%v resp=%v err=%v miss=%s", ok, r, err, miss)
-		}
-		if r2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil); err2 != nil || ok2 || r2 != nil {
-			t.Fatalf("startup call 2: want refused, got ok=%v resp=%v err=%v", ok2, r2, err2)
-		}
-
-		// Gaps 1..2: 1st answered, 2nd in the same gap refused.
-		for gap := 1; gap <= 2; gap++ {
-			mm.ServeExactTest(fmt.Sprintf("T%d", gap), nil)
-			mm.ReleaseExactTest(fmt.Sprintf("T%d", gap), recBase.Add(time.Duration(10+gap)*time.Second))
-			mm.ServeExactPool(fmt.Sprintf("gap-%d", gap), []string{m.Name})
-
-			rg, okg, missg, errg := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil)
-			if errg != nil || !okg || rg == nil || rg.Payload != "ok-cleanup" {
-				t.Fatalf("gap %d call 1: want ok-cleanup, got ok=%v resp=%v err=%v miss=%s", gap, okg, rg, errg, missg)
-			}
-			if rg2, okg2, _, errg2 := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil); errg2 != nil || okg2 || rg2 != nil {
-				t.Fatalf("gap %d call 2: want refused (once per gap), got ok=%v resp=%v err=%v", gap, okg2, rg2, errg2)
+		for i := 1; i <= 3; i++ {
+			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nbQueryReq(q), mm, nil)
+			if err != nil || !ok || r == nil || r.Payload != "ok-cleanup" {
+				t.Fatalf("call %d: want ok-cleanup, got ok=%v resp=%v err=%v miss=%s", i, ok, r, err, miss)
 			}
 		}
 	})

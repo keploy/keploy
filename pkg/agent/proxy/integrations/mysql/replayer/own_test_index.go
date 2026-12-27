@@ -3659,6 +3659,7 @@ func (s *mysqlShapeNoiseState) armWhenRestaged(mockDb integrations.MockMemDb) {
 	s.mu.Unlock()
 	integrations.WhenRestaged(mockDb, mysqlShapeNoiseSlot{}, func() {
 		s.mu.Lock()
+		s.armed = false
 		s.built = false
 		s.builtKey = 0
 		s.shapeNoise = nil

@@ -1429,40 +1429,51 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 			}
 		}
 	}
-	startup, err := db.GetStartupMocks()
-	if err != nil {
-		return nil
-	}
-	scoped, err := db.GetSessionScopedMocks()
-	if err != nil {
-		return nil
-	}
 	var sess []*models.Mock
-	if len(startup) == 0 {
-		sess = scoped
-	} else if len(scoped) == 0 {
-		sess = startup
-	} else {
-		seen := make(map[*models.Mock]struct{}, len(startup))
-		sess = make([]*models.Mock, 0, len(startup)+len(scoped))
-		for _, m := range startup {
-			if m == nil {
-				continue
-			}
-			if _, dup := seen[m]; dup {
-				continue
-			}
-			seen[m] = struct{}{}
-			sess = append(sess, m)
+	if sr, ok := db.(integrations.SharedReads); ok {
+		var sok bool
+		_, sess, sok = sr.SharedMocks()
+		if !sok {
+			return nil
 		}
-		for _, m := range scoped {
-			if m == nil {
-				continue
+	} else {
+		if canCache {
+			return nil
+		}
+		startup, err := db.GetStartupMocks()
+		if err != nil {
+			return nil
+		}
+		scoped, err := db.GetSessionScopedMocks()
+		if err != nil {
+			return nil
+		}
+		if len(startup) == 0 {
+			sess = scoped
+		} else if len(scoped) == 0 {
+			sess = startup
+		} else {
+			seen := make(map[*models.Mock]struct{}, len(startup))
+			sess = make([]*models.Mock, 0, len(startup)+len(scoped))
+			for _, m := range startup {
+				if m == nil {
+					continue
+				}
+				if _, dup := seen[m]; dup {
+					continue
+				}
+				seen[m] = struct{}{}
+				sess = append(sess, m)
 			}
-			if _, dup := seen[m]; dup {
-				continue
+			for _, m := range scoped {
+				if m == nil {
+					continue
+				}
+				if _, dup := seen[m]; dup {
+					continue
+				}
+				sess = append(sess, m)
 			}
-			sess = append(sess, m)
 		}
 	}
 	if len(sess) < 16 {
@@ -2009,15 +2020,17 @@ const maxMySQLOutsideRefusalEntries = 2048
 type mysqlOutsideRefusalSlot struct{}
 
 type mysqlOutsideRefusalKey struct {
-	poolRev    uint64
-	setKey     uint64
-	stateEpoch uint64
-	atAppStart bool
-	inTx       bool
-	cmdKey     [32]byte
-	liveDB     string
-	liveUser   string
-	boundName  string
+	poolRev     uint64
+	setKey      uint64
+	stateEpoch  uint64
+	atAppStart  bool
+	inTx        bool
+	dbUnknown   bool
+	userUnknown bool
+	cmdKey      [32]byte
+	liveDB      string
+	liveUser    string
+	boundName   string
 }
 
 type mysqlOutsideRefusalCache struct {
@@ -2076,10 +2089,12 @@ func buildMySQLOutsideRefusalKey(
 	if !ok {
 		return mysqlOutsideRefusalKey{}, false
 	}
-	var inTx bool
+	var inTx, dbUnknown, userUnknown bool
 	var boundName string
 	if decodeCtx != nil {
 		inTx = decodeCtx.InTx
+		dbUnknown = decodeCtx.DatabaseUnknown
+		userUnknown = decodeCtx.UsernameUnknown
 		if decodeCtx.Bound != nil {
 			boundName = decodeCtx.Bound.Name
 		}
@@ -2089,15 +2104,17 @@ func buildMySQLOutsideRefusalKey(
 		return mysqlOutsideRefusalKey{}, false
 	}
 	return mysqlOutsideRefusalKey{
-		poolRev:    rev,
-		setKey:     setKey,
-		stateEpoch: c.stateEpoch.Load(),
-		atAppStart: atAppStart,
-		inTx:       inTx,
-		cmdKey:     cmdKey,
-		liveDB:     strings.ToLower(strings.TrimSpace(liveDB)),
-		liveUser:   liveUser,
-		boundName:  boundName,
+		poolRev:     rev,
+		setKey:      setKey,
+		stateEpoch:  c.stateEpoch.Load(),
+		atAppStart:  atAppStart,
+		inTx:        inTx,
+		dbUnknown:   dbUnknown,
+		userUnknown: userUnknown,
+		cmdKey:      cmdKey,
+		liveDB:      strings.ToLower(strings.TrimSpace(liveDB)),
+		liveUser:    liveUser,
+		boundName:   boundName,
 	}, true
 }
 

@@ -3296,7 +3296,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					isMySQLMockServedInReplay(mockDb, mock.Name) ||
 					mysqlStoreOutsideUsed(mockDb, mock.Name)) &&
 				models.ClassifyOutsideCall(mock) == models.OutsideCallWrite {
-				continue
+				if _, isPureOK := mysqlPureOKReceipt(mock); !isPureOK {
+					continue
+				}
 			}
 			if mock.HasSpilledResponse() {
 				var herr error
@@ -5762,6 +5764,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				// OK so the read is answered with its REAL recorded value rather
 				// than a bare OK.
 				if varName, isVarRead := parseSingleSystemVarRead(qp.Query); isVarRead {
+					if pool == nil {
+						if err := loadPool(); err != nil {
+							return nil, false, nil, err
+						}
+					}
 					if resp := buildSessionVarResponse(logger, pool, varName, decodeCtx); resp != nil {
 						logger.Debug("served system-variable read from recorded session probe",
 							zap.String("var", varName))
