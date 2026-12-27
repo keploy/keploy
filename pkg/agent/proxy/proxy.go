@@ -2389,11 +2389,14 @@ func (p *Proxy) replayUnrecordedSNIPortFallbackHasHTTP2Mock(port uint32) bool {
 // decideDualProtocolH2 picks the ALPN offer for a destination known to have
 // spoken both HTTP/2 and HTTP/1 in the test set (KNOWING, not SERVING):
 //   - when an open test directly owns recordings of this destination:
-//   - only HTTP/1 -> false (http/1.1, even if already answered, so retries stay on it),
-//   - only HTTP/2 -> true (h2),
+//   - only HTTP/1 -> false (http/1.1, even if already answered, so retries stay
+//     on it), unless a live HTTP/2 recording (shared or background) is still
+//     served in this view (HasMocksByKind(HTTP2) -> h2);
+//   - only HTTP/2 -> true (h2);
 //   - both        -> the protocol it still has unanswered (h2 if H2 is still
-//     unanswered, http/1.1 if only H1 is still unanswered,
-//     h2 if both are already answered);
+//     unanswered or HasMocksByKind(HTTP2) is true, http/1.1 if only H1 is
+//     still unanswered and no live HTTP/2 recording remains, h2 if both are
+//     already answered);
 //   - otherwise (app start, between tests, or an open test without this
 //     destination) -> true (h2), never downgraded by a background HTTP/1 mock.
 func decideDualProtocolH2(m *MockManager, matchH2, matchH1 func(*models.Mock) bool) bool {
@@ -2402,7 +2405,7 @@ func decideDualProtocolH2(m *MockManager, matchH2, matchH1 func(*models.Mock) bo
 	}
 	ownsH2, ownsH1, liveH2, liveH1 := m.OpenTestOwnedProtocols(matchH2, matchH1)
 	if ownsH1 && !ownsH2 {
-		return false
+		return m.HasMocksByKind(models.HTTP2, matchH2)
 	}
 	if ownsH2 && !ownsH1 {
 		return true
@@ -2412,7 +2415,7 @@ func decideDualProtocolH2(m *MockManager, matchH2, matchH1 func(*models.Mock) bo
 			return true
 		}
 		if liveH1 {
-			return false
+			return m.HasMocksByKind(models.HTTP2, matchH2)
 		}
 		return true
 	}
