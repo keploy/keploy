@@ -4069,6 +4069,7 @@ type recordingSource struct {
 	stagedDisk        AppStartDiskSource
 	stagedAllOnDisk   bool
 	resIdx            *appStartResidentCache
+	diskKeyCache      *appStartDiskKeyCache
 }
 
 func (r *recordingSource) pendingStagedLocked() RecordingSource {
@@ -8363,34 +8364,8 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 		// kind across startup, filtered, and unfiltered trees, excluding any
 		// held post-boot answer-placed mocks and any ahead recordings.
 		stTree := m.startupTree()
-		var stVals, filtVals, unfiltVals []*models.Mock
-		if stTree != nil {
-			stVals = m.treeValues(stTree, kind)
-		}
-		filtVals = m.treeValues(m.filteredTree(), kind)
-		unfiltVals = m.treeValues(m.unfilteredTree(), kind)
-		est := len(stVals) + len(filtVals) + len(unfiltVals)
-		var onlyTree *TreeDb
-		nonEmptyTrees := 0
-		if len(stVals) > 0 {
-			nonEmptyTrees++
-			onlyTree = stTree
-		}
-		if len(filtVals) > 0 {
-			nonEmptyTrees++
-			onlyTree = m.filteredTree()
-		}
-		if len(unfiltVals) > 0 {
-			nonEmptyTrees++
-			onlyTree = m.unfilteredTree()
-		}
-		var held map[string]struct{}
-		var seenName map[string]struct{}
-		if nonEmptyTrees > 1 || (onlyTree != nil && onlyTree.hasDuplicateNames()) {
-			seenName = make(map[string]struct{}, est)
-		}
-		var seenPtr map[*models.Mock]struct{}
-		pool = make([]*models.Mock, 0, est)
+		filtTree := m.filteredTree()
+		unfiltTree := m.unfilteredTree()
 		var startCutoff time.Time
 		var hasSessionCalls, hasStagedAtStaging, hasCarryOver, hasReusable bool
 		if v.startSchedule.Len() > 0 {
@@ -8400,11 +8375,59 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 			hasCarryOver = models.CarryOverRegistered()
 			hasReusable = len(v.reusableWorker) > 0 || len(v.reusableWorkerRules) > 0
 		}
+		var stVals, filtVals, unfiltVals []*models.Mock
+		preFiltered := !bootEarlyStopDisabled.Load()
+		if preFiltered {
+			rulesGen := models.MockRulesGeneration()
+			var reusableFn func(*models.Mock) bool
+			var reusableViewID uint64
+			if hasReusable {
+				reusableFn = v.isReusableWorkerMock
+				reusableViewID = v.viewID
+			}
+			if stTree != nil {
+				stVals = stTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, reusableViewID, reusableFn)
+			}
+			if filtTree != nil {
+				filtVals = filtTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, reusableViewID, reusableFn)
+			}
+			if unfiltTree != nil {
+				unfiltVals = unfiltTree.bootAppStartValues(kind, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver, rulesGen, reusableViewID, reusableFn)
+			}
+		} else {
+			if stTree != nil {
+				stVals = m.treeValues(stTree, kind)
+			}
+			filtVals = m.treeValues(filtTree, kind)
+			unfiltVals = m.treeValues(unfiltTree, kind)
+		}
+		est := len(stVals) + len(filtVals) + len(unfiltVals)
+		var onlyTree *TreeDb
+		nonEmptyTrees := 0
+		if len(stVals) > 0 {
+			nonEmptyTrees++
+			onlyTree = stTree
+		}
+		if len(filtVals) > 0 {
+			nonEmptyTrees++
+			onlyTree = filtTree
+		}
+		if len(unfiltVals) > 0 {
+			nonEmptyTrees++
+			onlyTree = unfiltTree
+		}
+		var held map[string]struct{}
+		var seenName map[string]struct{}
+		if nonEmptyTrees > 1 || (onlyTree != nil && onlyTree.hasDuplicateNames()) {
+			seenName = make(map[string]struct{}, est)
+		}
+		var seenPtr map[*models.Mock]struct{}
+		pool = make([]*models.Mock, 0, est)
 		appendBoot := func(mk *models.Mock, checkServes bool) {
 			if mk == nil || (kind != "" && mk.Kind != kind) {
 				return
 			}
-			if !startCutoff.IsZero() && (!hasReusable || !v.isReusableWorkerMock(mk)) &&
+			if !preFiltered && !startCutoff.IsZero() && (!hasReusable || !v.isReusableWorkerMock(mk)) &&
 				isLaterPauseAtCutoffFast(mk, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver) {
 				return
 			}

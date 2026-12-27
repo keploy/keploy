@@ -81,6 +81,161 @@ type treeSwapRec struct {
 	next *models.Mock
 }
 
+const maxTreeBootCache = 16
+
+type treeBootKey struct {
+	kind            models.Kind
+	hasCutoff       bool
+	startCutoffSec  int64
+	startCutoffNSec int32
+	rulesGen        uint64
+	reusableViewID  uint64
+}
+
+// bootEarlyStopDisabled is a test-only seam that disables the app-start
+// early-stop and per-tree boot slice cache so randomized parity tests can
+// verify bit-for-bit equality against a full tree scan.
+var bootEarlyStopDisabled atomic.Bool
+
+// bootEarlyStopHits and bootCacheHits count early-stopped builds and cached
+// hits for unit tests and benchmarks.
+var (
+	bootEarlyStopHits atomic.Uint64
+	bootCacheHits     atomic.Uint64
+)
+
+// bootAppStartValues returns the mocks of kind (or every kind for "") in db
+// that are not later-pause per-test data recordings at startCutoff, in exact
+// tree order. Both served and held (!db.serves) entries are returned so the
+// caller preserves identical held-name tracking.
+//
+// When db's entries are monotonic by ReqTimestampMock in tree order and free
+// of app-start exemptions (and no global/reusable exemption hooks are active),
+// the first build stops at the first entry at or after startCutoff instead of
+// walking the rest of the tree. Results are cached on db under db.mu (no store
+// hooks are invoked under lock) and invalidated on any store or delete.
+// Callers must treat the returned slice as read-only.
+func (db *TreeDb) bootAppStartValues(
+	kind models.Kind,
+	startCutoff time.Time,
+	hasSessionCalls, hasStagedAtStaging, hasCarryOver bool,
+	rulesGen uint64,
+	reusableViewID uint64,
+	isReusable func(*models.Mock) bool,
+) []*models.Mock {
+	if db == nil {
+		return nil
+	}
+	useCache := isReusable == nil || reusableViewID != 0
+	var key treeBootKey
+	if useCache {
+		key = treeBootKey{
+			kind:     kind,
+			rulesGen: rulesGen,
+		}
+		if !startCutoff.IsZero() {
+			key.hasCutoff = true
+			key.startCutoffSec = startCutoff.Unix()
+			key.startCutoffNSec = int32(startCutoff.Nanosecond())
+		}
+		if isReusable != nil {
+			key.reusableViewID = reusableViewID
+		}
+		db.mu.RLock()
+		if db.bootCache != nil && db.bootCacheDelGen == db.delGen {
+			if cached, ok := db.bootCache[key]; ok {
+				db.mu.RUnlock()
+				bootCacheHits.Add(1)
+				return cached
+			}
+		}
+		db.mu.RUnlock()
+	}
+
+	db.mu.RLock()
+	if useCache && db.bootCache != nil && db.bootCacheDelGen == db.delGen {
+		if cached, ok := db.bootCache[key]; ok {
+			db.mu.RUnlock()
+			bootCacheHits.Add(1)
+			return cached
+		}
+	}
+	canEarlyStop := !startCutoff.IsZero() &&
+		!db.bootOrderBroken &&
+		!db.bootHasExempt &&
+		db.bootMetaRulesGen == rulesGen &&
+		!hasSessionCalls &&
+		!hasStagedAtStaging &&
+		!hasCarryOver &&
+		isReusable == nil
+	snapGen := db.gen
+	snapDelGen := db.delGen
+	var out []*models.Mock
+	if canEarlyStop {
+		// No external hooks or model predicates run on this path: walk under
+		// RLock and break at the first later-pause entry.
+		out = make([]*models.Mock, 0, 32)
+		it := db.rbt.Iterator()
+		for it.Next() {
+			mk, ok := it.Value().(*models.Mock)
+			if !ok || mk == nil {
+				continue
+			}
+			if !mk.Spec.ReqTimestampMock.Before(startCutoff) {
+				bootEarlyStopHits.Add(1)
+				break
+			}
+			if kind != "" && mk.Kind != kind {
+				continue
+			}
+			if isLaterPauseAtCutoffFast(mk, startCutoff, false, false, false) {
+				continue
+			}
+			out = append(out, mk)
+		}
+		db.mu.RUnlock()
+	} else {
+		// Snapshot tree pointers under RLock and run all external exemption
+		// hooks (SessionCalls, StagedAtStaging, CarryOver, isReusable) outside
+		// db.mu so no store or rule callback ever runs under a cache lock.
+		raw := make([]*models.Mock, 0, db.rbt.Size())
+		it := db.rbt.Iterator()
+		for it.Next() {
+			mk, ok := it.Value().(*models.Mock)
+			if !ok || mk == nil {
+				continue
+			}
+			if kind != "" && mk.Kind != kind {
+				continue
+			}
+			raw = append(raw, mk)
+		}
+		db.mu.RUnlock()
+		out = make([]*models.Mock, 0, len(raw))
+		for _, mk := range raw {
+			if !startCutoff.IsZero() && (isReusable == nil || !isReusable(mk)) &&
+				isLaterPauseAtCutoffFast(mk, startCutoff, hasSessionCalls, hasStagedAtStaging, hasCarryOver) {
+				continue
+			}
+			out = append(out, mk)
+		}
+	}
+	if useCache {
+		db.mu.Lock()
+		if db.gen == snapGen && db.delGen == snapDelGen {
+			if db.bootCache == nil || db.bootCacheDelGen != db.delGen {
+				db.bootCache = make(map[treeBootKey][]*models.Mock, 4)
+				db.bootCacheDelGen = db.delGen
+			} else if len(db.bootCache) >= maxTreeBootCache {
+				clear(db.bootCache)
+			}
+			db.bootCache[key] = out
+		}
+		db.mu.Unlock()
+	}
+	return out
+}
+
 // storedLocked moves the tree's generation: every change that stores a value
 // under a key (insert, swapValue, update, deleteAll) calls it, holding db.mu
 // for writing. A removal does not: an entry filed before it is skipped by the
@@ -89,6 +244,7 @@ func (db *TreeDb) storedLocked() {
 	db.gen++
 	db.parts = nil
 	db.sharedShown = nil
+	db.bootCache = nil
 	db.lastSharedWorker = nil
 	db.prevSharedWorker = nil
 }

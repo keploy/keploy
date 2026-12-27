@@ -69,12 +69,20 @@ type TreeDb struct {
 	hasDeletes bool
 	// delGen increments on every rbt removal or clear under mu so exactView's
 	// cached shownOf slice stays valid across reads until a deletion occurs.
-	delGen          uint64
-	byName          map[string]keyedEntry
-	byNameDup       map[string][]keyedEntry
-	maxPerTestReqTS time.Time
-	tdCacheMu       sync.Mutex
-	tdCache         map[treeTeardownKey]*treeTeardownCache
+	delGen           uint64
+	byName           map[string]keyedEntry
+	byNameDup        map[string][]keyedEntry
+	maxPerTestReqTS  time.Time
+	bootCache        map[treeBootKey][]*models.Mock
+	bootCacheDelGen  uint64
+	bootHasExempt    bool
+	bootOrderBroken  bool
+	bootHasLast      bool
+	bootLastKey      models.TestModeInfo
+	bootLastReqTS    time.Time
+	bootMetaRulesGen uint64
+	tdCacheMu        sync.Mutex
+	tdCache          map[treeTeardownKey]*treeTeardownCache
 	// bootBuilt marks a startup tier a staging built before the set's first
 	// test fired: what it serves is consumed as the app starts
 	// (MockManager.carryTaken). Set before the tree is published, read-only
@@ -192,6 +200,56 @@ func (db *TreeDb) notePerTestTSLocked(obj interface{}) {
 	}
 }
 
+// noteBootMetaLocked tracks whether db's entries remain strictly monotonic by
+// ReqTimestampMock in tree order and free of app-start exemptions so the
+// first app-start pool walk can stop at the first later-pause entry.
+// Caller holds db.mu for writing.
+func (db *TreeDb) noteBootMetaLocked(key interface{}, obj interface{}) {
+	mk, ok := obj.(*models.Mock)
+	if !ok || mk == nil {
+		db.bootHasExempt = true
+		db.bootOrderBroken = true
+		return
+	}
+	if !db.bootHasExempt {
+		reqT := mk.Spec.ReqTimestampMock
+		resT := mk.Spec.ResTimestampMock
+		if mk.TestModeInfo.Lifetime != models.LifetimePerTest ||
+			mk.IsProtocolPhase() ||
+			isAppStartNoDataAck(mk) ||
+			(mk.Spec.Fault != nil && mk.Spec.Fault.OpenAtStop) ||
+			reqT.IsZero() ||
+			(resT.IsZero() && models.IsAnswerPlaced(mk)) ||
+			(!resT.IsZero() && resT.Before(reqT)) {
+			db.bootHasExempt = true
+		}
+	}
+	if !db.bootOrderBroken {
+		info, isInfo := key.(models.TestModeInfo)
+		reqT := mk.Spec.ReqTimestampMock
+		if !isInfo || reqT.IsZero() {
+			db.bootOrderBroken = true
+			return
+		}
+		if db.bootHasLast {
+			if db.rbt.Comparator(db.bootLastKey, info) >= 0 || reqT.Before(db.bootLastReqTS) {
+				db.bootOrderBroken = true
+				return
+			}
+			if db.bootMetaRulesGen != models.MockRulesGeneration() {
+				db.bootHasExempt = true
+			}
+			db.bootLastKey = info
+			db.bootLastReqTS = reqT
+			return
+		}
+		db.bootHasLast = true
+		db.bootLastKey = info
+		db.bootLastReqTS = reqT
+		db.bootMetaRulesGen = models.MockRulesGeneration()
+	}
+}
+
 // byNameAddLocked incrementally registers (key, obj) in db.byName (and lazy
 // byNameDup when two entries share a mock name). Caller holds db.mu for
 // writing.
@@ -282,6 +340,7 @@ func (db *TreeDb) insert(key interface{}, obj interface{}) {
 	db.rbt.Put(key, obj)
 	db.byNameAddLocked(key, obj)
 	db.notePerTestTSLocked(obj)
+	db.noteBootMetaLocked(key, obj)
 	// Update ID index
 	if isInfo {
 		db.idIndex[info.ID] = info
@@ -324,6 +383,7 @@ func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
 		db.rbt.Put(e.key, e.mk)
 		db.byNameAddLocked(e.key, e.mk)
 		db.notePerTestTSLocked(e.mk)
+		db.noteBootMetaLocked(e.key, e.mk)
 		db.idIndex[e.key.ID] = e.key
 		if e.mk != nil {
 			if db.win != nil && !db.win.walk {
@@ -633,6 +693,8 @@ func (db *TreeDb) swapValue(key models.TestModeInfo, old, newObj *models.Mock) b
 	db.rbt.Put(key, newObj)
 	db.byNameAddLocked(key, newObj)
 	db.notePerTestTSLocked(newObj)
+	db.bootHasExempt = true
+	db.bootOrderBroken = true
 	// A held mock's copy is held too. The old one stays held: a walk that
 	// read it before the swap may still ask.
 	if h := db.held.Load(); h != nil {
@@ -727,6 +789,8 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 		db.rbt.Put(newKey, newObj)
 		db.byNameAddLocked(newKey, newObj)
 		db.notePerTestTSLocked(newObj)
+		db.bootHasExempt = true
+		db.bootOrderBroken = true
 		// Update ID index
 		if okOld {
 			delete(db.idIndex, oldInfo.ID)
@@ -780,6 +844,8 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 	db.rbt.Put(newKey, newObj)
 	db.byNameAddLocked(newKey, newObj)
 	db.notePerTestTSLocked(newObj)
+	db.bootHasExempt = true
+	db.bootOrderBroken = true
 	delete(db.idIndex, oldInfo.ID)
 	if okNew {
 		db.idIndex[newInfo.ID] = newInfo
@@ -801,6 +867,13 @@ func (db *TreeDb) deleteAll() {
 	}
 	db.byNameDup = nil
 	db.maxPerTestReqTS = time.Time{}
+	db.bootCache = nil
+	db.bootHasExempt = false
+	db.bootOrderBroken = false
+	db.bootHasLast = false
+	db.bootLastKey = models.TestModeInfo{}
+	db.bootLastReqTS = time.Time{}
+	db.bootMetaRulesGen = 0
 	db.win = nil
 	db.keyed = nil
 	db.storedStructLocked()

@@ -356,6 +356,7 @@ func (m *MockManager) installRecordedOfKindLocked() {
 	m.exact.recorded.staged = m.exact.recorded.pendingStagedLocked()
 	m.exact.recorded.stagedDisk = m.exact.recorded.appStartDiskSrc
 	m.exact.recorded.stagedAllOnDisk = m.exact.recorded.appStartAllOnDisk
+	m.exact.recorded.diskKeyCache = nil
 	m.exact.recorded.mu.Unlock()
 }
 
@@ -393,6 +394,7 @@ func (m *MockManager) syncRecordedSources() {
 	if m.exact.recorded.stagedDisk == nil && m.exact.recorded.appStartDiskSrc != nil {
 		m.exact.recorded.stagedDisk = m.exact.recorded.appStartDiskSrc
 		m.exact.recorded.stagedAllOnDisk = m.exact.recorded.appStartAllOnDisk
+		m.exact.recorded.diskKeyCache = nil
 	}
 	m.exact.recorded.mu.Unlock()
 	m.swapMu.Unlock()
