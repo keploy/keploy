@@ -112,24 +112,77 @@ type appStartDiskKeyCache struct {
 	admittedGen uint64
 	entries     map[appStartDiskKeyCacheKey][]appStartDiskKeyEntry
 	overflow    map[appStartDiskKeyCacheKey]struct{}
+	probing     map[appStartDiskKeyCacheKey]struct{}
 }
 
 // appStartDiskKeyCacheHits counts O(1) cached RangeAppStartByKeys hits for
 // unit tests and benchmarks.
 var appStartDiskKeyCacheHits atomic.Uint64
 
-func (m *MockManager) lookupAppStartDiskKeyCache(epoch, setGen, admittedGen uint64, key appStartDiskKeyCacheKey) ([]appStartDiskKeyEntry, bool, bool) {
+func (m *MockManager) lookupOrClaimAppStartDiskKeyCache(epoch, setGen, admittedGen uint64, key appStartDiskKeyCacheKey) ([]appStartDiskKeyEntry, bool, *appStartDiskKeyCache, bool) {
 	m.exact.recorded.mu.Lock()
 	cache := m.exact.recorded.diskKeyCache
-	m.exact.recorded.mu.Unlock()
-	if cache == nil || cache.epoch != epoch || cache.setGen != setGen || cache.admittedGen != admittedGen {
-		return nil, false, false
+	if cache != nil && cache.epoch == epoch && cache.setGen == setGen && cache.admittedGen == admittedGen {
+		m.exact.recorded.mu.Unlock()
+		cache.mu.RLock()
+		if entries, ok := cache.entries[key]; ok {
+			cache.mu.RUnlock()
+			return entries, true, nil, false
+		}
+		if _, overflowed := cache.overflow[key]; overflowed {
+			cache.mu.RUnlock()
+			return nil, false, nil, false
+		}
+		if _, probing := cache.probing[key]; probing {
+			cache.mu.RUnlock()
+			return nil, false, nil, false
+		}
+		cache.mu.RUnlock()
+	} else {
+		cache = &appStartDiskKeyCache{
+			epoch:       epoch,
+			setGen:      setGen,
+			admittedGen: admittedGen,
+			entries:     make(map[appStartDiskKeyCacheKey][]appStartDiskKeyEntry, 16),
+			overflow:    make(map[appStartDiskKeyCacheKey]struct{}, 4),
+			probing:     make(map[appStartDiskKeyCacheKey]struct{}, 4),
+		}
+		m.exact.recorded.diskKeyCache = cache
+		m.exact.recorded.mu.Unlock()
 	}
-	cache.mu.RLock()
-	entries, ok := cache.entries[key]
-	_, overflowed := cache.overflow[key]
-	cache.mu.RUnlock()
-	return entries, overflowed, ok
+
+	cache.mu.Lock()
+	if entries, ok := cache.entries[key]; ok {
+		cache.mu.Unlock()
+		return entries, true, nil, false
+	}
+	if _, overflowed := cache.overflow[key]; overflowed {
+		cache.mu.Unlock()
+		return nil, false, nil, false
+	}
+	if _, probing := cache.probing[key]; probing {
+		cache.mu.Unlock()
+		return nil, false, nil, false
+	}
+	if len(cache.probing) >= maxAppStartDiskKeyCacheEntries {
+		cache.mu.Unlock()
+		return nil, false, nil, false
+	}
+	if cache.probing == nil {
+		cache.probing = make(map[appStartDiskKeyCacheKey]struct{}, 4)
+	}
+	cache.probing[key] = struct{}{}
+	cache.mu.Unlock()
+	return nil, false, cache, true
+}
+
+func releaseAppStartDiskKeyProbe(cache *appStartDiskKeyCache, key appStartDiskKeyCacheKey) {
+	if cache == nil {
+		return
+	}
+	cache.mu.Lock()
+	delete(cache.probing, key)
+	cache.mu.Unlock()
 }
 
 func (m *MockManager) markAppStartDiskKeyOverflow(epoch, setGen, admittedGen uint64, key appStartDiskKeyCacheKey) {
@@ -702,6 +755,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 		useFast := !bootEarlyStopDisabled.Load()
 		canCache := useFast && len(cleanKeys) <= 4 && (!hasReusable || (v != nil && v.viewID != 0))
 		var cacheKey appStartDiskKeyCacheKey
+		var probeCache *appStartDiskKeyCache
 		if canCache {
 			cacheKey = appStartDiskKeyCacheKey{
 				kind:        kind,
@@ -718,7 +772,8 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 			if hasReusable && v != nil {
 				cacheKey.reusableViewID = v.viewID
 			}
-			if cached, overflowed, ok := m.lookupAppStartDiskKeyCache(epoch, setGen, admittedGen, cacheKey); ok {
+			cached, hit, claimCache, claimedProbe := m.lookupOrClaimAppStartDiskKeyCache(epoch, setGen, admittedGen, cacheKey)
+			if hit {
 				appStartDiskKeyCacheHits.Add(1)
 				for _, entry := range cached {
 					if entry.resLoad != nil {
@@ -755,7 +810,10 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 					return false, nil
 				}
 				return true, nil
-			} else if overflowed {
+			}
+			if claimedProbe {
+				probeCache = claimCache
+			} else {
 				canCache = false
 			}
 		}
@@ -772,6 +830,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 		}
 
 		if canCache {
+			defer releaseAppStartDiskKeyProbe(probeCache, cacheKey)
 			seen := make(map[string]struct{})
 			var collected []appStartDiskKeyEntry
 			overflow := false
