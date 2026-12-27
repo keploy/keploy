@@ -574,6 +574,7 @@ func TestExactPoolWindow_WayB_Concurrent20Groups200Callers_ExactlyOneSlotAndRead
 		resCount := len(pw.resident)
 		eqKey := pw.equalGiantKey
 		eqRes := pw.equalGiantReserved
+		pw.mu.Unlock()
 		deferredCount := 0
 		giantSignaled := 0
 		for _, k := range keys {
