@@ -59,6 +59,7 @@ type refFaults struct {
 	skipMarkUsed    bool
 	pinOnStream     bool
 	dropNoFitOnDisk bool
+	stealOtherOnAAB bool
 }
 
 func newRefAdapter(t *testing.T, faults refFaults) waybtest.Adapter {
@@ -110,7 +111,17 @@ func newRefAdapter(t *testing.T, faults refFaults) waybtest.Adapter {
 			return false
 		}
 		switch call.Kind {
-		case waybtest.CallChangedWrite, waybtest.CallNoFitWrite:
+		case waybtest.CallChangedWrite:
+			if p.Kind != waybtest.CallChangedWrite.String() {
+				return false
+			}
+			// Fits=true for same worker; when fault-injecting F1/Q20 stealing,
+			// allow any non-filler worker recording to be stolen on repeat.
+			if faults.stealOtherOnAAB {
+				return p.Worker != "filler-worker"
+			}
+			return p.Worker == call.Worker
+		case waybtest.CallNoFitWrite:
 			return p.Kind == waybtest.CallChangedWrite.String()
 		case waybtest.CallBatch:
 			return p.Kind == waybtest.CallBatch.String() && p.Worker == call.Worker && len(p.BatchIDs) == len(call.BatchIDs)
@@ -381,9 +392,14 @@ func TestWayBTest_ReferenceStreamingAdapter_ParityAndFlatHeap(t *testing.T) {
 	if heapRep.DiskStreamLoads == 0 || !heapRep.GiantDeferred || !heapRep.KindActive {
 		t.Fatalf("unexpected heap report: %+v", heapRep)
 	}
+
+	aabRep := waybtest.RunAABFitsTrueRealGap(t, cfg, adapter)
+	if aabRep.DiskStreamLoads == 0 || !aabRep.GiantDeferred || !aabRep.KindActive {
+		t.Fatalf("unexpected AAB report: %+v", aabRep)
+	}
 }
 
-func TestWayBTest_CatchesAllFourWayBFaults(t *testing.T) {
+func TestWayBTest_CatchesAllFiveWayBFaults(t *testing.T) {
 	ctx := context.Background()
 	baseCfg := waybtest.Config{
 		DifferingCount:         4200,
@@ -422,6 +438,14 @@ func TestWayBTest_CatchesAllFourWayBFaults(t *testing.T) {
 		_, err := waybtest.RunParitySuiteWithError(ctx, baseCfg, adapter)
 		if err == nil || !strings.Contains(err.Error(), "Answered mismatch") {
 			t.Fatalf("expected Answered mismatch on no-fit refusal, got err=%v", err)
+		}
+	})
+
+	t.Run("catches_aab_second_A_stealing_B", func(t *testing.T) {
+		adapter := newRefAdapter(t, refFaults{stealOtherOnAAB: true})
+		_, err := waybtest.RunAABFitsTrueRealGapWithError(ctx, baseCfg, adapter)
+		if err == nil || (!strings.Contains(err.Error(), "stole other worker") && !strings.Contains(err.Error(), "wrong worker answer")) {
+			t.Fatalf("expected A,A,B stealing failure, got err=%v", err)
 		}
 	})
 }
