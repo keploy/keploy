@@ -872,7 +872,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			}
 		}
 		if !outside && !mysqlCommandIsWrite(req, decodeCtx) && (miss == nil || !miss.ownAuthRefused) &&
-			mysqlExactMatching(held) && !integrations.MockReplaySession(held) {
+			integrations.ExactServing(held) && mysqlExactMatching(held) && !integrations.MockReplaySession(held) {
 			if _, hwResp, hwFromOutside, hasHW := lookupMySQLReadHighWater(held, req, decodeCtx); hasHW && hwFromOutside && hwResp != nil {
 				return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, hwResp, decodeCtx), true, nil, nil
 			}
@@ -902,7 +902,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 					}
 				}
 			}
-			if !mysqlCommandIsWrite(req, decodeCtx) {
+			if !mysqlCommandIsWrite(req, decodeCtx) && integrations.ExactServing(held) {
 				if _, hwResp, _, hasHW := lookupMySQLReadHighWater(held, req, decodeCtx); hasHW && hwResp != nil {
 					return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, hwResp, decodeCtx), true, nil, nil
 				}
@@ -914,7 +914,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		if outside && !integrations.MockReplaySession(held) && (restaged == nil || !restaged()) {
 			if asResp, asOK := tryMySQLAppStartRecordedSetMiss(ctx, logger, req, held, decodeCtx, &served); asOK && asResp != nil {
 				bindAfter(decodeCtx, req, served)
-				if mysqlExactMatching(held) && mysqlOutsideMockRepeatableRead(held, req, decodeCtx, served.mock) {
+				if integrations.ExactServing(held) && mysqlExactMatching(held) && mysqlOutsideMockRepeatableRead(held, req, decodeCtx, served.mock) {
 					noteMySQLOutsideLastRead(held, req, decodeCtx, asResp)
 					noteMySQLReadHighWater(held, req, decodeCtx, served.mock, asResp, true)
 				}
@@ -940,7 +940,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		if !outside && !mysqlCommandIsWrite(req, decodeCtx) && served.mock != nil && served.mock.Name != "" && integrations.IsWorkerScopeMock(held, served.mock.Name) {
 			noteMySQLWorkerInTestServed(held, served.mock.Name)
 		}
-		if mysqlExactMatching(held) && !integrations.MockReplaySession(held) &&
+		if integrations.ExactServing(held) && mysqlExactMatching(held) && !integrations.MockReplaySession(held) &&
 			mysqlOutsideMockRepeatableRead(held, req, decodeCtx, served.mock) {
 			if outside {
 				noteMySQLOutsideLastRead(held, req, decodeCtx, resp)
@@ -1431,7 +1431,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	var outsideReadHWAt time.Time
 	var outsideReadHWFromOutside bool
 	var hasOutsideReadHW bool
-	if isReadCmd && mysqlExactMatching(mockDb) && !isMockReplay {
+	if isReadCmd && integrations.ExactServing(mockDb) && mysqlExactMatching(mockDb) && !isMockReplay {
 		outsideReadHWAt, _, outsideReadHWFromOutside, hasOutsideReadHW = lookupMySQLReadHighWater(mockDb, req, decodeCtx)
 	}
 	outsideGapEffRank := func(mk *models.Mock) int {

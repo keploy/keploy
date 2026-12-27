@@ -175,8 +175,9 @@ func (v *mysqlNonKeptRevView) MarkCallRound() integrations.CallRound {
 
 func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 	const (
-		sharedSQL = "SELECT val FROM boot_cfg WHERE k = 'service'"
-		runnerSQL = "SELECT val FROM boot_cfg WHERE k = 'runner'"
+		sharedSQL   = "SELECT val FROM boot_cfg WHERE k = 'service'"
+		runnerSQL   = "SELECT val FROM boot_cfg WHERE k = 'runner'"
+		svc2OnlySQL = "SELECT val FROM boot_cfg WHERE k = 'svc2_only'"
 	)
 	base := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
 
@@ -237,7 +238,7 @@ func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 		return infos
 	}
 
-	for _, order := range []string{"svc1_then_svc2", "svc2_then_svc1", "runner_then_svc1_then_svc2", "distinct_non_kept_revs_both_orders"} {
+	for _, order := range []string{"svc1_then_svc2", "svc2_then_svc1", "runner_then_svc1_then_svc2", "distinct_non_kept_revs_both_orders", "svc2_only_query_not_leaked_to_svc1"} {
 		t.Run(order, func(t *testing.T) {
 			fake := &mysqlTwoProcFake{
 				parent:  map[uint32]uint32{},
@@ -258,7 +259,7 @@ func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 				"e2e/main": {
 					Boots: map[string][]string{
 						"svc1#1": {"boot-svc1"},
-						"svc2#1": {"boot-svc2"},
+						"svc2#1": {"boot-svc2", "boot-svc2-only"},
 					},
 					Runner: []string{"boot-runner"},
 				},
@@ -273,7 +274,8 @@ func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 			mRunner := mysqlWireQueryMock("boot-runner", runnerSQL, "resp-runner", base.Add(time.Millisecond))
 			mSvc1 := mysqlWireQueryMock("boot-svc1", sharedSQL, "resp-svc1", base.Add(2*time.Millisecond))
 			mSvc2 := mysqlWireQueryMock("boot-svc2", sharedSQL, "resp-svc2", base.Add(3*time.Millisecond))
-			mm.SetMocksWithWindow(nil, []*models.Mock{hs, mRunner, mSvc1, mSvc2}, models.BaseTime, base.Add(time.Hour))
+			mSvc2Only := mysqlWireQueryMock("boot-svc2-only", svc2OnlySQL, "resp-svc2-only", base.Add(4*time.Millisecond))
+			mm.SetMocksWithWindow(nil, []*models.Mock{hs, mRunner, mSvc1, mSvc2, mSvc2Only}, models.BaseTime, base.Add(time.Hour))
 			mm.SetExactMatching(true)
 
 			runnerDB := &scopedMockDb{MockMemDb: mm, pid: runnerPID, live: true}
@@ -310,6 +312,48 @@ func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 				assertGot("nk-svc2", nk2, sharedSQL, "resp-svc2")
 				assertGot("nk-svc2-again", nk2, sharedSQL, "resp-svc2")
 				assertGot("nk-svc1-again", nk1, sharedSQL, "resp-svc1")
+			case "svc2_only_query_not_leaked_to_svc1":
+				assertGot("svc2-only", svc2DB, svc2OnlySQL, "resp-svc2-only")
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				ctx = context.WithValue(ctx, models.ClientConnectionIDKey, "svc1-only-miss")
+				app, agentEnd := net.Pipe()
+				defer func() { _ = app.Close(); _ = agentEnd.Close() }()
+				done := make(chan error, 1)
+				go func() {
+					done <- replayer.Replay(ctx, zap.NewNop(), agentEnd, &models.ConditionalDstCfg{Addr: "127.0.0.1:3306"}, svc1DB, models.OutgoingOptions{})
+					_ = agentEnd.Close()
+				}()
+				if g := mysqlWireReadPacket(t, app); len(g) == 0 || g[0] != mysql.HandshakeV10 {
+					t.Fatalf("expected HandshakeV10, got %x", g)
+				}
+				caps := uint32(mysql.CLIENT_PROTOCOL_41 | mysql.CLIENT_SECURE_CONNECTION | mysql.CLIENT_PLUGIN_AUTH)
+				hr41 := &mysql.HandshakeResponse41Packet{
+					CapabilityFlags: caps,
+					MaxPacketSize:   16777216,
+					CharacterSet:    0x21,
+					Username:        "app",
+					AuthResponse:    []byte{0x01, 0x02},
+					AuthPluginName:  "mysql_native_password",
+				}
+				payload, err := connphase.EncodeHandshakeResponse41(ctx, zap.NewNop(), hr41)
+				if err != nil {
+					t.Fatalf("encode hr41: %v", err)
+				}
+				mysqlWireSendPacket(t, app, 1, payload)
+				if okPkt := mysqlWireReadPacket(t, app); len(okPkt) == 0 || okPkt[0] != 0x00 {
+					t.Fatalf("expected handshake OK, got %x", okPkt)
+				}
+				mysqlWireSendPacket(t, app, 0, append([]byte{mysql.COM_QUERY}, []byte(svc2OnlySQL)...))
+				var hdr [4]byte
+				if _, rerr := io.ReadFull(app, hdr[:]); rerr == nil {
+					n := int(hdr[0]) | int(hdr[1])<<8 | int(hdr[2])<<16
+					buf := make([]byte, n)
+					_, _ = io.ReadFull(app, buf)
+					t.Fatalf("svc1 must not receive svc2's outsideLastRead/recorded-set answer for svc2-only query, got %x (%q)", buf, string(buf))
+				}
+				_ = app.Close()
+				<-done
 			}
 		})
 	}
