@@ -50,11 +50,19 @@ func (m *Mock) cacheMessageDeliveryState() {
 	}
 	switch m.Kind {
 	case HTTP:
-		if m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil || !isSQSReceiveMessageRequest(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Header, m.Spec.HTTPReq.Body) {
+		if m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
+			return
+		}
+		if !isSQSReceiveMessageRequest(m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Header, m.Spec.HTTPReq.Body) {
+			m.TestModeInfo.messageDeliveryState = deliveryNo
 			return
 		}
 	case HTTP2:
-		if m.Spec.HTTP2Req == nil || m.Spec.HTTP2Resp == nil || !isSQSReceiveMessageRequest(m.Spec.HTTP2Req.URL, m.Spec.HTTP2Req.Headers, m.Spec.HTTP2Req.Body) {
+		if m.Spec.HTTP2Req == nil || m.Spec.HTTP2Resp == nil {
+			return
+		}
+		if !isSQSReceiveMessageRequest(m.Spec.HTTP2Req.URL, m.Spec.HTTP2Req.Headers, m.Spec.HTTP2Req.Body) {
+			m.TestModeInfo.messageDeliveryState = deliveryNo
 			return
 		}
 	case KAFKA, MySQL:
@@ -62,6 +70,10 @@ func (m *Mock) cacheMessageDeliveryState() {
 		// so hot consume paths never re-scan SQL/JSON payloads and empty polls
 		// stay deliveryNo even if payloads later leave memory.
 	default:
+		// Non-SQS/Kafka/MySQL kinds have no built-in message-delivery detector
+		// (only RegisterMessageDelivery hooks, which IsMessageDelivery still
+		// evaluates before checking deliveryNo).
+		m.TestModeInfo.messageDeliveryState = deliveryNo
 		return
 	}
 	isDeliv, cacheable := isBuiltInMessageDelivery(m)
