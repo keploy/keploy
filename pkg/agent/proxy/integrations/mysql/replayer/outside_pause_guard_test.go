@@ -1193,6 +1193,9 @@ func TestMySQL_OutsidePauseGuard_OpenTestFitsAndFastVsFull(t *testing.T) {
 			call("mailer") // refuse (pause 1 exhausted, never steal pause 2)
 			mm.ReleaseExactTest("T2", recBase.Add(32*time.Second))
 			mm.ServeExactPool(models.PoolKeyNone, poolNames)
+			call("mailer") // 201
+			call("mailer") // 202
+			call("mailer") // refuse (pause 2 exhausted)
 			// Seeded deterministic pseudo-random tail probing mixed workers
 			// after pause 2 opens to verify fast-path matches full-corpus on
 			// both serve/refuse order and final consumed-mock marks.
@@ -1213,7 +1216,7 @@ func TestMySQL_OutsidePauseGuard_OpenTestFitsAndFastVsFull(t *testing.T) {
 		if len(small) != len(large) {
 			t.Fatalf("fast-vs-full length mismatch: small=%d large=%d", len(small), len(large))
 		}
-		wantPrefix := []string{"ok:101:1", "ok:102:2", "refuse", "refuse", "refuse"}
+		wantPrefix := []string{"ok:101:1", "ok:102:2", "refuse", "refuse", "refuse", "ok:201:1", "ok:202:2", "refuse"}
 		for i, w := range wantPrefix {
 			if small[i] != w || large[i] != w {
 				t.Fatalf("fast-vs-full prefix mismatch at step %d: want=%q small=%v large=%v", i, w, small[:len(wantPrefix)], large[:len(wantPrefix)])
@@ -1501,22 +1504,27 @@ func TestMySQL_OutsidePauseGuard_OpenTestUUIDStatusOnlyCrossPauseAndInboundFilte
 	})
 
 	t.Run("plain_int_worker_id_cross_pause_matches_string_worker", func(t *testing.T) {
-		sqlText := "INSERT INTO int_worker_jobs (worker_id, run_id) VALUES (?, ?)"
+		sqlText := "INSERT INTO int_worker_jobs (worker_id, at) VALUES (?, ?)"
+		// recW2's timestamp equals liveTS so a live worker_id=1 call differs
+		// from recW2 ONLY in the plain-int worker_id, exercising the
+		// quickRejectPlainIntMismatch sibling path directly.
+		recTS := recBase.Format("2006-01-02 15:04:05")
+		liveTS := liveNow.Format("2006-01-02 15:04:05")
 		recW1 := mkPauseExecMock("iw-1-p1", sqlText, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
-			{Type: uint16(mysql.FieldTypeString), Value: "88888888-8888-4888-8888-888888888801"},
+			{Type: uint16(mysql.FieldTypeString), Value: recTS},
 		}, 301, 1, 0x0002, recBase.Add(15*time.Second), nil)
 		recW2 := mkPauseExecMock("iw-2-p0", sqlText, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
-			{Type: uint16(mysql.FieldTypeString), Value: "88888888-8888-4888-8888-888888888802"},
+			{Type: uint16(mysql.FieldTypeString), Value: liveTS},
 		}, 402, 2, 0x0002, recBase.Add(2*time.Second), nil)
 		outside := []*models.Mock{recW1, recW2}
 		mm, t1, _ := setupPauseManager(t, true, recBase, outside)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
-		call := func(workerID int64, uid string) (bool, uint64) {
+		call := func(workerID int64, ts string) (bool, uint64) {
 			req, dc := mkPauseExecLive(sqlText, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeLongLong), Value: workerID},
-				{Type: uint16(mysql.FieldTypeString), Value: uid},
+				{Type: uint16(mysql.FieldTypeString), Value: ts},
 			})
 			resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
 			if err != nil {
@@ -1527,15 +1535,112 @@ func TestMySQL_OutsidePauseGuard_OpenTestUUIDStatusOnlyCrossPauseAndInboundFilte
 			}
 			return true, okLastIDOf(resp)
 		}
-		if ok, id := call(1, "99999999-9999-4999-8999-999999999901"); ok {
+		if ok, id := call(1, liveTS); ok {
 			t.Fatalf("worker_id=1 at pause 0 must refuse (never steal pause 1 or worker_id=2), got id=%d", id)
 		}
-		if ok, id := call(2, "99999999-9999-4999-8999-999999999902"); !ok || id != 402 {
+		if ok, id := call(2, liveTS); !ok || id != 402 {
 			t.Fatalf("worker_id=2 at pause 0: want ok=true id=402, got ok=%v id=%d", ok, id)
 		}
 		advanceToPause1(mm, true, t1, outside, recBase)
-		if ok, id := call(1, "99999999-9999-4999-8999-999999999903"); !ok || id != 301 {
+		if ok, id := call(1, liveTS); !ok || id != 301 {
 			t.Fatalf("worker_id=1 at pause 1: want ok=true id=301, got ok=%v id=%d", ok, id)
+		}
+	})
+
+	t.Run("plain_int_worker_other_database_never_poisons_single_recording", func(t *testing.T) {
+		sqlText := "INSERT INTO tenant_job_log (job_id, at) VALUES (?, ?)"
+		// recB's timestamp equals liveTS so a live shop_a job_id=1 call
+		// differs from recB ONLY in the plain-int job_id, directly exercising
+		// the !mysqlOwnAuthRefusalKnown guard in the plain-int sibling branch.
+		recTS := recBase.Format("2006-01-02 15:04:05")
+		liveTS := liveNow.Format("2006-01-02 15:04:05")
+		recB := mkPauseExecMock("db-b-job2", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+			{Type: uint16(mysql.FieldTypeString), Value: liveTS},
+		}, 912, 1, 0x0002, recBase.Add(2*time.Second), nil)
+		recB.Spec.Metadata["database"] = "shop_b"
+		recA := mkPauseExecMock("db-a-job1", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1)},
+			{Type: uint16(mysql.FieldTypeString), Value: recTS},
+		}, 57, 2, 0x0002, recBase.Add(3*time.Second), nil)
+		recA.Spec.Metadata["database"] = "shop_a"
+		outside := []*models.Mock{recB, recA}
+		mm, t1, _ := setupPauseManager(t, true, recBase, outside)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		callDB := func(dbName string, jobID int64, ts string) (bool, uint64) {
+			req, dc := mkPauseExecLive(sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeLongLong), Value: jobID},
+				{Type: uint16(mysql.FieldTypeString), Value: ts},
+			})
+			dc.Database = dbName
+			resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			if err != nil {
+				t.Fatalf("db=%s job_id=%d err=%v", dbName, jobID, err)
+			}
+			if !ok {
+				return false, 0
+			}
+			return true, okLastIDOf(resp)
+		}
+		// shop_b runs at app start (pause 0) and consumes id 912.
+		if ok, id := callDB("shop_b", 2, liveTS); !ok || id != 912 {
+			t.Fatalf("shop_b job 2 at pause 0: want ok=true id=912, got ok=%v id=%d", ok, id)
+		}
+		// Advance to pause 1: shop_a's sole recording in shop_a (id 57) must
+		// NOT be poisoned by shop_b's used recording from another database.
+		advanceToPause1(mm, true, t1, outside, recBase)
+		if ok, id := callDB("shop_a", 1, liveTS); !ok || id != 57 {
+			t.Fatalf("shop_a job 1 at pause 1 must serve its own id=57 (ignoring shop_b), got ok=%v id=%d", ok, id)
+		}
+	})
+
+	t.Run("scoped_mock_replay_concurrent_inserts_claim_distinct_ids", func(t *testing.T) {
+		sqlText := "INSERT INTO scoped_auto_jobs (worker, run_id) VALUES (?, ?)"
+		m1 := mkPauseExecMock("sc-auto-1", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "worker"},
+			{Type: uint16(mysql.FieldTypeString), Value: "11111111-1111-4111-8111-111111111101"},
+		}, 701, 1, 0x0002, recBase.Add(2*time.Second), nil)
+		m2 := mkPauseExecMock("sc-auto-2", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "worker"},
+			{Type: uint16(mysql.FieldTypeString), Value: "11111111-1111-4111-8111-111111111102"},
+		}, 702, 2, 0x0002, recBase.Add(15*time.Second), nil)
+		t1 := mkAutoLearnQueryMock("sc-t1", "SELECT 1", 1, recBase.Add(10*time.Second))
+		t1.Spec.Metadata["database"] = "shop"
+		t1.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow([]*models.Mock{t1}, []*models.Mock{m1, m2}, models.BaseTime, recBase.Add(time.Hour))
+		mm.SeedRecordedWindows([]models.TestWindow{{Start: recBase.Add(9 * time.Second), End: recBase.Add(12 * time.Second)}})
+		mm.SetExactMatching(true)
+		mm.SetScopedSuite(true)
+
+		start := make(chan struct{})
+		ids := make([]uint64, 2)
+		var wg sync.WaitGroup
+		uids := []string{"22222222-2222-4222-8222-222222222201", "22222222-2222-4222-8222-222222222202"}
+		for i := 0; i < 2; i++ {
+			idx := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				req, dc := mkPauseExecLive(sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "worker"},
+					{Type: uint16(mysql.FieldTypeString), Value: uids[idx]},
+				})
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok {
+					t.Errorf("goroutine %d: want ok=true, got ok=%v err=%v", idx, ok, err)
+					return
+				}
+				ids[idx] = okLastIDOf(resp)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if !((ids[0] == 701 && ids[1] == 702) || (ids[0] == 702 && ids[1] == 701)) {
+			t.Fatalf("scoped mock replay concurrent inserts must claim distinct ids {701,702}, got %v", ids)
 		}
 	})
 

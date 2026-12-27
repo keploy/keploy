@@ -1396,10 +1396,10 @@ func TestMySQLOutsideTestPool_Differential1000Sequences_MixedCorpus(t *testing.T
 				//  2. for changed WRITEs outside a test (pIdx=0 'admin', pIdx=1
 				//     'user'), strict fewest-differing-values picks the matching
 				//     role (1 diff) over released's wrong-role pick (2 diffs),
-				//     and once that role's own recording is spent refuses rather
-				//     than stealing the other role's recording.
+				//     and once a role's plain-OK recording is spent repeats that
+				//     role's own plain OK (never stealing the other role's).
 				writeFewestDiff := (pIdx == 1 && ((ok && okRel && ans == "ok-pt-ins-user" && (ansRel == "ok-pt-ins-admin" || ansRel == "ok-pt-ins-user")) || (!ok && okRel && userUsed) || (ok && !okRel && ans == "ok-pt-ins-user"))) ||
-					(pIdx == 0 && ((!ok && okRel && adminUsed) || (ok && !okRel && ans == "ok-pt-ins-admin")))
+					(pIdx == 0 && ((ok && okRel && adminUsed && ans == "ok-pt-ins-admin" && ansRel == "ok-pt-ins-user") || (!ok && okRel && adminUsed) || (ok && !okRel && ans == "ok-pt-ins-admin")))
 				readUnknownKeyRefused := pIdx == 4 && !ok && okRel
 				if (pIdx == 4 && bootUsed && ok && okRel && ans == "sess-reg" && ansRel == "boot-tz") || writeFewestDiff || readUnknownKeyRefused {
 					gapOrderDiffs++

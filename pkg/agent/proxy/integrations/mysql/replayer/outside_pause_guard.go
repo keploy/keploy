@@ -1,6 +1,7 @@
 package replayer
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -371,8 +372,11 @@ func decideMySQLOutsidePauseMock(
 	inOpenTest bool,
 	sharedEval **mysqlOutsideSecondLookEval,
 ) (*models.Mock, mysqlOutsidePauseOutcome) {
-	if len(cands) == 0 || liveSQL == "" || req.Header == nil || integrations.MockReplaySession(mockDb) || isMySQLScopedMockReplayWithoutExactView(mockDb) {
+	if len(cands) == 0 || liveSQL == "" || req.Header == nil || integrations.MockReplaySession(mockDb) {
 		return nil, mysqlOutsidePauseNoMatch
+	}
+	if !inOpenTest && isMySQLScopedMockReplayWithoutExactView(mockDb) {
+		return nil, mysqlOutsidePauseFallbackReleased
 	}
 	reqType := req.Header.Type
 	if reqType != comQuery && reqType != comStmtExecute {
@@ -544,7 +548,7 @@ func decideMySQLOutsidePauseMock(
 			continue
 		}
 		if slEval != nil && slEval.quickRejectPlainIntMismatch(m) {
-			if !mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+			if !mysqlOutsideWriteBelongsToAnyTest(mockDb, m) && !mysqlOwnAuthRefusalKnown(mockDb, m, decodeCtx) {
 				if seenPtr == nil {
 					seenPtr = make(map[*models.Mock]struct{}, len(cands))
 				}
@@ -1005,7 +1009,7 @@ func decideMySQLOutsidePauseMock(
 			// recordings first in recorded order, then repeat the latest
 			// fitting recording so N+1 calls keep answering with the worker's
 			// own OK without ever stealing another worker's recording.
-			if !dec.AnswersHasData && (!inOpenTest || mysqlAllOpenTestOutsideDiffsAllowed(repDiffs)) {
+			if !dec.AnswersHasData && (!inOpenTest || mysqlAllOpenTestOutsideDiffsAllowed(repDiffs)) && mysqlAllSameCanonicalNoDataAnswer(group) {
 				if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, fittingGroup, getBaseOpts().ClockZonePin); picked != nil {
 					return picked, mysqlOutsidePauseServed
 				}
@@ -1090,6 +1094,27 @@ func decideMySQLOutsidePauseMock(
 		}
 	}
 	return nil, mysqlOutsidePauseRefused
+}
+
+// mysqlAllSameCanonicalNoDataAnswer reports whether every candidate in group
+// has a readable canonical answer (non-nil) and all answers are identical
+// (carrying no per-call data). This guards the no-data repeat path even when
+// the shared pause guard was bypassed (e.g. strictMockWindow opt-out).
+func mysqlAllSameCanonicalNoDataAnswer(group []mysqlOutsidePauseCand) bool {
+	if len(group) == 0 {
+		return false
+	}
+	first := mysqlCanonicalAnswerBytes(group[0].mock)
+	if first == nil {
+		return false
+	}
+	for i := 1; i < len(group); i++ {
+		cur := mysqlCanonicalAnswerBytes(group[i].mock)
+		if cur == nil || !bytes.Equal(first, cur) {
+			return false
+		}
+	}
+	return true
 }
 
 // isMySQLScopedMockReplayWithoutExactView reports whether mockDb is running

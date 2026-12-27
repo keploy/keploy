@@ -6926,7 +6926,10 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				noteMySQLOutsideServe(logger, mockDb, matchedMock.Name)
 			}
 		} else if outsideFilterReadPicked {
-			noteMySQLOutsideServe(logger, mockDb, matchedMock.Name)
+			if markMySQLDynamicNoticeOnce(logger, mockDb, "intest_filter_read:"+matchedMock.Name) && logger != nil {
+				logger.Info("mysql replay notice: in-test inequality-filter read served from outside recording",
+					zap.String("mock", matchedMock.Name))
+			}
 		}
 	}
 

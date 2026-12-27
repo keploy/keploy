@@ -2690,8 +2690,15 @@ func TestMySQL_OutsideTestChangedWriteUnusedUnownedFewest(t *testing.T) {
 					t.Fatalf("call %d tied equal receipt: unexpected OK %+v", i+1, okp)
 				}
 			}
-			if r, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), mkReq2(prepared, "33333333-3333-4333-8333-333333333363", "sync"), mm, dc2); err == nil && ok {
-				t.Fatalf("call 3 after equal-receipt outside writes exhausted: want REFUSED, got %+v", r.Message)
+			// Plain-OK writes (LastInsertID==0, empty Info) carry no data, so
+			// between tests a 3rd call repeats the worker's own latest OK
+			// rather than refusing.
+			r3, ok3, miss3, err3 := replayer.MatchForTest(ctx, zap.NewNop(), mkReq2(prepared, "33333333-3333-4333-8333-333333333363", "sync"), mm, dc2)
+			if err3 != nil || !ok3 || r3 == nil {
+				t.Fatalf("call 3 after plain-OK outside writes exhausted: want repeated plain OK, got ok=%v err=%v miss=%s", ok3, err3, miss3)
+			}
+			if okp3, _ := r3.Message.(*mysql.OKPacket); okp3 == nil || okp3.AffectedRows != 1 || okp3.LastInsertID != 0 {
+				t.Fatalf("call 3 after plain-OK outside writes exhausted: unexpected OK %+v", okp3)
 			}
 		})
 
