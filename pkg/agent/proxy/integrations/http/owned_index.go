@@ -217,6 +217,287 @@ type strictOwned struct {
 	// equalLeaf caches per-route raw equal-leaf inverted buckets (single-flight,
 	// ctx-aware) over fixed recording pointers.
 	equalLeaf equalLeafBucketCache
+	// ownedExactMu guards ownedExactCursor, ownedCursorGen, ownedUniformHeaders,
+	// ownedInFlight, and ownedReleaseEpoch for O(1) non-colliding exact-match
+	// claiming across concurrent in-test callers on immutable curOwned slices
+	// (scoped to one open test view).
+	ownedExactMu        sync.Mutex
+	ownedExactCursor    map[ownedSliceKey]int
+	ownedCursorGen      uint64
+	ownedUniformHeaders map[ownedSliceKey]bool
+	ownedInFlight       map[int]struct{}
+	ownedReleaseEpoch   uint64
+}
+
+type ownedSliceKey struct {
+	first  *int
+	length int
+}
+
+// hasUniformHeaders reports whether every recording in the stable slice at has
+// identical ranking Spec.HTTPReq.Header entries (ignoring non-ranking headers
+// skipped by strict_header_rule.go:170 such as host, content-length, keploy*,
+// request-meaning headers, and per-call trace/request-id headers), computed
+// lazily once per (view, at). When true, all candidates tie on ordinary-header
+// value ranking so the first unused candidate wins even when a live ordinary
+// header (e.g. User-Agent) changed from the recording.
+func (o *strictOwned) hasUniformHeaders(ck ownedSliceKey, useCache bool, at []int, owned []*models.Mock) bool {
+	if !useCache || len(at) <= 1 {
+		return false
+	}
+	o.ownedExactMu.Lock()
+	if v, ok := o.ownedUniformHeaders[ck]; ok {
+		o.ownedExactMu.Unlock()
+		return v
+	}
+	o.ownedExactMu.Unlock()
+
+	uniform := true
+	first := owned[at[0]]
+	if first == nil || first.Spec.HTTPReq == nil {
+		uniform = false
+	} else {
+		h0 := first.Spec.HTTPReq.Header
+		ref := make(map[string]string, len(h0))
+		refEntries := make([]rankingHeaderEntry, 0, len(h0))
+		for k, v := range h0 {
+			lk, ok := isRankingHeaderKey(k)
+			if !ok {
+				continue
+			}
+			if prev, dup := ref[lk]; dup {
+				if prev != v {
+					uniform = false
+					break
+				}
+				continue
+			}
+			ref[lk] = v
+			refEntries = append(refEntries, rankingHeaderEntry{origKey: k, lower: lk, val: v})
+		}
+		if uniform {
+			for _, p := range at[1:] {
+				m := owned[p]
+				if m == nil || m.Spec.HTTPReq == nil || !sameRecordedRankingHeaders(ref, refEntries, m.Spec.HTTPReq.Header) {
+					uniform = false
+					break
+				}
+			}
+		}
+	}
+
+	o.ownedExactMu.Lock()
+	if o.ownedUniformHeaders == nil {
+		o.ownedUniformHeaders = make(map[ownedSliceKey]bool, 4)
+	}
+	o.ownedUniformHeaders[ck] = uniform
+	o.ownedExactMu.Unlock()
+	return uniform
+}
+
+type rankingHeaderEntry struct {
+	origKey string
+	lower   string
+	val     string
+}
+
+func isRankingHeaderKey(hk string) (string, bool) {
+	lk := strings.ToLower(hk)
+	if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+		return "", false
+	}
+	return lk, true
+}
+
+func sameRecordedRankingHeaders(ref map[string]string, refEntries []rankingHeaderEntry, b map[string]string) bool {
+	for k, bv := range b {
+		lk, ok := isRankingHeaderKey(k)
+		if !ok {
+			continue
+		}
+		if rv, exists := ref[lk]; !exists || rv != bv {
+			return false
+		}
+	}
+	for _, e := range refEntries {
+		if bv, ok := b[e.origKey]; ok {
+			if bv != e.val {
+				return false
+			}
+			continue
+		}
+		found := false
+		for k, bv := range b {
+			if strings.EqualFold(k, e.lower) {
+				if bv != e.val {
+					return false
+				}
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func (o *strictOwned) releaseEpoch() uint64 {
+	o.ownedExactMu.Lock()
+	ep := o.ownedReleaseEpoch
+	o.ownedExactMu.Unlock()
+	return ep
+}
+
+// peekNextOwnedExact returns the earliest non-spent, non-in-flight position in
+// at starting from max(startIdx, cursor) WITHOUT reserving it in ownedInFlight
+// and WITHOUT invoking store callbacks (mockSpent/spent) while holding
+// ownedExactMu (preventing any lock-order inversion with store locks/hooks).
+// Callers must run all fit and header-ranking guards first and only then call
+// claimOwnedInFlight so a non-matching caller never blocks or skips another
+// caller's recording. When stagingGen changes (e.g. ReleaseExactTest gave back
+// recordings in the same view), ownedExactCursor is cleared immediately.
+func (o *strictOwned) peekNextOwnedExact(
+	ck ownedSliceKey,
+	useCursor bool,
+	stagingGen uint64,
+	at []int,
+	owned []*models.Mock,
+	startIdx int,
+	allowAdvance bool,
+	mockSpent func(string) bool,
+	spent func(*models.Mock) bool,
+) (idx int, pos int, m *models.Mock, skippedBusy bool, epoch uint64, ok bool) {
+	o.ownedExactMu.Lock()
+	if stagingGen != 0 && stagingGen != o.ownedCursorGen {
+		clear(o.ownedExactCursor)
+		o.ownedCursorGen = stagingGen
+	}
+	cur := 0
+	if useCursor {
+		cur = o.ownedExactCursor[ck]
+		if cur < 0 || cur > len(at) {
+			cur = 0
+		}
+	}
+	epoch = o.ownedReleaseEpoch
+	o.ownedExactMu.Unlock()
+
+	i := startIdx
+	if useCursor && i < cur {
+		i = cur
+	}
+	advancing := useCursor && allowAdvance && i == cur
+	advancedTo := cur
+
+	commitAdvance := func() {
+		if !advancing || advancedTo <= cur {
+			return
+		}
+		o.ownedExactMu.Lock()
+		if stagingGen == 0 || stagingGen == o.ownedCursorGen {
+			if o.ownedExactCursor == nil {
+				o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
+			}
+			if advancedTo > o.ownedExactCursor[ck] {
+				o.ownedExactCursor[ck] = advancedTo
+			}
+		}
+		o.ownedExactMu.Unlock()
+	}
+
+	for i < len(at) {
+		p := at[i]
+		cand := owned[p]
+		// Check store spent state strictly outside ownedExactMu.
+		if cand == nil || mockSpent(cand.Name) || spent(cand) {
+			i++
+			if advancing {
+				advancedTo = i
+			}
+			continue
+		}
+		o.ownedExactMu.Lock()
+		_, busy := o.ownedInFlight[p]
+		if !busy {
+			if advancing && advancedTo > cur && (stagingGen == 0 || stagingGen == o.ownedCursorGen) {
+				if o.ownedExactCursor == nil {
+					o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
+				}
+				if advancedTo > o.ownedExactCursor[ck] {
+					o.ownedExactCursor[ck] = advancedTo
+				}
+			}
+			ep := o.ownedReleaseEpoch
+			o.ownedExactMu.Unlock()
+			return i, p, cand, skippedBusy, ep, true
+		}
+		o.ownedExactMu.Unlock()
+		skippedBusy = true
+		advancing = false
+		i++
+	}
+	commitAdvance()
+	o.ownedExactMu.Lock()
+	ep := o.ownedReleaseEpoch
+	o.ownedExactMu.Unlock()
+	return i, -1, nil, skippedBusy, ep, false
+}
+
+// claimOwnedInFlight marks pos as in-flight ONLY after the caller has verified
+// that cand fits and is unbeatable, checking store spent state strictly
+// outside ownedExactMu. If skippedBusy is true and another caller released a
+// skipped earlier recording without serving it (ownedReleaseEpoch changed
+// since startEpoch), epochChanged is returned true so the caller declines to
+// the full path instead of silently serving a later recording.
+func (o *strictOwned) claimOwnedInFlight(
+	pos int,
+	skippedBusy bool,
+	startEpoch uint64,
+	cand *models.Mock,
+	mockSpent func(string) bool,
+	spent func(*models.Mock) bool,
+) (claimed bool, epochChanged bool) {
+	if cand == nil || mockSpent(cand.Name) || spent(cand) {
+		return false, false
+	}
+	o.ownedExactMu.Lock()
+	defer o.ownedExactMu.Unlock()
+	if skippedBusy && o.ownedReleaseEpoch != startEpoch {
+		return false, true
+	}
+	if _, busy := o.ownedInFlight[pos]; busy {
+		return false, false
+	}
+	if o.ownedInFlight == nil {
+		o.ownedInFlight = make(map[int]struct{}, 8)
+	}
+	o.ownedInFlight[pos] = struct{}{}
+	return true, false
+}
+
+// releaseOwnedExact releases pos from ownedInFlight. When served is false and
+// stillUnused is true (the holder gave back an unused recording),
+// ownedReleaseEpoch is incremented so any concurrent caller that skipped pos
+// as busy declines to the full path. When served, useCursor, and advanceCursor
+// are all true and stagingGen matches ownedCursorGen, ownedExactCursor[ck]
+// advances past idx.
+func (o *strictOwned) releaseOwnedExact(ck ownedSliceKey, useCursor bool, stagingGen uint64, idx, pos int, advanceCursor, served, stillUnused bool) {
+	o.ownedExactMu.Lock()
+	delete(o.ownedInFlight, pos)
+	if !served {
+		if stillUnused {
+			o.ownedReleaseEpoch++
+		}
+	} else if useCursor && advanceCursor && (stagingGen == 0 || stagingGen == o.ownedCursorGen) {
+		if o.ownedExactCursor == nil {
+			o.ownedExactCursor = make(map[ownedSliceKey]int, 4)
+		}
+		if idx+1 > o.ownedExactCursor[ck] {
+			o.ownedExactCursor[ck] = idx + 1
+		}
+	}
+	o.ownedExactMu.Unlock()
 }
 
 func (o *strictOwned) queryBucketFor(key string, entries []*models.Mock, exact []int, urlNoise []*regexp.Regexp) *queryBucket {
@@ -301,7 +582,7 @@ func buildStrictOwned(owned []*models.Mock, n strictNoise) *strictOwned {
 			ix.byURL[method] = append(ix.byURL[method], p)
 			continue
 		}
-		k := strictKey(m, n)
+		k := fastStrictKey(m, n)
 		ix.byKey[k] = append(ix.byKey[k], p)
 	}
 	return ix
@@ -320,8 +601,18 @@ func (ix *strictOwned) at(s strictSieve) []int {
 // of the view's list owned, which the index is of. Single-recording buckets
 // skip printing so a large exact-byte match avoids scanning the body twice.
 func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, input *req, n strictNoise, envActive, declaresSources bool, livePrintFn func() (uint64, bool)) ([]int, error) {
+	at, _, err := ix.atBodyWithStability(ctx, s, owned, input, n, envActive, declaresSources, livePrintFn)
+	return at, err
+}
+
+// atBodyWithStability returns the candidate positions and reports whether the
+// returned slice is a stable, cached slice owned by ix (true) rather than a
+// freshly allocated merged slice (false). Callers only cache cursors in
+// ownedExactCursor for stable slices so mixed buckets never grow the map.
+func (ix *strictOwned) atBodyWithStability(ctx context.Context, s strictSieve, owned []*models.Mock, input *req, n strictNoise, envActive, declaresSources bool, livePrintFn func() (uint64, bool)) ([]int, bool, error) {
 	key := s.method + " " + s.masked
 	exact := ix.byKey[key]
+	stable := true
 	liveBody := input.body
 	if len(exact) > 1 {
 		if body, printed := livePrintFn(); printed {
@@ -332,11 +623,12 @@ func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*model
 				},
 			)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			exact = b.ofMasked(body, func(mask *bodyNoiseMask) (uint64, bool) {
 				return streamBodyPrintMasked(liveBody, mask)
 			})
+			stable = len(b.masked) == 0 && (len(b.rest) == 0 || len(b.byPrint[body]) == 0)
 		} else if !envActive && !declaresSources && !n.body.Empty() && len(liveBody) > 0 {
 			if bKey, ok := bodyNoiseCacheKey(n); ok && !headerContentTypeNoisy(n) {
 				mt := mediaTypeKey(input.header.Get("Content-Type"))
@@ -346,9 +638,10 @@ func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*model
 							func(p int) (uint64, bool) { return recordedBodyNoisePrint(owned[p], n) },
 						)
 						if err != nil {
-							return nil, err
+							return nil, false, err
 						}
 						exact = b.of(liveSum)
+						stable = len(b.masked) == 0 && (len(b.rest) == 0 || len(b.byPrint[liveSum]) == 0)
 					}
 				}
 			}
@@ -357,10 +650,15 @@ func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*model
 			if cq, cqOK := canonicalQueryStringForFP(input.url.RawQuery, n.url); cqOK {
 				qb := ix.queryBucketFor(key, owned, ix.byKey[key], n.url)
 				exact = qb.of(cq)
+				stable = len(qb.rest) == 0 || len(qb.byQuery[cq]) == 0
 			}
 		}
 	}
-	return ix.join(exact, ix.byURL[s.method]), nil
+	wide := ix.byURL[s.method]
+	if len(wide) > 0 || len(ix.vars) > 0 {
+		stable = false
+	}
+	return ix.join(exact, wide), stable, nil
 }
 
 // join is exact and wide, in the list's order, then those that declare

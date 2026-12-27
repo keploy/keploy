@@ -457,14 +457,17 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 			if aoOK && !isKnownElsewhere() {
 				own := ownedBy(ctx)
-				if own == nil || own(aoFits[0]) {
+				if h.shouldEnforceHTTPOutsidePauseInStrict(mockDb, input, own, aoFits, pool) {
+					deferredAOFits, deferredAOField = aoFits, aoField
+				} else if own == nil || own(aoFits[0]) {
 					served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, aoFits, aoField, own, mockDb, n, statefulMocks)
 					if answered != nil {
 						return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 					}
 					return served, nil, retry, err
+				} else {
+					deferredAOFits, deferredAOField = aoFits, aoField
 				}
-				deferredAOFits, deferredAOField = aoFits, aoField
 			}
 		}
 		sieve := newStrictSieve(input, n)
@@ -486,6 +489,19 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		); handled {
 			return repServed, repDiag, repRetry, repErr
 		}
+		// Door order: at app start (before the first test), check the shared
+		// exact disk store before any similarity or changed-value pass runs.
+		// An error means "unknown" and falls through without closing the conn.
+		if !mockReplay && !isDryMatch(ctx) && h.isHTTPOutsideTestAnyMode(mockDb, baseStoreOf(ctx, mockDb)) {
+			diskHit, diskErr := h.tryFindExactAppStartDiskMock(ctx, mockDb, input, live, nil)
+			if diskErr != nil {
+				if h.Logger != nil {
+					h.Logger.Debug("app-start exact disk lookup fell through on error", zap.Error(diskErr))
+				}
+			} else if diskHit != nil {
+				return diskHit, nil, false, nil
+			}
+		}
 		// Door order: an exact background/start-up recording (when not already
 		// included in pool) also beats look-alike stages; return miss so
 		// tryExactBackground serves the equal background recording.
@@ -506,7 +522,31 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 		}
 		if len(deferredAOFits) > 0 && !isKnownElsewhere() {
-			served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, deferredAOFits, deferredAOField, ownedBy(ctx), mockDb, n, statefulMocks)
+			own := ownedBy(ctx)
+			if h.shouldEnforceHTTPOutsidePauseInStrict(mockDb, input, own, deferredAOFits, pool) {
+				if pAct, pPicked, handled := h.decideHTTPOutsidePauseForStrict(ctx, input, live, pool, own, mockDb, n, deferredAOFits); handled {
+					if pAct == integrations.OutsidePauseRefuse {
+						return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+					}
+					if pAct == integrations.OutsidePauseServe && pPicked != nil {
+						sv, claimed, cErr := h.claim(ctx, pPicked, mockDb, nil, nil)
+						if cErr != nil {
+							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							return nil, nil, false, cErr
+						}
+						if !claimed {
+							outsidePauseClaimsFor(mockDb).unreserve(pPicked.Name)
+							return nil, nil, true, nil
+						}
+						if st := servedInReplayFor(mockDb); st != nil {
+							st.recordServedByLookalikeWithDateSig(pPicked.Name, liveReadDateSignature(input))
+						}
+						h.emitArrayOrderNoticeOnce(mockDb, input, sv, deferredAOField)
+						return sv, nil, false, nil
+					}
+				}
+			}
+			served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, deferredAOFits, deferredAOField, own, mockDb, n, statefulMocks)
 			if answered != nil {
 				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 			}
@@ -524,7 +564,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 		}
 		if !mockReplay && (dynIx == nil || dynIx.hasPIIMasked) {
-			if mpFits, mpOK, mpErr := strictMaskedPathUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); mpErr != nil {
+			if mpFits, mpOK, mpErr := strictMaskedPathUniqueFits(ctx, input, live, pool, ownedBy(ctx), mockDb, n); mpErr != nil {
 				return nil, nil, false, mpErr
 			} else if mpOK && !isKnownElsewhere() {
 				served, answered, retry, err := h.strictServeMaskedPathFits(ctx, input, live, mpFits, ownedBy(ctx), mockDb, n, statefulMocks)
@@ -558,8 +598,11 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			if served != nil || retry {
 				return served, nil, retry, nil
 			}
+			if dynOut.outsidePauseRefused {
+				return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live, outsidePauseRefused: true}, false, nil
+			}
 			dynClockRefused = dynOut.clockRefused
-			if !dynOut.clockRefused && !isDryMatch(ctx) && !isKnownElsewhere() {
+			if !dynOut.clockRefused && !dynOut.exactElsewhere && !isDryMatch(ctx) && !isKnownElsewhere() {
 				if !mockReplay && !h.verifying() {
 					if ldServed, ldRetry, ldErr := h.strictLastDoorServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, dynOut.judged, cachedDiffs); ldErr != nil {
 						return nil, nil, false, ldErr
@@ -782,10 +825,10 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		fitsSameHost := sameDestination(live, recordedDestination(fits[0]))
 		fitsOwned := own == nil || own(fits[0])
 		fitsLoginCls, _, _ := classifyLoginForMock(input, fits[0], n)
-		fitsOtherLogin := fitsLoginCls == loginOtherKnown && loginTier != models.LoginReadTierOwnRenewal
+		fitsOtherLogin := (fitsLoginCls == loginOtherKnown || (fitsLoginCls != loginSameKnown && !hasExactLoginMatch(input, fits[0]))) && loginTier != models.LoginReadTierOwnRenewal
 		if !fitsSameHost || fitsOtherLogin || ((!provenswitch.On() || integrations.MockReplaySession(mockDb)) && !fitsOwned) {
 			if h.hasConsumedExactMatch(ctx, input, live, mockDb, newStrictSieve(input, n), n, func(cm *models.Mock) bool {
-				if cm.Spec.HTTPResp == nil || models.IsMessageDelivery(cm) {
+				if !hasHTTPResponseOrSpilled(cm) || models.IsMessageDelivery(cm) {
 					return false
 				}
 				cmSameHost := sameDestination(live, recordedDestination(cm))
@@ -796,7 +839,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 					return false
 				}
 				if fitsOtherLogin {
-					if cmCls, _, _ := classifyLoginForMock(input, cm, n); cmCls == loginOtherKnown {
+					if cmCls, _, _ := classifyLoginForMock(input, cm, n); cmCls == loginOtherKnown || (fitsLoginCls != loginOtherKnown && !hasExactLoginMatch(input, cm)) {
 						return false
 					}
 				}
@@ -1009,6 +1052,40 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 				}
 			}
 		}
+		// Legacy unstated-lifetime outside recordings are promoted to
+		// LifetimeSession + ConsumeCursorSaturate (so they remain in the pool
+		// across ServeExactPool view rotations after a test closes). When the
+		// view's fresh cursor restarts at fits[0] in a post-test gap even
+		// though fits[0] was already served earlier in this replay, advance
+		// past already-served recordings and saturate on the last matching one.
+		if answered == nil && picked != nil && len(fits) > 1 &&
+			integrations.OutsideTestView(mockDb) &&
+			picked.TestModeInfo.Lifetime == models.LifetimeSession &&
+			picked.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+			if st := servedInReplayFor(mockDb); st != nil && st.wasServedInReplay(picked.Name) {
+				pickedDest := recordedDestination(picked)
+				var firstUnserved, lastSame *models.Mock
+				for _, f := range fits {
+					if f == nil || f.TestModeInfo.Consume != models.ConsumeCursorSaturate {
+						continue
+					}
+					if !sameDestination(recordedDestination(f), pickedDest) || !sameLoginHeaderValues(f, picked, n) {
+						continue
+					}
+					lastSame = f
+					if firstUnserved == nil && !st.wasServedInReplay(f.Name) {
+						firstUnserved = f
+					}
+				}
+				if firstUnserved != nil {
+					picked = firstUnserved
+					commit = nil
+				} else if lastSame != nil {
+					picked = lastSame
+					commit = nil
+				}
+			}
+		}
 	}
 	if answered != nil {
 		if rollbackHeader != nil {
@@ -1105,14 +1182,21 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		st.recordServedWithDateSig(picked.Name, liveReadDateSignature(input))
 		st.recordWordClaim(ctx, mockDb, input, picked)
 	}
-	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil && !mockHasDifferingLoginHeader(input, picked, n) {
-		host := live.host
-		if host == "" {
-			host = liveHost(input)
+	if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
+		if isOutsideLoginBodyRoute(input) {
+			if liveP := extractLoginBodyPrincipal(input.body); liveP != "" {
+				tr.noteBodyLoginPrincipal(loginBodyRouteKey(input), liveP)
+			}
 		}
-		tr.recordServedOwnLogin(host, picked, func(lk string) bool {
-			return n.header[lk] || len(n.headerPats[lk]) > 0
-		})
+		if !mockHasDifferingLoginHeader(input, picked, n) {
+			host := live.host
+			if host == "" {
+				host = liveHost(input)
+			}
+			tr.recordServedOwnLogin(host, picked, func(lk string) bool {
+				return n.header[lk] || len(n.headerPats[lk]) > 0
+			})
+		}
 	}
 	if served != nil && input.method != http.MethodGet && input.method != http.MethodHead && requestHasClockDateOrTime(input) {
 		if bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb); bindingStore != nil && testStamp != 0 {
@@ -1318,7 +1402,7 @@ func (h *HTTP) strictTryRepeat(
 	var consumedEq *models.Mock
 	if !knownNoConsumed {
 		consumedEq = h.findConsumedExactMatch(ctx, input, live, mockDb, sieve, exactN, func(cm *models.Mock) bool {
-			return cm.Spec.HTTPResp != nil && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
+			return hasHTTPResponseOrSpilled(cm) && !bindingStore.wasLookalikeClaim(testStamp, cm.Name)
 		})
 	}
 	if consumedEq == nil && input.method != "GET" && input.method != "HEAD" && hasLiveKey && requestHasClockDateOrTime(input) {
@@ -2505,7 +2589,7 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 	diffs := fieldDiffs(diag.differs)
 	differs := differsOf(diag.differs)
 	redactFieldDiffs(diffs, places, request.URL.EscapedPath())
-	r := mismatch.NewReport(mismatch.ProtocolHTTP, places.summary(request.Method, request.URL.EscapedPath())).
+	b := mismatch.NewReport(mismatch.ProtocolHTTP, places.summary(request.Method, request.URL.EscapedPath())).
 		WithDestination(dest).
 		WithComparedDestinations(comparedDests).
 		WithPhase(phase, candidateCount).
@@ -2515,7 +2599,20 @@ func strictMismatchReport(request *http.Request, liveBody []byte, dest string, d
 		WithRenderedRequests(
 			renderMockRequest(closest.Spec.HTTPReq, closest.Noise),
 			renderLiveRequest(request, liveBody, places),
-		).Build()
+		)
+	if allFieldDiffsAreClockTimeOnly(diffs) {
+		paths := make([]string, 0, len(diffs))
+		for _, d := range diffs {
+			if d.Path != "" {
+				paths = append(paths, d.Path)
+			}
+		}
+		b = b.WithNextSteps(fmt.Sprintf(
+			"The recording holds this call and only its time moved (%s). Check the clock distance or declare the time field as noise in keploy.yml; no new recording is needed.",
+			strings.Join(paths, ", "),
+		))
+	}
+	r := b.Build()
 	if r != nil {
 		r.Differs = differs
 		r.FieldReasons = reasonsOf(diag.differs)

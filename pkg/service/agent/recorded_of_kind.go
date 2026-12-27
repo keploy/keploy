@@ -52,6 +52,45 @@ func (a *Agent) readKindFromDisk() {
 	if cs, ok := a.Proxy.(coreAgent.ColdCacheSourceSetter); ok {
 		_ = cs.SetColdCacheSource(a.coldCacheSource())
 	}
+	a.propagateGlobalPoolMeta()
+}
+
+// propagateGlobalPoolMeta merges WindowIngestAccumulator metadata across BOTH
+// on-disk stores (diskMocks, unfilteredDisk) and any resident off-disk slices
+// (filtered, unfiltered) once per ClientMockStorage and installs the
+// authoritative whole-set metadata on the proxy so HTTP O(1) guards never
+// treat a single disk store as the complete recorded set.
+func (a *Agent) propagateGlobalPoolMeta() {
+	type recordedSetGlobalMetaSetter interface {
+		SetRecordedSetGlobalMeta(meta map[models.Kind]any) error
+	}
+	gm, ok := a.Proxy.(recordedSetGlobalMetaSetter)
+	if !ok {
+		return
+	}
+	v, ok := a.clientMocks.Load(uint64(0))
+	if !ok {
+		_ = gm.SetRecordedSetGlobalMeta(nil)
+		return
+	}
+	storage, _ := v.(*ClientMockStorage)
+	if storage == nil {
+		_ = gm.SetRecordedSetGlobalMeta(nil)
+		return
+	}
+	storage.globalPoolMetaOnce.Do(func() {
+		storage.mu.RLock()
+		disk := storage.diskMocks
+		unfDisk := storage.unfilteredDisk
+		resFiltered := storage.filtered
+		resUnfiltered := storage.unfiltered
+		storage.mu.RUnlock()
+		storage.globalPoolMeta = proxyPkg.MergeDiskStoresGlobalPoolMeta(
+			[]*proxyPkg.DiskMocks{disk, unfDisk},
+			resFiltered, resUnfiltered,
+		)
+	})
+	_ = gm.SetRecordedSetGlobalMeta(storage.globalPoolMeta)
 }
 
 // propagateStatedKinds forwards the set's stated-lifetime mock kinds from both
@@ -112,6 +151,7 @@ func (a *Agent) propagateStatedKinds() {
 	if len(stated) > 0 {
 		_ = sk.NoteStatedKinds(stated)
 	}
+	a.propagateGlobalPoolMeta()
 }
 
 // prebuiltOriginIndex returns the frozen set-wide origin index pre-built while

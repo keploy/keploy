@@ -4489,6 +4489,10 @@ func (m *MockManager) ReleaseExactTest(test string, notBefore time.Time) {
 		}
 		v.mu.Unlock()
 	}
+	if len(reclaimed) > 0 && !wasPreSend {
+		m.bumpViewAll()
+		m.bumpExistingViewKinds()
+	}
 	if wasPreSend || len(reclaimed) > 0 {
 		r.bump("test request released")
 	}

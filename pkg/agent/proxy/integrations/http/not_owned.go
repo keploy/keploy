@@ -9,6 +9,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
@@ -44,11 +45,24 @@ func notOwnedRecording(ctx context.Context, input *req, mockDb integrations.Mock
 // time, which keploy cannot place.
 func notOwnedRecordingBefore(ctx context.Context, input *req, mockDb integrations.MockMemDb, n strictNoise, call integrations.CallRound, before time.Time) (found *models.Mock, restaged bool) {
 	live := liveDestination(ctx, input)
+	sieve := newStrictSieve(input, n)
+	hasEnv := envrewrite.Active(ctx)
+	checkPlainBody := len(input.body) > 0 && n.body.Empty() && !hasEnv
 	// accepted is what match last accepted: the store names it unless
 	// another miss spent its name first, and then offers the next.
 	var accepted *models.Mock
 	match := func(m *models.Mock) bool {
-		if m.Spec.HTTPReq == nil || !strictFitsMock(ctx, input, live, m, n) {
+		if m.Spec.HTTPReq == nil || string(m.Spec.HTTPReq.Method) != input.method {
+			return false
+		}
+		if !hasEnv && !sieve.mayBe(m) {
+			return false
+		}
+		if checkPlainBody && len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 &&
+			plainBodyCannotMatchExact(recordedBody(m.Spec.HTTPReq), input.body) {
+			return false
+		}
+		if !strictFitsMock(ctx, input, live, m, n) {
 			return false
 		}
 		if at := m.Spec.ReqTimestampMock; !before.IsZero() && (at.IsZero() || !at.Before(before)) {
